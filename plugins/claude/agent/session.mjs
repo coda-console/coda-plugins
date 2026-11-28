@@ -12,7 +12,7 @@ import { realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
-import { accountHash, quotaWindows } from './limits.mjs';
+import { accountHash, localQuotaId, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
 import { sdkEnvironment } from './auth.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
@@ -203,7 +203,7 @@ export class ClaudeSession {
       const initialization = await this.initialized(), served = await listed;
       if (this.phase !== 'starting') throw failure('Claude 会话在初始化时结束', -32001);
       this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
-      // Who the session runs as (limits.mjs): the windows it reports are that account's.
+      // An email lets Coda merge the account's windows across backends.
       const email = initialization.account?.email;
       this.account = typeof email === 'string' && email.trim() ? accountHash(email) : null;
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
@@ -506,12 +506,17 @@ export class ClaudeSession {
         this.quota(m.rate_limit_info);
     }
   }
-  // The windows an event reports, as the account's quota: not of an unknown account, nor of a query on a chosen service's model
-  // (its limits are the service's), nor before the session has its identity. What has not moved is for Coda to tell.
+  // A chosen service's model has its own limits. Report Claude's windows once the session is open.
   quota(info) {
+    if (this.phase !== 'running' || this.serviceModel) return;
     const windows = quotaWindows(info);
-    if (!this.sessionId || !this.account || this.serviceModel || !windows.length) return;
-    this.notify('_coda/quota', { sessionId: this.sessionId, resourceType: 'limits', accountId: this.account, windows });
+    if (!windows.length) return;
+    try {
+      const accountId = this.account ?? (this.localQuotaId ??= localQuotaId(this.env.CODA_PLUGIN_STATE));
+      if (accountId) this.notify('_coda/quota', { sessionId: this.sessionId, resourceType: 'limits', accountId, windows });
+    } catch (error) {
+      console.error(`Claude 额度无法上报：${error.message}`);
+    }
   }
   system(m) {
     switch (m.subtype) {

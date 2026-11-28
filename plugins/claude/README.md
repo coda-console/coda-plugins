@@ -120,8 +120,9 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
   `unifiedWindows`（新版 CLI 的内部字段，升级 SDK 时要复核）每次带全部窗口，旧版只带顶层的 `rateLimitType`、`utilization`、`resetsAt`（当前受限的那个）；
   两处都有时取前者。`id` 是上游的窗口键（`five_hour`、`seven_day`、`seven_day_opus`、`seven_day_sonnet`、`seven_day_overage_included`），不认识的键、已用比例不是非负数或重置时间不是 Unix 秒的窗口丢掉，一个不剩就不发；
   `usedFraction` 是 0 到 1 的小数（超过 1 按 1），`resetsAt` 是 UTC 的 ISO 时间。只带这条事件里有的窗口，每条可归属的事件都发，去重交给 Coda。
-- **什么时候不发**：会话不知道自己是哪个账号（API key、Bedrock、Vertex，或登录没说）、这次查询走的是所选模型服务的模型（额度不属于这个 Claude 账号），或会话身份还没建立。
-- **身份**：会话启动时 SDK 报出账号邮箱的，`accountId` 是邮箱规范化（去空白、转小写）后 SHA-256 的前 32 位十六进制，明文邮箱不出入口进程。
+- 会话打开后收到有效的 Claude 额度读数才上报。查询走所选模型服务时，额度归该服务。
+- SDK 报出邮箱时，资源页把多台机器上同一账号的额度合成一行。`accountId` 取规范化邮箱的 SHA-256 前 32 位十六进制，明文邮箱留在入口进程。
+  使用 setup token 等方式时，SDK 可能给出读数却没有邮箱。这时资源页按上报的机器单独显示额度，标识保存在这台后端的插件状态里，由该后端的 Claude 会话共用。
 - **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；没有会话报告过时「Claude」出现在「添加资源」里。
 - **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，它启动插件依赖的 Claude SDK 自带的 `claude auth login --claudeai`（与会话用的是同一个，不用 `PATH` 上另一份 Claude），
   运行机不打开浏览器（`BROWSER=/usr/bin/true`），也不导入环境里的 refresh token，而是发起新的网页登录。

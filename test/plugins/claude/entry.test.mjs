@@ -897,16 +897,27 @@ test('the plan windows a session reports are told to Coda as `_coda/quota` of th
   assert.equal(c.session.turnLimits, oneWindow, 'the failure classification still has what the event said');
 });
 
-test('a session whose account is not known tells no quota, and the event still serves the failure classification', async t => {
-  const c = await setup(t, { sdk: signedInAs(null) }); await c.open();
-  await c.prompt('rate-limit');
-  assert.deepEqual(quotas(c), []);
-  assert.equal(c.session.window.status, 'allowed_warning');
+test('a session without an account email reports quota under a stable local identity', async t => {
+  const first = await setup(t, { sdk: signedInAs(null) });
+  const sameMachine = await setup(t, { sdk: signedInAs(null), env: { CODA_PLUGIN_STATE: first.cwd } });
+  const otherMachine = await setup(t, { sdk: signedInAs(null) });
+  const reports = [];
+  for (const c of [first, sameMachine, otherMachine]) {
+    await c.open();
+    await c.prompt('rate-limit');
+    const updates = quotas(c);
+    assert.equal(updates.length, 1, 'valid windows are reported even without an email');
+    assert.deepEqual(updates[0].windows.map(w => w.id), ['five_hour', 'seven_day']);
+    assert.equal(c.session.window.status, 'allowed_warning');
+    reports.push(updates[0].accountId);
+  }
+  assert.equal(reports[0], reports[1], 'sessions on the same backend share an identity');
+  assert.notEqual(reports[0], reports[2], 'different backends have different identities');
 });
 
-test('a query on a chosen service\'s model tells no quota: it is not of the Claude account', async t => {
+test('a query on a chosen service\'s model does not report quota for the local Claude session', async t => {
   const service = await modelService(t);
-  const c = await setup(t, { env: service.env, sdk: signedInAs('a@example.com') }); await c.open();
+  const c = await setup(t, { env: service.env, sdk: signedInAs(null) }); await c.open();
   await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
   await c.prompt('rate-limit');
   assert.deepEqual(quotas(c), []);
