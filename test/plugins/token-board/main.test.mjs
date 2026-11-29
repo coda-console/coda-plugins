@@ -223,14 +223,30 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     },
     status() { const state = host.state(); return state && { share: state.share, syncState: state.syncState, lastSyncAt: state.lastSyncAt, lastError: state.error }; },
     async change(next) { current = { ...current, ...next }; for (const fn of [...listeners]) await fn(structuredClone(current)); },
-    settle: () => new Promise(r => setTimeout(r, 40)),
+    // 等模块做完：它发出的异步调用（coda 的各个方法与 fetch）都结束，再连着几轮事件循环都没有新的，最多等 5 秒。
+    // 不按固定时长等：真网关要读写磁盘，机器忙时比几十毫秒慢，没写完就断言会偶发失败。
+    async settle() {
+      for (let quiet = 0, end = performance.now() + 5000; quiet < 5 && performance.now() < end;) {
+        await new Promise(r => (inflight ? realSetTimeout(r, 1) : setImmediate(r)));
+        quiet = inflight ? 0 : quiet + 1;
+      }
+    },
   };
-  fetchers.set(host.coda, async (url, options) => {
+  // 模块拿到的 coda 套一层计数：调用返回 Promise 的，结束前都算在做（测试之后替换的方法同样计数）。
+  let inflight = 0;
+  const track = result => { if (result && typeof result.then === 'function') { inflight++; result.then(() => { inflight--; }, () => { inflight--; }); } return result; };
+  const counted = target => new Proxy(target, { get(object, key) {
+    const value = object[key];
+    if (typeof value === 'function') return (...args) => track(value.apply(object, args));
+    return value && typeof value === 'object' && !Array.isArray(value) ? counted(value) : value;
+  } });
+  host.coda = counted(host.coda);
+  fetchers.set(host.coda, (url, options) => track((async () => {
     host.fetches.push({ url, options });
     if (host.litellm instanceof Error) throw host.litellm;
     const status = host.litellm.status ?? 200;
     return { ok: status === 200, status, json: async () => structuredClone(host.litellm) };
-  });
+  })()));
   return host;
 }
 const indexOf = state => JSON.parse(readFileSync(join(state, 'published.json'), 'utf8'));

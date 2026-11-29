@@ -25,6 +25,8 @@ async function host(t, state, listed = []) {
   return { coda, dir, self, views, operations, streams, disposed, open };
 }
 const settled = () => new Promise(resolve => setTimeout(resolve, 30));
+// 等到页面收到这条消息的回复（最多 5 秒）：有的回复要读磁盘，机器忙时比固定的几十毫秒慢，回复的先后就会乱。
+const replied = async (page, rid) => { for (const end = performance.now() + 5000; !page.got.some(m => m.rid === rid) && performance.now() < end;) await new Promise(resolve => setTimeout(resolve, 2)); };
 
 test('activate registers the policy and sharing handlers, the gateway operations, the caller\'s proxy protocol and the view, with no notes or social streams, and without querying or publishing', async t => {
   const h = await host(t);
@@ -64,7 +66,7 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
   const page = h.open();
   for (const [rid, type, more] of [['a', 'grants.list'], ['b', 'ledger.list', { friend: `ed25519:${'1'.repeat(64)}`, limit: 20 }], ['c', 'proxies.list', { friend: `ed25519:${'1'.repeat(64)}` }], ['d', 'grants.targets'], ['e', 'grants.revoke', { grant: 'nope' }]]) {
     page.tell({ type, rid, ...more });
-    await settled();
+    await replied(page, rid);
   }
   assert.deepEqual(page.got.map(m => [m.rid, m.ok]), [['a', true], ['b', true], ['c', true], ['d', true], ['e', false]]);
   assert.deepEqual(page.got[0].value, { certState: 'no_identity', admitting: true, corrupt: null, grants: [] });
@@ -75,7 +77,7 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
   // 系统以 Darwin 开头才提示能选「仅限目录」（只是提示，权威是授予时的探测）。
   rows.push({ id: 'rx-4', local: true, plugin: 'remote-exec', spec: { name: '笔记本', os: 'Darwin 25.1.0', user: 'me' }, status: { available: true } });
   page.tell({ type: 'grants.targets', rid: 'z' });
-  await settled();
+  await replied(page, 'z');
   assert.deepEqual(page.got.at(-1).value.map(row => [row.id, row.restrictHint]), [['rx-1', false], ['rx-2', false], ['rx-3', false], ['rx-4', true]]);
   page.got.pop();
   assert.match(page.got[4].error, /没有授权/);
@@ -110,7 +112,8 @@ test('without the remote-exec protocol the caller still finishes starting: proxi
   const page = h.open();
   page.tell({ type: 'proxies.list', rid: 'p', friend: `ed25519:${'1'.repeat(64)}` });
   page.tell({ type: 'grants.list', rid: 'g' });
-  await settled();
+  await replied(page, 'p');
+  await replied(page, 'g');
   const reply = rid => page.got.find(m => m.rid === rid);
   assert.equal(reply('p')?.ok, false);
   assert.match(reply('p').error, /这台没装远程执行插件/);
@@ -130,7 +133,7 @@ test('a caller that fails to start with the protocol present is reported by its 
   await activate(h.coda);
   const page = h.open();
   page.tell({ type: 'proxies.list', rid: 'p', friend: `ed25519:${'1'.repeat(64)}` });
-  await settled();
+  await replied(page, 'p');
   assert.equal(page.got[0].ok, false);
   assert.match(page.got[0].error, /磁盘满了/);
   assert.doesNotMatch(page.got[0].error, /没装/);

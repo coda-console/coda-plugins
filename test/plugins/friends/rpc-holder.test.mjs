@@ -2715,7 +2715,7 @@ test('a call submitted under a scope is called again after a restart with that s
   await again.settle();
   const sent = h.exec.calls.filter(call => call.id === idempotencyKey(F1, body.request));
   assert.deepEqual(sent.map(call => call.input.restrict), [DIRS, DIRS], 'the kernel is asked again with the key and the scope of the first submission');
-  h.exec.releaseAll(() => again.settle());
+  await h.exec.releaseAll(() => again.settle());
 });
 
 test('the operation record keeps the scope each call ran under: none for the whole machine, the directories for a scoped grant, and the scope of that time after a change', async t => {
