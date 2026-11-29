@@ -1647,7 +1647,7 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
   }
 });
 
-test('价目表：旧规则筛出的缓存（0.10.0 没有转售商兜底价、没写 rules）作废：不到 24 小时也在启动时重拉', async t => {
+test('价目表：旧规则筛出的缓存（0.10.0 没有转售商兜底价、没写 rules）不到 24 小时也在启动时重拉；拉成功才换成新规则的表', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now), earlier = now - 2 * 3_600_000;
   cacheAt(state, earlier, officialTable(LITELLM), { attemptedAt: earlier });
@@ -1655,8 +1655,31 @@ test('价目表：旧规则筛出的缓存（0.10.0 没有转售商兜底价、�
   host.litellm = LITELLM;
   activate(host.coda);
   await host.boot();
-  assert.equal(host.fetches.length, 1, '旧缓存不算，重拉');
+  assert.equal(host.fetches.length, 1, '旧规则的缓存不认上次尝试，重拉');
   assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
+  assert.equal(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).rules, PRICE_RULES);
+  deactivate();
+});
+
+test('价目表：升级后首次重拉失败，旧规则的缓存照用、原样留着（连同它没有 rules），重启再拉，拉成功才换掉', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), earlier = now - 2 * 3_600_000;
+  const old = { 'claude-opus-5-5': [1, 2, 3, 4] };
+  cacheAt(state, earlier, old, { attemptedAt: earlier });
+  const first = fake({ state, usage: [named(at, 'claude-opus-5-5'), named(at, 'deepseek-v4.1-flash')] });
+  first.litellm = new Error('offline');
+  activate(first.coda);
+  await first.boot();
+  assert.equal(first.fetches.length, 1);
+  assert.deepEqual(pricesOf(first), { record: 'prices', source: 'litellm', fetchedAt: earlier, models: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '旧表里有价的照样计价');
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, fetchedAt: earlier, table: old }, '旧表和它的规则版本都没被覆盖');
+  deactivate();
+  const second = fake({ state, usage: [named(at, 'claude-opus-5-5'), named(at, 'deepseek-v4.1-flash')] });
+  second.litellm = LITELLM;
+  activate(second.coda);
+  await second.boot();
+  assert.equal(second.fetches.length, 1, '还是旧规则的表，重启就再拉');
+  assert.deepEqual(pricesOf(second), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
   assert.equal(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).rules, PRICE_RULES);
   deactivate();
 });

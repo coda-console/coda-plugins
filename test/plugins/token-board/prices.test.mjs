@@ -102,6 +102,18 @@ test('resaleTable：四项各取转售商报价的中位数（奇数个取中间
   assert.deepEqual(resaleTable(raw, {}), { 'm-odd': [0.3, 1.2, 0.006, 0.09], 'm-even': [2.5, 6, 0, 0] });
 });
 
+test('resaleTable：同一家转售商按区域报的多条先合成一家（每项取这家的最低价），再跨家取中位数，区域条目多寡不改变估价', () => {
+  const quote = (input, output, cacheRead) => ({ litellm_provider: 'bedrock', input_cost_per_token: input, output_cost_per_token: output, ...(cacheRead === undefined ? {} : { cache_read_input_token_cost: cacheRead }) });
+  const bedrock = {
+    'bedrock/amazon.titan-text-lite-v1': quote(1.5e-7, 2e-7),
+    'bedrock/us-gov-east-1/amazon.titan-text-lite-v1': quote(3e-7, 4e-7, 3e-8),
+    'bedrock/us-gov-west-1/amazon.titan-text-lite-v1': quote(3e-7, 4e-7, 3e-8),
+  };
+  assert.deepEqual(resaleTable(bedrock, {}), { 'amazon.titan-text-lite-v1': [0.15, 0.2, 0.03, 0] }, '只有一家：取它的基础价；缓存价只有区域条目报，也算这家的');
+  const two = { ...bedrock, 'other/amazon.titan-text-lite-v1': { litellm_provider: 'other', input_cost_per_token: 2.5e-7, output_cost_per_token: 3e-7 } };
+  assert.deepEqual(resaleTable(two, {}), { 'amazon.titan-text-lite-v1': [0.2, 0.25, 0.03, 0] }, '两家：各取一条再取中位数');
+});
+
 test('resolvePrice（官方价加兜底价）：官方价优先，转售商同名的报价不取；只有转售商报价的按兜底价，去前缀、去日期后缀照样对得上；都没有仍是 null', () => {
   const full = priceTable(LITELLM);
   assert.deepEqual(resolvePrice('gpt-6.2-sol', full), [2, 10, 0.1, 2.5]);

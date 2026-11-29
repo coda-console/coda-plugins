@@ -36,7 +36,8 @@ function median(values) {
 
 /**
  * 转售商兜底价：按官方表（officialTable 的结果）走完 resolvePrice 的四步仍查不到的型号名（键里最后一个 `/` 之后的部分），
- * 取它在各转售商条目里的报价中位数。input、output 都有价的条目才算一家报价；四项各取各的中位数，缓存价缺失的条目不参与那一项，全都缺就按 0。
+ * 取各家转售商报价的中位数。input、output 都有价的条目才算数；同一家（litellm_provider）常按区域各报一条、多是在基础价上加价，
+ * 所以同一型号同一家先合成一条，每项取这家的最低价；再跨家四项各取各的中位数，缓存价缺失的那家不参与那一项，全都缺就按 0。
  * 键是这个裸型号名，所以 resolvePrice 不用改：官方四步都没命中时，去前缀那一步正好落到这里。
  */
 export function resaleTable(raw, official) {
@@ -46,13 +47,14 @@ export function resaleTable(raw, official) {
     const quote = [entry.input_cost_per_token, entry.output_cost_per_token, entry.cache_read_input_token_cost, entry.cache_creation_input_token_cost].map(perMillion);
     if (quote[0] === null || quote[1] === null) continue;
     const bare = key.slice(key.lastIndexOf('/') + 1);
-    if (!quotes.has(bare)) quotes.set(bare, []);
-    quotes.get(bare).push(quote);
+    if (!quotes.has(bare)) quotes.set(bare, new Map());
+    const byProvider = quotes.get(bare), seen = byProvider.get(entry.litellm_provider);
+    byProvider.set(entry.litellm_provider, seen ? seen.map((value, field) => (value === null ? quote[field] : quote[field] === null ? value : Math.min(value, quote[field]))) : quote);
   }
   const table = {};
-  for (const [bare, list] of quotes) {
+  for (const [bare, byProvider] of quotes) {
     if (resolvePrice(bare, official)) continue;
-    table[bare] = [0, 1, 2, 3].map(field => { const values = list.map(quote => quote[field]).filter(value => value !== null); return values.length ? median(values) : 0; });
+    table[bare] = [0, 1, 2, 3].map(field => { const values = [...byProvider.values()].map(quote => quote[field]).filter(value => value !== null); return values.length ? median(values) : 0; });
   }
   return table;
 }

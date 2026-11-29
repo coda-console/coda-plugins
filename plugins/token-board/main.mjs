@@ -141,12 +141,12 @@ class Board {
     this.save('source.json', this.source);
   }
   // 价格表：上次拉到的缓存和上次尝试的时刻都在 `prices.json`（`{ attemptedAt, rules, fetchedAt, table }`），没有缓存就用内置快照。
-  // 按旧规则筛的缓存（rules 不是 PRICE_RULES）当没有，也不认它的尝试时刻，启动就重拉。
+  // 按旧规则筛的缓存（rules 不是 PRICE_RULES）照用、连同它的规则版本原样留着，直到按新规则拉成功才换掉；它不认上次尝试的时刻，每次启动都重拉。
   loadPrices() {
     const saved = this.dir ? readJson(join(this.dir, 'prices.json'), null) : null;
-    const outdated = Boolean(saved?.table) && saved.rules !== PRICE_RULES;
-    const cached = !outdated && Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object';
-    this.priceAttemptAt = outdated ? null : Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
+    const cached = Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object';
+    this.priceRules = cached ? saved.rules ?? null : null;
+    this.priceAttemptAt = cached && this.priceRules !== PRICE_RULES ? null : Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
     if (cached) return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
     return { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
   }
@@ -161,8 +161,8 @@ class Board {
     } catch {}
     if (this.stopped) return;
     const got = Object.keys(table).length > 0;
-    if (got) this.prices = { source: 'litellm', fetchedAt: Date.now(), table };
-    this.save('prices.json', { attemptedAt: this.priceAttemptAt, ...(this.prices.source === 'litellm' && { rules: PRICE_RULES, fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
+    if (got) { this.prices = { source: 'litellm', fetchedAt: Date.now(), table }; this.priceRules = PRICE_RULES; }
+    this.save('prices.json', { attemptedAt: this.priceAttemptAt, ...(this.prices.source === 'litellm' && { ...(this.priceRules !== null && { rules: this.priceRules }), fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
     if (got) await this.project();
   }
   save(name, value) {
