@@ -1597,7 +1597,7 @@ test('价目表：启动后拉一次（带 60 秒超时），官方价加转售�
   assert.ok(host.fetches[0].options.signal instanceof AbortSignal);
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [PRICE_TIMEOUT_MS]);
   assert.equal(PRICE_TIMEOUT_MS, 60_000);
-  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, rules: PRICE_RULES, fetchedAt: now, table: priceTable(LITELLM) });
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, rules: PRICE_RULES, fetchedAt: now, table: priceTable(LITELLM) });
   // 键是榜单上的型号名（带日期后缀、前缀的照原样）；只有转售商报价的取中位数兜底；查不到价的（组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
   assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now,
     models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'xai/grok-4.7': [2, 6, 0.5, 0] } });
@@ -1634,7 +1634,7 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
     await host.boot();
     assert.equal(host.fetches.length, 1);
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: old, models: { 'claude-opus-5-5': [1, 2, 3, 4] } });
-    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, rules: PRICE_RULES, fetchedAt: old, table: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '缓存原样留着，记下这次尝试');
+    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, rules: PRICE_RULES, fetchedAt: old, table: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '缓存原样留着，记下这次尝试');
     host.litellm = LITELLM;
     mock.timers.tick(23 * 3_600_000);
     await host.sync();
@@ -1661,7 +1661,7 @@ test('价目表：旧规则筛出的缓存（0.10.0 没有转售商兜底价、�
   deactivate();
 });
 
-test('价目表：升级后首次重拉失败，旧规则的缓存照用、原样留着（连同它没有 rules），重启再拉，拉成功才换掉', async t => {
+test('价目表：升级后首次重拉失败，旧规则的缓存照用、原样留着（连同它没有 rules）；按新规则试过之后重启也一天最多拉一次，到期再拉成功才换掉', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now), earlier = now - 2 * 3_600_000;
   const old = { 'claude-opus-5-5': [1, 2, 3, 4] };
@@ -1670,16 +1670,20 @@ test('价目表：升级后首次重拉失败，旧规则的缓存照用、原�
   first.litellm = new Error('offline');
   activate(first.coda);
   await first.boot();
-  assert.equal(first.fetches.length, 1);
+  assert.equal(first.fetches.length, 1, '刚升级：还没按新规则试过，启动即拉');
   assert.deepEqual(pricesOf(first), { record: 'prices', source: 'litellm', fetchedAt: earlier, models: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '旧表里有价的照样计价');
-  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, fetchedAt: earlier, table: old }, '旧表和它的规则版本都没被覆盖');
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, fetchedAt: earlier, table: old }, '旧表和它的规则版本都没被覆盖，记下按新规则的这次尝试');
   deactivate();
   const second = fake({ state, usage: [named(at, 'claude-opus-5-5'), named(at, 'deepseek-v4.1-flash')] });
   second.litellm = LITELLM;
   activate(second.coda);
   await second.boot();
-  assert.equal(second.fetches.length, 1, '还是旧规则的表，重启就再拉');
-  assert.deepEqual(pricesOf(second), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
+  assert.equal(second.fetches.length, 0, '按新规则试过，24 小时内重启不再请求');
+  assert.deepEqual(pricesOf(second).models, { 'claude-opus-5-5': [1, 2, 3, 4] });
+  mock.timers.tick(24 * 3_600_000);
+  await second.sync();
+  assert.equal(second.fetches.length, 1, '满 24 小时再拉');
+  assert.deepEqual(pricesOf(second), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
   assert.equal(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).rules, PRICE_RULES);
   deactivate();
 });
@@ -1713,7 +1717,7 @@ test('价目表：拉不到、本地也没有缓存（含没有状态目录）�
     await host.boot();
     assert.equal(host.fetches.length, 1);
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'builtin', fetchedAt: null, models: { 'claude-haiku-4-5': BUILTIN['claude-haiku-4-5'] } });
-    if (state) assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now }, '只记下这次尝试，没有缓存');
+    if (state) assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES }, '只记下这次尝试，没有缓存');
     mock.timers.tick(24 * 3_600_000);
     host.litellm = { 'claude-haiku-4-5': { litellm_provider: 'anthropic', input_cost_per_token: 2e-6, output_cost_per_token: 3e-6 } };
     await host.sync();

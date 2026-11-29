@@ -140,13 +140,15 @@ class Board {
     this.source = { source: 'machine', sourceId: id, legacy };
     this.save('source.json', this.source);
   }
-  // 价格表：上次拉到的缓存和上次尝试的时刻都在 `prices.json`（`{ attemptedAt, rules, fetchedAt, table }`），没有缓存就用内置快照。
-  // 按旧规则筛的缓存（rules 不是 PRICE_RULES）照用、连同它的规则版本原样留着，直到按新规则拉成功才换掉；它不认上次尝试的时刻，每次启动都重拉。
+  // 价格表：上次拉到的缓存和上次尝试都在 `prices.json`（`{ attemptedAt, attemptedRules, rules, fetchedAt, table }`），没有缓存就用内置快照。
+  // 按旧规则筛的缓存（rules 不是 PRICE_RULES）照用、连同它的规则版本原样留着，直到按新规则拉成功才换掉；
+  // 还没按新规则尝试过（attemptedRules 不是 PRICE_RULES，即刚升级）就不认上次尝试的时刻，启动即拉；按新规则试过的照样一天最多一次。
   loadPrices() {
     const saved = this.dir ? readJson(join(this.dir, 'prices.json'), null) : null;
     const cached = Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object';
     this.priceRules = cached ? saved.rules ?? null : null;
-    this.priceAttemptAt = cached && this.priceRules !== PRICE_RULES ? null : Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
+    const upgrading = cached && this.priceRules !== PRICE_RULES && saved.attemptedRules !== PRICE_RULES;
+    this.priceAttemptAt = upgrading ? null : Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
     if (cached) return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
     return { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
   }
@@ -162,7 +164,7 @@ class Board {
     if (this.stopped) return;
     const got = Object.keys(table).length > 0;
     if (got) { this.prices = { source: 'litellm', fetchedAt: Date.now(), table }; this.priceRules = PRICE_RULES; }
-    this.save('prices.json', { attemptedAt: this.priceAttemptAt, ...(this.prices.source === 'litellm' && { ...(this.priceRules !== null && { rules: this.priceRules }), fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
+    this.save('prices.json', { attemptedAt: this.priceAttemptAt, attemptedRules: PRICE_RULES, ...(this.prices.source === 'litellm' && { ...(this.priceRules !== null && { rules: this.priceRules }), fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
     if (got) await this.project();
   }
   save(name, value) {
