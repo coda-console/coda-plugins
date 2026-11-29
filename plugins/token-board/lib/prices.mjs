@@ -6,8 +6,10 @@
 import { DAY_ARCHIVE_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
 
 export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
-// 只取官方厂商的条目：azure、bedrock、vertex_ai、openrouter、perplexity 这类转售或代理的价格不算数。
+// 官方厂商：同一型号有它们的条目就只用它们的价，azure、bedrock、vertex_ai、openrouter、perplexity 这类转售或代理的价只在没有官方价时兜底。
 export const OFFICIAL_PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai', 'deepseek', 'moonshot', 'zai', 'dashscope', 'mistral'];
+// LiteLLM 价目表里说明各字段写法的占位条目，不是型号。
+const PLACEHOLDER = 'sample_spec';
 // 按型号名补厂商前缀试时的顺序（anthropic、openai 的键没有前缀）。
 const KEY_PREFIXES = ['gemini/', 'xai/', 'deepseek/', 'moonshot/', 'zai/', 'dashscope/', 'mistral/'];
 const DATE_SUFFIX = /(?:[-@]\d{8}|-\d{4}-\d{2}-\d{2})$/;
@@ -15,7 +17,7 @@ const DATE_SUFFIX = /(?:[-@]\d{8}|-\d{4}-\d{2}-\d{2})$/;
 // 每 Token 美元 → 每百万 Token 美元（去掉浮点尾巴）；不是非负数就是 null。
 const perMillion = value => (typeof value === 'number' && value >= 0 ? Number((value * 1e6).toPrecision(10)) : null);
 
-/** LiteLLM 原始价目表 → 价格表：只留官方厂商的条目；input 或 output 缺价的丢掉，缓存读、缓存写缺价按 0。 */
+/** LiteLLM 原始价目表 → 官方价格表：只留官方厂商的条目；input 或 output 缺价的丢掉，缓存读、缓存写缺价按 0。 */
 export function officialTable(raw) {
   const table = {};
   for (const [key, entry] of Object.entries(raw ?? {})) {
@@ -24,6 +26,41 @@ export function officialTable(raw) {
     if (input !== null && output !== null) table[key] = [input, output, cacheRead ?? 0, cacheWrite ?? 0];
   }
   return table;
+}
+
+// 一组报价的中位数（偶数个取中间两个的平均）。
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b), middle = sorted.length >> 1;
+  return Number((sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2).toPrecision(10));
+}
+
+/**
+ * 转售商兜底价：按官方表（officialTable 的结果）走完 resolvePrice 的四步仍查不到的型号名（键里最后一个 `/` 之后的部分），
+ * 取它在各转售商条目里的报价中位数。input、output 都有价的条目才算一家报价；四项各取各的中位数，缓存价缺失的条目不参与那一项，全都缺就按 0。
+ * 键是这个裸型号名，所以 resolvePrice 不用改：官方四步都没命中时，去前缀那一步正好落到这里。
+ */
+export function resaleTable(raw, official) {
+  const quotes = new Map();
+  for (const [key, entry] of Object.entries(raw ?? {})) {
+    if (key === PLACEHOLDER || !entry || OFFICIAL_PROVIDERS.includes(entry.litellm_provider)) continue;
+    const quote = [entry.input_cost_per_token, entry.output_cost_per_token, entry.cache_read_input_token_cost, entry.cache_creation_input_token_cost].map(perMillion);
+    if (quote[0] === null || quote[1] === null) continue;
+    const bare = key.slice(key.lastIndexOf('/') + 1);
+    if (!quotes.has(bare)) quotes.set(bare, []);
+    quotes.get(bare).push(quote);
+  }
+  const table = {};
+  for (const [bare, list] of quotes) {
+    if (resolvePrice(bare, official)) continue;
+    table[bare] = [0, 1, 2, 3].map(field => { const values = list.map(quote => quote[field]).filter(value => value !== null); return values.length ? median(values) : 0; });
+  }
+  return table;
+}
+
+/** 拉到的价目表 → 模块用的价格表：官方条目，加上只有转售商报价的型号的兜底价（resaleTable）。 */
+export function priceTable(raw) {
+  const official = officialTable(raw);
+  return { ...official, ...resaleTable(raw, official) };
 }
 
 function lookup(name, table) {

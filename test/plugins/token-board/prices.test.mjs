@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { OFFICIAL_PROVIDERS, buildPriceRecord, costOf, mergePrices, officialTable, resolvePrice, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
+import { OFFICIAL_PROVIDERS, buildPriceRecord, costOf, mergePrices, officialTable, priceTable, resaleTable, resolvePrice, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { buildArchiveBodies, buildTodayBody } from '../../../plugins/token-board/lib/usage.mjs';
 import { A, B, DAY, NOW, X, Y, bucket, mirrorToday, stateOf, usageOf } from './boards.mjs';
@@ -73,6 +73,44 @@ test('resolvePrice：只有转售商有的、组名、没见过的型号、缺�
   for (const name of ['deepseek-v4.1-flash', 'group/ds-flash', 'coda-models.s-magpie-openai-4795cd5415/group/ds-flash', 'unknown-x', 'gpt-no-output', 'gpt-no-input', 'gpt-6.2-image', 'sample_spec', '', '__proto__', 'constructor']) {
     assert.equal(resolvePrice(name, table), null, name);
   }
+});
+
+test('resaleTable：只给官方四步查不到的型号名兜底，键是裸型号名；同名下有官方价的（含加厂商前缀、去日期后缀才对上的）不兜底', () => {
+  assert.deepEqual(resaleTable(LITELLM, table), { 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0], 'claude-opus-5-5-bedrock': [8, 80, 0, 0] });
+  assert.deepEqual(priceTable(LITELLM), { ...table, ...resaleTable(LITELLM, table) });
+  const official = { 'xai/grok-4.7': [2, 6, 0.5, 0], 'claude-opus-5-5': [4, 20, 0.2, 5] };
+  const raw = { 'azure_ai/grok-4.7': { litellm_provider: 'azure_ai', input_cost_per_token: 9e-6, output_cost_per_token: 9e-5 },
+    'bedrock/claude-opus-5-5-20261015': { litellm_provider: 'bedrock', input_cost_per_token: 9e-6, output_cost_per_token: 9e-5 } };
+  assert.deepEqual(resaleTable(raw, official), {});
+  assert.deepEqual(resaleTable(undefined, {}), {});
+});
+
+test('resaleTable：四项各取转售商报价的中位数（奇数个取中间、偶数个取中间两个的平均），离谱的报价带不偏；缺 input 或 output 的不算一家；缓存价缺失的不参与那一项，全缺按 0', () => {
+  const quote = (provider, input, output, cacheRead, cacheWrite) => ({ litellm_provider: provider, input_cost_per_token: input, output_cost_per_token: output,
+    ...(cacheRead === undefined ? {} : { cache_read_input_token_cost: cacheRead }), ...(cacheWrite === undefined ? {} : { cache_creation_input_token_cost: cacheWrite }) });
+  const raw = {
+    // 奇数个，其中一家输入报 $0.01（如 coralbricks）
+    'coralbricks/m-odd': quote('coralbricks', 1e-8, 1.2e-6, 0, 9e-8),
+    'tencent/m-odd': quote('tencent', 3e-7, 1.2e-6, 6e-9),
+    'inferenceapis/m-odd': quote('inferenceapis', 4e-7, 1.6e-6, 1e-8),
+    'broken/m-odd': { litellm_provider: 'broken', input_cost_per_token: 9e-5 },
+    // 偶数个
+    'a/m-even': quote('a', 1e-6, 4e-6), 'b/m-even': quote('b', 2e-6, 4e-6), 'c/m-even': quote('c', 3e-6, 8e-6), 'd/m-even': quote('d', 1e-5, 8e-6),
+    // LiteLLM 的说明占位条目不是型号
+    sample_spec: { litellm_provider: 'one of https://docs.litellm.ai/docs/providers', input_cost_per_token: 0, output_cost_per_token: 0 },
+  };
+  assert.deepEqual(resaleTable(raw, {}), { 'm-odd': [0.3, 1.2, 0.006, 0.09], 'm-even': [2.5, 6, 0, 0] });
+});
+
+test('resolvePrice（官方价加兜底价）：官方价优先，转售商同名的报价不取；只有转售商报价的按兜底价，去前缀、去日期后缀照样对得上；都没有仍是 null', () => {
+  const full = priceTable(LITELLM);
+  assert.deepEqual(resolvePrice('gpt-6.2-sol', full), [2, 10, 0.1, 2.5]);
+  assert.deepEqual(resolvePrice('azure_ai/grok-4.7', full), [2, 6, 0.5, 0]);
+  assert.deepEqual(resolvePrice('claude-opus-5-5', full), [4, 20, 0.2, 5]);
+  for (const name of ['deepseek-v4.1-flash', 'openrouter/deepseek/deepseek-v4.1-flash', 'coda-models.s-magpie-openai-4795cd5415/group/deepseek-v4.1-flash', 'deepseek-v4.1-flash-20261015']) {
+    assert.deepEqual(resolvePrice(name, full), [0.1, 0.2, 0, 0], name);
+  }
+  for (const name of ['group/ds-flash', 'unknown-x', 'gpt-no-output', 'sample_spec']) assert.equal(resolvePrice(name, full), null, name);
 });
 
 const rowsOf = names => Object.fromEntries(names.map(name => [name, [1, 2, 3, 4]]));

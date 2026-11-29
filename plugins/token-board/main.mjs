@@ -13,7 +13,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PRICE_URL, buildPriceRecord, officialTable, usedModels } from './lib/prices.mjs';
+import { PRICE_URL, buildPriceRecord, priceTable, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
@@ -30,6 +30,8 @@ export const CURVE_INTERVAL_MS = 60_000;
 export const MIRROR_DEBOUNCE_MS = 800;
 export const PRICE_REFRESH_MS = DAY_MS;
 export const PRICE_TIMEOUT_MS = 60_000;
+// 缓存的价格表是按哪一版规则从价目表筛出来的；规则变了（2：加了转售商兜底价），旧缓存作废，启动就重拉。
+export const PRICE_RULES = 2;
 const CURVE_HOURS = 48;
 // 目录里一条记录不超过 64 KiB（含持有方、ID 等外壳）；replace 一条超限整份都写不进去，所以镜像来的记录按 spec 的序列化大小留足余量。
 const MAX_RECORD_BYTES = 62 * 1024;
@@ -138,11 +140,13 @@ class Board {
     this.source = { source: 'machine', sourceId: id, legacy };
     this.save('source.json', this.source);
   }
-  // 价格表：上次拉到的缓存和上次尝试的时刻都在 `prices.json`（`{ attemptedAt, fetchedAt, table }`），没有缓存就用内置快照。
+  // 价格表：上次拉到的缓存和上次尝试的时刻都在 `prices.json`（`{ attemptedAt, rules, fetchedAt, table }`），没有缓存就用内置快照。
+  // 按旧规则筛的缓存（rules 不是 PRICE_RULES）当没有，也不认它的尝试时刻，启动就重拉。
   loadPrices() {
     const saved = this.dir ? readJson(join(this.dir, 'prices.json'), null) : null;
-    const cached = Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object';
-    this.priceAttemptAt = Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
+    const outdated = Boolean(saved?.table) && saved.rules !== PRICE_RULES;
+    const cached = !outdated && Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object';
+    this.priceAttemptAt = outdated ? null : Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
     if (cached) return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
     return { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
   }
@@ -153,12 +157,12 @@ class Board {
     let table = {};
     try {
       const response = await this.fetch(PRICE_URL, { signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
-      if (response.ok) table = officialTable(await response.json());
+      if (response.ok) table = priceTable(await response.json());
     } catch {}
     if (this.stopped) return;
     const got = Object.keys(table).length > 0;
     if (got) this.prices = { source: 'litellm', fetchedAt: Date.now(), table };
-    this.save('prices.json', { attemptedAt: this.priceAttemptAt, ...(this.prices.source === 'litellm' && { fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
+    this.save('prices.json', { attemptedAt: this.priceAttemptAt, ...(this.prices.source === 'litellm' && { rules: PRICE_RULES, fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
     if (got) await this.project();
   }
   save(name, value) {

@@ -12,8 +12,8 @@ import { pointProblem } from '@coda-console/protocol/validate';
 import { buildArchiveBodies, buildTodayBody, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
-import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
-import { PRICE_URL, officialTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
+import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_RULES, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
+import { PRICE_URL, officialTable, priceTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
 import { LITELLM } from './litellm.mjs';
 
 // 价目表的 fetch 由测试注入（绝不访问真实网络）：每个假宿主一个，默认是离线。
@@ -1565,10 +1565,10 @@ test('重启后好友插件还没就绪（service_unavailable）：旧镜像和�
 
 const pricesOf = host => host.written.find(item => item.key === 'prices')?.spec;
 const BUILTIN = JSON.parse(readFileSync(new URL('../../../plugins/token-board/lib/prices-builtin.json', import.meta.url), 'utf8'));
-const cacheAt = (state, fetchedAt, table) => writeFileSync(join(state, 'prices.json'), JSON.stringify({ fetchedAt, table }));
+const cacheAt = (state, fetchedAt, table, extra = { rules: PRICE_RULES }) => writeFileSync(join(state, 'prices.json'), JSON.stringify({ ...extra, fetchedAt, table }));
 const named = (at, model) => bucket(at, { model });
 
-test('价目表：启动后拉一次（带 60 秒超时），只留官方厂商，缓存进状态目录；价格记录只含榜单上出现过且查得到价的型号', async t => {
+test('价目表：启动后拉一次（带 60 秒超时），官方价加转售商兜底价缓存进状态目录；价格记录只含榜单上出现过且查得到价的型号', async t => {
   freeze(t);
   const timeout = mock.method(AbortSignal, 'timeout');
   t.after(() => timeout.mock.restore());
@@ -1584,10 +1584,10 @@ test('价目表：启动后拉一次（带 60 秒超时），只留官方厂商�
   assert.ok(host.fetches[0].options.signal instanceof AbortSignal);
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [PRICE_TIMEOUT_MS]);
   assert.equal(PRICE_TIMEOUT_MS, 60_000);
-  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, fetchedAt: now, table: officialTable(LITELLM) });
-  // 键是榜单上的型号名（带日期后缀、前缀的照原样）；查不到价的（转售商独有的、组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, rules: PRICE_RULES, fetchedAt: now, table: priceTable(LITELLM) });
+  // 键是榜单上的型号名（带日期后缀、前缀的照原样）；只有转售商报价的取中位数兜底；查不到价的（组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
   assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now,
-    models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'xai/grok-4.7': [2, 6, 0.5, 0] } });
+    models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'xai/grok-4.7': [2, 6, 0.5, 0] } });
   assert.equal(resolvePrice('xai/grok-4.7', officialTable(LITELLM)).join('/'), '2/6/0.5/0');
 });
 
@@ -1621,7 +1621,7 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
     await host.boot();
     assert.equal(host.fetches.length, 1);
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: old, models: { 'claude-opus-5-5': [1, 2, 3, 4] } });
-    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, fetchedAt: old, table: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '缓存原样留着，记下这次尝试');
+    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, rules: PRICE_RULES, fetchedAt: old, table: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '缓存原样留着，记下这次尝试');
     host.litellm = LITELLM;
     mock.timers.tick(23 * 3_600_000);
     await host.sync();
@@ -1632,6 +1632,20 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-opus-5-5': [4, 20, 0.2, 5] } });
     deactivate();
   }
+});
+
+test('价目表：旧规则筛出的缓存（0.10.0 没有转售商兜底价、没写 rules）作废：不到 24 小时也在启动时重拉', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), earlier = now - 2 * 3_600_000;
+  cacheAt(state, earlier, officialTable(LITELLM), { attemptedAt: earlier });
+  const host = fake({ state, usage: [named(at, 'deepseek-v4.1-flash')] });
+  host.litellm = LITELLM;
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.fetches.length, 1, '旧缓存不算，重拉');
+  assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
+  assert.equal(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).rules, PRICE_RULES);
+  deactivate();
 });
 
 test('价目表：重启后上次尝试的时刻还在：失败过的不到 24 小时不再请求', async t => {
