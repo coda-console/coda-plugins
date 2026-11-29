@@ -2,7 +2,7 @@
 // 不带 machine 的 `coda.watch` 把视图里各台的记录都给了：本机用量、这台的状态、镜像来的好友记录；第一次 watch 给完才画第一屏，
 // 之后只在记录变化时重画（合到一帧）。时间窗按看页面这台设备的当地时间，用 rangeWindow 算；每次打开都从「今天」开始。
 // 「我」卡片与好友榜之间的趋势图是 summarize 给的累计 Token（`trend`），用 SVG 画；拖动时只改浮层和竖线，不重画页面。
-// 页面最下面的分享开关是对每台的状态记录调 `set-share`；金额由各台的价格记录经 mergePrices 合成价格表后交给 summarize 折算。模型名等外来文字只经 textContent / 文本节点渲染，从不拼进 innerHTML。
+// 页面没有分享开关（分享在插件设置里开关），最下面只写要人处理的提示；金额由各台的价格记录经 mergePrices 合成价格表后交给 summarize 折算。模型名等外来文字只经 textContent / 文本节点渲染，从不拼进 innerHTML。
 import { summarize } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
 import { cleanText, rangeWindow } from '../lib/usage.mjs';
@@ -18,7 +18,7 @@ const UNFINISHED = { needs_cert: '等代签证书续签', queued: '已排队，�
 
 let range = 'today';
 let ready = false, queued = false, loadError = null;
-let states = [], failures = [], acting = false, showAll = false, openError = null, prices = {}, highlight = null;   // highlight：点中的榜单行的线（行的作者；没有榜单行时的本机线是 ME）
+let states = [], showAll = false, openError = null, prices = {}, highlight = null;   // highlight：点中的榜单行的线（行的作者；没有榜单行时的本机线是 ME）
 const records = new Map();   // `<持有方>\n<记录 ID>` → 目录条目
 const expanded = new Set();
 
@@ -77,16 +77,6 @@ coda.on?.('header', ({ id }) => {
   range = id; showAll = false;
   render();
 });
-// 对视图里每台的状态记录调 set-share；失败的写在页脚，记录没变，开关回到记录说的样子。
-async function setShare(on) {
-  const targets = states;
-  acting = true; failures = [];
-  render();
-  await Promise.all(targets.map(state => Promise.resolve().then(() => coda.call({ kind: KIND, id: state.id }, 'set-share', { on })).catch(() => { failures.push(state.machine); })));
-  acting = false;
-  render();
-}
-
 // ——— 画面 ———
 function render() {
   const { from, to } = rangeWindow(range, Date.now());
@@ -249,28 +239,14 @@ function entry(e, color) {
     open ? h('div', { class: 'detail' }, e.models.length ? modelList(e.models, e.totalTokens, e.author, Infinity) : h('p', { class: 'empty' }, '没有模型明细')) : null);
 }
 
-// 页面最下面一张卡：分享开关，下面是要人处理的提示（证书过期、同步出错、开关没改成、撤回没完成）。
+// 页面最下面只写要人处理的提示（读不到记录、打不开好友页、证书过期、同步出错、撤回没完成），没有就什么都不画。
 function bottom() {
   const lines = [];
   if (loadError) lines.push(`读不到记录：${loadError}`);
   if (openError) lines.push(`打不开好友页：${openError}`);
   if (states.some(state => state.share && state.syncState === 'needs_cert')) lines.push('代签证书已过期，打开 Coda 续签后自动补发');
   for (const state of states) if (state.error) lines.push(`${state.machine} 同步出错：${state.error}`);
-  for (const machine of failures) lines.push(`${machine} 没连上，没有改`);
   // 关了分享，撤回没完成的写原因，出错的写是哪台。
-  const pending = [...new Set(states.filter(state => state.withdrawal).map(state => `${state.withdrawal.state === 'error' ? `${state.machine} ` : ''}已关闭分享，已发布的记录还没撤回完：${UNFINISHED[state.withdrawal.state] ?? state.withdrawal.error}`))];
-  lines.push(...pending);
-  if (!states.length && !lines.length) return null;
-  return h('div', { class: 'bottom' }, states.length ? shareRow(pending.length > 0) : null, lines.length ? h('div', { class: 'foot' }, lines.map(text => h('span', { class: 'warn' }, text))) : null);
-}
-
-// 各台的状态记录都开着才算开；部分台还开着写是哪几台；全关了而撤回没做完时不说「好友看不到」，原因写在下面的提示里。
-function shareRow(unfinished) {
-  const on = states.every(state => state.share);
-  const at = Math.max(...states.filter(state => state.share).map(state => state.lastSyncAt ?? 0));
-  const sharing = states.filter(state => state.share);
-  const note = on ? (at ? `${clock(at)} 已同步` : null) : sharing.length ? `${sharing.map(state => shown(state.machine)).join('、')} 还在分享` : unfinished ? null : '好友看不到你的用量';
-  return h('div', { class: 'share' },
-    h('div', { class: 'txt' }, h('div', { id: 'share-title' }, '向好友分享我的用量'), note ? h('div', { class: 'secondary' }, note) : null),
-    h('button', { class: 'switch', role: 'switch', 'aria-labelledby': 'share-title', 'aria-checked': on ? 'true' : 'false', disabled: acting, onclick: () => { if (!acting) setShare(!on); } }));
+  lines.push(...new Set(states.filter(state => state.withdrawal).map(state => `${state.withdrawal.state === 'error' ? `${state.machine} ` : ''}已关闭分享，已发布的记录还没撤回完：${UNFINISHED[state.withdrawal.state] ?? state.withdrawal.error}`)));
+  return lines.length ? h('div', { class: 'foot' }, lines.map(text => h('span', { class: 'warn' }, text))) : null;
 }

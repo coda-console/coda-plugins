@@ -136,7 +136,7 @@ test('分层的型号行跨来源合并：同一型号名下的请求项相加�
   assert.deepEqual(summary.board.entries.find(entry => entry.author === B).models.map(model => [model.model, model.totalTokens, model.turns]), [['gpt-5-2025', 100, 1]]);
 });
 
-test('状态记录原样交给页面：带机器名和记录 ID，页面用它画开关与页脚、对它调 set-share', () => {
+test('状态记录原样交给页面：带机器名和记录 ID，页面用它写页脚提示', () => {
   const state = stateOf(Y, { author: A, share: false, syncState: 'disabled', lastSyncAt: 5, error: '出错' });
   const { states } = summarize([state], WINDOW);
   assert.deepEqual(states, [{ id: state.id, owner: 'y', machine: 'rig', record: 'state', share: false, syncState: 'disabled', lastSyncAt: 5, error: '出错', withdrawal: null, author: A, friends: [] }]);

@@ -1,5 +1,5 @@
 // 页面：目录聚合视图，只用不带 machine 的 watch 读目录里的记录；等第一次 watch 给完才画第一屏，不发消息、不逐台读；
-// 时间窗按看页面这台的当地时间，每次打开从「今天」起；分享开关对每台的状态记录调 set-share。
+// 时间窗按看页面这台的当地时间，每次打开从「今天」起；页面没有分享开关（分享在插件设置里开关）。
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { deferred, flush, openPage } from '../view-dom.mjs';
@@ -100,41 +100,24 @@ test('没分享的好友不进排名，只写一行；没有好友（没装好�
   assert.ok(!alone.page.text().includes('没有分享的好友'));
 });
 
-const switchOf = page => page.all(n => n.attrs?.role === 'switch')[0];
-const shareText = page => page.all(n => n.attrs?.class === 'share')[0]?.children[0].children.map(c => c.textContent);
-
-test('页面最下面的分享开关：开着写同步时刻，关着写好友看不到，部分台开着算关；视图里没有状态记录就没有这一行', async t => {
+test('页面没有分享开关：不论各台开没开分享，最下面都没有开关和分享状态，也不调任何操作；没有要人处理的提示就什么都不画', async t => {
   const at = Date.UTC(2026, 10, 20, 3, 30);
-  let { page } = await open(t, [stateOf(X, { author: A, lastSyncAt: at }), stateOf(Y, { author: A, lastSyncAt: at - 60_000 })]);
-  assert.deepEqual(shareText(page), ['向好友分享我的用量', '03:30 已同步']);
-  assert.equal(switchOf(page).attrs['aria-checked'], 'true');
-  assert.equal(switchOf(page).tag, 'button');
-  assert.deepEqual(texts(page, 'foot'), [], '没有要人处理的提示就没有灰字');
-  ({ page } = await open(t, [stateOf(X, { author: A }), stateOf(Y, { author: A })]));
-  assert.deepEqual(shareText(page), ['向好友分享我的用量'], '没同步过就不写时间');
-  ({ page } = await open(t, [stateOf(X, { author: A, share: false, syncState: 'disabled' })]));
-  assert.deepEqual(shareText(page), ['向好友分享我的用量', '好友看不到你的用量']);
-  assert.equal(switchOf(page).attrs['aria-checked'], 'false');
-  ({ page } = await open(t, [stateOf(X, { author: A, lastSyncAt: at }), stateOf(Y, { author: A, share: false, syncState: 'disabled' })]));
-  assert.equal(switchOf(page).attrs['aria-checked'], 'false', '各台都开着才算开');
-  assert.deepEqual(shareText(page), ['向好友分享我的用量', 'Mac 还在分享'], '部分台开着写是哪几台，不写好友看不到');
-  const title = page.all(n => n.attrs?.id)[0];
-  assert.equal(title.textContent, '向好友分享我的用量');
-  assert.equal(switchOf(page).attrs['aria-labelledby'], title.attrs.id, '开关的可访问名称指向标题');
-  ({ page } = await open(t, [stateOf(X, { author: A }), stateOf(Y, { author: A, share: false, syncState: 'disabled' }), stateOf({ id: 'z', name: 'Studio' }, { author: A })]));
-  assert.deepEqual(shareText(page), ['向好友分享我的用量', 'Mac、Studio 还在分享']);
-  ({ page } = await open(t, []));
-  assert.equal(switchOf(page), undefined);
-  assert.equal(page.all(n => n.attrs?.class === 'share').length, 0);
+  for (const entries of [[stateOf(X, { author: A, lastSyncAt: at }), stateOf(Y, { author: A })], [stateOf(X, { author: A, share: false, syncState: 'disabled' })],
+    [stateOf(X, { author: A, lastSyncAt: at }), stateOf(Y, { author: A, share: false, syncState: 'disabled' })], []]) {
+    const { page, log } = await open(t, entries);
+    assert.equal(page.all(n => n.attrs?.role === 'switch').length, 0);
+    for (const gone of ['向好友分享我的用量', '已同步', '还在分享', '好友看不到你的用量', '正在向好友分享', '没有分享，好友看不到']) assert.ok(!page.text().includes(gone), gone);
+    assert.deepEqual(texts(page, 'foot'), []);
+    assert.deepEqual(log.calls, []);
+  }
 });
 
-test('页脚只留要人处理的提示：证书过期、同步出错各一行；原来的「正在向好友分享」「没有分享」两句由开关代替，不再重复', async t => {
+test('页脚只留要人处理的提示：证书过期、同步出错各一行', async t => {
   const at = Date.UTC(2026, 10, 20, 3, 30);
   let { page } = await open(t, [stateOf(X, { author: A, lastSyncAt: at })]);
   for (const gone of ['正在向好友分享', '没有分享，好友看不到']) assert.ok(!page.text().includes(gone), gone);
   ({ page } = await open(t, [stateOf(X, { author: A, share: true, syncState: 'needs_cert' }), stateOf(Y, { author: A, syncState: 'error', error: '发布 x 失败：网关拒绝了这条' })]));
   assert.deepEqual(page.all(n => n.attrs?.class === 'warn').map(n => n.textContent), ['代签证书已过期，打开 Coda 续签后自动补发', 'rig 同步出错：发布 x 失败：网关拒绝了这条']);
-  assert.ok(switchOf(page));
   for (const gone of ['读取中', '不完整', '读不到', '需要更新', '零碎', '身份']) assert.ok(!page.text().includes(gone), gone);
 });
 
@@ -144,28 +127,6 @@ test('不再声明工具栏：没有 toolbar 声明，也不接 toolbar 事件',
     assert.deepEqual(log.toolbars, []);
     assert.equal(log.handlers.toolbar, undefined);
   }
-});
-
-test('点开关对每台的状态记录调 set-share（带记录，不选机器），调用期间开关禁用；某台失败，页脚写「<机器名> 没连上，没有改」', async t => {
-  const x = stateOf(X, { author: A }), y = stateOf(Y, { author: A });
-  const { page, log } = await open(t, [x, y], { failing: [y.id] });
-  assert.equal(switchOf(page).attrs.disabled, undefined);
-  switchOf(page).fire('click');
-  assert.notEqual(switchOf(page).attrs.disabled, undefined, '调用期间禁用');
-  switchOf(page).fire('click');
-  await flush();
-  assert.deepEqual(log.calls.map(([record, operation, input, options]) => [record, operation, input, options]), [[{ kind: KIND, id: x.id }, 'set-share', { on: false }, undefined], [{ kind: KIND, id: y.id }, 'set-share', { on: false }, undefined]], '禁用时再点不重复调');
-  assert.equal(switchOf(page).attrs.disabled, undefined);
-  assert.ok(page.text().includes('rig 没连上，没有改') && !page.text().includes('Mac 没连上'));
-  assert.deepEqual(log.messages, []);
-  // 记录变了，开关跟着记录走；再按一次，上次的失败提示清掉。
-  feed(log, [{ ...x, spec: { ...x.spec, share: false, syncState: 'disabled' } }], 'MODIFIED');
-  await flush();
-  assert.equal(switchOf(page).attrs['aria-checked'], 'false');
-  log.calls.length = 0;
-  switchOf(page).fire('click');
-  await flush();
-  assert.deepEqual(log.calls.map(call => call[2]), [{ on: true }, { on: true }], '部分台开着算关，点一下全开');
 });
 
 test('「添加好友」：好友榜标题右边一个，点了打开好友页并带 add；没有好友的空状态也有，打不开写在页脚', async t => {
@@ -367,7 +328,7 @@ test('watch 失败：写一行原因，不留空白页', async t => {
   assert.ok(page.text().includes('读不到记录：forbidden'));
 });
 
-test('关了分享、撤回没完成：不说「好友看不到」，页脚写「还没撤回完」和原因（出错的写明哪台）；撤完了才说好友看不到', async t => {
+test('关了分享、撤回没完成：页脚写「还没撤回完」和原因（出错的写明哪台）；撤完了页脚什么都不写', async t => {
   const unfinished = '已关闭分享，已发布的记录还没撤回完：';
   const off = withdrawal => stateOf(X, { author: A, share: false, syncState: 'disabled', withdrawal });
   let { page } = await open(t, [off({ state: 'needs_cert', error: null })]);
@@ -377,10 +338,9 @@ test('关了分享、撤回没完成：不说「好友看不到」，页脚写�
   assert.ok(texts(page, 'foot')[0].startsWith(unfinished) && !page.text().includes('好友看不到'));
   ({ page } = await open(t, [stateOf(X, { author: A, share: false, syncState: 'disabled' }), stateOf(Y, { author: A, share: false, syncState: 'disabled', withdrawal: { state: 'error', error: '未安装或未启用好友插件，无法撤回好友可见记录' } })]));
   assert.deepEqual(texts(page, 'foot'), [`rig ${unfinished}未安装或未启用好友插件，无法撤回好友可见记录`]);
-  assert.deepEqual(shareText(page), ['向好友分享我的用量'], '撤回没完成时开关下不写「好友看不到」');
   ({ page } = await open(t, [off(null)]));
   assert.deepEqual(texts(page, 'foot'), []);
-  assert.deepEqual(shareText(page), ['向好友分享我的用量', '好友看不到你的用量']);
+  assert.ok(!page.text().includes('好友看不到'));
 });
 
 test('展开：总数大于 0 而该型号只有回合（0 Token）时占比写 0%', async t => {

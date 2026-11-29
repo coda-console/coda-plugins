@@ -7,7 +7,7 @@
 // - 来源 ID 优先用 coda/machine@1 里本机的稳定 ID，读不到就沿用上次的，不会因为一时读不到换成新的随机 UUID；
 // - 关掉分享或手动撤回，就按本机 sourceId 筛出自己的记录，逐条（带 id）经网关撤回，好友不再看得到；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
-//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，只在 `set-share` 操作里开关分享。每种记录都是一份全集，用 `coda.replace` 整份交出；
+//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作：分享只在插件设置里开关。每种记录都是一份全集，用 `coda.replace` 整份交出；
 // - 价格：每天从 LiteLLM 的公开价目表拉一次（失败留着上一份，没有缓存用内置快照），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
@@ -173,16 +173,15 @@ class Board {
   start() {
     const { coda } = this;
     this.disposables.push(coda.views.register('board', { open: () => {} }));
-    this.disposables.push(coda.handle(KIND, 'set-share', async ({ on }) => {
-      this.setShare(on);
-      await this.reconcile();
-      return { share: this.share };
-    }));
     try {
       this.disposables.push(coda.settings.onChange(settings => {
         const before = this.share;
         this.applySettings(settings);
-        if (this.share !== before) this.reconcile().catch(() => {});
+        if (this.share === before) return;
+        // 开了就从头同步、清掉没撤完的记号；关了就撤回已发布的记录。
+        this.lastSync = null;
+        if (this.share) this.withdrawal = null;
+        this.reconcile().catch(() => {});
       }));
     } catch (e) { console.error('Token 消耗榜听不到设置变化：', message(e)); }
     // 设置在首跳里读，不阻塞 activate；首跳之后每 10 分钟同步一次、每分钟重算曲线。
@@ -216,7 +215,7 @@ class Board {
   }
   applySettings(settings) {
     const share = ((settings?.['token-board.share'] ?? settings?.share) ?? true) === true;
-    // 首次读取保留页面存下的选择。之后设置里的开关变化才覆盖页面选择。
+    // 分享只在插件设置里开关。0.11.0 之前页面开关存下的选择（prefs.json）在设置下次改动之前仍然算数，不让谁的分享在升级时悄悄变了。
     if (this.settings.share !== null && share !== this.settings.share && this.prefs.share !== undefined) { delete this.prefs.share; this.save('prefs.json', this.prefs); }
     this.settings = { share };
   }
@@ -228,12 +227,6 @@ class Board {
     if (this.gatewayAvailable === false) return 'no_gateway';
     if (!author) return 'no_identity';
     return this.lastSync?.author === author ? this.lastSync.state : 'pending';
-  }
-  setShare(on) {
-    this.lastSync = null;
-    this.prefs.share = on === true;
-    if (on === true) this.withdrawal = null;
-    this.save('prefs.json', this.prefs);
   }
 
   // ——— 目录里的记录 ———

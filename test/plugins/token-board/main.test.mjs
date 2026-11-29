@@ -201,8 +201,8 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     async curve() { held[CURVE_INTERVAL_MS]?.(); await host.settle(); },
     async friendsChanged() { for (const fn of [...host.watches]) fn({ type: 'MODIFIED', id: 'local', entry: {} }); },
     async debounced() { held[MIRROR_DEBOUNCE_MS]?.(); await host.settle(); },
-    // 页面（资源页里的）对这台状态记录调 set-share。
-    async setShare(on) { const result = await handlers.get('set-share')({ on }, { record: { kind: USAGE_PROTOCOL, id: 'state' } }); await host.settle(); return result; },
+    // 分享只在插件设置里开关：改设置，再让模块跑一轮（还没启动就启动），等它做完。
+    async setShare(on) { await host.change({ 'token-board.share': on === true }); if (booted) await host.sync(); else await host.boot(); return { share: host.state()?.share }; },
     state: () => host.written.find(item => item.key === 'state')?.spec,
     usageRecords: () => host.written.filter(item => item.spec.record === 'usage').map(item => item.spec),
     mirrored: () => host.written.filter(item => item.spec.record === 'mirror').map(item => item.spec),
@@ -353,21 +353,34 @@ test('设置里把分享打开 / 关掉，模块跟着发布 / 撤回；别的�
   assert.equal(host.state().share, false);
 });
 
-test('页面上临时切的分享开关，被设置里的改动盖过', async t => {
+test('0.11.0 之前页面开关存下的选择（prefs.json）在设置下次改动之前仍然算数；设置一改就以设置为准，模块不再写这个选择', async t => {
   const state = mkdir(t);
+  writeFileSync(join(state, 'prefs.json'), JSON.stringify({ share: true }));
   const host = fake({ state, settings: { 'token-board.share': false }, usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
-  const page = host.open();
-  page.tell({ type: 'hello' });
-  await page.waitFor('status');
-  page.tell({ type: 'set-share', on: true });
-  await host.settle();
-  assert.equal(page.last('status').share, true);
-  assert.equal(JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')).share, true);
+  await host.boot();
+  assert.equal(host.state().share, true, '升级后照旧开着，不悄悄变');
   await host.change({ 'token-board.share': true });
   await host.settle();
-  assert.equal(page.last('status').share, true);
-  assert.equal(existsSync(join(state, 'prefs.json')) && 'share' in JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')), false, '设置里改了，以设置为准，页面存的选择作废');
+  assert.equal(host.state().share, true);
+  assert.equal('share' in JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')), false, '设置改了，旧的选择作废');
+  await host.change({ 'token-board.share': false });
+  await host.settle();
+  assert.equal(host.state().share, false);
+  assert.equal('share' in JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')), false, '之后只听设置，不再写 prefs');
+});
+
+test('协议没有操作：页面不能开关分享，模块也不注册 set-share', async t => {
+  const manifest = JSON.parse(readFileSync(new URL('../../../plugins/token-board/package.json', import.meta.url), 'utf8'));
+  const protocol = manifest.contributes.protocols[0];
+  assert.deepEqual(protocol.operations, {});
+  assert.deepEqual(Object.keys(protocol.permissions), ['read']);
+  assert.deepEqual(manifest.uses['token-board/usage@1'], ['read']);
+  const host = fake({ state: mkdir(t) }), registered = [], handle = host.coda.handle;
+  host.coda.handle = (kind, operation, fn) => { registered.push(operation); return handle(kind, operation, fn); };
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(registered, []);
 });
 
 test('默认开启后，重启仍尊重页面保存的关闭选择；别的设置变了不恢复分享', async t => {
@@ -984,7 +997,7 @@ test('本机曲线每分钟重算一次，只查最近 48 小时的桶；日归�
   assert.equal(host.usageRecords().find(spec => spec.kind === dayKind).body.days[new Date(at).toISOString().slice(0, 10)].claude.reduce((n, row) => n + row.n[0], 0), 50);
 });
 
-test('set-share：开就同步，关就撤回；写进这台的状态；设置里再改以设置为准', async t => {
+test('插件设置里开关分享：开就同步，关就撤回；写进这台的状态', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
   const host = fake({ state, settings: { 'token-board.share': false }, usage: [bucket(at)] });
@@ -1256,7 +1269,7 @@ test('零直接访问 coda/accord@1：整套发布、榜单、撤回流程只碰
   const dir = new URL('../../../plugins/token-board/', import.meta.url);
   for (const file of ['main.mjs', 'lib/usage.mjs', 'view/app.mjs', 'package.json']) assert.ok(!readFileSync(new URL(file, dir), 'utf8').includes('coda/accord@1'), file);
   const manifest = JSON.parse(readFileSync(new URL('package.json', dir), 'utf8'));
-  assert.deepEqual(manifest.uses, { 'coda/usage@1': ['read'], 'coda/machine@1': ['read'], [USAGE_PROTOCOL]: ['read', 'share'] });
+  assert.deepEqual(manifest.uses, { 'coda/usage@1': ['read'], 'coda/machine@1': ['read'], [USAGE_PROTOCOL]: ['read'] });
   assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [SAME]: ['read'] });
   assert.equal(manifest.extensionDependencies, undefined);
 });

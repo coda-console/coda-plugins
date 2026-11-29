@@ -19,7 +19,7 @@
   "uses": {
     "coda/usage@1": ["read"],
     "coda/machine@1": ["read"],
-    "token-board/usage@1": ["read", "share"]
+    "token-board/usage@1": ["read"]
   },
   "optionalUses": {
     "friends/social@1": ["read", "publish"],
@@ -148,31 +148,9 @@
           ]
         },
         "status": { "type": "object", "additionalProperties": false },
-        "operations": {
-          "set-share": {
-            "description": "开启或关闭这台机器向好友分享用量：开启就同步一次，关闭就撤回已发布的记录。",
-            "input": {
-              "type": "object",
-              "required": ["on"],
-              "properties": {
-                "on": { "type": "boolean" }
-              },
-              "additionalProperties": false
-            },
-            "result": {
-              "type": "object",
-              "required": ["share"],
-              "properties": {
-                "share": { "type": "boolean" }
-              },
-              "additionalProperties": false
-            },
-            "idempotent": true
-          }
-        },
+        "operations": {},
         "permissions": {
-          "read": { "title": "读各台机器的 Token 用量、分享状态与镜像的好友记录", "read": true },
-          "share": { "title": "开启或关闭这台机器向好友分享用量", "operations": ["set-share"] }
+          "read": { "title": "读各台机器的 Token 用量、分享状态与镜像的好友记录", "read": true }
         }
       }
     ],
