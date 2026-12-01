@@ -36,10 +36,11 @@
 
     <userTask id="report" name="交上改动" coda:wake="false" coda:noteLabel="写给用户的改动汇报">
       <documentation>这次用简易开发：你自己把这次的改动做完，流程推送、跑项目检查、请{{if inputs.reviewer = null then "评审方" else " " + inputs.reviewer.agent + " "}}评审，用户验收、批准后合并。
-把改动提交到分支 {{lane.branch}}（不用推送、不用开 PR），再答复。{{if lane.made = true then "这条分支是流程从 " + lane.base + " 的最新提交替你开的，在仓库 " + lane.repo + " 里：在那里用 git worktree add 开你自己的工作树，改动提交到这条分支。" else ""}}备注必填，是写给用户的改动汇报，会放在 PR 描述和批准卡最上面。约 8 行以内，只写用户能感知的变化和动到的端，不放实现细节、测试数量、文件清单，不贴代码：
-做了什么
+把改动提交到分支 {{lane.branch}}（不用推送、不用开 PR），再答复。{{if lane.made = true then "这条分支是流程从 " + lane.base + " 的最新提交替你开的，在仓库 " + lane.repo + " 里：在那里用 git worktree add 开你自己的工作树，改动提交到这条分支。" else ""}}备注必填，是写给用户的改动汇报，会放在 PR 描述和批准卡最上面。约 8 行以内，只写用户能感知的变化和动到的端，不放实现细节、测试数量、文件清单，不贴代码；照下面的 Markdown 写，分节标题用 `###`：
+### 做了什么
 - …（3～5 条）
-需要你知道：…（风险、没做的、顺带改的；没有写「无」）
+### 需要你知道
+…（风险、没做的、顺带改的；没有写「无」）
 设备验收：{{if inputs.devices then "开启" else "未开启"}}。
 {{if push.feedback = null then "" else push.feedback}}</documentation>
       <extensionElements><coda:choice id="done" name="已提交" primary="true" note="required" /></extensionElements>
@@ -282,6 +283,8 @@
     <sequenceFlow id="joiners-approve" sourceRef="joiners" targetRef="approve" />
     <userTask id="approve" name="批准合并" coda:assignee="user" coda:status="检查通过：等你批准合并">
       <documentation>{{pr.summary}}
+
+---
 
 - **检查**：项目检查、合并前检查{{if github-checks.lines = null or github-checks.lines = "" then "" else "、GitHub 检查" + github-checks.lines}}
 - **PR**：{{pr.url}}</documentation>

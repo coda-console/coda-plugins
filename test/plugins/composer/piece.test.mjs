@@ -141,7 +141,7 @@ test('执行者从需求分支当前 head 开工；交付推到临时分支，�
   const card = f.run('review').outputs;
   assert.deepEqual({ ...card, answer: undefined, changes: undefined }, { session: 'worker-1', head, branch: BRANCH, temp: TEMP, tip: branchHead,
     checks: '此提交项目检查未通过。', feedback: '', returns: '0', review: '没填评审者，这一块不评审。', answer: undefined, changes: undefined });
-  assert.equal(card.changes, '改动：1 个文件 +1 -0\n- 根目录：1 个文件 +1 -0');
+  assert.equal(card.changes, '### 改动 · 1 个文件 `+1 -0`\n- 根目录：1 个文件 `+1 -0`');
 
   assert.equal(f.decide('revise', '删除多余封装'), 'revise');
   f.task('one', 'removed wrapper'); f.run('revise');
@@ -749,11 +749,11 @@ test('一位评审者：评审要求修改也直接出审查卡；一页结论�
     '小问题 2 条，原有问题 1 条。', '其中评审者认为涉及对外契约或任务范围的：「原来就超范围」、「小问题也动了契约」', `评审原文：${report}`].join('\n'));
   assert.equal(readFileSync(report, 'utf8'), '评审原文全文');
   assert.equal(card.checks, 'test: succeeded coda://workflow-runs/check-1');
-  assert.equal(card.changes, '改动：1 个文件 +7 -0\n- 根目录：1 个文件 +7 -0');
+  assert.equal(card.changes, '### 改动 · 1 个文件 `+7 -0`\n- 根目录：1 个文件 `+7 -0`');
   assert.equal(card.tip, tip);
   // 卡片照引擎展开：一页结论依次是执行者回复、检查、评审、改动范围、看改动的命令，说明换成不要求读 diff 与取舍标准。
   const doc = nodes.review.documentation[0].text, rendered = doc.replace(/{{([\s\S]*?)}}/g, (_, e) => evaluate(e, { report: card, inputs: { title: '输入框可以输入', sync: false, executor2: null } }).value ?? '');
-  const order = ['执行者最后一条回复：\n## 交付说明\n1. 能输入：做到了', '项目检查结果：\ntest: succeeded', '评审结论：\n评审结论一句话', '改动范围：\n改动：1 个文件', `看改动（备查）：git fetch origin ${BRANCH} ${TEMP} && git diff ${tip}...${head}`];
+  const order = ['执行者最后一条回复：\n## 交付说明\n1. 能输入：做到了', '项目检查结果：\ntest: succeeded', '评审结论：\n评审结论一句话', '\n\n### 改动 · 1 个文件 `+7 -0`', `看改动（备查）：git fetch origin ${BRANCH} ${TEMP} && git diff ${tip}...${head}`];
   order.reduce((at, part) => { const i = rendered.indexOf(part); assert.ok(i > at, part); return i; }, -1);
   for (const text of ['不要求读 diff。只在三种情况下读有疑问的那部分：评审者说动了对外契约或超出任务书；执行者和评审者各执一词；改动范围明显超出任务书。',
     '只有必须修才退回；评审者说成立不等于现在要修。必须修是合并后用户会遇到错的结果、丢数据、安全问题，对外契约写错，测试是红的或会偶发失败，漏了任务书要求的事或做了任务书之外的事，以及会扩散、越晚越难改的结构问题（跨模块或会被照着写：绕过已有边界、依赖方向反过来、第二个事实来源或第二套做同一件事的机制、迁移只做一半）；其余是小问题。退回时只列要修的那几条，定了不改的单独一行写「#编号 不改」，后面可以接理由，如「#2 不改：只影响少见路径」；不顺手带小问题，不加设计改动，不把以后的需求提前做进来。']) assert.ok(rendered.includes(text), text);

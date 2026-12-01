@@ -605,7 +605,7 @@ test('契约模式整体评审结论卡：必须修带编号，备注里单独�
   assert.equal(f.state().settled, true);
   out = overall(pr);
   assert.deepEqual([out.route, out.auto], ['accept', 'false'], '还有没关掉的必须修：不自动合并，继续往下走，检查通过后出批准卡');
-  assert.match(out.summary, /需要你知道：整体评审的必须修，主 Agent 定了不改：\n- #1 登录后停在空白页（app\.mjs:3）：边角，只影响少见路径（在 head [0-9a-f]{12} 上关掉）/);
+  assert.match(out.summary, /### 需要你知道：整体评审的必须修，主 Agent 定了不改\n- #1 登录后停在空白页（app\.mjs:3）：边角，只影响少见路径（在 head [0-9a-f]{12} 上关掉）/);
   assert.doesNotMatch(out.summary, /- #2 |- #3 /);
   assert.match(f.calls().findLast(c => c.args[1] === 'edit').body, /定了不改/, 'PR 描述也带上');
   assert.doesNotMatch(out.review, /#1 登录后/, '关掉的不再列为必须修');
@@ -642,7 +642,7 @@ test('契约模式整体评审结论卡：选「回到进行中」写的「不�
   assert.equal(plan(), 'false');
   let out = overall(pr);
   assert.deepEqual([out.route, out.auto], ['accept', 'false']);
-  assert.match(out.summary, /定了不改：\n- #2 退出不清缓存：不影响用户（在 head [0-9a-f]{12} 上关掉）/);
+  assert.match(out.summary, /定了不改\n- #2 退出不清缓存：不影响用户（在 head [0-9a-f]{12} 上关掉）/);
   // 评审是旧 head 的、这次没评成：备注里的「不改」不动旧 head 的评审。
   ({ pr, plan } = round());
   assert.equal(plan(), 'true');
@@ -688,7 +688,7 @@ test('契约模式：关掉的必须修一直留到最后的汇总，先关一�
   f.run('overall-reviewed', reviewed([], { CONTRACT: f.contract }));
   const out = overall(pr);
   assert.deepEqual([out.route, out.auto], ['accept', 'true']);
-  assert.match(out.summary, new RegExp(`定了不改：\\n- #1 登录后停在空白页（app\\.mjs:3）：边角（在 head ${first.slice(0, 12)} 上关掉）`));
+  assert.match(out.summary, new RegExp(`定了不改\\n- #1 登录后停在空白页（app\\.mjs:3）：边角（在 head ${first.slice(0, 12)} 上关掉）`));
   assert.doesNotMatch(out.summary, /#2 退出不清缓存/);
   assert.match(f.calls().findLast(c => c.args[1] === 'edit').body, /定了不改/, 'PR 描述里也有');
 });

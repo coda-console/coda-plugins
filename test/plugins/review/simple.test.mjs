@@ -79,7 +79,7 @@ test('简易开发推送主 Agent 分支的最新提交到运行自己的分支�
   f.run('kept', { ANSWER: JSON.stringify({ choice: 'kept', note: '空值在上游已挡住' }) });
   const kept = f.run('pr', { DEVICES: 'true' });
   assert.equal(kept.review, 'false');
-  assert.equal(kept.summary, `${report}\n\n评审：评审要求修改（REQUEST_CHANGES）\n\n没有照评审意见改的：\n空值在上游已挡住`);
+  assert.equal(kept.summary, `${report}\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**没有照评审意见改的**：\n空值在上游已挡住`);
   const edited = f.calls().filter(c => c.args[1] === 'edit');
   assert.deepEqual(edited.map(c => c.args.slice(0, 3)), [['pr', 'edit', 'https://github.com/acme/app/pull/7']]);
   assert.match(edited[0].body, /<details><summary>评审意见<\/summary>\n\n必须修 1 条。\n\n### 必须修/);
@@ -110,8 +110,8 @@ test('评审三轮没过用户选「不改，往下走」：理由写进 PR 和�
   f.run('kept', { ANSWER: JSON.stringify({ choice: 'kept', note: '这条风险我接受' }), BY: 'user' });
   const opened = f.run('pr', { DEVICES: 'false' });
   assert.equal(opened.review, 'false', '之后不再评审');
-  assert.equal(opened.summary, '汇报\n\n评审：评审要求修改（REQUEST_CHANGES）\n\n评审三轮没过，用户决定不改，放行的理由：\n这条风险我接受');
-  assert.match(f.calls().filter(c => c.args[1] === 'edit').at(-1).body, /用户决定不改，放行的理由：\n这条风险我接受/);
+  assert.equal(opened.summary, '汇报\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**评审三轮没过，用户决定不改，放行的理由**：\n这条风险我接受');
+  assert.match(f.calls().filter(c => c.args[1] === 'edit').at(-1).body, /用户决定不改，放行的理由\*\*：\n这条风险我接受/);
   f.commit('one', '检查没过后修的'); f.run('push');
   assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'false', '放行后再改只重跑检查');
 });
@@ -133,7 +133,7 @@ test('评审要求修改：改了就复评；第三次仍要求修改出用户�
   assert.equal(round(5, JSON.stringify({ decision: 'COMMENT', line: '评审通过（COMMENT）：没有要修的', report: '没有要修的；小问题 1 条。' })), 'passed');
   // 复评通过后回到「开 PR 或更新」：批准卡的 summary 和 PR 正文都是这一轮的结论，不再评审。
   const passed = f.run('pr', { DEVICES: 'false' });
-  assert.deepEqual([passed.review, passed.summary], ['false', '汇报\n\n评审：评审通过（COMMENT）：没有要修的']);
+  assert.deepEqual([passed.review, passed.summary], ['false', '汇报\n\n**评审**：评审通过（COMMENT）：没有要修的']);
   assert.match(f.calls().filter(c => c.args[1] === 'edit').at(-1).body, /<summary>评审意见<\/summary>\n\n没有要修的；小问题 1 条。/);
   f.commit('one', '检查没过后修的'); f.run('push');
   assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'false', '通过后再改只重跑检查');
@@ -241,6 +241,7 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   assert.equal(nodes['joiners-approve'].targetRef.id, 'approve');
   assert.deepEqual(values(nodes.approve)[0].options.map(o => [o.id ?? o.value, o.default]), [['=joiners.list', undefined], ['notify', 'true']]);
   assert.doesNotMatch(nodes.approve.documentation[0].text, /「合并」以|部署|发布|暂不合并/);
+  assert.match(nodes.approve.documentation[0].text, /^{{pr\.summary}}\n\n---\n\n- \*\*检查\*\*：[^\n]*\n- \*\*PR\*\*：{{pr\.url}}$/, '汇总与检查、PR 两行之间用分隔线隔开');
   assert.deepEqual([params('approval').APPROVED, params('approval').JOINERS], ['=approve', '=joiners.list']);
   // 合并后：没勾就结束；勾了的先补没写的文字，再在合并提交上运行。
   for (const only of ['[]', '["deploy"]']) for (const missing of ['', 'notes']) {

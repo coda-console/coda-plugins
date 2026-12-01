@@ -538,7 +538,7 @@ test('需求流程回路、人工任务、结果通知和合并后的流程契�
   const report = nodes.report.documentation[0].text;
   for (const text of ['15 行', '3～5 条', '结构变化', '验证', '需要你知道', '不放执行者原文、测试数量、文件清单']) assert.ok(report.includes(text));
   // 批准卡只有数据：汇报和成员 PR；勾选项是项目在本项目合并提交上加入挂点 merged 的流程。
-  assert.equal(nodes.approve.documentation[0].text, '{{report-result.body}}\n\n成员 PR：\n{{confirm-result.members}}\n{{if approval-result.route = "approval" then approval-result.feedback else ""}}');
+  assert.equal(nodes.approve.documentation[0].text, '{{report-result.body}}\n\n---\n\n**成员 PR**\n{{confirm-result.members}}\n{{if approval-result.route = "approval" then approval-result.feedback else ""}}');
   assert.equal(nodes.joiners.action, 'hook-joiners');
   assert.deepEqual(params('joiners'), { hook: 'merged', commit: '=confirm-result.commit' });
   assert.equal(nodes['joiners-approve'].targetRef.id, 'approve');

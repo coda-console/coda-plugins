@@ -115,7 +115,6 @@
 评审结论：
 {{report.review}}
 
-改动范围：
 {{report.changes}}
 
 看改动（备查）：git fetch origin {{report.branch}} {{report.temp}} &amp;&amp; git diff {{report.tip}}...{{report.head}}

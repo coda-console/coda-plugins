@@ -78,7 +78,7 @@ export const areaOf = (file, declared) => Object.entries(declared).flatMap(([are
   .filter(([prefix]) => file.startsWith(prefix)).sort((a, b) => b[0].length - a[0].length)[0]?.[1];
 
 // 改动区域（README.md「改动区域」）：base...head 的三点 diff（与 PR 的 Files changed 一致），按 head 上 .coda/areas.json 的最长前缀归区域。
-// 监督开发的 PR 汇总与块的审查卡用同一份。
+// 监督开发的 PR 汇总与块的审查卡用同一份：紧凑 Markdown，「### 改动 · 合计」一行标题，其下每个区域一条列表，增删数写成行内代码。
 export const changes = (base, head) => {
   const declared = areasAt(head);
   const fields = git('diff', '--numstat', '-z', '-M', `${base}...${head}`).split('\0');
@@ -94,8 +94,8 @@ export const changes = (base, head) => {
       group.deleted += deleted === '-' ? 0 : Number(deleted);
     }
   }
-  const line = ({ files, added, deleted }) => `${files} 个文件 +${added} -${deleted}`;
-  return [`改动：${line(total)}`, ...Object.entries(areas).sort(([, a], [, b]) => b.added + b.deleted - a.added - a.deleted).map(([area, group]) => `- ${area}：${line(group)}`)].join('\n');
+  const line = ({ files, added, deleted }) => `${files} 个文件 \`+${added} -${deleted}\``;
+  return [`### 改动 · ${line(total)}`, ...Object.entries(areas).sort(([, a], [, b]) => b.added + b.deleted - a.added - a.deleted).map(([area, group]) => `- ${area}：${line(group)}`)].join('\n');
 };
 
 // 契约（README.md「契约开发」）：契约开发开工时锁定的 JSON。只读也只校验 composer 用到的三个键 required、allowed、hooks（别的键如 approved 不管）：

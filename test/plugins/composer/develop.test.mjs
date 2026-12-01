@@ -284,11 +284,12 @@ test('块结束回到需求进行中：合进了写上提交和块的运行；�
 
 test('提交验收开需求分支进目标分支的 PR：不带会话开，正文是汇报、从需求分支历史读的块与改动区域；再提交更新同一个 PR', t => {
   const f = fixture(t); f.run('branch');
-  const first = f.land('one', 'first', '输入框可以输入\n\nCoda-Piece: piece-9');
+  const first = f.land('one', 'first', '输入框[草稿]可以输入\n\nCoda-Piece: piece-9');
   const head = f.land('two', 'second', '补齐状态\n\nCoda-Piece: piece-12');
   f.progress('submit', '汇报');
   const opened = f.run('pr').outputs;
-  const summary = `汇报\n\n块：\n- ${first.slice(0, 12)} 输入框可以输入（coda://workflow-runs/piece-9）\n- ${head.slice(0, 12)} 补齐状态（coda://workflow-runs/piece-12）\n\n改动：2 个文件 +2 -0\n- 根目录：2 个文件 +2 -0`;
+  // 紧凑 Markdown：短提交号是行内代码，块标题链到块的运行（标题里的方括号转义），改动统计是一行 ### 标题。
+  const summary = `汇报\n\n### 块\n- \`${first.slice(0, 12)}\` [输入框\\[草稿\\]可以输入](coda://workflow-runs/piece-9)\n- \`${head.slice(0, 12)}\` [补齐状态](coda://workflow-runs/piece-12)\n\n### 改动 · 2 个文件 \`+2 -0\`\n- 根目录：2 个文件 \`+2 -0\``;
   assert.deepEqual(opened, { checked: 'false', url: PR, head, base: f.remote('main'), branch: 'req/run-1', summary,
     task: '需求：输入框\n\n目标与完成标准：\n输入框可以输入\n\n主 Agent 的汇报：\n汇报' });
   assert.ok(!f.calls().some(c => c.args[1] === 'list' && c.args.includes('merged')), '块不开 PR，不从 GitHub 找');
@@ -305,7 +306,7 @@ test('提交验收开需求分支进目标分支的 PR：不带会话开，正�
   assert.equal(f.calls().filter(c => c.args[1] === 'create').length, 1);
   const edit = f.calls().find(c => c.args[1] === 'edit');
   assert.deepEqual(edit.args.slice(0, 3), ['pr', 'edit', PR]);
-  assert.ok(edit.body.startsWith(`新汇报\n\n块：\n- ${first.slice(0, 12)} 输入框可以输入（coda://workflow-runs/piece-9）\n- ${head.slice(0, 12)} 补齐状态（coda://workflow-runs/piece-12）\n- ${third.slice(0, 12)} 块 three\n\n改动：3 个文件 +3 -0`), edit.body);
+  assert.ok(edit.body.startsWith(`新汇报\n\n### 块\n- \`${first.slice(0, 12)}\` [输入框\\[草稿\\]可以输入](coda://workflow-runs/piece-9)\n- \`${head.slice(0, 12)}\` [补齐状态](coda://workflow-runs/piece-12)\n- \`${third.slice(0, 12)}\` 块 three\n\n### 改动 · 3 个文件 \`+3 -0\``), edit.body);
   assert.deepEqual(f.calls().find(c => c.args[1] === 'list' && c.args.includes('open')).args,
     ['pr', 'list', '--head', 'req/run-1', '--base', 'main', '--state', 'open', '--limit', '1', '--json', 'url', '--jq', '.[].url']);
 });
@@ -324,8 +325,8 @@ test('块列表也列出在合并提交第二父链上的块：跟上目标分�
   f.progress('submit', '汇报');
   const summary = f.run('pr').outputs.summary;
   const list = summary.split('\n\n')[1].split('\n').slice(1);
-  assert.ok(list.includes(`- ${other.slice(0, 12)} 补齐状态（coda://workflow-runs/piece-b）`), summary);
-  assert.deepEqual(list.filter(line => !line.includes('piece-b')).map(line => line.slice(2, 14)), [synced.slice(0, 12), head.slice(0, 12)], 'first-parent 上没带标记的照列');
+  assert.ok(list.includes(`- \`${other.slice(0, 12)}\` [补齐状态](coda://workflow-runs/piece-b)`), summary);
+  assert.deepEqual(list.filter(line => !line.includes('piece-b')).map(line => line.slice(3, 15)), [synced.slice(0, 12), head.slice(0, 12)], 'first-parent 上没带标记的照列');
 });
 
 test('项目检查按需求分支 head 复用：同一 head 通过过就不再跑，需求分支动了就再跑', async t => {
@@ -488,7 +489,7 @@ test('整理整体评审：没评或没有必须修往下走，小问题与原�
   f.run('overall-plan', { REVIEWER: 'true' });
   f.run('overall-reviewed', reviewed([{ level: 'nit', title: '变量名', location: 'one:1', detail: '可以更短' }, { level: 'existing', title: '旧的重复', location: 'base:1' }]));
   assert.equal(readFileSync(report(1), 'utf8'), '评审原文');
-  const tail = '整体评审的小问题（没有修）：\n- 变量名（one:1）\n  可以更短\n\n整体评审提到的原有问题（不是这个需求引入的）：\n- 旧的重复（base:1）';
+  const tail = '### 整体评审的小问题（没有修）\n- 变量名（one:1）\n  可以更短\n\n### 整体评审提到的原有问题（不是这个需求引入的）\n- 旧的重复（base:1）';
   assert.deepEqual(overall(), { route: 'accept', summary: `${pr.summary}\n\n${tail}`, auto: 'true', note: '，整条需求分支已整体评审',
     review: `评审通过\n必须修 0 条。\n小问题 1 条，原有问题 1 条。\n评审原文：${report(1)}` });
   assert.deepEqual([edits().at(-1).args.slice(0, 3), edits().at(-1).body], [['pr', 'edit', PR], `${pr.summary}\n\n${tail}`]);
@@ -508,7 +509,7 @@ test('整理整体评审：没评或没有必须修往下走，小问题与原�
   assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'false');
   const after = overall();
   assert.deepEqual([after.route, after.auto, after.review, after.note], ['accept', 'false', '', `，整条需求分支在 ${old.slice(0, 12)} 时整体评审过`]);
-  assert.ok(after.summary.endsWith(`整体评审的小问题（没有修，评审时需求分支 head ${old.slice(0, 12)}）：\n- 变量名（one:1）`), after.summary);
+  assert.ok(after.summary.endsWith(`### 整体评审的小问题（没有修，评审时需求分支 head ${old.slice(0, 12)}）\n- 变量名（one:1）`), after.summary);
 
   // 没评成：调用没成、没评完都交主 Agent，写明原因。
   pr = submitTo(f, { again: true });
@@ -537,10 +538,10 @@ test('PR 汇总按 .coda/areas.json 最长前缀归区域，未声明走顶层�
     f.git('add', '-A'); f.git('commit', '-qm', 'change'); f.git('push', '-q', 'origin', 'HEAD:refs/heads/req/run-1');
     return f.run('pr').outputs.summary.split('\n\n').at(-1);
   };
-  assert.equal(changes(), ['改动：9 个文件 +23 -1',
-    '- Sources：1 个文件 +8 -0', '- 共享：2 个文件 +7 -0', '- iPhone 客户端：2 个文件 +5 -0', '- 根目录：3 个文件 +2 -1', '- .coda：1 个文件 +1 -0'].join('\n'));
+  assert.equal(changes(), ['### 改动 · 9 个文件 `+23 -1`',
+    '- Sources：1 个文件 `+8 -0`', '- 共享：2 个文件 `+7 -0`', '- iPhone 客户端：2 个文件 `+5 -0`', '- 根目录：3 个文件 `+2 -1`', '- .coda：1 个文件 `+1 -0`'].join('\n'));
   f.git('rm', '-q', '.coda/areas.json');
-  assert.equal(changes(), ['改动：8 个文件 +22 -1', '- iOS：3 个文件 +11 -0', '- Sources：1 个文件 +8 -0', '- 根目录：4 个文件 +3 -1'].join('\n'));
+  assert.equal(changes(), ['### 改动 · 8 个文件 `+22 -1`', '- iOS：3 个文件 `+11 -0`', '- Sources：1 个文件 `+8 -0`', '- 根目录：4 个文件 `+3 -1`'].join('\n'));
   write('.coda/areas.json', '{ "iOS": ');
   f.git('add', '-A'); f.git('commit', '-qm', 'broken'); f.git('push', '-q', 'origin', 'HEAD:refs/heads/req/run-1');
   assert.match(f.run('pr', {}, 1).stderr, /JSON/);
@@ -681,7 +682,8 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   for (const text of ['「派一块」：备注第一行是这一块的标题', '其后是自足的任务书（背景、范围、验收要求）', '块里的任务交到这个会话', '写着合入的提交和块的运行', '块失败或你在块里选了放弃，也带着原因回到这里',
     '「跟上目标分支」', '以合并提交快进进需求分支', '写了附在固定任务后面', '一次只派一块：派出后等它结束才回到这里', '在备注最前面', '有执行者名单就从名单选',
     '「模型 …」「强度 …」「模式 …」', '写「无」表示这一块不用', '写法看不懂', 'mac-preview-install', '加入挂点 premerge 的流程', '{{req.branch}}', '{{req.goal}}',
-    '取舍标准：只有必须修才派块修；评审者说成立不等于现在要修。', '测试是红的或会偶发失败', '会扩散、越晚越难改的结构问题（跨模块或会被照着写', '修复块只修那一条，不顺手带小问题，不加设计改动，不把以后的需求提前做进来。']) assert.ok(doc.includes(text), text);
+    '取舍标准：只有必须修才派块修；评审者说成立不等于现在要修。', '测试是红的或会偶发失败', '会扩散、越晚越难改的结构问题（跨模块或会被照着写', '修复块只修那一条，不顺手带小问题，不加设计改动，不把以后的需求提前做进来。',
+    '分节标题用 `###`：\n### 做了什么\n- …（3～5 条）\n### 需要你知道\n…（风险、没做的、顺带改的；没有写「无」）']) assert.ok(doc.includes(text), text);
   assert.doesNotMatch(doc, /workflow_run 发起一个块|值是 JSON|可以同时发起|sync=true/, '不再让主 Agent 自己发起块、抄开工 JSON');
   // 开工人选照引擎渲染成备注的写法，没填的写「没填」。
   const render = (text, context) => text.replace(/{{([\s\S]*?)}}/g, (_, e) => { const v = evaluate(e, context).value; return v === null || v === undefined ? '' : String(v); });
@@ -809,7 +811,8 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.deepEqual(values(nodes.approve).map(v => [v.id, v.note]), [['merge', undefined], ['stop', 'required']]);
   assert.deepEqual(values(nodes.approve)[0].options.map(o => [o.$type, o.value ?? o.id, o.default]), [['coda:OptionList', '=joiners.list', undefined], ['coda:Option', 'notify', 'true']]);
   const face = nodes.approve.documentation[0].text;
-  for (const text of ['{{pr.url}}', '项目检查、合并前检查、GitHub 检查已通过{{overall.note}}。']) assert.ok(face.includes(text), text);
+  // 汇总之后用分隔线隔开检查与 PR 两行，写法同 review 插件的批准卡。
+  assert.ok(face.includes('{{overall.summary}}\n\n---\n\n- **检查**：{{if inputs.devices then "设备验收、" else ""}}项目检查、合并前检查、GitHub 检查已通过{{overall.note}}\n- **PR**：{{pr.url}}'), face);
   // 汇总：「整理整体评审」每次都经过，用它的（评过有小问题、原有问题时带上）。
   for (const card of [face, nodes.delivery.documentation[0].text]) assert.deepEqual([...card.matchAll(/{{(.*?)}}/g)].map(m => m[1]).filter(e => e.includes('summary')), ['overall.summary']);
   assert.doesNotMatch(face, /勾选|默认|发布说明|暂不合并|部署/);
@@ -887,7 +890,7 @@ test('跟上目标分支：需求分支已包含目标分支不动；需求分�
   assert.equal(f.git('ls-tree', '--name-only', merged).split('\n').sort().join(','), 'base,four,one,three');
   assert.deepEqual(f.state().pushed, [{ commit: merged, subject: '合并 main 到 req/run-1', why: '跟上 main' }]);
   const summary = f.run('pr').outputs.summary;
-  assert.ok(summary.includes(`块：\n- ${landed.slice(0, 12)} 块 one\n- ${landedHead.slice(0, 12)} 块 three\n\n流程直接推到需求分支的提交：\n- ${merged.slice(0, 12)} 合并 main 到 req/run-1（跟上 main）\n\n改动：`), summary);
+  assert.ok(summary.includes(`### 块\n- \`${landed.slice(0, 12)}\` 块 one\n- \`${landedHead.slice(0, 12)}\` 块 three\n\n### 流程直接推到需求分支的提交\n- \`${merged.slice(0, 12)}\` 合并 main 到 req/run-1（跟上 main）\n\n### 改动 · `), summary);
   assert.equal(f.state().head, merged, '之后的检查跑在新 head 上');
 });
 
@@ -901,7 +904,7 @@ test('从头重跑 branch：保留流程直推的记录，之后的汇总仍把�
   assert.deepEqual(f.state().pushed, pushed, '重跑不丢记录');
   assert.equal(f.state().feedback, '', '其余照旧重置');
   const summary = f.run('pr').outputs.summary;
-  assert.ok(summary.includes(`块：\n- ${landed.slice(0, 12)} 块 one\n\n流程直接推到需求分支的提交：\n- ${merged.slice(0, 12)} 合并 main 到 req/run-1（跟上 main）\n\n改动：`), summary);
+  assert.ok(summary.includes(`### 块\n- \`${landed.slice(0, 12)}\` 块 one\n\n### 流程直接推到需求分支的提交\n- \`${merged.slice(0, 12)}\` 合并 main 到 req/run-1（跟上 main）\n\n### 改动 · `), summary);
 });
 
 test('跟上目标分支有冲突：没填执行者带着冲突文件回到进行中；填了就交执行者从需求分支 head 合并，两端都包含才推送', t => {
@@ -1083,7 +1086,7 @@ test('假宿主走一遍：两块的需求提交验收，整体评审有必须�
   const pieces = [['块一', 'one'], ['块二', 'two'], ['修登录跳转', 'fix']];
   const progress = [
     { choice: 'piece', note: '块一\n做第一块' }, { choice: 'piece', note: '块二\n做第二块' }, { choice: 'submit', note: '做了什么\n- 输入框能输入\n需要你知道：无', options: { again: false } },
-    { choice: 'piece', note: '修登录跳转\n只修整体评审的必须修 1' }, { choice: 'submit', note: '做了什么\n- 输入框能输入，登录跳转修好\n需要你知道：无', options: { again: false } },
+    { choice: 'piece', note: '修登录跳转\n只修整体评审的必须修 1' }, { choice: 'submit', note: '### 做了什么\n- 输入框能输入，登录跳转修好\n### 需要你知道\n无', options: { again: false } },
   ];
   let landed = 0;
   const run = await host(f, { title: '输入框', devices: false, device: '', hold: '', delivery: '', executor: { agent: 'codex' }, executor2: null, reviewer: { agent: 'kimi' },
@@ -1106,7 +1109,8 @@ test('假宿主走一遍：两块的需求提交验收，整体评审有必须�
   for (const text of ['必须修 1 条：\n- 登录后停在空白页（app.mjs:3）\n小问题 1 条，原有问题 0 条。', `评审原文：${join(f.env.CODA_ARTIFACTS, 'overall-review-1.md')}`, '只有必须修才回到进行中派块修', '不把以后的需求提前做进来'])
     assert.ok(overallCard.includes(text), text);
   assert.ok(backCard.includes('整体评审后主 Agent 选了回到进行中。\n先修登录跳转\n整体评审的结论：'), backCard);
-  for (const text of ['做了什么\n- 输入框能输入，登录跳转修好', '整体评审的小问题（没有修，评审时需求分支 head', '- 变量名（one:1）', '项目检查、合并前检查、GitHub 检查已通过，整条需求分支在 ']) assert.ok(approveCard.includes(text), text);
+  // 第一次提交验收是旧的纯文本汇报，第二次照模板写了 ###：汇报都原样放在最前面，流程不另补标题。
+  for (const text of ['### 做了什么\n- 输入框能输入，登录跳转修好\n### 需要你知道\n无\n\n### 块\n- `', '### 整体评审的小问题（没有修，评审时需求分支 head', '- 变量名（one:1）', '\n\n---\n\n- **检查**：项目检查、合并前检查、GitHub 检查已通过，整条需求分支在 ']) assert.ok(approveCard.includes(text), text);
   t.diagnostic(`「整体评审结论」卡：\n${overallCard}`);
   t.diagnostic(`「批准合并」卡：\n${approveCard}`);
 });

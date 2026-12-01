@@ -150,13 +150,17 @@
 成员 PR：
 {{confirm-result.members}}
 设备验收：{{if inputs.devices then "已通过" else "本需求未开启"}}。
-主 Agent：备注必填，作为用户批准卡正文。约 15 行以内，使用下面模板；写用户能感知的变化，不放执行者原文、测试数量、文件清单，不贴代码。
-交付：&lt;需求名&gt;
-交付了什么（用户能感知的变化，3～5 条）
-结构变化（模块、协议、数据、流程；没有写「无」；不列文件、不贴代码）
-验证（设备验收与检查的结论一行；部署后打算怎样在真实环境验证一行）
-需要你知道（风险、没做的、顺带改的、后续；没有就省略）
-PR：链接
+主 Agent：备注必填，作为用户批准卡正文。约 15 行以内，照下面的 Markdown 模板写，分节标题用 `###`；写用户能感知的变化，不放执行者原文、测试数量、文件清单，不贴代码。
+**交付**：&lt;需求名&gt;
+### 交付了什么
+- …（用户能感知的变化，3～5 条）
+### 结构变化
+…（模块、协议、数据、流程；没有写「无」；不列文件、不贴代码）
+### 验证
+…（设备验收与检查的结论一行；部署后打算怎样在真实环境验证一行）
+### 需要你知道
+…（风险、没做的、顺带改的、后续；没有就省略这一节）
+**PR**：链接
 {{if report-result.feedback = null then "" else report-result.feedback}}</documentation>
       <extensionElements><coda:choice id="ready" name="汇报已写好" primary="true" /></extensionElements>
     </userTask>
@@ -176,7 +180,9 @@ PR：链接
     <userTask id="approve" name="批准交付" coda:assignee="user" coda:noteLabel="备注">
       <documentation>{{report-result.body}}
 
-成员 PR：
+---
+
+**成员 PR**
 {{confirm-result.members}}
 {{if approval-result.route = "approval" then approval-result.feedback else ""}}</documentation>
       <extensionElements>

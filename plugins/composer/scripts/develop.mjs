@@ -54,12 +54,14 @@ const back = reason => { state.feedback = reason; save(); };
 // 合进需求分支的块，从需求分支的历史读（目标分支最新提交到需求分支 head，按先后）：说明带 Coda-Piece: <运行 ID> 的块合入提交，
 // 不论在哪条父链上（跟上目标分支的块把需求分支合进自己时，别的块在合并提交的第二父链上），附上那次运行；
 // 再加上 first-parent 上没带它的提交（跟上目标分支的块的合并提交等）。流程直接推的另列，不算块。
+// 汇总是紧凑 Markdown，批准卡与 PR 描述共用：短提交号写成行内代码，块的标题链到它的运行（GitHub 不认 coda:// 链接，只显示标题）。
+const linkText = text => text.replace(/[\\[\]]/g, '\\$&');
 const pieces = (base, head) => {
   const direct = new Set((state.pushed ?? []).map(p => p.commit)), range = `${base}..${head}`;
   const first = new Set(git('log', '--first-parent', '--format=%H', range).split('\n'));
   const lines = git('log', '--topo-order', '--reverse', '--format=%H%x09%s%x09%(trailers:key=Coda-Piece,valueonly,separator=%x2C)', range).split('\n').filter(Boolean);
   return lines.map(line => line.split('\t')).filter(([commit, , run]) => (run || first.has(commit)) && !direct.has(commit))
-    .map(([commit, subject, run]) => `- ${commit.slice(0, 12)} ${subject}${run ? `（coda://workflow-runs/${run}）` : ''}`).join('\n') || '（还没有合进需求分支的块）';
+    .map(([commit, subject, run]) => `- \`${commit.slice(0, 12)}\` ${run ? `[${linkText(subject)}](coda://workflow-runs/${run})` : subject}`).join('\n') || '（还没有合进需求分支的块）';
 };
 
 // 这次提交验收的项目检查是否带契约：契约模式，且这次没勾「交用户批准」。
@@ -197,8 +199,9 @@ switch (action) {
     state.head = git('rev-parse', 'FETCH_HEAD');
     // 合进过哪几块（块的运行 ID）：说明带 Coda-Piece 的提交，跟上目标分支的块（执行者的合并提交）和流程直接推的不算。整体评审按它定评不评。
     state.landed = git('log', '--format=%(trailers:key=Coda-Piece,valueonly)', `${base}..${state.head}`).split('\n').filter(Boolean);
-    const direct = state.pushed?.length ? `\n\n流程直接推到需求分支的提交：\n${state.pushed.map(p => `- ${p.commit.slice(0, 12)} ${p.subject}（${p.why}）`).join('\n')}` : '';
-    const summary = `${state.report}\n\n块：\n${pieces(base, state.head)}${direct}\n\n${changes(base, state.head)}`;
+    const direct = state.pushed?.length ? `\n\n### 流程直接推到需求分支的提交\n${state.pushed.map(p => `- \`${p.commit.slice(0, 12)}\` ${p.subject}（${p.why}）`).join('\n')}` : '';
+    // 汇报原样放最前面，不解析也不补标题：主 Agent 写没写「###」都照样拼。
+    const summary = `${state.report}\n\n### 块\n${pieces(base, state.head)}${direct}\n\n${changes(base, state.head)}`;
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, summary);
     state.pr = gh('pr', 'list', '--head', state.branch, '--base', state.base, '--state', 'open', '--limit', '1', '--json', 'url', '--jq', '.[].url');
@@ -276,11 +279,11 @@ switch (action) {
   case 'overall': {
     const o = state.outcome, done = state.overall;
     const at = done && done.head !== state.head ? `，评审时需求分支 head ${done.head.slice(0, 12)}` : '';
-    const minor = done ? [[done.nit, `整体评审的小问题（没有修${at}）：`], [done.existing, `整体评审提到的原有问题（不是这个需求引入的${at}）：`]]
+    const minor = done ? [[done.nit, `### 整体评审的小问题（没有修${at}）`], [done.existing, `### 整体评审提到的原有问题（不是这个需求引入的${at}）`]]
       .filter(([list]) => list.length).map(([list, heading]) => [heading, ...list.map(f => `${findingLine(f)}${f.detail ? `\n  ${f.detail.replace(/\n/g, '\n  ')}` : ''}`)].join('\n')) : [];
     // 契约模式主 Agent 在整体评审卡上关掉的必须修（state.declined，换 head 重评、修了别的条目也留着）：写进汇总让用户看到取舍，标明是在哪个 head 上关的。
     const declined = state.declined ?? [];
-    if (declined.length) minor.unshift(['需要你知道：整体评审的必须修，主 Agent 定了不改：', ...declined.map(f => `${findingLine(f)}${f.reason ? `：${flat(f.reason)}` : ''}（在 head ${f.head.slice(0, 12)} 上关掉）`)].join('\n'));
+    if (declined.length) minor.unshift(['### 需要你知道：整体评审的必须修，主 Agent 定了不改', ...declined.map(f => `${findingLine(f)}${f.reason ? `：${flat(f.reason)}` : ''}（在 head ${f.head.slice(0, 12)} 上关掉）`)].join('\n'));
     const body = [env.SUMMARY, ...minor].join('\n\n');
     if (minor.length) {
       const path = join(env.RUNNER_TEMP, 'pr.md');
