@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { resourceRecords } from '../../helpers/resources.mjs';
 import { barePath, endWait, fakeCoda, manifest, operation, pluginEnv, probed, run } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
+import { browserLink, deviceCode } from '../../../plugins/grok/scripts/device-login.mjs';
 
 const lastLine = text => text.split('\n').map(line => line.trim()).filter(Boolean).at(-1);
 const link = 'https://accounts.x.ai/oauth2/device?user_code=ABCD-EF12';
@@ -19,7 +20,7 @@ const link = 'https://accounts.x.ai/oauth2/device?user_code=ABCD-EF12';
 // A machine's home with a Grok CLI where its installer puts it, printing what `grok login --device-auth` 1.0 does, in pieces: the
 // first ends inside the link. FAKE_SILENT: says nothing of a link, and 0 when it is ended; FAKE_REFUSE: ends 1 with that line once
 // all is printed; FAKE_END: ends 0 at once; FAKE_OTHER_STREAM: says a whole line on the other stream between the pieces. Else it
-// ends 0 once `confirmed` is there.
+// ends 0 once `confirmed` is there. The other modes are named in the CLI below.
 async function machine(t, extra = {}) {
   const home = await mkdtemp(join(tmpdir(), 'coda-grok-sign-in-'));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -34,7 +35,41 @@ const heard = () => existsSync(ack) ? readFileSync(ack, 'utf8') : '';
 const write = (stream, text) => new Promise(resolve => process[stream].write(text, resolve));
 // Waits until the login has dealt with what was printed.
 const until = async text => { while (!heard().includes(text)) await sleep(10); };
-if (process.env.FAKE_SILENT) { console.error('Contacting x.ai...'); process.on('SIGTERM', () => { console.error('登录已取消'); process.exit(0); }); setInterval(() => {}, 1000); }
+const early = name => writeFileSync(join(home, name), String(heard().includes('[run coda')));
+const v2 = 'https://cursor.com/api/auth/login?redirect_uri=%2Fdone&force_authkit=0';
+const finish = async () => { while (!existsSync(join(home, 'confirmed'))) await sleep(10); };
+// FAKE_V2: what grok 2.0 prints on stderr, in pieces (the first ends inside the link, the second before the wait line).
+// FAKE_V2_OTHER_STREAM: says a whole line on the other stream between the pieces. FAKE_OLD_SPLIT: a link without a code, the code
+// in a later piece. FAKE_NOISE: help links and a loopback link, no login link. FAKE_WAITING: a wait line and no link.
+if (process.env.FAKE_V2) {
+  await write('stderr', 'Open this URL in a browser to sign in:\\n\\n  ' + v2.slice(0, 40));
+  await until(v2.slice(0, 40));
+  early('reported-early');
+  if (process.env.FAKE_V2_OTHER_STREAM) { await write('stdout', 'Checking the network...\\n'); await until('Checking the network...'); }
+  await write('stderr', v2.slice(40) + '\\n\\n');
+  await until(v2.slice(-12));
+  await sleep(50);
+  early('reported-before-wait');
+  await write('stderr', 'Waiting for the sign-in to finish...\\n');
+  await finish();
+}
+else if (process.env.FAKE_OLD_SPLIT) {
+  await write('stderr', 'To sign in, open this URL in your browser:\\n\\n  https://accounts.x.ai/oauth2/device\\n\\n');
+  await until('/oauth2/device');
+  await sleep(50);
+  early('reported-early');
+  await write('stderr', 'Confirm this code in your browser:\\n\\n  ABCD-EF12\\n\\nWaiting for authorization...\\n');
+  await finish();
+}
+else if (process.env.FAKE_NOISE) {
+  await write('stderr', 'Error: cannot reach the service, see https://status.x.ai\\nOpen this URL in a browser to sign in:\\n\\n  https://localhost/callback\\n\\nWaiting for the sign-in to finish...\\n');
+  process.on('SIGTERM', () => { console.error('登录已取消'); process.exit(0); }); setInterval(() => {}, 1000);
+}
+else if (process.env.FAKE_WAITING) {
+  await write('stderr', 'Waiting for the sign-in to finish...\\n');
+  process.on('SIGTERM', () => { console.error('Cancelled'); process.exit(0); }); setInterval(() => {}, 1000);
+}
+else if (process.env.FAKE_SILENT) { console.error('Contacting x.ai...'); process.on('SIGTERM', () => { console.error('登录已取消'); process.exit(0); }); setInterval(() => {}, 1000); }
 else {
   await write('stderr', '\\nTo sign in, open this URL in your browser:\\n\\n  https://accounts.x.ai/oauth2/device?user_code=ABCD-');
   await until('user_code=ABCD-');
@@ -71,6 +106,79 @@ test('a line is read from one stream only: the other stream speaking in the midd
   assert.equal(await login.ended, 0, login.stderr);
 });
 
+const v2link = 'https://cursor.com/api/auth/login?redirect_uri=%2Fdone&force_authkit=0';
+
+test('the browser link of the Grok 2.0 CLI is reported alone once its wait line is there, not while it is cut short or the wait is not yet said, and the login ends well once confirmed', async t => {
+  const { home, coda, login } = await machine(t, { FAKE_V2: '1' });
+  assert.deepEqual(await reported(coda), [{ command: 'progress', input: { url: v2link } }]);
+  assert.equal(await readFile(join(home, 'reported-early'), 'utf8'), 'false', 'nothing was reported of a link cut short');
+  assert.equal(await readFile(join(home, 'reported-before-wait'), 'utf8'), 'false', 'nothing was reported before the wait line');
+  await writeFile(join(home, 'confirmed'), '');
+  assert.equal(await login.ended, 0, login.stderr);
+  assert.equal(login.stdout, '{}\n');
+  assert.equal((await coda.calls()).length, 1, 'once');
+});
+
+test('the browser link is read from one stream only: the other stream speaking in the middle of it does not cut it', async t => {
+  const { home, coda, login } = await machine(t, { FAKE_V2: '1', FAKE_V2_OTHER_STREAM: '1' });
+  assert.deepEqual(await reported(coda), [{ command: 'progress', input: { url: v2link } }]);
+  await writeFile(join(home, 'confirmed'), '');
+  assert.equal(await login.ended, 0, login.stderr);
+});
+
+test('a link without a code is not reported alone while a device code may still follow it: the link and code are reported whole', async t => {
+  const { home, coda, login } = await machine(t, { FAKE_OLD_SPLIT: '1' });
+  assert.deepEqual(await reported(coda), [{ command: 'progress', input: { url: 'https://accounts.x.ai/oauth2/device', code: 'ABCD-EF12' } }]);
+  assert.equal(await readFile(join(home, 'reported-early'), 'utf8'), 'false', 'nothing was reported of the link before its code');
+  await writeFile(join(home, 'confirmed'), '');
+  assert.equal(await login.ended, 0, login.stderr);
+  assert.equal((await coda.calls()).length, 1, 'once');
+});
+
+test('a help link in an error or a loopback link is no login link: nothing is reported, and the login times out saying what the CLI said', async t => {
+  const { login, coda, watch } = await machine(t, { FAKE_NOISE: '1' });
+  await endWait(watch, 'Waiting for the sign-in to finish...');
+  assert.equal(await login.ended, 1);
+  assert.equal(login.stdout, '');
+  assert.equal(lastLine(login.stderr), '等待 Grok 返回登录链接超时（最后输出：Waiting for the sign-in to finish...）');
+  assert.deepEqual(await coda.calls(), []);
+});
+
+test('a wait for the sign-in without a link times out with the timeout said, not the wait line, and what the CLI says when ended does not replace it', async t => {
+  const { login, coda, watch } = await machine(t, { FAKE_WAITING: '1' });
+  await endWait(watch, 'Waiting for the sign-in to finish...');
+  assert.equal(await login.ended, 1);
+  assert.equal(login.stdout, '');
+  assert.match(login.stderr, /^等待 Grok 返回登录链接超时（最后输出：Waiting for the sign-in to finish\.\.\.）/);
+  assert.equal(lastLine(login.stderr), '等待 Grok 返回登录链接超时（最后输出：Waiting for the sign-in to finish...）');
+  assert.deepEqual(await coda.calls(), []);
+});
+
+test('what the CLI printed is read whole line by line: a bad link before the login link, a link cut short, loopback and plain-http links', () => {
+  const intro = 'Open this URL in a browser to sign in:\n\n  ', wait = '\nWaiting for the sign-in to finish...\n';
+  assert.deepEqual(browserLink(intro + v2link + '\n' + wait), { url: v2link });
+  assert.equal(browserLink(intro + v2link + wait.slice(0, 12)), null, 'the wait line is not whole');
+  assert.equal(browserLink(intro + v2link), null, 'the link is not whole');
+  assert.equal(browserLink(`${intro}https://[::1]:80/x\n${wait}`), null);
+  assert.equal(browserLink(`${intro}http://cursor.com/x\n${wait}`), null);
+  assert.equal(browserLink(`${intro}https://127.0.0.1/x\n${wait}`), null);
+  assert.equal(browserLink(`See https://status.x.ai\n${v2link}\n${wait}`), null, 'no introduction');
+  assert.equal(browserLink(`${intro}${v2link}\nWaiting for authorization...\n`)?.url, v2link);
+  assert.deepEqual(deviceCode('see https://\nhttps://accounts.x.ai/d?user_code=ABCD-EF12\n'), { url: 'https://accounts.x.ai/d?user_code=ABCD-EF12', code: 'ABCD-EF12' });
+  assert.equal(deviceCode(`${intro}${v2link}\n${wait}`), null);
+  // An unrelated link before the one that carries the code is not the login link, with or without the code on a line of its own.
+  const device = 'https://accounts.x.ai/oauth2/device?user_code=ABCD-EF12';
+  assert.deepEqual(deviceCode(`Note: https://status.x.ai\n\n  ${device}\n\n  ABCD-EF12\n`), { url: device, code: 'ABCD-EF12' });
+  assert.deepEqual(deviceCode(`Note: https://status.x.ai\n  ABCD-EF12\n`), { url: 'https://status.x.ai', code: 'ABCD-EF12' });
+  // Only the first line after the introduction can be the link: a loopback link is not skipped for a help link after it.
+  assert.equal(browserLink(`${intro}https://localhost/callback\nSee https://docs.x.ai/help\n${wait}`), null);
+  assert.equal(browserLink(`${intro}Visit https://docs.x.ai/help\n${v2link}\n${wait}`), null);
+  assert.deepEqual(browserLink(`${intro}\n\n${v2link}\n${wait}`), { url: v2link }, 'blank lines are skipped');
+  for (const host of ['127.0.0.2', 'sub.localhost', 'LOCALHOST.', '[::ffff:127.0.0.1]', '[::1]', '0.0.0.0'])
+    assert.equal(browserLink(`${intro}https://${host}/x\n${wait}`), null, host);
+  assert.deepEqual(browserLink(`${intro}https://localhost.example.com/x\n${wait}`), { url: 'https://localhost.example.com/x' });
+});
+
 test('a login the CLI ends without confirmation fails with the last line it said', async t => {
   const { login } = await machine(t, { FAKE_REFUSE: 'Error: access_denied' });
   assert.equal(await login.ended, 1);
@@ -83,7 +191,7 @@ test('a CLI that prints no link in time is given up on with what it said then, n
   await endWait(watch, 'Contacting x.ai...');
   assert.equal(await login.ended, 1);
   assert.equal(login.stdout, '');
-  assert.equal(lastLine(login.stderr), 'Contacting x.ai...');
+  assert.equal(lastLine(login.stderr), '等待 Grok 返回登录链接超时（最后输出：Contacting x.ai...）');
   assert.deepEqual(await coda.calls(), []);
 });
 

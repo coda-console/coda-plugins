@@ -1,21 +1,46 @@
 // A device-code login as the `sign-in` operation of `coda/resource@1` runs it: the entry says how to start the CLI that prints the
-// device link and code (`start()`, a child process with its output piped), and this reports them (`coda progress`, awaited
-// before the login is settled), gives the login 20 seconds to print them, ends it with its CLI, and settles it: `{}` when the
-// CLI ended well and nothing failed, else one line, the first reason noted, else the last line the CLI said.
+// device link and code, or the one browser link (`start()`, a child process with its output piped), and this reports them (`coda
+// progress`, awaited before the login is settled), gives the login 20 seconds to print them (else it times out, naming the last
+// line the CLI said), ends it with its CLI, and settles it: `{}` when the CLI ended well and nothing failed, else one line, the
+// first reason noted, else the last line the CLI said.
 import { execFile } from 'node:child_process';
 import { stripVTControlCharacters } from 'node:util';
 
-// The device code a login prints: a verification URL that carries the code, or the code alone on a line after it. Only whole
-// lines are read: output arrives in pieces, and a URL cut short would carry a code cut short.
+// Only whole lines are read: output arrives in pieces, and a URL cut short would carry a code cut short.
+const wholeLines = text => stripVTControlCharacters(text.slice(0, text.lastIndexOf('\n') + 1));
+const validUrl = text => { try { const url = new URL(text); return url.protocol === 'https:' && url.hostname ? url : null; } catch { return null; } };
+const CODE = /^[A-Z0-9]{4}-[A-Z0-9]{4,5}$/;
+
+// The device code a login prints (older CLIs): a verification URL that carries the code, or the code alone on a line.
 export function deviceCode(text) {
-  const plain = stripVTControlCharacters(text.slice(0, text.lastIndexOf('\n') + 1));
-  const url = plain.match(/https:\/\/\S+/)?.[0] ?? null;
-  let code = null;
-  try { code = url && new URL(url).searchParams.get('user_code'); } catch { return null; }
-  code ||= plain.match(/^\s*([A-Z0-9]{4}-[A-Z0-9]{4,5})\s*$/m)?.[1] ?? null;
-  return url && code && /^[A-Z0-9]{4}-[A-Z0-9]{4,5}$/.test(code) ? { url, code } : null;
+  const plain = wholeLines(text);
+  const alone = plain.match(/^\s*([A-Z0-9]{4}-[A-Z0-9]{4,5})\s*$/m)?.[1] ?? null;
+  const urls = [...plain.matchAll(/https:\/\/\S+/g)].map(([candidate]) => [candidate, validUrl(candidate)]).filter(([, url]) => url);
+  // A link that carries a code is the login link; else the first link, with the code alone on its line.
+  for (const [candidate, url] of urls) { const code = url.searchParams.get('user_code'); if (code && CODE.test(code)) return { url: candidate, code }; }
+  return urls.length && alone ? { url: urls[0][0], code: alone } : null;
 }
+
+// The single browser link a login prints (newer CLIs): an introduction, the link alone on a line, then the wait for the sign-in
+// to finish, which says no device code is to come (before it, a link without `user_code` may still be followed by one).
+const INTRO = /^(?:Open this URL in a browser to sign in|To sign in, open this URL in your browser):?$/i;
+// Loopback hosts, as `new URL()` spells them: `[::ffff:127.0.0.1]` becomes `[::ffff:7f00:1]`.
+const loopback = hostname => { const host = hostname.toLowerCase().replace(/\.$/, '');
+  return host === 'localhost' || host.endsWith('.localhost') || host.startsWith('127.') || host === '0.0.0.0' || host === '[::1]' || host.startsWith('[::ffff:7f'); };
+export function browserLink(text) {
+  const lines = wholeLines(text).split('\n').map(line => line.trim());
+  const intro = lines.findIndex(line => INTRO.test(line));
+  if (intro < 0) return null;
+  // The first line after the introduction is the link; anything else there (a loopback link, say) is no login.
+  const i = lines.findIndex((line, at) => at > intro && line);
+  const url = i > 0 && /^https:\/\/\S+$/.test(lines[i]) && validUrl(lines[i]);
+  if (!url || loopback(url.hostname)) return null;
+  return lines.slice(i + 1).some(line => /^Waiting for\b/i.test(line)) ? { url: lines[i] } : null;
+}
+const loginLink = text => deviceCode(text) ?? browserLink(text);
 const lastLine = text => stripVTControlCharacters(text).split('\n').map(line => line.trim()).filter(Boolean).at(-1);
+// The last thing said on the stream that spoke last, else (it said only blanks) on the other.
+const lastSaid = (said, latest) => lastLine(said[latest]) || lastLine(said[latest === 'stdout' ? 'stderr' : 'stdout']);
 // Coda's own command: what it prints, or why it failed (its last line).
 const coda = (...args) => new Promise((done, fail) => execFile('coda', args, (error, stdout, stderr) =>
   error ? fail(new Error(stderr.trim().split('\n').at(-1) || error.message)) : done(stdout)));
@@ -27,10 +52,13 @@ export async function deviceLogin(start, name) {
   let latest = 'stdout', reported = false, reporting = Promise.resolve(), failed = null;
   // The first reason stays: what the CLI says when it is ended for it (cancelled, say) is not the reason.
   const fail = reason => { failed ??= reason; child.kill(); };
-  const silent = setTimeout(() => fail(lastLine(said[latest]) || '登录没有完成，请重新登录。'), 20_000);
+  const silent = setTimeout(() => {
+    const last = lastSaid(said, latest);
+    fail(last ? `等待 ${name} 返回登录链接超时（最后输出：${last}）` : `等待 ${name} 返回登录链接超时，请重试。`);
+  }, 20_000);
   const heard = stream => chunk => {
     said[stream] = (said[stream] + chunk).slice(-8000); latest = stream;
-    const found = !reported && deviceCode(said[stream]);
+    const found = !reported && loginLink(said[stream]);
     if (!found) return;
     reported = true; clearTimeout(silent);
     reporting = coda('progress', JSON.stringify(found)).catch(error => fail(error.message));
@@ -43,6 +71,6 @@ export async function deviceLogin(start, name) {
   clearTimeout(silent);
   await reporting;
   if (code === 0 && !failed) { console.log('{}'); return; }
-  console.error(failed ?? lastLine(said[latest]) ?? '登录没有完成，请重新登录。');
+  console.error(failed ?? lastSaid(said, latest) ?? '登录没有完成，请重新登录。');
   process.exitCode = 1;
 }

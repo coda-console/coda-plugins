@@ -23,7 +23,7 @@ Grok Agent：适配运行机上 Grok CLI 的 ACP 与审批模式；资源页的�
   重置时间取当前周期结束；设了按需上限时另一条「按需用量」（旧格式没给按需已用时取超出额度的部分）。预付余额是金额，不折算，不显示。
   登录文件读不了、CLI 的订阅查询说登录已失效（此时不再查账号信息和额度）、或有登录而 CLI 没就绪（找不到、`--version` 起不来、读不出版本或低于最低版本，与安装同一个检查）时，记录照写：一行「Grok」写原因，登录与安装入口照常在；CLI 起不来、不答复、答复读不懂或没有额度时，命令以非零退出，原因写在标准错误的最后一行，Coda 保留上一份记录，资源页显示「更新失败：原因」。记录命令是 `scripts/resource.mjs`，不定时（没有 `every`），资源页打开、点「刷新」和每个操作之后运行。
 - **身份**：`grok:<邮箱的哈希>`，邮箱本身不显示也不送出。
-- **登录**：操作 `sign-in`（`scripts/sign-in.mjs`）运行 `grok login --device-auth`（设备码，可以用 X 账号确认），`BROWSER=/usr/bin/true`，运行机上不开浏览器；把它打印的链接与设备码用 `coda progress` 报给 Coda（只认完整的行，两路输出各自成行；报完才算登录结束，报失败登录就失败），20 秒内没有链接就失败，原因是那时 CLI 说的最后一行；这套流程在 `scripts/device-login.mjs`。
+- **登录**：操作 `sign-in`（`scripts/sign-in.mjs`）运行 `grok login --device-auth`（设备码，可以用 X 账号确认），`BROWSER=/usr/bin/true`，运行机上不开浏览器；把它打印的登录信息用 `coda progress` 报给 Coda（只认完整的行，两路输出各自成行；报完才算登录结束，报失败登录就失败）。两种格式都认：旧版的设备码，链接带 `user_code` 或设备码单独一行，报 `{ url, code }`；新版 CLI 的浏览器单链接，须依次出现「Open this URL in a browser to sign in:」（或「To sign in, open this URL in your browser:」）引导行、独占一行的 `https:` 链接（非回环地址）和 `Waiting for…` 等待行，只报 `{ url }`。设备码优先；链接后面可能还有设备码时不提前按单链接报，报错里的帮助链接也不当登录链接。20 秒内没有识别到链接就失败，原因是「等待 Grok 返回登录链接超时（最后输出：那时 CLI 说的最后一行）」（一行也没说则为「…超时，请重试。」），CLI 被结束时说的话不覆盖它，即使 CLI 以 0 退出也算失败；CLI 自己非零退出时，原因仍是它说的最后一行（如 `Error: access_denied`）。这套流程在 `scripts/device-login.mjs`。
 - **安装**：操作 `install`（`scripts/install.mjs`，设置动作 `scripts/setup.mjs` 也用它）运行官方安装脚本 `curl -fsSL https://x.ai/cli/install.sh | bash`，下载约 150 MB 装进 `~/.grok/bin`。运行时 `SHELL` 置空、`~/.grok/bin` 放在 `PATH` 最前，
   脚本因此不改 shell 配置、不往 `~/.local/bin` 建链接；除 `~/.grok` 外只写一个 fish 补全文件。
   安装脚本退出 0 还不算装好：之后再查一遍找到的 CLI（能启动、读得出版本、不低于 1.0.52），过了才报成功，否则失败并写明原因；设置动作和记录的 `signIn.installed` 用的是同一个检查（`scripts/install.mjs` 的 `needed`）。
