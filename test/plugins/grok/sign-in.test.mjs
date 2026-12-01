@@ -169,7 +169,16 @@ test('what the CLI printed is read whole line by line: a bad link before the log
   // An unrelated link before the one that carries the code is not the login link, with or without the code on a line of its own.
   const device = 'https://accounts.x.ai/oauth2/device?user_code=ABCD-EF12';
   assert.deepEqual(deviceCode(`Note: https://status.x.ai\n\n  ${device}\n\n  ABCD-EF12\n`), { url: device, code: 'ABCD-EF12' });
-  assert.deepEqual(deviceCode(`Note: https://status.x.ai\n  ABCD-EF12\n`), { url: 'https://status.x.ai', code: 'ABCD-EF12' });
+  assert.equal(deviceCode('Note: https://status.x.ai\n  ABCD-EF12\n'), null, 'a notice\'s link is not paired with a code');
+  const plain = 'https://accounts.x.ai/oauth2/device';
+  assert.deepEqual(deviceCode(`Note: https://status.x.ai\n\nTo sign in, open this URL in your browser:\n\n  ${plain}\n\nConfirm this code in your browser:\n\n  ABCD-EF12\n\nWaiting for authorization...\n`), { url: plain, code: 'ABCD-EF12' }, 'the link the login introduces');
+  assert.equal(deviceCode(`ABCD-EF12\n\nTo sign in, open this URL in your browser:\n\n  ${plain}\n`), null, 'a code before the link is not its code');
+  assert.equal(deviceCode(`To sign in, open this URL in your browser:\nSee https://status.x.ai\n  ${plain}\n  ABCD-EF12\n`), null, 'only the first line after the introduction is the link');
+  for (const host of ['localhost', '127.0.0.1', '[::1]', 'sub.localhost', '[::ffff:127.0.0.1]']) {
+    assert.equal(deviceCode(`https://${host}/device?user_code=ABCD-EF12\n`), null, host);
+    assert.equal(deviceCode(`To sign in, open this URL in your browser:\n\n  https://${host}/device\n\n  ABCD-EF12\n\nWaiting for authorization...\n`), null, host);
+  }
+  assert.deepEqual(deviceCode(`https://localhost/device?user_code=ABCD-EF12\n${device}\n`), { url: device, code: 'ABCD-EF12' }, 'a loopback link is skipped for the real one');
   // Only the first line after the introduction can be the link: a loopback link is not skipped for a help link after it.
   assert.equal(browserLink(`${intro}https://localhost/callback\nSee https://docs.x.ai/help\n${wait}`), null);
   assert.equal(browserLink(`${intro}Visit https://docs.x.ai/help\n${v2link}\n${wait}`), null);

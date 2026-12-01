@@ -8,34 +8,40 @@ import { stripVTControlCharacters } from 'node:util';
 
 // Only whole lines are read: output arrives in pieces, and a URL cut short would carry a code cut short.
 const wholeLines = text => stripVTControlCharacters(text.slice(0, text.lastIndexOf('\n') + 1));
-const validUrl = text => { try { const url = new URL(text); return url.protocol === 'https:' && url.hostname ? url : null; } catch { return null; } };
+// Loopback hosts, as `new URL()` spells them: `[::ffff:127.0.0.1]` becomes `[::ffff:7f00:1]`.
+const loopback = hostname => { const host = hostname.toLowerCase().replace(/\.$/, '');
+  return host === 'localhost' || host.endsWith('.localhost') || host.startsWith('127.') || host === '0.0.0.0' || host === '[::1]' || host.startsWith('[::ffff:7f'); };
+// A link a login can send a person to: `https:`, a host, not a loopback one.
+const validUrl = text => { try { const url = new URL(text); return url.protocol === 'https:' && url.hostname && !loopback(url.hostname) ? url : null; } catch { return null; } };
 const CODE = /^[A-Z0-9]{4}-[A-Z0-9]{4,5}$/;
+const INTRO = /^(?:Open this URL in a browser to sign in|To sign in, open this URL in your browser):?$/i;
+// The link the login introduces ("open this URL to sign in"): the first line after the introduction, and only that, must be the
+// link alone. With it, the lines after it.
+function introducedLink(lines) {
+  const intro = lines.findIndex(line => INTRO.test(line));
+  const at = intro < 0 ? -1 : lines.findIndex((line, i) => i > intro && line);
+  if (at < 0 || !/^https:\/\/\S+$/.test(lines[at]) || !validUrl(lines[at])) return null;
+  return { url: lines[at], after: lines.slice(at + 1) };
+}
 
-// The device code a login prints (older CLIs): a verification URL that carries the code, or the code alone on a line.
+// The device code a login prints (older CLIs): a verification URL that carries the code, or the link the login introduces with
+// the code alone on a line after it. A link that is neither (a status page in a notice, say) is not paired with a code.
 export function deviceCode(text) {
   const plain = wholeLines(text);
-  const alone = plain.match(/^\s*([A-Z0-9]{4}-[A-Z0-9]{4,5})\s*$/m)?.[1] ?? null;
-  const urls = [...plain.matchAll(/https:\/\/\S+/g)].map(([candidate]) => [candidate, validUrl(candidate)]).filter(([, url]) => url);
-  // A link that carries a code is the login link; else the first link, with the code alone on its line.
-  for (const [candidate, url] of urls) { const code = url.searchParams.get('user_code'); if (code && CODE.test(code)) return { url: candidate, code }; }
-  return urls.length && alone ? { url: urls[0][0], code: alone } : null;
+  for (const [candidate] of plain.matchAll(/https:\/\/\S+/g)) {
+    const code = validUrl(candidate)?.searchParams.get('user_code');
+    if (code && CODE.test(code)) return { url: candidate, code };
+  }
+  const link = introducedLink(plain.split('\n').map(line => line.trim()));
+  const code = link?.after.find(line => CODE.test(line));
+  return code ? { url: link.url, code } : null;
 }
 
 // The single browser link a login prints (newer CLIs): an introduction, the link alone on a line, then the wait for the sign-in
 // to finish, which says no device code is to come (before it, a link without `user_code` may still be followed by one).
-const INTRO = /^(?:Open this URL in a browser to sign in|To sign in, open this URL in your browser):?$/i;
-// Loopback hosts, as `new URL()` spells them: `[::ffff:127.0.0.1]` becomes `[::ffff:7f00:1]`.
-const loopback = hostname => { const host = hostname.toLowerCase().replace(/\.$/, '');
-  return host === 'localhost' || host.endsWith('.localhost') || host.startsWith('127.') || host === '0.0.0.0' || host === '[::1]' || host.startsWith('[::ffff:7f'); };
 export function browserLink(text) {
-  const lines = wholeLines(text).split('\n').map(line => line.trim());
-  const intro = lines.findIndex(line => INTRO.test(line));
-  if (intro < 0) return null;
-  // The first line after the introduction is the link; anything else there (a loopback link, say) is no login.
-  const i = lines.findIndex((line, at) => at > intro && line);
-  const url = i > 0 && /^https:\/\/\S+$/.test(lines[i]) && validUrl(lines[i]);
-  if (!url || loopback(url.hostname)) return null;
-  return lines.slice(i + 1).some(line => /^Waiting for\b/i.test(line)) ? { url: lines[i] } : null;
+  const link = introducedLink(wholeLines(text).split('\n').map(line => line.trim()));
+  return link?.after.some(line => /^Waiting for\b/i.test(line)) ? { url: link.url } : null;
 }
 const loginLink = text => deviceCode(text) ?? browserLink(text);
 const lastLine = text => stripVTControlCharacters(text).split('\n').map(line => line.trim()).filter(Boolean).at(-1);
