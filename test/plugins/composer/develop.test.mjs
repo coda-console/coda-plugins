@@ -284,12 +284,12 @@ test('块结束回到需求进行中：合进了写上提交和块的运行；�
 
 test('提交验收开需求分支进目标分支的 PR：不带会话开，正文是汇报、从需求分支历史读的块与改动区域；再提交更新同一个 PR', t => {
   const f = fixture(t); f.run('branch');
-  const first = f.land('one', 'first', '输入框[草稿]可以输入\n\nCoda-Piece: piece-9');
+  const first = f.land('one', 'first', '修 `items[0]` 越界，见 <https://example.com>\n\nCoda-Piece: piece-9');
   const head = f.land('two', 'second', '补齐状态\n\nCoda-Piece: piece-12');
   f.progress('submit', '汇报');
   const opened = f.run('pr').outputs;
-  // 紧凑 Markdown：短提交号是行内代码，块标题链到块的运行（标题里的方括号转义），改动统计是一行 ### 标题。
-  const summary = `汇报\n\n### 块\n- \`${first.slice(0, 12)}\` [输入框\\[草稿\\]可以输入](coda://workflow-runs/piece-9)\n- \`${head.slice(0, 12)}\` [补齐状态](coda://workflow-runs/piece-12)\n\n### 改动 · 2 个文件 \`+2 -0\`\n- 根目录：2 个文件 \`+2 -0\``;
+  // 紧凑 Markdown：短提交号是行内代码并链到块的运行，标题原样跟在链接后面（行内代码、网址不转义，不会截断链接），改动统计是一行 ### 标题。
+  const summary = `汇报\n\n### 块\n- [\`${first.slice(0, 12)}\`](coda://workflow-runs/piece-9) 修 \`items[0]\` 越界，见 <https://example.com>\n- [\`${head.slice(0, 12)}\`](coda://workflow-runs/piece-12) 补齐状态\n\n### 改动 · 2 个文件 \`+2 -0\`\n- 根目录：2 个文件 \`+2 -0\``;
   assert.deepEqual(opened, { checked: 'false', url: PR, head, base: f.remote('main'), branch: 'req/run-1', summary,
     task: '需求：输入框\n\n目标与完成标准：\n输入框可以输入\n\n主 Agent 的汇报：\n汇报' });
   assert.ok(!f.calls().some(c => c.args[1] === 'list' && c.args.includes('merged')), '块不开 PR，不从 GitHub 找');
@@ -306,7 +306,7 @@ test('提交验收开需求分支进目标分支的 PR：不带会话开，正�
   assert.equal(f.calls().filter(c => c.args[1] === 'create').length, 1);
   const edit = f.calls().find(c => c.args[1] === 'edit');
   assert.deepEqual(edit.args.slice(0, 3), ['pr', 'edit', PR]);
-  assert.ok(edit.body.startsWith(`新汇报\n\n### 块\n- \`${first.slice(0, 12)}\` [输入框\\[草稿\\]可以输入](coda://workflow-runs/piece-9)\n- \`${head.slice(0, 12)}\` [补齐状态](coda://workflow-runs/piece-12)\n- \`${third.slice(0, 12)}\` 块 three\n\n### 改动 · 3 个文件 \`+3 -0\``), edit.body);
+  assert.ok(edit.body.startsWith(`新汇报\n\n### 块\n- [\`${first.slice(0, 12)}\`](coda://workflow-runs/piece-9) 修 \`items[0]\` 越界，见 <https://example.com>\n- [\`${head.slice(0, 12)}\`](coda://workflow-runs/piece-12) 补齐状态\n- \`${third.slice(0, 12)}\` 块 three\n\n### 改动 · 3 个文件 \`+3 -0\``), edit.body);
   assert.deepEqual(f.calls().find(c => c.args[1] === 'list' && c.args.includes('open')).args,
     ['pr', 'list', '--head', 'req/run-1', '--base', 'main', '--state', 'open', '--limit', '1', '--json', 'url', '--jq', '.[].url']);
 });
@@ -325,7 +325,7 @@ test('块列表也列出在合并提交第二父链上的块：跟上目标分�
   f.progress('submit', '汇报');
   const summary = f.run('pr').outputs.summary;
   const list = summary.split('\n\n')[1].split('\n').slice(1);
-  assert.ok(list.includes(`- \`${other.slice(0, 12)}\` [补齐状态](coda://workflow-runs/piece-b)`), summary);
+  assert.ok(list.includes(`- [\`${other.slice(0, 12)}\`](coda://workflow-runs/piece-b) 补齐状态`), summary);
   assert.deepEqual(list.filter(line => !line.includes('piece-b')).map(line => line.slice(3, 15)), [synced.slice(0, 12), head.slice(0, 12)], 'first-parent 上没带标记的照列');
 });
 
@@ -1110,7 +1110,7 @@ test('假宿主走一遍：两块的需求提交验收，整体评审有必须�
     assert.ok(overallCard.includes(text), text);
   assert.ok(backCard.includes('整体评审后主 Agent 选了回到进行中。\n先修登录跳转\n整体评审的结论：'), backCard);
   // 第一次提交验收是旧的纯文本汇报，第二次照模板写了 ###：汇报都原样放在最前面，流程不另补标题。
-  for (const text of ['### 做了什么\n- 输入框能输入，登录跳转修好\n### 需要你知道\n无\n\n### 块\n- `', '### 整体评审的小问题（没有修，评审时需求分支 head', '- 变量名（one:1）', '\n\n---\n\n- **检查**：项目检查、合并前检查、GitHub 检查已通过，整条需求分支在 ']) assert.ok(approveCard.includes(text), text);
+  for (const text of ['### 做了什么\n- 输入框能输入，登录跳转修好\n### 需要你知道\n无\n\n### 块\n- [`', '### 整体评审的小问题（没有修，评审时需求分支 head', '- 变量名（one:1）', '\n\n---\n\n- **检查**：项目检查、合并前检查、GitHub 检查已通过，整条需求分支在 ']) assert.ok(approveCard.includes(text), text);
   t.diagnostic(`「整体评审结论」卡：\n${overallCard}`);
   t.diagnostic(`「批准合并」卡：\n${approveCard}`);
 });

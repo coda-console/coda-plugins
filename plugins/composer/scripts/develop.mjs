@@ -54,14 +54,14 @@ const back = reason => { state.feedback = reason; save(); };
 // 合进需求分支的块，从需求分支的历史读（目标分支最新提交到需求分支 head，按先后）：说明带 Coda-Piece: <运行 ID> 的块合入提交，
 // 不论在哪条父链上（跟上目标分支的块把需求分支合进自己时，别的块在合并提交的第二父链上），附上那次运行；
 // 再加上 first-parent 上没带它的提交（跟上目标分支的块的合并提交等）。流程直接推的另列，不算块。
-// 汇总是紧凑 Markdown，批准卡与 PR 描述共用：短提交号写成行内代码，块的标题链到它的运行（GitHub 不认 coda:// 链接，只显示标题）。
-const linkText = text => text.replace(/[\\[\]]/g, '\\$&');
+// 汇总是紧凑 Markdown，批准卡与 PR 描述共用：短提交号写成行内代码，块的短提交号链到它的运行（GitHub 不认 coda:// 链接，只显示提交号）；
+// 链接只包住提交号，标题原样跟在后面，标题里的行内代码、网址照常渲染，不用转义。
 const pieces = (base, head) => {
   const direct = new Set((state.pushed ?? []).map(p => p.commit)), range = `${base}..${head}`;
   const first = new Set(git('log', '--first-parent', '--format=%H', range).split('\n'));
   const lines = git('log', '--topo-order', '--reverse', '--format=%H%x09%s%x09%(trailers:key=Coda-Piece,valueonly,separator=%x2C)', range).split('\n').filter(Boolean);
   return lines.map(line => line.split('\t')).filter(([commit, , run]) => (run || first.has(commit)) && !direct.has(commit))
-    .map(([commit, subject, run]) => `- \`${commit.slice(0, 12)}\` ${run ? `[${linkText(subject)}](coda://workflow-runs/${run})` : subject}`).join('\n') || '（还没有合进需求分支的块）';
+    .map(([commit, subject, run]) => `- ${run ? `[\`${commit.slice(0, 12)}\`](coda://workflow-runs/${run})` : `\`${commit.slice(0, 12)}\``} ${subject}`).join('\n') || '（还没有合进需求分支的块）';
 };
 
 // 这次提交验收的项目检查是否带契约：契约模式，且这次没勾「交用户批准」。
