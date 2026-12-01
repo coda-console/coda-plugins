@@ -174,7 +174,8 @@ test('what the CLI printed is read whole line by line: a bad link before the log
   assert.deepEqual(deviceCode(`Note: https://status.x.ai\n\nTo sign in, open this URL in your browser:\n\n  ${plain}\n\nConfirm this code in your browser:\n\n  ABCD-EF12\n\nWaiting for authorization...\n`), { url: plain, code: 'ABCD-EF12' }, 'the link the login introduces');
   assert.equal(deviceCode(`ABCD-EF12\n\nTo sign in, open this URL in your browser:\n\n  ${plain}\n`), null, 'a code before the link is not its code');
   assert.equal(deviceCode(`To sign in, open this URL in your browser:\nSee https://status.x.ai\n  ${plain}\n  ABCD-EF12\n`), null, 'only the first line after the introduction is the link');
-  for (const host of ['localhost', '127.0.0.1', '[::1]', 'sub.localhost', '[::ffff:127.0.0.1]']) {
+  const loopbacks = ['localhost', 'LOCALHOST.', 'sub.localhost', '127.0.0.1', '127.0.0.2', '127.1', '0.0.0.0', '[::1]', '[::]', '[::ffff:127.0.0.0]', '[::ffff:127.0.0.1]', '[::ffff:127.255.255.255]', '[::ffff:0.0.0.0]'];
+  for (const host of loopbacks) {
     assert.equal(deviceCode(`https://${host}/device?user_code=ABCD-EF12\n`), null, host);
     assert.equal(deviceCode(`To sign in, open this URL in your browser:\n\n  https://${host}/device\n\n  ABCD-EF12\n\nWaiting for authorization...\n`), null, host);
   }
@@ -183,9 +184,12 @@ test('what the CLI printed is read whole line by line: a bad link before the log
   assert.equal(browserLink(`${intro}https://localhost/callback\nSee https://docs.x.ai/help\n${wait}`), null);
   assert.equal(browserLink(`${intro}Visit https://docs.x.ai/help\n${v2link}\n${wait}`), null);
   assert.deepEqual(browserLink(`${intro}\n\n${v2link}\n${wait}`), { url: v2link }, 'blank lines are skipped');
-  for (const host of ['127.0.0.2', 'sub.localhost', 'LOCALHOST.', '[::ffff:127.0.0.1]', '[::1]', '0.0.0.0'])
-    assert.equal(browserLink(`${intro}https://${host}/x\n${wait}`), null, host);
-  assert.deepEqual(browserLink(`${intro}https://localhost.example.com/x\n${wait}`), { url: 'https://localhost.example.com/x' });
+  for (const host of loopbacks) assert.equal(browserLink(`${intro}https://${host}/x\n${wait}`), null, host);
+  // Hosts that only look like loopback ones are hosts: a name, or an IPv4-mapped 0.127.0.1.
+  for (const host of ['127.login.example.com', 'localhost.example.com', '[::ffff:7f:1]']) {
+    assert.deepEqual(browserLink(`${intro}https://${host}/x\n${wait}`), { url: `https://${host}/x` }, host);
+    assert.deepEqual(deviceCode(`https://${host}/device?user_code=ABCD-EF12\n`), { url: `https://${host}/device?user_code=ABCD-EF12`, code: 'ABCD-EF12' }, host);
+  }
 });
 
 test('a login the CLI ends without confirmation fails with the last line it said', async t => {

@@ -4,13 +4,20 @@
 // line the CLI said), ends it with its CLI, and settles it: `{}` when the CLI ended well and nothing failed, else one line, the
 // first reason noted, else the last line the CLI said.
 import { execFile } from 'node:child_process';
+import { isIPv4 } from 'node:net';
 import { stripVTControlCharacters } from 'node:util';
 
 // Only whole lines are read: output arrives in pieces, and a URL cut short would carry a code cut short.
 const wholeLines = text => stripVTControlCharacters(text.slice(0, text.lastIndexOf('\n') + 1));
-// Loopback hosts, as `new URL()` spells them: `[::ffff:127.0.0.1]` becomes `[::ffff:7f00:1]`.
-const loopback = hostname => { const host = hostname.toLowerCase().replace(/\.$/, '');
-  return host === 'localhost' || host.endsWith('.localhost') || host.startsWith('127.') || host === '0.0.0.0' || host === '[::1]' || host.startsWith('[::ffff:7f'); };
+// Loopback and unspecified hosts, as `new URL()` spells them (lower case, IPv4 in full, IPv6 compressed): `127.1` becomes
+// `127.0.0.1`, `[::ffff:127.0.0.1]` becomes `[::ffff:7f00:1]` (`7f00`..`7fff` is 127.0.0.0/8; `[::ffff:7f:1]` is 0.127.0.1). A
+// name that merely starts like an address (`127.login.example.com`) is a name.
+const loopback = hostname => {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (isIPv4(host)) return host.startsWith('127.') || host === '0.0.0.0';
+  return host === '[::1]' || host === '[::]' || host === '[::ffff:0:0]' || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
+};
 // A link a login can send a person to: `https:`, a host, not a loopback one.
 const validUrl = text => { try { const url = new URL(text); return url.protocol === 'https:' && url.hostname && !loopback(url.hostname) ? url : null; } catch { return null; } };
 const CODE = /^[A-Z0-9]{4}-[A-Z0-9]{4,5}$/;
