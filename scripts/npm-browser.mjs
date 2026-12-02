@@ -84,6 +84,11 @@ function classifySheet(snapshot) {
         || !mentionsOnlyNpmjs(list(sheet.texts))) {
       return ['unknown', '无法确认多凭据选择控件属于 npmjs.com 的 Safari 通行密钥弹窗'];
     }
+    // clickableChoice 与 safari-ax 的 firstClickable 是同一条规则：没有可 AXPress 的单选、行或单元格就不是可自动点的选择。
+    if (sheet.clickableChoice !== true) {
+      return ['unknown', typeof sheet.choiceReason === 'string' && sheet.choiceReason
+        ? sheet.choiceReason : '通行密钥弹窗有选择控件，但不能自动点第一条'];
+    }
     return ['passkey-choice', 'npmjs.com 的通行密钥弹窗有凭据可选'];
   }
   const enabled = list(sheet.secureFields).filter(field => field?.enabled);
@@ -254,8 +259,10 @@ export async function pressPasskeyContinue(runner, expectedId) {
 
 export async function pressHumanCheckbox(runner, expectedId) {
   const { state, reason } = await observeSafari(runner, expectedId);
-  if (state !== 'human-checkbox') throw new Error(`当前状态是 ${state}，不点击人机验证复选框：${reason}`);
-  return parseJson(await runner('safari-ax', ['press-human-checkbox', expectedId]), '点击人机验证复选框');
+  if (state === 'human-checkbox') return parseJson(await runner('safari-ax', ['press-human-checkbox', expectedId]), '点击人机验证复选框');
+  // 认不出的页面（含切到别的授权）仍是点击失败。已识别成别的步骤或质询时没有点成，交给调用方重新观测。
+  if (state === 'unknown') throw new Error(`当前状态是 unknown，不点击人机验证复选框：${reason}`);
+  return { ok: true, skipped: true, reason };
 }
 
 export async function main(argv = process.argv.slice(2), runner = createRunner()) {

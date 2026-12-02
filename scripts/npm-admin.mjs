@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // .coda/workflows/npm-admin.bpmn 的各步骤：新包首发（bootstrap）与单版本废弃（deprecate）时在本机登录 npm。
 // 两个并行分支只经 $CODA_ARTIFACTS/npm-admin/ 里的非密文状态文件交流：run-cli 跑 npm CLI，写 auth-url.json / auth-settled.json / cli-done.json /
-// cleanup.json；poll-step 在 Safari 打开授权链接、只在授权未完成时观测页面。识别到唯一的人机验证复选框就自己点一次，
-// 点完仍是质询、或多个复选框认不出时才要人机验证。通行密钥弹窗（含多条凭据）也由脚本自己点第一条，不把桌面交给本人。
+// cleanup.json；poll-step 在 Safari 打开授权链接、只在授权未完成时观测页面。识别到唯一的人机验证复选框就自己点一次；
+// 点之前复选框变了就改为要人机验证，不因此中止授权。通行密钥弹窗（含多条凭据）也由脚本自己点第一条，不把桌面交给本人。
 // 其余告诉流程下一步要凭据还是系统密码。
 // 放弃时写 browser-abort.json，run-cli 随即停下。隔离的 npmrc 与 token 只在 run-cli 的私有临时目录里，用完 logout 并删除。
 // 每个子命令的参数取自环境变量：
@@ -307,7 +307,7 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
       const auth = readState(dir, FILES.auth);
       if (auth && auth.seq > state.seq) {
         await browser.open(auth.url);
-        Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {}, loginSince: null });
+        Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {}, loginSince: null, checkboxMissed: false });
         save();
         unknownSince = null;
         await sleep(limits.settle);
@@ -322,11 +322,17 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
         switch (page.state) {
           case 'human-checkbox':
             // 每次授权只点一次：复选框还在就说明勾选不够，交给本人，不再点第二次。
-            if (state.asks['human-checkbox']) {
+            // 点下去之前复选框禁用或变成多个：没有点成，重新观测。仍是质询就交给本人，不中止授权。
+            if (state.asks['human-checkbox'] || state.checkboxMissed) {
               return over('verify_human') ? abort(`人机验证后仍是 Cloudflare 质询：${page.reason}`) : reply('verify_human', page.reason);
             }
+            if ((await browser.pressHumanCheckbox(state.authId))?.skipped) {
+              state.checkboxMissed = true;
+              save();
+              await sleep(limits.settle);
+              continue;
+            }
             state.asks['human-checkbox'] = 1;
-            await browser.pressHumanCheckbox(state.authId);
             state.acted = true;
             save();
             await sleep(limits.settle);

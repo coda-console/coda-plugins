@@ -481,6 +481,19 @@ test('poll-step：唯一的人机验证复选框自己点一次；点完仍在�
   assert.deepEqual(passed.calls.filter(([verb]) => verb === 'human-checkbox'), [['human-checkbox', '1']]);
   assert.equal(readState(passed.dir, FILES.abort), null);
 
+  const missed = pollHarness(['human-checkbox', 'human-checkbox']);
+  missed.browser.pressHumanCheckbox = async id => { missed.calls.push(['human-skipped', id]); return { ok: true, skipped: true, reason: '人机验证复选框有 2 个，需要恰好 1 个' }; };
+  missed.auth(1);
+  assert.deepEqual(await missed.poll(), { action: 'verify_human', reason: '页面 human-checkbox' });
+  assert.deepEqual(missed.calls.filter(([verb]) => verb === 'human-skipped'), [['human-skipped', '1']]);
+  assert.equal(readState(missed.dir, FILES.abort), null);
+
+  const moved = pollHarness(['human-checkbox', 'npm-login']);
+  moved.browser.pressHumanCheckbox = async id => { moved.calls.push(['human-skipped', id]); return { ok: true, skipped: true, reason: '人机验证复选框未启用' }; };
+  moved.auth(1);
+  assert.equal((await moved.poll()).action, 'need_credentials');
+  assert.equal(readState(moved.dir, FILES.abort), null);
+
   const dir = join(temp(), 'npm-admin'), log = [];
   const snapshot = {
     axTrusted: true, frontBundle: 'com.apple.Safari', url: 'https://www.npmjs.com/login?next=%2Flogin%2Fcli%2F1',
