@@ -39,7 +39,7 @@ export function shownCodexAsyncMessages(source) {
 }
 
 // One call's questions as a form: question i is the required field `q{i}`, its options a choice with one more for an answer
-// written in `q{i}_other`; without options it is text.
+// written in `q{i}_other`; without options it is text. It holds Coda's turn going only while `announce` says so.
 export function questionForm(sessionId, questions) {
   const properties = {};
   questions.forEach((q, i) => {
@@ -48,7 +48,8 @@ export function questionForm(sessionId, questions) {
       oneOf: [...q.options.map(option => ({ const: option, title: option })), { const: OTHER, title: '其他（写在下面）' }] };
     properties[`q${i}_other`] = { type: 'string', title: '其他' };
   });
-  return { sessionId, mode: 'form', message: 'Codex 需要你的回答', requestedSchema: { type: 'object', properties, required: questions.map((_, i) => `q${i}`) } };
+  return { sessionId, mode: 'form', message: 'Codex 需要你的回答', requestedSchema: { type: 'object', properties, required: questions.map((_, i) => `q${i}`) },
+    _meta: { coda: { holdsTurn: false } } };
 }
 
 // What the user said to a card, as the message Codex is told, a line a question. A decline with the host's reason
@@ -66,7 +67,7 @@ export function answerText(questions, response) {
 
 export class CodexQuestions {
   constructor() {
-    // Coda's turn: its prompt, the codex-acp prompt running in it, its cards and steering in flight by id, the answers
+    // Coda's turn: its prompt, the codex-acp prompt running in it, whether its cards hold it going, its cards and steering in flight by id, the answers
     // waiting for codex-acp's prompt to end, codex-acp's last reply, and whether a cancel withdrew what it waited for.
     this.turn = null; this.next = 0;
   }
@@ -74,7 +75,7 @@ export class CodexQuestions {
   fromCoda(message) {
     const turn = this.turn;
     if (message.method === 'session/prompt') {
-      this.turn = { id: message.id, sessionId: message.params?.sessionId, running: message.id, cards: new Map(), steers: new Map(), queued: [], reply: null, cancelled: false };
+      this.turn = { id: message.id, sessionId: message.params?.sessionId, running: message.id, holds: false, cards: new Map(), steers: new Map(), queued: [], reply: null, cancelled: false };
       return { agent: [message], coda: [] };
     }
     if (own(message)) {
@@ -121,6 +122,17 @@ export class CodexQuestions {
     const id = `${OWN}${this.next++}`;
     turn.cards.set(id, questions);
     return { agent: [], coda: [...said, { jsonrpc: '2.0', id, method: 'elicitation/create', params: questionForm(turn.sessionId, questions) }] };
+  }
+  // What a call came to, with what Coda is told of whether its cards hold the turn going: only while codex-acp has no prompt
+  // running of its own and a card waits, said as that changes.
+  announce(said) {
+    const turn = this.turn;
+    if (!turn) return said;
+    const holds = turn.running === null && turn.cards.size > 0;
+    if (holds === turn.holds) return said;
+    turn.holds = holds;
+    return { agent: said.agent, coda: [...said.coda, { jsonrpc: '2.0', method: 'session/update',
+      params: { sessionId: turn.sessionId, update: { sessionUpdate: 'session_info_update', _meta: { coda: { holdsTurn: holds } } } } }] };
   }
   // An answer goes into the running prompt's turn, else runs as the next prompt.
   deliver(text) {

@@ -71,7 +71,11 @@ const toCodex = message => {
   for (const each of agent) input.write(`${JSON.stringify(each)}\n`);
   for (const each of coda) say(each);
 };
-const pass = ({ agent, coda }) => { for (const each of agent) toCodex(each); for (const each of coda) say(codexDisplayNames(explainCodexError(each))); };
+const pass = said => {
+  const { agent, coda } = questions.announce(said);
+  for (const each of agent) toCodex(each);
+  for (const each of coda) say(codexDisplayNames(explainCodexError(each)));
+};
 listen(line => {
   for (const message of waits.fromAgent(parse(line))) for (const told of unrecognized.fromAgent(message)) for (const each of reviews.fromAgent(told)) pass(questions.fromAgent(each));
 });
