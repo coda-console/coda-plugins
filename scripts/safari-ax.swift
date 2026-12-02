@@ -33,6 +33,12 @@ func text(_ e: AXUIElement, _ name: String) -> String? {
     return t.isEmpty ? nil : t
 }
 
+func textNoted(_ e: AXUIElement, _ name: String, _ gaps: Gaps) -> String? {
+    guard let s = read(e, name, gaps) as? String else { return nil }
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    return t.isEmpty ? nil : t
+}
+
 // 扫描没读全的原因；只记第一条。
 final class Gaps {
     var reason: String?
@@ -115,22 +121,26 @@ struct Reader<E> {
     let role: (E, Gaps) -> String
     let children: (E, Gaps) -> [E]
     let sheets: (E, Gaps) -> [E]
-    let text: (E, String) -> String?
+    let text: (E, String, Gaps) -> String?
     let url: (E) -> String?
     let rect: (E) -> Any
     let enabled: (E) -> Bool
     let owner: (E) -> String?
-    let canPress: (E) -> Bool
+    let canPress: (E, Gaps) -> Bool
 }
 
-func elementCanPress(_ e: AXUIElement) -> Bool {
+func elementCanPress(_ e: AXUIElement, _ gaps: Gaps) -> Bool {
     var names: CFArray?
-    guard AXUIElementCopyActionNames(e, &names) == .success, let names = names as? [String] else { return false }
-    return names.contains(kAXPressAction as String)
+    let result = AXUIElementCopyActionNames(e, &names)
+    if result != .success {
+        gaps.note("读取 AXActionNames 出错（\(result.rawValue)）")
+        return false
+    }
+    return (names as? [String])?.contains(kAXPressAction as String) ?? false
 }
 
 let axReader = Reader<AXUIElement>(tree: ax, role: role, children: children,
-                                   sheets: { read($0, "AXSheets", $1) as? [AXUIElement] ?? [] }, text: text, url: urlString, rect: rect,
+                                   sheets: { read($0, "AXSheets", $1) as? [AXUIElement] ?? [] }, text: textNoted, url: urlString, rect: rect,
                                    enabled: { (attr($0, "AXEnabled") as? Bool) ?? false }, owner: { bundleId(of: $0) }, canPress: elementCanPress)
 
 func hasParentChain<E>(_ e: E, to target: E, _ t: Tree<E>) -> Bool { ancestors(e, t).contains { t.same($0, target) } }
@@ -197,21 +207,21 @@ final class Page<E> {
                 if found { return }
                 found = true
                 url = r.url(e)
-                title = r.text(e, "AXTitle")
+                title = r.text(e, "AXTitle", gaps)
             } else {
-                areas.append(["description": json(r.text(e, "AXDescription")), "title": json(r.text(e, "AXTitle")), "rect": r.rect(e)])
+                areas.append(["description": json(r.text(e, "AXDescription", gaps)), "title": json(r.text(e, "AXTitle", gaps)), "rect": r.rect(e)])
             }
             inner += 1
         case "AXCheckBox" where web > 0:
-            checkboxes.append((r.text(e, "AXTitle"), r.text(e, "AXDescription"), r.enabled(e), e))
+            checkboxes.append((r.text(e, "AXTitle", gaps), r.text(e, "AXDescription", gaps), r.enabled(e), e))
         case "AXTextField" where web > 0, "AXSecureTextField" where web > 0:
-            let subrole = r.text(e, "AXSubrole")
-            fields.append(["role": role, "subrole": json(subrole), "id": json(r.text(e, "AXDOMIdentifier")),
-                           "placeholder": json(r.text(e, "AXPlaceholderValue")),
-                           "label": json(r.text(e, "AXTitle") ?? r.text(e, "AXDescription")),
+            let subrole = r.text(e, "AXSubrole", gaps)
+            fields.append(["role": role, "subrole": json(subrole), "id": json(r.text(e, "AXDOMIdentifier", gaps)),
+                           "placeholder": json(r.text(e, "AXPlaceholderValue", gaps)),
+                           "label": json(r.text(e, "AXTitle", gaps) ?? r.text(e, "AXDescription", gaps)),
                            "enabled": r.enabled(e)])
         case "AXButton" where web > 0:
-            buttons.append((r.text(e, "AXTitle"), r.text(e, "AXDescription"), e))
+            buttons.append((r.text(e, "AXTitle", gaps), r.text(e, "AXDescription", gaps), e))
         default: break
         }
         for c in r.children(e, gaps) { walk(c, depth + 1, inner) }
@@ -239,21 +249,28 @@ struct SheetScan<E> {
     var attachedToWindow = false
 }
 
-// 快照和点击用同一条规则：已启用、归属可信、并且动作列表里真有 AXPress 的单选，否则行，再否则单元格。
-func firstClickable<E>(_ choices: [Choice<E>]) -> Choice<E>? {
-    let ready = choices.filter { $0.trusted && $0.enabled && $0.canPress }
-    for role in ["AXRadioButton", "AXRow", "AXCell"] {
+let clickRoles = ["AXRadioButton", "AXRow", "AXCell"]
+
+// 先按树序定下第一条（有单选就用第一条单选，否则第一条行，再否则第一条单元格），再看这一条能不能点。后面的凭据不能顶上。
+func firstCredential<E>(_ choices: [Choice<E>]) -> Choice<E>? {
+    let ready = choices.filter { $0.trusted && $0.enabled && clickRoles.contains($0.role) }
+    for role in clickRoles {
         if let hit = ready.first(where: { $0.role == role }) { return hit }
     }
     return nil
 }
 
+func firstClickable<E>(_ choices: [Choice<E>]) -> Choice<E>? {
+    guard let first = firstCredential(choices), first.canPress else { return nil }
+    return first
+}
+
 func unclickableChoiceReason<E>(_ choices: [Choice<E>]) -> String {
-    let supported = choices.filter { ["AXRadioButton", "AXRow", "AXCell"].contains($0.role) }
+    if let first = firstCredential(choices), !first.canPress { return "第一条通行密钥（\(first.role)）不支持 AXPress" }
     let roles = Array(Set(choices.map(\.role))).sorted().joined(separator: "、")
+    let supported = choices.filter { clickRoles.contains($0.role) }
     if supported.isEmpty { return "凭据选择控件是 \(roles)，不能自动点第一条" }
-    if supported.filter({ $0.trusted && $0.enabled }).isEmpty { return "没有已启用且归属可信的通行密钥（\(roles)）" }
-    return "通行密钥控件不支持 AXPress（\(roles)）"
+    return "没有已启用且归属可信的通行密钥（\(roles)）"
 }
 
 // sheets 是顶层 Sheet，只有它们计数并核对挂在窗口上；nested 是另外要扫的起点（顶层 Sheet 的 AXSheets、焦点 Sheet 本身）。
@@ -270,12 +287,12 @@ func scanSheets<E>(_ sheets: [E], nested: [E], window: E, _ r: Reader<E>, gaps: 
         let role = r.role(e, gaps)
         if role == "AXWebArea" { return }
         if role == "AXSheet" && roots.contains(where: { r.tree.same($0, e) }) { return }
-        if role == "AXStaticText" { if let t = r.text(e, "AXValue") { scan.texts.append(t) } }
+        if role == "AXStaticText" { if let t = r.text(e, "AXValue", gaps) { scan.texts.append(t) } }
         else if role == "AXButton" {
-            let name = r.text(e, "AXTitle") ?? r.text(e, "AXDescription") ?? ""
+            let name = r.text(e, "AXTitle", gaps) ?? r.text(e, "AXDescription", gaps) ?? ""
             scan.buttons.append(name)
             scan.buttonElements.append((name, e))
-        } else if isSecure(role, r.text(e, "AXSubrole")) {
+        } else if isSecure(role, r.text(e, "AXSubrole", gaps)) {
             let owner = r.owner(e)
             scan.secure.append(["bundleId": json(owner), "helperOwned": owner == K.helper,
                                 "linkedToSafariWindow": hasParentChain(e, to: window, r.tree),
@@ -285,12 +302,12 @@ func scanSheets<E>(_ sheets: [E], nested: [E], window: E, _ r: Reader<E>, gaps: 
             let owner = r.owner(e)
             let trusted = (owner == K.safari || owner == K.helper) && hasParentChain(e, to: window, r.tree)
             if trusted { scan.trustedChoiceControls += 1 }
-            scan.choices.append(Choice(role: role, enabled: r.enabled(e), trusted: trusted, canPress: r.canPress(e), element: e, sheet: root))
+            scan.choices.append(Choice(role: role, enabled: r.enabled(e), trusted: trusted, canPress: r.canPress(e, gaps), element: e, sheet: root))
         }
         for c in r.children(e, gaps) { walk(c, depth + 1, root) }
     }
     for s in roots {
-        for name in ["AXTitle", "AXDescription"] { if let t = r.text(s, name) { scan.texts.append(t) } }
+        for name in ["AXTitle", "AXDescription"] { if let t = r.text(s, name, gaps) { scan.texts.append(t) } }
         for c in r.children(s, gaps) { walk(c, 0, s) }
     }
     return scan
@@ -335,7 +352,7 @@ func inspect<E>(_ o: inout Observation<E>, focused: E?, main: E?, windows: [E]) 
         if focused != nil { o.page.gaps.note("焦点元素找不到宿主 AXWindow") }
         return
     }
-    o.windowTitle = r.text(window, "AXTitle")
+    o.windowTitle = r.text(window, "AXTitle", o.page.gaps)
     o.page.walk(window, 0, 0)
     for s in r.sheets(window, o.page.gaps) where !o.page.sheets.contains(where: { r.tree.same($0, s) }) {
         o.page.sheets.append(s)
@@ -471,8 +488,8 @@ func continueOnSameSheet<E>(_ o: Observation<E>, _ expected: String, _ sheet: E)
     return (matches[0].element, matches[0].name)
 }
 
-// 多凭据弹窗不交给远程桌面：点第一条可 AXPress 的单选，否则行，再否则单元格。
-// 点完只有仍在同一张 Sheet、扫描完整、且有唯一的「继续 / Continue」才再点。密码框留给系统密码卡片。
+// 多凭据弹窗不交给远程桌面：只点第一条已启用且可信的单选、行或单元格。这一条不能 AXPress 就停，不改点后面的。
+// 点完只有仍在同一张 Sheet、扫描完整（含按钮文案与密码框子角色）、且有唯一的「继续 / Continue」才再点。密码框留给系统密码卡片。
 func pressPasskeyChoice(_ expected: String) -> Never {
     let o = observe()
     requireSafariFront(o, expected)

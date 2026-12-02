@@ -471,8 +471,15 @@ final class N {
 }
 let mock = Tree<N>(role: { $0.role }, parent: { $0.parent }, children: { $0.children }, sheets: { $0.sheets }, same: { $0 === $1 })
 let mockReader = Reader<N>(tree: mock, role: { n, _ in n.role }, children: { n, _ in n.children }, sheets: { n, _ in n.sheets },
-                           text: { $0.attrs[$1] }, url: { $0.attrs["AXURL"] }, rect: { _ in NSNull() },
-                           enabled: { ($0.attrs["AXEnabled"] ?? "1") != "0" }, owner: { $0.attrs["owner"] }, canPress: { $0.actions.contains("AXPress") })
+                           text: { n, name, gaps in
+                               if n.attrs["gap:" + name] == "1" { gaps.note("读取 \\(name) 出错（-25200）"); return nil }
+                               return n.attrs[name]
+                           }, url: { $0.attrs["AXURL"] }, rect: { _ in NSNull() },
+                           enabled: { ($0.attrs["AXEnabled"] ?? "1") != "0" }, owner: { $0.attrs["owner"] },
+                           canPress: { n, gaps in
+                               if n.attrs["gap:AXActionNames"] == "1" { gaps.note("读取 AXActionNames 出错（-25200）"); return false }
+                               return n.actions.contains("AXPress")
+                           })
 
 // 同一次观测：宿主窗口带 AXWebArea(AXURL)；外层 Sheet 列在窗口 AXSheets，内层焦点 Sheet 的 AXParent 指向外层，
 // 但外层只通过 AXSheets 暴露它（不在 AXChildren 里）；内层含密码框、按钮与文案。
@@ -545,7 +552,32 @@ func choiceProbe(_ url: String) -> [String: Any] {
     let dead = N("dead", "AXSheet")
     _ = N("text4", "AXStaticText", dead, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
     _ = N("radio2", "AXRadioButton", dead, ["owner": K.helper])
-    return ["same": same, "replaced": replaced, "partial": partial, "popup": observedSheet(url, popup).report(), "nopress": observedSheet(url, dead).report()]
+    let skip = N("skip", "AXSheet")
+    _ = N("text5", "AXStaticText", skip, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("firstRadio", "AXRadioButton", skip, ["owner": K.helper])
+    _ = N("secondRadio", "AXRadioButton", skip, ["owner": K.helper], ["AXPress"])
+    let titleGap = N("titleGap", "AXSheet")
+    _ = N("text6", "AXStaticText", titleGap, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("radio3", "AXRadioButton", titleGap, ["owner": K.helper], ["AXPress"])
+    _ = N("hiddenContinue", "AXButton", titleGap, ["AXTitle": "继续", "gap:AXTitle": "1"])
+    _ = N("visibleContinue", "AXButton", titleGap, ["AXTitle": "继续"])
+    let titleObs = observedSheet(url, titleGap)
+    let titleTarget = firstClickable(titleObs.sheet!.choices)!
+    let subGap = N("subGap", "AXSheet")
+    _ = N("text7", "AXStaticText", subGap, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("radio4", "AXRadioButton", subGap, ["owner": K.helper], ["AXPress"])
+    _ = N("hiddenPassword", "AXTextField", subGap, ["AXSubrole": "AXSecureTextField", "gap:AXSubrole": "1", "owner": K.helper])
+    _ = N("subContinue", "AXButton", subGap, ["AXTitle": "继续"])
+    let subObs = observedSheet(url, subGap)
+    let subTarget = firstClickable(subObs.sheet!.choices)!
+    return ["same": same, "replaced": replaced, "partial": partial,
+            "popup": observedSheet(url, popup).report(), "nopress": observedSheet(url, dead).report(),
+            "skipFirst": observedSheet(url, skip).report(),
+            "titleBlocked": continueOnSameSheet(titleObs, expected, titleTarget.sheet) != nil,
+            "titleIncomplete": titleObs.page.gaps.reason != nil,
+            "subBlocked": continueOnSameSheet(subObs, expected, subTarget.sheet) != nil,
+            "subIncomplete": subObs.page.gaps.reason != nil,
+            "subSecure": subObs.sheet!.secure.count]
 }
 let cases = try! JSONSerialization.jsonObject(with: Data(CommandLine.arguments[1].utf8)) as! [[String]]
 let url = CommandLine.arguments[2]
@@ -595,7 +627,15 @@ test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 S
     assert.match(seen(probe.popup).reason, /AXPopUpButton/);
     assert.equal(seen(probe.popup).state, 'unknown');
     assert.equal(probe.nopress.sheet.clickableChoice, false);
-    assert.match(seen(probe.nopress).reason, /不支持 AXPress/);
+    assert.match(seen(probe.nopress).reason, /第一条通行密钥（AXRadioButton）不支持 AXPress/);
+    assert.equal(probe.skipFirst.sheet.clickableChoice, false, '第一条不能点时不改点后面那条');
+    assert.match(probe.skipFirst.sheet.choiceReason, /第一条通行密钥（AXRadioButton）不支持 AXPress/);
+    assert.equal(seen(probe.skipFirst).state, 'unknown');
+    assert.equal(probe.titleBlocked, false, '按钮文案读失败不点继续');
+    assert.equal(probe.titleIncomplete, true);
+    assert.equal(probe.subBlocked, false, '密码框子角色读失败不点继续');
+    assert.equal(probe.subIncomplete, true);
+    assert.equal(probe.subSecure, 0, '读失败的密码框不会被当成没有密码框');
     MENTIONS.forEach(([texts, ok], i) => assert.equal(mentions[i], ok, JSON.stringify(texts)));
     const one = { host: 'window', sheets: 1, attached: true };
     assert.deepEqual(scenes.outer, one, '焦点是顶层 Sheet');
