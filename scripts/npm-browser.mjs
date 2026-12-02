@@ -1,11 +1,14 @@
 #!/usr/bin/env node
-// 经 macOS 原生 Safari 的无障碍树观测 npm 登录页，并只点两个白名单按钮。
-// 不接触任何密码或密钥，不提供点击 Cloudflare / 人机验证复选框或任意按钮的入口。
+// 经 macOS 原生 Safari 的无障碍树观测 npm 登录页。只点两个白名单按钮、恰好一个已启用且文案匹配的人机验证复选框、
+// Passkey 确认弹窗的「继续」，以及通行密钥多凭据弹窗里的第一条凭据。不接触任何密码或密钥。
+// 未识别成该复选框的 Cloudflare 质询、多个或未启用的复选框、以及其他按钮都不点。
 // 观测与点击都绑定一次 CLI 授权：<id> 是授权链接里 /login/cli/<id> 或 /auth/cli/<id> 的标识，焦点 Safari 窗口的网页必须属于它。
 //   node scripts/npm-browser.mjs observe <id>
 //   node scripts/npm-browser.mjs open <https://www.npmjs.com/...>
 //   node scripts/npm-browser.mjs press-web-button <Sign In|Use security key> <id>
 //   node scripts/npm-browser.mjs press-passkey-continue <id>
+//   node scripts/npm-browser.mjs press-passkey-choice <id>
+//   node scripts/npm-browser.mjs press-human-checkbox <id>
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync, renameSync, rmSync } from 'node:fs';
@@ -81,7 +84,7 @@ function classifySheet(snapshot) {
         || !mentionsOnlyNpmjs(list(sheet.texts))) {
       return ['unknown', '无法确认多凭据选择控件属于 npmjs.com 的 Safari 通行密钥弹窗'];
     }
-    return ['passkey-choice', 'npmjs.com 的通行密钥弹窗有多个凭据可选，需要本人选择'];
+    return ['passkey-choice', 'npmjs.com 的通行密钥弹窗有凭据可选'];
   }
   const enabled = list(sheet.secureFields).filter(field => field?.enabled);
   if (enabled.length > 1) return ['unknown', 'Sheet 里有多个启用的密码框'];
@@ -139,7 +142,11 @@ function classify(snapshot, expectedId) {
 
   const titled = [snapshot.windowTitle, snapshot.webTitle].some(title => CHALLENGE_TITLE.test(title?.trim() ?? ''));
   const widget = list(web.embeddedAreas).some(area => CHALLENGE_WIDGET.test(`${area?.description ?? ''} ${area?.title ?? ''}`));
-  const human = checkboxes.some(box => HUMAN_CHECKBOX.test(`${box?.title ?? ''} ${box?.description ?? ''}`));
+  const humanBoxes = checkboxes.filter(box => HUMAN_CHECKBOX.test(`${box?.title ?? ''} ${box?.description ?? ''}`));
+  const clickable = humanBoxes.filter(box => box?.enabled === true);
+  // 恰好一个已启用的匹配复选框才自己点。再点一次会取消勾选，所以调用方每次授权只点一次。
+  if (humanBoxes.length === 1 && clickable.length === 1) return ['human-checkbox', '识别到唯一且已启用的人机验证复选框'];
+  const human = humanBoxes.length > 0;
   if ((titled && widget) || human) return ['cloudflare-turnstile', '检测到 Cloudflare 安全质询，需要本人完成'];
   if (titled || widget) return ['unknown', 'Cloudflare 质询特征不完整，无法确认是已知挑战'];
 
@@ -233,19 +240,33 @@ export async function pressWebButton(button, runner, expectedId) {
   return parseJson(await runner('safari-ax', ['press-web-button', button, expectedId]), `点击 ${button}`);
 }
 
+export async function pressPasskeyChoice(runner, expectedId) {
+  const { state, reason } = await observeSafari(runner, expectedId);
+  if (state !== 'passkey-choice') throw new Error(`当前状态是 ${state}，不选择通行密钥：${reason}`);
+  return parseJson(await runner('safari-ax', ['press-passkey-choice', expectedId]), '选择通行密钥');
+}
+
 export async function pressPasskeyContinue(runner, expectedId) {
   const { state, reason } = await observeSafari(runner, expectedId);
   if (state !== 'passkey-confirm') throw new Error(`当前状态是 ${state}，不点击继续：${reason}`);
   return parseJson(await runner('safari-ax', ['press-passkey-continue', expectedId]), '点击 Passkey 继续');
 }
 
+export async function pressHumanCheckbox(runner, expectedId) {
+  const { state, reason } = await observeSafari(runner, expectedId);
+  if (state !== 'human-checkbox') throw new Error(`当前状态是 ${state}，不点击人机验证复选框：${reason}`);
+  return parseJson(await runner('safari-ax', ['press-human-checkbox', expectedId]), '点击人机验证复选框');
+}
+
 export async function main(argv = process.argv.slice(2), runner = createRunner()) {
   const [command, ...args] = argv;
-  const usage = () => { throw new Error('用法：observe <id> | open <url> | press-web-button <Sign In|Use security key> <id> | press-passkey-continue <id>'); };
+  const usage = () => { throw new Error('用法：observe <id> | open <url> | press-web-button <Sign In|Use security key> <id> | press-passkey-continue <id> | press-passkey-choice <id> | press-human-checkbox <id>'); };
   if (command === 'observe' && args.length === 1) return observeSafari(runner, args[0]);
   if (command === 'open' && args.length === 1) return openAuthUrl(args[0], runner);
   if (command === 'press-web-button' && args.length === 2) return pressWebButton(args[0], runner, args[1]);
   if (command === 'press-passkey-continue' && args.length === 1) return pressPasskeyContinue(runner, args[0]);
+  if (command === 'press-passkey-choice' && args.length === 1) return pressPasskeyChoice(runner, args[0]);
+  if (command === 'press-human-checkbox' && args.length === 1) return pressHumanCheckbox(runner, args[0]);
   return usage();
 }
 

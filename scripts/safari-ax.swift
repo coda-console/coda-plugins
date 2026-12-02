@@ -2,6 +2,8 @@
 //   snapshot                         只读，输出 JSON
 //   press-web-button <按钮名> <id>   仅 "Sign In" / "Use security key"
 //   press-passkey-continue <id>      仅 npmjs.com 的 Passkey 确认弹窗里的「继续 / Continue」
+//   press-passkey-choice <id>        仅 npmjs.com 的多凭据弹窗：点第一条通行密钥，若仍有唯一的「继续 / Continue」再点它
+//   press-human-checkbox <id>        仅恰好一个已启用、文案匹配的人机验证复选框
 // <id> 是本次 CLI 授权的标识：点击时焦点窗口活动网页的 AXURL 必须属于它（路径 /auth/cli/<id>、/login/cli/<id> 或 next=/login/cli/<id>）。
 // 点击一律走 AXPress，不合成鼠标事件；绝不读取任何输入框的值（密码框只报告存在与归属）。
 import AppKit
@@ -14,6 +16,8 @@ enum K {
     static let webButtons = ["Sign In", "Use security key"]
     static let continueTitles = ["继续", "Continue"]
     static let choiceRoles: Set<String> = ["AXRadioButton", "AXRow", "AXCell", "AXPopUpButton", "AXMenuButton", "AXComboBox"]
+    // 与 npm-browser.mjs 的 HUMAN_CHECKBOX 一致。
+    static let humanCheckbox = try! NSRegularExpression(pattern: #"请验证您是真人|Verify you are human"#, options: [.caseInsensitive])
     static let maxNodes = 20000
     static let maxDepth = 60
 }
@@ -163,7 +167,7 @@ final class Page<E> {
     var title: String?
     var found = false
     var areas: [[String: Any]] = []
-    var checkboxes: [[String: Any]] = []
+    var checkboxes: [(title: String?, description: String?, enabled: Bool, element: E)] = []
     var fields: [[String: Any]] = []
     var buttons: [(title: String?, description: String?, element: E)] = []
     var sheets: [E] = []
@@ -192,7 +196,7 @@ final class Page<E> {
             }
             inner += 1
         case "AXCheckBox" where web > 0:
-            checkboxes.append(["title": json(r.text(e, "AXTitle")), "description": json(r.text(e, "AXDescription"))])
+            checkboxes.append((r.text(e, "AXTitle"), r.text(e, "AXDescription"), r.enabled(e), e))
         case "AXTextField" where web > 0, "AXSecureTextField" where web > 0:
             let subrole = r.text(e, "AXSubrole")
             fields.append(["role": role, "subrole": json(subrole), "id": json(r.text(e, "AXDOMIdentifier")),
@@ -215,6 +219,7 @@ struct SheetScan<E> {
     var secure: [[String: Any]] = []
     var choiceControls = 0
     var trustedChoiceControls = 0
+    var choices: [(role: String, enabled: Bool, trusted: Bool, element: E)] = []
     var attachedToWindow = false
 }
 
@@ -245,9 +250,9 @@ func scanSheets<E>(_ sheets: [E], nested: [E], window: E, _ r: Reader<E>, gaps: 
         } else if K.choiceRoles.contains(role) {
             scan.choiceControls += 1
             let owner = r.owner(e)
-            if (owner == K.safari || owner == K.helper) && hasParentChain(e, to: window, r.tree) {
-                scan.trustedChoiceControls += 1
-            }
+            let trusted = (owner == K.safari || owner == K.helper) && hasParentChain(e, to: window, r.tree)
+            if trusted { scan.trustedChoiceControls += 1 }
+            scan.choices.append((role, r.enabled(e), trusted, e))
         }
         for c in r.children(e, gaps) { walk(c, depth + 1) }
     }
@@ -270,7 +275,9 @@ struct Observation<E> {
     init(_ r: Reader<E>) { page = Page(r) }
 
     func report() -> [String: Any] {
-        let web: [String: Any] = ["embeddedAreas": page.areas, "checkboxes": page.checkboxes, "textFields": page.fields,
+        let web: [String: Any] = ["embeddedAreas": page.areas,
+                                  "checkboxes": page.checkboxes.map { ["title": json($0.title), "description": json($0.description), "enabled": $0.enabled] },
+                                  "textFields": page.fields,
                                   "buttons": page.buttons.map { ["title": json($0.title), "description": json($0.description)] }]
         var sheetValue: Any = NSNull()
         if let s = sheet {
@@ -386,12 +393,59 @@ func requireSafariFront(_ o: Observation<AXUIElement>, _ expected: String) {
     if cliAuthId(o.page.url) != expected { fail("活动网页不属于本次 CLI 授权") }
 }
 
+func isHumanCheckbox(_ title: String?, _ description: String?) -> Bool {
+    let text = [title, description].compactMap { $0 }.joined(separator: " ")
+    let ns = text as NSString
+    return K.humanCheckbox.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+}
+
+func pressHumanCheckbox(_ expected: String) -> Never {
+    let o = observe()
+    requireSafariFront(o, expected)
+    let matches = o.page.checkboxes.filter { isHumanCheckbox($0.title, $0.description) }
+    guard matches.count == 1 else { fail("人机验证复选框有 \(matches.count) 个，需要恰好 1 个") }
+    guard matches[0].enabled else { fail("人机验证复选框未启用") }
+    press(matches[0].element, "human-checkbox")
+}
+
 func pressWebButton(_ name: String, _ expected: String) -> Never {
     let o = observe()
     requireSafariFront(o, expected)
     let matches = o.page.buttons.filter { $0.title == name || $0.description == name }
     guard matches.count == 1 else { fail("网页内匹配的 \(name) 按钮有 \(matches.count) 个，需要恰好 1 个") }
     press(matches[0].element, name)
+}
+
+// 多凭据弹窗不交给远程桌面：点第一条单选或行（没有单选才点行，再没有才点单元格）。
+// 点完若密码框还没出现、且仍有唯一的「继续 / Continue」，再点它确认。密码框留给系统密码卡片。
+func pressPasskeyChoice(_ expected: String) -> Never {
+    let o = observe()
+    requireSafariFront(o, expected)
+    if o.helperPids.isEmpty { fail("AuthenticationServices.Helper 没有运行") }
+    guard let sheet = o.sheet, sheet.count == 1 else { fail("焦点窗口没有唯一的附属 Sheet") }
+    if !sheet.attachedToWindow { fail("Sheet 的父链没有连回已核实的 Safari 窗口") }
+    if !sheet.secure.isEmpty { fail("Sheet 已出现密码框") }
+    if sheet.choiceControls == 0 || sheet.trustedChoiceControls != sheet.choiceControls {
+        fail("无法确认凭据选择控件属于 npmjs.com 的 Safari 通行密钥弹窗")
+    }
+    if !mentionsOnlyNpmjs(sheet.texts) { fail("Sheet 文本没有精确指向 npmjs.com") }
+    let trusted = sheet.choices.filter { $0.trusted && $0.enabled }
+    let radios = trusted.filter { $0.role == "AXRadioButton" }
+    let rows = trusted.filter { $0.role == "AXRow" }
+    let cells = trusted.filter { $0.role == "AXCell" }
+    let targets = !radios.isEmpty ? radios : (!rows.isEmpty ? rows : cells)
+    guard let target = targets.first else { fail("没有可点的通行密钥") }
+    let selected = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+    guard selected == .success else { fail("AXPress 失败（\(selected.rawValue)）") }
+    let next = observe()
+    if next.front == K.safari, cliAuthId(next.page.url) == expected, !next.helperPids.isEmpty,
+       let sheet2 = next.sheet, sheet2.count == 1, sheet2.attachedToWindow, sheet2.secure.isEmpty,
+       mentionsOnlyNpmjs(sheet2.texts) {
+        let matches = sheet2.buttonElements.filter { K.continueTitles.contains($0.name) }
+        if matches.count == 1 { press(matches[0].element, matches[0].name) }
+    }
+    emit(["ok": true, "pressed": "passkey-choice"])
+    exit(0)
 }
 
 func pressPasskeyContinue(_ expected: String) -> Never {
@@ -418,7 +472,11 @@ case ("press-web-button", 3) where K.webButtons.contains(args[1]) && isId(args[2
     pressWebButton(args[1], args[2])
 case ("press-passkey-continue", 2) where isId(args[1]):
     pressPasskeyContinue(args[1])
+case ("press-passkey-choice", 2) where isId(args[1]):
+    pressPasskeyChoice(args[1])
+case ("press-human-checkbox", 2) where isId(args[1]):
+    pressHumanCheckbox(args[1])
 default:
-    FileHandle.standardError.write(Data("用法：snapshot | press-web-button <Sign In|Use security key> <id> | press-passkey-continue <id>\n".utf8))
+    FileHandle.standardError.write(Data("用法：snapshot | press-web-button <Sign In|Use security key> <id> | press-passkey-continue <id> | press-passkey-choice <id> | press-human-checkbox <id>\n".utf8))
     exit(2)
 }

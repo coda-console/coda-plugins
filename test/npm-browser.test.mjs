@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  classifySnapshot, cliAuthId, compileHelper, createRunner, main, observeSafari, openAuthUrl, pressPasskeyContinue,
+  classifySnapshot, cliAuthId, compileHelper, createRunner, main, observeSafari, openAuthUrl, pressHumanCheckbox, pressPasskeyChoice, pressPasskeyContinue,
   pressWebButton, validateNpmAuthUrl, WEB_BUTTONS,
 } from '../scripts/npm-browser.mjs';
 
@@ -59,12 +59,20 @@ const MENTIONS = [
   [[], false],
 ];
 
-test('中英文 Cloudflare Turnstile 识别为 cloudflare-turnstile', () => {
+const humanBox = (over = {}) => ({ title: null, description: 'Verify you are human', enabled: true, ...over });
+
+test('中英文 Cloudflare Turnstile：唯一已启用的复选框可点，只有小组件或多个复选框仍交给本人', () => {
   const zh = snapshot({ windowTitle: '请稍候…', web: { embeddedAreas: [{ description: '包含 Cloudflare 安全质询的小组件', title: null, rect: null }] } });
   const en = snapshot({ webTitle: 'Just a moment...', web: { embeddedAreas: [{ description: 'Widget containing a Cloudflare security challenge', title: null, rect: null }] } });
-  const box = snapshot({ web: { checkboxes: [{ title: null, description: 'Verify you are human' }] } });
-  const boxZh = snapshot({ web: { checkboxes: [{ title: '请验证您是真人', description: null }] } });
-  for (const value of [zh, en, box, boxZh]) assert.equal(state(value), 'cloudflare-turnstile');
+  for (const value of [zh, en]) assert.equal(state(value), 'cloudflare-turnstile');
+  const box = snapshot({ web: { checkboxes: [humanBox()] } });
+  const boxZh = snapshot({ web: { checkboxes: [humanBox({ title: '请验证您是真人', description: null })] } });
+  const withWidget = snapshot({ windowTitle: '请稍候…', web: { checkboxes: [humanBox()], embeddedAreas: [{ description: 'Cloudflare', title: null, rect: null }] } });
+  for (const value of [box, boxZh, withWidget]) assert.equal(state(value), 'human-checkbox');
+  assert.equal(state(snapshot({ web: { checkboxes: [{ title: null, description: 'Verify you are human' }] } })), 'cloudflare-turnstile', '没有 enabled 不点');
+  assert.equal(state(snapshot({ web: { checkboxes: [humanBox({ enabled: false })] } })), 'cloudflare-turnstile', '未启用不点');
+  assert.equal(state(snapshot({ web: { checkboxes: [humanBox(), humanBox({ title: '请验证您是真人' })] } })), 'cloudflare-turnstile', '两个匹配复选框不点');
+  assert.equal(state(snapshot({ web: { checkboxes: [humanBox(), { title: '记住我', description: null, enabled: true }] } })), 'human-checkbox', '别的复选框不影响这一个');
   assert.equal(state(snapshot({ windowTitle: 'Just a moment...' })), 'unknown');
   assert.equal(state(loginPage({ web: { ...loginPage().web, embeddedAreas: [{ description: 'Cloudflare', title: null, rect: null }] } })), 'unknown');
   assert.equal(state({ ...box, url: 'https://www.npmjs.com.evil.test/' }), 'unknown');
@@ -172,7 +180,7 @@ test('仿冒域名、歧义与缺失条件的 Passkey 弹窗都是 unknown', () 
   assert.equal(state(passkeyPage({}, { url: 'https://evil.test/' })), 'unknown');
 });
 
-test('只把当前 npm 授权中归属可信的多凭据弹窗交给本人', async () => {
+test('只把当前 npm 授权中归属可信的多凭据弹窗认成可点的通行密钥选择', async () => {
   const chooser = { choiceControls: 2, trustedChoiceControls: 2, buttons: ['取消'] };
   const page = passkeyPage(chooser, { url: `https://www.npmjs.com/escalate/webauthn${NEXT}` });
   assert.equal(state(page), 'passkey-choice');
@@ -189,11 +197,15 @@ test('只把当前 npm 授权中归属可信的多凭据弹窗交给本人', asy
   for (const over of [{ helperPids: [] }, { frontBundle: 'com.google.Chrome' }, { url: 'https://evil.test/' }])
     assert.equal(state({ ...page, ...over }), 'unknown', JSON.stringify(over));
 
+  const seen = [];
   const runner = async (_command, args) => {
-    assert.deepEqual(args, ['snapshot'], '不会调用自动选凭据或点击继续的入口');
-    return { status: 0, stdout: JSON.stringify(page) };
+    seen.push(args[0]);
+    if (args[0] === 'press-passkey-choice') return { status: 0, stdout: JSON.stringify({ ok: true, pressed: 'passkey-choice' }), stderr: '' };
+    return { status: 0, stdout: JSON.stringify(page), stderr: '' };
   };
   await assert.rejects(pressPasskeyContinue(runner, ID), /passkey-choice/);
+  assert.deepEqual(await pressPasskeyChoice(runner, ID), { ok: true, pressed: 'passkey-choice' });
+  assert.deepEqual(seen, ['snapshot', 'snapshot', 'press-passkey-choice']);
 });
 
 test('Passkey 弹窗按登录站点位置取域名：凭据名是 npmjs.com 也不能顶替站点', () => {
@@ -289,7 +301,8 @@ test('同站点双窗口：焦点切到另一个 npm 登录页或另一个授权
   await assert.rejects(pressPasskeyContinue(fakeRunner(passkeyPage({}, { url: other }), log), ID), /当前状态是 unknown，不点击继续：.*不属于本次 CLI 授权/);
   await assert.rejects(pressWebButton('Use security key', fakeRunner(keyPage(other), log), ID), /unknown/);
   await assert.rejects(pressWebButton('Sign In', fakeRunner(loginPage({ url: 'https://www.npmjs.com/login' }), log), ID), /unknown/);
-  assert.deepEqual(log, Array(3).fill(['safari-ax', 'snapshot']), '只观测，没有点击');
+  await assert.rejects(pressHumanCheckbox(fakeRunner(snapshot({ url: other, web: { checkboxes: [humanBox()] } }), log), ID), /不属于本次 CLI 授权/);
+  assert.deepEqual(log, Array(4).fill(['safari-ax', 'snapshot']), '只观测，没有点击');
 });
 
 test('validateNpmAuthUrl 只放行 https://www.npmjs.com', () => {
@@ -306,7 +319,10 @@ function fakeRunner(snap, log = []) {
     log.push([command, ...args]);
     if (command === 'open') return { status: 0, stdout: '', stderr: '' };
     if (args[0] === 'snapshot') return { status: 0, stdout: JSON.stringify(snap), stderr: '' };
-    return { status: 0, stdout: JSON.stringify({ ok: true, pressed: args[0] === 'press-web-button' ? args[1] : '继续' }), stderr: '' };
+    const pressed = args[0] === 'press-web-button' ? args[1]
+      : args[0] === 'press-human-checkbox' ? 'human-checkbox'
+      : args[0] === 'press-passkey-choice' ? 'passkey-choice' : '继续';
+    return { status: 0, stdout: JSON.stringify({ ok: true, pressed }), stderr: '' };
   };
 }
 
@@ -328,6 +344,9 @@ test('操作接口：观测、打开地址与只点白名单按钮', async () =>
   assert.deepEqual(await pressWebButton('Use security key', fakeRunner(keyPage()), ID), { ok: true, pressed: 'Use security key' });
   assert.deepEqual(await pressPasskeyContinue(fakeRunner(passkeyPage(), pressed), ID), { ok: true, pressed: '继续' });
   assert.deepEqual(pressed.at(-1), ['safari-ax', 'press-passkey-continue', ID]);
+  const human = snapshot({ web: { checkboxes: [humanBox()] } });
+  assert.deepEqual(await pressHumanCheckbox(fakeRunner(human, pressed), ID), { ok: true, pressed: 'human-checkbox' });
+  assert.deepEqual(pressed.at(-1), ['safari-ax', 'press-human-checkbox', ID], 'safari-ax 点击时再核一次授权标识');
 });
 
 test('白名单拒绝任意按钮名与 Turnstile 复选框，且不会调用任何 runner', async () => {
@@ -340,6 +359,10 @@ test('白名单拒绝任意按钮名与 Turnstile 复选框，且不会调用任
   await assert.rejects(pressWebButton('Sign In', fakeRunner(turnstile, log), ID), /cloudflare-turnstile/);
   await assert.rejects(pressWebButton('Use security key', fakeRunner(loginPage(), log), ID), /npm-login/);
   await assert.rejects(pressPasskeyContinue(fakeRunner(passkeyPage({ texts: ['登录“evil-npmjs.com”？'] }), log), ID), /unknown/);
+  const widgetOnly = snapshot({ windowTitle: '请稍候…', web: { embeddedAreas: [{ description: 'Cloudflare', title: null, rect: null }] } });
+  await assert.rejects(pressHumanCheckbox(fakeRunner(widgetOnly, log), ID), /cloudflare-turnstile/);
+  await assert.rejects(pressHumanCheckbox(fakeRunner(snapshot({ web: { checkboxes: [humanBox(), humanBox()] } }), log), ID), /cloudflare-turnstile/);
+  await assert.rejects(pressHumanCheckbox(fakeRunner(snapshot({ web: { checkboxes: [humanBox({ enabled: false })] } }), log), ID), /cloudflare-turnstile/);
   assert.ok(log.every(entry => entry[1] === 'snapshot'));
 });
 
@@ -356,8 +379,12 @@ test('CLI 子命令分派与未知子命令', async () => {
   assert.equal((await main(['open', 'https://www.npmjs.com/login'], fakeRunner(null))).ok, true);
   assert.equal((await main(['press-web-button', 'Sign In', ID], fakeRunner(loginPage()))).pressed, 'Sign In');
   assert.equal((await main(['press-passkey-continue', ID], fakeRunner(passkeyPage()))).ok, true);
+  assert.equal((await main(['press-human-checkbox', ID], fakeRunner(snapshot({ web: { checkboxes: [humanBox()] } })))).pressed, 'human-checkbox');
+  const chooser = passkeyPage({ choiceControls: 2, trustedChoiceControls: 2, buttons: ['取消'] });
+  assert.equal((await main(['press-passkey-choice', ID], fakeRunner(chooser))).pressed, 'passkey-choice');
   for (const argv of [[], ['click'], ['observe'], ['observe', ID, 'x'], ['press-web-button'], ['press-web-button', 'Sign In'], ['open'],
-    ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-web-button', 'Sign In', ID, 'x']]) {
+    ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-web-button', 'Sign In', ID, 'x'],
+    ['press-human-checkbox'], ['press-human-checkbox', ID, 'x'], ['press-passkey-choice'], ['press-passkey-choice', ID, 'x']]) {
     await assert.rejects(main(argv, fakeRunner(loginPage())), /用法/);
   }
 });
@@ -409,7 +436,9 @@ test('macOS：safari-ax.swift 能编译，非法子命令与非白名单按钮�
     const helper = await compileHelper({ cacheRoot: root });
     for (const args of [[], ['bogus'], ['snapshot', 'x'], ['press-web-button'], ['press-web-button', 'Verify you are human', ID],
       ['press-web-button', '请验证您是真人', ID], ['press-web-button', 'sign in', ID], ['press-web-button', 'Sign In'], ['press-web-button', 'Sign In', ID, 'x'],
-      ['press-web-button', 'Sign In', 'a/b'], ['press-web-button', 'Sign In', ''], ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-passkey-continue', '../x']]) {
+      ['press-web-button', 'Sign In', 'a/b'], ['press-web-button', 'Sign In', ''], ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-passkey-continue', '../x'],
+      ['press-human-checkbox'], ['press-human-checkbox', ID, 'x'], ['press-human-checkbox', 'a/b'], ['press-human-checkbox', ''],
+      ['press-passkey-choice'], ['press-passkey-choice', ID, 'x'], ['press-passkey-choice', ''], ['press-passkey-choice', '../x']]) {
       const result = spawnSync(helper, args, { encoding: 'utf8' });
       assert.equal(result.status, 2, args.join(' '));
       assert.equal(result.stdout, '');

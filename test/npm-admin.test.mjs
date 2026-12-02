@@ -452,6 +452,8 @@ function pollHarness(pages, { onSleep, limits } = {}) {
     },
     press: async (button, id) => { calls.push(['press', button, id]); },
     continuePasskey: async id => { calls.push(['continue', id]); },
+    pressHumanCheckbox: async id => { calls.push(['human-checkbox', id]); },
+    choosePasskey: async id => { calls.push(['choose-passkey', id]); },
   };
   const poll = () => pollStep({ dir, browser, now: () => time, sleep: async ms => { time += ms; onSleep?.(time); }, limits });
   const auth = seq => writeState(dir, FILES.auth, { seq, url: `https://www.npmjs.com/login?next=/login/cli/${seq}`, phase: 'login' });
@@ -466,32 +468,64 @@ test('poll-step：Cloudflare 质询交给 verify-human', async () => {
   assert.equal(readState(h.dir, FILES.state).seq, 1);
 });
 
-test('poll-step：多凭据交本人选择，交回后继续同一次授权', async () => {
+test('poll-step：唯一的人机验证复选框自己点一次；点完仍在才交给 verify-human，点完进入登录页就不再点', async () => {
+  const stuck = pollHarness(['human-checkbox', 'human-checkbox']);
+  stuck.auth(1);
+  assert.deepEqual(await stuck.poll(), { action: 'verify_human', reason: '页面 human-checkbox' });
+  assert.deepEqual(stuck.calls.filter(([verb]) => verb === 'human-checkbox'), [['human-checkbox', '1']]);
+  assert.equal(readState(stuck.dir, FILES.abort), null);
+
+  const passed = pollHarness(['human-checkbox', 'npm-login']);
+  passed.auth(1);
+  assert.equal((await passed.poll()).action, 'need_credentials');
+  assert.deepEqual(passed.calls.filter(([verb]) => verb === 'human-checkbox'), [['human-checkbox', '1']]);
+  assert.equal(readState(passed.dir, FILES.abort), null);
+
+  const dir = join(temp(), 'npm-admin'), log = [];
+  const snapshot = {
+    axTrusted: true, frontBundle: 'com.apple.Safari', url: 'https://www.npmjs.com/login?next=%2Flogin%2Fcli%2F1',
+    windowTitle: null, webTitle: null, helperPids: [], sheet: null,
+    web: { embeddedAreas: [], checkboxes: [{ title: null, description: 'Verify you are human', enabled: true }], textFields: [], buttons: [] },
+  };
+  const runner = async (command, args) => {
+    log.push([command, ...args]);
+    if (args[0] === 'press-human-checkbox') return { status: 0, stdout: JSON.stringify({ ok: true, pressed: 'human-checkbox' }), stderr: '' };
+    return { status: 0, stdout: command === 'open' ? '' : JSON.stringify(snapshot), stderr: '' };
+  };
+  writeState(dir, FILES.auth, { seq: 1, url: 'https://www.npmjs.com/login?next=/login/cli/1', phase: 'login' });
+  let time = 0;
+  const result = await pollStep({ dir, browser: safariBrowser(runner), now: () => time, sleep: async ms => { time += ms; } });
+  assert.equal(result.action, 'verify_human');
+  assert.deepEqual(log.filter(([, sub]) => sub === 'press-human-checkbox'), [['safari-ax', 'press-human-checkbox', '1']]);
+});
+
+test('poll-step：多凭据通行密钥自己点第一条，点完出现密码框才向用户要系统密码', async () => {
   const h = pollHarness(['npm-security-key', 'passkey-choice', 'passkey-password-ready']);
   h.auth(1);
-  assert.deepEqual(await h.poll(), { action: 'choose_passkey', reason: '页面 passkey-choice' });
   assert.deepEqual(await h.poll(), { action: 'system_auth', reason: '页面 passkey-password-ready', auth_seq: 1, auth_id: '1' });
   assert.deepEqual(h.calls.filter(([action]) => action !== 'observe'), [
     ['open', 'https://www.npmjs.com/login?next=/login/cli/1'],
     ['press', 'Use security key', '1'],
+    ['choose-passkey', '1'],
   ]);
+  assert.equal(h.calls.some(([action]) => action === 'choose_passkey'), false);
 });
 
-test('poll-step：交回桌面后允许 CLI 收到结果，同一选择弹窗只交接一次', async () => {
-  const limits = { ...POLL_LIMITS, actedGrace: 3000 };
-  const pending = pollHarness(['passkey-choice'], { limits });
-  pending.auth(1);
-  assert.equal((await pending.poll()).action, 'choose_passkey');
-  assert.deepEqual(await pending.poll(), { action: 'abort', reason: '交回桌面后，npm 通行密钥选择弹窗仍未结束' });
+test('poll-step：通行密钥选择点完仍在就放弃；点的过程中 CLI 结束则完成', async () => {
+  const stuck = pollHarness(['passkey-choice']);
+  stuck.auth(1);
+  assert.match((await stuck.poll()).reason, /多次点击后仍停在 passkey-choice/);
+  assert.equal(stuck.calls.filter(([verb]) => verb === 'choose-passkey').length, POLL_LIMITS.repeats);
 
-  let completeOnReturn = false;
-  const completed = pollHarness(['passkey-choice'], { limits, onSleep: () => {
-    if (completeOnReturn) writeState(completed.dir, FILES.done, { ok: true });
+  let clicked = false;
+  const completed = pollHarness(['passkey-choice'], { onSleep: () => {
+    if (clicked) writeState(completed.dir, FILES.done, { ok: true });
   } });
+  const original = completed.browser.choosePasskey;
+  completed.browser.choosePasskey = async id => { clicked = true; return original(id); };
   completed.auth(1);
-  assert.equal((await completed.poll()).action, 'choose_passkey');
-  completeOnReturn = true;
   assert.equal((await completed.poll()).action, 'done');
+  assert.equal(readState(completed.dir, FILES.abort), null);
 });
 
 test('poll-step：首次登录要凭据，同一链接再回登录页放弃，新链接复用句柄', async () => {
@@ -869,15 +903,14 @@ test('verify-bootstrap：provenance 的仓库、工作流、tarball SHA-512、�
   await assert.rejects(verifyBootstrap({ name: NAME, version: '1.2.3' }, { fetch: onlyPublish.fetch, run: fakeGh([[]]).run, install: async () => assert.fail() }), /没有 SLSA provenance/);
 });
 
-test('npm-admin.bpmn 只运行已合并提交，多凭据选择才交本人操作 Safari', () => {
+test('npm-admin.bpmn 只运行已合并提交，通行密钥选择不交远程桌面，系统密码仍弹卡片', () => {
   const bpmn = readFileSync(BPMN, 'utf8');
   assert.match(bpmn, /coda:mergedOnly="true"/);
   for (const element of ['verify-human', 'secret-request', 'secret-fill']) assert.match(bpmn, new RegExp(`calledElement="${element}"`));
-  assert.deepEqual([...bpmn.matchAll(/id="(\w+)"[^>]*calledElement="operate-desktop"/g)].map(match => match[1]), ['choosePasskey']);
-  assert.match(bpmn, /sourceRef="action" targetRef="choosePasskey">\s*<conditionExpression[^>]*>=poll\.action = "choose_passkey"</);
-  assert.match(bpmn, /<callActivity id="choosePasskey"[^]*?name="target" value="\{&quot;bundleID&quot;:&quot;com\.apple\.Safari&quot;\}"/);
-  assert.match(bpmn, /sourceRef="passkeyAnswer" targetRef="toPoll">\s*<conditionExpression[^>]*>=choosePasskey\.result = "done"</);
-  assert.match(bpmn, /id="passkey-declined" sourceRef="passkeyAnswer" targetRef="abortPasskeyChoice"/);
+  assert.equal(bpmn.includes('operate-desktop'), false);
+  assert.equal(bpmn.includes('choose_passkey'), false);
+  assert.match(bpmn, /calledElement="secret-fill"/);
+  assert.match(bpmn, /name="target" value="system"/);
   // 系统密码桌面忙：等待后用 poll 给出的 auth_seq / auth_id 只读核验，只有仍是 system_auth 才重试一次代填。
   assert.match(bpmn, /sourceRef="waitSystem" targetRef="recheckSystem"/);
   assert.match(bpmn, /<scriptTask id="recheckSystem"[^]*?value="=poll\.auth_seq"[^]*?value="=poll\.auth_id"[^]*?node scripts\/npm-admin\.mjs verify-system-auth --seq="\$SEQ" --auth-id="\$AUTH_ID"<\/script>/);

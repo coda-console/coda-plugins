@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // .coda/workflows/npm-admin.bpmn 的各步骤：新包首发（bootstrap）与单版本废弃（deprecate）时在本机登录 npm。
 // 两个并行分支只经 $CODA_ARTIFACTS/npm-admin/ 里的非密文状态文件交流：run-cli 跑 npm CLI，写 auth-url.json / auth-settled.json / cli-done.json /
-// cleanup.json；poll-step 在 Safari 打开授权链接、只在授权未完成时观测页面，告诉流程下一步要人机验证、凭据还是系统密码；
+// cleanup.json；poll-step 在 Safari 打开授权链接、只在授权未完成时观测页面。识别到唯一的人机验证复选框就自己点一次，
+// 点完仍是质询、或多个复选框认不出时才要人机验证。通行密钥弹窗（含多条凭据）也由脚本自己点第一条，不把桌面交给本人。
+// 其余告诉流程下一步要凭据还是系统密码。
 // 放弃时写 browser-abort.json，run-cli 随即停下。隔离的 npmrc 与 token 只在 run-cli 的私有临时目录里，用完 logout 并删除。
 // 每个子命令的参数取自环境变量：
 //   MODE PACKAGE VERSION MESSAGE  preflight | run-cli | verify-bootstrap
@@ -18,7 +20,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { cliAuthId, createRunner, observeSafari, openAuthUrl, pressPasskeyContinue, pressWebButton, validateNpmAuthUrl } from './npm-browser.mjs';
+import { cliAuthId, createRunner, observeSafari, openAuthUrl, pressHumanCheckbox, pressPasskeyChoice, pressPasskeyContinue, pressWebButton, validateNpmAuthUrl } from './npm-browser.mjs';
 import { ptyCommand } from './npm-pty.mjs';
 import { REGISTRY, REGISTRY_FLAGS, REPO, WORKFLOW, assertOwned, deprecateInput, packages, registryVersion, selectPackages } from './publish-npm.mjs';
 
@@ -271,6 +273,8 @@ export function safariBrowser(runner = createRunner()) {
     observe: id => observeSafari(runner, id),
     press: (button, id) => pressWebButton(button, runner, id),
     continuePasskey: id => pressPasskeyContinue(runner, id),
+    choosePasskey: id => pressPasskeyChoice(runner, id),
+    pressHumanCheckbox: id => pressHumanCheckbox(runner, id),
   };
 }
 
@@ -278,7 +282,9 @@ export const POLL_LIMITS = Object.freeze({
   interval: 1000, settle: 3000, grace: 10_000, actedGrace: 30_000, loginGrace: 15_000, total: 45 * 60_000, steps: 80, repeats: 3,
 });
 
-// 一次调用推进到流程要做的下一件事：done / verify_human / choose_passkey / need_credentials / fill_login / system_auth / abort。
+// 一次调用推进到流程要做的下一件事：done / verify_human / need_credentials / fill_login / system_auth / abort。
+// human-checkbox 不交出去：本次授权里自己点一次复选框，点完还在才改为 verify_human。
+// passkey-choice 也不交出去：自己点第一条通行密钥；点完出现系统密码框才返回 system_auth。
 // need_credentials 另带 credentials：reuse 先试本会话已存的凭据，request 直接弹 secret-request。
 // browser-state.json 记已打开的 seq 与其授权标识、本 seq 各动作的次数、是否已动手。只在已打开的 seq 还没被 auth-settled.json 标成完成时观测页面；
 // 完成后旧页面停在哪里都不管，只等新链接或 cli-done。页面无法识别时每一轮仍先看 cli-done 与新链接；
@@ -312,15 +318,28 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
         // 观测要一点时间：其间 CLI 结束、这次授权完成或来了新链接，快照就过时了，不据它做任何决定。
         if (readState(dir, FILES.done)) return reply('done', 'npm CLI 已结束');
         if (readState(dir, FILES.auth)?.seq > state.seq || readState(dir, FILES.settled)?.seq >= state.seq) continue;
-        const choiceStillOpen = page.state === 'passkey-choice' && state.asks.choose_passkey;
-        if (page.state !== 'unknown' && !choiceStillOpen) unknownSince = null;
-        switch (choiceStillOpen ? 'unknown' : page.state) {
+        if (page.state !== 'unknown') unknownSince = null;
+        switch (page.state) {
+          case 'human-checkbox':
+            // 每次授权只点一次：复选框还在就说明勾选不够，交给本人，不再点第二次。
+            if (state.asks['human-checkbox']) {
+              return over('verify_human') ? abort(`人机验证后仍是 Cloudflare 质询：${page.reason}`) : reply('verify_human', page.reason);
+            }
+            state.asks['human-checkbox'] = 1;
+            await browser.pressHumanCheckbox(state.authId);
+            state.acted = true;
+            save();
+            await sleep(limits.settle);
+            continue;
           case 'cloudflare-turnstile':
             return over('verify_human') ? abort(`人机验证后仍是 Cloudflare 质询：${page.reason}`) : reply('verify_human', page.reason);
           case 'passkey-choice':
-            state.asks.choose_passkey = true;
+            if (over(page.state)) return abort(`多次点击后仍停在 ${page.state}：${page.reason}`);
+            await browser.choosePasskey(state.authId);
             state.acted = true;
-            return reply('choose_passkey', page.reason);
+            save();
+            await sleep(limits.settle);
+            continue;
           case 'npm-login': {
             if (state.asks.login) {
               state.loginSince ??= now();
@@ -351,7 +370,6 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
             unknownSince ??= now();
             const grace = state.acted ? limits.actedGrace : limits.grace;
             if (now() - unknownSince < grace) break;
-            if (choiceStillOpen) return abort('交回桌面后，npm 通行密钥选择弹窗仍未结束');
             return abort(state.acted
               ? `授权动作后 ${Math.round(grace / 1000)} 秒内 CLI 既没有结束也没有给出新链接，Safari 页面无法识别：${page.reason}`
               : `Safari 页面无法识别：${page.reason}`);
