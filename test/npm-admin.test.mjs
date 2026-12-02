@@ -13,6 +13,7 @@ import {
 } from '../scripts/npm-admin.mjs';
 
 const FAKE = fileURLToPath(new URL('./fixtures/fake-npm-admin-cli.mjs', import.meta.url));
+const PUBLISH = fileURLToPath(new URL('../scripts/publish-npm.mjs', import.meta.url));
 const BPMN = fileURLToPath(new URL('../.coda/workflows/npm-admin.bpmn', import.meta.url));
 const NAME = '@coda-console/foo';
 const REG = ['--registry=https://registry.npmjs.org', '--@coda-console:registry=https://registry.npmjs.org'];
@@ -297,6 +298,48 @@ test('bootstrap 占位发布一结束就结算该授权 seq：之后很慢的 tr
   assert.deepEqual(result, { action: 'done', reason: 'npm CLI 已结束' });
   assert.equal(readState(h.dir, FILES.abort), null);
   assert.deepEqual(await running, { ok: true, exitCode: 0, error: null, phase: 'bootstrap' });
+});
+
+for (const hasLatest of [false, true]) test(`bootstrap 续跑把 trust list 的二次验证实时交给 Safari（${hasLatest ? '已有 latest' : '只有占位版'}）`, async () => {
+  const h = cliHarness('bootstrap-resume');
+  const name = '@coda-console/space-butler';
+  const controller = new AbortController();
+  const running = runCli({ mode: 'bootstrap', name }, {
+    ...h.options,
+    publish: [process.execPath, PUBLISH],
+    signal: controller.signal,
+    env: { ...h.options.env, FAKE_HAS_LATEST: hasLatest ? '1' : '0', PATH: `${dirname(h.options.npm)}:${process.env.PATH}` },
+  });
+  try {
+    await until(() => readState(h.dir, FILES.auth), 'npm 登录授权');
+    writeFileSync(`${h.log}.release`, '');
+    const auth = await until(() => {
+      const done = readState(h.dir, FILES.done);
+      assert.equal(done, null, done?.error);
+      const current = readState(h.dir, FILES.auth);
+      return current?.seq === 2 && current;
+    }, 'trust list 授权');
+    assert.equal(auth.url, 'https://www.npmjs.com/auth/cli/trust-list-1');
+    assert.equal(readState(h.dir, FILES.settled)?.seq, 1);
+    assert.equal(readState(h.dir, FILES.done), null, '输出授权链接时 npm 仍在等验证');
+    const opened = [];
+    const browser = {
+      open: async url => { opened.push(url); writeFileSync(`${h.log}.write`, ''); },
+      observe: async () => ({ state: 'unknown' }),
+    };
+    const result = await pollStep({ dir: h.dir, browser, limits: { ...POLL_LIMITS, settle: 25 } });
+    assert.equal(result.action, 'done');
+    assert.deepEqual(opened, [auth.url]);
+    assert.deepEqual(await running, { ok: true, exitCode: 0, error: null, phase: 'bootstrap' });
+    assert.equal(readState(h.dir, FILES.settled)?.seq, 2);
+    assert.deepEqual(h.calls().filter(line => line.startsWith('view ')),
+      hasLatest ? [`view ${name}`] : [`view ${name}`, `view ${name}@0.0.0`]);
+    assert.ok(h.calls().includes('trust list tty=true'));
+    assert.ok(!h.calls().some(line => line.startsWith('unexpected write')));
+  } finally {
+    controller.abort();
+    await running;
+  }
 });
 
 test('run-cli 拒绝不是 www.npmjs.com 的授权链接', async () => {

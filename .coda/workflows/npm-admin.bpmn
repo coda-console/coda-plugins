@@ -4,7 +4,7 @@
      分支 1 在隔离 npmrc 下跑 npm CLI；分支 2 在 Safari 打开授权链接，按页面状态要人机验证（verify-human）、npm 凭据（secret-request + secret-fill）
      或系统密码（secret-fill system）；凭据多选交本人操作（operate-desktop）。安全密钥与 Passkey 继续按钮由脚本自己点，观测与点击都绑定本次 CLI 授权链接的标识。
      CLI 每完成一步授权写 auth-settled.json，分支 2 随即停止观测旧页面。任何一方放弃都写 browser-abort.json，CLI 随即 logout 退出。
-     bootstrap 的占位发布一结束，publish-npm.mjs 打印标记行，run-cli 立即写 auth-settled.json，之后慢的 trust 请求不再被当成还在等浏览器。
+     bootstrap 的占位发布与 trust list 各结束时，publish-npm.mjs 打印标记行，run-cli 立即写 auth-settled.json，随后只等新的授权链接。
      「核对结果」在写入成功但 cleanup.json 未确认 npm logout 时报错：写入已完成，提示勿重复执行、去 npmjs.com 撤销本次 CLI 会话。
      npm 凭据按 file=npm-admin-www-npmjs-com 存成本会话内存句柄：首次登录先试填这对固定句柄，不存在或已过期才弹一次 secret-request；
      本次运行记下实际用的句柄（browser-state.json），之后的登录页由「取代填句柄」给出。复用的凭据提交后登录被拒，改要一次新凭据；

@@ -40,9 +40,33 @@ if (cmd === 'publish') {
   const url = { evil: 'https://www.npmjs.com.evil.test/login', noid: 'https://www.npmjs.com/login' }[scenario] ?? 'https://www.npmjs.com/login?next=/login/cli/login-1';
   if (scenario === 'notice') console.log('npm notice Login at: https://www.npmjs.com/login/cli/notice-noise');
   else console.log(`Login at:\n${url}`);
-  if (['ok', 'slow', 'logout-fail', 'slow-write', 'slow-trust'].includes(scenario)) {
+  if (['ok', 'slow', 'logout-fail', 'slow-write', 'slow-trust', 'bootstrap-resume'].includes(scenario)) {
     const wait = setInterval(() => { if (existsSync(`${process.env.FAKE_LOG}.release`)) clearInterval(wait); }, 20);
   } else if (['hang', 'pending', 'comment', 'notice'].includes(scenario)) hang();
+} else if (args[0] === 'view' && scenario === 'bootstrap-resume') {
+  log(`view ${args[1]}`);
+  if (args[1].endsWith('@0.0.0') || process.env.FAKE_HAS_LATEST === '1') console.log('"0.0.0"');
+  else {
+    console.log('{"error":{"code":"E404"}}');
+    process.exitCode = 1;
+  }
+} else if (args[0] === 'trust' && args[1] === 'list' && scenario === 'bootstrap-resume') {
+  log(`trust list tty=${tty}`);
+  if (!tty) {
+    console.error('npm error code EOTP');
+    process.exit(1);
+  }
+  if (!args.includes('--no-json')) process.exit(2);
+  console.log('npm notice Verification is required');
+  console.log('Authenticate your account at:\nhttps://www.npmjs.com/auth/cli/trust-list-1');
+  const wait = setInterval(() => {
+    if (!existsSync(`${process.env.FAKE_LOG}.write`)) return;
+    clearInterval(wait);
+    console.log('\ntype: github\nid: trust-1\nfile: publish.yml\nrepository: coda-console/coda-plugins\npermissions: publish, stage publish\n');
+  }, 20);
+} else if (['publish', 'trust'].includes(args[0]) && scenario === 'bootstrap-resume') {
+  log(`unexpected write ${args.join(' ')}`);
+  process.exitCode = 3;
 } else if (args[0] === 'whoami') console.log('coda-bot');
 else if (args[0] === 'logout' && !readFileSync(userconfig, 'utf8')) {
   log(`logout ${userconfig}`);

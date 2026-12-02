@@ -3,13 +3,14 @@
 // Run bootstrap only after publish.yml is on main, then dispatch it within npm's two-day validation window.
 // --package <name> narrows any mode to one package of this repo. --deprecate --package <name> --version <v> --message <m>
 // deprecates exactly one version and verifies it; the package may already be gone from plugins/ if its registry repository is this repo.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { ptyCommand } from './npm-pty.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 export const REGISTRY = 'https://registry.npmjs.org';
@@ -70,33 +71,49 @@ const npm = (run, args, cwd, what, positionals = [], flags = REGISTRY_FLAGS) => 
   if (result.status !== 0) throw new Error(`${what} 失败：${result.error?.message ?? `npm 退出码 ${result.status}`}`);
 };
 
-// `npm trust list --json` prints nothing when empty; otherwise npm 11 prints one pretty-printed object per connection
-// ({ id, type, file, repository, environment?, permissions }). Accept that, an array or a single object; refuse anything else.
-export function parseTrust(output) {
-  const text = output.trim(), values = [];
+// npm --json buffers the web 2FA URL until the command exits. Stream the text-mode
+// PTY output so Safari can authorize the request, then parse the returned records.
+async function runTrustList(args) {
+  const [command, argv] = ptyCommand('npm', args);
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, argv, { stdio: ['inherit', 'pipe', 'inherit'] });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      stdout += chunk;
+      process.stdout.write(chunk);
+    });
+    child.once('error', reject);
+    child.once('close', status => resolve({ status, stdout }));
+  });
+}
+
+const TRUST_PERMISSION_LABELS = new Map([['publish', 'createPackage'], ['stage publish', 'createStagedPackage']]);
+
+function parseTrust(output, name) {
+  const text = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/^\^D\x08*/gm, '')
+    .replace(/^Authenticate your account at:\r?\nhttps:\/\/www\.npmjs\.com\/auth\/cli\/\S+\r?$/gm, '')
+    .split(/\r?\n/)
+    .filter(line => !/^npm (?:notice|warn)\b|^Press ENTER to open in the browser\.\.\.$/.test(line.trim()))
+    .join('\n').trim();
+  if (text === `No trust configurations found for package (${name})`) return [];
   const bad = () => new Error(`无法解析 npm trust list 输出：${text}`);
-  for (let i = 0; i < text.length;) {
-    if (/\s/.test(text[i])) { i++; continue; }
-    if (text[i] !== '{' && text[i] !== '[') throw bad();
-    let depth = 0, inString = false, end = i;
-    for (; end < text.length; end++) {
-      const c = text[end];
-      if (inString) { if (c === '\\') end++; else if (c === '"') inString = false; }
-      else if (c === '"') inString = true;
-      else if (c === '{' || c === '[') depth++;
-      else if ((c === '}' || c === ']') && --depth === 0) break;
+  return text.split(/\n(?:[ \t]*\n)+/).map(block => {
+    const fields = new Map();
+    for (const line of block.split('\n')) {
+      const field = /^([A-Za-z][A-Za-z0-9_]*): (\S.*)$/.exec(line.trim());
+      if (!field || fields.has(field[1])) throw bad();
+      fields.set(field[1], field[2]);
     }
-    try { values.push(...[JSON.parse(text.slice(i, end + 1))].flat()); } catch { throw bad(); }
-    i = end + 1;
-  }
-  if (values.some(value => !value || typeof value !== 'object' || Array.isArray(value))) throw bad();
-  return values.map(value => ({
-    type: value.type,
-    repository: value.repository ?? value.claims?.repository,
-    file: value.file ?? value.claims?.workflow_ref?.file,
-    environment: value.environment ?? value.claims?.environment,
-    permissions: [...new Set([...(value.permissions ?? []), ...(value.allowPublish === true ? ['createPackage'] : [])])],
-  }));
+    if (!fields.has('type') || !fields.has('id')) throw bad();
+    return {
+      type: fields.get('type'),
+      repository: fields.get('repository'),
+      file: fields.get('file'),
+      environment: fields.get('environment'),
+      permissions: (fields.get('permissions')?.split(', ') ?? []).map(p => TRUST_PERMISSION_LABELS.get(p) ?? p),
+    };
+  });
 }
 
 // `npm trust github --allow-publish` grants createPackage; npm 11 reads it back together with createStagedPackage.
@@ -116,8 +133,12 @@ function trustDifferences(trust) {
 }
 
 // Reserve a missing name with a 0.0.0 placeholder, then make sure its trust connection is this repo's publish.yml and nothing else.
-export function bootstrap({ dir, manifest: { name, repository } }, run = spawnSync) {
-  if (!published(name, run)) {
+export async function bootstrap({ dir, manifest: { name, repository } }, run = spawnSync, listTrust = runTrustList) {
+  const settle = () => {
+    if (process.env.CODA_NPM_AUTH_SETTLE_MARKER) console.log(process.env.CODA_NPM_AUTH_SETTLE_MARKER);
+  };
+  // A previous attempt can leave a placeholder even when the default tag does not resolve.
+  if (!published(name, run) && !published(`${name}@0.0.0`, run)) {
     const stage = mkdtempSync(join(tmpdir(), 'coda-npm-bootstrap-'));
     try {
       writeFileSync(join(stage, 'package.json'), `${JSON.stringify({ name, version: '0.0.0', description: 'Reserved for the first Coda plugin release.',
@@ -126,12 +147,12 @@ export function bootstrap({ dir, manifest: { name, repository } }, run = spawnSy
       writeFileSync(join(stage, 'LICENSE'), readFileSync(join(ROOT, 'LICENSE')));
       npm(run, ['publish', '--access=public', '--tag=bootstrap', '--ignore-scripts'], stage, `发布 ${name}@0.0.0 占位`);
     } finally { rmSync(stage, { recursive: true, force: true }); }
-    // npm-admin.mjs run-cli names a marker line: the placeholder's authorization is used up, so it settles that seq before the slow trust calls.
-    if (process.env.CODA_NPM_AUTH_SETTLE_MARKER) console.log(process.env.CODA_NPM_AUTH_SETTLE_MARKER);
+    settle();
   }
-  const listed = run('npm', ['trust', 'list', name, '--json', ...TRUST_FLAGS], { encoding: 'utf8' });
-  if (listed.status !== 0) throw new Error(`读取 ${name} 可信发布配置失败：${listed.error?.message ?? listed.stderr ?? listed.stdout}`);
-  const trusts = parseTrust(listed.stdout ?? '');
+  const listed = await listTrust(['trust', 'list', name, '--no-json', ...TRUST_FLAGS]);
+  if (listed.status !== 0) throw new Error(`读取 ${name} 可信发布配置失败：npm 退出码 ${listed.status}`);
+  settle();
+  const trusts = parseTrust(listed.stdout, name);
   if (!trusts.length) return npm(run, ['trust', 'github', name, '--repo', REPO, '--file', WORKFLOW, '--allow-publish', '--yes'], dir, `配置 ${name} 可信发布`, [], TRUST_FLAGS);
   const differences = trusts.flatMap(trustDifferences);
   if (differences.length) throw new Error(`${name} 已有的可信发布配置与预期不符（预期 GitHub ${REPO} 的 ${WORKFLOW}，允许发布）：\n${differences.map(line => `  ${line}`).join('\n')}`);
@@ -210,7 +231,7 @@ export async function main(argv = process.argv.slice(2), { run = spawnSync, slee
       publish(`${name}@${version}`, dir, run);
       continue;
     }
-    bootstrap({ dir, manifest }, run);
+    await bootstrap({ dir, manifest }, run);
     await sleep(2000);
   }
   if (values.bootstrap) console.log('首发占位与配置已处理。请核对所有可信发布配置，再立即运行 gh workflow run publish.yml --repo coda-console/coda-plugins --ref main。');

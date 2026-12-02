@@ -43,7 +43,10 @@ const TRUST = ['--registry=https://registry.npmjs.org'];
 const NAME = '@coda-console/foo';
 const pkg = { dir: '/plugins/foo', manifest: { name: NAME, version: '1.2.3', repository: { type: 'git', url: 'git+https://github.com/coda-console/coda-plugins.git' } } };
 const E404 = { status: 1, stdout: '{"error":{"code":"E404"}}' };
-const trustJson = (over = {}) => JSON.stringify({ id: 'abc', type: 'github', file: 'publish.yml', repository: 'coda-console/coda-plugins', permissions: ['createPackage'], ...over }, null, 2);
+const noTrust = `No trust configurations found for package (${NAME})`;
+const trustText = (over = {}) => Object.entries({
+  id: 'abc', type: 'github', file: 'publish.yml', repository: 'coda-console/coda-plugins', permissions: 'publish', ...over,
+}).filter(([, value]) => value !== undefined).map(([key, value]) => `${key}: ${value}`).join('\n');
 
 // A fake npm that records calls and answers by subcommand.
 function fakeNpm(answers) {
@@ -54,7 +57,7 @@ function fakeNpm(answers) {
     const answer = answers[key];
     return typeof answer === 'function' ? answer(args, options) : answer ?? { status: 0, stdout: '' };
   };
-  return { run, calls, verbs: () => calls.map(({ args }) => args[0] === 'trust' ? `trust ${args[1]}` : args[0]) };
+  return { run, listTrust: args => run('npm', args, {}), calls, verbs: () => calls.map(({ args }) => args[0] === 'trust' ? `trust ${args[1]}` : args[0]) };
 }
 
 test('--package selects exactly one listed package; unknown, empty or lookalike names touch nothing', () => {
@@ -72,46 +75,48 @@ test('--package cannot be given a package outside plugins/, and stops before any
   assert.equal(calls.length, 0);
 });
 
-test('bootstrap: a registry E404 publishes the 0.0.0 placeholder, then creates trust when none exists', () => {
+test('bootstrap: a registry E404 publishes the 0.0.0 placeholder, then creates trust when none exists', async () => {
   let staged;
   const npm = fakeNpm({
     view: E404,
     publish: (args, { cwd }) => { staged = { cwd, manifest: JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) }; return { status: 0 }; },
-    'trust list': { status: 0, stdout: '' },
+    'trust list': { status: 0, stdout: noTrust },
   });
-  bootstrap(pkg, npm.run);
-  assert.deepEqual(npm.verbs(), ['view', 'publish', 'trust list', 'trust github']);
-  assert.deepEqual(npm.calls[1].args, ['publish', '--access=public', '--tag=bootstrap', '--ignore-scripts', ...REG]);
+  await bootstrap(pkg, npm.run, npm.listTrust);
+  assert.deepEqual(npm.verbs(), ['view', 'view', 'publish', 'trust list', 'trust github']);
+  const [, placeholderLookup, publishCall, listCall, createCall] = npm.calls;
+  assert.equal(placeholderLookup.args[1], `${NAME}@0.0.0`);
+  assert.deepEqual(publishCall.args, ['publish', '--access=public', '--tag=bootstrap', '--ignore-scripts', ...REG]);
   assert.equal(staged.manifest.version, '0.0.0');
   assert.equal(staged.manifest.name, NAME);
   assert.equal(existsSync(staged.cwd), false, 'the staging directory is removed');
-  assert.deepEqual(npm.calls[2].args, ['trust', 'list', NAME, '--json', ...TRUST]);
-  assert.deepEqual(npm.calls[3].args, ['trust', 'github', NAME, '--repo', 'coda-console/coda-plugins', '--file', 'publish.yml', '--allow-publish', '--yes', ...TRUST]);
-  assert.equal(npm.calls[3].options.cwd, '/plugins/foo');
+  assert.deepEqual(listCall.args, ['trust', 'list', NAME, '--no-json', ...TRUST]);
+  assert.deepEqual(createCall.args, ['trust', 'github', NAME, '--repo', 'coda-console/coda-plugins', '--file', 'publish.yml', '--allow-publish', '--yes', ...TRUST]);
+  assert.equal(createCall.options.cwd, '/plugins/foo');
 });
 
-test('bootstrap: prints the settle marker right after the placeholder publish, only when run-cli asked for it', t => {
-  const run = (marker, view) => {
+test('bootstrap: settles the placeholder and trust-list authorizations before the next request', async t => {
+  const run = async (marker, view) => {
     const lines = [];
     t.mock.method(console, 'log', line => lines.push(line));
     const saved = process.env.CODA_NPM_AUTH_SETTLE_MARKER;
     if (marker) process.env.CODA_NPM_AUTH_SETTLE_MARKER = marker; else delete process.env.CODA_NPM_AUTH_SETTLE_MARKER;
-    const npm = fakeNpm({ view, 'trust list': { status: 0, stdout: '' }, 'trust github': () => { lines.push('trust'); return { status: 0 }; } });
-    try { bootstrap(pkg, npm.run); } finally { if (saved === undefined) delete process.env.CODA_NPM_AUTH_SETTLE_MARKER; else process.env.CODA_NPM_AUTH_SETTLE_MARKER = saved; }
+    const npm = fakeNpm({ view, 'trust list': { status: 0, stdout: noTrust }, 'trust github': () => { lines.push('trust'); return { status: 0 }; } });
+    try { await bootstrap(pkg, npm.run, npm.listTrust); } finally { if (saved === undefined) delete process.env.CODA_NPM_AUTH_SETTLE_MARKER; else process.env.CODA_NPM_AUTH_SETTLE_MARKER = saved; }
     t.mock.restoreAll();
     return lines;
   };
-  assert.deepEqual(run('settle-me', E404), ['settle-me', 'trust'], 'before the slow trust calls');
-  assert.deepEqual(run(undefined, E404), ['trust']);
-  assert.deepEqual(run('settle-me', { status: 0 }), ['trust'], 'no placeholder, no marker');
+  assert.deepEqual(await run('settle-me', E404), ['settle-me', 'settle-me', 'trust'], 'settle both authorizations before creating trust');
+  assert.deepEqual(await run(undefined, E404), ['trust']);
+  assert.deepEqual(await run('settle-me', { status: 0 }), ['settle-me', 'trust'], 'an existing package only settles the trust read');
 });
 
 // Parsing only: --offline keeps trust list from the network (ENOTCACHED) and --dry-run keeps trust github from writing; a proxy to a closed port backs both up.
 // npm before 11.10 has no trust command (engines allow npm 11.3 with Node 24.0), so the check is skipped there.
-test('bootstrap: the real npm parses the trust list and trust github arguments without EUSAGE / Unknown flag', t => {
+test('bootstrap: the real npm parses the trust list and trust github arguments without EUSAGE / Unknown flag', async t => {
   if (spawnSync('npm', ['trust', '--help'], { stdio: 'ignore', timeout: 60_000 }).status !== 0) return t.skip('本机 npm 没有 trust 子命令');
-  const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: '' } });
-  bootstrap(pkg, npm.run);
+  const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: noTrust } });
+  await bootstrap(pkg, npm.run, npm.listTrust);
   const [list, github] = npm.calls.slice(1).map(({ args }) => args);
   const home = mkdtempSync(join(tmpdir(), 'publish-npm-trust-'));
   try {
@@ -134,67 +139,66 @@ test('bootstrap: the real npm parses the trust list and trust github arguments w
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('bootstrap: no spawn option replaces the environment, so the caller\'s npm_config_* isolation reaches npm', () => {
-  const npm = fakeNpm({ view: { status: 0, stdout: '"1.0.0"' }, 'trust list': { status: 0, stdout: '' } });
-  bootstrap(pkg, npm.run);
+test('bootstrap: no spawn option replaces the environment, so the caller\'s npm_config_* isolation reaches npm', async () => {
+  const npm = fakeNpm({ view: { status: 0, stdout: '"1.0.0"' }, 'trust list': { status: 0, stdout: noTrust } });
+  await bootstrap(pkg, npm.run, npm.listTrust);
   assert.ok(npm.calls.every(({ options }) => !('env' in options)));
 });
 
-test('bootstrap: an existing package with matching trust is reused without creating anything', t => {
+test('bootstrap: an existing package with matching trust is reused without creating anything', async t => {
   const log = t.mock.method(console, 'log', () => {});
-  for (const stdout of [trustJson(), `[${trustJson()}]`, `${trustJson()}\n${trustJson({ id: 'def' })}`, JSON.stringify({ type: 'github', claims: { repository: 'coda-console/coda-plugins', workflow_ref: { file: 'publish.yml' } }, permissions: ['createPackage'] }),
-    JSON.stringify({ type: 'github', file: 'publish.yml', repository: 'coda-console/coda-plugins', allowPublish: true }),
-    trustJson({ permissions: ['createPackage', 'createStagedPackage'] }), trustJson({ permissions: ['createPackage', 'createPackage'] }),
-    JSON.stringify({ type: 'github', file: 'publish.yml', repository: 'coda-console/coda-plugins', permissions: ['createPackage'], allowPublish: true })]) {
+  for (const stdout of [trustText(), `${trustText()}\n\n${trustText({ id: 'def' })}`,
+    trustText({ permissions: 'publish, stage publish' }),
+    `^D\b\b\x1b[96mnpm notice\x1b[0m verification required\r\nAuthenticate your account at:\r\nhttps://www.npmjs.com/auth/cli/trust-1\r\n\r\n${trustText()}`]) {
     const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout } });
-    bootstrap(pkg, npm.run);
+    await bootstrap(pkg, npm.run, npm.listTrust);
     assert.deepEqual(npm.verbs(), ['view', 'trust list']);
   }
   assert.match(log.mock.calls.at(-1).arguments[0], /复用/);
 });
 
-test('bootstrap: conflicting trust fails with expected-versus-actual differences and creates nothing', () => {
+test('bootstrap: conflicting trust fails with expected-versus-actual differences and creates nothing', async () => {
   const cases = [
     [{ repository: 'someone/else' }, /repository：预期 coda-console\/coda-plugins，实际 someone\/else/],
     [{ file: 'release.yml' }, /workflow file：预期 publish\.yml，实际 release\.yml/],
-    [{ permissions: ['createStagedPackage'] }, /permissions：.*缺少 createPackage，多出 无，实际 createStagedPackage/],
+    [{ permissions: 'stage publish' }, /permissions：.*缺少 createPackage，多出 无，实际 createStagedPackage/],
     [{ permissions: undefined }, /permissions：.*缺少 createPackage，多出 无，实际 无/],
-    [{ permissions: ['createPackage', 'deletePackage'] }, /permissions：.*缺少 无，多出 deletePackage，实际 createPackage,deletePackage/],
-    [{ permissions: ['createPackage', 'createStagedPackage', 'modifyPackage'] }, /缺少 无，多出 modifyPackage/],
-    [{ permissions: ['deletePackage'] }, /缺少 createPackage，多出 deletePackage/],
+    [{ permissions: 'publish, deletePackage' }, /permissions：.*缺少 无，多出 deletePackage，实际 createPackage,deletePackage/],
+    [{ permissions: 'publish, stage publish, modifyPackage' }, /缺少 无，多出 modifyPackage/],
+    [{ permissions: 'deletePackage' }, /缺少 createPackage，多出 deletePackage/],
     [{ type: 'gitlab' }, /provider：预期 github，实际 gitlab/],
     [{ environment: 'prod' }, /environment：预期 无，实际 prod/],
   ];
   for (const [over, message] of cases) {
-    const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: trustJson(over) } });
-    assert.throws(() => bootstrap(pkg, npm.run), message);
+    const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: trustText(over) } });
+    await assert.rejects(bootstrap(pkg, npm.run, npm.listTrust), message);
     assert.deepEqual(npm.verbs(), ['view', 'trust list']);
   }
-  const mixed = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: `${trustJson()}\n${trustJson({ repository: 'x/y' })}` } });
-  assert.throws(() => bootstrap(pkg, mixed.run), /预期 coda-console\/coda-plugins，实际 x\/y/);
+  const mixed = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: `${trustText()}\n\n${trustText({ repository: 'x/y' })}` } });
+  await assert.rejects(bootstrap(pkg, mixed.run, mixed.listTrust), /预期 coda-console\/coda-plugins，实际 x\/y/);
 });
 
-test('bootstrap: unparseable or failed trust listing is an error, never a silent continue', () => {
-  for (const stdout of ['Not JSON', '{"type":"github"', '"a string"', '[1]', `${trustJson()} trailing`, 'null']) {
+test('bootstrap: unparseable or failed trust listing is an error, never a silent continue', async () => {
+  for (const stdout of ['', 'unexpected output', 'type: github', `${trustText()}\nfile: another.yml`, `${trustText()}\ntrailing`]) {
     const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout } });
-    assert.throws(() => bootstrap(pkg, npm.run), /无法解析 npm trust list 输出/, stdout);
+    await assert.rejects(bootstrap(pkg, npm.run, npm.listTrust), /无法解析 npm trust list 输出/, stdout);
     assert.deepEqual(npm.verbs(), ['view', 'trust list']);
   }
   const failed = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 1, stdout: '', stderr: 'E401' } });
-  assert.throws(() => bootstrap(pkg, failed.run), /读取 .* 可信发布配置失败/);
+  await assert.rejects(bootstrap(pkg, failed.run, failed.listTrust), /读取 .* 可信发布配置失败/);
 });
 
-test('bootstrap: only E404 allows the placeholder; any other lookup error stops before publishing', () => {
+test('bootstrap: only E404 allows the placeholder; any other lookup error stops before publishing', async () => {
   for (const code of ['E401', 'E403', 'E429', 'E500']) {
     const npm = fakeNpm({ view: { status: 1, stdout: JSON.stringify({ error: { code } }), stderr: code } });
-    assert.throws(() => bootstrap(pkg, npm.run), /读取 .* 失败/);
+    await assert.rejects(bootstrap(pkg, npm.run, npm.listTrust), /读取 .* 失败/);
     assert.deepEqual(npm.verbs(), ['view']);
   }
   const placeholder = fakeNpm({ view: E404, publish: { status: 1 } });
-  assert.throws(() => bootstrap(pkg, placeholder.run), /发布 .* 占位 失败/);
-  assert.deepEqual(placeholder.verbs(), ['view', 'publish']);
-  const trust = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: '' }, 'trust github': { status: 1 } });
-  assert.throws(() => bootstrap(pkg, trust.run), /配置 .* 可信发布 失败/);
+  await assert.rejects(bootstrap(pkg, placeholder.run, placeholder.listTrust), /发布 .* 占位 失败/);
+  assert.deepEqual(placeholder.verbs(), ['view', 'view', 'publish']);
+  const trust = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: noTrust }, 'trust github': { status: 1 } });
+  await assert.rejects(bootstrap(pkg, trust.run, trust.listTrust), /配置 .* 可信发布 失败/);
 });
 
 // A fake registry fetch: each call answers the next response ({ status, body }), the last one repeating.
