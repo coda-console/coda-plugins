@@ -103,6 +103,16 @@ test('a subscription the gateway could not read is its row\'s error, one line, a
   assert.deepEqual(fourth, { name: 'Kimi', values: [{ label: '月度', value: '不限' }], buttons: [], error: 'the usage endpoint answered 502' });
 });
 
+test('OpenCode Zen telling no API key its balance is a reading pointing to its console, not an error; another error of Zen\'s or another service\'s with that sentence stays one', async t => {
+  const said = 'OpenCode tells no API key its balance: Zen\'s pay-as-you-go credits are shown only in the OpenCode console (https://opencode.ai/console, Overview → Credits, to the workspace\'s owners and admins)';
+  const zen = { provider: 'opencode-zen', name: 'OpenCode Zen', kind: 'balance', windows: [], error: said };
+  const [first, second, third, fourth] = await record(t, { body: { data: [zen, { ...zen, error: 'the usage endpoint answered 502' }, { ...zen, provider: 'other', name: 'Other' }, { ...quotas[2], error: 'broken' }] } });
+  assert.deepEqual(first, { name: 'OpenCode Zen', values: [{ label: '余额', value: '在 OpenCode Console 查看' }], buttons: [{ label: '打开 OpenCode Console', url: 'https://opencode.ai/console' }] });
+  assert.equal(second.error, 'the usage endpoint answered 502');
+  assert.equal(third.error, said.slice(0, 80));
+  assert.equal(fourth.error, 'broken');
+});
+
 test('a gateway that fails after a read that went well fails the command, with the reason', async t => {
   await assert.rejects(record(t, [{ body: { data: quotas } }, { status: 503 }], 2), { message: 'Magpie 网关没能读出额度（HTTP 503）' });
 });

@@ -22,6 +22,12 @@ function value(window) {
     ...(window.resetsAt && Number.isFinite(Date.parse(window.resetsAt)) ? { time: window.resetsAt } : {}) };
 }
 
+// OpenCode Zen's balance is not offered to an API key (only its console shows it): the gateway says so as the `error` of its
+// `opencode-zen` quota, which is not a fault to retry. That one answer (the service by its id, the sentence by its start, so that
+// another error of Zen's stays an error) is a reading that points to where the balance is.
+const CONSOLE = 'https://opencode.ai/console';
+const consoleOnly = quota => quota.provider === 'opencode-zen' && /^OpenCode tells no API key its balance/.test(String(quota.error ?? ''));
+
 // A quota: its service and whose it is (the alias given it, else the user), its windows, balance and resets, as many as a
 // resource has values, and what went wrong reading it (that one row only: the others are as they are).
 function resource(quota) {
@@ -29,6 +35,7 @@ function resource(quota) {
     ...(quota.balance ? [{ label: '余额', value: line(quota.balance) }] : []),
     ...(quota.resets?.count ? [{ label: '可用重置', value: `${quota.resets.count} 次` }] : [])].slice(0, 8);
   const name = line([quota.name || quota.provider, quota.alias || quota.user].filter(Boolean).join(' · ')) || 'Magpie';
+  if (consoleOnly(quota)) return { name, values: [...values, { label: '余额', value: '在 OpenCode Console 查看' }].slice(0, 8), buttons: [{ label: '打开 OpenCode Console', url: CONSOLE }] };
   return { name, values, buttons: [], ...(quota.error ? { error: line(quota.error).replace(/[\r\n]+/g, ' ') } : {}) };
 }
 
