@@ -149,6 +149,7 @@ test('bootstrap: an existing package with matching trust is reused without creat
   const log = t.mock.method(console, 'log', () => {});
   for (const stdout of [trustText(), `${trustText()}\n\n${trustText({ id: 'def' })}`,
     trustText({ permissions: 'publish, stage publish' }),
+    `^@npm notice Verification is required\r\nAuthenticate your account at:\r\nhttps://www.npmjs.com/auth/cli/trust-1\r\n\r\n${trustText()}`,
     `^D\b\b\x1b[96mnpm notice\x1b[0m verification required\r\nAuthenticate your account at:\r\nhttps://www.npmjs.com/auth/cli/trust-1\r\n\r\n${trustText()}`]) {
     const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout } });
     await bootstrap(pkg, npm.run, npm.listTrust);

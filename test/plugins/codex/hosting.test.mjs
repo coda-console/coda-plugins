@@ -307,13 +307,20 @@ test('a socket in front of a consumer carries a failure as it is said, and refus
 test('the module follows the mode setting: local runs nothing, host serves, remote consumes, and a quick run of changes ends in the last', async t => {
   const fake = accounts(), state = temp('coda-state-');
   const mock = createMockCoda({ plugin: { id: 'codex', state, protocols }, settings: { 'codex.accountHosting': 'local' } });
+  // Other test files may create account sockets concurrently in the system temp directory.
+  const socketRoot = temp('codex-ipc-'), originalTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = socketRoot;
+  t.after(async () => {
+    try { await deactivate(); } finally {
+      if (originalTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = originalTmpdir;
+      mock.close();
+    }
+  });
   await activate(mock.coda, { hub: fake.deps, remote: { timeoutMs: 0 } });
-  t.after(async () => { await deactivate(); mock.close(); });
   const records = () => mock.coda.list(KIND, { scope: 'local' });
   const address = () => readFileSync(join(state, ADDRESS), 'utf8');
-  // The socket directories this test made, as they are on disk now (those of other tests, and of Codex homes, are not named so).
-  const sockets = () => readdirSync(tmpdir()).filter(name => /^coda-codex-[A-Za-z0-9]{6}$/.test(name) && !before.has(name)).map(name => join(tmpdir(), name));
-  const before = new Set(readdirSync(tmpdir()));
+  const sockets = () => readdirSync(socketRoot).map(name => join(socketRoot, name));
   assert.deepEqual(await records(), []); assert.equal(existsSync(join(state, ADDRESS)), false);
   await mock.setSettings({ 'codex.accountHosting': 'host' });
   await until(async () => (await records()).length === 1 && existsSync(join(state, ADDRESS)), 'the centre');

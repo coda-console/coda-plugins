@@ -129,7 +129,7 @@ export function unpackSecretHandles(text) {
 // 夹在 npm notice 等日志或回显里的 Login at: 不算。
 const AUTH_TITLE = /^(?:Login at|Authenticate your account at):?(?:\s+(https:\/\/www\.npmjs\.com\/\S*))?$/;
 const CONTROL = /\x1b\[[0-9;?]*[ -\/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]/g;
-const ECHO_EOF = /^\^D\x08*/;
+const ECHO_EOF = /^(?:\^D\x08*|\^@)+/;
 const clean = line => line.replace(ECHO_EOF, '').replace(CONTROL, '').trim();
 
 // npm 打印「<标题>:\n<链接>」；链接也可能和标题同一行。返回是否还在等标题后的链接。

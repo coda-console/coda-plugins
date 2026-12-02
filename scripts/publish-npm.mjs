@@ -91,7 +91,8 @@ const TRUST_PERMISSION_LABELS = new Map([['publish', 'createPackage'], ['stage p
 
 function parseTrust(output, name) {
   const text = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/^\^D\x08*/gm, '')
+    // BSD script echoes EOF as ^D with backspaces, while util-linux may echo ^@.
+    .replace(/^(?:\^D\x08*|\^@)+/gm, '')
     .replace(/^Authenticate your account at:\r?\nhttps:\/\/www\.npmjs\.com\/auth\/cli\/\S+\r?$/gm, '')
     .split(/\r?\n/)
     .filter(line => !/^npm (?:notice|warn)\b|^Press ENTER to open in the browser\.\.\.$/.test(line.trim()))
