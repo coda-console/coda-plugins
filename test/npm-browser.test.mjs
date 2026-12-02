@@ -172,6 +172,30 @@ test('仿冒域名、歧义与缺失条件的 Passkey 弹窗都是 unknown', () 
   assert.equal(state(passkeyPage({}, { url: 'https://evil.test/' })), 'unknown');
 });
 
+test('只把当前 npm 授权中归属可信的多凭据弹窗交给本人', async () => {
+  const chooser = { choiceControls: 2, trustedChoiceControls: 2, buttons: ['取消'] };
+  const page = passkeyPage(chooser, { url: `https://www.npmjs.com/escalate/webauthn${NEXT}` });
+  assert.equal(state(page), 'passkey-choice');
+  assert.equal(state(page, OTHER), 'unknown', '同站的另一条 CLI 授权不能交接');
+  for (const over of [
+    { trustedChoiceControls: 1 },
+    { attachedToWindow: false },
+    { sheets: 2 },
+    { texts: ['登录“evil.test”'] },
+    { texts: [] },
+    { secureFields: [helperPassword()] },
+  ]) assert.equal(state(passkeyPage({ ...chooser, ...over })), 'unknown', JSON.stringify(over));
+
+  for (const over of [{ helperPids: [] }, { frontBundle: 'com.google.Chrome' }, { url: 'https://evil.test/' }])
+    assert.equal(state({ ...page, ...over }), 'unknown', JSON.stringify(over));
+
+  const runner = async (_command, args) => {
+    assert.deepEqual(args, ['snapshot'], '不会调用自动选凭据或点击继续的入口');
+    return { status: 0, stdout: JSON.stringify(page) };
+  };
+  await assert.rejects(pressPasskeyContinue(runner, ID), /passkey-choice/);
+});
+
 test('Passkey 弹窗按登录站点位置取域名：凭据名是 npmjs.com 也不能顶替站点', () => {
   const text = texts => state(passkeyPage({ texts }));
   assert.equal(text(['通过“\u2066npmjs.com\u2069”的通行密钥登录“\u2066npmjs.com\u2069”？']), 'passkey-confirm');
@@ -411,7 +435,7 @@ let mockReader = Reader<N>(tree: mock, role: { n, _ in n.role }, children: { n, 
 
 // 同一次观测：宿主窗口带 AXWebArea(AXURL)；外层 Sheet 列在窗口 AXSheets，内层焦点 Sheet 的 AXParent 指向外层，
 // 但外层只通过 AXSheets 暴露它（不在 AXChildren 里）；内层含密码框、按钮与文案。
-func nestedObservation(_ url: String) -> [String: Any] {
+func nestedObservation(_ url: String, choiceOwner: String? = nil) -> [String: Any] {
     let app = N("app", "AXApplication"), window = N("window", "AXWindow", app, ["AXTitle": "npm"])
     _ = N("web", "AXWebArea", window, ["AXURL": url])
     let outer = N("outer", "AXSheet", window), inner = N("inner", "AXSheet")
@@ -419,7 +443,12 @@ func nestedObservation(_ url: String) -> [String: Any] {
     outer.sheets = [inner]
     window.sheets = [outer]
     _ = N("text", "AXStaticText", inner, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
-    _ = N("pw", "AXTextField", inner, ["AXSubrole": "AXSecureTextField", "owner": "com.apple.AuthenticationServices.Helper"])
+    if let choiceOwner {
+        _ = N("choice", "AXRow", inner, ["owner": choiceOwner])
+        _ = N("anotherChoice", "AXRadioButton", inner, ["owner": "com.apple.AuthenticationServices.Helper"])
+    } else {
+        _ = N("pw", "AXTextField", inner, ["AXSubrole": "AXSecureTextField", "owner": "com.apple.AuthenticationServices.Helper"])
+    }
     _ = N("ok", "AXButton", inner, ["AXTitle": "继续"])
     var o = Observation(mockReader)
     inspect(&o, focused: inner, main: window, windows: [window])
@@ -442,7 +471,10 @@ func scene(focus: String, linked: Bool = true, innerLinked: Bool = true, listed:
 }
 
 let cases = try! JSONSerialization.jsonObject(with: Data(CommandLine.arguments[1].utf8)) as! [[String]]
-emit(["mentions": cases.map(mentionsOnlyNpmjs), "nested": nestedObservation(CommandLine.arguments[2]), "scenes": [
+let url = CommandLine.arguments[2]
+emit(["mentions": cases.map(mentionsOnlyNpmjs), "nested": nestedObservation(url),
+      "picker": nestedObservation(url, choiceOwner: "com.apple.Safari"),
+      "foreignPicker": nestedObservation(url, choiceOwner: "com.example.other"), "scenes": [
     "outer": scene(focus: "outer"), "inner": scene(focus: "inner"), "unlinked": scene(focus: "outer", linked: false),
     "unlisted": scene(focus: "outer", listed: false), "innerUnlinked": scene(focus: "inner", linked: false, innerLinked: false), "orphan": scene(focus: "orphan", mainIsOther: false),
     "window": scene(focus: "window"), "none": scene(focus: "none", mainIsOther: false), "loop": scene(focus: "loop", mainIsOther: false),
@@ -462,7 +494,7 @@ test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 S
     const url = `https://www.npmjs.com/login/webauthn${NEXT}`;
     const run = spawnSync(bin, [JSON.stringify(MENTIONS.map(([texts]) => texts)), url], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
-    const { mentions, nested, scenes } = JSON.parse(run.stdout);
+    const { mentions, nested, picker, foreignPicker, scenes } = JSON.parse(run.stdout);
     assert.equal(nested.url, url, '宿主窗口的网页地址照常读到');
     assert.equal(nested.sheet.sheets, 1, '内层焦点 Sheet 不另算一个');
     assert.deepEqual(nested.sheet.buttons, ['继续'], '只经 AXSheets 暴露的内层焦点 Sheet 也被扫描');
@@ -470,6 +502,11 @@ test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 S
     assert.deepEqual(nested.sheet.secureFields, [{ bundleId: HELPER, helperOwned: true, linkedToSafariWindow: true, enabled: true }]);
     assert.equal(nested.sheet.attachedToWindow, true);
     assert.equal(classifySnapshot({ ...nested, axTrusted: true, frontBundle: 'com.apple.Safari', helperPids: [1] }, ID).state, 'passkey-password-ready');
+    for (const [observed, trusted, expected] of [[picker, 2, 'passkey-choice'], [foreignPicker, 1, 'unknown']]) {
+      assert.equal(observed.sheet.choiceControls, 2);
+      assert.equal(observed.sheet.trustedChoiceControls, trusted);
+      assert.equal(classifySnapshot({ ...observed, axTrusted: true, frontBundle: 'com.apple.Safari', helperPids: [1] }, ID).state, expected);
+    }
     MENTIONS.forEach(([texts, ok], i) => assert.equal(mentions[i], ok, JSON.stringify(texts)));
     const one = { host: 'window', sheets: 1, attached: true };
     assert.deepEqual(scenes.outer, one, '焦点是顶层 Sheet');

@@ -423,6 +423,34 @@ test('poll-step：Cloudflare 质询交给 verify-human', async () => {
   assert.equal(readState(h.dir, FILES.state).seq, 1);
 });
 
+test('poll-step：多凭据交本人选择，交回后继续同一次授权', async () => {
+  const h = pollHarness(['npm-security-key', 'passkey-choice', 'passkey-password-ready']);
+  h.auth(1);
+  assert.deepEqual(await h.poll(), { action: 'choose_passkey', reason: '页面 passkey-choice' });
+  assert.deepEqual(await h.poll(), { action: 'system_auth', reason: '页面 passkey-password-ready', auth_seq: 1, auth_id: '1' });
+  assert.deepEqual(h.calls.filter(([action]) => action !== 'observe'), [
+    ['open', 'https://www.npmjs.com/login?next=/login/cli/1'],
+    ['press', 'Use security key', '1'],
+  ]);
+});
+
+test('poll-step：交回桌面后允许 CLI 收到结果，同一选择弹窗只交接一次', async () => {
+  const limits = { ...POLL_LIMITS, actedGrace: 3000 };
+  const pending = pollHarness(['passkey-choice'], { limits });
+  pending.auth(1);
+  assert.equal((await pending.poll()).action, 'choose_passkey');
+  assert.deepEqual(await pending.poll(), { action: 'abort', reason: '交回桌面后，npm 通行密钥选择弹窗仍未结束' });
+
+  let completeOnReturn = false;
+  const completed = pollHarness(['passkey-choice'], { limits, onSleep: () => {
+    if (completeOnReturn) writeState(completed.dir, FILES.done, { ok: true });
+  } });
+  completed.auth(1);
+  assert.equal((await completed.poll()).action, 'choose_passkey');
+  completeOnReturn = true;
+  assert.equal((await completed.poll()).action, 'done');
+});
+
 test('poll-step：首次登录要凭据，同一链接再回登录页放弃，新链接复用句柄', async () => {
   const h = pollHarness(['npm-login']);
   h.auth(1);
@@ -798,11 +826,15 @@ test('verify-bootstrap：provenance 的仓库、工作流、tarball SHA-512、�
   await assert.rejects(verifyBootstrap({ name: NAME, version: '1.2.3' }, { fetch: onlyPublish.fetch, run: fakeGh([[]]).run, install: async () => assert.fail() }), /没有 SLSA provenance/);
 });
 
-test('npm-admin.bpmn 只运行已合并提交，只调专用能力，不调 operate-desktop', () => {
+test('npm-admin.bpmn 只运行已合并提交，多凭据选择才交本人操作 Safari', () => {
   const bpmn = readFileSync(BPMN, 'utf8');
   assert.match(bpmn, /coda:mergedOnly="true"/);
   for (const element of ['verify-human', 'secret-request', 'secret-fill']) assert.match(bpmn, new RegExp(`calledElement="${element}"`));
-  assert.doesNotMatch(bpmn, /operate-desktop/);
+  assert.deepEqual([...bpmn.matchAll(/id="(\w+)"[^>]*calledElement="operate-desktop"/g)].map(match => match[1]), ['choosePasskey']);
+  assert.match(bpmn, /sourceRef="action" targetRef="choosePasskey">\s*<conditionExpression[^>]*>=poll\.action = "choose_passkey"</);
+  assert.match(bpmn, /<callActivity id="choosePasskey"[^]*?name="target" value="\{&quot;bundleID&quot;:&quot;com\.apple\.Safari&quot;\}"/);
+  assert.match(bpmn, /sourceRef="passkeyAnswer" targetRef="toPoll">\s*<conditionExpression[^>]*>=choosePasskey\.result = "done"</);
+  assert.match(bpmn, /id="passkey-declined" sourceRef="passkeyAnswer" targetRef="abortPasskeyChoice"/);
   // 系统密码桌面忙：等待后用 poll 给出的 auth_seq / auth_id 只读核验，只有仍是 system_auth 才重试一次代填。
   assert.match(bpmn, /sourceRef="waitSystem" targetRef="recheckSystem"/);
   assert.match(bpmn, /<scriptTask id="recheckSystem"[^]*?value="=poll\.auth_seq"[^]*?value="=poll\.auth_id"[^]*?node scripts\/npm-admin\.mjs verify-system-auth --seq="\$SEQ" --auth-id="\$AUTH_ID"<\/script>/);

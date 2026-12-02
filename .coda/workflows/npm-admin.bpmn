@@ -2,7 +2,7 @@
 <!-- npm 兜底操作：新包首发（mode=bootstrap：占位、可信发布配置，再由 publish.yml 发首个版本）与单版本废弃（mode=deprecate）。
      常规发版走 .github/workflows/publish.yml。两个并行分支只经 $CODA_ARTIFACTS/npm-admin/ 的非密文状态文件交流（scripts/npm-admin.mjs）：
      分支 1 在隔离 npmrc 下跑 npm CLI；分支 2 在 Safari 打开授权链接，按页面状态要人机验证（verify-human）、npm 凭据（secret-request + secret-fill）
-     或系统密码（secret-fill system），安全密钥与 Passkey 继续按钮由脚本自己点，观测与点击都绑定本次 CLI 授权链接的标识。
+     或系统密码（secret-fill system）；凭据多选交本人操作（operate-desktop）。安全密钥与 Passkey 继续按钮由脚本自己点，观测与点击都绑定本次 CLI 授权链接的标识。
      CLI 每完成一步授权写 auth-settled.json，分支 2 随即停止观测旧页面。任何一方放弃都写 browser-abort.json，CLI 随即 logout 退出。
      bootstrap 的占位发布一结束，publish-npm.mjs 打印标记行，run-cli 立即写 auth-settled.json，之后慢的 trust 请求不再被当成还在等浏览器。
      「核对结果」在写入成功但 cleanup.json 未确认 npm logout 时报错：写入已完成，提示勿重复执行、去 npmjs.com 撤销本次 CLI 会话。
@@ -81,6 +81,9 @@
     <sequenceFlow id="to-human" sourceRef="action" targetRef="human">
       <conditionExpression xsi:type="tFormalExpression">=poll.action = "verify_human"</conditionExpression>
     </sequenceFlow>
+    <sequenceFlow id="to-choose-passkey" sourceRef="action" targetRef="choosePasskey">
+      <conditionExpression xsi:type="tFormalExpression">=poll.action = "choose_passkey"</conditionExpression>
+    </sequenceFlow>
     <sequenceFlow id="to-reuse" sourceRef="action" targetRef="reuseUser">
       <conditionExpression xsi:type="tFormalExpression">=poll.action = "need_credentials" and poll.credentials = "reuse"</conditionExpression>
     </sequenceFlow>
@@ -113,6 +116,24 @@
       <script>node scripts/npm-admin.mjs abort-browser</script>
     </scriptTask>
     <sequenceFlow id="abort-human-ended" sourceRef="abortHuman" targetRef="browserEnded" />
+
+    <callActivity id="choosePasskey" name="选择 npm 通行密钥" calledElement="operate-desktop">
+      <extensionElements>
+        <coda:param name="reason" value="请在 Safari 的 npmjs.com 通行密钥弹窗中选择用于本次授权的凭据，选完点「交回 Agent」。" />
+        <coda:param name="target" value="{&quot;bundleID&quot;:&quot;com.apple.Safari&quot;}" />
+      </extensionElements>
+    </callActivity>
+    <sequenceFlow id="to-passkey-answer" sourceRef="choosePasskey" targetRef="passkeyAnswer" />
+    <exclusiveGateway id="passkeyAnswer" default="passkey-declined" />
+    <sequenceFlow id="passkey-selected" sourceRef="passkeyAnswer" targetRef="toPoll">
+      <conditionExpression xsi:type="tFormalExpression">=choosePasskey.result = "done"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="passkey-declined" sourceRef="passkeyAnswer" targetRef="abortPasskeyChoice" />
+    <scriptTask id="abortPasskeyChoice" name="放弃：通行密钥选择" scriptFormat="bash" coda:timeout="2">
+      <extensionElements><coda:env name="REASON" value="本人没有完成 npm 通行密钥选择（{{choosePasskey.result}}）" /></extensionElements>
+      <script>node scripts/npm-admin.mjs abort-browser</script>
+    </scriptTask>
+    <sequenceFlow id="abort-passkey-choice-ended" sourceRef="abortPasskeyChoice" targetRef="browserEnded" />
 
     <!-- 复用本会话已存的 npm 凭据：句柄不存在或已过期才去要；桌面忙等 35 秒重试一次；其他拒绝如实放弃 -->
     <callActivity id="reuseUser" name="试填已存的用户名" calledElement="secret-fill">

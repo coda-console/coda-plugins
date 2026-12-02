@@ -214,6 +214,7 @@ struct SheetScan<E> {
     var buttonElements: [(name: String, element: E)] = []
     var secure: [[String: Any]] = []
     var choiceControls = 0
+    var trustedChoiceControls = 0
     var attachedToWindow = false
 }
 
@@ -241,7 +242,13 @@ func scanSheets<E>(_ sheets: [E], nested: [E], window: E, _ r: Reader<E>, gaps: 
             scan.secure.append(["bundleId": json(owner), "helperOwned": owner == K.helper,
                                 "linkedToSafariWindow": hasParentChain(e, to: window, r.tree),
                                 "enabled": r.enabled(e)])
-        } else if K.choiceRoles.contains(role) { scan.choiceControls += 1 }
+        } else if K.choiceRoles.contains(role) {
+            scan.choiceControls += 1
+            let owner = r.owner(e)
+            if (owner == K.safari || owner == K.helper) && hasParentChain(e, to: window, r.tree) {
+                scan.trustedChoiceControls += 1
+            }
+        }
         for c in r.children(e, gaps) { walk(c, depth + 1) }
     }
     for s in roots {
@@ -268,7 +275,8 @@ struct Observation<E> {
         var sheetValue: Any = NSNull()
         if let s = sheet {
             sheetValue = ["sheets": s.count, "texts": s.texts, "buttons": s.buttons,
-                          "secureFields": s.secure, "choiceControls": s.choiceControls, "attachedToWindow": s.attachedToWindow]
+                          "secureFields": s.secure, "choiceControls": s.choiceControls, "trustedChoiceControls": s.trustedChoiceControls,
+                          "attachedToWindow": s.attachedToWindow]
         }
         return ["axTrusted": trusted, "frontBundle": json(front), "safariRunning": safariRunning,
                 "windowTitle": json(windowTitle), "url": json(page.url), "webTitle": json(page.title),

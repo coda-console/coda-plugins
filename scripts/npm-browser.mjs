@@ -76,6 +76,13 @@ function classifySheet(snapshot) {
   if (list(snapshot.helperPids).length === 0) return ['unknown', '存在附属 Sheet，但 AuthenticationServices.Helper 没有运行'];
   if (sheet.sheets !== 1) return ['unknown', '焦点窗口的附属 Sheet 不止一个'];
   if (sheet.attachedToWindow !== true) return ['unknown', 'Sheet 的父链没有连回已核实的 Safari 窗口'];
+  if (sheet.choiceControls > 0) {
+    if (sheet.trustedChoiceControls !== sheet.choiceControls || list(sheet.secureFields).length > 0
+        || !mentionsOnlyNpmjs(list(sheet.texts))) {
+      return ['unknown', '无法确认多凭据选择控件属于 npmjs.com 的 Safari 通行密钥弹窗'];
+    }
+    return ['passkey-choice', 'npmjs.com 的通行密钥弹窗有多个凭据可选，需要本人选择'];
+  }
   const enabled = list(sheet.secureFields).filter(field => field?.enabled);
   if (enabled.length > 1) return ['unknown', 'Sheet 里有多个启用的密码框'];
   if (enabled.length === 1) {
@@ -88,7 +95,6 @@ function classifySheet(snapshot) {
     return ['passkey-password-ready', 'Passkey 弹窗已出现归属系统 Helper 的唯一密码框，等待本人输入'];
   }
   if (list(sheet.secureFields).length > 0) return ['unknown', 'Sheet 里的密码框未启用'];
-  if (sheet.choiceControls > 0) return ['unknown', 'Sheet 含多凭据选择控件'];
   if (!mentionsOnlyNpmjs(list(sheet.texts))) return ['unknown', 'Sheet 文本没有精确指向独立域名 npmjs.com'];
   const buttons = list(sheet.buttons).filter(title => CONTINUE.includes(title?.trim()));
   if (buttons.length !== 1) return ['unknown', `Sheet 内「继续/Continue」按钮有 ${buttons.length} 个，需要恰好 1 个`];
