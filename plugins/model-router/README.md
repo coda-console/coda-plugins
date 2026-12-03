@@ -35,6 +35,11 @@
 - 操作 `models`（safe，读权限组）：输入 `{ leafId }`，在被调用的节点上用本机的叶子表找到该叶子（找不到回 `not_found`），以占位凭据 GET 它的模型列表，只回 `{ ids }`：去重、排序、至多 2000 个型号名（超过 200 个字符的丢掉，填不进成员型号）。路径同转发规则：OpenAI 两种是 `叶子地址/models`，Anthropic 是 `叶子地址/v1/models`（叶子地址已以 `/v1` 结尾则不重复；`has_more` / `last_id` 翻页，至多 3 页）；超时 10 秒、响应体至多 4 MiB、不跟随重定向。叶子没有回答、非 2xx、响应不是 JSON 或没有 `data` 列表回 `upstream_failed`，消息里只有状态码或原因，不含上游的头与正文。管理页不能直接发 HTTP，拉型号靠它。
 - 登记给 Coda 的 `revision` 随该接口下可见组名与各组已公布的窗口上限联动，细节见下文「`/models` 的口径」；成员、tier、冷却的变化本身不触发。
 
+## 原生保存能力
+
+`save-policy`（`.coda/capabilities/save-policy.bpmn`）让 Agent 经 `workflow_run` 保存策略，不用操作管理页：`inputs.groups` 是完整逻辑模型组的 JSON 对象文本（会替换当前 `groups`，不是增量补丁），`inputs.base` 可选，是加载策略时的 `version` JSON 文本（`null` 表示还没有策略，留空不检查冲突）。
+流程步骤以本插件身份调用本机 `model-router/policy@1` 的 `node.save`，返回保存后的 `version`；`base` 的冲突检查与直接调 `save` 相同。同一次运行用运行 ID 作幂等键，重试不会重复保存。
+
 ## 同型号映射（`model-router/models@1`）
 
 与 `magpie/models@1` 同形，让 Token 消耗榜等把走本机模型路由的请求归并成一行：协议的 spec 是 `{ version: 1 }`，模块启动后在本机发布一条记录（key `local`），一个只读的安全查询 `names`（权限组 `read`，输入 `{}`），返回
