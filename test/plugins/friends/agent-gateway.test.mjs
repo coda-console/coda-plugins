@@ -219,14 +219,15 @@ test('the manifest implements the agent gateway and may open friend streams; its
   assert.deepEqual(await targetsOf(b), []);
 });
 
-test('granted, the granted machines\' catalogs list the target with a stable id, the friend\'s name and machine, and the spec as given; an ungranted friend sees nothing; revoked, it goes and the revision changes', async t => {
+test('granted, the granted machines\' catalogs list the target with a stable id, the friend\'s name and the Agent\'s name, and the spec as given; an ungranted friend sees nothing; revoked, it goes and the revision changes', async t => {
   const { h, b, c, d } = await setup(t);
   const before = (await b.record()).status.catalogRevision;
   const { grant } = await h.self['agents.grant']({ machine: B, agent: CLAUDE });
   const { grant: theirs } = await h.self['agents.grant']({ machine: C, agent: CLAUDE });
   await until(async () => (await targetsOf(b)).length === 1 && (await targetsOf(c)).length === 1, '目录到了 B、C');
   const [target] = await targetsOf(b);
-  assert.deepEqual(target, { id: targetId(H, grant), location: `好友 · ${titleOf(ZYV)} · studio`, spec: claudeSpec() });
+  // 展示只有好友昵称与 Agent 名：好友表里的 node（node:nh）与 peerNode（studio）不进 location。
+  assert.deepEqual(target, { id: targetId(H, grant), location: `好友 · ${titleOf(ZYV)} · Claude`, spec: claudeSpec() });
   assert.match(target.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.equal((await targetsOf(c))[0].id, targetId(H, theirs));
   assert.notEqual(targetId(H, theirs), target.id);
@@ -297,6 +298,8 @@ test('through the gateway each of the four streams goes over the friend stream t
   await h.self['agents.grant']({ machine: C, agent: CLAUDE });
   await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
   const [{ id: target }] = await targetsOf(b);
+  // 路由按目标号（只由持有机钥匙与授权号算出），不看 location：开流用的就是这个号。
+  assert.equal(target, targetId(H, grant));
   const out = await b.open('acp-out', { target, participant: PARTICIPANT, connection: CONNECTION });
   assert.deepEqual([out.status, out.headers.get('content-type')], [200, 'application/x-ndjson']);
   // B 拨的是 H 的通道与范围、H 的桥记录，查询串没有 target、填的是这份授权的 grant。

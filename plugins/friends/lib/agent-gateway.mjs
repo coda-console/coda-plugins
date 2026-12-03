@@ -5,7 +5,8 @@
 //   的 sha256 前 32 位，目录变了才换，不含目录正文。
 // - 目录：读 Accord 里的 friends/rpc-agents，只取验得过的（受众恰是本机机器钥匙、正文的 grantee 是本机、holder 是签它的作者，见 rpc-format verify），
 //   且持有方是此刻已互认、没冲突的好友机器（拉黑的不再有机器钥匙）。每条的每个 agents[] 项一个目标：`id` 由「持有机钥匙 + 授权号」派生的小写 UUID，
-//   `location` 是「好友 · 昵称 · 机器」（昵称同好友页的公钥展示名，机器名同好友详情里那条连接的名字），`spec` 照目录原样。至多 500 个，超出的截掉、写日志。
+//   `location` 是「好友 · 昵称 · Agent 名」（昵称同好友页的公钥展示名，Agent 名取 spec 的 title、没有则 agent，同出借端的行），只用于展示：
+//   不带网络节点 ID（好友表的 node、peerNode 不进目录），目标号、路由与借用调用都不依赖它。`spec` 照目录原样。至多 500 个，超出的截掉、写日志。
 //   每个目标先按 Coda 校验 catalog 结果的同一个 schema（协议包 coda/agent-gateway@1 的 catalog result）单独校验，不合规的跳过、写日志（哪位好友、哪份授权、错在哪），
 //   免得一位好友发来的一项让整个目录被 Coda 拒掉。
 //   没有 Accord 记录（not_found）才算没有目录；别的读取出错，这一轮作罢：保留上一份目录与去向，不换 revision，写日志，下一轮再算。
@@ -69,9 +70,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       for (const record of records.filter(one => one?.local !== true).sort((a, b) => (a.author < b.author ? -1 : a.author > b.author ? 1 : 0))) {
         const friend = friends.find(one => one.machine === record.author), checked = friend ? verifyAgents(record, { self: me, peer: record.author }) : null;
         if (!checked?.ok) continue;
-        const name = titles.get(nick(friend)), location = `好友 · ${name} · ${friend.peerNode ?? friend.node}`;
+        const name = titles.get(nick(friend));
         for (const { grant, spec } of checked.body.agents) {
-          const id = targetId(record.author, grant), target = { id, location, spec }, problem = targetProblem(target);
+          const id = targetId(record.author, grant), target = { id, location: `好友 · ${name} · ${spec?.title || spec?.agent}`, spec }, problem = targetProblem(target);
           if (problem) { log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式，没有列出：${problem}`); continue; }
           if (routes.has(id)) continue;
           routes.set(id, { grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope });
