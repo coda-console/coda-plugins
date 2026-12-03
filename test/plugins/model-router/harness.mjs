@@ -58,8 +58,9 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
     plugin: { id: 'model-router', state, protocols: manifest.contributes.protocols },
     records: [...(machine ? [{ kind: 'coda/machine@1', id: machine, owner: TEST_OWNER, plugin: 'coda', spec: { name: 'Mac A' } }] : []), ...records],
   });
-  const services = fakeModelServices(leaves), watchers = new Set(), counts = { puts: 0 }, fail = { put: false };
+  const services = fakeModelServices(leaves), watchers = new Set(), counts = { puts: 0 }, fail = { put: false }, views = new Map();
   const coda = { ...host.coda };
+  coda.views = { register(id, provider) { views.set(id, provider); return { dispose() { views.delete(id); } }; } };
   const put = host.coda.put;
   coda.put = async (ref, ...args) => { if (ref.kind === 'model-router/policy@1') { counts.puts++; if (fail.put) throw new Error('put 被拒绝'); } return put(ref, ...args); };
   coda.watch = async (kind, fn, filter) => {
@@ -74,7 +75,7 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
   };
   const own = async () => (await host.coda.list('model-router/policy@1', { scope: 'local' }))[0] ?? null;
   const call = (operation, input) => host.call({ kind: 'model-router/policy@1', id: 'self' }, operation, input);
-  return { host, coda, services, emit, own, call, counts, fail, watchers };
+  return { host, coda, services, emit, own, call, counts, fail, watchers, views };
 }
 
 export const settle = () => new Promise(resolve => setImmediate(resolve));

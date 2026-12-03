@@ -25,6 +25,7 @@ async function start(t, { state = mkdtempSync(join(tmpdir(), 'model-router-')), 
 test('启动：向 Coda 登记三个本机逻辑模型服务，地址按各自的基址', async t => {
   const h = await start(t);
   assert.deepEqual(h.services.state.handles.map(({ id, api }) => [id, api]), [['openai', 'openai-completions'], ['responses', 'openai-responses'], ['anthropic', 'anthropic-messages']]);
+  assert.deepEqual([...h.views.keys()], ['manage']);
   const [openai, responses, anthropic] = h.services.state.handles.map(({ url }) => new URL(url));
   assert.equal(openai.hostname, '127.0.0.1');
   assert.equal(openai.pathname, '/openai/v1');
