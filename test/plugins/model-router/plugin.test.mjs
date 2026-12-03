@@ -34,6 +34,7 @@ test('启动：向 Coda 登记三个本机逻辑模型服务，地址按各自�
   assert.equal(openai.port, responses.port);
   assert.deepEqual((await h.own()).spec, { version: null, groups: {} });   // 还没有策略：发布空策略记录，让管理页找得到这台节点
   assert.equal((await h.own()).status.version, null);
+  assert.deepEqual(await h.host.self('policy-record'), { id: (await h.own()).id });
 });
 
 test('旧宿主没有 modelServices：给出清楚的错误', async t => {

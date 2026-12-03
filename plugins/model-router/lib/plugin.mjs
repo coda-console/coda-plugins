@@ -35,6 +35,11 @@ export class ModelRouter {
         coda.handle(POLICY, 'models', input => this.models(input)),
         coda.handle(POLICY, 'save', input => this.sync.save(input)),
         coda.handle(MODELS, 'names', () => this.names()),
+        coda.self.handle('policy-record', async () => {
+          await this.sync.writing;
+          const [record] = await coda.list(POLICY, { scope: 'local' });
+          return { id: record?.id ?? null };
+        }),
       );
       await this.sync.start();
       const port = await this.server.listen();
