@@ -23,11 +23,12 @@ const key = c => `ed25519:${c.repeat(64)}`;
 const MK = key('c'), F1 = key('1'), F2 = key('2'), F3 = key('3'), F1M = key('4'), F2M = key('5'), F3M = key('6'), STRANGER = key('9');
 const FRIENDS = [{ node: 'n1', author: F1, bound: true, machine: F1M, certified: true }, { node: 'n2', author: F2, bound: true, machine: F2M, certified: false },
   { node: 'n3', author: F3, bound: false, machine: F3M, certified: true }];
-const CLAUDE = 'agent-claude', CODEX = 'agent-codex';
+const CLAUDE = 'agent-claude', CODEX = 'agent-codex', AGY = 'agent-antigravity';
 const PARTICIPANT = '11111111-1111-4111-8111-111111111111', CONNECTION = '22222222-2222-4222-8222-222222222222', TURN = '33333333-3333-4333-8333-333333333333';
 const FORGED = '44444444-4444-4444-8444-444444444444';
 const claudeSpec = (more = {}) => ({ agent: 'claude-sdk', title: 'Claude', plugin: 'claude', defaultModel: 'opus', models: [{ id: 'opus', name: 'Opus', efforts: [], options: [] }], modes: [{ id: 'default' }], tiers: null, ...more });
-const agentRecord = (id, spec) => ({ kind: AGENT, id, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec, status: {}, version: '1' });
+const antigravitySpec = (more = {}) => ({ agent: 'antigravity', title: 'Antigravity', plugin: 'antigravity', defaultModel: 'gemini', models: [{ id: 'gemini', name: 'Gemini', efforts: [], options: [] }], modes: [{ id: 'default' }, { id: 'auto' }], tiers: null, ...more });
+const agentRecord = (id, spec) =>({ kind: AGENT, id, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec, status: {}, version: '1' });
 const fail = (code, message, effects = 'none') => Object.assign(new Error(message), { code, effects });
 const until = async (check, what = '条件') => {
   for (let i = 0; i < 400; i++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
@@ -96,12 +97,13 @@ function lendingFake(store) {
 }
 
 // `streamError` 给了，登记那条桥流时以它失败（桥没就绪）；`watchErrors` 是前几次订阅 Agent 记录各以什么失败。定时兜底由测试经 `tick` 推。
-async function setup(t, { dir, streamError, watchErrors = [] } = {}) {
+// `platform` 是出借端的系统（默认 darwin，同 macOS 上的原行为；Linux 的用例传 linux）。
+async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin' } = {}) {
   if (!dir) {
     dir = await mkdtemp(join(tmpdir(), 'friends-lending-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
   }
-  const accord = accordFake(), agents = new Map([[CLAUDE, agentRecord(CLAUDE, claudeSpec())], [CODEX, agentRecord(CODEX, { ...claudeSpec(), agent: 'codex', title: 'Codex', plugin: 'codex' })]]);
+  const accord = accordFake(), agents = new Map([[CLAUDE, agentRecord(CLAUDE, claudeSpec())], [AGY, agentRecord(AGY, antigravitySpec())], [CODEX,agentRecord(CODEX, { ...claudeSpec(), agent: 'codex', title: 'Codex', plugin: 'codex' })]]);
   const store = createRpcStore(dir), lend = lendingFake(store), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
   const watchers = new Set(), ticks = [];
   const coda = { ...host.coda,
@@ -126,7 +128,7 @@ async function setup(t, { dir, streamError, watchErrors = [] } = {}) {
   const gw = createGateway(coda, dir), errors = [];
   await gw.start();
   const timers = { setInterval: fn => (ticks.push(fn), ticks.length), clearInterval: () => {} };
-  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: e => errors.push(e), timers });
+  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: e => errors.push(e), timers, platform });
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   let startError = null;
   await lending.start().catch(e => { if (!streamError) throw e; startError = e; });
@@ -136,9 +138,9 @@ async function setup(t, { dir, streamError, watchErrors = [] } = {}) {
     new Request(`http://stream?${new URLSearchParams(params)}`, { method: body === undefined ? 'GET' : 'POST', signal,
       headers: { ...(body === undefined ? {} : { 'content-type': 'application/x-ndjson' }), ...headers }, ...(body === undefined ? {} : { body, duplex: 'half' }) }),
     { caller: caller ?? { friend: { author: null, machine, bindingAuthor: machine, channel: 'node:n', scope: 'coda-tailnet/x' } } });
-  // Agent 记录变了：换掉、告诉监听；`plugin` 是条目的提供方。
-  const changeAgent = (id, spec, plugin = 'coda') => {
-    if (spec) agents.set(id, { ...agentRecord(id, spec), plugin }); else agents.delete(id);
+  // Agent 记录变了：换掉、告诉监听；`plugin` 是条目的提供方，`local` 为 false 是远端的记录。
+  const changeAgent = (id, spec, plugin = 'coda', local = true) => {
+    if (spec) agents.set(id, { ...agentRecord(id, spec), plugin, local }); else agents.delete(id);
     for (const listener of watchers) listener({ type: spec ? 'MODIFIED' : 'DELETED', id, entry: spec ? agents.get(id) : null });
   };
   return { dir, accord, store, lend, host, lending, bridge, open, errors, changeAgent, startError, tick: () => ticks.at(-1)(), self: lending.self };
@@ -168,7 +170,7 @@ test('the bridge protocol is valid, open to friends on exactly its six streams a
   assert.equal(manifest.engines.coda, 45);
 });
 
-test('only Claude on this machine is granted, only to a machine of a friend bound now; nothing is written for a refusal, and the same grant again is the same row', async t => {
+test('only Claude and Antigravity on this machine are granted (Codex is not), only to a machine of a friend bound now; nothing is written for a refusal, and the same grant again is the same row', async t => {
   const h = await setup(t);
   const refused = async (input, code) => assert.rejects(h.self['agents.grant'](input), error => error.code === code && error.effects === 'none', JSON.stringify(input));
   await refused({ machine: F1M, agent: CODEX }, 'invalid_input');
@@ -510,11 +512,11 @@ test('an agent watch that failed is logged and retried by the timer; once it is 
   await until(() => model() === 'haiku', '订阅上之后目录跟上');
 });
 
-test('only Claude that Coda itself provides is lendable: a record from a plugin calling itself claude-sdk is not listed, not granted, not in a catalog and not opened by the bridge', async t => {
+test('only Claude and Antigravity that Coda itself provides are lendable: a record from a plugin calling itself claude-sdk is not listed, not granted, not in a catalog and not opened by the bridge', async t => {
   const h = await setup(t);
   const FAKE = 'agent-fake';
   h.changeAgent(FAKE, claudeSpec({ title: '冒名的 Claude' }), 'other');
-  assert.deepEqual(await h.self['agents.targets'](), [{ id: CLAUDE, title: 'Claude' }]);
+  assert.deepEqual(await h.self['agents.targets'](), [{ id: CLAUDE, title: 'Claude' }, { id: AGY, title: 'Antigravity' }]);
   await assert.rejects(h.self['agents.grant']({ machine: F1M, agent: FAKE }), error => error.code === 'invalid_input' && error.effects === 'none');
   assert.deepEqual(await h.store.listAgentGrants(), []);
   // 表里已有一份指向它的授权（如它之前是 Coda 的）：目录里没有它，桥拒绝。
@@ -523,4 +525,83 @@ test('only Claude that Coda itself provides is lendable: a record from a plugin 
   assert.deepEqual(catalogs(h.accord)[0].body.agents.map(one => one.grant), [grant]);
   await assert.rejects(h.open('acp-out', { grant: fake.id, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' });
   assert.deepEqual(h.lend.opened, []);
+});
+
+test('Antigravity is lent like Claude: listed, granted to a bound friend\'s machine, its catalog carries its spec as given (models and modes kept), and the bridge opens its agent record with the grant', async t => {
+  const h = await setup(t);
+  assert.deepEqual(await h.self['agents.targets'](), [{ id: CLAUDE, title: 'Claude' }, { id: AGY, title: 'Antigravity' }]);
+  const granted = await h.self['agents.grant']({ machine: F1M, agent: AGY });
+  assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, agent: AGY, createdAt: 0, status: 'available' });
+  assert.deepEqual(catalogs(h.accord), [{ author: MK, kind: KIND_AGENTS, id: agentsId(F1M), version: 1, local: true, audience: [F1M],
+    body: { v: 1, holder: MK, grantee: F1M, bridge: h.bridge.id, agents: [{ grant: granted.grant, spec: antigravitySpec() }] } }]);
+  const out = await h.open('acp-out', { grant: granted.grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M });
+  assert.deepEqual([out.status, out.headers.get('content-type')], [200, 'application/x-ndjson']);
+  const upstream = h.lend.opened.at(-1);
+  assert.deepEqual([upstream.ref, upstream.name, upstream.params], [{ kind: AGENT, id: AGY }, 'acp-out', { participant: PARTICIPANT, connection: CONNECTION, grant: granted.grant }]);
+  await out.body.cancel();
+  await until(() => h.lending.streams() === 0, '流都放手');
+});
+
+test('the lendable pair is exact: a record of another plugin, a plugin and agent that do not pair, or a remote record is not listed, not granted, not in a catalog and not opened by the bridge', async t => {
+  const h = await setup(t);
+  const bad = [
+    ['agent-forged', antigravitySpec(), 'other', true, 'invalid_input'],
+    ['agent-swap-claude', { ...claudeSpec(), agent: 'antigravity' }, 'coda', true, 'invalid_input'],
+    ['agent-swap-agy', { ...antigravitySpec(), agent: 'claude-sdk' }, 'coda', true, 'invalid_input'],
+    ['agent-other-plugin', { ...antigravitySpec(), plugin: 'codex' }, 'coda', true, 'invalid_input'],
+    ['agent-remote', antigravitySpec(), 'coda', false, 'not_found'],
+  ];
+  for (const [id, spec, plugin, local] of bad) h.changeAgent(id, spec, plugin, local);
+  assert.deepEqual(await h.self['agents.targets'](), [{ id: CLAUDE, title: 'Claude' }, { id: AGY, title: 'Antigravity' }]);
+  const forged = [];
+  for (const [id, , , , code] of bad) {
+    await assert.rejects(h.self['agents.grant']({ machine: F1M, agent: id }), error => error.code === code && error.effects === 'none', id);
+    // 表里已有一份指向它的授权（如它之前是 Coda 的）：直接写进表，不经 grant，所以此刻不触发目录同步。
+    forged.push((await h.store.addAgentGrant({ holder: { machine: MK }, grantee: F1M, agent: id, createdAt: 1 })).entry.id);
+  }
+  // 再正常授出一条合法的 Antigravity 给同一台：这次目录真的重算，签出的目录只能有这一条，无效的几份都被滤掉。
+  const { grant: legal } = await h.self['agents.grant']({ machine: F1M, agent: AGY });
+  assert.deepEqual(catalogs(h.accord).map(r => [r.audience, r.body.agents]), [[[F1M], [{ grant: legal, spec: antigravitySpec() }]]]);
+  for (const grant of forged) await assert.rejects(h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' }, grant);
+  assert.deepEqual(h.lend.opened, []);
+});
+
+test('revoking one of a friend machine\'s lent agents: its streams are aborted and forget goes to that agent record with that grant only; the other agent\'s grant and catalog row stay', async t => {
+  const h = await setup(t);
+  const { grant: claude } = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  const { grant: agy } = await h.self['agents.grant']({ machine: F1M, agent: AGY });
+  assert.deepEqual(catalogs(h.accord)[0].body.agents.map(one => one.grant).sort(), [claude, agy].sort());
+  const reader = (await h.open('acp-out', { grant: agy, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M })).body.getReader();
+  const live = h.lend.opened.at(-1);
+  await h.self['agents.revoke']({ grant: agy });
+  assert.equal(live.aborted, true, 'the Antigravity stream is aborted');
+  await assert.rejects(reader.read());
+  assert.deepEqual(h.lend.forgets, [{ ref: { kind: AGENT, id: AGY }, input: { grant: agy }, revokedFirst: true }]);
+  assert.deepEqual(catalogs(h.accord)[0].body.agents.map(one => one.grant), [claude]);
+  await assert.rejects(h.open('acp-out', { grant: agy, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' });
+  assert.equal((await h.open('acp-out', { grant: claude, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M })).status, 200);
+  assert.equal(h.lend.opened.at(-1).ref.id, CLAUDE);
+  assert.deepEqual(h.errors, []);
+});
+
+test('on a lending end that is not macOS, Antigravity is not lendable: not listed, not granted, not in the catalog, and the bridge refuses a grant made on a Mac before; Claude is unchanged', async t => {
+  const h = await setup(t, { platform: 'linux' });
+  // 只剩 Antigravity 的记录：Linux 上一条也列不出来。
+  h.changeAgent(CLAUDE, null);
+  assert.deepEqual(await h.self['agents.targets'](), []);
+  await assert.rejects(h.self['agents.grant']({ machine: F1M, agent: AGY }),
+    error => error.code === 'invalid_input' && error.effects === 'none' && /只能在 macOS 的出借端借出，本机是 linux/.test(error.message));
+  assert.deepEqual(await h.store.listAgentGrants(), []);
+  assert.deepEqual(h.accord.calls, []);
+  // 别处（macOS 上）授出过的一份：表里有，目录不包含它，桥拒绝它。
+  const { entry: older } = await h.store.addAgentGrant({ holder: { machine: MK }, grantee: F1M, agent: AGY, createdAt: 1 });
+  h.changeAgent(CLAUDE, claudeSpec());
+  assert.deepEqual(await h.self['agents.targets'](), [{ id: CLAUDE, title: 'Claude' }]);
+  const { grant: claude } = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  assert.deepEqual(catalogs(h.accord).map(r => r.body.agents.map(one => one.grant)), [[claude]]);
+  await assert.rejects(h.open('acp-out', { grant: older.id, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' });
+  assert.equal((await h.open('acp-out', { grant: claude, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M })).status, 200);
+  assert.equal(h.lend.opened.at(-1).ref.id, CLAUDE);
+  assert.deepEqual(h.lend.opened.map(call => call.ref.id), [CLAUDE]);
+  assert.deepEqual(h.errors, []);
 });

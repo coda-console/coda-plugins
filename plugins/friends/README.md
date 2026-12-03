@@ -190,12 +190,14 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 ## 把本机的 Agent 借给好友
 
 coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。要 Coda API Level 45（`coda/agent@1` 的 `lend` 权限组与核心协议 `coda/agent-gateway@1`，含 6.42.0 起的 `attachment-in`、`file-out`）。
+**借出 Antigravity 另需宿主包含 coda 主仓提交 `5fe146875374e827c40bb38e1082669b15438cba`（或之后的版本）**：它带来 macOS 沙箱、机主当前账号的授权登录态、模型目录、new/load/resume、项目同步与 forget。只满足 API Level 45 / 6.42.0 不足以使用 Antigravity 出借。借出 Claude 不受此限。
 
-- **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（首发只列 Claude，`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。
+- **可借的 Agent 与要求**：现在可借 Coda 自己提供的 Claude 与 Antigravity（[Antigravity 插件](../antigravity/README.md#借给好友)）。出借端须是 macOS（Antigravity 的沙箱只在 macOS 上运行）：在 Linux 等出借端，Antigravity 不列出、不能授出、不进定向目录，已有的授权也不开桥（Claude 不受影响）。借出的 Antigravity 用机主当前账号与额度，好友驱动的 Agent 能读取它自己的出借登录态（机主当前账号的授权，私有文件），所以只借给信任的好友。借用端不需要安装该 Agent，也不需要它的登录。
+- **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（现在只列 Claude 与 Antigravity，`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。
   每行的状态都取自 `agents.list`，不另存：「使用中」（这份授权在好友桥上此刻有开着的 `acp-out`，行下写「使用中 · Agent · 好友机器」）、「目录待同步」（`catalog_pending`，写原因）、「清理没完成」（撤了而 `forget` 没做成，写原因；重放做成了就不再列）、「可用」。详情开着时每 5 秒重读一次。
 
 - **授权**：`coda self agents.grant '{"machine":"ed25519:…","agent":"<本机 coda/agent@1 记录 ID>"}'` 把本机一条 Agent 记录借给一台已互认的好友机器（受授的是好友那台的机器钥匙，好友表每项的 `machine`；不是好友的作者）。
-  首发只借 Coda 自己提供的 Claude（条目的 `plugin` 是 `coda`、记录的 `spec.agent` 是 `claude-sdk`；别的插件也能实现 `coda/agent@1`，`spec` 是它自报的，不算），别的 Agent、别台的记录、没互认的机器都拒绝；列出、目录、好友桥按同一条判断。同一台机器、同一条记录已有没撤的授权就原样给回那一份。
+  只借 Coda 自己提供的 Claude 与 Antigravity（条目的 `plugin` 是 `coda`，记录 `spec` 里的 `plugin` 与 `agent` 成对是 `claude`/`claude-sdk` 或 `antigravity`/`antigravity`；别的插件也能实现 `coda/agent@1`，`spec` 是它自报的，不算），别的 Agent、别台的记录、没互认的机器都拒绝；列出、目录、好友桥按同一条判断。同一台机器、同一条记录已有没撤的授权就原样给回那一份。
   好友桥没就绪（桥记录没建好或六条流没登记全）时一律 `service_unavailable`，原因里写启动失败的错误，不落盘、不发目录；`agents.list`、`agents.revoke` 照常可用。
   返回的 `status` 是 `available`；受授机器的定向目录还没跟上时是 `catalog_pending`，`catalogError` 写明原因（正文超过网关或 Accord 上限、重试也发不出去的会写明），授权照样已落盘，目录照常补发。
   授权存在 `rpc/grants.json` 里，是 Agent 类的一行（`type: "agent"`）：除了授权号、授予时本机的机器钥匙、授予与撤销时刻，只有受授机器钥匙（`grantee`）与 Agent 记录 ID（`agent`）。`coda self agents.list` 列出全部（撤了的也在），每行的 `status`、`catalogError`、`inUse`、`cleanup`、`cleanupError` 同上面界面的几种状态。

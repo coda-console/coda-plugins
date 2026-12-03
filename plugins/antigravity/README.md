@@ -81,6 +81,17 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 | 模型列表何时重读 | `~/.gemini/antigravity-cli/settings.json` 变了时 |
 | 资源页 | 登录后显示一条「Antigravity」，读数是各模型组的每周、每 5 小时剩余比例与重置时间（如「Gemini 每周」「Claude and GPT 5 小时」，组与周期按报告动态给出），最后是 CLI 版本。额度来自官方的只读报告 `agy -p /usage --output-format json`（CLI 1.1.11 起支持，插件要求 1.5.20 及以上）：由 CLI 自己回答，不开会话、不花额度、不留对话，插件不读 token；这一次运行只设 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，在系统临时目录里跑。整次读取给自己 25 秒（宿主只给 30 秒）：版本和额度都只用剩下的时间并留 1 秒输出，剩下不到 3 秒就不再查额度，命令失败，原因是「暂时无法获取额度：读取超时」。读数最多 8 条：额度最多 7 条，CLI 版本始终在最后。读不到额度（退出非 0、超时、报告不是成功、没有可显示的桶）时命令以非零退出，标准错误的最后一行是「暂时无法获取额度：原因」（原因是 CLI stderr 的首行，没有才写退出码），Coda 保留上一份记录，资源页显示「更新失败：原因」；缺比例、不在 0–1 内或标了 `disabled` 的桶不显示。登录状态只查钥匙串条目在不在（macOS 用 `security find-generic-password -s gemini -a antigravity`，只查条目，不读内容），也不读邮箱；钥匙串问不出来时命令同样以非零退出并写明原因，不当作登出（Linux 的细节见下）。记录命令是 `scripts/resource.mjs`，不定时（没有 `every`），资源页打开、点「刷新」和每个操作之后运行；登录了却找不到 CLI（Coda 没有交来）时，记录照写：一行说明，登录与安装入口照常在；CLI 读不出版本则命令以非零退出。登录是操作 `sign-in`（`scripts/sign-in.mjs`）：运行 `agy acp --login`，把它打印的授权链接用 `coda progress` 报给 Coda（只认完整的行，两路输出各自成行；报完才算登录结束，报失败登录就失败；20 秒内没有链接就失败，原因是那时 CLI 说的最后一行），再用 `coda ask` 要授权码、写进 CLI 的标准输入；CLI 已退出就不再问，码交出后 CLI 说的话不传出 |
 
+## 借给好友
+
+Antigravity 可以借给已互认的好友，与 Claude 走同一套出借（好友插件的[把本机的 Agent 借给好友](../friends/README.md#把本机的-agent-借给好友)）。要点：
+
+- **出借端须是 macOS**：Antigravity 在 macOS 沙箱里运行；Linux 等出借端不列出、不授出它。
+- **宿主版本**：借出 Antigravity 需要包含 coda 主仓提交 `5fe146875374e827c40bb38e1082669b15438cba`（或之后的版本）的宿主；只满足 API Level 45 / 6.42.0 不够。
+- **用机主当前账号与额度**：借出的会话用的是出借这台机器上机主当前登录的 Antigravity 账号，消耗的也是它的额度，不是借方的。
+- **登录态对好友驱动的 Agent 可见**：好友驱动的 Agent 能读取它自己的出借登录态（机主当前账号的授权，存在私有文件里），所以只借给信任的好友。
+- **借方不需要安装**：借用端不用装 Antigravity，也不用它的登录；借来的 Agent 出现在借用端 Coda 的 Agent 选择器里。
+- 授出、撤销在好友详情「借给 TA 的 Agent」里操作，或用 `coda self agents.grant` / `agents.revoke`；撤销后出借端会清掉这份授权的借出状态。
+
 ## 已知限制
 
 | 功能 | 情况 |

@@ -28,11 +28,12 @@ const ACCORD = 'coda/accord@1';
 const key = c => `ed25519:${c.repeat(64)}`;
 // 各台的机器钥匙；H 绑了个人身份 ZYV（好友表里它的作者），另几台没绑，作者就是机器钥匙。
 const H = key('a'), B = key('b'), C = key('c'), D = key('d'), STRANGER = key('9');
-const CLAUDE = 'agent-claude';
+const CLAUDE = 'agent-claude', AGY = 'agent-antigravity';
 const PARTICIPANT = '11111111-1111-4111-8111-111111111111', CONNECTION = '22222222-2222-4222-8222-222222222222', TURN = '33333333-3333-4333-8333-333333333333';
 const NOWHERE = '55555555-5555-4555-8555-555555555555';
 const SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
 const claudeSpec = () => ({ agent: 'claude-sdk', title: 'Claude', plugin: 'claude', defaultModel: 'opus', models: [{ id: 'opus', name: 'Opus', efforts: [], options: [] }], modes: [{ id: 'default' }], tiers: null });
+const antigravitySpec = () => ({ agent: 'antigravity', title: 'Antigravity', plugin: 'antigravity', defaultModel: 'gemini', models: [{ id: 'gemini', name: 'Gemini', efforts: [], options: [] }], modes: [{ id: 'default' }, { id: 'auto' }], tiers: null });
 const fail = (code, message, effects = 'none') => Object.assign(new Error(message), { code, effects });
 const until = async (check, what = '条件') => {
   for (let i = 0; i < 400; i++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
@@ -125,7 +126,8 @@ async function holder(t, net) {
   const accord = accordOf(net, H, [friendOf(B, { node: 'node:nb' }), friendOf(C, { node: 'node:nc' }), friendOf(D, { node: 'node:nd' })]);
   const lend = { opened: [], refuse: null, forgetError: null };
   const host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
-  const agents = new Map([[CLAUDE, { kind: AGENT, id: CLAUDE, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: claudeSpec(), status: {}, version: '1' }]]);
+  const agents = new Map([[CLAUDE, { kind: AGENT, id: CLAUDE, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: claudeSpec(), status: {}, version: '1' }],
+    [AGY, { kind: AGENT, id: AGY, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: antigravitySpec(), status: {}, version: '1' }]]);
   const coda = { ...host.coda,
     get: async ref => {
       if (ref.kind === ACCORD) return accord.get();
@@ -157,7 +159,7 @@ async function holder(t, net) {
     } };
   const gw = createGateway(coda, dir);
   await gw.start();
-  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {} });
+  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   await lending.start();
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
@@ -540,7 +542,7 @@ test('the lending rows say in use while a connection is open on the bridge for t
   await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
   const row = async () => (await h.self['agents.list']()).grants.find(one => one.grant === grant);
   assert.equal((await row()).inUse, undefined);
-  assert.deepEqual(await h.self['agents.targets'](), [{ id: CLAUDE, title: 'Claude' }]);
+  assert.deepEqual(await h.self['agents.targets'](), [{ id: CLAUDE, title: 'Claude' }, { id: AGY, title: 'Antigravity' }]);
   const [{ id: target }] = await targetsOf(b);
   const reader = (await b.open('acp-out', { target, participant: PARTICIPANT, connection: CONNECTION })).body.getReader();
   assert.deepEqual([(await row()).status, (await row()).inUse], ['available', true]);
@@ -682,4 +684,18 @@ test('a spec with no string name at all is refused by the schema, said in the lo
   await b.gateway.refresh();
   assert.deepEqual((await targetsOf(b)).map(one => one.id), [targetId(H, GOOD)]);
   for (const grant of [NAMELESS, OBJECTS]) assert.ok(b.logs.some(line => line.includes('不合目录的格式') && line.includes(grant)), grant);
+});
+
+test('Antigravity is lent through the gateway like Claude: the granted machine lists it with the Antigravity name and its spec as given, and acp-out reaches its agent record', async t => {
+  const { h, b } = await setup(t);
+  const { grant } = await h.self['agents.grant']({ machine: B, agent: AGY });
+  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
+  const [target] = await targetsOf(b);
+  assert.deepEqual(target, { id: targetId(H, grant), location: `好友 · ${titleOf(ZYV)} · Antigravity`, spec: antigravitySpec() });
+  const out = await b.open('acp-out', { target: target.id, participant: PARTICIPANT, connection: CONNECTION });
+  assert.deepEqual([out.status, out.headers.get('content-type')], [200, 'application/x-ndjson']);
+  const upstream = h.lend.opened.at(-1);
+  assert.deepEqual([upstream.ref, upstream.name, upstream.params], [{ kind: AGENT, id: AGY }, 'acp-out', { participant: PARTICIPANT, connection: CONNECTION, grant }]);
+  await out.body.cancel();
+  await until(() => h.lending.streams() === 0, '流都放手');
 });
