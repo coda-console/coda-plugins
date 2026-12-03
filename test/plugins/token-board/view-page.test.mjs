@@ -278,7 +278,9 @@ test('Claude 官方直连：served-only 与请求行（含恢复首轮的少量 
   const rows = [row({ asked: null, served: 'claude-opus-5-5', agent: 'claude', input: 900, cacheRead: 100 }), row({ asked: 'claude-opus-5-5', agent: 'claude', turns: 149, reportedTurns: 149 }), row({ asked: 'claude-opus-5-5', agent: 'claude', input: 3, turns: 1, reportedTurns: 1 })];
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows })]);
   assert.equal(heads(page).length, 1);
+  assert.equal(heads(page)[0].children[0].children[0].textContent, 'Opus 5.5', '型号行写短名');
   heads(page)[0].fire('click');
+  assert.deepEqual(texts(page, 'mid secondary selectable'), ['claude-opus-5-5'], '展开后写完整型号名');
   assert.deepEqual(facts(page), ['≈ $1.00 · 150 回合 · 占 100.0% · 缓存命中 10.0%']);
   assert.deepEqual(Object.keys(sections(page)), ['Agent']);
 });

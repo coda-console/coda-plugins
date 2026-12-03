@@ -7,6 +7,7 @@ import { summarize } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
 import { cleanText, rangeWindow } from '../lib/usage.mjs';
 import { accordName, loadAccordName } from './accord-name.mjs';
+import { shortModel } from './model-name.mjs';
 
 const coda = window.coda;
 const root = document.getElementById('root');
@@ -166,7 +167,7 @@ function trendCard({ starts }, lines) {
 // 查不到价的型号没算进金额：写出 Token 数和最多两个型号名。
 function unpriced(total) {
   if (!total.unpricedTokens) return null;
-  const names = total.models.filter(m => m.unpricedTokens > 0).map(m => shown(m.model));
+  const names = total.models.filter(m => m.unpricedTokens > 0).map(m => shown(shortModel(m.model)));
   return h('div', { class: 'unpriced' }, `另有 ${tokens(total.unpricedTokens)} 的型号查不到公开价格，没算进金额（${names.slice(0, 2).join('、')}${names.length > 2 ? '…' : ''}）`);
 }
 
@@ -177,6 +178,7 @@ function stack(c) {
 
 const legend = c => h('div', { class: 'legend' }, PARTS.map(([key, label]) => h('div', {}, h('span', {}, h('i', { class: `c-${key}` }), label), h('b', { class: 'num' }, tokens(c[key])))));
 
+// 型号行写短名（view/model-name.mjs），展开后第一行是完整型号名；数字一格不折行，名字放不下就省略。
 // 型号行都能点开：回合、占比、缓存命中、四项 Token，按 Agent、设备（「我」且不止一台有用量）、请求来源（有区分价值时）拆开。
 // 请求来源：只有一个请求项、它的 asked 就是型号名、又没有服务时不列（和型号名同名，没有信息）。
 const hasItems = m => m.items.length > 1 || m.items.some(item => (item.asked ?? m.model) !== m.model || (item.api && item.api !== m.model));
@@ -193,6 +195,7 @@ function modelDetail(m, total) {
   const agents = (m.agents ?? []).filter(a => a.agent != null && a.agent !== '_');
   const direct = m.items.some(item => item.api);
   return h('div', { class: 'mdetail' },
+    shortModel(m.model) !== m.model ? h('div', { class: 'mid secondary selectable' }, shown(m.model)) : null,
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
     agents.length ? section('Agent', agents.map(a => [shown(a.agent), null, a]), priced) : null,
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
@@ -205,7 +208,7 @@ function modelList(models, total, scope, limit) {
     fill.style.width = `${total ? Math.max(1, Math.round((m.totalTokens / total) * 100)) : 0}%`;
     return h('li', {},
       h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
-        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, fill)),
+        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(m.model))), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, fill)),
       open ? modelDetail(m, total) : null);
   });
   return h('ul', { class: 'models' }, rows, models.length > limit ? h('button', { class: 'more', onclick: () => { showAll = true; render(); } }, `展开全部 ${models.length} 个型号`) : null);

@@ -52,13 +52,15 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 
 .models { list-style: none; margin: 14px 0 0; padding: 14px 0 0; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); display: flex; flex-direction: column; gap: 10px; }
 .bar-line { display: flex; gap: 8px; align-items: baseline; }
+.bar-line > .num { flex: none; white-space: nowrap; }
 .bar-head { display: block; width: 100%; }
 .chev { flex: none; align-self: center; width: 6px; height: 6px; margin: 0 2px 0 2px; border-right: 1.5px solid var(--coda-tertiary, #8e8e93); border-bottom: 1.5px solid var(--coda-tertiary, #8e8e93); transform: translateY(-1px) rotate(-45deg); transition: transform .15s; }
 [aria-expanded="true"] .chev { transform: translateY(-2px) rotate(45deg); }
 .mdetail { margin: 8px 0 2px; padding: 10px 12px; border-radius: 8px; background: var(--coda-fill, rgba(120, 120, 128, .12)); display: flex; flex-direction: column; gap: 8px; }
 .mdetail .stack { margin: 0; height: 6px; background: var(--coda-separator, rgba(60, 60, 67, .18)); }
 .mdetail .legend { font-size: .95em; }
-.facts { font-size: .85em; }
+.facts, .mid { font-size: .85em; }
+.mid { overflow-wrap: anywhere; }
 .sect { display: flex; flex-direction: column; gap: 4px; }
 .sect-title { font-size: .8em; color: var(--coda-secondary, #6e6e73); }
 .items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: .9em; }
@@ -73,9 +75,9 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 .rank { width: 18px; text-align: center; font-weight: 600; color: var(--coda-secondary, #6e6e73); flex: none; }
 .who { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
 .who .n { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 600; }
-.who .s { font-size: .85em; color: var(--coda-secondary, #6e6e73); }
+.who .s { font-size: .85em; color: var(--coda-secondary, #6e6e73); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag { flex: none; padding: 0 4px; border: 1px solid var(--coda-accent, #0a84ff); border-radius: 4px; font-size: .8em; font-weight: 600; color: var(--coda-accent, #0a84ff); }
-.amt { flex: none; font-weight: 600; }
+.amt { flex: none; font-weight: 600; white-space: nowrap; }
 .detail { padding: 0 16px 14px 46px; }
 .detail .models { margin: 0; padding: 0; border: 0; }
 
