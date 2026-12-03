@@ -44,7 +44,8 @@ test('启用：含 memory_engine_wake、本机存放、写入时机、省略 tar
   const text = formatInstructions(readSettings(ON));
   assert.match(text, /memory_engine_wake/);
   assert.match(text, /awake/);
-  assert.match(text, /本机插件状态目录/);
+  assert.match(text, /插件状态目录/);
+  assert.match(text, /同一 Git 仓库/);
   assert.match(text, /不随仓库提交、没有备份/);
   assert.match(text, /默认分支/);
   assert.doesNotMatch(text, /\.memory|随仓库提交[，；]|git diff/);

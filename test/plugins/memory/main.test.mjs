@@ -16,7 +16,7 @@ import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { recordId } from '../records.mjs';
 import { snapshot, temporary } from './helpers.mjs';
 
-const ENGINE = 'memory/engine@1', MACHINE = 'coda/machine@1', THREAD = 'coda/thread@1';
+const ENGINE = 'memory/engine@1', MACHINE = 'coda/machine@1', THREAD = 'coda/thread@1', PROJECT = 'coda/project@1';
 const engine = { kind: ENGINE, id: recordId('memory', ENGINE, 'local') };
 const caller = { machine: '本机', parent: { kind: THREAD, id: '会话' } };
 const ready = (path, id = '项目') => ({ path, project: { id }, state: 'ready' });
@@ -35,7 +35,8 @@ const wakeAfterReset = async h => {
 const instructions = fileURLToPath(new URL('../../../plugins/memory/scripts/instructions.mjs', import.meta.url));
 
 // 复用仓库的假宿主校验清单中的记录、输入与结果。只补本插件所用的调用方上下文及工作区查询。
-function fixture(t, settings = {}) {
+// `projects`：这台已登记的目录（coda/project@1 的本机记录），后台按它们公布非空日志。
+function fixture(t, settings = {}, { projects = [] } = {}) {
   const root = temporary(t), repo = join(root, '仓库'), state = join(root, 'state');
   mkdirSync(repo);
   const host = createMockCoda({
@@ -43,25 +44,41 @@ function fixture(t, settings = {}) {
     records: [
       { kind: MACHINE, owner: TEST_OWNER, id: caller.machine, spec: { name: '测试机' } },
       { kind: MACHINE, owner: 'other', id: '异机', spec: { name: '另一台机器' } },
+      ...projects.map(id => ({ kind: PROJECT, owner: TEST_OWNER, id, spec: { name: '同一个显示名' } })),
     ],
   });
   const { coda } = host, contexts = new AsyncLocalStorage();
   const register = coda.handle;
   coda.handle = t.mock.fn((kind, op, fn) => register(kind, op, (input, ctx) => fn(input, { ...ctx, ...contexts.getStore() })));
   const workspaces = new Map([[caller.parent.id, ready(repo)]]);
-  coda.query = t.mock.fn(async (ref, op) => {
+  // 目录的仓库身份（coda/project@1 的 repository-identity）：没写的目录宿主给不出 origin，即 null，行为同 0.4 的单机记忆。
+  const identities = new Map();
+  coda.query = t.mock.fn(async (ref, op, input) => {
+    if (ref.kind === PROJECT) {
+      assert.equal(op, 'repository-identity');
+      assert.deepEqual(input, {});
+      const identity = identities.get(ref.id) ?? null;
+      if (identity instanceof Error) throw identity;
+      return { identity };
+    }
     assert.equal(ref.kind, THREAD);
     assert.equal(op, 'workspace');
     if (!workspaces.has(ref.id)) throw coda.error('not_found', '会话已删除');
     return workspaces.get(ref.id);
   });
   coda.on = t.mock.fn();
-  t.mock.method(coda, 'replace');
+  // 每次发布的记录另交给 published 里的监听（同仓用例拿它代替空间把记录镜像到别台）。
+  const replace = coda.replace.bind(coda), published = new Set();
+  t.mock.method(coda, 'replace', async (kind, items) => {
+    const entries = await replace(kind, items);
+    for (const tell of published) tell(entries);
+    return entries;
+  });
   t.mock.method(coda, 'watch');
   t.mock.method(coda.settings, 'onChange');
   t.after(async () => { await deactivate(); host.close(); assert.equal(coda.on.mock.callCount(), 0); });
   return {
-    coda, host, repo, root, state, workspaces,
+    coda, host, repo, root, state, workspaces, identities, published,
     start: options => activate(coda, options),
     call: (op, input = {}, ctx = { caller }) => contexts.run(ctx, () => host.call(engine, op, input)),
     change: raw => coda.settings.onChange.mock.calls[0].arguments[0](raw),
@@ -88,19 +105,24 @@ test('发布一条就绪的本机记录，登记清单中的六个处理函数',
   assert.equal((await h.coda.list(ENGINE)).length, 1);
 });
 
-test('跨机、缺少 caller 或机器号的六种操作全部 forbidden，不查询工作区也不改文件', async t => {
+test('缺少 caller 或机器号的六种操作全部 forbidden，不查询工作区也不改文件；别台不带 project 的调用按发起会话的来源核对，没有仓库来源也 forbidden', async t => {
   const h = fixture(t);
   await h.start();
   writeFileSync(join(h.repo, '研究笔记'), '原有资料');
   const before = snapshot(h.root);
   const contexts = [{}, { caller: null }, { caller: { parent: caller.parent } },
-    ...['异机', undefined, null, ''].map(machine => ({ caller: { ...caller, machine } }))];
+    ...[undefined, null, ''].map(machine => ({ caller: { ...caller, machine } }))];
   for (const ctx of contexts) {
     for (const [op, input] of [...Object.entries(inputs), ['nap', {}]]) {
       await assert.rejects(h.call(op, input, ctx), { code: 'forbidden', effects: 'none' });
     }
   }
   assert.equal(h.coda.query.mock.callCount(), 0);
+  // 别台转来的同仓调用：发起会话的目录（这里是「项目」）宿主给不出 origin，不据名称串仓。
+  for (const [op, input] of [...Object.entries(inputs), ['nap', {}]]) {
+    await assert.rejects(h.call(op, input, { caller: { ...caller, machine: '异机' } }), { code: 'forbidden', effects: 'none' });
+  }
+  assert.ok(h.coda.query.mock.calls.every(call => call.arguments[1] === 'workspace' || call.arguments[0].id === '项目'));
   assert.equal(h.coda.replace.mock.callCount(), 1);
   assert.deepEqual(snapshot(h.root), before);
 });
@@ -113,11 +135,12 @@ test('机器监听还未给出 ID 时只查询本机记录，无法确认本机�
   assert.equal((await h.call('wake')).total, 0);
   assert.deepEqual(list.mock.calls[0].arguments, [MACHINE, { scope: 'local' }]);
   await assert.rejects(h.call('wake', {}, { caller: { ...caller, machine: '异机' } }), { code: 'forbidden' });
+  const queried = h.coda.query.mock.callCount();
   list.mock.mockImplementationOnce(async () => []);
   await assert.rejects(h.call('wake'), { code: 'forbidden' });
   list.mock.mockImplementationOnce(async () => { throw new Error('宿主读取失败'); });
   await assert.rejects(h.call('wake'), { code: 'forbidden' });
-  assert.equal(h.coda.query.mock.callCount(), 1);
+  assert.equal(h.coda.query.mock.callCount(), queried);
 });
 
 test('缺失或已删除的会话报 no_session，查询失败与检出目录未就绪报 workspace_unavailable', async t => {
@@ -178,7 +201,7 @@ test('真实 Git worktree 内走通六工具并校验严格结果，回到主检
   assert.equal(existsSync(join(h.repo, '.memory')), false);
   assert.equal(h.coda.replace.mock.callCount(), 2);
   assert.deepEqual(h.coda.replace.mock.calls.at(-1).arguments[1], expectedRecord('测试机', 1));
-  assert.ok(h.coda.query.mock.calls.every(call => call.arguments[0].id === caller.parent.id && call.arguments[1] === 'workspace'));
+  assert.ok(h.coda.query.mock.calls.filter(call => call.arguments[0].kind === THREAD).every(call => call.arguments[0].id === caller.parent.id && call.arguments[1] === 'workspace'));
 });
 
 test('发布在途时合并机器名与项目数的变化，仅重发最终状态', async t => {
@@ -345,7 +368,7 @@ test('机器目录改写为 notes/memory/ 后，旧仓内记忆仍从该目录�
   const directory = { 'memory.enabled': true, 'memory.memoryDir': '目录覆盖' };
   const intro = execFileSync(process.execPath, [instructions], { cwd: h.repo, encoding: 'utf8',
     env: { ...process.env, CODA_PLUGIN_STATE: h.state, CODA_PLUGIN_SETTINGS: JSON.stringify(directory) } });
-  assert.match(intro, /本机插件状态目录/);
+  assert.match(intro, /插件状态目录/);
   assert.doesNotMatch(intro, /目录覆盖|notes\/memory/);
   assert.equal(existsSync(join(h.repo, '目录覆盖')), false);
 });
@@ -405,6 +428,7 @@ async function twoMachines(t, settings = {}) {
   await mini1.start();
   await mini2.start();
   const ck = sessionFor(mini1, '会话-ck', CK, 'ck'), eg = sessionFor(mini1, '会话-eg', EG, 'eg'), peer = sessionFor(mini2, '会话-peer', PEER_CK, 'peer');
+  mini1.workspaces.set(remote.caller.parent.id, ready('/mini2/peer', PEER_CK)); // 别台发起会话的工作区：持有端按它核对来源
   await mini1.call('note', { text: 'mini1 的 company-knowledge 旧结论 [docs/ck.md]' }, ck);
   await mini1.call('note', { text: 'mini1 的 eggclaw-notes 旧结论 [docs/eg.md]' }, eg);
   await mini2.call('note', { text: 'mini2 的 company-knowledge 自己的结论 [docs/peer.md]' }, peer);
@@ -418,11 +442,13 @@ test('初始私有：记录不带 repos，别的机器带上项目 ID 也被拒�
   const { mini1 } = await twoMachines(t);
   assert.equal((await mini1.coda.list(ENGINE))[0].spec.repos, undefined);
   const before = snapshot(mini1.root), queried = mini1.coda.query.mock.callCount();
-  for (const [op, input] of Object.entries(inputs)) {
+  for (const [op, input] of Object.entries(inputs).filter(([op]) => op !== 'forget')) {
     await assert.rejects(mini1.call(op, at(op, input, CK), remote), { code: 'forbidden', effects: 'none' });
   }
-  await assert.rejects(mini1.call('wake', {}, remote), { code: 'forbidden' });
   assert.equal(mini1.coda.query.mock.callCount(), queried);
+  // 不带 project 的是同仓转发（forget 本来就不带）：发起会话的目录没有仓库来源，同样 forbidden。
+  await assert.rejects(mini1.call('forget', inputs.forget, remote), { code: 'forbidden', effects: 'none' });
+  await assert.rejects(mini1.call('wake', {}, remote), { code: 'forbidden' });
   assert.deepEqual(snapshot(mini1.root), before);
 });
 
@@ -814,4 +840,246 @@ test('清单：memory.shared 是行表设置，默认空；engine 记录的 shar
   assert.ok(protocol.resource.columns.includes('repos'));
   for (const op of ['wake', 'note', 'nap', 'recall', 'zoom']) assert.equal(protocol.operations[op].input.properties.project.type, 'string');
   assert.equal(protocol.operations.forget.input.properties.project, undefined);
+});
+
+// ---- 同仓默认路径：mini1、mini2 上同一 Git 仓库的两个检出，两个项目 ID，不带 target/project 共用一份 ----
+// 两份隔离的假宿主各当一台机器。空间做的三件事由这里代替：把一台发布的引擎记录镜像给另一台（id 为 remote:<机器>）；
+// 会话工具里的 ctx.query、ctx.call 指到别台记录时转给那台的处理函数，caller 是发起会话（machine 为那台眼里的「异机」）；
+// 持有端按会话或目录 ID 查询时，查到的是发起那台的会话工作区和目录 origin（同一份 workspaces、identities）。
+const ORIGIN = 'github.com/acme/company-knowledge', OTHER_ORIGIN = 'gitlab.example.com/acme/company-knowledge';
+const P1 = '项目-mini1', P2 = '项目-mini2', P3 = '项目-mini1-另一检出';
+const offline = () => Object.assign(new Error('持有方不可达'), { code: 'peer_offline', effects: 'none' });
+const engineOf = async h => (await h.coda.list(ENGINE, { scope: 'local' }))[0];
+const logOf = (h, project) => join(h.state, memoryRel(project), 'LOG.txt');
+// 0.4.0 留下的项目级日志：直接写进状态目录，不经任何会话。
+const seedLog = (h, project, ...texts) => {
+  mkdirSync(dirname(logOf(h, project)), { recursive: true });
+  writeFileSync(logOf(h, project), Buffer.concat(texts.map((text, id) => Buffer.from(encodeLog(id, '2026-11-29', text)))));
+};
+async function until(check) {
+  for (let i = 0; i < 500; i++) { if (await check()) return; await nextTurn(); }
+  throw new Error('等不到预期状态');
+}
+
+async function sameRepo(t, { mini1 = {}, mini2 = {} } = {}) {
+  const machines = {
+    mini1: fixture(t, mini1.settings, { projects: mini1.projects ?? [P1] }),
+    mini2: fixture(t, mini2.settings, { projects: mini2.projects ?? [P2] }),
+  };
+  const unreachable = new Set();
+  for (const [name, h] of Object.entries(machines)) {
+    h.name = name;
+    for (const [project, identity] of Object.entries({ [P1]: ORIGIN, [P2]: ORIGIN, [P3]: ORIGIN, ...mini1.identities, ...mini2.identities })) h.identities.set(project, identity);
+  }
+  mini1.before?.(machines.mini1);
+  mini2.before?.(machines.mini2);
+  const watcherOf = h => h.coda.watch.mock.calls.find(call => call.arguments[0] === ENGINE)?.arguments[1];
+  const mirror = async from => {
+    const entry = await engineOf(from);
+    for (const to of Object.values(machines)) {
+      if (to !== from && entry) await watcherOf(to)?.({ type: 'MODIFIED', entry: { ...entry, id: `remote:${from.name}`, local: false } });
+    }
+  };
+  for (const h of Object.values(machines)) h.published.add(() => mirror(h));
+  for (const h of Object.values(machines)) { await h.start(); h.renameMachine(h.name); }
+  await nextTurn();
+  for (const h of Object.values(machines)) await mirror(h);
+  // 会话：在 h 上、属于目录 project。别台核对来源时查得到它的工作区。
+  const session = (h, id, project, dir = id) => {
+    mkdirSync(join(h.root, dir), { recursive: true });
+    for (const other of Object.values(machines)) other.workspaces.set(id, ready(join(h.root, dir), project));
+    const parent = { kind: THREAD, id };
+    const send = (ref, op, input) => {
+      const holder = machines[/^remote:(.*)$/.exec(ref.id)?.[1]];
+      assert.equal(ref.kind, ENGINE);
+      if (!holder || unreachable.has(holder.name)) throw offline();
+      return holder.call(op, input, { caller: { machine: '异机', parent } });
+    };
+    return { caller: { ...caller, parent }, query: t.mock.fn(send), call: t.mock.fn(send) };
+  };
+  return { ...machines, session, unreachable, published: async h => until(async () => (await engineOf(h))?.spec.held !== undefined) };
+}
+
+test('同仓旧库首次唤醒：mini1 上 0.4.0 留下的日志由后台公布，mini2 新会话不带任何提示即读到它，本机不建副本', async t => {
+  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, 'mini1 的旧结论 [docs/a.md]', '第二条旧结论 [docs/b.md]') } });
+  await published(mini1);
+  const record = await engineOf(mini1);
+  assert.deepEqual(JSON.parse(record.spec.held), [{ repo: record.spec.held && JSON.parse(record.spec.held)[0].repo, project: P1 }]);
+  assert.match(JSON.parse(record.spec.held)[0].repo, /^[0-9a-f]{32}$/);
+  assert.doesNotMatch(JSON.stringify(record.spec), /github\.com|acme/); // 记录里只有 origin 的摘要
+  assert.equal(mini1.coda.query.mock.calls.filter(call => call.arguments[0].kind === THREAD).length, 0); // 不靠 mini1 上的任何会话
+
+  const s2 = session(mini2, '会话-mini2', P2, '另一个路径');
+  const woke = await mini2.call('wake', {}, s2);
+  assert.equal(woke.awake, true);
+  assert.equal(woke.machine, 'mini1');
+  assert.equal(woke.project, P1);
+  assert.match(woke.text, /^#0 .* mini1 的旧结论 \[docs\/a\.md\]\n#1 .* 第二条旧结论/);
+  assert.equal(woke.next, undefined);
+  assert.equal(existsSync(join(mini2.state, 'projects')), false);
+  // 转给 mini1 的是安全的查询，parent 仍是发起会话。
+  assert.equal(s2.query.mock.callCount(), 1);
+  assert.deepEqual(s2.query.mock.calls[0].arguments.slice(0, 2), [{ kind: ENGINE, id: 'remote:mini1' }, 'wake']);
+});
+
+test('同仓双向读写、翻页与 nap 续调：两端都省略 target/project，落在 mini1 原项目 ID 的同一份日志上', async t => {
+  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, 'mini1 的旧结论') } });
+  await published(mini1);
+  const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
+  const written = await mini2.call('note', { text: 'mini2 接着记 [docs/c.md]' }, s2);
+  assert.equal(written.id, 1);
+  assert.equal(written.nap.block, '0-1');
+  assert.equal(written.nap.project, undefined); // 同仓转发不带 project，续调照样省略
+  assert.equal(s2.call.mock.callCount(), 1);
+  assert.deepEqual(await mini2.call('nap', { block: '0-1', summary: '两端的结论' }, s2), { status: 'saved', block: '0-1', done: true });
+  assert.equal((await mini1.call('note', { text: 'mini1 本机再记一条' }, s1)).id, 2);
+  assert.deepEqual(await mini2.call('recall', { pattern: '记' }, s2), {
+    matches: 2, shown: 2, truncated: false, text: (await mini1.call('recall', { pattern: '记' }, s1)).text });
+  assert.equal((await mini2.call('zoom', { block: '0-1' }, s2)).text.split('\n').length, 2);
+  // 翻页：mini1 那份的 config 让每片一行；next 不带 project，原样传回即续读。
+  writeFileSync(join(mini1.state, memoryRel(P1), 'config'), 'PART_LINES=1');
+  const first = await mini2.call('wake', {}, s2);
+  assert.equal(first.awake, false);
+  assert.equal(first.next.project, undefined);
+  assert.match(first.text, /^#0 .* mini1 的旧结论$/);
+  const pages = [first.text];
+  for (let page = first; !page.awake;) {
+    page = await mini2.call('wake', page.next, s2);
+    assert.equal(page.next?.project, undefined);
+    pages.push(page.text);
+  }
+  assert.equal(pages.length, 3);
+  assert.match(pages.at(-1), /mini1 本机再记一条$/);
+  assert.equal(existsSync(join(mini2.state, 'projects')), false);
+  assert.equal((await mini1.call('wake', {}, s1)).machine, undefined);
+});
+
+test('两端都空的全新仓：空库 wake 不建文件，mini2 首写在自己的项目里建出并公布，mini1 之后默认用它', async t => {
+  const { mini1, mini2, session } = await sameRepo(t);
+  const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
+  assert.deepEqual(await mini1.call('wake', {}, s1), { awake: true, total: 0, project: P1, text: '这个项目还没有记忆。用 memory_engine_note 记下第一条有长期价值的发现。' });
+  assert.equal((await mini2.call('wake', {}, s2)).total, 0);
+  assert.equal(existsSync(join(mini1.state, 'projects')) || existsSync(join(mini2.state, 'projects')), false);
+  assert.equal((await mini2.call('note', { text: '第一条' }, s2)).id, 0);
+  await until(async () => (await engineOf(mini2))?.spec.held);
+  const woke = await mini1.call('wake', {}, s1);
+  assert.equal(woke.machine, 'mini2');
+  assert.equal(woke.project, P2);
+  assert.match(woke.text, /第一条$/);
+  assert.equal((await mini1.call('note', { text: 'mini1 的第二条' }, s1)).id, 1);
+  assert.equal(existsSync(logOf(mini1, P1)), false);
+  assert.match((await mini2.call('wake', {}, s2)).text, /第一条\n.*mini1 的第二条$/);
+});
+
+test('同一台的另一个检出（另一个项目 ID）也接上原日志；空的本机副本不能盖过旧日志', async t => {
+  const { mini1, mini2, session, published } = await sameRepo(t, {
+    mini1: { projects: [P1, P3], before: h => seedLog(h, P1, '原日志') },
+    mini2: { before: h => { mkdirSync(dirname(logOf(h, P2)), { recursive: true }); writeFileSync(logOf(h, P2), ''); } }, // 0.4.0 开放时建的空 LOG.txt
+  });
+  await published(mini1);
+  const other = await mini1.call('wake', {}, session(mini1, '会话-另一检出', P3));
+  assert.equal(other.project, P1);
+  assert.equal(other.machine, undefined);
+  assert.match(other.text, /原日志$/);
+  const s2 = session(mini2, '会话-mini2', P2);
+  assert.match((await mini2.call('wake', {}, s2)).text, /原日志$/);
+  assert.equal((await mini2.call('note', { text: '不写进空副本' }, s2)).id, 1);
+  assert.equal(readFileSync(logOf(mini2, P2), 'utf8'), '');
+  assert.equal((await engineOf(mini2)).spec.held, undefined);
+});
+
+test('同名异源或没有可靠来源：不据名称、路径串仓，各用自己的；查不到来源时如实报错不读写', async t => {
+  const { mini1, mini2, session, published } = await sameRepo(t, {
+    mini1: { before: h => seedLog(h, P1, 'acme 的结论') },
+    mini2: { projects: [P2, '项目-无来源'], identities: { [P2]: OTHER_ORIGIN, '项目-无来源': null } },
+  });
+  await published(mini1);
+  const same = session(mini2, '会话-异源', P2, 'company-knowledge');
+  assert.equal((await mini2.call('wake', {}, same)).total, 0);
+  assert.equal((await mini2.call('note', { text: '另一个源的结论' }, same)).id, 0);
+  assert.equal(same.query.mock.callCount() + same.call.mock.callCount(), 0);
+  const bare = session(mini2, '会话-无来源', '项目-无来源', 'company-knowledge-2');
+  assert.equal((await mini2.call('wake', {}, bare)).total, 0);
+  assert.doesNotMatch((await mini1.call('wake', {}, session(mini1, '会话-mini1', P1))).text, /另一个源/);
+
+  mini2.identities.set(P2, new Error('宿主忙'));
+  const before = snapshot(mini2.root);
+  for (const [op, input] of Object.entries(inputs)) {
+    await assert.rejects(mini2.call(op, input, same), { code: 'identity_unavailable', effects: 'none', message: /没有读写/ });
+  }
+  assert.deepEqual(snapshot(mini2.root), before);
+});
+
+test('持有端核对真实发起会话：别的仓的会话直接指到持有机、伪造 project 都读不到；显式共享仍只认 memory.shared', async t => {
+  const { mini1, mini2, session, published } = await sameRepo(t, {
+    mini1: { before: h => seedLog(h, P1, '只给同仓看') },
+    mini2: { projects: [P2, '项目-别的仓'], identities: { '项目-别的仓': OTHER_ORIGIN } },
+  });
+  await published(mini1);
+  const stranger = session(mini2, '会话-别的仓', '项目-别的仓');
+  const direct = { caller: { machine: '异机', parent: stranger.caller.parent } };
+  const before = snapshot(mini1.root);
+  for (const [op, input] of Object.entries(inputs)) {
+    await assert.rejects(mini1.call(op, input, direct), { code: 'not_holder', effects: 'none' });
+  }
+  await assert.rejects(mini1.call('wake', { project: P1 }, direct), { code: 'forbidden', effects: 'none' });
+  await assert.rejects(mini2.call('wake', { project: P1 }, session(mini2, '会话-mini2', P2)), { code: 'invalid_argument' });
+  // 会话自报的工作区查不到（如已删除）就不放行。
+  await assert.rejects(mini1.call('wake', {}, { caller: { machine: '异机', parent: { kind: THREAD, id: '不存在的会话' } } }), { code: 'workspace_unavailable' });
+  assert.deepEqual(snapshot(mini1.root), before);
+  // 同仓的真实会话照常。
+  assert.match((await mini1.call('wake', {}, { caller: { machine: '异机', parent: session(mini2, '会话-mini2', P2).caller.parent } })).text, /只给同仓看$/);
+});
+
+test('已知持有机失联：读写都报 holder_offline，不返回空、不在本机另建；写入结果未知时提示先核对', async t => {
+  const { mini1, mini2, session, published, unreachable } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '在 mini1 上') } });
+  await published(mini1);
+  const s2 = session(mini2, '会话-mini2', P2);
+  unreachable.add('mini1');
+  for (const [op, input] of Object.entries(inputs)) {
+    await assert.rejects(mini2.call(op, input, s2), { code: 'holder_offline', effects: 'none', message: /mini1.*项目-mini1.*没有在本机另建/ });
+  }
+  assert.equal(existsSync(join(mini2.state, 'projects')), false);
+  s2.call.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('中途断开'), { code: 'peer_offline', effects: 'unknown' }); });
+  await assert.rejects(mini2.call('note', inputs.note, s2), { code: 'holder_offline', effects: 'unknown', message: /是否生效未知.*不要直接重记/ });
+  unreachable.delete('mini1');
+  assert.match((await mini2.call('wake', {}, s2)).text, /在 mini1 上$/);
+});
+
+test('两端已有各自的非空历史：默认读写停下并列出两份，原件不动；用 memory.retired 选定一份后两端都用它', async t => {
+  const { mini1, mini2, session, published } = await sameRepo(t, {
+    mini1: { before: h => seedLog(h, P1, 'mini1 自己的历史') },
+    mini2: { before: h => seedLog(h, P2, 'mini2 自己的历史') },
+  });
+  await published(mini1);
+  await published(mini2);
+  const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
+  const before = [snapshot(mini1.state), snapshot(mini2.state)];
+  for (const [h, s] of [[mini1, s1], [mini2, s2]]) {
+    for (const [op, input] of Object.entries(inputs)) {
+      await assert.rejects(h.call(op, input, s), { code: 'repo_conflict', effects: 'none', message: /^(?=.*2 份非空记忆)(?=.*项目-mini1)(?=.*项目-mini2).*memory\.retired/ });
+    }
+  }
+  assert.deepEqual([snapshot(mini1.state), snapshot(mini2.state)], before);
+
+  await mini2.host.setSettings({ 'memory.retired': [{ project: P2 }] });
+  await mini2.host.settled();
+  await until(async () => (await engineOf(mini2)).spec.held === undefined);
+  const woke = await mini2.call('wake', {}, s2);
+  assert.equal(woke.machine, 'mini1');
+  assert.match(woke.text, /mini1 自己的历史$/);
+  assert.equal((await mini1.call('note', { text: '冲突解除后接着记' }, s1)).id, 1);
+  assert.match(readFileSync(logOf(mini2, P2), 'utf8'), /mini2 自己的历史/); // 停用的那份原样留着
+
+  // 停用的是唯一一份时不悄悄另起：如实说出停用状态。
+  await mini2.host.setSettings({});
+  await mini2.host.settled();
+  await until(async () => (await engineOf(mini2)).spec.held !== undefined);
+  await mini1.host.setSettings({ 'memory.retired': [{ project: P1 }] });
+  await mini1.host.settled();
+  await until(async () => (await engineOf(mini1)).spec.held === undefined);
+  await mini2.host.setSettings({ 'memory.retired': [{ project: P2 }] });
+  await mini2.host.settled();
+  await until(async () => (await engineOf(mini2)).spec.held === undefined);
+  await assert.rejects(mini2.call('note', inputs.note, s2), { code: 'retired', effects: 'none' });
 });

@@ -30,7 +30,7 @@ plugins/token-board/     Token 消耗榜：看本机的 Token 用量，默认向
 plugins/space-butler/    空间管家：悬浮在屏幕上的 Q 版管家，在本机带 `space-butler` 与 `coda-admin` 标签的空目录里发起管家会话，显示本机控制面待签数与近期管家会话（Coda 的浮窗）
 plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 use-testbed 使用，排到后装 App、交给会话操作、用完切黑屏；依赖宿主资源
 plugins/remote-exec/     远程执行：默认关闭，打开后空间里别的机器上的 Agent 能以这台后端所在用户的身份在这台上执行命令、拉取和推送文件，每次操作记在状态目录里；两侧都要装
-plugins/memory/          研究记忆：零依赖 OptMem 引擎，记忆是按项目存在本机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；持有方可在设置里把具体的研究仓对空间开放，别的机器的会话接着查和记同一份
+plugins/memory/          研究记忆：零依赖 OptMem 引擎，记忆是存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；同一 Git 仓库在空间里各机器、各检出的会话默认自动共用同一份，另可按项目 ID 把具体的研究仓显式对空间开放
 plugins/composer/        输入框模式与开发流程：监督开发（一个需求一条需求分支，主 Agent 把一块块改动合进需求分支，用户批准一次）与需求交付；Ultra 名单引用 composer.templates
 test/                    测试；test/plugins/ 是各插件的测试（插件目录里只放运行要用的文件）
 ```

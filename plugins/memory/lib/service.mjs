@@ -83,6 +83,16 @@ async function storeOf({ projectId, repoDir, stateDir, settings, prepare, remote
   }
   return store;
 }
+/**
+ * 这份记忆此刻的条数，只读：没有日志时为 0，不导入旧仓内记忆（ctx.repoDir 不看），不建任何东西。
+ * main.mjs 用它分辨项目有没有非空的历史（同仓选路与公布只认非空日志，空日志不能盖过别处的旧记忆）。
+ * @param {Context} ctx
+ * @returns {Promise<number>}
+ */
+export async function total(ctx) {
+  return logCount(await openStore(ctx.stateDir, memoryRel(ctx.projectId), ctx.settings));
+}
+
 const RECALL_REGEX_MS = 2000;
 const logLine = ({ id, date, text }) => `#${id} ${date} ${text}`;
 const rawLines = async (store, lo, hi) => (await logSlice(store, lo, hi)).map(logLine);
