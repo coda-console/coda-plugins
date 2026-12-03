@@ -163,7 +163,7 @@ async function holder(t, net) {
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   // H 的节点经它的通道身份可拨：来访者是哪台，宿主核过的身份就是哪台。
   net.channels.set('node:nh', { host, machine: H });
-  return { host, lending, lend, bridge, accord, self: lending.self };
+  return { host, lending, lend, bridge, accord, self: lending.self, agents };
 }
 
 // 借用的一台 `me`：真实的社交网关与借用端网关；它的好友流开到网络里对应通道那台，以宿主核过的好友身份进去（那台给了 `base` 的，经真实 HTTP 到它）。
@@ -619,4 +619,67 @@ test('reading Accord failing for a moment keeps the catalog, its routes and its 
   assert.notEqual((await b.record()).status.catalogRevision, revision);
   b.accord.get = get;
   await until(async () => (await targetsOf(b)).length === 1, '回来后再算出来');
+});
+
+// 目录里的一项：location 按协议（200 个字符，按码点计）上限，`spec` 原样；标题与好友的名字都可以很长、或不是字符串。
+test('a long agent name keeps its target listed and routed: the location is cut to the protocol\'s 200 characters, the spec keeps its title whole, and the stream opens', async t => {
+  const { h, b } = await setup(t);
+  const LONG = '🤖'.repeat(200);
+  h.agents.set('agent-long', { kind: AGENT, id: 'agent-long', owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: { ...claudeSpec(), title: LONG }, status: {}, version: '1' });
+  const { grant } = await h.self['agents.grant']({ machine: B, agent: 'agent-long' });
+  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
+  const [target] = await targetsOf(b);
+  assert.equal(target.id, targetId(H, grant));
+  assert.ok([...target.location].length <= 200, `location 超过 200 个字符：${[...target.location].length}`);
+  assert.ok(target.location.startsWith(`好友 · ${titleOf(ZYV)} · `), target.location);
+  assert.deepEqual(target.spec, { ...claudeSpec(), title: LONG });
+  const out = await b.open('acp-out', { target: target.id, participant: PARTICIPANT, connection: CONNECTION });
+  assert.equal(out.status, 200);
+  assert.equal(h.lend.opened.at(-1).ref.id, 'agent-long');
+  assert.equal(b.opened.at(-1).params.grant, grant);
+  await out.body.cancel();
+});
+
+// 畸形的名字：title 是对象（toString 为 null，拼进字符串会抛）、title 是数字；title 为空串时用 agent 回退。
+// 坏项各自被跳过、写日志，同一轮的合法授权与撤权照常刷新目录与去向，不会整个目录读不出来。
+test('malformed agent names are skipped one by one: a non-string title never throws, and the legitimate grants and revokes in the same round still refresh the catalog and its routes', async t => {
+  const { h, b } = await setup(t);
+  const { grant: first } = await h.self['agents.grant']({ machine: B, agent: CLAUDE });
+  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
+  const record = (id, spec) => h.agents.set(id, { kind: AGENT, id, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec, status: {}, version: '1' });
+  record('agent-object', { ...claudeSpec(), title: { toString: null } });
+  record('agent-number', { ...claudeSpec(), title: 7 });
+  record('agent-empty', { ...claudeSpec(), title: '' });
+  const bad = [];
+  for (const id of ['agent-object', 'agent-number']) bad.push((await h.self['agents.grant']({ machine: B, agent: id })).grant);
+  const { grant: empty } = await h.self['agents.grant']({ machine: B, agent: 'agent-empty' });
+  // 同一轮：撤掉第一份，再授一份新的 Claude（同一台、同一个 agent 重授要先撤，否则还是那份授权号）。
+  await h.self['agents.revoke']({ grant: first });
+  const { grant: second } = await h.self['agents.grant']({ machine: B, agent: CLAUDE });
+  assert.notEqual(second, first);
+  const want = [targetId(H, second), targetId(H, empty)].sort();
+  await until(async () => JSON.stringify((await targetsOf(b)).map(one => one.id).sort()) === JSON.stringify(want), '目录换成了合法的两项');
+  const byId = new Map((await targetsOf(b)).map(one => [one.id, one]));
+  assert.equal(byId.get(targetId(H, second)).location, `好友 · ${titleOf(ZYV)} · Claude`);
+  assert.equal(byId.get(targetId(H, empty)).location, `好友 · ${titleOf(ZYV)} · claude-sdk`);
+  // 每个坏项都在日志里点名（哪位好友、哪份授权），目录没有它们的去向。
+  for (const grant of bad) assert.ok(b.logs.some(line => line.includes('不合目录的格式') && line.includes(grant)), grant);
+  for (const grant of bad) await assert.rejects(b.open('acp-out', { target: targetId(H, grant), participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
+  // 合法的那份照常开流。
+  const out = await b.open('acp-out', { target: targetId(H, second), participant: PARTICIPANT, connection: CONNECTION });
+  assert.equal(out.status, 200);
+  assert.equal(h.lend.opened.at(-1).ref.id, CLAUDE);
+  await out.body.cancel();
+});
+
+// title 与 agent 都不是字符串：没有可拼的名字，也不能抛错；这一项被 spec 校验逐项拒掉、写日志，同一份目录里合法的照常列出。
+test('a spec with no string name at all is refused by the schema, said in the log, and the legitimate item beside it stays listed', async t => {
+  const { net, b } = await setup(t);
+  const GOOD = '77777777-7777-4777-8777-777777777777', NAMELESS = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', OBJECTS = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents: [{ grant: NAMELESS, spec: { ...claudeSpec(), title: null, agent: 7 } }, { grant: GOOD, spec: claudeSpec() },
+    { grant: OBJECTS, spec: { ...claudeSpec(), title: { toString: null }, agent: { toString: null } } }] };
+  net.records.push({ author: H, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience: [B] });
+  await b.gateway.refresh();
+  assert.deepEqual((await targetsOf(b)).map(one => one.id), [targetId(H, GOOD)]);
+  for (const grant of [NAMELESS, OBJECTS]) assert.ok(b.logs.some(line => line.includes('不合目录的格式') && line.includes(grant)), grant);
 });
