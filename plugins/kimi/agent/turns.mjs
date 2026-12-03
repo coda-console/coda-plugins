@@ -18,7 +18,7 @@ const CONTINUES = '目标未完成前，每轮结束后自动继续';
 const STOPPED = { cancelled: 'cancelled', blocked: 'refusal' };
 
 export class KimiTurns {
-  constructor({ sessionId, startedAt = 0 }) {
+  constructor({ sessionId, startedAt = 0, pending = new Set() }) {
     this.sessionId = sessionId; this.startedAt = startedAt;
     // The goal as told ({ id, active, state, turn, failure }) and as the wire last left it. Main turns going, those whose
     // content is told, and those from before this process still going (another process's, whose content is not told but
@@ -26,10 +26,13 @@ export class KimiTurns {
     // when each main turn began (its id), the span of each that ended — turns back to back as one, kept while a prompt
     // sent inside it may still be answered — the prompts held, and what each user turn's steps used (its id), told with
     // the answer of the prompt whose turn it ran. The prompts answered as stopped while still queued, by when they were
-    // sent: the turn that runs each of them, when it begins, is nobody's.
+    // sent: the turn that runs each of them, when it begins, is nobody's. The prompts of Coda's whose answers are not
+    // passed on yet, by when they were sent (the relay's): a user turn ended that one of them may still claim is kept
+    // for it (drop), that answer's failure and usage its own.
     this.goal = null; this.latest = null; this.going = new Set(); this.stale = new Set(); this.telling = new Set();
     this.users = []; this.held = []; this.began = new Map(); this.spans = []; this.dead = [];
     this.spent = new Map();
+    this.pending = pending;
     // The id of the compaction going, told as `compaction_update` (docs/agent-protocol.md): Kimi's ACP says it in text only.
     this.compaction = null;
   }
@@ -157,10 +160,14 @@ export class KimiTurns {
     this.spent.delete(user.turnId);
     return usage;
   }
-  // The turns of prompts answered already are let go: no answer asks after a turn that began before it was sent.
+  // The turns of prompts answered already are let go: no answer asks after a turn that began before it was sent. A
+  // turn ended that a prompt whose answer is not passed on yet may still claim is kept for it — that answer may arrive
+  // behind a newer prompt's — so its failure and usage stay that prompt's own, not the newer's (the prompts not yet
+  // answered, by when they were sent).
   drop(sentAt) {
     if (this.users.every(user => user.time >= sentAt || !user.ended)) return;
-    this.users = this.users.filter(user => user.time >= sentAt || !user.ended);
+    this.users = this.users.filter(user => user.time >= sentAt || !user.ended
+      || !user.claimed && [...this.pending].some(at => at <= user.time));
   }
   // A main turn's span of occupancy, begin to end: a prompt Kimi answered at once was queued behind it, and one sent
   // inside it is held until the turn of its own begins. Turns back to back are one span.

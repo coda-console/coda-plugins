@@ -39,10 +39,12 @@ export class KimiRelay {
   constructor({ say, tell, env = process.env, startedAt = Date.now(), every = 2_000, hold = 500, session = kimiSession }) {
     this.say = say; this.tell = tell; this.env = env; this.startedAt = startedAt; this.every = every; this.hold = hold; this.makeSession = session;
     this.plain = (env.CODA_DISABLE_RUNTIME_PATCHES ?? '').split(',').map(s => s.trim()).includes('kimi');
-    // Coda's requests whose answers are read here, by id; the prompts going, each with when it was sent and whether Kimi
-    // said nothing in it yet; and how many times Coda stopped the session — an answer that waits out a stop answers on
-    // it (fromAgent).
-    this.asked = new Map(); this.prompts = new Set(); this.sent = new Map(); this.stops = 0;
+    // Coda's requests whose answers are read here, by id; the prompts going, each with when it was sent, whether Kimi
+    // said nothing in it yet and how many times Coda had stopped the session when it went; how many times Coda stopped
+    // the session — an answer a stop reaches before, or one that waits a stop out, answers on it (fromAgent); and the
+    // prompts whose answers Coda has not been given yet, by when they were sent: a turn of one of them is kept that
+    // answer's to claim (turns.mjs).
+    this.asked = new Map(); this.prompts = new Set(); this.sent = new Map(); this.stops = 0; this.pending = new Set();
     // Whether Coda takes what is not understood, and what it was told, by session and name.
     this.taken = false; this.told = new Set();
     this.version = null; this.session = null; this.waits = null; this.turns = null; this.content = [];
@@ -57,7 +59,9 @@ export class KimiRelay {
         this.taken = record(message.params?.clientCapabilities?._meta?.coda?.unrecognized);
       } else if (['session/new', 'session/load'].includes(message.method)) this.asked.set(message.id, { cwd: message.params?.cwd, sessionId: message.params?.sessionId });
       else if (message.method === 'session/prompt') {
-        this.asked.set(message.id, { prompt: true }); this.prompts.add(message.id); this.sent.set(message.id, { at: Date.now(), quiet: true });
+        const at = Date.now();
+        this.asked.set(message.id, { prompt: true }); this.prompts.add(message.id);
+        this.sent.set(message.id, { at, quiet: true, stops: this.stops }); this.pending.add(at);
       }
     }
     this.tell(message);
@@ -92,28 +96,31 @@ export class KimiRelay {
     // A successful prompt's answer waits for its look to end, however long that takes: what its turn used is told with
     // it, or not at all, and the answer is one receipt only. An answer that failed keeps the bounded wait.
     const whole = Boolean(asked?.prompt) && !('error' in message) && record(message.result);
-    // Whether Coda stopped the session before this answer was passed on: a prompt still queued is answered on it as
-    // stopped instead, once its look has said which it is.
-    const stops = this.stops;
+    // Whether Coda stopped the session since this prompt was sent — a stop may reach here before the prompt's own
+    // receipt does, or while that receipt waits on its look: a prompt still queued is answered on it as stopped
+    // instead, once its look has said which it is.
+    const stops = sent?.stops ?? this.stops;
     this.queue = this.queue.then(async () => {
       if (waiting) await this.look({ fresh: !!asked?.prompt, whole: waiting && whole });
-      // Coda stopped the session while this answer waited on its look: a prompt Kimi still has queued is answered as
-      // stopped now, once — the turn that may still run it is nobody's (turns.mjs stopped) — while one whose turn already
-      // ended is passed on as Kimi answered it, with what that turn used.
+      // Coda stopped the session after this prompt was sent — before its receipt reached here, or while it waited on
+      // its look: a prompt Kimi still has queued is answered as stopped now, once — the turn that may still run it is
+      // nobody's (turns.mjs stopped) — while one whose turn already ended is passed on as Kimi answered it, with what
+      // that turn used.
       if (sent && this.stops > stops && sent.quiet && message.result?.stopReason === 'end_turn' && this.turns?.queued(sent.at)) {
         this.turns.stopped(sent.at);
+        this.pending.delete(sent.at);
         this.say({ ...message, result: { ...message.result, stopReason: 'cancelled' } });
         return;
       }
-      if (sent?.quiet && message.result?.stopReason === 'end_turn' && this.turns?.hold(sent.at, message)) { this.prompts.add(message.id); return; }
+      if (sent?.quiet && message.result?.stopReason === 'end_turn' && this.turns?.hold(sent.at, message)) { this.prompts.add(message.id); this.pending.delete(sent.at); return; }
       // Kimi's ACP also rejects a prompt whose turn ended on a lost login with -32000 (the handshake's "not signed in"), no code in it; the
       // turn's own end says which it was, and mid-run it is an execution failure (-32603).
       const failure = sent ? this.turns?.failure(sent.at) : null;
       if (failure && (message.result?.stopReason === 'end_turn' || failure.kind === 'auth_required' && message.error?.code === -32000))
         message = failedAnswer(message, failure);
       // The answer says what its turn's steps used, taken once (turns.mjs); a failed answer, or one that already says its
-      // own usage, is passed on as it is.
-      if (sent) message = withUsage(message, this.turns?.take(sent.at) ?? null);
+      // own usage, is passed on as it is. Given so, the prompt is no longer one whose turn waits to be claimed.
+      if (sent) { message = withUsage(message, this.turns?.take(sent.at) ?? null); this.pending.delete(sent.at); }
       this.say(message);
       const sessionId = asked && !('error' in message) ? message.result?.sessionId ?? asked.sessionId : undefined;
       if (typeof sessionId === 'string') this.begin(sessionId, asked.cwd);
@@ -124,7 +131,7 @@ export class KimiRelay {
     this.session = this.makeSession({ sessionId, cwd, env: this.env, version: this.version, startedAt: this.startedAt,
       unread: reason => this.unread(sessionId, reason) });
     this.waits = new KimiWaits({ sessionId, startedAt: this.startedAt });
-    this.turns = new KimiTurns({ sessionId, startedAt: this.startedAt });
+    this.turns = new KimiTurns({ sessionId, startedAt: this.startedAt, pending: this.pending });
     this.observe();
   }
   // A look at the session's files that found them not as understood (`name`, observe.mjs), told once.
@@ -180,6 +187,6 @@ export class KimiRelay {
   // Everything Kimi said has been passed on.
   drained() { return this.queue; }
   // Kimi has ended: the prompts it never answered, no longer waited for here.
-  abandon() { const ids = [...this.prompts]; this.prompts.clear(); this.sent.clear(); return ids; }
+  abandon() { const ids = [...this.prompts]; this.prompts.clear(); this.sent.clear(); this.pending.clear(); return ids; }
   close() { this.closed = true; this.unfollow(); clearTimeout(this.timer); this.timer = null; }
 }

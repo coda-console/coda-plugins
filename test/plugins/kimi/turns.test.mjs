@@ -788,6 +788,118 @@ test('a prompt whose turn has begun when its answer is stopped keeps that turn t
     usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
 });
 
+// Coda stops before the immediate receipt of a prompt it had queued: the stop is older than the receipt, but the
+// prompt is still answered as stopped once — the turn that runs it still, nobody's — and the prompt queued behind it
+// is answered by the turn of its own, with what that turn alone used.
+test('a stop before the immediate receipt of a prompt still queued answers it cancelled once', async t => {
+  const f = await layout(t);
+  // The old turn going as the relay starts: a prompt Kimi answers at once is queued behind it.
+  await f.write(...begin(1, 10, { kind: 'user' }));
+  const { r, out, looked, prompt } = await relay(t, f);
+  // A queued behind the old turn; the stop reaches the relay before A's immediate receipt does; B queued behind A.
+  prompt(2);
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  prompt(3);
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2), { jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } });
+  assert.equal(out.some(m => m.id === 3), false, 'B waits for the turn that runs it');
+  // A's turn runs still: 40 tokens and words of its own — none of it B's, none of it told.
+  const ran = Date.now() + 1;
+  await f.write(ended(1, ran), ...begin(2, ran, { kind: 'user' }),
+    loop(2, ran, { type: 'content.part', uuid: 'a-words', part: { type: 'text', text: 'A 的话' } }),
+    ...used(ran, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await looked();
+  assert.equal(out.filter(m => m.id === 2).length, 1, 'A is never answered again');
+  assert.equal(out.some(m => m.method === 'session/update'), false, 'what A\'s turn says is not told');
+  // B's turn runs next: B is answered with what that turn alone used.
+  const next = Date.now() + 1;
+  await f.write(...begin(3, next, { kind: 'user' }),
+    ...used(next, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(3, next + 1));
+  await looked();
+  assert.deepEqual(out.find(m => m.id === 3).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+});
+
+// The same stop, before the receipt of a prompt whose turn already ran and ended well: the receipt is passed on as
+// Kimi answered it, once, with what that turn alone used — not as cancelled.
+test('a stop before the receipt of a prompt whose turn already ran and ended leaves that receipt its own answer', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2), { jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } } });
+  assert.equal(out.filter(m => m.id === 2).length, 1, 'the prompt is answered once');
+});
+
+// Receipts out of order: B, queued behind A's running turn, is answered at once and that receipt reaches the relay
+// before A's own answer does. B's answer's look reads A's turn ended and B's begun; A's turn is still A's — not let go
+// as answered because a newer prompt's answer was handled first — so A's answer, arriving behind B's immediate one,
+// is passed on once with what A's turn alone used, and B's with what B's alone did.
+test('receipts out of order: the prompt answered behind still gets the usage of the turn that ran the older one', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 12, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }));
+  // B sent while A's turn runs — its immediate receipt first, A's own answer behind it.
+  await new Promise(resolve => setTimeout(resolve, 2));
+  prompt(3);
+  const next = Date.now();
+  await f.write(ended(2, next), ...begin(3, next, { kind: 'user' }));
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.some(m => m.id === 3), false, 'B waits for the turn that runs it');
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 12, inputTokens: 12, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+  // B's turn ends: B is answered with what that turn alone used.
+  const last = Date.now() + 1;
+  await f.write(...used(next, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(3, last));
+  await r.look({ fresh: true, whole: true });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 3).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+  assert.equal(out.filter(m => m.id === 2 || m.id === 3).length, 2, 'each prompt is answered once');
+});
+
+// The same two prompts with their answers in the other order — A's own answer first, B's immediate one behind it —
+// each answered once with what its own turn used: the order the receipts arrive in moves no turn's usage to another
+// prompt's answer.
+test('receipts in order: each prompt is answered once, with the usage of its own turn alone', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 12, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }));
+  await new Promise(resolve => setTimeout(resolve, 2));
+  prompt(3);
+  const next = Date.now();
+  await f.write(ended(2, next), ...begin(3, next, { kind: 'user' }));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 12, inputTokens: 12, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.some(m => m.id === 3), false, 'B waits for the turn that runs it');
+  const last = Date.now() + 1;
+  await f.write(...used(next, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(3, last));
+  await r.look({ fresh: true, whole: true });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 3).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+  assert.equal(out.filter(m => m.id === 2 || m.id === 3).length, 2, 'each prompt is answered once');
+});
+
 // What an answer says of its own usage Coda reads as its normalizeTurnUsage does: kept as it is where Coda accepts
 // it, told from the wire where Coda drops it. The samples' outcomes are the real normalizer's, cross-checked against
 // Coda's own domain/usage.mjs.
