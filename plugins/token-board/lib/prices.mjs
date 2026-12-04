@@ -10,9 +10,10 @@ export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main
 export const OFFICIAL_PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai', 'deepseek', 'moonshot', 'zai', 'dashscope', 'mistral'];
 // LiteLLM 价目表里说明各字段写法的占位条目，不是型号。
 const PLACEHOLDER = 'sample_spec';
-// 按型号名补厂商前缀试时的顺序（anthropic、openai 的键没有前缀）。
-const KEY_PREFIXES = ['gemini/', 'xai/', 'deepseek/', 'moonshot/', 'zai/', 'dashscope/', 'mistral/'];
 const DATE_SUFFIX = /(?:[-@]\d{8}|-\d{4}-\d{2}-\d{2})$/;
+// 榜上的型号名跟供应商无关。对价时只看各家价目表键自己写下的最后一段，大小写折成同一种；不把厂商前缀拼到名字上试。
+const fold = name => name.toLowerCase();
+const bareOf = name => name.slice(name.lastIndexOf('/') + 1);
 
 // 每 Token 美元 → 每百万 Token 美元（去掉浮点尾巴）；不是非负数就是 null。
 const perMillion = value => (typeof value === 'number' && value >= 0 ? Number((value * 1e6).toPrecision(10)) : null);
@@ -35,10 +36,11 @@ function median(values) {
 }
 
 /**
- * 转售商兜底价：按官方表（officialTable 的结果）走完 resolvePrice 的四步仍查不到的型号名（键里最后一个 `/` 之后的部分），
+ * 转售商兜底价：按官方表（officialTable 的结果）走完 resolvePrice 仍查不到的型号名（键里最后一个 `/` 之后的部分），
  * 取各家转售商报价的中位数。input、output 都有价的条目才算数；同一家（litellm_provider）常按区域各报一条、多是在基础价上加价，
  * 所以同一型号同一家先合成一条，每项取这家的最低价；再跨家四项各取各的中位数，缓存价缺失的那家不参与那一项，全都缺就按 0。
- * 键是这个裸型号名：resolvePrice 查原名各步都没命中时，去前缀那一步正好落到这里（别名是精确全名匹配，裸名不含 `/`，不会落到别名上）。
+ * 键是这个裸型号名的小写：resolvePrice 按各家公布的最后一段对上时，大小写不同的写法（`GLM-5.4` 与 `glm-5.4`）是同一个型号。
+ * 官方已经公布了这个型号（含大小写不同）就不再兜底。别名是精确全名匹配，不会落到这里的裸名上。
  */
 export function resaleTable(raw, official) {
   const quotes = new Map();
@@ -46,7 +48,8 @@ export function resaleTable(raw, official) {
     if (key === PLACEHOLDER || !entry || OFFICIAL_PROVIDERS.includes(entry.litellm_provider)) continue;
     const quote = [entry.input_cost_per_token, entry.output_cost_per_token, entry.cache_read_input_token_cost, entry.cache_creation_input_token_cost].map(perMillion);
     if (quote[0] === null || quote[1] === null) continue;
-    const bare = key.slice(key.lastIndexOf('/') + 1);
+    const bare = fold(bareOf(key));
+    if (!bare || resolvePrice(bare, official)) continue;
     if (!quotes.has(bare)) quotes.set(bare, new Map());
     const byProvider = quotes.get(bare), seen = byProvider.get(entry.litellm_provider);
     byProvider.set(entry.litellm_provider, seen ? seen.map((value, field) => (value === null ? quote[field] : quote[field] === null ? value : Math.min(value, quote[field]))) : quote);
@@ -65,17 +68,49 @@ export function priceTable(raw) {
   return { ...official, ...resaleTable(raw, official) };
 }
 
+// 同一张表反复查（一次计价要过全部用过的型号）。键是表对象本身，表换了自然失效。
+const indexes = new WeakMap();
+function indexOf(table) {
+  let found = indexes.get(table);
+  if (found) return found;
+  found = new Map();
+  for (const key of Object.keys(table)) {
+    const tail = fold(bareOf(key));
+    if (!tail) continue;
+    const list = found.get(tail);
+    if (list) list.push(key);
+    else found.set(tail, [key]);
+  }
+  indexes.set(table, found);
+  return found;
+}
+
+// 多家用同一段型号名公布时：白名单厂商按 OFFICIAL_PROVIDERS 的顺序（zai 先于 dashscope），没有前缀的官方键次之，其余最后；同档优先大小写与查询一致的。
+function rankOf(key, queryTail) {
+  const slash = key.indexOf('/'), provider = slash === -1 ? '' : key.slice(0, slash);
+  const at = OFFICIAL_PROVIDERS.indexOf(provider);
+  const band = at !== -1 ? at : slash === -1 ? OFFICIAL_PROVIDERS.length : OFFICIAL_PROVIDERS.length + 1;
+  return band * 2 + (bareOf(key) === queryTail ? 0 : 1);
+}
+
 function lookup(name, table) {
-  const bare = name.slice(name.lastIndexOf('/') + 1);
-  const key = [name, bare, ...KEY_PREFIXES.map(prefix => prefix + bare)].find(candidate => Object.hasOwn(table, candidate));
-  return key === undefined ? null : table[key];
+  if (Object.hasOwn(table, name)) return table[name];
+  const queryTail = bareOf(name);
+  const keys = indexOf(table).get(fold(queryTail));
+  if (!keys) return null;
+  let best = null, bestRank = Infinity;
+  for (const key of keys) {
+    const rank = rankOf(key, queryTail);
+    if (rank < bestRank || (rank === bestRank && (best === null || key < best))) { best = key; bestRank = rank; }
+  }
+  return best === null ? null : table[best];
 }
 
 // 型号别名：本机 Agent 上报的型号名 → LiteLLM 公开价目表里等价的公开型号名，只做精确全名匹配。
 // Kimi Code 本机的模型 ID 与公开表不同名：k3、k3-256k（256K 内同模型结果）、k3.1-pro、k3.1-pro-highspeed 对应 moonshot 官方条目，
 // 目标写全键锁定到 moonshot，别的白名单厂商若有同名条目不取；kimi-for-coding（K2.8 Preview）与 kimi-for-coding-highspeed
 // （K2.7 Code HighSpeed）没有官方条目，目标是转售商报价的裸名（resaleTable 的键）。内置快照没有对应价时查不到、照旧未计价。
-// 别名只在上面的原路径查不到时才试，目标键精确查表，缺失就是 null，不走去前缀、加厂商前缀的兜底。
+// 别名只在上面的原路径查不到时才试，目标键精确查表，缺失就是 null，不走裸型号名那一档。
 const MODEL_ALIASES = {
   'kimi-code/kimi-for-coding': 'kimi-k2.8-preview',
   'kimi-code/kimi-for-coding-highspeed': 'kimi-k2.7-code-highspeed',
@@ -87,8 +122,10 @@ const MODEL_ALIASES = {
 
 /**
  * 型号名 → `[input, output, cacheRead, cacheWrite]`（每百万 Token 美元）；查不到是 null，不猜。依次试，命中就停：
- * ① 精确匹配表里的键；② 去掉最后一个 `/` 之前的前缀再精确匹配；③ 对去掉前缀的名字依次加厂商前缀试；④ 去掉日期后缀后再来一遍 ①～③；
- * ⑤ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～③ 的兜底）。
+ * ① 精确匹配表里的键；② 取最后一个 `/` 之后的型号名，对上各家键里已经写下的同一段（大小写不同算同一个；
+ *    多家都写了时按 OFFICIAL_PROVIDERS 的顺序，没有前缀的官方键次之）；③ 去掉日期后缀后再来一遍 ①～②；
+ * ④ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～②）。
+ * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。
  */
 export function resolvePrice(name, table) {
   return lookup(name, table)

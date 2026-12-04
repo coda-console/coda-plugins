@@ -30,8 +30,8 @@ export const CURVE_INTERVAL_MS = 60_000;
 export const MIRROR_DEBOUNCE_MS = 800;
 export const PRICE_REFRESH_MS = DAY_MS;
 export const PRICE_TIMEOUT_MS = 60_000;
-// 缓存的价格表是按哪一版规则从价目表筛出来的；规则变了（2：加了转售商兜底价），旧缓存作废，启动就重拉。
-export const PRICE_RULES = 2;
+// 缓存的价格表是按哪一版规则从价目表筛出来的；规则变了就启动重拉（2：转售商兜底价；3：按各家公布的型号名对价，裸名忽略大小写，不再拼厂商前缀）。
+export const PRICE_RULES = 3;
 const CURVE_HOURS = 48;
 // 目录里一条记录不超过 64 KiB（含持有方、ID 等外壳）；replace 一条超限整份都写不进去，所以镜像来的记录按 spec 的序列化大小留足余量。
 const MAX_RECORD_BYTES = 62 * 1024;

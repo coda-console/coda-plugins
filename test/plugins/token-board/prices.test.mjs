@@ -1,4 +1,4 @@
-// 型号价格的纯逻辑：LiteLLM 价目表筛成官方厂商的价格表、型号匹配的四步、价格记录（只含用到的型号、超限裁剪）、各台价格记录的合并、金额与 summarize 上的 cost。
+// 型号价格的纯逻辑：LiteLLM 价目表筛成官方厂商的价格表、按各家公布的型号名计价、价格记录（只含用到的型号、超限裁剪）、各台价格记录的合并、金额与 summarize 上的 cost。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -56,7 +56,7 @@ test('resolvePrice ②：去掉前缀取最后一个 / 之后的部分再精确�
   assert.deepEqual(resolvePrice('coda-models.s-magpie-openai-4795cd5415/group/gpt-6.2-sol', table), [2, 10, 0.1, 2.5]);
 });
 
-test('resolvePrice ③：对去掉前缀的名字依次加厂商前缀试', () => {
+test('resolvePrice ②：裸型号名对上各家键里已经写下的同一段，不再拼厂商前缀', () => {
   assert.deepEqual(resolvePrice('gemini-4-neon', table), [3, 15, 0.15, 0]);
   assert.deepEqual(resolvePrice('grok-4.7', table), [2, 6, 0.5, 0]);
   assert.deepEqual(resolvePrice('opencode-go/grok-4.7', table), [2, 6, 0.5, 0]);
@@ -77,7 +77,7 @@ test('resolvePrice：只有转售商有的、组名、没见过的型号、缺�
   }
 });
 
-test('resaleTable：只给官方四步查不到的型号名兜底，键是裸型号名；同名下有官方价的（含加厂商前缀、去日期后缀才对上的）不兜底', () => {
+test('resaleTable：只给官方查不到的型号名兜底，键是裸型号名的小写；同名下有官方价的（含对上公布的型号名、去日期后缀才对上的）不兜底', () => {
   assert.deepEqual(resaleTable(LITELLM, table), { 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0], 'claude-opus-5-5-bedrock': [8, 80, 0, 0],
     'kimi-k2.8-preview': [1, 4, 0.25, 0], 'kimi-k2.7-code-highspeed': [1.9, 8, 0.38, 0] });
   assert.deepEqual(priceTable(LITELLM), { ...table, ...resaleTable(LITELLM, table) });
@@ -115,6 +115,28 @@ test('resaleTable：同一家转售商按区域报的多条先合成一家（每
   assert.deepEqual(resaleTable(bedrock, {}), { 'amazon.titan-text-lite-v1': [0.15, 0.2, 0.03, 0] }, '只有一家：取它的基础价；缓存价只有区域条目报，也算这家的');
   const two = { ...bedrock, 'other/amazon.titan-text-lite-v1': { litellm_provider: 'other', input_cost_per_token: 2.5e-7, output_cost_per_token: 3e-7 } };
   assert.deepEqual(resaleTable(two, {}), { 'amazon.titan-text-lite-v1': [0.2, 0.25, 0.03, 0] }, '两家：各取一条再取中位数');
+});
+
+test('resolvePrice：大小写不同的裸型号名是同一个；官方写了就用官方的，只有转售商写了才用兜底；写法不同的不算同一个型号', () => {
+  const quote = (provider, input, output, cacheRead) => ({ litellm_provider: provider, mode: 'chat', input_cost_per_token: input, output_cost_per_token: output, cache_read_input_token_cost: cacheRead });
+  const raw = {
+    'zai/glm-5.2': quote('zai', 1.4e-6, 4.4e-6, 2.6e-7),
+    'dashscope/glm-5.2': quote('dashscope', 1.4e-6, 4.4e-6, 2.8e-7),
+    'baseten/zai-org/GLM-5.4': quote('baseten', 1.4e-6, 4.4e-6, 1.4e-7),
+    'nebius/zai-org/GLM-5.4': quote('nebius', 1.4e-6, 4.4e-6, 2.6e-7),
+    'scx-ai/GLM-5.4': quote('scx-ai', 1.4e-6, 4.4e-6, 2.6e-7),
+    'mistral/zai-glm-5-4': quote('mistral', 1.4e-6, 4.4e-6, 1.4e-7),
+  };
+  const full = priceTable(raw);
+  assert.deepEqual(resolvePrice('glm-5.2', full), [1.4, 4.4, 0.26, 0], '两家官方都写了 glm-5.2，取白名单里更靠前的 zai');
+  assert.deepEqual(resolvePrice('GLM-5.2', full), [1.4, 4.4, 0.26, 0]);
+  assert.deepEqual(full['glm-5.4'], [1.4, 4.4, 0.26, 0], '三家转售的 GLM-5.4 折成小写裸名，缓存读取中位数');
+  for (const name of ['glm-5.4', 'GLM-5.4', 'opencode-go/glm-5.4']) assert.deepEqual(resolvePrice(name, full), [1.4, 4.4, 0.26, 0], name);
+  assert.deepEqual(resolvePrice('zai-glm-5-4', full), [1.4, 4.4, 0.14, 0], 'Mistral 公布的是另一段名字');
+  assert.equal(resolvePrice('glm-5.4', priceTable({ 'mistral/zai-glm-5-4': quote('mistral', 1.4e-6, 4.4e-6, 1.4e-7) })), null);
+  const withOfficial = priceTable({ ...raw, 'zai/glm-5.4': quote('zai', 1.4e-6, 4.4e-6, 2.6e-7) });
+  assert.equal(withOfficial['glm-5.4'], undefined, '官方公布了就不再做转售兜底');
+  assert.deepEqual(resolvePrice('glm-5.4', withOfficial), [1.4, 4.4, 0.26, 0]);
 });
 
 test('resolvePrice（官方价加兜底价）：官方价优先，转售商同名的报价不取；只有转售商报价的按兜底价，去前缀、去日期后缀照样对得上；都没有仍是 null', () => {
@@ -163,7 +185,7 @@ test('resolvePrice ⑤：原名各步命中就不用别名；别名只认精确�
 });
 
 test('resolvePrice ⑤：四个 K3 系列 ID 锁定 moonshot 官方条目，其他白名单厂商的同名报价不取', () => {
-  // deepseek 在加厂商前缀的顺序里排在 moonshot 之前：别名目标若是裸名，第 ③ 步会撞上它的同名条目；目标是全键，第 ① 步直接命中 moonshot
+  // 裸名会命中白名单里更靠前的 deepseek 同名条目；别名目标是全键，精确命中 moonshot
   const clash = {
     'deepseek/kimi-k3': [8, 8, 8, 8],
     'deepseek/kimi-k3.1-pro': [9, 9, 9, 9],
