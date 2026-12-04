@@ -195,7 +195,7 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把本机的 Agent 借给好友
 
-coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。当前版本要求 Coda API Level 50。好友 Agent 网关仍使用 `coda/agent@1` 的 `lend` 权限组和 `coda/agent-gateway@1` 的六条流。
+coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里。Claude 的每份授权按好友昵称列出，由本机 Magpie 代理。当前版本要求 Coda API Level 52。其他网关 Agent 使用 `coda/agent@1` 的 `lend` 权限组和 `coda/agent-gateway@1` 的六条流。
 - **Antigravity 的要求**：这里借出 Coda 自己提供的 [Antigravity](../antigravity/README.md#借给好友)。出借端须是 macOS。Linux 等出借端不会列出 Antigravity，也会拒绝旧授权打开连接。借出的 Agent 使用机主当前账号与额度，能读取自己的出借登录态，所以只借给信任的好友。借用端无需安装 Antigravity。
 - **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。
   每行的状态都取自 `agents.list`，不另存：「使用中」（这份授权在好友桥上此刻有开着的 `acp-out`，行下写「使用中 · Agent · 好友机器」）、「目录待同步」（`catalog_pending`，写原因）、「清理没完成」（撤了而 `forget` 没做成，写原因；重放做成了就不再列）、「可用」。详情开着时每 5 秒重读一次。

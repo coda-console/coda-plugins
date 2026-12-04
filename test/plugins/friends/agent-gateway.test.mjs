@@ -711,3 +711,22 @@ test('an older holder can still advertise Claude but the borrowed Agent gateway 
   await assert.rejects(b.open('acp-out', { target: targetId(H, oldGrant), participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
   assert.deepEqual(b.opened, []);
 });
+
+test('each MCP Claude grant appears under the existing nickname and cannot use the remote project route', async t => {
+  const { net, h, b } = await setup(t);
+  const { grant } = await h.self['agents.grant']({ machine: B, agent: AGY });
+  const record = net.records.find(entry => entry.kind === KIND_AGENTS && entry.author === H);
+  const claudeGrants = ['b493d125-65a2-4bc6-866a-4a729b4f6172', '094ee996-27b1-435d-a86c-2ac704ea30a5'];
+  for (const grant of claudeGrants)
+    record.body.agents.push({ grant, spec: { ...primarySpec(), agent: 'claude-sdk', title: 'Claude', plugin: 'claude', friendMcp: true } });
+  await b.gateway.refresh();
+  const targets = await targetsOf(b), local = targets.filter(target => target.id !== targetId(H, grant));
+  assert.deepEqual(local.map(target => target.id).sort(), claudeGrants.map(id => targetId(H, id)).sort());
+  for (const target of local) {
+    assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
+    assert.deepEqual(target.spec, { agent: 'magpie-friend-claude', title: 'Claude', plugin: 'magpie', defaultModel: '', models: [], modes: [] });
+    await assert.rejects(b.open('acp-out', { target: target.id, participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
+  }
+  assert.deepEqual([...b.gateway.claude().keys()].sort(), local.map(target => target.id).sort());
+  assert.deepEqual(b.opened, []);
+});

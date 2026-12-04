@@ -6,7 +6,7 @@
   "icon": { "symbol": "bird.fill", "color": "indigo" },
   "version": "1.9.1",
   "engines": {
-    "coda": 50
+    "coda": 52
   },
   "categories": ["模型与账号"],
   "extensionDependencies": ["friends"],
