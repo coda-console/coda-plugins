@@ -3,10 +3,14 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "engines": {
     "coda": 42
   },
+  "main": "friend-runtime.mjs",
+  "activationEvents": ["onStartupFinished"],
+  "optionalUses": { "friends/agent-bridge@1": ["mcp-local"] },
+  "dependencies": { "@coda-console/protocol": "6.42.0" },
   "categories": ["Agent"],
   "contributes": {
     "agents": [
@@ -35,7 +39,69 @@
         "setupHint": "请在「资源」里为运行机添加 Antigravity。"
       }
     ],
+    "protocols": [
+      {
+        "name": "antigravity/friend-runtime@1",
+        "title": "Antigravity 好友借用运行时",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {
+          "forget": {
+            "input": {
+              "type": "object",
+              "properties": {
+                "grant": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+                }
+              },
+              "required": [
+                "grant"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        },
+        "streams": {
+          "session": {
+            "shape": "http",
+            "subprotocol": "coda-antigravity-acp/1",
+            "input": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "session": {
+            "title": "启动和关闭受限的 Antigravity 好友借用会话",
+            "read": true,
+            "operations": [
+              "forget"
+            ],
+            "streams": [
+              "session"
+            ]
+          }
+        }
+      }
+    ],
     "protocolImplementations": [
+      "antigravity/friend-runtime@1",
       {
         "kind": "coda/resource@1",
         "commands": {
@@ -73,6 +139,7 @@
   "files": [
     "agent",
     "scripts",
-    "icons"
+    "icons",
+    "friend-runtime.mjs"
   ]
 }

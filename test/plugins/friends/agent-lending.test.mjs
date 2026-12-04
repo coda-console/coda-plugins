@@ -14,7 +14,6 @@ import { AGENT, BRIDGE, createLending } from '../../../plugins/friends/lib/agent
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, agentsId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
-import { fileResponse, pushedBody, ranged } from './agent-streams.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const ACCORD = 'coda/accord@1';
@@ -23,6 +22,7 @@ const key = c => `ed25519:${c.repeat(64)}`;
 const MK = key('c'), F1 = key('1'), F2 = key('2'), F3 = key('3'), F1M = key('4'), F2M = key('5'), F3M = key('6'), STRANGER = key('9');
 const FRIENDS = [{ node: 'n1', author: F1, bound: true, machine: F1M, certified: true }, { node: 'n2', author: F2, bound: true, machine: F2M, certified: false },
   { node: 'n3', author: F3, bound: false, machine: F3M, certified: true }];
+const AGY_RUNTIME = 'antigravity/friend-runtime@1';
 const CLAUDE = 'agent-claude', PRIMARY = 'agent-primary', CODEX = 'agent-codex', AGY = 'agent-antigravity';
 const PARTICIPANT = '11111111-1111-4111-8111-111111111111', CONNECTION = '22222222-2222-4222-8222-222222222222', TURN = '33333333-3333-4333-8333-333333333333';
 const FORGED = '44444444-4444-4444-8444-444444444444';
@@ -108,7 +108,8 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
   const store = createRpcStore(dir), lend = lendingFake(store), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
   const watchers = new Set(), ticks = [];
   const coda = { ...host.coda,
-    list: async (kind, options) => kind === AGENT ? structuredClone([...agents.values()]) : kind === 'claude/friend-runtime@1' && runtime ? [runtime] : host.coda.list(kind, options),
+    list: async (kind, options) => kind === AGENT ? structuredClone([...agents.values()]) : kind === 'claude/friend-runtime@1' && runtime ? [runtime]
+        : kind === AGY_RUNTIME ? [{ kind, id: 'agy-native', local: true, plugin: 'antigravity' }] : host.coda.list(kind, options),
     stream: async (kind, name, fn) => { if (streamError?.name === name) throw streamError.error; return host.coda.stream(kind, name, fn); },
     get: async ref => {
       if (ref.kind === ACCORD) return accord.get();
@@ -117,7 +118,7 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
       return structuredClone(agents.get(ref.id));
     },
     query: accord.query,
-    call: (ref, operation, input) => ref.kind === ACCORD ? accord.call(ref, operation, input) : (assert.deepEqual([ref.kind, operation], [ref.kind === runtime?.kind ? runtime.kind : AGENT, 'forget']), lend.forget(ref, input)),
+    call: (ref, operation, input) => ref.kind === ACCORD ? accord.call(ref, operation, input) : (assert.deepEqual([ref.kind, operation], [[runtime?.kind, AGY_RUNTIME].includes(ref.kind) ? ref.kind : AGENT, 'forget']), lend.forget(ref, input)),
     watch: async (kind, listener, options) => {
       if (kind === ACCORD) return accord.watch(kind, listener);
       if (kind !== AGENT) return host.coda.watch(kind, listener, options);
@@ -198,7 +199,7 @@ test('the directed catalog: one record per granted machine, signed by the machin
   const h = await setup(t);
   const first = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
   assert.deepEqual(catalogs(h.accord), [{ author: MK, kind: KIND_AGENTS, id: agentsId(F1M), version: 1, local: true, audience: [F1M],
-    body: { v: 1, holder: MK, grantee: F1M, bridge: h.bridge.id, agents: [{ grant: first.grant, spec: primarySpec() }] } }]);
+    body: { v: 1, holder: MK, grantee: F1M, bridge: h.bridge.id, agents: [{ grant: first.grant, spec: primarySpec({ friendMcp: true }) }] } }]);
   // 同一份再授不重发。
   await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
   assert.equal(h.accord.calls.length, 1);
@@ -237,40 +238,6 @@ test('a grant whose catalog did not go out is on disk but answered as catalog pe
   assert.match(huge.catalogError, /超过上限.*重试也发不出去/);
 });
 
-test('the bridge: the granted machine reaches this machine\'s agent record on each stream with the grant in the query and the rest passed on, bodies both ways as they are', async t => {
-  const h = await setup(t);
-  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
-  const out = await h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M });
-  assert.deepEqual([out.status, out.headers.get('content-type')], [200, 'application/x-ndjson']);
-  const upstream = h.lend.opened.at(-1);
-  assert.deepEqual([upstream.ref, upstream.name, upstream.method, upstream.params], [{ kind: AGENT, id: PRIMARY }, 'acp-out', 'GET', { participant: PARTICIPANT, connection: CONNECTION, grant }]);
-  const reader = out.body.getReader();
-  upstream.push('{"cwd":"/w"}\n');
-  assert.equal(await read(reader), '{"cwd":"/w"}\n');
-  const frame = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n';
-  const wrote = await h.open('acp-in', { grant, connection: CONNECTION }, { machine: F1M, body: frame });
-  assert.equal(wrote.status, 204);
-  assert.deepEqual(h.lend.opened.at(-1), { ref: { kind: AGENT, id: PRIMARY }, name: 'acp-in', params: { connection: CONNECTION, grant }, method: 'POST', contentType: 'application/x-ndjson', body: frame });
-  upstream.push('{"jsonrpc":"2.0","id":1,"result":{}}\n');
-  assert.equal(await read(reader), '{"jsonrpc":"2.0","id":1,"result":{}}\n');
-  // 项目的两条：请求体原样上去、结果原样下来。
-  assert.equal((await h.open('project-in', { grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M, body: 'bundle-bytes' })).status, 204);
-  assert.deepEqual([h.lend.opened.at(-1).params, h.lend.opened.at(-1).body], [{ participant: PARTICIPANT, turn: TURN, grant }, 'bundle-bytes']);
-  const results = await h.open('project-out', { grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M });
-  const given = h.lend.opened.at(-1);
-  assert.deepEqual([given.name, given.params], ['project-out', { participant: PARTICIPANT, turn: TURN, grant }]);
-  given.push('result-');
-  given.push('bundle');
-  given.close();
-  assert.equal(await results.text(), 'result-bundle');
-  // 上游开流的拒绝原样交回（如名额被别的好友占着）。
-  h.lend.refuse = fail('conflict', '这台的 Agent 正借给别人用');
-  await assert.rejects(h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'conflict' });
-  h.lend.refuse = null;
-  await reader.cancel();
-  await until(() => h.lending.streams() === 0, '流都放手');
-});
-
 test('the bridge refuses, before opening anything, a machine the grant is not for, a forged grant, another machine\'s grant, a stranger and a caller that is no friend', async t => {
   const h = await setup(t);
   const { grant: mine } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
@@ -301,7 +268,7 @@ test('the bridge refuses, before opening anything, a machine the grant is not fo
 test('cancel and disconnect pass both ways: the reader cancelling cancels the agent\'s stream, the caller leaving aborts it, and the agent\'s stream breaking breaks the reader', async t => {
   const h = await setup(t);
   const { grant } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
-  const params = { grant, participant: PARTICIPANT, connection: CONNECTION };
+  const params = { grant, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED };
   // 读的一方取消。
   const first = (await h.open('acp-out', params, { machine: F1M })).body.getReader();
   const one = h.lend.opened.at(-1);
@@ -320,95 +287,10 @@ test('cancel and disconnect pass both ways: the reader cancelling cancels the ag
   await until(() => h.lending.streams() === 0, '流都放手');
 });
 
-const ATTACHMENT = '66666666-6666-4666-8666-666666666666';
-test('attachment-in through the bridge: the bytes go up as they come, not read whole first, and the holder\'s answer — 200 with its path, or a refusal — comes back as it is', async t => {
-  const h = await setup(t);
-  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
-  const params = { grant, participant: PARTICIPANT, attachment: ATTACHMENT, name: '报告 v2.pdf' };
-  h.lend.respond = async (call, { body }) => {
-    call.body = new Uint8Array(await new Response(body).arrayBuffer());
-    return Response.json({ path: '/tmp/coda/attachments/报告 v2.pdf' });
-  };
-  const upload = pushedBody();
-  upload.push(new Uint8Array([0, 1, 2]));
-  const answered = h.open('attachment-in', params, { machine: F1M, body: upload.stream, headers: { 'content-type': 'application/octet-stream' } });
-  // 持有方的流已经开了，请求体还没收尾：没有整块读进来再转。
-  await until(() => h.lend.opened.length === 1, '持有方的流开了');
-  const upstream = h.lend.opened[0];
-  assert.deepEqual([upstream.ref, upstream.name, upstream.method, upstream.params, upstream.contentType], [{ kind: AGENT, id: PRIMARY }, 'attachment-in', 'POST',
-    { participant: PARTICIPANT, attachment: ATTACHMENT, name: '报告 v2.pdf', grant }, 'application/octet-stream']);
-  assert.equal(upstream.body, undefined);
-  upload.push(new Uint8Array([255, 254]));
-  upload.close();
-  const response = await answered;
-  assert.deepEqual([response.status, response.headers.get('content-type')], [200, 'application/json']);
-  assert.deepEqual(await response.json(), { path: '/tmp/coda/attachments/报告 v2.pdf' });
-  assert.deepEqual([...upstream.body], [0, 1, 2, 255, 254]);
-  // 持有方的拒绝原样交回。
-  for (const code of ['invalid_input', 'conflict']) {
-    h.lend.refuse = fail(code, `拒绝：${code}`);
-    await assert.rejects(h.open('attachment-in', params, { machine: F1M, body: 'x' }), error => error.code === code && error.message === `拒绝：${code}`);
-  }
-  h.lend.refuse = null;
-  await until(() => h.lending.streams() === 0, '流都放手');
-});
-
-test('file-out through the bridge: the caller\'s Range goes to the holder, and 200, 206 and 416 come back with their Content-Range, Content-Length and Accept-Ranges; refusals come back as they are; the old streams still pass only Content-Type', async t => {
-  const h = await setup(t);
-  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
-  const params = { grant, participant: PARTICIPANT, path: '/project/src/a b.txt' };
-  h.lend.respond = call => fileResponse(call.range);
-  const whole = await h.open('file-out', params, { machine: F1M });
-  assert.deepEqual(ranged(whole), [200, 'application/octet-stream', null, '16', 'bytes']);
-  assert.equal(await whole.text(), '0123456789abcdef');
-  assert.deepEqual([h.lend.opened.at(-1).name, h.lend.opened.at(-1).params, h.lend.opened.at(-1).range], ['file-out', { participant: PARTICIPANT, path: '/project/src/a b.txt', grant }, undefined]);
-  const part = await h.open('file-out', params, { machine: F1M, headers: { range: 'bytes=2-5' } });
-  assert.equal(h.lend.opened.at(-1).range, 'bytes=2-5');
-  assert.deepEqual(ranged(part), [206, 'application/octet-stream', 'bytes 2-5/16', '4', 'bytes']);
-  assert.equal(await part.text(), '2345');
-  const tail = await h.open('file-out', params, { machine: F1M, headers: { range: 'bytes=-3' } });
-  assert.deepEqual([...ranged(tail), await tail.text()], [206, 'application/octet-stream', 'bytes 13-15/16', '3', 'bytes', 'def']);
-  const past = await h.open('file-out', params, { machine: F1M, headers: { range: 'bytes=99-' } });
-  assert.deepEqual([...ranged(past), await past.text()], [416, null, 'bytes */16', null, null, '']);
-  for (const code of ['invalid_input', 'forbidden', 'not_found', 'conflict']) {
-    h.lend.refuse = fail(code, `拒绝：${code}`);
-    await assert.rejects(h.open('file-out', params, { machine: F1M }), error => error.code === code && error.message === `拒绝：${code}`);
-  }
-  h.lend.refuse = null;
-  // 老的流照旧：Range 不带过去，应答只带回 Content-Type。
-  h.lend.respond = () => fileResponse('bytes=0-1');
-  const results = await h.open('project-out', { grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M, headers: { range: 'bytes=0-1' } });
-  assert.equal(h.lend.opened.at(-1).range, undefined);
-  assert.deepEqual(ranged(results), [206, 'application/octet-stream', null, null, null]);
-  await results.text();
-  await until(() => h.lending.streams() === 0, '流都放手');
-});
-
-test('cancel passes on the new streams too: the reader of file-out cancelling cancels the holder\'s, the sender of attachment-in leaving aborts it', async t => {
-  const h = await setup(t);
-  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
-  const reader = (await h.open('file-out', { grant, participant: PARTICIPANT, path: '/project/big' }, { machine: F1M })).body.getReader();
-  const reading = h.lend.opened.at(-1);
-  reading.push('first');
-  assert.equal(await read(reader), 'first');
-  await reader.cancel();
-  await until(() => reading.canceled, '持有方的 file-out 被取消');
-  // 送附件的一方中途走了：持有方那条随之中止（持有方一直收着，直到开流的 signal 响了才以它的原因结束，同 coda.openStream）。
-  h.lend.respond = (_call, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
-  const leaving = new AbortController(), upload = pushedBody();
-  upload.push(new Uint8Array([1]));
-  const sending = h.open('attachment-in', { grant, participant: PARTICIPANT, attachment: ATTACHMENT, name: 'a' }, { machine: F1M, body: upload.stream, signal: leaving.signal });
-  await until(() => h.lend.opened.at(-1).name === 'attachment-in', '持有方的 attachment-in 开了');
-  leaving.abort();
-  await until(() => h.lend.opened.at(-1).aborted, '持有方的 attachment-in 被中止');
-  await sending.catch(() => {});
-  await until(() => h.lending.streams() === 0, '流都放手');
-});
-
 test('revoking: the grant is on disk as revoked, the streams it carries are aborted, then forget is called with its grant on its agent record; new connections are refused and the catalog withdrawn', async t => {
   const h = await setup(t);
   const { grant } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
-  const reader = (await h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M })).body.getReader();
+  const reader = (await h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED }, { machine: F1M })).body.getReader();
   const live = h.lend.opened.at(-1);
   live.push('{"cwd":"/w"}\n');
   await read(reader);
@@ -416,7 +298,7 @@ test('revoking: the grant is on disk as revoked, the streams it carries are abor
   assert.equal(revoked.status, 'revoked');
   assert.equal(live.aborted, true, 'the stream it carried is aborted');
   await assert.rejects(reader.read());
-  assert.deepEqual(h.lend.forgets, [{ ref: { kind: AGENT, id: PRIMARY }, input: { grant }, revokedFirst: true }]);
+  assert.deepEqual(h.lend.forgets, [{ ref: { kind: AGY_RUNTIME, id: 'agy-native' }, input: { grant }, revokedFirst: true }]);
   assert.equal(h.lending.streams(), 0);
   await assert.rejects(h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' });
   assert.equal(h.lend.opened.length, 1, 'nothing new reached the agent record');
@@ -445,7 +327,7 @@ test('forget on an agent record that is gone is taken as done; another failure i
   h.lending.stop();
   // 重启：同一个状态目录，两份已撤的各重放一次。
   const again = await setup(t, { dir: h.dir });
-  assert.deepEqual(again.lend.forgets.map(one => one.input.grant).sort(), [gone, failing].sort());
+  assert.deepEqual([...new Set(again.lend.forgets.map(one => one.input.grant))].sort(), [gone, failing].sort());
   assert.ok(again.lend.forgets.every(one => one.revokedFirst));
   assert.deepEqual((await again.self['agents.list']()).grants.map(one => one.status), ['revoked', 'revoked']);
 });
@@ -454,12 +336,12 @@ test('removing the last channel to a granted machine revokes its grants as a rev
   const h = await setup(t);
   const { grant } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
   const { grant: other } = await h.self['agents.grant']({ machine: F2M, agent: PRIMARY });
-  const params = { grant, participant: PARTICIPANT, connection: CONNECTION };
+  const params = { grant, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED };
   const reader = (await h.open('acp-out', params, { machine: F1M })).body.getReader();
   const live = h.lend.opened.at(-1);
   await h.accord.setFriends(FRIENDS.filter(friend => friend.node !== 'n1'));
   await until(() => h.lend.forgets.length === 1 && catalogs(h.accord).length === 1, 'F1M 的授权撤掉、目录撤回');
-  assert.deepEqual(h.lend.forgets, [{ ref: { kind: AGENT, id: PRIMARY }, input: { grant }, revokedFirst: true }]);
+  assert.deepEqual(h.lend.forgets, [{ ref: { kind: AGY_RUNTIME, id: 'agy-native' }, input: { grant }, revokedFirst: true }]);
   assert.equal(live.aborted, true, 'the stream it carried is aborted');
   await assert.rejects(reader.read());
   assert.deepEqual(catalogs(h.accord).map(r => r.audience), [[F2M]]);
@@ -483,7 +365,7 @@ test('a machine still on another channel keeps its grants when one of its channe
   assert.deepEqual(h.lend.forgets.map(one => one.input.grant), [other]);
   assert.deepEqual(catalogs(h.accord).map(r => r.audience), [[F1M]]);
   assert.equal((await h.self['agents.list']()).grants.find(one => one.grant === grant).status, 'available');
-  assert.equal((await h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M })).status, 200);
+  assert.equal((await h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED }, { machine: F1M })).status, 200);
 });
 
 test('a bridge that did not start grants nothing: agents.grant is refused with the start failure, nothing written or published; list and revoke still work', async t => {
@@ -515,17 +397,18 @@ test('an agent watch that failed is logged and retried by the timer; once it is 
   await until(() => model() === 'haiku', '订阅上之后目录跟上');
 });
 
-test('Antigravity may be lent: listed, granted to a bound friend\'s machine, its catalog carries its spec as given (models and modes kept), and the bridge opens its agent record with the grant', async t => {
+test('Antigravity upgrades an existing grant in place and rejects the project and file streams', async t => {
   const h = await setup(t);
-  assert.deepEqual(await h.self['agents.targets'](), [{ id: PRIMARY, title: 'Antigravity 测试实例' }, { id: AGY, title: 'Antigravity' }]);
-  const granted = await h.self['agents.grant']({ machine: F1M, agent: AGY });
-  assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, agent: AGY, createdAt: 0, status: 'available' });
-  assert.deepEqual(catalogs(h.accord), [{ author: MK, kind: KIND_AGENTS, id: agentsId(F1M), version: 1, local: true, audience: [F1M],
-    body: { v: 1, holder: MK, grantee: F1M, bridge: h.bridge.id, agents: [{ grant: granted.grant, spec: antigravitySpec() }] } }]);
-  const out = await h.open('acp-out', { grant: granted.grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M });
-  assert.deepEqual([out.status, out.headers.get('content-type')], [200, 'application/x-ndjson']);
-  const upstream = h.lend.opened.at(-1);
-  assert.deepEqual([upstream.ref, upstream.name, upstream.params], [{ kind: AGENT, id: AGY }, 'acp-out', { participant: PARTICIPANT, connection: CONNECTION, grant: granted.grant }]);
+  const { entry } = await h.store.addAgentGrant({ holder: { machine: MK }, grantee: F1M, agent: AGY, createdAt: 1 });
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: AGY });
+  assert.equal(grant, entry.id);
+  assert.deepEqual(catalogs(h.accord)[0].body.agents, [{ grant, spec: antigravitySpec({ friendMcp: true }) }]);
+  const request = { grant, participant: PARTICIPANT, connection: CONNECTION };
+  await assert.rejects(h.open('acp-out', request, { machine: F1M }), { code: 'unsupported', message: /更新 Friends 和 Magpie/ });
+  await assert.rejects(h.open('project-in', { grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M, body: 'bundle' }), { code: 'forbidden' });
+  const out = await h.open('acp-out', { ...request, callback: FORGED }, { machine: F1M });
+  assert.equal(out.status, 200);
+  assert.deepEqual(h.lend.opened.at(-1).ref, { kind: AGY_RUNTIME, id: 'agy-native' });
   await out.body.cancel();
   await until(() => h.lending.streams() === 0, '流都放手');
 });
@@ -549,7 +432,7 @@ test('the lendable pair is exact: a record of another plugin, a plugin and agent
   }
   // 再正常授出一条合法的 Antigravity 给同一台：这次目录真的重算，签出的目录只能有这一条，无效的几份都被滤掉。
   const { grant: legal } = await h.self['agents.grant']({ machine: F1M, agent: AGY });
-  assert.deepEqual(catalogs(h.accord).map(r => [r.audience, r.body.agents]), [[[F1M], [{ grant: legal, spec: antigravitySpec() }]]]);
+  assert.deepEqual(catalogs(h.accord).map(r => [r.audience, r.body.agents]), [[[F1M], [{ grant: legal, spec: antigravitySpec({ friendMcp: true }) }]]]);
   for (const grant of forged) await assert.rejects(h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' }, grant);
   assert.deepEqual(h.lend.opened, []);
 });
@@ -559,16 +442,16 @@ test('revoking one of a friend machine\'s lent agents: its streams are aborted a
   const { grant: first } = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
   const { grant: agy } = await h.self['agents.grant']({ machine: F1M, agent: AGY });
   assert.deepEqual(catalogs(h.accord)[0].body.agents.map(one => one.grant).sort(), [first, agy].sort());
-  const reader = (await h.open('acp-out', { grant: agy, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M })).body.getReader();
+  const reader = (await h.open('acp-out', { grant: agy, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED }, { machine: F1M })).body.getReader();
   const live = h.lend.opened.at(-1);
   await h.self['agents.revoke']({ grant: agy });
   assert.equal(live.aborted, true, 'the Antigravity stream is aborted');
   await assert.rejects(reader.read());
-  assert.deepEqual(h.lend.forgets, [{ ref: { kind: AGENT, id: AGY }, input: { grant: agy }, revokedFirst: true }]);
+  assert.deepEqual(h.lend.forgets, [{ ref: { kind: AGY_RUNTIME, id: 'agy-native' }, input: { grant: agy }, revokedFirst: true }]);
   assert.deepEqual(catalogs(h.accord)[0].body.agents.map(one => one.grant), [first]);
   await assert.rejects(h.open('acp-out', { grant: agy, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' });
-  assert.equal((await h.open('acp-out', { grant: first, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M })).status, 200);
-  assert.equal(h.lend.opened.at(-1).ref.id, PRIMARY);
+  assert.equal((await h.open('acp-out', { grant: first, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED }, { machine: F1M })).status, 200);
+  assert.equal(h.lend.opened.at(-1).ref.kind, AGY_RUNTIME);
   assert.deepEqual(h.errors, []);
 });
 
@@ -602,26 +485,33 @@ test('Claude needs the updated plugin and its old Agent grant stays revoked', as
   assert.deepEqual(catalogs(next.accord), []);
 });
 
-test('Claude grants open the plugin runtime and cancel MCP on revoke, with no project stream', async t => {
-  const runtime = { kind: 'claude/friend-runtime@1', id: 'native', local: true, plugin: 'claude' };
-  const h = await setup(t, { platform: 'linux', runtime });
-  const loan = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
-  assert.equal((await h.store.getAgentGrant(loan.grant)).friendMcp, true);
-  assert.equal(catalogs(h.accord)[0].body.agents[0].spec.friendMcp, true);
-  assert.ok((await h.self['agents.targets']()).some(target => target.id === CLAUDE));
-  const input = { grant: loan.grant, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED };
-  await assert.rejects(h.open('acp-out', input, { machine: F2M }), { code: 'forbidden' });
-  await assert.rejects(h.open('project-in', { grant: loan.grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M, body: 'bundle' }), { code: 'forbidden' });
-  const opened = await h.open('acp-out', input, { machine: F1M });
-  const execution = h.lend.opened[0];
-  assert.deepEqual(execution.ref, { kind: runtime.kind, id: runtime.id });
-  assert.equal(execution.name, 'session');
-  assert.equal(execution.params.bridge, h.bridge.id);
-  assert.equal(execution.params.callback, undefined, 'only friends retains the remote destination');
-  await assert.rejects(h.open('mcp-local', { connection: CONNECTION }, { caller: { plugin: 'other' }, body: '{}' }), { code: 'forbidden' });
-  await h.self['agents.revoke']({ grant: loan.grant });
-  assert.equal(execution.aborted, true);
-  assert.equal(h.lend.forgets.at(-1).ref.kind, runtime.kind);
-  await assert.rejects(h.open('mcp-local', { connection: CONNECTION }, { caller: { plugin: 'claude' }, body: '{}' }), { code: 'forbidden' });
-  await opened.body.cancel().catch(() => {});
-});
+for (const [plugin, agent, platform] of [['claude', CLAUDE, 'linux'], ['antigravity', AGY, 'darwin']]) {
+  test(`${plugin} grants open only their runtime and cancel MCP on revoke`, async t => {
+    const runtime = { kind: `${plugin}/friend-runtime@1`, id: plugin === 'claude' ? 'native' : 'agy-native', local: true, plugin };
+    const h = await setup(t, { platform, runtime });
+    const loan = await h.self['agents.grant']({ machine: F1M, agent });
+    assert.equal((await h.store.getAgentGrant(loan.grant)).friendMcp, plugin === 'claude' ? true : undefined);
+    assert.equal(catalogs(h.accord)[0].body.agents[0].spec.friendMcp, true);
+    assert.ok((await h.self['agents.targets']()).some(target => target.id === agent));
+    const input = { grant: loan.grant, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED };
+    await assert.rejects(h.open('acp-out', input, { machine: F2M }), { code: 'forbidden' });
+    await assert.rejects(h.open('project-in', { grant: loan.grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M, body: 'bundle' }), { code: 'forbidden' });
+    const opened = await h.open('acp-out', input, { machine: F1M });
+    const execution = h.lend.opened[0];
+    assert.deepEqual(execution.ref, { kind: runtime.kind, id: runtime.id });
+    assert.equal(execution.name, 'session');
+    assert.equal(execution.params.bridge, h.bridge.id);
+    assert.equal(execution.params.callback, undefined, 'only friends retains the remote destination');
+    await assert.rejects(h.open('mcp-local', { connection: CONNECTION }, { caller: { plugin: 'other' }, body: '{}' }), { code: 'forbidden' });
+    const relay = await h.open('mcp-local', { connection: CONNECTION }, { caller: { plugin }, body: '{}' });
+    assert.equal(relay.status, 204);
+    const callback = h.lend.opened.at(-1);
+    assert.equal(callback.name, 'friend');
+    await h.self['agents.revoke']({ grant: loan.grant });
+    assert.equal(callback.aborted, true);
+    assert.equal(execution.aborted, true);
+    assert.equal(h.lend.forgets.at(-1).ref.kind, runtime.kind);
+    await assert.rejects(h.open('mcp-local', { connection: CONNECTION }, { caller: { plugin }, body: '{}' }), { code: 'forbidden' });
+    await opened.body.cancel().catch(() => {});
+  });
+}

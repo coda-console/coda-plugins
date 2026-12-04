@@ -23,14 +23,14 @@ import { createHash } from 'node:crypto';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { BRIDGE, BRIDGE_STREAMS, WRITES, passHeaders, isClaudeAgent } from './agent-lending.mjs';
+import { BRIDGE, BRIDGE_STREAMS, WRITES, passHeaders, isClaudeAgent, isAntigravityAgent } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
 import { KIND_AGENTS, isAuthor, machineOf, verifyAgents } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const GATEWAY = 'coda/agent-gateway@1', GATEWAY_KEY = 'local', MAX_TARGETS = 500;
-const CLAUDE_PROXY = 'magpie-friend-claude';
+const CLAUDE_PROXY = 'magpie-friend-claude', ANTIGRAVITY_PROXY = 'magpie-friend-antigravity';
 
 const sha256 = text => createHash('sha256').update(text).digest('hex');
 /** 目标号：sha256("friends/agent-target\0" + 持有机钥匙 + "\0" + 授权号) 排成小写 UUID（版本位 4、变体位 a）。 */
@@ -56,7 +56,7 @@ const keysAre = (value, keys) => value !== null && typeof value === 'object' && 
 /** `pages`、`onAccord`：网关的翻页读取与 Accord 变化通知。 */
 export function createAgentGateway(coda, { pages, onAccord, timers = globalThis, pollMs = POLL_MS, log = text => console.error(text) } = {}) {
   let stopped = false, timer = null, chain = Promise.resolve(), gatewayId = null, owner = null, written = null;
-  let current = { targets: [], routes: new Map(), revision: revisionOf([]) };
+  let current = { targets: [], routes: new Map(), proxies: new Map(), revision: revisionOf([]) };
   const handles = [];
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
 
@@ -74,7 +74,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     try { accord = await coda.get(ACCORD); } catch (e) { if (e?.code !== 'not_found') throw e; /* 没有 Accord：没有身份，也没有好友 */ }
     const me = machineOf(accord);
     const friends = (Array.isArray(accord?.status?.friends) ? accord.status.friends : []).filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine));
-    const found = [], routes = new Map(), claude = new Map();
+    const found = [], routes = new Map(), proxies = new Map();
     if (isAuthor(me) && friends.length) {
       const nick = friend => (isAuthor(friend.author) ? friend.author : friend.machine);
       const titles = identityTitles(friends.map(nick));
@@ -85,16 +85,21 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
         const name = titles.get(nick(friend));
         for (const { grant, spec } of checked.body.agents) {
           const id = targetId(record.author, grant), location = locationOf(name, agentName(spec));
-          if (routes.has(id) || claude.has(id)) continue;
-          if (isClaudeAgent(spec)) {
+          if (routes.has(id) || proxies.has(id)) continue;
+          if (isClaudeAgent(spec) || isAntigravityAgent(spec)) {
+            const agy = isAntigravityAgent(spec);
+            if (spec.friendMcp === true && spec.title !== undefined && typeof spec.title !== 'string') {
+              log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式：Agent 标题不是字符串`);
+              continue;
+            }
             if (spec.friendMcp === true) {
-              claude.set(id, { id, location, grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author });
-              found.push({ id, location: locationOf(name), spec: { agent: CLAUDE_PROXY, title: 'Claude', plugin: 'magpie',
+              proxies.set(id, { id, location, ...(agy ? { agent: 'antigravity' } : {}), grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author });
+              found.push({ id, location: locationOf(name), spec: { agent: agy ? ANTIGRAVITY_PROXY : CLAUDE_PROXY, title: agy ? 'Antigravity' : 'Claude', plugin: 'magpie',
                 defaultModel: '', models: [], modes: [] } });
             }
             continue;
           }
-          if (spec.agent === CLAUDE_PROXY) continue;
+          if ([CLAUDE_PROXY, ANTIGRAVITY_PROXY].includes(spec.agent)) continue;
           const target = { id, location, spec }, problem = targetProblem(target);
           if (problem) { log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式，没有列出：${problem}`); continue; }
           routes.set(id, { grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope });
@@ -104,9 +109,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     }
     if (found.length > MAX_TARGETS) {
       log(`好友借给本机的 Agent 有 ${found.length} 个，超过上限 ${MAX_TARGETS}，后 ${found.length - MAX_TARGETS} 个没有列出`);
-      for (const { id } of found.splice(MAX_TARGETS)) routes.delete(id);
+      for (const { id } of found.splice(MAX_TARGETS)) { routes.delete(id); proxies.delete(id); }
     }
-    return { targets: found, routes, claude, revision: revisionOf(found) };
+    return { targets: found, routes, proxies, revision: revisionOf(found) };
   }
 
   // 重算；目录变了先换内容再写 catalogRevision（Coda 看到新的 revision 来读时读到的就是它），没写进去的下次再写。读不出来的保留上一份。
@@ -143,7 +148,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
 
   return {
     // 测试与诊断用：此刻的目录与网关记录 ID。
-    catalog: () => current, claude: () => current.claude ?? new Map(), id: () => gatewayId,
+    catalog: () => current, proxies: () => current.proxies, id: () => gatewayId,
     refresh,
     async start() {
       handles.push(await coda.handle(GATEWAY, 'catalog', catalog));

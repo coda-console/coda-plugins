@@ -195,25 +195,22 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把本机的 Agent 借给好友
 
-coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里。Claude 的每份授权按好友昵称列出，由本机 Magpie 代理。当前版本要求 Coda API Level 52。其他网关 Agent 使用 `coda/agent@1` 的 `lend` 权限组和 `coda/agent-gateway@1` 的六条流。
-- **Antigravity 的要求**：这里借出 Coda 自己提供的 [Antigravity](../antigravity/README.md#借给好友)。出借端须是 macOS。Linux 等出借端不会列出 Antigravity，也会拒绝旧授权打开连接。借出的 Agent 使用机主当前账号与额度，能读取自己的出借登录态，所以只借给信任的好友。借用端无需安装 Antigravity。
+coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里。Claude、Antigravity 的每份授权按好友昵称列出，由本机 Magpie 代理。当前版本要求 Coda API Level 52。其他网关 Agent 使用 `coda/agent@1` 的 `lend` 权限组和 `coda/agent-gateway@1` 的六条流。
+- **Antigravity 的要求**：这里借出 Coda 自己提供的 [Antigravity](../antigravity/README.md#借给好友)。出借端须是 macOS。Linux 等出借端不会列出 Antigravity，也会拒绝旧授权打开连接。借出的 Agent 使用机主当前账号与额度，登录凭据留在出借机。借用端安装 Friends 与 Magpie。
 - **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。
   每行的状态都取自 `agents.list`，不另存：「使用中」（这份授权在好友桥上此刻有开着的 `acp-out`，行下写「使用中 · Agent · 好友机器」）、「目录待同步」（`catalog_pending`，写原因）、「清理没完成」（撤了而 `forget` 没做成，写原因；重放做成了就不再列）、「可用」。详情开着时每 5 秒重读一次。
 
 - **授权**：`coda self agents.grant '{"machine":"ed25519:…","agent":"<本机 coda/agent@1 记录 ID>"}'` 把本机一条 Agent 记录借给一台已互认的好友机器（受授的是好友那台的机器钥匙，好友表每项的 `machine`；不是好友的作者）。
-  可借 Coda 登记的本机 Antigravity 和 Claude SDK。条目的 `plugin` 须是 `coda`，记录 `spec` 中的 `plugin` 和 `agent` 须分别是 `antigravity`/`antigravity` 或 `claude`/`claude-sdk`，Claude 还须有本机借用运行时。同一台机器、同一条记录、同一条借用路径已有没撤的授权就原样给回那一份。
+  可借 Coda 登记的本机 Antigravity 和 Claude SDK。条目的 `plugin` 须是 `coda`，记录 `spec` 中的 `plugin` 和 `agent` 须分别是 `antigravity`/`antigravity` 或 `claude`/`claude-sdk`，两种 Agent 各须有对应的本机借用运行接口。同一台机器、同一条记录、同一条借用路径已有没撤的授权就原样给回那一份。
   好友桥没就绪（桥记录或流未登记完成）时一律 `service_unavailable`，原因里写启动失败的错误，不落盘、不发目录；`agents.list`、`agents.revoke` 照常可用。
   返回的 `status` 是 `available`；受授机器的定向目录还没跟上时是 `catalog_pending`，`catalogError` 写明原因（正文超过网关或 Accord 上限、重试也发不出去的会写明），授权照样已落盘，目录照常补发。
   授权存在 `rpc/grants.json` 里，是 Agent 类的一行（`type: "agent"`）：除了授权号、授予时本机的机器钥匙、授予与撤销时刻，有受授机器钥匙（`grantee`）与 Agent 记录 ID（`agent`）。Claude MCP 借用行还带 `friendMcp: true`，旧授权不会因此重新生效。`coda self agents.list` 列出全部（撤了的也在），每行的 `status`、`catalogError`、`inUse`、`cleanup`、`cleanupError` 同上面界面的几种状态。
-- **定向目录**：每台受授机器一条 `friends/rpc-agents`，本机机器钥匙签，受众恰是那台的机器钥匙：`{ v: 1, holder, grantee, bridge, agents: [{ grant, spec }] }`，`spec` 是那条 `coda/agent@1` 记录的 spec，Claude MCP 授权的 `spec` 还带 `friendMcp: true`，供 Magpie 代理选用。`bridge` 是本机好友桥记录的 ID。
+- **定向目录**：每台受授机器一条 `friends/rpc-agents`，本机机器钥匙签，受众恰是那台的机器钥匙：`{ v: 1, holder, grantee, bridge, agents: [{ grant, spec }] }`，`spec` 是那条 `coda/agent@1` 记录的 spec，经 Magpie 代理的授权 `spec` 还带 `friendMcp: true`，供 Magpie 代理选用。`bridge` 是本机好友桥记录的 ID。
   授出、撤销、Agent 记录变了（模型、名字）或没了时重发或撤回；发不出去（读不出机器钥匙等）的记下来，Accord 变化与每 15 秒兜底时再补。
   订阅不上本机 Agent 记录的变化时写日志，每 15 秒的兜底重试订阅，订阅上后把所有有效授权的目录核对一遍（内容没变的不重发）。
-- **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`），Antigravity 通过 `acp-out`、`acp-in`、`project-in`、`project-out`、`attachment-in`、`file-out` 借出，参数同 `coda/agent@1` 的同名流、另加必填的 `grant`。
-  只认宿主给的 `ctx.caller.friend.machine`（请求里自报的身份不算）：`grant` 须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份，否则 `forbidden`、`effects: none`，什么也不开。
-  通过后以本插件身份（`lend`）开那份授权指向的 `coda/agent@1` 记录的同名流，查询串的 `grant` 填这份授权号，其余参数照转；请求体（流式，不整块读进内存）、响应体与状态原样双向转，读的一方取消、来访者走了、上游断了，另一头随之放手。
-  照转的头：有请求体的带 `Content-Type`；`file-out` 另把请求的 `Range` 带过去，把应答的 `Content-Type`、`Content-Range`、`Content-Length`、`Accept-Ranges` 带回（状态 200、206、416 照抄）；别的流应答只带 `Content-Type`。`attachment-in` 的 200 与 `{"path"}`、各条流的拒绝都原样带回。整台机器同时只借给一个好友、工作目录按授权分开，由 Coda 判。
-- **Claude 的代理入口**：主控端 Magpie 读取同一份定向目录，选择带 `friendMcp` 的授权，经 `acp-out` 与 `acp-in` 接到出借机的 `claude/friend-runtime@1`。该路径只开会话，项目、附件和文件传输流均拒绝。出借机本地的 `mcp-local` 经已建立的连接反向打开主控好友桥的 `mcp`，主控核对连接和出借机身份后交给本机代理。会话结束、取消或撤权时，未完成的工具回调随之中止。
-- **撤权**：`coda self agents.revoke '{"grant":"…"}'`。先把授权落盘为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 `coda/agent@1` 的 `forget({ grant })`（Antigravity 寻址那条 Agent 记录，Claude 调借用运行时的 `forget`；记录已不在的 `not_found` 当作清过了），最后撤回或重发定向目录。
+- **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`）。只认宿主核过的 `ctx.caller.friend.machine`。授权须是本机当前机器钥匙授给该机器的有效授权。
+  Magpie 经 `acp-out` 与 `acp-in` 接到出借机的 `claude/friend-runtime@1` 或 `antigravity/friend-runtime@1`。项目、附件和文件传输流在这条路径上均拒绝。出借机对应插件经本机的 `mcp-local` 反向打开主控好友桥的 `mcp`，主控核对连接和出借机身份后交给本机代理。
+- **撤权**：`coda self agents.revoke '{"grant":"…"}'`。先落盘，再中止这份授权正在转的流，然后调用对应运行接口的 `forget({ grant })`，最后撤回或重发目录。Antigravity 的已有授权保持原授权号，目录加 Magpie 代理标记。
   好友表里原来有的机器不见了（移除了它的最后一条通道，或拉黑后通道不再带它的 `machine`；判断同远程执行授权的失效）：授给它的每份授权照这条路径撤掉，同一台还有别的通道就不撤；之后同一把机器钥匙重新互认，旧授权也不再生效，要重新授出。
   `forget` 别的失败时撤销与目录撤回照旧，返回里多 `cleanup: "incomplete"` 与 `cleanupError`（原因，并说明下次启动会重放）；每次启动对所有已撤的 Agent 授权重放一次 `forget`。
 - **借用端网关**：本机一条 `coda/agent-gateway@1`（key `local`，ID 由 Coda 按插件、种类、key 派生，重启不变），`spec` 为 `{}`，`status.catalogRevision` 是当前目录（目标列表）的 sha256 前 32 位，目录变了才换，不含目录正文。

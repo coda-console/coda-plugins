@@ -7,7 +7,7 @@
 //   Agent 记录没订阅上的，定时重试，订阅上后把有效授权的目录全核对一遍。
 // - 好友桥：本插件持有一条 friends/agent-bridge@1（key local），对好友开放 ACP、项目、附件、文件和 MCP 流。来访者只认宿主给的
 //   `ctx.caller.friend.machine`；请求带的授权号须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份。通过后以本插件身份开那份授权指向的
-//   coda/agent@1 记录的同名流（lend 权限组），Claude 则只开插件的 ACP 与本连接的 MCP 回调。任一方走了另一方随之放手。
+//   插件的借用运行接口，只开 ACP 与本连接的 MCP 回调。任一方走了另一方随之放手。
 //   照转的头见 passHeaders：有请求体的带 content-type；file-out 另把请求的 Range 带过去，把应答的 Content-Range、Content-Length、Accept-Ranges 带回。
 // - 撤权：先把授权持久标为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 coda/agent@1 的 `forget({ grant })`（寻址这份授权指向的那条
 //   Agent 记录，记录不在的 not_found 照收），最后重发或撤回定向目录。启动时对每份已撤的授权重放一次 forget。
@@ -21,14 +21,16 @@ import { KIND_AGENTS, agentsId, agentsRecord, isAuthor, machineOf } from './rpc-
 import { POLL_MS } from './rpc-holder.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
-const CLAUDE_RUNTIME = 'claude/friend-runtime@1';
 const localClaude = entry => entry?.local === true && entry.plugin === 'coda' && isClaudeAgent(entry.spec);
 export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_KEY = 'local';
 export function isClaudeAgent(spec) {
   return spec?.plugin === 'claude' && spec.agent === 'claude-sdk';
 }
-const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'coda'
-  && entry.spec?.plugin === 'antigravity' && entry.spec.agent === 'antigravity';
+export function isAntigravityAgent(spec) {
+  return spec?.plugin === 'antigravity' && spec.agent === 'antigravity';
+}
+const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'coda' && isAntigravityAgent(entry.spec);
+const runtimeKind = plugin => `${plugin}/friend-runtime@1`;
 // 桥的六条流；请求方带请求体的三条（write 形状）。
 export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out']);
 export const WRITES = new Set(['acp-in', 'project-in', 'attachment-in']);
@@ -97,7 +99,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     for (const row of rows) {
       const record = await agentRecord(row.agent);
       if (row.friendMcp && localClaude(record)) agents.push({ grant: row.id, spec: { ...record.spec, friendMcp: true } });
-      else if (lendable(record)) agents.push({ grant: row.id, spec: record.spec });
+      else if (lendable(record)) agents.push({ grant: row.id, spec: { ...record.spec, friendMcp: true } });
     }
     const id = agentsId(grantee);
     if (!agents.length) { await retractRpc({ kind: KIND_AGENTS, id, author: machine }); return; }
@@ -153,9 +155,9 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       ...(live && connected.get(row.id) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
   }
 
-  async function runtime() {
+  async function runtime(plugin = 'claude') {
     try {
-      return (await coda.list(CLAUDE_RUNTIME, { scope: 'local' })).find(record => record.local === true && record.plugin === 'claude');
+      return (await coda.list(runtimeKind(plugin), { scope: 'local' })).find(record => record.local === true && record.plugin === plugin);
     } catch (error) { if (error?.code !== 'not_found') throw error; }
   }
 
@@ -167,6 +169,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const record = await agentRecord(agent);
     if (!record) throw fail('not_found', `本机没有 Agent 记录 ${agent}`);
     const friendMcp = localClaude(record);
+    if (lendable(record) && !await runtime('antigravity'))
+      throw fail('service_unavailable', '请在出借机更新 Antigravity 插件并确认它已启动');
     if (friendMcp && !await runtime()) throw fail('service_unavailable', '请在出借机更新 Claude 插件并确认它已启动');
     if (!friendMcp && !lendable(record)) {
       if (isLocalAntigravity(record)) throw fail('invalid_input', `Antigravity 只能在 macOS 的出借端借出，本机是 ${platform}`);
@@ -198,8 +202,13 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     try {
       if (row.friendMcp) {
         const target = await runtime();
-        if (target) await coda.call({ kind: CLAUDE_RUNTIME, id: target.id }, 'forget', { grant: row.id });
-      } else await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id });
+        if (target) await coda.call({ kind: runtimeKind('claude'), id: target.id }, 'forget', { grant: row.id });
+      } else {
+        const record = await agentRecord(row.agent);
+        const target = (!record || isLocalAntigravity(record)) && await runtime('antigravity');
+        if (target) await coda.call({ kind: runtimeKind('antigravity'), id: target.id }, 'forget', { grant: row.id });
+        else await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id });
+      }
     }
     catch (e) { if (e?.code !== 'not_found') failure = e; }
     if (failure) {
@@ -216,7 +225,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   const targets = async () => {
     const list = await coda.list(AGENT, { scope: 'local' });
     const hasClaude = ready && list.some(localClaude) && !!await runtime();
-    return list.filter(entry => lendable(entry) || hasClaude && localClaude(entry))
+    const hasAntigravity = ready && list.some(lendable) && !!await runtime('antigravity');
+    return list.filter(entry => hasAntigravity && lendable(entry) || hasClaude && localClaude(entry))
       .map(entry => ({ id: entry.id, title: entry.spec.title || entry.spec.agent }));
   };
 
@@ -241,24 +251,22 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       const ok = row && record && row.holder.machine === (await identity()).machine && (row.friendMcp ? localClaude(record) : lendable(record));
       if (!ok || stopped || controller.signal.aborted) throw refused();
       const { grant, callback, ...rest } = input, both = AbortSignal.any([signal, controller.signal]);
-      let target = { kind: AGENT, id: row.agent }, stream = name, params = { ...rest, grant: row.id };
-      if (row.friendMcp) {
-        if (!['acp-out', 'acp-in'].includes(name)) throw refused();
-        const prior = mcpLinks.get(input.connection);
-        if (name === 'acp-out') {
-          if (!callback || prior) throw refused();
-          const peer = caller.friend;
-          mcpLink = { grant: row.id, machine: friend, callback, channel: peer.channel, scope: peer.scope, signal: both };
-          mcpLinks.set(input.connection, mcpLink);
-        } else if (!prior || prior.grant !== row.id || prior.machine !== friend || prior.signal.aborted) throw refused();
-        const provider = await runtime();
-        if (!provider) throw fail('service_unavailable', '出借端 Claude 运行时已停止');
-        target = { kind: CLAUDE_RUNTIME, id: provider.id };
-        stream = 'session';
-        params = { ...params, bridge: bridgeId };
-      }
+      const plugin = record.spec.plugin;
+      if (!['acp-out', 'acp-in'].includes(name)) throw refused();
+      const prior = mcpLinks.get(input.connection);
+      if (name === 'acp-out') {
+        if (!callback) throw fail('unsupported', '请在借用机更新 Friends 和 Magpie，再打开好友 Agent');
+        if (prior) throw refused();
+        const peer = caller.friend;
+        mcpLink = { grant: row.id, machine: friend, plugin, callback, channel: peer.channel, scope: peer.scope, signal: both };
+        mcpLinks.set(input.connection, mcpLink);
+      } else if (!prior || prior.grant !== row.id || prior.machine !== friend || prior.signal.aborted) throw refused();
+      const provider = await runtime(plugin);
+      if (!provider) throw fail('service_unavailable', `请在出借机更新并启用 ${row.friendMcp ? 'Claude' : 'Antigravity'} 插件`);
+      const target = { kind: runtimeKind(plugin), id: provider.id };
+      const params = { ...rest, grant: row.id, bridge: bridgeId };
       both.throwIfAborted();
-      const upstream = await coda.openStream(target, stream, { search: `?${new URLSearchParams(params)}`, signal: both,
+      const upstream = await coda.openStream(target, 'session', { search: `?${new URLSearchParams(params)}`, signal: both,
         headers: passHeaders(name, 'request', request.headers), ...(WRITES.has(name) ? { body: request.body } : {}) });
       const init = { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) };
       if (!upstream.body) { release(); return new Response(null, init); }
@@ -273,7 +281,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   async function mcpLocal(request, { caller, signal }) {
     const connection = new URL(request.url).searchParams.get('connection');
     const linked = mcpLinks.get(connection);
-    if (caller.plugin !== 'claude' || caller.friend || request.method !== 'POST' || !linked || linked.signal.aborted) throw refused();
+    if (caller.plugin !== linked?.plugin || caller.friend || request.method !== 'POST' || !linked || linked.signal.aborted) throw refused();
     const suffix = `/${[linked.channel, linked.scope, BRIDGE, linked.callback].map(encodeURIComponent).join('/')}/streams/mcp`;
     return coda.openStream(ACCORD, 'friend', { suffix, search: '?' + new URLSearchParams({ connection }), body: request.body,
       signal: AbortSignal.any([signal, linked.signal]) });
