@@ -755,7 +755,7 @@ test('a stale friends/card is never sent when the certificate recovers, and does
 });
 
 test('the protocol definition is valid and has only the friends, records, publish, retract and outbox operations, with no streams', () => {
-  const [definition] = manifest.contributes.protocols;
+  const definition = manifest.contributes.protocols.find(one => one.name === 'friends/social@1');
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: definition.name }), null);
   assert.deepEqual(Object.keys(definition.operations), ['friends', 'records', 'publish', 'retract', 'outbox']);
   assert.equal(definition.streams, undefined);

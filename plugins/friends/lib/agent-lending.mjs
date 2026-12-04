@@ -21,6 +21,8 @@ import { KIND_AGENTS, agentsId, agentsRecord, isAuthor, machineOf } from './rpc-
 import { POLL_MS } from './rpc-holder.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
+import { TRANSFER } from './workspace-transfer.mjs';
+
 export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_KEY = 'local';
 // 能借出的 Agent（coda/agent@1 的 spec 里 plugin 与 agent 精确成对）：Claude 是 claude 插件的 claude-sdk，Antigravity 是 antigravity 插件的 antigravity。
 // `platform` 限定只在那个系统的出借端借出（Antigravity 的沙箱只在 macOS 上）；不写的任何系统都可以。
@@ -48,7 +50,7 @@ const message = e => String(e?.message ?? e);
  * `store`：rpc-store；`signRpc`、`retractRpc`、`onAccord`：网关的内部签名、撤回入口与 Accord 变化通知。
  * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
  */
-export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform } = {}) {
+export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, workspace = null } = {}) {
   const lendable = entry => lendableOn(entry, platform);
   // `ready`：桥记录建好、六条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
   let stopped = false, bridgeId = null, timer = null, chain = Promise.resolve(), ready = false, down = null, watched = false, lastMachines = null;
@@ -128,6 +130,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   // 定时兜底：补没跟上的目录；没订阅上 Agent 记录的再试，订阅上了把所有有效授权的目录核对一遍（内容没变的不重发）。
   async function tick() {
     retry();
+    try { workspace?.cache.maintain(); } catch { onError(new Error('好友目录中转：缓存回收失败')); }
     if (watched) return;
     await watchAgents();
     if (watched) syncGrantees(await store.listAgentGrants());
@@ -187,9 +190,12 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   // 清这份授权在本机的借出状态；Agent 记录不在的 not_found 照收。没做成的报出并记下（列出与撤销的返回都带上），下次启动重放。
   async function forget(row) {
-    try { await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id }); } catch (e) {
-      if (e?.code === 'not_found') return void unclean.delete(row.id);
-      const error = Object.assign(new Error(`Agent 授权 ${row.id} 的借出状态清理没完成（${message(e)}），下次启动会重放 forget`), { code: 'forget_failed', cause: e });
+    let failure;
+    try { workspace?.cache.forget(row.id); } catch { failure = new Error('好友目录中转：撤权缓存清理失败'); }
+    try { await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id }); }
+    catch (e) { if (e?.code !== 'not_found') failure ??= e; }
+    if (failure) {
+      const error = Object.assign(new Error(`Agent 授权 ${row.id} 的借出状态清理没完成（${message(failure)}），下次启动会重放 forget`), { code: 'forget_failed', cause: failure });
       unclean.set(row.id, error);
       onError(error);
       return;
@@ -218,14 +224,28 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     };
     try {
       const row = isAuthor(friend) ? await store.getAgentGrant(input.grant) : null;
-      const ok = row && row.revokedAt === undefined && row.grantee === friend && row.holder.machine === (await identity()).machine && lendable(await agentRecord(row.agent));
+      const record = row && row.revokedAt === undefined && row.grantee === friend ? await agentRecord(row.agent) : null;
+      const ok = row && record && row.holder.machine === (await identity()).machine && lendable(record);
       if (!ok || stopped || controller.signal.aborted) throw refused();
       const { grant, ...rest } = input, both = AbortSignal.any([signal, controller.signal]);
+      if (name === TRANSFER) {
+        if (!workspace || record.spec.agent !== 'claude-sdk') throw refused();
+        const send = (body, stop) => coda.openStream({ kind: AGENT, id: row.agent }, 'acp-in', {
+          search: `?${new URLSearchParams({ connection: rest.connection, grant: row.id })}`, signal: stop, body,
+          headers: { 'content-type': 'application/x-ndjson' },
+        });
+        const response = await workspace.receive({ request, grant: row.id, connection: rest.connection, signal: both, send });
+        release();
+        return response;
+      }
       const upstream = await coda.openStream({ kind: AGENT, id: row.agent }, name, { search: `?${new URLSearchParams({ ...rest, grant: row.id })}`, signal: both,
         headers: passHeaders(name, 'request', request.headers), ...(WRITES.has(name) ? { body: request.body } : {}) });
       const init = { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) };
       if (!upstream.body) { release(); return new Response(null, init); }
       if (name === 'acp-out') { counted = true; connected.set(input.grant, (connected.get(input.grant) ?? 0) + 1); }
+      if (workspace && name === 'acp-out' && upstream.ok && record.spec.agent === 'claude-sdk') {
+        return new Response(workspace.observe({ grant: row.id, connection: rest.connection, signal: both, body: upstream.body, release }), init);
+      }
       // 原样转：读的一方走了（取消）、上游断了、来访者走了或撤权，管道两头一起放手。
       const { readable, writable } = new TransformStream();
       upstream.body.pipeTo(writable, { signal: both }).catch(() => {}).finally(release);
@@ -242,6 +262,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       try {
         ({ id: bridgeId } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: {} }));
         for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(BRIDGE, name, (request, ctx) => bridge(name, request, ctx)));
+        if (workspace) handles.push(await coda.stream(BRIDGE, TRANSFER, (request, ctx) => bridge(TRANSFER, request, ctx)));
       } catch (e) { down = e; throw e; }
       ready = true;
       if (stopped) return;

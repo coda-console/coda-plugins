@@ -14,6 +14,8 @@
 // - 好友页是目录聚合视图，读的是目录里的 friends/machine@1：模块跟着网关已有的 Accord 订阅，把本机的身份与好友摘要写成一条记录（lib/machine-record.mjs）。
 import { createAgentGateway } from './lib/agent-gateway.mjs';
 import { createLending } from './lib/agent-lending.mjs';
+import { WorkspaceCache } from './lib/workspace-cache.mjs';
+import { IncomingWorkspaceRelay } from './lib/workspace-relay-in.mjs';
 import { createGateway } from './lib/gateway.mjs';
 import { createMachineRecord } from './lib/machine-record.mjs';
 import { createCaller } from './lib/rpc-caller.mjs';
@@ -82,7 +84,10 @@ export async function activate(coda) {
         callerDown = absent ? '不可用：这台没装远程执行插件，好友授给本机的远程执行用不了' : `好友授给本机的远程执行没能启动：${e?.message ?? e}`;
       });
     } catch { caller = null; }
-    lending = createLending(coda, rpc);
+    const originSetting = 'friends.workspaceRelayDownloadOrigins', workspace = new IncomingWorkspaceRelay(new WorkspaceCache(dir));
+    workspace.setOrigins((await coda.settings?.get())?.[originSetting]);
+    if (coda.settings?.onChange) handles.push(coda.settings.onChange(next => workspace.setOrigins(next?.[originSetting])));
+    lending = createLending(coda, { ...rpc, workspace });
     lending.start().catch(e => console.error(`借给好友的 Agent 没能启动：${e?.message ?? e}`));
   }
   for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));

@@ -1,7 +1,10 @@
 // The host starts one workspace driver per borrowed connection. Its two directories
 // are supplied once at launch, and no request can change them.
 import { createInterface } from 'node:readline';
-import { decode, digestOf, packageFor, receive } from './directory-mirror.mjs';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { decode, digestOf, LIMITS, packageFor, receive } from './directory-mirror.mjs';
 import { restoreClaudeTimers, saveClaudeTimers } from './claude-timers.mjs';
 
 const [root, candidates, options] = process.argv.slice(2);
@@ -10,6 +13,29 @@ const localState = stateDirectory && agent === 'claude-sdk' ? {
   restore: () => restoreClaudeTimers(root, stateDirectory), save: () => saveClaudeTimers(root, stateDirectory),
 } : null;
 let base = [], sent = null, initialized = false;
+
+// Only send an opaque cache key. Worktrees of the same repository share a
+// Git common directory, while nested directories get distinct cache keys.
+function projectKey() {
+  const markerText = file => {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > 4096) throw new Error('Invalid Git marker');
+    return readFileSync(file, 'utf8');
+  };
+  for (let parent = root; ; parent = dirname(parent)) {
+    const marker = join(parent, '.git');
+    try {
+      const git = lstatSync(marker).isDirectory() ? marker :
+        resolve(parent, markerText(marker).match(/^gitdir: (.+)$/m)[1].trim());
+      let common = git;
+      try { common = resolve(git, markerText(join(git, 'commondir')).trim()); } catch { /* regular checkout */ }
+      return hash([realpathSync(common), relative(parent, root)]);
+    } catch { /* no usable Git identity */ }
+    if (parent === dirname(parent)) return hash([root]);
+  }
+}
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 function after(before, change) {
   if (change.base !== digestOf(before)) throw new Error('好友目录镜像的基线不一致');
@@ -38,6 +64,11 @@ function exchange({ op, files }) {
     if (initialized) localState?.save();
     const change = packageFor(root, base);
     sent = after(base, decode(change));
+    if (!stateDirectory && !initialized) {
+      initialized = true;
+      const hint = `,"relayProject":"${projectKey()}"}`;
+      if (Buffer.byteLength(change) + hint.length - 1 <= LIMITS.text) return change.slice(0, -1) + hint;
+    }
     return change;
   }
   if (op === 'receive') {

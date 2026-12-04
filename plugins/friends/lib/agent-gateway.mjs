@@ -25,6 +25,8 @@ import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
 import { BRIDGE, BRIDGE_STREAMS, WRITES, passHeaders } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
+import { OutgoingWorkspaceRelay } from './workspace-relay-out.mjs';
+import { TRANSFER } from './workspace-transfer.mjs';
 import { KIND_AGENTS, isAuthor, machineOf, verifyAgents } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
 
@@ -57,6 +59,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
   let stopped = false, timer = null, chain = Promise.resolve(), gatewayId = null, owner = null, written = null;
   let current = { targets: [], routes: new Map(), revision: revisionOf([]) };
   const handles = [];
+  const workspace = new OutgoingWorkspaceRelay(coda, log);
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
 
   // 本机组件：查询带本网关记录作 parent，开流什么也不带；machine 都是本机。
@@ -86,7 +89,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           const id = targetId(record.author, grant), target = { id, location: locationOf(name, agentName(spec)), spec }, problem = targetProblem(target);
           if (problem) { log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式，没有列出：${problem}`); continue; }
           if (routes.has(id)) continue;
-          routes.set(id, { grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope });
+          routes.set(id, { grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, agent: spec.agent });
           found.push(target);
         }
       }
@@ -122,10 +125,21 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     if (!fromCoda.stream(caller)) throw refuse();
     const { target, ...rest } = input, route = current.routes.get(target);
     if (!route) throw fail('not_found', `好友借给本机的 Agent 里没有目标 ${target}`);
-    const suffix = `/${[route.channel, route.scope, BRIDGE, route.bridge].map(encodeURIComponent).join('/')}/streams/${name}`;
-    const upstream = await coda.openStream(ACCORD, 'friend', { suffix, search: `?${new URLSearchParams({ ...rest, grant: route.grant })}`, signal,
-      headers: passHeaders(name, 'request', request.headers), ...(WRITES.has(name) ? { body: request.body } : {}) });
-    return new Response(upstream.body, { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) });
+    const prefix = `/${[route.channel, route.scope, BRIDGE, route.bridge].map(encodeURIComponent).join('/')}/streams/`;
+    const search = `?${new URLSearchParams({ ...rest, grant: route.grant })}`;
+    const headers = passHeaders(name, 'request', request.headers);
+    const forward = body => coda.openStream(ACCORD, 'friend', { suffix: prefix + name, search, signal,
+      headers, ...(WRITES.has(name) ? { body } : {}) });
+    if (name === 'acp-in' && route.agent === 'claude-sdk') {
+      const response = await workspace.write({ target, connection: rest.connection, request, signal, legacy: forward,
+        peer: (body, stop) => coda.openStream(ACCORD, 'friend', { suffix: prefix + TRANSFER, search, signal: stop,
+          body, headers: { 'content-type': 'application/json' } }) });
+      return new Response(response.body, { status: response.status, headers: passHeaders(name, 'response', response.headers) });
+    }
+    const upstream = await forward(request.body);
+    const body = name === 'acp-out' && upstream.ok && upstream.body && route.agent === 'claude-sdk'
+      ? await workspace.begin({ target, connection: rest.connection, grant: route.grant, signal, body: upstream.body }) : upstream.body;
+    return new Response(body, { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) });
   }
 
   return {

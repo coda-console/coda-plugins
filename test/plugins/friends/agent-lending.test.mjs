@@ -148,12 +148,13 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
 const catalogs = accord => accord.records.filter(r => r.kind === KIND_AGENTS);
 const read = async reader => new TextDecoder().decode((await reader.read()).value);
 
-test('the bridge protocol is valid, open to friends on exactly its six streams and to no plugin, and the manifest uses lend on coda/agent@1', () => {
+test('the bridge protocol is valid, exposes its ACP streams and workspace relay to friends, and uses lend on coda/agent@1', () => {
   const definition = manifest.contributes.protocols.find(one => one.name === BRIDGE);
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: BRIDGE }), null);
   const streams = ['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out'];
-  assert.deepEqual(Object.keys(definition.streams), streams);
-  for (const [name, stream] of Object.entries(definition.streams)) {
+  assert.deepEqual(Object.keys(definition.streams), ['workspace-relay', ...streams]);
+  for (const name of streams) {
+    const stream = definition.streams[name];
     const own = AGENT_PROTOCOL.streams[name];
     assert.deepEqual([stream.shape, stream.frames], [own.shape, own.frames], name);
     // 同 coda/agent@1 的那条，只是 grant 必填。
@@ -163,7 +164,7 @@ test('the bridge protocol is valid, open to friends on exactly its six streams a
     assert.deepEqual(bare(stream.input), bare(own.input), name);
   }
   assert.equal(definition.permissions, undefined);
-  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: BRIDGE, streams }]);
+  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: BRIDGE, streams: [...streams, 'workspace-relay'] }]);
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);

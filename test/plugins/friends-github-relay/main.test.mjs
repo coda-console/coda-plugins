@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import { activate, deactivate } from '../../../plugins/friends-github-relay/main.mjs';
+
+const owner = 'local-machine';
+const signed = 'https://release-assets.githubusercontent.com/github-production-release-asset/cipher?token=fixture';
+const bytes = Buffer.from('ciphertext only');
+const request = body => new Request('http://adapter', { method: 'POST', body });
+const context = plugin => ({ caller: { plugin, machine: owner }, signal: new AbortController().signal });
+
+async function host(t, { privateRepo = true, failUpload = false } = {}) {
+  const handlers = new Map(), calls = [];
+  let available;
+  const coda = {
+    settings: { get: async () => ({ 'friends-github-relay.repository': 'example/private' }), onChange: () => ({ dispose() {} }) },
+    put: async (_ref, { status }) => { available = status.available; return { owner }; },
+    stream: async (_kind, name, fn) => { handlers.set(name, fn); return { dispose() {} }; },
+    async spawn(cmd, args) {
+      assert.equal(cmd, 'gh');
+      calls.push(args);
+      let stdout = '', stderr = '', code = 0;
+      if (args[0] === 'release') {
+        assert.deepEqual(await readFile(args[3]), bytes);
+        code = failUpload ? 1 : 0;
+      } else if (args.includes('DELETE')) {
+        assert.equal(args[3], 'repos/example/private/releases/7');
+      } else if (args.includes('POST')) {
+        assert.ok(args.includes('draft=true'));
+        stdout = JSON.stringify({ id: 7, draft: true });
+      } else if (args.some(arg => arg.endsWith('/releases/7/assets'))) {
+        stdout = JSON.stringify({ id: 11, size: bytes.length });
+      } else if (args.includes('HEAD')) {
+        stderr = '< Location: ' + signed + '\n';
+      } else stdout = JSON.stringify({ private: privateRepo, push: true });
+      return { stdout: Readable.from([Buffer.from(stdout)]), stderr: Readable.from([Buffer.from(stderr)]), exited: Promise.resolve({ code }), kill() {} };
+    },
+  };
+  await activate(coda);
+  t.after(deactivate);
+  assert.equal(available, true);
+  return { calls, put: handlers.get('put'), drop: handlers.get('drop') };
+}
+
+test('relay uploads ciphertext to a private draft and removes it after delivery', async t => {
+  const { put, drop, calls } = await host(t);
+  const unauthorized = await put(request(bytes), context('another-plugin'));
+  assert.equal(unauthorized.status, 403);
+  assert.equal(calls.length, 0);
+  const response = await put(request(bytes), context('friends'));
+  assert.equal(response.status, 200);
+  const { id, url } = await response.json();
+  assert.equal(url, signed);
+  assert.equal((await drop(request(JSON.stringify({ id })), context('friends'))).status, 204);
+  assert.equal(calls.filter(args => args.includes('DELETE')).length, 1);
+});
+
+test('relay refuses public repositories and cleans up drafts after failure', async t => {
+  const a = await host(t, { privateRepo: false });
+  assert.equal((await a.put(request(bytes), context('friends'))).status, 502);
+  assert.equal(a.calls.length, 1);
+  deactivate();
+  const b = await host(t, { failUpload: true });
+  assert.equal((await b.put(request(bytes), context('friends'))).status, 502);
+  assert.equal(b.calls.filter(args => args.includes('DELETE')).length, 1);
+});
