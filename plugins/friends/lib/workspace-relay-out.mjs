@@ -26,18 +26,22 @@ export class OutgoingWorkspaceRelay {
       if (this.connections.get(key) === slot) this.connections.delete(key);
     });
   }
-  async adapter() {
+  async adapter(repository) {
     try {
-      const records = await this.coda.list(ADAPTER, { scope: 'local' });
-      const active = records.filter(record => record.local === true && record.status?.available === true);
-      return active.length === 1 ? { kind: ADAPTER, id: active[0].id } : null;
+      const records = (await this.coda.list(ADAPTER, { scope: 'local' })).filter(record => record.local === true);
+      const configured = records.filter(record => record.status?.available === true);
+      if (configured.length === 1) return { ref: { kind: ADAPTER, id: configured[0].id }, configured: true };
+      if (repository && records.length === 1 && records[0].status?.available === false)
+        return { ref: { kind: ADAPTER, id: records[0].id }, configured: false };
+      return null;
     } catch { return null; }
   }
   async upload(adapter, bytes, repository, signal) {
     const headers = { 'content-type': 'application/octet-stream' };
-    if (typeof repository === 'string') headers['x-coda-workspace-repository'] = repository;
-    const response = await this.coda.openStream(adapter, 'put', { body: bytes, signal, headers });
-    if (response.status === 422) return null;
+    if (!adapter.configured) headers['x-coda-workspace-repository'] = repository;
+    const response = await this.coda.openStream(adapter.ref, 'put', { body: bytes, signal, headers });
+    // The original adapter uses 503 for an unconfigured repository, before any upload.
+    if (response.status === 422 || (!adapter.configured && response.status === 503)) return null;
     if (response.status !== 200) throw new Error('中转适配器无法上传');
     const object = JSON.parse(await readBounded(response.body, 16 * 1024, signal));
     if (!UUID.test(object.id) || typeof object.url !== 'string' || object.url.length > 8192) throw new Error('中转适配器返回的文件不合规');
@@ -120,14 +124,15 @@ export class OutgoingWorkspaceRelay {
           phase = 'delta';
           fields.delta = payload;
         } else {
-          adapter = await this.adapter();
-          if (!adapter) return direct('主控端没有可用中转适配器');
+          const repository = takeOrigin(hint.relayOrigin, project);
+          adapter = await this.adapter(repository);
+          if (!adapter) return direct('主控端没有可用中转适配器或仓库');
           phase = base ? 'relay-delta' : 'relay-full';
           const binding = { grant: slot.grant, connection, id, project, version: next.version, base };
           const sealed = await seal(payload, binding);
           stop.throwIfAborted();
-          stored = await this.upload(adapter, sealed.bytes, takeOrigin(hint.relayOrigin, project), stop);
-          if (!stored) return direct('没有可写的 GitHub 私有仓库，或 GitHub 账号不可用');
+          stored = await this.upload(adapter, sealed.bytes, repository, stop);
+          if (!stored) return direct('GitHub 中转未上传，请检查私有仓库、账号或适配器版本');
           const fetched = await send('download', { id, url: stored.url, size: sealed.bytes.length, digest: sealed.digest });
           if (fetched.status !== 204) throw new Error('出借端没有收到中转文件');
           Object.assign(fields, { key: sealed.key, iv: sealed.iv, tag: sealed.tag });
@@ -143,7 +148,7 @@ export class OutgoingWorkspaceRelay {
       if (stop.aborted) throw stop.reason;
       throw new Error('好友目录中转失败，未能完成首轮同步');
     } finally {
-      if (stored) void this.cleanup(adapter, stored.id);
+      if (stored) void this.cleanup(adapter.ref, stored.id);
     }
   }
 }

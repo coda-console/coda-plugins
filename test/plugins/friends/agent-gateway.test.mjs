@@ -177,11 +177,11 @@ async function holder(t, net, relay = null) {
 
 // 借用的一台 `me`：真实的社交网关与借用端网关；它的好友流开到网络里对应通道那台，以宿主核过的好友身份进去（那台给了 `base` 的，经真实 HTTP 到它）。
 // `friends`：这台的好友表。
-async function borrower(t, net, me, friends, adapter = null) {
+async function borrower(t, net, me, friends, adapter = null, { adapterConfigured = true } = {}) {
   const accord = accordOf(net, me, friends), opened = [];
   const host = createMockCoda({ plugin: { id: 'friends', state: null, protocols: manifest.contributes.protocols }, protocols: [AGENT_GATEWAY_PROTOCOL] });
   const coda = { ...host.coda, get: async ref => (ref.kind === ACCORD ? accord.get() : host.coda.get(ref)), query: accord.query, call: accord.call,
-    list: async (kind, options) => kind === ADAPTER && adapter ? [{ id: 'adapter', local: true, status: { available: true } }] : host.coda.list(kind, options),
+    list: async (kind, options) => kind === ADAPTER && adapter ? [{ id: 'adapter', local: true, status: { available: adapterConfigured } }] : host.coda.list(kind, options),
     watch: async (kind, listener, options) => (kind === ACCORD ? accord.watch(kind, listener) : host.coda.watch(kind, listener, options)),
     openStream: async (ref, name, { suffix, search, body, headers, signal }) => {
       if (ref.kind === ADAPTER && adapter) return adapter(name, body, signal, headers);
@@ -239,7 +239,7 @@ test('52 MiB Claude workspace travels as one encrypted object, restores from cac
     objects.set(id, body);
     assert.throws(() => decode(Buffer.from(body).toString()));
     return Response.json({ id, url: origin + '/' + id });
-  });
+  }, { adapterConfigured: false });
   const source = await tempDir(t), size = 52 * 1024 * 1024, count = 2320;
   for (let i = 0; i < count; i += 20) {
     const d = join(source, 'files-' + i);
@@ -332,15 +332,15 @@ test('unavailable GitHub routing falls back directly and keeps the candidate on 
   const workspace = await tempDir(t), project = '2'.repeat(64);
   await writeFile(join(workspace, 'file'), Buffer.alloc(4 * 1024 * 1024, 42));
   const change = packageFor(workspace, []);
-  for (const hasAdapter of [false, true]) {
+  for (const status of [null, 422, 503]) {
     const net = network(), h = await holder(t, net, { fetchFile: () => assert.fail('direct fallback never downloads') });
     let puts = 0;
-    const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], hasAdapter ? (operation, _body, _signal, headers) => {
+    const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], status ? (operation, _body, _signal, headers) => {
       puts++;
       assert.equal(operation, 'put');
       assert.equal(headers['x-coda-workspace-repository'], 'project/private');
-      return new Response(null, { status: 422 });
-    } : null);
+      return new Response(null, { status });
+    } : null, { adapterConfigured: false });
     await h.self['agents.grant']({ machine: B, agent: CLAUDE });
     await until(async () => (await targetsOf(b)).length === 1, 'directory reached borrower');
     const target = (await targetsOf(b))[0].id, connection = randomUUID(), stop = new AbortController();
@@ -357,7 +357,7 @@ test('unavailable GitHub routing falls back directly and keeps the candidate on 
       assert.equal(Object.hasOwn(JSON.parse(text), 'relayOrigin'), false);
       assert.equal(text.includes('project/private'), false);
       assert.equal(decode(text).puts[0].path, 'file');
-      assert.equal(puts, Number(hasAdapter));
+      assert.equal(puts, Number(Boolean(status)));
       assert.ok(b.logs.some(line => line.includes('使用好友直传') && !line.includes('project/private')));
     } finally {
       await out.body.cancel();

@@ -11,7 +11,7 @@ const request = (body, repository) => new Request('http://adapter', { method: 'P
   headers: repository ? { 'x-coda-workspace-repository': repository } : {} });
 const context = plugin => ({ caller: { plugin, machine: owner }, signal: new AbortController().signal });
 
-async function host(t, { repository = 'example/private', privateRepo = true, push = true, failUpload = false, failAuth = false } = {}) {
+async function host(t, { repository = 'example/private', privateRepo = true, push = true, failUpload = false, failAuth = false, failDeleteOnce = false } = {}) {
   const handlers = new Map(), calls = [];
   let available;
   const coda = {
@@ -27,6 +27,7 @@ async function host(t, { repository = 'example/private', privateRepo = true, pus
         code = failUpload ? 1 : 0;
       } else if (args.includes('DELETE')) {
         assert.equal(args[3], 'repos/example/private/releases/7');
+        if (failDeleteOnce && calls.filter(call => call.includes('DELETE')).length === 1) code = 1;
       } else if (args.includes('POST')) {
         assert.ok(args.includes('draft=true'));
         stdout = JSON.stringify({ id: 7, draft: true });
@@ -43,7 +44,8 @@ async function host(t, { repository = 'example/private', privateRepo = true, pus
   };
   await activate(coda);
   t.after(deactivate);
-  assert.equal(available, true);
+  // Older borrowing gateways use this bit to decide if put can run without a repository hint.
+  assert.equal(available, Boolean(repository));
   return { calls, put: handlers.get('put'), drop: handlers.get('drop') };
 }
 
@@ -85,4 +87,15 @@ test('relay cleans up the draft after upload failure', async t => {
   const { put, calls } = await host(t, { failUpload: true });
   assert.equal((await put(request(bytes), context('friends'))).status, 502);
   assert.equal(calls.filter(args => args.includes('DELETE')).length, 1);
+});
+
+test('the cleanup timer retries a failed deletion from an automatically selected repository', async t => {
+  let cleanup;
+  t.mock.method(globalThis, 'setInterval', callback => { cleanup = callback; return { unref() {} }; });
+  const { put, calls } = await host(t, { repository: '', failUpload: true, failDeleteOnce: true });
+  assert.equal((await put(request(bytes, 'example/private'), context('friends'))).status, 502);
+  assert.equal(calls.filter(args => args.includes('DELETE')).length, 1);
+  await cleanup();
+  await cleanup();
+  assert.equal(calls.filter(args => args.includes('DELETE')).length, 2);
 });

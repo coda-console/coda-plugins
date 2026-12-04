@@ -60,12 +60,12 @@ export async function activate(coda) {
   const report = () => console.error('GitHub 中转：临时附件清理失败，稍后再试');
   const ownCaller = caller => caller?.plugin === 'friends' && caller.machine === owner;
   const settings = (await coda.settings.get()) ?? {};
-  function configure(values) {
+  const { owner } = await coda.put({ kind: KIND, key: 'local' }, { spec: {}, status: { available: false } });
+  async function configure(values) {
     const name = String(values?.[SETTING] ?? '').trim();
     repo = validRepo(name) ? name : '';
+    await coda.put({ kind: KIND, key: 'local' }, { spec: {}, status: { available: Boolean(repo) } });
   }
-  configure(settings);
-  const { owner } = await coda.put({ kind: KIND, key: 'local' }, { spec: {}, status: { available: true } });
   async function put(request, ctx) {
     if (!ownCaller(ctx.caller)) return new Response(null, { status: 403 });
     const repository = repo || request.headers.get('x-coda-workspace-repository');
@@ -107,7 +107,10 @@ export async function activate(coda) {
     } finally {
       writes--;
       if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
-      if (release && !complete) await deleteRelease(repository, release, AbortSignal.timeout(10_000)).catch(report);
+      if (release && !complete) await deleteRelease(repository, release, AbortSignal.timeout(10_000)).catch(() => {
+        owned.set(id, { repository, release, expires: 0 });
+        report();
+      });
     }
   }
   async function drop(request, ctx) {
@@ -149,7 +152,8 @@ export async function activate(coda) {
     } catch { report(); }
   }
   const handles = [await coda.stream(KIND, 'put', put), await coda.stream(KIND, 'drop', drop),
-    coda.settings.onChange(configure)];
+    coda.settings.onChange(values => configure(values).catch(() => console.error('GitHub 中转：无法应用仓库设置')))];
+  await configure(settings);
   const timer = setInterval(() => sweep(), 15 * 60 * 1000);
   timer.unref?.();
   current = () => {
