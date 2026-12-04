@@ -32,6 +32,7 @@ const PARTICIPANT = '11111111-1111-4111-8111-111111111111', CONNECTION = '222222
 const NOWHERE = '55555555-5555-4555-8555-555555555555';
 const SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
 const primarySpec = () => ({ agent: 'antigravity', title: 'Antigravity 测试实例', plugin: 'antigravity', defaultModel: 'opus', models: [{ id: 'opus', name: 'Opus', efforts: [], options: [] }], modes: [{ id: 'default' }], tiers: null });
+const genericSpec = () => ({ ...primarySpec(), agent: 'example', plugin: 'example' });
 const antigravitySpec = () => ({ agent: 'antigravity', title: 'Antigravity', plugin: 'antigravity', defaultModel: 'gemini', models: [{ id: 'gemini', name: 'Gemini', efforts: [], options: [] }], modes: [{ id: 'default' }, { id: 'auto' }], tiers: null });
 const AGY_RUNTIME = 'antigravity/friend-runtime@1';
 const proxySpec = () => ({ agent: 'magpie-friend-antigravity', title: 'Antigravity', plugin: 'magpie', defaultModel: '', models: [], modes: [] });
@@ -245,7 +246,7 @@ test('only records signed by a friend bound now count: blocking or removing the 
 test('a record that does not verify is left out: another machine\'s audience, a grantee that is not this machine, a holder that is not its signer, one by no friend', async t => {
   const { net, b } = await setup(t);
   const forged = (author, body, audience) => net.records.push({ author, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience });
-  const agents = [{ grant: '66666666-6666-4666-8666-666666666666', spec: primarySpec() }];
+  const agents = [{ grant: '66666666-6666-4666-8666-666666666666', spec: genericSpec() }];
   forged(H, { v: 1, holder: H, grantee: C, bridge: 'x', agents }, [B]);
   forged(H, { v: 1, holder: H, grantee: B, bridge: 'x', agents }, [B, C]);
   forged(STRANGER, { v: 1, holder: STRANGER, grantee: B, bridge: 'x', agents }, [B]);
@@ -260,7 +261,7 @@ test('a record that does not verify is left out: another machine\'s audience, a 
 
 test('past 500 targets the rest is cut and said in the log', async t => {
   const { net, b } = await setup(t);
-  const agents = Array.from({ length: MAX_TARGETS + 2 }, (_, i) => ({ grant: `66666666-6666-4666-8666-${String(i).padStart(12, '0')}`, spec: primarySpec() }));
+  const agents = Array.from({ length: MAX_TARGETS + 2 }, (_, i) => ({ grant: `66666666-6666-4666-8666-${String(i).padStart(12, '0')}`, spec: genericSpec() }));
   const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents };
   net.records.push({ author: H, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience: [B] });
   await b.gateway.refresh();
@@ -364,8 +365,8 @@ test('a revision that could not be written is written on a later round, even wit
 test('a target whose spec does not fit the catalog schema is left out and said in the log with the friend, the grant and what is wrong; the others in the same catalog are listed as ever', async t => {
   const { net, b } = await setup(t);
   const GOOD = '77777777-7777-4777-8777-777777777777', BAD = '88888888-8888-4888-8888-888888888888', ODD = '99999999-9999-4999-8999-999999999999';
-  const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents: [{ grant: BAD, spec: { agent: 'antigravity', title: 'Antigravity 测试实例' } }, { grant: GOOD, spec: primarySpec() },
-    { grant: ODD, spec: { ...primarySpec(), models: [{ id: 'opus' }] } }] };
+  const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents: [{ grant: BAD, spec: { agent: 'antigravity', title: 'Antigravity 测试实例' } }, { grant: GOOD, spec: genericSpec() },
+    { grant: ODD, spec: { ...genericSpec(), models: [{ id: 'opus' }] } }] };
   net.records.push({ author: H, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience: [B] });
   await b.gateway.refresh();
   // 经宿主按协议定义校验结果：合规的那个照常列出，整个目录不被拒。
@@ -446,7 +447,7 @@ test('malformed agent names are skipped one by one: a non-string title never thr
 test('a spec with no string name at all is refused by the schema, said in the log, and the legitimate item beside it stays listed', async t => {
   const { net, b } = await setup(t);
   const GOOD = '77777777-7777-4777-8777-777777777777', NAMELESS = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', OBJECTS = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-  const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents: [{ grant: NAMELESS, spec: { ...primarySpec(), title: null, agent: 7 } }, { grant: GOOD, spec: primarySpec() },
+  const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents: [{ grant: NAMELESS, spec: { ...primarySpec(), title: null, agent: 7 } }, { grant: GOOD, spec: genericSpec() },
     { grant: OBJECTS, spec: { ...primarySpec(), title: { toString: null }, agent: { toString: null } } }] };
   net.records.push({ author: H, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience: [B] });
   await b.gateway.refresh();
@@ -472,15 +473,18 @@ test('each Antigravity grant selects the local proxy and keeps an independent ta
   assert.deepEqual((await targetsOf(b)).map(target => target.id), [targetId(H, second)]);
 });
 
-test('a catalog that still advertises pre-MCP Claude only lists Antigravity', async t => {
+test('a catalog still advertising project-copy grants only lists the new proxy grant', async t => {
   const { net, h, b } = await setup(t);
   const { grant } = await h.self['agents.grant']({ machine: B, agent: AGY });
   const record = net.records.find(entry => entry.kind === KIND_AGENTS && entry.author === H);
   const oldGrant = 'b493d125-65a2-4bc6-866a-4a729b4f6172';
   record.body.agents.push({ grant: oldGrant, spec: { ...primarySpec(), agent: 'claude-sdk', title: 'Claude', plugin: 'claude' } });
+  const oldAntigravity = '094ee996-27b1-435d-a86c-2ac704ea30a5';
+  record.body.agents.push({ grant: oldAntigravity, spec: antigravitySpec() });
   await b.gateway.refresh();
   assert.deepEqual((await targetsOf(b)).map(target => target.id), [targetId(H, grant)]);
   await assert.rejects(b.open('acp-out', { target: targetId(H, oldGrant), participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
+  await assert.rejects(b.open('project-in', { target: targetId(H, oldAntigravity), participant: PARTICIPANT, turn: TURN }, { body: 'bundle' }), { code: 'not_found' });
   assert.deepEqual(b.opened, []);
 });
 

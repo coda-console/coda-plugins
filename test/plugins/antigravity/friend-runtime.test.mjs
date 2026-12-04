@@ -114,7 +114,6 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
     const sessionId = resume ?? config.sessionId;
     assert.ok(sessionId);
     await Promise.race([listed.promise, delay(5000, null, { ref: false }).then(() => { throw new Error('MCP discovery timed out'); })]);
-    await delay(180);
     phase = resume ? 'fixture-reopen' : 'fixture-first';
     requested = false;
     await call(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: phase }] });

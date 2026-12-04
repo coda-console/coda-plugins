@@ -97,7 +97,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
               found.push({ id, location: locationOf(name), spec: { agent: agy ? ANTIGRAVITY_PROXY : CLAUDE_PROXY, title: agy ? 'Antigravity' : 'Claude', plugin: 'magpie',
                 defaultModel: '', models: [], modes: [] } });
             }
-            if (!agy || spec.friendMcp === true) continue;
+            continue;
           }
           if ([CLAUDE_PROXY, ANTIGRAVITY_PROXY].includes(spec.agent)) continue;
           const target = { id, location, spec }, problem = targetProblem(target);

@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import { setTimeout as delay } from 'node:timers/promises';
 import { readFrames } from '@coda-console/protocol/frames';
 import { acceptRemoteFrame } from './remote-acp.mjs';
 import { startRouter } from './router.mjs';
@@ -292,8 +291,6 @@ async function run() {
     timeout.addEventListener('abort', abort, { once: true });
     try {
       await Promise.race([discovered.promise, stop.promise]);
-      // agy registers the tool schemas asynchronously after its stdio server reads the list response.
-      await delay(150, undefined, { signal: timeout });
     } catch {
       signal.throwIfAborted();
       throw new Error('出借端 Antigravity 的主控 MCP 工具未就绪');

@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promise
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
@@ -59,8 +60,11 @@ export async function activate(coda, { launch = start } = {}) {
       throw fail('invalid_input', 'Antigravity 借用参数无效或已连接');
     const stop = new AbortController(), live = AbortSignal.any([stop.signal, signal]);
     const directory = join(root, 'friend-sessions', grant, participant);
+    const previous = [...runs.values()].find(item => item.directory === directory);
+    if (previous?.signal.aborted) await previous.done.promise;
+    live.throwIfAborted();
     if ([...runs.values()].some(item => item.directory === directory)) throw fail('conflict', '该好友会话已在运行');
-    const run = { grant, directory, stop, signal: live, done: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
+    const run = { grant, directory, stop, signal: live, done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
     runs.set(connection, run);
     const release = () => {
       run.router?.close();
@@ -75,7 +79,8 @@ export async function activate(coda, { launch = start } = {}) {
         });
         if (!answer.ok) throw new Error('好友 MCP 流已断开');
         return answer.json();
-      }, () => { run.toolsReady = true; });
+      }, () => run.toolListSent.resolve());
+      live.throwIfAborted();
       try { await launch(run); } catch (error) {
         throw fail('service_unavailable', error.message);
       }
@@ -116,6 +121,7 @@ export async function activate(coda, { launch = start } = {}) {
       return new Response(coda.frames.write(messages(), { heartbeatMs: 15_000 }), { headers: { 'content-type': 'application/x-ndjson' } });
     } catch (error) {
       stop.abort();
+      run.router?.close();
       try {
         await run.closed;
         if (run.tokenFile) await rm(run.tokenFile, { force: true });
@@ -235,7 +241,23 @@ async function input(run, value) {
   if (!run.selected || run.selected !== params.sessionId) return reject('Antigravity 会话不匹配');
   if (method === 'session/prompt') {
     if (run.probe) return reject('模型目录探测不能发送消息');
-    if (!run.toolsReady) return reject('出借端 Antigravity 的主控 MCP 工具未就绪');
+    if (!run.toolsReady) {
+      const signal = AbortSignal.any([run.signal, AbortSignal.timeout(2000)]);
+      const aborted = Promise.withResolvers();
+      const abort = () => aborted.reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      try {
+        await Promise.race([run.toolListSent.promise, aborted.promise]);
+        // The CLI registers the declarations asynchronously after the local stdio tool list is delivered.
+        await delay(150, undefined, { signal });
+        run.toolsReady = true;
+      } catch {
+        run.signal.throwIfAborted();
+        return reject('出借端 Antigravity 的主控 MCP 工具未就绪');
+      } finally {
+        signal.removeEventListener('abort', abort);
+      }
+    }
     const prompt = Array.isArray(params.prompt) ? params.prompt.filter(item => item?.type === 'text' || item?.type === 'image') : [];
     return send(run, { ...rpc, id, method, params: { sessionId: run.selected, prompt } });
   }
@@ -275,10 +297,9 @@ async function loopback(forward, ready) {
         throw new Error('主控 MCP 应答不完整');
       const incoming = Object.fromEntries(['content-type', 'mcp-session-id']
         .filter(name => typeof result.headers?.[name] === 'string').map(name => [name, result.headers[name]]));
-      response.writeHead(result.status, incoming).end(result.body);
-      if (command.method === 'tools/list' && result.status === 200 && tools.every(name => result.body.includes(JSON.stringify(name)))) {
-        ready();
-      }
+      const listed = command.method === 'tools/list' && result.status === 200
+        && tools.every(name => result.body.includes(JSON.stringify(name)));
+      response.writeHead(result.status, incoming).end(result.body, listed ? ready : undefined);
     } catch { response.writeHead(502).end('主控 MCP 已断开'); }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
