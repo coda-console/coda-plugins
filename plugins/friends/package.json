@@ -75,8 +75,8 @@
         "spec": { "type": "object", "additionalProperties": false },
         "status": { "type": "object", "additionalProperties": false },
         "streams": {
-          "read": { "shape": "read", "input": { "type": "object", "additionalProperties": true } },
-          "share": { "shape": "read", "input": { "type": "object", "additionalProperties": true } }
+          "read": { "shape": "http", "input": { "type": "object", "additionalProperties": true } },
+          "share": { "shape": "http", "input": { "type": "object", "additionalProperties": true } }
         }
       },
       {
