@@ -7,14 +7,15 @@ import { activate, deactivate } from '../../../plugins/friends-github-relay/main
 const owner = 'local-machine';
 const signed = 'https://release-assets.githubusercontent.com/github-production-release-asset/cipher?token=fixture';
 const bytes = Buffer.from('ciphertext only');
-const request = body => new Request('http://adapter', { method: 'POST', body });
+const request = (body, repository) => new Request('http://adapter', { method: 'POST', body,
+  headers: repository ? { 'x-coda-workspace-repository': repository } : {} });
 const context = plugin => ({ caller: { plugin, machine: owner }, signal: new AbortController().signal });
 
-async function host(t, { privateRepo = true, failUpload = false } = {}) {
+async function host(t, { repository = 'example/private', privateRepo = true, push = true, failUpload = false, failAuth = false } = {}) {
   const handlers = new Map(), calls = [];
   let available;
   const coda = {
-    settings: { get: async () => ({ 'friends-github-relay.repository': 'example/private' }), onChange: () => ({ dispose() {} }) },
+    settings: { get: async () => ({ 'friends-github-relay.repository': repository }), onChange: () => ({ dispose() {} }) },
     put: async (_ref, { status }) => { available = status.available; return { owner }; },
     stream: async (_kind, name, fn) => { handlers.set(name, fn); return { dispose() {} }; },
     async spawn(cmd, args) {
@@ -33,7 +34,10 @@ async function host(t, { privateRepo = true, failUpload = false } = {}) {
         stdout = JSON.stringify({ id: 11, size: bytes.length });
       } else if (args.includes('HEAD')) {
         stderr = '< Location: ' + signed + '\n';
-      } else stdout = JSON.stringify({ private: privateRepo, push: true });
+      } else {
+        code = failAuth ? 1 : 0;
+        stdout = JSON.stringify({ private: privateRepo, push });
+      }
       return { stdout: Readable.from([Buffer.from(stdout)]), stderr: Readable.from([Buffer.from(stderr)]), exited: Promise.resolve({ code }), kill() {} };
     },
   };
@@ -48,20 +52,37 @@ test('relay uploads ciphertext to a private draft and removes it after delivery'
   const unauthorized = await put(request(bytes), context('another-plugin'));
   assert.equal(unauthorized.status, 403);
   assert.equal(calls.length, 0);
-  const response = await put(request(bytes), context('friends'));
+  const response = await put(request(bytes, 'another/candidate'), context('friends'));
   assert.equal(response.status, 200);
+  assert.equal(calls[0][1], 'repos/example/private');
   const { id, url } = await response.json();
   assert.equal(url, signed);
   assert.equal((await drop(request(JSON.stringify({ id })), context('friends'))).status, 204);
   assert.equal(calls.filter(args => args.includes('DELETE')).length, 1);
 });
 
-test('relay refuses public repositories and cleans up drafts after failure', async t => {
-  const a = await host(t, { privateRepo: false });
-  assert.equal((await a.put(request(bytes), context('friends'))).status, 502);
-  assert.equal(a.calls.length, 1);
-  deactivate();
-  const b = await host(t, { failUpload: true });
-  assert.equal((await b.put(request(bytes), context('friends'))).status, 502);
-  assert.equal(b.calls.filter(args => args.includes('DELETE')).length, 1);
+test('an empty setting uses the local candidate and validates it before creating a draft', async t => {
+  const { put, drop, calls } = await host(t, { repository: '' });
+  for (const invalid of [undefined, 'https://user:token@github.com/example/private', 'example/private?token=fixture'])
+    assert.equal((await put(request(bytes, invalid), context('friends'))).status, 422);
+  assert.equal(calls.length, 0);
+  const response = await put(request(bytes, 'example/private'), context('friends'));
+  assert.equal(response.status, 200);
+  assert.equal(calls[0][1], 'repos/example/private');
+  const { id } = await response.json();
+  assert.equal((await drop(request(JSON.stringify({ id })), context('friends'))).status, 204);
+});
+
+for (const [name, options] of [['public', { privateRepo: false }], ['read-only', { push: false }], ['no GitHub login', { failAuth: true }]]) {
+  test(`relay permits direct fallback for ${name} before any upload`, async t => {
+    const { put, calls } = await host(t, { repository: '', ...options });
+    assert.equal((await put(request(bytes, 'example/private'), context('friends'))).status, 422);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test('relay cleans up the draft after upload failure', async t => {
+  const { put, calls } = await host(t, { failUpload: true });
+  assert.equal((await put(request(bytes), context('friends'))).status, 502);
+  assert.equal(calls.filter(args => args.includes('DELETE')).length, 1);
 });

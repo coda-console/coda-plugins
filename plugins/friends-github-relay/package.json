@@ -3,7 +3,7 @@
   "id": "friends-github-relay",
   "displayName": "好友目录 · GitHub 中转",
   "description": "借用好友的 Claude 时，在本机用已登录的 GitHub 账号中转大目录的临时密文",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "categories": ["Skills 与工具"],
   "type": "module",
   "engines": { "coda": 50 },
@@ -18,7 +18,7 @@
         "friends-github-relay.repository": {
           "type": "string",
           "default": "",
-          "description": "中转专用的私有仓库（owner/repo）。留空关闭。只上传加密后的临时包。"
+          "description": "覆盖项目自动选择的 GitHub 私有仓库（owner/repo）。留空时使用项目的 GitHub origin。只上传加密后的临时包。"
         }
       }
     }

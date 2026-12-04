@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.18.0",
+  "version": "0.18.1",
   "categories": [
     "Skills 与工具"
   ],
@@ -72,7 +72,7 @@
         "status": { "type": "object", "properties": { "available": { "type": "boolean" } }, "required": ["available"], "additionalProperties": false },
         "operations": {},
         "streams": {
-          "put": { "description": "上传一份密文，回 JSON {id,url}。", "shape": "write", "input": { "type": "object", "additionalProperties": false } },
+          "put": { "description": "上传一份密文，回 JSON {id,url}。本机调用可在 x-coda-workspace-repository 头提供候选仓库。返回 422 表示没有上传，可继续好友直传。", "shape": "write", "input": { "type": "object", "additionalProperties": false } },
           "drop": { "description": "删除中转到的临时对象。", "shape": "write", "input": { "type": "object", "additionalProperties": false } }
         },
         "permissions": { "use": { "title": "中转好友目录的加密数据", "read": true, "streams": ["put", "drop"] } }

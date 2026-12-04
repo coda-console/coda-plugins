@@ -60,21 +60,23 @@ export async function activate(coda) {
   const report = () => console.error('GitHub 中转：临时附件清理失败，稍后再试');
   const ownCaller = caller => caller?.plugin === 'friends' && caller.machine === owner;
   const settings = (await coda.settings.get()) ?? {};
-  const { owner } = await coda.put({ kind: KIND, key: 'local' }, { spec: {}, status: { available: false } });
-  async function configure(values) {
+  function configure(values) {
     const name = String(values?.[SETTING] ?? '').trim();
     repo = validRepo(name) ? name : '';
-    await coda.put({ kind: KIND, key: 'local' }, { spec: {}, status: { available: Boolean(repo) } });
   }
+  configure(settings);
+  const { owner } = await coda.put({ kind: KIND, key: 'local' }, { spec: {}, status: { available: true } });
   async function put(request, ctx) {
     if (!ownCaller(ctx.caller)) return new Response(null, { status: 403 });
-    if (!repo || writes >= 3 || !request.body) return new Response(null, { status: 503 });
-    const repository = repo, id = randomUUID(), tag = PREFIX + id, stop = AbortSignal.any([ctx.signal, lifetime.signal]);
+    const repository = repo || request.headers.get('x-coda-workspace-repository');
+    if (!repository || !validRepo(repository)) return new Response(null, { status: 422 });
+    if (writes >= 3 || !request.body) return new Response(null, { status: 503 });
+    const id = randomUUID(), tag = PREFIX + id, stop = AbortSignal.any([ctx.signal, lifetime.signal]);
     let dir, release, complete = false, phase = '核对仓库权限';
     writes++;
     try {
       const permission = JSON.parse(await call(['api', `repos/${repository}`, '--jq', '{private, push:.permissions.push}'], stop));
-      if (permission.private !== true || permission.push !== true) throw new Error('需要可写的私有仓库');
+      if (permission.private !== true || permission.push !== true) return new Response(null, { status: 422 });
       phase = '接收密文';
       dir = await mkdtemp(join(tmpdir(), 'coda-friend-workspace-'));
       const asset = join(dir, 'workspace.enc'), size = await saveCiphertext(request.body, asset, stop);
@@ -98,6 +100,7 @@ export async function activate(coda) {
       complete = true;
       return Response.json({ id, url: url.href });
     } catch {
+      if (phase === '核对仓库权限' && !stop.aborted) return new Response(null, { status: 422 });
       // CLI traces may contain a live signed URL. Keep them out of all diagnostics.
       console.error(`GitHub 中转：${phase}失败，请检查账号与私有仓库设置`);
       return new Response(null, { status: 502 });
@@ -146,8 +149,7 @@ export async function activate(coda) {
     } catch { report(); }
   }
   const handles = [await coda.stream(KIND, 'put', put), await coda.stream(KIND, 'drop', drop),
-    coda.settings.onChange(values => configure(values).catch(() => console.error('GitHub 中转：无法应用仓库设置')))];
-  await configure(settings);
+    coda.settings.onChange(configure)];
   const timer = setInterval(() => sweep(), 15 * 60 * 1000);
   timer.unref?.();
   current = () => {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,33 @@ import { fileURLToPath } from 'node:url';
 import { decode, packageFor } from '../../../plugins/friends/agent-workspace/directory-mirror.mjs';
 
 const program = fileURLToPath(new URL('../../../plugins/friends/agent-workspace/entry.mjs', import.meta.url));
+
+test('the borrower driver takes only the GitHub owner and repo from its local Git origin', t => {
+  const root = mkdtempSync(join(tmpdir(), 'coda-workspace-origin-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', '--quiet', root]);
+  const workspace = join(root, 'subdir');
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, 'file'), 'fixture');
+
+  const prepare = origin => {
+    if (origin) execFileSync('git', ['config', '--local', 'remote.origin.url', origin], { cwd: root });
+    const driver = spawnSync(process.execPath, [program, workspace, join(root, 'candidates')],
+      { env: {}, input: '{"op":"prepare"}\n', encoding: 'utf8' });
+    assert.equal(driver.status, 0, driver.stderr);
+    const { result } = JSON.parse(driver.stdout);
+    assert.deepEqual(decode(result).puts.map(put => put.path), ['file']);
+    return JSON.parse(result);
+  };
+  const withoutOrigin = prepare();
+  for (const origin of ['https://github.com/example/private.git', 'git@github.com:example/private.git', 'ssh://git@github.com/example/private.git']) {
+    const snapshot = prepare(origin);
+    assert.equal(snapshot.relayRepository, 'example/private');
+    assert.equal(snapshot.relayProject, withoutOrigin.relayProject);
+  }
+  for (const origin of ['https://name:secret@github.com/example/private.git', 'https://github.com.evil.test/example/private', 'git@elsewhere:example/private'])
+    assert.equal(prepare(origin).relayRepository, undefined);
+});
 
 test('a rebuilt workspace restores private timer state without sending it to the peer', async t => {
   const root = mkdtempSync(join(tmpdir(), 'coda-workspace-state-'));

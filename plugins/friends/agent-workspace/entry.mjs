@@ -2,6 +2,7 @@
 // are supplied once at launch, and no request can change them.
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { decode, digestOf, LIMITS, packageFor, receive } from './directory-mirror.mjs';
@@ -37,6 +38,17 @@ function projectKey() {
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+function githubRepository() {
+  try {
+    const origin = execFileSync('git', ['config', '--local', '--get-all', 'remote.origin.url'], {
+      cwd: root, encoding: 'utf8', timeout: 1500, maxBuffer: 4096, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[-_.A-Za-z0-9]{1,104})\/?$/.exec(origin);
+    const name = match?.[1].replace(/\.git$/, '');
+    return name && /^[^/]+\/[-_.A-Za-z0-9]{1,100}$/.test(name) ? name : undefined;
+  } catch { return undefined; }
+}
+
 function after(before, change) {
   if (change.base !== digestOf(before)) throw new Error('好友目录镜像的基线不一致');
   const entries = new Map(before.map(entry => [entry.path, entry]));
@@ -66,7 +78,8 @@ function exchange({ op, files }) {
     sent = after(base, decode(change));
     if (!stateDirectory && !initialized) {
       initialized = true;
-      const hint = `,"relayProject":"${projectKey()}"}`;
+      // The local friends gateway consumes these fields before forwarding any mirror data.
+      const hint = ',' + JSON.stringify({ relayProject: projectKey(), relayRepository: githubRepository() }).slice(1);
       if (Buffer.byteLength(change) + hint.length - 1 <= LIMITS.text) return change.slice(0, -1) + hint;
     }
     return change;

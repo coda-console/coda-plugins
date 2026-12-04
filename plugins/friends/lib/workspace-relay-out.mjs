@@ -10,13 +10,9 @@ export class OutgoingWorkspaceRelay {
     this.connections = new Map();
   }
   async begin({ target, connection, grant, signal, body }) {
-    let providers;
-    try { providers = await this.coda.list(ADAPTER, { scope: 'local' }); }
-    catch { return body; }
-    const active = providers.filter(record => record.local === true && record.status?.available === true);
-    if (active.length !== 1 || signal.aborted) return body;
+    if (signal.aborted) return body;
     const key = target + '/' + connection;
-    const slot = { grant, connection, signal, adapter: { kind: ADAPTER, id: active[0].id }, pending: null, native: new Map() };
+    const slot = { grant, connection, signal, pending: null, native: new Map() };
     this.connections.set(key, slot);
     return watchLines(body, signal, () => slot.native.size, line => {
       const response = jsonFrame(line);
@@ -29,8 +25,18 @@ export class OutgoingWorkspaceRelay {
       if (this.connections.get(key) === slot) this.connections.delete(key);
     });
   }
-  async upload(adapter, bytes, signal) {
-    const response = await this.coda.openStream(adapter, 'put', { body: bytes, signal, headers: { 'content-type': 'application/octet-stream' } });
+  async adapter() {
+    try {
+      const records = await this.coda.list(ADAPTER, { scope: 'local' });
+      const active = records.filter(record => record.local === true && record.status?.available === true);
+      return active.length === 1 ? { kind: ADAPTER, id: active[0].id } : null;
+    } catch { return null; }
+  }
+  async upload(adapter, bytes, repository, signal) {
+    const headers = { 'content-type': 'application/octet-stream' };
+    if (typeof repository === 'string') headers['x-coda-workspace-repository'] = repository;
+    const response = await this.coda.openStream(adapter, 'put', { body: bytes, signal, headers });
+    if (response.status === 422) return null;
     if (response.status !== 200) throw new Error('中转适配器无法上传');
     const object = JSON.parse(await readBounded(response.body, 16 * 1024, signal));
     if (!UUID.test(object.id) || typeof object.url !== 'string' || object.url.length > 8192) throw new Error('中转适配器返回的文件不合规');
@@ -62,14 +68,6 @@ export class OutgoingWorkspaceRelay {
         this.connections.delete(key);
         return legacy(body);
       }
-      try {
-        const hello = await send('hello');
-        if (hello.status !== 204) throw new Error('远端未启用好友目录中转');
-      } catch (error) {
-        this.connections.delete(key);
-        if (error?.code === 'forbidden' || error?.code === 'revoked' || stop.aborted) throw error;
-        return legacy(body);
-      }
       slot.pending = { id: frame.id, chunks: [], size: 0 };
       return noContent();
     }
@@ -89,15 +87,27 @@ export class OutgoingWorkspaceRelay {
     }
     if (frame.type !== 'ready') throw new Error('首次目录镜像帧顺序不正确');
     slot.pending = null;
-    const started = performance.now(), text = Buffer.concat(pending.chunks, pending.size).toString('utf8');
-    const project = JSON.parse(text).relayProject;
-    if (!DIGEST.test(project)) {
+    const started = performance.now(), raw = Buffer.concat(pending.chunks, pending.size).toString('utf8');
+    const hint = JSON.parse(raw);
+    const project = hint?.relayProject, repository = hint?.relayRepository;
+    // The repository is only for our local adapter, including when we fall back to the original friend stream.
+    const text = hint && Object.hasOwn(hint, 'relayRepository') ? JSON.stringify({ ...hint, relayRepository: undefined }) : raw;
+    const direct = async reason => {
       this.connections.delete(key);
+      if (reason) this.log(`好友目录中转：${reason}，使用好友直传`);
       await replay(legacy, pending.id, text, stop);
       return noContent();
+    };
+    if (!DIGEST.test(project)) return direct('目录镜像没有缓存标识');
+    try {
+      const hello = await send('hello');
+      if (hello.status !== 204) return direct('出借端未启用中转');
+    } catch (error) {
+      if (error?.code === 'forbidden' || error?.code === 'revoked' || stop.aborted) throw error;
+      return direct('出借端未启用中转');
     }
     const next = snapshot(text), id = pending.id;
-    let phase = 'cache-hit', fields = { id }, stored = null;
+    let phase = 'cache-hit', fields = { id }, adapter, stored;
     try {
       const offer = await send('offer', { id, project, version: next.version });
       if (offer.status !== 200) throw new Error('出借端拒绝好友目录中转');
@@ -105,20 +115,19 @@ export class OutgoingWorkspaceRelay {
       if (base !== next.version) {
         if (base !== null && (!DIGEST.test(base) || !Array.isArray(entries))) throw new Error('好友目录缓存协商失败');
         const payload = base ? delta(next, entries) : text;
-        if (!base && Buffer.byteLength(payload) < RELAY_MIN) {
-          this.connections.delete(key);
-          await replay(legacy, id, text, stop);
-          return noContent();
-        }
+        if (!base && Buffer.byteLength(payload) < RELAY_MIN) return direct();
         if (base && Buffer.byteLength(payload) < RELAY_MIN) {
           phase = 'delta';
           fields.delta = payload;
         } else {
+          adapter = await this.adapter();
+          if (!adapter) return direct('主控端没有可用中转适配器');
           phase = base ? 'relay-delta' : 'relay-full';
           const binding = { grant: slot.grant, connection, id, project, version: next.version, base };
           const sealed = await seal(payload, binding);
           stop.throwIfAborted();
-          stored = await this.upload(slot.adapter, sealed.bytes, stop);
+          stored = await this.upload(adapter, sealed.bytes, repository, stop);
+          if (!stored) return direct('没有可写的 GitHub 私有仓库，或 GitHub 账号不可用');
           const fetched = await send('download', { id, url: stored.url, size: sealed.bytes.length, digest: sealed.digest });
           if (fetched.status !== 204) throw new Error('出借端没有收到中转文件');
           Object.assign(fields, { key: sealed.key, iv: sealed.iv, tag: sealed.tag });
@@ -134,7 +143,7 @@ export class OutgoingWorkspaceRelay {
       if (stop.aborted) throw stop.reason;
       throw new Error('好友目录中转失败，未能完成首轮同步');
     } finally {
-      if (stored) void this.cleanup(slot.adapter, stored.id);
+      if (stored) void this.cleanup(adapter, stored.id);
     }
   }
 }
