@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.19.0",
+  "version": "0.20.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -35,11 +35,15 @@
     ]
   },
   "optionalUses": {
+    "claude/friend-runtime@1": ["session"],
     "remote-exec/machine@1": [
       "use"
     ]
   },
   "contributes": {
+    "commands": [
+      { "name": "coda-friends-claude", "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/lib/claude-proxy-command.mjs\"" }
+    ],
     "views": [
       {
         "id": "friends",
@@ -266,6 +270,7 @@
         "spec": { "type": "object", "properties": {}, "additionalProperties": false },
         "status": { "type": "object", "properties": {}, "additionalProperties": false },
         "operations": {},
+        "permissions": { "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"] } },
         "streams": {
           "acp-out": {
             "description": "同 coda/agent@1 的 acp-out，grant 是本机授给来访机器的 Agent 授权号。",
@@ -273,7 +278,7 @@
             "frames": true,
             "input": {
               "type": "object",
-              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "connection": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" } },
+              "properties": { "callback": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }, "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "connection": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" } },
               "required": ["grant", "participant", "connection"],
               "additionalProperties": false
             }
@@ -320,6 +325,8 @@
               "additionalProperties": false
             }
           },
+          "mcp": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
+          "mcp-local": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "file-out": {
             "description": "同 coda/agent@1 的 file-out，grant 是本机授给来访机器的 Agent 授权号。请求的 Range，应答的状态（200、206、416）、Content-Range、Content-Length、Accept-Ranges 与失败原样带回。",
             "shape": "read",
@@ -347,7 +354,7 @@
       "remote-exec/machine@1"
     ],
     "friendStreams": [
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out"] }
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "mcp"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",

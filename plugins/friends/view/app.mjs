@@ -808,7 +808,7 @@ function drawLendPicker() {
     return h('li', {}, h('button', { class: 'pick', type: 'button', disabled: Boolean(why), onclick: () => { if (!why) lendTo(m, one.agent, one.machine); } },
       h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, one.name), h('span', { class: 'g-sub truncate' }, `借给 TA 的 ${one.where}`)),
       why ? h('span', { class: 'why' }, why) : null));
-  }) : emptyRow('本机没有能借出的 Antigravity。Claude 通过 Magpie 分享模型。'));
+  }) : emptyRow('本机没有能借出的 Claude SDK 或 Antigravity。'));
 }
 
 // 操作记录的摘要：时间、操作、命令摘要、结局、耗时。

@@ -25,11 +25,11 @@
 - **要共享别的电脑**：不必在那台上再加一次好友。加了好友的这台作网关，能把同一空间里别的电脑的远程执行逐台授给好友（见下一节「经网关授出别的机器」）。
 - **几台电脑绑定同一个身份、又在同一个空间里时**，其他电脑发布的记录由 Coda 在这几台之间同步，好友从加了他的那台读取（见 Coda 仓库 `docs/peers.md`）。这是 Coda 基座的行为，本插件不另外保证，也不检查同步是否已经完成。
 
-## 向好友借用 Claude 模型
+## 向好友借用 Claude Agent
 
-Claude 会话在借用端运行，项目、文件工具和 Shell 审批都在借用端。本机 Claude SDK 从「Magpie · Claude 借用（本机）」选择好友提供的模型。出借端使用独立 Magpie 和已有登录的 Claude Code。连接、授权和撤权见 [Magpie 的 Claude 借用说明](../magpie/README.md#向好友借用-claude-模型)。
+出借方在好友页把本机的 Claude SDK 授给主控机。主控机在 Agent 选择器选择「好友 · Claude」，文件工具和 Bash 由主控的 Magpie 执行，Bash 走 Coda 审批。撤权后新会话无法连接，正在运行的会话与工具请求随授权中止。操作说明见 [Magpie 的 Claude 借用](../magpie/README.md#向好友借用-claude-agent)。
 
-旧的 Claude Agent 授权升级后撤销，正在用的会话需要新开一个本机 Claude 会话。原先的目录镜像和 GitHub 中转已移除，[旧方案留档](https://github.com/coda-console/coda-plugins/issues/541)。
+旧 Claude Agent 授权保持撤销，需要重新授予。之前的目录镜像和 GitHub 中转设计见 [旧方案留档](https://github.com/coda-console/coda-plugins/issues/541)。
 
 ## 把远程执行授给好友
 
@@ -208,7 +208,7 @@ coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友�
 - **定向目录**：每台受授机器一条 `friends/rpc-agents`，本机机器钥匙签，受众恰是那台的机器钥匙：`{ v: 1, holder, grantee, bridge, agents: [{ grant, spec }] }`，`spec` 是那条 `coda/agent@1` 记录的 spec（与协议包 `coda/agent-gateway@1` 的 `Target.spec` 同形），`bridge` 是本机好友桥记录的 ID。
   授出、撤销、Agent 记录变了（模型、名字）或没了时重发或撤回；发不出去（读不出机器钥匙等）的记下来，Accord 变化与每 15 秒兜底时再补。
   订阅不上本机 Agent 记录的变化时写日志，每 15 秒的兜底重试订阅，订阅上后把所有有效授权的目录核对一遍（内容没变的不重发）。
-- **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`），只对好友开放六条流 `acp-out`、`acp-in`、`project-in`、`project-out`、`attachment-in`、`file-out`（`friendStreams`），参数同 `coda/agent@1` 的同名流、另加必填的 `grant`。
+- **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`），对好友开放 `acp-out`、`acp-in`、`project-in`、`project-out`、`attachment-in`、`file-out` 与 `mcp`（`friendStreams`），参数同 `coda/agent@1` 的同名流、另加必填的 `grant`。
   只认宿主给的 `ctx.caller.friend.machine`（请求里自报的身份不算）：`grant` 须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份，否则 `forbidden`、`effects: none`，什么也不开。
   通过后以本插件身份（`lend`）开那份授权指向的 `coda/agent@1` 记录的同名流，查询串的 `grant` 填这份授权号，其余参数照转；请求体（流式，不整块读进内存）、响应体与状态原样双向转，读的一方取消、来访者走了、上游断了，另一头随之放手。
   照转的头：有请求体的带 `Content-Type`；`file-out` 另把请求的 `Range` 带过去，把应答的 `Content-Type`、`Content-Range`、`Content-Length`、`Accept-Ranges` 带回（状态 200、206、416 照抄）；别的流应答只带 `Content-Type`。`attachment-in` 的 200 与 `{"path"}`、各条流的拒绝都原样带回。整台机器同时只借给一个好友、工作目录按授权分开，由 Coda 判。

@@ -99,7 +99,7 @@ function lendingFake(store) {
 
 // `streamError` 给了，登记那条桥流时以它失败（桥没就绪）；`watchErrors` 是前几次订阅 Agent 记录各以什么失败。定时兜底由测试经 `tick` 推。
 // `platform` 是出借端的系统（默认 darwin，同 macOS 上的原行为；Linux 的用例传 linux）。
-async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin' } = {}) {
+async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null } = {}) {
   if (!dir) {
     dir = await mkdtemp(join(tmpdir(), 'friends-lending-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -108,7 +108,7 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
   const store = createRpcStore(dir), lend = lendingFake(store), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
   const watchers = new Set(), ticks = [];
   const coda = { ...host.coda,
-    list: async (kind, options) => kind === AGENT ? structuredClone([...agents.values()]) : host.coda.list(kind, options),
+    list: async (kind, options) => kind === AGENT ? structuredClone([...agents.values()]) : kind === 'claude/friend-runtime@1' && runtime ? [runtime] : host.coda.list(kind, options),
     stream: async (kind, name, fn) => { if (streamError?.name === name) throw streamError.error; return host.coda.stream(kind, name, fn); },
     get: async ref => {
       if (ref.kind === ACCORD) return accord.get();
@@ -117,7 +117,7 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
       return structuredClone(agents.get(ref.id));
     },
     query: accord.query,
-    call: (ref, operation, input) => ref.kind === ACCORD ? accord.call(ref, operation, input) : (assert.deepEqual([ref.kind, operation], [AGENT, 'forget']), lend.forget(ref, input)),
+    call: (ref, operation, input) => ref.kind === ACCORD ? accord.call(ref, operation, input) : (assert.deepEqual([ref.kind, operation], [ref.kind === runtime?.kind ? runtime.kind : AGENT, 'forget']), lend.forget(ref, input)),
     watch: async (kind, listener, options) => {
       if (kind === ACCORD) return accord.watch(kind, listener);
       if (kind !== AGENT) return host.coda.watch(kind, listener, options);
@@ -153,7 +153,7 @@ test('the bridge protocol is valid, exposes its ACP streams to friends, and uses
   const definition = manifest.contributes.protocols.find(one => one.name === BRIDGE);
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: BRIDGE }), null);
   const streams = ['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out'];
-  assert.deepEqual(Object.keys(definition.streams), streams);
+  assert.deepEqual(Object.keys(definition.streams).sort(), [...streams, 'mcp', 'mcp-local'].sort());
   for (const name of streams) {
     const stream = definition.streams[name];
     const own = AGENT_PROTOCOL.streams[name];
@@ -161,11 +161,11 @@ test('the bridge protocol is valid, exposes its ACP streams to friends, and uses
     // 同 coda/agent@1 的那条，只是 grant 必填。
     assert.deepEqual(stream.input.required, ['grant', ...own.input.required], name);
     // 各参数的约束也同那条（说明文字不比）。
-    const bare = ({ properties }) => Object.fromEntries(Object.entries(properties).map(([key, { description, ...rest }]) => [key, rest]));
+    const bare = ({ properties }) => Object.fromEntries(Object.entries(properties).filter(([key]) => key !== 'callback').map(([key, { description, ...rest }]) => [key, rest]));
     assert.deepEqual(bare(stream.input), bare(own.input), name);
   }
-  assert.equal(definition.permissions, undefined);
-  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: BRIDGE, streams: streams }]);
+  assert.deepEqual(definition.permissions['mcp-local'].streams, ['mcp-local']);
+  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: BRIDGE, streams: [...streams, 'mcp'] }]);
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);
@@ -587,10 +587,10 @@ test('on a lending end that is not macOS, Antigravity is not lendable: not liste
   assert.deepEqual(h.errors, []);
 });
 
-test('native Claude uses Magpie and its old Agent grant cannot open the bridge', async t => {
+test('Claude needs the updated plugin and its old Agent grant stays revoked', async t => {
   const h = await setup(t);
   assert.ok(!(await h.self['agents.targets']()).some(target => target.id === CLAUDE));
-  await assert.rejects(h.self['agents.grant']({ machine: F1M, agent: CLAUDE }), { code: 'invalid_input', message: /Magpie/ });
+  await assert.rejects(h.self['agents.grant']({ machine: F1M, agent: CLAUDE }), { code: 'service_unavailable', message: /更新 Claude/ });
   const { entry } = await h.store.addAgentGrant({ holder: { machine: MK }, grantee: F1M, agent: CLAUDE, createdAt: 1 });
   await assert.rejects(h.open('acp-out', { grant: entry.id, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' });
   assert.deepEqual(h.lend.opened, []);
@@ -600,4 +600,28 @@ test('native Claude uses Magpie and its old Agent grant cannot open the bridge',
   assert.ok((await next.store.getAgentGrant(entry.id)).revokedAt !== undefined);
   assert.deepEqual(next.lend.forgets.map(call => call.input), [{ grant: entry.id }]);
   assert.deepEqual(catalogs(next.accord), []);
+});
+
+test('Claude grants open the plugin runtime and cancel MCP on revoke, with no project stream', async t => {
+  const runtime = { kind: 'claude/friend-runtime@1', id: 'native', local: true, plugin: 'claude' };
+  const h = await setup(t, { platform: 'linux', runtime });
+  const loan = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  assert.equal((await h.store.getAgentGrant(loan.grant)).friendMcp, true);
+  assert.equal(catalogs(h.accord)[0].body.agents[0].spec.friendMcp, true);
+  assert.ok((await h.self['agents.targets']()).some(target => target.id === CLAUDE));
+  const input = { grant: loan.grant, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED };
+  await assert.rejects(h.open('acp-out', input, { machine: F2M }), { code: 'forbidden' });
+  await assert.rejects(h.open('project-in', { grant: loan.grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M, body: 'bundle' }), { code: 'forbidden' });
+  const opened = await h.open('acp-out', input, { machine: F1M });
+  const execution = h.lend.opened[0];
+  assert.deepEqual(execution.ref, { kind: runtime.kind, id: runtime.id });
+  assert.equal(execution.name, 'session');
+  assert.equal(execution.params.bridge, h.bridge.id);
+  assert.equal(execution.params.callback, undefined, 'only friends retains the remote destination');
+  await assert.rejects(h.open('mcp-local', { connection: CONNECTION }, { caller: { plugin: 'other' }, body: '{}' }), { code: 'forbidden' });
+  await h.self['agents.revoke']({ grant: loan.grant });
+  assert.equal(execution.aborted, true);
+  assert.equal(h.lend.forgets.at(-1).ref.kind, runtime.kind);
+  await assert.rejects(h.open('mcp-local', { connection: CONNECTION }, { caller: { plugin: 'claude' }, body: '{}' }), { code: 'forbidden' });
+  await opened.body.cancel().catch(() => {});
 });

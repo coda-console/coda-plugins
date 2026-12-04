@@ -21,7 +21,9 @@ if (process.argv.includes('--help')) {
     setTimeout(() => process.exit(code || 1), 5000).unref();
     try { await session.close(); } finally { process.stdout.write('', () => process.exit(code)); }
   };
-  const session = new ClaudeSession({ sdk, onEnded: () => void stop(1) });
+  const borrowedUrl = process.env.CODA_CLAUDE_FRIEND_MCP;
+  const borrowed = borrowedUrl ? { directory: process.cwd(), server: { type: 'http', url: borrowedUrl } } : undefined;
+  const session = new ClaudeSession({ sdk, borrowed, onEnded: () => void stop(1) });
   session.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin))).closed.then(() => stop());
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, () => void stop());
 }

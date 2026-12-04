@@ -16,7 +16,7 @@
 //   找到就经本机 Accord 的 friend 流开持有机那条桥记录的同名流，查询串照转、另填这份授权的 `grant`（调用方带不进 grant：参数表不收）；
 //   请求体（流式，不整块读进来）、响应体与状态原样转，头照 agent-lending 的 passHeaders（file-out 的 Range 与分段应答的头）；
 //   读的一方取消、调用方走了、对端断了，另一头随之放手。出借端的拒绝（如 conflict）原样抛回。
-// - 只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`，开流时恰为
+// - Coda 的网关只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`，开流时恰为
 //   `{ machine: 本机 ID }`（Coda 组件以空调用方开流，宿主只补本机 ID；插件带 plugin，客户端带 local 或 device，好友带 friend，别台的 machine 不是本机），
 //   本机 ID 取自宿主写回的网关记录的 owner。别的一律 forbidden。
 import { createHash } from 'node:crypto';
@@ -73,7 +73,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     try { accord = await coda.get(ACCORD); } catch (e) { if (e?.code !== 'not_found') throw e; /* 没有 Accord：没有身份，也没有好友 */ }
     const me = machineOf(accord);
     const friends = (Array.isArray(accord?.status?.friends) ? accord.status.friends : []).filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine));
-    const found = [], routes = new Map();
+    const found = [], routes = new Map(), claude = new Map();
     if (isAuthor(me) && friends.length) {
       const nick = friend => (isAuthor(friend.author) ? friend.author : friend.machine);
       const titles = identityTitles(friends.map(nick));
@@ -83,8 +83,13 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
         if (!checked?.ok) continue;
         const name = titles.get(nick(friend));
         for (const { grant, spec } of checked.body.agents) {
-          if (isClaudeAgent(spec)) continue;
-          const id = targetId(record.author, grant), target = { id, location: locationOf(name, agentName(spec)), spec }, problem = targetProblem(target);
+          const id = targetId(record.author, grant), location = locationOf(name, agentName(spec));
+          if (isClaudeAgent(spec)) {
+            if (spec.friendMcp === true && !claude.has(id))
+              claude.set(id, { id, location, grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author });
+            continue;
+          }
+          const target = { id, location, spec }, problem = targetProblem(target);
           if (problem) { log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式，没有列出：${problem}`); continue; }
           if (routes.has(id)) continue;
           routes.set(id, { grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope });
@@ -96,7 +101,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       log(`好友借给本机的 Agent 有 ${found.length} 个，超过上限 ${MAX_TARGETS}，后 ${found.length - MAX_TARGETS} 个没有列出`);
       for (const { id } of found.splice(MAX_TARGETS)) routes.delete(id);
     }
-    return { targets: found, routes, revision: revisionOf(found) };
+    return { targets: found, routes, claude, revision: revisionOf(found) };
   }
 
   // 重算；目录变了先换内容再写 catalogRevision（Coda 看到新的 revision 来读时读到的就是它），没写进去的下次再写。读不出来的保留上一份。
@@ -133,7 +138,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
 
   return {
     // 测试与诊断用：此刻的目录与网关记录 ID。
-    catalog: () => current, id: () => gatewayId,
+    catalog: () => current, claude: () => current.claude ?? new Map(), id: () => gatewayId,
     refresh,
     async start() {
       handles.push(await coda.handle(GATEWAY, 'catalog', catalog));
