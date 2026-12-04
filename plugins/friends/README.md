@@ -189,8 +189,8 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把本机的 Agent 借给好友
 
-coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。要 Coda API Level 45（`coda/agent@1` 的 `lend` 权限组与核心协议 `coda/agent-gateway@1`，含 6.42.0 起的 `attachment-in`、`file-out`）。
-**借出 Antigravity 另需宿主包含 coda 主仓提交 `5fe146875374e827c40bb38e1082669b15438cba`（或之后的版本）**：它带来 macOS 沙箱、机主当前账号的授权登录态、模型目录、new/load/resume、项目同步与 forget。只满足 API Level 45 / 6.42.0 不足以使用 Antigravity 出借。借出 Claude 不受此限。
+coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。要 Coda API Level 49（0.16.2 起，见下面「版本门槛」；`coda/agent@1` 的 `lend` 权限组与核心协议 `coda/agent-gateway@1`，含 6.42.0 起的 `attachment-in`、`file-out`）。
+**版本门槛：friends 0.16.2 起需要 Coda API Level 49**（清单 `engines.coda`，Coda 据此安装）。Antigravity 出借的宿主支持（macOS 沙箱、机主当前账号的授权登录态、模型目录、new/load/resume、项目同步与 forget）来自 coda 主仓提交 `5fe146875374e827c40bb38e1082669b15438cba`，API Level 49 的宿主包含它。低于 49 的宿主不会安装 0.16.2，继续使用 0.16.1，只能借出 Claude，与原来一样；不会出现新版授出却无法运行 Antigravity 的情况。
 
 - **可借的 Agent 与要求**：现在可借 Coda 自己提供的 Claude 与 Antigravity（[Antigravity 插件](../antigravity/README.md#借给好友)）。出借端须是 macOS（Antigravity 的沙箱只在 macOS 上运行）：在 Linux 等出借端，Antigravity 不列出、不能授出、不进定向目录，已有的授权也不开桥（Claude 不受影响）。借出的 Antigravity 用机主当前账号与额度，好友驱动的 Agent 能读取它自己的出借登录态（机主当前账号的授权，私有文件），所以只借给信任的好友。借用端不需要安装该 Agent，也不需要它的登录。
 - **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（现在只列 Claude 与 Antigravity，`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。

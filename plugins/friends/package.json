@@ -10,7 +10,7 @@
   ],
   "type": "module",
   "engines": {
-    "coda": 45
+    "coda": 49
   },
   "main": "main.mjs",
   "activationEvents": [

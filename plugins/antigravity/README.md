@@ -86,7 +86,7 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 Antigravity 可以借给已互认的好友，与 Claude 走同一套出借（好友插件的[把本机的 Agent 借给好友](../friends/README.md#把本机的-agent-借给好友)）。要点：
 
 - **出借端须是 macOS**：Antigravity 在 macOS 沙箱里运行；Linux 等出借端不列出、不授出它。
-- **宿主版本**：借出 Antigravity 需要包含 coda 主仓提交 `5fe146875374e827c40bb38e1082669b15438cba`（或之后的版本）的宿主；只满足 API Level 45 / 6.42.0 不够。
+- **宿主版本**：借出 Antigravity 由好友插件 0.16.2 提供，它要求 Coda API Level 49（清单 `engines.coda`）；低于 49 的宿主装的是 0.16.1，只能借出 Claude。本插件自己的 `engines` 不变，普通使用不受这个门槛影响。API Level 49 的宿主包含 coda 主仓提交 `5fe146875374e827c40bb38e1082669b15438cba` 的出借支持。
 - **用机主当前账号与额度**：借出的会话用的是出借这台机器上机主当前登录的 Antigravity 账号，消耗的也是它的额度，不是借方的。
 - **登录态对好友驱动的 Agent 可见**：好友驱动的 Agent 能读取它自己的出借登录态（机主当前账号的授权，存在私有文件里），所以只借给信任的好友。
 - **借方不需要安装**：借用端不用装 Antigravity，也不用它的登录；借来的 Agent 出现在借用端 Coda 的 Agent 选择器里。
