@@ -10,6 +10,20 @@ Coda 交来的 MCP 服务（含 `coda` 服务 `env` 里的令牌 `CODA_TOKEN`）
 入口改为：会话打开时在系统临时目录下 `mkdtemp` 建目录（0700），把 `{ mcpServers }` 写进里面的 `mcp.json`（0600），用 `extraArgs` 交 `--mcp-config <路径>`。
 入口这一侧，令牌不再进命令行，只写进这个文件；会话结束（进程被关、查询自己结束）时连目录一起删。进程崩溃留下的目录不另外清理：令牌随托管记录作废，系统临时目录也会自己回收。没有 MCP 服务的会话不建目录。
 
+## 封装策略（CODA_AGENT_POLICY=packaged）
+
+清单声明 `packaged: true`（API Level 48）：启动环境带 `CODA_AGENT_POLICY=packaged` 时，入口把会话固定在隔离配置上，其余值（含未设）与从前完全一样。配置只写在 `open()` 构造的 `launch` 里，新建、`session/load` 恢复和换模型服务的 reroute 都从它起查询，三种途径一致：
+
+- **自带全关**：`tools: []`（无 Read/Edit/Bash/Agent/Task/后台任务/Skill/Workflow/ToolSearch/SendMessage 等任何原生工具）、`skills: []`、`settingSources: []`（不读用户、项目、本机设置，设置里自带的 MCP、允许规则、`defaultMode` 一概不生效）。
+- **模式固定**：`permissionMode: 'dontAsk'`（未预先允许即拒绝），且不交 `allowDangerouslySkipPermissions`，SDK 侧也到不了 `bypassPermissions`；`session/set_mode`、`session/set_config_option` 的 mode 改动一律拒绝（「封装会话的审批模式已固定」），设置项里不再列 mode，原生侧回报的其他模式也不采纳。
+- **只连 Coda 的 stdio MCP**：受信入口（`session/new`/`session/load` 的 `mcpServers`）给的 stdio 服务照旧走 0600 的 `mcp.json`；`strictMcpConfig: true` 让项目 `.mcp.json`、用户设置、插件等其余 MCP 一律不启动；入口里非 stdio 的服务也不接受。每个服务的工具按服务器精确名单（`allowedTools: mcp__<名字>`）预先放行。
+- **本地命令关闭**：`--disable-slash-commands`（随 `extraArgs` 进共用 launch，prompt、插话、新建、恢复、reroute 都走它）把 Claude 自带命令（`/cost`、`/compact` 等——它们由 CLI 本地执行，不经模型、不经工具回调、不出卡片）全部关掉；输入里写了命令名，CLI 当场以「… isn't available in this environment」拒绝，不产出本地报告，也不向 Coda 公布任何自带命令。实地核对过（SDK 0.3.322）：对照（不开旗标）时 `/cost` 回本地费用报表、`/compact` 真的压缩；开旗标后两者都不再发生，`mcp__coda__echo` 照常可用。
+- **压缩路径随之关闭**：这个 SDK 锁（0.3.322）没有 `/compact` 之外的压缩入口（Query 的控制请求里没有压缩），封装会话不保留它——`_coda/session/compact` 直接答 `{ compacted: false, reason: "封装会话关闭了本地命令，压缩入口（/compact）随之关闭" }`，Coda 的「缓存过期前压缩」流程会把这条原因记进运行；不为保留压缩重开本地命令。
+- **执行前默认拒绝**：PreToolUse 钩子把不是这些服务（按精确服务器名匹配，不认更宽的前缀）的工具调用当场拒绝，不发给 Coda；`canUseTool` 回调同判兜底——被拒的不会变成用户可批准的卡片，`session/request_permission` 一次也不发。
+
+实地核对过（SDK 0.3.322，`test/plugins/claude/packaged-sdk.test.mjs`）：模型尝试 Bash、Task、外来 MCP 工具与伪造 `mcp__coda__*` 名字一律「No such tool available」；`.mcp.json`、用户设置里的诱饵 MCP 不启动；Coda 服务的 `mcp__coda__echo` 正常执行；`/cost` 输入无本地报告、无模型调用；全程无一张审批卡片；恢复与 reroute 后同样成立。
+
+
 ## 临时目录
 
 Claude Code 自己会在系统临时目录下建 `claude-<uid>/<cwd 编码>/<原生会话号>/`（里面是 `scratchpad`、`tasks`），它没有回收，会话多了会写满磁盘。

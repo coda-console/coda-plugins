@@ -31,6 +31,9 @@ const SDK = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.resolve('@anthropic-ai/claude-agent-sdk')), 'utf8')).version; }
   catch { return null; }
 })();
+// A packaged session's tools: everything of Claude's own is off, so what it may run is the Coda stdio MCP servers the trusted
+// entry (session/new, session/load) gave — nothing else, native or another MCP, becomes a card the user could approve.
+const packagedDenied = { behavior: 'deny', message: '封装会话只运行 Coda 提供的 MCP 工具' };
 
 // Coda's session instructions (docs/agent-protocol.md「会话指令」), ACP's `systemPrompt`: its text, '' when there is none. Only
 // text appended to the agent's own is understood; anything else is refused before a session opens.
@@ -90,6 +93,13 @@ export class ClaudeSession {
   // told of the main thread's cache, and of its wakeups' times, is read by.
   constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now }) {
     Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded });
+    // Coda's packaged policy (its「封装 Agent」, the manifest's `packaged`): where the launching environment says so — a
+    // space butler or another encapsulated run — the session keeps only what Coda gave it: no native tools, no settings of
+    // the user's, a mode nothing later unlocks, and the Coda stdio MCP servers alone. Any other value, or none, is a normal
+    // session exactly as before.
+    this.packaged = env.CODA_AGENT_POLICY === 'packaged';
+    // The Coda stdio MCP servers the trusted entry gives a session when it opens; a packaged session's only tools.
+    this.codaServers = new Set();
     this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Map();
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
     // the prompt ends once it is ending before they are taken (dropRest), and whether a native turn is going.
@@ -100,7 +110,7 @@ export class ClaudeSession {
     this.turnModels = new Set();
     // The model services chosen in Coda (providers.mjs), and the service's model the query runs on: null on Claude's own.
     this.services = chosenServices(env); this.serviceModel = null;
-    this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
+    this.models = []; this.commands = []; this.terminal = null; this.current = { mode: this.packaged ? 'dontAsk' : 'default', model: undefined, effort: null, ultracode: null };
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
     this.waits = new ClaudeWaits({ say: (params, sessionId = this.sessionId) => this.notify('_coda/wait', { sessionId, ...params }),
@@ -161,7 +171,9 @@ export class ClaudeSession {
     for (const update of this.early.get(sessionId) ?? []) this.notify('session/update', { sessionId, update });
     this.early.delete(sessionId);
   }
-  options() { return configOptions(this.models, this.current); }
+  // The settings Coda may change: a packaged session's mode is not among them — fixed at its most restrictive, no later
+  // choice (Coda's, Claude's own switch, a settings file) moves it.
+  options() { return configOptions(this.models, this.current).filter(option => !(this.packaged && option.id === 'mode')); }
 
   async open({ cwd, mcpServers = [], additionalDirectories = [], systemPrompt }, resume) {
     if (this.phase !== 'new') throw failure('每个 Claude 进程只有一个会话', -32600);
@@ -174,20 +186,37 @@ export class ClaudeSession {
       const environment = await this.environment(this.env);
       if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       this.sessionId = resume ?? randomUUID(); this.cwd = dir;
-      // Coda's servers are stdio ones; the SDK keys them by name.
+      // Coda's servers are stdio ones; the SDK keys them by name. A packaged session runs these alone (below), whatever
+      // other MCP configuration the machine or the project holds; their names are also the only tools it may call.
       const servers = Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
+      this.codaServers = new Set(Object.keys(servers));
+      // A packaged session has none of Claude's own local commands either (`/cost`, `/compact` and the rest are the CLI's
+      // to run without the model, without a tool callback, without a card): the flag closes that entry for every input —
+      // prompt and steer — and every query, new, resumed and rerouted, as one more key of the launch below. It closes the
+      // `/compact` the cache-expiry compaction pushed too (`compact`).
+      const extraArgs = { ...(this.packaged ? { 'disable-slash-commands': null } : {}) };
+      if (Object.keys(servers).length) extraArgs['mcp-config'] = this.mcpConfig({ mcpServers: servers });
       // What every query of the session starts with; a model of a chosen service runs in a query of its own (`reroute`).
       this.launch = {
-        // Skipping every approval is a mode the user may switch to later; the SDK refuses it unless allowed at start.
-        permissionMode: 'default', allowDangerouslySkipPermissions: true, settingSources: ['user', 'project', 'local'],
+        // Skipping every approval is a mode the user may switch to later; the SDK refuses it unless allowed at start. A
+        // packaged session has no such mode to reach: it runs `dontAsk`, where nothing runs that was not pre-approved —
+        // and the only pre-approval is the Coda servers' own allow rules — so `allowDangerouslySkipPermissions` stays off.
+        permissionMode: this.packaged ? 'dontAsk' : 'default',
+        ...(this.packaged ? {} : { allowDangerouslySkipPermissions: true }),
+        // A packaged session reads no settings of the user's, carries no native tool and no skill of its own, and starts no
+        // MCP but the Coda stdio servers above; everything of Claude's that a settings file, a plugin or a project could
+        // add stays off, and each Coda server's tools are pre-approved by its exact name.
+        ...(this.packaged ? { settingSources: [], tools: [], skills: [], strictMcpConfig: true,
+          ...(this.codaServers.size ? { allowedTools: [...this.codaServers].map(name => `mcp__${name}`) } : {}) }
+          : { settingSources: ['user', 'project', 'local'] }),
         // Coda's session instructions (what its clients render, what the project's plugins say) follow Claude Code's own.
         systemPrompt: { type: 'preset', preset: 'claude_code', ...(instructions ? { append: instructions } : {}) },
         // Sessions reach each other through Coda's send, which the user approves and both threads show. A native peer
         // message would start a turn Coda cannot attribute. Continuing a native subagent is in-process and unaffected.
         settings: { crossSessionInbound: 'refuse' },
         includePartialMessages: true, forwardSubagentText: true, cwd: dir,
-        ...(Object.keys(servers).length ? { extraArgs: { 'mcp-config': this.mcpConfig({ mcpServers: servers }) } } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
+        ...(Object.keys(extraArgs).length ? { extraArgs } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
         // Identify Coda even when a parent supplied an SDK label (anthropics/claude-code#97074).
         // Claude Code reports running and idle only when asked: idle is what ends a task's wait.
         // Claude Code's own temp root (scratchpad, tasks) goes under the directory Coda reclaims with the session; older backends give none.
@@ -195,7 +224,12 @@ export class ClaudeSession {
           ...(this.env.CODA_SESSION_TMP ? { CLAUDE_CODE_TMPDIR: this.env.CODA_SESSION_TMP } : {}) },
         // Stop supplies the complete list of scheduled wakeups. A CronCreate result alone cannot tell whether one was later
         // deleted or fired.
-        hooks: { Stop: [{ hooks: [async input => {
+        hooks: {
+          // The packaged line before execution (`tools: []` alone leaves MCP tools, mode changes and calls that never pass a
+          // callback): a tool that is not one of the Coda servers' is denied here, never asked of Coda, so no approvable card
+          // can appear for it; a Coda server's tool falls through to its allow rule.
+          ...(this.packaged ? { PreToolUse: [{ hooks: [input => Promise.resolve(this.packagedGate(input))] }] } : {}),
+          Stop: [{ hooks: [async input => {
           if (input.session_id === this.sessionId && Array.isArray(input.session_crons)) this.waits.scheduled(input.session_crons.filter(cron =>
             typeof cron?.id === 'string' && cron.id && typeof cron.schedule === 'string' && typeof cron.recurring === 'boolean').slice(0, 50));
           return {};
@@ -296,6 +330,10 @@ export class ClaudeSession {
   async configure(configId, value) {
     if (this.phase !== 'running') throw notRunning(this.endReason);
     if (configId === 'mode') {
+      // A packaged session's mode is fixed at `dontAsk`, and nothing later — not a choice of Coda's, nor Claude's own
+      // switch, nor a settings file — moves it (`allowDangerouslySkipPermissions` stays off, so the SDK refuses a bypass
+      // even if asked another way).
+      if (this.packaged) throw failure('封装会话的审批模式已固定', -32602);
       if (!MODES.some(mode => mode.id === value)) throw failure('审批模式不可用', -32602);
       await this.query.setPermissionMode(value); this.current.mode = value;
     } else if (configId === 'model') {
@@ -411,6 +449,10 @@ export class ClaudeSession {
   compact({ sessionId }) {
     if (sessionId !== this.sessionId) throw failure('没有这个会话', -32602);
     if (this.phase !== 'running' || this.rerouting) return { compacted: false, reason: 'Claude 会话未在运行' };
+    // A packaged session's local commands are off (`disable-slash-commands`), and this SDK lock (0.3.322) has no
+    // compaction but the `/compact` input: the cache-expiry compaction is off for it — said here, in the reason Coda's
+    // lifecycle run records — rather than kept by reopening the local command entry.
+    if (this.packaged) return { compacted: false, reason: '封装会话关闭了本地命令，压缩入口（/compact）随之关闭' };
     if (this.prompts.size || this.turning || this.opening || this.compacting || this.waits.handling || this.waits.unclaimed) return { compacted: false, reason: '会话正在进行一轮' };
     return new Promise(answer => {
       this.compacting = { id: randomUUID(), answer, before: this.cacheUse.context ?? undefined };
@@ -458,9 +500,25 @@ export class ClaudeSession {
     // A subagent's request is in its session.
     const sessionId = this.waits.childSession(context.agentID) ?? this.sessionId;
     if (sessionId === this.sessionId) this.waits.claim();
+    // A packaged session asks nothing: a Coda server's tool runs, the rest is denied here rather than offered to Coda as a
+    // card (the PreToolUse hook answers first; this holds where a call still reaches the callback).
+    if (this.packaged) return Promise.resolve(this.codaTool(toolName) ? { behavior: 'allow', updatedInput: input } : packagedDenied);
     return toolName === 'AskUserQuestion'
       ? this.ask('elicitation/create', questionForm({ sessionId, toolCallId: context.toolUseID, input }), signal, { behavior: 'deny', message: '问答已失效' })
       : this.ask('session/request_permission', permissionRequest({ sessionId, toolName, input, context }), signal, denied);
+  }
+  // The packaged line before execution: a tool that is not one of the Coda stdio MCP servers the trusted entry gave never
+  // runs — denied here, not asked of Coda, so nothing of Claude's own or of another source becomes approvable. A Coda
+  // server's tool is left to the launch's allow rule, the only pre-approval a packaged session has.
+  packagedGate(input) {
+    return this.codaTool(input?.tool_name) ? {} : { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+      permissionDecisionReason: packagedDenied.message };
+  }
+  // Whether a tool call names a tool of one of the Coda stdio MCP servers (their names as the trusted entry gave them) —
+  // by a server's exact name, never by a wider prefix another source could forge; anything else, native or another MCP, is
+  // not Coda's.
+  codaTool(toolName) {
+    return typeof toolName === 'string' && [...this.codaServers].some(name => toolName === `mcp__${name}` || toolName.startsWith(`mcp__${name}__`));
   }
   elicitation(request, { signal }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve({ action: 'cancel' });
@@ -565,8 +623,10 @@ export class ClaudeSession {
         this.terminal = m.terminal_slash_commands ?? [];
         this.unrecognized.tools(m.tools ?? []);
         // Its effort is the one applied, the model's own included: what was chosen stays what it was. A query on the
-        // service's model reports it by that service's name for it.
-        this.current = { ...this.current, model: this.serviceModel ?? reportedModel(this.models, this.current.model, m.model), mode: m.permissionMode ?? this.current.mode };
+        // service's model reports it by that service's name for it. A packaged session's mode is fixed: whatever the native
+        // side reports, it stays `dontAsk`.
+        this.current = { ...this.current, model: this.serviceModel ?? reportedModel(this.models, this.current.model, m.model),
+          mode: this.packaged ? this.current.mode : m.permissionMode ?? this.current.mode };
         // The model this turn runs as chosen: a model chosen while it goes is the next turn's.
         this.turnAsked = this.current.model;
         this.turnModels = new Set([m.model]);
@@ -586,7 +646,8 @@ export class ClaudeSession {
       }
       case 'commands_changed': this.commands = m.commands ?? []; return this.announceCommands();
       case 'status': case 'compact_boundary': {
-        if (m.permissionMode && m.permissionMode !== this.current.mode) {
+        // A packaged session's mode stays fixed whatever the native side reports of its own changing.
+        if (!this.packaged && m.permissionMode && m.permissionMode !== this.current.mode) {
           this.current.mode = m.permissionMode;
           this.update(this.sessionId, { sessionUpdate: 'config_option_update', configOptions: this.options() });
         }
