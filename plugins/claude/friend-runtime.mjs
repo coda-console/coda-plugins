@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, rm } from 'node:fs/promises';
+import { chmod, mkdir, rm, rmdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -64,6 +64,7 @@ export async function activate(coda) {
       sessions.delete(connection);
       run.router?.close();
       run.child?.kill();
+      if (!run.child) await rmdir(directory).catch(() => {});
       throw error;
     }
     const release = () => {
@@ -73,7 +74,11 @@ export async function activate(coda) {
     };
     live.addEventListener('abort', release, { once: true });
     run.child.stderr.resume();
-    run.child.exited.finally(() => stop.abort()).catch(() => {});
+    run.child.exited.finally(() => {
+      stop.abort();
+      // Catalog probes have no conversation or project files. Remove their empty scratch directory.
+      if (![...sessions.values()].some(active => active.directory === directory)) void rmdir(directory).catch(() => {});
+    }).catch(() => {});
     // ACP output goes through the existing authenticated read stream.
     const output = coda.frames.read(Readable.toWeb(run.child.stdout));
     async function* messages() { yield { ready: true }; yield* output; }

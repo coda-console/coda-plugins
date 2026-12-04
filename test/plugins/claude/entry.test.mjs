@@ -84,6 +84,21 @@ test('borrowed Claude uses only the trusted workspace MCP and denies native tool
   assert.match(mode.error.message, /主控批准/);
 });
 
+test('borrowed Claude rejects a model probe when the native SDK reports no login', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'coda-claude-no-login-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sdk = fixtureSdk(), start = sdk.query;
+  sdk.query = args => {
+    const query = start(args), initial = query.initializationResult.bind(query);
+    query.initializationResult = async () => ({ ...await initial(), account: { apiProvider: 'firstParty', tokenSource: 'none' } });
+    return query;
+  };
+  const c = await setup(t, { sdk, borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/internal' } } });
+  await c.request('initialize', { protocolVersion: 1 });
+  const response = await c.request('session/new', { cwd: '/not-on-this-machine', mcpServers: [] });
+  assert.match(response.error?.message ?? '', /出借机 Claude 尚未登录/);
+});
+
 test('SDK sessions identify as Coda even when their parent supplies another entrypoint', async t => {
   for (const inherited of [undefined, 'sdk-ts', 'sdk-cli', 'another-client']) {
     await t.test(inherited ?? 'unset', async t => {

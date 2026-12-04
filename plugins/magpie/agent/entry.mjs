@@ -8,8 +8,8 @@ import { acceptRemoteFrame } from './remote-acp.mjs';
 import { startRouter } from './router.mjs';
 
 const rpc = { jsonrpc: '2.0' };
-// Coda requires a current model before the first prompt. Its implicit default
-// is hidden from the model picker until the selected Claude reports its models.
+const modeOptions = [{ value: 'manual', name: '人工审批' }, { value: 'full', name: '跳过所有审批' }];
+// Older unbound sessions can still choose a lender on their first turn.
 const pendingModel = {
   id: 'model', category: 'model', name: '模型', type: 'select', currentValue: 'borrower-default',
   options: [{ value: 'borrower-default', name: '出借端默认', _meta: { coda: { default: true } } }],
@@ -21,6 +21,15 @@ else await run();
 async function run() {
   const stop = new AbortController(), signal = stop.signal;
   let turn = new AbortController();
+  let mode = 'manual', turnMode = mode, configOptions = [pendingModel];
+
+  function withMode(result = {}) {
+    if (Array.isArray(result.configOptions)) configOptions = result.configOptions.filter(option => option.category !== 'mode');
+    return { ...result, configOptions: [
+      ...configOptions,
+      { id: 'mode', category: 'mode', name: '审批', type: 'select', currentValue: mode, options: modeOptions },
+    ] };
+  }
   const approvals = new Map(), choices = new Map(), requests = new Map(), callbacks = new Map();
   const forwarded = new Set();
   const local = readFrames(Readable.toWeb(process.stdin));
@@ -32,6 +41,7 @@ async function run() {
   const answer = (id, result) => reply({ id, result });
   const fail = (id, message) => reply({ id, error: { code: -32603, message } });
   const record = process.env.CODA_SESSION_TMP && join(process.env.CODA_SESSION_TMP, 'magpie-claude.json');
+  const agentTarget = process.env.CODA_AGENT_TARGET;
   let router, child, peer, hello, opening, sessionId, remoteSession, target, root, systemPrompt, connected, closed, prompt;
 
   const cancel = () => turn.abort(new Error('会话已取消'));
@@ -43,6 +53,7 @@ async function run() {
   async function approve(command, cwd, signal) {
     signal.throwIfAborted();
     if (!sessionId || prompt === undefined) throw new Error('Shell 没有正在运行的主控轮次');
+    if (turnMode === 'full') return true;
     const id = 'magpie-shell-' + randomUUID(), decision = Promise.withResolvers();
     const abort = () => decision.resolve(false);
     approvals.set(id, decision);
@@ -160,7 +171,7 @@ async function run() {
     }
   }
 
-  async function connect(active) {
+  async function connect(active, { mayChoose = true } = {}) {
     let routing = false;
     const interrupt = () => child?.kill();
     active.addEventListener('abort', interrupt, { once: true });
@@ -172,8 +183,10 @@ async function run() {
       child.stderr.resume();
       peer = readFrames(Readable.toWeb(child.stdout), { maxBytes: 2 * 1024 * 1024 });
       const { value: greeting } = await peer.next();
-      const targets = greeting?.targets ?? [];
+      if (!Array.isArray(greeting?.targets)) throw new Error(greeting?.error ?? '本机好友 Claude 网关未运行');
+      const targets = greeting.targets;
       active.throwIfAborted();
+      if (!mayChoose && !target && targets.length > 1) return null;
       if (target) {
         if (!targets.some(each => each.id === target)) throw new Error('这次会话绑定的好友 Claude 不可用或授权已撤销');
       } else {
@@ -204,11 +217,15 @@ async function run() {
       child?.kill();
       await router?.close();
       router = null;
-      // Before ACP starts, a cancelled choice or unavailable grant can be retried in the same session.
-      if (!routing) { await peer?.return(); child = peer = null; }
       throw error;
     } finally {
       active.removeEventListener('abort', interrupt);
+      // A deferred or failed connection has no ACP reader to release.
+      if (!routing) {
+        child?.kill();
+        await peer?.return();
+        child = peer = null;
+      }
     }
   }
 
@@ -218,18 +235,21 @@ async function run() {
     try {
       const params = message.params ?? {};
       root = await realpath(params.cwd);
-      systemPrompt = params.systemPrompt;
+      // Background catalog probes have no Coda thread and must not send project instructions.
+      systemPrompt = process.env.CODA_THREAD_ID ? params.systemPrompt : undefined;
       if (message.method === 'session/load') {
         const saved = record && JSON.parse(await readFile(record, 'utf8'));
         if (!saved || saved.session !== params.sessionId || saved.root !== root)
           throw new Error('该好友会话与当前主控项目不匹配');
+        if (agentTarget && saved.target !== agentTarget)
+          throw new Error('该好友会话与所选出借方不匹配');
         ({ session: sessionId, target, remoteSession } = saved);
-        if (remoteSession) return await connect(signal);
       } else {
         sessionId = randomUUID();
+        target = agentTarget;
         await save();
       }
-      return withMode({ sessionId, configOptions: [pendingModel] });
+      return await connect(signal, { mayChoose: false }) ?? withMode({ sessionId });
     } finally {
       opening = false;
     }
@@ -242,6 +262,7 @@ async function run() {
     turn = new AbortController();
     const active = AbortSignal.any([signal, turn.signal]), id = message.id;
     prompt = id;
+    turnMode = mode;
     try {
       if (!connected) {
         const opened = await connect(active);
@@ -281,7 +302,13 @@ async function run() {
         void open(message).then(result => answer(id, result), error => fail(id, error.message)).catch(() => {});
       } else if (method === 'session/set_mode' || method === 'session/set_config_option') {
         if (method === 'session/set_mode' || params.configId === 'mode') {
-          if (id !== undefined) await answer(id, {});
+          const next = method === 'session/set_mode' ? params.modeId : params.value;
+          if (!sessionId || params.sessionId !== sessionId || !modeOptions.some(option => option.value === next)) {
+            if (id !== undefined) await fail(id, '审批模式不可用');
+            continue;
+          }
+          mode = next;
+          if (id !== undefined) await answer(id, method === 'session/set_mode' ? {} : withMode());
         } else if (connected && !closed) {
           void ask(method, { ...params, sessionId: remoteSession }).then(result => answer(id, withMode(result)), error => fail(id, error.message)).catch(() => {});
         } else await fail(id, closed?.message ?? '好友会话还没有打开');
@@ -307,12 +334,4 @@ function replaceSession(message, from, to) {
   return from && message.params?.sessionId === from
     ? { ...message, params: { ...message.params, sessionId: to } }
     : message;
-}
-
-function withMode(result) {
-  return { ...result, configOptions: [
-    ...(result?.configOptions ?? []).filter(one => one.category !== 'mode'),
-    { id: 'mode', category: 'mode', name: '审批', type: 'select', currentValue: 'manual',
-      options: [{ value: 'manual', name: '主控审批' }] },
-  ] };
 }
