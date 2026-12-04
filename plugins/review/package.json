@@ -4,7 +4,7 @@
   "displayName": "PR 生命流程",
   "description": "PR 从检查、评审到批准合并；简易开发与反思开发",
   "icon": { "symbol": "checkmark.bubble.fill", "color": "purple" },
-  "version": "4.4.0",
+  "version": "4.4.1",
   "categories": [
     "工作流程"
   ],
@@ -146,7 +146,7 @@
         }
       }
     },
-    "instructions": "gh pr create 开出即评审；等其他 PR、升锁或发布的开草稿（-R 在 --draft 前），满足后 gh pr ready。只合并进默认分支；合并前验证声明为流程步骤或 GitHub 必需检查。正常结束只更新状态，任务与失败回本会话，不轮询。手动用 workflow_run 发起 pull-request 前用 gh pr view 取得完整地址传 pr；同 PR 复用未结束运行。"
+    "instructions": "反思开发（develop-reflect）由发起会话的 Agent 自审，PR、检查和合并交给该运行。不要为同一需求另启 pull-request 或其他评审流程。要沿用已有 PR 时，先说明反思开发目前无法接管已有 PR，由用户决定怎么交付。普通 PR 是否自动评审按生效的工作流设置；等其他 PR、升锁或发布的开草稿（-R 在 --draft 前），满足后 gh pr ready。只合并进默认分支；合并前验证声明为流程步骤或 GitHub 必需检查。正常结束只更新状态，任务与失败回本会话，不轮询。需要单独启动 PR 生命流程时，用 gh pr view 取得完整地址传 pr；同 PR 复用未结束运行。"
   },
   "license": "MIT",
   "repository": {
