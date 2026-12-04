@@ -37,13 +37,6 @@
           "default": {},
           "additionalProperties": { "type": "string" },
           "description": "每行写明一个请求型号（如 group/ds-flash）就是哪个底层型号（如 deepseek-v4.1-flash），Token 榜等按它把走本机 Magpie 的请求归并成一行；写明的优先于插件自己的推导，值与行名相同表示不归并，不影响 Magpie 自己的配置与路由。"
-        },
-        "magpie.friendClaude": {
-          "title": "Claude 出借好友",
-          "type": "string",
-          "order": 3,
-          "default": "",
-          "description": "只有一份好友 Claude 授权时自动选择。多份时填「好友 · 昵称 · Claude SDK」以指定使用哪位好友；已有会话继续使用原来的好友。"
         }
       }
     },
