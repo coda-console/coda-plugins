@@ -13,7 +13,7 @@ import { buildArchiveBodies, buildTodayBody, readTodayRecord } from '../../../pl
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_RULES, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
-import { PRICE_URL, officialTable, priceTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
+import { MODELS_DEV_URL, PRICE_URL, officialTable, priceTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
 import { LITELLM } from './litellm.mjs';
 
 // 价目表的 fetch 由测试注入（绝不访问真实网络）：每个假宿主一个，默认是离线。
@@ -84,6 +84,8 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     certState: 'active',       // 有身份时的证书状态
     pausedKinds: [],
     fetches: [],               // 拉价目表的调用 { url, options }
+    modelsDevFetches: [],
+    modelsDev: new Error('offline'),
     litellm: new Error('offline'),   // 价目表的响应体（仿 LiteLLM 的 JSON）；Error 是拉取抛它，{ status } 是 HTTP 失败
     coda: {
       plugin: { id: 'token-board', path: '/plugin', state },
@@ -256,10 +258,12 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
   } });
   host.coda = counted(host.coda);
   fetchers.set(host.coda, (url, options) => track((async () => {
-    host.fetches.push({ url, options });
-    if (host.litellm instanceof Error) throw host.litellm;
-    const status = host.litellm.status ?? 200;
-    return { ok: status === 200, status, json: async () => structuredClone(host.litellm) };
+    assert.ok(url === PRICE_URL || url === MODELS_DEV_URL, url);
+    const [calls, body] = url === MODELS_DEV_URL ? [host.modelsDevFetches, host.modelsDev] : [host.fetches, host.litellm];
+    calls.push({ url, options });
+    if (body instanceof Error) throw body;
+    const status = body.status ?? 200;
+    return { ok: status === 200, status, json: async () => structuredClone(body) };
   })()));
   return host;
 }
@@ -1684,7 +1688,7 @@ test('价目表：启动后拉一次（带 60 秒超时），官方价加转售�
   assert.equal(host.fetches.length, 1);
   assert.equal(host.fetches[0].url, PRICE_URL);
   assert.ok(host.fetches[0].options.signal instanceof AbortSignal);
-  assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [PRICE_TIMEOUT_MS]);
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [PRICE_TIMEOUT_MS, PRICE_TIMEOUT_MS]);
   assert.equal(PRICE_TIMEOUT_MS, 60_000);
   assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, rules: PRICE_RULES, fetchedAt: now, table: priceTable(LITELLM) });
   // 键是榜单上的型号名（带日期后缀、前缀的照原样）；只有转售商报价的取中位数兜底；查不到价的（组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
@@ -1832,4 +1836,47 @@ test('价格记录：型号名集合变了立刻重算（不等第二天、不�
   assert.deepEqual(Object.keys(pricesOf(host).models), ['claude-opus-5-5', 'xai/grok-4.7']);
   assert.equal(host.fetches.length, 1, '没有重拉');
   assert.equal(pricesOf(host).fetchedAt, before.fetchedAt);
+});
+
+test('Models.dev 只补缺价，两路刷新各自保留上次成功的报价', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), day = 24 * 3_600_000;
+  const model = 'opencode-go/minimax-m4';
+  const usage = [named(at, model), named(at, 'claude-opus-5-5'), named(at, 'plan-only')];
+  const fallbackOf = host => host.written.find(item => item.key === 'prices/models-dev')?.spec;
+
+  const first = fake({ state, usage });
+  first.modelsDev = {
+    'opencode-go': { models: { 'minimax-m4': { cost: { input: 0.8, output: 3.1, cache_read: 0.05 } } } },
+    minimax: { models: { 'MiniMax-M4': { cost: { input: 0.9, output: 4 } } } },
+    'minimax-coding-plan': { models: { 'plan-only': { cost: { input: 0, output: 0 } } } },
+    anthropic: { models: { 'claude-opus-5-5': { cost: { input: 8, output: 25 } } } },
+  };
+  activate(first.coda);
+  await first.boot();
+  assert.equal(first.modelsDevFetches.length, 1);
+  const supplemental = { record: 'prices', source: 'models.dev', fetchedAt: now, models: { [model]: [0.8, 3.1, 0.05, 0] } };
+  assert.deepEqual(fallbackOf(first), supplemental, 'LiteLLM 离线时仍可用补充源，优先匹配供应商且忽略零价占位');
+  assert.equal(pricesOf(first).source, 'builtin');
+  deactivate();
+
+  const second = fake({ state, usage });
+  second.litellm = LITELLM;
+  activate(second.coda);
+  await second.boot();
+  assert.equal(second.modelsDevFetches.length, 0);
+  assert.deepEqual(fallbackOf(second), supplemental, '重启后读取上次的报价');
+  mock.timers.tick(day);
+  await second.sync();
+  assert.equal(second.modelsDevFetches.length, 1);
+  assert.deepEqual(fallbackOf(second), supplemental, '补充源离线时保留旧报价');
+  assert.deepEqual(pricesOf(second).models, { 'claude-opus-5-5': [4, 20, 0.2, 5] });
+
+  second.litellm = { ...LITELLM, [model]: { litellm_provider: 'opencode_go', input_cost_per_token: 1e-6, output_cost_per_token: 4e-6 } };
+  mock.timers.tick(day);
+  second.usage = usage.map(row => ({ ...row, start: startOfBucket(now + 2 * day) }));
+  await second.sync();
+  assert.deepEqual(pricesOf(second).models[model], [1, 4, 0, 0]);
+  assert.equal(fallbackOf(second), undefined, '主来源补齐后不再发布补充报价');
+  deactivate();
 });

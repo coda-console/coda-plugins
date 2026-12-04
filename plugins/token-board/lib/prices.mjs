@@ -5,6 +5,7 @@
 
 import { DAY_ARCHIVE_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
 
+export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
 // 官方厂商：同一型号有它们的条目就只用它们的价，azure、bedrock、vertex_ai、openrouter、perplexity 这类转售或代理的价只在没有官方价时兜底。
 export const OFFICIAL_PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai', 'deepseek', 'moonshot', 'zai', 'dashscope', 'mistral'];
@@ -68,6 +69,22 @@ export function priceTable(raw) {
   return { ...official, ...resaleTable(raw, official) };
 }
 
+// Models.dev 已经以美元每百万 Token 报价。订阅计划的零价占位不能拿来估算 API 用量。
+const MODELS_DEV_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'deepseek', 'moonshotai', 'zai', 'alibaba', 'mistral', 'minimax'];
+const rate = value => Number.isFinite(value) && value >= 0 ? value : null;
+export function modelsDevTable(raw) {
+  const entries = [];
+  for (const [provider, entry] of Object.entries(raw ?? {})) {
+    for (const [model, item] of Object.entries(entry?.models ?? {})) {
+      const cost = item?.cost;
+      const input = rate(cost?.input), output = rate(cost?.output);
+      if (input === null || output === null || (input === 0 && output === 0)) continue;
+      entries.push([`${provider}/${model}`, [input, output, rate(cost.cache_read) ?? 0, rate(cost.cache_write) ?? 0]]);
+    }
+  }
+  return Object.fromEntries(entries);
+}
+
 // 同一张表反复查（一次计价要过全部用过的型号）。键是表对象本身，表换了自然失效。
 const indexes = new WeakMap();
 function indexOf(table) {
@@ -90,14 +107,14 @@ function indexOf(table) {
 }
 
 // 多家用同一段型号名公布时：白名单厂商按 OFFICIAL_PROVIDERS 的顺序（zai 先于 dashscope），没有前缀的官方键次之，其余最后；同档优先大小写与查询一致的。
-function rankOf(key, queryTail) {
+function rankOf(key, queryTail, providers) {
   const slash = key.indexOf('/'), provider = slash === -1 ? '' : key.slice(0, slash);
-  const at = OFFICIAL_PROVIDERS.indexOf(provider);
-  const band = at !== -1 ? at : slash === -1 ? OFFICIAL_PROVIDERS.length : OFFICIAL_PROVIDERS.length + 1;
+  const at = providers.indexOf(provider);
+  const band = at !== -1 ? at : slash === -1 ? providers.length : providers.length + 1;
   return band * 2 + (bareOf(key) === queryTail ? 0 : 1);
 }
 
-function lookup(name, table) {
+function lookup(name, table, providers) {
   if (Object.hasOwn(table, name)) return table[name];
   const index = indexOf(table);
   // 完整键只差大小写时仍是这一条，不能落到别家同名的裸型号上（dashscope/GLM-5.2 不能改用 zai 的价）。
@@ -112,7 +129,7 @@ function lookup(name, table) {
   if (!keys) return null;
   let best = null, bestRank = Infinity;
   for (const key of keys) {
-    const rank = rankOf(key, queryTail);
+    const rank = rankOf(key, queryTail, providers);
     if (rank < bestRank || (rank === bestRank && (best === null || key < best))) { best = key; bestRank = rank; }
   }
   return best === null ? null : table[best];
@@ -139,11 +156,13 @@ const MODEL_ALIASES = {
  * ④ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～②）。
  * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。
  */
-export function resolvePrice(name, table) {
-  return lookup(name, table)
-    ?? (DATE_SUFFIX.test(name) ? lookup(name.replace(DATE_SUFFIX, ''), table) : null)
+export function resolvePrice(name, table, providers = OFFICIAL_PROVIDERS) {
+  return lookup(name, table, providers)
+    ?? (DATE_SUFFIX.test(name) ? lookup(name.replace(DATE_SUFFIX, ''), table, providers) : null)
     ?? (Object.hasOwn(MODEL_ALIASES, name) && Object.hasOwn(table, MODEL_ALIASES[name]) ? table[MODEL_ALIASES[name]] : null);
 }
+
+export const resolveModelsDevPrice = (name, table) => resolvePrice(name, table, MODELS_DEV_PROVIDERS);
 
 /** 一批记录（本机用量或镜像的记录：`{ kind, id, body }`）里出现过的型号名 → Token 用量。 */
 export function usedModels(records) {
@@ -163,8 +182,8 @@ const bytesOf = text => new TextEncoder().encode(text).length;
  * 这台的价格记录 `{ record: 'prices', source, fetchedAt, models }`：`models` 只放 used（型号名 → Token 用量）里查得到价的型号，按名字排序（内容一样记录就一样）。
  * 超过 maxBytes 时按 Token 用量从小到大丢掉型号。
  */
-export function buildPriceRecord({ used, table, source, fetchedAt, maxBytes = MAX_BODY_BYTES }) {
-  const priced = [...used].flatMap(([name, tokens]) => { const price = resolvePrice(name, table); return price ? [{ name, tokens, price }] : []; })
+export function buildPriceRecord({ used, table, source, fetchedAt, resolve = resolvePrice, maxBytes = MAX_BODY_BYTES }) {
+  const priced = [...used].flatMap(([name, tokens]) => { const price = resolve(name, table); return price ? [{ name, tokens, price }] : []; })
     .sort((a, b) => b.tokens - a.tokens || (a.name < b.name ? -1 : 1));
   let size = bytesOf(JSON.stringify({ record: 'prices', source, fetchedAt, models: {} }));
   const kept = [];
@@ -176,11 +195,11 @@ export function buildPriceRecord({ used, table, source, fetchedAt, maxBytes = MA
   return { record: 'prices', source, fetchedAt, models: Object.fromEntries(kept.sort((a, b) => (a.name < b.name ? -1 : 1)).map(({ name, price }) => [name, price])) };
 }
 
-/** 各台的价格记录合成一张 `{ 型号名: 价格 }`：同名型号 litellm 的优先于内置的，同来源的取 fetchedAt 最新的。 */
+/** 各台的价格记录合成一张 `{ 型号名: 价格 }`：同名型号按 LiteLLM、内置、Models.dev 的顺序取，同来源的取 fetchedAt 最新的。 */
 export function mergePrices(records) {
   const best = new Map();
   for (const { source, fetchedAt, models } of records) {
-    const rank = [source === 'litellm' ? 1 : 0, fetchedAt ?? 0];
+    const rank = [['models.dev', 'builtin', 'litellm'].indexOf(source), fetchedAt ?? 0];
     for (const [name, price] of Object.entries(models)) {
       const old = best.get(name)?.rank;
       if (!old || rank[0] > old[0] || (rank[0] === old[0] && rank[1] > old[1])) best.set(name, { rank, price });

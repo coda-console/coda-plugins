@@ -267,15 +267,17 @@ test('buildPriceRecord：超出预算时按 Token 用量从小到大丢掉型号
   assert.equal(pointProblem(PROTOCOL.spec, big, 'spec'), null);
 });
 
-test('mergePrices：各台的价格记录合成一张表；同名型号 litellm 优先于 builtin，同来源取 fetchedAt 最新的', () => {
+test('mergePrices：各台的价格记录合成一张表；同名型号按 LiteLLM、内置、Models.dev 的顺序取，同来源取最新', () => {
   const record = (source, fetchedAt, models) => ({ record: 'prices', source, fetchedAt, models });
   const merged = mergePrices([
     record('builtin', null, { a: [1, 1, 1, 1], b: [1, 1, 1, 1], only: [9, 9, 9, 9] }),
     record('litellm', 100, { a: [2, 2, 2, 2], c: [2, 2, 2, 2] }),
     record('litellm', 300, { a: [3, 3, 3, 3] }),
     record('litellm', 200, { a: [4, 4, 4, 4], b: [4, 4, 4, 4] }),
+    record('models.dev', 500, { a: [5, 5, 5, 5], only: [5, 5, 5, 5], m4: [5, 5, 5, 5] }),
+    record('models.dev', 400, { m4: [4, 4, 4, 4] }),
   ]);
-  assert.deepEqual(merged, { a: [3, 3, 3, 3], b: [4, 4, 4, 4], only: [9, 9, 9, 9], c: [2, 2, 2, 2] });
+  assert.deepEqual(merged, { a: [3, 3, 3, 3], b: [4, 4, 4, 4], only: [9, 9, 9, 9], c: [2, 2, 2, 2], m4: [5, 5, 5, 5] });
   assert.deepEqual(mergePrices([]), {});
 });
 
