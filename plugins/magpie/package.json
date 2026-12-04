@@ -2,14 +2,24 @@
   "name": "@coda-console/magpie",
   "id": "magpie",
   "displayName": "Magpie",
-  "description": "把本机 Magpie 网关提供为模型服务",
+  "description": "接入本机 Magpie 的模型服务和好友 Claude Agent",
   "icon": { "symbol": "bird.fill", "color": "indigo" },
-  "version": "1.8.0",
+  "version": "1.9.1",
   "engines": {
-    "coda": 42
+    "coda": 52
   },
   "categories": ["模型与账号"],
+  "extensionDependencies": ["friends"],
+  "dependencies": { "@coda-console/protocol": "6.42.0" },
   "contributes": {
+    "agents": [{
+      "id": "magpie-friend-claude",
+      "displayName": "好友 · Claude",
+      "icon": { "light": "icons/claude.pdf" },
+      "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/entry.mjs\"",
+      "modes": { "title": "审批", "manual": "manual", "auto": null, "full": "full", "default": "manual" },
+      "setupHint": "请在出借机把 Claude SDK 授权给本机。"
+    }],
     "configuration": {
       "title": "Magpie",
       "properties": {
@@ -129,6 +139,8 @@
     "access": "public"
   },
   "files": [
-    "scripts"
+    "scripts",
+    "agent",
+    "icons"
   ]
 }

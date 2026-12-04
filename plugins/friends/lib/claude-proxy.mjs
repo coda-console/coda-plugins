@@ -1,0 +1,139 @@
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { readFrames } from '@coda-console/protocol/frames';
+import { BRIDGE } from './agent-lending.mjs';
+
+const ACCORD = { kind: 'coda/accord@1', id: 'local' };
+const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+const MAX_FRAME = 2 * 1024 * 1024;
+export const ADDRESS = 'claude-proxy.sock-path';
+
+export function createClaudeProxy(coda, { targets, bridge, refresh }) {
+  const connections = new Set(), sessions = new Map();
+  let server, directory;
+  const fail = (code, message) => coda.error(code, message, { effects: 'none' });
+
+  function open(route, name, params, signal, body) {
+    return coda.openStream(ACCORD, 'friend', {
+      suffix: `/${[route.channel, route.scope, BRIDGE, route.bridge].map(encodeURIComponent).join('/')}/streams/${name}`,
+      search: '?' + new URLSearchParams({ grant: route.grant, ...params }), signal,
+      ...(body === undefined ? {} : { body }),
+    });
+  }
+
+  async function serve(socket) {
+    connections.add(socket);
+    const stop = new AbortController(), signal = stop.signal;
+    socket.on('error', () => {});
+    socket.once('close', () => { connections.delete(socket); stop.abort(new Error('本机 Agent 已断开')); });
+    const send = frame => new Promise((resolve, reject) => {
+      if (socket.destroyed) return reject(new Error('本机 Agent 已断开'));
+      socket.write(JSON.stringify(frame) + '\n', error => error ? reject(error) : resolve());
+    });
+    const receive = readFrames(Readable.toWeb(socket), { maxBytes: MAX_FRAME });
+    const connection = randomUUID(), run = { signal, send, waiting: new Map() };
+    try {
+      await refresh();
+      signal.throwIfAborted();
+      const from = targets();
+      await send({ targets: [...from.values()].map(({ id, location }) => ({ id, location })) });
+      const { value, done } = await receive.next();
+      if (done) return;
+      const route = targets().get(value.target), callback = bridge();
+      if (!route || !callback || !UUID.test(value.participant)) throw new Error('好友 Claude 不可用或授权已撤销');
+      run.route = route;
+      sessions.set(connection, run);
+      const upstream = await open(route, 'acp-out', { participant: value.participant, connection, callback }, signal);
+      if (!upstream.ok || !upstream.body) throw new Error('出借端无法启动 Claude，请检查好友授权与插件状态');
+      const output = readFrames(upstream.body, { maxBytes: MAX_FRAME });
+      const { value: hello } = await output.next();
+      if (hello?.ready !== true) throw new Error('出借端 Claude 未就绪');
+      run.opened = true;
+      await send({ ready: true });
+      const down = (async () => {
+        for await (const frame of output) await send({ acp: frame });
+        throw new Error('会话流已结束');
+      })();
+      const up = (async () => {
+        for await (const frame of receive) {
+          if (frame.mcpResult) {
+            run.waiting.get(frame.mcpResult)?.resolve(frame.result);
+            continue;
+          }
+          if (frame.acp?.jsonrpc !== '2.0') throw new Error('无效的 ACP 消息');
+          const written = await open(route, 'acp-in', { connection }, signal, JSON.stringify(frame.acp) + '\n');
+          await written.body?.cancel();
+          if (written.status !== 204) throw new Error('出借端 Claude 拒绝接收消息');
+        }
+      })();
+      await Promise.race([up, down]);
+    } catch (error) {
+      const reason = run.opened ? `出借端 Claude 已断开或授权已撤销（${error.message}）` : error.message;
+      if (!signal.aborted) await send({ error: reason }).catch(() => {});
+    } finally {
+      sessions.delete(connection);
+      stop.abort(new Error('好友 Claude 会话已结束'));
+      await receive.return();
+      socket.end();
+    }
+  }
+
+  async function reverseMcp(request, { caller, signal }) {
+    const connection = new URL(request.url).searchParams.get('connection');
+    const run = sessions.get(connection), peer = caller.friend;
+    if (!run || !peer || peer.machine !== run.route.machine || request.method !== 'POST' || run.signal.aborted)
+      throw fail('forbidden', '这次会话没有 MCP 回调授权');
+    if (run.waiting.size >= 16) throw fail('conflict', '本次会话的 MCP 请求过多');
+    const call = randomUUID(), answer = Promise.withResolvers(), both = AbortSignal.any([signal, run.signal]);
+    const abort = () => {
+      answer.reject(both.reason);
+      void run.send({ mcpCancel: call }).catch(() => {});
+    };
+    answer.promise.catch(() => {});
+    both.addEventListener('abort', abort, { once: true });
+    run.waiting.set(call, answer);
+    try {
+      const parts = [];
+      let size = 0;
+      for await (const bytes of request.body ?? []) {
+        size += bytes.length;
+        if (size > MAX_FRAME) throw fail('too_large', 'MCP 请求过大');
+        parts.push(bytes);
+      }
+      const asked = JSON.parse(Buffer.concat(parts).toString('utf8'));
+      both.throwIfAborted();
+      await run.send({ mcp: call, request: asked });
+      const result = await answer.promise;
+      both.throwIfAborted();
+      if (!result) throw fail('interrupted', '主控 MCP 已停止');
+      return Response.json(result);
+    } finally {
+      both.removeEventListener('abort', abort);
+      run.waiting.delete(call);
+    }
+  }
+
+  return {
+    reverseMcp,
+    async start() {
+      directory = await mkdtemp(join(tmpdir(), 'coda-friends-claude-'));
+      const socket = join(directory, 'agent.sock');
+      server = createServer(connection => { void serve(connection); });
+      await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve); });
+      server.unref();
+      await chmod(socket, 0o600);
+      const address = join(coda.plugin.state, ADDRESS), temporary = address + '.' + randomUUID();
+      await writeFile(temporary, socket, { mode: 0o600 });
+      await rename(temporary, address);
+    },
+    async stop() {
+      for (const connection of connections) connection.destroy();
+      if (server?.listening) await new Promise(resolve => server.close(resolve));
+      if (directory) await rm(directory, { recursive: true, force: true });
+    },
+  };
+}

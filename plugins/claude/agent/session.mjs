@@ -86,10 +86,12 @@ class InputStream {
   }
 }
 
+const CONTROLLER_TOOLS = new Set(['read_file', 'write_file', 'bash'].map(name => `mcp__controller__workspace__${name}`));
+
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
   // told of the main thread's cache, and of its wakeups' times, is read by.
-  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now }) {
+  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed }) {
     Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded });
     this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Map();
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
@@ -100,7 +102,8 @@ export class ClaudeSession {
     // The models the turn's main thread said it ran on (its init, its own messages; never a subagent's), for that usage.
     this.turnModels = new Set();
     // The model services chosen in Coda (providers.mjs), and the service's model the query runs on: null on Claude's own.
-    this.services = chosenServices(env); this.serviceModel = null;
+    this.borrowed = borrowed;
+    this.services = borrowed ? [] : chosenServices(env); this.serviceModel = null;
     this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
@@ -169,15 +172,15 @@ export class ClaudeSession {
     const instructions = sessionInstructions(systemPrompt);
     this.phase = 'starting';
     try {
-      const dir = await realpath(cwd);
+      const dir = await realpath(this.borrowed?.directory ?? cwd);
       if (!(await stat(dir)).isDirectory()) throw failure('cwd 不是目录', -32602);
       if (resume && !await this.sdk.getSessionInfo(resume, { dir })) throw failure('原生 Claude 会话不存在', -32002);
-      const environment = await this.environment(this.env);
+      const environment = this.borrowed ? { ...this.env } : await this.environment(this.env);
       if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       this.sessionId = resume ?? randomUUID(); this.cwd = dir;
-      const shell = sessionShell(this.env, dir);
-      // Coda's servers are stdio ones; the SDK keys them by name.
-      const servers = Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
+      const shell = this.borrowed ? null : sessionShell(this.env, dir);
+      // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
+      const servers = this.borrowed ? { controller: this.borrowed.server } : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
       // What every query of the session starts with; a model of a chosen service runs in a query of its own (`reroute`).
       this.launch = {
@@ -207,10 +210,29 @@ export class ClaudeSession {
         onElicitation: (request, context) => this.elicitation(request, context),
         stderr: data => process.stderr.write(data),
       };
+      if (this.borrowed) {
+        const env = this.launch.env;
+        for (const name of Object.keys(env)) {
+          if (name.startsWith('CODA_') || name === 'CLAUDE_CODE_SHELL') delete env[name];
+        }
+        Object.assign(env, { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
+        Object.assign(this.launch, {
+          tools: [], settingSources: [], allowDangerouslySkipPermissions: false,
+          allowedTools: [...CONTROLLER_TOOLS], permissionMode: 'dontAsk',
+          extraArgs: { ...this.launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null },
+        });
+        delete this.launch.additionalDirectories;
+        this.current.mode = 'dontAsk';
+      }
       const listed = listedModels(this.services, this.env.CODA_PLUGIN_STATE);
       this.start(resume ? { resume } : { sessionId: this.sessionId });
       const initialization = await this.initialized(), served = await listed;
       if (this.phase !== 'starting') throw failure('Claude 会话在初始化时结束', -32001);
+      const account = initialization.account;
+      if (this.borrowed && account?.apiProvider === 'firstParty' && account.tokenSource === 'none'
+          && (!account.apiKeySource || account.apiKeySource === 'none')) {
+        throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
+      }
       this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
       // An email lets Coda merge the account's windows across backends.
       const email = initialization.account?.email;
@@ -299,6 +321,7 @@ export class ClaudeSession {
   async configure(configId, value) {
     if (this.phase !== 'running') throw notRunning(this.endReason);
     if (configId === 'mode') {
+      if (this.borrowed && value !== 'dontAsk') throw failure('借用会话的工具由主控批准', -32602);
       if (!MODES.some(mode => mode.id === value)) throw failure('审批模式不可用', -32602);
       await this.query.setPermissionMode(value); this.current.mode = value;
     } else if (configId === 'model') {
@@ -456,6 +479,9 @@ export class ClaudeSession {
 
   permission(toolName, input, { signal, ...context }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve(denied);
+    if (this.borrowed) {
+      return Promise.resolve(CONTROLLER_TOOLS.has(toolName) ? { behavior: 'allow', updatedInput: input } : denied);
+    }
     // A subagent's request opens no turn of Claude's own while a compaction Coda asked for goes (receive).
     if (!this.compacting || !context.agentID) this.begin();
     // A subagent's request is in its session.

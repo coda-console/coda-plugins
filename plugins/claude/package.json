@@ -3,9 +3,9 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.21.0",
+  "version": "1.22.1",
   "engines": {
-    "coda": 25
+    "coda": 28
   },
   "categories": [
     "Agent"
@@ -30,7 +30,10 @@
           "manual": "default",
           "auto": "auto",
           "full": "bypassPermissions",
-          "safe": ["plan", "dontAsk"],
+          "safe": [
+            "plan",
+            "dontAsk"
+          ],
           "default": "manual"
         },
         "skillsDir": ".claude/skills",
@@ -73,12 +76,69 @@
         "commands": {
           "sign-in": "scripts/sign-in.mjs"
         }
-      }
+      },
+      "claude/friend-runtime@1"
     ],
     "records": [
       {
         "kind": "coda/resource@1",
         "command": "scripts/resource.mjs"
+      }
+    ],
+    "protocols": [
+      {
+        "name": "claude/friend-runtime@1",
+        "title": "Claude 好友借用运行时",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {
+          "forget": {
+            "input": {
+              "type": "object",
+              "properties": {
+                "grant": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+                }
+              },
+              "required": [
+                "grant"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        },
+        "streams": {
+          "session": {
+            "shape": "http",
+            "subprotocol": "coda-claude-acp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false }
+          }
+        },
+        "permissions": {
+          "session": {
+            "title": "启动和关闭受限的 Claude 好友借用会话",
+            "read": true,
+            "operations": [
+              "forget"
+            ],
+            "streams": [
+              "session"
+            ]
+          }
+        }
       }
     ]
   },
@@ -95,6 +155,16 @@
     ".coda",
     "agent",
     "scripts",
-    "icons"
-  ]
+    "icons",
+    "friend-runtime.mjs"
+  ],
+  "main": "friend-runtime.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "optionalUses": {
+    "friends/agent-bridge@1": [
+      "mcp-local"
+    ]
+  }
 }

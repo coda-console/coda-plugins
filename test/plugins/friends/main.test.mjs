@@ -1,6 +1,6 @@
 // 好友模块：策略的 `coda self` 处理函数、社交网关与签名网关调用方的登记，以及好友页「共享」一节的视图消息。activate 里 Accord 只读本机记录、监听变化，不查询、不发布。
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -38,9 +38,21 @@ test('activate registers the policy and sharing handlers, the gateway operations
   await settled();
   // 调用方的代理记录：exec 转给好友，pull、push 报不支持；借用端的网关与出借端的好友桥：各六条流。
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
-  assert.deepEqual(h.streams.sort(), [...six('coda/agent-gateway@1'), ...six('friends/agent-bridge@1'),
-    'friends/agent-bridge@1/workspace-relay', 'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push']);
+  assert.deepEqual(h.streams.sort(), [...six('coda/agent-gateway@1'), ...six('friends/agent-bridge@1'), 'friends/agent-bridge@1/mcp', 'friends/agent-bridge@1/mcp-local',
+    'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
   assert.deepEqual([...h.views.keys()], ['friends']);
+});
+
+test('activation clears the retired Claude mirror cache and preserves other plugin state', async t => {
+  const h = await host(t);
+  t.after(deactivate);
+  const cache = join(h.dir, 'workspace-relay-v1');
+  await mkdir(cache);
+  await writeFile(join(cache, 'old-copy'), 'test fixture');
+  await writeFile(join(h.dir, 'keep'), 'unrelated state');
+  await activate(h.coda);
+  await assert.rejects(readFile(join(cache, 'old-copy')), { code: 'ENOENT' });
+  assert.equal(await readFile(join(h.dir, 'keep'), 'utf8'), 'unrelated state');
 });
 
 test('policy is read and written through `coda self` and kept in the state directory', async t => {

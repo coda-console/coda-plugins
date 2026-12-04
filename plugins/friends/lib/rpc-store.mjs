@@ -52,11 +52,11 @@ const isFlag = value => typeof value === 'boolean';
 const grantFieldsOk = entry => isPlain(entry) && isPlain(entry.holder) && isAuthor(entry.holder.machine)
   && isAuthor(entry.grantee) && (entry.granteePerson === null || isFlag(entry.granteePerson)) && isTarget(entry.target) && Array.isArray(entry.ops) && entry.ops.length === 1 && entry.ops[0] === 'exec'
   && isTime(entry.createdAt) && optional(entry.restrict, restrictOk) && optional(entry.revokedAt, isTime) && optional(entry.endedBy, isText) && optional(entry.retractedAt, isTime);
-// Agent 类授权行：业务字段只有受授机器钥匙（`grantee`，好友那台的机器钥匙）与本机 Agent 记录（`agent`，coda/agent@1 的 ID）；授权号、授予时的本机机器钥匙、
+// Agent 类授权行：受授机器钥匙（`grantee`）、本机 Agent 记录（`agent`）、可选的 Claude MCP 链路标记（`friendMcp`）；授权号、授予时的本机机器钥匙、
 // 授予与撤销时刻同 exec 行。键是固定的一组，多一项少一项都不合格。
 const isAgentRow = entry => entry?.type === 'agent';
-const agentFieldsOk = entry => isPlain(entry) && hasKeys(entry, ['type', 'holder', 'grantee', 'agent', 'createdAt'], ['id', 'revokedAt'])
-  && isAgentRow(entry) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine) && isAuthor(entry.grantee) && isText(entry.agent)
+const agentFieldsOk = entry => isPlain(entry) && hasKeys(entry, ['type', 'holder', 'grantee', 'agent', 'createdAt'], ['id', 'revokedAt', 'friendMcp'])
+  && optional(entry.friendMcp, value => value === true) && isAgentRow(entry) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine) && isAuthor(entry.grantee) && isText(entry.agent)
   && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
 const grantOk = entry => (isAgentRow(entry) ? agentFieldsOk(entry) : grantFieldsOk(entry)) && isText(entry.id);
 
@@ -249,11 +249,11 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   // ---- Agent 类授权 ----
 
   // 同一把本机机器钥匙、同一台受授机器、同一条 Agent 记录已有没撤的：原样给回（`created: false`），不另生成授权号；否则生成、落盘（`created: true`）。
-  const addAgentGrant = ({ holder, grantee, agent, createdAt }) => serial(async () => {
-    const fields = { type: 'agent', holder, grantee, agent, createdAt };
+  const addAgentGrant = ({ holder, grantee, agent, createdAt, friendMcp }) => serial(async () => {
+    const fields = { type: 'agent', holder, grantee, agent, createdAt, ...(friendMcp ? { friendMcp: true } : {}) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
     const grants = await load('grants');
-    const live = Object.values(grants).find(one => isAgentRow(one) && one.revokedAt === undefined && one.holder.machine === holder.machine && one.grantee === grantee && one.agent === agent);
+    const live = Object.values(grants).find(one => isAgentRow(one) && one.revokedAt === undefined && one.holder.machine === holder.machine && one.grantee === grantee && one.agent === agent && one.friendMcp === fields.friendMcp);
     if (live) return { created: false, entry: live };
     const entry = { id: newId(), ...fields };
     if (grants[entry.id]) throw invalid(`授权号 ${entry.id} 已存在`);
