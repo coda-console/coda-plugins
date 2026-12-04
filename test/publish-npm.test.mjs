@@ -319,9 +319,12 @@ test('without new flags, default publishing and --dry-run behave as before for e
   t.mock.method(console, 'log', () => {});
   t.mock.method(process.stdout, 'write', () => true);
   const all = packages(), spec = ({ manifest }) => `${manifest.name}@${manifest.version}`;
-  const dry = fakeNpm({});
+  const dry = fakeNpm({ pack: (_args, { cwd }) => {
+    const entry = all.find(({ dir }) => dir === cwd).manifest.contributes?.agentWorkspaceDriver?.entry;
+    return { status: 0, stdout: JSON.stringify([{ files: entry ? [{ path: entry }] : [] }]) };
+  } });
   await main(['--dry-run'], { run: dry.run });
-  assert.deepEqual(dry.calls.map(({ args, options }) => [args, options.cwd]), all.map(({ dir }) => [['pack', '--dry-run', '--ignore-scripts', ...REG], dir]));
+  assert.deepEqual(dry.calls.map(({ args, options }) => [args, options.cwd]), all.map(({ dir }) => [['pack', '--dry-run', '--ignore-scripts', '--json', ...REG], dir]));
 
   const missing = fakeNpm({ view: E404, publish: { status: 0, stdout: '', stderr: '' } });
   await main([], { run: missing.run });
@@ -335,4 +338,26 @@ test('without new flags, default publishing and --dry-run behave as before for e
   const one = fakeNpm({ view: { status: 0, stdout: '"x"' } });
   await main(['--package', all[0].manifest.name], { run: one.run });
   assert.deepEqual(one.calls.map(({ args }) => args[1]), [spec(all[0])]);
+});
+
+test('--dry-run rejects an npm archive missing its declared workspace driver', async t => {
+  t.mock.method(console, 'log', () => {});
+  const manifest = { ...pkg.manifest, contributes: { agentWorkspaceDriver: { entry: './agent-workspace/entry.mjs' } } };
+  const list = () => [{ ...pkg, manifest }];
+  const run = files => fakeNpm({ pack: { status: 0, stdout: JSON.stringify([{ files: files.map(path => ({ path })) }]) } }).run;
+  await assert.rejects(main(['--dry-run'], { list, run: run(['main.mjs']) }), /包内缺少 agentWorkspaceDriver 入口 agent-workspace\/entry\.mjs/);
+  await main(['--dry-run'], { list, run: run(['main.mjs', 'agent-workspace/entry.mjs']) });
+});
+
+test('the friends npm archive includes the workspace driver and its runtime files', async () => {
+  const friends = packages().find(({ manifest }) => manifest.name === '@coda-console/friends');
+  await main(['--dry-run', '--package', friends.manifest.name], { list: () => [friends], run: (...args) => {
+    const result = spawnSync(...args);
+    assert.equal(result.status, 0, result.stderr);
+    const [{ files }] = JSON.parse(result.stdout);
+    const paths = files.map(({ path }) => path);
+    assert.ok(paths.includes('agent-workspace/directory-mirror.mjs'));
+    assert.ok(paths.includes('agent-workspace/claude-timers.mjs'));
+    return result;
+  } });
 });

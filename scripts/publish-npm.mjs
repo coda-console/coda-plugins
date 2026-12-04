@@ -223,8 +223,13 @@ export async function main(argv = process.argv.slice(2), { run = spawnSync, slee
   for (const { dir, manifest } of selectPackages(list(), values.package)) {
     const { name, version } = manifest;
     if (values['dry-run']) {
-      console.log(`${name}@${version}`);
-      npm(run, ['pack', '--dry-run', '--ignore-scripts'], dir, `打包检查 ${name}`);
+      const result = run('npm', ['pack', '--dry-run', '--ignore-scripts', '--json', ...REGISTRY_FLAGS], { cwd: dir, encoding: 'utf8' });
+      if (result.status !== 0) throw new Error(`打包检查 ${name} 失败：${result.error?.message ?? (result.stderr?.trim() || `npm 退出码 ${result.status}`)}`);
+      const [archive] = JSON.parse(result.stdout);
+      if (!Array.isArray(archive?.files)) throw new Error(`打包检查 ${name} 失败：npm 未返回包里的文件清单`);
+      const entry = manifest.contributes?.agentWorkspaceDriver?.entry?.replace(/^\.\//, '');
+      if (entry && !archive.files.some(file => file.path === entry)) throw new Error(`打包检查 ${name}@${version} 失败：包内缺少 agentWorkspaceDriver 入口 ${entry}`);
+      console.log(`${name}@${version}（${archive.files.length} 个文件）`);
       continue;
     }
     if (!values.bootstrap) {
