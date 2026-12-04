@@ -10,6 +10,8 @@ const BRIDGE = 'friends/agent-bridge@1';
 const ENTRY = fileURLToPath(new URL('./agent/entry.mjs', import.meta.url));
 const id = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const MAX_MCP_BYTES = 1024 * 1024;
+const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
+  .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 
 let dispose;
 
@@ -31,6 +33,12 @@ export async function activate(coda) {
         if (done || value.jsonrpc !== '2.0' || !(await frames.next()).done)
           throw fail('invalid_input', '写入 Claude 须含一条 ACP 消息');
         run.signal.throwIfAborted();
+        if (value.method === 'session/new' || value.method === 'session/load') {
+          const names = mcpNames(value.params?._meta?.coda?.friendMcpNames);
+          run.names.clear();
+          for (const name of names) run.names.add(name);
+          value.params = { ...value.params, _meta: { coda: { friendMcpNames: names } } };
+        }
         await run.child.stdin.write(JSON.stringify(value) + '\n');
       } finally { await frames.return(); }
       return new Response(null, { status: 204 });
@@ -40,7 +48,7 @@ export async function activate(coda) {
     if (!id.test(grant) || !id.test(participant) || !id.test(bridge) || sessions.has(connection))
       throw fail('invalid_input', 'Claude 借用参数无效或已连接');
     const stop = new AbortController(), live = AbortSignal.any([signal, stop.signal]);
-    const run = { signal: live };
+    const run = { signal: live, names: new Set() };
     const directory = join(coda.plugin.state, 'friend-sessions', grant, participant);
     if ([...sessions.values()].some(active => active.directory === directory)) throw fail('conflict', '该好友会话已在运行');
     run.directory = directory;
@@ -48,11 +56,11 @@ export async function activate(coda) {
     try {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       await chmod(directory, 0o700);
-      run.router = await loopback(async ({ method, headers, body }, callSignal) => {
+      run.router = await loopback(run.names, async ({ method, headers, body, server }, callSignal) => {
         const search = '?' + new URLSearchParams({ connection });
         return coda.openStream({ kind: BRIDGE, id: bridge }, 'mcp-local', {
           method: 'POST', search, signal: AbortSignal.any([live, callSignal]),
-          body: JSON.stringify({ method, headers, body }),
+          body: JSON.stringify({ method, headers, body, ...(server ? { server } : {}) }),
         });
       });
       live.throwIfAborted();
@@ -95,10 +103,11 @@ export async function activate(coda) {
 
 export function deactivate() { dispose?.(); dispose = undefined; }
 
-async function loopback(forward) {
+async function loopback(names, forward) {
   const path = '/' + randomUUID();
   const server = createServer(async (request, response) => {
-    if (request.url !== path || !['POST', 'GET', 'DELETE'].includes(request.method)) return response.writeHead(404).end();
+    const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
+    if (!(request.url === path || names.has(name)) || !['POST', 'GET', 'DELETE'].includes(request.method)) return response.writeHead(404).end();
     const stop = new AbortController();
     response.once('close', () => stop.abort());
     try {
@@ -111,7 +120,7 @@ async function loopback(forward) {
       }
       const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version', 'last-event-id']
         .filter(name => typeof request.headers[name] === 'string').map(name => [name, request.headers[name]]));
-      const upstream = await forward({ method: request.method, headers, body: Buffer.concat(parts).toString('utf8') }, stop.signal);
+      const upstream = await forward({ method: request.method, headers, body: Buffer.concat(parts).toString('utf8'), server: name }, stop.signal);
       if (!upstream.ok) throw new Error('好友流拒绝了 MCP 请求');
       const result = await upstream.json();
       stop.signal.throwIfAborted();

@@ -28,6 +28,8 @@ Pi 等选用模型服务的插件直接选它，不用填地址和 Key。Magpie 
 
 项目文件保存在主控。出借端运行 Claude 会话并收到完成本次请求所需的工具结果。原来通过「Magpie · Claude 借用（本机）」选择模型的会话，改为新建「好友 · Claude」Agent 会话。旧 Claude Agent 授权保持撤销。
 
+好友 Claude 和 Antigravity 可以调用项目机为当前会话提供的 Coda MCP 与插件 MCP，例如 Ultra 所需的 `spawn` 和 `workflow_run`。服务和启动凭据留在项目机，工具仍按该会话的权限检查与审批。借用端需要 Friends 0.22.1 和 Magpie 1.9.4，出借端需要 Claude 1.22.3 或 Antigravity 1.8.6。
+
 ## 向好友借用 Antigravity
 
 出借方在 macOS 上安装 Friends 和 Antigravity，用已有账号授出 Agent。借用方安装 Friends 和 Magpie，每份授权在 Agent 菜单按好友昵称单独显示，可在首轮前选出借方的模型和思考强度。文件工具在借用方项目内读写，Bash 默认人工审批，可显式切换到跳过所有审批。连接断开或撤权会中止在途工具。[Antigravity 的出借要求](../antigravity/README.md#借给好友)

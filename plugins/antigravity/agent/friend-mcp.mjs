@@ -3,13 +3,15 @@ import { createInterface } from 'node:readline';
 
 const [url, ...allowed] = process.argv.slice(2);
 const headers = { 'content-type': 'application/json' };
-for await (const line of createInterface({ input: process.stdin })) {
+createInterface({ input: process.stdin }).on('line', line => { void request(line); });
+
+async function request(line) {
   const message = JSON.parse(line);
   try {
     const response = await fetch(url, { method: 'POST', headers, body: line, redirect: 'error' });
     const session = response.headers.get('mcp-session-id');
     if (session) headers['mcp-session-id'] = session;
-    if (message.id === undefined) { await response.body?.cancel(); continue; }
+    if (message.id === undefined) { await response.body?.cancel(); return; }
     if (!response.ok) throw new Error('主控 MCP 当前不可用');
     const text = await response.text();
     const result = response.headers.get('content-type')?.includes('text/event-stream')
@@ -20,7 +22,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       headers['mcp-protocol-version'] = result.result.protocolVersion;
       delete result.result.instructions;
     }
-    if (message.method === 'tools/list' && Array.isArray(result.result?.tools))
+    if (allowed.length && message.method === 'tools/list' && Array.isArray(result.result?.tools))
       result.result.tools = result.result.tools.filter(tool => allowed.includes(tool.name));
     console.log(JSON.stringify(result));
   } catch {

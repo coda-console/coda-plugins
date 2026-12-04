@@ -21,6 +21,8 @@ const rpc = { jsonrpc: '2.0' };
 const preset = 'coda-friend';
 const methods = new Set(['initialize', 'session/new', 'session/resume', 'session/prompt', 'session/set_config_option', 'session/cancel']);
 const tools = ['workspace__read_file', 'workspace__write_file', 'workspace__bash'];
+const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
+  .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 const exec = promisify(execFile);
 let dispose;
 
@@ -54,7 +56,7 @@ export async function activate(coda, { launch = start } = {}) {
         const { value, done } = await frames.next();
         if (done || value?.jsonrpc !== '2.0' || !(await frames.next()).done)
           throw fail('invalid_input', '写入 Antigravity 须含一条 ACP 消息');
-        await input(run, value).catch(error => { throw fail('invalid_input', error.message); });
+        await input(run, value).catch(error => { throw error.code ? error : fail('invalid_input', error.message); });
       } finally { await frames.return(); }
       return new Response(null, { status: 204 });
     }
@@ -67,32 +69,62 @@ export async function activate(coda, { launch = start } = {}) {
     if (previous?.signal.aborted) await previous.done.promise;
     live.throwIfAborted();
     if ([...runs.values()].some(item => item.directory === directory)) throw fail('conflict', '该好友会话已在运行');
-    const run = { grant, directory, stop, signal: live, done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
+    const run = { grant, directory, stop, signal: live, mcpNames: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
     runs.set(connection, run);
+    run.started.promise.catch(() => {});
     const release = () => {
       run.router?.close();
+      run.started.reject(live.reason);
       if (run.child?.pid) { try { process.kill(-run.child.pid, 'SIGKILL'); } catch {} }
     };
     live.addEventListener('abort', release, { once: true });
     try {
-      run.router = await loopback(async (body, requestSignal) => {
+      const forward = async (body, requestSignal) => {
         const answer = await coda.openStream({ kind: BRIDGE, id: bridge }, 'mcp-local', {
           method: 'POST', search: '?' + new URLSearchParams({ connection }),
           signal: AbortSignal.any([live, requestSignal]), body,
         });
         if (!answer.ok) throw new Error('好友 MCP 流已断开');
         return answer.json();
-      }, () => run.toolListSent.resolve());
+      };
+      run.router = await loopback(run.mcpNames, forward, () => run.toolListSent.resolve());
+      run.mcpTools = new Map();
+      run.discover = name => discoverTools(name, forward, live);
       live.throwIfAborted();
-      try { await launch(run, { executable }); } catch (error) {
-        throw fail('service_unavailable', error.message);
-      }
-      live.throwIfAborted();
-      const output = readFrames(Readable.toWeb(run.child.stdout), { maxBytes: MAX_BYTES });
+      run.launch = () => run.launching ??= (async () => {
+        try {
+          await launch(run, { executable });
+          live.throwIfAborted();
+          run.started.resolve(run.child);
+          void run.closed.then(() => stop.abort());
+        } catch (error) {
+          run.started.reject(error);
+          stop.abort(error);
+          release();
+          throw fail('service_unavailable', error.message);
+        }
+      })();
+      const cleanup = (async () => {
+        await new Promise(resolve => {
+          if (live.aborted) resolve();
+          else live.addEventListener('abort', resolve, { once: true });
+        });
+        try {
+          await run.launching?.catch(() => {});
+          await run.closed;
+          if (run.tokenFile) await rm(run.tokenFile, { force: true });
+          if (run.scratch) await rm(run.probe ? run.directory : run.scratch, { recursive: true, force: true });
+        } finally {
+          runs.delete(connection);
+          run.done.resolve();
+        }
+      })();
+      cleanup.catch(() => {});
       async function* messages() {
         try {
           yield { ready: true };
-          for await (const value of output) {
+          const child = await run.started.promise;
+          for await (const value of readFrames(Readable.toWeb(child.stdout), { maxBytes: MAX_BYTES })) {
             if (value?.jsonrpc !== '2.0') continue;
             if (value.method && Object.hasOwn(value, 'id')) {
               // The only executable workspace tools come from the fixed MCP. Approval is handled on the controller.
@@ -102,7 +134,10 @@ export async function activate(coda, { launch = start } = {}) {
             const opening = run.go.get(value.id);
             if (opening && !value.method) {
               run.go.delete(value.id);
-              if (!value.error) run.selected = opening.sessionId ?? value.result?.sessionId;
+              if (!value.error) {
+                run.selected = opening.sessionId ?? value.result?.sessionId;
+                value.result = { ...value.result, _meta: { coda: { friendMcpNames: run.mcpNames } } };
+              }
             }
             const options = value.result?.configOptions ?? value.params?.update?.configOptions;
             if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
@@ -110,17 +145,6 @@ export async function activate(coda, { launch = start } = {}) {
           }
         } finally { stop.abort(); await cleanup; }
       }
-      const cleanup = run.closed.then(async () => {
-        stop.abort();
-        try {
-          await rm(run.tokenFile, { force: true });
-          await rm(run.probe ? run.directory : run.scratch, { recursive: true, force: true });
-        } finally {
-          runs.delete(connection);
-          run.done.resolve();
-        }
-      });
-      cleanup.catch(() => {});
       return new Response(coda.frames.write(messages(), { heartbeatMs: 15_000 }), { headers: { 'content-type': 'application/x-ndjson' } });
     } catch (error) {
       stop.abort();
@@ -193,9 +217,14 @@ export async function start(run, { executable, login = readLogin, spawnAgent = s
   const eager = Object.fromEntries(tools.map(name => [name, { eager: true }]));
   await writeFile(join(agent, 'agent.md'), ['---', `name: ${preset}`, 'description: Coda friend agent',
     'mainAgent: true', 'subagent: false', 'inheritCustomizations: false', 'inheritMcp: true', 'tools: []', '---',
-    'Use the workspace MCP tools with project-relative paths. All project files and commands are on the controller.'].join('\n'));
+    'Use the workspace MCP tools with project-relative paths. All project files and commands are on the controller.',
+  ].join('\n'));
   await writeFile(join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: {
     workspace: { command: node, args: [shim, run.router.url, ...tools], tools: eager },
+    ...Object.fromEntries([...run.mcpTools].map(([name, names]) => [name, {
+      command: node, args: [shim, run.router.url + '/' + name, ...names],
+      tools: Object.fromEntries(names.map(tool => [tool, { eager: true }])),
+    }])),
   } }));
   const tokenFile = join(data, 'antigravity-oauth-token');
   const temporary = join(scratch, 'token');
@@ -242,7 +271,26 @@ async function input(run, value) {
   const { id, method, params = {} } = value;
   const reject = message => { throw new Error(message); };
   if (!methods.has(method)) return reject('这次 Antigravity 好友会话不支持该操作');
-  if (method === 'initialize') return send(run, { ...rpc, id, method, params: { protocolVersion: 1, clientCapabilities: {} } });
+  if (method === 'initialize') {
+    if (run.initializing) return reject('Antigravity 已初始化');
+    run.initializing = true;
+    // Eager MCP tools avoid exposing the CLI's native file reader for lazy tool schemas.
+    const offered = mcpNames(params._meta?.coda?.friendMcpNames);
+    for (let offset = 0; offset < offered.length; offset += 8) {
+      const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {
+        try { return [name, await run.discover(name)]; } catch { return [name, []]; }
+      }));
+      run.signal.throwIfAborted();
+      for (const [name, names] of discovered) {
+        if (!names.length) continue;
+        run.mcpNames.push(name);
+        run.mcpTools.set(name, names);
+      }
+    }
+    await run.launch();
+    return send(run, { ...rpc, id, method, params: { protocolVersion: 1, clientCapabilities: {} } });
+  }
+  if (!run.child) return reject('Antigravity 尚未初始化');
   if (method === 'session/new' || method === 'session/resume') {
     const sessionId = method === 'session/resume' ? params.sessionId : undefined;
     if (run.selected || run.go.size || method === 'session/resume' && !UUID.test(sessionId)) return reject('Antigravity 会话不匹配');
@@ -288,10 +336,41 @@ async function send(run, message) {
   return new Promise((resolve, reject) => run.child.stdin.write(JSON.stringify(message) + '\n', error => error ? reject(error) : resolve()));
 }
 
-async function loopback(forward, ready) {
+async function discoverTools(server, forward, deadline) {
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(5000)]), headers = {};
+  const send = async (method, params, id) => {
+    const body = JSON.stringify({ ...rpc, method, params, id });
+    const response = await forward(JSON.stringify({ server, method: 'POST', headers, body }), signal);
+    if (response.status === 202 && id === undefined) return null;
+    if (response.status !== 200) throw new Error('主控 MCP 未就绪');
+    const answer = JSON.parse(response.body);
+    if (answer.id !== id || answer.error) throw new Error('主控 MCP 握手失败');
+    return answer.result;
+  };
+  const initialized = await send('initialize', {
+    protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'coda-friend', version: '1' },
+  }, 1);
+  headers['mcp-protocol-version'] = initialized.protocolVersion;
+  await send('notifications/initialized', {});
+  const names = new Set();
+  let cursor;
+  for (let page = 0; page < 8 && names.size < 512; page++) {
+    const list = await send('tools/list', cursor ? { cursor } : {}, 2 + page);
+    for (const { name } of list.tools ?? []) {
+      if (typeof name === 'string' && /^[a-zA-Z0-9_.-]{1,128}$/.test(name)) names.add(name);
+      if (names.size === 512) break;
+    }
+    cursor = list.nextCursor;
+    if (!cursor) break;
+  }
+  return [...names];
+}
+
+async function loopback(names, forward, ready) {
   const path = '/' + randomUUID();
   const server = createServer(async (request, response) => {
-    if (request.method !== 'POST' || request.url !== path) return response.writeHead(404).end();
+    const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
+    if (request.method !== 'POST' || !(request.url === path || names.includes(name))) return response.writeHead(404).end();
     const stop = new AbortController();
     response.once('close', () => stop.abort());
     try {
@@ -306,12 +385,12 @@ async function loopback(forward, ready) {
       const command = JSON.parse(body);
       const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version']
         .filter(name => typeof request.headers[name] === 'string').map(name => [name, request.headers[name]]));
-      const result = await forward(JSON.stringify({ method: 'POST', headers, body }), stop.signal);
+      const result = await forward(JSON.stringify({ method: 'POST', headers, body, ...(name ? { server: name } : {}) }), stop.signal);
       if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599 || typeof result.body !== 'string')
         throw new Error('主控 MCP 应答不完整');
       const incoming = Object.fromEntries(['content-type', 'mcp-session-id']
         .filter(name => typeof result.headers?.[name] === 'string').map(name => [name, result.headers[name]]));
-      const listed = command.method === 'tools/list' && result.status === 200
+      const listed = !name && command.method === 'tools/list' && result.status === 200
         && tools.every(name => result.body.includes(JSON.stringify(name)));
       response.writeHead(result.status, incoming).end(result.body, listed ? ready : undefined);
     } catch { response.writeHead(502).end('主控 MCP 已断开'); }

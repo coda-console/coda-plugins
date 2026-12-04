@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { readFrames } from '@coda-console/protocol/frames';
 import { acceptRemoteFrame } from './remote-acp.mjs';
 import { startRouter } from './router.mjs';
+import { sessionMcp } from './session-mcp.mjs';
 
 const antigravity = process.argv.includes('--antigravity');
 const agent = antigravity ? 'Antigravity' : 'Claude';
@@ -46,6 +47,7 @@ async function run() {
   const record = process.env.CODA_SESSION_TMP && join(process.env.CODA_SESSION_TMP, antigravity ? 'magpie-antigravity.json' : 'magpie-claude.json');
   const agentTarget = process.env.CODA_AGENT_TARGET;
   let probe, discovered, toolsReady = false, router, child, peer, hello, opening, sessionId, remoteSession, target, root, systemPrompt, connected, closed, prompt;
+  let offeredMcp = [], controllerMcp, bridged = new Set();
 
   const cancel = () => turn.abort(new Error('会话已取消'));
   for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(name, () => {
@@ -101,9 +103,16 @@ async function run() {
       const toolCall = method === 'tools/call';
       if (toolCall && prompt === undefined) throw new Error('工具调用没有正在运行的轮次');
       const active = AbortSignal.any(toolCall ? [signal, current.signal, turn.signal] : [signal, current.signal]);
-      const result = await router.request(frame.request, active);
-      await send(child.stdin, { mcpResult: frame.mcp, result });
-      if (method === 'tools/list' && result.status === 200 &&
+      const server = frame.request.server;
+      const workspace = !server || server === 'workspace';
+      let result = { status: 404, headers: {}, body: '' };
+      if (workspace) result = await router.request(frame.request, active);
+      else if (bridged.has(server)) result = await controllerMcp.request(frame.request, active);
+      const answer = { mcpResult: frame.mcp, result };
+      if (Buffer.byteLength(JSON.stringify(answer)) >= 2 * 1024 * 1024)
+        answer.result = { status: 413, headers: {}, body: '主控 MCP 应答过大' };
+      await send(child.stdin, answer);
+      if (workspace && method === 'tools/list' && result.status === 200 &&
           ['workspace__read_file', 'workspace__write_file', 'workspace__bash'].every(name => result.body.includes(JSON.stringify(name))))
         discovered?.resolve();
     } catch {
@@ -206,6 +215,7 @@ async function run() {
       const magpie = JSON.parse(process.env.CODA_TOOLS ?? '{}').magpie;
       child = spawn('coda-friends-claude', [], { stdio: ['pipe', 'pipe', 'pipe'], signal });
       child.on('error', () => {});
+      child.stdin.on('error', () => {});
       child.stderr.resume();
       peer = readFrames(Readable.toWeb(child.stdout), { maxBytes: 2 * 1024 * 1024 });
       const { value: greeting } = await peer.next();
@@ -223,16 +233,19 @@ async function run() {
       if (antigravity) { discovered = Promise.withResolvers(); toolsReady = false; }
       router = await startRouter(root, { command: magpie, approve, signal, signalOf: () => turn.signal, ...(antigravity ? { runShell } : {}) });
       active.throwIfAborted();
+      controllerMcp = sessionMcp(offeredMcp, root, signal);
       await send(child.stdin, { target, participant: process.env.CODA_THREAD_ID ?? randomUUID() });
       const { value: ready } = await peer.next();
       if (!ready?.ready) throw new Error(ready?.error ?? `好友 ${agent} 没有启动`);
+      bridged = new Set(controllerMcp.names);
       routing = true;
       void down();
-      await ask('initialize', hello ?? { protocolVersion: 1 });
+      const init = hello ?? { protocolVersion: 1 };
+      await ask('initialize', { ...init, _meta: { coda: { friendMcpNames: controllerMcp.names } } });
       const opened = await ask(remoteSession ? antigravity ? 'session/resume' : 'session/load' : 'session/new', {
         ...(remoteSession ? { sessionId: remoteSession } : {}), cwd: '.', mcpServers: [],
         ...(systemPrompt === undefined ? {} : { systemPrompt }),
-        ...(probe ? { _meta: { coda: { probe: true } } } : {}),
+        _meta: { coda: { ...(probe ? { probe: true } : {}), friendMcpNames: controllerMcp.names } },
       });
       if (!remoteSession) {
         if (typeof opened?.sessionId !== 'string' || !opened.sessionId) throw new Error(`出借端未返回 ${agent} 会话 ID`);
@@ -240,11 +253,14 @@ async function run() {
         await save();
       }
       connected = true;
-      return withMode({ ...opened, sessionId });
+      const accepted = opened?._meta?.coda?.friendMcpNames;
+      bridged = new Set(controllerMcp.names.filter(name => Array.isArray(accepted) && accepted.includes(name)));
+      return withMode({ ...opened, sessionId, _meta: { coda: { friendMcpNames: [...bridged] } } });
     } catch (error) {
       child?.kill();
       await router?.close();
       router = null;
+      controllerMcp?.close();
       throw error;
     } finally {
       active.removeEventListener('abort', interrupt);
@@ -264,6 +280,7 @@ async function run() {
       const params = message.params ?? {};
       root = await realpath(params.cwd);
       probe = antigravity && params._meta?.coda?.probe === true;
+      offeredMcp = process.env.CODA_THREAD_ID && !params._meta?.coda?.probe ? params.mcpServers ?? [] : [];
       // Background catalog probes have no Coda thread and must not send project instructions.
       if (process.env.CODA_THREAD_ID) {
         systemPrompt = params.systemPrompt;
@@ -380,6 +397,7 @@ async function run() {
     cancel();
     stop.abort();
     await router?.close();
+    controllerMcp?.close();
   }
 }
 

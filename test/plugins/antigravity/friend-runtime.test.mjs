@@ -47,9 +47,16 @@ test('the friend runtime reads the CLI binding from the plugin process', async t
   const id = await activate(host.coda, { launch: (run, options) => start(run, {
     ...options, login: async () => { loginReads++; return null; },
   }) });
-  const connect = () => {
+  const connect = async () => {
     const query = new URLSearchParams({ connection: randomUUID(), grant: randomUUID(), participant: randomUUID(), bridge: randomUUID() });
-    return host.stream({ kind, id }, 'session', new Request('http://stream/?' + query), { caller: { plugin: 'friends' } });
+    const url = 'http://stream/?' + query, ref = { kind, id }, caller = { caller: { plugin: 'friends' } };
+    const out = await host.stream(ref, 'session', new Request(url), caller);
+    const frames = readFrames(out.body);
+    try {
+      assert.deepEqual((await frames.next()).value, { ready: true });
+      return await host.stream(ref, 'session', new Request(url, { method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }) + '\n' }), caller);
+    } finally { await frames.return().catch(() => {}); }
   };
   await assert.rejects(connect(), { code: 'service_unavailable', message: '出借机的 Antigravity 登录不可用，请在出借机检查登录' });
   assert.equal(loginReads, 1);
@@ -78,6 +85,9 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
       } else if (requested === true) {
         requested = null;
         part = { functionCall: { name: 'mcp_workspace_workspace__read_file', args: { path: 'fixture.txt', toolSummary: 'Read fixture' } } };
+      } else if (requested === null) {
+        requested = 'coda';
+        part = { functionCall: { name: 'mcp_coda_workflow_run', args: { toolSummary: 'Run fixture workflow' } } };
       }
     }
     const body = JSON.stringify({ candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP', index: 0 }],
@@ -94,9 +104,9 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
     openStream: async (_ref, _name, { body }) => {
       const envelope = JSON.parse(body), message = JSON.parse(envelope.body);
       let result = {};
-      if (message.method === 'initialize') result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'workspace', version: '1' } };
+      if (message.method === 'initialize') result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: envelope.server ?? 'workspace', version: '1' } };
       if (message.method === 'tools/list') {
-        result = { tools: toolNames.map(name => ({ name, description: 'Controller tool',
+        result = { tools: (envelope.server === 'coda' ? ['workflow_run'] : toolNames).map(name => ({ name, description: 'Controller tool',
           inputSchema: { type: 'object', properties: { path: { type: 'string' } } } })) };
         listed.resolve();
       }
@@ -141,10 +151,11 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
       }
       assert.fail(`agy closed during ${method}`);
     }
-    await call(1, 'initialize', { protocolVersion: 1 });
+    await call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } });
     const config = await call(2, resume ? 'session/resume' : 'session/new', { sessionId: resume, cwd: '/no-project', mcpServers: [] });
     const sessionId = resume ?? config.sessionId;
     assert.ok(sessionId);
+    assert.deepEqual(config._meta.coda.friendMcpNames, ['coda']);
     await Promise.race([listed.promise, delay(5000, null, { ref: false }).then(() => { throw new Error('MCP discovery timed out'); })]);
     phase = resume ? 'fixture-reopen' : 'fixture-first';
     requested = false;
@@ -159,7 +170,7 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
   const session = await connect(null);
   await connect(session);
   assert.equal(seen.some(({ names }) => names.includes('run_command') || names.includes('read_file') || names.includes('write_file')), false);
-  assert.deepEqual(tools, ['workspace__read_file', 'workspace__read_file']);
+  assert.deepEqual(tools, ['workspace__read_file', 'workflow_run', 'workspace__read_file', 'workflow_run']);
   assert.match(JSON.stringify(seen), /unknown tool.*run_command/);
   assert.match(JSON.stringify(seen), /CONTROLLER_FIXTURE_RESULT/);
 });

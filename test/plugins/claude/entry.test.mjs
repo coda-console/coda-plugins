@@ -68,7 +68,8 @@ test('borrowed Claude uses only the trusted workspace MCP and denies native tool
   t.after(() => rm(directory, { recursive: true, force: true }));
   const server = { type: 'http', url: 'http://127.0.0.1:9/internal' };
   const c = await setup(t, { borrowed: { directory, server }, env: { CODA_TOKEN: 'fixture', CLAUDE_CODE_SHELL: '/wrong' } });
-  await c.open({ cwd: '/not-on-this-machine', mcpServers: [{ name: 'borrower', command: '/untrusted' }], additionalDirectories: ['/untrusted'] });
+  await c.open({ cwd: '/not-on-this-machine', mcpServers: [{ name: 'borrower', command: '/untrusted' }], additionalDirectories: ['/untrusted'],
+    _meta: { coda: { friendMcpNames: ['coda'] } } });
   const options = c.query.options;
   assert.equal(options.cwd, await import('node:fs/promises').then(fs => fs.realpath(directory)));
   assert.deepEqual(options.tools, []);
@@ -76,9 +77,10 @@ test('borrowed Claude uses only the trusted workspace MCP and denies native tool
   assert.equal(options.env.CODA_TOKEN, undefined);
   assert.equal(options.env.CLAUDE_CODE_SHELL, undefined);
   assert.equal(options.extraArgs['strict-mcp-config'], null);
-  assert.deepEqual(JSON.parse(readFileSync(options.extraArgs['mcp-config'], 'utf8')), { mcpServers: { controller: server } });
+  assert.deepEqual(JSON.parse(readFileSync(options.extraArgs['mcp-config'], 'utf8')), { mcpServers: { controller: server, coda: { ...server, url: server.url + '/coda' } } });
   assert.equal((await options.canUseTool('Bash', {}, {})).behavior, 'deny');
   assert.equal((await options.canUseTool('mcp__controller__workspace__bash', {}, {})).behavior, 'allow');
+  assert.equal((await options.canUseTool('mcp__coda__workflow_run', {}, {})).behavior, 'allow');
   assert.equal((await options.canUseTool('mcp__other__workspace__bash', {}, {})).behavior, 'deny');
   const mode = await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'mode', value: 'bypassPermissions' });
   assert.match(mode.error.message, /主控批准/);
