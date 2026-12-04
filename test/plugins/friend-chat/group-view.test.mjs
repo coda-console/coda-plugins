@@ -358,7 +358,8 @@ test('写入成功但随后的快照读取失败：send / approve / dismiss 仍�
   const { envelope } = a.sealInvite(await a.engine.prepareFriendApproval(group, sent.result.requestId));
   const approved = await flakyOf(a)['friend-request-approve']({ group, requestId: sent.result.requestId, envelope });
   assert.deepEqual([approved.result.status, approved.snapshot, approved.snapshotError], ['invited', undefined, '读快照失败']);
-  assert.equal((await memberOf(view.a, group, c.root)).friend.status, 'invited', '邀请确实已签发');
+  // C 可能在审批回包前就完成互认，验证写入后的最终状态。
+  await until(async () => (await memberOf(view.a, group, c.root)).friend.status === 'friend', '邀请签发后 C 自动接入');
 
   const other = await chain(t);
   const again = await other.view.c['friend-request-send']({ group: other.group, targetAuthor: other.a.root });
