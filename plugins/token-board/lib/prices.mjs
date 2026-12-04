@@ -3,7 +3,7 @@
 // 价格表 `{ "<键>": [input, output, cacheRead, cacheWrite] }`，单位是每百万 Token 的美元；键是 LiteLLM 的键（`claude-opus-5-5`、`gemini/gemini-4-neon`）。
 // 价格记录（协议 token-board/usage@1 的 record: 'prices'）是各台按榜单上出现过的型号名查出来的一小份：`models` 的键是型号名（lib/usage.mjs 的 modelName）。
 
-import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
+import { DAY_ARCHIVE_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
 
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
@@ -136,7 +136,7 @@ function lookup(name, table, providers) {
 }
 
 // 型号别名：本机 Agent 上报的型号名 → LiteLLM 公开价目表里等价的公开型号名，只做精确全名匹配。
-// Kimi Code 本机的模型 ID 与公开表不同名：k3、k3-256k（256K 内同模型结果）、k3.1-pro、k3.1-pro-highspeed 对应 moonshot 官方条目，
+// Kimi Code 本机的模型 ID 与公开表不同名：k3、k3-256k（256K 内同模型结果）、k3.1-pro-highspeed 对应 moonshot 官方条目，
 // 目标写全键锁定到 moonshot，别的白名单厂商若有同名条目不取；kimi-for-coding（K2.8 Preview）与 kimi-for-coding-highspeed
 // （K2.7 Code HighSpeed）没有官方条目，目标是转售商报价的裸名（resaleTable 的键）。内置快照没有对应价时查不到、照旧未计价。
 // 别名只在上面的原路径查不到时才试，目标键精确查表，缺失就是 null，不走裸型号名那一档。
@@ -145,7 +145,6 @@ const MODEL_ALIASES = {
   'kimi-code/kimi-for-coding-highspeed': 'kimi-k2.7-code-highspeed',
   'kimi-code/k3': 'moonshot/kimi-k3',
   'kimi-code/k3-256k': 'moonshot/kimi-k3',
-  'kimi-code/k3.1-pro': KIMI_K31_PRO,
   'kimi-code/k3.1-pro-highspeed': 'moonshot/kimi-k3.1-pro-highspeed',
 };
 

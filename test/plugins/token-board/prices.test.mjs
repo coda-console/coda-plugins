@@ -160,22 +160,22 @@ test('resolvePrice（官方价加兜底价）：官方价优先，转售商同�
   for (const name of ['group/ds-flash', 'unknown-x', 'gpt-no-output', 'sample_spec']) assert.equal(resolvePrice(name, full), null, name);
 });
 
-test('resolvePrice ⑤（实时表）：Kimi Code 本机 ID 的精确别名，别名目标走同一套匹配；价格记录的键仍是本机 ID', () => {
+test('resolvePrice（实时表）：Kimi K3.1 Pro 用归并名查价，其余 Kimi Code ID 用精确计价别名', () => {
   const full = priceTable(LITELLM);
-  assert.deepEqual(resolvePrice('kimi-code/k3.1-pro', full), [2, 10, 0.2, 2], 'moonshot 官方条目');
+  assert.deepEqual(resolvePrice('moonshot/kimi-k3.1-pro', full), [2, 10, 0.2, 2], 'moonshot 官方条目');
   assert.deepEqual(resolvePrice('kimi-code/k3.1-pro-highspeed', full), [4, 20, 0.2, 4]);
   assert.deepEqual(resolvePrice('kimi-code/k3', full), [0.6, 2.5, 0.15, 0]);
   assert.deepEqual(resolvePrice('kimi-code/k3-256k', full), [0.6, 2.5, 0.15, 0]);
   assert.deepEqual(resolvePrice('kimi-code/kimi-for-coding', full), [1, 4, 0.25, 0], '只有转售商报价的取兜底价');
   assert.deepEqual(resolvePrice('kimi-code/kimi-for-coding-highspeed', full), [1.9, 8, 0.38, 0]);
-  const used = new Map([['kimi-code/k3.1-pro', 10], ['kimi-code/kimi-for-coding', 5], ['kimi-code/kimi-for-coding-highspeed', 1]]);
+  const used = new Map([['moonshot/kimi-k3.1-pro', 10], ['kimi-code/kimi-for-coding', 5], ['kimi-code/kimi-for-coding-highspeed', 1]]);
   assert.deepEqual(buildPriceRecord({ used, table: full, source: 'litellm', fetchedAt: 1 }).models,
-    { 'kimi-code/k3.1-pro': [2, 10, 0.2, 2], 'kimi-code/kimi-for-coding': [1, 4, 0.25, 0], 'kimi-code/kimi-for-coding-highspeed': [1.9, 8, 0.38, 0] });
+    { 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2], 'kimi-code/kimi-for-coding': [1, 4, 0.25, 0], 'kimi-code/kimi-for-coding-highspeed': [1.9, 8, 0.38, 0] });
 });
 
 test('resolvePrice ⑤（内置快照）：有官方条目的照常命中，只有转售报价的 K2.8 Preview 与 K2.7 Code HighSpeed 保持未计价', () => {
   const builtin = JSON.parse(readFileSync(new URL('../../../plugins/token-board/lib/prices-builtin.json', import.meta.url), 'utf8'));
-  assert.deepEqual(resolvePrice('kimi-code/k3.1-pro', builtin), [2, 10, 0.2, 2]);
+  assert.deepEqual(resolvePrice('moonshot/kimi-k3.1-pro', builtin), [2, 10, 0.2, 2]);
   assert.deepEqual(resolvePrice('kimi-code/k3.1-pro-highspeed', builtin), [4, 20, 0.2, 4]);
   assert.deepEqual(resolvePrice('kimi-code/k3', builtin), [3, 15, 0.3, 3]);
   assert.deepEqual(resolvePrice('kimi-code/k3-256k', builtin), [3, 15, 0.3, 3]);
@@ -185,8 +185,8 @@ test('resolvePrice ⑤（内置快照）：有官方条目的照常命中，只�
 
 test('resolvePrice ⑤：原名各步命中就不用别名；别名只认精确全名，不做前缀、大小写、substring 或日期尾巴的猜测', () => {
   // 表里直接有这个键（或去前缀就命中）时取表里的价，不看别名
-  assert.deepEqual(resolvePrice('kimi-code/k3.1-pro', { 'kimi-code/k3.1-pro': [9, 9, 9, 9], 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2] }), [9, 9, 9, 9]);
-  assert.deepEqual(resolvePrice('kimi-code/k3', { k3: [7, 7, 7, 7] }), [7, 7, 7, 7]);
+  assert.deepEqual(resolvePrice('kimi-code/k3', { 'kimi-code/k3': [9, 9, 9, 9], 'moonshot/kimi-k3': [3, 15, 0.3, 3] }), [9, 9, 9, 9]);
+  assert.deepEqual(resolvePrice('kimi-code/k3-256k', { 'k3-256k': [7, 7, 7, 7] }), [7, 7, 7, 7]);
   const full = priceTable(LITELLM);
   for (const name of ['kimi-code/K3', 'kimi-code/k3.1', 'kimi-code/k4', 'kimi-code/k3.2-pro-highspeed', 'kimi-code/kimi-for-coding-turbo',
     'x/kimi-code/k3.1-pro', 'kimi-code/k3.1-pro-20261015', 'kimi-coder/k3']) {
@@ -194,8 +194,8 @@ test('resolvePrice ⑤：原名各步命中就不用别名；别名只认精确�
   }
 });
 
-test('resolvePrice ⑤：四个 K3 系列 ID 锁定 moonshot 官方条目，其他白名单厂商的同名报价不取', () => {
-  // 裸名会命中白名单里更靠前的 deepseek 同名条目；别名目标是全键，精确命中 moonshot
+test('resolvePrice：K3 系列优先命中 Moonshot 的完整型号键', () => {
+  // K3.1 Pro 直接查完整键，其余型号通过计价别名查完整键
   const clash = {
     'deepseek/kimi-k3': [8, 8, 8, 8],
     'deepseek/kimi-k3.1-pro': [9, 9, 9, 9],
@@ -206,16 +206,16 @@ test('resolvePrice ⑤：四个 K3 系列 ID 锁定 moonshot 官方条目，其�
   };
   assert.deepEqual(resolvePrice('kimi-code/k3', clash), [3, 15, 0.3, 3]);
   assert.deepEqual(resolvePrice('kimi-code/k3-256k', clash), [3, 15, 0.3, 3]);
-  assert.deepEqual(resolvePrice('kimi-code/k3.1-pro', clash), [2, 10, 0.2, 2]);
+  assert.deepEqual(resolvePrice('moonshot/kimi-k3.1-pro', clash), [2, 10, 0.2, 2]);
   assert.deepEqual(resolvePrice('kimi-code/k3.1-pro-highspeed', clash), [4, 20, 0.2, 4]);
   // 两个 K2 系列的目标仍是转售裸名，表里没有它们要的价就保持未计价
   assert.equal(resolvePrice('kimi-code/kimi-for-coding', clash), null);
   assert.equal(resolvePrice('kimi-code/kimi-for-coding-highspeed', clash), null);
 });
 
-test('resolvePrice ⑤：moonshot 键缺失时，K3 系列不落到其他白名单厂商的同名报价，四个 ID 都是 null', () => {
-  const others = { 'deepseek/kimi-k3': [8, 8, 8, 8], 'deepseek/kimi-k3.1-pro': [9, 9, 9, 9], 'deepseek/kimi-k3.1-pro-highspeed': [7, 7, 7, 7] };
-  for (const name of ['kimi-code/k3', 'kimi-code/k3-256k', 'kimi-code/k3.1-pro', 'kimi-code/k3.1-pro-highspeed']) {
+test('resolvePrice ⑤：计价别名指向的 Moonshot 键缺失时，不落到其他厂商的同名报价', () => {
+  const others = { 'deepseek/kimi-k3': [8, 8, 8, 8], 'deepseek/kimi-k3.1-pro-highspeed': [7, 7, 7, 7] };
+  for (const name of ['kimi-code/k3', 'kimi-code/k3-256k', 'kimi-code/k3.1-pro-highspeed']) {
     assert.equal(resolvePrice(name, others), null, name);
   }
 });
