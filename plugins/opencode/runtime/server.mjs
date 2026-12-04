@@ -1,10 +1,17 @@
 // Native OpenCode 2 plugin, loaded only through this ACP process's inline config. Public plugin API, checked with 2.1.4 and 2.4.3
-// (`permission.hook('evaluate')` gets `{ sessionID, agent?, action, resources, effect, message? }` and sets `effect`).
-// ACP omits shell events. Subscribe before exposing the tool hook; acknowledge registration before the shell tool can
-// return to ACP, so a fast prompt response cannot make Coda retire an apparently idle process.
+// (`permission.hook('evaluate')` gets `{ sessionID, agent?, action, resources, effect, message? }` and sets `effect`; `tool.hook('execute.before')`
+// rejects a call when it throws; `session.hook('context')` gets and may edit the model's tool list). ACP omits shell events. Subscribe
+// before exposing the tool hook; acknowledge registration before the shell tool can return to ACP, so a fast prompt response cannot
+// make Coda retire an apparently idle process. With the packaged flag (agent/packaged.mjs) the same plugin is the tool line: only
+// the MCP servers the entry names run, everything else is unannounced, denied and unexecuted.
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { MANUAL, manualAllows } from '../agent/modes.mjs';
+
+const DENY = '封装会话只运行 Coda 提供的 MCP 工具';
+// OpenCode names an MCP tool `<server>_<tool>` (each part's non `[A-Za-z0-9_-]` replaced by `_`), and that effective name
+// is also the permission action. Allowed servers in hand, the line is exact: a tool of one of them, and nothing else.
+const namespace = name => String(name).replace(/[^A-Za-z0-9_-]/g, '_');
 
 const events = new Set(['shell.created', 'shell.exited', 'session.created', 'session.inbox.enqueued',
   'session.inbox.delivered', 'session.inbox.cancelled', 'session.execution.started', 'session.execution.succeeded',
@@ -14,6 +21,11 @@ export default {
   id: 'coda.background-shells',
   async setup(ctx) {
     if (typeof ctx.options.socket !== 'string') throw new Error('Coda shell event socket is missing');
+    // The packaged policy: the plugin holds the tool line (packaged.mjs hands the allowed server names over this
+    // socket). Nothing but those servers' tools is announced to the model, allowed by permission, or run.
+    const packaged = ctx.options.packaged === true;
+    let allowed = new Set();
+    const packagedAllows = name => [...allowed].some(server => typeof name === 'string' && name.startsWith(`${server}_`));
     const socket = createConnection(ctx.options.socket), pending = new Map(), abort = new AbortController();
     let sequence = 0;
     const created = new Set(), awaitingCreation = new Map(), sessions = new Set();
@@ -35,6 +47,9 @@ export default {
         });
         return;
       }
+      // The entry's word on which MCP servers a packaged session runs; the namespaces are its own normalization.
+      if (packaged && m?.type === 'packaged' && Array.isArray(m.servers))
+        allowed = new Set(m.servers.filter(name => typeof name === 'string' && name).map(namespace));
       const resolve = pending.get(m?.id);
       if (resolve) { pending.delete(m.id); resolve(m.accepted === true); }
     });
@@ -89,17 +104,44 @@ export default {
       });
       if (!accepted) console.error('[coda.background-shells] 无法登记后台命令，Coda 不能跟踪其结果');
     });
+    // A packaged session announces the allowed servers' tools as the model's own list: OpenCode wraps an MCP server's
+    // tools inside its Code Mode `execute` by default (the registry's `codemode` option, checked with 2.1.4 and 2.4.3),
+    // so each allowed one is turned into a direct tool — the transform re-runs on every registry read, catching a
+    // server that connects after the plugin loaded. Everything else is taken out of the model's list, whatever the
+    // session's agent or its rules would have shown.
+    const direct = packaged ? await ctx.tool.transform(editor => {
+      for (const tool of editor.list()) if (packagedAllows(tool.id) && tool.options?.codemode !== false)
+        editor.update(tool.id, each => { each.options.codemode = false; });
+    }) : null;
     const instructions = await ctx.session.hook('context', event => {
+      if (packaged) {
+        for (const name of Object.keys(event.tools ?? {})) if (!packagedAllows(name)) delete event.tools[name];
+        return;
+      }
       if (event.tools.shell) event.tools.shell.description += ' For a finite background job, use background=true and keep the actual command in the foreground inside that shell. Do not add nohup, disown, or &; the completion notification tracks the shell, not detached descendants.';
     });
     // `coda-manual` asks about all but reading, yet a project's saved approval (made in any agent) turns an ask into an allow
-    // after the agent's rules. Ask again for what the mode itself does not allow; a deny is never touched.
+    // after the agent's rules. Ask again for what the mode itself does not allow; a deny is never touched. A packaged
+    // session holds a line of its own instead: an allowed server's tool is allowed, everything else is denied — the
+    // agent's rules, a saved approval, an old session's state, none of them loosens it, and nothing ever asks.
     const permissions = await ctx.permission.hook('evaluate', async event => {
+      if (packaged) {
+        if (packagedAllows(event.action)) { event.effect = 'allow'; return; }
+        event.effect = 'deny';
+        event.message = DENY;
+        return;
+      }
       if (event.effect !== 'allow' || manualAllows(event.action, event.resources)) return;
       let agent = event.agent;
       try { agent ??= (await ctx.session.get({ sessionID: event.sessionID }))?.agent; } catch { return; }
       if (agent === MANUAL) event.effect = 'ask';
     });
-    return async () => { await hook.dispose(); await instructions.dispose(); await permissions.dispose(); abort.abort(); socket.destroy(); lines.close(); await pump; };
+    // The same line before execution, in the other plugin API's word: a call the model got through anyway — a name never
+    // announced, or announced by an agent whose rules allowed it — is rejected before the tool runs, before its own
+    // permission is even asked. Only a packaged session installs this; nothing of it becomes an approval.
+    const gate = packaged
+      ? await ctx.tool.hook('execute.before', async event => { if (!packagedAllows(event.tool)) throw new Error(DENY); })
+      : null;
+    return async () => { await hook.dispose(); await instructions.dispose(); await permissions.dispose(); if (direct) await direct.dispose(); if (gate) await gate.dispose(); abort.abort(); socket.destroy(); lines.close(); await pump; };
   },
 };
