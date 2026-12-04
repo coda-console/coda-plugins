@@ -12,7 +12,8 @@ import { instructionsBlock } from '../../helpers/agent.mjs';
 import { kimiSession } from '../../../plugins/kimi/agent/observe.mjs';
 import { KimiWaits, nextFire, nextRun } from '../../../plugins/kimi/agent/waits.mjs';
 import { KimiRelay } from '../../../plugins/kimi/agent/relay.mjs';
-import { MINIMUM, needed } from '../../../plugins/kimi/scripts/setup.mjs';
+import { SUPPORTED } from '../../../plugins/kimi/agent/observe.mjs';
+import { manifest } from '../command.mjs';
 
 const SESSION = 'session-test';
 async function layout(t, sessionId = SESSION, cwd) {
@@ -439,7 +440,6 @@ async function reported(t, { version = '2.1.1', taken = true, change = async () 
   await r.look({ fresh: true }); await r.look({ fresh: true });
   return { said, told: said.filter(m => m.method === '_coda/unrecognized').map(m => m.params) };
 }
-const UNSEEN = '后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功';
 
 // Red if a version or layout that matches were reported, or reporting changed anything else Coda is told: the waits
 // capability, the task's wait.
@@ -451,17 +451,18 @@ test('a Kimi of the version checked, its files as understood, is relayed as befo
   assert.deepEqual(taken.said.filter(m => m.method === '_coda/wait').map(m => [m.params.waitId, m.params.state]), [['job', 'waiting']]);
 });
 
-// Red if another version's reason were dropped again (observe.mjs `unread`), said each look, said to a Coda that does not take
-// it, said without the version or the sentence the user reads, or if it now read the files or declared waits.
-test('another version of Kimi is relayed plainly and said once, by name, with its version and what goes unseen', async t => {
-  const { said, told } = await reported(t, { version: '2.6.0' });
-  assert.equal(told.length, 1);
-  assert.deepEqual({ ...told[0], detail: undefined }, { sessionId: SESSION, kind: 'output', name: 'files:version', lost: true, detail: undefined });
-  assert.match(told[0].detail, /^Kimi 2\.6\.0：这个版本的 Kimi 没有核对过（核对过的是 2\.1\.1），/);
-  assert.ok(told[0].detail.endsWith(UNSEEN), told[0].detail);
-  assert.equal(said[0].result.agentCapabilities._meta, undefined);
-  assert.deepEqual(said.filter(m => m.method === '_coda/wait'), []);
-  assert.deepEqual((await reported(t, { version: '2.6.0', taken: false })).told, []);
+// Red if another version were not told, told each look, told to a Coda that does not take it, told without its version or without the sentence of what it costs, or if it now read the files or declared waits. The version checked tells nothing.
+test('another version of Kimi is relayed plainly and said once a session, by name, with its version and what it costs', async t => {
+  for (const version of ['2.6.0', '2.0.9']) {
+    const { said, told } = await reported(t, { version });
+    assert.equal(told.length, 1, version);
+    assert.deepEqual({ ...told[0], detail: undefined }, { sessionId: SESSION, kind: 'output', name: 'files:version', lost: true, detail: undefined });
+    assert.equal(told[0].detail, `Kimi ${version}：版本不是核对过的，不读它的会话文件（核对过的是 2.1.1），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功`);
+    assert.equal(said[0].result.agentCapabilities._meta, undefined);
+    assert.deepEqual(said.filter(m => m.method === '_coda/wait'), []);
+    assert.deepEqual((await reported(t, { version, taken: false })).told, [], 'not to a Coda that does not take it');
+  }
+  assert.match((await reported(t, { version: null })).told[0].detail, /^Kimi （版本未知）：版本不是核对过的/);
 });
 
 // Red if one of the three layout checks lost its reason, or they were told by one name: each is counted apart.
@@ -475,13 +476,14 @@ test('Kimi 2.1.1 files not laid out as understood are said once each, by which w
   assert.deepEqual(task.map(p => [p.name, p.lost]), [['files:layout', true]]);
 });
 
-test('setup installs a missing or broken Kimi CLI, upgrades one older than the file layout the relay reads, and keeps a newer one', () => {
-  const run = (status, stdout = '', stderr = '') => () => ({ status, stdout, stderr });
-  assert.equal(MINIMUM, '2.1.1');
-  assert.deepEqual(needed(null), { action: 'install', reason: '这台机器上没有 Kimi CLI' });
-  assert.equal(needed('/bin/kimi', run(1)).action, 'install');
-  assert.deepEqual(needed('/bin/kimi', run(0, 'kimi, version 1.6.0\n')), { action: 'upgrade', reason: 'Kimi CLI 1.6.0 低于所需的 2.1.1' });
-  assert.deepEqual(needed('/bin/kimi', run(0, '', 'kimi 2.1.1\n')), { action: 'none', version: '2.1.1' });
-  assert.deepEqual(needed('/bin/kimi', run(0, 'kimi 2.10.0\n')), { action: 'none', version: '2.10.0' });
-  assert.equal(needed('/bin/kimi', run(0, 'kimi\n')).action, 'upgrade');
+// SUPPORTED, the version whose files the relay reads and the install pins, is also where Coda stops the agent: the manifest's
+// `minimum` for the `kimi` tool, the one place a minimum is written, and held to it here.
+test('the manifest declares the kimi tool, found where the installer puts it and then on the PATH, at the version the relay reads, and the Kimi agent needs it', () => {
+  const { engines, contributes } = manifest('kimi');
+  assert.equal(engines.coda, 38);
+  assert.equal(contributes.setup, undefined);
+  assert.deepEqual(contributes.tools, { kimi: { find: ['~/.kimi-code/bin/kimi', 'kimi'], minimum: SUPPORTED, version: ['--version'],
+    install: 'exec "$CODA_NODE" "$CODA_PLUGIN_PATH/scripts/install.mjs"' } });
+  assert.equal(SUPPORTED, '2.1.1');
+  assert.deepEqual(contributes.agentTools, { [contributes.agents[0].id]: ['kimi'] });
 });

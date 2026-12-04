@@ -3,13 +3,21 @@
 // its own (not as Coda's input closing or a signal to this process stops it) with a non-zero exit code, a signal or a prompt
 // unanswered, the log and the prompts still waiting say how (exit.mjs).
 import { spawn } from 'node:child_process';
+import { writeSync } from 'node:fs';
 import { readLines } from './lines.mjs';
-import { kimiBinary } from './binary.mjs';
+import { kimiTool } from './binary.mjs';
 import { KimiRelay } from './relay.mjs';
 import { describeExit, endedError } from './exit.mjs';
 
+// The Kimi CLI is the one Coda found on this machine (the `kimi` tool of `contributes.tools`) and passes as CODA_TOOLS; without it the
+// entry does not look for one of its own.
+const binary = kimiTool();
+if (!binary) {
+  writeSync(2, 'Coda 没有交来 Kimi CLI 的路径：环境变量 CODA_TOOLS 缺失、不是 JSON，或没有 kimi 这一项\n');
+  process.exit(1);
+}
 const startedAt = Date.now();
-const kimi = spawn(kimiBinary() ?? 'kimi', ['acp'], { stdio: ['pipe', 'pipe', 'pipe'] });
+const kimi = spawn(binary, ['acp'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let stderr = '';
 kimi.stderr.on('data', chunk => { process.stderr.write(chunk); stderr = (stderr + chunk).slice(-2048); });
 kimi.stdin.on('error', () => {});

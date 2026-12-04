@@ -18,6 +18,16 @@ Pi 等选用模型服务的插件直接选它，不用填地址和 Key。Magpie 
 
 在 Pi 里用：「设置 › 插件 › Pi › Provider」添加一行（行名如 `magpie`），「来源」选「Magpie · OpenAI Chat」，地址和 Key 都不用填。
 
+## 向好友借用 Claude Agent
+
+1. **出借端**安装 Claude 与好友插件，用本机已有登录使用 Claude SDK。打开 Coda 的好友页，把本机的 Claude SDK 授给主控机器。
+2. **主控端**安装 Magpie 与好友插件。在项目的 Agent 选择器里，按好友昵称选择本次要借用的 Claude。每份授权都是独立的候选，续话继续使用原来的授权。
+3. **执行与撤权**。Claude SDK 在出借端运行，主控的 Magpie 为当前项目提供读文件、写文件和 Bash。读写使用项目内相对路径，单个 UTF-8 文件最大 512 KiB。Bash 的工作目录和命令会交给 Coda 审批。出借方可在好友页撤权，撤权或断线会中止当次工具调用。
+
+「Agent 配置」在首轮前显示选中的出借方提供的原生 Claude 模型，可以重新读取。Bash 默认「人工审批」，可在会话中选「跳过所有审批」，从下一轮起直接执行主控 Bash。直接读写的文件仍限于主控项目，Bash 从项目内指定的工作目录以主控运行账号执行。
+
+项目文件保存在主控。出借端运行 Claude 会话并收到完成本次请求所需的工具结果。原来通过「Magpie · Claude 借用（本机）」选择模型的会话，改为新建「好友 · Claude」Agent 会话。旧 Claude Agent 授权保持撤销。
+
 ## 额度
 
 资源页的「Magpie」列出 Magpie 手里的每个订阅、套餐和余额，一个一行，名字是服务加上它是谁的（别名，没有就是用户；Coda 别的插件也有的 Codex、Grok 等也列）：
@@ -60,20 +70,43 @@ Pi 等选用模型服务的插件直接选它，不用填地址和 Key。Magpie 
 行名或名字不是 1–200 字的非空文本的行被忽略。写明的行不依赖 Magpie 在线（它不在网关的模型列表里也照样给），所以没装 Magpie、没启动或读取超时时它们仍然返回；`services` 单独向 Coda 取，取不到就是空（没有 `services`，Token 榜不套映射）。
 
 数据来源（只读，不要 Magpie 的图形界面开着）：网关的 `GET /v1/models`（有哪些模型 ID）、`~/.config/magpie/settings.json` 的 `modelSameAs`、
-`magpie group show group/<id>`（每个手建组的成员，运行时带 `MAGPIE_NO_ACCOUNTS=1`，让它不读 Agent 的登录）。
+`magpie group show group/<id>`（Coda 交来的那份 `magpie`；每个手建组的成员，运行时带 `MAGPIE_NO_ACCOUNTS=1`，让它不读 Agent 的登录）。
 插件自己不打开存着 Key 的 `providers.json`，不读取也不输出任何 Key；读手建组成员是调用 Magpie 命令行完成的，命令行读它自己的配置、启动时做它自己的设置迁移，是 Magpie 本身的行为，和你平时运行它一样。
-没装 Magpie、没启动、读不到，或整次读取（含读设置、运行命令）8 秒内没读完，自动推导的部分为空（不返回读到的一部分），不报错；`modelSameAs` 的格式读不懂就当没声明。
+没装 Magpie（Coda 没交来 `magpie`）、没启动、读不到，或整次读取（含读设置、运行命令）8 秒内没读完，自动推导的部分为空（不返回读到的一部分），不报错；`modelSameAs` 的格式读不懂就当没声明。
 记录命令是 `scripts/models.mjs`，操作命令是 `scripts/names.mjs`，规则在 `scripts/same.mjs`。
 
 ## 安装
 
-在「设置 › 插件」的商店里选「Magpie」安装。插件的设置动作（`scripts/setup.mjs`）在你安装、更新插件或改了它的设置时于每台机器上运行：
+在「设置 › 插件」的商店里选「Magpie」安装（要 Coda API Level 42 及以上）。
 
-1. 网关已经在应答（开着 Magpie 的 App，或已有它的常驻服务），只按[设置](#设置)告诉 Magpie 读不读 Agent 的登录，别的不动。
-2. 没有能运行的 `magpie`，用官方安装程序装上（`curl -fsSL https://usemagpie.ai/install.sh | sh`）：Mac 上把 magpie.app 放进 `/Applications`
-   （不可写时 `~/Applications`），命令链接到 `~/.local/bin/magpie`；Linux 上只装命令。已有的不动，Magpie 自己会更新。
-3. 按设置告诉 Magpie 读不读 Agent 的登录，再运行 `magpie daemon install`，把网关装成你自己的常驻服务（Mac 是 launchd 的 `com.yetone.magpie.serve`，Linux 是 `systemctl --user` 的 `magpie`），
-   登录时启动、出错后重启；然后等网关应答。服务记住的 PATH 是 Coda 给 Coda 以外的程序的那份（`CODA_USER_PATH`，不含 Coda 自己的目录）：
+**`magpie` 程序归 Coda 管**：插件在清单里把它声明为依赖的外部程序（`contributes.tools.magpie`），由 Coda 在每台机器上按顺序找
+`~/.local/bin/magpie`、PATH 上的 `magpie`、`/Applications/magpie.app/Contents/MacOS/magpie`、`~/Applications/magpie.app/Contents/MacOS/magpie`，
+第一份能运行的就是用的那份，问版本时带 `MAGPIE_NO_ACCOUNTS=1`（不读 Agent 的登录）。插件的脚本只用 Coda 交来的这一份（`CODA_TOOLS`），自己不找；
+Coda 没交来时，设置动作报错「这台机器上没有可用的 magpie：到 Coda 的插件页，在 Magpie 插件上点「修复」」，同型号映射读不了手建组（标准错误说同一句）。
+
+**谁装、谁升**：只在你安装、更新插件或在插件页点「修复」时，由 Coda 运行插件的安装脚本（`scripts/install.mjs`）。它只管把程序装上、升上去，不碰正在跑的网关：
+
+- 找不到 `magpie`：用官方安装程序装上（`curl -fsSL https://usemagpie.ai/install.sh | sh`）：Mac 上把 magpie.app 放进 `/Applications`
+  （不可写时 `~/Applications`），命令链接到 `~/.local/bin/magpie`；Linux 上明确装终端版（`--tui`），只装命令。
+- 找到了但低于建议版本 0.1.5226（或运行不了）：对那一份运行 `magpie update`，升到更新源当时的最新版。升不成时，如果原来那份能用，照旧用它，不算失败。
+- 时限：安装器 8 分钟、`magpie update` 5 分钟，都在 Coda 给安装命令的 10 分钟之内。
+
+平时（重启 Coda、开会话、改设置）不装也不升；Magpie 的图形界面自己会更新，没有界面的常驻服务不会，靠上面这几个时机升上去。
+
+**以前的行为变了一处**：以前网关已经在应答、这台却找不到 `magpie` 程序时，插件不装（报错说找不到命令）；现在 Coda 把它当作缺失，用安装程序装上。
+
+插件的设置动作（`scripts/setup.mjs`）紧接在上面之后运行，你改了插件的设置时也运行：
+
+1. 网关已经在应答（开着 Magpie 的 App，或已有它的常驻服务）：先**让网关和盘上的程序对齐**，再看一次网关是否还在应答；还在应答，就按[设置](#设置)告诉 Magpie 读不读 Agent 的登录（这样新程序第一次动配置之前，网关已尽量换成新的；对齐没成也照常设置）：
+   - 只在三条同时满足时重启一次网关（`magpie daemon restart`，PATH 同 `daemon install`）：网关由系统服务跑着（launchd 或 systemd 拉起的 `magpie serve`）；
+     网关报的版本低于 0.1.5226（这样的旧网关不会自己切到新文件）；盘上那份 `magpie` 问出来的版本（带 `MAGPIE_NO_ACCOUNTS=1`）高于网关报的。
+     重启后等网关重新应答、报出与重启前不同的版本。
+   - 其余都不碰：0.1.5226 及以上的网关由 Magpie 自己在请求做完后切过去；**图形界面（magpie.app）占着网关**的不动；盘上版本问不出来（含 30 秒内没答、到时强行结束）、和网关一样（没升成）或比网关还旧的不重启。
+   - 重启失败或等不到（重启 1 分钟，到时强行结束；等网关回来 90 秒，探测与间隔都在这 90 秒里），而网关仍在应答时，设置动作**不算失败**：标准错误写一行「重启网关：原因」，
+     网关报的仍是重启前的版本时接着写「；网关仍在用旧版本运行，下次准备时会再试」。下次更新插件、改设置或点「重试」时再看一次，没对齐的会补上；手动跑过 `magpie update` 的机器也一样。
+   - 重启之后网关不再应答（旧服务停了、新的没起来）：照下面第 2 步把它装成常驻服务再等它应答；还是不应答，设置动作失败，原因前面写「重启网关后网关不再应答（重启时的原因）」。
+2. 网关没在应答：按设置告诉 Magpie 读不读 Agent 的登录，再运行 `magpie daemon install`，把网关装成你自己的常驻服务（Mac 是 launchd 的 `com.yetone.magpie.serve`，Linux 是 `systemctl --user` 的 `magpie`），
+   登录时启动、出错后重启；然后等网关应答。这样刚拉起来的网关就是盘上的程序，不再重启。服务记住的 PATH 是 Coda 给 Coda 以外的程序的那份（`CODA_USER_PATH`，不含 Coda 自己的目录）：
    Magpie 会读 PATH 上每个目录找各家 CLI，由 launchd 启动的它去读 Coda 的目录时可能被 macOS 一直挂着，之后的请求就都卡住。
 
 设置动作只认模型服务指向的 `127.0.0.1:3425`：后端的环境里设了指向别处的 `MAGPIE_ADDR`（magpie 和它装的服务都照它监听）时，设置动作直接报错，不安装。

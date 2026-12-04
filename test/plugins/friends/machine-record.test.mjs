@@ -27,6 +27,13 @@ test('nothing the backend must not hand out gets in: no certificate signature, n
   assert.deepEqual(record.spec, { author: ME });
 });
 
+test('the raw global block list stays on the backend: status.blocked never reaches friends/machine@1', () => {
+  const record = machineRecord(accord({ blocked: [{ author: PAL, since: 3 }] }));
+  assert.ok(!('blocked' in record.status));
+  assert.ok(!JSON.stringify(record).includes('blocked'));
+  assert.deepEqual(record, machineRecord(accord()));
+});
+
 test('no identity: author null and certificate null stay as the backend says; a backend that does not write a certificate key gets none in the record either', () => {
   assert.deepEqual(machineRecord({ spec: {}, status: { friends: [], certificate: null, networkRemovals: [] } }), { spec: { author: null }, status: { friends: [], certificate: null, networkRemovals: [] } });
   assert.deepEqual(machineRecord({ spec: { author: ME }, status: { friends: [] } }), { spec: { author: ME }, status: { friends: [], networkRemovals: [] } });

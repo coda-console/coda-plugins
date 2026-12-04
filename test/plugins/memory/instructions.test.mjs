@@ -44,7 +44,8 @@ test('启用：含 memory_engine_wake、本机存放、写入时机、省略 tar
   const text = formatInstructions(readSettings(ON));
   assert.match(text, /memory_engine_wake/);
   assert.match(text, /awake/);
-  assert.match(text, /本机插件状态目录/);
+  assert.match(text, /插件状态目录/);
+  assert.match(text, /同一 Git 仓库/);
   assert.match(text, /不随仓库提交、没有备份/);
   assert.match(text, /默认分支/);
   assert.doesNotMatch(text, /\.memory|随仓库提交[，；]|git diff/);
@@ -150,9 +151,9 @@ test('SKILL.md：frontmatter 完整，name 与目录一致，description 讲 Opt
   assert.match(description, /nap/);
 });
 
-test('SKILL.md 正文契约：6 个工具名、wake 至 awake、收到 nap 立刻压缩、出处写法', () => {
+test('SKILL.md 正文契约：7 个工具名、wake 至 awake、收到 nap 立刻压缩、出处写法', () => {
   const text = readFileSync(join(PLUGIN, 'skills/research-memory/SKILL.md'), 'utf8');
-  assert.deepEqual(OPERATIONS, ['wake', 'note', 'nap', 'recall', 'zoom', 'forget']);
+  assert.deepEqual(OPERATIONS, ['wake', 'note', 'nap', 'recall', 'zoom', 'forget', 'where']);
   for (const name of OPERATIONS) assert.ok(text.includes(`memory_engine_${name}`), name);
   assert.match(text, /省略 `target`/);
   // wake：分页直到 awake，阻塞时先 nap。

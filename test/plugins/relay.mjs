@@ -1,6 +1,7 @@
 // An agent entry that relays a CLI's ACP (grok, opencode, cursor), run as Coda runs it from its manifest, with the CLI stood in
 // for by relay-fixture.mjs at the path the entry looks first (`binary`, under a temporary HOME). What Coda's session
-// instructions become on the way (docs/agent-protocol.md「会话指令」) is checked by `relaysInstructions`.
+// instructions become on the way (docs/agent-protocol.md「会话指令」) is checked by `relaysInstructions`. An entry that takes
+// its CLI from Coda (`tool`, the name in CODA_TOOLS) is handed the stand-in's path there instead.
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,14 +12,14 @@ import { pluginDir } from './plugin.mjs';
 
 const quote = s => `'${s.replaceAll("'", "'\\''")}'`;
 
-export async function relaysInstructions(t, id, binary, argv, sessionCapabilities = { list: {} }) {
+export async function relaysInstructions(t, id, binary, argv, sessionCapabilities = { list: {} }, { tool } = {}) {
   const manifest = JSON.parse(readFileSync(join(pluginDir(id), 'package.json'), 'utf8'));
   const home = mkdtempSync(join(tmpdir(), `coda-${id}-relay-`)), cli = join(home, binary);
   mkdirSync(dirname(cli), { recursive: true });
   writeFileSync(cli, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./relay-fixture.mjs', import.meta.url)))} "$@"\n`, { mode: 0o755 });
   const messages = [];
   const start = () => new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: home,
-    env: { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir(id) }, onMessage: m => messages.push(m) });
+    env: { ...process.env, HOME: home, ...(tool ? { CODA_TOOLS: JSON.stringify({ [tool]: cli }) } : {}), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir(id) }, onMessage: m => messages.push(m) });
   const agents = [];
   t.after(async () => { for (const p of agents) { await p.terminate(1500); p.kill(); } rmSync(home, { recursive: true, force: true }); });
   const open = async () => { const p = start(); agents.push(p); return p; };

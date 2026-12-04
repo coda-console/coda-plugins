@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentProcess } from '../../helpers/agent.mjs';
@@ -46,7 +46,6 @@ test(`real OpenCode: background shell ${scenario}, including native notification
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const url = `http://127.0.0.1:${server.address().port}/v1`;
-    mkdirSync(join(root, '.opencode/bin'), { recursive: true }); symlinkSync(binary, join(root, '.opencode/bin/opencode'));
     const pluginsFile = join(root, 'plugins.json');
     if (scenario.startsWith('plugins-file')) writeFileSync(pluginsFile, '[]\n');
     writeFileSync(join(root, 'opencode.json'), JSON.stringify({ model: 'fixture/native', small_model: 'fixture/native',
@@ -60,7 +59,7 @@ test(`real OpenCode: background shell ${scenario}, including native notification
         ...(scenario === 'plugins-file-env' ? { PLUGINS_FILE: pluginsFile,
           OPENCODE_CONFIG_CONTENT: '{"plugins":{file:{env:PLUGINS_FILE}}}' } : {}),
         ...(scenario === 'config-env' ? { ALL_CONFIG: '{"autoupdate":false}', OPENCODE_CONFIG_CONTENT: '{env:ALL_CONFIG}' } : {}),
-        CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'), OPENCODE_PRINT_LOGS: '1' },
+        CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'), CODA_TOOLS: JSON.stringify({ opencode: binary }), OPENCODE_PRINT_LOGS: '1' },
       onMessage(m) {
         messages.push(m);
         if (m.method === 'session/request_permission') agent.respond(m.id, { outcome: { outcome: 'selected', optionId: 'once' } });

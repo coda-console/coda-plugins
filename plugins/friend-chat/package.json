@@ -4,14 +4,14 @@
   "displayName": "好友对话",
   "description": "与已绑定个人身份的好友收发签名对话消息",
   "icon": { "symbol": "bubble.left.and.bubble.right.fill", "color": "blue" },
-  "version": "0.3.0",
+  "version": "0.6.0",
   "categories": [
     "Skills 与工具"
   ],
   "type": "module",
   "engines": {
     "node": ">=24",
-    "coda": 17
+    "coda": 43
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -20,7 +20,10 @@
   "uses": {
     "coda/accord@1": [
       "read",
-      "publish"
+      "publish",
+      "manage",
+      "friend-streams",
+      "friend-tunnels"
     ],
     "coda/session@1": [
       "read",
@@ -35,6 +38,21 @@
       "friend-chat-list",
       "friend-chat-send"
     ],
+    "directoryViews": [
+      "groups"
+    ],
+    "views": [
+      {
+        "id": "groups",
+        "title": "群聊",
+        "entry": "view/index.html",
+        "in": [
+          "page"
+        ],
+        "icon": "person.3.fill",
+        "frame": "document"
+      }
+    ],
     "instructions": "代发好友纯文本私信：先 workflow_run friend-chat-list（query 可选）找目标，同名、多条或无匹配先问用户；再 friend-chat-send，给 record 与 text，默认弹确认卡。result 为 unknown 时先请用户核对对话，勿盲目重发。",
     "configuration": {
       "title": "好友对话",
@@ -48,11 +66,89 @@
         }
       }
     },
-    "protocolImplementations": [
-      "coda/session@1"
+    "protocols": [
+      {
+        "name": "friend-chat/group-sync@1",
+        "title": "好友群同步",
+        "description": "本机的无群主群组同步端点，每台一条（key 为 local，记录 ID 由宿主派生，经机器钥匙签的公开名片 friend-chat/group-endpoint 告诉好友）：相邻的直连好友经它投递首跳邀请、按游标补齐与推送群事件、长读新事件。只对好友开放，不对别的插件开放。",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {},
+        "streams": {
+          "invite": {
+            "description": "POST 完整的 JSON 请求体 { group, events, admitHash }：直连好友投递给本机的首跳邀请与最小资格链；验收后只记为待处理邀请。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          "sync": {
+            "description": "POST 完整的 JSON 请求体：{ op: 'pull', group, after?, limit? } 按游标分页补齐，{ op: 'push', group, events, neighbors? } 推送事件；回答 JSON。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          "events": {
+            "description": "长读群里 after 之后新入账的事件与最新邻居快照，ndjson 一行一帧，空行是心跳。",
+            "frames": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "group": {
+                  "type": "string",
+                  "pattern": "^grp:[0-9a-f]{32}$"
+                },
+                "after": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,15}$"
+                }
+              },
+              "required": [
+                "group"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      }
     ],
+    "protocolImplementations": [
+      "coda/session@1",
+      "friend-chat/group-sync@1"
+    ],
+    "friendStreams": [
+      {
+        "kind": "friend-chat/group-sync@1",
+        "streams": [
+          "invite",
+          "events",
+          "sync"
+        ]
+      }
+    ],
+    "friendTunnels": {
+      "relay": true,
+      "endpoints": [
+        "attachment"
+      ]
+    },
     "reservedAccordKinds": [
-      "friend-chat/event"
+      "friend-chat/event",
+      "friend-chat/group-event",
+      "friend-chat/group-neighbors",
+      "friend-chat/group-endpoint",
+      "friend-chat/friend-invite-request"
     ]
   },
   "license": "MIT",
@@ -67,6 +163,7 @@
   "files": [
     "main.mjs",
     "lib",
+    "view",
     ".coda",
     "scripts"
   ],

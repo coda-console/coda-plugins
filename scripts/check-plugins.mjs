@@ -5,7 +5,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { manifestProblem } from '@coda-console/protocol/validate';
+import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { workflowProblem } from '@coda-console/protocol/workflow';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
@@ -18,6 +18,11 @@ export async function pluginProblems(dir, id) {
   const problem = manifest?.contributes && typeof manifest.contributes === 'object' && !Array.isArray(manifest.contributes) && Object.keys(manifest.contributes).length
     ? manifestProblem(manifest, dir) : '缺少 contributes（须为非空对象）';
   if (problem) problems.push(`plugins/${id}/package.json：${problem}`);
+  // The protocol's instructions schema covers static text; command contributions are validated by the host.
+  if (!problem && typeof manifest.contributes.instructions === 'string') {
+    const instructionProblem = contributionProblem(SCHEMAS['instructions.json'], manifest, 'instructions', dir);
+    if (instructionProblem) problems.push(`plugins/${id}/package.json：${instructionProblem}`);
+  }
   for (const kind of ['workflows', 'capabilities']) {
     const folder = join(dir, '.coda', kind);
     let files;

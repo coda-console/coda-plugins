@@ -233,6 +233,18 @@ test('a reviewer whose row names a mode and options is still started without the
   assert.ok(!agent(foreign).includes('--mode') && !agent(foreign).includes('--option'));
 });
 
+test('a reviewer on another machine\'s agent is started with --agent-target, and a review of someone else\'s pull request is not', t => {
+  const f = fixture(t);
+  const target = 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a';
+  const reviewers = JSON.stringify({ '*': { ...f.row, agentTarget: target } });
+  const agent = run => run.calls.find(c => c.name === 'coda-agent').args;
+  const own = f.run([scripts('review')], { REVIEWERS: reviewers, SESSION: 'null', PULL_REQUEST: JSON.stringify(f.event) });
+  assert.deepEqual(agent(own).slice(0, 4), ['--agent', 'codex', '--agent-target', target]);
+  assert.ok(!agent(f.run([scripts('review')], { REVIEWERS: JSON.stringify({ '*': f.row }), SESSION: 'null', PULL_REQUEST: JSON.stringify(f.event) })).includes('--agent-target'));
+  const foreign = f.review({ REVIEWERS: reviewers, PULL_REQUEST: JSON.stringify(f.event) });
+  assert.ok(!agent(foreign).includes('--agent-target'), agent(foreign).join(' '));
+});
+
 // ---- the flows -------------------------------------------------------------------------------------------------------
 
 async function graph(name) {

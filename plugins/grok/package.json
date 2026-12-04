@@ -3,9 +3,9 @@
   "id": "grok",
   "displayName": "Grok",
   "description": "用 Grok CLI 跑会话",
-  "version": "1.10.1",
+  "version": "1.11.1",
   "engines": {
-    "coda": 21
+    "coda": 38
   },
   "categories": [
     "Agent"
@@ -52,9 +52,15 @@
         "command": "scripts/resource.mjs"
       }
     ],
-    "setup": {
-      "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/setup.mjs\""
-    }
+    "tools": {
+      "grok": {
+        "find": ["~/.grok/bin/grok", "grok"],
+        "minimum": "1.0.52",
+        "version": ["--version"],
+        "install": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/install.mjs\""
+      }
+    },
+    "agentTools": { "grok": ["grok"] }
   },
   "license": "MIT",
   "repository": {

@@ -3,15 +3,17 @@ import { open, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { KimiSubagentBridge, loopUpdate } from './subagents.mjs';
+import { wireUsage } from './usage.mjs';
 
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const identifier = value => typeof value === 'string' && /^[\w-]+$/.test(value);
 
 // What Kimi keeps of a session in its own files (KIMI_CODE_HOME): its tasks, its main agent's turns, the crons it scheduled
 // (`cron.add` / `cron.delete` / `cron.cursor` on the main wire) and its subagents' own conversations, which its ACP does
-// not tell. These files are an implementation detail, not an ACP contract. Accept only the layout inspected in 2.1.1; a
-// new version simply loses this observation, and says which way its files are not as understood (`unread`, relay.mjs).
-// The one place the version checked is written: setup installs it (scripts/setup.mjs).
+// not tell. These files are an implementation detail, not an ACP contract. Accept only the layout inspected in 2.1.1; under
+// another version the observation is not made, and both say so (`unread`, relay.mjs), the layout of 2.1.1 that is not as
+// understood by which way it is not. SUPPORTED is also the version the install pins (scripts/install.mjs), and the manifest's
+// `minimum` for the `kimi` tool, which a test holds equal to it: Coda stops the agent under anything older.
 export const SUPPORTED = '2.1.1';
 // Bounded ordinary-file reads also prevent a broken index/FIFO from holding up
 // the entry. No paths, prompts, task output or credentials leave this module.
@@ -75,7 +77,8 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
   // `waiting`, `handling`, `done` or `cancelled`, with the created time and fire cursor its next fire is counted from) and
   // the schedule config that count uses (`schedule`), and what its subagents said since the last look, to `emit` as their
   // own sessions' updates. `main` is what the main wire added since the last look, in its order, for turns.mjs: the goal
-  // as it changes, each main turn as it begins and ends (with the error a failed one ended with), and what is said in a
+  // as it changes, each main turn as it begins and ends (with the error a failed one ended with), each step's usage of a
+  // Coda prompt's turn (`usage`, summed by the turn), and what is said in a
   // goal's or Coda's prompt's turn (as ACP updates), and each compaction of its context as it begins and ends; it opens with the goal and the turns still going as of the last look. A cron's prompt and a goal's objective
   // do not leave here, only a short title cut from the first line. Null when the files are not this session's, or not laid
   // out as understood; a read that fails (a file being written) throws. A cron or goal event that is not the shape
@@ -175,6 +178,15 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
         for (const cron of crons.values()) if (cron.fireTurn === event.turnId) cron.fireEnded = true;
         if (span.turn?.turnId === event.turnId) span.turn = null;
         if (fresh) main.push({ type: 'ended', turnId: event.turnId, reason: event.reason, ...(object(event.error) ? { error: event.error } : {}) });
+      } else if (event.type === 'usage.record') {
+        // A step's usage as the wire records it, written in the turn it is used in (it names no turn; `usageScope` 'turn'),
+        // and counted only as a look reads it happening: what the first look replays of what already ran belongs to no
+        // answer. The `step.end` beside it says the same and is not read (subagents.mjs), so nothing is counted twice. A
+        // goal's or cron's turn belongs to no prompt of Coda's, a subagent's usage is in its own wire, and a record that
+        // says no readable count is no record.
+        const turn = fresh && event.agentId === 'main' && event.usageScope === 'turn' ? going.get(span.turn?.turnId) : undefined;
+        const usage = turn?.kind === 'user' ? wireUsage(event.usage) : null;
+        if (usage) main.push({ type: 'usage', turnId: span.turn.turnId, usage });
       } else if (COMPACTION[event.type]) {
         if (fresh && event.agentId === 'main') main.push({ type: 'compaction', phase: COMPACTION[event.type], time: event.time });
       } else if (event.type === 'goal.create' || event.type === 'goal.update' || event.type === 'goal.clear') {

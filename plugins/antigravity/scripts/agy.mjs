@@ -1,17 +1,16 @@
-// The Antigravity CLI the plugin's scripts use, found as the agent's command does: ~/.local/bin/agy first (where Google's
-// installer puts it; Coda's back end does not always have that directory on its PATH), then the PATH.
+// The Antigravity CLI Coda found on this machine (the `agy` tool of `contributes.tools`) and hands over as CODA_TOOLS: what the entry
+// and the plugin's scripts run. Null when it did not (no variable, not JSON, no such entry), which a record says as "not
+// installed". Nothing here looks for one.
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
-export function agyBinary(env = process.env) {
-  const installed = join(homedir(), '.local/bin/agy');
-  if (existsSync(installed)) return installed;
-  return (env.PATH ?? '').split(':').filter(Boolean).map(dir => join(dir, 'agy')).find(path => existsSync(path)) ?? null;
+export function agyTool(env = process.env) {
+  let path;
+  try { path = JSON.parse(env.CODA_TOOLS).agy; } catch {}
+  return typeof path === 'string' && path ? path : null;
 }
 // `agy --version` run once, and the first x.y.z it printed on either output (null for none): the one reading of the version,
-// which the setup and the resources share (the resources give it what is left of their time).
+// which the resources show (they give it what is left of their time).
 export const asked = (binary, timeout = 30_000) => spawnSync(binary, ['--version'], { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
 export const versionOf = ran => /(\d+)\.(\d+)\.(\d+)/.exec(`${ran.stdout ?? ''}\n${ran.stderr ?? ''}`)?.slice(1).join('.') ?? null;
 // The CLI's usage report, parsed: `agy -p /usage --output-format json`, which the CLI answers itself, without a turn, the
@@ -33,22 +32,16 @@ export function usageReport(binary, run = spawnSync, timeout = 20_000) {
   return report;
 }
 // What a reading learns of the CLI before `deadline` (ms, the clock's): its version, asked what is left of the time less a second
-// to print, and, for a CLI not older than `minimum`, its usage report, asked what is left then, or none, with the reason, for
-// too little left to ask (3 seconds) or a report that fails. `ask`, `report` and `now` are the CLI's, as above, and the clock.
-// { version: null } for a CLI that cannot say its version.
-export function reading(binary, deadline, minimum, { ask = asked, report = usageReport, now = Date.now } = {}) {
+// to print, and its usage report, asked what is left then, or none, with the reason, for too little left to ask (3 seconds) or a
+// report that fails. `ask`, `report` and `now` are the CLI's, as above, and the clock. { version: null } for a CLI that cannot say
+// its version.
+export function reading(binary, deadline, { ask = asked, report = usageReport, now = Date.now } = {}) {
   const left = () => deadline - now() - 1_000;
   const ran = ask(binary, Math.max(left(), 1));
   const version = ran.status === 0 ? versionOf(ran) : null;
   if (!version) return { version: null };
-  if (older(version, minimum)) return { version, tooOld: true };
   if (left() < 3_000) return { version, failure: '读取超时' };
   try { return { version, report: report(binary, undefined, Math.min(left(), 20_000)) }; } catch (error) { return { version, failure: error.message }; }
-}
-// Whether one version is older than another.
-export function older(version, than) {
-  const a = version.split('.').map(Number), b = than.split('.').map(Number), i = a.findIndex((n, k) => n !== b[k]);
-  return i >= 0 && a[i] < b[i];
 }
 
 // Whether the Antigravity CLI has a login on this machine: its credentials entry (service `gemini`, account `antigravity`)

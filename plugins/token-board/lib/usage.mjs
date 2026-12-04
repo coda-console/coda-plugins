@@ -52,12 +52,20 @@ export async function fetchUsageBuckets(queryBuckets, { from, to }) {
 
 /** 接口种类：模型服务引用 `coda://<接口种类>/<UUID>` 里的种类名；没有服务返回 null。服务的 UUID 不出这台机器。 */
 export const serviceKind = ref => (typeof ref === 'string' ? /^coda:\/\/([a-z][a-z0-9-]*)\//.exec(ref)?.[1] ?? null : null);
+
+export const KIMI_K31_PRO = 'moonshot/kimi-k3.1-pro';
+const MODEL_NAME_ALIASES = new Map([
+  ['kimi-code/k3.1-pro', KIMI_K31_PRO],
+  ['opencode-go/kimi-k3.1-pro', KIMI_K31_PRO],
+]);
+export const canonicalModelName = name => MODEL_NAME_ALIASES.get(name) ?? name;
+
 /**
- * 一行显示用的型号名：实际型号 `served`，没有取同型号映射归并后的名字 `same`，再没有取请求的 `asked`，再没有取未分层的旧标签 `model`；
- * 后端允许只带 `service` 的行，这时取服务的接口种类名。全插件只在这里算。`same` 只在本机行取数时（markSame）或读到别人记录里的 `u` 时才有，
+ * 一行归并用的型号名：依次取 `served`、`same`、`asked`、旧标签 `model` 或服务接口种类，再套精确型号别名。
+ * `same` 只在本机行取数时（markSame）或读到别人记录里的 `u` 时才有，
  * 展开的请求项仍是 `asked` 与接口种类。
  */
-export const modelName = row => row.served ?? row.same ?? row.asked ?? row.model ?? row.api;
+export const modelName = row => canonicalModelName(row.served ?? row.same ?? row.asked ?? row.model ?? row.api);
 /**
  * 同型号映射（Magpie 插件的 `magpie/models@1` 或模型路由插件的 `model-router/models@1`，一路一次：`names` 是 `{ [asked]: 名字 }`，`services` 是本机这个插件提供的模型服务的资源引用）套到本机桶上：
  * 只套 `service` 在 `services` 里、没有实际型号（`served` 为空）、`asked` 在 `names` 里、还没有被别的映射套过（`same` 为空，两路的服务本不相交，真重叠时先套的生效）的行，名字记在桶的 `same` 上；
@@ -432,8 +440,9 @@ export class Tally {
     const cells = new Map([...this.cells].map(([key, cell]) => [key, { ...cell }]));
     const agents = new Map([...this.agents].map(([key, cell]) => [key, { ...cell }]));
     for (const row of settleTurns([...this.rows.values()])) {
-      this.put(cells, modelName(row), row.api, row.asked ?? row.model ?? row.served ?? null, row);
-      this.putAgent(agents, modelName(row), row.agent ?? null, row);
+      const name = modelName(row);
+      this.put(cells, name, row.api, row.asked ?? row.model ?? row.served ?? null, row);
+      this.putAgent(agents, name, row.agent ?? null, row);
     }
     const models = new Map();
     const modelOf = name => { if (!models.has(name)) models.set(name, { model: name, ...zero(), items: [], agents: [] }); return models.get(name); };

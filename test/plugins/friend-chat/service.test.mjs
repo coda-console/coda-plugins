@@ -373,7 +373,7 @@ test('main：activate 登记处理函数、服务与 watch，deactivate 全部�
   const alice = await side(t, net, { root: A, friends: [friend(B)], start: false });
   await activate(alice.coda);
   assert.ok((await alice.session(B)), '建了会话');
-  assert.equal(alice.accord.listeners.size, 1);
+  assert.equal(alice.accord.listeners.size, 2, '私聊服务与群引擎各监听一个');
   await deactivate();
   assert.equal(alice.accord.listeners.size, 0);
   await assert.rejects(alice.host.serve('avatar', new Request(`http://service/ed25519/${B.slice(8)}.png`)), error => error.code === 'not_found');

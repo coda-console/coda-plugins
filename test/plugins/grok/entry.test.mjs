@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { agentValueProblem } from '@coda-console/protocol/agent';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { pluginDir } from '../plugin.mjs';
-import { MINIMUM, needed, older } from '../../../plugins/grok/scripts/install.mjs';
 import { deleteSession } from '../../../plugins/grok/agent/delete.mjs';
 import { OTHER } from '../../../plugins/grok/agent/questions.mjs';
 import { promptUsage } from '../../../plugins/grok/agent/usage.mjs';
@@ -16,13 +15,13 @@ import { relaysInstructions } from '../relay.mjs';
 const manifest = JSON.parse(readFileSync(join(pluginDir('grok'), 'package.json')));
 const quote = s => `'${s.replaceAll("'", "'\\''")}'`;
 
-// The entry on the fixture Grok, as Coda starts it.
+// The entry on the fixture Grok, which Coda hands over in CODA_TOOLS, as Coda starts it.
 function start(t) {
   const dir = mkdtempSync(join(tmpdir(), 'grok-entry-')), messages = [], waiting = [];
-  mkdirSync(join(dir, '.grok/bin'), { recursive: true });
-  writeFileSync(join(dir, '.grok/bin/grok'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))} "$@"\n`, { mode: 0o755 });
+  mkdirSync(join(dir, 'bin'), { recursive: true });
+  writeFileSync(join(dir, 'bin/grok'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))} "$@"\n`, { mode: 0o755 });
   const p = new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: dir, env: { ...process.env, HOME: dir,
-    CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('grok') }, onMessage: m => {
+    CODA_TOOLS: JSON.stringify({ grok: join(dir, 'bin/grok') }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('grok') }, onMessage: m => {
     messages.push(m);
     const i = waiting.findIndex(w => w.method === m.method); if (i >= 0) waiting.splice(i, 1)[0].resolve(m);
   } });
@@ -153,19 +152,50 @@ test('Grok\'s questions are a plain form, answered as Grok takes them, and withd
   assert.deepEqual((await withdrawn).params, { requestId: (await asked).id });
 });
 
-test('the entry forwards Coda instructions to Grok unchanged', t =>
-  relaysInstructions(t, 'grok', '.grok/bin/grok', ['agent', '--no-leader', 'stdio'], { list: {}, delete: {} }));
+test('the entry forwards Coda instructions to the Grok CLI in CODA_TOOLS unchanged', t =>
+  relaysInstructions(t, 'grok', 'bin/grok', ['agent', '--no-leader', 'stdio'], { list: {}, delete: {} }, { tool: 'grok' }));
 
-test('setup installs a missing or broken Grok CLI, upgrades one older than the entry was checked against, and keeps a newer one', () => {
-  const run = (status, stdout = '') => () => ({ status, stdout, stderr: '' });
-  assert.equal(MINIMUM, '1.0.52');
-  assert.equal(needed(null).action, 'install');
-  assert.equal(needed('/bin/grok', run(1)).action, 'install');
-  assert.deepEqual(needed('/bin/grok', run(0, 'grok 1.0.51\n')), { action: 'upgrade', reason: 'Grok CLI 1.0.51 低于所需的 1.0.52' });
-  assert.deepEqual(needed('/bin/grok', run(0, 'grok 1.0.52\n')), { action: 'none', version: '1.0.52' });
-  assert.deepEqual(needed('/bin/grok', run(0, 'grok 1.1.0 (abc)\n')), { action: 'none', version: '1.1.0' });
-  assert.ok(older('1.0.9', '1.0.52') && !older('1.0.52', '1.0.52') && !older('2.0.0', '1.9.99'));
+test('the entry starts the CLI in CODA_TOOLS, not the one in ~/.grok/bin', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'grok-entry-tools-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const cliAt = (path, marker) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('../relay-fixture.mjs', import.meta.url)))} ${marker} "$@"\n`, { mode: 0o755 });
+  };
+  const chosen = join(home, 'chosen/grok');
+  cliAt(join(home, '.grok/bin/grok'), 'home'); cliAt(chosen, 'chosen');
+  const messages = [], p = new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: home, onMessage: m => messages.push(m),
+    env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ grok: chosen }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('grok') } });
+  t.after(async () => { await p.terminate(1500); p.kill(); });
+  await p.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeout: 5000 });
+  await p.request('session/new', { cwd: home, mcpServers: [] }, { timeout: 5000 });
+  await p.request('session/prompt', { sessionId: 'native', prompt: [{ type: 'text', text: 'hi' }] }, { timeout: 5000 });
+  assert.deepEqual(JSON.parse(messages.find(m => m.params?.update?.content).params.update.content.text).argv, ['chosen', 'agent', '--no-leader', 'stdio']);
 });
+
+test('the manifest declares the grok tool, found where the installer puts it and then on the PATH, and the Grok agent needs it', () => {
+  assert.equal(manifest.engines.coda, 38);
+  assert.equal(manifest.contributes.setup, undefined);
+  assert.deepEqual(manifest.contributes.tools, { grok: { find: ['~/.grok/bin/grok', 'grok'], minimum: '1.0.52', version: ['--version'],
+    install: 'exec "$CODA_NODE" "$CODA_PLUGIN_PATH/scripts/install.mjs"' } });
+  assert.deepEqual(manifest.contributes.agentTools, { [manifest.contributes.agents[0].id]: ['grok'] });
+});
+
+for (const [why, tools] of [['not set', undefined], ['not JSON', 'not json'], ['without grok', '{"git":"/usr/bin/git"}'], ['an empty path', '{"grok":""}']])
+  test(`the entry says Coda did not hand over the CLI and starts none when CODA_TOOLS is ${why}`, async t => {
+    const home = mkdtempSync(join(tmpdir(), 'grok-entry-none-')), ran = join(home, 'ran');
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    mkdirSync(join(home, '.grok/bin'), { recursive: true });
+    writeFileSync(join(home, '.grok/bin/grok'), `#!/bin/sh\ntouch ${quote(ran)}\n`, { mode: 0o755 });
+    const env = { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('grok') };
+    delete env.CODA_TOOLS;
+    if (tools !== undefined) env.CODA_TOOLS = tools;
+    const p = new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: home, env });
+    t.after(async () => { await p.terminate(1500); p.kill(); });
+    assert.equal((await p.exited).code, 1);
+    assert.match(p.stderr, /Coda 没有交来 Grok CLI 的路径.*CODA_TOOLS/);
+    assert.equal(existsSync(ran), false);
+  });
 
 test('Grok\'s compactions of the main session are told as compaction updates, one id from start to end, a user\'s /compact by its end alone', async t => {
   const { dir, messages, request, prompt } = start(t);

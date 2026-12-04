@@ -25,7 +25,8 @@
 //    error is told unless the turn already said something on ACP (a reply text, a tool that succeeded) or the transcript could not be
 //    read. Nothing else of the relay changes.
 import { spawn } from 'node:child_process';
-import { agyBinary } from '../scripts/agy.mjs';
+import { writeSync } from 'node:fs';
+import { agyTool } from '../scripts/agy.mjs';
 import { createCatalog } from './catalog.mjs';
 import { PREFIX, Probes, probeMark } from './probe.mjs';
 import { describeExit, endedError } from './exit.mjs';
@@ -35,7 +36,13 @@ import { failedError, serverNotice, terminalErrorNotice } from './failure.mjs';
 import { deleteSession } from './delete.mjs';
 import { sessionInstructions, translateInstructions } from './instructions.mjs';
 
-const binary = agyBinary() ?? 'agy';
+// The agy CLI is the one Coda found on this machine (the `agy` tool of `contributes.tools`) and passes as CODA_TOOLS; without it the
+// entry does not look for one of its own.
+const binary = agyTool();
+if (!binary) {
+  writeSync(2, 'Coda 没有交来 Antigravity CLI 的路径：环境变量 CODA_TOOLS 缺失、不是 JSON，或没有 agy 这一项\n');
+  process.exit(1);
+}
 const agy = spawn(binary, ['acp'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let stderr = '';
 agy.stderr.on('data', chunk => { process.stderr.write(chunk); stderr = (stderr + chunk).slice(-2048); });

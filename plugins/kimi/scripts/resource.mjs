@@ -9,12 +9,12 @@
 import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { kimiBinary } from '../agent/binary.mjs';
+import { kimiTool } from '../agent/binary.mjs';
 import { account, line, refused, resource } from './quota.mjs';
 import { kimiWeb } from './web.mjs';
 
 const home = process.env.KIMI_CODE_HOME || join(homedir(), '.kimi-code');
-const binary = kimiBinary();
+const binary = kimiTool();
 const signedOut = '登录已失效，请重新登录';
 const problem = reason => ({ resources: [{ name: 'Kimi', values: [], buttons: [], error: line(reason) }] });
 

@@ -5,10 +5,10 @@
 import { spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { kimiBinary } from '../agent/binary.mjs';
+import { kimiTool } from '../agent/binary.mjs';
 import { deviceLogin } from './device-login.mjs';
 
-const binary = kimiBinary();
+const binary = kimiTool();
 if (!binary) { console.error('这台机器上找不到 Kimi CLI'); process.exit(1); }
 const stubs = join(process.env.CODA_PLUGIN_STATE, 'no-browser');
 mkdirSync(stubs, { recursive: true });

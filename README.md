@@ -16,6 +16,7 @@ plugins/grok-bot/        Grok Bot：每个云端 Bot 的原生主会话是一条
 plugins/opencode/        OpenCode：在运行机的 opencode acp 与 Coda 之间转发，送入所选模型服务，模型按来源分组
 plugins/cursor/          Cursor：直接启动运行机的 cursor-agent acp
 plugins/antigravity/     Antigravity：转发运行机的 agy acp，不把附加目录交给它，加「全部放行」模式，资源页登录
+plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按 Tag 路由账号），资源页登录
 plugins/git/             Git 源与快照：本机仓库 provider、运行关联的工作树／提交快照、临时 ref 回收与只读 smart HTTP v2
 plugins/host/            宿主资源：Xcode 构建、Apple 模拟器与项目要求排队的命令共用这台机器的一组名额（组 host、持锁执行 run-held、host-sim），资源「构建名额」
 plugins/magpie/          Magpie：把本机的 Magpie 网关作为模型服务提供给 Pi 等插件，安装时装好 Magpie 并让网关常驻
@@ -26,10 +27,10 @@ plugins/friend-chat/      好友对话（原型）：与已绑定个人身份的
 plugins/review/          PR 生命流程：会话开的 PR 先跑项目的检查、再交叉评审，你批准后合并、部署与发布，别人的 PR 只评审；也是写 PR 流程的样例
 plugins/desktop-pet/     桌面宠物：Coda 娘待在 Mac 桌面上，Agent 在跑时打字，有事等你时举卡片叫你（Coda 的浮窗）
 plugins/token-board/     Token 消耗榜：看本机的 Token 用量，默认向好友分享用量，可关闭；熟人消耗榜按 Accord 身份合并多台机器的用量（coda/usage@1 与 coda/machine@1 只读，friends/social@1 可选读与发布）
+plugins/space-butler/    空间管家：悬浮在屏幕上的 Q 版管家，在本机带 `space-butler` 与 `coda-admin` 标签的空目录里发起管家会话，显示本机控制面待签数与近期管家会话（Coda 的浮窗）
 plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 use-testbed 使用，排到后装 App、交给会话操作、用完切黑屏；依赖宿主资源
 plugins/remote-exec/     远程执行：默认关闭，打开后空间里别的机器上的 Agent 能以这台后端所在用户的身份在这台上执行命令、拉取和推送文件，每次操作记在状态目录里；两侧都要装
-plugins/relay/           跨机器 Agent（建设中）：接线入口，空间里一台机器的会话用另一台上已装的 Agent，两台之间经记录的流原样接 ACP；两侧都要装
-plugins/memory/          研究记忆：零依赖 OptMem 引擎，记忆是随研究仓版本管理的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）
+plugins/memory/          研究记忆：零依赖 OptMem 引擎，记忆是存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；同一 Git 仓库在空间里各机器、各检出的会话默认自动共用同一份，另可按项目 ID 把具体的研究仓显式对空间开放
 plugins/composer/        输入框模式与开发流程：监督开发（一个需求一条需求分支，主 Agent 把一块块改动合进需求分支，用户批准一次）与需求交付；Ultra 名单引用 composer.templates
 test/                    测试；test/plugins/ 是各插件的测试（插件目录里只放运行要用的文件）
 ```
@@ -63,7 +64,7 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 | `kimi` | 无 | Kimi CLI 2.1.1 及以上（缺失或更旧时设置动作装入口核对过的 2.1.1，更新的不动；资源页上可从 Coda 安装、登录） |
 | `grok` | 无 | Grok CLI 1.0.52 及以上（`sessions delete` 核对于 1.0.77，更旧的 CLI 没有它时删除会话回错误；设置动作安装或升级；资源页上可从 Coda 安装、登录） |
 | `opencode` | `jsonc-parser` 3.3.1 | 已登录的 OpenCode CLI 2.1.4 及以上（设置动作安装或升级，OpenCode 1 升到 2） |
-| `friends` | `@coda-console/protocol` 6.29.0（Node 侧只用它的零依赖 `accord` 子路径：展示名、尾号撞号加位、代理记录名；页面用 Coda 客户端提供的 `coda-view://lib/v1/accord.js`） | — |
+| `friends` | `@coda-console/protocol` 6.42.0（npm；Node 侧用 `accord` 子路径：展示名、尾号撞号加位、代理记录名，与 `protocol`、`validate`：借用端按 `catalog` 结果的 schema 逐项校验目标；页面用 Coda 客户端提供的 `coda-view://lib/v1/accord.js`） | — |
 | `friend-chat` | `@coda-console/protocol` 6.29.0（`blob` 路径校验，入站附件指针须合乎 `coda/session@1`；`accord` 子路径的展示名、撞号加位与几何纹格子） | — |
 
 带依赖的插件各有自己的 `package-lock.json`（`node_modules` 不提交）；Coda 在插件的版本目录里 `npm ci` 装它们，
@@ -73,7 +74,7 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 
 模型与模式的 `_meta.coda.shortName` 供 Coda 的工具栏使用，完整名称仍供选择面板与辅助功能读取，执行始终使用原 ID。
 Claude 的短名取 SDK 的显示名（不再附上完整 ID），保留模型版本与上下文变体；Codex 的模型短名去掉重复的 GPT 前缀，审批模式提供中文短名（含新增的 `manual`「人工审批」，`read-only` 改称「按需审批」以免与它混淆）。
-Kimi 的模式提供中文短名（`yolo`「自动审批」、`auto`「全部放行」，与清单的 `auto: "yolo"`、`full: "auto"` 一致），高速模型缩短 Highspeed 文案但保留 2×用量；Grok 声明自己的审批模式名称。
+Kimi 的模式提供中文短名（`auto`「自动审批」、`yolo`「全部放行」，与 ACP 描述和清单的 `auto: "auto"`、`full: "yolo"` 一致），高速模型缩短 Highspeed 文案但保留 2×用量；Grok 声明自己的审批模式名称。
 OpenCode 的四档权限模式 `coda-safe`、`coda-manual`、`coda-auto`、`coda-full` 提供中文短名（只读、人工审批、自动、完全放开），原生 `build`、`plan` 与用户自己的 Agent 不改。
 OpenCode 已按来源分组去掉模型的 provider 前缀，沿用现有名称；build／plan 是它的 Agent 模式，不改称审批。
 

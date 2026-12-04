@@ -3,15 +3,16 @@
 // 校验的结果一律是 `{ ok: true, ... }` 或 `{ ok: false, code }`：码是稳定的，持有方与调用方会把它记进操作记录。
 // 授权的范围（整台机器，或仅限目录的 `restrict`）：整台机器的授权正文是 v1，与加范围之前逐字节一样；仅限目录的授权正文是 v2，多一项 `restrict`。
 // v1 校验严格拒绝未知字段与 v2，所以旧版好友看不到仅限目录的授权（见 README「新旧版本互通」）；范围只在网关与目标机强制，好友一侧的只用来展示。
+// 第四种 friends/rpc-agents 是借给好友的 Agent 的定向目录：持有机给每台受授好友机器一条，受众恰是那台的机器钥匙，列出授给它的 Agent。
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
 
-export const KIND_GRANT = 'friends/rpc-grant', KIND_CALL = 'friends/rpc-call', KIND_ANSWER = 'friends/rpc-answer';
+export const KIND_GRANT = 'friends/rpc-grant', KIND_CALL = 'friends/rpc-call', KIND_ANSWER = 'friends/rpc-answer', KIND_AGENTS = 'friends/rpc-agents';
 export const RPC_PREFIX = 'friends/rpc-';
-export const RPC_KINDS = Object.freeze([KIND_GRANT, KIND_CALL, KIND_ANSWER]);
+export const RPC_KINDS = Object.freeze([KIND_GRANT, KIND_CALL, KIND_ANSWER, KIND_AGENTS]);
 export const PROTOCOL = 'remote-exec/machine@1';
 
-/** kind 是否落在保留的 `friends/rpc-` 前缀下（不论是不是三种之一）。 */
+/** kind 是否落在保留的 `friends/rpc-` 前缀下（不论是不是那四种之一）。 */
 export const isRpcKind = kind => typeof kind === 'string' && kind.startsWith(RPC_PREFIX);
 
 const MINUTE = 60_000;
@@ -79,6 +80,8 @@ export function machineOf(accord) {
 export const requestId = ctxId => `c${sha256(`${KIND_CALL}\0${ctxId}`).slice(0, 32)}`;
 /** 回答 id：`a` + sha256("friends/rpc-answer\0" + 调用方作者 + "\0" + 请求号) 的前 32 位；两位好友用了同一个请求号也不会撞。 */
 export const answerId = (caller, request) => `a${sha256(`${KIND_ANSWER}\0${caller}\0${request}`).slice(0, 32)}`;
+/** 定向目录的记录 id：`g` + sha256("friends/rpc-agents\0" + 受授机器钥匙) 的前 32 位；每台受授机器一条。 */
+export const agentsId = grantee => `g${sha256(`${KIND_AGENTS}\0${grantee}`).slice(0, 32)}`;
 /** 持有方子调用的内核幂等键：`friend:` + sha256(调用方作者 + "\0" + 请求号) 的前 32 位。 */
 export const idempotencyKey = (caller, request) => `friend:${sha256(`${caller}\0${request}`).slice(0, 32)}`;
 
@@ -161,6 +164,12 @@ const SHAPES = {
       digest: v => isText(v) && DIGEST.test(v), state: v => STATES.includes(v), acceptedAt: isTime },
     optional: { finishedAt: isTime, result: isPlain, error: errorOk, cut: v => v === true },
   },
+  // 定向目录：`bridge` 是持有机上好友桥记录（friends/agent-bridge@1）的 ID；每项是授权号与那条 coda/agent@1 记录的 spec（同协议包 agent-gateway 的 Target.spec）。
+  [KIND_AGENTS]: {
+    required: { v: v => v === 1, holder: isAuthor, grantee: isAuthor, bridge: v => isText(v) && v !== '',
+      agents: v => Array.isArray(v) && v.length >= 1 && v.every(one => isPlain(one) && Object.keys(one).length === 2 && isText(one.grant) && UUID.test(one.grant) && isPlain(one.spec)) },
+    optional: {},
+  },
 };
 
 // 回答按状态核对字段组合（只在收到时核对）：running 不带 result、error；completed 带合格的 exec 结果；failed 带 error，effects 取值合法；
@@ -204,6 +213,7 @@ const VERIFY = {
   [KIND_GRANT]: { sender: 'holder', receiver: 'grantee', id: body => body.grant, size: bytesOf, limit: Infinity },
   [KIND_CALL]: { sender: 'caller', receiver: 'holder', id: body => body.request, size: callSize, limit: MAX_CALL_BYTES },
   [KIND_ANSWER]: { sender: 'holder', receiver: 'caller', id: body => answerId(body.caller, body.request), size: bytesOf, limit: MAX_ANSWER_BYTES },
+  [KIND_AGENTS]: { sender: 'holder', receiver: 'grantee', id: body => agentsId(body.grantee), size: bytesOf, limit: Infinity },
 };
 
 /** 一种记录的正文里写着「发出方」的字段名：grant、answer 是 `holder`，call 是 `caller`。 */
@@ -235,6 +245,7 @@ function verify(kind, record, { self, peer } = {}) {
 export const verifyGrant = (record, expect) => verify(KIND_GRANT, record, expect);
 export const verifyCall = (record, expect) => verify(KIND_CALL, record, expect);
 export const verifyAnswer = (record, expect) => verify(KIND_ANSWER, record, expect);
+export const verifyAgents = (record, expect) => verify(KIND_AGENTS, record, expect);
 
 // ---- 构造：给发布用，得到 `{ kind, id, body, audience }` ----
 
@@ -249,6 +260,9 @@ function build(kind, body) {
 /** 授权：id 是授权号，受众是被授权者。`spec`、`available`、`restrict` 只用于展示。给了 `restrict` 是 v2 的仅限目录授权，不给是与以前逐字节一样的 v1。 */
 export const grantRecord = ({ holder, grantee, grant, spec, available, grantedAt, restrict }) =>
   build(KIND_GRANT, { v: restrict ? 2 : 1, holder, grantee, grant, protocol: PROTOCOL, ops: ['exec'], spec, available, grantedAt, ...(restrict ? { restrict } : {}) });
+
+/** 定向目录：id 由受授机器钥匙派生，受众是那台机器的钥匙。`agents` 是 `[{ grant, spec }]`。 */
+export const agentsRecord = ({ holder, grantee, bridge, agents }) => build(KIND_AGENTS, { v: 1, holder, grantee, bridge, agents });
 
 /** 调用请求：id 是请求号（`requestId` 派生），受众是持有方。 */
 export const callRecord = ({ caller, holder, grant, request, input, createdAt, expiresAt }) =>

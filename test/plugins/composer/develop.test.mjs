@@ -696,6 +696,10 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(line(filled, '- 评审者：'), '- 评审者：kimi');
   const section = filled.slice(filled.indexOf('块的人选默认用开工时填的：'), filled.indexOf('难的或性质不同的块要换人'));
   assert.deepEqual(section.split('\n').slice(1).filter(Boolean).map(l => l.split('：')[0]), ['- 执行者', '- 备用执行者', '- 评审者'], '人选只列这三行，整体评审者不在其中');
+  const targeted = render(doc, { inputs: { ...people, executor: { ...chosen, agentTarget: 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a' }, executor2: { ...backup, agentTarget: '' }, reviewer: { agent: 'kimi', agentTarget: 'uuid-1' } }, run: { id: 'run-1' }, req: {}, resume: { reason: '' } });
+  assert.equal(line(targeted, '- 执行者：'), '- 执行者：codex，模型 gpt-6.1-sol，强度 ultra，目标 coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a');
+  assert.equal(line(targeted, '- 备用执行者：'), '- 备用执行者：claude-sdk，模式 plan');
+  assert.equal(line(targeted, '- 评审者：'), '- 评审者：kimi，目标 uuid-1');
   const empty = render(doc, { inputs: { ...people, executor: null, executor2: null, reviewer: null }, run: { id: 'run-1' }, req: {}, resume: { reason: '' } });
   assert.equal(line(empty, '- 执行者：'), '- 执行者：没填');
   assert.equal(line(empty, '- 评审者：'), '- 评审者：没填');

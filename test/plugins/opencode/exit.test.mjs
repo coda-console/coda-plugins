@@ -34,7 +34,7 @@ async function prompted(t, exit, say = false) {
   await writeFile(script, fake);
   await writeFile(cli, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(script)} "$@"\n`); await chmod(cli, 0o755);
   const peer = new AgentProcess({ command: `exec ${quote(process.execPath)} ${quote(join(pluginDir('opencode'), 'agent/entry.mjs'))}`, cwd: home,
-    env: { ...process.env, HOME: home, OPENCODE_EXIT: exit, ...(say ? { OPENCODE_SAY: '1' } : {}), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode') } });
+    env: { ...process.env, HOME: home, OPENCODE_EXIT: exit, ...(say ? { OPENCODE_SAY: '1' } : {}), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'), CODA_TOOLS: JSON.stringify({ opencode: cli }) } });
   t.after(async () => { await peer.terminate(2000); peer.kill(); await rm(home, { recursive: true, force: true }); });
   const request = (method, params) => peer.request(method, params, { timeout: 10_000 });
   await request('initialize', { protocolVersion: 1, clientCapabilities: {} });

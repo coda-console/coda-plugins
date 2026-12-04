@@ -277,3 +277,16 @@ test('含 \\u0000 等控制字符的合法正文经 PAYLOAD 的 JSON 完整透�
   assert.equal(sent.outputs.result, 'sent');
   assert.equal(JSON.parse(sent.calls[1][4]).text, text);
 });
+
+test('群会话记录（含两人群）的 UUID：resolve-session 答 not_found，预检拒绝、执行 failed 且不调 post', async t => {
+  const s = scene(t);
+  const group = '00000000-0000-4000-8000-000000000009', notFound = { 'resolve-session': { code: 1, stderr: 'not_found: 没有这个好友对话（effects: none）' } };
+  const refused = await preflight(s, { record: group, coda: notFound });
+  assert.deepEqual([refused.outputs.ok, refused.outputs.allowed], ['false', 'false']);
+  assert.match(refused.outputs.reason, /没有这个好友对话/);
+  assert.deepEqual(refused.calls, [['self', 'resolve-session', JSON.stringify({ record: group, requireActive: true })]]);
+  const failed = await execute(s, { RECORD_ID: group, coda: { ...notFound, ...POSTED } });
+  assert.equal(failed.outputs.result, 'failed');
+  assert.match(failed.outputs.reason, /没有这个好友对话/);
+  assert.deepEqual(failed.calls.map(call => call[0]), ['self'], '没有调 post');
+});

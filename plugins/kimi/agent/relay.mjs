@@ -6,14 +6,17 @@ import { kimiDisplayNames } from './display.mjs';
 // nothing is handled may begin a turn of its own: it waits for a look too, so that what Kimi handles there is told first.
 // The turns Kimi's ACP does not tell, its goal's and those of prompts it queued behind them, are told from its files too
 // (turns.mjs): an answer Kimi gave at once to a prompt in which it said nothing waits for that look, and is held if Kimi
-// has not run the prompt yet.
+// has not run the prompt yet. A prompt's answer of the ordinary path says what its turn's steps used (usage.mjs), taken
+// by that same look — best-effort: an answer that does not pair with a turn of its own, queued or resumed, says none.
 // Nothing waits on a look longer than `hold`. CODA_DISABLE_RUNTIME_PATCHES=kimi leaves a plain relay. A known quota error in
 // a prompt's answer is classified at this boundary (errors.mjs), without retrying or changing other errors; an `end_turn`
 // Kimi gave to a prompt whose turn its files say failed is passed on as that failure, and so is a -32000 to a prompt whose turn its files
-// say ended on a lost login (`auth.login_required`). A Kimi whose files are not as understood
-// (another version, another layout) is relayed as it would be anyway, but said so once a session and way, to a Coda that takes
-// it (`_coda/unrecognized`, docs/agent-protocol.md「没适配的东西」): the user is told what goes unseen.
+// say ended on a lost login (`auth.login_required`). A Kimi of the version checked whose files are not laid out as understood
+// is relayed as it would be anyway, but said so once a session and way, to a Coda that takes it (`_coda/unrecognized`,
+// docs/agent-protocol.md「没适配的东西」): the user is told what goes unseen. So is another version of Kimi, whose files are not
+// read at all: it is told what that costs, as the others are: the tasks, subagents and crons are not shown, and a turn that failed may show as one that went well.
 import { classifyKimiError, failedAnswer } from './errors.mjs';
+import { withUsage } from './usage.mjs';
 import { SUPPORTED, kimiSession } from './observe.mjs';
 import { KimiWaits } from './waits.mjs';
 import { KimiTurns } from './turns.mjs';
@@ -21,9 +24,14 @@ import { KimiTurns } from './turns.mjs';
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 // What Kimi says in a turn, as opposed to what it says of the session.
 const SAID = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
-// Each way Kimi's files are not as understood (observe.mjs), by the name it is told by.
-const UNREAD = { 'files:version': '这个版本的 Kimi 没有核对过', 'files:state.version': '会话的 state.json 版本对不上',
-  'files:wire.protocol_version': '主 Agent 的 wire 协议版本对不上', 'files:layout': '会话文件的布局对不上' };
+// Each way Kimi's files are not read as understood (observe.mjs), by the name it is told by: the sentence said of it, given Kimi's version.
+const unseen = (version, why) => `Kimi ${version ?? '（版本未知）'}：${why}（核对过的是 ${SUPPORTED}），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功`;
+const UNREAD = {
+  'files:version': version => unseen(version, '版本不是核对过的，不读它的会话文件'),
+  'files:state.version': version => unseen(version, '会话的 state.json 版本对不上'),
+  'files:wire.protocol_version': version => unseen(version, '主 Agent 的 wire 协议版本对不上'),
+  'files:layout': version => unseen(version, '会话文件的布局对不上'),
+};
 
 export class KimiRelay {
   // `say`: a message to Coda; `tell`: one to Kimi.
@@ -31,8 +39,10 @@ export class KimiRelay {
     this.say = say; this.tell = tell; this.env = env; this.startedAt = startedAt; this.every = every; this.hold = hold; this.makeSession = session;
     this.plain = (env.CODA_DISABLE_RUNTIME_PATCHES ?? '').split(',').map(s => s.trim()).includes('kimi');
     // Coda's requests whose answers are read here, by id; the prompts going, each with when it was sent and whether Kimi
-    // said nothing in it yet.
-    this.asked = new Map(); this.prompts = new Set(); this.sent = new Map();
+    // said nothing in it yet; and how many prompts Coda has sent — an answer that waited on its look says usage only
+    // where the number did not move while it waited, the wire's latest turn being the new one's as much as its own then,
+    // its answer arrived or not.
+    this.asked = new Map(); this.prompts = new Set(); this.sent = new Map(); this.prompted = 0;
     // Whether Coda takes what is not understood, and what it was told, by session and name.
     this.taken = false; this.told = new Set();
     this.version = null; this.session = null; this.waits = null; this.turns = null; this.content = [];
@@ -47,7 +57,7 @@ export class KimiRelay {
         this.taken = record(message.params?.clientCapabilities?._meta?.coda?.unrecognized);
       } else if (['session/new', 'session/load'].includes(message.method)) this.asked.set(message.id, { cwd: message.params?.cwd, sessionId: message.params?.sessionId });
       else if (message.method === 'session/prompt') {
-        this.asked.set(message.id, { prompt: true }); this.prompts.add(message.id); this.sent.set(message.id, { at: Date.now(), quiet: true });
+        this.asked.set(message.id, { prompt: true }); this.prompts.add(message.id); this.sent.set(message.id, { at: Date.now(), quiet: true }); this.prompted++;
       }
     }
     this.tell(message);
@@ -73,6 +83,12 @@ export class KimiRelay {
     const sent = asked?.prompt ? this.sent.get(message.id) : undefined;
     if (asked?.prompt) { this.prompts.delete(message.id); this.sent.delete(message.id); message = classifyKimiError(message); }
     else if (message.method === 'session/update' && SAID.has(message.params?.update?.sessionUpdate)) for (const going of this.sent.values()) going.quiet = false;
+    // Whether this answer is the only prompt the relay still owes as it arrives — said again after its look below, a
+    // prompt sent in between being as much another's turn on the wire: another one in flight — its answer not yet here,
+    // or held — and the wire's latest user turn may as well be that one's, so what it used is told to no one rather
+    // than to the wrong answer. The prompts sent as it arrived, told apart from any sent while it waited by the count
+    // — which says one whose answer has arrived too, and left the sets.
+    const sole = !sent || (!this.sent.size && !this.prompts.size), prompted = this.prompted;
     const waiting = asked?.prompt || (!answer && !this.prompts.size && this.waits && !this.waits.handling && Date.now() >= this.lookedAt + this.every);
     this.queue = this.queue.then(async () => {
       if (waiting) await this.look({ fresh: !!asked?.prompt });
@@ -82,6 +98,11 @@ export class KimiRelay {
       const failure = sent ? this.turns?.failure(sent.at) : null;
       if (failure && (message.result?.stopReason === 'end_turn' || failure.kind === 'auth_required' && message.error?.code === -32000))
         message = failedAnswer(message, failure);
+      // What the prompt's turn used, taken once (turns.mjs) and only when the answer is still the only one owed — no
+      // other prompt in the sets, and the count not moved while its look ran, which says one whose answer has arrived
+      // as well: a failed answer, one that already carries usage of its own, or one whose turn does not pair with it
+      // says none (usage.mjs) — an answer that cannot pair under-reports, never misreports.
+      if (sent) message = withUsage(message, sole && !this.sent.size && !this.prompts.size && prompted === this.prompted ? this.turns?.take(sent.at) ?? null : null);
       this.say(message);
       const sessionId = asked && !('error' in message) ? message.result?.sessionId ?? asked.sessionId : undefined;
       if (typeof sessionId === 'string') this.begin(sessionId, asked.cwd);
@@ -101,7 +122,7 @@ export class KimiRelay {
     if (!Object.hasOwn(UNREAD, name) || !this.taken || this.told.has(key)) return;
     this.told.add(key);
     this.say({ jsonrpc: '2.0', method: '_coda/unrecognized', params: { sessionId, kind: 'output', name, lost: true,
-      detail: `Kimi ${this.version ?? '（版本未知）'}：${UNREAD[name]}（核对过的是 ${SUPPORTED}），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功` } });
+      detail: UNREAD[name](this.version) } });
   }
   // Waits, at most `hold`, for a look at the files: one begun after this, when `fresh`.
   look({ fresh = false } = {}) {

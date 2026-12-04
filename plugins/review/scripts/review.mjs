@@ -167,7 +167,7 @@ const prompt = fill('review.md', {
 const promptFile = join(mkdtempSync(join(process.env.RUNNER_TEMP || '/tmp', 'review-')), 'prompt.md');
 writeFileSync(promptFile, prompt);
 const launch = foreign ? { agent: reviewer.agent, model: reviewer.model, effort: reviewer.effort } : reviewer;
-const args = ['--agent', launch.agent, ...['model', 'effort', 'mode'].flatMap(k => launch[k] ? [`--${k}`, launch[k]] : []),
+const args = ['--agent', launch.agent, ...(launch.agentTarget ? ['--agent-target', launch.agentTarget] : []), ...['model', 'effort', 'mode'].flatMap(k => launch[k] ? [`--${k}`, launch[k]] : []),
   ...Object.entries(launch.options ?? {}).flatMap(([id, value]) => ['--option', `${id}=${value}`]), '--commit', foreign ? base : head, '--title', `交叉评审 ${named}`, '--prompt-file', promptFile];
 let result;
 // Somebody else's pull request is reviewed on its base commit, which Coda finds in the project's local repository and does not

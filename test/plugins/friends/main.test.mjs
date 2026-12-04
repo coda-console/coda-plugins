@@ -1,6 +1,6 @@
 // 好友模块：策略的 `coda self` 处理函数、社交网关与签名网关调用方的登记，以及好友页「共享」一节的视图消息。activate 里 Accord 只读本机记录、监听变化，不查询、不发布。
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -28,15 +28,31 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 30));
 // 等到页面收到这条消息的回复（最多 5 秒）：有的回复要读磁盘，机器忙时比固定的几十毫秒慢，回复的先后就会乱。
 const replied = async (page, rid) => { for (const end = performance.now() + 5000; !page.got.some(m => m.rid === rid) && performance.now() < end;) await new Promise(resolve => setTimeout(resolve, 2)); };
 
-test('activate registers the policy and sharing handlers, the gateway operations, the caller\'s proxy protocol and the view, with no notes or social streams, and without querying or publishing', async t => {
+test('activate registers the policy and sharing handlers, the gateway operations, the caller\'s proxy protocol, the agent bridge, the agent gateway and the view, with no notes or social streams, and without querying or publishing', async t => {
   const h = await host(t);
   t.after(deactivate);
   await activate(h.coda);
-  assert.deepEqual([...h.self.keys()].sort(), ['grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'policy.get', 'policy.setKind', 'proxies.list']);
-  assert.deepEqual(h.operations.sort(), [...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec']);
-  // 调用方的代理记录：exec 转给好友，pull、push 报不支持。
-  assert.deepEqual(h.streams, ['remote-exec/machine@1/pull', 'remote-exec/machine@1/push']);
+  assert.deepEqual([...h.self.keys()].sort(), ['agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
+    'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets']);
+  assert.deepEqual(h.operations.sort(), ['coda/agent-gateway@1/catalog', ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec']);
+  await settled();
+  // 调用方的代理记录：exec 转给好友，pull、push 报不支持；借用端的网关与出借端的好友桥：各六条流。
+  const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
+  assert.deepEqual(h.streams.sort(), [...six('coda/agent-gateway@1'), ...six('friends/agent-bridge@1'), 'friends/agent-bridge@1/mcp', 'friends/agent-bridge@1/mcp-local',
+    'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
   assert.deepEqual([...h.views.keys()], ['friends']);
+});
+
+test('activation clears the retired Claude mirror cache and preserves other plugin state', async t => {
+  const h = await host(t);
+  t.after(deactivate);
+  const cache = join(h.dir, 'workspace-relay-v1');
+  await mkdir(cache);
+  await writeFile(join(cache, 'old-copy'), 'test fixture');
+  await writeFile(join(h.dir, 'keep'), 'unrelated state');
+  await activate(h.coda);
+  await assert.rejects(readFile(join(cache, 'old-copy')), { code: 'ENOENT' });
+  assert.equal(await readFile(join(h.dir, 'keep'), 'utf8'), 'unrelated state');
 });
 
 test('policy is read and written through `coda self` and kept in the state directory', async t => {
@@ -94,8 +110,10 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
   await assert.rejects(Promise.resolve().then(() => h.self.get('policy.get')({})), /状态目录/);
   await assert.rejects(Promise.resolve().then(() => h.self.get('grants.list')({})), /状态目录/);
   deactivate();
-  assert.deepEqual(h.disposed.sort(), ['friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
-    'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'policy.get', 'policy.setKind', 'proxies.list', 'watch']);
+  // 借用端的网关不要状态目录，照样登记、照样撤掉。
+  assert.deepEqual(h.disposed.sort(), ['agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'coda/agent-gateway@1/catalog', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
+    'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets',
+    ...['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `stream coda/agent-gateway@1/${name}`), 'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'watch']);
   deactivate();
 });
 

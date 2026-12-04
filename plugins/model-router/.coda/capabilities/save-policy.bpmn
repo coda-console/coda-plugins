@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/model-router" id="save-policy-definitions">
+  <process id="save-policy" name="保存模型路由策略" isExecutable="true" coda:inline="true" coda:subagents="false">
+    <extensionElements>
+      <coda:input name="groups" required="true" description="完整逻辑模型组的 JSON 对象文本；会替换当前 groups，不是增量补丁" />
+      <coda:input name="base" default="" description="可选：加载策略时的 version JSON 文本；写 null 表示还没有策略。留空则不检查冲突" />
+    </extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-save" sourceRef="start" targetRef="save" />
+    <scriptTask id="save" name="保存策略" coda:checkout="false" coda:timeout="2" scriptFormat="bash">
+      <extensionElements>
+        <coda:env name="POLICY_GROUPS" value="=inputs.groups" />
+        <coda:env name="POLICY_BASE" value="=inputs.base" />
+        <coda:output name="version" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/save-policy.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="saved" sourceRef="save" targetRef="end" />
+    <endEvent id="end"><extensionElements>
+      <coda:output name="version" value="=save.version" />
+    </extensionElements></endEvent>
+  </process>
+</definitions>

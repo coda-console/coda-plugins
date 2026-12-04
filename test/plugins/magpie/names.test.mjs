@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { barePath, manifest, pluginEnv, run } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
+import { NO_MAGPIE } from '../../../plugins/magpie/scripts/setup.mjs';
 
 const SECRET = 'sk-this-is-not-to-be-read';
 // `magpie group show group/<id>` as Magpie prints it (see the fixtures).
@@ -32,8 +33,8 @@ const SERVICES = {
 const LOCAL = [U(1), U(4), U(5)].map((uuid, i) => `coda://${['openai-completions', 'openai-responses', 'anthropic-messages'][i]}/${uuid}`);
 
 // The plugin and the machine it runs on: the gateway's model list (`answer`: none, nothing listens; `hang`: it never answers), the
-// settings Magpie keeps, the magpie command (`binary`: false for none, and nothing of the machine's /Applications is found either) and
-// what it is asked, `coda` and what it says of the services. Runs `file` of the plugin once. `slow`: `magpie group show` never ends, after
+// settings Magpie keeps, the magpie command Coda hands over (`binary`: false for none; either way another one, which is not to be
+// run, is in ~/.local/bin and on the PATH) and what it is asked, `coda` and what it says of the services. Runs `file` of the plugin once. `slow`: `magpie group show` never ends, after
 // the gateway's model list has been read, which the reading's 8 seconds (a signal of the test's) end. `written`: the plugin setting
 // `magpie.modelNames` as Coda gives it to the command (`CODA_PLUGIN_SETTINGS`).
 async function ran(t, { answer = { data: IDS.map(id => ({ id })) }, settings = {}, binary = true, slow = false, written, file = 'scripts/names.mjs' } = {}) {
@@ -58,9 +59,12 @@ async function ran(t, { answer = { data: IDS.map(id => ({ id })) }, settings = {
   mkdirSync(join(home, '.config/magpie'), { recursive: true });
   writeFileSync(join(home, '.config/magpie/settings.json'), JSON.stringify({ theme: 'dark', apiKey: SECRET, ...settings }));
   mkdirSync(bin, { recursive: true });
+  mkdirSync(join(home, 'tools'), { recursive: true });
+  mkdirSync(join(home, '.local/bin'), { recursive: true });
+  for (const decoy of [join(home, '.local/bin/magpie'), join(bin, 'magpie')])
+    writeFileSync(decoy, `#!/bin/sh\necho '["decoy"]' >> '${asked}'\n`, { mode: 0o755 });
   if (binary) {
-    mkdirSync(join(home, '.local/bin'), { recursive: true });
-    writeFileSync(join(home, '.local/bin/magpie'), `#!${process.execPath}
+    writeFileSync(join(home, 'tools/magpie'), `#!${process.execPath}
 import { appendFileSync, writeFileSync } from 'node:fs';
 const [command, verb, id, ...rest] = process.argv.slice(2), groups = ${JSON.stringify(GROUPS)};
 appendFileSync(${JSON.stringify(asked)}, JSON.stringify([command, verb, id, rest.length, process.env.MAGPIE_NO_ACCOUNTS]) + '\\n');
@@ -70,7 +74,7 @@ if (${JSON.stringify(slow)}) { writeFileSync(${JSON.stringify(gate)}, ''); setIn
   process.stdout.write(groups[name]);
 }
 `);
-    chmodSync(join(home, '.local/bin/magpie'), 0o755);
+    chmodSync(join(home, 'tools/magpie'), 0o755);
   }
   writeFileSync(join(bin, 'coda'), `#!${process.execPath}
 const [command, verb, target] = process.argv.slice(2), services = ${JSON.stringify(SERVICES)};
@@ -86,18 +90,14 @@ if (verb === 'list') {
 `);
   chmodSync(join(bin, 'coda'), 0o755);
   // The reading's 8 seconds are a signal of the test's: it ends once the gateway has the request in hand, or magpie has (the file `gate`).
-  // Nothing under /Applications is an executable, so that no magpie.app of the machine is found.
-  writeFileSync(preload, `import fs, { appendFileSync, existsSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
-const access = fs.accessSync, timeout = AbortSignal.timeout, budget = new AbortController();
-fs.accessSync = (path, ...rest) => { if (String(path).startsWith('/Applications/')) { appendFileSync(process.env.TEST_GATE + '.refused', path + '\\n'); throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); } return access(path, ...rest); };
-syncBuiltinESMExports();
+  writeFileSync(preload, `import { existsSync } from 'node:fs';
+const timeout = AbortSignal.timeout, budget = new AbortController();
 AbortSignal.timeout = ms => ms === 8_000 ? budget.signal : timeout.call(AbortSignal, ms);
 setInterval(() => { if (existsSync(process.env.TEST_GATE)) budget.abort(new DOMException('', 'TimeoutError')); }, 10).unref();
 `);
-  const env = { ...pluginEnv('magpie', { CODA_NODE: process.execPath }), CODA_PLUGIN_PATH: copy, CODA_PLUGIN_SETTINGS: JSON.stringify(written === undefined ? {} : { 'magpie.modelNames': written }), HOME: home, PATH: await barePath(home, bin), TEST_GATE: gate, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
+  const env = { ...pluginEnv('magpie', { CODA_NODE: process.execPath }), CODA_PLUGIN_PATH: copy, ...(binary ? { CODA_TOOLS: JSON.stringify({ magpie: join(home, 'tools/magpie') }) } : {}), CODA_PLUGIN_SETTINGS: JSON.stringify(written === undefined ? {} : { 'magpie.modelNames': written }), HOME: home, PATH: await barePath(home, bin), TEST_GATE: gate, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
   const result = await run(join(copy, file), env);
-  return { ...result, refused: existsSync(`${gate}.refused`) ? readFileSync(`${gate}.refused`, 'utf8').trim().split('\n') : [], asked: existsSync(asked) ? readFileSync(asked, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [] };
+  return { ...result, asked: existsSync(asked) ? readFileSync(asked, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [] };
 }
 
 test('the manifest defines the protocol, a safe query of it run by a command, and its one record', () => {
@@ -144,10 +144,11 @@ test('without a declaration, a peer\'s model is what follows its first provider:
   assert.equal(names['rig/opencode-go/deepseek-v4.1-flash'], undefined, 'not listed by the gateway nor declared: not asked for');
 });
 
-test('no magpie command (and no magpie.app found): what needs no group is still named', async t => {
-  const { code, stdout, refused } = await ran(t, { binary: false });
+test('no magpie handed over: none other is run, standard error says where to repair it, and what needs no group is still named', async t => {
+  const { code, stdout, stderr, asked } = await ran(t, { binary: false });
   assert.equal(code, 0);
-  assert.ok(refused.includes('/Applications/magpie.app/Contents/MacOS/magpie'), 'the lookup got to the app, and found none there');
+  assert.equal(stderr.trim(), NO_MAGPIE);
+  assert.deepEqual(asked, []);
   const { names, services } = JSON.parse(stdout);
   assert.equal(names['opencode-go/deepseek-v4.1-flash'], 'deepseek-v4.1-flash');
   assert.equal(names['auto/deepseek-v4.1-flash'], 'deepseek-v4.1-flash');

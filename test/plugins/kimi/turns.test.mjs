@@ -268,3 +268,158 @@ test('a compaction going when the files stop reading as understood ends failed',
   assert.deepEqual(turns.lost().map(m => m.params.update.status), ['failed']);
   assert.deepEqual(turns.lost(), []);
 });
+
+// A step's usage as the main wire records it: `usage.record`, of the turn it is written in (it names none), each field a
+// non-negative safe integer as the record says it.
+const used = (time, usage) => [{ type: 'usage.record', usage, usageScope: 'turn', time }];
+
+test('an answer says what its turn\'s steps used, summed over them; the same numbers in step.end are not counted again', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  const first = { inputOther: 100, output: 20, inputCacheRead: 300, inputCacheCreation: 5 };
+  const second = { inputOther: 50, output: 10, inputCacheRead: 30, inputCacheCreation: 0 };
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    ...used(ran, first), loop(2, ran, { type: 'step.end', step: 1, usage: first }),
+    ...used(ran, second), loop(2, ran, { type: 'step.end', step: 2, usage: second }),
+    ended(2, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 515, inputTokens: 150, outputTokens: 30, cachedReadTokens: 330, cachedWriteTokens: 5 } });
+});
+
+test('an answer that already says its own usage is passed on as it is, judged not at all', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now(), said = { totalTokens: 7, inputTokens: 3, outputTokens: 4 };
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 500, output: 50, inputCacheRead: 5, inputCacheCreation: 0 }), ended(2, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn', usage: said } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn', usage: said });
+  // Whatever the usage it carries — a breakdown Coda may not keep — the answer is passed on as it came.
+  prompt(3);
+  const later = Date.now(), carried = { totalTokens: 0, breakdown: [null] };
+  await f.write(...begin(3, later, { kind: 'user' }), ...used(later, { inputOther: 1, output: 1, inputCacheRead: 1, inputCacheCreation: 1 }), ended(3, later + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn', usage: carried } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn', usage: carried });
+});
+
+test('a sum that left the safe integers, or a record that cannot be read, says no usage at all', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  const edge = 2 ** 53 - 1;
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: edge, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }),
+    ...used(ran, { inputOther: edge, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn' }, 'a sum past the safe integers is not told distorted');
+  prompt(3);
+  const again = Date.now();
+  await f.write(...begin(3, again, { kind: 'user' }),
+    ...used(again, { inputOther: -100, output: 20, inputCacheRead: 'x', inputCacheCreation: 0 }), ended(3, again + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn' }, 'a record that says no readable count is no record');
+  prompt(4);
+  const anew = Date.now();
+  await f.write(...begin(4, anew, { kind: 'user' }),
+    ...used(anew, { inputOther: null, output: 20 }), ended(4, anew + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 4, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn' }, 'an explicit null is as unreadable as a negative or a string');
+});
+
+test('of two answers in flight, the one that arrives first says no usage rather than the latest turn\'s; the other says its own', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  // Coda sent both before either was answered; Kimi ran them one after the other.
+  prompt(2); prompt(3);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1),
+    ...begin(3, ran + 2, { kind: 'user' }), ...used(ran + 2, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(3, ran + 3));
+  // The first answer's look reads the second turn already ended: whose usage it would say is not clear, so it says none.
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn' });
+  // The second's turn is the wire's latest: its own usage, not the first's.
+  assert.deepEqual(out.find(m => m.id === 3).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 44, inputTokens: 40, outputTokens: 4, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+});
+
+test('a prompt sent while an answer waits on its look keeps that answer from taking usage, though it arrived sole', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  // The answer arrives sole — no other prompt owed — and waits on its look.
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  // Coda sends another prompt within that look's span; Kimi runs and ends it there.
+  r.fromCoda({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '再来' }] } });
+  const later = Date.now() + 1;
+  await f.write(...begin(3, later, { kind: 'user' }), ...used(later, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(3, later + 1));
+  await r.drained();
+  // The wire's latest turn may be the new prompt's by now: not clearly this answer's own, so it says none.
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn' });
+});
+
+test('a prompt sent and answered within an answer\'s wait still keeps it from taking usage: the count moved', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  // The answer arrives sole and waits on its look; within that wait Coda sends another prompt, Kimi runs and ends it,
+  // and its answer arrives too — by the look's end the sets say nothing else is owed.
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  r.fromCoda({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '再来' }] } });
+  const later = Date.now() + 1;
+  await f.write(...begin(3, later, { kind: 'user' }), ...used(later, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(3, later + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  // The count moved while the first answer waited — the wire's latest turn may be the new one's, though its answer
+  // arrived and left the sets: the first says none, the second its own.
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn' });
+  assert.deepEqual(out.find(m => m.id === 3).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 44, inputTokens: 40, outputTokens: 4, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+});
+
+test('a prompt queued behind a goal turn is answered as it was, without usage — not the goal\'s turn\'s, not its own', async t => {
+  const f = await layout(t);
+  const { r, out, looked, prompt } = await relay(t, f);
+  const now = Date.now();
+  await f.write(goal(now - 10), ...begin(1, now - 5));
+  await looked();
+  // The goal turn's own usage belongs to no prompt of Coda's.
+  await f.write(...used(now, { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }));
+  prompt(2);
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.some(m => m.id === 2), false);
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }), ended(1, ran),
+    ...used(ran, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await looked();
+  // The held answer is told as it was held, with no usage of its own: under-reported, not misreported.
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn' });
+});
+
+test('a turn from before the relay (a restart, a resume) counts for no answer: the first look replays no usage', async t => {
+  const f = await layout(t);
+  await f.write(...begin(1, 10, { kind: 'user' }), ...used(11, { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }), ended(1, 12));
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+});

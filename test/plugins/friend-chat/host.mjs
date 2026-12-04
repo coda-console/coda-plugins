@@ -112,6 +112,9 @@ export async function side(t, net, { root, dir, records = [], settings, clock = 
     put: async (ref, value) => { writes.push(['put', ref.key]); await me.onWrite?.(); return host.coda.put(ref, value); },
     delete: ref => { writes.push(['delete', ref.key]); return host.coda.delete(ref); },
     replace: async (kind, items) => { writes.push(['replace', items.map(item => item.key)]); await me.onWrite?.(); return host.coda.replace(kind, items); },
+    // 群内多跳隧道（Level 43）：main.mjs 起的群引擎要登记；这里只给个可撤回的句柄，拨号一律不可用。
+    serveTunnel: async () => ({ dispose: async () => {} }),
+    openTunnel: async () => { throw Object.assign(new Error('测试宿主没有隧道'), { code: 'unavailable' }); },
   };
   // `onWrite`：每次写会话记录前等它（测试在写入挂起期间推进时钟）。
   const me = { dir, host, coda, accord, clock, handlers, writes, root, reads: 0, onWrite: null, beforeQuery: null };

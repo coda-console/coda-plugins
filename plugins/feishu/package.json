@@ -1,0 +1,244 @@
+{
+  "name": "@coda-console/feishu",
+  "id": "feishu",
+  "displayName": "飞书",
+  "description": "以飞书 / Lark 用户身份登录自建应用，空间里一台常驻机器托管登录凭据并自动续期",
+  "version": "0.2.0",
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "uses": {
+    "coda/machine@1": [
+      "read"
+    ]
+  },
+  "engines": {
+    "node": ">=24",
+    "coda": 40
+  },
+  "categories": [
+    "Skills 与工具"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "飞书",
+      "properties": {
+        "feishu.host": {
+          "type": "boolean",
+          "title": "托管飞书登录",
+          "order": 1,
+          "default": false,
+          "description": "这台机器保管飞书账号的 refresh_token 并负责续期，资源页的「飞书」账号也只在这里登录。空间里只在一台常驻机器上打开。"
+        },
+        "feishu.accounts": {
+          "type": "object",
+          "title": "飞书账号",
+          "order": 2,
+          "default": {},
+          "description": "每行一个账号，行名是账号别名。App ID 与 App Secret 取自飞书开放平台（或 Lark Developer）自建应用的「凭证与基础信息」。",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "appId": {
+                "type": "string",
+                "title": "App ID",
+                "description": "自建应用的 App ID，如 cli_a1b2c3d4e5f6"
+              },
+              "appSecret": {
+                "type": "string",
+                "writeOnly": true,
+                "title": "App Secret",
+                "description": "自建应用的 App Secret"
+              },
+              "baseUrl": {
+                "type": "string",
+                "title": "站点",
+                "enum": [
+                  "https://open.feishu.cn",
+                  "https://open.larksuite.com"
+                ],
+                "enumItemLabels": [
+                  "飞书（国内版）",
+                  "Lark（国际版）"
+                ],
+                "default": "https://open.feishu.cn"
+              },
+              "scopes": {
+                "type": "string",
+                "title": "权限",
+                "description": "要申请的用户权限，空格或逗号分隔，须先在开放平台为应用开通。留空申请内置的推荐权限（通讯录基本信息、云文档、云空间、知识库、电子表格、多维表格、消息与群、日历、任务），应用只开通了其中一部分时请在这里按已开通的填写；只填 auth:user.id:read 即最小登录。总会补上 auth:user.id:read 与 offline_access。"
+              }
+            },
+            "required": [
+              "appId",
+              "appSecret"
+            ]
+          }
+        },
+        "feishu.account": {
+          "type": "string",
+          "format": "coda-record",
+          "recordKinds": [
+            "feishu/account@1"
+          ],
+          "title": "默认账号",
+          "order": 3,
+          "default": "",
+          "description": "这台机器（或 Tag、目录覆盖处）默认用哪个飞书账号：在设置中直接点选空间里的飞书账号。留空时，空间里只有一个可用账号就自动用它；也可用 CODA_FEISHU_ACCOUNT 临时指定账号别名或记录地址。"
+        }
+      }
+    },
+    "protocols": [
+      {
+        "name": "feishu/account@1",
+        "title": "飞书账号",
+        "description": "空间里托管飞书登录的机器（feishu.host）上的一个飞书 / Lark 账号，每个账号别名一条：别的机器上的飞书插件经流 lease 向它领取短期用户凭据。记录只有别名、App ID、站点、能否使用、登录用户名、登录实例标识与 App Secret 版本指纹，不含任何令牌或 App Secret。",
+        "spec": {
+          "type": "object",
+          "properties": {
+            "account": {
+              "type": "string",
+              "minLength": 1,
+              "title": "账号",
+              "description": "账号别名，即插件设置「飞书账号」的行名；feishu.account 写它。"
+            },
+            "appId": {
+              "type": "string",
+              "title": "App ID",
+              "description": "自建应用的 App ID。"
+            },
+            "site": {
+              "type": "string",
+              "title": "站点",
+              "description": "开放平台地址：https://open.feishu.cn 或 https://open.larksuite.com。"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "ready",
+                "signed_out",
+                "needs_sign_in",
+                "unconfigured"
+              ],
+              "title": "状态",
+              "description": "ready：已登录可用；signed_out：未登录；needs_sign_in：登录已失效须重新登录；unconfigured：设置不完整。"
+            },
+            "userName": {
+              "type": "string",
+              "title": "登录用户",
+              "description": "登录的飞书用户名，不知道时为空。"
+            },
+            "sessionVersion": {
+              "type": "string",
+              "title": "登录实例",
+              "description": "这次登录的随机标识（不是凭据），同一登录续期不变，重新登录就换；未登录时为空。"
+            },
+            "secretVersion": {
+              "type": "string",
+              "title": "App Secret 版本",
+              "description": "由别名、App ID 与 App Secret 算出的 12 位十六进制摘要（不是凭据，推不出 App Secret），App Secret 轮换就换；没有 App Secret 时为空。"
+            },
+            "usableUntil": {
+              "type": "number",
+              "title": "可用到",
+              "description": "登录没有 refresh_token 时，访问令牌到期前 5 分钟的毫秒时间戳：过了它就不能再领取，须重新登录。有 refresh_token 或未登录时没有这个字段。"
+            }
+          },
+          "required": [
+            "account",
+            "appId",
+            "site",
+            "state",
+            "userName",
+            "sessionVersion",
+            "secretVersion"
+          ],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "resource": {
+          "columns": [
+            "account",
+            "site",
+            "state",
+            "userName"
+          ],
+          "symbol": "person.crop.circle"
+        },
+        "operations": {},
+        "streams": {
+          "lease": {
+            "description": "一次性请求：请求体是至多 16 KiB 的 JSON { account, forceRefresh? }，回答 { account, accessToken, expiresAt, baseUrl, appId, appSecret, userName, host }：访问令牌剩余不足 5 分钟时先续期（forceRefresh 也不会让更新的令牌再续期）。回答带 Cache-Control: no-store；失败是 { error: { code, message } }，不含令牌或密钥。只有托管机回答，只收飞书插件自己的来访。",
+            "shape": "write",
+            "input": {
+              "type": "object"
+            }
+          }
+        },
+        "permissions": {
+          "lease": {
+            "title": "向空间里托管飞书登录的机器领取账号的短期用户凭据",
+            "streams": [
+              "lease"
+            ]
+          }
+        }
+      }
+    ],
+    "protocolImplementations": [
+      "feishu/account@1",
+      {
+        "kind": "coda/resource@1",
+        "commands": {
+          "sign-in": "scripts/sign-in.mjs",
+          "act": "scripts/act.mjs"
+        }
+      }
+    ],
+    "records": [
+      {
+        "kind": "coda/resource@1",
+        "command": "scripts/resources.mjs"
+      },
+      {
+        "kind": "feishu/account@1",
+        "command": "scripts/accounts.mjs",
+        "every": "PT15M"
+      }
+    ],
+    "setup": {
+      "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/setup.mjs\""
+    },
+    "commands": [
+      {
+        "name": "feishu-cli",
+        "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/cli.mjs\""
+      }
+    ],
+    "skills": [
+      "skills/feishu"
+    ]
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/feishu"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "main.mjs",
+    "lib",
+    "scripts",
+    "skills",
+    "README.md"
+  ]
+}

@@ -48,12 +48,12 @@ export function retryAfterMs(value, now = Date.now()) {
   return Math.min(COOLDOWN.retryMax, Math.max(COOLDOWN.retryMin, ms));
 }
 
-// 响应头提交前的故障分类：forward 原样回客户端（成功，以及换叶子也没用的 4xx），否则换下一个并冷却：leaf 冷却叶子，pool 冷却额度池。
+// 响应头提交前的故障分类：forward 原样回客户端（成功，以及换叶子也没用的 4xx，404 不在内：已选叶子的 404 多为资源入口或供应商缺项），否则换下一个并冷却：leaf 冷却叶子，pool 冷却额度池。
 export function classify(status, headers, now) {
   if (status >= 200 && status < 300) return { forward: true };
   if (status === 429) return { pool: retryAfterMs(headers['retry-after'], now) };
   if (status === 401 || status === 403) return { leaf: COOLDOWN.auth };
-  if (status >= 500) return { leaf: COOLDOWN.fail };
+  if (status === 404 || status >= 500) return { leaf: COOLDOWN.fail };
   return { forward: true };
 }
 

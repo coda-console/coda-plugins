@@ -3,15 +3,17 @@ import {
   appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   readlinkSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
+import fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { CONFIG_FILE, DEFAULT_MEMORY_DIR, KNOBS, LOG_FILE, LOG_REC, TREE_DIR, TREE_REC } from '../../../plugins/memory/lib/definitions.mjs';
 import { encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
 import { withProjectLock } from '../../../plugins/memory/lib/queue.mjs';
 import { wake } from '../../../plugins/memory/lib/service.mjs';
 import {
-  importLegacy, logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut,
+  importLegacy, logAppend, logCount, logExists, logPrepare, logScan, logSlice, openStore, repoBind, repoGet, treeCount, treeDrop, treeGet, treePut,
 } from '../../../plugins/memory/lib/store.mjs';
 
 const date = '2026-11-29';
@@ -428,6 +430,56 @@ test('四个写入口首先断言锁凭证；未获锁、锁已释放或输入�
   assert.deepEqual(snapshot(w.repo), before);
 });
 
+test('logPrepare 独占建出空 LOG.txt 作已准备标记：需要锁凭证，已存在不改，之后照常追加', async t => {
+  const w = workspace(t), store = await w.open();
+  assert.equal(await logExists(store), false);
+  await assert.rejects(logPrepare(store, null), { name: 'AssertionError' });
+  assert.equal(await logExists(store), false);
+  await w.locked(lock => logPrepare(store, lock));
+  assert.equal(await logExists(store), true);
+  assert.equal(readFileSync(w.log).length, 0);
+  assert.equal(await logCount(store), 0);
+  const before = snapshot(w.dir);
+  await w.locked(lock => logPrepare(store, lock));
+  assert.deepEqual(snapshot(w.dir), before);
+  assert.equal(await w.locked(lock => logAppend(store, lock, date, '准备后的第一条')), 0);
+});
+
+test('REPO 归属：完整写入暂存后原子发布，中断不留半份、可原样重试；有效归属不可覆盖，坏文件如实报损坏', async t => {  const w = workspace(t), store = await w.open();
+  assert.equal(await repoGet(store), null);
+  await w.locked(lock => logAppend(store, lock, date, '第一条'));
+  const digest = 'a'.repeat(32);
+  // 发布那一步失败：REPO 没有出现（没有半份归属）、暂存清掉，日志原样，重试即成。
+  const rename = fsp.rename;
+  const fail = t.mock.method(fsp, 'rename', async (from, to, ...args) => {
+    if (to.endsWith('memory/REPO')) throw Object.assign(new Error('发布失败'), { code: 'EIO' });
+    return rename(from, to, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(w.locked(lock => repoBind(store, lock, digest)), { code: 'EIO' });
+  } finally { fail.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(existsSync(join(w.dir, 'REPO')), false);
+  assert.deepEqual(readdirSync(w.dir).filter(name => name.includes('.tmp')), []);
+  assert.equal(await logCount(store), 1);
+  assert.equal(await w.locked(lock => repoBind(store, lock, digest)), digest);
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`);
+  assert.equal(await repoGet(store), digest);
+  // 归属一经写下不改：再 bind 别的摘要原样返回已有的。
+  assert.equal(await w.locked(lock => repoBind(store, lock, 'b'.repeat(32))), digest);
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`);
+  // 没有锁凭证不给写。
+  await assert.rejects(repoBind(store, null, digest), { name: 'AssertionError' });
+  // REPO 不是普通文件或内容不对时报 store_corrupt，不覆盖重建（人工处理）。
+  rmSync(join(w.dir, 'REPO'));
+  symlinkSync(w.log, join(w.dir, 'REPO'));
+  await assert.rejects(repoGet(store), corrupt);
+  rmSync(join(w.dir, 'REPO'));
+  writeFileSync(join(w.dir, 'REPO'), '不是摘要');
+  await assert.rejects(repoGet(store), corrupt);
+  await assert.rejects(w.locked(lock => repoBind(store, lock, digest)), corrupt);
+});
+
 test('仓内 config 优先于 wakeLines 设置和默认值，尺寸冻结，配置文件只读', async t => {
   const w = workspace(t);
   const defaults = { wakeLines: KNOBS.WAKE_LINES, entryChars: KNOBS.ENTRY_CHARS, partChars: KNOBS.PART_CHARS, partLines: KNOBS.PART_LINES };
@@ -453,4 +505,33 @@ test('仓内 config 优先于 wakeLines 设置和默认值，尺寸冻结，配�
     await assert.rejects(w.open(), { code: 'config_invalid', message: /\.memory[/\\]config/ });
     assert.deepEqual(snapshot(w.repo), badSnapshot);
   }
+});
+
+test('importLegacy 带 repo：归属写进暂存目录随整份记忆原子发布，发布中断日志与归属两样都没有、原样重试即成', async t => {
+  const w = workspace(t), store = await w.open();
+  const legacy = join(w.root, '旧库'), old = join(legacy, DEFAULT_MEMORY_DIR);
+  mkdirSync(old, { recursive: true });
+  writeFileSync(join(old, LOG_FILE), encodeLog(0, date, '0.4 的旧结论'));
+  const digest = 'e'.repeat(32);
+  // 发布那一步失败：记忆目录没有出现（日志与归属两样都没有），暂存清掉，可原样重试。
+  const rename = fsp.rename;
+  const fail = t.mock.method(fsp, 'rename', async (from, to, ...args) => {
+    if (to.endsWith(DEFAULT_MEMORY_DIR)) throw Object.assign(new Error('发布失败'), { code: 'EIO' });
+    return rename(from, to, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(w.locked(lock => importLegacy(store, lock, legacy, DEFAULT_MEMORY_DIR, digest)), { code: 'EIO' });
+  } finally { fail.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(existsSync(w.dir), false);
+  assert.deepEqual(readdirSync(w.repo).filter(name => name.includes('.import')), []);
+  await w.locked(lock => importLegacy(store, lock, legacy, DEFAULT_MEMORY_DIR, digest));
+  assert.match(readFileSync(w.log, 'utf8'), /0\.4 的旧结论/);
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`); // 首条日志可见时其已知来源同见
+  assert.equal(await repoGet(await w.open()), digest);
+  // 不给 repo（null）只导日志，不写归属。
+  const w2 = workspace(t), store2 = await w2.open();
+  await w2.locked(lock => importLegacy(store2, lock, legacy, DEFAULT_MEMORY_DIR));
+  assert.equal(existsSync(join(w2.dir, 'REPO')), false);
+  assert.match(readFileSync(w2.log, 'utf8'), /0\.4 的旧结论/);
 });

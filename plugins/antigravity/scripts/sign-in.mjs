@@ -7,7 +7,7 @@ import { execFile, spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { agyBinary } from './agy.mjs';
+import { agyTool } from './agy.mjs';
 
 // The authorization link a stream printed: the first on a whole line (output arrives in pieces, and a link cut short is not
 // the link), terminal hyperlinks included.
@@ -22,7 +22,7 @@ const coda = (...args) => new Promise((done, fail) => execFile('coda', args, (er
 const lastLine = text => stripVTControlCharacters(text).split('\n').map(line => line.trim()).filter(Boolean).at(-1);
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const binary = agyBinary();
+  const binary = agyTool();
   if (!binary) { console.error('找不到 Antigravity CLI'); process.exit(1); }
   const child = spawn(binary, ['acp', '--login'], { env: { ...process.env, BROWSER: '/usr/bin/true', NO_COLOR: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
   child.stdin.on('error', () => {});

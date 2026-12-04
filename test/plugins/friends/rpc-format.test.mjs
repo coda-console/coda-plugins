@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { pointProblem } from '@coda-console/protocol/validate';
 import {
-  CLOCK_BACK_MS, FUTURE_SKEW_MS, KIND_ANSWER, KIND_CALL, KIND_GRANT, MAX_ANSWER_BYTES, MAX_CALL_BYTES, MAX_WINDOW_MS, RPC_KINDS, RPC_PREFIX,
+  CLOCK_BACK_MS, FUTURE_SKEW_MS, KIND_AGENTS, KIND_ANSWER, KIND_CALL, KIND_GRANT, MAX_ANSWER_BYTES, MAX_CALL_BYTES, MAX_WINDOW_MS, RPC_KINDS, RPC_PREFIX,
   answerId, answerRecord, callRecord, cancelRecord, canonicalJson, clockWentBack, fitAnswer, grantRecord, idempotencyKey, isRpcKind, rebuildExecInput,
   MAX_RESTRICT_DIRS, MAX_RESTRICT_PATH_BYTES, cleanRestrict, firstRw, machineOf, replayWindow, requestDigest, requestId, restrictOk, sandboxHint, signerOf, verifyAnswer, verifyCall, verifyGrant,
 } from '../../../plugins/friends/lib/rpc-format.mjs';
@@ -24,10 +24,10 @@ const answer = more => answerRecord({ holder: HOLDER, caller: CALLER, grant: GRA
 // 把构造出的记录当成 Accord records 的一项（已验的作者、带受众）。
 const received = (built, author, more = {}) => ({ author, kind: built.kind, id: built.id, version: 1, body: built.body, audience: built.audience, ...more });
 
-test('the three kinds and the reserved prefix', () => {
-  assert.deepEqual(RPC_KINDS, ['friends/rpc-grant', 'friends/rpc-call', 'friends/rpc-answer']);
+test('the four kinds and the reserved prefix', () => {
+  assert.deepEqual(RPC_KINDS, ['friends/rpc-grant', 'friends/rpc-call', 'friends/rpc-answer', 'friends/rpc-agents']);
   assert.equal(RPC_PREFIX, 'friends/rpc-');
-  assert.deepEqual([KIND_GRANT, KIND_CALL, KIND_ANSWER], RPC_KINDS);
+  assert.deepEqual([KIND_GRANT, KIND_CALL, KIND_ANSWER, KIND_AGENTS], RPC_KINDS);
   for (const kind of [...RPC_KINDS, 'friends/rpc-', 'friends/rpc-other']) assert.equal(isRpcKind(kind), true);
   for (const kind of ['friends/dm', 'friends/rpc', 'friends/rpcx', 'x/friends/rpc-call', 'rpc-call', '', undefined, null, 5]) assert.equal(isRpcKind(kind), false);
 });

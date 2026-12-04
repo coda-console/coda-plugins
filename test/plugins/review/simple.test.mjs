@@ -36,7 +36,7 @@ function fixture(t) {
 const { appendFileSync, readFileSync } = require('node:fs');
 const args = process.argv.slice(2), root = process.env.FIXTURE;
 const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--body-file') + 1], 'utf8') : null;
-appendFileSync(root + '/gh-calls', JSON.stringify({ args, body }) + '\n');
+appendFileSync(root + '/gh-calls', JSON.stringify({ args, body, thread: process.env.CODA_THREAD_ID }) + '\n');
 if (args[0] === 'repo') console.log('main');
 else if (args[1] === 'create') console.log('https://github.com/acme/app/pull/7');
 else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { console.error('merge refused'); process.exit(Number(process.env.MERGE_EXIT)); } }
@@ -338,4 +338,62 @@ test('skipping the only texts asked for leaves nothing to run: no run-workflows,
   const skipped = await afterSkip(t, ['publish-preview', 'publish-release'], [{ result: 'completed', choice: 'skip', note: '' }]);
   assert.equal(skipped.merged.only, '[]');
   assert.deepEqual([skipped.visited, skipped.end.id, skipped.end.status], [['fill', 'merged-inputs'], 'done-none', '已合并，没有要跑的合并后流程']);
+});
+
+
+test('反思开发在项目检查后把自审交给原会话，修订回到推送，合并仍需批准', async () => {
+  const xml = readFileSync(new URL('../../../plugins/review/.coda/workflows/develop-reflect.bpmn', import.meta.url), 'utf8');
+  const { root, problem } = await readWorkflow(xml, 'develop-reflect');
+  assert.ok(!problem, problem);
+  const process = root.rootElements.find(e => e.$type === 'bpmn:Process');
+  const nodes = Object.fromEntries(process.flowElements.map(e => [e.id, e]));
+  const values = node => node.extensionElements?.values ?? [];
+  assert.equal(process.name, '反思开发');
+  assert.deepEqual(values(process).filter(v => v.$type === 'coda:Join').map(v => v.hook), ['develop']);
+  assert.deepEqual(process.flowElements.filter(e => e.$type === 'bpmn:UserTask' && e.assignee === 'user').map(e => e.id), ['approve']);
+  for (const id of ['report', 'reflect', 'fix']) assert.equal(nodes[id].assignee, undefined);
+  assert.deepEqual(values(nodes.reflect).map(v => [v.id, v.note]), [['done', 'required'], ['revised', 'required']]);
+  assert.doesNotMatch(xml, /review\.mjs|coda-agent|callActivity/);
+  assert.equal(nodes['checks-reflect'].targetRef.id, 'reflect');
+  const revised = nodes['reflect-push'];
+  assert.equal(evaluate(revised.conditionExpression.body.slice(1), { reflect: { chose: { revised: true } } }).value, true);
+  assert.equal(revised.targetRef.id, 'push');
+  assert.equal(nodes.reflected.default.targetRef.id, 'pr');
+  assert.equal(values(nodes.pr).find(v => v.name === 'REFLECTION').value, '=reflect.note');
+  assert.equal(nodes['fix-push'].targetRef.id, 'push');
+  assert.equal(nodes['approved-merge'].sourceRef.id, 'approved');
+  assert.equal(nodes['approve-how'].sourceRef.id, 'approve');
+});
+
+test('反思开发按完整改动范围自审，PR 不上报给会话，修订后更新同一个 PR 的结论', t => {
+  const f = fixture(t);
+  const env = { SELF_REVIEW: 'true', CODA_THREAD_ID: 'original-session' };
+  const base = f.git('rev-parse', 'main');
+  f.git('switch', '-q', '-c', 'agent/work');
+  const first = f.commit('one', '实现需求');
+  // 目标分支在开发过程中前进，完整 diff 用共同祖先。
+  f.git('switch', '-q', 'main');
+  f.commit('base', '并行更新目标分支');
+  f.git('push', '-q', 'origin', 'main');
+  f.git('switch', '-q', 'agent/work');
+  const report = '添加请求校验';
+  assert.deepEqual(f.run('push', { ...env, REPORT: JSON.stringify({ note: report }) }),
+    { route: 'checks', feedback: '', head: first, lane: 'develop-reflect/run-1', comparison: base });
+  f.run('pr', { ...env, REFLECTION: ' ' }, 1);
+  assert.equal(f.calls().filter(c => c.args[1] === 'create').length, 0);
+  const firstPr = f.run('pr', { ...env, REFLECTION: '确认了成功路径' });
+  assert.equal(firstPr.head, first);
+  assert.equal(firstPr.review, 'false');
+  const created = f.calls().find(c => c.args[1] === 'create');
+  assert.equal(created.thread, undefined);
+  assert.equal(created.body, report + '\n\n### 自审与反思\n\n确认了成功路径');
+
+  const second = f.commit('one', '补充边界处理');
+  assert.equal(f.run('push', env).head, second);
+  const updated = f.run('pr', { ...env, REFLECTION: '确认了成功路径和边界处理' });
+  assert.equal(updated.url, firstPr.url);
+  assert.equal(updated.head, second);
+  assert.equal(f.calls().filter(c => c.args[1] === 'create').length, 1);
+  assert.equal(f.calls().find(c => c.args[1] === 'edit').body, updated.summary);
+  assert.match(updated.summary, /确认了成功路径和边界处理/);
 });

@@ -4,6 +4,8 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 **审批模式**：清单最低 `engines.coda: 21`，按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
 
+好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash 由主控执行，Bash 走 Coda 审批。授权和操作入口见 [好友借用 Claude Agent](../magpie/README.md#向好友借用-claude-agent)。
+
 ## MCP 配置不进命令行
 
 Coda 交来的 MCP 服务（含 `coda` 服务 `env` 里的令牌 `CODA_TOKEN`）若交给 SDK 的 `mcpServers`，会被写成 `--mcp-config '<JSON>'` 放进 Claude 进程的命令行参数，同一台机器上别的用户看得见。
@@ -21,6 +23,11 @@ Coda 给会话一个临时目录时（环境变量 `CODA_SESSION_TMP`，绝对�
 - **谁回收：** Coda。它在启动 Agent 之前建好这个目录，会话归档、宽限期到了、进程关掉之后连同里面的东西一起删；插件不删，也不监听归档。
 - 已经留在 `/private/tmp/claude-*` 下的存量目录不在这里处理。
 - 上一节的 `coda-claude-mcp-*` 会话结束时由入口自己删，不在这个目录里。
+
+## 会话 Shell 执行器
+
+宿主提供 `CODA_SESSION_SHELL_EXECUTOR` 时，Claude 适配器在会话的临时目录生成 SDK 所需的 Shell 启动器。
+它用执行器传递命令、输入输出、退出状态和工作目录。没有执行器时，SDK 按自己的方式启动 Shell。
 
 ## 会话怎样结束、结束后怎么答
 

@@ -3,14 +3,17 @@
 // 按条目的 owner 对到视图里的成员（lib/view-members.mjs）；身份按公钥归组、好友按电脑分节；离线的电脑照样显示它最后写下的，并标出离线（看 coda/machine@1 的 offline）；
 // 没有这条记录的成员不出节。写：添加好友、互认、移除等（coda/accord@1 的 accept、handshake、remove）都带 { machine } 发往它所在的那一台，那台离线时失败并写出原因。
 // 「共享」（授给好友的、好友授给本机的远程执行、最近的操作）经 postMessage(…, { machine }) 问各台的模块。
+// 「借给 TA 的 Agent」（出借端的 Agent 授权行：授出、撤销、状态）同样问详情所在那台的模块；状态都由模块的 agents.list 给，详情开着时每隔几秒重读一次。
 // 网络节点（friendNodes / removeFriendNode，试用）：分节标题行的入口打开抽屉，列出入了网却没完成互认的残留节点，删除由客户端弹确认框；
 // 移除好友后留在网络里的节点（status.networkRemovals）显示在分节里，用户点「重试」才读、才删，页面不会自己调用。
 // 昵称、头像都由 Accord 公钥推出（WebView 标准库 coda-view://lib/v1/accord.js、avatar.mjs），没有可编辑的名片；
+// 昵称的统一样式（曜金、铂银、寒霜尾号）由 accord-name.mjs 异步接入，旧版客户端没有时照旧显示普通文字。
 // 节点名等外来数据一律用 textContent / DOM API 渲染，从不拼 HTML 字符串。
 import { identityTitles, isAuthor, shortAuthor } from 'coda-view://lib/v1/accord.js';
 import { accordStatusSummary, resolveAvatar } from '../lib/avatar.mjs';
 import { encodeInvite, parseInvite } from '../lib/friends.mjs';
 import { applyEntry, applyOffline, friendSections, identities, listMembers, memberOf, memberTitles } from '../lib/view-members.mjs';
+import { accordName, loadAccordName } from './accord-name.mjs';
 import { fill, h, identiconSvg, svg } from './dom.mjs';
 import qrcode from './vendor/qrcode.mjs';
 
@@ -23,6 +26,8 @@ const MACHINE_KIND = 'remote-exec/machine@1';
 const RECOVER_MS = 3000;
 const OFFLINE_HINT = '这台电脑离线，显示的是它最后一次写下的身份与好友；添加、互认、移除等操作要等它回来才能做。';
 const OFFLINE_POLL_MS = 30_000;
+// 详情开着时重读 Agent 授权行的间隔：「使用中」跟着桥上的连接出现、消失。
+const LEND_POLL_MS = 5000;
 // 结果不明的撤销：连续读到这么多遍有效列表、授权仍可用，就不再自动重发。
 const REVOKE_RETRIES = 3;
 // 结果不明的授予：连续读到这么多遍有效列表、里面都没有这条授权，就回滚这一行，允许重试（持有方对同一目标的授予幂等）。
@@ -35,7 +40,7 @@ const PROBE_WAIT_MS = 45_000;
 const members = listMembers(coda).map(m => ({ ...m, entry: null, author: null, friends: [], loaded: false, fn: { names: new Map(), done: new Set(), busy: new Set(), errors: new Map(), readErrors: new Map(), blocks: new Map(), noCreds: false } }));
 const multi = members.length > 1;
 let firstRead = false, loadError = null;   // firstRead：第一次读完（成功或失败）才画，之后记录变了才重画
-const state = { busy: new Set(), notice: new Map(), heroNotice: new Map(), detail: null, removing: null, menu: null };
+const state = { busy: new Set(), notice: new Map(), heroNotice: new Map(), groupNotice: new Map(), detail: null, removing: null, menu: null };
 let netBusy = false, netView = null; // 同一页同一时间只有一个好友节点操作在途；netView 是开着的抽屉里读到的内容
 const via = m => ({ machine: m.id });
 const rowKey = (m, node) => `${m.id}\u0000${node}`;
@@ -90,6 +95,7 @@ async function start() {
   firstRead = true;
   draw();
   setInterval(async () => { if (await readOffline()) draw(); }, OFFLINE_POLL_MS);
+  setInterval(() => { const m = state.detail?.member; if (m && state.detail.author) readAgents(m); }, LEND_POLL_MS);
 }
 
 // ---- 头像 ----
@@ -165,18 +171,26 @@ function drawHero(id, sections, titles) {
   const single = !multi && sections[0];
   return h('section', { class: 'hero' },
     h('div', { class: 'banner' }, h('div', { class: 'banner-acts' },
-      single ? h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(single.member) }, '添加好友') : null)),
+      single ? [h('button', { class: 'pill', type: 'button', onclick: () => openGroups(single.member) }, '群聊'),
+        h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(single.member) }, '添加好友')] : null)),
     h('div', { class: 'hero-body' },
       h('div', { class: 'hero-id' },
         h('span', { class: 'av-ring' }, avatar(resolveAvatar({ author, name }), 'lg')),
-        h('div', { class: 'hero-names' }, h('div', { class: 'name-line' }, h('h2', { class: 'hero-name selectable' }, name), h('span', { class: 'tag' }, '我的身份')),
+        h('div', { class: 'hero-names' }, h('div', { class: 'name-line' }, h('h2', { class: 'hero-name selectable' }, accordName({ author, title: name })), h('span', { class: 'tag' }, '我的身份')),
           h('button', { class: 'fp mono', type: 'button', disabled: !author, title: author ? '复制完整公钥' : '', onclick: () => copyKey(author),
           }, author ? `ed25519:${summary.short}… · 复制` : !ready ? '读不到公钥' : summary.cert === 'no_identity' ? '未建身份' : '未取得公钥'))),
       !author && ready ? h('p', { class: 'hint' }, '这台电脑还没有 Accord 身份：前往客户端「设置 › 身份」创建后，好友才能认出你。') : null,
       loadError ? h('p', { class: 'error selectable' }, loadError) : null,
       single?.offline ? h('p', { class: 'hint' }, OFFLINE_HINT) : null,
       notice ? h('p', { class: notice.kind }, notice.text) : null,
+      single && state.groupNotice.has(single.member.id) ? h('p', { class: 'error' }, state.groupNotice.get(single.member.id)) : null,
       single ? statusTiles(single.member, single.rows) : null));
+}
+// 群管理页由好友对话插件提供，在这台电脑上打开；没装或打不开时在这台电脑的身份卡 / 分节里写出原因。
+async function openGroups(m) {
+  try { await coda.open({ plugin: 'friend-chat', view: 'groups' }, via(m)); state.groupNotice.delete(m.id); }
+  catch (e) { state.groupNotice.set(m.id, `打不开群聊页（需要安装好友对话插件）：${e?.message ?? e}`); }
+  draw();
 }
 async function copyKey(author) {
   try { await coda.copy(author); state.heroNotice.set(author, { kind: 'ok', text: '公钥已复制' }); } catch (e) { state.heroNotice.set(author, { kind: 'error', text: `复制失败：${e.message}` }); }
@@ -208,7 +222,7 @@ function openInvite(m) {
 }
 const inviterTitle = author => memberTitles(members).get(author) ?? identityTitles([author]).get(author);
 // 头像加名字（几何纹头像由公钥推出；没有公钥的旧邀请写「对方」）。
-const personView = (author, name, ...more) => h('div', { class: 'person' }, avatar(resolveAvatar({ author, name }), 'lg'), h('div', { class: 'person-info' }, h('div', { class: 'nm' }, name), ...more));
+const personView = (author, name, ...more) => h('div', { class: 'person' }, avatar(resolveAvatar({ author, name }), 'lg'), h('div', { class: 'person-info' }, h('div', { class: 'nm' }, accordName({ author, title: name })), ...more));
 
 // 「邀请对方」：生成 coda.inviteFriend 的邀请，编成一行邀请码，配二维码。
 const generated = { state: 'idle', code: '', author: null, error: '', copied: false, copyError: '', token: 0, timer: 0 };
@@ -303,7 +317,7 @@ function drawAccept() {
   accept.again.textContent = state === 'done' ? '再加一位' : '换一个邀请码';
   accept.cardBox.hidden = !card;
   if (!card) return;
-  const line = card.kind ? h('div', { class: card.kind }, card.text)
+  const line = card.kind ? h('div', { class: card.kind }, Array.isArray(card.text) ? card.text.map(part => (typeof part === 'string' ? part : accordName(part))) : card.text)
     : h('div', { class: 'secondary' }, `邀请你成为好友${card.expires ? ` · 还有 ${left(card.expires - Date.now())}过期` : ''}`);
   fill(accept.cardBox, personView(card.inviter, card.inviter ? inviterTitle(card.inviter) : '对方', line));
 }
@@ -365,7 +379,7 @@ async function submitInvite() {
     if (isAuthor(author)) card.inviter = author;
     if (isAuthor(author) && coded && coded !== author) {
       const titles = identityTitles([coded, author]);
-      Object.assign(card, { kind: 'error', text: `互认出的身份是 ${titles.get(author)}，和邀请码里写的 ${titles.get(coded)} 不一样` });
+      Object.assign(card, { kind: 'error', text: ['互认出的身份是 ', { author, title: titles.get(author) }, '，和邀请码里写的 ', { author: coded, title: titles.get(coded) }, ' 不一样'] });
     } else Object.assign(card, { kind: 'ok', text: '已成为好友' });
     show('', 'hint');
   } catch (e) {
@@ -489,10 +503,10 @@ function drawDetail() {
   if (!row) return;
   const many = row.channels.length > 1, [ch] = row.channels, key = rowKey(m, ch.node);
   const busy = state.busy.has(key), notice = state.notice.get(key), copied = row.author ? state.notice.get(copiedKey(m, row)) : null;
-  detail.dialog.heading.textContent = multi ? `${row.title} · ${m.name}` : row.title;
+  fill(detail.dialog.heading, accordName({ author: row.author, title: row.title }), multi ? ` · ${m.name}` : null);
   detail.card.replaceChildren(h('div', { class: 'mini-card' }, h('div', { class: 'banner small' }),
     h('div', { class: 'mini-body row' }, h('span', { class: 'av-ring lg' }, avatar(rowAvatar(row), 'lg')),
-      h('div', { class: 'mini-names' }, h('div', { class: 'mini-name truncate selectable' }, row.title)),
+      h('div', { class: 'mini-names' }, h('div', { class: 'mini-name truncate selectable' }, accordName({ author: row.author, title: row.title }))),
       h('span', { class: `badge ${row.status}` }, STATUS_TEXT[row.status]))));
   detail.info.replaceChildren(
     ...fact('公钥', row.author ? h('span', { class: 'mono key-full' }, row.author) : h('span', { class: 'secondary' }, '密钥未互认'),
@@ -530,7 +544,7 @@ const PROXY_STATUS = {
 };
 // 授出的范围不让选，由对方的身份决定：个人身份授给他名下的机器，机器身份只授给那一台；基座还没给 certified 时不写。
 const scopeNote = certified => (certified === true ? '授给这个人名下的机器' : certified === false ? '只授给对方那一台机器' : null);
-const shareOf = m => (m.share ??= { grants: null, problem: null, corrupt: null, clock: 0, writes: 0, touched: 0, reread: false, pending: [], revoking: new Map(), theirs: new Map(), ops: new Map(), targets: null, targetsProblem: null, opsOpen: false, scopeOpen: new Set(), rescoping: new Map(), timer: null });
+const shareOf = m => (m.share ??= { agents: null, agentTitles: null, agentsProblem: null, lending: new Map(), grants: null, problem: null, corrupt: null, clock: 0, writes: 0, touched: 0, reread: false, pending: [], revoking: new Map(), theirs: new Map(), ops: new Map(), targets: null, targetsProblem: null, opsOpen: false, scopeOpen: new Set(), rescoping: new Map(), timer: null });
 const mergeGrant = (sh, made) => { const all = sh.grants ?? []; sh.grants = all.some(g => g.grant === made.grant) ? all.map(g => (g.grant === made.grant ? made : g)) : [...all, made]; };
 // 已撤的不显示；撤销中的（名下的调用还在取消）显示。
 // 能改范围的：还在用的授权（已撤销、已失效、目标不在了的不行）。
@@ -540,6 +554,7 @@ const visibleGrant = g => g.status === 'revoking' || (g.status !== 'revoked' && 
 function loadShare(m, row) {
   readGrants(m);
   if (!row.author) return;
+  readAgents(m);
   readTheirs(m, row);
   if (shareOf(m).opsOpen) readOps(m, row);
 }
@@ -682,6 +697,8 @@ function shareRow({ key, name, sub, subKind, scope, badge, busy, menu }) {
     open && menu ? h('div', { class: 'menu', role: 'menu' }, menu.map(item => h('button', { type: 'button', role: 'menuitem', class: item.danger ? 'danger' : '',
       onclick: e => { e.stopPropagation?.(); item.run(); } }, item.label, item.note ? h('span', { class: 'menu-note' }, item.note) : null))) : null);
 }
+// 收到的代理机器名 `<机器名>@<好友昵称>`：拆分字段齐全时只给好友身份片段上统一样式，缺字段（重启后读回的）照旧显示 name。
+const proxyName = ({ name, machineName, ownerAuthor, ownerTitle }) => machineName && ownerAuthor && ownerTitle ? [machineName, '@', accordName({ author: ownerAuthor, title: ownerTitle })] : name;
 function drawShare(m, row) {
   const sh = shareOf(m), scope = scopeNote(row.certified);
   const mine = [
@@ -698,7 +715,7 @@ function drawShare(m, row) {
       menu: [{ label: '移除', run: () => { sh.pending = sh.pending.filter(one => one !== p); state.menu = null; draw(); } }] })),
   ];
   const their = sh.theirs.get(row.author);
-  const theirRows = (their?.rows ?? []).map(proxy => shareRow({ key: `t:${proxy.key}`, name: proxy.name, scope: scopeView(sh, `t:${proxy.key}`, proxy.restrict), badge: PROXY_STATUS[proxy.status] ?? ['不可用', 'pending'] }));
+  const theirRows = (their?.rows ?? []).map(proxy => shareRow({ key: `t:${proxy.key}`, name: proxyName(proxy), scope: scopeView(sh, `t:${proxy.key}`, proxy.restrict), badge: PROXY_STATUS[proxy.status] ?? ['不可用', 'pending'] }));
   const ops = sh.ops.get(row.author);
   const canGrant = row.channels.some(c => c.status === 'bound') && Boolean(row.author) && sh.grants !== null && !sh.corrupt;
   fill(detail.share,
@@ -706,6 +723,7 @@ function drawShare(m, row) {
     h('div', {}, h('div', { class: 'sub-head' }, '我授给 TA', h('span', { class: 'spacer' }),
       h('button', { class: 'btn quiet small', type: 'button', disabled: !canGrant, 'aria-label': '授予远程执行', onclick: () => openPicker(m, row) }, '授予…')),
     h('ul', { class: 'glist' }, sh.problem ? h('li', { class: 'error g-empty' }, sh.problem) : sh.corrupt ? h('li', { class: 'error g-empty' }, `持有方出了故障：授权数据读不出来${typeof sh.corrupt === 'string' ? `（${sh.corrupt}）` : ''}，暂时不能授予和撤销`) : sh.grants === null ? emptyRow('正在读取…') : mine.length ? mine : emptyRow('还没有授给 TA 的东西'))),
+    lendBlock(m, row),
     h('div', {}, h('div', { class: 'sub-head' }, 'TA 授给我'),
       h('ul', { class: 'glist' }, their?.problem ? h('li', { class: 'error g-empty' }, their.problem) : !their ? emptyRow(row.author ? '正在读取…' : 'TA 还没有授给你东西')
         : theirRows.length ? theirRows : emptyRow('TA 还没有授给你东西'))),
@@ -717,6 +735,82 @@ function drawShare(m, row) {
     h('div', { class: 'ops-list' }, ops?.problem ? h('p', { class: 'error' }, ops.problem) : !ops ? h('p', { class: 'empty' }, row.author ? '正在读取…' : '还没有操作记录')
       : ops.rows.length ? [...ops.rows.map(one => opRow(sh, one)), h('p', { class: 'hint' }, '完整记录：coda self ledger.list')] : h('p', { class: 'empty' }, '还没有操作记录'))));
 }
+// ---- 借给 TA 的 Agent：本机（详情所在那台）的 Agent 授给 TA 的某台机器 ----
+// 行的状态都取自模块的 agents.list：使用中（桥上此刻有这份授权的连接）、目录待同步（带原因）、清理没完成（撤了而清理没做成，带原因）、可用；
+// 授出、撤销在途时这一行显示授出中、撤销中，被拒的原因写在那一行。这里借出 Antigravity，能选的 Agent 由模块列出。
+const LEND_STATUS = { available: ['可用', 'bound'], inUse: ['使用中', 'bound'], catalog_pending: ['目录待同步', 'pending'], cleanup: ['清理没完成', 'conflict'],
+  granting: ['授出中', 'busy'], revoking: ['撤销中', 'busy'] };
+async function readAgents(m) {
+  const sh = shareOf(m);
+  try {
+    const [list, targets] = await Promise.all([ask(m, 'agents.list'), ask(m, 'agents.targets')]);
+    Object.assign(sh, { agents: list.grants, agentTitles: new Map(targets.map(one => [one.id, one.title])), agentsProblem: null });
+  } catch (e) { sh.agentsProblem = `读不到借给 TA 的 Agent：${e.message}`; }
+  draw();
+}
+const mergeAgent = (sh, made) => { const all = sh.agents ?? []; sh.agents = all.some(g => g.grant === made.grant) ? all.map(g => (g.grant === made.grant ? made : g)) : [...all, made]; };
+// 这位好友已互认的机器：机器钥匙 → 连接的名字（同详情里那条连接）。
+const friendMachines = row => new Map(row.channels.filter(c => c.status === 'bound' && c.machine).map(c => [c.machine, c.peerNode ?? c.node]));
+async function lendTo(m, agent, machine) {
+  const sh = shareOf(m), key = `p:${agent}:${machine}`;
+  closePicker();
+  sh.lending.set(key, { agent, machine });
+  draw();
+  try { mergeAgent(sh, await ask(m, 'agents.grant', { machine, agent })); sh.lending.delete(key); }
+  catch (e) { sh.lending.set(key, { agent, machine, error: e.message }); }
+  draw();
+}
+async function unlend(m, g) {
+  const sh = shareOf(m);
+  state.menu = null;
+  sh.lending.set(g.grant, {});
+  draw();
+  try { mergeAgent(sh, await ask(m, 'agents.revoke', { grant: g.grant })); sh.lending.delete(g.grant); }
+  catch (e) { sh.lending.set(g.grant, { error: `没有撤销：${e.message}` }); }
+  draw();
+}
+function lendBlock(m, row) {
+  const sh = shareOf(m), machines = friendMachines(row), title = id => sh.agentTitles?.get(id) ?? 'Agent';
+  const rows = [
+    ...(sh.agents ?? []).filter(g => machines.has(g.machine) && (g.revokedAt === undefined || g.cleanup)).map(g => {
+      const local = sh.lending.get(g.grant), busy = Boolean(local && !local.error), where = `${title(g.agent)} · ${machines.get(g.machine)}`;
+      const [badge, sub, error] = busy ? [LEND_STATUS.revoking, null] : g.revokedAt !== undefined ? [LEND_STATUS.cleanup, g.cleanupError, true]
+        : local?.error ? [LEND_STATUS[g.inUse ? 'inUse' : g.status] ?? LEND_STATUS.available, local.error, true]
+        : g.inUse ? [LEND_STATUS.inUse, `使用中 · ${where}`] : g.status === 'catalog_pending' ? [LEND_STATUS.catalog_pending, g.catalogError, true] : [LEND_STATUS.available, null];
+      return shareRow({ key: `a:${g.grant}`, name: where, sub, subKind: error ? 'error' : null, badge, busy,
+        menu: g.revokedAt === undefined ? [{ label: '撤销', note: '同时断开 TA 正在用的连接', danger: true, run: () => unlend(m, g) }] : null });
+    }),
+    ...[...sh.lending].filter(([key, p]) => key.startsWith('p:') && machines.has(p.machine)).map(([key, p]) => shareRow({ key, name: `${title(p.agent)} · ${machines.get(p.machine)}`,
+      sub: p.error ?? null, subKind: p.error ? 'error' : null, badge: p.error ? ['未授出', 'conflict'] : LEND_STATUS.granting, busy: !p.error,
+      menu: p.error ? [{ label: '移除', run: () => { sh.lending.delete(key); state.menu = null; draw(); } }] : null })),
+  ];
+  return h('div', {}, h('div', { class: 'sub-head' }, '借给 TA 的 Agent', h('span', { class: 'spacer' }),
+    h('button', { class: 'btn quiet small', type: 'button', disabled: !machines.size || sh.agents === null, 'aria-label': '授出 Agent', onclick: () => openLendPicker(m, row) }, '授出…')),
+  h('ul', { class: 'glist' }, sh.agentsProblem ? h('li', { class: 'error g-empty' }, sh.agentsProblem) : sh.agents === null ? emptyRow(row.author ? '正在读取…' : '还没有借给 TA 的 Agent')
+    : rows.length ? rows : emptyRow('还没有借给 TA 的 Agent')));
+}
+// 选一个本机的 Agent、TA 的一台机器：每个组合一行，已借出的不能再选。
+function openLendPicker(m, row) {
+  picker.ctx = { m, row, stage: 'agents' };
+  picker.dialog.heading.textContent = '把 Agent 借给 TA';
+  fill(picker.dialog.body, picker.list);
+  picker.dialog.scrim.hidden = false;
+  drawLendPicker();
+}
+function drawLendPicker() {
+  if (picker.ctx?.stage !== 'agents') return;
+  const { m, row } = picker.ctx, sh = shareOf(m), machines = friendMachines(row);
+  const lent = new Set([...(sh.agents ?? []).filter(g => g.revokedAt === undefined).map(g => `${g.agent} ${g.machine}`),
+    ...[...sh.lending.values()].filter(p => p.agent && !p.error).map(p => `${p.agent} ${p.machine}`)]);
+  const choices = [...(sh.agentTitles ?? [])].flatMap(([agent, name]) => [...machines].map(([machine, where]) => ({ agent, name, machine, where })));
+  fill(picker.list, choices.length ? choices.map(one => {
+    const why = lent.has(`${one.agent} ${one.machine}`) ? '已借给 TA' : '';
+    return h('li', {}, h('button', { class: 'pick', type: 'button', disabled: Boolean(why), onclick: () => { if (!why) lendTo(m, one.agent, one.machine); } },
+      h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, one.name), h('span', { class: 'g-sub truncate' }, `借给 TA 的 ${one.where}`)),
+      why ? h('span', { class: 'why' }, why) : null));
+  }) : emptyRow('本机没有能借出的 Claude SDK 或 Antigravity。'));
+}
+
 // 操作记录的摘要：时间、操作、命令摘要、结局、耗时。
 const duration = ms => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} 秒` : ms < 60_000 ? `${Math.round(ms / 1000)} 秒` : `${Math.round(ms / 60_000)} 分钟`);
 function outcomeOf(row) {
@@ -1058,9 +1152,100 @@ function friendTile(m, row) {
   const meta = row.short ? `@${row.short}` : '密钥未互认';
   return h('li', {}, h('button', { class: 'f-tile', type: 'button', 'aria-label': `${row.title}，${STATUS_TEXT[row.status]}${count > 1 ? `，${count} 条连接` : ''}`, onclick: () => openDetail(m, row) },
     avatar(rowAvatar(row), 'sm'),
-    h('span', { class: 'f-info' }, h('span', { class: 'f-name truncate' }, row.title),
+    h('span', { class: 'f-info' }, h('span', { class: 'f-name truncate' }, accordName({ author: row.author, title: row.title })),
       h('span', { class: 'f-meta truncate' }, count > 1 ? `${meta} · ${count} 条连接${row.status === 'bound' && pending ? `（${pending} 待互认）` : ''}` : meta)),
     h('span', { class: `badge ${row.status}` }, STATUS_TEXT[row.status])));
+}
+
+const sessionSharing = new Map();
+function sharingFor(m) {
+  if (!sessionSharing.has(m.id)) sessionSharing.set(m.id, { list: null, targets: null, target: null, friend: '', busy: false, problem: '' });
+  return sessionSharing.get(m.id);
+}
+
+async function readSessionShares(m) {
+  const sharing = sharingFor(m);
+  try { sharing.list = await ask(m, 'sessions.list'); sharing.problem = ''; }
+  catch (error) { sharing.problem = error.message; }
+  draw();
+}
+
+async function chooseSession(m, target = null) {
+  const sharing = sharingFor(m);
+  sharing.open = true;
+  sharing.target = target;
+  sharing.friend = '';
+  sharing.choosing = true;
+  if (target) { draw(); return; }
+  sharing.busy = true;
+  draw();
+  try { sharing.targets = await ask(m, 'sessions.targets'); sharing.problem = ''; }
+  catch (error) { sharing.problem = error.message; }
+  finally { sharing.busy = false; draw(); }
+}
+
+async function actOnSessionShare(m, operation, input) {
+  const sharing = sharingFor(m);
+  if (sharing.busy) return;
+  sharing.busy = true;
+  sharing.problem = '';
+  draw();
+  try {
+    await ask(m, 'sessions.' + operation, input);
+    if (operation === 'grant') sharing.choosing = false;
+    await readSessionShares(m);
+  } catch (error) { sharing.problem = error.message; }
+  finally { sharing.busy = false; draw(); }
+}
+
+function sessionSharePicker(m, rows, sharing) {
+  const friends = rows.filter(row => row.author && row.channels.some(channel => channel.status === 'bound'));
+  const targets = sharing.targets ?? [];
+  const targetKey = one => one.kind + '/' + one.id;
+  const select = (label, current, choices, changed) => h('label', {}, label,
+    h('select', { 'aria-label': label, onchange: event => { changed(event.target.value); draw(); }, disabled: sharing.busy },
+      h('option', { value: '', selected: !current }, '请选择'),
+      choices.map(([key, title]) => h('option', { value: key, selected: current === key }, title))));
+  return h('div', { class: 'line' },
+    sharing.target && !sharing.targets ? h('span', {}, sharing.target.title || sharing.target.id)
+      : select('会话', sharing.target ? targetKey(sharing.target) : '', targets.map(target => [targetKey(target), target.title]),
+        key => { sharing.target = targets.find(target => targetKey(target) === key) ?? null; }),
+    select('好友', sharing.friend, friends.map(row => [row.author, row.title || shortAuthor(row.author)]), key => { sharing.friend = key; }),
+    h('button', { class: 'pill strong', type: 'button', disabled: sharing.busy || !sharing.friend || !sharing.target,
+      onclick: () => actOnSessionShare(m, 'grant', { friend: sharing.friend, target: sharing.target }) }, '授权只读'),
+    h('button', { class: 'pill', type: 'button', disabled: sharing.busy, onclick: () => { sharing.choosing = false; draw(); } }, '取消'));
+}
+
+function sessionShareSection(m, rows, offline) {
+  const sharing = sharingFor(m);
+  const button = (label, action) => h('button', { class: 'btn quiet small', type: 'button', disabled: offline || sharing.busy, onclick: action }, label);
+  const rowFor = (entry, action) => h('li', { class: 'line' }, h('span', {}, entry.target?.title || entry.target?.id || '会话'), action);
+  const granted = (sharing.list?.granted ?? []).map(entry => rowFor(entry, button('撤销', () => actOnSessionShare(m, 'revoke', { id: entry.id }))));
+  const received = (sharing.list?.received ?? []).map(entry => rowFor(entry, button('打开只读会话', async () => {
+    try { await coda.open('coda://shared-sessions/' + entry.id + '?author=' + encodeURIComponent(entry.from), via(m)); }
+    catch (error) { sharing.problem = error.message; draw(); }
+  })));
+  return h('details', { class: 'session-sharing', open: sharing.open === true, ontoggle: event => {
+    if (event.target.open === (sharing.open === true)) return;
+    sharing.open = event.target.open;
+    if (sharing.open && !offline) void readSessionShares(m);
+    draw();
+  } }, h('summary', {}, '会话共享'), sharing.open ? [
+    h('div', { class: 'line' }, button('授权好友只读…', () => chooseSession(m)), button('刷新', () => readSessionShares(m))),
+    sharing.choosing ? sessionSharePicker(m, rows, sharing) : null,
+    sharing.problem ? h('p', { class: 'error' }, sharing.problem) : null,
+    sharing.list ? [
+      h('h4', {}, '我授出的会话'), h('ul', { class: 'glist' }, granted.length ? granted : emptyRow('暂无')),
+      h('h4', {}, '好友分享给我的会话'), h('ul', { class: 'glist' }, received.length ? received : emptyRow('暂无')),
+    ] : null] : null);
+}
+
+function requestSessionShare(args) {
+  const target = args?.sessionShare, m = members[0];
+  if (!target?.id || !target.kind || !m) return;
+  sharingFor(m).targets = null;
+  void chooseSession(m, target);
+  void readSessionShares(m);
 }
 
 // 每台电脑一节；只有一台时没有节标题，也不重复画身份卡上已有的状态条和「添加好友」。
@@ -1074,9 +1259,10 @@ function drawSection({ member: m, title, offline, rows }) {
       canNet() ? [h('span', { class: 'spacer' }), h('button', { class: 'kebab', type: 'button', title: '网络节点', 'aria-label': '网络节点', disabled: netBusy, onclick: () => openNet(m) }, netIcon())] : null),
     multi && offline ? h('p', { class: 'hint' }, OFFLINE_HINT) : null,
     multi && attention ? statusTiles(m, rows) : null,
-    multi ? h('div', { class: 'line' }, h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(m) }, '添加好友')) : null,
+    multi && state.groupNotice.has(m.id) ? h('p', { class: 'error' }, state.groupNotice.get(m.id)) : null,
+    multi ? h('div', { class: 'line' }, h('button', { class: 'pill', type: 'button', onclick: () => openGroups(m) }, '群聊'), h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(m) }, '添加好友')) : null,
     rows.length ? h('ul', { class: 'friends' }, rows.map(row => friendTile(m, row))) : multi ? null : h('p', { class: 'empty' }, '还没有好友。点上方「添加好友」，粘贴对方发来的邀请即可。'),
-    removalBlock(m));
+    sessionShareSection(m, rows, offline), removalBlock(m));
 }
 
 const page = h('div', { class: 'page' });
@@ -1089,6 +1275,7 @@ function draw() {
   fill(page, ids.map(id => drawHero(id, sections, titles)), sections.map(drawSection));
   if (state.detail) { if (detailRow()) drawDetail(); else closeDialog(); }
   drawPicker();
+  drawLendPicker();
   if (netView) drawNet();
   flushAdd();
 }
@@ -1096,7 +1283,9 @@ function draw() {
 picker.dialog.scrim.hidden = true;
 root.replaceChildren(page, detail.dialog.scrim, invite.dialog.scrim, picker.dialog.scrim, net.dialog.scrim);
 
+loadAccordName(() => { draw(); drawGenerated(); drawAccept(); });
 coda.header({ text: '好友' }).catch(() => {});
 requestAdd(coda.args);
-coda.on('context', ({ args }) => requestAdd(args));
+requestSessionShare(coda.args);
+coda.on('context', ({ args }) => { requestAdd(args); requestSessionShare(args); });
 start();

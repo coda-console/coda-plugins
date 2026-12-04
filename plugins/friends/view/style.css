@@ -252,3 +252,4 @@ h3.sub-head, h4.sub-head { font-size: 1em; }
   .dlg-head { padding-top: 12px; }
   .dlg-body:last-child { padding-bottom: 12px; }
 }
+.line .pill:not(.strong) { background: var(--fill); box-shadow: none; }

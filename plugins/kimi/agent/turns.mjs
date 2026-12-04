@@ -7,7 +7,12 @@
 // first of Coda's prompts' turns that began after it was sent. A prompt whose turn failed is answered with that failure
 // (errors.mjs), which Kimi's ACP answers as `end_turn`. What is said in a goal's turn or a held prompt's is told as
 // this session's updates; a turn from before this agent process (`startedAt`) is another process's and is not told.
+// What a prompt's turn's steps used (the wire's `usage.record`, summed by the turn) is saved with the turn and said once,
+// with the answer of the prompt whose turn it was, when that answer is the ACP's own and follows the turn's end — a held
+// answer, or one that does not pair with a turn of its own, says none (usage.mjs): usage of the ordinary path is told
+// best-effort, and what does not pair is left untold rather than told wrong.
 import { failedAnswer, turnFailure } from './errors.mjs';
+import { sumUsage } from './usage.mjs';
 
 const CONTINUES = '目标未完成前，每轮结束后自动继续';
 // How Kimi's ACP answers a turn that ended so.
@@ -17,8 +22,10 @@ export class KimiTurns {
   constructor({ sessionId, startedAt = 0 }) {
     this.sessionId = sessionId; this.startedAt = startedAt;
     // The goal as told ({ id, active, state, turn, failure }) and as the wire last left it. Main turns going, those whose content is
-    // told, the last Coda prompt's turn seen, and the prompts held.
+    // told, the last Coda prompt's turn seen, the prompts held, and what each user turn's steps used (by its id), told
+    // once with the answer of the prompt whose turn it was (take).
     this.goal = null; this.latest = null; this.going = new Set(); this.telling = new Set(); this.user = null; this.held = [];
+    this.spent = new Map();
     // The id of the compaction going, told as `compaction_update` (docs/agent-protocol.md): Kimi's ACP says it in text only.
     this.compaction = null;
   }
@@ -39,6 +46,7 @@ export class KimiTurns {
       else if (entry.type === 'turn') this.begin(entry, told);
       else if (entry.type === 'ended') this.end(entry, told);
       else if (entry.type === 'compaction') this.compact(entry, told);
+      else if (entry.type === 'usage') this.spent.set(entry.turnId, sumUsage(this.spent.get(entry.turnId), entry.usage));
       else if (entry.type === 'update' && this.telling.has(entry.turnId)) told.push(update(this.sessionId, entry.update));
     }
     return told;
@@ -81,6 +89,8 @@ export class KimiTurns {
       this.telling.add(turnId);
       this.say(told, 'handling');
     } else if (kind === 'user') {
+      // The turn before this one can no longer be any answer's (take reads the last turn only): what it used is let go.
+      this.spent.delete(this.user?.turnId);
       this.user = { turnId, time, ended: false, claimed: false, failure: null };
       const held = this.held.find(h => h.turnId === undefined && h.sentAt <= time);
       if (held) { held.turnId = turnId; this.user.claimed = true; this.telling.add(turnId); }
@@ -103,6 +113,17 @@ export class KimiTurns {
   failure(sentAt) {
     const user = this.user;
     return user && !user.claimed && user.ended && user.time >= sentAt ? user.failure : null;
+  }
+  // What the turn of the prompt sent at `sentAt` used, once that turn ended so; null otherwise. For an answer not held —
+  // a held one is told by the files, not by the ACP that answers, and says none. Taken once: the usage itself is
+  // consumed, the turn's own state (hold's and failure's `claimed`) left exactly as it was. A turn the answer cannot
+  // pair with its own says none.
+  take(sentAt) {
+    const user = this.user;
+    if (!user || user.claimed || !user.ended || user.time < sentAt) return null;
+    const usage = this.spent.get(user.turnId) ?? null;
+    this.spent.delete(user.turnId);
+    return usage;
   }
   // The goal's turn is over: it waits for the next, or ends, and the goal that replaced it is told.
   settle(told) {
@@ -131,7 +152,7 @@ export class KimiTurns {
     const told = [];
     if (this.compaction) this.compact({ phase: 'cancel' }, told);
     if (open(this.goal)) { this.goal.turn = undefined; this.say(told, 'failed'); }
-    this.going.clear(); this.telling.clear(); this.user = null;
+    this.going.clear(); this.telling.clear(); this.user = null; this.spent.clear();
     return [...told, ...this.held.splice(0).map(held => held.answer)];
   }
 }

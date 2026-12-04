@@ -29,17 +29,17 @@ export const deferred = () => { const d = {}; d.promise = new Promise((resolve, 
 
 // 装好 window / document / 全局 message 目标，再加载页面；返回读写页面的小工具。每次都是一份新的页面实例。
 export async function openPage(t, path, coda) {
-  const root = new FakeNode('div'), target = new EventTarget();
+  const root = new FakeNode('div'), target = new EventTarget(), intervals = [];
   const saved = Object.fromEntries(['window', 'document', 'addEventListener', 'removeEventListener', 'setInterval'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   Object.assign(globalThis, {
-    window: { coda }, document: { getElementById: () => root, createElement: tag => new FakeNode(tag), createElementNS: (ns, tag) => Object.assign(new FakeNode(tag), { namespaceURI: ns }), visibilityState: 'visible' },
-    addEventListener: (...args) => target.addEventListener(...args), removeEventListener: (...args) => target.removeEventListener(...args), setInterval: () => 0,
+    window: { coda }, document: { head: new FakeNode('head'), getElementById: () => root, createElement: tag => new FakeNode(tag), createElementNS: (ns, tag) => Object.assign(new FakeNode(tag), { namespaceURI: ns }), visibilityState: 'visible' },
+    addEventListener: (...args) => target.addEventListener(...args), removeEventListener: (...args) => target.removeEventListener(...args), setInterval: fn => { intervals.push(fn); return 0; },
   });
   t.after(() => { for (const [k, d] of Object.entries(saved)) if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; });
   await import(`${new URL(`../../${path}`, import.meta.url).href}?page=${++loaded}`);
   const all = (pred, node = root, found = []) => { if (pred(node)) found.push(node); for (const c of node.children) if (typeof c !== 'string') all(pred, c, found); return found; };
   return {
-    root, all,
+    root, all, intervals,
     text: () => root.textContent,
     button: label => all(n => n.tag === 'button' && n.textContent === label)[0],
     reply: (data, machine) => target.dispatchEvent(Object.assign(new Event('message'), { data, machine })),

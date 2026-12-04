@@ -8,7 +8,8 @@
 // (delete.mjs; checked on 1.0.77): Coda's probes (session/new, then gone) leave no empty sessions in Grok's history.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { grokBinary } from '../scripts/ask.mjs';
+import { writeSync } from 'node:fs';
+import { grokTool } from '../scripts/ask.mjs';
 import { deleteSession } from './delete.mjs';
 import { describeExit, endedError } from './exit.mjs';
 import { ASK, questionForm } from './questions.mjs';
@@ -16,7 +17,13 @@ import { promptUsage } from './usage.mjs';
 
 const modes = [{ id: 'auto', name: '自动审批', _meta: { coda: { shortName: '自动审批' } } },
   { id: 'always-approve', name: '全部放行', _meta: { coda: { shortName: '全部放行' } } }];
-const binary = grokBinary() ?? 'grok';
+// The Grok CLI is the one Coda found on this machine (the `grok` tool of `contributes.tools`) and passes as CODA_TOOLS; without it
+// the entry does not look for one of its own.
+const binary = grokTool();
+if (!binary) {
+  writeSync(2, 'Coda 没有交来 Grok CLI 的路径：环境变量 CODA_TOOLS 缺失、不是 JSON，或没有 grok 这一项\n');
+  process.exit(1);
+}
 const grok = spawn(binary, ['agent', '--no-leader', 'stdio'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let stderr = '';
 grok.stderr.on('data', chunk => { process.stderr.write(chunk); stderr = (stderr + chunk).slice(-2048); });

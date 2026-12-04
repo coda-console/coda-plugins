@@ -58,7 +58,7 @@ const PROBLEMS = {
 export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages, now = Date.now, timers = globalThis, pollMs = POLL_MS, ackMs = ACK_MS } = {}) {
   let stopped = false, timer = null, ticking = Promise.resolve(), queued = null, self = null, markReady;
   const ready = new Promise(resolve => { markReady = resolve; });
-  // 代理记录 key → { holder, grant, grantee, spec, stem（`<机器名>@<昵称>`）, tail（完整尾号）, title（空间里登记着这一授权的那条代理记录的名字，没有是 null）,
+  // 代理记录 key → { holder, grant, grantee, spec, stem（`<机器名>@<昵称>`）, tail（完整尾号）, machineName（签名授权里的机器名）, ownerAuthor（派生昵称的公钥；这两项重启后读回的没有）, title（空间里登记着这一授权的那条代理记录的名字，没有是 null）, titleTail（那条记录的完整尾号）,
   //   offered（授权记录说可用）, present（上一遍按此刻的作者与通道核对合格）}。
   const known = new Map();
   const waiters = new Set(); // 正在等回答的调用
@@ -143,7 +143,7 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
   // 代理记录名的主干 `<机器名>@<公钥昵称>` 与完整尾号：公钥是好友表这一行存下的作者，没有时用机器钥匙。
   function stemOf(machineName, friend) {
     const author = isAuthor(friend.author) ? friend.author : friend.machine;
-    return { stem: `${machineName}@${nicknameOf(author) || shortAuthor(author)}`, tail: tailOf(author) };
+    return { stem: `${machineName}@${nicknameOf(author) || shortAuthor(author)}`, tail: tailOf(author), machineName, ownerAuthor: author };
   }
 
   async function retracted({ holder, grant }) {
@@ -171,10 +171,12 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
         self ??= written?.owner ?? null;
       }
       grant.title = grant.spec.name;
+      grant.titleTail = grant.tail;
       if (!(self && others.some(entry => entry.owner < self))) return;
     }
     if (existing || keep) await coda.delete({ kind: PROTOCOL, key });
     grant.title = others.length ? winner().spec.name : null;
+    grant.titleTail = others.length ? winner().labels?.[LABEL_TAIL] ?? null : null;
   }
 
   // ---- exec ----
@@ -368,13 +370,23 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
   // 名字取空间里登记着这一授权的那条代理记录的（去重让给别的机器的，取那台的；哪儿都没登记是 null）。
   // 状态：available 可用，或 PROBLEMS 里的原因（off、channel、author、sign）。`restrict` 是授权的范围（仅限目录的才有，没有是整台机器），只用来展示；
   // 重启后授权记录还没重新读到的行（status 是 channel）没有它。
+  // 页面要给好友身份片段上统一昵称样式：machineName、ownerAuthor、ownerTitle（name 里 `<machineName>@` 之后的部分，与 name 严格一致）三项齐全才带，
+  // 重启后读不到拆分信息、或 name 沿用的不是这个机器名的，一项都不带，页面照旧显示 name。
   async function list({ friend } = {}) {
     if (friend !== undefined && !isAuthor(friend)) throw fail('invalid_input', 'friend 须是好友的公钥（ed25519:…）');
     await ready;
     const me = await identity(), holders = new Set(me.friends.filter(one => friend === undefined || one.author === friend).map(one => one.machine));
     return [...known].filter(([, grant]) => friend === undefined || holders.has(grant.holder))
       .map(([key, grant]) => ({ key, grant: grant.grant, holder: grant.holder, name: grant.title, os: grant.spec.os, user: grant.spec.user, status: problemOf(grant, me) ?? 'available',
-        ...(grant.restrict ? { restrict: grant.restrict } : {}) }));
+        ...(grant.restrict ? { restrict: grant.restrict } : {}), ...ownerParts(grant) }));
+  }
+
+  // 名字沿用别家登记的那条时，要它的完整尾号与本机这一行的相同（尾号与公钥一一对应），才说明名字里的好友身份就是 ownerAuthor。
+  // 好友身份片段（昵称#尾号）不含 `@`，最后一个 `@` 才是它与机器名的分界；机器名自带 `@` 又被改名时，沿用的旧名会在这里对不上。
+  function ownerParts({ machineName, ownerAuthor, title, tail, titleTail }) {
+    const at = title?.lastIndexOf('@');
+    return machineName && ownerAuthor && at > 0 && at === machineName.length && title.slice(0, at) === machineName && titleTail && titleTail === tail
+      ? { machineName, ownerAuthor, ownerTitle: title.slice(at + 1) } : {};
   }
 
   // ---- 请求的撤回 ----

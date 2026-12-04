@@ -4,7 +4,7 @@
   "displayName": "Token 消耗榜",
   "description": "看本机的 Token 用量，并和好友比一比（默认向好友分享，可关闭）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.12.0",
+  "version": "0.12.6",
   "categories": [
     "Skills 与工具"
   ],
@@ -89,7 +89,7 @@
               "type": "array",
               "items": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" }
             },
-            "source": { "enum": ["litellm", "builtin"] },
+            "source": { "enum": ["litellm", "builtin", "models.dev"] },
             "fetchedAt": { "type": ["integer", "null"], "minimum": 0 },
             "models": {
               "type": "object",
@@ -139,7 +139,7 @@
             },
             {
               "title": "型号价格",
-              "description": "这台机器查到的型号价格（美元每百万 Token，按 input、output、cacheRead、cacheWrite 顺序），只含这台榜单上出现过的型号（本机用量与镜像记录里的型号名）；source 是价目表来源（litellm 是 LiteLLM 公开价目表的官方厂商条目，builtin 是插件内置快照），fetchedAt 是拉到价目表的时刻（毫秒，内置快照为 null）；不含用量，也不发给好友，金额由读的一方按它折算。",
+              "description": "这台机器查到的型号价格（美元每百万 Token，按 input、output、cacheRead、cacheWrite 顺序），只含这台榜单上出现过的型号（本机用量与镜像记录里的型号名）；source 是价目表来源（litellm 是 LiteLLM 公开价目表，builtin 是插件内置快照，models.dev 是补充价目表），fetchedAt 是拉到价目表的时刻（毫秒，内置快照为 null）；不含用量，也不发给好友，金额由读的一方按它折算。",
               "required": ["record", "source", "fetchedAt", "models"],
               "properties": {
                 "record": { "const": "prices" }

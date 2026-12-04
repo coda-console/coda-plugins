@@ -3,6 +3,7 @@
 // the same. When Coda's input closes or a signal stops the entry, nothing is said.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -27,14 +28,14 @@ process.stdin.on('data', chunk => {
   }
 });`;
 
-// Starts the entry on that CLI and prompts it: the entry's process, and the prompt's reply to come.
+// Starts the entry on that CLI, which Coda hands over in CODA_TOOLS, and prompts it: the entry's process, and the prompt's reply to come.
 async function prompted(t, exit, say = false) {
-  const home = await mkdtemp(join(tmpdir(), 'kimi-exit-')), cli = join(home, '.kimi-code/bin/kimi'), script = join(home, 'fake.mjs');
+  const home = await mkdtemp(join(tmpdir(), 'kimi-exit-')), cli = join(home, 'bin/kimi'), script = join(home, 'fake.mjs');
   await mkdir(dirname(cli), { recursive: true });
   await writeFile(script, fake);
   await writeFile(cli, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(script)} "$@"\n`); await chmod(cli, 0o755);
   const peer = new AgentProcess({ command: `exec ${quote(process.execPath)} ${quote(join(pluginDir('kimi'), 'agent/entry.mjs'))}`, cwd: home,
-    env: { ...process.env, HOME: home, KIMI_EXIT: exit, ...(say ? { KIMI_SAY: '1' } : {}), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('kimi') } });
+    env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ kimi: cli }), KIMI_EXIT: exit, ...(say ? { KIMI_SAY: '1' } : {}), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('kimi') } });
   t.after(async () => { await peer.terminate(2000); peer.kill(); await rm(home, { recursive: true, force: true }); });
   const request = (method, params) => peer.request(method, params, { timeout: 10_000 });
   await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
@@ -66,4 +67,42 @@ for (const [name, stop] of [['its input closing', peer => peer.child.stdin.end()
     await peer.exited;
     assert.equal(await settled, 'unanswered', peer.stderr);
     assert.doesNotMatch(peer.stderr, /意外退出/);
+  });
+
+// The entry starts the CLI Coda hands over, never one it finds itself: one in ~/.kimi-code/bin is not run, and with nothing handed
+// over, or not in a way that names one, the entry says so and ends, starting no CLI.
+const entryEnv = (home, tools) => {
+  const env = { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('kimi') };
+  delete env.CODA_TOOLS;
+  if (tools !== undefined) env.CODA_TOOLS = tools;
+  return env;
+};
+const entryAt = (home, tools) => new AgentProcess({ command: `exec ${quote(process.execPath)} ${quote(join(pluginDir('kimi'), 'agent/entry.mjs'))}`, cwd: home, env: entryEnv(home, tools) });
+
+test('the entry starts the CLI in CODA_TOOLS, not the one in ~/.kimi-code/bin', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'kimi-tools-')), chosen = join(home, 'chosen/kimi'), script = join(home, 'fake.mjs');
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(dirname(chosen), { recursive: true }); await mkdir(join(home, '.kimi-code/bin'), { recursive: true });
+  await writeFile(join(home, '.kimi-code/bin/kimi'), `#!/bin/sh\n: > ${quote(join(home, 'home-ran'))}\n`, { mode: 0o755 });
+  await writeFile(script, `process.stdin.on('data', chunk => { for (const line of String(chunk).split('\\n').filter(Boolean)) { const m = JSON.parse(line);
+  if ('id' in m) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {}, args: process.argv.slice(2) } }) + '\\n'); } });`);
+  await writeFile(chosen, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(script)} chosen "$@"\n`, { mode: 0o755 });
+  const peer = entryAt(home, JSON.stringify({ kimi: chosen }));
+  t.after(async () => { await peer.terminate(2000); peer.kill(); });
+  const reply = await peer.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeout: 10_000 });
+  assert.deepEqual(reply.result.args, ['chosen', 'acp']);
+  assert.equal(existsSync(join(home, 'home-ran')), false);
+});
+
+for (const [why, tools] of [['not set', undefined], ['not JSON', 'not json'], ['without kimi', '{"git":"/usr/bin/git"}'], ['an empty path', '{"kimi":""}']])
+  test(`the entry says Coda did not hand over the CLI and starts none when CODA_TOOLS is ${why}`, async t => {
+    const home = await mkdtemp(join(tmpdir(), 'kimi-none-')), ran = join(home, 'ran');
+    t.after(() => rm(home, { recursive: true, force: true }));
+    await mkdir(join(home, '.kimi-code/bin'), { recursive: true });
+    await writeFile(join(home, '.kimi-code/bin/kimi'), `#!/bin/sh\n: > ${quote(ran)}\n`, { mode: 0o755 });
+    const peer = entryAt(home, tools);
+    t.after(async () => { await peer.terminate(2000); peer.kill(); });
+    assert.equal((await peer.exited).code, 1);
+    assert.match(peer.stderr, /Coda 没有交来 Kimi CLI 的路径.*CODA_TOOLS/);
+    assert.equal(existsSync(ran), false);
   });

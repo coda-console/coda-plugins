@@ -40,11 +40,11 @@ test('a login is the keychain entry being there; a keychain that cannot be asked
   assert.deepEqual(asked.find(a => a[0] === 'secret-tool'), ['secret-tool', ['lookup', 'service', 'gemini', 'username', 'antigravity'], ['ignore', 'ignore', 'pipe']]);
 });
 
-// A machine's home with an Antigravity CLI where its installer puts it (`version`: what `--version` prints; none for no CLI),
+// A machine's home with an Antigravity CLI in ~/.local/bin, which Coda hands over in CODA_TOOLS unless `handedOver` is false (`version`: what `--version` prints; none for no CLI),
 // and a keychain that has the login entry or not. `usage`: what `agy -p /usage --output-format json` prints (the real report
 // of agy 1.5.9, without an account in it, unless given) and `usageExit` its exit code.
 const report = JSON.parse(await readFile(new URL('usage.json', import.meta.url), 'utf8'));
-async function machine(t, { version = '1.5.20', login = true, usage = JSON.stringify(report), usageExit = 0 } = {}) {
+async function machine(t, { version = '1.5.20', login = true, usage = JSON.stringify(report), usageExit = 0, handedOver = true } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'coda-antigravity-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   await mkdir(join(home, '.local/bin'), { recursive: true });
@@ -57,7 +57,10 @@ cat "${home}/usage.json"
 exit ${usageExit}
 `, { mode: 0o755 });
   await writeFile(join(home, 'keychain', keychain), `#!/bin/sh\nexit ${login ? 0 : process.platform === 'darwin' ? 44 : 1}\n`, { mode: 0o755 });
-  return { home, env: pluginEnv('antigravity', { HOME: home, PATH: `${join(home, 'keychain')}:/usr/bin:/bin` }) };
+  const env = pluginEnv('antigravity', { HOME: home, PATH: `${join(home, 'keychain')}:/usr/bin:/bin` });
+  delete env.CODA_TOOLS;
+  if (version && handedOver) env.CODA_TOOLS = JSON.stringify({ agy: join(home, '.local/bin/agy') });
+  return { home, env };
 }
 
 test('the type shows nothing without a login, and the quota of each model group and the CLI\'s version with one', async t => {
@@ -145,7 +148,7 @@ function readingAt(spent) {
   const io = { now: () => clock,
     ask: (binary, timeout) => { asks.push(['version', timeout]); clock += spent; return { status: 0, stdout: '1.5.20\n' }; },
     report: (binary, run, timeout) => { asks.push(['usage', timeout]); return report; } };
-  return { got: reading('agy', 25_000, '1.5.20', io), asks };
+  return { got: reading('agy', 25_000, io), asks };
 }
 
 test('the version and the quota are given what is left of the reading time, and no quota is asked for when too little is left', () => {
@@ -160,11 +163,11 @@ test('the version and the quota are given what is left of the reading time, and 
   const late = readingAt(22_000);
   assert.deepEqual(late.asks, [['version', 24_000]]);
   assert.deepEqual(late.got, { version: '1.5.20', failure: '读取超时' });
-  // A CLI too old is not asked for a quota, and one that cannot say its version has none.
-  assert.deepEqual(reading('agy', 25_000, '1.5.20', { now: () => 0, ask: () => ({ status: 0, stdout: '1.5.19' }) }), { version: '1.5.19', tooOld: true });
-  assert.deepEqual(reading('agy', 25_000, '1.5.20', { now: () => 0, ask: () => ({ status: 1 }) }), { version: null });
+  // A CLI that cannot say its version has none; one of any version that can is asked.
+  assert.deepEqual(reading('agy', 25_000, { now: () => 0, ask: () => ({ status: 1 }) }), { version: null });
+  assert.deepEqual(reading('agy', 25_000, { now: () => 0, ask: () => ({ status: 0, stdout: '1.5.19' }), report: () => report }), { version: '1.5.19', report });
   // A report that fails is the reason.
-  assert.deepEqual(reading('agy', 25_000, '1.5.20', { now: () => 0, ask: () => ({ status: 0, stdout: '1.5.20' }), report: () => { throw new Error('boom'); } }), { version: '1.5.20', failure: 'boom' });
+  assert.deepEqual(reading('agy', 25_000, { now: () => 0, ask: () => ({ status: 0, stdout: '1.5.20' }), report: () => { throw new Error('boom'); } }), { version: '1.5.20', failure: 'boom' });
 });
 
 test('a report of more groups than a reading lists values is cut to 7, the version still the last, and its words to the limit', async t => {
@@ -180,14 +183,19 @@ test('a report of more groups than a reading lists values is cut to 7, the versi
   assert.equal(resource.error, undefined);
 });
 
-test('a login with a CLI that is old or gone is shown with what to do, and the sign-in is still in the record, offering the install', async t => {
+// Whether a CLI is new enough is Coda's to judge, which it does before the agent starts: the record asks any CLI it is handed.
+test('a login with a CLI of an old version is shown as with any, and one that Coda did not hand over is a row saying so, and the sign-in is still in the record, offering the install', async t => {
   const old = await record((await machine(t, { version: '1.5.19' })).env);
-  assert.match(old.spec.resources[0].error, /低于所需的 1\.5\.20/);
-  assert.deepEqual(old.spec.resources[0].values.map(v => v.label), ['CLI 版本'], 'no quota is asked of a CLI too old');
-  assert.deepEqual([old.spec.signIn.installed, old.spec.signIn.installable], [false, true]);
-  const gone = await record((await machine(t, { version: '' })).env);
-  assert.deepEqual(gone.spec.resources, [{ name: 'Antigravity', values: [], buttons: [], error: '这台机器上找不到 Antigravity CLI，请在运行机重新安装' }]);
-  assert.equal(gone.spec.signIn.installed, false);
+  assert.deepEqual(old.spec.resources[0].values.map(v => v.label).at(-1), 'CLI 版本');
+  assert.equal(old.spec.resources[0].values.length, 5, 'its quota is asked');
+  assert.equal(old.spec.resources[0].error, undefined);
+  assert.deepEqual([old.spec.signIn.installed, old.spec.signIn.installable], [true, true]);
+  // None handed over, with a CLI in ~/.local/bin that is not looked for, or none at all.
+  for (const options of [{ handedOver: false }, { version: '' }]) {
+    const gone = await record((await machine(t, options)).env);
+    assert.deepEqual(gone.spec.resources, [{ name: 'Antigravity', values: [], buttons: [], error: '这台机器上找不到 Antigravity CLI，用「···」里的「重新登录」安装' }], JSON.stringify(options));
+    assert.equal(gone.spec.signIn.installed, false);
+  }
 });
 
 test('a CLI that cannot say its version fails the command with the reason, also after a reading that went well', async t => {
@@ -197,12 +205,11 @@ test('a CLI that cannot say its version fails the command with the reason, also 
   await assert.rejects(record(m.env), { message: /^读不出 Antigravity CLI 的版本（.*\.local\/bin\/agy）$/ });
 });
 
-test('the sign-in counts the CLI as installed only when it is new enough', async t => {
-  for (const [version, expected] of [['1.5.20', true], ['1.6.0', true], ['1.5.19', false], ['1.5.9', false], ['', false]])
-    assert.equal((await record((await machine(t, { version })).env)).spec.signIn.installed, expected, version);
-  // Also without a login, where the quota is not read: the CLI is asked its version alone.
-  for (const [version, expected] of [['1.5.20', true], ['1.5.19', false], ['', false]])
-    assert.equal((await record((await machine(t, { version, login: false })).env)).spec.signIn.installed, expected, `${version} without a login`);
+test('the sign-in counts the CLI as installed when Coda hands one over, with a login or without', async t => {
+  for (const [options, expected] of [[{}, true], [{ version: '1.5.19' }, true], [{ handedOver: false }, false], [{ version: '' }, false]]) {
+    assert.equal((await record((await machine(t, options)).env)).spec.signIn.installed, expected, JSON.stringify(options));
+    assert.equal((await record((await machine(t, { ...options, login: false })).env)).spec.signIn.installed, expected, `${JSON.stringify(options)} without a login`);
+  }
 });
 
 test('a keychain that cannot be asked fails the command with the reason, also after a reading that went well: it is not a sign-out', async t => {

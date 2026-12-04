@@ -4,6 +4,7 @@
 //   <stateDir>/<memoryDir>/LOG.txt       只追加、永不编辑的日志，每条 LOG_REC 字节
 //   <stateDir>/<memoryDir>/TREE/<size>   块大小为 size（2、4、8…）那一层的摘要，每条 TREE_REC 字节
 //   <stateDir>/<memoryDir>/config        可选，手写的尺寸覆盖；本引擎从不生成、从不改写它
+//   <stateDir>/<memoryDir>/REPO          这份日志确认属于的 Git 仓库来源（摘要），首次确认时由 repoBind 写下，之后不改
 // 旧版（0.2.x）把同样的三样放在研究仓检出目录的 <repoDir>/<设置里的 memoryDir>/；它们只在项目级 LOG.txt 还不存在时被读一次、
 // 原样复制进项目级目录（importLegacy），之后不再碰，也从不写研究仓。
 //
@@ -36,7 +37,7 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { copyFile, lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { CONFIG_FILE, KNOBS, LOG_FILE, LOG_REC, TREE_DIR, TREE_REC, fail } from './definitions.mjs';
 import { blockLabel, checkText, decodeLog, decodeTree, encodeLog, encodeTree, parseConfig } from './optmem.mjs';
@@ -59,6 +60,7 @@ import { normalizeMemoryDir } from './settings.mjs';
 // Store 对外保留调用方给的路径。每次访问都以打开时的真实根目录重新验证记忆目录，
 // 避免在两次调用之间被改指到根目录之外的链接仍能读写。
 const repoRoots = new WeakMap();
+const REPO_FILE = 'REPO', REPO_KEY = /^[0-9a-f]{32}\n$/;
 const SCAN_RECORDS = 256;
 const { O_RDONLY, O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK } = constants;
 
@@ -368,6 +370,74 @@ export async function logAppend(store, lock, date, text) {
 }
 
 /**
+ * 项目级 LOG.txt 是否已存在（空文件也算）。只读。共享仓靠它表示「持有端已检查过旧仓内记忆」。
+ * @param {Store} store
+ * @returns {Promise<boolean>}
+ * @throws store_corrupt  LOG.txt 不是普通文件
+ */
+export async function logExists(store) {
+  return !!(await logFile(store)).info;
+}
+
+/**
+ * 在项目级 LOG.txt 还不存在时独占建出一个空文件，表示这个项目已在持有端检查过旧仓内记忆（无旧记忆，或已导入）；
+ * 已存在什么都不改。调用方须已确认没有待导入的旧记忆（legacyPending 为 false）。第一行 assert(lock?.held)（I7）。
+ * @param {Store} store
+ * @param {ProjectLock} lock  锁凭证
+ * @returns {Promise<void>}
+ * @throws store_corrupt  LOG.txt 不是普通文件
+ */
+export async function logPrepare(store, lock) {
+  assert(lock?.held);
+  const file = await logFile(store);
+  if (!file.info) await appendRecord(file, null, 0, 0, Buffer.alloc(0), { prepared: true });
+}
+
+/**
+ * 这份日志确认属于的仓库来源摘要（32 位小写十六进制）；还没确认过为 null。只读。
+ * @param {Store} store
+ * @returns {Promise<string | null>}
+ * @throws store_corrupt  REPO 不是普通文件，或内容不是一行摘要
+ */
+export async function repoGet(store) {
+  const file = await entry(await memoryDirectory(repoRoots.get(store), store.rel), REPO_FILE);
+  await using handle = await openExisting(file);
+  if (!handle) return null;
+  const text = await handle.readFile({ encoding: 'utf8' });
+  if (!REPO_KEY.test(text)) throw fail('store_corrupt', `${file.rel} 不是仓库来源的摘要`);
+  return text.trim();
+}
+
+/**
+ * 还没确认过归属时写下 repo：先在暂存文件里完整写入，再原子发布（store.mjs 的既有做法，同 importLegacy 与
+ * 设置落盘）：中断只丢暂存，REPO 要么没有、要么整份可读，可原样重试；已有有效归属就原样返回已有的：
+ * 归属一经写下不改、不可覆盖。第一行 assert(lock?.held)（I7）。调用方须已确认日志非空，记忆目录因此已存在。
+ * @param {Store} store
+ * @param {ProjectLock} lock  锁凭证
+ * @param {string} repo       仓库来源摘要
+ * @returns {Promise<string>} 生效的归属
+ * @throws store_corrupt  REPO 不是普通文件或内容不是一行摘要：人工处理，不覆盖重建
+ */
+export async function repoBind(store, lock, repo) {
+  assert(lock?.held);
+  assert(REPO_KEY.test(`${repo}\n`));
+  const bound = await repoGet(store);
+  if (bound !== null) return bound;
+  const file = await entry(await memoryDirectory(repoRoots.get(store), store.rel), REPO_FILE);
+  if (!file.info) await mkdir(dirname(file.path), { recursive: true }); // 首条之前归属先落：目录随归属建出，条目随后就到
+  const temp = join(dirname(file.path), `.${REPO_FILE}.${randomBytes(4).toString('hex')}.tmp`);
+  try {
+    await using handle = await open(temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW);
+    await handle.writeFile(`${repo}\n`);
+    await handle.sync();
+    await rename(temp, file.path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+  return repo;
+}
+
+/**
  * 写下块 [lo, hi) 的摘要（I9）；第一行 assert(lock?.held)（I7）。
  * 只在这一层的条数恰为 lo / size 时追加一条（先截掉残尾，必要时建 TREE 目录）并 fsync，返回 true；
  * 条数不是 lo / size 时什么都不改，返回 false：这一块已被别人建了，或它前面的块被忘掉了。
@@ -480,22 +550,26 @@ export async function legacyPending(store, repoDir, memoryDir) {
 /**
  * 把旧仓内记忆的 LOG.txt、TREE/、config 原样复制进项目级记忆目录；第一行 assert(lock?.held)（I7）。
  * 没有待导入的（项目级 LOG.txt 已在，或旧目录没有 LOG.txt）返回 false，什么都不改；导入了返回 true。
+ * 给了 repo（调用方本次已确认的仓库来源摘要）时，把它作为 REPO 一并写进暂存目录，随整份记忆原子发布：
+ * 首条日志可见时其已知来源同时可见，发布中断两样都没有、可原样重试（0.4 旧库不带 REPO，不会冲突）。
  * 不写、不删研究仓里的任何东西。
  * @param {Store} store
  * @param {ProjectLock} lock
  * @param {string} repoDir
  * @param {string} memoryDir
+ * @param {string | null} [repo]  随导入发布的仓库来源摘要；null 只导日志不写归属
  * @returns {Promise<boolean>}
  * @throws store_corrupt   旧记忆里的条目类型不对，或日志不是本引擎写出的形状
  * @throws config_invalid  旧记忆的 config 写错了
  * @throws memory_dir_not_empty  项目级记忆目录里已有文件（但没有 LOG.txt）：不动它，也不导入
  * @throws memory_dir_*    同 legacyPending
  */
-export async function importLegacy(store, lock, repoDir, memoryDir) {
+export async function importLegacy(store, lock, repoDir, memoryDir, repo = null) {
   assert(lock?.held);
   if (!await legacyPending(store, repoDir, memoryDir)) return false;
   const old = await openStore(repoDir, memoryDir, { wakeLines: KNOBS.WAKE_LINES });
-  for await (const _ of logScan(old, await logCount(old))) { /* 逐条解码：损坏的日志不带进项目级目录 */ }
+  const total = await logCount(old);
+  for await (const _ of logScan(old, total)) { /* 逐条解码：损坏的日志不带进项目级目录 */ }
   const source = await memoryDirectory(repoRoots.get(old), old.rel), tree = await entry(source, TREE_DIR, true);
   const target = await memoryDirectory(repoRoots.get(store), store.rel), stage = `${target.path}.import-${randomBytes(4).toString('hex')}`;
   try {
@@ -507,6 +581,8 @@ export async function importLegacy(store, lock, repoDir, memoryDir) {
     for (const name of [CONFIG_FILE, LOG_FILE]) {
       if ((await entry(source, name)).info) await copyFile(join(source.path, name), join(stage, name));
     }
+    // 有效但零条的旧 LOG（如 0.4 开放时建的空标记）不锁来源：目录换 origin 后新仓可正常首写。
+    if (repo !== null && total > 0) await writeFile(join(stage, REPO_FILE), `${repo}\n`);
     // 记忆目录不存在或是空目录才发布；里面已有任何东西（如手写的 config）就不动它，也不导入。
     await rmdir(target.path).catch(error => {
       if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') throw fail('memory_dir_not_empty', `${store.rel} 里已有文件但没有 LOG.txt，无法导入旧记忆；请手工处理（移走或删掉这些文件）后再调用`);

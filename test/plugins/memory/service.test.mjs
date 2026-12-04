@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { ENTRY_MAX, LOG_REC, TREE_REC } from '../../../plugins/memory/lib/definitions.mjs';
 import { decodeLog, encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
 import { memoryRel, projectDir, safeProjectId } from '../../../plugins/memory/lib/queue.mjs';
-import { forget, nap, note, recall, wake, zoom } from '../../../plugins/memory/lib/service.mjs';
+import { forget, nap, note, owner, recall, wake, zoom } from '../../../plugins/memory/lib/service.mjs';
 import { readSettings } from '../../../plugins/memory/lib/settings.mjs';
 import { fileHash, snapshot, temporary } from './helpers.mjs';
 
@@ -79,6 +79,35 @@ test('空库提示第一条的记法；首条以本机日期写入并逐字读�
   assert.deepEqual(await note(w.ctx, { text: `  ${text}  ` }), { id: 0, total: 1, date });
   assert.deepEqual(await wake(w.ctx), { awake: true, total: 1, snapshot: 1, part: 1, parts: 1, text: raw(0, text) });
   assert.deepEqual(await nap(w.ctx), { done: true });
+});
+
+test('owner 报告条数与归属：空库无归属也不建目录；非空首次带 repo 在锁内写下，之后不改、以原值为准', async t => {
+  const w = workspace(t);
+  assert.deepEqual(await owner(w.ctx), { total: 0, repo: null }); // 空库：不建任何东西
+  assert.equal(existsSync(w.dir), false);
+  await note(w.ctx, { text: '第一条' });
+  assert.deepEqual(await owner(w.ctx), { total: 1, repo: null }); // 没给 repo 就不写归属
+  assert.equal(existsSync(join(w.dir, 'REPO')), false);
+  const digest = 'c'.repeat(32);
+  assert.deepEqual(await owner(w.ctx, digest), { total: 1, repo: digest }); // 首次确认：锁内独占写下
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`);
+  assert.deepEqual(await owner(w.ctx), { total: 1, repo: digest });
+  assert.deepEqual(await owner(w.ctx, 'd'.repeat(32)), { total: 1, repo: digest }); // 归属一经写下不改，换摘要也返回原值
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`);
+});
+
+test('note 首写带 repo 时在同一把项目锁内持久化归属：不靠之后的扫描；换来源的续写被挡、不带 repo 的写照常', async t => {
+  const w = workspace(t), digest = 'e'.repeat(32);
+  assert.equal((await note({ ...w.ctx, repo: digest }, { text: '第一条' })).id, 0);
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`); // 条目与归属同一次调用落盘
+  // 换一个来源再记：既有归属与本次确认不同，不写入、不改归属（原仓的日志不交给别的来源续写）。
+  await assert.rejects(note({ ...w.ctx, repo: 'f'.repeat(32) }, { text: '换个来源' }), { code: 'repo_mismatch' });
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`);
+  assert.equal(readFileSync(w.log).length, 600);
+  // 不带 repo 的写（调用方没确认来源，如显式共享路径）：也不改归属。
+  assert.equal((await note(w.ctx, { text: '第三条' })).id, 1);
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`);
+  assert.deepEqual(await owner(w.ctx), { total: 2, repo: digest });
 });
 
 test('wake 分页以 snapshot 渲染，total 跟随追加，最后一片带当前压缩提示', async t => {
@@ -683,4 +712,56 @@ test('项目级记忆目录里已有文件但没有 LOG.txt：不导入、不动
   }
   rmSync(w.config);
   assert.equal((await wake(w.ctx)).total, 4);  // 目录空了就能导入
+});
+
+test('owner 经导入路径带 repo：导入完成时归属已随整份记忆可见，不再等之后的绑定；不带 repo 只导日志', async t => {
+  const w = workspace(t), digest = 'a'.repeat(32);
+  seedLegacyDir(w.repoDir, 1, '0.4 的旧结论'); // repoDir 下有 0.2.x 的仓内记忆
+  assert.deepEqual(await owner({ ...w.ctx, repo: digest }), { total: 1, repo: digest });
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`); // 归属随导入的目录一起发布
+  assert.match((await wake(w.ctx)).text, /0\.4 的旧结论/);
+  // 不带 repo 的导入路径不写归属（留待调用方明确来源时再绑）。
+  const w2 = workspace(t);
+  seedLegacyDir(w2.repoDir, 1, '另一份 0.4 旧库');
+  assert.deepEqual(await owner(w2.ctx), { total: 1, repo: null });
+  assert.equal(existsSync(join(w2.dir, 'REPO')), false);
+});
+
+test('note 首写的归属发布中断：条目还没写（无「已记为」，可安全重记），重试时归属与条目一起补上', async t => {
+  const w = workspace(t), digest = 'c'.repeat(32);
+  const rename = fsp.rename;
+  const fail = t.mock.method(fsp, 'rename', async (from, to, ...args) => {
+    if (to.endsWith('REPO')) throw Object.assign(new Error('发布归属失败'), { code: 'EIO' });
+    return rename(from, to, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(note({ ...w.ctx, repo: digest }, { text: '第一条' }), { code: 'EIO' });
+  } finally { fail.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(existsSync(w.log), false); // 条目没写：重记安全，不会另起一份带归属之外内容的东西
+  assert.equal(existsSync(join(w.dir, 'REPO')), false); // 归属发布中断：没有半份
+  // 重试即恢复：归属与条目一起落盘；换来源的续写被挡，之后的写照常沿用原归属。
+  assert.equal((await note({ ...w.ctx, repo: digest }, { text: '第一条' })).id, 0);
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digest}\n`);
+  await assert.rejects(note({ ...w.ctx, repo: 'f'.repeat(32) }, { text: '换个来源' }), { code: 'repo_mismatch' });
+  assert.equal((await note(w.ctx, { text: '第二条' })).id, 1);
+  assert.deepEqual(await owner(w.ctx), { total: 2, repo: digest });
+});
+
+// 0.2.x 的仓内记忆：repoDir 下的 .memory/LOG.txt（encodeLog 直写），供导入路径。
+function seedLegacyDir(repoDir, count, text) {
+  mkdirSync(join(repoDir, '.memory'), { recursive: true });
+  writeFileSync(join(repoDir, '.memory/LOG.txt'), Buffer.concat(range(count, id => encodeLog(id, date, `${text} ${id}`))));
+}
+
+test('空库上留下的既有归属（条目未写）：与本次确认不同就不写，新仓不能认领或续写', async t => {
+  const w = workspace(t), digestA = 'a'.repeat(32), digestB = 'b'.repeat(32);
+  mkdirSync(w.dir, { recursive: true });
+  writeFileSync(join(w.dir, 'REPO'), `${digestA}\n`); // 首写归属先行的边界：归属已发布而条目中断
+  await assert.rejects(note({ ...w.ctx, repo: digestB }, { text: '新仓想认领' }), { code: 'repo_mismatch' });
+  assert.equal(existsSync(w.log), false); // 没写条目
+  assert.equal(readFileSync(join(w.dir, 'REPO'), 'utf8'), `${digestA}\n`); // 归属不被覆盖
+  // 与归属一致的写入照常。
+  assert.equal((await note({ ...w.ctx, repo: digestA }, { text: '原仓的首写' })).id, 0);
+  assert.match((await wake(w.ctx)).text, /原仓的首写/);
 });

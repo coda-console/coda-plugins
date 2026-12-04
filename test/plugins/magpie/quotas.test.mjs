@@ -66,7 +66,7 @@ test('the manifest has the record command and no resource declaration, and the t
   assert.deepEqual(contributes.records.filter(one => one.kind === 'coda/resource@1'), [{ kind: 'coda/resource@1', command: 'scripts/quotas.mjs' }]);
   assert.ok(contributes.protocolImplementations.includes('coda/resource@1'));
   assert.equal(contributes.resources, undefined);
-  assert.equal(engines.coda, 6);
+  assert.ok(engines.coda >= 6);
 });
 
 test('each subscription Magpie serves is a resource: what is left of each window as the other plugins say it, its balance and resets', async t => {
@@ -101,6 +101,16 @@ test('a subscription the gateway could not read is its row\'s error, one line, a
   assert.deepEqual([first.name, first.error, second.name, third.name, third.error, fourth.name], ['Codex · a@example.com', undefined, 'OpenCode Zen', 'WorkBuddy · 我的', undefined, 'Kimi']);
   assert.deepEqual(second, { name: 'OpenCode Zen', values: [], buttons: [], error: 'balance is not offered' });
   assert.deepEqual(fourth, { name: 'Kimi', values: [{ label: '月度', value: '不限' }], buttons: [], error: 'the usage endpoint answered 502' });
+});
+
+test('OpenCode Zen telling no API key its balance is a reading pointing to its console, not an error; another error of Zen\'s or another service\'s with that sentence stays one', async t => {
+  const said = 'OpenCode tells no API key its balance: Zen\'s pay-as-you-go credits are shown only in the OpenCode console (https://opencode.ai/console, Overview → Credits, to the workspace\'s owners and admins)';
+  const zen = { provider: 'opencode-zen', name: 'OpenCode Zen', kind: 'balance', windows: [], error: said };
+  const [first, second, third, fourth] = await record(t, { body: { data: [zen, { ...zen, error: 'the usage endpoint answered 502' }, { ...zen, provider: 'other', name: 'Other' }, { ...quotas[2], error: 'broken' }] } });
+  assert.deepEqual(first, { name: 'OpenCode Zen', values: [{ label: '余额', value: '在 OpenCode Console 查看' }], buttons: [{ label: '打开 OpenCode Console', url: 'https://opencode.ai/console' }] });
+  assert.equal(second.error, 'the usage endpoint answered 502');
+  assert.equal(third.error, said.slice(0, 80));
+  assert.equal(fourth.error, 'broken');
 });
 
 test('a gateway that fails after a read that went well fails the command, with the reason', async t => {

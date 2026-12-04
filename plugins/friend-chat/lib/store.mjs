@@ -47,7 +47,7 @@ export async function storedRoots(stateDir) {
 }
 
 // 一页里能留下几条：从新的一头（keepNewest）或旧的一头起留，放不下就停，至少一条。
-function fitting(views, keepNewest) {
+export function fitting(views, keepNewest) {
   let total = PAGE_SHELL, kept = 0;
   for (const one of keepNewest ? views.toReversed() : views) {
     total += Buffer.byteLength(JSON.stringify(one)) + 1;

@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
+import { buildPriceRecord, mergePrices, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { buildTodayBody, rangeWindow, SLOT_MS } from '../../../plugins/token-board/lib/usage.mjs';
 import { DIGITS, NO_NAME, SAKURA, XS_A, XS_B } from '../../helpers/accord-keys.mjs';
-import { A, B, C, DAY, NOW, X, Y, bucket, mirrorDay, mirrorOf, mirrorToday, stateOf, usageOf } from './boards.mjs';
+import { A, B, C, DAY, NOW, X, Y, bucket, mirrorDay, mirrorOf, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
 
 const WINDOW = { from: DAY, to: NOW + 1 };
 const inputOf = (summary, author) => summary.board.entries.find(entry => entry.author === author)?.input;
@@ -163,6 +164,43 @@ function assertConserved(mine) {
 }
 const zeros = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 };
 const layer = over => ({ start: DAY + 1000, person: '', agent: 'codex', service: null, asked: 'gpt-5', served: null, ...zeros, ...over });
+
+test('Kimi K3.1 Pro 在「我」与好友榜均跨 Agent 合并，保留原请求名与高速版，旧价格记录也可计价', () => {
+  const code = 'kimi-code/k3.1-pro', go = 'opencode-go/kimi-k3.1-pro', canonical = 'moonshot/kimi-k3.1-pro';
+  const highspeed = 'kimi-code/k3.1-pro-highspeed';
+  const kimi = layer({ agent: 'kimi', asked: code, input: 1e6, output: 1e6, cacheWrite: 1e6, turns: 2, reportedTurns: 2 });
+  const opencode = layer({ agent: 'opencode', asked: go, input: 2e6, cacheRead: 5e6, turns: 3, reportedTurns: 3 });
+  const fast = layer({ agent: 'kimi', asked: highspeed, input: 1e6, turns: 1, reportedTurns: 1 });
+  const entries = [
+    stateOf(X, { author: A, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [kimi, fast] }),
+    ...usageOf(Y, { author: A, sourceId: 'y', buckets: [opencode] }),
+    mirrorDay(X, B, 'laptop', [kimi, opencode, fast]),
+  ];
+  const standardPrice = [2, 10, 0.2, 2], fastPrice = [4, 20, 0.2, 4];
+  const oldPrices = pricesOf(X, { [code]: standardPrice, [go]: standardPrice, [highspeed]: fastPrice }).spec;
+  const freshPrices = buildPriceRecord({
+    used: usedModels(entries.map(entry => entry.spec)),
+    table: { [canonical]: standardPrice, 'moonshot/kimi-k3.1-pro-highspeed': fastPrice },
+    source: 'litellm', fetchedAt: NOW,
+  });
+  assert.deepEqual(freshPrices.models, { [canonical]: standardPrice, [highspeed]: fastPrice });
+
+  for (const record of [oldPrices, freshPrices]) {
+    const { mine, board } = summarize(entries, { ...WINDOW, prices: mergePrices([record]) });
+    assert.deepEqual(board.entries.map(entry => entry.author).sort(), [A, B]);
+    for (const summary of [mine, ...board.entries]) {
+      assert.deepEqual([summary.totalTokens, summary.turns, summary.cost, summary.unpricedTokens], [11e6, 6, 23, 0]);
+      assert.deepEqual(summary.models.map(m => [m.model, m.totalTokens, m.turns, m.cost]),
+        [[canonical, 10e6, 5, 19], [highspeed, 1e6, 1, 4]]);
+      const [standard] = summary.models;
+      assert.deepEqual(standard.agents.map(a => [a.agent, a.totalTokens, a.turns, a.cost]),
+        [['opencode', 7e6, 3, 5], ['kimi', 3e6, 2, 14]]);
+      assert.deepEqual(standard.items.map(i => [i.asked, i.totalTokens, i.turns, i.cost]),
+        [[go, 7e6, 3, 5], [code, 3e6, 2, 14]]);
+    }
+  }
+});
 
 test('「我」两台设备同一请求名跑到不同实际型号：型号总计与设备拆分的回合一致，各台的回合记在各自的型号上', () => {
   const mac = [layer({ served: 'gpt-5-a', input: 100 }), layer({ turns: 2, reportedTurns: 2 })], rig = [layer({ served: 'gpt-5-b', input: 40 }), layer({ turns: 3, reportedTurns: 3 })];

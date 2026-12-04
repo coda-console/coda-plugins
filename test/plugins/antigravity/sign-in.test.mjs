@@ -3,6 +3,7 @@
 // What the sign-in waits for is never the clock: the CLI waits for the login to have dealt with what it printed (a file the login
 // notes it in), the login's 20 seconds for a link end when the test says so.
 import { test } from 'node:test';
+import { existsSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -62,7 +63,7 @@ else {
 }
 `, { mode: 0o755 });
   const watch = { ack: join(home, 'ack'), gate: join(home, 'gate') };
-  const env = pluginEnv('antigravity', { HOME: home, ...extra, ...(extra.FAKE_CODA_AFTER_EXIT ? { FAKE_CODA_AFTER_EXIT: watch.ack } : {}) });
+  const env = pluginEnv('antigravity', { HOME: home, CODA_TOOLS: JSON.stringify({ agy: join(home, '.local/bin/agy') }), ...extra, ...(extra.FAKE_CODA_AFTER_EXIT ? { FAKE_CODA_AFTER_EXIT: watch.ack } : {}) });
   const coda = await fakeCoda(home, probed(env, watch), { code: '4/0AFAKE-code' });
   return { home, coda, watch, login: operation(t, 'antigravity', 'scripts/sign-in.mjs', coda.env) };
 }
@@ -124,10 +125,26 @@ test('a CLI that has ended by the time its link is reported is not asked for a c
   assert.ok(!noted(join(home, 'ack')).includes('[run coda ask]'), 'no question for the code was even started');
 });
 
-test('without an Antigravity CLI the sign-in says so', async t => {
+test('without an Antigravity CLI handed over in CODA_TOOLS the sign-in says so, though one is in ~/.local/bin', async t => {
   const home = await mkdtemp(join(tmpdir(), 'coda-antigravity-sign-in-'));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const login = operation(t, 'antigravity', 'scripts/sign-in.mjs', pluginEnv('antigravity', { HOME: home, PATH: '/usr/bin:/bin' }));
+  await mkdir(join(home, '.local/bin'), { recursive: true });
+  await writeFile(join(home, '.local/bin/agy'), `#!/bin/sh\n: > "${home}/ran"\n`, { mode: 0o755 });
+  const env = pluginEnv('antigravity', { HOME: home, PATH: '/usr/bin:/bin' });
+  delete env.CODA_TOOLS;
+  const login = operation(t, 'antigravity', 'scripts/sign-in.mjs', env);
   assert.equal(await login.ended, 1);
   assert.equal(login.stderr.trim(), '找不到 Antigravity CLI');
+  assert.equal(existsSync(join(home, 'ran')), false);
+});
+
+test('the sign-in runs the CLI in CODA_TOOLS, not the one in ~/.local/bin', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'coda-antigravity-sign-in-')), chosen = join(home, 'chosen/agy');
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, '.local/bin'), { recursive: true }); await mkdir(join(home, 'chosen'));
+  await writeFile(join(home, '.local/bin/agy'), `#!/bin/sh\necho home > "${home}/ran"\n`, { mode: 0o755 });
+  await writeFile(chosen, `#!/bin/sh\necho "chosen $@" > "${home}/ran"\nexit 1\n`, { mode: 0o755 });
+  const login = operation(t, 'antigravity', 'scripts/sign-in.mjs', pluginEnv('antigravity', { HOME: home, CODA_TOOLS: JSON.stringify({ agy: chosen }) }));
+  assert.equal(await login.ended, 1);
+  assert.equal((await readFile(join(home, 'ran'), 'utf8')).trim(), 'chosen acp --login');
 });

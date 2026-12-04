@@ -29,7 +29,7 @@ async function session(t, waits, turn) {
   writeFileSync(transcript, '');
   const written = turn?.(dir);
   const p = new AgentProcess({ onMessage: m => messages.push(m), command: manifest('antigravity').contributes.agents[0].command, cwd: home,
-    env: { ...process.env, HOME: home, ...(written && { FAKE_AGY_TURN: JSON.stringify({ file: transcript, steps: written.steps, updates: written.updates, files: Object.fromEntries(Object.entries(written.files ?? {}).map(([path, value]) => [join(dir, path), value])) }) }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity') } });
+    env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ agy: join(home, '.local/bin/agy') }), ...(written && { FAKE_AGY_TURN: JSON.stringify({ file: transcript, steps: written.steps, updates: written.updates, files: Object.fromEntries(Object.entries(written.files ?? {}).map(([path, value]) => [join(dir, path), value])) }) }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity') } });
   t.after(async () => { await p.terminate(1500); p.kill(); rmSync(home, { recursive: true, force: true }); });
   const request = async (method, params) => (await p.request(method, params, { timeout: 5000 })).result;
   await request('initialize', { protocolVersion: 1, clientCapabilities: waits ? { _meta: { coda: { waits: {} } } } : {} });

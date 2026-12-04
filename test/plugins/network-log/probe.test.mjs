@@ -33,7 +33,9 @@ test('a server that never answers fails waiting for the answer, once the time is
   const port = await server(t, () => {});
   const result = await probe(`http://127.0.0.1:${port}/`, { timeoutMs: 300 });
   assert.deepEqual([result.ok, result.phase, result.error], [false, 'response', 'TIMEOUT']);
-  assert.ok(result.ms.total >= 300 && result.ms.connect !== undefined);
+  assert.ok(result.ms.connect !== undefined, 'it got as far as connecting');
+  // The timer may fire up to a millisecond early and `total` is rounded to whole milliseconds: never earlier than that.
+  assert.ok(result.ms.total >= 299, `the answer was waited for until the time was up (${result.ms.total} ms)`);
 });
 
 test('a name is looked up by the system first: the lookup timed, the address it gave kept', async t => {

@@ -307,57 +307,67 @@ test('a socket in front of a consumer carries a failure as it is said, and refus
 test('the module follows the mode setting: local runs nothing, host serves, remote consumes, and a quick run of changes ends in the last', async t => {
   const fake = accounts(), state = temp('coda-state-');
   const mock = createMockCoda({ plugin: { id: 'codex', state, protocols }, settings: { 'codex.accountHosting': 'local' } });
+  // Other test files may create account sockets concurrently in the system temp directory.
+  const socketRoot = temp('codex-ipc-'), originalTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = socketRoot;
+  t.after(async () => {
+    try { await deactivate(); } finally {
+      if (originalTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = originalTmpdir;
+      mock.close();
+    }
+  });
   await activate(mock.coda, { hub: fake.deps, remote: { timeoutMs: 0 } });
-  t.after(async () => { await deactivate(); mock.close(); });
   const records = () => mock.coda.list(KIND, { scope: 'local' });
+  // A change is done when the module has finished with it: the setting is heard and what it asked for is up or down.
+  const change = async next => { await mock.setSettings(next); await mock.settled(); };
   const address = () => readFileSync(join(state, ADDRESS), 'utf8');
-  // The socket directories this test made, as they are on disk now (those of other tests, and of Codex homes, are not named so).
-  const sockets = () => readdirSync(tmpdir()).filter(name => /^coda-codex-[A-Za-z0-9]{6}$/.test(name) && !before.has(name)).map(name => join(tmpdir(), name));
-  const before = new Set(readdirSync(tmpdir()));
+  const sockets = () => readdirSync(socketRoot).map(name => join(socketRoot, name));
   assert.deepEqual(await records(), []); assert.equal(existsSync(join(state, ADDRESS)), false);
-  await mock.setSettings({ 'codex.accountHosting': 'host' });
-  await until(async () => (await records()).length === 1 && existsSync(join(state, ADDRESS)), 'the centre');
+  await change({ 'codex.accountHosting': 'host' });
+  assert.equal((await records()).length, 1); assert.equal(existsSync(join(state, ADDRESS)), true);
   const hosting = address();
   assert.deepEqual(await ipcRequest(state, { op: 'selected' }), { id: ACCOUNT, name: EMAIL });
-  await mock.setSettings({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'ghost' });
-  await until(async () => (await records()).length === 0 && address() !== hosting, 'the consumer');
+  await change({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'ghost' });
+  assert.equal((await records()).length, 0); assert.notEqual(address(), hosting);
   assert.equal(existsSync(dirname(hosting)), false, 'the centre\'s socket is gone');
   await assert.rejects(ipcRequest(state, { op: 'selected' }), /指定的托管机「ghost」不在线/);
   // Only the host named changes: the consumer is made anew, asking for the new one.
   const consuming = address();
-  await mock.setSettings({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'phantom' });
-  await until(() => address() !== consuming, 'the consumer anew');
+  await change({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'phantom' });
+  assert.notEqual(address(), consuming);
   assert.equal(existsSync(dirname(consuming)), false);
   await assert.rejects(ipcRequest(state, { op: 'selected' }), /「phantom」/);
   // Nothing changes when nothing was asked for differently (the host named means nothing to a centre).
   const consuming2 = address();
-  await mock.setSettings({ 'codex.accountHosting': 'host', 'codex.accountHost': 'one' });
-  await until(async () => (await records()).length === 1 && address() !== consuming2, 'the centre again');
+  await change({ 'codex.accountHosting': 'host', 'codex.accountHost': 'one' });
+  assert.equal((await records()).length, 1); assert.notEqual(address(), consuming2);
   const again = address();
   await mock.setSettings({ 'codex.accountHosting': 'host', 'codex.accountHost': 'two', 'codex.multipleAccounts': true });
-  await mock.setSettings({ 'codex.accountHosting': 'host' });
-  for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve));
+  await change({ 'codex.accountHosting': 'host' });
   assert.equal(address(), again);
   // A run of changes: each is applied in order, the last stands (a consumer asking for `final`), and no socket directory of an earlier one is left.
-  for (const hosting of ['remote', 'host', 'local', 'remote', 'host', 'local']) await mock.setSettings({ 'codex.accountHosting': hosting });
-  await mock.setSettings({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'final' });
-  await until(() => ipcRequest(state, { op: 'selected' }).then(() => false, error => /「final」/.test(error.message)), 'the last change');
+  // All of them are queued before the module has done with the first; the wait is for the last.
+  for (const hosting of ['remote', 'host', 'local', 'remote', 'host', 'local']) mock.setSettings({ 'codex.accountHosting': hosting });
+  mock.setSettings({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'final' });
+  await mock.settled();
+  await assert.rejects(ipcRequest(state, { op: 'selected' }), /「final」/);
   assert.deepEqual(await records(), []); assert.deepEqual(sockets(), [dirname(address())]);
-  await mock.setSettings({ 'codex.accountHosting': 'host' });
-  await until(() => ipcRequest(state, { op: 'selected' }).then(() => true, () => false), 'the centre once more');
+  await change({ 'codex.accountHosting': 'host' });
+  assert.deepEqual(await ipcRequest(state, { op: 'selected' }), { id: ACCOUNT, name: EMAIL });
   assert.equal((await records()).length, 1); assert.deepEqual(sockets(), [dirname(address())]);
-  await mock.setSettings({ 'codex.accountHosting': 'local' });
-  await until(async () => (await records()).length === 0 && sockets().length === 0, 'local again');
+  await change({ 'codex.accountHosting': 'local' });
+  assert.deepEqual(await records(), []); assert.deepEqual(sockets(), []);
   await assert.rejects(ipcRequest(state, { op: 'selected' }), /账号服务没有运行/);
   // Stopping withdraws what runs, and the settings are no longer heard.
-  await mock.setSettings({ 'codex.accountHosting': 'host' });
-  await until(async () => (await records()).length === 1, 'the centre before stopping');
+  await change({ 'codex.accountHosting': 'host' });
+  assert.equal((await records()).length, 1);
   const last = address();
   await deactivate();
   assert.deepEqual(await records(), []); assert.equal(existsSync(dirname(last)), false);
   await assert.rejects(mock.stream({ kind: KIND, id: 'x' }, 'tokens', new Request('http://stream/', { method: 'POST', body: '{}', duplex: 'half' }), { caller: CODEX }), { code: 'not_found' });
   await mock.setSettings({ 'codex.accountHosting': 'host' });
-  for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve));
+  await mock.settled();
   assert.deepEqual(await records(), []);
   await deactivate();
 });
@@ -387,16 +397,18 @@ test('the operations and the stream the manifest declares are registered in ever
   };
   await notHosted();
   await mock.setSettings({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'ghost' });
-  await until(() => ipcRequest(state, { op: 'selected' }).then(() => false, error => /「ghost」/.test(error.message)), 'the consumer');
+  await mock.settled();
+  await assert.rejects(ipcRequest(state, { op: 'selected' }), /「ghost」/);
   await notHosted();
   await mock.setSettings({ 'codex.accountHosting': 'host' });
-  await until(() => mock.call(ref, 'status', {}, { caller: CODEX }).then(() => true, () => false), 'the centre');
+  await mock.settled();
   assert.equal((await mock.call(ref, 'status', {}, { caller: CODEX })).ready, true);
   assert.equal((await mock.call(ref, 'report-fault', fault, { caller: CODEX })).kind, 'rate_limited');
   assert.deepEqual(await (await post(CODEX)).json(), { selected: { id: ACCOUNT, name: EMAIL } });
   await assert.rejects(mock.call(ref, 'status', {}, { caller: { plugin: 'other', machine: 'm' } }), { code: 'forbidden' });
   await mock.setSettings({ 'codex.accountHosting': 'local' });
-  await until(async () => (await mock.coda.list(KIND, { scope: 'local' })).length === 0, 'local again');
+  await mock.settled();
+  assert.deepEqual(await mock.coda.list(KIND, { scope: 'local' }), []);
   await assert.rejects(mock.call(ref, 'status', {}, { caller: CODEX }), { code: 'not_found' });
   await assert.rejects(post(CODEX), { code: 'not_found' });
   await deactivate();
@@ -442,7 +454,7 @@ test('a request whose body arrives after this machine stopped being the centre i
   await activate(mock.coda, { hub: deps });
   t.after(async () => { await deactivate(); mock.close(); });
   const ref = { kind: KIND, id: 'x' }, text = new TextEncoder();
-  await until(() => mock.call(ref, 'status', {}, { caller: CODEX }).then(() => true, () => false), 'the centre');
+  await mock.call(ref, 'status', {}, { caller: CODEX });
   reads.length = 0;
   let body;
   const pending = mock.stream(ref, 'tokens', new Request('http://stream/', { method: 'POST', duplex: 'half', body: new ReadableStream({ start(controller) { body = controller; } }) }), { caller: CODEX });
@@ -450,7 +462,8 @@ test('a request whose body arrives after this machine stopped being the centre i
   body.enqueue(text.encode('{"op":"sel'));
   for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve));
   await mock.setSettings({ 'codex.accountHosting': 'local' });
-  await until(async () => (await mock.coda.list(KIND, { scope: 'local' })).length === 0, 'the centre stopped');
+  await mock.settled();
+  assert.deepEqual(await mock.coda.list(KIND, { scope: 'local' }), []);
   reads.length = 0;
   body.enqueue(text.encode('ected"}')); body.close();
   await settled;
@@ -504,23 +517,27 @@ test('a mode change whose socket will not stop still stops the centre, and the f
   console.error = (...args) => said.push(args.join(' '));
   t.after(() => { AccountIpcServer.prototype.stop = stop; console.error = errors; });
   await mock.setSettings({ 'codex.accountHosting': 'local' });
-  await until(() => said.length > 0, 'the failure heard');
+  await mock.settled();
+  assert.equal(said.length, 1);
   assert.match(said[0], /socket stuck/);
   assert.deepEqual(await records(), [], 'the centre was stopped though the socket was not');
   // The same mode again: the old one was not stopped whole, so it is stopped first, and then the mode starts.
   await mock.setSettings({ 'codex.accountHosting': 'local' });
   await mock.setSettings({ 'codex.accountHosting': 'host' });
-  await until(async () => (await records()).length === 1 && await ipcRequest(state, { op: 'selected' }).then(() => true, () => false), 'the centre again');
+  await mock.settled();
+  assert.equal((await records()).length, 1); assert.deepEqual(await ipcRequest(state, { op: 'selected' }), { id: ACCOUNT, name: EMAIL });
   // A record that cannot be deleted: kept, said, and withdrawn by the next change.
   const remove = mock.coda.delete;
   let refusals = 1;
   mock.coda.delete = async (...args) => { if (refusals-- > 0) throw new Error('backend busy'); return remove(...args); };
   said.length = 0;
   await mock.setSettings({ 'codex.accountHosting': 'local' });
-  await until(() => said.length > 0, 'the second failure heard');
+  await mock.settled();
+  assert.equal(said.length, 1);
   assert.match(said[0], /backend busy/); assert.equal((await records()).length, 1);
   await mock.setSettings({ 'codex.accountHosting': 'remote' });
-  await until(async () => (await records()).length === 0, 'the record withdrawn by the next change');
+  await mock.settled();
+  assert.deepEqual(await records(), []);
 });
 
 test('a record left by a run that ended without stopping is withdrawn when the module starts as local or remote, and kept by a centre', async t => {

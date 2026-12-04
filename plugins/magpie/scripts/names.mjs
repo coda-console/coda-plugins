@@ -6,7 +6,8 @@
 // the ones of this plugin's own `ref`s that this machine holds): a row of a service that is not one of them went through
 // another machine's Magpie, whose groups are its own. Read from Magpie, read-only: the IDs from the gateway's model list, the
 // user's declarations (`modelSameAs`) from its settings.json, the members of each group made by hand from
-// `magpie group show group/<id>`. Magpie's providers.json holds the keys, so this plugin does not open it, and reads and prints no key.
+// `magpie group show group/<id>` of the magpie Coda hands over (CODA_TOOLS; none, the groups are not read and standard error says
+// where to repair it). Magpie's providers.json holds the keys, so this plugin does not open it, and reads and prints no key.
 // What the user wrote (the setting `magpie.modelNames`) is over what the rules give, and needs no Magpie. The whole reading has 8
 // seconds, the settings and the commands included: without Magpie (not installed, not running) or when it does not end in time, the
 // rules give none, not a part of what was read, and not an error; the services are asked apart, and none when they are not had.
@@ -16,7 +17,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { groupMembers, sameNames, withWritten } from './same.mjs';
-import { GATEWAY, magpieBinary } from './setup.mjs';
+import { GATEWAY, magpieTool, NO_MAGPIE } from './setup.mjs';
 
 const run = promisify(execFile);
 const budget = AbortSignal.timeout(8_000);
@@ -47,8 +48,9 @@ async function read() {
   const settings = await readFile(join(homedir(), '.config/magpie/settings.json'), { encoding: 'utf8', signal: budget }).then(JSON.parse, () => ({}));
   const same = settings?.modelSameAs && typeof settings.modelSameAs === 'object' ? settings.modelSameAs : {};
   // `magpie` is run with the agents' own sign-ins unread (MAGPIE_NO_ACCOUNTS): showing a group needs none.
-  const binary = magpieBinary(), groups = {}, env = { ...process.env, MAGPIE_NO_ACCOUNTS: '1' };
-  if (binary) await Promise.all(ids.filter(id => id.startsWith('group/')).map(async id => {
+  const binary = magpieTool(), groups = {}, env = { ...process.env, MAGPIE_NO_ACCOUNTS: '1' };
+  if (!binary) console.error(NO_MAGPIE);
+  else await Promise.all(ids.filter(id => id.startsWith('group/')).map(async id => {
     const members = groupMembers(await asked(binary, ['group', 'show', id], env), id);
     if (members) groups[id] = members;
   }));

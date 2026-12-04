@@ -1,5 +1,5 @@
 // The「Grok」type's sign-in and install (scripts/sign-in.mjs, install.mjs, the `sign-in` and `install` operations of
-// `coda/resource@1`) run as Coda runs them, with a Grok CLI and a `coda` standing in for the real ones. What the sign-in waits for is
+// `coda/resource@1`) run as Coda runs them, with a Grok CLI (the one in CODA_TOOLS) and a `coda` standing in for the real ones. What the sign-in waits for is
 // never the clock: the CLI waits for the login to have dealt with what it printed (a file the login notes it in), the login's 20
 // seconds for a link end when the test says so, and the CLI ends once the test says it is confirmed.
 import { test } from 'node:test';
@@ -9,15 +9,14 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { resourceRecords } from '../../helpers/resources.mjs';
-import { barePath, endWait, fakeCoda, manifest, operation, pluginEnv, probed, run } from '../command.mjs';
-import { pluginDir } from '../plugin.mjs';
+import { endWait, fakeCoda, manifest, operation, pluginEnv, probed } from '../command.mjs';
 import { browserLink, deviceCode } from '../../../plugins/grok/scripts/device-login.mjs';
+import { install } from '../../../plugins/grok/scripts/install.mjs';
 
 const lastLine = text => text.split('\n').map(line => line.trim()).filter(Boolean).at(-1);
 const link = 'https://accounts.x.ai/oauth2/device?user_code=ABCD-EF12';
 
-// A machine's home with a Grok CLI where its installer puts it, printing what `grok login --device-auth` 1.0 does, in pieces: the
+// A machine's home with a Grok CLI (handed over in CODA_TOOLS) printing what `grok login --device-auth` 1.0 does, in pieces: the
 // first ends inside the link. FAKE_SILENT: says nothing of a link, and 0 when it is ended; FAKE_REFUSE: ends 1 with that line once
 // all is printed; FAKE_END: ends 0 at once; FAKE_OTHER_STREAM: says a whole line on the other stream between the pieces. Else it
 // ends 0 once `confirmed` is there. The other modes are named in the CLI below.
@@ -82,7 +81,7 @@ else {
 }
 `, { mode: 0o755 });
   const watch = { ack: join(home, 'ack'), gate: join(home, 'gate') };
-  const env = pluginEnv('grok', { HOME: home, ...extra, ...(extra.FAKE_CODA_AFTER_EXIT ? { FAKE_CODA_AFTER_EXIT: watch.ack } : {}) });
+  const env = pluginEnv('grok', { HOME: home, CODA_TOOLS: JSON.stringify({ grok: join(home, '.grok/bin/grok') }), ...extra, ...(extra.FAKE_CODA_AFTER_EXIT ? { FAKE_CODA_AFTER_EXIT: watch.ack } : {}) });
   const coda = await fakeCoda(home, probed(env, watch));
   return { home, coda, watch, login: operation(t, 'grok', 'scripts/sign-in.mjs', coda.env) };
 }
@@ -217,12 +216,37 @@ test('the report is waited for before the login is settled, and one that fails f
   assert.deepEqual(await coda.calls(), []);
 });
 
-test('without a Grok CLI the sign-in says so', async t => {
+test('without a Grok CLI handed over in CODA_TOOLS the sign-in says so, though one is in ~/.grok/bin', async t => {
   const home = await mkdtemp(join(tmpdir(), 'coda-grok-sign-in-'));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const login = operation(t, 'grok', 'scripts/sign-in.mjs', { ...pluginEnv('grok', { HOME: home }), PATH: await barePath(home) });
+  await mkdir(join(home, '.grok/bin'), { recursive: true });
+  await writeFile(join(home, '.grok/bin/grok'), `#!/bin/sh\n: > "${home}/ran"\n`, { mode: 0o755 });
+  const env = pluginEnv('grok', { HOME: home });
+  delete env.CODA_TOOLS;
+  const login = operation(t, 'grok', 'scripts/sign-in.mjs', env);
   assert.equal(await login.ended, 1);
   assert.equal(login.stderr.trim(), '这台机器上找不到 Grok CLI');
+  assert.equal(existsSync(join(home, 'ran')), false);
+});
+
+test('the sign-in runs the CLI in CODA_TOOLS, not the one in ~/.grok/bin', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'coda-grok-sign-in-')), bin = join(home, 'bin');
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, '.grok/bin'), { recursive: true }); await mkdir(bin);
+  await writeFile(join(home, '.grok/bin/grok'), `#!/bin/sh\necho home > "${home}/ran"\n`, { mode: 0o755 });
+  await writeFile(join(bin, 'grok'), `#!/bin/sh
+echo "chosen $@" > "${home}/ran"
+printf '\\nhttps://accounts.x.ai/oauth2/device?user_code=ABCD-EF12\\n' >&2
+`, { mode: 0o755 });
+  const coda = await fakeCoda(home, pluginEnv('grok', { HOME: home, CODA_TOOLS: JSON.stringify({ grok: join(bin, 'grok') }) })), login = operation(t, 'grok', 'scripts/sign-in.mjs', coda.env);
+  assert.equal(await login.ended, 0, login.stderr);
+  assert.equal((await readFile(join(home, 'ran'), 'utf8')).trim(), 'chosen login --device-auth');
+});
+
+test('the install command is the one the `install` operation runs', () => {
+  const { commands } = manifest('grok').contributes.protocolImplementations.find(one => one.kind === 'coda/resource@1');
+  assert.equal(commands.install, 'scripts/install.mjs');
+  assert.equal(manifest('grok').contributes.tools.grok.install, 'exec "$CODA_NODE" "$CODA_PLUGIN_PATH/scripts/install.mjs"');
 });
 
 // A bash that notes how it was run instead of fetching Grok's installer.
@@ -235,11 +259,8 @@ async function installer(t, script) {
   return { home, install: operation(t, 'grok', 'scripts/install.mjs', pluginEnv('grok', { HOME: home, PATH: `${bin}:/usr/bin:/bin`, SHELL: '/bin/zsh' })) };
 }
 
-// What an installer run here leaves in ~/.grok/bin: a `grok` whose version says `grok <said>`, or (null) one that does not start.
-const leaves = said => `mkdir -p "$HOME/.grok/bin"; printf '#!/bin/sh\\n${said ? `echo grok ${said}` : 'exit 1'}\\n' > "$HOME/.grok/bin/grok"; chmod 755 "$HOME/.grok/bin/grok"\n`;
-
 test('Grok is installed by its own installer, touching no shell configuration, and the result is {}', async t => {
-  const { home, install } = await installer(t, `${leaves('1.0.52')}printf '%s\\n' "$SHELL" "$PATH" "$2" > "$HOME/installed"`);
+  const { home, install } = await installer(t, `printf '%s\\n' "$SHELL" "$PATH" "$2" > "$HOME/installed"`);
   assert.equal(await install.ended, 0, install.stderr);
   assert.equal(install.stdout, '{}\n');
   const [shell, path, script] = (await readFile(join(home, 'installed'), 'utf8')).trimEnd().split('\n');
@@ -248,54 +269,16 @@ test('Grok is installed by its own installer, touching no shell configuration, a
   assert.equal(script, 'set -o pipefail; curl -fsSL https://x.ai/cli/install.sh | bash');
 });
 
-test('an installer that fails fails the install with a line of its own', async t => {
+test('an installer that fails fails the install with a line of its own, and nothing on standard output', async t => {
   const { install } = await installer(t, 'exit 3');
   assert.equal(await install.ended, 1);
   assert.equal(install.stdout, '');
-  assert.equal(install.stderr.trim(), '安装失败（退出码 3）');
+  assert.equal(install.stderr.trim(), 'Grok 安装器失败（退出码 3）');
 });
 
-test('an installer that ends well but leaves no CLI that starts, or one too old, fails the install with the reason the setup would give', async t => {
-  for (const [script, reason] of [
-    ['exit 0', '安装后这台机器上没有 Grok CLI'],
-    [leaves(null), home => `安装后Grok CLI 无法运行（${join(home, '.grok/bin/grok')}）`],
-    [leaves('1.0.51'), '安装后Grok CLI 1.0.51 低于所需的 1.0.52'],
-    [leaves('grok'), home => `安装后读不出 Grok CLI 的版本（${join(home, '.grok/bin/grok')}）`],
-  ]) {
-    const { home, install } = await installer(t, script);
-    assert.equal(await install.ended, 1, script);
-    assert.equal(install.stdout, '');
-    assert.equal(install.stderr.trim(), typeof reason === 'function' ? reason(home) : reason);
-  }
-});
-
-// What the first-choice path may hold that is no CLI (a leftover that cannot run), with a `grok` on the PATH that is: the record, the
-// sign-in and the setup all take the one that runs, and say "not installed" only when there is none.
-test('a file that cannot run on the first-choice path does not hide the Grok CLI on the PATH, in the record, the sign-in and the setup', async t => {
-  const home = await mkdtemp(join(tmpdir(), 'coda-grok-leftover-')), bin = join(home, 'bin'), noInstaller = join(home, 'no-installer');
-  t.after(() => rm(home, { recursive: true, force: true }));
-  await mkdir(join(home, '.grok/bin'), { recursive: true });
-  await mkdir(bin); await mkdir(noInstaller); await mkdir(join(home, 'alone'));
-  await writeFile(join(home, '.grok/bin/grok'), '#!/bin/sh\nexit 1\n', { mode: 0o644 });
-  // The one that runs says its version (the setup asks), and prints a device login and ends.
-  await writeFile(join(bin, 'grok'), `#!/bin/sh
-[ "$1" = --version ] && { echo 'grok 1.0.52'; exit 0; }
-echo "$@" > "${home}/ran"
-printf '\\nhttps://accounts.x.ai/oauth2/device?user_code=ABCD-EF12\\n' >&2
-`, { mode: 0o755 });
-  // An installer that would be run for a CLI not found is a failure here, not the network.
-  await writeFile(join(noInstaller, 'bash'), `#!/bin/sh\n: > "${home}/installer-ran"\nexit 1\n`, { mode: 0o755 });
-  // Everything the lookup reads is in the test's own directory: the home, the first-choice path under it, and the PATH.
-  const path = await barePath(home, noInstaller, bin), env = { ...pluginEnv('grok', { HOME: home, GROK_HOME: '' }), PATH: path };
-  const [record] = await resourceRecords(pluginDir('grok'), { env });
-  assert.equal(record.spec.signIn.installed, true);
-  const coda = await fakeCoda(home, env), login = operation(t, 'grok', 'scripts/sign-in.mjs', coda.env);
-  assert.equal(await login.ended, 0, login.stderr);
-  assert.equal((await readFile(join(home, 'ran'), 'utf8')).trim(), 'login --device-auth');
-  const setup = await run(manifest('grok').contributes.setup.command, { ...env, CODA_NODE: process.execPath });
-  assert.deepEqual([setup.code, setup.stdout.trim()], [0, 'Grok CLI 1.0.52'], setup.stderr);
-  assert.equal(existsSync(join(home, 'installer-ran')), false, 'nothing was installed');
-  // With none on the PATH, the leftover alone is not an installed CLI.
-  const [alone] = await resourceRecords(pluginDir('grok'), { env: { ...env, PATH: await barePath(join(home, 'alone'), noInstaller) } });
-  assert.equal(alone.spec.signIn.installed, false);
+test('what the install says when the installer ends: well, with a code, by a signal, or never starting', () => {
+  assert.equal(install(() => ({ status: 0 })), null);
+  assert.equal(install(() => ({ status: 22 })), 'Grok 安装器失败（退出码 22）');
+  assert.equal(install(() => ({ status: null, signal: 'SIGTERM' })), 'Grok 安装器失败（被信号 SIGTERM 结束）');
+  assert.equal(install(() => ({ status: null, signal: null, error: Object.assign(new Error('spawn bash ENOENT'), { code: 'ENOENT' }) })), 'Grok 安装器没能启动：ENOENT');
 });

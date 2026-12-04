@@ -1,0 +1,245 @@
+// 空间管家的浮窗：平时只有角色与一个极小的待签红点。轻点在 Mac 上开头顶的输入框、在 iPhone 上直达原生草稿页；长按或右键是菜单；
+// 拖到左右边缘就贴边探头。几何、姿态与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject）。
+// 点击只落在角色与头顶那块上（`layout({ surfaces })`），别处穿过去。
+import { frameLoop } from 'coda-view://lib/v1/loop.js';
+import { listenGestures } from 'coda-view://lib/v1/gestures.js';
+import { Bridge } from 'coda-view://lib/v1/bridge.js';
+import { listNodes } from './list.js';
+import { SIZE, badgeAt, spriteState, spriteLoader, firstPaint, configArrived, startup, settle, carry, tuck, untuck, panelWidth, prepareFlow, rereadsScreens,
+  tapAction, draftTarget, isSubmit, canRestore, isRestore, inputFocus, badgeOf, geometryQueue, paint, dragTarget, pointerOf, isRect } from './rules.js';
+
+const coda = window.coda, phone = coda.platform === 'ios';
+const $ = id => document.getElementById(id);
+const WAVE = 90, MAX_TEXT = 132;                  // 轻点后挥手的帧数；输入框自己滚动前的最大高度
+const bridge = new Bridge();
+const boot = startup({ phone });                  // 屏幕列表、角色与启动期间的决定都在 rules.js 的 startup；这里只照它的结果做
+
+// 帧图（view/sprites/<角色>/…）：显示什么、加载失败怎么退、何时重试都在 rules.js 的 spriteLoader；这里只接图片元素与时钟。
+const sprite = $('sprite');
+const sprites = spriteLoader({
+  load: path => new Promise((resolve, reject) => { const img = new Image(); img.onload = resolve; img.onerror = () => reject(new Error(path)); img.src = path; }),
+  show: src => sprite.setAttribute('src', src),
+  now: () => performance.now(),
+  settled: () => { if (boot.booting) paintFirst(); },                                  // 启动期间没有帧循环：预载一落定就把图换上去
+});
+sprite.addEventListener('load', () => sprites.shown(sprite.getAttribute('src')));
+sprite.addEventListener('error', () => sprites.error(sprite.getAttribute('src')));
+
+let world = { agent: null, character: null, project: null, pendingCount: null, threads: [], working: false };
+let tick = 0, waveUntil = 0;
+let pose = null, schedule = null, depth, origin = null, lastFrame = null;  // 姿态、小动作的时间表、探头深度与窗口原点：每帧交给 rules.js 的 paint，再拿回下一帧的
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const ui = { panel: null, text: '', busy: false, error: null, force: false, reused: false, settingsOpen: false };
+let natural = 0, measure = true, listKey = '', lastSubmitted = '';
+
+const desk = () => boot.desk;
+// 启动期间的那一张（配置到之前是占位）；按实际视口摆，宿主保留着半藏的窄窗口也露出角色的一截。
+function paintFirst() {
+  const at = firstPaint({ sprites, character: world.character, view: { width: innerWidth, height: innerHeight } });
+  $('butler').style.transform = `translate(${at.x}px, ${at.y}px)`;
+}
+// 宿主窗口此刻的矩形：`place({})` 不改任何字段，只回传现在的窗口。第一次放置的屏与拖动时的指针原点都靠它；读不到就是 null。
+const home = coda.place({}).then(rect => (isRect(rect) ? rect : null), () => null);
+let homeRect = null;
+// 空列表或失败沿用上一份；第一次拿到非空列表才有角色（站在窗口所在的屏），这时注册手势、开帧循环；之后可见区变了（横竖屏、换屏、唤醒）就把角色夹回当前屏。
+async function readScreens() {
+  homeRect ??= await home;
+  let list = null;
+  try { list = await coda.screens(); } catch { /* 失败：交给 boot 沿用上一份 */ }
+  if (boot.read(list, homeRect) === 'start') start();
+}
+
+// MARK: 头顶那块
+
+// 头顶那块的内容变了才重建；变了就要重新量高度。
+function renderPanel() {
+  const { panel } = ui, list = panel && panel !== 'input';
+  $('panel').hidden = !panel; $('caret').hidden = !panel;
+  $('panel').classList.toggle('list', Boolean(list));
+  $('text').hidden = $('send').hidden = $('restore').hidden = panel !== 'input';
+  $('list').hidden = !list;
+  if (list) {
+    const nodes = listNodes(document, panel, world, ui), key = nodes.map(node => node.outerHTML).join('');
+    if (key !== listKey) { listKey = key; $('list').replaceChildren(...nodes); }
+  } else listKey = '';
+  if (panel === 'input') fitText();
+  measure = true;
+}
+
+function fitText() {
+  const ta = $('text');
+  ta.style.maxHeight = ''; ta.style.height = 'auto';
+  ta.style.height = `${Math.min(ta.scrollHeight, MAX_TEXT)}px`;
+  $('send').disabled = !ta.value.trim();
+  $('restore').hidden = !canRestore(ta.value, lastSubmitted);
+}
+
+// 把上次提交的原文填回输入框，光标放到末尾。
+function restore() {
+  const ta = $('text');
+  ta.value = lastSubmitted;
+  fitText(); measure = true;
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
+const focusing = inputFocus();                     // 输入框在气泡第一次实际可见的那一帧才聚焦（打开时它还随 #panel 藏着）
+const open = panel => { ui.panel = panel; ui.error = null; ui.busy = false; ui.force = false; ui.reused = false; ui.settingsOpen = false; renderPanel(); focusing.open(panel); };
+const close = () => { if (ui.panel) { ui.panel = null; renderPanel(); } };
+
+// MARK: 画与提交
+
+const queue = geometryQueue({ place: rect => coda.place(rect), layout: layout => coda.layout(layout), view: () => ({ width: innerWidth, height: innerHeight }) });
+
+function draw() {
+  const butler = boot.butler, d = desk(), panel = ui.panel && !butler.tucked ? ui.panel : null;
+  if (!panel && ui.panel) close();
+  if (panel && measure) {
+    $('panel').style.width = `${panelWidth(d)}px`; $('panel').style.height = 'auto';
+    if (ui.panel === 'input') fitText();
+    natural = $('panel').offsetHeight; measure = false;
+  }
+  const character = world.character, state = spriteState({ waving: tick < waveUntil, waiting: world.threads.some(t => t.needsAction), working: world.working });
+  const now = performance.now(), dt = lastFrame === null ? 0 : (now - lastFrame) / 1000;
+  lastFrame = now;
+  const drawn = paint({ sprites, queue, butler, visible: d, panelHeight: panel ? natural : 0, character, state, tick,
+    motion: { pose, schedule, depth, origin, now, dt, reduced: calm.matches, holding: Boolean(hold), random: Math.random } });
+  const { at } = drawn;
+  ({ pose, schedule, depth, origin } = drawn);
+  const me = $('butler'), badgeStyle = $('badge').style, badge = badgeOf(world.pendingCount);
+  me.style.visibility = at.shown ? '' : 'hidden';                                          // 窗口还在挪、画不了探头时先藏着
+  if (at.shown) {                                                                          // 只套用 transform：绕脚底转、先镜像
+    me.style.transform = `translate(${at.pose.x - SIZE / 2}px, ${at.pose.y - SIZE}px) rotate(${at.pose.a}deg) scaleX(${at.pose.m})`;
+    const spot = badgeAt(at);                                                              // 红点：探头时在露出的头旁，站着时在右上角
+    badgeStyle.left = `${spot.x}px`; badgeStyle.top = `${spot.y}px`; badgeStyle.transform = spot.end ? 'translateX(-100%)' : '';
+  }
+  $('badge').hidden = !badge.show || !at.shown; $('badge').textContent = badge.text; $('badge').classList.toggle('unknown', badge.unknown);
+  const style = $('panel').style;                                          // 头顶那块与尖角只按呈现的那份画（at），与命中区域同源
+  style.visibility = $('caret').style.visibility = at.bubble ? '' : 'hidden';     // 视口还放不下就先藏起来，生效后再出现
+  if (at.bubble) {
+    style.left = `${at.bubble.x}px`; style.top = `${at.bubble.y}px`; style.width = `${at.bubble.width}px`; style.height = `${at.bubble.height}px`;
+    if (ui.panel === 'input') $('text').style.maxHeight = `${Math.max(30, at.bubble.height - 16)}px`;
+    $('caret').style.left = `${at.caret.x - 5}px`; $('caret').style.top = `${at.caret.y - 5}px`;
+  }
+  queue.applied(at);                                                      // 画好了才提交：place 与命中区域都按这一份
+  if (focusing.frame(panel, at.bubble)) $('text').focus();
+}
+
+// MARK: 用户的手
+
+// 指针在屏幕上的位置：宿主确认过的实际窗口原点加页面里的点（不读 WebKit 的屏幕坐标，它与宿主的 Y 基准不同）。
+const screenPoint = p => pointerOf(queue.actual ?? homeRect ?? { x: 0, y: 0 }, p);
+const wave = () => { waveUntil = tick + WAVE; };
+const warn = error => console.warn(error?.message ?? error);
+
+let fromPanel = false, hold = null, pointer = null;
+document.addEventListener('pointerdown', event => { fromPanel = Boolean(event.target.closest?.('#panel')); }, true);
+
+async function submit() {
+  const sentText = $('text').value, project = world.project;
+  if (project?.status !== 'ready' || !sentText.trim()) return;
+  try {
+    await coda.open(draftTarget({ phone, project: project.id, text: sentText, agent: world.agent }));
+    lastSubmitted = sentText;                                                  // 目标目录已有原生草稿时不会预填，留一份能填回
+    if ($('text').value === sentText) { $('text').value = ''; close(); }      // 等的时候用户又输入了，就不擦掉
+  } catch (error) { warn(error); }
+}
+
+function tap() {
+  if (fromPanel) return;
+  const butler = boot.butler;
+  const action = tapAction({ phone, tucked: butler.tucked, panel: ui.panel, project: world.project });
+  if (action !== 'none') wave();
+  if (action === 'untuck') untuck(butler, desk());
+  else if (action === 'close') close();
+  else if (action === 'draft') coda.open(draftTarget({ phone, project: world.project.id, agent: world.agent })).catch(warn);
+  else if (action !== 'none') open(action);
+}
+const menu = () => {
+  if (fromPanel) return;
+  const butler = boot.butler;
+  if (butler.tucked) untuck(butler, desk());
+  if (ui.panel === 'menu') close(); else open('menu');
+};
+
+$('text').addEventListener('input', () => { fitText(); measure = true; });
+$('text').addEventListener('keydown', event => {
+  if (event.key === 'Escape') { close(); return; }
+  if (isRestore(event, $('text').value, lastSubmitted)) { event.preventDefault(); restore(); return; }
+  if (isSubmit(event, $('text').value)) { event.preventDefault(); submit(); }
+});
+$('send').addEventListener('click', submit);
+$('restore').addEventListener('click', restore);
+document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
+
+// 准备管家目录：发出去被拒或一直等不到 prepared 都解除忙碌、显示错误、允许重试。
+const preparing = prepareFlow({
+  send: async message => { if (await coda.postMessage(message) === false) throw new Error('页面与插件的连接已断开'); },
+  setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: id => clearTimeout(id),
+  done(outcome) {
+    if (ui.panel !== 'prepare') return;
+    if (outcome.kind === 'error') { ui.busy = false; ui.error = outcome.text; ui.force = outcome.force; ui.reused = false; renderPanel(); return; }
+    if (outcome.kind === 'open' || outcome.kind === 'reused') coda.open({ plugin: 'control', view: 'page' }).catch(warn);
+    // 复用的是旧提议：面板留着「重新发起」，那条被拒了也不会卡住。
+    if (outcome.kind === 'reused') { ui.busy = false; ui.error = null; ui.force = outcome.force; ui.reused = true; renderPanel(); return; }
+    ui.force = false; close();
+  },
+});
+function prepare() {
+  ui.busy = true; ui.error = null; renderPanel();
+  preparing.start(ui.force);
+}
+
+$('list').addEventListener('click', event => {
+  const target = event.target.closest('button');
+  if (!target) return;
+  const { act, id } = target.dataset;
+  if (act === 'prepare') prepare();
+  else if (act === 'select') { bridge.send({ type: 'selectProject', id }); close(); }
+  else if (act === 'thread') { coda.open(`coda://threads/${id}`).catch(warn); close(); }
+  else if (act === 'control') { coda.open({ plugin: 'control', view: 'page' }).catch(warn); close(); }
+  else if (act === 'tuck') { close(); tuck(boot.butler, desk()); }
+  else if (act === 'settings') { ui.settingsOpen = !ui.settingsOpen; renderPanel(); }
+});
+
+// MARK: start
+
+bridge.on('state', message => {
+  const before = world.character;
+  world = { agent: message.agent ?? null, character: message.character ?? 'pina', project: message.project ?? null, pendingCount: message.pendingCount ?? null,
+    threads: message.threads ?? [], working: Boolean(message.working) };
+  configArrived(sprites, before, world.character);                           // 首次配置到了：马上预载这个角色 idle 的第一帧，屏幕列表回没回都一样
+  if (boot.booting) paintFirst();
+  if (ui.panel === 'prepare' && world.project?.status === 'ready') close();
+  else if (ui.panel === 'candidates' && world.project?.status !== 'ambiguous') close();
+  else renderPanel();
+});
+bridge.on('prepared', message => preparing.reply(message));
+bridge.on('close', () => coda.close());
+// 宿主还没有屏幕变化的事件：这里先靠 3 秒轮询加 focus、pageshow、visibilitychange 兜底，有了事件再接进来。
+setInterval(readScreens, 3000);
+for (const name of ['focus', 'pageshow', 'visibilitychange']) {
+  addEventListener(name, () => { if (rereadsScreens(name, document.visibilityState)) readScreens(); });
+}
+// 手势与帧循环：启动（第一次拿到非空屏幕列表）时才有。启动前按下的那一次还没有监听，不会到启动后才松手触发轻点或长按。
+function start() {
+  listenGestures(boot.gestures({
+    tap, two: menu, long: menu,
+    drag: {
+      start(p) {
+        if (fromPanel) return;
+        const butler = boot.butler, s = screenPoint(p);
+        close();
+        pointer = s;
+        if (butler.tucked) { butler.x = s.x; butler.tucked = null; hold = { dx: 0, dy: s.y - butler.foot }; } else hold = { dx: s.x - butler.x, dy: s.y - butler.foot };
+      },
+      move(p) { if (hold) { pointer = screenPoint(p); carry(boot.butler, hold, pointer, dragTarget(pointer, hold, boot.screens)); } },
+      end() { if (hold) { settle(boot.butler, dragTarget(pointer, hold, boot.screens)); hold = null; } },
+    },
+  }), { longMs: 450 });
+  frameLoop(() => { tick += 1; draw(); });
+}
+
+// hello 先发，不等屏幕列表；首帧也不等屏幕列表与第一轮 rAF，先摆一张有效的静态图。屏幕列表失败或迟迟不回就一直停在首帧，等轮询或唤醒重读。
+bridge.send({ type: 'hello' });
+paintFirst();
+readScreens();

@@ -29,3 +29,9 @@ OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪后台
 回执 `usage` 的模型身份（Coda 的 docs/plugins.md「Coda 的用量记录」）以 OpenCode 确认过的当前模型为准，不看 Coda 发过什么设置请求：入口从 OpenCode 的答复里读各会话 `model` 选项的当前值——`session/new`、`session/load`、`session/set_config_option` 答复里的 `configOptions`，以及它自己发的 `config_option_update`；所以会话一打开就选在服务的模型上（Coda 不再发设置请求）也认得，设置被拒绝时保持原来的。`session/prompt` 发出时就定下这一轮的身份，结算用定下的，不用结算时刻的。选的是所选模型服务里的模型（值是 `<provider ID>/<模型 ID>`）时，`usage` 顶层带 `service`（由注入地址 `…/resources/<接口种类>/<UUID><路径>` 得到的 `coda://<接口种类>/<UUID>`）与 `asked`（去掉 provider 前缀的裸模型 ID）；地址不是这个形状，或选的是 OpenCode 自己的模型，两者都不带。OpenCode 的回执没有上游实际型号，不报 `served`。Coda 对真实会话不发 `session/close`、`session/delete`（只对只读的探测会话发，先 delete 再 close），会话随进程结束；入口收到这两个请求时也清掉该会话的记录。
 
 模型服务的上下文与输出上限由 `agent/providers.mjs` 的 `serviceProvider` 从 `/models` 读：上下文依次取 `context_length`、`context_window`、`max_model_len`、`max_input_tokens`（不读 `meta.n_ctx_train`：训练窗口不是实际服务窗口），输出依次取 `max_output_tokens`、`max_completion_tokens`、`max_tokens`、`max_output_length`，只认正的安全整数，前一个缺失或无效就看下一个。都没有时上下文取 128000、输出取 16384（不超过上下文的一半）；不用 32768 之类的小兜底，因为 OpenCode 在上下文不小于 32000 时固定保留 16000 token，会让自动整理几乎每轮触发。上限在 OpenCode 进程启动时写入，已运行的进程需重启后才生效。
+
+## OpenCode CLI
+
+插件在清单里声明依赖的外部程序 `opencode`（`contributes.tools`，需要 Coda API Level 38）：Coda 在每台机器上按 `~/.opencode/bin/opencode`、再按 PATH 上的 `opencode` 的顺序找一次，用 `--version` 查版本，低于 `minimum`（2.1.4）算太旧。找到且版本够才启动 Agent（`agentTools`），缺了、太旧或跑不起来时拦住 Agent 并说明原因；比 2.1.4 新的照常运行，不提示。入口不自己找 CLI，只用 Coda 经 `CODA_TOOLS` 交来的那一份路径，没有交来就报错退出。
+
+装没装好、版本够不够，都由 Coda 判断。安装、更新插件和在插件页点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`，它只做一件事：运行 OpenCode 官方的 OpenCode 2 安装器（`https://opencode.ai/v2/install`，`--no-modify-path`，装到 `~/.opencode/bin`，不改 shell 配置），安装器的输出写到标准错误；安装器失败时退出码非零并在标准错误说明。脚本退出后由 Coda 重新找、重新查版本，仍不可用就让这次准备失败。

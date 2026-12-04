@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -59,8 +59,6 @@ for (const { api, keyed, regression } of cases)
     { skip: !binary, timeout: 120_000 }, async t => {
     const root = mkdtempSync(join(tmpdir(), 'coda-opencode-native-')), agents = [], requests = [];
     t.after(async () => { for (const agent of agents) { await agent.terminate(1000); agent.kill(); } rmSync(root, { recursive: true, force: true }); });
-    mkdirSync(join(root, '.opencode/bin'), { recursive: true });
-    symlinkSync(binary, join(root, '.opencode/bin/opencode'));
     writeFileSync(join(root, 'key'), 'fixture-service-key');
     const privateFile = join(root, 'private.txt');
     writeFileSync(privateFile, 'synthetic-file-secret');
@@ -122,7 +120,7 @@ for (const { api, keyed, regression } of cases)
               headers: { 'x-literal': '{env:OPENAI_API_KEY}', 'x-user-file': '{file:private.txt}' },
             } } } }), OPENCODE_CONFIG_CONTENT: '{env:ALL_CONFIG}',
           } : {}),
-          CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'),
+          CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'), CODA_TOOLS: JSON.stringify({ opencode: binary }),
           CODA_PLUGIN_SETTINGS: JSON.stringify({ 'opencode.modelProviders': ['fixture/service'] }),
           CODA_MODEL_PROVIDERS: JSON.stringify({ 'fixture/service': { api, title: 'Service fixture', url: api === 'anthropic-messages' ? url : `${url}/v1`, ...(keyed ? { keyFile: join(root, 'key') } : {}) } }) },
         onMessage: m => updates.push(m) });
@@ -206,8 +204,6 @@ async function retrying(t, answers, config = {}, decide) {
   const root = mkdtempSync(join(tmpdir(), 'coda-opencode-retry-')), turns = [], updates = [];
   let agent;
   t.after(async () => { if (agent) { await agent.terminate(1000); agent.kill(); } rmSync(root, { recursive: true, force: true }); });
-  mkdirSync(join(root, '.opencode/bin'), { recursive: true });
-  symlinkSync(binary, join(root, '.opencode/bin/opencode'));
   const server = createServer(async (request, response) => {
     let raw = '';
     for await (const chunk of request) raw += chunk;
@@ -244,7 +240,7 @@ async function retrying(t, answers, config = {}, decide) {
     agent = new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: root,
       env: { PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'),
         XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'), OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true', OPENCODE_DISABLE_MODELS_FETCH: 'true',
-        CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'), CODA_PLUGIN_SETTINGS: '{}' },
+        CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'), CODA_TOOLS: JSON.stringify({ opencode: binary }), CODA_PLUGIN_SETTINGS: '{}' },
       onMessage: message => {
         updates.push(message);
         if (message.method === 'session/request_permission') agent.respond(message.id, { outcome: { outcome: 'selected', optionId: decide?.(message) ?? 'once' } });

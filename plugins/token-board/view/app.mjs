@@ -6,6 +6,8 @@
 import { summarize } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
 import { cleanText, rangeWindow } from '../lib/usage.mjs';
+import { accordName, loadAccordName } from './accord-name.mjs';
+import { shortModel } from './model-name.mjs';
 
 const coda = window.coda;
 const root = document.getElementById('root');
@@ -67,6 +69,8 @@ Promise.resolve(coda.watch(KIND, ({ type, entry }) => {
   if (type === 'DELETED') records.delete(key); else records.set(key, entry);
   changed();
 })).catch(error => { loadError = error?.message ?? String(error); }).then(() => { ready = true; render(); });
+// 昵称的统一样式（曜金、铂银、寒霜尾号）异步接入，到了就重画一次；旧版客户端没有这个模块时照旧显示普通文字。
+loadAccordName(changed);
 // 跨过午夜后「今天」要跟着变：按当前时刻重算窗口，不读任何东西。
 setInterval(changed, 60_000);
 
@@ -105,7 +109,7 @@ const PALETTE = [['orange', '#ff9500'], ['green', '#34c759'], ['pink', '#ff2d55'
 const MAX_LINES = 8;   // 榜单前 8 位和自己的行
 const cssColor = ([name, fallback]) => `var(--coda-${name}, ${fallback})`;
 const dot = color => { const node = h('i', { class: 'dot' }); node.style.background = color; return node; };
-// 画哪几条线：每个榜单行一条（取这一行自己的线），榜单没有行时只有「我」的本机合计；自己的行用强调色，好友行按榜单顺序从色板里轮着取，
+// 画哪几条线（`author` 只在名字是 Accord 昵称时给，单一本人的「我」没有）：每个榜单行一条（取这一行自己的线），榜单没有行时只有「我」的本机合计；自己的行用强调色，好友行按榜单顺序从色板里轮着取，
 // 只画榜单前 8 位和自己的行；所有人都没有用量就一条也不画。
 function trendLines({ board, trend }) {
   if (!trend.lines.some(line => line.cumulative.at(-1) > 0)) return [];
@@ -113,8 +117,8 @@ function trendLines({ board, trend }) {
   let taken = 0;
   return trend.lines.flatMap(line => {
     const row = rows.get(line.author), id = line.author ?? ME;
-    if (line.self) return [{ id, self: true, name: selves > 1 ? row.displayId : '我', color: cssColor(['accent', '#0a84ff']), cumulative: line.cumulative }];
-    return row.rank <= MAX_LINES ? [{ id, self: false, name: row.displayId, color: cssColor(PALETTE[taken++ % PALETTE.length]), cumulative: line.cumulative }] : [];
+    if (line.self) return [{ id, author: selves > 1 ? line.author : null, self: true, name: selves > 1 ? row.displayId : '我', color: cssColor(['accent', '#0a84ff']), cumulative: line.cumulative }];
+    return row.rank <= MAX_LINES ? [{ id, author: line.author, self: false, name: row.displayId, color: cssColor(PALETTE[taken++ % PALETTE.length]), cumulative: line.cumulative }] : [];
   });
 }
 // y 轴刻度：3 到 5 条网格（含 0），步长取 1、2、2.5、5 乘 10 的幂。
@@ -148,7 +152,7 @@ function trendCard({ starts }, lines) {
     const i = frac.reduce((best, f, j) => (Math.abs(f - at) < Math.abs(frac[best] - at) ? j : best), 0);
     cursor.setAttribute('x1', x(frac[i]).toFixed(1)); cursor.setAttribute('x2', x(frac[i]).toFixed(1)); cursor.style.display = '';
     tip.replaceChildren(h('div', { class: 'tip-time secondary num' }, today ? clock(starts[i]) : monthDay(starts[i])),
-      ...lines.map(line => [line, line.cumulative[i]]).sort((a, b) => b[1] - a[1]).map(([line, v]) => h('div', { class: 'tip-row' }, dot(line.color), h('span', { class: 'truncate' }, line.name), h('b', { class: 'num' }, tokens(v)))));
+      ...lines.map(line => [line, line.cumulative[i]]).sort((a, b) => b[1] - a[1]).map(([line, v]) => h('div', { class: 'tip-row' }, dot(line.color), h('span', { class: 'truncate' }, accordName({ author: line.author, title: line.name })), h('b', { class: 'num' }, tokens(v)))));
     tip.style.left = `${(x(frac[i]) / W) * 100}%`; tip.style.transform = at > 0.5 ? 'translateX(calc(-100% - 8px))' : 'translateX(8px)'; tip.style.display = '';
   };
   const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', role: 'img', 'aria-label': `${rangeLabel()}累计 Token`, onpointerdown: show, onpointermove: show, onpointerup: hide, onpointercancel: hide, onpointerleave: hide },
@@ -163,7 +167,7 @@ function trendCard({ starts }, lines) {
 // 查不到价的型号没算进金额：写出 Token 数和最多两个型号名。
 function unpriced(total) {
   if (!total.unpricedTokens) return null;
-  const names = total.models.filter(m => m.unpricedTokens > 0).map(m => shown(m.model));
+  const names = total.models.filter(m => m.unpricedTokens > 0).map(m => shown(shortModel(m.model)));
   return h('div', { class: 'unpriced' }, `另有 ${tokens(total.unpricedTokens)} 的型号查不到公开价格，没算进金额（${names.slice(0, 2).join('、')}${names.length > 2 ? '…' : ''}）`);
 }
 
@@ -174,6 +178,7 @@ function stack(c) {
 
 const legend = c => h('div', { class: 'legend' }, PARTS.map(([key, label]) => h('div', {}, h('span', {}, h('i', { class: `c-${key}` }), label), h('b', { class: 'num' }, tokens(c[key])))));
 
+// 型号行写短名（view/model-name.mjs），展开后第一行是完整型号名；数字一格不折行，名字放不下就省略。
 // 型号行都能点开：回合、占比、缓存命中、四项 Token，按 Agent、设备（「我」且不止一台有用量）、请求来源（有区分价值时）拆开。
 // 请求来源：只有一个请求项、它的 asked 就是型号名、又没有服务时不列（和型号名同名，没有信息）。
 const hasItems = m => m.items.length > 1 || m.items.some(item => (item.asked ?? m.model) !== m.model || (item.api && item.api !== m.model));
@@ -190,6 +195,7 @@ function modelDetail(m, total) {
   const agents = (m.agents ?? []).filter(a => a.agent != null && a.agent !== '_');
   const direct = m.items.some(item => item.api);
   return h('div', { class: 'mdetail' },
+    shortModel(m.model) !== m.model ? h('div', { class: 'mid secondary selectable' }, shown(m.model)) : null,
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
     agents.length ? section('Agent', agents.map(a => [shown(a.agent), null, a]), priced) : null,
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
@@ -202,7 +208,7 @@ function modelList(models, total, scope, limit) {
     fill.style.width = `${total ? Math.max(1, Math.round((m.totalTokens / total) * 100)) : 0}%`;
     return h('li', {},
       h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
-        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, fill)),
+        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(m.model))), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, fill)),
       open ? modelDetail(m, total) : null);
   });
   return h('ul', { class: 'models' }, rows, models.length > limit ? h('button', { class: 'more', onclick: () => { showAll = true; render(); } }, `展开全部 ${models.length} 个型号`) : null);
@@ -234,7 +240,7 @@ function entry(e, color) {
     h('button', { 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(e.author); else expanded.add(e.author); highlight = highlight === id ? null : id; render(); } },
       h('span', { class: 'rank num' }, String(e.rank)),
       color ? dot(color) : null,
-      h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, e.displayId), e.self ? h('span', { class: 'tag' }, '我') : null), h('span', { class: 's num' }, rowNote(e))),
+      h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, accordName({ author: e.author, title: e.displayId })), e.self ? h('span', { class: 'tag' }, '我') : null), h('span', { class: 's num' }, rowNote(e))),
       h('span', { class: 'amt num' }, tokens(e.totalTokens))),
     open ? h('div', { class: 'detail' }, e.models.length ? modelList(e.models, e.totalTokens, e.author, Infinity) : h('p', { class: 'empty' }, '没有模型明细')) : null);
 }

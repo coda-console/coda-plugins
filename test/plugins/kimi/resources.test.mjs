@@ -3,14 +3,14 @@
 // the record command resource.mjs). Signing in and installing with the CLI's own login and installer: sign-in.test.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, rm, access, mkdir, utimes } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, writeFile, rm, access, mkdir, utimes } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { resourceRecordsProblem } from '@coda-console/protocol/validate';
 import { resourceRecords } from '../../helpers/resources.mjs';
 import { account, resource, windows } from '../../../plugins/kimi/scripts/quota.mjs';
 import { KimiUnavailable, kimiWeb } from '../../../plugins/kimi/scripts/web.mjs';
-import { barePath, pluginEnv } from '../command.mjs';
+import { pluginEnv } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
 async function root(t) { const dir = await mkdtemp(join(tmpdir(), 'coda-kimi-')); t.after(() => rm(dir, { recursive: true, force: true })); return dir; }
 
@@ -44,7 +44,7 @@ else {
   process.on('SIGTERM', () => process.exit(0));
 }
 `;
-// A machine's home with that CLI where its installer puts it, and a Kimi home in `mode`, signed in unless `signedIn` is false.
+// A machine's home with that CLI in ~/.kimi-code/bin (`env` hands it over in CODA_TOOLS), and a Kimi home in `mode`, signed in unless `signedIn` is false.
 async function machine(t, mode, { signedIn = true } = {}) {
   const home = await root(t), kimiHome = join(home, '.kimi-code'), binary = join(kimiHome, 'bin/kimi');
   await mkdir(dirname(binary), { recursive: true });
@@ -52,7 +52,7 @@ async function machine(t, mode, { signedIn = true } = {}) {
   await writeFile(join(kimiHome, 'mode'), mode);
   if (signedIn) { await mkdir(join(kimiHome, 'credentials')); await writeFile(join(kimiHome, 'credentials/kimi-code.json'), '{}'); }
   const requests = async () => (await readFile(join(kimiHome, 'requests.jsonl'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
-  return { home, kimiHome, binary, requests, setMode: value => writeFile(join(kimiHome, 'mode'), value) };
+  return { home, kimiHome, binary, requests, env: extra => pluginEnv('kimi', { HOME: home, KIMI_CODE_HOME: '', CODA_TOOLS: JSON.stringify({ kimi: binary }), ...extra }), setMode: value => writeFile(join(kimiHome, 'mode'), value) };
 }
 
 test('the quota is what the plan has left, booster balance included; who is signed in is a nickname and level, never a phone or email', () => {
@@ -101,7 +101,7 @@ test('the type shows the login and its quota, asks who it is once per state of t
   const m = await machine(t, 'ok', { signedIn: false }), state = join(m.home, 'state');
   await mkdir(state);
   const read = async () => {
-    const [record] = await resourceRecords(pluginDir('kimi'), { env: pluginEnv('kimi', { HOME: m.home, KIMI_CODE_HOME: '', CODA_PLUGIN_STATE: state }) });
+    const [record] = await resourceRecords(pluginDir('kimi'), { env: m.env({ CODA_PLUGIN_STATE: state }) });
     assert.deepEqual([record.key, record.spec.type, record.spec.title], ['account', 'account', 'Kimi']);
     assert.deepEqual(record.spec.signIn, { installed: true, installable: true, note: record.spec.signIn.note });
     return record.spec.resources;
@@ -133,14 +133,22 @@ test('the type shows the login and its quota, asks who it is once per state of t
 });
 
 test('a login without its CLI, or one that cannot be read, is one row saying so, and the sign-in is still in the record', async t => {
-  // The CLI is looked for in the machine's own directory of the test and on a PATH of this Node alone.
-  const records = async (m, extra = {}) => resourceRecords(pluginDir('kimi'), { env: { ...pluginEnv('kimi', { HOME: m.home, KIMI_CODE_HOME: '', ...extra }), PATH: await barePath(join(m.home, 'bare')) } }).then(([record]) => record.spec);
-  // No CLI: the sign-in is the way to get it.
+  const records = async (m, extra = {}, tools = m.env().CODA_TOOLS) => {
+    const env = m.env(extra);
+    delete env.CODA_TOOLS;
+    if (tools !== null) env.CODA_TOOLS = tools;
+    return resourceRecords(pluginDir('kimi'), { env }).then(([record]) => record.spec);
+  };
+  // No CLI handed over: the sign-in is the way to get it, though a CLI is in ~/.kimi-code/bin, which is not looked for.
   const gone = await machine(t, 'ok');
-  await rm(gone.binary);
-  const none = await records(gone);
-  assert.deepEqual(none.resources, [{ name: 'Kimi', values: [], buttons: [], error: '这台机器上找不到 Kimi CLI，用「···」里的「重新登录」安装' }]);
-  assert.equal(none.signIn.installed, false);
+  for (const tools of [null, 'not json', '{"git":"/usr/bin/git"}']) {
+    const none = await records(gone, {}, tools);
+    assert.deepEqual(none.resources, [{ name: 'Kimi', values: [], buttons: [], error: '这台机器上找不到 Kimi CLI，用「···」里的「重新登录」安装' }], String(tools));
+    assert.equal(none.signIn.installed, false);
+  }
+  // No login file: nothing, whether the CLI is there or not.
+  const fresh = await machine(t, 'ok', { signedIn: false });
+  assert.deepEqual((await records(fresh, {}, null)).resources, []);
   // A login file that cannot even be looked at.
   const odd = await machine(t, 'ok', { signedIn: false });
   await writeFile(join(odd.home, 'file'), '');
@@ -148,10 +156,20 @@ test('a login without its CLI, or one that cannot be read, is one row saying so,
   assert.deepEqual(unreadable.resources, [{ name: 'Kimi', values: [], buttons: [], error: '读不了 Kimi 的登录：ENOTDIR' }]);
 });
 
+test('the record asks the CLI in CODA_TOOLS, not the one in ~/.kimi-code/bin', async t => {
+  const m = await machine(t, 'ok'), chosen = join(m.home, 'chosen-kimi'), state = join(m.home, 'state');
+  await mkdir(state);
+  await rename(m.binary, chosen);
+  await writeFile(m.binary, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const [record] = await resourceRecords(pluginDir('kimi'), { env: m.env({ CODA_PLUGIN_STATE: state, CODA_TOOLS: JSON.stringify({ kimi: chosen }) }) });
+  assert.equal(record.spec.resources[0].name, '登月者0448');
+  await assert.rejects(resourceRecords(pluginDir('kimi'), { env: m.env({ CODA_PLUGIN_STATE: state }) }), { message: 'Kimi CLI 提前退出了' });
+});
+
 test('a CLI that cannot be asked, or whose server fails, after a reading that went well fails the command with the reason, keeping the record Coda has', async t => {
   const m = await machine(t, 'ok'), state = join(m.home, 'state');
   await mkdir(state);
-  const read = () => resourceRecords(pluginDir('kimi'), { env: pluginEnv('kimi', { HOME: m.home, KIMI_CODE_HOME: '', CODA_PLUGIN_STATE: state }) });
+  const read = () => resourceRecords(pluginDir('kimi'), { env: m.env({ CODA_PLUGIN_STATE: state }) });
   assert.equal((await read())[0].spec.resources[0].name, '登月者0448');
   // The server answers 503 for the quota, then the CLI exits before it serves.
   await m.setMode('down');

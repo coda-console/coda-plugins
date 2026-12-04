@@ -18,11 +18,41 @@ function start(t, env = {}) {
   mkdirSync(join(home, '.local/bin'), { recursive: true });
   writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))} "$@"\n`, { mode: 0o755 });
   const p = new AgentProcess({ onMessage: message => messages.push(message), command: manifest('antigravity').contributes.agents[0].command, cwd: home,
-    env: { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'),
+    env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ agy: join(home, '.local/bin/agy') }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'),
       FAKE_AGY_CLEAN_LOG: join(home, 'clean.log'), FAKE_AGY_ORDER: join(home, 'order.log'), ...env } });
   t.after(async () => { await p.terminate(1500); p.kill(); rmSync(home, { recursive: true, force: true }); });
   return { home, p, messages, request: async (method, params) => (await p.request(method, params, { timeout: 5000 })).result };
 }
+
+test('the entry starts the CLI in CODA_TOOLS, not the one in ~/.local/bin', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'antigravity-entry-tools-')), chosen = join(home, 'chosen/agy');
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.local/bin'), { recursive: true }); mkdirSync(join(home, 'chosen'));
+  writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\n: > ${quote(join(home, 'home-ran'))}\n`, { mode: 0o755 });
+  writeFileSync(chosen, `#!/bin/sh\n: > ${quote(join(home, 'chosen-ran'))}\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))} "$@"\n`, { mode: 0o755 });
+  const p = new AgentProcess({ command: manifest('antigravity').contributes.agents[0].command, cwd: home,
+    env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ agy: chosen }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity') } });
+  t.after(async () => { await p.terminate(1500); p.kill(); });
+  await p.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeout: 5000 });
+  assert.equal(existsSync(join(home, 'chosen-ran')), true);
+  assert.equal(existsSync(join(home, 'home-ran')), false);
+});
+
+for (const [why, tools] of [['not set', undefined], ['not JSON', 'not json'], ['without agy', '{"git":"/usr/bin/git"}'], ['an empty path', '{"agy":""}']])
+  test(`the entry says Coda did not hand over the CLI and starts none when CODA_TOOLS is ${why}`, async t => {
+    const home = mkdtempSync(join(tmpdir(), 'antigravity-entry-none-')), ran = join(home, 'ran');
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    mkdirSync(join(home, '.local/bin'), { recursive: true });
+    writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\n: > ${quote(ran)}\n`, { mode: 0o755 });
+    const env = { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity') };
+    delete env.CODA_TOOLS;
+    if (tools !== undefined) env.CODA_TOOLS = tools;
+    const p = new AgentProcess({ command: manifest('antigravity').contributes.agents[0].command, cwd: home, env });
+    t.after(async () => { await p.terminate(1500); p.kill(); });
+    assert.equal((await p.exited).code, 1);
+    assert.match(p.stderr, /Coda 没有交来 Antigravity CLI 的路径.*CODA_TOOLS/);
+    assert.equal(existsSync(ran), false);
+  });
 
 const METHODS = ['session/new', 'session/load', 'session/resume'];
 const sessionParams = method => ({ cwd: '/work', mcpServers: [], ...(method === 'session/new' ? {} : { sessionId: 's' }) });

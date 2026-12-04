@@ -1,0 +1,57 @@
+/* 群管理页：颜色只取 App 给的 --coda-* 变量（带回退），手机优先，>= 680px 宽屏居中。 */
+:root {
+  color-scheme: light dark;
+  --fg: var(--coda-foreground, CanvasText);
+  --fg2: var(--coda-secondary, #6e6e73);
+  --fg3: var(--coda-tertiary, #8e8e93);
+  --bg: var(--coda-background, Canvas);
+  --card: var(--coda-card, color-mix(in srgb, var(--fg) 4%, var(--bg)));
+  --fill: var(--coda-fill, rgba(120, 120, 128, .12));
+  --line: var(--coda-separator, rgba(120, 120, 128, .24));
+  --accent: var(--coda-accent, #0a84ff);
+  --green: var(--coda-green, #34c759);
+  --orange: var(--coda-orange, #ff9500);
+  --red: var(--coda-red, #ff3b30);
+  --mono: var(--coda-mono, ui-monospace, Menlo, monospace);
+  font: var(--coda-font-size, 13px)/1.45 var(--coda-font, -apple-system, system-ui, sans-serif);
+  color: var(--fg); background: transparent;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.mono { font-family: var(--mono); font-size: .92em; }
+.secondary { color: var(--fg2); }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.spacer { flex: 1 1 auto; }
+
+.page { max-width: 760px; margin: 0 auto; padding: 12px 16px 24px; display: flex; flex-direction: column; gap: 18px; }
+.hint { margin: 0; color: var(--fg2); font-size: .92em; overflow-wrap: anywhere; }
+.error { margin: 0; color: var(--red); overflow-wrap: anywhere; }
+.warn { margin: 0; padding: 9px 11px; border-radius: 11px; background: color-mix(in srgb, var(--orange) 14%, transparent); color: var(--orange); overflow-wrap: anywhere; }
+.empty { margin: 0; padding: 18px 16px; text-align: center; color: var(--fg2); border: 1px dashed var(--line); border-radius: 14px; }
+.line { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.stack { display: flex; flex-direction: column; gap: 10px; }
+input, select { flex: 1 1 160px; width: 100%; min-width: 0; padding: 8px 10px; border-radius: var(--coda-radius, 9px); border: 1px solid var(--line); background: var(--bg); outline: none; }
+input:focus, select:focus { border-color: var(--accent); }
+
+.sec { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; font-size: 1em; font-weight: 650; color: var(--fg2); }
+.count { padding: 0 7px; border-radius: 999px; font-size: .85em; background: var(--fill); font-variant-numeric: tabular-nums; }
+.card { padding: 12px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.head { width: 100%; display: flex; align-items: center; gap: 8px; padding: 0; border: 0; background: none; text-align: left; min-width: 0; }
+.name { font-weight: 650; overflow-wrap: anywhere; }
+.badge { flex: none; padding: 1px 7px; border-radius: 6px; font-size: .85em; font-weight: 550; white-space: nowrap; background: var(--fill); color: var(--fg2); }
+.badge.ok { background: color-mix(in srgb, var(--green) 16%, transparent); color: var(--green); }
+.badge.off { background: color-mix(in srgb, var(--red) 16%, transparent); color: var(--red); }
+.friend .hint { flex: 1 1 100%; }
+.member { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); }
+
+.btn { padding: 7px 14px; border-radius: var(--coda-radius, 9px); border: 0; font-weight: 600; background: var(--accent); color: #fff; white-space: nowrap; }
+.btn.quiet { background: var(--fill); color: var(--fg); }
+.btn.danger { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); }
+.btn.small { padding: 4px 11px; font-weight: 550; font-size: .92em; }
+.confirm { padding: 10px; border-radius: 11px; background: color-mix(in srgb, var(--red) 11%, transparent); display: flex; flex-direction: column; gap: 8px; }

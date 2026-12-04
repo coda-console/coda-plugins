@@ -73,7 +73,7 @@ function machine(t) {
   const clients = [];
   t.after(async () => { for (const c of clients) c.kill(); chmodSync(state, 0o755); rmSync(home, { recursive: true, force: true }); });
   const entry = (env = {}) => {
-    const c = new Client({ ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'), CODA_PLUGIN_STATE: state, FAKE_AGY_LOG: log, FAKE_AGY_CLEAN_LOG: cleanLog, FAKE_AGY_ORDER: orderLog, ...env });
+    const c = new Client({ ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ agy: join(home, '.local/bin/agy') }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'), CODA_PLUGIN_STATE: state, FAKE_AGY_LOG: log, FAKE_AGY_CLEAN_LOG: cleanLog, FAKE_AGY_ORDER: orderLog, ...env });
     clients.push(c);
     return c;
   };

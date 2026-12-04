@@ -19,7 +19,7 @@ const PLUGIN = 'plugins/memory', TESTS = 'test/plugins/memory';
 
 // R1：import 只能是这些内置模块（必须带 node: 前缀），或解析后仍在插件目录内的相对路径。
 const BUILTINS = new Set(['node:assert', 'node:assert/strict', 'node:buffer', 'node:crypto', 'node:events', 'node:fs', 'node:fs/promises',
-  'node:os', 'node:path', 'node:path/posix', 'node:string_decoder', 'node:timers', 'node:timers/promises', 'node:url', 'node:util']);
+  'node:os', 'node:path', 'node:path/posix', 'node:string_decoder', 'node:timers', 'node:timers/promises', 'node:url', 'node:util', 'node:vm']);
 // R2：没有外部二进制、没有网络、没有数据库、没有后台线程。
 const FORBIDDEN_MODULES = new Set(['child_process', 'http', 'https', 'http2', 'net', 'tls', 'dgram', 'sqlite', 'worker_threads']);
 const FORBIDDEN_TEXT = [[/\bfetch\s*\(/, 'fetch('], [/WebSocket/, 'WebSocket']];
@@ -33,13 +33,13 @@ const LAYER = { 'lib/definitions.mjs': 0, 'lib/optmem.mjs': 1, 'lib/settings.mjs
   'main.mjs': 4, 'scripts/instructions.mjs': 4 };
 const FS_ALLOWED = new Set(['lib/store.mjs', 'lib/settings.mjs', 'lib/queue.mjs', 'scripts/instructions.mjs']);
 // R5：清单里写死的部分（其余数字与 definitions.mjs 比）。
-const USES = { 'coda/thread@1': ['workspace'], 'coda/machine@1': ['read'] };
+const USES = { 'coda/thread@1': ['workspace'], 'coda/machine@1': ['read'], 'coda/project@1': ['read', 'repository-identity'], 'coda/plugin@1': ['read'] };
 const FILES = ['main.mjs', 'lib', 'scripts', 'skills', 'README.md'];
-const SETTINGS = ['memory.enabled', 'memory.wakeLines', 'memory.memoryDir'];
-const REQUIRED = { wake: [], note: ['text'], nap: [], recall: ['pattern'], zoom: ['block'], forget: ['block'] };
+const SETTINGS = ['memory.enabled', 'memory.wakeLines', 'memory.memoryDir', 'memory.shared', 'memory.retired'];
+const REQUIRED = { wake: [], note: ['text'], nap: [], recall: ['pattern'], zoom: ['block'], forget: ['block'], where: [] };
 const BLOCK_PATTERN = '^\\d+-\\d+$', PROTOCOL = 'memory/engine@1', MIN_VERSION = [0, 3, 0];
 // R6：写路径收口。
-const WRITERS = /\b(?:logAppend|treePut|treeDrop|importLegacy)\b/, WRITER_FILES = new Set(['lib/store.mjs', 'lib/service.mjs']);
+const WRITERS = /\b(?:logAppend|logPrepare|treePut|treeDrop|importLegacy|repoBind)\b/, WRITER_FILES = new Set(['lib/store.mjs', 'lib/service.mjs']);
 const LOCK = /\bwithProjectLock\b/, LOCK_FILES = new Set(['lib/queue.mjs', 'lib/service.mjs']);
 // R7：锁定的导出。三个引擎模块只许用 `export [async] function` 导出下面这些，参数表逐字相同（不计空白）。
 const SIGNATURES = {
@@ -47,11 +47,13 @@ const SIGNATURES = {
     'function pendingCount(T, countAt)', 'function checkText(text, entryChars)', 'function encodeLog(id, date, text)', 'function decodeLog(buf, index)',
     'function encodeTree(text)', 'function decodeTree(buf)', 'function paginate(lines, { partChars, partLines })', 'function parseConfig(text, where)'],
   'lib/store.mjs': ['async function openStore(root, memoryDir, { wakeLines })', 'async function legacyPending(store, repoDir, memoryDir)',
-    'async function importLegacy(store, lock, repoDir, memoryDir)', 'async function logCount(store)', 'async function logSlice(store, lo, hi)',
+    'async function importLegacy(store, lock, repoDir, memoryDir, repo = null)', 'async function logCount(store)', 'async function logExists(store)', 'async function logPrepare(store, lock)', 'async function logSlice(store, lo, hi)',
     'async function* logScan(store, T)', 'async function treeCount(store, size)', 'async function treeGet(store, block)',
-    'async function logAppend(store, lock, date, text)', 'async function treePut(store, lock, block, text)', 'async function treeDrop(store, lock, block, T)'],
+    'async function logAppend(store, lock, date, text)', 'async function treePut(store, lock, block, text)', 'async function treeDrop(store, lock, block, T)',
+    'async function repoGet(store)', 'async function repoBind(store, lock, repo)'],
   'lib/service.mjs': ['async function wake(ctx, { part = 1, snapshot } = {})', 'async function note(ctx, { text } = {})', 'async function nap(ctx, { block, summary } = {})',
-    'async function recall(ctx, { pattern, limit } = {})', 'async function zoom(ctx, { block } = {})', 'async function forget(ctx, { block } = {})'],
+    'async function recall(ctx, { pattern, limit } = {})', 'async function zoom(ctx, { block } = {})', 'async function forget(ctx, { block } = {})',
+    'async function owner(ctx, repo)'],
 };
 const DEFINITIONS = ['CONFIG_FILE', 'DEFAULT_MEMORY_DIR', 'ENTRY_MAX', 'KNOBS', 'LOG_FILE', 'LOG_REC', 'OPERATIONS', 'PART_CHARS_MAX', 'PART_LINES_MAX',
   'PATTERN_MAX', 'RAW_MAX', 'READ_ONLY', 'RECALL_LIMIT_MAX', 'RESULT_BYTES_MAX', 'TREE_DIR', 'TREE_REC', 'WAKE_LINES_MAX', 'WAKE_LINES_MIN', 'fail'];
@@ -277,6 +279,8 @@ export function checkMemoryPlugin(root) {
   expectSetting('memory.enabled', { type: 'boolean', default: false });
   expectSetting('memory.wakeLines', { type: 'integer', default: KNOBS.WAKE_LINES, minimum: WAKE_LINES_MIN, maximum: WAKE_LINES_MAX });
   expectSetting('memory.memoryDir', { type: 'string', default: DEFAULT_MEMORY_DIR });
+  expectSetting('memory.shared', { type: 'array', default: [] });
+  expectSetting('memory.retired', { type: 'array', default: [] });
 
   const protocols = manifest.contributes?.protocols ?? [];
   if (protocols.length !== 1 || protocols[0]?.name !== PROTOCOL) r5(`须恰好声明一个协议 ${PROTOCOL}`);
@@ -343,7 +347,7 @@ const SEEDS = [
   ['R1', 'package-lock.json', create(`${PLUGIN}/package-lock.json`, '{}')],
   ['R1', '第三方包', prepend('main.mjs', "import pad from 'left-pad';")],
   ['R1', '不带 node: 前缀的内置模块', prepend('main.mjs', "import { join } from 'path';")],
-  ['R1', '白名单外的内置模块', prepend('lib/service.mjs', "import vm from 'node:vm';")],
+  ['R1', '白名单外的内置模块', prepend('lib/service.mjs', "import zlib from 'node:zlib';")],
   ['R1', '指到插件之外', prepend('main.mjs', "import '../../scripts/check-plugins.mjs';")],
   ['R1', '多行 import 的第三方包', prepend('main.mjs', "import {\n  a,\n  b as c,\n} from 'some-package';")],
   ['R1', '再导出第三方包', append('main.mjs', "export * from 'some-package';")],
@@ -392,6 +396,7 @@ const SEEDS = [
   ['R5', 'wakeLines 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.wakeLines'].default = 100; })],
   ['R5', 'wakeLines 的下限', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.wakeLines'].minimum = 1; })],
   ['R5', 'enabled 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.enabled'].default = true; })],
+  ['R5', 'shared 的默认值（初始私有）', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.shared'].default = [{ project: 'x', name: 'x' }]; })],
   ['R5', 'memoryDir 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.memoryDir'].default = 'memory'; })],
   ['R5', 'limit 的上限', manifestEdit((manifest, protocol) => { protocol.operations.recall.input.properties.limit.maximum = 50; })],
   ['R5', 'pattern 的长度', manifestEdit((manifest, protocol) => { protocol.operations.recall.input.properties.pattern.maxLength = 1024; })],

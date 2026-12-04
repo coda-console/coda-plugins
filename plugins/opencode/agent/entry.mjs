@@ -7,8 +7,8 @@
 // signal to this process stops it) with a non-zero exit code, a signal or a prompt unanswered, the log and the prompts still
 // waiting say how (exit.mjs).
 import { spawn } from 'node:child_process';
+import { writeSync } from 'node:fs';
 import { readLines } from './lines.mjs';
-import { opencodeBinary } from './binary.mjs';
 import { groupedModels } from './groups.mjs';
 import { chosenServices, providerEnvironment, serviceNames } from './providers.mjs';
 import { LongRetries } from './retries.mjs';
@@ -22,6 +22,15 @@ import { modeEnvironment } from './mode-config.mjs';
 import { opencodeDisplayNames } from './display.mjs';
 import { ModeSessions } from './mode-sessions.mjs';
 
+// The OpenCode CLI is the one Coda found on this machine (the `opencode` tool of `contributes.tools`) and passes as CODA_TOOLS;
+// without it the entry does not look for one of its own.
+const opencode = (() => {
+  let path;
+  try { path = JSON.parse(process.env.CODA_TOOLS).opencode; } catch {}
+  if (typeof path === 'string' && path) return path;
+  writeSync(2, 'Coda 没有交来 OpenCode CLI 的路径：环境变量 CODA_TOOLS 缺失、不是 JSON，或没有 opencode 这一项\n');
+  process.exit(1);
+})();
 const services = chosenServices(), names = serviceNames(services);
 const parse = line => { try { const value = JSON.parse(line); return value && typeof value === 'object' && !Array.isArray(value) ? value : null; } catch { return null; } };
 // The ids of the prompts Coda has asked and OpenCode has not answered yet.
@@ -48,7 +57,7 @@ const channel = await shellChannel({
     ? `${message.sessionId}:${message.toolCallId}` : message.toolCallId }, source),
   disconnected: source => shells.disconnected(source),
 });
-const cli = spawn(opencodeBinary() ?? 'opencode', ['acp'], {
+const cli = spawn(opencode, ['acp'], {
   env: shellEnvironment(modeEnvironment(await providerEnvironment(process.env, fetch, services)), channel.socket), stdio: ['pipe', 'pipe', 'pipe'],
 });
 let stderr = '';

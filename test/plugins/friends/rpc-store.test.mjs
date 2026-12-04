@@ -1010,3 +1010,63 @@ test('findLiveGrant uses the same rule as addGrant: same machine key, friend and
   await store.revokeGrant(GRANT, START + 1);
   assert.equal(await store.findLiveGrant(match), null);
 });
+
+// ---- Agent 类的授权 ----
+
+const AGENT_ROW = { holder: { machine: A }, grantee: C, agent: 'agent-claude', createdAt: START };
+
+test('an agent grant row holds only the granted machine key and the agent record besides the shared fields: added once, revoked to disk with its first time, read back after a restart', async t => {
+  const { dir, store, ids } = await setup(t);
+  const added = await store.addAgentGrant(AGENT_ROW);
+  assert.deepEqual(added, { created: true, entry: { id: GRANT, type: 'agent', ...AGENT_ROW } });
+  assert.deepEqual(await grantsFile(dir), { v: 3, grants: { [GRANT]: { id: GRANT, type: 'agent', ...AGENT_ROW } } });
+  // 同一把本机钥匙、同一台机器、同一条 Agent 记录：原样给回，不另生成授权号、不写盘。
+  const written = await readRaw(dir, 'grants.json');
+  assert.deepEqual(await store.addAgentGrant({ ...AGENT_ROW, createdAt: START + 1 }), { created: false, entry: added.entry });
+  assert.equal(await readRaw(dir, 'grants.json'), written);
+  assert.equal(ids.length, 1);
+  assert.deepEqual(await store.getAgentGrant(GRANT), added.entry);
+  assert.equal((await store.revokeAgentGrant(GRANT, START + 5)).revokedAt, START + 5);
+  assert.equal((await store.revokeAgentGrant(GRANT, START + 9)).revokedAt, START + 5, 'revoking again keeps the first time');
+  assert.equal(await store.revokeAgentGrant('nope'), null);
+  assert.deepEqual(await createRpcStore(dir).listAgentGrants(), [{ id: GRANT, type: 'agent', ...AGENT_ROW, revokedAt: START + 5 }]);
+  // 形状不对的不收，多一项也不行。
+  for (const bad of [{ ...AGENT_ROW, grantee: 'x' }, { ...AGENT_ROW, agent: '' }, { ...AGENT_ROW, holder: { machine: A, extra: 1 } }, { ...AGENT_ROW, createdAt: -1 }])
+    await assert.rejects(createRpcStore(join(dir, 'other')).addAgentGrant(bad), { code: 'invalid_input' }, JSON.stringify(bad));
+});
+
+test('the exec side never sees an agent row: not listed, not read, not revoked, scoped, ended or retracted through it, and no exec request can be admitted under it', async t => {
+  const { store } = await setup(t);
+  await store.addAgentGrant(AGENT_ROW);
+  assert.deepEqual(await store.listGrants(), []);
+  assert.equal(await store.getGrant(GRANT), null);
+  assert.equal(await store.findLiveGrant({ holder: { machine: A }, grantee: C, target: TARGET }), null);
+  assert.equal(await store.revokeGrant(GRANT), null);
+  assert.deepEqual(await store.setRestrict(GRANT, DIRS), { ok: false, code: 'not_found' });
+  assert.deepEqual(await store.endGrants(() => true, 'machine_changed'), []);
+  assert.equal(await store.markGrantRetracted(GRANT), null);
+  assert.equal((await store.getAgentGrant(GRANT)).revokedAt, undefined, 'none of them touched it');
+});
+
+test('grants.json goes to v3 once it holds an agent row, so older versions read it as corrupt and stop admission; v1 and v2 tables are read as before and keep both kinds of rows', async t => {
+  const { dir, rpc } = await setup(t);
+  let n = 0;
+  const store = createRpcStore(dir, { newId: () => `00000000-0000-4000-8000-${String(++n).padStart(12, '0')}` });
+  // 已有的 v2 表（带范围的 exec 授权）照读。
+  const exec = { id: GRANT, holder: { machine: A }, grantee: B, granteePerson: null, target: TARGET, ops: ['exec'], createdAt: START, restrict: DIRS };
+  await mkdir(rpc, { recursive: true });
+  await writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 2, grants: { [GRANT]: exec } }));
+  assert.deepEqual(await store.listGrants(), [exec]);
+  const { entry } = await store.addAgentGrant(AGENT_ROW);
+  const good = await grantsFile(dir);
+  assert.deepEqual(good, { v: 3, grants: { [GRANT]: exec, [entry.id]: entry } });
+  assert.deepEqual([await store.listGrants(), await store.listAgentGrants()], [[exec], [entry]]);
+  // 旧版的读法：v 须是按行算出的 1 或 2，行须是 exec 的形状；v3 两样都不合，所以旧版读它是损坏、停止准入（holder 的 ADMISSION_FILES），不会当空表。
+  // 这一版里版本与行对不上的同样是损坏：有 Agent 行却写 v1、v2，或 v3 里一行 Agent 行也没有。
+  for (const [text, why] of [[{ ...good, v: 2 }, 'v2 有 Agent 行'], [{ ...good, v: 1 }, 'v1 有 Agent 行'], [{ v: 3, grants: { [GRANT]: exec } }, 'v3 没有 Agent 行'],
+    [{ v: 3, grants: { [entry.id]: { ...entry, target: TARGET } } }, 'Agent 行多一项']]) {
+    await writeFile(join(rpc, 'grants.json'), JSON.stringify(text));
+    await assert.rejects(createRpcStore(dir).listAgentGrants(), error => isCorrupt(error) && error.file === 'grants.json', why);
+    await assert.rejects(createRpcStore(dir).listGrants(), error => isCorrupt(error), why);
+  }
+});

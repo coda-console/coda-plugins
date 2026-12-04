@@ -3,9 +3,9 @@
   "id": "kimi",
   "displayName": "Kimi Code",
   "description": "用 Kimi Code 跑会话",
-  "version": "1.7.0",
+  "version": "1.8.2",
   "engines": {
-    "coda": 21
+    "coda": 38
   },
   "categories": [
     "Agent"
@@ -24,8 +24,8 @@
           "title": "审批模式",
           "unset": "人工审批",
           "manual": "default",
-          "auto": "yolo",
-          "full": "auto",
+          "auto": "auto",
+          "full": "yolo",
           "safe": ["plan"],
           "default": "manual"
         },
@@ -41,7 +41,7 @@
         "kind": "coda/resource@1",
         "commands": {
           "sign-in": "scripts/sign-in.mjs",
-          "install": "scripts/setup.mjs"
+          "install": "scripts/install.mjs"
         }
       }
     ],
@@ -51,9 +51,15 @@
         "command": "scripts/resource.mjs"
       }
     ],
-    "setup": {
-      "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/setup.mjs\""
-    }
+    "tools": {
+      "kimi": {
+        "find": ["~/.kimi-code/bin/kimi", "kimi"],
+        "minimum": "2.1.1",
+        "version": ["--version"],
+        "install": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/install.mjs\""
+      }
+    },
+    "agentTools": { "kimi": ["kimi"] }
   },
   "license": "MIT",
   "repository": {

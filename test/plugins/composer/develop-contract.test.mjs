@@ -400,6 +400,8 @@ test('「交用户批准」：选项总是显示，说明写明范围门禁、�
     'head 与最近一次评完的整体评审的 head 不同时', 'head 没变不重评']) assert.ok(on.includes(text) && off.includes(text), text);
   assert.ok(on.includes('范围门禁在当前 head 上没有违例、整体评审评在当前 head 上且没有必须修、这次没勾「交用户批准」时直接合并（合并提交，合并后只跑契约 hooks 里列的流程，没列的不跑）'), on);
   assert.ok(off.includes('通过后由用户批准合并（合并提交）。') && !off.includes('直接合并'), off);
+  const targeted = render({ executor: { ...KICKOFF.executor, agentTarget: 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a' } });
+  assert.ok(targeted.includes('- 执行者：codex，模型 gpt-6.1-sol，目标 coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a\n') && on.includes('- 执行者：codex，模型 gpt-6.1-sol\n'));
   for (const text of [on, off]) assert.ok(!/设备验收|需求交付|待交付|非契约|这次运行还没整体评审过/.test(text), text);
   const review = nodes.review.documentation[0].text.replace(/{{([\s\S]*?)}}/g, (_, e) => evaluateTyped(e, { inputs: { contract: CONTRACT }, req: {}, pr: {}, overall: {} }) ?? '');
   assert.ok(review.includes('需求分支 head 变了，再提交验收会在新 head 上重评；要在 head 没变时再评就勾「重新整体评审」。') && !review.includes('不再评，要再评'), review);

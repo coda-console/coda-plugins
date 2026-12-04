@@ -8,12 +8,12 @@
 // - 关掉分享或手动撤回，就按本机 sourceId 筛出自己的记录，逐条（带 id）经网关撤回，好友不再看得到；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
 //   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作：分享只在插件设置里开关。每种记录都是一份全集，用 `coda.replace` 整份交出；
-// - 价格：每天从 LiteLLM 的公开价目表拉一次（失败留着上一份，没有缓存用内置快照），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
+// - 价格：每天分别刷新 LiteLLM 和 Models.dev（失败各自留上次成功结果），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PRICE_URL, buildPriceRecord, priceTable, usedModels } from './lib/prices.mjs';
+import { MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveModelsDevPrice, resolvePrice, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
@@ -30,8 +30,8 @@ export const CURVE_INTERVAL_MS = 60_000;
 export const MIRROR_DEBOUNCE_MS = 800;
 export const PRICE_REFRESH_MS = DAY_MS;
 export const PRICE_TIMEOUT_MS = 60_000;
-// 缓存的价格表是按哪一版规则从价目表筛出来的；规则变了（2：加了转售商兜底价），旧缓存作废，启动就重拉。
-export const PRICE_RULES = 2;
+// 缓存的价格表是按哪一版规则从价目表筛出来的；规则变了就启动重拉（2：转售商兜底价；3：按各家公布的型号名对价，裸名忽略大小写，不再拼厂商前缀）。
+export const PRICE_RULES = 3;
 const CURVE_HOURS = 48;
 // 目录里一条记录不超过 64 KiB（含持有方、ID 等外壳）；replace 一条超限整份都写不进去，所以镜像来的记录按 spec 的序列化大小留足余量。
 const MAX_RECORD_BYTES = 62 * 1024;
@@ -87,6 +87,17 @@ function writeJson(file, value) {
   renameSync(temporary, file);
 }
 
+async function fetchPriceTable(fetch, url, parse) {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
+    if (response.ok) {
+      const table = parse(await response.json());
+      if (Object.keys(table).length > 0) return table;
+    }
+  } catch {}
+  return null;
+}
+
 class Board {
   constructor(coda, fetch) {
     this.coda = coda;
@@ -103,6 +114,9 @@ class Board {
     this.published = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'published.json'), {}) : {}).filter(([key]) => key.includes(`:${DAY_ARCHIVE_KIND}:`) || key.includes(`:${TODAY_CURVE_KIND}:`) || oldKey(key)));
     this.source = this.loadSource();
     this.prices = this.loadPrices();
+    const supplement = this.dir ? readJson(join(this.dir, 'models-dev-prices.json'), {}) : {};
+    this.modelsDevAttemptAt = supplement?.attemptedAt ?? null;
+    this.modelsDevPrices = supplement?.prices ?? null;
     this.retired = new Set();
     this.gatewayAvailable = null; // 好友网关在不在：还没找过是 null
     this.gatewayUnready = false;  // 没找到网关是因为好友插件还没就绪（service_unavailable），不是没装：读不到，不当作它没有
@@ -156,16 +170,21 @@ class Board {
   async refreshPrices() {
     if (this.stopped || (this.priceAttemptAt !== null && Date.now() - this.priceAttemptAt < PRICE_REFRESH_MS)) return;
     this.priceAttemptAt = Date.now();
-    let table = {};
-    try {
-      const response = await this.fetch(PRICE_URL, { signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
-      if (response.ok) table = priceTable(await response.json());
-    } catch {}
+    const table = await fetchPriceTable(this.fetch, PRICE_URL, priceTable);
     if (this.stopped) return;
-    const got = Object.keys(table).length > 0;
+    const got = table !== null;
     if (got) { this.prices = { source: 'litellm', fetchedAt: Date.now(), table }; this.priceRules = PRICE_RULES; }
     this.save('prices.json', { attemptedAt: this.priceAttemptAt, attemptedRules: PRICE_RULES, ...(this.prices.source === 'litellm' && { ...(this.priceRules !== null && { rules: this.priceRules }), fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
     if (got) await this.project();
+  }
+  async refreshModelsDevPrices() {
+    if (this.stopped || (this.modelsDevAttemptAt !== null && Date.now() - this.modelsDevAttemptAt < PRICE_REFRESH_MS)) return;
+    this.modelsDevAttemptAt = Date.now();
+    const table = await fetchPriceTable(this.fetch, MODELS_DEV_URL, modelsDevTable);
+    if (this.stopped) return;
+    if (table) this.modelsDevPrices = { source: 'models.dev', fetchedAt: Date.now(), table };
+    this.save('models-dev-prices.json', { attemptedAt: this.modelsDevAttemptAt, prices: this.modelsDevPrices });
+    if (table) await this.project();
   }
   save(name, value) {
     if (!this.dir) return;
@@ -248,10 +267,18 @@ class Board {
   items() {
     const state = { record: 'state', share: this.share, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
       error: this.share ? this.lastError : null, withdrawal: this.share ? null : this.withdrawal, author: this.currentAuthor, friends: this.friends };
+    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat()]);
+    const prices = buildPriceRecord({ used, ...this.prices });
+    const supplement = this.modelsDevPrices && buildPriceRecord({
+      used: [...used].filter(([name]) => !resolvePrice(name, this.prices.table)),
+      ...this.modelsDevPrices,
+      resolve: resolveModelsDevPrice,
+    });
     return [{ key: 'state', spec: state },
       ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
       ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),
-      { key: 'prices', spec: buildPriceRecord({ used: usedModels([...this.local.values(), ...[...this.mirror.values()].flat()]), ...this.prices }) }];
+      { key: 'prices', spec: prices },
+      ...(supplement && Object.keys(supplement.models).length ? [{ key: 'prices/models-dev', spec: supplement }] : [])];
   }
   project() {
     if (!this.ready || this.stopped) return Promise.resolve();
@@ -381,7 +408,8 @@ class Board {
     // 关着分享、索引里还有发布过的记录：上次没撤完，再撤一次（排了队的等续签之后能确认）。
     if (!this.share && this.published.size) await this.withdraw();
     await this.sync();
-    this.refreshPrices();   // 不等：拉取最长 60 秒，不能拖住后面的订阅；它自己不抛错
+    this.refreshPrices();   // 两路独立刷新，不等网络、不拖住后面的订阅
+    this.refreshModelsDevPrices();
   }
   // 开关变了：开就同步一次，关就撤回；做完把状态写进目录。
   async reconcile() {

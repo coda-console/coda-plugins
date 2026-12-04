@@ -1,6 +1,8 @@
 // 好友签名网关的本机状态：插件状态目录下 `rpc/` 里的四样东西。
 //   grants.json    授权表（持有方）：本机授权行是权威，撤权先落盘。授权行的 `restrict` 是授权的范围（仅限目录），没有就是整台机器。
 //                  表里有任何一行带 `restrict` 时文件的 `v` 是 2，否则是 1：旧版读到 v2 的表按「损坏」停止准入，不会把仅限目录的授权当整台机器放行。
+//                  另有 Agent 类的行（`type: 'agent'`，把本机一条 coda/agent@1 记录借给一台好友机器）：表里有它时 `v` 是 3，旧版读到同样按损坏停止准入。
+//                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
 //   inflight.json  在途与去重表（持有方）：键是 (调用方作者, 请求号)，状态只进不退，终态先落盘。
 //   outgoing.json  发出表（调用方）：本人查账用；也存着请求正文与核对回答要的各项（发出时的作者、持有方、授权号、摘要），重启后收尾、补发取消、撤回都照它。
 //   ledger-YYYY-MM.jsonl  操作记录（持有方）：每个请求一行，拒绝按「作者、原因、分钟」合并成一行，留 90 天。
@@ -50,7 +52,13 @@ const isFlag = value => typeof value === 'boolean';
 const grantFieldsOk = entry => isPlain(entry) && isPlain(entry.holder) && isAuthor(entry.holder.machine)
   && isAuthor(entry.grantee) && (entry.granteePerson === null || isFlag(entry.granteePerson)) && isTarget(entry.target) && Array.isArray(entry.ops) && entry.ops.length === 1 && entry.ops[0] === 'exec'
   && isTime(entry.createdAt) && optional(entry.restrict, restrictOk) && optional(entry.revokedAt, isTime) && optional(entry.endedBy, isText) && optional(entry.retractedAt, isTime);
-const grantOk = entry => grantFieldsOk(entry) && isText(entry.id);
+// Agent 类授权行：受授机器钥匙（`grantee`）、本机 Agent 记录（`agent`）、可选的 Claude MCP 链路标记（`friendMcp`）；授权号、授予时的本机机器钥匙、
+// 授予与撤销时刻同 exec 行。键是固定的一组，多一项少一项都不合格。
+const isAgentRow = entry => entry?.type === 'agent';
+const agentFieldsOk = entry => isPlain(entry) && hasKeys(entry, ['type', 'holder', 'grantee', 'agent', 'createdAt'], ['id', 'revokedAt', 'friendMcp'])
+  && optional(entry.friendMcp, value => value === true) && isAgentRow(entry) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine) && isAuthor(entry.grantee) && isText(entry.agent)
+  && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
+const grantOk = entry => (isAgentRow(entry) ? agentFieldsOk(entry) : grantFieldsOk(entry)) && isText(entry.id);
 
 // 在途项按状态校验：非终态要有完整的子调用参数（固定目标、重建后的输入；幂等键与最晚启动时刻每项都有），且不带结局与「已签出」；
 // 终态带结局或「已签出」之一（签出后结局释放，留下终态时刻；回答撤回后另记一笔）；取消标记与取消时刻成对出现。
@@ -79,7 +87,8 @@ const outgoingOk = entry => isPlain(entry) && isText(entry.request) && isText(en
   && isAuthor(entry.author) && isAuthor(entry.holder) && isText(entry.grant) && isText(entry.digest) && isPlain(entry.body) && optional(entry.settled, value => value === true);
 
 const TABLES = {
-  grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id, version: entries => Object.values(entries).some(entry => entry?.restrict !== undefined) ? 2 : 1 },
+  grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id,
+    version: entries => Object.values(entries).some(isAgentRow) ? 3 : Object.values(entries).some(entry => entry?.restrict !== undefined) ? 2 : 1 },
   inflight: { file: 'inflight.json', field: 'entries', ok: inflightOk, keyOf: entry => inflightKey(entry.caller, entry.request) },
   outgoing: { file: 'outgoing.json', field: 'entries', ok: outgoingOk, keyOf: entry => entry.request },
 };
@@ -175,7 +184,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   // 同一把机器钥匙、同一位好友、同一个目标已有没撤的授权：原样给回那一条（`created: false`），不生成授权号、不写盘（重试授予不会多出一条撤不干净的）。
   // 撤了的不算；`ended(grant)` 给原因的（调用方还没落盘的失效，同 markSubmitted）也不算。没命中才生成授权号、落盘（`created: true`）；生成的授权号已存在就拒绝，旧行不动。
   // 有效授权的匹配规则（一份）：同一把机器钥匙、同一位好友、同一个目标、没撤、也不在 `ended(grant)` 给了原因的失效里。addGrant 的去重与授予前的查询（findLiveGrant）共用它。
-  const liveOf = (grants, { holder, grantee, target }, ended) => Object.values(grants).find(one => one.revokedAt === undefined && one.holder.machine === holder.machine
+  const liveOf = (grants, { holder, grantee, target }, ended) => Object.values(grants).find(one => !isAgentRow(one) && one.revokedAt === undefined && one.holder.machine === holder.machine
     && one.grantee === grantee && ['owner', 'provider', 'kind', 'id'].every(key => one.target[key] === target[key]) && !ended(one));
   const findLiveGrant = (match, ended = () => null) => serial(async () => liveOf(await load('grants'), match, ended) ?? null);
 
@@ -196,7 +205,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   // 撤权与失效不可逆；授权记录的撤回另记（markGrantRetracted），要等原来那把机器钥匙能签时才补发。
   const revokeGrant = (id, at = now(), endedBy) => serial(async () => {
     const grants = await load('grants'), entry = grants[id];
-    if (!entry) return null;
+    if (!entry || isAgentRow(entry)) return null;
     if (entry.revokedAt === undefined) {
       grants[id] = { ...entry, revokedAt: at, ...(endedBy === undefined ? {} : { endedBy }) };
       await save('grants', grants);
@@ -208,7 +217,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   // 给 `{ ok: true, entry }`；没有这条授权是 `not_found`，已撤、已失效或 `ended(grant)` 给了原因（调用方还没落盘的失效）是 `revoked`。范围没变不写盘。
   const setRestrict = (id, restrict, ended = () => null) => serial(async () => {
     const grants = await load('grants'), entry = grants[id];
-    if (!entry) return { ok: false, code: 'not_found' };
+    if (!entry || isAgentRow(entry)) return { ok: false, code: 'not_found' };
     if (entry.revokedAt !== undefined || ended(entry)) return { ok: false, code: 'revoked', entry };
     if (isDeepStrictEqual(entry.restrict, restrict ?? undefined)) return { ok: true, entry };
     const { restrict: old, ...rest } = entry;
@@ -219,7 +228,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
 
   // 让 `match` 选中的、还有效的授权一并失效（同一个串行操作里落盘），`endedBy` 是原因；给回这次失效的那些。
   const endGrants = (match, endedBy, at = now()) => serial(async () => {
-    const grants = await load('grants'), ended = Object.values(grants).filter(entry => entry.revokedAt === undefined && match(entry));
+    const grants = await load('grants'), ended = Object.values(grants).filter(entry => !isAgentRow(entry) && entry.revokedAt === undefined && match(entry));
     if (!ended.length) return [];
     for (const entry of ended) grants[entry.id] = { ...entry, revokedAt: at, endedBy };
     await save('grants', grants);
@@ -229,9 +238,35 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   // 授权记录已撤回（或本来就没发出去）：只对撤了的授权。
   const markGrantRetracted = (id, at = now()) => serial(async () => {
     const grants = await load('grants'), entry = grants[id];
-    if (!entry || entry.revokedAt === undefined) return null;
+    if (!entry || isAgentRow(entry) || entry.revokedAt === undefined) return null;
     if (entry.retractedAt === undefined) {
       grants[id] = { ...entry, retractedAt: at };
+      await save('grants', grants);
+    }
+    return grants[id];
+  });
+
+  // ---- Agent 类授权 ----
+
+  // 同一把本机机器钥匙、同一台受授机器、同一条 Agent 记录已有没撤的：原样给回（`created: false`），不另生成授权号；否则生成、落盘（`created: true`）。
+  const addAgentGrant = ({ holder, grantee, agent, createdAt, friendMcp }) => serial(async () => {
+    const fields = { type: 'agent', holder, grantee, agent, createdAt, ...(friendMcp ? { friendMcp: true } : {}) };
+    if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
+    const grants = await load('grants');
+    const live = Object.values(grants).find(one => isAgentRow(one) && one.revokedAt === undefined && one.holder.machine === holder.machine && one.grantee === grantee && one.agent === agent && one.friendMcp === fields.friendMcp);
+    if (live) return { created: false, entry: live };
+    const entry = { id: newId(), ...fields };
+    if (grants[entry.id]) throw invalid(`授权号 ${entry.id} 已存在`);
+    grants[entry.id] = entry;
+    await save('grants', grants);
+    return { created: true, entry };
+  });
+  // 撤一条 Agent 授权：先落盘再返回，已撤的不改撤销时刻；没有这条给 null。
+  const revokeAgentGrant = (id, at = now()) => serial(async () => {
+    const grants = await load('grants'), entry = grants[id];
+    if (!isAgentRow(entry)) return null;
+    if (entry.revokedAt === undefined) {
+      grants[id] = { ...entry, revokedAt: at };
       await save('grants', grants);
     }
     return grants[id];
@@ -567,9 +602,12 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   });
 
   return {
-    listGrants: () => serial(async () => Object.values(await load('grants'))),
-    getGrant: id => serial(async () => (await load('grants'))[id] ?? null),
+    listGrants: () => serial(async () => Object.values(await load('grants')).filter(entry => !isAgentRow(entry))),
+    getGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return entry && !isAgentRow(entry) ? entry : null; }),
     addGrant, findLiveGrant, revokeGrant, setRestrict, endGrants, markGrantRetracted,
+    listAgentGrants: () => serial(async () => Object.values(await load('grants')).filter(isAgentRow)),
+    getAgentGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return isAgentRow(entry) ? entry : null; }),
+    addAgentGrant, revokeAgentGrant,
     admit, get, cancel, markSubmitted, finish, markLogged, markSigned, markRetracted, purge, quota, readClock, writeClock,
     listInflight: () => serial(async () => Object.values(await load('inflight'))),
     listOutgoing: () => serial(async () => Object.values(await load('outgoing'))),

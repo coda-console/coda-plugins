@@ -2,7 +2,8 @@
 // 时间窗按看页面这台的当地时间，每次打开从「今天」起；页面没有分享开关（分享在插件设置里开关）。
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
-import { deferred, flush, openPage } from '../view-dom.mjs';
+import { identityTitles } from '@coda-console/protocol/accord';
+import { FakeNode, deferred, flush, openPage } from '../view-dom.mjs';
 import { A, B, C, DAY, NOW, X, Y, bucket, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
 
 process.env.TZ = 'UTC';
@@ -277,7 +278,9 @@ test('Claude 官方直连：served-only 与请求行（含恢复首轮的少量 
   const rows = [row({ asked: null, served: 'claude-opus-5-5', agent: 'claude', input: 900, cacheRead: 100 }), row({ asked: 'claude-opus-5-5', agent: 'claude', turns: 149, reportedTurns: 149 }), row({ asked: 'claude-opus-5-5', agent: 'claude', input: 3, turns: 1, reportedTurns: 1 })];
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows })]);
   assert.equal(heads(page).length, 1);
+  assert.equal(heads(page)[0].children[0].children[0].textContent, 'Opus 5.5', '型号行写短名');
   heads(page)[0].fire('click');
+  assert.deepEqual(texts(page, 'mid secondary selectable'), ['claude-opus-5-5'], '展开后写完整型号名');
   assert.deepEqual(facts(page), ['≈ $1.00 · 150 回合 · 占 100.0% · 缓存命中 10.0%']);
   assert.deepEqual(Object.keys(sections(page)), ['Agent']);
 });
@@ -508,4 +511,58 @@ test('趋势图：今天的横轴是当地零点到次日零点，夏令时切�
     assert.equal(page.all(n => n.attrs?.class === 'tip')[0].children[0].textContent, '06:00');
     assert.equal(page.all(n => n.attrs?.class === 'cursor')[0].attrs.x1, labelX[6], '游标也落在同一处');
   }
+});
+
+// ---- 幸运尾号的统一昵称样式（coda-view://lib/v1/accord-name.js，由 test/coda-view-loader.mjs 映射到契约实现；先画后加载的升级见 view-accord-name-late.test.mjs） ----
+// 昵称都是 sakura，尾号末 4 位依次 8888（曜金）、6666（铂银）、0000（寒霜）；GOLD_2 与 GOLD 撞号，撞号后各扩到 5 位（#38888、#48888），后缀保留。
+const key28 = tail => `ed25519:24005142202c7fffffffffffffffffffffffffffffffffffffffffff${tail}`;
+const GOLD = key28('00000ae8'), GOLD_2 = key28('000031f8'), SILVER = key28('0000023a'), FROST = key28('00000f40'), PLAIN = 'ed25519:66c8aec217cac5fa9829e4e314c2dfe6f3b3710cbf2c4b4df462c333565b4e27';
+const LUCKY = identityTitles([GOLD, GOLD_2, SILVER, FROST, PLAIN]);
+const styled = (page, node) => page.all(n => n.attrs['data-accord-style'] !== undefined, node).map(n => [n.textContent, n.attrs['data-accord-style']]);
+const luckyBoard = () => [stateOf(X, { author: GOLD, friends: [SILVER, FROST, PLAIN, GOLD_2] }), ...usageOf(X, { author: GOLD, sourceId: 'x', buckets: [bucket(DAY + 1000, 1000)] }),
+  ...[[SILVER, 400], [FROST, 300], [PLAIN, 200], [GOLD_2, 100]].map(([author, input]) => mirrorToday(X, author, `s-${input}`, [bucket(DAY + HOUR, input)]))];
+
+test('榜单行与趋势浮层按尾号套统一昵称样式：8888 曜金、6666 铂银、0000 寒霜、其余标准，撞号扩位保留后缀；本人同款尾号生效，「我」标记不变，单一本人的「我」保持纯文字', async t => {
+  const { page } = await open(t, luckyBoard());
+  await flush();
+  assert.match(LUCKY.get(GOLD), /#38888$/);
+  assert.match(LUCKY.get(GOLD_2), /#48888$/);
+  const rows = rowsOf(page);
+  const expected = [[GOLD, 'gold'], [SILVER, 'silver'], [FROST, 'frost'], [PLAIN, 'standard'], [GOLD_2, 'gold']];
+  assert.deepEqual(rows.map(row => styled(page, row)), expected.map(([author, style]) => [[LUCKY.get(author), style]]));
+  assert.ok(rows.every(row => page.all(n => n.attrs?.class === 'truncate', row).length === 1), '单行省略的容器还在');
+  assert.equal(rows[0].attrs.class, 'row me');
+  assert.deepEqual(page.all(n => n.attrs?.class === 'tag').map(n => [n.textContent, styled(page, n)]), [['我', []]]);
+  svgOf(page).fire('pointerdown', { clientX: 5000 });
+  const tipRows = page.all(n => n.attrs?.class === 'tip-row');
+  assert.deepEqual(tipRows.map(row => row.children[1].textContent), ['我', ...[SILVER, FROST, PLAIN, GOLD_2].map(author => LUCKY.get(author))], '浮层的文字不变');
+  assert.deepEqual(tipRows.map(row => styled(page, row)), [[], [[LUCKY.get(SILVER), 'silver']], [[LUCKY.get(FROST), 'frost']], [[LUCKY.get(PLAIN), 'standard']], [[LUCKY.get(GOLD_2), 'gold']]], '本人的「我」纯文字，好友按尾号');
+});
+
+test('浮层里本人有两个身份时都写昵称，同款尾号同样生效；没有好友身份时「我」纯文字，没有昵称节点', async t => {
+  const { page } = await open(t, [stateOf(X, { author: GOLD, friends: [PLAIN] }), stateOf(Y, { author: SILVER, friends: [PLAIN] }), ...usageOf(X, { author: GOLD, sourceId: 'x', buckets: mac }), ...usageOf(Y, { author: SILVER, sourceId: 'y', buckets: rig }),
+    mirrorToday(X, PLAIN, 'phone', [bucket(DAY + 3000, 50)])]);
+  await flush();
+  const names = identityTitles([GOLD, SILVER, PLAIN]), expected = [[[names.get(GOLD), 'gold']], [[names.get(SILVER), 'silver']], [[names.get(PLAIN), 'standard']]];
+  assert.deepEqual(rowsOf(page).map(row => styled(page, row)), expected);
+  assert.equal(page.all(n => n.attrs?.class === 'tag').length, 2);
+  svgOf(page).fire('pointerdown', { clientX: 5000 });
+  assert.deepEqual(page.all(n => n.attrs?.class === 'tip-row').map(row => styled(page, row)), expected);
+  const alone = await open(t, [stateOf(X), ...usageOf(X, { author: null, sourceId: 'x', buckets: mac })]);
+  await flush();
+  svgOf(alone.page).fire('pointerdown', { clientX: 5000 });
+  assert.deepEqual(alone.page.all(n => n.attrs?.class === 'tip-row').map(row => row.children[1].textContent), ['我']);
+  assert.deepEqual(styled(alone.page, alone.page.root), []);
+});
+
+test('昵称节点只认字符串形式的合法公钥：合法公钥套样式，数组包着的公钥、非公钥字符串保持纯文字', async t => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  globalThis.document = { head: new FakeNode('head'), createElement: tag => new FakeNode(tag) };
+  t.after(() => { if (saved) Object.defineProperty(globalThis, 'document', saved); else delete globalThis.document; });
+  const { accordName, loadAccordName } = await import('../../../plugins/token-board/view/accord-name.mjs');
+  await new Promise(resolve => loadAccordName(resolve));
+  const style = author => accordName({ author, title: 'x' }).attrs['data-accord-style'];
+  assert.equal(style(GOLD), 'gold');
+  assert.equal(style([GOLD]), undefined);
+  assert.equal(style('ed25519:xyz'), undefined);
 });

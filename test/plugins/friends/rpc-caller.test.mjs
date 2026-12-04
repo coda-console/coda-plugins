@@ -391,6 +391,9 @@ test('naming: the tail length counts only the records this machine keeps after d
   await until(() => c.mine().length === 2, '第二条代理记录登记');
   await c.caller.tick();
   assert.deepEqual(c.mine().map(row => row.spec.name).sort(), ['box@xs#04084', 'box@xs#14084']);
+  // 同名消歧：每行的 ownerTitle 就是最终登记名里 `box@` 之后的部分，ownerAuthor 是派生昵称的好友公钥。
+  assert.deepEqual((await c.caller.list()).map(({ name, machineName, ownerAuthor, ownerTitle }) => [name, machineName, ownerAuthor, ownerTitle]).sort(),
+    [['box@xs#04084', 'box', XS, 'xs#04084'], ['box@xs#14084', 'box', XS_FAR, 'xs#14084']]);
   // 我的另一台机器（ID 更小）也有与第二位好友的通道：这一授权归它登记，本机留下的那条回到 4 位。
   const other = await callerOf(t, world, { owner: 'm-0', machine: MC2, friends: [second], proxies: c.proxies });
   await until(() => other.mine().length === 1, '另一台登记');
@@ -399,13 +402,46 @@ test('naming: the tail length counts only the records this machine keeps after d
   assert.deepEqual(other.mine().map(row => [row.key, row.spec.name]), [[proxyKey(HM2, grant2), 'box@xs#4084']]);
   assert.deepEqual((await c.caller.list({ friend: XS })).map(proxy => proxy.name), ['box@xs#4084']);
   assert.deepEqual((await c.caller.list({ friend: XS_FAR })).map(proxy => proxy.name), ['box@xs#4084'], '取另一台登记的那条的名字');
+  assert.deepEqual((await c.caller.list({ friend: XS_FAR })).map(({ machineName, ownerAuthor, ownerTitle }) => [machineName, ownerAuthor, ownerTitle]), [['box', XS_FAR, 'xs#4084']], '沿用别家登记的名字时 ownerTitle 与它一致');
+});
+
+test('a machine name containing @ splits at the last @; a name borrowed from a machine that registered it before a rename drops the split fields', async t => {
+  const world = worldFake(), proxies = proxiesFake();
+  const one = grantRecord({ holder: HM, grantee: ROOT, grant: randomUUID(), spec: { ...SPEC, name: 'box@lab' }, available: true, grantedAt: START });
+  const inject = name => world.inject({ author: HM, kind: GRANT, id: one.id, body: { ...one.body, spec: { ...SPEC, name } }, audience: one.audience });
+  inject('box@lab');
+  const other = await callerOf(t, world, { owner: 'm-0', machine: MC2, proxies });
+  await until(() => other.mine().length === 1, '另一台登记');
+  const c = await callerOf(t, world, { proxies });
+  await c.caller.tick();
+  assert.deepEqual(c.mine(), []);
+  const split = ({ machineName, ownerAuthor, ownerTitle }) => [machineName, ownerAuthor, ownerTitle];
+  assert.deepEqual((await c.caller.list()).map(split), [['box@lab', HM, 'zzy#1948']], '含 @ 的机器名照常拆出不含 @ 的 ownerTitle');
+  // 持有方把机器名从 box@lab 改成 box：另一台还登记着 box@lab@zzy#1948，本机不能把 lab@ 当成好友昵称。
+  other.stop();
+  inject('box');
+  await c.caller.tick();
+  const [row] = await c.caller.list();
+  assert.deepEqual([row.name, row.machineName, row.ownerAuthor, row.ownerTitle], ['box@lab@zzy#1948', undefined, undefined, undefined]);
+});
+
+test('a proxy whose name is borrowed from another machine that holds a different key of the same holder lists with its name alone (a borrowed name from the same key keeps the split fields: see the naming test)', async t => {
+  const world = worldFake(), h = await holderOf(t, world);
+  const c = await callerOf(t, world, { friends: [channel({ author: XS })] });
+  const grant = await granted(h, c);
+  // 我的另一台机器（ID 更小）对同一持有方机器存的是另一把好友公钥：它登记同名的代理记录，本机让给它，借来的名字对不上本机的 ownerAuthor。
+  const other = await callerOf(t, world, { owner: 'm-0', machine: MC2, friends: [channel({ author: XS_FAR })], proxies: c.proxies });
+  await until(() => other.mine().length === 1, '另一台登记');
+  await c.caller.tick();
+  assert.deepEqual(c.mine(), []);
+  assert.deepEqual(await c.caller.list(), [{ key: proxyKey(HM, grant), grant, holder: HM, name: 'box@xs#4084', os: 'linux', user: 'u', status: 'available' }]);
 });
 
 test('list gives the proxies a friend granted to me, read only: filtered by the friend\'s bound channel, with the status I would meet now', async t => {
   const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world, { friends: [channel(), { node: 'n-b', author: FB, bound: true, machine: FB, certified: false }] });
   assert.deepEqual(await c.caller.list(), []);
   const grant = await granted(h, c);
-  const proxy = { key: proxyKey(HM, grant), grant, holder: HM, name: 'box@zzy#1948', os: 'linux', user: 'u', status: 'available' };
+  const proxy = { key: proxyKey(HM, grant), grant, holder: HM, name: 'box@zzy#1948', os: 'linux', user: 'u', status: 'available', machineName: 'box', ownerAuthor: HM, ownerTitle: 'zzy#1948' };
   assert.deepEqual(await c.caller.list(), [proxy]);
   assert.deepEqual(await c.caller.list({ friend: HM }), [proxy]);
   assert.deepEqual(await c.caller.list({ friend: FB }), [], 'another friend\'s channel has a different machine key');
@@ -1233,7 +1269,7 @@ test('a directories grant is a proxy record whose spec keeps its four fields and
   assert.deepEqual(row.spec, { ...SPEC, name: 'box@zzy#1948', cwd: '/srv/work' });
   assert.deepEqual(row.status, { available: true });
   assert.deepEqual(row.labels, { 'friends-holder': HM, 'friends-grant': grant, tail: fullTail(HM) });
-  const proxy = { key: proxyKey(HM, grant), grant, holder: HM, name: 'box@zzy#1948', os: 'linux', user: 'u', status: 'available' };
+  const proxy = { key: proxyKey(HM, grant), grant, holder: HM, name: 'box@zzy#1948', os: 'linux', user: 'u', status: 'available', machineName: 'box', ownerAuthor: HM, ownerTitle: 'zzy#1948' };
   assert.deepEqual(await c.caller.list(), [{ ...proxy, restrict: DIRS }]);
   assert.deepEqual(await c.caller.list({ friend: HM }), [{ ...proxy, restrict: DIRS }]);
 
@@ -1272,4 +1308,14 @@ test('a grant record this side cannot verify (how an older version meets a direc
   await until(() => !c.mine()[0].status.available, '代理记录标成不可用');
   await rejectsWith(c.exec({ grant }).promise, 'unavailable', 'none', '授权记录不在了');
   assert.deepEqual(c.requests(), []);
+});
+
+test('after a restart a proxy that is only read back from its record (the grant record no longer verifies) lists with its name alone: the split fields are left out', async t => {
+  const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world);
+  const grant = await granted(h, c);
+  assert.equal((await c.caller.list())[0].ownerTitle, 'zzy#1948');
+  c.stop();
+  world.inject({ author: HM, kind: GRANT, id: grant, body: { ...grantRecord({ holder: HM, grantee: ROOT, grant, spec: SPEC, available: true, grantedAt: START }).body, v: 3 }, audience: [ROOT] });
+  const next = await restarted(t, world, c);
+  assert.deepEqual(await next.caller.list(), [{ key: proxyKey(HM, grant), grant, holder: HM, name: 'box@zzy#1948', os: 'linux', user: 'u', status: 'channel' }]);
 });

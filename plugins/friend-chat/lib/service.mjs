@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { buildMessageEvent, EVENT_KIND, parseEventRecord } from './envelope.mjs';
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { dmConversationId, renderIdenticonPng, resolveAccordPeers } from './identity.mjs';
-import { createStore, storedRoots } from './store.mjs';
+import { createStore, fitting, storedRoots } from './store.mjs';
 
 export const SESSION = 'coda/session@1';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
@@ -14,10 +14,12 @@ const AVATAR_CACHE = 256;
 const MACHINE = 'coda/machine@1', PLUGIN = 'friend-chat', PROVIDE = 'friend-chat.provideSessions';
 const RECORD_ID = /^(?:coda:\/\/sessions\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const KEY = /^(ed25519:[0-9a-f]{64}):(ed25519:[0-9a-f]{64})$/;
+const GROUP_KEY = /^(ed25519:[0-9a-f]{64}):(grp:[0-9a-f]{32})$/;
 const MAX_DELAY = 2 ** 31 - 1;
 const SWITCHED = '本机已换成另一个个人身份，这段对话只能查看';
 const EXPIRED = '本机签名证书已过期，打开客户端后自动续期';
 const NOT_FRIEND = '对方已不是你的好友';
+const LEFT = '你已不在这个群里，历史消息仍可查看';
 const RETRY_FIRST = 5000, RETRY_MAX = 60000;
 
 const hexOf = author => author.slice('ed25519:'.length);
@@ -27,6 +29,11 @@ const keyOf = (root, peer) => `${root}:${peer}`;
 function parseKey(key) {
   const match = typeof key === 'string' ? KEY.exec(key) : null;
   return match && match[1] !== match[2] ? { root: match[1], peer: match[2] } : null;
+}
+// 群会话的 key：`${root}:${groupId}`，群 ID 以 grp: 开头，不会撞单聊的 `${root}:${peer}`。
+function parseGroupKey(key) {
+  const match = typeof key === 'string' ? GROUP_KEY.exec(key) : null;
+  return match && { root: match[1], group: match[2] };
 }
 
 // 由调用 ID 派生的事件 ID（UUID 形状）：同一个调用 ID 重来得到同一个，发布幂等。
@@ -43,7 +50,8 @@ function dmOf(entry) {
   const people = (entry.status?.participants ?? []).filter(one => one?.kind === 'person');
   const [sender, peer] = [people.find(one => one.self === true), people.find(one => one.self !== true)];
   if (people.length !== 2 || !sender || !peer || !isAuthor(sender.id) || !isAuthor(peer.id) || sender.id === peer.id) return null;
-  if (entry.spec?.container?.id !== undefined && entry.spec.container.id !== sender.id) return null;
+  // 单聊的容器就是本机身份；群容器（`${root}:groups`）与没有容器的记录都不是单聊，两人群也不例外。
+  if (entry.spec?.container?.id !== sender.id) return null;
   if (entry.key !== undefined) {
     const parsed = parseKey(entry.key);
     if (parsed?.root !== sender.id || parsed.peer !== peer.id) return null;
@@ -52,12 +60,12 @@ function dmOf(entry) {
   return { sender: person(sender), peer: person(peer) };
 }
 
-/** `coda`：插件宿主；`clock`：`{ now, setTimer, clearTimer }`，测试注入。 */
-export async function startService(coda, { now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+/** `coda`：插件宿主；`clock`：`{ now, setTimer, clearTimer }`，测试注入；`groups`：群引擎（group-engine.mjs），群会话与单聊由这里统一投影。 */
+export async function startService(coda, { now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, groups = null } = {}) {
   const stateDir = coda.plugin.state;
   const stores = new Map(), avatars = new Map();
   let accord = null, published = null, timer = null, retry = null, attempts = 0, failure = null, stopped = false, activated = false, refreshAccord = false;
-  let queue = Promise.resolve(), loop = null, dirty = false, provide = true, settingsWatch = null;
+  let queue = Promise.resolve(), loop = null, dirty = false, provide = true, settingsWatch = null, groupWatch = null, needIngest = true;
 
   const storeOf = root => { if (!stores.has(root)) stores.set(root, createStore(stateDir, root)); return stores.get(root); };
   // 同步与 post 的写库、写记录一个接一个。
@@ -126,7 +134,13 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       headsOf.set(root, heads);
     }
     // 展示名按本机身份、当前好友与历史会话的全部对端一起算：同昵称且尾号相撞时向左加位。
-    const titles = identityTitles([...roots, ...state.peers.friends.map(friend => friend.author), ...[...headsOf.values()].flatMap(heads => [...heads.keys()])]);
+    // 本机的群：在籍的，或已退出但本地有过文本消息的（不因历史发言此刻都被拉黑隐藏而撤下）。
+    const groupRoot = groups?.selfRoot() ?? null, listed = [];
+    if (groupRoot) for (const info of await groups.listGroups()) {
+      if (info.active || info.history) listed.push({ ...info, head: await groups.head(info.group) });
+    }
+    const titles = identityTitles([...roots, ...state.peers.friends.map(friend => friend.author), ...[...headsOf.values()].flatMap(heads => [...heads.keys()]),
+      ...listed.flatMap(one => one.members.map(member => member.author))]);
     for (const [root, heads] of headsOf) {
       for (const [peer, head] of heads) {
         const reason = blocker(state, root, peer);
@@ -144,6 +158,20 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
           },
         });
       }
+    }
+    const container = { id: `${groupRoot}:groups`, title: '群聊' };
+    for (const one of listed) {
+      const reason = !one.active ? LEFT : state.canSign ? null : state.peers.reason ?? EXPIRED;
+      entries.set(`${groupRoot}:${one.group}`, {
+        spec: { title: one.title, container },
+        status: {
+          participants: one.members.map(({ author }) => ({
+            id: author, kind: 'person', name: titles.get(author), ...(author === groupRoot ? { self: true } : {}), avatar: avatarOf(author) })),
+          notify: true,
+          ...(one.head === null ? {} : { head: one.head }),
+          ...(reason === null ? { state: 'active' } : { state: 'unreachable', reason }),
+        },
+      });
     }
     return entries;
   }
@@ -198,9 +226,11 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       refreshAccord = false;
       if (!provide) return withdraw();
     }
-    const state = standing(accord);
-    if (state.peers.selfRoot !== null && state.canSign) await ingest(state.peers);
+    const state = standing(accord), fetching = needIngest;
+    needIngest = false;
+    if (fetching && state.peers.selfRoot !== null && state.canSign) await ingest(state.peers);
     await project();
+    return !fetching;
   }
 
   // 激活后的同步失败：退避重试（5 秒起翻倍、封顶 60 秒），成功或停止时清掉。
@@ -210,17 +240,20 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     retry = setTimer(() => { retry = null; request(); }, delay);
   }
 
-  // 要一轮同步：正在同步时只记下 dirty，跑完再跑一轮。最后一轮的失败记在 failure。
-  function request() {
+  // 要一轮同步：正在同步时只记下 dirty，跑完再跑一轮。最后一轮的失败记在 failure。`ingest` 为 false 时只重算投影（群里的变化不用重扫私聊账本）。
+  function request(ingest = true) {
     dirty = true;
+    needIngest ||= ingest;
     loop ??= (async () => {
       while (dirty && !stopped) {
         dirty = false;
         try {
-          await exclusive(syncOnce);
-          failure = null; attempts = 0;
-          if (retry !== null) clearTimer(retry);
-          retry = null;
+          // 只重算投影、没扫私聊账本的一轮，不能清掉还没做完的私聊入账重试。
+          if (!await exclusive(syncOnce)) {
+            failure = null; attempts = 0;
+            if (retry !== null) clearTimer(retry);
+            retry = null;
+          }
         } catch (e) {
           failure = e;
           if (!stopped && activated) { console.error('[friend-chat] 同步失败：', e?.message ?? e); retryLater(); }
@@ -236,21 +269,70 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     if (ctx?.caller?.plugin && ctx.caller.plugin !== 'friend-chat') throw coda.error('forbidden', '好友私聊不允许其他插件读写', { effects: 'none' });
   }
 
+  const posting = new Map();
+  function inOrder(group, run) {
+    const result = (posting.get(group) ?? Promise.resolve()).then(run), tail = result.catch(() => {});
+    posting.set(group, tail);
+    tail.then(() => { if (posting.get(group) === tail) posting.delete(group); });
+    return result;
+  }
+
+  // 群会话记录的 key 只认本机引擎此刻在用的个人身份。
+  function groupOf(ctx) {
+    const parsed = parseGroupKey(ctx.record?.key);
+    if (parsed && groups?.selfRoot() === parsed.root) return parsed;
+    if (parsed) throw coda.error('not_found', '会话不存在', { effects: 'none' });
+    return null;
+  }
+
+  async function readGroup({ root, group }, input) {
+    const page = await groups.readMessages(group, input), { members } = await groups.getGroup(group);
+    const titles = identityTitles([root, ...members.map(member => member.author), ...page.messages.map(message => message.sender)]);
+    const messages = page.messages.map(message => ({ ...message, senderName: titles.get(message.sender), parts: [{ type: 'text', text: message.text }] }));
+    // 字节预算按最终返回的消息算（senderName 与 parts 让每条更大）：放不下就从远离读取方向的一头少给，至少一条，`more` 置真。
+    const kept = fitting(messages, input.after === undefined);
+    if (kept === messages.length) return { ...page, messages };
+    const shown = input.after === undefined ? messages.slice(messages.length - kept) : messages.slice(0, kept);
+    return { messages: shown, cursor: shown.at(-1).cursor, more: true };
+  }
+
   async function read(input, ctx) {
     guard(ctx);
+    const inGroup = groupOf(ctx);
+    if (inGroup) return readGroup(inGroup, input);
     const parsed = parseKey(ctx.record?.key);
     if (!parsed) throw coda.error('not_found', '会话不存在', { effects: 'none' });
     return storeOf(parsed.root).readMessages(dmConversationId(parsed.root, parsed.peer), input);
   }
 
+  // 群里只发纯文本：已退群或本机证书不能签名时不写入、不改 head。
+  async function postGroup({ root, group }, input, ctx) {
+    const { active } = await groups.getGroup(group), state = standing(await coda.get(ACCORD));
+    if (!active) throw coda.error('invalid_state', LEFT, { effects: 'none' });
+    if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
+    // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回的 cursor 就是当时发布的 head。
+    return inOrder(group, async () => {
+      if (ctx.signal.aborted) throw ctx.signal.reason;
+      let sent;
+      try { sent = await groups.sendText(group, input.text); } catch (e) {
+        if (e?.effects === 'none') throw coda.error(e.code ?? 'unavailable', e.message, { effects: 'none' });
+        throw coda.error('unknown', e?.message ?? String(e), { effects: 'unknown' });
+      }
+      await exclusive(project);
+      // 与 read 里同一条消息的 id（`作者/任期/序号`）一致。
+      return { message: { id: `${root}/${sent.id.slice(group.length + 3)}`, cursor: sent.cursor } };
+    });
+  }
+
   async function post(input, ctx) {
     guard(ctx);
-    const parsed = parseKey(ctx.record?.key);
-    if (!parsed) throw coda.error('not_found', '会话不存在', { effects: 'none' });
+    const inGroup = groupOf(ctx), parsed = inGroup ? null : parseKey(ctx.record?.key);
+    if (!inGroup && !parsed) throw coda.error('not_found', '会话不存在', { effects: 'none' });
     if (ctx.signal.aborted) throw ctx.signal.reason;
     if ((input.parts ?? []).some(part => part.type !== 'text')) throw coda.error('unsupported', '当前好友对话原型仅支持发送纯文本消息', { effects: 'none' });
     if (input.replyTo !== undefined || (Array.isArray(input.mentions) && input.mentions.length > 0)) throw coda.error('unsupported', '当前好友对话原型暂不支持回复引用与提及', { effects: 'none' });
     if (typeof input.text !== 'string' || !input.text || !input.text.isWellFormed()) throw coda.error('invalid_input', '消息文本须为非空的合法 UTF-8 字符串', { effects: 'none' });
+    if (inGroup) return postGroup(inGroup, input, ctx);
     const { root, peer } = parsed;
     const reason = blocker(standing(await coda.get(ACCORD)), root, peer);
     if (reason !== null) throw coda.error('invalid_state', reason, { effects: 'none' });
@@ -340,6 +422,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     timer = retry = null;
     watcher?.dispose();
     settingsWatch?.dispose();
+    groupWatch?.dispose();
     for (const handle of handles) handle.dispose();
     await served?.dispose();
     await loop;
@@ -357,6 +440,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       const snapshot = await coda.settings.get();
       if (!notified) provide = providing(snapshot);
     }
+    groupWatch = groups?.onChange(() => request(false)) ?? null;
     served = await coda.serve(AVATAR, avatar);
     watcher = await coda.watch(ACCORD.kind, change => { accord = change.type === 'DELETED' ? null : change.entry; request(); }, { id: ACCORD.id });
     await (loop ?? request());

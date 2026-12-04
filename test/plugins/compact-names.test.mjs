@@ -40,9 +40,9 @@ for (const [name, present, mode, short, modelName, modelShort] of [
   assert.deepEqual(present({ result: { configOptions: [unknown] } }).result.configOptions[0], unknown);
 });
 
-test('Kimi names the looser auto mode "全部放行" and yolo "自动审批", keeping the ACP IDs', () => {
+test('Kimi names the ACP auto mode "自动审批" and yolo "全部放行", keeping the ACP IDs', () => {
   const modes = ['default', 'plan', 'yolo', 'auto'].map(id => ({ id, name: id }));
   const result = kimiDisplayNames({ result: { modes: { availableModes: modes } } });
   assert.deepEqual(result.result.modes.availableModes.map(m => [m.id, m._meta.coda.shortName]),
-    [['default', '审批'], ['plan', '规划'], ['yolo', '自动审批'], ['auto', '全部放行']]);
+    [['default', '审批'], ['plan', '规划'], ['yolo', '全部放行'], ['auto', '自动审批']]);
 });

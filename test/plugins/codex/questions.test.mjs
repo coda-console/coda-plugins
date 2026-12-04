@@ -37,6 +37,7 @@ const FORM = {
     q0_other: { type: 'string', title: '其他' },
     q1: { type: 'string', title: '还要发哪个包？' },
   } },
+  _meta: { coda: { holdsTurn: false } },
 };
 const ANSWER = { action: 'accept', content: { q0: '已完成登录', q1: 'codex' } };
 const ANSWERED = '回答你的提问「打开链接登录 npm」：已完成登录\n回答你的提问「还要发哪个包？」：codex';

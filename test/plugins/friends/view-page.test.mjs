@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { identiconPattern } from '@coda-console/protocol/accord';
+import { identiconPattern, identityTitles } from '@coda-console/protocol/accord';
 import { XS_A, XS_B, titleOf as identityTitle } from '../../helpers/accord-keys.mjs';
 import { encodeInvite, parseInvite } from '../../../plugins/friends/lib/friends.mjs';
 import qrcode from '../../../plugins/friends/view/vendor/qrcode.mjs';
@@ -17,14 +17,15 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 严格多机的 window.coda：写操作与给模块的消息不指明 machine 就直接拒绝；记下每次发往哪台。读只有一个不带 machine 的目录 watch（friends/machine@1）与一次 coda/machine@1 的 list（谁离线）；
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
-const SHARE = { 'grants.list': () => ({ grants: [] }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [] };
-function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode } = {}) {
-  const log = { sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 };
+const SHARE = { 'grants.list': () => ({ grants: [] }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [], 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [] };
+function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, openView, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode } = {}) {
+  const log = { opens: [], sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 };
   const coda = {
     machine: A, machines, args, getState: () => ({}), setState(state) { log.states.push(state); }, on(type, fn) { log.handlers.push([type, fn]); },
     copy: async text => { if (copy) await copy(text); log.copied.push(text); },
     ...(friendNodes ? { friendNodes: async options => { log.nodes.push(['friendNodes', options]); return friendNodes(options); } } : {}),
     ...(removeFriendNode ? { removeFriendNode: async options => { log.nodes.push(['removeFriendNode', options]); return removeFriendNode(options); } } : {}),
+    ...(openView ? { open: async (target, options) => { log.opens.push([target, options]); return openView(target, options); } } : {}),
     ...(paste ? { paste: async () => paste() } : {}),
     ...(scanCode ? { scanCode: async () => { log.scans++; return scanCode(); } } : {}),
     ...(inviteFriend ? { inviteFriend: async options => { log.invites.push(options); return inviteFriend(options); } } : {}),
@@ -668,8 +669,8 @@ test('the friends are split by machine, titled with the machine name; the same f
   const [a, b, c] = page.all(n => n.tag === 'section' && !cls(n).startsWith('hero'));
   assert.deepEqual([a, b, c].map(section => page.all(n => n.tag === 'button' && cls(n).startsWith('f-tile'), section).length), [1, 2, 0]);
   assert.equal(addButtons(page).length, 3, 'every machine, even one without friends, has its own add-friend');
-  assert.ok(!c.textContent.includes('还没有好友') && !c.textContent.includes('位已互认'), 'a machine with no friends has only its add-friend');
-  assert.deepEqual(page.all(n => n.tag === 'button', c).map(n => n.textContent), ['添加好友']);
+  assert.ok(!c.textContent.includes('还没有好友') && !c.textContent.includes('位已互认'), 'a machine with no friends has only its group-chat entry and add-friend');
+  assert.deepEqual(page.all(n => n.tag === 'button', c).map(n => n.textContent), ['群聊', '添加好友']);
   assert.ok(!a.textContent.includes('位已互认'), 'and nothing needs attention on A, so no status strip');
   assert.ok(b.textContent.includes('1 位已互认') && b.textContent.includes('1 待互认'), 'B has a pending friend, so its own strip shows');
 });
@@ -2543,4 +2544,160 @@ test('the wording about what a restricted command can reach is not absolute, and
   const warn = warnOf(page, picker).textContent;
   assert.ok(warn.includes('不重叠') && warn.includes('包含') && warn.includes('~/.ssh'), warn);
   assert.ok(!warn.includes('子目录') && !warn.includes('里面具体'), 'no advice to pick a directory inside a protected location');
+});
+
+const groupButtons = page => page.all(n => n.tag === 'button' && n.textContent === '群聊');
+
+test('the group-chat entry on the hero opens the friend-chat groups view on the machine, without touching Accord', async t => {
+  const { page, log } = await open(t, { machines: [A], openView: () => {} });
+  feed(log, 'a', {});
+  await flush();
+  assert.equal(groupButtons(page).length, 1);
+  groupButtons(page)[0].fire('click');
+  await flush();
+  assert.deepEqual(log.opens, [[{ plugin: 'friend-chat', view: 'groups' }, { machine: 'a' }]]);
+  assert.deepEqual([log.calls, log.sent], [[], []]);
+  assert.ok(!page.text().includes('打不开群聊页'));
+});
+
+test('with several machines each section opens the groups view on its own machine', async t => {
+  const { page, log } = await open(t, { machines: [A, B], openView: () => {} });
+  feed(log, 'a', {});
+  feed(log, 'b', {});
+  await flush();
+  assert.equal(groupButtons(page).length, 2);
+  groupButtons(page)[1].fire('click');
+  await flush();
+  groupButtons(page)[0].fire('click');
+  await flush();
+  assert.deepEqual(log.opens, [[{ plugin: 'friend-chat', view: 'groups' }, { machine: 'b' }], [{ plugin: 'friend-chat', view: 'groups' }, { machine: 'a' }]]);
+});
+
+test('when the groups view cannot be opened (friend-chat not installed, no open API) the page says so instead of throwing', async t => {
+  const { page, log } = await open(t, { machines: [A, B], openView: () => { throw new Error('没有安装插件 friend-chat'); } });
+  feed(log, 'a', {});
+  feed(log, 'b', {});
+  await flush();
+  groupButtons(page)[1].fire('click');
+  await flush();
+  assert.ok(page.text().includes('打不开群聊页（需要安装好友对话插件）：没有安装插件 friend-chat'));
+  const bare = await open(t, { machines: [A] });
+  feed(bare.log, 'a', {});
+  await flush();
+  groupButtons(bare.page)[0].fire('click');
+  await flush();
+  assert.ok(bare.page.text().includes('打不开群聊页'));
+});
+
+// ---- 幸运尾号的统一昵称样式（coda-view://lib/v1/accord-name.js，由 test/coda-view-loader.mjs 映射到契约实现） ----
+// 昵称都是 sakura，尾号末 4 位依次 8888（曜金）、6666（铂银）、0000（寒霜）；GOLD_2 与 GOLD 撞号，撞号后各扩到 5 位（#38888、#48888），后缀保留。
+const key28 = tail => `ed25519:24005142202c7fffffffffffffffffffffffffffffffffffffffffff${tail}`;
+const GOLD = key28('00000ae8'), GOLD_2 = key28('000031f8'), SILVER = key28('0000023a'), FROST = key28('00000f40');
+const styled = (page, node) => page.all(n => n.attrs['data-accord-style'] !== undefined, node).map(n => [n.textContent, n.attrs['data-accord-style']]);
+const NAMES = identityTitles([GOLD, GOLD_2, SILVER, FROST, FRIEND]);
+
+test('with accord-name.js the hero, the friend list and the friend detail style lucky tails: 8888 gold, 6666 silver, 0000 frost, others standard, a widened tail keeps its suffix, and the spoken labels stay plain text', async t => {
+  const { page, log } = await open(t);
+  await flush();
+  feed(log, 'a', { friends: [{ node: 'n1', author: SILVER, bound: true }, { node: 'n2', author: FROST, bound: true }, { node: 'n3', author: FRIEND, bound: true }, { node: 'n4', author: GOLD_2, bound: true }] }, GOLD);
+  await flush();
+  assert.match(NAMES.get(GOLD), /#38888$/);
+  assert.match(NAMES.get(GOLD_2), /#48888$/);
+  assert.deepEqual(styled(page, heroes(page)[0]), [[NAMES.get(GOLD), 'gold']]);
+  assert.ok(cls(page.all(n => cls(n).startsWith('hero-name '))[0].children[0]).includes('coda-accord-name--gold'));
+  const rows = new Map(tiles(page).map(tile => [styled(page, tile)[0][0], [styled(page, tile)[0][1], tile.attrs['aria-label']]]));
+  const expected = [[SILVER, 'silver'], [FROST, 'frost'], [FRIEND, 'standard'], [GOLD_2, 'gold']];
+  assert.deepEqual([...rows.keys()].sort(), expected.map(([author]) => NAMES.get(author)).sort());
+  for (const [author, style] of expected) assert.deepEqual(rows.get(NAMES.get(author)), [style, `${NAMES.get(author)}，已互认`]);
+  assert.ok(page.all(n => cls(n).startsWith('f-name truncate')).length === 4, 'the single-line ellipsis container stays');
+  tiles(page).find(tile => styled(page, tile)[0][1] === 'frost').fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  const head = page.all(n => n.tag === 'h3', detail)[0];
+  assert.deepEqual([head.textContent, styled(page, head)], [NAMES.get(FROST), [[NAMES.get(FROST), 'frost']]]);
+  assert.deepEqual(styled(page, page.all(n => cls(n).startsWith('mini-name'), detail)[0]), [[NAMES.get(FROST), 'frost']]);
+});
+
+test('on several machines the detail heading styles only the name and appends the machine name as plain text', async t => {
+  const { page, log } = await open(t, { machines: [A, B] });
+  feed(log, 'a', { friends: [{ node: 'n1', author: SILVER, bound: true }] }, GOLD);
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const head = page.all(n => n.tag === 'h3', scrims(page)[0])[0];
+  assert.equal(head.textContent, `${NAMES.get(SILVER)} · A`);
+  assert.deepEqual(styled(page, head), [[identityTitles([GOLD, SILVER]).get(SILVER), 'silver']]);
+});
+
+test('the generated invite card styles the inviter, and the mismatch notice styles both names it spells out', async t => {
+  const { page, log } = await open(t, { inviteFriend: () => ({ text: INVITE, expires: EXPIRES, machine: 'a', space: 's' }), call: input => (input.control ? { node: 'n9' } : { author: FROST }) });
+  feed(log, 'a', { friends: [] }, GOLD);
+  await flush();
+  page.button('添加好友').fire('click');
+  const invite = scrims(page)[1];
+  page.button('生成邀请码').fire('click');
+  await flush();
+  assert.deepEqual(styled(page, invite), [[identityTitle(GOLD), 'gold']]);
+  buttonIn(page, invite, '接受邀请').fire('click');
+  const form = acceptForm(page, invite);
+  pasteInvite(form, inviteCode({ author: SILVER }));
+  assert.deepEqual(styled(page, form.card), [[identityTitle(SILVER), 'silver']]);
+  form.submit.fire('click');
+  await flush();
+  assert.ok(form.card.textContent.includes(`互认出的身份是 ${identityTitle(FROST)}，和邀请码里写的 ${identityTitle(SILVER)} 不一样`));
+  assert.deepEqual(styled(page, form.card).slice(-2), [[identityTitle(FROST), 'frost'], [identityTitle(SILVER), 'silver']]);
+});
+
+test('a received proxy row with its split fields styles only the friend part of machine@friend; without them it stays the plain name', async t => {
+  const row = (key, extra) => ({ key, grant: key, holder: SILVER, name: 'box@sakura #6666', os: 'linux', user: 'u', status: 'available', ...extra });
+  const { page, detail } = await openShare(t, { share: { 'proxies.list': () => [
+    row('k1', { machineName: 'box', ownerAuthor: SILVER, ownerTitle: 'sakura #6666' }), row('k2', { name: 'mac@sakura #8888', machineName: 'mac', ownerAuthor: GOLD, ownerTitle: 'sakura #8888' }),
+    row('k3', { name: 'old@sakura #0000' }), row('k4', { name: 'plain@xs #1234', machineName: 'plain', ownerAuthor: FRIEND, ownerTitle: 'xs #1234' })] } });
+  const theirs = listRows(page, detail).slice(-4);
+  assert.deepEqual(theirs.map(one => page.all(n => cls(n).startsWith('g-name'), one)[0].textContent), ['box@sakura #6666', 'mac@sakura #8888', 'old@sakura #0000', 'plain@xs #1234']);
+  assert.deepEqual(theirs.map(one => styled(page, one)), [[['sakura #6666', 'silver']], [['sakura #8888', 'gold']], [], [['xs #1234', 'standard']]]);
+});
+
+test('the agents lent to the friend: each row says in use, catalog pending or cleanup unfinished from the module\'s list, with the reasons; in use goes as the list stops saying it; revoke from the menu, lend from the picker', async t => {
+  const FM = `ed25519:${'4a'.repeat(32)}`, FM2 = `ed25519:${'4b'.repeat(32)}`, ELSE = `ed25519:${'4c'.repeat(32)}`, CLAUDE = 'agent-claude';
+  const row = (grant, machine, over = {}) => ({ grant, machine, agent: CLAUDE, createdAt: 1, status: 'available', ...over });
+  let listed = [row('l1', FM, { inUse: true }), row('l2', FM2, { status: 'catalog_pending', catalogError: 'Accord 暂时不可用' }),
+    row('l3', FM, { status: 'revoked', revokedAt: 2, cleanup: 'incomplete', cleanupError: '借出状态清理没完成（后端正在停止）' }), row('l4', ELSE), row('l5', FM, { status: 'revoked', revokedAt: 2 })];
+  const { page, log } = await open(t, { share: { 'agents.list': () => ({ grants: listed }), 'agents.targets': () => [{ id: CLAUDE, title: 'Claude' }],
+    'agents.revoke': msg => row(msg.grant, FM, { status: 'revoked', revokedAt: 3 }), 'agents.grant': msg => row('l6', msg.machine) } });
+  log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio' }, { node: 'n2', author: FRIEND, bound: true, machine: FM2, peerNode: 'laptop' }] }));
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const [detail, , picker] = scrims(page);
+  const rows = () => listRows(page, detail);
+  // 别的好友机器的、撤了且清理完了的不列。
+  assert.deepEqual(rows().map(one => badgeOf(page, one)), ['使用中', '目录待同步', '清理没完成']);
+  assert.ok(rows()[0].textContent.includes('使用中 · Claude · studio'));
+  assert.ok(rows()[1].textContent.includes('Claude · laptop') && rows()[1].textContent.includes('Accord 暂时不可用'));
+  assert.ok(rows()[2].textContent.includes('后端正在停止'));
+  assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'kebab', rows()[2]).length, 0, 'a revoked row has nothing to press');
+  // 连接关了：下一次重读不再是使用中。
+  listed = listed.map(one => (one.grant === 'l1' ? row('l1', FM) : one));
+  for (const fn of page.intervals) await fn();
+  await flush();
+  assert.equal(badgeOf(page, rows()[0]), '可用');
+  // 撤销：菜单里点，发给详情所在那台；撤完这一行不再列。
+  kebabOf(page, rows()[0]).fire('click');
+  page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('撤销'), detail)[0].fire('click');
+  assert.equal(badgeOf(page, rows()[0]), '撤销中');
+  await flush();
+  assert.deepEqual(sentOf(log, 'agents.revoke').map(s => [s.msg.grant, s.machine]), [['l1', 'a']]);
+  assert.deepEqual(rows().map(one => badgeOf(page, one)), ['目录待同步', '清理没完成']);
+  // 授出：Claude × TA 的每台机器一行，已借出的不能选。
+  page.button('授出…').fire('click');
+  await flush();
+  const choice = where => page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes(where), picker)[0];
+  assert.ok('disabled' in choice('laptop').attrs && choice('laptop').textContent.includes('已借给 TA'));
+  choice('studio').fire('click');
+  assert.equal(isVisible(picker), false);
+  assert.ok(rows().some(one => badgeOf(page, one) === '授出中'));
+  await flush();
+  assert.deepEqual(sentOf(log, 'agents.grant').map(s => [s.msg.machine, s.msg.agent, s.machine]), [[FM, CLAUDE, 'a']]);
+  assert.deepEqual(rows().map(one => badgeOf(page, one)), ['目录待同步', '清理没完成', '可用']);
 });

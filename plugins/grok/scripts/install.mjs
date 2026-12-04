@@ -1,51 +1,30 @@
 #!/usr/bin/env node
-// Grok's own installer (the `install` operation of `coda/resource@1`; setup.mjs runs it too): the CLI goes to ~/.grok/bin, where
-// the sessions look first. Without SHELL it leaves the shell's configuration alone, and with ~/.grok/bin first on the PATH it
-// has nothing to link into ~/.local/bin. What it prints goes to standard error with the rest of its story. An installer that
-// ends well is not enough: the install, the setup and the record's `installed` all ask `needed`, so it is done only once the
-// CLI found runs, says its version, and that is no older than MINIMUM (the CLI whose `agent --no-leader stdio` and
-// `_x.ai/yolo_mode_changed` the agent entry was checked against: 1.0.52).
+// The install command of the plugin's `grok` tool (`contributes.tools`), which is also the `install` operation of `coda/resource@1`.
+// Coda runs it on a machine where the tool is missing, too old or broken (when the plugin is installed or updated, and when the
+// user asks for the repair), and finds the tool and asks its version again once it ends; whether it is there, and new enough, is
+// Coda's to judge, not this script's. It runs Grok's own installer, which puts the latest in ~/.grok/bin. Without SHELL it leaves
+// the shell's configuration alone, and with ~/.grok/bin first on the PATH it has nothing to link into ~/.local/bin. What it
+// prints goes to standard error with the rest of its story; ended well, this prints `{}` (the operation's result). If the
+// installer fails, one line says how.
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { grokBinary } from './ask.mjs';
 
-export const MINIMUM = '1.0.52';
-// The first x.y.z a version command prints; whether one is older than another.
-export const versionIn = text => /(\d+)\.(\d+)\.(\d+)/.exec(text ?? '')?.slice(1).join('.') ?? null;
-export function older(version, than) {
-  const a = version.split('.').map(Number), b = than.split('.').map(Number), i = a.findIndex((n, k) => n !== b[k]);
-  return i >= 0 && a[i] < b[i];
-}
-const asked = binary => spawnSync(binary, ['--version'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] });
-
-// What the machine needs, given the CLI found (`binary`, null for none) and how its `--version` runs (`run`):
-// `install`, `upgrade` or `none`, and why.
-export function needed(binary = grokBinary(), run = asked) {
-  if (!binary) return { action: 'install', reason: '这台机器上没有 Grok CLI' };
-  const ran = run(binary);
-  if (ran.status !== 0) return { action: 'install', reason: `Grok CLI 无法运行（${binary}）` };
-  const version = versionIn(`${ran.stdout ?? ''}\n${ran.stderr ?? ''}`);
-  if (!version) return { action: 'upgrade', reason: `读不出 Grok CLI 的版本（${binary}）` };
-  if (older(version, MINIMUM)) return { action: 'upgrade', reason: `Grok CLI ${version} 低于所需的 ${MINIMUM}` };
-  return { action: 'none', version };
-}
-
-export const install = () => spawnSync('bash', ['-c', 'set -o pipefail; curl -fsSL https://x.ai/cli/install.sh | bash'], { stdio: ['ignore', 2, 2],
+export const runInstaller = () => spawnSync('bash', ['-c', 'set -o pipefail; curl -fsSL https://x.ai/cli/install.sh | bash'], { stdio: ['ignore', 2, 2],
   env: { ...process.env, SHELL: '', PATH: `${join(homedir(), '.grok/bin')}:${process.env.PATH ?? ''}` } });
 
-// Installs, then asks `needed` of the CLI found: what it says, or why the installer failed.
-export function installChecked() {
-  const installed = install();
-  if (installed.status !== 0) return { action: 'install', reason: `安装失败（退出码 ${installed.status ?? installed.signal}）` };
-  const after = needed();
-  return after.action === 'none' ? after : { ...after, reason: `安装后${after.reason}` };
+// What to say on standard error when the installer fails, else null.
+export function install(run = runInstaller) {
+  const ran = run();
+  if (ran.error) return `Grok 安装器没能启动：${ran.error.code ?? ran.error.message}`;
+  if (ran.status === 0) return null;
+  return `Grok 安装器失败（${ran.status === null ? `被信号 ${ran.signal} 结束` : `退出码 ${ran.status}`}）`;
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  const ready = installChecked();
-  if (ready.action !== 'none') { console.error(ready.reason); process.exit(1); }
+  const failed = install();
+  if (failed) { console.error(failed); process.exit(1); }
   console.log('{}');
 }

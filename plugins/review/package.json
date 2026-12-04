@@ -2,9 +2,9 @@
   "name": "@coda-console/review",
   "id": "review",
   "displayName": "PR 生命流程",
-  "description": "PR 从检查、评审到批准合并；简易开发",
+  "description": "PR 从检查、评审到批准合并；简易开发与反思开发",
   "icon": { "symbol": "checkmark.bubble.fill", "color": "purple" },
-  "version": "4.3.1",
+  "version": "4.4.4",
   "categories": [
     "工作流程"
   ],
@@ -23,7 +23,7 @@
           "type": "boolean",
           "order": 0,
           "default": true,
-          "description": "会话开的 PR 新建或有新提交时自动开始 PR 生命流程，别人写的 PR 自动开始只评审。关掉后只能手动发起；会话或目录在「工作流」里单独设过的，按它们的。不影响简易开发。"
+          "description": "会话开的 PR 新建或有新提交时自动开始 PR 生命流程，别人写的 PR 自动开始只评审。关掉后只能手动发起；会话或目录在「工作流」里单独设过的，按它们的。不影响简易开发和反思开发。"
         },
         "review.reviewers": {
           "title": "评审组合",
@@ -146,7 +146,7 @@
         }
       }
     },
-    "instructions": "gh pr create 开出即评审；等其他 PR、升锁或发布的开草稿（-R 在 --draft 前），满足后 gh pr ready。只合并进默认分支；合并前验证声明为流程步骤或 GitHub 必需检查。正常结束只更新状态，任务与失败回本会话，不轮询。手动用 workflow_run 发起 pull-request 前用 gh pr view 取得完整地址传 pr；同 PR 复用未结束运行。"
+    "instructions": "反思开发可由用户开启或 Agent 提开工卡；未与用户对接时不建议主动发起。同一 Agent 自审，结构性改动须先经用户确认；本次运行负责 PR、检查和合并，勿另启评审。沿用已有 PR 时先说明限制，由用户决定。待依赖或发布的 PR 先开草稿，满足后 gh pr ready。只合并进默认分支，合并前验证用流程或 GitHub 必需检查。手动启动 PR 生命流程时传完整 PR 地址，复用未结束运行。"
   },
   "license": "MIT",
   "repository": {

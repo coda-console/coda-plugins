@@ -72,9 +72,10 @@ test('逐跳头、Retry-After 与状态码分类的单元规则', () => {
   assert.equal(retryAfterMs(new Date(T0 + 20_000).toUTCString(), T0), 20_000);
   assert.equal(retryAfterMs(new Date(T0 - 20_000).toUTCString(), T0), COOLDOWN.retryMin);
   const kinds = status => Object.keys(classify(status, {}, T0))[0];
-  for (const status of [200, 201, 204, 400, 404, 413, 422, 418, 408, 301]) assert.equal(kinds(status), 'forward', String(status));
+  for (const status of [200, 201, 204, 400, 413, 422, 418, 408, 301]) assert.equal(kinds(status), 'forward', String(status));
   for (const status of [500, 502, 503, 504, 529]) assert.deepEqual(classify(status, {}, T0), { leaf: COOLDOWN.fail }, String(status));
   for (const status of [401, 403]) assert.deepEqual(classify(status, {}, T0), { leaf: COOLDOWN.auth }, String(status));
+  assert.deepEqual(classify(404, {}, T0), { leaf: COOLDOWN.fail });
   assert.deepEqual(classify(429, { 'retry-after': '30' }, T0), { pool: 30_000 });
   assert.equal(LIMITS.body, 32 * 1024 * 1024);
 });
@@ -241,7 +242,67 @@ for (const status of [401, 403]) {
   });
 }
 
-for (const status of [400, 404, 413, 422, 418]) {
+const notFound = (message, extra = {}) => json(404, { error: { code: 'not_found', message }, ...extra });
+const chat = '/openai/v1/chat/completions';
+
+for (const message of ['找不到资源 openai-completions/00000000-0000-4000-8000-000000000001', '这台没有资源']) {
+  test(`叶子经资源入口返回 404（${message.slice(0, 6)}）：换下一个可用叶子，备选收到自己的物理型号`, async t => {
+    const gone = await serve(t, notFound(message)), good = await serve(t, json(200, { from: 'good' }));
+    const r = await setup(t, { spec: { g: { tiers: free([[1, 'm1'], [2, 'm2']]) } },
+      leaves: [leaf(1, `${gone.url}/resources/openai-completions/${leafId(1)}/v1`), leaf(2, `${good.url}/v1`)] });
+    const answer = await r.ask(chat, body);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.json(), { from: 'good' });
+    assert.equal(answer.headers.get('x-coda-router-leaf'), leafId(2));
+    assert.equal(answer.headers.get('x-coda-router-model'), 'm2');
+    assert.equal(JSON.parse(gone.requests[0].body).model, 'm1');
+    assert.equal(JSON.parse(good.requests[0].body).model, 'm2');
+    assert.equal(r.server.recent()[0].switched, true);
+  });
+}
+
+test('404：按叶子冷却 15 秒，期内跳过故障叶子，到期重新命中，同机不同 ID 的备选不受影响', async t => {
+  const gone = await serve(t, notFound('这台没有资源')), good = await serve(t, json(200, { from: 'good' })), sibling = await serve(t, json(200, { from: 'sibling' }));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm1'], [3, 'm3'], [2, 'm2']]) } },
+    leaves: [leaf(1, `${gone.url}/v1`), leaf(2, `${good.url}/v1`), { ...leaf(3, `${sibling.url}/v1`), owner: 'owner-1' }] });
+  assert.deepEqual((await r.ask(chat, body)).json(), { from: 'sibling' });
+  assert.deepEqual(r.cooldowns.entries().map(({ scope, key, reason, until }) => ({ scope, key, reason, until })), [{ scope: 'leaf', key: leafId(1), reason: 'HTTP 404', until: T0 + 15_000 }]);
+  await r.ask(chat, body);
+  assert.equal(gone.requests.length, 1);
+  r.clock.t += 15_000;
+  await r.ask(chat, body);
+  assert.equal(gone.requests.length, 2);
+});
+
+test('404：全部候选都 404 时回最后一个可保留的 404（状态、体、头与诊断叶子），随后全在冷却回 503', async t => {
+  const reply = (body, header) => (req, res) => { res.writeHead(404, { 'content-type': 'application/json', 'x-from': header, connection: 'close' }); res.end(body); };
+  const one = await serve(t, reply('{"who":"one"}', 'one')), two = await serve(t, reply('{"who":"two"}', 'two'));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm']]) } }, leaves: [leaf(1, `${one.url}/v1`), leaf(2, `${two.url}/v1`)] });
+  const last = await r.ask(chat, body);
+  assert.equal(last.status, 404);
+  assert.equal(last.text, '{"who":"two"}');
+  assert.equal(last.headers.get('x-from'), 'two');
+  assert.equal(last.headers.get('x-coda-router-leaf'), leafId(2));
+  assert.deepEqual([one.requests.length, two.requests.length], [1, 1]);
+  const none = await r.ask(chat, body);
+  assert.equal(none.status, 503);
+  assert.match(none.json().error.message, /没有可用的叶子/);
+  assert.deepEqual([one.requests.length, two.requests.length], [1, 1]);
+});
+
+test('404：上游供应商的 model_not_found 同样冷却叶子并切备选；付费备选仍受 paidFallback 约束', async t => {
+  const missing = await serve(t, json(404, { error: { code: 'model_not_found', message: 'no such model' } })), paid = await serve(t, json(200, { from: 'paid' }));
+  const spec = paidFallback => ({ g: { paidFallback, tiers: [{ name: '免费', members: [[1, 'm']] }, { name: '付费', cost: 'paid', members: [[2, 'p']] }] } });
+  const leaves = [leaf(1, `${missing.url}/v1`), leaf(2, `${paid.url}/v1`)];
+  const off = await setup(t, { spec: spec(false), leaves });
+  assert.equal((await off.ask(chat, body)).status, 404);
+  assert.equal(paid.requests.length, 0);
+  assert.deepEqual(off.cooldowns.entries().map(({ key, reason }) => [key, reason]), [[leafId(1), 'HTTP 404']]);
+  const on = await setup(t, { spec: spec(true), leaves });
+  assert.deepEqual((await on.ask(chat, body)).json(), { from: 'paid' });
+});
+
+for (const status of [400, 413, 422, 418]) {
   test(`${status}：不重试、不进付费兜底，原样返回上游的状态、头与体`, async t => {
     const refusing = await serve(t, (req, res) => { res.writeHead(status, { 'content-type': 'application/json', 'x-upstream': 'yes', connection: 'close' }); res.end(`{"error":"bad ${status}"}`); });
     const next = await serve(t, json(200, {})), paid = await serve(t, json(200, {}));
