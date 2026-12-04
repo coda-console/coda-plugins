@@ -63,6 +63,8 @@ export function createAgentProxy(coda, { targets, bridge, refresh }) {
         for await (const frame of output) await send({ acp: frame });
         throw new Error('会话流已结束');
       })();
+      const failedWrite = Promise.withResolvers();
+      let writing = Promise.resolve(), queued = 0;
       const up = (async () => {
         for await (const frame of receive) {
           if (frame.mcpResult) {
@@ -70,12 +72,20 @@ export function createAgentProxy(coda, { targets, bridge, refresh }) {
             continue;
           }
           if (frame.acp?.jsonrpc !== '2.0') throw new Error('无效的 ACP 消息');
-          const written = await open(route, 'acp-in', { connection }, signal, JSON.stringify(frame.acp) + '\n');
-          await written.body?.cancel();
-          if (written.status !== 204) throw new Error(`出借端 ${name} 拒绝接收消息`);
+          if (queued >= 64) throw new Error('好友 Agent 的 ACP 请求过多');
+          queued++;
+          // An ACP request may open MCP callbacks before it answers. Keep ACP writes ordered
+          // while reading their MCP replies from the same socket.
+          writing = writing.then(async () => {
+            signal.throwIfAborted();
+            const written = await open(route, 'acp-in', { connection }, signal, JSON.stringify(frame.acp) + '\n');
+            await written.body?.cancel();
+            if (written.status !== 204) throw new Error(`出借端 ${name} 拒绝接收消息`);
+          }).finally(() => { queued--; });
+          writing.catch(failedWrite.reject);
         }
       })();
-      await Promise.race([up, down]);
+      await Promise.race([up, down, failedWrite.promise]);
     } catch (error) {
       const reason = run.opened ? `出借端 ${name} 已断开或授权已撤销（${error.message}）` : error.message;
       if (!signal.aborted) await send({ error: reason }).catch(() => {});

@@ -536,11 +536,22 @@ test('the isolated friend link relays Antigravity MCP callbacks and interrupts t
     new Request('http://stream?' + new URLSearchParams({ connection: call.params.connection }), {
       method: 'POST', body: JSON.stringify({ method: 'POST', body: '{}' }),
     }), { caller: { plugin: 'antigravity' } });
-  const sending = callback();
+  const exchanged = Promise.withResolvers();
+  h.lend.respond = async (_call, { body }) => {
+    try {
+      assert.equal(JSON.parse(await new Response(body).text()).method, 'initialize');
+      exchanged.resolve(await (await callback()).json());
+      return new Response(null, { status: 204 });
+    } catch (error) {
+      exchanged.reject(error);
+      throw error;
+    }
+  };
+  send({ acp: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} } });
   const { value: request } = await incoming.next();
   assert.equal(request.request.method, 'POST');
   send({ mcpResult: request.mcp, result: { status: 200, body: 'controller result' } });
-  assert.deepEqual(await (await sending).json(), { status: 200, body: 'controller result' });
+  assert.deepEqual(await exchanged.promise, { status: 200, body: 'controller result' });
 
   const cancelled = assert.rejects(callback());
   assert.ok((await incoming.next()).value.mcp);

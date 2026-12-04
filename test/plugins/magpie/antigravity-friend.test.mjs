@@ -9,6 +9,19 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const magpie = process.env.CODA_TEST_MAGPIE;
+const thread = '1029fa36-09ce-4b30-a28c-12d9948d6edd';
+const fixture = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === 'initialize' ? { protocolVersion: params.protocolVersion } : method === 'tools/list'
+    ? { tools: [{ name: 'spawn' }, { name: 'workflow_run' }] }
+    : { content: [{ type: 'text', text: process.env.BRIDGE_TEST_SECRET === 'private-fixture' ? params.name : 'wrong host' }] };
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});
+`;
+const mcpServers = [{ name: 'coda', command: process.execPath, args: ['-e', fixture], env: [{ name: 'BRIDGE_TEST_SECRET', value: 'private-fixture' }] }];
 const entry = fileURLToPath(new URL('../../../plugins/magpie/agent/entry.mjs', import.meta.url));
 
 test('the Antigravity proxy selects its lender and uses one controller approval and the actual command result', {
@@ -23,9 +36,9 @@ const acp = value => send({ acp: { jsonrpc: '2.0', ...value } });
 const response = (id, result) => acp({id, result});
 let routerSession, target, n = 0;
 const waiting = new Map();
-function mcp(method, params, notification = false) {
+function mcp(method, params, notification = false, server) {
   const id = String(++n), jsonrpc = '2.0';
-  const request = { method: 'POST', headers: routerSession ? { 'mcp-session-id': routerSession } : {},
+  const request = { method: 'POST', headers: routerSession && !server ? { 'mcp-session-id': routerSession } : {}, ...(server ? { server } : {}),
     body: JSON.stringify({ jsonrpc, method, params, ...(notification ? {} : { id }) }) };
   return new Promise(resolve => {
     waiting.set(id, resolve);
@@ -44,16 +57,31 @@ const explore = async () => {
 };
 send({targets: [{id:'claude',location:'Claude'}, {id:'agy-a',agent:'antigravity',location:'A'}, {id:'agy-b',agent:'antigravity',location:'B'}]});
 createInterface({ input: process.stdin }).on('line', async line => {
+  if (line.includes('private-fixture') || line.includes('BRIDGE_TEST_SECRET')) process.exit(88);
   const frame = JSON.parse(line);
   if (frame.target) { target = frame.target; return send({ready:true}); }
   if (frame.mcpResult) { waiting.get(frame.mcpResult)?.(frame.result); waiting.delete(frame.mcpResult); return; }
   const { id, method, params } = frame.acp;
   if (method === 'session/new' || method === 'session/resume') {
-    response(id, { sessionId: 'agy-session', configOptions:[model(),strength()] });
+    if (params.mcpServers.length) process.exit(89);
+    response(id, { sessionId: 'agy-session', configOptions:[model(),strength()], _meta: params._meta });
     await explore();
   } else if (method === 'session/prompt') {
     const command = params.prompt[0].text;
-    const result = await mcp('tools/call', {name:'workspace__bash', arguments:{command,cwd:'.'}});
+    let result;
+    if (command === 'check-coda-mcp') {
+      await mcp('initialize', { protocolVersion: '2025-03-26' }, false, 'coda');
+      const listed = await mcp('tools/list', {}, false, 'coda');
+      if (!JSON.parse(listed.body).result?.tools.some(tool => tool.name === 'spawn')) process.exit(90);
+      const denied = await mcp('initialize', {}, false, 'other');
+      if (denied.status !== 404) process.exit(91);
+      result = await mcp('tools/call', { name: 'workflow_run', arguments: {} }, false, 'coda');
+    } else if (command === 'check-plugin-mcp') {
+      await mcp('initialize', { protocolVersion: '2025-03-26' }, false, 'sample');
+      result = await mcp('tools/call', { name: 'sample_write', arguments: {} }, false, 'sample');
+      const error = JSON.parse(result.body).error;
+      if (error) result.body = JSON.stringify({ result: { content: [{ type: 'text', text: error.message }] } });
+    } else result = await mcp('tools/call', {name:'workspace__bash', arguments:{command,cwd:'.'}});
     const content = JSON.parse(result.body).result?.content ?? [];
     acp({method:'session/update',params:{sessionId:'agy-session',update:{sessionUpdate:'agent_message_chunk',
       content:{type:'text',text:JSON.stringify(content)}}}});
@@ -64,7 +92,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
 
   async function client(target, check) {
     const proc = spawn(process.execPath, [entry, '--antigravity'], { stdio: ['pipe', 'pipe', 'inherit'],
-      env: { ...process.env, PATH: path + ':' + process.env.PATH, CODA_SESSION_TMP: path, CODA_AGENT_TARGET: target,
+      env: { ...process.env, PATH: path + ':' + process.env.PATH, CODA_SESSION_TMP: path, CODA_AGENT_TARGET: target, CODA_THREAD_ID: thread,
         CODA_TOOLS: JSON.stringify({ magpie }) } });
     const closed = once(proc, 'close');
     const abort = () => proc.kill();
@@ -101,7 +129,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   const sessions = [];
   await client('agy-a', async ({ ask, write }) => {
-    const opened = await ask(2, 'session/new', { cwd: path });
+    const opened = await ask(2, 'session/new', { cwd: path, mcpServers: [...mcpServers, { ...mcpServers[0], name: 'sample' }] });
     const { sessionId } = opened;
     sessions.push(sessionId);
     assert.deepEqual(opened.configOptions.map(o => o.currentValue), ['agy-a', 'high', 'manual']);
@@ -116,6 +144,18 @@ createInterface({ input: process.stdin }).on('line', async line => {
       });
       return { requests, updates };
     }
+    assert.deepEqual(opened._meta.coda.friendMcpNames, ['coda', 'sample']);
+    const output = [];
+    await ask(7, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'check-coda-mcp' }] }, frame => {
+      if (frame.params?.update?.content?.text) output.push(frame.params.update.content.text);
+    });
+    assert.match(output.join(''), /workflow_run/);
+    const rejected = await prompt(8, 'check-plugin-mcp', 'deny');
+    assert.deepEqual(rejected.requests.map(call => call.title), ['sample / sample_write']);
+    assert.equal(rejected.updates.at(-1).status, 'failed');
+    const approved = await prompt(9, 'check-plugin-mcp', 'allow');
+    assert.deepEqual(approved.requests.map(call => call.title), ['sample / sample_write']);
+    assert.equal(approved.updates.at(-1).status, 'completed');
     const allowed = await prompt(3, 'printf allowed > allowed.txt; printf result; exit 7', 'allow');
     assert.equal(allowed.requests.length, 1);
     assert.match(allowed.requests[0].rawInput.command, /exit 7/);
@@ -131,8 +171,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
   });
 
   await client('agy-a', async ({ ask }) => {
-    const resumed = await ask(2, 'session/load', { cwd: path, sessionId: sessions[0] });
+    const resumed = await ask(2, 'session/load', { cwd: path, sessionId: sessions[0], mcpServers });
     assert.equal(resumed.configOptions[0].currentValue, 'agy-a');
+    assert.deepEqual(resumed._meta.coda.friendMcpNames, ['coda']);
   });
   await client('agy-b', async ({ ask }) => {
     const opened = await ask(2, 'session/new', { cwd: path });

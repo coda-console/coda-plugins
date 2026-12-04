@@ -167,7 +167,7 @@ export class ClaudeSession {
   }
   options() { return configOptions(this.models, this.current); }
 
-  async open({ cwd, mcpServers = [], additionalDirectories = [], systemPrompt }, resume) {
+  async open({ cwd, mcpServers = [], additionalDirectories = [], systemPrompt, _meta }, resume) {
     if (this.phase !== 'new') throw failure('每个 Claude 进程只有一个会话', -32600);
     const instructions = sessionInstructions(systemPrompt);
     this.phase = 'starting';
@@ -180,7 +180,9 @@ export class ClaudeSession {
       this.sessionId = resume ?? randomUUID(); this.cwd = dir;
       const shell = this.borrowed ? null : sessionShell(this.env, dir);
       // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
-      const servers = this.borrowed ? { controller: this.borrowed.server } : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
+      if (this.borrowed) this.borrowed.names = _meta?.coda?.friendMcpNames ?? [];
+      const servers = this.borrowed ? { controller: this.borrowed.server,
+        ...Object.fromEntries((this.borrowed.names ?? []).map(name => [name, { type: 'http', url: this.borrowed.server.url + '/' + name }])) } : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
       // What every query of the session starts with; a model of a chosen service runs in a query of its own (`reroute`).
       this.launch = {
@@ -218,7 +220,7 @@ export class ClaudeSession {
         Object.assign(env, { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
         Object.assign(this.launch, {
           tools: [], settingSources: [], allowDangerouslySkipPermissions: false,
-          allowedTools: [...CONTROLLER_TOOLS], permissionMode: 'dontAsk',
+          allowedTools: [...CONTROLLER_TOOLS, ...(this.borrowed.names ?? []).map(name => `mcp__${name}__*`)], permissionMode: 'dontAsk',
           extraArgs: { ...this.launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null },
         });
         delete this.launch.additionalDirectories;
@@ -239,7 +241,8 @@ export class ClaudeSession {
       this.account = typeof email === 'string' && email.trim() ? accountHash(email) : null;
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
       this.phase = 'running';
-      return { ...(resume ? {} : { sessionId: this.sessionId }), configOptions: this.options() };
+      return { ...(resume ? {} : { sessionId: this.sessionId }), configOptions: this.options(),
+        ...(this.borrowed ? { _meta: { coda: { friendMcpNames: this.borrowed.names } } } : {}) };
     } catch (error) {
       await this.close();
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
@@ -480,7 +483,8 @@ export class ClaudeSession {
   permission(toolName, input, { signal, ...context }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve(denied);
     if (this.borrowed) {
-      return Promise.resolve(CONTROLLER_TOOLS.has(toolName) ? { behavior: 'allow', updatedInput: input } : denied);
+      const allowed = CONTROLLER_TOOLS.has(toolName) || this.borrowed.names?.some(name => toolName.startsWith(`mcp__${name}__`));
+      return Promise.resolve(allowed ? { behavior: 'allow', updatedInput: input } : denied);
     }
     // A subagent's request opens no turn of Claude's own while a compaction Coda asked for goes (receive).
     if (!this.compacting || !context.agentID) this.begin();

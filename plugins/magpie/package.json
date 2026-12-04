@@ -4,7 +4,7 @@
   "displayName": "Magpie",
   "description": "接入本机 Magpie 的模型服务和好友 Agent",
   "icon": { "symbol": "bird.fill", "color": "indigo" },
-  "version": "1.9.3",
+  "version": "1.9.4",
   "engines": {
     "coda": 52
   },
