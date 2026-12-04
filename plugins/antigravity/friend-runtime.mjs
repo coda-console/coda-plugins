@@ -1,18 +1,20 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { translateInstructions } from './agent/instructions.mjs';
-import { agyTool } from './scripts/agy.mjs';
 
 const KIND = 'antigravity/friend-runtime@1', BRIDGE = 'friends/agent-bridge@1';
 const MCP = fileURLToPath(new URL('./agent/friend-mcp.mjs', import.meta.url));
+const RESOLVE_AGY = fileURLToPath(new URL('./scripts/resolve-agy.mjs', import.meta.url));
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const MAX_BYTES = 1024 * 1024;
 const rpc = { jsonrpc: '2.0' };
@@ -35,6 +37,7 @@ export function signIn(text) {
 
 export async function activate(coda, { launch = start } = {}) {
   const runs = new Map();
+  const executable = signal => boundAgy(coda, signal);
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const root = await realpath(coda.plugin.state);
   const { id } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
@@ -81,7 +84,7 @@ export async function activate(coda, { launch = start } = {}) {
         return answer.json();
       }, () => run.toolListSent.resolve());
       live.throwIfAborted();
-      try { await launch(run); } catch (error) {
+      try { await launch(run, { executable }); } catch (error) {
         throw fail('service_unavailable', error.message);
       }
       live.throwIfAborted();
@@ -151,15 +154,26 @@ export async function activate(coda, { launch = start } = {}) {
 
 export function deactivate() { dispose?.(); dispose = undefined; }
 
+// The shared host has no CODA_TOOLS. Coda gives the binding to processes it starts for this plugin.
+async function boundAgy(coda, signal) {
+  const child = await coda.spawn(process.execPath, [RESOLVE_AGY]);
+  using abort = addAbortListener(signal, () => child.kill());
+  child.stderr.resume();
+  const [output, { code }] = await Promise.all([text(child.stdout), child.exited]);
+  signal.throwIfAborted();
+  if (code !== 0) throw new Error('无法读取出借机上的 Antigravity CLI 绑定');
+  return JSON.parse(output);
+}
+
 async function readLogin(signal) {
   const { stdout } = await exec('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'],
     { timeout: 5000, maxBuffer: MAX_BYTES, signal });
   return signIn(stdout);
 }
 
-export async function start(run, { executable = agyTool, login = readLogin, spawnAgent = spawn } = {}) {
+export async function start(run, { executable, login = readLogin, spawnAgent = spawn }) {
   if (process.platform !== 'darwin') throw new Error('Antigravity 只能在 macOS 的出借端借出');
-  const binary = executable();
+  const binary = await executable(run.signal);
   if (!binary) throw new Error('出借机没有可用的 Antigravity CLI');
   const agy = await realpath(binary).catch(() => { throw new Error('出借机没有可用的 Antigravity CLI'); });
   const token = await login(run.signal).catch(() => null);
