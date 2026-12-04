@@ -52,7 +52,7 @@ const isFlag = value => typeof value === 'boolean';
 const grantFieldsOk = entry => isPlain(entry) && isPlain(entry.holder) && isAuthor(entry.holder.machine)
   && isAuthor(entry.grantee) && (entry.granteePerson === null || isFlag(entry.granteePerson)) && isTarget(entry.target) && Array.isArray(entry.ops) && entry.ops.length === 1 && entry.ops[0] === 'exec'
   && isTime(entry.createdAt) && optional(entry.restrict, restrictOk) && optional(entry.revokedAt, isTime) && optional(entry.endedBy, isText) && optional(entry.retractedAt, isTime);
-// Agent 类授权行：业务字段只有受授机器钥匙（`grantee`，好友那台的机器钥匙）与本机 Agent 记录（`agent`，coda/agent@1 的 ID）；授权号、授予时的本机机器钥匙、
+// Agent 类授权行：受授机器钥匙（`grantee`）、本机 Agent 记录（`agent`）、可选的 Claude MCP 链路标记（`friendMcp`）；授权号、授予时的本机机器钥匙、
 // 授予与撤销时刻同 exec 行。键是固定的一组，多一项少一项都不合格。
 const isAgentRow = entry => entry?.type === 'agent';
 const agentFieldsOk = entry => isPlain(entry) && hasKeys(entry, ['type', 'holder', 'grantee', 'agent', 'createdAt'], ['id', 'revokedAt', 'friendMcp'])
