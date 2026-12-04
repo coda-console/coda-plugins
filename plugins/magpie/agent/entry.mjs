@@ -3,10 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { readFrames } from '@coda-console/protocol/frames';
 import { acceptRemoteFrame } from './remote-acp.mjs';
 import { startRouter } from './router.mjs';
 
+const antigravity = process.argv.includes('--antigravity');
+const agent = antigravity ? 'Antigravity' : 'Claude';
 const rpc = { jsonrpc: '2.0' };
 const modeOptions = [{ value: 'manual', name: '人工审批' }, { value: 'full', name: '跳过所有审批' }];
 // Older unbound sessions can still choose a lender on their first turn.
@@ -14,7 +17,7 @@ const pendingModel = {
   id: 'model', category: 'model', name: '模型', type: 'select', currentValue: 'borrower-default',
   options: [{ value: 'borrower-default', name: '出借端默认', _meta: { coda: { default: true } } }],
 };
-const help = '好友 · Claude 通过本机 Magpie 路由已授权好友的 Claude 会话。\n';
+const help = `好友 · ${agent} 通过本机 Magpie 路由已授权好友的 ${agent} 会话。\n`;
 if (process.argv.includes('--help')) process.stdout.write(help);
 else await run();
 
@@ -34,15 +37,15 @@ async function run() {
   const forwarded = new Set();
   const local = readFrames(Readable.toWeb(process.stdin));
   const send = (to, frame) => new Promise((resolve, reject) => {
-    if (to.destroyed || !to.writable) return reject(new Error('好友 Claude 已断开'));
+    if (to.destroyed || !to.writable) return reject(new Error(`好友 ${agent} 已断开`));
     to.write(JSON.stringify(frame) + '\n', error => error ? reject(error) : resolve());
   });
   const reply = value => send(process.stdout, { ...rpc, ...value });
   const answer = (id, result) => reply({ id, result });
   const fail = (id, message) => reply({ id, error: { code: -32603, message } });
-  const record = process.env.CODA_SESSION_TMP && join(process.env.CODA_SESSION_TMP, 'magpie-claude.json');
+  const record = process.env.CODA_SESSION_TMP && join(process.env.CODA_SESSION_TMP, antigravity ? 'magpie-antigravity.json' : 'magpie-claude.json');
   const agentTarget = process.env.CODA_AGENT_TARGET;
-  let router, child, peer, hello, opening, sessionId, remoteSession, target, root, systemPrompt, connected, closed, prompt;
+  let probe, discovered, toolsReady = false, router, child, peer, hello, opening, sessionId, remoteSession, target, root, systemPrompt, connected, closed, prompt;
 
   const cancel = () => turn.abort(new Error('会话已取消'));
   for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(name, () => {
@@ -50,36 +53,59 @@ async function run() {
     void local.return();
   });
 
-  async function approve(command, cwd, signal) {
+  async function approve(command, cwd, signal, existing) {
     signal.throwIfAborted();
     if (!sessionId || prompt === undefined) throw new Error('Shell 没有正在运行的主控轮次');
     if (turnMode === 'full') return true;
-    const id = 'magpie-shell-' + randomUUID(), decision = Promise.withResolvers();
+    const id = existing?.toolCallId ?? 'magpie-shell-' + randomUUID(), decision = Promise.withResolvers();
     const abort = () => decision.resolve(false);
     approvals.set(id, decision);
     signal.addEventListener('abort', abort, { once: true });
-    const toolCall = { toolCallId: id, title: command, kind: 'execute', status: 'pending', rawInput: { command, cwd } };
+    const toolCall = existing ?? { toolCallId: id, title: command, kind: 'execute', status: 'pending', rawInput: { command, cwd } };
     try {
-      await reply({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call', ...toolCall } } });
+      if (!existing) await toolUpdate('tool_call', toolCall);
       await reply({ id, method: 'session/request_permission', params: { sessionId, toolCall,
         options: [{ optionId: 'allow', name: '仅此次允许', kind: 'allow_once' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }] } });
       const allowed = await decision.promise;
       if (signal.aborted) await reply({ method: '$/cancel_request', params: { requestId: id } });
-      await reply({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: id,
-        status: allowed && !signal.aborted ? 'completed' : 'failed' } } });
+      if (!existing) await toolUpdate('tool_call_update', { toolCallId: id, status: allowed && !signal.aborted ? 'completed' : 'failed' });
       return allowed && !signal.aborted;
     } finally { approvals.delete(id); signal.removeEventListener('abort', abort); }
+  }
+
+  const toolUpdate = (sessionUpdate, fields) => reply({ method: 'session/update', params: { sessionId, update: { sessionUpdate, ...fields } } });
+
+  async function runShell(command, cwd, signal, execute) {
+    const toolCallId = 'magpie-shell-' + randomUUID();
+    const toolCall = { toolCallId, title: command, kind: 'execute', status: 'pending', rawInput: { command, cwd } };
+    await toolUpdate('tool_call', toolCall);
+    try {
+      if (!await approve(command, cwd, signal, toolCall)) throw new Error('主控拒绝了 Shell 命令');
+      await toolUpdate('tool_call_update', { toolCallId, status: 'in_progress' });
+      const text = await execute();
+      const result = JSON.parse(text);
+      await toolUpdate('tool_call_update', { toolCallId, status: result.exitCode === 0 ? 'completed' : 'failed', rawOutput: result,
+        content: [{ type: 'content', content: { type: 'text', text: result.output } }] });
+      return text;
+    } catch (error) {
+      await toolUpdate('tool_call_update', { toolCallId, status: 'failed', rawOutput: { error: error.message } });
+      throw error;
+    }
   }
 
   async function mcp(frame) {
     const current = new AbortController();
     callbacks.set(frame.mcp, current);
     try {
-      const toolCall = frame.request?.method === 'POST' && JSON.parse(frame.request.body)?.method === 'tools/call';
+      const method = frame.request?.method === 'POST' && JSON.parse(frame.request.body)?.method;
+      const toolCall = method === 'tools/call';
       if (toolCall && prompt === undefined) throw new Error('工具调用没有正在运行的轮次');
       const active = AbortSignal.any(toolCall ? [signal, current.signal, turn.signal] : [signal, current.signal]);
       const result = await router.request(frame.request, active);
       await send(child.stdin, { mcpResult: frame.mcp, result });
+      if (method === 'tools/list' && result.status === 200 &&
+          ['workspace__read_file', 'workspace__write_file', 'workspace__bash'].every(name => result.body.includes(JSON.stringify(name))))
+        discovered?.resolve();
     } catch {
       await send(child.stdin, { mcpResult: frame.mcp, result: { status: 502, headers: {}, body: '主控工具调用已中止' } }).catch(() => {});
     } finally { callbacks.delete(frame.mcp); }
@@ -113,7 +139,7 @@ async function run() {
           message.params = { ...message.params, update: withMode(update) };
         await reply(message);
       }
-      throw new Error('出借端 Claude 已断开');
+      throw new Error(`出借端 ${agent} 已断开`);
     } catch (error) {
       closed = error;
       for (const request of requests.values()) request.reject(error);
@@ -145,7 +171,7 @@ async function run() {
   }
 
   async function choose(targets, active) {
-    if (!targets.length) throw new Error('没有可用的好友 Claude，请先在出借机授予 Claude SDK');
+    if (!targets.length) throw new Error(`没有可用的好友 ${agent}，请先在出借机授权`);
     if (targets.length === 1) return targets[0].id;
     const id = 'magpie-friend-' + randomUUID(), choice = Promise.withResolvers();
     const abort = () => choice.resolve(null);
@@ -154,7 +180,7 @@ async function run() {
     try {
       active.throwIfAborted();
       await reply({ id, method: 'elicitation/create', params: {
-        sessionId, mode: 'form', message: '选择这次会话使用的好友 Claude',
+        sessionId, mode: 'form', message: `选择这次会话使用的好友 ${agent}`,
         requestedSchema: { type: 'object', required: ['friend'], properties: {
           friend: { type: 'string', title: '出借方', oneOf: targets.map(({ id, location }) => ({ const: id, title: location })) },
         } },
@@ -183,31 +209,33 @@ async function run() {
       child.stderr.resume();
       peer = readFrames(Readable.toWeb(child.stdout), { maxBytes: 2 * 1024 * 1024 });
       const { value: greeting } = await peer.next();
-      if (!Array.isArray(greeting?.targets)) throw new Error(greeting?.error ?? '本机好友 Claude 网关未运行');
-      const targets = greeting.targets;
+      if (!Array.isArray(greeting?.targets)) throw new Error(greeting?.error ?? `本机好友 ${agent} 网关未运行`);
+      const targets = greeting.targets.filter(each => antigravity === (each.agent === 'antigravity'));
       active.throwIfAborted();
       if (!mayChoose && !target && targets.length > 1) return null;
       if (target) {
-        if (!targets.some(each => each.id === target)) throw new Error('这次会话绑定的好友 Claude 不可用或授权已撤销');
+        if (!targets.some(each => each.id === target)) throw new Error(`这次会话绑定的好友 ${agent} 不可用或授权已撤销`);
       } else {
         target = await choose(targets, active);
         await save();
       }
       active.throwIfAborted();
-      router = await startRouter(root, { command: magpie, approve, signal, signalOf: () => turn.signal });
+      if (antigravity) { discovered = Promise.withResolvers(); toolsReady = false; }
+      router = await startRouter(root, { command: magpie, approve, signal, signalOf: () => turn.signal, ...(antigravity ? { runShell } : {}) });
       active.throwIfAborted();
       await send(child.stdin, { target, participant: process.env.CODA_THREAD_ID ?? randomUUID() });
       const { value: ready } = await peer.next();
-      if (!ready?.ready) throw new Error(ready?.error ?? '好友 Claude 没有启动');
+      if (!ready?.ready) throw new Error(ready?.error ?? `好友 ${agent} 没有启动`);
       routing = true;
       void down();
       await ask('initialize', hello ?? { protocolVersion: 1 });
-      const opened = await ask(remoteSession ? 'session/load' : 'session/new', {
+      const opened = await ask(remoteSession ? antigravity ? 'session/resume' : 'session/load' : 'session/new', {
         ...(remoteSession ? { sessionId: remoteSession } : {}), cwd: '.', mcpServers: [],
         ...(systemPrompt === undefined ? {} : { systemPrompt }),
+        ...(probe ? { _meta: { coda: { probe: true } } } : {}),
       });
       if (!remoteSession) {
-        if (typeof opened?.sessionId !== 'string' || !opened.sessionId) throw new Error('出借端未返回 Claude 会话 ID');
+        if (typeof opened?.sessionId !== 'string' || !opened.sessionId) throw new Error(`出借端未返回 ${agent} 会话 ID`);
         remoteSession = opened.sessionId;
         await save();
       }
@@ -235,6 +263,7 @@ async function run() {
     try {
       const params = message.params ?? {};
       root = await realpath(params.cwd);
+      probe = antigravity && params._meta?.coda?.probe === true;
       // Background catalog probes have no Coda thread and must not send project instructions.
       systemPrompt = process.env.CODA_THREAD_ID ? params.systemPrompt : undefined;
       if (message.method === 'session/load') {
@@ -255,8 +284,26 @@ async function run() {
     }
   }
 
+  async function waitForTools(signal) {
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+    timeout.throwIfAborted();
+    const stop = Promise.withResolvers();
+    const abort = () => stop.reject(timeout.reason);
+    timeout.addEventListener('abort', abort, { once: true });
+    try {
+      await Promise.race([discovered.promise, stop.promise]);
+      // agy registers the tool schemas asynchronously after its stdio server reads the list response.
+      await delay(150, undefined, { signal: timeout });
+    } catch {
+      signal.throwIfAborted();
+      throw new Error('出借端 Antigravity 的主控 MCP 工具未就绪');
+    } finally {
+      timeout.removeEventListener('abort', abort);
+    }
+  }
+
   async function promptRemote(message) {
-    if (prompt !== undefined) throw new Error('好友 Claude 正在处理上一轮');
+    if (prompt !== undefined) throw new Error(`好友 ${agent} 正在处理上一轮`);
     if (message.params?.prompt?.some(item => item.type === 'resource' || item.type === 'resource_link'))
       throw new Error('请用主控项目内的相对路径引用文件');
     turn = new AbortController();
@@ -270,6 +317,7 @@ async function run() {
           sessionUpdate: 'config_option_update', configOptions: opened.configOptions,
         } } });
       }
+      if (antigravity && !toolsReady) { await waitForTools(active); toolsReady = true; }
       active.throwIfAborted();
       forwarded.add(id);
       await send(child.stdin, { acp: replaceSession(message, sessionId, remoteSession) });
@@ -296,8 +344,8 @@ async function run() {
       }
       if (method === 'initialize') {
         hello = params;
-        await answer(id, { protocolVersion: 1, agentInfo: { name: 'magpie-claude-proxy', version: '1' },
-          agentCapabilities: { loadSession: true, sessionCapabilities: { systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {}, sessionState: {} } } } });
+        await answer(id, { protocolVersion: 1, agentInfo: { name: antigravity ? 'magpie-antigravity-proxy' : 'magpie-claude-proxy', version: '1' },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { systemPrompt: {} }, _meta: { coda: antigravity ? { probe: {} } : { waits: {}, compact: {}, sessionState: {} } } } });
       } else if (method === 'session/new' || method === 'session/load') {
         void open(message).then(result => answer(id, result), error => fail(id, error.message)).catch(() => {});
       } else if (method === 'session/set_mode' || method === 'session/set_config_option') {

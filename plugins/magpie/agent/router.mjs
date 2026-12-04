@@ -11,7 +11,7 @@ const exec = promisify(execFile);
 const methods = new Set(['initialize', 'ping', 'notifications/initialized', 'notifications/cancelled', 'tools/list', 'tools/call']);
 const allowed = new Set(['workspace__read_file', 'workspace__write_file', 'workspace__bash']);
 
-export async function startRouter(root, { command, approve, signal, signalOf }) {
+export async function startRouter(root, { command, approve, signal, signalOf, runShell }) {
   if (!command) throw new Error('本机 Magpie 不可用，请在插件页修复 Magpie');
   const directory = await mkdtemp(join(tmpdir(), 'coda-magpie-'));
   let workspace, child, exit;
@@ -26,7 +26,7 @@ export async function startRouter(root, { command, approve, signal, signalOf }) 
     await rm(directory, { recursive: true, force: true });
   })();
   try {
-    workspace = await workspaceServer(await realpath(root), approve, signal, signalOf);
+    workspace = await workspaceServer(await realpath(root), approve, signal, signalOf, runShell);
     const port = await freePort();
     const address = '127.0.0.1:' + port;
     // This Magpie has only the session's workspace server and no access to the regular library.

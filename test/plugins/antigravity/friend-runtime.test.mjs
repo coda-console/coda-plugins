@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, writeFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import { readFrames } from '@coda-console/protocol/frames';
+import { activate, deactivate, signIn, start } from '../../../plugins/antigravity/friend-runtime.mjs';
+import { createMockCoda } from '../../helpers/mock-coda.mjs';
+
+const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
+const kind = 'antigravity/friend-runtime@1';
+const fixtureToken = JSON.stringify({ token: { refresh_token: 'fixture-only' }, auth_method: 'oauth-personal' });
+const toolNames = ['workspace__read_file', 'workspace__write_file', 'workspace__bash'];
+const agy = process.env.CODA_TEST_AGY;
+
+test('only the Antigravity credential envelope is accepted', () => {
+  assert.equal(signIn(fixtureToken), fixtureToken);
+  assert.equal(signIn('go-keyring-base64:' + Buffer.from(fixtureToken).toString('base64')), fixtureToken);
+  assert.equal(signIn('{"token":{"access_token":"x"}}'), null);
+  assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
+});
+
+test('the actual restricted agy discovers controller tools, rejects built-ins, and resumes', {
+  skip: process.platform !== 'darwin' || !agy,
+  timeout: 20000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-friend-runtime-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const seen = [], tools = [];
+  let phase, requested = false;
+  const mock = createServer(async (req, res) => {
+    const input = await new Response(req).json();
+    const names = input.tools?.flatMap(group => group.functionDeclarations?.map(tool => tool.name) ?? []) ?? [];
+    let part = { text: 'fixture response' };
+    if (names.length && JSON.stringify(input.contents).includes(phase)) {
+      seen.push({ names, content: input.contents.at(-1) });
+      if (requested === false) {
+        requested = true;
+        part = { functionCall: { name: 'run_command', args: { CommandLine: 'printf inert', toolSummary: 'Reject native tool' } } };
+      } else if (requested === true) {
+        requested = null;
+        part = { functionCall: { name: 'mcp_workspace_workspace__read_file', args: { path: 'fixture.txt', toolSummary: 'Read fixture' } } };
+      }
+    }
+    const body = JSON.stringify({ candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP', index: 0 }],
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: ' + body + '\n\n');
+  });
+  mock.listen(0, '127.0.0.1');
+  await once(mock, 'listening');
+  t.after(() => { mock.closeAllConnections(); mock.close(); });
+
+  let listed;
+  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols },
+    openStream: async (_ref, _name, { body }) => {
+      const envelope = JSON.parse(body), message = JSON.parse(envelope.body);
+      let result = {};
+      if (message.method === 'initialize') result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'workspace', version: '1' } };
+      if (message.method === 'tools/list') {
+        result = { tools: toolNames.map(name => ({ name, description: 'Controller tool',
+          inputSchema: { type: 'object', properties: { path: { type: 'string' } } } })) };
+        listed.resolve();
+      }
+      if (message.method === 'tools/call') {
+        tools.push(message.params.name);
+        result = { content: [{ type: 'text', text: 'CONTROLLER_FIXTURE_RESULT' }] };
+      }
+      return Response.json({ status: message.id === undefined ? 202 : 200, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) });
+    } });
+  t.after(() => { deactivate(); return host.close(); });
+  const id = await activate(host.coda, { launch: run => start(run, {
+    executable: () => agy, login: async () => fixtureToken,
+    spawnAgent: (command, args, options) => {
+      writeFileSync(join(options.env.HOME, '.gemini', 'antigravity-cli', 'settings.json'), '{"modelProvider":"gemini"}');
+      return spawn(command, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'], env: {
+        ...options.env, GEMINI_API_KEY: 'fake-local-only', GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${mock.address().port}`,
+      } });
+    },
+  }) });
+  const grant = randomUUID(), participant = randomUUID(), bridge = randomUUID();
+  async function connect(resume) {
+    listed = Promise.withResolvers();
+    const stop = new AbortController(), connection = randomUUID();
+    t.after(() => stop.abort());
+    const identity = { caller: { plugin: 'friends' } };
+    const ref = { kind, id };
+    const url = 'http://stream/?' + new URLSearchParams({ grant, participant, connection, bridge });
+    const out = await host.stream(ref, 'session', new Request(url, { signal: stop.signal }), identity);
+    const read = readFrames(out.body);
+    assert.deepEqual((await read.next()).value, { ready: true });
+    async function call(id, method, params) {
+      const reply = await host.stream(ref, 'session', new Request(url, { method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n',
+      }), identity);
+      assert.equal(reply.status, 204);
+      for await (const update of { [Symbol.asyncIterator]: () => ({ next: () => read.next() }) }) {
+        if (update.id === id) {
+          assert.equal(update.error, undefined, JSON.stringify(update.error));
+          return update.result;
+        }
+      }
+      assert.fail(`agy closed during ${method}`);
+    }
+    await call(1, 'initialize', { protocolVersion: 1 });
+    const config = await call(2, resume ? 'session/resume' : 'session/new', { sessionId: resume, cwd: '/no-project', mcpServers: [] });
+    const sessionId = resume ?? config.sessionId;
+    assert.ok(sessionId);
+    await Promise.race([listed.promise, delay(5000, null, { ref: false }).then(() => { throw new Error('MCP discovery timed out'); })]);
+    await delay(180);
+    phase = resume ? 'fixture-reopen' : 'fixture-first';
+    requested = false;
+    await call(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: phase }] });
+    stop.abort();
+    await read.return().catch(() => {});
+    const tokenPath = join(dir, 'friend-sessions', grant, participant, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    for (let n = 0; n < 100 && existsSync(tokenPath); n++) await delay(10);
+    assert.equal(existsSync(tokenPath), false);
+    return sessionId;
+  }
+  const session = await connect(null);
+  await connect(session);
+  assert.equal(seen.some(({ names }) => names.includes('run_command') || names.includes('read_file') || names.includes('write_file')), false);
+  assert.deepEqual(tools, ['workspace__read_file', 'workspace__read_file']);
+  assert.match(JSON.stringify(seen), /unknown tool.*run_command/);
+  assert.match(JSON.stringify(seen), /CONTROLLER_FIXTURE_RESULT/);
+});

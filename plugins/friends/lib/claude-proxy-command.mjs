@@ -13,6 +13,6 @@ try {
   await Promise.race([pipeline(process.stdin, socket), pipeline(socket, process.stdout)]);
   finish();
 } catch {
-  process.stderr.write('本机好友 Claude 网关未运行，请检查好友插件是否已更新并启用。\n');
+  process.stderr.write('本机好友 Agent 网关未运行，请检查好友插件是否已更新并启用。\n');
   process.exitCode = 1;
 }

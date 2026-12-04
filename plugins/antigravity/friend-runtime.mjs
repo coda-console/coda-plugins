@@ -1,0 +1,286 @@
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { readFrames } from '@coda-console/protocol/frames';
+import { translateInstructions } from './agent/instructions.mjs';
+import { agyTool } from './scripts/agy.mjs';
+
+const KIND = 'antigravity/friend-runtime@1', BRIDGE = 'friends/agent-bridge@1';
+const MCP = fileURLToPath(new URL('./agent/friend-mcp.mjs', import.meta.url));
+const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+const MAX_BYTES = 1024 * 1024;
+const rpc = { jsonrpc: '2.0' };
+const preset = 'coda-friend';
+const methods = new Set(['initialize', 'session/new', 'session/resume', 'session/prompt', 'session/set_config_option', 'session/cancel']);
+const tools = ['workspace__read_file', 'workspace__write_file', 'workspace__bash'];
+const exec = promisify(execFile);
+let dispose;
+
+export function signIn(text) {
+  const prefix = 'go-keyring-base64:';
+  if (typeof text !== 'string') return null;
+  text = text.trim();
+  if (text.startsWith(prefix)) text = Buffer.from(text.slice(prefix.length), 'base64').toString('utf8');
+  let body;
+  try { body = JSON.parse(text); } catch { return null; }
+  const present = value => typeof value === 'string' && value.length > 0;
+  return present(body?.auth_method) && (present(body?.token?.access_token) || present(body?.token?.refresh_token)) ? text : null;
+}
+
+export async function activate(coda, { launch = start } = {}) {
+  const runs = new Map();
+  const fail = (code, message) => coda.error(code, message, { effects: 'none' });
+  const root = await realpath(coda.plugin.state);
+  const { id } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
+  const stream = await coda.stream(KIND, 'session', async (request, { caller, signal }) => {
+    if (caller.plugin !== 'friends' || caller.friend) throw fail('forbidden', 'Antigravity 借用只接本机好友插件');
+    const query = new URL(request.url).searchParams;
+    const connection = query.get('connection'), grant = query.get('grant');
+    if (!UUID.test(connection) || !UUID.test(grant)) throw fail('invalid_input', 'Antigravity 借用连接无效');
+    if (request.method === 'POST') {
+      const run = runs.get(connection);
+      if (!run || run.grant !== grant || run.signal.aborted) throw fail('not_found', 'Antigravity 借用会话已断开');
+      const frames = readFrames(request.body, { maxBytes: MAX_BYTES });
+      try {
+        const { value, done } = await frames.next();
+        if (done || value?.jsonrpc !== '2.0' || !(await frames.next()).done)
+          throw fail('invalid_input', '写入 Antigravity 须含一条 ACP 消息');
+        await input(run, value).catch(error => { throw fail('invalid_input', error.message); });
+      } finally { await frames.return(); }
+      return new Response(null, { status: 204 });
+    }
+    const participant = query.get('participant'), bridge = query.get('bridge');
+    if (request.method !== 'GET' || !UUID.test(participant) || !UUID.test(bridge) || runs.has(connection))
+      throw fail('invalid_input', 'Antigravity 借用参数无效或已连接');
+    const stop = new AbortController(), live = AbortSignal.any([stop.signal, signal]);
+    const directory = join(root, 'friend-sessions', grant, participant);
+    if ([...runs.values()].some(item => item.directory === directory)) throw fail('conflict', '该好友会话已在运行');
+    const run = { grant, directory, stop, signal: live, done: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
+    runs.set(connection, run);
+    const release = () => {
+      run.router?.close();
+      if (run.child?.pid) { try { process.kill(-run.child.pid, 'SIGKILL'); } catch {} }
+    };
+    live.addEventListener('abort', release, { once: true });
+    try {
+      run.router = await loopback(async (body, requestSignal) => {
+        const answer = await coda.openStream({ kind: BRIDGE, id: bridge }, 'mcp-local', {
+          method: 'POST', search: '?' + new URLSearchParams({ connection }),
+          signal: AbortSignal.any([live, requestSignal]), body,
+        });
+        if (!answer.ok) throw new Error('好友 MCP 流已断开');
+        return answer.json();
+      }, () => { run.toolsReady = true; });
+      try { await launch(run); } catch (error) {
+        throw fail('service_unavailable', error.message);
+      }
+      live.throwIfAborted();
+      const output = readFrames(Readable.toWeb(run.child.stdout), { maxBytes: MAX_BYTES });
+      async function* messages() {
+        try {
+          yield { ready: true };
+          for await (const value of output) {
+            if (value?.jsonrpc !== '2.0') continue;
+            if (value.method && Object.hasOwn(value, 'id')) {
+              // The only executable workspace tools come from the fixed MCP. Approval is handled on the controller.
+              await send(run, { ...rpc, id: value.id, error: { code: -32601, message: '出借端不接受 ACP 工具回调' } });
+              continue;
+            }
+            const opening = run.go.get(value.id);
+            if (opening && !value.method) {
+              run.go.delete(value.id);
+              if (!value.error) run.selected = opening.sessionId ?? value.result?.sessionId;
+            }
+            const options = value.result?.configOptions ?? value.params?.update?.configOptions;
+            if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
+            yield value;
+          }
+        } finally { stop.abort(); await cleanup; }
+      }
+      const cleanup = run.closed.then(async () => {
+        stop.abort();
+        try {
+          await rm(run.tokenFile, { force: true });
+          await rm(run.probe ? run.directory : run.scratch, { recursive: true, force: true });
+        } finally {
+          runs.delete(connection);
+          run.done.resolve();
+        }
+      });
+      cleanup.catch(() => {});
+      return new Response(coda.frames.write(messages(), { heartbeatMs: 15_000 }), { headers: { 'content-type': 'application/x-ndjson' } });
+    } catch (error) {
+      stop.abort();
+      try {
+        await run.closed;
+        if (run.tokenFile) await rm(run.tokenFile, { force: true });
+        if (run.scratch) await rm(run.scratch, { recursive: true, force: true });
+      } finally {
+        runs.delete(connection);
+        run.done.resolve();
+      }
+      throw error;
+    }
+  });
+  const forget = await coda.handle(KIND, 'forget', async ({ grant }, { caller }) => {
+    if (caller.plugin !== 'friends' || caller.friend || !UUID.test(grant)) throw fail('forbidden', '无权清理 Antigravity 借用会话');
+    const active = [...runs.values()].filter(run => run.grant === grant);
+    for (const run of active) run.stop.abort();
+    await Promise.all(active.map(run => run.done.promise));
+    await rm(join(root, 'friend-sessions', grant), { recursive: true, force: true });
+    return {};
+  });
+  dispose = () => {
+    for (const run of runs.values()) run.stop.abort();
+    stream.dispose();
+    forget.dispose();
+  };
+  return id;
+}
+
+export function deactivate() { dispose?.(); dispose = undefined; }
+
+async function readLogin(signal) {
+  const { stdout } = await exec('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'],
+    { timeout: 5000, maxBuffer: MAX_BYTES, signal });
+  return signIn(stdout);
+}
+
+export async function start(run, { executable = agyTool, login = readLogin, spawnAgent = spawn } = {}) {
+  if (process.platform !== 'darwin') throw new Error('Antigravity 只能在 macOS 的出借端借出');
+  const binary = executable();
+  if (!binary) throw new Error('出借机没有可用的 Antigravity CLI');
+  const agy = await realpath(binary).catch(() => { throw new Error('出借机没有可用的 Antigravity CLI'); });
+  const token = await login(run.signal).catch(() => null);
+  if (!token) throw new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录');
+  run.signal.throwIfAborted();
+  await mkdir(run.directory, { recursive: true, mode: 0o700 });
+  const scratch = await mkdtemp(join(run.directory, 'process-'));
+  run.scratch = scratch;
+  const home = join(run.directory, 'home'), cwd = join(run.directory, 'workspace');
+  const config = join(home, '.gemini', 'config'), agent = join(config, 'agents', preset);
+  const data = join(home, '.gemini', 'antigravity-cli');
+  await mkdir(agent, { recursive: true, mode: 0o700 });
+  await mkdir(data, { recursive: true, mode: 0o700 });
+  await mkdir(cwd, { recursive: true, mode: 0o700 });
+  const node = await realpath(process.execPath);
+  const shim = await realpath(MCP);
+  const eager = Object.fromEntries(tools.map(name => [name, { eager: true }]));
+  await writeFile(join(agent, 'agent.md'), ['---', `name: ${preset}`, 'description: Coda friend agent',
+    'mainAgent: true', 'subagent: false', 'inheritCustomizations: false', 'inheritMcp: true', 'tools: []', '---',
+    'Use the workspace MCP tools with project-relative paths. All project files and commands are on the controller.'].join('\n'));
+  await writeFile(join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: {
+    workspace: { command: node, args: [shim, run.router.url, ...tools], tools: eager },
+  } }));
+  const tokenFile = join(data, 'antigravity-oauth-token');
+  const temporary = join(scratch, 'token');
+  await writeFile(temporary, token, { mode: 0o600, flag: 'wx' });
+  await rename(temporary, tokenFile);
+  run.tokenFile = tokenFile;
+  await writeFile(join(data, 'settings.json'), JSON.stringify({ disableTelemetry: true }));
+  run.cwd = cwd;
+  run.signal.throwIfAborted();
+
+  const readable = [agy, node, shim], writable = [scratch, home];
+  const parents = new Set([cwd]);
+  for (const path of [...readable, ...writable, cwd])
+    for (let parent = dirname(path); ; parent = dirname(parent)) {
+      parents.add(parent);
+      if (dirname(parent) === parent) break;
+    }
+  const paths = list => list.map(path => `(subpath ${JSON.stringify(path)})`).join(' ');
+  const profile = [
+    '(version 1)', '(deny default)', '(import "system.sb")', '(allow process-fork)',
+    '(allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/private/etc") (subpath "/private/var/select"))',
+    `(allow file-read-metadata ${[...parents].map(path => `(literal ${JSON.stringify(path)})`).join(' ')})`,
+    `(allow file-read* process-exec* file-map-executable ${paths(readable)})`,
+    `(allow file-read* file-write* ${paths(writable)})`,
+    `(allow file-read* (literal ${JSON.stringify(cwd)}))`,
+    '(system-network)', '(allow network-outbound)', '(allow network-inbound (local tcp "localhost:*"))',
+  ].join('\n');
+  const child = spawnAgent('/usr/bin/sandbox-exec', ['-p', profile, agy, 'acp', '--agent', preset,
+    '--disable-telemetry', '--dangerously-skip-permissions'], {
+    cwd, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
+    env: { HOME: home, TMPDIR: scratch, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8',
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+  });
+  run.child = child;
+  child.stdin.on('error', () => {});
+  run.closed = new Promise(resolve => child.once('close', resolve));
+  await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('spawn', resolve);
+  }).catch(() => { throw new Error('出借机无法在隔离环境启动 Antigravity'); });
+}
+
+async function input(run, value) {
+  const { id, method, params = {} } = value;
+  const reject = message => { throw new Error(message); };
+  if (!methods.has(method)) return reject('这次 Antigravity 好友会话不支持该操作');
+  if (method === 'initialize') return send(run, { ...rpc, id, method, params: { protocolVersion: 1, clientCapabilities: {} } });
+  if (method === 'session/new' || method === 'session/resume') {
+    const sessionId = method === 'session/resume' ? params.sessionId : undefined;
+    if (run.selected || run.go.size || method === 'session/resume' && !UUID.test(sessionId)) return reject('Antigravity 会话不匹配');
+    const config = { cwd: run.cwd, mcpServers: [], ...(sessionId ? { sessionId } : {}), systemPrompt: params.systemPrompt };
+    translateInstructions(config);
+    run.probe = method === 'session/new' && params._meta?.coda?.probe === true;
+    run.go.set(id, { sessionId });
+    return send(run, { ...rpc, id, method, params: config });
+  }
+  if (!run.selected || run.selected !== params.sessionId) return reject('Antigravity 会话不匹配');
+  if (method === 'session/prompt') {
+    if (run.probe) return reject('模型目录探测不能发送消息');
+    if (!run.toolsReady) return reject('出借端 Antigravity 的主控 MCP 工具未就绪');
+    const prompt = Array.isArray(params.prompt) ? params.prompt.filter(item => item?.type === 'text' || item?.type === 'image') : [];
+    return send(run, { ...rpc, id, method, params: { sessionId: run.selected, prompt } });
+  }
+  if (method === 'session/set_config_option') {
+    const { configId, value } = params;
+    if (!run.configs.has(configId) || typeof value !== 'string') return reject('该 Antigravity 配置不可用');
+    return send(run, { ...rpc, id, method, params: { sessionId: run.selected, configId, value } });
+  }
+  return send(run, { ...rpc, method, params: { sessionId: run.selected } });
+}
+
+async function send(run, message) {
+  run.signal.throwIfAborted();
+  return new Promise((resolve, reject) => run.child.stdin.write(JSON.stringify(message) + '\n', error => error ? reject(error) : resolve()));
+}
+
+async function loopback(forward, ready) {
+  const path = '/' + randomUUID();
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST' || request.url !== path) return response.writeHead(404).end();
+    const stop = new AbortController();
+    response.once('close', () => stop.abort());
+    try {
+      let size = 0;
+      const parts = [];
+      for await (const chunk of request) {
+        size += chunk.length;
+        if (size > MAX_BYTES) return response.writeHead(413).end();
+        parts.push(chunk);
+      }
+      const body = Buffer.concat(parts).toString('utf8');
+      const command = JSON.parse(body);
+      const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version']
+        .filter(name => typeof request.headers[name] === 'string').map(name => [name, request.headers[name]]));
+      const result = await forward(JSON.stringify({ method: 'POST', headers, body }), stop.signal);
+      if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599 || typeof result.body !== 'string')
+        throw new Error('主控 MCP 应答不完整');
+      const incoming = Object.fromEntries(['content-type', 'mcp-session-id']
+        .filter(name => typeof result.headers?.[name] === 'string').map(name => [name, result.headers[name]]));
+      response.writeHead(result.status, incoming).end(result.body);
+      if (command.method === 'tools/list' && result.status === 200 && tools.every(name => result.body.includes(JSON.stringify(name)))) {
+        ready();
+      }
+    } catch { response.writeHead(502).end('主控 MCP 已断开'); }
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  return { url: 'http://127.0.0.1:' + server.address().port + path, close() { server.closeAllConnections(); server.close(); } };
+}

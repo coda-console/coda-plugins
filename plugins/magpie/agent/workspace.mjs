@@ -27,7 +27,7 @@ async function within(root, path, parent = false) {
   return parent ? resolve(checked, relative(dirname(here), here)) : checked;
 }
 
-export async function workspaceServer(root, approve, signal, signalOf) {
+export async function workspaceServer(root, approve, signal, signalOf, runShell) {
   const path = '/' + randomUUID();
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST' || request.url !== path) return response.writeHead(404).end();
@@ -44,7 +44,7 @@ export async function workspaceServer(root, approve, signal, signalOf) {
       else if (message.method === 'tools/call') {
         active = AbortSignal.any([active, signalOf()]);
         try {
-          const value = await call(root, message.params, approve, active);
+          const value = await call(root, message.params, approve, active, runShell);
           result = { content: [{ type: 'text', text: value }] };
         } catch (e) { result = { isError: true, content: [{ type: 'text', text: e.message }] }; }
       } else error = { code: -32601, message: '工具服务不支持该操作' };
@@ -57,7 +57,7 @@ export async function workspaceServer(root, approve, signal, signalOf) {
     close() { server.closeAllConnections(); server.close(); } };
 }
 
-async function call(root, { name, arguments: input }, approve, signal) {
+async function call(root, { name, arguments: input }, approve, signal, runShell) {
   signal.throwIfAborted();
   if (name === 'read_file') {
     const path = await within(root, input?.path);
@@ -91,11 +91,15 @@ async function call(root, { name, arguments: input }, approve, signal) {
   if (name === 'bash') {
     const command = input?.command, cwd = await within(root, input?.cwd ?? '.');
     if (typeof command !== 'string' || !command.trim() || Buffer.byteLength(command) > 32768) throw new Error('命令为空或过长');
+    const execute = async () => {
+      signal.throwIfAborted();
+      if (await within(root, input?.cwd ?? '.') !== cwd) throw new Error('主控工作目录已变化');
+      signal.throwIfAborted();
+      return shell(command, cwd, signal);
+    };
+    if (runShell) return runShell(command, cwd, signal, execute);
     if (!await approve(command, cwd, signal)) throw new Error('主控拒绝了 Shell 命令');
-    signal.throwIfAborted();
-    if (await within(root, input?.cwd ?? '.') !== cwd) throw new Error('主控工作目录已变化');
-    signal.throwIfAborted();
-    return shell(command, cwd, signal);
+    return execute();
   }
   throw new Error('工具没有授权');
 }

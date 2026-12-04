@@ -12,7 +12,7 @@ const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const MAX_FRAME = 2 * 1024 * 1024;
 export const ADDRESS = 'claude-proxy.sock-path';
 
-export function createClaudeProxy(coda, { targets, bridge, refresh }) {
+export function createAgentProxy(coda, { targets, bridge, refresh }) {
   const connections = new Set(), sessions = new Map();
   let server, directory;
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -36,22 +36,27 @@ export function createClaudeProxy(coda, { targets, bridge, refresh }) {
     });
     const receive = readFrames(Readable.toWeb(socket), { maxBytes: MAX_FRAME });
     const connection = randomUUID(), run = { signal, send, waiting: new Map() };
+    let name = 'Agent';
     try {
       await refresh();
       signal.throwIfAborted();
       const from = targets();
-      await send({ targets: [...from.values()].map(({ id, location }) => ({ id, location })) });
+      await send({ targets: [...from.values()].map(({ id, location, agent }) => ({ id, location, ...(agent ? { agent } : {}) })) });
       const { value, done } = await receive.next();
       if (done) return;
       const route = targets().get(value.target), callback = bridge();
-      if (!route || !callback || !UUID.test(value.participant)) throw new Error('好友 Claude 不可用或授权已撤销');
+      if (!route || !callback || !UUID.test(value.participant)) throw new Error('好友 Agent 不可用或授权已撤销');
       run.route = route;
+      name = route.agent === 'antigravity' ? 'Antigravity' : 'Claude';
       sessions.set(connection, run);
       const upstream = await open(route, 'acp-out', { participant: value.participant, connection, callback }, signal);
-      if (!upstream.ok || !upstream.body) throw new Error('出借端无法启动 Claude，请检查好友授权与插件状态');
+      if (!upstream.ok || !upstream.body) {
+        const problem = await upstream.json().catch(() => null);
+        throw new Error(problem?.message ?? problem?.error?.message ?? `出借端无法启动 ${name}，请检查好友授权与插件状态`);
+      }
       const output = readFrames(upstream.body, { maxBytes: MAX_FRAME });
       const { value: hello } = await output.next();
-      if (hello?.ready !== true) throw new Error('出借端 Claude 未就绪');
+      if (hello?.ready !== true) throw new Error(hello?.error ?? `出借端 ${name} 未就绪`);
       run.opened = true;
       await send({ ready: true });
       const down = (async () => {
@@ -67,16 +72,16 @@ export function createClaudeProxy(coda, { targets, bridge, refresh }) {
           if (frame.acp?.jsonrpc !== '2.0') throw new Error('无效的 ACP 消息');
           const written = await open(route, 'acp-in', { connection }, signal, JSON.stringify(frame.acp) + '\n');
           await written.body?.cancel();
-          if (written.status !== 204) throw new Error('出借端 Claude 拒绝接收消息');
+          if (written.status !== 204) throw new Error(`出借端 ${name} 拒绝接收消息`);
         }
       })();
       await Promise.race([up, down]);
     } catch (error) {
-      const reason = run.opened ? `出借端 Claude 已断开或授权已撤销（${error.message}）` : error.message;
+      const reason = run.opened ? `出借端 ${name} 已断开或授权已撤销（${error.message}）` : error.message;
       if (!signal.aborted) await send({ error: reason }).catch(() => {});
     } finally {
       sessions.delete(connection);
-      stop.abort(new Error('好友 Claude 会话已结束'));
+      stop.abort(new Error('好友 Agent 会话已结束'));
       await receive.return();
       socket.end();
     }

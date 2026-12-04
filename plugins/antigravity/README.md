@@ -83,14 +83,14 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ## 借给好友
 
-Antigravity 可以借给已互认的好友，与 Claude 走同一套出借（好友插件的[把本机的 Agent 借给好友](../friends/README.md#把本机的-agent-借给好友)）。要点：
+在 Coda 好友详情的「借给 TA 的 Agent」中，把本机 Antigravity 授给好友的一台机器。授权后，好友可以反复新建会话，续话沿用原授权。
 
-- **出借端须是 macOS**：Antigravity 在 macOS 沙箱里运行；Linux 等出借端不列出、不授出它。
-- **宿主版本**：借出 Antigravity 由好友插件 0.16.2 提供，它要求 Coda API Level 49（清单 `engines.coda`）。已经安装 friends 0.16.1 的旧宿主可继续借出 Claude；尚未安装 friends 的旧宿主在商店默认只会看到 latest 0.16.2，须升级 Coda，或显式选择兼容的 0.16.1（只能借出 Claude）。本插件自己的 `engines` 不变，普通使用不受这个门槛影响。API Level 49 的宿主包含 coda 主仓提交 `5fe146875374e827c40bb38e1082669b15438cba` 的出借支持。
-- **用机主当前账号与额度**：借出的会话用的是出借这台机器上机主当前登录的 Antigravity 账号，消耗的也是它的额度，不是借方的。
-- **登录态对好友驱动的 Agent 可见**：好友驱动的 Agent 能读取它自己的出借登录态（机主当前账号的授权，存在私有文件里），所以只借给信任的好友。
-- **借方不需要安装**：借用端不用装 Antigravity，也不用它的登录；借来的 Agent 出现在借用端 Coda 的 Agent 选择器里。
-- 授出、撤销在好友详情「借给 TA 的 Agent」里操作，或用 `coda self agents.grant` / `agents.revoke`；撤销后出借端会清掉这份授权的借出状态。
+- **出借端**为 macOS，安装 Antigravity 和 Friends 插件，用出借机当前的 Antigravity 登录与额度。受限的 `agy` 在那台运行，登录凭据留在出借机。
+- **借用端**安装 Friends 和 Magpie，Coda 须支持 API Level 52。新会话按好友昵称选择 Antigravity，发送前可读出借方的模型和思考强度。
+- **工具执行**在借用方项目里。文件读写限项目内，命令默认人工审批，也可在会话中明确选择「跳过所有审批」。命令卡显示工作目录和执行结果。好友离线、MCP 未就绪或撤权时，会话说明原因；撤权中止连接和在途工具。
+- 已有 Antigravity 授权沿用原授权号。双方更新插件后走 Magpie 代理。新代理提供同步命令结果，权限菜单提供人工审批和全放行。
+
+更多见[好友插件](../friends/README.md#把本机的-agent-借给好友)。
 
 ## 已知限制
 
