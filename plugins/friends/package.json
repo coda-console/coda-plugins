@@ -75,8 +75,8 @@
         "spec": { "type": "object", "additionalProperties": false },
         "status": { "type": "object", "additionalProperties": false },
         "streams": {
-          "read": { "shape": "http", "input": { "type": "object", "additionalProperties": true } },
-          "share": { "shape": "http", "input": { "type": "object", "additionalProperties": true } }
+          "read": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } },
+          "share": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } }
         }
       },
       {
