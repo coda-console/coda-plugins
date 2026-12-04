@@ -45,6 +45,7 @@ for (const joiner of ticked) for (const { id, label } of joiner.inputs ?? []) {
   else (missing.get(id) ?? missing.set(id, { label, for: [] }).get(id)).for.push(joiner);
 }
 output('at', Date.now());
+output('base', process.env.BASE);
 output('deleteBranch', chosen('deleteBranch'));
 output('notify', chosen('notify'));
 output('only', JSON.stringify(ticked.map(joiner => joiner.id)));

@@ -127,12 +127,12 @@ test('the approval names the ticked workflows of the hook merged, what the card 
   const run = approvalRunner(t);
   const approve = (options, inputs = {}) => { const { at, ...rest } = run([], { APPROVED: JSON.stringify({ choice: 'merge', options, inputs }), JOINERS }).outputs; assert.match(at, /^\d+$/); return rest; };
   assert.deepEqual(approve({ deleteBranch: false, deploy: false, 'publish-preview': false, 'publish-release': false, notify: false }),
-    { deleteBranch: 'false', notify: 'false', only: '[]', inputs: '{}', missing: '', asks: '', needs: '{}', what: '合并' });
+    { base: '', deleteBranch: 'false', notify: 'false', only: '[]', inputs: '{}', missing: '', asks: '', needs: '{}', what: '合并' });
   assert.deepEqual(approve({ deleteBranch: true, deploy: true, 'publish-preview': true, 'publish-release': true, notify: true }, { notes: '' }),
-    { deleteBranch: 'true', notify: 'true', only: '["deploy","publish-preview","publish-release"]', inputs: '{}', missing: 'notes',
+    { base: '', deleteBranch: 'true', notify: 'true', only: '["deploy","publish-preview","publish-release"]', inputs: '{}', missing: 'notes',
       asks: '「发布说明」：发布预览版、发布正式版要', needs: '{"notes":["publish-preview","publish-release"]}', what: '合并 · 合并后删除远程分支 · 部署 · 发布预览版 · 发布正式版 · 全部完成后通知 Agent' });
   assert.deepEqual(approve({ 'publish-release': true }, { notes: ' 新版说明 ' }),
-    { deleteBranch: 'false', notify: 'false', only: '["publish-release"]', inputs: '{"notes":"新版说明"}', missing: '', asks: '', needs: '{}', what: '合并 · 发布正式版' });
+    { base: '', deleteBranch: 'false', notify: 'false', only: '["publish-release"]', inputs: '{"notes":"新版说明"}', missing: '', asks: '', needs: '{}', what: '合并 · 发布正式版' });
 
   assert.deepEqual(run(['inputs'], { INPUTS: '{"notes":"卡上的"}', MISSING: '', ASKS: '', FILLS: 'null', ONLY: '["deploy"]' }).outputs, { inputs: '{"notes":"卡上的"}', only: '["deploy"]' });
   assert.deepEqual(run(['inputs'], { INPUTS: '{}', MISSING: 'notes', ASKS: '「发布说明」：发布正式版要', FILLS: JSON.stringify([{ result: 'completed', choice: 'done', note: '会话写的' }]),
@@ -168,7 +168,7 @@ test('the merge card offers the workflows joining the hook merged, and after the
   const [merge] = values('approve');
   assert.deepEqual(merge.options.map(o => o.id ?? o.value), ['deleteBranch', '=joiners.list', 'notify']);
   assert.doesNotMatch(nodes.approve.documentation[0].text, /「合并」以|部署|发布|作废|点「/);
-  assert.deepEqual(envs('approval'), { APPROVED: '=approve', JOINERS: '=joiners.list' });
+  assert.deepEqual(envs('approval'), { APPROVED: '=approve', BASE: '=based.base', JOINERS: '=joiners.list' });
   assert.equal(route('delivering-or-not', { approval: { only: '[]' } }), 'merged-here');
   assert.equal(route('delivering-or-not', { approval: { only: '["deploy"]' } }), 'delivering');
   assert.equal(nodes.delivering.optional, true);

@@ -4,7 +4,7 @@
   "displayName": "PR 生命流程",
   "description": "PR 从检查、评审到批准合并；简易开发与反思开发",
   "icon": { "symbol": "checkmark.bubble.fill", "color": "purple" },
-  "version": "4.4.4",
+  "version": "4.5.0",
   "categories": [
     "工作流程"
   ],
@@ -110,10 +110,17 @@
           "default": 3,
           "description": "一条运行里最多自动评审几次。到了上限，新版本交给你决定：放行，或再评审一次。手动发起不计次数。"
         },
+        "review.targetBranch": {
+          "title": "合并目标分支",
+          "type": "string",
+          "order": 5,
+          "default": "",
+          "description": "只允许合并到这个分支，留空使用仓库默认分支。目录里的设置优先于本机插件设置，适用于该目录所有会话的 PR；不自动修改已有 PR 的 base。运行开始时读取，修改后对新运行生效，重跑或原地恢复时重新读取。"
+        },
         "review.mergeMethod": {
           "title": "合并方式",
           "type": "string",
-          "order": 5,
+          "order": 6,
           "enum": [
             "squash",
             "merge",
@@ -125,7 +132,7 @@
         "review.mergeOptions": {
           "title": "合并时默认勾选",
           "type": "array",
-          "order": 6,
+          "order": 7,
           "uniqueItems": true,
           "items": {
             "anyOf": [
@@ -146,7 +153,13 @@
         }
       }
     },
-    "instructions": "反思开发可由用户开启或 Agent 提开工卡；未与用户对接时不建议主动发起。同一 Agent 自审，结构性改动须先经用户确认；本次运行负责 PR、检查和合并，勿另启评审。沿用已有 PR 时先说明限制，由用户决定。待依赖或发布的 PR 先开草稿，满足后 gh pr ready。只合并进默认分支，合并前验证用流程或 GitHub 必需检查。手动启动 PR 生命流程时传完整 PR 地址，复用未结束运行。"
+    "instructions": "反思开发由用户或 Agent 提议开启；同一 Agent 自审，结构改动先经用户确认；本运行管 PR、检查与合并，勿另启评审。沿用已有 PR 说明限制，由用户决定。开 PR 用 review-target-branch 查目标、--base 指定。待依赖或发布的 PR 先开草稿，满足后 gh pr ready。只合并进目标分支（空为默认），验证用流程或必需检查。手动启动传完整地址，复用未结束运行。",
+    "commands": [
+      {
+        "name": "review-target-branch",
+        "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/target-branch.mjs\""
+      }
+    ]
   },
   "license": "MIT",
   "repository": {
