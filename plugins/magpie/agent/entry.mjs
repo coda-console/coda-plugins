@@ -11,6 +11,7 @@ const antigravity = process.argv.includes('--antigravity');
 const agent = antigravity ? 'Antigravity' : 'Claude';
 const rpc = { jsonrpc: '2.0' };
 const modeOptions = [{ value: 'manual', name: '人工审批' }, { value: 'full', name: '跳过所有审批' }];
+const claudeWorkspace = { type: 'text', text: '本会话的项目工作目录以主控端的 MCP 工作区为准。请用该工作区的工具读取、写入项目文件和执行命令；需要确认路径时，以这些工具的返回为准。Claude 进程在出借端的目录仅用于启动，目录为空不能说明主控项目为空。' };
 // Older unbound sessions can still choose a lender on their first turn.
 const pendingModel = {
   id: 'model', category: 'model', name: '模型', type: 'select', currentValue: 'borrower-default',
@@ -264,7 +265,14 @@ async function run() {
       root = await realpath(params.cwd);
       probe = antigravity && params._meta?.coda?.probe === true;
       // Background catalog probes have no Coda thread and must not send project instructions.
-      systemPrompt = process.env.CODA_THREAD_ID ? params.systemPrompt : undefined;
+      if (process.env.CODA_THREAD_ID) {
+        systemPrompt = params.systemPrompt;
+        if (!antigravity) {
+          systemPrompt ??= { mode: 'append', content: [] };
+          if (systemPrompt.mode === 'append' && Array.isArray(systemPrompt.content))
+            systemPrompt = { ...systemPrompt, content: [...systemPrompt.content, claudeWorkspace] };
+        }
+      }
       if (message.method === 'session/load') {
         const saved = record && JSON.parse(await readFile(record, 'utf8'));
         if (!saved || saved.session !== params.sessionId || saved.root !== root)
