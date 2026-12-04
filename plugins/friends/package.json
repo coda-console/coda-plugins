@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.18.1",
+  "version": "0.19.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -40,17 +40,6 @@
     ]
   },
   "contributes": {
-    "agentWorkspaceDriver": { "entry": "agent-workspace/entry.mjs", "agents": ["claude-sdk"] },
-    "configuration": {
-      "title": "好友目录中转",
-      "properties": {
-        "friends.workspaceRelayDownloadOrigins": {
-          "type": "string",
-          "default": "https://release-assets.githubusercontent.com",
-          "description": "出借端允许下载加密镜像包的 HTTPS 站点。多个站点用逗号分隔，只填 origin，不带路径；留空关闭中转。"
-        }
-      }
-    },
     "views": [
       {
         "id": "friends",
@@ -64,19 +53,6 @@
       }
     ],
     "protocols": [
-      {
-        "name": "friends/workspace-relay@1",
-        "title": "好友目录密文中转",
-        "description": "由可选的本机适配器实现。put 收密文字节，回 id 与短时 HTTPS 下载地址；drop 收 {id}，删除本机这次上传的对象。",
-        "spec": { "type": "object", "additionalProperties": false },
-        "status": { "type": "object", "properties": { "available": { "type": "boolean" } }, "required": ["available"], "additionalProperties": false },
-        "operations": {},
-        "streams": {
-          "put": { "description": "上传一份密文，回 JSON {id,url}。本机调用可在 x-coda-workspace-repository 头提供候选仓库。返回 422 表示没有上传，可继续好友直传。", "shape": "write", "input": { "type": "object", "additionalProperties": false } },
-          "drop": { "description": "删除中转到的临时对象。", "shape": "write", "input": { "type": "object", "additionalProperties": false } }
-        },
-        "permissions": { "use": { "title": "中转好友目录的加密数据", "read": true, "streams": ["put", "drop"] } }
-      },
       {
         "name": "friends/social@1",
         "title": "好友社交网关",
@@ -291,16 +267,6 @@
         "status": { "type": "object", "properties": {}, "additionalProperties": false },
         "operations": {},
         "streams": {
-          "workspace-relay": {
-            "description": "Claude 首轮镜像中转。只对开着的已授权好友连接开放。依次协商基线、下载密文、交付密钥和同步；旧端继续走 acp-in。",
-            "shape": "write",
-            "input": {
-              "type": "object",
-              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }, "connection": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } },
-              "required": ["grant", "connection"],
-              "additionalProperties": false
-            }
-          },
           "acp-out": {
             "description": "同 coda/agent@1 的 acp-out，grant 是本机授给来访机器的 Agent 授权号。",
             "shape": "read",
@@ -381,7 +347,7 @@
       "remote-exec/machine@1"
     ],
     "friendStreams": [
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "workspace-relay"] }
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",
@@ -401,7 +367,6 @@
   },
   "files": [
     "main.mjs",
-    "agent-workspace",
     "lib",
     "view",
     "THIRD-PARTY.md"

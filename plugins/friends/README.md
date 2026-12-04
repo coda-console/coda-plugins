@@ -25,15 +25,11 @@
 - **要共享别的电脑**：不必在那台上再加一次好友。加了好友的这台作网关，能把同一空间里别的电脑的远程执行逐台授给好友（见下一节「经网关授出别的机器」）。
 - **几台电脑绑定同一个身份、又在同一个空间里时**，其他电脑发布的记录由 Coda 在这几台之间同步，好友从加了他的那台读取（见 Coda 仓库 `docs/peers.md`）。这是 Coda 基座的行为，本插件不另外保证，也不检查同步是否已经完成。
 
-## Claude 好友出借的目录中转
+## 向好友借用 Claude 模型
 
-两端更新「好友」插件后，可以在借用端额外安装「好友目录 · GitHub 中转」。借用端启用 GitHub 插件并登录有写权限的账号。同步包达到 4 MiB 时自动尝试项目 `origin` 指向的 GitHub 私有仓库。维护者可在中转插件设置里指定 `owner/repo` 覆盖自动选择。出借端只需「好友」插件和到下载站点的 HTTPS。仓库候选、GitHub 账号和仓库权限留在借用端。
+Claude 会话在借用端运行，项目、文件工具和 Shell 审批都在借用端。本机 Claude SDK 从「Magpie · Claude 借用（本机）」选择好友提供的模型。出借端使用独立 Magpie 和已有登录的 Claude Code。连接、授权和撤权见 [Magpie 的 Claude 借用说明](../magpie/README.md#向好友借用-claude-模型)。
 
-首轮大镜像先压缩、加密，再上传为临时草稿的附件。出借端下载和校验密文后，好友连接复核授权，再交付本次密钥。附件用完即发起清理，清理失败的草稿会定期回收。GitHub 签发的链接可能在删除附件后仍短时有效，因此它能取到的是密文。后续 Shell 产物与小增量走好友连接。
-
-出借端只缓存最近验证过的基线，按好友授权和目录隔开，保留六小时，所有缓存合计最多 256 MiB。重新打开同一目录时，从缓存恢复再同步变化。撤销出借会清理这份授权的缓存。没有可写的私有仓库、缺少适配器或出借端版本较旧时，数据仍走原来的好友连接。
-
-中转适配器实现 `friends/workspace-relay@1`。本机记录里的 `available` 表示已有显式配置，可以直接接收上传。没有显式配置时，`put` 可以从本机请求头读取仓库候选。`put` 接收密文并返回对象 ID 和短时 HTTPS 地址，返回 `422` 时表示没有上传数据，可以继续好友直传。`drop` 清理已上传的对象。使用其他适配器时，出借端在「好友」设置的允许下载站点中配置对应的 HTTPS origin。镜像验证、授撤权和命令审批仍由好友出借处理。
+旧的 Claude Agent 授权升级后撤销，正在用的会话需要新开一个本机 Claude 会话。原先的目录镜像和 GitHub 中转已移除，[旧方案留档](https://github.com/coda-console/coda-plugins/issues/541)。
 
 ## 把远程执行授给好友
 
@@ -199,15 +195,13 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把本机的 Agent 借给好友
 
-coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。要 Coda API Level 49（0.16.2 起，见下面「版本门槛」；`coda/agent@1` 的 `lend` 权限组与核心协议 `coda/agent-gateway@1`，含 6.42.0 起的 `attachment-in`、`file-out`）。
-**版本门槛：friends 0.16.2 起需要 Coda API Level 49**（清单 `engines.coda`，Coda 据此安装）。Antigravity 出借的宿主支持（macOS 沙箱、机主当前账号的授权登录态、模型目录、new/load/resume、项目同步与 forget）来自 coda 主仓提交 `5fe146875374e827c40bb38e1082669b15438cba`，API Level 49 的宿主包含它。已经安装 0.16.1 的旧宿主可继续借出 Claude，与原来一样；尚未安装 friends 的旧宿主在商店默认只会看到 latest 0.16.2，须升级 Coda，或显式选择兼容的 0.16.1（只能借出 Claude）。不会出现新版授出却无法运行 Antigravity 的情况。
-
-- **可借的 Agent 与要求**：现在可借 Coda 自己提供的 Claude 与 Antigravity（[Antigravity 插件](../antigravity/README.md#借给好友)）。出借端须是 macOS（Antigravity 的沙箱只在 macOS 上运行）：在 Linux 等出借端，Antigravity 不列出、不能授出、不进定向目录，已有的授权也不开桥（Claude 不受影响）。借出的 Antigravity 用机主当前账号与额度，好友驱动的 Agent 能读取它自己的出借登录态（机主当前账号的授权，私有文件），所以只借给信任的好友。借用端不需要安装该 Agent，也不需要它的登录。
-- **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（现在只列 Claude 与 Antigravity，`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。
+coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。当前版本要求 Coda API Level 50。好友 Agent 网关仍使用 `coda/agent@1` 的 `lend` 权限组和 `coda/agent-gateway@1` 的六条流。
+- **可借的 Agent 与要求**：这里借出 Coda 自己提供的 [Antigravity](../antigravity/README.md#借给好友)。出借端须是 macOS。Linux 等出借端不会列出 Antigravity，也会拒绝旧授权打开连接。借出的 Agent 使用机主当前账号与额度，能读取自己的出借登录态，所以只借给信任的好友。借用端无需安装 Antigravity。
+- **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（现在只列 Antigravity，`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。
   每行的状态都取自 `agents.list`，不另存：「使用中」（这份授权在好友桥上此刻有开着的 `acp-out`，行下写「使用中 · Agent · 好友机器」）、「目录待同步」（`catalog_pending`，写原因）、「清理没完成」（撤了而 `forget` 没做成，写原因；重放做成了就不再列）、「可用」。详情开着时每 5 秒重读一次。
 
 - **授权**：`coda self agents.grant '{"machine":"ed25519:…","agent":"<本机 coda/agent@1 记录 ID>"}'` 把本机一条 Agent 记录借给一台已互认的好友机器（受授的是好友那台的机器钥匙，好友表每项的 `machine`；不是好友的作者）。
-  只借 Coda 自己提供的 Claude 与 Antigravity（条目的 `plugin` 是 `coda`，记录 `spec` 里的 `plugin` 与 `agent` 成对是 `claude`/`claude-sdk` 或 `antigravity`/`antigravity`；别的插件也能实现 `coda/agent@1`，`spec` 是它自报的，不算），别的 Agent、别台的记录、没互认的机器都拒绝；列出、目录、好友桥按同一条判断。同一台机器、同一条记录已有没撤的授权就原样给回那一份。
+  只借 Coda 自己提供的 Antigravity（条目的 `plugin` 是 `coda`，记录 `spec` 里的 `plugin` 与 `agent` 是 `antigravity`/`antigravity`；别的插件也能实现 `coda/agent@1`，`spec` 是它自报的，不算），别的 Agent、别台的记录、没互认的机器都拒绝；列出、目录、好友桥按同一条判断。同一台机器、同一条记录已有没撤的授权就原样给回那一份。
   好友桥没就绪（桥记录没建好或六条流没登记全）时一律 `service_unavailable`，原因里写启动失败的错误，不落盘、不发目录；`agents.list`、`agents.revoke` 照常可用。
   返回的 `status` 是 `available`；受授机器的定向目录还没跟上时是 `catalog_pending`，`catalogError` 写明原因（正文超过网关或 Accord 上限、重试也发不出去的会写明），授权照样已落盘，目录照常补发。
   授权存在 `rpc/grants.json` 里，是 Agent 类的一行（`type: "agent"`）：除了授权号、授予时本机的机器钥匙、授予与撤销时刻，只有受授机器钥匙（`grantee`）与 Agent 记录 ID（`agent`）。`coda self agents.list` 列出全部（撤了的也在），每行的 `status`、`catalogError`、`inUse`、`cleanup`、`cleanupError` 同上面界面的几种状态。
@@ -227,11 +221,6 @@ coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友�
   - 六条流 `acp-out`、`acp-in`、`project-in`、`project-out`、`attachment-in`、`file-out`：参数同协议（`target` 加 `coda/agent@1` 同名流的参数，不收 `grant`）。按 `target` 在当前目录里找到持有机、授权号、桥记录与通道，找不到是 `not_found`、什么也不开；找到就经 `coda/accord@1` 的 `friend` 流开持有机那条桥记录的同名流，查询串照转、另填这份授权的 `grant`，请求体（流式）、响应体与状态原样双向转，头同好友桥（`file-out` 的 `Range` 与分段应答的头），取消与断开两头互传；出借端的拒绝（如被别的好友占着的 `conflict`）原样抛回。
   - 只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`、开流时恰为 `{ machine: 本机 ID }`（本机 ID 取自网关记录的 `owner`）；带 `plugin`、`local`、`device`、`friend`、别的 `parent` 或别台 `machine` 的一律 `forbidden`。
 - **新旧版本**：表里有 Agent 类的行时 `grants.json` 的 `v` 是 3，旧版把它当损坏、停止准入（同 v1→v2）；已有的 v1、v2 表照读。远程执行一侧的授权列表、准入与撤销都看不见 Agent 类的行。
-
-### 工作目录驱动
-
-`agentWorkspaceDriver` 声明本插件支持目录镜像的 Agent 和驱动入口。采用目录镜像的连接两端各起一个驱动，使用宿主为当次会话选定的工作目录。
-驱动计算增量、应用回传，并在冲突时保留候选文件。出借端工作区重建时，驱动从私有状态目录恢复需要保留的文件。Shell 的审批与进程生命周期仍由该会话所在的 Coda 后端负责。
 
 ## 社交网关
 
@@ -257,7 +246,7 @@ coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友�
 ## 权限与数据边界
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
-- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（读本机 Agent 记录的 spec 写进定向目录、核对是不是 Claude）与 `lend`（好友桥开六条流、撤权时 `forget`）。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
+- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（读本机 Agent 记录的 spec 写进定向目录、核对是不是 Antigravity）与 `lend`（好友桥开六条流、撤权时 `forget`）。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
 - 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。

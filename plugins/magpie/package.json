@@ -4,7 +4,7 @@
   "displayName": "Magpie",
   "description": "把本机 Magpie 网关提供为模型服务",
   "icon": { "symbol": "bird.fill", "color": "indigo" },
-  "version": "1.8.0",
+  "version": "1.8.1",
   "engines": {
     "coda": 42
   },
@@ -27,6 +27,13 @@
           "default": {},
           "additionalProperties": { "type": "string" },
           "description": "每行写明一个请求型号（如 group/ds-flash）就是哪个底层型号（如 deepseek-v4.1-flash），Token 榜等按它把走本机 Magpie 的请求归并成一行；写明的优先于插件自己的推导，值与行名相同表示不归并，不影响 Magpie 自己的配置与路由。"
+        },
+        "magpie.borrowedClaudeGateway": {
+          "title": "Claude 借用网关",
+          "type": "string",
+          "order": 3,
+          "default": "",
+          "description": "填写专用于借用的本机 Magpie 网关，如 http://127.0.0.1:3426。此模型服务只交给本机 Agent 使用。留空时不提供。"
         }
       }
     },
@@ -48,6 +55,13 @@
         "title": "Magpie · Anthropic",
         "api": "anthropic-messages",
         "url": "http://127.0.0.1:3425"
+      },
+      {
+        "id": "borrowed-claude",
+        "title": "Magpie · Claude 借用（本机）",
+        "api": "anthropic-messages",
+        "scope": "local",
+        "url": "${config:magpie.borrowedClaudeGateway}"
       }
     ],
     "protocols": [

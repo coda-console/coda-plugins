@@ -737,7 +737,7 @@ function drawShare(m, row) {
 }
 // ---- 借给 TA 的 Agent：本机（详情所在那台）的 Agent 授给 TA 的某台机器 ----
 // 行的状态都取自模块的 agents.list：使用中（桥上此刻有这份授权的连接）、目录待同步（带原因）、清理没完成（撤了而清理没做成，带原因）、可用；
-// 授出、撤销在途时这一行显示授出中、撤销中，被拒的原因写在那一行。现在只借 Claude 与 Antigravity，能选的 Agent 由模块列出。
+// 授出、撤销在途时这一行显示授出中、撤销中，被拒的原因写在那一行。这里借出 Antigravity，能选的 Agent 由模块列出。
 const LEND_STATUS = { available: ['可用', 'bound'], inUse: ['使用中', 'bound'], catalog_pending: ['目录待同步', 'pending'], cleanup: ['清理没完成', 'conflict'],
   granting: ['授出中', 'busy'], revoking: ['撤销中', 'busy'] };
 async function readAgents(m) {
@@ -808,7 +808,7 @@ function drawLendPicker() {
     return h('li', {}, h('button', { class: 'pick', type: 'button', disabled: Boolean(why), onclick: () => { if (!why) lendTo(m, one.agent, one.machine); } },
       h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, one.name), h('span', { class: 'g-sub truncate' }, `借给 TA 的 ${one.where}`)),
       why ? h('span', { class: 'why' }, why) : null));
-  }) : emptyRow('本机没有能借出的 Agent（现在只能借 Claude 和 Antigravity；出借端须是 macOS）'));
+  }) : emptyRow('本机没有能借出的 Antigravity。Claude 通过 Magpie 分享模型。'));
 }
 
 // 操作记录的摘要：时间、操作、命令摘要、结局、耗时。

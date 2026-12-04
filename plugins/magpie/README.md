@@ -18,6 +18,25 @@ Pi 等选用模型服务的插件直接选它，不用填地址和 Key。Magpie 
 
 在 Pi 里用：「设置 › 插件 › Pi › Provider」添加一行（行名如 `magpie`），「来源」选「Magpie · OpenAI Chat」，地址和 Key 都不用填。
 
+## 向好友借用 Claude 模型
+
+1. **出借端**：运行独立 Magpie 和已经登录的 Claude Code。按 [Remote Magpie 指南](https://usemagpie.ai/docs/remote) 在双方能访问的私有网络上共享网关。在 Magpie 的「Gateway keys」为这位好友单独创建 Key，只允许明确选中的 Claude 模型，并关闭这把 Key 的 MCP 权限。通过双方的安全渠道交付私有网关地址和 Key。Claude Code 的登录留在出借端。
+2. **借用端**：在专用的本机 Magpie 配置里添加「Remote Magpie」，使用上一步的地址与 Key。借用配置单独监听回环地址，避免普通 Magpie 服务把借来的模型提供给同一 Coda 空间的其他机器。
+3. **Coda 选模**：在「设置 › 插件 › Magpie › Claude 借用网关」填本机专用网关的地址。在「设置 › 插件 › Claude › 模型服务」选择「Magpie · Claude 借用（本机）」。在本机项目打开 Claude 会话，从该服务的模型组选择 `<Remote Magpie 名称>/claude/<模型>`。
+4. **撤权**：在出借端 Magpie 删除这位好友的 Key。Key 失效或私有网络断开时，该模型的请求会失败。网络断开时 Claude SDK 可能先重试，导致会话暂时仍显示运行中。需要另外授权的模型时，由出借方更新相应 Key 的模型范围。
+
+在主控终端可用以下方式打开专用 Magpie。之后使用同一组环境变量启动 `magpie tui` 或 `magpie serve`。
+
+```sh
+export XDG_CONFIG_HOME="$HOME/.config/claude-borrow"
+export XDG_CACHE_HOME="$HOME/.cache/claude-borrow"
+export MAGPIE_ADDR=127.0.0.1:3426
+export MAGPIE_NO_ACCOUNTS=1
+magpie tui
+```
+
+会话、项目文件、Shell 及其审批由借用端的 Coda Claude SDK 管理。出借端 Magpie 将 Claude 的工具请求交给调用方，调用方执行后把结果发回模型，因此不用复制整个项目。
+
 ## 额度
 
 资源页的「Magpie」列出 Magpie 手里的每个订阅、套餐和余额，一个一行，名字是服务加上它是谁的（别名，没有就是用户；Coda 别的插件也有的 Codex、Grok 等也列）：
@@ -108,6 +127,7 @@ provider 和账号在 Magpie 里加：Mac 打开 magpie.app，或在终端里 `m
 | 设置 | 默认 | 内容 |
 | --- | --- | --- |
 | `magpie.accountDiscovery`（读取 Agent 自己的登录） | 开 | 开着时 Magpie 读这台机器上 Codex（`~/.codex/auth.json` 与钥匙串）、Claude Code、Gemini、Copilot、Cursor 等自己的登录，把它们的订阅作为模型提供。关掉后一个都不读，只用在 Magpie 里以 API Key 添加的服务；它存下的登录副本留着，再打开就回来。Magpie 只有这一个总开关，不能只关某一家 |
+| `magpie.borrowedClaudeGateway`（Claude 借用网关） | 空 | 专用于借用的本机 Magpie 入口。留空就不提供「Magpie · Claude 借用（本机）」 |
 | `magpie.modelNames`（指定请求型号的底层型号） | 空表 | 一行一个：行名是请求的模型 ID（如 `group/ds-flash`），值是底层型号名（如 `deepseek-v4.1-flash`）；写明的优先于自动推导，值与行名相同表示不归并，见[同型号映射](#同型号映射) |
 
 `magpie.accountDiscovery` 就是 Magpie 的「Settings › Privacy › Subscription accounts」（`magpie accounts discovery on|off`）。设置动作每次运行都按这里写进 Magpie，

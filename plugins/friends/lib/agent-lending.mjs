@@ -1,7 +1,7 @@
 // 把本机的 Agent 借给好友（coda#3130）的出借端：授权、定向目录、好友桥、撤权。借用端网关（coda/agent-gateway@1）与界面不在这里。
 //
 // - 授权：授权表（rpc-store 的 grants.json）里的 Agent 类行，把本机一条 coda/agent@1 记录借给一台好友机器（受授的是那台的机器钥匙，不是好友的作者）。
-//   只借 Coda 自己提供的 Claude 与 Antigravity（条目的 plugin 是 coda，spec 的 plugin、agent 成对是 claude/claude-sdk 或 antigravity/antigravity），别的拒绝；好友桥没就绪（启动失败）时不授出。用 `coda self agents.list|agents.grant|agents.revoke` 读写。
+//   只借 Coda 自己提供的 Antigravity，别的拒绝；好友桥没就绪（启动失败）时不授出。用 `coda self agents.list|agents.grant|agents.revoke` 读写。
 // - 定向目录：每台受授机器一条 friends/rpc-agents，本机机器钥匙签，受众恰是那台的机器钥匙；列出授给它的 Agent（授权号与那条 Agent 记录的 spec），
 //   并写明本机好友桥记录的 ID。授出、撤销与 Agent 记录变化时重发或撤回；发不出去的记下来，Accord 变化与定时兜底时再补。
 //   Agent 记录没订阅上的，定时重试，订阅上后把有效授权的目录全核对一遍。
@@ -19,19 +19,14 @@ import { statusOf } from './friends.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
 import { KIND_AGENTS, agentsId, agentsRecord, isAuthor, machineOf } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
-import { TRANSFER } from './workspace-transfer.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_KEY = 'local';
-// 能借出的 Agent（coda/agent@1 的 spec 里 plugin 与 agent 精确成对）：Claude 是 claude 插件的 claude-sdk，Antigravity 是 antigravity 插件的 antigravity。
-// `platform` 限定只在那个系统的出借端借出（Antigravity 的沙箱只在 macOS 上）；不写的任何系统都可以。
-export const LENDABLE = Object.freeze([Object.freeze({ plugin: 'claude', agent: 'claude-sdk' }), Object.freeze({ plugin: 'antigravity', agent: 'antigravity', platform: 'darwin' })]);
-const LENDABLE_TEXT = 'Coda 提供的 Claude（claude-sdk）与 Antigravity（antigravity）';
-const pairOf = entry => LENDABLE.find(one => one.plugin === entry?.spec?.plugin && one.agent === entry?.spec?.agent);
-// 能借出的 Agent 记录：本机持有、Coda 自己写的（条目的 plugin 是持有它的插件，Coda 自己的为 coda；别的插件也能实现 coda/agent@1，spec 是它自报的）、spec 的 plugin 与 agent 成对在 LENDABLE 里、系统对得上。
-// 同一个判断（`createLending` 闭包里的 lendable）覆盖列出、授出、目录与好友桥。
-const lendableOn = (entry, platform) => entry?.local === true && entry.plugin === 'coda' && Boolean(pairOf(entry))
-  && (pairOf(entry).platform === undefined || pairOf(entry).platform === platform);
+export function isClaudeAgent(spec) {
+  return spec?.plugin === 'claude' && spec.agent === 'claude-sdk';
+}
+const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'coda'
+  && entry.spec?.plugin === 'antigravity' && entry.spec.agent === 'antigravity';
 // 桥的六条流；请求方带请求体的三条（write 形状）。
 export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out']);
 export const WRITES = new Set(['acp-in', 'project-in', 'attachment-in']);
@@ -49,8 +44,8 @@ const message = e => String(e?.message ?? e);
  * `store`：rpc-store；`signRpc`、`retractRpc`、`onAccord`：网关的内部签名、撤回入口与 Accord 变化通知。
  * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
  */
-export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, workspace = null } = {}) {
-  const lendable = entry => lendableOn(entry, platform);
+export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform } = {}) {
+  const lendable = entry => platform === 'darwin' && isLocalAntigravity(entry);
   // `ready`：桥记录建好、六条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
   let stopped = false, bridgeId = null, timer = null, chain = Promise.resolve(), ready = false, down = null, watched = false, lastMachines = null;
   const handles = [];
@@ -129,7 +124,6 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   // 定时兜底：补没跟上的目录；没订阅上 Agent 记录的再试，订阅上了把所有有效授权的目录核对一遍（内容没变的不重发）。
   async function tick() {
     retry();
-    try { workspace?.cache.maintain(); } catch { onError(new Error('好友目录中转：缓存回收失败')); }
     if (watched) return;
     await watchAgents();
     if (watched) syncGrantees(await store.listAgentGrants());
@@ -163,9 +157,9 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const record = await agentRecord(agent);
     if (!record) throw fail('not_found', `本机没有 Agent 记录 ${agent}`);
     if (!lendable(record)) {
-      const only = pairOf(record)?.platform;
-      if (only && record.local === true && record.plugin === 'coda') throw fail('invalid_input', `${record.spec.title ?? record.spec.agent} 只能在 ${only === 'darwin' ? 'macOS' : only} 的出借端借出，本机是 ${platform}`);
-      throw fail('invalid_input', `现在只能借出${LENDABLE_TEXT}，这条是 ${record.plugin} 提供的 ${record.spec?.plugin ?? '未知插件'} 的 ${record.spec?.agent ?? '未知 Agent'}`);
+      if (isClaudeAgent(record.spec) && record.plugin === 'coda') throw fail('invalid_input', 'Claude 借用改由 Magpie 提供模型，请在 Magpie 创建授权');
+      if (isLocalAntigravity(record)) throw fail('invalid_input', `Antigravity 只能在 macOS 的出借端借出，本机是 ${platform}`);
+      throw fail('invalid_input', '好友 Agent 授权只支持 Coda 提供的 Antigravity');
     }
     const me = await identity();
     if (!isAuthor(me.machine)) throw fail('invalid_state', '读不出本机的机器钥匙，不能授权');
@@ -190,9 +184,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   // 清这份授权在本机的借出状态；Agent 记录不在的 not_found 照收。没做成的报出并记下（列出与撤销的返回都带上），下次启动重放。
   async function forget(row) {
     let failure;
-    try { workspace?.cache.forget(row.id); } catch { failure = new Error('好友目录中转：撤权缓存清理失败'); }
     try { await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id }); }
-    catch (e) { if (e?.code !== 'not_found') failure ??= e; }
+    catch (e) { if (e?.code !== 'not_found') failure = e; }
     if (failure) {
       const error = Object.assign(new Error(`Agent 授权 ${row.id} 的借出状态清理没完成（${message(failure)}），下次启动会重放 forget`), { code: 'forget_failed', cause: failure });
       unclean.set(row.id, error);
@@ -227,24 +220,11 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       const ok = row && record && row.holder.machine === (await identity()).machine && lendable(record);
       if (!ok || stopped || controller.signal.aborted) throw refused();
       const { grant, ...rest } = input, both = AbortSignal.any([signal, controller.signal]);
-      if (name === TRANSFER) {
-        if (!workspace || record.spec.agent !== 'claude-sdk') throw refused();
-        const send = (body, stop) => coda.openStream({ kind: AGENT, id: row.agent }, 'acp-in', {
-          search: `?${new URLSearchParams({ connection: rest.connection, grant: row.id })}`, signal: stop, body,
-          headers: { 'content-type': 'application/x-ndjson' },
-        });
-        const response = await workspace.receive({ request, grant: row.id, connection: rest.connection, signal: both, send });
-        release();
-        return response;
-      }
       const upstream = await coda.openStream({ kind: AGENT, id: row.agent }, name, { search: `?${new URLSearchParams({ ...rest, grant: row.id })}`, signal: both,
         headers: passHeaders(name, 'request', request.headers), ...(WRITES.has(name) ? { body: request.body } : {}) });
       const init = { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) };
       if (!upstream.body) { release(); return new Response(null, init); }
       if (name === 'acp-out') { counted = true; connected.set(input.grant, (connected.get(input.grant) ?? 0) + 1); }
-      if (workspace && name === 'acp-out' && upstream.ok && record.spec.agent === 'claude-sdk') {
-        return new Response(workspace.observe({ grant: row.id, connection: rest.connection, signal: both, body: upstream.body, release }), init);
-      }
       // 原样转：读的一方走了（取消）、上游断了、来访者走了或撤权，管道两头一起放手。
       const { readable, writable } = new TransformStream();
       upstream.body.pipeTo(writable, { signal: both }).catch(() => {}).finally(release);
@@ -261,13 +241,21 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       try {
         ({ id: bridgeId } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: {} }));
         for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(BRIDGE, name, (request, ctx) => bridge(name, request, ctx)));
-        if (workspace) handles.push(await coda.stream(BRIDGE, TRANSFER, (request, ctx) => bridge(TRANSFER, request, ctx)));
       } catch (e) { down = e; throw e; }
       ready = true;
       if (stopped) return;
       ({ listed: lastMachines } = await identity());
       const rows = await store.listAgentGrants();
-      for (const row of rows) if (row.revokedAt !== undefined) await forget(row);
+      for (const row of rows) {
+        if (row.revokedAt !== undefined) {
+          await forget(row);
+          continue;
+        }
+        try {
+          const record = await agentRecord(row.agent);
+          if (record?.plugin === 'coda' && isClaudeAgent(record.spec)) await revoke({ grant: row.id });
+        } catch (error) { onError(error); }
+      }
       for (const grantee of new Set(rows.map(row => row.grantee))) await syncCatalog(grantee);
       if (onAccord) handles.push(onAccord(onAccordChange));
       await watchAgents();

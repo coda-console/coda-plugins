@@ -348,16 +348,3 @@ test('--dry-run rejects an npm archive missing its declared workspace driver', a
   await assert.rejects(main(['--dry-run'], { list, run: run(['main.mjs']) }), /包内缺少 agentWorkspaceDriver 入口 agent-workspace\/entry\.mjs/);
   await main(['--dry-run'], { list, run: run(['main.mjs', 'agent-workspace/entry.mjs']) });
 });
-
-test('the friends npm archive includes the workspace driver and its runtime files', async () => {
-  const friends = packages().find(({ manifest }) => manifest.name === '@coda-console/friends');
-  await main(['--dry-run', '--package', friends.manifest.name], { list: () => [friends], run: (...args) => {
-    const result = spawnSync(...args);
-    assert.equal(result.status, 0, result.stderr);
-    const [{ files }] = JSON.parse(result.stdout);
-    const paths = files.map(({ path }) => path);
-    assert.ok(paths.includes('agent-workspace/directory-mirror.mjs'));
-    assert.ok(paths.includes('agent-workspace/claude-timers.mjs'));
-    return result;
-  } });
-});
