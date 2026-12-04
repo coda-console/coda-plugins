@@ -4,6 +4,7 @@ import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { readFrames } from '@coda-console/protocol/frames';
+import { acceptRemoteFrame } from './remote-acp.mjs';
 import { startRouter } from './router.mjs';
 
 const rpc = { jsonrpc: '2.0' };
@@ -15,6 +16,7 @@ async function run() {
   const stop = new AbortController(), signal = stop.signal;
   let turn = new AbortController();
   const approvals = new Map(), requests = new Map(), callbacks = new Map();
+  const forwarded = new Set();
   const local = readFrames(Readable.toWeb(process.stdin));
   const send = (to, frame) => new Promise((resolve, reject) => {
     if (to.destroyed || !to.writable) return reject(new Error('好友 Claude 已断开'));
@@ -74,11 +76,18 @@ async function run() {
         if (frame.mcpCancel) { callbacks.get(frame.mcpCancel)?.abort(); continue; }
         const value = frame.acp;
         if (!value) continue;
-        if (!value.method && requests.has(value.id)) {
+        if (value.jsonrpc !== '2.0') continue;
+        if (!('method' in value) && requests.has(value.id)) {
           requests.get(value.id).resolve(value);
           continue;
         }
-        if (!value.method && value.id === prompt) { prompt = undefined; cancel(); }
+        if (!acceptRemoteFrame(value, forwarded)) {
+          if (typeof value.method === 'string' && Object.hasOwn(value, 'id')) {
+            await send(child.stdin, { acp: { ...rpc, id: value.id, error: { code: -32601, message: '出借端只能经 MCP 调用主控工具' } } });
+          }
+          continue;
+        }
+        if (!('method' in value) && value.id === prompt) { prompt = undefined; cancel(); }
         await reply(value);
       }
       throw new Error('出借端 Claude 已断开');
@@ -180,6 +189,7 @@ async function run() {
           prompt = id;
         }
         if (method === 'session/cancel') cancel();
+        if (method && id !== undefined) forwarded.add(id);
         await send(child.stdin, { acp: message });
       } else if (id !== undefined) await fail(id, closed?.message ?? '好友会话还没有打开');
     }
