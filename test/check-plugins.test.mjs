@@ -30,6 +30,16 @@ test('a manifest without contributes fails', async t => {
   }
 });
 
+test('static instructions use the host length limit', async t => {
+  for (const length of [200, 201]) {
+    const instructions = '字'.repeat(length);
+    const dir = plugin(t, { 'package.json': JSON.stringify({ ...manifest, contributes: { ...manifest.contributes, instructions } }) });
+    const problems = await pluginProblems(dir, 'demo');
+    if (length === 200) assert.deepEqual(problems, []);
+    else assert.match(problems[0], /contributes\.instructions.*200/);
+  }
+});
+
 test('.coda/workflows being a regular file fails', async t => {
   const dir = plugin(t, { 'package.json': JSON.stringify(manifest), '.coda/workflows': 'x' });
   const problems = await pluginProblems(dir, 'demo');
