@@ -30,6 +30,7 @@ import { POLL_MS } from './rpc-holder.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const GATEWAY = 'coda/agent-gateway@1', GATEWAY_KEY = 'local', MAX_TARGETS = 500;
+const CLAUDE_PROXY = 'magpie-friend-claude';
 
 const sha256 = text => createHash('sha256').update(text).digest('hex');
 /** 目标号：sha256("friends/agent-target\0" + 持有机钥匙 + "\0" + 授权号) 排成小写 UUID（版本位 4、变体位 a）。 */
@@ -42,8 +43,8 @@ const LOCATION_MAX = 200;
 /** Agent 的展示名：title 是字符串且非空就用它，否则 agent 是字符串就用它，都不是就是空串（spec 校验会逐项拒掉这一项）。不抛错。 */
 const agentName = spec => [spec?.title, spec?.agent].find(one => typeof one === 'string' && one !== '') ?? '';
 /** 「好友 · 昵称 · Agent 名」，超出上限时截短 Agent 名、末尾加「…」；前缀本身超出时整体截到上限。 */
-function locationOf(name, agent) {
-  const head = [...`好友 · ${name} · `], rest = [...agent], room = LOCATION_MAX - head.length;
+function locationOf(name, agent = '') {
+  const head = [...`好友 · ${name}${agent ? ' · ' : ''}`], rest = [...agent], room = LOCATION_MAX - head.length;
   if (room <= 0) return head.slice(0, LOCATION_MAX).join('');
   return rest.length <= room ? `${head.join('')}${agent}` : `${head.join('')}${rest.slice(0, room - 1).join('')}…`;
 }
@@ -84,14 +85,18 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
         const name = titles.get(nick(friend));
         for (const { grant, spec } of checked.body.agents) {
           const id = targetId(record.author, grant), location = locationOf(name, agentName(spec));
+          if (routes.has(id) || claude.has(id)) continue;
           if (isClaudeAgent(spec)) {
-            if (spec.friendMcp === true && !claude.has(id))
+            if (spec.friendMcp === true) {
               claude.set(id, { id, location, grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author });
+              found.push({ id, location: locationOf(name), spec: { agent: CLAUDE_PROXY, title: 'Claude', plugin: 'magpie',
+                defaultModel: '', models: [], modes: [] } });
+            }
             continue;
           }
+          if (spec.agent === CLAUDE_PROXY) continue;
           const target = { id, location, spec }, problem = targetProblem(target);
           if (problem) { log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式，没有列出：${problem}`); continue; }
-          if (routes.has(id)) continue;
           routes.set(id, { grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope });
           found.push(target);
         }

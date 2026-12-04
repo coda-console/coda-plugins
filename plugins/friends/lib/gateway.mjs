@@ -7,6 +7,7 @@ import { MAX_BODY_BYTES, canSkip, canonicalHash, certStateOf, checkId, checkKind
   nextSeq, queuePublish, queueRetract, readOutbox, withState, writeOutbox } from './outbox.mjs';
 import { readPolicy, setKindPaused } from './policy.mjs';
 import { KIND_CALL, RPC_KINDS, isAuthor, isRpcKind, machineOf, senderField, signerOf } from './rpc-format.mjs';
+import { KIND_SESSION_READ } from './session-read.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const SOCIAL = 'friends/social@1';
@@ -172,7 +173,7 @@ export function createGateway(coda, dir) {
 
   function records({ kind, author, id, limit, cursor, includeAudience }) {
     if (kind === 'binding') throw invalid('kind「binding」是保留类型，网关不读它');
-    if (isRpcKind(kind)) throw invalid(`kind「${kind}」是保留类型，网关不读它`);
+    if (isRpcKind(kind) || kind === KIND_SESSION_READ) throw invalid(`kind「${kind}」是保留类型，网关不读它`);
     if (id !== undefined) checkId(id, { query: true });
     return coda.query(ACCORD, 'records', { kind, ...(author === undefined ? {} : { author }), ...(id === undefined ? {} : { id }),
       ...(limit === undefined ? {} : { limit }), ...(cursor === undefined ? {} : { cursor }), ...(includeAudience === undefined ? {} : { includeAudience }) });
@@ -365,6 +366,26 @@ export function createGateway(coda, dir) {
     return { state: 'retracted', ...(Number.isSafeInteger(result?.version) ? { version: result.version } : {}) };
   }
 
+  // ---- 好友读会话的授权（friends/session-read，见 session-read.mjs）----
+  // 只给好友插件自己的会话授权模块用：机器钥匙直签（signer: "machine"，作者即本机机器钥匙，expectAuthor 锁它），不看证书、不进待发队列。
+  // 受众：签发时恰是一位好友的公钥；撤销时为空。签不了（读不出机器钥匙）当场失败（invalid_state），什么也不发。
+  async function signSessionRead({ id, body, audience } = {}) {
+    if (!Array.isArray(audience) || audience.length !== 1 || !isAuthor(audience[0])) throw invalid('audience 须恰好是一位好友的公钥');
+    return publishSessionRead({ id, body, audience });
+  }
+  async function retractSessionRead({ id, body } = {}) {
+    return publishSessionRead({ id, body, audience: [] });
+  }
+  async function publishSessionRead({ id, body, audience }) {
+    live();
+    checkId(id);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('body 须是对象');
+    if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw invalid(`body 最多 ${MAX_BODY_BYTES} 字节`);
+    const { author, canSign, signer } = await signingAs(KIND_SESSION_READ);
+    if (!canSign) throw coda.error('invalid_state', '读不出本机的机器钥匙，好友读的授权没有发出', { effects: 'none' });
+    return coda.call(ACCORD, 'publish', { kind: KIND_SESSION_READ, id, body, audience, signer, expectAuthor: author });
+  }
+
   const protocolHandlers = { friends, records, publish, retract, outbox };
   for (const [name, fn] of Object.entries(protocolHandlers)) handles.push(coda.handle(SOCIAL, name, input => fn(input ?? {})));
 
@@ -390,6 +411,8 @@ export function createGateway(coda, dir) {
     },
     // 内部签名、撤回入口，见上；不对外登记。
     signRpc, retractRpc,
+    // 好友读会话的授权的专用入口，见上。
+    signSessionRead, retractSessionRead,
     // 翻页读 Accord 记录（见上），持有方扫请求用。
     pages,
     // 本机 Accord 记录的变化（网关已在 watch 它），转告给持有方等内部的听众；给回 dispose。

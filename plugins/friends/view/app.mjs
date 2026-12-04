@@ -1157,6 +1157,97 @@ function friendTile(m, row) {
     h('span', { class: `badge ${row.status}` }, STATUS_TEXT[row.status])));
 }
 
+const sessionSharing = new Map();
+function sharingFor(m) {
+  if (!sessionSharing.has(m.id)) sessionSharing.set(m.id, { list: null, targets: null, target: null, friend: '', busy: false, problem: '' });
+  return sessionSharing.get(m.id);
+}
+
+async function readSessionShares(m) {
+  const sharing = sharingFor(m);
+  try { sharing.list = await ask(m, 'sessions.list'); sharing.problem = ''; }
+  catch (error) { sharing.problem = error.message; }
+  draw();
+}
+
+async function chooseSession(m, target = null) {
+  const sharing = sharingFor(m);
+  sharing.open = true;
+  sharing.target = target;
+  sharing.friend = '';
+  sharing.choosing = true;
+  if (target) { draw(); return; }
+  sharing.busy = true;
+  draw();
+  try { sharing.targets = await ask(m, 'sessions.targets'); sharing.problem = ''; }
+  catch (error) { sharing.problem = error.message; }
+  finally { sharing.busy = false; draw(); }
+}
+
+async function actOnSessionShare(m, operation, input) {
+  const sharing = sharingFor(m);
+  if (sharing.busy) return;
+  sharing.busy = true;
+  sharing.problem = '';
+  draw();
+  try {
+    await ask(m, 'sessions.' + operation, input);
+    if (operation === 'grant') sharing.choosing = false;
+    await readSessionShares(m);
+  } catch (error) { sharing.problem = error.message; }
+  finally { sharing.busy = false; draw(); }
+}
+
+function sessionSharePicker(m, rows, sharing) {
+  const friends = rows.filter(row => row.author && row.channels.some(channel => channel.status === 'bound'));
+  const targets = sharing.targets ?? [];
+  const targetKey = one => one.kind + '/' + one.id;
+  const select = (label, current, choices, changed) => h('label', {}, label,
+    h('select', { 'aria-label': label, onchange: event => { changed(event.target.value); draw(); }, disabled: sharing.busy },
+      h('option', { value: '', selected: !current }, '请选择'),
+      choices.map(([key, title]) => h('option', { value: key, selected: current === key }, title))));
+  return h('div', { class: 'line' },
+    sharing.target && !sharing.targets ? h('span', {}, sharing.target.title || sharing.target.id)
+      : select('会话', sharing.target ? targetKey(sharing.target) : '', targets.map(target => [targetKey(target), target.title]),
+        key => { sharing.target = targets.find(target => targetKey(target) === key) ?? null; }),
+    select('好友', sharing.friend, friends.map(row => [row.author, row.title || shortAuthor(row.author)]), key => { sharing.friend = key; }),
+    h('button', { class: 'pill strong', type: 'button', disabled: sharing.busy || !sharing.friend || !sharing.target,
+      onclick: () => actOnSessionShare(m, 'grant', { friend: sharing.friend, target: sharing.target }) }, '授权只读'),
+    h('button', { class: 'pill', type: 'button', disabled: sharing.busy, onclick: () => { sharing.choosing = false; draw(); } }, '取消'));
+}
+
+function sessionShareSection(m, rows, offline) {
+  const sharing = sharingFor(m);
+  const button = (label, action) => h('button', { class: 'btn quiet small', type: 'button', disabled: offline || sharing.busy, onclick: action }, label);
+  const rowFor = (entry, action) => h('li', { class: 'line' }, h('span', {}, entry.target?.title || entry.target?.id || '会话'), action);
+  const granted = (sharing.list?.granted ?? []).map(entry => rowFor(entry, button('撤销', () => actOnSessionShare(m, 'revoke', { id: entry.id }))));
+  const received = (sharing.list?.received ?? []).map(entry => rowFor(entry, button('打开只读会话', async () => {
+    try { await coda.open('coda://shared-sessions/' + entry.id + '?author=' + encodeURIComponent(entry.from), via(m)); }
+    catch (error) { sharing.problem = error.message; draw(); }
+  })));
+  return h('details', { class: 'session-sharing', open: sharing.open === true, ontoggle: event => {
+    if (event.target.open === (sharing.open === true)) return;
+    sharing.open = event.target.open;
+    if (sharing.open && !offline) void readSessionShares(m);
+    draw();
+  } }, h('summary', {}, '会话共享'), sharing.open ? [
+    h('div', { class: 'line' }, button('授权好友只读…', () => chooseSession(m)), button('刷新', () => readSessionShares(m))),
+    sharing.choosing ? sessionSharePicker(m, rows, sharing) : null,
+    sharing.problem ? h('p', { class: 'error' }, sharing.problem) : null,
+    sharing.list ? [
+      h('h4', {}, '我授出的会话'), h('ul', { class: 'glist' }, granted.length ? granted : emptyRow('暂无')),
+      h('h4', {}, '好友分享给我的会话'), h('ul', { class: 'glist' }, received.length ? received : emptyRow('暂无')),
+    ] : null] : null);
+}
+
+function requestSessionShare(args) {
+  const target = args?.sessionShare, m = members[0];
+  if (!target?.id || !target.kind || !m) return;
+  sharingFor(m).targets = null;
+  void chooseSession(m, target);
+  void readSessionShares(m);
+}
+
 // 每台电脑一节；只有一台时没有节标题，也不重复画身份卡上已有的状态条和「添加好友」。
 function drawSection({ member: m, title, offline, rows }) {
   const summary = accordStatusSummary(m.entry, rows);
@@ -1171,7 +1262,7 @@ function drawSection({ member: m, title, offline, rows }) {
     multi && state.groupNotice.has(m.id) ? h('p', { class: 'error' }, state.groupNotice.get(m.id)) : null,
     multi ? h('div', { class: 'line' }, h('button', { class: 'pill', type: 'button', onclick: () => openGroups(m) }, '群聊'), h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(m) }, '添加好友')) : null,
     rows.length ? h('ul', { class: 'friends' }, rows.map(row => friendTile(m, row))) : multi ? null : h('p', { class: 'empty' }, '还没有好友。点上方「添加好友」，粘贴对方发来的邀请即可。'),
-    removalBlock(m));
+    sessionShareSection(m, rows, offline), removalBlock(m));
 }
 
 const page = h('div', { class: 'page' });
@@ -1195,5 +1286,6 @@ root.replaceChildren(page, detail.dialog.scrim, invite.dialog.scrim, picker.dial
 loadAccordName(() => { draw(); drawGenerated(); drawAccept(); });
 coda.header({ text: '好友' }).catch(() => {});
 requestAdd(coda.args);
-coda.on('context', ({ args }) => requestAdd(args));
+requestSessionShare(coda.args);
+coda.on('context', ({ args }) => { requestAdd(args); requestSessionShare(args); });
 start();

@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { createClaudeProxy } from './lib/claude-proxy.mjs';
 import { createAgentGateway } from './lib/agent-gateway.mjs';
 import { createLending } from './lib/agent-lending.mjs';
+import { createSessionRead, SHARE } from './lib/session-read.mjs';
 import { createGateway } from './lib/gateway.mjs';
 import { createMachineRecord } from './lib/machine-record.mjs';
 import { createCaller } from './lib/rpc-caller.mjs';
@@ -32,8 +33,14 @@ const handles = [];
 
 export async function activate(coda) {
   const dir = coda.plugin.state;
+  gateway = createGateway(coda, dir);
+  const sessionShares = createSessionRead(coda, gateway);
   // 好友页的「共享」一节用的：持有方的五个操作、调用方的代理记录、可授出的 remote-exec 记录。
   const shared = {
+    'sessions.list': sessionShares.list,
+    'sessions.targets': sessionShares.targets,
+    'sessions.grant': sessionShares.grant,
+    'sessions.revoke': sessionShares.revoke,
     ...Object.fromEntries(HOLDER_ACTIONS.map(name => [name, input => {
       if (!holder) throw new Error('这台机器没有插件状态目录，好友授权存不下');
       return holder.self[name](input);
@@ -63,12 +70,14 @@ export async function activate(coda) {
       });
     },
   });
-  gateway = createGateway(coda, dir);
   for (const [name, fn] of Object.entries(gateway.policy)) handles.push(coda.self.handle(name, input => fn(input ?? {})));
   // 先挂上再 start：网关订阅 Accord 时给的第一次（ADDED）就是启动时写的那一次。
   machineRecord = createMachineRecord(coda);
   handles.push(gateway.onAccord(event => machineRecord.onAccord(event)));
   await gateway.start();
+  handles.push(await coda.stream(SHARE, 'share', sessionShares.incoming));
+  const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
+  handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord });
   if (dir) {
     claudeProxy = createClaudeProxy(coda, { targets: () => agentGateway.claude(), bridge: () => lending?.id(), refresh: () => agentGateway.refresh() });

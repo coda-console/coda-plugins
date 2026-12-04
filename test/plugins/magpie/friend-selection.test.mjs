@@ -34,22 +34,31 @@ const send = frame => console.log(JSON.stringify(frame));
 const acp = frame => send({ acp: { jsonrpc: '2.0', ...frame } });
 send({ targets: JSON.parse(process.env.FIXTURE_TARGETS) });
 const remoteId = 'remote-claude-session';
+let model = 'claude-fixture', target;
+const config = () => [{ id: 'model', name: '模型', category: 'model', type: 'select', currentValue: model,
+  options: [{ value: 'claude-fixture', name: 'Claude Fixture' }, { value: 'claude-other', name: 'Claude Other' },
+    ...(target === 'lender-b' ? [{ value: 'claude-only-on-second', name: 'Claude Second' }] : [])] }];
 createInterface({ input: process.stdin }).on('line', line => {
   const frame = JSON.parse(line);
   appendFileSync(process.env.FIXTURE_TRACE, line + '\n');
-  if (frame.target) return send({ ready: true });
+  if (frame.target) { target = frame.target; return send({ ready: true }); }
   const { id, method, params } = frame.acp;
+  if (method === 'session/set_config_option') {
+    if (params.sessionId !== remoteId || params.configId !== 'model') throw Error('bad native configuration');
+    model = params.value;
+    return acp({ id, result: { configOptions: config() } });
+  }
   if (method === 'session/prompt') {
     if (params.sessionId !== remoteId) throw Error('prompt sent with the controller session ID');
     acp({ method: 'session/update', params: { sessionId: remoteId, update: { sessionUpdate: 'config_option_update',
-      configOptions: [{ id: 'model', category: 'model', currentValue: 'claude-fixture' },
+      configOptions: [...config(),
         { id: 'mode', category: 'mode', currentValue: 'dontAsk' }] } } });
     acp({ method: 'session/update', params: { sessionId: remoteId, update: { sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: 'hello' } } } });
     return acp({ id, result: { stopReason: 'end_turn' } });
   }
   if (method === 'session/load' && params.sessionId !== remoteId) throw Error('wrong resumed Claude session');
-  const configOptions = [{ id: 'model', category: 'model', currentValue: 'claude-fixture' }];
+  const configOptions = config();
   const result = method === 'session/new' ? { sessionId: remoteId, configOptions }
     : method === 'session/load' ? { configOptions } : {};
   acp({ id, result });
@@ -59,9 +68,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (e.code === 'ENOENT') return '';
     throw e;
   })).trim().split('\n').filter(Boolean).map(JSON.parse);
-  async function launch(available, callback) {
+  async function launch(available, callback, { target } = {}) {
+    const { CODA_THREAD_ID: _, CODA_AGENT_TARGET: __, ...env } = process.env;
     const proc = spawn(process.execPath, [fileURLToPath(entry)], {
-      env: { ...process.env, PATH: directory + ':' + process.env.PATH, CODA_SESSION_TMP: directory,
+      env: { ...env, PATH: directory + ':' + process.env.PATH, CODA_SESSION_TMP: directory,
+        ...(target ? { CODA_AGENT_TARGET: target } : {}),
         CODA_TOOLS: JSON.stringify({ magpie }), FIXTURE_TARGETS: JSON.stringify(available), FIXTURE_TRACE: trace },
       stdio: ['pipe', 'pipe', 'inherit'],
     });
@@ -136,4 +147,47 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.match(missing.error.message, /授权已撤销/);
   });
   assert.deepEqual((await lines()).filter(frame => frame.target).map(frame => frame.target), [targets[1].id, targets[1].id]);
+
+  await launch([targets[0]], async client => {
+    const opened = (await client.request(2, 'session/new', { cwd: directory,
+      systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'private project probe instructions' }] } })).result;
+    const select = options => options.find(item => item.category === 'model');
+    const approval = options => options.find(item => item.category === 'mode');
+    assert.equal(select(opened.configOptions).currentValue, 'claude-fixture', 'one grant must report the real catalog before a prompt');
+    assert.deepEqual(select(opened.configOptions).options.map(choice => choice.value), ['claude-fixture', 'claude-other']);
+    assert.equal(approval(opened.configOptions).currentValue, 'manual');
+    assert.ok((await lines()).filter(frame => frame.acp?.method === 'session/new').every(frame => !frame.acp.params.systemPrompt),
+      'a catalog probe must not send project instructions to the lender');
+    const sessionId = opened.sessionId;
+    const model = await client.request(3, 'session/set_config_option', { sessionId, configId: 'model', value: 'claude-other' });
+    assert.equal(select(model.result.configOptions).currentValue, 'claude-other');
+    const full = await client.request(4, 'session/set_config_option', { sessionId, configId: 'mode', value: 'full' });
+    assert.equal(approval(full.result.configOptions).currentValue, 'full');
+    const invalid = await client.request(5, 'session/set_config_option', { sessionId, configId: 'mode', value: 'auto' });
+    assert.ok(invalid.error, 'no automatic policy is available');
+    client.send(message(6, sessionId));
+    const configured = await client.next(frame => frame.params?.update?.sessionUpdate === 'config_option_update');
+    assert.equal(select(configured.params.update.configOptions).currentValue, 'claude-other');
+    assert.equal(approval(configured.params.update.configOptions).currentValue, 'full');
+    assert.equal((await client.response(6)).result.stopReason, 'end_turn');
+  });
+  await launch([], async client => {
+    const opened = await client.request(2, 'session/new', { cwd: directory });
+    assert.match(opened.error.message, /没有可用的好友 Claude/);
+  });
+  let boundSession;
+  await launch(targets, async client => {
+    const opened = (await client.request(2, 'session/new', { cwd: directory })).result;
+    assert.ok(opened.configOptions[0].options.some(option => option.value === 'claude-only-on-second'));
+    boundSession = opened.sessionId;
+    assert.equal((await lines()).filter(frame => frame.target).at(-1).target, targets[1].id);
+  }, { target: targets[1].id });
+  await launch(targets, async client => {
+    const loaded = await client.request(2, 'session/load', { cwd: directory, sessionId: boundSession });
+    assert.match(loaded.error.message, /所选出借方不匹配/);
+  }, { target: targets[0].id });
+  await launch([targets[0]], async client => {
+    const loaded = await client.request(2, 'session/load', { cwd: directory, sessionId: boundSession });
+    assert.match(loaded.error.message, /授权已撤销/);
+  }, { target: targets[1].id });
 });

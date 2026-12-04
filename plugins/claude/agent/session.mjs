@@ -228,6 +228,11 @@ export class ClaudeSession {
       this.start(resume ? { resume } : { sessionId: this.sessionId });
       const initialization = await this.initialized(), served = await listed;
       if (this.phase !== 'starting') throw failure('Claude 会话在初始化时结束', -32001);
+      const account = initialization.account;
+      if (this.borrowed && account?.apiProvider === 'firstParty' && account.tokenSource === 'none'
+          && (!account.apiKeySource || account.apiKeySource === 'none')) {
+        throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
+      }
       this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
       // An email lets Coda merge the account's windows across backends.
       const email = initialization.account?.email;

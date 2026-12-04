@@ -4,13 +4,14 @@
 import { createHash } from 'node:crypto';
 import { readJson, writeJson } from './json-file.mjs';
 import { isRpcKind } from './rpc-format.mjs';
+import { KIND_SESSION_READ } from './session-read.mjs';
 
 /**
  * 网关不替业务发布、撤回的类型：好友关系、名片等 Accord 自己的记录；friends/card 是已下线的旧名片，封住旧写路径。
- * 另有整个 `friends/rpc-` 前缀（按前缀判，见 `isRpcKind`），只有网关的内部入口能签。
+ * 另有整个 `friends/rpc-` 前缀（按前缀判，见 `isRpcKind`），以及 `friends/session-read`（好友读会话的授权），只有网关的内部入口能签。
  */
 export const RESERVED_KINDS = new Set(['binding', 'profile', 'friends', 'coda/profile', 'coda/friends', 'friends/card']);
-const isReserved = kind => RESERVED_KINDS.has(kind) || isRpcKind(kind);
+const isReserved = kind => RESERVED_KINDS.has(kind) || isRpcKind(kind) || kind === KIND_SESSION_READ;
 export const MAX_ID_CHARS = 200, MAX_ID_BYTES = 256, MAX_BODY_BYTES = 65536, MAX_AUDIENCE = 500;
 const KIND = /^[a-z][a-z0-9-]{0,63}(?:\/[a-z][a-z0-9-]{0,63})?$/;
 const AUDIENCE = /^(?:public|ed25519:[0-9a-f]{64})$/;
