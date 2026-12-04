@@ -1,4 +1,4 @@
-// The steps of the simple development flow (../.coda/workflows/simple.bpmn「简易开发」) other than the review itself: the
+// Git and delivery steps shared by simple.bpmn and develop-reflect.bpmn: the
 // branch the lead agent hands its change in on, and what it hands in pushed from there to the run's own branch and opened as
 // one pull request, updated by every later change. What the run has seen so far — the report, the head pushed, the review
 // and how many in a row asked for changes,
@@ -10,8 +10,10 @@ import { dirname, join } from 'node:path';
 import { json, output } from './step.mjs';
 
 const env = process.env, action = process.argv[2];
+const selfReview = env.SELF_REVIEW === 'true';
+const flow = selfReview ? 'develop-reflect' : 'simple';
 const statePath = join(env.CODA_ARTIFACTS, 'simple.json');
-const run = (command, args) => execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
+const run = (command, args, commandEnv = env) => execFileSync(command, args, { env: commandEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
 const git = (...args) => run('git', args), gh = (...args) => run('gh', args);
 const tryGit = (...args) => { const done = spawnSync('git', args, { encoding: 'utf8' }); return done.status === 0 ? done.stdout.trim() : null; };
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
@@ -27,7 +29,7 @@ switch (action) {
     // latest target for it, kept as it is when the run goes over this again. Only the branch: the agent opens its own
     // worktree on it, in the repository this step's checkout shares its branches with.
     if (env.BRANCH) { output('branch', env.BRANCH); output('made', 'false'); break; }
-    const base = target(), branch = `agent/simple-${env.GITHUB_RUN_ID}`;
+    const base = target(), branch = `agent/${flow}-${env.GITHUB_RUN_ID}`;
     git('fetch', '--quiet', 'origin', base);
     if (!tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)) git('branch', '--no-track', branch, 'FETCH_HEAD');
     output('branch', branch);
@@ -39,7 +41,7 @@ switch (action) {
   case 'push': {
     // The first time, before a pull request: the report the agent wrote, which heads the pull request and the approval card.
     const now = state ?? { base: target(),
-      lane: `simple/${env.GITHUB_RUN_ID}`, head: '', pr: '', reviewed: false, rounds: 0, deviceHead: '' };
+      lane: `${flow}/${env.GITHUB_RUN_ID}`, head: '', pr: '', reviewed: false, rounds: 0, deviceHead: '' };
     if (!now.pr) now.report = (json('REPORT', {}).note ?? '').trim();
     const back = now.pr ? 'fix' : 'report', branch = env.BRANCH;
     git('fetch', '--quiet', 'origin', now.base);
@@ -47,6 +49,7 @@ switch (action) {
     if (!head) { ask(now, `读不到分支 ${branch}：请把改动提交到这个分支再答复。`); output('route', back); break; }
     if (git('rev-list', '--count', `FETCH_HEAD..${head}`) === '0') { ask(now, `分支 ${branch} 上没有比 ${now.base} 新的提交：请把改动提交到这个分支再答复。`); output('route', back); break; }
     if (head === now.head) { ask(now, `分支 ${branch} 上没有新的提交（还是 ${head}）：请修改并提交后再答复。`); output('route', 'fix'); break; }
+    const comparison = selfReview ? git('merge-base', 'FETCH_HEAD', head) : null;
     // The run's own branch: force, the agent may have rebased its branch onto the latest target.
     git('push', '--quiet', '--force', '--no-follow-tags', 'origin', `${head}:refs/heads/${now.lane}`);
     // The pull request is titled as the first commit of the change says.
@@ -56,6 +59,7 @@ switch (action) {
     output('feedback', '');
     output('head', head);
     output('lane', now.lane);
+    if (comparison) output('comparison', comparison);
     break;
   }
   case 'failed': {
@@ -83,15 +87,20 @@ switch (action) {
     break;
   case 'pr': {
     // 紧凑 Markdown，PR 描述与批准卡共用：汇报原样在前（不解析、不补标题），评审与不改的理由用加粗的标签。
-    const summary = [state.report, state.review ? `**评审**：${state.review.line}` : '', state.kept ? `**${state.keptBy === 'user' ? '评审三轮没过，用户决定不改，放行的理由' : '没有照评审意见改的'}**：\n${state.kept}` : ''].filter(Boolean).join('\n\n');
+    const reflection = selfReview ? (env.REFLECTION ?? '').trim() : '';
+    if (selfReview && !reflection) throw new Error('请写明自审与反思结论再交付。');
+    const summary = [state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : '', state.kept ? `**${state.keptBy === 'user' ? '评审三轮没过，用户决定不改，放行的理由' : '没有照评审意见改的'}**：\n${state.kept}` : ''].filter(Boolean).join('\n\n');
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, [summary, state.review?.report ? `<details><summary>评审意见</summary>\n\n${state.review.report}\n\n</details>` : ''].filter(Boolean).join('\n\n'));
+    // Self-review owns the entire PR lifecycle. Opening its PR without a thread keeps PR observation from starting another workflow.
+    const { CODA_THREAD_ID: _thread, ...withoutThread } = env;
     const pr = state.pr ? (gh('pr', 'edit', state.pr, '--body-file', path), state.pr)
-      : gh('pr', 'create', '--base', state.base, '--head', state.lane, '--title', state.title, '--body-file', path);
+      : run('gh', ['pr', 'create', '--base', state.base, '--head', state.lane, '--title', state.title, '--body-file', path],
+        selfReview ? withoutThread : env);
     save({ ...state, pr });
     output('url', pr);
     output('head', state.head);
-    output('review', String(!state.reviewed));
+    output('review', String(!selfReview && !state.reviewed));
     output('device', String(env.DEVICES === 'true' && state.deviceHead !== state.head));
     output('summary', summary);
     break;
