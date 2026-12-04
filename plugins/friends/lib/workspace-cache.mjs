@@ -37,7 +37,8 @@ export class WorkspaceCache {
   }
   put(grant, project, text) {
     const path = this.file(grant, project), dir = join(this.path, grant), packed = gzipSync(text, { level: 1 });
-    this.sweep(Math.max(0, packed.length - (statSync(path, { throwIfNoEntry: false })?.size ?? 0)), path);
+    // Replacing a snapshot briefly uses disk space for both copies.
+    this.sweep(packed.length, path);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const temp = join(dir, '.' + randomUUID());
     try {

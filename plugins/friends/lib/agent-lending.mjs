@@ -19,10 +19,9 @@ import { statusOf } from './friends.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
 import { KIND_AGENTS, agentsId, agentsRecord, isAuthor, machineOf } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
-
-const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 import { TRANSFER } from './workspace-transfer.mjs';
 
+const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_KEY = 'local';
 // 能借出的 Agent（coda/agent@1 的 spec 里 plugin 与 agent 精确成对）：Claude 是 claude 插件的 claude-sdk，Antigravity 是 antigravity 插件的 antigravity。
 // `platform` 限定只在那个系统的出借端借出（Antigravity 的沙箱只在 macOS 上）；不写的任何系统都可以。

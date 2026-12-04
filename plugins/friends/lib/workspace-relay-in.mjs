@@ -37,21 +37,28 @@ export class IncomingWorkspaceRelay {
   }
 
   async receive({ request, grant, connection, signal, send }) {
+    if (!this.origins.size) return new Response(null, { status: 404 });
     const slot = this.connections.get(this.key(grant, connection));
     if (!slot || slot.signal.aborted) return new Response(null, { status: 409 });
     const stop = AbortSignal.any([signal, slot.signal, AbortSignal.timeout(45_000)]);
     let action;
     try { action = JSON.parse(await readBounded(request.body, MAX_CONTROL, stop)); }
     catch { if (stop.aborted) throw stop.reason; throw new Error('好友中转请求格式不正确'); }
-    if (action?.phase === 'hello') return new Response(null, { status: this.origins.size ? 204 : 404 });
+    if (!this.origins.size) return new Response(null, { status: 404 });
+    if (action?.phase === 'hello') return new Response(null, { status: 204 });
     if (!UUID.test(action?.id)) throw new Error('好友中转请求编号不正确');
     if (slot.done) return new Response(null, { status: 409 });
     if (action.phase === 'offer') {
       if (slot.pending || !DIGEST.test(action.project) || !DIGEST.test(action.version)) throw new Error('无效的好友目录中转请求');
-      const base = this.cache.get(grant, action.project);
+      let base = this.cache.get(grant, action.project);
+      let offer = JSON.stringify({ base: base?.version ?? null, ...(base && base.version !== action.version ? { entries: base.entries } : {}) });
+      if (Buffer.byteLength(offer) > MAX_CONTROL) {
+        base = null;
+        offer = JSON.stringify({ base: null });
+      }
       slot.pending = { grant, connection, id: action.id, project: action.project, version: action.version,
         base: base?.version ?? null, cached: base, started: performance.now() };
-      return Response.json({ base: base?.version ?? null, ...(base && base.version !== action.version ? { entries: base.entries } : {}) });
+      return new Response(offer, { headers: { 'content-type': 'application/json' } });
     }
     const run = slot.pending;
     if (!run || action.id !== run.id || run.busy) throw new Error('没有等待中的好友目录中转');
