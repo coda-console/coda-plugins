@@ -653,7 +653,8 @@ test('安全反例：篡改的申请与伪造的邀请、拉黑与退群成员�
   assert.equal(typeof (await secretsOf(c)).outgoingRequests[real.requestId].recipientPrivateKey, 'string');
 
   // A 提交与申请不符的封套：拒收，不签 friend-invite。
-  await until(async () => (await pendingOf(a, group)).length === 1, 'A 收到真申请');
+  // 同步流退避和申请扫尾都排在手动时钟上；只按真实时间等，到点的重连与补扫都不会跑。
+  await advanceUntil(net, async () => (await pendingOf(a, group)).length === 1, 'A 收到真申请');
   const prepared = await a.engine.prepareFriendApproval(group, real.requestId);
   const good = a.sealInvite(prepared).envelope;
   const signedBefore = a.signs.length;
