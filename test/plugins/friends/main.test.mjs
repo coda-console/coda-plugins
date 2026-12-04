@@ -33,13 +33,13 @@ test('activate registers the policy and sharing handlers, the gateway operations
   t.after(deactivate);
   await activate(h.coda);
   assert.deepEqual([...h.self.keys()].sort(), ['agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
-    'policy.get', 'policy.setKind', 'proxies.list']);
+    'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets']);
   assert.deepEqual(h.operations.sort(), ['coda/agent-gateway@1/catalog', ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec']);
   await settled();
   // 调用方的代理记录：exec 转给好友，pull、push 报不支持；借用端的网关与出借端的好友桥：各六条流。
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
   assert.deepEqual(h.streams.sort(), [...six('coda/agent-gateway@1'), ...six('friends/agent-bridge@1'),
-    'friends/agent-bridge@1/workspace-relay', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push']);
+    'friends/agent-bridge@1/workspace-relay', 'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push']);
   assert.deepEqual([...h.views.keys()], ['friends']);
 });
 
@@ -100,8 +100,8 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
   deactivate();
   // 借用端的网关不要状态目录，照样登记、照样撤掉。
   assert.deepEqual(h.disposed.sort(), ['agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'coda/agent-gateway@1/catalog', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
-    'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'policy.get', 'policy.setKind', 'proxies.list',
-    ...['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `stream coda/agent-gateway@1/${name}`), 'watch']);
+    'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets',
+    ...['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `stream coda/agent-gateway@1/${name}`), 'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'watch']);
   deactivate();
 });
 
