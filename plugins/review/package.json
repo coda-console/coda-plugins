@@ -4,7 +4,7 @@
   "displayName": "PR 生命流程",
   "description": "PR 从检查、评审到批准合并；简易开发与反思开发",
   "icon": { "symbol": "checkmark.bubble.fill", "color": "purple" },
-  "version": "4.4.2",
+  "version": "4.4.3",
   "categories": [
     "工作流程"
   ],
@@ -146,7 +146,7 @@
         }
       }
     },
-    "instructions": "反思开发由当前 Agent 自审，PR、检查和合并由本次运行负责，勿另启评审。要沿用已有 PR，先说明限制，交用户决定。等依赖或发布的 PR 先开草稿，满足后 gh pr ready。只合并进默认分支；合并前验证用流程或 GitHub 必需检查。手动启动 PR 生命流程时，用 gh pr view 取完整地址；同一 PR 复用未结束运行。任务和失败回本会话，无需轮询。"
+    "instructions": "反思开发只由用户从输入框「＋」发起，Agent 不得代开或提开工卡。同一 Agent 自审，结构性改动须先经用户确认；本次运行负责 PR、检查和合并，勿另启评审。沿用已有 PR 时先说明限制，由用户决定。等依赖或发布的 PR 先开草稿，满足后 gh pr ready。只合并进默认分支，合并前验证用流程或 GitHub 必需检查。手动启动 PR 生命流程时传完整 PR 地址，复用未结束运行。"
   },
   "license": "MIT",
   "repository": {
