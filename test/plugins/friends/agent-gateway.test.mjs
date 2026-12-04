@@ -26,6 +26,7 @@ import { ADAPTER, frameOf, replay } from '../../../plugins/friends/lib/workspace
 import { WorkspaceCache } from '../../../plugins/friends/lib/workspace-cache.mjs';
 import { IncomingWorkspaceRelay } from '../../../plugins/friends/lib/workspace-relay-in.mjs';
 import { apply, baseline, decode, digestOf, packageFor } from '../../../plugins/friends/agent-workspace/directory-mirror.mjs';
+import { rememberOrigin } from '../../../plugins/friends/agent-workspace/relay-origin.mjs';
 import { fileResponse, pushedBody, ranged } from './agent-streams.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
@@ -263,7 +264,8 @@ test('52 MiB Claude workspace travels as one encrypted object, restores from cac
       if (frame.type === 'files') current.push(Buffer.from(frame.bytes, 'base64'));
       if (frame.type === 'ready') {
         const plain = Buffer.concat(current).toString();
-        assert.equal(Object.hasOwn(JSON.parse(plain), 'relayRepository'), false);
+        assert.equal(plain.includes('project/private'), false);
+        assert.equal(Object.hasOwn(JSON.parse(plain), 'relayOrigin'), false);
         assert.equal(apply(work, decode(plain), []).applied, true);
         channel.enqueue(Buffer.from(JSON.stringify({ method: 'coda/shell', codaShell: { type: 'end', id: frame.id } }) + '\n'));
       }
@@ -272,7 +274,9 @@ test('52 MiB Claude workspace travels as one encrypted object, restores from cac
     const out = await b.open('acp-out', { target, participant: PARTICIPANT, connection }, { signal: stop.signal });
     const reader = out.body.getReader();
     const ack = reader.read();
-    const text = packageFor(source, []).slice(0, -1) + `,"relayProject":"${project}","relayRepository":"project/private"}`;
+    const relayOrigin = rememberOrigin(await tempDir(t), project, 'project/private');
+    assert.ok(relayOrigin);
+    const text = packageFor(source, []).slice(0, -1) + `,"relayProject":"${project}","relayOrigin":"${relayOrigin}"}`;
     await replay(line => b.open('acp-in', { target, connection }, { body: line, signal: stop.signal }), randomUUID(), text, stop.signal);
     assert.equal(frameOf(Buffer.from((await ack).value)).type, 'end');
     assert.equal(digestOf(baseline(work)), digestOf(baseline(source)));
@@ -313,7 +317,9 @@ test('an older Claude lender gets direct mirror frames without the local reposit
   const out = await b.open('acp-out', { target, participant: PARTICIPANT, connection });
   const abort = new AbortController();
   const project = '1'.repeat(64);
-  const text = JSON.stringify({ relayProject: project, relayRepository: 'project/private' });
+  const relayOrigin = rememberOrigin(await tempDir(t), project, 'project/private');
+  assert.ok(relayOrigin);
+  const text = JSON.stringify({ relayProject: project, relayOrigin });
   await replay(line => b.open('acp-in', { target, connection }, { body: line, signal: abort.signal }), randomUUID(),
     text, abort.signal);
   assert.deepEqual(h.lend.opened.map(call => call.name), ['acp-out', 'acp-in', 'acp-in', 'acp-in']);
@@ -325,7 +331,7 @@ test('an older Claude lender gets direct mirror frames without the local reposit
 test('unavailable GitHub routing falls back directly and keeps the candidate on the borrower', async t => {
   const workspace = await tempDir(t), project = '2'.repeat(64);
   await writeFile(join(workspace, 'file'), Buffer.alloc(4 * 1024 * 1024, 42));
-  const initial = packageFor(workspace, []).slice(0, -1) + `,"relayProject":"${project}","relayRepository":"project/private"}`;
+  const change = packageFor(workspace, []);
   for (const hasAdapter of [false, true]) {
     const net = network(), h = await holder(t, net, { fetchFile: () => assert.fail('direct fallback never downloads') });
     let puts = 0;
@@ -339,13 +345,17 @@ test('unavailable GitHub routing falls back directly and keeps the candidate on 
     await until(async () => (await targetsOf(b)).length === 1, 'directory reached borrower');
     const target = (await targetsOf(b))[0].id, connection = randomUUID(), stop = new AbortController();
     const out = await b.open('acp-out', { target, participant: PARTICIPANT, connection }, { signal: stop.signal });
+    const relayOrigin = rememberOrigin(await tempDir(t), project, 'project/private');
+    assert.ok(relayOrigin);
+    const initial = change.slice(0, -1) + `,"relayProject":"${project}","relayOrigin":"${relayOrigin}"}`;
     try {
       await replay(line => b.open('acp-in', { target, connection }, { body: line, signal: stop.signal }), randomUUID(), initial, stop.signal);
       const frames = h.lend.opened.slice(1).map(call => frameOf(call.body));
       assert.equal(frames[0].type, 'request');
       assert.equal(frames.at(-1).type, 'ready');
       const text = Buffer.concat(frames.slice(1, -1).map(frame => Buffer.from(frame.bytes, 'base64'))).toString();
-      assert.equal(Object.hasOwn(JSON.parse(text), 'relayRepository'), false);
+      assert.equal(Object.hasOwn(JSON.parse(text), 'relayOrigin'), false);
+      assert.equal(text.includes('project/private'), false);
       assert.equal(decode(text).puts[0].path, 'file');
       assert.equal(puts, Number(hasAdapter));
       assert.ok(b.logs.some(line => line.includes('使用好友直传') && !line.includes('project/private')));

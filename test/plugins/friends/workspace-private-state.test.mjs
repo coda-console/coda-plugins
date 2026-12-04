@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,10 +8,11 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { decode, packageFor } from '../../../plugins/friends/agent-workspace/directory-mirror.mjs';
+import { takeOrigin } from '../../../plugins/friends/agent-workspace/relay-origin.mjs';
 
 const program = fileURLToPath(new URL('../../../plugins/friends/agent-workspace/entry.mjs', import.meta.url));
 
-test('the borrower driver takes only the GitHub owner and repo from its local Git origin', t => {
+test('the borrower driver keeps the GitHub origin out of frames even when a gateway forwards them unchanged', async t => {
   const root = mkdtempSync(join(tmpdir(), 'coda-workspace-origin-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   execFileSync('git', ['init', '--quiet', root]);
@@ -19,23 +20,36 @@ test('the borrower driver takes only the GitHub owner and repo from its local Gi
   mkdirSync(workspace);
   writeFileSync(join(workspace, 'file'), 'fixture');
 
-  const prepare = origin => {
+  const prepare = async origin => {
     if (origin) execFileSync('git', ['config', '--local', 'remote.origin.url', origin], { cwd: root });
-    const driver = spawnSync(process.execPath, [program, workspace, join(root, 'candidates')],
-      { env: {}, input: '{"op":"prepare"}\n', encoding: 'utf8' });
-    assert.equal(driver.status, 0, driver.stderr);
-    const { result } = JSON.parse(driver.stdout);
-    assert.deepEqual(decode(result).puts.map(put => put.path), ['file']);
-    return JSON.parse(result);
+    const candidates = mkdtempSync(join(tmpdir(), 'coda-origin-candidates-'));
+    t.after(() => rmSync(candidates, { recursive: true, force: true }));
+    const child = spawn(process.execPath, [program, workspace, candidates], { env: {}, stdio: ['pipe', 'pipe', 'inherit'] });
+    const done = once(child, 'close'), lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    try {
+      child.stdin.write('{"op":"prepare"}\n');
+      const { result } = JSON.parse((await lines.next()).value);
+      assert.deepEqual(decode(result).puts.map(put => put.path), ['file']);
+      assert.equal(result.includes('example/private'), false);
+      assert.equal(result.includes('secret'), false);
+      const { relayProject, relayOrigin } = JSON.parse(result);
+      assert.equal(takeOrigin(relayOrigin, 'different-project'), undefined);
+      const repository = takeOrigin(relayOrigin, relayProject);
+      assert.equal(takeOrigin(relayOrigin, relayProject), undefined);
+      return { relayProject, repository };
+    } finally {
+      child.stdin.end();
+      assert.deepEqual(await done, [0, null]);
+    }
   };
-  const withoutOrigin = prepare();
+  const withoutOrigin = await prepare();
   for (const origin of ['https://github.com/example/private.git', 'git@github.com:example/private.git', 'ssh://git@github.com/example/private.git']) {
-    const snapshot = prepare(origin);
-    assert.equal(snapshot.relayRepository, 'example/private');
+    const snapshot = await prepare(origin);
+    assert.equal(snapshot.repository, 'example/private');
     assert.equal(snapshot.relayProject, withoutOrigin.relayProject);
   }
   for (const origin of ['https://name:secret@github.com/example/private.git', 'https://github.com.evil.test/example/private', 'git@elsewhere:example/private'])
-    assert.equal(prepare(origin).relayRepository, undefined);
+    assert.equal((await prepare(origin)).repository, undefined);
 });
 
 test('a rebuilt workspace restores private timer state without sending it to the peer', async t => {

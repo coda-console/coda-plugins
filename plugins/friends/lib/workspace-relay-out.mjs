@@ -1,5 +1,6 @@
 import { ADAPTER, delta, DIGEST, frameOf, FRAME_BYTES, jsonFrame, MAX_CONTROL, readBounded, RELAY_MIN, replay, seal, snapshot, UUID, watchLines } from './workspace-transfer.mjs';
 import { LIMITS } from '../agent-workspace/directory-mirror.mjs';
+import { takeOrigin } from '../agent-workspace/relay-origin.mjs';
 
 const noContent = () => new Response(null, { status: 204 });
 
@@ -89,9 +90,8 @@ export class OutgoingWorkspaceRelay {
     slot.pending = null;
     const started = performance.now(), raw = Buffer.concat(pending.chunks, pending.size).toString('utf8');
     const hint = JSON.parse(raw);
-    const project = hint?.relayProject, repository = hint?.relayRepository;
-    // The repository is only for our local adapter, including when we fall back to the original friend stream.
-    const text = hint && Object.hasOwn(hint, 'relayRepository') ? JSON.stringify({ ...hint, relayRepository: undefined }) : raw;
+    const project = hint?.relayProject;
+    const text = hint && Object.hasOwn(hint, 'relayOrigin') ? JSON.stringify({ ...hint, relayOrigin: undefined }) : raw;
     const direct = async reason => {
       this.connections.delete(key);
       if (reason) this.log(`好友目录中转：${reason}，使用好友直传`);
@@ -126,7 +126,7 @@ export class OutgoingWorkspaceRelay {
           const binding = { grant: slot.grant, connection, id, project, version: next.version, base };
           const sealed = await seal(payload, binding);
           stop.throwIfAborted();
-          stored = await this.upload(adapter, sealed.bytes, repository, stop);
+          stored = await this.upload(adapter, sealed.bytes, takeOrigin(hint.relayOrigin, project), stop);
           if (!stored) return direct('没有可写的 GitHub 私有仓库，或 GitHub 账号不可用');
           const fetched = await send('download', { id, url: stored.url, size: sealed.bytes.length, digest: sealed.digest });
           if (fetched.status !== 204) throw new Error('出借端没有收到中转文件');
