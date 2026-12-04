@@ -3,9 +3,9 @@
   "id": "opencode",
   "displayName": "OpenCode",
   "description": "用 OpenCode 跑会话",
-  "version": "2.9.0",
+  "version": "2.10.0",
   "engines": {
-    "coda": 38
+    "coda": 48
   },
   "categories": ["Agent"],
   "contributes": {
@@ -21,7 +21,7 @@
         "modes": {
           "title": "工作模式",
           "unset": "OpenCode 默认",
-          "note": "插件提供只读、人工审批、自动、完全放开四档权限，与原生 build、plan 并存；未选择时沿用 OpenCode 默认，强制策略仍生效。",
+          "note": "插件提供只读、人工审批、自动、完全放开四档权限，与原生 build、plan 并存；未选择时沿用 OpenCode 默认，强制策略仍生效，封装会话（packaged）下模式固定、切换被拒绝。",
           "manual": "coda-manual",
           "auto": "coda-auto",
           "full": "coda-full",
@@ -29,6 +29,7 @@
           "default": "auto"
         },
         "skillsDir": ".agents/skills",
+        "packaged": true,
         "configFiles": [
           "${OPENCODE_CONFIG}",
           "${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json",
