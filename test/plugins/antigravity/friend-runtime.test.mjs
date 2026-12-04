@@ -26,6 +26,38 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
+test('the friend runtime reads the CLI binding from the plugin process', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const dir = await mkdtemp(join(tmpdir(), 'agy-friend-binding-'));
+  const previous = process.env.CODA_TOOLS;
+  delete process.env.CODA_TOOLS;
+  t.after(async () => {
+    if (previous !== undefined) process.env.CODA_TOOLS = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
+  let bindings = { agy: process.execPath };
+  host.coda.spawn = (command, args) => {
+    const child = spawn(command, args, { env: { CODA_TOOLS: JSON.stringify(bindings) }, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.exited = once(child, 'close').then(([code, signal]) => ({ code, signal }));
+    return child;
+  };
+  t.after(() => { deactivate(); return host.close(); });
+  let loginReads = 0;
+  const id = await activate(host.coda, { launch: (run, options) => start(run, {
+    ...options, login: async () => { loginReads++; return null; },
+  }) });
+  const connect = () => {
+    const query = new URLSearchParams({ connection: randomUUID(), grant: randomUUID(), participant: randomUUID(), bridge: randomUUID() });
+    return host.stream({ kind, id }, 'session', new Request('http://stream/?' + query), { caller: { plugin: 'friends' } });
+  };
+  await assert.rejects(connect(), { code: 'service_unavailable', message: '出借机的 Antigravity 登录不可用，请在出借机检查登录' });
+  assert.equal(loginReads, 1);
+  bindings = {};
+  await assert.rejects(connect(), { code: 'service_unavailable', message: '出借机没有可用的 Antigravity CLI' });
+  assert.equal(loginReads, 1);
+});
+
 test('the actual restricted agy discovers controller tools, rejects built-ins, and resumes', {
   skip: process.platform !== 'darwin' || !agy,
   timeout: 20000,
