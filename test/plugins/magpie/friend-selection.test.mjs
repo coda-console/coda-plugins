@@ -68,11 +68,12 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (e.code === 'ENOENT') return '';
     throw e;
   })).trim().split('\n').filter(Boolean).map(JSON.parse);
-  async function launch(available, callback, { target } = {}) {
+  async function launch(available, callback, { target, thread } = {}) {
     const { CODA_THREAD_ID: _, CODA_AGENT_TARGET: __, ...env } = process.env;
     const proc = spawn(process.execPath, [fileURLToPath(entry)], {
       env: { ...env, PATH: directory + ':' + process.env.PATH, CODA_SESSION_TMP: directory,
         ...(target ? { CODA_AGENT_TARGET: target } : {}),
+        ...(thread ? { CODA_THREAD_ID: thread } : {}),
         CODA_TOOLS: JSON.stringify({ magpie }), FIXTURE_TARGETS: JSON.stringify(available), FIXTURE_TRACE: trace },
       stdio: ['pipe', 'pipe', 'inherit'],
     });
@@ -176,12 +177,26 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.match(opened.error.message, /没有可用的好友 Claude/);
   });
   let boundSession;
+  const projectInstructions = { mode: 'append', content: [{ type: 'text', text: 'Use the project coding conventions.' }] };
+  const thread = 'controller-thread', bound = { target: targets[1].id, thread };
   await launch(targets, async client => {
-    const opened = (await client.request(2, 'session/new', { cwd: directory })).result;
+    const opened = (await client.request(2, 'session/new', { cwd: directory, systemPrompt: projectInstructions })).result;
     assert.ok(opened.configOptions[0].options.some(option => option.value === 'claude-only-on-second'));
     boundSession = opened.sessionId;
-    assert.equal((await lines()).filter(frame => frame.target).at(-1).target, targets[1].id);
-  }, { target: targets[1].id });
+    const frames = await lines();
+    assert.equal(frames.filter(frame => frame.target).at(-1).target, targets[1].id);
+    const prompt = frames.filter(frame => frame.acp?.method === 'session/new').at(-1).acp.params.systemPrompt;
+    assert.equal(prompt.mode, 'append');
+    assert.deepEqual(prompt.content[0], projectInstructions.content[0]);
+    assert.match(prompt.content.at(-1).text, /主控.*MCP.*工作区/);
+  }, bound);
+  await launch(targets, async client => {
+    const loaded = (await client.request(2, 'session/load', { cwd: directory, sessionId: boundSession })).result;
+    assert.equal(loaded.sessionId, boundSession);
+    const prompt = (await lines()).filter(frame => frame.acp?.method === 'session/load').at(-1).acp.params.systemPrompt;
+    assert.equal(prompt?.mode, 'append');
+    assert.match(prompt.content[0].text, /出借端.*启动/);
+  }, bound);
   await launch(targets, async client => {
     const loaded = await client.request(2, 'session/load', { cwd: directory, sessionId: boundSession });
     assert.match(loaded.error.message, /所选出借方不匹配/);
