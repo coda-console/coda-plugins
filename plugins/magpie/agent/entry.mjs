@@ -98,8 +98,10 @@ async function run() {
   async function mcp(frame) {
     const current = new AbortController();
     callbacks.set(frame.mcp, current);
+    let approvalCallId;
     try {
-      const method = frame.request?.method === 'POST' && JSON.parse(frame.request.body)?.method;
+      const message = frame.request?.method === 'POST' ? JSON.parse(frame.request.body) : null;
+      const method = message?.method;
       const toolCall = method === 'tools/call';
       if (toolCall && prompt === undefined) throw new Error('工具调用没有正在运行的轮次');
       const active = AbortSignal.any(toolCall ? [signal, current.signal, turn.signal] : [signal, current.signal]);
@@ -107,15 +109,38 @@ async function run() {
       const workspace = !server || server === 'workspace';
       let result = { status: 404, headers: {}, body: '' };
       if (workspace) result = await router.request(frame.request, active);
-      else if (bridged.has(server)) result = await controllerMcp.request(frame.request, active);
+      else if (bridged.has(server)) {
+        if (toolCall && server !== 'coda' && turnMode !== 'full') {
+          const tool = String(message.params?.name ?? '');
+          const toolCallId = 'magpie-mcp-' + randomUUID();
+          const call = { toolCallId, title: server + ' / ' + tool, kind: 'other', status: 'pending', rawInput: message.params?.arguments };
+          await toolUpdate('tool_call', call);
+          const allowed = await approve(null, root, active, call);
+          if (!allowed || active.aborted) {
+            await toolUpdate('tool_call_update', { toolCallId, status: 'failed' });
+            const denied = { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: '主控拒绝了 MCP 工具调用' } };
+            await send(child.stdin, { mcpResult: frame.mcp, result: { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify(denied) } });
+            return;
+          }
+          approvalCallId = toolCallId;
+          await toolUpdate('tool_call_update', { toolCallId, status: 'in_progress' });
+        }
+        result = await controllerMcp.request(frame.request, active);
+      }
       const answer = { mcpResult: frame.mcp, result };
       if (Buffer.byteLength(JSON.stringify(answer)) >= 2 * 1024 * 1024)
         answer.result = { status: 413, headers: {}, body: '主控 MCP 应答过大' };
+      if (approvalCallId) {
+        const response = answer.result.status === 200 ? JSON.parse(answer.result.body) : null;
+        const status = response?.result && !response.result.isError ? 'completed' : 'failed';
+        await toolUpdate('tool_call_update', { toolCallId: approvalCallId, status });
+      }
       await send(child.stdin, answer);
       if (workspace && method === 'tools/list' && result.status === 200 &&
           ['workspace__read_file', 'workspace__write_file', 'workspace__bash'].every(name => result.body.includes(JSON.stringify(name))))
         discovered?.resolve();
     } catch {
+      if (approvalCallId) await toolUpdate('tool_call_update', { toolCallId: approvalCallId, status: 'failed' }).catch(() => {});
       await send(child.stdin, { mcpResult: frame.mcp, result: { status: 502, headers: {}, body: '主控工具调用已中止' } }).catch(() => {});
     } finally { callbacks.delete(frame.mcp); }
   }
@@ -255,6 +280,7 @@ async function run() {
       connected = true;
       const accepted = opened?._meta?.coda?.friendMcpNames;
       bridged = new Set(controllerMcp.names.filter(name => Array.isArray(accepted) && accepted.includes(name)));
+      controllerMcp.retain(bridged);
       return withMode({ ...opened, sessionId, _meta: { coda: { friendMcpNames: [...bridged] } } });
     } catch (error) {
       child?.kill();

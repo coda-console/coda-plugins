@@ -278,7 +278,10 @@ async function input(run, value) {
     const offered = mcpNames(params._meta?.coda?.friendMcpNames);
     for (let offset = 0; offset < offered.length; offset += 8) {
       const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {
-        try { return [name, await run.discover(name)]; } catch { return [name, []]; }
+        try { return [name, await run.discover(name)]; } catch {
+          if (!run.signal.aborted) console.warn('好友会话 MCP 未能在出借端发现工具：' + name);
+          return [name, []];
+        }
       }));
       run.signal.throwIfAborted();
       for (const [name, names] of discovered) {
@@ -337,7 +340,7 @@ async function send(run, message) {
 }
 
 async function discoverTools(server, forward, deadline) {
-  const signal = AbortSignal.any([deadline, AbortSignal.timeout(5000)]), headers = {};
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(10000)]), headers = {};
   const send = async (method, params, id) => {
     const body = JSON.stringify({ ...rpc, method, params, id });
     const response = await forward(JSON.stringify({ server, method: 'POST', headers, body }), signal);

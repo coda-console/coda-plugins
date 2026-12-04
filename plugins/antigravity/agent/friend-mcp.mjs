@@ -3,10 +3,17 @@ import { createInterface } from 'node:readline';
 
 const [url, ...allowed] = process.argv.slice(2);
 const headers = { 'content-type': 'application/json' };
-createInterface({ input: process.stdin }).on('line', line => { void request(line); });
+let initializing = Promise.resolve();
+createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  let message;
+  try { message = JSON.parse(line); } catch { return; }
+  if (!message || typeof message.method !== 'string') return;
+  const sent = initializing.then(() => request(message, line));
+  if (message.method === 'initialize') initializing = sent;
+});
 
-async function request(line) {
-  const message = JSON.parse(line);
+async function request(message, line) {
   try {
     const response = await fetch(url, { method: 'POST', headers, body: line, redirect: 'error' });
     const session = response.headers.get('mcp-session-id');

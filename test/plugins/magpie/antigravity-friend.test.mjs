@@ -76,6 +76,11 @@ createInterface({ input: process.stdin }).on('line', async line => {
       const denied = await mcp('initialize', {}, false, 'other');
       if (denied.status !== 404) process.exit(91);
       result = await mcp('tools/call', { name: 'workflow_run', arguments: {} }, false, 'coda');
+    } else if (command === 'check-plugin-mcp') {
+      await mcp('initialize', { protocolVersion: '2025-03-26' }, false, 'sample');
+      result = await mcp('tools/call', { name: 'sample_write', arguments: {} }, false, 'sample');
+      const error = JSON.parse(result.body).error;
+      if (error) result.body = JSON.stringify({ result: { content: [{ type: 'text', text: error.message }] } });
     } else result = await mcp('tools/call', {name:'workspace__bash', arguments:{command,cwd:'.'}});
     const content = JSON.parse(result.body).result?.content ?? [];
     acp({method:'session/update',params:{sessionId:'agy-session',update:{sessionUpdate:'agent_message_chunk',
@@ -124,7 +129,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   const sessions = [];
   await client('agy-a', async ({ ask, write }) => {
-    const opened = await ask(2, 'session/new', { cwd: path, mcpServers });
+    const opened = await ask(2, 'session/new', { cwd: path, mcpServers: [...mcpServers, { ...mcpServers[0], name: 'sample' }] });
     const { sessionId } = opened;
     sessions.push(sessionId);
     assert.deepEqual(opened.configOptions.map(o => o.currentValue), ['agy-a', 'high', 'manual']);
@@ -139,12 +144,18 @@ createInterface({ input: process.stdin }).on('line', async line => {
       });
       return { requests, updates };
     }
-    assert.deepEqual(opened._meta.coda.friendMcpNames, ['coda']);
+    assert.deepEqual(opened._meta.coda.friendMcpNames, ['coda', 'sample']);
     const output = [];
     await ask(7, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'check-coda-mcp' }] }, frame => {
       if (frame.params?.update?.content?.text) output.push(frame.params.update.content.text);
     });
     assert.match(output.join(''), /workflow_run/);
+    const rejected = await prompt(8, 'check-plugin-mcp', 'deny');
+    assert.deepEqual(rejected.requests.map(call => call.title), ['sample / sample_write']);
+    assert.equal(rejected.updates.at(-1).status, 'failed');
+    const approved = await prompt(9, 'check-plugin-mcp', 'allow');
+    assert.deepEqual(approved.requests.map(call => call.title), ['sample / sample_write']);
+    assert.equal(approved.updates.at(-1).status, 'completed');
     const allowed = await prompt(3, 'printf allowed > allowed.txt; printf result; exit 7', 'allow');
     assert.equal(allowed.requests.length, 1);
     assert.match(allowed.requests[0].rawInput.command, /exit 7/);

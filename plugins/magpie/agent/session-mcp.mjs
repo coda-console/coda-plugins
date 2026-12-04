@@ -5,7 +5,7 @@ import { readFrames } from '@coda-console/protocol/frames';
 const methods = new Set(['initialize', 'ping', 'notifications/initialized', 'notifications/cancelled', 'tools/list', 'tools/call']);
 const reserved = new Set(['workspace', 'controller']);
 const validName = /^[a-zA-Z0-9_-]{1,64}$/;
-const limit = 1024 * 1024;
+const limit = 2 * 1024 * 1024;
 
 const reply = value => ({ status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
 const error = (id, code, message) => reply({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
@@ -13,19 +13,43 @@ const empty = status => ({ status, headers: {}, body: '' });
 
 export function sessionMcp(servers, cwd, signal) {
   const configured = new Map(), running = new Map();
-  for (const server of servers ?? []) {
-    if (!server || typeof server.name !== 'string' || !validName.test(server.name) || reserved.has(server.name) || configured.has(server.name))
-      throw new Error('会话 MCP 服务名称无效、重复或保留');
-    if (typeof server.command === 'string' && server.command) configured.set(server.name, server);
-    if (configured.size > 32) throw new Error('会话 MCP 服务过多');
+  let codaInitialize, overflow = false;
+  for (const server of Array.isArray(servers) ? servers : []) {
+    if (!server || typeof server.command !== 'string' || !server.command) continue;
+    const name = server.name;
+    if (typeof name !== 'string' || !validName.test(name) || reserved.has(name) || configured.has(name)) {
+      console.warn('跳过无效、重名或保留的好友会话 MCP 服务');
+      continue;
+    }
+    if (configured.size >= 32) {
+      if (!overflow) console.warn('好友会话 MCP 服务超过 32 个，其余服务未桥接');
+      overflow = true;
+      if (name !== 'coda') continue;
+      configured.delete([...configured.keys()].at(-1));
+    }
+    configured.set(name, server);
   }
+  const start = server => {
+    const child = open(configured.get(server), cwd, () => {
+      if (running.get(server) === child) running.delete(server);
+    });
+    running.set(server, child);
+    return child;
+  };
   const close = () => {
     for (const process of running.values()) process.close();
     running.clear();
   };
   signal.addEventListener('abort', close, { once: true });
 
-  return { names: [...configured.keys()], close, async request({ server, method, body }, requestSignal) {
+  const retain = names => {
+    for (const server of configured.keys()) {
+      if (names.has(server)) continue;
+      configured.delete(server);
+      running.get(server)?.close();
+    }
+  };
+  return { names: [...configured.keys()], close, retain, async request({ server, method, body }, requestSignal) {
     if (!configured.has(server)) return empty(404);
     if (method === 'GET') return { ...empty(405), headers: { allow: 'POST, DELETE' } };
     if (method === 'DELETE') {
@@ -39,18 +63,32 @@ export function sessionMcp(servers, cwd, signal) {
     const active = AbortSignal.any([signal, requestSignal]);
     active.throwIfAborted();
     let child = running.get(server);
-    if (message.method === 'initialize') {
-      child?.close();
-      child = open(configured.get(server), cwd);
-      running.set(server, child);
-    }
-    if (!child) return error(message.id, -32000, '会话 MCP 尚未初始化');
-    try { return await child.send(message, active); }
-    catch { return error(message.id, -32603, '项目机 MCP 请求失败或已取消'); }
+    try {
+      if (message.method === 'initialize') {
+        child?.close();
+        child = start(server);
+        const result = await child.send(message, active);
+        if (server === 'coda' && JSON.parse(result.body).result) codaInitialize = message;
+        return result;
+      }
+      if (!child && server === 'coda' && codaInitialize && Object.hasOwn(message, 'id')) {
+        child = start(server);
+        const restarting = child;
+        child.ready = (async () => {
+          const result = await restarting.send(codaInitialize, signal);
+          if (!JSON.parse(result.body).result) throw new Error('项目机 MCP 握手失败');
+          await restarting.send({ jsonrpc: '2.0', method: 'notifications/initialized' }, signal);
+        })();
+        child.ready.catch(() => restarting.close());
+      }
+      if (!child) return error(message.id, -32000, '会话 MCP 尚未初始化');
+      await child.ready;
+      return await child.send(message, active);
+    } catch { return error(message.id, -32603, '项目机 MCP 请求失败或已取消'); }
   } };
 }
 
-function open({ command, args = [], env = [] }, cwd) {
+function open({ command, args = [], env = [] }, cwd, onClose) {
   const child = spawn(command, args, { cwd, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
     env: { ...process.env, ...Object.fromEntries(env.map(({ name, value }) => [name, value])) } });
   const pending = new Map();
@@ -60,6 +98,7 @@ function open({ command, args = [], env = [] }, cwd) {
   const close = () => {
     if (closed) return;
     closed = true;
+    onClose();
     for (const request of pending.values()) request.reject(failed);
     pending.clear();
     child.stdin.destroy();
@@ -82,7 +121,10 @@ function open({ command, args = [], env = [] }, cwd) {
         await write({ jsonrpc: '2.0', id: value.id, error: { code: -32601, message: '当前会话不接受服务端回调' } });
         continue;
       }
-      pending.get(value.id)?.resolve(reply(value));
+      const request = pending.get(value.id);
+      if (request?.method === 'initialize' && value.result?.capabilities)
+        value.result.capabilities = Object.hasOwn(value.result.capabilities, 'tools') ? { tools: {} } : {};
+      request?.resolve(reply(value));
     }
   })().catch(close).finally(close);
 
@@ -98,7 +140,7 @@ function open({ command, args = [], env = [] }, cwd) {
     if (pending.has(message.id)) return error(message.id, -32600, '请求 ID 已在使用');
     const wait = Promise.withResolvers();
     wait.promise.catch(() => {});
-    pending.set(message.id, wait);
+    pending.set(message.id, { ...wait, method: message.method });
     const cancel = () => {
       wait.reject(signal.reason);
       void write({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: message.id } }).catch(() => {});

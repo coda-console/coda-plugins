@@ -37,7 +37,8 @@ export async function activate(coda) {
           const names = mcpNames(value.params?._meta?.coda?.friendMcpNames);
           run.names.clear();
           for (const name of names) run.names.add(name);
-          value.params = { ...value.params, _meta: { coda: { friendMcpNames: names } } };
+          const meta = value.params?._meta;
+          value.params = { ...value.params, _meta: { ...meta, coda: { ...meta?.coda, friendMcpNames: names } } };
         }
         await run.child.stdin.write(JSON.stringify(value) + '\n');
       } finally { await frames.return(); }
