@@ -1,8 +1,8 @@
 // 页面把目录里 token-board/usage@1 的记录合成页面要的两块：纯函数，不碰 Coda 的 Node API；页面和单测都加载它
 // （身份展示名取自 WebView 标准库 coda-view://lib/v1/accord.js）。
 //
-// 记录有三种（spec.record）：
 // - usage：一台机器的本机用量（月块日归档的一块，或 48 小时曲线），带作者、sourceId 与弃用的旧来源 ID；
+// - person-usage：没有好友网关且有多组用量时，供空间本人行读取的分人用量；
 // - state：这台的分享状态、本机作者与好友网关给的好友作者；
 // - mirror：好友与自己别的设备的签名记录（kind、id、version、body），各台镜像来的可能是同一条的不同版本。
 // 「我」是各台 usage 的合计（不分作者）。好友榜每个（作者, sourceId）只算一次：有那台本机用量记录的用本机的，否则取各台镜像里
@@ -57,11 +57,12 @@ function aggregate(records, authors, from, to, bucketOf) {
  */
 export function summarize(entries, { from, to, prices = {}, range }) {
   const trend = range && trendBuckets(range, from, to);
-  const states = [], usage = [], mirrors = [];
+  const states = [], usage = [], byPerson = [], mirrors = [];
   for (const entry of entries) {
     const record = entry.spec?.record;
     if (record === 'state') states.push(entry);
     else if (record === 'usage') usage.push(entry);
+    else if (record === 'person-usage') byPerson.push(entry);
     else if (record === 'mirror') mirrors.push(entry.spec);
   }
 
@@ -95,15 +96,20 @@ export function summarize(entries, { from, to, prices = {}, range }) {
 
   const selves = new Set(states.map(({ spec }) => spec.author).filter(Boolean));
   const authors = [...new Set([...selves, ...states.flatMap(({ spec }) => spec.friends)])];
-  const local = new Set(usage.filter(({ spec }) => spec.author).map(({ spec }) => keyOf(spec.author, spec.sourceId)));
-  const retired = new Set(usage.filter(({ spec }) => spec.author).flatMap(({ spec }) => spec.legacy.map(id => keyOf(spec.author, id))));
+  // 桶里的 person 只补给空间里已确认的本人。好友分享仍由签名记录证明。
+  const attributed = [...usage, ...byPerson].flatMap(({ spec }) => {
+    if (spec.record === 'usage' && spec.author) return [spec];
+    return selves.has(spec.person) ? [{ ...spec, author: spec.person }] : [];
+  });
+  const local = new Set(attributed.map(spec => keyOf(spec.author, spec.sourceId)));
+  const retired = new Set(attributed.flatMap(spec => spec.legacy.map(id => keyOf(spec.author, id))));
   const latest = new Map();
   for (const spec of mirrors) {
     const key = keyOf(spec.author, spec.kind, spec.id);
     if (!latest.has(key) || spec.version > latest.get(key).version) latest.set(key, spec);
   }
   const records = [
-    ...usage.filter(({ spec }) => spec.author).map(({ spec }) => asRecord(spec, spec.author, 0)),
+    ...attributed.map(spec => asRecord(spec, spec.author, 0)),
     ...[...latest.values()].filter(spec => {
       const source = keyOf(spec.author, sourceOf(spec.kind, spec.id));
       return !local.has(source) && !retired.has(source) && !withdrawn(spec);

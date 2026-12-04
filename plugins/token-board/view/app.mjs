@@ -245,11 +245,15 @@ function entry(e, color) {
     open ? h('div', { class: 'detail' }, e.models.length ? modelList(e.models, e.totalTokens, e.author, Infinity) : h('p', { class: 'empty' }, '没有模型明细')) : null);
 }
 
-// 页面最下面只写要人处理的提示（读不到记录、打不开好友页、证书过期、同步出错、撤回没完成），没有就什么都不画。
+// 页面最下面只写要人处理的读取、分享与撤回提示。
 function bottom() {
   const lines = [];
   if (loadError) lines.push(`读不到记录：${loadError}`);
   if (openError) lines.push(`打不开好友页：${openError}`);
+  const withoutGateway = states.filter(state => state.share && state.syncState === 'no_gateway').map(state => state.machine);
+  if (withoutGateway.length) lines.push(`${withoutGateway.join('、')} 的用量仅在空间内更新。要向好友分享，请检查对应机器上的好友插件。`);
+  const withoutIdentity = states.filter(state => state.share && state.syncState === 'no_identity').map(state => state.machine);
+  if (withoutIdentity.length) lines.push(`${withoutIdentity.join('、')} 尚无好友身份，暂时无法向好友发布用量。`);
   if (states.some(state => state.share && state.syncState === 'needs_cert')) lines.push('代签证书已过期，打开 Coda 续签后自动补发');
   for (const state of states) if (state.error) lines.push(`${state.machine} 同步出错：${state.error}`);
   // 关了分享，撤回没完成的写原因，出错的写是哪台。

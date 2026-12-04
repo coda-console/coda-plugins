@@ -122,6 +122,18 @@ test('页脚只留要人处理的提示：证书过期、同步出错各一行',
   for (const gone of ['读取中', '不完整', '读不到', '需要更新', '零碎', '身份']) assert.ok(!page.text().includes(gone), gone);
 });
 
+test('开着分享但缺网关或身份时，页脚指出哪台机器无法对外分享', async t => {
+  const { page } = await open(t, [
+    stateOf(X, { syncState: 'no_gateway' }), stateOf(Y, { syncState: 'no_identity' }),
+    stateOf({ id: 'off', name: 'NAS' }, { share: false, syncState: 'disabled' }),
+  ]);
+  const warnings = texts(page, 'warn');
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /Mac.*好友插件/);
+  assert.match(warnings[1], /rig.*好友身份/);
+  assert.ok(warnings.every(line => !line.includes('NAS')));
+});
+
 test('不再声明工具栏：没有 toolbar 声明，也不接 toolbar 事件', async t => {
   for (const entries of [[], [stateOf(X, { author: A }), stateOf(Y, { author: A })], [stateOf(X, { author: A }), stateOf(Y, { author: A, share: false })]]) {
     const { log } = await open(t, entries);

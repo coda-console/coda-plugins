@@ -39,6 +39,10 @@ const SAME_TIMEOUT_MS = 10_000;   // 每一路各自的期限；Magpie 插件自
 const ARCHIVE_DAYS = 32;   // 归档从 32 天前所在的月初起，盖住「近 30 天」
 const MAX_PAGES = 50;
 const SOURCE_ID = /^[^\s/]{1,100}$/;
+const PERSON = /^ed25519:[0-9a-f]{64}$/;
+const usageKey = spec => spec.record === 'person-usage'
+  ? `person-usage/${spec.person}/${spec.kind}/${spec.id}`
+  : `usage/${spec.kind}/${spec.id}`;
 const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, USAGE_RECORD_KIND];
 const message = e => String(e?.message ?? e).slice(0, 200);
 // 找不到网关的几种错：没装、没权限、服务还没就绪。
@@ -125,7 +129,7 @@ class Board {
     this.lastSync = null;        // { state: 'synced' | 'needs_cert' | 'paused' | 'queued' | 'error', author }：哪个作者上次同步成了什么
     this.lastSyncAt = null;
     this.lastError = null;
-    this.local = new Map();      // 本机用量记录的全集：月块日归档与 48 小时曲线，按 `<kind>\0<id>`
+    this.local = new Map();      // 本机用量与按人拆出的用量，键与目录里的记录一致
     this.friends = [];           // 好友网关给的好友作者
     this.mirror = new Map();     // 镜像来的签名记录的全集：`<作者>\0<kind>` → 这一批的 spec
     this.debounce = null;
@@ -256,18 +260,22 @@ class Board {
   async loadRecords() {
     try {
       for (const { spec } of await this.coda.list(KIND, { scope: 'local' })) {
-        if (spec.record === 'usage') this.local.set(`${spec.kind}\0${spec.id}`, spec);
+        if (spec.record === 'usage' || spec.record === 'person-usage') this.local.set(usageKey(spec), spec);
         else if (spec.record === 'mirror') this.mirror.set(`${spec.author}\0${spec.kind}`, [...this.mirror.get(`${spec.author}\0${spec.kind}`) ?? [], spec]);
         else if (spec.record === 'state') this.friends = spec.friends;
       }
     } catch (e) { console.error('Token 消耗榜读不到已有的记录：', message(e)); }
   }
-  // 四种记录各是一份全集，合起来整份交给 `coda.replace`：内容没变的记录宿主不重写。
-  // 这台的状态；本机用量（月块日归档与曲线，只含当前作者与无身份的行）；镜像来的签名记录（好友与自己别的设备）；这台的价格记录（榜单上出现过的型号，型号名集合变了随之重算）。
+  // 本机状态、用量、好友镜像与价格合起来交给 coda.replace，宿主按内容去重。
   items() {
     const state = { record: 'state', share: this.share, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
       error: this.share ? this.lastError : null, withdrawal: this.share ? null : this.withdrawal, author: this.currentAuthor, friends: this.friends };
-    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat()]);
+    const local = [...this.local.values()];
+    const used = usedModels([...local.filter(spec => spec.record === 'usage'), ...[...this.mirror.values()].flat()]);
+    // 设备总量受大小限制折叠了型号时，分人记录可能仍有原名。只补这些型号，避免同一用量重复参与价格表的排序。
+    for (const [model, tokens] of usedModels(local.filter(spec => spec.record === 'person-usage'))) {
+      if (!used.has(model)) used.set(model, tokens);
+    }
     const prices = buildPriceRecord({ used, ...this.prices });
     const supplement = this.modelsDevPrices && buildPriceRecord({
       used: [...used].filter(([name]) => !resolvePrice(name, this.prices.table)),
@@ -275,7 +283,7 @@ class Board {
       resolve: resolveModelsDevPrice,
     });
     return [{ key: 'state', spec: state },
-      ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
+      ...[...this.local].map(([key, spec]) => ({ key, spec })),
       ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),
       { key: 'prices', spec: prices },
       ...(supplement && Object.keys(supplement.models).length ? [{ key: 'prices/models-dev', spec: supplement }] : [])];
@@ -286,13 +294,39 @@ class Board {
     this.writes = next.catch(e => console.error('Token 消耗榜写不进记录：', message(e)));
     return this.writes;
   }
-  // 本机桶里算作当前作者的：有好友网关就按它的身份（没有身份只含无身份的行）；没装好友插件时没有作者可归属，不按身份切。
-  async ownRows(gateway, from, to) {
+  async usageRows(from, to) {
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
-    const buckets = (await this.sameNames(fetched)).reduce((rows, [names, services]) => markSame(rows, names, services), fetched);
-    return gateway ? ownBuckets(buckets, gateway.status.author ?? null) : buckets;
+    return (await this.sameNames(fetched)).reduce((rows, [names, services]) => markSame(rows, names, services), fetched);
   }
-  usageSpec(kind, id, body, author) { return { record: 'usage', kind, id, author, sourceId: this.sourceId, legacy: this.source.legacy, body }; }
+  usageSpecs(rows, identity, now, includeArchive) {
+    const spec = (kind, id, body) => ({ ...identity, kind, id, sourceId: this.sourceId, legacy: this.source.legacy, body });
+    const records = [];
+    if (includeArchive) {
+      for (const [part, body] of Object.entries(buildArchiveBodies(rows))) {
+        records.push(spec(DAY_ARCHIVE_KIND, `${this.sourceId}/${part}`, body));
+      }
+    }
+    const curve = buildTodayBody(rows, { now });
+    if (identity.record === 'usage' || Object.keys(curve.slots).length) records.push(spec(TODAY_CURVE_KIND, this.sourceId, curve));
+    return records;
+  }
+  localUsage(rows, gateway, now, includeArchive) {
+    const author = gateway?.status.author ?? null;
+    const identity = { record: 'usage', author };
+    // 网关明确给出身份时照它筛，网关明确还没有身份时只取无身份桶。
+    if (gateway) return this.usageSpecs(ownBuckets(rows, author), identity, now, includeArchive);
+
+    // 没有网关时，概览保留整台用量。只有一个明确的 person 时直接复用这份总量。
+    const groups = Map.groupBy(rows, row => typeof row.person === 'string' && PERSON.test(row.person) ? row.person : null);
+    const [firstPerson] = groups.keys();
+    if (groups.size === 1 && firstPerson) return this.usageSpecs(rows, { ...identity, person: firstPerson }, now, includeArchive);
+
+    const records = this.usageSpecs(rows, identity, now, includeArchive);
+    for (const [person, buckets] of groups) {
+      if (person) records.push(...this.usageSpecs(buckets, { record: 'person-usage', author: null, person }, now, includeArchive));
+    }
+    return records;
+  }
   // 本机曲线约每分钟重算一次，只查最近 48 小时的桶。
   curveTick() {
     return this.serial(async () => {
@@ -300,8 +334,10 @@ class Board {
       try {
         await this.refreshSource();
         const gateway = await this.gateway(), now = Date.now();
-        const buckets = await this.ownRows(gateway, now - CURVE_HOURS * 3_600_000, now + 1);
-        this.local.set(`${TODAY_CURVE_KIND}\0${this.sourceId}`, this.usageSpec(TODAY_CURVE_KIND, this.sourceId, buildTodayBody(buckets, { now }), gateway?.status.author ?? null));
+        const buckets = await this.usageRows(now - CURVE_HOURS * 3_600_000, now + 1);
+        const curves = this.localUsage(buckets, gateway, now, false);
+        for (const [key, spec] of this.local) if (spec.kind === TODAY_CURVE_KIND) this.local.delete(key);
+        for (const spec of curves) this.local.set(usageKey(spec), spec);
       } catch (e) { console.error('Token 消耗榜算不出曲线：', message(e)); }
       await this.project();
     });
@@ -432,16 +468,15 @@ class Board {
         author = gateway?.status.author ?? null;
         const now = Date.now(), d = new Date(now - ARCHIVE_DAYS * DAY_MS);
         const from = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), sourceId = this.sourceId;
-        // 本机用量记录与发布的都只有这个作者名下的用量：person 是它或无身份的行；别的身份的行不进以它签名的记录。
-        const buckets = await this.ownRows(gateway, from, now + 1);
-        const jobs = [...Object.entries(buildArchiveBodies(buckets)).map(([part, body]) => [DAY_ARCHIVE_KIND, `${sourceId}/${part}`, body]), [TODAY_CURVE_KIND, sourceId, buildTodayBody(buckets, { now })]];
-        this.local = new Map(jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)]));
+        const buckets = await this.usageRows(from, now + 1);
+        const jobs = this.localUsage(buckets, gateway, now, true);
+        this.local = new Map(jobs.map(spec => [usageKey(spec), spec]));
         await this.refreshMirror(gateway);
         if (!this.share || !gateway) return;
         const { certState, pausedKinds = [] } = gateway.status;
         const sent = [];
         let switched = false;
-        for (const [kind, id, body] of jobs) {
+        for (const { kind, id, body } of jobs) {
           let result;
           try { result = await this.coda.call(gateway.ref, 'publish', { kind, id, body }); } catch (e) { result = { state: 'error', error: message(e) }; }
           if (result.state === 'error') this.lastError = `发布 ${id} 失败：${result.error ?? '未知错误'}`;
@@ -455,11 +490,11 @@ class Board {
         if (switched) { this.lastSync = null; this.save('published.json', Object.fromEntries(this.published)); return; }
         // 全是网关已同步过的（没有新记录可发），整体状态看网关自己的证书与暂停情况。
         let state = worst(sent)
-          ?? (!author ? 'no_identity' : certState === 'needs_cert' ? 'needs_cert' : pausedKinds.some(kind => jobs.some(job => job[0] === kind)) ? 'paused' : 'synced');
+          ?? (!author ? 'no_identity' : certState === 'needs_cert' ? 'needs_cert' : pausedKinds.some(kind => jobs.some(job => job.kind === kind)) ? 'paused' : 'synced');
         // 月块拆法变了（整月 ↔ 半月 ↔ 周），同一个月里不再用的旧块逐条（带 id）撤回，免得和新块重复；撤回没确认完成，整体就不是 synced。
         if (state === 'synced') {
-          const months = new Set(jobs.filter(([kind]) => kind === DAY_ARCHIVE_KIND).map(([, id]) => id.split('/')[1].slice(0, 7)));
-          const current = new Set(jobs.map(([kind, id]) => publishedKey(author, kind, id)));
+          const months = new Set(jobs.filter(job => job.kind === DAY_ARCHIVE_KIND).map(job => job.id.split('/')[1].slice(0, 7)));
+          const current = new Set(jobs.map(({ kind, id }) => publishedKey(author, kind, id)));
           const prefix = publishedKey(author, DAY_ARCHIVE_KIND, '');
           const stale = [];
           for (const key of [...this.published.keys()]) {

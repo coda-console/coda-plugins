@@ -4,7 +4,7 @@
   "displayName": "Token 消耗榜",
   "description": "看本机的 Token 用量，并和好友比一比（默认向好友分享，可关闭）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.12.6",
+  "version": "0.12.7",
   "categories": [
     "Skills 与工具"
   ],
@@ -49,10 +49,11 @@
           "required": ["record"],
           "additionalProperties": false,
           "properties": {
-            "record": { "enum": ["usage", "state", "mirror", "prices"] },
+            "record": { "enum": ["usage", "person-usage", "state", "mirror", "prices"] },
             "kind": { "enum": ["coda/token-day", "coda/token-today", "coda/token-usage"] },
             "id": { "type": "string", "minLength": 1, "maxLength": 256 },
             "author": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
+            "person": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
             "sourceId": { "type": "string", "pattern": "^[^\\s/]{1,100}$" },
             "legacy": {
               "type": "array",
@@ -104,10 +105,10 @@
           "oneOf": [
             {
               "title": "本机用量",
-              "description": "这台机器的本机用量：月块日归档的一块（coda/token-day）或 48 小时曲线（coda/token-today），记录体与发给好友的一样（v3）；author 是写它时的好友身份（没有身份为 null），sourceId 是这台的来源 ID，legacy 是换成机器 ID 之前用过的随机 UUID（已弃用的旧来源）。",
+              "description": "这台机器的月块日归档或 48 小时曲线。usage 是设备合计，author 来自本机好友网关。author 为空时，person 表示整份用量在后端桶里明确归属的人。混有多组用量时，person-usage 单列各个有归属的分量，供空间内的本人榜单读取。",
               "required": ["record", "kind", "id", "author", "sourceId", "legacy", "body"],
               "properties": {
-                "record": { "const": "usage" },
+                "record": { "enum": ["usage", "person-usage"] },
                 "kind": { "enum": ["coda/token-day", "coda/token-today"] },
                 "body": {
                   "required": ["v"],
@@ -116,7 +117,11 @@
                   }
                 }
               },
-              "propertyNames": { "enum": ["record", "kind", "id", "author", "sourceId", "legacy", "body"] }
+              "allOf": [
+                { "if": { "required": ["person"] }, "then": { "properties": { "author": { "type": "null" } } } },
+                { "if": { "properties": { "record": { "const": "person-usage" } } }, "then": { "required": ["person"] } }
+              ],
+              "propertyNames": { "enum": ["record", "kind", "id", "author", "person", "sourceId", "legacy", "body"] }
             },
             {
               "title": "这台的状态",

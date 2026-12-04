@@ -9,12 +9,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { buildArchiveBodies, buildTodayBody, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
+import { buildArchiveBodies, buildTodayBody, rangeWindow, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_RULES, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
 import { MODELS_DEV_URL, PRICE_URL, officialTable, priceTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
 import { LITELLM } from './litellm.mjs';
+import { mirrorOf, stateOf } from './boards.mjs';
 
 // 价目表的 fetch 由测试注入（绝不访问真实网络）：每个假宿主一个，默认是离线。
 const fetchers = new WeakMap();
@@ -910,7 +911,7 @@ test('只写当前作者与无身份的行：别的 person 的行不进本机用
   assert.equal(slotsTotal(host.usageRecords().find(spec => spec.kind === todayKind)), 2020, '曲线也一样');
 });
 
-test('读不到身份（没装好友插件）：没有作者可归属，本机用量不按身份切，作者为 null', async t => {
+test('没有好友网关：本机概览保留全部用量，签名作者为空', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
   const host = fake({ state, usage: [tagged(at, AUTHOR), tagged(at, OTHER)] });
@@ -919,6 +920,102 @@ test('读不到身份（没装好友插件）：没有作者可归属，本机�
   await host.boot();
   assert.equal(host.summary(...win()).mine.input, 2000);
   assert.deepEqual(host.usageRecords().map(spec => spec.author), [null, null]);
+});
+
+const entriesOf = host => host.written.map(({ key, spec }) => ({ owner: host.machine, location: host.machine, id: key, spec }));
+const spaceBoard = (entries, range = 'today') => summarize(entries, {
+  ...rangeWindow(range, now), range, prices: { 'gpt-5': [1000, 2000, 100, 100] },
+});
+
+test('空间内同一人的两台机器：无好友网关的用量也计入本人行与曲线', async t => {
+  freeze(t);
+  const at = startOfBucket(now);
+  const mac = fake({ state: mkdir(t), usage: [tagged(at, AUTHOR, { input: 300, turns: 3, reportedTurns: 3 })] });
+  mac.machine = 'mac';
+  activate(mac.coda);
+  await mac.boot();
+  deactivate();
+
+  const rig = fake({ state: mkdir(t), usage: [tagged(at, AUTHOR, { input: 500, turns: 5, reportedTurns: 5 })] });
+  rig.machine = 'rig';
+  rig.gateway = false;
+  activate(rig.coda);
+  await rig.boot();
+  for (const range of ['today', '7d', '30d']) {
+    const { mine, board, trend } = spaceBoard([...entriesOf(mac), ...entriesOf(rig)], range);
+    const self = board.entries.find(row => row.self);
+    assert.deepEqual([mine.input, mine.turns], [800, 8]);
+    assert.deepEqual([self.input, self.turns], [800, 8]);
+    assert.deepEqual([self.cost, self.models[0].input], [mine.cost, 800]);
+    assert.equal(trend.lines.find(line => line.self).cumulative.at(-1), self.totalTokens);
+  }
+  assert.equal(rig.written.some(({ spec }) => spec.record === 'person-usage'), false, '同一人的总量只存一份');
+  assert.equal(rig.state().syncState, 'no_gateway');
+  assert.equal(rig.attempts.length, 0);
+  const legacy = entriesOf(rig).map(({ spec: { person, ...spec }, ...entry }) => ({ ...entry, spec }));
+  const old = spaceBoard([...entriesOf(mac), ...legacy]);
+  assert.deepEqual([old.mine.input, old.board.entries[0].input], [800, 300], '旧版无作者汇总须等来源机器从桶里重算');
+});
+
+test('混用设备按桶归到已确认的本人：概览不双计、匿名不认领、好友不冒充已分享', async t => {
+  freeze(t);
+  const at = startOfBucket(now), old = at - 4 * 86_400_000;
+  const state = mkdir(t);
+  const rig = fake({ state, usage: [
+    tagged(old, AUTHOR, { input: 20 }), tagged(at, AUTHOR, { input: 50 }), tagged(at, FRIEND, { input: 80 }),
+    tagged(at, '', { input: 10 }), tagged(at, 'legacy-person', { input: 4 }),
+  ] });
+  rig.machine = 'rig';
+  rig.gateway = false;
+  activate(rig.coda);
+  await rig.boot();
+  const mac = { id: 'mac', name: 'Mac' };
+  const entries = () => [stateOf(mac, { author: AUTHOR, friends: [FRIEND] }), ...entriesOf(rig),
+    mirrorOf(mac, { author: AUTHOR, kind: todayKind, id: rig.machine, body: buildTodayBody([tagged(at, AUTHOR, { input: 999 })], { now }) })];
+  const { mine, board } = spaceBoard(entries(), '7d');
+  assert.equal(mine.input, 164);
+  assert.deepEqual(board.entries.map(row => [row.author, row.input]), [[AUTHOR, 70]]);
+  assert.equal(board.unshared, 1);
+  const both = spaceBoard([...entries(), stateOf({ id: 'other', name: 'Other' }, { author: FRIEND })], '7d');
+  assert.deepEqual(both.board.entries.map(row => [row.author, row.input]), [[FRIEND, 80], [AUTHOR, 70]]);
+
+  rig.usage = [tagged(at, AUTHOR, { input: 67 }), tagged(old, FRIEND)];
+  await rig.curve();
+  const updated = spaceBoard(entries());
+  assert.deepEqual([updated.mine.input, updated.board.entries[0].input, updated.trend.lines[0].cumulative.at(-1)], [67, 67, 67]);
+  assert.equal(rig.written.some(({ spec }) => spec.record === 'person-usage' && spec.kind === todayKind), false);
+
+  const previous = structuredClone(rig.written);
+  deactivate();
+  const restarted = fake({ state, previous });
+  restarted.machine = 'rig';
+  restarted.gateway = false;
+  restarted.usageFails = true;
+  failUsage(restarted);
+  activate(restarted.coda);
+  await restarted.boot();
+  const fromCache = spaceBoard([stateOf(mac, { author: AUTHOR }), ...entriesOf(restarted)], '7d');
+  assert.equal(fromCache.board.entries[0].input, 87, '首次读桶失败时，原有的分人归档和新曲线都还在');
+});
+
+test('网关存在但尚无身份时，设备汇总和待发队列仍然只含无身份桶', async t => {
+  freeze(t);
+  const at = startOfBucket(now);
+  const rig = fake({ state: mkdir(t), usage: [tagged(at, AUTHOR, { input: 50 }), tagged(at, '', { input: 7 })] });
+  rig.machine = 'rig';
+  rig.author = null;
+  activate(rig.coda);
+  await rig.boot();
+  const { mine, board } = spaceBoard([stateOf({ id: 'mac', name: 'Mac' }, { author: AUTHOR }), ...entriesOf(rig)]);
+  assert.deepEqual([mine.input, board.entries[0].input], [7, 0]);
+  assert.equal(rig.state().syncState, 'no_identity');
+  assert.deepEqual(rig.attempts.map(({ kind, body }) => [kind, body]), [
+    [dayKind, buildArchiveBodies([rig.usage[1]])[monthOf(at)]], [todayKind, buildTodayBody([rig.usage[1]], { now })],
+  ]);
+  rig.author = AUTHOR;
+  await rig.sync();
+  assert.equal(rig.written.some(({ spec }) => spec.record === 'person-usage' || spec.person), false);
+  assert.deepEqual([rig.summary(...win()).mine.input, rig.summary(...win()).board.entries[0].input], [57, 57]);
 });
 
 test('镜像：好友与自己别的设备的记录经网关按作者、按种类翻页读（沿 cursor），不发名片查询；本机自己的不镜像', async t => {
