@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.17.0",
+  "version": "0.17.1",
   "categories": [
     "Skills 与工具"
   ],
@@ -368,6 +368,7 @@
   },
   "files": [
     "main.mjs",
+    "agent-workspace",
     "lib",
     "view",
     "THIRD-PARTY.md"
