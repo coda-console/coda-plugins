@@ -21,9 +21,9 @@ test('everything the locked Codex\'s app-server can say is registered', () => {
 test('what is not registered fails the check, listed', t => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-registry-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const { 'item:sleep': _, 'item:agentMessage.delivery=async': __, 'request:currentTime/read': ___, ...rest } = registry;
+  const { 'item:sleep': _, 'item:agentMessage.delivery=async': __, 'notification:thread/search/partial': ___ , ...rest } = registry;
   writeFileSync(join(dir, 'registry.json'), JSON.stringify(rest));
   const { status, stderr } = check(join(dir, 'registry.json'));
   assert.equal(status, 1);
-  assert.deepEqual(stderr.trim().split('\n').slice(1), ['item:sleep', 'item:agentMessage.delivery=async', 'request:currentTime/read']);
+  assert.deepEqual(stderr.trim().split('\n').slice(1), ['item:sleep', 'item:agentMessage.delivery=async', 'notification:thread/search/partial']);
 });
