@@ -71,6 +71,7 @@
       {
         "name": "friends/session-share@1",
         "title": "好友共享会话",
+        "operations": {},
         "spec": { "type": "object", "additionalProperties": false },
         "status": { "type": "object", "additionalProperties": false },
         "streams": {
