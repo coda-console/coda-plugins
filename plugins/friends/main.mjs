@@ -70,6 +70,10 @@ export async function activate(coda) {
   handles.push(gateway.onAccord(event => machineRecord.onAccord(event)));
   await gateway.start();
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord });
+  if (dir) {
+    claudeProxy = createClaudeProxy(coda, { targets: () => agentGateway.claude(), bridge: () => lending?.id(), refresh: () => agentGateway.refresh() });
+    await claudeProxy.start().catch(error => console.error(`本机好友 Claude 入口没能启动：${error.message}`));
+  }
   agentGateway.start().catch(e => console.error(`好友借给本机的 Agent 没能启动：${e?.message ?? e}`));
   if (dir) {
     await rm(join(dir, 'workspace-relay-v1'), { recursive: true, force: true })
@@ -87,9 +91,7 @@ export async function activate(coda) {
         callerDown = absent ? '不可用：这台没装远程执行插件，好友授给本机的远程执行用不了' : `好友授给本机的远程执行没能启动：${e?.message ?? e}`;
       });
     } catch { caller = null; }
-    claudeProxy = createClaudeProxy(coda, { targets: () => agentGateway.claude(), bridge: () => lending?.id(), refresh: () => agentGateway.refresh() });
-    await claudeProxy.start().catch(error => console.error(`本机好友 Claude 入口没能启动：${error.message}`));
-    lending = createLending(coda, { ...rpc, reverseMcp: claudeProxy.reverseMcp });
+    lending = createLending(coda, { ...rpc, reverseMcp: claudeProxy?.reverseMcp });
     lending.start().catch(e => console.error(`借给好友的 Agent 没能启动：${e?.message ?? e}`));
   }
   for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));

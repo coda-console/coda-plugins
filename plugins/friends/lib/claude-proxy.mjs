@@ -52,10 +52,11 @@ export function createClaudeProxy(coda, { targets, bridge, refresh }) {
       const output = readFrames(upstream.body, { maxBytes: MAX_FRAME });
       const { value: hello } = await output.next();
       if (hello?.ready !== true) throw new Error('出借端 Claude 未就绪');
+      run.opened = true;
       await send({ ready: true });
       const down = (async () => {
         for await (const frame of output) await send({ acp: frame });
-        throw new Error('出借端 Claude 已断开或授权已撤销');
+        throw new Error('会话流已结束');
       })();
       const up = (async () => {
         for await (const frame of receive) {
@@ -71,7 +72,8 @@ export function createClaudeProxy(coda, { targets, bridge, refresh }) {
       })();
       await Promise.race([up, down]);
     } catch (error) {
-      if (!signal.aborted) await send({ error: error.message }).catch(() => {});
+      const reason = run.opened ? `出借端 Claude 已断开或授权已撤销（${error.message}）` : error.message;
+      if (!signal.aborted) await send({ error: reason }).catch(() => {});
     } finally {
       sessions.delete(connection);
       stop.abort(new Error('好友 Claude 会话已结束'));
@@ -122,6 +124,7 @@ export function createClaudeProxy(coda, { targets, bridge, refresh }) {
       const socket = join(directory, 'agent.sock');
       server = createServer(connection => { void serve(connection); });
       await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve); });
+      server.unref();
       await chmod(socket, 0o600);
       const address = join(coda.plugin.state, ADDRESS), temporary = address + '.' + randomUUID();
       await writeFile(temporary, socket, { mode: 0o600 });
