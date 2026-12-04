@@ -6,9 +6,14 @@
 // servers, plugins, tools, commands or agents. On the wire only Coda's own stdio MCP servers reach the CLI, the mode is
 // fixed (set_mode and the mode config option are refused), and what OpenCode asks of Coda is held to the same line: fs
 // and terminal capabilities are stripped both ways, a permission request or an elicitation is answered in place, never
-// a card. The native runtime plugin (runtime/server.mjs, told the allowed server names over the event socket) denies
-// everything before execution but those servers' tools. Any other value of the variable, or none, keeps the session
-// exactly as it was.
+// a card. The native runtime plugin (runtime/server.mjs, told the allowed servers over the event socket) denies
+// everything before execution but those servers' tools — by the registry's own attribution, never by a name's shape.
+// One source the configuration cannot reach stays: the machine's connected integrations (well-known or catalog),
+// whose config documents load from the persistent data directory into every process that shares it, and no switch
+// inside the CLI turns them off — so the plugin reports them in its readiness word, and on such a machine the entry
+// refuses to start the packaged session rather than run beside their servers, plugins and permissions. The manifest no
+// longer declares `packaged`; the line stays for a data directory without connected integrations, verified the same
+// way. Any other value of the variable, or none, keeps the session exactly as it was.
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +22,17 @@ import { modeEnvironment } from './mode-config.mjs';
 import { MANUAL } from './modes.mjs';
 
 export const FIXED_MODE = '封装会话的模式已固定，不能切换';
+// What a packaged session says when the machine's data directory carries connected integrations: their configs cannot be
+// turned off inside the CLI, so the packaged line cannot be held — refuse rather than run beside them.
+export const PACKAGED_INTEGRATIONS = '封装会话拒绝启动：OpenCode 数据目录里有已连接的集成，其配置无法在 CLI 内关闭';
+// What it says when the runtime plugin never confirmed the line (missing plugin, failed setup, none of the three hooks).
+export const PACKAGED_NOT_READY = '封装会话启动失败：运行时插件未就绪（模型清单、权限或执行前钩子未注册成功）';
+// What it says when a session entry's agent cannot be pinned to the fixed one.
+export const PACKAGED_AGENT = '封装会话无法把此会话固定到封装 Agent';
+// How long the entry waits for the plugin's readiness word before failing a packaged startup.
+export const PACKAGED_LINE_TIMEOUT = 30_000;
+// The hooks the runtime plugin must have registered before the entry accepts a session or a prompt.
+export const PACKAGED_LINE_HOOKS = ['session.context', 'permission.evaluate', 'tool.execute.before'];
 
 export const packagedPolicy = (env = process.env) => env.CODA_AGENT_POLICY === 'packaged';
 
@@ -45,9 +61,12 @@ export async function packagedEnvironment(env, fetcher = fetch, services) {
   return first ? inlineConfig(fixed).set('model', literalJSON(first)) : fixed;
 }
 
-const OPENINGS = ['session/new', 'session/load', 'session/resume', 'session/fork'];
+// The session entries a packaged session takes — each one is held to the same line, and each one's response is only
+// answered once the CLI actually holds the fixed agent (packagedSessionEntry below).
+export const SESSION_OPENINGS = ['session/new', 'session/load', 'session/resume', 'session/fork'];
+const OPENINGS = SESSION_OPENINGS;
 const isResult = message => 'id' in message && !('method' in message);
-const refusal = message => ({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: FIXED_MODE } });
+const refusal = (message, message_text) => ({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: message_text } });
 
 // The MCP servers a packaged session takes from the entry: Coda's stdio ones alone. HTTP and SSE servers are dropped
 // before the CLI ever sees them; anything else in the list is not an MCP server to run.
@@ -57,15 +76,15 @@ export const stdioServers = servers => (Array.isArray(servers) ? servers : []).f
 // What Coda asks a packaged entry: held to the fixed line before it reaches the CLI.
 // `state` (the entry's): `{ modeOptions: Set }` — the config option ids that switch the agent/mode, as the CLI listed them.
 export function packagedFromCoda(message, state) {
-  if ('id' in message && message.method === 'session/set_mode') return { coda: refusal(message) };
+  if ('id' in message && message.method === 'session/set_mode') return { coda: refusal(message, FIXED_MODE) };
   if ('id' in message && message.method === 'session/set_config_option' && state.modeOptions.has(message.params?.configId))
-    return { coda: refusal(message) };
+    return { coda: refusal(message, FIXED_MODE) };
   if (message.method === 'initialize') return { agent: stripClientCapabilities(message) };
   if (OPENINGS.includes(message.method)) {
     const kept = stdioServers(message.params?.mcpServers);
     return {
       agent: kept === message.params?.mcpServers ? message : { ...message, params: { ...message.params, mcpServers: kept } },
-      servers: kept.map(server => server.name).filter(name => typeof name === 'string' && name),
+      servers: kept,
     };
   }
   return { agent: message };
@@ -95,6 +114,45 @@ export function packagedFromAgent(message, state) {
   return { agent: message };
 }
 
+// The readiness word the runtime plugin sends (runtime/server.mjs): the line is held only when the three hooks are
+// registered and the machine's connected integrations — which no switch turns off — are none. Anything else refuses the
+// packaged session: their integrations named, or the word itself broken.
+export function packagedVerdict(report) {
+  if (!report || typeof report !== 'object' || Array.isArray(report))
+    return { refusal: PACKAGED_NOT_READY };
+  if (Array.isArray(report.connections) && report.connections.length)
+    return { refusal: PACKAGED_INTEGRATIONS };
+  const hooks = Array.isArray(report.hooks) ? report.hooks : [];
+  if (!PACKAGED_LINE_HOOKS.every(hook => hooks.includes(hook)) || !Array.isArray(report.connections))
+    return { refusal: PACKAGED_NOT_READY };
+  return {};
+}
+
+// The session a session entry speaks of: the one it creates (new, fork) or the one its request named (load, resume).
+export function packagedSessionEntry(method, params, result) {
+  if (!OPENINGS.includes(method) || !result || typeof result !== 'object') return null;
+  const sessionId = typeof result.sessionId === 'string' ? result.sessionId
+    : typeof params?.sessionId === 'string' ? params.sessionId : null;
+  const mode = (Array.isArray(result.configOptions) ? result.configOptions : [])
+    .find(option => option?.category === 'mode');
+  if (!sessionId || !mode || typeof mode.currentValue !== 'string') return null;
+  return { sessionId, currentValue: mode.currentValue };
+}
+
+// A session entry's response, told the agent is now the fixed one: the mode option's current value the CLI will show
+// the next time it lists it. What Coda sees is what the CLI holds.
+export function packagedFixedResponse(message) {
+  const mode = (Array.isArray(message.result?.configOptions) ? message.result.configOptions : [])
+    .find(option => option?.category === 'mode');
+  if (!mode || mode.currentValue === MANUAL) return message;
+  const configOptions = (Array.isArray(message.result.configOptions) ? message.result.configOptions : [])
+    .map(option => option === mode ? { ...option, currentValue: MANUAL } : option);
+  return { ...message, result: { ...message.result, configOptions } };
+}
+
+// The entry's cleanup of the packaged config directory, when the process ends.
+export const removeConfigDir = directory => rm(directory, { recursive: true, force: true }).catch(() => {});
+
 // `capabilities` (a record): without the fs and terminal facilities a client could otherwise offer the model.
 function withoutFsTerminal(capabilities) {
   if (!('fs' in capabilities) && !('terminal' in capabilities)) return capabilities;
@@ -116,6 +174,3 @@ function stripClientCapabilities(message) {
   delete kept.auth;
   return { ...message, params: { ...message.params, clientCapabilities: kept } };
 }
-
-// The entry's cleanup of the packaged config directory, when the process ends.
-export const removeConfigDir = directory => rm(directory, { recursive: true, force: true }).catch(() => {});
