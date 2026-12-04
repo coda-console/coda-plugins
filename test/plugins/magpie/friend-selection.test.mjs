@@ -41,6 +41,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params } = frame.acp;
   if (method === 'session/prompt') {
     if (params.sessionId !== remoteId) throw Error('prompt sent with the controller session ID');
+    acp({ method: 'session/update', params: { sessionId: remoteId, update: { sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'model', category: 'model', currentValue: 'claude-fixture' },
+        { id: 'mode', category: 'mode', currentValue: 'dontAsk' }] } } });
     acp({ method: 'session/update', params: { sessionId: remoteId, update: { sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: 'hello' } } } });
     return acp({ id, result: { stopReason: 'end_turn' } });
@@ -116,6 +119,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     client.send({ id: choice.id, result: { action: 'accept', content: { friend: targets[1].id } } });
     const configured = await client.next(frame => frame.params?.update?.sessionUpdate === 'config_option_update');
     assert.equal(configured.params.update.configOptions[0].currentValue, 'claude-fixture');
+    const mode = await client.next(frame => frame.params?.update?.sessionUpdate === 'config_option_update');
+    assert.equal(mode.params.update.configOptions.find(option => option.category === 'mode').currentValue, 'manual');
     const got = await client.next(frame => frame.params?.update?.sessionUpdate === 'agent_message_chunk');
     assert.equal(got.params.sessionId, sessionId);
     assert.equal((await client.response(4)).result.stopReason, 'end_turn');

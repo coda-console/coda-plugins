@@ -116,7 +116,6 @@ provider 和账号在 Magpie 里加：Mac 打开 magpie.app，或在终端里 `m
 | 设置 | 默认 | 内容 |
 | --- | --- | --- |
 | `magpie.accountDiscovery`（读取 Agent 自己的登录） | 开 | 开着时 Magpie 读这台机器上 Codex（`~/.codex/auth.json` 与钥匙串）、Claude Code、Gemini、Copilot、Cursor 等自己的登录，把它们的订阅作为模型提供。关掉后一个都不读，只用在 Magpie 里以 API Key 添加的服务；它存下的登录副本留着，再打开就回来。Magpie 只有这一个总开关，不能只关某一家 |
-| `magpie.borrowedClaudeGateway`（Claude 借用网关） | 空 | 专用于借用的本机 Magpie 入口。留空就不提供「Magpie · Claude 借用（本机）」 |
 | `magpie.modelNames`（指定请求型号的底层型号） | 空表 | 一行一个：行名是请求的模型 ID（如 `group/ds-flash`），值是底层型号名（如 `deepseek-v4.1-flash`）；写明的优先于自动推导，值与行名相同表示不归并，见[同型号映射](#同型号映射) |
 
 `magpie.accountDiscovery` 就是 Magpie 的「Settings › Privacy › Subscription accounts」（`magpie accounts discovery on|off`）。设置动作每次运行都按这里写进 Magpie，

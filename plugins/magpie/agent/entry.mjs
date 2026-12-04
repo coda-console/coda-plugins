@@ -94,7 +94,13 @@ async function run() {
           continue;
         }
         if (!('method' in value) && value.id === prompt) { prompt = undefined; cancel(); }
-        await reply(replaceSession(value, remoteSession, sessionId));
+        const message = replaceSession(value, remoteSession, sessionId);
+        const update = message.method === 'session/update' && message.params?.update;
+        // Coda's mode describes the local approval gate, not the lender SDK's mode.
+        if (update?.sessionUpdate === 'current_mode_update') continue;
+        if (update?.sessionUpdate === 'config_option_update')
+          message.params = { ...message.params, update: withMode(update) };
+        await reply(message);
       }
       throw new Error('出借端 Claude 已断开');
     } catch (error) {
