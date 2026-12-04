@@ -26,6 +26,7 @@ import { ADAPTER, frameOf, replay } from '../../../plugins/friends/lib/workspace
 import { WorkspaceCache } from '../../../plugins/friends/lib/workspace-cache.mjs';
 import { IncomingWorkspaceRelay } from '../../../plugins/friends/lib/workspace-relay-in.mjs';
 import { apply, baseline, decode, digestOf, packageFor } from '../../../plugins/friends/agent-workspace/directory-mirror.mjs';
+import { rememberOrigin } from '../../../plugins/friends/agent-workspace/relay-origin.mjs';
 import { fileResponse, pushedBody, ranged } from './agent-streams.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
@@ -176,14 +177,14 @@ async function holder(t, net, relay = null) {
 
 // 借用的一台 `me`：真实的社交网关与借用端网关；它的好友流开到网络里对应通道那台，以宿主核过的好友身份进去（那台给了 `base` 的，经真实 HTTP 到它）。
 // `friends`：这台的好友表。
-async function borrower(t, net, me, friends, adapter = null) {
+async function borrower(t, net, me, friends, adapter = null, { adapterConfigured = true } = {}) {
   const accord = accordOf(net, me, friends), opened = [];
   const host = createMockCoda({ plugin: { id: 'friends', state: null, protocols: manifest.contributes.protocols }, protocols: [AGENT_GATEWAY_PROTOCOL] });
   const coda = { ...host.coda, get: async ref => (ref.kind === ACCORD ? accord.get() : host.coda.get(ref)), query: accord.query, call: accord.call,
-    list: async (kind, options) => kind === ADAPTER && adapter ? [{ id: 'adapter', local: true, status: { available: true } }] : host.coda.list(kind, options),
+    list: async (kind, options) => kind === ADAPTER && adapter ? [{ id: 'adapter', local: true, status: { available: adapterConfigured } }] : host.coda.list(kind, options),
     watch: async (kind, listener, options) => (kind === ACCORD ? accord.watch(kind, listener) : host.coda.watch(kind, listener, options)),
     openStream: async (ref, name, { suffix, search, body, headers, signal }) => {
-      if (ref.kind === ADAPTER && adapter) return adapter(name, body, signal);
+      if (ref.kind === ADAPTER && adapter) return adapter(name, body, signal, headers);
       assert.deepEqual([ref, name], [{ kind: ACCORD, id: 'local' }, 'friend']);
       const [channel, scope, kind, id, streams, stream] = suffix.slice(1).split('/').map(decodeURIComponent);
       opened.push({ channel, scope, kind, id, stream, params: Object.fromEntries(new URLSearchParams(search)), contentType: headers?.['content-type'], ...(headers?.range ? { range: headers.range } : {}) });
@@ -226,18 +227,19 @@ test('52 MiB Claude workspace travels as one encrypted object, restores from cac
     fetched.push(url.pathname);
     return new Response(objects.get(url.pathname.slice(1)));
   } });
-  const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], async (operation, body) => {
+  const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], async (operation, body, _signal, headers) => {
     if (operation === 'drop') {
       objects.delete(JSON.parse(body).id);
       return new Response(null, { status: 204 });
     }
     assert.equal(operation, 'put');
+    assert.equal(headers['x-coda-workspace-repository'], 'project/private');
     const id = randomUUID();
     sent.push(body.length);
     objects.set(id, body);
     assert.throws(() => decode(Buffer.from(body).toString()));
     return Response.json({ id, url: origin + '/' + id });
-  });
+  }, { adapterConfigured: false });
   const source = await tempDir(t), size = 52 * 1024 * 1024, count = 2320;
   for (let i = 0; i < count; i += 20) {
     const d = join(source, 'files-' + i);
@@ -261,7 +263,10 @@ test('52 MiB Claude workspace travels as one encrypted object, restores from cac
       if (frame.type === 'request') current = [];
       if (frame.type === 'files') current.push(Buffer.from(frame.bytes, 'base64'));
       if (frame.type === 'ready') {
-        assert.equal(apply(work, decode(Buffer.concat(current).toString()), []).applied, true);
+        const plain = Buffer.concat(current).toString();
+        assert.equal(plain.includes('project/private'), false);
+        assert.equal(Object.hasOwn(JSON.parse(plain), 'relayOrigin'), false);
+        assert.equal(apply(work, decode(plain), []).applied, true);
         channel.enqueue(Buffer.from(JSON.stringify({ method: 'coda/shell', codaShell: { type: 'end', id: frame.id } }) + '\n'));
       }
       return new Response(null, { status: 204 });
@@ -269,7 +274,9 @@ test('52 MiB Claude workspace travels as one encrypted object, restores from cac
     const out = await b.open('acp-out', { target, participant: PARTICIPANT, connection }, { signal: stop.signal });
     const reader = out.body.getReader();
     const ack = reader.read();
-    const text = packageFor(source, []).slice(0, -1) + `,"relayProject":"${project}"}`;
+    const relayOrigin = rememberOrigin(await tempDir(t), project, 'project/private');
+    assert.ok(relayOrigin);
+    const text = packageFor(source, []).slice(0, -1) + `,"relayProject":"${project}","relayOrigin":"${relayOrigin}"}`;
     await replay(line => b.open('acp-in', { target, connection }, { body: line, signal: stop.signal }), randomUUID(), text, stop.signal);
     assert.equal(frameOf(Buffer.from((await ack).value)).type, 'end');
     assert.equal(digestOf(baseline(work)), digestOf(baseline(source)));
@@ -301,7 +308,7 @@ test('52 MiB Claude workspace travels as one encrypted object, restores from cac
   await assert.rejects(openBridge(B, { phase: 'hello' }), { code: 'forbidden' });
 });
 
-test('an older Claude lender gets the original mirror frames and never uses the configured relay adapter', async t => {
+test('an older Claude lender gets direct mirror frames without the local repository candidate', async t => {
   const net = network(), h = await holder(t, net);
   const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], () => assert.fail('old peers must not call an adapter'));
   await h.self['agents.grant']({ machine: B, agent: CLAUDE });
@@ -309,11 +316,54 @@ test('an older Claude lender gets the original mirror frames and never uses the 
   const target = (await targetsOf(b))[0].id, connection = randomUUID();
   const out = await b.open('acp-out', { target, participant: PARTICIPANT, connection });
   const abort = new AbortController();
+  const project = '1'.repeat(64);
+  const relayOrigin = rememberOrigin(await tempDir(t), project, 'project/private');
+  assert.ok(relayOrigin);
+  const text = JSON.stringify({ relayProject: project, relayOrigin });
   await replay(line => b.open('acp-in', { target, connection }, { body: line, signal: abort.signal }), randomUUID(),
-    '{"old":true}', abort.signal);
+    text, abort.signal);
   assert.deepEqual(h.lend.opened.map(call => call.name), ['acp-out', 'acp-in', 'acp-in', 'acp-in']);
   assert.deepEqual(h.lend.opened.slice(1).map(call => frameOf(call.body).type), ['request', 'files', 'ready']);
+  assert.deepEqual(JSON.parse(Buffer.from(frameOf(h.lend.opened[2].body).bytes, 'base64')), { relayProject: project });
   await out.body.cancel();
+});
+
+test('unavailable GitHub routing falls back directly and keeps the candidate on the borrower', async t => {
+  const workspace = await tempDir(t), project = '2'.repeat(64);
+  await writeFile(join(workspace, 'file'), Buffer.alloc(4 * 1024 * 1024, 42));
+  const change = packageFor(workspace, []);
+  for (const status of [null, 422, 503]) {
+    const net = network(), h = await holder(t, net, { fetchFile: () => assert.fail('direct fallback never downloads') });
+    let puts = 0;
+    const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], status ? (operation, _body, _signal, headers) => {
+      puts++;
+      assert.equal(operation, 'put');
+      assert.equal(headers['x-coda-workspace-repository'], 'project/private');
+      return new Response(null, { status });
+    } : null, { adapterConfigured: false });
+    await h.self['agents.grant']({ machine: B, agent: CLAUDE });
+    await until(async () => (await targetsOf(b)).length === 1, 'directory reached borrower');
+    const target = (await targetsOf(b))[0].id, connection = randomUUID(), stop = new AbortController();
+    const out = await b.open('acp-out', { target, participant: PARTICIPANT, connection }, { signal: stop.signal });
+    const relayOrigin = rememberOrigin(await tempDir(t), project, 'project/private');
+    assert.ok(relayOrigin);
+    const initial = change.slice(0, -1) + `,"relayProject":"${project}","relayOrigin":"${relayOrigin}"}`;
+    try {
+      await replay(line => b.open('acp-in', { target, connection }, { body: line, signal: stop.signal }), randomUUID(), initial, stop.signal);
+      const frames = h.lend.opened.slice(1).map(call => frameOf(call.body));
+      assert.equal(frames[0].type, 'request');
+      assert.equal(frames.at(-1).type, 'ready');
+      const text = Buffer.concat(frames.slice(1, -1).map(frame => Buffer.from(frame.bytes, 'base64'))).toString();
+      assert.equal(Object.hasOwn(JSON.parse(text), 'relayOrigin'), false);
+      assert.equal(text.includes('project/private'), false);
+      assert.equal(decode(text).puts[0].path, 'file');
+      assert.equal(puts, Number(Boolean(status)));
+      assert.ok(b.logs.some(line => line.includes('使用好友直传') && !line.includes('project/private')));
+    } finally {
+      await out.body.cancel();
+      stop.abort();
+    }
+  }
 });
 
 test('an expired download clears the uploaded ciphertext and leaves no lender cache or local ACP frames', { timeout: 15_000 }, async t => {

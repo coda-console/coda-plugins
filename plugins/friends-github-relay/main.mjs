@@ -68,13 +68,15 @@ export async function activate(coda) {
   }
   async function put(request, ctx) {
     if (!ownCaller(ctx.caller)) return new Response(null, { status: 403 });
-    if (!repo || writes >= 3 || !request.body) return new Response(null, { status: 503 });
-    const repository = repo, id = randomUUID(), tag = PREFIX + id, stop = AbortSignal.any([ctx.signal, lifetime.signal]);
+    const repository = repo || request.headers.get('x-coda-workspace-repository');
+    if (!repository || !validRepo(repository)) return new Response(null, { status: 422 });
+    if (writes >= 3 || !request.body) return new Response(null, { status: 503 });
+    const id = randomUUID(), tag = PREFIX + id, stop = AbortSignal.any([ctx.signal, lifetime.signal]);
     let dir, release, complete = false, phase = '核对仓库权限';
     writes++;
     try {
       const permission = JSON.parse(await call(['api', `repos/${repository}`, '--jq', '{private, push:.permissions.push}'], stop));
-      if (permission.private !== true || permission.push !== true) throw new Error('需要可写的私有仓库');
+      if (permission.private !== true || permission.push !== true) return new Response(null, { status: 422 });
       phase = '接收密文';
       dir = await mkdtemp(join(tmpdir(), 'coda-friend-workspace-'));
       const asset = join(dir, 'workspace.enc'), size = await saveCiphertext(request.body, asset, stop);
@@ -98,13 +100,17 @@ export async function activate(coda) {
       complete = true;
       return Response.json({ id, url: url.href });
     } catch {
+      if (phase === '核对仓库权限' && !stop.aborted) return new Response(null, { status: 422 });
       // CLI traces may contain a live signed URL. Keep them out of all diagnostics.
       console.error(`GitHub 中转：${phase}失败，请检查账号与私有仓库设置`);
       return new Response(null, { status: 502 });
     } finally {
       writes--;
       if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
-      if (release && !complete) await deleteRelease(repository, release, AbortSignal.timeout(10_000)).catch(report);
+      if (release && !complete) await deleteRelease(repository, release, AbortSignal.timeout(10_000)).catch(() => {
+        owned.set(id, { repository, release, expires: 0 });
+        report();
+      });
     }
   }
   async function drop(request, ctx) {

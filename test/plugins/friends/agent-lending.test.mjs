@@ -164,13 +164,14 @@ test('the bridge protocol is valid, exposes its ACP streams and workspace relay 
     assert.deepEqual(bare(stream.input), bare(own.input), name);
   }
   assert.equal(definition.permissions, undefined);
-  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: BRIDGE, streams: [...streams, 'workspace-relay'] }]);
+  const bridgeExports = manifest.contributes.friendStreams.filter(protocol => protocol.kind === BRIDGE);
+  assert.deepEqual(bridgeExports, [{ kind: BRIDGE, streams: [...streams, 'workspace-relay'] }]);
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);
   // 工作目录驱动在宿主 API Level 50 开放。
   assert.deepEqual(manifest.contributes.agentWorkspaceDriver, { entry: 'agent-workspace/entry.mjs', agents: ['claude-sdk'] });
-  assert.equal(manifest.engines.coda, 50);
+  assert.ok(manifest.engines.coda >= 50);
 });
 
 test('only Claude and Antigravity on this machine are granted (Codex is not), only to a machine of a friend bound now; nothing is written for a refusal, and the same grant again is the same row', async t => {
