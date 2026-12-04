@@ -3,7 +3,7 @@
 // 价格表 `{ "<键>": [input, output, cacheRead, cacheWrite] }`，单位是每百万 Token 的美元；键是 LiteLLM 的键（`claude-opus-5-5`、`gemini/gemini-4-neon`）。
 // 价格记录（协议 token-board/usage@1 的 record: 'prices'）是各台按榜单上出现过的型号名查出来的一小份：`models` 的键是型号名（lib/usage.mjs 的 modelName）。
 
-import { DAY_ARCHIVE_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
+import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
 
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
@@ -145,7 +145,7 @@ const MODEL_ALIASES = {
   'kimi-code/kimi-for-coding-highspeed': 'kimi-k2.7-code-highspeed',
   'kimi-code/k3': 'moonshot/kimi-k3',
   'kimi-code/k3-256k': 'moonshot/kimi-k3',
-  'kimi-code/k3.1-pro': 'moonshot/kimi-k3.1-pro',
+  'kimi-code/k3.1-pro': KIMI_K31_PRO,
   'kimi-code/k3.1-pro-highspeed': 'moonshot/kimi-k3.1-pro-highspeed',
 };
 
@@ -171,7 +171,10 @@ export function usedModels(records) {
     const rows = record.kind === DAY_ARCHIVE_KIND ? (readArchiveRecord(record)?.days ?? []).flatMap(day => day.rows)
       : record.kind === TODAY_CURVE_KIND ? (readTodayRecord(record)?.slots ?? []).flatMap(slot => slot.rows)
         : record.kind === USAGE_RECORD_KIND ? (readUsageRecord(record, { from: -Infinity, to: Infinity })?.rows ?? []) : [];
-    for (const row of rows) used.set(modelName(row), (used.get(modelName(row)) ?? 0) + row.input + row.output + row.cacheRead + row.cacheWrite);
+    for (const row of rows) {
+      const name = modelName(row);
+      used.set(name, (used.get(name) ?? 0) + row.input + row.output + row.cacheRead + row.cacheWrite);
+    }
   }
   return used;
 }
@@ -195,14 +198,17 @@ export function buildPriceRecord({ used, table, source, fetchedAt, resolve = res
   return { record: 'prices', source, fetchedAt, models: Object.fromEntries(kept.sort((a, b) => (a.name < b.name ? -1 : 1)).map(({ name, price }) => [name, price])) };
 }
 
-/** 各台的价格记录合成一张 `{ 型号名: 价格 }`：同名型号按 LiteLLM、内置、Models.dev 的顺序取，同来源的取 fetchedAt 最新的。 */
+/** 各台的价格记录合成一张 `{ 型号名: 价格 }`：按 LiteLLM、内置、Models.dev 的顺序取，同来源取最新，同时间优先取归并名下的价格。 */
 export function mergePrices(records) {
   const best = new Map();
   for (const { source, fetchedAt, models } of records) {
-    const rank = [['models.dev', 'builtin', 'litellm'].indexOf(source), fetchedAt ?? 0];
+    const priority = ['models.dev', 'builtin', 'litellm'].indexOf(source), at = fetchedAt ?? 0;
     for (const [name, price] of Object.entries(models)) {
-      const old = best.get(name)?.rank;
-      if (!old || rank[0] > old[0] || (rank[0] === old[0] && rank[1] > old[1])) best.set(name, { rank, price });
+      // 已发布的旧价格记录仍可能以原请求 ID 为键。
+      const key = canonicalModelName(name), canonical = key === name, old = best.get(key);
+      if (!old || priority > old.priority || (priority === old.priority && (at > old.at || (at === old.at && canonical && !old.canonical)))) {
+        best.set(key, { priority, at, canonical, price });
+      }
     }
   }
   return Object.fromEntries([...best].map(([name, { price }]) => [name, price]));

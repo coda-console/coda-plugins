@@ -19,3 +19,8 @@ test('别的型号没有通行短名：只去前缀和日期，其余原样；�
   };
   for (const [model, short] of Object.entries(cases)) assert.equal(shortModel(model), short, model);
 });
+
+test('Kimi K3.1 Pro 的短名保留 Kimi 品牌', () => {
+  assert.equal(shortModel('moonshot/kimi-k3.1-pro'), 'Kimi K3.1 Pro');
+  assert.equal(shortModel('moonshot/kimi-k3.1-pro-highspeed'), 'kimi-k3.1-pro-highspeed');
+});
