@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { OFFICIAL_PROVIDERS, buildPriceRecord, costOf, mergePrices, officialTable, priceTable, resaleTable, resolvePrice, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
+import { OFFICIAL_PROVIDERS, buildPriceRecord, costOf, mergePrices, officialTable, priceTable, resaleTable, resolveModelsDevPrice, resolvePrice, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
-import { buildArchiveBodies, buildTodayBody } from '../../../plugins/token-board/lib/usage.mjs';
+import { buildArchiveBodies, buildTodayBody, modelName } from '../../../plugins/token-board/lib/usage.mjs';
 import { A, B, DAY, NOW, X, Y, bucket, mirrorToday, stateOf, usageOf } from './boards.mjs';
 import { LITELLM } from './litellm.mjs';
 
@@ -217,6 +217,16 @@ test('resolvePrice ⑤：计价别名指向的 Moonshot 键缺失时，不落到
   const others = { 'deepseek/kimi-k3': [8, 8, 8, 8], 'deepseek/kimi-k3.1-pro-highspeed': [7, 7, 7, 7] };
   for (const name of ['kimi-code/k3', 'kimi-code/k3-256k', 'kimi-code/k3.1-pro-highspeed']) {
     assert.equal(resolvePrice(name, others), null, name);
+  }
+});
+
+test('Kimi K3.1 Pro 在缺 Moonshot 报价时保持未计价', () => {
+  const table = { 'deepseek/kimi-k3.1-pro': [9, 9, 9, 9] };
+  assert.equal(resolvePrice('moonshot/kimi-k3.1-pro', table), null);
+  for (const asked of ['kimi-code/k3.1-pro', 'opencode-go/kimi-k3.1-pro']) {
+    const name = modelName({ asked });
+    assert.equal(resolvePrice(name, table), null, asked);
+    assert.equal(resolveModelsDevPrice(name, table), null, asked);
   }
 });
 

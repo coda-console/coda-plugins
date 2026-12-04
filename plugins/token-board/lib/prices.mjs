@@ -3,7 +3,7 @@
 // 价格表 `{ "<键>": [input, output, cacheRead, cacheWrite] }`，单位是每百万 Token 的美元；键是 LiteLLM 的键（`claude-opus-5-5`、`gemini/gemini-4-neon`）。
 // 价格记录（协议 token-board/usage@1 的 record: 'prices'）是各台按榜单上出现过的型号名查出来的一小份：`models` 的键是型号名（lib/usage.mjs 的 modelName）。
 
-import { DAY_ARCHIVE_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
+import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
 
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
@@ -156,6 +156,8 @@ const MODEL_ALIASES = {
  * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。
  */
 export function resolvePrice(name, table, providers = OFFICIAL_PROVIDERS) {
+  // K3.1 Pro 的归并名也是 Moonshot 的报价键，缺价时不借用其他厂商的同名报价。
+  if (name === KIMI_K31_PRO) return Object.hasOwn(table, name) ? table[name] : null;
   return lookup(name, table, providers)
     ?? (DATE_SUFFIX.test(name) ? lookup(name.replace(DATE_SUFFIX, ''), table, providers) : null)
     ?? (Object.hasOwn(MODEL_ALIASES, name) && Object.hasOwn(table, MODEL_ALIASES[name]) ? table[MODEL_ALIASES[name]] : null);
