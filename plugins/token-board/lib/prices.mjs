@@ -73,14 +73,18 @@ const indexes = new WeakMap();
 function indexOf(table) {
   let found = indexes.get(table);
   if (found) return found;
-  found = new Map();
+  const byTail = new Map(), byKey = new Map();
   for (const key of Object.keys(table)) {
+    const foldedKey = fold(key), same = byKey.get(foldedKey);
+    if (same) same.push(key);
+    else byKey.set(foldedKey, [key]);
     const tail = fold(bareOf(key));
     if (!tail) continue;
-    const list = found.get(tail);
+    const list = byTail.get(tail);
     if (list) list.push(key);
-    else found.set(tail, [key]);
+    else byTail.set(tail, [key]);
   }
+  found = { byTail, byKey };
   indexes.set(table, found);
   return found;
 }
@@ -95,8 +99,16 @@ function rankOf(key, queryTail) {
 
 function lookup(name, table) {
   if (Object.hasOwn(table, name)) return table[name];
+  const index = indexOf(table);
+  // 完整键只差大小写时仍是这一条，不能落到别家同名的裸型号上（dashscope/GLM-5.2 不能改用 zai 的价）。
+  const sameKey = index.byKey.get(fold(name));
+  if (sameKey) {
+    const folded = fold(name);
+    const key = sameKey.find(item => item === folded) ?? sameKey.slice().sort()[0];
+    return table[key];
+  }
   const queryTail = bareOf(name);
-  const keys = indexOf(table).get(fold(queryTail));
+  const keys = index.byTail.get(fold(queryTail));
   if (!keys) return null;
   let best = null, bestRank = Infinity;
   for (const key of keys) {
@@ -122,7 +134,7 @@ const MODEL_ALIASES = {
 
 /**
  * 型号名 → `[input, output, cacheRead, cacheWrite]`（每百万 Token 美元）；查不到是 null，不猜。依次试，命中就停：
- * ① 精确匹配表里的键；② 取最后一个 `/` 之后的型号名，对上各家键里已经写下的同一段（大小写不同算同一个；
+ * ① 精确匹配表里的键，大小写不同的同一条完整键也算命中；② 取最后一个 `/` 之后的型号名，对上各家键里已经写下的同一段（大小写不同算同一个；
  *    多家都写了时按 OFFICIAL_PROVIDERS 的顺序，没有前缀的官方键次之）；③ 去掉日期后缀后再来一遍 ①～②；
  * ④ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～②）。
  * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。

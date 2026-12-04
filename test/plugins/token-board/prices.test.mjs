@@ -117,6 +117,16 @@ test('resaleTable：同一家转售商按区域报的多条先合成一家（每
   assert.deepEqual(resaleTable(two, {}), { 'amazon.titan-text-lite-v1': [0.2, 0.25, 0.03, 0] }, '两家：各取一条再取中位数');
 });
 
+test('resolvePrice：只改完整键的大小写仍是这一条，不落到别家的同名型号', () => {
+  const builtin = JSON.parse(readFileSync(new URL('../../../plugins/token-board/lib/prices-builtin.json', import.meta.url), 'utf8'));
+  assert.deepEqual(resolvePrice('dashscope/glm-5.2', builtin), [1.4, 4.4, 0.28, 0]);
+  assert.deepEqual(resolvePrice('dashscope/GLM-5.2', builtin), [1.4, 4.4, 0.28, 0]);
+  assert.deepEqual(resolvePrice('zai/GLM-5.2', builtin), [1.4, 4.4, 0.26, 0]);
+  assert.deepEqual(resolvePrice('gemini-exp-1206', builtin), [0.3, 2.5, 0.03, 0]);
+  assert.deepEqual(resolvePrice('GEMINI-EXP-1206', builtin), [0.3, 2.5, 0.03, 0]);
+  assert.deepEqual(resolvePrice('gemini/GEMINI-EXP-1206', builtin), [0, 0, 0, 0]);
+});
+
 test('resolvePrice：大小写不同的裸型号名是同一个；官方写了就用官方的，只有转售商写了才用兜底；写法不同的不算同一个型号', () => {
   const quote = (provider, input, output, cacheRead) => ({ litellm_provider: provider, mode: 'chat', input_cost_per_token: input, output_cost_per_token: output, cache_read_input_token_cost: cacheRead });
   const raw = {
