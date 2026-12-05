@@ -157,7 +157,8 @@ export function deactivate() {
 
 function modelCatalog(session) {
   const models = session.models.filter(({ id }) => [...id].length <= 200)
-    .map(({ id, name }) => ({ id, name: [...name].slice(0, 200).join('') }));
+    .map(({ id, name, efforts }) => ({ id, name: [...name].slice(0, 200).join(''),
+      efforts: efforts.map(effort => ({ id: effort, name: effort })) }));
   const preferred = session.models[0]?.id;
   return { models, defaultModel: models.some(model => model.id === preferred) ? preferred : '' };
 }

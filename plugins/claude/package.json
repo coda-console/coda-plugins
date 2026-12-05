@@ -3,9 +3,9 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.23.2",
+  "version": "1.23.3",
   "engines": {
-    "coda": 57
+    "coda": 59
   },
   "categories": [
     "Agent"

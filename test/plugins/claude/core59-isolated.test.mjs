@@ -16,9 +16,8 @@ import { activate, deactivate } from '../../../plugins/claude/friend-runtime.mjs
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
-const core58 = process.env.CODA_CORE_58;
-const fixedCore = core58 ? '6af79d8d80f2f39e7dd29858a85a2b861ce3917f' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
-const corePath = core58 ?? process.env.CODA_CORE_57;
+const corePath = process.env.CODA_CORE_59;
+const fixedCore = '48056bb128975d9f7842379e5d383276889cdaa3';
 const realIdle = process.env.CODA_CLAUDE_REAL_IDLE === '1';
 const exec = promisify(execFile);
 const rpc = { jsonrpc: '2.0' };
@@ -40,8 +39,8 @@ function reply(res, model, write) {
     + event('message_stop', {}));
 }
 
-test(`Core ${core58 ? 58 : 57} keeps the ledger and connection while SDK 0.3.333 retires and resumes real CLI PIDs`,
-  { skip: !corePath && 'set CODA_CORE_57 or CODA_CORE_58 to its pinned checkout', timeout: realIdle ? 180_000 : 45_000 }, async t => {
+test('Core 59 keeps the ledger and connection while SDK 0.3.333 retires and resumes real CLI PIDs',
+  { skip: !corePath && 'set CODA_CORE_59 to its pinned checkout', timeout: realIdle ? 180_000 : 45_000 }, async t => {
     assert.equal((await exec('git', ['-C', corePath, 'rev-parse', 'HEAD'])).stdout.trim(), fixedCore);
     const load = path => import(pathToFileURL(join(corePath, 'backend/src', path)));
     const [{ HOST_PROTOCOLS }, { RuntimeExecutions, readExecutionFrame, executionHash, borrowerExecutionProof },
@@ -52,7 +51,7 @@ test(`Core ${core58 ? 58 : 57} keeps the ledger and connection while SDK 0.3.333
       load('adapters/http-stream.mjs'), load('adapters/clock.mjs'),
     ]);
     const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')));
-    const directory = await mkdtemp(join(tmpdir(), 'claude-core57-isolated-'));
+    const directory = await mkdtemp(join(tmpdir(), 'claude-core59-isolated-'));
     const store = new ProductStore(join(directory, 'product.sqlite'));
     const borrowerStore = new ProductStore(join(directory, 'borrower.sqlite'));
     const manifest = JSON.parse(await readFile(new URL('../../../plugins/claude/package.json', import.meta.url)));
