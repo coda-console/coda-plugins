@@ -742,7 +742,7 @@ async function readAgents(m) {
   const sh = shareOf(m);
   try {
     const [list, targets] = await Promise.all([ask(m, 'agents.list'), ask(m, 'agents.targets')]);
-    Object.assign(sh, { agents: list.grants, agentTitles: new Map(targets.map(one => [one.id, one.title])), agentsProblem: null });
+    Object.assign(sh, { agents: list.grants, agentTitles: new Map(targets.map(one => [one.id, one])), agentsProblem: null });
   } catch (e) { sh.agentsProblem = `读不到借给 TA 的 Agent：${e.message}`; }
   draw();
 }
@@ -756,9 +756,10 @@ const utc = ms => new Date(ms).toISOString();
 function openLendForm(m, row, choice, grant) {
   const ctx = picker.ctx = { m, stage: 'agent-form', busy: false };
   const sh = shareOf(m), subject = grant ? grantSubject(grant) : choice.subject, agent = grant?.agent ?? choice.agent;
-  const resource = sh.agentTitles?.get(agent) ?? 'Agent', recipient = subjectName(subject, friendMachines(row));
+  const target = sh.agentTitles?.get(agent), resource = target?.title ?? 'Agent', recipient = subjectName(subject, friendMachines(row));
+  const holder = grant?.holder ?? target?.holder;
   picker.dialog.heading.textContent = grant ? '修改展示名与轮次额度' : '把 Agent 借给 TA';
-  const input = h('input', { type: 'text', placeholder: `${resource} · ${m.name}`, 'aria-label': '展示名' });
+  const input = h('input', { type: 'text', placeholder: `${resource} · ${target?.machineName ?? m.name}`, 'aria-label': '展示名' });
   input.value = grant?.label ?? '';
   const from = h('input', { type: 'datetime-local', step: '0.001', 'aria-label': '开始时间（UTC，含）' });
   const to = h('input', { type: 'datetime-local', step: '0.001', 'aria-label': '结束时间（UTC，不含）' });
@@ -783,7 +784,7 @@ function openLendForm(m, row, choice, grant) {
         ...(total.value === '' ? {} : { totalLimit: Number(total.value) }),
       } : null;
       mergeAgent(sh, await ask(m, grant ? 'agents.edit' : 'agents.grant',
-        grant ? { grant: grant.grant, label, quota } : { subject, agent, label, ...(quota ? { quota } : {}) }));
+        grant ? { agent, holder, grant: grant.grant, label, quota } : { subject, agent, holder, label, ...(quota ? { quota } : {}) }));
       if (picker.ctx === ctx) closePicker();
     } catch (error) {
       notice.textContent = error.message;
@@ -810,18 +811,21 @@ async function unlend(m, g) {
   state.menu = null;
   sh.lending.set(g.grant, {});
   draw();
-  try { mergeAgent(sh, await ask(m, 'agents.revoke', { grant: g.grant })); sh.lending.delete(g.grant); }
+  try { mergeAgent(sh, await ask(m, 'agents.revoke', { agent: g.agent, holder: g.holder, grant: g.grant })); sh.lending.delete(g.grant); }
   catch (e) { sh.lending.set(g.grant, { error: `没有撤销：${e.message}` }); }
   draw();
 }
 function lendBlock(m, row) {
-  const sh = shareOf(m), machines = friendMachines(row), title = id => sh.agentTitles?.get(id) ?? 'Agent';
+  const sh = shareOf(m), machines = friendMachines(row);
   const grants = (sh.agents ?? []).filter(g => {
     const subject = grantSubject(g);
     return (g.revokedAt === undefined || g.cleanup)
       && (subject.kind === 'rootAuthor' ? subject.key === row.author : machines.has(subject.key));
   });
-  const nameOf = g => g.label || `${title(g.agent)} · ${m.name}`;
+  const nameOf = g => {
+    const target = sh.agentTitles?.get(g.agent);
+    return g.label || `${target?.title ?? 'Agent'} · ${target?.machineName ?? m.name}`;
+  };
   const names = new Map();
   for (const g of grants) names.set(nameOf(g), (names.get(nameOf(g)) ?? 0) + 1);
   const rows = grants.map(g => {
@@ -845,7 +849,7 @@ function lendBlock(m, row) {
   h('ul', { class: 'glist' }, sh.agentsProblem ? h('li', { class: 'error g-empty' }, sh.agentsProblem) : sh.agents === null ? emptyRow(row.author ? '正在读取…' : '还没有借给 TA 的 Agent')
     : rows.length ? rows : emptyRow('还没有借给 TA 的 Agent')));
 }
-// 先选本机 Agent 和授权对象，再填展示名。
+// 先选资源记录和授权对象，再填展示名。
 function openLendPicker(m, row) {
   picker.ctx = { m, row, stage: 'agents' };
   picker.dialog.heading.textContent = '把 Agent 借给 TA';
@@ -859,13 +863,18 @@ function drawLendPicker() {
   const subjects = [...machines.keys()].map(key => ({ kind: 'machine', key }));
   if (row.author && row.channels.some(c => c.status === 'bound' && c.certified === true))
     subjects.unshift({ kind: 'rootAuthor', key: row.author });
-  const choices = [...(sh.agentTitles ?? [])].flatMap(([agent, name]) =>
-    subjects.map(subject => ({ agent, name, subject })));
+  const agents = [...(sh.agentTitles ?? [])].map(([agent, { title, machineName, holder }]) =>
+    ({ agent, name: `${title} · ${machineName ?? m.name}`, holder }));
+  const counts = new Map();
+  for (const { name } of agents) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const choices = agents.flatMap(({ agent, name, holder }) =>
+    subjects.filter(subject => !holder || subject.kind === 'rootAuthor').map(subject =>
+      ({ agent, name: counts.get(name) > 1 ? `${name} · ${agent.slice(0, 8)}` : name, subject })));
   fill(picker.list, choices.length ? choices.map(one =>
     h('li', {}, h('button', { class: 'pick', type: 'button', onclick: () => openLendForm(m, row, one) },
       h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, one.name),
         h('span', { class: 'g-sub truncate' }, subjectName(one.subject, machines))))))
-    : emptyRow('本机没有能借出的 Claude SDK 或 Antigravity。'));
+    : emptyRow('当前没有可授出的 Agent 与好友身份组合。'));
 }
 
 // 操作记录的摘要：时间、操作、命令摘要、结局、耗时。

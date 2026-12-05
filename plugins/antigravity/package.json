@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.8.10",
+  "version": "1.8.11",
   "engines": {
     "coda": 57
   },
@@ -55,6 +55,14 @@
           "additionalProperties": false
         },
         "operations": {
+          "forget-isolated": {
+            "input": { "type": "object", "properties": {
+              "runtime": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "participant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "peer": {"type":"object","properties":{"machine":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"},"rootAuthor":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["machine"],"additionalProperties":false}
+            }, "required": ["runtime", "participant", "peer"], "additionalProperties": false },
+            "result": { "type": "object", "additionalProperties": false }
+          },
           "forget": {
             "input": {
               "type": "object",
@@ -92,7 +100,8 @@
             "title": "启动和关闭受限的 Antigravity 好友借用会话",
             "read": true,
             "operations": [
-              "forget"
+              "forget",
+              "forget-isolated"
             ],
             "streams": [
               "session"

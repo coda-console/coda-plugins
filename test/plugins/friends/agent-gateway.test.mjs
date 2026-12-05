@@ -381,7 +381,7 @@ test('the lending rows say in use while a connection is open on the bridge for t
   await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
   const row = async () => (await h.self['agents.list']()).grants.find(one => one.grant === grant);
   assert.equal((await row()).inUse, undefined);
-  assert.deepEqual(await h.self['agents.targets'](), [{ id: PRIMARY, title: 'Antigravity 测试实例' }, { id: AGY, title: 'Antigravity' }]);
+  assert.deepEqual(await h.self['agents.targets'](), []);
   const reader = (await h.host.stream({ kind: BRIDGE, id: h.bridge.id }, 'acp-out',
     new Request('http://stream?' + new URLSearchParams({ grant, participant: PARTICIPANT, connection: CONNECTION, callback: NOWHERE })),
     { caller: { friend: { machine: B, channel: 'node:nb', scope: SCOPE } } })).body.getReader();

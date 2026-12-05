@@ -12,6 +12,7 @@ const MCP_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/l
 export async function registerRuntime(coda, { agent, title, open, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const active = new Map(), cleaning = new Map();
+  const friendIdentity = peer => JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
   const native = (await coda.list('coda/agent@1', { scope: 'local' }))
     .find(entry => entry.local && entry.plugin === 'coda' && entry.spec.plugin === coda.plugin.id && entry.spec.agent === agent);
   const { id, owner } = await coda.put({ kind: KIND, key: 'local' }, {
@@ -31,8 +32,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
       target: id, participant, authorizationId, ...(legacyMachine ? { legacyMachine } : {}),
     });
     if (!policy) return null;
-    const { subject, ...grant } = policy;
-    return peer[subject.kind] === subject.key ? grant : null;
+    return peer[policy.subject.kind] === policy.subject.key ? policy : null;
   }
 
   const admission = coda.protocols.register(KIND, 'execution-grant', ({ record, caller, principal, participant, authorizationId }) => {
@@ -40,7 +40,12 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
     const peer = caller.delegatedFriend ?? caller.friend;
     if (peer) {
       if (principal[0] !== 'friend' || principal[1] !== (peer.rootAuthor ?? null)) return null;
-      return friendGrant(peer, participant, authorizationId, caller.delegatedFriend ? undefined : peer.machine);
+      return friendGrant(peer, participant, authorizationId, caller.delegatedFriend ? undefined : peer.machine)
+        .then(policy => {
+          if (!policy) return null;
+          const { subject, isolation, ...grant } = policy;
+          return grant;
+        });
     }
     if (principal[0] === 'backend' && principal[1] === caller.machine && caller.machine && !caller.plugin
       && !caller.local && caller.role !== 'client' && (authorizationId === null || authorizationId === id))
@@ -52,7 +57,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
     if (record.id !== id)
       throw fail('forbidden', '隔离运行时调用方无权接入');
     const peer = caller?.delegatedFriend ?? caller?.friend;
-    if (peer) return JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
+    if (peer) return friendIdentity(peer);
     if (!caller?.machine || caller.role === 'client' || caller.device && caller.role !== 'backend')
       throw fail('forbidden', '隔离运行时调用方无权接入');
     // A local Friends handler has already checked the friend and its current grant.
@@ -67,9 +72,11 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
 
   const out = await coda.stream(KIND, 'runtime-out', async (_request, ctx) => {
     const who = identity(ctx), { participant, connection } = ctx.input;
-    if (ctx.caller.friend && !await friendGrant(ctx.caller.friend, participant, null, ctx.caller.friend.machine))
-      throw fail('forbidden', '好友没有这份 Agent 授权');
-    const directory = scope(who, participant);
+    const { delegatedFriend, friend } = ctx.caller, peer = delegatedFriend ?? friend;
+    const authorize = () => friendGrant(peer, participant, null, delegatedFriend ? undefined : peer.machine);
+    const policy = peer && await authorize();
+    if (peer && !policy) throw fail('forbidden', '好友没有这份 Agent 授权');
+    const directory = scope(policy?.isolation ? friendIdentity(policy.isolation) : who, participant);
     const previous = active.get(directory);
     if (cleaning.has(directory) || previous && !previous.signal.aborted)
       throw fail('conflict', '隔离会话已连接或正在清理');
@@ -128,6 +135,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
     active.set(directory, run);
     run.native = (async () => {
       await previous?.done;
+      if (delegatedFriend && !await authorize()) throw fail('forbidden', '好友没有这份 Agent 授权');
       signal.throwIfAborted();
       return open({ directory, stop, signal, forward });
     })();
@@ -208,8 +216,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
     return new Response(null, { status: 204 });
   });
 
-  const forget = await coda.handle(KIND, 'forget', async ({ participant }, ctx) => {
-    const directory = scope(identity(ctx), participant);
+  async function clear(directory) {
     if (!cleaning.has(directory)) cleaning.set(directory, (async () => {
       const run = active.get(directory);
       run?.stop.abort();
@@ -218,13 +225,26 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
     })().finally(() => cleaning.delete(directory)));
     await cleaning.get(directory);
     return {};
+  }
+  const forget = await coda.handle(KIND, 'forget', async ({ participant }, ctx) => {
+    const who = identity(ctx), { delegatedFriend, friend } = ctx.caller, peer = delegatedFriend ?? friend;
+    const policy = peer && await friendGrant(peer, participant, null, delegatedFriend ? undefined : peer.machine);
+    if (peer && !policy) throw fail('forbidden', '好友没有这份 Agent 授权');
+    return clear(scope(policy?.isolation ? friendIdentity(policy.isolation) : who, participant));
   });
+  const revoke = await coda.handle(`${coda.plugin.id}/friend-runtime@1`, 'forget-isolated',
+    ({ runtime, participant, peer }, { caller }) => {
+      if (runtime !== id || caller?.machine !== owner || caller.plugin !== 'friends' || caller.friend || caller.delegatedFriend)
+        throw fail('forbidden', '隔离运行时调用方无权清理');
+      return clear(scope(friendIdentity(peer), participant));
+    });
 
   return () => {
     for (const run of active.values()) run.stop.abort();
     out.dispose();
     inbound.dispose();
     forget.dispose();
+    revoke.dispose();
     admission.dispose();
   };
 }

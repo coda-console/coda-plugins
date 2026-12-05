@@ -120,8 +120,11 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
         if (!checked?.ok) continue;
         const name = titles.get(nick(friend));
         for (const { grant, spec, label } of checked.body.agents) {
+          const lender = v2 && spec.lender;
+          if (lender && (!isAuthor(lender.author) || typeof lender.name !== 'string'
+            || checked.body.subjectKind !== 'rootAuthor' || spec.delegatedRuntime !== true || spec.isolatedOnly !== true)) continue;
           const id = targetId(record.author, grant);
-          const machineName = checked.body.machineName;
+          const machineName = lender ? lender.name : checked.body.machineName;
           const display = v2 ? [...(label.trim() || `${agentName(spec)} · ${machineName}`)].slice(0, 200).join('') : null;
           const location = v2 ? locationOf(machineName) : locationOf(name, agentName(spec));
           if (isClaudeAgent(spec) || isAntigravityAgent(spec)) {
@@ -135,11 +138,12 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
               if (offer?.v === 1 && !pointProblem(offerSchema, offer, 'isolatedRuntime') && offer.agent === spec.agent && runtimeTargets.length < MAX_TARGETS) {
                 // 目标 ID 同时固定授权和出借方运行时记录。
                 const { v, target, ...catalogSpec } = offer;
-                const runtimeTarget = targetId(record.author, `${grant}\0${target}`);
+                const author = lender ? lender.author : friend.machine;
+                const runtimeTarget = targetId(author, `${grant}\0${target}`);
                 if (!runtimeRoutes.has(runtimeTarget)) {
                   if (v2) versionedIds.add(runtimeTarget);
                   runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: v2 ? location : locationOf(name, catalogSpec.title),
-                    ...(v2 ? { title: display } : {}), runtime: { id: target, author: friend.machine } });
+                    ...(v2 ? { title: display } : {}), runtime: { id: target, author } });
                   const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
                   runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
                     ...(gateway ? { gateway } : {}),

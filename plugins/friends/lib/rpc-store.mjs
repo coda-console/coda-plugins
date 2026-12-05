@@ -99,7 +99,8 @@ const TABLES = {
   participants: { file: 'agent-participants.json', field: 'entries', keyOf: participantKey,
     version: entries => Object.values(entries).some(entry => entry?.delegated === true) ? 2 : 1,
     ok: entry => isPlain(entry) && ['grant', 'target', 'participant'].every(key => uuid(entry[key]))
-      && (entry.delegated === true ? entry.mapped === undefined : entry.delegated === undefined && uuid(entry.mapped)) },
+      && (entry.delegated === true ? entry.mapped === undefined && optional(entry.isolation, peer => isPlain(peer)
+        && isAuthor(peer.machine) && optional(peer.rootAuthor, isAuthor)) : entry.delegated === undefined && uuid(entry.mapped)) },
   grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id,
     version: entries => {
       const rows = Object.values(entries);
@@ -265,18 +266,27 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
 
   // ---- Agent 类授权 ----
 
-  const addAgentGrant = ({ holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota }) => serial(async () => {
+  const addAgentGrant = ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota }) => serial(async () => {
     const fields = { type: 'agent', holder, agent, createdAt, ...(subject === undefined ? { grantee } : { subject, label }),
       ...(friendMcp ? { friendMcp: true } : {}), ...(quota === undefined ? {} : { quota }) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
     const grants = await load('grants');
+    if (id !== undefined) {
+      if (!uuid(id)) throw invalid('授权号须是 UUID');
+      const prior = grants[id];
+      if (prior) {
+        if (!isAgentRow(prior) || prior.agent !== agent || prior.holder.machine !== holder.machine
+          || !isDeepStrictEqual(agentSubject(prior), agentSubject(fields))) throw invalid(`授权号 ${id} 已存在`);
+        return { created: false, entry: prior };
+      }
+    }
     // 旧 machine 调用重复提交时仍返回旧式授权。显式 subject 的每次授出都创建新授权。
     if (subject === undefined) {
       const prior = Object.values(grants).find(row => isAgentRow(row) && row.revokedAt === undefined
         && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp);
       if (prior) return { created: false, entry: prior };
     }
-    const entry = { id: newId(), ...fields };
+    const entry = { id: id ?? newId(), ...fields };
     if (grants[entry.id]) throw invalid(`授权号 ${entry.id} 已存在`);
     grants[entry.id] = entry;
     await save('grants', grants);
@@ -315,12 +325,14 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     return entries[key].mapped;
   });
   // Core 校验的凭证固定原 participant UUID。保留它的授权归属，以免经另一份授予续接或回查。
+  // 首次连接选定隔离目录的身份，后续同根连接复用，包含升级前以好友机器钥匙定位的目录。
   const checkAgentParticipant = ({ grant, target, participant, caller, create }) => serial(async () => {
     const row = (await load('grants'))[grant];
     if (!isAgentRow(row) || row.revokedAt !== undefined || !matchesAgentSubject(row, caller)) return false;
     const entries = await load('participants'), entry = { grant, target, participant, delegated: true }, key = participantKey(entry);
-    if (!entries[key] && create) {
-      entries[key] = entry;
+    if (create && (!entries[key] || entries[key].grant === grant && !entries[key].isolation)) {
+      const { machine, rootAuthor } = caller.delegatedFriend ?? caller.friend;
+      entries[key] = { ...entry, isolation: { machine, ...(rootAuthor ? { rootAuthor } : {}) } };
       await save('participants', entries);
     }
     return entries[key]?.grant === grant;
@@ -331,14 +343,15 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     const valid = row => isAgentRow(row) && row.revokedAt === undefined && row.agent === agent && row.holder.machine === holder;
     if (bound) {
       const row = grants[bound.grant];
-      return valid(row) && (authorizationId === null || authorizationId === row.id) ? row : null;
+      return valid(row) && (authorizationId === null || authorizationId === row.id) ? { row, isolation: bound.isolation } : null;
     }
     // 旧定向目录直达运行时，没有参与者映射。只用未设额度的机器授权开新轮；已有执行复查原授权。
     if (!legacyMachine) return null;
     const candidates = (authorizationId === null ? Object.values(grants) : [grants[authorizationId]])
       .filter(row => valid(row) && (authorizationId !== null || !row.quota)
         && agentSubject(row).kind === 'machine' && agentSubject(row).key === legacyMachine);
-    return candidates.find(row => !row.subject) ?? candidates[0] ?? null;
+    const row = candidates.find(row => !row.subject) ?? candidates[0];
+    return row ? { row } : null;
   });
   const listAgentParticipants = grant => serial(async () => Object.values(await load('participants')).filter(entry => entry.grant === grant));
   const removeAgentParticipant = entry => serial(async () => {

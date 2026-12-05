@@ -6,8 +6,8 @@
 //   授权与操作记录用 `coda self grants.list|grants.grant|grants.restrict|grants.revoke|ledger.list` 读写。持有方出错不影响社交网关。
 // - 签名网关的调用方（lib/rpc-caller.mjs）：把好友授给本机的记录登记成代理记录，接住对它的 exec 转给好友签名执行。调用方出错不影响社交网关与持有方。
 //   好友授给本机的代理记录用 `coda self proxies.list` 读；授予时可选的 remote-exec 记录（本机的与同空间别的机器的）用 `coda self grants.targets` 读。
-// - 借给好友的 Agent 的出借端（lib/agent-lending.mjs）：把本机支持的 Agent 授给好友机器、发定向目录、持有好友桥记录和处理撤权，
-//   用 `coda self agents.list|agents.grant|agents.revoke` 读写，`agents.targets` 列出本机能借出的 Agent。出借端出错不影响别的。
+// - Agent 出借（lib/agent-lending.mjs）：按原生资源 UUID 授权，持有机写正本，入口机发布定向目录并委托好友请求。
+//   用 `coda self agents.list|agents.grant|agents.edit|agents.revoke` 管理授权，`agents.targets` 列出本机与同空间可借出的 Agent。
 // - 好友借给本机的 Agent 的借用端（lib/agent-gateway.mjs）：本机一条 coda/agent-gateway@1，目录是好友发给本机的定向目录，六条流经好友通道转到持有机的好友桥；
 //   只接本机 Coda 自己的调用。借用端出错不影响别的。
 // 持有方、调用方、出借端的这几样（shared）好友页也经视图消息调用。

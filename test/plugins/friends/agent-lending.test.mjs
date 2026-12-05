@@ -190,7 +190,7 @@ test('only Antigravity on this machine are granted (Codex is not), only to a mac
   assert.deepEqual(await h.store.listAgentGrants(), []);
   assert.deepEqual(h.accord.calls, []);
   const granted = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
-  assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, subject: { kind: 'machine', key: F1M }, label: '', target: targetId(MK, granted.grant), agent: PRIMARY, createdAt: 0, status: 'available' });
+  assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, subject: { kind: 'machine', key: F1M }, label: '', target: targetId(MK, granted.grant), agent: PRIMARY, createdAt: 0, holder: TEST_OWNER, status: 'available' });
   assert.deepEqual(await h.self['agents.grant']({ machine: F1M, agent: PRIMARY }), granted);
   assert.equal((await h.store.listAgentGrants()).length, 1);
   assert.deepEqual(await h.self['agents.list'](), { grants: [granted] });
@@ -426,7 +426,7 @@ test('the lendable pair is exact: a record of another plugin, a plugin and agent
     ['00000000-0000-4000-8000-019900000005', antigravitySpec(), 'coda', false, 'not_found'],
   ];
   for (const [id, spec, plugin, local] of bad) h.changeAgent(id, spec, plugin, local);
-  assert.deepEqual(await h.self['agents.targets'](), [{ id: PRIMARY, title: 'Antigravity 测试实例' }, { id: AGY, title: 'Antigravity' }]);
+  assert.deepEqual(await h.self['agents.targets'](), [], 'legacy runtimes without nativeAgent are kept off the picker');
   const forged = [];
   for (const [id, , , , code] of bad) {
     await assert.rejects(h.self['agents.grant']({ machine: F1M, agent: id }), error => error.code === code && error.effects === 'none', id);
@@ -495,7 +495,7 @@ for (const [plugin, agent, platform] of [['claude', CLAUDE, 'linux'], ['antigrav
     const loan = await h.self['agents.grant']({ machine: F1M, agent });
     assert.equal((await h.store.getAgentGrant(loan.grant)).friendMcp, plugin === 'claude' ? true : undefined);
     assert.equal(catalogs(h.accord)[0].body.agents[0].spec.friendMcp, true);
-    assert.ok((await h.self['agents.targets']()).some(target => target.id === agent));
+    assert.ok(!(await h.self['agents.targets']()).some(target => target.id === agent));
     const input = { grant: loan.grant, participant: PARTICIPANT, connection: CONNECTION, callback: FORGED };
     await assert.rejects(h.open('acp-out', input, { machine: F2M }), { code: 'forbidden' });
     await assert.rejects(h.open('project-in', { grant: loan.grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M, body: 'bundle' }), { code: 'forbidden' });
