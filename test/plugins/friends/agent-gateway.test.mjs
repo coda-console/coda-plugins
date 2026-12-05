@@ -153,12 +153,13 @@ async function borrower(t, net, me, friends) {
     watch: async (kind, listener, options) => (kind === ACCORD ? accord.watch(kind, listener) : host.coda.watch(kind, listener, options)),
     openStream: async (ref, name, { suffix, search, body, headers, signal }) => {
       assert.deepEqual([ref, name], [{ kind: ACCORD, id: 'local' }, 'friend']);
-      const [channel, scope, kind, id, streams, stream] = suffix.slice(1).split('/').map(decodeURIComponent);
+      const [channel, scope, kind, id, streams, stream, ...path] = suffix.slice(1).split('/').map(decodeURIComponent);
       opened.push({ channel, scope, kind, id, stream, params: Object.fromEntries(new URLSearchParams(search)), contentType: headers?.['content-type'], ...(headers?.range ? { range: headers.range } : {}) });
       assert.equal(streams, 'streams');
       const peer = net.channels.get(channel);
       if (!peer || scope !== SCOPE) throw fail('not_found', '没有此刻绑定着的这位好友');
-      return peer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`, { method: body ? 'POST' : 'GET', signal, headers, ...(body ? { body, duplex: 'half' } : {}) }),
+      const endpoint = path.length ? '/' + path.join('/') : '';
+      return peer.host.stream({ kind, id }, stream, new Request(`http://stream${endpoint}${search}`, { method: body === undefined ? 'GET' : 'POST', signal, headers, ...(body === undefined ? {} : { body, duplex: 'half' }) }),
         { caller: { friend: { author: me, machine: me, bindingAuthor: me, channel: `node:${me}`, scope: SCOPE } } });
     } };
   const gw = createGateway(coda, null), logs = [];
@@ -507,65 +508,91 @@ test('each MCP Claude grant appears under the existing nickname and cannot use t
   assert.deepEqual(b.opened, []);
 });
 
-test('the new proxy uses the old friend link when the lender has no v2 stream', { timeout: 10000 }, async t => {
-  const { net, h, b } = await setup(t);
-  const dir = await tempDir(t);
-  const { id } = await b.coda.put({ kind: BRIDGE, key: 'local' }, { spec: {} });
-  const proxy = createAgentProxy({ ...b.coda, plugin: { ...b.coda.plugin, state: dir },
-    openStream: (ref, name, options) => {
-      if (options.suffix.endsWith('/session-v2/capabilities')) throw fail('not_found', '接口不存在');
-      return b.coda.openStream(ref, name, options);
-    } },
-    { targets: b.gateway.proxies, bridge: () => id, refresh: b.gateway.refresh });
-  await proxy.start();
-  t.after(() => proxy.stop());
-  await b.coda.stream(BRIDGE, 'mcp', proxy.reverseMcp);
-  net.channels.set(`node:${B}`, { host: b.host });
-  const { grant } = await h.self['agents.grant']({ machine: B, agent: AGY });
-  const path = await readFile(join(dir, ADDRESS), 'utf8');
-  const socket = createConnection(path);
-  socket.on('error', () => {});
-  t.after(() => socket.destroy());
-  const incoming = readFrames(Readable.toWeb(socket));
-  const send = frame => socket.write(JSON.stringify(frame) + '\n');
-  const { value: catalog } = await incoming.next();
-  assert.deepEqual(catalog.targets.map(item => [item.id, item.agent]), [[targetId(H, grant), 'antigravity']]);
-  send({ target: targetId(H, grant), participant: PARTICIPANT });
-  await until(() => h.lend.opened.length === 1, '出借接口已打开');
-  const call = h.lend.opened[0];
-  call.push('{"ready":true}\n');
-  assert.deepEqual((await incoming.next()).value, { ready: true });
+test('Friends compatibility matrix', async t => {
+  for (const [borrowerVersion, lenderVersion] of [[2, 2], [2, 1], [1, 2], [1, 1]]) {
+    await t.test(`Friends compatibility v${borrowerVersion} → v${lenderVersion}`, { timeout: 10000 }, async t => {
+      const { net, h, b } = await setup(t);
+      const v2 = borrowerVersion === 2 && lenderVersion === 2;
+      const wire = [];
+      if (lenderVersion === 1) {
+        // The old host has no registered session-v2 stream. The shared v1 handlers still run.
+        const peer = net.channels.get('node:nh');
+        net.channels.set('node:nh', { ...peer, host: { stream(ref, name, ...args) {
+          if (name === 'session-v2') throw fail('not_found', '接口不存在');
+          return peer.host.stream(ref, name, ...args);
+        } } });
+      }
+      const dir = await tempDir(t);
+      const { id } = await b.coda.put({ kind: BRIDGE, key: 'local' }, { spec: {} });
+      const proxy = createAgentProxy({ ...b.coda, plugin: { ...b.coda.plugin, state: dir },
+        openStream: (ref, name, options) => {
+          // Model the old borrower's route selection at the boundary to the retained v1 proxy.
+          if (borrowerVersion === 1 && options.suffix.endsWith('/session-v2/capabilities'))
+            throw fail('not_found', '旧借用端直接使用 v1');
+          wire.push(options.suffix.split('/streams/')[1]);
+          return b.coda.openStream(ref, name, options);
+        } },
+        { targets: b.gateway.proxies, bridge: () => id, refresh: b.gateway.refresh });
+      await proxy.start();
+      t.after(() => proxy.stop());
+      await b.coda.stream(BRIDGE, 'mcp', proxy.reverseMcp);
+      net.channels.set(`node:${B}`, { host: b.host });
+      const { grant } = await h.self['agents.grant']({ machine: B, agent: AGY });
+      const path = await readFile(join(dir, ADDRESS), 'utf8');
+      const socket = createConnection(path);
+      socket.on('error', () => {});
+      t.after(() => socket.destroy());
+      const incoming = readFrames(Readable.toWeb(socket));
+      const send = frame => socket.write(JSON.stringify(frame) + '\n');
+      const { value: catalog } = await incoming.next();
+      assert.deepEqual(catalog.targets.map(item => [item.id, item.agent]), [[targetId(H, grant), 'antigravity']]);
+      send({ target: targetId(H, grant), participant: PARTICIPANT });
+      await until(() => h.lend.opened.length === 1, '出借接口已打开');
+      assert.deepEqual(wire.slice(0, v2 ? 3 : borrowerVersion === 2 ? 2 : 1), v2
+        ? ['session-v2/capabilities', 'session-v2/open', 'session-v2/events']
+        : borrowerVersion === 2 ? ['session-v2/capabilities', 'acp-out'] : ['acp-out']);
+      const call = h.lend.opened[0];
+      call.push('{"ready":true}\n');
+      assert.deepEqual((await incoming.next()).value, { ready: true });
 
-  const callback = () => h.host.stream({ kind: BRIDGE, id: h.bridge.id }, 'mcp-local',
-    new Request('http://stream?' + new URLSearchParams({ connection: call.params.connection }), {
-      method: 'POST', body: JSON.stringify({ method: 'POST', body: '{}' }),
-    }), { caller: { plugin: 'antigravity' } });
-  const exchanged = Promise.withResolvers();
-  h.lend.respond = async (_call, { body }) => {
-    try {
-      assert.equal(JSON.parse(await new Response(body).text()).method, 'initialize');
-      exchanged.resolve(await (await callback()).json());
-      return new Response(null, { status: 204 });
-    } catch (error) {
-      exchanged.reject(error);
-      throw error;
-    }
-  };
-  send({ acp: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} } });
-  const { value: request } = await incoming.next();
-  assert.equal(request.request.method, 'POST');
-  send({ mcpResult: request.mcp, result: { status: 200, body: 'controller result' } });
-  assert.deepEqual(await exchanged.promise, { status: 200, body: 'controller result' });
+      const callback = () => h.host.stream({ kind: BRIDGE, id: h.bridge.id }, 'mcp-local',
+        new Request('http://stream?' + new URLSearchParams({ connection: call.params.connection }), {
+          method: 'POST', body: JSON.stringify({ method: 'POST', headers: {}, body: '{}' }),
+        }), { caller: { plugin: 'antigravity' } });
+      const exchanged = Promise.withResolvers();
+      h.lend.respond = async (_call, { body }) => {
+        try {
+          assert.equal(JSON.parse(await new Response(body).text()).method, 'initialize');
+          const reply = await callback();
+          exchanged.resolve([reply.status, await reply.json()]);
+          call.push('{"jsonrpc":"2.0","id":1,"result":{}}\n');
+          return new Response(null, { status: 204 });
+        } catch (error) {
+          exchanged.reject(error);
+          throw error;
+        }
+      };
+      send({ acp: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} } });
+      const { value: request } = await incoming.next();
+      assert.equal(request.request.method, 'POST');
+      const result = { status: 403, headers: { allow: 'POST' }, body: 'controller result' };
+      send({ mcpResult: request.mcp, result });
+      assert.deepEqual(await exchanged.promise, [200, result]);
+      assert.deepEqual((await incoming.next()).value, { acp: { jsonrpc: '2.0', id: 1, result: {} } });
+      assert.ok(wire.includes(v2 ? 'session-v2/send' : 'acp-in'));
+      assert.equal(wire.includes('acp-out'), !v2);
 
-  const cancelled = assert.rejects(callback());
-  assert.ok((await incoming.next()).value.mcp);
-  await h.self['agents.revoke']({ grant });
-  await cancelled;
-  assert.equal(call.aborted, true);
-  for await (const frame of incoming) {
-    if (frame.mcpCancel) continue;
-    assert.match(frame.error, /撤销|断开/);
-    return;
+      const cancelled = assert.rejects(callback());
+      assert.ok((await incoming.next()).value.mcp);
+      await h.self['agents.revoke']({ grant });
+      await cancelled;
+      assert.equal(call.aborted, true);
+      for await (const frame of incoming) {
+        if (frame.mcpCancel) continue;
+        assert.match(frame.error, /撤销|断开/);
+        return;
+      }
+      assert.fail('撤权后代理没有报告断开');
+    });
   }
-  assert.fail('撤权后代理没有报告断开');
 });

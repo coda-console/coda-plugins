@@ -1297,3 +1297,430 @@ test('borrower v2 reports an uncertain runtime write without reopening or resend
   assert.equal(h.requests.filter(r => r.path === '/open').length, 1);
   assert.equal(h.lending.streams(), 0);
 });
+
+const disconnectSeeds = [23, 52, 204, 411];
+const disconnectReplay = seed => 'FRIENDS_V2_SEED=' + seed +
+  " node --import ./test/coda-view-loader.mjs --test --test-name-pattern 'random disconnect' test/plugins/friends/agent-lending.test.mjs";
+
+async function disconnectTrace(t, seed, ending) {
+  let random = seed;
+  const pick = count => {
+    random ^= random << 13;
+    random ^= random >>> 17;
+    random ^= random << 5;
+    return (random >>> 0) % count;
+  };
+  const trace = [], hit = new Set(), sent = [], posted = [], confirmed = [], received = [];
+  const waiters = new Set(), exchanges = new Set();
+  const snapshots = [], acknowledgments = [], offered = new Map(), carriers = new Map();
+  const required = new Map(), partial = new Set();
+  let phase, dropAck = false, dropReceipt, changeFrame, heartbeat, closed, socketFailure;
+  let carrier, highest = 0, inSeq = 0, ackOutSeq = 0, runtime, connection;
+  async function transport(request, forward) {
+    const { path, params } = request, generation = Number(params.generation);
+    const body = request.body && JSON.parse(request.body);
+    if (path === '/events') acknowledgments.push(Number(params.ackOutSeq));
+    if (path === '/send' && body.ackOutSeq !== undefined) {
+      acknowledgments.push(body.ackOutSeq);
+      if (dropAck && !body.mcpResult) {
+        hit.add('ack lost before lender');
+        throw new Error('ACK lost in transport');
+      }
+    }
+    const response = await forward();
+    if (path === '/send' && response.ok) {
+      const snapshot = await response.clone().json();
+      snapshots.push(snapshot);
+      if (body.frames?.some(frame => frame.inSeq === dropReceipt?.id)) {
+        const receipt = dropReceipt;
+        await receipt.posted.promise;
+        dropReceipt = undefined;
+        const checked = await h.open('session-v2', { ...params, lane: 'control' },
+          { machine: F1M, suffix: '/send', body: '{}' });
+        assert.equal((await checked.json()).inSeq, receipt.id, 'lender counted 204 before transport loss');
+        hit.add('204 before lost response');
+        await response.body.cancel();
+        throw new Error('friend response lost after 204');
+      }
+    }
+    if (path !== '/events' || !response.ok || request.signal.aborted) return response;
+    const reader = response.body.getReader();
+    const current = { generation, pulls: 0, active: true, cut: () => reader.cancel() };
+    carriers.set(generation, current);
+    carrier = current;
+    return new Response(new ReadableStream({
+      async pull(controller) {
+        current.pulls++;
+        const { done, value } = await reader.read();
+        if (done) {
+          current.active = false;
+          controller.close();
+          return;
+        }
+        const event = JSON.parse(Buffer.from(value).toString());
+        if (event.type === 'hello' || event.type === 'heartbeat') snapshots.push(event);
+        if (event.type === 'heartbeat') heartbeat = event;
+        if (event.outSeq) {
+          const previous = offered.get(event.outSeq);
+          if (previous) {
+            assert.deepEqual(event, previous, 'replay changed the event');
+            if (event.type === 'mcp') hit.add('MCP replay on replacement carrier');
+          }
+          if (!previous) assert.equal(event.outSeq, offered.size + 1, 'new output sequence gap');
+          offered.set(event.outSeq, event);
+          if (changeFrame) {
+            const action = changeFrame;
+            changeFrame = undefined;
+            if (action === 'truncate') {
+              hit.add('truncated outer frame');
+              controller.enqueue(value.subarray(0, Math.floor(value.length / 2)));
+              await reader.cancel();
+              current.active = false;
+              controller.close();
+              return;
+            }
+            if (action === 'gap') {
+              hit.add('out of order');
+              controller.enqueue(Buffer.from(JSON.stringify({ ...event, outSeq: event.outSeq + 1 }) + '\n'));
+              return;
+            }
+            hit.add('duplicate');
+            controller.enqueue(value);
+          }
+        }
+        controller.enqueue(value);
+      },
+      async cancel() {
+        current.active = false;
+        await reader.cancel();
+      },
+    }, { highWaterMark: 0 }), response);
+  }
+  const h = await borrowerV2(t, (request, forward) => {
+    const exchange = transport(request, forward);
+    exchanges.add(exchange);
+    const remove = () => exchanges.delete(exchange);
+    void exchange.then(remove, remove);
+    return exchange;
+  });
+  const reading = (async () => {
+    for await (const value of h.incoming) received.push(value);
+    closed = true;
+  })().catch(error => { socketFailure = error; });
+
+  const runtimeReads = () => h.lend.opened.filter(call => call.method === 'GET');
+  async function until(predicate, description, budget = 0) {
+    for (let turn = 0; turn < 500; turn++) {
+      await nextTurn();
+      if (socketFailure) throw socketFailure;
+      if (predicate()) return;
+      // Let in-flight authorization and body work finish before spending retry time.
+      // Carrier reads are separate from the request that attached the carrier.
+      if (budget && exchanges.size === 0 && turn % 5 === 4) {
+        const step = Math.min(budget, 50);
+        h.clock.advance(step);
+        budget -= step;
+      }
+    }
+    assert.fail(`did not reach ${description} (sent=${sent.length}, runtime POSTs=${posted.length}, 204s=${confirmed.length}, ` +
+      `local ACP outputs=${received.filter(value => value.acp).length}, last receipt=${JSON.stringify(snapshots.at(-1))})`);
+  }
+  const input = (method = 'session/prompt') => {
+    const message = acp(sent.length + 1, method).acp;
+    sent.push(message);
+    return h.send({ acp: message });
+  };
+  const result = id => ({ jsonrpc: '2.0', id, result: { text: '续接' } });
+  const hasResult = id => received.some(value => value.acp?.id === id);
+  const sawMcp = body => received.find(value => value.request?.body === body);
+  const canceled = id => received.some(value => value.mcpCancel === id);
+
+  function push(bytes, delivered) {
+    runtime.push(bytes);
+    required.set(++highest, delivered);
+  }
+
+  function always() {
+    assert.deepEqual(posted, sent.slice(0, posted.length), 'runtime got repeated or unordered ACP');
+    assert.deepEqual(confirmed, posted.slice(0, confirmed.length), '204s are not a contiguous prefix');
+    const ids = received.filter(value => value.mcp).map(value => value.mcp);
+    assert.equal(new Set(ids).size, ids.length, 'MCP was dispatched again');
+    const outputs = received.filter(value => value.acp).map(value => value.acp.id);
+    assert.deepEqual(outputs, sent.slice(0, outputs.length).map(message => message.id), 'ACP output was delivered twice or out of order');
+    assert.deepEqual(received.filter(value => value.acp).map(value => value.acp), outputs.map(result));
+    assert.equal(runtimeReads().length, 1, 'reconnect started another runtime');
+    assert.ok(h.requests.every(request => !request.params.streamId || request.params.streamId === connection));
+    for (const value of snapshots.splice(0)) {
+      assert.ok(value.inSeq >= inSeq && value.inSeq <= confirmed.length, 'invalid cumulative ACP ACK');
+      assert.ok(value.ackOutSeq >= ackOutSeq, 'lender output ACK went backwards');
+      inSeq = value.inSeq;
+      ackOutSeq = value.ackOutSeq;
+    }
+    for (const ack of [...acknowledgments.splice(0), ackOutSeq]) {
+      assert.ok(ack <= highest && !partial.has(ack), 'ACK crossed an incomplete frame');
+      for (const [seq, delivered] of required) {
+        if (seq <= ack) assert.ok(delivered(), 'ACK before local delivery at ' + seq);
+      }
+    }
+  }
+
+  function localMcp(body, options) {
+    const pending = h.mcp(connection, body, options);
+    waiters.add(pending);
+    const remove = () => waiters.delete(pending);
+    void pending.then(remove, remove);
+    return pending;
+  }
+
+  async function cut() {
+    const old = carrier;
+    await old.cut();
+    await until(() => !old.active && h.requests.find(request =>
+      request.path === '/events' && Number(request.params.generation) === old.generation).signal.aborted, 'carrier detach');
+    hit.add('carrier detached');
+    return old.generation;
+  }
+
+  async function resume(generation) {
+    await until(() => carrier.generation > generation && carrier.pulls >= 2, 'new carrier', 1000);
+  }
+
+  async function settle(id = sent.length) {
+    await until(() => (id === 0 || hasResult(id)) &&
+      snapshots.some(value => value.inSeq === id && value.ackOutSeq === highest), 'cold period convergence', 2000);
+    always();
+    assert.equal(inSeq, id);
+    assert.equal(ackOutSeq, highest);
+    assert.equal(confirmed.length, id);
+    hit.add('cold period converged');
+  }
+
+  try {
+    phase = 'ready';
+    trace.push(phase);
+    await until(() => carrier?.pulls >= 2, 'first carrier');
+    [runtime] = runtimeReads();
+    connection = runtime.params.connection;
+    let holdWrite, partialOutputId;
+    h.lend.respond = async (_call, { body }) => {
+      const message = JSON.parse(await new Response(body).text()), id = message.id;
+      posted.push(message);
+      if (holdWrite) await holdWrite.promise;
+      confirmed.push(message);
+      if (dropReceipt?.id === id) dropReceipt.posted.resolve();
+      if (id !== partialOutputId) push(JSON.stringify(result(id)) + '\n', () => hasResult(id));
+      return new Response(null, { status: 204 });
+    };
+    push('{"ready":true}\n', () => received.some(value => value.ready));
+    await settle(0);
+
+    const actions = ['lost receipt', 'lost ACK', 'MCP interleave'];
+    while (actions.length) {
+      phase = actions.splice(pick(actions.length), 1)[0];
+      const id = sent.length + 1;
+      trace.push(phase + ' ACP ' + id);
+      if (phase === 'lost receipt') {
+        partialOutputId = id;
+        dropReceipt = { id, posted: Promise.withResolvers() };
+        await input();
+        await until(() => hit.has('204 before lost response'), 'lost confirmed response', 1000);
+        const wire = Buffer.from(JSON.stringify(result(id)) + '\n');
+        const split = 1 + pick(wire.length - 2);
+        const old = carrier;
+        const pulls = old.pulls;
+        push(wire.subarray(0, split), () => hasResult(id));
+        partial.add(highest);
+        await until(() => old.pulls > pulls, 'partial ACP consumed');
+        assert.equal(hasResult(id), false);
+        always();
+        hit.add('incomplete ACP withheld');
+        changeFrame = 'truncate';
+        push(wire.subarray(split), () => hasResult(id));
+        await until(() => !old.active, 'half frame closed the carrier');
+        assert.equal(hasResult(id), false);
+        await resume(old.generation);
+        hit.add('same stream after 204 and truncation');
+      } else if (phase === 'lost ACK') {
+        dropAck = true;
+        changeFrame = 'duplicate';
+        await input();
+        await until(() => hasResult(id) && hit.has('ack lost before lender'), 'unacknowledged output', 1000);
+        const pulls = carrier.pulls;
+        h.clock.advance(15_000);
+        await until(() => heartbeat?.inSeq === id, 'heartbeat with missing ACK');
+        assert.equal(heartbeat.ackOutSeq, highest - 1);
+        await until(() => carrier.pulls > pulls || received.some(value => value.error), 'heartbeat processed');
+        assert.deepEqual(received.filter(value => value.error), [], 'in-flight ACK must not make a heartbeat terminal');
+        hit.add('heartbeat before ACK recovered');
+        dropAck = false;
+        await resume(await cut());
+      } else {
+        partialOutputId = id;
+        holdWrite = Promise.withResolvers();
+        await input(pick(2) ? 'initialize' : 'session/prompt');
+        await until(() => posted.length === id, 'ACP POST in flight', 1000);
+        const wire = Buffer.from(JSON.stringify(result(id)) + '\n');
+        const split = 1 + pick(wire.length - 2);
+        push(wire.subarray(0, split), () => hasResult(id));
+        const uncommitted = highest;
+        partial.add(uncommitted);
+        const cancel = new AbortController();
+        const body = 'tools/list ' + id, abandoned = 'cancel ' + id;
+        const want = { status: 403, headers: { allow: 'POST' }, body: '{}' };
+        let reply;
+        const request = localMcp(body).then(async response => { reply = [response.status, await response.json()]; });
+        void request.catch(() => {});
+        required.set(++highest, () => sawMcp(body));
+        await until(() => sawMcp(body), 'MCP while ACP is in flight');
+        const abandonedRequest = assert.rejects(localMcp(abandoned, { signal: cancel.signal }));
+        void abandonedRequest.catch(() => {});
+        required.set(++highest, () => sawMcp(abandoned));
+        await until(() => sawMcp(abandoned), 'second MCP while ACP is in flight');
+        assert.equal(hasResult(id), false);
+        always();
+
+        const generation = await cut();
+        await input('session/cancel');
+        assert.equal(posted.length, id, 'another runtime POST overtook the in-flight ACP');
+        const callId = sawMcp(abandoned).mcp;
+        const sendResult = () => h.send({ mcpResult: sawMcp(body).mcp, result: want });
+        // Neither direction can advance the ACP output ACK across the partial record.
+        // Both MCP actions happen with no active carrier and the runtime POST held open.
+        if (pick(2)) {
+          trace.push('result then cancel while detached');
+          await sendResult();
+          cancel.abort();
+          hit.add('socket MCP result before local cancel');
+        } else {
+          trace.push('cancel then result while detached');
+          cancel.abort();
+          await sendResult();
+          hit.add('local cancel before socket MCP result');
+        }
+        required.set(++highest, () => canceled(callId));
+        await abandonedRequest;
+        assert.equal(reply, undefined);
+        assert.equal(confirmed.length, id - 1);
+        await resume(generation);
+        const reattach = h.requests.findLast(request => request.path === '/events');
+        assert.ok(Number(reattach.params.ackOutSeq) < uncommitted);
+        await until(() => reply && canceled(callId), 'MCP result and cancel before 204', 1000);
+        await request;
+        assert.deepEqual(reply, [200, want]);
+        assert.equal(confirmed.length, id - 1);
+        always();
+        hit.add('MCP result and cancel before ACP 204 after reconnect');
+        push(wire.subarray(split), () => hasResult(id));
+        holdWrite.resolve();
+        holdWrite = undefined;
+      }
+      await settle();
+    }
+
+    phase = ending;
+    trace.push(ending);
+    const identity = h.requests.find(request => request.path === '/open').params;
+    const attach = (generation, ack) => h.open('session-v2', { ...identity, generation, ackOutSeq: ack },
+      { machine: F1M, suffix: '/events' });
+    const terminalReason = { revoke: 'revoked', expire: 'grace_expired', overflow: 'buffer_overflow' }[ending];
+    if (ending === 'gap') {
+      await assert.rejects(attach(carrier.generation + 1, ackOutSeq + 1), { code: 'invalid_ack' });
+      await assert.rejects(attach(carrier.generation + 1, ackOutSeq - 1), { code: 'replay_lost' });
+      hit.add('replay window already released');
+      changeFrame = 'gap';
+      await input();
+      await until(() => received.some(value => /序号有缺口/.test(value.error)), 'order boundary', 1000);
+      assert.equal(hasResult(sent.length), false);
+    } else {
+      const pending = assert.rejects(localMcp('terminal waiter'), { code: ending === 'expire' ? 'mcp_timeout' : terminalReason });
+      void pending.catch(() => {});
+      required.set(++highest, () => sawMcp('terminal waiter'));
+      await until(() => sawMcp('terminal waiter'), 'terminal waiter dispatched');
+      const generation = await cut();
+      if (ending === 'revoke') {
+        await h.self['agents.revoke']({ grant: identity.grant });
+        await assert.rejects(h.open('session-v2', { ...identity, streamId: idAt(h.clock.now(), 1),
+          generation: generation + 1, ackOutSeq }, { machine: F1M, suffix: '/events' }), { code: 'forbidden' });
+        hit.add('reconnect revoked');
+      } else if (ending === 'expire') {
+        // Keep the carrier unavailable by advancing past grace before any retry can complete I/O.
+        h.clock.advance(45_000);
+        hit.add('grace deadline passed detached');
+      } else {
+        // Fill the actual 1024-entry replay budget with small runtime chunks while detached.
+        for (let chunks = 0; chunks < 1024; chunks++) runtime.push(' ');
+        await nextTurn();
+        assert.equal(h.lending.streams(), 1);
+        runtime.push(' ');
+        await until(() => runtime.canceled, 'replay budget overflow');
+        hit.add('replay budget hit');
+      }
+      await until(() => received.some(value => value.error?.includes(terminalReason)), terminalReason, 2000);
+      await pending;
+      const terminal = await attach(generation + 100, ackOutSeq);
+      assert.equal(terminal.status, 410);
+      assert.deepEqual(await terminal.json(), { streamId: connection, reason: terminalReason, inSeq: confirmed.length });
+    }
+    await until(() => closed, 'terminal socket EOF', 2000);
+    await reading;
+    await until(() => h.lending.streams() === 0 && runtime.canceled, 'terminal runtime cleanup', 1000);
+    assert.ok(runtime.aborted);
+    assert.equal(waiters.size, 0);
+    assert.equal(exchanges.size, 0);
+    assert.ok([...carriers.values()].every(value => !value.active));
+    await assert.rejects(h.mcp(connection, 'after terminal'), { code: 'forbidden' });
+    always();
+    assert.equal(h.clock.size(), 1, 'only the lender interval may remain');
+    const requestCount = h.requests.length;
+    h.clock.advance(120_000);
+    await nextTurn();
+    assert.equal(h.requests.length, requestCount, 'finished proxy retried during terminal retention');
+
+    // A fresh, authorized open sweeps expired terminal records. Check the old record
+    // through the endpoints before any plugin stop can remove it.
+    const existing = await h.open('session-v2', identity, { machine: F1M, suffix: '/open', body: '' });
+    assert.equal(existing.status, 410);
+    await existing.body.cancel();
+    const { grant } = await h.self['agents.grant']({ machine: F2M, agent: AGY });
+    const fresh = { ...identity, grant, streamId: idAt(h.clock.now(), 1) };
+    h.lend.respond = undefined;
+    const freshOpen = await h.open('session-v2', fresh, { machine: F2M, suffix: '/open', body: '' });
+    assert.equal(freshOpen.status, 200);
+    await freshOpen.body.cancel();
+    await assert.rejects(h.open('session-v2', identity, { machine: F1M, suffix: '/open', body: '' }),
+      { code: ending === 'revoke' ? 'forbidden' : 'expired' });
+    h.clock.advance(45_000);
+    await until(() => h.lending.streams() === 0 && runtimeReads()[1].canceled, 'fresh runtime cleanup');
+    hit.add('bounded terminal retention swept');
+    await h.proxy.stop();
+    h.lending.stop();
+    assert.equal(h.clock.size(), 0);
+    return [...hit];
+  } finally {
+    t.diagnostic('seed=' + seed + ' trace=' + trace.join(' → ') + ' observed=' + [...hit].join(', '));
+    t.diagnostic(disconnectReplay(seed));
+  }
+}
+
+test('borrower v2 random disconnect state machine', async t => {
+  const observed = new Set();
+  const endings = ['revoke', 'expire', 'overflow', 'gap'];
+  const selected = process.env.FRIENDS_V2_SEED ? Number(process.env.FRIENDS_V2_SEED) : null;
+  assert.ok(selected === null || disconnectSeeds.includes(selected), 'select one of the fixed regression seeds');
+  for (const [index, seed] of disconnectSeeds.entries()) {
+    if (selected !== null && selected !== seed) continue;
+    await t.test('seed ' + seed, { timeout: 10000 }, async t => {
+      for (const hit of await disconnectTrace(t, seed, endings[index])) observed.add(hit);
+    });
+  }
+  if (selected === null) {
+    for (const required of ['carrier detached', 'ack lost before lender', '204 before lost response',
+      'incomplete ACP withheld', 'truncated outer frame', 'same stream after 204 and truncation', 'duplicate',
+      'heartbeat before ACK recovered', 'MCP replay on replacement carrier', 'socket MCP result before local cancel',
+      'local cancel before socket MCP result', 'MCP result and cancel before ACP 204 after reconnect', 'reconnect revoked',
+      'grace deadline passed detached', 'replay budget hit', 'replay window already released', 'out of order',
+      'cold period converged', 'bounded terminal retention swept']) {
+      assert.ok(observed.has(required), 'must hit: ' + required);
+    }
+  }
+});
