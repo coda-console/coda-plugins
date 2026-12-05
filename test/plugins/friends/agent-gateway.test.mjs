@@ -2,8 +2,7 @@
 // 每台各一个测试宿主、各一个真实的社交网关（签名、撤回、翻页读取都经它）；Accord 是几台共用的替身网络：发布按（作者, kind, id）存最新一版，
 // 读的时候给出全部记录连同受众（不替读的一方筛受众，筛选由被测代码做）。好友流（coda/accord@1 的 friend）的替身按后缀里的通道找到那台，
 // 以宿主核过的好友身份（ctx.caller.friend）开那台记录的流，拒绝照它的码抛回；H 上 Coda 出借端那一半（lend 下开 coda/agent@1 的六条流、forget）是替身。
-// 本机组件调用时宿主给的 caller（查询 `{ machine, parent: 网关记录 }`、开流 `{ machine }`）是照 Coda 主仓 protocols/calls.mjs 的拼法手写的，
-// 后端真实怎样拼、会话配置组件怎样读目录与开流，只能在主仓验。
+// 多数用例用宿主替身转流，固定 Core 用例另经实际协议、目录和调用组件核对认证边界。
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { ZYV, titleOf } from '../../helpers/accord-keys.mjs';
 import assert from 'node:assert/strict';
@@ -31,8 +30,8 @@ import { registerRuntime } from '../../../plugins/antigravity/isolated-runtime.m
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
-// Optional checkouts used for the compatibility matrix and Core 54 transport baseline.
-const corePath = process.env.FRIENDS_CORE54_BACKEND;
+// Optional clean Core a0c1e093 and pre-isolation Friends sources for the contract and compatibility tests.
+const corePath = process.env.FRIENDS_CORE56_BACKEND;
 const agy = process.env.CODA_TEST_AGY;
 const legacyPath = process.env.FRIENDS_LEGACY_PLUGIN;
 const load = (root, relative) => import(pathToFileURL(join(root, relative)).href);
@@ -614,8 +613,8 @@ test('the isolated friend link relays Antigravity MCP callbacks and interrupts t
 
 for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) {
   const label = (old) => old ? 'old' : 'new';
-  test(`Core 54 negotiation: ${label(oldBorrower)} borrower × ${label(oldHolder)} holder`,
-    { skip: !core || (oldBorrower || oldHolder) && !legacyPath ? '需要固定 Core 54 和旧 Friends 源码目录' : false }, async t => {
+  test(`Core 56 negotiation: ${label(oldBorrower)} borrower × ${label(oldHolder)} holder`,
+    { skip: !core || (oldBorrower || oldHolder) && !legacyPath ? '需要固定 Core 56 和旧 Friends 源码目录' : false }, async t => {
       const net = network();
       const h = await holder(t, net, { legacy: oldHolder, nativeOpen: async () => ({ output: new ReadableStream() }) });
       const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], { legacy: oldBorrower });
@@ -630,8 +629,15 @@ for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) 
         const { targets: [target] } = await b.runtimeCatalog();
         assert.deepEqual({ ...target, id: undefined }, {
           id: undefined, agent: 'antigravity', title: 'Antigravity', location: `好友 · ${titleOf(H)} · Antigravity`,
-          models: [], defaultModel: '', efforts: [], isolated: true,
+          models: [], defaultModel: '', efforts: [], isolated: true, runtime: { id: h.lend.provider.id, author: H },
         });
+        const { body } = net.records.find(record => record.kind === KIND_AGENTS && record.author === H);
+        assert.equal(body.v, 1);
+        const [original] = body.agents, secondRuntime = randomUUID();
+        body.agents.push(original, { grant, spec: { ...original.spec, isolatedRuntime: { ...original.spec.isolatedRuntime, target: secondRuntime } } });
+        await b.gateway.refresh();
+        assert.deepEqual((await b.runtimeCatalog()).targets.map(one => one.runtime.id), [target.runtime.id, secondRuntime]);
+        assert.equal((await targetsOf(b)).length, 1);
       } else {
         const dir = await tempDir(t);
         const { id } = await b.coda.put({ kind: BRIDGE, key: 'local' }, { spec: {} });
@@ -656,8 +662,8 @@ for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) 
 }
 
 
-test('Core 54 runtime through Friends: workspace round trips, cancellation, resume and revoke replay',
-  { skip: !corePath && '需要固定 Core 54 源码目录' }, async t => {
+test('Core 56 runtime through Friends: workspace round trips, cancellation, resume and revoke replay',
+  { skip: !corePath && '需要固定 Core 56 源码目录' }, async t => {
     const { openRuntime } = await load(corePath, 'src/components/session-config/remote-runtime.mjs');
     const { openRemoteMcp } = await load(corePath, 'src/components/session-config/remote-mcp.mjs');
     const checkout = await tempDir(t), net = network(), directories = [], saved = new Set();
@@ -715,10 +721,10 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     const gateway = (await b.runtimeRecord()).id;
     const binding = { mode: 'remote-mcp', agent: target.agent, provider: { kind: 'gateway', gateway }, target: target.id };
     const metrics = [], exchanges = [];
-    const open = async (side, record, name, req) => side.host.stream(record, name,
+    const open = async (side, record, name, req, caller = { machine: TEST_OWNER }) => side.host.stream(record, name,
       new Request(`http://gateway${req.search}`, { method: req.method,
         headers: req.headers, signal: req.signal, ...(req.body ? { body: req.body, duplex: 'half' } : {}) }),
-      { caller: { machine: TEST_OWNER } });
+      { caller });
     const calls = { async open(record, name, req) {
       const started = performance.now();
       const response = await open(b, record, name, req);
@@ -763,7 +769,7 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     assert.equal(metrics[0].outcome, 'answered');
     await until(() => exchanges.length >= before + 4);
     assert.equal(exchanges.length - before, 4, 'prompt plus three MCP answers use four POSTs');
-    t.diagnostic(JSON.stringify({ sample: 'FRIENDS_CORE54_BASELINE', platform: process.platform, arch: process.arch,
+    t.diagnostic(JSON.stringify({ sample: 'FRIENDS_CORE56_RELAY_BASELINE', platform: process.platform, arch: process.arch,
       pid: process.pid, node: process.version, topology: 'single process, in-memory Accord and host relay',
       totalMs: performance.now() - taskStarted, turn: metrics[0], promptExchanges: exchanges.slice(before), startupExchanges: exchanges.slice(0, before) }));
 
@@ -776,6 +782,16 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     await assert.rejects(readFile(join(checkout, 'cancel.txt')), { code: 'ENOENT' });
     const firstOut = h.lend.opened.find(call => call.name === 'runtime-out');
     const borrowerConnection = b.opened.find(call => call.stream === 'runtime-out').params.connection;
+    const bRecord = { kind: RUNTIME_GATEWAY, id: gateway };
+    const write = id => ({ method: 'POST', body: '\n', search: `?target=${id}&connection=${borrowerConnection}` });
+    const { grant: secondGrant } = await h.self['agents.grant']({ machine: B, agent: AGY });
+    await b.gateway.refresh();
+    const secondTarget = (await b.runtimeCatalog()).targets.find(one => one.id === targetId(H, `${secondGrant}\0${target.runtime.id}`));
+    assert.ok(secondTarget);
+    const forwarded = b.opened.length;
+    await assert.rejects(open(b, bRecord, 'runtime-in', write(secondTarget.id)), { code: 'forbidden' });
+    await assert.rejects(open(b, bRecord, 'runtime-in', write(target.id), { machine: randomUUID(), role: 'backend' }), { code: 'forbidden' });
+    assert.equal(b.opened.length, forwarded);
     const cRecord = { kind: RUNTIME_GATEWAY, id: (await c.runtimeRecord()).id };
     const rejected = open(c, cRecord, 'runtime-in', { method: 'POST', body: '\n',
       search: `?target=${otherTarget.id}&connection=${borrowerConnection}` });
@@ -831,7 +847,144 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     assert.ok(h.lend.opened.every(one => one.name.startsWith('runtime-')));
   });
 
-test('Core 54 Friends gateway runs actual agy and returns the project workspace MCP result', {
+test('fixed Core 56 projects the Friends gateway and strips the identity needed for remote admission',
+  { skip: !corePath && '需要固定 Core 56 源码目录' }, async t => {
+    const [{ Protocols }, { ProtocolMirror }, { ProtocolCalls }, { AgentResources }, { openDatabase },
+      { streamCaller }, { originHeader, STREAM_ORIGIN }, { RuntimeExecutions }] = await Promise.all([
+      'components/protocols/protocols', 'components/protocols/mirror', 'components/protocols/calls', 'components/session-config/agent-resources',
+      'storage/database', 'transport/record-streams', 'adapters/http-stream', 'components/session-config/runtime-executions',
+    ].map(path => load(corePath, `src/${path}.mjs`)));
+    const net = network(), h = await holder(t, net, { nativeOpen: async () => assert.fail('Core must reject before opening the runtime') });
+    const hub = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })]);
+    await h.self['agents.grant']({ machine: B, agent: PRIMARY });
+    await hub.gateway.refresh();
+    const { id, spec, status } = await hub.runtimeRecord(), record = { kind: RUNTIME_GATEWAY, id };
+    const { AGENT_RUNTIME_GATEWAY_PROTOCOL: definition } = core;
+    const db = openDatabase(':memory:', { self: () => TEST_OWNER });
+    t.after(() => db.close());
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 277);
+    const protocols = new Protocols({ db, self: () => TEST_OWNER, changed() {}, defined: [definition] });
+    protocols.bind(record.kind);
+    protocols.put({ ...record, spec, status }, 'friends', 'local');
+    const { record: published } = db.recordDirectory.get({ author: TEST_OWNER, kind: protocols.types.get(record.kind).plural, id });
+    assert.deepEqual(published.body, { plugin: 'friends', spec: {}, status });
+
+    const contexts = [];
+    const providers = {
+      admit() {},
+      call(_plugin, _method, [request], { caller }) {
+        contexts.push(caller);
+        return hub.host.call(request.record, request.operation, request.input, { caller });
+      },
+      stream(_plugin, ref, name, { method, path, headers, body, caller, signal }) {
+        contexts.push(caller);
+        return hub.host.stream(ref, name, new Request(`http://gateway${path}`, { method, headers, signal, ...(body ? { body, duplex: 'half' } : {}) }), { caller });
+      },
+    };
+    const local = new ProtocolCalls({ protocols, providers, self: () => TEST_OWNER, mirror: {
+      resolve: ref => ({ ...ref, owner: TEST_OWNER }), place: async ref => ({ ...ref, owner: TEST_OWNER }),
+    } });
+    const { result: catalog } = await local.query(record, 'catalog', {}, randomUUID(), { parent: record });
+    const [target] = catalog.targets;
+    assert.deepEqual(target.runtime, { id: h.lend.provider.id, author: H });
+    await assert.rejects(local.query(record, 'catalog', {}, randomUUID(), { plugin: 'ordinary', parent: { kind: 'plugin', id: 'ordinary' } }), { code: 'forbidden' });
+    const opts = { method: 'GET', owner: TEST_OWNER, signal: new AbortController().signal,
+      search: `?target=${target.id}&connection=${CONNECTION}&participant=${PARTICIPANT}` };
+
+    const projection = { ...published.body, id, owner: TEST_OWNER, version: published.version };
+    const projects = [randomUUID(), randomUUID()];
+    for (const machine of projects) {
+      const reads = [], self = () => machine;
+      const peerProtocols = { types: protocols.types, get: () => null, list: () => [], local: () => true };
+      const mirror = new ProtocolMirror({ protocols: peerProtocols, self, changed() {} });
+      mirror.register(definition);
+      mirror.records = { named: (_plural, key) => key === id ? [projection] : [], heard: () => new Map([[TEST_OWNER, Date.now()]]) };
+      mirror.receive(definition, [projection], [id]);
+      const signedPeer = { backend: machine, device: `backend:${machine}` };
+      const peer = new ProtocolCalls({ protocols: peerProtocols, mirror, self, crossing: {
+        postCall: ({ owner }, request, options) => {
+          assert.equal(owner, TEST_OWNER);
+          return local.receive(request, { caller: machine, signal: options.signal });
+        },
+        openStream: ({ owner }, ref, name, { origin, ...request }) => {
+          assert.equal(owner, TEST_OWNER);
+          return local.open(ref, name, { ...request, here: true, caller: streamCaller(signedPeer, { [STREAM_ORIGIN]: originHeader(origin) }) });
+        },
+      } });
+      const resources = new AgentResources({ agents: { installed: () => [] }, machineId: self, protocols: peerProtocols, mirror,
+        protocolCalls: peer, watch: () => () => {}, log: (...args) => reads.push(args) });
+      t.after(() => resources.close());
+      await resources.reading.get(id);
+      assert.deepEqual(contexts.at(-1), { machine, parent: record });
+      assert.equal(reads.length, 1);
+      assert.deepEqual(resources.others(), []);
+      await assert.rejects(peer.open(record, 'runtime-out', { ...opts, caller: {} }), { code: 'forbidden' });
+      const backendContext = contexts.at(-1);
+      await assert.rejects(peer.open(record, 'runtime-out', { ...opts, caller: streamCaller({ device: 'client' }, {}) }), { code: 'forbidden' });
+      assert.deepEqual(contexts.at(-1), backendContext, 'forwarding erased the original client role');
+      await assert.rejects(peer.open(record, 'runtime-out', { ...opts, caller: { plugin: 'ordinary' } }), { code: 'forbidden' });
+    }
+    assert.deepEqual(hub.opened, []);
+
+    // The current bridge can check its machine grant, but its next call enters the
+    // lender's Core as a plugin and loses the friend principal before execution.
+    protocols.types.register(core.AGENT_RUNTIME_PROTOCOL);
+    const lenderMachine = randomUUID();
+    const lender = new ProtocolCalls({ self: () => lenderMachine,
+      protocols: { types: protocols.types, get: () => ({ ...h.lend.provider, provider: 'antigravity' }) },
+      providers: { stream: () => assert.fail('lender execution must reject a plugin principal') },
+    });
+    lender.runtimeExecutions = new RuntimeExecutions({ store: { run() {} }, now: Date.now });
+    h.lend.respond = ({ ref, name }, { search, signal }) => lender.open(ref, name, {
+      method: 'GET', search, signal, here: true, caller: streamCaller({ plugin: 'friends' }, {}),
+    });
+    await assert.rejects(local.open(record, 'runtime-out', { ...opts, caller: {} }), { code: 'forbidden', message: '隔离执行需要已认证的后端调用方' });
+    assert.equal(h.lend.opened.length, 1);
+  });
+
+test('fixed Core 56 lists duplicate gateway targets but keeps a saved gateway binding for resume and lookup',
+  { skip: !corePath && '需要固定 Core 56 源码目录' }, async t => {
+    const [{ AgentResources }, { executionRoute, refreshExecution }, { generateIdentity, signCert }] = await Promise.all([
+      'components/session-config/agent-resources', 'components/session-config/remote-runtime', 'domain/accord',
+    ].map(path => load(corePath, `src/${path}.mjs`)));
+    const now = Date.now(), agent = 'antigravity', machine = randomUUID(), alternate = randomUUID();
+    const gateway = randomUUID(), second = randomUUID(), here = randomUUID(), grant = randomUUID(), runtime = { id: randomUUID(), author: H };
+    const offer = { id: targetId(H, `${grant}\0${runtime.id}`), agent, title: 'Agent', location: 'Friends',
+      models: [], defaultModel: '', efforts: [], isolated: true, runtime };
+    const project = (id, owner) => [id, { owner, object: { id, provider: 'friends', spec: {}, status: { catalogRevision: 'one' } } }];
+    const heard = new Map([[machine, now], [alternate, now]]);
+    const remote = new Map([[RUNTIME_GATEWAY, new Map([project(second, alternate), project(gateway, machine)])]]);
+    const resources = new AgentResources({ agents: { installed: () => [] }, machineId: () => here, store: { now: () => now },
+      protocols: { get: () => null, list: () => [] }, mirror: { present() {}, remote, records: { heard: () => heard } },
+      protocolCalls: { query: async () => ({ result: { targets: [offer] } }) }, watch: () => () => {} });
+    t.after(() => resources.close());
+    await Promise.all(resources.reading.values());
+    assert.deepEqual(resources.listed().map(entry => entry.gateway), [second, gateway]);
+    assert.equal(resources.startTarget(agent, offer.id).gateway, second);
+
+    const binding = { mode: 'remote-mcp', provider: { kind: 'gateway', gateway, machine }, target: offer.id, agent, runtime };
+    assert.equal(resources.runtimeTarget(binding).gateway, gateway);
+    heard.set(machine, now - 4 * 60_000);
+    assert.throws(() => resources.runtimeTarget(binding), { code: 'peer_offline' });
+    const root = generateIdentity(), identity = generateIdentity();
+    const cert = signCert({ key: identity.author, from: now - 1, until: now + 1 }, root.privateKey);
+    const friends = { identity, certInfo: () => ({ root: root.author, cert }) };
+    const route = executionRoute(binding, here, friends);
+    const executionId = randomUUID();
+    let calls = 0;
+    await assert.rejects(refreshExecution({ route, friends, clock: { now: () => now },
+      binding: { executionId, participantId: PARTICIPANT, turnId: TURN, promptHash: 'a'.repeat(64) },
+      calls: { open(record, name, { owner, search }) {
+        calls++;
+        assert.deepEqual([record, name, owner], [{ kind: RUNTIME_GATEWAY, id: gateway }, 'runtime-result', machine]);
+        assert.deepEqual(Object.fromEntries(new URLSearchParams(search)), { target: offer.id, participant: PARTICIPANT, executionId });
+        throw fail('peer_offline', 'saved gateway is offline');
+      } },
+    }), { code: 'peer_offline' });
+    assert.equal(calls, 1);
+  });
+
+test('Core 56 Friends gateway runs actual agy and returns the project workspace MCP result', {
   skip: process.platform !== 'darwin' || !corePath || !agy,
   timeout: 20000,
 }, async t => {
