@@ -1,8 +1,9 @@
-// 好友签名网关的本机状态：插件状态目录下 `rpc/` 里的四样东西。
+// 好友签名网关的本机状态在插件状态目录的 `rpc/` 下。
 //   grants.json    授权表（持有方）：本机授权行是权威，撤权先落盘。授权行的 `restrict` 是授权的范围（仅限目录），没有就是整台机器。
 //                  表里有任何一行带 `restrict` 时文件的 `v` 是 2，否则是 1：旧版读到 v2 的表按「损坏」停止准入，不会把仅限目录的授权当整台机器放行。
-//                  另有 Agent 类的行（`type: 'agent'`，把本机一条 coda/agent@1 记录借给一台好友机器）：表里有它时 `v` 是 3，旧版读到同样按损坏停止准入。
+//                  Agent 类旧行用 `grantee` 表示受授机器（v3），新行用 `subject` 与 `label`（v4）。同一张 v4 表可保留旧行。
 //                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
+//   agent-participants.json  隔离会话的参与者映射。v2 增加经委托的参与者与授权的绑定，保留至撤权后供续接和回查时核对。
 //   inflight.json  在途与去重表（持有方）：键是 (调用方作者, 请求号)，状态只进不退，终态先落盘。
 //   outgoing.json  发出表（调用方）：本人查账用；也存着请求正文与核对回答要的各项（发出时的作者、持有方、授权号、摘要），重启后收尾、补发取消、撤回都照它。
 //   ledger-YYYY-MM.jsonl  操作记录（持有方）：每个请求一行，拒绝按「作者、原因、分钟」合并成一行，留 90 天。
@@ -13,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { isAuthor, rebuildExecInput, requestDigest, restrictOk } from './rpc-format.mjs';
+import { agentLabelOk, agentSubjectOk, isAuthor, isUuid, matchesAgentSubject, rebuildExecInput, requestDigest, restrictOk } from './rpc-format.mjs';
 
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
 export const LIMITS = Object.freeze({
@@ -53,12 +54,14 @@ const isFlag = value => typeof value === 'boolean';
 const grantFieldsOk = entry => isPlain(entry) && isPlain(entry.holder) && isAuthor(entry.holder.machine)
   && isAuthor(entry.grantee) && (entry.granteePerson === null || isFlag(entry.granteePerson)) && isTarget(entry.target) && Array.isArray(entry.ops) && entry.ops.length === 1 && entry.ops[0] === 'exec'
   && isTime(entry.createdAt) && optional(entry.restrict, restrictOk) && optional(entry.revokedAt, isTime) && optional(entry.endedBy, isText) && optional(entry.retractedAt, isTime);
-// Agent 类授权行：受授机器钥匙（`grantee`）、本机 Agent 记录（`agent`）、可选的 Claude MCP 链路标记（`friendMcp`）；授权号、授予时的本机机器钥匙、
-// 授予与撤销时刻同 exec 行。键是固定的一组，多一项少一项都不合格。
 const isAgentRow = entry => entry?.type === 'agent';
-const agentFieldsOk = entry => isPlain(entry) && hasKeys(entry, ['type', 'holder', 'grantee', 'agent', 'createdAt'], ['id', 'revokedAt', 'friendMcp'])
-  && optional(entry.friendMcp, value => value === true) && isAgentRow(entry) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine) && isAuthor(entry.grantee) && isText(entry.agent)
-  && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
+const agentFieldsOk = entry => {
+  const base = ['type', 'holder', 'agent', 'createdAt'], optionalKeys = ['id', 'revokedAt', 'friendMcp'];
+  return (hasKeys(entry, [...base, 'grantee'], optionalKeys) && isAuthor(entry.grantee) && isText(entry.agent)
+    || hasKeys(entry, [...base, 'subject', 'label'], optionalKeys) && agentSubjectOk(entry.subject) && agentLabelOk(entry.label) && isUuid(entry.agent))
+    && optional(entry.friendMcp, value => value === true) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine)
+    && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
+};
 const grantOk = entry => (isAgentRow(entry) ? agentFieldsOk(entry) : grantFieldsOk(entry)) && isText(entry.id);
 
 // 在途项按状态校验：非终态要有完整的子调用参数（固定目标、重建后的输入；幂等键与最晚启动时刻每项都有），且不带结局与「已签出」；
@@ -87,12 +90,18 @@ const outgoingOk = entry => isPlain(entry) && isText(entry.request) && isText(en
   && (entry.parent === null || isText(entry.parent)) && isTime(entry.expiresAt) && OUT_STATES.includes(entry.state)
   && isAuthor(entry.author) && isAuthor(entry.holder) && isText(entry.grant) && isText(entry.digest) && isPlain(entry.body) && optional(entry.settled, value => value === true);
 
-const participantKey = ({ grant, target, participant }) => `${grant}/${target}/${participant}`;
+const participantKey = ({ grant, target, participant, delegated }) => delegated ? `${target}/${participant}` : `${grant}/${target}/${participant}`;
 const TABLES = {
   participants: { file: 'agent-participants.json', field: 'entries', keyOf: participantKey,
-    ok: entry => isPlain(entry) && ['grant', 'target', 'participant', 'mapped'].every(key => uuid(entry[key])) },
+    version: entries => Object.values(entries).some(entry => entry?.delegated === true) ? 2 : 1,
+    ok: entry => isPlain(entry) && ['grant', 'target', 'participant'].every(key => uuid(entry[key]))
+      && (entry.delegated === true ? entry.mapped === undefined : entry.delegated === undefined && uuid(entry.mapped)) },
   grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id,
-    version: entries => Object.values(entries).some(isAgentRow) ? 3 : Object.values(entries).some(entry => entry?.restrict !== undefined) ? 2 : 1 },
+    version: entries => {
+      const rows = Object.values(entries);
+      return rows.some(entry => isAgentRow(entry) && Object.hasOwn(entry, 'subject')) ? 4
+        : rows.some(isAgentRow) ? 3 : rows.some(entry => entry?.restrict !== undefined) ? 2 : 1;
+    } },
   inflight: { file: 'inflight.json', field: 'entries', ok: inflightOk, keyOf: entry => inflightKey(entry.caller, entry.request) },
   outgoing: { file: 'outgoing.json', field: 'entries', ok: outgoingOk, keyOf: entry => entry.request },
 };
@@ -252,18 +261,30 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
 
   // ---- Agent 类授权 ----
 
-  // 同一把本机机器钥匙、同一台受授机器、同一条 Agent 记录已有没撤的：原样给回（`created: false`），不另生成授权号；否则生成、落盘（`created: true`）。
-  const addAgentGrant = ({ holder, grantee, agent, createdAt, friendMcp }) => serial(async () => {
-    const fields = { type: 'agent', holder, grantee, agent, createdAt, ...(friendMcp ? { friendMcp: true } : {}) };
+  const addAgentGrant = ({ holder, grantee, subject, label = '', agent, createdAt, friendMcp }) => serial(async () => {
+    const fields = { type: 'agent', holder, agent, createdAt, ...(subject === undefined ? { grantee } : { subject, label }),
+      ...(friendMcp ? { friendMcp: true } : {}) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
     const grants = await load('grants');
-    const live = Object.values(grants).find(one => isAgentRow(one) && one.revokedAt === undefined && one.holder.machine === holder.machine && one.grantee === grantee && one.agent === agent && one.friendMcp === fields.friendMcp);
-    if (live) return { created: false, entry: live };
+    // 旧 machine 调用重复提交时仍返回旧式授权。显式 subject 的每次授出都创建新授权。
+    if (subject === undefined) {
+      const prior = Object.values(grants).find(row => isAgentRow(row) && row.revokedAt === undefined
+        && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp);
+      if (prior) return { created: false, entry: prior };
+    }
     const entry = { id: newId(), ...fields };
     if (grants[entry.id]) throw invalid(`授权号 ${entry.id} 已存在`);
     grants[entry.id] = entry;
     await save('grants', grants);
     return { created: true, entry };
+  });
+  const labelAgentGrant = (id, label) => serial(async () => {
+    const grants = await load('grants'), row = grants[id];
+    if (!isAgentRow(row) || row.revokedAt !== undefined) return null;
+    const { grantee, ...entry } = row;
+    grants[id] = { ...entry, subject: entry.subject ?? { kind: 'machine', key: grantee }, label };
+    await save('grants', grants);
+    return grants[id];
   });
   // 撤一条 Agent 授权：先落盘再返回，已撤的不改撤销时刻；没有这条给 null。
   const revokeAgentGrant = (id, at = now()) => serial(async () => {
@@ -277,15 +298,26 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   });
 
   // 与撤权共用同一条队列。先保存映射，再允许打开运行时。
-  const bindAgentParticipant = ({ grant, target, participant, friend }) => serial(async () => {
+  const bindAgentParticipant = ({ grant, target, participant, caller }) => serial(async () => {
     const row = (await load('grants'))[grant];
-    if (!isAgentRow(row) || row.revokedAt !== undefined || row.grantee !== friend) return null;
+    if (!isAgentRow(row) || row.revokedAt !== undefined || !matchesAgentSubject(row, caller)) return null;
     const entries = await load('participants'), key = participantKey({ grant, target, participant });
     if (!entries[key]) {
       entries[key] = { grant, target, participant, mapped: randomUUID() };
       await save('participants', entries);
     }
     return entries[key].mapped;
+  });
+  // Core 校验的凭证固定原 participant UUID。保留它的授权归属，以免经另一份授予续接或回查。
+  const checkAgentParticipant = ({ grant, target, participant, caller, create }) => serial(async () => {
+    const row = (await load('grants'))[grant];
+    if (!isAgentRow(row) || row.revokedAt !== undefined || !matchesAgentSubject(row, caller)) return false;
+    const entries = await load('participants'), entry = { grant, target, participant, delegated: true }, key = participantKey(entry);
+    if (!entries[key] && create) {
+      entries[key] = entry;
+      await save('participants', entries);
+    }
+    return entries[key]?.grant === grant;
   });
   const listAgentParticipants = grant => serial(async () => Object.values(await load('participants')).filter(entry => entry.grant === grant));
   const removeAgentParticipant = entry => serial(async () => {
@@ -627,10 +659,10 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     listGrants: () => serial(async () => Object.values(await load('grants')).filter(entry => !isAgentRow(entry))),
     getGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return entry && !isAgentRow(entry) ? entry : null; }),
     addGrant, findLiveGrant, revokeGrant, setRestrict, endGrants, markGrantRetracted,
-    bindAgentParticipant, listAgentParticipants, removeAgentParticipant,
+    bindAgentParticipant, checkAgentParticipant, listAgentParticipants, removeAgentParticipant,
     listAgentGrants: () => serial(async () => Object.values(await load('grants')).filter(isAgentRow)),
     getAgentGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return isAgentRow(entry) ? entry : null; }),
-    addAgentGrant, revokeAgentGrant,
+    addAgentGrant, revokeAgentGrant, labelAgentGrant,
     admit, get, cancel, markSubmitted, finish, markLogged, markSigned, markRetracted, purge, quota, readClock, writeClock,
     listInflight: () => serial(async () => Object.values(await load('inflight'))),
     listOutgoing: () => serial(async () => Object.values(await load('outgoing'))),

@@ -735,11 +735,9 @@ function drawShare(m, row) {
     h('div', { class: 'ops-list' }, ops?.problem ? h('p', { class: 'error' }, ops.problem) : !ops ? h('p', { class: 'empty' }, row.author ? '正在读取…' : '还没有操作记录')
       : ops.rows.length ? [...ops.rows.map(one => opRow(sh, one)), h('p', { class: 'hint' }, '完整记录：coda self ledger.list')] : h('p', { class: 'empty' }, '还没有操作记录'))));
 }
-// ---- 借给 TA 的 Agent：本机（详情所在那台）的 Agent 授给 TA 的某台机器 ----
-// 行的状态都取自模块的 agents.list：使用中（桥上此刻有这份授权的连接）、目录待同步（带原因）、清理没完成（撤了而清理没做成，带原因）、可用；
-// 授出、撤销在途时这一行显示授出中、撤销中，被拒的原因写在那一行。这里借出 Antigravity，能选的 Agent 由模块列出。
+// ---- 借给 TA 的 Agent：从详情所在机授给一个好友根身份或一台机器 ----
 const LEND_STATUS = { available: ['可用', 'bound'], inUse: ['使用中', 'bound'], catalog_pending: ['目录待同步', 'pending'], cleanup: ['清理没完成', 'conflict'],
-  granting: ['授出中', 'busy'], revoking: ['撤销中', 'busy'] };
+  revoking: ['撤销中', 'busy'] };
 async function readAgents(m) {
   const sh = shareOf(m);
   try {
@@ -751,15 +749,43 @@ async function readAgents(m) {
 const mergeAgent = (sh, made) => { const all = sh.agents ?? []; sh.agents = all.some(g => g.grant === made.grant) ? all.map(g => (g.grant === made.grant ? made : g)) : [...all, made]; };
 // 这位好友已互认的机器：机器钥匙 → 连接的名字（同详情里那条连接）。
 const friendMachines = row => new Map(row.channels.filter(c => c.status === 'bound' && c.machine).map(c => [c.machine, c.peerNode ?? c.node]));
-async function lendTo(m, agent, machine) {
-  const sh = shareOf(m), key = `p:${agent}:${machine}`;
-  closePicker();
-  sh.lending.set(key, { agent, machine });
-  draw();
-  try { mergeAgent(sh, await ask(m, 'agents.grant', { machine, agent })); sh.lending.delete(key); }
-  catch (e) { sh.lending.set(key, { agent, machine, error: e.message }); }
-  draw();
+const grantSubject = g => g.subject ?? { kind: 'machine', key: g.machine };
+const subjectName = (subject, machines) => subject.kind === 'rootAuthor' ? 'TA 名下的机器' : machines.get(subject.key);
+
+function openLendForm(m, row, choice, grant) {
+  const ctx = picker.ctx = { m, stage: 'agent-form', busy: false };
+  const sh = shareOf(m), subject = grant ? grantSubject(grant) : choice.subject, agent = grant?.agent ?? choice.agent;
+  const resource = sh.agentTitles?.get(agent) ?? 'Agent', recipient = subjectName(subject, friendMachines(row));
+  picker.dialog.heading.textContent = grant ? '修改展示名' : '把 Agent 借给 TA';
+  const input = h('input', { type: 'text', placeholder: `${resource} · ${m.name}`, 'aria-label': '展示名' });
+  input.value = grant?.label ?? '';
+  const notice = h('p', { class: 'error', role: 'alert', hidden: true });
+  const save = h('button', { class: 'btn', type: 'submit' }, grant ? '保存' : '授出');
+  const form = h('form', { class: 'stack scope-form', onsubmit: async event => {
+    event.preventDefault();
+    if (ctx.busy) return;
+    ctx.busy = save.disabled = true;
+    save.textContent = grant ? '正在保存…' : '正在授出…';
+    notice.hidden = true;
+    try {
+      const label = input.value;
+      mergeAgent(sh, await ask(m, grant ? 'agents.edit' : 'agents.grant',
+        grant ? { grant: grant.grant, label } : { subject, agent, label }));
+      if (picker.ctx === ctx) closePicker();
+    } catch (error) {
+      notice.textContent = error.message;
+      notice.hidden = false;
+    } finally {
+      ctx.busy = save.disabled = false;
+      save.textContent = grant ? '保存' : '授出';
+      draw();
+    }
+  } }, h('div', { class: 'target-box' }, h('span', { class: 'g-name' }, resource), h('span', { class: 'g-sub' }, recipient)),
+  h('label', { class: 'stack' }, '展示名（选填）', input), notice, h('div', { class: 'actions' }, save));
+  fill(picker.dialog.body, form);
+  input.focus();
 }
+
 async function unlend(m, g) {
   const sh = shareOf(m);
   state.menu = null;
@@ -771,25 +797,33 @@ async function unlend(m, g) {
 }
 function lendBlock(m, row) {
   const sh = shareOf(m), machines = friendMachines(row), title = id => sh.agentTitles?.get(id) ?? 'Agent';
-  const rows = [
-    ...(sh.agents ?? []).filter(g => machines.has(g.machine) && (g.revokedAt === undefined || g.cleanup)).map(g => {
-      const local = sh.lending.get(g.grant), busy = Boolean(local && !local.error), where = `${title(g.agent)} · ${machines.get(g.machine)}`;
-      const [badge, sub, error] = busy ? [LEND_STATUS.revoking, null] : g.revokedAt !== undefined ? [LEND_STATUS.cleanup, g.cleanupError, true]
-        : local?.error ? [LEND_STATUS[g.inUse ? 'inUse' : g.status] ?? LEND_STATUS.available, local.error, true]
-        : g.inUse ? [LEND_STATUS.inUse, `使用中 · ${where}`] : g.status === 'catalog_pending' ? [LEND_STATUS.catalog_pending, g.catalogError, true] : [LEND_STATUS.available, null];
-      return shareRow({ key: `a:${g.grant}`, name: where, sub, subKind: error ? 'error' : null, badge, busy,
-        menu: g.revokedAt === undefined ? [{ label: '撤销', note: '同时断开 TA 正在用的连接', danger: true, run: () => unlend(m, g) }] : null });
-    }),
-    ...[...sh.lending].filter(([key, p]) => key.startsWith('p:') && machines.has(p.machine)).map(([key, p]) => shareRow({ key, name: `${title(p.agent)} · ${machines.get(p.machine)}`,
-      sub: p.error ?? null, subKind: p.error ? 'error' : null, badge: p.error ? ['未授出', 'conflict'] : LEND_STATUS.granting, busy: !p.error,
-      menu: p.error ? [{ label: '移除', run: () => { sh.lending.delete(key); state.menu = null; draw(); } }] : null })),
-  ];
+  const grants = (sh.agents ?? []).filter(g => {
+    const subject = grantSubject(g);
+    return (g.revokedAt === undefined || g.cleanup)
+      && (subject.kind === 'rootAuthor' ? subject.key === row.author : machines.has(subject.key));
+  });
+  const nameOf = g => g.label || `${title(g.agent)} · ${m.name}`;
+  const names = new Map();
+  for (const g of grants) names.set(nameOf(g), (names.get(nameOf(g)) ?? 0) + 1);
+  const rows = grants.map(g => {
+    const local = sh.lending.get(g.grant), busy = Boolean(local && !local.error);
+    const name = nameOf(g), display = names.get(name) > 1 ? `${name} · ${(g.target ?? g.grant).slice(0, 8)}` : name;
+    const recipient = subjectName(grantSubject(g), machines);
+    const [badge, sub, error] = busy ? [LEND_STATUS.revoking, recipient] : g.revokedAt !== undefined ? [LEND_STATUS.cleanup, g.cleanupError, true]
+      : local?.error ? [LEND_STATUS[g.inUse ? 'inUse' : g.status] ?? LEND_STATUS.available, local.error, true]
+      : g.inUse ? [LEND_STATUS.inUse, recipient] : g.status === 'catalog_pending' ? [LEND_STATUS.catalog_pending, g.catalogError, true] : [LEND_STATUS.available, recipient];
+    return shareRow({ key: `a:${g.grant}`, name: display, sub, subKind: error ? 'error' : null, badge, busy,
+      menu: g.revokedAt === undefined ? [
+        { label: '修改展示名…', run: () => { state.menu = null; openLendForm(m, row, null, g); draw(); } },
+        { label: '撤销', note: '同时断开 TA 正在用的连接', danger: true, run: () => unlend(m, g) },
+      ] : null });
+  });
   return h('div', {}, h('div', { class: 'sub-head' }, '借给 TA 的 Agent', h('span', { class: 'spacer' }),
     h('button', { class: 'btn quiet small', type: 'button', disabled: !machines.size || sh.agents === null, 'aria-label': '授出 Agent', onclick: () => openLendPicker(m, row) }, '授出…')),
   h('ul', { class: 'glist' }, sh.agentsProblem ? h('li', { class: 'error g-empty' }, sh.agentsProblem) : sh.agents === null ? emptyRow(row.author ? '正在读取…' : '还没有借给 TA 的 Agent')
     : rows.length ? rows : emptyRow('还没有借给 TA 的 Agent')));
 }
-// 选一个本机的 Agent、TA 的一台机器：每个组合一行，已借出的不能再选。
+// 先选本机 Agent 和授权对象，再填展示名。
 function openLendPicker(m, row) {
   picker.ctx = { m, row, stage: 'agents' };
   picker.dialog.heading.textContent = '把 Agent 借给 TA';
@@ -800,15 +834,16 @@ function openLendPicker(m, row) {
 function drawLendPicker() {
   if (picker.ctx?.stage !== 'agents') return;
   const { m, row } = picker.ctx, sh = shareOf(m), machines = friendMachines(row);
-  const lent = new Set([...(sh.agents ?? []).filter(g => g.revokedAt === undefined).map(g => `${g.agent} ${g.machine}`),
-    ...[...sh.lending.values()].filter(p => p.agent && !p.error).map(p => `${p.agent} ${p.machine}`)]);
-  const choices = [...(sh.agentTitles ?? [])].flatMap(([agent, name]) => [...machines].map(([machine, where]) => ({ agent, name, machine, where })));
-  fill(picker.list, choices.length ? choices.map(one => {
-    const why = lent.has(`${one.agent} ${one.machine}`) ? '已借给 TA' : '';
-    return h('li', {}, h('button', { class: 'pick', type: 'button', disabled: Boolean(why), onclick: () => { if (!why) lendTo(m, one.agent, one.machine); } },
-      h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, one.name), h('span', { class: 'g-sub truncate' }, `借给 TA 的 ${one.where}`)),
-      why ? h('span', { class: 'why' }, why) : null));
-  }) : emptyRow('本机没有能借出的 Claude SDK 或 Antigravity。'));
+  const subjects = [...machines.keys()].map(key => ({ kind: 'machine', key }));
+  if (row.author && row.channels.some(c => c.status === 'bound' && c.certified === true))
+    subjects.unshift({ kind: 'rootAuthor', key: row.author });
+  const choices = [...(sh.agentTitles ?? [])].flatMap(([agent, name]) =>
+    subjects.map(subject => ({ agent, name, subject })));
+  fill(picker.list, choices.length ? choices.map(one =>
+    h('li', {}, h('button', { class: 'pick', type: 'button', onclick: () => openLendForm(m, row, one) },
+      h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, one.name),
+        h('span', { class: 'g-sub truncate' }, subjectName(one.subject, machines))))))
+    : emptyRow('本机没有能借出的 Claude SDK 或 Antigravity。'));
 }
 
 // 操作记录的摘要：时间、操作、命令摘要、结局、耗时。

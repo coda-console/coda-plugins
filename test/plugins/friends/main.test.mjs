@@ -32,7 +32,7 @@ test('activate registers the policy and sharing handlers, the gateway operations
   const h = await host(t);
   t.after(deactivate);
   await activate(h.coda);
-  assert.deepEqual([...h.self.keys()].sort(), ['agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
+  assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
     'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets']);
   assert.deepEqual(h.operations.sort(), ['coda/agent-gateway@1/catalog', 'coda/agent-runtime-gateway@1/catalog', ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec']);
   await settled();
@@ -113,7 +113,7 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
   await settled();
   deactivate();
   // 借用端的网关不要状态目录，照样登记、照样撤掉。
-  assert.deepEqual(h.disposed.sort(), ['agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'coda/agent-gateway@1/catalog', 'coda/agent-runtime-gateway@1/catalog', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
+  assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'coda/agent-gateway@1/catalog', 'coda/agent-runtime-gateway@1/catalog', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
     'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets',
     ...['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `stream coda/agent-gateway@1/${name}`), 'stream coda/agent-runtime-gateway@1/runtime-in', 'stream coda/agent-runtime-gateway@1/runtime-out', 'stream coda/agent-runtime-gateway@1/runtime-result', 'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'watch']);
   deactivate();

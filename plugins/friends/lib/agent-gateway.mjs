@@ -27,8 +27,9 @@ import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
 import { BRIDGE, BRIDGE_STREAMS, RUNTIME, passHeaders, isClaudeAgent, isAntigravityAgent } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
-import { KIND_AGENTS, isAuthor, machineOf, verifyAgents } from './rpc-format.mjs';
+import { KIND_AGENTS, KIND_AGENT_TARGETS, isAuthor, machineOf, signerOf, targetId, verifyAgents, verifyAgentTargets } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
+export { targetId } from './rpc-format.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const GATEWAY = 'coda/agent-gateway@1', GATEWAY_KEY = 'local', MAX_TARGETS = 500;
@@ -37,11 +38,6 @@ const RUNTIME_STREAMS = ['runtime-out', 'runtime-in', 'runtime-result'];
 const CLAUDE_PROXY = 'magpie-friend-claude', ANTIGRAVITY_PROXY = 'magpie-friend-antigravity';
 
 const sha256 = text => createHash('sha256').update(text).digest('hex');
-/** 目标号：sha256("friends/agent-target\0" + 持有机钥匙 + "\0" + 授权号) 排成小写 UUID（版本位 4、变体位 a）。 */
-export function targetId(holder, grant) {
-  const hex = sha256(`friends/agent-target\0${holder}\0${grant}`);
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
 // 协议 location 的上限：200 个字符，按码点计（Ajv 的 maxLength 也是这样算）。
 const LOCATION_MAX = 200;
 /** Agent 的展示名：title 是字符串且非空就用它，否则 agent 是字符串就用它，都不是就是空串（spec 校验会逐项拒掉这一项）。不抛错。 */
@@ -53,6 +49,18 @@ function locationOf(name, agent = '') {
   return rest.length <= room ? `${head.join('')}${agent}` : `${head.join('')}${rest.slice(0, room - 1).join('')}…`;
 }
 const revisionOf = targets => sha256(JSON.stringify(targets)).slice(0, 32);
+// Core 57 的目录只接受既有 title/location 字段。v2 的重名按稳定目标 UUID 补短标识。
+function disambiguate(rows, specOf, versionedIds) {
+  const counts = new Map();
+  for (const row of rows) {
+    const { title } = specOf(row);
+    counts.set(title, (counts.get(title) ?? 0) + 1);
+  }
+  for (const row of rows) {
+    const spec = specOf(row);
+    if (versionedIds.has(row.id) && counts.get(spec.title) > 1) spec.title = `${[...spec.title].slice(0, 189).join('')} · ${row.id.slice(0, 8)}`;
+  }
+}
 // 一个目标合不合 catalog 结果的 schema：单独放进一份结果里校验；合规是 null，否则是错在哪。
 const targetProblem = target => pointProblem(AGENT_GATEWAY_PROTOCOL.operations.catalog.result, { targets: [target] }, 'catalog');
 // Validate each isolated runtime in the signed v1 offer before exposing it to Core.
@@ -72,7 +80,7 @@ const fromRemoteCore = (caller, keys) => keysAre(caller, keys) && caller.core ==
   && typeof caller.machine === 'string' && caller.machine.length > 0;
 
 /** `pages`、`onAccord`：网关的翻页读取与 Accord 变化通知。 */
-export function createAgentGateway(coda, { pages, onAccord, timers = globalThis, pollMs = POLL_MS, log = text => console.error(text) } = {}) {
+export function createAgentGateway(coda, { pages, onAccord, timers = globalThis, pollMs = POLL_MS, lendRuntime, log = text => console.error(text) } = {}) {
   let stopped = false, timer = null, chain = Promise.resolve(), gatewayId = null, owner = null, runtimeId = null, runtimeOwner = null, written = null, runtimeWritten = null;
   let current = { targets: [], routes: new Map(), proxies: new Map(), runtimeTargets: [], runtimeRoutes: new Map(), revision: revisionOf([]) };
   const handles = [];
@@ -94,17 +102,28 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     try { accord = await coda.get(ACCORD); } catch (e) { if (e?.code !== 'not_found') throw e; /* 没有 Accord：没有身份，也没有好友 */ }
     const me = machineOf(accord);
     const friends = (Array.isArray(accord?.status?.friends) ? accord.status.friends : []).filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine));
+    const versionedIds = new Set();
     const found = [], routes = new Map(), proxies = new Map(), runtimeTargets = [], runtimeRoutes = new Map();
     if (isAuthor(me) && friends.length) {
       const nick = friend => (isAuthor(friend.author) ? friend.author : friend.machine);
       const titles = identityTitles(friends.map(nick));
-      const { records } = await pages({ kind: KIND_AGENTS, includeAudience: true }, Infinity);
+      const [legacy, versioned] = await Promise.all([KIND_AGENTS, KIND_AGENT_TARGETS]
+        .map(kind => pages({ kind, includeAudience: true }, Infinity)));
+      const signer = signerOf(accord), root = signer.person && signer.canSign ? signer.author : null;
+      const records = [...versioned.records, ...legacy.records];
       for (const record of records.filter(one => one?.local !== true).sort((a, b) => (a.author < b.author ? -1 : a.author > b.author ? 1 : 0))) {
-        const friend = friends.find(one => one.machine === record.author), checked = friend ? verifyAgents(record, { self: me, peer: record.author }) : null;
+        const friend = friends.find(one => one.machine === record.author);
+        if (!friend) continue;
+        const v2 = record.kind === KIND_AGENT_TARGETS;
+        const checked = v2 ? verifyAgentTargets(record, { self: record.body?.subjectKind === 'rootAuthor' ? root : me, peer: record.author })
+          : verifyAgents(record, { self: me, peer: record.author });
         if (!checked?.ok) continue;
         const name = titles.get(nick(friend));
-        for (const { grant, spec } of checked.body.agents) {
-          const id = targetId(record.author, grant), location = locationOf(name, agentName(spec));
+        for (const { grant, spec, label } of checked.body.agents) {
+          const id = targetId(record.author, grant);
+          const machineName = checked.body.machineName;
+          const display = v2 ? [...(label.trim() || `${agentName(spec)} · ${machineName}`)].slice(0, 200).join('') : null;
+          const location = v2 ? locationOf(machineName) : locationOf(name, agentName(spec));
           if (isClaudeAgent(spec) || isAntigravityAgent(spec)) {
             const agy = isAntigravityAgent(spec);
             if (spec.friendMcp === true && spec.title !== undefined && typeof spec.title !== 'string') {
@@ -114,18 +133,23 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
             if (spec.friendMcp === true) {
               const offer = spec.isolatedRuntime;
               if (offer?.v === 1 && !pointProblem(offerSchema, offer, 'isolatedRuntime') && offer.agent === spec.agent && runtimeTargets.length < MAX_TARGETS) {
-                // 旧目录信封仍是 v1。目标 ID 同时固定授权和出借方运行时记录。
+                // 目标 ID 同时固定授权和出借方运行时记录。
                 const { v, target, ...catalogSpec } = offer;
                 const runtimeTarget = targetId(record.author, `${grant}\0${target}`);
                 if (!runtimeRoutes.has(runtimeTarget)) {
-                  runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: locationOf(name, catalogSpec.title),
-                    runtime: { id: target, author: friend.machine } });
-                  runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope });
+                  if (v2) versionedIds.add(runtimeTarget);
+                  runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: v2 ? location : locationOf(name, catalogSpec.title),
+                    ...(v2 ? { title: display } : {}), runtime: { id: target, author: friend.machine } });
+                  const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
+                  runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
+                    ...(gateway ? { gateway } : {}),
+                    ...(checked.body.subjectKind === 'rootAuthor' ? { root } : {}) });
                 }
               }
               if (routes.has(id) || proxies.has(id)) continue;
+              if (v2) versionedIds.add(id);
               proxies.set(id, { id, location, ...(agy ? { agent: 'antigravity' } : {}), grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author });
-              found.push({ id, location: locationOf(name), spec: { agent: agy ? ANTIGRAVITY_PROXY : CLAUDE_PROXY, title: agy ? 'Antigravity' : 'Claude', plugin: 'magpie',
+              found.push({ id, location: v2 ? location : locationOf(name), spec: { agent: agy ? ANTIGRAVITY_PROXY : CLAUDE_PROXY, title: display ?? (agy ? 'Antigravity' : 'Claude'), plugin: 'magpie',
                 defaultModel: '', models: [], modes: [] } });
             }
             continue;
@@ -142,6 +166,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       log(`好友借给本机的 Agent 有 ${found.length} 个，超过上限 ${MAX_TARGETS}，后 ${found.length - MAX_TARGETS} 个没有列出`);
       for (const { id } of found.splice(MAX_TARGETS)) { routes.delete(id); proxies.delete(id); }
     }
+    disambiguate(runtimeTargets, row => row, versionedIds);
+    disambiguate(found.filter(row => proxies.has(row.id)), row => row.spec, versionedIds);
+    for (const row of found) if (versionedIds.has(row.id) && proxies.has(row.id)) proxies.get(row.id).location = row.spec.title;
     return { targets: found, routes, proxies, runtimeTargets, runtimeRoutes, revision: revisionOf(found) };
   }
 
@@ -188,7 +215,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     return forward(name, request, { ...rest, grant: route.grant }, route, BRIDGE, route.bridge, signal);
   }
 
-  async function runtimeRelay(name, request, { input, caller, signal }) {
+  async function runtimeRelay(name, request, ctx) {
+    const { input, caller, signal } = ctx;
+    if (!stopped && caller?.friend && lendRuntime) return lendRuntime(name, request, ctx);
     if (stopped || !(fromCoda.stream(caller, runtimeOwner) || fromRemoteCore(caller, 'core,machine')))
       throw refuseRuntime();
     const { target, ...params } = input, { connection } = params, machine = caller.machine;
@@ -199,9 +228,12 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     const accord = await coda.get(ACCORD);
     const bound = accord.status.friends.some(friend => statusOf(friend) === 'bound' && friend.machine === route.author
       && friend.node === route.channel && friend.scope === route.scope);
-    if (!bound) throw refuse();
+    const signer = signerOf(accord);
+    if (!bound || route.root && !(signer.person && signer.canSign && signer.author === route.root)) throw refuse();
     // 实际出借方复查授权并核验执行凭证。回查按原绑定寻址，不依赖活连接。
-    const open = lifetime => forward(name, request, params, route, RUNTIME, route.target, lifetime);
+    const open = lifetime => route.gateway
+      ? forward(name, request, { target, ...params }, route, RUNTIME_GATEWAY, route.gateway, lifetime)
+      : forward(name, request, params, route, RUNTIME, route.target, lifetime);
     signal.throwIfAborted();
     if (name === 'runtime-result') return open(signal);
 
@@ -226,7 +258,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
   return {
     // 测试与诊断用：此刻的目录与网关记录 ID。
     catalog: () => current, proxies: () => current.proxies, id: () => gatewayId,
-    refresh,
+    refresh, runtimeId: () => runtimeId,
     async start() {
       handles.push(await coda.handle(GATEWAY, 'catalog', catalog));
       for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(GATEWAY, name, (request, ctx) => relay(name, request, ctx)));

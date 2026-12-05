@@ -8,8 +8,9 @@ import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
 
 export const KIND_GRANT = 'friends/rpc-grant', KIND_CALL = 'friends/rpc-call', KIND_ANSWER = 'friends/rpc-answer', KIND_AGENTS = 'friends/rpc-agents';
+export const KIND_AGENT_TARGETS = 'friends/rpc-agent-targets';
 export const RPC_PREFIX = 'friends/rpc-';
-export const RPC_KINDS = Object.freeze([KIND_GRANT, KIND_CALL, KIND_ANSWER, KIND_AGENTS]);
+export const RPC_KINDS = Object.freeze([KIND_GRANT, KIND_CALL, KIND_ANSWER, KIND_AGENTS, KIND_AGENT_TARGETS]);
 export const PROTOCOL = 'remote-exec/machine@1';
 
 /** kind 是否落在保留的 `friends/rpc-` 前缀下（不论是不是那四种之一）。 */
@@ -82,6 +83,12 @@ export const requestId = ctxId => `c${sha256(`${KIND_CALL}\0${ctxId}`).slice(0, 
 export const answerId = (caller, request) => `a${sha256(`${KIND_ANSWER}\0${caller}\0${request}`).slice(0, 32)}`;
 /** 定向目录的记录 id：`g` + sha256("friends/rpc-agents\0" + 受授机器钥匙) 的前 32 位；每台受授机器一条。 */
 export const agentsId = grantee => `g${sha256(`${KIND_AGENTS}\0${grantee}`).slice(0, 32)}`;
+export const agentTargetsId = (kind, key) => `g${sha256(`${KIND_AGENT_TARGETS}\0${kind}\0${key}`).slice(0, 32)}`;
+export function targetId(holder, grant) {
+  const hex = sha256(`friends/agent-target\0${holder}\0${grant}`);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+export const isUuid = value => isText(value) && UUID.test(value);
 /** 持有方子调用的内核幂等键：`friend:` + sha256(调用方作者 + "\0" + 请求号) 的前 32 位。 */
 export const idempotencyKey = (caller, request) => `friend:${sha256(`${caller}\0${request}`).slice(0, 32)}`;
 
@@ -144,6 +151,15 @@ export function rebuildExecInput(input) {
 // 机器名会拼进代理记录的标题：含 C0、DEL、C1 控制字符、换行（含 U+2028/2029）、双向控制符，或首尾有空白的不收，也不替换、不裁剪。
 const NAME_REJECTED = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 export const machineNameOk = name => isText(name) && name !== '' && name === name.trim() && !NAME_REJECTED.test(name);
+export const agentLabelOk = value => isText(value) && !NAME_REJECTED.test(value) && [...value.trim()].length <= 120;
+export const agentSubjectOk = value => isPlain(value) && Object.keys(value).length === 2
+  && ['rootAuthor', 'machine'].includes(value.kind) && isAuthor(value.key);
+export const agentSubject = row => row.subject ?? { kind: 'machine', key: row.grantee };
+export function matchesAgentSubject(row, caller) {
+  const peer = caller?.delegatedFriend ?? caller?.friend;
+  const { kind, key } = agentSubject(row);
+  return peer?.[kind] === key;
+}
 const specOk = spec => isPlain(spec) && Object.keys(spec).length === 4 && ['name', 'os', 'user', 'cwd'].every(key => isText(spec[key])) && machineNameOk(spec.name);
 const errorOk = error => isPlain(error) && Object.keys(error).length === 3 && isText(error.code) && isText(error.message) && isText(error.effects);
 
@@ -168,6 +184,13 @@ const SHAPES = {
   [KIND_AGENTS]: {
     required: { v: v => v === 1, holder: isAuthor, grantee: isAuthor, bridge: v => isText(v) && v !== '',
       agents: v => Array.isArray(v) && v.length >= 1 && v.every(one => isPlain(one) && Object.keys(one).length === 2 && isText(one.grant) && UUID.test(one.grant) && isPlain(one.spec)) },
+    optional: {},
+  },
+  [KIND_AGENT_TARGETS]: {
+    required: { v: v => v === 2, holder: isAuthor, grantee: isAuthor, subjectKind: v => ['rootAuthor', 'machine'].includes(v),
+      bridge: isUuid, gateway: isUuid, machineName: v => machineNameOk(v) && [...v].length <= 200,
+      agents: v => Array.isArray(v) && v.length > 0 && v.every(one => isPlain(one)
+        && Object.keys(one).length === 4 && isUuid(one.grant) && isUuid(one.agent) && agentLabelOk(one.label) && isPlain(one.spec)) },
     optional: {},
   },
 };
@@ -214,6 +237,7 @@ const VERIFY = {
   [KIND_CALL]: { sender: 'caller', receiver: 'holder', id: body => body.request, size: callSize, limit: MAX_CALL_BYTES },
   [KIND_ANSWER]: { sender: 'holder', receiver: 'caller', id: body => answerId(body.caller, body.request), size: bytesOf, limit: MAX_ANSWER_BYTES },
   [KIND_AGENTS]: { sender: 'holder', receiver: 'grantee', id: body => agentsId(body.grantee), size: bytesOf, limit: Infinity },
+  [KIND_AGENT_TARGETS]: { sender: 'holder', receiver: 'grantee', id: body => agentTargetsId(body.subjectKind, body.grantee), size: bytesOf, limit: Infinity },
 };
 
 /** 一种记录的正文里写着「发出方」的字段名：grant、answer 是 `holder`，call 是 `caller`。 */
@@ -246,6 +270,7 @@ export const verifyGrant = (record, expect) => verify(KIND_GRANT, record, expect
 export const verifyCall = (record, expect) => verify(KIND_CALL, record, expect);
 export const verifyAnswer = (record, expect) => verify(KIND_ANSWER, record, expect);
 export const verifyAgents = (record, expect) => verify(KIND_AGENTS, record, expect);
+export const verifyAgentTargets = (record, expect) => verify(KIND_AGENT_TARGETS, record, expect);
 
 // ---- 构造：给发布用，得到 `{ kind, id, body, audience }` ----
 
@@ -263,6 +288,8 @@ export const grantRecord = ({ holder, grantee, grant, spec, available, grantedAt
 
 /** 定向目录：id 由受授机器钥匙派生，受众是那台机器的钥匙。`agents` 是 `[{ grant, spec }]`。 */
 export const agentsRecord = ({ holder, grantee, bridge, agents }) => build(KIND_AGENTS, { v: 1, holder, grantee, bridge, agents });
+export const agentTargetsRecord = ({ holder, subject, bridge, gateway, machineName, agents }) =>
+  build(KIND_AGENT_TARGETS, { v: 2, holder, grantee: subject.key, subjectKind: subject.kind, bridge, gateway, machineName, agents });
 
 /** 调用请求：id 是请求号（`requestId` 派生），受众是持有方。 */
 export const callRecord = ({ caller, holder, grant, request, input, createdAt, expiresAt }) =>

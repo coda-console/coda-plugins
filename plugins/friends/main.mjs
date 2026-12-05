@@ -26,7 +26,7 @@ import { createHolder } from './lib/rpc-holder.mjs';
 import { createRpcStore } from './lib/rpc-store.mjs';
 
 const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'ledger.list'];
-const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.revoke', 'agents.targets'];
+const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.targets'];
 const TARGET_KIND = 'remote-exec/machine@1';
 let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, agentProxy = null;
 const handles = [];
@@ -78,7 +78,11 @@ export async function activate(coda) {
   handles.push(await coda.stream(SHARE, 'share', sessionShares.incoming));
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
-  agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord });
+  agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord,
+    lendRuntime: (name, request, ctx) => {
+      if (!lending) throw coda.error('service_unavailable', '好友 Agent 出借尚未就绪', { effects: 'none' });
+      return lending.gatewayStream(name, request, ctx);
+    } });
   if (dir) {
     agentProxy = createAgentProxy(coda, { targets: () => agentGateway.proxies(), bridge: () => lending?.id(), refresh: () => agentGateway.refresh() });
     await agentProxy.start().catch(error => console.error(`本机好友 Agent 入口没能启动：${error.message}`));
@@ -100,7 +104,7 @@ export async function activate(coda) {
         callerDown = absent ? '不可用：这台没装远程执行插件，好友授给本机的远程执行用不了' : `好友授给本机的远程执行没能启动：${e?.message ?? e}`;
       });
     } catch { caller = null; }
-    lending = createLending(coda, { ...rpc, reverseMcp: agentProxy?.reverseMcp });
+    lending = createLending(coda, { ...rpc, reverseMcp: agentProxy?.reverseMcp, runtimeGateway: agentGateway.runtimeId });
     lending.start().catch(e => console.error(`借给好友的 Agent 没能启动：${e?.message ?? e}`));
   }
   for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));

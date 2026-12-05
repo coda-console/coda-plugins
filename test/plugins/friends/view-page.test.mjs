@@ -2664,8 +2664,9 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   let listed = [row('l1', FM, { inUse: true }), row('l2', FM2, { status: 'catalog_pending', catalogError: 'Accord 暂时不可用' }),
     row('l3', FM, { status: 'revoked', revokedAt: 2, cleanup: 'incomplete', cleanupError: '借出状态清理没完成（后端正在停止）' }), row('l4', ELSE), row('l5', FM, { status: 'revoked', revokedAt: 2 })];
   const { page, log } = await open(t, { share: { 'agents.list': () => ({ grants: listed }), 'agents.targets': () => [{ id: CLAUDE, title: 'Claude' }],
-    'agents.revoke': msg => row(msg.grant, FM, { status: 'revoked', revokedAt: 3 }), 'agents.grant': msg => row('l6', msg.machine) } });
-  log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio' }, { node: 'n2', author: FRIEND, bound: true, machine: FM2, peerNode: 'laptop' }] }));
+    'agents.revoke': msg => row(msg.grant, FM, { status: 'revoked', revokedAt: 3 }), 'agents.grant': msg => row('l6', undefined, { subject: msg.subject, label: msg.label }),
+    'agents.edit': msg => row(msg.grant, undefined, { subject: { kind: 'rootAuthor', key: FRIEND }, label: msg.label }) } });
+  log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio', certified: true }, { node: 'n2', author: FRIEND, bound: true, machine: FM2, peerNode: 'laptop', certified: true }] }));
   await flush();
   tiles(page)[0].fire('click');
   await flush();
@@ -2673,8 +2674,8 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   const rows = () => listRows(page, detail);
   // 别的好友机器的、撤了且清理完了的不列。
   assert.deepEqual(rows().map(one => badgeOf(page, one)), ['使用中', '目录待同步', '清理没完成']);
-  assert.ok(rows()[0].textContent.includes('使用中 · Claude · studio'));
-  assert.ok(rows()[1].textContent.includes('Claude · laptop') && rows()[1].textContent.includes('Accord 暂时不可用'));
+  assert.match(rows()[0].textContent, /Claude · A · l1.*studio.*使用中/);
+  assert.ok(rows()[1].textContent.includes('Claude · A · l2') && rows()[1].textContent.includes('Accord 暂时不可用'));
   assert.ok(rows()[2].textContent.includes('后端正在停止'));
   assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'kebab', rows()[2]).length, 0, 'a revoked row has nothing to press');
   // 连接关了：下一次重读不再是使用中。
@@ -2689,15 +2690,27 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   await flush();
   assert.deepEqual(sentOf(log, 'agents.revoke').map(s => [s.msg.grant, s.machine]), [['l1', 'a']]);
   assert.deepEqual(rows().map(one => badgeOf(page, one)), ['目录待同步', '清理没完成']);
-  // 授出：Claude × TA 的每台机器一行，已借出的不能选。
+  // 已有的机器授权仍可再授。选择根身份，填写并修改展示名。
   page.button('授出…').fire('click');
-  await flush();
   const choice = where => page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes(where), picker)[0];
-  assert.ok('disabled' in choice('laptop').attrs && choice('laptop').textContent.includes('已借给 TA'));
-  choice('studio').fire('click');
-  assert.equal(isVisible(picker), false);
-  assert.ok(rows().some(one => badgeOf(page, one) === '授出中'));
+  assert.ok(choice('laptop') && !('disabled' in choice('laptop').attrs));
+  choice('TA 名下的机器').fire('click');
+  const input = () => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === '展示名', picker)[0];
+  const submit = () => page.all(n => n.tag === 'form', picker)[0].fire('submit', { preventDefault() {} });
+  assert.equal(input().attrs.placeholder, 'Claude · A');
+  input().value = '写文档';
+  submit();
   await flush();
-  assert.deepEqual(sentOf(log, 'agents.grant').map(s => [s.msg.machine, s.msg.agent, s.machine]), [[FM, CLAUDE, 'a']]);
+  assert.equal(isVisible(picker), false);
+  assert.deepEqual(sentOf(log, 'agents.grant').map(s => [s.msg.subject, s.msg.agent, s.msg.label, s.machine]),
+    [[{ kind: 'rootAuthor', key: FRIEND }, CLAUDE, '写文档', 'a']]);
   assert.deepEqual(rows().map(one => badgeOf(page, one)), ['目录待同步', '清理没完成', '可用']);
+  kebabOf(page, rows()[2]).fire('click');
+  page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('修改展示名'), detail)[0].fire('click');
+  assert.equal(input().value, '写文档');
+  input().value = '';
+  submit();
+  await flush();
+  assert.deepEqual(sentOf(log, 'agents.edit').map(s => [s.msg.grant, s.msg.label, s.machine]), [['l6', '', 'a']]);
+  assert.match(rows()[2].textContent, /Claude · A.*TA 名下的机器/);
 });

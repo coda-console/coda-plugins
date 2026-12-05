@@ -40,7 +40,7 @@ const ACCORD = 'coda/accord@1';
 const key = c => `ed25519:${c.repeat(64)}`;
 // 各台的机器钥匙；H 绑了个人身份 ZYV（好友表里它的作者），另几台没绑，作者就是机器钥匙。
 const H = key('a'), B = key('b'), C = key('c'), D = key('d'), STRANGER = key('9');
-const PRIMARY = 'agent-primary', AGY = 'agent-antigravity';
+const PRIMARY = '00000000-0000-4000-8000-020000000001', AGY = '00000000-0000-4000-8000-020000000002';
 const PARTICIPANT = '11111111-1111-4111-8111-111111111111', CONNECTION = '22222222-2222-4222-8222-222222222222', TURN = '33333333-3333-4333-8333-333333333333';
 const NOWHERE = '55555555-5555-4555-8555-555555555555';
 const SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
@@ -172,7 +172,7 @@ async function holder(t, net, { legacy = false, nativeOpen, nativeLaunch } = {})
     } };
   const gw = createGateway(coda, dir);
   await gw.start();
-  const startLending = () => (old?.createLending ?? createLending)(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
+  const startLending = () => (old?.createLending ?? createLending)(coda, { store, runtimeGateway: () => NOWHERE, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
   let lending = startLending();
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   await lending.start();
@@ -457,8 +457,8 @@ test('reading Accord failing for a moment keeps the catalog, its routes and its 
 test('a long agent name keeps the local proxy listed and bounds its route label', async t => {
   const { h, b } = await setup(t);
   const LONG = '🤖'.repeat(200);
-  h.agents.set('agent-long', { kind: AGENT, id: 'agent-long', owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: { ...primarySpec(), title: LONG }, status: {}, version: '1' });
-  const { grant } = await h.self['agents.grant']({ machine: B, agent: 'agent-long' });
+  h.agents.set('00000000-0000-4000-8000-020000000003', { kind: AGENT, id: '00000000-0000-4000-8000-020000000003', owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: { ...primarySpec(), title: LONG }, status: {}, version: '1' });
+  const { grant } = await h.self['agents.grant']({ machine: B, agent: '00000000-0000-4000-8000-020000000003' });
   await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
   const [target] = await targetsOf(b);
   assert.equal(target.id, targetId(H, grant));
@@ -476,12 +476,12 @@ test('malformed agent names are skipped one by one: a non-string title never thr
   const { grant: first } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
   await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
   const record = (id, spec) => h.agents.set(id, { kind: AGENT, id, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec, status: {}, version: '1' });
-  record('agent-object', { ...primarySpec(), title: { toString: null } });
-  record('agent-number', { ...primarySpec(), title: 7 });
-  record('agent-empty', { ...primarySpec(), title: '' });
+  record('00000000-0000-4000-8000-020000000004', { ...primarySpec(), title: { toString: null } });
+  record('00000000-0000-4000-8000-020000000005', { ...primarySpec(), title: 7 });
+  record('00000000-0000-4000-8000-020000000006', { ...primarySpec(), title: '' });
   const bad = [];
-  for (const id of ['agent-object', 'agent-number']) bad.push((await h.self['agents.grant']({ machine: B, agent: id })).grant);
-  const { grant: empty } = await h.self['agents.grant']({ machine: B, agent: 'agent-empty' });
+  for (const id of ['00000000-0000-4000-8000-020000000004', '00000000-0000-4000-8000-020000000005']) bad.push((await h.self['agents.grant']({ machine: B, agent: id })).grant);
+  const { grant: empty } = await h.self['agents.grant']({ machine: B, agent: '00000000-0000-4000-8000-020000000006' });
   // 同一轮：撤掉第一份，再授一份新的 Antigravity 测试实例（同一台、同一个 agent 重授要先撤，否则还是那份授权号）。
   await h.self['agents.revoke']({ grant: first });
   const { grant: second } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
@@ -671,6 +671,25 @@ for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) 
     });
 }
 
+
+test('a new machine grant is selectable by a v1 gateway and recognized once with its label by a v2 gateway', {
+  skip: !legacyPath,
+}, async t => {
+  const net = network(), h = await holder(t, net);
+  const lend = label => h.self['agents.grant']({ subject: { kind: 'machine', key: B }, agent: PRIMARY, label });
+  const [first, second] = await Promise.all([lend('Review'), lend('Review')]);
+  const friends = [friendOf(H, { node: 'node:nh' })];
+  const old = await borrower(t, net, B, friends, { legacy: true });
+  const current = await borrower(t, net, B, friends);
+  const ids = [first.target, second.target];
+  assert.deepEqual((await targetsOf(old)).map(row => row.id).sort(), [...ids].sort());
+  assert.deepEqual(new Map((await targetsOf(current)).map(row => [row.id, row.spec.title])),
+    new Map(ids.map(id => [id, `Review · ${id.slice(0, 8)}`])));
+  await h.self['agents.revoke']({ grant: first.grant });
+  await Promise.all([old.gateway.refresh(), current.gateway.refresh()]);
+  assert.deepEqual((await targetsOf(old)).map(row => row.id), [second.target]);
+  assert.deepEqual((await targetsOf(current)).map(row => [row.id, row.spec.title]), [[second.target, 'Review']]);
+});
 
 test('legacy isolated holder bridge with a fixture host: workspace round trips, cancellation, resume and revoke replay',
   { skip: !corePath && '需要固定 Core 57 源码目录' }, async t => {

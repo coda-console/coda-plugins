@@ -13,7 +13,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { writeFrames } from '@coda-console/protocol/frames';
 import { RUNTIME_GATEWAY, targetId } from '../../../plugins/friends/lib/agent-gateway.mjs';
-import { RUNTIME } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { BRIDGE, RUNTIME } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { agentsRecord } from '../../../plugins/friends/lib/rpc-format.mjs';
 
 const pin = 'f00cc14497d3ac39f40071d3b72e37a91d968735';
@@ -36,13 +36,18 @@ async function answered(response) {
   throw Object.assign(new Error(error.message), error);
 }
 
-async function nativeFixture(dir) {
+async function nativeFixture(dir, id = 'gateway-test-agent') {
+  const lend = id === 'claude', compatibility = 'claude/friend-runtime@1';
   await mkdir(dir);
   await writeFile(join(dir, 'package.json'), JSON.stringify({
-    name: 'gateway-test-agent', version: '1.0.0', main: 'main.mjs', engines: { coda: 56 },
+    name: id, version: '1.0.0', main: 'main.mjs', engines: { coda: 56 },
     uses: { [kind]: ['runtime'] },
     contributes: {
-      protocolImplementations: [RUNTIME],
+      protocolImplementations: [RUNTIME, ...(lend ? [compatibility] : [])],
+      ...(lend ? { protocols: [{ name: compatibility, title: 'Friend fixture', spec: { type: 'object' }, status: { type: 'object' },
+        permissions: { session: { title: 'Fixture ACP', streams: ['session'], operations: ['forget'], read: true } },
+        streams: { session: { shape: 'http', subprotocol: 'fixture/1', input: { type: 'object', additionalProperties: true } } },
+        operations: { forget: { input: { type: 'object' }, result: { type: 'object' } } } }] } : {}),
       friendStreams: [{ kind: RUNTIME, streams: ['runtime-out', 'runtime-in', 'runtime-result'] }],
       agents: [{ id: 'claude-sdk', displayName: 'Fixture', command: 'true', modes: { safe: [], default: 'manual', manual: 'review-writes', auto: null, full: null }, icon: { light: 'icon.pdf', template: true } }],
     },
@@ -52,10 +57,13 @@ async function nativeFixture(dir) {
     export async function activate(coda) {
       const kind = '${RUNTIME}', connections = new Map(), prompts = [], replies = new Map(), cancelled = [];
       const send = (connection, frame) => connections.get(connection).enqueue(frame);
-      coda.protocols.register(kind, 'execution-grant', ({ caller }) => caller.friend?.rootAuthor
+      coda.protocols.register(kind, 'execution-grant', ({ caller }) => (caller.delegatedFriend ?? caller.friend)?.rootAuthor
         ? { id: 'fixture', from: 0, to: 100, limit: 20 } : null);
-      coda.protocols.register('fixture', 'publish', () => coda.put({ kind, key: 'native' }, {
-        spec: { agent: 'claude-sdk', title: 'Shared friend', models: [{ id: '${model}' }], defaultModel: '${model}',
+      ${lend ? `coda.handle('${compatibility}', 'forget', () => ({}));
+      await coda.stream('${compatibility}', 'session', () => new Response('legacy session'));
+      await coda.put({ kind: '${compatibility}', key: 'legacy' }, { spec: {} });` : ''}
+      coda.protocols.register('fixture', 'publish', ({ nativeAgent }) => coda.put({ kind, key: 'native' }, {
+        spec: { ...(nativeAgent ? { nativeAgent } : {}), agent: 'claude-sdk', title: 'Shared friend', models: [{ id: '${model}' }], defaultModel: '${model}',
           efforts: [], platform: 'fixture', isolated: true }, status: {},
       }));
       coda.protocols.register('fixture', 'control', ({ callback, end, drop } = {}) => {
@@ -131,9 +139,12 @@ test('pinned Core 57 shares the Friends original gateway across two project mach
   });
   const fixturePath = join(dir, 'fixture');
   await nativeFixture(fixturePath);
+  const lenderFixture = join(dir, 'claude');
+  await nativeFixture(lenderFixture, 'claude');
   const actual = () => readPlugin(friendsPath, { kind: 'builtin' });
   const fixture = () => readPlugin(fixturePath, { kind: 'builtin' });
-  const now = 2, identity = generateIdentity();
+  let now = 2;
+  const identity = generateIdentity();
   async function boot(name, plugins = []) {
     const host = await start({ root: join(dir, name), now: () => now, space: false,
       plugins: { catalog: new Map(plugins.map(plugin => [plugin.id, plugin])) } });
@@ -150,7 +161,7 @@ test('pinned Core 57 shares the Friends original gateway across two project mach
     return { service, store, api, connection, name, id: service.serviceID };
   }
   const [lender, hub, a, b] = await Promise.all([
-    boot('lender', [actual(), fixture()]), boot('hub', [actual()]), boot('project-a', [fixture()]), boot('project-b', [actual()]),
+    boot('lender', [actual(), readPlugin(lenderFixture, { kind: 'builtin' })]), boot('hub', [actual()]), boot('project-a', [fixture()]), boot('project-b', [actual()]),
   ]);
   const space = [hub, a, b], peers = new Map(), serversById = new Map(), offline = new Set(), forwarded = [], wire = new Map();
   const friend = node => ({ friend: true, node, device: 'node:' + node, scope });
@@ -226,10 +237,12 @@ test('pinned Core 57 shares the Friends original gateway across two project mach
       },
     }, (owner, subject) => service.friends.coreClaim(owner, subject, id));
   }
-  const control = (args = {}) => lender.service.views.pluginHost.contribute('gateway-test-agent', 'fixture', 'control', args);
-  await Promise.all([lender.service.plugins.install('gateway-test-agent'), lender.service.plugins.install('friends'),
+  const control = (args = {}) => lender.service.views.pluginHost.contribute('claude', 'fixture', 'control', args);
+  await Promise.all([lender.service.plugins.install('claude'), lender.service.plugins.install('friends'),
     a.service.plugins.install('gateway-test-agent')]);
-  const { id: providerId } = await lender.service.views.pluginHost.contribute('gateway-test-agent', 'fixture', 'publish', {});
+  const { agentResourceId } = await load('src/components/session-config/agent-resources.mjs');
+  const resource = agentResourceId(lender.id, 'claude-sdk');
+  const { id: providerId } = await lender.service.views.pluginHost.contribute('claude', 'fixture', 'publish', { nativeAgent: resource });
   const author = lender.service.friends.identity.author, grant = randomUUID(), bridge = randomUUID();
   const target = targetId(author, grant + '\0' + providerId);
   const offer = { v: 1, target: providerId, agent: 'claude-sdk', title: 'Shared friend', models: [{ id: model }], defaultModel: model, efforts: [], isolated: true,
@@ -273,8 +286,8 @@ test('pinned Core 57 shares the Friends original gateway across two project mach
     machine.work = work;
     machine.project = await machine.api('/v1/projects', { name: machine.name, path: work });
   }
-  const first = (machine, text = machine.name) => machine.api('/v1/threads', { requestId: randomUUID(), projectId: machine.project.id, agent,
-    settings: { agentTarget: target, mode: 'review-writes' }, checkout: { kind: 'original' }, text });
+  const first = (machine, text = machine.name, agentTarget = target) => machine.api('/v1/threads', { requestId: randomUUID(), projectId: machine.project.id, agent,
+    settings: { agentTarget, mode: 'review-writes' }, checkout: { kind: 'original' }, text });
   const next = (machine, thread, text) => machine.api(`/v1/threads/${thread.id}/messages`, { requestId: randomUUID(), text });
   const promptAt = (machine, input, text) => until(async () => {
     const found = (await control()).prompts.find(p => p.text.endsWith(text));
@@ -408,4 +421,97 @@ test('pinned Core 57 shares the Friends original gateway across two project mach
     await spoof.body?.cancel();
   }
   assert.equal(forwarded.length, before);
+  // A real signed root directory is visible to both independently bound machines.
+  const self = (operation, input = {}) => lender.service.views.pluginHost.querySelf('friends', 'agents.' + operation, input);
+  const root = { kind: 'rootAuthor', key: identity.author };
+  const machine = { kind: 'machine', key: hub.service.friends.identity.author };
+  const rootOne = await self('grant', { subject: root, agent: resource, label: '审阅' });
+  const rootTwo = await self('grant', { subject: root, agent: resource, label: '审阅' });
+  const machineOnly = await self('grant', { subject: machine, agent: resource, label: '只给网关' });
+  assert.deepEqual([rootOne.status, rootTwo.status, machineOnly.status], ['available', 'available', 'available'],
+    JSON.stringify({ rootOne, rootTwo, machineOnly }));
+  const runtimeTarget = ({ grant }) => targetId(author, grant + '\0' + providerId);
+  const ids = [rootOne, rootTwo, machineOnly].map(runtimeTarget);
+  assert.equal(new Set(ids).size, 3);
+  const offers = (borrower, originalRef = record) => catalog(borrower, borrower.id, originalRef);
+  await until(async () => (await offers(hub)).targets.filter(row => ids.includes(row.id)).length === 3, 'signed v2 catalog on root machine');
+  const hubRows = new Map((await offers(hub)).targets.map(row => [row.id, row]));
+  assert.deepEqual(ids.map(id => hubRows.get(id).title), [`审阅 · ${ids[0].slice(0, 8)}`, `审阅 · ${ids[1].slice(0, 8)}`, '只给网关']);
+  assert.deepEqual(hubRows.get(ids[0]).runtime, { id: providerId, author });
+  assert.equal((await offers(b, alternateRef)).targets.some(row => row.id === ids[2]), false);
+  await until(async () => (await offers(b, alternateRef)).targets.filter(row => ids.slice(0, 2).includes(row.id)).length === 2, 'signed v2 catalog on second root machine');
+
+  const edited = await self('edit', { grant: rootTwo.grant, label: '' });
+  assert.equal(edited.target, rootTwo.target);
+  const lenderName = lender.service.protocols.get('coda/machine@1', lender.id).spec.name;
+  await until(async () => (await offers(hub)).targets.find(row => row.id === ids[1])?.title === `Fixture · ${lenderName}`, 'gateway fallback name');
+
+  // The borrowed v2 runtime relays through the real friend ingress and a host-approved local delegation to the native provider.
+  const viaRoot = await first(a, 'v2 root prompt', ids[0]);
+  const rootPrompt = await promptAt(a, viaRoot, 'v2 root prompt');
+  await control({ end: rootPrompt.id });
+  await stage(a, viaRoot, 'completed');
+  const rechecked = await a.service.protocolCalls.query(usage, 'execution',
+    { providerId, executionId: rootPrompt.id, refresh: true }, randomUUID(), { parent: usage });
+  assert.equal(rechecked.result.fact.state, 'completed');
+
+  const gatewayRef = lender.service.protocols.list(kind)[0];
+  const bridgeRef = lender.service.protocols.list(BRIDGE)[0];
+  const openFriend = (node, ref, name, input, { headers, body } = {}) => fetch(friendURL + `/v1/records/${ref.kind}/${ref.id}/streams/${name}?` + new URLSearchParams(input),
+    { method: body === undefined ? 'GET' : 'POST', headers: { 'test-node': node, ...headers }, body });
+  const runtimeOut = (node, id, options, participant = randomUUID()) =>
+    openFriend(node, gatewayRef, 'runtime-out', { target: id, participant, connection: randomUUID() }, options);
+  const acpOut = (node, grant, extra) => openFriend(node, bridgeRef, 'acp-out', { grant, participant: randomUUID(), connection: randomUUID(), callback: randomUUID(), ...extra });
+  for (const borrower of [hub, b]) {
+    const direct = await answered(await runtimeOut(borrower.name, ids[1]));
+    await direct.body.cancel();
+    const delegated = await answered(await acpOut(borrower.name, rootTwo.grant));
+    assert.equal(await delegated.text(), 'legacy session');
+  }
+  const denied = async (request, code = 'forbidden') => {
+    const response = await request;
+    assert.equal(response.ok, false);
+    assert.equal((await response.json()).error.code, code);
+  };
+  await denied(runtimeOut(b.name, ids[2]));
+
+  const bare = generateIdentity();
+  peers.set('bare', 'bare');
+  lender.service.friends.acceptBinding(friend('bare'), { binding: signBinding({
+    author: bare.author, id: 'bare', version: now, scope, endpoint: 'bare',
+  }, bare.privateKey) });
+  await denied(runtimeOut('bare', ids[1]));
+  await denied(acpOut('bare', rootTwo.grant));
+  const forged = { rootAuthor: identity.author, delegatedFriend: { rootAuthor: identity.author } };
+  const spoofHeaders = { 'x-coda-caller': Buffer.from(JSON.stringify({ friend: forged })).toString('base64url') };
+  await denied(runtimeOut('bare', ids[1], { headers: spoofHeaders }));
+  await denied(acpOut('bare', rootTwo.grant, { rootAuthor: identity.author }), 'invalid_input');
+  await denied(openFriend('bare', gatewayRef, 'runtime-in', { target: ids[1], connection: randomUUID() },
+    { body: JSON.stringify(forged) + '\n', headers: ndjson }));
+  await denied(runtimeOut('bare', ids[1], { headers: { 'coda-friend-delegation': 'forged' } }));
+
+  const active = (await answered(await runtimeOut(hub.name, ids[0]))).body.getReader();
+  assert.match(new TextDecoder().decode((await active.read()).value), /"ready":true/);
+  await self('revoke', { grant: rootOne.grant });
+  assert.equal(await active.read().then(result => result.done, () => true), true);
+  await until(async () => !(await offers(hub)).targets.some(row => row.id === ids[0]), 'one target withdrawn');
+  await denied(runtimeOut(hub.name, ids[0]));
+  await denied(runtimeOut(hub.name, ids[1], undefined, viaRoot.thread.participantId));
+  await denied(openFriend(hub.name, gatewayRef, 'runtime-result',
+    { target: ids[1], participant: viaRoot.thread.participantId, executionId: rootPrompt.id },
+    { body: '{}\n', headers: ndjson }));
+  await denied(acpOut(hub.name, rootOne.grant));
+  await (await answered(await runtimeOut(hub.name, ids[1]))).body.cancel();
+  await (await answered(await runtimeOut(hub.name, ids[2]))).body.cancel();
+
+  const entry = lender.service.friends.entries.get('node:' + b.name), valid = entry.binding;
+  // Simulate a corrupted cached cert to exercise the ingress re-verification, even after a binding has been accepted.
+  entry.binding = { ...valid, cert: { ...valid.cert, sig: '0'.repeat(128) } };
+  assert.equal((await runtimeOut(b.name, ids[1])).status, 404);
+  assert.ok(!(await acpOut(b.name, rootTwo.grant)).ok);
+  entry.binding = valid;
+  now = 101;
+  assert.equal((await runtimeOut(b.name, ids[1])).status, 404);
+  assert.ok(!(await acpOut(b.name, rootTwo.grant)).ok);
+
 });

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { AGENT, BRIDGE, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
-import { KIND_AGENTS, agentsId } from '../../../plugins/friends/lib/rpc-format.mjs';
+import { KIND_AGENTS, KIND_AGENT_TARGETS, agentsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
@@ -23,7 +23,7 @@ const MK = key('c'), F1 = key('1'), F2 = key('2'), F3 = key('3'), F1M = key('4')
 const FRIENDS = [{ node: 'n1', author: F1, bound: true, machine: F1M, certified: true }, { node: 'n2', author: F2, bound: true, machine: F2M, certified: false },
   { node: 'n3', author: F3, bound: false, machine: F3M, certified: true }];
 const AGY_RUNTIME = 'antigravity/friend-runtime@1';
-const CLAUDE = 'agent-claude', PRIMARY = 'agent-primary', CODEX = 'agent-codex', AGY = 'agent-antigravity';
+const CLAUDE = '00000000-0000-4000-8000-010000000001', PRIMARY = '00000000-0000-4000-8000-010000000002', CODEX = '00000000-0000-4000-8000-010000000003', AGY = '00000000-0000-4000-8000-010000000004';
 const PARTICIPANT = '11111111-1111-4111-8111-111111111111', CONNECTION = '22222222-2222-4222-8222-222222222222', TURN = '33333333-3333-4333-8333-333333333333';
 const FORGED = '44444444-4444-4444-8444-444444444444';
 const primarySpec = (more = {}) => ({ agent: 'antigravity', title: 'Antigravity 测试实例', plugin: 'antigravity', defaultModel: 'opus', models: [{ id: 'opus', name: 'Opus', efforts: [], options: [] }], modes: [{ id: 'default' }], tiers: null, ...more });
@@ -130,7 +130,7 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
   const gw = createGateway(coda, dir), errors = [];
   await gw.start();
   const timers = { setInterval: fn => (ticks.push(fn), ticks.length), clearInterval: () => {} };
-  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: e => errors.push(e), timers, platform });
+  const lending = createLending(coda, { runtimeGateway: () => FORGED, store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: e => errors.push(e), timers, platform });
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   let startError = null;
   await lending.start().catch(e => { if (!streamError) throw e; startError = e; });
@@ -166,7 +166,8 @@ test('the bridge protocol is valid, exposes its ACP streams to friends, and uses
     assert.deepEqual(bare(stream.input), bare(own.input), name);
   }
   assert.deepEqual(definition.permissions['mcp-local'].streams, ['mcp-local']);
-  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] }, { kind: BRIDGE, streams: [...streams, 'mcp', 'runtime-out', 'runtime-in'] }]);
+  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] },
+    { kind: 'coda/agent-runtime-gateway@1', streams: ['runtime-out', 'runtime-in', 'runtime-result'] }, { kind: BRIDGE, streams: [...streams, 'mcp', 'runtime-out', 'runtime-in'] }]);
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);
@@ -178,7 +179,7 @@ test('only Antigravity on this machine are granted (Codex is not), only to a mac
   const h = await setup(t);
   const refused = async (input, code) => assert.rejects(h.self['agents.grant'](input), error => error.code === code && error.effects === 'none', JSON.stringify(input));
   await refused({ machine: F1M, agent: CODEX }, 'invalid_input');
-  await refused({ machine: F1M, agent: 'agent-gone' }, 'not_found');
+  await refused({ machine: F1M, agent: '00000000-0000-4000-8000-010000000005' }, 'not_found');
   await refused({ machine: F3M, agent: PRIMARY }, 'invalid_input');
   await refused({ machine: STRANGER, agent: PRIMARY }, 'invalid_input');
   // 好友的作者不是机器：受授的是那台的机器钥匙。
@@ -187,7 +188,7 @@ test('only Antigravity on this machine are granted (Codex is not), only to a mac
   assert.deepEqual(await h.store.listAgentGrants(), []);
   assert.deepEqual(h.accord.calls, []);
   const granted = await h.self['agents.grant']({ machine: F1M, agent: PRIMARY });
-  assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, agent: PRIMARY, createdAt: 0, status: 'available' });
+  assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, subject: { kind: 'machine', key: F1M }, label: '', target: targetId(MK, granted.grant), agent: PRIMARY, createdAt: 0, status: 'available' });
   assert.deepEqual(await h.self['agents.grant']({ machine: F1M, agent: PRIMARY }), granted);
   assert.equal((await h.store.listAgentGrants()).length, 1);
   assert.deepEqual(await h.self['agents.list'](), { grants: [granted] });
@@ -416,11 +417,11 @@ test('Antigravity upgrades an existing grant in place and rejects the project an
 test('the lendable pair is exact: a record of another plugin, a plugin and agent that do not pair, or a remote record is not listed, not granted, not in a catalog and not opened by the bridge', async t => {
   const h = await setup(t);
   const bad = [
-    ['agent-forged', antigravitySpec(), 'other', true, 'invalid_input'],
-    ['agent-swap-claude', { ...primarySpec(), plugin: 'claude' }, 'coda', true, 'invalid_input'],
-    ['agent-swap-agy', { ...antigravitySpec(), agent: 'claude-sdk' }, 'coda', true, 'invalid_input'],
-    ['agent-other-plugin', { ...antigravitySpec(), plugin: 'codex' }, 'coda', true, 'invalid_input'],
-    ['agent-remote', antigravitySpec(), 'coda', false, 'not_found'],
+    ['00000000-0000-4000-8000-019900000001', antigravitySpec(), 'other', true, 'invalid_input'],
+    ['00000000-0000-4000-8000-019900000002', { ...primarySpec(), plugin: 'claude' }, 'coda', true, 'invalid_input'],
+    ['00000000-0000-4000-8000-019900000003', { ...antigravitySpec(), agent: 'claude-sdk' }, 'coda', true, 'invalid_input'],
+    ['00000000-0000-4000-8000-019900000004', { ...antigravitySpec(), plugin: 'codex' }, 'coda', true, 'invalid_input'],
+    ['00000000-0000-4000-8000-019900000005', antigravitySpec(), 'coda', false, 'not_found'],
   ];
   for (const [id, spec, plugin, local] of bad) h.changeAgent(id, spec, plugin, local);
   assert.deepEqual(await h.self['agents.targets'](), [{ id: PRIMARY, title: 'Antigravity 测试实例' }, { id: AGY, title: 'Antigravity' }]);
@@ -515,3 +516,47 @@ for (const [plugin, agent, platform] of [['claude', CLAUDE, 'linux'], ['antigrav
     await opened.body.cancel().catch(() => {});
   });
 }
+
+test('explicit subjects keep separate grants and labels alongside v3 rows across restart', async t => {
+  const h = await setup(t);
+  const create = input => h.self['agents.grant']({ agent: PRIMARY, ...input });
+  const legacy = await create({ machine: F1M });
+  const root = { kind: 'rootAuthor', key: F1 }, machine = { kind: 'machine', key: F1M };
+  const first = await create({ subject: root, label: '  写文档  ' });
+  const second = await create({ subject: root });
+  const third = await create({ subject: machine, label: '写文档' });
+  assert.equal(new Set([legacy, first, second, third].map(row => row.target)).size, 4);
+  assert.deepEqual([first.label, second.label, third.label], ['写文档', '', '写文档']);
+  assert.equal(first.status, 'available');
+  const catalogsV2 = () => h.accord.records.filter(record => record.kind === KIND_AGENT_TARGETS);
+  const members = key => catalogsV2().find(one => one.audience[0] === key).body.agents.map(({ grant, label }) => [grant, label]);
+  assert.deepEqual(new Map(members(F1)), new Map([[first.grant, '写文档'], [second.grant, '']]));
+  assert.deepEqual(members(F1M), [[third.grant, '写文档']]);
+  assert.deepEqual(catalogs(h.accord)[0].body.agents.map(row => row.grant).sort(), [legacy.grant, third.grant].sort());
+
+  for (const input of [{ subject: root, machine: F1M }, { subject: { kind: 'rootAuthor', key: F2 } },
+    { subject: { ...root, extra: true } }, { subject: { kind: 'machine', key: F1 } },
+    { subject: machine, label: null }, { subject: root, label: 'x\n' }, { subject: root, label: '字'.repeat(121) },
+    { subject: root, agent: 'antigravity' }]) await assert.rejects(create(input), { code: 'invalid_input' });
+
+  const edit = input => h.self['agents.edit'](input);
+  for (const label of [undefined, null, 'a\u202e', 'a'.repeat(121)]) await assert.rejects(edit({ grant: first.grant, label }), { code: 'invalid_input' });
+  assert.equal((await edit({ grant: first.grant, label: '  ' })).target, first.target);
+  assert.equal((await edit({ grant: legacy.grant, label: '旧机器授权' })).target, legacy.target);
+  assert.equal((await edit({ grant: third.grant, label: '机器专用' })).target, third.target);
+  await h.self['agents.revoke']({ grant: first.grant });
+  await assert.rejects(edit({ grant: first.grant, label: '已撤' }), { code: 'not_found' });
+  await h.self['agents.revoke']({ grant: third.grant });
+  assert.deepEqual(members(F1), [[second.grant, '']]);
+  assert.deepEqual(members(F1M), [[legacy.grant, '旧机器授权']]);
+  assert.equal(JSON.parse(await readFile(join(h.dir, 'rpc', 'grants.json'), 'utf8')).v, 4);
+  h.lending.stop();
+  const restarted = await setup(t, { dir: h.dir });
+  const rows = new Map((await restarted.self['agents.list']()).grants.map(row => [row.grant, row]));
+  assert.deepEqual(rows.get(second.grant).subject, root);
+  assert.equal(rows.get(second.grant).target, second.target);
+  assert.equal(rows.get(legacy.grant).label, '旧机器授权');
+  assert.deepEqual(rows.get(legacy.grant).subject, machine);
+  assert.equal(rows.get(first.grant).status, 'revoked');
+  assert.equal(rows.get(third.grant).status, 'revoked');
+});
