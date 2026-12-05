@@ -1,0 +1,75 @@
+// A loopback Responses server for the locked native CLI. Keep the raw JSON bodies
+// so assertions see both tool layouts and follow-up requests after tool execution.
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+
+export async function fakeResponses(t, models, selectTool = () => undefined) {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') return res.writeHead(200, { 'content-type': 'application/json' })
+      .end(JSON.stringify({ data: models.map(id => ({ id })) }));
+    if (req.method !== 'POST') return res.writeHead(404).end();
+
+    const body = JSON.parse(await new Response(req).text());
+    requests.push({ path: req.url, authorization: req.headers.authorization, body });
+    if (req.url !== '/v1/responses') return res.writeHead(404).end();
+    const id = requests.length;
+    const call = selectTool(body);
+    const item = call ? { type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id,
+      status: 'completed', ...call, arguments: JSON.stringify(call.arguments) }
+      : { id: 'msg_' + id, type: 'message', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', text: 'Codex ran', annotations: [] }] };
+    const response = { id: 'resp_' + id, model: body.model, status: 'completed', output: [item],
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } };
+    const events = [
+      { type: 'response.created', response: { ...response, output: [], status: 'in_progress' } },
+      { type: 'response.output_item.added', item, output_index: 0 },
+      { type: 'response.output_item.done', item, output_index: 0 },
+      { type: 'response.completed', response },
+    ];
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+      .end(events.map(event => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  return { url: 'http://127.0.0.1:' + server.address().port + '/v1', requests };
+}
+
+function declarations(tools, path, namespace = '') {
+  return tools.flatMap((tool, index) => {
+    const at = path + '[' + index + ']';
+    if (tool.type === 'namespace' && !namespace) {
+      return [{ path: at, name: 'namespace:' + tool.name }, ...declarations(tool.tools, at + '.tools', tool.name)];
+    }
+    const prefix = namespace && tool.type === 'function' ? namespace + '.' : tool.type + ':';
+    return [{ path: at, name: prefix + (tool.name ?? tool.type) }];
+  });
+}
+
+export function requestTools(body) {
+  return [
+    ...declarations(body.tools ?? [], 'tools'),
+    ...body.input.flatMap((item, index) => [
+      ...declarations(item.tools ?? [], 'input[' + index + '].tools'),
+      ...declarations(item.additional_tools ?? [], 'input[' + index + '].additional_tools'),
+    ]),
+  ];
+}
+
+export function assertModelTools(requests, expected) {
+  assert.ok(requests.length, 'expected at least one native Responses request');
+  for (const { path, body } of requests) {
+    assert.equal(path, '/v1/responses');
+    const tools = requestTools(body);
+    const unexpected = tools.filter(tool => !expected.includes(tool.name));
+    assert.equal(unexpected.length, 0, unexpected.map(tool => 'unexpected ' + tool.name + ' at ' + tool.path).join(', '));
+    assert.deepEqual([...new Set(tools.map(tool => tool.name))].sort(), [...expected].sort());
+  }
+}
+
+export function captureEvidence(t, phase, requests) {
+  t.diagnostic(JSON.stringify({ phase, count: requests.length, requests: requests.map(({ path, body }) =>
+    ({ path, model: body.model, tools: requestTools(body) })) }));
+}

@@ -8,6 +8,7 @@ import { CodexHub, serveAccountPool } from './lib/hub.mjs';
 import { AccountIpcServer } from './lib/ipc.mjs';
 import { CodexRemote } from './lib/remote.mjs';
 import { KIND } from './lib/wire.mjs';
+import { registerIsolated } from './lib/isolated-runtime.mjs';
 
 let running = null;
 // `options.hub`, `options.remote`: what the centre and the consumer are given beyond the host's (for the tests).
@@ -40,6 +41,7 @@ export async function activate(coda, options = {}) {
     }
     wanted = key;
   }
+  let isolated;
   const served = await serveAccountPool(coda, () => hub);
   const enqueue = settings => queue = queue.catch(() => {}).then(() => closed ? undefined : apply(settings));
   const subscription = coda.settings.onChange(settings => enqueue(settings).catch(error => console.error(`codex：切换账号托管失败：${error.message}`)));
@@ -49,10 +51,14 @@ export async function activate(coda, options = {}) {
     // The handlers are withdrawn whatever the centre or the consumer did; the first failure is thrown after both.
     const failed = [];
     try { await current?.stop(); } catch (error) { failed.push(error); }
+    try { await isolated?.(); } catch (error) { failed.push(error); }
     try { await served.dispose(); } catch (error) { failed.push(error); }
     if (failed.length) throw failed[0];
   } };
-  try { await enqueue(await coda.settings.get()); } catch (error) { await deactivate(); throw error; }
+  try {
+    await enqueue(await coda.settings.get());
+    isolated = await registerIsolated(coda);
+  } catch (error) { await deactivate(); throw error; }
 }
 export async function deactivate() {
   await running?.stop();

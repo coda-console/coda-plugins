@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.27.1",
+  "version": "0.27.2",
   "categories": [
     "Skills 与工具"
   ],
@@ -42,6 +42,7 @@
   "optionalUses": {
     "claude/friend-runtime@1": ["session"],
     "antigravity/friend-runtime@1": ["session"],
+    "codex/friend-runtime@1": ["session"],
     "remote-exec/machine@1": [
       "use"
     ]

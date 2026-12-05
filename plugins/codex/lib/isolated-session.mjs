@@ -1,0 +1,133 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, realpath } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { requireDarwin } from '../agent/isolated-config.mjs';
+
+const ENTRY = fileURLToPath(new URL('../agent/isolated-entry.mjs', import.meta.url));
+export const FRAME_BYTES = 2 * 1024 * 1024, MCP_BYTES = 1024 * 1024;
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+const sessionOpen = new Set(['session/new', 'session/load', 'session/resume']);
+const methods = new Set(['initialize', ...sessionOpen, 'session/prompt', 'session/cancel', 'session/set_mode',
+  'session/set_config_option', 'session/set_model', 'session/close', 'session/list']);
+
+function negotiate(names) {
+  // Core's workspace server runs on the project machine, outside the isolated CLI.
+  return [...new Set(Array.isArray(names) ? names : [])]
+    .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && name !== 'controller').slice(0, 32);
+}
+
+async function router(names, forward) {
+  const path = '/' + randomUUID() + '/';
+  const server = createServer(async (request, response) => {
+    if (request.method === 'GET' && request.url === path) return response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...names]));
+    const name = request.url?.startsWith(path) && request.url.slice(path.length);
+    if (!names.has(name)) return response.writeHead(404).end();
+    if (request.method !== 'POST') return response.writeHead(405, { allow: 'POST' }).end();
+    const stop = new AbortController();
+    response.on('close', () => stop.abort());
+    try {
+      const parts = [];
+      let bytes = 0;
+      for await (const part of request) {
+        bytes += part.length;
+        if (bytes > MCP_BYTES) return response.writeHead(413).end();
+        parts.push(part);
+      }
+      const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version', 'last-event-id']
+        .filter(key => typeof request.headers[key] === 'string').map(key => [key, request.headers[key]]));
+      const result = await forward({ method: 'POST', server: name, headers, body: Buffer.concat(parts).toString('utf8') }, stop.signal);
+      stop.signal.throwIfAborted();
+      const safe = Object.fromEntries(['content-type', 'mcp-session-id', 'mcp-protocol-version', 'allow']
+        .filter(key => typeof result.headers?.[key] === 'string').map(key => [key, result.headers[key]]));
+      response.writeHead(result.status, safe).end(result.body);
+    } catch {
+      if (!response.destroyed) response.writeHead(502).end();
+    }
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  return { url: 'http://127.0.0.1:' + server.address().port + path,
+    close() { server.close(); server.closeAllConnections(); } };
+}
+
+async function stopGroup(child) {
+  function signalGroup(signal) {
+    try { process.kill(-child.pid, signal); return true; }
+    catch (error) {
+      if (error.code === 'ESRCH') return false;
+      // Darwin can report EPERM for an exiting group. Keep treating it as live until ESRCH.
+      if (error.code === 'EPERM') return true;
+      throw error;
+    }
+  }
+  signalGroup('SIGKILL');
+  const deadline = new AbortController();
+  try {
+    await Promise.race([child.exited, delay(2_000, null, { signal: deadline.signal }).then(() => {
+      throw new Error('Codex 隔离进程没有退出');
+    })]);
+  } finally { deadline.abort(); }
+  const until = Date.now() + 2_000;
+  while (signalGroup(0)) {
+    if (Date.now() >= until) throw new Error('Codex 隔离进程组仍在运行');
+    await delay(20);
+  }
+}
+
+export async function openIsolated(coda, { directory, signal, stop, forward }) {
+  requireDarwin();
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const root = await realpath(directory), cwd = join(root, 'workspace');
+  await mkdir(cwd, { recursive: true, mode: 0o700 });
+  const names = new Set(), bridge = await router(names, forward);
+  let child;
+  try {
+    signal.throwIfAborted();
+    child = await coda.spawn(process.execPath, [ENTRY, root, bridge.url], { cwd });
+  } catch (error) {
+    bridge.close();
+    throw error;
+  }
+  child.stderr.resume();
+  child.stdin.on('error', error => stop.abort(error));
+  const done = (async () => {
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    bridge.close();
+    child.stdin.destroy();
+    await stopGroup(child);
+  })();
+  done.catch(() => {});
+  const write = value => new Promise((resolve, reject) =>
+    child.stdin.write(JSON.stringify(value) + '\n', error => error ? reject(error) : resolve()));
+  async function* output() {
+    for await (const value of coda.frames.read(Readable.toWeb(child.stdout), { maxBytes: FRAME_BYTES })) {
+      if (value.method && Object.hasOwn(value, 'id')) {
+        await write({ jsonrpc: '2.0', id: value.id, error: { code: -32601, message: '隔离 Codex 只通过反向 MCP 调用工具' } });
+      } else if (value.params?.update?.sessionUpdate !== 'available_commands_update') yield value;
+    }
+    signal.throwIfAborted();
+    throw new Error('隔离 Codex 已停止输出');
+  }
+  return { done, output: output(), async send(value) {
+    signal.throwIfAborted();
+    const { method, id, params } = value;
+    const invalid = (rpcCode, message) => Object.assign(new Error(message), { rpcCode });
+    if (!methods.has(method)) throw invalid(-32601, '隔离 Codex 不支持该方法');
+    if (Object.hasOwn(params ?? {}, 'sessionId') && !uuid.test(params.sessionId))
+      throw invalid(-32602, 'Codex 会话标识无效');
+    if (sessionOpen.has(method)) {
+      names.clear();
+      for (const name of negotiate(params?._meta?.coda?.friendMcpNames)) names.add(name);
+      value = { jsonrpc: '2.0', id, method, params: { cwd, mcpServers: [], sessionId: params?.sessionId,
+        _meta: params?._meta?.['coda/sessionInstructions'] ? { 'coda/sessionInstructions': params._meta['coda/sessionInstructions'] } : undefined } };
+    } else if (method === 'initialize') {
+      value = { jsonrpc: '2.0', id, method, params: { protocolVersion: params?.protocolVersion, clientInfo: params?.clientInfo } };
+    } else if (method === 'session/list') {
+      value = { jsonrpc: '2.0', id, method, params: { cwd, cursor: params?.cursor } };
+    }
+    await write(value);
+  } };
+}
