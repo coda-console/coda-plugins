@@ -201,22 +201,11 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 - **命令**。用 `coda self agents.targets` 列资源，`coda self agents.list` 读授权。授出用 `coda self agents.grant '{"agent":"<资源 UUID>","subject":{"kind":"rootAuthor","key":"ed25519:…"},"label":"审阅"}'`。跨机修改和撤销用 `agents.edit` 和 `agents.revoke`，传列表项的 `agent`、`grant` 与 `holder`。旧的本机好友机器授权仍支持 `machine` 参数。
 - **来访与撤权**。好友可经已互认的入口机访问同空间资源。入口宿主认证好友并单跳委托给实际持有机。经不同入口到达的同一根身份共用该授权、轮次额度及已绑定的隔离会话。持有机落盘撤权后拒绝新连接、开轮和执行回查，关闭在用连接并清理对应的隔离状态。清理失败会列出原因并重试。
 
-### 兼容入口
+### 升级到 Core 58
 
-- **定向目录**：每台受授机器一条 `friends/rpc-agents`，本机机器钥匙签，受众恰是那台的机器钥匙：`{ v: 1, holder, grantee, bridge, agents: [{ grant, spec }] }`，`spec` 是那条 `coda/agent@1` 记录的 spec，经 Magpie 代理的授权 `spec` 还带 `friendMcp: true`，供 Magpie 代理选用。`bridge` 是本机好友桥记录的 ID。
-  授出、撤销、Agent 记录变了（模型、名字）或没了时重发或撤回；发不出去（读不出机器钥匙等）的记下来，Accord 变化与每 15 秒兜底时再补。
-  订阅不上本机 Agent 记录的变化时写日志，每 15 秒的兜底重试订阅，订阅上后把所有有效授权的目录核对一遍（内容没变的不重发）。
-- **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`）。核对宿主认证的好友机器或委托根身份与本机的现行授权。
-  Magpie 经 `acp-out` 与 `acp-in` 接到出借机的 `claude/friend-runtime@1` 或 `antigravity/friend-runtime@1`。项目、附件和文件传输流在这条路径上均拒绝。出借机对应插件经本机的 `mcp-local` 反向打开主控好友桥的 `mcp`，主控核对连接和出借机身份后交给本机代理。
-- **撤权**：`coda self agents.revoke '{"grant":"…"}'`。先落盘，再中止这份授权正在转的流，然后调用对应运行接口的 `forget({ grant })`，最后撤回或重发目录。Antigravity 的已有授权保持原授权号，目录加 Magpie 代理标记。
-  好友表里原来有的机器不见了（移除了它的最后一条通道，或拉黑后通道不再带它的 `machine`；判断同远程执行授权的失效）：授给它的每份授权照这条路径撤掉，同一台还有别的通道就不撤；之后同一把机器钥匙重新互认，旧授权也不再生效，要重新授出。
-  `forget` 别的失败时撤销与目录撤回照旧，返回里多 `cleanup: "incomplete"` 与 `cleanupError`（原因，并说明下次启动会重放）；每次启动对所有已撤的 Agent 授权重放一次 `forget`。
-- **借用端网关**：本机一条 `coda/agent-gateway@1`（key `local`，ID 由 Coda 按插件、种类、key 派生，重启不变），`spec` 为 `{}`，`status.catalogRevision` 是当前目录（目标列表）的 sha256 前 32 位，目录变了才换，不含目录正文。
-  - `catalog`：读 Accord 里的 `friends/rpc-agents`，只取验得过的（受众恰是本机机器钥匙、正文的 `grantee` 是本机、`holder` 是签它的作者、记录 ID 对得上），且持有方是此刻已互认、没冲突的好友机器（拉黑、移除的不算）。每条的每个 `agents[]` 项一个目标：`id` 是 sha256(`friends/agent-target\0` + 持有机钥匙 + `\0` + 授权号) 排成的小写 UUID（同一份授权总是同一个，换授权就换），`location` 是「好友 · 昵称 · Agent 名」（昵称同好友页的公钥展示名，Agent 名取 `spec` 里字符串类型的 `title`（空串不用）、没有则字符串的 `agent`；超过协议的 200 个字符（按码点计）就截短并以「…」结尾），只用于展示、不含网络节点 ID，`spec` 照目录原样（不改 `title`）。非字符串的名字不参与拼接，那一项由 `spec` 校验拒掉并写日志。每个目标先按协议包里 `catalog` 结果的 schema（Coda 校验结果用的同一个）单独校验，不合规的跳过、写日志（哪位好友、哪份授权、错在哪），一位好友发来的坏项不会让整个目录被 Coda 拒掉。至多 500 个，超出的截掉、写日志。Accord 变化通知（互认、拉黑、移除）时当场重算，Accord 记录的增删改由每 15 秒的兜底跟上。
-    只有读到「没有 Accord 记录」（`not_found`）才算空目录；读 Accord 别的出错时这一轮作罢，保留上一份目录与去向、不换 `catalogRevision`，写日志，下一轮再算。
-  - 六条流 `acp-out`、`acp-in`、`project-in`、`project-out`、`attachment-in`、`file-out`：参数同协议（`target` 加 `coda/agent@1` 同名流的参数，不收 `grant`）。按 `target` 在当前目录里找到持有机、授权号、桥记录与通道，找不到是 `not_found`、什么也不开；找到就经 `coda/accord@1` 的 `friend` 流开持有机那条桥记录的同名流，查询串照转、另填这份授权的 `grant`，请求体（流式）、响应体与状态原样双向转，头同好友桥（`file-out` 的 `Range` 与分段应答的头），取消与断开两头互传；出借端的拒绝（如被别的好友占着的 `conflict`）原样抛回。
-  - 只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`、开流时恰为 `{ machine: 本机 ID }`（本机 ID 取自网关记录的 `owner`）；带 `plugin`、`local`、`device`、`friend`、别的 `parent` 或别台 `machine` 的一律 `forbidden`。
-- **新旧版本**：表里有 Agent 类的行时 `grants.json` 的 `v` 是 3，旧版把它当损坏、停止准入（同 v1→v2）；已有的 v1、v2 表照读。远程执行一侧的授权列表、准入与撤销都看不见 Agent 类的行。
+Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权号。有隔离运行时的 Agent 可直接在选择器里新开借用会话。旧壳会话的历史仍可在项目机查看，快捷预设需重新选择真实 Agent。
+
+借用端从已核验的好友定向目录发现目标，经 `coda/agent-runtime-gateway@1` 转发隔离运行时。较早的机器授权目录照读。好友桥仍可接收发给出借方的旧版好友请求，借用端自身使用隔离运行时。
 
 ## 社交网关
 
