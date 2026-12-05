@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
+import { vendorOf } from '../../../plugins/composer/scripts/lead-review.mjs';
 import { evaluateTyped, typedOutputs } from './feel.mjs';
 
 const script = fileURLToPath(new URL('../../../plugins/composer/scripts/develop.mjs', import.meta.url));
@@ -48,6 +49,11 @@ if (args[0] === 'repo') console.log('main');
 else if (args[1] === 'list') { if (process.env.OPEN_PR) console.log(process.env.OPEN_PR); }
 else if (args[1] === 'create') console.log('${PR}');
 else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { process.stderr.write(process.env.MERGE_STDERR || ''); process.exit(Number(process.env.MERGE_EXIT)); } }
+else if (args[1] === 'view' && args.includes('baseRefName,baseRefOid,headRefOid')) {
+  const remote = ref => require('node:child_process').execFileSync('git', ['ls-remote', 'origin', ref], { encoding: 'utf8' }).split('\t')[0];
+  const s = state();
+  console.log(JSON.stringify({ baseRefName: process.env.PR_BASE_NAME || s.base, baseRefOid: process.env.PR_BASE || remote(s.base), headRefOid: process.env.PR_HEAD || remote(s.branch) }));
+}
 else if (args[1] === 'view' && args.includes('headRefOid,statusCheckRollup')) {
   console.log(JSON.stringify({ headRefOid: process.env.PR_HEAD || state().head, statusCheckRollup: [{}] }));
   process.exit(Number(process.env.CHECKS_QUERY_EXIT || 0));
@@ -190,7 +196,7 @@ test('需求已暂停：用户选继续带着原因回到进行中，选放弃�
 // 派块的参数照引擎读：答复的输出先把 "true"/"false" 变成布尔值，再读 callActivity 上的 FEEL（参数保留表达式的类型）。
 const pieceInputs = async (outputs, inputs) => {
   const { params } = await definition();
-  return Object.fromEntries(Object.entries(params('piece')).map(([name, value]) => [name, evaluate(value.slice(1), { inputs, req: { branch: 'req/run-1', base: 'main' }, 'progress-result': typedOutputs(outputs) }).value]));
+  return Object.fromEntries(Object.entries(params('piece')).map(([name, value]) => [name, evaluate(value.slice(1), { inputs: { leadDirectReview: false, ...inputs }, req: { branch: 'req/run-1', base: 'main' }, 'progress-result': typedOutputs(outputs) }).value]));
 };
 // review-commit 的输出交给「记下整体评审结果」：发现按 level 分级。
 const reviewed = (findings, extra = {}) => ({ DECISION: findings.some(f => f.level === 'must') ? 'REQUEST_CHANGES' : findings.length ? 'COMMENT' : 'APPROVE',
@@ -204,7 +210,7 @@ test('派一块：第一行标题、其后任务书，人选默认取开工单�
   assert.deepEqual([outputs.route, outputs.feedback, outputs.title, outputs.task, outputs.sync], ['piece', '', '修好登录跳转', '## 背景\n登录后停在空白页\n\n## 验收\n- 跳到首页', 'false']);
   assert.equal(f.reason(), '', '派出去了，回来的原因已处理');
   assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', base: 'main', title: '修好登录跳转', task: '## 背景\n登录后停在空白页\n\n## 验收\n- 跳到首页', sync: false,
-    executor: KICKOFF.executor, executor2: KICKOFF.executor2, reviewer: KICKOFF.reviewer });
+    executor: KICKOFF.executor, executor2: KICKOFF.executor2, reviewer: KICKOFF.reviewer, leadDirectReview: false });
 });
 
 test('派一块：备注最前面换人的行覆盖开工值，「无」表示这一块不用，没写的照旧；开工值渲染出的行原样能读回', async t => {
@@ -213,7 +219,7 @@ test('派一块：备注最前面换人的行覆盖开工值，「无」表示�
   const outputs = f.dispatch('piece', note);
   assert.deepEqual([outputs.route, outputs.title, outputs.task], ['piece', '补测试', '给登录跳转补回归测试']);
   assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', base: 'main', title: '补测试', task: '给登录跳转补回归测试', sync: false,
-    executor: { agent: 'opencode', model: 'big-1', effort: 'max', mode: 'build' }, executor2: KICKOFF.executor2, reviewer: null });
+    executor: { agent: 'opencode', model: 'big-1', effort: 'max', mode: 'build' }, executor2: KICKOFF.executor2, reviewer: null, leadDirectReview: false });
   // 开工值在「需求进行中」里写成同样的行：抄过来就是同一组人选（其他选项不在行里）。
   const { nodes } = await definition(), doc = nodes.progress.documentation[0].text;
   const rendered = doc.replace(/{{([\s\S]*?)}}/g, (_, e) => { const v = evaluate(e, { inputs: { ...KICKOFF, delivery: '', devices: false }, req: {}, resume: { reason: '' } }).value; return v ?? ''; });
@@ -643,10 +649,10 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(process.name, '监督开发'); assert.equal(process.kind, undefined); assert.equal(process.concurrency, undefined);
   assert.deepEqual(values(process).filter(v => v.$type === 'coda:Join').map(j => j.hook), ['develop'], '开发流程：加入挂点 develop');
   const inputs = Object.fromEntries(values(process).filter(v => v.$type === 'coda:Input').map(v => [v.name, v]));
-  assert.deepEqual(Object.keys(inputs), ['title', 'devices', 'device', 'hold', 'delivery', 'executor', 'executor2', 'reviewer', 'overallReviewer', 'autoMerge', 'base']);
+  assert.deepEqual(Object.keys(inputs), ['title', 'devices', 'device', 'hold', 'delivery', 'executor', 'executor2', 'reviewer', 'overallReviewer', 'leadDirectReview', 'autoMerge', 'base']);
   assert.deepEqual(Object.values(inputs).filter(v => v.required), [], '用户在会话里开启时什么都不必填');
   for (const name of ['title', 'device', 'delivery', 'base']) assert.equal(inputs[name].default, '', name);
-  for (const name of ['devices', 'autoMerge']) assert.deepEqual([inputs[name].type, inputs[name].default], ['boolean', 'false'], name);
+  for (const name of ['devices', 'leadDirectReview', 'autoMerge']) assert.deepEqual([inputs[name].type, inputs[name].default], ['boolean', 'false'], name);
   for (const name of ['executor', 'executor2', 'reviewer', 'overallReviewer']) assert.deepEqual([inputs[name].type, inputs[name].default, inputs[name].defaultFrom], ['agent', undefined, undefined], name);
   assert.equal(nodes.start.eventDefinitions, undefined, '不订阅 PR 事件');
   assert.ok(manifest.files.includes('.coda/workflows')); assert.ok(manifest.files.includes('scripts'));
@@ -677,7 +683,11 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.deepEqual(values(nodes.progress).map(v => [v.id, v.name, v.note]), [['submit', '提交验收', 'required'], ['piece', '派一块', 'required'], ['sync', '跟上目标分支', undefined], ['pause', '暂停', 'required'], ['abandon', '放弃', undefined]]);
   for (const [value, target] of [['progress', 'progress'], ['piece', 'piece'], ['pause', 'paused'], ['abandon', 'abandoned-flows'], ['submit', 'sync']]) assert.equal(route('after-progress', { 'progress-result': { route: value } }), target);
   // 「提交验收」带勾选项「重新整体评审」：默认不勾，只在填了整体评审者时给出。
-  assert.deepEqual(values(nodes.progress)[0].options.map(o => [o.id, o.name, o.default, o.shown]), [['again', '重新整体评审', 'false', '=inputs.overallReviewer != null']]);
+  const again = values(nodes.progress)[0].options[0];
+  assert.deepEqual([again.id, again.name, again.default], ['again', '重新整体评审', 'false']);
+  for (const leadDirectReview of [false, true]) assert.equal(evaluateTyped(again.shown.slice(1), {
+    inputs: { overallReviewer: KICKOFF.overallReviewer, leadDirectReview },
+  }), !leadDirectReview);
   const doc = nodes.progress.documentation[0].text;
   for (const text of ['「派一块」：备注第一行是这一块的标题', '其后是自足的任务书（背景、范围、验收要求）', '块里的任务交到这个会话', '写着合入的提交和块的运行', '块失败或你在块里选了放弃，也带着原因回到这里',
     '「跟上目标分支」', '以合并提交快进进需求分支', '写了附在固定任务后面', '一次只派一块：派出后等它结束才回到这里', '在备注最前面', '有执行者名单就从名单选',
@@ -709,7 +719,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(nodes.piece.$type, 'bpmn:CallActivity');
   assert.equal(nodes.piece.calledElement, 'piece');
   const call = params('piece');
-  assert.deepEqual(Object.keys(call), ['branch', 'base', 'title', 'task', 'sync', 'executor', 'executor2', 'reviewer'], '参数正是块的输入，不再传已删的 reviewer2、autoLandMinor');
+  assert.deepEqual(Object.keys(call), ['branch', 'base', 'title', 'task', 'sync', 'executor', 'executor2', 'reviewer', 'leadDirectReview'], '派块参数与块的输入匹配');
   const { root: pieceRoot } = await readWorkflow(readFileSync(new URL('../../../plugins/composer/.coda/workflows/piece.bpmn', import.meta.url), 'utf8'), 'piece');
   const pieceProcess = pieceRoot.rootElements.find(e => e.$type === 'bpmn:Process');
   assert.deepEqual(Object.keys(call), pieceProcess.extensionElements.values.filter(v => v.$type === 'coda:Input').map(v => v.name), '与块声明的输入一一对应');
@@ -720,7 +730,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('piece-lost'), 'resume', '块失败回到进行中，需求运行不失败');
   assert.equal(next('piece'), 'piece-landed');
   assert.equal(next('piece-landed'), 'resume');
-  assert.deepEqual(params('piece-landed'), { TITLE: '=progress-result.title', COMMIT: '=piece.commit', PIECE_RUN: '=piece.run', REVIEWED: '=piece.reviewed', BY: '=piece.by' });
+  assert.deepEqual(params('piece-landed'), { TITLE: '=progress-result.title', COMMIT: '=piece.commit', PIECE_RUN: '=piece.run', REVIEWED: '=piece.reviewed', BY: '=piece.by', PIECE_SOURCE: '=piece.source' });
   assert.deepEqual(params('progress-result').FIXER, '=inputs.executor != null');
   // 填了整体评审者，提交验收的说明里写怎么评；批准卡写评没评过的是「整理整体评审」的 note。
   const overallSaid = [...doc.matchAll(/{{(.*?)}}/gs)].find(m => m[1].includes('inputs.overallReviewer'))[1];
@@ -1064,9 +1074,9 @@ test('自动合并：开了且这次运行的整体评审没出过必须修（ov
 
 // 假宿主：照流程定义从开始走到结束。网关按 FEEL 分流（并行网关走检查那一支），脚本步骤真跑 develop.mjs（env 照 coda:env 求值、输出照引擎转布尔），
 // 人工任务按引擎展开文字后交给 answers 里的函数答，调用的流程和服务步骤也由 answers 给结果（没给的服务步骤当作成功、没有输出）。
-async function host(f, inputs, message, answers) {
+async function host(f, inputs, message, answers, session) {
   const { nodes, values, route, next } = await definition();
-  const context = { inputs, run: { id: 'run-1', message } }, visited = [], cards = [];
+  const context = { inputs, run: { id: 'run-1', message }, github: { event: { coda: { session } } } }, visited = [], cards = [];
   const value = v => (v.startsWith('=') ? evaluateTyped(v.slice(1), context) : v);
   const render = text => text.replace(/{{([\s\S]*?)}}/g, (_, e) => { const v = evaluateTyped(e, context); return v === null || v === undefined ? '' : String(v); });
   for (let step = 'start'; nodes[step].$type !== 'bpmn:EndEvent';) {
@@ -1079,7 +1089,10 @@ async function host(f, inputs, message, answers) {
       const text = render(node.documentation[0].text);
       cards.push({ step, text });
       context[step] = answers[step](text);
-    } else if (type === 'bpmn:CallActivity' || type === 'bpmn:ServiceTask') context[step] = answers[step]?.() ?? {};
+    } else if (type === 'bpmn:CallActivity' || type === 'bpmn:ServiceTask') {
+      const params = Object.fromEntries(values(node).filter(v => v.$type === 'coda:Param').map(v => [v.name, value(v.value)]));
+      context[step] = answers[step]?.(params) ?? {};
+    }
     step = step === 'pr-fork' ? 'reuse-checks' : type === 'bpmn:ExclusiveGateway' ? route(step, context) : next(step);
   }
   return { visited, cards, context };
@@ -1117,4 +1130,261 @@ test('假宿主走一遍：两块的需求提交验收，整体评审有必须�
   for (const text of ['### 做了什么\n- 输入框能输入，登录跳转修好\n### 需要你知道\n无\n\n### 块\n- [`', '### 整体评审的小问题（没有修，评审时需求分支 head', '- 变量名（one:1）', '\n\n---\n\n- **检查**：项目检查、合并前检查、GitHub 检查已通过，整条需求分支在 ']) assert.ok(approveCard.includes(text), text);
   t.diagnostic(`「整体评审结论」卡：\n${overallCard}`);
   t.diagnostic(`「批准合并」卡：\n${approveCard}`);
+});
+
+const LEAD = { agent: 'antigravity', model: 'gemini-4-carbon-high' };
+const RESPONDER = { kind: 'agent', threadId: 'thread-1', agent: LEAD.agent };
+const startLead = (f, lead = LEAD) => f.run('branch', { LEAD_DIRECT_REVIEW: 'true', LEAD_SESSION: JSON.stringify(lead) });
+const recordSource = (f, commit, agent, extra = {}) => f.run('piece-landed', {
+  COMMIT: commit, PIECE_RUN: 'piece-1', PIECE_SOURCE: JSON.stringify({ landed: commit, commits: [commit], agent, note: '交付说明\n已验证', ...extra }),
+});
+const prepareSignoff = f => {
+  const pr = f.run('pr').outputs;
+  if (pr.checked === 'false') f.run('checks-passed', { RUNS: JSON.stringify([{ workflow: 'unit', state: 'succeeded', runId: 'check-1' }]) });
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'false');
+  const plan = f.run('lead-plan').outputs;
+  assert.match(plan.index, new RegExp(pr.base + '\\.\\.\\.' + pr.head));
+  assert.match(plan.checks, /coda:\/\/workflow-runs\/check-1/);
+  return { pr, plan };
+};
+const sign = (f, choice = 'approve', responder = RESPONDER, note = '核对了提交与检查结果。', extra = {}) => f.run('lead-signoff', {
+  LEAD_SIGNOFF: JSON.stringify({ choice, responder, note }), ...extra,
+}).outputs.route;
+
+test('直审厂商映射按 Agent 与模型核对，代理、别名和远端降级', () => {
+  const cases = [
+    [LEAD, 'google'],
+    [{ agent: 'antigravity', model: 'claude-opus-4-7' }, 'anthropic'],
+    [{ agent: 'antigravity', model: 'gpt-oss-120b' }, 'openai'],
+    [{ agent: 'antigravity' }, null],
+    [{ agent: 'codex', model: 'gpt-6.2-sol', options: { 'service-tier': 'priority' } }, 'openai'],
+    [{ agent: 'codex', model: 'gpt-6.2-sol', options: { provider: 'proxy' } }, null],
+    [{ agent: 'codex', model: 'gpt-6.2-custom' }, null],
+    [{ agent: 'codex', model: 'group/gpt-6.2-sol' }, null],
+    [{ agent: 'antigravity', model: 'models/l-model-router-auto' }, null],
+    [{ agent: 'codex', agentTarget: 'coda://agents/unknown' }, null],
+    [{ agent: 'open-code', model: 'gpt-6.2-sol' }, null],
+    [{ agent: 'claude-sdk' }, 'anthropic'],
+  ];
+  for (const [selection, expected] of cases) assert.equal(vendorOf(selection), expected, JSON.stringify(selection));
+});
+
+test('直审识别 Kimi 原生目录的六个精确 ID，保留旧模型匹配', () => {
+  for (const model of ['kimi-k2', 'kimi-k2.5', 'kimi-k2-thinking',
+    'kimi-code/kimi-for-coding', 'kimi-code/kimi-for-coding-highspeed', 'kimi-code/k3',
+    'kimi-code/k3-256k', 'kimi-code/k3.1-pro', 'kimi-code/k3.1-pro-highspeed']) {
+    assert.equal(vendorOf({ agent: 'kimi', model }), 'moonshot', model);
+  }
+  for (const model of ['kimi-code/kimi-for-coding-fast', 'kimi-code/k3-512k', 'kimi-code/k3x1-pro',
+    'kimi-code/k3.1-pro-highspeed-preview', 'k3.1-pro', 'proxy/kimi-code/k3']) {
+    assert.equal(vendorOf({ agent: 'kimi', model }), null, model);
+  }
+  assert.equal(vendorOf({ agent: 'codex', model: 'kimi-code/k3' }), null);
+  assert.equal(vendorOf({ agent: 'kimi', model: 'gpt-6.2-sol' }), null);
+  assert.equal(vendorOf({ agent: 'kimi', model: 'kimi-code/k3', agentTarget: 'coda://agents/unknown' }), null);
+});
+
+test('直审只识别已确认的 Fable、Grok Build Fast 和 Hydrogen ID，Ultracode 不改变 Claude 厂商', () => {
+  const cases = [
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-1' }, 'anthropic'],
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-1[1m]', options: { ultracode: true } }, 'anthropic'],
+    [{ agent: 'claude-sdk', options: { ultracode: false } }, 'anthropic'],
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-2' }, null],
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-1-preview' }, null],
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-1', options: { ultracode: true, provider: 'proxy' } }, null],
+    [{ agent: 'claude-sdk', model: 'models/l-model-router-claude-fable-5-1', options: { ultracode: true } }, null],
+    [{ agent: 'codex', model: 'gpt-6.2-sol', options: { ultracode: true } }, null],
+    [{ agent: 'grok', model: 'grok-4.7-build-fast' }, 'xai'],
+    [{ agent: 'grok', model: 'grok-4.8-build-fast' }, null],
+    [{ agent: 'antigravity', model: 'gemini-4-hydrogen', options: { thought_level: 'xhigh' } }, 'google'],
+    [{ agent: 'antigravity', model: 'gemini-4-hydrogen-preview' }, null],
+    [{ agent: 'antigravity', model: 'grok-4.7-build-fast' }, null],
+    [{ agent: 'grok', model: 'gemini-4-hydrogen' }, null],
+  ];
+  for (const [selection, expected] of cases) assert.equal(vendorOf(selection), expected, JSON.stringify(selection));
+});
+
+test('直审走图：无评审插件，覆盖派块执行者、主会话签核、检查与自动合并', async t => {
+  const f = fixture(t);
+  const lead = { agent: 'claude-sdk', model: 'claude-fable-5-1[1m]', options: { ultracode: true } };
+  const responder = { ...RESPONDER, agent: lead.agent };
+  const executor = { agent: 'kimi', model: 'kimi-code/k3.1-pro' };
+  const inputs = { ...KICKOFF, title: '直审需求', base: '', leadDirectReview: true, autoMerge: true, delivery: '', devices: false };
+  const progress = [
+    { choice: 'piece', note: `执行者：${executor.agent}，模型 ${executor.model}\n补测试\n补登录跳转测试` },
+    { choice: 'submit', note: '已完成登录跳转。' },
+  ];
+  const result = await host(f, inputs, '需求目标', {
+    progress: () => progress.shift(),
+    piece: chosen => {
+      assert.equal(chosen.leadDirectReview, true);
+      assert.equal(chosen.reviewer, null);
+      assert.deepEqual(chosen.executor, executor);
+      const commit = f.land('one', 'one', '块\n\nCoda-Piece: piece-1');
+      return { commit, run: 'piece-1', reviewed: false, by: '', source: JSON.stringify({
+        landed: commit, commits: [commit], agent: chosen.executor, note: '交付说明\n已验证', openMust: 0,
+      }) };
+    },
+    checks: () => ({ runs: [{ workflow: 'unit', state: 'succeeded', runId: 'check-1' }] }),
+    'lead-signoff': text => {
+      assert.match(text, /reviewer、overallReviewer/);
+      assert.match(text, /git diff --name-status -M/);
+      assert.match(text, /coda:\/\/workflow-runs\/check-1/);
+      return { choice: 'approve', note: '已核对固定 SHA 的改动。', responder };
+    },
+    'overall-call': () => assert.fail('未安装 review 插件'),
+  }, lead);
+  const order = ['sync', 'pr', 'checks', 'lead-signoff', 'premerge', 'github-checks', 'merge'];
+  assert.deepEqual(result.visited.filter(step => order.includes(step)), order);
+  assert.ok(!result.visited.some(step => ['overall-call', 'approve', 'joiners', 'merged'].includes(step)));
+  assert.equal(result.context.overall.auto, true);
+  assert.deepEqual(f.state().signoff, { base: f.state().baseCommit, head: f.state().head,
+    note: '已核对固定 SHA 的改动。', responder, heterogeneousCheck: { ok: true, leadVendor: 'anthropic' } });
+  assert.ok(f.calls().some(c => c.args.includes('--match-head-commit') && c.args.includes(f.state().head)));
+});
+
+test('直审人工批准：关闭自动合并、主动上交、答复身份和来源异常、未关闭待修项', async t => {
+  const f = fixture(t); startLead(f);
+  const sha = f.land('one', 'one');
+  recordSource(f, sha, { agent: 'codex' }, { openMust: 1 });
+  const { pr } = prepareSignoff(f);
+  const overall = auto => f.run('overall', { AUTO: String(auto), SUMMARY: pr.summary }).outputs;
+  const cases = [
+    ['approve', RESPONDER, false, /未开启 autoMerge/],
+    ['escalate', RESPONDER, true, /选择交用户批准/],
+    ['approve', null, true, /宿主未提供认证/],
+    ['approve', { kind: 'user', threadId: null }, true, /签核答复者不是开工主会话/],
+    ['approve', { ...RESPONDER, threadId: 'parent-thread' }, true, /签核答复者不是开工主会话/],
+    ['approve', RESPONDER, true, /还有未关闭的待修项/],
+  ];
+  for (const [choice, responder, auto, reason] of cases) {
+    f.run('overall-plan');
+    f.run('lead-plan');
+    assert.equal(sign(f, choice, responder), 'overall');
+    const outputs = overall(auto);
+    assert.equal(outputs.auto, 'false');
+    assert.match(outputs.summary, reason);
+    const flow = await definition();
+    assert.equal(flow.route('auto-merge-choice', { inputs: { leadDirectReview: true }, overall: typedOutputs(outputs), 'github-checks': { route: 'pass' } }), 'joiners');
+  }
+});
+
+test('直审按完整 PR 的 SHA 核对每个来源，包括同厂、未知模型与伪造 trailer', t => {
+  const lead = { agent: 'kimi', model: 'kimi-code/k3-256k' };
+  const cases = [
+    [{ agent: 'kimi', model: 'kimi-code/k3.1-pro-highspeed' }, /同厂（moonshot）/],
+    [{ agent: 'codex', model: 'proxy/model' }, /执行者厂商不明/],
+    [null, /缺少可核验的流程来源/],
+  ];
+  for (const [worker, reason] of cases) {
+    const f = fixture(t); startLead(f, lead);
+    recordSource(f, f.land('one', 'one'), { agent: 'codex' });
+    const head = f.land('two', 'two', '块\n\nCoda-Piece: piece-1');
+    if (worker) recordSource(f, head, worker);
+    const { plan } = prepareSignoff(f);
+    assert.match(plan.sources, reason);
+    assert.equal(sign(f, 'approve', { ...RESPONDER, agent: lead.agent }), 'overall');
+    assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, 'false');
+  }
+});
+
+test('直审核对提交阶段的实际冲突解决者和纯 Git 同步提交', t => {
+  const f = fixture(t); startLead(f);
+  recordSource(f, f.land('shared', 'branch side'), { agent: 'codex' });
+  f.advanceMain('shared', 'main side');
+  assert.equal(f.run('sync-base', { FIXER: 'true' }).outputs.route, 'resolve');
+  f.task({ merge: 'main', file: 'shared', text: 'both', answer: '解好了' });
+  assert.equal(f.run('sync-resolve', { EXECUTOR: JSON.stringify(LEAD) }).outputs.route, 'pr');
+  const conflict = f.remote('req/run-1');
+  assert.deepEqual(f.state().sources[conflict].agent, LEAD);
+  assert.match(prepareSignoff(f).plan.sources, /同厂/);
+  assert.equal(sign(f), 'overall');
+  assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, 'false');
+
+  const clean = fixture(t); startLead(clean);
+  recordSource(clean, clean.land('one', 'one'), { agent: 'codex' });
+  clean.advanceMain('unrelated', 'main side');
+  assert.equal(clean.run('sync-base').outputs.route, 'pr');
+  assert.equal(clean.state().sources[clean.remote('req/run-1')].cleanSync, true);
+  assert.match(prepareSignoff(clean).plan.sources, /已核对提交来源/);
+});
+
+test('直审 base/head 漂移会作废签核与项目检查，合并前再核对', t => {
+  for (const side of ['base', 'head']) {
+    const f = fixture(t); startLead(f);
+    recordSource(f, f.land('one', 'one'), { agent: 'codex' });
+    prepareSignoff(f);
+    assert.equal(sign(f), 'overall');
+    assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, 'true');
+    assert.equal(f.run('github-checks').outputs.route, 'pass');
+    if (side === 'base') f.advanceMain('base-drift', 'main updated');
+    else f.land('head-drift', 'branch updated');
+    assert.equal(f.run('merge').outputs.route, 'conflict');
+    assert.equal(f.state().signoff, undefined);
+    assert.equal(f.state().checks, undefined);
+    assert.match(f.reason(), /重新提交验收/);
+    assert.ok(!f.calls().some(c => c.args[1] === 'merge'));
+  }
+});
+
+test('目标分支在同步后开 PR 前推进，先同步新 base 再出直审签核卡', t => {
+  const f = fixture(t); startLead(f);
+  recordSource(f, f.land('one', 'one'), { agent: 'codex' });
+  assert.equal(f.run('sync-base').outputs.route, 'pr');
+  f.advanceMain('two', 'main updated');
+  f.run('pr');
+  f.run('checks-passed', { RUNS: '[]' });
+  f.run('overall-plan');
+  assert.equal(f.run('lead-plan').outputs.route, 'progress');
+  assert.match(f.reason(), /还未包含 PR 的目标提交/);
+  assert.equal(f.state().checks, undefined);
+});
+
+test('直审退回修改后，对新 head 重新检查和签核，可重新获得自动合并资格', async t => {
+  const f = fixture(t); startLead(f);
+  recordSource(f, f.land('one', 'one'), { agent: 'codex' });
+  const { pr: before } = prepareSignoff(f);
+  assert.equal(sign(f, 'approve', RESPONDER, '   '), 'signoff');
+  assert.equal(sign(f, 'revise'), 'progress');
+  const flow = await definition();
+  assert.equal(flow.route('lead-signoff-choice', { 'lead-signoff-result': { route: 'progress' } }), 'resume');
+  assert.match(f.reason(), /退回修改/);
+  assert.equal(prepareSignoff(f).pr.checked, 'true');
+  assert.equal(sign(f), 'overall');
+  assert.match(f.run('overall', { AUTO: 'true' }).outputs.summary, /退回的版本还有待修项/);
+  recordSource(f, f.land('one', 'fixed'), { agent: 'codex' });
+  const { pr: after } = prepareSignoff(f);
+  assert.notEqual(after.head, before.head);
+  assert.equal(after.checked, 'false');
+  assert.equal(sign(f), 'overall');
+  assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, 'true');
+});
+
+test('直审保留设备验收与两道合并检查，delivery 优先进入待交付', async () => {
+  const flow = await definition(), stops = ['merge', 'delivery', 'resume'];
+  const ctx = { overall: { route: 'accept', auto: true }, inputs: { leadDirectReview: true, devices: true, delivery: '' },
+    acceptance: { route: 'passed' }, 'github-checks': { route: 'pass' } };
+  const good = walk(flow, 'overall', ctx, stops);
+  assert.deepEqual(good.filter(s => ['acceptance', 'premerge', 'github-checks', 'merge'].includes(s)), ['acceptance', 'premerge', 'github-checks', 'merge']);
+  assert.equal(walk(flow, 'acceptance-route', { ...ctx, acceptance: { route: 'return' } }, stops).at(-1), 'resume');
+  for (const failure of ['premerge-failed', 'github-checks-failed']) assert.equal(walk(flow, failure, ctx, stops).at(-1), 'resume');
+  assert.equal(walk(flow, 'delivery-choice', { ...ctx, 'github-checks': { route: 'progress' }, inputs: { ...ctx.inputs, delivery: 'parent' } }, stops).at(-1), 'resume');
+  assert.equal(walk(flow, 'overall', { ...ctx, inputs: { ...ctx.inputs, delivery: 'parent' } }, stops).at(-1), 'delivery');
+});
+
+test('最终直审卡截断文件索引和合计交付说明，三种答复都需要备注', async t => {
+  const f = fixture(t); startLead(f);
+  f.git('fetch', 'origin', 'req/run-1'); f.git('switch', '--detach', 'FETCH_HEAD');
+  for (let i = 0; i < 33; i++) writeFileSync(join(f.work, 'file-' + String(i).padStart(2, '0')), 'test');
+  f.git('add', '.'); f.git('commit', '-m', '多文件修改'); f.git('push', 'origin', 'HEAD:refs/heads/req/run-1');
+  recordSource(f, f.git('rev-parse', 'HEAD'), { agent: 'codex' }, { note: '验证说明'.repeat(500) });
+  const { plan } = prepareSignoff(f);
+  assert.equal(plan.index.split('\n').filter(line => /^    A\t/.test(line)).length, 30);
+  assert.match(plan.index, /已截断，剩余 3 个文件/);
+  assert.match(plan.note, /交付说明已截断/);
+  assert.ok(Buffer.byteLength(plan.note) <= 2048 && !plan.note.includes('\uFFFD'));
+  const flow = await definition();
+  assert.deepEqual(flow.values(flow.nodes['lead-signoff']).map(v => [v.id, v.note]), [
+    ['approve', 'required'], ['revise', 'required'], ['escalate', 'required'],
+  ]);
 });

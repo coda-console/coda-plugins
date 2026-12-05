@@ -4,12 +4,14 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { waitForGitHubChecks } from './github-checks.mjs';
-import { agentArgs, areasAt, autoApproval, changes, checksText, declinedIn, fail, gh, git, mergedCommit, mergePr, openPr, output, outputFilled, outputPicked, readContract, resumeText, scopeViolations, talk } from './shared.mjs';
+import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
+import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, declinedIn, fail, gh, git, mergedCommit, mergePr, openPr, output, outputFilled, outputPicked, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
 const statePath = join(env.CODA_ARTIFACTS, 'develop.json');
 // 契约模式（契约开发流程 develop-contract，README.md「契约开发」）：流程图传了环境变量 CONTRACT（不看它的值，空串也算，会在开工校验里报契约不合规范）；监督开发（develop）不传，各步与没有契约时一样。契约的解析与校验只在 shared.mjs 的 readContract，各步从这里取。
 const contracted = 'CONTRACT' in env;
+const configuredLead = !contracted && env.LEAD_DIRECT_REVIEW === 'true';
 const contractOf = () => {
   const { contract, error } = readContract(env.CONTRACT);
   if (error) { console.error(`契约不合规范：${error}`); process.exit(1); }
@@ -27,7 +29,7 @@ if (action === 'brief') {
   process.exit(0);
 }
 
-// 从目标分支最新提交建需求分支；远端已有同名需求分支时沿用（运行从头重跑）。重跑时状态文件里流程直推的记录（pushed）保留，其余重置。
+// 从目标分支最新提交建需求分支；运行从头重跑沿用已有分支，保留提交来源和仍待修改的直审版本。
 if (action === 'branch') {
   if (contracted) {
     contractOf();
@@ -40,16 +42,43 @@ if (action === 'branch') {
     git('fetch', 'origin', base);
     git('push', 'origin', `FETCH_HEAD:refs/heads/${branch}`);
   }
-  const { pushed } = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {};
-  writeFileSync(statePath, JSON.stringify({ title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed } }));
+  const { pushed, lead, sources, leadChangesRequested } = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {};
+  writeFileSync(statePath, JSON.stringify({ title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed },
+    ...configuredLead && { lead: lead ?? { threadId: env.CODA_THREAD_ID, selection: JSON.parse(env.LEAD_SESSION || 'null') },
+      sources: sources ?? {}, leadChangesRequested } }));
   for (const [name, value] of Object.entries({ title: env.TITLE, goal: env.GOAL, base, branch })) output(name, value);
   process.exit(0);
 }
 
 const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const direct = !contracted && Boolean(state.lead);
 const save = () => writeFileSync(statePath, JSON.stringify(state));
 // 回到「需求进行中」的原因，主 Agent 答复后清掉。
 const back = reason => { state.feedback = reason; save(); };
+
+const prRevision = () => JSON.parse(gh('pr', 'view', state.pr, '--json', 'baseRefName,baseRefOid,headRefOid'));
+const currentRevision = () => {
+  const { baseRefName, baseRefOid, headRefOid } = prRevision();
+  if (baseRefName === state.base && baseRefOid === state.baseCommit && headRefOid === state.head) return true;
+  delete state.signoff;
+  delete state.checks;
+  back(`PR 的 base 或 head 已变化。已作废这次检查和签核，请重新提交验收。\n预期：${state.base} ${state.baseCommit}…${state.head}\n当前：${baseRefName} ${baseRefOid}…${headRefOid}\n${state.pr}`);
+  return false;
+};
+
+const leadReason = (auto, signoff) => {
+  if (state.leadEscalation) return `主 Agent 选择交用户批准：${state.leadEscalation}`;
+  if (auto !== 'true') return '未开启 autoMerge';
+  if (!signoff || signoff.base !== state.baseCommit || signoff.head !== state.head) return '当前 PR 没有有效的直审签核';
+  const { responder, heterogeneousCheck: checked } = signoff;
+  if (!responder) return '宿主未提供认证的签核答复者';
+  if (responder.kind !== 'agent' || !state.lead.threadId || responder.threadId !== state.lead.threadId
+    || (responder.agent && responder.agent !== state.lead.selection?.agent)) return '签核答复者不是开工主会话';
+  if (!checked.ok) return checked.reason;
+  if (state.leadChangesRequested === signoff.head) return '签核退回的版本还有待修项';
+  if ((state.overall && openMust(state.overall).length) || state.leadSnapshot.commits.some(sha => state.sources[sha]?.openMust)) return '还有未关闭的待修项';
+  return '';
+};
 
 // 合进需求分支的块，从需求分支的历史读（目标分支最新提交到需求分支 head，按先后）：说明带 Coda-Piece: <运行 ID> 的块合入提交，
 // 不论在哪条父链上（跟上目标分支的块把需求分支合进自己时，别的块在合并提交的第二父链上），附上那次运行；
@@ -178,6 +207,13 @@ switch (action) {
   // 块合进了需求分支：下一次「需求进行中」写上合入的提交和块的运行。最后一次交付评成了的块记进 reviewedPieces，整体评审与自动合并看它。
   case 'piece-landed':
     if (env.REVIEWED === 'true') (state.reviewedPieces ??= []).push(env.PIECE_RUN);
+    if (direct && env.PIECE_SOURCE) {
+      const source = JSON.parse(env.PIECE_SOURCE);
+      if (source?.landed === env.COMMIT && source.commits.includes(source.landed)) {
+        const { agent, openMust, note } = source;
+        for (const sha of source.commits) state.sources[sha] ??= { agent, openMust, run: env.PIECE_RUN, ...sha === source.landed && { note } };
+      }
+    }
     back(`块「${env.TITLE}」已合进需求分支 ${state.branch}：提交 ${env.COMMIT}，运行 coda://workflow-runs/${env.PIECE_RUN}。${env.BY === 'user' ? '\n这是用户定的：你对这一块的退回已满三次，这次又要退回，用户改成了不退，合进需求分支。' : ''}`);
     break;
   // 块没正常结束（失败、被取消，或主 Agent 在块里选了放弃）：引擎只把调用失败交给出错边界，不带被调运行的原因，所以指向本运行里调用的块。
@@ -197,11 +233,12 @@ switch (action) {
     const base = git('rev-parse', 'FETCH_HEAD');
     git('fetch', 'origin', state.branch);
     state.head = git('rev-parse', 'FETCH_HEAD');
+    if (direct) state.baseCommit = base;
     // 合进过哪几块（块的运行 ID）：说明带 Coda-Piece 的提交，跟上目标分支的块（执行者的合并提交）和流程直接推的不算。整体评审按它定评不评。
     state.landed = git('log', '--format=%(trailers:key=Coda-Piece,valueonly)', `${base}..${state.head}`).split('\n').filter(Boolean);
-    const direct = state.pushed?.length ? `\n\n### 流程直接推到需求分支的提交\n${state.pushed.map(p => `- \`${p.commit.slice(0, 12)}\` ${p.subject}（${p.why}）`).join('\n')}` : '';
+    const pushedSummary = state.pushed?.length ? `\n\n### 流程直接推到需求分支的提交\n${state.pushed.map(p => `- \`${p.commit.slice(0, 12)}\` ${p.subject}（${p.why}）`).join('\n')}` : '';
     // 汇报原样放最前面，不解析也不补标题：主 Agent 写没写「###」都照样拼。
-    const summary = `${state.report}\n\n### 块\n${pieces(base, state.head)}${direct}\n\n${changes(base, state.head)}`;
+    const summary = `${state.report}\n\n### 块\n${pieces(base, state.head)}${pushedSummary}\n\n${changes(base, state.head)}`;
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, summary);
     state.pr = gh('pr', 'list', '--head', state.branch, '--base', state.base, '--state', 'open', '--limit', '1', '--json', 'url', '--jq', '.[].url');
@@ -209,7 +246,7 @@ switch (action) {
     else state.pr = openPr('--base', state.base, '--head', state.branch, '--title', state.title, '--body-file', path);
     save();
     // 项目检查的结果带不带契约要和这次一致：同一个 head，不带契约通过的不能当作带契约通过，反过来也不行。
-    output('checked', String(state.checks?.head === state.head && (!contracted || Boolean(state.checks.contract) === withContract())));
+    output('checked', String(state.checks?.head === state.head && (!direct || state.checks.base === base) && (!contracted || Boolean(state.checks.contract) === withContract())));
     if (contracted) output('withContract', String(withContract()));
     output('url', state.pr);
     output('head', state.head);
@@ -234,12 +271,14 @@ switch (action) {
     break;
   }
   case 'checks-passed':
-    state.checks = { head: state.head, runs: JSON.parse(env.RUNS), ...contracted && { contract: withContract() } };
+    state.checks = { head: state.head, runs: JSON.parse(env.RUNS), ...contracted && { contract: withContract() }, ...direct && { base: state.baseCommit } };
     save();
     break;
   case 'github-checks': {
+    if (direct && !currentRevision()) { output('route', 'progress'); break; }
     const status = await waitForGitHubChecks(state.pr, state.head);
     if (status !== 0) process.exit(status);
+    if (direct) output('route', currentRevision() ? 'pass' : 'progress');
     break;
   }
   case 'check-failed':
@@ -250,10 +289,60 @@ switch (action) {
   case 'overall-plan':
     delete state.outcome;
     delete state.settled;
+    if (direct) {
+      delete state.signoff;
+      delete state.leadSnapshot;
+      delete state.leadEscalation;
+    }
     save();
-    output('review', String(env.REVIEWER === 'true' && (state.again || (contracted ? state.overall?.head !== state.head : !(state.landed.length === 1 && piecesReviewed()) && !state.overall))));
+    output('review', String(!direct && env.REVIEWER === 'true' && (state.again || (contracted ? state.overall?.head !== state.head : !(state.landed.length === 1 && piecesReviewed()) && !state.overall))));
     output('evidence', `项目检查：\n${checksText(state.checks, state.head)}`);
     break;
+  case 'lead-plan': {
+    if (!currentRevision()) { output('route', 'progress'); break; }
+    const { baseCommit: base, head, sources } = state;
+    git('fetch', 'origin', base, head);
+    if (!ancestor(base, head)) {
+      delete state.checks;
+      back(`需求分支 ${head} 还未包含 PR 的目标提交 ${base}，请重新提交验收以同步目标分支并重新检查、签核。`);
+      output('route', 'progress');
+      break;
+    }
+    const commits = git('rev-list', `${base}..${head}`).split('\n').filter(Boolean);
+    const checked = heterogeneousCheck(state.lead.selection, commits, sources);
+    state.leadSnapshot = { base, head, commits, heterogeneousCheck: checked };
+    save();
+    const notes = [...new Set(commits.map(sha => sources[sha]?.note).filter(Boolean))].reverse().join('\n\n');
+    output('route', 'signoff');
+    output('index', reviewIndex(base, head));
+    output('checks', checksText(state.checks, head));
+    output('note', clipReviewNote(notes) || '没有已记录的执行者交付说明。');
+    output('sources', checked.ok ? '已核对提交来源，执行者与开工主 Agent 异厂。' : `${checked.reason}。本次将交用户批准合并。`);
+    break;
+  }
+  case 'lead-signoff': {
+    const { choice, note, responder } = JSON.parse(env.LEAD_SIGNOFF);
+    if (!currentRevision()) { output('route', 'progress'); break; }
+    if (!note?.trim()) { output('route', 'signoff'); break; }
+    if (choice === 'revise') {
+      delete state.signoff;
+      state.leadChangesRequested = state.head;
+      back(`主 Agent 最终签核退回修改：\n${note}`);
+      output('route', 'progress');
+      break;
+    }
+    if (choice === 'approve') {
+      const { base, head, heterogeneousCheck: checked } = state.leadSnapshot;
+      state.signoff = { base, head, note, responder: responder ?? null, heterogeneousCheck: checked };
+    } else if (choice === 'escalate') {
+      delete state.signoff;
+      state.leadEscalation = note;
+    }
+    else throw new Error(`未知的签核选项：${choice}`);
+    save();
+    output('route', 'overall');
+    break;
+  }
   // 调用 review-commit 本身没成（出错边界）：记为没评成。
   case 'overall-lost':
     state.outcome = { head: state.head, lost: true };
@@ -277,6 +366,20 @@ switch (action) {
   // 有就更新 PR 描述；auto 是自动合并的唯一判定：开了 autoMerge，且——非契约模式——这次运行评成过（整体评审，或合进的每一块都评成过）、整体评审没出过必须修；
   // ——契约模式——没勾「交用户批准」，范围门禁是在当前 head 上算的且没有违例，最近一次评完的整体评审就是当前 head 且没有必须修（旧提交上出过的必须修不再粘住），且这次提交没有发起了却没评成的评审（o 存在且没评成）。
   case 'overall': {
+    if (direct) {
+      if (!currentRevision()) {
+        output('route', 'progress');
+        output('auto', 'false');
+        break;
+      }
+      const reason = leadReason(env.AUTO, state.signoff);
+      output('route', 'accept');
+      output('summary', [state.signoff && `主 Agent 签核结论：${state.signoff.note}`, reason && `人工合并批准：${reason}。`, env.SUMMARY].filter(Boolean).join('\n\n'));
+      output('auto', String(!reason));
+      output('review', '');
+      output('note', state.signoff ? '，已记录直审签核结论' : '');
+      break;
+    }
     const o = state.outcome, done = state.overall;
     const at = done && done.head !== state.head ? `，评审时需求分支 head ${done.head.slice(0, 12)}` : '';
     const minor = done ? [[done.nit, `### 整体评审的小问题（没有修${at}）`], [done.existing, `### 整体评审提到的原有问题（不是这个需求引入的${at}）`]]
@@ -370,7 +473,9 @@ switch (action) {
   }
   // 用合并提交进目标分支：目标分支的 first-parent 历史里一个需求一个提交，需求分支里每个块一个提交。
   case 'merge': {
-    const commit = mergedCommit(state.pr, state.head) ?? mergePr(state.pr, state.head, 'merge');
+    let commit = mergedCommit(state.pr, state.head);
+    if (!commit && direct && !currentRevision()) { output('route', 'conflict'); break; }
+    commit ??= mergePr(state.pr, state.head, 'merge');
     if (!commit) {
       back(`PR ${state.pr} 与目标分支 ${state.base} 存在合并冲突，需求分支 head ${state.head}。\n请选「跟上目标分支」派一块，让执行者把最新目标分支合进来、解冲突、顺延撞号的迁移版本；合进需求分支后再提交验收，重新跑检查、批准合并及合并后的流程。`);
       output('route', 'conflict');
@@ -394,6 +499,7 @@ switch (action) {
       const [tree, ...files] = merge.stdout.split('\0');
       if (merge.status === 0) {
         const commit = git('commit-tree', tree, '-p', head, '-p', base, '-m', `合并 ${state.base} 到 ${state.branch}`);
+        if (direct) { state.sources[commit] = { cleanSync: true }; save(); }
         if (pushBranch(commit, head)) pushed(head, commit, `跟上 ${state.base}`);
         else route = 'progress';
       } else {
@@ -410,7 +516,11 @@ switch (action) {
   // 上次失败留下了会话就接回它、先核对现场；接不回（回复里没有会话 ID）才从需求分支 head 新开一次。
   case 'sync-resolve': {
     const { base, head } = state.sync, task = mergeText(state.sync);
-    const fresh = () => talk(['--commit', head, '--title', `${state.title}：跟上 ${state.base}`, ...agentArgs(JSON.parse(env.EXECUTOR))], task);
+    const fresh = () => {
+      const agent = JSON.parse(env.EXECUTOR);
+      if (direct) state.sync.agent = agent;
+      return talk(['--commit', head, '--title', `${state.title}：跟上 ${state.base}`, ...agentArgs(agent)], task);
+    };
     let attempt = state.sync.session ? talk(['--continue', state.sync.session], `${resumeText}\n\n原任务：\n${task}`) : fresh();
     if (!attempt.reply?.session && state.sync.session) {
       console.error(`接回会话 ${state.sync.session} 失败（没有会话 ID），改为从需求分支 ${head} 新开会话。`);
@@ -430,10 +540,18 @@ switch (action) {
     if (!ancestor(base, executor.head) || !ancestor(head, executor.head)) {
       back(`跟上目标分支：执行者没有把 ${state.base} ${base} 合并进需求分支 ${head}（执行会话 ${executor.session}，head ${executor.head}）。执行者的回答：\n${executor.answer}\n请选「跟上目标分支」派一块处理冲突，合进需求分支后再提交验收。`);
       route = 'progress';
-    } else if (pushBranch(executor.head, head)) {
-      pushed(head, executor.head, `跟上 ${state.base}，执行者解冲突`);
-      delete state.sync.session;
-    } else route = 'progress';
+    } else {
+      if (direct) {
+        const commits = workerCommits(head, executor.head, base);
+        for (const sha of commits ?? []) state.sources[sha] ??= { agent: state.sync.agent,
+          ...sha === executor.head && { note: clipReviewNote(executor.answer ?? '') } };
+        save();
+      }
+      if (pushBranch(executor.head, head)) {
+        pushed(head, executor.head, `跟上 ${state.base}，执行者解冲突`);
+        delete state.sync.session;
+      } else route = 'progress';
+    }
     save();
     output('route', route);
     break;

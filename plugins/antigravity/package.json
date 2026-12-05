@@ -3,9 +3,9 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.8.7",
+  "version": "1.8.9",
   "engines": {
-    "coda": 42
+    "coda": 54
   },
   "main": "friend-runtime.mjs",
   "activationEvents": ["onStartupFinished"],
@@ -102,6 +102,7 @@
     ],
     "protocolImplementations": [
       "antigravity/friend-runtime@1",
+      "coda/agent-runtime@1",
       {
         "kind": "coda/resource@1",
         "commands": {
@@ -140,6 +141,7 @@
     "agent",
     "scripts",
     "icons",
-    "friend-runtime.mjs"
+    "friend-runtime.mjs",
+    "isolated-runtime.mjs"
   ]
 }

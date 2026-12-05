@@ -4,7 +4,8 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { agentArgs, changes, checksText, declinedIn, git, instructions, output, resumeText } from './shared.mjs';
+import { workerCommits } from './lead-review.mjs';
+import { agentArgs, changes, checksText, clipReviewNote, declinedIn, git, instructions, output, resumeText, reviewIndex } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
 const statePath = join(env.CODA_ARTIFACTS, 'piece.json');
@@ -15,7 +16,9 @@ const handIn = `回答的最后一条消息以单独一行「交付说明」开�
 2. 怎么把改动跑起来验的：命令或操作与结果；没跑就写「没跑」和原因。`;
 const lastReply = answer => {
   const at = [...answer.matchAll(/^[#* \t]*交付说明[*：: \t]*$/gm)].at(-1);
-  return at ? answer.slice(at.index) : `（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\n${answer}`;
+  if (at) return clipReviewNote(answer.slice(at.index));
+  const full = `（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\n${answer}`;
+  return Buffer.byteLength(full) <= 2048 ? full : clipReviewNote(`（执行者未标记「交付说明」，以下为本轮答复摘要）\n${answer}`);
 };
 
 // 跟上目标分支的块以合并提交快进进需求分支，执行者要知道为什么只能合并、不能变基。
@@ -32,6 +35,7 @@ const syncText = (branch, files = []) => `需求分支是 ${branch}，别的块�
 // execute 是运行的第一步：状态文件已在就是同一运行的重跑（恢复、重试或从头重走），以上一次的完整状态为底，只重写这一步自己的输入
 // （需求分支、目标分支、临时分支、标题、任务、是否跟上目标分支）；其余原样保留，包括 opening、executor、agent、failures、returns、feedback。首次开工才新建。
 const inputs = { branch: env.BRANCH, base: env.BASE, temp: `piece/${env.GITHUB_RUN_ID}`, title: env.TITLE, task: env.TASK, sync: env.SYNC === 'true' };
+if (env.LEAD_DIRECT_REVIEW === 'true') inputs.leadDirectReview = true;
 const state = action === 'execute'
   ? { ...(existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : { feedback: '', returns: 0 }), ...inputs }
   : JSON.parse(readFileSync(statePath, 'utf8'));
@@ -114,12 +118,14 @@ switch (action) {
           : `${task}\n\n主 Agent 把这一项换给你重做：\n${state.feedback}\n\n上一位执行者的分支 ${state.executor.branch}、提交 ${state.executor.head} 在本机仓库可读，可以参考，也可以不用。`,
         // 从头重跑沿用当前执行者（换过备用执行者后 state.agent 是备用的）；只有首次执行还没有 executor，才读流程参数。
         agent: action === 'revise' || (action === 'execute' && state.executor) ? state.agent : JSON.parse(env.EXECUTOR), session: action === 'swap' ? undefined : state.executor?.session };
+      if (opening.session && state.leadDirectReview) opening.start = state.workerStart;
       save();
     }
     const kind = opening.action, resumed = opening.session;
     const talk = (session, text) => {
       writeFileSync(prompt, `${instructions}\n${handIn}\n\n${text}\n`);
       const args = session ? ['--continue', session] : ['--commit', branchHead(), '--title', state.title];
+      if (!session && state.leadDirectReview) { opening.start = args[1]; save(); }
       // 执行者是一组 Agent 选择（流程参数的 agent 类型）：没选的模型、强度、模式用 Agent 的默认值。
       if (!session) args.push(...agentArgs(opening.agent));
       // 会话失败时 coda-agent 仍在标准输出给出会话 ID；记下它，这一步再跑才接得回。
@@ -153,6 +159,7 @@ switch (action) {
     if (!opening.session || opening.session !== state.executor?.session) state.failures = [];
     state.executor = reply;
     state.agent = opening.agent;
+    if (state.leadDirectReview) state.workerStart = opening.start;
     delete state.opening;
     state.feedback = '';
     save();
@@ -179,7 +186,7 @@ switch (action) {
     state.full = !again;
     output('base', again ? state.reviewed : state.tip);
     output('head', state.executor.head);
-    output('task', reviewTask());
+    output('task', state.leadDirectReview ? '' : reviewTask());
     output('checks', checksText(state.checks, state.executor.head));
     output('previous', again ? JSON.stringify(open().map(({ id, level, kind, title, location, detail }) => ({ id, level, kind, title, location, detail }))) : '');
     save();
@@ -224,12 +231,16 @@ switch (action) {
     break;
   }
   // 主 Agent 审查卡的一页结论：执行者最后一条回复、项目检查、评审结论、改动范围（需求分支 head 到这次交付的三点 diff，与评审看的是同一份）。
-  case 'review':
+  case 'review': {
     git('fetch', 'origin', state.branch, state.temp);
+    const direct = state.leadDirectReview;
+    if (direct) { state.tip = git('rev-parse', `refs/remotes/origin/${state.branch}`); save(); }
     for (const [name, value] of Object.entries({ session: state.executor.session, head: state.executor.head, branch: state.branch, temp: state.temp, tip: state.tip,
-      feedback: state.feedback, returns: state.returns, answer: lastReply(state.executor.answer ?? ''), checks: checksText(state.checks, state.executor.head),
-      review: reviewText(env.REVIEWER === 'true'), changes: changes(state.tip, state.executor.head) })) output(name, value);
+      feedback: direct ? clipReviewNote(state.feedback) : state.feedback, returns: state.returns, answer: lastReply(state.executor.answer ?? ''), checks: checksText(state.checks, state.executor.head),
+      review: direct ? '主 Agent 直审。评审者配置（reviewer）不生效。请按固定 SHA 核对改动，再决定是否合入。' : reviewText(env.REVIEWER === 'true'),
+      changes: direct ? reviewIndex(state.tip, state.executor.head) : changes(state.tip, state.executor.head) })) output(name, value);
     break;
+  }
   case 'decide': {
     const { choice, note = '' } = JSON.parse(env.REVIEW);
     delete state.userLand;
@@ -274,9 +285,25 @@ switch (action) {
     const head = state.executor.head, tip = branchHead();
     const ancestor = (older, newer) => spawnSync('git', ['merge-base', '--is-ancestor', older, newer]).status === 0;
     let files, commit = state.sync ? [state.landing, head].find(c => c && ancestor(c, tip)) : git('log', '-n1', '--format=%H', `--grep=^${trailer}$`, tip);
+    if (!commit && state.leadDirectReview && state.tip !== tip) {
+      state.feedback = '需求分支已推进，请按新的 base 核对改动后再合入。';
+      save();
+      output('route', 'review');
+      break;
+    }
+    const record = landed => {
+      if (!state.leadDirectReview) return;
+      git('fetch', 'origin', state.base);
+      const target = git('rev-parse', 'FETCH_HEAD');
+      const introduced = workerCommits(state.workerStart, head, tip, target);
+      state.landingSource = introduced?.length ? { landed, agent: state.agent, commits: state.sync ? introduced : [landed],
+        openMust: open().length, note: lastReply(state.executor.answer ?? '') } : null;
+      save();
+    };
     if (!commit && state.sync) {
       if (ancestor(tip, head)) {
         state.landing = head;
+        record(head);
         save();
         git('push', 'origin', `${head}:refs/heads/${state.branch}`);
         commit = head;
@@ -295,6 +322,7 @@ switch (action) {
       }
       if (merged.tree) {
         commit = git('commit-tree', merged.tree, '-p', tip, '-m', `${state.title}\n\n${trailer}`);
+        record(commit);
         git('push', 'origin', `${commit}:refs/heads/${state.branch}`);
       }
     }
@@ -311,6 +339,7 @@ switch (action) {
     // 这一块最后一次交付有没有评成的评审：需求运行只在唯一的一块评成过时跳过整体评审。
     output('reviewed', String(Boolean(state.outcome?.report && state.outcome.head === head)));
     output('by', state.userLand ? 'user' : '');
+    if (state.leadDirectReview) output('source', JSON.stringify(state.landingSource?.landed === commit ? state.landingSource : null));
     break;
   }
   // 主 Agent 放弃：删掉临时分支，需求分支不动；之后流程走到出错结束，调用方的出错边界接得到。临时分支已不在（重跑）就跳过。
