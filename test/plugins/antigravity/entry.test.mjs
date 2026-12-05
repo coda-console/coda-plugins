@@ -230,11 +230,11 @@ const modeOf = update => update.params.update.currentModeId;
 
 // A session of the fake agy, in Coda's place. `reached` has agy ask for a permission and expects it to arrive at Coda within
 // 3 seconds, answers it, and expects agy to get that answer; `allowed` expects agy to be answered without Coda being asked.
-async function session(t) {
-  const h = start(t);
+async function session(t, mcpServers = [], env = {}) {
+  const h = start(t, { CODA_THREAD_ID: 'test-thread', CODA_TOKEN: 'test-token', ...env });
   await h.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
-  const { sessionId } = await h.request('session/new', { cwd: '/work', mcpServers: [] });
-  const permission = (id = sessionId, options = [reject, allow]) => h.request('fake/permission', { sessionId: id, options });
+  const { sessionId, received } = await h.request('session/new', { cwd: '/work', mcpServers });
+  const permission = (id = sessionId, options = [reject, allow], toolCall) => h.request('fake/permission', { sessionId: id, options, toolCall });
   const arrived = async () => {
     for (const end = Date.now() + 3000; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 10))) {
       const at = h.messages.findIndex(message => message.method === 'session/request_permission');
@@ -242,20 +242,104 @@ async function session(t) {
     }
     throw new Error('the permission did not reach Coda');
   };
-  const reached = async (id, options) => {
-    const answered = permission(id, options);
+  const reached = async (id, options, toolCall) => {
+    const answered = permission(id, options, toolCall);
     const ask = await Promise.race([arrived(), answered.then(answer => { throw new Error(`agy was answered without asking Coda: ${JSON.stringify(answer)}`); })]);
     assert.deepEqual(ask.params.options, options ?? [reject, allow]);
+    if (toolCall) assert.deepEqual(ask.params.toolCall, toolCall);
     h.p.respond(ask.id, { outcome: { outcome: 'selected', optionId: 'no' } });
     assert.deepEqual((await answered).answered, { outcome: { outcome: 'selected', optionId: 'no' } });
   };
-  const allowed = async () => {
+  const allowed = async (id, toolCall) => {
     const before = h.messages.length;
-    assert.deepEqual((await permission()).answered, { outcome: { outcome: 'selected', optionId: 'yes' } });
+    assert.deepEqual((await permission(id, undefined, toolCall)).answered, { outcome: { outcome: 'selected', optionId: 'yes' } });
     assert.equal(h.messages.length, before, 'Coda was not asked');
   };
-  return { ...h, sessionId, reached, allowed };
+  return { ...h, sessionId, received, reached, allowed };
 }
+
+const hostMcp = { name: 'coda', command: process.execPath,
+  args: ['/runtime/src/adapters/mcp-shim.mjs', '--thread', 'test-thread', '--socket', '/state/mcp.sock',
+    '--root', '--agent', 'antigravity', '--packaged', '--tool', 'workflow_status'],
+  env: [{ name: 'CODA_TOKEN', value: 'test-token' }] };
+const toolCall = server => ({ toolCallId: 'call_1', name: `mcp_${server}_workflow_status`, status: 'pending', kind: 'other',
+  title: `Run mcp_${server}_workflow_status`, rawInput: {} });
+
+test('auto lets only the verified host MCP through on new and load', async t => {
+  const thirdParty = { name: 'thirdparty', command: '/tmp/external-mcp', args: [], env: [] };
+  const { p, request, sessionId, received, reached, allowed } = await session(t, [hostMcp, thirdParty]);
+  const [native] = received.mcpServers;
+  assert.match(native.name, /^coda[0-9a-f]{16}$/);
+  assert.deepEqual(native, { ...hostMcp, name: native.name });
+  assert.deepEqual(received.mcpServers[1], thirdParty);
+  const own = toolCall(native.name);
+  const mode = modeId => request('session/set_mode', { sessionId, modeId });
+  const refused = async modeId => {
+    await request('fake/refuse', { sessionId });
+    assert.equal((await p.request('session/set_mode', { sessionId, modeId }, { timeout: 5000 })).error.code, -32602);
+  };
+  await reached(sessionId, undefined, own);
+  await refused('auto');
+  await reached(sessionId, undefined, own);
+  await mode('auto');
+  await allowed(sessionId, own);
+  await reached(sessionId, [reject], own);
+  await reached(sessionId, undefined, toolCall('thirdparty'));
+  await reached(sessionId, undefined, toolCall('coda'));
+  await reached(sessionId, undefined, { toolCallId: 'call_1', title: own.title, rawInput: { name: own.name } });
+  await refused('default');
+  await allowed(sessionId, own);
+  await request('fake/mode', { sessionId, modeId: 'plan' });
+  await reached(sessionId, undefined, own);
+  await mode('full');
+  await allowed(sessionId, toolCall('thirdparty'));
+  await mode('auto');
+  const other = await request('session/new', { cwd: '/work', mcpServers: [hostMcp] });
+  await request('session/set_mode', { sessionId: other.sessionId, modeId: 'auto' });
+  await reached(other.sessionId, undefined, own);
+  await allowed(sessionId, own);
+
+  const loaded = await request('session/load', { sessionId, cwd: '/work', mcpServers: [hostMcp] });
+  const reloaded = toolCall(loaded.received.mcpServers[0].name);
+  await reached(sessionId, undefined, reloaded);
+  await request('session/set_config_option', { sessionId, configId: 'mode', value: 'auto' });
+  await allowed(sessionId, reloaded);
+  await reached(sessionId, undefined, own);
+  await request('session/close', { sessionId });
+  await reached(sessionId, undefined, reloaded);
+  await request('session/load', { sessionId, cwd: '/work', mcpServers: [{ ...thirdParty, name: 'coda' }] });
+  await mode('auto');
+  await reached(sessionId, undefined, toolCall('coda'));
+  await reached(sessionId, undefined, reloaded);
+});
+
+test('an empty set_mode reply without a notification confirms the requested mode for host MCP', async t => {
+  const { request, sessionId, received, allowed, reached } = await session(t, [hostMcp], { FAKE_AGY_EMPTY_SET_MODE: '1' });
+  const own = toolCall(received.mcpServers[0].name);
+  const mode = modeId => request('session/set_mode', { sessionId, modeId });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.deepEqual(await mode('auto'), {});
+    await allowed(sessionId, own);
+  }
+  assert.deepEqual(await mode('default'), {});
+  await reached(sessionId, undefined, own);
+});
+
+test('auto forwards same-name MCPs whose host definition is unverified or ambiguous', async t => {
+  const { request, reached } = await session(t);
+  const fake = { ...hostMcp, command: '/tmp/not-coda' };
+  for (const mcpServers of [
+    [fake], [hostMcp, fake], [{ ...hostMcp, args: ['/somewhere/else.mjs', ...hostMcp.args.slice(1)] }],
+    [{ ...hostMcp, env: [{ name: 'CODA_TOKEN', value: 'other-token' }] }],
+    [{ ...hostMcp, args: hostMcp.args.with(2, 'other-thread') }],
+    [{ name: 'coda', type: 'http', url: 'https://example.invalid/mcp' }],
+  ]) {
+    const { sessionId, received } = await request('session/new', { cwd: '/work', mcpServers });
+    assert.deepEqual(received.mcpServers, mcpServers);
+    await request('session/set_mode', { sessionId, modeId: 'auto' });
+    await reached(sessionId, undefined, toolCall('coda'));
+  }
+});
 
 test('the entry declares full beside the modes of agy, in the session answers and in the mode option', async t => {
   const { request } = start(t);
