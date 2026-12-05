@@ -8,21 +8,29 @@ import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { ZYV, titleOf } from '../../helpers/accord-keys.mjs';
 import assert from 'node:assert/strict';
 import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { Readable } from 'node:stream';
 import { readFrames } from '@coda-console/protocol/frames';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
-import { GATEWAY, MAX_TARGETS, createAgentGateway, targetId } from '../../../plugins/friends/lib/agent-gateway.mjs';
+import { GATEWAY, MAX_TARGETS, createAgentGateway, targetId, RUNTIME_GATEWAY } from '../../../plugins/friends/lib/agent-gateway.mjs';
 import { ADDRESS, createAgentProxy } from '../../../plugins/friends/lib/claude-proxy.mjs';
-import { AGENT, BRIDGE, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { AGENT, BRIDGE, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, agentsRecord } from '../../../plugins/friends/lib/rpc-format.mjs';
+import { registerRuntime } from '../../../plugins/antigravity/isolated-runtime.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
+// Optional checkouts used for the compatibility matrix and Core 54 transport baseline.
+const corePath = process.env.FRIENDS_CORE54_BACKEND;
+const legacyPath = process.env.FRIENDS_LEGACY_PLUGIN;
+const load = (root, relative) => import(pathToFileURL(join(root, relative)).href);
+const core = corePath && await load(corePath, 'src/application/agent-runtime-protocols.mjs');
 const ACCORD = 'coda/accord@1';
 const key = c => `ed25519:${c.repeat(64)}`;
 // 各台的机器钥匙；H 绑了个人身份 ZYV（好友表里它的作者），另几台没绑，作者就是机器钥匙。
@@ -88,10 +96,24 @@ async function tempDir(t) {
 
 // 持有机 H：真实的出借端，Coda 出借端那一半是替身（开流记下记录、流名、参数、请求体、带了的 Range；read 形状的响应体由测试推送；
 // `respond` 给了就由它给出应答，拿到开流的参数，请求体由它读）。
-async function holder(t, net) {
+async function holder(t, net, { legacy = false, nativeOpen } = {}) {
   const dir = await tempDir(t), store = createRpcStore(dir);
   const accord = accordOf(net, H, [friendOf(B, { node: 'node:nb' }), friendOf(C, { node: 'node:nc' }), friendOf(D, { node: 'node:nd' })]);
-  const lend = { opened: [], refuse: null, forgetError: null };
+  const lend = { opened: [], refuse: null, forgetError: null, forgotten: [], forgetCount: 0 };
+  const old = legacy && await load(legacyPath, 'lib/agent-lending.mjs');
+  const provider = nativeOpen && createMockCoda({ plugin: { id: 'antigravity', state: dir }, protocols: [{ ...core.AGENT_RUNTIME_PROTOCOL, name: RUNTIME }] });
+  if (provider) {
+    const dispose = await registerRuntime(provider.coda, { agent: 'antigravity', title: 'Antigravity',
+      open: nativeOpen, async remove(directory) {
+        lend.forgetCount++;
+        if (lend.forgetError) throw lend.forgetError;
+        lend.forgotten.push(directory);
+      } });
+    lend.provider = (await provider.coda.list(RUNTIME))[0];
+    t.after(async () => { dispose(); await provider.close(); });
+  }
+  const friendsCaller = { plugin: 'friends', machine: TEST_OWNER };
+
   const host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
   const agents = new Map([[PRIMARY, { kind: AGENT, id: PRIMARY, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: primarySpec(), status: {}, version: '1' }],
     [AGY, { kind: AGENT, id: AGY, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: antigravitySpec(), status: {}, version: '1' }]]);
@@ -102,10 +124,11 @@ async function holder(t, net) {
       if (!agents.has(ref.id)) throw fail('not_found', `没有记录 ${AGENT}/${ref.id}`);
       return structuredClone(agents.get(ref.id));
     },
-    list: async (kind, filter) => (kind === AGENT ? [...agents.values()].map(one => structuredClone(one)) : kind === AGY_RUNTIME ? [{ kind, id: 'agy-native', local: true, plugin: 'antigravity' }] : host.coda.list(kind, filter)),
+    list: async (kind, filter) => (kind === AGENT ? [...agents.values()].map(one => structuredClone(one)) : kind === RUNTIME && lend.provider ? [lend.provider] : kind === AGY_RUNTIME ? [{ kind, id: 'agy-native', local: true, plugin: 'antigravity' }] : host.coda.list(kind, filter)),
     query: accord.query,
     call: async (ref, operation, input) => {
       if (ref.kind === ACCORD) return accord.call(ref, operation, input);
+      if (ref.kind === RUNTIME) return provider.call(ref, operation, input, { caller: friendsCaller });
       assert.ok([AGENT, AGY_RUNTIME].includes(ref.kind));
       assert.equal(operation, 'forget');
       if (lend.forgetError) throw lend.forgetError;
@@ -127,6 +150,12 @@ async function holder(t, net) {
       if (lend.refuse) throw lend.refuse;
       signal?.addEventListener('abort', () => { call.aborted = true; }, { once: true });
       if (lend.respond) return lend.respond(call, { search, body, headers, signal });
+      if (ref.kind === RUNTIME) {
+        assert.equal(ref.id, lend.provider.id);
+        return provider.stream(ref, name, new Request(`http://runtime${search}`, {
+          signal, headers, ...(body ? { method: 'POST', body, duplex: 'half' } : {}),
+        }), { caller: friendsCaller });
+      }
       if (body !== undefined) { call.body = await new Response(body).text(); return new Response(null, { status: 204 }); }
       let controller;
       const stream = new ReadableStream({ start(c) { controller = c; }, cancel() { call.canceled = true; } });
@@ -135,20 +164,23 @@ async function holder(t, net) {
     } };
   const gw = createGateway(coda, dir);
   await gw.start();
-  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
+  const startLending = () => (old?.createLending ?? createLending)(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
+  let lending = startLending();
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   await lending.start();
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   // H 的节点经它的通道身份可拨：来访者是哪台，宿主核过的身份就是哪台。
   net.channels.set('node:nh', { host, machine: H });
-  return { host, lending, lend, bridge, accord, self: lending.self, agents };
+  return { host, lending, lend, bridge, accord, self: lending.self, agents, store, dir,
+    async restart() { lending.stop(); lending = startLending(); await lending.start(); } };
 }
 
 // 借用的一台 `me`：真实的社交网关与借用端网关；它的好友流开到网络里对应通道那台，以宿主核过的好友身份进去（那台给了 `base` 的，经真实 HTTP 到它）。
 // `friends`：这台的好友表。
-async function borrower(t, net, me, friends) {
+async function borrower(t, net, me, friends, { legacy = false } = {}) {
+  const old = legacy && await load(legacyPath, 'lib/agent-gateway.mjs');
   const accord = accordOf(net, me, friends), opened = [];
-  const host = createMockCoda({ plugin: { id: 'friends', state: null, protocols: manifest.contributes.protocols }, protocols: [AGENT_GATEWAY_PROTOCOL] });
+  const host = createMockCoda({ plugin: { id: 'friends', state: null, protocols: manifest.contributes.protocols }, protocols: [AGENT_GATEWAY_PROTOCOL, ...(core ? [{ ...core.AGENT_RUNTIME_GATEWAY_PROTOCOL, name: RUNTIME_GATEWAY }] : [])] });
   const coda = { ...host.coda, get: async ref => (ref.kind === ACCORD ? accord.get() : host.coda.get(ref)), query: accord.query, call: accord.call,
     watch: async (kind, listener, options) => (kind === ACCORD ? accord.watch(kind, listener) : host.coda.watch(kind, listener, options)),
     openStream: async (ref, name, { suffix, search, body, headers, signal }) => {
@@ -163,7 +195,7 @@ async function borrower(t, net, me, friends) {
     } };
   const gw = createGateway(coda, null), logs = [];
   await gw.start();
-  const gateway = createAgentGateway(coda, { pages: gw.pages, onAccord: gw.onAccord, pollMs: 10, log: text => logs.push(text) });
+  const gateway = (old?.createAgentGateway ?? createAgentGateway)(coda, { pages: gw.pages, onAccord: gw.onAccord, pollMs: 10, log: text => logs.push(text) });
   t.after(async () => { gateway.stop(); gw.stop(); await host.close(); });
   await gateway.start();
   const record = async () => (await host.coda.list(GATEWAY, { scope: 'local' }))[0];
@@ -174,7 +206,12 @@ async function borrower(t, net, me, friends) {
   const open = (name, params, { body, signal, caller = LOCAL_STREAM, headers = {} } = {}) => host.stream({ kind: GATEWAY, id }, name,
     new Request(`http://stream?${new URLSearchParams(params)}`, { method: body === undefined ? 'GET' : 'POST', signal,
       headers: { ...(body === undefined ? {} : { 'content-type': 'application/x-ndjson' }), ...headers }, ...(body === undefined ? {} : { body, duplex: 'half' }) }), { caller });
-  return { host, coda, accord, gateway, opened, logs, id, record, catalog, open, LOCAL_QUERY, LOCAL_STREAM };
+  return { host, coda, accord, gateway, opened, logs, id, record, catalog, open, LOCAL_QUERY, LOCAL_STREAM,
+    async runtimeRecord() { return (await host.coda.list(RUNTIME_GATEWAY, { scope: 'local' }))[0]; },
+    async runtimeCatalog() {
+      const record = { kind: RUNTIME_GATEWAY, id: (await this.runtimeRecord()).id };
+      return host.call(record, 'catalog', {}, { caller: { machine: TEST_OWNER, parent: record } });
+    } };
 }
 
 // H 与 B、C、D 互为好友；H 在 B、C 的好友表里是绑了个人身份 ZYV 的「studio」。
@@ -565,3 +602,222 @@ test('the isolated friend link relays Antigravity MCP callbacks and interrupts t
   }
   assert.fail('撤权后代理没有报告断开');
 });
+
+for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) {
+  const label = (old) => old ? 'old' : 'new';
+  test(`Core 54 negotiation: ${label(oldBorrower)} borrower × ${label(oldHolder)} holder`,
+    { skip: !core || (oldBorrower || oldHolder) && !legacyPath ? '需要固定 Core 54 和旧 Friends 源码目录' : false }, async t => {
+      const net = network();
+      const h = await holder(t, net, { legacy: oldHolder, nativeOpen: async () => ({ output: new ReadableStream() }) });
+      const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], { legacy: oldBorrower });
+      const { grant } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
+      await b.gateway.refresh();
+      const [legacy] = await targetsOf(b);
+      assert.equal(legacy.spec.agent, 'magpie-friend-antigravity');
+      const useRuntime = !oldBorrower && !oldHolder;
+      if (!oldBorrower) assert.equal((await b.runtimeCatalog()).targets.length, Number(useRuntime));
+      else assert.equal(await b.runtimeRecord(), undefined);
+      if (useRuntime) {
+        const { targets: [target] } = await b.runtimeCatalog();
+        assert.deepEqual({ ...target, id: undefined }, {
+          id: undefined, agent: 'antigravity', title: 'Antigravity', location: `好友 · ${titleOf(H)} · Antigravity`,
+          models: [], defaultModel: '', efforts: [], isolated: true,
+        });
+      } else {
+        const dir = await tempDir(t);
+        const { id } = await b.coda.put({ kind: BRIDGE, key: 'local' }, { spec: {} });
+        const createProxy = oldBorrower ? (await load(legacyPath, 'lib/claude-proxy.mjs')).createAgentProxy : createAgentProxy;
+        const proxy = createProxy({ ...b.coda, plugin: { ...b.coda.plugin, state: dir } },
+          { targets: b.gateway.proxies, bridge: () => id, refresh: b.gateway.refresh });
+        await proxy.start();
+        t.after(() => proxy.stop());
+        const socket = createConnection(await readFile(join(dir, ADDRESS), 'utf8'));
+        socket.on('error', () => {});
+        t.after(() => socket.destroy());
+        const frames = readFrames(Readable.toWeb(socket));
+        assert.equal((await frames.next()).value.targets[0].id, targetId(H, grant));
+        socket.write(JSON.stringify({ target: legacy.id, participant: PARTICIPANT }) + '\n');
+        await until(() => h.lend.opened.length === 1);
+        h.lend.opened[0].push('{"ready":true}\n');
+        assert.deepEqual((await frames.next()).value, { ready: true });
+        assert.equal(h.lend.opened[0].name, 'session');
+        assert.deepEqual(b.opened.map(call => call.stream), ['acp-out']);
+      }
+    });
+}
+
+
+test('Core 54 runtime through Friends: workspace round trips, cancellation, resume and revoke replay',
+  { skip: !corePath && '需要固定 Core 54 源码目录' }, async t => {
+    const { openRuntime } = await load(corePath, 'src/components/session-config/remote-runtime.mjs');
+    const { openRemoteMcp } = await load(corePath, 'src/components/session-config/remote-mcp.mjs');
+    const checkout = await tempDir(t), net = network(), directories = [], saved = new Set();
+    const pendingApproval = Promise.withResolvers(), approvalCancelled = Promise.withResolvers();
+    const rpc = { jsonrpc: '2.0' }, clock = { now: () => performance.now(), after: (ms, fn) => {
+      const timer = setTimeout(fn, ms);
+      return () => clearTimeout(timer);
+    } };
+    const h = await holder(t, net, { async nativeOpen({ directory, signal, forward, stop }) {
+      directories.push(directory);
+      let out;
+      const output = new ReadableStream({ start(controller) { out = controller; } });
+      signal.addEventListener('abort', () => out.close(), { once: true });
+      const call = (method, id, params) => forward({ method: 'POST', server: 'workspace',
+        body: JSON.stringify({ ...rpc, method, id, params }) }, signal);
+      const reply = (id, result) => out.enqueue({ ...rpc, id, result });
+      async function respond(message) {
+        const { id, method } = message;
+        if (method === 'session/cancel') return;
+        if (method === 'initialize') assert.deepEqual(message.params._meta.coda.friendMcpNames, ['workspace']);
+        if (method === 'session/new') saved.add(directory);
+        if (method === 'session/load') assert.ok(saved.has(directory));
+        if (method === 'session/prompt' && id === 'sample') {
+          const result = async (step, params) => {
+            const response = await call(params ? 'tools/call' : 'tools/list', step, params);
+            assert.equal(response.status, 200);
+            const parsed = JSON.parse(response.body);
+            assert.equal(parsed.error, undefined);
+            return parsed.result;
+          };
+          assert.ok((await result(1)).tools.some(tool => tool.name === 'workspace__write_file'));
+          await result(2, { name: 'workspace__write_file', arguments: { path: 'result.txt', text: 'sample output' } });
+          const read = await result(3, { name: 'workspace__read_file', arguments: { path: 'result.txt' } });
+          assert.match(JSON.stringify(read), /sample output/);
+        }
+        if (method === 'session/prompt' && id === 'missing') {
+          const response = await call('tools/call', 4, { name: 'workspace__missing' });
+          assert.equal(JSON.parse(response.body).error.code, -32601);
+        }
+        if (method === 'session/prompt' && id === 'cancel') {
+          await call('tools/call', 4, { name: 'workspace__write_file', arguments: { path: 'cancel.txt', text: 'cancel' } })
+            .catch(() => {});
+        }
+        if (!signal.aborted) reply(id, { sessionId: 'native' });
+      }
+      return { output, send(message) { void respond(message).catch(error => stop.abort(error)); },
+        done: new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })) };
+    } });
+    const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })]);
+    const c = await borrower(t, net, C, [friendOf(H, { node: 'node:nh' })]);
+    const { grant } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
+    const { grant: otherGrant } = await h.self['agents.grant']({ machine: C, agent: PRIMARY });
+    await Promise.all([b.gateway.refresh(), c.gateway.refresh()]);
+    const [target] = (await b.runtimeCatalog()).targets, [otherTarget] = (await c.runtimeCatalog()).targets;
+    const gateway = (await b.runtimeRecord()).id;
+    const binding = { mode: 'remote-mcp', agent: target.agent, provider: { kind: 'gateway', gateway }, target: target.id };
+    const metrics = [], exchanges = [];
+    const open = async (side, record, name, req) => side.host.stream(record, name,
+      new Request(`http://gateway${req.search}`, { method: req.method,
+        headers: req.headers, signal: req.signal, ...(req.body ? { body: req.body, duplex: 'half' } : {}) }),
+      { caller: { machine: TEST_OWNER } });
+    const calls = { async open(record, name, req) {
+      const started = performance.now();
+      const response = await open(b, record, name, req);
+      exchanges.push({ stream: name, status: response.status, ms: performance.now() - started });
+      return response;
+    } };
+    const connect = () => openRuntime({ calls, binding, participant: PARTICIPANT, signal: new AbortController().signal,
+      authorize() {}, clock, report: metric => metrics.push(metric),
+      openMcp: connectionGeneration => openRemoteMcp({ binding, participant: PARTICIPANT, connectionGeneration, checkout, clock,
+        current: () => ({ active: true, participant: PARTICIPANT, connectionGeneration, checkout, selected: 'manual',
+          parent: ['manual'], policy: ['manual'], grant: ['manual'], supported: ['manual'], epoch: 0, allows: () => true }),
+        async approve({ path }, signal) {
+          if (!path.endsWith('cancel.txt')) return 'allow';
+          pendingApproval.resolve();
+          await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+          approvalCancelled.resolve();
+          return 'deny';
+        },
+      }),
+    });
+    const session = link => {
+      const pending = new Map();
+      link.start({ onEntry({ message }) { pending.get(message.id)?.resolve(message); }, onClose() {} });
+      return (method, id) => {
+        const answer = Promise.withResolvers();
+        pending.set(id, answer);
+        link.send({ ...rpc, method, id, params: {} });
+        return Promise.race([answer.promise, link.exited.then(() => assert.fail(`连接在 ${method} 应答前断开`))]);
+      };
+    };
+    const taskStarted = performance.now();
+    const first = await connect();
+    t.after(() => first.close());
+    const send = session(first);
+    await send('initialize', 'init');
+    await send('session/new', 'new');
+    await until(() => exchanges.length === 3);
+    const before = exchanges.length;
+    await send('session/prompt', 'sample');
+    assert.equal(await readFile(join(checkout, 'result.txt'), 'utf8'), 'sample output');
+    assert.equal(metrics[0].toolCount, 3);
+    assert.equal(metrics[0].outcome, 'answered');
+    await until(() => exchanges.length >= before + 4);
+    assert.equal(exchanges.length - before, 4, 'prompt plus three MCP answers use four POSTs');
+    t.diagnostic(JSON.stringify({ sample: 'FRIENDS_CORE54_BASELINE', platform: process.platform, arch: process.arch,
+      pid: process.pid, node: process.version, topology: 'single process, in-memory Accord and host relay',
+      totalMs: performance.now() - taskStarted, turn: metrics[0], promptExchanges: exchanges.slice(before), startupExchanges: exchanges.slice(0, before) }));
+
+    await send('session/prompt', 'missing');
+    const cancelled = send('session/prompt', 'cancel');
+    await Promise.race([pendingApproval.promise, cancelled.then(() => assert.fail('未发生待取消的 MCP 调用'))]);
+    first.send({ ...rpc, method: 'session/cancel', params: {} });
+    await cancelled;
+    await approvalCancelled.promise;
+    await assert.rejects(readFile(join(checkout, 'cancel.txt')), { code: 'ENOENT' });
+    const firstOut = h.lend.opened.find(call => call.name === 'runtime-out');
+    const borrowerConnection = b.opened.find(call => call.stream === 'runtime-out').params.connection;
+    const cRecord = { kind: RUNTIME_GATEWAY, id: (await c.runtimeRecord()).id };
+    const rejected = open(c, cRecord, 'runtime-in', { method: 'POST', body: '\n',
+      search: `?target=${otherTarget.id}&connection=${borrowerConnection}` });
+    await assert.rejects(rejected, { code: 'forbidden' });
+    first.close();
+    await until(() => h.lend.opened.find(call => call === firstOut)?.aborted);
+    await h.restart();
+    const resumed = await connect();
+    t.after(() => resumed.close());
+    await session(resumed)('session/load', 'resume');
+    assert.equal(directories[0], directories[1]);
+    assert.deepEqual(Object.keys(firstOut.params).sort(), ['connection', 'participant']);
+    assert.notEqual(firstOut.params.participant, PARTICIPANT);
+    assert.notEqual(firstOut.params.connection, borrowerConnection);
+
+    const other = await open(c, cRecord, 'runtime-out', { method: 'GET',
+      search: `?target=${otherTarget.id}&connection=${randomUUID()}&participant=${PARTICIPANT}` });
+    const frames = readFrames(other.body);
+    assert.deepEqual((await frames.next()).value, { ready: true });
+    assert.notEqual(directories[2], directories[0]);
+    const reloaded = createRpcStore(h.dir);
+    assert.notEqual((await reloaded.listAgentParticipants(grant))[0].mapped,
+      (await reloaded.listAgentParticipants(otherGrant))[0].mapped);
+    await frames.return();
+
+    for (const code of ['timeout', 'forbidden', 'service_unavailable', 'interrupted']) {
+      h.lend.refuse = fail(code, 'fixture runtime failure');
+      await assert.rejects(connect(), { code });
+    }
+    h.lend.refuse = null;
+    h.lend.respond = () => new Response('runtime rejected', { status: 503 });
+    const rejectedStatus = await open(b, { kind: RUNTIME_GATEWAY, id: gateway }, 'runtime-out', { method: 'GET',
+      search: `?target=${target.id}&connection=${randomUUID()}&participant=${PARTICIPANT}` });
+    assert.equal(rejectedStatus.status, 503);
+    assert.equal(await rejectedStatus.text(), 'runtime rejected');
+    h.lend.respond = null;
+    const provider = h.lend.provider;
+    h.lend.provider = null;
+    await assert.rejects(connect(), { code: 'not_found' });
+    h.lend.provider = provider;
+    h.lend.forgetError = fail('service_unavailable', 'fixture forget unavailable');
+    const revoked = await h.self['agents.revoke']({ grant });
+    assert.equal(revoked.cleanup, 'incomplete');
+    await resumed.exited;
+    assert.equal((await reloaded.listAgentParticipants(grant)).length, 1);
+    await assert.rejects(connect(), error => ['forbidden', 'not_found'].includes(error.code));
+    h.lend.forgetError = null;
+    await h.restart();
+    assert.deepEqual(h.lend.forgotten, [directories[0]]);
+    assert.equal((await reloaded.listAgentParticipants(grant)).length, 0);
+    assert.equal((await reloaded.listAgentParticipants(otherGrant)).length, 1);
+    assert.ok(b.opened.every(one => one.stream.startsWith('runtime-')));
+    assert.ok(h.lend.opened.every(one => one.name.startsWith('runtime-')));
+  });

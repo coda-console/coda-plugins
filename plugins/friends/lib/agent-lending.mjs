@@ -14,6 +14,7 @@
 //   好友表里原来有的机器不见了（移除了它的最后一条通道，或拉黑后通道不再带它的 machine）：授给它的每份授权照这样撤，判断同远程执行授权的失效。
 // - 列出（好友页的 Agent 授权行读它）：每份授权的状态从此刻的桥与同步情况得出、不另存：桥上有这份授权的活连接（开着的 acp-out）是 `inUse`；
 //   受授机器的目录还没跟上是 `catalog_pending` 带 `catalogError`；撤了而 forget 没做成的带 `cleanup: "incomplete"` 与 `cleanupError`，重放做成了就去掉。
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { statusOf } from './friends.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
@@ -30,10 +31,12 @@ export function isAntigravityAgent(spec) {
   return spec?.plugin === 'antigravity' && spec.agent === 'antigravity';
 }
 const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'coda' && isAntigravityAgent(entry.spec);
+export const RUNTIME = 'coda/agent-runtime@1';
+export const RUNTIME_STREAMS = ['runtime-out', 'runtime-in'];
 const runtimeKind = plugin => `${plugin}/friend-runtime@1`;
 // 桥的六条流；请求方带请求体的三条（write 形状）。
 export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out']);
-export const WRITES = new Set(['acp-in', 'project-in', 'attachment-in']);
+export const WRITES = new Set(['acp-in', 'project-in', 'attachment-in', 'runtime-in']);
 // 一条流照转的头（好友桥与借用端网关共用）：请求头带过去、应答头带回来，没有的不带。有请求体的带 content-type；
 // file-out 认 Range：请求的 Range 带过去，应答的状态由调用方照抄，分段应答的头一并带回。
 const REQUEST_HEADERS = { 'file-out': ['range'] }, RESPONSE_HEADERS = { 'file-out': ['content-type', 'content-range', 'content-length', 'accept-ranges'] };
@@ -53,7 +56,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   // `ready`：桥记录建好、六条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
   let stopped = false, bridgeId = null, timer = null, chain = Promise.resolve(), ready = false, down = null, watched = false, lastMachines = null;
   const handles = [];
-  const mcpLinks = new Map();
+  const mcpLinks = new Map(), runtimeLinks = new Map();
   const active = new Map(); // 请求带的授权号 → 正在转的流各自的 AbortController
   const connected = new Map(); // 授权号 → 桥上开着的 acp-out 条数
   const dirty = new Map(); // 定向目录还没跟上的受授机器 → 没做成的那个错误
@@ -98,8 +101,15 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const agents = [];
     for (const row of rows) {
       const record = await agentRecord(row.agent);
-      if (row.friendMcp && localClaude(record)) agents.push({ grant: row.id, spec: { ...record.spec, friendMcp: true } });
-      else if (lendable(record)) agents.push({ grant: row.id, spec: { ...record.spec, friendMcp: true } });
+      if (!(row.friendMcp && localClaude(record) || lendable(record))) continue;
+      const provider = await isolatedRuntime(record);
+      const spec = { ...record.spec, friendMcp: true };
+      if (provider) {
+        const { agent, title, models, defaultModel, efforts, isolated } = provider.spec;
+        spec.isolatedRuntime = { v: 1, target: provider.id, agent, title, models, defaultModel, efforts, isolated,
+          ...(record.spec.tiers ? { tiers: record.spec.tiers } : {}) };
+      }
+      agents.push({ grant: row.id, spec });
     }
     const id = agentsId(grantee);
     if (!agents.length) { await retractRpc({ kind: KIND_AGENTS, id, author: machine }); return; }
@@ -127,12 +137,11 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       watched = true;
     } catch (e) { onError(new Error(`没能订阅本机 Agent 记录的变化（${message(e)}），借出 Agent 的目录定时重试订阅`, { cause: e })); }
   }
-  // 定时兜底：补没跟上的目录；没订阅上 Agent 记录的再试，订阅上了把所有有效授权的目录核对一遍（内容没变的不重发）。
+  // 定时兜底：补没跟上的目录、重试 Agent 订阅，并核对隔离运行时的上下线。
   async function tick() {
     retry();
-    if (watched) return;
-    await watchAgents();
-    if (watched) syncGrantees(await store.listAgentGrants());
+    if (!watched) await watchAgents();
+    syncGrantees(await store.listAgentGrants());
   }
 
   // 本机 Accord 变了：补没跟上的目录；好友表里原来有的机器不见了，授给它的每份授权按撤销撤掉（落盘、断流、forget、撤回目录）。
@@ -153,6 +162,13 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     return { grant: row.id, machine: row.grantee, agent: row.agent, createdAt: row.createdAt, ...(live ? {} : { revokedAt: row.revokedAt }),
       status: !live ? 'revoked' : pending ? 'catalog_pending' : 'available', ...(pending ? { catalogError: message(pending) } : {}),
       ...(live && connected.get(row.id) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
+  }
+
+  async function isolatedRuntime(record) {
+    try {
+      return (await coda.list(RUNTIME, { scope: 'local' })).find(provider => provider.local === true
+        && provider.plugin === record.spec.plugin && provider.spec.agent === record.spec.agent && provider.spec.isolated === true);
+    } catch (error) { if (error?.code !== 'not_found') throw error; }
   }
 
   async function runtime(plugin = 'claude') {
@@ -196,7 +212,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     return describe(row);
   }
 
-  // 清这份授权在本机的借出状态；Agent 记录不在的 not_found 照收。没做成的报出并记下（列出与撤销的返回都带上），下次启动重放。
+  // 清这份授权的借出状态。旧入口沿用 not_found 语义；隔离运行时保留未清理的映射供下次启动重放。
   async function forget(row) {
     let failure;
     try {
@@ -211,6 +227,14 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       }
     }
     catch (e) { if (e?.code !== 'not_found') failure = e; }
+    try {
+      for (const entry of await store.listAgentParticipants(row.id)) {
+        try {
+          await coda.call({ kind: RUNTIME, id: entry.target }, 'forget', { participant: entry.mapped });
+          await store.removeAgentParticipant(entry);
+        } catch (error) { failure ??= error; }
+      }
+    } catch (error) { failure ??= error; }
     if (failure) {
       const error = Object.assign(new Error(`Agent 授权 ${row.id} 的借出状态清理没完成（${message(failure)}），下次启动会重放 forget`), { code: 'forget_failed', cause: failure });
       unclean.set(row.id, error);
@@ -238,9 +262,13 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   async function bridge(name, request, { input, caller, signal }) {
     const friend = caller?.friend?.machine, controller = new AbortController(), held = active.get(input.grant) ?? new Set();
     active.set(input.grant, held.add(controller));
-    let counted = false, mcpLink;
+    let counted = false, mcpLink, runtimeKey;
     const release = () => {
       held.delete(controller);
+      if (runtimeKey) {
+        runtimeLinks.delete(runtimeKey);
+        controller.abort();
+      }
       if (mcpLink && mcpLinks.get(input.connection) === mcpLink) mcpLinks.delete(input.connection);
       if (!held.size && active.get(input.grant) === held) active.delete(input.grant);
       if (counted) { counted = false; const left = connected.get(input.grant) - 1; if (left) connected.set(input.grant, left); else connected.delete(input.grant); }
@@ -248,32 +276,57 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     try {
       const row = isAuthor(friend) ? await store.getAgentGrant(input.grant) : null;
       const record = row && row.revokedAt === undefined && row.grantee === friend ? await agentRecord(row.agent) : null;
-      const ok = row && record && row.holder.machine === (await identity()).machine && (row.friendMcp ? localClaude(record) : lendable(record));
+      const me = record && await identity();
+      const ok = row && record && row.holder.machine === me.machine && (row.friendMcp ? localClaude(record) : lendable(record));
       if (!ok || stopped || controller.signal.aborted) throw refused();
       const { grant, callback, ...rest } = input, both = AbortSignal.any([signal, controller.signal]);
       const plugin = record.spec.plugin;
-      if (!['acp-out', 'acp-in'].includes(name)) throw refused();
-      const prior = mcpLinks.get(input.connection);
-      if (name === 'acp-out') {
-        if (!callback) throw fail('unsupported', '请在借用机更新 Friends 和 Magpie，再打开好友 Agent');
-        if (prior) throw refused();
-        const peer = caller.friend;
-        mcpLink = { grant: row.id, machine: friend, plugin, callback, channel: peer.channel, scope: peer.scope, signal: both };
-        mcpLinks.set(input.connection, mcpLink);
-      } else if (!prior || prior.grant !== row.id || prior.machine !== friend || prior.signal.aborted) throw refused();
-      const provider = await runtime(plugin);
-      if (!provider) throw fail('service_unavailable', `请在出借机更新并启用 ${row.friendMcp ? 'Claude' : 'Antigravity'} 插件`);
-      const target = { kind: runtimeKind(plugin), id: provider.id };
-      const params = { ...rest, grant: row.id, bridge: bridgeId };
-      both.throwIfAborted();
-      const upstream = await coda.openStream(target, 'session', { search: `?${new URLSearchParams(params)}`, signal: both,
+      let target, params, lifetime = both;
+      if (RUNTIME_STREAMS.includes(name)) {
+        if (!me.bound.has(friend)) throw refused();
+        const provider = await isolatedRuntime(record);
+        if (!provider || provider.id !== input.target) throw fail('not_found', '授权指向的隔离运行时已不可用');
+        target = { kind: RUNTIME, id: provider.id };
+        const key = JSON.stringify([grant, friend, provider.id, input.connection]);
+        const link = runtimeLinks.get(key);
+        if (name === 'runtime-out') {
+          if (link) throw refused();
+          both.throwIfAborted();
+          runtimeKey = key;
+          const connection = randomUUID();
+          runtimeLinks.set(key, { connection, signal: both });
+          const participant = await store.bindAgentParticipant({ grant, target: provider.id, participant: input.participant, friend });
+          if (!participant) throw refused();
+          params = { participant, connection };
+        } else {
+          if (!link || link.signal.aborted) throw refused();
+          lifetime = AbortSignal.any([both, link.signal]);
+          params = { connection: link.connection };
+        }
+      } else {
+        if (!['acp-out', 'acp-in'].includes(name)) throw refused();
+        const prior = mcpLinks.get(input.connection);
+        if (name === 'acp-out') {
+          if (!callback) throw fail('unsupported', '请在借用机更新 Friends 和 Magpie，再打开好友 Agent');
+          if (prior) throw refused();
+          const peer = caller.friend;
+          mcpLink = { grant: row.id, machine: friend, plugin, callback, channel: peer.channel, scope: peer.scope, signal: both };
+          mcpLinks.set(input.connection, mcpLink);
+        } else if (!prior || prior.grant !== row.id || prior.machine !== friend || prior.signal.aborted) throw refused();
+        const provider = await runtime(plugin);
+        if (!provider) throw fail('service_unavailable', `请在出借机更新并启用 ${row.friendMcp ? 'Claude' : 'Antigravity'} 插件`);
+        target = { kind: runtimeKind(plugin), id: provider.id };
+        params = { ...rest, grant: row.id, bridge: bridgeId };
+      }
+      lifetime.throwIfAborted();
+      const upstream = await coda.openStream(target, target.kind === RUNTIME ? name : 'session', { search: `?${new URLSearchParams(params)}`, signal: lifetime,
         headers: passHeaders(name, 'request', request.headers), ...(WRITES.has(name) ? { body: request.body } : {}) });
       const init = { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) };
       if (!upstream.body) { release(); return new Response(null, init); }
-      if (name === 'acp-out') { counted = true; connected.set(input.grant, (connected.get(input.grant) ?? 0) + 1); }
+      if (name === 'acp-out' || name === 'runtime-out') { counted = true; connected.set(input.grant, (connected.get(input.grant) ?? 0) + 1); }
       // 原样转：读的一方走了（取消）、上游断了、来访者走了或撤权，管道两头一起放手。
       const { readable, writable } = new TransformStream();
-      upstream.body.pipeTo(writable, { signal: both }).catch(() => {}).finally(release);
+      upstream.body.pipeTo(writable, { signal: lifetime }).catch(() => {}).finally(release);
       return new Response(readable, init);
     } catch (e) { release(); throw e; }
   }
@@ -296,7 +349,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     async start() {
       try {
         ({ id: bridgeId } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: {} }));
-        for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(BRIDGE, name, (request, ctx) => bridge(name, request, ctx)));
+        for (const name of [...BRIDGE_STREAMS, ...RUNTIME_STREAMS]) handles.push(await coda.stream(BRIDGE, name, (request, ctx) => bridge(name, request, ctx)));
         handles.push(await coda.stream(BRIDGE, 'mcp', (request, ctx) => {
           if (!reverseMcp) throw refused();
           return reverseMcp(request, ctx);
@@ -325,6 +378,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     },
     stop() {
       stopped = true;
+      for (const held of active.values()) for (const controller of held) controller.abort();
       if (timer) timers.clearInterval(timer);
       timer = null;
       for (const one of handles.splice(0)) one?.dispose?.();
