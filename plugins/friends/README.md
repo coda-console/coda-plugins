@@ -27,7 +27,7 @@
 
 ## 向好友借用 Claude Agent
 
-出借方在好友页把本机的 Claude SDK 授给主控机。主控机在 Agent 选择器选择「好友 · Claude」，文件工具和 Bash 由主控的 Magpie 执行，Bash 走 Coda 审批。撤权后新会话无法连接，正在运行的会话与工具请求随授权中止。操作说明见 [Magpie 的 Claude 借用](../magpie/README.md#向好友借用-claude-agent)。
+Claude SDK 的授权、借用和撤权见[把 Agent 借给好友](#把-agent-借给好友)。
 
 旧 Claude Agent 授权保持撤销，需要重新授予。之前的目录镜像和 GitHub 中转设计见 [旧方案留档](https://github.com/coda-console/coda-plugins/issues/541)。
 

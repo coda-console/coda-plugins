@@ -108,12 +108,13 @@ test('another app answering on the gateway\'s port is not taken for the gateway'
   assert.equal(ran.stderr.trim(), `${address} 上的服务不是 Magpie 网关（它的 /v1/models 不是模型列表）：先停掉它再安装`);
 });
 
-test('ordinary model services use the standard gateway and Claude borrowing is an Agent', () => {
-  const { agents, modelProviders, configuration } = manifest('magpie').contributes;
-  assert.deepEqual(modelProviders.map(provider => provider.id), ['openai', 'responses', 'anthropic']);
-  assert.deepEqual([...new Set(modelProviders.map(provider => new URL(provider.url).host))], ['127.0.0.1:3425']);
-  assert.ok(agents.some(agent => agent.id === 'magpie-friend-claude'));
-  assert.equal(configuration.properties['magpie.borrowedClaudeGateway'], undefined);
+test('the three model interfaces use the standard gateway', () => {
+  const { modelProviders } = manifest('magpie').contributes;
+  assert.deepEqual(modelProviders.map(({ id, api, url }) => [id, api, url]), [
+    ['openai', 'openai-completions', 'http://127.0.0.1:3425/v1'],
+    ['responses', 'openai-responses', 'http://127.0.0.1:3425/v1'],
+    ['anthropic', 'anthropic-messages', 'http://127.0.0.1:3425'],
+  ]);
 });
 
 // A gateway already serving its model list whose `GET /` says what `state` holds (`{ version, serves }`; the version before,

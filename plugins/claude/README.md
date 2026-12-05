@@ -4,7 +4,7 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 **审批模式**：插件要求 `engines.coda: 57`，按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
 
-好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash 由主控执行，Bash 走 Coda 审批。授权和操作入口见 [好友借用 Claude Agent](../magpie/README.md#向好友借用-claude-agent)。
+好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash 由主控执行，Bash 走 Coda 审批。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
 
 ## 隔离借用的休眠和并发
 

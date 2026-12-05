@@ -48,7 +48,6 @@ const primarySpec = () => ({ agent: 'antigravity', title: 'Antigravity 测试实
 const genericSpec = () => ({ ...primarySpec(), agent: 'example', plugin: 'example' });
 const antigravitySpec = () => ({ agent: 'antigravity', title: 'Antigravity', plugin: 'antigravity', defaultModel: 'gemini', models: [{ id: 'gemini', name: 'Gemini', efforts: [], options: [] }], modes: [{ id: 'default' }, { id: 'auto' }], tiers: null });
 const AGY_RUNTIME = 'antigravity/friend-runtime@1';
-const proxySpec = () => ({ agent: 'magpie-friend-antigravity', title: 'Antigravity', plugin: 'magpie', defaultModel: '', models: [], modes: [] });
 const fail = (code, message, effects = 'none') => Object.assign(new Error(message), { code, effects });
 const until = async (check, what = '条件') => {
   for (let i = 0; i < 400; i++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
@@ -253,15 +252,16 @@ test('the manifest implements the agent gateway and may open friend streams; its
   assert.deepEqual(await targetsOf(b), []);
 });
 
-test('granted, the granted machines\' catalogs list the target with a stable id, the friend\'s name and the Agent\'s name, and the spec as given; an ungranted friend sees nothing; revoked, it goes and the revision changes', async t => {
+test('granted, the granted machines\' catalogs list the target with a stable id, the friend\'s name; an ungranted friend sees nothing; revoked, it goes and the revision changes', async t => {
   const { h, b, c, d } = await setup(t);
   const before = (await b.record()).status.catalogRevision;
   const { grant } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
   const { grant: theirs } = await h.self['agents.grant']({ machine: C, agent: PRIMARY });
   await until(async () => (await targetsOf(b)).length === 1 && (await targetsOf(c)).length === 1, '目录到了 B、C');
   const [target] = await targetsOf(b);
-  // 展示只有好友昵称与 Agent 名：好友表里的 node（node:nh）与 peerNode（studio）不进 location。
-  assert.deepEqual(target, { id: targetId(H, grant), location: `好友 · ${titleOf(ZYV)}`, spec: proxySpec() });
+  // 旧目录目标按好友昵称展示，node（node:nh）与 peerNode（studio）不进 location。
+  assert.equal(target.id, targetId(H, grant));
+  assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
   assert.match(target.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.equal((await targetsOf(c))[0].id, targetId(H, theirs));
   assert.notEqual(targetId(H, theirs), target.id);
@@ -466,7 +466,6 @@ test('a long agent name keeps the local proxy listed and bounds its route label'
   assert.equal(target.id, targetId(H, grant));
   assert.ok([...target.location].length <= 200, `location 超过 200 个字符：${[...target.location].length}`);
   assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
-  assert.deepEqual(target.spec, proxySpec());
   assert.ok([...b.gateway.proxies().get(target.id).location].length <= 200);
 
 });
@@ -521,7 +520,6 @@ test('each Antigravity grant selects the local proxy and keeps an independent ta
   assert.deepEqual(targets.map(target => target.id).sort(), [targetId(H, first), targetId(H, second)].sort());
   for (const target of targets) {
     assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
-    assert.deepEqual(target.spec, proxySpec());
     assert.equal(b.gateway.proxies().get(target.id).agent, 'antigravity');
     await assert.rejects(b.open('acp-out', { target: target.id, participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
   }
@@ -557,7 +555,6 @@ test('each MCP Claude grant appears under the existing nickname and cannot use t
   assert.deepEqual(local.map(target => target.id).sort(), claudeGrants.map(id => targetId(H, id)).sort());
   for (const target of local) {
     assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
-    assert.deepEqual(target.spec, { agent: 'magpie-friend-claude', title: 'Claude', plugin: 'magpie', defaultModel: '', models: [], modes: [] });
     await assert.rejects(b.open('acp-out', { target: target.id, participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
   }
   assert.deepEqual([...b.gateway.proxies().keys()].sort(), targets.map(target => target.id).sort());
@@ -673,7 +670,7 @@ for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) 
       const { grant } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
       await b.gateway.refresh();
       const [legacy] = await targetsOf(b);
-      assert.equal(legacy.spec.agent, 'magpie-friend-antigravity');
+      assert.equal(legacy.id, targetId(H, grant));
       const useRuntime = !oldBorrower && !oldHolder;
       if (!oldBorrower) assert.equal((await b.runtimeCatalog()).targets.length, Number(useRuntime));
       else assert.equal(await b.runtimeRecord(), undefined);
