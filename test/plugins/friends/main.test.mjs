@@ -39,7 +39,7 @@ test('activate registers the policy and sharing handlers, the gateway operations
   // 调用方的代理记录：exec 转给好友，pull、push 报不支持；借用端的网关与出借端的好友桥：各六条流。
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
   assert.deepEqual(h.streams.sort(), [...six('coda/agent-gateway@1'), ...six('friends/agent-bridge@1'), ...['coda/agent-runtime-gateway@1', 'friends/agent-bridge@1']
-    .flatMap(kind => ['runtime-in', 'runtime-out'].map(name => `${kind}/${name}`)), 'friends/agent-bridge@1/mcp', 'friends/agent-bridge@1/mcp-local',
+    .flatMap(kind => ['runtime-in', 'runtime-out'].map(name => `${kind}/${name}`)), 'friends/agent-bridge@1/mcp', 'friends/agent-bridge@1/mcp-local', 'friends/agent-bridge@1/session-v2',
     'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
   assert.deepEqual([...h.views.keys()], ['friends']);
 });

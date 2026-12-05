@@ -9,8 +9,12 @@ import { pointProblem } from '@coda-console/protocol/validate';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createConnection } from 'node:net';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
+import { readFrames } from '@coda-console/protocol/frames';
 import { AGENT, BRIDGE, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { ADDRESS, createAgentProxy } from '../../../plugins/friends/lib/claude-proxy.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, agentsId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
@@ -81,10 +85,13 @@ function lendingFake(store) {
     if (fake.refuse) throw fake.refuse;
     signal?.addEventListener('abort', () => { call.aborted = true; }, { once: true });
     if (fake.respond) return fake.respond(call, { search, body, headers, signal });
-    if (body !== undefined) { call.body = await new Response(body).text(); return new Response(null, { status: 204 }); }
+    if (body !== undefined) {
+      call.body = await new Response(body).text();
+      return fake.write ? fake.write(call, signal) : new Response(null, { status: 204 });
+    }
     let controller;
     const stream = new ReadableStream({ start(c) { controller = c; }, cancel() { call.canceled = true; } });
-    Object.assign(call, { push: text => controller.enqueue(new TextEncoder().encode(text)), close: () => controller.close(), fail: e => controller.error(e) });
+    Object.assign(call, { push: text => controller.enqueue(typeof text === 'string' ? new TextEncoder().encode(text) : text), close: () => controller.close(), fail: e => controller.error(e) });
     return new Response(stream, { status: 200, headers: { 'content-type': name === 'acp-out' ? 'application/x-ndjson' : 'application/octet-stream' } });
   };
   fake.forget = async (ref, input) => {
@@ -99,7 +106,7 @@ function lendingFake(store) {
 
 // `streamError` 给了，登记那条桥流时以它失败（桥没就绪）；`watchErrors` 是前几次订阅 Agent 记录各以什么失败。定时兜底由测试经 `tick` 推。
 // `platform` 是出借端的系统（默认 darwin，同 macOS 上的原行为；Linux 的用例传 linux）。
-async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null } = {}) {
+async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null, clock } = {}) {
   if (!dir) {
     dir = await mkdtemp(join(tmpdir(), 'friends-lending-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -129,15 +136,15 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
     openStream: lend.open };
   const gw = createGateway(coda, dir), errors = [];
   await gw.start();
-  const timers = { setInterval: fn => (ticks.push(fn), ticks.length), clearInterval: () => {} };
-  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: e => errors.push(e), timers, platform });
+  const timers = clock?.timers ?? { setInterval: fn => (ticks.push(fn), ticks.length), clearInterval: () => {} };
+  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: e => errors.push(e), timers, platform, now: clock?.now });
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   let startError = null;
   await lending.start().catch(e => { if (!streamError) throw e; startError = e; });
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   // 好友机器 `machine` 经好友通道打开桥的一条流（宿主核过的身份在 ctx.caller.friend）；`caller` 给了就用它（测非好友来访）。
-  const open = (name, params, { machine, body, signal, caller, headers = {} } = {}) => host.stream({ kind: BRIDGE, id: bridge.id }, name,
-    new Request(`http://stream?${new URLSearchParams(params)}`, { method: body === undefined ? 'GET' : 'POST', signal,
+  const open = (name, params, { machine, body, signal, caller, headers = {}, suffix = '' } = {}) => host.stream({ kind: BRIDGE, id: bridge.id }, name,
+    new Request(`http://stream${suffix}?${new URLSearchParams(params)}`, { method: body === undefined ? 'GET' : 'POST', signal,
       headers: { ...(body === undefined ? {} : { 'content-type': 'application/x-ndjson' }), ...headers }, ...(body === undefined ? {} : { body, duplex: 'half' }) }),
     { caller: caller ?? { friend: { author: null, machine, bindingAuthor: machine, channel: 'node:n', scope: 'coda-tailnet/x' } } });
   // Agent 记录变了：换掉、告诉监听；`plugin` 是条目的提供方，`local` 为 false 是远端的记录。
@@ -154,7 +161,7 @@ test('the bridge protocol is valid, exposes its ACP streams to friends, and uses
   const definition = manifest.contributes.protocols.find(one => one.name === BRIDGE);
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: BRIDGE }), null);
   const streams = ['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out'];
-  assert.deepEqual(Object.keys(definition.streams).sort(), [...streams, 'mcp', 'mcp-local', 'runtime-in', 'runtime-out'].sort());
+  assert.deepEqual(Object.keys(definition.streams).sort(), [...streams, 'mcp', 'mcp-local', 'runtime-in', 'runtime-out', 'session-v2'].sort());
   for (const name of streams) {
     const stream = definition.streams[name];
     const own = AGENT_PROTOCOL.streams[name];
@@ -165,8 +172,10 @@ test('the bridge protocol is valid, exposes its ACP streams to friends, and uses
     const bare = ({ properties }) => Object.fromEntries(Object.entries(properties).filter(([key]) => key !== 'callback').map(([key, { description, ...rest }]) => [key, rest]));
     assert.deepEqual(bare(stream.input), bare(own.input), name);
   }
+  assert.equal(definition.streams['session-v2'].shape, 'http');
+  assert.equal(definition.streams['session-v2'].subprotocol, 'coda-friend-session/2');
   assert.deepEqual(definition.permissions['mcp-local'].streams, ['mcp-local']);
-  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] }, { kind: BRIDGE, streams: [...streams, 'mcp', 'runtime-out', 'runtime-in'] }]);
+  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] }, { kind: BRIDGE, streams: [...streams, 'mcp', 'runtime-out', 'runtime-in', 'session-v2'] }]);
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);
@@ -515,3 +524,1244 @@ for (const [plugin, agent, platform] of [['claude', CLAUDE, 'linux'], ['antigrav
     await opened.body.cancel().catch(() => {});
   });
 }
+
+function sessionClock() {
+  let now = 1_800_000_000_000;
+  const scheduled = new Map();
+  function add(fn, ms, repeat) {
+    const key = Symbol();
+    scheduled.set(key, { fn, at: now + ms, ms, repeat: repeat ? ms : 0 });
+    return key;
+  }
+  return {
+    now: () => now,
+    size: () => scheduled.size,
+    nextTimeout: maxDelay => Math.min(...[...scheduled.values()]
+      .filter(timer => !timer.repeat && timer.ms <= maxDelay)
+      .map(timer => timer.at - now)),
+    timers: {
+      setTimeout: (fn, ms) => add(fn, ms, false),
+      setInterval: (fn, ms) => add(fn, ms, true),
+      clearTimeout: key => scheduled.delete(key),
+      clearInterval: key => scheduled.delete(key),
+    },
+    advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const next = [...scheduled].sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next || next[1].at > end) break;
+        const [key, timer] = next;
+        now = timer.at;
+        if (timer.repeat) timer.at += timer.repeat;
+        else scheduled.delete(key);
+        timer.fn();
+      }
+      now = end;
+    },
+  };
+}
+
+function idAt(time, index = 0) {
+  const hex = time.toString(16).padStart(12, '0');
+  return hex.slice(0, 8) + '-' + hex.slice(8) + '-7000-8000-' + String(index).padStart(12, '0');
+}
+
+async function sessionV2(t) {
+  const clock = sessionClock(), h = await setup(t, { clock });
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: AGY });
+  const probe = options => h.open('session-v2', { grant }, { machine: F1M, suffix: '/capabilities', ...options });
+  const capability = await (await probe()).json();
+  assert.equal(h.lend.opened.length, 0);
+  const { epoch } = capability, streamId = idAt(clock.now());
+  const params = { grant, streamId, participant: PARTICIPANT, epoch };
+  const session = (suffix, query = {}, options = {}) => h.open('session-v2', { ...params, ...query }, { machine: F1M, suffix, ...options });
+  const open = (query, options) => session('/open', query, { body: '', ...options });
+  const events = async (generation, ackOutSeq = 0, options) =>
+    (await session('/events', { generation, ackOutSeq }, options)).body.getReader();
+  const send = async (value, { lane = 'control', generation = 1, ...options } = {}) =>
+    (await session('/send', { generation, lane }, { body: JSON.stringify(value), ...options })).json();
+  const mcp = (body, options = {}) => h.open('mcp-local', { connection: streamId }, {
+    caller: { plugin: 'antigravity' }, body: JSON.stringify({ method: 'POST', headers: {}, body }), ...options,
+  });
+  return { ...h, clock, grant, streamId, capability, probe, session, openV2: open, events, send, mcp };
+}
+
+async function frame(reader) {
+  const { value, done } = await reader.read();
+  assert.equal(done, false);
+  return JSON.parse(Buffer.from(value).toString());
+}
+
+const acp = (inSeq, method = 'initialize') => ({ inSeq, acp: { jsonrpc: '2.0', id: inSeq, method } });
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+test('v2 probes authorize without opening, concurrent opens share one runtime, and a newer carrier owns replay and ACK', async t => {
+  const h = await sessionV2(t);
+  await assert.rejects(h.probe({ machine: F2M }), { code: 'forbidden' });
+  const [a, b] = await Promise.all([h.openV2(), h.openV2()]);
+  assert.deepEqual(await a.json(), await b.json());
+  assert.equal(h.lend.opened.length, 1);
+  const runtime = h.lend.opened[0];
+  assert.equal(runtime.params.connection, h.streamId);
+  assert.equal(h.lending.streams(), 1);
+  assert.equal((await h.self['agents.list']()).grants[0].inUse, true);
+  await assert.rejects(h.openV2({ participant: FORGED }), { code: 'forbidden' });
+  await assert.rejects(h.session('/events', { generation: 1, ackOutSeq: 0 }, { machine: F2M }), { code: 'forbidden' });
+
+  const old = new AbortController(), first = await h.events(1, 0, { signal: old.signal });
+  assert.deepEqual(await frame(first), { type: 'hello', streamId: h.streamId, generation: 1, inSeq: 0, ackOutSeq: 0 });
+  runtime.push('before');
+  assert.equal(Buffer.from((await frame(first)).chunk, 'base64').toString(), 'before');
+  const superseded = frame(first);
+  const second = await h.events(2);
+  assert.deepEqual(await superseded, { type: 'superseded', generation: 1 });
+  old.abort();
+  assert.equal((await frame(second)).generation, 2);
+  await assert.rejects(h.send({ ackOutSeq: 1 }), { code: 'stale_generation' });
+  await assert.rejects(h.send({ ackOutSeq: 1 }, { generation: 2 }), { code: 'invalid_ack' });
+  assert.equal((await frame(second)).outSeq, 1);
+  assert.equal((await h.send({ ackOutSeq: 1 }, { generation: 2 })).ackOutSeq, 1);
+  assert.equal((await h.send({ ackOutSeq: 0 }, { generation: 2 })).ackOutSeq, 1);
+  await assert.rejects(h.events(3), { code: 'replay_lost' });
+  assert.equal(runtime.aborted, undefined);
+  await second.cancel();
+  runtime.push('detached');
+  const third = await h.events(3, 1);
+  assert.equal((await frame(third)).type, 'hello');
+  assert.equal(Buffer.from((await frame(third)).chunk, 'base64').toString(), 'detached');
+  h.lending.stop();
+  assert.equal(h.lending.streams(), 0);
+  assert.equal(h.clock.size(), 0);
+  assert.equal(runtime.aborted, true);
+  assert.equal(runtime.canceled, true);
+});
+
+test('v2 retries a dropped receipt and aborted request with one ordered runtime POST per inSeq', async t => {
+  const h = await sessionV2(t);
+  await h.openV2();
+  const events = await h.events(1);
+  await frame(events);
+  const posted = Promise.withResolvers(), committed = Promise.withResolvers();
+  h.lend.write = (call, signal) => {
+    if (JSON.parse(call.body).id === 1) {
+      posted.resolve(signal);
+      return committed.promise;
+    }
+    return new Response(null, { status: 204 });
+  };
+  await assert.rejects(h.send({ frames: [acp(2)] }, { lane: 'acp' }), { code: 'sequence_gap' });
+
+  // Drop the first ingress receipt after the holder has started its runtime write.
+  const lost = new AbortController();
+  const receipt = h.send({ frames: [acp(1)] }, { lane: 'acp', signal: lost.signal });
+  const writing = await posted.promise;
+  lost.abort();
+  assert.equal(writing.aborted, false);
+  assert.equal((await receipt).inSeq, 0);
+  await assert.rejects(h.send({ frames: [acp(1, 'different')] }, { lane: 'acp' }), { code: 'sequence_conflict' });
+  const retries = await Promise.all([
+    h.send({ frames: [acp(1), acp(2)] }, { lane: 'acp' }),
+    h.send({ frames: [acp(1), acp(2)] }, { lane: 'acp' }),
+  ]);
+  assert.deepEqual(retries.map(reply => reply.inSeq), [0, 0]);
+  assert.equal(h.lend.opened.length, 2);
+  committed.resolve(new Response(null, { status: 204 }));
+  await nextTurn();
+  assert.equal((await h.send({ frames: [acp(1), acp(2), acp(3)] }, { lane: 'acp' })).inSeq, 2);
+  await nextTurn();
+  // Lose a post-commit response as well. A replay still acknowledges 3 without a fourth write.
+  await h.session('/send', { lane: 'acp', generation: 1 }, { body: JSON.stringify({ frames: [acp(3)] }) });
+  assert.equal((await h.send({ frames: [acp(3)] }, { lane: 'acp' })).inSeq, 3);
+  assert.deepEqual(h.lend.opened.slice(1).map(call => JSON.parse(call.body).id), [1, 2, 3]);
+});
+
+test('v2 runtime POST uncertainty is terminal and exposes the last confirmed ACK', async t => {
+  const h = await sessionV2(t);
+  await h.openV2();
+  const reader = await h.events(1);
+  await frame(reader);
+  const terminal = frame(reader);
+  h.lend.write = async () => { throw new Error('runtime transport lost after consuming request'); };
+  await h.send({ frames: [acp(1), acp(2)] }, { lane: 'acp' });
+  assert.deepEqual(await terminal, { type: 'terminal', streamId: h.streamId, generation: 1, inSeq: 0, ackOutSeq: 0, reason: 'write_uncertain' });
+  const retry = await h.openV2();
+  assert.equal(retry.status, 410);
+  assert.deepEqual(await retry.json(), { streamId: h.streamId, reason: 'write_uncertain', inSeq: 0 });
+  assert.equal(h.lend.opened.length, 2);
+  assert.equal(h.lending.streams(), 0);
+});
+
+test('v2 initialize can do two discoverTools callbacks before ACP returns 204', async t => {
+  const h = await sessionV2(t);
+  await h.openV2();
+  const reader = await h.events(1);
+  await frame(reader);
+  const results = [{ status: 403, headers: { allow: 'POST' }, body: 'first' }, { status: 200, headers: {}, body: 'second' }];
+  const runtimeDone = Promise.withResolvers();
+  const runtimeGet = h.lend.opened[0];
+  h.lend.respond = async (call, { body }) => {
+    if (call.params.grant !== runtimeGet.params.grant || call.params.connection !== runtimeGet.params.connection)
+      return new Response(null, { status: 403 });
+    try {
+      assert.deepEqual(JSON.parse(await new Response(body).text()), acp(1).acp);
+      for (const expected of results) {
+        const response = await h.mcp('tools/list');
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), expected);
+      }
+      runtimeDone.resolve();
+      return new Response(null, { status: 204 });
+    } catch (error) {
+      runtimeDone.reject(error);
+      throw error;
+    }
+  };
+  assert.equal((await h.send({ frames: [acp(1)] }, { lane: 'acp' })).inSeq, 0);
+  const runtimePost = h.lend.opened[1];
+  assert.deepEqual(
+    { grant: runtimePost.params.grant, connection: runtimePost.params.connection },
+    { grant: h.grant, connection: h.streamId },
+  );
+  for (const result of results) {
+    const asked = await frame(reader);
+    assert.equal(asked.type, 'mcp');
+    assert.equal(asked.request.body, 'tools/list');
+    const reply = await h.send({ ackOutSeq: asked.outSeq, mcpResult: { callId: asked.callId, result } });
+    assert.equal(reply.inSeq, 0);
+  }
+  await runtimeDone.promise;
+  await nextTurn();
+  assert.equal((await h.send({})).inSeq, 1);
+});
+
+test('v2 MCP timeout and local cancel replay stable call IDs, ignore late replies, and enforce local plugin permission', async t => {
+  const h = await sessionV2(t);
+  await h.openV2();
+  let reader = await h.events(1);
+  await frame(reader);
+  for (const caller of [{ plugin: 'other' }, { plugin: 'antigravity', friend: { machine: F1M } }])
+    await assert.rejects(h.mcp('tools/list', { caller }), { code: 'forbidden' });
+  const signal = new AbortController();
+  const waiting = h.mcp('one', { signal: signal.signal });
+  const canceled = assert.rejects(waiting, { name: 'AbortError' });
+  const first = await frame(reader);
+  await reader.cancel();
+  signal.abort();
+  await canceled;
+  reader = await h.events(2);
+  await frame(reader);
+  assert.deepEqual(await frame(reader), first);
+  assert.deepEqual(await frame(reader), { type: 'mcpCancel', callId: first.callId, outSeq: first.outSeq + 1, reason: 'canceled' });
+
+  const late = assert.rejects(h.mcp('two'), { code: 'mcp_timeout' });
+  const second = await frame(reader);
+  h.clock.advance(10_000);
+  await late;
+  assert.deepEqual(await frame(reader), { type: 'mcpCancel', callId: second.callId, outSeq: second.outSeq + 1, reason: 'mcp_timeout' });
+  for (const callId of [first.callId, second.callId])
+    await h.send({ mcpResult: { callId, result: { status: 200, headers: {}, body: '' } } }, { generation: 2 });
+  await h.send({ close: 'canceled' }, { generation: 2 });
+  assert.equal((await (await h.openV2()).json()).reason, 'canceled');
+});
+
+test('v2 heartbeat, initial attach and detached grace have independent deadlines and an expired open cannot resurrect', async t => {
+  const h = await sessionV2(t);
+  await h.openV2();
+  const reader = await h.events(1);
+  await frame(reader);
+  const pulse = frame(reader);
+  h.clock.advance(15_000);
+  assert.equal((await pulse).type, 'heartbeat');
+  await reader.cancel();
+  h.clock.advance(44_999);
+  assert.equal(h.lending.streams(), 1);
+  h.clock.advance(1);
+  assert.equal((await (await h.openV2()).json()).reason, 'grace_expired');
+  const neverAttached = { streamId: idAt(h.clock.now(), 1) };
+  await h.openV2(neverAttached);
+  h.clock.advance(45_000);
+  assert.equal((await (await h.openV2(neverAttached)).json()).reason, 'grace_expired');
+  h.clock.advance(120_000);
+  await h.openV2({ streamId: idAt(h.clock.now(), 2) });
+  await assert.rejects(h.openV2(), { code: 'expired' });
+  assert.equal(h.lend.opened.length, 3);
+});
+
+test('v2 revoke and removal abort detached sessions and cannot admit from a stale authorization read', async t => {
+  for (const remove of [false, true]) {
+    const h = await sessionV2(t);
+    await h.openV2();
+    const reader = await h.events(1);
+    await frame(reader);
+    await reader.cancel();
+
+    const original = h.accord.get, reading = Promise.withResolvers(), release = Promise.withResolvers();
+    h.accord.get = async () => {
+      h.accord.get = original;
+      const stale = await original();
+      reading.resolve();
+      await release.promise;
+      return stale;
+    };
+    const staleOpen = assert.rejects(h.openV2({ streamId: idAt(h.clock.now(), 1) }), { code: 'forbidden' });
+    await reading.promise;
+    if (remove) await h.accord.setFriends(FRIENDS.filter(friend => friend.machine !== F1M));
+    else await h.self['agents.revoke']({ grant: h.grant });
+    release.resolve();
+    await staleOpen;
+    assert.equal(h.lending.streams(), 0);
+    assert.equal(h.lend.opened[0].aborted, true);
+    assert.equal((await (await h.openV2()).json()).reason, remove ? 'friend_removed' : 'revoked');
+    await assert.rejects(h.openV2({}, { machine: F2M }), { code: 'forbidden' });
+  }
+});
+
+test('v2 caps encoded frames and batches, reserves control under ACP saturation, and terminates on replay overflow', async t => {
+  const h = await sessionV2(t);
+  await h.openV2();
+  const reader = await h.events(1);
+  await frame(reader);
+  const MiB = 1024 * 1024;
+  const big = acp(1, '');
+  const overhead = Buffer.byteLength(JSON.stringify(big.acp) + '\n');
+  big.acp.method = '界'.repeat(Math.floor((2 * MiB - overhead) / 3)) + 'x'.repeat((2 * MiB - overhead) % 3);
+  assert.equal(Buffer.byteLength(JSON.stringify(big.acp) + '\n'), 2 * MiB);
+  await assert.rejects(h.send({ frames: [acp(1, big.acp.method + 'x')] }, { lane: 'acp' }), { code: 'too_large' });
+  await assert.rejects(h.send({}, { body: ' '.repeat(h.capability.batchBytes + 1) }), { code: 'too_large' });
+
+  const write = Promise.withResolvers();
+  h.lend.write = (_call, signal) => {
+    signal.addEventListener('abort', () => write.reject(signal.reason), { once: true });
+    return write.promise;
+  };
+  for (const n of [1, 2, 3]) await h.send({ frames: [acp(n, big.acp.method)] }, { lane: 'acp' });
+  await assert.rejects(h.send({ frames: [acp(4, big.acp.method)] }, { lane: 'acp' }), { code: 'busy' });
+  await assert.rejects(h.mcp('界'.repeat(Math.floor(MiB / 3) + 1)), { code: 'too_large' });
+
+  // Both the decoded body and the escaped, encoded envelope hit their exact limits.
+  const body = '"'.repeat(MiB - 128) + 'a'.repeat(128);
+  const headerOverhead = Buffer.byteLength(JSON.stringify({ method: 'POST', headers: { pad: '' }, body }));
+  const local = h.mcp(body, { body: JSON.stringify({ method: 'POST', headers: { pad: 'x'.repeat(2 * MiB - headerOverhead) }, body }) });
+  const asked = await frame(reader);
+  assert.equal(asked.request.body.length, MiB);
+  const result = { status: 200, headers: { pad: '' }, body };
+  const resultSize = () => Buffer.byteLength(JSON.stringify({ mcpResult: asked.callId, result }));
+  result.headers.pad = 'x'.repeat(2 * MiB - resultSize());
+  assert.equal(resultSize(), 2 * MiB);
+  await assert.rejects(h.send({ mcpResult: { callId: asked.callId, result } }), { code: 'too_large' });
+  result.headers.pad = result.headers.pad.slice(1);
+  assert.equal((await h.send({ ackOutSeq: asked.outSeq, mcpResult: { callId: asked.callId, result } })).inSeq, 0);
+  assert.deepEqual(await (await local).json(), result);
+
+  await reader.cancel();
+  const runtime = h.lend.opened[0];
+  runtime.push('a'.repeat(8 * MiB + 1));
+  await nextTurn();
+  const ended = await (await h.openV2()).json();
+  assert.equal(ended.reason, 'write_uncertain');
+  assert.equal(ended.cause, 'buffer_overflow');
+  assert.equal(h.lending.streams(), 0);
+});
+
+test('v2 cancels in-flight carrier work on stop and ignores a body from a displaced generation', async t => {
+  const h = await sessionV2(t);
+  await h.openV2();
+  const old = await h.events(1);
+  await frame(old);
+  const reading = Promise.withResolvers();
+  let pending;
+  const body = new ReadableStream({
+    start(controller) { pending = controller; },
+    pull() { reading.resolve(); },
+  }, { highWaterMark: 0 });
+  const stale = assert.rejects(h.send({}, { lane: 'acp', body }), { code: 'stale_generation' });
+  await reading.promise;
+  const replacement = await h.events(2);
+  await frame(replacement);
+  pending.enqueue(Buffer.from(JSON.stringify({ frames: [acp(1)] })));
+  pending.close();
+  await stale;
+  assert.equal(h.lend.opened.length, 1);
+
+  const waiting = assert.rejects(h.mcp('tools/list'), { code: 'stopped' });
+  await frame(replacement);
+  const terminal = frame(replacement);
+  const readingOnStop = Promise.withResolvers();
+  let bodyCanceled = false;
+  const stranded = new ReadableStream({
+    pull() { readingOnStop.resolve(); },
+    cancel() { bodyCanceled = true; },
+  }, { highWaterMark: 0 });
+  const rejected = assert.rejects(h.send({}, { generation: 2, body: stranded }), { code: 'stopped' });
+  await readingOnStop.promise;
+  h.lending.stop();
+  await Promise.all([waiting, rejected]);
+  assert.equal((await terminal).reason, 'stopped');
+  assert.equal(bodyCanceled, true);
+  assert.equal(h.clock.size(), 0);
+  assert.equal(h.lending.streams(), 0);
+});
+
+test('v2 runtime EOF remains queryable after detach and an old process epoch cannot start a runtime', async t => {
+  const h = await sessionV2(t);
+  await assert.rejects(h.openV2({ epoch: FORGED }), { code: 'expired' });
+  await h.openV2();
+  h.lend.opened[0].close();
+  await nextTurn();
+  assert.equal((await (await h.openV2()).json()).reason, 'runtime_exit');
+  assert.equal(h.lend.opened.length, 1);
+  assert.equal(h.lending.streams(), 0);
+});
+
+test('v2 bounds concurrent ingress process-wide and leaves a control budget while ACP bodies stall', async t => {
+  const h = await sessionV2(t);
+  const requests = [];
+  for (let n = 0; n < 8; n++) {
+    const streamId = idAt(h.clock.now(), n);
+    await h.openV2({ streamId });
+    const events = await h.session('/events', { streamId, generation: 1, ackOutSeq: 0 });
+    await frame(events.body.getReader());
+    for (let i = 0; i < (n === 7 ? 1 : 2); i++) {
+      const reading = Promise.withResolvers();
+      const body = new ReadableStream({ pull() { reading.resolve(); } }, { highWaterMark: 0 });
+      requests.push(assert.rejects(h.session('/send', { streamId, generation: 1, lane: 'acp' }, { body }), { code: 'body_timeout' }));
+      await reading.promise;
+    }
+  }
+  await assert.rejects(h.send({ frames: [acp(1)] }, { lane: 'acp' }), { code: 'busy' });
+  assert.equal((await h.send({ ackOutSeq: 0 })).inSeq, 0);
+  h.clock.advance(15_000);
+  await Promise.all(requests);
+  assert.equal((await h.send({ frames: [acp(1)] }, { lane: 'acp' })).inSeq, 0);
+  await nextTurn();
+  assert.equal((await h.send({})).inSeq, 1);
+});
+
+test('v2 stop during authorization cannot open a runtime from the completed read', async t => {
+  const h = await sessionV2(t);
+  const original = h.accord.get, reading = Promise.withResolvers(), release = Promise.withResolvers();
+  h.accord.get = async () => {
+    reading.resolve();
+    await release.promise;
+    return original();
+  };
+  const opening = assert.rejects(h.openV2(), { name: 'AbortError' });
+  await reading.promise;
+  h.lending.stop();
+  release.resolve();
+  await opening;
+  assert.equal(h.lend.opened.length, 0);
+  assert.equal(h.lending.streams(), 0);
+  assert.equal(h.clock.size(), 0);
+});
+
+// Borrower Unix socket -> Accord suffix -> actual lender stream -> local runtime substitute.
+async function borrowerV2(t, wrap = (request, forward) => forward()) {
+  const clock = sessionClock(), h = await setup(t, { clock });
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: AGY });
+  const requests = [], attached = Promise.withResolvers();
+  const route = { id: 'target', channel: 'node:n1', scope: 'coda-tailnet/x', bridge: h.bridge.id, grant, agent: 'antigravity' };
+  const proxy = createAgentProxy({
+    plugin: { state: h.dir }, error: fail,
+    openStream(ref, name, { suffix, search, signal, body, method }) {
+      assert.deepEqual([ref, name], [{ kind: ACCORD, id: 'local' }, 'friend']);
+      const [channel, scope, kind, id, streams, stream, ...tail] = suffix.slice(1).split('/').map(decodeURIComponent);
+      assert.deepEqual([channel, scope, kind, id, streams], [route.channel, route.scope, BRIDGE, route.bridge, 'streams']);
+      const path = tail.length ? '/' + tail.join('/') : '';
+      const params = Object.fromEntries(new URLSearchParams(search));
+      assert.equal(params.grant, grant);
+      assert.equal(method, body === undefined ? undefined : 'POST');
+      const request = { stream, path, params, body, signal };
+      requests.push(request);
+      return wrap(request, async more => {
+        const response = await h.open(stream, params, { machine: F1M, suffix: path, signal, body, ...more });
+        if (path === '/events' && response.ok) attached.resolve();
+        return response;
+      });
+    },
+  }, { targets: () => new Map([[route.id, route]]), bridge: () => h.bridge.id,
+    refresh: async () => {}, now: clock.now, timers: clock.timers });
+  await proxy.start();
+  const socket = createConnection(await readFile(join(h.dir, ADDRESS), 'utf8'));
+  t.after(async () => { socket.destroy(); await proxy.stop(); });
+  const incoming = readFrames(Readable.toWeb(socket), { maxBytes: 2 * 1024 * 1024 + 512 });
+  const send = value => new Promise((resolve, reject) => socket.write(JSON.stringify(value) + '\n', error => error ? reject(error) : resolve()));
+  assert.equal((await incoming.next()).value.targets[0].id, route.id);
+  await send({ target: route.id, participant: PARTICIPANT });
+  const mcp = (connection, body, options) => h.open('mcp-local', { connection }, {
+    caller: { plugin: 'antigravity' }, body: JSON.stringify({ method: 'POST', headers: {}, body }), ...options,
+  });
+  return { ...h, clock, requests, proxy, socket, incoming, send, mcp, attached: attached.promise };
+}
+
+test('borrower v2 resumes the Unix socket after a lost open and confirmed prompt receipt and split event', { timeout: 10000 }, async t => {
+  const firstOpenLost = Promise.withResolvers(), promptPosted = Promise.withResolvers();
+  const cut = Promise.withResolvers(), carrierCut = Promise.withResolvers(), reattached = Promise.withResolvers();
+  let firstOpen = true, carrierReader, ackAtResume, promptReceipts = 0, closes = 0;
+  const posts = [];
+  const h = await borrowerV2(t, async (request, forward) => {
+    const { path, params } = request;
+    if (path === '/send' && params.lane === 'control' && JSON.parse(request.body).close && ++closes === 1)
+      throw fail('stale_generation', 'close needs a replacement carrier');
+    const response = await forward();
+    if (path === '/open' && firstOpen) {
+      firstOpen = false;
+      await response.body.cancel();
+      firstOpenLost.resolve();
+      throw new Error('open receipt lost');
+    }
+    if (path === '/send' && params.lane === 'acp') {
+      promptReceipts++;
+      if (promptReceipts === 1) {
+        await response.body.cancel();
+        await promptPosted.promise;
+        // Read the lender snapshot through the same protocol boundary after the runtime returned 204.
+        const verified = await h.open('session-v2', { ...params, lane: 'control' },
+          { machine: F1M, suffix: '/send', body: '{}' });
+        assert.equal((await verified.json()).inSeq, 1);
+        cut.resolve();
+        throw new Error('prompt receipt lost');
+      }
+    }
+    if (path !== '/events') return response;
+    if (params.generation !== '1') {
+      ackAtResume = params.ackOutSeq;
+      reattached.resolve();
+      return response;
+    }
+    carrierReader = response.body.getReader();
+    let frames = 0;
+    return new Response(new ReadableStream({
+      async pull(controller) {
+        const { done, value } = await carrierReader.read();
+        if (done) return controller.close();
+        if (++frames === 4) {
+          // hello, ready, a complete outer frame with an incomplete inner record,
+          // then only a prefix of the outer frame that would complete that record.
+          await cut.promise;
+          controller.enqueue(value.subarray(0, value.length - 1));
+          controller.close();
+          await carrierReader.cancel();
+          carrierCut.resolve();
+        } else controller.enqueue(value);
+      },
+      cancel: () => carrierReader.cancel(),
+    }, { highWaterMark: 0 }), response);
+  });
+  await firstOpenLost.promise;
+  await nextTurn();
+  h.clock.advance(50);
+  await h.attached;
+  const runtime = h.lend.opened[0];
+  const connection = runtime.params.connection;
+  assert.match(connection, /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+  assert.equal(parseInt(connection.replaceAll('-', '').slice(0, 12), 16), h.clock.now() - 50);
+  runtime.push('{"ready":true}\n');
+  assert.deepEqual((await h.incoming.next()).value, { ready: true });
+  h.lend.respond = async (_call, { body }) => {
+    posts.push(JSON.parse(await new Response(body).text()));
+    promptPosted.resolve();
+    return new Response(null, { status: 204 });
+  };
+  const prompt = acp(1, 'session/prompt').acp;
+  await h.send({ acp: prompt });
+  const update = { jsonrpc: '2.0', method: 'session/update', params: { text: '续接' } };
+  const result = { jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } };
+  const wire = Buffer.from(JSON.stringify(update) + '\n' + JSON.stringify(result) + '\n');
+  const split = wire.indexOf(Buffer.from('续')) + 1;
+  // Inject bytes directly so the multibyte UTF-8 character is actually split.
+  runtime.push(wire.subarray(0, split));
+  runtime.push(wire.subarray(split));
+  await carrierCut.promise;
+  await nextTurn();
+  h.clock.advance(50);
+  await reattached.promise;
+  assert.equal(ackAtResume, '1');
+  assert.deepEqual((await h.incoming.next()).value, { acp: update });
+  assert.deepEqual((await h.incoming.next()).value, { acp: result });
+  assert.deepEqual(posts, [prompt]);
+  assert.equal(h.lend.opened.length, 2);
+  assert.ok(h.requests.filter(r => r.params.streamId).every(r => r.params.streamId === connection));
+  await h.proxy.stop();
+  assert.deepEqual(h.requests.filter(r => r.path === '/events').map(r => r.params.generation), ['1', '2', '3']);
+  assert.equal(closes, 2);
+  assert.equal(h.lending.streams(), 0);
+  h.lending.stop();
+  assert.equal(h.clock.size(), 0);
+});
+
+test('borrower v2 sends two MCP results independently of initialize ACK, then handles cancellation and terminal', { timeout: 10000 }, async t => {
+  const uploaded = [], committed = Promise.withResolvers(), resultLost = Promise.withResolvers(), results = [];
+  const h = await borrowerV2(t, async (request, forward) => {
+    const response = await forward();
+    if (request.path !== '/send') return response;
+    const frame = await response.clone().json();
+    if (frame.inSeq === 1) committed.resolve();
+    if (request.params.lane === 'control' && JSON.parse(request.body).mcpResult) {
+      uploaded.push([JSON.parse(request.body).mcpResult.callId, frame.inSeq]);
+      if (uploaded.length === 1) {
+        await response.body.cancel();
+        resultLost.resolve();
+        throw new Error('MCP receipt lost');
+      }
+    }
+    return response;
+  });
+  await h.attached;
+  const runtime = h.lend.opened[0], connection = runtime.params.connection;
+  runtime.push('{"ready":true}\n');
+  assert.deepEqual((await h.incoming.next()).value, { ready: true });
+  const finished = Promise.withResolvers();
+  h.lend.respond = async (_call, { body }) => {
+    try {
+      assert.deepEqual(JSON.parse(await new Response(body).text()), acp(1).acp);
+      const largeBody = 'a'.repeat(1024 * 1024);
+      const tools = [
+        { method: 'POST', headers: { large: 'b'.repeat(1024 * 1024 - 60) }, body: largeBody },
+        { method: 'POST', headers: {}, body: 'tools/list' },
+      ];
+      for (const request of tools) {
+        const reply = await h.mcp(connection, request.body, { body: JSON.stringify(request) });
+        results.push([reply.status, await reply.json()]);
+      }
+      finished.resolve();
+      return new Response(null, { status: 204 });
+    } catch (error) { finished.reject(error); throw error; }
+  };
+  await h.send({ acp: acp(1).acp });
+  const MiB = 1024 * 1024;
+  const replies = [
+    { status: 403, headers: { 'content-type': 'text/plain' }, body: 'a'.repeat(1.5 * MiB) },
+    { status: 200, headers: { 'content-type': 'text/plain' }, body: '"'.repeat(MiB / 2) },
+  ];
+  const callIds = [];
+  for (const [i, result] of replies.entries()) {
+    const { value } = await h.incoming.next();
+    assert.equal(value.request?.method ?? JSON.stringify(value), 'POST');
+    assert.equal(value.request.body, i === 0 ? 'a'.repeat(MiB) : 'tools/list');
+    callIds.push(value.mcp);
+    const answer = { mcpResult: value.mcp, result };
+    if (i === 1) {
+      result.body += 'x'.repeat(2 * MiB - 1 - Buffer.byteLength(JSON.stringify(answer)));
+      assert.equal(Buffer.byteLength(JSON.stringify(answer)), 2 * MiB - 1);
+      await resultLost.promise;
+      await nextTurn();
+      h.clock.advance(50);
+    }
+    await h.send(answer);
+  }
+  await finished.promise;
+  assert.deepEqual(results, replies.map(result => [200, result]));
+  await nextTurn();
+  h.clock.advance(1_000);
+  await committed.promise;
+  assert.deepEqual(uploaded, [[callIds[0], 0], [callIds[0], 0], [callIds[1], 0]]);
+  const cancelPosted = Promise.withResolvers();
+  const acpReply = { jsonrpc: '2.0', id: 2, result: {} };
+  const prompt = { jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'original', prompt: [] } };
+  h.lend.respond = async (_call, { body }) => {
+    const message = JSON.parse(await new Response(body).text());
+    if (message.method === 'session/cancel') cancelPosted.resolve(message);
+    else {
+      assert.deepEqual(message, prompt);
+      runtime.push(JSON.stringify(acpReply) + '\n');
+    }
+    return new Response(null, { status: 204 });
+  };
+  await h.send({ acp: prompt });
+  assert.deepEqual((await h.incoming.next()).value, { acp: acpReply });
+  const cancelAcp = { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'original' } };
+  await h.send({ acp: cancelAcp });
+  await nextTurn();
+  h.clock.advance(1_000);
+  assert.deepEqual(await cancelPosted.promise, cancelAcp);
+  assert.equal(h.lending.streams(), 1);
+  const cancel = new AbortController();
+  const canceled = assert.rejects(h.mcp(connection, 'to cancel', { signal: cancel.signal }));
+  const { value: { mcp: callId } } = await h.incoming.next();
+  cancel.abort();
+  await canceled;
+  assert.deepEqual((await h.incoming.next()).value, { mcpCancel: callId });
+  await h.send({ mcpResult: callId, result: replies[0] });
+  const active = assert.rejects(h.mcp(connection, 'until revoke'));
+  const { value: { mcp: activeId } } = await h.incoming.next();
+  assert.ok(activeId);
+  await h.self['agents.revoke']({ grant: h.requests[0].params.grant });
+  await active;
+  assert.deepEqual((await h.incoming.next()).value, { mcpCancel: activeId });
+  assert.match((await h.incoming.next()).value.error, /revoked/);
+  assert.equal(uploaded.length, 3);
+  await h.proxy.stop();
+  assert.equal(h.lending.streams(), 0);
+  h.lending.stop();
+  assert.equal(h.clock.size(), 0);
+});
+
+test('borrower v2 falls back only on a capability not_found', { timeout: 10000 }, async t => {
+  for (const [name, path, answer, message] of [
+    ['structured HTTP 404', '/capabilities', () => Response.json({ error: { code: 'not_found' } }, { status: 404 }), null],
+    ['bare HTTP 404', '/capabilities', () => new Response(null, { status: 404 }), /HTTP 404/],
+    ['host synthesized 404', '/capabilities', () => { throw fail('not_found', '好友的后端回答了 404'); }, /后端回答了 404/],
+    ['unbound', '/capabilities', () => { throw fail('not_found', '没有此刻绑定着的这位好友'); }, /没有此刻绑定/],
+    ['denial', '/capabilities', () => { throw fail('forbidden', 'permission denied'); }, /permission denied/],
+    ['offline', '/capabilities', () => { throw fail('peer_offline', 'offline'); }, /offline/],
+    ['timeout', '/capabilities', () => { throw fail('timeout', 'timed out'); }, /timed out/],
+    ['unknown', '/capabilities', () => { throw new Error('unknown'); }, /unknown/],
+    ['open HTTP 404', '/open', () => Response.json({ error: { code: 'not_found' } }, { status: 404 }), /HTTP 404/],
+  ]) {
+    await t.test(name, async sub => {
+      const h = await borrowerV2(sub, (request, forward) => request.path === path ? answer() :
+        request.stream === 'acp-out' ? new Response('{"ready":true}\n') : forward());
+      const { value } = await h.incoming.next();
+      if (message) {
+        assert.match(value.error, message);
+        assert.ok(h.requests.every(r => r.stream === 'session-v2'));
+      } else {
+        assert.deepEqual(value, { ready: true });
+        assert.deepEqual(h.requests.map(r => r.stream), ['session-v2', 'acp-out']);
+      }
+    });
+  }
+});
+
+test('borrower v2 retires old ACKs, replaces an idle carrier, and fails on a replay gap', { timeout: 10000 }, async t => {
+  const firstAttach = Promise.withResolvers(), secondAttach = Promise.withResolvers(), thirdAttach = Promise.withResolvers();
+  const lateAck = Promise.withResolvers(), oldRequest = Promise.withResolvers(), idleRead = Promise.withResolvers();
+  const cut = Promise.withResolvers(), cutDone = Promise.withResolvers(), secondPost = Promise.withResolvers();
+  const posted = [];
+  const h = await borrowerV2(t, async ({ path, params }, forward) => {
+    if (path === '/send' && params.lane === 'acp' && params.generation === '1') {
+      const response = await forward();
+      oldRequest.resolve();
+      await lateAck.promise;
+      return response;
+    }
+    const response = await forward();
+    if (path !== '/events') return response;
+    const reader = response.body.getReader();
+    const generation = Number(params.generation);
+    const attached = [firstAttach, secondAttach, thirdAttach][generation - 1];
+    attached?.resolve(params);
+    let read = 0;
+    return new Response(new ReadableStream({
+      async pull(controller) {
+        read++;
+        if (generation === 1 && read === 3) {
+          await cut.promise;
+          controller.close();
+          await reader.cancel();
+          cutDone.resolve();
+          return;
+        }
+        if (generation === 2 && read === 3) {
+          idleRead.resolve();
+          return;
+        }
+        const { done, value } = await reader.read();
+        if (done) return controller.close();
+        if (generation === 3 && read === 2) {
+          const event = JSON.parse(Buffer.from(value).toString());
+          controller.enqueue(Buffer.from(JSON.stringify({ ...event, outSeq: event.outSeq + 1 }) + '\n'));
+        } else controller.enqueue(value);
+      },
+      cancel: () => reader.cancel(),
+    }, { highWaterMark: 0 }), response);
+  });
+  await firstAttach.promise;
+  const runtime = h.lend.opened[0];
+  runtime.push('{"ready":true}\n');
+  assert.deepEqual((await h.incoming.next()).value, { ready: true });
+  h.lend.respond = async (_call, { body }) => {
+    const message = JSON.parse(await new Response(body).text());
+    posted.push(message);
+    if (message.id === 2) secondPost.resolve();
+    return new Response(null, { status: 204 });
+  };
+  await h.send({ acp: acp(1, 'session/prompt').acp });
+  await oldRequest.promise;
+  cut.resolve();
+  await cutDone.promise;
+  await nextTurn();
+  h.clock.advance(50);
+  assert.equal((await secondAttach.promise).ackOutSeq, '1');
+  await h.send({ acp: acp(2, 'session/prompt').acp });
+  await secondPost.promise;
+  lateAck.resolve();
+  const output = { jsonrpc: '2.0', id: 2, result: {} };
+  runtime.push(JSON.stringify(output) + '\n');
+  assert.deepEqual((await h.incoming.next()).value, { acp: output });
+  await idleRead.promise;
+  await nextTurn();
+  h.clock.advance(30_000);
+  await nextTurn();
+  h.clock.advance(50);
+  assert.equal((await thirdAttach.promise).ackOutSeq, '2');
+  runtime.push(JSON.stringify(output) + '\n');
+  assert.match((await h.incoming.next()).value.error, /序号有缺口/);
+  assert.deepEqual(posted, [acp(1, 'session/prompt').acp, acp(2, 'session/prompt').acp]);
+  await h.proxy.stop();
+  assert.equal(h.lending.streams(), 0);
+});
+
+test('borrower v2 reports an uncertain runtime write without reopening or resending it', { timeout: 10000 }, async t => {
+  const h = await borrowerV2(t);
+  await h.attached;
+  h.lend.opened[0].push('{"ready":true}\n');
+  assert.deepEqual((await h.incoming.next()).value, { ready: true });
+  const prompt = acp(1, 'session/prompt').acp;
+  const posted = [];
+  h.lend.respond = async (_call, { body }) => {
+    posted.push(JSON.parse(await new Response(body).text()));
+    return new Response(null, { status: 500 });
+  };
+  await h.send({ acp: prompt });
+  assert.match((await h.incoming.next()).value.error, /write_uncertain \/ runtime_non_204（ACP 已确认 0）/);
+  assert.deepEqual(posted, [prompt]);
+  assert.equal(h.requests.filter(r => r.path === '/open').length, 1);
+  assert.equal(h.lending.streams(), 0);
+});
+
+const disconnectSeeds = [23, 52, 204, 411];
+const disconnectReplay = seed => 'FRIENDS_V2_SEED=' + seed +
+  " node --import ./test/coda-view-loader.mjs --test --test-name-pattern 'random disconnect' test/plugins/friends/agent-lending.test.mjs";
+
+async function disconnectTrace(t, seed, ending) {
+  let random = seed;
+  const pick = count => {
+    random ^= random << 13;
+    random ^= random >>> 17;
+    random ^= random << 5;
+    return (random >>> 0) % count;
+  };
+  const trace = [], hit = new Set(), sent = [], posted = [], confirmed = [], received = [];
+  const waiters = new Set(), exchanges = new Set();
+  const snapshots = [], acknowledgments = [], offered = new Map(), carriers = new Map();
+  const required = new Map(), partial = new Set();
+  let phase, dropAck = false, dropReceipt, changeFrame, heartbeat, closed, socketFailure;
+  let carrier, highest = 0, inSeq = 0, ackOutSeq = 0, runtime, connection;
+  async function transport(request, forward) {
+    const { path, params } = request, generation = Number(params.generation);
+    const body = request.body && JSON.parse(request.body);
+    if (path === '/events') acknowledgments.push(Number(params.ackOutSeq));
+    if (path === '/send' && body.ackOutSeq !== undefined) {
+      acknowledgments.push(body.ackOutSeq);
+      if (dropAck && !body.mcpResult) {
+        hit.add('ack lost before lender');
+        throw new Error('ACK lost in transport');
+      }
+    }
+    const response = await forward();
+    if (path === '/send' && response.ok) {
+      const snapshot = await response.clone().json();
+      snapshots.push(snapshot);
+      if (body.frames?.some(frame => frame.inSeq === dropReceipt?.id)) {
+        const receipt = dropReceipt;
+        await receipt.posted.promise;
+        dropReceipt = undefined;
+        const checked = await h.open('session-v2', { ...params, lane: 'control' },
+          { machine: F1M, suffix: '/send', body: '{}' });
+        assert.equal((await checked.json()).inSeq, receipt.id, 'lender counted 204 before transport loss');
+        hit.add('204 before lost response');
+        await response.body.cancel();
+        throw new Error('friend response lost after 204');
+      }
+    }
+    if (path !== '/events' || !response.ok || request.signal.aborted) return response;
+    const reader = response.body.getReader();
+    const current = { generation, pulls: 0, active: true, cut: () => reader.cancel() };
+    carriers.set(generation, current);
+    carrier = current;
+    return new Response(new ReadableStream({
+      async pull(controller) {
+        current.pulls++;
+        const { done, value } = await reader.read();
+        if (done) {
+          current.active = false;
+          controller.close();
+          return;
+        }
+        const event = JSON.parse(Buffer.from(value).toString());
+        if (event.type === 'hello' || event.type === 'heartbeat') snapshots.push(event);
+        if (event.type === 'heartbeat') heartbeat = { event, pull: current.pulls };
+        if (event.outSeq) {
+          const previous = offered.get(event.outSeq);
+          if (previous) {
+            assert.deepEqual(event, previous, 'replay changed the event');
+            if (event.type === 'mcp') hit.add('MCP replay on replacement carrier');
+          }
+          if (!previous) assert.equal(event.outSeq, offered.size + 1, 'new output sequence gap');
+          offered.set(event.outSeq, event);
+          if (changeFrame) {
+            const action = changeFrame;
+            changeFrame = undefined;
+            if (action === 'truncate') {
+              hit.add('truncated outer frame');
+              controller.enqueue(value.subarray(0, Math.floor(value.length / 2)));
+              await reader.cancel();
+              current.active = false;
+              controller.close();
+              return;
+            }
+            if (action === 'gap') {
+              hit.add('out of order');
+              controller.enqueue(Buffer.from(JSON.stringify({ ...event, outSeq: event.outSeq + 1 }) + '\n'));
+              return;
+            }
+            hit.add('duplicate');
+            controller.enqueue(value);
+          }
+        }
+        controller.enqueue(value);
+      },
+      async cancel() {
+        current.active = false;
+        await reader.cancel();
+      },
+    }, { highWaterMark: 0 }), response);
+  }
+  const h = await borrowerV2(t, (request, forward) => {
+    const exchange = transport(request, forward);
+    exchanges.add(exchange);
+    const remove = () => exchanges.delete(exchange);
+    void exchange.then(remove, remove);
+    return exchange;
+  });
+  const reading = (async () => {
+    for await (const value of h.incoming) received.push(value);
+    closed = true;
+  })().catch(error => { socketFailure = error; });
+
+  const runtimeReads = () => h.lend.opened.filter(call => call.method === 'GET');
+  // The borrower caps retry backoff at 1 s. Request, heartbeat and grace
+  // timers are driven separately by the fault being exercised.
+  const retryDelay = () => h.clock.nextTimeout(1000);
+  async function until(predicate, description, retryBudget = 0) {
+    // Socket delivery and authorization use real I/O. A write callback or an
+    // empty transport queue does not mean the peer has processed the input.
+    const deadline = performance.now() + 2000;
+    while (performance.now() < deadline) {
+      await nextTurn();
+      if (socketFailure) throw socketFailure;
+      if (predicate()) return;
+      // Only recovery waits drive registered backoff timers. Let a retry's
+      // transport exchange complete before driving another timer.
+      if (retryBudget && exchanges.size === 0) {
+        const delay = retryDelay();
+        if (delay <= retryBudget) {
+          h.clock.advance(delay);
+          retryBudget -= delay;
+        }
+      }
+    }
+    const lastRequest = h.requests.at(-1);
+    assert.fail(`did not reach ${description} (time=${h.clock.now()}, sent=${sent.length}, runtime POSTs=${posted.length}, ` +
+      `204s=${confirmed.length}, local ACP outputs=${received.filter(value => value.acp).length}, ` +
+      `exchanges=${exchanges.size}, retry in=${retryDelay()}, carrier=${JSON.stringify(carrier)}, ` +
+      `last request=${lastRequest?.path} ${lastRequest?.params.lane ?? ''}, last receipt=${JSON.stringify(snapshots.at(-1))})`);
+  }
+  const input = (method = 'session/prompt') => {
+    const message = acp(sent.length + 1, method).acp;
+    sent.push(message);
+    return h.send({ acp: message });
+  };
+  const result = id => ({ jsonrpc: '2.0', id, result: { text: '续接' } });
+  const hasResult = id => received.some(value => value.acp?.id === id);
+  const sawMcp = body => received.find(value => value.request?.body === body);
+  const canceled = id => received.some(value => value.mcpCancel === id);
+
+  function push(bytes, delivered) {
+    runtime.push(bytes);
+    required.set(++highest, delivered);
+  }
+
+  function always() {
+    assert.deepEqual(posted, sent.slice(0, posted.length), 'runtime got repeated or unordered ACP');
+    assert.deepEqual(confirmed, posted.slice(0, confirmed.length), '204s are not a contiguous prefix');
+    const ids = received.filter(value => value.mcp).map(value => value.mcp);
+    assert.equal(new Set(ids).size, ids.length, 'MCP was dispatched again');
+    const outputs = received.filter(value => value.acp).map(value => value.acp.id);
+    assert.deepEqual(outputs, sent.slice(0, outputs.length).map(message => message.id), 'ACP output was delivered twice or out of order');
+    assert.deepEqual(received.filter(value => value.acp).map(value => value.acp), outputs.map(result));
+    assert.equal(runtimeReads().length, 1, 'reconnect started another runtime');
+    assert.ok(h.requests.every(request => !request.params.streamId || request.params.streamId === connection));
+    for (const value of snapshots.splice(0)) {
+      assert.ok(value.inSeq >= inSeq && value.inSeq <= confirmed.length, 'invalid cumulative ACP ACK');
+      assert.ok(value.ackOutSeq >= ackOutSeq, 'lender output ACK went backwards');
+      inSeq = value.inSeq;
+      ackOutSeq = value.ackOutSeq;
+    }
+    for (const ack of [...acknowledgments.splice(0), ackOutSeq]) {
+      assert.ok(ack <= highest && !partial.has(ack), 'ACK crossed an incomplete frame');
+      for (const [seq, delivered] of required) {
+        if (seq <= ack) assert.ok(delivered(), 'ACK before local delivery at ' + seq);
+      }
+    }
+  }
+
+  function localMcp(body, options) {
+    const pending = h.mcp(connection, body, options);
+    waiters.add(pending);
+    const remove = () => waiters.delete(pending);
+    void pending.then(remove, remove);
+    return pending;
+  }
+
+  async function detached(old) {
+    const request = h.requests.find(request => request.path === '/events' &&
+      Number(request.params.generation) === old.generation);
+    await until(() => !old.active && request.signal.aborted, 'carrier detach');
+    // Abort occurs in the reader's finally. Let that continuation register
+    // the retry timer before moving the clock.
+    await nextTurn();
+  }
+
+  async function cut() {
+    const old = carrier;
+    await old.cut();
+    await detached(old);
+    hit.add('carrier detached');
+    return old.generation;
+  }
+
+  async function resume(generation) {
+    await until(() => carrier.generation > generation && carrier.pulls >= 2, 'new carrier', 1000);
+  }
+
+  async function settle(id = sent.length) {
+    await until(() => (id === 0 || hasResult(id)) &&
+      snapshots.some(value => value.inSeq === id && value.ackOutSeq === highest), 'cold period convergence', 2000);
+    always();
+    assert.equal(inSeq, id);
+    assert.equal(ackOutSeq, highest);
+    assert.equal(confirmed.length, id);
+    hit.add('cold period converged');
+  }
+
+  try {
+    phase = 'ready';
+    trace.push(phase);
+    await until(() => carrier?.pulls >= 2, 'first carrier');
+    [runtime] = runtimeReads();
+    connection = runtime.params.connection;
+    let holdWrite, partialOutputId;
+    h.lend.respond = async (_call, { body }) => {
+      const message = JSON.parse(await new Response(body).text()), id = message.id;
+      posted.push(message);
+      if (holdWrite) await holdWrite.promise;
+      confirmed.push(message);
+      if (dropReceipt?.id === id) dropReceipt.posted.resolve();
+      if (id !== partialOutputId) push(JSON.stringify(result(id)) + '\n', () => hasResult(id));
+      return new Response(null, { status: 204 });
+    };
+    push('{"ready":true}\n', () => received.some(value => value.ready));
+    await settle(0);
+
+    const actions = ['lost receipt', 'lost ACK', 'MCP interleave'];
+    while (actions.length) {
+      phase = actions.splice(pick(actions.length), 1)[0];
+      const id = sent.length + 1;
+      trace.push(phase + ' ACP ' + id);
+      if (phase === 'lost receipt') {
+        partialOutputId = id;
+        dropReceipt = { id, posted: Promise.withResolvers() };
+        await input();
+        await until(() => hit.has('204 before lost response'), 'lost confirmed response', 1000);
+        const wire = Buffer.from(JSON.stringify(result(id)) + '\n');
+        const split = 1 + pick(wire.length - 2);
+        const old = carrier;
+        const pulls = old.pulls;
+        push(wire.subarray(0, split), () => hasResult(id));
+        partial.add(highest);
+        await until(() => old.pulls > pulls, 'partial ACP consumed');
+        assert.equal(hasResult(id), false);
+        always();
+        hit.add('incomplete ACP withheld');
+        changeFrame = 'truncate';
+        push(wire.subarray(split), () => hasResult(id));
+        await detached(old);
+        assert.equal(hasResult(id), false);
+        await resume(old.generation);
+        hit.add('same stream after 204 and truncation');
+      } else if (phase === 'lost ACK') {
+        dropAck = true;
+        changeFrame = 'duplicate';
+        await input();
+        await until(() => hasResult(id) && hit.has('ack lost before lender'), 'unacknowledged output', 1000);
+        h.clock.advance(15_000);
+        await until(() => heartbeat?.event.inSeq === id, 'heartbeat with missing ACK');
+        assert.equal(heartbeat.event.ackOutSeq, highest - 1);
+        await until(() => carrier.pulls > heartbeat.pull || received.some(value => value.error), 'heartbeat processed');
+        assert.deepEqual(received.filter(value => value.error), [], 'in-flight ACK must not make a heartbeat terminal');
+        hit.add('heartbeat before ACK recovered');
+        dropAck = false;
+        await resume(await cut());
+      } else {
+        partialOutputId = id;
+        holdWrite = Promise.withResolvers();
+        await input(pick(2) ? 'initialize' : 'session/prompt');
+        await until(() => posted.length === id, 'ACP POST in flight', 1000);
+        const wire = Buffer.from(JSON.stringify(result(id)) + '\n');
+        const split = 1 + pick(wire.length - 2);
+        push(wire.subarray(0, split), () => hasResult(id));
+        const uncommitted = highest;
+        partial.add(uncommitted);
+        const cancel = new AbortController();
+        const body = 'tools/list ' + id, abandoned = 'cancel ' + id;
+        const want = { status: 403, headers: { allow: 'POST' }, body: '{}' };
+        let reply;
+        const request = localMcp(body).then(async response => { reply = [response.status, await response.json()]; });
+        void request.catch(() => {});
+        required.set(++highest, () => sawMcp(body));
+        await until(() => sawMcp(body), 'MCP while ACP is in flight');
+        const abandonedRequest = assert.rejects(localMcp(abandoned, { signal: cancel.signal }));
+        void abandonedRequest.catch(() => {});
+        required.set(++highest, () => sawMcp(abandoned));
+        await until(() => sawMcp(abandoned), 'second MCP while ACP is in flight');
+        assert.equal(hasResult(id), false);
+        always();
+
+        const generation = await cut();
+        await input('session/cancel');
+        assert.equal(posted.length, id, 'another runtime POST overtook the in-flight ACP');
+        const callId = sawMcp(abandoned).mcp;
+        const sendResult = () => h.send({ mcpResult: sawMcp(body).mcp, result: want });
+        // Neither direction can advance the ACP output ACK across the partial record.
+        // Both MCP actions happen with no active carrier and the runtime POST held open.
+        if (pick(2)) {
+          trace.push('result then cancel while detached');
+          await sendResult();
+          cancel.abort();
+          hit.add('socket MCP result before local cancel');
+        } else {
+          trace.push('cancel then result while detached');
+          cancel.abort();
+          await sendResult();
+          hit.add('local cancel before socket MCP result');
+        }
+        required.set(++highest, () => canceled(callId));
+        await abandonedRequest;
+        assert.equal(reply, undefined);
+        assert.equal(confirmed.length, id - 1);
+        await resume(generation);
+        const reattach = h.requests.findLast(request => request.path === '/events');
+        assert.ok(Number(reattach.params.ackOutSeq) < uncommitted);
+        await until(() => reply && canceled(callId), 'MCP result and cancel before 204', 1000);
+        await request;
+        assert.deepEqual(reply, [200, want]);
+        assert.equal(confirmed.length, id - 1);
+        always();
+        hit.add('MCP result and cancel before ACP 204 after reconnect');
+        push(wire.subarray(split), () => hasResult(id));
+        holdWrite.resolve();
+        holdWrite = undefined;
+      }
+      await settle();
+    }
+
+    phase = ending;
+    trace.push(ending);
+    const identity = h.requests.find(request => request.path === '/open').params;
+    const attach = (generation, ack) => h.open('session-v2', { ...identity, generation, ackOutSeq: ack },
+      { machine: F1M, suffix: '/events' });
+    const terminalReason = { revoke: 'revoked', expire: 'grace_expired', overflow: 'buffer_overflow' }[ending];
+    if (ending === 'gap') {
+      await assert.rejects(attach(carrier.generation + 1, ackOutSeq + 1), { code: 'invalid_ack' });
+      await assert.rejects(attach(carrier.generation + 1, ackOutSeq - 1), { code: 'replay_lost' });
+      hit.add('replay window already released');
+      changeFrame = 'gap';
+      await input();
+      await until(() => received.some(value => /序号有缺口/.test(value.error)), 'order boundary', 1000);
+      assert.equal(hasResult(sent.length), false);
+    } else {
+      const pending = assert.rejects(localMcp('terminal waiter'), { code: ending === 'expire' ? 'mcp_timeout' : terminalReason });
+      void pending.catch(() => {});
+      required.set(++highest, () => sawMcp('terminal waiter'));
+      await until(() => sawMcp('terminal waiter'), 'terminal waiter dispatched');
+      const generation = await cut();
+      if (ending === 'revoke') {
+        await h.self['agents.revoke']({ grant: identity.grant });
+        await assert.rejects(h.open('session-v2', { ...identity, streamId: idAt(h.clock.now(), 1),
+          generation: generation + 1, ackOutSeq }, { machine: F1M, suffix: '/events' }), { code: 'forbidden' });
+        hit.add('reconnect revoked');
+      } else if (ending === 'expire') {
+        // Keep the carrier unavailable by advancing past grace before any retry can complete I/O.
+        h.clock.advance(45_000);
+        hit.add('grace deadline passed detached');
+      } else {
+        // Fill the actual 1024-entry replay budget with small runtime chunks while detached.
+        for (let chunks = 0; chunks < 1024; chunks++) runtime.push(' ');
+        await nextTurn();
+        assert.equal(h.lending.streams(), 1);
+        runtime.push(' ');
+        await until(() => runtime.canceled, 'replay budget overflow');
+        hit.add('replay budget hit');
+      }
+      await until(() => received.some(value => value.error?.includes(terminalReason)), terminalReason, 2000);
+      await pending;
+      const terminal = await attach(generation + 100, ackOutSeq);
+      assert.equal(terminal.status, 410);
+      assert.deepEqual(await terminal.json(), { streamId: connection, reason: terminalReason, inSeq: confirmed.length });
+    }
+    await until(() => closed, 'terminal socket EOF');
+    await reading;
+    await until(() => h.lending.streams() === 0 && runtime.canceled, 'terminal runtime cleanup');
+    assert.ok(runtime.aborted);
+    assert.equal(waiters.size, 0);
+    assert.equal(exchanges.size, 0);
+    assert.ok([...carriers.values()].every(value => !value.active));
+    await assert.rejects(h.mcp(connection, 'after terminal'), { code: 'forbidden' });
+    always();
+    assert.equal(h.clock.size(), 1, 'only the lender interval may remain');
+    const requestCount = h.requests.length;
+    h.clock.advance(120_000);
+    await nextTurn();
+    assert.equal(h.requests.length, requestCount, 'finished proxy retried during terminal retention');
+
+    // A fresh, authorized open sweeps expired terminal records. Check the old record
+    // through the endpoints before any plugin stop can remove it.
+    const existing = await h.open('session-v2', identity, { machine: F1M, suffix: '/open', body: '' });
+    assert.equal(existing.status, 410);
+    await existing.body.cancel();
+    const { grant } = await h.self['agents.grant']({ machine: F2M, agent: AGY });
+    const fresh = { ...identity, grant, streamId: idAt(h.clock.now(), 1) };
+    h.lend.respond = undefined;
+    const freshOpen = await h.open('session-v2', fresh, { machine: F2M, suffix: '/open', body: '' });
+    assert.equal(freshOpen.status, 200);
+    await freshOpen.body.cancel();
+    await assert.rejects(h.open('session-v2', identity, { machine: F1M, suffix: '/open', body: '' }),
+      { code: ending === 'revoke' ? 'forbidden' : 'expired' });
+    h.clock.advance(45_000);
+    await until(() => h.lending.streams() === 0 && runtimeReads()[1].canceled, 'fresh runtime cleanup');
+    hit.add('bounded terminal retention swept');
+    await h.proxy.stop();
+    h.lending.stop();
+    assert.equal(h.clock.size(), 0);
+    return [...hit];
+  } finally {
+    t.diagnostic('seed=' + seed + ' trace=' + trace.join(' → ') + ' observed=' + [...hit].join(', '));
+    t.diagnostic(disconnectReplay(seed));
+  }
+}
+
+test('borrower v2 random disconnect state machine', async t => {
+  const observed = new Set();
+  const endings = ['revoke', 'expire', 'overflow', 'gap'];
+  const selected = process.env.FRIENDS_V2_SEED ? Number(process.env.FRIENDS_V2_SEED) : null;
+  assert.ok(selected === null || disconnectSeeds.includes(selected), 'select one of the fixed regression seeds');
+  for (const [index, seed] of disconnectSeeds.entries()) {
+    if (selected !== null && selected !== seed) continue;
+    await t.test('seed ' + seed, { timeout: 10000 }, async t => {
+      for (const hit of await disconnectTrace(t, seed, endings[index])) observed.add(hit);
+    });
+  }
+  if (selected === null) {
+    for (const required of ['carrier detached', 'ack lost before lender', '204 before lost response',
+      'incomplete ACP withheld', 'truncated outer frame', 'same stream after 204 and truncation', 'duplicate',
+      'heartbeat before ACK recovered', 'MCP replay on replacement carrier', 'socket MCP result before local cancel',
+      'local cancel before socket MCP result', 'MCP result and cancel before ACP 204 after reconnect', 'reconnect revoked',
+      'grace deadline passed detached', 'replay budget hit', 'replay window already released', 'out of order',
+      'cold period converged', 'bounded terminal retention swept']) {
+      assert.ok(observed.has(required), 'must hit: ' + required);
+    }
+  }
+});
