@@ -389,14 +389,14 @@ export async function borrowSessionV2({ open, caps, participant, socketSignal, s
     if (frame.mcpResult) {
       const call = calls.get(frame.mcpResult);
       if (!call || call.done || call.wire) return;
-      const { result } = frame;
-      const wire = JSON.stringify({ callId: frame.mcpResult, result });
-      if (typeof result?.body !== 'string' || size(result.body) > MiB || size(JSON.stringify(result)) > MAX_MCP ||
-          size(wire) + 64 > caps.batchBytes || controlBytes + size(wire) > SESSION_BYTES)
+      const { mcpResult: callId, result } = frame;
+      const wire = JSON.stringify({ callId, result }), bytes = size(wire);
+      if (typeof result?.body !== 'string' || size(JSON.stringify({ mcpResult: callId, result })) >= MAX_MCP ||
+          bytes + 64 > caps.batchBytes || controlBytes + bytes > SESSION_BYTES)
         throw protocol('好友 MCP 结果超过字节上限');
-      call.release = reserve('control', size(wire));
+      call.release = reserve('control', bytes);
       call.wire = wire;
-      controlBytes += size(wire);
+      controlBytes += bytes;
     } else {
       if (frame.acp?.jsonrpc !== '2.0') throw protocol('无效的 ACP 消息');
       const inSeq = ++assigned;

@@ -323,13 +323,14 @@ export function createSessionV2({ authorize, openRuntime, occupied, fail, now, t
     void write(run);
   }
 
-  function mcpEnvelope(value, result) {
+  function mcpEnvelope(value, callId) {
     if (!object(value) || !object(value.headers) || Object.values(value.headers).some(header => typeof header !== 'string')
       || typeof value.body !== 'string'
-      || (result ? !Number.isInteger(value.status) || value.status < 200 || value.status > 599
+      || (callId ? !Number.isInteger(value.status) || value.status < 200 || value.status > 599
         : !['POST', 'GET', 'DELETE'].includes(value.method))) throw invalid();
     const wire = JSON.stringify(value);
-    if (bytes(value.body) > MCP_BODY || bytes(wire) > MCP_BYTES) throw fail('too_large', 'MCP JSON 超过字节上限');
+    if (callId ? bytes(JSON.stringify({ mcpResult: callId, result: value })) >= MCP_BYTES
+      : bytes(value.body) > MCP_BODY || bytes(wire) > MCP_BYTES) throw fail('too_large', 'MCP JSON 超过字节上限');
     return wire;
   }
 
@@ -366,7 +367,7 @@ export function createSessionV2({ authorize, openRuntime, occupied, fail, now, t
     if (close !== undefined && !['closed', 'canceled'].includes(close)) throw invalid();
     if (mcpResult !== undefined) {
       if (!UUID.test(mcpResult?.callId ?? '')) throw invalid();
-      wire = mcpEnvelope(mcpResult.result, true);
+      wire = mcpEnvelope(mcpResult.result, mcpResult.callId);
     }
     if (ackOutSeq !== undefined) ack(run, ackOutSeq, run.generationOffered);
     if (close) finish(run, close);
@@ -477,7 +478,7 @@ export function createSessionV2({ authorize, openRuntime, occupied, fail, now, t
     timer?.unref?.();
     try {
       await withJson(request, AbortSignal.any([both, deadline.signal]), run, 'localIngress', MCP_BYTES, value => {
-        mcpEnvelope(value, false);
+        mcpEnvelope(value);
         published = true;
         emit(run, 'control', { type: 'mcp', callId, request: value });
       });

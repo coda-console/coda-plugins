@@ -21,3 +21,15 @@ FRIENDS_V2_SEED=23 node --import ./test/coda-view-loader.mjs --test --test-name-
 `agent-gateway.test.mjs` 中的 `Friends compatibility matrix` 覆盖新→新、新→旧、旧→新、旧→旧。旧借用端适配直接选择现有 v1 proxy，旧出借端适配只暴露 v1 流。四组都经过真实的借用端 socket、好友路由和出借端处理器，验证 ACP 往返与反向 MCP 双状态码。新→新断言实际走 v2 探测、打开、附着和提交。现有 `borrower v2 falls back only on a capability not_found` 保留非 `not_found`、无明确接口缺失的 404，以及 v2 open 后的 404 均不降级的断言。
 
 保留 `borrower v2 resumes the Unix socket after a lost open and confirmed prompt receipt and split event`、`borrower v2 reports an uncertain runtime write without reopening or resending it`、`v2 initialize can do two discoverTools callbacks before ACP returns 204` 及借用端对应的独立双 MCP 用例。字节边界覆盖 Friends socket 与协议替身。Magpie 含信封的 2 MiB 上限没有通过真实 Magpie 联机验证。
+
+## MCP 结果字节边界
+
+在 `c7c0f972` 的两端实现上运行更新后的 Unix socket 回归（`--test-name-pattern 'borrower v2 sends two MCP results'`），退出 1。发送 1.5 MiB 结果后收到 `mcpCancel`，第二个回调未到达。修复后，runtime 收到 1.5 MiB 纯文本和完整 Magpie 信封恰为 2 MiB 减 1 字节的转义结果。两次均核对外层 HTTP 200、内层状态、头和完整正文。同一会话随后通过 ACP 请求与响应，并完成取消检查。出借端边界用例拒绝编码后正好 2 MiB 的结果，同时保留原始请求体 1 MiB 和超限预算检查。
+
+| 验证 | 结果 |
+| --- | --- |
+| `node --import ./test/coda-view-loader.mjs --test test/plugins/friends/agent-lending.test.mjs test/plugins/friends/agent-gateway.test.mjs test/plugins/friends/main.test.mjs` | 79 项通过，包含种子 23、52、204、411 和四组 v1/v2 兼容矩阵。 |
+| `npm test` | macOS 宿主、Node 26.8.2，清除会话注入的 `CODA_*` 和 `CODEX_PATH` 后退出 0。3299 项中 3262 通过、37 跳过、0 失败。 |
+| `node scripts/check-plugins.mjs` | 25 个插件的清单与工作流静态校验通过。 |
+| `node scripts/check-versions.mjs origin/main` | 通过，Friends 为 0.23.0。 |
+| `coda plugin check plugins/friends --module` | 22 项通过，API Level 52。 |

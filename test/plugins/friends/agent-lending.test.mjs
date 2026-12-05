@@ -842,7 +842,11 @@ test('v2 caps encoded frames and batches, reserves control under ACP saturation,
   const asked = await frame(reader);
   assert.equal(asked.request.body.length, MiB);
   const result = { status: 200, headers: { pad: '' }, body };
-  result.headers.pad = 'x'.repeat(2 * MiB - Buffer.byteLength(JSON.stringify(result)));
+  const resultSize = () => Buffer.byteLength(JSON.stringify({ mcpResult: asked.callId, result }));
+  result.headers.pad = 'x'.repeat(2 * MiB - resultSize());
+  assert.equal(resultSize(), 2 * MiB);
+  await assert.rejects(h.send({ mcpResult: { callId: asked.callId, result } }), { code: 'too_large' });
+  result.headers.pad = result.headers.pad.slice(1);
   assert.equal((await h.send({ ackOutSeq: asked.outSeq, mcpResult: { callId: asked.callId, result } })).inSeq, 0);
   assert.deepEqual(await (await local).json(), result);
 
@@ -1122,21 +1126,26 @@ test('borrower v2 sends two MCP results independently of initialize ACK, then ha
     } catch (error) { finished.reject(error); throw error; }
   };
   await h.send({ acp: acp(1).acp });
+  const MiB = 1024 * 1024;
   const replies = [
-    { status: 403, headers: { large: 'b'.repeat(1024 * 1024 - 55) }, body: 'a'.repeat(1024 * 1024) },
-    { status: 200, headers: { 'content-type': 'application/json' }, body: '{}' },
+    { status: 403, headers: { 'content-type': 'text/plain' }, body: 'a'.repeat(1.5 * MiB) },
+    { status: 200, headers: { 'content-type': 'text/plain' }, body: '"'.repeat(MiB / 2) },
   ];
   const callIds = [];
   for (const [i, result] of replies.entries()) {
     const { value } = await h.incoming.next();
-    assert.equal(value.request.body, i === 0 ? 'a'.repeat(1024 * 1024) : 'tools/list');
+    assert.equal(value.request?.method ?? JSON.stringify(value), 'POST');
+    assert.equal(value.request.body, i === 0 ? 'a'.repeat(MiB) : 'tools/list');
     callIds.push(value.mcp);
-    await h.send({ mcpResult: value.mcp, result });
-    if (i === 0) {
+    const answer = { mcpResult: value.mcp, result };
+    if (i === 1) {
+      result.body += 'x'.repeat(2 * MiB - 1 - Buffer.byteLength(JSON.stringify(answer)));
+      assert.equal(Buffer.byteLength(JSON.stringify(answer)), 2 * MiB - 1);
       await resultLost.promise;
       await nextTurn();
       h.clock.advance(50);
     }
+    await h.send(answer);
   }
   await finished.promise;
   assert.deepEqual(results, replies.map(result => [200, result]));
@@ -1145,12 +1154,23 @@ test('borrower v2 sends two MCP results independently of initialize ACK, then ha
   await committed.promise;
   assert.deepEqual(uploaded, [[callIds[0], 0], [callIds[0], 0], [callIds[1], 0]]);
   const cancelPosted = Promise.withResolvers();
+  const acpReply = { jsonrpc: '2.0', id: 2, result: {} };
+  const prompt = { jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'original', prompt: [] } };
   h.lend.respond = async (_call, { body }) => {
-    cancelPosted.resolve(JSON.parse(await new Response(body).text()));
+    const message = JSON.parse(await new Response(body).text());
+    if (message.method === 'session/cancel') cancelPosted.resolve(message);
+    else {
+      assert.deepEqual(message, prompt);
+      runtime.push(JSON.stringify(acpReply) + '\n');
+    }
     return new Response(null, { status: 204 });
   };
+  await h.send({ acp: prompt });
+  assert.deepEqual((await h.incoming.next()).value, { acp: acpReply });
   const cancelAcp = { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'original' } };
   await h.send({ acp: cancelAcp });
+  await nextTurn();
+  h.clock.advance(1_000);
   assert.deepEqual(await cancelPosted.promise, cancelAcp);
   assert.equal(h.lending.streams(), 1);
   const cancel = new AbortController();
@@ -1159,7 +1179,7 @@ test('borrower v2 sends two MCP results independently of initialize ACK, then ha
   cancel.abort();
   await canceled;
   assert.deepEqual((await h.incoming.next()).value, { mcpCancel: callId });
-  await h.send({ mcpResult: callId, result: replies[1] });
+  await h.send({ mcpResult: callId, result: replies[0] });
   const active = assert.rejects(h.mcp(connection, 'until revoke'));
   const { value: { mcp: activeId } } = await h.incoming.next();
   assert.ok(activeId);

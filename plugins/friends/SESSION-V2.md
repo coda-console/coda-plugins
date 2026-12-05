@@ -38,7 +38,7 @@
 
 ## 字节上限与错误
 
-使用 UTF-8 编码后的字节数，包含 JSON 转义、序号和帧封装。ACP 单条 runtime NDJSON 上限 2 MiB（含 LF）。MCP 的 `body` 上限 1 MiB，内层完整 JSON 上限 2 MiB。v2 单帧上限为 2 MiB + 512 字节（含 LF），HTTP 提交体上限为 2 MiB + 1024 字节。MCP 本机入站请求体上限 2 MiB。
+使用 UTF-8 编码后的字节数，包含 JSON 转义、序号和帧封装。ACP 单条 runtime NDJSON 上限 2 MiB（含 LF）。MCP 请求的 `body` 原始 UTF-8 上限 1 MiB，完整请求 JSON 和本机入站请求体上限均为 2 MiB。MCP 结果按 Magpie 的 `{mcpResult:callId,result}` 信封计量，编码后的完整 JSON 必须小于 2 MiB（不含 LF）。v2 单帧上限为 2 MiB + 512 字节（含 LF），HTTP 提交体上限为 2 MiB + 1024 字节。
 
 每会话各字节池上限 8 MiB。全进程的 ACP 待写池、ACP 重放及读取池各 64 MiB。控制重放、MCP 结果、ACP 入站、控制入站及本机 MCP 入站各有独立的 32 MiB 全进程池。入站在读前预留其请求体上限，最多读 15 秒。重放队列每池至多 1024 条，每会话最多 64 条待写 ACP、16 个 MCP 等待者。最多 64 个活会话、1024 个活会话与终态记录、128 个同时处理的好友请求。事件流按读取需求产出，重放数据只存一份。
 
