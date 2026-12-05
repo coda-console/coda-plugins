@@ -9,16 +9,24 @@ const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE
 const FRAME_BYTES = 2 * 1024 * 1024, REQUEST_BYTES = 1024 * 1024;
 const MCP_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'notifications/cancelled']);
 
-export async function registerRuntime(coda, { agent, title, open, remove = directory => rm(directory, { recursive: true, force: true }) }) {
+export async function registerRuntime(coda, { agent, title, open, discoverCatalog, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const active = new Map(), cleaning = new Map();
   const friendIdentity = peer => JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
   const native = (await coda.list('coda/agent@1', { scope: 'local' }))
     .find(entry => entry.local && entry.plugin === 'coda' && entry.spec.plugin === coda.plugin.id && entry.spec.agent === agent);
-  const { id, owner } = await coda.put({ kind: KIND, key: 'local' }, {
-    spec: { agent, title, platform: process.platform, isolated: true, models: [], defaultModel: '', efforts: [],
-      ...(native ? { nativeAgent: native.id } : {}) },
-  });
+  const spec = { agent, title, platform: process.platform, isolated: true, models: [], defaultModel: '', efforts: [],
+    ...(native ? { nativeAgent: native.id } : {}) };
+  const resource = { kind: KIND, key: 'local' };
+  const { id, owner } = await coda.put(resource, { spec });
+  const catalogStop = new AbortController();
+  const publishCatalog = async catalog => {
+    if (!catalogStop.signal.aborted && catalog.models.length)
+      await coda.put(resource, { spec: { ...spec, ...catalog } });
+  };
+  const catalogError = () => {
+    if (!catalogStop.signal.aborted) console.error('Claude 隔离运行时暂时无法更新模型目录');
+  };
 
   async function friendGrant(peer, participant, authorizationId, legacyMachine) {
     const bridges = await coda.list(BRIDGE, { scope: 'local' }).catch(error => {
@@ -141,6 +149,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
       if (delegatedFriend) await authorize();
       signal.throwIfAborted();
       return open({ directory, stop, signal, forward, ...(peer && { authorize }),
+        publishCatalog: catalog => { void publishCatalog(catalog).catch(catalogError); },
         idle: () => run.queued === 0 && callbacks.size === 0 });
     })();
     const body = new ReadableStream({
@@ -248,12 +257,17 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
       return clear(scope(friendIdentity(peer), participant));
     });
 
+  const discovery = native && discoverCatalog
+    ? discoverCatalog(catalogStop.signal).then(publishCatalog).catch(catalogError)
+    : null;
   return () => {
+    catalogStop.abort();
     for (const run of active.values()) run.stop.abort();
     out.dispose();
     inbound.dispose();
     forget.dispose();
     revoke.dispose();
     admission.dispose();
+    return discovery;
   };
 }

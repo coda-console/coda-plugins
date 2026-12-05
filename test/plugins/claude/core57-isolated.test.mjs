@@ -16,8 +16,9 @@ import { activate, deactivate } from '../../../plugins/claude/friend-runtime.mjs
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
-const fixedCore = 'f00cc14497d3ac39f40071d3b72e37a91d968735';
-const corePath = process.env.CODA_CORE_57;
+const core58 = process.env.CODA_CORE_58;
+const fixedCore = core58 ? '6af79d8d80f2f39e7dd29858a85a2b861ce3917f' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
+const corePath = core58 ?? process.env.CODA_CORE_57;
 const realIdle = process.env.CODA_CLAUDE_REAL_IDLE === '1';
 const exec = promisify(execFile);
 const rpc = { jsonrpc: '2.0' };
@@ -39,8 +40,8 @@ function reply(res, model, write) {
     + event('message_stop', {}));
 }
 
-test('Core 57 keeps the ledger and connection while SDK 0.3.333 retires and resumes real CLI PIDs',
-  { skip: !corePath && 'set CODA_CORE_57 to the pinned Core checkout', timeout: realIdle ? 180_000 : 45_000 }, async t => {
+test(`Core ${core58 ? 58 : 57} keeps the ledger and connection while SDK 0.3.333 retires and resumes real CLI PIDs`,
+  { skip: !corePath && 'set CODA_CORE_57 or CODA_CORE_58 to its pinned checkout', timeout: realIdle ? 180_000 : 45_000 }, async t => {
     assert.equal((await exec('git', ['-C', corePath, 'rev-parse', 'HEAD'])).stdout.trim(), fixedCore);
     const load = path => import(pathToFileURL(join(corePath, 'backend/src', path)));
     const [{ HOST_PROTOCOLS }, { RuntimeExecutions, readExecutionFrame, executionHash, borrowerExecutionProof },
@@ -58,7 +59,10 @@ test('Core 57 keeps the ledger and connection while SDK 0.3.333 retires and resu
     const bridge = 'friends/agent-bridge@1';
     const host = createMockCoda({ plugin: { id: 'claude', state: directory,
       protocols: [{ ...HOST_PROTOCOLS.find(protocol => protocol.kind === kind), name: kind }, ...manifest.contributes.protocols] },
-      records: [{ kind: bridge, id: randomUUID(), owner: TEST_OWNER, plugin: 'friends', spec: {} }] });
+      records: [
+        { kind: bridge, id: randomUUID(), owner: TEST_OWNER, plugin: 'friends', spec: {} },
+        { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } },
+      ] });
     const root = generateIdentity(), borrowerIdentity = generateIdentity(), identity = generateIdentity();
     const cert = signCert({ key: borrowerIdentity.author, from: 0, until: Number.MAX_SAFE_INTEGER }, root.privateKey);
     const friends = { identity: borrowerIdentity, certInfo: () => ({ root: root.author, cert }) };
@@ -73,12 +77,19 @@ test('Core 57 keeps the ledger and connection while SDK 0.3.333 retires and resu
       assert.ok(authorizationId === null || authorizationId === grantId);
       if (!revoked && !revokedParticipants.has(participant)) return { id: grantId, from: 0, to: Number.MAX_SAFE_INTEGER, limit, subject: { kind: 'machine', key: peer.machine }, isolation: peer };
     };
-    const requests = [];
+    const requests = [], validationRequests = [];
     let blocked, blockNext = false;
     const parallelRequests = new Map();
     const api = createServer(async (req, res) => {
       if (!req.url.startsWith('/v1/messages') || req.method !== 'POST') return res.writeHead(200).end();
       const body = await new Response(Readable.toWeb(req)).json();
+      if (body.stream !== true) {
+        validationRequests.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ id: 'msg_' + randomUUID(), type: 'message', role: 'assistant',
+          model: body.model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', stop_sequence: null,
+          usage: { input_tokens: 1, output_tokens: 1 } }));
+      }
       requests.push(body);
       const latest = body.messages.findLast(entry => entry.role === 'user')?.content;
       const text = typeof latest === 'string' ? latest : latest?.filter(block => block.type === 'text').map(block => block.text).join('\n');
@@ -180,7 +191,17 @@ test('Core 57 keeps the ledger and connection while SDK 0.3.333 retires and resu
     idleLimit(silentClock, error => { silent = error; });
     t.after(() => silentClock.close());
     await activate(host.coda);
-    const [{ id }] = await host.coda.list(kind);
+    let runtime;
+    for (let i = 0; i < 80; i++) {
+      [runtime] = await host.coda.list(kind);
+      if (runtime.spec.models.length) break;
+      await delay(100, undefined, { signal: t.signal });
+    }
+    const { id, spec: catalog } = runtime;
+    assert.ok(catalog.models.length > 1, 'isolated runtime publishes the lender model catalog before the first borrowed session');
+    assert.ok(catalog.models.some(model => model.id === catalog.defaultModel));
+    assert.ok(launchPids.length > 0 && launchPids.every(pid => !alive(pid)), 'catalog probe exits before publication');
+    assert.equal(requests.length + validationRequests.length, 0, 'model discovery sends no model prompt');
     const record = { kind, id }, participant = randomUUID(), connection = randomUUID();
     const checkout = join(directory, 'checkout');
     await mkdir(checkout);
@@ -314,6 +335,8 @@ test('Core 57 keeps the ledger and connection while SDK 0.3.333 retires and resu
     const turn = text => call('session/prompt', { sessionId: nativeId, prompt: [{ type: 'text', text }] }, true);
     const { sent, response } = await turn('write-1');
     const firstRequest = requests[0];
+    const wireModel = id => id.replace(/\[[^\]]+\]$/, '');
+    assert.equal(firstRequest.model, wireModel(catalog.defaultModel));
     assert.match(JSON.stringify(firstRequest.system), /system sentinel-17b/);
     assert.equal(await readFile(join(checkout, 'write-1.txt'), 'utf8'), 'write-1');
     assert.equal(approvals, 1);
@@ -357,7 +380,11 @@ test('Core 57 keeps the ledger and connection while SDK 0.3.333 retires and resu
     assert.equal((await post({ acp: { ...rpc, method: 'session/cancel', params: { sessionId: nativeId } } })).status, 204);
     assert.deepEqual(await processes(), []);
 
-    const effort = opened.result.configOptions.find(option => option.id === 'effort');
+    const nextModel = catalog.models.find(model => wireModel(model.id) !== firstRequest.model);
+    assert.ok(nextModel);
+    const switched = (await call('session/set_config_option', { sessionId: nativeId, configId: 'model', value: nextModel.id })).response.acp.result;
+    assert.equal(switched.configOptions.find(option => option.id === 'model').currentValue, nextModel.id);
+    const effort = switched.configOptions.find(option => option.id === 'effort');
     const nextEffort = effort.options.find(option => !['default', firstRequest.output_config?.effort].includes(option.value)).value;
     assert.ok((await call('session/set_config_option', { sessionId: nativeId, configId: 'effort', value: nextEffort })).response.acp.result);
     assert.deepEqual(await processes(), []);
@@ -367,6 +394,7 @@ test('Core 57 keeps the ledger and connection while SDK 0.3.333 retires and resu
     assert.match(JSON.stringify(resumedRequest.system), /system sentinel-17b/);
     assert.deepEqual(resumedRequest.tools, firstRequest.tools);
     assert.match(JSON.stringify(resumedRequest.messages), /write-1/);
+    assert.equal(resumedRequest.model, wireModel(nextModel.id));
     assert.equal(resumedRequest.output_config.effort, nextEffort);
     assert.equal(await readFile(join(checkout, 'write-2.txt'), 'utf8'), 'write-2');
     assert.equal(approvals, 1);

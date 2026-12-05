@@ -19,10 +19,11 @@ import { KIND_AGENT_TARGETS } from '../../../plugins/friends/lib/rpc-format.mjs'
 import { BRIDGE, RUNTIME } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
-const core58 = process.env.FRIENDS_CORE58_BACKEND;
+const namedModesCore = process.env.FRIENDS_CORE58_NAMED_MODES_BACKEND;
+const core58 = namedModesCore ?? process.env.FRIENDS_CORE58_BACKEND;
 const core = core58 ?? process.env.FRIENDS_CORE57_BACKEND;
 const level = core58 ? 58 : 57;
-const pin = core58 ? 'cad2937556871c41f23d854ab514864f8709301c' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
+const pin = namedModesCore ? '6af79d8d80f2f39e7dd29858a85a2b861ce3917f' : core58 ? 'cad2937556871c41f23d854ab514864f8709301c' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
 const friendsPath = fileURLToPath(new URL('../../../plugins/friends', import.meta.url));
 const scope = 'coda-space/shared-friends-test';
 const kind = RUNTIME_GATEWAY;
@@ -312,6 +313,16 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
     assert.equal(machine.service.protocols.get(kind, original.id), null);
     assert.equal(projection.owner, hub.id);
     await until(() => machine.service.agentResources.listed().some(entry => entry.gateway === original.id), 'signed Friends catalog');
+    const resource = (await gatewayOffer(machine));
+    assert.deepEqual(resource.models, [{ id: model }]);
+    assert.equal(resource.defaultModel, model);
+    const choices = machine.service.agentResources.catalog({ agent: 'claude-sdk', agentTarget: target });
+    assert.equal(choices.current.model, model);
+    assert.deepEqual(choices.models.map(({ id }) => id), [model]);
+    if (namedModesCore) {
+      assert.deepEqual(choices.modes, [{ id: 'review-writes', name: '人工审批' }]);
+      assert.equal(choices.tiers.auto, null);
+    }
   }
   for (const plugin of ['friends', 'claude', 'antigravity']) {
     const path = fileURLToPath(new URL(`../../../plugins/${plugin}`, import.meta.url));

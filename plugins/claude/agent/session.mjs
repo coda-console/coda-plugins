@@ -169,6 +169,13 @@ export class ClaudeSession {
   }
   options() { return configOptions(this.models, this.current); }
 
+  mcpServersForBorrowing() {
+    const { server, names } = this.borrowed;
+    if (!server) return {};
+    return { controller: server,
+      ...Object.fromEntries(names.map(name => [name, { type: 'http', url: server.url + '/' + name }])) };
+  }
+
   async open({ cwd, mcpServers = [], additionalDirectories = [], systemPrompt, _meta }, resume) {
     if (this.phase !== 'new') throw failure('每个 Claude 进程只有一个会话', -32600);
     const instructions = sessionInstructions(systemPrompt);
@@ -183,8 +190,7 @@ export class ClaudeSession {
       const shell = this.borrowed ? null : sessionShell(this.env, dir);
       // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
       if (this.borrowed) this.borrowed.names = _meta?.coda?.friendMcpNames ?? [];
-      const servers = this.borrowed ? { controller: this.borrowed.server,
-        ...Object.fromEntries((this.borrowed.names ?? []).map(name => [name, { type: 'http', url: this.borrowed.server.url + '/' + name }])) } : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
+      const servers = this.borrowed ? this.mcpServersForBorrowing() : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
       // What every query of the session starts with; a model of a chosen service runs in a query of its own (`reroute`).
       this.launch = {
@@ -222,6 +228,7 @@ export class ClaudeSession {
         Object.assign(env, { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
         Object.assign(this.launch, {
           tools: [], settingSources: [], allowDangerouslySkipPermissions: false,
+          ...(!this.borrowed.server && { persistSession: false }),
           allowedTools: [...CONTROLLER_TOOLS, ...(this.borrowed.names ?? []).map(name => `mcp__${name}__*`)], permissionMode: 'dontAsk',
           extraArgs: { ...this.launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null },
         });

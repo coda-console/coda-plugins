@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, rm, rmdir, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, rmdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -141,16 +141,48 @@ export async function activate(coda) {
       if (code !== 0) throw fail('service_unavailable', '无法清理 Claude 原生会话');
       await rm(directory, { recursive: true, force: true });
     },
+    discoverCatalog: signal => discoverCatalog(coda.plugin.state, slots, signal),
     open: options => openIsolated(options, coda.plugin.state, slots),
   });
   const settings = coda.settings.onChange(slots.update);
-  dispose = () => { settings.dispose(); isolated(); installed.dispose(); cleanup.dispose(); };
+  dispose = () => { settings.dispose(); installed.dispose(); cleanup.dispose(); return isolated(); };
   return runtime;
 }
 
-export function deactivate() { dispose?.(); dispose = undefined; }
+export function deactivate() {
+  const closed = dispose?.();
+  dispose = undefined;
+  return closed;
+}
 
-async function openIsolated({ directory, signal, stop, forward, idle, authorize }, state, slots) {
+function modelCatalog(session) {
+  const models = session.models.filter(({ id }) => [...id].length <= 200)
+    .map(({ id, name }) => ({ id, name: [...name].slice(0, 200).join('') }));
+  const preferred = session.models[0]?.id;
+  return { models, defaultModel: models.some(model => model.id === preferred) ? preferred : '' };
+}
+
+async function discoverCatalog(state, slots, stop) {
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  const signal = AbortSignal.any([stop, AbortSignal.timeout(15_000)]);
+  signal.throwIfAborted();
+  const directory = await mkdtemp(join(state, 'model-catalog-'));
+  const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
+    borrowed: { directory, isolated: { signal, slots, suspend() {} } } });
+  const abort = () => { void session.close().catch(() => {}); };
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    await session.open({ cwd: directory });
+    return modelCatalog(session);
+  } finally {
+    signal.removeEventListener('abort', abort);
+    try { await session.close(); }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  }
+}
+
+async function openIsolated({ directory, signal, stop, forward, idle, authorize, publishCatalog }, state, slots) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
@@ -183,8 +215,13 @@ async function openIsolated({ directory, signal, stop, forward, idle, authorize 
       yield value;
     }
   }
+  let catalogPublished = false;
   return { output: messages(), done: done.promise, settled: () => session.advanceIsolated(),
     emitted(value) {
+      if (!catalogPublished && value.result && session.models.length) {
+        catalogPublished = true;
+        publishCatalog(modelCatalog(session));
+      }
       if (!value.method && pending.delete(value.id)) session.advanceIsolated();
     },
     async send(value) {
