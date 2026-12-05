@@ -507,11 +507,15 @@ test('each MCP Claude grant appears under the existing nickname and cannot use t
   assert.deepEqual(b.opened, []);
 });
 
-test('the isolated friend link relays Antigravity MCP callbacks and interrupts them on revoke', { timeout: 10000 }, async t => {
+test('the new proxy uses the old friend link when the lender has no v2 stream', { timeout: 10000 }, async t => {
   const { net, h, b } = await setup(t);
   const dir = await tempDir(t);
   const { id } = await b.coda.put({ kind: BRIDGE, key: 'local' }, { spec: {} });
-  const proxy = createAgentProxy({ ...b.coda, plugin: { ...b.coda.plugin, state: dir } },
+  const proxy = createAgentProxy({ ...b.coda, plugin: { ...b.coda.plugin, state: dir },
+    openStream: (ref, name, options) => {
+      if (options.suffix.endsWith('/session-v2/capabilities')) throw fail('not_found', '接口不存在');
+      return b.coda.openStream(ref, name, options);
+    } },
     { targets: b.gateway.proxies, bridge: () => id, refresh: b.gateway.refresh });
   await proxy.start();
   t.after(() => proxy.stop());

@@ -55,4 +55,10 @@
 
 `node --import ./test/coda-view-loader.mjs --test test/plugins/friends/agent-lending.test.mjs test/plugins/friends/main.test.mjs`
 
-`v2 initialize can do two discoverTools callbacks before ACP returns 204` 使用测试宿主的本机 runtime 替身。一次 initialize POST 依次等待两个 `mcp-local` 请求。每次控制回复时 ACP 累计 ACK 仍为 0，两次 MCP 内层状态及正文均到达 runtime，随后 204 才使累计 ACK 升到 1。断线、宽限期、心跳和 MCP 超时用手动时钟驱动。借用端代理接线、真实 runtime 联调和随机故障注入在后续块验收。
+`v2 initialize can do two discoverTools callbacks before ACP returns 204` 使用测试宿主的本机 runtime 替身。一次 initialize POST 依次等待两个 `mcp-local` 请求。每次控制回复时 ACP 累计 ACK 仍为 0，两次 MCP 内层状态及正文均到达 runtime，随后 204 才使累计 ACK 升到 1。断线、宽限期、心跳和 MCP 超时用手动时钟驱动。
+
+借用端可复用 `agent-lending.test.mjs` 的 `borrowerV2(t, wrap)`。它从真实代理 Unix socket 进入，经可注入故障的 Accord HTTP 替身调用实际出借端协议，时钟由测试推进。本机 runtime 为替身。
+
+`node --import ./test/coda-view-loader.mjs --test --test-name-pattern 'borrower v2' test/plugins/friends/agent-lending.test.mjs`
+
+用例覆盖本机 prompt 204 后丢回执、带半帧换代、旧回执迟到、读空闲、重放缺口、MCP 回执丢失与双状态、取消和终态清理，以及能力探测降级边界。旧出借端兼容用例位于 `agent-gateway.test.mjs`。
