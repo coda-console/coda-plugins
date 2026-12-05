@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.22.1",
+  "version": "0.23.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -343,6 +343,7 @@
             }
           },
           "mcp": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
+          "session-v2": { "shape": "http", "subprotocol": "coda-friend-session/2", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "mcp-local": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "file-out": {
             "description": "同 coda/agent@1 的 file-out，grant 是本机授给来访机器的 Agent 授权号。请求的 Range，应答的状态（200、206、416）、Content-Range、Content-Length、Accept-Ranges 与失败原样带回。",
@@ -373,7 +374,7 @@
     ],
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "mcp"] }
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "mcp", "session-v2"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",
