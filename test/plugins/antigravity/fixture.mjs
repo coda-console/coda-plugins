@@ -99,6 +99,11 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (m.method === 'session/set_mode' || (m.method === 'session/set_config_option' && m.params.configId === 'mode')) {
     const modeId = m.params.modeId ?? m.params.value;
     if (refusing.delete(sessionId) || !MODES.includes(modeId)) { send({ id: m.id, error: { code: -32602, message: `invalid mode ${modeId}` } }); return; }
+    if (m.method === 'session/set_mode' && process.env.FAKE_AGY_EMPTY_SET_MODE) {
+      modes.set(sessionId, modeId);
+      send({ id: m.id, result: {} });
+      return;
+    }
     announce(sessionId, modeId);
     send({ id: m.id, result: { received: m.params, ...(m.method === 'session/set_config_option' && { configOptions: configOptions(sessionId) }) } });
   } else if (m.method === 'session/set_config_option') {
@@ -118,7 +123,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (m.method === 'fake/updates') { for (const update of m.params.updates) send({ method: 'session/update', params: { sessionId, update } }); send({ id: m.id, result: {} }); }
   else if (m.method === 'fake/exit') process.exit(m.params.code ?? 0);
   else if (m.method === 'fake/mode') { announce(sessionId, m.params.modeId); send({ id: m.id, result: {} }); }
-  else if (m.method === 'fake/permission') { asking.set(`perm-${m.id}`, m.id); send({ id: `perm-${m.id}`, method: 'session/request_permission', params: { sessionId, toolCall: { toolCallId: 't' }, options: m.params.options } }); }
+  else if (m.method === 'fake/permission') { asking.set(`perm-${m.id}`, m.id); send({ id: `perm-${m.id}`, method: 'session/request_permission', params: { sessionId, toolCall: m.params.toolCall ?? { toolCallId: 't' }, options: m.params.options } }); }
   else send({ id: m.id, result: { received: m.params } });
 }).on('close', () => {
   // FAKE_AGY_EXIT_DELAY: it takes that long to end once its input is closed, and does not give way to SIGTERM.
