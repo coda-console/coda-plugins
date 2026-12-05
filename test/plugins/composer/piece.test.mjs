@@ -506,13 +506,13 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   const { process, elements, nodes, values, params, route, next } = await definition();
   assert.equal(process.name, '块'); assert.equal(process.kind, undefined, '不是一种开发流程实现');
   const inputs = Object.fromEntries(values(process).map(v => [v.name, v]));
-  assert.deepEqual(Object.keys(inputs), ['branch', 'base', 'title', 'task', 'sync', 'executor', 'executor2', 'reviewer']);
+  assert.deepEqual(Object.keys(inputs), ['branch', 'base', 'title', 'task', 'sync', 'executor', 'executor2', 'reviewer', 'leadDirectReview']);
   for (const name of ['branch', 'base', 'title', 'task']) assert.equal(inputs[name].required, true, name);
   assert.deepEqual([inputs.sync.type, inputs.sync.default], ['boolean', 'false']);
   // 必填且没有默认值：引擎 resolveInputs 对没给、又无默认的 required 输入在启动时报「需要参数 executor」，不再落到发起会话。
   assert.deepEqual([inputs.executor.type, inputs.executor.required, inputs.executor.default, inputs.executor.defaultFrom], ['agent', true, undefined, undefined]);
   for (const name of ['executor2', 'reviewer']) assert.deepEqual([inputs[name].type, inputs[name].default, inputs[name].required], ['agent', undefined, undefined], name);
-  assert.deepEqual(Object.fromEntries(Object.entries(params('execute')).filter(([k]) => k !== 'EXECUTOR')), { BRANCH: '=inputs.branch', BASE: '=inputs.base', TITLE: '=inputs.title', TASK: '=inputs.task', SYNC: '=inputs.sync' });
+  assert.deepEqual(Object.fromEntries(Object.entries(params('execute')).filter(([k]) => k !== 'EXECUTOR')), { BRANCH: '=inputs.branch', BASE: '=inputs.base', TITLE: '=inputs.title', TASK: '=inputs.task', SYNC: '=inputs.sync', LEAD_DIRECT_REVIEW: '=inputs.leadDirectReview' });
   // 执行者只来自 inputs.executor，没有取发起会话的回退；引擎把 env 里的对象转成 JSON 文本，脚本再解析。
   assert.equal(params('execute').EXECUTOR, '=inputs.executor');
   const executor = { agent: 'codex', model: 'gpt-6' };
@@ -544,7 +544,8 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   assert.equal(route('after-land', { land: { route: 'sync' } }), 'revise', '冲突交回同一个执行会话');
   assert.equal(route('after-land', { land: { route: 'landed' } }), 'landed');
   for (const id of ['landed', 'abandoned']) assert.equal(nodes[id].notify, 'true', `${id} 结果回发起会话`);
-  assert.deepEqual(values(nodes.landed).map(v => [v.name, v.value]), [['commit', '=land.commit'], ['run', '=run.id'], ['reviewed', '=land.reviewed'], ['by', '=land.by']], '合进需求分支的提交、本运行与最后一次交付评成没有，调用它的需求运行写进「需求进行中」、定整体评审');
+  assert.deepEqual(values(nodes.landed).map(v => [v.name, v.value]), [['commit', '=land.commit'], ['run', '=run.id'], ['reviewed', '=land.reviewed'], ['by', '=land.by'],
+    ['source', '=if inputs.leadDirectReview then land.source else ""']]);
   assert.equal(next('abandon'), 'abandoned');
   // 放弃以出错结束：运行失败，原因就是这个结束事件的名字，callActivity 调它的流程由出错边界接住、拿到原因。
   assert.deepEqual(nodes.abandoned.eventDefinitions.map(e => e.$type), ['bpmn:ErrorEventDefinition']);
@@ -954,4 +955,73 @@ test('「不改」只认独立成行的写法：行首（可带 -、*）是「#�
     f.task('one', 'fixed'); f.run('revise'); f.run('gate');
     assert.deepEqual(JSON.parse(f.run('gate-passed', { RUNS: '[]' }).outputs.previous).map(x => x.id), ['#1', '#2', '#3'].filter(id => !declined.includes(id)), note);
   }
+});
+
+test('直审走图跳过 review-commit，卡片保留五个选择与固定 SHA 索引', async t => {
+  const f = fixture(t), flow = await definition();
+  const processInputs = flow.process.extensionElements.values;
+  assert.equal(processInputs.find(input => input.name === 'leadDirectReview').default, 'false');
+  const inputs = { leadDirectReview: true, reviewer: { agent: 'claude-sdk' } };
+  assert.equal(flow.route('review-choice', { inputs }), 'report');
+  assert.equal(flow.route('review-choice', { inputs: { ...inputs, leadDirectReview: false } }), 'review-call');
+  assert.deepEqual(flow.values(flow.nodes.review).filter(v => v.$type === 'coda:Choice').map(v => v.id), ['revise', 'sync', 'swap', 'land', 'abandon']);
+  f.task('one', '执行时的过程\n交付说明\n修好并测试');
+  f.run('execute', { LEAD_DIRECT_REVIEW: 'true' });
+  f.run('gate');
+  f.run('gate-passed', { RUNS: JSON.stringify([{ workflow: 'test', state: 'succeeded', runId: 'check-piece' }]) });
+  const card = f.run('review', { REVIEWER: 'true' }).outputs;
+  const range = card.tip + '...' + card.head;
+  assert.match(card.review, /reviewer.*不生效/);
+  assert.ok(card.changes.includes('git diff --name-status -M ' + range));
+  assert.ok(card.changes.includes('git diff ' + range + ' -- <path>'));
+  assert.match(card.checks, /coda:\/\/workflow-runs\/check-piece/);
+  assert.equal(card.answer, '交付说明\n修好并测试');
+  assert.equal(f.decide('land'), 'land');
+  const landed = f.run('land').outputs;
+  assert.equal(landed.reviewed, 'false');
+  const source = JSON.parse(landed.source);
+  assert.equal(source.landed, landed.commit);
+  assert.deepEqual(source.commits, [landed.commit]);
+  assert.deepEqual(source.agent, { agent: 'codex' });
+  assert.deepEqual(JSON.parse(f.run('land').outputs.source), source, '合入重试沿用该 SHA 的来源');
+});
+
+test('直审卡限制说明字节与文件数，截断不会切坏 UTF-8', t => {
+  const f = fixture(t);
+  f.task('one', '较长的无标题回答'.repeat(500));
+  f.run('execute', { LEAD_DIRECT_REVIEW: 'true' });
+  const worker = join(f.root, f.state().executor.session);
+  for (let i = 0; i < 32; i++) writeFileSync(join(worker, 'file-' + String(i).padStart(2, '0')), 'test');
+  f.task('last', '较长的无标题回答'.repeat(500));
+  f.run('revise');
+  f.run('gate');
+  const { answer, changes } = f.run('review').outputs;
+  assert.match(answer, /未标记「交付说明」/);
+  assert.match(answer, /交付说明已截断/);
+  assert.ok(Buffer.byteLength(answer) <= 2048 && !answer.includes('\uFFFD'));
+  assert.equal(changes.split('\n').filter(line => /^    A\t/.test(line)).length, 30);
+  assert.match(changes, /已截断，剩余 4 个文件/);
+});
+
+test('直审核验块实际使用的备用执行者，退回仍由它写，base 变化后回卡重审', async t => {
+  const f = fixture(t);
+  f.task('one', '原执行者的交付');
+  f.run('execute', { LEAD_DIRECT_REVIEW: 'true' });
+  f.run('gate');
+  assert.equal(f.decide('swap', '重做', 'true'), 'swap');
+  const backup = { agent: 'antigravity', model: 'gemini-4-carbon-high' };
+  f.task('replacement', '备用执行者的交付');
+  f.run('swap', { EXECUTOR: JSON.stringify(backup) });
+  f.run('gate');
+  assert.equal(f.decide('revise', '补测试'), 'revise');
+  f.task('replacement', '补完了');
+  f.run('revise');
+  assert.deepEqual(f.calls('agent').at(-1).args.slice(0, 2), ['--continue', 'worker-2']);
+  f.run('gate');
+  const before = f.run('review').outputs.tip;
+  f.advance('other', '推进需求分支');
+  assert.equal(f.run('land').outputs.route, 'review');
+  assert.equal((await definition()).route('after-land', { land: { route: 'review' } }), 'report');
+  assert.notEqual(f.run('review').outputs.tip, before);
+  assert.deepEqual(JSON.parse(f.run('land').outputs.source).agent, backup);
 });

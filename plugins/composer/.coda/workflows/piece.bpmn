@@ -15,6 +15,7 @@
       <coda:input name="executor" label="执行者" type="agent" required="true" description="必填，做这一项的 Agent；通常是所属监督开发的开工执行者" />
       <coda:input name="executor2" label="备用执行者" type="agent" description="主 Agent 在审查卡上选「换备用执行者重做」时接手；不填不能换" />
       <coda:input name="reviewer" label="评审者" type="agent" description="项目检查通过后评每一次交付；主 Agent 退回修改后只复评之后的变动。不填不评" />
+      <coda:input name="leadDirectReview" label="主 Agent 直审" type="boolean" default="false" description="由主 Agent 核对块的固定提交；开启后评审者配置不生效" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-execute" sourceRef="start" targetRef="execute" />
@@ -26,6 +27,7 @@
         <coda:env name="TASK" value="=inputs.task" />
         <coda:env name="SYNC" value="=inputs.sync" />
         <coda:env name="EXECUTOR" value="=inputs.executor" />
+        <coda:env name="LEAD_DIRECT_REVIEW" value="=inputs.leadDirectReview" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/piece.mjs" execute</script>
     </scriptTask>
@@ -63,7 +65,7 @@
     </scriptTask>
     <sequenceFlow id="gate-passed-review" sourceRef="gate-passed" targetRef="review-choice" />
     <exclusiveGateway id="review-choice" name="是否评审" default="review-skip" />
-    <sequenceFlow id="review-needed" sourceRef="review-choice" targetRef="review-call"><conditionExpression xsi:type="tFormalExpression">=inputs.reviewer != null</conditionExpression></sequenceFlow>
+    <sequenceFlow id="review-needed" sourceRef="review-choice" targetRef="review-call"><conditionExpression xsi:type="tFormalExpression">=inputs.leadDirectReview != true and inputs.reviewer != null</conditionExpression></sequenceFlow>
     <sequenceFlow id="review-skip" sourceRef="review-choice" targetRef="report" />
     <!-- 评审只调一次 review-commit；评审没完成时它照常结束（decision 为 INCOMPLETE），出错边界只接调用本身没成。两种都照常出审查卡，结论不决定去向。 -->
     <callActivity id="review-call" name="评审这次交付" calledElement="review-commit">
@@ -106,7 +108,7 @@
 已退回 {{report.returns}} 次（只数你选的「退回修改」；满三次后再退回交用户决定）。
 备用执行者：{{if inputs.executor2 = null then "未指定，不能换人" else string join([inputs.executor2.agent, inputs.executor2.model, inputs.executor2.effort][item != null], " · ")}}
 
-执行者最后一条回复：
+{{if inputs.leadDirectReview then "执行者交付说明" else "执行者最后一条回复"}}：
 {{report.answer}}
 
 项目检查结果：
@@ -117,15 +119,15 @@
 
 {{report.changes}}
 
-看改动（备查）：git fetch origin {{report.branch}} {{report.temp}} &amp;&amp; git diff {{report.tip}}...{{report.head}}
+{{if inputs.leadDirectReview then "本地没有这两个提交时，先取分支：git fetch origin " + report.branch + " " + report.temp else "看改动（备查）：git fetch origin " + report.branch + " " + report.temp + " &amp;&amp; git diff " + report.tip + "..." + report.head}}
 {{if report.feedback = "" then "" else "\n待处理反馈：\n" + report.feedback + "\n"}}
-不要求读 diff。只在三种情况下读有疑问的那部分：评审者说动了对外契约或超出任务书；执行者和评审者各执一词；改动范围明显超出任务书。不要自己改代码，修改都交给执行者。
+{{if inputs.leadDirectReview then "用上面的固定 SHA 按需读取 diff，核对关键改动、任务范围和检查结果后再选合进需求分支。不要自己改代码，修改都交给执行者。" else "不要求读 diff。只在三种情况下读有疑问的那部分：评审者说动了对外契约或超出任务书；执行者和评审者各执一词；改动范围明显超出任务书。不要自己改代码，修改都交给执行者。"}}
 取舍标准：只有必须修才退回；评审者说成立不等于现在要修。必须修是合并后用户会遇到错的结果、丢数据、安全问题，对外契约写错，测试是红的或会偶发失败，漏了任务书要求的事或做了任务书之外的事，以及会扩散、越晚越难改的结构问题（跨模块或会被照着写：绕过已有边界、依赖方向反过来、第二个事实来源或第二套做同一件事的机制、迁移只做一半）；其余是小问题。退回时只列要修的那几条，定了不改的单独一行写「#编号 不改」，后面可以接理由，如「#2 不改：只影响少见路径」；不顺手带小问题，不加设计改动，不把以后的需求提前做进来。
-选择「退回修改」时备注必填，同一个执行会话按它修，照常过项目检查，再由评审者复评：只评上次评过的提交之后的变动，带上还没关的必须修和你历次的退回意见；单独一行写「#编号 不改」的由流程关掉，不再交评审者。
+选择「退回修改」时备注必填，同一个执行会话按它修，照常过项目检查{{if inputs.leadDirectReview then "，再交你核对。" else "，再由评审者复评：只评上次评过的提交之后的变动，带上还没关的必须修和你历次的退回意见；单独一行写「#编号 不改」的由流程关掉，不再交评审者。"}}
 选择「让执行者合并需求分支」时备注可选，写了就附在固定说明后面；同一个执行会话把需求分支当前 head 合入当前分支并解冲突（别的块刚合进去、有相关改动或版本号会撞时选它），不算退回。
 选择「换备用执行者重做」时备注必填，写为什么换、接手的人要注意什么；备用执行者从需求分支当前 head 新开执行会话重做这一项，之后的退回修改续它。没填备用执行者时选它会回到这张卡。
 流程自己跑项目检查；执行者只需跑直接相关的快检查，不必用 run-held 跑整套编译。
-选择「合进需求分支」时，流程先试合并需求分支当前 head：有冲突就不动需求分支，把冲突的文件交给同一个执行会话合并，之后照常检查、评审再回到这张卡，同样不算退回；干净时{{if inputs.sync then "以这次交付的合并提交快进需求分支（跟上目标分支的块不 squash），需求分支 head 不是它的祖先时同样先交执行者合并需求分支" else "把这一块 squash 成一个提交，接在需求分支 head 上快进推送"}}，删掉临时分支，结果交回你的会话。
+选择「合进需求分支」时，流程先试合并需求分支当前 head：有冲突就不动需求分支，把冲突的文件交给同一个执行会话合并，之后照常检查{{if inputs.leadDirectReview then "后回到这张卡直审" else "、评审再回到这张卡"}}，同样不算退回；干净时{{if inputs.sync then "以这次交付的合并提交快进需求分支（跟上目标分支的块不 squash），需求分支 head 不是它的祖先时同样先交执行者合并需求分支" else "把这一块 squash 成一个提交，接在需求分支 head 上快进推送"}}，删掉临时分支，结果交回你的会话。
 选择「放弃」删掉临时分支，需求分支不动，这一块以失败结束。</documentation>
       <extensionElements>
         <coda:choice id="revise" name="退回修改" />
@@ -183,16 +185,18 @@
     </scriptTask>
     <sequenceFlow id="swap-report" sourceRef="swap" targetRef="gate" />
     <scriptTask id="land" name="试合并并合进需求分支" scriptFormat="bash" coda:timeout="10" coda:retry="3">
-      <extensionElements><coda:output name="route" /><coda:output name="commit" /><coda:output name="reviewed" /><coda:output name="by" /></extensionElements>
+      <extensionElements><coda:output name="route" /><coda:output name="commit" /><coda:output name="reviewed" /><coda:output name="by" /><coda:output name="source" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/piece.mjs" land</script>
     </scriptTask>
     <sequenceFlow id="land-route" sourceRef="land" targetRef="after-land" />
     <exclusiveGateway id="after-land" name="是否合进需求分支" default="land-done" />
     <sequenceFlow id="land-sync" sourceRef="after-land" targetRef="revise"><conditionExpression xsi:type="tFormalExpression">=land.route = "sync"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="land-review" sourceRef="after-land" targetRef="report"><conditionExpression xsi:type="tFormalExpression">=land.route = "review"</conditionExpression></sequenceFlow>
     <sequenceFlow id="land-done" sourceRef="after-land" targetRef="landed" />
     <endEvent id="landed" name="已合进需求分支" coda:notify="true">
       <extensionElements>
         <coda:output name="commit" value="=land.commit" /><coda:output name="run" value="=run.id" /><coda:output name="reviewed" value="=land.reviewed" /><coda:output name="by" value="=land.by" />
+        <coda:output name="source" value='=if inputs.leadDirectReview then land.source else ""' />
       </extensionElements>
     </endEvent>
     <scriptTask id="abandon" name="删除临时分支" scriptFormat="bash" coda:timeout="5" coda:retry="3">
