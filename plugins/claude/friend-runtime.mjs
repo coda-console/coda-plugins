@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, rm, rmdir } from 'node:fs/promises';
+import { chmod, mkdir, rm, rmdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { registerRuntime } from './isolated-runtime.mjs';
 
 const KIND = 'claude/friend-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
@@ -34,11 +35,7 @@ export async function activate(coda) {
           throw fail('invalid_input', '写入 Claude 须含一条 ACP 消息');
         run.signal.throwIfAborted();
         if (value.method === 'session/new' || value.method === 'session/load') {
-          const names = mcpNames(value.params?._meta?.coda?.friendMcpNames);
-          run.names.clear();
-          for (const name of names) run.names.add(name);
-          const meta = value.params?._meta;
-          value.params = { ...value.params, _meta: { ...meta, coda: { ...meta?.coda, friendMcpNames: names } } };
+          negotiate(run, value);
         }
         await run.child.stdin.write(JSON.stringify(value) + '\n');
       } finally { await frames.return(); }
@@ -55,20 +52,13 @@ export async function activate(coda) {
     run.directory = directory;
     sessions.set(connection, run);
     try {
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      await chmod(directory, 0o700);
-      run.router = await loopback(run.names, async ({ method, headers, body, server }, callSignal) => {
+      await launch(coda, run, directory, async ({ method, headers, body, server }, callSignal) => {
         const search = '?' + new URLSearchParams({ connection });
         return coda.openStream({ kind: BRIDGE, id: bridge }, 'mcp-local', {
           method: 'POST', search, signal: AbortSignal.any([live, callSignal]),
           body: JSON.stringify({ method, headers, body, ...(server ? { server } : {}) }),
         });
       });
-      live.throwIfAborted();
-      run.child = await coda.spawn(process.execPath, [ENTRY], {
-        cwd: directory, env: { CODA_CLAUDE_FRIEND_MCP: run.router.url },
-      });
-      live.throwIfAborted();
     } catch (error) {
       sessions.delete(connection);
       run.router?.close();
@@ -98,11 +88,74 @@ export async function activate(coda) {
     await rm(join(coda.plugin.state, 'friend-sessions', grant), { recursive: true, force: true });
     return {};
   });
-  dispose = () => { installed.dispose(); cleanup.dispose(); };
+  const isolated = await registerRuntime(coda, {
+    agent: 'claude-sdk', title: 'Claude SDK',
+    async remove(directory) {
+      const exists = await stat(directory).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (!exists) return;
+      // The SDK keeps its native transcripts outside the working directory.
+      const child = await coda.spawn(process.execPath, [ENTRY, '--forget-isolated'], { cwd: directory });
+      child.stdout.resume();
+      child.stderr.resume();
+      const { code } = await child.exited;
+      if (code !== 0) throw fail('service_unavailable', '无法清理 Claude 原生会话');
+      await rm(directory, { recursive: true, force: true });
+    },
+    async open({ directory, signal, forward }) {
+      const run = { signal, names: new Set() };
+      try {
+        await launch(coda, run, directory, async ({ server, ...request }, callSignal) =>
+          Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)));
+      } catch (error) {
+        run.router?.close();
+        run.child?.kill();
+        await run.child?.exited;
+        throw error;
+      }
+      const output = coda.frames.read(Readable.toWeb(run.child.stdout), { maxBytes: 2 * MAX_MCP_BYTES });
+      const release = () => {
+        run.router.close();
+        run.child.kill();
+        void output.return().catch(() => {});
+      };
+      signal.addEventListener('abort', release, { once: true });
+      run.child.stderr.resume();
+      return { output, done: run.child.exited, async send(value) {
+        if (value.method === 'session/new' || value.method === 'session/load') {
+          if (value.method === 'session/load' && !id.test(value.params?.sessionId))
+            throw Object.assign(new Error('Claude 会话标识无效'), { rpcCode: -32602 });
+          negotiate(run, value);
+        }
+        await run.child.stdin.write(JSON.stringify(value) + '\n');
+      } };
+    },
+  });
+  dispose = () => { isolated(); installed.dispose(); cleanup.dispose(); };
   return runtime;
 }
 
 export function deactivate() { dispose?.(); dispose = undefined; }
+
+function negotiate(run, value) {
+  const meta = value.params?._meta;
+  const names = mcpNames(meta?.coda?.friendMcpNames);
+  run.names.clear();
+  for (const name of names) run.names.add(name);
+  value.params = { ...value.params, _meta: { ...meta, coda: { ...meta?.coda, friendMcpNames: names } } };
+}
+
+async function launch(coda, run, directory, forward) {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await chmod(directory, 0o700);
+  run.router = await loopback(run.names, forward);
+  run.signal.throwIfAborted();
+  run.child = await coda.spawn(process.execPath, [ENTRY], {
+    cwd: directory, env: { CODA_CLAUDE_FRIEND_MCP: run.router.url },
+  });
+  run.signal.throwIfAborted();
+}
 
 async function loopback(names, forward) {
   const path = '/' + randomUUID();
