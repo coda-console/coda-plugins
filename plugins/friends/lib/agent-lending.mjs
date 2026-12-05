@@ -8,6 +8,7 @@ import { KIND_AGENTS, KIND_AGENT_TARGETS, agentLabelOk, agentSubject, agentSubje
   agentsId, agentsRecord, isAuthor, isUuid, machineNameOk, machineOf, matchesAgentSubject, targetId } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
 import { agentQuotaOk } from './rpc-store.mjs';
+import { createSessionV2 } from './session-v2.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const localClaude = entry => entry?.local === true && entry.plugin === 'coda' && isClaudeAgent(entry.spec);
@@ -46,6 +47,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     && provider.spec.agent === record.spec.agent && provider.spec.isolated === true && provider.spec.nativeAgent === record.id;
   // `ready`：桥记录建好、六条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
   let stopped = false, bridgeId = null, owner = null, timer = null, chain = Promise.resolve(), ready = false, down = null, watched = false, lastMachines = null;
+  let authorizationRevision = 0;
   const handles = [];
   const mcpLinks = new Map(), runtimeLinks = new Map();
   const gatewayLinks = new Map();
@@ -60,6 +62,9 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   async function identity() {
     let accord = null;
     try { accord = await coda.get(ACCORD); } catch { /* 没有 Accord：没有身份 */ }
+    return identityOf(accord);
+  }
+  function identityOf(accord) {
     const friends = Array.isArray(accord?.status?.friends) ? accord.status.friends : [];
     const bound = friends.filter(friend => statusOf(friend) === 'bound');
     return { machine: machineOf(accord), bound: new Set(bound.map(friend => friend.machine).filter(isAuthor)),
@@ -175,7 +180,9 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   // 本机 Accord 变了：补没跟上的目录；好友表里原来有的机器不见了，授给它的每份授权按撤销撤掉（落盘、断流、forget、撤回目录）。
   function onAccordChange({ type, entry } = {}) {
-    const listed = machinesOf(type === 'DELETED' ? null : entry);
+    authorizationRevision++;
+    const { machine, bound, listed } = identityOf(type === 'DELETED' ? null : entry);
+    if (type === 'DELETED' || entry) sessions.accord(machine, bound);
     if (listed && lastMachines) for (const gone of lastMachines) if (!listed.has(gone)) dropMachine(gone).catch(onError);
     if (listed) lastMachines = listed;
     retry();
@@ -196,7 +203,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       ...(subject.kind === 'machine' ? { machine: subject.key } : {}), agent: row.agent, createdAt: row.createdAt, ...(live ? {} : { revokedAt: row.revokedAt }),
       ...(row.quota ? { quota: row.quota } : {}), holder: owner,
       status: !live ? 'revoked' : pending ? 'catalog_pending' : 'available', ...(pending ? { catalogError: message(pending) } : {}),
-      ...(live && connected.get(row.id) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
+      ...(live && (connected.get(row.id) || sessions.inUse(row.id)) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
   }
 
   function runtimeSpec(provider, record) {
@@ -276,6 +283,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     if (!row) throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
     // 启用额度时断开旧 ACP 流，后续连接只能经宿主预占。
     if (row.quota && !previous.quota) {
+      authorizationRevision++;
+      sessions.revoke(id);
       for (const controller of active.get(id) ?? []) if (controller.legacy) controller.abort(refused());
     }
     await syncCatalog(agentSubject(row));
@@ -290,6 +299,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     // 先落盘：之后来的连接读到已撤就拒。
     const row = await store.revokeAgentGrant(id);
     if (!row) throw fail('not_found', `没有 Agent 授权 ${id}`);
+    authorizationRevision++;
+    sessions.revoke(id);
     for (const controller of active.get(id) ?? []) controller.abort(fail('revoked', '授权已撤销'));
     await forget(row);
     await syncCatalog(agentSubject(row));
@@ -466,6 +477,50 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       ...(row.quota ?? { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER }) };
   }
 
+  async function register(name, handler) {
+    if (stopped) return;
+    const handle = await coda.stream(BRIDGE, name, handler);
+    if (stopped) handle?.dispose?.();
+    else handles.push(handle);
+  }
+
+  const sessions = createSessionV2({
+    now, timers, fail, occupied: id => [...mcpLinks.keys()].some(connection => connection.toLowerCase() === id),
+    async authorize(friend, id, opening, signal) {
+      // Read identity last. Accord notifications and revokes invalidate reads already in flight.
+      for (;;) {
+        signal.throwIfAborted();
+        const revision = authorizationRevision;
+        const row = isAuthor(friend) ? await store.getAgentGrant(id) : null;
+        signal.throwIfAborted();
+        const subject = row && agentSubject(row);
+        const matches = subject?.kind === 'machine' && subject.key === friend;
+        const record = matches && !row.quota && row.revokedAt === undefined ? await agentRecord(row.agent) : null;
+        signal.throwIfAborted();
+        const supported = record && (row.friendMcp ? localClaude(record) : lendable(record));
+        const provider = opening && supported ? await runtime(record.spec.plugin) : null;
+        signal.throwIfAborted();
+        const me = await identity();
+        signal.throwIfAborted();
+        if (stopped) throw fail('stopped', '好友桥已停止');
+        if (revision !== authorizationRevision) continue;
+        const valid = () => revision === authorizationRevision && !stopped;
+        if (!matches || row.holder.machine !== me.machine) return { valid, reason: 'forbidden' };
+        if (!me.bound.has(friend)) return { valid, reason: 'friend_removed' };
+        if (row.revokedAt !== undefined) return { valid, reason: 'revoked' };
+        if (!supported) return { valid, reason: 'forbidden' };
+        const plugin = record.spec.plugin;
+        return { valid, ref: provider && { kind: runtimeKind(plugin), id: provider.id, plugin, machine: me.machine } };
+      }
+    },
+    openRuntime({ kind, id }, params, signal, body) {
+      return coda.openStream({ kind, id }, 'session', {
+        search: '?' + new URLSearchParams(body === undefined ? { ...params, bridge: bridgeId } : params), signal,
+        ...(body === undefined ? {} : { body, headers: { 'content-type': 'application/x-ndjson' } }),
+      });
+    },
+  });
+
   // 一次来访：先登记中止的手柄、再读授权，撤权落盘之后来的读得到已撤，落盘之前登记的会被撤权中止。
   async function bridge(name, request, { input, caller, signal }) {
     const peer = caller?.delegatedFriend ?? caller?.friend, friend = peer?.machine;
@@ -528,7 +583,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         const prior = mcpLinks.get(input.connection);
         if (name === 'acp-out') {
           if (!callback) throw fail('unsupported', '请在借用机更新 Friends 和 Magpie，再打开好友 Agent');
-          if (prior) throw refused();
+          if (prior || sessions.reserved(input.connection.toLowerCase())) throw refused();
           mcpLink = { grant: row.id, machine: friend, plugin, callback, channel: peer.channel, scope: peer.scope, signal: both };
           mcpLinks.set(input.connection, mcpLink);
         } else if (!prior || prior.grant !== row.id || prior.machine !== friend || prior.signal.aborted) throw refused();
@@ -644,8 +699,10 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   async function mcpLocal(request, { caller, signal }) {
     const connection = new URL(request.url).searchParams.get('connection');
+    if (caller.delegatedFriend) throw refused();
+    if (sessions.has(connection)) return sessions.localMcp(connection, request, { caller, signal });
     const linked = mcpLinks.get(connection);
-    if (caller.plugin !== linked?.plugin || caller.friend || caller.delegatedFriend || request.method !== 'POST' || !linked || linked.signal.aborted) throw refused();
+    if (caller.plugin !== linked?.plugin || caller.friend || request.method !== 'POST' || !linked || linked.signal.aborted) throw refused();
     const suffix = `/${[linked.channel, linked.scope, BRIDGE, linked.callback].map(encodeURIComponent).join('/')}/streams/mcp`;
     return coda.openStream(ACCORD, 'friend', { suffix, search: '?' + new URLSearchParams({ connection }), body: request.body,
       signal: AbortSignal.any([signal, linked.signal]) });
@@ -658,7 +715,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     self: { 'agents.list': list, 'agents.targets': targets, 'agents.grant': input => manage('grant', input),
       'agents.edit': input => manage('edit-grant', input), 'agents.revoke': input => manage('revoke-grant', input) },
     // 测试与诊断用：此刻正在转的流有几条。
-    streams: () => [...active.values()].reduce((sum, one) => sum + one.size, 0),
+    streams: () => [...active.values()].reduce((sum, one) => sum + one.size, sessions.size()),
     async start() {
       try {
         ({ id: bridgeId, owner } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: {} }));
@@ -677,19 +734,22 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
           handles.push(await coda.handle(BRIDGE, name, (input, ctx) => { manageFrom(ctx); return handler(input); }));
         }
         handles.push(await coda.handle(BRIDGE, 'bind-participant', bindParticipant));
-        for (const name of [...BRIDGE_STREAMS, ...RUNTIME_STREAMS]) handles.push(await coda.stream(BRIDGE, name, (request, ctx) => bridge(name, request, ctx)));
-        handles.push(await coda.stream(BRIDGE, 'mcp', (request, ctx) => {
+        for (const name of [...BRIDGE_STREAMS, ...RUNTIME_STREAMS]) await register(name, (request, ctx) => bridge(name, request, ctx));
+        await register('mcp', (request, ctx) => {
           if (!reverseMcp) throw refused();
           return reverseMcp(request, ctx);
-        }));
-        handles.push(await coda.stream(BRIDGE, 'mcp-local', mcpLocal));
+        });
+        await register('mcp-local', mcpLocal);
+        if (!stopped && onAccord) handles.push(onAccord(onAccordChange));
+        await register('session-v2', sessions.incoming);
       } catch (e) { down = e; throw e; }
-      ready = true;
       if (stopped) return;
+      ready = true;
       await syncSpace();
       ({ listed: lastMachines } = await identity());
       const rows = await store.listAgentGrants();
       for (const row of rows) {
+        if (stopped) return;
         if (row.revokedAt !== undefined) {
           await forget(row);
           continue;
@@ -700,19 +760,23 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         } catch (error) { onError(error); }
       }
       for (const subject of subjectsOf(rows).values()) await syncCatalog(subject);
-      if (onAccord) handles.push(onAccord(onAccordChange));
-      handles.push(await coda.watch(BRIDGE, event => {
+      if (stopped) return;
+      const watchBridge = await coda.watch(BRIDGE, event => {
         if (event.entry?.local) return;
         identity().then(({ roots }) => {
           for (const key of roots) syncCatalog({ kind: 'rootAuthor', key });
         }).catch(onError);
-      }, { scope: 'available' }));
+      }, { scope: 'available' });
+      if (stopped) return void watchBridge?.dispose?.();
+      handles.push(watchBridge);
       await watchAgents();
+      if (stopped) return;
       timer = timers.setInterval(() => { tick().catch(onError); }, pollMs);
       timer?.unref?.();
     },
     stop() {
       stopped = true;
+      sessions.stop();
       for (const held of active.values()) for (const controller of held) controller.abort();
       for (const { controller } of gatewayLinks.values()) controller.abort();
       if (timer) timers.clearInterval(timer);

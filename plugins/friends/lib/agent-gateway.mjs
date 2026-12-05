@@ -153,7 +153,8 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
               if (spec.isolatedOnly === true) continue;
               if (routes.has(id) || proxies.has(id)) continue;
               if (v2) versionedIds.add(id);
-              proxies.set(id, { id, location, ...(agy ? { agent: 'antigravity' } : {}), grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author });
+              proxies.set(id, { id, location, ...(agy ? { agent: 'antigravity' } : {}), grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author,
+                ...(checked.body.subjectKind === 'rootAuthor' ? { root } : {}) });
               found.push({ id, location: v2 ? location : locationOf(name), spec: { agent: agy ? ANTIGRAVITY_PROXY : CLAUDE_PROXY, title: display ?? (agy ? 'Antigravity' : 'Claude'), plugin: 'magpie',
                 defaultModel: '', models: [], modes: [] } });
             }
