@@ -530,12 +530,15 @@ function sessionClock() {
   const scheduled = new Map();
   function add(fn, ms, repeat) {
     const key = Symbol();
-    scheduled.set(key, { fn, at: now + ms, repeat: repeat ? ms : 0 });
+    scheduled.set(key, { fn, at: now + ms, ms, repeat: repeat ? ms : 0 });
     return key;
   }
   return {
     now: () => now,
     size: () => scheduled.size,
+    nextTimeout: maxDelay => Math.min(...[...scheduled.values()]
+      .filter(timer => !timer.repeat && timer.ms <= maxDelay)
+      .map(timer => timer.at - now)),
     timers: {
       setTimeout: (fn, ms) => add(fn, ms, false),
       setInterval: (fn, ms) => add(fn, ms, true),
@@ -1379,7 +1382,7 @@ async function disconnectTrace(t, seed, ending) {
         }
         const event = JSON.parse(Buffer.from(value).toString());
         if (event.type === 'hello' || event.type === 'heartbeat') snapshots.push(event);
-        if (event.type === 'heartbeat') heartbeat = event;
+        if (event.type === 'heartbeat') heartbeat = { event, pull: current.pulls };
         if (event.outSeq) {
           const previous = offered.get(event.outSeq);
           if (previous) {
@@ -1429,21 +1432,32 @@ async function disconnectTrace(t, seed, ending) {
   })().catch(error => { socketFailure = error; });
 
   const runtimeReads = () => h.lend.opened.filter(call => call.method === 'GET');
-  async function until(predicate, description, budget = 0) {
-    for (let turn = 0; turn < 500; turn++) {
+  // The borrower caps retry backoff at 1 s. Request, heartbeat and grace
+  // timers are driven separately by the fault being exercised.
+  const retryDelay = () => h.clock.nextTimeout(1000);
+  async function until(predicate, description, retryBudget = 0) {
+    // Socket delivery and authorization use real I/O. A write callback or an
+    // empty transport queue does not mean the peer has processed the input.
+    const deadline = performance.now() + 2000;
+    while (performance.now() < deadline) {
       await nextTurn();
       if (socketFailure) throw socketFailure;
       if (predicate()) return;
-      // Let in-flight authorization and body work finish before spending retry time.
-      // Carrier reads are separate from the request that attached the carrier.
-      if (budget && exchanges.size === 0 && turn % 5 === 4) {
-        const step = Math.min(budget, 50);
-        h.clock.advance(step);
-        budget -= step;
+      // Only recovery waits drive registered backoff timers. Let a retry's
+      // transport exchange complete before driving another timer.
+      if (retryBudget && exchanges.size === 0) {
+        const delay = retryDelay();
+        if (delay <= retryBudget) {
+          h.clock.advance(delay);
+          retryBudget -= delay;
+        }
       }
     }
-    assert.fail(`did not reach ${description} (sent=${sent.length}, runtime POSTs=${posted.length}, 204s=${confirmed.length}, ` +
-      `local ACP outputs=${received.filter(value => value.acp).length}, last receipt=${JSON.stringify(snapshots.at(-1))})`);
+    const lastRequest = h.requests.at(-1);
+    assert.fail(`did not reach ${description} (time=${h.clock.now()}, sent=${sent.length}, runtime POSTs=${posted.length}, ` +
+      `204s=${confirmed.length}, local ACP outputs=${received.filter(value => value.acp).length}, ` +
+      `exchanges=${exchanges.size}, retry in=${retryDelay()}, carrier=${JSON.stringify(carrier)}, ` +
+      `last request=${lastRequest?.path} ${lastRequest?.params.lane ?? ''}, last receipt=${JSON.stringify(snapshots.at(-1))})`);
   }
   const input = (method = 'session/prompt') => {
     const message = acp(sent.length + 1, method).acp;
@@ -1492,11 +1506,19 @@ async function disconnectTrace(t, seed, ending) {
     return pending;
   }
 
+  async function detached(old) {
+    const request = h.requests.find(request => request.path === '/events' &&
+      Number(request.params.generation) === old.generation);
+    await until(() => !old.active && request.signal.aborted, 'carrier detach');
+    // Abort occurs in the reader's finally. Let that continuation register
+    // the retry timer before moving the clock.
+    await nextTurn();
+  }
+
   async function cut() {
     const old = carrier;
     await old.cut();
-    await until(() => !old.active && h.requests.find(request =>
-      request.path === '/events' && Number(request.params.generation) === old.generation).signal.aborted, 'carrier detach');
+    await detached(old);
     hit.add('carrier detached');
     return old.generation;
   }
@@ -1556,7 +1578,7 @@ async function disconnectTrace(t, seed, ending) {
         hit.add('incomplete ACP withheld');
         changeFrame = 'truncate';
         push(wire.subarray(split), () => hasResult(id));
-        await until(() => !old.active, 'half frame closed the carrier');
+        await detached(old);
         assert.equal(hasResult(id), false);
         await resume(old.generation);
         hit.add('same stream after 204 and truncation');
@@ -1565,11 +1587,10 @@ async function disconnectTrace(t, seed, ending) {
         changeFrame = 'duplicate';
         await input();
         await until(() => hasResult(id) && hit.has('ack lost before lender'), 'unacknowledged output', 1000);
-        const pulls = carrier.pulls;
         h.clock.advance(15_000);
-        await until(() => heartbeat?.inSeq === id, 'heartbeat with missing ACK');
-        assert.equal(heartbeat.ackOutSeq, highest - 1);
-        await until(() => carrier.pulls > pulls || received.some(value => value.error), 'heartbeat processed');
+        await until(() => heartbeat?.event.inSeq === id, 'heartbeat with missing ACK');
+        assert.equal(heartbeat.event.ackOutSeq, highest - 1);
+        await until(() => carrier.pulls > heartbeat.pull || received.some(value => value.error), 'heartbeat processed');
         assert.deepEqual(received.filter(value => value.error), [], 'in-flight ACK must not make a heartbeat terminal');
         hit.add('heartbeat before ACK recovered');
         dropAck = false;
@@ -1681,9 +1702,9 @@ async function disconnectTrace(t, seed, ending) {
       assert.equal(terminal.status, 410);
       assert.deepEqual(await terminal.json(), { streamId: connection, reason: terminalReason, inSeq: confirmed.length });
     }
-    await until(() => closed, 'terminal socket EOF', 2000);
+    await until(() => closed, 'terminal socket EOF');
     await reading;
-    await until(() => h.lending.streams() === 0 && runtime.canceled, 'terminal runtime cleanup', 1000);
+    await until(() => h.lending.streams() === 0 && runtime.canceled, 'terminal runtime cleanup');
     assert.ok(runtime.aborted);
     assert.equal(waiters.size, 0);
     assert.equal(exchanges.size, 0);
