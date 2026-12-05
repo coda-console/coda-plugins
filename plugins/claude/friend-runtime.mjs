@@ -17,9 +17,46 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
 
 let dispose;
 
+function isolatedSlots(coda, settings) {
+  const waiting = new Set();
+  let active = 0, limit;
+  const invalid = () => coda.error('invalid_input', 'claude.maxConcurrent 须为 0 到 64 的整数');
+  function drain() {
+    for (const next of waiting) {
+      if (limit !== null && active >= limit) break;
+      if (limit === null) next.reject(invalid());
+      else { active++; next.resolve(release); }
+      waiting.delete(next);
+    }
+  }
+  function release() { active--; drain(); }
+  function update(settings) {
+    const value = settings['claude.maxConcurrent'];
+    limit = value === undefined || value === 0 ? Infinity
+      : Number.isInteger(value) && value >= 1 && value <= 64 ? value : null;
+    drain();
+  }
+  update(settings);
+  if (limit === null) throw invalid();
+  return { update, limited: () => limit !== Infinity,
+    async acquire(signal) {
+      signal.throwIfAborted();
+      if (limit === null) throw invalid();
+      if (active < limit) { active++; return release; }
+      if (waiting.size >= 64) throw coda.error('conflict', '等待启动的 Claude 隔离会话过多');
+      const next = Promise.withResolvers();
+      const abort = () => { if (waiting.delete(next)) next.reject(signal.reason); };
+      waiting.add(next);
+      signal.addEventListener('abort', abort, { once: true });
+      try { return await next.promise; } finally { signal.removeEventListener('abort', abort); }
+    },
+  };
+}
+
 export async function activate(coda) {
   const sessions = new Map();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
+  const slots = isolatedSlots(coda, await coda.settings.get());
   const { id: runtime } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
   const installed = await coda.stream(KIND, 'session', async (request, { caller, signal }) => {
     if (caller.plugin !== 'friends' || caller.friend) throw fail('forbidden', 'Claude 借用只接本机好友插件');
@@ -104,15 +141,16 @@ export async function activate(coda) {
       if (code !== 0) throw fail('service_unavailable', '无法清理 Claude 原生会话');
       await rm(directory, { recursive: true, force: true });
     },
-    open: options => openIsolated(options, coda.plugin.state),
+    open: options => openIsolated(options, coda.plugin.state, slots),
   });
-  dispose = () => { isolated(); installed.dispose(); cleanup.dispose(); };
+  const settings = coda.settings.onChange(slots.update);
+  dispose = () => { settings.dispose(); isolated(); installed.dispose(); cleanup.dispose(); };
   return runtime;
 }
 
 export function deactivate() { dispose?.(); dispose = undefined; }
 
-async function openIsolated({ directory, signal, stop, forward, idle }, state) {
+async function openIsolated({ directory, signal, stop, forward, idle, authorize }, state, slots) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
@@ -124,6 +162,7 @@ async function openIsolated({ directory, signal, stop, forward, idle }, state) {
   () => session.advanceIsolated());
   const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
     borrowed: { directory, server: { type: 'http', url: router.url }, isolated: {
+      signal, slots, authorize,
       settled: () => idle() && pending.size === 0 && router.idle(),
       suspend: router.suspend, resume: router.resume,
     } }, onEnded: error => stop.abort(error) });

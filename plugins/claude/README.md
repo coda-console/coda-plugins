@@ -2,9 +2,17 @@
 
 Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；资源页的「Claude」显示会话报告的额度，可从 Coda 登录。
 
-**审批模式**：清单最低 `engines.coda: 21`，按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
+**审批模式**：插件要求 `engines.coda: 57`，按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
 
 好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash 由主控执行，Bash 走 Coda 审批。授权和操作入口见 [好友借用 Claude Agent](../magpie/README.md#向好友借用-claude-agent)。
+
+## 隔离借用的休眠和并发
+
+隔离借用的轮次完成后，Claude 空闲且 ACP 回执、MCP 回调和后台工作都已结算时，出借端退出原生 Claude CLI。ACP 留在插件宿主内，外层流每 15 秒发空行保活。下轮用原生历史恢复，沿用会话指令、MCP 定义和主控的本会话审批。休眠期间可以改下轮配置、取消或查执行回执。
+
+在出借机的 Claude 插件设置中，`claude.maxConcurrent` 接受 0–64 的整数，默认 0（不限）。1 GiB VPS 可设 1 或 2。名额涵盖隔离 Claude CLI 的启动和运行，直到子进程退出才释放。启用上限时，初始化完仍在等首轮的会话也可休眠。调低上限会等现有进程退出后再放行排队项。排队按到达顺序，最多 64 个等待启动的会话，队满时拒绝新启动。取消会结算正在排队的 prompt，清理或撤权会退出对应会话的队列。设置不合法时拒绝启动。普通本机会话和旧版好友借用入口沿用各自的运行方式。
+
+隔离借用禁用 `/compact` 和缓存过期前压缩。普通 Claude 会话可继续使用独立的 `claude.idleCompaction` 设置。
 
 ## MCP 配置不进命令行
 

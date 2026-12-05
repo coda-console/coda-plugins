@@ -73,9 +73,12 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
   const out = await coda.stream(KIND, 'runtime-out', async (_request, ctx) => {
     const who = identity(ctx), { participant, connection } = ctx.input;
     const { delegatedFriend, friend } = ctx.caller, peer = delegatedFriend ?? friend;
-    const authorize = () => friendGrant(peer, participant, null, delegatedFriend ? undefined : peer.machine);
+    const authorize = async () => {
+      const current = await friendGrant(peer, participant, null, delegatedFriend ? undefined : peer.machine);
+      if (!current) throw fail('forbidden', '好友没有这份 Agent 授权');
+      return current;
+    };
     const policy = peer && await authorize();
-    if (peer && !policy) throw fail('forbidden', '好友没有这份 Agent 授权');
     const directory = scope(policy?.isolation ? friendIdentity(policy.isolation) : who, participant);
     const previous = active.get(directory);
     if (cleaning.has(directory) || previous && !previous.signal.aborted)
@@ -135,9 +138,10 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
     active.set(directory, run);
     run.native = (async () => {
       await previous?.done;
-      if (delegatedFriend && !await authorize()) throw fail('forbidden', '好友没有这份 Agent 授权');
+      if (delegatedFriend) await authorize();
       signal.throwIfAborted();
-      return open({ directory, stop, signal, forward, idle: () => run.queued === 0 && callbacks.size === 0 });
+      return open({ directory, stop, signal, forward, ...(peer && { authorize }),
+        idle: () => run.queued === 0 && callbacks.size === 0 });
     })();
     const body = new ReadableStream({
       start(controller) {

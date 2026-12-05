@@ -229,7 +229,11 @@ export class ClaudeSession {
         this.current.mode = 'dontAsk';
       }
       const listed = listedModels(this.services, this.env.CODA_PLUGIN_STATE);
-      this.start(resume ? { resume } : { sessionId: this.sessionId });
+      const at = resume ? { resume } : { sessionId: this.sessionId };
+      if (this.pendingInputs) {
+        await this.startIsolated(at, this.borrowed.isolated.signal);
+        this.initialQuery = true;
+      } else this.start(at);
       const initialization = await this.initialized(), served = await listed;
       if (this.phase !== 'starting') throw failure('Claude 会话在初始化时结束', -32001);
       const account = initialization.account;
@@ -266,8 +270,8 @@ export class ClaudeSession {
   // A query of the session, reading a prompt stream of its own: on Claude's own models, or on `model` of a chosen
   // service, which it runs with that service as its API and that model for every role. One started after the session
   // opened goes on with the model, mode and effort chosen.
-  start(at, model) {
-    this.input = new InputStream();
+  start(at, model, signal) {
+    const input = this.input = new InputStream();
     const entry = this.served(model), service = entry && this.services.find(service => service.ref === entry.service);
     const settings = { ...this.launch.settings, ...(this.current.effort ? { effortLevel: this.current.effort } : {}),
       ...(this.current.ultracode === true ? { ultracode: true } : {}),
@@ -281,6 +285,8 @@ export class ClaudeSession {
     this.query = this.sdk.query({ prompt: this.input, options: { ...this.launch, ...at, settings,
       ...(['running', 'waking'].includes(this.phase) ? { permissionMode: this.current.mode, model: entry ? entry.model : this.current.model } : {}),
       ...(this.pendingInputs && { spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
+        signal.throwIfAborted();
+        if (input.ended) throw notRunning();
         const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
         child.stderr.on('data', this.launch.stderr);
         // SDK close drains stdin and ends the transport before the native process necessarily exits.
@@ -288,6 +294,23 @@ export class ClaudeSession {
         return child;
       } }) } });
     this.pump = this.consume(this.query);
+  }
+  async startIsolated(at, signal) {
+    const { slots, authorize } = this.borrowed.isolated;
+    const release = await slots.acquire(signal);
+    try {
+      signal.throwIfAborted();
+      if (authorize) {
+        await authorize();
+        signal.throwIfAborted();
+      }
+    } catch (error) {
+      release();
+      throw error;
+    }
+    this.releaseNative = release;
+    if (this.phase === 'waking') this.borrowed.isolated.resume();
+    this.start(at, undefined, signal);
   }
   async initialized() {
     let timer;
@@ -310,7 +333,9 @@ export class ClaudeSession {
       if (this.transition || this.prompts.size) return;
       if (this.pendingInputs.length && ['sleeping', 'running'].includes(this.phase)) {
         this.transition = this.runIsolatedInput().finally(() => this.isolatedTransitionEnded());
-      } else if (this.phase === 'running' && this.matchedResult && this.execution === 'idle'
+      } else if (this.phase === 'running'
+          && (this.matchedResult && this.execution === 'idle'
+            || this.initialQuery && !this.turning && this.borrowed.isolated.slots.limited())
           && !this.input.queue.length && !this.steering.size && !this.waits.pending && !this.waits.foreground.size && !this.withdrawals.size
           && this.borrowed.isolated.settled()) {
         this.phase = 'parking';
@@ -326,23 +351,23 @@ export class ClaudeSession {
     try {
       if (this.phase === 'sleeping') {
         this.phase = 'waking';
-        this.wakeCancelled = false;
+        const wake = this.wake = new AbortController();
+        const signal = AbortSignal.any([wake.signal, this.borrowed.isolated.signal]);
         const resume = await this.sdk.getSessionInfo(this.sessionId, { dir: this.cwd });
-        if (this.wakeCancelled || this.phase !== 'waking') return;
-        this.borrowed.isolated.resume();
-        this.start(resume ? { resume: this.sessionId } : { sessionId: this.sessionId });
+        signal.throwIfAborted();
+        await this.startIsolated(resume ? { resume: this.sessionId } : { sessionId: this.sessionId }, signal);
         await this.initialized();
         // Configuration can arrive while the CLI initializes or applies its settings.
         let setting;
         do {
           setting = this.setting;
           await setting;
-          if (this.wakeCancelled || this.phase !== 'waking') return;
+          signal.throwIfAborted();
           const { model, effort, ultracode } = this.current;
           await this.query.setModel(model);
           await this.query.applyFlagSettings({ effortLevel: effort, ...(ultracode !== null && { ultracode }) });
         } while (setting !== this.setting);
-        if (this.wakeCancelled || this.phase !== 'waking') return;
+        signal.throwIfAborted();
         this.phase = 'running';
       } else {
         let setting;
@@ -350,14 +375,19 @@ export class ClaudeSession {
       }
       if (this.phase === 'running' && this.pendingInputs.length) {
         const { prompt, resolve, reject } = this.pendingInputs.shift();
+        this.initialQuery = false;
         this.matchedResult = false;
         this.execution = 'running';
         this.sendPrompt(prompt).then(resolve, reject);
       }
     } catch (error) {
-      if (!this.wakeCancelled && this.phase !== 'closing') this.end(this.query, error);
+      if (!this.wake?.signal.aborted && this.phase !== 'closing') {
+        for (const input of this.pendingInputs.splice(0)) input.reject(refused(error));
+        if (this.releaseNative) this.end(this.query, error);
+      }
     } finally {
       if (this.phase === 'waking') await this.parkIsolated();
+      this.wake = null;
     }
   }
   async parkIsolated() {
@@ -368,12 +398,17 @@ export class ClaudeSession {
     if (this.phase !== 'closing') this.phase = 'sleeping';
   }
   async retireIsolatedQuery() {
-    const { query, pump, nativeExit } = this;
+    const { query, pump, nativeExit, releaseNative } = this;
     this.query = null;
+    this.releaseNative = null;
     this.input.close();
-    query?.close();
-    await Promise.all([pump, nativeExit]);
-    this.pump = this.nativeExit = null;
+    try { query?.close(); }
+    finally {
+      await nativeExit;
+      releaseNative?.();
+      await pump;
+      this.pump = this.nativeExit = null;
+    }
   }
   // The model chosen is of another service than the query's (Claude's own, or a chosen service's): the session goes on in a
   // query started for it, resuming what the last one said. Before a turn, as Coda sets a session's model before each.
@@ -489,7 +524,7 @@ export class ClaudeSession {
     if (this.pendingInputs) {
       for (const input of this.pendingInputs.splice(0)) input.resolve({ stopReason: 'cancelled' });
       if (this.phase === 'waking') {
-        this.wakeCancelled = true;
+        this.wake.abort();
         this.query?.close();
       }
       if (this.phase !== 'running' || !this.prompts.size && !this.turning) return;
@@ -649,7 +684,7 @@ export class ClaudeSession {
       }
     } catch (value) { if (this.phase !== 'closing') error = value; }
     // The session ends with its query; one it moved off, for another model's, ends with nothing to say.
-    if (query === this.query && !(this.phase === 'waking' && this.wakeCancelled)) this.end(query, error);
+    if (query === this.query && !this.wake?.signal.aborted) this.end(query, error);
   }
   // The session ends with its query: what waits on it is let go, and the entry told unless it was closing.
   end(query, error) {
@@ -994,6 +1029,7 @@ export class ClaudeSession {
   }
   async closeIsolated() {
     this.phase = 'closing';
+    this.wake?.abort();
     this.borrowed.isolated.suspend();
     for (const input of this.pendingInputs.splice(0)) input.reject(refused(notRunning()));
     for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();

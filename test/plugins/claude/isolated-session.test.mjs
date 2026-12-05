@@ -7,6 +7,12 @@ import { test } from 'node:test';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { fixtureSdk } from './fixture-sdk.mjs';
 
+const unrestricted = {
+  signal: new AbortController().signal,
+  slots: { acquire: async () => () => {}, limited: () => false },
+  resume() {}, suspend() {},
+};
+
 async function until(t, condition) {
   while (!condition()) await delay(5, undefined, { signal: t.signal });
 }
@@ -31,7 +37,7 @@ test('isolated queries wait for their result, idle and settlements, then resume 
   } };
   const session = new ClaudeSession({ sdk, onEnded: () => ends++,
     borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' },
-      isolated: { resume() {}, suspend() {}, settled: () => settled } } });
+      isolated: { ...unrestricted, settled: () => settled } } });
   t.after(async () => { await session.close(); await rm(directory, { force: true, recursive: true }); });
   const notifications = [];
   session.client = { notify: async (method, params) => notifications.push({ method, params }) };
@@ -123,7 +129,7 @@ test('unexpected isolated SDK EOF still ends the ACP session', { timeout: 5000 }
     started.resolve(query);
     return query;
   } }, onEnded: ended.resolve, borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' },
-    isolated: { resume() {}, suspend() {}, settled: () => true } } });
+    isolated: { ...unrestricted, settled: () => true } } });
   t.after(async () => { await session.close(); await rm(directory, { force: true, recursive: true }); });
   await session.open({ cwd: '/project' });
   const query = await started.promise;

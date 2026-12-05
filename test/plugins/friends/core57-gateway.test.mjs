@@ -118,16 +118,19 @@ async function nativeFixture(dir, id = 'gateway-test-agent') {
         async open({ directory, forward, stop, signal }) {
           const participant = basename(directory), connection = addresses.get(participant);
           directories.push(directory);
-          let output;
-          const stream = new ReadableStream({ start(controller) { output = controller; } });
+          let output, cancelledOutput = false;
+          const stream = new ReadableStream({
+            start(controller) { output = controller; },
+            cancel() { cancelledOutput = true; },
+          });
           const answer = (id, result) => output.enqueue({ jsonrpc: '2.0', id, result });
           const done = new Promise(resolve => signal.addEventListener('abort', () => {
             connections.delete(connection);
-            output.close();
+            if (!cancelledOutput) output.close();
             resolve();
           }, { once: true }));
           connections.set(connection, { answer, forward, stop });
-          return { output: stream, done, async send(acp) {
+          return { output: stream, done, emitted() {}, settled() {}, async send(acp) {
             if (acp.method === 'session/prompt') {
               prompts.push({ id: acp.id, connection, session: acp.params.sessionId,
                 text: acp.params.prompt.filter(part => part.type === 'text').map(part => part.text).join(' ') });
