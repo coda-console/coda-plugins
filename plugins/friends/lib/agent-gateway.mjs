@@ -16,14 +16,16 @@
 //   找到就经本机 Accord 的 friend 流开持有机那条桥记录的同名流，查询串照转、另填这份授权的 `grant`（调用方带不进 grant：参数表不收）；
 //   请求体（流式，不整块读进来）、响应体与状态原样转，头照 agent-lending 的 passHeaders（file-out 的 Range 与分段应答的头）；
 //   读的一方取消、调用方走了、对端断了，另一头随之放手。出借端的拒绝（如 conflict）原样抛回。
-// - Coda 的网关只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`，开流时恰为
+// - 旧网关只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`，开流时恰为
 //   `{ machine: 本机 ID }`（Coda 组件以空调用方开流，宿主只补本机 ID；插件带 plugin，客户端带 local 或 device，好友带 friend，别台的 machine 不是本机），
 //   本机 ID 取自宿主写回的网关记录的 owner。别的一律 forbidden。
+// - 隔离网关还接 Core 57 验签后的同空间调用。按定向目录和好友绑定直达实际运行时，保留项目机的参与者、连接和执行签名。
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { BRIDGE, BRIDGE_STREAMS, RUNTIME_STREAMS, WRITES, passHeaders, isClaudeAgent, isAntigravityAgent } from './agent-lending.mjs';
+import { BRIDGE, BRIDGE_STREAMS, RUNTIME, passHeaders, isClaudeAgent, isAntigravityAgent } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
 import { KIND_AGENTS, isAuthor, machineOf, verifyAgents } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
@@ -31,6 +33,7 @@ import { POLL_MS } from './rpc-holder.mjs';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const GATEWAY = 'coda/agent-gateway@1', GATEWAY_KEY = 'local', MAX_TARGETS = 500;
 export const RUNTIME_GATEWAY = 'coda/agent-runtime-gateway@1';
+const RUNTIME_STREAMS = ['runtime-out', 'runtime-in', 'runtime-result'];
 const CLAUDE_PROXY = 'magpie-friend-claude', ANTIGRAVITY_PROXY = 'magpie-friend-antigravity';
 
 const sha256 = text => createHash('sha256').update(text).digest('hex');
@@ -52,7 +55,7 @@ function locationOf(name, agent = '') {
 const revisionOf = targets => sha256(JSON.stringify(targets)).slice(0, 32);
 // 一个目标合不合 catalog 结果的 schema：单独放进一份结果里校验；合规是 null，否则是错在哪。
 const targetProblem = target => pointProblem(AGENT_GATEWAY_PROTOCOL.operations.catalog.result, { targets: [target] }, 'catalog');
-// Core 54 catalog target fields. Validate each signed offer before exposing it to Core.
+// Validate each isolated runtime in the signed v1 offer before exposing it to Core.
 const object = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required, additionalProperties: false });
 const label = { type: 'string', minLength: 1, maxLength: 200 };
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' };
@@ -64,12 +67,16 @@ const offerSchema = object({ v: { const: 1 }, target: uuid, agent: { type: 'stri
   title: label, models: choices, defaultModel: { type: 'string', maxLength: 200 }, efforts: choices, isolated: { const: true }, tiers },
   ['v', 'target', 'agent', 'title', 'models', 'defaultModel', 'efforts', 'isolated']);
 const keysAre = (value, keys) => value !== null && typeof value === 'object' && Object.keys(value).sort().join() === keys;
+// core 只由宿主在同空间跨机验签后写进调用上下文。
+const fromRemoteCore = (caller, keys) => keysAre(caller, keys) && caller.core === true
+  && typeof caller.machine === 'string' && caller.machine.length > 0;
 
 /** `pages`、`onAccord`：网关的翻页读取与 Accord 变化通知。 */
 export function createAgentGateway(coda, { pages, onAccord, timers = globalThis, pollMs = POLL_MS, log = text => console.error(text) } = {}) {
   let stopped = false, timer = null, chain = Promise.resolve(), gatewayId = null, owner = null, runtimeId = null, runtimeOwner = null, written = null, runtimeWritten = null;
   let current = { targets: [], routes: new Map(), proxies: new Map(), runtimeTargets: [], runtimeRoutes: new Map(), revision: revisionOf([]) };
   const handles = [];
+  const runtimeLinks = new Map();
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
 
   // 本机组件：查询带本网关记录作 parent，开流什么也不带；machine 都是本机。
@@ -79,6 +86,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     stream: (caller, machine) => keysAre(caller, 'machine') && caller.machine === machine,
   };
   const refuse = () => fail('forbidden', '借来的 Agent 只给本机 Coda 用');
+  const refuseRuntime = () => fail('forbidden', '隔离网关需要宿主认证的 Core 调用');
 
   // 此刻的目录：目标与各自的去向（持有机、授权号、桥记录、通道）。
   async function compute() {
@@ -97,7 +105,6 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
         const name = titles.get(nick(friend));
         for (const { grant, spec } of checked.body.agents) {
           const id = targetId(record.author, grant), location = locationOf(name, agentName(spec));
-          if (routes.has(id) || proxies.has(id)) continue;
           if (isClaudeAgent(spec) || isAntigravityAgent(spec)) {
             const agy = isAntigravityAgent(spec);
             if (spec.friendMcp === true && spec.title !== undefined && typeof spec.title !== 'string') {
@@ -111,17 +118,19 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
                 const { v, target, ...catalogSpec } = offer;
                 const runtimeTarget = targetId(record.author, `${grant}\0${target}`);
                 if (!runtimeRoutes.has(runtimeTarget)) {
-                  runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: locationOf(name, catalogSpec.title) });
-                  runtimeRoutes.set(runtimeTarget, { grant, target, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope });
+                  runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: locationOf(name, catalogSpec.title),
+                    runtime: { id: target, author: friend.machine } });
+                  runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope });
                 }
               }
+              if (routes.has(id) || proxies.has(id)) continue;
               proxies.set(id, { id, location, ...(agy ? { agent: 'antigravity' } : {}), grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author });
               found.push({ id, location: locationOf(name), spec: { agent: agy ? ANTIGRAVITY_PROXY : CLAUDE_PROXY, title: agy ? 'Antigravity' : 'Claude', plugin: 'magpie',
                 defaultModel: '', models: [], modes: [] } });
             }
             continue;
           }
-          if ([CLAUDE_PROXY, ANTIGRAVITY_PROXY].includes(spec.agent)) continue;
+          if (routes.has(id) || proxies.has(id) || [CLAUDE_PROXY, ANTIGRAVITY_PROXY].includes(spec.agent)) continue;
           const target = { id, location, spec }, problem = targetProblem(target);
           if (problem) { log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式，没有列出：${problem}`); continue; }
           routes.set(id, { grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope });
@@ -163,17 +172,55 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     return { targets: current.targets };
   }
 
-  async function relay(name, request, { input, caller, signal }) {
-    const isolated = RUNTIME_STREAMS.includes(name);
-    if (!fromCoda.stream(caller, isolated ? runtimeOwner : owner)) throw refuse();
-    const { target, ...rest } = input, route = (isolated ? current.runtimeRoutes : current.routes).get(target);
-    if (!route) throw fail('not_found', `好友借给本机的 Agent 里没有目标 ${target}`);
-    const prefix = `/${[route.channel, route.scope, BRIDGE, route.bridge].map(encodeURIComponent).join('/')}/streams/`;
-    const search = `?${new URLSearchParams({ ...rest, grant: route.grant, ...(isolated ? { target: route.target } : {}) })}`;
+  async function forward(name, request, params, { channel, scope }, kind, id, signal) {
+    const suffix = `/${[channel, scope, kind, id].map(encodeURIComponent).join('/')}/streams/${name}`;
+    const search = `?${new URLSearchParams(params)}`;
     const headers = passHeaders(name, 'request', request.headers);
-    const upstream = await coda.openStream(ACCORD, 'friend', { suffix: prefix + name, search, signal,
-      headers, ...(WRITES.has(name) ? { body: request.body } : {}) });
+    const upstream = await coda.openStream(ACCORD, 'friend', { suffix, search, signal, method: request.method, headers,
+      ...(request.body ? { body: request.body } : {}) });
     return new Response(upstream.body, { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) });
+  }
+
+  async function relay(name, request, { input, caller, signal }) {
+    if (!fromCoda.stream(caller, owner)) throw refuse();
+    const { target, ...rest } = input, route = current.routes.get(target);
+    if (!route) throw fail('not_found', `好友借给本机的 Agent 里没有目标 ${target}`);
+    return forward(name, request, { ...rest, grant: route.grant }, route, BRIDGE, route.bridge, signal);
+  }
+
+  async function runtimeRelay(name, request, { input, caller, signal }) {
+    if (stopped || !(fromCoda.stream(caller, runtimeOwner) || fromRemoteCore(caller, 'core,machine')))
+      throw refuseRuntime();
+    const { target, ...params } = input, { connection } = params, machine = caller.machine;
+    const link = runtimeLinks.get(connection), route = current.runtimeRoutes.get(target);
+    if (name === 'runtime-in' && (!link || link.machine !== machine || link.target !== target
+      || link.signal.aborted || !isDeepStrictEqual(link.route, route))) throw refuse();
+    if (!route) throw fail('not_found', `好友借给本机的 Agent 里没有目标 ${target}`);
+    const accord = await coda.get(ACCORD);
+    const bound = accord.status.friends.some(friend => statusOf(friend) === 'bound' && friend.machine === route.author
+      && friend.node === route.channel && friend.scope === route.scope);
+    if (!bound) throw refuse();
+    // 实际出借方复查授权并核验执行凭证。回查按原绑定寻址，不依赖活连接。
+    const open = lifetime => forward(name, request, params, route, RUNTIME, route.target, lifetime);
+    signal.throwIfAborted();
+    if (name === 'runtime-result') return open(signal);
+
+    if (name === 'runtime-in') {
+      const lifetime = AbortSignal.any([signal, link.signal]);
+      lifetime.throwIfAborted();
+      return open(lifetime);
+    }
+    if (stopped || runtimeLinks.has(connection)) throw refuse();
+    const stop = new AbortController(), lifetime = AbortSignal.any([signal, stop.signal]);
+    runtimeLinks.set(connection, { machine, target, route, stop, signal: lifetime });
+    const release = () => { runtimeLinks.delete(connection); stop.abort(); };
+    try {
+      const response = await open(lifetime);
+      if (!response.body || response.status !== 200) { release(); return response; }
+      const { readable, writable } = new TransformStream();
+      response.body.pipeTo(writable, { signal: lifetime }).catch(() => {}).finally(release);
+      return new Response(readable, response);
+    } catch (error) { release(); throw error; }
   }
 
   return {
@@ -184,10 +231,12 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       handles.push(await coda.handle(GATEWAY, 'catalog', catalog));
       for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(GATEWAY, name, (request, ctx) => relay(name, request, ctx)));
       handles.push(await coda.handle(RUNTIME_GATEWAY, 'catalog', (_input, { caller }) => {
-        if (!fromCoda.query(caller, RUNTIME_GATEWAY, runtimeId, runtimeOwner)) throw refuse();
+        if (!(fromCoda.query(caller, RUNTIME_GATEWAY, runtimeId, runtimeOwner)
+          || fromRemoteCore(caller, 'core,machine') || fromRemoteCore(caller, 'core,machine,parent')))
+          throw refuseRuntime();
         return { targets: current.runtimeTargets };
       }));
-      for (const name of RUNTIME_STREAMS) handles.push(await coda.stream(RUNTIME_GATEWAY, name, (request, ctx) => relay(name, request, ctx)));
+      for (const name of RUNTIME_STREAMS) handles.push(await coda.stream(RUNTIME_GATEWAY, name, (request, ctx) => runtimeRelay(name, request, ctx)));
       if (onAccord) handles.push(onAccord(() => refresh()));
       await refresh();
       timer = timers.setInterval(refresh, pollMs);
@@ -197,6 +246,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       stopped = true;
       if (timer) timers.clearInterval(timer);
       timer = null;
+      for (const { stop } of runtimeLinks.values()) stop.abort();
       for (const one of handles.splice(0)) one?.dispose?.();
     },
   };

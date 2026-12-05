@@ -1,0 +1,411 @@
+// The space node is a loopback fixture. HTTP ingress, attestation, directory sync, plugin hosts,
+// project sessions, reverse MCP and execution receipts run on the pinned Core.
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { Readable } from 'node:stream';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { writeFrames } from '@coda-console/protocol/frames';
+import { RUNTIME_GATEWAY, targetId } from '../../../plugins/friends/lib/agent-gateway.mjs';
+import { RUNTIME } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { agentsRecord } from '../../../plugins/friends/lib/rpc-format.mjs';
+
+const pin = 'f00cc14497d3ac39f40071d3b72e37a91d968735';
+const core = process.env.FRIENDS_CORE57_BACKEND;
+const friendsPath = fileURLToPath(new URL('../../../plugins/friends', import.meta.url));
+const scope = 'coda-space/shared-friends-test';
+const kind = RUNTIME_GATEWAY;
+const model = 'fixture-model';
+const ndjson = { 'content-type': 'application/x-ndjson' };
+
+async function listen(server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return 'http://127.0.0.1:' + server.address().port;
+}
+
+async function answered(response) {
+  if (response.ok) return response;
+  const { error } = await response.json();
+  throw Object.assign(new Error(error.message), error);
+}
+
+async function nativeFixture(dir) {
+  await mkdir(dir);
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'gateway-test-agent', version: '1.0.0', main: 'main.mjs', engines: { coda: 56 },
+    uses: { [kind]: ['runtime'] },
+    contributes: {
+      protocolImplementations: [RUNTIME],
+      friendStreams: [{ kind: RUNTIME, streams: ['runtime-out', 'runtime-in', 'runtime-result'] }],
+      agents: [{ id: 'claude-sdk', displayName: 'Fixture', command: 'true', modes: { safe: [], default: 'manual', manual: 'review-writes', auto: null, full: null }, icon: { light: 'icon.pdf', template: true } }],
+    },
+  }));
+  await writeFile(join(dir, 'icon.pdf'), '%PDF-1.4\n%%EOF\n');
+  await writeFile(join(dir, 'main.mjs'), `
+    export async function activate(coda) {
+      const kind = '${RUNTIME}', connections = new Map(), prompts = [], replies = new Map(), cancelled = [];
+      const send = (connection, frame) => connections.get(connection).enqueue(frame);
+      coda.protocols.register(kind, 'execution-grant', ({ caller }) => caller.friend?.rootAuthor
+        ? { id: 'fixture', from: 0, to: 100, limit: 20 } : null);
+      coda.protocols.register('fixture', 'publish', () => coda.put({ kind, key: 'native' }, {
+        spec: { agent: 'claude-sdk', title: 'Shared friend', models: [{ id: '${model}' }], defaultModel: '${model}',
+          efforts: [], platform: 'fixture', isolated: true }, status: {},
+      }));
+      coda.protocols.register('fixture', 'control', ({ callback, end, drop } = {}) => {
+        const prompt = prompts.find(p => p.id === (callback?.id ?? end ?? drop));
+        if (callback) send(prompt.connection, { mcp: callback.key, request: { method: 'POST', server: 'workspace',
+          body: JSON.stringify({ jsonrpc: '2.0', id: callback.key, method: 'tools/call',
+            params: { name: callback.name, arguments: callback.args } }) } });
+        if (end) send(prompt.connection, { acp: { jsonrpc: '2.0', id: end, result: { stopReason: 'end_turn' } } });
+        if (drop) connections.get(prompt.connection).close();
+        return { prompts, replies: [...replies], cancelled };
+      });
+      coda.protocols.register('fixture', 'unauthorized', async ({ record, name, search }) => {
+        try {
+          if (name === 'catalog') await coda.query(record, name, {});
+          else {
+            const response = await coda.openStream(record, name, {
+              search, ...(name === 'runtime-out' ? {} : { body: '\\n' }),
+              headers: { 'coda-core-origin': 'forged', 'coda-stream-origin': 'forged' },
+            });
+            await response.body?.cancel();
+          }
+        } catch (error) { return error.code; }
+        return 'accepted';
+      });
+      await coda.stream(kind, 'runtime-out', (_request, { input, signal }) =>
+        new Response(coda.frames.write(new ReadableStream({
+          start(output) {
+            connections.set(input.connection, output);
+            signal.addEventListener('abort', () => connections.delete(input.connection), { once: true });
+            output.enqueue({ ready: true });
+          },
+        }))));
+      await coda.stream(kind, 'runtime-in', async (request, { input }) => {
+        const { connection } = input;
+        for await (const frame of coda.frames.read(request.body)) {
+          if (frame.mcpResult) { replies.set(frame.mcpResult, JSON.parse(frame.result.body)); continue; }
+          const { acp } = frame;
+          if (acp?.method === 'session/prompt') {
+            prompts.push({ id: acp.id, connection, session: acp.params.sessionId, text: acp.params.prompt.filter(part => part.type === 'text').map(part => part.text).join('\\n') });
+          } else if (acp?.method === 'session/cancel') {
+            cancelled.push(connection);
+            const { id } = prompts.findLast(p => p.connection === connection);
+            send(connection, { acp: { jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } } });
+          } else if (acp?.id) {
+            const models = { currentModelId: '${model}', availableModels: [{ modelId: '${model}', name: 'Fixture' }] };
+            const result = acp.method === 'initialize' ? { protocolVersion: 1, agentCapabilities: { loadSession: true } }
+              : acp.method === 'session/new' ? { sessionId: connection, models } : { models };
+            send(connection, { acp: { jsonrpc: '2.0', id: acp.id, result } });
+          }
+        }
+        return new Response(null, { status: 204 });
+      });
+    }
+  `);
+}
+
+test('pinned Core 57 shares the Friends original gateway across two project machines', { skip: !core, timeout: 30_000 }, async t => {
+  assert.equal(execFileSync('git', ['-C', core, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), pin);
+  const load = path => import(pathToFileURL(join(core, path)).href);
+  const [{ start }, { productServer }, { crossingOf }, { readPlugin }, { generateIdentity, signBinding, signCert },
+    { ContractError }, { API_LEVEL }, { until }] = await Promise.all([
+    'test/server.mjs', 'src/transport/http.mjs', 'src/crossing/index.mjs', 'src/components/plugins/plugin-rules.mjs',
+    'src/domain/accord.mjs', 'src/domain/errors.mjs', 'src/components/plugins/plugin-extensions.mjs', 'test/until.mjs',
+  ].map(load));
+  assert.equal(API_LEVEL, 57);
+
+  const dir = await mkdtemp(join(tmpdir(), 'friends-core57-'));
+  const hosts = [], servers = [];
+  t.after(async () => {
+    for (const server of servers) { server.closeAllConnections(); server.close(); }
+    await Promise.all(hosts.map(host => host.close({ stopSessions: true })));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const fixturePath = join(dir, 'fixture');
+  await nativeFixture(fixturePath);
+  const actual = () => readPlugin(friendsPath, { kind: 'builtin' });
+  const fixture = () => readPlugin(fixturePath, { kind: 'builtin' });
+  const now = 2, identity = generateIdentity();
+  async function boot(name, plugins = []) {
+    const host = await start({ root: join(dir, name), now: () => now, space: false,
+      plugins: { catalog: new Map(plugins.map(plugin => [plugin.id, plugin])) } });
+    hosts.push(host);
+    const { service, store, connection } = host;
+    store.now = service.now;
+    assert.equal(store.schemaVersion(), 277);
+    service.friends.friendScope = () => scope;
+    const api = async (path, value) => (await answered(await fetch(`http://127.0.0.1:${connection.port}${path}`, {
+      method: value === undefined ? 'GET' : 'POST',
+      headers: { authorization: `Bearer ${connection.token}`, 'content-type': 'application/json' },
+      body: value === undefined ? undefined : JSON.stringify(value),
+    }))).json();
+    return { service, store, api, connection, name, id: service.serviceID };
+  }
+  const [lender, hub, a, b] = await Promise.all([
+    boot('lender', [actual(), fixture()]), boot('hub', [actual()]), boot('project-a', [fixture()]), boot('project-b', [actual()]),
+  ]);
+  const space = [hub, a, b], peers = new Map(), serversById = new Map(), offline = new Set(), forwarded = [], wire = new Map();
+  const friend = node => ({ friend: true, node, device: 'node:' + node, scope });
+  function bind(receiver, sender, node, cert) {
+    const machine = sender.service.friends.identity;
+    receiver.service.friends.acceptBinding(friend(node), {
+      binding: signBinding({ author: cert ? identity.author : machine.author, id: node, version: now, scope, endpoint: node, cert }, machine.privateKey),
+    });
+  }
+  const certOf = machine => signCert({ key: machine.service.friends.identity.author, from: 0, until: 100 }, identity.privateKey);
+  function link(machine) {
+    const node = machine.name;
+    peers.set(machine.id, node);
+    bind(machine, lender, lender.name);
+    bind(lender, machine, node, certOf(machine));
+  }
+  for (const machine of space) machine.service.friends.setCert({ root: identity.author, cert: certOf(machine) });
+  const localUrl = async (machine, admit) => {
+    const server = productServer(machine.service, {}, admit);
+    servers.push(server);
+    return listen(server);
+  };
+  const friendURL = await localUrl(lender, req => {
+    const node = req.headers['test-node'];
+    assert.ok([...peers.values()].includes(node));
+    return friend(node);
+  });
+  const intruder = await localUrl(hub, req => ({
+    stranger: { backend: 'stranger', device: 'backend:stranger', space: scope },
+    client: { device: 'client' },
+    'other-space': { backend: req.headers['test-sender'], device: 'backend:' + req.headers['test-sender'], space: 'other-space' },
+    'valid-peer': { backend: req.headers['test-sender'], device: 'backend:' + req.headers['test-sender'], space },
+    friend: friend('unbound'),
+  })[req.headers['test-node']]);
+  for (const machine of space) {
+    const { service, id } = machine;
+    service.directoryRecords.own('machines', () => [{ name: id, spec: { name: machine.name, delegationKey: service.friends.delegationKey() } }]);
+    serversById.set(id, await localUrl(machine, req => {
+      const backend = req.headers['test-node'];
+      assert.ok(space.some(peer => peer.id === backend && backend !== id));
+      return { backend, device: 'backend:' + backend, space: scope };
+    }));
+    const request = async ({ owner }, path, options) => {
+      if (offline.has(owner)) throw new ContractError('peer_offline', 'original gateway offline');
+      const { method, headers, body, signal } = options;
+      if (owner === hub.id && headers?.['coda-core-origin'])
+        wire.set(path.split('?')[0], { id, path, method, claim: headers['coda-core-origin'], ...(path === '/v1/calls' ? { body } : {}) });
+      return answered(await fetch(serversById.get(owner) + path, {
+        method, headers: { ...headers, 'test-node': id }, body, signal, ...(body ? { duplex: 'half' } : {}),
+      }));
+    };
+    service.crossingModule = crossingOf({
+      backends: async () => space.map(({ id: owner, name }) => ({ owner, name })),
+      exchange: async (method, holder, path, { body, headers, signal }) => (await request(holder, path, {
+        method, body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...headers }, signal,
+      })).json(),
+      open: request,
+      async call(method, path, { body } = {}) {
+        if (path === '/status') return { node: peers.get(id) };
+        if (path === '/peers') return { peers: [{ node: lender.name, ip: '100.64.0.4' }] };
+        assert.equal(path, '/dial/100.64.0.4/v1/directory');
+        return (await answered(await fetch(friendURL + '/v1/directory', { method, headers: { 'test-node': peers.get(id) }, body: JSON.stringify(body) }))).json();
+      },
+      async fetch(path, { method, body, signal, headers }) {
+        const prefix = '/dial/100.64.0.4';
+        assert.ok(path.startsWith(prefix + '/'));
+        const route = path.slice(prefix.length);
+        forwarded.push({ id, route });
+        const response = await answered(await fetch(friendURL + route, { method, body, signal,
+          headers: { ...headers, 'test-node': peers.get(id) }, ...(body ? { duplex: 'half' } : {}) }));
+        return { status: response.status, headers: Object.fromEntries(response.headers),
+          stream: response.body ? Readable.fromWeb(response.body) : Readable.from([]) };
+      },
+    }, (owner, subject) => service.friends.coreClaim(owner, subject, id));
+  }
+  const control = (args = {}) => lender.service.views.pluginHost.contribute('gateway-test-agent', 'fixture', 'control', args);
+  await Promise.all([lender.service.plugins.install('gateway-test-agent'), lender.service.plugins.install('friends'),
+    a.service.plugins.install('gateway-test-agent')]);
+  const { id: providerId } = await lender.service.views.pluginHost.contribute('gateway-test-agent', 'fixture', 'publish', {});
+  const author = lender.service.friends.identity.author, grant = randomUUID(), bridge = randomUUID();
+  const target = targetId(author, grant + '\0' + providerId);
+  const offer = { v: 1, target: providerId, agent: 'claude-sdk', title: 'Shared friend', models: [{ id: model }], defaultModel: model, efforts: [], isolated: true,
+    tiers: { safe: [], manual: 'review-writes', auto: null, full: null, default: 'manual' } };
+  async function installGateway(machine) {
+    link(machine);
+    lender.service.friends.publish({ ...agentsRecord({
+      holder: author, grantee: machine.service.friends.identity.author, bridge,
+      agents: [{ grant, spec: { agent: 'claude-sdk', plugin: 'claude', friendMcp: true, isolatedRuntime: offer } }],
+    }), signer: 'machine', plugin: 'friends' });
+    await machine.service.plugins.install('friends');
+    return until(() => machine.service.protocols.list(kind)[0], 'Friends original record');
+  }
+
+  const original = await installGateway(hub);
+  const record = { kind, id: original.id };
+  await Promise.all(space.map(({ service }) => service.recordDirectoryHost.follow()));
+  const catalog = (machine, owner = hub.id, ref = record) =>
+    machine.service.protocolCalls.query(ref, 'catalog', {}, randomUUID(), { parent: ref, owner }).then(({ result }) => result);
+  const gatewayOffer = async machine => (await catalog(machine)).targets.find(item => item.id === target);
+  await until(() => gatewayOffer(hub), 'signed offer on its original gateway');
+  for (const machine of [a, b]) {
+    const projection = await until(() => machine.service.protocolMirror.copy(kind, original.id), 'Friends gateway projection');
+    await until(() => hub.service.callKernelHost.delegationKeyOf(machine.id) === machine.service.friends.delegationKey(), 'project Core verification key');
+    assert.deepEqual((await gatewayOffer(machine))?.runtime, { id: providerId, author });
+    assert.equal(machine.service.protocols.get(kind, original.id), null);
+    assert.equal(projection.owner, hub.id);
+    await until(() => machine.service.agentResources.listed().some(entry => entry.gateway === original.id), 'signed Friends catalog');
+  }
+  const { stdout } = await promisify(execFile)(process.execPath, [join(core, 'src/adapters/coda/plugin-check.mjs'),
+    a.service.mcpSocket, 'check', friendsPath, '--manifest', '--json']);
+  const realCheck = JSON.parse(stdout);
+  assert.equal(realCheck.ok, true, realCheck.text);
+  t.diagnostic('Core 57 plugin_check: ' + JSON.stringify(realCheck.summary));
+
+  const agent = 'claude-sdk';
+  for (const machine of [a, b]) {
+    const work = join(dir, machine.name + '-work');
+    await mkdir(work);
+    await writeFile(join(work, 'source.txt'), machine.name);
+    machine.work = work;
+    machine.project = await machine.api('/v1/projects', { name: machine.name, path: work });
+  }
+  const first = (machine, text = machine.name) => machine.api('/v1/threads', { requestId: randomUUID(), projectId: machine.project.id, agent,
+    settings: { agentTarget: target, mode: 'review-writes' }, checkout: { kind: 'original' }, text });
+  const next = (machine, thread, text) => machine.api(`/v1/threads/${thread.id}/messages`, { requestId: randomUUID(), text });
+  const promptAt = (machine, input, text) => until(async () => {
+    const found = (await control()).prompts.find(p => p.text.endsWith(text));
+    const operation = machine.store.operation(input.operation.requestId);
+    if (!found) assert.ok(!['failed', 'unknown'].includes(operation.stage), JSON.stringify(operation));
+    return found;
+  }, 'prompt ' + text);
+  const stage = (machine, input, expected) => until(() => machine.store.operation(input.operation.requestId).stage === expected,
+    () => JSON.stringify(machine.store.operation(input.operation.requestId)));
+  const [inputA, inputB] = await Promise.all([first(a), first(b)]);
+  const runs = await Promise.all([[a, inputA], [b, inputB]].map(async ([machine, input]) => {
+    const prompt = await promptAt(machine, input, machine.name), { thread } = input;
+    const binding = machine.store.participant(thread.participantId).binding;
+    assert.deepEqual(binding, { version: 1, mode: 'remote-mcp', agent, target,
+      provider: { kind: 'gateway', gateway: original.id, machine: hub.id }, runtime: { id: providerId, author } });
+    const callback = async (name, args) => {
+      const key = randomUUID();
+      await control({ callback: { id: prompt.id, key, name: 'workspace__' + name, args } });
+      return () => until(async () => new Map((await control()).replies).get(key), 'MCP reply ' + key);
+    };
+    const read = await callback('read_file', { path: 'source.txt' });
+    assert.equal((await read()).result.content[0].text, machine.name);
+    const write = await callback('write_file', { path: 'draft.txt', text: machine.name });
+    const request = await until(() => machine.store.one("SELECT id FROM requests WHERE thread_id = ? AND kind = 'permission' AND state = 'pending'", thread.id),
+      'approval ' + machine.name);
+    for (const peer of [lender, ...space].filter(peer => peer !== machine)) {
+      assert.equal(peer.store.one('SELECT id FROM requests WHERE id = ?', request.id), null);
+      assert.equal(peer.store.one('SELECT id FROM threads WHERE id = ?', thread.id), null);
+    }
+    await assert.rejects(readFile(join(machine.work, 'draft.txt')), { code: 'ENOENT' });
+    await machine.api(`/v1/threads/${thread.id}/requests/${request.id}`,
+      { submissionId: randomUUID(), answer: { outcome: { outcome: 'selected', optionId: 'allow' } } });
+    assert.equal(Boolean((await write()).result.isError), false);
+    assert.equal(await readFile(join(machine.work, 'draft.txt'), 'utf8'), machine.name);
+    return { machine, input, prompt, binding };
+  }));
+
+  await assert.rejects(b.service.protocolCalls.open(record, 'runtime-in', { method: 'POST', owner: hub.id,
+    search: '?' + new URLSearchParams({ target, connection: runs[0].prompt.connection }), headers: ndjson,
+    signal: new AbortController().signal, caller: {}, body: writeFrames([{ probe: true }]),
+  }), { code: 'forbidden' });
+  const cancelPath = `/v1/threads/${inputA.thread.id}/cancel`;
+  const { fingerprint } = await a.api(cancelPath);
+  await a.api(cancelPath, { fingerprint });
+  await until(async () => (await control()).cancelled.length === 1, 'native cancellation');
+  assert.deepEqual((await control()).cancelled, [runs[0].prompt.connection]);
+  await until(() => a.store.turn(a.store.input(inputA.input.id).turnId).stopReason === 'cancelled', 'project cancellation receipt');
+  assert.notEqual(b.store.operation(inputB.operation.requestId).stage, 'unknown');
+  await control({ drop: runs[1].prompt.id });
+  await stage(b, inputB, 'unknown');
+  assert.notEqual(a.store.operation(inputA.operation.requestId).stage, 'unknown');
+
+  const alternate = await installGateway(b);
+  const alternateRef = { kind, id: alternate.id };
+  const choices = machine => machine.service.agentResources.listed().filter(row => row.agentTarget === 'coda://agents/' + target);
+  await until(() => choices(b)[0]?.gateway === alternate.id && a.service.protocolMirror.copy(kind, alternate.id), 'alternate gateway');
+  await until(() => a.service.agentResources.gateways.get(alternate.id)?.targets.length, 'alternate authenticated catalog');
+  assert.deepEqual(choices(b).map(row => row.gateway), [alternate.id]);
+  assert.deepEqual(choices(a).map(row => row.gateway), [hub.id < b.id ? original.id : alternate.id]);
+  assert.deepEqual((await catalog(b, b.id, alternateRef)).targets[0].runtime, { id: providerId, author });
+  assert.equal(b.service.agentResources.runtimeTarget(runs[1].binding).gateway, original.id);
+
+  const execution = { providerId, executionId: runs[1].prompt.id };
+  const usage = { kind: 'coda/usage@1', id: 'local' };
+  const lookup = refresh => b.service.protocolCalls.query(usage, 'execution',
+    { ...execution, refresh }, randomUUID(), { parent: usage }).then(({ result }) => result.fact);
+  assert.equal((await lookup(false)).state, 'pending');
+  offline.add(hub.id);
+  await assert.rejects(lookup(true), { code: 'peer_offline' });
+  const savedThread = b.store.thread(inputB.thread.id);
+  await assert.rejects(b.service.agentRun(savedThread, b.store.checkout(savedThread.checkoutId)), { code: 'peer_offline' });
+  offline.delete(hub.id);
+  assert.equal((await lookup(true)).state, 'unknown');
+  const resumeAt = forwarded.length;
+  const resumed = await next(b, inputB.thread, 'resumed');
+  const resumedPrompt = await promptAt(b, resumed, 'resumed');
+  assert.equal(resumedPrompt.session, runs[1].prompt.session);
+  assert.ok(forwarded.length > resumeAt);
+  assert.ok(forwarded.slice(resumeAt).every(call => call.id === hub.id));
+  assert.deepEqual(b.store.participant(inputB.thread.participantId).binding, runs[1].binding);
+  await control({ end: resumedPrompt.id });
+  await stage(b, resumed, 'completed');
+
+  const fresh = await first(b, 'new through local gateway');
+  const freshPrompt = await promptAt(b, fresh, 'new through local gateway');
+  assert.equal(b.store.participant(fresh.thread.participantId).binding.provider.gateway, alternate.id);
+  await control({ end: freshPrompt.id });
+  await stage(b, fresh, 'completed');
+
+  const participant = randomUUID(), connection = randomUUID();
+  const addresses = { 'runtime-out': { participant, connection }, 'runtime-in': { connection },
+    'runtime-result': { participant, executionId: randomUUID() } };
+  const before = forwarded.length;
+  const ordinary = (name, search) => a.service.views.pluginHost.contribute('gateway-test-agent', 'fixture', 'unauthorized', { record, name, search });
+  assert.equal(await ordinary('catalog'), 'forbidden');
+  for (const [name, address] of Object.entries(addresses)) {
+    const search = '?' + new URLSearchParams({ target, ...address });
+    assert.equal(await ordinary(name, search), 'forbidden');
+    const path = `/v1/records/${kind}/${record.id}/streams/${name}`;
+    const response = await fetch(`http://127.0.0.1:${a.connection.port}` + path + search, {
+      method: name === 'runtime-out' ? 'GET' : 'POST',
+      headers: { authorization: `Bearer ${a.connection.token}`, 'coda-core-origin': 'forged' },
+      ...(name === 'runtime-out' ? {} : { body: '{}\n' }),
+    });
+    assert.equal((await response.json()).error.code, 'forbidden');
+  }
+  assert.deepEqual([...wire.keys()].map(path => path.split('/').at(-1)).sort(),
+    ['calls', 'runtime-in', 'runtime-out', 'runtime-result']);
+  for (const { id, path, method, body, claim } of wire.values()) {
+    const catalog = path === '/v1/calls';
+    const send = (node, header, destination = path, content = body) => fetch(intruder + destination, {
+      method, body: method === 'GET' ? undefined : content ?? '{}\n',
+      headers: { 'test-node': node, 'test-sender': id, ...(catalog ? { 'content-type': 'application/json' } : ndjson),
+        ...(header ? { 'coda-core-origin': header } : {}) },
+    });
+    for (const node of ['stranger', 'client', 'other-space', 'friend']) {
+      const response = await send(node, claim);
+      assert.ok(!response.ok, node + ' reached ' + path);
+      await response.body?.cancel();
+    }
+    const signed = JSON.parse(Buffer.from(claim, 'base64url'));
+    const corrupt = Buffer.from(JSON.stringify({ ...signed, signature: '0'.repeat(128) })).toString('base64url');
+    for (const header of [undefined, corrupt]) {
+      const response = await send('valid-peer', header);
+      assert.equal((await response.json()).error.code, 'forbidden');
+    }
+    const spoof = catalog
+      ? await send('valid-peer', claim, path, JSON.stringify({ ...JSON.parse(body), caller: { core: true, machine: id } }))
+      : await send('valid-peer', claim, path + '&core=true&machine=' + encodeURIComponent(id));
+    assert.ok(!spoof.ok, 'self-reported caller reached ' + path);
+    await spoof.body?.cancel();
+  }
+  assert.equal(forwarded.length, before);
+});

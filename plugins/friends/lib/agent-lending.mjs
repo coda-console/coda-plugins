@@ -36,7 +36,7 @@ export const RUNTIME_STREAMS = ['runtime-out', 'runtime-in'];
 const runtimeKind = plugin => `${plugin}/friend-runtime@1`;
 // 桥的六条流；请求方带请求体的三条（write 形状）。
 export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out']);
-export const WRITES = new Set(['acp-in', 'project-in', 'attachment-in', 'runtime-in']);
+export const WRITES = new Set(['acp-in', 'project-in', 'attachment-in', 'runtime-in', 'runtime-result']);
 // 一条流照转的头（好友桥与借用端网关共用）：请求头带过去、应答头带回来，没有的不带。有请求体的带 content-type；
 // file-out 认 Range：请求的 Range 带过去，应答的状态由调用方照抄，分段应答的头一并带回。
 const REQUEST_HEADERS = { 'file-out': ['range'] }, RESPONSE_HEADERS = { 'file-out': ['content-type', 'content-range', 'content-length', 'accept-ranges'] };
