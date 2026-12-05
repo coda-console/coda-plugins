@@ -2,7 +2,7 @@
 
 Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；资源页的「Claude」显示会话报告的额度，可从 Coda 登录。
 
-**审批模式**：插件要求 `engines.coda: 57`，按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
+**审批模式**：按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
 
 好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash 由主控执行，Bash 走 Coda 审批。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
 
@@ -12,7 +12,9 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 在出借机的 Claude 插件设置中，`claude.maxConcurrent` 接受 0–64 的整数，默认 0（不限）。1 GiB VPS 可设 1 或 2。名额涵盖隔离 Claude CLI 的启动和运行，直到子进程退出才释放。启用上限时，初始化完仍在等首轮的会话也可休眠。调低上限会等现有进程退出后再放行排队项。排队按到达顺序，最多 64 个等待启动的会话，队满时拒绝新启动。取消会结算正在排队的 prompt，清理或撤权会退出对应会话的队列。设置不合法时拒绝启动。普通本机会话和旧版好友借用入口沿用各自的运行方式。
 
-出借插件启动后用本机的 Claude 登录短暂读取可用模型及默认项，退出探测进程后发布目录。探测占用同一并发名额，不发送提示词。暂时读不到目录时仍可按默认配置借用，成功启动借用会话后会补齐目录。
+出借插件启动后用本机的 Claude 登录短暂读取可用模型、默认模型和各模型支持的推理强度，退出探测进程后发布目录。借用者可以选择该模型支持的档位或保留「模型默认」。探测占用同一并发名额，不发送提示词。暂时读不到目录时仍可按默认配置借用，成功启动借用会话后会补齐目录。
+
+Claude 1.23.3 要求 Core 59。旧版 Core 上已安装的 Claude 1.23.2 可继续使用。升级出借端前，先让借用端与转发网关生效 Core 59 和 Friends 0.27.5 或更新版。
 
 隔离借用禁用 `/compact` 和缓存过期前压缩。普通 Claude 会话可继续使用独立的 `claude.idleCompaction` 设置。
 

@@ -24,9 +24,11 @@ const namedModesCore = process.env.FRIENDS_CORE58_NAMED_MODES_BACKEND;
 const core58 = namedModesCore ?? process.env.FRIENDS_CORE58_BACKEND;
 const core = core59 ?? core58 ?? process.env.FRIENDS_CORE57_BACKEND;
 const agy = core59 && process.platform === 'darwin' && process.env.CODA_TEST_AGY;
+const realClaude = core59 && process.env.CODA_TEST_REAL_CLAUDE === '1';
 const level = core59 ? 59 : core58 ? 58 : 57;
-const pin = core59 ? 'f7fb1f24e5708ce85e3b6d5e0c095002dac81a43' : namedModesCore ? '6af79d8d80f2f39e7dd29858a85a2b861ce3917f' : core58 ? 'cad2937556871c41f23d854ab514864f8709301c' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
+const pin = core59 ? '48056bb128975d9f7842379e5d383276889cdaa3' : namedModesCore ? '6af79d8d80f2f39e7dd29858a85a2b861ce3917f' : core58 ? 'cad2937556871c41f23d854ab514864f8709301c' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
 const friendsPath = fileURLToPath(new URL('../../../plugins/friends', import.meta.url));
+const claudePath = fileURLToPath(new URL('../../../plugins/claude', import.meta.url));
 const scope = 'coda-space/shared-friends-test';
 const kind = RUNTIME_GATEWAY;
 const model = 'fixture-model';
@@ -49,6 +51,94 @@ async function answered(response) {
   if (response.ok) return response;
   const { error } = await response.json();
   throw Object.assign(new Error(error.message), error);
+}
+
+function claudeMessages(requests) {
+  return createServer(async (req, res) => {
+    if (req.method !== 'POST' || !req.url.startsWith('/v1/messages')) return res.writeHead(200).end();
+    const request = await new Response(req).json();
+    const message = { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', model: request.model,
+      content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 17, output_tokens: 1 } };
+    if (request.stream !== true)
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ...message,
+        content: [{ type: 'text', text: 'fixture reply' }], stop_reason: 'end_turn' }));
+    requests.push(request);
+    const event = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    res.writeHead(200, { 'content-type': 'text/event-stream' }).end(event('message_start', { message })
+      + event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
+      + event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'fixture reply' } })
+      + event('content_block_stop', { index: 0 })
+      + event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 4 } })
+      + event('message_stop'));
+  });
+}
+
+async function verifyClaudeEfforts({ a, hub, record, target, models, defaultModel, requests, dir, wait, t }) {
+  const agent = 'claude-sdk';
+  await wait(() => a.service.agentResources.listed().some(row => row.gateway === record.id
+    && row.agentTarget === 'coda://agents/' + target), 'Claude gateway catalog in project');
+  const catalog = model => a.service.agentResources.catalog({ agent, agentTarget: target, model });
+  await wait(() => catalog().models.length, 'project reads the populated Claude catalog');
+  assert.equal(catalog().defaultModel, defaultModel);
+  for (const model of models) assert.deepEqual(catalog(model.id).efforts, model.efforts);
+  const withoutEffort = models.find(model => !model.efforts.length);
+  assert.ok(withoutEffort, 'the CLI fixture includes a model without effort: ' + JSON.stringify(models));
+  const selected = models.flatMap(model => model.efforts.map(({ id }) => ({ model, id })))
+    .find(({ model, id }) => id !== 'medium' && models.some(other => other.efforts.length && !other.efforts.some(effort => effort.id === id)
+      && other.id !== model.id));
+  assert.ok(selected, 'real CLI offers models with different efforts: ' + JSON.stringify(models));
+  const { model: rich, id: effort } = selected;
+  const light = models.find(model => model.efforts.length && !model.efforts.some(item => item.id === effort));
+  const work = join(dir, 'claude-work');
+  await mkdir(work);
+  const project = await a.api('/v1/projects', { name: 'Claude effort', path: work });
+  const sent = text => requests.find(({ messages, tools }) => tools?.some(({ name }) => name === 'mcp__controller__workspace__read_file')
+    && JSON.stringify(messages.findLast(message => message.role === 'user')?.content ?? '').includes(text));
+  const wire = id => id.replace(/\[[^\]]+\]$/, '');
+  async function complete(input, text) {
+    await wait(() => {
+      const operation = a.store.operation(input.operation.requestId);
+      if (operation.stage === 'completed') return true;
+      assert.ok(!['failed', 'unknown'].includes(operation.stage), JSON.stringify(operation));
+    }, 'Claude turn completion');
+    const request = sent(text);
+    assert.ok(request, 'missing streamed request for ' + text);
+    return request;
+  }
+  const start = (text, settings = {}) => a.api('/v1/threads', { requestId: randomUUID(), projectId: project.id, agent,
+    settings: { agentTarget: target, ...settings }, checkout: { kind: 'original' }, text });
+  const text = 'claude initial model default';
+  const first = await start(text);
+  assert.equal((await complete(first, text)).model, wire(defaultModel));
+  const binding = a.store.participant(first.thread.participantId).binding;
+  assert.deepEqual(binding.provider, { kind: 'gateway', gateway: record.id, machine: hub.id });
+  const nativeId = a.store.participant(first.thread.participantId).sessionId;
+  assert.ok(nativeId);
+  const settingsPath = `/v1/threads/${first.thread.id}/settings`;
+  const sleep = () => wait(async () => {
+    const { stdout } = await promisify(execFile)('ps', ['-axww', '-o', 'command=']);
+    return !stdout.split('\n').some(line => line.includes('--input-format') && line.includes(nativeId));
+  }, 'Claude CLI retires before next turn');
+  const next = async text => {
+    await sleep();
+    const input = await a.api(`/v1/threads/${first.thread.id}/messages`, { requestId: randomUUID(), text });
+    return complete(input, text);
+  };
+  await assert.rejects(a.api(settingsPath, { model: light.id, effort }), { code: 'invalid_input' });
+  await assert.rejects(a.api(settingsPath, { model: withoutEffort.id, effort }), { code: 'invalid_input' });
+  await a.api(settingsPath, { model: rich.id, effort });
+  const explicit = await next('claude explicit after sleep');
+  assert.equal(explicit.model, wire(rich.id));
+  assert.equal(explicit.output_config?.effort, effort);
+  assert.equal(a.store.participant(first.thread.participantId).sessionId, nativeId);
+  await a.api(settingsPath, { model: rich.id });
+  const reset = await next('claude reset after sleep');
+  const freshText = 'claude fresh default for rich model';
+  const fresh = await complete(await start(freshText, { model: rich.id }), freshText);
+  assert.equal(reset.model, wire(rich.id));
+  assert.equal(reset.output_config?.effort, fresh.output_config?.effort);
+  assert.notEqual(reset.output_config?.effort, effort);
+  t.diagnostic(`real Claude CLI through Friends: default ${defaultModel}, explicit ${rich.id}/${effort}, reset ${reset.output_config?.effort ?? 'unset'}`);
 }
 
 async function antigravityFixture(dir, baseUrl) {
@@ -188,11 +278,11 @@ async function nativeFixture(dir, id = 'gateway-test-agent') {
   `);
 }
 
-test(`pinned Core ${level} loads Friends and runs an existing grant across two project machines`, { skip: !core, timeout: 30_000 }, async t => {
+test(`pinned Core ${level} loads Friends and runs an existing grant across two project machines`, { skip: !core, timeout: realClaude ? 60_000 : 30_000 }, async t => {
   assert.equal(execFileSync('git', ['-C', core, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), pin);
   const load = path => import(pathToFileURL(join(core, path)).href);
   const [{ start }, { productServer }, { crossingOf }, { readPlugin }, { generateIdentity, signBinding, signCert },
-    { ContractError }, { API_LEVEL }, { until }, { borrowerExecutionProof, executionHash, readExecutionFrame }, { executionRoute }] = await Promise.all([
+    { ContractError }, { API_LEVEL, ownIncompatibility }, { until }, { borrowerExecutionProof, executionHash, readExecutionFrame }, { executionRoute }] = await Promise.all([
     'test/server.mjs', 'src/transport/http.mjs', 'src/crossing/index.mjs', 'src/components/plugins/plugin-rules.mjs',
     'src/domain/accord.mjs', 'src/domain/errors.mjs', 'src/components/plugins/plugin-extensions.mjs', 'test/until.mjs',
     'src/components/session-config/runtime-executions.mjs', 'src/components/session-config/remote-runtime.mjs',
@@ -201,15 +291,27 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
 
   const dir = await mkdtemp(join(tmpdir(), 'friends-core57-'));
   const hosts = [], servers = [];
+  const claudeEnv = /^(ANTHROPIC_|CLAUDE_CODE_|CLAUDE_CONFIG_DIR)/;
+  const savedEnv = Object.entries(process.env).filter(([key]) => claudeEnv.test(key));
+  const clearClaudeEnv = () => { for (const key of Object.keys(process.env)) if (claudeEnv.test(key)) delete process.env[key]; };
   t.after(async () => {
     for (const server of servers) { server.closeAllConnections(); server.close(); }
     await Promise.all(hosts.map(host => host.close({ stopSessions: true })));
     await rm(dir, { recursive: true, force: true });
+    if (realClaude) { clearClaudeEnv(); Object.assign(process.env, Object.fromEntries(savedEnv)); }
   });
   const fixturePath = join(dir, 'fixture');
   await nativeFixture(fixturePath);
-  const lenderFixture = join(dir, 'claude');
-  await nativeFixture(lenderFixture, 'claude');
+  const lenderFixture = realClaude ? claudePath : join(dir, 'claude');
+  const claudeRequests = [];
+  if (realClaude) {
+    const server = claudeMessages(claudeRequests);
+    servers.push(server);
+    clearClaudeEnv();
+    Object.assign(process.env, { ANTHROPIC_API_KEY: 'local-fixture-key', ANTHROPIC_BASE_URL: await listen(server),
+      CLAUDE_CONFIG_DIR: join(dir, 'claude-config'), ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-4-6',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-4-5-20251001' });
+  } else await nativeFixture(lenderFixture, 'claude');
   const agyRequests = [], agyFixture = join(dir, 'antigravity');
   if (agy) {
     const mock = createServer(async (req, res) => {
@@ -331,7 +433,8 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
   await Promise.all([lender.service.plugins.install('claude'), a.service.plugins.install('gateway-test-agent')]);
   await lender.service.views.pluginHost.module('claude');
   assert.equal(lender.service.protocols.list(RUNTIME)[0].spec.nativeAgent, resource);
-  const { id: providerId } = await lender.service.views.pluginHost.contribute('claude', 'fixture', 'publish', { nativeAgent: resource });
+  const { id: providerId } = realClaude ? lender.service.protocols.list(RUNTIME)[0]
+    : await lender.service.views.pluginHost.contribute('claude', 'fixture', 'publish', { nativeAgent: resource });
   await lender.service.plugins.install('friends');
   const self = (operation, input = {}) => lender.service.views.pluginHost.querySelf('friends', 'agents.' + operation, input);
   const runtimeTarget = ({ grant }) => targetId(author, grant + '\0' + providerId);
@@ -350,6 +453,23 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
   const catalog = (machine, owner = hub.id, ref = record) =>
     machine.service.protocolCalls.query(ref, 'catalog', {}, randomUUID(), { parent: ref, owner }).then(({ result }) => result);
   const gatewayOffer = async machine => (await catalog(machine)).targets.find(item => item.id === target);
+  if (realClaude) {
+    const wait = async (check, what) => until(() => { t.signal.throwIfAborted(); return check(); }, what);
+    const provider = await wait(() => {
+      const entry = lender.service.protocols.get(RUNTIME, providerId);
+      return entry?.spec.models.length && entry;
+    }, 'Claude discovery publishes model names');
+    await Promise.all([a, b].map(machine => wait(async () => {
+      const offered = await gatewayOffer(machine).catch(() => undefined);
+      if (!offered?.models.length) return false;
+      assert.deepEqual(offered.models, provider.spec.models);
+      return true;
+    }, 'existing Claude grant reaches ' + machine.name)));
+    assert.ok(provider.spec.models.every(model => Array.isArray(model.efforts)), 'Claude catalog omits per-model effort lists');
+    await verifyClaudeEfforts({ a, hub, record, target, models: provider.spec.models, defaultModel: provider.spec.defaultModel,
+      requests: claudeRequests, dir, wait, t });
+    return;
+  }
   if (core59) {
     const published = await until(() => hub.service.friends.read(KIND_AGENT_TARGETS).flatMap(({ record }) => record.body.agents)
       .find(offer => offer.grant === existing.id)?.spec.isolatedRuntime, 'signed offer reaches the Friends gateway');
@@ -386,7 +506,13 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
       assert.equal(choices.tiers.auto, null);
     }
   }
-  for (const plugin of ['friends', 'claude', ...(core59 ? ['antigravity'] : [])]) {
+  if (!core59) {
+    const nextClaude = readPlugin(claudePath, { kind: 'builtin' });
+    const problem = ownIncompatibility(nextClaude, { level });
+    assert.equal(problem?.need, 'coda');
+    assert.equal(problem.missing.level, 59);
+  }
+  for (const plugin of ['friends', ...(core59 ? ['claude', 'antigravity'] : [])]) {
     const path = fileURLToPath(new URL(`../../../plugins/${plugin}`, import.meta.url));
     const { stdout } = await promisify(execFile)(process.execPath, [join(core, 'src/adapters/coda/plugin-check.mjs'),
       hub.service.mcpSocket, 'check', path, '--manifest', '--json']);

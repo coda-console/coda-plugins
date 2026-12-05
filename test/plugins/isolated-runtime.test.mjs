@@ -145,7 +145,15 @@ for (const plugin of ['claude', 'antigravity']) {
     await send('session/new', 2, { cwd: '/project', _meta: names });
     const opened = (await next(reader)).acp;
     assert.equal(opened.id, 2);
-    if (plugin === 'claude') nativeSession = opened.result.sessionId;
+    if (plugin === 'claude') {
+      nativeSession = opened.result.sessionId;
+      const [runtime] = await host.coda.list(kind);
+      const efforts = model => runtime.spec.models.find(({ id }) => id === model).efforts.map(({ id }) => id);
+      assert.equal(runtime.spec.defaultModel, 'fixture-model-v1');
+      assert.deepEqual(efforts('fixture-model-v1'), ['low', 'high']);
+      assert.deepEqual(efforts('other-model'), ['high']);
+      assert.deepEqual(efforts('claude-custom-1'), []);
+    }
     assert.equal(opened.result.sessionId, nativeSession);
     async function current() {
       if (plugin === 'antigravity') return launches.at(-1);
