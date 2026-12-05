@@ -9,16 +9,16 @@ const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE
 const FRAME_BYTES = 2 * 1024 * 1024, REQUEST_BYTES = 1024 * 1024;
 const MCP_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'notifications/cancelled']);
 
-export async function registerRuntime(coda, { agent, title, open, remove = directory => rm(directory, { recursive: true, force: true }) }) {
+export async function registerRuntime(coda, { agent, title, open, discoverCatalog, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const active = new Map(), cleaning = new Map();
   const friendIdentity = peer => JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
   const native = (await coda.list('coda/agent@1', { scope: 'local' }))
     .find(entry => entry.local && entry.plugin === 'coda' && entry.spec.plugin === coda.plugin.id && entry.spec.agent === agent);
-  const { id, owner } = await coda.put({ kind: KIND, key: 'local' }, {
-    spec: { agent, title, platform: process.platform, isolated: true, models: [], defaultModel: '', efforts: [],
-      ...(native ? { nativeAgent: native.id } : {}) },
-  });
+  const resource = { kind: KIND, key: 'local' };
+  const spec = { agent, title, platform: process.platform, isolated: true, models: [], defaultModel: '', efforts: [],
+    ...(native ? { nativeAgent: native.id } : {}) };
+  const { id, owner } = await coda.put(resource, { spec });
 
   async function friendGrant(peer, participant, authorizationId, legacyMachine) {
     const bridges = await coda.list(BRIDGE, { scope: 'local' }).catch(error => {
@@ -239,12 +239,20 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
       return clear(scope(friendIdentity(peer), participant));
     });
 
+  const catalogStop = new AbortController();
+  const discovery = discoverCatalog?.(catalogStop.signal).then(async catalog => {
+    if (!catalogStop.signal.aborted) await coda.put(resource, { spec: { ...spec, ...catalog } });
+  }).catch(() => {
+    if (!catalogStop.signal.aborted) console.warn('Antigravity 隔离运行时暂时无法更新模型目录');
+  });
   return () => {
+    catalogStop.abort();
     for (const run of active.values()) run.stop.abort();
     out.dispose();
     inbound.dispose();
     forget.dispose();
     revoke.dispose();
     admission.dispose();
+    return discovery;
   };
 }

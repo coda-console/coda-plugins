@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
 import { activate, deactivate, signIn, start } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
@@ -74,6 +75,37 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
+test('the friend catalog keeps the CLI default and distinct levels, including an empty list', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const dir = await mkdtemp(join(tmpdir(), 'agy-friend-catalog-'));
+  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
+  t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
+  const state = Promise.withResolvers();
+  const coda = { ...host.coda, async put(ref, body) {
+    const result = await host.coda.put(ref, body);
+    if (ref.kind === runtime && body.spec.models.length) state.resolve(body.spec);
+    return result;
+  } };
+  const probeDirs = [];
+  await activate(coda, { launch: (run, options) => start(run, {
+    ...options, executable: () => process.execPath, login: async () => fixtureToken,
+    spawnAgent(_command, _args, options) {
+      probeDirs.push(run.directory);
+      return spawn(process.execPath, [fileURLToPath(new URL('fixture.mjs', import.meta.url)), 'acp'], options);
+    },
+  }) });
+  const deadline = new AbortController();
+  const catalog = await Promise.race([state.promise,
+    delay(3000, undefined, { signal: deadline.signal }).then(() => { throw new Error('Antigravity 未发布模型目录'); }),
+  ]).finally(() => deadline.abort());
+  assert.equal(catalog.defaultModel, 'm');
+  assert.deepEqual(catalog.models.map(({ id, efforts }) => [id, efforts.map(effort => effort.id)]), [
+    ['m', ['low', 'medium', 'high']], ['xh', ['low', 'medium', 'high', 'xhigh']], ['none', []],
+  ]);
+  assert.equal(probeDirs.length, 1);
+  assert.equal(existsSync(probeDirs[0]), false);
+});
+
 test('the friend runtime reads the CLI binding from the plugin process', async t => {
   t.mock.property(process, 'platform', 'darwin');
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-binding-'));
@@ -90,10 +122,15 @@ test('the friend runtime reads the CLI binding from the plugin process', async t
     child.exited = once(child, 'close').then(([code, signal]) => ({ code, signal }));
     return child;
   };
-  t.after(() => { deactivate(); return host.close(); });
+  t.after(async () => { await deactivate(); await host.close(); });
   let loginReads = 0;
+  const probeStarted = Promise.withResolvers();
   const id = await activate(host.coda, { launch: (run, options) => start(run, {
-    ...options, login: async () => { loginReads++; return null; },
+    ...options, login: async () => {
+      if (run.directory.includes('catalog-probe-')) probeStarted.resolve();
+      else loginReads++;
+      return null;
+    },
   }) });
   const connect = async () => {
     const query = new URLSearchParams({ connection: randomUUID(), grant: randomUUID(), participant: randomUUID(), bridge: randomUUID() });
@@ -107,6 +144,7 @@ test('the friend runtime reads the CLI binding from the plugin process', async t
     } finally { await frames.return().catch(() => {}); }
   };
   await assert.rejects(connect(), { code: 'service_unavailable', message: '出借机的 Antigravity 登录不可用，请在出借机检查登录' });
+  await probeStarted.promise;
   assert.equal(loginReads, 1);
   bindings = {};
   await assert.rejects(connect(), { code: 'service_unavailable', message: '出借机没有可用的 Antigravity CLI' });
@@ -165,7 +203,7 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
       return Response.json({ status: message.id === undefined ? 202 : 200, headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) });
     } });
-  t.after(() => { deactivate(); return host.close(); });
+  t.after(async () => { await deactivate(); await host.close(); });
   const id = await activate(host.coda, { launch: run => start(run, {
     executable: () => agy, login: async () => fixtureToken,
     spawnAgent: (command, args, options) => {
@@ -175,6 +213,15 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
       } });
     },
   }) });
+  const probeDeadline = AbortSignal.timeout(5000);
+  let catalog;
+  while (!catalog?.models.length) {
+    const [entry] = await host.coda.list(runtime, { scope: 'local' });
+    catalog = entry?.spec;
+    if (!catalog?.models.length) await delay(20, undefined, { signal: probeDeadline });
+  }
+  assert.ok(catalog.models.some(model => model.id === catalog.defaultModel));
+  assert.ok(catalog.models.every(model => Array.isArray(model.efforts)));
   const grant = randomUUID(), participant = randomUUID(), bridge = randomUUID();
   async function connect(resume) {
     listed = Promise.withResolvers();

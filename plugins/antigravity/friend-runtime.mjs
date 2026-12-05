@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
+import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
 
 const KIND = 'antigravity/friend-runtime@1', BRIDGE = 'friends/agent-bridge@1';
@@ -188,19 +189,60 @@ export async function activate(coda, { launch = start } = {}) {
   });
   const runtime = process.platform === 'darwin' && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
+    discoverCatalog: signal => discoverCatalog(root, openRun, signal),
     open: ({ forward, ...options }) => openRun({ ...options, core: true,
       forward: (body, signal) => forward(JSON.parse(body), signal) }),
   });
   dispose = () => {
-    runtime?.();
+    const discovery = runtime && runtime();
     for (const run of runs.values()) run.stop.abort();
     stream.dispose();
     forget.dispose();
+    return discovery;
   };
   return id;
 }
 
-export function deactivate() { dispose?.(); dispose = undefined; }
+export function deactivate() {
+  const close = dispose;
+  dispose = undefined;
+  return close?.();
+}
+
+async function discoverCatalog(root, open, cancellation) {
+  const stop = new AbortController();
+  const signal = AbortSignal.any([cancellation, stop.signal, AbortSignal.timeout(LIMITS.collect)]);
+  const directory = await mkdtemp(join(root, 'catalog-probe-'));
+  let native, callId = 0;
+  try {
+    native = await open({ directory, stop, signal, core: true, forward: () => ({ status: 403, body: '' }) });
+    async function call(method, params) {
+      const id = ++callId;
+      await native.send({ ...rpc, id, method, params });
+      for (;;) {
+        const frame = await native.output.next();
+        signal.throwIfAborted();
+        if (frame.done) throw new Error('Antigravity 目录探测提前结束');
+        if (frame.value.id !== id || frame.value.method) continue;
+        if (frame.value.error) throw new Error(frame.value.error.message);
+        return frame.value.result;
+      }
+    }
+    const { initial, byModel } = await readCatalog(call, { _meta: { coda: { probe: true } } });
+    const model = modelOption(initial.configOptions);
+    const named = ({ value: id, name }) => ({ id, ...(name ? { name } : {}) });
+    const models = choices(model).map(choice => {
+      const effort = byModel[choice.value].find(option => option?.category === 'thought_level' && option.type === 'select');
+      return { ...named(choice), efforts: choices(effort).map(named) };
+    });
+    return { models, defaultModel: model.currentValue };
+  } finally {
+    stop.abort();
+    await native?.done;
+    await native?.output.return();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
 
 // The shared host has no CODA_TOOLS. Coda gives the binding to processes it starts for this plugin.
 async function boundAgy(coda, signal) {

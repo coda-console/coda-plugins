@@ -5,7 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -23,6 +23,7 @@ const core59 = process.env.FRIENDS_CORE59_BACKEND;
 const namedModesCore = process.env.FRIENDS_CORE58_NAMED_MODES_BACKEND;
 const core58 = namedModesCore ?? process.env.FRIENDS_CORE58_BACKEND;
 const core = core59 ?? core58 ?? process.env.FRIENDS_CORE57_BACKEND;
+const agy = core59 && process.platform === 'darwin' && process.env.CODA_TEST_AGY;
 const level = core59 ? 59 : core58 ? 58 : 57;
 const pin = core59 ? 'f7fb1f24e5708ce85e3b6d5e0c095002dac81a43' : namedModesCore ? '6af79d8d80f2f39e7dd29858a85a2b861ce3917f' : core58 ? 'cad2937556871c41f23d854ab514864f8709301c' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
 const friendsPath = fileURLToPath(new URL('../../../plugins/friends', import.meta.url));
@@ -48,6 +49,29 @@ async function answered(response) {
   if (response.ok) return response;
   const { error } = await response.json();
   throw Object.assign(new Error(error.message), error);
+}
+
+async function antigravityFixture(dir, baseUrl) {
+  const source = new URL('../../../plugins/antigravity/', import.meta.url);
+  await cp(source, dir, { recursive: true, filter: path => !path.endsWith('/node_modules') });
+  const manifest = JSON.parse(await readFile(join(dir, 'package.json')));
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ ...manifest, main: 'fixture.mjs' }));
+  await writeFile(join(dir, 'fixture.mjs'), `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { activate as runtime, deactivate, start } from ${JSON.stringify(new URL('friend-runtime.mjs', source).href)};
+    export { deactivate };
+    export const activate = coda => runtime(coda, { launch: run => start(run, {
+      executable: () => ${JSON.stringify(agy)},
+      login: async () => '{"token":{"refresh_token":"fixture-only"},"auth_method":"oauth-personal"}',
+      spawnAgent(command, args, options) {
+        writeFileSync(join(options.env.HOME, '.gemini', 'antigravity-cli', 'settings.json'), '{"modelProvider":"gemini"}');
+        return spawn(command, args, { ...options, env: { ...options.env, GEMINI_API_KEY: 'fake-local-only',
+          GOOGLE_GEMINI_BASE_URL: ${JSON.stringify(baseUrl)} } });
+      },
+    }) });
+  `);
 }
 
 async function nativeFixture(dir, id = 'gateway-test-agent') {
@@ -186,6 +210,17 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
   await nativeFixture(fixturePath);
   const lenderFixture = join(dir, 'claude');
   await nativeFixture(lenderFixture, 'claude');
+  const agyRequests = [], agyFixture = join(dir, 'antigravity');
+  if (agy) {
+    const mock = createServer(async (req, res) => {
+      const body = await new Response(req).json();
+      agyRequests.push({ url: req.url, body });
+      const candidate = { content: { role: 'model', parts: [{ text: 'fixture reply' }] }, finishReason: 'STOP', index: 0 };
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify({ candidates: [candidate] }) + '\n\n');
+    });
+    servers.push(mock);
+    await antigravityFixture(agyFixture, await listen(mock));
+  }
   const actual = () => readPlugin(friendsPath, { kind: 'builtin' });
   const fixture = () => readPlugin(fixturePath, { kind: 'builtin' });
   let now = 2;
@@ -206,7 +241,9 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
     return { service, store, api, connection, name, id: service.serviceID };
   }
   const [lender, hub, a, b] = await Promise.all([
-    boot('lender', [actual(), readPlugin(lenderFixture, { kind: 'builtin' })]), boot('hub', [actual()]), boot('project-a', [fixture()]), boot('project-b', [actual()]),
+    boot('lender', [actual(), readPlugin(lenderFixture, { kind: 'builtin' }),
+      ...(agy ? [readPlugin(agyFixture, { kind: 'builtin' })] : [])]),
+    boot('hub', [actual()]), boot('project-a', [fixture()]), boot('project-b', [actual()]),
   ]);
   const space = [hub, a, b], peers = new Map(), serversById = new Map(), offline = new Set(), forwarded = [], wire = new Map();
   const friend = node => ({ friend: true, node, device: 'node:' + node, scope });
@@ -349,7 +386,7 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
       assert.equal(choices.tiers.auto, null);
     }
   }
-  for (const plugin of ['friends', 'claude', 'antigravity']) {
+  for (const plugin of ['friends', 'claude', ...(core59 ? ['antigravity'] : [])]) {
     const path = fileURLToPath(new URL(`../../../plugins/${plugin}`, import.meta.url));
     const { stdout } = await promisify(execFile)(process.execPath, [join(core, 'src/adapters/coda/plugin-check.mjs'),
       hub.service.mcpSocket, 'check', path, '--manifest', '--json']);
@@ -727,6 +764,66 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
   resync();
   await until(async () => !(await offers(hub)).targets.some(row => row.id === target), 'existing grant withdrawn');
   await denied(runtimeOut(hub.name, target));
+
+  if (agy) {
+    const agent = 'antigravity', native = agentResourceId(lender.id, agent);
+    const { entry: grant } = await createRpcStore(lender.service.plugins.stateDir('friends')).addAgentGrant({
+      holder: { machine: author }, subject: root, agent: native, label: 'Antigravity', createdAt: now, friendMcp: true,
+    });
+    await lender.service.plugins.install('antigravity');
+    const provider = await until(() => lender.service.protocols.list(RUNTIME)
+      .find(entry => entry.spec.nativeAgent === native && entry.spec.models.length), 'actual Antigravity catalog');
+    const agentTarget = targetId(author, grant.id + '\0' + provider.id);
+    const choices = model => a.service.agentResources.catalog({ agent, agentTarget, model });
+    resync();
+    await until(() => a.service.agentResources.listed().some(row => row.agentTarget === 'coda://agents/' + agentTarget)
+      && choices().models.length, 'Antigravity catalog through existing Friends grant');
+    const { models, defaultModel } = provider.spec;
+    assert.equal(choices().defaultModel, defaultModel);
+    const rich = models.find(model => model.efforts.some(effort => effort.id === 'xhigh'));
+    const light = models.find(model => model.efforts.length && !model.efforts.some(effort => effort.id === 'xhigh'));
+    assert.ok(rich && light, 'fixture agy should expose two sets of effort levels');
+    assert.deepEqual(choices(rich.id).efforts, rich.efforts);
+    assert.deepEqual(choices(light.id).efforts, light.efforts);
+    const sent = text => agyRequests.find(({ body }) => body.tools?.some(group => group.functionDeclarations?.length)
+      && JSON.stringify(body.contents).includes(text));
+    const thinking = text => sent(text)?.body.generationConfig?.thinkingConfig?.thinkingLevel;
+    const startAgy = async (text, selection = {}) => {
+      const run = await a.api('/v1/threads', { requestId: randomUUID(), projectId: a.project.id, agent,
+        settings: { agentTarget, ...selection }, checkout: { kind: 'original' }, text });
+      await stage(a, run, 'completed');
+      assert.ok(sent(text), 'missing model request for ' + text);
+      return run;
+    };
+    const text = 'antigravity model default';
+    const run = await startAgy(text);
+    assert.ok(sent(text)?.url.includes(defaultModel), JSON.stringify(sent(text)?.url));
+    const session = a.store.participant(run.thread.participantId).sessionId;
+    const sleep = async () => {
+      await until(() => !a.service.working(run.thread.id), 'Antigravity at rest');
+      assert.equal(await a.service.upkeep.stopProcessOf(run.thread.id), 'stopped');
+      assert.equal(a.service.runs.has(run.thread.id), false);
+    };
+    const settingsPath = `/v1/threads/${run.thread.id}/settings`;
+    await assert.rejects(a.api(settingsPath, { model: light.id, effort: 'xhigh' }), { code: 'invalid_input' });
+    await a.api(settingsPath, { model: rich.id, effort: 'xhigh' });
+    await sleep();
+    const selected = 'antigravity selected effort';
+    await stage(a, await next(a, run.thread, selected), 'completed');
+    assert.ok(sent(selected)?.url.includes(rich.id), JSON.stringify(sent(selected)?.url));
+    assert.equal(thinking(selected), 'XHIGH');
+    assert.equal(a.store.participant(run.thread.participantId).sessionId, session);
+    const cleared = 'antigravity switched model default';
+    await a.api(settingsPath, { model: light.id });
+    await sleep();
+    await stage(a, await next(a, run.thread, cleared), 'completed');
+    assert.ok(sent(cleared)?.url.includes(light.id), JSON.stringify(sent(cleared)?.url));
+    const fresh = 'antigravity fresh light default';
+    await startAgy(fresh, { model: light.id });
+    assert.equal(thinking(cleared), thinking(fresh));
+    assert.notEqual(thinking(cleared), 'XHIGH');
+    t.diagnostic(`actual agy through Friends: default ${defaultModel}, selected ${rich.id} / XHIGH, switched ${light.id} / ${thinking(cleared)}`);
+  }
 
   const entry = lender.service.friends.entries.get('node:' + b.name), valid = entry.binding;
   // Simulate a corrupted cached cert to exercise the ingress re-verification, even after a binding has been accepted.

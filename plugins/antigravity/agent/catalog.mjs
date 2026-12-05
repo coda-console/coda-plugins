@@ -50,8 +50,11 @@ export class CatalogError extends Error {
 }
 
 // The values of a select option, its groups flattened.
-export const values = option => (Array.isArray(option?.options) ? option.options : [])
-  .flatMap(choice => Array.isArray(choice?.options) ? choice.options : [choice]).map(choice => choice?.value);
+export const choices = option => (Array.isArray(option?.options) ? option.options : [])
+  .flatMap(choice => Array.isArray(choice?.options) ? choice.options : [choice]);
+export const values = option => choices(option).map(choice => choice?.value);
+export const modelOption = options => Array.isArray(options)
+  ? options.find(option => option?.category === 'model' && option.type === 'select') : null;
 // What a list of options offers, without what is chosen: compared with the catalog's for the same model.
 const shape = configOptions => JSON.stringify(configOptions.map(option => [option?.id, option?.category, option?.type, values(option)]));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -63,6 +66,29 @@ function optionsProblem(configOptions) {
     if (option.type === 'select' && !values(option).includes(option.currentValue)) return `配置项 ${option.id} 的当前值 ${option.currentValue} 不在它的选项里`;
   }
   return null;
+}
+
+export async function readCatalog(call, params, openedSession = () => {}) {
+  await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const opened = await call('session/new', params);
+  const { sessionId, models, modes, configOptions } = opened ?? {};
+  await openedSession(sessionId);
+  const model = modelOption(configOptions);
+  if (!model) throw new CatalogError('agy 的 session/new 没给 category 为 model 的配置项');
+  const problem = optionsProblem(configOptions);
+  if (problem) throw new CatalogError(`agy 的 session/new 给的配置不对：${problem}`);
+  if (modes && !modes.availableModes?.some?.(mode => mode?.id === modes.currentModeId)) throw new CatalogError(`agy 的当前模式 ${modes.currentModeId} 不在它的模式里`);
+  const byModel = Object.create(null);
+  const modelIds = values(model);
+  for (const value of modelIds) {
+    const answer = await call('session/set_config_option', { sessionId, configId: model.id, value });
+    const chosen = modelOption(answer?.configOptions);
+    if (chosen?.id !== model.id || chosen.currentValue !== value) throw new CatalogError(`切到模型 ${value} 后 agy 给的配置不是这个模型的`);
+    const wrong = optionsProblem(answer.configOptions) ?? (same(values(chosen), modelIds) ? null : '模型列表与 session/new 的不同');
+    if (wrong) throw new CatalogError(`切到模型 ${value} 后 agy 给的配置不对：${wrong}`);
+    byModel[value] = answer.configOptions;
+  }
+  return { initial: { models, modes, configOptions }, byModel };
 }
 const LOCK = /^catalog-v1\.lock\.(\d+)(\.free)?$/;
 const generation = name => Number(LOCK.exec(name)?.[1] ?? 0);
@@ -228,31 +254,13 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
       })().finally(() => cleaning.delete(task));
       cleaning.add(task);
     };
-    let sessionId;
     try {
-      await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
-      const opened = await call('session/new', { cwd: paths.cwd, mcpServers: [] });
-      sessionId = opened?.sessionId;
-      if (typeof sessionId === 'string' && sessionId) cleanLater(sessionId);
-      await log({ event: 'collect.session', sessionId });
-      if (aborted) throw new CatalogError('入口正在结束，不再读取模型目录');
-      const { models, modes, configOptions } = opened ?? {};
-      const model = Array.isArray(configOptions) ? configOptions.find(option => option?.category === 'model' && option.type === 'select') : null;
-      if (!model) throw new CatalogError('agy 的 session/new 没给 category 为 model 的配置项');
-      const problem = optionsProblem(configOptions);
-      if (problem) throw new CatalogError(`agy 的 session/new 给的配置不对：${problem}`);
-      if (modes && !modes.availableModes?.some?.(mode => mode?.id === modes.currentModeId)) throw new CatalogError(`agy 的当前模式 ${modes.currentModeId} 不在它的模式里`);
-      const byModel = {};
-      for (const value of values(model)) {
-        const answer = await call('session/set_config_option', { sessionId, configId: model.id, value });
-        const chosen = Array.isArray(answer?.configOptions) ? answer.configOptions.find(option => option?.id === model.id) : null;
-        if (chosen?.currentValue !== value) throw new CatalogError(`切到模型 ${value} 后 agy 给的配置不是这个模型的`);
-        const wrong = optionsProblem(answer.configOptions) ?? (same(values(chosen), values(model)) ? null : '模型列表与 session/new 的不同');
-        if (wrong) throw new CatalogError(`切到模型 ${value} 后 agy 给的配置不对：${wrong}`);
-        byModel[value] = answer.configOptions;
-      }
-      if (!Object.keys(byModel).length) throw new CatalogError('agy 没给任何模型');
-      return { format: FORMAT, collectedAt: now(), agy: print.agy, settings: print.settings, initial: { models, modes, configOptions }, byModel };
+      const catalog = await readCatalog(call, { cwd: paths.cwd, mcpServers: [] }, async sessionId => {
+        if (typeof sessionId === 'string' && sessionId) cleanLater(sessionId);
+        await log({ event: 'collect.session', sessionId });
+        if (aborted) throw new CatalogError('入口正在结束，不再读取模型目录');
+      });
+      return { format: FORMAT, collectedAt: now(), agy: print.agy, settings: print.settings, ...catalog };
     } finally {
       clearTimeout(timer);
       child = null;
