@@ -61,10 +61,10 @@ export async function activate(coda) {
   coda.views.register('friends', {
     open(view) {
       view.onMessage(async message => {
-        const name = message?.type;
-        if (!Object.hasOwn(shared, name) || typeof message.rid !== 'string') return;
-        try { view.postMessage({ type: 'reply', rid: message.rid, ok: true, value: await shared[name](message) }); }
-        catch (e) { view.postMessage({ type: 'reply', rid: message.rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}) }); }
+        const { type: name, rid, ...input } = message ?? {};
+        if (!Object.hasOwn(shared, name) || typeof rid !== 'string') return;
+        try { view.postMessage({ type: 'reply', rid, ok: true, value: await shared[name](input) }); }
+        catch (e) { view.postMessage({ type: 'reply', rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}) }); }
       });
     },
   });

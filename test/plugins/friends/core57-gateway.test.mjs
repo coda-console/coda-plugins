@@ -795,11 +795,23 @@ test(`Core ${level} delegates two lender-space ingresses to one native resource 
 
   const quota = { from: 0, to: 10, limit: 3 };
   assert.deepEqual(b.service.friends.entries.size, 0);
-  const grantId = randomUUID();
-  const create = { grant: grantId, agent, subject, label: 'From A' };
-  const grant = await a.self('grant', create);
-  assert.equal(grant.grant, grantId);
-  assert.equal((await a.self('grant', create)).grant, grantId);
+  async function fromView(machine, operation, input) {
+    const host = machine.service.views.pluginHost;
+    const { instance } = await host.open('friends', 'friends');
+    const rid = 'n1';
+    try {
+      host.send('friends', instance, { message: { type: 'agents.' + operation, rid, ...input } });
+      const { messages } = await host.poll('friends', instance, 0);
+      const reply = messages.find(item => item.message?.rid === rid)?.message;
+      assert.equal(reply?.type, 'reply');
+      assert.equal(reply.ok, true, reply.error);
+      return reply.value;
+    } finally { host.stop('friends', instance); }
+  }
+  const create = { agent, subject, label: 'From A' };
+  const grant = await fromView(a, 'grant', { ...create, holder: b.id });
+  const grantId = grant.grant;
+  assert.equal((await a.self('grant', { ...create, grant: grantId })).grant, grantId);
   assert.equal(grant.holder, b.id);
   const ledger = name => join(dir, name, 'plugins', 'friends', 'rpc', 'grants.json');
   for (const entrance of ['A', 'C']) await assert.rejects(readFile(ledger(entrance)), { code: 'ENOENT' });
@@ -807,7 +819,7 @@ test(`Core ${level} delegates two lender-space ingresses to one native resource 
   const mutation = { agent, holder: b.id, grant: grant.grant };
   const target = targetId(author, grant.grant + '\0' + runtime.id);
   assert.equal((await c.self('list')).grants.find(row => row.grant === grant.grant)?.label, 'From A');
-  assert.equal((await c.self('edit', { ...mutation, label: 'From C', quota })).grant, grant.grant);
+  assert.equal((await fromView(c, 'edit', { ...mutation, label: 'From C', quota })).grant, grant.grant);
   assert.deepEqual((await b.self('list')).grants.find(row => row.grant === grant.grant)?.quota, quota);
   await assert.rejects(c.self('revoke', { ...mutation, agent: randomUUID() }), { code: 'not_found' });
   for (const machine of [a, c]) {
@@ -956,7 +968,7 @@ test(`Core ${level} delegates two lender-space ingresses to one native resource 
   await deny(b.url + forwarded.path, { ...forwarded.headers, 'test-backend': a.id, 'coda-friend-delegation': 'forged' });
   await deny(b.url + forwarded.path + '&rootAuthor=' + root.author, { ...forwarded.headers, 'test-backend': forwarded.id });
 
-  const revoked = await c.self('revoke', mutation);
+  const revoked = await fromView(c, 'revoke', mutation);
   assert.ok(Number.isSafeInteger(revoked.revokedAt));
   assert.equal((await (await turns[won].send()).json()).error.code, 'forbidden');
   assert.equal((await (await routes[won].open('runtime-result', address, lookup)).json()).error.code, 'forbidden');
