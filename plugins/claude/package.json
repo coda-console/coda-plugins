@@ -3,9 +3,9 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.22.4",
+  "version": "1.22.6",
   "engines": {
-    "coda": 54
+    "coda": 57
   },
   "categories": [
     "Agent"
@@ -70,6 +70,7 @@
         }
       }
     },
+    "friendStreams": [{ "kind": "coda/agent-runtime@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] }],
     "protocolImplementations": [
       {
         "kind": "coda/resource@1",
@@ -101,6 +102,14 @@
           "additionalProperties": false
         },
         "operations": {
+          "forget-isolated": {
+            "input": { "type": "object", "properties": {
+              "runtime": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "participant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "peer": {"type":"object","properties":{"machine":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"},"rootAuthor":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["machine"],"additionalProperties":false}
+            }, "required": ["runtime", "participant", "peer"], "additionalProperties": false },
+            "result": { "type": "object", "additionalProperties": false }
+          },
           "forget": {
             "input": {
               "type": "object",
@@ -133,7 +142,8 @@
             "title": "启动和关闭受限的 Claude 好友借用会话",
             "read": true,
             "operations": [
-              "forget"
+              "forget",
+              "forget-isolated"
             ],
             "streams": [
               "session"
@@ -164,9 +174,11 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "uses": { "coda/agent@1": ["read"] },
   "optionalUses": {
     "friends/agent-bridge@1": [
-      "mcp-local"
+      "mcp-local",
+      "execution-grant"
     ]
   }
 }

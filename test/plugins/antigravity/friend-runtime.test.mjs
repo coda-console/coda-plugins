@@ -18,6 +18,54 @@ const kind = 'antigravity/friend-runtime@1';
 const fixtureToken = JSON.stringify({ token: { refresh_token: 'fixture-only' }, auth_method: 'oauth-personal' });
 const toolNames = ['workspace__read_file', 'workspace__write_file', 'workspace__bash'];
 const agy = process.env.CODA_TEST_AGY;
+const runtime = 'coda/agent-runtime@1';
+
+test('Claude and Antigravity leave runtime-result to Core and resolve grants with the authenticated subject', async () => {
+  for (const id of ['claude', 'antigravity']) {
+    const path = new URL(`../../../plugins/${id}/`, import.meta.url);
+    const { contributes } = JSON.parse(await readFile(new URL('package.json', path)));
+    assert.deepEqual(contributes.friendStreams.find(one => one.kind === runtime)?.streams, ['runtime-out', 'runtime-in', 'runtime-result']);
+    const { registerRuntime } = await import(new URL('isolated-runtime.mjs', path));
+    const agent = id === 'claude' ? 'claude-sdk' : id;
+    const host = createMockCoda({ plugin: { id } });
+    const streams = [];
+    const target = randomUUID(), native = randomUUID(), participant = randomUUID(), bridge = randomUUID();
+    const bridgeKind = 'friends/agent-bridge@1';
+    const rootAuthor = 'certified-root', machine = 'entry-machine', grant = { id: randomUUID(), from: 1, to: 10, limit: 3, totalLimit: 7 };
+    const coda = { ...host.coda,
+      list: async kind => kind === 'coda/agent@1'
+        ? [{ local: true, id: native, plugin: 'coda', spec: { plugin: id, agent } }] : [{ local: true, id: bridge, plugin: 'friends' }],
+      put: async (record, { spec }) => {
+        assert.equal(record.kind, runtime);
+        assert.equal(spec.nativeAgent, native);
+        return { id: target, owner: 'owner' };
+      },
+      stream: async (kind, name, handler) => { streams.push(name); return host.coda.stream(kind, name, handler); },
+      query: async (ref, name, input) => {
+        assert.deepEqual(ref, { kind: bridgeKind, id: bridge });
+        assert.equal(name, 'execution-grant');
+        assert.equal(input.target, target);
+        assert.equal(input.participant, participant);
+        assert.ok(input.authorizationId === null || input.authorizationId === grant.id);
+        return { subject: { kind: 'rootAuthor', key: rootAuthor }, ...grant };
+      },
+    };
+    const dispose = await registerRuntime(coda, { agent, title: id });
+    try {
+      assert.deepEqual(streams, ['runtime-out', 'runtime-in']);
+      const admit = input => host.contribute(runtime, 'execution-grant', input);
+      const input = { record: { kind: runtime, id: target }, principal: ['friend', rootAuthor, 'project-machine'], participant, authorizationId: null };
+      assert.deepEqual(await admit({ ...input, caller: { friend: { rootAuthor, machine } } }), grant);
+      assert.deepEqual(await admit({ ...input, authorizationId: grant.id, caller: { delegatedFriend: { rootAuthor, machine } } }), grant);
+      assert.equal(await admit({ ...input, caller: { friend: { machine, author: rootAuthor } } }), null);
+      assert.equal(await admit({ ...input, caller: { machine, rootAuthor, plugin: 'friends' } }), null);
+      assert.equal(await admit({ ...input, caller: { friend: { rootAuthor: 'other', machine } } }), null);
+    } finally {
+      dispose();
+      await host.close();
+    }
+  }
+});
 
 test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn(fixtureToken), fixtureToken);

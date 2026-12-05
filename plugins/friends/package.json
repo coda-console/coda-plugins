@@ -4,19 +4,20 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.23.1",
+  "version": "0.27.0",
   "categories": [
     "Skills 与工具"
   ],
   "type": "module",
   "engines": {
-    "coda": 54
+    "coda": 57
   },
   "main": "main.mjs",
   "activationEvents": [
     "onStartupFinished"
   ],
   "uses": {
+    "friends/agent-bridge@1": ["manage"],
     "friends/machine@1": [
       "read"
     ],
@@ -284,11 +285,105 @@
       {
         "name": "friends/agent-bridge@1",
         "title": "借给好友的 Agent 的好友桥",
-        "description": "本机一条（key 为 local），只对好友开放：好友机器带本机授给它的 Agent 授权号（grant）打开六条流，好友插件核对来访机器与授权后，转到那份授权指向的本机 coda/agent@1 记录的同名流（lend 权限组），请求体与响应体原样转。ID 写在发给受授机器的定向目录（friends/rpc-agents）里。不对别的插件开放。",
-        "spec": { "type": "object", "properties": {}, "additionalProperties": false },
-        "status": { "type": "object", "properties": {}, "additionalProperties": false },
-        "operations": {},
-        "permissions": { "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"] } },
+        "description": "好友来访的兼容入口与同空间 Agent 授权管理。原生隔离运行时由持有机复查授权和额度。目录摘要仅供发现和管理。",
+        "spec": { "type": "object", "properties": {"author": {"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}}, "additionalProperties": false },
+        "status": { "type": "object", "properties": {
+          "offers": { "type": "array", "items": { "type": "object", "properties": {
+            "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+            "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+            "runtime": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+            "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor","machine"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
+            "label": {"type":"string"}
+          }, "required": ["grant", "agent", "runtime", "subject", "label"], "additionalProperties": false } }
+        }, "additionalProperties": false },
+        "operations": {
+          "list-grants": {
+            "safe": true,
+            "input": { "type": "object", "properties": {}, "required": [], "additionalProperties": false },
+            "result": {"type":"object"}
+          },
+          "bound-root": {
+            "safe": true,
+            "input": { "type": "object", "properties": {
+              "rootAuthor": {"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}
+            }, "required": ["rootAuthor"], "additionalProperties": false },
+            "result": {"type":"object","properties":{"bound":{"type":"boolean"}},"required":["bound"],"additionalProperties":false}
+          },
+          "grant": {
+            "input": { "type": "object", "properties": {
+              "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor","machine"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
+              "label": {"type":"string"},
+              "quota": {"type":["object","null"]}
+            }, "required": ["agent","subject","grant"], "additionalProperties": false },
+            "result": {"type":"object"}
+          },
+          "edit-grant": {
+            "input": { "type": "object", "properties": {
+              "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "label": {"type":"string"},
+              "quota": {"type":["object","null"]}
+            }, "required": ["agent","grant"], "additionalProperties": false },
+            "result": {"type":"object"}
+          },
+          "revoke-grant": {
+            "input": { "type": "object", "properties": {
+              "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
+            }, "required": ["agent","grant"], "additionalProperties": false },
+            "result": {"type":"object"}
+          },
+          "bind-participant": {
+            "input": { "type": "object", "properties": {
+              "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "runtime": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "participant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
+            }, "required": ["agent","grant","runtime","participant"], "additionalProperties": false },
+            "result": {"type":"object","properties":{},"required":[],"additionalProperties":false}
+          },
+          "execution-grant": {
+            "description": "本机 Agent 运行时读取参与者绑定的现行授权与额度。",
+            "safe": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "target": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+                "participant": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+                "authorizationId": { "type": ["string", "null"], "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+                "legacyMachine": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" }
+              },
+              "required": ["target", "participant", "authorizationId"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": ["object", "null"],
+              "properties": {
+                "subject": {
+                  "type": "object",
+                  "properties": { "kind": { "enum": ["rootAuthor", "machine"] }, "key": { "type": "string" } },
+                  "required": ["kind", "key"],
+                  "additionalProperties": false
+                },
+                "id": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+                "from": { "type": "integer", "minimum": 0 },
+                "to": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 0 },
+                "isolation": {"type":"object","properties":{"machine":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"},"rootAuthor":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["machine"],"additionalProperties":false},
+                "totalLimit": { "type": "integer", "minimum": 0 }
+              },
+              "required": ["subject", "id", "from", "to", "limit"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "manage": { "title": "管理本空间 Agent 授权", "read": true, "operations": ["list-grants","bound-root","grant","edit-grant","revoke-grant","bind-participant"] },
+          "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"] },
+          "execution-grant": { "title": "读取本机隔离运行时的好友授权", "read": true, "operations": ["execution-grant"] }
+        },
         "streams": {
           "acp-out": {
             "description": "同 coda/agent@1 的 acp-out，grant 是本机授给来访机器的 Agent 授权号。",
@@ -396,6 +491,7 @@
     ],
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
+      { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
       { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "mcp", "runtime-out", "runtime-in", "session-v2"] }
     ],
     "reservedAccordKinds": [
@@ -403,6 +499,7 @@
       "friends/rpc-call",
       "friends/rpc-answer",
       "friends/rpc-agents",
+      "friends/rpc-agent-targets",
       "friends/session-read"
     ]
   },

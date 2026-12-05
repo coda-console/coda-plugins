@@ -60,7 +60,8 @@ export function createAgentProxy(coda, { targets, bridge, refresh, now = Date.no
       run.route = route;
       name = route.agent === 'antigravity' ? 'Antigravity' : 'Claude';
       const v2 = (path, params, signal, body) => open(route, 'session-v2', params, signal, body, path);
-      const caps = await probeSessionV2(v2, signal, timers);
+      // 根身份授权经 ACP 桥委托给宿主验签，session-v2 只接受机器授权。
+      const caps = route.root ? null : await probeSessionV2(v2, signal, timers);
       if (caps) {
         sessionV2 = true;
         await borrowSessionV2({ open: v2, caps, participant: value.participant, socketSignal: signal, send, receive,

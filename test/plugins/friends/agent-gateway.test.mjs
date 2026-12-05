@@ -2,8 +2,7 @@
 // 每台各一个测试宿主、各一个真实的社交网关（签名、撤回、翻页读取都经它）；Accord 是几台共用的替身网络：发布按（作者, kind, id）存最新一版，
 // 读的时候给出全部记录连同受众（不替读的一方筛受众，筛选由被测代码做）。好友流（coda/accord@1 的 friend）的替身按后缀里的通道找到那台，
 // 以宿主核过的好友身份（ctx.caller.friend）开那台记录的流，拒绝照它的码抛回；H 上 Coda 出借端那一半（lend 下开 coda/agent@1 的六条流、forget）是替身。
-// 本机组件调用时宿主给的 caller（查询 `{ machine, parent: 网关记录 }`、开流 `{ machine }`）是照 Coda 主仓 protocols/calls.mjs 的拼法手写的，
-// 后端真实怎样拼、会话配置组件怎样读目录与开流，只能在主仓验。
+// 多数用例用宿主替身转流，固定 Core 用例另经实际协议、目录和调用组件核对认证边界。
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { ZYV, titleOf } from '../../helpers/accord-keys.mjs';
 import assert from 'node:assert/strict';
@@ -31,8 +30,8 @@ import { registerRuntime } from '../../../plugins/antigravity/isolated-runtime.m
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
-// Optional checkouts used for the compatibility matrix and Core 54 transport baseline.
-const corePath = process.env.FRIENDS_CORE54_BACKEND;
+// Optional pinned Core 57 and pre-isolation Friends sources for the contract and compatibility tests.
+const corePath = process.env.FRIENDS_CORE57_BACKEND;
 const agy = process.env.CODA_TEST_AGY;
 const legacyPath = process.env.FRIENDS_LEGACY_PLUGIN;
 const load = (root, relative) => import(pathToFileURL(join(root, relative)).href);
@@ -41,7 +40,7 @@ const ACCORD = 'coda/accord@1';
 const key = c => `ed25519:${c.repeat(64)}`;
 // 各台的机器钥匙；H 绑了个人身份 ZYV（好友表里它的作者），另几台没绑，作者就是机器钥匙。
 const H = key('a'), B = key('b'), C = key('c'), D = key('d'), STRANGER = key('9');
-const PRIMARY = 'agent-primary', AGY = 'agent-antigravity';
+const PRIMARY = '00000000-0000-4000-8000-020000000001', AGY = '00000000-0000-4000-8000-020000000002';
 const PARTICIPANT = '11111111-1111-4111-8111-111111111111', CONNECTION = '22222222-2222-4222-8222-222222222222', TURN = '33333333-3333-4333-8333-333333333333';
 const NOWHERE = '55555555-5555-4555-8555-555555555555';
 const SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
@@ -65,7 +64,8 @@ function network() {
 // 一台的 Accord 替身：本机作者 `me`（没绑个人身份，机器钥匙就是它），好友表 `friends`；本机的发布写进网络，读给出网络里的全部。
 function accordOf(net, me, friends) {
   const fake = { friends, listeners: new Set() };
-  const entry = () => ({ kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: me }, status: { friends: structuredClone(fake.friends), certificate: null } });
+  const entry = () => ({ kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: fake.rootAuthor ?? me },
+    status: { friends: structuredClone(fake.friends), certificate: fake.rootAuthor ? { active: true, key: me } : null } });
   Object.assign(fake, {
     get: async () => entry(),
     query: async (ref, operation, input) => {
@@ -173,13 +173,13 @@ async function holder(t, net, { legacy = false, nativeOpen, nativeLaunch } = {})
     } };
   const gw = createGateway(coda, dir);
   await gw.start();
-  const startLending = () => (old?.createLending ?? createLending)(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
+  const startLending = () => (old?.createLending ?? createLending)(coda, { store, runtimeGateway: () => NOWHERE, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
   let lending = startLending();
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   await lending.start();
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   // H 的节点经它的通道身份可拨：来访者是哪台，宿主核过的身份就是哪台。
-  net.channels.set('node:nh', { host, machine: H });
+  net.channels.set('node:nh', { host, machine: H, bridge: bridge.id });
   return { host, lending, lend, bridge, accord, self: lending.self, agents, store, dir,
     async restart() { lending.stop(); lending = startLending(); await lending.start(); } };
 }
@@ -199,8 +199,18 @@ async function borrower(t, net, me, friends, { legacy = false } = {}) {
       assert.equal(streams, 'streams');
       const peer = net.channels.get(channel);
       if (!peer || scope !== SCOPE) throw fail('not_found', '没有此刻绑定着的这位好友');
+      // The older native plugin runs behind the isolated holder bridge in this compatibility fixture.
+      const address = { kind, id }, params = new URLSearchParams(search);
+      if (kind === RUNTIME) {
+        const offer = net.records.find(row => row.kind === KIND_AGENTS && row.author === peer.machine && row.audience.includes(me))
+          ?.body.agents.find(row => row.spec.isolatedRuntime?.target === id);
+        if (!offer) throw fail('not_found', '没有这份 Agent 授权');
+        Object.assign(address, { kind: BRIDGE, id: peer.bridge });
+        params.set('grant', offer.grant);
+        params.set('target', id);
+      }
       const endpoint = path.length ? '/' + path.join('/') : '';
-      return peer.host.stream({ kind, id }, stream, new Request(`http://stream${endpoint}${search}`, { method: body === undefined ? 'GET' : 'POST', signal, headers, ...(body === undefined ? {} : { body, duplex: 'half' }) }),
+      return peer.host.stream(address, stream, new Request(`http://stream${endpoint}?${params}`, { method: body === undefined ? 'GET' : 'POST', signal, headers, ...(body === undefined ? {} : { body, duplex: 'half' }) }),
         { caller: { friend: { author: me, machine: me, bindingAuthor: me, channel: `node:${me}`, scope: SCOPE } } });
     } };
   const gw = createGateway(coda, null), logs = [];
@@ -373,7 +383,7 @@ test('the lending rows say in use while a connection is open on the bridge for t
   await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
   const row = async () => (await h.self['agents.list']()).grants.find(one => one.grant === grant);
   assert.equal((await row()).inUse, undefined);
-  assert.deepEqual(await h.self['agents.targets'](), [{ id: PRIMARY, title: 'Antigravity 测试实例' }, { id: AGY, title: 'Antigravity' }]);
+  assert.deepEqual(await h.self['agents.targets'](), []);
   const reader = (await h.host.stream({ kind: BRIDGE, id: h.bridge.id }, 'acp-out',
     new Request('http://stream?' + new URLSearchParams({ grant, participant: PARTICIPANT, connection: CONNECTION, callback: NOWHERE })),
     { caller: { friend: { machine: B, channel: 'node:nb', scope: SCOPE } } })).body.getReader();
@@ -449,8 +459,8 @@ test('reading Accord failing for a moment keeps the catalog, its routes and its 
 test('a long agent name keeps the local proxy listed and bounds its route label', async t => {
   const { h, b } = await setup(t);
   const LONG = '🤖'.repeat(200);
-  h.agents.set('agent-long', { kind: AGENT, id: 'agent-long', owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: { ...primarySpec(), title: LONG }, status: {}, version: '1' });
-  const { grant } = await h.self['agents.grant']({ machine: B, agent: 'agent-long' });
+  h.agents.set('00000000-0000-4000-8000-020000000003', { kind: AGENT, id: '00000000-0000-4000-8000-020000000003', owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: { ...primarySpec(), title: LONG }, status: {}, version: '1' });
+  const { grant } = await h.self['agents.grant']({ machine: B, agent: '00000000-0000-4000-8000-020000000003' });
   await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
   const [target] = await targetsOf(b);
   assert.equal(target.id, targetId(H, grant));
@@ -468,12 +478,12 @@ test('malformed agent names are skipped one by one: a non-string title never thr
   const { grant: first } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
   await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
   const record = (id, spec) => h.agents.set(id, { kind: AGENT, id, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec, status: {}, version: '1' });
-  record('agent-object', { ...primarySpec(), title: { toString: null } });
-  record('agent-number', { ...primarySpec(), title: 7 });
-  record('agent-empty', { ...primarySpec(), title: '' });
+  record('00000000-0000-4000-8000-020000000004', { ...primarySpec(), title: { toString: null } });
+  record('00000000-0000-4000-8000-020000000005', { ...primarySpec(), title: 7 });
+  record('00000000-0000-4000-8000-020000000006', { ...primarySpec(), title: '' });
   const bad = [];
-  for (const id of ['agent-object', 'agent-number']) bad.push((await h.self['agents.grant']({ machine: B, agent: id })).grant);
-  const { grant: empty } = await h.self['agents.grant']({ machine: B, agent: 'agent-empty' });
+  for (const id of ['00000000-0000-4000-8000-020000000004', '00000000-0000-4000-8000-020000000005']) bad.push((await h.self['agents.grant']({ machine: B, agent: id })).grant);
+  const { grant: empty } = await h.self['agents.grant']({ machine: B, agent: '00000000-0000-4000-8000-020000000006' });
   // 同一轮：撤掉第一份，再授一份新的 Antigravity 测试实例（同一台、同一个 agent 重授要先撤，否则还是那份授权号）。
   await h.self['agents.revoke']({ grant: first });
   const { grant: second } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
@@ -555,10 +565,10 @@ test('each MCP Claude grant appears under the existing nickname and cannot use t
 });
 
 test('Friends compatibility matrix', async t => {
-  for (const [borrowerVersion, lenderVersion] of [[2, 2], [2, 1], [1, 2], [1, 1]]) {
-    await t.test(`Friends compatibility v${borrowerVersion} → v${lenderVersion}`, { timeout: 10000 }, async t => {
+  for (const [borrowerVersion, lenderVersion, root] of [[2, 2], [2, 1], [1, 2], [1, 1], [2, 2, key('e')]]) {
+    await t.test(root ? 'root author compatibility through delegated ACP' : `Friends compatibility v${borrowerVersion} → v${lenderVersion}`, { timeout: 10000 }, async t => {
       const { net, h, b } = await setup(t);
-      const v2 = borrowerVersion === 2 && lenderVersion === 2;
+      const probe = borrowerVersion === 2 && !root, v2 = probe && lenderVersion === 2;
       const wire = [];
       if (lenderVersion === 1) {
         // The old host has no registered session-v2 stream. The shared v1 handlers still run.
@@ -566,6 +576,16 @@ test('Friends compatibility matrix', async t => {
         net.channels.set('node:nh', { ...peer, host: { stream(ref, name, ...args) {
           if (name === 'session-v2') throw fail('not_found', '接口不存在');
           return peer.host.stream(ref, name, ...args);
+        } } });
+      }
+      if (root) {
+        b.accord.rootAuthor = root;
+        h.accord.setFriends([friendOf(B, { author: root, node: 'node:nb' })]);
+        const peer = net.channels.get('node:nh');
+        // The fixture supplies the identity after the host's root-author attestation.
+        net.channels.set('node:nh', { ...peer, host: { stream(ref, name, request, { caller }) {
+          assert.equal(caller.friend.machine, B);
+          return peer.host.stream(ref, name, request, { caller: { delegatedFriend: { ...caller.friend, rootAuthor: root } } });
         } } });
       }
       const dir = await tempDir(t);
@@ -583,7 +603,7 @@ test('Friends compatibility matrix', async t => {
       t.after(() => proxy.stop());
       await b.coda.stream(BRIDGE, 'mcp', proxy.reverseMcp);
       net.channels.set(`node:${B}`, { host: b.host });
-      const { grant } = await h.self['agents.grant']({ machine: B, agent: AGY });
+      const { grant } = await h.self['agents.grant']({ agent: AGY, ...(root ? { subject: { kind: 'rootAuthor', key: root } } : { machine: B }) });
       const path = await readFile(join(dir, ADDRESS), 'utf8');
       const socket = createConnection(path);
       socket.on('error', () => {});
@@ -594,9 +614,9 @@ test('Friends compatibility matrix', async t => {
       assert.deepEqual(catalog.targets.map(item => [item.id, item.agent]), [[targetId(H, grant), 'antigravity']]);
       send({ target: targetId(H, grant), participant: PARTICIPANT });
       await until(() => h.lend.opened.length === 1, '出借接口已打开');
-      assert.deepEqual(wire.slice(0, v2 ? 3 : borrowerVersion === 2 ? 2 : 1), v2
+      assert.deepEqual(wire.slice(0, v2 ? 3 : probe ? 2 : 1), v2
         ? ['session-v2/capabilities', 'session-v2/open', 'session-v2/events']
-        : borrowerVersion === 2 ? ['session-v2/capabilities', 'acp-out'] : ['acp-out']);
+        : probe ? ['session-v2/capabilities', 'acp-out'] : ['acp-out']);
       const call = h.lend.opened[0];
       call.push('{"ready":true}\n');
       assert.deepEqual((await incoming.next()).value, { ready: true });
@@ -645,8 +665,8 @@ test('Friends compatibility matrix', async t => {
 
 for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) {
   const label = (old) => old ? 'old' : 'new';
-  test(`Core 54 negotiation: ${label(oldBorrower)} borrower × ${label(oldHolder)} holder`,
-    { skip: !core || (oldBorrower || oldHolder) && !legacyPath ? '需要固定 Core 54 和旧 Friends 源码目录' : false }, async t => {
+  test(`Core 57 negotiation: ${label(oldBorrower)} borrower × ${label(oldHolder)} holder`,
+    { skip: !core || (oldBorrower || oldHolder) && !legacyPath ? '需要固定 Core 57 和旧 Friends 源码目录' : false }, async t => {
       const net = network();
       const h = await holder(t, net, { legacy: oldHolder, nativeOpen: async () => ({ output: new ReadableStream() }) });
       const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], { legacy: oldBorrower });
@@ -661,8 +681,15 @@ for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) 
         const { targets: [target] } = await b.runtimeCatalog();
         assert.deepEqual({ ...target, id: undefined }, {
           id: undefined, agent: 'antigravity', title: 'Antigravity', location: `好友 · ${titleOf(H)} · Antigravity`,
-          models: [], defaultModel: '', efforts: [], isolated: true,
+          models: [], defaultModel: '', efforts: [], isolated: true, runtime: { id: h.lend.provider.id, author: H },
         });
+        const { body } = net.records.find(record => record.kind === KIND_AGENTS && record.author === H);
+        assert.equal(body.v, 1);
+        const [original] = body.agents, secondRuntime = randomUUID();
+        body.agents.push(original, { grant, spec: { ...original.spec, isolatedRuntime: { ...original.spec.isolatedRuntime, target: secondRuntime } } });
+        await b.gateway.refresh();
+        assert.deepEqual((await b.runtimeCatalog()).targets.map(one => one.runtime.id), [target.runtime.id, secondRuntime]);
+        assert.equal((await targetsOf(b)).length, 1);
       } else {
         const dir = await tempDir(t);
         const { id } = await b.coda.put({ kind: BRIDGE, key: 'local' }, { spec: {} });
@@ -681,14 +708,33 @@ for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) 
         h.lend.opened[0].push('{"ready":true}\n');
         assert.deepEqual((await frames.next()).value, { ready: true });
         assert.equal(h.lend.opened[0].name, 'session');
-        assert.deepEqual(b.opened.map(call => call.stream), ['acp-out']);
+        assert.deepEqual(b.opened.map(call => call.stream), oldBorrower ? ['acp-out'] : ['session-v2', 'acp-out']);
       }
     });
 }
 
 
-test('Core 54 runtime through Friends: workspace round trips, cancellation, resume and revoke replay',
-  { skip: !corePath && '需要固定 Core 54 源码目录' }, async t => {
+test('a new machine grant is selectable by a v1 gateway and recognized once with its label by a v2 gateway', {
+  skip: !legacyPath,
+}, async t => {
+  const net = network(), h = await holder(t, net);
+  const lend = label => h.self['agents.grant']({ subject: { kind: 'machine', key: B }, agent: PRIMARY, label });
+  const [first, second] = await Promise.all([lend('Review'), lend('Review')]);
+  const friends = [friendOf(H, { node: 'node:nh' })];
+  const old = await borrower(t, net, B, friends, { legacy: true });
+  const current = await borrower(t, net, B, friends);
+  const ids = [first.target, second.target];
+  assert.deepEqual((await targetsOf(old)).map(row => row.id).sort(), [...ids].sort());
+  assert.deepEqual(new Map((await targetsOf(current)).map(row => [row.id, row.spec.title])),
+    new Map(ids.map(id => [id, `Review · ${id.slice(0, 8)}`])));
+  await h.self['agents.revoke']({ grant: first.grant });
+  await Promise.all([old.gateway.refresh(), current.gateway.refresh()]);
+  assert.deepEqual((await targetsOf(old)).map(row => row.id), [second.target]);
+  assert.deepEqual((await targetsOf(current)).map(row => [row.id, row.spec.title]), [[second.target, 'Review']]);
+});
+
+test('legacy isolated holder bridge with a fixture host: workspace round trips, cancellation, resume and revoke replay',
+  { skip: !corePath && '需要固定 Core 57 源码目录' }, async t => {
     const { openRuntime } = await load(corePath, 'src/components/session-config/remote-runtime.mjs');
     const { openRemoteMcp } = await load(corePath, 'src/components/session-config/remote-mcp.mjs');
     const checkout = await tempDir(t), net = network(), directories = [], saved = new Set();
@@ -746,10 +792,10 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     const gateway = (await b.runtimeRecord()).id;
     const binding = { mode: 'remote-mcp', agent: target.agent, provider: { kind: 'gateway', gateway }, target: target.id };
     const metrics = [], exchanges = [];
-    const open = async (side, record, name, req) => side.host.stream(record, name,
+    const open = async (side, record, name, req, caller = { machine: TEST_OWNER }) => side.host.stream(record, name,
       new Request(`http://gateway${req.search}`, { method: req.method,
         headers: req.headers, signal: req.signal, ...(req.body ? { body: req.body, duplex: 'half' } : {}) }),
-      { caller: { machine: TEST_OWNER } });
+      { caller });
     const calls = { async open(record, name, req) {
       const started = performance.now();
       const response = await open(b, record, name, req);
@@ -794,7 +840,7 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     assert.equal(metrics[0].outcome, 'answered');
     await until(() => exchanges.length >= before + 4);
     assert.equal(exchanges.length - before, 4, 'prompt plus three MCP answers use four POSTs');
-    t.diagnostic(JSON.stringify({ sample: 'FRIENDS_CORE54_BASELINE', platform: process.platform, arch: process.arch,
+    t.diagnostic(JSON.stringify({ sample: 'FRIENDS_LEGACY_BRIDGE_BASELINE', platform: process.platform, arch: process.arch,
       pid: process.pid, node: process.version, topology: 'single process, in-memory Accord and host relay',
       totalMs: performance.now() - taskStarted, turn: metrics[0], promptExchanges: exchanges.slice(before), startupExchanges: exchanges.slice(0, before) }));
 
@@ -807,6 +853,16 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     await assert.rejects(readFile(join(checkout, 'cancel.txt')), { code: 'ENOENT' });
     const firstOut = h.lend.opened.find(call => call.name === 'runtime-out');
     const borrowerConnection = b.opened.find(call => call.stream === 'runtime-out').params.connection;
+    const bRecord = { kind: RUNTIME_GATEWAY, id: gateway };
+    const write = id => ({ method: 'POST', body: '\n', search: `?target=${id}&connection=${borrowerConnection}` });
+    const { grant: secondGrant } = await h.self['agents.grant']({ machine: B, agent: AGY });
+    await b.gateway.refresh();
+    const secondTarget = (await b.runtimeCatalog()).targets.find(one => one.id === targetId(H, `${secondGrant}\0${target.runtime.id}`));
+    assert.ok(secondTarget);
+    const forwarded = b.opened.length;
+    await assert.rejects(open(b, bRecord, 'runtime-in', write(secondTarget.id)), { code: 'forbidden' });
+    await assert.rejects(open(b, bRecord, 'runtime-in', write(target.id), { machine: randomUUID(), role: 'backend' }), { code: 'forbidden' });
+    assert.equal(b.opened.length, forwarded);
     const cRecord = { kind: RUNTIME_GATEWAY, id: (await c.runtimeRecord()).id };
     const rejected = open(c, cRecord, 'runtime-in', { method: 'POST', body: '\n',
       search: `?target=${otherTarget.id}&connection=${borrowerConnection}` });
@@ -862,7 +918,59 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     assert.ok(h.lend.opened.every(one => one.name.startsWith('runtime-')));
   });
 
-test('Core 54 Friends gateway runs actual agy and returns the project workspace MCP result', {
+test('fixed Core 57 deduplicates gateway targets but keeps a saved gateway binding for resume and lookup',
+  { skip: !corePath && '需要固定 Core 57 源码目录' }, async t => {
+    const [{ AgentResources }, { executionRoute, refreshExecution }, { generateIdentity, signCert }] = await Promise.all([
+      'components/session-config/agent-resources', 'components/session-config/remote-runtime', 'domain/accord',
+    ].map(path => load(corePath, `src/${path}.mjs`)));
+    const now = Date.now(), agent = 'antigravity', machine = randomUUID(), alternate = randomUUID();
+    const gateway = randomUUID(), second = randomUUID(), here = randomUUID(), grant = randomUUID(), runtime = { id: randomUUID(), author: H };
+    const offer = { id: targetId(H, `${grant}\0${runtime.id}`), agent, title: 'Agent', location: 'Friends',
+      models: [], defaultModel: '', efforts: [], isolated: true, runtime };
+    const project = (id, owner) => [id, { owner, object: { id, provider: 'friends', spec: {}, status: { catalogRevision: 'one' } } }];
+    const heard = new Map([[machine, now], [alternate, now]]);
+    const sameMachine = randomUUID();
+    const gateways = new Map([project(second, alternate), project(gateway, machine), project(sameMachine, machine)]);
+    const remote = new Map([[RUNTIME_GATEWAY, gateways]]);
+    let offers = [offer];
+    const resources = new AgentResources({ agents: { installed: () => [] }, machineId: () => here, store: { now: () => now },
+      protocols: { get: () => null, list: () => [] }, mirror: { present() {}, remote, records: { heard: () => heard } },
+      protocolCalls: { query: async () => ({ result: { targets: offers } }) }, watch: () => () => {} });
+    t.after(() => resources.close());
+    await Promise.all(resources.reading.values());
+    const preferred = machine < alternate ? [gateway, sameMachine].sort()[0] : second;
+    assert.deepEqual(resources.listed().map(entry => entry.gateway), [preferred]);
+    assert.equal(resources.startTarget(agent, offer.id).gateway, preferred);
+
+    const binding = { mode: 'remote-mcp', provider: { kind: 'gateway', gateway, machine }, target: offer.id, agent, runtime };
+    assert.equal(resources.runtimeTarget(binding).gateway, gateway);
+    heard.set(machine, now - 4 * 60_000);
+    assert.throws(() => resources.runtimeTarget(binding), { code: 'peer_offline' });
+    assert.equal(resources.startTarget(agent, offer.id).gateway, second);
+    offers = [offer, { ...offer, runtime: { ...runtime, author: C } }, { ...offer, runtime: { ...runtime, id: randomUUID() } },
+      { ...offer, id: randomUUID() }];
+    await resources.queueGateway(second, true, RUNTIME_GATEWAY);
+    assert.equal(resources.listed().length, 4);
+    assert.throws(() => resources.startTarget(agent, offer.id), { code: 'invalid_input' });
+    const root = generateIdentity(), identity = generateIdentity();
+    const cert = signCert({ key: identity.author, from: now - 1, until: now + 1 }, root.privateKey);
+    const friends = { identity, certInfo: () => ({ root: root.author, cert }) };
+    const route = executionRoute(binding, here, friends);
+    const executionId = randomUUID();
+    let calls = 0;
+    await assert.rejects(refreshExecution({ route, friends, clock: { now: () => now },
+      binding: { executionId, participantId: PARTICIPANT, turnId: TURN, promptHash: 'a'.repeat(64) },
+      calls: { open(record, name, { owner, search }) {
+        calls++;
+        assert.deepEqual([record, name, owner], [{ kind: RUNTIME_GATEWAY, id: gateway }, 'runtime-result', machine]);
+        assert.deepEqual(Object.fromEntries(new URLSearchParams(search)), { target: offer.id, participant: PARTICIPANT, executionId });
+        throw fail('peer_offline', 'saved gateway is offline');
+      } },
+    }), { code: 'peer_offline' });
+    assert.equal(calls, 1);
+  });
+
+test('legacy isolated holder bridge runs actual agy and returns the project workspace MCP result', {
   skip: process.platform !== 'darwin' || !corePath || !agy,
   timeout: 20000,
 }, async t => {

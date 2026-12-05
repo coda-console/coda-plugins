@@ -83,14 +83,14 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ## 借给好友
 
-在 Coda 好友详情的「借给 TA 的 Agent」中，把本机 Antigravity 授给好友的一台机器。授权后，好友可以反复新建会话，续话沿用原授权。
+在 Coda 好友详情的「借给 TA 的 Agent」中，按原生资源 UUID 把本机或同空间的 Antigravity 授给好友。授权后，好友可以反复新建会话，续话沿用原授权。
 
 - **出借端**为 macOS，安装 Antigravity 和 Friends 插件，用出借机当前的 Antigravity 登录与额度。受限的 `agy` 在那台运行，登录凭据留在出借机。
-- **借用端**安装 Friends 和 Magpie，Coda 须支持 API Level 52。新会话按好友昵称选择 Antigravity，发送前可读出借方的模型和思考强度。
+- **借用端**安装 Friends，Coda 须支持 API Level 57。新会话可按授权的展示名选择 Antigravity，发送前可读出借方的模型和思考强度。
 - **工具执行**在借用方项目里。文件读写限项目内，命令默认人工审批，也可在会话中明确选择「跳过所有审批」。命令卡显示工作目录和执行结果。好友离线、MCP 未就绪或撤权时，会话说明原因；撤权中止连接和在途工具。
-- 已有 Antigravity 授权沿用原授权号。双方更新插件后走 Magpie 代理。新代理提供同步命令结果，权限菜单提供人工审批和全放行。
+- 已有 Antigravity 授权沿用原授权号，Magpie 的旧入口仍可用。
 
-更多见[好友插件](../friends/README.md#把本机的-agent-借给好友)。
+更多见[好友插件](../friends/README.md#把-agent-借给好友)。
 
 ## 已知限制
 
