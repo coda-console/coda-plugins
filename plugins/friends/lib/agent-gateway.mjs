@@ -25,7 +25,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { BRIDGE, BRIDGE_STREAMS, RUNTIME, passHeaders, isClaudeAgent, isAntigravityAgent } from './agent-lending.mjs';
+import { BRIDGE, BRIDGE_STREAMS, RUNTIME, passHeaders, isClaudeAgent, isAntigravityAgent, isCodexAgent } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, isAuthor, machineOf, signerOf, targetId, verifyAgents, verifyAgentTargets } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
@@ -127,7 +127,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           const machineName = lender ? lender.name : checked.body.machineName;
           const display = v2 ? [...(label.trim() || `${agentName(spec)} · ${machineName}`)].slice(0, 200).join('') : null;
           const location = v2 ? locationOf(machineName) : locationOf(name, agentName(spec));
-          if (isClaudeAgent(spec) || isAntigravityAgent(spec)) {
+          const codex = isCodexAgent(spec);
+          if (codex && (!v2 || checked.body.subjectKind !== 'rootAuthor' || spec.delegatedRuntime !== true || spec.isolatedOnly !== true)) continue;
+          if (codex || isClaudeAgent(spec) || isAntigravityAgent(spec)) {
             const agy = isAntigravityAgent(spec);
             if (spec.friendMcp === true && spec.title !== undefined && typeof spec.title !== 'string') {
               log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式：Agent 标题不是字符串`);

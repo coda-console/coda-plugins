@@ -3,15 +3,17 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.5.2",
+  "version": "2.5.3",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
     "onStartupFinished"
   ],
   "engines": {
-    "coda": 28
+    "coda": 57
   },
+  "uses": { "coda/agent@1": ["read"] },
+  "optionalUses": { "friends/agent-bridge@1": ["execution-grant"] },
   "categories": [
     "Agent"
   ],
@@ -98,6 +100,69 @@
       }
     },
     "protocols": [
+      {
+        "name": "codex/friend-runtime@1",
+        "title": "Codex 好友借用清理",
+        "status": { "type": "object", "properties": {}, "additionalProperties": false },
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {
+          "forget-isolated": {
+            "input": {
+              "type": "object",
+              "properties": {
+                "runtime": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+                },
+                "participant": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+                },
+                "peer": {
+                  "type": "object",
+                  "properties": {
+                    "machine": {
+                      "type": "string",
+                      "pattern": "^ed25519:[0-9a-f]{64}$"
+                    },
+                    "rootAuthor": {
+                      "type": "string",
+                      "pattern": "^ed25519:[0-9a-f]{64}$"
+                    }
+                  },
+                  "required": [
+                    "machine"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "runtime",
+                "participant",
+                "peer"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "session": {
+            "title": "关闭 Codex 好友隔离会话",
+            "read": true,
+            "operations": [
+              "forget-isolated"
+            ]
+          }
+        }
+      },
       {
         "name": "codex/account-pool@1",
         "title": "Codex 账号托管中心",
@@ -378,6 +443,8 @@
       }
     ],
     "protocolImplementations": [
+      "coda/agent-runtime@1",
+      "codex/friend-runtime@1",
       "codex/account-pool@1",
       {
         "kind": "coda/resource@1",

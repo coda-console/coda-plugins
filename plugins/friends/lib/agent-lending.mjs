@@ -19,6 +19,10 @@ export function isClaudeAgent(spec) {
 export function isAntigravityAgent(spec) {
   return spec?.plugin === 'antigravity' && spec.agent === 'antigravity';
 }
+export function isCodexAgent(spec) {
+  return spec?.plugin === 'codex' && spec.agent === 'codex';
+}
+const isLocalCodex = entry => entry?.local === true && entry.plugin === 'coda' && isCodexAgent(entry.spec);
 const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'coda' && isAntigravityAgent(entry.spec);
 export const RUNTIME = 'coda/agent-runtime@1';
 export const RUNTIME_STREAMS = ['runtime-out', 'runtime-in'];
@@ -42,9 +46,11 @@ const message = e => String(e?.message ?? e);
  */
 export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, reverseMcp, runtimeGateway = () => undefined } = {}) {
   const lendable = entry => platform === 'darwin' && isLocalAntigravity(entry);
-  const native = entry => entry?.plugin === 'coda' && (isClaudeAgent(entry.spec) || isAntigravityAgent(entry.spec));
+  const lendsCodex = entry => platform === 'darwin' && isLocalCodex(entry);
+  const native = entry => entry?.plugin === 'coda' && (isClaudeAgent(entry.spec) || isAntigravityAgent(entry.spec) || isCodexAgent(entry.spec));
   const matchesRuntime = (provider, record) => provider.owner === record.owner && provider.plugin === record.spec.plugin
-    && provider.spec.agent === record.spec.agent && provider.spec.isolated === true && provider.spec.nativeAgent === record.id;
+    && provider.spec.agent === record.spec.agent && provider.spec.isolated === true && provider.spec.nativeAgent === record.id
+    && (!isCodexAgent(record.spec) || provider.spec.platform === 'darwin');
   // `ready`：桥记录建好、六条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
   let stopped = false, bridgeId = null, owner = null, timer = null, chain = Promise.resolve(), ready = false, down = null, watched = false, lastMachines = null;
   let authorizationRevision = 0;
@@ -125,19 +131,21 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const legacy = [], agents = [], gateway = runtimeGateway();
     for (const row of rows) {
       const record = await agentRecord(row.agent);
-      if (!(row.friendMcp && localClaude(record) || lendable(record))) continue;
+      if (!(row.friendMcp && localClaude(record) || lendable(record) || lendsCodex(record))) continue;
       const provider = await isolatedRuntime(record, { legacy: subject.kind === 'machine' });
+      const codex = isLocalCodex(record);
+      if (codex && !provider) continue;
       const spec = { ...record.spec, friendMcp: true };
       const delegated = provider?.spec.nativeAgent === record.id;
       const offer = provider && { v: 1, target: provider.id, ...runtimeSpec(provider, record) };
-      if (subject.kind === 'machine' && !row.quota) {
+      if (!codex && subject.kind === 'machine' && !row.quota) {
         // 无原生绑定的旧运行时保留原有转发；新原生目标仅经已授权的 v2 网关入口。
         const isolatedRuntime = offer && (!delegated || !row.subject) ? offer : undefined;
         legacy.push({ grant: row.id, spec: { ...spec, ...(isolatedRuntime ? { isolatedRuntime } : {}) } });
       }
       if (row.subject) agents.push({ grant: row.id, agent: row.agent, label: row.label,
         spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer } : {}),
-          ...(delegated ? { delegatedRuntime: true } : {}), ...(row.quota ? { isolatedOnly: true } : {}) } });
+          ...(delegated ? { delegatedRuntime: true } : {}), ...(row.quota || codex ? { isolatedOnly: true } : {}) } });
     }
     if (subject.kind === 'rootAuthor' && roots.has(subject.key)) {
       for (const { offer, record, provider, bridge } of await spaceOffers()) {
@@ -212,11 +220,12 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   }
 
   async function isolatedRuntime(record, { legacy = false } = {}) {
+    if (isCodexAgent(record.spec) && !lendsCodex(record)) return;
     try {
       const providers = (await coda.list(RUNTIME, { scope: 'local' })).filter(provider => provider.local === true
         && provider.plugin === record.spec.plugin && provider.spec.agent === record.spec.agent && provider.spec.isolated === true);
-      return providers.find(provider => provider.spec.nativeAgent === record.id)
-        ?? (legacy && providers.length === 1 && providers[0].spec.nativeAgent === undefined ? providers[0] : undefined);
+      return providers.find(provider => matchesRuntime(provider, record))
+        ?? (!isCodexAgent(record.spec) && legacy && providers.length === 1 && providers[0].spec.nativeAgent === undefined ? providers[0] : undefined);
     } catch (error) { if (error?.code !== 'not_found') throw error; }
   }
 
@@ -251,11 +260,14 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     if (lendable(record) && !await runtime('antigravity'))
       throw fail('service_unavailable', '请在出借机更新 Antigravity 插件并确认它已启动');
     if (friendMcp && !await runtime()) throw fail('service_unavailable', '请在出借机更新 Claude 插件并确认它已启动');
-    if (!friendMcp && !lendable(record)) {
+    if (isLocalCodex(record)) {
+      if (!lendsCodex(record)) throw fail('invalid_input', 'Codex 只能在 macOS 的出借端借出');
+      if (recipient.kind !== 'rootAuthor') throw fail('invalid_input', 'Codex 隔离运行时需要已互认的好友根身份');
+    } else if (!friendMcp && !lendable(record)) {
       if (isLocalAntigravity(record)) throw fail('invalid_input', `Antigravity 只能在 macOS 的出借端借出，本机是 ${platform}`);
-      throw fail('invalid_input', '好友 Agent 授权只支持本机的 Claude 和 Antigravity');
+      throw fail('invalid_input', '好友 Agent 授权只支持本机的 Claude、Antigravity 和 Codex');
     }
-    if (quota || entrance) await requireQuotaRuntime(record);
+    if (isLocalCodex(record) || quota || entrance) await requireQuotaRuntime(record);
     const me = await identity();
     if (!isAuthor(me.machine)) throw fail('invalid_state', '读不出本机的机器钥匙，不能授权');
     const bound = entrance
@@ -315,6 +327,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         if (target) await coda.call({ kind: runtimeKind('claude'), id: target.id }, 'forget', { grant: row.id });
       } else {
         const record = await agentRecord(row.agent);
+        if (isLocalCodex(record)) return;
         const target = (!record || isLocalAntigravity(record)) && await runtime('antigravity');
         if (target) await coda.call({ kind: runtimeKind('antigravity'), id: target.id }, 'forget', { grant: row.id });
         else await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id });
@@ -436,7 +449,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     if (!ready) return [];
     const [{ agents, providers }, entries] = await Promise.all([resources(), bridges()]);
     const available = agents.filter(record => providers.some(provider => matchesRuntime(provider, record))
-      && (record.local ? localClaude(record) || lendable(record) : entries.some(bridge => bridge.owner === record.owner)));
+      && (record.local ? localClaude(record) || lendable(record) || lendsCodex(record) : entries.some(bridge => bridge.owner === record.owner)));
     return Promise.all(available.map(async entry => ({ id: entry.id, title: entry.spec.title || entry.spec.agent,
       ...(!entry.local ? { holder: entry.owner, machineName: await lenderName(entry.owner) } : {}) })));
   };
@@ -465,13 +478,17 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   }
 
   async function executionGrant({ target, participant, authorizationId, legacyMachine }, { caller }) {
-    if (caller?.machine !== owner || !['claude', 'antigravity'].includes(caller.plugin) || caller.friend || caller.delegatedFriend)
+    if (caller?.machine !== owner || !['claude', 'antigravity', 'codex'].includes(caller.plugin) || caller.friend || caller.delegatedFriend)
       throw refused();
     const provider = await coda.get({ kind: RUNTIME, id: target });
     if (provider?.local !== true || provider.plugin !== caller.plugin || !provider.spec.nativeAgent) return null;
+    if (caller.plugin === 'codex') {
+      const record = await agentRecord(provider.spec.nativeAgent);
+      if (legacyMachine || !lendsCodex(record) || !matchesRuntime(provider, record)) return null;
+    }
     const { machine: holder } = await identity();
     const policy = await store.agentExecutionGrant({ target, participant, authorizationId, agent: provider.spec.nativeAgent, holder, legacyMachine });
-    if (!policy) return null;
+    if (!policy || caller.plugin === 'codex' && agentSubject(policy.row).kind !== 'rootAuthor') return null;
     const { row, isolation } = policy;
     return { subject: agentSubject(row), id: row.id, ...(isolation ? { isolation } : {}),
       ...(row.quota ?? { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER }) };
@@ -610,7 +627,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     for (const row of await store.listAgentGrants()) {
       if (!row.subject || row.revokedAt !== undefined || row.holder.machine !== machine || !matchesAgentSubject(row, caller)) continue;
       const record = await agentRecord(row.agent);
-      if (!(row.friendMcp && localClaude(record) || lendable(record))) continue;
+      if (!(row.friendMcp && localClaude(record) || lendable(record) || lendsCodex(record))) continue;
       const provider = await isolatedRuntime(record);
       if (provider && target === targetId(machine, `${row.id}\0${provider.id}`))
         return { target, grant: row.id, runtime: provider.id };

@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -964,3 +965,220 @@ test('Core 57 delegates two lender-space ingresses to one native resource and au
   assert.equal(forgotten.length, 8);
   assert.deepEqual((await a.self('list')).grants.filter(row => row.grant === grant.grant).map(row => row.revokedAt), [revoked.revokedAt]);
 });
+
+test('Core 57 lends native Codex through the real Friends gateway and forgets it on revoke',
+  { skip: !core || process.platform !== 'darwin', timeout: 30_000 }, async t => {
+    assert.equal(execFileSync('git', ['-C', core, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), pin);
+    const load = file => import(pathToFileURL(join(core, file)).href);
+    const [{ start }, { productServer }, { crossingOf }, { readPlugin }, { generateIdentity, signBinding, signCert },
+      { until }, { agentResourceId }, { borrowerExecutionProof, executionHash, readExecutionFrame }] = await Promise.all([
+      'test/server.mjs', 'src/transport/http.mjs', 'src/crossing/index.mjs', 'src/components/plugins/plugin-rules.mjs',
+      'src/domain/accord.mjs', 'test/until.mjs', 'src/components/session-config/agent-resources.mjs',
+      'src/components/session-config/runtime-executions.mjs',
+    ].map(load));
+    const dir = await mkdtemp('/tmp/coda-codex57-');
+    const hosts = [], servers = [];
+    const stop = new AbortController();
+    t.after(async () => {
+      stop.abort();
+      for (const server of servers) { server.closeAllConnections(); server.close(); }
+      await Promise.all(hosts.map(host => host.close({ stopSessions: true })));
+      await rm(dir, { recursive: true, force: true });
+    });
+    const requests = [];
+    const responses = createServer(async (req, res) => {
+      if (req.url === '/v1/models') return res.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ data: [{ id: 'gpt-6.2-sol' }] }));
+      if (req.method !== 'POST' || req.url !== '/v1/responses') return res.writeHead(404).end();
+      const body = JSON.parse(await new Response(req).text());
+      requests.push(body.model);
+      const item = { id: 'msg_fixture', type: 'message', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', text: 'Codex ran', annotations: [] }] };
+      const completed = { id: 'resp_fixture', model: body.model, status: 'completed', output: [item],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } };
+      const events = [
+        { type: 'response.created', response: { ...completed, output: [], status: 'in_progress' } },
+        { type: 'response.output_item.added', item, output_index: 0 },
+        { type: 'response.output_item.done', item, output_index: 0 },
+        { type: 'response.completed', response: completed },
+      ];
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+        .end(events.map(event => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
+    });
+    servers.push(responses);
+    const modelUrl = await listen(responses);
+    const probe = join(dir, 'probe');
+    await mkdir(probe);
+    await writeFile(join(probe, 'package.json'), JSON.stringify({ name: 'probe', version: '1.0.0', engines: { coda: 57 },
+      contributes: { modelProviders: [{ id: 'responses', title: 'Probe', api: 'openai-responses', scope: 'local' }] } }));
+    const codex = fileURLToPath(new URL('../../../plugins/codex', import.meta.url));
+    const now = 6, root = generateIdentity();
+    const friendsPlugin = readPlugin(friendsPath, { kind: 'builtin' });
+    const client = await start({ root: join(dir, 'borrower'), now: () => now, space: false,
+      plugins: { catalog: new Map([['friends', friendsPlugin]]) } });
+    hosts.push(client);
+    const borrower = client.service.friends, borrowerIdentity = borrower.identity;
+    borrower.friendScope = () => scope;
+    const cert = signCert({ key: borrowerIdentity.author, from: 0, until: 100 }, root.privateKey);
+    borrower.setCert({ root: root.author, cert });
+    const friend = { friend: true, node: 'borrower', device: 'node:borrower', scope };
+    const ingress = new Map(), delegated = [];
+    async function boot(name, paths) {
+      const plugins = paths.map(path => readPlugin(path, { kind: 'builtin' }));
+      const host = await start({ root: join(dir, name), now: () => now, space: false,
+        plugins: { catalog: new Map(plugins.map(plugin => [plugin.id, plugin])) } });
+      hosts.push(host);
+      const { service } = host, id = service.serviceID;
+      service.friends.friendScope = () => scope;
+      service.directoryRecords.own('machines', () => [{ name: id, spec: { name, delegationKey: service.friends.delegationKey() } }]);
+      const server = productServer(service, {}, req => {
+        const backend = req.headers['test-backend'];
+        if (backend) {
+          assert.ok(ingress.has(backend) && backend !== id);
+          return { backend, device: 'backend:' + backend, space: scope };
+        }
+        assert.equal(name, 'entry');
+        return friend;
+      });
+      servers.push(server);
+      const url = await listen(server);
+      ingress.set(id, url);
+      return { id, url, name, service, self: (operation, input = {}) => service.views.pluginHost.querySelf('friends', 'agents.' + operation, input) };
+    }
+    const holder = await boot('holder', [friendsPath, codex, probe]);
+    const entry = await boot('entry', [friendsPath]);
+    const space = [entry, holder];
+    for (const { service, id } of space) {
+      const request = async ({ owner }, path, { method, headers, body, signal }) => {
+        if (path.startsWith('/v1/delegated/records/')) delegated.push({ path, signed: Boolean(headers['coda-friend-delegation']) });
+        return answered(await fetch(ingress.get(owner) + path, { method, headers: { ...headers, 'test-backend': id },
+          body, signal, ...(body ? { duplex: 'half' } : {}) }));
+      };
+      service.crossingModule = crossingOf({
+        backends: async () => space.map(({ id: owner, name }) => ({ owner, name })),
+        exchange: async (method, target, path, { body, headers, signal }) => (await request(target, path, {
+          method, body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...headers }, signal,
+        })).json(),
+        open: request,
+      }, (owner, subject) => service.friends.coreClaim(owner, subject, id));
+    }
+    entry.service.friends.acceptBinding(friend, { binding: signBinding({ author: root.author, id: friend.node,
+      version: now, scope, endpoint: friend.node, cert }, borrowerIdentity.privateKey) });
+    await Promise.all([entry.service.plugins.install('friends'), holder.service.plugins.install('friends'), holder.service.plugins.install('probe')]);
+    const models = holder.service.plugins.models;
+    const modelService = models.registerLocal('probe', 'responses', { url: modelUrl + '/v1' });
+    await models.listening();
+    await holder.service.plugins.install('codex');
+    holder.service.plugins.setSettings('codex', { 'codex.modelProviders': { value: [modelService.name] } });
+    await holder.service.views.pluginHost.module('codex');
+    const agent = agentResourceId(holder.id, 'codex'), author = holder.service.friends.identity.author;
+    const runtime = holder.service.protocols.list(RUNTIME).find(record => record.spec.nativeAgent === agent);
+    assert.ok(runtime);
+    assert.equal(runtime.spec.platform, 'darwin');
+    await Promise.all(space.map(({ service }) => service.recordDirectoryHost.follow()));
+    await until(async () => (await entry.self('targets')).some(row => row.id === agent && row.holder === holder.id), 'Codex in entry picker');
+    await until(() => holder.service.protocolMirror.copy(BRIDGE, entry.service.protocols.list(BRIDGE)[0]?.id)?.spec.author, 'entry bridge at holder');
+    await until(() => holder.service.callKernelHost.delegationKeyOf(entry.id), 'entry delegation key at holder');
+    const subject = { kind: 'rootAuthor', key: root.author }, quota = { from: 0, to: 10, limit: 1 };
+    const grant = await entry.self('grant', { agent, subject, quota, label: 'Codex test' });
+    assert.equal(grant.holder, holder.id);
+    assert.deepEqual((await holder.self('list')).grants.find(row => row.grant === grant.grant)?.quota, quota);
+    const offer = await until(() => entry.service.friends.read(KIND_AGENT_TARGETS)
+      .flatMap(({ record }) => record.body.agents).find(item => item.grant === grant.grant), 'signed Codex offer');
+    assert.equal(offer.spec.delegatedRuntime, true);
+    assert.equal(offer.spec.isolatedOnly, true);
+    const target = targetId(author, grant.grant + '\0' + runtime.id);
+    const entryIdentity = entry.service.friends.identity;
+    borrower.acceptBinding({ ...friend, node: entry.name, device: 'node:' + entry.name }, { binding: signBinding({
+      author: entryIdentity.author, id: entry.name, version: now, scope, endpoint: entry.name,
+    }, entryIdentity.privateKey) });
+    client.service.crossingModule = crossingOf({
+      backends: async () => [],
+      async call(method, path, { body } = {}) {
+        if (path === '/status') return { node: friend.node };
+        if (path === '/peers') return { peers: [{ node: entry.name, ip: '100.64.0.4' }] };
+        assert.equal(path, '/dial/100.64.0.4/v1/directory');
+        return (await answered(await fetch(entry.url + '/v1/directory', { method, body: JSON.stringify(body) }))).json();
+      },
+    });
+    await client.service.recordDirectoryHost.follow();
+    await client.service.plugins.install('friends');
+    await until(() => client.service.agentResources.listed().some(row => row.agentTarget === 'coda://agents/' + target),
+      'signed Codex offer in borrower catalog');
+    const gateway = entry.service.protocols.list(kind)[0].id;
+    const participant = randomUUID(), connection = randomUUID();
+    const open = (name, input, frame) => fetch(entry.url + `/v1/records/${kind}/${gateway}/streams/${name}?`
+      + new URLSearchParams({ target, ...input }), { method: frame ? 'POST' : 'GET', body: frame && JSON.stringify(frame) + '\n',
+        headers: ndjson, signal: stop.signal });
+    const output = readFrames((await answered(await open('runtime-out', { participant, connection }))).body);
+    assert.deepEqual((await output.next()).value, { ready: true });
+    assert.ok(delegated.some(call => call.signed && call.path.includes('/streams/runtime-out')));
+    const ledger = JSON.parse(await readFile(join(dir, 'holder', 'plugins', 'friends', 'rpc', 'agent-participants.json'), 'utf8'));
+    assert.ok(Object.values(ledger.entries).some(item => item.participant === participant && item.delegated
+      && item.isolation.rootAuthor === root.author && item.isolation.machine === borrowerIdentity.author));
+    const message = (method, params) => ({ jsonrpc: '2.0', id: randomUUID(), method, params });
+    const send = frame => open('runtime-in', { connection }, frame);
+    async function reply(id) {
+      for (;;) {
+        const { value: frame, done } = await output.next();
+        assert.equal(done, false, 'Codex runtime stream ended');
+        assert.equal(frame.error, undefined, JSON.stringify(frame));
+        if (frame.acp?.id === id) return frame;
+      }
+    }
+    async function acp(method, params) {
+      const request = message(method, params);
+      assert.equal((await answered(await send({ acp: request }))).status, 204);
+      const { acp } = await reply(request.id);
+      assert.ok(acp.result, JSON.stringify(acp));
+      return acp.result;
+    }
+    await acp('initialize', { protocolVersion: 1, clientInfo: { name: 'test', version: '1' } });
+    const { sessionId } = await acp('session/new', { cwd: '/project', mcpServers: [] });
+    function prompt(text) {
+      const acp = message('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+      const binding = { executionId: acp.id, participantId: participant, turnId: randomUUID(), promptHash: executionHash(acp) };
+      const proof = borrowerExecutionProof(borrower, 'prompt', runtime.id, binding, now);
+      return { binding, send: () => send({ acp, execution: { turnId: binding.turnId, proof } }) };
+    }
+    const first = prompt('open one turn');
+    assert.equal((await answered(await first.send())).status, 204);
+    const accepted = await reply(first.binding.executionId);
+    assert.equal(accepted.acp.result.stopReason, 'end_turn');
+    assert.equal(accepted.execution.proof.author, author);
+    const executions = client.service.sessionConfig.runtimeExecutions;
+    const route = { providerId: runtime.id, providerAuthor: author, principal: JSON.stringify(['friend', root.author, borrowerIdentity.author]) };
+    assert.equal(executions.accept(route, first.binding, accepted.execution, accepted.acp).state, 'completed');
+    const denied = prompt('must never reach Codex');
+    const refusal = await answered(await denied.send());
+    assert.equal(refusal.status, 200);
+    const receipt = await readExecutionFrame(refusal.body);
+    assert.equal(executions.accept(route, denied.binding, receipt).state, 'not_started');
+    assert.equal(receipt.fact.authorizationId, grant.grant);
+    assert.equal(receipt.proof.author, author);
+    assert.deepEqual(requests, ['gpt-6.2-sol']);
+    const { executionId, turnId, promptHash } = first.binding;
+    const lookup = () => open('runtime-result', { participant, executionId }, { turnId, promptHash,
+      proof: borrowerExecutionProof(borrower, 'lookup', runtime.id, first.binding, now) });
+    const recovered = await readExecutionFrame((await answered(await lookup())).body);
+    assert.deepEqual(executions.accept(route, first.binding, recovered), accepted.execution.fact);
+    assert.ok(delegated.some(call => call.signed && call.path.includes('/streams/runtime-result')));
+    const sessions = join(dir, 'holder', 'plugins', 'codex', 'isolated-sessions');
+    const [identityDirectory] = await readdir(sessions);
+    const participantDirectory = join(sessions, identityDirectory, participant);
+    const executable = fileURLToPath(new URL('../../../plugins/codex/agent/isolated-entry.mjs', import.meta.url));
+    const processList = () => execFileSync('/bin/ps', ['-axo', 'pgid=,command='], { encoding: 'utf8' }).split('\n');
+    const isolate = processList().find(line => line.includes(executable) && line.includes(participant));
+    assert.ok(isolate);
+    const pgid = Number(isolate.trim().split(/\s+/)[0]);
+    const revoked = await entry.self('revoke', { agent, holder: holder.id, grant: grant.grant });
+    assert.ok(revoked.revokedAt);
+    assert.equal(revoked.cleanup, undefined, revoked.cleanupError);
+    await assert.rejects(readdir(participantDirectory), { code: 'ENOENT' });
+    assert.throws(() => process.kill(-pgid, 0), { code: 'ESRCH' });
+    assert.equal((await (await lookup()).json()).error.code, 'forbidden');
+    assert.equal(await output.next().then(result => result.done, () => true), true);
+    const again = await holder.self('revoke', { grant: grant.grant });
+    assert.equal(again.revokedAt, revoked.revokedAt);
+    assert.equal(again.cleanup, undefined, again.cleanupError);
+  });
