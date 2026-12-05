@@ -1146,7 +1146,10 @@ test('发现未完成不当作空仓：认不出的旧库只进 uncertain，判�
 });
 
 test('来源一时查不清时保留上次确认的归属：两端都如实报 identity_unavailable、原件保留，恢复即接上', async t => {
-  const errors = t.mock.method(console, 'error', () => {});
+  const scan = Promise.withResolvers();
+  t.mock.method(console, 'error', message => {
+    if (message === `研究记忆：查不到项目 ${P1} 的来源，沿用上次确认的归属：宿主忙`) scan.resolve();
+  });
   const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '已确认归属的旧结论') } });
   const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
   assert.match((await mini1.call('wake', {}, s1)).text, /已确认归属的旧结论/); // 首次确认：写下 REPO 归属并公布
@@ -1154,8 +1157,14 @@ test('来源一时查不清时保留上次确认的归属：两端都如实报 i
   const digest = JSON.parse((await engineOf(mini1)).spec.held)[0].repo;
   // 宿主暂时认不出这个目录属于哪个仓：上次确认的归属原样保留、照常公布。
   mini1.identities.set(P1, new Error('宿主忙'));
-  reproject(mini1, P1, { name: '同一个显示名' });
-  await until(async () => errors.mock.calls.some(call => /沿用上次确认的归属/.test(call.arguments[0])));
+  // 项目观察器只触发后台重扫，等扫描读完原件并报告沿用归属。
+  const timeout = setTimeout(() => scan.reject(new Error(`项目 ${P1} 更新后 5 秒内未报告来源查询失败并沿用上次确认的归属`)), 5000);
+  try {
+    reproject(mini1, P1, { name: '同一个显示名' });
+    await scan.promise;
+  } finally {
+    clearTimeout(timeout);
+  }
   const [kept] = JSON.parse((await engineOf(mini1)).spec.held);
   assert.equal(kept.repo, digest);
   assert.equal(kept.state, undefined);
