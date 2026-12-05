@@ -19,15 +19,23 @@ import { KIND_AGENT_TARGETS } from '../../../plugins/friends/lib/rpc-format.mjs'
 import { BRIDGE, RUNTIME } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
+const core59 = process.env.FRIENDS_CORE59_BACKEND;
 const namedModesCore = process.env.FRIENDS_CORE58_NAMED_MODES_BACKEND;
 const core58 = namedModesCore ?? process.env.FRIENDS_CORE58_BACKEND;
-const core = core58 ?? process.env.FRIENDS_CORE57_BACKEND;
-const level = core58 ? 58 : 57;
-const pin = namedModesCore ? '6af79d8d80f2f39e7dd29858a85a2b861ce3917f' : core58 ? 'cad2937556871c41f23d854ab514864f8709301c' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
+const core = core59 ?? core58 ?? process.env.FRIENDS_CORE57_BACKEND;
+const level = core59 ? 59 : core58 ? 58 : 57;
+const pin = core59 ? 'f7fb1f24e5708ce85e3b6d5e0c095002dac81a43' : namedModesCore ? '6af79d8d80f2f39e7dd29858a85a2b861ce3917f' : core58 ? 'cad2937556871c41f23d854ab514864f8709301c' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
 const friendsPath = fileURLToPath(new URL('../../../plugins/friends', import.meta.url));
 const scope = 'coda-space/shared-friends-test';
 const kind = RUNTIME_GATEWAY;
 const model = 'fixture-model';
+const fixtureModels = core59 ? [
+  { id: model, efforts: [{ id: 'low' }, { id: 'high', name: '高' }] },
+  { id: 'effort-light', efforts: [{ id: 'low' }] },
+  { id: 'effort-default-only', efforts: [] },
+  { id: 'legacy-model' },
+] : [{ id: model }];
+const fixtureEfforts = core59 ? [{ id: 'medium' }] : [];
 const ndjson = { 'content-type': 'application/x-ndjson' };
 
 async function listen(server) {
@@ -87,8 +95,8 @@ async function nativeFixture(dir, id = 'gateway-test-agent') {
       await coda.stream('${compatibility}', 'session', () => new Response('legacy session'));
       await coda.put({ kind: '${compatibility}', key: 'legacy' }, { spec: {} });
       coda.protocols.register('fixture', 'publish', ({ nativeAgent }) => coda.put({ kind, key: 'local' }, {
-        spec: { nativeAgent, agent: 'claude-sdk', title: 'Shared friend', models: [{ id: '${model}' }], defaultModel: '${model}',
-          efforts: [], platform: 'fixture', isolated: true }, status: {},
+        spec: { nativeAgent, agent: 'claude-sdk', title: 'Shared friend', models: ${JSON.stringify(fixtureModels)}, defaultModel: '${model}',
+          efforts: ${JSON.stringify(fixtureEfforts)}, platform: 'fixture', isolated: true }, status: {},
       }));
       coda.protocols.register('fixture', 'control', ({ callback, end, drop, probe } = {}) => {
         if (probe) secondHop = probe;
@@ -305,7 +313,16 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
   const catalog = (machine, owner = hub.id, ref = record) =>
     machine.service.protocolCalls.query(ref, 'catalog', {}, randomUUID(), { parent: ref, owner }).then(({ result }) => result);
   const gatewayOffer = async machine => (await catalog(machine)).targets.find(item => item.id === target);
-  await until(() => gatewayOffer(hub), 'signed offer on its original gateway');
+  if (core59) {
+    const published = await until(() => hub.service.friends.read(KIND_AGENT_TARGETS).flatMap(({ record }) => record.body.agents)
+      .find(offer => offer.grant === existing.id)?.spec.isolatedRuntime, 'signed offer reaches the Friends gateway');
+    assert.deepEqual(published.models, fixtureModels);
+    t.diagnostic('signed offer received with per-model effort data intact');
+  }
+  await until(() => {
+    t.signal.throwIfAborted();
+    return gatewayOffer(hub);
+  }, 'signed offer on its original gateway');
   for (const machine of [a, b]) {
     const projection = await until(() => machine.service.protocolMirror.copy(kind, original.id), 'Friends gateway projection');
     await until(() => hub.service.callKernelHost.delegationKeyOf(machine.id) === machine.service.friends.delegationKey(), 'project Core verification key');
@@ -314,12 +331,20 @@ test(`pinned Core ${level} loads Friends and runs an existing grant across two p
     assert.equal(projection.owner, hub.id);
     await until(() => machine.service.agentResources.listed().some(entry => entry.gateway === original.id), 'signed Friends catalog');
     const resource = (await gatewayOffer(machine));
-    assert.deepEqual(resource.models, [{ id: model }]);
+    assert.deepEqual(resource.models, fixtureModels);
+    assert.deepEqual(resource.efforts, fixtureEfforts);
     assert.equal(resource.defaultModel, model);
     const choices = machine.service.agentResources.catalog({ agent: 'claude-sdk', agentTarget: target });
     assert.equal(choices.current.model, model);
-    assert.deepEqual(choices.models.map(({ id }) => id), [model]);
-    if (namedModesCore) {
+    assert.deepEqual(choices.models.map(({ id }) => id), fixtureModels.map(({ id }) => id));
+    if (core59) {
+      const effortsFor = model => machine.service.agentResources.catalog({ agent: 'claude-sdk', agentTarget: target, model }).efforts;
+      assert.deepEqual(effortsFor(undefined), fixtureModels[0].efforts);
+      assert.deepEqual(effortsFor('effort-light'), fixtureModels[1].efforts);
+      assert.deepEqual(effortsFor('effort-default-only'), []);
+      assert.deepEqual(effortsFor('legacy-model'), fixtureEfforts);
+    }
+    if (namedModesCore || core59) {
       assert.deepEqual(choices.modes, [{ id: 'review-writes', name: '人工审批' }]);
       assert.equal(choices.tiers.auto, null);
     }

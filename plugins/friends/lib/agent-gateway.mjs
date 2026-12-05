@@ -46,7 +46,8 @@ const mode = { ...label, type: ['string', 'null'] };
 const tiers = object({ manual: mode, auto: mode, full: mode, safe: { type: 'array', items: label },
   default: { enum: ['safe', 'manual', 'auto', 'full', null] } });
 const offerSchema = object({ v: { const: 1 }, target: uuid, agent: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,39}$' },
-  title: label, models: choices, defaultModel: { type: 'string', maxLength: 200 }, efforts: choices, isolated: { const: true }, tiers },
+  title: label, models: { type: 'array', items: object({ id: label, name: label, efforts: choices }, ['id']) },
+  defaultModel: { type: 'string', maxLength: 200 }, efforts: choices, isolated: { const: true }, tiers },
   ['v', 'target', 'agent', 'title', 'models', 'defaultModel', 'efforts', 'isolated']);
 const keysAre = (value, keys) => value !== null && typeof value === 'object' && Object.keys(value).sort().join() === keys;
 // core 只由宿主在同空间跨机验签后写进调用上下文。
