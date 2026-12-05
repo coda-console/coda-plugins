@@ -137,7 +137,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
       await previous?.done;
       if (delegatedFriend && !await authorize()) throw fail('forbidden', '好友没有这份 Agent 授权');
       signal.throwIfAborted();
-      return open({ directory, stop, signal, forward });
+      return open({ directory, stop, signal, forward, idle: () => run.queued === 0 && callbacks.size === 0 });
     })();
     const body = new ReadableStream({
       start(controller) {
@@ -161,6 +161,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
                 await writable.promise;
               }
               emit({ acp });
+              native.emitted(acp);
             }
           } catch {
             if (!signal.aborted && controller.desiredSize > 0) emit({ error: { code: 'service_unavailable', message: '隔离运行时已结束' } });
@@ -201,7 +202,10 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
             if (!error.rpcCode) throw error;
             run.emit({ acp: { jsonrpc: '2.0', id: value.acp.id, error: { code: error.rpcCode, message: error.message } } });
           }
-        }).catch(error => run.stop.abort(error)).finally(() => run.queued--);
+        }).catch(error => run.stop.abort(error)).finally(async () => {
+          run.queued--;
+          if (!run.signal.aborted) (await run.native).settled();
+        });
       } else if (!done && Number.isSafeInteger(value.mcpResult) && Object.keys(value).length === 2
         && Number.isInteger(value.result?.status) && value.result.status >= 200 && value.result.status <= 599
         && typeof value.result.body === 'string') {
@@ -221,6 +225,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
       const run = active.get(directory);
       run?.stop.abort();
       await run?.done;
+      await run?.writes;
       await remove(directory);
     })().finally(() => cleaning.delete(directory)));
     await cleaning.get(directory);

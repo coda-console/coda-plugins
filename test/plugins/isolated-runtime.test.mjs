@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { createMockCoda, TEST_OWNER } from '../helpers/mock-coda.mjs';
+import { queries } from './claude/fixture-sdk.mjs';
 
 const kind = 'coda/agent-runtime@1';
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' };
@@ -31,11 +33,20 @@ const mcp = (method, id, params = {}) => ({ jsonrpc: '2.0', method, id, params }
 for (const plugin of ['claude', 'antigravity']) {
   test(`${plugin} serves isolated Core connections and retains the Friends entry`, { timeout: 10000 }, async t => {
     if (plugin === 'antigravity') t.mock.property(process, 'platform', 'darwin');
+    else {
+      const sdk = new URL('./claude/fixture-sdk.mjs', import.meta.url).href;
+      const hooks = registerHooks({ resolve(specifier, context, next) {
+        if (specifier === '@anthropic-ai/claude-agent-sdk' && context.parentURL?.endsWith('/claude/friend-runtime.mjs'))
+          return { url: sdk, shortCircuit: true };
+        return next(specifier, context);
+      } });
+      t.after(() => hooks.deregister());
+    }
     const { activate, deactivate } = await import(`../../plugins/${plugin}/friend-runtime.mjs`);
     const manifest = JSON.parse(await readFile(new URL(`../../plugins/${plugin}/package.json`, import.meta.url)));
     const state = await mkdtemp(join(tmpdir(), plugin + '-runtime-'));
     const host = createMockCoda({ plugin: { id: plugin, state, protocols: [protocol, ...manifest.contributes.protocols] } });
-    const nativeSession = randomUUID();
+    let nativeSession = randomUUID();
     const launches = [];
     function launch(directory, url) {
       const closed = Promise.withResolvers();
@@ -55,7 +66,6 @@ for (const plugin of ['claude', 'antigravity']) {
     }
     host.coda.spawn = (_command, args, { cwd, env }) => {
       if (args[1] === '--forget-isolated') {
-        assert.equal(cwd, launches.at(-1).directory);
         return { stdout: new PassThrough(), stderr: new PassThrough(), exited: Promise.resolve({ code: 0 }) };
       }
       return launch(cwd, env.CODA_CLAUDE_FRIEND_MCP);
@@ -135,8 +145,20 @@ for (const plugin of ['claude', 'antigravity']) {
     await send('session/new', 2, { cwd: '/project', _meta: names });
     const opened = (await next(reader)).acp;
     assert.equal(opened.id, 2);
+    if (plugin === 'claude') nativeSession = opened.result.sessionId;
     assert.equal(opened.result.sessionId, nativeSession);
-    const first = launches.at(-1);
+    async function current() {
+      if (plugin === 'antigravity') return launches.at(-1);
+      const query = queries.get(nativeSession);
+      const config = JSON.parse(await readFile(query.options.extraArgs['mcp-config']));
+      return { directory: query.options.cwd, url: config.mcpServers.controller.url, child: { exited: Promise.resolve() } };
+    }
+    const first = await current();
+    if (plugin === 'claude') {
+      await send('session/new', 'second-open', { cwd: '/project', _meta: { coda: { friendMcpNames: ['unapproved'] } } });
+      assert.equal((await next(reader)).acp.error.code, -32600);
+      assert.equal((await fetch(first.url + '/unapproved', { method: 'POST', body: '{}' })).status, 404);
+    }
     const named = first.url + '/coda';
     const http = (url, body, signal) => fetch(url, { method: 'POST', body, signal });
     assert.equal((await http(first.url + '/../unsafe', '{}')).status, 404);
@@ -177,7 +199,7 @@ for (const plugin of ['claude', 'antigravity']) {
     assert.equal((await next(reader)).acp.id, 3);
     await send('session/load', 4, { sessionId: nativeSession, cwd: '/project' }, resumed);
     assert.equal((await next(reader)).acp.id, 4);
-    const second = launches.at(-1);
+    const second = await current();
     assert.equal(second.directory, first.directory);
     const core = { machine: peer.machine, plugin: 'coda' };
     assert.deepEqual(await forget(core), {});

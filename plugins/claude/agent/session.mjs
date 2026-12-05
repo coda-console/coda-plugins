@@ -7,6 +7,7 @@
 // that is to go on later is compacted before its cache expires, as the plugin's lifecycle process asks (compaction.mjs).
 // What the SDK sends that is not registered, and native tools not known, are told to Coda (registry.mjs).
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -103,6 +104,7 @@ export class ClaudeSession {
     this.turnModels = new Set();
     // The model services chosen in Coda (providers.mjs), and the service's model the query runs on: null on Claude's own.
     this.borrowed = borrowed;
+    if (borrowed?.isolated) this.pendingInputs = [];
     this.services = borrowed ? [] : chosenServices(env); this.serviceModel = null;
     this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
@@ -127,7 +129,7 @@ export class ClaudeSession {
       .onRequest('initialize', params => params ?? {}, ({ params }) => {
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
-          agentCapabilities: { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {}, sessionState: {} } } },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && { compact: {} }), sessionState: {} } } },
           _meta: { steering: { supported: true } } };
       })
       // Read these requests as sent: the SDK's own parsers drop fields its schema does not name.
@@ -240,6 +242,7 @@ export class ClaudeSession {
       const email = initialization.account?.email;
       this.account = typeof email === 'string' && email.trim() ? accountHash(email) : null;
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
+      if (this.phase !== 'starting') throw notRunning(this.endReason);
       this.phase = 'running';
       return { ...(resume ? {} : { sessionId: this.sessionId }), configOptions: this.options(),
         ...(this.borrowed ? { _meta: { coda: { friendMcpNames: this.borrowed.names } } } : {}) };
@@ -276,7 +279,14 @@ export class ClaudeSession {
     // A compaction in the query moved off ends with it.
     this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
     this.query = this.sdk.query({ prompt: this.input, options: { ...this.launch, ...at, settings,
-      ...(this.phase === 'running' ? { permissionMode: this.current.mode, model: entry ? entry.model : this.current.model } : {}) } });
+      ...(['running', 'waking'].includes(this.phase) ? { permissionMode: this.current.mode, model: entry ? entry.model : this.current.model } : {}),
+      ...(this.pendingInputs && { spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
+        const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+        child.stderr.on('data', this.launch.stderr);
+        // SDK close drains stdin and ends the transport before the native process necessarily exits.
+        this.nativeExit = new Promise(resolve => child.once('close', resolve));
+        return child;
+      } }) } });
     this.pump = this.consume(this.query);
   }
   async initialized() {
@@ -290,6 +300,80 @@ export class ClaudeSession {
   async ultracode() {
     const { applied } = await this.query.getSettings();
     return applied.ultracodeAvailable ? applied.ultracode === true : null;
+  }
+  // The isolated link owns the ACP connection. Only its native query is replaced.
+  advanceIsolated() {
+    if (this.advanceScheduled || this.transition) return;
+    this.advanceScheduled = true;
+    setImmediate(() => {
+      this.advanceScheduled = false;
+      if (this.transition || this.prompts.size) return;
+      if (this.pendingInputs.length && ['sleeping', 'running'].includes(this.phase)) {
+        this.transition = this.runIsolatedInput().finally(() => this.isolatedTransitionEnded());
+      } else if (this.phase === 'running' && this.matchedResult && this.execution === 'idle'
+          && !this.input.queue.length && !this.steering.size && !this.waits.pending && !this.waits.foreground.size && !this.withdrawals.size
+          && this.borrowed.isolated.settled()) {
+        this.phase = 'parking';
+        this.transition = this.parkIsolated().finally(() => this.isolatedTransitionEnded());
+      }
+    });
+  }
+  isolatedTransitionEnded() {
+    this.transition = null;
+    this.advanceIsolated();
+  }
+  async runIsolatedInput() {
+    try {
+      if (this.phase === 'sleeping') {
+        this.phase = 'waking';
+        this.wakeCancelled = false;
+        const resume = await this.sdk.getSessionInfo(this.sessionId, { dir: this.cwd });
+        if (this.wakeCancelled || this.phase !== 'waking') return;
+        this.borrowed.isolated.resume();
+        this.start(resume ? { resume: this.sessionId } : { sessionId: this.sessionId });
+        await this.initialized();
+        // Configuration can arrive while the CLI initializes or applies its settings.
+        let setting;
+        do {
+          setting = this.setting;
+          await setting;
+          if (this.wakeCancelled || this.phase !== 'waking') return;
+          const { model, effort, ultracode } = this.current;
+          await this.query.setModel(model);
+          await this.query.applyFlagSettings({ effortLevel: effort, ...(ultracode !== null && { ultracode }) });
+        } while (setting !== this.setting);
+        if (this.wakeCancelled || this.phase !== 'waking') return;
+        this.phase = 'running';
+      } else {
+        let setting;
+        do { setting = this.setting; await setting; } while (setting !== this.setting);
+      }
+      if (this.phase === 'running' && this.pendingInputs.length) {
+        const { prompt, resolve, reject } = this.pendingInputs.shift();
+        this.matchedResult = false;
+        this.execution = 'running';
+        this.sendPrompt(prompt).then(resolve, reject);
+      }
+    } catch (error) {
+      if (!this.wakeCancelled && this.phase !== 'closing') this.end(this.query, error);
+    } finally {
+      if (this.phase === 'waking') await this.parkIsolated();
+    }
+  }
+  async parkIsolated() {
+    this.borrowed.isolated.suspend();
+    await this.retireIsolatedQuery();
+    this.matchedResult = false;
+    this.streams.clear(); this.streamed.clear(); this.tools = new ToolCallCache(); this.early.clear();
+    if (this.phase !== 'closing') this.phase = 'sleeping';
+  }
+  async retireIsolatedQuery() {
+    const { query, pump, nativeExit } = this;
+    this.query = null;
+    this.input.close();
+    query?.close();
+    await Promise.all([pump, nativeExit]);
+    this.pump = this.nativeExit = null;
   }
   // The model chosen is of another service than the query's (Claude's own, or a chosen service's): the session goes on in a
   // query started for it, resuming what the last one said. Before a turn, as Coda sets a session's model before each.
@@ -322,35 +406,52 @@ export class ClaudeSession {
   // Whether the next turn runs in another query than this one: on another service's model, or back on Claude's own.
   rerouted() { return (this.served(this.current.model)?.id ?? null) !== this.serviceModel; }
   async configure(configId, value) {
-    if (this.phase !== 'running') throw notRunning(this.endReason);
+    if (this.pendingInputs) {
+      const setting = (this.setting ?? Promise.resolve()).then(() => this.applyConfig(configId, value));
+      this.setting = setting.catch(() => {});
+      return setting;
+    }
+    return this.applyConfig(configId, value);
+  }
+  async applyConfig(configId, value) {
+    const live = this.phase === 'running', query = live ? this.query : null;
+    if (!live && !(this.pendingInputs && ['sleeping', 'parking', 'waking'].includes(this.phase))) throw notRunning(this.endReason);
     if (configId === 'mode') {
       if (this.borrowed && value !== 'dontAsk') throw failure('借用会话的工具由主控批准', -32602);
       if (!MODES.some(mode => mode.id === value)) throw failure('审批模式不可用', -32602);
-      await this.query.setPermissionMode(value); this.current.mode = value;
+      await query?.setPermissionMode(value); this.current.mode = value;
     } else if (configId === 'model') {
       if (!this.models.some(model => model.id === value)) throw failure('模型不可用', -32602);
       // Between Claude's own models the query switches; to or from a service's, the next turn runs in another one, and
       // what this one still runs would end with it.
       const switching = (this.served(value)?.id ?? null) !== this.serviceModel;
       if (switching && (this.prompts.size || this.waits.pending)) throw failure('后台任务、子 Agent 或定时唤醒还没结束，结束后才能换到这个模型', -32602);
-      if (!switching && !this.serviceModel) { await this.query.setModel(value); this.current.ultracode = await this.ultracode(); }
+      if (query && !switching && !this.serviceModel) { await query.setModel(value); this.current.ultracode = await this.ultracode(); }
       this.current.model = value;
       // An effort chosen for the last model that this one does not have is no choice of it: the model's own goes on.
       if (this.current.effort !== null && !this.models.find(model => model.id === value).efforts.includes(this.current.effort)) {
-        await this.query.applyFlagSettings({ effortLevel: null, ...this.keptUltracode() }); this.current.effort = null;
+        await query?.applyFlagSettings({ effortLevel: null, ...this.keptUltracode() }); this.current.effort = null;
       }
     } else if (configId === 'effort') {
       const effort = value === MODEL_EFFORT ? null : value;
       if (effort !== null && !this.models.find(model => model.id === this.current.model)?.efforts.includes(effort)) throw failure('推理强度不适用于当前模型', -32602);
-      await this.query.applyFlagSettings({ effortLevel: effort, ...this.keptUltracode() }); this.current.effort = effort;
+      await query?.applyFlagSettings({ effortLevel: effort, ...this.keptUltracode() }); this.current.effort = effort;
     } else if (configId === 'ultracode') {
       if (typeof value !== 'boolean' || this.current.ultracode === null) throw failure('Ultracode 不可用', -32602);
-      await this.query.applyFlagSettings({ ultracode: value }); this.current.ultracode = value;
+      await query?.applyFlagSettings({ ultracode: value }); this.current.ultracode = value;
     } else throw failure(`没有设置项 ${configId}`, -32602);
     return { configOptions: this.options() };
   }
   // Answered when the native result that names this input arrives; accepting it into the input says nothing yet.
   async prompt({ prompt }) {
+    if (this.pendingInputs) {
+      if (!['running', 'parking', 'sleeping', 'waking'].includes(this.phase)) throw refused(notRunning(this.endReason));
+      if (this.pendingInputs.length >= 64) throw refused(failure('等待执行的 Claude 输入过多', -32602));
+      return new Promise((resolve, reject) => {
+        this.pendingInputs.push({ prompt, resolve, reject });
+        this.advanceIsolated();
+      });
+    }
     if (this.phase !== 'running') throw refused(notRunning(this.endReason));
     if (this.rerouted()) {
       if (!this.rerouting) { this.cancelling = false; this.rerouting = this.reroute().finally(() => { this.rerouting = null; }); }
@@ -359,6 +460,9 @@ export class ClaudeSession {
       // Stopped while it moved: the input is not given to the new query.
       if (this.cancelling) { this.cancelling = false; return { stopReason: 'cancelled' }; }
     }
+    return this.sendPrompt(prompt);
+  }
+  sendPrompt(prompt) {
     const id = randomUUID(), content = prompt.filter(block => block.type === 'text').map(block => block.text).join('\n');
     const answered = new Promise((resolve, reject) => this.prompts.set(id, { resolve, reject }));
     this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content } });
@@ -382,6 +486,15 @@ export class ClaudeSession {
   // Coda stops what the session runs (session/cancel).
   cancel({ sessionId }) {
     if (sessionId !== this.sessionId) return;
+    if (this.pendingInputs) {
+      for (const input of this.pendingInputs.splice(0)) input.resolve({ stopReason: 'cancelled' });
+      if (this.phase === 'waking') {
+        this.wakeCancelled = true;
+        this.query?.close();
+      }
+      if (this.phase !== 'running' || !this.prompts.size && !this.turning) return;
+      for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
+    }
     // While the session moves to another query there is none to interrupt: the turn waiting on the move is stopped there.
     if (this.rerouting) this.cancelling = true;
     // Messages sent into the turn and not taken yet (steer) are stopped with it: else Claude Code would run them after.
@@ -439,6 +552,7 @@ export class ClaudeSession {
   // running, or in a turn, cannot now.
   compact({ sessionId }) {
     if (sessionId !== this.sessionId) throw failure('没有这个会话', -32602);
+    if (this.pendingInputs) return { compacted: false, reason: '隔离 Claude 禁用了斜杠命令，无法使用 /compact' };
     if (this.phase !== 'running' || this.rerouting) return { compacted: false, reason: 'Claude 会话未在运行' };
     if (this.prompts.size || this.turning || this.opening || this.compacting || this.waits.handling || this.waits.unclaimed) return { compacted: false, reason: '会话正在进行一轮' };
     return new Promise(answer => {
@@ -461,6 +575,7 @@ export class ClaudeSession {
   // The main loop's state: asking Coda, or in a turn here, it is not idle whatever the SDK last said; else as the SDK says it,
   // and not known before it says, or with no query to say it.
   executionState() {
+    if (this.pendingInputs && ['sleeping', 'parking'].includes(this.phase)) return 'idle';
     if (this.phase !== 'running' || this.rerouting) return 'unknown';
     if (this.asking) return 'requires_action';
     if (this.prompts.size || this.compacting || this.turning) return this.execution === 'requires_action' ? 'requires_action' : 'running';
@@ -470,6 +585,7 @@ export class ClaudeSession {
   get asking() { return [...this.withdrawals.values()].includes(this.sessionId); }
   // What is said to the session goes into what its title is made of.
   heard(content) {
+    if (this.pendingInputs) return;
     this.titleContext = ((this.titleContext ?? '') + '\n' + content + '\n').slice(-1000);
     if (this.title) { this.title.append(this.titleContext); this.titleContext = ''; }
   }
@@ -512,19 +628,28 @@ export class ClaudeSession {
       const response = await Promise.race([this.client.request(method, params, { cancellationSignal: withdrawn.signal }),
         new Promise(resolve => withdrawn.signal.addEventListener('abort', () => resolve(null), { once: true }))]);
       return withdrawn.signal.aborted ? fallback : answer(response);
-    } catch { return fallback; } finally { signal?.removeEventListener('abort', withdraw); this.withdrawals.delete(withdrawn); }
+    } catch { return fallback; } finally {
+      signal?.removeEventListener('abort', withdraw);
+      this.withdrawals.delete(withdrawn);
+      if (this.pendingInputs) this.advanceIsolated();
+    }
   }
 
   async consume(query) {
     let error;
     try {
       for await (const message of query) {
-        try { this.receive(message); }
+        if (this.pendingInputs && query !== this.query) break;
+        try {
+          // A resumed CLI can tell what it loaded before it accepts the next input.
+          if (this.phase !== 'waking' && !(this.pendingInputs && message.isReplay)) this.receive(message);
+          if (this.pendingInputs) this.advanceIsolated();
+        }
         catch (failed) { process.stderr.write(`Claude 消息处理失败：${failed.message}\n`); }
       }
     } catch (value) { if (this.phase !== 'closing') error = value; }
     // The session ends with its query; one it moved off, for another model's, ends with nothing to say.
-    if (query === this.query) this.end(query, error);
+    if (query === this.query && !(this.phase === 'waking' && this.wakeCancelled)) this.end(query, error);
   }
   // The session ends with its query: what waits on it is let go, and the entry told unless it was closing.
   end(query, error) {
@@ -551,7 +676,7 @@ export class ClaudeSession {
     }
     this.prompts.clear(); this.usage.drop();
     try { query?.close(); } catch {}
-    this.dropMcpConfig();
+    if (!this.pendingInputs) this.dropMcpConfig();
     if (!intended) this.onEnded(error);
   }
   receive(m) {
@@ -599,11 +724,11 @@ export class ClaudeSession {
         this.unrecognized.tools(m.tools ?? []);
         // Its effort is the one applied, the model's own included: what was chosen stays what it was. A query on the
         // service's model reports it by that service's name for it.
-        this.current = { ...this.current, model: this.serviceModel ?? reportedModel(this.models, this.current.model, m.model), mode: m.permissionMode ?? this.current.mode };
+        if (!this.pendingInputs) this.current = { ...this.current, model: this.serviceModel ?? reportedModel(this.models, this.current.model, m.model), mode: m.permissionMode ?? this.current.mode };
         // The model this turn runs as chosen: a model chosen while it goes is the next turn's.
         this.turnAsked = this.current.model;
         this.turnModels = new Set([m.model]);
-        if (!this.title) {
+        if (!this.pendingInputs && !this.title) {
           const sessionId = this.sessionId;
           this.title = new SessionTitle({ sdk: this.sdk, query: this.query, cwd: this.cwd, sessionId, alive: () => ['starting', 'running'].includes(this.phase),
             publish: title => this.update(sessionId, { sessionUpdate: 'session_info_update', title }) });
@@ -619,7 +744,7 @@ export class ClaudeSession {
       }
       case 'commands_changed': this.commands = m.commands ?? []; return this.announceCommands();
       case 'status': case 'compact_boundary': {
-        if (m.permissionMode && m.permissionMode !== this.current.mode) {
+        if (!this.pendingInputs && m.permissionMode && m.permissionMode !== this.current.mode) {
           this.current.mode = m.permissionMode;
           this.update(this.sessionId, { sessionUpdate: 'config_option_update', configOptions: this.options() });
         }
@@ -794,6 +919,7 @@ export class ClaudeSession {
     this.turnModels = new Set();
     const windows = Object.values(m.modelUsage ?? {});
     const ids = takenIn(m);
+    if (this.pendingInputs && ids.some(id => this.prompts.has(id))) this.matchedResult = true;
     // The compaction Coda asked for (compact) is the turn that names its input. Any other is the session's own, whose cache runs
     // from its last request. Coda is told what is known of that cache (compaction.mjs).
     const compaction = this.compacting && ids.includes(this.compacting.id) ? this.compacting : null;
@@ -855,11 +981,24 @@ export class ClaudeSession {
     void this.title?.refresh(!failed && !cancelled);
   }
   async close() {
+    if (this.pendingInputs) {
+      this.closing ??= this.closeIsolated();
+      return this.closing;
+    }
     if (this.phase === 'ended' || this.phase === 'closing') return this.pump;
     this.phase = 'closing'; this.input.close();
     for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
     try { this.query?.close(); } catch {}
     if (this.pump) await this.pump; else this.phase = 'ended';
+    this.dropMcpConfig();
+  }
+  async closeIsolated() {
+    this.phase = 'closing';
+    this.borrowed.isolated.suspend();
+    for (const input of this.pendingInputs.splice(0)) input.reject(refused(notRunning()));
+    for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
+    await Promise.all([this.transition, this.retireIsolatedQuery()]);
+    this.end(null);
     this.dropMcpConfig();
   }
 }
