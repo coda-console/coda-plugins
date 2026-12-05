@@ -15,7 +15,7 @@ test('the entry relays agy acp from the CLI in CODA_TOOLS and forwards Coda inst
 
 test('the manifest declares the agy tool, found where Google\'s installer puts it and then on the PATH, asked its version with auto-update off, and the Antigravity agent needs it', () => {
   const { engines, contributes } = manifest('antigravity');
-  assert.equal(engines.coda, 57);
+  assert.equal(engines.coda, 59);
   assert.equal(contributes.setup, undefined);
   assert.deepEqual(contributes.tools, { agy: { find: ['~/.local/bin/agy', 'agy'], minimum: '1.5.20', version: ['--version'],
     versionEnv: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }, install: 'exec "$CODA_NODE" "$CODA_PLUGIN_PATH/scripts/install.mjs"' } });
