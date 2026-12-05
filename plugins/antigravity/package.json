@@ -3,13 +3,14 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.8.9",
+  "version": "1.8.10",
   "engines": {
-    "coda": 54
+    "coda": 57
   },
   "main": "friend-runtime.mjs",
   "activationEvents": ["onStartupFinished"],
-  "optionalUses": { "friends/agent-bridge@1": ["mcp-local"] },
+  "uses": { "coda/agent@1": ["read"] },
+  "optionalUses": { "friends/agent-bridge@1": ["mcp-local", "execution-grant"] },
   "dependencies": { "@coda-console/protocol": "6.42.0" },
   "categories": ["Agent"],
   "contributes": {
@@ -100,6 +101,7 @@
         }
       }
     ],
+    "friendStreams": [{ "kind": "coda/agent-runtime@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] }],
     "protocolImplementations": [
       "antigravity/friend-runtime@1",
       "coda/agent-runtime@1",

@@ -55,7 +55,7 @@ function checkGroup(spec, records) {
 export function createMockCoda({ plugin = {}, settings = {}, records = [], protocols = [], openStream } = {}) {
   const id = plugin.id ?? 'test';
   const definitions = new Map([...protocols, ...(plugin.protocols ?? [])].map(definition => [definition.name, definition]));
-  const handlers = registry(), selfHandlers = registry(), streams = registry(), services = registry();
+  const handlers = registry(), selfHandlers = registry(), streams = registry(), services = registry(), contributions = registry();
   let current = structuredClone(settings), version = 0;
   const listeners = new Set(), handling = new Set();
 
@@ -139,6 +139,7 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
       }));
     },
     handle: (kind, operation, fn) => handlers.add(`${kind}/${operation}`, fn),
+    protocols: { register: (kind, name, fn) => contributions.add(`${kind}/${name}`, fn) },
     self: { handle: (name, fn) => selfHandlers.add(name, fn) },
     settings: {
       get: async () => structuredClone(current),
@@ -166,6 +167,7 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
 
   return {
     coda,
+    contribute: (kind, name, input) => contributions.get(`${kind}/${name}`).fn(input),
     // 调用方调本插件登记的操作（`coda.handle`）：输入、结果按协议定义校验，失败带 `code`；`caller` 给了就是处理函数的 `ctx.caller`。
     async call(record, operation, input = {}, { caller } = {}) {
       const found = handlers.get(`${record?.kind}/${operation}`);
@@ -216,7 +218,7 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
       return structuredClone(one);
     },
     close() {
-      for (const one of [handlers, selfHandlers, streams, services]) one.clear();
+      for (const one of [handlers, selfHandlers, streams, services, contributions]) one.clear();
       listeners.clear(); watching.clear();
     },
   };

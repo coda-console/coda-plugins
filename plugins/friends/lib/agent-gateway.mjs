@@ -146,6 +146,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
                     ...(checked.body.subjectKind === 'rootAuthor' ? { root } : {}) });
                 }
               }
+              if (spec.isolatedOnly === true) continue;
               if (routes.has(id) || proxies.has(id)) continue;
               if (v2) versionedIds.add(id);
               proxies.set(id, { id, location, ...(agy ? { agent: 'antigravity' } : {}), grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author });

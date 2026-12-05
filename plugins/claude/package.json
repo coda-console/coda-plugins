@@ -3,9 +3,9 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.22.4",
+  "version": "1.22.5",
   "engines": {
-    "coda": 54
+    "coda": 57
   },
   "categories": [
     "Agent"
@@ -70,6 +70,7 @@
         }
       }
     },
+    "friendStreams": [{ "kind": "coda/agent-runtime@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] }],
     "protocolImplementations": [
       {
         "kind": "coda/resource@1",
@@ -164,9 +165,11 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "uses": { "coda/agent@1": ["read"] },
   "optionalUses": {
     "friends/agent-bridge@1": [
-      "mcp-local"
+      "mcp-local",
+      "execution-grant"
     ]
   }
 }

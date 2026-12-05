@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.25.0",
+  "version": "0.26.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -284,11 +284,48 @@
       {
         "name": "friends/agent-bridge@1",
         "title": "借给好友的 Agent 的好友桥",
-        "description": "本机一条（key 为 local），只对好友开放：好友机器带本机授给它的 Agent 授权号（grant）打开六条流，好友插件核对来访机器与授权后，转到那份授权指向的本机 coda/agent@1 记录的同名流（lend 权限组），请求体与响应体原样转。ID 写在发给受授机器的定向目录（friends/rpc-agents）里。不对别的插件开放。",
+        "description": "本机一条（key 为 local），只对好友开放：好友机器带本机授给它的 Agent 授权号（grant）打开六条流，好友插件核对来访机器与授权后，转到那份授权指向的本机 coda/agent@1 记录的同名流（lend 权限组），请求体与响应体原样转。ID 写在发给受授机器的定向目录（friends/rpc-agents）里。本机原生隔离运行时可读自己的执行授权。",
         "spec": { "type": "object", "properties": {}, "additionalProperties": false },
         "status": { "type": "object", "properties": {}, "additionalProperties": false },
-        "operations": {},
-        "permissions": { "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"] } },
+        "operations": {
+          "execution-grant": {
+            "description": "本机 Agent 运行时读取参与者绑定的现行授权与额度。",
+            "safe": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "target": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+                "participant": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+                "authorizationId": { "type": ["string", "null"], "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+                "legacyMachine": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" }
+              },
+              "required": ["target", "participant", "authorizationId"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": ["object", "null"],
+              "properties": {
+                "subject": {
+                  "type": "object",
+                  "properties": { "kind": { "enum": ["rootAuthor", "machine"] }, "key": { "type": "string" } },
+                  "required": ["kind", "key"],
+                  "additionalProperties": false
+                },
+                "id": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+                "from": { "type": "integer", "minimum": 0 },
+                "to": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 0 },
+                "totalLimit": { "type": "integer", "minimum": 0 }
+              },
+              "required": ["subject", "id", "from", "to", "limit"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"] },
+          "execution-grant": { "title": "读取本机隔离运行时的好友授权", "read": true, "operations": ["execution-grant"] }
+        },
         "streams": {
           "acp-out": {
             "description": "同 coda/agent@1 的 acp-out，grant 是本机授给来访机器的 Agent 授权号。",

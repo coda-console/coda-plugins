@@ -14,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { agentLabelOk, agentSubjectOk, isAuthor, isUuid, matchesAgentSubject, rebuildExecInput, requestDigest, restrictOk } from './rpc-format.mjs';
+import { agentLabelOk, agentSubject, agentSubjectOk, isAuthor, isUuid, matchesAgentSubject, rebuildExecInput, requestDigest, restrictOk } from './rpc-format.mjs';
 
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
 export const LIMITS = Object.freeze({
@@ -55,10 +55,14 @@ const grantFieldsOk = entry => isPlain(entry) && isPlain(entry.holder) && isAuth
   && isAuthor(entry.grantee) && (entry.granteePerson === null || isFlag(entry.granteePerson)) && isTarget(entry.target) && Array.isArray(entry.ops) && entry.ops.length === 1 && entry.ops[0] === 'exec'
   && isTime(entry.createdAt) && optional(entry.restrict, restrictOk) && optional(entry.revokedAt, isTime) && optional(entry.endedBy, isText) && optional(entry.retractedAt, isTime);
 const isAgentRow = entry => entry?.type === 'agent';
+export const agentQuotaOk = quota => hasKeys(quota, ['from', 'to', 'limit'], ['totalLimit'])
+  && isTime(quota.from) && isTime(quota.to) && quota.from < quota.to && quota.to <= 8_640_000_000_000_000
+  && isTime(quota.limit) && optional(quota.totalLimit, isTime);
 const agentFieldsOk = entry => {
   const base = ['type', 'holder', 'agent', 'createdAt'], optionalKeys = ['id', 'revokedAt', 'friendMcp'];
   return (hasKeys(entry, [...base, 'grantee'], optionalKeys) && isAuthor(entry.grantee) && isText(entry.agent)
-    || hasKeys(entry, [...base, 'subject', 'label'], optionalKeys) && agentSubjectOk(entry.subject) && agentLabelOk(entry.label) && isUuid(entry.agent))
+    || hasKeys(entry, [...base, 'subject', 'label'], [...optionalKeys, 'quota']) && agentSubjectOk(entry.subject)
+      && agentLabelOk(entry.label) && isUuid(entry.agent) && optional(entry.quota, agentQuotaOk))
     && optional(entry.friendMcp, value => value === true) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine)
     && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
 };
@@ -261,9 +265,9 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
 
   // ---- Agent 类授权 ----
 
-  const addAgentGrant = ({ holder, grantee, subject, label = '', agent, createdAt, friendMcp }) => serial(async () => {
+  const addAgentGrant = ({ holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota }) => serial(async () => {
     const fields = { type: 'agent', holder, agent, createdAt, ...(subject === undefined ? { grantee } : { subject, label }),
-      ...(friendMcp ? { friendMcp: true } : {}) };
+      ...(friendMcp ? { friendMcp: true } : {}), ...(quota === undefined ? {} : { quota }) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
     const grants = await load('grants');
     // 旧 machine 调用重复提交时仍返回旧式授权。显式 subject 的每次授出都创建新授权。
@@ -278,11 +282,13 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     await save('grants', grants);
     return { created: true, entry };
   });
-  const labelAgentGrant = (id, label) => serial(async () => {
+  const editAgentGrant = (id, { label, quota }) => serial(async () => {
     const grants = await load('grants'), row = grants[id];
     if (!isAgentRow(row) || row.revokedAt !== undefined) return null;
-    const { grantee, ...entry } = row;
-    grants[id] = { ...entry, subject: entry.subject ?? { kind: 'machine', key: grantee }, label };
+    const { grantee, quota: previousQuota, ...entry } = row;
+    const nextQuota = quota === undefined ? previousQuota : quota;
+    grants[id] = { ...entry, subject: entry.subject ?? { kind: 'machine', key: grantee }, label: label ?? entry.label ?? '',
+      ...(nextQuota ? { quota: nextQuota } : {}) };
     await save('grants', grants);
     return grants[id];
   });
@@ -318,6 +324,21 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       await save('participants', entries);
     }
     return entries[key]?.grant === grant;
+  });
+  const agentExecutionGrant = ({ target, participant, authorizationId, agent, holder, legacyMachine }) => serial(async () => {
+    const bound = (await load('participants'))[participantKey({ target, participant, delegated: true })];
+    const grants = await load('grants');
+    const valid = row => isAgentRow(row) && row.revokedAt === undefined && row.agent === agent && row.holder.machine === holder;
+    if (bound) {
+      const row = grants[bound.grant];
+      return valid(row) && (authorizationId === null || authorizationId === row.id) ? row : null;
+    }
+    // 旧定向目录直达运行时，没有参与者映射。只用未设额度的机器授权开新轮；已有执行复查原授权。
+    if (!legacyMachine) return null;
+    const candidates = (authorizationId === null ? Object.values(grants) : [grants[authorizationId]])
+      .filter(row => valid(row) && (authorizationId !== null || !row.quota)
+        && agentSubject(row).kind === 'machine' && agentSubject(row).key === legacyMachine);
+    return candidates.find(row => !row.subject) ?? candidates[0] ?? null;
   });
   const listAgentParticipants = grant => serial(async () => Object.values(await load('participants')).filter(entry => entry.grant === grant));
   const removeAgentParticipant = entry => serial(async () => {
@@ -662,7 +683,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     bindAgentParticipant, checkAgentParticipant, listAgentParticipants, removeAgentParticipant,
     listAgentGrants: () => serial(async () => Object.values(await load('grants')).filter(isAgentRow)),
     getAgentGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return isAgentRow(entry) ? entry : null; }),
-    addAgentGrant, revokeAgentGrant, labelAgentGrant,
+    addAgentGrant, revokeAgentGrant, editAgentGrant, agentExecutionGrant,
     admit, get, cancel, markSubmitted, finish, markLogged, markSigned, markRetracted, purge, quota, readClock, writeClock,
     listInflight: () => serial(async () => Object.values(await load('inflight'))),
     listOutgoing: () => serial(async () => Object.values(await load('outgoing'))),

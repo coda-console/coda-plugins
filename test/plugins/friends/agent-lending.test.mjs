@@ -10,7 +10,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { AGENT, BRIDGE, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { AGENT, BRIDGE, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
@@ -99,13 +99,15 @@ function lendingFake(store) {
 
 // `streamError` 给了，登记那条桥流时以它失败（桥没就绪）；`watchErrors` 是前几次订阅 Agent 记录各以什么失败。定时兜底由测试经 `tick` 推。
 // `platform` 是出借端的系统（默认 darwin，同 macOS 上的原行为；Linux 的用例传 linux）。
-async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null } = {}) {
+async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null, isolated } = {}) {
   if (!dir) {
     dir = await mkdtemp(join(tmpdir(), 'friends-lending-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
   }
   const accord = accordFake(), agents = new Map([[CLAUDE, agentRecord(CLAUDE, claudeSpec())], [PRIMARY, agentRecord(PRIMARY, primarySpec())], [AGY, agentRecord(AGY, antigravitySpec())], [CODEX,agentRecord(CODEX, { ...primarySpec(), agent: 'codex', title: 'Codex', plugin: 'codex' })]]);
-  const store = createRpcStore(dir), lend = lendingFake(store), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
+  const store = createRpcStore(dir), lend = lendingFake(store), host = createMockCoda({
+    plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols }, records: isolated ? [isolated] : [],
+  });
   const watchers = new Set(), ticks = [];
   const coda = { ...host.coda,
     list: async (kind, options) => kind === AGENT ? structuredClone([...agents.values()]) : kind === 'claude/friend-runtime@1' && runtime ? [runtime]
@@ -559,4 +561,33 @@ test('explicit subjects keep separate grants and labels alongside v3 rows across
   assert.deepEqual(rows.get(legacy.grant).subject, machine);
   assert.equal(rows.get(first.grant).status, 'revoked');
   assert.equal(rows.get(third.grant).status, 'revoked');
+});
+
+test('execution quotas are validated, edited by UUID and persisted beside legacy grants', async t => {
+  const isolated = { kind: RUNTIME, id: FORGED, owner: TEST_OWNER, local: true, plugin: 'antigravity',
+    spec: { nativeAgent: PRIMARY, agent: 'antigravity', title: 'Isolated', models: [], defaultModel: '', efforts: [], isolated: true } };
+  const h = await setup(t, { isolated });
+  const create = input => h.self['agents.grant']({ agent: PRIMARY, ...input });
+  const old = await create({ machine: F1M });
+  const subject = { kind: 'rootAuthor', key: F1 }, quota = { from: 19, to: 23, limit: 0, totalLimit: 4 };
+  for (const invalid of [{ ...quota, from: 23 }, { ...quota, to: 22.2 }, { ...quota, limit: -1 },
+    { ...quota, from: -1 }, { ...quota, totalLimit: null }, { ...quota, totalLimit: 2 ** 53 }, { ...quota, id: FORGED }]) {
+    await assert.rejects(create({ subject, quota: invalid }), { code: 'invalid_input' });
+  }
+  const metered = await create({ subject, quota });
+  const unmetered = await create({ subject });
+  const edit = input => h.self['agents.edit']({ grant: metered.grant, ...input });
+  assert.deepEqual(metered.quota, quota);
+  assert.deepEqual((await edit({ label: '改名' })).quota, quota);
+  assert.equal((await edit({ quota: null })).quota, undefined);
+  const next = { from: 23, to: 45, limit: 2 };
+  assert.equal((await edit({ quota: next })).target, metered.target);
+  assert.equal((await h.store.getAgentGrant(unmetered.grant)).quota, undefined);
+  h.lending.stop();
+  const restarted = await setup(t, { dir: h.dir, isolated });
+  const rows = new Map((await restarted.self['agents.list']()).grants.map(row => [row.grant, row]));
+  assert.deepEqual(rows.get(metered.grant).quota, next);
+  assert.equal(rows.get(metered.grant).label, '改名');
+  assert.equal(rows.get(old.grant).quota, undefined);
+  assert.equal((await restarted.store.getAgentGrant(old.grant)).grantee, F1M);
 });

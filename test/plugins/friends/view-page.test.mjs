@@ -2664,8 +2664,8 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   let listed = [row('l1', FM, { inUse: true }), row('l2', FM2, { status: 'catalog_pending', catalogError: 'Accord 暂时不可用' }),
     row('l3', FM, { status: 'revoked', revokedAt: 2, cleanup: 'incomplete', cleanupError: '借出状态清理没完成（后端正在停止）' }), row('l4', ELSE), row('l5', FM, { status: 'revoked', revokedAt: 2 })];
   const { page, log } = await open(t, { share: { 'agents.list': () => ({ grants: listed }), 'agents.targets': () => [{ id: CLAUDE, title: 'Claude' }],
-    'agents.revoke': msg => row(msg.grant, FM, { status: 'revoked', revokedAt: 3 }), 'agents.grant': msg => row('l6', undefined, { subject: msg.subject, label: msg.label }),
-    'agents.edit': msg => row(msg.grant, undefined, { subject: { kind: 'rootAuthor', key: FRIEND }, label: msg.label }) } });
+    'agents.revoke': msg => row(msg.grant, FM, { status: 'revoked', revokedAt: 3 }), 'agents.grant': msg => row('l6', undefined, { subject: msg.subject, label: msg.label, quota: msg.quota }),
+    'agents.edit': msg => row(msg.grant, undefined, { subject: { kind: 'rootAuthor', key: FRIEND }, label: msg.label, quota: msg.quota }) } });
   log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio', certified: true }, { node: 'n2', author: FRIEND, bound: true, machine: FM2, peerNode: 'laptop', certified: true }] }));
   await flush();
   tiles(page)[0].fire('click');
@@ -2695,22 +2695,32 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   const choice = where => page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes(where), picker)[0];
   assert.ok(choice('laptop') && !('disabled' in choice('laptop').attrs));
   choice('TA 名下的机器').fire('click');
-  const input = () => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === '展示名', picker)[0];
+  const input = (name = '展示名') => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === name, picker)[0];
   const submit = () => page.all(n => n.tag === 'form', picker)[0].fire('submit', { preventDefault() {} });
   assert.equal(input().attrs.placeholder, 'Claude · A');
   input().value = '写文档';
+  input('开始时间（UTC，含）').value = '2026-12-05T00:00:00.001';
+  input('结束时间（UTC，不含）').value = '2026-12-06T00:00';
+  input('时间窗轮次上限').value = '2';
+  input('累计轮次上限').value = '3';
   submit();
   await flush();
   assert.equal(isVisible(picker), false);
   assert.deepEqual(sentOf(log, 'agents.grant').map(s => [s.msg.subject, s.msg.agent, s.msg.label, s.machine]),
     [[{ kind: 'rootAuthor', key: FRIEND }, CLAUDE, '写文档', 'a']]);
+  assert.deepEqual(sentOf(log, 'agents.grant')[0].msg.quota,
+    { from: Date.parse('2026-12-05T00:00:00.001Z'), to: Date.parse('2026-12-06T00:00Z'), limit: 2, totalLimit: 3 });
+  assert.match(rows()[2].textContent, /最多 2 轮.*累计最多 3 轮/);
   assert.deepEqual(rows().map(one => badgeOf(page, one)), ['目录待同步', '清理没完成', '可用']);
   kebabOf(page, rows()[2]).fire('click');
   page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('修改展示名'), detail)[0].fire('click');
   assert.equal(input().value, '写文档');
+  assert.equal(input('开始时间（UTC，含）').value, '2026-12-05T00:00:00.001');
   input().value = '';
+  for (const name of ['开始时间（UTC，含）', '结束时间（UTC，不含）', '时间窗轮次上限', '累计轮次上限']) input(name).value = '';
   submit();
   await flush();
   assert.deepEqual(sentOf(log, 'agents.edit').map(s => [s.msg.grant, s.msg.label, s.machine]), [['l6', '', 'a']]);
+  assert.equal(sentOf(log, 'agents.edit')[0].msg.quota, null);
   assert.match(rows()[2].textContent, /Claude · A.*TA 名下的机器/);
 });

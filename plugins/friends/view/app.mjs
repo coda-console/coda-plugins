@@ -751,14 +751,23 @@ const mergeAgent = (sh, made) => { const all = sh.agents ?? []; sh.agents = all.
 const friendMachines = row => new Map(row.channels.filter(c => c.status === 'bound' && c.machine).map(c => [c.machine, c.peerNode ?? c.node]));
 const grantSubject = g => g.subject ?? { kind: 'machine', key: g.machine };
 const subjectName = (subject, machines) => subject.kind === 'rootAuthor' ? 'TA 名下的机器' : machines.get(subject.key);
+const utc = ms => new Date(ms).toISOString();
 
 function openLendForm(m, row, choice, grant) {
   const ctx = picker.ctx = { m, stage: 'agent-form', busy: false };
   const sh = shareOf(m), subject = grant ? grantSubject(grant) : choice.subject, agent = grant?.agent ?? choice.agent;
   const resource = sh.agentTitles?.get(agent) ?? 'Agent', recipient = subjectName(subject, friendMachines(row));
-  picker.dialog.heading.textContent = grant ? '修改展示名' : '把 Agent 借给 TA';
+  picker.dialog.heading.textContent = grant ? '修改展示名与轮次额度' : '把 Agent 借给 TA';
   const input = h('input', { type: 'text', placeholder: `${resource} · ${m.name}`, 'aria-label': '展示名' });
   input.value = grant?.label ?? '';
+  const from = h('input', { type: 'datetime-local', step: '0.001', 'aria-label': '开始时间（UTC，含）' });
+  const to = h('input', { type: 'datetime-local', step: '0.001', 'aria-label': '结束时间（UTC，不含）' });
+  const limit = h('input', { type: 'number', min: '0', step: '1', 'aria-label': '时间窗轮次上限' });
+  const total = h('input', { type: 'number', min: '0', step: '1', 'aria-label': '累计轮次上限' });
+  from.value = grant?.quota ? utc(grant.quota.from).slice(0, -1) : '';
+  to.value = grant?.quota ? utc(grant.quota.to).slice(0, -1) : '';
+  limit.value = grant?.quota?.limit ?? '';
+  total.value = grant?.quota?.totalLimit ?? '';
   const notice = h('p', { class: 'error', role: 'alert', hidden: true });
   const save = h('button', { class: 'btn', type: 'submit' }, grant ? '保存' : '授出');
   const form = h('form', { class: 'stack scope-form', onsubmit: async event => {
@@ -769,8 +778,12 @@ function openLendForm(m, row, choice, grant) {
     notice.hidden = true;
     try {
       const label = input.value;
+      const quota = [from, to, limit, total].some(field => field.value !== '') ? {
+        from: Date.parse(from.value + 'Z'), to: Date.parse(to.value + 'Z'), limit: limit.value === '' ? NaN : Number(limit.value),
+        ...(total.value === '' ? {} : { totalLimit: Number(total.value) }),
+      } : null;
       mergeAgent(sh, await ask(m, grant ? 'agents.edit' : 'agents.grant',
-        grant ? { grant: grant.grant, label } : { subject, agent, label }));
+        grant ? { grant: grant.grant, label, quota } : { subject, agent, label, ...(quota ? { quota } : {}) }));
       if (picker.ctx === ctx) closePicker();
     } catch (error) {
       notice.textContent = error.message;
@@ -781,7 +794,13 @@ function openLendForm(m, row, choice, grant) {
       draw();
     }
   } }, h('div', { class: 'target-box' }, h('span', { class: 'g-name' }, resource), h('span', { class: 'g-sub' }, recipient)),
-  h('label', { class: 'stack' }, '展示名（选填）', input), notice, h('div', { class: 'actions' }, save));
+  h('label', { class: 'stack' }, '展示名（选填）', input),
+  h('fieldset', { class: 'stack' }, h('legend', {}, '轮次额度（全部留空则不限）'),
+    h('label', { class: 'stack' }, '开始时间（UTC，含）', from),
+    h('label', { class: 'stack' }, '结束时间（UTC，不含）', to),
+    h('label', { class: 'stack' }, '时间窗轮次上限', limit),
+    h('label', { class: 'stack' }, '累计轮次上限（选填，同一运行时跨授权和时间窗）', total)),
+  notice, h('div', { class: 'actions' }, save));
   fill(picker.dialog.body, form);
   input.focus();
 }
@@ -812,9 +831,12 @@ function lendBlock(m, row) {
     const [badge, sub, error] = busy ? [LEND_STATUS.revoking, recipient] : g.revokedAt !== undefined ? [LEND_STATUS.cleanup, g.cleanupError, true]
       : local?.error ? [LEND_STATUS[g.inUse ? 'inUse' : g.status] ?? LEND_STATUS.available, local.error, true]
       : g.inUse ? [LEND_STATUS.inUse, recipient] : g.status === 'catalog_pending' ? [LEND_STATUS.catalog_pending, g.catalogError, true] : [LEND_STATUS.available, recipient];
-    return shareRow({ key: `a:${g.grant}`, name: display, sub, subKind: error ? 'error' : null, badge, busy,
+    const quota = g.quota && h('div', { class: 'g-sub' },
+      `[${utc(g.quota.from)}, ${utc(g.quota.to)}) · 最多 ${g.quota.limit} 轮`,
+      g.quota.totalLimit === undefined ? '' : ` · 运行时累计最多 ${g.quota.totalLimit} 轮`);
+    return shareRow({ key: `a:${g.grant}`, name: display, sub, subKind: error ? 'error' : null, scope: quota, badge, busy,
       menu: g.revokedAt === undefined ? [
-        { label: '修改展示名…', run: () => { state.menu = null; openLendForm(m, row, null, g); draw(); } },
+        { label: '修改展示名与轮次额度…', run: () => { state.menu = null; openLendForm(m, row, null, g); draw(); } },
         { label: '撤销', note: '同时断开 TA 正在用的连接', danger: true, run: () => unlend(m, g) },
       ] : null });
   });
