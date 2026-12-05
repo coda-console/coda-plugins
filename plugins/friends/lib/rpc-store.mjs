@@ -35,6 +35,7 @@ const OUT_STATES = ['sent', 'cancel_pending', 'canceled', 'finished'];
 
 const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isText = value => typeof value === 'string' && value !== '';
+const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value >= 0;
 const optional = (value, check) => value === undefined || check(value);
 const isTarget = value => isPlain(value) && ['owner', 'provider', 'kind', 'id'].every(key => isText(value[key]));
@@ -86,7 +87,10 @@ const outgoingOk = entry => isPlain(entry) && isText(entry.request) && isText(en
   && (entry.parent === null || isText(entry.parent)) && isTime(entry.expiresAt) && OUT_STATES.includes(entry.state)
   && isAuthor(entry.author) && isAuthor(entry.holder) && isText(entry.grant) && isText(entry.digest) && isPlain(entry.body) && optional(entry.settled, value => value === true);
 
+const participantKey = ({ grant, target, participant }) => `${grant}/${target}/${participant}`;
 const TABLES = {
+  participants: { file: 'agent-participants.json', field: 'entries', keyOf: participantKey,
+    ok: entry => isPlain(entry) && ['grant', 'target', 'participant', 'mapped'].every(key => uuid(entry[key])) },
   grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id,
     version: entries => Object.values(entries).some(isAgentRow) ? 3 : Object.values(entries).some(entry => entry?.restrict !== undefined) ? 2 : 1 },
   inflight: { file: 'inflight.json', field: 'entries', ok: inflightOk, keyOf: entry => inflightKey(entry.caller, entry.request) },
@@ -270,6 +274,24 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       await save('grants', grants);
     }
     return grants[id];
+  });
+
+  // 与撤权共用同一条队列。先保存映射，再允许打开运行时。
+  const bindAgentParticipant = ({ grant, target, participant, friend }) => serial(async () => {
+    const row = (await load('grants'))[grant];
+    if (!isAgentRow(row) || row.revokedAt !== undefined || row.grantee !== friend) return null;
+    const entries = await load('participants'), key = participantKey({ grant, target, participant });
+    if (!entries[key]) {
+      entries[key] = { grant, target, participant, mapped: randomUUID() };
+      await save('participants', entries);
+    }
+    return entries[key].mapped;
+  });
+  const listAgentParticipants = grant => serial(async () => Object.values(await load('participants')).filter(entry => entry.grant === grant));
+  const removeAgentParticipant = entry => serial(async () => {
+    const entries = await load('participants');
+    delete entries[participantKey(entry)];
+    await save('participants', entries);
   });
 
   // ---- 在途与去重 ----
@@ -605,6 +627,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     listGrants: () => serial(async () => Object.values(await load('grants')).filter(entry => !isAgentRow(entry))),
     getGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return entry && !isAgentRow(entry) ? entry : null; }),
     addGrant, findLiveGrant, revokeGrant, setRestrict, endGrants, markGrantRetracted,
+    bindAgentParticipant, listAgentParticipants, removeAgentParticipant,
     listAgentGrants: () => serial(async () => Object.values(await load('grants')).filter(isAgentRow)),
     getAgentGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return isAgentRow(entry) ? entry : null; }),
     addAgentGrant, revokeAgentGrant,

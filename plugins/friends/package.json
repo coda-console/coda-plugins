@@ -4,13 +4,13 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.22.1",
+  "version": "0.23.0",
   "categories": [
     "Skills 与工具"
   ],
   "type": "module",
   "engines": {
-    "coda": 52
+    "coda": 54
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -32,6 +32,7 @@
     "coda/machine@1": [
       "read"
     ],
+    "coda/agent-runtime@1": ["runtime"],
     "coda/agent@1": [
       "read",
       "lend"
@@ -342,6 +343,26 @@
               "additionalProperties": false
             }
           },
+          "runtime-out": {
+            "shape": "read",
+            "frames": true,
+            "input": {
+              "type": "object",
+              "properties": { "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}, "target": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}, "participant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}, "connection": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"} },
+              "required": ["grant", "target", "participant", "connection"],
+              "additionalProperties": false
+            }
+          },
+          "runtime-in": {
+            "shape": "write",
+            "frames": true,
+            "input": {
+              "type": "object",
+              "properties": { "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}, "target": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}, "connection": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"} },
+              "required": ["grant", "target", "connection"],
+              "additionalProperties": false
+            }
+          },
           "mcp": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "mcp-local": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "file-out": {
@@ -363,7 +384,8 @@
       "friends/machine@1",
       "friends/session-share@1",
       "friends/agent-bridge@1",
-      "coda/agent-gateway@1"
+      "coda/agent-gateway@1",
+      "coda/agent-runtime-gateway@1"
     ],
     "directoryViews": [
       "friends"
@@ -373,7 +395,7 @@
     ],
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "mcp"] }
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "mcp", "runtime-out", "runtime-in"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",

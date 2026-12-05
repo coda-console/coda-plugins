@@ -3,9 +3,9 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.22.3",
+  "version": "1.22.4",
   "engines": {
-    "coda": 28
+    "coda": 54
   },
   "categories": [
     "Agent"
@@ -77,7 +77,8 @@
           "sign-in": "scripts/sign-in.mjs"
         }
       },
-      "claude/friend-runtime@1"
+      "claude/friend-runtime@1",
+      "coda/agent-runtime@1"
     ],
     "records": [
       {
@@ -156,7 +157,8 @@
     "agent",
     "scripts",
     "icons",
-    "friend-runtime.mjs"
+    "friend-runtime.mjs",
+    "isolated-runtime.mjs"
   ],
   "main": "friend-runtime.mjs",
   "activationEvents": [

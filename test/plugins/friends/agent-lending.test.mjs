@@ -154,7 +154,7 @@ test('the bridge protocol is valid, exposes its ACP streams to friends, and uses
   const definition = manifest.contributes.protocols.find(one => one.name === BRIDGE);
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: BRIDGE }), null);
   const streams = ['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out'];
-  assert.deepEqual(Object.keys(definition.streams).sort(), [...streams, 'mcp', 'mcp-local'].sort());
+  assert.deepEqual(Object.keys(definition.streams).sort(), [...streams, 'mcp', 'mcp-local', 'runtime-in', 'runtime-out'].sort());
   for (const name of streams) {
     const stream = definition.streams[name];
     const own = AGENT_PROTOCOL.streams[name];
@@ -166,12 +166,12 @@ test('the bridge protocol is valid, exposes its ACP streams to friends, and uses
     assert.deepEqual(bare(stream.input), bare(own.input), name);
   }
   assert.deepEqual(definition.permissions['mcp-local'].streams, ['mcp-local']);
-  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] }, { kind: BRIDGE, streams: [...streams, 'mcp'] }]);
+  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] }, { kind: BRIDGE, streams: [...streams, 'mcp', 'runtime-out', 'runtime-in'] }]);
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);
   assert.equal(manifest.contributes.agentWorkspaceDriver, undefined);
-  assert.equal(manifest.engines.coda, 52);
+  assert.equal(manifest.engines.coda, 54);
 });
 
 test('only Antigravity on this machine are granted (Codex is not), only to a machine of a friend bound now; nothing is written for a refusal, and the same grant again is the same row', async t => {

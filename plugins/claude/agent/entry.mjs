@@ -8,6 +8,12 @@ import { ClaudeSession } from './session.mjs';
 
 if (process.argv.includes('--help')) {
   process.stdout.write('coda-claude: Claude Code as an ACP agent for Coda over standard input and output; no terminal UI.\n');
+} else if (process.argv[2] === '--forget-isolated') {
+  const { listSessions, deleteSession } = await import('@anthropic-ai/claude-agent-sdk');
+  const dir = process.cwd();
+  for (const { sessionId } of await listSessions({ dir, includeWorktrees: false })) {
+    await deleteSession(sessionId, { dir });
+  }
 } else {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   for (const name of ['query', 'getSessionInfo', 'renameSession']) {
