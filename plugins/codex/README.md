@@ -10,6 +10,14 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 **审批模式**：除 codex-acp 自带的 `read-only`（短名「按需审批」）、`agent`（「自动审批」）、`agent-full-access`（「完全访问」）外，入口给它的唯一一张模式表加了第四个 `manual`（「人工审批」）：`approvalPolicy: untrusted`、审批人是用户、workspace-write 沙箱且不开网络（`agent/manual-mode.mjs`，锚点对不上就启动失败）。Codex 要运行不在它可信命令里的命令时，经 ACP 的 `session/request_permission` 交给 Coda 由人答复；会话临时目录同样在它的可写根里。`read-only` 保留给已有会话，它是 `on-request`（由模型自己决定问不问）且允许写工作区，所以不归入 `safe`。清单的 `modes` 因此是 `manual: "manual"`、`auto: "agent"`、`full: "agent-full-access"`、`safe: []`、`default: "full"`，与未指定模式时的启动默认（完全访问）一致。
 
+## 好友借用隔离运行时（A1）
+
+A1 要求 Core 57，出借机须为支持 `sandbox-exec` 的 macOS。Codex 用锁定的 CLI 0.172.0 与 codex-acp 1.12.0 启动隔离会话。其他平台不发布这个隔离运行时，好友借用也不会回退到普通 Codex 会话。
+
+- **隔离（I2）**：每个获授权的好友身份和参与者有独立的 `HOME`、`CODEX_HOME`、临时目录和空工作区。macOS Seatbelt 限制原生 CLI 的文件、进程和网络访问。CLI 不能直接读写出借机的用户目录、`~/.ssh`、其他 Coda 状态或项目工作区。切模式、切模型、切模型服务和恢复会话都沿用隔离启动与锁定的模型目录。
+- **项目工具和审批**：模型只收到项目机协商并授权的反向 MCP 工具，例如项目文件读写。工具由项目机执行并按该项目的统一权限策略审批，出借机 CLI 的 shell、`apply_patch` 和网页搜索等内置工具不会进入模型请求。
+- **借用授权**：Friends 验证好友的委托身份，Core 在模型调用前按出借方、授权和执行键核对准入、额度及重复执行。被拒的执行有签名的 `not_started` 回执，可用 `runtime-result` 查询执行结果。清除会话或撤回授权时结束隔离进程组并移除会话私有目录。
+
 ## 资源页：Codex 的登录与额度
 
 资源页上的资源类型「Codex」：这台机器上 Codex 自己的登录（本机登录）和它的额度。打开「多账号」时它输出为空，「Codex」里是多账号管理的账号（类型 `accounts`，见下）。

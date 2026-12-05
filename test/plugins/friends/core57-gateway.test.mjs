@@ -13,6 +13,7 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readFrames, writeFrames } from '@coda-console/protocol/frames';
+import { assertModelTools, captureEvidence, fakeResponses } from '../../helpers/codex-responses.mjs';
 import { RUNTIME_GATEWAY, targetId } from '../../../plugins/friends/lib/agent-gateway.mjs';
 import { KIND_AGENT_TARGETS } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { BRIDGE, RUNTIME } from '../../../plugins/friends/lib/agent-lending.mjs';
@@ -985,28 +986,13 @@ test('Core 57 lends native Codex through the real Friends gateway and forgets it
       await Promise.all(hosts.map(host => host.close({ stopSessions: true })));
       await rm(dir, { recursive: true, force: true });
     });
-    const requests = [];
-    const responses = createServer(async (req, res) => {
-      if (req.url === '/v1/models') return res.writeHead(200, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ data: [{ id: 'gpt-6.2-sol' }] }));
-      if (req.method !== 'POST' || req.url !== '/v1/responses') return res.writeHead(404).end();
-      const body = JSON.parse(await new Response(req).text());
-      requests.push(body.model);
-      const item = { id: 'msg_fixture', type: 'message', role: 'assistant', status: 'completed',
-        content: [{ type: 'output_text', text: 'Codex ran', annotations: [] }] };
-      const completed = { id: 'resp_fixture', model: body.model, status: 'completed', output: [item],
-        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } };
-      const events = [
-        { type: 'response.created', response: { ...completed, output: [], status: 'in_progress' } },
-        { type: 'response.output_item.added', item, output_index: 0 },
-        { type: 'response.output_item.done', item, output_index: 0 },
-        { type: 'response.completed', response: completed },
-      ];
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-        .end(events.map(event => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
+    let writeRequested = false;
+    const { url: modelUrl, requests } = await fakeResponses(t, ['gpt-6.2-sol'], body => {
+      if (!writeRequested && JSON.stringify(body.input).includes('write the project fixture')) {
+        writeRequested = true;
+        return { namespace: 'coda_workspace', name: 'workspace__write_file', arguments: { path: 'approved.txt', text: 'from native Codex' } };
+      }
     });
-    servers.push(responses);
-    const modelUrl = await listen(responses);
     const probe = join(dir, 'probe');
     await mkdir(probe);
     await writeFile(join(probe, 'package.json'), JSON.stringify({ name: 'probe', version: '1.0.0', engines: { coda: 57 },
@@ -1066,7 +1052,7 @@ test('Core 57 lends native Codex through the real Friends gateway and forgets it
       version: now, scope, endpoint: friend.node, cert }, borrowerIdentity.privateKey) });
     await Promise.all([entry.service.plugins.install('friends'), holder.service.plugins.install('friends'), holder.service.plugins.install('probe')]);
     const models = holder.service.plugins.models;
-    const modelService = models.registerLocal('probe', 'responses', { url: modelUrl + '/v1' });
+    const modelService = models.registerLocal('probe', 'responses', { url: modelUrl });
     await models.listening();
     await holder.service.plugins.install('codex');
     holder.service.plugins.setSettings('codex', { 'codex.modelProviders': { value: [modelService.name] } });
@@ -1079,7 +1065,7 @@ test('Core 57 lends native Codex through the real Friends gateway and forgets it
     await until(async () => (await entry.self('targets')).some(row => row.id === agent && row.holder === holder.id), 'Codex in entry picker');
     await until(() => holder.service.protocolMirror.copy(BRIDGE, entry.service.protocols.list(BRIDGE)[0]?.id)?.spec.author, 'entry bridge at holder');
     await until(() => holder.service.callKernelHost.delegationKeyOf(entry.id), 'entry delegation key at holder');
-    const subject = { kind: 'rootAuthor', key: root.author }, quota = { from: 0, to: 10, limit: 1 };
+    const subject = { kind: 'rootAuthor', key: root.author }, quota = { from: 0, to: 10, limit: 2 };
     const grant = await entry.self('grant', { agent, subject, quota, label: 'Codex test' });
     assert.equal(grant.holder, holder.id);
     assert.deepEqual((await holder.self('list')).grants.find(row => row.grant === grant.grant)?.quota, quota);
@@ -1092,19 +1078,59 @@ test('Core 57 lends native Codex through the real Friends gateway and forgets it
     borrower.acceptBinding({ ...friend, node: entry.name, device: 'node:' + entry.name }, { binding: signBinding({
       author: entryIdentity.author, id: entry.name, version: now, scope, endpoint: entry.name,
     }, entryIdentity.privateKey) });
+    const dial = '/dial/100.64.0.4';
     client.service.crossingModule = crossingOf({
       backends: async () => [],
       async call(method, path, { body } = {}) {
         if (path === '/status') return { node: friend.node };
         if (path === '/peers') return { peers: [{ node: entry.name, ip: '100.64.0.4' }] };
-        assert.equal(path, '/dial/100.64.0.4/v1/directory');
+        assert.equal(path, dial + '/v1/directory');
         return (await answered(await fetch(entry.url + '/v1/directory', { method, body: JSON.stringify(body) }))).json();
+      },
+      async fetch(path, options) {
+        assert.ok(path.startsWith(dial + '/'));
+        const response = await answered(await fetch(entry.url + path.slice(dial.length), {
+          ...options, ...(options.body ? { duplex: 'half' } : {}),
+        }));
+        return { status: response.status, headers: Object.fromEntries(response.headers),
+          stream: response.body ? Readable.fromWeb(response.body) : Readable.from([]) };
       },
     });
     await client.service.recordDirectoryHost.follow();
     await client.service.plugins.install('friends');
     await until(() => client.service.agentResources.listed().some(row => row.agentTarget === 'coda://agents/' + target),
       'signed Codex offer in borrower catalog');
+    const api = async (path, value) => (await answered(await fetch(`http://127.0.0.1:${client.connection.port}${path}`, {
+      method: 'POST', headers: { authorization: `Bearer ${client.connection.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(value),
+    }))).json();
+    const work = join(dir, 'project');
+    await mkdir(work);
+    const project = await api('/v1/projects', { name: 'Codex project', path: work });
+    const run = await api('/v1/threads', { requestId: randomUUID(), projectId: project.id, agent: 'codex',
+      settings: { agentTarget: target, mode: 'manual' }, checkout: { kind: 'original' }, text: 'write the project fixture' });
+    const request = await until(() => {
+      const operation = client.store.operation(run.operation.requestId);
+      assert.ok(!['failed', 'unknown', 'completed'].includes(operation.stage), JSON.stringify(operation));
+      return client.store.one("SELECT id FROM requests WHERE thread_id = ? AND kind = 'permission' AND state = 'pending'", run.thread.id);
+    }, 'native Codex callback approval on project machine');
+    assert.equal(requests.length, 1);
+    assert.equal(holder.service.store.one('SELECT id FROM requests WHERE id = ?', request.id), null);
+    assert.equal(entry.service.store.one('SELECT id FROM requests WHERE id = ?', request.id), null);
+    await assert.rejects(readFile(join(work, 'approved.txt')), { code: 'ENOENT' });
+    await api(`/v1/threads/${run.thread.id}/requests/${request.id}`,
+      { submissionId: randomUUID(), answer: { outcome: { outcome: 'selected', optionId: 'allow' } } });
+    await until(() => client.store.operation(run.operation.requestId).stage === 'completed', 'project Codex completed');
+    assert.equal(await readFile(join(work, 'approved.txt'), 'utf8'), 'from native Codex');
+    assert.equal(requests.length, 2);
+    assert.ok(requests[1].body.input.some(item => item.type === 'function_call_output' && item.call_id === 'call_1'));
+    captureEvidence(t, 'Core 57 project callback and approved result', requests);
+    const codaTools = ['agents', 'cancel', 'plugin_check', 'read_thread', 'read_tool_call', 'search', 'send',
+      'spawn', 'status', 'stop_waiting', 'withdraw_proposal', 'workflow_cancel', 'workflow_check', 'workflow_list',
+      'workflow_renew', 'workflow_resume', 'workflow_run', 'workflow_status', 'workflow_task'];
+    assertModelTools(requests, ['namespace:coda_coda', ...codaTools.map(name => 'coda_coda.' + name),
+      'namespace:coda_workspace', 'coda_workspace.workspace__bash', 'coda_workspace.workspace__read_file',
+      'coda_workspace.workspace__write_file']);
     const gateway = entry.service.protocols.list(kind)[0].id;
     const participant = randomUUID(), connection = randomUUID();
     const open = (name, input, frame) => fetch(entry.url + `/v1/records/${kind}/${gateway}/streams/${name}?`
@@ -1146,9 +1172,15 @@ test('Core 57 lends native Codex through the real Friends gateway and forgets it
     const accepted = await reply(first.binding.executionId);
     assert.equal(accepted.acp.result.stopReason, 'end_turn');
     assert.equal(accepted.execution.proof.author, author);
+    assert.equal(accepted.execution.fact.authorizationId, grant.grant);
     const executions = client.service.sessionConfig.runtimeExecutions;
     const route = { providerId: runtime.id, providerAuthor: author, principal: JSON.stringify(['friend', root.author, borrowerIdentity.author]) };
     assert.equal(executions.accept(route, first.binding, accepted.execution, accepted.acp).state, 'completed');
+    const retry = await answered(await first.send());
+    assert.equal(retry.status, 200);
+    const duplicate = await readExecutionFrame(retry.body);
+    assert.deepEqual(executions.accept(route, first.binding, duplicate), accepted.execution.fact);
+    assert.equal(requests.length, 3);
     const denied = prompt('must never reach Codex');
     const refusal = await answered(await denied.send());
     assert.equal(refusal.status, 200);
@@ -1156,26 +1188,38 @@ test('Core 57 lends native Codex through the real Friends gateway and forgets it
     assert.equal(executions.accept(route, denied.binding, receipt).state, 'not_started');
     assert.equal(receipt.fact.authorizationId, grant.grant);
     assert.equal(receipt.proof.author, author);
-    assert.deepEqual(requests, ['gpt-6.2-sol']);
+    assert.equal(requests.length, 3);
+    captureEvidence(t, 'Core 57 signed runtime prompt; replay and quota denial added zero requests', requests.slice(2));
+    assertModelTools(requests.slice(2), []);
     const { executionId, turnId, promptHash } = first.binding;
     const lookup = () => open('runtime-result', { participant, executionId }, { turnId, promptHash,
       proof: borrowerExecutionProof(borrower, 'lookup', runtime.id, first.binding, now) });
     const recovered = await readExecutionFrame((await answered(await lookup())).body);
     assert.deepEqual(executions.accept(route, first.binding, recovered), accepted.execution.fact);
     assert.ok(delegated.some(call => call.signed && call.path.includes('/streams/runtime-result')));
+    const { stdout } = await promisify(execFile)(process.execPath, [join(core, 'src/adapters/coda/plugin-check.mjs'),
+      holder.service.mcpSocket, 'check', codex, '--manifest', '--json']);
+    const check = JSON.parse(stdout);
+    assert.equal(check.ok, true, check.text);
+    t.diagnostic('Core 57 plugin_check codex: ' + JSON.stringify(check.summary));
     const sessions = join(dir, 'holder', 'plugins', 'codex', 'isolated-sessions');
     const [identityDirectory] = await readdir(sessions);
     const participantDirectory = join(sessions, identityDirectory, participant);
     const executable = fileURLToPath(new URL('../../../plugins/codex/agent/isolated-entry.mjs', import.meta.url));
     const processList = () => execFileSync('/bin/ps', ['-axo', 'pgid=,command='], { encoding: 'utf8' }).split('\n');
-    const isolate = processList().find(line => line.includes(executable) && line.includes(participant));
-    assert.ok(isolate);
-    const pgid = Number(isolate.trim().split(/\s+/)[0]);
+    const isolatedGroups = processList().filter(line => line.includes(executable) &&
+      [participant, run.thread.participantId].some(id => line.includes(id)));
+    assert.equal(isolatedGroups.length, 2);
+    const pgids = isolatedGroups.map(line => Number(line.trim().split(/\s+/)[0]));
+    for (const pgid of pgids)
+      assert.ok(processList().some(line => line.trim().startsWith(pgid + ' ') && line.includes('/bin/codex app-server')));
     const revoked = await entry.self('revoke', { agent, holder: holder.id, grant: grant.grant });
     assert.ok(revoked.revokedAt);
     assert.equal(revoked.cleanup, undefined, revoked.cleanupError);
     await assert.rejects(readdir(participantDirectory), { code: 'ENOENT' });
-    assert.throws(() => process.kill(-pgid, 0), { code: 'ESRCH' });
+    await assert.rejects(readdir(join(sessions, identityDirectory, run.thread.participantId)), { code: 'ENOENT' });
+    for (const pgid of pgids) assert.throws(() => process.kill(-pgid, 0), { code: 'ESRCH' });
+    t.diagnostic('Core 57 revocation: 2 native process groups, 0 surviving PIDs');
     assert.equal((await (await lookup()).json()).error.code, 'forbidden');
     assert.equal(await output.next().then(result => result.done, () => true), true);
     const again = await holder.self('revoke', { grant: grant.grant });

@@ -15,8 +15,9 @@ const methods = new Set(['initialize', ...sessionOpen, 'session/prompt', 'sessio
   'session/set_config_option', 'session/set_model', 'session/close', 'session/list']);
 
 function negotiate(names) {
+  // Core's workspace server runs on the project machine, outside the isolated CLI.
   return [...new Set(Array.isArray(names) ? names : [])]
-    .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
+    .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && name !== 'controller').slice(0, 32);
 }
 
 async function router(names, forward) {

@@ -9,11 +9,12 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { readFrames, writeFrames } from '@coda-console/protocol/frames';
+import { assertModelTools, captureEvidence, fakeResponses } from '../../helpers/codex-responses.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runtime.mjs';
 import { FRAME_BYTES, MCP_BYTES, openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
 import { reverseTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
-import { isolatedCatalog, isolatedConfig, requireDarwin, sandboxCommand } from '../../../plugins/codex/agent/isolated-config.mjs';
+import { isolatedCatalog, isolatedConfig, nativeCodex, requireDarwin, sandboxCommand } from '../../../plugins/codex/agent/isolated-config.mjs';
 
 const nativeId = randomUUID(), bridgeId = randomUUID();
 const native = { kind: 'coda/agent@1', id: nativeId, owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'codex', agent: 'codex' } };
@@ -157,7 +158,7 @@ test('Core stream frames, reverse MCP response and cancellation, and Friends rev
   assert.equal((await frames.next()).done, true);
 });
 
-test('Seatbelt denies file access outside the participant including the APFS Data alias', { skip: process.platform !== 'darwin' }, async t => {
+test('Seatbelt denies host HOME, .ssh, Coda state and project reads and writes including the APFS Data alias', { skip: process.platform !== 'darwin' }, async t => {
   const outside = await realpath(await mkdtemp(join(tmpdir(), 'coda-host-files-')));
   t.after(() => rm(outside, { recursive: true, force: true }));
   const root = join(outside, 'state', 'sessions', 'participant');
@@ -187,93 +188,115 @@ test('Seatbelt denies file access outside the participant including the APFS Dat
   for (const file of paths) assert.equal(await readFile(file, 'utf8'), 'host secret');
 });
 
+async function nativeSession(t, catalogOverride) {
+  const first = await fakeResponses(t, ['test-first', 'test-other']);
+  const second = await fakeResponses(t, ['test-second']);
+  const providers = Object.fromEntries(Object.entries({ first, second }).map(([name, { url }]) =>
+    [name, { api: 'openai-responses', url }]));
+  const serviceState = await mkdtemp(join(tmpdir(), 'coda-isolated-codex-services-'));
+  t.after(() => rm(serviceState, { recursive: true, force: true }));
+  for (const [name, provider] of Object.entries(providers)) {
+    provider.keyFile = join(serviceState, name);
+    await writeFile(provider.keyFile, 'key-' + name);
+  }
+  const loader = join(serviceState, 'catalog-override.mjs');
+  if (catalogOverride) await writeFile(loader, `
+    import { registerHooks } from 'node:module';
+    registerHooks({ load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+      if (!url.endsWith('/isolated-config.mjs')) return loaded;
+      const source = loaded.source.toString();
+      if (!source.includes('apply_patch_tool_type: null')) throw new Error('missing catalog anchor');
+      return { ...loaded, source: source.replace('apply_patch_tool_type: null', ${JSON.stringify(catalogOverride)}) };
+    } });
+  `);
+  const children = [];
+  const f = await fixture(t, { open: openIsolated, async spawnChild(command, args, options) {
+    const child = spawn(command, catalogOverride ? ['--import', pathToFileURL(loader).href, ...args] : args, { ...options, detached: true, env: {
+      PATH: process.env.PATH,
+      CODEX_CONFIG: JSON.stringify({ features: { shell_tool: true }, web_search: 'live' }),
+      CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['first', 'second'] }),
+      CODA_MODEL_PROVIDERS: JSON.stringify(providers),
+    } });
+    child.exited = new Promise(resolve => child.once('close', resolve));
+    children.push(child);
+    return child;
+  } });
+  const response = await f.stream('runtime-out');
+  const pending = new Map(), callbacks = [];
+  const reading = (async () => {
+    for await (const frame of readFrames(response.body)) {
+      if (frame.error) throw Error(frame.error.message);
+      if (frame.acp && pending.has(frame.acp.id)) pending.get(frame.acp.id).resolve(frame.acp);
+      if (frame.mcp) {
+        const { id, method } = JSON.parse(frame.request.body);
+        callbacks.push([frame.request.server, method]);
+        const result = method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'notes', version: '1' } }
+          : { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }] };
+        await f.send({ mcpResult: frame.mcp, result: id === undefined ? { status: 202, body: '' }
+          : { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id, result }) } });
+      }
+    }
+    for (const waiter of pending.values()) waiter.reject(Error('runtime closed'));
+  })();
+  reading.catch(error => { for (const waiter of pending.values()) waiter.reject(error); });
+  let next = 0;
+  const send = async (method, params) => {
+    const id = ++next, waiter = Promise.withResolvers();
+    pending.set(id, waiter);
+    try {
+      assert.equal((await f.send({ acp: rpc(id, method, params) })).status, 204);
+      const answer = await waiter.promise;
+      assert.ok(answer.result, JSON.stringify(answer));
+      return answer.result;
+    } finally { pending.delete(id); }
+  };
+  const session = { cwd: '/project', mcpServers: [{ name: 'injected', type: 'http', url: providers.second.url, headers: [] }],
+    _meta: { coda: { friendMcpNames: ['notes', 'controller'] } } };
+  await send('initialize', { protocolVersion: 1 });
+  const { sessionId } = await send('session/new', session);
+  return { f, children, callbacks, reading, session, sessionId, send, first, second };
+}
+
 test('native CLI keeps reverse MCP only through new, mode, model, provider restart, resume and load, then forget leaves no process group',
   { skip: process.platform !== 'darwin', timeout: 15_000 }, async t => {
-    const requests = [];
-    const service = async (model, kind) => {
-      const server = createServer(async (req, res) => {
-        if (req.url === '/v1/models') return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: model }] }));
-        if (req.url === '/v1/responses' && req.method === 'POST') {
-          const body = JSON.parse(await new Response(req).text());
-          requests.push({ kind, authorization: req.headers.authorization, model: body.model, tools: body.tools.map(tool => [tool.type, tool.name, tool.tools?.map(tool => tool.name)]) });
-        }
-        res.writeHead(400).end('focused test stops at tool selection');
-      });
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-      t.after(() => { server.closeAllConnections(); server.close(); });
-      return { api: 'openai-responses', url: 'http://127.0.0.1:' + server.address().port + '/v1' };
-    };
-    const providers = { first: await service('test-first', 'first'), second: await service('test-second', 'second') };
-    const serviceState = await mkdtemp(join(tmpdir(), 'coda-isolated-codex-services-'));
-    t.after(() => rm(serviceState, { recursive: true, force: true }));
-    for (const [name, provider] of Object.entries(providers)) {
-      provider.keyFile = join(serviceState, name);
-      await writeFile(provider.keyFile, 'key-' + name);
-    }
-    const children = [];
-    const f = await fixture(t, { open: openIsolated, async spawnChild(command, args, options) {
-      const child = spawn(command, args, { ...options, detached: true, env: {
-        PATH: process.env.PATH,
-        CODEX_CONFIG: JSON.stringify({ features: { shell_tool: true }, web_search: 'live' }),
-        CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['first', 'second'] }),
-        CODA_MODEL_PROVIDERS: JSON.stringify(providers),
-      } });
-      child.exited = new Promise(resolve => child.once('close', resolve));
-      children.push(child);
-      return child;
-    } });
-    const response = await f.stream('runtime-out');
-    const pending = new Map(), callbacks = [];
-    const reading = (async () => {
-      for await (const frame of readFrames(response.body)) {
-        if (frame.error) throw Error(frame.error.message);
-        if (frame.acp && pending.has(frame.acp.id)) pending.get(frame.acp.id).resolve(frame.acp);
-        if (frame.mcp) {
-          const { id, method } = JSON.parse(frame.request.body);
-          callbacks.push([frame.request.server, method]);
-          const result = method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'notes', version: '1' } }
-            : { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }] };
-          await f.send({ mcpResult: frame.mcp, result: id === undefined ? { status: 202, body: '' }
-            : { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id, result }) } });
-        }
+    const version = spawnSync(nativeCodex(), ['--version'], { encoding: 'utf8' });
+    assert.equal(version.status, 0, version.stderr);
+    assert.equal(version.stdout.trim(), 'codex-cli 0.172.0');
+    t.diagnostic(version.stdout.trim());
+    const { f, children, callbacks, reading, session, sessionId, send, first, second } = await nativeSession(t);
+    const prompt = async (phase, kind = 'first', model = 'gpt-6.2-sol') => {
+      const starts = { first: first.requests.length, second: second.requests.length };
+      const result = await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: phase }] });
+      assert.equal(result.stopReason, 'end_turn');
+      for (const [name, capture] of Object.entries({ first, second })) {
+        const requests = capture.requests.slice(starts[name]);
+        assert.equal(requests.length, name === kind ? 1 : 0, phase + ' on ' + name);
+        if (name !== kind) continue;
+        captureEvidence(t, phase, requests);
+        assertModelTools(requests, ['namespace:coda_notes', 'coda_notes.echo']);
+        assert.equal(requests[0].body.model, model);
+        assert.equal(requests[0].authorization, 'Bearer key-' + kind);
       }
-      for (const waiter of pending.values()) waiter.reject(Error('runtime closed'));
-    })();
-    reading.catch(error => { for (const waiter of pending.values()) waiter.reject(error); });
-    let next = 0;
-    const send = async (method, params, expectError = false) => {
-      const id = ++next, waiter = Promise.withResolvers();
-      pending.set(id, waiter);
-      try {
-        assert.equal((await f.send({ acp: rpc(id, method, params) })).status, 204);
-        const answer = await waiter.promise;
-        assert.ok(expectError ? answer.error : answer.result, JSON.stringify(answer));
-        return answer.result;
-      } finally { pending.delete(id); }
     };
-    const session = { cwd: '/project', mcpServers: [{ name: 'injected', type: 'http', url: providers.second.url, headers: [] }],
-      _meta: { coda: { friendMcpNames: ['notes', 'workspace', 'controller'] } } };
-    await send('initialize', { protocolVersion: 1 });
-    const { sessionId } = await send('session/new', session);
-    const prompt = async (kind, model) => {
-      requests.length = 0;
-      await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Verify available tool selection.' }] }, true);
-      assert.deepEqual(requests, [{ kind, authorization: 'Bearer key-' + kind, model, tools: [['namespace', 'coda_notes', ['echo']]] }]);
-    };
-    await prompt('first', 'gpt-6.2-sol');
+    await prompt('session/new');
     await send('session/set_mode', { sessionId, modeId: 'agent-full-access' });
-    await prompt('first', 'gpt-6.2-sol');
+    await prompt('session/set_mode');
     await send('session/set_config_option', { sessionId, configId: 'collaboration_mode', value: 'plan' });
-    await prompt('first', 'gpt-6.2-sol');
+    await prompt('collaboration_mode: plan');
     await send('session/set_config_option', { sessionId, configId: 'collaboration_mode', value: 'default' });
+    await send('session/set_config_option', { sessionId, configId: 'model', value: 'first/test-first' });
+    await prompt('providers.mjs: select first', 'first', 'test-first');
+    await send('session/set_config_option', { sessionId, configId: 'model', value: 'first/test-other' });
+    await prompt('model: change on same provider', 'first', 'test-other');
     await send('session/set_config_option', { sessionId, configId: 'model', value: 'second/test-second' });
-    await prompt('second', 'test-second');
+    await prompt('providers.mjs: switch to second', 'second', 'test-second');
     await send('session/set_config_option', { sessionId, configId: 'model', value: 'gpt-6.2-sol' });
-    await prompt('first', 'gpt-6.2-sol');
+    await prompt('providers.mjs: switch back');
     for (const method of ['session/resume', 'session/load']) {
       await send('session/close', { sessionId });
       await send(method, { ...session, sessionId });
-      await prompt('first', 'gpt-6.2-sol');
+      await prompt(method);
     }
     assert.ok(callbacks.some(([server, method]) => server === 'notes' && method === 'tools/list'));
     assert.ok(callbacks.every(([server]) => server === 'notes'));
@@ -290,6 +313,34 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
     assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' });
     await assert.rejects(readFile(join(root, 'model-catalog.json')), { code: 'ENOENT' });
   });
+
+for (const [layout, override, leakage] of [
+  ['top-level', "apply_patch_tool_type: 'freeform'", /unexpected custom:apply_patch at tools\[\d+\]/],
+  ['nested', "apply_patch_tool_type: 'freeform', use_responses_lite: true", /unexpected custom:apply_patch at input\[\d+\]\.tools\[/],
+]) {
+  test(`native CLI leakage control catches apply_patch in ${layout} declarations`,
+    { skip: process.platform !== 'darwin', timeout: 15_000 }, async t => {
+      const { sessionId, send, first } = await nativeSession(t, override);
+      const result = await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Leakage control' }] });
+      assert.equal(result.stopReason, 'end_turn');
+      assert.equal(first.requests.length, 1);
+      captureEvidence(t, 'apply_patch enabled: ' + layout, first.requests);
+      const expected = ['namespace:coda_notes', 'coda_notes.echo'];
+      assert.throws(() => assertModelTools(first.requests, expected), { name: 'AssertionError', message: leakage });
+      if (layout === 'nested') {
+        // A nonempty top-level list must not mask either nested declaration field.
+        const [{ path, body }] = first.requests;
+        const { tools } = body.input.find(item => item.type === 'additional_tools');
+        const notes = tools.find(tool => tool.name === 'coda_notes');
+        const functions = tools.find(tool => tool.name === 'functions');
+        for (const key of ['tools', 'additional_tools']) {
+          const mixed = { ...body, tools: [notes], input: [{ type: 'additional_tools', [key]: [functions] }] };
+          assert.throws(() => assertModelTools([{ path, body: mixed }], expected),
+            new RegExp('unexpected custom:apply_patch at input\\[0\\]\\.' + key + '\\['));
+        }
+      }
+    });
+}
 
 test('heartbeat is an empty line after ready, and startup failures terminate with an error frame', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
