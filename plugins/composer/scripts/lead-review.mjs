@@ -4,10 +4,10 @@ import { git } from './shared.mjs';
 // 只识别这些入口支持的原生模型 ID。Antigravity 可选多厂模型，没给模型时无法确定厂商。
 const models = {
   openai: /^(?:gpt-[56](?:\.\d+)?(?:-(?:codex(?:-mini)?|sol|asl|astra|terra|luna|mini|nano|pro|spark))?(?:-\d{8}|-\d{4}-\d{2}-\d{2})?|gpt-oss-(?:20b|120b))$/,
-  anthropic: /^claude-(?:opus|sonnet|haiku)-\d+(?:[.-]\d+)?(?:-\d{8})?(?:\[1m\])?$/,
-  google: /^gemini-[234](?:\.\d+)?-(?:pro|flash|flash-lite|neon|carbon)(?:-(?:preview|low|medium|high))?(?:-\d{2}-\d{2}|-\d{8})?$/,
-  xai: /^grok-[34](?:\.\d+)?(?:-fast|-code-fast-1)?$/,
-  moonshot: /^kimi-k2(?:\.\d+|-thinking)?$/,
+  anthropic: /^claude-(?:(?:opus|sonnet|haiku)-\d+(?:[.-]\d+)?(?:-\d{8})?|fable-5-1)(?:\[1m\])?$/,
+  google: /^(?:gemini-[234](?:\.\d+)?-(?:pro|flash|flash-lite|neon|carbon)(?:-(?:preview|low|medium|high))?(?:-\d{2}-\d{2}|-\d{8})?|gemini-4-hydrogen)$/,
+  xai: /^(?:grok-[34](?:\.\d+)?(?:-fast|-code-fast-1)?|grok-4\.7-build-fast)$/,
+  moonshot: /^(?:kimi-k2(?:\.\d+|-thinking)?|kimi-code\/(?:kimi-for-coding(?:-highspeed)?|k3(?:-256k|\.1-pro(?:-highspeed)?)?))$/,
 };
 const agents = {
   codex: ['openai'],
@@ -16,7 +16,7 @@ const agents = {
   grok: ['xai'],
   kimi: ['moonshot'],
 };
-const modelNeutralOptions = { codex: ['service-tier', 'fast-mode'], antigravity: ['thought_level'] };
+const modelNeutralOptions = { codex: ['service-tier', 'fast-mode'], 'claude-sdk': ['ultracode'], antigravity: ['thought_level'] };
 
 export function vendorOf(selection) {
   const { agent, model, agentTarget, options } = selection ?? {};

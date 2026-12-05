@@ -1161,6 +1161,7 @@ test('直审厂商映射按 Agent 与模型核对，代理、别名和远端降�
     [{ agent: 'codex', model: 'gpt-6.2-sol', options: { provider: 'proxy' } }, null],
     [{ agent: 'codex', model: 'gpt-6.2-custom' }, null],
     [{ agent: 'codex', model: 'group/gpt-6.2-sol' }, null],
+    [{ agent: 'antigravity', model: 'models/l-model-router-auto' }, null],
     [{ agent: 'codex', agentTarget: 'coda://agents/unknown' }, null],
     [{ agent: 'open-code', model: 'gpt-6.2-sol' }, null],
     [{ agent: 'claude-sdk' }, 'anthropic'],
@@ -1168,11 +1169,49 @@ test('直审厂商映射按 Agent 与模型核对，代理、别名和远端降�
   for (const [selection, expected] of cases) assert.equal(vendorOf(selection), expected, JSON.stringify(selection));
 });
 
+test('直审识别 Kimi 原生目录的六个精确 ID，保留旧模型匹配', () => {
+  for (const model of ['kimi-k2', 'kimi-k2.5', 'kimi-k2-thinking',
+    'kimi-code/kimi-for-coding', 'kimi-code/kimi-for-coding-highspeed', 'kimi-code/k3',
+    'kimi-code/k3-256k', 'kimi-code/k3.1-pro', 'kimi-code/k3.1-pro-highspeed']) {
+    assert.equal(vendorOf({ agent: 'kimi', model }), 'moonshot', model);
+  }
+  for (const model of ['kimi-code/kimi-for-coding-fast', 'kimi-code/k3-512k', 'kimi-code/k3x1-pro',
+    'kimi-code/k3.1-pro-highspeed-preview', 'k3.1-pro', 'proxy/kimi-code/k3']) {
+    assert.equal(vendorOf({ agent: 'kimi', model }), null, model);
+  }
+  assert.equal(vendorOf({ agent: 'codex', model: 'kimi-code/k3' }), null);
+  assert.equal(vendorOf({ agent: 'kimi', model: 'gpt-6.2-sol' }), null);
+  assert.equal(vendorOf({ agent: 'kimi', model: 'kimi-code/k3', agentTarget: 'coda://agents/unknown' }), null);
+});
+
+test('直审只识别已确认的 Fable、Grok Build Fast 和 Hydrogen ID，Ultracode 不改变 Claude 厂商', () => {
+  const cases = [
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-1' }, 'anthropic'],
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-1[1m]', options: { ultracode: true } }, 'anthropic'],
+    [{ agent: 'claude-sdk', options: { ultracode: false } }, 'anthropic'],
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-2' }, null],
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-1-preview' }, null],
+    [{ agent: 'claude-sdk', model: 'claude-fable-5-1', options: { ultracode: true, provider: 'proxy' } }, null],
+    [{ agent: 'claude-sdk', model: 'models/l-model-router-claude-fable-5-1', options: { ultracode: true } }, null],
+    [{ agent: 'codex', model: 'gpt-6.2-sol', options: { ultracode: true } }, null],
+    [{ agent: 'grok', model: 'grok-4.7-build-fast' }, 'xai'],
+    [{ agent: 'grok', model: 'grok-4.8-build-fast' }, null],
+    [{ agent: 'antigravity', model: 'gemini-4-hydrogen', options: { thought_level: 'xhigh' } }, 'google'],
+    [{ agent: 'antigravity', model: 'gemini-4-hydrogen-preview' }, null],
+    [{ agent: 'antigravity', model: 'grok-4.7-build-fast' }, null],
+    [{ agent: 'grok', model: 'gemini-4-hydrogen' }, null],
+  ];
+  for (const [selection, expected] of cases) assert.equal(vendorOf(selection), expected, JSON.stringify(selection));
+});
+
 test('直审走图：无评审插件，覆盖派块执行者、主会话签核、检查与自动合并', async t => {
   const f = fixture(t);
+  const lead = { agent: 'claude-sdk', model: 'claude-fable-5-1[1m]', options: { ultracode: true } };
+  const responder = { ...RESPONDER, agent: lead.agent };
+  const executor = { agent: 'kimi', model: 'kimi-code/k3.1-pro' };
   const inputs = { ...KICKOFF, title: '直审需求', base: '', leadDirectReview: true, autoMerge: true, delivery: '', devices: false };
   const progress = [
-    { choice: 'piece', note: '执行者：claude-sdk\n补测试\n补登录跳转测试' },
+    { choice: 'piece', note: `执行者：${executor.agent}，模型 ${executor.model}\n补测试\n补登录跳转测试` },
     { choice: 'submit', note: '已完成登录跳转。' },
   ];
   const result = await host(f, inputs, '需求目标', {
@@ -1180,10 +1219,10 @@ test('直审走图：无评审插件，覆盖派块执行者、主会话签核�
     piece: chosen => {
       assert.equal(chosen.leadDirectReview, true);
       assert.equal(chosen.reviewer, null);
-      assert.deepEqual(chosen.executor, { agent: 'claude-sdk' });
+      assert.deepEqual(chosen.executor, executor);
       const commit = f.land('one', 'one', '块\n\nCoda-Piece: piece-1');
       return { commit, run: 'piece-1', reviewed: false, by: '', source: JSON.stringify({
-        landed: commit, commits: [commit], agent: { agent: 'claude-sdk' }, note: '交付说明\n已验证', openMust: 0,
+        landed: commit, commits: [commit], agent: chosen.executor, note: '交付说明\n已验证', openMust: 0,
       }) };
     },
     checks: () => ({ runs: [{ workflow: 'unit', state: 'succeeded', runId: 'check-1' }] }),
@@ -1191,16 +1230,16 @@ test('直审走图：无评审插件，覆盖派块执行者、主会话签核�
       assert.match(text, /reviewer、overallReviewer/);
       assert.match(text, /git diff --name-status -M/);
       assert.match(text, /coda:\/\/workflow-runs\/check-1/);
-      return { choice: 'approve', note: '已核对固定 SHA 的改动。', responder: RESPONDER };
+      return { choice: 'approve', note: '已核对固定 SHA 的改动。', responder };
     },
     'overall-call': () => assert.fail('未安装 review 插件'),
-  }, LEAD);
+  }, lead);
   const order = ['sync', 'pr', 'checks', 'lead-signoff', 'premerge', 'github-checks', 'merge'];
   assert.deepEqual(result.visited.filter(step => order.includes(step)), order);
   assert.ok(!result.visited.some(step => ['overall-call', 'approve', 'joiners', 'merged'].includes(step)));
   assert.equal(result.context.overall.auto, true);
   assert.deepEqual(f.state().signoff, { base: f.state().baseCommit, head: f.state().head,
-    note: '已核对固定 SHA 的改动。', responder: RESPONDER, heterogeneousCheck: { ok: true, leadVendor: 'google' } });
+    note: '已核对固定 SHA 的改动。', responder, heterogeneousCheck: { ok: true, leadVendor: 'anthropic' } });
   assert.ok(f.calls().some(c => c.args.includes('--match-head-commit') && c.args.includes(f.state().head)));
 });
 
@@ -1231,19 +1270,20 @@ test('直审人工批准：关闭自动合并、主动上交、答复身份和�
 });
 
 test('直审按完整 PR 的 SHA 核对每个来源，包括同厂、未知模型与伪造 trailer', t => {
+  const lead = { agent: 'kimi', model: 'kimi-code/k3-256k' };
   const cases = [
-    [{ agent: 'antigravity', model: LEAD.model }, /同厂/],
+    [{ agent: 'kimi', model: 'kimi-code/k3.1-pro-highspeed' }, /同厂（moonshot）/],
     [{ agent: 'codex', model: 'proxy/model' }, /执行者厂商不明/],
     [null, /缺少可核验的流程来源/],
   ];
   for (const [worker, reason] of cases) {
-    const f = fixture(t); startLead(f);
+    const f = fixture(t); startLead(f, lead);
     recordSource(f, f.land('one', 'one'), { agent: 'codex' });
     const head = f.land('two', 'two', '块\n\nCoda-Piece: piece-1');
     if (worker) recordSource(f, head, worker);
     const { plan } = prepareSignoff(f);
     assert.match(plan.sources, reason);
-    assert.equal(sign(f), 'overall');
+    assert.equal(sign(f, 'approve', { ...RESPONDER, agent: lead.agent }), 'overall');
     assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, 'false');
   }
 });
