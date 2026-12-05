@@ -44,7 +44,7 @@ const message = e => String(e?.message ?? e);
  * `store`：rpc-store；`signRpc`、`retractRpc`、`onAccord`：网关的内部签名、撤回入口与 Accord 变化通知。
  * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
  */
-export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, reverseMcp, runtimeGateway = () => undefined } = {}) {
+export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, runtimeGateway = () => undefined } = {}) {
   const lendable = entry => platform === 'darwin' && isLocalAntigravity(entry);
   const lendsCodex = entry => platform === 'darwin' && isLocalCodex(entry);
   const native = entry => entry?.plugin === 'coda' && (isClaudeAgent(entry.spec) || isAntigravityAgent(entry.spec) || isCodexAgent(entry.spec));
@@ -330,7 +330,6 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         if (isLocalCodex(record)) return;
         const target = (!record || isLocalAntigravity(record)) && await runtime('antigravity');
         if (target) await coda.call({ kind: runtimeKind('antigravity'), id: target.id }, 'forget', { grant: row.id });
-        else await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id });
       }
     } catch (error) { if (error.code !== 'not_found') throw error; }
   }
@@ -752,10 +751,6 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         }
         handles.push(await coda.handle(BRIDGE, 'bind-participant', bindParticipant));
         for (const name of [...BRIDGE_STREAMS, ...RUNTIME_STREAMS]) await register(name, (request, ctx) => bridge(name, request, ctx));
-        await register('mcp', (request, ctx) => {
-          if (!reverseMcp) throw refused();
-          return reverseMcp(request, ctx);
-        });
         await register('mcp-local', mcpLocal);
         if (!stopped && onAccord) handles.push(onAccord(onAccordChange));
         await register('session-v2', sessions.incoming);

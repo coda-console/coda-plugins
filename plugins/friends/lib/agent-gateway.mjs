@@ -1,41 +1,18 @@
-// 借给好友的 Agent 的借用端（coda#3130）：本机一条 coda/agent-gateway@1 网关记录，把好友借给本机的 Agent 列成目标，六条流经好友通道转到持有机的好友桥。
-// 出借端（授权、定向目录、好友桥）在 agent-lending.mjs。
-//
-// - 网关记录：本插件持有一条（key local，ID 由宿主按插件、种类、key 派生，重启不变），spec 为 {}；`status.catalogRevision` 是当前目录（目标列表）
-//   的 sha256 前 32 位，目录变了才换，不含目录正文。
-// - 目录：读 Accord 里的 friends/rpc-agents，只取验得过的（受众恰是本机机器钥匙、正文的 grantee 是本机、holder 是签它的作者，见 rpc-format verify），
-//   且持有方是此刻已互认、没冲突的好友机器（拉黑的不再有机器钥匙）。每条的每个 agents[] 项一个目标：`id` 由「持有机钥匙 + 授权号」派生的小写 UUID，
-//   `location` 是「好友 · 昵称 · Agent 名」（昵称同好友页的公钥展示名，Agent 名取 spec 里字符串类型的 title（空串不用）、没有则字符串的 agent，同出借端的行），
-//   只用于展示：不带网络节点 ID（好友表的 node、peerNode 不进目录），超过协议的 200 个字符（按码点计）就截短并以「…」结尾；目标号、路由与借用调用都不依赖它。
-//   `spec` 照目录原样（不改它的 title）。至多 500 个，超出的截掉、写日志。
-//   每个目标先按 Coda 校验 catalog 结果的同一个 schema（协议包 coda/agent-gateway@1 的 catalog result）单独校验，不合规的跳过、写日志（哪位好友、哪份授权、错在哪），
-//   免得一位好友发来的一项让整个目录被 Coda 拒掉。
-//   没有 Accord 记录（not_found）才算没有目录；别的读取出错，这一轮作罢：保留上一份目录与去向，不换 revision，写日志，下一轮再算。
-//   网关已有的 Accord 变化通知（好友互认、拉黑、移除）与每 15 秒的兜底时重算（Accord 记录的增删改由兜底跟上），目录变了先换内容再写 catalogRevision。
-// - 六条流 acp-out、acp-in、project-in、project-out、attachment-in、file-out：按 `target` 在当前目录里找到持有机、授权号、桥记录与通道，找不到 not_found，什么也不开；
-//   找到就经本机 Accord 的 friend 流开持有机那条桥记录的同名流，查询串照转、另填这份授权的 `grant`（调用方带不进 grant：参数表不收）；
-//   请求体（流式，不整块读进来）、响应体与状态原样转，头照 agent-lending 的 passHeaders（file-out 的 Range 与分段应答的头）；
-//   读的一方取消、调用方走了、对端断了，另一头随之放手。出借端的拒绝（如 conflict）原样抛回。
-// - 旧网关只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`，开流时恰为
-//   `{ machine: 本机 ID }`（Coda 组件以空调用方开流，宿主只补本机 ID；插件带 plugin，客户端带 local 或 device，好友带 friend，别台的 machine 不是本机），
-//   本机 ID 取自宿主写回的网关记录的 owner。别的一律 forbidden。
-// - 隔离网关还接 Core 57 验签后的同空间调用。按定向目录和好友绑定直达实际运行时，保留项目机的参与者、连接和执行签名。
+// 从好友定向目录发现隔离 Agent，经认证的网关把流交给出借机。
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { identityTitles } from '@coda-console/protocol/accord';
-import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { BRIDGE, BRIDGE_STREAMS, RUNTIME, passHeaders, isClaudeAgent, isAntigravityAgent, isCodexAgent } from './agent-lending.mjs';
+import { RUNTIME, passHeaders, isClaudeAgent, isAntigravityAgent, isCodexAgent } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, isAuthor, machineOf, signerOf, targetId, verifyAgents, verifyAgentTargets } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
 export { targetId } from './rpc-format.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
-export const GATEWAY = 'coda/agent-gateway@1', GATEWAY_KEY = 'local', MAX_TARGETS = 500;
+const GATEWAY_KEY = 'local', MAX_TARGETS = 500;
 export const RUNTIME_GATEWAY = 'coda/agent-runtime-gateway@1';
 const RUNTIME_STREAMS = ['runtime-out', 'runtime-in', 'runtime-result'];
-const CLAUDE_PROXY = 'magpie-friend-claude', ANTIGRAVITY_PROXY = 'magpie-friend-antigravity';
 
 const sha256 = text => createHash('sha256').update(text).digest('hex');
 // 协议 location 的上限：200 个字符，按码点计（Ajv 的 maxLength 也是这样算）。
@@ -50,19 +27,16 @@ function locationOf(name, agent = '') {
 }
 const revisionOf = targets => sha256(JSON.stringify(targets)).slice(0, 32);
 // Core 57 的目录只接受既有 title/location 字段。v2 的重名按稳定目标 UUID 补短标识。
-function disambiguate(rows, specOf, versionedIds) {
+function disambiguate(rows, versionedIds) {
   const counts = new Map();
   for (const row of rows) {
-    const { title } = specOf(row);
+    const { title } = row;
     counts.set(title, (counts.get(title) ?? 0) + 1);
   }
   for (const row of rows) {
-    const spec = specOf(row);
-    if (versionedIds.has(row.id) && counts.get(spec.title) > 1) spec.title = `${[...spec.title].slice(0, 189).join('')} · ${row.id.slice(0, 8)}`;
+    if (versionedIds.has(row.id) && counts.get(row.title) > 1) row.title = `${[...row.title].slice(0, 189).join('')} · ${row.id.slice(0, 8)}`;
   }
 }
-// 一个目标合不合 catalog 结果的 schema：单独放进一份结果里校验；合规是 null，否则是错在哪。
-const targetProblem = target => pointProblem(AGENT_GATEWAY_PROTOCOL.operations.catalog.result, { targets: [target] }, 'catalog');
 // Validate each isolated runtime in the signed v1 offer before exposing it to Core.
 const object = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required, additionalProperties: false });
 const label = { type: 'string', minLength: 1, maxLength: 200 };
@@ -81,8 +55,8 @@ const fromRemoteCore = (caller, keys) => keysAre(caller, keys) && caller.core ==
 
 /** `pages`、`onAccord`：网关的翻页读取与 Accord 变化通知。 */
 export function createAgentGateway(coda, { pages, onAccord, timers = globalThis, pollMs = POLL_MS, lendRuntime, log = text => console.error(text) } = {}) {
-  let stopped = false, timer = null, chain = Promise.resolve(), gatewayId = null, owner = null, runtimeId = null, runtimeOwner = null, written = null, runtimeWritten = null;
-  let current = { targets: [], routes: new Map(), proxies: new Map(), runtimeTargets: [], runtimeRoutes: new Map(), revision: revisionOf([]) };
+  let stopped = false, timer = null, chain = Promise.resolve(), runtimeId = null, runtimeOwner = null, runtimeWritten = null;
+  let current = { runtimeTargets: [], runtimeRoutes: new Map() };
   const handles = [];
   const runtimeLinks = new Map();
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
@@ -103,7 +77,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     const me = machineOf(accord);
     const friends = (Array.isArray(accord?.status?.friends) ? accord.status.friends : []).filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine));
     const versionedIds = new Set();
-    const found = [], routes = new Map(), proxies = new Map(), runtimeTargets = [], runtimeRoutes = new Map();
+    const runtimeTargets = [], runtimeRoutes = new Map();
     if (isAuthor(me) && friends.length) {
       const nick = friend => (isAuthor(friend.author) ? friend.author : friend.machine);
       const titles = identityTitles(friends.map(nick));
@@ -123,61 +97,36 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           const lender = v2 && spec.lender;
           if (lender && (!isAuthor(lender.author) || typeof lender.name !== 'string'
             || checked.body.subjectKind !== 'rootAuthor' || spec.delegatedRuntime !== true || spec.isolatedOnly !== true)) continue;
-          const id = targetId(record.author, grant);
           const machineName = lender ? lender.name : checked.body.machineName;
           const display = v2 ? [...(label.trim() || `${agentName(spec)} · ${machineName}`)].slice(0, 200).join('') : null;
           const location = v2 ? locationOf(machineName) : locationOf(name, agentName(spec));
           const codex = isCodexAgent(spec);
           if (codex && (!v2 || checked.body.subjectKind !== 'rootAuthor' || spec.delegatedRuntime !== true || spec.isolatedOnly !== true)) continue;
-          if (codex || isClaudeAgent(spec) || isAntigravityAgent(spec)) {
-            const agy = isAntigravityAgent(spec);
-            if (spec.friendMcp === true && spec.title !== undefined && typeof spec.title !== 'string') {
-              log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式：Agent 标题不是字符串`);
-              continue;
-            }
-            if (spec.friendMcp === true) {
-              const offer = spec.isolatedRuntime;
-              if (offer?.v === 1 && !pointProblem(offerSchema, offer, 'isolatedRuntime') && offer.agent === spec.agent && runtimeTargets.length < MAX_TARGETS) {
-                // 目标 ID 同时固定授权和出借方运行时记录。
-                const { v, target, ...catalogSpec } = offer;
-                const author = lender ? lender.author : friend.machine;
-                const runtimeTarget = targetId(author, `${grant}\0${target}`);
-                if (!runtimeRoutes.has(runtimeTarget)) {
-                  if (v2) versionedIds.add(runtimeTarget);
-                  runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: v2 ? location : locationOf(name, catalogSpec.title),
-                    ...(v2 ? { title: display } : {}), runtime: { id: target, author } });
-                  const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
-                  runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
-                    ...(gateway ? { gateway } : {}),
-                    ...(checked.body.subjectKind === 'rootAuthor' ? { root } : {}) });
-                }
-              }
-              if (spec.isolatedOnly === true) continue;
-              if (routes.has(id) || proxies.has(id)) continue;
-              if (v2) versionedIds.add(id);
-              proxies.set(id, { id, location, ...(agy ? { agent: 'antigravity' } : {}), grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope, machine: record.author,
-                ...(checked.body.subjectKind === 'rootAuthor' ? { root } : {}) });
-              found.push({ id, location: v2 ? location : locationOf(name), spec: { agent: agy ? ANTIGRAVITY_PROXY : CLAUDE_PROXY, title: display ?? (agy ? 'Antigravity' : 'Claude'), plugin: 'magpie',
-                defaultModel: '', models: [], modes: [] } });
-            }
+          if (!(codex || isClaudeAgent(spec) || isAntigravityAgent(spec)) || spec.friendMcp !== true) continue;
+          if (spec.title !== undefined && typeof spec.title !== 'string') {
+            log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式：Agent 标题不是字符串`);
             continue;
           }
-          if (routes.has(id) || proxies.has(id) || [CLAUDE_PROXY, ANTIGRAVITY_PROXY].includes(spec.agent)) continue;
-          const target = { id, location, spec }, problem = targetProblem(target);
-          if (problem) { log(`好友 ${name}（${record.author}）借给本机的 Agent 授权 ${grant} 不合目录的格式，没有列出：${problem}`); continue; }
-          routes.set(id, { grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope });
-          found.push(target);
+          const offer = spec.isolatedRuntime;
+          if (offer?.v !== 1 || pointProblem(offerSchema, offer, 'isolatedRuntime')
+            || offer.agent !== spec.agent || runtimeTargets.length >= MAX_TARGETS) continue;
+          // 目标 ID 同时固定授权和出借方运行时记录。
+          const { v, target, ...catalogSpec } = offer;
+          const author = lender ? lender.author : friend.machine;
+          const runtimeTarget = targetId(author, `${grant}\0${target}`);
+          if (runtimeRoutes.has(runtimeTarget)) continue;
+          if (v2) versionedIds.add(runtimeTarget);
+          runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: v2 ? location : locationOf(name, catalogSpec.title),
+            ...(v2 ? { title: display } : {}), runtime: { id: target, author } });
+          const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
+          runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
+            ...(gateway ? { gateway } : {}),
+            ...(checked.body.subjectKind === 'rootAuthor' ? { root } : {}) });
         }
       }
     }
-    if (found.length > MAX_TARGETS) {
-      log(`好友借给本机的 Agent 有 ${found.length} 个，超过上限 ${MAX_TARGETS}，后 ${found.length - MAX_TARGETS} 个没有列出`);
-      for (const { id } of found.splice(MAX_TARGETS)) { routes.delete(id); proxies.delete(id); }
-    }
-    disambiguate(runtimeTargets, row => row, versionedIds);
-    disambiguate(found.filter(row => proxies.has(row.id)), row => row.spec, versionedIds);
-    for (const row of found) if (versionedIds.has(row.id) && proxies.has(row.id)) proxies.get(row.id).location = row.spec.title;
-    return { targets: found, routes, proxies, runtimeTargets, runtimeRoutes, revision: revisionOf(found) };
+    disambiguate(runtimeTargets, versionedIds);
+    return { runtimeTargets, runtimeRoutes };
   }
 
   // 重算；目录变了先换内容再写 catalogRevision（Coda 看到新的 revision 来读时读到的就是它），没写进去的下次再写。读不出来的保留上一份。
@@ -188,10 +137,6 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       try { next = await compute(); } catch (e) { return log(`好友借给本机的 Agent 目录没读出来：${e?.message ?? e}`); }
       current = next;
       if (stopped) return;
-      if (next.revision !== written) {
-        ({ id: gatewayId, owner } = await coda.put({ kind: GATEWAY, key: GATEWAY_KEY }, { spec: {}, status: { catalogRevision: next.revision } }));
-        written = next.revision;
-      }
       const revision = revisionOf(next.runtimeTargets);
       if (revision !== runtimeWritten) {
         ({ id: runtimeId, owner: runtimeOwner } = await coda.put({ kind: RUNTIME_GATEWAY, key: GATEWAY_KEY }, { spec: {}, status: { catalogRevision: revision } }));
@@ -202,11 +147,6 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     return chain;
   }
 
-  function catalog(_input, { caller }) {
-    if (!fromCoda.query(caller, GATEWAY, gatewayId, owner)) throw refuse();
-    return { targets: current.targets };
-  }
-
   async function forward(name, request, params, { channel, scope }, kind, id, signal) {
     const suffix = `/${[channel, scope, kind, id].map(encodeURIComponent).join('/')}/streams/${name}`;
     const search = `?${new URLSearchParams(params)}`;
@@ -214,13 +154,6 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     const upstream = await coda.openStream(ACCORD, 'friend', { suffix, search, signal, method: request.method, headers,
       ...(request.body ? { body: request.body } : {}) });
     return new Response(upstream.body, { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) });
-  }
-
-  async function relay(name, request, { input, caller, signal }) {
-    if (!fromCoda.stream(caller, owner)) throw refuse();
-    const { target, ...rest } = input, route = current.routes.get(target);
-    if (!route) throw fail('not_found', `好友借给本机的 Agent 里没有目标 ${target}`);
-    return forward(name, request, { ...rest, grant: route.grant }, route, BRIDGE, route.bridge, signal);
   }
 
   async function runtimeRelay(name, request, ctx) {
@@ -264,12 +197,8 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
   }
 
   return {
-    // 测试与诊断用：此刻的目录与网关记录 ID。
-    catalog: () => current, proxies: () => current.proxies, id: () => gatewayId,
     refresh, runtimeId: () => runtimeId,
     async start() {
-      handles.push(await coda.handle(GATEWAY, 'catalog', catalog));
-      for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(GATEWAY, name, (request, ctx) => relay(name, request, ctx)));
       handles.push(await coda.handle(RUNTIME_GATEWAY, 'catalog', (_input, { caller }) => {
         if (!(fromCoda.query(caller, RUNTIME_GATEWAY, runtimeId, runtimeOwner)
           || fromRemoteCore(caller, 'core,machine') || fromRemoteCore(caller, 'core,machine,parent')))

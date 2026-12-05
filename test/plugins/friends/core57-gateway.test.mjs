@@ -17,9 +17,12 @@ import { assertModelTools, captureEvidence, fakeResponses } from '../../helpers/
 import { RUNTIME_GATEWAY, targetId } from '../../../plugins/friends/lib/agent-gateway.mjs';
 import { KIND_AGENT_TARGETS } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { BRIDGE, RUNTIME } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
-const pin = 'f00cc14497d3ac39f40071d3b72e37a91d968735';
-const core = process.env.FRIENDS_CORE57_BACKEND;
+const core58 = process.env.FRIENDS_CORE58_BACKEND;
+const core = core58 ?? process.env.FRIENDS_CORE57_BACKEND;
+const level = core58 ? 58 : 57;
+const pin = core58 ? 'cad2937556871c41f23d854ab514864f8709301c' : 'f00cc14497d3ac39f40071d3b72e37a91d968735';
 const friendsPath = fileURLToPath(new URL('../../../plugins/friends', import.meta.url));
 const scope = 'coda-space/shared-friends-test';
 const kind = RUNTIME_GATEWAY;
@@ -152,7 +155,7 @@ async function nativeFixture(dir, id = 'gateway-test-agent') {
   `);
 }
 
-test('pinned Core 57 shares the Friends original gateway, execution quotas and receipts across two project machines', { skip: !core, timeout: 30_000 }, async t => {
+test(`pinned Core ${level} loads Friends and runs an existing grant across two project machines`, { skip: !core, timeout: 30_000 }, async t => {
   assert.equal(execFileSync('git', ['-C', core, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), pin);
   const load = path => import(pathToFileURL(join(core, path)).href);
   const [{ start }, { productServer }, { crossingOf }, { readPlugin }, { generateIdentity, signBinding, signCert },
@@ -161,7 +164,7 @@ test('pinned Core 57 shares the Friends original gateway, execution quotas and r
     'src/domain/accord.mjs', 'src/domain/errors.mjs', 'src/components/plugins/plugin-extensions.mjs', 'test/until.mjs',
     'src/components/session-config/runtime-executions.mjs', 'src/components/session-config/remote-runtime.mjs',
   ].map(load));
-  assert.equal(API_LEVEL, 57);
+  assert.equal(API_LEVEL, level);
 
   const dir = await mkdtemp(join(tmpdir(), 'friends-core57-'));
   const hosts = [], servers = [];
@@ -271,28 +274,29 @@ test('pinned Core 57 shares the Friends original gateway, execution quotas and r
     }, (owner, subject) => service.friends.coreClaim(owner, subject, id));
   }
   const control = (args = {}) => lender.service.views.pluginHost.contribute('claude', 'fixture', 'control', args);
-  await Promise.all([lender.service.plugins.install('claude'), lender.service.plugins.install('friends'),
-    a.service.plugins.install('gateway-test-agent')]);
   const { agentResourceId } = await load('src/components/session-config/agent-resources.mjs');
   const resource = agentResourceId(lender.id, 'claude-sdk');
+  const author = lender.service.friends.identity.author;
+  const root = { kind: 'rootAuthor', key: identity.author };
+  const { entry: existing } = await createRpcStore(lender.service.plugins.stateDir('friends')).addAgentGrant({
+    holder: { machine: author }, subject: root, agent: resource, label: '原网关', createdAt: now, friendMcp: true,
+  });
+  link(hub);
+  await Promise.all([lender.service.plugins.install('claude'), a.service.plugins.install('gateway-test-agent')]);
   await lender.service.views.pluginHost.module('claude');
   assert.equal(lender.service.protocols.list(RUNTIME)[0].spec.nativeAgent, resource);
   const { id: providerId } = await lender.service.views.pluginHost.contribute('claude', 'fixture', 'publish', { nativeAgent: resource });
-  const author = lender.service.friends.identity.author;
+  await lender.service.plugins.install('friends');
   const self = (operation, input = {}) => lender.service.views.pluginHost.querySelf('friends', 'agents.' + operation, input);
-  const root = { kind: 'rootAuthor', key: identity.author };
   const runtimeTarget = ({ grant }) => targetId(author, grant + '\0' + providerId);
   async function installGateway(machine) {
     await machine.service.plugins.install('friends');
     return until(() => machine.service.protocols.list(kind)[0], 'Friends original record');
   }
 
-  link(hub);
   await until(() => lender.service.protocols.list(kind)[0] && lender.service.protocols.list(BRIDGE)[0], 'lender gateway and bridge');
-  const initialGrant = await until(async () => {
-    try { return await self('grant', { subject: root, agent: resource, label: '原网关' }); }
-    catch (error) { if (error.code !== 'invalid_input') throw error; }
-  }, 'certified friend grant');
+  const initialGrant = (await self('list')).grants.find(row => row.grant === existing.id);
+  assert.equal(initialGrant?.label, '原网关');
   const target = runtimeTarget(initialGrant);
   const original = await installGateway(hub);
   const record = { kind, id: original.id };
@@ -315,7 +319,7 @@ test('pinned Core 57 shares the Friends original gateway, execution quotas and r
       hub.service.mcpSocket, 'check', path, '--manifest', '--json']);
     const realCheck = JSON.parse(stdout);
     assert.equal(realCheck.ok, true, realCheck.text);
-    t.diagnostic(`Core 57 plugin_check ${plugin}: ${JSON.stringify(realCheck.summary)}`);
+    t.diagnostic(`Core ${level} plugin_check ${plugin}: ${JSON.stringify(realCheck.summary)}`);
   }
 
   const agent = 'claude-sdk';
@@ -681,6 +685,13 @@ test('pinned Core 57 shares the Friends original gateway, execution quotas and r
     assert.equal(oldReceipt.execution.fact.state, 'completed');
   } finally { await oldFrames.return(); }
 
+  const revokedExisting = await self('revoke', { grant: existing.id });
+  assert.ok(Number.isSafeInteger(revokedExisting.revokedAt));
+  assert.equal(revokedExisting.cleanup, undefined, revokedExisting.cleanupError);
+  resync();
+  await until(async () => !(await offers(hub)).targets.some(row => row.id === target), 'existing grant withdrawn');
+  await denied(runtimeOut(hub.name, target));
+
   const entry = lender.service.friends.entries.get('node:' + b.name), valid = entry.binding;
   // Simulate a corrupted cached cert to exercise the ingress re-verification, even after a binding has been accepted.
   entry.binding = { ...valid, cert: { ...valid.cert, sig: '0'.repeat(128) } };
@@ -693,7 +704,7 @@ test('pinned Core 57 shares the Friends original gateway, execution quotas and r
 
 });
 
-test('Core 57 delegates two lender-space ingresses to one native resource and authorization', { skip: !core, timeout: 30_000 }, async t => {
+test(`Core ${level} delegates two lender-space ingresses to one native resource and authorization`, { skip: !core, timeout: 30_000 }, async t => {
   assert.equal(execFileSync('git', ['-C', core, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), pin);
   const load = path => import(pathToFileURL(join(core, path)).href);
   const [{ start }, { productServer }, { crossingOf }, { readPlugin }, { generateIdentity, signBinding, signCert },
@@ -967,7 +978,7 @@ test('Core 57 delegates two lender-space ingresses to one native resource and au
   assert.deepEqual((await a.self('list')).grants.filter(row => row.grant === grant.grant).map(row => row.revokedAt), [revoked.revokedAt]);
 });
 
-test('Core 57 lends native Codex through the real Friends gateway and forgets it on revoke',
+test(`Core ${level} lends native Codex through the real Friends gateway and forgets it on revoke`,
   { skip: !core || process.platform !== 'darwin', timeout: 30_000 }, async t => {
     assert.equal(execFileSync('git', ['-C', core, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), pin);
     const load = file => import(pathToFileURL(join(core, file)).href);
@@ -1201,7 +1212,7 @@ test('Core 57 lends native Codex through the real Friends gateway and forgets it
       holder.service.mcpSocket, 'check', codex, '--manifest', '--json']);
     const check = JSON.parse(stdout);
     assert.equal(check.ok, true, check.text);
-    t.diagnostic('Core 57 plugin_check codex: ' + JSON.stringify(check.summary));
+    t.diagnostic(`Core ${level} plugin_check codex: ` + JSON.stringify(check.summary));
     const sessions = join(dir, 'holder', 'plugins', 'codex', 'isolated-sessions');
     const [identityDirectory] = await readdir(sessions);
     const participantDirectory = join(sessions, identityDirectory, participant);

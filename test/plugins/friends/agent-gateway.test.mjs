@@ -1,12 +1,6 @@
-// 好友借给本机的 Agent 的借用端（lib/agent-gateway.mjs），连着出借端（lib/agent-lending.mjs）整段跑：持有机 H 把 Antigravity 测试实例 借给好友机器 B、C，D 也是 H 的好友但没受授。
-// 每台各一个测试宿主、各一个真实的社交网关（签名、撤回、翻页读取都经它）；Accord 是几台共用的替身网络：发布按（作者, kind, id）存最新一版，
-// 读的时候给出全部记录连同受众（不替读的一方筛受众，筛选由被测代码做）。好友流（coda/accord@1 的 friend）的替身按后缀里的通道找到那台，
-// 以宿主核过的好友身份（ctx.caller.friend）开那台记录的流，拒绝照它的码抛回；H 上 Coda 出借端那一半（lend 下开 coda/agent@1 的六条流、forget）是替身。
-// 多数用例用宿主替身转流，固定 Core 用例另经实际协议、目录和调用组件核对认证边界。
+// 用测试宿主验证旧机器授权经隔离运行时的借用路径。
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
-import { ZYV, titleOf } from '../../helpers/accord-keys.mjs';
 import assert from 'node:assert/strict';
-import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { writeFileSync } from 'node:fs';
@@ -20,8 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
-import { GATEWAY, MAX_TARGETS, createAgentGateway, targetId, RUNTIME_GATEWAY } from '../../../plugins/friends/lib/agent-gateway.mjs';
-import { ADDRESS, createAgentProxy } from '../../../plugins/friends/lib/claude-proxy.mjs';
+import { createAgentGateway, targetId, RUNTIME_GATEWAY } from '../../../plugins/friends/lib/agent-gateway.mjs';
 import { AGENT, BRIDGE, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, agentsRecord } from '../../../plugins/friends/lib/rpc-format.mjs';
@@ -30,16 +23,15 @@ import { registerRuntime } from '../../../plugins/antigravity/isolated-runtime.m
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
-// Optional pinned Core 57 and pre-isolation Friends sources for the contract and compatibility tests.
+// Optional pinned Core 57 source for the legacy isolation fixtures.
 const corePath = process.env.FRIENDS_CORE57_BACKEND;
 const agy = process.env.CODA_TEST_AGY;
-const legacyPath = process.env.FRIENDS_LEGACY_PLUGIN;
 const load = (root, relative) => import(pathToFileURL(join(root, relative)).href);
 const core = corePath && await load(corePath, 'src/application/agent-runtime-protocols.mjs');
 const ACCORD = 'coda/accord@1';
 const key = c => `ed25519:${c.repeat(64)}`;
-// 各台的机器钥匙；H 绑了个人身份 ZYV（好友表里它的作者），另几台没绑，作者就是机器钥匙。
-const H = key('a'), B = key('b'), C = key('c'), D = key('d'), STRANGER = key('9');
+// 各台的机器钥匙。
+const H = key('a'), B = key('b'), C = key('c'), D = key('d');
 const PRIMARY = '00000000-0000-4000-8000-020000000001', AGY = '00000000-0000-4000-8000-020000000002';
 const PARTICIPANT = '11111111-1111-4111-8111-111111111111', CONNECTION = '22222222-2222-4222-8222-222222222222', TURN = '33333333-3333-4333-8333-333333333333';
 const NOWHERE = '55555555-5555-4555-8555-555555555555';
@@ -101,11 +93,10 @@ async function tempDir(t) {
 
 // 持有机 H：真实的出借端，Coda 出借端那一半是替身（开流记下记录、流名、参数、请求体、带了的 Range；read 形状的响应体由测试推送；
 // `respond` 给了就由它给出应答，拿到开流的参数，请求体由它读）。
-async function holder(t, net, { legacy = false, nativeOpen, nativeLaunch } = {}) {
+async function holder(t, net, { nativeOpen, nativeLaunch } = {}) {
   const dir = await tempDir(t), store = createRpcStore(dir);
   const accord = accordOf(net, H, [friendOf(B, { node: 'node:nb' }), friendOf(C, { node: 'node:nc' }), friendOf(D, { node: 'node:nd' })]);
   const lend = { opened: [], refuse: null, forgetError: null, forgotten: [], forgetCount: 0 };
-  const old = legacy && await load(legacyPath, 'lib/agent-lending.mjs');
   const state = nativeLaunch ? join(dir, 'state-link') : dir;
   if (nativeLaunch) await symlink(dir, state);
   const provider = (nativeOpen || nativeLaunch) && createMockCoda({ plugin: { id: 'antigravity', state }, protocols: [{ ...core.AGENT_RUNTIME_PROTOCOL, name: RUNTIME }] });
@@ -172,7 +163,7 @@ async function holder(t, net, { legacy = false, nativeOpen, nativeLaunch } = {})
     } };
   const gw = createGateway(coda, dir);
   await gw.start();
-  const startLending = () => (old?.createLending ?? createLending)(coda, { store, runtimeGateway: () => NOWHERE, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
+  const startLending = () => createLending(coda, { store, runtimeGateway: () => NOWHERE, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
   let lending = startLending();
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   await lending.start();
@@ -185,10 +176,9 @@ async function holder(t, net, { legacy = false, nativeOpen, nativeLaunch } = {})
 
 // 借用的一台 `me`：真实的社交网关与借用端网关；它的好友流开到网络里对应通道那台，以宿主核过的好友身份进去（那台给了 `base` 的，经真实 HTTP 到它）。
 // `friends`：这台的好友表。
-async function borrower(t, net, me, friends, { legacy = false } = {}) {
-  const old = legacy && await load(legacyPath, 'lib/agent-gateway.mjs');
+async function borrower(t, net, me, friends) {
   const accord = accordOf(net, me, friends), opened = [];
-  const host = createMockCoda({ plugin: { id: 'friends', state: null, protocols: manifest.contributes.protocols }, protocols: [AGENT_GATEWAY_PROTOCOL, ...(core ? [{ ...core.AGENT_RUNTIME_GATEWAY_PROTOCOL, name: RUNTIME_GATEWAY }] : [])] });
+  const host = createMockCoda({ plugin: { id: 'friends', state: null, protocols: manifest.contributes.protocols }, protocols: [{ ...core.AGENT_RUNTIME_GATEWAY_PROTOCOL, name: RUNTIME_GATEWAY }] });
   const coda = { ...host.coda, get: async ref => (ref.kind === ACCORD ? accord.get() : host.coda.get(ref)), query: accord.query, call: accord.call,
     watch: async (kind, listener, options) => (kind === ACCORD ? accord.watch(kind, listener) : host.coda.watch(kind, listener, options)),
     openStream: async (ref, name, { suffix, search, body, headers, signal }) => {
@@ -214,521 +204,16 @@ async function borrower(t, net, me, friends, { legacy = false } = {}) {
     } };
   const gw = createGateway(coda, null), logs = [];
   await gw.start();
-  const gateway = (old?.createAgentGateway ?? createAgentGateway)(coda, { pages: gw.pages, onAccord: gw.onAccord, pollMs: 10, log: text => logs.push(text) });
+  const gateway = createAgentGateway(coda, { pages: gw.pages, onAccord: gw.onAccord, pollMs: 10, log: text => logs.push(text) });
   t.after(async () => { gateway.stop(); gw.stop(); await host.close(); });
   await gateway.start();
-  const record = async () => (await host.coda.list(GATEWAY, { scope: 'local' }))[0];
-  const { id } = await record();
-  // 本机 Coda 的会话配置组件：查询带本网关记录作 parent，开流什么也不带（宿主补上本机 ID）。
-  const LOCAL_QUERY = { machine: TEST_OWNER, parent: { kind: GATEWAY, id } }, LOCAL_STREAM = { machine: TEST_OWNER };
-  const catalog = (caller = LOCAL_QUERY) => host.call({ kind: GATEWAY, id }, 'catalog', {}, { caller });
-  const open = (name, params, { body, signal, caller = LOCAL_STREAM, headers = {} } = {}) => host.stream({ kind: GATEWAY, id }, name,
-    new Request(`http://stream?${new URLSearchParams(params)}`, { method: body === undefined ? 'GET' : 'POST', signal,
-      headers: { ...(body === undefined ? {} : { 'content-type': 'application/x-ndjson' }), ...headers }, ...(body === undefined ? {} : { body, duplex: 'half' }) }), { caller });
-  return { host, coda, accord, gateway, opened, logs, id, record, catalog, open, LOCAL_QUERY, LOCAL_STREAM,
+  return { host, coda, accord, gateway, opened, logs,
     async runtimeRecord() { return (await host.coda.list(RUNTIME_GATEWAY, { scope: 'local' }))[0]; },
     async runtimeCatalog() {
       const record = { kind: RUNTIME_GATEWAY, id: (await this.runtimeRecord()).id };
       return host.call(record, 'catalog', {}, { caller: { machine: TEST_OWNER, parent: record } });
     } };
 }
-
-// H 与 B、C、D 互为好友；H 在 B、C 的好友表里是绑了个人身份 ZYV 的「studio」。
-async function setup(t) {
-  const net = network(), h = await holder(t, net);
-  const fromH = friendOf(H, { author: ZYV, node: 'node:nh', peerNode: 'studio' });
-  const [b, c, d] = await Promise.all([B, C, D].map(me => borrower(t, net, me, [fromH])));
-  return { net, h, b, c, d, fromH };
-}
-const targetsOf = async side => (await side.catalog()).targets;
-
-test('the manifest implements the agent gateway and may open friend streams; its record is this machine\'s, with an empty spec and a revision that is no catalog', async t => {
-  assert.ok(manifest.contributes.protocolImplementations.includes(GATEWAY));
-  assert.ok(manifest.uses[ACCORD].includes('friend-streams'));
-  const { b } = await setup(t);
-  const record = await b.record();
-  assert.deepEqual([record.local, record.key, record.spec, Object.keys(record.status)], [true, 'local', {}, ['catalogRevision']]);
-  assert.match(record.status.catalogRevision, /^[0-9a-f]{32}$/);
-  assert.deepEqual(await targetsOf(b), []);
-});
-
-test('granted, the granted machines\' catalogs list the target with a stable id, the friend\'s name; an ungranted friend sees nothing; revoked, it goes and the revision changes', async t => {
-  const { h, b, c, d } = await setup(t);
-  const before = (await b.record()).status.catalogRevision;
-  const { grant } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  const { grant: theirs } = await h.self['agents.grant']({ machine: C, agent: PRIMARY });
-  await until(async () => (await targetsOf(b)).length === 1 && (await targetsOf(c)).length === 1, '目录到了 B、C');
-  const [target] = await targetsOf(b);
-  // 旧目录目标按好友昵称展示，node（node:nh）与 peerNode（studio）不进 location。
-  assert.equal(target.id, targetId(H, grant));
-  assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
-  assert.match(target.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.equal((await targetsOf(c))[0].id, targetId(H, theirs));
-  assert.notEqual(targetId(H, theirs), target.id);
-  const granted = (await b.record()).status.catalogRevision;
-  assert.notEqual(granted, before);
-  // 再算一遍还是同一个目标、同一个 revision。
-  await b.gateway.refresh();
-  assert.deepEqual([(await targetsOf(b))[0].id, (await b.record()).status.catalogRevision], [target.id, granted]);
-  // D 读得到 H 发给 B、C 的记录，但受众不是它：一个也不列。
-  await d.gateway.refresh();
-  assert.deepEqual(await targetsOf(d), []);
-  // 撤掉给 B 的：B 的目标没了、revision 换了；C 的不动。重新授予是新的授权号、新的目标。
-  await h.self['agents.revoke']({ grant });
-  await until(async () => (await targetsOf(b)).length === 0, 'B 的目标没了');
-  assert.notEqual((await b.record()).status.catalogRevision, granted);
-  assert.equal((await targetsOf(c)).length, 1);
-  const again = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await until(async () => (await targetsOf(b)).length === 1, '重新授予到了 B');
-  assert.equal((await targetsOf(b))[0].id, targetId(H, again.grant));
-  assert.notEqual(targetId(H, again.grant), target.id);
-});
-
-test('only records signed by a friend bound now count: blocking or removing the holder takes its targets away, binding again brings them back', async t => {
-  const { h, b, fromH } = await setup(t);
-  await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
-  const listed = (await b.record()).status.catalogRevision;
-  // 拉黑：通道还在，但不再有机器钥匙、不再算已互认。Accord 的变化通知当场重算。
-  b.accord.setFriends([{ ...fromH, bound: false, author: null, machine: null }]);
-  await until(async () => (await targetsOf(b)).length === 0, '拉黑后目标没了');
-  assert.notEqual((await b.record()).status.catalogRevision, listed);
-  b.accord.setFriends([fromH]);
-  await until(async () => (await targetsOf(b)).length === 1, '解除后目标回来');
-  assert.equal((await b.record()).status.catalogRevision, listed, 'the same catalog is the same revision');
-  b.accord.setFriends([]);
-  await until(async () => (await targetsOf(b)).length === 0, '移除后目标没了');
-});
-
-test('a record that does not verify is left out: another machine\'s audience, a grantee that is not this machine, a holder that is not its signer, one by no friend', async t => {
-  const { net, b } = await setup(t);
-  const forged = (author, body, audience) => net.records.push({ author, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience });
-  const agents = [{ grant: '66666666-6666-4666-8666-666666666666', spec: genericSpec() }];
-  forged(H, { v: 1, holder: H, grantee: C, bridge: 'x', agents }, [B]);
-  forged(H, { v: 1, holder: H, grantee: B, bridge: 'x', agents }, [B, C]);
-  forged(STRANGER, { v: 1, holder: STRANGER, grantee: B, bridge: 'x', agents }, [B]);
-  forged(H, { v: 1, holder: STRANGER, grantee: B, bridge: 'x', agents }, [B]);
-  await b.gateway.refresh();
-  assert.deepEqual(await targetsOf(b), []);
-  // 合格的一条列出来，作对照。
-  forged(H, { v: 1, holder: H, grantee: B, bridge: 'x', agents }, [B]);
-  await b.gateway.refresh();
-  assert.deepEqual((await targetsOf(b)).map(one => one.id), [targetId(H, agents[0].grant)]);
-});
-
-test('past 500 targets the rest is cut and said in the log', async t => {
-  const { net, b } = await setup(t);
-  const agents = Array.from({ length: MAX_TARGETS + 2 }, (_, i) => ({ grant: `66666666-6666-4666-8666-${String(i).padStart(12, '0')}`, spec: genericSpec() }));
-  const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents };
-  net.records.push({ author: H, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience: [B] });
-  await b.gateway.refresh();
-  assert.equal((await targetsOf(b)).length, MAX_TARGETS);
-  assert.match(b.logs.at(-1), /502 个，超过上限 500，后 2 个/);
-});
-
-test('a target that is not in this catalog — none at all, or another machine\'s — is not_found, and nothing is opened; a grant the caller brings is refused by the parameters', async t => {
-  const { h, b, c } = await setup(t);
-  await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await h.self['agents.grant']({ machine: C, agent: PRIMARY });
-  await until(async () => (await targetsOf(b)).length === 1 && (await targetsOf(c)).length === 1, '目录到了 B、C');
-  const [{ id: mine }] = await targetsOf(b), [{ id: theirs }] = await targetsOf(c);
-  for (const target of [NOWHERE, theirs]) {
-    for (const [name, more, body] of [['acp-out', { participant: PARTICIPANT, connection: CONNECTION }], ['acp-in', { connection: CONNECTION }, 'x'],
-      ['project-in', { participant: PARTICIPANT, turn: TURN }, 'x'], ['project-out', { participant: PARTICIPANT, turn: TURN }]]) {
-      await assert.rejects(b.open(name, { target, ...more }, { body }), error => error.code === 'not_found' && error.effects === 'none', `${target} ${name}`);
-    }
-  }
-  await assert.rejects(b.open('acp-out', { target: mine, participant: PARTICIPANT, connection: CONNECTION, grant: NOWHERE }), { code: 'invalid_input' });
-  assert.deepEqual(b.opened, [], 'no friend stream was opened');
-  assert.deepEqual(h.lend.opened, [], 'nothing reached the agent record');
-});
-
-test('only this machine\'s Coda may call it: a plugin, a client here or a device, another backend, a friend, a session\'s tool, or a query without the gateway as its parent are forbidden, and nothing is opened', async t => {
-  const { h, b } = await setup(t);
-  await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
-  const [{ id: target }] = await targetsOf(b), OTHER = '0ther000-0000-4000-8000-000000000000';
-  const friend = { friend: { author: H, machine: H, bindingAuthor: H, channel: 'node:nh', scope: SCOPE } };
-  const queries = [
-    { machine: TEST_OWNER, plugin: 'other' },
-    { machine: TEST_OWNER, parent: { kind: 'coda/thread@1', id: 't1' } },
-    { machine: TEST_OWNER },
-    { machine: TEST_OWNER, parent: { kind: GATEWAY, id: 'another' } },
-    { machine: OTHER, parent: b.LOCAL_QUERY.parent },
-    { machine: TEST_OWNER, parent: b.LOCAL_QUERY.parent, local: true },
-    { local: true }, { device: 'phone', role: 'client' }, friend,
-  ];
-  for (const caller of queries) await assert.rejects(b.catalog(caller), error => error.code === 'forbidden' && error.effects === 'none', JSON.stringify(caller));
-  const streams = [
-    { machine: TEST_OWNER, plugin: 'other' },
-    { machine: TEST_OWNER, plugin: 'other', parent: { kind: 'coda/thread@1', id: 't1' } },
-    { machine: TEST_OWNER, local: true },
-    { device: 'phone', role: 'client' },
-    { device: 'space:n2', role: 'backend', machine: OTHER },
-    { machine: OTHER },
-    friend,
-  ];
-  for (const caller of streams) {
-    await assert.rejects(b.open('acp-out', { target, participant: PARTICIPANT, connection: CONNECTION }, { caller }), error => error.code === 'forbidden' && error.effects === 'none', JSON.stringify(caller));
-    await assert.rejects(b.open('acp-in', { target, connection: CONNECTION }, { caller, body: 'x' }), { code: 'forbidden' });
-  }
-  assert.deepEqual([b.opened, h.lend.opened], [[], []], 'nothing was opened');
-  // 本机 Coda 照常。
-  assert.equal((await b.catalog()).targets.length, 1);
-});
-
-test('the lending rows say in use while a connection is open on the bridge for that grant and stop saying it as it closes; catalog pending and unfinished cleanup are said with their reasons', async t => {
-  const { h, b } = await setup(t);
-  const { grant } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
-  const row = async () => (await h.self['agents.list']()).grants.find(one => one.grant === grant);
-  assert.equal((await row()).inUse, undefined);
-  assert.deepEqual(await h.self['agents.targets'](), []);
-  const reader = (await h.host.stream({ kind: BRIDGE, id: h.bridge.id }, 'acp-out',
-    new Request('http://stream?' + new URLSearchParams({ grant, participant: PARTICIPANT, connection: CONNECTION, callback: NOWHERE })),
-    { caller: { friend: { machine: B, channel: 'node:nb', scope: SCOPE } } })).body.getReader();
-  assert.deepEqual([(await row()).status, (await row()).inUse], ['available', true]);
-  await reader.cancel();
-  await until(async () => (await row()).inUse === undefined, '连接关了不再是使用中');
-  // 目录发不出去：列出来是待同步与原因。
-  const publish = h.accord.call;
-  h.accord.call = async () => { throw fail('service_unavailable', 'Accord 暂时不可用'); };
-  await h.self['agents.grant']({ machine: C, agent: PRIMARY });
-  const pending = (await h.self['agents.list']()).grants.find(one => one.machine === C);
-  assert.deepEqual([pending.status, pending.catalogError], ['catalog_pending', 'Accord 暂时不可用']);
-  h.accord.call = publish;
-  // forget 没做成：撤了的这一行带着清理没完成与原因。
-  h.lend.forgetError = fail('service_unavailable', '后端正在停止');
-  await h.self['agents.revoke']({ grant });
-  const revoked = await row();
-  assert.deepEqual([revoked.status, revoked.cleanup], ['revoked', 'incomplete']);
-  assert.match(revoked.cleanupError, /后端正在停止/);
-});
-
-test('a revision that could not be written is written on a later round, even with the catalog unchanged since', async t => {
-  const { h, b } = await setup(t);
-  const before = (await b.record()).status.catalogRevision, put = b.coda.put;
-  b.coda.put = async () => { throw fail('service_unavailable', '写不进去'); };
-  await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await until(() => b.gateway.catalog().targets.length === 1, '目录算出来了');
-  await b.gateway.refresh();
-  assert.equal((await b.record()).status.catalogRevision, before);
-  assert.match(b.logs.at(-1), /网关记录没写进去：写不进去/);
-  b.coda.put = put;
-  await until(async () => (await b.record()).status.catalogRevision === b.gateway.catalog().revision, '下一轮写进去');
-  assert.notEqual(b.gateway.catalog().revision, before);
-});
-
-test('a target whose spec does not fit the catalog schema is left out and said in the log with the friend, the grant and what is wrong; the others in the same catalog are listed as ever', async t => {
-  const { net, b } = await setup(t);
-  const GOOD = '77777777-7777-4777-8777-777777777777', BAD = '88888888-8888-4888-8888-888888888888', ODD = '99999999-9999-4999-8999-999999999999';
-  const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents: [{ grant: BAD, spec: { agent: 'antigravity', title: 'Antigravity 测试实例' } }, { grant: GOOD, spec: genericSpec() },
-    { grant: ODD, spec: { ...genericSpec(), models: [{ id: 'opus' }] } }] };
-  net.records.push({ author: H, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience: [B] });
-  await b.gateway.refresh();
-  // 经宿主按协议定义校验结果：合规的那个照常列出，整个目录不被拒。
-  assert.deepEqual((await targetsOf(b)).map(one => one.id), [targetId(H, GOOD)]);
-  const said = b.logs.filter(line => line.includes('不合目录的格式'));
-  assert.equal(said.length, 2);
-  assert.ok(said[0].includes(titleOf(ZYV)) && said[0].includes(H) && said[0].includes(BAD), said[0]);
-  assert.ok(said[1].includes(ODD), said[1]);
-  // 不合规的没有去向：拿它的目标开流是 not_found。
-  await assert.rejects(b.open('acp-out', { target: targetId(H, BAD), participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
-});
-
-test('reading Accord failing for a moment keeps the catalog, its routes and its revision, says so in the log, and the next round reads again; only no Accord record at all is an empty catalog', async t => {
-  const { h, b } = await setup(t);
-  await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
-  const [{ id: target }] = await targetsOf(b), revision = (await b.record()).status.catalogRevision, get = b.accord.get;
-  b.accord.get = async () => { throw fail('service_unavailable', 'Accord 正在重启'); };
-  await b.gateway.refresh();
-  assert.deepEqual([(await targetsOf(b)).map(one => one.id), (await b.record()).status.catalogRevision], [[target], revision]);
-  assert.match(b.logs.at(-1), /目录没读出来：Accord 正在重启/);
-  assert.equal(b.gateway.proxies().get(target).agent, 'antigravity');
-  // 确认没有 Accord 记录：空目录，revision 换掉。
-  b.accord.get = async () => { throw fail('not_found', '没有记录 coda/accord@1/local'); };
-  await b.gateway.refresh();
-  assert.deepEqual(await targetsOf(b), []);
-  assert.notEqual((await b.record()).status.catalogRevision, revision);
-  b.accord.get = get;
-  await until(async () => (await targetsOf(b)).length === 1, '回来后再算出来');
-});
-
-// 目录里的一项：location 按协议（200 个字符，按码点计）上限，`spec` 原样；标题与好友的名字都可以很长、或不是字符串。
-test('a long agent name keeps the local proxy listed and bounds its route label', async t => {
-  const { h, b } = await setup(t);
-  const LONG = '🤖'.repeat(200);
-  h.agents.set('00000000-0000-4000-8000-020000000003', { kind: AGENT, id: '00000000-0000-4000-8000-020000000003', owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec: { ...primarySpec(), title: LONG }, status: {}, version: '1' });
-  const { grant } = await h.self['agents.grant']({ machine: B, agent: '00000000-0000-4000-8000-020000000003' });
-  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
-  const [target] = await targetsOf(b);
-  assert.equal(target.id, targetId(H, grant));
-  assert.ok([...target.location].length <= 200, `location 超过 200 个字符：${[...target.location].length}`);
-  assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
-  assert.ok([...b.gateway.proxies().get(target.id).location].length <= 200);
-
-});
-
-// 畸形的名字：title 是对象（toString 为 null，拼进字符串会抛）、title 是数字；title 为空串时用 agent 回退。
-// 坏项各自被跳过、写日志，同一轮的合法授权与撤权照常刷新目录与去向，不会整个目录读不出来。
-test('malformed agent names are skipped one by one: a non-string title never throws, and the legitimate grants and revokes in the same round still refresh the catalog and its routes', async t => {
-  const { h, b } = await setup(t);
-  const { grant: first } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
-  const record = (id, spec) => h.agents.set(id, { kind: AGENT, id, owner: TEST_OWNER, location: 'local', plugin: 'coda', local: true, spec, status: {}, version: '1' });
-  record('00000000-0000-4000-8000-020000000004', { ...primarySpec(), title: { toString: null } });
-  record('00000000-0000-4000-8000-020000000005', { ...primarySpec(), title: 7 });
-  record('00000000-0000-4000-8000-020000000006', { ...primarySpec(), title: '' });
-  const bad = [];
-  for (const id of ['00000000-0000-4000-8000-020000000004', '00000000-0000-4000-8000-020000000005']) bad.push((await h.self['agents.grant']({ machine: B, agent: id })).grant);
-  const { grant: empty } = await h.self['agents.grant']({ machine: B, agent: '00000000-0000-4000-8000-020000000006' });
-  // 同一轮：撤掉第一份，再授一份新的 Antigravity 测试实例（同一台、同一个 agent 重授要先撤，否则还是那份授权号）。
-  await h.self['agents.revoke']({ grant: first });
-  const { grant: second } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  assert.notEqual(second, first);
-  const want = [targetId(H, second), targetId(H, empty)].sort();
-  await until(async () => JSON.stringify((await targetsOf(b)).map(one => one.id).sort()) === JSON.stringify(want), '目录换成了合法的两项');
-  const byId = new Map((await targetsOf(b)).map(one => [one.id, one]));
-  assert.equal(byId.get(targetId(H, second)).location, `好友 · ${titleOf(ZYV)}`);
-  assert.equal(byId.get(targetId(H, empty)).location, `好友 · ${titleOf(ZYV)}`);
-  // 每个坏项都在日志里点名（哪位好友、哪份授权），目录没有它们的去向。
-  for (const grant of bad) assert.ok(b.logs.some(line => line.includes('不合目录的格式') && line.includes(grant)), grant);
-  for (const grant of bad) await assert.rejects(b.open('acp-out', { target: targetId(H, grant), participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
-  assert.ok(b.gateway.proxies().has(targetId(H, second)));
-
-});
-
-// title 与 agent 都不是字符串：没有可拼的名字，也不能抛错；这一项被 spec 校验逐项拒掉、写日志，同一份目录里合法的照常列出。
-test('a spec with no string name at all is refused by the schema, said in the log, and the legitimate item beside it stays listed', async t => {
-  const { net, b } = await setup(t);
-  const GOOD = '77777777-7777-4777-8777-777777777777', NAMELESS = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', OBJECTS = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-  const body = { v: 1, holder: H, grantee: B, bridge: 'x', agents: [{ grant: NAMELESS, spec: { ...primarySpec(), title: null, agent: 7 } }, { grant: GOOD, spec: genericSpec() },
-    { grant: OBJECTS, spec: { ...primarySpec(), title: { toString: null }, agent: { toString: null } } }] };
-  net.records.push({ author: H, kind: KIND_AGENTS, id: agentsRecord(body).id, version: 1, body, audience: [B] });
-  await b.gateway.refresh();
-  assert.deepEqual((await targetsOf(b)).map(one => one.id), [targetId(H, GOOD)]);
-  for (const grant of [NAMELESS, OBJECTS]) assert.ok(b.logs.some(line => line.includes('不合目录的格式') && line.includes(grant)), grant);
-});
-
-test('each Antigravity grant selects the local proxy and keeps an independent target', async t => {
-  const { h, b } = await setup(t);
-  const { grant: first } = await h.self['agents.grant']({ machine: B, agent: AGY });
-  const { grant: second } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-  await b.gateway.refresh();
-  const targets = await targetsOf(b);
-  assert.deepEqual(targets.map(target => target.id).sort(), [targetId(H, first), targetId(H, second)].sort());
-  for (const target of targets) {
-    assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
-    assert.equal(b.gateway.proxies().get(target.id).agent, 'antigravity');
-    await assert.rejects(b.open('acp-out', { target: target.id, participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
-  }
-  await h.self['agents.revoke']({ grant: first });
-  await b.gateway.refresh();
-  assert.deepEqual((await targetsOf(b)).map(target => target.id), [targetId(H, second)]);
-});
-
-test('a catalog still advertising project-copy grants only lists the new proxy grant', async t => {
-  const { net, h, b } = await setup(t);
-  const { grant } = await h.self['agents.grant']({ machine: B, agent: AGY });
-  const record = net.records.find(entry => entry.kind === KIND_AGENTS && entry.author === H);
-  const oldGrant = 'b493d125-65a2-4bc6-866a-4a729b4f6172';
-  record.body.agents.push({ grant: oldGrant, spec: { ...primarySpec(), agent: 'claude-sdk', title: 'Claude', plugin: 'claude' } });
-  const oldAntigravity = '094ee996-27b1-435d-a86c-2ac704ea30a5';
-  record.body.agents.push({ grant: oldAntigravity, spec: antigravitySpec() });
-  await b.gateway.refresh();
-  assert.deepEqual((await targetsOf(b)).map(target => target.id), [targetId(H, grant)]);
-  await assert.rejects(b.open('acp-out', { target: targetId(H, oldGrant), participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
-  await assert.rejects(b.open('project-in', { target: targetId(H, oldAntigravity), participant: PARTICIPANT, turn: TURN }, { body: 'bundle' }), { code: 'not_found' });
-  assert.deepEqual(b.opened, []);
-});
-
-test('each MCP Claude grant appears under the existing nickname and cannot use the remote project route', async t => {
-  const { net, h, b } = await setup(t);
-  const { grant } = await h.self['agents.grant']({ machine: B, agent: AGY });
-  const record = net.records.find(entry => entry.kind === KIND_AGENTS && entry.author === H);
-  const claudeGrants = ['b493d125-65a2-4bc6-866a-4a729b4f6172', '094ee996-27b1-435d-a86c-2ac704ea30a5'];
-  for (const grant of claudeGrants)
-    record.body.agents.push({ grant, spec: { ...primarySpec(), agent: 'claude-sdk', title: 'Claude', plugin: 'claude', friendMcp: true } });
-  await b.gateway.refresh();
-  const targets = await targetsOf(b), local = targets.filter(target => target.id !== targetId(H, grant));
-  assert.deepEqual(local.map(target => target.id).sort(), claudeGrants.map(id => targetId(H, id)).sort());
-  for (const target of local) {
-    assert.equal(target.location, `好友 · ${titleOf(ZYV)}`);
-    await assert.rejects(b.open('acp-out', { target: target.id, participant: PARTICIPANT, connection: CONNECTION }), { code: 'not_found' });
-  }
-  assert.deepEqual([...b.gateway.proxies().keys()].sort(), targets.map(target => target.id).sort());
-  assert.deepEqual(b.opened, []);
-});
-
-test('Friends compatibility matrix', async t => {
-  for (const [borrowerVersion, lenderVersion, root] of [[2, 2], [2, 1], [1, 2], [1, 1], [2, 2, key('e')]]) {
-    await t.test(root ? 'root author compatibility through delegated ACP' : `Friends compatibility v${borrowerVersion} → v${lenderVersion}`, { timeout: 10000 }, async t => {
-      const { net, h, b } = await setup(t);
-      const probe = borrowerVersion === 2 && !root, v2 = probe && lenderVersion === 2;
-      const wire = [];
-      if (lenderVersion === 1) {
-        // The old host has no registered session-v2 stream. The shared v1 handlers still run.
-        const peer = net.channels.get('node:nh');
-        net.channels.set('node:nh', { ...peer, host: { stream(ref, name, ...args) {
-          if (name === 'session-v2') throw fail('not_found', '接口不存在');
-          return peer.host.stream(ref, name, ...args);
-        } } });
-      }
-      if (root) {
-        b.accord.rootAuthor = root;
-        h.accord.setFriends([friendOf(B, { author: root, node: 'node:nb' })]);
-        const peer = net.channels.get('node:nh');
-        // The fixture supplies the identity after the host's root-author attestation.
-        net.channels.set('node:nh', { ...peer, host: { stream(ref, name, request, { caller }) {
-          assert.equal(caller.friend.machine, B);
-          return peer.host.stream(ref, name, request, { caller: { delegatedFriend: { ...caller.friend, rootAuthor: root } } });
-        } } });
-      }
-      const dir = await tempDir(t);
-      const { id } = await b.coda.put({ kind: BRIDGE, key: 'local' }, { spec: {} });
-      const proxy = createAgentProxy({ ...b.coda, plugin: { ...b.coda.plugin, state: dir },
-        openStream: (ref, name, options) => {
-          // Model the old borrower's route selection at the boundary to the retained v1 proxy.
-          if (borrowerVersion === 1 && options.suffix.endsWith('/session-v2/capabilities'))
-            throw fail('not_found', '旧借用端直接使用 v1');
-          wire.push(options.suffix.split('/streams/')[1]);
-          return b.coda.openStream(ref, name, options);
-        } },
-        { targets: b.gateway.proxies, bridge: () => id, refresh: b.gateway.refresh });
-      await proxy.start();
-      t.after(() => proxy.stop());
-      await b.coda.stream(BRIDGE, 'mcp', proxy.reverseMcp);
-      net.channels.set(`node:${B}`, { host: b.host });
-      const { grant } = await h.self['agents.grant']({ agent: AGY, ...(root ? { subject: { kind: 'rootAuthor', key: root } } : { machine: B }) });
-      const path = await readFile(join(dir, ADDRESS), 'utf8');
-      const socket = createConnection(path);
-      socket.on('error', () => {});
-      t.after(() => socket.destroy());
-      const incoming = readFrames(Readable.toWeb(socket));
-      const send = frame => socket.write(JSON.stringify(frame) + '\n');
-      const { value: catalog } = await incoming.next();
-      assert.deepEqual(catalog.targets.map(item => [item.id, item.agent]), [[targetId(H, grant), 'antigravity']]);
-      send({ target: targetId(H, grant), participant: PARTICIPANT });
-      await until(() => h.lend.opened.length === 1, '出借接口已打开');
-      assert.deepEqual(wire.slice(0, v2 ? 3 : probe ? 2 : 1), v2
-        ? ['session-v2/capabilities', 'session-v2/open', 'session-v2/events']
-        : probe ? ['session-v2/capabilities', 'acp-out'] : ['acp-out']);
-      const call = h.lend.opened[0];
-      call.push('{"ready":true}\n');
-      assert.deepEqual((await incoming.next()).value, { ready: true });
-
-      const callback = () => h.host.stream({ kind: BRIDGE, id: h.bridge.id }, 'mcp-local',
-        new Request('http://stream?' + new URLSearchParams({ connection: call.params.connection }), {
-          method: 'POST', body: JSON.stringify({ method: 'POST', headers: {}, body: '{}' }),
-        }), { caller: { plugin: 'antigravity' } });
-      const exchanged = Promise.withResolvers();
-      h.lend.respond = async (_call, { body }) => {
-        try {
-          assert.equal(JSON.parse(await new Response(body).text()).method, 'initialize');
-          const reply = await callback();
-          exchanged.resolve([reply.status, await reply.json()]);
-          call.push('{"jsonrpc":"2.0","id":1,"result":{}}\n');
-          return new Response(null, { status: 204 });
-        } catch (error) {
-          exchanged.reject(error);
-          throw error;
-        }
-      };
-      send({ acp: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} } });
-      const { value: request } = await incoming.next();
-      assert.equal(request.request.method, 'POST');
-      const result = { status: 403, headers: { allow: 'POST' }, body: 'controller result' };
-      send({ mcpResult: request.mcp, result });
-      assert.deepEqual(await exchanged.promise, [200, result]);
-      assert.deepEqual((await incoming.next()).value, { acp: { jsonrpc: '2.0', id: 1, result: {} } });
-      assert.ok(wire.includes(v2 ? 'session-v2/send' : 'acp-in'));
-      assert.equal(wire.includes('acp-out'), !v2);
-
-      const cancelled = assert.rejects(callback());
-      assert.ok((await incoming.next()).value.mcp);
-      await h.self['agents.revoke']({ grant });
-      await cancelled;
-      assert.equal(call.aborted, true);
-      for await (const frame of incoming) {
-        if (frame.mcpCancel) continue;
-        assert.match(frame.error, /撤销|断开/);
-        return;
-      }
-      assert.fail('撤权后代理没有报告断开');
-    });
-  }
-});
-
-for (const oldBorrower of [true, false]) for (const oldHolder of [true, false]) {
-  const label = (old) => old ? 'old' : 'new';
-  test(`Core 57 negotiation: ${label(oldBorrower)} borrower × ${label(oldHolder)} holder`,
-    { skip: !core || (oldBorrower || oldHolder) && !legacyPath ? '需要固定 Core 57 和旧 Friends 源码目录' : false }, async t => {
-      const net = network();
-      const h = await holder(t, net, { legacy: oldHolder, nativeOpen: async () => ({ output: new ReadableStream() }) });
-      const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })], { legacy: oldBorrower });
-      const { grant } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-      await b.gateway.refresh();
-      const [legacy] = await targetsOf(b);
-      assert.equal(legacy.id, targetId(H, grant));
-      const useRuntime = !oldBorrower && !oldHolder;
-      if (!oldBorrower) assert.equal((await b.runtimeCatalog()).targets.length, Number(useRuntime));
-      else assert.equal(await b.runtimeRecord(), undefined);
-      if (useRuntime) {
-        const { targets: [target] } = await b.runtimeCatalog();
-        assert.deepEqual({ ...target, id: undefined }, {
-          id: undefined, agent: 'antigravity', title: 'Antigravity', location: `好友 · ${titleOf(H)} · Antigravity`,
-          models: [], defaultModel: '', efforts: [], isolated: true, runtime: { id: h.lend.provider.id, author: H },
-        });
-        const { body } = net.records.find(record => record.kind === KIND_AGENTS && record.author === H);
-        assert.equal(body.v, 1);
-        const [original] = body.agents, secondRuntime = randomUUID();
-        body.agents.push(original, { grant, spec: { ...original.spec, isolatedRuntime: { ...original.spec.isolatedRuntime, target: secondRuntime } } });
-        await b.gateway.refresh();
-        assert.deepEqual((await b.runtimeCatalog()).targets.map(one => one.runtime.id), [target.runtime.id, secondRuntime]);
-        assert.equal((await targetsOf(b)).length, 1);
-      } else {
-        const dir = await tempDir(t);
-        const { id } = await b.coda.put({ kind: BRIDGE, key: 'local' }, { spec: {} });
-        const createProxy = oldBorrower ? (await load(legacyPath, 'lib/claude-proxy.mjs')).createAgentProxy : createAgentProxy;
-        const proxy = createProxy({ ...b.coda, plugin: { ...b.coda.plugin, state: dir } },
-          { targets: b.gateway.proxies, bridge: () => id, refresh: b.gateway.refresh });
-        await proxy.start();
-        t.after(() => proxy.stop());
-        const socket = createConnection(await readFile(join(dir, ADDRESS), 'utf8'));
-        socket.on('error', () => {});
-        t.after(() => socket.destroy());
-        const frames = readFrames(Readable.toWeb(socket));
-        assert.equal((await frames.next()).value.targets[0].id, targetId(H, grant));
-        socket.write(JSON.stringify({ target: legacy.id, participant: PARTICIPANT }) + '\n');
-        await until(() => h.lend.opened.length === 1);
-        h.lend.opened[0].push('{"ready":true}\n');
-        assert.deepEqual((await frames.next()).value, { ready: true });
-        assert.equal(h.lend.opened[0].name, 'session');
-        assert.deepEqual(b.opened.map(call => call.stream), oldBorrower ? ['acp-out'] : ['session-v2', 'acp-out']);
-      }
-    });
-}
-
-
-test('a new machine grant is selectable by a v1 gateway and recognized once with its label by a v2 gateway', {
-  skip: !legacyPath,
-}, async t => {
-  const net = network(), h = await holder(t, net);
-  const lend = label => h.self['agents.grant']({ subject: { kind: 'machine', key: B }, agent: PRIMARY, label });
-  const [first, second] = await Promise.all([lend('Review'), lend('Review')]);
-  const friends = [friendOf(H, { node: 'node:nh' })];
-  const old = await borrower(t, net, B, friends, { legacy: true });
-  const current = await borrower(t, net, B, friends);
-  const ids = [first.target, second.target];
-  assert.deepEqual((await targetsOf(old)).map(row => row.id).sort(), [...ids].sort());
-  assert.deepEqual(new Map((await targetsOf(current)).map(row => [row.id, row.spec.title])),
-    new Map(ids.map(id => [id, `Review · ${id.slice(0, 8)}`])));
-  await h.self['agents.revoke']({ grant: first.grant });
-  await Promise.all([old.gateway.refresh(), current.gateway.refresh()]);
-  assert.deepEqual((await targetsOf(old)).map(row => row.id), [second.target]);
-  assert.deepEqual((await targetsOf(current)).map(row => [row.id, row.spec.title]), [[second.target, 'Review']]);
-});
 
 test('legacy isolated holder bridge with a fixture host: workspace round trips, cancellation, resume and revoke replay',
   { skip: !corePath && '需要固定 Core 57 源码目录' }, async t => {
