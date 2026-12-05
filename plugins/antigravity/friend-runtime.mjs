@@ -228,9 +228,11 @@ export async function start(run, { executable, login = readLogin, spawnAgent = s
   if (!token) throw new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录');
   run.signal.throwIfAborted();
   await mkdir(run.directory, { recursive: true, mode: 0o700 });
-  const scratch = await mkdtemp(join(run.directory, 'process-'));
+  // Seatbelt matches canonical paths, including when the state root starts with /var.
+  const directory = await realpath(run.directory);
+  const scratch = await mkdtemp(join(directory, 'process-'));
   run.scratch = scratch;
-  const home = join(run.directory, 'home'), cwd = join(run.directory, 'workspace');
+  const home = join(directory, 'home'), cwd = join(directory, 'workspace');
   const config = join(home, '.gemini', 'config'), agent = join(config, 'agents', preset);
   const data = join(home, '.gemini', 'antigravity-cli');
   await mkdir(agent, { recursive: true, mode: 0o700 });

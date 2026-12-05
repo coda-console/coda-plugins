@@ -8,8 +8,12 @@ import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { ZYV, titleOf } from '../../helpers/accord-keys.mjs';
 import assert from 'node:assert/strict';
 import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { Readable } from 'node:stream';
 import { readFrames } from '@coda-console/protocol/frames';
@@ -22,12 +26,14 @@ import { ADDRESS, createAgentProxy } from '../../../plugins/friends/lib/claude-p
 import { AGENT, BRIDGE, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, agentsRecord } from '../../../plugins/friends/lib/rpc-format.mjs';
+import { activate as activateAntigravity, deactivate as deactivateAntigravity, start as startAntigravity } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { registerRuntime } from '../../../plugins/antigravity/isolated-runtime.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 // Optional checkouts used for the compatibility matrix and Core 54 transport baseline.
 const corePath = process.env.FRIENDS_CORE54_BACKEND;
+const agy = process.env.CODA_TEST_AGY;
 const legacyPath = process.env.FRIENDS_LEGACY_PLUGIN;
 const load = (root, relative) => import(pathToFileURL(join(root, relative)).href);
 const core = corePath && await load(corePath, 'src/application/agent-runtime-protocols.mjs');
@@ -96,14 +102,17 @@ async function tempDir(t) {
 
 // 持有机 H：真实的出借端，Coda 出借端那一半是替身（开流记下记录、流名、参数、请求体、带了的 Range；read 形状的响应体由测试推送；
 // `respond` 给了就由它给出应答，拿到开流的参数，请求体由它读）。
-async function holder(t, net, { legacy = false, nativeOpen } = {}) {
+async function holder(t, net, { legacy = false, nativeOpen, nativeLaunch } = {}) {
   const dir = await tempDir(t), store = createRpcStore(dir);
   const accord = accordOf(net, H, [friendOf(B, { node: 'node:nb' }), friendOf(C, { node: 'node:nc' }), friendOf(D, { node: 'node:nd' })]);
   const lend = { opened: [], refuse: null, forgetError: null, forgotten: [], forgetCount: 0 };
   const old = legacy && await load(legacyPath, 'lib/agent-lending.mjs');
-  const provider = nativeOpen && createMockCoda({ plugin: { id: 'antigravity', state: dir }, protocols: [{ ...core.AGENT_RUNTIME_PROTOCOL, name: RUNTIME }] });
+  const state = nativeLaunch ? join(dir, 'state-link') : dir;
+  if (nativeLaunch) await symlink(dir, state);
+  const provider = (nativeOpen || nativeLaunch) && createMockCoda({ plugin: { id: 'antigravity', state }, protocols: [{ ...core.AGENT_RUNTIME_PROTOCOL, name: RUNTIME }] });
   if (provider) {
-    const dispose = await registerRuntime(provider.coda, { agent: 'antigravity', title: 'Antigravity',
+    if (nativeLaunch) await activateAntigravity(provider.coda, { launch: nativeLaunch });
+    const dispose = nativeLaunch ? deactivateAntigravity : await registerRuntime(provider.coda, { agent: 'antigravity', title: 'Antigravity',
       open: nativeOpen, async remove(directory) {
         lend.forgetCount++;
         if (lend.forgetError) throw lend.forgetError;
@@ -821,3 +830,85 @@ test('Core 54 runtime through Friends: workspace round trips, cancellation, resu
     assert.ok(b.opened.every(one => one.stream.startsWith('runtime-')));
     assert.ok(h.lend.opened.every(one => one.name.startsWith('runtime-')));
   });
+
+test('Core 54 Friends gateway runs actual agy and returns the project workspace MCP result', {
+  skip: process.platform !== 'darwin' || !corePath || !agy,
+  timeout: 20000,
+}, async t => {
+  const { openRuntime } = await load(corePath, 'src/components/session-config/remote-runtime.mjs');
+  const { openRemoteMcp } = await load(corePath, 'src/components/session-config/remote-mcp.mjs');
+  const { Clock } = await load(corePath, 'src/adapters/clock.mjs');
+  const checkout = await tempDir(t), marker = 'CORE54_PROJECT_FILE_RESULT';
+  await writeFile(join(checkout, 'fixture.txt'), marker);
+  let requested = false, received = false;
+  const model = createServer(async (req, res) => {
+    const input = await new Response(req).json();
+    const names = input.tools?.flatMap(group => group.functionDeclarations?.map(tool => tool.name) ?? []) ?? [];
+    const contents = JSON.stringify(input.contents);
+    let part = { text: 'fixture response' };
+    if (!requested && contents.includes('read project fixture') && names.includes('mcp_workspace_workspace__read_file')) {
+      requested = true;
+      part = { functionCall: { name: 'mcp_workspace_workspace__read_file', args: { path: 'fixture.txt', toolSummary: 'Read the project fixture' } } };
+    }
+    if (contents.includes(marker)) received = true;
+    const body = JSON.stringify({ candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP', index: 0 }],
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: ' + body + '\n\n');
+  });
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(() => { model.closeAllConnections(); model.close(); });
+
+  const net = network();
+  const h = await holder(t, net, { nativeLaunch: run => startAntigravity(run, {
+    executable: () => agy,
+    login: async () => JSON.stringify({ token: { refresh_token: 'fixture-only' }, auth_method: 'oauth-personal' }),
+    spawnAgent: (command, args, options) => {
+      writeFileSync(join(options.env.HOME, '.gemini', 'antigravity-cli', 'settings.json'), '{"modelProvider":"gemini"}');
+      return spawn(command, args, { ...options, env: { ...options.env, GEMINI_API_KEY: 'fake-local-only',
+        GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${model.address().port}` } });
+    },
+  }) });
+  const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })]);
+  await h.self['agents.grant']({ machine: B, agent: PRIMARY });
+  await b.gateway.refresh();
+  const { targets: [target] } = await b.runtimeCatalog();
+  const binding = { mode: 'remote-mcp', agent: target.agent, target: target.id,
+    provider: { kind: 'gateway', gateway: (await b.runtimeRecord()).id } };
+  const clock = new Clock(), stop = new AbortController(), metrics = [];
+  t.after(() => { stop.abort(); clock.close(); });
+  const link = await openRuntime({ binding, participant: PARTICIPANT, signal: stop.signal, clock,
+    authorize() {}, report: sample => metrics.push(sample),
+    calls: { open: (record, name, req) => b.host.stream(record, name,
+      new Request(`http://gateway${req.search}`, { method: req.method, headers: req.headers,
+        signal: req.signal, ...(req.body ? { body: req.body, duplex: 'half' } : {}) }),
+      { caller: { machine: TEST_OWNER } }) },
+    openMcp: connectionGeneration => openRemoteMcp({ binding, participant: PARTICIPANT, connectionGeneration, checkout, clock,
+      current: () => ({ active: true, participant: PARTICIPANT, connectionGeneration, checkout, selected: 'safe',
+        parent: ['safe'], policy: ['safe'], grant: ['safe'], supported: ['safe'], epoch: 0, allows: () => true }),
+    }),
+  });
+  const pending = new Map();
+  link.start({ onEntry: ({ message }) => pending.get(message.id)?.resolve(message), onClose() {} });
+  const call = async (id, method, params) => {
+    const answer = Promise.withResolvers();
+    pending.set(id, answer);
+    link.send({ jsonrpc: '2.0', method, id, params });
+    const message = await Promise.race([answer.promise, link.exited.then(() => assert.fail(`真实 agy 在 ${method} 时断开`))]);
+    assert.equal(message.error, undefined, JSON.stringify(message.error));
+    return message.result;
+  };
+  await call(1, 'initialize', {});
+  const { sessionId } = await call(2, 'session/new', {});
+  await call(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'read project fixture' }] });
+  assert.equal(requested, true);
+  assert.equal(received, true, 'localhost model endpoint received bytes from the Core project workspace');
+  assert.equal(metrics[0].outcome, 'answered');
+  assert.ok(metrics[0].toolCount >= 1);
+  assert.ok(b.opened.every(call => call.stream.startsWith('runtime-')));
+  t.diagnostic(JSON.stringify({ sample: 'FRIENDS_CORE54_NATIVE_AGY', node: process.version, platform: process.platform,
+    pid: process.pid, route: RUNTIME_GATEWAY, model: 'localhost fixture',
+    topology: 'real sandboxed agy and MCP shim; Core/Friends in one process; in-memory host and Accord',
+    accordExchanges: b.opened.length, turn: metrics[0] }));
+});
