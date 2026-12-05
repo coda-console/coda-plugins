@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { ClaudeSession } from './agent/session.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 
 const KIND = 'claude/friend-runtime@1';
@@ -16,9 +17,46 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
 
 let dispose;
 
+function isolatedSlots(coda, settings) {
+  const waiting = new Set();
+  let active = 0, limit;
+  const invalid = () => coda.error('invalid_input', 'claude.maxConcurrent 须为 0 到 64 的整数');
+  function drain() {
+    for (const next of waiting) {
+      if (limit !== null && active >= limit) break;
+      if (limit === null) next.reject(invalid());
+      else { active++; next.resolve(release); }
+      waiting.delete(next);
+    }
+  }
+  function release() { active--; drain(); }
+  function update(settings) {
+    const value = settings['claude.maxConcurrent'];
+    limit = value === undefined || value === 0 ? Infinity
+      : Number.isInteger(value) && value >= 1 && value <= 64 ? value : null;
+    drain();
+  }
+  update(settings);
+  if (limit === null) throw invalid();
+  return { update, limited: () => limit !== Infinity,
+    async acquire(signal) {
+      signal.throwIfAborted();
+      if (limit === null) throw invalid();
+      if (active < limit) { active++; return release; }
+      if (waiting.size >= 64) throw coda.error('conflict', '等待启动的 Claude 隔离会话过多');
+      const next = Promise.withResolvers();
+      const abort = () => { if (waiting.delete(next)) next.reject(signal.reason); };
+      waiting.add(next);
+      signal.addEventListener('abort', abort, { once: true });
+      try { return await next.promise; } finally { signal.removeEventListener('abort', abort); }
+    },
+  };
+}
+
 export async function activate(coda) {
   const sessions = new Map();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
+  const slots = isolatedSlots(coda, await coda.settings.get());
   const { id: runtime } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
   const installed = await coda.stream(KIND, 'session', async (request, { caller, signal }) => {
     if (caller.plugin !== 'friends' || caller.friend) throw fail('forbidden', 'Claude 借用只接本机好友插件');
@@ -35,7 +73,7 @@ export async function activate(coda) {
           throw fail('invalid_input', '写入 Claude 须含一条 ACP 消息');
         run.signal.throwIfAborted();
         if (value.method === 'session/new' || value.method === 'session/load') {
-          negotiate(run, value);
+          run.names = new Set(negotiate(value));
         }
         await run.child.stdin.write(JSON.stringify(value) + '\n');
       } finally { await frames.return(); }
@@ -103,53 +141,76 @@ export async function activate(coda) {
       if (code !== 0) throw fail('service_unavailable', '无法清理 Claude 原生会话');
       await rm(directory, { recursive: true, force: true });
     },
-    async open({ directory, signal, forward }) {
-      const run = { signal, names: new Set() };
-      try {
-        await launch(coda, run, directory, async ({ server, ...request }, callSignal) =>
-          Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)));
-      } catch (error) {
-        run.router?.close();
-        run.child?.kill();
-        await run.child?.exited;
-        throw error;
-      }
-      const output = coda.frames.read(Readable.toWeb(run.child.stdout), { maxBytes: 2 * MAX_MCP_BYTES });
-      const release = () => {
-        run.router.close();
-        run.child.kill();
-        void output.return().catch(() => {});
-      };
-      signal.addEventListener('abort', release, { once: true });
-      run.child.stderr.resume();
-      return { output, done: run.child.exited, async send(value) {
-        if (value.method === 'session/new' || value.method === 'session/load') {
-          if (value.method === 'session/load' && !id.test(value.params?.sessionId))
-            throw Object.assign(new Error('Claude 会话标识无效'), { rpcCode: -32602 });
-          negotiate(run, value);
-        }
-        await run.child.stdin.write(JSON.stringify(value) + '\n');
-      } };
-    },
+    open: options => openIsolated(options, coda.plugin.state, slots),
   });
-  dispose = () => { isolated(); installed.dispose(); cleanup.dispose(); };
+  const settings = coda.settings.onChange(slots.update);
+  dispose = () => { settings.dispose(); isolated(); installed.dispose(); cleanup.dispose(); };
   return runtime;
 }
 
 export function deactivate() { dispose?.(); dispose = undefined; }
 
-function negotiate(run, value) {
+async function openIsolated({ directory, signal, stop, forward, idle, authorize }, state, slots) {
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await chmod(directory, 0o700);
+  const input = new TransformStream(), output = new TransformStream();
+  const writer = input.writable.getWriter(), reader = output.readable.getReader(), pending = new Set();
+  const done = Promise.withResolvers();
+  const router = await loopback(name => session.borrowed.names?.includes(name), async ({ server, ...request }, callSignal) =>
+    Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)),
+  () => session.advanceIsolated());
+  const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
+    borrowed: { directory, server: { type: 'http', url: router.url }, isolated: {
+      signal, slots, authorize,
+      settled: () => idle() && pending.size === 0 && router.idle(),
+      suspend: router.suspend, resume: router.resume,
+    } }, onEnded: error => stop.abort(error) });
+  const connection = session.connect({ readable: input.readable, writable: output.writable });
+  const release = () => {
+    router.close();
+    void writer.abort().catch(() => {});
+    void reader.cancel().catch(() => {});
+    session.close().then(done.resolve, done.reject);
+  };
+  signal.addEventListener('abort', release, { once: true });
+  if (signal.aborted) release();
+  connection.closed.then(() => stop.abort(), error => stop.abort(error));
+  async function* messages() {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      yield value;
+    }
+  }
+  return { output: messages(), done: done.promise, settled: () => session.advanceIsolated(),
+    emitted(value) {
+      if (!value.method && pending.delete(value.id)) session.advanceIsolated();
+    },
+    async send(value) {
+      if (value.method === 'session/load' && !id.test(value.params?.sessionId))
+        throw Object.assign(new Error('Claude 会话标识无效'), { rpcCode: -32602 });
+      if (value.method && value.id !== undefined) {
+        if (pending.size >= 64) throw Object.assign(new Error('等待执行的 ACP 请求过多'), { rpcCode: -32000 });
+        pending.add(value.id);
+      }
+      if (value.method === 'session/new' || value.method === 'session/load') negotiate(value);
+      await writer.write(value);
+    },
+  };
+}
+
+function negotiate(value) {
   const meta = value.params?._meta;
   const names = mcpNames(meta?.coda?.friendMcpNames);
-  run.names.clear();
-  for (const name of names) run.names.add(name);
   value.params = { ...value.params, _meta: { ...meta, coda: { ...meta?.coda, friendMcpNames: names } } };
+  return names;
 }
 
 async function launch(coda, run, directory, forward) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
-  run.router = await loopback(run.names, forward);
+  run.router = await loopback(name => run.names.has(name), forward);
   run.signal.throwIfAborted();
   run.child = await coda.spawn(process.execPath, [ENTRY], {
     cwd: directory, env: { CODA_CLAUDE_FRIEND_MCP: run.router.url },
@@ -157,13 +218,18 @@ async function launch(coda, run, directory, forward) {
   run.signal.throwIfAborted();
 }
 
-async function loopback(names, forward) {
+async function loopback(hasServer, forward, settled) {
   const path = '/' + randomUUID();
+  let lease = new AbortController();
+  const busy = new Set();
   const server = createServer(async (request, response) => {
     const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
-    if (!(request.url === path || names.has(name)) || !['POST', 'GET', 'DELETE'].includes(request.method)) return response.writeHead(404).end();
+    if (!(request.url === path || hasServer(name)) || !['POST', 'GET', 'DELETE'].includes(request.method)) return response.writeHead(404).end();
+    if (lease.signal.aborted) return response.writeHead(503).end();
     const stop = new AbortController();
-    response.once('close', () => stop.abort());
+    const signal = AbortSignal.any([lease.signal, stop.signal]);
+    busy.add(response);
+    response.once('close', () => { stop.abort(); busy.delete(response); settled?.(); });
     try {
       const parts = [];
       let size = 0;
@@ -174,10 +240,11 @@ async function loopback(names, forward) {
       }
       const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version', 'last-event-id']
         .filter(name => typeof request.headers[name] === 'string').map(name => [name, request.headers[name]]));
-      const upstream = await forward({ method: request.method, headers, body: Buffer.concat(parts).toString('utf8'), server: name }, stop.signal);
+      signal.throwIfAborted();
+      const upstream = await forward({ method: request.method, headers, body: Buffer.concat(parts).toString('utf8'), server: name }, signal);
       if (!upstream.ok) throw new Error('好友流拒绝了 MCP 请求');
       const result = await upstream.json();
-      stop.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599 || typeof result.body !== 'string')
         throw new Error('无效的主控 MCP 回应');
       const incoming = Object.fromEntries(['content-type', 'mcp-session-id', 'mcp-protocol-version', 'allow'].filter(name =>
@@ -189,5 +256,8 @@ async function loopback(names, forward) {
     }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-  return { url: 'http://127.0.0.1:' + server.address().port + path, close() { server.closeAllConnections(); server.close(); } };
+  function suspend() { lease.abort(); server.closeAllConnections(); }
+  return { url: 'http://127.0.0.1:' + server.address().port + path,
+    idle: () => busy.size === 0, suspend, resume() { lease = new AbortController(); },
+    close() { suspend(); server.close(); } };
 }

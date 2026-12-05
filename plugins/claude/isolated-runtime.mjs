@@ -73,9 +73,12 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
   const out = await coda.stream(KIND, 'runtime-out', async (_request, ctx) => {
     const who = identity(ctx), { participant, connection } = ctx.input;
     const { delegatedFriend, friend } = ctx.caller, peer = delegatedFriend ?? friend;
-    const authorize = () => friendGrant(peer, participant, null, delegatedFriend ? undefined : peer.machine);
+    const authorize = async () => {
+      const current = await friendGrant(peer, participant, null, delegatedFriend ? undefined : peer.machine);
+      if (!current) throw fail('forbidden', '好友没有这份 Agent 授权');
+      return current;
+    };
     const policy = peer && await authorize();
-    if (peer && !policy) throw fail('forbidden', '好友没有这份 Agent 授权');
     const directory = scope(policy?.isolation ? friendIdentity(policy.isolation) : who, participant);
     const previous = active.get(directory);
     if (cleaning.has(directory) || previous && !previous.signal.aborted)
@@ -135,9 +138,10 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
     active.set(directory, run);
     run.native = (async () => {
       await previous?.done;
-      if (delegatedFriend && !await authorize()) throw fail('forbidden', '好友没有这份 Agent 授权');
+      if (delegatedFriend) await authorize();
       signal.throwIfAborted();
-      return open({ directory, stop, signal, forward });
+      return open({ directory, stop, signal, forward, ...(peer && { authorize }),
+        idle: () => run.queued === 0 && callbacks.size === 0 });
     })();
     const body = new ReadableStream({
       start(controller) {
@@ -161,6 +165,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
                 await writable.promise;
               }
               emit({ acp });
+              native.emitted(acp);
             }
           } catch {
             if (!signal.aborted && controller.desiredSize > 0) emit({ error: { code: 'service_unavailable', message: '隔离运行时已结束' } });
@@ -201,7 +206,10 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
             if (!error.rpcCode) throw error;
             run.emit({ acp: { jsonrpc: '2.0', id: value.acp.id, error: { code: error.rpcCode, message: error.message } } });
           }
-        }).catch(error => run.stop.abort(error)).finally(() => run.queued--);
+        }).catch(error => run.stop.abort(error)).finally(async () => {
+          run.queued--;
+          if (!run.signal.aborted) (await run.native).settled();
+        });
       } else if (!done && Number.isSafeInteger(value.mcpResult) && Object.keys(value).length === 2
         && Number.isInteger(value.result?.status) && value.result.status >= 200 && value.result.status <= 599
         && typeof value.result.body === 'string') {
@@ -221,6 +229,7 @@ export async function registerRuntime(coda, { agent, title, open, remove = direc
       const run = active.get(directory);
       run?.stop.abort();
       await run?.done;
+      await run?.writes;
       await remove(directory);
     })().finally(() => cleaning.delete(directory)));
     await cleaning.get(directory);
