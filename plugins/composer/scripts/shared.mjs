@@ -80,14 +80,14 @@ export const areaOf = (file, declared) => Object.entries(declared).flatMap(([are
 
 // 改动区域（README.md「改动区域」）：base...head 的三点 diff（与 PR 的 Files changed 一致），按 head 上 .coda/areas.json 的最长前缀归区域。
 // 监督开发的 PR 汇总与块的审查卡用同一份：紧凑 Markdown，「### 改动 · 合计」一行标题，其下每个区域一条列表，增删数写成行内代码。
-export const changes = (base, head) => {
+export const changes = (base, head, limit = Infinity) => {
   const declared = areasAt(head);
   const fields = git('diff', '--numstat', '-z', '-M', `${base}...${head}`).split('\0');
-  const areas = {}, total = { files: 0, added: 0, deleted: 0 };
+  const areas = Object.create(null), total = { files: 0, added: 0, deleted: 0 };
   for (let i = 0; i < fields.length - 1; i++) {
-    const [added, deleted, name] = fields[i].split('\t');
+    const [added, deleted, ...path] = fields[i].split('\t');
     // 改名时 -z 输出旧路径和新路径两个字段，按新路径归类。
-    const file = name || fields[i += 2];
+    const file = path.join('\t') || fields[i += 2];
     const area = areaOf(file, declared) ?? (file.includes('/') ? file.split('/')[0] : '根目录');
     for (const group of [areas[area] ??= { files: 0, added: 0, deleted: 0 }, total]) {
       group.files++;
@@ -96,8 +96,27 @@ export const changes = (base, head) => {
     }
   }
   const line = ({ files, added, deleted }) => `${files} 个文件 \`+${added} -${deleted}\``;
-  return [`### 改动 · ${line(total)}`, ...Object.entries(areas).sort(([, a], [, b]) => b.added + b.deleted - a.added - a.deleted).map(([area, group]) => `- ${area}：${line(group)}`)].join('\n');
+  const groups = Object.entries(areas).sort(([, a], [, b]) => b.added + b.deleted - a.added - a.deleted);
+  return [`### 改动 · ${line(total)}`, ...groups.slice(0, limit).map(([area, group]) => `- ${area}：${line(group)}`),
+    ...groups.length > limit ? [`- 另有 ${groups.length - limit} 个区域`] : []].join('\n');
 };
+
+export function reviewIndex(base, head) {
+  const range = `${base}...${head}`, limit = 30;
+  const files = git('-c', 'core.quotePath=false', 'diff', '--name-status', '-M', range).split('\n').filter(Boolean);
+  return [`base \`${base}\` · head \`${head}\`\n\n${changes(base, head, limit)}`, '### 文件清单',
+    files.slice(0, limit).map(file => `    ${file}`).join('\n') || '无文件改动。',
+    ...files.length > limit ? [`已截断，剩余 ${files.length - limit} 个文件。`] : [],
+    `按需读取：\n\n    git diff --name-status -M ${range}\n    git diff ${range} -- <path>`].join('\n\n');
+}
+
+export function clipReviewNote(text) {
+  const limit = 2048, suffix = '\n（交付说明已截断）', bytes = Buffer.from(text);
+  if (bytes.length <= limit) return text;
+  let end = limit - Buffer.byteLength(suffix);
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString() + suffix;
+}
 
 // 契约（README.md「契约开发」）：契约开发开工时锁定的 JSON。只读也只校验 composer 用到的三个键 required、allowed、hooks（别的键如 approved 不管）：
 // 都得有，各是数组、元素是非空字符串；allowed 至少一项。返回 { contract }，不合规范返回 { error }（一句原因，写明哪个键、哪里不对）。
