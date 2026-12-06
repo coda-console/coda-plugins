@@ -4,6 +4,7 @@
 // 没有这条记录的成员不出节。写：添加好友、互认、移除等（coda/accord@1 的 accept、handshake、remove）都带 { machine } 发往它所在的那一台，那台离线时失败并写出原因。
 // 「共享」（授给好友的、好友授给本机的远程执行、最近的操作）经 postMessage(…, { machine }) 问各台的模块。
 // 「借给 TA 的 Agent」（出借端的 Agent 授权行：授出、撤销、状态）同样问详情所在那台的模块；状态都由模块的 agents.list 给，详情开着时每隔几秒重读一次。
+// 授出时可勾选「向好友分享剩余额度」（shareQuota）；「借入的 Agent」读详情所在那台模块的 borrowed.list / borrowed.refresh（脱敏额度的缓存，与资源看板同一份），不碰隐私字段。
 // 网络节点（friendNodes / removeFriendNode，试用）：分节标题行的入口打开抽屉，列出入了网却没完成互认的残留节点，删除由客户端弹确认框；
 // 移除好友后留在网络里的节点（status.networkRemovals）显示在分节里，用户点「重试」才读、才删，页面不会自己调用。
 // 昵称、头像都由 Accord 公钥推出（WebView 标准库 coda-view://lib/v1/accord.js、avatar.mjs），没有可编辑的名片；
@@ -95,7 +96,7 @@ async function start() {
   firstRead = true;
   draw();
   setInterval(async () => { if (await readOffline()) draw(); }, OFFLINE_POLL_MS);
-  setInterval(() => { const m = state.detail?.member; if (m && state.detail.author) readAgents(m); }, LEND_POLL_MS);
+  setInterval(() => { const m = state.detail?.member; if (m && state.detail.author) { readAgents(m); readBorrowed(m, false); } }, LEND_POLL_MS);
 }
 
 // ---- 头像 ----
@@ -544,7 +545,7 @@ const PROXY_STATUS = {
 };
 // 授出的范围不让选，由对方的身份决定：个人身份授给他名下的机器，机器身份只授给那一台；基座还没给 certified 时不写。
 const scopeNote = certified => (certified === true ? '授给这个人名下的机器' : certified === false ? '只授给对方那一台机器' : null);
-const shareOf = m => (m.share ??= { agents: null, agentTitles: null, agentsProblem: null, lending: new Map(), grants: null, problem: null, corrupt: null, clock: 0, writes: 0, touched: 0, reread: false, pending: [], revoking: new Map(), theirs: new Map(), ops: new Map(), targets: null, targetsProblem: null, opsOpen: false, scopeOpen: new Set(), rescoping: new Map(), timer: null });
+const shareOf = m => (m.share ??= { agents: null, agentTitles: null, agentsProblem: null, lending: new Map(), grants: null, problem: null, corrupt: null, clock: 0, writes: 0, touched: 0, reread: false, pending: [], revoking: new Map(), theirs: new Map(), ops: new Map(), targets: null, targetsProblem: null, opsOpen: false, scopeOpen: new Set(), rescoping: new Map(), timer: null, borrowed: null, borrowedProblem: null, borrowing: new Set(), borrowErrors: new Map() });
 const mergeGrant = (sh, made) => { const all = sh.grants ?? []; sh.grants = all.some(g => g.grant === made.grant) ? all.map(g => (g.grant === made.grant ? made : g)) : [...all, made]; };
 // 已撤的不显示；撤销中的（名下的调用还在取消）显示。
 // 能改范围的：还在用的授权（已撤销、已失效、目标不在了的不行）。
@@ -555,6 +556,7 @@ function loadShare(m, row) {
   readGrants(m);
   if (!row.author) return;
   readAgents(m);
+  readBorrowed(m);
   readTheirs(m, row);
   if (shareOf(m).opsOpen) readOps(m, row);
 }
@@ -727,6 +729,7 @@ function drawShare(m, row) {
     h('div', {}, h('div', { class: 'sub-head' }, 'TA 授给我'),
       h('ul', { class: 'glist' }, their?.problem ? h('li', { class: 'error g-empty' }, their.problem) : !their ? emptyRow(row.author ? '正在读取…' : 'TA 还没有授给你东西')
         : theirRows.length ? theirRows : emptyRow('TA 还没有授给你东西'))),
+    borrowBlock(m, row),
     h('details', { class: 'ops', open: sh.opsOpen, ontoggle: e => {
       if (e.target.open === sh.opsOpen) return;
       sh.opsOpen = e.target.open;
@@ -758,7 +761,7 @@ function openLendForm(m, row, choice, grant) {
   const sh = shareOf(m), subject = grant ? grantSubject(grant) : choice.subject, agent = grant?.agent ?? choice.agent;
   const target = sh.agentTitles?.get(agent), resource = target?.title ?? 'Agent', recipient = subjectName(subject, friendMachines(row));
   const holder = grant?.holder ?? target?.holder;
-  picker.dialog.heading.textContent = grant ? '修改展示名与轮次额度' : '把 Agent 借给 TA';
+  picker.dialog.heading.textContent = grant ? '修改展示名、额度与分享' : '把 Agent 借给 TA';
   const input = h('input', { type: 'text', placeholder: `${resource} · ${target?.machineName ?? m.name}`, 'aria-label': '展示名' });
   input.value = grant?.label ?? '';
   const from = h('input', { type: 'datetime-local', step: '0.001', 'aria-label': '开始时间（UTC，含）' });
@@ -769,6 +772,8 @@ function openLendForm(m, row, choice, grant) {
   to.value = grant?.quota ? utc(grant.quota.to).slice(0, -1) : '';
   limit.value = grant?.quota?.limit ?? '';
   total.value = grant?.quota?.totalLimit ?? '';
+  const share = h('input', { type: 'checkbox' });
+  share.checked = grant?.shareQuota === true;
   const notice = h('p', { class: 'error', role: 'alert', hidden: true });
   const save = h('button', { class: 'btn', type: 'submit' }, grant ? '保存' : '授出');
   const form = h('form', { class: 'stack scope-form', onsubmit: async event => {
@@ -784,7 +789,7 @@ function openLendForm(m, row, choice, grant) {
         ...(total.value === '' ? {} : { totalLimit: Number(total.value) }),
       } : null;
       mergeAgent(sh, await ask(m, grant ? 'agents.edit' : 'agents.grant',
-        grant ? { agent, holder, grant: grant.grant, label, quota } : { subject, agent, holder, label, ...(quota ? { quota } : {}) }));
+        grant ? { agent, holder, grant: grant.grant, label, quota, shareQuota: share.checked } : { subject, agent, holder, label, shareQuota: share.checked, ...(quota ? { quota } : {}) }));
       if (picker.ctx === ctx) closePicker();
     } catch (error) {
       notice.textContent = error.message;
@@ -801,6 +806,8 @@ function openLendForm(m, row, choice, grant) {
     h('label', { class: 'stack' }, '结束时间（UTC，不含）', to),
     h('label', { class: 'stack' }, '时间窗轮次上限', limit),
     h('label', { class: 'stack' }, '累计轮次上限（选填，同一运行时跨授权和时间窗）', total)),
+  h('label', { class: 'opt' }, share, h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, '向好友分享剩余额度'),
+    h('span', { class: 'g-sub' }, '只共享脱敏的剩余百分比与重置时间；开启后会在 TA 的空间同步显示，与轮次额度互不影响。'))),
   notice, h('div', { class: 'actions' }, save));
   fill(picker.dialog.body, form);
   input.focus();
@@ -838,9 +845,9 @@ function lendBlock(m, row) {
     const quota = g.quota && h('div', { class: 'g-sub' },
       `[${utc(g.quota.from)}, ${utc(g.quota.to)}) · 最多 ${g.quota.limit} 轮`,
       g.quota.totalLimit === undefined ? '' : ` · 运行时累计最多 ${g.quota.totalLimit} 轮`);
-    return shareRow({ key: `a:${g.grant}`, name: display, sub, subKind: error ? 'error' : null, scope: quota, badge, busy,
+    return shareRow({ key: `a:${g.grant}`, name: display, sub, subKind: error ? 'error' : null, scope: [quota, g.shareQuota ? h('div', { class: 'g-sub' }, '已分享剩余额度') : null], badge, busy,
       menu: g.revokedAt === undefined ? [
-        { label: '修改展示名与轮次额度…', run: () => { state.menu = null; openLendForm(m, row, null, g); draw(); } },
+        { label: '修改展示名、额度与分享…', run: () => { state.menu = null; openLendForm(m, row, null, g); draw(); } },
         { label: '撤销', note: '同时断开 TA 正在用的连接', danger: true, run: () => unlend(m, g) },
       ] : null });
   });
@@ -848,6 +855,71 @@ function lendBlock(m, row) {
     h('button', { class: 'btn quiet small', type: 'button', disabled: !machines.size || sh.agents === null, 'aria-label': '授出 Agent', onclick: () => openLendPicker(m, row) }, '授出…')),
   h('ul', { class: 'glist' }, sh.agentsProblem ? h('li', { class: 'error g-empty' }, sh.agentsProblem) : sh.agents === null ? emptyRow(row.author ? '正在读取…' : '还没有借给 TA 的 Agent')
     : rows.length ? rows : emptyRow('还没有借给 TA 的 Agent')));
+}
+// ---- 借入的 Agent：好友借给本机的目标与它们脱敏后的剩余额度（模块的缓存，与资源看板共用） ----
+// 列表是详情所在那台的全部借入目标，画的时候按这位好友筛；请求的回应只在发出时的那次详情还开着才收（切换好友、关掉详情都丢弃）。
+const QUOTA_REASON = { empty: '暂无可分享额度', expired: '已过期，刷新后更新', ambiguous: '出借方有多个账号，无法确定额度', error: '出借方读取额度出错', unsupported: '这个 Agent 不提供额度' };
+const ownsBorrowed = (row, friend) => friend === row.author || friendMachines(row).has(friend);
+const borrowedOf = (sh, row) => (sh.borrowed ?? []).filter(t => ownsBorrowed(row, t.friend));
+// 只读模块里已有的缓存（打开详情、详情开着时定时重读）；`auto`：开了分享的目标顺带后台读一次（旧读数、上次失败的也刷；冷却与并发去重由模块管），不挡详情首屏。
+async function readBorrowed(m, auto = true) {
+  const sh = shareOf(m), d = state.detail;
+  try {
+    const { targets } = await ask(m, 'borrowed.list');
+    if (state.detail !== d) return;
+    Object.assign(sh, { borrowed: targets, borrowedProblem: null });
+    if (auto) for (const t of borrowedOf(sh, detailRow())) if (t.shareQuota) refreshBorrowed(m, t.targetId, false);
+  } catch (e) { if (state.detail === d) sh.borrowedProblem = `读不到借入的 Agent：${e.message}`; }
+  draw();
+}
+async function refreshBorrowed(m, targetId, force) {
+  const sh = shareOf(m), d = state.detail, friend = sh.borrowed.find(t => t.targetId === targetId).friend;
+  if (sh.borrowing.has(targetId)) return;
+  sh.borrowing.add(targetId);
+  sh.borrowErrors.delete(targetId);
+  draw();
+  let failure = null;
+  try {
+    const { targets } = await ask(m, 'borrowed.refresh', { targetId, force }, undefined, 15_000);
+    if (state.detail === d) sh.borrowed = targets;
+  } catch (e) { failure = `刷新没成功：${e.message}`; }
+  sh.borrowing.delete(targetId);
+  if (failure && state.detail === d) sh.borrowErrors.set(targetId, failure);
+  draw();
+  // 刷新期间详情关了又打开：旧回应不收，但新详情若还在看这位好友，读一次缓存补上新读数。
+  if (state.detail !== d && state.detail?.member === m && ownsBorrowed(detailRow(), friend)) readBorrowed(m, false);
+}
+function quotaWindow({ label, remainingFraction, resetsAt }) {
+  const known = typeof remainingFraction === 'number' && !(resetsAt && Date.parse(resetsAt) <= Date.now()), pct = known ? Math.round(remainingFraction * 100) : 0, inner = h('span', { class: 'bar-fill' });
+  inner.style.width = `${pct}%`;
+  return h('li', { class: 'qwin' },
+    h('div', { class: 'qwin-top' }, h('span', { class: 'g-name truncate' }, label), h('span', { class: 'spacer' }), h('span', { class: known ? 'qwin-v' : 'qwin-v secondary' }, known ? `剩余 ${pct}%` : '未知')),
+    known ? h('div', { class: 'bar', role: 'progressbar', 'aria-label': label, 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct) }, inner) : null,
+    known && resetsAt ? h('span', { class: 'g-sub' }, `重置于 ${formatTime(resetsAt)}`) : null);
+}
+function borrowRow(m, t, busy, failure) {
+  const { quota } = t;
+  let body;
+  if (!t.shareQuota) body = [h('p', { class: 'g-sub' }, '未分享额度')];
+  else if (!quota) body = [h('p', { class: 'g-sub' }, busy ? '正在读取…' : '尚未读取')];
+  else if (quota.status === 'denied') body = [h('p', { class: 'g-sub' }, '出借方没有开放额度')];
+  else if (quota.status === 'failed') body = [h('p', { class: 'g-sub' }, '暂时读不到：好友离线或超时')];
+  else if (quota.status === 'unavailable') body = [h('p', { class: 'g-sub' }, QUOTA_REASON[quota.reason] ?? '暂无可分享额度')];
+  else body = [quota.windows.length ? h('ul', { class: 'qwins' }, quota.windows.map(quotaWindow)) : h('p', { class: 'g-sub' }, '暂无可分享额度')];
+  if (quota?.error && quota.status !== 'failed') body.push(h('p', { class: 'g-sub error' }, '刷新失败，显示的是上次观测'));
+  if (quota?.observedAt !== undefined && quota.status !== 'denied') body.push(h('p', { class: 'g-sub' }, `上次观测 ${formatTime(quota.observedAt)}`));
+  if (failure) body.push(h('p', { class: 'g-sub error' }, failure));
+  return h('li', { class: 'g-row borrow', 'aria-busy': busy ? 'true' : null },
+    h('div', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, t.label), h('span', { class: 'g-sub truncate' }, t.agent)),
+    h('span', { class: `badge ${t.available ? 'bound' : 'pending'}` }, t.available ? '可用' : '不可用'),
+    h('div', { class: 'borrow-body' }, ...body,
+      t.shareQuota ? h('div', { class: 'actions' }, h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => refreshBorrowed(m, t.targetId, true) }, busy ? '刷新中…' : '刷新')) : null));
+}
+function borrowBlock(m, row) {
+  const sh = shareOf(m), targets = borrowedOf(sh, row);
+  if (!targets.length && !sh.borrowedProblem) return null;
+  return h('div', {}, h('div', { class: 'sub-head' }, '借入的 Agent'),
+    h('ul', { class: 'glist' }, sh.borrowedProblem ? h('li', { class: 'error g-empty' }, sh.borrowedProblem) : targets.map(t => borrowRow(m, t, sh.borrowing.has(t.targetId), sh.borrowErrors.get(t.targetId)))));
 }
 // 先选资源记录和授权对象，再填展示名。
 function openLendPicker(m, row) {

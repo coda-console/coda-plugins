@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
+import { readQuotaSummary } from './agent-quota.mjs';
 import { statusOf } from './friends.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentLabelOk, agentSubject, agentSubjectOk, agentTargetsId, agentTargetsRecord,
@@ -148,13 +149,13 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       }
       if (row.subject) agents.push({ grant: row.id, agent: row.agent, label: row.label,
         spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer } : {}),
-          ...(delegated ? { delegatedRuntime: true } : {}), ...(row.quota || codex ? { isolatedOnly: true } : {}) } });
+          ...(delegated ? { delegatedRuntime: true } : {}), ...(row.quota || codex ? { isolatedOnly: true } : {}), ...(row.shareQuota ? { shareQuota: true } : {}) } });
     }
     if (subject.kind === 'rootAuthor' && roots.has(subject.key)) {
       for (const { offer, record, provider, bridge } of await spaceOffers()) {
         if (offer.subject.key !== subject.key) continue;
         agents.push({ grant: offer.grant, agent: offer.agent, label: offer.label,
-          spec: { ...record.spec, friendMcp: true, isolatedOnly: true, delegatedRuntime: true,
+          spec: { ...record.spec, friendMcp: true, isolatedOnly: true, delegatedRuntime: true, ...(offer.shareQuota ? { shareQuota: true } : {}),
             lender: { author: bridge.spec.author, name: await lenderName(bridge.owner) },
             isolatedRuntime: { v: 1, target: provider.id, ...runtimeSpec(provider, record) } } });
       }
@@ -212,7 +213,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const pending = live && dirty.get(subjectKey(subject))?.error, cleanup = unclean.get(row.id);
     return { grant: row.id, subject, label: row.label ?? '', target: targetId(row.holder.machine, row.id),
       ...(subject.kind === 'machine' ? { machine: subject.key } : {}), agent: row.agent, createdAt: row.createdAt, ...(live ? {} : { revokedAt: row.revokedAt }),
-      ...(row.quota ? { quota: row.quota } : {}), holder: owner,
+      ...(row.quota ? { quota: row.quota } : {}), ...(row.shareQuota ? { shareQuota: true } : {}), holder: owner,
       status: !live ? 'revoked' : pending ? 'catalog_pending' : 'available', ...(pending ? { catalogError: message(pending) } : {}),
       ...(live && (connected.get(row.id) || sessions.inUse(row.id)) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
   }
@@ -243,12 +244,16 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       throw fail('invalid_input', '请填写有效的开始和结束时间（开始早于结束），轮次上限须为非负整数');
   }
 
+  function validateShareQuota(shareQuota) {
+    if (shareQuota !== undefined && typeof shareQuota !== 'boolean') throw fail('invalid_input', 'shareQuota 须是布尔值');
+  }
+
   async function requireQuotaRuntime(record) {
     if (!record || !await isolatedRuntime(record))
       throw fail('service_unavailable', '设置轮次额度需要本机 Agent 提供支持宿主委托的隔离运行时');
   }
 
-  async function grant({ machine, subject, agent, label = '', quota, grant: id } = {}, entrance) {
+  async function grant({ machine, subject, agent, label = '', quota, shareQuota, grant: id } = {}, entrance) {
     if (stopped) throw fail('interrupted', '好友网关已停止');
     if (!ready) throw fail('service_unavailable', down ? `好友桥没能启动（${message(down)}），现在不能授出` : '好友桥还在启动，稍后再授');
     const recipient = subject === undefined ? { kind: 'machine', key: machine } : subject;
@@ -256,6 +261,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       throw fail('invalid_input', '请选择好友根身份或一台好友机器');
     if (!agentLabelOk(label)) throw fail('invalid_input', '展示名最多 120 个字符，且不能包含换行或控制字符');
     validateQuota(quota);
+    validateShareQuota(shareQuota);
     if (!isUuid(agent)) throw fail('invalid_input', `agent 须是本机一条 ${AGENT} 记录的 UUID`);
     const record = await agentRecord(agent);
     if (!record) throw fail('not_found', `本机没有 Agent 记录 ${agent}`);
@@ -279,22 +285,23 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     if (!bound)
       throw fail('invalid_input', '授权对象须是已互认的好友身份');
     const { entry } = await store.addAgentGrant({ id, holder: { machine: me.machine },
-      ...(subject === undefined && !label.trim() && !quota ? { grantee: machine } : { subject: recipient, label: label.trim() }),
-      agent, createdAt: now(), friendMcp, quota: quota ?? undefined });
+      ...(subject === undefined && !label.trim() && !quota && !shareQuota ? { grantee: machine } : { subject: recipient, label: label.trim() }),
+      agent, createdAt: now(), friendMcp, quota: quota ?? undefined, shareQuota });
     await syncCatalog(recipient);
     await syncSpace();
     return describe(entry);
   }
 
-  async function edit({ grant: id, agent, label, quota } = {}) {
-    if (!isUuid(id) || label === undefined && quota === undefined || label !== undefined && !agentLabelOk(label))
-      throw fail('invalid_input', '请提供授权号及要修改的展示名或额度，展示名最多 120 个字符且不能含换行或控制字符');
+  async function edit({ grant: id, agent, label, quota, shareQuota } = {}) {
+    if (!isUuid(id) || label === undefined && quota === undefined && shareQuota === undefined || label !== undefined && !agentLabelOk(label))
+      throw fail('invalid_input', '请提供授权号及要修改的展示名、额度或额度分享开关，展示名最多 120 个字符且不能含换行或控制字符');
     validateQuota(quota);
+    validateShareQuota(shareQuota);
     const previous = await store.getAgentGrant(id);
     if (!previous || previous.revokedAt !== undefined || agent !== undefined && agent !== previous.agent)
       throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
     if (quota && !previous.quota) await requireQuotaRuntime(await agentRecord(previous.agent));
-    const row = await store.editAgentGrant(id, { label: label?.trim(), quota });
+    const row = await store.editAgentGrant(id, { label: label?.trim(), quota, shareQuota });
     if (!row) throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
     // 启用额度时断开旧 ACP 流，后续连接只能经宿主预占。
     if (row.quota && !previous.quota) {
@@ -419,7 +426,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         if (row.revokedAt !== undefined || row.subject?.kind !== 'rootAuthor') continue;
         const record = await agentRecord(row.agent);
         const provider = native(record) && await isolatedRuntime(record);
-        if (provider) offers.push({ agent: row.agent, grant: row.id, runtime: provider.id, subject: row.subject, label: row.label });
+        if (provider) offers.push({ agent: row.agent, grant: row.id, runtime: provider.id, subject: row.subject, label: row.label, ...(row.shareQuota ? { shareQuota: true } : {}) });
       }
       const next = { spec: { author: machine }, status: { offers } };
       if (isDeepStrictEqual(next, published)) return;
@@ -624,6 +631,27 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     } catch (e) { release(); throw e; }
   }
 
+  // 好友读出借 Agent 的脱敏额度：只读持有机本地已有的缓存，不启动 Agent、不绑参与者、不占轮次。
+  // 授权由实际持有机复验；同空间里不在本机的授权单跳交给持有机，身份与授权在那里重新核对。
+  async function quotaSummary(request, { input, caller, signal }) {
+    const friend = (caller?.delegatedFriend ?? caller?.friend)?.machine;
+    if (stopped || !isAuthor(friend)) throw refused();
+    const row = await store.getAgentGrant(input.grant);
+    const forward = (id, delegateFriend) => coda.openStream({ kind: BRIDGE, id }, 'quota-summary', { search: new URL(request.url).search, signal, delegateFriend });
+    if (!row) {
+      const remote = !caller.delegatedFriend && (await spaceOffers()).find(({ offer }) => offer.grant === input.grant);
+      if (!remote) throw refused();
+      return forward(remote.bridge.id, remote.bridge.owner);
+    }
+    // 自身桥的普通好友入站不带 rootAuthor，由宿主重新验签后交给同一处理函数。
+    if (row.revokedAt === undefined && row.subject?.kind === 'rootAuthor' && caller.friend && !caller.friend.rootAuthor) return forward(bridgeId, owner);
+    const record = row.revokedAt === undefined && row.shareQuota === true && matchesAgentSubject(row, caller) ? await agentRecord(row.agent) : null;
+    const me = record && await identity({ strict: true });
+    if (!record || !native(record) || stopped || row.holder.machine !== me.machine
+      || !caller.delegatedFriend && agentSubject(row).kind === 'machine' && !me.bound.has(friend)) throw refused();
+    return new Response(JSON.stringify(await readQuotaSummary(coda, record.spec.plugin, now())), { headers: { 'content-type': 'application/json' } });
+  }
+
   // 目标 UUID 固定授权号和签回执的原生运行时记录。
   async function gatewayGrant(target, caller, machine) {
     for (const row of await store.listAgentGrants()) {
@@ -711,6 +739,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         }
         handles.push(await coda.handle(BRIDGE, 'bind-participant', bindParticipant));
         for (const name of [...BRIDGE_STREAMS, ...RUNTIME_STREAMS]) await register(name, (request, ctx) => bridge(name, request, ctx));
+        await register('quota-summary', quotaSummary);
         await register('mcp-local', mcpLocal);
         if (!stopped && onAccord) handles.push(onAccord(onAccordChange));
         await register('session-v2', sessions.incoming);

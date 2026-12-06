@@ -11,10 +11,13 @@
 // - 好友借用端（lib/agent-gateway.mjs）发布隔离运行时目录，按宿主认证转发。
 // 持有方、调用方、出借端的这几样（shared）好友页也经视图消息调用。
 // - 好友页是目录聚合视图，读的是目录里的 friends/machine@1：模块跟着网关已有的 Accord 订阅，把本机的身份与好友摘要写成一条记录（lib/machine-record.mjs）。
+// - 借用额度（lib/borrowed-quota.mjs）：好友借给本机、开了 shareQuota 的 Agent，经好友流读脱敏额度，轮后（本机 coda/usage@1 的借用执行）按冷却刷新，
+//   发布成资源看板的 coda/resource@1（scripts/resource.mjs 经 `coda self borrowed.refresh` 拉新并打印同一份）；`borrowed.list|borrowed.refresh` 给好友页。
 // - 借用对照 friends/agent-lending@1（lib/lending-record.mjs）：这台借给好友的 Agent 授权与好友借给这台的目标，供 Token 消耗榜把借用执行记录对到好友。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createAgentGateway } from './lib/agent-gateway.mjs';
+import { createBorrowedQuota } from './lib/borrowed-quota.mjs';
 import { createLending } from './lib/agent-lending.mjs';
 import { createSessionRead, SHARE } from './lib/session-read.mjs';
 import { createGateway } from './lib/gateway.mjs';
@@ -28,7 +31,7 @@ import { createRpcStore } from './lib/rpc-store.mjs';
 const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'ledger.list'];
 const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.targets'];
 const TARGET_KIND = 'remote-exec/machine@1';
-let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null;
+let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
 const handles = [];
 
 export async function activate(coda) {
@@ -49,6 +52,9 @@ export async function activate(coda) {
       if (!lending) throw new Error('这台机器没有插件状态目录，借出 Agent 的授权存不下');
       return lending.self[name](input);
     }])),
+    'borrowed.list': () => ({ targets: borrowedQuota.list() }),
+    // 手动刷新：默认不看冷却；records 是同一份资源看板记录（scripts/resource.mjs 打印它）。
+    'borrowed.refresh': async ({ targetId, force = true } = {}) => ({ targets: await borrowedQuota.refresh({ targetId, force }), records: borrowedQuota.records() }),
     'proxies.list': async input => {
       if (!caller) throw new Error('这台机器没有插件状态目录，好友授给本机的授权读不出来');
       await callerStart;
@@ -78,8 +84,10 @@ export async function activate(coda) {
   handles.push(await coda.stream(SHARE, 'share', sessionShares.incoming));
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
+  borrowedQuota = createBorrowedQuota(coda, { targets: () => agentGateway?.targets() ?? [] });
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord,
-    onTargets: () => lendingRecord?.refresh(),
+    onTargets: () => { lendingRecord?.refresh(); borrowedQuota.sync(); },
+    onPoll: () => { borrowedQuota.scan(); },
     lendRoute: request => {
       if (!lending) throw coda.error('service_unavailable', '好友 Agent 出借尚未就绪', { effects: 'none' });
       return lending.gatewayRoute(request);
@@ -112,6 +120,8 @@ export async function activate(coda) {
 }
 
 export function deactivate() {
+  borrowedQuota?.close();
+  borrowedQuota = null;
   lendingRecord?.stop();
   lendingRecord = null;
   agentGateway?.stop();

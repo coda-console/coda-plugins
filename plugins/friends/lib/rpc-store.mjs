@@ -59,11 +59,11 @@ export const agentQuotaOk = quota => hasKeys(quota, ['from', 'to', 'limit'], ['t
   && isTime(quota.from) && isTime(quota.to) && quota.from < quota.to && quota.to <= 8_640_000_000_000_000
   && isTime(quota.limit) && optional(quota.totalLimit, isTime);
 const agentFieldsOk = entry => {
-  const base = ['type', 'holder', 'agent', 'createdAt'], optionalKeys = ['id', 'revokedAt', 'friendMcp'];
+  const base = ['type', 'holder', 'agent', 'createdAt'], optionalKeys = ['id', 'revokedAt', 'friendMcp', 'shareQuota'];
   return (hasKeys(entry, [...base, 'grantee'], optionalKeys) && isAuthor(entry.grantee) && isText(entry.agent)
     || hasKeys(entry, [...base, 'subject', 'label'], [...optionalKeys, 'quota']) && agentSubjectOk(entry.subject)
       && agentLabelOk(entry.label) && isUuid(entry.agent) && optional(entry.quota, agentQuotaOk))
-    && optional(entry.friendMcp, value => value === true) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine)
+    && optional(entry.friendMcp, value => value === true) && optional(entry.shareQuota, value => value === true) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine)
     && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
 };
 const grantOk = entry => (isAgentRow(entry) ? agentFieldsOk(entry) : grantFieldsOk(entry)) && isText(entry.id);
@@ -266,9 +266,9 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
 
   // ---- Agent 类授权 ----
 
-  const addAgentGrant = ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota }) => serial(async () => {
+  const addAgentGrant = ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota, shareQuota }) => serial(async () => {
     const fields = { type: 'agent', holder, agent, createdAt, ...(subject === undefined ? { grantee } : { subject, label }),
-      ...(friendMcp ? { friendMcp: true } : {}), ...(quota === undefined ? {} : { quota }) };
+      ...(friendMcp ? { friendMcp: true } : {}), ...(shareQuota ? { shareQuota: true } : {}), ...(quota === undefined ? {} : { quota }) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
     const grants = await load('grants');
     if (id !== undefined) {
@@ -283,7 +283,8 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     // 旧 machine 调用重复提交时仍返回旧式授权。显式 subject 的每次授出都创建新授权。
     if (subject === undefined) {
       const prior = Object.values(grants).find(row => isAgentRow(row) && row.revokedAt === undefined
-        && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp);
+        && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp
+        && (shareQuota === undefined || (row.shareQuota === true) === (shareQuota === true)));
       if (prior) return { created: false, entry: prior };
     }
     const entry = { id: id ?? newId(), ...fields };
@@ -292,13 +293,13 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     await save('grants', grants);
     return { created: true, entry };
   });
-  const editAgentGrant = (id, { label, quota }) => serial(async () => {
+  const editAgentGrant = (id, { label, quota, shareQuota }) => serial(async () => {
     const grants = await load('grants'), row = grants[id];
     if (!isAgentRow(row) || row.revokedAt !== undefined) return null;
-    const { grantee, quota: previousQuota, ...entry } = row;
-    const nextQuota = quota === undefined ? previousQuota : quota;
+    const { grantee, quota: previousQuota, shareQuota: previousShare, ...entry } = row;
+    const nextQuota = quota === undefined ? previousQuota : quota, nextShare = shareQuota === undefined ? previousShare : shareQuota;
     grants[id] = { ...entry, subject: entry.subject ?? { kind: 'machine', key: grantee }, label: label ?? entry.label ?? '',
-      ...(nextQuota ? { quota: nextQuota } : {}) };
+      ...(nextQuota ? { quota: nextQuota } : {}), ...(nextShare ? { shareQuota: true } : {}) };
     await save('grants', grants);
     return grants[id];
   });
