@@ -25,6 +25,33 @@ export function usageItems(usage) {
     .map(item => ({ model: modelName(item) ?? 'unknown', ...Object.fromEntries(COUNTS.map(field => [field, count(item[field])])) }));
 }
 
+const sum = item => COUNTS.reduce((n, field) => n + item[field], 0);
+// 总 Token 最多的一项，并列取型号名靠前的。
+const heaviest = list => list.reduce((best, item) => (sum(item) > sum(best) || (sum(item) === sum(best) && item.model < best.model) ? item : best));
+
+// 一次执行按型号拆成各项，`turns` 是这一项记几回合，整次执行合起来恰好 1。归属同用量桶（Tally 的 settleTurns）：回合记在请求型号上，
+// 而不是 breakdown 的第一项（Claude SDK 的第一项可能是没有 asked 的辅助型号）：
+// 顶层有 asked：breakdown 里 asked 相同的项，没有就找 served 或型号名等于它的项，其中取最重的；都没有，另记一项 0 Token 的请求型号。
+// 顶层没有 asked：breakdown 里带 asked 的项取最重的；都不带 asked，所有项里取最重的（全是 0 Token 就第一项）。只有一项或没有用量的，回合就在它上面（没用量记 unknown）。
+function turnItems(usage) {
+  const items = usageItems(usage);
+  if (!items.length) return [{ model: 'unknown', input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1 }];
+  let turn = items[0];
+  const extra = [];
+  if (items.length > 1) {
+    const raw = usage.breakdown.filter(item => item && typeof item === 'object'), asked = typeof usage.asked === 'string' && usage.asked ? usage.asked : null;
+    const pick = predicate => { const list = items.filter((_, i) => predicate(raw[i], items[i])); return list.length ? heaviest(list) : null; };
+    if (asked) {
+      turn = pick(one => one.asked === asked) ?? pick((one, item) => one.served === asked || item.model === asked);
+      if (!turn) {
+        turn = { model: modelName({ asked, service: usage.service }) ?? asked, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+        extra.push(turn);
+      }
+    } else turn = pick(one => typeof one.asked === 'string' && one.asked) ?? (items.some(item => sum(item) > 0) ? heaviest(items) : items[0]);
+  }
+  return [...items, ...extra].map(item => ({ ...item, turns: item === turn ? 1 : 0 }));
+}
+
 /**
  * 借用对照：各台好友插件写的记录合起来。`lent` 按授权号（本机写的带 `here`：额度只由持有授权的这台算）；
  * `borrowed` 按「出借方运行时 ID + 出借方授权号」，`byProvider` 按出借方运行时 ID（执行记录还没拿到授权号时用）。
@@ -78,15 +105,14 @@ export function lendingBody(facts, map, { now, since = now - LENDING_DAYS * DAY_
     const at = Number.isFinite(fact.endedAt) ? fact.endedAt : fact.startedAt;
     if (at < since) continue;
     const head = [Math.floor(at / HOUR_MS) * HOUR_MS, side.dir, index(friends, side.friend), index(grants, side.grant, one => one.key)];
-    const items = usageItems(fact.usage);
-    // 一轮只算一次回合：记在第一个型号上；没报用量的轮次也算回合，型号记 unknown。
-    (items.length ? items : [{ model: 'unknown', input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }]).forEach((item, i) => {
+    // 一轮只算一次回合，记在哪个型号上见 turnItems；没报用量的轮次也算回合，型号记 unknown。
+    for (const item of turnItems(fact.usage)) {
       const row = [...head, index(models, item.model), 0, 0, 0, 0, 0], key = row.slice(0, 5).join('\0');
       const target = rows.get(key) ?? row;
       COUNTS.forEach((field, j) => { target[5 + j] += item[field]; });
-      if (i === 0) target[9] += 1;
+      target[9] += item.turns;
       rows.set(key, target);
-    });
+    }
   }
   const quotas = [...map.lent.values()].filter(one => one.here && one.quota && one.revokedAt === undefined).map(one => {
     const provider = providers.get(one.authorizationId);
