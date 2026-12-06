@@ -4,14 +4,15 @@
   "displayName": "模型路由",
   "description": "把空间里的物理模型服务按逻辑模型组路由：本机三个逻辑模型服务，策略在各机之间无中心同步，叶子故障时自动换下一个",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.1.4",
+  "version": "0.1.5",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
   "uses": {
     "coda/machine@1": ["read"],
-    "model-router/policy@1": ["read", "write"]
+    "model-router/policy@1": ["read", "write"],
+    "model-router/source@1": ["read"]
   },
   "contributes": {
     "capabilities": ["save-policy"],
@@ -248,9 +249,61 @@
         "permissions": {
           "read": { "title": "读取本机模型路由的同型号映射", "read": true, "operations": ["names"] }
         }
-      }
-    ],
-    "protocolImplementations": ["model-router/policy@1", "model-router/models@1"],
+      },
+      {
+        "name": "model-router/source@1",
+        "title": "模型路由上游连接",
+        "description": "本机模型路由的一条上游连接（Source）：一个 6 种协议之一的上游服务（OpenAI Responses / Chat、Anthropic Messages、Google Gemini、OpenRouter Decisions、vLLM-SR System One）。每条 Source 是持有它的那台机器上的一条记录，API Key 只存在持有机的本机密文文件里，不进记录、不出这台机器；spec 与 status 只含非密摘要。",
+        "spec": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "title": "标识", "description": "单机唯一的稳定标识（字母、数字、- 与 _）。" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 100, "title": "名称" },
+            "protocol": { "type": "string", "enum": ["openai-responses", "openai-completions", "anthropic-messages", "google-gemini", "decisions", "system-one"], "title": "协议" },
+            "baseUrlHost": { "type": "string", "minLength": 1, "maxLength": 300, "title": "主机", "description": "上游地址的主机名（含端口），不含路径与凭据。" },
+            "authMode": { "type": "string", "enum": ["none", "configured"], "title": "鉴权", "description": "none 是免鉴权的本地服务，configured 是要带 API Key。" },
+            "models": { "type": "array", "maxItems": 200, "items": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": "静态配置的型号名；为空时标准协议由持有机去问上游。" },
+            "capabilities": { "type": "array", "maxItems": 4, "items": { "enum": ["text", "structured", "vision", "decision"] } },
+            "enabled": { "type": "boolean", "title": "启用" },
+            "keySet": { "type": "boolean", "title": "已设置 Key", "description": "持有机上是否存了 API Key（只是有没有，不含 Key）。" },
+            "configRevision": { "type": "integer", "minimum": 1, "description": "这条配置在持有机上的修改序号，每次保存加一。" }
+          },
+          "required": ["id", "name", "protocol", "baseUrlHost", "authMode", "models", "capabilities", "enabled", "keySet", "configRevision"],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "machine": { "type": ["string", "null"] },
+            "ready": { "type": "boolean", "description": "已启用，且免鉴权或已设置 Key。" },
+            "refreshedAt": { "type": "integer", "minimum": 0 },
+            "lastError": { "type": "string", "maxLength": 200, "description": "最近一次向上游探测型号失败的原因（不含 Key 与上游正文）；探测成功后消失。" }
+          },
+          "required": ["machine", "ready", "refreshedAt"],
+          "additionalProperties": false
+        },
+        "resource": { "columns": ["name", "protocol", "baseUrlHost", "enabled"], "symbol": "point.3.connected.trianglepath.dotted" },
+        "operations": {
+          "models": {
+            "safe": true,
+            "description": "这条 Source 可用的型号名：优先返回静态配置的型号；没有静态型号、已启用且是标准协议（OpenAI 两种、Anthropic）时，由持有机带着本机的 API Key 去 GET 上游的模型列表（10 秒超时、响应体至多 4 MiB），只回去重、排序、至多 2000 个型号名。不回传任何 Key、头或上游正文。origin 说明型号来自配置还是上游。记录不在本机回 not_found，上游没有回答或回答不合规回 upstream_failed。",
+            "input": { "type": "object", "additionalProperties": false },
+            "result": {
+              "type": "object",
+              "properties": {
+                "ids": { "type": "array", "maxItems": 2000, "items": { "type": "string" } },
+                "origin": { "enum": ["configured", "upstream"] }
+              },
+              "required": ["ids", "origin"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "read": { "title": "查看本机模型路由的上游连接（非密摘要）与它们的型号名", "read": true, "operations": ["models"] }
+        }
+      }    ],
+    "protocolImplementations": ["model-router/policy@1", "model-router/models@1", "model-router/source@1"],
     "directoryViews": ["manage"],
     "views": [
       {

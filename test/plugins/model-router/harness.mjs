@@ -75,7 +75,16 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
   };
   const own = async () => (await host.coda.list('model-router/policy@1', { scope: 'local' }))[0] ?? null;
   const call = (operation, input) => host.call({ kind: 'model-router/policy@1', id: 'self' }, operation, input);
-  return { host, coda, services, emit, own, call, counts, fail, watchers, views };
+  // 本机某一协议种类的全部记录（policy@1、models@1、source@1 都用这个读）；调某条 source@1 记录的操作。
+  const recordsOf = kind => host.coda.list(kind, { scope: 'local' });
+  const callSource = (recordId, operation, input) => host.call({ kind: 'model-router/source@1', id: recordId }, operation, input);
+  // 模拟 coda.serve('source-admin') 的一次请求：返回 { response, body }（body 是解析后的 JSON，text 是原文）。
+  const admin = async (path, { method = 'GET', body, raw, caller } = {}) => {
+    const request = new Request(`http://localhost${path}`, { method, ...(body === undefined && raw === undefined ? {} : { body: raw ?? JSON.stringify(body) }) });
+    const response = await host.serve('source-admin', request, caller ? { caller } : undefined), text = await response.text();
+    return { response, text, body: JSON.parse(text) };
+  };
+  return { host, coda, services, emit, own, call, recordsOf, callSource, admin, counts, fail, watchers, views };
 }
 
 export const settle = () => new Promise(resolve => setImmediate(resolve));

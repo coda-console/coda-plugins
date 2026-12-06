@@ -1,0 +1,64 @@
+// 流式服务 `source-admin`：管理页原地增删改本机 Sources 的 HTTP 入口。只给本机调用；响应一律 JSON、no-store，绝不回显 API Key。
+//   GET  /sources          → { sources: [...] }
+//   POST /sources          → 新建或更新（body 是 Source 配置，加 apiKeyAction: keep|set|clear 与 set 时的 apiKey），回完整条目
+//   POST /sources/delete   → { id }
+//   POST /sources/models   → { id }（已保存的）或 { source, apiKey? }（临时配置，Key 不落盘），回 { ids }
+export const MAX_BODY = 256 * 1024;
+
+const respond = (status, value, headers = {}) => new Response(JSON.stringify(value), {
+  status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers },
+});
+const fail = (status, text, headers) => respond(status, { error: { message: text } }, headers);
+
+async function readJson(request) {
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of request.body ?? []) {
+    length += chunk.length;
+    if (length > MAX_BODY) throw Object.assign(new Error('请求体过大'), { status: 413 });
+    chunks.push(chunk);
+  }
+  let value;
+  try { value = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { throw Object.assign(new Error('请求体不是合法的 JSON'), { status: 400 }); }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw Object.assign(new Error('请求体须为 JSON 对象'), { status: 400 });
+  return value;
+}
+
+const message = error => String(error?.message ?? error).slice(0, 200);
+const ROUTES = { '/sources': ['GET', 'POST'], '/sources/delete': ['POST'], '/sources/models': ['POST'] };
+
+export function sourceAdmin(service, log = () => {}) {
+  // 上游没回答或回答不合规是 502；配置不合规则（TypeError）照旧是 400。
+  const upstream = work => work.catch(error => { throw error instanceof TypeError ? error : Object.assign(new Error(`拉不到型号列表：${message(error)}`), { status: 502 }); });
+  const missing = id => fail(404, `没有这个 Source：${id}`);
+  const post = {
+    async '/sources'(body) {
+      const { apiKeyAction, apiKey, ...config } = body;
+      return respond(200, await service.save(config, { apiKeyAction, apiKey }));
+    },
+    async '/sources/delete'({ id }) {
+      const gone = typeof id === 'string' ? await service.remove(id) : null;
+      return gone ? respond(200, { ...gone, deleted: true }) : missing(id);
+    },
+    async '/sources/models'({ id, source, apiKey }) {
+      if (source !== undefined) return respond(200, { ids: await upstream(service.trial(source, apiKey)) });
+      const ids = typeof id === 'string' ? await upstream(service.probe(id)) : null;
+      return ids ? respond(200, { ids }) : missing(id);
+    },
+  };
+  return async (request, { caller }) => {
+    if (caller.local !== true) return fail(403, '管理入口仅供本机调用');
+    const path = new URL(request.url).pathname, methods = ROUTES[path];
+    if (!methods) return fail(404, '未知管理路径');
+    if (!methods.includes(request.method)) return fail(405, `需要 ${methods.join(' 或 ')}`, { allow: methods.join(', ') });
+    try {
+      if (request.method === 'GET') return respond(200, { sources: service.list() });
+      return await post[path](await readJson(request));
+    } catch (error) {
+      if (error instanceof TypeError) return fail(400, error.message);
+      if (error.status) return fail(error.status, error.message);
+      log(`source-admin ${request.method} ${path} 失败：${message(error)}`);
+      return fail(500, message(error));
+    }
+  };
+}
