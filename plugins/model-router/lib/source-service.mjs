@@ -141,14 +141,16 @@ export class SourceService {
   }
 
   // direct 流：对记录对应的 Source 做固定的单次调用，不重试、不回退、不碰日常路由的冷却；状态码、内容类型与字节流原样透传，落定后记一条回执。
-  // 路径后缀取请求路径，查询串转发（requestId 除外，它只属于回执）。
+  // 路径后缀取请求路径，查询串转发（requestId 除外，它只属于回执）。mode=route 是别的机器的日常路由经这条流来的调用：同样执行，但不记回执，mode 也不转发。
   async direct(request, { record, signal }) {
-    const started = this.now(), url = new URL(request.url), requestId = url.searchParams.get('requestId') ?? randomUUID();
-    if (!REQUEST_ID.test(requestId)) return failure(400, 'requestId 须为 1–128 个字母、数字或 . _ : -');
+    const started = this.now(), url = new URL(request.url), routed = url.searchParams.get('mode') === 'route';
+    if (routed) url.searchParams.delete('mode');
+    const requestId = url.searchParams.get('requestId') ?? randomUUID();
+    if (!routed && !REQUEST_ID.test(requestId)) return failure(400, 'requestId 须为 1–128 个字母、数字或 . _ : -');
     url.searchParams.delete('requestId');
     const source = this.find(record);
     const receipt = { requestId, sourceId: source?.id ?? record.key ?? null, recordId: record.id, owner: this.owner(), protocol: source?.protocol ?? null, configRevision: source?.configRevision ?? null };
-    const note = (extra, status) => this.receipts.add({ ...receipt, requestedModel: null, actualModel: null, status, error: null, ...extra, latencyMs: this.now() - started, at: this.now() });
+    const note = (extra, status) => !routed && this.receipts.add({ ...receipt, requestedModel: null, actualModel: null, status, error: null, ...extra, latencyMs: this.now() - started, at: this.now() });
     const refuse = (status, text) => { note({ error: text }, status); return failure(status, text); };
     if (!source) return refuse(404, `没有这个 Source：${record.id}`);
     if (!source.enabled) return refuse(503, `Source ${source.id} 已停用`);
@@ -163,6 +165,15 @@ export class SourceService {
       method: request.method, path: url.pathname, search: url.search, headers: Object.fromEntries(request.headers), body,
     }, { signal, fetch: this.listing?.fetch });
     finished.then(({ actualModel, error }) => note({ requestedModel, actualModel, error }, response.status));
+    return response;
+  }
+
+  // 本机的日常路由直接调本机 Source（记录 ID 或 Source id）：不经环回 HTTP，不记回执；overrideModel 盖过请求体里的 model。返回完整 Response。
+  async invokeLocal(id, request, { signal, overrideModel } = {}) {
+    const source = this.find({ id }) ?? this.find({ key: id });
+    if (!source) return failure(404, `没有这个 Source：${id}`);
+    if (!source.enabled) return failure(503, `Source ${source.id} 已停用`);
+    const { response } = await invokeSource(source, this.store.readSecret(source.id), request, { signal, fetch: this.listing?.fetch, overrideModel });
     return response;
   }
 

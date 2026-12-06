@@ -15,7 +15,7 @@ export function leaf(n, url, { kind = 'openai-completions', local = false, offli
   return { kind, id: leafId(n), name: `models/s-${n}`, owner: `owner-${n}`, location: `Mac ${n}`, ref: `magpie/openai`, title: `叶子 ${n}`, url, path: '/v1', stamp: '', local, offline, heardAt: null };
 }
 
-// tiers: [{ name, cost?, preferLocal?, members: [[叶子编号, 模型, { pool?, enabled? }?]] }]
+// tiers: [{ name, cost?, preferLocal?, members: [[叶子编号（或叶子的 UUID，如 Source 记录 ID）, 模型, { pool?, enabled? }?]] }]
 export function groups(spec) {
   const out = {};
   for (const [name, { api = 'openai-completions', paidFallback = false, tiers, canonicalModel }] of Object.entries(spec)) {
@@ -23,7 +23,7 @@ export function groups(spec) {
       ...(canonicalModel ? { canonicalModel } : {}), paidFallback,
       apis: { [api]: { tiers: tiers.map(({ name: tier, cost = 'free', preferLocal, members }) => ({
         name: tier, cost, ...(preferLocal === undefined ? {} : { preferLocal }),
-        members: members.map(([n, model, extra = {}]) => ({ leafId: leafId(n), model, enabled: true, ...extra })),
+        members: members.map(([n, model, extra = {}]) => ({ leafId: typeof n === 'string' ? n : leafId(n), model, enabled: true, ...extra })),
       })) } },
     };
   }
@@ -52,22 +52,22 @@ export function fakeModelServices(leaves = []) {
   return { state, api, change(next) { if (next) state.leaves = next; for (const fn of [...state.listeners]) fn(); } };
 }
 
-// 带假 modelServices 的 mock coda：本机有一条机器记录；`emit` 往 watch 里送别台的记录变化；`puts` 数本模块写了几次策略记录。
+// 带假 modelServices 的 mock coda：本机有一条机器记录；`emit` 往策略记录的 watch 里送别台的记录变化（`watchers` 是策略的订阅，`sourceWatchers` 是 Sources 的）；`puts` 数本模块写了几次策略记录。
 export function createHarness({ state, leaves = [], records = [], machine = MACHINE_ID, withServices = true } = {}) {
   const host = createMockCoda({
     plugin: { id: 'model-router', state, protocols: manifest.contributes.protocols },
     records: [...(machine ? [{ kind: 'coda/machine@1', id: machine, owner: TEST_OWNER, plugin: 'coda', spec: { name: 'Mac A' } }] : []), ...records],
   });
-  const services = fakeModelServices(leaves), watchers = new Set(), counts = { puts: 0 }, fail = { put: false }, views = new Map();
+  const services = fakeModelServices(leaves), watchers = new Set(), sourceWatchers = new Set(), counts = { puts: 0 }, fail = { put: false }, views = new Map();
   const coda = { ...host.coda };
   coda.views = { register(id, provider) { views.set(id, provider); return { dispose() { views.delete(id); } }; } };
   const put = host.coda.put;
   coda.put = async (ref, ...args) => { if (ref.kind === 'model-router/policy@1') { counts.puts++; if (fail.put) throw new Error('put 被拒绝'); } return put(ref, ...args); };
   coda.watch = async (kind, fn, filter) => {
     const inner = await host.coda.watch(kind, fn, filter);
-    const entry = { kind, fn };
-    watchers.add(entry);
-    return { dispose() { watchers.delete(entry); inner.dispose(); } };
+    const entry = { kind, fn }, set = kind === 'model-router/policy@1' ? watchers : sourceWatchers;
+    set.add(entry);
+    return { dispose() { set.delete(entry); inner.dispose(); } };
   };
   if (withServices) coda.modelServices = services.api;
   const emit = (spec, { id = 'peer-1', type = 'MODIFIED' } = {}) => {
@@ -75,6 +75,38 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
   };
   const own = async () => (await host.coda.list('model-router/policy@1', { scope: 'local' }))[0] ?? null;
   const call = (operation, input) => host.call({ kind: 'model-router/policy@1', id: 'self' }, operation, input);
+  // 别的机器发布的 source@1 记录：`add({ id, spec, status?, owner?, location?, offline?, stream?, models? })` 让它出现在 list 与 watch 里（ADDED / MODIFIED / DELETED 各一次通知）；
+  // `stream(request, ref)` 是持有机对 direct 流的回答（缺省没有：openStream 抛 service_unavailable，像持有机离线），`models` 是 coda.query 的 models 回答（缺省没有：not_found）。
+  // `opened` 记下每次 openStream：{ id, name, method, suffix, search, headers, body }。
+  const peerRecords = new Map(), opened = [];
+  let peerVersion = 1000;
+  const peerTell = (type, id, entry) => { for (const { fn } of [...sourceWatchers]) fn({ type, id, entry: structuredClone(entry) }); };
+  const peerEntry = ({ id, spec, status = { machine: 'Mac B', ready: true, refreshedAt: 1 }, owner = 'machine-bbbb', location = 'Mac B', offline }) =>
+    ({ owner, location, id, plugin: 'model-router', local: false, spec, status, version: String(++peerVersion), ...(offline === undefined ? {} : { offline }) });
+  const peers = {
+    opened, records: peerRecords,
+    add(record) { const entry = peerEntry(record); peerRecords.set(record.id, { entry, stream: record.stream, models: record.models }); peerTell('ADDED', record.id, entry); return entry; },
+    // patch：{ spec?, status?, offline?, stream?, models? }，spec、status 整个替换。
+    change(id, { stream, models, ...patch }) {
+      const old = peerRecords.get(id), entry = peerEntry({ ...old.entry, ...patch });
+      peerRecords.set(id, { entry, stream: stream ?? old.stream, models: models ?? old.models });
+      peerTell('MODIFIED', id, entry);
+    },
+    remove(id) { const { entry } = peerRecords.get(id); peerRecords.delete(id); peerTell('DELETED', id, entry); },
+  };
+  const list = coda.list;
+  coda.list = async (kind, filter) => [...await list(kind, filter), ...(kind === 'model-router/source@1' ? [...peerRecords.values()].map(({ entry }) => structuredClone(entry)) : [])];
+  coda.openStream = async (ref, name, { method = 'GET', suffix = '', search = '', headers = {}, body, signal } = {}) => {
+    opened.push({ id: ref.id, name, method, suffix, search, headers, body: body === undefined ? null : String(body) });
+    const peer = peerRecords.get(ref.id);
+    if (!peer?.stream) throw Object.assign(new Error('持有机连不上'), { code: 'service_unavailable', effects: 'none' });
+    return peer.stream(new Request(`http://localhost${suffix || '/'}${search}`, { method, headers, signal, ...(body === undefined ? {} : { body }) }), ref);
+  };
+  coda.query = async (ref, operation) => {
+    const peer = peerRecords.get(ref.id);
+    if (operation !== 'models' || !peer?.models) throw Object.assign(new Error(`没有 ${ref.id} 的 ${operation}`), { code: 'not_found', effects: 'none' });
+    return typeof peer.models === 'function' ? peer.models() : peer.models;
+  };
   // 本机某一协议种类的全部记录（policy@1、models@1、source@1 都用这个读）；调某条 source@1 记录的操作。
   const recordsOf = kind => host.coda.list(kind, { scope: 'local' });
   const callSource = (recordId, operation, input) => host.call({ kind: 'model-router/source@1', id: recordId }, operation, input);
@@ -87,7 +119,7 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
     const response = await host.serve('source-admin', request, caller ? { caller } : undefined), text = await response.text();
     return { response, text, body: JSON.parse(text) };
   };
-  return { host, coda, services, emit, own, call, recordsOf, callSource, direct, admin, counts, fail, watchers, views };
+  return { host, coda, services, emit, own, call, recordsOf, callSource, direct, admin, counts, fail, watchers, sourceWatchers, peers, views };
 }
 
 export const settle = () => new Promise(resolve => setImmediate(resolve));

@@ -68,7 +68,7 @@
         "operations": {
           "status": {
             "safe": true,
-            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表（非密字段）、生效中的冷却项与最近的路由记录（至多 50 条）。",
+            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表与空间里全部 Sources 的摘要（非密字段）、生效中的冷却项与最近的路由记录（至多 50 条）。",
             "input": { "type": "object", "additionalProperties": false },
             "result": {
               "type": "object",
@@ -112,6 +112,34 @@
                     "additionalProperties": false
                   }
                 },
+                "sources": {
+                  "type": "array",
+                  "description": "空间里全部机器发布的 model-router/source@1（6 种协议；只有 OpenAI Chat / Responses、Anthropic 三种会作为路由叶子，其余只在这里出现）的非密摘要。逻辑组成员的 leafId 可以直接是其中的 recordId。",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "recordId": { "type": "string" },
+                      "id": { "type": "string" },
+                      "name": { "type": "string" },
+                      "protocol": { "type": "string" },
+                      "baseUrlHost": { "type": "string" },
+                      "authMode": { "enum": ["none", "configured"] },
+                      "models": { "type": "array", "items": { "type": "string" } },
+                      "capabilities": { "type": "array", "items": { "type": "string" } },
+                      "enabled": { "type": "boolean" },
+                      "keySet": { "type": "boolean" },
+                      "configRevision": { "type": "integer" },
+                      "owner": { "type": "string" },
+                      "location": { "type": "string" },
+                      "local": { "type": "boolean" },
+                      "offline": { "type": "boolean" },
+                      "ready": { "type": "boolean" },
+                      "lastError": { "type": "string" }
+                    },
+                    "required": ["recordId", "id", "name", "protocol", "baseUrlHost", "authMode", "models", "capabilities", "enabled", "keySet", "configRevision", "owner", "location", "local", "offline", "ready"],
+                    "additionalProperties": false
+                  }
+                },
                 "cooldowns": {
                   "type": "array",
                   "items": {
@@ -147,13 +175,13 @@
                   }
                 }
               },
-              "required": ["version", "groups", "leaves", "cooldowns", "recent"],
+              "required": ["version", "groups", "leaves", "sources", "cooldowns", "recent"],
               "additionalProperties": false
             }
           },
           "models": {
             "safe": true,
-            "description": "在被调用的节点上向一个物理叶子要它的型号名（以占位凭据 GET 叶子的模型列表，10 秒超时、响应体至多 4 MiB，Anthropic 分页至多 3 页）：只回去重、排序、至多 2000 个型号名，不回传任何头或正文。叶子不在本机的叶子表里回 not_found，叶子没有回答或回答不合规回 upstream_failed。",
+            "description": "在被调用的节点上向一个物理叶子要它的型号名（以占位凭据 GET 叶子的模型列表，10 秒超时、响应体至多 4 MiB，Anthropic 分页至多 3 页）：只回去重、排序、至多 2000 个型号名，不回传任何头或正文。leafId 也可以是空间里一条 Source 记录的 ID：本机的 Source 由本机去问，别的机器的转给持有机。物理叶子与 Source 都找不到回 not_found，叶子没有回答或回答不合规回 upstream_failed。",
             "input": {
               "type": "object",
               "properties": { "leafId": { "type": "string", "minLength": 1, "maxLength": 256 } },
@@ -332,7 +360,7 @@
         },
         "streams": {
           "direct": {
-            "description": "固定直连这条 Source 的上游（评测用）：请求路径是协议的路径后缀（如 /chat/completions、/models/<型号>:generateContent），查询串转发（可带 requestId 指定回执编号，不转发给上游；key 查询参数一律剥离）。单次执行，不重试、不回退，也不碰日常路由的冷却；上游的状态码、内容类型与响应流原样透传。结果落进可按 requestId 查询的回执。",
+            "description": "固定直连这条 Source 的上游：请求路径是协议的路径后缀（如 /chat/completions、/models/<型号>:generateContent），查询串转发（key 查询参数一律剥离）。默认是评测直连：可带 ?requestId=... 指定回执编号（不转发给上游），结果落进可按 requestId 查询的回执。带 ?mode=route 时是别的机器的日常路由复用这条流：mode 与 requestId 都不转发、不校验 requestId，也不写评测回执。单次执行，不重试、不回退，也不碰日常路由的冷却；上游的状态码、内容类型与响应流原样透传。",
             "shape": "http",
             "subprotocol": "model-router-upstream/1",
             "input": { "type": "object", "additionalProperties": false }

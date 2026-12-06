@@ -3,6 +3,8 @@
 // 不记录请求与响应的正文，不记录任何认证头。
 import http from 'node:http';
 import https from 'node:https';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { eligibleTiers, groupNames, hasApi } from './policy.mjs';
 
 // `base` 是登记给 Coda 的地址的路径；`infer` 是推理端点（在 base 之后），`list` 是模型列表端点。
@@ -140,9 +142,10 @@ function collect(response, limit, ms, timers) {
 
 export class RouterServer {
   // `getPolicy()`：本机已应用的快照（没有为 null）；`getLeaves()`：物理叶子表；`getLimits(组名, api)`：该组已知的 { context_length?, max_output_tokens? }。
+  // `callSource(leaf, { method, path, search, headers, body }, { signal, overrideModel })`：叶子是 Source（origin 为 source）时的调用，回 Response；叶子表里没有 Source 叶子时可以不给。
   // `timers`、`transports` 只为测试注入：定时器的 set/clear，与按协议发请求的 http/https。
-  constructor({ getPolicy, getLeaves, getLimits = () => ({}), cooldowns, now = Date.now, log = () => {}, limits = {}, timers = { set: setTimeout, clear: clearTimeout }, transports = { 'http:': http, 'https:': https } }) {
-    Object.assign(this, { getPolicy, getLeaves, getLimits, cooldowns, now, log, timers, transports });
+  constructor({ getPolicy, getLeaves, getLimits = () => ({}), callSource, cooldowns, now = Date.now, log = () => {}, limits = {}, timers = { set: setTimeout, clear: clearTimeout }, transports = { 'http:': http, 'https:': https } }) {
+    Object.assign(this, { getPolicy, getLeaves, getLimits, callSource, cooldowns, now, log, timers, transports });
     this.limits = { ...LIMITS, ...limits };
     this.server = null; this.active = new Set(); this.records = [];
   }
@@ -266,7 +269,42 @@ export class RouterServer {
   }
 
   // 一次尝试：{ forwarded, status }（已开始回客户端）、{ gone }（客户端走了）、{ failure? }（换下一个；failure 是留着的失败响应）。
-  attempt({ res, gone, rest, body, headers, leaf, member, tier }) {
+  attempt(args) { return args.leaf.origin === 'source' ? this.attemptSource(args) : this.attemptService(args); }
+
+  // Source 叶子：本机的直接执行，远端的经持有机的 direct 流；分类、冷却与透传和物理服务同一套。
+  async attemptSource({ res, gone, rest, body, headers, leaf, member, tier }) {
+    const query = rest.indexOf('?'), path = query < 0 ? rest : rest.slice(0, query), search = query < 0 ? '' : rest.slice(query);
+    const stop = new AbortController(), payload = JSON.stringify({ ...body, model: member.model });
+    // Source 的路径是协议的后缀：Anthropic 的 /v1 在它的 baseUrl 里。
+    const request = { method: 'POST', path: leaf.kind === 'anthropic-messages' ? path.replace(/^\/v1(?=\/)/, '') : path, search, headers: { ...headers, 'content-type': 'application/json' }, body: Buffer.from(payload) };
+    const handle = { destroy: () => stop.abort() };
+    gone.request = handle;
+    this.active.add(handle);
+    const timer = this.timers.set(() => stop.abort(), this.limits.headersMs);
+    let response;
+    try { response = await this.callSource(leaf, request, { signal: stop.signal, overrideModel: member.model }); } catch (error) {
+      if (!gone.value) { this.cooldowns.set(leafKey(leaf), COOLDOWN.fail, message(error)); this.log(`叶子 ${leaf.id} 连不上或没有回应：${message(error)}`); }
+      return gone.value ? { gone: true } : {};
+    } finally { this.timers.clear(timer); this.active.delete(handle); }
+    const drop = () => { response.body?.cancel().catch(() => {}); };
+    if (gone.value) { drop(); return { gone: true }; }
+    if (stop.signal.aborted) { drop(); this.cooldowns.set(leafKey(leaf), COOLDOWN.fail, '等响应头超时'); return {}; }
+    const answer = Object.fromEntries(response.headers), verdict = classify(response.status, answer, this.now());
+    if (verdict.forward) {
+      this.active.add(handle);
+      res.writeHead(response.status, { ...stripHeaders(answer), ...this.diagnostics(leaf, member, tier) });
+      res.flushHeaders();
+      if (response.body) pipeline(Readable.fromWeb(response.body), res).catch(() => {}).finally(() => this.active.delete(handle));
+      else { res.end(); this.active.delete(handle); }
+      return { forwarded: true, status: response.status };
+    }
+    const reason = `HTTP ${response.status}`;
+    if (verdict.pool) this.cooldowns.set(poolKey(member), verdict.pool, reason); else this.cooldowns.set(leafKey(leaf), verdict.leaf, reason);
+    const stored = response.body ? await collect(Readable.fromWeb(response.body), this.limits.failureBody, this.limits.failureBodyMs, this.timers) : Buffer.alloc(0);
+    return gone.value ? { gone: true } : { failure: stored && { status: response.status, headers: answer, body: stored } };
+  }
+
+  attemptService({ res, gone, rest, body, headers, leaf, member, tier }) {
     return new Promise(resolve => {
       let target;
       try { target = new URL(upstreamUrl(leaf, rest)); } catch { resolve({}); return; }
