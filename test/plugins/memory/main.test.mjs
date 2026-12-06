@@ -835,6 +835,18 @@ test('共享调用的 recall 有可停止的执行边界：灾难性回溯的正
   assert.equal((await mini1.call('recall', { pattern: 'lru', project: CK }, remote)).matches, 1);
 });
 
+test('共享 recall 的真实 VM 中止灾难性回溯并报告 recall_too_costly', { timeout: 15_000 }, async t => {
+  const mini1 = fixture(t);
+  // 累计时钟不消耗预算，只有真实 VM 的执行超时能拒绝这个匹配。
+  await mini1.start({ regexMs: 100, clock: () => 0 });
+  const ck = sessionFor(mini1, '会话-ck', CK, 'ck');
+  await mini1.call('note', { text: `${'a'.repeat(40)}b` }, ck);
+  await shareOn(mini1, [CK, 'company-knowledge']);
+  await assert.rejects(mini1.call('recall', { pattern: '(a+)+$', project: CK }, remote), {
+    code: 'recall_too_costly',
+  });
+});
+
 test('累计匹配预算按单调时钟：多批各自都能完成、合计达到预算就停，不再给后续批次额外时间', async t => {
   const mini1 = fixture(t);
   mkdirSync(join(mini1.state, memoryRel(CK)), { recursive: true });
