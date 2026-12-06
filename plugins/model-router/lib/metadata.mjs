@@ -4,7 +4,8 @@ import { eligibleTiers } from './policy.mjs';
 
 export const METADATA = { ttlMs: 5 * 60_000, retryMs: 15_000, concurrency: 4 };
 const message = error => String(error?.message ?? error).slice(0, 200);
-export const identityOf = leaf => `${leaf.kind}\0${leaf.url}\0${leaf.stamp ?? ''}`;
+// Source 叶子没有地址：以记录 ID 与配置序号（stamp）为身份。
+export const identityOf = leaf => `${leaf.kind}\0${leaf.origin === 'source' ? `source:${leaf.id}` : leaf.url}\0${leaf.stamp ?? ''}`;
 
 // 组在某接口下的上限，两个字段各自独立：候选成员（忽略冷却，含暂时离线但同身份已有缓存的叶子）里只要有在线成员还没有该字段的值
 // （在途、失败或上游没给），就省略该字段，免得小窗口成员未知时被别的成员提前公布出偏大的值；否则取已知值的最小，都未知也省略。

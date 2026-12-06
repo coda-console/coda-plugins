@@ -42,16 +42,17 @@ const OUTPUT = ['max_output_tokens', 'max_completion_tokens', 'max_tokens', 'max
 // 按优先顺序取第一个正的安全整数；无效值往后回退。
 const positive = (item, names) => names.map(name => item[name]).find(value => Number.isSafeInteger(value) && value > 0);
 
+// `headers`：给了就整个替换占位头（Source 的真实鉴权头，持有机自己用）。
 // 返回 `{ models, complete }`：models 是按 id 去重的 Map<id, { context_length?, max_output_tokens? }>，不截断个数（单页字节数与页数上限已界定内存）；
 // complete 为 false 表示 Anthropic 分页没翻完（到页数上限仍 has_more，或 has_more 却没有合法 last_id：缺失、空串或与上一页相同）。失败抛 Error（消息里没有上游的头或正文）。
-export async function fetchModels(leaf, { fetch = globalThis.fetch, timers = { set: setTimeout, clear: clearTimeout }, limits = {}, signal } = {}) {
+export async function fetchModels(leaf, { fetch = globalThis.fetch, timers = { set: setTimeout, clear: clearTimeout }, limits = {}, signal, headers } = {}) {
   const used = { fetch, timers, signal, limits: { ...LIMITS, ...limits } };
   const anthropic = leaf.kind === ANTHROPIC, base = upstreamUrl(leaf, anthropic ? '/v1/models' : '/models');
   const models = new Map();
   let after = null, complete = true;
   for (let page = 0; page < (anthropic ? used.limits.pages : 1); page++) {
     const url = anthropic ? `${base}?limit=${used.limits.pageSize}${after ? `&after_id=${encodeURIComponent(after)}` : ''}` : base;
-    const body = await getJson(url, HEADERS[leaf.kind], used);
+    const body = await getJson(url, headers ?? HEADERS[leaf.kind], used);
     if (!Array.isArray(body?.data)) throw new Error('响应里没有 data 列表');
     for (const item of body.data) {
       if (typeof item?.id !== 'string' || !item.id || item.id.length > POLICY_LIMITS.text || models.has(item.id)) continue;

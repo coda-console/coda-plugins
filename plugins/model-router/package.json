@@ -1,17 +1,18 @@
 {
   "name": "@coda-console/model-router",
   "id": "model-router",
-  "displayName": "模型路由",
-  "description": "把空间里的物理模型服务按逻辑模型组路由：本机三个逻辑模型服务，策略在各机之间无中心同步，叶子故障时自动换下一个",
+  "displayName": "模型管理与路由",
+  "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.1.4",
+  "version": "0.2.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
   "uses": {
     "coda/machine@1": ["read"],
-    "model-router/policy@1": ["read", "write"]
+    "model-router/policy@1": ["read", "write"],
+    "model-router/source@1": ["read", "invoke"]
   },
   "contributes": {
     "capabilities": ["save-policy"],
@@ -67,7 +68,7 @@
         "operations": {
           "status": {
             "safe": true,
-            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表（非密字段）、生效中的冷却项与最近的路由记录（至多 50 条）。",
+            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表与空间里全部 Sources 的摘要（非密字段）、生效中的冷却项与最近的路由记录（至多 50 条）。",
             "input": { "type": "object", "additionalProperties": false },
             "result": {
               "type": "object",
@@ -111,6 +112,34 @@
                     "additionalProperties": false
                   }
                 },
+                "sources": {
+                  "type": "array",
+                  "description": "空间里全部机器发布的 model-router/source@1（6 种协议；只有 OpenAI Chat / Responses、Anthropic 三种会作为路由叶子，其余只在这里出现）的非密摘要。逻辑组成员的 leafId 可以直接是其中的 recordId。",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "recordId": { "type": "string" },
+                      "id": { "type": "string" },
+                      "name": { "type": "string" },
+                      "protocol": { "type": "string" },
+                      "baseUrlHost": { "type": "string" },
+                      "authMode": { "enum": ["none", "configured"] },
+                      "models": { "type": "array", "items": { "type": "string" } },
+                      "capabilities": { "type": "array", "items": { "type": "string" } },
+                      "enabled": { "type": "boolean" },
+                      "keySet": { "type": "boolean" },
+                      "configRevision": { "type": "integer" },
+                      "owner": { "type": "string" },
+                      "location": { "type": "string" },
+                      "local": { "type": "boolean" },
+                      "offline": { "type": "boolean" },
+                      "ready": { "type": "boolean" },
+                      "lastError": { "type": "string" }
+                    },
+                    "required": ["recordId", "id", "name", "protocol", "baseUrlHost", "authMode", "models", "capabilities", "enabled", "keySet", "configRevision", "owner", "location", "local", "offline", "ready"],
+                    "additionalProperties": false
+                  }
+                },
                 "cooldowns": {
                   "type": "array",
                   "items": {
@@ -146,13 +175,13 @@
                   }
                 }
               },
-              "required": ["version", "groups", "leaves", "cooldowns", "recent"],
+              "required": ["version", "groups", "leaves", "sources", "cooldowns", "recent"],
               "additionalProperties": false
             }
           },
           "models": {
             "safe": true,
-            "description": "在被调用的节点上向一个物理叶子要它的型号名（以占位凭据 GET 叶子的模型列表，10 秒超时、响应体至多 4 MiB，Anthropic 分页至多 3 页）：只回去重、排序、至多 2000 个型号名，不回传任何头或正文。叶子不在本机的叶子表里回 not_found，叶子没有回答或回答不合规回 upstream_failed。",
+            "description": "在被调用的节点上向一个物理叶子要它的型号名（以占位凭据 GET 叶子的模型列表，10 秒超时、响应体至多 4 MiB，Anthropic 分页至多 3 页）：只回去重、排序、至多 2000 个型号名，不回传任何头或正文。leafId 也可以是空间里一条 Source 记录的 ID：本机的 Source 由本机去问，别的机器的转给持有机。物理叶子与 Source 都找不到回 not_found，叶子没有回答或回答不合规回 upstream_failed。",
             "input": {
               "type": "object",
               "properties": { "leafId": { "type": "string", "minLength": 1, "maxLength": 256 } },
@@ -248,14 +277,107 @@
         "permissions": {
           "read": { "title": "读取本机模型路由的同型号映射", "read": true, "operations": ["names"] }
         }
+      },
+      {
+        "name": "model-router/source@1",
+        "title": "模型路由上游连接",
+        "description": "本机模型路由的一条上游连接（Source）：一个 6 种协议之一的上游服务（OpenAI Responses / Chat、Anthropic Messages、Google Gemini、OpenRouter Decisions、vLLM-SR System One）。每条 Source 是持有它的那台机器上的一条记录，API Key 只存于持有机本地权限受限的文件（目录 0700、文件 0600），不进记录、不出这台机器；spec 与 status 只含非密摘要。",
+        "spec": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "title": "标识", "description": "单机唯一的稳定标识（字母、数字、- 与 _）。" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 100, "title": "名称" },
+            "protocol": { "type": "string", "enum": ["openai-responses", "openai-completions", "anthropic-messages", "google-gemini", "decisions", "system-one"], "title": "协议" },
+            "baseUrlHost": { "type": "string", "minLength": 1, "maxLength": 300, "title": "主机", "description": "上游地址的主机名（含端口），不含路径与凭据。" },
+            "authMode": { "type": "string", "enum": ["none", "configured"], "title": "鉴权", "description": "none 是免鉴权的本地服务，configured 是要带 API Key。" },
+            "models": { "type": "array", "maxItems": 200, "items": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": "静态配置的型号名；为空时标准协议由持有机去问上游。" },
+            "capabilities": { "type": "array", "maxItems": 4, "items": { "enum": ["text", "structured", "vision", "decision"] } },
+            "enabled": { "type": "boolean", "title": "启用" },
+            "keySet": { "type": "boolean", "title": "已设置 Key", "description": "持有机上是否存了 API Key（只是有没有，不含 Key）。" },
+            "configRevision": { "type": "integer", "minimum": 1, "description": "这条配置在持有机上的修改序号，每次保存加一。" }
+          },
+          "required": ["id", "name", "protocol", "baseUrlHost", "authMode", "models", "capabilities", "enabled", "keySet", "configRevision"],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "machine": { "type": ["string", "null"] },
+            "ready": { "type": "boolean", "description": "已启用，且免鉴权或已设置 Key。" },
+            "refreshedAt": { "type": "integer", "minimum": 0 },
+            "lastError": { "type": "string", "maxLength": 200, "description": "最近一次向上游探测型号失败的原因（不含 Key 与上游正文）；探测成功后消失。" }
+          },
+          "required": ["machine", "ready", "refreshedAt"],
+          "additionalProperties": false
+        },
+        "resource": { "columns": ["name", "protocol", "baseUrlHost", "enabled"], "symbol": "point.3.connected.trianglepath.dotted" },
+        "operations": {
+          "models": {
+            "safe": true,
+            "description": "这条 Source 可用的型号名：优先返回静态配置的型号；没有静态型号、已启用且是标准协议（OpenAI 两种、Anthropic）时，由持有机带着本机的 API Key 去 GET 上游的模型列表（10 秒超时、响应体至多 4 MiB），只回去重、排序、至多 2000 个型号名。不回传任何 Key、头或上游正文。origin 说明型号来自配置还是上游。记录不在本机回 not_found，上游没有回答或回答不合规回 upstream_failed。",
+            "input": { "type": "object", "additionalProperties": false },
+            "result": {
+              "type": "object",
+              "properties": {
+                "ids": { "type": "array", "maxItems": 2000, "items": { "type": "string" } },
+                "origin": { "enum": ["configured", "upstream"] }
+              },
+              "required": ["ids", "origin"],
+              "additionalProperties": false
+            }
+          },
+          "receipt": {
+            "safe": true,
+            "description": "按 requestId 查这条 Source 的一次直连回执（只含非密信息：型号、状态码、耗时与脱敏的错误）；没有或不属于这条 Source 回 null。回执只在内存里，至多保留最近 200 条，重启即清。",
+            "input": {
+              "type": "object",
+              "properties": { "requestId": { "type": "string", "minLength": 1, "maxLength": 128 } },
+              "required": ["requestId"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": { "receipt": { "type": ["object", "null"], "properties": { "requestId": { "type": "string" }, "sourceId": { "type": ["string", "null"] }, "recordId": { "type": "string" }, "owner": { "type": ["string", "null"] }, "protocol": { "type": ["string", "null"] }, "configRevision": { "type": ["integer", "null"] }, "requestedModel": { "type": ["string", "null"] }, "actualModel": { "type": ["string", "null"] }, "status": { "type": ["integer", "null"] }, "latencyMs": { "type": "integer", "minimum": 0 }, "error": { "type": ["string", "null"] }, "at": { "type": "integer" } }, "additionalProperties": false } },
+              "required": ["receipt"],
+              "additionalProperties": false
+            }
+          },
+          "recent-receipts": {
+            "safe": true,
+            "description": "这条 Source 最近的直连回执，新的在前（默认 20 条，至多 100）。",
+            "input": {
+              "type": "object",
+              "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 100 } },
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": { "receipts": { "type": "array", "maxItems": 100, "items": { "type": "object", "properties": { "requestId": { "type": "string" }, "sourceId": { "type": ["string", "null"] }, "recordId": { "type": "string" }, "owner": { "type": ["string", "null"] }, "protocol": { "type": ["string", "null"] }, "configRevision": { "type": ["integer", "null"] }, "requestedModel": { "type": ["string", "null"] }, "actualModel": { "type": ["string", "null"] }, "status": { "type": ["integer", "null"] }, "latencyMs": { "type": "integer", "minimum": 0 }, "error": { "type": ["string", "null"] }, "at": { "type": "integer" } }, "required": ["requestId", "sourceId", "recordId", "owner", "protocol", "configRevision", "requestedModel", "actualModel", "status", "latencyMs", "error", "at"], "additionalProperties": false } } },
+              "required": ["receipts"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "streams": {
+          "direct": {
+            "description": "固定直连这条 Source 的上游：请求路径是协议的路径后缀（如 /chat/completions、/models/<型号>:generateContent），查询串转发（key 查询参数一律剥离）。默认是评测直连：可带 ?requestId=... 指定回执编号（不转发给上游），结果落进可按 requestId 查询的回执。带 ?mode=route 时是别的机器的日常路由复用这条流：mode 与 requestId 都不转发、不校验 requestId，也不写评测回执。单次执行，不重试、不回退，也不碰日常路由的冷却；上游的状态码、内容类型与响应流原样透传。",
+            "shape": "http",
+            "subprotocol": "model-router-upstream/1",
+            "input": { "type": "object", "additionalProperties": false }
+          }
+        },
+        "permissions": {
+          "read": { "title": "查看本机模型路由的上游连接（非密摘要）、它们的型号名与直连回执", "read": true, "operations": ["models", "receipt", "recent-receipts"] },
+          "invoke": { "title": "固定直连调用本机的模型来源（单次执行，不回退）", "read": true, "streams": ["direct"] }
+        }
       }
     ],
-    "protocolImplementations": ["model-router/policy@1", "model-router/models@1"],
+    "protocolImplementations": ["model-router/policy@1", "model-router/models@1", "model-router/source@1"],
     "directoryViews": ["manage"],
     "views": [
       {
         "id": "manage",
-        "title": "模型路由",
+        "title": "模型管理与路由",
         "entry": "view/index.html",
         "in": ["page"],
         "icon": "arrow.triangle.branch",

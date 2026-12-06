@@ -315,7 +315,7 @@ test('物理叶子表：首次拉取失败按退避自动重读，成功后整�
   h.services.state.fail = false;
   timers.fire(1000);
   await waitFor(async () => (await h.call('status', {})).leaves.length === 1, '重读成功后换上新表');
-  assert.equal(timers.list.filter(timer => timer.live).length, 0);   // 成功后不再排重读
+  assert.equal(timers.list.filter(timer => timer.live && timer.ms !== 30_000).length, 0);   // 成功后不再排重读（30 秒的是机器记录的周期重读）
   h.services.state.fail = true;
   h.services.change([leaf(2, 'http://127.0.0.1:1/v1')]);
   await settle();
