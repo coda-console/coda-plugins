@@ -87,8 +87,9 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 /* 和好友之间的借用：榜单行展开后的「借用」块、「我」卡片底部的小字、型号明细里借用的行 */
 .lend { display: flex; flex-direction: column; gap: 6px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); }
 .lend-title { font-size: .8em; color: var(--coda-secondary, #6e6e73); }
-.lend-row { display: grid; grid-template-columns: auto 1fr auto; column-gap: 8px; row-gap: 1px; align-items: baseline; font-size: .9em; }
-.lend-row > .num { white-space: nowrap; }
+.lend-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 8px; row-gap: 1px; align-items: baseline; font-size: .9em; }
+.lend-row > .num { min-width: 0; text-align: right; }
+.lend-row > .num .part { white-space: nowrap; }
 .lend-row .note { grid-column: 2 / 4; min-width: 0; font-size: .85em; color: var(--coda-secondary, #6e6e73); overflow-wrap: anywhere; }
 .dir { font-size: .85em; font-weight: 600; padding: 0 5px; border-radius: 4px; white-space: nowrap; }
 .dir.in, .btag.in { color: var(--coda-green, #34c759); background: color-mix(in srgb, var(--coda-green, #34c759) 14%, transparent); }
