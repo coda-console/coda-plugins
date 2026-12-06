@@ -682,6 +682,21 @@ test('借用：执行记录没报型号的不写 unknown，只列认得出的型
   assert.equal(page.all(n => n.attrs?.class === 'lend-hint').length, 0);
 });
 
+test('借用：借用行的金额和榜单行同一种写法：全部计价「≈ $x」，部分未计价「≈ $x · <Token> 未计价」，全部未计价「未计价」', async t => {
+  const map = lendingMap([{ local: true, status: { lent: [], borrowed: [
+    { providerId: RUNTIME, authorizationId: 'all', friend: B, agent: 'claude', title: '全计价', available: true },
+    { providerId: RUNTIME, authorizationId: 'part', friend: B, agent: 'claude', title: '部分', available: true },
+    { providerId: RUNTIME, authorizationId: 'none', friend: B, agent: 'claude', title: '没型号', available: true }] } }]);
+  const run = (grant, usage) => ({ providerId: RUNTIME, executionId: `p-${grant}-${Math.random()}`, authorizationId: grant, startedAt: DAY + 1000, endedAt: DAY + 2000, state: 'completed', usage });
+  const [body] = lendingParts(lendingBody([run('all', { asked: 'opus', input: 100 }), run('part', { asked: 'opus', input: 100 }), run('part', { input: 40 }), run('none', { input: 30 })], map, { now: NOW }));
+  const { page } = await open(t, friendsOf({ owner: X.id, location: X.name, local: true, id: 'lending-price', version: '1', spec: { record: 'lending', body } }));
+  page.all(n => n.attrs?.class?.startsWith('row'))[1].children[0].fire('click');
+  const lines = Object.fromEntries(page.all(n => n.attrs?.class === 'lend-row').map(n => [n.children[3].textContent.split(' · ')[0], n.children[2].textContent]));
+  assert.equal(lines['全计价'], '100 · ≈ $0.10 · 1 回合');
+  assert.equal(lines['部分'], '140 · ≈ $0.10 · 40 未计价 · 2 回合');
+  assert.equal(lines['没型号'], '30 · 未计价 · 1 回合');
+});
+
 test('借用：没有借用记录时页面和以前一样，没有借用块、没有小字、型号明细没有借用行', async t => {
   const { page } = await open(t, friendsOf());
   assert.deepEqual(texts(page, 'mine-lend num'), []);

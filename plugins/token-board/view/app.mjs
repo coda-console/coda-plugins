@@ -58,6 +58,8 @@ function money(n) {
   return n > 0 ? '<$0.01' : '$0';
 }
 const approx = n => `≈ ${money(n)}`;
+// 金额：全部查得到价写「≈ $x」，全部查不到写「未计价」，部分查不到写「≈ $x · <Token> 未计价」（榜单行与借用行同一种写法）。
+const worthOf = c => (!c.unpricedTokens ? approx(c.cost) : c.unpricedTokens >= c.totalTokens ? '未计价' : `${approx(c.cost)} · ${tokens(c.unpricedTokens)} 未计价`);
 const hasPrice = model => Object.hasOwn(prices, model);
 const clock = at => { const d = new Date(at); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 
@@ -275,7 +277,7 @@ function lendLine(dir, label, line) {
   const note = [shown(line.title || line.agent || 'Agent'), ...line.models.filter(model => model !== 'unknown').slice(0, 2).map(model => shown(shortModel(model)))].join(' · ');
   const quota = dir === 'out' ? quotaOf(line.quota) : null;
   return h('div', { class: 'lend-row' }, h('span', { class: `dir ${dir}` }, label), h('span'),
-    h('span', { class: 'num secondary' }, `${tokens(line.totalTokens)} · ${line.unpricedTokens ? '未计价' : approx(line.cost)} · ${count(line.turns)} 回合`),
+    h('span', { class: 'num secondary' }, `${tokens(line.totalTokens)} · ${worthOf(line)} · ${count(line.turns)} 回合`),
     h('span', { class: 'note' }, note, quota ? [' · ', quota] : null));
 }
 const PARTIAL = '借用记录太多没读全，数字可能偏少。';
@@ -332,7 +334,7 @@ function leaderboard({ friends, entries, unshared }, colors) {
 }
 
 // 榜单行的副行：有查不到价的 Token 时写明；全部查不到价，金额位置写「未计价」。
-const rowNote = e => [!e.unpricedTokens ? approx(e.cost) : e.unpricedTokens >= e.totalTokens ? '未计价' : `${approx(e.cost)} · ${tokens(e.unpricedTokens)} 未计价`, `${count(e.turns)} 回合`].join(' · ');
+const rowNote = e => [worthOf(e), `${count(e.turns)} 回合`].join(' · ');
 
 // 点一行：展开或收起明细，同时突出这个人的线（再点一次取消）；颜色是图上这条线的颜色，不在图上的没有。
 function entry(e, color) {
