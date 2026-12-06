@@ -33,15 +33,17 @@ const git = args => execFileSync('git', args, { encoding: 'utf8', timeout: 30_00
 const tryGit = args => { try { return git(args); } catch { return null; } };
 
 // The reviewer chosen for the run (simple.bpmn's `reviewer`), else the most specific row whose levels all equal the
-// session's: `*`, then agent, agent|model, agent|model|effort.
-const reviewers = json('REVIEWERS', {}), session = json('SESSION', null), picked = json('REVIEWER', null);
+// session's: `*`, then agent, agent|model, agent|model|effort. A row names the author's agent by its implementation ID
+// (`coda-agent-match`), the session's being `github.event.coda.sessionAgentImpl` (SESSION_AGENT_IMPL): its combination
+// (SESSION) names the instance by its reference.
+const reviewers = json('REVIEWERS', {}), session = json('SESSION', null), impl = process.env.SESSION_AGENT_IMPL || null, picked = json('REVIEWER', null);
 const levels = key => key === '*' ? 0 : key.split('|').length;
 const row = picked ? null : Object.keys(reviewers).filter(key => {
   if (key === '*') return true;
   const [agent, model, effort] = key.split('|');
-  return agent === session?.agent && (!model || model === session?.model) && (!effort || effort === session?.effort);
+  return agent === impl && (!model || model === session?.model) && (!effort || effort === session?.effort);
 }).sort((a, b) => levels(b) - levels(a))[0];
-if (!picked && !row) fail(`评审组合里没有适用于${session?.agent ? `「${[session.agent, session.model, session.effort].filter(Boolean).join(' · ')}」` : '这个会话'}的一行`);
+if (!picked && !row) fail(`评审组合里没有适用于${impl ? `「${[impl, session?.model, session?.effort].filter(Boolean).join(' · ')}」` : '这个会话'}的一行`);
 const reviewer = picked ?? reviewers[row];
 
 // What is reviewed: the event's pull request, or the explicit PR used to key this manual run before it started; none for a
@@ -167,7 +169,7 @@ const prompt = fill('review.md', {
 const promptFile = join(mkdtempSync(join(process.env.RUNNER_TEMP || '/tmp', 'review-')), 'prompt.md');
 writeFileSync(promptFile, prompt);
 const launch = foreign ? { agent: reviewer.agent, model: reviewer.model, effort: reviewer.effort } : reviewer;
-const args = ['--agent', launch.agent, ...(launch.agentTarget ? ['--agent-target', launch.agentTarget] : []), ...['model', 'effort', 'mode'].flatMap(k => launch[k] ? [`--${k}`, launch[k]] : []),
+const args = ['--agent', launch.agent, ...['model', 'effort', 'mode'].flatMap(k => launch[k] ? [`--${k}`, launch[k]] : []),
   ...Object.entries(launch.options ?? {}).flatMap(([id, value]) => ['--option', `${id}=${value}`]), '--commit', foreign ? base : head, '--title', `交叉评审 ${named}`, '--prompt-file', promptFile];
 let result;
 // Somebody else's pull request is reviewed on its base commit, which Coda finds in the project's local repository and does not
@@ -204,7 +206,10 @@ try {
   }
 } catch {}
 const prose = (block ? reply.slice(0, block.index) + reply.slice(block.index + block[0].length) : reply).trim();
-const who = [reviewer.agent, reviewer.model, reviewer.effort].filter(Boolean).join(' · ');
+// The reviewer as a person reads it: its instance's name (`coda resources explain`, its field `title`), else its reference.
+const explained = spawnSync('coda', ['resources', 'explain', reviewer.agent], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const title = explained.status === 0 ? /^\s+title\s+(.+)$/m.exec(explained.stdout)?.[1].trim() : null;
+const who = [title ?? reviewer.agent, reviewer.model, reviewer.effort].filter(Boolean).join(' · ');
 // Not finished fails a pull request's review; a commit's caller is told so instead (INCOMPLETE), the step succeeding: a
 // review that keeps not finishing is no failing node of the caller's run.
 if (result.status !== 0 || findings === null) {

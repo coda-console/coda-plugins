@@ -55,7 +55,6 @@ export const fail = ({ result, fields }) => {
 export const agentArgs = ({ options = {}, ...chosen }) => {
   const args = [];
   for (const key of ['agent', 'model', 'effort', 'mode']) if (chosen[key]) args.push(`--${key}`, chosen[key]);
-  if (chosen.agentTarget) args.push('--agent-target', chosen.agentTarget);
   for (const [id, value] of Object.entries(options)) args.push('--option', `${id}=${value}`);
   return args;
 };

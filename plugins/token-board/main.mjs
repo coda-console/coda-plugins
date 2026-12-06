@@ -68,6 +68,9 @@ function recordIdOf(key, author, kind) {
   return old?.kind === kind ? old.id : null;
 }
 
+// 曲线的用量内容有没有变：只比窗口里的槽。窗口随时间滚动，上一份滚出窗口的旧槽不算变；窗口起点以前的不比，其余槽的内容不同（含新增）才算。
+const usageChanged = (prev, next) => JSON.stringify(Object.fromEntries(Object.entries(prev?.slots ?? {}).filter(([at]) => Number(at) >= next.windowStart))) !== JSON.stringify(next.slots);
+
 let running = null;
 
 export function activate(coda, { fetch = globalThis.fetch } = {}) {
@@ -134,6 +137,7 @@ class Board {
     this.friends = [];           // 好友网关给的好友作者
     this.mirror = new Map();     // 镜像来的签名记录的全集：`<作者>\0<kind>` → 这一批的 spec
     this.debounce = null;
+    this.lendingPending = false;   // 上次读借用记录遇到瞬时错误没读到：曲线下一分钟即使用量没变也补读一次
     this.lending = [];           // 这台的借用记录体（lib/lending.mjs 的 lendingParts）；没有借用或读不到是空的
   }
 
@@ -314,7 +318,10 @@ class Board {
         await this.refreshSource();
         const gateway = await this.gateway(), now = Date.now();
         const buckets = await this.ownRows(gateway, now - CURVE_HOURS * 3_600_000, now + 1);
-        this.local.set(`${TODAY_CURVE_KIND}\0${this.sourceId}`, this.usageSpec(TODAY_CURVE_KIND, this.sourceId, buildTodayBody(buckets, { now }), gateway?.status.author ?? null));
+        const key = `${TODAY_CURVE_KIND}\0${this.sourceId}`, body = buildTodayBody(buckets, { now });
+        // 本机用量有变化（刚结束了一轮）、或上次没读到，就先把借用记录读到最新，两者经下面同一次 project 写进目录；没变化不翻页读执行记录。
+        if (usageChanged(this.local.get(key)?.body, body) || this.lendingPending) this.lendingPending = !await this.refreshLending();
+        this.local.set(key, this.usageSpec(TODAY_CURVE_KIND, this.sourceId, body, gateway?.status.author ?? null));
       } catch (e) { console.error('Token 消耗榜算不出曲线：', message(e)); }
       await this.project();
     });
@@ -410,8 +417,9 @@ class Board {
 
   // 借用：本机的借用执行记录翻页读全，对着各台好友插件写的借用对照汇总。没有 executions 权限组、好友插件没装（协议不在、读不到）时没有借用；
   // 别的读失败留着上一份。对不上好友的一条也没有时不写这条记录，页面就和没有借用时一样。
+  // 返回有没有读成：读完或确认没有借用能力是 true，瞬时错误没读到是 false。
   async refreshLending() {
-    if (this.stopped) return;
+    if (this.stopped) return true;
     const facts = [];
     let entries, complete = false;
     try {
@@ -425,12 +433,13 @@ class Board {
       }
       entries = await this.coda.list(LENDING_KIND);
     } catch (e) {
-      if (NO_GATEWAY.has(e?.code)) this.lending = [];
-      else console.error('Token 消耗榜读不到借用记录：', message(e));
-      return;
+      if (NO_GATEWAY.has(e?.code)) { this.lending = []; return true; }
+      console.error('Token 消耗榜读不到借用记录：', message(e));
+      return false;
     }
     if (!complete) console.error(`Token 消耗榜的借用执行记录超过 ${MAX_EXECUTION_PAGES * 50} 条，没读全：页面标出数字可能偏少、额度未知`);
     this.lending = lendingParts(lendingBody(facts, lendingMap(entries), { now: Date.now(), complete }));
+    return true;
   }
 
   // ——— 发布与撤回（一次一件，按顺序做） ———
@@ -446,7 +455,7 @@ class Board {
     // 关着分享、索引里还有发布过的记录：上次没撤完，再撤一次（排了队的等续签之后能确认）。
     if (!this.share && this.published.size) await this.withdraw();
     await this.sync();
-    await this.serial(async () => { await this.refreshLending(); await this.project(); });
+    await this.serial(async () => { if (await this.refreshLending()) this.lendingPending = false; await this.project(); });
     this.refreshPrices();   // 两路独立刷新，不等网络、不拖住后面的订阅
     this.refreshModelsDevPrices();
   }

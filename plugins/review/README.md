@@ -57,6 +57,8 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 
 4.3.0 PR 地址不再写死 `github.com`：公网和私有部署的 GitHub Enterprise 都按 PR 地址里的主机处理。地址只认标准的 `https://<主机>/<owner>/<repo>/pull/<编号>`（主机须是带点的域名，不接受 http、用户信息、端口、查询参数、片段、末尾斜线或编号后的多余部分），各脚本统一用 `parsePrUrl` 解析；`gh api` 与 GraphQL 都显式带 `--hostname`，删分支的 Git 远程用 PR 所在主机，手动发起的 `coda:key` 也含主机（小写），不同主机上同名仓库的同号 PR 是不同的运行。查作者时 `GH_REPO` 在 `github.com` 上仍是 `owner/repo`，其他主机是 `主机/owner/repo`。源仓库名含 `.` 或 `..` 段的不再删分支。
 
+5.0.0 需要 coda 后端支持 Agent 实例引用（[Coda #3285](https://github.com/coda-console/coda/issues/3285)），即插件 API Level 62（清单 `engines.coda: 62`，Level 61 及更早的后端不会装上这一版）：评审方的 `agent` 是实例引用 `coda://agents/<UUID>`，不再传 `coda-agent --agent-target`；按作者会话匹配评审组合时用 `github.event.coda.sessionAgentImpl`（实现 ID），行键照旧写实现 ID；摘要与 PR 评论里的评审方显示实例的名字（`coda resources explain` 的 `title`）。
+
 设置按「本目录 > 本机插件设置 > 默认值」取值，目录覆盖适用于该目录所有会话的 PR。同仓库登记为不同目录、不同机器上的目录各自配置；空间批量修改时才一起改。Tag 只决定插件在哪些目录启用，不增加设置层。
 目标分支不支持会话或单次运行覆盖。运行开始时读取设置，新设置不改变正在运行的这一轮；重跑或原地恢复时重新读取。
 
