@@ -201,6 +201,18 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 - **命令**。用 `coda self agents.targets` 列资源，`coda self agents.list` 读授权。授出用 `coda self agents.grant '{"agent":"<资源 UUID>","subject":{"kind":"rootAuthor","key":"ed25519:…"},"label":"审阅"}'`。跨机修改和撤销用 `agents.edit` 和 `agents.revoke`，传列表项的 `agent`、`grant` 与 `holder`。旧的本机好友机器授权仍支持 `machine` 参数。
 - **来访与撤权**。好友可经已互认的入口机访问同空间资源。入口宿主认证好友并单跳委托给实际持有机。经不同入口到达的同一根身份共用该授权、轮次额度及已绑定的隔离会话。持有机落盘撤权后拒绝新连接、开轮和执行回查，关闭在用连接并清理对应的隔离状态。清理失败会列出原因并重试。
 
+### 分享剩余额度
+
+出借授权可以向好友分享这个 Agent 的剩余套餐额度。
+
+- **开关**。授出或修改时勾选「向好友分享剩余额度」，对应 `shareQuota`，默认关闭，和轮次额度各管各的。命令行传 `agents.grant` / `agents.edit` 的 `shareQuota`（布尔值），修改时只传它也能保存。授权列表里开了的授权标「已分享剩余额度」。
+- **脱敏范围**。好友只拿到状态、观测时间，以及各窗口的名称、剩余比例和重置时间，不含 `accountId`、邮箱、外账号 `identity`、CLI 版本、按钮和上游错误文案。出借机只读本机已有的 `coda/agent-quota@1` 与 `coda/resource@1` 缓存，不会远程触发出借机上的 CLI 采样。过了重置点的窗口显示「未知」，不当满也不当空。Codex 隔离入口没有 ChatGPT 登录额度，当前不适用，答「不提供额度」。
+- **验权与委托**。授权须开启 `shareQuota`，由实际持有机复验好友身份。经同空间另一台入口机访问时，入口机单跳委托给持有机，身份与授权在持有机重新核对。已撤销、没开分享或不是被授权好友的请求一律拒绝。
+- **借用侧的两处入口**，读的是同一份缓存：
+  - 好友详情的「借入的 Agent」：列出这位好友借给本机的目标，显示名称、底层 Agent 与可用状态。没开分享的写「未分享额度」，开了的显示各窗口的剩余百分比、进度条和本地时区的重置时间，以及上次观测时间。好友离线或超时时保留上次读数并提示刷新失败。「刷新」按钮不看冷却，立即向出借方重读；打开详情时，开了分享却还没读过的目标会在后台读一次。
+  - 资源看板的「好友借用」资源组：每个开了分享的借入目标一项，随借用方的空间同步，不写 `identity`、登录入口和按钮。
+- **刷新节奏**。目录里出现目标、借用执行结束（读本机 `coda/usage@1` 的借用执行）时按冷却自动刷新，手动刷新不受冷却限制；每次请求有时限。目标从目录消失、关了分享或出借方拒绝时，读数立即清掉。
+
 ### 升级到 Core 58
 
 Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权号。有隔离运行时的 Agent 可直接在选择器里新开借用会话。旧壳会话的历史仍可在项目机查看，快捷预设需重新选择真实 Agent。
@@ -233,7 +245,7 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 ## 权限与数据边界
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
-- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）与 `lend`（好友桥开六条流、撤权时 `forget`）。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
+- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）与 `lend`（好友桥开六条流、撤权时 `forget`）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/usage@1` 的 `executions`（借用侧读本机的借用执行记录，决定何时刷新额度）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
 - 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。
