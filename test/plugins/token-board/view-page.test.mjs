@@ -594,7 +594,7 @@ test('借用：「我」卡片底部一行借入、借出；展开好友那行�
   assert.ok(lines[0].startsWith('TA 借给我') && lines[0].includes('500') && lines[0].includes('2 回合') && lines[0].includes('Claude'));
   assert.ok(lines[1].startsWith('我借给 TA') && lines[1].includes('200') && lines[1].includes('额度 1/20 轮') && lines[1].includes('累计 1/100 轮'), lines[1]);
   assert.equal(page.all(n => n.attrs?.class === 'qbar', friendBlock).length, 1);
-  assert.match(friendBlock.textContent, /TA 借给我的记在我名下/);
+  assert.equal(page.all(n => n.attrs?.class === 'lend-hint', friendBlock).length, 0, '读全了不写说明小字');
   rows[0].children[0].fire('click');
   const mineBlock = page.all(n => n.attrs?.class === 'lend')[0];
   assert.deepEqual(page.all(n => n.attrs?.class?.startsWith('dir'), mineBlock).map(n => n.textContent.split(' ')[0]), ['借自', '借给']);
@@ -667,6 +667,19 @@ test('借用：没读全、这个时间窗里又没有借用时，「我」卡�
   assert.match(texts(page, 'mine-lend num')[0], /没读全/);
   for (const row of page.all(n => n.attrs?.class?.startsWith('row'))) row.children[0].fire('click');
   assert.equal(page.all(n => n.attrs?.class === 'lend').length, 0);
+});
+
+test('借用：执行记录没报型号的不写 unknown，只列认得出的型号；展开「我」卡片底部的明细也没有说明小字', async t => {
+  const map = lendingMap([{ local: true, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: B, agent: 'claude', title: 'Antigravity', available: true }] } }]);
+  const facts = [{ providerId: RUNTIME, executionId: 'u-1', authorizationId: 'a', startedAt: DAY + 1000, endedAt: DAY + 2000, state: 'completed', usage: { input: 900 } },
+    { providerId: RUNTIME, executionId: 'u-2', authorizationId: 'a', startedAt: DAY + 1000, endedAt: DAY + 2000, state: 'completed', usage: { asked: 'opus', input: 10 } }];
+  const [body] = lendingParts(lendingBody(facts, map, { now: NOW }));
+  const { page } = await open(t, friendsOf({ owner: X.id, location: X.name, local: true, id: 'lending-unknown', version: '1', spec: { record: 'lending', body } }));
+  page.all(n => n.attrs?.class?.startsWith('row'))[1].children[0].fire('click');
+  const note = page.all(n => n.attrs?.class === 'note')[0].textContent;
+  assert.ok(note.startsWith('Antigravity') && !note.includes('unknown'), note);
+  page.all(n => n.tag === 'button' && n.attrs?.class === 'mine-lend num')[0].fire('click');
+  assert.equal(page.all(n => n.attrs?.class === 'lend-hint').length, 0);
 });
 
 test('借用：没有借用记录时页面和以前一样，没有借用块、没有小字、型号明细没有借用行', async t => {

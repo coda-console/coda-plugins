@@ -271,14 +271,14 @@ function quotaOf(quota) {
   return h('span', { class: 'quota' }, parts.join(' · '), known ? h('span', { class: share > 0.7 ? 'qbar low' : 'qbar' }, fill) : null);
 }
 function lendLine(dir, label, line) {
-  const note = [shown(line.title || line.agent || 'Agent'), ...line.models.slice(0, 2).map(model => shown(shortModel(model)))].join(' · ');
+  // 执行记录没报型号的记成 unknown：说明里只列认得出的型号。
+  const note = [shown(line.title || line.agent || 'Agent'), ...line.models.filter(model => model !== 'unknown').slice(0, 2).map(model => shown(shortModel(model)))].join(' · ');
   const quota = dir === 'out' ? quotaOf(line.quota) : null;
   return h('div', { class: 'lend-row' }, h('span', { class: `dir ${dir}` }, label), h('span'),
     h('span', { class: 'num secondary' }, `${tokens(line.totalTokens)} · ${line.unpricedTokens ? '未计价' : approx(line.cost)} · ${count(line.turns)} 回合`),
     h('span', { class: 'note' }, note, quota ? [' · ', quota] : null));
 }
 const PARTIAL = '借用记录太多没读全，数字可能偏少。';
-const SELF_HINT = '借来的已计入我的总数，花的是好友的账号；借给好友的计入好友的总数。';
 let lendOpen = false;   // 「我」卡片底部的借用明细展开没有
 // 按好友逐条：借自谁、借给谁，每条授权一行。
 const byFriendLines = () => [...lending.friends].flatMap(([friend, { in: inn, out }]) => [
@@ -288,18 +288,17 @@ const byFriendLines = () => [...lending.friends].flatMap(([friend, { in: inn, ou
 // 每条授权一行。没有借用不画。
 function lendBlock(e) {
   if (!lending) return null;
-  let rows, hint;
+  let rows;
   if (e.self) {
     if (selves.size > 1) return null;   // 几个本人身份分不出借用归谁：按好友的明细在「我」卡片底部展开
     rows = byFriendLines();
-    hint = SELF_HINT;
   } else {
     const mine = lending.friends.get(e.author);
     rows = mine ? [...mine.in.map(line => lendLine('in', 'TA 借给我', line)), ...mine.out.map(line => lendLine('out', '我借给 TA', line))] : [];
-    hint = 'TA 借给我的记在我名下，我借给 TA 的记在 TA 名下。';
   }
   if (!rows.length) return null;
-  return h('div', { class: 'lend' }, h('div', { class: 'lend-title' }, '借用'), rows, h('p', { class: 'lend-hint' }, lending.incomplete ? `${hint}${PARTIAL}` : hint));
+  // 没有说明小字；只有执行记录没读全时写一句。
+  return h('div', { class: 'lend' }, h('div', { class: 'lend-title' }, '借用'), rows, lending.incomplete ? h('p', { class: 'lend-hint' }, PARTIAL) : null);
 }
 // 「我」卡片底部一行小字：借入、借出各多少，点开看按好友的明细（视图里各台的借用合在一起，不分本人身份）；没读全时另写一句。
 // 没有借用、也不是没读全时整行不出现。
@@ -313,7 +312,7 @@ function mineLending() {
     out.totalTokens || out.turns ? h('span', {}, `借给 ${count(out.friends)} 位好友 `, h('b', {}, tokens(out.totalTokens)), '（计入好友）') : null];
   return h('div', {},
     h('button', { class: 'mine-lend num', 'aria-expanded': lendOpen ? 'true' : 'false', onclick: () => { lendOpen = !lendOpen; render(); } }, summary, h('span', { class: 'chev', 'aria-hidden': 'true' }), partial),
-    lendOpen ? h('div', { class: 'lend open' }, byFriendLines(), h('p', { class: 'lend-hint' }, SELF_HINT)) : null);
+    lendOpen ? h('div', { class: 'lend open' }, byFriendLines()) : null);
 }
 
 // 好友页由好友插件提供；打不开（没装好友插件等）写在页脚。
