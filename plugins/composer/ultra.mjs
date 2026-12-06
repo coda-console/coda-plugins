@@ -4,7 +4,7 @@
 // 名单供委派的工作选 Agent。
 function line({ who, when }) {
   const options = who.options && Object.keys(who.options).length ? `options=${JSON.stringify(who.options)}` : null;
-  const fields = [`agent=${who.agent}`, who.agentTarget && `agentTarget=${who.agentTarget}`, who.model && `model=${who.model}`, who.effort && `effort=${who.effort}`, who.mode && `mode=${who.mode}`, options];
+  const fields = [`agent=${who.agent}`, who.model && `model=${who.model}`, who.effort && `effort=${who.effort}`, who.mode && `mode=${who.mode}`, options];
   return `- ${fields.filter(Boolean).join(' ')}${when ? `: ${when}` : ''}`;
 }
 
@@ -28,7 +28,7 @@ export function on(subagents) {
 function roster(subagents) {
   return subagents.length
     ? 'For any delegated work that needs an Agent (Coda spawn, or a workflow input that asks for one), pick it from this list by task ' +
-      `(pass agent/agentTarget/model/effort/mode/options). Your own agent only if no entry fits:\n${subagents.map(line).join('\n')}`
+      `(pass agent/model/effort/mode/options). Your own agent only if no entry fits:\n${subagents.map(line).join('\n')}`
     : 'Use your own agent and model for any delegated work that needs an Agent.';
 }
 export const OFF = 'The user turned off Ultra: its delegation-first role no longer applies; follow the usual execution and delegation instructions. ' +

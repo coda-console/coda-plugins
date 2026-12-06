@@ -95,6 +95,7 @@
         <coda:env name="REVIEWERS" value="=vars.review.reviewers" />
         <coda:env name="PRINCIPLES" value="=vars.review.principles" />
         <coda:env name="SESSION" value="=github.event.coda.session" />
+        <coda:env name="SESSION_AGENT_IMPL" value="=github.event.coda.sessionAgentImpl" />
         <coda:env name="PR" value="=pr.url" />
         <coda:env name="LAST" value="=review" />
         <coda:output name="decision" /><coda:output name="passed" /><coda:output name="changes" /><coda:output name="line" />

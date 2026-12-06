@@ -44,7 +44,7 @@ if (action === 'branch') {
   }
   const { pushed, lead, sources, leadChangesRequested } = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {};
   writeFileSync(statePath, JSON.stringify({ title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed },
-    ...configuredLead && { lead: lead ?? { threadId: env.CODA_THREAD_ID, selection: JSON.parse(env.LEAD_SESSION || 'null') },
+    ...configuredLead && { lead: lead ?? { threadId: env.CODA_THREAD_ID, selection: JSON.parse(env.LEAD_SESSION || 'null'), impl: env.LEAD_AGENT_IMPL || null },
       sources: sources ?? {}, leadChangesRequested } }));
   for (const [name, value] of Object.entries({ title: env.TITLE, goal: env.GOAL, base, branch })) output(name, value);
   process.exit(0);
@@ -73,7 +73,7 @@ const leadReason = (auto, signoff) => {
   const { responder, heterogeneousCheck: checked } = signoff;
   if (!responder) return '宿主未提供认证的签核答复者';
   if (responder.kind !== 'agent' || !state.lead.threadId || responder.threadId !== state.lead.threadId
-    || (responder.agent && responder.agent !== state.lead.selection?.agent)) return '签核答复者不是开工主会话';
+    || (responder.agent && responder.agent !== state.lead.impl)) return '签核答复者不是开工主会话';
   if (!checked.ok) return checked.reason;
   if (state.leadChangesRequested === signoff.head) return '签核退回的版本还有待修项';
   if ((state.overall && openMust(state.overall).length) || state.leadSnapshot.commits.some(sha => state.sources[sha]?.openMust)) return '还有未关闭的待修项';
@@ -140,10 +140,10 @@ const overallText = o => o.lost ? `没评成：调用 review-commit 没有成功
   : !o.report ? `没评成：${o.line}`
   : [o.line, `必须修 ${openMust(o).length} 条${openMust(o).length ? '：' : '。'}`, ...openMust(o).map(findingLine), `小问题 ${o.nit.length} 条，原有问题 ${o.existing.length} 条。`, `评审原文：${o.report}`].join('\n');
 
-// 「需求进行中」派块时备注最前面换人的行（README.md「派块」）：一行一个角色，冒号后先写 Agent ID，再按需写「模型 …」「强度 …」「模式 …」「目标 …」，逗号隔开；
+// 「需求进行中」派块时备注最前面换人的行（README.md「派块」）：一行一个角色，冒号后先写 Agent 实例引用（coda://agents/<UUID>），再按需写「模型 …」「强度 …」「模式 …」，逗号隔开；
 // 可带 Markdown 列表的「- 」。备用执行者和评审者写「无」表示这一块不用。没写的角色用开工值（流程里用 FEEL 拼成 agent 对象）。
 const ROLES = { 执行者: 'executor', 备用执行者: 'executor2', 评审者: 'reviewer' };
-const SETTINGS = { 模型: 'model', 强度: 'effort', 模式: 'mode', 目标: 'agentTarget' };
+const SETTINGS = { 模型: 'model', 强度: 'effort', 模式: 'mode' };
 const ROLE_LINE = /^(?:[-*]\s+)?(执行者|备用执行者|评审者)\s*[:：]\s*(.*)$/;
 // 解析出 { roles, rest }（rest 是换人行之后的文字），看不懂时 { error }。
 const readRoles = note => {
@@ -152,11 +152,11 @@ const readRoles = note => {
     const [, label, value] = m, role = ROLES[label], [who, ...parts] = value.trim().split(/\s*[，,]\s*/);
     if (role in roles) return { error: `「${label}」写了两次。` };
     if (who === '无' && role !== 'executor' && !parts.length) { roles[role] = null; continue; }
-    if (!/^[a-z][a-z0-9-]{0,39}$/.test(who)) return { error: `「${label}」那一行冒号后要先写 Agent ID（如 codex${role === 'executor' ? '' : '，不用就写「无」'}），写的是「${value.trim()}」。` };
+    if (!/^coda:\/\/agents\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(who)) return { error: `「${label}」那一行冒号后要先写 Agent 实例引用（coda://agents/<UUID>，不带 ? 参数${role === 'executor' ? '' : '；不用就写「无」'}），写的是「${value.trim()}」。` };
     const chosen = { agent: who };
     for (const part of parts) {
-      const [, name, setting] = /^(模型|强度|模式|目标)\s+(\S+)$/.exec(part) ?? [];
-      if (!name || SETTINGS[name] in chosen) return { error: `「${label}」那一行的「${part}」看不懂：Agent ID 之后只认「模型 …」「强度 …」「模式 …」「目标 …」，各写一次，逗号隔开。` };
+      const [, name, setting] = /^(模型|强度|模式)\s+(\S+)$/.exec(part) ?? [];
+      if (!name || SETTINGS[name] in chosen) return { error: `「${label}」那一行的「${part}」看不懂：实例引用之后只认「模型 …」「强度 …」「模式 …」，各写一次，逗号隔开。` };
       chosen[SETTINGS[name]] = setting;
     }
     roles[role] = chosen;
@@ -167,7 +167,7 @@ const readRoles = note => {
 const pieceOf = (choice, note) => {
   const { roles, rest, error } = readRoles(note);
   if (error) return { error };
-  if (!(roles.executor ?? env.FIXER === 'true')) return { error: '开工没填执行者：在备注最前面写「执行者：<Agent ID>」，这一块才派得出去。' };
+  if (!(roles.executor ?? env.FIXER === 'true')) return { error: '开工没填执行者：在备注最前面写「执行者：<Agent 实例引用>」，这一块才派得出去。' };
   if (choice === 'sync') {
     const task = `把目标分支 ${state.base} 最新的提交合并进需求分支 ${state.branch}，让需求分支跟上它：解冲突，数据库迁移等版本号和目标分支撞号时顺延需求分支这边的，跑和冲突相关的测试。`;
     return { roles, title: `跟上 ${state.base}`, task: rest ? `${task}\n\n${rest}` : task, sync: true };
@@ -193,14 +193,14 @@ switch (action) {
     }
     output('feedback', missing || '');
     output('route', missing ? 'progress' : piece.title ? 'piece' : choice);
-    // 派块的参数都是标量：角色写空是用开工值，「无」是不用，否则是 Agent ID 与没写就空的模型、强度、模式、目标。
+    // 派块的参数都是标量：角色写空是用开工值，「无」是不用，否则是 Agent 实例引用与没写就空的模型、强度、模式。
     output('title', piece.title ?? '');
     output('task', piece.task ?? '');
     output('sync', String(piece.sync ?? false));
     for (const role of Object.values(ROLES)) {
       const chosen = piece.roles?.[role];
       output(role, chosen === null ? '无' : chosen?.agent ?? '');
-      for (const [setting, name] of [['model', 'Model'], ['effort', 'Effort'], ['mode', 'Mode'], ['agentTarget', 'AgentTarget']]) output(`${role}${name}`, chosen?.[setting] ?? '');
+      for (const [setting, name] of [['model', 'Model'], ['effort', 'Effort'], ['mode', 'Mode']]) output(`${role}${name}`, chosen?.[setting] ?? '');
     }
     break;
   }
@@ -309,7 +309,7 @@ switch (action) {
       break;
     }
     const commits = git('rev-list', `${base}..${head}`).split('\n').filter(Boolean);
-    const checked = heterogeneousCheck(state.lead.selection, commits, sources);
+    const checked = heterogeneousCheck(state.lead, commits, sources);
     state.leadSnapshot = { base, head, commits, heterogeneousCheck: checked };
     save();
     const notes = [...new Set(commits.map(sha => sources[sha]?.note).filter(Boolean))].reverse().join('\n\n');

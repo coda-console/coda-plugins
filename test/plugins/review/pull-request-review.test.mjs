@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
+import { fakeCoda, instance } from '../../helpers/agent-instances.mjs';
 
 const scripts = name => fileURLToPath(new URL(`../../../plugins/review/scripts/${name}.mjs`, import.meta.url));
 const workflow = name => readFileSync(new URL(`../../../plugins/review/.coda/workflows/${name}.bpmn`, import.meta.url), 'utf8');
@@ -45,6 +46,7 @@ function fixture(t) {
   const bin = join(root, 'bin'), work = join(root, 'work'), empty = join(root, 'empty');
   mkdirSync(bin); mkdirSync(empty); mkdirSync(join(work, '.coda'), { recursive: true });
   for (const name of ['gh', 'coda-agent', 'git']) { writeFileSync(join(bin, name), `#!${process.execPath}\n${FAKES}`); chmodSync(join(bin, name), 0o755); }
+  fakeCoda(bin);
   const git = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgSign=false', ...a], { cwd: work, encoding: 'utf8' }).stdout.trim();
   git('init', '-q');
   writeFileSync(join(work, '.coda/review.md'), '项目准则：只跑相关测试。');
@@ -146,10 +148,14 @@ test('the plugin\'s default reviewers give a pull request nobody\'s session open
   assert.equal(foreign.code, 0, foreign.said);
   assert.deepEqual(agent(foreign).slice(0, 2), ['--agent', 'codex']);
   assert.ok(!agent(foreign).includes('--mode'));
-  // A session without a row of its own (cursor) falls to it as well; one with a row keeps it.
-  const lifecycle = session => f.run([scripts('review')], { REVIEWERS: JSON.stringify(defaults), SESSION: JSON.stringify({ agent: session }), PULL_REQUEST: JSON.stringify(f.event) });
+  // A session without a row of its own (cursor) falls to it as well; one with a row keeps it. The row is matched by the
+  // session's implementation ID (sessionAgentImpl), its combination naming the instance by reference, borrowed or not.
+  const lifecycle = (impl, borrowed = false, told = impl) => f.run([scripts('review')], { REVIEWERS: JSON.stringify(defaults),
+    SESSION: JSON.stringify({ agent: instance(impl, borrowed) }), ...(told ? { SESSION_AGENT_IMPL: told } : {}), PULL_REQUEST: JSON.stringify(f.event) });
   assert.deepEqual(agent(lifecycle('cursor')).slice(0, 4), ['--agent', 'codex', '--mode', 'agent']);
   assert.deepEqual(agent(lifecycle('codex')).slice(0, 2), ['--agent', 'claude-sdk']);
+  assert.deepEqual(agent(lifecycle('codex', true)).slice(0, 2), ['--agent', 'claude-sdk'], 'a borrowed instance matches by its implementation too');
+  assert.deepEqual(agent(lifecycle('codex', false, null)).slice(0, 2), ['--agent', 'codex'], 'the instance reference alone matches no row but *');
 });
 
 test('a comment that cannot be made fails the review of someone else\'s pull request and counts nothing; the lifecycle\'s review goes on', t => {
@@ -233,16 +239,20 @@ test('a reviewer whose row names a mode and options is still started without the
   assert.ok(!agent(foreign).includes('--mode') && !agent(foreign).includes('--option'));
 });
 
-test('a reviewer on another machine\'s agent is started with --agent-target, and a review of someone else\'s pull request is not', t => {
+test('a reviewer is an agent instance: --agent is its reference as it is, never --agent-target, and it is shown by its name', t => {
   const f = fixture(t);
-  const target = 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a';
-  const reviewers = JSON.stringify({ '*': { ...f.row, agentTarget: target } });
   const agent = run => run.calls.find(c => c.name === 'coda-agent').args;
-  const own = f.run([scripts('review')], { REVIEWERS: reviewers, SESSION: 'null', PULL_REQUEST: JSON.stringify(f.event) });
-  assert.deepEqual(agent(own).slice(0, 4), ['--agent', 'codex', '--agent-target', target]);
-  assert.ok(!agent(f.run([scripts('review')], { REVIEWERS: JSON.stringify({ '*': f.row }), SESSION: 'null', PULL_REQUEST: JSON.stringify(f.event) })).includes('--agent-target'));
-  const foreign = f.review({ REVIEWERS: reviewers, PULL_REQUEST: JSON.stringify(f.event) });
-  assert.ok(!agent(foreign).includes('--agent-target'), agent(foreign).join(' '));
+  for (const [ref, name] of [[instance('codex'), 'Codex'], [instance('claude-sdk', true), 'Claude']]) {
+    const reviewers = JSON.stringify({ '*': { ...f.row, agent: ref, agentTarget: 'stale' } });
+    const own = f.run([scripts('review')], { REVIEWERS: reviewers, SESSION: 'null', PULL_REQUEST: JSON.stringify(f.event) });
+    assert.deepEqual(agent(own).slice(0, 2), ['--agent', ref]);
+    assert.ok(!agent(own).includes('--agent-target'), agent(own).join(' '));
+    assert.match(own.summary, new RegExp(`评审方：${name} · m1 · high（`), own.summary);
+    assert.ok(own.calls.some(c => c.name === 'gh' && c.args[1] === 'comment' && c.args.at(-1).includes(`评审方 ${name} · m1 · high，`)));
+    const foreign = f.review({ REVIEWERS: reviewers, PULL_REQUEST: JSON.stringify(f.event) });
+    assert.deepEqual(agent(foreign).slice(0, 2), ['--agent', ref]);
+    assert.ok(!agent(foreign).includes('--agent-target'), agent(foreign).join(' '));
+  }
 });
 
 // ---- the flows -------------------------------------------------------------------------------------------------------
@@ -325,7 +335,7 @@ test('the review-only flow has no node that checks, asks, merges, deletes, deplo
   assert.doesNotMatch(source, /coda:action=|callActivity|userTask|run-workflows|workflow-kinds|merge\.mjs|delete-branch|publish-event|coda:notify|coda:wake/);
   // What it passes to the reviewer is the event's pull request, the explicit one and the settings: nothing it was not given.
   assert.deepEqual(g.nodes.review.extensionElements.values.filter(v => v.$type === 'coda:Env').map(v => v.name),
-    ['REVIEWERS', 'PRINCIPLES', 'SESSION', 'PULL_REQUEST', 'PR', 'FOCUS', 'LAST']);
+    ['REVIEWERS', 'PRINCIPLES', 'SESSION', 'SESSION_AGENT_IMPL', 'PULL_REQUEST', 'PR', 'FOCUS', 'LAST']);
 });
 
 test('the manual entry of the lifecycle asks whose the pull request is first; someone else\'s ends there, pointing at the review-only flow', async () => {
