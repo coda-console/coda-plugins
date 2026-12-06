@@ -1,0 +1,411 @@
+// 借用侧的好友额度（lib/borrowed-quota.mjs）：经好友流读出借方脱敏的额度，缓存、节流、撤权清理，投影成资源看板记录。
+// 时钟与定时器都是注入的假的，测试里没有真的等待。
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { resourceRecordsProblem } from '@coda-console/protocol/validate';
+import { createAgentGateway } from '../../../plugins/friends/lib/agent-gateway.mjs';
+import { BRIDGE } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { COOLDOWN_MS, TIMEOUT_MS, createBorrowedQuota, projectResourceRecords } from '../../../plugins/friends/lib/borrowed-quota.mjs';
+import { KIND_AGENTS, KIND_AGENT_TARGETS, agentTargetsRecord, agentsRecord } from '../../../plugins/friends/lib/rpc-format.mjs';
+import { runResourceCommand } from '../../helpers/resources.mjs';
+
+const START = Date.parse('2026-12-06T00:00:00Z'), HOUR = 3_600_000;
+const iso = ms => new Date(ms).toISOString();
+const GRANT = '3f2b8c1e-4d5a-4e6f-8a7b-9c0d1e2f3a4b', GRANT2 = '3f2b8c1e-4d5a-4e6f-8a7b-9c0d1e2f3a4c';
+const RUNTIME = '4a2b8c1e-4d5a-4e6f-8a7b-9c0d1e2f3a41', BRIDGE_ID = '5a2b8c1e-4d5a-4e6f-8a7b-9c0d1e2f3a42';
+const SECRET = 'someone@example.com';
+
+// 假时钟与假定时器：`advance` 把时间推进并触发到期的定时器。
+function clock() {
+  let at = START;
+  const pending = new Set();
+  const timers = {
+    setTimeout(fn, ms) { const handle = { fn, due: at + ms }; pending.add(handle); return handle; },
+    clearTimeout(handle) { pending.delete(handle); },
+  };
+  return { timers, now: () => at, pending,
+    async advance(ms) {
+      at += ms;
+      for (const handle of [...pending].filter(one => one.due <= at)) { pending.delete(handle); handle.fn(); }
+      await new Promise(resolve => setImmediate(resolve));
+    } };
+}
+
+const target = (more = {}) => ({ targetId: 'target-1', providerId: RUNTIME, grant: GRANT, bridge: BRIDGE_ID, channel: 'node:friend', scope: 'scope/x',
+  friend: `ed25519:${'f'.repeat(64)}`, friendName: '小明', label: 'Antigravity · Studio', agent: 'antigravity', location: '好友 · Studio', available: true, shareQuota: true, ...more });
+const summary = (windows, more = {}) => ({ status: 'ok', observedAt: iso(START - 60_000), windows, ...more });
+const five = resetsAt => ({ label: '5 小时', remainingFraction: 0.4, resetsAt });
+
+// `answers`：依次给出的应答（函数、对象或错误，最后一个重复使用）；openStream 的参数都记下来。
+function rig({ targets: initial = [target()], answers = [], ...options } = {}) {
+  const time = clock(), h = { targets: initial, opened: [], replaced: [], queries: [], answers, time };
+  const coda = {
+    async openStream(ref, name, params) {
+      h.opened.push({ ref, name, ...params });
+      const next = h.answers.length > 1 ? h.answers.shift() : h.answers[0];
+      const value = typeof next === 'function' ? await next(params) : next;
+      if (value instanceof Error) throw value;
+      return value instanceof Response ? value : new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+    async replace(kind, records) { assert.equal(kind, 'coda/resource@1'); h.replaced.push(structuredClone(records)); },
+    async query(ref, operation, input) { h.queries.push({ ref, operation, input }); return h.executions(input); },
+  };
+  h.quota = createBorrowedQuota(coda, { targets: () => h.targets, timers: time.timers, now: time.now, log: () => {}, ...options });
+  return h;
+}
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const lastRecords = h => h.replaced.at(-1);
+const valuesOf = h => lastRecords(h)[0].spec.resources[0].values;
+const coded = (code, message = code) => Object.assign(new Error(message), { code, effects: 'none' });
+
+test('a shared target is read once through the authenticated friend stream: the lender\'s windows are cached and published, only the whitelisted fields', async () => {
+  const h = rig({ answers: [summary([five(iso(START + 5 * HOUR)), { label: '7 天', remainingFraction: null, resetsAt: iso(START + HOUR), email: SECRET }], { account: SECRET })] });
+  const list = await h.quota.refresh({ force: true });
+  assert.equal(h.opened.length, 1);
+  const [call] = h.opened;
+  assert.deepEqual([call.ref, call.name, call.suffix, call.search], [{ kind: 'coda/accord@1', id: 'local' }, 'friend',
+    `/node%3Afriend/scope%2Fx/${encodeURIComponent(BRIDGE)}/${BRIDGE_ID}/streams/quota-summary`, `?grant=${GRANT}`]);
+  assert.deepEqual(list[0].quota.windows, [{ label: '5 小时', remainingFraction: 0.4, resetsAt: iso(START + 5 * HOUR) },
+    { label: '7 天', remainingFraction: null, resetsAt: iso(START + HOUR) }]);
+  assert.ok(!JSON.stringify([list, h.replaced]).includes(SECRET));
+  assert.deepEqual(valuesOf(h), [{ label: '5 小时', value: '剩余 40%', fraction: 0.4, time: iso(START + 5 * HOUR) }, { label: '7 天', value: '未知' }]);
+});
+
+test('queries of one target in flight share one promise; the cooldown holds automatic refreshes and a forced one passes it', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = rig({ answers: [async () => { await gate; return summary([five(iso(START + 5 * HOUR))]); }] });
+  const first = h.quota.refresh({ targetId: 'target-1' }), second = h.quota.refresh({ targetId: 'target-1', force: true });
+  await settle();
+  assert.equal(h.opened.length, 1, '进行中的共用一次请求');
+  release();
+  await Promise.all([first, second]);
+  assert.equal(h.opened.length, 1);
+  await h.quota.refresh({ targetId: 'target-1' });
+  await h.time.advance(COOLDOWN_MS - 1);
+  await h.quota.refresh({ targetId: 'target-1' });
+  assert.equal(h.opened.length, 1, '冷却内的自动刷新不请求');
+  await h.quota.refresh({ targetId: 'target-1', force: true });
+  assert.equal(h.opened.length, 2, '手动刷新不看冷却');
+  await h.time.advance(COOLDOWN_MS - 1);
+  await h.quota.refresh({ targetId: 'target-1' });
+  assert.equal(h.opened.length, 2);
+  await h.time.advance(1);
+  await h.quota.refresh({ targetId: 'target-1' });
+  assert.equal(h.opened.length, 3, '冷却过了又可以自动刷新');
+});
+
+test('a target that does not share its quota is never asked, by any path', async () => {
+  const h = rig({ targets: [target({ shareQuota: false })], answers: [summary([five(iso(START + HOUR))])] });
+  h.quota.sync();
+  await h.quota.refresh({ force: true });
+  await h.quota.refresh({ targetId: 'target-1', force: true });
+  assert.equal(h.opened.length, 0);
+  assert.deepEqual(h.quota.list().map(one => [one.shareQuota, one.quota]), [[false, null]]);
+  await settle();
+  assert.deepEqual(h.replaced, [[]], '没有开分享的借用，资源看板上没有记录');
+});
+
+test('a target that appears is read once by the sync, and a later sync does not read it again', async () => {
+  const h = rig({ answers: [summary([five(iso(START + HOUR))])] });
+  h.quota.sync();
+  await settle();
+  h.quota.sync();
+  await settle();
+  assert.equal(h.opened.length, 1);
+  assert.equal(h.quota.list()[0].quota.status, 'ok');
+});
+
+test('an unreachable friend keeps the last reading and its time with the failure; one never read says so; a timeout is cut at the limit', async () => {
+  const h = rig({ answers: [summary([five(iso(START + 5 * HOUR))]), coded('service_unavailable', '好友不在线')] });
+  await h.quota.refresh({ force: true });
+  const { observedAt } = h.quota.list()[0].quota;
+  await h.quota.refresh({ force: true });
+  const kept = h.quota.list()[0].quota;
+  assert.deepEqual([kept.status, kept.observedAt, kept.windows.length, kept.error.code], ['ok', observedAt, 1, 'offline']);
+  assert.deepEqual(valuesOf(h).map(one => one.value), ['剩余 40%', '暂时读不到，显示上次读数']);
+
+  // 超时：请求挂住（不理会 signal），到了时限就放弃。
+  h.answers.splice(0, h.answers.length, () => new Promise(() => {}));
+  const slow = h.quota.refresh({ force: true });
+  await settle();
+  await h.time.advance(TIMEOUT_MS);
+  await slow;
+  assert.equal(h.opened.at(-1).signal.aborted, true);
+  assert.equal(h.quota.list()[0].quota.error.code, 'timeout');
+  assert.equal(h.quota.list()[0].quota.windows.length, 1, '读数还在');
+
+  const fresh = rig({ answers: [coded('timeout')] });
+  await fresh.quota.refresh({ force: true });
+  assert.deepEqual(valuesOf(fresh), [{ label: '额度', value: '暂时读不到：好友离线或超时' }]);
+});
+
+test('forbidden and not_found from the lender clear the reading at once and republish', async () => {
+  for (const code of ['forbidden', 'not_found']) {
+    const h = rig({ answers: [summary([five(iso(START + 5 * HOUR))]), coded(code)] });
+    await h.quota.refresh({ force: true });
+    assert.equal(valuesOf(h)[0].fraction, 0.4);
+    await h.quota.refresh({ force: true });
+    const { quota } = h.quota.list()[0];
+    assert.deepEqual([quota.status, quota.windows, quota.observedAt], ['denied', [], undefined], code);
+    assert.deepEqual(valuesOf(h), [{ label: '额度', value: '出借方没有开放额度' }]);
+  }
+  const status = rig({ answers: [new Response('no', { status: 403 })] });
+  await status.quota.refresh({ force: true });
+  assert.equal(status.quota.list()[0].quota.status, 'denied');
+});
+
+test('a target gone from the directory, or no longer shared, loses its reading at once, and nothing is left on the board', async () => {
+  const h = rig({ targets: [target(), target({ targetId: 'target-2', grant: GRANT2 })], answers: [summary([five(iso(START + HOUR))])] });
+  await h.quota.refresh({ force: true });
+  assert.equal(lastRecords(h)[0].spec.resources.length, 2);
+  h.targets = [target({ shareQuota: false }), target({ targetId: 'target-2', grant: GRANT2 })];
+  h.quota.sync();
+  await settle();
+  assert.equal(h.quota.list()[0].quota, null);
+  assert.deepEqual(lastRecords(h)[0].spec.resources.map(one => one.name), ['小明 · Antigravity · Studio']);
+  h.targets = [];
+  h.quota.sync();
+  await settle();
+  assert.deepEqual(lastRecords(h), []);
+  assert.deepEqual(h.quota.list(), []);
+});
+
+test('a window past its reset is unknown with no fraction, on the board and in the list; the first future reset republishes once', async () => {
+  const h = rig({ answers: [summary([{ label: '5 小时', remainingFraction: 0.5, resetsAt: iso(START + HOUR) }, { label: '7 天', remainingFraction: 0.8, resetsAt: iso(START + 10 * HOUR) },
+    { label: '已过', remainingFraction: 0.9, resetsAt: iso(START - HOUR) }])] });
+  await h.quota.refresh({ force: true });
+  assert.deepEqual(valuesOf(h).map(one => one.value), ['剩余 50%', '剩余 80%', '未知']);
+  assert.equal(h.time.pending.size, 1, '一个定时器等最早的重置点');
+  const before = h.replaced.length;
+  await h.time.advance(HOUR);
+  assert.equal(h.replaced.length, before + 1);
+  assert.deepEqual(valuesOf(h), [{ label: '5 小时', value: '未知' }, { label: '7 天', value: '剩余 80%', fraction: 0.8, time: iso(START + 10 * HOUR) }, { label: '已过', value: '未知' }]);
+  assert.deepEqual(h.quota.list()[0].quota.windows.map(one => one.remainingFraction), [null, 0.8, null]);
+  // 失败后保留的读数也一样。
+  h.answers.splice(0, h.answers.length, coded('timeout'));
+  await h.time.advance(HOUR * 10);
+  await h.quota.refresh({ force: true });
+  assert.ok(valuesOf(h).every(one => one.fraction === undefined && one.time === undefined));
+  h.quota.close();
+  assert.equal(h.time.pending.size, 0, 'close 清掉定时器');
+});
+
+test('close cancels a request in flight and clears every timer, and nothing is written after it', async () => {
+  const h = rig({ answers: [() => new Promise(() => {})] });
+  const asked = h.quota.refresh({ force: true });
+  await settle();
+  assert.equal(h.time.pending.size, 1, '请求的时限定时器');
+  h.quota.close();
+  await asked;
+  assert.equal(h.opened[0].signal.aborted, true);
+  assert.equal(h.time.pending.size, 0);
+  await h.time.advance(TIMEOUT_MS * 2);
+  assert.deepEqual([h.quota.list()[0].quota, h.replaced], [null, []]);
+});
+
+test('a target switched off and on again: the old request is cancelled and never writes back, and a new one is made', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = rig({ answers: [async () => { await gate; return summary([{ label: '旧', remainingFraction: 0.1 }]); }, summary([five(iso(START + HOUR))])] });
+  const old = h.quota.refresh({ force: true });
+  await settle();
+  h.targets = [target({ shareQuota: false })];
+  h.quota.sync();
+  await old;
+  assert.equal(h.opened[0].signal.aborted, true);
+  assert.equal(h.time.pending.size, 0);
+  h.targets = [target()];
+  h.quota.sync();
+  await settle();
+  assert.equal(h.opened.length, 2, '重新开启后马上发新请求');
+  assert.equal(h.opened[1].signal.aborted, false);
+  release();
+  await settle();
+  assert.deepEqual(h.quota.list()[0].quota.windows.map(one => one.label), ['5 小时'], '旧请求的读数没有回写');
+});
+
+test('the executions of this machine: the first scan only takes the baseline; a new terminal one of a shared target refreshes it with the cooldown', async () => {
+  const h = rig({ answers: [summary([five(iso(START + 5 * HOUR))])] });
+  const fact = (executionId, state, more = {}) => ({ providerId: RUNTIME, executionId, authorizationId: GRANT, state, ...more });
+  let facts = [fact('e1', 'completed'), fact('e2', 'running')];
+  h.executions = ({ after, limit }) => {
+    assert.equal(limit, 50);
+    if (!after) return { facts: facts.slice(0, 2), more: facts.length > 2 };
+    assert.deepEqual(after, { providerId: facts[1].providerId, executionId: facts[1].executionId });
+    return { facts: facts.slice(2), more: false };
+  };
+  await h.quota.scan();
+  assert.equal(h.opened.length, 0, '基线不刷新');
+  await h.quota.scan();
+  assert.equal(h.opened.length, 0);
+  // e2 结束，e3 是另一个授权的，e4 对上；翻页读全。
+  facts = [fact('e1', 'completed'), fact('e2', 'failed'), fact('e3', 'completed', { authorizationId: GRANT2 }), fact('e4', 'cancelled')];
+  await h.quota.scan();
+  assert.equal(h.opened.length, 1);
+  facts.push(fact('e5', 'unknown'));
+  await h.quota.scan();
+  assert.equal(h.opened.length, 1, '冷却内的轮后刷新不请求');
+  facts.push(fact('e6', 'completed'));
+  await h.time.advance(COOLDOWN_MS);
+  await h.quota.scan();
+  assert.equal(h.opened.length, 2);
+  facts.push(fact('e7', 'completed', { providerId: 'other-runtime' }), fact('e8', 'running'));
+  await h.time.advance(COOLDOWN_MS);
+  await h.quota.scan();
+  assert.equal(h.opened.length, 2, '别的运行时、没结束的不算');
+});
+
+test('a failing executions query is skipped quietly and keeps the baseline for the next scan; with no shared target nothing is queried', async () => {
+  const h = rig({ answers: [summary([five(iso(START + HOUR))])] });
+  let broken = true;
+  h.executions = () => { if (broken) throw coded('service_unavailable'); return { facts: [{ providerId: RUNTIME, executionId: 'e1', authorizationId: GRANT, state: 'completed' }], more: false }; };
+  await h.quota.scan();
+  broken = false;
+  await h.quota.scan();
+  assert.equal(h.opened.length, 0, '失败的那一次没有当基线，成功的这一次才是');
+  const none = rig({ targets: [target({ shareQuota: false })] });
+  await none.quota.scan();
+  assert.deepEqual(none.queries, []);
+});
+
+test('the projection: nothing without a shared target, one group without identity, sign-in or buttons, within the record limits', () => {
+  assert.deepEqual(projectResourceRecords([], new Map(), START), []);
+  assert.deepEqual(projectResourceRecords([target({ shareQuota: false })], new Map(), START), []);
+  const targets = [target({ friendName: '长'.repeat(100) }), ...[2, 3, 4, 5].map(i => target({ targetId: `target-${i}` }))];
+  const cache = new Map([['target-1', { status: 'ok', windows: Array.from({ length: 8 }, (_, i) => ({ label: `窗口${i}`, remainingFraction: 0.25 })), fetchedAt: START, error: { code: 'offline', at: START } }],
+    ['target-2', { status: 'denied', windows: [] }], ['target-3', { status: 'unavailable', reason: 'ambiguous', windows: [] }],
+    ['target-4', { status: 'failed', windows: [], error: { code: 'timeout', at: START } }]]);
+  const records = projectResourceRecords(targets, cache, START);
+  assert.equal(resourceRecordsProblem(records), null);
+  assert.deepEqual(Object.keys(records[0]), ['key', 'spec']);
+  assert.deepEqual([records[0].key, records[0].spec.type, records[0].spec.title], ['borrowed', 'borrowed', '好友借用']);
+  for (const resource of records[0].spec.resources) {
+    assert.deepEqual(Object.keys(resource).sort(), ['buttons', 'name', 'values']);
+    assert.deepEqual(resource.buttons, []);
+    assert.ok(resource.values.length >= 1 && resource.values.length <= 8 && [...resource.name].length <= 80);
+  }
+  assert.equal(records[0].spec.resources[0].values.length, 8, '读数满格时失败标记占最后一格');
+  assert.deepEqual(records[0].spec.resources.slice(1).map(one => one.values[0].value), ['出借方没有开放额度', '出借方有多个账号，无法确定额度', '暂时读不到：好友离线或超时', '尚未读取']);
+  assert.ok(!JSON.stringify(records).includes('identity') && !JSON.stringify(records).includes('signIn'));
+});
+
+test('what a friend answers is cleaned before it is kept: bad labels, fractions and times are dropped, nothing else is kept', async () => {
+  const h = rig({ answers: [{ status: 'ok', observedAt: 'yesterday', secret: SECRET, windows: [
+    { label: ' 5\n小时 ', remainingFraction: 0.5, resetsAt: 'tomorrow' }, { label: '', remainingFraction: 0.5 }, { label: 'x', remainingFraction: 7 }, null,
+    ...Array.from({ length: 12 }, (_, i) => ({ label: `w${i}`, remainingFraction: 0.1 }))] }] });
+  await h.quota.refresh({ force: true });
+  const { quota } = h.quota.list()[0];
+  assert.deepEqual(quota.windows.slice(0, 2), [{ label: '5 小时', remainingFraction: 0.5 }, { label: 'x', remainingFraction: null }]);
+  assert.equal(quota.windows.length, 8);
+  assert.ok(!('observedAt' in quota));
+  assert.ok(!JSON.stringify(quota).includes(SECRET));
+  assert.equal(resourceRecordsProblem(lastRecords(h)), null);
+});
+
+// ——— 网关层：目录里的 shareQuota 与 catalogRevision ———
+
+const M = `ed25519:${'a'.repeat(64)}`, F = `ed25519:${'b'.repeat(64)}`, SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
+function directory(shareQuota) {
+  const offer = { v: 1, target: RUNTIME, agent: 'antigravity', title: 'Antigravity', models: [], defaultModel: '', efforts: [], isolated: true };
+  const spec = { agent: 'antigravity', plugin: 'antigravity', title: 'Antigravity', friendMcp: true, isolatedRuntime: offer, ...(shareQuota === undefined ? {} : { shareQuota }) };
+  const built = agentTargetsRecord({ holder: F, subject: { kind: 'machine', key: M }, bridge: BRIDGE_ID, gateway: GRANT2, machineName: 'Studio', agents: [{ grant: GRANT, agent: GRANT2, label: '', spec }] });
+  return { author: F, kind: built.kind, id: built.id, version: 1, body: built.body, audience: built.audience };
+}
+function legacyDirectory(shareQuota) {
+  const offer = { v: 1, target: RUNTIME, agent: 'antigravity', title: 'Antigravity', models: [], defaultModel: '', efforts: [], isolated: true };
+  const spec = { agent: 'antigravity', plugin: 'antigravity', title: 'Antigravity', friendMcp: true, isolatedRuntime: offer, shareQuota };
+  const built = agentsRecord({ holder: F, grantee: M, bridge: BRIDGE_ID, agents: [{ grant: GRANT, spec }] });
+  return { author: F, kind: built.kind, id: built.id, version: 1, body: built.body, audience: built.audience };
+}
+function gatewayRig(shareQuota, { legacy = false } = {}) {
+  const h = { shareQuota, puts: [], polls: 0, time: clock() };
+  const accord = { spec: { author: M }, status: { certificate: null, friends: [{ node: 'node:f', mode: 'node', scope: SCOPE, author: F, bound: true, machine: F, certified: false }] } };
+  const coda = { get: async () => accord, put: async (_ref, body) => { h.puts.push(structuredClone(body)); return { id: 'gw', owner: 'o' }; }, handle: async () => ({ dispose() {} }),
+    protocols: { register: () => ({ dispose() {} }) }, error: (code, message) => Object.assign(new Error(message), { code }) };
+  h.gateway = createAgentGateway(coda, { pages: async ({ kind }) => ({ records: kind === (legacy ? KIND_AGENTS : KIND_AGENT_TARGETS) ? [{ ...(legacy ? legacyDirectory : directory)(h.shareQuota), local: false }] : [] }),
+    onPoll: () => h.polls++, pollMs: 1000, log: () => {},
+    timers: { setInterval: fn => { h.tick = fn; return 1; }, clearInterval() {} } });
+  return h;
+}
+
+test('the directory carries shareQuota into the borrowed targets, and neither it nor the readings touch catalogRevision or the gateway record', async t => {
+  const h = gatewayRig(true);
+  t.after(() => h.gateway.stop());
+  await h.gateway.start();
+  const [one] = h.gateway.targets();
+  assert.ok(typeof one.friendName === 'string' && one.friendName);
+  assert.deepEqual(one, { targetId: one.targetId, providerId: RUNTIME, grant: GRANT, bridge: BRIDGE_ID, channel: 'node:f', scope: SCOPE, friend: F, friendName: one.friendName,
+    label: 'Antigravity · Studio', agent: 'antigravity', location: '好友 · Studio', available: true, shareQuota: true });
+  assert.equal(h.puts.length, 1);
+  const revision = h.puts[0].status.catalogRevision;
+
+  const quota = createBorrowedQuota({ openStream: async () => new Response(JSON.stringify(summary([five(iso(START + HOUR))]))), replace: async () => {} },
+    { targets: h.gateway.targets, timers: h.time.timers, now: h.time.now, log: () => {} });
+  await quota.refresh({ force: true });
+  assert.equal(quota.list()[0].quota.status, 'ok');
+  await h.gateway.refresh();
+  assert.equal(h.puts.length, 1, '额度读数不重写网关记录');
+
+  h.shareQuota = false;
+  await h.gateway.refresh();
+  assert.equal(h.gateway.targets()[0].shareQuota, false);
+  h.shareQuota = undefined;
+  await h.gateway.refresh();
+  assert.equal(h.gateway.targets()[0].shareQuota, false);
+  assert.equal(h.puts.length, 1, '分享开关变了，目录也不变');
+  assert.equal(h.puts[0].status.catalogRevision, revision);
+  await h.tick();
+  assert.equal(h.polls, 1, '每次定时巡检叫一次 onPoll');
+});
+
+test('an old v1 directory is never a shared target, even when its spec says shareQuota: no quota is asked', async t => {
+  const h = gatewayRig(true, { legacy: true });
+  t.after(() => h.gateway.stop());
+  await h.gateway.start();
+  const targets = h.gateway.targets();
+  assert.deepEqual(targets.map(one => [one.providerId, one.grant, one.shareQuota]), [[RUNTIME, GRANT, false]]);
+  const opened = [];
+  const quota = createBorrowedQuota({ openStream: async (...args) => { opened.push(args); throw new Error('不该请求'); }, replace: async () => {} },
+    { targets: h.gateway.targets, timers: h.time.timers, now: h.time.now, log: () => {} });
+  quota.sync();
+  await quota.refresh({ force: true });
+  assert.deepEqual(opened, []);
+  assert.deepEqual(quota.records(), []);
+});
+
+// ——— 清单与记录命令 ———
+
+const pluginDir = fileURLToPath(new URL('../../../plugins/friends/', import.meta.url));
+
+test('the manifest declares the usage read, the resource implementation and the record command, and the command is executable', async () => {
+  const manifest = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'));
+  assert.equal(manifest.version, '0.29.0');
+  assert.equal(manifest.engines.coda, 60);
+  assert.deepEqual(manifest.uses['coda/usage@1'], ['executions']);
+  assert.ok(manifest.contributes.protocolImplementations.includes('coda/resource@1'));
+  assert.deepEqual(manifest.contributes.records, [{ kind: 'coda/resource@1', command: 'scripts/resource.mjs' }]);
+  assert.ok(manifest.files.includes('scripts'));
+  const file = join(pluginDir, 'scripts/resource.mjs');
+  assert.ok((await stat(file)).mode & 0o100, '可执行');
+  assert.ok((await readFile(file, 'utf8')).startsWith('#!/usr/bin/env node\n'));
+});
+
+test('the record command prints what the module answers, and fails plainly when it does not answer', async t => {
+  const bin = await mkdtemp(join(tmpdir(), 'friends-resource-'));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  const records = projectResourceRecords([target()], new Map([['target-1', { status: 'ok', windows: [{ label: '5 小时', remainingFraction: 0.4 }] }]]), START);
+  await writeFile(join(bin, 'out.json'), JSON.stringify({ targets: [], records }));
+  await writeFile(join(bin, 'coda'), '#!/bin/sh\n[ "$1 $2" = "self borrowed.refresh" ] || exit 2\n[ -z "$BROKEN" ] || { echo "模块没有回答" >&2; exit 1; }\ncat "$(dirname "$0")/out.json"\n');
+  await chmod(join(bin, 'coda'), 0o755);
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: bin };
+  const ok = await runResourceCommand(pluginDir, 'scripts/resource.mjs', env);
+  assert.deepEqual(ok.result, records);
+  assert.equal(resourceRecordsProblem(ok.result), null);
+  const broken = await runResourceCommand(pluginDir, 'scripts/resource.mjs', { ...env, BROKEN: '1' });
+  assert.equal(broken.error, '模块没有回答');
+});

@@ -36,7 +36,8 @@
     "coda/agent-runtime@1": ["runtime"],
     "coda/agent@1": ["read"],
     "coda/agent-quota@1": ["read"],
-    "coda/resource@1": ["read"]
+    "coda/resource@1": ["read"],
+    "coda/usage@1": ["executions"]
   },
   "optionalUses": {
     "claude/friend-runtime@1": ["session"],
@@ -550,7 +551,11 @@
       "friends/agent-lending@1",
       "friends/session-share@1",
       "friends/agent-bridge@1",
-      "coda/agent-runtime-gateway@1"
+      "coda/agent-runtime-gateway@1",
+      "coda/resource@1"
+    ],
+    "records": [
+      { "kind": "coda/resource@1", "command": "scripts/resource.mjs" }
     ],
     "directoryViews": [
       "friends"
@@ -584,6 +589,7 @@
   "files": [
     "main.mjs",
     "lib",
+    "scripts",
     "view",
     "THIRD-PARTY.md"
   ],
