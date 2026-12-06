@@ -19,9 +19,14 @@ export async function registerIsolated(coda, { platform = process.platform } = {
     await coda.replace(KIND, []);
     return;
   }
+  // A restart keeps the catalog already published.
+  const published = (await coda.list(KIND, { scope: 'local' }).catch(error => {
+    if (error.code === 'not_found') return [];
+    throw error;
+  })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === 'codex')?.spec;
+  const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
   const { id, owner } = await coda.put({ kind: KIND, key: 'local' }, {
-    spec: { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true,
-      models: [], defaultModel: '', efforts: [] },
+    spec: { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts },
   });
   const revocation = await coda.put({ kind: REVOCATION, key: 'local' }, { spec: {} });
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -52,7 +57,7 @@ export async function registerIsolated(coda, { platform = process.platform } = {
       return [];
     });
     const bridge = bridges.find(entry => entry.local && entry.plugin === 'friends' && entry.owner === owner);
-    if (!bridge) return null;
+    if (!bridge) throw fail('service_unavailable', '好友桥暂不可用');
     const policy = await coda.query({ kind: BRIDGE, id: bridge.id }, 'execution-grant', { target: id, participant, authorizationId });
     return policy && peer[policy.subject.kind] === policy.subject.key ? policy : null;
   }

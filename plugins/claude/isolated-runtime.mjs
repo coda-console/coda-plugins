@@ -15,7 +15,13 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
   const friendIdentity = peer => JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
   const native = (await coda.list('coda/agent@1', { scope: 'local' }))
     .find(entry => entry.local && entry.plugin === 'coda' && entry.spec.plugin === coda.plugin.id && entry.spec.agent === agent);
-  const spec = { agent, title, platform: process.platform, isolated: true, models: [], defaultModel: '', efforts: [],
+  // A restart keeps the catalog already published until discovery refreshes it.
+  const published = (await coda.list(KIND, { scope: 'local' }).catch(error => {
+    if (error.code === 'not_found') return [];
+    throw error;
+  })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === agent)?.spec;
+  const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
+  const spec = { agent, title, platform: process.platform, isolated: true, models, defaultModel, efforts,
     ...(native ? { nativeAgent: native.id } : {}) };
   const resource = { kind: KIND, key: 'local' };
   const { id, owner } = await coda.put(resource, { spec });
@@ -40,7 +46,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
       throw error;
     });
     const bridge = bridges.find(entry => entry.local && entry.plugin === 'friends');
-    if (!bridge) return null;
+    if (!bridge) throw fail('service_unavailable', '好友桥暂不可用');
     // Only the direct legacy route lacks a participant mapping. Its selector comes from the host's authenticated peer.
     const policy = await coda.query({ kind: BRIDGE, id: bridge.id }, 'execution-grant', {
       target: id, participant, authorizationId, ...(legacyMachine ? { legacyMachine } : {}),
