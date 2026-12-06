@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { createMockCoda, TEST_OWNER } from '../helpers/mock-coda.mjs';
+import { registerRuntime as registerClaudeRuntime } from '../../plugins/claude/isolated-runtime.mjs';
 
 const kind = 'coda/agent-runtime@1';
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' };
@@ -113,6 +114,45 @@ for (const plugin of ['claude', 'antigravity']) {
     await assert.rejects(stat(directory), { code: 'ENOENT' });
   });
 }
+
+test('Claude retries an empty startup catalog after an authorized connection and keeps the published models', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const agent = 'claude-sdk';
+  const host = createMockCoda({ plugin: { id: 'claude', protocols: [protocol] }, records: [
+    { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent } },
+  ] });
+  t.after(() => host.close());
+  const model = { id: 'fixture-model', efforts: [{ id: 'high' }] };
+  let probes = 0;
+  const dispose = await registerClaudeRuntime(host.coda, { agent, title: 'Claude', async discoverCatalog() {
+    if (++probes < 3) return { models: [] };
+    return { models: [model], defaultModel: model.id };
+  } });
+  t.after(dispose);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await settle();
+  const [entry] = await host.coda.list(kind), record = { kind, id: entry.id };
+  const request = { record, caller: peer, principal: ['backend', peer.machine], participant: randomUUID(), authorizationId: null };
+  const admit = value => host.contribute(kind, 'execution-grant', value);
+  assert.equal(probes, 1);
+  assert.deepEqual(entry.spec.models, []);
+  assert.equal(await admit({ ...request, caller: { ...peer, role: 'client' } }), null);
+  assert.equal(probes, 1);
+  await Promise.all([admit(request), admit(request)]);
+  await settle();
+  assert.equal(probes, 2);
+  assert.ok(await admit(request));
+  assert.equal(probes, 2);
+  t.mock.timers.tick(30_000);
+  assert.ok(await admit(request));
+  await settle();
+  const [published] = await host.coda.list(kind);
+  assert.deepEqual(published.spec.models, [model]);
+  assert.equal(published.spec.defaultModel, model.id);
+  t.mock.timers.tick(30_000);
+  assert.ok(await admit(request));
+  assert.equal(probes, 3);
+});
 
 test('Claude forget removes the SDK transcript for the isolated directory only', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'claude-isolated-transcript-')));

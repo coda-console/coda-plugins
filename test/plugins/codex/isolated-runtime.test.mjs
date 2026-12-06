@@ -3,16 +3,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readFrames, writeFrames } from '@coda-console/protocol/frames';
 import { assertModelTools, captureEvidence, fakeResponses } from '../../helpers/codex-responses.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runtime.mjs';
-import { openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
+import { FRAME_BYTES, openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
 import { reverseTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
 import { isolatedCatalog, isolatedConfig, nativeCodex, requireDarwin, sandboxCommand } from '../../../plugins/codex/agent/isolated-config.mjs';
 
@@ -92,6 +93,23 @@ test('execution grants bind authenticated Core identities, Friends subjects and 
   assert.deepEqual(stopped, [{ runtime: f.ref.id, scope: JSON.stringify(principal), participant: f.participant }]);
   assert.equal(await f.admit(friend, principal), null);
 });
+
+test('the Core adapter rejects ACP frames larger than the runtime limit',
+  { skip: process.platform !== 'darwin', timeout: 5000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'coda-codex-isolated-frame-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const entry = new URL('../../../plugins/codex/agent/core-isolated-entry.mjs', import.meta.url);
+    const child = spawn(process.execPath, [fileURLToPath(entry)], {
+      signal: t.signal, env: { ...process.env, CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: 'http://127.0.0.1:1/mcp' },
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', part => { stderr += part; });
+    child.stdout.resume();
+    const closed = once(child, 'close');
+    child.stdin.end(JSON.stringify(rpc(1, 'initialize', { protocolVersion: 1, padding: 'x'.repeat(FRAME_BYTES) })) + '\n');
+    assert.equal((await closed)[0], 1);
+    assert.match(stderr, /too_large/);
+  });
 
 test('Seatbelt denies host HOME, .ssh, Coda state and project reads and writes including the APFS Data alias', { skip: process.platform !== 'darwin' }, async t => {
   const outside = await realpath(await mkdtemp(join(tmpdir(), 'coda-host-files-')));

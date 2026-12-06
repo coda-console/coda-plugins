@@ -1,22 +1,16 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
-import { openIsolated } from '../lib/isolated-session.mjs';
+import { readFrames } from '@coda-console/protocol/frames';
+import { FRAME_BYTES, openIsolated } from '../lib/isolated-session.mjs';
 
 const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback } = process.env;
 if (!directory || !callback) throw new Error('缺少 Core 隔离运行时环境');
 const stop = new AbortController(), { signal } = stop;
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
 
-async function* frames(input) {
-  const lines = createInterface({ input: Readable.fromWeb(input), crlfDelay: Infinity });
-  try {
-    for await (const line of lines) if (line.length) yield JSON.parse(line);
-  } finally { lines.close(); }
-}
 const processHost = {
-  frames: { read: frames },
+  frames: { read: readFrames },
   async spawn(command, args, options) {
     const child = spawn(command, args, { ...options, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     child.exited = new Promise(resolve => child.once('close', resolve));
@@ -38,7 +32,7 @@ async function emit(message) {
   if (!process.stdout.write(JSON.stringify(message) + '\n')) await once(process.stdout, 'drain', { signal });
 }
 const input = async () => {
-  for await (const message of frames(Readable.toWeb(process.stdin))) {
+  for await (const message of readFrames(Readable.toWeb(process.stdin), { maxBytes: FRAME_BYTES })) {
     try { await native.send(message); }
     catch (error) {
       if (!error.rpcCode) throw error;

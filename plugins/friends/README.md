@@ -207,6 +207,8 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 借用端从已核验的好友定向目录发现目标，经 `coda/agent-runtime-gateway@1` 转发隔离运行时。较早的机器授权目录照读。Friends 0.27.6 将隔离运行时的转发交给 Core，需要 Core 60 或更高版本。升级过的出借 Agent 提供这些档位时，选择器按模型显示。好友桥仍可接收发给出借方的旧版好友请求，借用端自身使用隔离运行时。
 
+通过同空间另一台机器出借时，入口 Core 需要包含好友委托修复（[Coda #3275](https://github.com/coda-console/coda/pull/3275)）。授权列表中，Core 托管的借用显示授权的可用、撤销或清理状态。由旧好友桥转发的借用还可显示「使用中」。
+
 ## 社交网关
 
 签名写入与记录查询全部透传 `coda/accord@1`，网关自己没有第二份目录库。本机网关记录（`friends/social@1`，key `local`）的 `status` 给出作者、证书状态（`no_identity` / `needs_cert` / `active`）、好友数、待发数与暂停的 kind。

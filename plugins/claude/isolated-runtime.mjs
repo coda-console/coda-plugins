@@ -6,6 +6,8 @@ import { join } from 'node:path';
 const KIND = 'coda/agent-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
 const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER };
+// Core also asks for the grant while a connection is active.
+const CATALOG_RETRY_MS = 30_000;
 
 export async function registerRuntime(coda, { agent, title, discoverCatalog, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -18,13 +20,19 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
   const resource = { kind: KIND, key: 'local' };
   const { id, owner } = await coda.put(resource, { spec });
   const catalogStop = new AbortController();
-  const publishCatalog = async catalog => {
-    if (!catalogStop.signal.aborted && catalog.models.length)
+  let discovery = null, nextProbeAt = 0;
+  function probeCatalog(retry = true) {
+    const { signal } = catalogStop;
+    if (!native || !discoverCatalog || signal.aborted || discovery || Date.now() < nextProbeAt) return;
+    if (retry) nextProbeAt = Date.now() + CATALOG_RETRY_MS;
+    discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(async catalog => {
+      if (signal.aborted || !catalog.models.length) return;
       await coda.put(resource, { spec: { ...spec, ...catalog } });
-  };
-  const catalogError = () => {
-    if (!catalogStop.signal.aborted) console.error('Claude 隔离运行时暂时无法更新模型目录');
-  };
+      nextProbeAt = Infinity;
+    }).catch(() => {
+      if (!signal.aborted) console.error('Claude 隔离运行时暂时无法更新模型目录');
+    }).finally(() => { discovery = null; });
+  }
 
   async function friendGrant(peer, participant, authorizationId, legacyMachine) {
     const bridges = await coda.list(BRIDGE, { scope: 'local' }).catch(error => {
@@ -41,21 +49,22 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     return peer[policy.subject.kind] === policy.subject.key ? policy : null;
   }
 
-  const admission = coda.protocols.register(KIND, 'execution-grant', ({ record, caller, principal, participant, authorizationId }) => {
+  const admission = coda.protocols.register(KIND, 'execution-grant', async ({ record, caller, principal, participant, authorizationId }) => {
     if (record.kind !== KIND || record.id !== id) return null;
     const peer = caller.delegatedFriend ?? caller.friend;
     if (peer) {
       if (principal[0] !== 'friend' || principal[1] !== (peer.rootAuthor ?? null)) return null;
-      return friendGrant(peer, participant, authorizationId, caller.delegatedFriend ? undefined : peer.machine)
-        .then(policy => {
-          if (!policy) return null;
-          const { subject, isolation, ...grant } = policy;
-          return { ...grant, scope: friendIdentity(isolation ?? peer) };
-        });
+      const policy = await friendGrant(peer, participant, authorizationId, caller.delegatedFriend ? undefined : peer.machine);
+      if (!policy) return null;
+      probeCatalog();
+      const { subject, isolation, ...grant } = policy;
+      return { ...grant, scope: friendIdentity(isolation ?? peer) };
     }
     if (principal[0] === 'backend' && principal[1] === caller.machine && caller.machine && !caller.plugin
-      && !caller.local && caller.role !== 'client' && (authorizationId === null || authorizationId === id))
+      && !caller.local && caller.role !== 'client' && (authorizationId === null || authorizationId === id)) {
+      probeCatalog();
       return { id, ...unlimited };
+    }
     return null;
   });
 
@@ -98,9 +107,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
       return clear(friendIdentity(peer), participant);
     });
 
-  const discovery = native && discoverCatalog
-    ? discoverCatalog(catalogStop.signal).then(publishCatalog).catch(catalogError)
-    : null;
+  probeCatalog(false);
   return () => {
     catalogStop.abort();
     forget.dispose();
