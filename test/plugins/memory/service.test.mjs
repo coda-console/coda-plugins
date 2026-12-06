@@ -1,23 +1,21 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
-import fsp from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { ENTRY_MAX, LOG_REC, TREE_REC } from '../../../plugins/memory/lib/definitions.mjs';
 import { decodeLog, encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
-import { memoryRel, projectDir, safeProjectId } from '../../../plugins/memory/lib/queue.mjs';
+import { memoryRel, projectDir, safeProjectId, withProjectLock } from '../../../plugins/memory/lib/queue.mjs';
 import { forget, nap, note, owner, recall, wake, zoom } from '../../../plugins/memory/lib/service.mjs';
 import { readSettings } from '../../../plugins/memory/lib/settings.mjs';
 import { fileHash, snapshot, temporary } from './helpers.mjs';
 
+import { interceptFs, trackWrites } from './fs-fixture.mjs';
+import { withChildren } from './process-fixture.mjs';
+
 const date = '2026-11-29';
 const localMidnight = new Date(2026, 10, 29, 0, 1);
 const invalid = { code: 'invalid_argument' };
-const run = promisify(execFile);
 const child = fileURLToPath(new URL('./note-child.mjs', import.meta.url));
 const memoryText = id => `记忆 ${id} 🧠`;
 const raw = (id, text = memoryText(id)) => `#${id} ${date} ${text}`;
@@ -26,10 +24,11 @@ const summary = block => `摘要 ${block}`;
 const summaryLine = block => `#${block} ${summary(block)}`;
 const range = (count, fn) => Array.from({ length: count }, (_, i) => fn(i));
 
-function workspace(t) {
-  const root = temporary(t), repoDir = join(root, '研究仓'), stateDir = join(root, 'state');
+function workspace(t, root = temporary(t)) {
+  const repoDir = join(root, '研究仓'), stateDir = join(root, 'state');
   mkdirSync(repoDir);
   mkdirSync(stateDir);
+  trackWrites(t, root);
   const ctx = { projectId: 'research', repoDir, stateDir, settings: readSettings(), now: localMidnight };
   const dir = join(stateDir, memoryRel(ctx.projectId));
   return { ctx, root, repoDir, dir, log: join(dir, 'LOG.txt'), tree: join(dir, 'TREE'), config: join(dir, 'config') };
@@ -45,24 +44,30 @@ function seedLayer(w, size, count, textForBlock = summary) {
   writeFileSync(join(w.tree, String(size)), Buffer.concat(range(count, i => encodeTree(textForBlock(label(i * size, size))))));
 }
 
-// 在指定的那次真实文件同步前抛 EIO；写入与截断都照常经过文件系统。
-async function failSync(t, path, call) {
-  await using handle = await fsp.open(path);
-  const sync = t.mock.method(Object.getPrototypeOf(handle), 'sync');
-  sync.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('文件同步失败'), { code: 'EIO' }); }, call - 1);
+// 只让指定文件的句柄在 fsync 时失败，其他层继续实际同步。
+function failSync(t, path) {
+  let pending = true;
+  return interceptFs(t, 'open', target => target === path, async (open, ...args) => {
+    const handle = await open(...args);
+    const sync = handle.sync.bind(handle);
+    handle.sync = () => {
+      if (!pending) return sync();
+      pending = false;
+      throw Object.assign(new Error('文件同步失败'), { code: 'EIO' });
+    };
+    return handle;
+  });
 }
 
-// 在取得真实的层长后执行一次外部文件变动，精确控制无共享锁的写方与当前调用的顺序。
+// 在取得指定层的真实长度后执行一次外部文件变动。
 function afterLayerStat(t, path, change) {
-  const lstat = fsp.lstat;
   let changed = false;
-  const patch = t.mock.method(fsp, 'lstat', async (target, ...args) => {
-    const info = await lstat(target, ...args);
-    if (target === path && !changed) { changed = true; change(); }
+  const restore = interceptFs(t, 'lstat', target => target === path, async (lstat, ...args) => {
+    const info = await lstat(...args);
+    if (!changed) { changed = true; change(); }
     return info;
   });
-  syncBuiltinESMExports();
-  t.after(() => { patch.mock.restore(); syncBuiltinESMExports(); });
+  t.after(restore);
 }
 
 test('空库提示第一条的记法；首条以本机日期写入并逐字读回', async t => {
@@ -302,20 +307,24 @@ test('组装提示遇到坏日志时保留 store_corrupt，并说明已生效的
 test('note 完整写入后 fsync 失败，返回已写编号和不要重记的提示', async t => {
   const w = workspace(t);
   seed(w, 0);
-  await failSync(t, w.log, 1);
-  await assert.rejects(note(w.ctx, { text: '已写原文' }), {
-    code: 'EIO', written: { id: 0 }, message: /^已记为 #0，不要重记.*文件同步失败/,
-  });
+  const restore = failSync(t, w.log);
+  try {
+    await assert.rejects(note(w.ctx, { text: '已写原文' }), {
+      code: 'EIO', written: { id: 0 }, message: /^已记为 #0，不要重记.*文件同步失败/,
+    });
+  } finally { restore(); }
   assert.deepEqual(readFileSync(w.log), encodeLog(0, date, '已写原文'));
 });
 
 test('nap 完整写入后 fsync 失败，返回已写块和不要重提的提示', async t => {
   const w = workspace(t);
   seed(w, 2);
-  await failSync(t, w.log, 1);
-  await assert.rejects(nap(w.ctx, { block: '0-1', summary: '已写摘要' }), {
-    code: 'EIO', written: { block: '0-1' }, message: /^摘要 0-1 已写入，不要重提.*文件同步失败/,
-  });
+  const restore = failSync(t, join(w.tree, '2'));
+  try {
+    await assert.rejects(nap(w.ctx, { block: '0-1', summary: '已写摘要' }), {
+      code: 'EIO', written: { block: '0-1' }, message: /^摘要 0-1 已写入，不要重提.*文件同步失败/,
+    });
+  } finally { restore(); }
   assert.deepEqual(readFileSync(join(w.tree, '2')), encodeTree('已写摘要'));
   assert.deepEqual(await nap(w.ctx), { done: true });
 });
@@ -332,18 +341,14 @@ test('六个操作校验额外字段，非法输入不改研究仓', async t => 
 
 test('note 已经落盘但释放项目锁失败时，仍回报已记编号并保留原错误码', async t => {
   const w = workspace(t);
-  const remove = fsp.rm;
-  const patch = t.mock.method(fsp, 'rm', async (path, ...args) => {
-    if (path === join(w.ctx.stateDir, 'projects', w.ctx.projectId, '.lock')) {
-      throw Object.assign(new Error('清理项目锁失败'), { code: 'EIO' });
-    }
-    return remove(path, ...args);
+  const lock = join(projectDir(w.ctx.stateDir, w.ctx.projectId), '.lock');
+  const restore = interceptFs(t, 'rm', path => path === lock, () => {
+    throw Object.assign(new Error('清理项目锁失败'), { code: 'EIO' });
   });
-  syncBuiltinESMExports();
   try {
     await assert.rejects(note(w.ctx, { text: '已追加' }), { code: 'EIO', message: /^已记为 #0，不要重记/ });
     assert.equal((await wake(w.ctx)).text, raw(0, '已追加'));
-  } finally { patch.mock.restore(); syncBuiltinESMExports(); }
+  } finally { restore(); }
 });
 
 test('recall 在 5000 条多字节记录中搜索整行，跨读块匹配并只返回最新 200 条', async t => {
@@ -494,8 +499,9 @@ test('级联丢弃的第二次 fsync 失败，随后按 nap 重建，wake 不再
   const sizes = [2, 4, 8, 16];
   for (const size of sizes) seedLayer(w, size, 16 / size);
   assert.equal((await wake(w.ctx)).text, summaryLine('0-15'));
-  await failSync(t, w.log, 2);
-  await assert.rejects(forget(w.ctx, { block: '0-1' }), { code: 'EIO' });
+  const restore = failSync(t, join(w.tree, '8'));
+  try { await assert.rejects(forget(w.ctx, { block: '0-1' }), { code: 'EIO' }); }
+  finally { restore(); }
   const counts = sizes.map(size => statSync(join(w.tree, String(size))).size / TREE_REC);
   let state = await nap(w.ctx);
   while (!state.done) {
@@ -525,28 +531,57 @@ test('wake、recall、zoom 和无参 nap 对空仓、已有树及残尾保持整
   }
 });
 
-test('50 个并发 note 和四个子进程各写 25 条，每个返回编号都与真实记录一致', async t => {
-  const w = workspace(t);
-  const subprocesses = range(4, async i => {
-    const { stdout } = await run(process.execPath, [child, w.ctx.repoDir, w.ctx.stateDir, w.ctx.projectId, String(i)]);
-    const entries = JSON.parse(stdout);
-    assert.equal(entries.length, 25);
-    return entries;
+test('50 个并发 note 和四个子进程各写 25 条，每个返回编号都与真实记录一致', { timeout: 20_000 }, async t => {
+  await withChildren(t, async (start, root, stopChildren) => {
+    const w = workspace(t, root);
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const holding = withProjectLock(w.ctx.stateDir, w.ctx.projectId, async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    let local = [];
+    try {
+      await Promise.race([entered.promise, holding]);
+      local = range(50, async i => {
+        const text = `本进程记录 ${i}`;
+        const { id, date } = await note(w.ctx, { text });
+        return { id, date, text };
+      });
+      const localDone = Promise.all(local);
+      localDone.catch(() => {}); // 失败也先完成所有写方的收尾
+      const { now } = w.ctx;
+      const dateParts = [now.getFullYear(), now.getMonth(), now.getDate()].map(String);
+      const writers = range(4, i => start(child, [w.ctx.repoDir, w.ctx.stateDir, w.ctx.projectId, String(i), ...dateParts]));
+      const blocked = await Promise.all(writers.map(writer => writer.receive('blocked')));
+      assert.deepEqual(blocked.map(message => message.owner), writers.map(() => process.pid));
+      assert.equal(existsSync(w.log), false);
+      release.resolve();
+      await holding;
+      const batches = [await localDone];
+      for (const writer of writers) {
+        await writer.send('retry');
+        const { entries } = await writer.receive('written');
+        assert.equal(entries.length, 25);
+        assert.deepEqual(await writer.closed, { code: 0, signal: null });
+        batches.push(entries);
+      }
+      for (const entries of batches) {
+        for (let i = 1; i < entries.length; i++) assert.ok(entries[i - 1].id < entries[i].id);
+      }
+      const all = batches.flat().sort((a, b) => a.id - b.id);
+      assert.deepEqual(all.map(entry => entry.id), range(150, i => i));
+      const bytes = readFileSync(w.log);
+      assert.equal(bytes.length, 150 * LOG_REC);
+      for (const [id, entry] of all.entries()) {
+        assert.equal(entry.date, date);
+        assert.deepEqual(decodeLog(bytes.subarray(id * LOG_REC, (id + 1) * LOG_REC), id), entry);
+      }
+    } finally {
+      release.resolve();
+      await stopChildren();
+      await Promise.allSettled([holding, ...local]);
+    }
   });
-  const local = range(50, async i => {
-    const text = `本进程记录 ${i}`;
-    const { id, date } = await note(w.ctx, { text });
-    return { id, date, text };
-  });
-  const batches = await Promise.all([Promise.all(local), ...subprocesses]);
-  for (const entries of batches) {
-    for (let i = 1; i < entries.length; i++) assert.ok(entries[i - 1].id < entries[i].id);
-  }
-  const all = batches.flat().sort((a, b) => a.id - b.id);
-  assert.deepEqual(all.map(entry => entry.id), range(150, i => i));
-  const bytes = readFileSync(w.log);
-  assert.equal(bytes.length, 150 * LOG_REC);
-  for (const [id, entry] of all.entries()) assert.deepEqual(decodeLog(bytes.subarray(id * LOG_REC, (id + 1) * LOG_REC), id), entry);
 });
 
 // ---- 按项目存放：记忆在插件状态目录里，不在检出目录里 ----
@@ -674,12 +709,15 @@ test('项目级记忆已存在时不导入；旧记忆损坏时报错且不留�
 
 test('导入在最终发布那一步失败：记忆目录不存在、暂存目录清掉，重试从头完整导入', async t => {
   const w = workspace(t), old = legacy(w, 4), project = join(w.ctx.stateDir, 'projects', 'research');
-  const rename = t.mock.method(fsp, 'rename', async () => { throw Object.assign(new Error('发布失败'), { code: 'EIO' }); });
-  syncBuiltinESMExports();
+  let attempts = 0;
+  const restore = interceptFs(t, 'rename', (_from, to) => to === join(project, 'memory'), () => {
+    attempts++;
+    throw Object.assign(new Error('发布失败'), { code: 'EIO' });
+  });
   try {
     await assert.rejects(wake(w.ctx), { code: 'EIO' });
-    assert.equal(rename.mock.callCount(), 1);
-  } finally { rename.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(attempts, 1);
+  } finally { restore(); }
   assert.equal(existsSync(join(project, 'memory')), false);
   assert.deepEqual(readdirSync(project).filter(name => name !== '.lock'), []);
   assert.equal((await wake(w.ctx)).total, 4);
@@ -729,15 +767,12 @@ test('owner 经导入路径带 repo：导入完成时归属已随整份记忆可
 
 test('note 首写的归属发布中断：条目还没写（无「已记为」，可安全重记），重试时归属与条目一起补上', async t => {
   const w = workspace(t), digest = 'c'.repeat(32);
-  const rename = fsp.rename;
-  const fail = t.mock.method(fsp, 'rename', async (from, to, ...args) => {
-    if (to.endsWith('REPO')) throw Object.assign(new Error('发布归属失败'), { code: 'EIO' });
-    return rename(from, to, ...args);
+  const restore = interceptFs(t, 'rename', (_from, to) => to === join(w.dir, 'REPO'), () => {
+    throw Object.assign(new Error('发布归属失败'), { code: 'EIO' });
   });
-  syncBuiltinESMExports();
   try {
     await assert.rejects(note({ ...w.ctx, repo: digest }, { text: '第一条' }), { code: 'EIO' });
-  } finally { fail.mock.restore(); syncBuiltinESMExports(); }
+  } finally { restore(); }
   assert.equal(existsSync(w.log), false); // 条目没写：重记安全，不会另起一份带归属之外内容的东西
   assert.equal(existsSync(join(w.dir, 'REPO')), false); // 归属发布中断：没有半份
   // 重试即恢复：归属与条目一起落盘；换来源的续写被挡，之后的写照常沿用原归属。
