@@ -33,6 +33,7 @@ import { reportedCodexCompactions } from './compaction.mjs';
 import { codexDisplayNames } from './display.mjs';
 import { trustedCodaMcpRequests } from './mcp-policy.mjs';
 import { writableCodexSessionTmp } from './session-tmp.mjs';
+import { refreshOnCodexQuota } from './quota.mjs';
 import { CodexQuestions, shownCodexAsyncMessages } from './questions.mjs';
 import { CodexUnrecognized, listenUnrecognized, reportedCodexUnrecognized } from './unrecognized.mjs';
 
@@ -101,7 +102,8 @@ const adapter = new URL(import.meta.resolve('@agentclientprotocol/codex-acp'));
 registerHooks({ load(url, context, nextLoad) {
   const loaded = nextLoad(url, context);
   if (url !== adapter.href) return loaded;
-  return { ...loaded, source: reportedCodexUnrecognized(shownCodexAsyncMessages(reportedCodexCompactions(reportedCodexSleeps(reportedCodexFailures(codexOptionsAsShown(relayedCodexStreams(orderedCodexTitles(followCodexProcessExit(continuedCodexSubagents(
-    promptRequiredCodexSteering(instructedCodexThreads(countedCodexUsage(servedCodexModels(networkedCodexDevelopment(manualCodexApproval(writableCodexSessionTmp(trustedCodaMcpRequests(Buffer.from(loaded.source).toString('utf8'))))))))))))))))))) };
+  const source = reportedCodexUnrecognized(shownCodexAsyncMessages(reportedCodexCompactions(reportedCodexSleeps(reportedCodexFailures(codexOptionsAsShown(relayedCodexStreams(orderedCodexTitles(followCodexProcessExit(continuedCodexSubagents(
+    promptRequiredCodexSteering(instructedCodexThreads(countedCodexUsage(servedCodexModels(networkedCodexDevelopment(manualCodexApproval(writableCodexSessionTmp(trustedCodaMcpRequests(Buffer.from(loaded.source).toString('utf8')))))))))))))))))));
+  return { ...loaded, source: refreshOnCodexQuota(source) };
 } });
 await import(adapter.href);

@@ -540,6 +540,8 @@ test('as a centre, the resources page reads quota through the service of its mac
   assert.ok(served.spec.resources.every(r => r.values.some(v => v.value === '剩余 75%')));
   assert.deepEqual(f.told.filter(([op]) => op === 'quota').map(([, account]) => account).sort(), [...ids].sort());
   assert.equal((await f.events()).filter(e => e.method === 'account/rateLimits/read').length, before);
+  const refresh = f.act('refresh-quota', {});
+  assert.equal(await refresh.ended, 0, refresh.stderr);
   // What changes is told, so that what the service kept (and the record of the centre) follows.
   const select = f.act('select', { account: ids[1] });
   assert.equal(await select.ended, 0, select.stderr);
@@ -548,7 +550,7 @@ test('as a centre, the resources page reads quota through the service of its mac
   const removed = f.act('remove', { account: ids[1] });
   assert.equal(await removed.ended, 0, removed.stderr);
   assert.equal((await f.login('third')).code, 0);
-  assert.deepEqual(f.told.filter(([op]) => op !== 'quota'), [['invalidate', ids[1]], ['invalidate', ids[0]], ['forget', ids[1]], ['invalidate', identity('third')]]);
+  assert.deepEqual(f.told.filter(([op]) => op !== 'quota'), [['invalidate', undefined], ['invalidate', ids[1]], ['invalidate', ids[0]], ['forget', ids[1]], ['invalidate', identity('third')]]);
   // A failure of a reading is the row's, as when read here.
   const failing = await scripts(t, HOST);
   assert.equal((await failing.login('only')).code, 0);

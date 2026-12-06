@@ -146,6 +146,11 @@ export async function serveAccountPool(coda, current) {
     served.push(await coda.stream(KIND, 'tokens', (request, ctx) => centre(ctx?.caller).tokens(request)));
     served.push(coda.handle(KIND, 'status', (input, ctx) => centre(ctx?.caller, { safe: true }).status()));
     served.push(coda.handle(KIND, 'report-fault', (input, ctx) => centre(ctx?.caller).reportFault(input)));
+    // Once the call ends, Coda reruns this plugin's resource command.
+    served.push(coda.handle(KIND, 'refresh-quota', async (input, ctx) => {
+      await centre(ctx?.caller).invalidateQuota();
+      return null;
+    }));
   } catch (error) { await withdraw(served).catch(() => {}); throw error; }
   return { dispose: () => withdraw(served) };
 }
