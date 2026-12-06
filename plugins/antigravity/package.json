@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.8.13",
+  "version": "1.8.14",
   "engines": {
     "coda": 61
   },

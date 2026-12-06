@@ -64,7 +64,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
 
-  // `strict`（route 路径用）：只有 not_found 算没有身份，别的读失败是答不上；按没有身份往下走会答 null，Core 就结束连接。
+  // `strict`（route、execution-grant 复核路径用）：只有 not_found 算没有身份，别的读失败是答不上；按没有身份往下走会答 null，Core 就结束连接。
   async function identity({ strict = false } = {}) {
     let accord = null;
     try { accord = await coda.get(ACCORD); } catch (e) {
@@ -488,7 +488,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       const record = await agentRecord(provider.spec.nativeAgent);
       if (legacyMachine || !lendsCodex(record) || !matchesRuntime(provider, record)) return null;
     }
-    const { machine: holder } = await identity();
+    const { machine: holder } = await identity({ strict: true });
     const policy = await store.agentExecutionGrant({ target, participant, authorizationId, agent: provider.spec.nativeAgent, holder, legacyMachine });
     if (!policy || caller.plugin === 'codex' && agentSubject(policy.row).kind !== 'rootAuthor') return null;
     const { row, isolation } = policy;
@@ -660,7 +660,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
           { agent: offer.agent, grant: offer.grant, runtime: offer.runtime, participant: search.participant },
           { delegateFriend: bridge.owner });
       } catch (error) {
-        if (error.code === 'forbidden' || error.code === 'not_found') return null;
+        if (error.code === 'forbidden') return null;
         throw error;
       }
     }
@@ -690,7 +690,11 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     streams: () => [...active.values()].reduce((sum, one) => sum + one.size, sessions.size()),
     async start() {
       try {
-        ({ id: bridgeId, owner } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: {} }));
+        // put 整份换掉 spec：入口机订阅着这条记录，换代重启时写进缺 author 的 spec 会让它把本机整个筛掉。
+        // 先带上本机的机器钥匙（读不出时沿用记录上已有的），都没有才是空的。
+        let { machine: author } = await identity();
+        if (!isAuthor(author)) author = (await coda.list(BRIDGE, { scope: 'local' })).find(entry => entry.plugin === 'friends')?.spec.author;
+        ({ id: bridgeId, owner } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: isAuthor(author) ? { author } : {} }));
         handles.push(await coda.handle(BRIDGE, 'execution-grant', executionGrant));
         handles.push(await coda.handle(BRIDGE, 'list-grants', (_, ctx) => { manageFrom(ctx); return localList(); }));
         handles.push(await coda.handle(BRIDGE, 'bound-root', async ({ rootAuthor }, ctx) => {

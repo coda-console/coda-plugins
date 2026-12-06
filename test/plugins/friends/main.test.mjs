@@ -33,11 +33,12 @@ test('activate registers the policy and sharing handlers, the gateway operations
   const h = await host(t);
   t.after(deactivate);
   await activate(h.coda);
+  await settled();
   assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
     'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets']);
-  assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route', 'friends/agent-bridge@1/execution-grant',
-    ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec']);
-  await settled();
+  assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
+    ...['execution-grant', 'list-grants', 'bound-root', 'grant', 'edit-grant', 'revoke-grant', 'bind-participant'].map(name => `friends/agent-bridge@1/${name}`),
+    ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec'].sort());
   // 调用方转发 exec。好友桥保留出借流，隔离运行时网关只登记选路。
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
   assert.deepEqual(h.streams.sort(), [...six('friends/agent-bridge@1'), 'friends/agent-bridge@1/runtime-in', 'friends/agent-bridge@1/runtime-out', 'friends/agent-bridge@1/mcp-local',
@@ -80,7 +81,7 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
     { id: 'px-2', local: false, plugin: 'friends', spec: { name: '别的电脑上的代理记录' }, status: { available: true } },
     { id: 'ot-1', local: false, plugin: 'other', spec: { name: '别的插件的' }, status: { available: true } }];
   h.coda.error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
-  h.coda.list = async (kind, filter) => { assert.equal(kind, 'remote-exec/machine@1'); return filter?.scope === 'local' ? rows.filter(row => row.local) : rows; };
+  h.coda.list = async (kind, filter) => { if (kind === 'friends/agent-bridge@1') return []; assert.equal(kind, 'remote-exec/machine@1'); return filter?.scope === 'local' ? rows.filter(row => row.local) : rows; };
   await activate(h.coda);
   const page = h.open();
   for (const [rid, type, more] of [['a', 'grants.list'], ['b', 'ledger.list', { friend: `ed25519:${'1'.repeat(64)}`, limit: 20 }], ['c', 'proxies.list', { friend: `ed25519:${'1'.repeat(64)}` }], ['d', 'grants.targets'], ['e', 'grants.revoke', { grant: 'nope' }]]) {

@@ -97,8 +97,10 @@ for (const plugin of ['claude', 'antigravity']) {
     assert.deepEqual((await legacyRead.next()).value, { ready: true });
     await legacyRead.return();
 
-    for (const caller of [{ friend: {} }, { ...peer, role: 'client' }, { machine: TEST_OWNER, plugin: 'other' }])
+    for (const caller of [{ ...peer, role: 'client' }, { machine: TEST_OWNER, plugin: 'other' }])
       await assert.rejects(forget(caller), { code: 'forbidden' });
+    // No Friends bridge is published here: the grant cannot be checked, which is not a refusal.
+    await assert.rejects(forget({ friend: {} }), { code: 'service_unavailable' });
     assert.equal(stopped.length, 0);
 
     const scope = JSON.stringify(['core', peer.machine, entry.id]);

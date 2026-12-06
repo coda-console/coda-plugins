@@ -381,6 +381,21 @@ test('范围门禁在流程里的位置：开 PR 之后、项目检查之前；�
   assert.ok(!values(flow.process).some(v => v.$type === 'coda:Input' && v.name === 'contract' && v.default !== undefined), '契约没有默认值');
 });
 
+test('派块换人带「目标」：progress-result 的 AgentTarget 拼进 agent 对象，没写不含 agentTarget，没换人原样传开工值', async () => {
+  const { params, nodes, values } = await definition();
+  const kickoff = { executor: { agent: 'codex' }, executor2: { agent: 'claude-sdk' }, reviewer: { agent: 'kimi' } };
+  const result = extra => ({ executor: '', executor2: '', reviewer: '', executorModel: '', executorEffort: '', executorMode: '', executorAgentTarget: '', executor2Model: '', executor2Effort: '', executor2Mode: '', executor2AgentTarget: '',
+    reviewerModel: '', reviewerEffort: '', reviewerMode: '', reviewerAgentTarget: '', ...extra });
+  const value = (name, extra) => evaluate(params('piece')[name].slice(1), { inputs: kickoff, 'progress-result': result(extra) }).value;
+  assert.deepEqual(value('executor', { executor: 'opencode', executorAgentTarget: 'uuid-1' }), { agent: 'opencode', agentTarget: 'uuid-1' });
+  assert.deepEqual(value('executor2', { executor2: 'kimi', executor2Model: 'm', executor2AgentTarget: 'uuid-2' }), { agent: 'kimi', model: 'm', agentTarget: 'uuid-2' });
+  assert.deepEqual(value('reviewer', { reviewer: 'grok', reviewerAgentTarget: 'uuid-3' }), { agent: 'grok', agentTarget: 'uuid-3' });
+  assert.deepEqual(value('executor', { executor: 'opencode' }), { agent: 'opencode' });
+  assert.deepEqual([value('executor', {}), value('executor2', { executor2AgentTarget: 'x' }), value('reviewer', {})], [kickoff.executor, kickoff.executor2, kickoff.reviewer]);
+  for (const role of ['executor', 'executor2', 'reviewer']) assert.ok(values(nodes['progress-result']).some(v => v.name === `${role}AgentTarget`), role);
+  assert.ok(nodes.progress.documentation[0].text.includes('「目标 …」'));
+});
+
 test('契约只交给提交验收的项目检查：没勾「交用户批准」时 inputs 是 { contract: 原文 }，勾了为空；合并前检查、块都不带', async () => {
   const { params } = await definition();
   const inputs = withContract => evaluateTyped(params('checks').inputs.slice(1), { inputs: { contract: CONTRACT }, pr: typedOutputs({ withContract }) });

@@ -230,6 +230,22 @@ test('派一块：备注最前面换人的行覆盖开工值，「无」表示�
   assert.equal(f.dispatch('piece', '第二评审者：cursor\n标题\n任务').title, '第二评审者：cursor', '不认第二评审者');
 });
 
+test('派一块：换人的行写「目标 …」输出各角色的 AgentTarget，FEEL 拼进 agent 对象；没写目标就不含 agentTarget，重复写报错', async t => {
+  const f = fixture(t); f.run('branch');
+  const uuid = '0b1f1f96-6060-4c7e-aeb3-fd461b49890b';
+  const outputs = f.dispatch('piece', `- 执行者：codex，模型 big-1，目标 ${uuid}\n备用执行者：claude-sdk，目标 ${uuid}\n评审者: kimi，模式 plan，目标 ${uuid}\n标题\n任务`);
+  assert.deepEqual([outputs.route, outputs.executorAgentTarget, outputs.executor2AgentTarget, outputs.reviewerAgentTarget], ['piece', uuid, uuid, uuid]);
+  assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', base: 'main', title: '标题', task: '任务', sync: false,
+    executor: { agent: 'codex', model: 'big-1', agentTarget: uuid }, executor2: { agent: 'claude-sdk', agentTarget: uuid }, reviewer: { agent: 'kimi', mode: 'plan', agentTarget: uuid }, leadDirectReview: false });
+  const plain = f.dispatch('piece', '执行者：codex，模型 big-1\n评审者：无\n标题\n任务');
+  assert.deepEqual([plain.executorAgentTarget, plain.executor2AgentTarget, plain.reviewerAgentTarget], ['', '', '']);
+  const inputs = await pieceInputs(plain, KICKOFF);
+  assert.deepEqual([inputs.executor, inputs.executor2, inputs.reviewer], [{ agent: 'codex', model: 'big-1' }, KICKOFF.executor2, null], '没写目标：不含 agentTarget，没换人的角色照旧');
+  const twice = f.dispatch('piece', `执行者：codex，目标 ${uuid}，目标 other\n标题\n任务`);
+  assert.equal(twice.route, 'progress');
+  assert.ok(twice.feedback.includes('「执行者」那一行的「目标 other」看不懂') && twice.feedback.includes('「目标 …」'), twice.feedback);
+});
+
 test('派块的写法解析不了、开工没填执行者备注也没写：不派，带着原因回到需求进行中，回来的原因保留', t => {
   const f = fixture(t); f.run('branch');
   f.run('check-failed', { STEP: '合并前检查' });

@@ -151,7 +151,7 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
     if (spec) agents.set(id, { ...agentRecord(id, spec), plugin, local }); else agents.delete(id);
     for (const listener of watchers) listener({ type: spec ? 'MODIFIED' : 'DELETED', id, entry: spec ? agents.get(id) : null });
   };
-  return { dir, accord, store, lend, host, lending, bridge, open, errors, changeAgent, startError, tick: () => ticks.at(-1)(), self: lending.self };
+  return { dir, accord, store, lend, host, lending, bridge, open, errors, changeAgent, startError, tick: () => ticks.at(-1)(), self: lending.self, coda, gw, timers, platform };
 }
 const catalogs = accord => accord.records.filter(r => r.kind === KIND_AGENTS);
 const read = async reader => new TextDecoder().decode((await reader.read()).value);
@@ -1089,4 +1089,103 @@ test('binding a participant for a route cannot refuse on an Accord it could not 
   await assert.rejects(bind(), { code: 'forbidden' });
   h.mendAccord();
   assert.deepEqual(await bind(), {});
+});
+
+test('an execution grant check that cannot read the Accord is unanswered, not null; without an Accord it is still null', async t => {
+  const h = await lentRoute(t, { kind: 'rootAuthor', key: F1 });
+  const check = () => h.host.call({ kind: BRIDGE, id: h.bridge.id }, 'execution-grant', { target: FORGED, participant: PARTICIPANT, authorizationId: null },
+    { caller: { machine: TEST_OWNER, plugin: 'antigravity' } });
+  for (const code of ['service_unavailable', 'timeout']) {
+    h.breakAccord(code);
+    await assert.rejects(check(), { code: 'service_unavailable', effects: 'none' }, `${code}：答 null 会让 Core 撤掉在跑的执行`);
+  }
+  h.breakAccord('not_found');
+  assert.equal(await check(), null, '确实没有 Accord');
+  h.mendAccord();
+  assert.equal(await check(), null, '参与者没绑定');
+});
+
+// 出借机的插件宿主换代（stop + 新实例 start）：入口机订阅出借机的桥记录，换代中途不能看到缺 author 的桥。
+test('a lender restart never writes a bridge without its author, so the ingress keeps the target until a real revoke', async t => {
+  const isolated = { kind: RUNTIME, id: FORGED, owner: TEST_OWNER, local: true, plugin: 'antigravity',
+    spec: { nativeAgent: AGY, agent: 'antigravity', title: 'Isolated', models: [], defaultModel: '', efforts: [], isolated: true } };
+  const lender = await setup(t, { isolated });
+  const { grant } = await lender.self['agents.grant']({ subject: { kind: 'rootAuthor', key: F1 }, agent: AGY });
+  const [published] = await lender.host.coda.list(BRIDGE, { scope: 'local' });
+  assert.equal(published.spec.author, MK);
+  assert.equal(published.status.offers.length, 1);
+
+  // 入口机：另一台机器，只看得到出借机的桥、Agent 与运行时记录；它的目录发布与撤回由替身记下。
+  const LENDER = 'lender-owner', IMK = key('d');
+  const dir = await mkdtemp(join(tmpdir(), 'friends-ingress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const remote = entry => ({ ...entry, owner: LENDER, location: LENDER, local: false });
+  const host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
+  const signs = [], retracts = [], none = { dispose() {} };
+  const ingressCoda = { ...host.coda,
+    get: async ref => ref.kind === ACCORD ? { kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: IMK },
+      status: { friends: structuredClone(FRIENDS), certificate: null } } : host.coda.get(ref),
+    query: async () => ({ records: [], truncated: false }),
+    list: async (kind, options) => kind === AGENT ? (await lender.coda.list(AGENT)).map(remote)
+      : kind === RUNTIME ? (await lender.host.coda.list(RUNTIME, { scope: 'local' })).map(remote)
+        : kind === BRIDGE ? [...await host.coda.list(kind, options), ...(await lender.host.coda.list(BRIDGE, { scope: 'local' })).map(remote)]
+          : host.coda.list(kind, options),
+    watch: async (kind, listener, options) => {
+      if (kind === ACCORD || kind === AGENT) return none;
+      if (kind !== BRIDGE) return host.coda.watch(kind, listener, options);
+      const own = await host.coda.watch(kind, listener, options);
+      const theirs = await lender.host.coda.watch(kind, event => listener({ ...event, ...(event.entry ? { entry: remote(event.entry) } : {}) }), { scope: 'local' });
+      return { dispose() { own.dispose(); theirs.dispose(); } };
+    } };
+  const ingress = createLending(ingressCoda, { runtimeGateway: () => FORGED, store: createRpcStore(dir), platform: 'darwin',
+    signRpc: async record => { signs.push(structuredClone(record)); }, retractRpc: async record => { retracts.push(record); },
+    onError: e => lender.errors.push(e), timers: { setInterval: () => 1, clearInterval: () => {} } });
+  t.after(() => { ingress.stop(); host.close(); });
+  await ingress.start();
+  const route = () => ingress.gatewayRoute({ stream: 'runtime-out', renew: true, caller: { friend: { machine: F1M, rootAuthor: F1 } },
+    input: { target: targetId(MK, `${grant}\0${FORGED}`), participant: PARTICIPANT, connection: CONNECTION } });
+  await until(() => signs.some(record => JSON.stringify(record.body).includes(AGY)), '入口机发布了含出借目标的目录');
+  assert.equal((await route()).runtime.id, FORGED);
+
+  // 换代：旧实例停下，新实例在同一份记录上 start；每次写进来的桥记录与那一刻入口机的回答都记下。
+  const seen = [], routes = [];
+  const watched = await lender.host.coda.watch(BRIDGE, event => {
+    seen.push(structuredClone(event.entry?.spec));
+    routes.push(route());
+  }, { scope: 'local' });
+  t.after(() => watched.dispose());
+  const signed = signs.length;
+  lender.lending.stop();
+  // 写进宿主要一点时间，入口机在这段里重算。
+  const slow = { ...lender.coda, put: async (...args) => { const written = await lender.host.coda.put(...args); await new Promise(resolve => setTimeout(resolve, 20)); return written; } };
+  const next = createLending(slow, { runtimeGateway: () => FORGED, store: lender.store, signRpc: lender.gw.signRpc, retractRpc: lender.gw.retractRpc,
+    onAccord: lender.gw.onAccord, onError: e => lender.errors.push(e), timers: lender.timers, platform: 'darwin' });
+  t.after(() => next.stop());
+  await next.start();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(seen.length > 0);
+  for (const spec of seen) assert.equal(spec?.author, MK, '换代没写过缺 author 的桥记录');
+  for (const answer of await Promise.all(routes)) assert.notEqual(answer, null, '换代期间入口机的复核答 null 会让 Core 结束借用连接');
+  assert.deepEqual(retracts, []);
+  for (const record of signs.slice(signed)) assert.ok(JSON.stringify(record.body).includes(AGY), '入口机没发过不含该目标的目录');
+  const [after] = await lender.host.coda.list(BRIDGE, { scope: 'local' });
+  assert.deepEqual([after.spec.author, after.status.offers.length], [MK, 1]);
+
+  // 真撤权：目标从入口机的目录里拿掉，复核答 null。
+  await next.self['agents.revoke']({ grant });
+  await until(() => retracts.length > 0, '入口机撤回了目录');
+  assert.equal(await route(), null);
+});
+
+test('a restart that cannot read the Accord keeps the bridge author it already published', async t => {
+  const h = await lentRoute(t, { kind: 'rootAuthor', key: F1 });
+  h.lending.stop();
+  h.breakAccord('service_unavailable');
+  const next = createLending(h.coda, { runtimeGateway: () => FORGED, store: h.store, signRpc: h.gw.signRpc, retractRpc: h.gw.retractRpc,
+    onAccord: h.gw.onAccord, onError: e => h.errors.push(e), timers: h.timers, platform: 'darwin' });
+  t.after(() => next.stop());
+  await next.start();
+  const [bridge] = await h.host.coda.list(BRIDGE, { scope: 'local' });
+  assert.equal(bridge.spec.author, MK);
+  assert.equal(bridge.status.offers.length, 1);
 });
