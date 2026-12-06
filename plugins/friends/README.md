@@ -239,6 +239,7 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。
 - 好友页读目录里的 `friends/machine@1`，Accord 的写（接受、互认、移除）在页面交互时发起；模块在 `activate` 时监听本机 Accord 记录（证书、好友表），用来刷新网关记录、写 `friends/machine@1`、证书恢复后冲洗待发队列。
 - 待发的 `body` 只在本机 `outbox.json`，不经别处。
+- 借用对照 `friends/agent-lending@1`（每台一条，key `local`，权限组 `read`）：`status.lent` 是这台借给好友的 Agent 授权（`authorizationId` 即 Coda 借用执行记录里的授权号，`friend` 是好友的根身份或机器钥匙，`subject` 说是哪种，`title`、`quota`，撤销的带 `revokedAt` 并保留）；`status.borrowed` 是好友借给这台的目标（`providerId` 即执行记录里出借方的运行时 ID，`friend`、`agent`、`title`，`available` 为 false 表示目录里已经没有、只为对上历史保留，见过的存在状态目录 `agent-lending-borrowed.json`）。只含和好友之间的借用，自己几台机器之间的直连借用不在里面；借入目标不带出借方的额度。网关目录变了就重写，另每分钟兜一次，内容没变不重写。Token 消耗榜读它把借用用量对到好友。
 
 ### 共享会话
 

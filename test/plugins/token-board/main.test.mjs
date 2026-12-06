@@ -44,7 +44,7 @@ const dayKind = 'coda/token-day', todayKind = 'coda/token-today', usageKind = 'c
 const kindsOf = list => list.map(p => p.kind);
 // 把时钟固定在 now：同一个用例里连续同步，曲线窗口不会因为真实时间跨过 :00 / :30 而滚动。
 const freeze = t => { mock.timers.enable({ apis: ['Date'], now }); t.after(() => mock.timers.reset()); };
-const SOCIAL = 'friends/social@1', SAME = 'magpie/models@1', ROUTER = 'model-router/models@1';
+const LENDING = 'friends/agent-lending@1', SOCIAL = 'friends/social@1', SAME = 'magpie/models@1', ROUTER = 'model-router/models@1';
 const gone = code => Object.assign(new Error(`没有好友网关：${code}`), { code });
 const retracts = host => host.retractCalls.map(call => [call.kind, call.id]);
 
@@ -67,6 +67,8 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     routerServices: ['coda://openai-completions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'],   // 本机模型路由插件提供的服务
     routerReads: 0,
     machine: undefined,        // 本机的机器 ID；Error 表示读不到
+    executions: [],            // 本机的借用执行记录（coda/usage@1 的 executions）；Error 是读它抛这个错
+    lendingEntries: [],        // 各台好友插件写的借用对照（friends/agent-lending@1）；Error 是列它抛这个错
     gateway: true,             // 好友插件在不在
     listError: null,           // 非空就让列出好友网关抛它
     friendsTruncated: false,   // 网关的 friends 查询带不带（已不再使用的）truncated
@@ -115,6 +117,12 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
         return items;
       },
       list: async (kind, filter) => {
+        if (kind === LENDING) {
+          touched.add(kind);
+          assert.equal(filter, undefined, '借用对照读整个目录：执行记录可能要对上同空间别台的');
+          if (host.lendingEntries instanceof Error) throw host.lendingEntries;
+          return structuredClone(host.lendingEntries);
+        }
         if (kind === USAGE_PROTOCOL) {
           assert.deepEqual(filter, { scope: 'local' });
           return host.written.map(({ key, spec }) => ({ key, spec: structuredClone(spec), local: true }));
@@ -154,6 +162,12 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
           host.routerReads += 1;
           if (host.routerNames instanceof Error) throw host.routerNames;
           return { names: host.routerNames, services: host.routerServices };
+        }
+        if (ref.kind === 'coda/usage@1' && operation === 'executions') {
+          if (host.executions instanceof Error) throw host.executions;
+          const sorted = [...host.executions].sort((a, b) => (a.providerId + a.executionId < b.providerId + b.executionId ? -1 : 1));
+          const start = input.after ? sorted.findIndex(f => f.providerId === input.after.providerId && f.executionId === input.after.executionId) + 1 : 0;
+          return { facts: structuredClone(sorted.slice(start, start + input.limit)), more: start + input.limit < sorted.length };
         }
         if (ref.kind === 'coda/usage@1') return { buckets: host.usage.filter(b => b.start >= input.from && b.start < input.to), truncated: false };
         assert.deepEqual(ref, { kind: SOCIAL, id: 'local' });
@@ -1358,12 +1372,12 @@ test('零直接访问 coda/accord@1：整套发布、榜单、撤回流程只碰
   await host.friendsChanged();
   await host.debounced();
   await host.setShare(false);
-  assert.deepEqual([...host.touched].sort(), ['coda/machine@1', 'coda/usage@1', SOCIAL]);
+  assert.deepEqual([...host.touched].sort(), ['coda/machine@1', 'coda/usage@1', LENDING, SOCIAL]);
   const dir = new URL('../../../plugins/token-board/', import.meta.url);
   for (const file of ['main.mjs', 'lib/usage.mjs', 'view/app.mjs', 'package.json']) assert.ok(!readFileSync(new URL(file, dir), 'utf8').includes('coda/accord@1'), file);
   const manifest = JSON.parse(readFileSync(new URL('package.json', dir), 'utf8'));
   assert.deepEqual(manifest.uses, { 'coda/usage@1': ['read'], 'coda/machine@1': ['read'], [USAGE_PROTOCOL]: ['read'] });
-  assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [SAME]: ['read'], [ROUTER]: ['read'] });
+  assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [LENDING]: ['read'], 'coda/usage@1': ['executions'], [SAME]: ['read'], [ROUTER]: ['read'] });
   assert.equal(manifest.extensionDependencies, undefined);
 });
 
@@ -1879,4 +1893,36 @@ test('Models.dev 只补缺价，两路刷新各自保留上次成功的报价', 
   assert.deepEqual(pricesOf(second).models[model], [1, 4, 0, 0]);
   assert.equal(fallbackOf(second), undefined, '主来源补齐后不再发布补充报价');
   deactivate();
+});
+
+// ——— 和好友之间的借用 ———
+
+test('借用：本机执行记录对上好友插件的借用对照，写成这台的 lending 记录（只在本机目录，不经网关发布）；对不上、没有权限、没装好友插件都不写', async t => {
+  freeze(t);
+  const PAL = `ed25519:${'1'.repeat(64)}`, RUNTIME = 'b0000000-0000-4000-8000-000000000001';
+  const fact = over => ({ providerId: RUNTIME, executionId: `e-${over.i}`, authorizationId: null, targetId: RUNTIME, participantId: 'p', turnId: 't',
+    startedAt: now - 3_600_000, endedAt: now - 3_590_000, state: 'completed', usage: { asked: 'claude-opus-5-5', input: 10, output: 2 } });
+  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  // 分页读全：60 条跨两页。
+  host.executions = Array.from({ length: 60 }, (_, i) => fact({ i }));
+  host.lendingEntries = [{ owner: 'other', local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, friend: PAL, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
+  activate(host.coda);
+  await openAndSync(host);
+  const lending = host.written.find(item => item.key === 'lending');
+  assert.ok(lending, '对得上好友就写 lending 记录');
+  assert.deepEqual(lending.spec.body.friends, [PAL]);
+  assert.equal(lending.spec.body.rows.reduce((sum, row) => sum + row[9], 0), 60);
+  assert.ok(!host.published.some(item => JSON.stringify(item).includes(RUNTIME)), '借用不经好友网关发布');
+  deactivate();
+
+  for (const [what, set] of [['对不上好友', h => { h.lendingEntries = []; }], ['没有 executions 权限', h => { h.executions = gone('forbidden'); }], ['没装好友插件', h => { h.lendingEntries = gone('not_found'); }]]) {
+    const other = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+    other.executions = host.executions;
+    other.lendingEntries = host.lendingEntries;
+    set(other);
+    activate(other.coda);
+    await openAndSync(other);
+    assert.equal(other.written.find(item => item.key === 'lending'), undefined, what);
+    deactivate();
+  }
 });

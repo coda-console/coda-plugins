@@ -2,7 +2,10 @@
 // 不带 machine 的 `coda.watch` 把视图里各台的记录都给了：本机用量、这台的状态、镜像来的好友记录；第一次 watch 给完才画第一屏，
 // 之后只在记录变化时重画（合到一帧）。时间窗按看页面这台设备的当地时间，用 rangeWindow 算；每次打开都从「今天」开始。
 // 「我」卡片与好友榜之间的趋势图是 summarize 给的累计 Token（`trend`），用 SVG 画；拖动时只改浮层和竖线，不重画页面。
+// 和好友之间的借用（summarize 的 `lending`）不单独成页：「我」卡片底部一行小字，榜单行展开后型号列表上方一块「借用」，型号明细的 Agent 一节里借用的部分单独成行；
+// 没有借用时这些都不出现，页面和没有借用时一样。合计不变：借来的轮次本来就记在用的人名下。
 // 页面没有分享开关（分享在插件设置里开关），最下面只写要人处理的提示；金额由各台的价格记录经 mergePrices 合成价格表后交给 summarize 折算。模型名等外来文字只经 textContent / 文本节点渲染，从不拼进 innerHTML。
+import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { summarize } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
 import { cleanText, rangeWindow } from '../lib/usage.mjs';
@@ -20,7 +23,8 @@ const UNFINISHED = { needs_cert: '等代签证书续签', queued: '已排队，�
 
 let range = 'today';
 let ready = false, queued = false, loadError = null;
-let states = [], showAll = false, openError = null, prices = {}, highlight = null;   // highlight：点中的榜单行的线（行的作者；没有榜单行时的本机线是 ME）
+let states = [], showAll = false, openError = null, prices = {}, highlight = null;
+let lending = null, friendTitles = new Map();   // 这个时间窗的借用（lib/lending.mjs 的 summarizeLending）与好友的展示名   // highlight：点中的榜单行的线（行的作者；没有榜单行时的本机线是 ME）
 const records = new Map();   // `<持有方>\n<记录 ID>` → 目录条目
 const expanded = new Set();
 
@@ -88,6 +92,12 @@ function render() {
   prices = mergePrices(all.filter(entry => entry.spec?.record === 'prices').map(entry => entry.spec));
   const board = summarize(all, { from, to, prices, range });
   states = board.states;
+  lending = board.lending;
+  // 好友的展示名：榜单上有的用榜单的（同一套去重），没上榜的（没分享）按借用里出现的好友另算。
+  const listed = new Map(board.board.entries.map(entry => [entry.author, entry.displayId]));
+  const others = identityTitles([...lending.friends.keys()].filter(author => !listed.has(author)));
+  friendTitles = new Map([...others, ...listed]);
+  selves = new Set(board.board.entries.filter(entry => entry.self).map(entry => entry.author));
   const lines = trendLines(board);
   root.replaceChildren(h('div', { class: 'page' }, [mine(board.mine), lines.length ? trendCard(board.trend, lines) : null, leaderboard(board.board, new Map(lines.map(line => [line.id, line.color]))), bottom()]));
 }
@@ -98,6 +108,7 @@ function mine(total) {
     h('div', { class: 'sub' }, `${approx(total.cost)} 按 API 价 · ${count(total.turns)} 个回合`),
     stack(total),
     legend(total),
+    mineLending(),
     modelList(total.models, total.totalTokens, 'local', showAll ? Infinity : TOP_MODELS),
     unpriced(total));
   return h('section', {}, h('h2', {}, total.machines.length ? `我 · ${total.machines.join('、')}` : '我'), body);
@@ -189,7 +200,15 @@ const worth = (c, priced) => (priced ? approx(c.cost) : '未计价');
 const usedBy = (c, priced) => `${tokens(c.totalTokens)} · ${worth(c, priced)} · ${count(c.turns)} 回合`;
 const section = (title, rows, priced) => h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, title), h('ul', { class: 'items' }, rows.map(([name, note, c]) => h('li', { class: 'bar-line' },
   h('span', { class: 'truncate' }, name), note ? h('span', { class: 'secondary truncate' }, note) : null, h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(c, priced))))));
-function modelDetail(m, total) {
+// 型号明细的 Agent 一节里借用的部分：「我」看借来的（已算在我的合计里），好友那一行看 TA 借我的（算在 TA 的合计里）。
+function lendingAgents(m, scope) {
+  const self = scope === 'local' || selves.has(scope);
+  const cells = (lending?.byModel.get(m.model) ?? []).filter(cell => (self ? cell.dir === 'in' : cell.dir === 'out' && cell.friend === scope));
+  return cells.map(cell => h('li', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(cell.title || 'Agent')),
+    h('span', { class: 'btag in' }, self ? h('span', {}, '借自 ', friendName(cell.friend)) : '借自我'),
+    h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(cell, hasPrice(m.model)))));
+}
+function modelDetail(m, total, scope) {
   const cacheBase = m.input + m.cacheRead + m.cacheWrite;
   const priced = hasPrice(m.model), facts = [worth(m, priced), `${count(m.turns)} 回合`, total > 0 ? `占 ${percent((m.totalTokens / total) * 100)}` : null, m.cacheRead > 0 && cacheBase > 0 ? `缓存命中 ${percent((m.cacheRead / cacheBase) * 100)}` : null].filter(Boolean);
   const agents = (m.agents ?? []).filter(a => a.agent != null && a.agent !== '_');
@@ -197,7 +216,7 @@ function modelDetail(m, total) {
   return h('div', { class: 'mdetail' },
     shortModel(m.model) !== m.model ? h('div', { class: 'mid secondary selectable' }, shown(m.model)) : null,
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
-    agents.length ? section('Agent', agents.map(a => [shown(a.agent), null, a]), priced) : null,
+    agentSection(agents, priced, lendingAgents(m, scope)),
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
     hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [shown(name), item.api ? (item.api !== name ? item.api : null) : direct ? '直连' : null, item]; }), priced) : null);
 }
@@ -209,9 +228,62 @@ function modelList(models, total, scope, limit) {
     return h('li', {},
       h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
         h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(m.model))), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, fill)),
-      open ? modelDetail(m, total) : null);
+      open ? modelDetail(m, total, scope) : null);
   });
   return h('ul', { class: 'models' }, rows, models.length > limit ? h('button', { class: 'more', onclick: () => { showAll = true; render(); } }, `展开全部 ${models.length} 个型号`) : null);
+}
+
+// ——— 借用 ———
+let selves = new Set();   // 榜单上「我」那几行的作者：型号明细按它认出是自己
+const friendName = author => accordName({ author, title: friendTitles.get(author) ?? '好友' });
+function agentSection(agents, priced, borrowed) {
+  if (!agents.length && !borrowed.length) return null;
+  return h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, 'Agent'), h('ul', { class: 'items' },
+    agents.map(a => h('li', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(a.agent)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(a, priced)))),
+    borrowed));
+}
+const pad2 = n => String(n).padStart(2, '0');
+const untilDay = at => { const d = new Date(at); return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+// 出借授权的时间窗额度：这一行（同一位好友、同一个 Agent 展示名）有就画一段额度条，借入的没有额度（出借方的额度这边看不到）。
+function quotaOf(friend, title) {
+  const quota = lending.friends.get(friend)?.quotas.find(one => one.title === title && one.to > Date.now());
+  if (!quota) return null;
+  const fill = h('span'), share = quota.limit ? Math.min(1, quota.used / quota.limit) : 1;
+  fill.style.width = `${Math.round(share * 100)}%`;
+  return h('span', { class: 'quota' }, `额度 ${count(quota.used)}/${count(quota.limit)} 轮（到 ${untilDay(quota.to)}）`, h('span', { class: share > 0.7 ? 'qbar low' : 'qbar' }, fill));
+}
+function lendLine(dir, label, line, friend) {
+  const note = [shown(line.title || 'Agent'), ...line.models.slice(0, 2).map(model => shown(shortModel(model)))].join(' · ');
+  const quota = dir === 'out' ? quotaOf(friend, line.title) : null;
+  const priced = !line.unpricedTokens;
+  return h('div', { class: 'lend-row' }, h('span', { class: `dir ${dir}` }, label), h('span'),
+    h('span', { class: 'num secondary' }, `${tokens(line.totalTokens)} · ${priced ? approx(line.cost) : '未计价'} · ${count(line.turns)} 回合`),
+    h('span', { class: 'note' }, note, quota ? [' · ', quota] : null));
+}
+// 榜单行展开后型号列表上方的「借用」：好友那一行只列我和 TA 之间的，「我」那一行按好友逐条列；没有借用不画。
+function lendBlock(e) {
+  if (!lending) return null;
+  let rows, hint;
+  if (e.self) {
+    rows = [...lending.friends].flatMap(([friend, { in: inn, out }]) => [
+      ...inn.map(line => lendLine('in', h('span', {}, '借自 ', friendName(friend)), line, friend)),
+      ...out.map(line => lendLine('out', h('span', {}, '借给 ', friendName(friend)), line, friend))]);
+    hint = '借来的已计入我的总数，花的是好友的账号；借给好友的计入好友的总数。';
+  } else {
+    const mine = lending.friends.get(e.author);
+    rows = mine ? [...mine.in.map(line => lendLine('in', 'TA 借给我', line, e.author)), ...mine.out.map(line => lendLine('out', '我借给 TA', line, e.author))] : [];
+    hint = 'TA 借给我的记在我名下，我借给 TA 的记在 TA 名下。';
+  }
+  if (!rows.length) return null;
+  return h('div', { class: 'lend' }, h('div', { class: 'lend-title' }, '借用'), rows, h('p', { class: 'lend-hint' }, hint));
+}
+// 「我」卡片底部一行小字：借入、借出各多少；没有借用时整行不出现。
+function mineLending() {
+  const { in: inn, out } = lending?.totals ?? {};
+  if (!inn?.totalTokens && !inn?.turns && !out?.totalTokens && !out?.turns) return null;
+  return h('div', { class: 'mine-lend num' },
+    inn.totalTokens || inn.turns ? h('span', {}, `借自 ${count(inn.friends)} 位好友 `, h('b', {}, tokens(inn.totalTokens)), '（已计入）') : null,
+    out.totalTokens || out.turns ? h('span', {}, `借给 ${count(out.friends)} 位好友 `, h('b', {}, tokens(out.totalTokens)), '（计入好友）') : null);
 }
 
 // 好友页由好友插件提供；打不开（没装好友插件等）写在页脚。
@@ -242,7 +314,7 @@ function entry(e, color) {
       color ? dot(color) : null,
       h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, accordName({ author: e.author, title: e.displayId })), e.self ? h('span', { class: 'tag' }, '我') : null), h('span', { class: 's num' }, rowNote(e))),
       h('span', { class: 'amt num' }, tokens(e.totalTokens))),
-    open ? h('div', { class: 'detail' }, e.models.length ? modelList(e.models, e.totalTokens, e.author, Infinity) : h('p', { class: 'empty' }, '没有模型明细')) : null);
+    open ? h('div', { class: 'detail' }, lendBlock(e), e.models.length ? modelList(e.models, e.totalTokens, e.author, Infinity) : h('p', { class: 'empty' }, '没有模型明细')) : null);
 }
 
 // 页面最下面只写要人处理的提示（读不到记录、打不开好友页、证书过期、同步出错、撤回没完成），没有就什么都不画。

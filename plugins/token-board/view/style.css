@@ -83,3 +83,21 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 
 .foot { display: flex; flex-direction: column; gap: 4px; font-size: .85em; color: var(--coda-secondary, #6e6e73); }
 .warn { color: var(--coda-orange, #ff9500); }
+
+/* 和好友之间的借用：榜单行展开后的「借用」块、「我」卡片底部的小字、型号明细里借用的行 */
+.lend { display: flex; flex-direction: column; gap: 6px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); }
+.lend-title { font-size: .8em; color: var(--coda-secondary, #6e6e73); }
+.lend-row { display: grid; grid-template-columns: auto 1fr auto; column-gap: 8px; row-gap: 1px; align-items: baseline; font-size: .9em; }
+.lend-row > .num { white-space: nowrap; }
+.lend-row .note { grid-column: 2 / 4; min-width: 0; font-size: .85em; color: var(--coda-secondary, #6e6e73); overflow-wrap: anywhere; }
+.dir { font-size: .85em; font-weight: 600; padding: 0 5px; border-radius: 4px; white-space: nowrap; }
+.dir.in, .btag.in { color: var(--coda-green, #34c759); background: color-mix(in srgb, var(--coda-green, #34c759) 14%, transparent); }
+.dir.out, .btag.out { color: var(--coda-orange, #ff9500); background: color-mix(in srgb, var(--coda-orange, #ff9500) 14%, transparent); }
+.lend-hint { margin: 0; font-size: .8em; color: var(--coda-secondary, #6e6e73); }
+.quota { display: inline-flex; align-items: center; gap: 5px; }
+.qbar { display: inline-block; width: 44px; height: 4px; border-radius: 2px; background: var(--coda-fill, rgba(120, 120, 128, .12)); overflow: hidden; }
+.qbar > span { display: block; height: 100%; background: var(--coda-green, #34c759); }
+.qbar.low > span { background: var(--coda-orange, #ff9500); }
+.btag { flex: none; padding: 0 4px; border-radius: 4px; font-size: .78em; font-weight: 600; white-space: nowrap; }
+.mine-lend { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 12px; font-size: .85em; color: var(--coda-secondary, #6e6e73); }
+.mine-lend b { font-weight: 600; color: var(--coda-foreground, #1d1d1f); }

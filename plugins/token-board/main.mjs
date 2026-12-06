@@ -8,6 +8,8 @@
 // - 关掉分享或手动撤回，就按本机 sourceId 筛出自己的记录，逐条（带 id）经网关撤回，好友不再看得到；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
 //   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作：分享只在插件设置里开关。每种记录都是一份全集，用 `coda.replace` 整份交出；
+// - 借用：本机的借用执行记录（可选的 coda/usage@1 `executions`）对着好友插件的借用对照（可选的 friends/agent-lending@1）汇总成这台的 `lending` 记录，
+//   只留和好友之间的、近 32 天的（lib/lending.mjs）；只在本机目录里，不经好友网关发布；读不到（没有这组权限、没装好友插件）就不写这条；
 // - 价格：每天分别刷新 LiteLLM 和 Models.dev（失败各自留上次成功结果），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
@@ -18,6 +20,7 @@ import {
   DAY_ARCHIVE_KIND, DAY_MS, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
 } from './lib/usage.mjs';
+import { LENDING_KIND, lendingBody, lendingMap } from './lib/lending.mjs';
 
 const KIND = 'token-board/usage@1';
 const USAGE = { kind: 'coda/usage@1', id: 'local' };
@@ -38,6 +41,7 @@ const MAX_RECORD_BYTES = 62 * 1024;
 const SAME_TIMEOUT_MS = 10_000;   // 每一路各自的期限；Magpie 插件自己 8 秒读不完就交空映射
 const ARCHIVE_DAYS = 32;   // 归档从 32 天前所在的月初起，盖住「近 30 天」
 const MAX_PAGES = 50;
+const MAX_EXECUTION_PAGES = 400;   // 借用执行记录一页 50 条，最多读两万条
 const SOURCE_ID = /^[^\s/]{1,100}$/;
 const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, USAGE_RECORD_KIND];
 const message = e => String(e?.message ?? e).slice(0, 200);
@@ -129,6 +133,7 @@ class Board {
     this.friends = [];           // 好友网关给的好友作者
     this.mirror = new Map();     // 镜像来的签名记录的全集：`<作者>\0<kind>` → 这一批的 spec
     this.debounce = null;
+    this.lending = null;         // 这台的借用记录体（lib/lending.mjs 的 lendingBody）；没有借用或读不到是 null
   }
 
   // 本机的来源 ID：记录 ID 里带它，同一作者的多台设备靠它分开。`source.json` 是 `{ source: 'machine' | 'random', sourceId, legacy }`，
@@ -259,6 +264,7 @@ class Board {
         if (spec.record === 'usage') this.local.set(`${spec.kind}\0${spec.id}`, spec);
         else if (spec.record === 'mirror') this.mirror.set(`${spec.author}\0${spec.kind}`, [...this.mirror.get(`${spec.author}\0${spec.kind}`) ?? [], spec]);
         else if (spec.record === 'state') this.friends = spec.friends;
+        else if (spec.record === 'lending') this.lending = spec.body;
       }
     } catch (e) { console.error('Token 消耗榜读不到已有的记录：', message(e)); }
   }
@@ -278,7 +284,8 @@ class Board {
       ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
       ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),
       { key: 'prices', spec: prices },
-      ...(supplement && Object.keys(supplement.models).length ? [{ key: 'prices/models-dev', spec: supplement }] : [])];
+      ...(supplement && Object.keys(supplement.models).length ? [{ key: 'prices/models-dev', spec: supplement }] : []),
+      ...(this.lending ? [{ key: 'lending', spec: { record: 'lending', body: this.lending } }] : [])];
   }
   project() {
     if (!this.ready || this.stopped) return Promise.resolve();
@@ -395,6 +402,30 @@ class Board {
     return { records, truncated: true };
   }
 
+  // 借用：本机的借用执行记录翻页读全，对着各台好友插件写的借用对照汇总。没有 executions 权限组、好友插件没装（协议不在、读不到）时没有借用；
+  // 别的读失败留着上一份。对不上好友的一条也没有时不写这条记录，页面就和没有借用时一样。
+  async refreshLending() {
+    if (this.stopped) return;
+    let facts = [], entries;
+    try {
+      let after;
+      for (let page = 0; page < MAX_EXECUTION_PAGES; page++) {
+        const read = await this.coda.query(USAGE, 'executions', { limit: 50, ...(after ? { after } : {}) });
+        facts.push(...(read?.facts ?? []));
+        const last = read?.facts?.at(-1);
+        if (!read?.more || !last) break;
+        after = { providerId: last.providerId, executionId: last.executionId };
+      }
+      entries = await this.coda.list(LENDING_KIND);
+    } catch (e) {
+      if (NO_GATEWAY.has(e?.code)) this.lending = null;
+      else console.error('Token 消耗榜读不到借用记录：', message(e));
+      return;
+    }
+    const body = lendingBody(facts, lendingMap(entries), { now: Date.now() });
+    this.lending = body.rows.length ? body : null;
+  }
+
   // ——— 发布与撤回（一次一件，按顺序做） ———
 
   serial(work) {
@@ -408,6 +439,7 @@ class Board {
     // 关着分享、索引里还有发布过的记录：上次没撤完，再撤一次（排了队的等续签之后能确认）。
     if (!this.share && this.published.size) await this.withdraw();
     await this.sync();
+    await this.serial(async () => { await this.refreshLending(); await this.project(); });
     this.refreshPrices();   // 两路独立刷新，不等网络、不拖住后面的订阅
     this.refreshModelsDevPrices();
   }

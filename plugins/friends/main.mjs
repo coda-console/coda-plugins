@@ -11,12 +11,14 @@
 // - 好友借用端（lib/agent-gateway.mjs）发布隔离运行时目录，按宿主认证转发。
 // 持有方、调用方、出借端的这几样（shared）好友页也经视图消息调用。
 // - 好友页是目录聚合视图，读的是目录里的 friends/machine@1：模块跟着网关已有的 Accord 订阅，把本机的身份与好友摘要写成一条记录（lib/machine-record.mjs）。
+// - 借用对照 friends/agent-lending@1（lib/lending-record.mjs）：这台借给好友的 Agent 授权与好友借给这台的目标，供 Token 消耗榜把借用执行记录对到好友。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createAgentGateway } from './lib/agent-gateway.mjs';
 import { createLending } from './lib/agent-lending.mjs';
 import { createSessionRead, SHARE } from './lib/session-read.mjs';
 import { createGateway } from './lib/gateway.mjs';
+import { createLendingRecord } from './lib/lending-record.mjs';
 import { createMachineRecord } from './lib/machine-record.mjs';
 import { createCaller } from './lib/rpc-caller.mjs';
 import { sandboxHint } from './lib/rpc-format.mjs';
@@ -26,7 +28,7 @@ import { createRpcStore } from './lib/rpc-store.mjs';
 const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'ledger.list'];
 const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.targets'];
 const TARGET_KIND = 'remote-exec/machine@1';
-let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null;
+let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null;
 const handles = [];
 
 export async function activate(coda) {
@@ -77,15 +79,18 @@ export async function activate(coda) {
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord,
+    onTargets: () => lendingRecord?.refresh(),
     lendRoute: request => {
       if (!lending) throw coda.error('service_unavailable', '好友 Agent 出借尚未就绪', { effects: 'none' });
       return lending.gatewayRoute(request);
     } });
   agentGateway.start().catch(e => console.error(`好友借给本机的 Agent 没能启动：${e?.message ?? e}`));
+  let store = null;
   if (dir) {
     await rm(join(dir, 'workspace-relay-v1'), { recursive: true, force: true })
       .catch(error => console.error(`清理旧 Claude 目录缓存失败：${error.message}`));
-    const store = createRpcStore(dir), rpc = { store, signRpc: gateway.signRpc, retractRpc: gateway.retractRpc, onAccord: gateway.onAccord, pages: gateway.pages };
+    store = createRpcStore(dir);
+    const rpc = { store, signRpc: gateway.signRpc, retractRpc: gateway.retractRpc, onAccord: gateway.onAccord, pages: gateway.pages };
     try {
       holder = createHolder(coda, rpc);
       holder.start().catch(() => {});
@@ -101,10 +106,14 @@ export async function activate(coda) {
     lending = createLending(coda, { ...rpc, runtimeGateway: agentGateway.runtimeId });
     lending.start().catch(e => console.error(`借给好友的 Agent 没能启动：${e?.message ?? e}`));
   }
+  lendingRecord = createLendingRecord(coda, { dir, grants: store && (() => store.listAgentGrants()), borrowed: agentGateway.borrowed });
+  lendingRecord.start().catch(() => {});
   for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));
 }
 
 export function deactivate() {
+  lendingRecord?.stop();
+  lendingRecord = null;
   agentGateway?.stop();
   agentGateway = null;
   lending?.stop();

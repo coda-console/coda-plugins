@@ -4,13 +4,15 @@
 // 记录有三种（spec.record）：
 // - usage：一台机器的本机用量（月块日归档的一块，或 48 小时曲线），带作者、sourceId 与弃用的旧来源 ID；
 // - state：这台的分享状态、本机作者与好友网关给的好友作者；
-// - mirror：好友与自己别的设备的签名记录（kind、id、version、body），各台镜像来的可能是同一条的不同版本。
+// - mirror：好友与自己别的设备的签名记录（kind、id、version、body），各台镜像来的可能是同一条的不同版本；
+// - lending：这台和好友之间的借用（lending.mjs），各台各算各的执行记录，页面合起来按时间窗取。
 // 「我」是各台 usage 的合计（不分作者）。好友榜每个（作者, sourceId）只算一次：有那台本机用量记录的用本机的，否则取各台镜像里
 // （作者, kind, id）版本最大的一条；同一作者下 retired 的旧来源一律不要；窗口的拼法、旧版 coda/token-usage 的取舍都在 aggregateLeaderboard 里。
 // 已知边界：好友撤回记录后，还没同步到的那台会让旧数多显示一会儿，不处理。
 
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { costOf } from './prices.mjs';
+import { summarizeLending } from './lending.mjs';
 import { aggregateLeaderboard, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
@@ -53,16 +55,18 @@ function aggregate(records, authors, from, to, bucketOf) {
  *   `lines` 每个榜单行一条 `{ author, self, cumulative }`（按榜单顺序，取这一行作者的 series，所以「我」那行含经镜像收到的同作者别的设备，两个本机身份各有一条）；
  *   榜单没有行时只有一条「我」`{ author: null, self: true, cumulative }`（各台本机用量的合计，和 `mine` 一致）；
  *   `cumulative` 与 `starts` 等长，没有用量的桶沿用上一个值，终点就是对应行的 `totalTokens`（行进榜单的聚合时顺手按桶记的，不另挑记录）；
- * - `states`：各台的状态记录 `{ id, owner, machine, ...spec }`，页面拿它画分享开关与页脚。
+ * - `states`：各台的状态记录 `{ id, owner, machine, ...spec }`，页面拿它画分享开关与页脚；
+ * - `lending`：时间窗里和好友之间的借用（lending.mjs 的 summarizeLending），不改上面任何合计。
  */
 export function summarize(entries, { from, to, prices = {}, range }) {
   const trend = range && trendBuckets(range, from, to);
-  const states = [], usage = [], mirrors = [];
+  const states = [], usage = [], mirrors = [], lending = [];
   for (const entry of entries) {
     const record = entry.spec?.record;
     if (record === 'state') states.push(entry);
     else if (record === 'usage') usage.push(entry);
     else if (record === 'mirror') mirrors.push(entry.spec);
+    else if (record === 'lending') lending.push(entry.spec.body);
   }
 
   // 「我」按机器各算一遍（各自的窗口去重与回合归因），再把各台的型号行并成总计：设备明细与型号总计出自同一份结果，Token 与回合完全守恒。
@@ -119,5 +123,5 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   const cumulative = series => { let sum = 0; return trend.starts.map((_, bucket) => (sum += series.get(bucket) ?? 0)); };
   const lines = trend && (ranked.length ? ranked.map(person => ({ author: person.author, self: person.self, cumulative: cumulative(person.series) })) : [{ author: null, self: true, cumulative: cumulative(mine.series) }]);
 
-  return { mine, board, ...(trend && { trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
+  return { mine, board, lending: summarizeLending(lending, { from, to, prices }), ...(trend && { trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
 }
