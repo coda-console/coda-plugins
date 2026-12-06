@@ -78,5 +78,6 @@ export class CodexRemote {
     catch (error) { throw this.unreachable(target, error, error?.name === 'TimeoutError'); }
   }
   status() { return this.#call('status', {}); }
+  refreshQuota() { return this.#call('refresh-quota', {}); }
   reportFault(info) { return this.#call('report-fault', Object.fromEntries(CONTROL.filter(key => info?.[key] !== undefined).map(key => [key, info[key]]))); }
 }

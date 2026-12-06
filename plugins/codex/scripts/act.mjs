@@ -54,7 +54,10 @@ async function resetManaged({ account, creditId }) {
 const actions = usesManagedStore() ? { select, reset: resetManaged, remove: async ({ account }) => { await remove(account); await told({ op: 'forget', account }); } } : { reset };
 const { action, args } = JSON.parse(readFileSync(0, 'utf8'));
 try {
-  if (!Object.hasOwn(actions, action)) throw new Error(`不认识的动作：${action}`);
-  await actions[action](args);
+  if (action === 'refresh-quota') await told({ op: 'invalidate' });
+  else {
+    if (!Object.hasOwn(actions, action)) throw new Error(`不认识的动作：${action}`);
+    await actions[action](args);
+  }
   console.log('{}');
 } catch (error) { console.error(error.message); process.exitCode = 1; }

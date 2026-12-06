@@ -304,7 +304,28 @@ test('a socket in front of a consumer carries a failure as it is said, and refus
   assert.deepEqual(await createIpcAccountSource(liveState).selected(), { id: ACCOUNT, name: EMAIL });
 });
 
-test('the module follows the mode setting: local runs nothing, host serves, remote consumes, and a quick run of changes ends in the last', async t => {
+test('a consumer quota notification refreshes the host accounts after a switch', async t => {
+  const fake = accounts({ list: [{ identity: ACCOUNT, alias: EMAIL }, { identity: OTHER, alias: 'other@example.com' }] });
+  const percentages = new Map([[ACCOUNT, 10], [OTHER, 20]]);
+  fake.deps.withManagedAccount = (account, work) => work({ request: async () => ({ rateLimits: { primary: { usedPercent: percentages.get(account) } } }) });
+  const c = await centre(t, { deps: fake.deps });
+  const consumerState = temp('coda-quota-');
+  const { remote, calls } = await consumer(t, [c]);
+  const consumerIpc = new AccountIpcServer(consumerState, remote);
+  t.after(() => consumerIpc.stop());
+  await consumerIpc.start();
+  const used = async account => (await c.hub.quota(account)).rateLimits.primary.usedPercent;
+  assert.deepEqual(await Promise.all([used(ACCOUNT), used(OTHER)]), [10, 20]);
+
+  fake.state.selection = OTHER;
+  percentages.set(ACCOUNT, 12);
+  await ipcRequest(consumerState, { op: 'refresh-quota' });
+  assert.deepEqual(calls, [['call', 'refresh-quota']]);
+  assert.deepEqual(await Promise.all([used(ACCOUNT), used(OTHER)]), [12, 20]);
+  await assert.rejects(c.mock.call(c.ref, 'refresh-quota', {}, { caller: { ...CODEX, plugin: 'other' } }), { code: 'forbidden' });
+});
+
+test('the module follows the mode setting: local only requests quota refresh, host serves, remote consumes, and a quick run of changes ends in the last', async t => {
   const fake = accounts(), state = temp('coda-state-');
   const mock = createMockCoda({ plugin: { id: 'codex', state, protocols }, settings: { 'codex.accountHosting': 'local' } });
   // Other test files may create account sockets concurrently in the system temp directory.
@@ -317,16 +338,24 @@ test('the module follows the mode setting: local runs nothing, host serves, remo
       mock.close();
     }
   });
+  const kind = 'coda/resource@1';
+  const [login] = await mock.coda.replace(kind, [{ key: 'login', spec: { type: 'login', title: 'Codex', resources: [] } }]);
+  const refreshes = [];
+  mock.coda.call = async (...args) => { refreshes.push(args); };
   await activate(mock.coda, { hub: fake.deps, remote: { timeoutMs: 0 } });
   const records = () => mock.coda.list(KIND, { scope: 'local' });
   // A change is done when the module has finished with it: the setting is heard and what it asked for is up or down.
   const change = async next => { await mock.setSettings(next); await mock.settled(); };
   const address = () => readFileSync(join(state, ADDRESS), 'utf8');
   const sockets = () => readdirSync(socketRoot).map(name => join(socketRoot, name));
-  assert.deepEqual(await records(), []); assert.equal(existsSync(join(state, ADDRESS)), false);
+  assert.deepEqual(await records(), []); assert.deepEqual(sockets(), [dirname(address())]);
+  await ipcRequest(state, { op: 'refresh-quota' });
+  assert.deepEqual(refreshes, [[{ kind, id: login.id }, 'act', { action: 'refresh-quota', args: {} }]]);
   await change({ 'codex.accountHosting': 'host' });
   assert.equal((await records()).length, 1); assert.equal(existsSync(join(state, ADDRESS)), true);
   const hosting = address();
+  await ipcRequest(state, { op: 'refresh-quota' });
+  assert.equal(refreshes.length, 2);
   assert.deepEqual(await ipcRequest(state, { op: 'selected' }), { id: ACCOUNT, name: EMAIL });
   await change({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'ghost' });
   assert.equal((await records()).length, 0); assert.notEqual(address(), hosting);
@@ -357,8 +386,8 @@ test('the module follows the mode setting: local runs nothing, host serves, remo
   assert.deepEqual(await ipcRequest(state, { op: 'selected' }), { id: ACCOUNT, name: EMAIL });
   assert.equal((await records()).length, 1); assert.deepEqual(sockets(), [dirname(address())]);
   await change({ 'codex.accountHosting': 'local' });
-  assert.deepEqual(await records(), []); assert.deepEqual(sockets(), []);
-  await assert.rejects(ipcRequest(state, { op: 'selected' }), /账号服务没有运行/);
+  assert.deepEqual(await records(), []); assert.deepEqual(sockets(), [dirname(address())]);
+  await assert.rejects(ipcRequest(state, { op: 'selected' }), { code: 'unsupported' });
   // Stopping withdraws what runs, and the settings are no longer heard.
   await change({ 'codex.accountHosting': 'host' });
   assert.equal((await records()).length, 1);

@@ -19,7 +19,9 @@ const bad = () => said('请求不对', 'invalid_input');
 
 export class AccountIpcServer {
   // `target`: what answers: selected, lease, reportFault, status, and where it keeps them, quota, invalidateQuota, forget.
-  constructor(stateDir, target) { this.stateDir = stateDir; this.target = target; this.connections = new Set(); }
+  constructor(stateDir, target, { refreshQuota = () => target.refreshQuota() } = {}) {
+    this.stateDir = stateDir; this.target = target; this.refreshQuota = refreshQuota; this.connections = new Set();
+  }
   async start() {
     this.dir = await mkdtemp(join(tmpdir(), 'coda-codex-'));
     this.socket = join(this.dir, 'agent.sock');
@@ -74,10 +76,11 @@ export class AccountIpcServer {
     const { target } = this, need = method => { if (typeof target[method] !== 'function') throw said('这台机器的账号托管模式不支持这个操作', 'unsupported'); };
     const plain = value => { if (typeof value !== 'string' || !value) throw bad(); return value; };
     switch (op) {
-      case 'selected': return target.selected();
-      case 'lease': return target.lease(plain(account), { refresh: Boolean(refresh), rejectedGeneration });
-      case 'reportFault': return target.reportFault(info);
-      case 'status': return target.status();
+      case 'selected': need('selected'); return target.selected();
+      case 'lease': need('lease'); return target.lease(plain(account), { refresh: Boolean(refresh), rejectedGeneration });
+      case 'reportFault': need('reportFault'); return target.reportFault(info);
+      case 'status': need('status'); return target.status();
+      case 'refresh-quota': return this.refreshQuota();
       case 'quota': need('quota'); return target.quota(plain(account), { force: Boolean(force) });
       case 'invalidate': need('invalidateQuota'); return target.invalidateQuota(account === undefined ? undefined : plain(account));
       case 'forget': need('forget'); return target.forget(plain(account));

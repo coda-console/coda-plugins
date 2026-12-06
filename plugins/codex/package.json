@@ -3,7 +3,7 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.5.6",
+  "version": "2.5.7",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -350,6 +350,11 @@
               "additionalProperties": false
             }
           },
+          "refresh-quota": {
+            "description": "Codex 消费机收到额度更新时请求托管机重新采集。只传刷新信号，托管机按自己持有的账号读取。",
+            "input": { "type": "object", "additionalProperties": false },
+            "result": { "type": "null" }
+          },
           "report-fault": {
             "description": "上报某个账号被限流或额度用完，托管中心据此让它冷却一段时间；只收故障的种类与时间，不收自由文本。结果是生效的冷却，没有（已过期）为 null。",
             "input": {
@@ -432,10 +437,11 @@
         },
         "permissions": {
           "pool": {
-            "title": "向空间里的 Codex 托管机领取账号的短期令牌，上报账号故障",
+            "title": "向空间里的 Codex 托管机领取账号的短期令牌、上报账号故障和请求重新采集额度",
             "operations": [
               "status",
-              "report-fault"
+              "report-fault",
+              "refresh-quota"
             ],
             "streams": [
               "tokens"

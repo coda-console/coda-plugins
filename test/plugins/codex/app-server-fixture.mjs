@@ -135,6 +135,9 @@ process.stdin.on('data', chunk => {
       continue;
     }
     const input = JSON.stringify(message.params.input ?? '');
+    if (input.includes('fresh-codex-quota') && !message.params.outputSchema) {
+      send({ method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex', primary: { usedPercent: 25, windowDurationMins: 300 } } } });
+    }
     for (const tool of ['send_user_message_async', 'request_user_input_async']) if (input.includes(tool) && !message.params.outputSchema) {
       const questions = tool === 'request_user_input_async' ? JSON.parse(process.env.FAKE_CODEX_QUESTIONS) : null;
       const text = questions ? questions.map(q => [q.title, ...(q.options ?? []).map(o => `- ${o}`)].join('\n')).join('\n\n') : '先说一声：开始发布了';
