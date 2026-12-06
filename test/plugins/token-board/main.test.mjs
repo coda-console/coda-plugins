@@ -1905,10 +1905,10 @@ test('借用：本机执行记录对上好友插件的借用对照，写成这�
   const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
   // 分页读全：60 条跨两页。
   host.executions = Array.from({ length: 60 }, (_, i) => fact({ i }));
-  host.lendingEntries = [{ owner: 'other', local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, friend: PAL, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
+  host.lendingEntries = [{ owner: 'other', local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: PAL, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
   activate(host.coda);
   await openAndSync(host);
-  const lending = host.written.find(item => item.key === 'lending');
+  const lending = host.written.find(item => item.key === 'lending/0');
   assert.ok(lending, '对得上好友就写 lending 记录');
   assert.deepEqual(lending.spec.body.friends, [PAL]);
   assert.equal(lending.spec.body.rows.reduce((sum, row) => sum + row[9], 0), 60);
@@ -1922,7 +1922,49 @@ test('借用：本机执行记录对上好友插件的借用对照，写成这�
     set(other);
     activate(other.coda);
     await openAndSync(other);
-    assert.equal(other.written.find(item => item.key === 'lending'), undefined, what);
+    assert.equal(other.written.find(item => item.spec.record === 'lending'), undefined, what);
     deactivate();
   }
+});
+
+test('借用：借用记录写不进去时去掉它们再写一次，用量、榜单与状态照常更新', async t => {
+  freeze(t);
+  const PAL = `ed25519:${'1'.repeat(64)}`, RUNTIME = 'b0000000-0000-4000-8000-000000000001';
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+  host.executions = [{ providerId: RUNTIME, executionId: 'e-1', authorizationId: 'a', startedAt: now - 3_600_000, endedAt: now - 3_590_000, state: 'completed', usage: { asked: 'opus', input: 1 } }];
+  host.lendingEntries = [{ local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: PAL, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
+  const replace = host.coda.replace;
+  host.coda.replace = async (kind, items) => {
+    if (items.some(item => item.spec.record === 'lending')) throw Object.assign(new Error('记录太大'), { code: 'invalid_input' });
+    return replace(kind, items);
+  };
+  activate(host.coda);
+  await openAndSync(host);
+  assert.ok(host.written.some(item => item.spec.record === 'usage'), '用量照常写进去');
+  assert.ok(!host.written.some(item => item.spec.record === 'lending'));
+  deactivate();
+});
+
+test('借用：执行记录太多没读全时照样汇总，记录标 incomplete、额度读数未知', async t => {
+  freeze(t);
+  const PAL = `ed25519:${'1'.repeat(64)}`, MINE = 'c0000000-0000-4000-8000-000000000002';
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+  host.lendingEntries = [{ local: true, status: { lent: [{ authorizationId: 'g-1', friend: PAL, subject: 'rootAuthor', agent: 'x', agentId: 'codex', title: 'Codex', quota: { from: 0, to: now + 1, limit: 9 } }], borrowed: [] } }];
+  // 每页都说还有更多：读到上限就停。
+  const query = host.coda.query;
+  let pages = 0;
+  host.coda.query = async (ref, operation, input, options) => {
+    if (ref.kind === 'coda/usage@1' && operation === 'executions') {
+      pages += 1;
+      return { facts: [{ providerId: MINE, executionId: `e-${String(pages).padStart(6, '0')}`, authorizationId: 'g-1', startedAt: now - 1000, endedAt: now - 500, state: 'completed', usage: { asked: 'opus', input: 1 } }], more: true };
+    }
+    return query(ref, operation, input, options);
+  };
+  activate(host.coda);
+  await openAndSync(host);
+  const [part] = host.written.filter(item => item.spec.record === 'lending');
+  assert.equal(part.spec.body.incomplete, true);
+  assert.equal(part.spec.body.quotas[0].used, null);
+  assert.equal(pages, 4000);
+  deactivate();
 });

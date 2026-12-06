@@ -150,19 +150,19 @@
             },
             {
               "title": "和好友之间的借用",
-              "description": "这台的借用执行记录里和好友之间的那部分（好友借给我的、我借给好友的），按方向、好友、Agent、型号与整点汇总的近 32 天用量，以及还在用的出借授权在额度时间窗里开过的轮次；对着好友插件的借用对照认出好友，自己几台机器之间的借用不算。只在本机目录里给 Token 消耗榜页面读，不发给好友。",
+              "description": "这台的借用执行记录里和好友之间的那部分（好友借给我的、我借给好友的），按方向、好友、授权、型号与整点汇总的近 32 天用量，以及这台持有的出借授权的额度读数（时间窗与累计；没读全时为 null）；对着好友插件的借用对照认出好友与授权，自己几台机器之间的借用不算。按大小分成几条（key lending/<n>），每条自带好友、授权、型号表。只在本机目录里给 Token 消耗榜页面读，不发给好友。",
               "required": ["record", "body"],
               "properties": {
                 "record": { "const": "lending" },
                 "body": {
-                  "required": ["friends", "titles", "models", "rows", "quotas", "truncated"],
+                  "required": ["friends", "grants", "models", "rows", "quotas", "incomplete"],
                   "properties": {
                     "friends": { "type": "array", "items": { "type": "string" } },
-                    "titles": { "type": "array", "items": { "type": "string" } },
+                    "grants": { "type": "array", "items": { "type": "object", "required": ["key", "title", "agent"], "properties": { "key": { "type": "string" }, "title": { "type": "string" }, "agent": { "type": "string" } } } },
                     "models": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array", "items": { "type": "array", "minItems": 10, "maxItems": 10, "items": { "type": "integer", "minimum": 0 } } },
                     "quotas": { "type": "array", "items": { "type": "object" } },
-                    "truncated": { "type": "boolean" }
+                    "incomplete": { "type": "boolean" }
                   }
                 }
               },

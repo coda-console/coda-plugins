@@ -75,7 +75,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     const me = machineOf(accord);
     const friends = (Array.isArray(accord?.status?.friends) ? accord.status.friends : []).filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine));
     const versionedIds = new Set();
-    // borrowed：每个目标的出借方运行时（借用执行记录的 providerId）归哪位好友（有根身份用根身份，没有用机器钥匙），给借用对照用。
+    // borrowed：每个目标的出借方运行时与授权号（借用执行记录的 providerId、authorizationId）归哪位好友（有根身份用根身份，没有用机器钥匙），给借用对照用。
     const runtimeTargets = [], runtimeRoutes = new Map(), borrowed = [];
     if (isAuthor(me) && friends.length) {
       const nick = friend => (isAuthor(friend.author) ? friend.author : friend.machine);
@@ -117,7 +117,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           if (v2) versionedIds.add(runtimeTarget);
           runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: v2 ? location : locationOf(name, catalogSpec.title),
             ...(v2 ? { title: display } : {}), runtime: { id: target, author } });
-          borrowed.push({ providerId: target, friend: nick(friend), agent: catalogSpec.agent, title: display ?? catalogSpec.title });
+          borrowed.push({ providerId: target, authorizationId: grant, friend: nick(friend), agent: catalogSpec.agent, title: display ?? catalogSpec.title });
           const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
           runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
             ...(gateway ? { gateway } : {}),

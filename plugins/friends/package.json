@@ -279,7 +279,7 @@
       {
         "name": "friends/agent-lending@1",
         "title": "和好友之间的 Agent 借用对照",
-        "description": "每台机器一条：这台借给好友的 Agent 授权（授权号、好友、额度，撤销的也留着）与好友借给这台的目标（出借方运行时 ID、好友），让本机与同空间的插件把 Coda 的借用执行记录对到好友；只含和好友之间的借用，不含空间里自己几台机器之间的。",
+        "description": "每台机器一条或几条（按大小分片，key part/<n>）：这台借给好友的 Agent 授权（授权号、好友根身份、Agent、额度，撤销的也留着）与好友借给这台的授权（出借方运行时 ID、出借方授权号、好友根身份），让本机与同空间的插件把 Coda 的借用执行记录对到好友与授权；只含和好友之间的借用，不含空间里自己几台机器之间的。",
         "spec": { "type": "object", "additionalProperties": false },
         "status": {
           "type": "object",
@@ -293,6 +293,7 @@
                   "friend": { "type": "string" },
                   "subject": { "enum": ["rootAuthor", "machine"] },
                   "agent": { "type": "string" },
+                  "agentId": { "type": "string" },
                   "title": { "type": "string" },
                   "quota": {
                     "type": "object",
@@ -307,7 +308,7 @@
                   },
                   "revokedAt": { "type": "integer", "minimum": 0 }
                 },
-                "required": ["authorizationId", "friend", "subject", "agent", "title"],
+                "required": ["authorizationId", "friend", "subject", "agent", "agentId", "title"],
                 "additionalProperties": false
               }
             },
@@ -317,12 +318,13 @@
                 "type": "object",
                 "properties": {
                   "providerId": { "type": "string" },
+                  "authorizationId": { "type": "string" },
                   "friend": { "type": "string" },
                   "agent": { "type": "string" },
                   "title": { "type": "string" },
                   "available": { "type": "boolean" }
                 },
-                "required": ["providerId", "friend", "agent", "title", "available"],
+                "required": ["providerId", "authorizationId", "friend", "agent", "title", "available"],
                 "additionalProperties": false
               }
             }
