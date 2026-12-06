@@ -140,10 +140,10 @@ const overallText = o => o.lost ? `没评成：调用 review-commit 没有成功
   : !o.report ? `没评成：${o.line}`
   : [o.line, `必须修 ${openMust(o).length} 条${openMust(o).length ? '：' : '。'}`, ...openMust(o).map(findingLine), `小问题 ${o.nit.length} 条，原有问题 ${o.existing.length} 条。`, `评审原文：${o.report}`].join('\n');
 
-// 「需求进行中」派块时备注最前面换人的行（README.md「派块」）：一行一个角色，冒号后先写 Agent ID，再按需写「模型 …」「强度 …」「模式 …」，逗号隔开；
+// 「需求进行中」派块时备注最前面换人的行（README.md「派块」）：一行一个角色，冒号后先写 Agent ID，再按需写「模型 …」「强度 …」「模式 …」「目标 …」，逗号隔开；
 // 可带 Markdown 列表的「- 」。备用执行者和评审者写「无」表示这一块不用。没写的角色用开工值（流程里用 FEEL 拼成 agent 对象）。
 const ROLES = { 执行者: 'executor', 备用执行者: 'executor2', 评审者: 'reviewer' };
-const SETTINGS = { 模型: 'model', 强度: 'effort', 模式: 'mode' };
+const SETTINGS = { 模型: 'model', 强度: 'effort', 模式: 'mode', 目标: 'agentTarget' };
 const ROLE_LINE = /^(?:[-*]\s+)?(执行者|备用执行者|评审者)\s*[:：]\s*(.*)$/;
 // 解析出 { roles, rest }（rest 是换人行之后的文字），看不懂时 { error }。
 const readRoles = note => {
@@ -155,8 +155,8 @@ const readRoles = note => {
     if (!/^[a-z][a-z0-9-]{0,39}$/.test(who)) return { error: `「${label}」那一行冒号后要先写 Agent ID（如 codex${role === 'executor' ? '' : '，不用就写「无」'}），写的是「${value.trim()}」。` };
     const chosen = { agent: who };
     for (const part of parts) {
-      const [, name, setting] = /^(模型|强度|模式)\s+(\S+)$/.exec(part) ?? [];
-      if (!name || SETTINGS[name] in chosen) return { error: `「${label}」那一行的「${part}」看不懂：Agent ID 之后只认「模型 …」「强度 …」「模式 …」，各写一次，逗号隔开。` };
+      const [, name, setting] = /^(模型|强度|模式|目标)\s+(\S+)$/.exec(part) ?? [];
+      if (!name || SETTINGS[name] in chosen) return { error: `「${label}」那一行的「${part}」看不懂：Agent ID 之后只认「模型 …」「强度 …」「模式 …」「目标 …」，各写一次，逗号隔开。` };
       chosen[SETTINGS[name]] = setting;
     }
     roles[role] = chosen;
@@ -193,14 +193,14 @@ switch (action) {
     }
     output('feedback', missing || '');
     output('route', missing ? 'progress' : piece.title ? 'piece' : choice);
-    // 派块的参数都是标量：角色写空是用开工值，「无」是不用，否则是 Agent ID 与没写就空的模型、强度、模式。
+    // 派块的参数都是标量：角色写空是用开工值，「无」是不用，否则是 Agent ID 与没写就空的模型、强度、模式、目标。
     output('title', piece.title ?? '');
     output('task', piece.task ?? '');
     output('sync', String(piece.sync ?? false));
     for (const role of Object.values(ROLES)) {
       const chosen = piece.roles?.[role];
       output(role, chosen === null ? '无' : chosen?.agent ?? '');
-      for (const [setting, name] of [['model', 'Model'], ['effort', 'Effort'], ['mode', 'Mode']]) output(`${role}${name}`, chosen?.[setting] ?? '');
+      for (const [setting, name] of [['model', 'Model'], ['effort', 'Effort'], ['mode', 'Mode'], ['agentTarget', 'AgentTarget']]) output(`${role}${name}`, chosen?.[setting] ?? '');
     }
     break;
   }
