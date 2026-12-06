@@ -77,9 +77,9 @@ export async function activate(coda) {
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord,
-    lendRuntime: (name, request, ctx) => {
+    lendRoute: request => {
       if (!lending) throw coda.error('service_unavailable', '好友 Agent 出借尚未就绪', { effects: 'none' });
-      return lending.gatewayStream(name, request, ctx);
+      return lending.gatewayRoute(request);
     } });
   agentGateway.start().catch(e => console.error(`好友借给本机的 Agent 没能启动：${e?.message ?? e}`));
   if (dir) {

@@ -80,105 +80,10 @@ export async function activate(coda, { launch = start } = {}) {
       if (!answer.ok) throw new Error('好友 MCP 流已断开');
       return answer.json();
     };
-    const native = await openRun({ directory, stop, signal: live, grant, forward,
+    const native = await openRun({ directory, stop, signal: live, grant, forward, executable, fail, launch,
       remember: run => runs.set(connection, run), forget: () => runs.delete(connection) });
     return new Response(coda.frames.write(native.output, { heartbeatMs: 15_000 }), { headers: { 'content-type': 'application/x-ndjson' } });
   });
-  async function openRun({ directory, stop, signal: live, grant, forward, core = false, remember = () => {}, forget = () => {} }) {
-    const run = { core, grant, directory, stop, signal: live, mcpNames: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
-    remember(run);
-    run.started.promise.catch(() => {});
-    const release = () => {
-      run.router?.close();
-      run.started.reject(live.reason);
-      if (run.child?.pid) { try { process.kill(-run.child.pid, 'SIGKILL'); } catch {} }
-    };
-    live.addEventListener('abort', release, { once: true });
-    try {
-      run.router = await loopback(run.mcpNames, forward, () => run.toolListSent.resolve(), core);
-      run.mcpTools = new Map();
-      run.discover = name => discoverTools(name, forward, live);
-      live.throwIfAborted();
-      run.launch = () => run.launching ??= (async () => {
-        try {
-          await launch(run, { executable });
-          live.throwIfAborted();
-          run.started.resolve(run.child);
-          if (!core) void run.closed.then(() => stop.abort());
-        } catch (error) {
-          run.started.reject(error);
-          if (!core) stop.abort(error);
-          release();
-          throw fail('service_unavailable', error.message);
-        }
-      })();
-      const cleanup = (async () => {
-        await new Promise(resolve => {
-          if (live.aborted) resolve();
-          else live.addEventListener('abort', resolve, { once: true });
-        });
-        try {
-          await run.launching?.catch(() => {});
-          await run.closed;
-          if (run.tokenFile) await rm(run.tokenFile, { force: true });
-          if (run.scratch) await rm(run.probe ? run.directory : run.scratch, { recursive: true, force: true });
-        } finally {
-          forget();
-          run.done.resolve();
-        }
-      })();
-      cleanup.catch(() => {});
-      async function* messages() {
-        try {
-          if (!core) yield { ready: true };
-          const child = await run.started.promise;
-          for await (const value of readFrames(Readable.toWeb(child.stdout), { maxBytes: core ? 2 * MAX_BYTES : MAX_BYTES })) {
-            if (value?.jsonrpc !== '2.0') continue;
-            if (value.method && Object.hasOwn(value, 'id')) {
-              // The only executable workspace tools come from the fixed MCP. Approval is handled on the controller.
-              await send(run, { ...rpc, id: value.id, error: { code: -32601, message: '出借端不接受 ACP 工具回调' } });
-              continue;
-            }
-            if (core && Object.hasOwn(run, 'initializeId') && value.id === run.initializeId && !value.method && value.result) {
-              delete run.initializeId;
-              value.result.agentCapabilities = { ...value.result.agentCapabilities, loadSession: true };
-            }
-            const opening = run.go.get(value.id);
-            if (opening && !value.method) {
-              run.go.delete(value.id);
-              if (!value.error) {
-                run.selected = opening.sessionId ?? value.result?.sessionId;
-                value.result = { ...value.result, _meta: { coda: { friendMcpNames: run.mcpNames } } };
-              }
-            }
-            const options = value.result?.configOptions ?? value.params?.update?.configOptions;
-            if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
-            yield value;
-          }
-        } finally { if (!core) { stop.abort(); await cleanup; } }
-      }
-      return { output: messages(), done: cleanup, send: async value => {
-        try { await input(run, value); } catch (error) {
-          if (!core || live.aborted || error.code) throw error;
-          if (!Object.hasOwn(value, 'id')) return;
-          throw Object.assign(error, { rpcCode: (methods.has(value.method) || value.method === 'session/load') ? -32602 : -32601 });
-        }
-      } };
-    } catch (error) {
-      stop.abort();
-      run.router?.close();
-      try {
-        await run.closed;
-        if (run.tokenFile) await rm(run.tokenFile, { force: true });
-        if (run.scratch) await rm(run.scratch, { recursive: true, force: true });
-      } finally {
-        forget();
-        run.done.resolve();
-      }
-      throw error;
-    }
-  }
-
   const forget = await coda.handle(KIND, 'forget', async ({ grant }, { caller }) => {
     if (caller.plugin !== 'friends' || caller.friend || !UUID.test(grant)) throw fail('forbidden', '无权清理 Antigravity 借用会话');
     const active = [...runs.values()].filter(run => run.grant === grant);
@@ -189,9 +94,7 @@ export async function activate(coda, { launch = start } = {}) {
   });
   const runtime = process.platform === 'darwin' && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
-    discoverCatalog: signal => discoverCatalog(root, openRun, signal),
-    open: ({ forward, ...options }) => openRun({ ...options, core: true,
-      forward: (body, signal) => forward(JSON.parse(body), signal) }),
+    discoverCatalog: signal => discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal),
   });
   dispose = () => {
     const discovery = runtime && runtime();
@@ -207,6 +110,102 @@ export function deactivate() {
   const close = dispose;
   dispose = undefined;
   return close?.();
+}
+
+export async function openRun({ directory, stop, signal: live, grant, forward, core = false, remember = () => {}, forget = () => {}, launch = start, executable,
+  fail = (_code, message) => new Error(message) }) {
+  const run = { core, grant, directory, stop, signal: live, mcpNames: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
+  remember(run);
+  run.started.promise.catch(() => {});
+  const release = () => {
+    run.router?.close();
+    run.started.reject(live.reason);
+    if (run.child?.pid) { try { process.kill(-run.child.pid, 'SIGKILL'); } catch {} }
+  };
+  live.addEventListener('abort', release, { once: true });
+  try {
+    run.router = await loopback(run.mcpNames, forward, () => run.toolListSent.resolve(), core);
+    run.mcpTools = new Map();
+    run.discover = name => discoverTools(name, forward, live);
+    live.throwIfAborted();
+    run.launch = () => run.launching ??= (async () => {
+      try {
+        await launch(run, { executable });
+        live.throwIfAborted();
+        run.started.resolve(run.child);
+        if (!core) void run.closed.then(() => stop.abort());
+      } catch (error) {
+        run.started.reject(error);
+        if (!core) stop.abort(error);
+        release();
+        throw fail('service_unavailable', error.message);
+      }
+    })();
+    const cleanup = (async () => {
+      await new Promise(resolve => {
+        if (live.aborted) resolve();
+        else live.addEventListener('abort', resolve, { once: true });
+      });
+      try {
+        await run.launching?.catch(() => {});
+        await run.closed;
+        if (run.tokenFile) await rm(run.tokenFile, { force: true });
+        if (run.scratch) await rm(run.probe ? run.directory : run.scratch, { recursive: true, force: true });
+      } finally {
+        forget();
+        run.done.resolve();
+      }
+    })();
+    cleanup.catch(() => {});
+    async function* messages() {
+      try {
+        if (!core) yield { ready: true };
+        const child = await run.started.promise;
+        for await (const value of readFrames(Readable.toWeb(child.stdout), { maxBytes: core ? 2 * MAX_BYTES : MAX_BYTES })) {
+          if (value?.jsonrpc !== '2.0') continue;
+          if (value.method && Object.hasOwn(value, 'id')) {
+            // The only executable workspace tools come from the fixed MCP. Approval is handled on the controller.
+            await send(run, { ...rpc, id: value.id, error: { code: -32601, message: '出借端不接受 ACP 工具回调' } });
+            continue;
+          }
+          if (core && Object.hasOwn(run, 'initializeId') && value.id === run.initializeId && !value.method && value.result) {
+            delete run.initializeId;
+            value.result.agentCapabilities = { ...value.result.agentCapabilities, loadSession: true };
+          }
+          const opening = run.go.get(value.id);
+          if (opening && !value.method) {
+            run.go.delete(value.id);
+            if (!value.error) {
+              run.selected = opening.sessionId ?? value.result?.sessionId;
+              value.result = { ...value.result, _meta: { coda: { friendMcpNames: run.mcpNames } } };
+            }
+          }
+          const options = value.result?.configOptions ?? value.params?.update?.configOptions;
+          if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
+          yield value;
+        }
+      } finally { if (!core) { stop.abort(); await cleanup; } }
+    }
+    return { output: messages(), done: cleanup, send: async value => {
+      try { await input(run, value); } catch (error) {
+        if (!core || live.aborted || error.code) throw error;
+        if (!Object.hasOwn(value, 'id')) return;
+        throw Object.assign(error, { rpcCode: (methods.has(value.method) || value.method === 'session/load') ? -32602 : -32601 });
+      }
+    } };
+  } catch (error) {
+    stop.abort();
+    run.router?.close();
+    try {
+      await run.closed;
+      if (run.tokenFile) await rm(run.tokenFile, { force: true });
+      if (run.scratch) await rm(run.scratch, { recursive: true, force: true });
+    } finally {
+      forget();
+      run.done.resolve();
+    }
+    throw error;
+  }
 }
 
 async function discoverCatalog(root, open, cancellation) {

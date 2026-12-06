@@ -56,7 +56,6 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   let authorizationRevision = 0;
   const handles = [];
   const mcpLinks = new Map(), runtimeLinks = new Map();
-  const gatewayLinks = new Map();
   const active = new Map(); // 请求带的授权号 → 正在转的流各自的 AbortController
   const connected = new Map(); // 授权号 → 桥上开着的 acp-out 条数
   const dirty = new Map(); // 定向目录还没跟上的受授机器 → 没做成的那个错误
@@ -633,84 +632,37 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     }
   }
 
-  async function gatewayStream(name, request, { caller, input, signal }) {
-    if (!caller?.friend || caller.delegatedFriend) throw refused();
-    const { target, ...params } = input, { machine: friend, rootAuthor } = caller.friend;
+  async function gatewayRoute({ stream, caller, input, renew }) {
+    if (stopped || !caller?.friend || caller.delegatedFriend) return null;
+    const { target, ...search } = input;
+    const { rootAuthor } = caller.friend;
     const { machine } = await identity();
-    const key = JSON.stringify([friend, rootAuthor, params.connection]);
-    const writing = name === 'runtime-in';
-    const route = writing ? gatewayLinks.get(key) : await gatewayGrant(target, caller, machine) ??
-      (rootAuthor && (await spaceOffers()).find(({ offer, bridge }) => offer.subject.key === rootAuthor
-        && target === targetId(bridge.spec.author, `${offer.grant}\0${offer.runtime}`)));
-    if (route?.bridge) return forwardSpace(name, request, { target, params, route, key, signal });
-    if (route?.target !== target || route.signal?.aborted) throw refused();
+    const local = await gatewayGrant(target, caller, machine);
+    if (local) {
+      if (search.participant && !await store.checkAgentParticipant({
+        grant: local.grant, target: local.runtime, participant: search.participant, caller,
+        create: stream === 'runtime-out' && !renew,
+      })) return null;
+      return { runtime: { id: local.runtime }, delegate: owner, search };
+    }
 
-    const { grant, runtime } = route;
-    const controller = new AbortController(), held = active.get(grant) ?? new Set();
-    active.set(grant, held.add(controller));
-    let counted = false;
-    const release = () => {
-      held.delete(controller);
-      if (!held.size) active.delete(grant);
-      if (gatewayLinks.get(key)?.controller === controller) gatewayLinks.delete(key);
-      if (counted) {
-        const left = connected.get(grant) - 1;
-        if (left) connected.set(grant, left);
-        else connected.delete(grant);
+    const remote = rootAuthor && (await spaceOffers()).find(({ offer, bridge }) => offer.subject.key === rootAuthor
+      && target === targetId(bridge.spec.author, `${offer.grant}\0${offer.runtime}`));
+    if (!remote) return null;
+    const { offer, bridge } = remote;
+    if (stream === 'runtime-out' && !renew) {
+      try {
+        await coda.call({ kind: BRIDGE, id: bridge.id }, 'bind-participant',
+          { agent: offer.agent, grant: offer.grant, runtime: offer.runtime, participant: search.participant },
+          { delegateFriend: bridge.owner });
+      } catch (error) {
+        if (error.code === 'forbidden' || error.code === 'not_found') return null;
+        throw error;
       }
-    };
-    try {
-      const row = await store.getAgentGrant(grant);
-      if (stopped || !row || row.revokedAt !== undefined || row.holder.machine !== machine || !matchesAgentSubject(row, caller)) throw refused();
-      const lifetime = AbortSignal.any([signal, controller.signal, ...(writing ? [route.signal] : [])]);
-      if (name === 'runtime-out') {
-        if (gatewayLinks.has(key)) throw refused();
-        gatewayLinks.set(key, { ...route, controller, signal: lifetime });
-      }
-      if (params.participant && !await store.checkAgentParticipant({
-        grant, target: runtime, participant: params.participant, caller, create: name === 'runtime-out',
-      })) throw refused();
-      lifetime.throwIfAborted();
-      const upstream = await coda.openStream({ kind: RUNTIME, id: runtime }, name, {
-        search: '?' + new URLSearchParams(params), signal: lifetime, delegateFriend: owner,
-        headers: passHeaders(name, 'request', request.headers), ...(request.body ? { body: request.body } : {}),
-      });
-      if (!upstream.body) { release(); return upstream; }
-      if (name === 'runtime-out' && upstream.ok) {
-        counted = true;
-        connected.set(grant, (connected.get(grant) ?? 0) + 1);
-      }
-      const { readable, writable } = new TransformStream();
-      upstream.body.pipeTo(writable, { signal: lifetime }).catch(() => {}).finally(release);
-      return new Response(readable, upstream);
-    } catch (error) { release(); throw error; }
-  }
-
-  async function forwardSpace(name, request, { target, params, route, key, signal }) {
-    const { offer, bridge } = route;
-    const opening = name === 'runtime-out', writing = name === 'runtime-in';
-    if (writing && (route.target !== target || route.signal.aborted) || opening && gatewayLinks.has(key)) throw refused();
-    const stop = opening ? new AbortController() : null;
-    const lifetime = writing ? AbortSignal.any([signal, route.signal]) : opening ? AbortSignal.any([signal, stop.signal]) : signal;
-    const connection = writing ? route.connection : opening ? randomUUID() : undefined;
-    const release = () => { gatewayLinks.delete(key); stop.abort(); };
-    if (opening) gatewayLinks.set(key, { ...route, target, connection, controller: stop, signal: lifetime });
-    try {
-      if (opening) await coda.call({ kind: BRIDGE, id: bridge.id }, 'bind-participant',
-        { agent: offer.agent, grant: offer.grant, runtime: offer.runtime, participant: params.participant },
-        { signal: lifetime, delegateFriend: bridge.owner });
-      lifetime.throwIfAborted();
-      const response = await coda.openStream({ kind: RUNTIME, id: offer.runtime }, name, {
-        search: '?' + new URLSearchParams({ ...params, ...(connection ? { connection } : {}) }),
-        signal: lifetime, delegateFriend: bridge.owner,
-        headers: passHeaders(name, 'request', request.headers), ...(request.body ? { body: request.body } : {}),
-      });
-      if (!opening) return response;
-      if (!response.ok || !response.body) { release(); return response; }
-      const { readable, writable } = new TransformStream();
-      response.body.pipeTo(writable, { signal: lifetime }).catch(() => {}).finally(release);
-      return new Response(readable, response);
-    } catch (error) { if (opening) release(); throw error; }
+    }
+    // One lender can be reached through multiple ingress machines. Keep their upstream connection IDs distinct.
+    if (search.connection) search.connection = targetId(machine, JSON.stringify([caller.friend.machine, search.connection]));
+    return { runtime: { id: offer.runtime, owner: bridge.owner }, delegate: bridge.owner, search };
   }
 
   async function mcpLocal(request, { caller, signal }) {
@@ -726,7 +678,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   return {
     id: () => bridgeId,
-    gatewayStream,
+    gatewayRoute,
     // `coda self` 的处理函数。
     self: { 'agents.list': list, 'agents.targets': targets, 'agents.grant': input => manage('grant', input),
       'agents.edit': input => manage('edit-grant', input), 'agents.revoke': input => manage('revoke-grant', input) },
@@ -790,7 +742,6 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       stopped = true;
       sessions.stop();
       for (const held of active.values()) for (const controller of held) controller.abort();
-      for (const { controller } of gatewayLinks.values()) controller.abort();
       if (timer) timers.clearInterval(timer);
       timer = null;
       for (const one of handles.splice(0)) one?.dispose?.();

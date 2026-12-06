@@ -239,7 +239,6 @@ export class ClaudeSession {
       const at = resume ? { resume } : { sessionId: this.sessionId };
       if (this.pendingInputs) {
         await this.startIsolated(at, this.borrowed.isolated.signal);
-        this.initialQuery = true;
       } else this.start(at);
       const initialization = await this.initialized(), served = await listed;
       if (this.phase !== 'starting') throw failure('Claude 会话在初始化时结束', -32001);
@@ -303,19 +302,7 @@ export class ClaudeSession {
     this.pump = this.consume(this.query);
   }
   async startIsolated(at, signal) {
-    const { slots, authorize } = this.borrowed.isolated;
-    const release = await slots.acquire(signal);
-    try {
-      signal.throwIfAborted();
-      if (authorize) {
-        await authorize();
-        signal.throwIfAborted();
-      }
-    } catch (error) {
-      release();
-      throw error;
-    }
-    this.releaseNative = release;
+    signal.throwIfAborted();
     if (this.phase === 'waking') this.borrowed.isolated.resume();
     this.start(at, undefined, signal);
   }
@@ -341,8 +328,7 @@ export class ClaudeSession {
       if (this.pendingInputs.length && ['sleeping', 'running'].includes(this.phase)) {
         this.transition = this.runIsolatedInput().finally(() => this.isolatedTransitionEnded());
       } else if (this.phase === 'running'
-          && (this.matchedResult && this.execution === 'idle'
-            || this.initialQuery && !this.turning && this.borrowed.isolated.slots.limited())
+          && this.matchedResult && this.execution === 'idle'
           && !this.input.queue.length && !this.steering.size && !this.waits.pending && !this.waits.foreground.size && !this.withdrawals.size
           && this.borrowed.isolated.settled()) {
         this.phase = 'parking';
@@ -382,7 +368,6 @@ export class ClaudeSession {
       }
       if (this.phase === 'running' && this.pendingInputs.length) {
         const { prompt, resolve, reject } = this.pendingInputs.shift();
-        this.initialQuery = false;
         this.matchedResult = false;
         this.execution = 'running';
         this.sendPrompt(prompt).then(resolve, reject);
@@ -390,7 +375,7 @@ export class ClaudeSession {
     } catch (error) {
       if (!this.wake?.signal.aborted && this.phase !== 'closing') {
         for (const input of this.pendingInputs.splice(0)) input.reject(refused(error));
-        if (this.releaseNative) this.end(this.query, error);
+        if (this.query) this.end(this.query, error);
       }
     } finally {
       if (this.phase === 'waking') await this.parkIsolated();
@@ -405,14 +390,12 @@ export class ClaudeSession {
     if (this.phase !== 'closing') this.phase = 'sleeping';
   }
   async retireIsolatedQuery() {
-    const { query, pump, nativeExit, releaseNative } = this;
+    const { query, pump, nativeExit } = this;
     this.query = null;
-    this.releaseNative = null;
     this.input.close();
     try { query?.close(); }
     finally {
       await nativeExit;
-      releaseNative?.();
       await pump;
       this.pump = this.nativeExit = null;
     }
