@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { encodeLog } from '../../../plugins/memory/lib/optmem.mjs';
+import { encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
 import { memoryRel } from '../../../plugins/memory/lib/queue.mjs';
 import { activate, deactivate } from '../../../plugins/memory/main.mjs';
 import manifest from '../../../plugins/memory/package.json' with { type: 'json' };
@@ -74,18 +74,26 @@ function fixture(t, settings = {}, { projects = [] } = {}) {
   const replace = coda.replace.bind(coda), published = new Set();
   t.mock.method(coda, 'replace', async (kind, items) => {
     const entries = await replace(kind, items);
-    for (const tell of published) tell(entries);
+    for (const tell of published) tell(entries[0]);
     return entries;
   });
-  t.mock.method(coda, 'watch');
+  const watch = coda.watch.bind(coda), observers = new Map();
+  t.mock.method(coda, 'watch', async (kind, listener, filter) => {
+    const registration = await watch(kind, listener, filter);
+    observers.set(kind, listener);
+    return { dispose() {
+      if (observers.get(kind) === listener) observers.delete(kind);
+      registration.dispose();
+    } };
+  });
   t.mock.method(coda.settings, 'onChange');
   t.after(async () => { await deactivate(); host.close(); assert.equal(coda.on.mock.callCount(), 0); });
   return {
-    coda, host, repo, root, state, workspaces, identities, published,
+    coda, host, repo, root, state, workspaces, identities, published, observers, signal: t.signal,
     start: options => activate(coda, options),
     call: (op, input = {}, ctx = { caller }) => contexts.run(ctx, () => host.call(engine, op, input)),
     change: raw => coda.settings.onChange.mock.calls[0].arguments[0](raw),
-    renameMachine: name => coda.watch.mock.calls[0].arguments[1]({
+    renameMachine: name => observers.get(MACHINE)({
       type: 'MODIFIED', entry: { id: caller.machine, local: true, spec: { name } },
     }),
   };
@@ -250,7 +258,13 @@ test('宿主按 wake 清单的必填字段传回完整 next 即可读到末页',
 
 test('登记失败按上限退避，恢复后重置间隔；deactivate 取消重试并释放所有登记', async t => {
   const h = fixture(t), timers = [], errors = t.mock.method(console, 'error', () => {});
-  const schedule = (fire, ms) => { const timer = { fire, ms }; timers.push(timer); return timer; };
+  let nextRetry;
+  const schedule = (fire, ms) => {
+    const timer = { fire, ms };
+    timers.push(timer);
+    nextRetry?.resolve(timer);
+    return timer;
+  };
   const cancel = t.mock.fn();
   const busy = async () => { throw new Error('宿主忙'); };
   const replace = h.coda.replace.mock;
@@ -267,10 +281,10 @@ test('登记失败按上限退避，恢复后重置间隔；deactivate 取消重
   assert.deepEqual(replace.calls.at(-1).arguments[1], expectedRecord('更新名', 1));
   assert.equal((await h.coda.list(ENGINE)).length, 1);
 
+  nextRetry = Promise.withResolvers();
   replace.mockImplementationOnce(busy);
   h.renameMachine('停止前');
-  await nextTurn();
-  const waiting = timers.at(-1);
+  const waiting = await nextRetry.promise;
   assert.equal(waiting.ms, 5000);
   const registrations = [await h.coda.watch.mock.calls[0].result, h.coda.settings.onChange.mock.calls[0].result,
     ...h.coda.handle.mock.calls.map(call => call.result)];
@@ -376,42 +390,56 @@ test('机器目录改写为 notes/memory/ 后，旧仓内记忆仍从该目录�
   assert.equal(existsSync(join(h.repo, '目录覆盖')), false);
 });
 
-test('deactivate 等待在途设置换名和记录发布完成', async t => {
-  const h = fixture(t, { 'memory.memoryDir': '原目录' });
-  await h.start();
-  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
-  const publishing = Promise.withResolvers(), published = Promise.withResolvers();
-  h.coda.replace.mock.mockImplementationOnce(async () => { publishing.resolve(); await published.promise; });
-  h.renameMachine('停用前的名字');
-  const rename = fsp.rename;
-  const patch = t.mock.method(fsp, 'rename', async (...args) => {
-    entered.resolve();
-    await resume.promise;
-    return rename(...args);
-  });
-  syncBuiltinESMExports();
-  const saving = h.change({ 'memory.memoryDir': '停用前的目录' });
-  let stopped = false;
-  try {
-    await Promise.all([entered.promise, publishing.promise]);
-    const stopping = Promise.resolve(deactivate()).then(() => { stopped = true; });
-    await nextTurn();
-    assert.equal(stopped, false);
-    resume.resolve();
-    await saving;
-    await nextTurn();
-    assert.equal(stopped, false);
-    published.resolve();
-    await stopping;
-    assert.deepEqual(JSON.parse(readFileSync(join(h.state, 'machine-settings.json'))), { memoryDir: '停用前的目录' });
-  } finally {
-    resume.resolve();
-    published.resolve();
-    await saving;
-    patch.mock.restore();
+for (const first of ['保存', '发布']) {
+  test(`deactivate 等待在途设置换名和记录发布完成（先完成${first}）`, async t => {
+    const h = fixture(t, { 'memory.memoryDir': '原目录' });
+    await h.start();
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    const publishing = Promise.withResolvers(), published = Promise.withResolvers();
+    const events = [];
+    h.coda.replace.mock.mockImplementationOnce(async () => {
+      publishing.resolve();
+      await published.promise;
+      events.push('发布');
+    });
+    h.renameMachine('停用前的名字');
+    const rename = fsp.rename;
+    const patch = t.mock.method(fsp, 'rename', async (...args) => {
+      entered.resolve();
+      await resume.promise;
+      await rename(...args);
+      events.push('保存');
+    });
     syncBuiltinESMExports();
-  }
-});
+    const saving = h.change({ 'memory.memoryDir': '停用前的目录' });
+    // 发布先收尾的顺序中，直接用该次 replace 的返回值作为完成信号。
+    const releasePublish = async () => {
+      published.resolve();
+      const call = h.coda.replace.mock.calls.find(({ arguments: [, items] }) => items[0].spec.name === '停用前的名字');
+      await call.result;
+    };
+    const releaseSave = async () => { resume.resolve(); await saving; };
+    try {
+      await Promise.all([entered.promise, publishing.promise]);
+      const stopping = deactivate().then(() => { events.push('停用'); });
+      await (first === '保存' ? releaseSave() : releasePublish());
+      // 另一项仍扣在门闩上，此时观察刚完成的一项留下的设置文件。
+      const path = join(h.state, 'machine-settings.json');
+      assert.deepEqual(JSON.parse(await fsp.readFile(path, 'utf8')),
+        { memoryDir: first === '保存' ? '停用前的目录' : '原目录' });
+      await (first === '保存' ? releasePublish() : releaseSave());
+      await stopping;
+      assert.deepEqual(events, [first, first === '保存' ? '发布' : '保存', '停用']);
+      assert.deepEqual(JSON.parse(readFileSync(join(h.state, 'machine-settings.json'))), { memoryDir: '停用前的目录' });
+    } finally {
+      resume.resolve();
+      published.resolve();
+      await saving;
+      patch.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
 
 // 覆盖层次：下面是持有端（本插件入口 + 清单校验的输入输出，假宿主）的用例，mini2 一侧用 caller 上下文模拟；
 // 由 mini2 经 Coda 宿主选 target 的跨机验收（资源发现、tools/call）在 Coda 仓的共享插件工具后端测试里，不在这里重复。
@@ -780,45 +808,75 @@ test('启动时初始快照同时改目录与开放：落盘前到达的本机�
 
 test('共享调用的 recall 有可停止的执行边界：灾难性回溯的正则超预算被中止，取消即停，之后的调用照常', async t => {
   const mini1 = fixture(t);
-  await mini1.start({ regexMs: 100 });
+  await mini1.start({ regexMs: 100, clock: () => 0 });
   const ck = sessionFor(mini1, '会话-ck', CK, 'ck');
   await mini1.call('note', { text: `${'a'.repeat(40)}b 灾难输入` }, ck);
   await mini1.call('note', { text: '缓存选 LRU' }, ck);
   await shareOn(mini1, [CK, 'company-knowledge']);
-  const started = Date.now();
+  const run = vm.Script.prototype.runInContext;
+  const timed = t.mock.method(vm.Script.prototype, 'runInContext', function (sandbox, options) {
+    if (sandbox.regex.source === '(a+)+$') {
+      assert.equal(options.timeout, 100);
+      throw Object.assign(new Error('VM 中止了匹配'), { code: 'ERR_SCRIPT_EXECUTION_TIMEOUT' });
+    }
+    return run.call(this, sandbox);
+  });
   await assert.rejects(mini1.call('recall', { pattern: '(a+)+$', project: CK }, remote), { code: 'recall_too_costly' });
-  assert.ok(Date.now() - started < 3000);
+  assert.equal(timed.mock.callCount(), 1);
   // 正常正则、其余操作照常；本机的 recall 语义不变。
   assert.equal((await mini1.call('recall', { pattern: 'lru', project: CK }, remote)).matches, 1);
   assert.equal((await mini1.call('wake', { project: CK }, remote)).total, 2);
   assert.equal((await mini1.call('recall', { pattern: 'lru' }, ck)).matches, 1);
   // 已取消的调用在开始匹配前就停下，不读也不写。
-  const gone = new AbortController();
+  const gone = new AbortController(), beforeCancel = timed.mock.callCount();
   gone.abort();
   await assert.rejects(mini1.call('recall', { pattern: 'lru', project: CK }, { ...remote, signal: gone.signal }), { code: 'recall_cancelled' });
+  assert.equal(timed.mock.callCount(), beforeCancel);
   assert.equal((await mini1.call('recall', { pattern: 'lru', project: CK }, remote)).matches, 1);
+});
+
+test('共享 recall 的真实 VM 中止灾难性回溯并报告 recall_too_costly', { timeout: 15_000 }, async t => {
+  const mini1 = fixture(t);
+  // 累计时钟不消耗预算，只有真实 VM 的执行超时能拒绝这个匹配。
+  await mini1.start({ regexMs: 100, clock: () => 0 });
+  const ck = sessionFor(mini1, '会话-ck', CK, 'ck');
+  await mini1.call('note', { text: `${'a'.repeat(40)}b` }, ck);
+  await shareOn(mini1, [CK, 'company-knowledge']);
+  await assert.rejects(mini1.call('recall', { pattern: '(a+)+$', project: CK }, remote), {
+    code: 'recall_too_costly',
+  });
 });
 
 test('累计匹配预算按单调时钟：多批各自都能完成、合计达到预算就停，不再给后续批次额外时间', async t => {
   const mini1 = fixture(t);
   mkdirSync(join(mini1.state, memoryRel(CK)), { recursive: true });
   writeFileSync(join(mini1.state, memoryRel(CK), 'LOG.txt'), Buffer.concat(Array.from({ length: 600 }, (_, i) => encodeLog(i, '2026-11-29', `条目 ${i}`))));
+  const run = vm.Script.prototype.runInContext;
+  const batches = [];
+  t.mock.method(vm.Script.prototype, 'runInContext', function (sandbox, { timeout }) {
+    batches.push(timeout);
+    return run.call(this, sandbox);
+  });
   let tick = 0;
   const clock = () => (tick += 40); // 每批匹配恰好 40 ms：一批 256 行，600 行共 3 批
   await mini1.start({ regexMs: 130, clock });
   await shareOn(mini1, [CK, 'company-knowledge']);
   const all = await mini1.call('recall', { pattern: '条目', project: CK }, remote);
   assert.equal(all.matches, 600); // 40 + 40 + 40 < 130：三批都完成
+  assert.deepEqual(batches.splice(0), [130, 90, 50]);
   await deactivate();
   await mini1.start({ regexMs: 80, clock });
   await assert.rejects(mini1.call('recall', { pattern: '条目', project: CK }, remote), { code: 'recall_too_costly' }); // 前两批用完 80，第三批不再运行
+  assert.deepEqual(batches.splice(0), [80, 40]);
   // 最后一批也受预算：100 时前两批用 80，第三批跑完合计 120，超了就不交出结果；恰好 120 仍算在预算内。
   await deactivate();
   await mini1.start({ regexMs: 100, clock });
   await assert.rejects(mini1.call('recall', { pattern: '条目', project: CK }, remote), { code: 'recall_too_costly' });
+  assert.deepEqual(batches.splice(0), [100, 60, 20]);
   await deactivate();
   await mini1.start({ regexMs: 120, clock });
   assert.equal((await mini1.call('recall', { pattern: '条目', project: CK }, remote)).matches, 600);
+  assert.deepEqual(batches, [120, 80, 40]);
 });
 
 test('repos 列是 JSON 字符串：名称含等号、全角分号、引号也能无歧义还原，同名的仓各自对应自己的项目 ID', async t => {
@@ -865,12 +923,65 @@ const seedLog = (h, project, ...texts) => {
   mkdirSync(dirname(logOf(h, project)), { recursive: true });
   writeFileSync(logOf(h, project), Buffer.concat(texts.map((text, id) => Buffer.from(encodeLog(id, '2026-11-29', text)))));
 };
-async function until(check) {
-  for (let i = 0; i < 500; i++) { if (await check()) return; await nextTurn(); }
-  throw new Error('等不到预期状态');
+const heldRows = entry => JSON.parse(entry.spec.held ?? '[]');
+const repoDigest = origin => createHash('sha256').update(origin).digest('hex').slice(0, 32);
+const holds = (project, { state, origin = ORIGIN } = {}) => entry =>
+  heldRows(entry).some(row => row.project === project && row.repo === repoDigest(origin) && row.state === state);
+const assertHeld = async (h, project, options) => {
+  const entry = await engineOf(h);
+  assert.ok(holds(project, options)(entry), `${h.name} 未公布预期的 ${project}：${entry.spec.held}`);
+};
+
+// replace 已提交宿主记录。调用者在动作前订阅，只有该动作后的匹配发布可以放行。
+async function afterPublication(h, description, matches, action) {
+  const { promise, resolve } = Promise.withResolvers();
+  const receive = entry => {
+    if (matches(entry)) resolve(entry);
+  };
+  const abort = () => resolve();
+  h.published.add(receive);
+  h.signal.addEventListener('abort', abort, { once: true });
+  try {
+    await action();
+    const entry = await promise;
+    assert.ok(entry, `${h.name} 未发布：${description}`);
+    return entry;
+  } finally {
+    h.published.delete(receive);
+    h.signal.removeEventListener('abort', abort);
+  }
 }
 
-async function sameRepo(t, { mini1 = {}, mini2 = {} } = {}, startOptions) {
+async function publishSettings(h, settings, description, matches) {
+  await afterPublication(h, description, matches, async () => {
+    await h.host.setSettings(settings);
+    await h.host.settled();
+  });
+}
+
+const retire = (h, project, matches = entry => entry.spec.held === undefined) =>
+  publishSettings(h, { 'memory.retired': [{ project }] }, `撤下 ${project}`,
+    entry => !heldRows(entry).some(row => row.project === project) && matches(entry));
+
+function manualRetries() {
+  const pending = new Set();
+  return {
+    schedule(fire) {
+      const task = { fire };
+      pending.add(task);
+      return task;
+    },
+    cancel: task => pending.delete(task),
+    async runOnly() {
+      assert.equal(pending.size, 1, '预期恰有一个待推进的重试任务');
+      const [task] = pending;
+      pending.delete(task);
+      await task.fire();
+    },
+  };
+}
+
+async function sameRepo(t, { mini1 = {}, mini2 = {} } = {}) {
   const machines = {
     mini1: fixture(t, mini1.settings, { projects: mini1.projects ?? [P1] }),
     mini2: fixture(t, mini2.settings, { projects: mini2.projects ?? [P2] }),
@@ -897,18 +1008,22 @@ async function sameRepo(t, { mini1 = {}, mini2 = {} } = {}, startOptions) {
   }
   mini1.before?.(machines.mini1);
   mini2.before?.(machines.mini2);
-  // 拿最新注册的观察器：插件重启后旧包装闭包已停用，镜像要送进新会话的监听。
-  const watcherOf = h => h.coda.watch.mock.calls.filter(call => call.arguments[0] === ENGINE).at(-1)?.arguments[1];
-  const mirror = async from => {
-    const entry = await engineOf(from);
-    for (const to of Object.values(machines)) {
-      if (to !== from && entry) await watcherOf(to)?.({ type: 'MODIFIED', entry: { ...entry, id: `remote:${from.name}`, local: false } });
-    }
-  };
-  for (const h of Object.values(machines)) h.published.add(() => mirror(h));
-  for (const h of Object.values(machines)) { await h.start(startOptions); h.renameMachine(h.name); }
-  await nextTurn();
-  for (const h of Object.values(machines)) await mirror(h);
+  // 镜像使用本次提交的快照，同步投递给当前激活实例。测试可在发布前扣住通知。
+  const mirrors = new Set(Object.keys(machines).filter(name => (name === 'mini1' ? mini1 : mini2).mirror !== false));
+  for (const h of Object.values(machines)) {
+    h.retries = manualRetries();
+    h.host.amend(MACHINE, caller.machine, spec => { spec.name = h.name; });
+    h.published.add(entry => {
+      if (!mirrors.has(h.name)) return;
+      for (const to of Object.values(machines)) {
+        if (to !== h && to.observers.has(ENGINE)) deliver(to, entry, h.name);
+      }
+    });
+  }
+  await machines.mini1.start(machines.mini1.retries);
+  await machines.mini2.start(machines.mini2.retries);
+  if (mirrors.has('mini1')) deliver(machines.mini2, await engineOf(machines.mini1), 'mini1');
+  const pauseMirrors = () => mirrors.clear();
   // 会话：在 h 上、属于目录 project。别台核对来源时查得到它的工作区。
   const session = (h, id, project, dir = id) => {
     mkdirSync(join(h.root, dir), { recursive: true });
@@ -922,12 +1037,12 @@ async function sameRepo(t, { mini1 = {}, mini2 = {} } = {}, startOptions) {
     };
     return { caller: { ...caller, parent }, query: t.mock.fn(send), call: t.mock.fn(send) };
   };
-  return { ...machines, session, unreachable, published: async h => until(async () => (await engineOf(h))?.spec.held !== undefined) };
+  return { ...machines, session, unreachable, pauseMirrors };
 }
 
 test('同仓旧库首次唤醒：mini1 上 0.4.0 留下的日志由后台公布，mini2 新会话不带任何提示即读到它，本机不建副本', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, 'mini1 的旧结论 [docs/a.md]', '第二条旧结论 [docs/b.md]') } });
-  await published(mini1);
+  const { mini1, mini2, session } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, 'mini1 的旧结论 [docs/a.md]', '第二条旧结论 [docs/b.md]') } });
+  await assertHeld(mini1, P1);
   const record = await engineOf(mini1);
   assert.deepEqual(JSON.parse(record.spec.held), [{ repo: record.spec.held && JSON.parse(record.spec.held)[0].repo, project: P1 }]);
   assert.match(JSON.parse(record.spec.held)[0].repo, /^[0-9a-f]{32}$/);
@@ -949,8 +1064,8 @@ test('同仓旧库首次唤醒：mini1 上 0.4.0 留下的日志由后台公布�
 });
 
 test('同仓双向读写、翻页与 nap 续调：两端都省略 target/project，落在 mini1 原项目 ID 的同一份日志上', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, 'mini1 的旧结论') } });
-  await published(mini1);
+  const { mini1, mini2, session } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, 'mini1 的旧结论') } });
+  await assertHeld(mini1, P1);
   const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
   const written = await mini2.call('note', { text: 'mini2 接着记 [docs/c.md]' }, s2);
   assert.equal(written.id, 1);
@@ -987,7 +1102,7 @@ test('两端都空的全新仓：空库 wake 不建文件，mini2 首写在自�
   assert.equal((await mini2.call('wake', {}, s2)).total, 0);
   assert.equal(existsSync(join(mini1.state, 'projects')) || existsSync(join(mini2.state, 'projects')), false);
   assert.equal((await mini2.call('note', { text: '第一条' }, s2)).id, 0);
-  await until(async () => (await engineOf(mini2))?.spec.held);
+  await assertHeld(mini2, P2);
   const woke = await mini1.call('wake', {}, s1);
   assert.equal(woke.machine, 'mini2');
   assert.equal(woke.project, P2);
@@ -998,11 +1113,11 @@ test('两端都空的全新仓：空库 wake 不建文件，mini2 首写在自�
 });
 
 test('同一台的另一个检出（另一个项目 ID）也接上原日志；空的本机副本不能盖过旧日志', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+  const { mini1, mini2, session } = await sameRepo(t, {
     mini1: { projects: [P1, P3], before: h => seedLog(h, P1, '原日志') },
     mini2: { before: h => { mkdirSync(dirname(logOf(h, P2)), { recursive: true }); writeFileSync(logOf(h, P2), ''); } }, // 0.4.0 开放时建的空 LOG.txt
   });
-  await published(mini1);
+  await assertHeld(mini1, P1);
   const other = await mini1.call('wake', {}, session(mini1, '会话-另一检出', P3));
   assert.equal(other.project, P1);
   assert.equal(other.machine, undefined);
@@ -1015,12 +1130,12 @@ test('同一台的另一个检出（另一个项目 ID）也接上原日志；�
 });
 
 test('同名异源或没有可靠来源：不据名称、路径串仓，各用自己的；查不到来源时如实报错不读写', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+  const { mini1, mini2, session } = await sameRepo(t, {
     // 同一目录的 origin 两台答复一致（真实宿主如此）；「查不出」才按台注入。
     mini1: { before: h => seedLog(h, P1, 'acme 的结论'), identities: { [P2]: OTHER_ORIGIN } },
     mini2: { projects: [P2, '项目-无来源'], identities: { [P2]: OTHER_ORIGIN, '项目-无来源': null } },
   });
-  await published(mini1);
+  await assertHeld(mini1, P1);
   const same = session(mini2, '会话-异源', P2, 'company-knowledge');
   assert.equal((await mini2.call('wake', {}, same)).total, 0);
   assert.equal((await mini2.call('note', { text: '另一个源的结论' }, same)).id, 0);
@@ -1040,11 +1155,11 @@ test('同名异源或没有可靠来源：不据名称、路径串仓，各用�
 });
 
 test('持有端核对真实发起会话：别的仓的会话直接指到持有机、伪造 project 都读不到；显式共享仍只认 memory.shared', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+  const { mini1, mini2, session } = await sameRepo(t, {
     mini1: { before: h => seedLog(h, P1, '只给同仓看'), identities: { '项目-别的仓': OTHER_ORIGIN } },
     mini2: { projects: [P2, '项目-别的仓'], identities: { '项目-别的仓': OTHER_ORIGIN } },
   });
-  await published(mini1);
+  await assertHeld(mini1, P1);
   const stranger = session(mini2, '会话-别的仓', '项目-别的仓');
   const direct = { caller: { machine: '异机', parent: stranger.caller.parent } };
   const before = snapshot(mini1.root);
@@ -1061,8 +1176,8 @@ test('持有端核对真实发起会话：别的仓的会话直接指到持有�
 });
 
 test('已知持有机失联：读写都报 holder_offline，不返回空、不在本机另建；写入结果未知时提示先核对', async t => {
-  const { mini1, mini2, session, published, unreachable } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '在 mini1 上') } });
-  await published(mini1);
+  const { mini1, mini2, session, unreachable } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '在 mini1 上') } });
+  await assertHeld(mini1, P1);
   const s2 = session(mini2, '会话-mini2', P2);
   unreachable.add('mini1');
   for (const [op, input] of Object.entries(inputs).filter(([op]) => op !== 'where')) {
@@ -1075,13 +1190,13 @@ test('已知持有机失联：读写都报 holder_offline，不返回空、不�
   assert.match((await mini2.call('wake', {}, s2)).text, /在 mini1 上$/);
 });
 
-test('两端已有各自的非空历史：默认读写停下并列出两份，原件不动；用 memory.retired 选定一份后两端都用它', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+test('两端已有各自的非空历史：默认读写停下并列出两份，原件不动；用 memory.retired 选定一份后两端都用它', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session } = await sameRepo(t, {
     mini1: { before: h => seedLog(h, P1, 'mini1 自己的历史') },
     mini2: { before: h => seedLog(h, P2, 'mini2 自己的历史') },
   });
-  await published(mini1);
-  await published(mini2);
+  await assertHeld(mini1, P1);
+  await assertHeld(mini2, P2);
   const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
   const before = [snapshot(mini1.state), snapshot(mini2.state)];
   for (const [h, s] of [[mini1, s1], [mini2, s2]]) {
@@ -1091,9 +1206,7 @@ test('两端已有各自的非空历史：默认读写停下并列出两份，�
   }
   assert.deepEqual([snapshot(mini1.state), snapshot(mini2.state)], before);
 
-  await mini2.host.setSettings({ 'memory.retired': [{ project: P2 }] });
-  await mini2.host.settled();
-  await until(async () => (await engineOf(mini2)).spec.held === undefined);
+  await retire(mini2, P2);
   const woke = await mini2.call('wake', {}, s2);
   assert.equal(woke.machine, 'mini1');
   assert.match(woke.text, /mini1 自己的历史$/);
@@ -1101,31 +1214,27 @@ test('两端已有各自的非空历史：默认读写停下并列出两份，�
   assert.match(readFileSync(logOf(mini2, P2), 'utf8'), /mini2 自己的历史/); // 停用的那份原样留着
 
   // 停用的是唯一一份时不悄悄另起：如实说出停用状态。
-  await mini2.host.setSettings({});
-  await mini2.host.settled();
-  await until(async () => (await engineOf(mini2)).spec.held !== undefined);
-  await mini1.host.setSettings({ 'memory.retired': [{ project: P1 }] });
-  await mini1.host.settled();
-  await until(async () => (await engineOf(mini1)).spec.held === undefined);
-  await mini2.host.setSettings({ 'memory.retired': [{ project: P2 }] });
-  await mini2.host.settled();
-  await until(async () => (await engineOf(mini2)).spec.held === undefined);
+  await publishSettings(mini2, {}, '恢复 P2 持有', holds(P2));
+  await retire(mini1, P1);
+  await retire(mini2, P2);
   await assert.rejects(mini2.call('note', inputs.note, s2), { code: 'retired', effects: 'none' });
 });
 
 // ---- 发现、归属与放行的行为回归：观察器注入（与宿主推送的事件同构）、手工镜像 ----
-// reproject/retag 分别直接调目录观察器与插件观察器的监听，deliver 把一台现行的引擎记录送进另一台（重启后镜像断了用它补）。
-const watcherOfKind = (h, kind) => h.coda.watch.mock.calls.filter(call => call.arguments[0] === kind).at(-1)?.arguments[1];
+// reproject 直接调目录观察器，deliver 把指定的引擎快照送进另一台。
+const watcherOfKind = (h, kind) => {
+  const listener = h.observers.get(kind);
+  assert.ok(listener, `${h.name} 没有 ${kind} 的活动观察器`);
+  return listener;
+};
 const reproject = (h, id, spec) => watcherOfKind(h, PROJECT)({ type: 'MODIFIED', entry: { id, local: true, spec } });
 const deliver = (h, entry, name) => watcherOfKind(h, ENGINE)({ type: 'MODIFIED', entry: { ...entry, id: `remote:${name}`, local: false } });
 
-test('发现未完成不当作空仓：认不出的旧库只进 uncertain，判空实时问持有端、如实透传拿不准，不建副本，恢复后接上原日志', async t => {
+test('发现未完成不当作空仓：认不出的旧库只进 uncertain，判空实时问持有端、如实透传拿不准，不建副本，恢复后接上原日志', { timeout: 15_000 }, async t => {
   t.mock.method(console, 'error', () => {});
-  const timers = [], schedule = (fire, ms) => { const timer = { fire, ms }; timers.push(timer); return timer; };
   const { mini1, mini2, session } = await sameRepo(t, {
     mini1: { identities: { [P1]: new Error('宿主忙') }, before: h => seedLog(h, P1, 'mini1 0.4.0 留下的旧结论') },
-  }, { schedule });
-  await until(async () => (await engineOf(mini1)).spec.uncertain !== undefined);
+  });
   const record = await engineOf(mini1);
   assert.equal(record.spec.held, undefined); // 认不出归属就不冒充已确认的持有
   assert.equal(record.spec.uncertain, '["*"]');
@@ -1137,37 +1246,32 @@ test('发现未完成不当作空仓：认不出的旧库只进 uncertain，判�
   assert.equal(existsSync(join(mini2.state, 'projects')), false); // 没把不确定当成空仓另建
   // 认出归属后（持有端的重扫定时器到点）：照常公布，别台下一次调用即接上，原日志原样。
   mini1.identities.set(P1, ORIGIN);
-  await timers.at(-1).fire();
-  await until(async () => (await engineOf(mini1)).spec.held !== undefined);
+  await afterPublication(mini1, '重扫后公布 P1', holds(P1), () => mini1.retries.runOnly());
   const woke = await mini2.call('wake', {}, s2);
   assert.equal(woke.machine, 'mini1');
   assert.match(woke.text, /mini1 0\.4\.0 留下的旧结论/);
   assert.equal(existsSync(join(mini2.state, 'projects')), false);
 });
 
-test('来源一时查不清时保留上次确认的归属：两端都如实报 identity_unavailable、原件保留，恢复即接上', async t => {
-  const scan = Promise.withResolvers();
-  t.mock.method(console, 'error', message => {
-    if (message === `研究记忆：查不到项目 ${P1} 的来源，沿用上次确认的归属：宿主忙`) scan.resolve();
-  });
-  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '已确认归属的旧结论') } });
+test('来源一时查不清时保留上次确认的归属：两端都如实报 identity_unavailable、原件保留，恢复即接上', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session } = await sameRepo(t, { mini1: {
+    projects: [P1, P3], identities: { [P3]: OTHER_ORIGIN },
+    before: h => { seedLog(h, P1, '已确认归属的旧结论'); seedLog(h, P3, '另一个仓的结论'); },
+  } });
   const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
-  assert.match((await mini1.call('wake', {}, s1)).text, /已确认归属的旧结论/); // 首次确认：写下 REPO 归属并公布
-  await published(mini1);
-  const digest = JSON.parse((await engineOf(mini1)).spec.held)[0].repo;
-  // 宿主暂时认不出这个目录属于哪个仓：上次确认的归属原样保留、照常公布。
+  assert.match((await mini1.call('wake', {}, s1)).text, /已确认归属的旧结论/);
+  await assertHeld(mini1, P1);
+  await assertHeld(mini1, P3, { origin: OTHER_ORIGIN });
+  const original = heldRows(await engineOf(mini1)).find(row => row.project === P1);
+  // 让同一轮扫描也改变另一个仓的公告；即使 P1 保持原样，本轮也会提交一条新记录。
   mini1.identities.set(P1, new Error('宿主忙'));
-  // 项目观察器只触发后台重扫，等扫描读完原件并报告沿用归属。
-  const timeout = setTimeout(() => scan.reject(new Error(`项目 ${P1} 更新后 5 秒内未报告来源查询失败并沿用上次确认的归属`)), 5000);
-  try {
-    reproject(mini1, P1, { name: '同一个显示名' });
-    await scan.promise;
-  } finally {
-    clearTimeout(timeout);
-  }
-  const [kept] = JSON.parse((await engineOf(mini1)).spec.held);
-  assert.equal(kept.repo, digest);
-  assert.equal(kept.state, undefined);
+  const queried = mini1.coda.query.mock.callCount();
+  const scanned = await afterPublication(mini1, '重扫后 P3 停用', holds(P3, { origin: OTHER_ORIGIN, state: 'off' }),
+    () => reproject(mini1, P3, { name: '同一个显示名', disabledPlugins: ['memory'] }));
+  assert.ok(mini1.coda.query.mock.calls.slice(queried).some(({ arguments: [ref, op] }) =>
+    ref.kind === PROJECT && ref.id === P1 && op === 'repository-identity'));
+  assert.deepEqual(heldRows(scanned).find(row => row.project === P1), original);
+  assert.equal(scanned.spec.uncertain, undefined);
   const before = snapshot(mini1.state);
   // 本端与别台的默认调用都如实报状态，不读写、不另建。
   await assert.rejects(mini1.call('wake', {}, s1), { code: 'identity_unavailable', effects: 'none', message: /没有读写/ });
@@ -1180,16 +1284,16 @@ test('来源一时查不清时保留上次确认的归属：两端都如实报 i
   assert.match((await mini1.call('wake', {}, s1)).text, /已确认归属的旧结论/);
 });
 
-test('已注册目录原地换 origin：归属一经写下不改，重启前后本机与别台都报 repo_mismatch、原件保留，直接改回即恢复', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { projects: [P1, P3], before: h => seedLog(h, P1, 'origin A 时的旧结论') } });
+test('已注册目录原地换 origin：归属一经写下不改，重启前后本机与别台都报 repo_mismatch、原件保留，直接改回即恢复', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session } = await sameRepo(t, { mini1: { projects: [P1, P3], before: h => seedLog(h, P1, 'origin A 时的旧结论') } });
   const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2), s3 = session(mini1, '会话-另一检出', P3);
   assert.match((await mini1.call('wake', {}, s1)).text, /origin A 时的旧结论/); // 首次确认写下归属 A
-  await published(mini1);
+  await assertHeld(mini1, P1);
   const before = snapshot(mini1.state);
   // 同一目录的 Git origin 从 A 改成 B：这份日志的归属仍是 A，A、B 谁也不能接着用；同机另一检出由持有端现查定夺。
   mini1.identities.set(P1, OTHER_ORIGIN);
-  reproject(mini1, P1, { name: '同一个显示名' });
-  await until(async () => JSON.parse((await engineOf(mini1)).spec.held ?? '[]')[0]?.state === 'mismatch');
+  await afterPublication(mini1, 'P1 来源不符', holds(P1, { state: 'mismatch' }),
+    () => reproject(mini1, P1, { name: '同一个显示名' }));
   for (const [h, s] of [[mini1, s1], [mini2, s2], [mini1, s3]]) {
     for (const [op, input] of Object.entries(inputs).filter(([op]) => op !== 'where')) {
       await assert.rejects(h.call(op, input, s), { code: 'repo_mismatch', effects: 'none', message: /origin 已经不同/ });
@@ -1199,9 +1303,9 @@ test('已注册目录原地换 origin：归属一经写下不改，重启前后�
   assert.equal(existsSync(join(mini2.state, 'projects')), false);
   // 插件重启：REPO 里的归属不丢，B 的会话照旧接不上。
   await deactivate();
-  await mini2.start();
-  await mini1.start();
-  await until(async () => JSON.parse((await engineOf(mini1)).spec.held ?? '[]')[0]?.state === 'mismatch');
+  await mini2.start(mini2.retries);
+  await afterPublication(mini1, '重启后重新公布 P1 来源不符', holds(P1, { state: 'mismatch' }),
+    () => mini1.start(mini1.retries));
   await assert.rejects(mini1.call('wake', {}, session(mini1, '会话-重启', P1)), { code: 'repo_mismatch' });
   await assert.rejects(mini2.call('wake', {}, session(mini2, '会话-重启', P2)), { code: 'repo_mismatch' });
   // 改回 origin A 即恢复：不发项目更新、不去持有端开会话，直接普通调用（别台按旧公布转发，持有端现查放行）。
@@ -1213,10 +1317,10 @@ test('已注册目录原地换 origin：归属一经写下不改，重启前后�
   assert.match((await mini1.call('wake', {}, s1)).text, /改回后接着记$/);
 });
 
-test('持有端交出前现查生效范围：宿主已停用而通知未达时旧记录不能读写，发现层照常标 off，恢复后不用任何通知直接继续', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { projects: [P1, P3], before: h => seedLog(h, P1, '还没停用时的结论') } });
+test('持有端交出前现查生效范围：宿主已停用而通知未达时旧记录不能读写，发现层照常标 off，恢复后不用任何通知直接继续', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session } = await sameRepo(t, { mini1: { projects: [P1, P3], before: h => seedLog(h, P1, '还没停用时的结论') } });
   const s2 = session(mini2, '会话-mini2', P2), other = session(mini1, '会话-另一检出', P3);
-  await published(mini1);
+  await assertHeld(mini1, P1);
   // 宿主里已把该目录停用本插件，但通知还没送达（观察缓存与公布都还是旧的）：交出前现查，先拒。
   mini1.host.amend(PROJECT, P1, spec => { spec.disabledPlugins = ['memory']; });
   await assert.rejects(mini2.call('wake', {}, s2), { code: 'holder_disabled', effects: 'none', message: /项目-mini1.*没有生效/ });
@@ -1237,39 +1341,37 @@ test('持有端交出前现查生效范围：宿主已停用而通知未达时�
   assert.match((await mini2.call('wake', {}, s2)).text, /还没停用时的结论/);
   // 通知这时才送达（观察事件只供发现）：持有端把它带状态公布，别台选路时同样得到 holder_disabled。
   const told = mini1.host.amend(PROJECT, P1, spec => { spec.disabledPlugins = ['memory']; });
-  watcherOfKind(mini1, PROJECT)({ type: 'MODIFIED', entry: told });
-  await until(async () => JSON.parse((await engineOf(mini1)).spec.held ?? '[]')[0]?.state === 'off');
+  await afterPublication(mini1, 'P1 停用', holds(P1, { state: 'off' }),
+    () => watcherOfKind(mini1, PROJECT)({ type: 'MODIFIED', entry: told }));
   await assert.rejects(mini2.call('wake', {}, s2), { code: 'holder_disabled' });
   const back = mini1.host.amend(PROJECT, P1, spec => { delete spec.disabledPlugins; });
-  watcherOfKind(mini1, PROJECT)({ type: 'MODIFIED', entry: back });
-  await until(async () => !JSON.parse((await engineOf(mini1)).spec.held ?? '[]')[0]?.state);
+  await afterPublication(mini1, 'P1 恢复持有', holds(P1),
+    () => watcherOfKind(mini1, PROJECT)({ type: 'MODIFIED', entry: back }));
   assert.match((await mini2.call('wake', {}, s2)).text, /还没停用时的结论/);
 });
 
-test('持有方停用后，旧公布记录不算授权：转发到持有端现查报 not_holder，撤销停用后照常继续', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '停用前的结论') } });
+test('持有方停用后，旧公布记录不算授权：转发到持有端现查报 not_holder，撤销停用后照常继续', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session, pauseMirrors } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '停用前的结论') } });
   const s2 = session(mini2, '会话-mini2', P2);
-  await published(mini1);
-  for (const h of [mini1, mini2]) h.published.clear(); // 断开镜像：mini2 留着过期的公布
+  await assertHeld(mini1, P1);
+  pauseMirrors(); // 断开镜像：mini2 留着过期的公布
   // 持有方把这份停用（memory.retired）：别台按旧记录转发，持有端已不公布，报 not_holder。
-  await mini1.host.setSettings({ 'memory.retired': [{ project: P1 }] });
-  await mini1.host.settled();
+  await retire(mini1, P1);
   for (const [op, input] of Object.entries(inputs).filter(([op]) => op !== 'where')) {
     await assert.rejects(mini2.call(op, input, s2), { code: 'not_holder', effects: 'none', message: /已没有这个研究仓可用/ });
   }
   assert.equal(existsSync(join(mini2.state, 'projects')), false);
   // 撤销停用后照常：旧记录还是指向它，持有端现查放行。
-  await mini1.host.setSettings({});
-  await mini1.host.settled();
+  await publishSettings(mini1, {}, '恢复 P1 持有', holds(P1));
   assert.match((await mini2.call('wake', {}, s2)).text, /停用前的结论/);
 });
 
-test('0.4 显式开放的本机项目在本机 wake 时仍补准备：记忆在别台也转发，wake 带本机目录的 localProject；远程按项目 ID 直写本机这份', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+test('0.4 显式开放的本机项目在本机 wake 时仍补准备：记忆在别台也转发，wake 带本机目录的 localProject；远程按项目 ID 直写本机这份', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session } = await sameRepo(t, {
     mini1: { before: h => seedLog(h, P1, 'mini1 上的同仓历史') },
     mini2: { settings: sharedRows([P2, 'company-knowledge']) },
   });
-  await published(mini1);
+  await assertHeld(mini1, P1);
   const s2 = session(mini2, '会话-p2', P2, 'p2');
   // mini2 本机 wake：先给显式开放的 P2 补准备（建空 LOG 标记），再按同仓选路转发到 mini1。
   const woke = await mini2.call('wake', {}, s2);
@@ -1284,20 +1386,19 @@ test('0.4 显式开放的本机项目在本机 wake 时仍补准备：记忆在�
   assert.equal((await mini2.call('recall', { pattern: '直写', project: P2 }, remote)).matches, 1);
   // 现在这个仓有两份非空：默认读写停下报告冲突，各份原样保留；选定 mini1 那份后默认照旧，显式调用不受影响。
   await assert.rejects(mini2.call('wake', {}, s2), { code: 'repo_conflict', message: /2 份非空记忆/ });
-  await mini2.host.setSettings({ ...sharedRows([P2, 'company-knowledge']), 'memory.retired': [{ project: P2 }] });
-  await mini2.host.settled();
-  await until(async () => (await engineOf(mini2)).spec.held === undefined);
+  await publishSettings(mini2, { ...sharedRows([P2, 'company-knowledge']), 'memory.retired': [{ project: P2 }] },
+    '撤下 P2 的持有公告', entry => entry.spec.held === undefined);
   assert.match((await mini2.call('wake', {}, s2)).text, /mini1 上的同仓历史/);
   assert.equal((await mini2.call('note', { text: '选定后仍可显式写', project: P2 }, remote)).id, 1);
   assert.match(readFileSync(logOf(mini2, P2), 'utf8'), /远程直写本机开放仓/); // 停用的那份原样留着
 });
 
-test('显式开放的目录里有旧仓内记忆时，本机 wake 补准备即导入；导入出来第二份非空报 repo_conflict，各份原样保留', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+test('显式开放的目录里有旧仓内记忆时，本机 wake 补准备即导入；导入出来第二份非空报 repo_conflict，各份原样保留', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session } = await sameRepo(t, {
     mini1: { before: h => seedLog(h, P1, 'mini1 上的同仓历史') },
     mini2: { settings: sharedRows([P2, 'company-knowledge']) },
   });
-  await published(mini1);
+  await assertHeld(mini1, P1);
   const s2 = session(mini2, '会话-p2', P2, 'p2');
   seedLegacy({ repo: join(mini2.root, 'p2') }, '.memory', 'mini2 检出里的 0.2.x 旧记忆');
   const legacy = snapshot(join(mini2.root, 'p2')), before = snapshot(mini1.state);
@@ -1307,9 +1408,7 @@ test('显式开放的目录里有旧仓内记忆时，本机 wake 补准备即�
   assert.deepEqual(snapshot(join(mini2.root, 'p2')), legacy);
   assert.deepEqual(snapshot(mini1.state), before);
   // 用 memory.retired 选定 mini1 那份后默认照旧；导入的副本留在原处。
-  await mini2.host.setSettings({ 'memory.retired': [{ project: P2 }] });
-  await mini2.host.settled();
-  await until(async () => (await engineOf(mini2)).spec.held === undefined);
+  await retire(mini2, P2);
   assert.match((await mini2.call('wake', {}, s2)).text, /mini1 上的同仓历史/);
   assert.match(readFileSync(logOf(mini2, P2), 'utf8'), /0\.2\.x 旧记忆/);
 });
@@ -1323,14 +1422,14 @@ test('显式开放的空仓由别台首写后随即公布：另一台不带 targ
   assert.equal((await engineOf(mini1)).spec.held, undefined);
   // 别台按项目 ID 写的第一条：写完即公布。
   assert.equal((await mini1.call('note', { text: '别台按项目 ID 写的第一条 [docs/first.md]', project: P1 }, remote)).id, 0);
-  await until(async () => (await engineOf(mini1)).spec.held !== undefined);
+  await assertHeld(mini1, P1);
   const woke = await mini2.call('wake', {}, s2);
   assert.equal(woke.machine, 'mini1');
   assert.match(woke.text, /别台按项目 ID 写的第一条/);
   assert.equal(existsSync(join(mini2.state, 'projects')), false);
 });
 
-test('后台开放导入也随即公布：保存设置当下用记得的会话导入旧仓内记忆，别台默认 wake 读到导入后的同一份', async t => {
+test('后台开放导入也随即公布：保存设置当下用记得的会话导入旧仓内记忆，别台默认 wake 读到导入后的同一份', { timeout: 15_000 }, async t => {
   const { mini1, mini2, session } = await sameRepo(t);
   const clean = session(mini1, '会话-clean', P1, 'clean');
   assert.equal((await mini1.call('wake', {}, clean)).total, 0); // 干净检出上确认身份、登记会话：什么都不建
@@ -1338,9 +1437,7 @@ test('后台开放导入也随即公布：保存设置当下用记得的会话�
   // 会话换到带 0.2.x 旧记忆的检出后再开放：开放当下就在后台导入并公布，不用等任何调用。
   mini1.workspaces.set('会话-clean', ready(join(mini1.root, 'legacy'), P1));
   seedLegacy({ repo: join(mini1.root, 'legacy') }, '.memory', '仓里的 0.2.x 旧结论');
-  await mini1.host.setSettings(sharedRows([P1, 'company-knowledge']));
-  await mini1.host.settled();
-  await until(async () => (await engineOf(mini1)).spec.held !== undefined);
+  await publishSettings(mini1, sharedRows([P1, 'company-knowledge']), '后台导入 P1 后公布', holds(P1));
   assert.match(readFileSync(logOf(mini1, P1), 'utf8'), /0\.2\.x 旧结论/);
   assert.equal(existsSync(join(mini1.state, memoryRel(P1), 'REPO')), true); // 准备查持有机自己的登记来源，归属随导入一起发布
   assert.match((await mini2.call('wake', {}, session(mini2, '会话-mini2', P2))).text, /仓里的 0\.2\.x 旧结论/);
@@ -1348,24 +1445,37 @@ test('后台开放导入也随即公布：保存设置当下用记得的会话�
 });
 
 test('note 落盘后组装压缩提示失败（条目已记下、报 summary_corrupt）也随即公布：别台默认 recall 读到含这条的日志', async t => {
-  const { mini1, mini2, session } = await sameRepo(t, { mini1: { projects: [P1] } });
+  const { mini1, mini2, session } = await sameRepo(t);
   const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
-  await mini1.call('note', { text: '第一条' }, s1);
-  await mini1.call('note', { text: '第二条' }, s1);
-  await mini1.call('nap', { block: '0-1', summary: '前两条的摘要' }, s1);
-  // 摘要层留下一截含换行的坏残尾：下一条 note 落盘后组装提示时才发现，条目已生效。
-  appendFileSync(join(mini1.state, memoryRel(P1), 'TREE/2'), '坏的残尾\n');
-  await assert.rejects(mini1.call('note', { text: '第三条' }, s1), { code: 'summary_corrupt', message: /已记为 #2，不要重记/ });
+  assert.equal((await engineOf(mini1)).spec.held, undefined);
+  const replace = mini1.coda.replace;
+  // 第一次本机调用先选路，再登记工具见过的项目，最后写入。选路已给出空仓，
+  // 在登记时模拟旧日志和坏残尾刚出现，避免选路先替下面那次失败的写入发布 held。
+  const seed = t.mock.method(mini1.coda, 'replace', async (kind, items) => {
+    if (kind === ENGINE && items[0].spec.projects === 1 && !existsSync(logOf(mini1, P1))) {
+      assert.equal(items[0].spec.held, undefined);
+      seedLog(mini1, P1, '第一条', '第二条');
+      const layer = join(mini1.state, memoryRel(P1), 'TREE/2');
+      mkdirSync(dirname(layer));
+      writeFileSync(layer, Buffer.concat([encodeTree('前两条的摘要'), Buffer.from('坏的残尾\n')]));
+    }
+    return replace(kind, items);
+  });
+  try {
+    await assert.rejects(mini1.call('note', { text: '第三条' }, s1),
+      { code: 'summary_corrupt', message: /已记为 #2，不要重记/ });
+  } finally { seed.mock.restore(); }
   assert.equal(readFileSync(logOf(mini1, P1)).length, 1800); // #0、#1、#2 都在
-  await until(async () => (await engineOf(mini1)).spec.held !== undefined);
+  await assertHeld(mini1, P1);
   const found = await mini2.call('recall', { pattern: '第三条' }, s2);
   assert.equal(found.shown, 1);
   assert.match(found.text, /^#2 .* 第三条/);
   assert.equal(existsSync(join(mini2.state, 'projects')), false);
 });
 
-test('两端都空的全新仓依次首写：A 的 note 返回即已提交、归属并公布，B 的判空现查别台记录，两条落在同一份上', async t => {  const { mini1, mini2, session } = await sameRepo(t);
-  for (const h of [mini1, mini2]) h.published.clear(); // 断开镜像：模拟宿主推送滞后，判空只能靠现查
+test('两端都空的全新仓依次首写：A 的 note 返回即已提交、归属并公布，B 的判空现查别台记录，两条落在同一份上', async t => {
+  const { mini1, mini2, session, pauseMirrors } = await sameRepo(t);
+  pauseMirrors(); // 断开镜像：模拟宿主推送滞后，判空只能靠现查
   const s1 = session(mini1, '会话-a', P1), s2 = session(mini2, '会话-b', P2);
   assert.equal((await mini1.call('wake', {}, s1)).total, 0); // 两端在线、工具就绪，判空都不建
   assert.equal((await mini2.call('wake', {}, s2)).total, 0);
@@ -1380,26 +1490,35 @@ test('两端都空的全新仓依次首写：A 的 note 返回即已提交、归
   assert.equal((await mini2.call('recall', { pattern: '接着记' }, s2)).shown, 1);
 });
 
-test('首写后公布失败不推翻写入事实：note 照常返回编号、归属已落盘，发布按退避重试，别台随后接上同一份', async t => {
+test('首写后公布失败不推翻写入事实：note 照常返回编号、归属已落盘，发布按退避重试，别台随后接上同一份', { timeout: 15_000 }, async t => {
   t.mock.method(console, 'error', () => {});
-  const timers = [], schedule = (fire, ms) => { const timer = { fire, ms }; timers.push(timer); return timer; };
-  const { mini1, mini2, session } = await sameRepo(t, {}, { schedule });
+  const { mini1, mini2, session } = await sameRepo(t);
   const s1 = session(mini1, '会话-a', P1), s2 = session(mini2, '会话-b', P2);
-  mini1.coda.replace.mock.mockImplementationOnce(async () => { throw new Error('宿主忙'); }); // 正是首写后的那次发布
+  const failed = Promise.withResolvers();
+  const submit = mini1.coda.replace;
+  const publish = t.mock.method(mini1.coda, 'replace', async (kind, items) => {
+    if (kind === ENGINE && holds(P1)(items[0])) {
+      failed.resolve();
+      throw new Error('宿主忙');
+    }
+    return submit(kind, items);
+  });
   assert.equal((await mini1.call('note', { text: 'A 的第一条' }, s1)).id, 0); // 写入事实保留，不因公布失败让人重记
   assert.equal(readFileSync(logOf(mini1, P1)).length, 600);
   assert.equal(readFileSync(join(mini1.state, memoryRel(P1), 'REPO'), 'utf8').length, 33); // 归属完整落盘
   // 失败的发布按退避重试；重试到点后别台判空即接上。
-  await timers.at(-1).fire();
-  await until(async () => (await engineOf(mini1)).spec.held !== undefined);
+  await failed.promise;
+  publish.mock.restore();
+  assert.equal((await engineOf(mini1)).spec.held, undefined);
+  await afterPublication(mini1, '重试后公布首写', holds(P1), () => mini1.retries.runOnly());
   assert.equal((await mini2.call('note', { text: 'B 接着记' }, s2)).id, 1);
   assert.equal(existsSync(logOf(mini2, P2)), false);
 });
 
-test('命中一份但另有归属不明的非空历史：两端都报无法确认、不追加；查明为同仓后报冲突，选定一份后继续，别仓的历史不阻塞本仓', async t => {
+test('命中一份但另有归属不明的非空历史：两端都报无法确认、不追加；查明为同仓后报冲突，选定一份后继续，别仓的历史不阻塞本仓', { timeout: 15_000 }, async t => {
   t.mock.method(console, 'error', () => {});
   const P2B = '项目-mini2-别仓';
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+  const { mini1, mini2, session } = await sameRepo(t, {
     mini1: { before: h => seedLog(h, P1, 'mini1 的旧历史') },
     mini2: {
       projects: [P2, P2B],
@@ -1407,7 +1526,7 @@ test('命中一份但另有归属不明的非空历史：两端都报无法确�
       identities: { [P2]: new Error('宿主忙'), [P2B]: OTHER_ORIGIN },
     },
   });
-  await published(mini1);
+  await assertHeld(mini1, P1);
   const s1 = session(mini1, '会话-mini1', P1), s2 = session(mini2, '会话-mini2', P2);
   // mini2 的旧库认不出属于哪个仓（另一份已确认属于别仓）：mini1 命中自己那份也先报无法确认（别台另有没认出的非空历史），
   // mini2 自己则如实报查不到来源；谁也不追加、不建副本。
@@ -1424,9 +1543,7 @@ test('命中一份但另有归属不明的非空历史：两端都报无法确�
   assert.equal(readFileSync(logOf(mini1, P1)).length, 600);
   assert.equal(readFileSync(logOf(mini2, P2)).length, 600);
   // 选定 mini1 那份（memory.retired 停用 mini2 的）后两端继续用同一份；别仓（P2B）的历史已确认归属，不阻塞本仓。
-  await mini2.host.setSettings({ 'memory.retired': [{ project: P2 }] });
-  await mini2.host.settled();
-  await until(async () => !JSON.parse((await engineOf(mini2)).spec.held ?? '[]').some(row => row.project === P2)); // 重算发布落定，镜像随之撤下旧行
+  await retire(mini2, P2, holds(P2B, { origin: OTHER_ORIGIN }));
   assert.equal((await mini1.call('note', { text: '选定后 mini1 接着记' }, s1)).id, 1);
   assert.match((await mini2.call('wake', {}, s2)).text, /选定后 mini1 接着记$/);
   assert.equal(readFileSync(logOf(mini2, P2)).length, 600); // 各份原样保留
@@ -1441,7 +1558,9 @@ test('持有端不被旧 held 快照单独拒绝：快照没有时现查本机�
     mini1: { identities: { [P1]: new Error('宿主忙') }, before: h => seedLog(h, P1, 'A 上的 0.4 旧库') },
   });
   // 启动时来源查不出：这份旧库只进了 uncertain，held 快照没有它；旧 doubt 只提示需要现查。
-  await until(async () => (await engineOf(mini1)).spec.held !== undefined || (await engineOf(mini1)).spec.uncertain !== undefined);
+  const initial = await engineOf(mini1);
+  assert.equal(initial.spec.held, undefined);
+  assert.equal(initial.spec.uncertain, '["*"]');
   // 来源恢复后不重扫、不注入项目更新、不等待 held 重发：判空实时问持有端，现查当场认出，当次就继续。
   mini1.identities.set(P1, ORIGIN);
   const s2 = session(mini2, '会话-b', P2);
@@ -1452,21 +1571,18 @@ test('持有端不被旧 held 快照单独拒绝：快照没有时现查本机�
   assert.match(readFileSync(logOf(mini1, P1), 'utf8'), /B 接在旧库后/); // 写落在 A 的原日志上
 });
 
-test('引擎记录未达的冷启动窗口（写实）：插件拿不到可判的宿主信号，普通判空本地首写；记录到达后如实报冲突、选定即接回原件', async t => {
-  const { mini1, mini2, session } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, 'mini1 的原件') } });
-  await until(async () => (await engineOf(mini1)).spec.held !== undefined);
+test('引擎记录未达的冷启动窗口（写实）：插件拿不到可判的宿主信号，普通判空本地首写；记录到达后如实报冲突、选定即接回原件', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session } = await sameRepo(t, { mini1: { mirror: false, before: h => seedLog(h, P1, 'mini1 的原件') } });
+  await assertHeld(mini1, P1);
   // 冷启动窗口：watch 已建、peers 暂空（mini1 的机器与引擎记录都还没跟随到 mini2）。目录跟随的进度对插件 API
   // 不可见，插件无从区分「还没有别的引擎」与「引擎记录未达」，普通会话保持免配置、本地首写。
-  watcherOfKind(mini2, ENGINE)({ type: 'DELETED', entry: { id: 'remote:mini1', local: false } });
   const s2 = session(mini2, '会话-b', P2);
   assert.deepEqual(await mini2.call('where', {}, s2), { project: P2 });
   assert.equal((await mini2.call('note', { text: '冷启动窗口的本地首写 [docs/b.md]' }, s2)).id, 0);
   // 记录跟随到达后：空间里确有两份，普通读写如实停下报告，选定 mini1 的原件后接回同一份。
   deliver(mini2, await engineOf(mini1), 'mini1');
   await assert.rejects(mini2.call('wake', {}, s2), { code: 'repo_conflict', message: /2 份非空记忆/ });
-  await mini2.host.setSettings({ 'memory.retired': [{ project: P2 }] });
-  await mini2.host.settled();
-  await until(async () => (await engineOf(mini2)).spec.held === undefined);
+  await retire(mini2, P2);
   const woke = await mini2.call('wake', {}, s2);
   assert.equal(woke.machine, 'mini1');
   assert.match(woke.text, /mini1 的原件/);
@@ -1475,8 +1591,8 @@ test('引擎记录未达的冷启动窗口（写实）：插件拿不到可判�
 });
 
 test('引擎互知后 mini1 首写、持仓公告未达 mini2 即离线：探测连不上不当作没有，恢复后接上同一份', async t => {
-  const { mini1, mini2, session, unreachable } = await sameRepo(t);
-  for (const h of [mini1, mini2]) h.published.clear(); // 公告未达：mini2 的副本还停在启动时
+  const { mini1, mini2, session, unreachable, pauseMirrors } = await sameRepo(t);
+  pauseMirrors(); // 公告未达：mini2 的副本还停在启动时
   const s1 = session(mini1, '会话-a', P1), s2 = session(mini2, '会话-b', P2);
   assert.equal((await mini1.call('note', { text: 'A 的第一条 [docs/a.md]' }, s1)).id, 0);
   unreachable.add('mini1'); // 首写后 mini1 离线
@@ -1489,16 +1605,16 @@ test('引擎互知后 mini1 首写、持仓公告未达 mini2 即离线：探测
   assert.match((await mini1.call('wake', {}, s1)).text, /#0 .* A 的第一条 \[docs\/a\.md\]\n#1 .* B 接着记 \[docs\/b\.md\]$/);
 });
 
-test('持有端有调用端不知道的未识别同仓疑点：远程 note 不能追加；查明为同仓后报冲突，选定一份后继续', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+test('持有端有调用端不知道的未识别同仓疑点：远程 note 不能追加；查明为同仓后报冲突，选定一份后继续', { timeout: 15_000 }, async t => {
+  const { mini1, mini2, session, pauseMirrors } = await sameRepo(t, {
     mini1: { projects: [P1, P3], before: h => { seedLog(h, P1, '已识别的一份'); seedLog(h, P3, '没识别的一份'); }, identities: { [P3]: new Error('宿主忙') } },
   });
-  await published(mini1);
+  await assertHeld(mini1, P1);
   // 调用端只见已识别的一份：手工注入剥掉 uncertain 的副本（未识别目录的疑点只在持有端）。
   watcherOfKind(mini2, ENGINE)({ type: 'DELETED', entry: { id: 'remote:mini1', local: false } });
   const [known] = JSON.parse((await engineOf(mini1)).spec.held);
   deliver(mini2, { ...(await engineOf(mini1)), spec: { name: 'mini1', status: '就绪', projects: 0, held: JSON.stringify([known]) } }, 'mini1');
-  for (const h of [mini1, mini2]) h.published.clear();
+  pauseMirrors();
   const s2 = session(mini2, '会话-b', P2);
   // 调用端只看见已识别的一份，但持有端交出前用同一份本地判定发现还有疑点：保全原件、如实报无法确认。
   await assert.rejects(mini2.call('note', { text: '远程追加' }, s2), { code: 'discovery_incomplete', effects: 'none', message: /本机有目录还查不清记忆归属/ });
@@ -1507,18 +1623,16 @@ test('持有端有调用端不知道的未识别同仓疑点：远程 note 不�
   // 查明为同仓后如实报冲突：不注入项目更新，持有端现查当场发现两份；选定一份后继续，另一份原样保留。
   mini1.identities.set(P3, ORIGIN);
   await assert.rejects(mini2.call('wake', {}, s2), { code: 'repo_conflict', effects: 'none', message: /2 份非空记忆/ });
-  await mini1.host.setSettings({ 'memory.retired': [{ project: P3 }] });
-  await mini1.host.settled();
-  await until(async () => JSON.parse((await engineOf(mini1)).spec.held ?? '[]').length === 1);
+  await retire(mini1, P3, entry => heldRows(entry).length === 1 && holds(P1)(entry));
   assert.match((await mini2.call('wake', {}, s2)).text, /已识别的一份/);
   assert.equal((await mini2.call('note', { text: '选定后接着记' }, s2)).id, 1);
   assert.equal(readFileSync(logOf(mini1, P3)).length, 600); // 停用的那份原样保留
 });
 
 test('持仓目录停用而公告未达时从另一台首次调用：探测如实报 holder_disabled、不另建，恢复后接回原历史', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '停用前的结论') } });
-  await published(mini1);
-  for (const h of [mini1, mini2]) h.published.clear();
+  const { mini1, mini2, session, pauseMirrors } = await sameRepo(t, { mini1: { before: h => seedLog(h, P1, '停用前的结论') } });
+  await assertHeld(mini1, P1);
+  pauseMirrors();
   // mini2 只知道 mini1 的引擎在线，还没见过持仓公告（副本里没有 held 行）。
   watcherOfKind(mini2, ENGINE)({ type: 'DELETED', entry: { id: 'remote:mini1', local: false } });
   const bare = { ...(await engineOf(mini1)), spec: { name: 'mini1', status: '就绪', projects: 0 } };
@@ -1537,10 +1651,10 @@ test('持仓目录停用而公告未达时从另一台首次调用：探测如�
 });
 
 test('宿主正常说「没有可识别来源」的旧库：不算身份错误，本机原项目照用，也不挡别的仓', async t => {
-  const { mini1, mini2, session, published } = await sameRepo(t, {
+  const { mini1, mini2, session } = await sameRepo(t, {
     mini1: { projects: [P1, P3], before: h => { seedLog(h, P1, '有来源的一份'); seedLog(h, P3, '没有来源的旧库'); }, identities: { [P3]: null } },
   });
-  await published(mini1);
+  await assertHeld(mini1, P1);
   const s2 = session(mini2, '会话-b', P2);
   // 没有来源的旧库不公布也不进不确定列表：别的仓的判空、读写照常。
   assert.match((await mini2.call('wake', {}, s2)).text, /有来源的一份/);
