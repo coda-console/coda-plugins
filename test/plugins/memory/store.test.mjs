@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import {
-  appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  readlinkSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync,
+  rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import fsp from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { CONFIG_FILE, DEFAULT_MEMORY_DIR, KNOBS, LOG_FILE, LOG_REC, TREE_DIR, TREE_REC } from '../../../plugins/memory/lib/definitions.mjs';
 import { encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
@@ -16,13 +14,16 @@ import {
   importLegacy, logAppend, logCount, logExists, logPrepare, logScan, logSlice, openStore, repoBind, repoGet, treeCount, treeDrop, treeGet, treePut,
 } from '../../../plugins/memory/lib/store.mjs';
 
+import { interceptFs, isWriteOpen, trackWrites } from './fs-fixture.mjs';
+import { snapshot, temporary } from './helpers.mjs';
+
 const date = '2026-11-29';
 const first = { lo: 0, hi: 2 }, second = { lo: 2, hi: 4 };
 const corrupt = { code: 'store_corrupt' }, invalid = { code: 'invalid_argument' };
 
 function workspace(t) {
-  const root = mkdtempSync(join(tmpdir(), 'memory-store-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = temporary(t);
+  trackWrites(t, root);
   const repo = join(root, 'repo'), dir = join(repo, DEFAULT_MEMORY_DIR), state = join(root, 'state');
   mkdirSync(repo);
   mkdirSync(state);
@@ -33,16 +34,16 @@ function workspace(t) {
   };
 }
 
-// 同时比较名字、类型、链接目标和文件字节；mtime 还可发现把相同内容重写一遍的情况。
-function snapshot(path) {
-  const info = lstatSync(path, { bigint: true });
-  if (info.isSymbolicLink()) return { target: readlinkSync(path), mtime: info.mtimeNs };
-  if (info.isDirectory()) {
-    const entries = readdirSync(path).sort().map(name => [name, snapshot(join(path, name))]);
-    return { entries, mtime: info.mtimeNs };
-  }
-  return { bytes: readFileSync(path), mtime: info.mtimeNs };
-}
+test('快照能发现同字节写入，目录、内容和时间精度不必改变', async t => {
+  const w = workspace(t);
+  const file = join(w.repo, '已有文件');
+  writeFileSync(file, '原样');
+  const before = snapshot(w.repo);
+  await using handle = await fsp.open(file, 'r+');
+  await handle.write('原样', 0, 'utf8');
+  assert.equal(readFileSync(file, 'utf8'), '原样');
+  assert.notDeepEqual(snapshot(w.repo), before);
+});
 
 test('空库的全部只读操作不创建目录，过短的日志快照报错', async t => {
   const w = workspace(t);
@@ -190,10 +191,13 @@ test('树的残尾读作未建；前置块缺失、已建或文本无效时不�
   assert.equal(await treeGet(store, first), '第一块');
   assert.equal(await treeGet(store, second), null);
   await w.locked(async lock => {
-    chmodSync(file, 0o444);
-    assert.equal(await treePut(store, lock, first, '重复'), false);
-    assert.equal(await treePut(store, lock, { lo: 4, hi: 6 }, '缺块'), false);
-    chmodSync(file, 0o644);
+    const restore = interceptFs(t, 'open', (path, flags) => path === file && isWriteOpen(flags), () => {
+      assert.fail('重复或不连续的摘要不应以写权限打开层文件');
+    });
+    try {
+      assert.equal(await treePut(store, lock, first, '重复'), false);
+      assert.equal(await treePut(store, lock, { lo: 4, hi: 6 }, '缺块'), false);
+    } finally { restore(); }
     await assert.rejects(treePut(store, lock, second, ' 非规范'), invalid);
     assert.deepEqual(snapshot(w.repo), before);
     assert.equal(await treePut(store, lock, second, '补齐🧠'), true);
@@ -450,15 +454,12 @@ test('REPO 归属：完整写入暂存后原子发布，中断不留半份、可
   await w.locked(lock => logAppend(store, lock, date, '第一条'));
   const digest = 'a'.repeat(32);
   // 发布那一步失败：REPO 没有出现（没有半份归属）、暂存清掉，日志原样，重试即成。
-  const rename = fsp.rename;
-  const fail = t.mock.method(fsp, 'rename', async (from, to, ...args) => {
-    if (to.endsWith('memory/REPO')) throw Object.assign(new Error('发布失败'), { code: 'EIO' });
-    return rename(from, to, ...args);
+  const restore = interceptFs(t, 'rename', (_from, to) => to === join(w.dir, 'REPO'), () => {
+    throw Object.assign(new Error('发布失败'), { code: 'EIO' });
   });
-  syncBuiltinESMExports();
   try {
     await assert.rejects(w.locked(lock => repoBind(store, lock, digest)), { code: 'EIO' });
-  } finally { fail.mock.restore(); syncBuiltinESMExports(); }
+  } finally { restore(); }
   assert.equal(existsSync(join(w.dir, 'REPO')), false);
   assert.deepEqual(readdirSync(w.dir).filter(name => name.includes('.tmp')), []);
   assert.equal(await logCount(store), 1);
@@ -514,15 +515,12 @@ test('importLegacy 带 repo：归属写进暂存目录随整份记忆原子发�
   writeFileSync(join(old, LOG_FILE), encodeLog(0, date, '0.4 的旧结论'));
   const digest = 'e'.repeat(32);
   // 发布那一步失败：记忆目录没有出现（日志与归属两样都没有），暂存清掉，可原样重试。
-  const rename = fsp.rename;
-  const fail = t.mock.method(fsp, 'rename', async (from, to, ...args) => {
-    if (to.endsWith(DEFAULT_MEMORY_DIR)) throw Object.assign(new Error('发布失败'), { code: 'EIO' });
-    return rename(from, to, ...args);
+  const restore = interceptFs(t, 'rename', (_from, to) => to === w.dir, () => {
+    throw Object.assign(new Error('发布失败'), { code: 'EIO' });
   });
-  syncBuiltinESMExports();
   try {
     await assert.rejects(w.locked(lock => importLegacy(store, lock, legacy, DEFAULT_MEMORY_DIR, digest)), { code: 'EIO' });
-  } finally { fail.mock.restore(); syncBuiltinESMExports(); }
+  } finally { restore(); }
   assert.equal(existsSync(w.dir), false);
   assert.deepEqual(readdirSync(w.repo).filter(name => name.includes('.import')), []);
   await w.locked(lock => importLegacy(store, lock, legacy, DEFAULT_MEMORY_DIR, digest));

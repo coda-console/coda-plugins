@@ -2,8 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OPERATIONS } from '../../../plugins/memory/lib/definitions.mjs';
@@ -11,23 +10,18 @@ import { readSettings } from '../../../plugins/memory/lib/settings.mjs';
 import { openStore } from '../../../plugins/memory/lib/store.mjs';
 import { formatInstructions, settingsFromEnv } from '../../../plugins/memory/scripts/instructions.mjs';
 
+import { childEnv, temporary } from './helpers.mjs';
+
 const PLUGIN = fileURLToPath(new URL('../../../plugins/memory/', import.meta.url));
 const SCRIPT = join(PLUGIN, 'scripts/instructions.mjs');
 const ON = { 'memory.enabled': true };
 const manifest = JSON.parse(readFileSync(join(PLUGIN, 'package.json'), 'utf8'));
 const lines = text => text.split('\n').filter(Boolean);
-// 子进程的环境显式给定：不继承父进程的 CODA_PLUGIN_SETTINGS，settings 为 undefined 就是没设置。
-const run = (settings, stateDir) => {
-  const { CODA_PLUGIN_SETTINGS: _settings, CODA_PLUGIN_STATE: _state, ...env } = process.env;
-  if (settings !== undefined) env.CODA_PLUGIN_SETTINGS = settings;
-  if (stateDir !== undefined) env.CODA_PLUGIN_STATE = stateDir;
-  return spawnSync(process.execPath, [SCRIPT], { encoding: 'utf8', env });
-};
-const tempState = t => {
-  const dir = mkdtempSync(join(tmpdir(), 'memory-instructions-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-};
+// 只传本用例提供的设置和状态；父进程的 Node 配置也不会进入脚本。
+const run = (settings, stateDir) => spawnSync(process.execPath, [SCRIPT], {
+  encoding: 'utf8',
+  env: childEnv({ CODA_PLUGIN_SETTINGS: settings, CODA_PLUGIN_STATE: stateDir }),
+});
 
 test('未启用：输出空串，退出码 0', () => {
   for (const settings of [readSettings(), readSettings({ 'memory.enabled': false }), readSettings({ 'memory.enabled': 'true' }), readSettings({ 'memory.enabled': 1 })]) {
@@ -38,6 +32,25 @@ test('未启用：输出空串，退出码 0', () => {
     assert.equal(child.status, 0, String(raw));
     assert.equal(child.stdout, '', String(raw));
   }
+});
+
+test('启动指令子进程不继承调用者的设置和 Node 参数', t => {
+  const variables = {
+    CODA_PLUGIN_SETTINGS: JSON.stringify(ON),
+    CODA_PLUGIN_STATE: join(temporary(t), '意外状态目录'),
+    NODE_OPTIONS: '--require=/memory-test-missing-parent-preload.cjs',
+  };
+  const original = Object.fromEntries(Object.keys(variables).map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, variables);
+  const child = run();
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, '');
 });
 
 test('启用：含 memory_engine_wake、本机存放、写入时机、省略 target、子 Agent 红线、Skill 名，行数不超过 5', () => {
@@ -73,7 +86,7 @@ test('启用：旧仓内记忆目录的设置不进指令，仍不超过 5 行',
 });
 
 test('openStore 归一安全相对目录、拒绝越界和跨平台非法写法；开场指令不校验目录', async t => {
-  const repo = tempState(t);
+  const repo = temporary(t);
   for (const dir of ['cache/../.memory', 'C:/memory', 'd:memory', '//server/share', '\\\\server\\share',
     'a\\b', 'a\0b', '/abs', '../outside', './C:/memory', ' ./d:memory ', '  /abs ', '', '.', './']) {
     const settings = readSettings({ ...ON, 'memory.memoryDir': dir });
@@ -111,7 +124,7 @@ test('settingsFromEnv：非法 JSON 与非对象回退默认，目录层的 enab
 });
 
 test('机器层 memoryDir 优先于目录层覆盖；机器层缺失或损坏时退回目录层', t => {
-  const stateDir = tempState(t);
+  const stateDir = temporary(t);
   writeFileSync(join(stateDir, 'machine-settings.json'), JSON.stringify({ memoryDir: 'machine-mem' }));
   const overridden = run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir);
   assert.equal(overridden.status, 0);
@@ -127,7 +140,7 @@ test('机器层 memoryDir 优先于目录层覆盖；机器层缺失或损坏时
   writeFileSync(join(stateDir, 'machine-settings.json'), '{坏的');
   assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir).stdout, /memory_engine_wake/);
   // 状态目录里没有这份文件：同样退回目录层。
-  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', tempState(t)).stdout, /memory_engine_wake/);
+  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', temporary(t)).stdout, /memory_engine_wake/);
 });
 
 test('清单：skills、instructions、files 指向真实存在的文件', () => {
