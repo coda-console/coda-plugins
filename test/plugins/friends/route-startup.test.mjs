@@ -7,7 +7,7 @@ import { createAgentGateway, RUNTIME_GATEWAY } from '../../../plugins/friends/li
 const MACHINE = 'project-machine', RECORD = 'gateway-record';
 const unavailable = { code: 'service_unavailable', effects: 'none' };
 const request = (extra = {}) => ({ record: { kind: RUNTIME_GATEWAY, id: RECORD },
-  caller: { machine: MACHINE, role: 'client' }, stream: 'runtime-out', input: { target: 'unknown' }, ...extra });
+  caller: { machine: MACHINE }, stream: 'runtime-out', input: { target: 'unknown' }, ...extra });
 
 // `get`、`put` 决定首次 refresh 停在哪一步。
 async function activating(t, { get = async () => null, put = async () => ({ id: RECORD, owner: MACHINE }) } = {}) {
@@ -54,6 +54,19 @@ test('首次目录没读出来时 route 一直答不上，下一次读成功后�
   const { gateway, route, started } = await activating(t, { get: async () => {
     if (broken) throw Object.assign(new Error('读不到'), { code: 'service_unavailable' });
     return null;
+  } });
+  await started;
+  await assert.rejects(route(request({ renew: true })), unavailable);
+  broken = false;
+  await gateway.refresh();
+  assert.equal(await route(request({ renew: true })), null);
+});
+
+test('首次网关记录写入失败时 route 答不上，下一次写成功后恢复回答', async t => {
+  let broken = true;
+  const { gateway, route, started } = await activating(t, { put: async () => {
+    if (broken) throw Object.assign(new Error('写不进'), { code: 'service_unavailable' });
+    return { id: RECORD, owner: MACHINE };
   } });
   await started;
   await assert.rejects(route(request({ renew: true })), unavailable);
