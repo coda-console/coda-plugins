@@ -810,6 +810,7 @@ function openLendForm(m, row, choice, grant) {
     h('span', { class: 'g-sub' }, '只共享脱敏的剩余百分比与重置时间；开启后会在 TA 的空间同步显示，与轮次额度互不影响。'))),
   notice, h('div', { class: 'actions' }, save));
   fill(picker.dialog.body, form);
+  picker.dialog.scrim.hidden = false;
   input.focus();
 }
 
