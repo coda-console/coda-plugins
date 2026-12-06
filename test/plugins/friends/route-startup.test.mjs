@@ -1,0 +1,63 @@
+// Core 把 route 的 null 当撤权、立刻结束借用连接，抛错（非 forbidden）当这次答不上、连接放行。
+// 插件宿主重启后模块刚激活、首次目录还没算完时，网关只能答不上。
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createAgentGateway, RUNTIME_GATEWAY } from '../../../plugins/friends/lib/agent-gateway.mjs';
+
+const MACHINE = 'project-machine', RECORD = 'gateway-record';
+const unavailable = { code: 'service_unavailable', effects: 'none' };
+const request = (extra = {}) => ({ record: { kind: RUNTIME_GATEWAY, id: RECORD },
+  caller: { machine: MACHINE, role: 'client' }, stream: 'runtime-out', input: { target: 'unknown' }, ...extra });
+
+// `get`、`put` 决定首次 refresh 停在哪一步。
+async function activating(t, { get = async () => null, put = async () => ({ id: RECORD, owner: MACHINE }) } = {}) {
+  let route;
+  const lent = [];
+  const gateway = createAgentGateway({
+    handle: async () => ({ dispose() {} }),
+    protocols: { register(_kind, _key, handler) { route = handler; return { dispose() {} }; } },
+    error: (code, message, options) => Object.assign(new Error(message), { code, effects: options?.effects }),
+    get, put,
+  }, { log: () => {}, lendRoute: one => { lent.push(one); return { runtime: { id: 'native' } }; } });
+  t.after(() => gateway.stop());
+  const started = gateway.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof route, 'function');
+  return { gateway, route, started, lent };
+}
+
+function held(value) {
+  let release;
+  const promise = new Promise(resolve => { release = () => resolve(value); });
+  return { call: () => promise, release };
+}
+
+for (const [step, gate, value] of [['目录还在计算', 'get', null], ['网关记录还在写入', 'put', { id: RECORD, owner: MACHINE }]]) {
+  test(`首次 refresh 完成前（${step}）route 答不上，不答 null；完成后才按授权回答`, async t => {
+    const first = held(value);
+    const { route, started, lent } = await activating(t, { [gate]: first.call });
+    assert.notEqual(await route(request({ renew: true })).catch(error => error), null, '复核时答 null 会让 Core 结束连接');
+    await assert.rejects(route(request()), unavailable);
+    await assert.rejects(route(request({ renew: true })), unavailable);
+    await assert.rejects(route(request({ renew: true, caller: { friend: { machine: 'friend-machine' } } })), unavailable);
+    assert.equal(lent.length, 0);
+
+    first.release();
+    await started;
+    assert.equal(await route(request({ renew: true })), null, '就绪后查不到授权仍答 null');
+    assert.deepEqual(await route(request({ renew: true, caller: { friend: { machine: 'friend-machine' } } })), { runtime: { id: 'native' } });
+  });
+}
+
+test('首次目录没读出来时 route 一直答不上，下一次读成功后恢复回答', async t => {
+  let broken = true;
+  const { gateway, route, started } = await activating(t, { get: async () => {
+    if (broken) throw Object.assign(new Error('读不到'), { code: 'service_unavailable' });
+    return null;
+  } });
+  await started;
+  await assert.rejects(route(request({ renew: true })), unavailable);
+  broken = false;
+  await gateway.refresh();
+  assert.equal(await route(request({ renew: true })), null);
+});

@@ -149,6 +149,8 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
   }
 
   async function route({ record, stream, caller, input, renew }) {
+    // 首次目录没算完、网关记录没写进去时答不上：Core 把 null 当撤权结束连接，抛错才放行、下次再问。
+    if (runtimeId === null) throw coda.error('service_unavailable', '好友隔离网关尚未就绪', { effects: 'none' });
     if (stopped || record.id !== runtimeId) return null;
     if (caller?.friend && lendRoute) return lendRoute({ stream, caller, input, renew });
     if (!(fromCoda.stream(caller, runtimeOwner) || fromRemoteCore(caller, 'core,machine'))) return null;
