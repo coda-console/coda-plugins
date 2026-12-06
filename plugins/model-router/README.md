@@ -17,7 +17,7 @@
 | --- | --- | --- | --- |
 | `openai-completions`（OpenAI Chat） | `Authorization: Bearer <Key>` | `POST /chat/completions`、`GET /models` | 路由成员；有统一的型号列表 |
 | `openai-responses`（OpenAI Responses） | Bearer | `POST /responses`、`GET /models` | 路由成员；有统一的型号列表 |
-| `anthropic-messages`（Anthropic Messages） | `x-api-key: <Key>`，固定带 `anthropic-version: 2023-06-01` | `POST /messages`、`POST /messages/count_tokens`、`GET /models`（`baseUrl` 不含 `/v1` 时补 `/v1/models`） | 路由成员；有统一的型号列表 |
+| `anthropic-messages`（Anthropic Messages） | `x-api-key: <Key>`，固定带 `anthropic-version: 2023-06-01` | `POST /messages`、`POST /messages/count_tokens`、`GET /models`（`baseUrl` 不含 `/v1` 时统一补 `/v1`，即 `/v1/messages`、`/v1/messages/count_tokens`、`/v1/models`；已以 `/v1` 结尾的不重复；连通测试、型号探测、直连与日常路由同一规则） | 路由成员；有统一的型号列表 |
 | `google-gemini`（Google Gemini） | `x-goog-api-key: <Key>` | `POST /models/<型号>:generateContent`（及 `streamGenerateContent`）、`GET /models` | 只做直连；型号靠配置 |
 | `decisions`（OpenRouter Decisions） | Bearer | `POST /decisions` | 只做直连 |
 | `system-one`（vLLM-SR System One） | Bearer | `POST /systemone` | 只做直连 |
@@ -38,9 +38,9 @@
 ### API Key 与管理通道的安全边界
 
 - API Key 只写不读，**不是加密存储**：它明文存于持有机状态目录里该来源自己的本地权限受限文件（目录 `0700`、文件 `0600`，同机其他用户读不到），不写入记录、策略与日志，不出这台机器，管理接口也绝不回显：页面只看到 `keySet`。别的机器日常路由用到这条来源时，请求交给持有机，由它在本机拼上鉴权头。
-- 管理入口是本机流式服务 `source-admin`（只给本机调用，响应一律 JSON、`no-store`，绝不回显 Key），页面经 `coda-view://service/source-admin/…?coda-machine=<持有机>` 直达，**不经 `coda.call`**：
+- 管理入口是本机流式服务 `source-admin`（只给本机与已配对的客户端调用，别的后端与插件 `403`；响应一律 JSON、`no-store`，绝不回显 Key），页面经 `coda-view://service/source-admin/…?coda-machine=<持有机>` 直达，**不经 `coda.call`**：
   - `GET /sources` 列出持有机上的完整公共配置（含 `recordId`）；
-  - `POST /sources` 新建或更新：body 是来源配置；新建表单加 `createOnly: true`，持有机上已有同 id（含只差大小写）就回 `400`、不覆盖原配置与 Key，编辑不带它；再加 `apiKeyAction`——`keep`（默认，保留原 Key）、`set`（须同时给 `apiKey`）、`clear`（删除 Key 文件）；
+  - `POST /sources` 新建或更新：body 是来源配置；新建表单加 `createOnly: true`，持有机上已有同 id（含只差大小写）就回 `400`、不覆盖原配置与 Key，编辑改带 `expectedRevision`（打开编辑表单时那条的 `configRevision`），持有机上该来源已被改动或删除就回 `409`、不写盘也不动 Key；再加 `apiKeyAction`——`keep`（默认，保留原 Key）、`set`（须同时给 `apiKey`）、`clear`（删除 Key 文件）；
   - `POST /sources/delete`：`{ id }`；
   - `POST /sources/models`：`{ id }`（已保存的）或 `{ source, apiKey? }`（临时配置，Key 只在这一次请求里用，不落盘），回 `{ ids }`；
   - `POST /sources/test`：同样两种入参，回 `{ ok, status, latencyMs, models?, error? }`。标准协议与 Gemini 发一次 `GET /models`；Decisions、System One 没有无副作用的探测接口，只校验配置与鉴权齐备（`checked: "config"`），不发推理请求。
@@ -137,7 +137,7 @@
 
 请求体里的 `model` 是组名；不是该接口下已配置的组是 `404`（由路由器本地直接返回，未知路径同理，不进入叶子尝试）。路由只走「逻辑组 → 成员」一跳。成员的 `leafId` 先按物理叶子的 `id` 与接口（`kind`）严格匹配，不是叶子就看它是不是一条**来源**的记录 ID（来源的 `protocol` 须与接口一致）；两者都不是的成员跳过。
 
-**日常路由用来源**：来源与叶子一样进候选队列、一样受 tier、`preferLocal`、冷却与 `pool` 约束。持有机是本机的来源，路由器在本机直接调用（不经环回 HTTP、不写评测回执），Key 由本机拼进鉴权头；持有机是别的机器的来源，路由器经那台机器上这条来源的 `direct` 流转发（带 `?mode=route`，所以持有机不写评测回执），Key 始终留在持有机；冷却由发起路由的这台机器按响应状态自己记，持有机上的 `direct` 流不碰冷却。已停用、持有机离线或未就绪的来源和离线的叶子一样被跳过。来源的 `extraBody` 作请求体顶层默认值，选定成员的 `model` 盖过请求体里的 `model`。
+**日常路由用来源**：来源与叶子一样进候选队列、一样受 tier、`preferLocal`、冷却与 `pool` 约束。持有机是本机的来源，路由器在本机直接调用（不经环回 HTTP、不写评测回执），Key 由本机拼进鉴权头；持有机是别的机器的来源，路由器经那台机器上这条来源的 `direct` 流转发（带 `?mode=route`，所以持有机不写评测回执），Key 始终留在持有机；冷却由发起路由的这台机器按响应状态自己记，持有机上的 `direct` 流不碰冷却。已停用、持有机离线（读 `coda/machine@1` 记录的 `status.offline`；宿主不为静默断电推送变化，所以除 watch 外每 30 秒重读一次机器记录）或未就绪的来源和离线的叶子一样被跳过。来源的 `extraBody` 作请求体顶层默认值，选定成员的 `model` 盖过请求体里的 `model`。
 
 候选队列（按请求时冻结的策略快照）：
 
@@ -152,7 +152,7 @@
 | 情形 | 处理 |
 | --- | --- |
 | 连接失败、连接超时（10 秒）、等响应头超时（10 分钟）、`404`、`500`、`502`、`503`、`504` 及别的 5xx | 该叶子冷却 15 秒，换下一个（`503` 只冷却这一个叶子，不波及同机的别的叶子；已选物理叶子返回的 `404`，无论是 Coda 资源入口的「找不到资源」「这台没有资源」还是上游供应商的 `model_not_found`，同样按叶子冷却，付费备选仍须开启 `paidFallback`） |
-| `429` | 按 `Retry-After`（秒或 HTTP 日期，缺省 60 秒，钳在 5–300 秒）冷却额度池（成员的 `pool`，没写则 `叶子:模型`），换下一个 |
+| `429` | 按 `Retry-After`（秒或 HTTP 日期，缺省 60 秒，钳在 5–300 秒）冷却额度池（成员的 `pool`，没写则 `叶子:模型`），换下一个；这条只对本机路径成立，经别的机器 `direct` 流转发的来源，宿主响应头白名单不透传 `Retry-After`，429 一律按默认 60 秒冷却 |
 | `401`、`403` | 该叶子冷却 5 分钟，换下一个 |
 | `400`、`413`、`422` 及别的 4xx（`401`、`403`、`404`、`429` 除外） | 不重试、不进付费兜底，原样把上游的状态、头、体返回客户端 |
 | `2xx` | 透传状态、头与流；加诊断头 `x-coda-router-leaf`、`x-coda-router-model`、`x-coda-router-tier`（非 ASCII 的用 `encodeURIComponent`） |

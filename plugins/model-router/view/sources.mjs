@@ -42,7 +42,7 @@ const blankForm = () => ({
 });
 const formOf = (owner, entry) => ({
   ...blankForm(), editing: true, owner, id: entry.id, name: entry.name, protocol: entry.protocol, baseUrl: entry.baseUrl, authMode: entry.authMode, authHeader: entry.authHeader ?? '',
-  models: entry.models.join('\n'), capabilities: [...entry.capabilities], enabled: entry.enabled, keySet: entry.keySet, saved: entry,
+  models: entry.models.join('\n'), capabilities: [...entry.capabilities], enabled: entry.enabled, keySet: entry.keySet, saved: entry, revision: entry.configRevision,
   headers: Object.keys(entry.headers ?? {}).length ? JSON.stringify(entry.headers, null, 2) : '', extraBody: Object.keys(entry.extraBody ?? {}).length ? JSON.stringify(entry.extraBody, null, 2) : '',
 });
 // 决定「测试 / 拉型号」连的是哪里的字段：协议、地址、鉴权与普通请求头（规整后比较）。
@@ -134,7 +134,7 @@ export function createSources({ nodes, sources, refresh }) {
   async function submit() {
     if (form.busy) return;
     let body;
-    try { body = { ...configOf(), ...keyFields(), ...(form.editing ? {} : { createOnly: true }) }; } catch (error) { refuse(message(error)); return; }
+    try { body = { ...configOf(), ...keyFields(), ...(form.editing ? { expectedRevision: form.revision } : { createOnly: true }) }; } catch (error) { refuse(message(error)); return; }
     const own = form, mine = epoch, owner = formOwner(), editing = form.editing;
     own.busy = true; own.note = null; drawForm();
     try {

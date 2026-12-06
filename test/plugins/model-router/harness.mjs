@@ -58,14 +58,14 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
     plugin: { id: 'model-router', state, protocols: manifest.contributes.protocols },
     records: [...(machine ? [{ kind: 'coda/machine@1', id: machine, owner: TEST_OWNER, plugin: 'coda', spec: { name: 'Mac A' } }] : []), ...records],
   });
-  const services = fakeModelServices(leaves), watchers = new Set(), sourceWatchers = new Set(), counts = { puts: 0 }, fail = { put: false }, views = new Map();
+  const services = fakeModelServices(leaves), watchers = new Set(), sourceWatchers = new Set(), machineWatchers = new Set(), counts = { puts: 0 }, fail = { put: false }, views = new Map();
   const coda = { ...host.coda };
   coda.views = { register(id, provider) { views.set(id, provider); return { dispose() { views.delete(id); } }; } };
   const put = host.coda.put;
   coda.put = async (ref, ...args) => { if (ref.kind === 'model-router/policy@1') { counts.puts++; if (fail.put) throw new Error('put 被拒绝'); } return put(ref, ...args); };
   coda.watch = async (kind, fn, filter) => {
     const inner = await host.coda.watch(kind, fn, filter);
-    const entry = { kind, fn }, set = kind === 'model-router/policy@1' ? watchers : sourceWatchers;
+    const entry = { kind, fn }, set = kind === 'model-router/policy@1' ? watchers : kind === 'coda/machine@1' ? machineWatchers : sourceWatchers;
     set.add(entry);
     return { dispose() { set.delete(entry); inner.dispose(); } };
   };
@@ -94,8 +94,17 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
     },
     remove(id) { const { entry } = peerRecords.get(id); peerRecords.delete(id); peerTell('DELETED', id, entry); },
   };
+  // 别的机器的 coda/machine@1 记录：`peers.machine(id, { offline })` 上线、下线或更新（owner 同 id，status.offline 为 true 即离线）。
+  const machines = new Map();
+  const machineTell = (type, id, entry) => { for (const { fn } of [...machineWatchers]) fn({ type, id, entry: structuredClone(entry) }); };
+  // silent：不发 watch 通知（宿主不会为「跨过离线阈值」主动推送），只有重读 list 才看得到。
+  peers.machine = (id, { offline = false, silent = false } = {}) => {
+    const entry = { owner: id, location: id, id, plugin: 'coda', local: false, spec: { name: id }, status: offline ? { offline: true } : {}, version: String(++peerVersion) };
+    if (!silent) machineTell(machines.has(id) ? 'MODIFIED' : 'ADDED', id, entry);
+    machines.set(id, entry);
+  };
   const list = coda.list;
-  coda.list = async (kind, filter) => [...await list(kind, filter), ...(kind === 'model-router/source@1' ? [...peerRecords.values()].map(({ entry }) => structuredClone(entry)) : [])];
+  coda.list = async (kind, filter) => [...await list(kind, filter), ...(kind === 'model-router/source@1' ? [...peerRecords.values()].map(({ entry }) => structuredClone(entry)) : []), ...(kind === 'coda/machine@1' ? [...machines.values()].map(entry => structuredClone(entry)) : [])];
   coda.openStream = async (ref, name, { method = 'GET', suffix = '', search = '', headers = {}, body, signal } = {}) => {
     opened.push({ id: ref.id, name, method, suffix, search, headers, body: body === undefined ? null : String(body) });
     const peer = peerRecords.get(ref.id);
@@ -119,7 +128,7 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
     const response = await host.serve('source-admin', request, caller ? { caller } : undefined), text = await response.text();
     return { response, text, body: JSON.parse(text) };
   };
-  return { host, coda, services, emit, own, call, recordsOf, callSource, direct, admin, counts, fail, watchers, sourceWatchers, peers, views };
+  return { host, coda, services, emit, own, call, recordsOf, callSource, direct, admin, counts, fail, watchers, sourceWatchers, machineWatchers, peers, views };
 }
 
 export const settle = () => new Promise(resolve => setImmediate(resolve));

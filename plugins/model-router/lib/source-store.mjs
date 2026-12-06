@@ -67,8 +67,8 @@ export class SourceStore {
     renameSync(temporary, file);
   }
 
-  // 新建或更新（同 id 即更新）。`apiKeyAction`：keep（默认）、set（须给 apiKey）、clear；`createOnly: true` 只许新建，id 已有就拒绝（原配置与 Key 不动）。配置不合规则抛 TypeError，磁盘先于内存：写不下就什么也没变。
-  save(config, { apiKeyAction = 'keep', apiKey, createOnly = false } = {}) {
+  // 新建或更新（同 id 即更新）。`apiKeyAction`：keep（默认）、set（须给 apiKey）、clear；`createOnly: true` 只许新建，id 已有就拒绝（原配置与 Key 不动）；`expectedRevision`（正整数）要求这个 id 现存且 configRevision 与之相等，否则抛 409（过期表单不覆盖，也不动 Key）。配置不合规则抛 TypeError，磁盘先于内存：写不下就什么也没变。
+  save(config, { apiKeyAction = 'keep', apiKey, createOnly = false, expectedRevision } = {}) {
     const { source, problem } = normalizeSource(config);
     if (problem) throw new TypeError(problem);
     if (!KEY_ACTIONS.includes(apiKeyAction)) throw new TypeError(`apiKeyAction 须为 ${KEY_ACTIONS.join('、')} 之一`);
@@ -77,6 +77,10 @@ export class SourceStore {
     if (other) throw new TypeError(`id 与已有的 ${other} 只差大小写`);
     if (typeof createOnly !== 'boolean') throw new TypeError('createOnly 须为布尔');
     if (createOnly && this.sources.has(source.id)) throw new TypeError(`id ${source.id} 已存在，新建不会覆盖已有的来源与 Key`);
+    if (expectedRevision !== undefined) {
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw new TypeError('expectedRevision 须为正整数');
+      if (this.sources.get(source.id)?.configRevision !== expectedRevision) throw Object.assign(new Error('来源已被修改或删除，请刷新后重试'), { status: 409 });
+    }
     const key = apiKeyAction === 'set' ? normalizeApiKey(apiKey) : null, fresh = !this.sources.has(source.id);
     const entry = { ...source, configRevision: (this.sources.get(source.id)?.configRevision ?? 0) + 1, updatedAt: this.now() };
     // 密文先于配置：写不下或删不掉就什么配置也没变；配置写不下时，新建的 Source 不留下刚写的密文。

@@ -747,6 +747,7 @@ test('编辑：读持有机的完整配置填表，id 只读，Key 显示已配�
   const [keep] = v.admin.posts();
   assert.equal(keep.url, 'coda-view://service/source-admin/sources?coda-machine=owner-x');
   assert.equal(Object.hasOwn(keep.body, 'createOnly'), false, '编辑不带 createOnly');
+  assert.equal(keep.body.expectedRevision, full.configRevision, '编辑带打开表单时的 configRevision');
   assert.deepEqual([keep.body.id, keep.body.name, keep.body.apiKeyAction, Object.hasOwn(keep.body, 'apiKey'), keep.body.headers, keep.body.extraBody, keep.body.models], ['s1', '改名', 'keep', false, { 'x-team': 'a' }, { top_p: 0.5 }, ['gpt-x', 'gpt-y']]);
   assert.ok(v.text().includes('已保存「改名」到 Mac'));
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
@@ -1093,4 +1094,16 @@ test('直连信息的展开状态在重绘后保持：点复制后 <details> 仍
   detailsOf(0).fire('toggle', { target: { open: false } });
   await v.click(v.buttons('刷新')[0]);
   assert.equal(detailsOf(0).attrs.open, undefined, '用户收起后重绘保持收起');
+});
+
+test('编辑保存遇到过期表单的 409：展示冲突提示，保留已填的内容，新建不带 expectedRevision', async t => {
+  const conflict = { error: { message: '来源已被修改或删除，请刷新后重试' } };
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1, { configRevision: 7 })] }, replies: { 'POST /sources': () => [409, conflict] } } });
+  await v.click(v.buttons('编辑')[0]);
+  await v.type(v.labelled('名称')[0], '过期的改名');
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts()[0].body.expectedRevision, 7);
+  assert.equal(Object.hasOwn(v.admin.posts()[0].body, 'createOnly'), false);
+  assert.ok(v.text().includes('保存失败：来源已被修改或删除，请刷新后重试'));
+  assert.equal(v.labelled('名称')[0].attrs.value, '过期的改名', '表单与已填内容还在');
 });

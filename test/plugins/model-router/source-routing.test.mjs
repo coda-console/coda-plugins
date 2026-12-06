@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ModelRouter } from '../../../plugins/model-router/lib/plugin.mjs';
 import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
-import { createHarness, groups, json, leaf, leafId, settle, upstream, waitFor } from './harness.mjs';
+import { FakeTimers, createHarness, groups, json, leaf, leafId, settle, upstream, waitFor } from './harness.mjs';
 
 const SOURCE = 'model-router/source@1';
 const KEY = 'sk-SECRET-0123456789';
@@ -26,10 +26,10 @@ const APIS = {
 };
 
 // 起一台机器：真实的 ModelRouter + 内存 mock coda；`open` 保存一条指向本地假上游的本机 Source。
-async function machine(t, { machine: id, leaves = [], limits } = {}) {
+async function machine(t, { machine: id, leaves = [], limits, timers } = {}) {
   const state = mkdtempSync(join(tmpdir(), 'model-router-routing-')), logs = [], servers = [];
   const h = createHarness({ state, leaves, ...(id ? { machine: id } : {}) });
-  const router = new ModelRouter(h.coda, { log: text => logs.push(text), refreshMs: 3_600_000, limits });
+  const router = new ModelRouter(h.coda, { log: text => logs.push(text), refreshMs: 3_600_000, limits, ...(timers ? { timers } : {}) });
   await router.start();
   t.after(async () => { await router.stop(); h.host.close(); for (const up of servers) await up.close(); rmSync(state, { recursive: true, force: true }); });
   await settle();
@@ -370,4 +370,104 @@ test('启动时拉取 Source 列表期间 watch 说过删除或改动的记录�
   await settle();
   const names = Object.fromEntries((await h.call('status', {})).sources.map(({ recordId, name }) => [recordId, name]));
   assert.deepEqual(names, { [changed]: '新名', [kept]: '不变' });
+});
+
+test('远端 Source 的离线状态来自持有机的 coda/machine@1 记录（status.offline）：status.sources 与路由叶子一致，下线后不进候选，上线后恢复', async t => {
+  const holder = await machine(t, { machine: 'machine-holder' }), h = await machine(t);
+  const { recordId } = await holder.open(sse('far'), { id: 'far', name: '远端' });
+  await lend(holder, h, recordId);   // 记录上不带顶层 offline
+  const far = async () => (await h.status()).sources.find(one => one.recordId === recordId);
+  const leaf = () => h.router.leaves.find(({ id }) => id === recordId);
+  assert.equal((await far()).offline, false);
+  assert.equal(leaf().offline, false);
+  await h.save({ g: { tiers: free([[recordId, 'm']]) } });
+  assert.equal((await h.ask('openai-completions')).status, 200);
+  h.peers.machine('machine-bbbb', { offline: true });
+  await waitFor(async () => (await far()).offline === true && leaf().offline === true, '机器下线');
+  assert.equal((await h.ask('openai-completions')).status, 503);
+  assert.equal(posted(h).length, 1, '下线后不再发往持有机');
+  h.peers.machine('machine-bbbb');
+  await waitFor(async () => (await far()).offline === false && leaf().offline === false, '机器上线');
+  assert.equal((await h.ask('openai-completions')).status, 200);
+  assert.equal(posted(h).length, 2);
+  assert.equal((await h.status()).sources.find(one => one.recordId === recordId).local, false);
+});
+
+test('启动时拉取机器列表期间 watch 说过的机器记录以 watch 为准，stop 时清理监听', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'model-router-routing-')), h = createHarness({ state });
+  const spec = { id: 'far', name: '远端', protocol: 'openai-completions', baseUrlHost: 'x.test', authMode: 'configured', models: [], capabilities: ['text'], enabled: true, keySet: true, configRevision: 1 };
+  const recordId = '44444444-0000-4000-8000-000000000001';
+  h.peers.add({ id: recordId, spec });
+  h.peers.machine('machine-bbbb', { offline: true });
+  const inner = h.coda.list;
+  let reached, release;
+  const listed = new Promise(resolve => { reached = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  h.coda.list = async (kind, filter) => {
+    const snapshot = await inner(kind, filter);   // 只拦路由器拉全空间机器（不带 scope）的那一次
+    if (kind !== 'coda/machine@1' || filter !== undefined) return snapshot;
+    reached();
+    await gate;
+    return snapshot;
+  };
+  const router = new ModelRouter(h.coda, { log: () => {}, refreshMs: 3_600_000 });
+  t.after(async () => { await router.stop(); h.host.close(); rmSync(state, { recursive: true, force: true }); });
+  const started = router.start();
+  await listed;
+  h.peers.machine('machine-bbbb');   // 拉取的快照说离线，拉取期间 watch 说已上线
+  release();
+  await started;
+  await settle();
+  assert.equal((await h.call('status', {})).sources[0].offline, false);
+  assert.equal(h.machineWatchers.size, 1);
+  await router.stop();
+  assert.equal(h.machineWatchers.size, 0, 'stop 清理机器记录的监听');
+});
+
+test('Anthropic 根地址（无 /v1）的本机与远端 Source：日常路由与型号探测都走 /v1/messages 与 /v1/models', async t => {
+  const holder = await machine(t, { machine: 'machine-holder' }), h = await machine(t);
+  const root = async (m, id) => {
+    const { recordId, up } = await m.open(sse(), { protocol: 'anthropic-messages', id });
+    const saved = await m.admin('/sources', { method: 'POST', body: { id, name: id, protocol: 'anthropic-messages', baseUrl: up.url, apiKeyAction: 'keep' } });
+    assert.equal(saved.response.status, 200, saved.text);
+    return { recordId, up };
+  };
+  const local = await root(h, 'local-root'), remote = await root(holder, 'remote-root');
+  await lend(holder, h, remote.recordId);
+  for (const { recordId, up } of [local, remote]) {
+    await h.save({ g: { api: 'anthropic-messages', tiers: free([[recordId, 'm']]) } });
+    await waitFor(async () => (await h.status()).groups['anthropic-messages'].includes('g'), '策略生效');
+    assert.equal((await h.ask('anthropic-messages')).status, 200);
+    await waitFor(() => up.requests.some(({ method }) => method === 'GET'), '拉型号信息');
+    assert.deepEqual(up.requests.map(({ method, url }) => `${method} ${url.split('?')[0]}`).sort(), ['GET /v1/models', 'POST /v1/messages']);
+  }
+});
+
+test('机器静默断电不推送 watch：周期重读 coda/machine@1 看到 status.offline 后，Source 状态更新并移出候选；集合没变不触发刷新，stop 清掉定时器', async t => {
+  const timers = new FakeTimers();
+  const holder = await machine(t, { machine: 'machine-holder' }), h = await machine(t, { timers });
+  const { recordId } = await holder.open(sse('far'), { id: 'far', name: '远端' });
+  await lend(holder, h, recordId);
+  const far = async () => (await h.status()).sources.find(one => one.recordId === recordId);
+  const leaf = () => h.router.leaves.find(({ id }) => id === recordId);
+  await h.save({ g: { tiers: free([[recordId, 'm']]) } });
+  assert.equal((await h.ask('openai-completions')).status, 200);
+  let merges = 0;
+  const merge = h.router.merge.bind(h.router);
+  h.router.merge = () => { merges++; merge(); };
+  timers.fire(30_000);   // 没有变化：只重读，不刷新
+  await settle();
+  assert.equal(merges, 0);
+  assert.equal(timers.live(30_000).length, 1, '重读后又排下一轮');
+  h.peers.machine('machine-bbbb', { offline: true, silent: true });   // 没有任何 watch 事件
+  assert.equal((await far()).offline, false);
+  timers.fire(30_000);
+  await waitFor(async () => (await far()).offline === true && leaf().offline === true, '重读后离线');
+  assert.equal((await h.ask('openai-completions')).status, 503);
+  assert.equal(posted(h).length, 1);
+  h.peers.machine('machine-bbbb', { silent: true });
+  timers.fire(30_000);
+  await waitFor(async () => (await far()).offline === false && leaf().offline === false, '重读后恢复');
+  assert.equal((await h.ask('openai-completions')).status, 200);
+  await h.router.stop();
+  assert.equal(timers.live(30_000).length, 0);
 });

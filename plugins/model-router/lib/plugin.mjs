@@ -12,17 +12,18 @@ import { Cooldowns, RouterServer, SERVICES } from './router.mjs';
 
 const message = error => String(error?.message ?? error).slice(0, 200);
 // 一条 source@1 记录投影成与物理服务同形的路由叶子。
-const sourceLeaf = ({ id, spec, status, local, owner, location, offline }) => ({
+const MACHINE = 'coda/machine@1';
+const sourceLeaf = ({ id, spec, status, local, owner, location }, offline) => ({
   origin: 'source', id, kind: spec.protocol, name: spec.name, sourceId: spec.id, local: Boolean(local), owner, location,
-  offline: offline === true || spec.enabled === false || status?.ready === false, stamp: String(spec.configRevision),
+  offline: offline || spec.enabled === false || status?.ready === false, stamp: String(spec.configRevision),
 });
 const defaultLog = text => console.error(`model-router：${text}`);
 
 export class ModelRouter {
-  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing, timers = { set: setTimeout, clear: clearTimeout }, metadataTtlMs, metadataRetryMs } = {}) {
-    Object.assign(this, { coda, now, log, refreshMs, limits, listing, timers, metadataTtlMs, metadataRetryMs });
-    this.leaves = []; this.physical = []; this.sourceRecords = new Map(); this.handles = new Map(); this.disposables = []; this.stopped = false;
-    this.refreshing = null; this.again = false; this.failures = 0; this.retry = null;
+  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing, timers = { set: setTimeout, clear: clearTimeout }, metadataTtlMs, metadataRetryMs, maxBodyBytes, machineRefreshMs = 30_000 } = {}) {
+    Object.assign(this, { coda, now, log, refreshMs, limits, listing, timers, metadataTtlMs, metadataRetryMs, maxBodyBytes, machineRefreshMs });
+    this.leaves = []; this.physical = []; this.sourceRecords = new Map(); this.machineRecords = new Map(); this.handles = new Map(); this.disposables = []; this.stopped = false;
+    this.refreshing = null; this.again = false; this.failures = 0; this.retry = null; this.machineTimer = null;
   }
 
   async start() {
@@ -37,7 +38,7 @@ export class ModelRouter {
       now: this.now, log: this.log, refreshMs: this.refreshMs,
       summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: () => { this.revise(); this.metadata.kick(); },
     });
-    this.sources = new SourceService(coda, { dir: coda.plugin.state, now: this.now, log: this.log, machine: () => this.sync.machineName, owner: () => this.sync.machineId, listing: this.listing });
+    this.sources = new SourceService(coda, { dir: coda.plugin.state, now: this.now, log: this.log, machine: () => this.sync.machineName, owner: () => this.sync.machineId, listing: this.listing, maxBodyBytes: this.maxBodyBytes });
     this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, getLimits: this.getLimits, callSource: (leaf, request, options) => this.callSource(leaf, request, options), cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits });
     try {
       this.disposables.push(
@@ -65,6 +66,10 @@ export class ModelRouter {
       const touched = new Set();
       this.disposables.push(await coda.watch(SOURCE, change => { touched.add(change.id); this.sourceChanged(change); }));
       for (const record of await coda.list(SOURCE)) if (!touched.has(record.id)) this.sourceRecords.set(record.id, record);
+      // 远端 Source 的离线状态来自持有机的 coda/machine@1 记录（status.offline），同样先订阅再拉取。
+      const touchedMachines = new Set();
+      this.disposables.push(await coda.watch(MACHINE, change => { touchedMachines.add(change.id); this.machineChanged(change); }));
+      for (const record of await coda.list(MACHINE)) if (!touchedMachines.has(record.id)) this.machineRecords.set(record.id, record);
       this.merge();
       await this.refreshLeaves();
       for (const { id, api, base } of SERVICES) {
@@ -75,6 +80,7 @@ export class ModelRouter {
       }
       await coda.put({ kind: MODELS, key: 'local' }, { spec: { version: 1 } });
       this.metadata.begin();
+      this.scheduleMachines();
     } catch (error) { await this.stop(); throw error; }
   }
 
@@ -113,9 +119,38 @@ export class ModelRouter {
     return this.refreshing;
   }
 
+  // 远端 Source 离线：持有机的机器记录（id 或 owner 对得上）标了离线，或记录自带 offline。
+  sourceOffline(record) {
+    return !record.local && (record.offline === true || [...this.machineRecords.values()].some(({ id, owner, status }) => status?.offline === true && (id === record.owner || owner === record.owner)));
+  }
+
+  // 宿主按最后联络时间在读取时算 status.offline，机器静默断电不会推送 watch：周期重读机器记录，离线的机器集合真变了才刷新叶子与状态。
+  scheduleMachines() {
+    this.machineTimer = this.timers.set(async () => {
+      try {
+        const before = this.offlineMachines();
+        this.machineRecords = new Map((await this.coda.list(MACHINE)).map(record => [record.id, record]));
+        if (this.offlineMachines() !== before) { this.merge(); this.metadata.sync(); this.revise(); }
+      } catch (error) { this.log(`重读机器记录失败：${message(error)}`); }
+      if (!this.stopped) this.scheduleMachines();
+    }, this.machineRefreshMs);
+  }
+
+  offlineMachines() {
+    return JSON.stringify([...this.machineRecords.values()].filter(({ status }) => status?.offline === true).map(({ id, owner }) => [id, owner]).sort());
+  }
+
+  // 机器上线或下线：Source 叶子与状态随之变。
+  machineChanged({ type, id, entry }) {
+    if (type === 'DELETED') this.machineRecords.delete(id); else this.machineRecords.set(id, entry);
+    this.merge();
+    this.metadata.sync();
+    this.revise();
+  }
+
   // 路由叶子表：物理服务加空间里标准 3 接口的 Source。
   merge() {
-    const sources = [...this.sourceRecords.values()].filter(({ spec }) => APIS.includes(spec.protocol)).map(sourceLeaf);
+    const sources = [...this.sourceRecords.values()].filter(({ spec }) => APIS.includes(spec.protocol)).map(record => sourceLeaf(record, this.sourceOffline(record)));
     this.leaves = [...this.physical.map(leaf => ({ ...leaf, origin: 'service' })), ...sources];
   }
 
@@ -149,11 +184,11 @@ export class ModelRouter {
       version: policy?.version ?? null,
       groups: Object.fromEntries(APIS.map(api => [api, groupNames(policy, api)])),
       leaves: this.physical.map(({ kind, id, name, owner, location, ref, title, local, offline, heardAt }) => ({ kind, id, name, owner, location, ref, title, local, offline, heardAt })),
-      sources: [...this.sourceRecords.values()].map(({ id, spec, status, owner, location, local, offline }) => ({
+      sources: [...this.sourceRecords.values()].map(record => { const { id, spec, status, owner, location, local } = record; return {
         recordId: id, id: spec.id, name: spec.name, protocol: spec.protocol, baseUrlHost: spec.baseUrlHost, authMode: spec.authMode, models: spec.models, capabilities: spec.capabilities,
-        enabled: spec.enabled, keySet: spec.keySet, configRevision: spec.configRevision, owner, location, local: Boolean(local), offline: offline === true,
+        enabled: spec.enabled, keySet: spec.keySet, configRevision: spec.configRevision, owner, location, local: Boolean(local), offline: this.sourceOffline(record),
         ready: status?.ready === true, ...(status?.lastError ? { lastError: status.lastError } : {}),
-      })),
+      }; }),
       cooldowns: this.cooldowns.entries(),
       recent: this.server.recent(),
     };
@@ -195,6 +230,7 @@ export class ModelRouter {
     if (this.stopped) return;
     this.stopped = true;
     this.timers.clear(this.retry); this.retry = null;
+    this.timers.clear(this.machineTimer); this.machineTimer = null;
     this.metadata?.stop();
     for (const { handle } of this.handles.values()) handle.dispose();
     this.handles.clear();

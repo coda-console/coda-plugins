@@ -4,19 +4,23 @@ import { randomUUID } from 'node:crypto';
 import { LIMITS as LISTING, fetchModelIds } from './models.mjs';
 import { PROTOCOLS, SOURCE, authOf, normalizeApiKey, normalizeSource, requestHeaders } from './protocols.mjs';
 import { Receipts } from './receipts.mjs';
-import { upstreamUrl } from './router.mjs';
 import { SourceStore } from './source-store.mjs';
-import { failure, invokeSource } from './upstream.mjs';
+import { baseOf, failure, invokeSource, resolve } from './upstream.mjs';
 
 const message = error => String(error?.message ?? error).slice(0, 200);
-// 读完请求体；信号中止时立刻放下读取（上传还开着也不挂住）并抛出。
-async function readBody(request, signal) {
+// 读完请求体，边读边累计字节，超过 maxBytes 立即放下读取并抛 413；信号中止时同样立刻放下读取（上传还开着也不挂住）并抛出。
+async function readBody(request, signal, maxBytes) {
   const chunks = [];
   if (request.body) {
     const reader = request.body.getReader(), stop = () => { reader.cancel().catch(() => {}); };
     signal.addEventListener('abort', stop, { once: true });
+    let size = 0;
     try {
-      for (let next = await reader.read(); !next.done; next = await reader.read()) chunks.push(next.value);
+      for (let next = await reader.read(); !next.done; next = await reader.read()) {
+        size += next.value.length;
+        if (size > maxBytes) { stop(); throw Object.assign(new Error(`请求体超过 ${maxBytes} 字节`), { status: 413 }); }
+        chunks.push(next.value);
+      }
     } finally { signal.removeEventListener('abort', stop); }
     signal.throwIfAborted();
   }
@@ -27,8 +31,9 @@ const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 export class SourceService {
   // `machine()`：本机名（记录的 status.machine）；`listing`：fetchModelIds 的选项（测试注入 fetch、定时器）。
   // `owner()`：本机的稳定机器 ID（回执的 owner）。
-  constructor(coda, { dir, now = Date.now, log = () => {}, machine = () => null, owner = () => null, listing } = {}) {
-    Object.assign(this, { coda, now, log, machine, owner, listing });
+  // `maxBodyBytes`：direct 流请求体的字节上限。
+  constructor(coda, { dir, now = Date.now, log = () => {}, machine = () => null, owner = () => null, listing, maxBodyBytes = 32 * 1024 * 1024 } = {}) {
+    Object.assign(this, { coda, now, log, machine, owner, listing, maxBodyBytes });
     this.receipts = new Receipts();
     this.store = new SourceStore(dir, { now, log });
     this.recordIds = new Map();   // Source id → 宿主给记录的 ID
@@ -101,7 +106,7 @@ export class SourceService {
   // `key` 是 null 时不带鉴权头。失败抛 Error（消息里没有 Key）。
   async discover(source, key) {
     if (!PROTOCOLS[source.protocol].standard) return source.models;
-    return fetchModelIds({ kind: source.protocol, url: source.baseUrl }, { ...this.listing, headers: requestHeaders(source, key) });
+    return fetchModelIds({ kind: source.protocol, url: baseOf(source) }, { ...this.listing, headers: requestHeaders(source, key) });
   }
 
   // 已保存的 Source 探测；结果记进记录的 lastError。没有这个 id 返回 null。
@@ -155,10 +160,13 @@ export class SourceService {
     if (!source) return refuse(404, `没有这个 Source：${record.id}`);
     if (!source.enabled) return refuse(503, `Source ${source.id} 已停用`);
     const apiKey = this.store.readSecret(source.id);   // 与上面的配置是同一刻的快照：等请求体时配置改了，也不会把新 Key 发给旧地址
+    const route = resolve(source, request.method, url.pathname);   // 路径与方法先验，不合规则不读请求体
+    if (route.status) return refuse(route.status, route.text);
     let body = null;
     if (request.method !== 'GET') {
-      try { body = await readBody(request, signal); } catch (error) {
-        return signal.aborted ? refuse(499, '已取消') : refuse(400, `读取请求体失败：${message(error)}`);
+      try { body = await readBody(request, signal, this.maxBodyBytes); } catch (error) {
+        if (signal.aborted) return refuse(499, '已取消');
+        return error.status === 413 ? refuse(413, message(error)) : refuse(400, `读取请求体失败：${message(error)}`);
       }
     }
     const { response, requestedModel, finished } = await invokeSource(source, apiKey, {
@@ -197,9 +205,7 @@ export class SourceService {
     if (!PROTOCOLS[source.protocol].standard && source.protocol !== 'google-gemini')
       return { ok: true, checked: 'config', latencyMs: elapsed(), models: source.models };
     const limits = { ...LISTING, ...this.listing?.limits }, signal = AbortSignal.timeout(limits.ms);
-    // 与 models.mjs 同一条路径规则：Anthropic 的 baseUrl 不含 /v1 时补 /v1/models。
-    const probe = source.protocol === 'anthropic-messages' ? { ...source, baseUrl: upstreamUrl({ kind: source.protocol, url: source.baseUrl }, '/v1/models').slice(0, -'/models'.length) } : source;
-    const { response, finished } = await invokeSource(probe, key, { method: 'GET', path: '/models' }, { signal, fetch: this.listing?.fetch });
+    const { response, finished } = await invokeSource(source, key, { method: 'GET', path: '/models' }, { signal, fetch: this.listing?.fetch });
     const chunks = [];
     let size = 0, error = null;
     try {

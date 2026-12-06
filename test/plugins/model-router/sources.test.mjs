@@ -258,7 +258,10 @@ test('source-admin：非法请求一律 4xx JSON 错误', async t => {
   await refused('/sources/models', { method: 'POST', body: { id: 'none' } }, 404, /没有这个 Source/);
   await refused('/sources/models', { method: 'POST', body: { source: base({ baseUrl: 'nope' }) } }, 400, /baseUrl/);
   await refused('/sources/models', { method: 'POST', body: { source: base(), apiKey: 'a\nb' } }, 400, /apiKey/);
-  await refused('/sources', { caller: { local: false } }, 403, /仅供本机/);
+  for (const caller of [{ local: false }, { device: 'peer-1', role: 'backend' }, { plugin: 'other' }, { device: '', role: 'client' }, { role: 'client' }, {}]) {
+    await refused('/sources', { caller }, 403, /仅供本机与已配对的客户端/);
+    await refused('/sources', { method: 'POST', body: base(), caller }, 403, /仅供本机与已配对的客户端/);
+  }
   assert.deepEqual((await h.admin('/sources')).body, { sources: [] });
   assert.equal(readdirSync(h.state).includes('sources.json'), false);   // 被拒的请求什么也没写
 });
@@ -521,4 +524,52 @@ test('探测期间配置改过：迟到的旧探测结果不覆盖新配置的�
   const [record] = (await h.recordsOf(SOURCE)).filter(({ id }) => id === recordId);
   assert.equal(record.spec.configRevision, 2);
   assert.equal(record.status.lastError, undefined);
+});
+
+test('source-admin 鉴权：已配对的客户端（device + role: client）与本机可读写，别的后端与插件 403 且什么也没写', async t => {
+  const h = await start(t);
+  const client = { device: 'iphone-1', role: 'client', name: 'iPhone' };
+  const created = await h.admin('/sources', { method: 'POST', body: base({ apiKeyAction: 'set', apiKey: KEY }), caller: client });
+  assert.equal(created.response.status, 200, created.text);
+  assert.deepEqual((await h.admin('/sources', { caller: client })).body.sources.map(({ id }) => id), ['main']);
+  assert.equal((await h.admin('/sources/delete', { method: 'POST', body: { id: 'nothing' }, caller: client })).response.status, 404);
+  for (const caller of [{ device: 'peer-1', role: 'backend' }, { plugin: 'other' }]) {
+    assert.equal((await h.admin('/sources', { caller })).response.status, 403);
+    assert.equal((await h.admin('/sources/delete', { method: 'POST', body: { id: 'main' }, caller })).response.status, 403);
+  }
+  assert.deepEqual((await h.admin('/sources')).body.sources.map(({ id }) => id), ['main']);
+  assert.equal((await h.admin('/sources/delete', { method: 'POST', body: { id: 'main' }, caller: client })).response.status, 200);
+});
+
+test('SourceStore expectedRevision：版本相符才保存；过期（已改或已删）抛 409，配置与 Key 原样；非法值是 TypeError', t => {
+  const dir = tempDir(t), store = new SourceStore(dir);
+  store.save(base(), { apiKeyAction: 'set', apiKey: 'one' });
+  assert.equal(store.save(base({ name: '二' }), { expectedRevision: 1 }).configRevision, 2);
+  const before = readFileSync(join(dir, 'sources.json'), 'utf8');
+  assert.throws(() => store.save(base({ name: '过期' }), { expectedRevision: 1, apiKeyAction: 'set', apiKey: 'two' }), error => error.status === 409 && /已被修改或删除/.test(error.message));
+  assert.throws(() => store.save(base({ id: 'ghost' }), { expectedRevision: 1 }), error => error.status === 409);
+  for (const bad of [0, -1, 1.5, '2', null, NaN]) assert.throws(() => store.save(base(), { expectedRevision: bad }), error => error instanceof TypeError && /expectedRevision/.test(error.message), String(bad));
+  assert.equal(store.readSecret('main'), 'one');
+  assert.equal(readFileSync(join(dir, 'sources.json'), 'utf8'), before);
+  assert.equal(store.has('ghost'), false);
+  store.delete('main');
+  assert.throws(() => store.save(base(), { expectedRevision: 2 }), error => error.status === 409);
+  assert.equal(store.has('main'), false);
+});
+
+test('source-admin expectedRevision：过期表单 409，最新配置与 Key 完好；删除后再提交旧修订同样 409；非法类型 400', async t => {
+  const h = await start(t);
+  const first = await save(h, base({ name: '原来的', apiKeyAction: 'set', apiKey: KEY }));
+  const keyFile = join(h.state, 'source-secrets', 'main.key');
+  assert.equal((await save(h, base({ name: '新的' }), { expectedRevision: first.configRevision })).configRevision, 2);
+  const stale = await h.admin('/sources', { method: 'POST', body: base({ name: '过期', baseUrl: 'https://evil.example.com/v1', apiKeyAction: 'set', apiKey: 'sk-OTHER-0000000000', expectedRevision: first.configRevision }) });
+  assert.equal(stale.response.status, 409);
+  assert.match(stale.body.error.message, /已被修改或删除，请刷新后重试/);
+  assert.equal(readFileSync(keyFile, 'utf8'), KEY);
+  assert.deepEqual((await h.admin('/sources')).body.sources.map(({ name, baseUrl, configRevision }) => [name, baseUrl, configRevision]), [['新的', 'https://api.example.com/v1', 2]]);
+  for (const bad of ['2', null, 0, 1.5]) assert.equal((await h.admin('/sources', { method: 'POST', body: base({ expectedRevision: bad }) })).response.status, 400, String(bad));
+  assert.equal((await h.admin('/sources/delete', { method: 'POST', body: { id: 'main' } })).response.status, 200);
+  assert.equal((await h.admin('/sources', { method: 'POST', body: base({ expectedRevision: 2 }) })).response.status, 409);
+  assert.deepEqual((await h.admin('/sources')).body.sources, []);
+  assert.equal(existsSync(keyFile), false);
 });

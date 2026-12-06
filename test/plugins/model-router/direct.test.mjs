@@ -562,3 +562,89 @@ test('启动时 direct 流注册失败：已登记的操作也被撤下，启动
   await assert.rejects(h.callSource('x', 'models', {}), /没有登记/);
   await assert.rejects(h.call('status', {}), /没有登记/);
 });
+
+test('Anthropic 根地址（无 /v1、带子路径）与已带 /v1：连通测试、直连 GET /models 与 POST /messages 都请求同一套 /v1 路径', async t => {
+  const h = await start(t);
+  const cases = [['', '/v1'], ['/v1', '/v1'], ['/anthropic', '/anthropic/v1'], ['/anthropic/v1', '/anthropic/v1']];
+  for (const [path, prefix] of cases) {
+    const { recordId, up } = await h.open(json(200, { data: [{ id: 'claude-x' }] }), { protocol: 'anthropic-messages' }, { path });
+    const tested = await h.admin('/sources/test', { method: 'POST', body: { id: 'main' } });
+    assert.deepEqual([tested.body.ok, tested.body.models], [true, ['claude-x']], path);
+    for (const response of [await h.direct(recordId, '/models', { method: 'GET' }), await h.direct(recordId, '/messages', { body: { model: 'm' } }), await h.direct(recordId, '/messages/count_tokens', { body: { model: 'm' } })]) {
+      assert.equal(response.status, 200, path);
+      await response.text();
+    }
+    assert.deepEqual(up.requests.map(({ method, url }) => `${method} ${url}`), [`GET ${prefix}/models`, `GET ${prefix}/models`, `POST ${prefix}/messages`, `POST ${prefix}/messages/count_tokens`], path);
+  }
+});
+
+test('key 查询参数在全部 6 种协议都被剥离，别的查询参数照转', async t => {
+  const h = await start(t);
+  const cases = [
+    ['openai-completions', '/chat/completions', 'POST', '/chat/completions'],
+    ['openai-responses', '/responses', 'POST', '/responses'],
+    ['anthropic-messages', '/messages', 'POST', '/v1/messages'],
+    ['google-gemini', '/models/gemini-2.5-pro:streamGenerateContent', 'POST', '/models/gemini-2.5-pro:streamGenerateContent'],
+    ['decisions', '/decisions', 'POST', '/decisions'],
+    ['system-one', '/systemone', 'POST', '/systemone'],
+  ];
+  for (const [protocol, path, method, expected] of cases) {
+    const { recordId, up } = await h.open(json(200, {}), { protocol, id: protocol, name: protocol });
+    const response = await h.direct(recordId, `${path}?key=leak&alt=sse`, { method, body: { model: 'm' } });
+    assert.equal(response.status, 200, protocol);
+    await response.text();
+    assert.equal(up.requests[0].url, `${expected}?alt=sse`, protocol);
+    const only = await h.direct(recordId, `${path}?key=leak`, { method, body: { model: 'm' } });
+    await only.text();
+    assert.equal(up.requests[1].url, expected, `${protocol} 只有 key 时不留空查询串`);
+  }
+});
+
+test('direct 先验路径与方法：非法的在读请求体之前回 400 / 405 并记回执', async t => {
+  const h = await start(t);
+  const { recordId, up } = await h.open(json(200, {}));
+  let pulls = 0;
+  const untouched = () => new ReadableStream({ pull(controller) { pulls++; controller.enqueue(Buffer.from('x')); } }, { highWaterMark: 0 });
+  const ask = (path, method = 'POST') => h.host.stream({ kind: SOURCE, id: recordId }, 'direct',
+    new Request(`http://localhost${path}?requestId=early-1`, { method, body: untouched(), duplex: 'half', headers: { 'content-type': 'application/json' } }));
+  let response = await ask('/nope/x');
+  assert.equal(response.status, 400);
+  assert.equal((await receiptOf(h, recordId, 'early-1')).status, 400);
+  response = await ask('/models');
+  assert.equal(response.status, 405);
+  assert.equal(pulls, 0, '没有读过请求体');
+  assert.equal(up.requests.length, 0);
+});
+
+test('direct 请求体超过上限：读到超限立即 413，记失败回执，不发上游；上限内照常转发', async t => {
+  const h = await start(t, { maxBodyBytes: 16 });
+  const { recordId, up } = await h.open(json(200, { model: 'm' }));
+  let sent = 0, cancelled = false;
+  const big = new ReadableStream({
+    pull(controller) { sent++; controller.enqueue(Buffer.alloc(10, 'x')); if (sent > 50) controller.close(); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const response = await streamed(h, recordId, big);
+  assert.equal(response.status, 413);
+  assert.match((await response.json()).error.message, /请求体超过 16 字节/);
+  const receipt = await receiptOf(h, recordId, 'up-1');
+  assert.deepEqual([receipt.status, receipt.actualModel], [413, null]);
+  assert.match(receipt.error, /超过 16 字节/);
+  assert.ok(cancelled && sent < 10, '超限后立即放下读取');
+  assert.equal(up.requests.length, 0);
+  const ok = await h.direct(recordId, '/chat/completions', { body: { model: 'm' } });
+  assert.equal(ok.status, 200);
+  assert.equal(up.requests.length, 1);
+});
+
+test('Anthropic baseUrl 带 /v1/. 这类规范化后已是 /v1 的写法：探测、连通测试与消息调用都走 /v1/...，不拼出 /v1/v1', async t => {
+  const urls = [];
+  const fake = async url => { urls.push(String(url)); return new Response(JSON.stringify({ data: [{ id: 'claude-x' }] }), { status: 200, headers: { 'content-type': 'application/json' } }); };
+  const h = await start(t, { listing: { fetch: fake } });
+  const saved = await h.admin('/sources', { method: 'POST', body: { id: 'dot', name: 'dot', protocol: 'anthropic-messages', baseUrl: 'https://example.test/v1/.', apiKeyAction: 'set', apiKey: KEY } });
+  assert.equal(saved.response.status, 200, saved.text);
+  assert.deepEqual((await h.admin('/sources/models', { method: 'POST', body: { id: 'dot' } })).body.ids, ['claude-x']);
+  assert.equal((await h.admin('/sources/test', { method: 'POST', body: { id: 'dot' } })).body.ok, true);
+  await (await h.direct(saved.body.recordId, '/messages', { body: { model: 'm' } })).text();
+  assert.deepEqual(urls, ['https://example.test/v1/models?limit=1000', 'https://example.test/v1/models', 'https://example.test/v1/messages']);
+});

@@ -22,8 +22,15 @@ export const failure = (status, text) => new Response(JSON.stringify({ error: { 
 const scrub = (text, key) => (key ? text.replaceAll(key, '***') : text).slice(0, 200);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+// Source 的上游根地址：Anthropic 的 baseUrl 规范化后（如 /v1/. 即 /v1）不以 /v1 结尾时补 /v1，直连、连通测试、型号探测与日常路由共用；其余协议原样。
+export function baseOf(source) {
+  if (source.protocol !== 'anthropic-messages') return source.baseUrl;
+  const { origin, pathname } = new URL(source.baseUrl), path = pathname.replace(/\/+$/, '');
+  return origin + (path.endsWith('/v1') ? path : `${path}/v1`);
+}
+
 // 路径与方法合规则返回 { endpoint, model? }，否则 { status, text }。
-function resolve(source, method, path) {
+export function resolve(source, method, path) {
   const { protocol } = source, fixed = ENDPOINTS[protocol];
   if (fixed) {
     if (![fixed, `${fixed}/`, '/', ''].includes(path)) return { status: 400, text: `${protocol} 只有 POST ${fixed}` };
@@ -108,8 +115,8 @@ export async function invokeSource(source, apiKey, request, { signal, fetch = gl
   const { body, model } = merged(source, request.body, caller, overrideModel);
   const requestedModel = typeof model === 'string' ? model : route.model ?? null;
   const params = new URLSearchParams(request.search ?? '');
-  if (source.protocol === 'google-gemini') params.delete('key');
-  const url = `${source.baseUrl}${route.endpoint}${params.size ? `?${params}` : ''}`;
+  params.delete('key');   // 凭据只由本机注入，任何协议都不转发调用方的 key 查询参数
+  const url = `${baseOf(source)}${route.endpoint}${params.size ? `?${params}` : ''}`;
   let upstream;
   try {
     upstream = await fetch(url, {
