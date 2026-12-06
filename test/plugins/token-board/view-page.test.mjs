@@ -695,6 +695,11 @@ test('借用：借用行的金额和榜单行同一种写法：全部计价「�
   assert.equal(lines['全计价'], '100 · ≈ $0.10 · 1 回合');
   assert.equal(lines['部分'], '140 · ≈ $0.10 · 40 未计价 · 2 回合');
   assert.equal(lines['没型号'], '30 · 未计价 · 1 回合');
+  // 窄屏可折行：各项各自一段不折行，段与段之间可以折到下一行。
+  const mixed = page.all(n => n.attrs?.class === 'lend-row').find(n => n.children[3].textContent.startsWith('部分')).children[2];
+  const parts = page.all(n => n.attrs?.class === 'part', mixed);
+  assert.deepEqual(parts.map(n => n.textContent), ['140', '≈ $0.10', '40 未计价', '2 回合']);
+  assert.equal(mixed.textContent, '140 · ≈ $0.10 · 40 未计价 · 2 回合', '段与段之间是可折行的空格');
 });
 
 test('借用：没有借用记录时页面和以前一样，没有借用块、没有小字、型号明细没有借用行', async t => {

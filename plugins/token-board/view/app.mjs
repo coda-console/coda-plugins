@@ -272,12 +272,14 @@ function quotaOf(quota) {
   fill.style.width = `${Math.round(share * 100)}%`;
   return h('span', { class: 'quota' }, parts.join(' · '), known ? h('span', { class: share > 0.7 ? 'qbar low' : 'qbar' }, fill) : null);
 }
+// 借用行右侧的数字：总量、金额（及未计价量）、回合各自不折行，彼此之间窄屏时可以折到下一行，不撑出榜单的宽度。
+const lendNumbers = parts => h('span', { class: 'num secondary' }, parts.flatMap((part, i) => [i ? ' · ' : null, h('span', { class: 'part' }, part)]));
 function lendLine(dir, label, line) {
   // 执行记录没报型号的记成 unknown：说明里只列认得出的型号。
   const note = [shown(line.title || line.agent || 'Agent'), ...line.models.filter(model => model !== 'unknown').slice(0, 2).map(model => shown(shortModel(model)))].join(' · ');
   const quota = dir === 'out' ? quotaOf(line.quota) : null;
   return h('div', { class: 'lend-row' }, h('span', { class: `dir ${dir}` }, label), h('span'),
-    h('span', { class: 'num secondary' }, `${tokens(line.totalTokens)} · ${worthOf(line)} · ${count(line.turns)} 回合`),
+    lendNumbers([tokens(line.totalTokens), ...worthOf(line).split(' · '), `${count(line.turns)} 回合`]),
     h('span', { class: 'note' }, note, quota ? [' · ', quota] : null));
 }
 const PARTIAL = '借用记录太多没读全，数字可能偏少。';
