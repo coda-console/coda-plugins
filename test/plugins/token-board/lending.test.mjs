@@ -62,8 +62,39 @@ test('refused, old and unreported runs; a breakdown counts the turn once', () =>
     fact({ usage: null }),
     fact({ usage: { breakdown: [{ served: 'claude-opus-5-5', input: 1, output: 1 }, { served: 'claude-haiku-5-5', input: 2, output: 2 }] } }),
   ], map, { now: NOW });
-  assert.deepEqual(Object.fromEntries(body.rows.map(row => [body.models[row[4]], row.slice(5)])), { unknown: [0, 0, 0, 0, 1], 'claude-opus-5-5': [1, 1, 0, 0, 1], 'claude-haiku-5-5': [2, 2, 0, 0, 0] });
+  assert.deepEqual(Object.fromEntries(body.rows.map(row => [body.models[row[4]], row.slice(5)])), { unknown: [0, 0, 0, 0, 1], 'claude-opus-5-5': [1, 1, 0, 0, 0], 'claude-haiku-5-5': [2, 2, 0, 0, 1] });
   assert.deepEqual(usageItems({ breakdown: [{ model: 'm', input: -1, output: 1.5 }] }), [{ model: 'm', input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }]);
+});
+
+// 一次执行的各型号：型号 → 四项 Token 与回合；整次执行的回合数。
+const byModel = usage => {
+  const body = lendingBody([fact({ usage })], map, { now: NOW });
+  return [Object.fromEntries(body.rows.map(row => [body.models[row[4]], row.slice(5)])), body.rows.reduce((sum, row) => sum + row[9], 0)];
+};
+
+test('a breakdown puts its one turn on the asked model, like the usage buckets do: a helper model first and the asked one second still gives Opus the turn', () => {
+  const [models, turns] = byModel({ breakdown: [{ served: 'claude-haiku-5-5', input: 20, output: 5 }, { asked: 'claude-opus-5-5', served: 'claude-opus-5-5', input: 100, output: 20 }] });
+  assert.deepEqual(models, { 'claude-haiku-5-5': [20, 5, 0, 0, 0], 'claude-opus-5-5': [100, 20, 0, 0, 1] });
+  assert.equal(turns, 1);
+  const body = lendingBody([fact({ usage: { breakdown: [{ served: 'claude-haiku-5-5', input: 20 }, { asked: 'claude-opus-5-5', served: 'claude-opus-5-5', input: 100 }] } })], map, { now: NOW });
+  assert.equal(summarizeLending([body], window).totals.in.turns, 1);
+});
+
+test('with a top-level asked, the turn goes to the heaviest breakdown item of that asked, else of that served or shown model; an asked nowhere in the breakdown adds a zero-token turn row', () => {
+  const heavy = { asked: 'claude-opus-5-5', breakdown: [{ asked: 'claude-opus-5-5', served: 'a-light', input: 1 }, { asked: 'claude-opus-5-5', served: 'z-heavy', input: 9 }, { served: 'claude-haiku-5-5', input: 50 }] };
+  assert.deepEqual(byModel(heavy), [{ 'a-light': [1, 0, 0, 0, 0], 'z-heavy': [9, 0, 0, 0, 1], 'claude-haiku-5-5': [50, 0, 0, 0, 0] }, 1]);
+  const served = { asked: 'gpt-6-sol', breakdown: [{ served: 'claude-haiku-5-5', input: 50 }, { served: 'gpt-6-sol', input: 1 }] };
+  assert.deepEqual(byModel(served), [{ 'claude-haiku-5-5': [50, 0, 0, 0, 0], 'gpt-6-sol': [1, 0, 0, 0, 1] }, 1]);
+  const missing = { asked: 'claude-opus-5-5', breakdown: [{ served: 'claude-haiku-5-5', input: 50 }, { served: 'claude-sonnet-5-5', input: 5 }] };
+  assert.deepEqual(byModel(missing), [{ 'claude-haiku-5-5': [50, 0, 0, 0, 0], 'claude-sonnet-5-5': [5, 0, 0, 0, 0], 'claude-opus-5-5': [0, 0, 0, 0, 1] }, 1]);
+});
+
+test('without any asked the heaviest item gets the turn, ties by model name, all-zero falls back to the first; items of one shown model add up and count the turn once', () => {
+  assert.deepEqual(byModel({ breakdown: [{ served: 'light', input: 1 }, { served: 'heavy', input: 9 }] }), [{ light: [1, 0, 0, 0, 0], heavy: [9, 0, 0, 0, 1] }, 1]);
+  assert.deepEqual(byModel({ breakdown: [{ served: 'b-model', input: 5 }, { served: 'a-model', output: 5 }] }), [{ 'b-model': [5, 0, 0, 0, 0], 'a-model': [0, 5, 0, 0, 1] }, 1]);
+  assert.deepEqual(byModel({ breakdown: [{ served: 'second' }, { served: 'first' }] }), [{ second: [0, 0, 0, 0, 1], first: [0, 0, 0, 0, 0] }, 1]);
+  assert.deepEqual(byModel({ breakdown: [{ asked: 'claude-opus-5-5', served: 'claude-opus-5-5', input: 3 }, { served: 'claude-opus-5-5', input: 4, cacheRead: 1 }, { served: 'claude-haiku-5-5', input: 1 }] }),
+    [{ 'claude-opus-5-5': [7, 0, 1, 0, 1], 'claude-haiku-5-5': [1, 0, 0, 0, 0] }, 1]);
 });
 
 test('many grants and hours are split into parts each within the limit, nothing dropped, and read back to the same totals', () => {

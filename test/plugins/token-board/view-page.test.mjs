@@ -660,6 +660,23 @@ test('借用：Agent 行有一项不够减（用量桶与执行记录对不齐�
   assert.deepEqual(page.all(n => n.attrs?.class === 'sect', opened).map(n => n.children[1].children.map(row => row.textContent)), [['claude50 · ≈ $0.05 · 1 回合']]);
 });
 
+test('借用：全是借来的、一轮含 Haiku 首项与 Opus asked 的多模型：Opus 与 Haiku 都拆出借用行，Agent 一节不残留裸 claude 行', async t => {
+  const row = (start, over) => ({ start, agent: 'claude', model: undefined, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0, ...over });
+  const mine = [row(DAY + 1000, { asked: 'claude-opus-5-5', served: null, turns: 1, reportedTurns: 1 }), row(DAY + 1000, { asked: 'claude-opus-5-5', served: 'claude-opus-5-5', input: 100, output: 20 }),
+    row(DAY + 1000, { served: 'claude-haiku-5-5', input: 20, output: 5 })];
+  const map = lendingMap([{ local: true, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: B, agent: 'claude', title: 'Claude', available: true }] } }]);
+  const [body] = lendingParts(lendingBody([{ providerId: RUNTIME, executionId: 'multi', authorizationId: 'a', startedAt: DAY + 1000, endedAt: DAY + 2000, state: 'completed',
+    usage: { breakdown: [{ served: 'claude-haiku-5-5', input: 20, output: 5 }, { asked: 'claude-opus-5-5', served: 'claude-opus-5-5', input: 100, output: 20 }] } }], map, { now: NOW }));
+  const entries = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mine }), { owner: X.id, location: X.name, local: true, id: 'lending-multi', version: '1', spec: { record: 'lending', body } }];
+  for (const [model, tokensText, turns] of [['Opus 5.5', '120', '1 回合'], ['Haiku 5.5', '25', '0 回合']]) {
+    const { page } = await open(t, entries);
+    headOf(page, model, page.all(n => n.attrs.class === 'models')[0]).fire('click');
+    const agents = sections(page)['Agent'];
+    assert.equal(agents.length, 1, `${model}：${agents.join('|')}`);
+    assert.ok(agents[0].startsWith('Claude') && agents[0].includes('借自') && agents[0].includes(tokensText) && agents[0].includes(turns), agents[0]);
+  }
+});
+
 test('借用：没读全、这个时间窗里又没有借用时，「我」卡片底部照样写明没读全', async t => {
   const map = lendingMap([]);
   const [body] = lendingParts(lendingBody([], map, { now: NOW, complete: false }));

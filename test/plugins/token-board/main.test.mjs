@@ -1037,7 +1037,7 @@ test('本机曲线每分钟重算一次，只查最近 48 小时的桶；日归�
   host.usage = [bucket(at, { input: 50 })];
   host.calls.length = 0;
   await host.curve();
-  const queries = host.calls.filter(([kind]) => kind === 'coda/usage@1');
+  const queries = host.calls.filter(([kind, operation]) => kind === 'coda/usage@1' && operation === 'buckets');
   assert.ok(queries.length >= 1 && queries.every(([, , input]) => input.from >= now - 48 * 3_600_000 && input.to <= now + 1), '只查最近 48 小时');
   assert.equal(slotsTotal(host.usageRecords().find(spec => spec.kind === todayKind)), 156);
   assert.deepEqual(host.usageRecords().find(spec => spec.kind === dayKind), archive, '日归档要等 10 分钟的同步');
@@ -1967,4 +1967,87 @@ test('借用：执行记录太多没读全时照样汇总，记录标 incomplete
   assert.equal(part.spec.body.quotas[0].used, null);
   assert.equal(pages, 4000);
   deactivate();
+});
+
+// ——— 本机曲线与借用记录一起刷新 ———
+
+// 本机有一条借自好友的授权；executions 里的借用轮次与读 executions 的次数都从这里看。
+function borrowing(t) {
+  const PAL = `ed25519:${'1'.repeat(64)}`, RUNTIME = 'b0000000-0000-4000-8000-000000000001';
+  const host = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const run = i => ({ providerId: RUNTIME, executionId: `e-${i}`, authorizationId: 'a', startedAt: now - 3_600_000, endedAt: now - 3_590_000, state: 'completed', usage: { asked: 'claude-opus-5-5', input: 10 } });
+  host.executions = [run(1)];
+  host.lendingEntries = [{ local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: PAL, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
+  const rig = { host, run, reads: 0, turns: () => host.written.find(item => item.key === 'lending/0')?.spec.body.rows.reduce((sum, row) => sum + row[9], 0) };
+  const query = host.coda.query;
+  host.coda.query = async (ref, operation, ...rest) => { if (ref.kind === 'coda/usage@1' && operation === 'executions') rig.reads += 1; return query(ref, operation, ...rest); };
+  return rig;
+}
+
+test('曲线每分钟重算时本机用量有变化，就先读借用记录，最新曲线与借用记录在同一次 replace 里一起写进目录', async t => {
+  freeze(t);
+  const rig = borrowing(t), { host } = rig, at = startOfBucket(now);
+  activate(host.coda);
+  await host.boot();
+  assert.equal(rig.turns(), 1);
+  host.executions.push(rig.run(2));
+  host.usage = [bucket(at, { input: 50 })];
+  rig.reads = 0;
+  const before = host.replaces;
+  await host.curve();
+  assert.ok(rig.reads >= 1, '用量变了，借用记录跟着读');
+  assert.equal(host.replaces - before, 1, '曲线与借用记录是同一次 replace');
+  assert.equal(slotsTotal(host.usageRecords().find(spec => spec.kind === todayKind)), 156);
+  assert.equal(rig.turns(), 2);
+});
+
+test('曲线每分钟重算时本机用量没有变化（连续空闲、只有时钟走、读不到用量），不翻页读执行记录', async t => {
+  freeze(t);
+  const rig = borrowing(t), { host } = rig;
+  failUsage(host);
+  activate(host.coda);
+  await host.boot();
+  rig.reads = 0;
+  await host.curve();
+  await host.curve();
+  mock.timers.tick(31 * 60_000);          // 曲线窗口滚过一个槽，用量没有新增
+  host.executions.push(rig.run(2));
+  await host.curve();
+  host.usageFails = true;
+  await host.curve();
+  assert.equal(rig.reads, 0);
+  assert.equal(rig.turns(), 1);
+});
+
+test('10 分钟同步在曲线没变化时照样兜底刷新借用记录（迟到的回执、授权变动）', async t => {
+  freeze(t);
+  const rig = borrowing(t), { host } = rig;
+  activate(host.coda);
+  await host.boot();
+  host.executions.push(rig.run(2));
+  await host.curve();
+  assert.equal(rig.turns(), 1, '曲线没变化，借用记录等同步');
+  await host.sync();
+  assert.equal(rig.turns(), 2);
+});
+
+test('曲线触发的借用记录读取遇到瞬时错误：下一分钟没有新用量也重试，成功后写进目录，再下一分钟静止时不再扫库', async t => {
+  freeze(t);
+  const rig = borrowing(t), { host } = rig, at = startOfBucket(now);
+  activate(host.coda);
+  await host.boot();
+  host.executions.push(rig.run(2));
+  host.usage = [bucket(at, { input: 50 })];
+  host.executions = Object.assign(new Error('boom'), { code: 'internal' });
+  rig.reads = 0;
+  await host.curve();
+  assert.equal(rig.reads, 1, '用量变了，读借用记录，抛错');
+  assert.equal(rig.turns(), 1);
+  assert.equal(slotsTotal(host.usageRecords().find(spec => spec.kind === todayKind)), 156, '新曲线照样写');
+  host.executions = [rig.run(1), rig.run(2)];
+  await host.curve();
+  assert.equal(rig.reads, 2, '没有新用量，也补读一次');
+  assert.equal(rig.turns(), 2);
+  await host.curve();
+  assert.equal(rig.reads, 2, '读成功了，静止时不再扫库');
 });
