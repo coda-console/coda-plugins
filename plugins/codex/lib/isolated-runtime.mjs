@@ -58,7 +58,9 @@ export async function registerIsolated(coda, { platform = process.platform } = {
     });
     const bridge = bridges.find(entry => entry.local && entry.plugin === 'friends' && entry.owner === owner);
     if (!bridge) throw fail('service_unavailable', '好友桥暂不可用');
-    const policy = await coda.query({ kind: BRIDGE, id: bridge.id }, 'execution-grant', { target: id, participant, authorizationId });
+    const policy = await coda.query({ kind: BRIDGE, id: bridge.id }, 'execution-grant', { target: id, participant, authorizationId }).catch(error => {
+      throw error?.code === 'not_found' ? fail('service_unavailable', '好友桥暂不可用') : error;
+    });
     return policy && peer[policy.subject.kind] === policy.subject.key ? policy : null;
   }
 

@@ -34,6 +34,8 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     // Only the direct legacy route lacks a participant mapping. Its selector comes from the host's authenticated peer.
     const policy = await coda.query({ kind: BRIDGE, id: bridge.id }, 'execution-grant', {
       target: id, participant, authorizationId, ...(legacyMachine ? { legacyMachine } : {}),
+    }).catch(error => {
+      throw error?.code === 'not_found' ? fail('service_unavailable', '好友桥暂不可用') : error;
     });
     if (!policy) return null;
     return peer[policy.subject.kind] === policy.subject.key ? policy : null;

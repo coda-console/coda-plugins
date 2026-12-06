@@ -53,6 +53,11 @@ test('a missing Friends bridge is temporary, not a revoked grant', async t => {
   await assert.rejects(gone.admit(), { code: 'service_unavailable' });
 });
 
+test('a bridge record without its execution-grant handler yet is temporary, not a revoked grant', async t => {
+  const f = await admission(t, { bridges: [bridge], query: async () => { throw f.host.coda.error('not_found', '处理器尚未登记'); } });
+  await assert.rejects(f.admit(), { code: 'service_unavailable' });
+});
+
 test('temporary bridge errors propagate; only an explicit null or another subject revokes', async t => {
   let answer;
   const f = await admission(t, { bridges: [bridge], query: async () => { if (answer instanceof Error) throw answer; return answer; } });
