@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.28.3",
+  "version": "0.29.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -34,7 +34,9 @@
       "read"
     ],
     "coda/agent-runtime@1": ["runtime"],
-    "coda/agent@1": ["read"]
+    "coda/agent@1": ["read"],
+    "coda/agent-quota@1": ["read"],
+    "coda/resource@1": ["read"]
   },
   "optionalUses": {
     "claude/friend-runtime@1": ["session"],
@@ -348,7 +350,8 @@
             "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
             "runtime": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
             "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor","machine"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
-            "label": {"type":"string"}
+            "label": {"type":"string"},
+            "shareQuota": {"type":"boolean"}
           }, "required": ["grant", "agent", "runtime", "subject", "label"], "additionalProperties": false } }
         }, "additionalProperties": false },
         "operations": {
@@ -370,7 +373,8 @@
               "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor","machine"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
               "label": {"type":"string"},
-              "quota": {"type":["object","null"]}
+              "quota": {"type":["object","null"]},
+              "shareQuota": {"type":"boolean"}
             }, "required": ["agent","subject","grant"], "additionalProperties": false },
             "result": {"type":"object"}
           },
@@ -379,7 +383,8 @@
               "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "label": {"type":"string"},
-              "quota": {"type":["object","null"]}
+              "quota": {"type":["object","null"]},
+              "shareQuota": {"type":"boolean"}
             }, "required": ["agent","grant"], "additionalProperties": false },
             "result": {"type":"object"}
           },
@@ -513,6 +518,16 @@
               "additionalProperties": false
             }
           },
+          "quota-summary": {
+            "description": "好友读本机借出 Agent 的脱敏剩余套餐额度，只含各窗口的名称、剩余比例与重置时间。授权须开启 shareQuota，由持有机复验；不启动 Agent、不占轮次。",
+            "shape": "read",
+            "input": {
+              "type": "object",
+              "properties": { "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"} },
+              "required": ["grant"],
+              "additionalProperties": false
+            }
+          },
           "session-v2": { "shape": "http", "subprotocol": "coda-friend-session/2", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "mcp-local": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "file-out": {
@@ -546,7 +561,7 @@
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
       { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2"] }
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",

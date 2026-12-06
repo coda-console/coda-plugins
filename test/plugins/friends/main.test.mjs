@@ -42,7 +42,7 @@ test('activate registers the policy and sharing handlers, the gateway operations
   // 调用方转发 exec。好友桥保留出借流，隔离运行时网关只登记选路。
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
   assert.deepEqual(h.streams.sort(), [...six('friends/agent-bridge@1'), 'friends/agent-bridge@1/runtime-in', 'friends/agent-bridge@1/runtime-out', 'friends/agent-bridge@1/mcp-local',
-    'friends/agent-bridge@1/session-v2',
+    'friends/agent-bridge@1/session-v2', 'friends/agent-bridge@1/quota-summary',
     'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
   assert.deepEqual([...h.views.keys()], ['friends']);
 });
