@@ -1,6 +1,7 @@
 // 借用侧的好友额度：好友借给本机、且出借方开了 shareQuota 的 Agent，经认证的好友流读它脱敏后的剩余额度，缓存在内存里，
 // 发布成本机的 `coda/resource@1`（资源看板）并供好友页读（borrowed.list / borrowed.refresh）。
 // - 只对 shareQuota 的借入目标发请求；同一目标进行中的请求共用一个 Promise；自动（目录出现、轮后）的有最短冷却，手动（force）没有；每次请求有时限。
+//   自动刷新撞上冷却时不丢弃：按目标预约一次冷却到期后的补刷（同一目标只留一个，force、目标没了、close 都会清掉）。
 // - 缓存与 coda/agent-runtime-gateway@1 无关：额度更新不动目录的 catalogRevision。
 // - 目标从目录消失、关了分享、出借方答 forbidden / not_found：马上清掉读数并重投影。离线、超时：留着上次的读数与时刻，只标失败。
 // - 过了重置点的窗口一律是「未知」，不给 fraction；缓存里最早的未来重置点到了就重投影。
@@ -54,16 +55,21 @@ function valuesOf(entry, now) {
 
 /**
  * 资源看板上的「好友借用」：`targets` 是网关此刻的借入目标，`cache` 是目标 ID → 缓存项的 Map。纯函数。
- * 没有开了 shareQuota 的借入目标就没有记录。不写 identity、signIn、按钮。
+ * 只收开了 shareQuota 且有可展示窗口的目标（未读取、被拒、不提供额度、窗口为空的不占行；离线但留着上次窗口的照常显示）。
+ * 一条记录至多 50 个资源，多出来的按组拆成同名「好友借用」的记录（borrowed、borrowed-2……），不丢。不写 identity、signIn、按钮。
  */
 export function projectResourceRecords(targets, cache, now) {
-  const shared = (targets ?? []).filter(target => target.shareQuota === true);
-  if (!shared.length) return [];
-  const resources = shared.slice(0, MAX_RESOURCES).map(target => ({
-    name: text([target.friendName, target.label].filter(Boolean).join(' · ')) || '好友借用的 Agent',
-    values: valuesOf(cache.get(target.targetId), now).slice(0, MAX_VALUES), buttons: [],
-  }));
-  return [{ key: 'borrowed', spec: { type: 'borrowed', title: '好友借用', resources } }];
+  const shown = (targets ?? []).filter(target => target.shareQuota === true && cache.get(target.targetId)?.windows?.length);
+  const records = [];
+  for (let from = 0; from < shown.length; from += MAX_RESOURCES) {
+    const resources = shown.slice(from, from + MAX_RESOURCES).map(target => ({
+      name: text([target.friendName, target.label].filter(Boolean).join(' · ')) || '好友借用的 Agent',
+      values: valuesOf(cache.get(target.targetId), now).slice(0, MAX_VALUES), buttons: [],
+    }));
+    const key = from ? `borrowed-${from / MAX_RESOURCES + 1}` : 'borrowed';
+    records.push({ key, spec: { type: key, title: '好友借用', resources } });
+  }
+  return records;
 }
 
 /**
@@ -71,7 +77,7 @@ export function projectResourceRecords(targets, cache, now) {
  */
 export function createBorrowedQuota(coda, { targets, timers = globalThis, now = Date.now, timeoutMs = TIMEOUT_MS, cooldownMs = COOLDOWN_MS,
   log = message => console.error(message) }) {
-  const cache = new Map(), inflight = new Map(), attempted = new Map(), seen = new Set();
+  const cache = new Map(), inflight = new Map(), attempted = new Map(), later = new Map(), seen = new Set(), startedAt = now();
   let stopped = false, expiry = null, written = null, chain = Promise.resolve(), scanning = null, baselined = false;
   const shared = () => (targets() ?? []).filter(target => target.shareQuota === true);
   const find = id => shared().find(target => target.targetId === id);
@@ -122,6 +128,11 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
     try { return await Promise.race([running, cut]); } finally { timers.clearTimeout(request.timer); }
   }
 
+  function clearLater(id) {
+    timers.clearTimeout(later.get(id));
+    later.delete(id);
+  }
+
   // 取消进行中的请求并从表里拿掉：它的结果不会再写缓存。
   function cancel(id) {
     const request = inflight.get(id);
@@ -145,6 +156,7 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
     }
     // 读的这段时间里被取消了（目标没了、关了分享、关闭）：读数作废。
     if (stopped || inflight.get(target.targetId) !== request) return null;
+    if (entry.status === 'denied') clearLater(target.targetId);
     cache.set(target.targetId, entry);
     await changed();
     return entry;
@@ -154,8 +166,16 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
   function refreshTarget(id, force) {
     const target = find(id);
     if (!target) return Promise.resolve(null);
+    if (force) clearLater(id);
     if (inflight.has(id)) return inflight.get(id).promise;
-    if (!force && now() - (attempted.get(id) ?? -Infinity) < cooldownMs) return Promise.resolve(cache.get(id) ?? null);
+    if (!force && now() - (attempted.get(id) ?? -Infinity) < cooldownMs) {
+      if (!later.has(id)) {
+        const timer = timers.setTimeout(() => { later.delete(id); refreshTarget(id, false); }, attempted.get(id) + cooldownMs - now());
+        timer?.unref?.();
+        later.set(id, timer);
+      }
+      return Promise.resolve(cache.get(id) ?? null);
+    }
     attempted.set(id, now());
     const request = { controller: new AbortController(), timer: null };
     inflight.set(id, request);
@@ -181,9 +201,10 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
   // 目录换了：不在目录里、或没开分享的目标，读数马上清掉并重投影；新出现的目标读一次。
   function sync() {
     const live = new Set(shared().map(target => target.targetId));
-    for (const id of new Set([...cache.keys(), ...attempted.keys(), ...inflight.keys()])) {
+    for (const id of new Set([...cache.keys(), ...attempted.keys(), ...inflight.keys(), ...later.keys()])) {
       if (live.has(id)) continue;
       cancel(id);
+      clearLater(id);
       cache.delete(id);
       attempted.delete(id);
     }
@@ -191,7 +212,7 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
     for (const id of live) if (!cache.has(id)) refreshTarget(id, false);
   }
 
-  // 本机的借用执行记录：第一次只记下已有的终态作基线，之后新出现的终态执行对上哪个目标，就按冷却读哪个目标。读不出来就跳过。
+  // 本机的借用执行记录：第一次只把模块启动前结束的终态作基线，之后（以及启动后才结束的）新出现的终态执行对上哪个目标，就按冷却读哪个目标。读不出来就跳过。
   function scan() {
     if (scanning) return scanning;
     scanning = (async () => {
@@ -211,9 +232,9 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
         const key = `${fact?.providerId}\0${fact?.executionId}`;
         if (!TERMINAL.has(fact?.state) || seen.has(key)) continue;
         seen.add(key);
-        fresh.push(fact);
+        if (baselined || fact.endedAt >= startedAt) fresh.push(fact);
       }
-      if (!baselined) { baselined = true; return; }
+      baselined = true;
       await Promise.all(shared().filter(target => fresh.some(fact => fact.providerId === target.providerId && fact.authorizationId === target.grant))
         .map(target => refreshTarget(target.targetId, false)));
     })().finally(() => { scanning = null; });
@@ -225,6 +246,7 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
     close() {
       stopped = true;
       for (const id of [...inflight.keys()]) cancel(id);
+      for (const id of [...later.keys()]) clearLater(id);
       timers.clearTimeout(expiry);
       expiry = null;
     },

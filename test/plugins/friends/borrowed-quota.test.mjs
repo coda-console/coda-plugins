@@ -141,7 +141,8 @@ test('an unreachable friend keeps the last reading and its time with the failure
 
   const fresh = rig({ answers: [coded('timeout')] });
   await fresh.quota.refresh({ force: true });
-  assert.deepEqual(valuesOf(fresh), [{ label: '额度', value: '暂时读不到：好友离线或超时' }]);
+  assert.equal(fresh.quota.list()[0].quota.status, 'failed');
+  assert.deepEqual(lastRecords(fresh), [], '从没读到过数据的不占看板');
 });
 
 test('forbidden and not_found from the lender clear the reading at once and republish', async () => {
@@ -152,7 +153,7 @@ test('forbidden and not_found from the lender clear the reading at once and repu
     await h.quota.refresh({ force: true });
     const { quota } = h.quota.list()[0];
     assert.deepEqual([quota.status, quota.windows, quota.observedAt], ['denied', [], undefined], code);
-    assert.deepEqual(valuesOf(h), [{ label: '额度', value: '出借方没有开放额度' }]);
+    assert.deepEqual(lastRecords(h), [], '被拒的不留在看板上');
   }
   const status = rig({ answers: [new Response('no', { status: 403 })] });
   await status.quota.refresh({ force: true });
@@ -254,10 +255,74 @@ test('the executions of this machine: the first scan only takes the baseline; a 
   await h.time.advance(COOLDOWN_MS);
   await h.quota.scan();
   assert.equal(h.opened.length, 2);
+  assert.equal(h.opened.length, 2, '冷却内的 e5 到期后补刷了一次');
   facts.push(fact('e7', 'completed', { providerId: 'other-runtime' }), fact('e8', 'running'));
   await h.time.advance(COOLDOWN_MS);
   await h.quota.scan();
-  assert.equal(h.opened.length, 2, '别的运行时、没结束的不算');
+  assert.equal(h.opened.length, 3, 'e6 撞冷却，到期补刷一次');
+  await h.time.advance(COOLDOWN_MS);
+  await h.quota.scan();
+  assert.equal(h.opened.length, 3, '别的运行时、没结束的不算');
+});
+
+test('an execution that ended after the module started but before the first scan refreshes its target instead of being swallowed into the baseline', async () => {
+  const h = rig({ answers: [summary([five(iso(START + 5 * HOUR))])] });
+  const fact = (executionId, endedAt) => ({ providerId: RUNTIME, executionId, authorizationId: GRANT, state: 'completed', endedAt });
+  h.executions = () => ({ facts: [fact('old', START - 1000), fact('new', START + 1000)], more: false });
+  await h.time.advance(2000);
+  await h.quota.scan();
+  assert.equal(h.opened.length, 1, '启动后结束的算新，启动前的才是基线');
+  await h.time.advance(COOLDOWN_MS);
+  await h.quota.scan();
+  assert.equal(h.opened.length, 1, '都已记下，不再重复刷');
+  const baseline = rig({ answers: [summary([five(iso(START + 5 * HOUR))])] });
+  baseline.executions = () => ({ facts: [fact('old', START - 1000)], more: false });
+  await baseline.quota.scan();
+  assert.equal(baseline.opened.length, 0);
+});
+
+test('a refresh that hits the cooldown is made once when it ends, one timer per target; force, a revoked target and close clear it', async () => {
+  const fact = (executionId, more = {}) => ({ providerId: RUNTIME, executionId, authorizationId: GRANT, state: 'completed', ...more });
+  const make = async () => {
+    const h = rig({ answers: [summary([{ label: '5 小时', remainingFraction: 0.4 }])] });
+    let facts = [];
+    h.executions = () => ({ facts, more: false });
+    h.finish = id => { facts = [...facts, fact(id, { endedAt: h.time.now() })]; return h.quota.scan(); };
+    await h.quota.scan();
+    await h.quota.refresh({ force: true });
+    return h;
+  };
+  const h = await make();
+  assert.equal(h.time.pending.size, 0);
+  await h.time.advance(5000);
+  await h.finish('e1');
+  await h.finish('e2');
+  assert.equal(h.opened.length, 1);
+  assert.equal(h.time.pending.size, 1, '同一目标只留一个');
+  await h.time.advance(COOLDOWN_MS - 5000 - 1);
+  assert.equal(h.opened.length, 1);
+  await h.time.advance(1);
+  assert.equal(h.opened.length, 2, '冷却到期补刷一次');
+  assert.equal(h.time.pending.size, 0);
+
+  const forced = await make();
+  await forced.finish('e1');
+  await forced.quota.refresh({ force: true });
+  assert.equal(forced.time.pending.size, 0, '手动刷新取消补刷');
+
+  const revoked = await make();
+  await revoked.finish('e1');
+  assert.equal(revoked.time.pending.size, 1);
+  revoked.targets = [target({ shareQuota: false })];
+  revoked.quota.sync();
+  assert.equal(revoked.time.pending.size, 0, '撤权清掉补刷');
+  await revoked.time.advance(COOLDOWN_MS);
+  assert.equal(revoked.opened.length, 1);
+
+  const closed = await make();
+  await closed.finish('e1');
+  closed.quota.close();
+  assert.equal(closed.time.pending.size, 0, 'close 清掉补刷');
 });
 
 test('a failing executions query is skipped quietly and keeps the baseline for the next scan; with no shared target nothing is queried', async () => {
@@ -273,25 +338,39 @@ test('a failing executions query is skipped quietly and keeps the baseline for t
   assert.deepEqual(none.queries, []);
 });
 
-test('the projection: nothing without a shared target, one group without identity, sign-in or buttons, within the record limits', () => {
+test('the projection: only shared targets with windows take a row, one group without identity, sign-in or buttons, within the record limits', () => {
   assert.deepEqual(projectResourceRecords([], new Map(), START), []);
-  assert.deepEqual(projectResourceRecords([target({ shareQuota: false })], new Map(), START), []);
-  const targets = [target({ friendName: '长'.repeat(100) }), ...[2, 3, 4, 5].map(i => target({ targetId: `target-${i}` }))];
+  assert.deepEqual(projectResourceRecords([target({ shareQuota: false })], new Map([['target-1', { status: 'ok', windows: [{ label: 'a', remainingFraction: 0.5 }] }]]), START), []);
+  assert.deepEqual(projectResourceRecords([target()], new Map(), START), [], '没读过的目标不占行');
+  const targets = [target({ friendName: '长'.repeat(100) }), ...[2, 3, 4, 5, 6].map(i => target({ targetId: `target-${i}` }))];
   const cache = new Map([['target-1', { status: 'ok', windows: Array.from({ length: 8 }, (_, i) => ({ label: `窗口${i}`, remainingFraction: 0.25 })), fetchedAt: START, error: { code: 'offline', at: START } }],
-    ['target-2', { status: 'denied', windows: [] }], ['target-3', { status: 'unavailable', reason: 'ambiguous', windows: [] }],
-    ['target-4', { status: 'failed', windows: [], error: { code: 'timeout', at: START } }]]);
+    ['target-2', { status: 'denied', windows: [] }], ['target-3', { status: 'unavailable', reason: 'unsupported', windows: [] }],
+    ['target-4', { status: 'failed', windows: [], error: { code: 'timeout', at: START } }],
+    ['target-5', { status: 'ok', windows: [{ label: '5 小时', remainingFraction: 0.4 }], error: { code: 'offline', at: START } }]]);
   const records = projectResourceRecords(targets, cache, START);
   assert.equal(resourceRecordsProblem(records), null);
   assert.deepEqual(Object.keys(records[0]), ['key', 'spec']);
+  assert.equal(records.length, 1);
   assert.deepEqual([records[0].key, records[0].spec.type, records[0].spec.title], ['borrowed', 'borrowed', '好友借用']);
+  assert.equal(records[0].spec.resources.length, 2, '被拒、不支持、没读到、没读过的不占行；离线但留着上次窗口的照常显示');
   for (const resource of records[0].spec.resources) {
     assert.deepEqual(Object.keys(resource).sort(), ['buttons', 'name', 'values']);
     assert.deepEqual(resource.buttons, []);
     assert.ok(resource.values.length >= 1 && resource.values.length <= 8 && [...resource.name].length <= 80);
   }
   assert.equal(records[0].spec.resources[0].values.length, 8, '读数满格时失败标记占最后一格');
-  assert.deepEqual(records[0].spec.resources.slice(1).map(one => one.values[0].value), ['出借方没有开放额度', '出借方有多个账号，无法确定额度', '暂时读不到：好友离线或超时', '尚未读取']);
+  assert.deepEqual(records[0].spec.resources[1].values.map(one => one.value), ['剩余 40%', '暂时读不到，显示上次读数']);
   assert.ok(!JSON.stringify(records).includes('identity') && !JSON.stringify(records).includes('signIn'));
+});
+
+test('more than 50 targets with data are split into same-titled records of at most 50 resources, and the 51st is not dropped', () => {
+  const targets = Array.from({ length: 121 }, (_, i) => target({ targetId: `t-${i}`, label: `Agent ${i}` }));
+  const cache = new Map(targets.map(one => [one.targetId, { status: 'ok', windows: [{ label: '5 小时', remainingFraction: 0.4 }] }]));
+  const records = projectResourceRecords(targets, cache, START);
+  assert.equal(resourceRecordsProblem(records), null);
+  assert.deepEqual(records.map(one => [one.key, one.spec.title, one.spec.resources.length]), [['borrowed', '好友借用', 50], ['borrowed-2', '好友借用', 50], ['borrowed-3', '好友借用', 21]]);
+  assert.equal(records[1].spec.resources[0].name, '小明 · Agent 50');
+  assert.equal(records.flatMap(one => one.spec.resources).at(-1).name, '小明 · Agent 120');
 });
 
 test('what a friend answers is cleaned before it is kept: bad labels, fractions and times are dropped, nothing else is kept', async () => {

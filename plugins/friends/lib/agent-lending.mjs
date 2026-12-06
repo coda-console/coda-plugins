@@ -646,7 +646,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     // 自身桥的普通好友入站不带 rootAuthor，由宿主重新验签后交给同一处理函数。
     if (row.revokedAt === undefined && row.subject?.kind === 'rootAuthor' && caller.friend && !caller.friend.rootAuthor) return forward(bridgeId, owner);
     const record = row.revokedAt === undefined && row.shareQuota === true && matchesAgentSubject(row, caller) ? await agentRecord(row.agent) : null;
-    const me = record && await identity();
+    const me = record && await identity({ strict: true });
     if (!record || !native(record) || stopped || row.holder.machine !== me.machine
       || !caller.delegatedFriend && agentSubject(row).kind === 'machine' && !me.bound.has(friend)) throw refused();
     return new Response(JSON.stringify(await readQuotaSummary(coda, record.spec.plugin, now())), { headers: { 'content-type': 'application/json' } });

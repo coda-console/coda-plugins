@@ -861,14 +861,14 @@ function lendBlock(m, row) {
 const QUOTA_REASON = { empty: '暂无可分享额度', expired: '已过期，刷新后更新', ambiguous: '出借方有多个账号，无法确定额度', error: '出借方读取额度出错', unsupported: '这个 Agent 不提供额度' };
 const ownsBorrowed = (row, friend) => friend === row.author || friendMachines(row).has(friend);
 const borrowedOf = (sh, row) => (sh.borrowed ?? []).filter(t => ownsBorrowed(row, t.friend));
-// 只读模块里已有的缓存（打开详情、详情开着时定时重读）；`auto`：开了分享却还没读过的目标顺带后台读一次（按模块的冷却），不挡详情首屏。
+// 只读模块里已有的缓存（打开详情、详情开着时定时重读）；`auto`：开了分享的目标顺带后台读一次（旧读数、上次失败的也刷；冷却与并发去重由模块管），不挡详情首屏。
 async function readBorrowed(m, auto = true) {
   const sh = shareOf(m), d = state.detail;
   try {
     const { targets } = await ask(m, 'borrowed.list');
     if (state.detail !== d) return;
     Object.assign(sh, { borrowed: targets, borrowedProblem: null });
-    if (auto) for (const t of borrowedOf(sh, detailRow())) if (t.shareQuota && !t.quota) refreshBorrowed(m, t.targetId, false);
+    if (auto) for (const t of borrowedOf(sh, detailRow())) if (t.shareQuota) refreshBorrowed(m, t.targetId, false);
   } catch (e) { if (state.detail === d) sh.borrowedProblem = `读不到借入的 Agent：${e.message}`; }
   draw();
 }

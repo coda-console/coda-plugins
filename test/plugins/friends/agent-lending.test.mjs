@@ -1287,6 +1287,16 @@ test('quota-summary answers a friend machine its own grant with the redacted win
   assert.deepEqual(h.lend.opened, []);
 });
 
+test('quota-summary on an Accord the holder cannot read answers a transient error, not forbidden, so the borrower keeps its last reading', async t => {
+  const h = await lentQuota(t);
+  const { grant } = await h.self['agents.grant']({ subject: { kind: 'machine', key: F1M }, agent: AGY, shareQuota: true });
+  const read = h.accord.get;
+  h.accord.get = async () => { throw fail('service_unavailable', 'Accord 读失败'); };
+  await assert.rejects(h.open('quota-summary', { grant }, { machine: F1M }), { code: 'service_unavailable' });
+  h.accord.get = read;
+  assert.equal((await summaryOf(await h.open('quota-summary', { grant }, { machine: F1M }))).status, 'ok');
+});
+
 test('quota-summary for a root identity: a plain friend call is re-delegated on this machine, and the delegated call is checked again here', async t => {
   const h = await lentQuota(t);
   const root = { kind: 'rootAuthor', key: F1 };

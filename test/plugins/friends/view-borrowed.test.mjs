@@ -158,16 +158,16 @@ test('refresh asks the module for that target with force, is disabled while it r
   const wait = deferred();
   let reading = SHARED;
   const { page, log } = await open(t, { ...borrowed([{ ...SHARED, quota: quotaOf({ windows: [{ label: '5 小时', remainingFraction: 0.42 }] }) }]),
-    'borrowed.refresh': async () => { const next = await wait.promise; return { targets: [next], records: [] }; } });
+    'borrowed.refresh': async msg => { if (!msg.force) return { targets: [{ ...SHARED, quota: quotaOf({ windows: [{ label: '5 小时', remainingFraction: 0.42 }] }) }], records: [] }; const next = await wait.promise; return { targets: [next], records: [] }; } });
   const detail = await openFriend(page, FRIEND);
   buttonIn(page, borrowRows(page, detail)[0], '刷新').fire('click');
   await flush();
-  assert.deepEqual(sentOf(log, 'borrowed.refresh').map(s => [s.msg.targetId, s.msg.force, s.machine]), [['t2', true, 'a']]);
+  assert.deepEqual(sentOf(log, 'borrowed.refresh').map(s => [s.msg.targetId, s.msg.force, s.machine]), [['t2', false, 'a'], ['t2', true, 'a']]);
   const busy = buttonIn(page, borrowRows(page, detail)[0], '刷新中…');
   assert.ok(busy && 'disabled' in busy.attrs);
   busy.fire('click');
   await flush();
-  assert.equal(sentOf(log, 'borrowed.refresh').length, 1);
+  assert.equal(sentOf(log, 'borrowed.refresh').length, 2);
   reading = { ...SHARED, quota: quotaOf({ windows: [{ label: '5 小时', remainingFraction: 0.8 }] }) };
   wait.resolve(reading);
   await flush();
@@ -197,6 +197,16 @@ test('opening the detail reads shared targets that were never observed in the ba
   assert.ok(borrowRows(page, detail)[0].textContent.includes('剩余 30%'));
 });
 
+test('reopening the detail refreshes shared targets that already have an old reading or a failed one, without force, and shows the update', async t => {
+  const old = quotaOf({ windows: [{ label: '5 小时', remainingFraction: 0.42 }] });
+  const failed = quotaOf({ status: 'failed', windows: [], error: { code: 'offline', at: 1 } });
+  const { page, log } = await open(t, { ...borrowed([{ ...SHARED, quota: old }, { ...SHARED, targetId: 't5', quota: failed }, { ...SHARED, targetId: 'o1', friend: OTHER, quota: old }]),
+    'borrowed.refresh': msg => ({ targets: [{ ...SHARED, targetId: msg.targetId, quota: quotaOf({ windows: [{ label: '5 小时', remainingFraction: msg.targetId === 't2' ? 0.9 : 0.7 }] }) }], records: [] }) });
+  const detail = await openFriend(page, FRIEND);
+  assert.deepEqual(sentOf(log, 'borrowed.refresh').map(s => [s.msg.targetId, s.msg.force]), [['t2', false], ['t5', false]]);
+  assert.ok(detail.textContent.includes('剩余 70%') || detail.textContent.includes('剩余 90%'));
+});
+
 test('answers that arrive after the detail was closed or switched to another friend are dropped: the new friend\'s block never shows the old one\'s targets, and a late failure writes nothing', async t => {
   const first = deferred(), second = deferred();
   const lists = [first, second];
@@ -223,9 +233,7 @@ test('a refresh that fails after the detail was closed and reopened writes no fa
   const late = deferred();
   const { page, log } = await open(t, { ...borrowed([{ ...SHARED, quota: quotaOf({ windows: [{ label: '5 小时', remainingFraction: 0.5 }] }) }]), 'borrowed.refresh': () => late.promise });
   const first = await openFriend(page, FRIEND);
-  buttonIn(page, borrowRows(page, first)[0], '刷新').fire('click');
-  await flush();
-  assert.equal(sentOf(log, 'borrowed.refresh').length, 1);
+  assert.equal(sentOf(log, 'borrowed.refresh').length, 1, 'the on-open refresh is the one in flight');
   buttonIn(page, first, '完成').fire('click');
   const again = await openFriend(page, FRIEND);
   late.reject(new Error('好友桥不可用'));
@@ -247,7 +255,7 @@ test('a window whose reset point has passed is shown as unknown with no bar, eve
   for (const fn of page.intervals) await fn();
   await flush();
   assert.ok(sentOf(log, 'borrowed.list').length > reads, 'the cache was read again');
-  assert.equal(sentOf(log, 'borrowed.refresh').length, 0, 'no remote refresh');
+  assert.equal(sentOf(log, 'borrowed.refresh').length, 1, 'only the on-open refresh; the re-read sends none');
   assert.equal(bars(page, detail).length, 0);
   assert.ok(borrowRows(page, detail)[0].textContent.includes('未知') && !detail.textContent.includes('剩余 42%') && !detail.textContent.includes('剩余 0%'));
 });
