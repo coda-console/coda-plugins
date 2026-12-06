@@ -566,3 +566,113 @@ test('昵称节点只认字符串形式的合法公钥：合法公钥套样式�
   assert.equal(style([GOLD]), undefined);
   assert.equal(style('ed25519:xyz'), undefined);
 });
+
+// ——— 和好友之间的借用 ———
+const { lendingBody, lendingMap, lendingParts } = await import('../../../plugins/token-board/lib/lending.mjs');
+const RUNTIME = 'b0000000-0000-4000-8000-000000000001', MINE = 'c0000000-0000-4000-8000-000000000002';
+let lendingCount = 0;
+// X 上的借用：借 B 的 Claude（agent claude，opus，500 Token、2 回合），借给 B 的 Codex（agent claude，opus，200 Token、1 回合，额度 20 轮、累计 100 轮）。
+function lendingOfX({ complete = true, lent = 200 } = {}) {
+  const map = lendingMap([{ local: true, status: {
+    lent: [{ authorizationId: 'g-1', friend: B, subject: 'rootAuthor', agent: 'x', agentId: 'claude', title: 'Codex', quota: { from: DAY, to: DAY + 7 * 86_400_000, limit: 20, totalLimit: 100 } }],
+    borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: B, agent: 'claude', title: 'Claude', available: true }] } }]);
+  const fact = over => ({ providerId: RUNTIME, executionId: `e-${++lendingCount}`, authorizationId: 'a', startedAt: DAY + 1000, endedAt: DAY + 2000, state: 'completed',
+    usage: { asked: 'opus', input: 250 }, ...over });
+  const [body] = lendingParts(lendingBody([fact(), fact(), fact({ providerId: MINE, authorizationId: 'g-1', usage: { asked: 'opus', input: lent } })], map, { now: NOW, complete }));
+  return { owner: X.id, location: X.name, local: true, id: `lending-x-${lendingCount}`, version: '1', spec: { record: 'lending', body } };
+}
+
+test('借用：「我」卡片底部一行借入、借出；展开好友那行按授权列我和 TA 之间的（带额度条），展开「我」那行按好友列；合计不变', async t => {
+  const { page } = await open(t, friendsOf(lendingOfX()));
+  assert.deepEqual(texts(page, 'mine-lend num'), ['借自 1 位好友 500（已计入）借给 1 位好友 200（计入好友）']);
+  const rows = page.all(n => n.attrs?.class?.startsWith('row'));
+  assert.ok(rows[0].textContent.includes('1.30K'), '我的合计不因借用改变');
+  rows[1].children[0].fire('click');
+  const friendBlock = page.all(n => n.attrs?.class === 'lend')[0];
+  const lines = page.all(n => n.attrs?.class === 'lend-row', friendBlock).map(n => n.textContent);
+  assert.equal(lines.length, 2);
+  assert.ok(lines[0].startsWith('TA 借给我') && lines[0].includes('500') && lines[0].includes('2 回合') && lines[0].includes('Claude'));
+  assert.ok(lines[1].startsWith('我借给 TA') && lines[1].includes('200') && lines[1].includes('额度 1/20 轮') && lines[1].includes('累计 1/100 轮'), lines[1]);
+  assert.equal(page.all(n => n.attrs?.class === 'qbar', friendBlock).length, 1);
+  assert.match(friendBlock.textContent, /TA 借给我的记在我名下/);
+  rows[0].children[0].fire('click');
+  const mineBlock = page.all(n => n.attrs?.class === 'lend')[0];
+  assert.deepEqual(page.all(n => n.attrs?.class?.startsWith('dir'), mineBlock).map(n => n.textContent.split(' ')[0]), ['借自', '借给']);
+});
+
+test('借用：型号明细把借用的部分从原 Agent 行里拆出来，两行合计等于原小计；榜单上「我」那行不拆', async t => {
+  const { page } = await open(t, friendsOf(lendingOfX()));
+  // 「我」卡片：opus 1.00K（X 的 1000 加上 Y 的 300 之外，X 上 claude 的 1000 里有 500 是借来的）。
+  headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  const agents = sections(page)['Agent'];
+  assert.equal(agents.length, 2, agents.join('|'));
+  assert.ok(agents[0].startsWith('claude800'), agents[0]);
+  assert.ok(agents[1].startsWith('Claude') && agents[1].includes('借自') && agents[1].includes('500'), agents[1]);
+  // 好友 B 那行：TA 的 opus 只有 50，不够拆出借我的 200，就不列借用行，原小计不变。
+  const rows = page.all(n => n.attrs?.class?.startsWith('row'));
+  rows[1].children[0].fire('click');
+  const friend = page.all(n => n.attrs.class === 'detail')[0];
+  headOf(page, 'opus', friend).fire('click');
+  const opened = page.all(n => n.attrs.class === 'detail')[0];   // 点开后整页重画，重新取
+  const friendAgents = page.all(n => n.attrs?.class === 'sect', opened).map(n => n.children[1].children.map(row => row.textContent));
+  assert.deepEqual(friendAgents, [['claude50 · ≈ $0.05 · 1 回合']]);
+});
+
+test('借用：好友那行的型号明细拆出 TA 借我的，两行合计等于 TA 原来的小计', async t => {
+  const { page } = await open(t, friendsOf(lendingOfX({ lent: 30 })));
+  page.all(n => n.attrs?.class?.startsWith('row'))[1].children[0].fire('click');
+  headOf(page, 'opus', page.all(n => n.attrs.class === 'detail')[0]).fire('click');
+  const opened = page.all(n => n.attrs.class === 'detail')[0];
+  const agents = page.all(n => n.attrs?.class === 'sect', opened).map(n => n.children[1].children.map(row => row.textContent))[0];
+  assert.equal(agents.length, 2, agents.join('|'));
+  assert.ok(agents[0].startsWith('claude20 · ') && agents[0].includes('0 回合'), agents[0]);
+  assert.ok(agents[1].startsWith('Codex') && agents[1].includes('借自我') && agents[1].includes('30 · ') && agents[1].includes('1 回合'), agents[1]);
+});
+
+test('借用：执行记录没读全时写明数字可能偏少，额度读数写「?」、不画额度条', async t => {
+  const { page } = await open(t, friendsOf(lendingOfX({ complete: false })));
+  assert.match(texts(page, 'mine-lend num')[0], /没读全/);
+  page.all(n => n.attrs?.class?.startsWith('row'))[1].children[0].fire('click');
+  const block = page.all(n => n.attrs?.class === 'lend')[0];
+  assert.match(block.textContent, /额度 \?\/20 轮/);
+  assert.equal(page.all(n => n.attrs?.class === 'qbar', block).length, 0);
+});
+
+test('借用：两个本人身份时榜单上「我」那行不列借用，按好友的明细在「我」卡片底部点开看', async t => {
+  const { page } = await open(t, [...friendsOf(lendingOfX()), stateOf(Y, { author: C, friends: [B] }), ...usageOf(Y, { author: C, sourceId: 'y2', buckets: [bucket(DAY + 2500, 10)] })]);
+  assert.equal(page.all(n => n.attrs?.class === 'row me').length, 2, '两个本人身份');
+  for (let i = 0; i < 2; i++) page.all(n => n.attrs?.class === 'row me')[i].children[0].fire('click');
+  assert.equal(page.all(n => n.attrs?.class === 'detail').length, 2);
+  assert.equal(page.all(n => n.attrs?.class === 'lend').length, 0, '分不出归哪个本人身份，「我」那几行不列');
+  page.all(n => n.tag === 'button' && n.attrs?.class === 'mine-lend num')[0].fire('click');
+  const open_ = page.all(n => n.attrs?.class === 'lend open')[0];
+  assert.deepEqual(page.all(n => n.attrs?.class?.startsWith('dir'), open_).map(n => n.textContent.split(' ')[0]), ['借自', '借给']);
+});
+
+test('借用：Agent 行有一项不够减（用量桶与执行记录对不齐）就不拆，原小计原样', async t => {
+  // B 的 opus 只有输入 50；借我的那一轮报了 30 输出：输出那一项不够减，不拆。
+  const map = lendingMap([{ local: true, status: { lent: [{ authorizationId: 'g-1', friend: B, subject: 'rootAuthor', agent: 'x', agentId: 'claude', title: 'Codex' }], borrowed: [] } }]);
+  const [body] = lendingParts(lendingBody([{ providerId: MINE, executionId: 'odd', authorizationId: 'g-1', startedAt: DAY + 1000, endedAt: DAY + 2000, state: 'completed', usage: { asked: 'opus', output: 30 } }], map, { now: NOW }));
+  const { page } = await open(t, friendsOf({ owner: X.id, location: X.name, local: true, id: 'lending-odd', version: '1', spec: { record: 'lending', body } }));
+  page.all(n => n.attrs?.class?.startsWith('row'))[1].children[0].fire('click');
+  headOf(page, 'opus', page.all(n => n.attrs.class === 'detail')[0]).fire('click');
+  const opened = page.all(n => n.attrs.class === 'detail')[0];
+  assert.deepEqual(page.all(n => n.attrs?.class === 'sect', opened).map(n => n.children[1].children.map(row => row.textContent)), [['claude50 · ≈ $0.05 · 1 回合']]);
+});
+
+test('借用：没读全、这个时间窗里又没有借用时，「我」卡片底部照样写明没读全', async t => {
+  const map = lendingMap([]);
+  const [body] = lendingParts(lendingBody([], map, { now: NOW, complete: false }));
+  const { page } = await open(t, friendsOf({ owner: X.id, location: X.name, local: true, id: 'lending-partial', version: '1', spec: { record: 'lending', body } }));
+  assert.match(texts(page, 'mine-lend num')[0], /没读全/);
+  for (const row of page.all(n => n.attrs?.class?.startsWith('row'))) row.children[0].fire('click');
+  assert.equal(page.all(n => n.attrs?.class === 'lend').length, 0);
+});
+
+test('借用：没有借用记录时页面和以前一样，没有借用块、没有小字、型号明细没有借用行', async t => {
+  const { page } = await open(t, friendsOf());
+  assert.deepEqual(texts(page, 'mine-lend num'), []);
+  for (const row of page.all(n => n.attrs?.class?.startsWith('row'))) row.children[0].fire('click');
+  assert.equal(page.all(n => n.attrs?.class === 'lend').length, 0);
+  assert.ok(!page.text().includes('借自') && !page.text().includes('借给'));
+});

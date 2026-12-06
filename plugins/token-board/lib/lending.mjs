@@ -1,0 +1,191 @@
+// 和好友之间互相借用 Agent 的用量：纯函数，模块与页面都加载它。
+// - 模块（main.mjs）把本机的借用执行记录（coda/usage@1 的 executions）对着好友插件的借用对照（friends/agent-lending@1）
+//   汇总成这台的 `lending` 记录（lendingBody，按大小切成几条 lendingParts）：只要对得上好友的，自己几台机器之间的直连借用对不上，不算；
+// - 页面把各台的 `lending` 记录按时间窗合起来（summarizeLending）。
+// 一律按授权分开：同一位好友、同一个 Agent 可以有几条授权（各自的展示名与额度），执行记录的 authorizationId 就是授权号。
+// 计数口径：Coda 的用量桶按会话所在机器记账，借来的轮次已算在借用方（用的人）名下、出借方的榜上不算；这里只是把其中借用的那部分标出来，
+// 不改任何人的合计。
+import { costOf } from './prices.mjs';
+import { DAY_MS, modelName } from './usage.mjs';
+
+export const LENDING_KIND = 'friends/agent-lending@1';
+export const LENDING_DAYS = 32;          // 盖住「近 30 天」
+export const PART_BYTES = 56 * 1024;     // 一条 lending 记录的上限（目录记录 64 KiB，含外壳）
+const HOUR_MS = 3_600_000;
+const COUNTS = ['input', 'output', 'cacheRead', 'cacheWrite'];
+const RAN = new Set(['completed', 'failed', 'cancelled', 'unknown', 'running', 'pending']);
+const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
+const ran = fact => fact && RAN.has(fact.state) && Number.isFinite(fact.startedAt);
+
+// 一次执行的用量按型号拆开：有 breakdown 的逐项，没有的整轮算一项；型号名同榜单（modelName），说不出型号的记 unknown。
+export function usageItems(usage) {
+  if (!usage || typeof usage !== 'object') return [];
+  const items = Array.isArray(usage.breakdown) ? usage.breakdown : [usage];
+  return items.filter(item => item && typeof item === 'object')
+    .map(item => ({ model: modelName(item) ?? 'unknown', ...Object.fromEntries(COUNTS.map(field => [field, count(item[field])])) }));
+}
+
+/**
+ * 借用对照：各台好友插件写的记录合起来。`lent` 按授权号（本机写的带 `here`：额度只由持有授权的这台算）；
+ * `borrowed` 按「出借方运行时 ID + 出借方授权号」，`byProvider` 按出借方运行时 ID（执行记录还没拿到授权号时用）。
+ */
+export function lendingMap(entries) {
+  const lent = new Map(), borrowed = new Map(), byProvider = new Map();
+  for (const entry of entries ?? []) {
+    for (const one of entry?.status?.lent ?? []) if (typeof one?.authorizationId === 'string' && typeof one.friend === 'string') lent.set(one.authorizationId, { ...one, here: entry.local === true });
+    for (const one of entry?.status?.borrowed ?? []) {
+      if (typeof one?.providerId !== 'string' || typeof one.authorizationId !== 'string' || typeof one.friend !== 'string') continue;
+      borrowed.set(`${one.providerId}\0${one.authorizationId}`, one);
+      byProvider.set(one.providerId, [...byProvider.get(one.providerId) ?? [], one]);
+    }
+  }
+  return { lent, borrowed, byProvider };
+}
+
+// 一次执行是哪个方向、哪位好友、哪条授权：出借方运行时对得上好友借给我的是借入，授权号对得上我借给好友的是借出，都对不上（自己几台机器之间）不算。
+// 借入的执行记录还没拿到授权号（或授权号不在对照里）时，同一个出借方运行时只有一条授权就是它，有几条只认到好友。
+function sideOf(fact, map) {
+  const exact = map.borrowed.get(`${fact.providerId}\0${fact.authorizationId}`);
+  if (exact) return { dir: 0, friend: exact.friend, grant: { key: `in:${exact.providerId}:${exact.authorizationId}`, title: exact.title, agent: exact.agent } };
+  const candidates = map.byProvider.get(fact.providerId);
+  if (candidates?.length === 1 && !fact.authorizationId) return sideOf({ ...fact, authorizationId: candidates[0].authorizationId }, map);
+  if (candidates?.length) return { dir: 0, friend: candidates[0].friend, grant: { key: `in:${fact.providerId}:?`, title: candidates[0].agent, agent: candidates[0].agent } };
+  const lent = map.lent.get(fact.authorizationId);
+  if (lent) return { dir: 1, friend: lent.friend, grant: { key: `out:${lent.authorizationId}`, title: lent.title || lent.agentId, agent: lent.agentId ?? '' } };
+  return null;
+}
+
+/**
+ * 这台的借用汇总：`facts` 是本机的借用执行记录，`map` 是 lendingMap 的结果，只算 `since` 之后结束（或开始）的；`complete` 为 false 表示执行记录没读全。
+ * 按（整点、方向、好友、授权、型号）合成一行：`[整点, 方向 0 借入 / 1 借出, 好友序号, 授权序号, 型号序号, input, output, cacheRead, cacheWrite, 回合]`，
+ * 好友、授权 `{ key, title, agent }`、型号各一张表，按整点从新到旧。
+ * `quotas`：本机持有的、还在用、定了额度的出借授权 `{ grant, friend, from, to, limit, used, totalLimit?, totalUsed? }`：时间窗里开过的轮次，
+ * 和这条授权所在运行时跨授权累计开过的轮次（被额度拒掉、没开轮的不算）；执行记录没读全，或这条授权还没有执行、对不上运行时，读数是 null（未知）。
+ */
+export function lendingBody(facts, map, { now, since = now - LENDING_DAYS * DAY_MS, complete = true }) {
+  const friends = [], grants = [], models = [];
+  const index = (list, value, key = v => v) => { let i = list.findIndex(one => key(one) === key(value)); if (i < 0) { i = list.length; list.push(value); } return i; };
+  const rows = new Map(), started = new Map(), providers = new Map(), byProvider = new Map();
+  for (const fact of facts ?? []) {
+    if (!ran(fact)) continue;
+    byProvider.set(fact.providerId, (byProvider.get(fact.providerId) ?? 0) + 1);
+    const side = sideOf(fact, map);
+    if (!side) continue;
+    if (side.dir === 1) {
+      started.set(fact.authorizationId, [...started.get(fact.authorizationId) ?? [], fact.startedAt]);
+      providers.set(fact.authorizationId, fact.providerId);
+    }
+    const at = Number.isFinite(fact.endedAt) ? fact.endedAt : fact.startedAt;
+    if (at < since) continue;
+    const head = [Math.floor(at / HOUR_MS) * HOUR_MS, side.dir, index(friends, side.friend), index(grants, side.grant, one => one.key)];
+    const items = usageItems(fact.usage);
+    // 一轮只算一次回合：记在第一个型号上；没报用量的轮次也算回合，型号记 unknown。
+    (items.length ? items : [{ model: 'unknown', input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }]).forEach((item, i) => {
+      const row = [...head, index(models, item.model), 0, 0, 0, 0, 0], key = row.slice(0, 5).join('\0');
+      const target = rows.get(key) ?? row;
+      COUNTS.forEach((field, j) => { target[5 + j] += item[field]; });
+      if (i === 0) target[9] += 1;
+      rows.set(key, target);
+    });
+  }
+  const quotas = [...map.lent.values()].filter(one => one.here && one.quota && one.revokedAt === undefined).map(one => {
+    const provider = providers.get(one.authorizationId);
+    return {
+      grant: `out:${one.authorizationId}`, friend: one.friend, from: one.quota.from, to: one.quota.to, limit: one.quota.limit,
+      used: complete ? (started.get(one.authorizationId) ?? []).filter(at => at >= one.quota.from && at < one.quota.to).length : null,
+      ...(one.quota.totalLimit !== undefined ? { totalLimit: one.quota.totalLimit, totalUsed: complete && provider ? byProvider.get(provider) : null } : {}),
+    };
+  });
+  return { friends, grants, models, rows: [...rows.values()].sort((a, b) => b[0] - a[0]), quotas, incomplete: !complete };
+}
+
+/**
+ * 一份汇总按序列化大小切成几份，每份自带三张表、不超过 `limit` 字节；用量行与额度一起逐项算进每份的字节预算。大小边加边累计，不反复整份序列化。
+ * 没有用量行时额度也用不上（页面把额度挂在用量行上）：读全了没有份；没读全（`incomplete`）给一份空的，页面靠它说「没读全」。
+ */
+export function lendingParts(body, limit = PART_BYTES) {
+  const parts = [], bytes = value => Buffer.byteLength(JSON.stringify(value)) + 1;
+  let part = null, size = 0;
+  const fresh = () => {
+    part = { friends: [], grants: [], models: [], rows: [], quotas: [], incomplete: body.incomplete };
+    size = bytes(part);
+  };
+  // 放进这一份要多出的字节：行本身，加上三张表里还没有的项。
+  const rowCost = row => bytes(row) + [['friends', 2], ['grants', 3], ['models', 4]]
+    .reduce((sum, [table, column]) => sum + (part[table].includes(body[table][row[column]]) ? 0 : bytes(body[table][row[column]])), 0);
+  const place = (cost, put) => {
+    if (!part) fresh();
+    if ((part.rows.length || part.quotas.length) && size + cost() > limit) { parts.push(part); fresh(); }
+    size += cost();
+    put();
+  };
+  if (!body.rows.length) {
+    if (!body.incomplete) return parts;
+    fresh();
+    return [part];
+  }
+  for (const row of body.rows) {
+    place(() => rowCost(row), () => {
+      const at = (table, column) => { const value = body[table][row[column]]; let i = part[table].indexOf(value); if (i < 0) { i = part[table].length; part[table].push(value); } return i; };
+      part.rows.push([row[0], row[1], at('friends', 2), at('grants', 3), at('models', 4), ...row.slice(5)]);
+    });
+  }
+  for (const quota of body.quotas) place(() => bytes(quota), () => part.quotas.push(quota));
+  parts.push(part);
+  return parts;
+}
+
+const zero = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, totalTokens: 0, cost: 0, unpricedTokens: 0 });
+function add(target, row, price) {
+  const counts = { input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8] };
+  for (const field of COUNTS) target[field] += counts[field];
+  const tokens = row[5] + row[6] + row[7] + row[8];
+  target.totalTokens += tokens;
+  target.turns += row[9];
+  if (price) target.cost += costOf(counts, price); else target.unpricedTokens += tokens;
+}
+
+/**
+ * 页面用：各台各份 `lending` 记录体合起来，只算 `[from, to)` 里的整点（时间窗的边界按整点取齐）。返回：
+ * - `friends`：好友 → `{ in, out }`，各是按授权的行 `{ key, title, agent, models, ...计数, cost, unpricedTokens, quota? }`（`models` 是用到的型号名，按用量排；
+ *   `quota` 是这条出借授权的额度读数，见 lendingBody）；
+ * - `totals`：`{ in, out }` 合计（含好友数 `friends`）；
+ * - `byModel`：型号名 → 这个型号下借用的格子 `{ dir, friend, key, title, agent, ...计数 }`，给型号明细的 Agent 一节用；
+ * - `incomplete`：有哪台的执行记录没读全，数字可能偏少。
+ * 没有任何借用时 `friends` 为空、合计为 0。
+ */
+export function summarizeLending(bodies, { from, to, prices = {} }) {
+  const friends = new Map(), byModel = new Map(), quotas = new Map(), totals = { in: { ...zero(), friends: new Set() }, out: { ...zero(), friends: new Set() } };
+  let incomplete = false;
+  for (const body of bodies ?? []) {
+    if (!body || !Array.isArray(body.rows)) continue;
+    incomplete ||= body.incomplete === true;
+    for (const quota of body.quotas ?? []) if (typeof quota?.grant === 'string' && !quotas.has(quota.grant)) quotas.set(quota.grant, quota);
+    for (const row of body.rows) {
+      if (!Array.isArray(row) || row[0] + HOUR_MS <= from || row[0] >= to) continue;
+      const dir = row[1] === 0 ? 'in' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = body.models?.[row[4]] ?? 'unknown';
+      if (typeof friend !== 'string' || typeof grant?.key !== 'string') continue;
+      const price = Object.hasOwn(prices, model) ? prices[model] : null;
+      if (!friends.has(friend)) friends.set(friend, { in: new Map(), out: new Map() });
+      const side = friends.get(friend)[dir];
+      if (!side.has(grant.key)) side.set(grant.key, { key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', modelTokens: new Map(), ...zero() });
+      const line = side.get(grant.key);
+      add(line, row, price);
+      line.modelTokens.set(model, (line.modelTokens.get(model) ?? 0) + row[5] + row[6] + row[7] + row[8]);
+      add(totals[dir], row, price);
+      totals[dir].friends.add(friend);
+      if (!byModel.has(model)) byModel.set(model, new Map());
+      const cells = byModel.get(model), cell = `${dir}\0${friend}\0${grant.key}`;
+      if (!cells.has(cell)) cells.set(cell, { dir, friend, key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', ...zero() });
+      add(cells.get(cell), row, price);
+    }
+  }
+  const lines = side => [...side.values()].map(({ modelTokens, ...line }) => ({ ...line, models: [...modelTokens].sort((a, b) => b[1] - a[1]).map(([name]) => name),
+    ...(quotas.has(line.key) ? { quota: quotas.get(line.key) } : {}) })).sort((a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns);
+  return {
+    friends: new Map([...friends].map(([friend, { in: inn, out }]) => [friend, { in: lines(inn), out: lines(out) }])),
+    totals: { in: { ...totals.in, friends: totals.in.friends.size }, out: { ...totals.out, friends: totals.out.friends.size } },
+    byModel: new Map([...byModel].map(([model, cells]) => [model, [...cells.values()].sort((a, b) => b.totalTokens - a.totalTokens)])),
+    incomplete,
+  };
+}

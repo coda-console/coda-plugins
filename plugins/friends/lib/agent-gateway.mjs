@@ -53,9 +53,10 @@ const fromRemoteCore = (caller, keys) => keysAre(caller, keys) && caller.core ==
   && typeof caller.machine === 'string' && caller.machine.length > 0;
 
 /** `pages`、`onAccord`：网关的翻页读取与 Accord 变化通知。 */
-export function createAgentGateway(coda, { pages, onAccord, timers = globalThis, pollMs = POLL_MS, lendRoute, log = text => console.error(text) } = {}) {
+/** `onTargets`：目录换了内容后叫一次（借用对照 lib/lending-record.mjs 跟着它重写）。 */
+export function createAgentGateway(coda, { pages, onAccord, timers = globalThis, pollMs = POLL_MS, lendRoute, onTargets = () => {}, log = text => console.error(text) } = {}) {
   let stopped = false, timer = null, chain = Promise.resolve(), runtimeId = null, runtimeOwner = null, runtimeWritten = null;
-  let current = { runtimeTargets: [], runtimeRoutes: new Map() };
+  let current = { runtimeTargets: [], runtimeRoutes: new Map(), borrowed: [] };
   const handles = [];
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
 
@@ -74,7 +75,8 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     const me = machineOf(accord);
     const friends = (Array.isArray(accord?.status?.friends) ? accord.status.friends : []).filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine));
     const versionedIds = new Set();
-    const runtimeTargets = [], runtimeRoutes = new Map();
+    // borrowed：每个目标的出借方运行时与授权号（借用执行记录的 providerId、authorizationId）归哪位好友（有根身份用根身份，没有用机器钥匙），给借用对照用。
+    const runtimeTargets = [], runtimeRoutes = new Map(), borrowed = [];
     if (isAuthor(me) && friends.length) {
       const nick = friend => (isAuthor(friend.author) ? friend.author : friend.machine);
       const titles = identityTitles(friends.map(nick));
@@ -115,6 +117,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           if (v2) versionedIds.add(runtimeTarget);
           runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: v2 ? location : locationOf(name, catalogSpec.title),
             ...(v2 ? { title: display } : {}), runtime: { id: target, author } });
+          borrowed.push({ providerId: target, authorizationId: grant, friend: nick(friend), agent: catalogSpec.agent, title: display ?? catalogSpec.title });
           const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
           runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
             ...(gateway ? { gateway } : {}),
@@ -123,7 +126,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       }
     }
     disambiguate(runtimeTargets, versionedIds);
-    return { runtimeTargets, runtimeRoutes };
+    return { runtimeTargets, runtimeRoutes, borrowed };
   }
 
   // 重算；目录变了先换内容再写 catalogRevision（Coda 看到新的 revision 来读时读到的就是它），没写进去的下次再写。读不出来的保留上一份。
@@ -134,6 +137,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       try { next = await compute(); } catch (e) { return log(`好友借给本机的 Agent 目录没读出来：${e?.message ?? e}`); }
       current = next;
       if (stopped) return;
+      onTargets();
       const revision = revisionOf(next.runtimeTargets);
       if (revision !== runtimeWritten) {
         ({ id: runtimeId, owner: runtimeOwner } = await coda.put({ kind: RUNTIME_GATEWAY, key: GATEWAY_KEY }, { spec: {}, status: { catalogRevision: revision } }));
@@ -164,7 +168,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
   }
 
   return {
-    refresh, runtimeId: () => runtimeId,
+    refresh, runtimeId: () => runtimeId, borrowed: () => current.borrowed,
     async start() {
       handles.push(await coda.handle(RUNTIME_GATEWAY, 'catalog', (_input, { caller }) => {
         if (!(fromCoda.query(caller, RUNTIME_GATEWAY, runtimeId, runtimeOwner)

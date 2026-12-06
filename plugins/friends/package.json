@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.27.6",
+  "version": "0.28.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -277,6 +277,67 @@
         }
       },
       {
+        "name": "friends/agent-lending@1",
+        "title": "和好友之间的 Agent 借用对照",
+        "description": "每台机器一条或几条（按大小分片，key part/<n>）：这台借给好友的 Agent 授权（授权号、好友根身份、Agent、额度，撤销的也留着）与好友借给这台的授权（出借方运行时 ID、出借方授权号、好友根身份），让本机与同空间的插件把 Coda 的借用执行记录对到好友与授权；只含和好友之间的借用，不含空间里自己几台机器之间的。",
+        "spec": { "type": "object", "additionalProperties": false },
+        "status": {
+          "type": "object",
+          "properties": {
+            "lent": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "authorizationId": { "type": "string" },
+                  "friend": { "type": "string" },
+                  "subject": { "enum": ["rootAuthor", "machine"] },
+                  "agent": { "type": "string" },
+                  "agentId": { "type": "string" },
+                  "title": { "type": "string" },
+                  "quota": {
+                    "type": "object",
+                    "properties": {
+                      "from": { "type": "integer", "minimum": 0 },
+                      "to": { "type": "integer", "minimum": 0 },
+                      "limit": { "type": "integer", "minimum": 0 },
+                      "totalLimit": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["from", "to", "limit"],
+                    "additionalProperties": false
+                  },
+                  "revokedAt": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["authorizationId", "friend", "subject", "agent", "agentId", "title"],
+                "additionalProperties": false
+              }
+            },
+            "borrowed": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "providerId": { "type": "string" },
+                  "authorizationId": { "type": "string" },
+                  "friend": { "type": "string" },
+                  "agent": { "type": "string" },
+                  "title": { "type": "string" },
+                  "available": { "type": "boolean" }
+                },
+                "required": ["providerId", "authorizationId", "friend", "agent", "title", "available"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["lent", "borrowed"],
+          "additionalProperties": false
+        },
+        "operations": {},
+        "permissions": {
+          "read": { "title": "读和好友之间互相借用 Agent 的对照（好友、授权号、额度）", "read": true }
+        }
+      },
+      {
         "name": "friends/agent-bridge@1",
         "title": "借给好友的 Agent 的好友桥",
         "description": "好友来访的兼容入口与同空间 Agent 授权管理。原生隔离运行时由持有机复查授权和额度。目录摘要仅供发现和管理。",
@@ -471,6 +532,7 @@
     "protocolImplementations": [
       "friends/social@1",
       "friends/machine@1",
+      "friends/agent-lending@1",
       "friends/session-share@1",
       "friends/agent-bridge@1",
       "coda/agent-runtime-gateway@1"

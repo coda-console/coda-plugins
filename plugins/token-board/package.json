@@ -4,7 +4,7 @@
   "displayName": "Token 消耗榜",
   "description": "看本机的 Token 用量，并和好友比一比（默认向好友分享，可关闭）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.12.6",
+  "version": "0.13.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -23,6 +23,8 @@
   },
   "optionalUses": {
     "friends/social@1": ["read", "publish"],
+    "friends/agent-lending@1": ["read"],
+    "coda/usage@1": ["executions"],
     "magpie/models@1": ["read"],
     "model-router/models@1": ["read"]
   },
@@ -49,7 +51,7 @@
           "required": ["record"],
           "additionalProperties": false,
           "properties": {
-            "record": { "enum": ["usage", "state", "mirror", "prices"] },
+            "record": { "enum": ["usage", "state", "mirror", "prices", "lending"] },
             "kind": { "enum": ["coda/token-day", "coda/token-today", "coda/token-usage"] },
             "id": { "type": "string", "minLength": 1, "maxLength": 256 },
             "author": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
@@ -145,6 +147,26 @@
                 "record": { "const": "prices" }
               },
               "propertyNames": { "enum": ["record", "source", "fetchedAt", "models"] }
+            },
+            {
+              "title": "和好友之间的借用",
+              "description": "这台的借用执行记录里和好友之间的那部分（好友借给我的、我借给好友的），按方向、好友、授权、型号与整点汇总的近 32 天用量，以及这台持有的出借授权的额度读数（时间窗与累计；没读全时为 null）；对着好友插件的借用对照认出好友与授权，自己几台机器之间的借用不算。按大小分成几条（key lending/<n>），每条自带好友、授权、型号表。只在本机目录里给 Token 消耗榜页面读，不发给好友。",
+              "required": ["record", "body"],
+              "properties": {
+                "record": { "const": "lending" },
+                "body": {
+                  "required": ["friends", "grants", "models", "rows", "quotas", "incomplete"],
+                  "properties": {
+                    "friends": { "type": "array", "items": { "type": "string" } },
+                    "grants": { "type": "array", "items": { "type": "object", "required": ["key", "title", "agent"], "properties": { "key": { "type": "string" }, "title": { "type": "string" }, "agent": { "type": "string" } } } },
+                    "models": { "type": "array", "items": { "type": "string" } },
+                    "rows": { "type": "array", "items": { "type": "array", "minItems": 10, "maxItems": 10, "items": { "type": "integer", "minimum": 0 } } },
+                    "quotas": { "type": "array", "items": { "type": "object" } },
+                    "incomplete": { "type": "boolean" }
+                  }
+                }
+              },
+              "propertyNames": { "enum": ["record", "body"] }
             }
           ]
         },
