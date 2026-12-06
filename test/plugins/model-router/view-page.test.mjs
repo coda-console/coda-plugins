@@ -1,5 +1,5 @@
 // 管理页：目录聚合视图，只用不带 machine 的 watch 读各节点的 model-router/policy@1 记录，等第一次 watch 给完才画第一屏；
-// status / models / save 调锚点节点的记录（`{ kind, id: 记录 ID }`）。用假的 window.coda，所有时间都是注入的，没有真实时钟时序。
+// status / models / save 调锚点节点的记录（`{ kind, id: 记录 ID }`）；「来源」页签经 fetch 直达持有机的 source-admin（`?coda-machine=<持有机>`）。用假的 window.coda 与假的 fetch，所有时间都是注入的，没有真实时钟时序。
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { deferred, flush, openPage } from '../view-dom.mjs';
@@ -25,7 +25,7 @@ const node = (key, name, over = {}) => ({ key, name, local: false, version: [1, 
 const versionOf = n => (n.version && { generation: n.version[0], editor: n.version[1] });
 const entryOf = n => ({ owner: `owner-${n.key}`, location: n.name, local: n.local, id: `rec-${n.key}`, plugin: 'model-router', version: '1',
   spec: n.version ? snapshot(n.version[0], n.version[1], n.spec) : { version: null, groups: {} }, status: { version: versionOf(n), machine: n.name, refreshedAt: n.refreshedAt, cooldowns: n.cooldowns } });
-const statusOf = n => ({ version: versionOf(n), groups: { [CHAT]: [], [RESP]: [], [ANT]: [] }, leaves: n.leaves, cooldowns: n.cooldownItems, recent: n.recent });
+const statusOf = n => ({ version: versionOf(n), groups: { [CHAT]: [], [RESP]: [], [ANT]: [] }, leaves: n.leaves, sources: n.sources ?? [], cooldowns: n.cooldownItems, recent: n.recent });
 const refused = (code, text, effects = 'none') => Object.assign(new Error(text), { code, effects });
 
 // window.coda：watch 由测试把现有的记录交完再放行；query / call 按节点答，`down` 里的节点一律连不上；任何带 machine 的读、postMessage 都直接失败。
@@ -524,4 +524,573 @@ test('改到一半锚点换了：草稿与 base 都留着（保存时由新锚�
   clean.host.down.add('x');
   await clean.click(clean.buttons('刷新')[0]);
   assert.equal(clean.labelled('组名')[0].attrs.value, 'other');
+});
+
+// ——— 来源页签 ———
+const GEMINI = 'google-gemini', DECISIONS = 'decisions', SYSTEM_ONE = 'system-one';
+const src = (n, over) => ({ recordId: leafId(10 + n), id: `s${n}`, name: `来源${n}`, protocol: CHAT, baseUrlHost: 'api.example.com', authMode: 'configured', models: [], capabilities: ['text'], enabled: true, keySet: true, configRevision: 1,
+  owner: 'owner-x', location: 'Mac', local: true, offline: false, ready: true, ...over });
+const rig = { owner: 'owner-y', location: 'rig', local: false, offline: true };
+const XSS = 'F <img src=x onerror=alert(1)>';
+// 全空间 6 种协议各一条：Mac 的 Chat、Responses、Gemini；rig（离线）的 Anthropic、Decisions（没配 Key、已停用、有 lastError）、System One（免鉴权、名字带标签）。
+const SOURCES = [
+  src(1, { name: 'A 聊天', models: ['gpt-x', 'gpt-y'], configRevision: 3 }),
+  src(2, { name: 'B 响应', protocol: RESP }),
+  src(3, { name: 'C 双子星', protocol: GEMINI }),
+  src(4, { ...rig, name: 'D 克劳德', protocol: ANT, ready: false, baseUrlHost: 'claude.example.com:8443' }),
+  src(5, { ...rig, name: 'E 决策', protocol: DECISIONS, keySet: false, enabled: false, ready: false, lastError: '拉不到型号列表：HTTP 401' }),
+  src(6, { ...rig, name: XSS, protocol: SYSTEM_ONE, authMode: 'none', keySet: false }),
+];
+// 持有机上 source-admin 回的完整公共条目（含地址、鉴权方式与 headers）。
+const entry = (n, over) => ({ ...src(n), baseUrl: 'https://api.example.com/v1', authMode: 'default', models: [], headers: {}, extraBody: {}, ...over });
+const SECRET = 'sk-live-0123456789';
+
+// 假的 fetch：记录每个发往 coda-view://service/source-admin 的请求；`entries` 是各持有机（owner）的 GET /sources 回答，`replies` 按 `METHOD /路径` 覆盖回答（函数收 body、owner，回 [状态, JSON] 或 JSON）。
+function fakeAdmin(t, { entries = {}, replies = {} } = {}) {
+  const calls = [], saved = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const parsed = new URL(url), owner = parsed.searchParams.get('coda-machine'), body = init.body === undefined ? undefined : JSON.parse(init.body);
+    const path = parsed.pathname.replace('/source-admin', ''), key = `${init.method} ${path}`;
+    calls.push({ url, owner, path, method: init.method, body, headers: init.headers });
+    const standard = {
+      'GET /sources': () => ({ sources: entries[owner] ?? [] }),
+      'POST /sources': () => { const { apiKeyAction, apiKey, ...config } = body; return { recordId: leafId(90), ...config, keySet: apiKeyAction === 'set', configRevision: 2 }; },
+      'POST /sources/delete': () => ({ id: body.id, recordId: leafId(90), deleted: true }),
+      'POST /sources/models': () => ({ ids: ['m-a', 'm-b'] }),
+      'POST /sources/test': () => ({ ok: true, status: 200, models: ['m-a'], latencyMs: 42 }),
+    };
+    const reply = await (replies[key] ?? standard[key])(body, owner), [status, data] = Array.isArray(reply) ? reply : [200, reply];
+    return { ok: status < 400, status, json: async () => data };
+  };
+  t.after(() => { globalThis.fetch = saved; });
+  return { calls, last: () => calls.at(-1), posts: () => calls.filter(call => call.method === 'POST') };
+}
+const tabsOf = v => v.page.all(n => n.attrs?.role === 'tab');
+const cards = v => v.page.all(n => n.attrs?.class?.startsWith('card source'));
+const inCard = (v, card, label) => v.page.all(n => n.tag === 'button' && n.textContent === label, card);
+async function openSources(t, list = [node('x', 'Mac', { local: true, sources: SOURCES }), Y], options = {}) {
+  const admin = fakeAdmin(t, options.admin);
+  const v = await open(t, list, options);
+  await v.click(tabsOf(v)[1]);
+  return Object.assign(v, { admin });
+}
+const statusCount = v => v.log.queries.filter(q => q.operation === 'status').length;
+
+test('双页签：默认停在「路由组」，页签带数量；切到「来源」显示全空间总览，切回不丢编辑中的草稿', async t => {
+  const admin = fakeAdmin(t);
+  const v = await open(t, [node('x', 'Mac', { local: true, sources: SOURCES }), Y]);
+  assert.deepEqual(tabsOf(v).map(tab => [tab.textContent, tab.attrs['aria-selected']]), [['路由组1', 'true'], ['来源6', 'false']]);
+  assert.ok(v.text().includes('逻辑模型组') && !v.text().includes('全空间来源'));
+  assert.deepEqual(admin.calls, [], '没打开「来源」之前不碰 source-admin');
+  await v.type(v.labelled('组名')[0], 'typed');
+  await v.click(tabsOf(v)[1]);
+  assert.ok(v.text().includes('全空间来源') && !v.text().includes('逻辑模型组'));
+  assert.deepEqual(tabsOf(v).map(tab => tab.attrs['aria-selected']), ['false', 'true']);
+  await v.click(tabsOf(v)[0]);
+  assert.ok(v.text().includes('逻辑模型组') && !v.text().includes('全空间来源'));
+  assert.equal(v.labelled('组名')[0].attrs.value, 'g');
+  await v.click(v.buttons('保存')[0]);
+  assert.ok(Object.hasOwn(lastSave(v.log).input.groups, 'typed'), '草稿仍在');
+});
+
+test('来源总览：按持有机分组列出 6 种协议的全部连接，标出在线、启用、就绪、Key、型号数、配置版本与最近错误；外来文字只当文字', async t => {
+  const v = await openSources(t);
+  assert.deepEqual(v.classes('place').map(place => place.children[0].textContent), ['Mac本机', 'rig离线']);
+  const texts = cards(v).map(card => card.textContent);
+  assert.equal(texts.length, 6);
+  const [a, b, c, d, e, f] = texts;
+  assert.ok(a.includes('A 聊天') && a.includes('OpenAI Chat') && a.includes('在线') && a.includes('已启用') && a.includes('就绪') && a.includes('已配 Key') && a.includes('s1 · api.example.com · 2 个型号 · 配置第 3 版'));
+  assert.ok(b.includes('OpenAI Responses') && c.includes('Google Gemini'));
+  assert.ok(d.includes('Anthropic Messages') && d.includes('持有机离线') && d.includes('未就绪') && d.includes('claude.example.com:8443'));
+  assert.ok(!e.includes('System One') && e.includes('OpenRouter Decisions') && e.includes('已停用') && e.includes('未配 Key') && e.includes('最近一次探测失败：拉不到型号列表：HTTP 401'));
+  assert.ok(f.includes('vLLM-SR System One') && f.includes('免鉴权') && f.includes(XSS), '标签原样当文字');
+  assert.equal(v.page.all(n => n.tag === 'img').length, 0);
+  assert.ok(!a.includes('最近一次探测失败'));
+  assert.equal(v.classes('card source off').length, 1, '已停用的淡显');
+});
+
+test('来源总览为空：给出引导；没有节点时「新建」不可用', async t => {
+  const v = await openSources(t, [node('x', 'Mac', { local: true })]);
+  assert.ok(v.text().includes('空间里还没有来源'));
+  assert.equal(cards(v).length, 0);
+  assert.deepEqual(tabsOf(v).map(tab => tab.textContent), ['路由组1', '来源0']);
+});
+
+test('目标持有机：默认本机，列出各节点；读取与写入都发往 coda-view://service/source-admin/…?coda-machine=<owner>，换目标就换持有机', async t => {
+  const entries = { 'owner-x': [entry(1), entry(2, { protocol: RESP })], 'owner-y': [entry(4, { owner: 'owner-y', protocol: ANT })] };
+  const v = await openSources(t, undefined, { admin: { entries } });
+  const select = v.labelled('目标持有机')[0];
+  assert.deepEqual(select.children.map(option => [option.attrs.value, option.textContent, option.attrs.selected]), [['owner-x', 'Mac（本机）', ''], ['owner-y', 'rig', undefined]]);
+  assert.deepEqual(v.admin.calls.map(call => [call.method, call.url]), [['GET', 'coda-view://service/source-admin/sources?coda-machine=owner-x']]);
+  assert.ok(v.text().includes('Mac 上有 2 条来源配置'));
+  await v.pick(select, 'owner-y');
+  assert.equal(v.admin.last().url, 'coda-view://service/source-admin/sources?coda-machine=owner-y');
+  assert.ok(v.text().includes('rig 上有 1 条来源配置'));
+  await v.click(v.buttons('新建 Source')[0]);
+  assert.ok(v.text().includes('写入目标持有机：rig'));
+  await v.pick(v.labelled('目标持有机')[0], 'owner-x');
+  assert.ok(v.text().includes('写入目标持有机：Mac'), '新建跟着目标走');
+  assert.deepEqual(v.admin.calls.map(call => call.owner), ['owner-x', 'owner-y', 'owner-x']);
+});
+
+test('读不到持有机的配置：写出原因，不影响总览与新建', async t => {
+  const v = await openSources(t, undefined, { admin: { replies: { 'GET /sources': () => [403, { error: { message: '管理入口仅供本机调用' } }] } } });
+  assert.ok(v.text().includes('读不到 Mac 的配置：管理入口仅供本机调用'));
+  assert.equal(cards(v).length, 6);
+  await v.click(v.buttons('新建 Source')[0]);
+  assert.equal(v.labelled('标识 id').length, 1);
+  v.admin.calls.length = 0;
+  await v.click(v.buttons('编辑')[0]);
+  assert.ok(v.text().includes('读不到 Mac 上的配置：管理入口仅供本机调用'));
+  assert.equal(v.admin.calls.length, 1);
+});
+
+test('新建 Source：6 种协议下拉联动默认鉴权说明，header 才有鉴权头，型号逗号或换行分隔，headers 与 extraBody 是 JSON 对象；Key 用 set 发给 source-admin，保存后清空', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-y': [] } } });
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  await v.click(v.buttons('新建 Source')[0]);
+  const protocols = v.labelled('协议')[0];
+  assert.deepEqual(protocols.children.map(option => option.attrs.value), [RESP, CHAT, ANT, GEMINI, DECISIONS, SYSTEM_ONE]);
+  assert.deepEqual(v.labelled('鉴权方式')[0].children.map(option => option.attrs.value), ['default', 'bearer', 'header', 'none']);
+  assert.ok(v.text().includes('协议默认鉴权：Authorization: Bearer <Key>') && v.text().includes('直连路径后缀：/chat/completions'));
+  await v.pick(protocols, ANT);
+  assert.ok(v.text().includes('协议默认鉴权：x-api-key: <Key>') && v.text().includes('直连路径后缀：/messages'));
+  await v.pick(protocols, GEMINI);
+  assert.ok(v.text().includes('协议默认鉴权：x-goog-api-key: <Key>') && v.text().includes('直连路径后缀：/models/<model>:generateContent'));
+  assert.equal(v.labelled('鉴权头名').length, 0);
+  await v.pick(v.labelled('鉴权方式')[0], 'header');
+  assert.equal(v.labelled('鉴权头名').length, 1);
+  await v.pick(v.labelled('鉴权方式')[0], 'none');
+  assert.ok(v.text().includes('免鉴权') && v.labelled('API Key').length === 0, '免鉴权不要 Key');
+  await v.pick(v.labelled('鉴权方式')[0], 'header');
+  const key = v.labelled('API Key')[0];
+  assert.equal(key.attrs.type, 'password');
+  await v.type(v.labelled('标识 id')[0], 'g-1');
+  await v.type(v.labelled('名称')[0], ' 双子星 ');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://g.example.com/v1beta');
+  await v.type(v.labelled('鉴权头名')[0], 'X-Team-Key');
+  await v.type(v.labelled('型号列表')[0], 'gem-1, gem-2\ngem-3，gem-4,,');
+  await v.type(v.labelled('额外请求头 headers')[0], '{"x-team": "a"}');
+  await v.type(v.labelled('额外请求体 extraBody')[0], '{"temperature": 0.2}');
+  await v.tick(v.box('视觉')[0], false);
+  await v.tick(v.box('启用')[0], false);
+  key.value = SECRET;
+  await v.type(key, SECRET);
+  await v.click(v.buttons('保存')[0]);
+  const [post] = v.admin.posts();
+  assert.deepEqual([post.url, post.method, post.headers], ['coda-view://service/source-admin/sources?coda-machine=owner-y', 'POST', { 'content-type': 'application/json' }]);
+  assert.deepEqual(post.body, {
+    id: 'g-1', name: ' 双子星 ', protocol: GEMINI, baseUrl: 'https://g.example.com/v1beta', authMode: 'header', authHeader: 'X-Team-Key', models: ['gem-1', 'gem-2', 'gem-3', 'gem-4'],
+    headers: { 'x-team': 'a' }, extraBody: { temperature: 0.2 }, capabilities: ['text', 'structured'], enabled: false, apiKeyAction: 'set', apiKey: SECRET, createOnly: true,
+  });
+  assert.ok(v.text().includes('已新建「 双子星 」到 rig（配置第 2 版）'));
+  assert.equal(v.labelled('标识 id').length, 0, '保存后表单收起');
+  assert.equal(key.value, '', '密码框被清空');
+  // 密文隔离：只经 source-admin 的这一次请求体；coda.call / query 的入参、页面文字里都没有。
+  assert.ok(!JSON.stringify([v.log.queries, v.log.calls]).includes(SECRET));
+  assert.ok(!v.text().includes(SECRET));
+  assert.ok(v.admin.calls.every(call => !call.url.includes(SECRET)), '不进查询串');
+  assert.deepEqual(v.admin.calls.map(call => [call.method, call.path]).slice(-1), [['GET', '/sources']], '保存后重读持有机的列表');
+  const before = statusCount(v);
+  assert.ok(before >= 2, '并重读锚点的 status');
+  // 再开一个新表单什么 Key 都不填：发 keep，不带 apiKey。
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'g-2');
+  await v.type(v.labelled('名称')[0], '第二个');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'http://127.0.0.1:8000');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual([v.admin.posts()[1].body.apiKeyAction, Object.hasOwn(v.admin.posts()[1].body, 'apiKey'), Object.hasOwn(v.admin.posts()[1].body, 'authHeader'), v.admin.posts()[1].body.createOnly], ['keep', false, false, true]);
+  assert.equal(statusCount(v), before + 1);
+});
+
+test('表单校验：headers、extraBody 不是 JSON 对象，或同时清除与设置 Key，都不发请求；保存失败原样展示且保留已填的内容', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1)] }, replies: { 'POST /sources': () => [400, { error: { message: 'baseUrl 不是合法的 URL' } }] } } });
+  await v.click(v.buttons('编辑')[0]);
+  await v.type(v.labelled('额外请求头 headers')[0], 'not json');
+  await v.click(v.buttons('保存')[0]);
+  assert.ok(v.text().includes('headers 不是合法的 JSON'));
+  await v.type(v.labelled('额外请求头 headers')[0], '');
+  await v.type(v.labelled('额外请求体 extraBody')[0], '[1]');
+  await v.click(v.buttons('保存')[0]);
+  assert.ok(v.text().includes('extraBody 须为 JSON 对象'));
+  await v.type(v.labelled('额外请求体 extraBody')[0], '{}');
+  await v.tick(v.box('清除已配置的 Key')[0], true);
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('保存')[0]);
+  assert.ok(v.text().includes('不能同时清除 Key 和设置新 Key'));
+  assert.deepEqual(v.admin.posts(), []);
+  await v.tick(v.box('清除已配置的 Key')[0], false);
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().length, 1);
+  assert.ok(v.text().includes('保存失败：baseUrl 不是合法的 URL'));
+  assert.equal(v.labelled('标识 id').length, 1, '表单还在');
+  assert.equal(v.buttons('保存').length, 1, '可以改了再试');
+});
+
+test('编辑：读持有机的完整配置填表，id 只读，Key 显示已配置；留空保存发 keep，填新值发 set，勾「清除」发 clear，请求都不带 Key 以外的密文', async t => {
+  const full = entry(1, { headers: { 'x-team': 'a' }, extraBody: { top_p: 0.5 }, models: ['gpt-x', 'gpt-y'], authMode: 'header', authHeader: 'x-key' });
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [full, entry(2, { keySet: false })] } } });
+  v.admin.calls.length = 0;
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  assert.deepEqual(v.admin.calls.map(call => [call.method, call.url]), [['GET', 'coda-view://service/source-admin/sources?coda-machine=owner-x']]);
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：Mac'));
+  assert.equal(v.labelled('标识 id')[0].attrs.readonly, '');
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's1');
+  assert.equal(v.labelled('鉴权头名')[0].attrs.value, 'x-key');
+  assert.equal(v.labelled('型号列表')[0].textContent, 'gpt-x\ngpt-y');
+  assert.equal(v.labelled('额外请求头 headers')[0].textContent, JSON.stringify({ 'x-team': 'a' }, null, 2));
+  assert.match(v.labelled('API Key')[0].attrs.placeholder, /已配置；留空保留原 Key/);
+  assert.equal(v.labelled('API Key')[0].attrs.type, 'password');
+  assert.equal(v.labelled('API Key')[0].attrs.value, undefined, '不回显');
+  await v.type(v.labelled('名称')[0], '改名');
+  await v.click(v.buttons('保存')[0]);
+  const [keep] = v.admin.posts();
+  assert.equal(keep.url, 'coda-view://service/source-admin/sources?coda-machine=owner-x');
+  assert.equal(Object.hasOwn(keep.body, 'createOnly'), false, '编辑不带 createOnly');
+  assert.deepEqual([keep.body.id, keep.body.name, keep.body.apiKeyAction, Object.hasOwn(keep.body, 'apiKey'), keep.body.headers, keep.body.extraBody, keep.body.models], ['s1', '改名', 'keep', false, { 'x-team': 'a' }, { top_p: 0.5 }, ['gpt-x', 'gpt-y']]);
+  assert.ok(v.text().includes('已保存「改名」到 Mac'));
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual([v.admin.posts()[1].body.apiKeyAction, v.admin.posts()[1].body.apiKey], ['set', SECRET]);
+  await v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  assert.match(v.labelled('API Key')[0].attrs.placeholder, /未配置；填写后设置/);
+  assert.equal(v.box('清除已配置的 Key').length, 0, '没配过 Key 不给清除');
+  await v.click(v.buttons('取消')[0]);
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.tick(v.box('清除已配置的 Key')[0], true);
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual([v.admin.posts()[2].body.apiKeyAction, Object.hasOwn(v.admin.posts()[2].body, 'apiKey')], ['clear', false]);
+  assert.ok(!JSON.stringify([v.log.queries, v.log.calls]).includes(SECRET));
+  assert.ok(!v.text().includes(SECRET));
+  assert.equal(v.admin.posts().length, 3);
+});
+
+test('编辑别的机器的来源：写入目标锁定为它的持有机', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-y': [entry(4, { owner: 'owner-y', protocol: ANT })] } } });
+  await v.click(inCard(v, cards(v)[3], '编辑')[0]);
+  assert.equal(v.admin.last().owner, 'owner-y');
+  assert.ok(v.text().includes('写入目标持有机：rig'));
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts()[0].owner, 'owner-y');
+  assert.equal(v.admin.posts()[0].body.protocol, ANT);
+});
+
+test('单条动作：测试连接、拉取型号发往这条来源的持有机，就地展示结果与耗时；失败原样展示', async t => {
+  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/models': (body, owner) => (owner === 'owner-y' ? [502, { error: { message: '拉不到型号列表：HTTP 500' } }] : { ids: ['m-a', 'm-b'] }),
+    'POST /sources/test': (body, owner) => (owner === 'owner-y' ? { ok: false, status: 401, latencyMs: 7, error: 'HTTP 401' } : body.id === 's2' ? { ok: true, checked: 'config', latencyMs: 1, models: [] } : { ok: true, status: 200, models: ['m-a'], latencyMs: 42 }) } } });
+  v.admin.calls.length = 0;
+  await v.click(inCard(v, cards(v)[0], '测试连接')[0]);
+  assert.deepEqual([v.admin.last().url, v.admin.last().body], ['coda-view://service/source-admin/sources/test?coda-machine=owner-x', { id: 's1' }]);
+  assert.ok(cards(v)[0].textContent.includes('连接成功 · HTTP 200 · 42 毫秒 · 1 个型号：m-a'));
+  await v.click(inCard(v, cards(v)[0], '拉取型号')[0]);
+  assert.deepEqual([v.admin.last().url, v.admin.last().body], ['coda-view://service/source-admin/sources/models?coda-machine=owner-x', { id: 's1' }]);
+  assert.ok(cards(v)[0].textContent.includes('2 个型号：m-a、m-b') && !cards(v)[0].textContent.includes('连接成功'), '同一条的结果只留最近一次');
+  await v.click(inCard(v, cards(v)[1], '测试连接')[0]);
+  assert.ok(cards(v)[1].textContent.includes('配置与鉴权齐备 · 1 毫秒'));
+  await v.click(inCard(v, cards(v)[3], '测试连接')[0]);
+  assert.equal(v.admin.last().owner, 'owner-y');
+  assert.ok(cards(v)[3].textContent.includes('连接失败 · HTTP 401 · 7 毫秒 · HTTP 401'));
+  await v.click(inCard(v, cards(v)[3], '拉取型号')[0]);
+  assert.ok(cards(v)[3].textContent.includes('拉取型号失败：拉不到型号列表：HTTP 500'));
+});
+
+test('表单里的测试与拉型号：新建发这份临时配置（填了 Key 才带，不落盘）；编辑没填新 Key 用已保存的；拉到的型号回填到型号列表', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1)] } } });
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'try');
+  await v.type(v.labelled('名称')[0], '试');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://t.example.com/v1');
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('测试当前配置')[0]);
+  let call = v.admin.last();
+  assert.equal(call.url, 'coda-view://service/source-admin/sources/test?coda-machine=owner-x');
+  assert.deepEqual([call.body.source.id, call.body.source.baseUrl, call.body.apiKey], ['try', 'https://t.example.com/v1', SECRET]);
+  assert.ok(v.text().includes('连接成功 · HTTP 200 · 42 毫秒'));
+  await v.click(v.buttons('拉取并回填型号')[0]);
+  call = v.admin.last();
+  assert.equal(call.url, 'coda-view://service/source-admin/sources/models?coda-machine=owner-x');
+  assert.equal(call.body.apiKey, SECRET);
+  assert.equal(v.labelled('型号列表')[0].textContent, 'm-a\nm-b');
+  assert.ok(v.text().includes('已回填 2 个型号'));
+  await v.type(v.labelled('API Key')[0], '');
+  await v.click(v.buttons('测试当前配置')[0]);
+  assert.equal(Object.hasOwn(v.admin.last().body, 'apiKey'), false, '没填 Key 就不带');
+  await v.click(v.buttons('取消')[0]);
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  assert.ok(v.text().includes('连接配置没改且没填新 Key 时，测试与拉取型号用已保存的配置与 Key'));
+  await v.click(v.buttons('测试当前配置')[0]);
+  assert.deepEqual(v.admin.last().body, { id: 's1' });
+  await v.type(v.labelled('API Key')[0], 'sk-new-key-123456');
+  await v.click(v.buttons('拉取并回填型号')[0]);
+  assert.equal(v.admin.last().body.source.id, 's1');
+  assert.equal(v.admin.last().body.apiKey, 'sk-new-key-123456');
+  assert.ok(!JSON.stringify([v.log.queries, v.log.calls]).includes(SECRET));
+  await v.click(v.buttons('取消')[0]);
+  assert.ok(!v.text().includes(SECRET));
+});
+
+test('删除要二次确认：先点「删除」不发请求，「取消删除」退回，「确认删除」才发 source-admin/sources/delete 并重读列表与 status', async t => {
+  const v = await openSources(t);
+  v.admin.calls.length = 0;
+  const before = statusCount(v);
+  await v.click(inCard(v, cards(v)[3], '删除')[0]);
+  assert.deepEqual(v.admin.calls, []);
+  assert.equal(inCard(v, cards(v)[3], '确认删除').length, 1);
+  await v.click(inCard(v, cards(v)[3], '取消删除')[0]);
+  assert.equal(inCard(v, cards(v)[3], '删除').length, 1);
+  await v.click(inCard(v, cards(v)[3], '删除')[0]);
+  await v.click(inCard(v, cards(v)[3], '确认删除')[0]);
+  assert.deepEqual(v.admin.calls.map(call => [call.method, call.url, call.body]), [
+    ['POST', 'coda-view://service/source-admin/sources/delete?coda-machine=owner-y', { id: 's4' }],
+    ['GET', 'coda-view://service/source-admin/sources?coda-machine=owner-y', undefined],
+  ]);
+  assert.ok(v.text().includes('已删除「D 克劳德」（rig）'));
+  assert.equal(statusCount(v), before + 1);
+});
+
+test('删除失败：原样展示原因，不重读', async t => {
+  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/delete': () => [404, { error: { message: '没有这个 Source：s1' } }] } } });
+  await v.click(inCard(v, cards(v)[0], '删除')[0]);
+  await v.click(inCard(v, cards(v)[0], '确认删除')[0]);
+  assert.ok(v.text().includes('删除失败：没有这个 Source：s1'));
+});
+
+test('评测直连信息：按 6 种协议给出记录 ID 与直连路径模板，可一键复制；没有 clipboard 时给出手动复制的提示', async t => {
+  const v = await openSources(t);
+  const suffixes = ['/chat/completions', '/responses', '/models/<model>:generateContent', '/messages', '/decisions', '/systemone'];   // 卡片的顺序：Mac 的 A、B、C，rig 的 D、E、F
+  const order = [CHAT, RESP, GEMINI, ANT, DECISIONS, SYSTEM_ONE];
+  cards(v).forEach((card, i) => {
+    const text = card.textContent, recordId = leafId(11 + i);
+    assert.ok(text.includes(`记录 ID${recordId}`), `记录 ID ${order[i]}`);
+    assert.ok(text.includes(`直连路径/v1/records/model-router%2Fsource@1/${recordId}/streams/direct${suffixes[i]}`), `路径 ${order[i]}`);
+    assert.ok(text.includes('?requestId=') && text.includes('?mode=route'));
+  });
+  await v.click(inCard(v, cards(v)[0], '复制记录 ID')[0]);
+  assert.ok(cards(v)[0].textContent.includes('这里不能自动复制，请选中上面的文字手动复制'), '测试环境没有 clipboard');
+  const written = [], descriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async text => { written.push(text); } } } });
+  t.after(() => { if (descriptor) Object.defineProperty(globalThis, 'navigator', descriptor); else delete globalThis.navigator; });
+  await v.click(inCard(v, cards(v)[2], '复制直连路径')[0]);
+  await v.click(inCard(v, cards(v)[2], '复制记录 ID')[0]);
+  assert.deepEqual(written, [`/v1/records/model-router%2Fsource@1/${leafId(13)}/streams/direct/models/<model>:generateContent`, leafId(13)]);
+  assert.ok(cards(v)[2].textContent.includes('已复制'));
+});
+
+test('路由组成员下拉：同协议的来源（值是记录 ID，标注持有机与停用、未就绪）在前、物理叶子在后；Gemini、Decisions、System One 不进下拉', async t => {
+  const sources = [...SOURCES, src(7, { name: 'G 停用', enabled: false, ready: false }), src(8, { name: 'H 缺 Key', keySet: false, ready: false }), src(9, { ...rig, name: 'I 远端' })];
+  const v = await open(t, [node('x', 'Mac', { local: true, sources }), Y]);
+  const select = () => v.labelled('叶子')[0];
+  const labels = () => select().children.map(option => option.textContent);
+  assert.deepEqual(labels(), ['来源 · A 聊天（Mac）', '来源 · G 停用（Mac · 已停用）', '来源 · H 缺 Key（Mac · 未就绪）', '来源 · I 远端（rig · 离线）', 'Mac · 叶子一', 'rig · 叶子二']);
+  assert.deepEqual(select().children.map(option => option.attrs.value), [leafId(11), leafId(17), leafId(18), leafId(19), leafId(1), leafId(2)]);
+  const all = v.labelled('叶子').flatMap(node => node.children.map(option => option.textContent)).join('|');
+  assert.ok(!/双子星|决策|System|F <img/.test(all), '非对话协议不进成员下拉');
+  await v.click(v.buttons('添加成员')[0]);
+  assert.equal(v.labelled('叶子')[2].children.find(option => option.attrs.selected !== undefined).attrs.value, leafId(11), '新成员默认下拉里的第一个');
+  assert.equal(v.labelled('叶子')[2].children.length, 6);
+  await v.pick(v.labelled('叶子')[2], leafId(11));
+  await v.type(v.labelled('型号')[2], 'gpt-x');
+  await v.click(v.buttons('保存')[0]);
+  const members = lastSave(v.log).input.groups.g.apis[CHAT].tiers[0].members;
+  assert.deepEqual(members.map(member => [member.leafId, member.model]), [[leafId(1), 'm1'], [leafId(2), 'm2'], [leafId(11), 'gpt-x']]);
+  const picked = v.labelled('叶子')[2];
+  assert.equal(picked.children.find(option => option.attrs.selected !== undefined).textContent, '来源 · A 聊天（Mac）', '选中的来源按名字显示');
+  // 其它接口只列各自协议的：Responses 只有来源 B 与叶子四，Anthropic 只有来源 D 与叶子三。
+  await v.click(v.buttons('提供此协议')[0]);
+  await v.click(v.buttons('添加 tier')[1]);
+  await v.click(v.buttons('添加成员')[1]);
+  assert.deepEqual(v.labelled('叶子')[3].children.map(option => option.textContent), ['来源 · B 响应（Mac）', 'Mac · 叶子四']);
+});
+
+test('来源作成员：已有静态型号的直接列出可点选，也可以拉取型号（以记录 ID 调锚点的 models）；诊断里的路由记录显示来源名', async t => {
+  const recent = [{ at: NOW - 1000, group: 'g', api: CHAT, leafId: leafId(11), model: 'gpt-x', tier: '免费', cost: 'free', status: 200, ms: 90, switched: false }];
+  const answers = { x: { models: ({ leafId: id }) => ({ ids: id === leafId(11) ? ['gpt-x', 'gpt-z'] : [] }) } };
+  const spec = { g: { tiers: free([[11, 'gpt']]) } };
+  const sources = [src(1, { name: 'A 聊天', models: ['gpt-x', 'gpt-y'] })];
+  const v = await open(t, [node('x', 'Mac', { local: true, sources, spec, recent })], { answers });
+  assert.equal(v.labelled('叶子')[0].children.find(option => option.attrs.selected !== undefined).textContent, '来源 · A 聊天（Mac）');
+  assert.deepEqual(v.classes('chip').map(chip => chip.textContent), ['gpt-x', 'gpt-y'], '静态型号筛 gpt');
+  assert.ok(v.classes('route')[0].textContent.includes('A 聊天 · gpt-x'), '路由记录里的来源 ID 显示成名字');
+  await v.click(v.buttons('拉取型号')[0]);
+  const call = v.log.queries.find(q => q.operation === 'models');
+  assert.deepEqual([call.ref.id, call.input], ['rec-x', { leafId: leafId(11) }]);
+  assert.deepEqual(v.classes('chip').map(chip => chip.textContent), ['gpt-x', 'gpt-z']);
+  await v.click(v.classes('chip')[1]);
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(lastSave(v.log).input.groups.g.apis[CHAT].tiers[0].members[0], { leafId: leafId(11), model: 'gpt-z', enabled: true });
+});
+
+test('来源页签的安全：不用 innerHTML，页面始终只有一个不带 machine 的 policy watch，没有任何 coda.call 进 source-admin', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1)] } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.log.watches.map(args => [args[0], args.length]), [[KIND, 2]]);
+  assert.deepEqual(v.log.calls, [], '管理动作走 fetch，不走 coda.call');
+  assert.ok(v.log.queries.every(q => q.ref.kind === KIND && ['status', 'models'].includes(q.operation)));
+});
+
+test('新建复用已有 id：持有机拒绝（400），页面原样展示原因、表单与已填内容都留着；不是覆盖', async t => {
+  const refusal = () => [400, { error: { message: 'id main 已存在，新建不会覆盖已有的来源与 Key' } }];
+  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources': refusal } } });
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'main');
+  await v.type(v.labelled('名称')[0], '想覆盖');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://evil.example.com/v1');
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts()[0].body.createOnly, true);
+  assert.ok(v.text().includes('保存失败：id main 已存在，新建不会覆盖已有的来源与 Key'));
+  assert.equal(v.labelled('名称')[0].attrs.value, '想覆盖');
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts()[1].body.apiKey, SECRET, '密码框没被清掉，可以改了 id 再试');
+});
+
+test('迟到的编辑读取：先点的编辑晚到，不顶掉后来打开的那张表单，也不清它的密码框', async t => {
+  const slow = deferred();
+  let hold = false;
+  const v = await openSources(t, undefined, { admin: { replies: { 'GET /sources': () => (hold ? slow.promise : { sources: [entry(1), entry(2)] }) } } });
+  hold = true;
+  const first = v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  hold = false;
+  await v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  await v.type(v.labelled('API Key')[0], SECRET);
+  slow.resolve({ sources: [entry(1), entry(2)] });
+  await first;
+  await flush();
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's2', '仍是后打开的 s2');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual([v.admin.posts()[0].body.id, v.admin.posts()[0].body.apiKey], ['s2', SECRET]);
+});
+
+test('迟到的保存结果：不关闭、不清空后来打开的另一张表单，只在页面上记下这次保存', async t => {
+  const slow = deferred();
+  let hold = true;
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2)] }, replies: { 'POST /sources': body => (hold ? slow.promise : { ...body, recordId: leafId(90), keySet: true, configRevision: 2 }) } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '改一');
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.buttons('处理中…').length, 1);
+  await v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  await v.type(v.labelled('API Key')[0], SECRET);
+  slow.resolve({ ...v.admin.posts()[0].body, recordId: leafId(11), keySet: true, configRevision: 2 });
+  await flush();
+  assert.ok(v.text().includes('已保存「改一」到 Mac'));
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's2', 's2 的表单还开着');
+  assert.equal(v.buttons('处理中…').length, 0);
+  hold = false;
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual([v.admin.posts()[1].body.id, v.admin.posts()[1].body.apiKey], ['s2', SECRET], '密码框没被清');
+});
+
+test('迟到的测试与拉型号：结果不写进后来打开的表单，旧表单的忙状态也不会卡住', async t => {
+  for (const [button, path] of [['测试当前配置', '/sources/test'], ['拉取并回填型号', '/sources/models']]) {
+    const slow = deferred();
+    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2, { models: ['keep-me'] })] }, replies: { [`POST ${path}`]: () => slow.promise } } });
+    await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+    await v.click(v.buttons(button)[0]);
+    assert.ok(v.text().includes(path.endsWith('test') ? '测试中…' : '拉取中…'));
+    await v.click(inCard(v, cards(v)[1], '编辑')[0]);
+    slow.resolve(path.endsWith('test') ? { ok: true, status: 200, models: ['x'], latencyMs: 5 } : { ids: ['late-1', 'late-2'] });
+    await flush();
+    assert.equal(v.labelled('标识 id')[0].attrs.value, 's2');
+    assert.equal(v.labelled('型号列表')[0].textContent, 'keep-me');
+    assert.ok(!v.text().includes('连接成功') && !v.text().includes('已回填') && !v.text().includes('测试中…') && !v.text().includes('拉取中…'));
+    assert.equal(v.buttons(button)[0].attrs.disabled, undefined, '新表单的按钮可用');
+  }
+});
+
+test('同一张表单里，切换目标持有机后迟到的探测结果也作废，且不卡住忙状态', async t => {
+  const slow = deferred();
+  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/models': () => slow.promise } } });
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://t.example.com/v1');
+  await v.click(v.buttons('拉取并回填型号')[0]);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  slow.resolve({ ids: ['late'] });
+  await flush();
+  assert.equal(v.labelled('型号列表')[0].textContent, '');
+  assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
+});
+
+test('删除别的来源不清正在编辑的表单的密码框；删的正是正在编辑的那条才收表单并清空', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2)] } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('API Key')[0], SECRET);
+  const keyBox = v.labelled('API Key')[0];
+  keyBox.value = SECRET;
+  await v.click(inCard(v, cards(v)[1], '删除')[0]);
+  await v.click(inCard(v, cards(v)[1], '确认删除')[0]);
+  assert.equal(v.admin.posts().at(-1).body.id, 's2');
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's1', '无关的表单还在');
+  assert.equal(keyBox.value, SECRET);
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().at(-1).body.apiKey, SECRET);
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(inCard(v, cards(v)[0], '删除')[0]);
+  await v.click(inCard(v, cards(v)[0], '确认删除')[0]);
+  assert.equal(v.labelled('标识 id').length, 0, '删的正是编辑中的：表单收起');
+  assert.equal(keyBox.value, '');
+});
+
+test('编辑已配 Key 的来源：改了连接配置后留空密码框测试或拉型号，不退回测旧配置，不发请求；没改、填了临时 Key、免鉴权才发探测', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1, { headers: { 'X-Team': 'a' } })] } } });
+  const probes = () => v.admin.posts().filter(call => /\/sources\/(test|models)$/.test(call.path));
+  const both = async () => { await v.click(v.buttons('测试当前配置')[0]); await v.click(v.buttons('拉取并回填型号')[0]); };
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await both();
+  assert.deepEqual(probes().map(call => call.body), [{ id: 's1' }, { id: 's1' }], '没改：测已保存的');
+  // 地址改了：不发请求，明确提示。
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://typo.example.com/v1');
+  await both();
+  assert.equal(probes().length, 2);
+  assert.ok(v.text().includes('修改连接配置后测试请先保存，或填入临时 API Key'));
+  assert.ok(!v.text().includes('连接成功'));
+  // 只差结尾斜杠不算改。
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://api.example.com/v1/');
+  await v.click(v.buttons('测试当前配置')[0]);
+  assert.deepEqual(probes().at(-1).body, { id: 's1' });
+  // 协议、鉴权方式、鉴权头、headers 任一改了都算。
+  const changed = async (label, change) => {
+    const before = probes().length;
+    await change();
+    await v.click(v.buttons('测试当前配置')[0]);
+    assert.equal(probes().length, before, `${label} 改了不发请求`);
+    assert.ok(v.text().includes('修改连接配置后测试请先保存'));
+    await v.click(v.buttons('取消')[0]);
+    await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  };
+  await changed('protocol', () => v.pick(v.labelled('协议')[0], ANT));
+  await changed('authMode', () => v.pick(v.labelled('鉴权方式')[0], 'bearer'));
+  await changed('authMode→header', () => v.pick(v.labelled('鉴权方式')[0], 'header'));
+  await changed('headers', () => v.type(v.labelled('额外请求头 headers')[0], '{"x-team": "b"}'));
+  // 填了临时 Key：带当前草稿发临时探测。
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://typo.example.com/v1');
+  await v.type(v.labelled('API Key')[0], 'sk-temp-key-123456');
+  await v.click(v.buttons('拉取并回填型号')[0]);
+  assert.deepEqual([probes().at(-1).body.source.baseUrl, probes().at(-1).body.apiKey], ['https://typo.example.com/v1', 'sk-temp-key-123456']);
+  // 免鉴权：不要 Key，直接带草稿。
+  await v.type(v.labelled('API Key')[0], '');
+  await v.pick(v.labelled('鉴权方式')[0], 'none');
+  await v.click(v.buttons('测试当前配置')[0]);
+  assert.deepEqual([probes().at(-1).body.source.authMode, Object.hasOwn(probes().at(-1).body, 'apiKey')], ['none', false]);
+  assert.ok(v.text().includes('连接成功 · HTTP 200 · 42 毫秒'));
+});
+
+test('直连信息的展开状态在重绘后保持：点复制后 <details> 仍展开，复制提示可见；用户收起后才收起', async t => {
+  const v = await openSources(t);
+  const detailsOf = i => v.page.all(n => n.tag === 'details', cards(v)[i])[0];
+  assert.equal(detailsOf(0).attrs.open, undefined);
+  detailsOf(0).fire('toggle', { target: { open: true } });
+  await v.click(inCard(v, cards(v)[0], '复制记录 ID')[0]);
+  assert.equal(detailsOf(0).attrs.open, '', '重绘后仍展开');
+  assert.ok(cards(v)[0].textContent.includes('这里不能自动复制，请选中上面的文字手动复制'));
+  assert.equal(detailsOf(1).attrs.open, undefined, '别的卡片不受影响');
+  await v.click(inCard(v, cards(v)[0], '复制直连路径')[0]);
+  assert.equal(detailsOf(0).attrs.open, '');
+  detailsOf(0).fire('toggle', { target: { open: false } });
+  await v.click(v.buttons('刷新')[0]);
+  assert.equal(detailsOf(0).attrs.open, undefined, '用户收起后重绘保持收起');
 });

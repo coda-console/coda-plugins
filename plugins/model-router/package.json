@@ -1,10 +1,10 @@
 {
   "name": "@coda-console/model-router",
   "id": "model-router",
-  "displayName": "模型路由",
-  "description": "把空间里的物理模型服务按逻辑模型组路由：本机三个逻辑模型服务，策略在各机之间无中心同步，叶子故障时自动换下一个",
+  "displayName": "模型管理与路由",
+  "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.1.5",
+  "version": "0.2.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -281,7 +281,7 @@
       {
         "name": "model-router/source@1",
         "title": "模型路由上游连接",
-        "description": "本机模型路由的一条上游连接（Source）：一个 6 种协议之一的上游服务（OpenAI Responses / Chat、Anthropic Messages、Google Gemini、OpenRouter Decisions、vLLM-SR System One）。每条 Source 是持有它的那台机器上的一条记录，API Key 只存在持有机的本机密文文件里，不进记录、不出这台机器；spec 与 status 只含非密摘要。",
+        "description": "本机模型路由的一条上游连接（Source）：一个 6 种协议之一的上游服务（OpenAI Responses / Chat、Anthropic Messages、Google Gemini、OpenRouter Decisions、vLLM-SR System One）。每条 Source 是持有它的那台机器上的一条记录，API Key 只存于持有机本地权限受限的文件（目录 0700、文件 0600），不进记录、不出这台机器；spec 与 status 只含非密摘要。",
         "spec": {
           "type": "object",
           "properties": {
@@ -377,7 +377,7 @@
     "views": [
       {
         "id": "manage",
-        "title": "模型路由",
+        "title": "模型管理与路由",
         "entry": "view/index.html",
         "in": ["page"],
         "icon": "arrow.triangle.branch",

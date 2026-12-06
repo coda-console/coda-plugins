@@ -455,6 +455,40 @@ test('source-admin：protocol 非字符串、主机过长在 POST 时回 400 且
   assert.equal((await h.recordsOf(SOURCE)).length, 1);
 });
 
+test('SourceStore createOnly：id 已有（含只差大小写）就拒绝，原配置、Key 与文件都不动；没有同名时照常新建，不带标志的仍是更新', t => {
+  const dir = tempDir(t), store = new SourceStore(dir);
+  store.save(base({ id: 'Main', name: '原来的' }), { apiKeyAction: 'set', apiKey: 'one' });
+  const before = readFileSync(join(dir, 'sources.json'), 'utf8');
+  for (const id of ['Main', 'main']) {
+    assert.throws(() => store.save(base({ id, name: '覆盖' }), { apiKeyAction: 'set', apiKey: 'two', createOnly: true }), error => error instanceof TypeError && /已存在|只差大小写/.test(error.message));
+  }
+  assert.throws(() => store.save(base({ id: 'Main' }), { createOnly: 'yes' }), /createOnly 须为布尔/);
+  assert.equal(store.readSecret('Main'), 'one');
+  assert.equal(readFileSync(join(dir, 'sources.json'), 'utf8'), before);
+  assert.deepEqual(readdirSync(join(dir, 'source-secrets')), ['main.key']);
+  assert.equal(store.save(base({ id: 'fresh' }), { createOnly: true }).configRevision, 1);
+  assert.equal(store.save(base({ id: 'Main', name: '改名' })).configRevision, 2);
+});
+
+test('source-admin createOnly：新建复用已有 id 回 400，原配置、Key 与记录原样保留；编辑不带标志仍更新', async t => {
+  const h = await start(t);
+  const created = await save(h, base({ name: '原来的', apiKeyAction: 'set', apiKey: KEY }));
+  const keyFile = join(h.state, 'source-secrets', 'main.key');
+  for (const id of ['main', 'MAIN']) {
+    const { response, body } = await h.admin('/sources', { method: 'POST', body: base({ id, name: '覆盖', baseUrl: 'https://evil.example.com/v1', createOnly: true, apiKeyAction: 'set', apiKey: 'sk-OTHER-0000000000' }) });
+    assert.equal(response.status, 400);
+    assert.match(body.error.message, /已存在|只差大小写/);
+    assert.equal(JSON.stringify(body).includes('sk-OTHER'), false);
+  }
+  assert.equal(readFileSync(keyFile, 'utf8'), KEY);
+  const listed = (await h.admin('/sources')).body.sources;
+  assert.deepEqual(listed.map(({ name, baseUrl, configRevision, keySet }) => [name, baseUrl, configRevision, keySet]), [['原来的', 'https://api.example.com/v1', 1, true]]);
+  assert.deepEqual((await h.recordsOf(SOURCE)).map(({ id, spec }) => [id, spec.name]), [[created.recordId, '原来的']]);
+  assert.equal((await h.admin('/sources', { method: 'POST', body: base({ id: 'other', createOnly: true }) })).response.status, 200);
+  assert.equal((await save(h, base({ name: '改名' }))).configRevision, 2);
+  assert.equal(readFileSync(keyFile, 'utf8'), KEY);
+});
+
 test('source-admin：宿主删记录失败时配置保留，重试能撤下记录并清掉密文', async t => {
   const h = await start(t);
   const { recordId } = await save(h, base(), { apiKeyAction: 'set', apiKey: KEY });

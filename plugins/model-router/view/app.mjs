@@ -2,9 +2,12 @@
 // 第一次 watch 给完才画第一屏。`status` / `models` / `save` 调「锚点」那个节点的记录：优先本机，其次已应用版本最高者；调用失败（离线、超时）自动换下一个候选并提示。
 // 编辑在本地草稿里做，保存时以加载时的版本作 base，被别处更新过就回 conflict、让人重新加载，从不静默覆盖；校验直接用 lib/policy.mjs。
 // 诊断（冷却、最近的路由记录）是锚点那台机器的本地信息。外来文字（机器名、型号名、叶子名）只经 textContent / 文本节点渲染，从不拼进 innerHTML。
+// 页面分两个页签：「路由组」（上面这些）与「来源」（view/sources.mjs，全空间 Sources 总览与对持有机的管理）；成员下拉同时列同协议的 Sources 与物理叶子。
 import { APIS, POLICY, compare, validateSnapshot } from '../lib/policy.mjs';
 import { API_LABELS, blankGroup, blankMember, blankTier, duplicateName, move, toDraft, toGroups } from './draft.mjs';
+import { act, empty, fill, h, message, tag } from './dom.mjs';
 import { editorName, highest, nodesOf, rank } from './nodes.mjs';
+import { createSources } from './sources.mjs';
 
 const coda = window.coda;
 const root = document.getElementById('root');
@@ -16,18 +19,6 @@ const CHIPS = 30;
 const LEAF_PREVIEW = 20;
 const PLACEHOLDER_VERSION = { generation: 1, editor: 'page' };
 
-const build = (node, attrs, children) => {
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value === undefined || value === null || value === false) continue;
-    if (key.startsWith('on')) node.addEventListener(key.slice(2), value); else node.setAttribute(key, value === true ? '' : value);
-  }
-  node.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
-  return node;
-};
-const h = (tag, attrs = {}, ...children) => build(document.createElement(tag), attrs, children);
-// 原生 replaceChildren 会把 null、数组当文字插进去：重画都经它，先摊平、去掉空的。
-const fill = (node, ...children) => node.replaceChildren(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
-const message = error => String(error?.message ?? error);
 const pad = n => String(n).padStart(2, '0');
 const stamp = at => { const d = new Date(at); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
 const clock = at => stamp(at).slice(6);
@@ -47,7 +38,8 @@ const nodes = () => nodesOf([...records.values()]);
 const anchorNode = () => nodes().find(node => node.id === anchor);
 const ref = node => ({ kind: POLICY, id: node.id });
 const leaves = () => status?.leaves ?? [];
-const leafTitle = id => leaves().find(leaf => leaf.id === id)?.title ?? shortId(id);
+const sources = () => status?.sources ?? [];
+const leafTitle = id => leaves().find(leaf => leaf.id === id)?.title ?? sources().find(source => source.recordId === id)?.name ?? shortId(id);
 
 // ——— 读记录 ———
 let queued = false;
@@ -169,12 +161,22 @@ async function save() {
 }
 
 // ——— 画面 ———
-const parts = { top: h('section'), editor: h('section', { class: 'editor' }), foot: h('div', { class: 'foot' }), leaves: h('section', { class: 'leaves' }), diag: h('section', { class: 'diag' }) };
-const empty = (text, small) => h('p', { class: small ? 'empty small' : 'empty' }, text);
-const tag = (text, kind) => h('span', { class: `tag${kind ? ` ${kind}` : ''}` }, text);
-const act = (text, onclick, extra = {}) => h('button', { class: 'act', onclick, ...extra }, text);
+const parts = { tabs: h('nav', { class: 'tabs', role: 'tablist' }), groups: h('div', { class: 'tabpage groups' }), top: h('section'), editor: h('section', { class: 'editor' }), foot: h('div', { class: 'foot' }), leaves: h('section', { class: 'leaves' }), diag: h('section', { class: 'diag' }), body: h('div', { class: 'body' }) };
+const sourcesTab = createSources({ nodes, sources, refresh: () => refresh().then(drawAll) });
+let tab = 'groups';   // 默认停在「路由组」
 
-function drawAll() { drawTop(); drawEditor(); drawLeaves(); drawDiag(); }
+function drawAll() { drawTabs(); drawTop(); drawEditor(); drawLeaves(); drawDiag(); sourcesTab.draw(); }
+
+function drawTabs() {
+  const item = (id, text, count) => h('button', { class: tab === id ? 'tab on' : 'tab', role: 'tab', 'aria-selected': tab === id ? 'true' : 'false', onclick: () => showTab(id) }, text, h('span', { class: 'count num' }, String(count)));
+  fill(parts.tabs, item('groups', '路由组', draft.length), item('sources', '来源', sources().length));
+}
+function showTab(id) {
+  tab = id;
+  fill(parts.body, tab === 'groups' ? parts.groups : sourcesTab.node);
+  sourcesTab.activate(tab === 'sources');
+  drawTabs();
+}
 
 function drawTop() {
   const list = nodes(), best = highest(list), at = anchorNode();
@@ -206,6 +208,7 @@ function touch() {
 }
 
 function drawEditor() {
+  drawTabs();
   if (!anchor && !draft.length) {
     fill(parts.editor, h('h2', {}, '逻辑模型组'), empty(unreachable ? '连不上任何节点，暂时不能编辑。' : nodes().length ? '正在连接锚点…' : '没有节点可连，暂时不能编辑。'));
     drawFoot();
@@ -239,7 +242,7 @@ function apiBlock(group, api) {
 }
 
 function tierBlock(api, tiers, tier, index) {
-  const own = leaves().filter(leaf => leaf.kind === api);
+  const own = choices(api);
   return h('div', { class: 'tier' },
     h('div', { class: 'line' }, input(tier.name, 'tier 名称', value => { tier.name = value; }, 'tier 名称'),
       select(tier.cost, Object.entries(COST_LABELS), value => { tier.cost = value; }, '费用层'),
@@ -250,11 +253,19 @@ function tierBlock(api, tiers, tier, index) {
     own.length ? null : empty('没有这个协议的叶子，加不了成员。', true));
 }
 
+// 成员下拉：同协议的来源（值是记录 ID）在前，物理叶子（值是叶子 ID）在后；非对话协议的来源不是路由成员，不列。
+const placeOf = item => `${item.location}${item.offline ? ' · 离线' : ''}`;
+const sourceState = source => `${source.enabled ? '' : ' · 已停用'}${source.enabled && !source.ready ? ' · 未就绪' : ''}`;
+const choices = api => [
+  ...sources().filter(source => source.protocol === api).map(source => ({ id: source.recordId, label: `来源 · ${source.name}（${placeOf(source)}${sourceState(source)}）`, models: source.models })),
+  ...leaves().filter(leaf => leaf.kind === api).map(leaf => ({ id: leaf.id, label: `${leaf.location} · ${leaf.title}${leaf.offline ? '（离线）' : ''}` })),
+];
+
 function memberRow(api, own, members, member, index) {
-  const known = own.some(leaf => leaf.id === member.leafId);
-  const options = [...own.map(leaf => [leaf.id, `${leaf.location} · ${leaf.title}${leaf.offline ? '（离线）' : ''}`]), ...(known ? [] : [[member.leafId, `未知叶子 ${shortId(member.leafId)}`]])];
+  const found = own.find(choice => choice.id === member.leafId), known = Boolean(found);
+  const options = [...own.map(choice => [choice.id, choice.label]), ...(known ? [] : [[member.leafId, `未知叶子 ${shortId(member.leafId)}`]])];
   const chips = h('div', { class: 'chips' });
-  const list = modelLists.get(member.leafId);
+  const list = modelLists.get(member.leafId) ?? (found?.models?.length ? { state: 'ok', ids: found.models } : undefined);   // 来源已有静态型号就直接给点选
   const drawChips = () => {
     if (list?.state !== 'ok') { fill(chips); return; }
     const hits = list.ids.filter(id => id.toLowerCase().includes(member.model.toLowerCase()));
@@ -315,6 +326,8 @@ function drawDiag() {
 
 // ——— 启动 ———
 try { coda.header({ text: '模型路由' })?.catch?.(() => {}); } catch {}
-root.replaceChildren(h('div', { class: 'page' }, parts.top, parts.editor, parts.leaves, parts.diag));
+fill(parts.groups, parts.top, parts.editor, parts.leaves, parts.diag);
+fill(parts.body, parts.groups);
+root.replaceChildren(h('div', { class: 'page' }, parts.tabs, parts.body));
 // 第一次 watch 给完（现有的记录都到了）才画第一屏。
 Promise.resolve(coda.watch(POLICY, onChange)).catch(error => { loadError = message(error); }).then(() => { ready = true; drawAll(); return connect(); }).then(() => drawAll());
