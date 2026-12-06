@@ -202,16 +202,19 @@ const section = (title, rows, priced) => h('div', { class: 'sect' }, h('div', { 
   h('span', { class: 'truncate' }, name), note ? h('span', { class: 'secondary truncate' }, note) : null, h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(c, priced))))));
 // 型号明细的 Agent 一节：借用的部分从它所在的 Agent 行里拆出来单独成行，两行合计等于原来的小计。
 // 「我」卡片（各台本机用量的合计，借来的轮次就在里面）拆出借来的；好友那一行拆出 TA 借我的（算在 TA 的合计里）。
-// 榜单上「我」那几行可能含别的身份、别的设备，借用对不上是哪个身份的，不拆。原 Agent 行不够拆（好友的记录只留前几个 Agent）的格子不列。
-const FIELDS4 = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'totalTokens', 'cost', 'unpricedTokens'];
+// 榜单上「我」那几行可能含别的身份、别的设备，借用对不上是哪个身份的，不拆。
+// 只在原 Agent 行的每一项（四项 Token、回合、未计价 Token）都不少于借用格子时才拆，余下的就是原行减去借用，各项、金额、回合都对得回原小计；
+// 不够拆（好友的记录只留前几个 Agent，或用量桶与执行记录对不齐）的格子不列，原行原样留着。
+const SPLIT = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'totalTokens', 'unpricedTokens'];
 function splitAgents(m, agents, scope) {
   const cells = scope === 'local' ? (lending?.byModel.get(m.model) ?? []).filter(cell => cell.dir === 'in')
     : selves.has(scope) ? [] : (lending?.byModel.get(m.model) ?? []).filter(cell => cell.dir === 'out' && cell.friend === scope);
   const rows = agents.map(a => ({ ...a })), borrowed = [];
   for (const cell of cells) {
-    const from = rows.find(a => a.agent === cell.agent && a.totalTokens >= cell.totalTokens && a.turns >= cell.turns);
+    const from = rows.find(a => a.agent === cell.agent && SPLIT.every(field => (a[field] ?? 0) >= (cell[field] ?? 0)));
     if (!from) continue;
-    for (const field of FIELDS4) from[field] = Math.max(0, (from[field] ?? 0) - (cell[field] ?? 0));
+    for (const field of SPLIT) from[field] = (from[field] ?? 0) - (cell[field] ?? 0);
+    from.cost = (from.cost ?? 0) - cell.cost;
     borrowed.push(cell);
   }
   return { rows: rows.filter(a => a.totalTokens > 0 || a.turns > 0), borrowed };
@@ -275,17 +278,21 @@ function lendLine(dir, label, line) {
     h('span', { class: 'note' }, note, quota ? [' · ', quota] : null));
 }
 const PARTIAL = '借用记录太多没读全，数字可能偏少。';
+const SELF_HINT = '借来的已计入我的总数，花的是好友的账号；借给好友的计入好友的总数。';
+let lendOpen = false;   // 「我」卡片底部的借用明细展开没有
+// 按好友逐条：借自谁、借给谁，每条授权一行。
+const byFriendLines = () => [...lending.friends].flatMap(([friend, { in: inn, out }]) => [
+  ...inn.map(line => lendLine('in', h('span', {}, '借自 ', friendName(friend)), line)),
+  ...out.map(line => lendLine('out', h('span', {}, '借给 ', friendName(friend)), line))]);
 // 榜单行展开后型号列表上方的「借用」：好友那一行只列我和 TA 之间的，「我」那一行按好友逐条列（只有一个本人身份时；几个身份分不出借用归谁）；
 // 每条授权一行。没有借用不画。
 function lendBlock(e) {
   if (!lending) return null;
   let rows, hint;
   if (e.self) {
-    if (selves.size > 1) return null;
-    rows = [...lending.friends].flatMap(([friend, { in: inn, out }]) => [
-      ...inn.map(line => lendLine('in', h('span', {}, '借自 ', friendName(friend)), line)),
-      ...out.map(line => lendLine('out', h('span', {}, '借给 ', friendName(friend)), line))]);
-    hint = '借来的已计入我的总数，花的是好友的账号；借给好友的计入好友的总数。';
+    if (selves.size > 1) return null;   // 几个本人身份分不出借用归谁：按好友的明细在「我」卡片底部展开
+    rows = byFriendLines();
+    hint = SELF_HINT;
   } else {
     const mine = lending.friends.get(e.author);
     rows = mine ? [...mine.in.map(line => lendLine('in', 'TA 借给我', line)), ...mine.out.map(line => lendLine('out', '我借给 TA', line))] : [];
@@ -294,14 +301,19 @@ function lendBlock(e) {
   if (!rows.length) return null;
   return h('div', { class: 'lend' }, h('div', { class: 'lend-title' }, '借用'), rows, h('p', { class: 'lend-hint' }, lending.incomplete ? `${hint}${PARTIAL}` : hint));
 }
-// 「我」卡片底部一行小字：借入、借出各多少；没有借用时整行不出现。
+// 「我」卡片底部一行小字：借入、借出各多少，点开看按好友的明细（视图里各台的借用合在一起，不分本人身份）；没读全时另写一句。
+// 没有借用、也不是没读全时整行不出现。
 function mineLending() {
   const { in: inn, out } = lending?.totals ?? {};
-  if (!inn?.totalTokens && !inn?.turns && !out?.totalTokens && !out?.turns) return null;
-  return h('div', { class: 'mine-lend num' },
-    inn.totalTokens || inn.turns ? h('span', {}, `借自 ${count(inn.friends)} 位好友 `, h('b', {}, tokens(inn.totalTokens)), '（已计入）') : null,
-    out.totalTokens || out.turns ? h('span', {}, `借给 ${count(out.friends)} 位好友 `, h('b', {}, tokens(out.totalTokens)), '（计入好友）') : null,
-    lending.incomplete ? h('span', { class: 'warn' }, PARTIAL) : null);
+  const used = inn?.totalTokens || inn?.turns || out?.totalTokens || out?.turns;
+  if (!used && !lending?.incomplete) return null;
+  const partial = lending.incomplete ? h('span', { class: 'warn' }, PARTIAL) : null;
+  if (!used) return h('div', { class: 'mine-lend num' }, partial);
+  const summary = [inn.totalTokens || inn.turns ? h('span', {}, `借自 ${count(inn.friends)} 位好友 `, h('b', {}, tokens(inn.totalTokens)), '（已计入）') : null,
+    out.totalTokens || out.turns ? h('span', {}, `借给 ${count(out.friends)} 位好友 `, h('b', {}, tokens(out.totalTokens)), '（计入好友）') : null];
+  return h('div', {},
+    h('button', { class: 'mine-lend num', 'aria-expanded': lendOpen ? 'true' : 'false', onclick: () => { lendOpen = !lendOpen; render(); } }, summary, h('span', { class: 'chev', 'aria-hidden': 'true' }), partial),
+    lendOpen ? h('div', { class: 'lend open' }, byFriendLines(), h('p', { class: 'lend-hint' }, SELF_HINT)) : null);
 }
 
 // 好友页由好友插件提供；打不开（没装好友插件等）写在页脚。

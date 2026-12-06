@@ -101,3 +101,5 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 .btag { flex: none; padding: 0 4px; border-radius: 4px; font-size: .78em; font-weight: 600; white-space: nowrap; }
 .mine-lend { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 12px; font-size: .85em; color: var(--coda-secondary, #6e6e73); }
 .mine-lend b { font-weight: 600; color: var(--coda-foreground, #1d1d1f); }
+button.mine-lend { width: 100%; align-items: center; }
+.lend.open { margin: 8px 0 0; padding: 10px 0 0; border-bottom: 0; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); }

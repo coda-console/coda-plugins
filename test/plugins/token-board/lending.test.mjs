@@ -77,7 +77,21 @@ test('many grants and hours are split into parts each within the limit, nothing 
   for (const part of parts) assert.ok(Buffer.byteLength(JSON.stringify(part)) <= PART_BYTES);
   const whole = summarizeLending([body], { from: 0, to: NOW + HOUR }), split = summarizeLending(parts, { from: 0, to: NOW + HOUR });
   assert.deepEqual([split.totals.in.turns, split.totals.in.totalTokens, split.friends.size], [whole.totals.in.turns, whole.totals.in.totalTokens, 100]);
-  assert.deepEqual(lendingParts(lendingBody([], map, { now: NOW })), []);
+  assert.deepEqual(lendingParts(lendingBody([], map, { now: NOW })), [], '没有用量行：读全了没有份');
+});
+
+test('quotas count against each part\'s byte budget too; a body read only in part with no rows still gives one empty part saying so', () => {
+  const lots = lendingMap([{ local: true, status: { lent: Array.from({ length: 450 }, (_, i) => ({ authorizationId: `g-${i}`, friend: LILY, subject: 'rootAuthor', agent: 'x', agentId: 'codex',
+    title: `授权 ${'名'.repeat(40)} ${i}`, quota: { ...window, limit: 20, totalLimit: 100 } })), borrowed: [] } }]);
+  const body = lendingBody([fact({ providerId: MINE, authorizationId: 'g-0' })], lots, { now: NOW });
+  assert.equal(body.quotas.length, 450);
+  const parts = lendingParts(body);
+  assert.ok(parts.length > 1);
+  for (const part of parts) assert.ok(Buffer.byteLength(JSON.stringify(part)) <= PART_BYTES);
+  assert.equal(parts.flatMap(part => part.quotas).length, 450);
+  assert.equal(summarizeLending(parts, { from: 0, to: NOW + HOUR }).friends.get(LILY).out[0].quota.grant, 'out:g-0', '额度在别的份里也挂得上');
+  assert.deepEqual(lendingParts(lendingBody([], map, { now: NOW, complete: false })), [{ friends: [], grants: [], models: [], rows: [], quotas: [], incomplete: true }]);
+  assert.equal(summarizeLending(lendingParts(lendingBody([], map, { now: NOW, complete: false })), { from: 0, to: NOW }).incomplete, true);
 });
 
 test('the page sums every machine\'s records inside the window, per grant, with quotas, totals, per-model cells, prices and the partial flag', () => {

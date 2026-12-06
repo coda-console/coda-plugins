@@ -99,28 +99,39 @@ export function lendingBody(facts, map, { now, since = now - LENDING_DAYS * DAY_
   return { friends, grants, models, rows: [...rows.values()].sort((a, b) => b[0] - a[0]), quotas, incomplete: !complete };
 }
 
-/** 一份汇总按序列化大小切成几份，每份自带三张表、不超过 `limit` 字节；额度放在第一份。没有行时没有份。大小边加边累计，不反复整份序列化。 */
+/**
+ * 一份汇总按序列化大小切成几份，每份自带三张表、不超过 `limit` 字节；用量行与额度一起逐项算进每份的字节预算。大小边加边累计，不反复整份序列化。
+ * 没有用量行时额度也用不上（页面把额度挂在用量行上）：读全了没有份；没读全（`incomplete`）给一份空的，页面靠它说「没读全」。
+ */
 export function lendingParts(body, limit = PART_BYTES) {
   const parts = [], bytes = value => Buffer.byteLength(JSON.stringify(value)) + 1;
   let part = null, size = 0;
   const fresh = () => {
-    part = { friends: [], grants: [], models: [], rows: [], quotas: parts.length ? [] : body.quotas, incomplete: body.incomplete };
+    part = { friends: [], grants: [], models: [], rows: [], quotas: [], incomplete: body.incomplete };
     size = bytes(part);
   };
   // 放进这一份要多出的字节：行本身，加上三张表里还没有的项。
-  const cost = row => bytes(row) + [['friends', 2], ['grants', 3], ['models', 4]]
+  const rowCost = row => bytes(row) + [['friends', 2], ['grants', 3], ['models', 4]]
     .reduce((sum, [table, column]) => sum + (part[table].includes(body[table][row[column]]) ? 0 : bytes(body[table][row[column]])), 0);
-  const put = row => {
-    const at = (table, column) => { const value = body[table][row[column]]; let i = part[table].indexOf(value); if (i < 0) { i = part[table].length; part[table].push(value); } return i; };
-    size += cost(row);
-    part.rows.push([row[0], row[1], at('friends', 2), at('grants', 3), at('models', 4), ...row.slice(5)]);
-  };
-  for (const row of body.rows) {
+  const place = (cost, put) => {
     if (!part) fresh();
-    if (part.rows.length && size + cost(row) > limit) { parts.push(part); fresh(); }
-    put(row);
+    if ((part.rows.length || part.quotas.length) && size + cost() > limit) { parts.push(part); fresh(); }
+    size += cost();
+    put();
+  };
+  if (!body.rows.length) {
+    if (!body.incomplete) return parts;
+    fresh();
+    return [part];
   }
-  if (part) parts.push(part);
+  for (const row of body.rows) {
+    place(() => rowCost(row), () => {
+      const at = (table, column) => { const value = body[table][row[column]]; let i = part[table].indexOf(value); if (i < 0) { i = part[table].length; part[table].push(value); } return i; };
+      part.rows.push([row[0], row[1], at('friends', 2), at('grants', 3), at('models', 4), ...row.slice(5)]);
+    });
+  }
+  for (const quota of body.quotas) place(() => bytes(quota), () => part.quotas.push(quota));
+  parts.push(part);
   return parts;
 }
 

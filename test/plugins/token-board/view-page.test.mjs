@@ -638,6 +638,37 @@ test('借用：执行记录没读全时写明数字可能偏少，额度读数�
   assert.equal(page.all(n => n.attrs?.class === 'qbar', block).length, 0);
 });
 
+test('借用：两个本人身份时榜单上「我」那行不列借用，按好友的明细在「我」卡片底部点开看', async t => {
+  const { page } = await open(t, [...friendsOf(lendingOfX()), stateOf(Y, { author: C, friends: [B] }), ...usageOf(Y, { author: C, sourceId: 'y2', buckets: [bucket(DAY + 2500, 10)] })]);
+  assert.equal(page.all(n => n.attrs?.class === 'row me').length, 2, '两个本人身份');
+  for (let i = 0; i < 2; i++) page.all(n => n.attrs?.class === 'row me')[i].children[0].fire('click');
+  assert.equal(page.all(n => n.attrs?.class === 'detail').length, 2);
+  assert.equal(page.all(n => n.attrs?.class === 'lend').length, 0, '分不出归哪个本人身份，「我」那几行不列');
+  page.all(n => n.tag === 'button' && n.attrs?.class === 'mine-lend num')[0].fire('click');
+  const open_ = page.all(n => n.attrs?.class === 'lend open')[0];
+  assert.deepEqual(page.all(n => n.attrs?.class?.startsWith('dir'), open_).map(n => n.textContent.split(' ')[0]), ['借自', '借给']);
+});
+
+test('借用：Agent 行有一项不够减（用量桶与执行记录对不齐）就不拆，原小计原样', async t => {
+  // B 的 opus 只有输入 50；借我的那一轮报了 30 输出：输出那一项不够减，不拆。
+  const map = lendingMap([{ local: true, status: { lent: [{ authorizationId: 'g-1', friend: B, subject: 'rootAuthor', agent: 'x', agentId: 'claude', title: 'Codex' }], borrowed: [] } }]);
+  const [body] = lendingParts(lendingBody([{ providerId: MINE, executionId: 'odd', authorizationId: 'g-1', startedAt: DAY + 1000, endedAt: DAY + 2000, state: 'completed', usage: { asked: 'opus', output: 30 } }], map, { now: NOW }));
+  const { page } = await open(t, friendsOf({ owner: X.id, location: X.name, local: true, id: 'lending-odd', version: '1', spec: { record: 'lending', body } }));
+  page.all(n => n.attrs?.class?.startsWith('row'))[1].children[0].fire('click');
+  headOf(page, 'opus', page.all(n => n.attrs.class === 'detail')[0]).fire('click');
+  const opened = page.all(n => n.attrs.class === 'detail')[0];
+  assert.deepEqual(page.all(n => n.attrs?.class === 'sect', opened).map(n => n.children[1].children.map(row => row.textContent)), [['claude50 · ≈ $0.05 · 1 回合']]);
+});
+
+test('借用：没读全、这个时间窗里又没有借用时，「我」卡片底部照样写明没读全', async t => {
+  const map = lendingMap([]);
+  const [body] = lendingParts(lendingBody([], map, { now: NOW, complete: false }));
+  const { page } = await open(t, friendsOf({ owner: X.id, location: X.name, local: true, id: 'lending-partial', version: '1', spec: { record: 'lending', body } }));
+  assert.match(texts(page, 'mine-lend num')[0], /没读全/);
+  for (const row of page.all(n => n.attrs?.class?.startsWith('row'))) row.children[0].fire('click');
+  assert.equal(page.all(n => n.attrs?.class === 'lend').length, 0);
+});
+
 test('借用：没有借用记录时页面和以前一样，没有借用块、没有小字、型号明细没有借用行', async t => {
   const { page } = await open(t, friendsOf());
   assert.deepEqual(texts(page, 'mine-lend num'), []);
