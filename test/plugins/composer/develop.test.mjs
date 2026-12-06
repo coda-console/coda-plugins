@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
 import { vendorOf } from '../../../plugins/composer/scripts/lead-review.mjs';
+import { fakeCoda, instance } from '../../helpers/agent-instances.mjs';
 import { evaluateTyped, typedOutputs } from './feel.mjs';
 
 const script = fileURLToPath(new URL('../../../plugins/composer/scripts/develop.mjs', import.meta.url));
@@ -22,6 +23,7 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const work = join(root, 'work'), origin = join(root, 'origin.git'), bin = join(root, 'bin'), artifacts = join(root, 'artifacts');
   for (const path of [work, bin, artifacts]) mkdirSync(path);
+  fakeCoda(bin);
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, CODA_ARTIFACTS: artifacts, RUNNER_TEMP: root,
     GITHUB_RUN_ID: 'run-1', GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '输入框', GOAL: '输入框可以输入', BASE: '',
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
@@ -201,7 +203,7 @@ const pieceInputs = async (outputs, inputs) => {
 // review-commit 的输出交给「记下整体评审结果」：发现按 level 分级。
 const reviewed = (findings, extra = {}) => ({ DECISION: findings.some(f => f.level === 'must') ? 'REQUEST_CHANGES' : findings.length ? 'COMMENT' : 'APPROVE',
   FINDINGS: JSON.stringify(findings.map(f => ({ kind: 'correctness', location: '', detail: '', ...f }))), LINE: findings.some(f => f.level === 'must') ? '评审要求修改' : '评审通过', REPORT: '评审原文', ...extra });
-const KICKOFF = { executor: { agent: 'codex', model: 'gpt-6.1-sol', options: { 'service-tier': 'priority' } }, executor2: { agent: 'claude-sdk' }, reviewer: { agent: 'kimi', effort: 'high' }, overallReviewer: { agent: 'grok' } };
+const KICKOFF = { executor: { agent: instance('codex'), model: 'gpt-6.1-sol', options: { 'service-tier': 'priority' } }, executor2: { agent: instance('claude-sdk') }, reviewer: { agent: instance('kimi'), effort: 'high' }, overallReviewer: { agent: instance('grok') } };
 
 test('派一块：第一行标题、其后任务书，人选默认取开工单的执行者、备用执行者与评审者（整体评审者不评块）', async t => {
   const f = fixture(t); f.run('branch');
@@ -215,35 +217,38 @@ test('派一块：第一行标题、其后任务书，人选默认取开工单�
 
 test('派一块：备注最前面换人的行覆盖开工值，「无」表示这一块不用，没写的照旧；开工值渲染出的行原样能读回', async t => {
   const f = fixture(t); f.run('branch');
-  const note = '- 执行者：opencode，模型 big-1，强度 max，模式 build\n评审者: 无\n\n补测试\n给登录跳转补回归测试';
+  const note = `- 执行者：${instance('opencode')}，模型 big-1，强度 max，模式 build\n评审者: 无\n\n补测试\n给登录跳转补回归测试`;
   const outputs = f.dispatch('piece', note);
   assert.deepEqual([outputs.route, outputs.title, outputs.task], ['piece', '补测试', '给登录跳转补回归测试']);
   assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', base: 'main', title: '补测试', task: '给登录跳转补回归测试', sync: false,
-    executor: { agent: 'opencode', model: 'big-1', effort: 'max', mode: 'build' }, executor2: KICKOFF.executor2, reviewer: null, leadDirectReview: false });
+    executor: { agent: instance('opencode'), model: 'big-1', effort: 'max', mode: 'build' }, executor2: KICKOFF.executor2, reviewer: null, leadDirectReview: false });
   // 开工值在「需求进行中」里写成同样的行：抄过来就是同一组人选（其他选项不在行里）。
   const { nodes } = await definition(), doc = nodes.progress.documentation[0].text;
   const rendered = doc.replace(/{{([\s\S]*?)}}/g, (_, e) => { const v = evaluate(e, { inputs: { ...KICKOFF, delivery: '', devices: false }, req: {}, resume: { reason: '' } }).value; return v ?? ''; });
   const lines = rendered.split('\n').filter(l => /^- (执行者|评审者)：/.test(l)).slice(0, 2);
   const back = await pieceInputs(f.dispatch('piece', `${lines.join('\n')}\n标题\n任务`), { executor: null, executor2: null, reviewer: null });
-  assert.deepEqual([back.executor, back.reviewer], [{ agent: 'codex', model: 'gpt-6.1-sol' }, { agent: 'kimi', effort: 'high' }]);
+  assert.deepEqual([back.executor, back.reviewer], [{ agent: instance('codex'), model: 'gpt-6.1-sol' }, { agent: instance('kimi'), effort: 'high' }]);
   // 人选只有执行者、备用执行者、评审者三行：「第二评审者」不是换人的行，不派。
   assert.equal(f.dispatch('piece', '第二评审者：cursor\n标题\n任务').title, '第二评审者：cursor', '不认第二评审者');
 });
 
-test('派一块：换人的行写「目标 …」输出各角色的 AgentTarget，FEEL 拼进 agent 对象；没写目标就不含 agentTarget，重复写报错', async t => {
+test('派一块：换人的行冒号后写 Agent 实例引用（本机的、借来的一样），各角色只输出引用与模型、强度、模式，不再有目标', async t => {
   const f = fixture(t); f.run('branch');
-  const uuid = '0b1f1f96-6060-4c7e-aeb3-fd461b49890b';
-  const outputs = f.dispatch('piece', `- 执行者：codex，模型 big-1，目标 ${uuid}\n备用执行者：claude-sdk，目标 ${uuid}\n评审者: kimi，模式 plan，目标 ${uuid}\n标题\n任务`);
-  assert.deepEqual([outputs.route, outputs.executorAgentTarget, outputs.executor2AgentTarget, outputs.reviewerAgentTarget], ['piece', uuid, uuid, uuid]);
+  const [local, borrowed] = [instance('codex'), instance('claude-sdk', true)];
+  const outputs = f.dispatch('piece', `- 执行者：${local}，模型 big-1\n备用执行者：${borrowed}\n评审者: ${instance('kimi', true)}，模式 plan\n标题\n任务`);
+  assert.deepEqual([outputs.route, outputs.executor, outputs.executorModel, outputs.executor2, outputs.reviewer, outputs.reviewerMode], ['piece', local, 'big-1', borrowed, instance('kimi', true), 'plan']);
+  assert.ok(!Object.keys(outputs).some(name => /AgentTarget/.test(name)), Object.keys(outputs).join(' '));
   assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', base: 'main', title: '标题', task: '任务', sync: false,
-    executor: { agent: 'codex', model: 'big-1', agentTarget: uuid }, executor2: { agent: 'claude-sdk', agentTarget: uuid }, reviewer: { agent: 'kimi', mode: 'plan', agentTarget: uuid }, leadDirectReview: false });
-  const plain = f.dispatch('piece', '执行者：codex，模型 big-1\n评审者：无\n标题\n任务');
-  assert.deepEqual([plain.executorAgentTarget, plain.executor2AgentTarget, plain.reviewerAgentTarget], ['', '', '']);
-  const inputs = await pieceInputs(plain, KICKOFF);
-  assert.deepEqual([inputs.executor, inputs.executor2, inputs.reviewer], [{ agent: 'codex', model: 'big-1' }, KICKOFF.executor2, null], '没写目标：不含 agentTarget，没换人的角色照旧');
-  const twice = f.dispatch('piece', `执行者：codex，目标 ${uuid}，目标 other\n标题\n任务`);
-  assert.equal(twice.route, 'progress');
-  assert.ok(twice.feedback.includes('「执行者」那一行的「目标 other」看不懂') && twice.feedback.includes('「目标 …」'), twice.feedback);
+    executor: { agent: local, model: 'big-1' }, executor2: { agent: borrowed }, reviewer: { agent: instance('kimi', true), mode: 'plan' }, leadDirectReview: false });
+  for (const [note, why] of [
+    [`执行者：${local}，目标 ${borrowed}\n标题\n任务`, `「执行者」那一行的「目标 ${borrowed}」看不懂：实例引用之后只认「模型 …」「强度 …」「模式 …」`],
+    ['执行者：codex\n标题\n任务', '「执行者」那一行冒号后要先写 Agent 实例引用（coda://agents/<UUID>'],
+    [`执行者：${local}?model=big-1\n标题\n任务`, '「执行者」那一行冒号后要先写 Agent 实例引用'],
+  ]) {
+    const refused = f.dispatch('piece', note);
+    assert.equal(refused.route, 'progress', note);
+    assert.ok(refused.feedback.includes(why), refused.feedback);
+  }
 });
 
 test('派块的写法解析不了、开工没填执行者备注也没写：不派，带着原因回到需求进行中，回来的原因保留', t => {
@@ -252,12 +257,12 @@ test('派块的写法解析不了、开工没填执行者备注也没写：不�
   for (const [choice, note, fixer, why] of [
     ['piece', '', true, '第一行写这一块的标题，其后写任务书'],
     ['piece', '只有标题', true, '第一行写这一块的标题，其后写任务书'],
-    ['piece', '执行者：codex\n', true, '第一行写这一块的标题，其后写任务书'],
-    ['piece', '执行者：codex，温度 0.3\n标题\n任务', true, '「执行者」那一行的「温度 0.3」看不懂'],
-    ['piece', '执行者：codex，模型 a，模型 b\n标题\n任务', true, '「执行者」那一行的「模型 b」看不懂'],
-    ['piece', '执行者：无\n标题\n任务', true, '「执行者」那一行冒号后要先写 Agent ID'],
-    ['piece', '评审者：Codex Big\n标题\n任务', true, '「评审者」那一行冒号后要先写 Agent ID'],
-    ['piece', '评审者：kimi\n- 评审者：无\n标题\n任务', true, '「评审者」写了两次'],
+    [`piece`, `执行者：${instance('codex')}\n`, true, '第一行写这一块的标题，其后写任务书'],
+    ['piece', `执行者：${instance('codex')}，温度 0.3\n标题\n任务`, true, '「执行者」那一行的「温度 0.3」看不懂'],
+    ['piece', `执行者：${instance('codex')}，模型 a，模型 b\n标题\n任务`, true, '「执行者」那一行的「模型 b」看不懂'],
+    ['piece', '执行者：无\n标题\n任务', true, '「执行者」那一行冒号后要先写 Agent 实例引用'],
+    ['piece', '评审者：Codex Big\n标题\n任务', true, '「评审者」那一行冒号后要先写 Agent 实例引用'],
+    ['piece', `评审者：${instance('kimi')}\n- 评审者：无\n标题\n任务`, true, '「评审者」写了两次'],
     ['piece', '标题\n任务', false, '开工没填执行者'],
     ['sync', '', false, '开工没填执行者'],
   ]) {
@@ -268,7 +273,7 @@ test('派块的写法解析不了、开工没填执行者备注也没写：不�
   }
   assert.match(f.reason(), /合并前检查未通过/, '写法不对不清掉回来的原因');
   // 开工没填执行者时，备注里写了就能派。
-  assert.equal(f.dispatch('piece', '执行者：codex\n标题\n任务', false).route, 'piece');
+  assert.equal(f.dispatch('piece', `执行者：${instance('codex')}\n标题\n任务`, false).route, 'piece');
 });
 
 test('跟上目标分支：派 sync=true 的块，标题与任务固定，备注写了附在后面，最前面换人的行照样认', async t => {
@@ -278,9 +283,9 @@ test('跟上目标分支：派 sync=true 的块，标题与任务固定，备注
   assert.match(plain.task, /^把目标分支 main 最新的提交合并进需求分支 req\/run-1，让需求分支跟上它：解冲突，数据库迁移等版本号和目标分支撞号时顺延需求分支这边的/);
   const inputs = await pieceInputs(plain, KICKOFF);
   assert.deepEqual([inputs.sync, inputs.executor, inputs.reviewer], [true, KICKOFF.executor, KICKOFF.reviewer]);
-  const noted = f.dispatch('sync', '执行者：claude-sdk\n注意 migrations 目录');
+  const noted = f.dispatch('sync', `执行者：${instance('claude-sdk')}\n注意 migrations 目录`);
   assert.equal(noted.task, `${plain.task}\n\n注意 migrations 目录`);
-  assert.deepEqual((await pieceInputs(noted, KICKOFF)).executor, { agent: 'claude-sdk' });
+  assert.deepEqual((await pieceInputs(noted, KICKOFF)).executor, { agent: instance('claude-sdk') });
 });
 
 test('块结束回到需求进行中：合进了写上提交和块的运行；没正常结束（失败、取消、主 Agent 在块里放弃）带着原因、要先核实合入状态，需求运行不失败', t => {
@@ -722,10 +727,9 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(line(filled, '- 评审者：'), '- 评审者：kimi');
   const section = filled.slice(filled.indexOf('块的人选默认用开工时填的：'), filled.indexOf('难的或性质不同的块要换人'));
   assert.deepEqual(section.split('\n').slice(1).filter(Boolean).map(l => l.split('：')[0]), ['- 执行者', '- 备用执行者', '- 评审者'], '人选只列这三行，整体评审者不在其中');
-  const targeted = render(doc, { inputs: { ...people, executor: { ...chosen, agentTarget: 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a' }, executor2: { ...backup, agentTarget: '' }, reviewer: { agent: 'kimi', agentTarget: 'uuid-1' } }, run: { id: 'run-1' }, req: {}, resume: { reason: '' } });
-  assert.equal(line(targeted, '- 执行者：'), '- 执行者：codex，模型 gpt-6.1-sol，强度 ultra，目标 coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a');
-  assert.equal(line(targeted, '- 备用执行者：'), '- 备用执行者：claude-sdk，模式 plan');
-  assert.equal(line(targeted, '- 评审者：'), '- 评审者：kimi，目标 uuid-1');
+  const referred = render(doc, { inputs: { ...people, executor: { ...chosen, agent: instance('codex', true) } }, run: { id: 'run-1' }, req: {}, resume: { reason: '' } });
+  assert.equal(line(referred, '- 执行者：'), `- 执行者：${instance('codex', true)}，模型 gpt-6.1-sol，强度 ultra`);
+  assert.ok(doc.includes('冒号后先写 Agent 实例引用（coda://agents/<UUID>') && !doc.includes('「目标 …」') && !doc.includes('目标 <'), '写法说明写实例引用，不再有目标');
   const empty = render(doc, { inputs: { ...people, executor: null, executor2: null, reviewer: null }, run: { id: 'run-1' }, req: {}, resume: { reason: '' } });
   assert.equal(line(empty, '- 执行者：'), '- 执行者：没填');
   assert.equal(line(empty, '- 评审者：'), '- 评审者：没填');
@@ -1090,9 +1094,9 @@ test('自动合并：开了且这次运行的整体评审没出过必须修（ov
 
 // 假宿主：照流程定义从开始走到结束。网关按 FEEL 分流（并行网关走检查那一支），脚本步骤真跑 develop.mjs（env 照 coda:env 求值、输出照引擎转布尔），
 // 人工任务按引擎展开文字后交给 answers 里的函数答，调用的流程和服务步骤也由 answers 给结果（没给的服务步骤当作成功、没有输出）。
-async function host(f, inputs, message, answers, session) {
+async function host(f, inputs, message, answers, session, sessionAgentImpl) {
   const { nodes, values, route, next } = await definition();
-  const context = { inputs, run: { id: 'run-1', message }, github: { event: { coda: { session } } } }, visited = [], cards = [];
+  const context = { inputs, run: { id: 'run-1', message }, github: { event: { coda: { session, sessionAgentImpl } } } }, visited = [], cards = [];
   const value = v => (v.startsWith('=') ? evaluateTyped(v.slice(1), context) : v);
   const render = text => text.replace(/{{([\s\S]*?)}}/g, (_, e) => { const v = evaluateTyped(e, context); return v === null || v === undefined ? '' : String(v); });
   for (let step = 'start'; nodes[step].$type !== 'bpmn:EndEvent';) {
@@ -1148,9 +1152,10 @@ test('假宿主走一遍：两块的需求提交验收，整体评审有必须�
   t.diagnostic(`「批准合并」卡：\n${approveCard}`);
 });
 
-const LEAD = { agent: 'antigravity', model: 'gemini-4-carbon-high' };
-const RESPONDER = { kind: 'agent', threadId: 'thread-1', agent: LEAD.agent };
-const startLead = (f, lead = LEAD) => f.run('branch', { LEAD_DIRECT_REVIEW: 'true', LEAD_SESSION: JSON.stringify(lead) });
+// 开工主会话：github.event.coda.session 是它的 Agent 组合（实例引用），sessionAgentImpl 是实现 ID；签核答复者的 agent 也是实现 ID。
+const LEAD = { agent: instance('antigravity'), model: 'gemini-4-carbon-high' };
+const RESPONDER = { kind: 'agent', threadId: 'thread-1', agent: 'antigravity' };
+const startLead = (f, lead = LEAD, impl = 'antigravity') => f.run('branch', { LEAD_DIRECT_REVIEW: 'true', LEAD_SESSION: JSON.stringify(lead), LEAD_AGENT_IMPL: impl });
 const recordSource = (f, commit, agent, extra = {}) => f.run('piece-landed', {
   COMMIT: commit, PIECE_RUN: 'piece-1', PIECE_SOURCE: JSON.stringify({ landed: commit, commits: [commit], agent, note: '交付说明\n已验证', ...extra }),
 });
@@ -1169,7 +1174,7 @@ const sign = (f, choice = 'approve', responder = RESPONDER, note = '核对了提
 
 test('直审厂商映射按 Agent 与模型核对，代理、别名和远端降级', () => {
   const cases = [
-    [LEAD, 'google'],
+    [{ ...LEAD, agent: 'antigravity' }, 'google'],
     [{ agent: 'antigravity', model: 'claude-opus-4-7' }, 'anthropic'],
     [{ agent: 'antigravity', model: 'gpt-oss-120b' }, 'openai'],
     [{ agent: 'antigravity' }, null],
@@ -1178,26 +1183,25 @@ test('直审厂商映射按 Agent 与模型核对，代理、别名和远端降�
     [{ agent: 'codex', model: 'gpt-6.2-custom' }, null],
     [{ agent: 'codex', model: 'group/gpt-6.2-sol' }, null],
     [{ agent: 'antigravity', model: 'models/l-model-router-auto' }, null],
-    [{ agent: 'codex', agentTarget: 'coda://agents/unknown' }, null],
     [{ agent: 'open-code', model: 'gpt-6.2-sol' }, null],
     [{ agent: 'claude-sdk' }, 'anthropic'],
   ];
-  for (const [selection, expected] of cases) assert.equal(vendorOf(selection), expected, JSON.stringify(selection));
+  for (const [{ agent, ...selection }, expected] of cases) assert.equal(vendorOf(agent, selection), expected, JSON.stringify(selection));
 });
 
 test('直审识别 Kimi 原生目录的六个精确 ID，保留旧模型匹配', () => {
   for (const model of ['kimi-k2', 'kimi-k2.5', 'kimi-k2-thinking',
     'kimi-code/kimi-for-coding', 'kimi-code/kimi-for-coding-highspeed', 'kimi-code/k3',
     'kimi-code/k3-256k', 'kimi-code/k3.1-pro', 'kimi-code/k3.1-pro-highspeed']) {
-    assert.equal(vendorOf({ agent: 'kimi', model }), 'moonshot', model);
+    assert.equal(vendorOf('kimi', { model }), 'moonshot', model);
   }
   for (const model of ['kimi-code/kimi-for-coding-fast', 'kimi-code/k3-512k', 'kimi-code/k3x1-pro',
     'kimi-code/k3.1-pro-highspeed-preview', 'k3.1-pro', 'proxy/kimi-code/k3']) {
-    assert.equal(vendorOf({ agent: 'kimi', model }), null, model);
+    assert.equal(vendorOf('kimi', { model }), null, model);
   }
-  assert.equal(vendorOf({ agent: 'codex', model: 'kimi-code/k3' }), null);
-  assert.equal(vendorOf({ agent: 'kimi', model: 'gpt-6.2-sol' }), null);
-  assert.equal(vendorOf({ agent: 'kimi', model: 'kimi-code/k3', agentTarget: 'coda://agents/unknown' }), null);
+  assert.equal(vendorOf('codex', { model: 'kimi-code/k3' }), null);
+  assert.equal(vendorOf('kimi', { model: 'gpt-6.2-sol' }), null);
+  assert.equal(vendorOf(instance('kimi'), { model: 'kimi-code/k3' }), null, '实例引用不是实现 ID');
 });
 
 test('直审只识别已确认的 Fable、Grok Build Fast 和 Hydrogen ID，Ultracode 不改变 Claude 厂商', () => {
@@ -1217,14 +1221,14 @@ test('直审只识别已确认的 Fable、Grok Build Fast 和 Hydrogen ID，Ultr
     [{ agent: 'antigravity', model: 'grok-4.7-build-fast' }, null],
     [{ agent: 'grok', model: 'gemini-4-hydrogen' }, null],
   ];
-  for (const [selection, expected] of cases) assert.equal(vendorOf(selection), expected, JSON.stringify(selection));
+  for (const [{ agent, ...selection }, expected] of cases) assert.equal(vendorOf(agent, selection), expected, JSON.stringify(selection));
 });
 
 test('直审走图：无评审插件，覆盖派块执行者、主会话签核、检查与自动合并', async t => {
   const f = fixture(t);
-  const lead = { agent: 'claude-sdk', model: 'claude-fable-5-1[1m]', options: { ultracode: true } };
-  const responder = { ...RESPONDER, agent: lead.agent };
-  const executor = { agent: 'kimi', model: 'kimi-code/k3.1-pro' };
+  const lead = { agent: instance('claude-sdk'), model: 'claude-fable-5-1[1m]', options: { ultracode: true } };
+  const responder = { ...RESPONDER, agent: 'claude-sdk' };
+  const executor = { agent: instance('kimi', true), model: 'kimi-code/k3.1-pro' };
   const inputs = { ...KICKOFF, title: '直审需求', base: '', leadDirectReview: true, autoMerge: true, delivery: '', devices: false };
   const progress = [
     { choice: 'piece', note: `执行者：${executor.agent}，模型 ${executor.model}\n补测试\n补登录跳转测试` },
@@ -1249,7 +1253,7 @@ test('直审走图：无评审插件，覆盖派块执行者、主会话签核�
       return { choice: 'approve', note: '已核对固定 SHA 的改动。', responder };
     },
     'overall-call': () => assert.fail('未安装 review 插件'),
-  }, lead);
+  }, lead, 'claude-sdk');
   const order = ['sync', 'pr', 'checks', 'lead-signoff', 'premerge', 'github-checks', 'merge'];
   assert.deepEqual(result.visited.filter(step => order.includes(step)), order);
   assert.ok(!result.visited.some(step => ['overall-call', 'approve', 'joiners', 'merged'].includes(step)));
@@ -1262,7 +1266,7 @@ test('直审走图：无评审插件，覆盖派块执行者、主会话签核�
 test('直审人工批准：关闭自动合并、主动上交、答复身份和来源异常、未关闭待修项', async t => {
   const f = fixture(t); startLead(f);
   const sha = f.land('one', 'one');
-  recordSource(f, sha, { agent: 'codex' }, { openMust: 1 });
+  recordSource(f, sha, { agent: instance('codex') }, { openMust: 1 });
   const { pr } = prepareSignoff(f);
   const overall = auto => f.run('overall', { AUTO: String(auto), SUMMARY: pr.summary }).outputs;
   const cases = [
@@ -1271,6 +1275,7 @@ test('直审人工批准：关闭自动合并、主动上交、答复身份和�
     ['approve', null, true, /宿主未提供认证/],
     ['approve', { kind: 'user', threadId: null }, true, /签核答复者不是开工主会话/],
     ['approve', { ...RESPONDER, threadId: 'parent-thread' }, true, /签核答复者不是开工主会话/],
+    ['approve', { ...RESPONDER, agent: 'kimi' }, true, /签核答复者不是开工主会话/],
     ['approve', RESPONDER, true, /还有未关闭的待修项/],
   ];
   for (const [choice, responder, auto, reason] of cases) {
@@ -1286,27 +1291,30 @@ test('直审人工批准：关闭自动合并、主动上交、答复身份和�
 });
 
 test('直审按完整 PR 的 SHA 核对每个来源，包括同厂、未知模型与伪造 trailer', t => {
-  const lead = { agent: 'kimi', model: 'kimi-code/k3-256k' };
+  const lead = { agent: instance('kimi'), model: 'kimi-code/k3-256k' };
   const cases = [
-    [{ agent: 'kimi', model: 'kimi-code/k3.1-pro-highspeed' }, /同厂（moonshot）/],
-    [{ agent: 'codex', model: 'proxy/model' }, /执行者厂商不明/],
+    [{ agent: instance('kimi'), model: 'kimi-code/k3.1-pro-highspeed' }, /同厂（moonshot）/],
+    [{ agent: instance('kimi', true), model: 'kimi-code/k3.1-pro-highspeed' }, /同厂（moonshot）/],
+    [{ agent: instance('codex'), model: 'proxy/model' }, /执行者厂商不明/],
+    [{ agent: 'coda://agents/c0000000-0000-4000-8000-000000000000' }, /执行者厂商不明/],
+    [{ agent: instance('codex', true), model: 'gpt-6.2-sol' }, /执行者与开工主 Agent 异厂/],
     [null, /缺少可核验的流程来源/],
   ];
   for (const [worker, reason] of cases) {
-    const f = fixture(t); startLead(f, lead);
-    recordSource(f, f.land('one', 'one'), { agent: 'codex' });
+    const f = fixture(t); startLead(f, lead, 'kimi');
+    recordSource(f, f.land('one', 'one'), { agent: instance('codex') });
     const head = f.land('two', 'two', '块\n\nCoda-Piece: piece-1');
     if (worker) recordSource(f, head, worker);
     const { plan } = prepareSignoff(f);
     assert.match(plan.sources, reason);
-    assert.equal(sign(f, 'approve', { ...RESPONDER, agent: lead.agent }), 'overall');
-    assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, 'false');
+    assert.equal(sign(f, 'approve', { ...RESPONDER, agent: 'kimi' }), 'overall');
+    assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, String(/异厂/.test(plan.sources)));
   }
 });
 
 test('直审核对提交阶段的实际冲突解决者和纯 Git 同步提交', t => {
   const f = fixture(t); startLead(f);
-  recordSource(f, f.land('shared', 'branch side'), { agent: 'codex' });
+  recordSource(f, f.land('shared', 'branch side'), { agent: instance('codex') });
   f.advanceMain('shared', 'main side');
   assert.equal(f.run('sync-base', { FIXER: 'true' }).outputs.route, 'resolve');
   f.task({ merge: 'main', file: 'shared', text: 'both', answer: '解好了' });
@@ -1318,7 +1326,7 @@ test('直审核对提交阶段的实际冲突解决者和纯 Git 同步提交', 
   assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, 'false');
 
   const clean = fixture(t); startLead(clean);
-  recordSource(clean, clean.land('one', 'one'), { agent: 'codex' });
+  recordSource(clean, clean.land('one', 'one'), { agent: instance('codex') });
   clean.advanceMain('unrelated', 'main side');
   assert.equal(clean.run('sync-base').outputs.route, 'pr');
   assert.equal(clean.state().sources[clean.remote('req/run-1')].cleanSync, true);
@@ -1328,7 +1336,7 @@ test('直审核对提交阶段的实际冲突解决者和纯 Git 同步提交', 
 test('直审 base/head 漂移会作废签核与项目检查，合并前再核对', t => {
   for (const side of ['base', 'head']) {
     const f = fixture(t); startLead(f);
-    recordSource(f, f.land('one', 'one'), { agent: 'codex' });
+    recordSource(f, f.land('one', 'one'), { agent: instance('codex') });
     prepareSignoff(f);
     assert.equal(sign(f), 'overall');
     assert.equal(f.run('overall', { AUTO: 'true' }).outputs.auto, 'true');
@@ -1345,7 +1353,7 @@ test('直审 base/head 漂移会作废签核与项目检查，合并前再核对
 
 test('目标分支在同步后开 PR 前推进，先同步新 base 再出直审签核卡', t => {
   const f = fixture(t); startLead(f);
-  recordSource(f, f.land('one', 'one'), { agent: 'codex' });
+  recordSource(f, f.land('one', 'one'), { agent: instance('codex') });
   assert.equal(f.run('sync-base').outputs.route, 'pr');
   f.advanceMain('two', 'main updated');
   f.run('pr');
@@ -1358,7 +1366,7 @@ test('目标分支在同步后开 PR 前推进，先同步新 base 再出直审�
 
 test('直审退回修改后，对新 head 重新检查和签核，可重新获得自动合并资格', async t => {
   const f = fixture(t); startLead(f);
-  recordSource(f, f.land('one', 'one'), { agent: 'codex' });
+  recordSource(f, f.land('one', 'one'), { agent: instance('codex') });
   const { pr: before } = prepareSignoff(f);
   assert.equal(sign(f, 'approve', RESPONDER, '   '), 'signoff');
   assert.equal(sign(f, 'revise'), 'progress');
@@ -1368,7 +1376,7 @@ test('直审退回修改后，对新 head 重新检查和签核，可重新获�
   assert.equal(prepareSignoff(f).pr.checked, 'true');
   assert.equal(sign(f), 'overall');
   assert.match(f.run('overall', { AUTO: 'true' }).outputs.summary, /退回的版本还有待修项/);
-  recordSource(f, f.land('one', 'fixed'), { agent: 'codex' });
+  recordSource(f, f.land('one', 'fixed'), { agent: instance('codex') });
   const { pr: after } = prepareSignoff(f);
   assert.notEqual(after.head, before.head);
   assert.equal(after.checked, 'false');
@@ -1393,7 +1401,7 @@ test('最终直审卡截断文件索引和合计交付说明，三种答复都�
   f.git('fetch', 'origin', 'req/run-1'); f.git('switch', '--detach', 'FETCH_HEAD');
   for (let i = 0; i < 33; i++) writeFileSync(join(f.work, 'file-' + String(i).padStart(2, '0')), 'test');
   f.git('add', '.'); f.git('commit', '-m', '多文件修改'); f.git('push', 'origin', 'HEAD:refs/heads/req/run-1');
-  recordSource(f, f.git('rev-parse', 'HEAD'), { agent: 'codex' }, { note: '验证说明'.repeat(500) });
+  recordSource(f, f.git('rev-parse', 'HEAD'), { agent: instance('codex') }, { note: '验证说明'.repeat(500) });
   const { plan } = prepareSignoff(f);
   assert.equal(plan.index.split('\n').filter(line => /^    A\t/.test(line)).length, 30);
   assert.match(plan.index, /已截断，剩余 3 个文件/);

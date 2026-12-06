@@ -125,15 +125,13 @@ async function definition(source = workflow) {
   return { process, elements, nodes, values, params, route, next };
 }
 
-test('执行者选了别台的 Agent 时带上 --agent-target，没选就不带', t => {
-  const f = fixture(t);
-  const branchHead = f.advance('other', 'other');
-  f.task('one', 'first answer'); f.run('execute', { EXECUTOR: JSON.stringify({ agent: 'claude-sdk', agentTarget: 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a', model: 'cheap' }) });
-  assert.deepEqual(f.calls('agent')[0].args.slice(0, -2), ['--commit', branchHead, '--title', '输入框可以输入', '--agent', 'claude-sdk', '--model', 'cheap',
-    '--agent-target', 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a', '--json']);
-  const g = fixture(t);
-  g.task('one', 'first answer'); g.run('execute', { EXECUTOR: JSON.stringify({ agent: 'claude-sdk', agentTarget: '', model: 'cheap' }) });
-  assert.ok(!g.calls('agent')[0].args.includes('--agent-target'), g.calls('agent')[0].args.join(' '));
+test('执行者是 Agent 实例引用：--agent 原样传引用，本机的、借来的都不再带 --agent-target', t => {
+  for (const ref of ['coda://agents/a0000000-0000-4000-8000-000000000002', 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a']) {
+    const f = fixture(t);
+    const branchHead = f.advance('other', 'other');
+    f.task('one', 'first answer'); f.run('execute', { EXECUTOR: JSON.stringify({ agent: ref, model: 'cheap', agentTarget: 'stale' }) });
+    assert.deepEqual(f.calls('agent')[0].args.slice(0, -2), ['--commit', branchHead, '--title', '输入框可以输入', '--agent', ref, '--model', 'cheap', '--json']);
+  }
 });
 
 test('执行者从需求分支当前 head 开工；交付推到临时分支，不开 PR；之后的交付推同一个临时分支', t => {

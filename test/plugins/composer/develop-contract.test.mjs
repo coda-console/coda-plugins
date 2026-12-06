@@ -381,19 +381,22 @@ test('范围门禁在流程里的位置：开 PR 之后、项目检查之前；�
   assert.ok(!values(flow.process).some(v => v.$type === 'coda:Input' && v.name === 'contract' && v.default !== undefined), '契约没有默认值');
 });
 
-test('派块换人带「目标」：progress-result 的 AgentTarget 拼进 agent 对象，没写不含 agentTarget，没换人原样传开工值', async () => {
+test('派块换人：progress-result 的实例引用与设置拼成 agent 对象，没有 agentTarget；没换人原样传开工值', async () => {
   const { params, nodes, values } = await definition();
-  const kickoff = { executor: { agent: 'codex' }, executor2: { agent: 'claude-sdk' }, reviewer: { agent: 'kimi' } };
-  const result = extra => ({ executor: '', executor2: '', reviewer: '', executorModel: '', executorEffort: '', executorMode: '', executorAgentTarget: '', executor2Model: '', executor2Effort: '', executor2Mode: '', executor2AgentTarget: '',
-    reviewerModel: '', reviewerEffort: '', reviewerMode: '', reviewerAgentTarget: '', ...extra });
+  const ref = n => `coda://agents/a0000000-0000-4000-8000-00000000000${n}`;
+  const kickoff = { executor: { agent: ref(1) }, executor2: { agent: ref(2) }, reviewer: { agent: ref(3) } };
+  const result = extra => ({ executor: '', executor2: '', reviewer: '', executorModel: '', executorEffort: '', executorMode: '', executor2Model: '', executor2Effort: '', executor2Mode: '',
+    reviewerModel: '', reviewerEffort: '', reviewerMode: '', ...extra });
   const value = (name, extra) => evaluate(params('piece')[name].slice(1), { inputs: kickoff, 'progress-result': result(extra) }).value;
-  assert.deepEqual(value('executor', { executor: 'opencode', executorAgentTarget: 'uuid-1' }), { agent: 'opencode', agentTarget: 'uuid-1' });
-  assert.deepEqual(value('executor2', { executor2: 'kimi', executor2Model: 'm', executor2AgentTarget: 'uuid-2' }), { agent: 'kimi', model: 'm', agentTarget: 'uuid-2' });
-  assert.deepEqual(value('reviewer', { reviewer: 'grok', reviewerAgentTarget: 'uuid-3' }), { agent: 'grok', agentTarget: 'uuid-3' });
-  assert.deepEqual(value('executor', { executor: 'opencode' }), { agent: 'opencode' });
-  assert.deepEqual([value('executor', {}), value('executor2', { executor2AgentTarget: 'x' }), value('reviewer', {})], [kickoff.executor, kickoff.executor2, kickoff.reviewer]);
-  for (const role of ['executor', 'executor2', 'reviewer']) assert.ok(values(nodes['progress-result']).some(v => v.name === `${role}AgentTarget`), role);
-  assert.ok(nodes.progress.documentation[0].text.includes('「目标 …」'));
+  assert.deepEqual(value('executor', { executor: ref(5) }), { agent: ref(5) });
+  assert.deepEqual(value('executor2', { executor2: ref(3), executor2Model: 'm' }), { agent: ref(3), model: 'm' });
+  assert.deepEqual(value('reviewer', { reviewer: ref(4), reviewerMode: 'plan' }), { agent: ref(4), mode: 'plan' });
+  assert.deepEqual([value('executor', {}), value('executor2', {}), value('reviewer', {})], [kickoff.executor, kickoff.executor2, kickoff.reviewer]);
+  for (const role of ['executor', 'executor2', 'reviewer']) assert.ok(!values(nodes['progress-result']).some(v => v.name === `${role}AgentTarget`), role);
+  assert.ok(!JSON.stringify(params('piece')).includes('agentTarget'));
+  const doc = nodes.progress.documentation[0].text;
+  assert.ok(doc.includes('冒号后先写 Agent 实例引用（coda://agents/<UUID>'), doc);
+  assert.ok(!doc.includes('「目标 …」') && !doc.includes('agentTarget'));
 });
 
 test('契约只交给提交验收的项目检查：没勾「交用户批准」时 inputs 是 { contract: 原文 }，勾了为空；合并前检查、块都不带', async () => {
@@ -419,8 +422,8 @@ test('「交用户批准」：选项总是显示，说明写明范围门禁、�
     'head 与最近一次评完的整体评审的 head 不同时', 'head 没变不重评']) assert.ok(on.includes(text) && off.includes(text), text);
   assert.ok(on.includes('范围门禁在当前 head 上没有违例、整体评审评在当前 head 上且没有必须修、这次没勾「交用户批准」时直接合并（合并提交，合并后只跑契约 hooks 里列的流程，没列的不跑）'), on);
   assert.ok(off.includes('通过后由用户批准合并（合并提交）。') && !off.includes('直接合并'), off);
-  const targeted = render({ executor: { ...KICKOFF.executor, agentTarget: 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a' } });
-  assert.ok(targeted.includes('- 执行者：codex，模型 gpt-6.1-sol，目标 coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a\n') && on.includes('- 执行者：codex，模型 gpt-6.1-sol\n'));
+  const instance = render({ executor: { ...KICKOFF.executor, agent: 'coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a' } });
+  assert.ok(instance.includes('- 执行者：coda://agents/0d457a45-c7cd-4b13-a003-1e2de5400d7a，模型 gpt-6.1-sol\n'), instance);
   for (const text of [on, off]) assert.ok(!/设备验收|需求交付|待交付|非契约|这次运行还没整体评审过/.test(text), text);
   const review = nodes.review.documentation[0].text.replace(/{{([\s\S]*?)}}/g, (_, e) => evaluateTyped(e, { inputs: { contract: CONTRACT }, req: {}, pr: {}, overall: {} }) ?? '');
   assert.ok(review.includes('需求分支 head 变了，再提交验收会在新 head 上重评；要在 head 没变时再评就勾「重新整体评审」。') && !review.includes('不再评，要再评'), review);

@@ -10,18 +10,18 @@ const other = [{ who: { agent: 'claude-sdk', model: 'claude-opus-5-5' } }];
 test('Ultra 名单通用：凡为委派的工作选 Agent 都按任务从名单选，带上选项；不点名流程输入', () => {
   const full = on(list);
   assert.match(full, /- agent=codex model=gpt-6\.1-sol effort=ultra mode=agent options=\{"service-tier":"priority"\}: 任何工作/);
-  assert.match(full, /For any delegated work that needs an Agent \(Coda spawn, or a workflow input that asks for one\), pick it from this list by task \(pass agent\/agentTarget\/model\/effort\/mode\/options\)/);
+  assert.match(full, /For any delegated work that needs an Agent \(Coda spawn, or a workflow input that asks for one\), pick it from this list by task \(pass agent\/model\/effort\/mode\/options\)/);
   assert.match(full, /Your own agent only if no entry fits/);
   assert.ok(on([]).endsWith('Use your own agent and model for any delegated work that needs an Agent.'));
   for (const text of [full, on([]), OFF]) assert.doesNotMatch(text, /piece|develop|reviewer|executor2/);
 });
 
-test('Ultra 名单带 agentTarget 的条目输出 agentTarget=<id>，说明里提到它；不带的保持原格式', () => {
-  const full = on([{ who: { agent: 'codex', model: 'gpt-6.1-sol', agentTarget: '0b1f1f96-6060-4c7e-aeb3-fd461b49890b' }, when: '远程' }, { who: { agent: 'kimi', agentTarget: '' } }]);
-  assert.match(full, /^- agent=codex agentTarget=0b1f1f96-6060-4c7e-aeb3-fd461b49890b model=gpt-6\.1-sol: 远程$/m);
-  assert.match(full, /^- agent=kimi$/m);
-  assert.match(full, /\(pass agent\/agentTarget\/model\/effort\/mode\/options\)/);
-  assert.doesNotMatch(full, /undefined/);
+test('Ultra 名单的 agent 是实例引用，原样输出，不再有 agentTarget', () => {
+  const ref = 'coda://agents/0b1f1f96-6060-4c7e-aeb3-fd461b49890b';
+  const full = on([{ who: { agent: ref, model: 'gpt-6.1-sol', agentTarget: 'stale' }, when: '远程' }, { who: { agent: ref } }]);
+  assert.match(full, /^- agent=coda:\/\/agents\/0b1f1f96-6060-4c7e-aeb3-fd461b49890b model=gpt-6\.1-sol: 远程$/m);
+  assert.match(full, /^- agent=coda:\/\/agents\/0b1f1f96-6060-4c7e-aeb3-fd461b49890b$/m);
+  assert.doesNotMatch(full, /agentTarget|undefined/);
 });
 
 // 开发流程由用户在会话里开启，规则写在流程的任务里：Ultra 可以点名流程来说选谁，但不讲流程怎么走。
