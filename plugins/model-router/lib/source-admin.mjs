@@ -3,6 +3,7 @@
 //   POST /sources          → 新建或更新（body 是 Source 配置，加 apiKeyAction: keep|set|clear 与 set 时的 apiKey），回完整条目
 //   POST /sources/delete   → { id }
 //   POST /sources/models   → { id }（已保存的）或 { source, apiKey? }（临时配置，Key 不落盘），回 { ids }
+//   POST /sources/test     → { id }（已保存的）或 { source, apiKey? }（临时配置，Key 不落盘），回 { ok, status, models?, latencyMs, error? }
 export const MAX_BODY = 256 * 1024;
 
 const respond = (status, value, headers = {}) => new Response(JSON.stringify(value), {
@@ -25,7 +26,7 @@ async function readJson(request) {
 }
 
 const message = error => String(error?.message ?? error).slice(0, 200);
-const ROUTES = { '/sources': ['GET', 'POST'], '/sources/delete': ['POST'], '/sources/models': ['POST'] };
+const ROUTES = { '/sources': ['GET', 'POST'], '/sources/delete': ['POST'], '/sources/models': ['POST'], '/sources/test': ['POST'] };
 
 export function sourceAdmin(service, log = () => {}) {
   // 上游没回答或回答不合规是 502；配置不合规则（TypeError）照旧是 400。
@@ -44,6 +45,11 @@ export function sourceAdmin(service, log = () => {}) {
       if (source !== undefined) return respond(200, { ids: await upstream(service.trial(source, apiKey)) });
       const ids = typeof id === 'string' ? await upstream(service.probe(id)) : null;
       return ids ? respond(200, { ids }) : missing(id);
+    },
+    async '/sources/test'({ id, source, apiKey }) {
+      if (source !== undefined) return respond(200, await service.testTrial(source, apiKey));
+      const result = typeof id === 'string' ? await service.testSaved(id) : null;
+      return result ? respond(200, result) : missing(id);
     },
   };
   return async (request, { caller }) => {

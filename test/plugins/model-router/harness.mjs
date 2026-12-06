@@ -78,13 +78,16 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
   // 本机某一协议种类的全部记录（policy@1、models@1、source@1 都用这个读）；调某条 source@1 记录的操作。
   const recordsOf = kind => host.coda.list(kind, { scope: 'local' });
   const callSource = (recordId, operation, input) => host.call({ kind: 'model-router/source@1', id: recordId }, operation, input);
+  // 经 host.stream 调某条 source@1 记录的 direct 流：path 是协议的路径后缀（可带查询串），返回上游透传回来的 Response。
+  const direct = (recordId, path, { method = 'POST', body, headers = {}, signal } = {}) => host.stream({ kind: 'model-router/source@1', id: recordId }, 'direct',
+    new Request(`http://localhost${path}`, { method, headers: { ...(body !== undefined && typeof body !== 'string' ? { 'content-type': 'application/json' } : {}), ...headers }, ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }), ...(signal ? { signal } : {}) }));
   // 模拟 coda.serve('source-admin') 的一次请求：返回 { response, body }（body 是解析后的 JSON，text 是原文）。
   const admin = async (path, { method = 'GET', body, raw, caller } = {}) => {
     const request = new Request(`http://localhost${path}`, { method, ...(body === undefined && raw === undefined ? {} : { body: raw ?? JSON.stringify(body) }) });
     const response = await host.serve('source-admin', request, caller ? { caller } : undefined), text = await response.text();
     return { response, text, body: JSON.parse(text) };
   };
-  return { host, coda, services, emit, own, call, recordsOf, callSource, admin, counts, fail, watchers, views };
+  return { host, coda, services, emit, own, call, recordsOf, callSource, direct, admin, counts, fail, watchers, views };
 }
 
 export const settle = () => new Promise(resolve => setImmediate(resolve));

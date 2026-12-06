@@ -12,7 +12,7 @@
   "uses": {
     "coda/machine@1": ["read"],
     "model-router/policy@1": ["read", "write"],
-    "model-router/source@1": ["read"]
+    "model-router/source@1": ["read", "invoke"]
   },
   "contributes": {
     "capabilities": ["save-policy"],
@@ -297,12 +297,53 @@
               "required": ["ids", "origin"],
               "additionalProperties": false
             }
+          },
+          "receipt": {
+            "safe": true,
+            "description": "按 requestId 查这条 Source 的一次直连回执（只含非密信息：型号、状态码、耗时与脱敏的错误）；没有或不属于这条 Source 回 null。回执只在内存里，至多保留最近 200 条，重启即清。",
+            "input": {
+              "type": "object",
+              "properties": { "requestId": { "type": "string", "minLength": 1, "maxLength": 128 } },
+              "required": ["requestId"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": { "receipt": { "type": ["object", "null"], "properties": { "requestId": { "type": "string" }, "sourceId": { "type": ["string", "null"] }, "recordId": { "type": "string" }, "owner": { "type": ["string", "null"] }, "protocol": { "type": ["string", "null"] }, "configRevision": { "type": ["integer", "null"] }, "requestedModel": { "type": ["string", "null"] }, "actualModel": { "type": ["string", "null"] }, "status": { "type": ["integer", "null"] }, "latencyMs": { "type": "integer", "minimum": 0 }, "error": { "type": ["string", "null"] }, "at": { "type": "integer" } }, "additionalProperties": false } },
+              "required": ["receipt"],
+              "additionalProperties": false
+            }
+          },
+          "recent-receipts": {
+            "safe": true,
+            "description": "这条 Source 最近的直连回执，新的在前（默认 20 条，至多 100）。",
+            "input": {
+              "type": "object",
+              "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 100 } },
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": { "receipts": { "type": "array", "maxItems": 100, "items": { "type": "object", "properties": { "requestId": { "type": "string" }, "sourceId": { "type": ["string", "null"] }, "recordId": { "type": "string" }, "owner": { "type": ["string", "null"] }, "protocol": { "type": ["string", "null"] }, "configRevision": { "type": ["integer", "null"] }, "requestedModel": { "type": ["string", "null"] }, "actualModel": { "type": ["string", "null"] }, "status": { "type": ["integer", "null"] }, "latencyMs": { "type": "integer", "minimum": 0 }, "error": { "type": ["string", "null"] }, "at": { "type": "integer" } }, "required": ["requestId", "sourceId", "recordId", "owner", "protocol", "configRevision", "requestedModel", "actualModel", "status", "latencyMs", "error", "at"], "additionalProperties": false } } },
+              "required": ["receipts"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "streams": {
+          "direct": {
+            "description": "固定直连这条 Source 的上游（评测用）：请求路径是协议的路径后缀（如 /chat/completions、/models/<型号>:generateContent），查询串转发（可带 requestId 指定回执编号，不转发给上游；key 查询参数一律剥离）。单次执行，不重试、不回退，也不碰日常路由的冷却；上游的状态码、内容类型与响应流原样透传。结果落进可按 requestId 查询的回执。",
+            "shape": "http",
+            "subprotocol": "model-router-upstream/1",
+            "input": { "type": "object", "additionalProperties": false }
           }
         },
         "permissions": {
-          "read": { "title": "查看本机模型路由的上游连接（非密摘要）与它们的型号名", "read": true, "operations": ["models"] }
+          "read": { "title": "查看本机模型路由的上游连接（非密摘要）、它们的型号名与直连回执", "read": true, "operations": ["models", "receipt", "recent-receipts"] },
+          "invoke": { "title": "固定直连调用本机的模型来源（单次执行，不回退）", "read": true, "streams": ["direct"] }
         }
-      }    ],
+      }
+    ],
     "protocolImplementations": ["model-router/policy@1", "model-router/models@1", "model-router/source@1"],
     "directoryViews": ["manage"],
     "views": [

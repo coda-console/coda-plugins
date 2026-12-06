@@ -1,15 +1,35 @@
 // 持有机上的 Sources：SourceStore 加 `model-router/source@1` 记录的发布（每条 Source 一条本机记录，key 是 Source id；禁用的也保留，recordId 不漂移）
 // 与型号探测。记录只含非密摘要；Key 只在探测时由持有机从密文文件读出，拼进发给上游的请求头。
-import { fetchModelIds } from './models.mjs';
+import { randomUUID } from 'node:crypto';
+import { LIMITS as LISTING, fetchModelIds } from './models.mjs';
 import { PROTOCOLS, SOURCE, authOf, normalizeApiKey, normalizeSource, requestHeaders } from './protocols.mjs';
+import { Receipts } from './receipts.mjs';
+import { upstreamUrl } from './router.mjs';
 import { SourceStore } from './source-store.mjs';
+import { failure, invokeSource } from './upstream.mjs';
 
 const message = error => String(error?.message ?? error).slice(0, 200);
+// 读完请求体；信号中止时立刻放下读取（上传还开着也不挂住）并抛出。
+async function readBody(request, signal) {
+  const chunks = [];
+  if (request.body) {
+    const reader = request.body.getReader(), stop = () => { reader.cancel().catch(() => {}); };
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      for (let next = await reader.read(); !next.done; next = await reader.read()) chunks.push(next.value);
+    } finally { signal.removeEventListener('abort', stop); }
+    signal.throwIfAborted();
+  }
+  return Buffer.concat(chunks);
+}
+const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export class SourceService {
   // `machine()`：本机名（记录的 status.machine）；`listing`：fetchModelIds 的选项（测试注入 fetch、定时器）。
-  constructor(coda, { dir, now = Date.now, log = () => {}, machine = () => null, listing } = {}) {
-    Object.assign(this, { coda, now, log, machine, listing });
+  // `owner()`：本机的稳定机器 ID（回执的 owner）。
+  constructor(coda, { dir, now = Date.now, log = () => {}, machine = () => null, owner = () => null, listing } = {}) {
+    Object.assign(this, { coda, now, log, machine, owner, listing });
+    this.receipts = new Receipts();
     this.store = new SourceStore(dir, { now, log });
     this.recordIds = new Map();   // Source id → 宿主给记录的 ID
     this.errors = new Map();      // Source id → 最近一次探测的失败（成功后清掉）
@@ -118,5 +138,77 @@ export class SourceService {
     const { source, problem } = normalizeSource(config);
     if (problem) throw new TypeError(problem);
     return this.discover(source, apiKey === undefined ? null : normalizeApiKey(apiKey));
+  }
+
+  // direct 流：对记录对应的 Source 做固定的单次调用，不重试、不回退、不碰日常路由的冷却；状态码、内容类型与字节流原样透传，落定后记一条回执。
+  // 路径后缀取请求路径，查询串转发（requestId 除外，它只属于回执）。
+  async direct(request, { record, signal }) {
+    const started = this.now(), url = new URL(request.url), requestId = url.searchParams.get('requestId') ?? randomUUID();
+    if (!REQUEST_ID.test(requestId)) return failure(400, 'requestId 须为 1–128 个字母、数字或 . _ : -');
+    url.searchParams.delete('requestId');
+    const source = this.find(record);
+    const receipt = { requestId, sourceId: source?.id ?? record.key ?? null, recordId: record.id, owner: this.owner(), protocol: source?.protocol ?? null, configRevision: source?.configRevision ?? null };
+    const note = (extra, status) => this.receipts.add({ ...receipt, requestedModel: null, actualModel: null, status, error: null, ...extra, latencyMs: this.now() - started, at: this.now() });
+    const refuse = (status, text) => { note({ error: text }, status); return failure(status, text); };
+    if (!source) return refuse(404, `没有这个 Source：${record.id}`);
+    if (!source.enabled) return refuse(503, `Source ${source.id} 已停用`);
+    const apiKey = this.store.readSecret(source.id);   // 与上面的配置是同一刻的快照：等请求体时配置改了，也不会把新 Key 发给旧地址
+    let body = null;
+    if (request.method !== 'GET') {
+      try { body = await readBody(request, signal); } catch (error) {
+        return signal.aborted ? refuse(499, '已取消') : refuse(400, `读取请求体失败：${message(error)}`);
+      }
+    }
+    const { response, requestedModel, finished } = await invokeSource(source, apiKey, {
+      method: request.method, path: url.pathname, search: url.search, headers: Object.fromEntries(request.headers), body,
+    }, { signal, fetch: this.listing?.fetch });
+    finished.then(({ actualModel, error }) => note({ requestedModel, actualModel, error }, response.status));
+    return response;
+  }
+
+  // 已保存的 Source 用持有机当前的配置与密文测；没有这个 id 返回 null。
+  async testSaved(id) {
+    const source = this.store.toPublicRecord(id);
+    return source ? this.test(source, this.store.readSecret(id)) : null;
+  }
+
+  // 临时配置（还没保存）：Key 只在这一次请求里用，不落盘。配置不合规则抛 TypeError。
+  async testTrial(config, apiKey) {
+    const { source, problem } = normalizeSource(config);
+    if (problem) throw new TypeError(problem);
+    return this.test(source, apiKey === undefined ? null : normalizeApiKey(apiKey));
+  }
+
+  // 连通测试（不落盘、不改记录）：标准协议与 Gemini 发一次 GET /models；decisions、system-one 没有无副作用的列表接口，只校验配置与鉴权齐备，不发推理请求。
+  async test(source, key) {
+    const started = this.now(), elapsed = () => this.now() - started;
+    if (authOf(source).kind !== 'none' && !key) return { ok: false, status: null, latencyMs: 0, error: '缺少 API Key' };
+    if (!PROTOCOLS[source.protocol].standard && source.protocol !== 'google-gemini')
+      return { ok: true, checked: 'config', latencyMs: elapsed(), models: source.models };
+    const limits = { ...LISTING, ...this.listing?.limits }, signal = AbortSignal.timeout(limits.ms);
+    // 与 models.mjs 同一条路径规则：Anthropic 的 baseUrl 不含 /v1 时补 /v1/models。
+    const probe = source.protocol === 'anthropic-messages' ? { ...source, baseUrl: upstreamUrl({ kind: source.protocol, url: source.baseUrl }, '/v1/models').slice(0, -'/models'.length) } : source;
+    const { response, finished } = await invokeSource(probe, key, { method: 'GET', path: '/models' }, { signal, fetch: this.listing?.fetch });
+    const chunks = [];
+    let size = 0, error = null;
+    try {
+      for await (const chunk of response.body ?? []) {
+        size += chunk.length;
+        if (size > limits.bytes) { error = `响应超过 ${limits.bytes} 字节`; break; }
+        chunks.push(chunk);
+      }
+    } catch { error = signal.aborted ? `超过 ${limits.ms} 毫秒没有回应` : '读取响应失败'; }
+    await response.body?.cancel().catch(() => {});
+    const { error: failed } = await finished;
+    if (!response.ok) return { ok: false, status: response.status, latencyMs: elapsed(), error: signal.aborted ? `超过 ${limits.ms} 毫秒没有回应` : failed ?? `HTTP ${response.status}` };
+    if (error ?? failed) return { ok: false, status: response.status, latencyMs: elapsed(), error: error ?? failed };
+    // 标准协议只认 { data: [{ id }] }（同 models.mjs），只有 Gemini 是 { models: [{ name: 'models/…' }] }。
+    const gemini = source.protocol === 'google-gemini';
+    let items;
+    try { const body = JSON.parse(Buffer.concat(chunks).toString('utf8')); items = gemini ? body.models : body.data; } catch {}
+    if (!Array.isArray(items)) return { ok: false, status: response.status, latencyMs: elapsed(), error: '响应里没有型号列表' };
+    const names = items.map(item => gemini ? (typeof item?.name === 'string' ? item.name.replace(/^models\//, '') : null) : (typeof item?.id === 'string' ? item.id : null));
+    const models = [...new Set(names.filter(Boolean))].sort().slice(0, limits.ids);
+    return { ok: true, status: response.status, models, latencyMs: elapsed() };
   }
 }

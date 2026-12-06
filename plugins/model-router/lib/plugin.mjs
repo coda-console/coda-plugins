@@ -1,5 +1,5 @@
 // 模块的接线：策略同步、本地路由器、向 Coda 登记三个本机逻辑模型服务、协议 model-router/policy@1 的三个操作与 model-router/models@1 的 names，
-// 以及本机 Sources（model-router/source@1 记录与它的 models 操作、管理服务 source-admin）。
+// 以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts 操作、固定直连流 direct、管理服务 source-admin）。
 import { LeafMetadata } from './metadata.mjs';
 import { fetchModelIds } from './models.mjs';
 import { APIS, MODELS, POLICY, groupNames } from './policy.mjs';
@@ -32,7 +32,7 @@ export class ModelRouter {
       now: this.now, log: this.log, refreshMs: this.refreshMs,
       summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: () => { this.revise(); this.metadata.kick(); },
     });
-    this.sources = new SourceService(coda, { dir: coda.plugin.state, now: this.now, log: this.log, machine: () => this.sync.machineName, listing: this.listing });
+    this.sources = new SourceService(coda, { dir: coda.plugin.state, now: this.now, log: this.log, machine: () => this.sync.machineName, owner: () => this.sync.machineId, listing: this.listing });
     this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, getLimits: this.getLimits, cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits });
     try {
       this.disposables.push(
@@ -41,12 +41,15 @@ export class ModelRouter {
         coda.handle(POLICY, 'save', input => this.sync.save(input)),
         coda.handle(MODELS, 'names', () => this.names()),
         coda.handle(SOURCE, 'models', (input, { record }) => this.sourceModels(record)),
+        coda.handle(SOURCE, 'receipt', ({ requestId }, { record }) => ({ receipt: this.sources.receipts.get(record.id, requestId) })),
+        coda.handle(SOURCE, 'recent-receipts', ({ limit = 20 }, { record }) => ({ receipts: this.sources.receipts.recent(record.id, limit) })),
         coda.self.handle('policy-record', async () => {
           await this.sync.writing;
           const [record] = await coda.list(POLICY, { scope: 'local' });
           return { id: record?.id ?? null };
         }),
       );
+      this.disposables.push(await coda.stream(SOURCE, 'direct', (request, ctx) => this.sources.direct(request, ctx)));
       await this.sync.start();
       await this.sources.start();
       this.disposables.push(await coda.serve('source-admin', sourceAdmin(this.sources, this.log)));
