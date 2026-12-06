@@ -62,10 +62,12 @@ test('the lend form has the share-quota box off by default, submits it on grant,
   });
   const detail = await openFriend(page, FRIEND), picker = scrims(page)[2];
   const box = () => page.all(n => n.tag === 'input' && n.attrs.type === 'checkbox', picker)[0];
+  const label = () => page.all(n => n.attrs['aria-label'] === '展示名', picker)[0];
   const submit = () => page.all(n => n.tag === 'form', picker)[0].fire('submit', { preventDefault() {} });
   const choose = async () => { page.button('授出…').fire('click'); page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes('TA 名下的机器'), picker)[0].fire('click'); };
 
   await choose();
+  assert.equal(picker.hidden, false, 'the new grant form is visible');
   assert.equal(box().checked, false, 'off by default');
   assert.ok(picker.textContent.includes('向好友分享剩余额度') && picker.textContent.includes('脱敏'));
   // 轮次额度表单项与它互相独立：不填额度也能只开分享。
@@ -77,6 +79,7 @@ test('the lend form has the share-quota box off by default, submits it on grant,
 
   // 勾选后新建。
   await choose();
+  label().value = 'Claude 主力';
   box().checked = true;
   submit();
   await flush();
@@ -87,12 +90,15 @@ test('the lend form has the share-quota box off by default, submits it on grant,
   const sharedRow = () => listRows(page, detail).find(row => row.textContent.includes('已分享剩余额度'));
   kebabOf(page, sharedRow()).fire('click');
   page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('修改展示名'), detail)[0].fire('click');
+  assert.equal(picker.hidden, false, 'the edit form is visible');
+  assert.equal(detail.hidden, false, 'the friend detail stays open under the edit form');
+  assert.equal(label().value, 'Claude 主力');
   assert.equal(box().checked, true);
   box().checked = false;
   submit();
   await flush();
   const [edit] = sentOf(log, 'agents.edit');
-  assert.deepEqual([edit.msg.grant, edit.msg.shareQuota, edit.msg.quota, edit.machine], ['l1', false, null, 'a']);
+  assert.deepEqual([edit.msg.grant, edit.msg.label, edit.msg.shareQuota, edit.msg.quota, edit.machine], ['l1', 'Claude 主力', false, null, 'a']);
   assert.equal(picker.hidden, true);
   assert.ok(!sharedRow(), 'the marker goes with the switch');
 });
