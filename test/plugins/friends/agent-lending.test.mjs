@@ -1043,3 +1043,50 @@ test('v2 stop during authorization cannot open a runtime from the completed read
 });
 
 // Borrower Unix socket -> Accord suffix -> actual lender stream -> local runtime substitute.
+
+// Core 把 route 的 null 当撤权、结束借用连接，抛错（非 forbidden）当这次答不上。读 Accord 失败只能是答不上。
+async function lentRoute(t, subject) {
+  const isolated = { kind: RUNTIME, id: FORGED, owner: TEST_OWNER, local: true, plugin: 'antigravity',
+    spec: { nativeAgent: AGY, agent: 'antigravity', title: 'Isolated', models: [], defaultModel: '', efforts: [], isolated: true } };
+  const h = await setup(t, { isolated });
+  const { grant } = await h.self['agents.grant']({ subject, agent: AGY });
+  const readAccord = h.accord.get;
+  const breakAccord = code => { h.accord.get = async () => { throw fail(code, 'Accord 读失败'); }; };
+  return { ...h, grant, breakAccord, mendAccord: () => { h.accord.get = readAccord; } };
+}
+
+test('a route that cannot read the Accord is unanswered, not refused; without an Accord or a grant it is still refused', async t => {
+  const h = await lentRoute(t, { kind: 'machine', key: F1M });
+  const route = (more = {}, machine = F1M) => h.lending.gatewayRoute({ stream: 'runtime-out', caller: { friend: { machine } },
+    input: { target: targetId(MK, `${h.grant}\0${FORGED}`), participant: PARTICIPANT, connection: CONNECTION }, ...more });
+  const opened = await route();
+  assert.equal(opened.runtime.id, FORGED);
+  // forbidden 也要换掉：Core 把它当拒绝。
+  for (const code of ['service_unavailable', 'timeout', 'forbidden']) {
+    h.breakAccord(code);
+    assert.notEqual(await route({ renew: true }).catch(error => error), null, `${code}：复核时答 null 会让 Core 结束连接`);
+    for (const more of [{ renew: true }, {}]) await assert.rejects(route(more), { code: 'service_unavailable', effects: 'none' });
+  }
+  h.mendAccord();
+  assert.deepEqual(await route({ renew: true }), opened);
+  assert.equal(await route({ renew: true }, F2M), null, '授权不是给这台的');
+  h.breakAccord('not_found');
+  assert.equal(await route({ renew: true }), null, '确实没有 Accord');
+  h.mendAccord();
+  await h.self['agents.revoke']({ grant: h.grant });
+  assert.equal(await route({ renew: true }), null, '确实已撤权');
+});
+
+test('binding a participant for a route cannot refuse on an Accord it could not read', async t => {
+  const h = await lentRoute(t, { kind: 'rootAuthor', key: F1 });
+  const bind = () => h.host.call({ kind: BRIDGE, id: h.bridge.id }, 'bind-participant',
+    { agent: AGY, grant: h.grant, runtime: FORGED, participant: PARTICIPANT },
+    { caller: { delegatedFriend: { machine: F1M, rootAuthor: F1 } } });
+  h.breakAccord('service_unavailable');
+  // 入口机的 route 把 forbidden 与 not_found 翻成 null。
+  await assert.rejects(bind(), { code: 'service_unavailable' });
+  h.breakAccord('not_found');
+  await assert.rejects(bind(), { code: 'forbidden' });
+  h.mendAccord();
+  assert.deepEqual(await bind(), {});
+});

@@ -64,9 +64,13 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
 
-  async function identity() {
+  // `strict`（route 路径用）：只有 not_found 算没有身份，别的读失败是答不上；按没有身份往下走会答 null，Core 就结束连接。
+  async function identity({ strict = false } = {}) {
     let accord = null;
-    try { accord = await coda.get(ACCORD); } catch { /* 没有 Accord：没有身份 */ }
+    try { accord = await coda.get(ACCORD); } catch (e) {
+      if (strict && e?.code !== 'not_found') throw fail('service_unavailable', `Accord 暂时读不出来：${message(e)}`);
+      /* 没有 Accord：没有身份 */
+    }
     return identityOf(accord);
   }
   function identityOf(accord) {
@@ -466,7 +470,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   async function bindParticipant({ agent, grant, runtime, participant }, { record, caller, signal }) {
     if (record.id !== bridgeId || stopped || !caller?.delegatedFriend?.rootAuthor) throw refused();
     const row = await store.getAgentGrant(grant);
-    const { machine } = await identity();
+    const { machine } = await identity({ strict: true });
     const resource = row?.agent === agent && row.holder.machine === machine && await agentRecord(agent);
     const provider = native(resource) && await isolatedRuntime(resource);
     if (!provider || provider.id !== runtime || agentSubject(row).kind !== 'rootAuthor') throw refused();
@@ -636,7 +640,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     if (stopped || !caller?.friend || caller.delegatedFriend) return null;
     const { target, ...search } = input;
     const { rootAuthor } = caller.friend;
-    const { machine } = await identity();
+    const { machine } = await identity({ strict: true });
     const local = await gatewayGrant(target, caller, machine);
     if (local) {
       if (search.participant && !await store.checkAgentParticipant({
