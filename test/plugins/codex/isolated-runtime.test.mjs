@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
@@ -12,7 +12,7 @@ import { readFrames, writeFrames } from '@coda-console/protocol/frames';
 import { assertModelTools, captureEvidence, fakeResponses } from '../../helpers/codex-responses.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runtime.mjs';
-import { FRAME_BYTES, MCP_BYTES, openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
+import { openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
 import { reverseTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
 import { isolatedCatalog, isolatedConfig, nativeCodex, requireDarwin, sandboxCommand } from '../../../plugins/codex/agent/isolated-config.mjs';
 
@@ -28,11 +28,10 @@ const runtime = { name: KIND, streams: { 'runtime-out': { shape: 'read' }, 'runt
 const rpc = (id, method, params = {}) => ({ jsonrpc: '2.0', id, method, params });
 const grant = { id: randomUUID(), from: 0, to: 100, limit: 1 };
 
-async function fixture(t, { records = [native, bridge], spawnChild, ...options } = {}) {
+async function fixture(t, { records = [native, bridge], ...options } = {}) {
   const state = await realpath(await mkdtemp(join(tmpdir(), 'coda-isolated-codex-')));
   const mock = createMockCoda({ plugin: { id: 'codex', state }, records, protocols: [runtime] });
   const { coda } = mock;
-  if (spawnChild) coda.spawn = spawnChild;
   coda.query = async (record, operation, input) => {
     assert.deepEqual(record, { kind: bridge.kind, id: bridge.id });
     assert.equal(operation, 'execution-grant');
@@ -49,18 +48,11 @@ async function fixture(t, { records = [native, bridge], spawnChild, ...options }
   const [record] = await coda.list(KIND);
   const ref = record && { kind: KIND, id: record.id };
   const participant = randomUUID(), connection = randomUUID();
-  const stream = (name, body, caller = backend, signal, identifiers = {}) => {
-    const input = { connection, ...(name === 'runtime-out' ? { participant } : {}), ...identifiers };
-    return mock.stream(ref, name, new Request('http://runtime/?' + new URLSearchParams(input), {
-      signal, ...(body === undefined ? {} : { method: 'POST', body, duplex: 'half' }),
-    }), { caller });
-  };
-  const send = (frame, caller) => stream('runtime-in', writeFrames([frame]), caller);
   const admit = (caller, principal, authorizationId = null, participantId = participant) =>
     mock.contribute(KIND, 'execution-grant', { record: ref, caller, principal, authorizationId, participant: participantId });
   const revoke = async (caller, identity = peer) => mock.call({ kind: revocation, id: (await coda.list(revocation))[0].id },
     'forget-isolated', { runtime: ref.id, participant, peer: identity }, { caller });
-  return { coda, mock, ref, record, participant, connection, stream, send, admit, revoke };
+  return { coda, mock, ref, record, participant, connection, admit, revoke };
 }
 
 test('Darwin publication binds the native record; Linux withdraws it and the launch guard forbids other OSes', async t => {
@@ -77,85 +69,28 @@ test('Darwin publication binds the native record; Linux withdraws it and the lau
   assert.equal((await fixture(t, { records: [{ ...native, owner: 'another-machine' }] })).ref, undefined);
 });
 
-test('only authenticated Core and Friends enter; execution grants bind caller and Friends subject', async t => {
-  const f = await fixture(t, { open: async (_coda, { signal }) => {
-    const done = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
-    return { done, output: (async function* () { await done; })() };
-  } });
+test('execution grants bind authenticated Core identities, Friends subjects and the existing directory scope', async t => {
+  const f = await fixture(t);
   for (const caller of [
     { machine: TEST_OWNER, local: true }, { machine: TEST_OWNER, role: 'client' },
     { machine: 'other' }, { machine: 'other', role: 'backend', plugin: 'friends' },
     { machine: 'other', role: 'backend', plugin: 'codex' }, { friend: peer },
     { ...friend, friend: peer }, { ...friend, plugin: 'foreign' },
-  ]) {
-    await assert.rejects(f.stream('runtime-out', undefined, caller, undefined, { rootAuthor: peer.rootAuthor }), { code: 'forbidden' });
-    assert.equal(await f.admit(caller, principal), null);
-  }
+  ]) assert.equal(await f.admit(caller, principal), null);
   assert.equal(await f.admit(friend, ['friend', 'fake', peer.machine]), null);
   assert.equal(await f.admit({ ...friend, delegatedFriend: { ...peer, rootAuthor: 'fake' } }, ['friend', 'fake', peer.machine]), null);
-  assert.deepEqual(await f.admit(friend, principal), grant);
-  assert.equal((await f.admit(backend, ['backend', TEST_OWNER])).id, f.ref.id);
+  assert.deepEqual(await f.admit(friend, principal), { ...grant, scope: JSON.stringify(principal) });
+  const local = await f.admit(backend, ['backend', TEST_OWNER]);
+  assert.equal(local.id, f.ref.id);
+  assert.equal(local.scope, JSON.stringify(['core', TEST_OWNER]));
   assert.equal(await f.admit(backend, ['backend', 'other']), null);
   assert.equal(await f.admit(backend, ['backend', TEST_OWNER], grant.id), null);
-  for (const caller of [backend, { machine: 'other', role: 'backend', device: 'backend-token' }, friend, { ...backend, plugin: 'friends' }]) {
-    const response = await f.stream('runtime-out', undefined, caller);
-    const reader = readFrames(response.body);
-    assert.deepEqual((await reader.next()).value, { ready: true });
-    await reader.return();
-    // Give the aborted run time to leave the active map before reopening with a different caller.
-    await new Promise(resolve => setImmediate(resolve));
-  }
-});
-
-test('Core stream frames, reverse MCP response and cancellation, and Friends revocation', async t => {
-  const started = Promise.withResolvers();
-  const f = await fixture(t, { async open(_coda, { directory, forward, signal }) {
-    const output = new TransformStream(), writer = output.writable.getWriter();
-    const done = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
-      .then(() => writer.close());
-    await mkdir(directory, { recursive: true });
-    await writeFile(join(directory, 'transcript'), 'private');
-    started.resolve({ directory, forward });
-    return { done, output: output.readable, send: message => writer.write(message) };
-  } });
-  const response = await f.stream('runtime-out', undefined, friend);
-  const frames = readFrames(response.body);
-  assert.deepEqual((await frames.next()).value, { ready: true });
-  const { directory, forward } = await started.promise;
-  assert.equal((await f.stream('runtime-in', '\n', friend)).status, 204);
-  await assert.rejects(f.stream('runtime-in', writeFrames([{ acp: rpc(1, 'initialize') }, { acp: rpc(2, 'initialize') }]), friend), { code: 'invalid_input' });
-  await assert.rejects(f.send({ acp: rpc(1, 'initialize', { large: 'x'.repeat(FRAME_BYTES) }) }, friend), { code: 'invalid_input' });
-  await assert.rejects(f.send({ acp: rpc(1, 'initialize') }, backend), { code: 'not_found' });
-  const acp = rpc(1, 'initialize');
-  assert.equal((await f.send({ acp }, friend)).status, 204);
-  assert.deepEqual((await frames.next()).value, { acp });
-
-  const request = { method: 'POST', server: 'notes', body: JSON.stringify(rpc(8, 'tools/list')), headers: {} };
-  assert.equal((await forward({ ...request, body: 'x'.repeat(MCP_BYTES + 1) }, new AbortController().signal)).status, 413);
-  const call = forward(request, new AbortController().signal);
-  assert.deepEqual((await frames.next()).value, { mcp: 1, request });
-  const result = { status: 200, headers: {}, body: '{}' };
-  await assert.rejects(f.send({ mcpResult: 1, result: { ...result, body: 'x'.repeat(MCP_BYTES + 1) } }, friend), { code: 'invalid_input' });
-  assert.equal((await f.send({ mcpResult: 1, result }, friend)).status, 204);
-  assert.deepEqual(await call, result);
-
-  const abort = new AbortController();
-  const cancelled = assert.rejects(forward(request, abort.signal), { name: 'AbortError' });
-  assert.equal((await frames.next()).value.mcp, 2);
-  abort.abort();
-  assert.deepEqual((await frames.next()).value, { mcpCancel: 2 });
-  await cancelled;
-
-  const disconnected = assert.rejects(forward(request, new AbortController().signal), { name: 'AbortError' });
-  assert.equal((await frames.next()).value.mcp, 3);
-  await assert.rejects(f.revoke({ plugin: 'friends', machine: 'other', role: 'backend' }), { code: 'forbidden' });
+  const stopped = [];
+  f.coda.isolated = { async stop(input) { stopped.push(input); } };
+  await assert.rejects(f.revoke({ ...backend, plugin: 'foreign' }), { code: 'forbidden' });
   assert.deepEqual(await f.revoke({ ...backend, plugin: 'friends' }), {});
-  await disconnected;
-  assert.deepEqual(await f.revoke({ ...backend, plugin: 'friends' }), {});
-  await assert.rejects(readFile(join(directory, 'transcript')), { code: 'ENOENT' });
-  await assert.rejects(f.stream('runtime-out', undefined, friend), { code: 'forbidden' });
+  assert.deepEqual(stopped, [{ runtime: f.ref.id, scope: JSON.stringify(principal), participant: f.participant }]);
   assert.equal(await f.admit(friend, principal), null);
-  assert.equal((await frames.next()).done, true);
 });
 
 test('Seatbelt denies host HOME, .ssh, Coda state and project reads and writes including the APFS Data alias', { skip: process.platform !== 'darwin' }, async t => {
@@ -211,41 +146,54 @@ async function nativeSession(t, catalogOverride) {
     } });
   `);
   const children = [];
-  const f = await fixture(t, { open: openIsolated, async spawnChild(command, args, options) {
-    const child = spawn(command, catalogOverride ? ['--import', pathToFileURL(loader).href, ...args] : args, { ...options, detached: true, env: {
-      PATH: process.env.PATH,
-      CODEX_CONFIG: JSON.stringify({ features: { shell_tool: true }, web_search: 'live' }),
-      CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['first', 'second'] }),
-      CODA_MODEL_PROVIDERS: JSON.stringify(providers),
-    } });
-    child.exited = new Promise(resolve => child.once('close', resolve));
-    children.push(child);
-    return child;
-  } });
-  const response = await f.stream('runtime-out');
-  const pending = new Map(), callbacks = [];
+  const f = await fixture(t);
+  const grantScope = (await f.admit(backend, ['backend', TEST_OWNER])).scope;
+  const hash = createHash('sha256').update(grantScope).digest('hex');
+  const directory = join(f.coda.plugin.state, 'isolated-sessions', hash, f.participant);
+  const stop = new AbortController();
+  const callbacks = [], pending = new Map();
+  const nativeRuntime = await openIsolated({
+    frames: { read: readFrames },
+    async spawn(command, args, options) {
+      const child = spawn(command, catalogOverride ? ['--import', pathToFileURL(loader).href, ...args] : args,
+        { ...options, detached: true, env: {
+          PATH: process.env.PATH,
+          CODEX_CONFIG: JSON.stringify({ features: { shell_tool: true }, web_search: 'live' }),
+          CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['first', 'second'] }),
+          CODA_MODEL_PROVIDERS: JSON.stringify(providers),
+        } });
+      child.exited = new Promise(resolve => child.once('close', resolve));
+      children.push(child);
+      return child;
+    },
+  }, { directory, stop, signal: stop.signal,
+    async forward({ server, body }) {
+      const { id, method } = JSON.parse(body);
+      callbacks.push([server, method]);
+      const result = method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'notes', version: '1' } }
+        : { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }] };
+      return id === undefined ? { status: 202, body: '' }
+        : { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id, result }) };
+    },
+  });
+  f.coda.isolated = { async stop(input) {
+    assert.deepEqual(input, { runtime: f.ref.id, scope: grantScope, participant: f.participant });
+    stop.abort();
+    await nativeRuntime.done;
+  } };
+  t.after(() => f.coda.isolated.stop({ runtime: f.ref.id, scope: grantScope, participant: f.participant }));
   const reading = (async () => {
-    for await (const frame of readFrames(response.body)) {
-      if (frame.error) throw Error(frame.error.message);
-      if (frame.acp && pending.has(frame.acp.id)) pending.get(frame.acp.id).resolve(frame.acp);
-      if (frame.mcp) {
-        const { id, method } = JSON.parse(frame.request.body);
-        callbacks.push([frame.request.server, method]);
-        const result = method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'notes', version: '1' } }
-          : { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }] };
-        await f.send({ mcpResult: frame.mcp, result: id === undefined ? { status: 202, body: '' }
-          : { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id, result }) } });
-      }
-    }
-    for (const waiter of pending.values()) waiter.reject(Error('runtime closed'));
-  })();
-  reading.catch(error => { for (const waiter of pending.values()) waiter.reject(error); });
+    for await (const message of nativeRuntime.output) pending.get(message.id)?.resolve(message);
+  })().catch(error => {
+    if (stop.signal.aborted) return;
+    for (const waiter of pending.values()) waiter.reject(error);
+  });
   let next = 0;
   const send = async (method, params) => {
     const id = ++next, waiter = Promise.withResolvers();
     pending.set(id, waiter);
     try {
-      assert.equal((await f.send({ acp: rpc(id, method, params) })).status, 204);
+      await nativeRuntime.send(rpc(id, method, params));
       const answer = await waiter.promise;
       assert.ok(answer.result, JSON.stringify(answer));
       return answer.result;
@@ -342,22 +290,6 @@ for (const [layout, override, leakage] of [
     });
 }
 
-test('heartbeat is an empty line after ready, and startup failures terminate with an error frame', async t => {
-  t.mock.timers.enable({ apis: ['setInterval'] });
-  const starting = Promise.withResolvers();
-  const f = await fixture(t, { open: async () => starting.promise });
-  const out = await f.stream('runtime-out');
-  const reader = out.body.getReader(), decoder = new TextDecoder();
-  assert.equal(decoder.decode((await reader.read()).value), '{"ready":true}\n');
-  t.mock.timers.tick(14_999);
-  const pulse = reader.read();
-  t.mock.timers.tick(1);
-  assert.equal(decoder.decode((await pulse).value), '\n');
-  starting.reject(new Error('cannot start sandbox'));
-  assert.equal(JSON.parse(decoder.decode((await reader.read()).value)).error.code, 'service_unavailable');
-  assert.equal((await reader.read()).done, true);
-});
-
 const coreSource = process.env.CODA_CORE_57_SRC;
 test('Core 57 signs quota denials and lookups, deduplicates by provider and execution, and only sends accepted prompts',
   { skip: !coreSource && 'set CODA_CORE_57_SRC to the pinned Core source directory' }, async t => {
@@ -387,13 +319,11 @@ test('Core 57 signs quota denials and lookups, deduplicates by provider and exec
       },
     };
     const received = [];
-    const f = await fixture(t, { open: async (_coda, { signal }) => {
-      const output = new TransformStream(), writer = output.writable.getWriter();
-      const done = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })).then(() => writer.close());
-      return { done, output: output.readable, send(message) {
-        received.push(message.id);
-        return writer.write({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } });
-      } };
+    const f = await fixture(t);
+    let outputFrames;
+    const adapter = new ReadableStream({ start(output) {
+      outputFrames = output;
+      output.enqueue({ ready: true });
     } });
     const controller = new AbortController(), { signal } = controller;
     t.after(() => controller.abort());
@@ -402,7 +332,14 @@ test('Core 57 signs quota denials and lookups, deduplicates by provider and exec
       grant: (held, caller, serialized, participant, authorizationId) => f.admit(caller, JSON.parse(serialized), authorizationId, participant) });
     const stream = (name, input, frame, caller = friend) => core.stream(f.ref, name, {
       input, caller, signal, ...(frame && { body: writeFrames([frame]) }),
-    }, exchange => f.stream(name, exchange.body, exchange.caller, exchange.signal));
+    }, async ({ body }) => {
+      if (name === 'runtime-out') return new Response(writeFrames(adapter));
+      for await (const { acp } of readFrames(body)) {
+        received.push(acp.id);
+        outputFrames.enqueue({ acp: { jsonrpc: '2.0', id: acp.id, result: { stopReason: 'end_turn' } } });
+      }
+      return new Response(null, { status: 204 });
+    });
     const output = await stream('runtime-out', { participant: f.participant, connection: f.connection });
     const frames = readFrames(output.body);
     assert.deepEqual((await frames.next()).value, { ready: true });

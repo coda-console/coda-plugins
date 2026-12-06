@@ -9,7 +9,6 @@ import { fixtureSdk } from './fixture-sdk.mjs';
 
 const unrestricted = {
   signal: new AbortController().signal,
-  slots: { acquire: async () => () => {}, limited: () => false },
   resume() {}, suspend() {},
 };
 

@@ -21,7 +21,7 @@ const toolNames = ['workspace__read_file', 'workspace__write_file', 'workspace__
 const agy = process.env.CODA_TEST_AGY;
 const runtime = 'coda/agent-runtime@1';
 
-test('Claude and Antigravity leave runtime-result to Core and resolve grants with the authenticated subject', async () => {
+test('Claude and Antigravity leave runtime streams to Core and resolve grants with the authenticated subject', async () => {
   for (const id of ['claude', 'antigravity']) {
     const path = new URL(`../../../plugins/${id}/`, import.meta.url);
     const { contributes } = JSON.parse(await readFile(new URL('package.json', path)));
@@ -53,11 +53,12 @@ test('Claude and Antigravity leave runtime-result to Core and resolve grants wit
     };
     const dispose = await registerRuntime(coda, { agent, title: id });
     try {
-      assert.deepEqual(streams, ['runtime-out', 'runtime-in']);
+      assert.deepEqual(streams, []);
       const admit = input => host.contribute(runtime, 'execution-grant', input);
       const input = { record: { kind: runtime, id: target }, principal: ['friend', rootAuthor, 'project-machine'], participant, authorizationId: null };
-      assert.deepEqual(await admit({ ...input, caller: { friend: { rootAuthor, machine } } }), grant);
-      assert.deepEqual(await admit({ ...input, authorizationId: grant.id, caller: { delegatedFriend: { rootAuthor, machine } } }), grant);
+      const scoped = { ...grant, scope: JSON.stringify(['friend', rootAuthor, machine, target]) };
+      assert.deepEqual(await admit({ ...input, caller: { friend: { rootAuthor, machine } } }), scoped);
+      assert.deepEqual(await admit({ ...input, authorizationId: grant.id, caller: { delegatedFriend: { rootAuthor, machine } } }), scoped);
       assert.equal(await admit({ ...input, caller: { friend: { machine, author: rootAuthor } } }), null);
       assert.equal(await admit({ ...input, caller: { machine, rootAuthor, plugin: 'friends' } }), null);
       assert.equal(await admit({ ...input, caller: { friend: { rootAuthor: 'other', machine } } }), null);

@@ -3,14 +3,14 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.5.4",
+  "version": "2.5.5",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
     "onStartupFinished"
   ],
   "engines": {
-    "coda": 57
+    "coda": 61
   },
   "uses": { "coda/agent@1": ["read"] },
   "optionalUses": { "friends/agent-bridge@1": ["execution-grant"] },
@@ -37,6 +37,7 @@
           "template": true
         },
         "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/entry.mjs\"",
+        "isolated": { "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/core-isolated-entry.mjs\"" },
         "modes": {
           "title": "审批模式",
           "unset": "默认（完全放开）",

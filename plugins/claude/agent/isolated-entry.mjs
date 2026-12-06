@@ -1,0 +1,47 @@
+import { once } from 'node:events';
+import { Readable, Writable } from 'node:stream';
+import { ndJsonStream } from '@agentclientprotocol/sdk';
+import { openIsolated } from '../friend-runtime.mjs';
+
+const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback, CODA_PLUGIN_STATE: state } = process.env;
+if (!directory || !callback || !state) throw new Error('缺少 Core 隔离运行时环境');
+const stop = new AbortController(), { signal } = stop;
+for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
+const abortInput = () => process.stdin.destroy();
+signal.addEventListener('abort', abortInput, { once: true });
+
+let callbacks = 0;
+const native = await openIsolated({
+  directory, signal, stop, idle: () => callbacks === 0,
+  async forward({ server, method, headers, body }, requestSignal) {
+    callbacks++;
+    try {
+      const response = await fetch(server ? callback + '/' + server : callback, {
+        method, headers, body, signal: AbortSignal.any([signal, requestSignal]),
+      });
+      return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() };
+    } finally { callbacks--; }
+  },
+}, state);
+const stream = ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
+async function emit(message) {
+  if (!process.stdout.write(JSON.stringify(message) + '\n')) await once(process.stdout, 'drain', { signal });
+}
+const input = async () => {
+  for await (const message of stream.readable) {
+    try { await native.send(message); }
+    catch (error) {
+      if (!error.rpcCode) throw error;
+      if (Object.hasOwn(message, 'id'))
+        await emit({ jsonrpc: '2.0', id: message.id, error: { code: error.rpcCode, message: error.message } });
+    }
+  }
+};
+try {
+  await Promise.race([input(), (async () => {
+    for await (const message of native.output) { await emit(message); native.emitted(message); }
+  })()]);
+} finally {
+  stop.abort();
+  await native.done;
+}

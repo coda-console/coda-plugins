@@ -14,6 +14,7 @@ async function host(t, state, listed = []) {
   const coda = { plugin: { id: 'friends', path: '/x', state: dir }, query: never('query'), call: never('call'),
     get: async () => null, list: async (kind, filter) => { listed.push([kind, filter]); return []; }, put: async () => ({}), watch: async () => ({ dispose: () => disposed.push('watch') }),
     handle: (kind, operation) => { operations.push(`${kind}/${operation}`); return { dispose: () => disposed.push(`${kind}/${operation}`) }; },
+    protocols: { register(kind, key) { return coda.handle(kind, key); } },
     stream: async (kind, name) => { streams.push(`${kind}/${name}`); return { dispose: () => disposed.push(`stream ${kind}/${name}`) }; },
     self: { handle: (name, fn) => { self.set(name, fn); return { dispose: () => disposed.push(name) }; } },
     views: { register: (id, provider) => { views.set(id, provider); return { dispose() {} }; } } };
@@ -34,13 +35,12 @@ test('activate registers the policy and sharing handlers, the gateway operations
   await activate(h.coda);
   assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
     'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets']);
-  assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'friends/agent-bridge@1/execution-grant',
+  assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route', 'friends/agent-bridge@1/execution-grant',
     ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec']);
   await settled();
-  // 调用方转发 exec。好友桥保留出借流，借用网关登记隔离运行时流。
+  // 调用方转发 exec。好友桥保留出借流，隔离运行时网关只登记选路。
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
-  assert.deepEqual(h.streams.sort(), [...six('friends/agent-bridge@1'), ...['coda/agent-runtime-gateway@1', 'friends/agent-bridge@1']
-    .flatMap(kind => ['runtime-in', 'runtime-out'].map(name => `${kind}/${name}`)), 'coda/agent-runtime-gateway@1/runtime-result', 'friends/agent-bridge@1/mcp-local',
+  assert.deepEqual(h.streams.sort(), [...six('friends/agent-bridge@1'), 'friends/agent-bridge@1/runtime-in', 'friends/agent-bridge@1/runtime-out', 'friends/agent-bridge@1/mcp-local',
     'friends/agent-bridge@1/session-v2',
     'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
   assert.deepEqual([...h.views.keys()], ['friends']);
@@ -115,9 +115,9 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
   await settled();
   deactivate();
   // 借用端的网关不要状态目录，照样登记、照样撤掉。
-  assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'coda/agent-runtime-gateway@1/catalog', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
+  assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
     'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets',
-    'stream coda/agent-runtime-gateway@1/runtime-in', 'stream coda/agent-runtime-gateway@1/runtime-out', 'stream coda/agent-runtime-gateway@1/runtime-result', 'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'watch']);
+    'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'watch']);
   deactivate();
 });
 
