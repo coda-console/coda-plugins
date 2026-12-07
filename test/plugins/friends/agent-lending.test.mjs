@@ -104,7 +104,7 @@ function lendingFake(store) {
 
 // `streamError` 给了，登记那条桥流时以它失败（桥没就绪）；`watchErrors` 是前几次订阅 Agent 记录各以什么失败。定时兜底由测试经 `tick` 推。
 // `platform` 是出借端的系统（默认 darwin，同 macOS 上的原行为；Linux 的用例传 linux）。
-async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null, isolated, clock, records = [], remoteAgents = [] } = {}) {
+async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null, noAgyRuntime = false, isolated, clock, records = [], remoteAgents = [] } = {}) {
   if (!dir) {
     dir = await mkdtemp(join(tmpdir(), 'friends-lending-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -116,7 +116,7 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
   const watchers = new Set(), ticks = [];
   const coda = { ...host.coda,
     list: async (kind, options) => kind === AGENT ? structuredClone([...agents.values()]) : kind === 'claude/friend-runtime@1' && runtime ? [runtime]
-        : kind === AGY_RUNTIME ? [{ kind, id: 'agy-native', local: true, plugin: 'antigravity' }] : host.coda.list(kind, options),
+        : kind === AGY_RUNTIME ? (noAgyRuntime ? [] : [{ kind, id: 'agy-native', local: true, plugin: 'antigravity' }]) : host.coda.list(kind, options),
     stream: async (kind, name, fn) => { if (streamError?.name === name) throw streamError.error; return host.coda.stream(kind, name, fn); },
     get: async ref => {
       if (ref.kind === ACCORD) return accord.get();
@@ -502,16 +502,33 @@ test('revoking one of a friend machine\'s lent agents: its streams are aborted a
   assert.deepEqual(h.errors, []);
 });
 
-test('on a lending end that is not macOS, Antigravity is not lendable: not listed, not granted, not in the catalog, and the bridge refuses a grant made on a Mac before; Claude is handled by Magpie', async t => {
-  const h = await setup(t, { platform: 'linux' });
-  // 只剩 Antigravity 的记录：Linux 上一条也列不出来。
+test('on a Linux lending end Antigravity is lendable once its isolated runtime is there; Codex still is not', async t => {
+  const isolated = { kind: RUNTIME, id: FORGED, owner: TEST_OWNER, local: true, plugin: 'antigravity',
+    spec: { nativeAgent: AGY, agent: 'antigravity', title: 'Isolated', models: [], defaultModel: '', efforts: [], isolated: true } };
+  const h = await setup(t, { platform: 'linux', isolated });
+  h.changeAgent(PRIMARY, null);
+  assert.deepEqual((await h.self['agents.targets']()).map(target => target.id), [AGY]);
+  await assert.rejects(h.self['agents.grant']({ subject: ROOT, agent: CODEX }),
+    error => error.code === 'invalid_input' && error.effects === 'none' && /Codex 只能在 macOS 的出借端借出/.test(error.message));
+  const loan = await h.self['agents.grant']({ subject: ROOT, agent: AGY });
+  assert.equal(loan.agent, AGY);
+  assert.equal(loan.status, 'available');
+  assert.deepEqual(targetsOf(h.accord, F1).map(one => [one.grant, one.agent]), [[loan.grant, AGY]]);
+  assert.deepEqual(h.errors, []);
+
+  const bare = await setup(t, { platform: 'linux', noAgyRuntime: true, isolated });
+  await assert.rejects(bare.self['agents.grant']({ subject: ROOT, agent: AGY }), { code: 'service_unavailable', message: /更新 Antigravity/ });
+  assert.deepEqual(await bare.store.listAgentGrants(), []);
+});
+
+test('on a lending end that is neither macOS nor Linux, Antigravity is not lendable: not listed, not granted, not in the catalog, and the bridge refuses a grant made elsewhere before', async t => {
+  const h = await setup(t, { platform: 'win32' });
   h.changeAgent(PRIMARY, null);
   assert.deepEqual(await h.self['agents.targets'](), []);
   await assert.rejects(h.self['agents.grant']({ subject: ROOT, agent: AGY }),
-    error => error.code === 'invalid_input' && error.effects === 'none' && /只能在 macOS 的出借端借出，本机是 linux/.test(error.message));
+    error => error.code === 'invalid_input' && error.effects === 'none' && /只能在 macOS 或 Linux 的出借端借出，本机是 win32/.test(error.message));
   assert.deepEqual(await h.store.listAgentGrants(), []);
   assert.deepEqual(h.accord.calls, []);
-  // 别处（macOS 上）授出过的一份：表里有，目录不包含它，桥拒绝它。
   const { entry: older } = await h.store.addAgentGrant({ holder: { machine: MK }, grantee: F1M, agent: AGY, createdAt: 1 });
   await assert.rejects(h.open('acp-out', { grant: older.id, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' });
   assert.deepEqual(h.errors, []);

@@ -46,7 +46,7 @@ const message = e => String(e?.message ?? e);
  * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
  */
 export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, runtimeGateway = () => undefined } = {}) {
-  const lendable = entry => platform === 'darwin' && isLocalAntigravity(entry);
+  const lendable = entry => (platform === 'darwin' || platform === 'linux') && isLocalAntigravity(entry);
   const lendsCodex = entry => platform === 'darwin' && isLocalCodex(entry);
   const native = entry => entry?.plugin === 'coda' && (isClaudeAgent(entry.spec) || isAntigravityAgent(entry.spec) || isCodexAgent(entry.spec));
   const matchesRuntime = (provider, record) => provider.owner === record.owner && provider.plugin === record.spec.plugin
@@ -273,7 +273,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     if (isLocalCodex(record)) {
       if (!lendsCodex(record)) throw fail('invalid_input', 'Codex 只能在 macOS 的出借端借出');
     } else if (!friendMcp && !lendable(record)) {
-      if (isLocalAntigravity(record)) throw fail('invalid_input', `Antigravity 只能在 macOS 的出借端借出，本机是 ${platform}`);
+      if (isLocalAntigravity(record)) throw fail('invalid_input', `Antigravity 只能在 macOS 或 Linux 的出借端借出，本机是 ${platform}`);
       throw fail('invalid_input', '好友 Agent 授权只支持本机的 Claude、Antigravity 和 Codex');
     }
     if (isLocalCodex(record) || quota || entrance) await requireQuotaRuntime(record);
