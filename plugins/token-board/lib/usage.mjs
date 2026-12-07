@@ -10,6 +10,7 @@ export const MAX_BODY_BYTES = 60 * 1024;     // Accord 记录体上限 64 KiB，
 export const USAGE_RECORD_KIND = 'coda/token-usage';   // 0.1.0 的每日记录：过渡期只读兼容与撤回
 export const DAY_ARCHIVE_KIND = 'coda/token-day';       // 月块日归档（UTC 日）
 export const TODAY_CURVE_KIND = 'coda/token-today';     // 48 小时滚动曲线（30 分钟槽位）
+export const LENDING_SYNC_KIND = 'coda/token-lending';  // 跨好友同步的借用汇总（按模型、不含好友身份与授权；id 同月块日归档）
 export const SLOT_MS = 1_800_000;
 export const FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'reportedTurns'];
 
@@ -271,16 +272,17 @@ const WITHDRAWN = {
   [USAGE_RECORD_KIND]: { blocks: {} },
   [DAY_ARCHIVE_KIND]: { v: 2, days: {} },
   [TODAY_CURVE_KIND]: { v: 2, slotMs: SLOT_MS, windowStart: 0, windowEnd: 0, slots: {} },
+  [LENDING_SYNC_KIND]: {},
 };
 export const withdrawnBody = kind => structuredClone(WITHDRAWN[kind]);
 export const isWithdrawn = (kind, body) => JSON.stringify(body) === JSON.stringify(WITHDRAWN[kind]);
 /** 这条记录（kind、id）是哪台机器（sourceId）发布的。 */
-export const sourceOf = (kind, id) => (kind === TODAY_CURVE_KIND ? id : id.split('/')[kind === DAY_ARCHIVE_KIND ? 0 : 1]);
+export const sourceOf = (kind, id) => (kind === TODAY_CURVE_KIND ? id : id.split('/')[kind === USAGE_RECORD_KIND ? 1 : 0]);
 /** 这条记录（kind、id）是不是 sourceId 这台机器发布的。 */
 export function ownedBySource(kind, id, sourceId) {
   if (typeof id !== 'string') return false;
   if (kind === USAGE_RECORD_KIND) return id.endsWith(`/${sourceId}`);
-  if (kind === DAY_ARCHIVE_KIND) return id.startsWith(`${sourceId}/`);
+  if (kind === DAY_ARCHIVE_KIND || kind === LENDING_SYNC_KIND) return id.startsWith(`${sourceId}/`);
   return id === sourceId;
 }
 
@@ -374,6 +376,27 @@ export function readArchiveRecord(record) {
     days.push({ date, start, rows: rowsOf(agents, record.body.v) });
   }
   return { sourceId, days };
+}
+
+/**
+ * 一条 `coda/token-lending` 记录（v1）：`{ sourceId, month, first, last, models, rows: [{ start, role, model, input, output, cacheRead, cacheWrite, turns }], incomplete }`，
+ * role 0 是 finalIn、1 是 originOut、2 是 transit；`month`、`first`、`last` 是这一块覆盖的 UTC 月与起止日（整月、半月或一周）。
+ * id 不对、v 不是 1、`models`、`rows` 不是数组、`incomplete` 不是布尔，返回 null；
+ * 整点不在月份与分块里的、型号序号越界的、角色或计数不合格的行丢掉，`rows` 非空却一行都不合格的整条丢掉（损坏或未知的新格式不当作空汇总）；只有合格的空汇总才是真实的零。
+ */
+export function readLendingRecord(record) {
+  const matched = ARCHIVE_ID.exec(String(record?.id ?? '')), body = record?.body;
+  if (!matched || body?.v !== 1 || !Array.isArray(body.models) || !body.models.every(validName) || !Array.isArray(body.rows) || typeof body.incomplete !== 'boolean') return null;
+  const [, sourceId, year, month, part] = matched, [first, last] = partRange(part);
+  const rows = [];
+  for (const row of body.rows) {
+    if (!Array.isArray(row) || row.length !== 8 || !row.every(value => Number.isSafeInteger(value) && value >= 0)) continue;
+    const [start, role, model, input, output, cacheRead, cacheWrite, turns] = row, at = new Date(start);
+    if (start % 3_600_000 || role > 2 || model >= body.models.length || utcDate(start).slice(0, 7) !== `${year}-${month}` || at.getUTCDate() < first || at.getUTCDate() > last) continue;
+    rows.push({ start, role, model: body.models[model], input, output, cacheRead, cacheWrite, turns });
+  }
+  if (body.rows.length && !rows.length) return null;
+  return { sourceId, month: `${year}-${month}`, first, last, rows, incomplete: body.incomplete };
 }
 
 /** 一条 `coda/token-today` 记录（v2、v3）：`{ sourceId, slotMs, windowStart, windowEnd, slots: [{ start, rows }] }`；窗口、槽位对不齐或不在窗口内的丢掉。 */

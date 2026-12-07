@@ -1,7 +1,7 @@
 // 和好友之间的借用：执行记录对着借用对照认出好友、方向与授权，只算好友之间的；按大小分片；页面按时间窗合起来。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { PART_BYTES, lendingBody, lendingMap, lendingParts, summarizeLending, usageItems } from '../../../plugins/token-board/lib/lending.mjs';
+import { PART_BYTES, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, summarizeLending, usageItems } from '../../../plugins/token-board/lib/lending.mjs';
 
 const PAL = `ed25519:${'1'.repeat(64)}`, LILY = `ed25519:${'2'.repeat(64)}`;
 const BORROWED = 'b0000000-0000-4000-8000-000000000001', MINE = 'c0000000-0000-4000-8000-000000000002', SPACE = 'd0000000-0000-4000-8000-000000000003';
@@ -139,4 +139,145 @@ test('the page sums every machine\'s records inside the window, per grant, with 
   assert.equal(summarizeLending([one], { from: NOW - 48 * HOUR, to: NOW + HOUR }).totals.in.turns, 2, '30 小时前那一轮只在更宽的窗里');
   const none = summarizeLending([], { from: 0, to: NOW });
   assert.deepEqual([none.friends.size, none.totals.in.totalTokens, none.incomplete], [0, 0, false]);
+});
+
+// ——— 执行去重 ———
+
+const turnsOf = body => body.rows.reduce((sum, row) => sum + row[9], 0);
+const tokensOf = body => body.rows.reduce((sum, row) => sum + row[5] + row[6] + row[7] + row[8], 0);
+
+test('the same execution reported twice counts once: a finished run beats a running one, then the one with usage, then the later end; runs without an execution id stay apart', () => {
+  const run = (over = {}) => fact({ executionId: 'same', ...over });
+  const running = run({ state: 'running', endedAt: undefined, usage: null }), done = run();
+  for (const facts of [[running, done], [done, running]]) {
+    const body = lendingBody(facts, map, { now: NOW });
+    assert.deepEqual([turnsOf(body), tokensOf(body)], [1, 425]);
+  }
+  const bare = run({ usage: null, endedAt: NOW - HOUR + 9000 }), used = run({ endedAt: NOW - HOUR + 1000 });
+  assert.equal(tokensOf(lendingBody([bare, used], map, { now: NOW })), 425, 'finished both: the one with usage');
+  const early = run({ endedAt: NOW - 3 * HOUR, usage: { asked: 'claude-opus-5-5', input: 1 } }), late = run({ endedAt: NOW - HOUR, usage: { asked: 'claude-opus-5-5', input: 2 } });
+  assert.equal(tokensOf(lendingBody([early, late], map, { now: NOW })), 2, 'both with usage: the later end, in the hour it ended');
+  assert.equal(tokensOf(lendingBody([late, early], map, { now: NOW })), 2);
+  const other = lendingBody([run(), run({ providerId: MINE, authorizationId: 'g-1' })], map, { now: NOW });
+  assert.equal(turnsOf(other), 2, 'the same execution id under another provider is another run');
+  const loose = lendingBody([fact({ executionId: undefined }), fact({ executionId: undefined }), fact({ executionId: '' }), fact({ executionId: '' })], map, { now: NOW });
+  assert.equal(turnsOf(loose), 4, 'no execution id: kept apart');
+  const quota = lendingBody([run({ providerId: MINE, authorizationId: 'g-1' }), run({ providerId: MINE, authorizationId: 'g-1', state: 'running', usage: null })], map, { now: NOW });
+  assert.deepEqual(quota.quotas[0], { grant: 'out:g-1', friend: LILY, ...window, limit: 20, used: 1, totalLimit: 100, totalUsed: 1 });
+  const sync = buildLendingSyncBodies([running, done, running, done], map, { now: NOW })['2026-12'];
+  assert.deepEqual([sync.rows.length, sync.rows[0].slice(3)], [1, [100, 20, 300, 5, 1]]);
+});
+
+// ——— 中间经手转借与 chain ———
+
+test('transit runs (by run role, link role or dir 2) are their own side and never in the in/out totals; a chain on the link comes through only when it is a non-empty list of strings', () => {
+  const chain = ['hop-1', 'hop-2'];
+  const linked = lendingMap([{ status: { lent: [{ authorizationId: 'g-1', friend: LILY, agentId: 'codex', title: 'Codex', dir: 2, chain }], borrowed: [
+    { providerId: BORROWED, authorizationId: 'a', friend: PAL, agent: 'claude-sdk', title: '日常', chain },
+    { providerId: BORROWED, authorizationId: 'b', friend: PAL, agent: 'claude-sdk', title: '加急', chain: [] },
+    { providerId: SPACE, authorizationId: 't', friend: LILY, agent: 'x', title: '转', role: 'transit', chain: ['ok', 3] },
+  ] } }]);
+  const facts = [fact(), fact({ authorizationId: 'b' }), fact({ authorizationId: 'b', role: 'transit' }), fact({ providerId: SPACE, authorizationId: 't' }), fact({ providerId: MINE, authorizationId: 'g-1' })];
+  const body = lendingBody(facts, linked, { now: NOW });
+  assert.deepEqual(lineup(body).map(row => [row[0], row[2]]), [[0, `in:${BORROWED}:a`], [0, `in:${BORROWED}:b`], [2, `in:${BORROWED}:b`], [2, `in:${SPACE}:t`], [2, 'out:g-1']].sort());
+  assert.deepEqual(body.grants.map(grant => [grant.key, grant.chain]), [[`in:${BORROWED}:a`, chain], [`in:${BORROWED}:b`, undefined], [`in:${SPACE}:t`, undefined], ['out:g-1', chain]]);
+  assert.ok(!body.grants.some(grant => 'chain' in grant && grant.key !== `in:${BORROWED}:a` && grant.key !== 'out:g-1'), 'no empty or mixed chain is written');
+  const [part] = lendingParts(body);
+  const sum = summarizeLending([part], { from: 0, to: NOW + HOUR });
+  assert.deepEqual([sum.totals.in.turns, sum.totals.out.turns, sum.totals.transit.turns, sum.totals.in.friends, sum.totals.transit.friends], [2, 0, 3, 1, 2]);
+  assert.deepEqual(sum.friends.get(PAL).transit.map(line => [line.key, line.turns, line.chain]), [[`in:${BORROWED}:b`, 1, undefined]]);
+  assert.deepEqual(sum.friends.get(LILY).transit.map(line => [line.key, line.chain]).sort(), [[`in:${SPACE}:t`, undefined], ['out:g-1', chain]]);
+  assert.deepEqual(sum.friends.get(PAL).in.find(line => line.key === `in:${BORROWED}:a`).chain, chain);
+  assert.deepEqual(sum.byModel.get('claude-opus-5-5').filter(cell => cell.dir === 'transit').map(cell => [cell.key, cell.chain]).sort(), [[`in:${BORROWED}:b`, undefined], [`in:${SPACE}:t`, undefined], ['out:g-1', chain]]);
+  assert.deepEqual(sum.friends.get(LILY).out, [], 'a lent run marked transit is not charity');
+  const sync = buildLendingSyncBodies(facts, linked, { now: NOW })['2026-12'];
+  assert.deepEqual(Object.fromEntries([0, 1, 2].map(role => [role, sync.rows.filter(row => row[1] === role).reduce((n, row) => n + row[7], 0)])), { 0: 2, 1: 0, 2: 3 });
+});
+
+// ——— coda/token-lending v1 ———
+
+const HOURS = [NOW - HOUR, NOW - 2 * HOUR];
+const DAYMS = 86_400_000;
+
+test('the sync record carries only hour, role, model and counts: UTC hours, finalIn 0 / originOut 1 / transit 2, sorted, and none of the friends, grants, runs or quotas', () => {
+  const facts = [fact(), fact({ startedAt: NOW - 2 * HOUR, endedAt: NOW - 2 * HOUR + 5 }), fact({ authorizationId: 'b', usage: { asked: 'gpt-6-sol', input: 7, output: 1 } }),
+    fact({ providerId: MINE, authorizationId: 'g-1', usage: { asked: 'gpt-6-sol', input: 10, output: 1 } }), fact({ providerId: SPACE, authorizationId: null }), fact({ usage: null })];
+  const bodies = buildLendingSyncBodies(facts, map, { now: NOW });
+  assert.deepEqual(Object.keys(bodies), ['2026-12']);
+  assert.deepEqual(bodies['2026-12'], { v: 1, models: ['claude-opus-5-5', 'gpt-6-sol', 'unknown'], incomplete: false, rows: [
+    [HOURS[1], 0, 0, 100, 20, 300, 5, 1],
+    [HOURS[0], 0, 0, 100, 20, 300, 5, 1],
+    [HOURS[0], 0, 1, 7, 1, 0, 0, 1],
+    [HOURS[0], 0, 2, 0, 0, 0, 0, 1],
+    [HOURS[0], 1, 1, 10, 1, 0, 0, 1],
+  ] });
+  const text = JSON.stringify(bodies);
+  for (const secret of [PAL, LILY, BORROWED, MINE, SPACE, 'g-1', 'quota', 'limit', '日常', 'Codex', 'authorization']) assert.ok(!text.includes(secret), secret);
+  assert.ok(!/\be-\d/.test(text), '执行号');
+  const whole = lendingBody(facts, map, { now: NOW });
+  assert.equal(bodies['2026-12'].rows.reduce((n, row) => n + row[7], 0), turnsOf(whole));
+  assert.equal(bodies['2026-12'].rows.reduce((n, row) => n + row[3] + row[4] + row[5] + row[6], 0), tokensOf(whole));
+});
+
+test('months are UTC chunks over the last 32 days; a readable host with no borrowing still gives the current month an empty real record, marked incomplete only when not read whole', () => {
+  const old = NOW - 40 * DAYMS, nov = Date.UTC(2026, 10, 20, 23, 30);
+  const bodies = buildLendingSyncBodies([fact({ startedAt: old, endedAt: old }), fact({ startedAt: nov, endedAt: nov }), fact()], map, { now: NOW });
+  assert.deepEqual(Object.keys(bodies).sort(), ['2026-11', '2026-12']);
+  assert.deepEqual(bodies['2026-11'].rows, [[Date.UTC(2026, 10, 20, 23), 0, 0, 100, 20, 300, 5, 1]], 'a 23:30 UTC run is in the 23:00 UTC hour whatever the local zone');
+  const none = { v: 1, models: [], rows: [], incomplete: false };
+  assert.deepEqual(buildLendingSyncBodies([], map, { now: NOW }), { '2026-12': none });
+  assert.deepEqual(buildLendingSyncBodies([fact({ providerId: SPACE, authorizationId: null }), fact({ startedAt: old, endedAt: old })], map, { now: NOW }), { '2026-12': none }, 'nothing borrowed in the window');
+  assert.deepEqual(buildLendingSyncBodies([], map, { now: NOW, complete: false }), { '2026-12': { ...none, incomplete: true } });
+  assert.deepEqual(Object.keys(buildLendingSyncBodies([nov, nov + 1].map(at => fact({ startedAt: at, endedAt: at })), map, { now: NOW })).sort(), ['2026-11', '2026-12'], 'the current month is empty but there');
+  assert.notEqual(JSON.stringify(none), '{}', 'distinct from the withdrawn {}');
+});
+
+// 十一月 4 日到 30 日每小时一条，轮流借入与借出、三个型号。
+const busy = () => Array.from({ length: 27 * 24 }, (_, i) => {
+  const at = Date.UTC(2026, 10, 4) + i * HOUR + 60_000, own = i % 2;
+  return fact({ providerId: own ? MINE : BORROWED, authorizationId: own ? 'g-1' : 'a', startedAt: at, endedAt: at + 1000,
+    usage: { asked: `model-${i % 3}`, input: 100 + i, output: 20, cacheRead: 300, cacheWrite: 5 } });
+});
+const byHour = bodies => {
+  const sums = new Map();
+  for (const body of Object.values(bodies)) for (const row of body.rows) {
+    const key = `${row[0]}:${row[1]}`, at = sums.get(key) ?? [0, 0, 0, 0, 0];
+    row.slice(3).forEach((value, j) => { at[j] += value; });
+    sums.set(key, at);
+  }
+  return sums;
+};
+
+test('a month is split into halves, then weeks, each within the byte limit, with every hour and role summing to the same as the whole month', () => {
+  const facts = busy(), whole = buildLendingSyncBodies(facts, map, { now: NOW });
+  assert.deepEqual(Object.keys(whole), ['2026-11', '2026-12']);
+  const size = Buffer.byteLength(JSON.stringify(whole['2026-11']));
+  assert.ok(size > 20_000, String(size));
+  for (const [limit, shape] of [[Math.floor(size * 0.7), /^2026-11-[12]$/], [Math.floor(size * 0.3), /^2026-11-w[1-5]$/]]) {
+    const parts = buildLendingSyncBodies(facts, map, { now: NOW, maxBytes: limit });
+    const november = Object.keys(parts).filter(part => part.startsWith('2026-11'));
+    assert.ok(november.length > 1 && november.every(part => shape.test(part)), november.join());
+    for (const part of november) assert.ok(Buffer.byteLength(JSON.stringify(parts[part])) <= limit, part);
+    assert.deepEqual(byHour(parts), byHour(whole));
+  }
+});
+
+test('when even one week is too big the long tail of models folds into other, keeping every hour and role exact', () => {
+  const at = Date.UTC(2026, 11, 3);
+  const facts = Array.from({ length: 24 * 30 }, (_, i) => fact({ startedAt: at + Math.floor(i / 30) * HOUR + 60_000, endedAt: at + Math.floor(i / 30) * HOUR + 61_000,
+    usage: { asked: `model-${String(i % 30).padStart(2, '0')}`, input: 1000 - (i % 30) * 10, output: 3, cacheRead: i % 30, cacheWrite: 1 } }));
+  const whole = buildLendingSyncBodies(facts, map, { now: NOW });
+  const limit = 4000, parts = buildLendingSyncBodies(facts, map, { now: NOW, maxBytes: limit });
+  assert.deepEqual(Object.keys(parts), ['2026-12-w1']);
+  assert.ok(Buffer.byteLength(JSON.stringify(whole['2026-12'])) > limit);
+  assert.ok(Buffer.byteLength(JSON.stringify(parts['2026-12-w1'])) <= limit);
+  assert.ok(parts['2026-12-w1'].models.includes('other') && parts['2026-12-w1'].models.includes('model-00'));
+  assert.deepEqual(byHour(parts), byHour(whole));
+  assert.throws(() => buildLendingSyncBodies(facts, map, { now: NOW, maxBytes: 200 }), /预算/);
+});
+
+test('a run on my lent grant marked as transit still counts against that grant\'s quota (window and running total), while its tokens go to the transit side', () => {
+  const body = lendingBody([fact({ providerId: MINE, authorizationId: 'g-1', role: 'transit' }), fact({ providerId: MINE, authorizationId: 'g-1' }), fact({ providerId: MINE, authorizationId: 'g-1', dir: 2 })], map, { now: NOW });
+  assert.deepEqual(body.quotas[0], { grant: 'out:g-1', friend: LILY, ...window, limit: 20, used: 3, totalLimit: 100, totalUsed: 3 });
+  assert.deepEqual(body.rows.map(row => [row[1], row[9]]).sort(), [[1, 1], [2, 2]]);
 });

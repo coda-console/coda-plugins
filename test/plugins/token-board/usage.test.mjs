@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   BUCKET_MS, DAY_MS, aggregateLeaderboard, aggregateTodayCurve, buildArchiveBodies, buildDailyUsageBodies, buildTodayBody, fetchUsageBuckets, filterBucketsByPerson,
-  Tally, isWithdrawn, markSame, modelName, needsSame, ownBuckets, ownedBySource, rangeWindow, readArchiveRecord, readTodayRecord, serviceKind, settleTurns, summarizeBuckets, withdrawnBody,
+  LENDING_SYNC_KIND, Tally, isWithdrawn, markSame, modelName, needsSame, ownBuckets, ownedBySource, rangeWindow, readArchiveRecord, readLendingRecord, readTodayRecord, sourceOf, serviceKind, settleTurns, summarizeBuckets, withdrawnBody,
 } from '../../../plugins/token-board/lib/usage.mjs';
 
 const bucket = (start, over = {}) => ({ start, agent: 'claude', model: 'opus', input: 10, output: 5, cacheRead: 100, cacheWrite: 1, turns: 2, reportedTurns: 2, ...over });
@@ -921,4 +921,46 @@ test('Tally.addModel：合并另一份结果时 items 与 agents 同口径相加
   const once = sumOf([...left, ...right]);
   assert.deepEqual(merged.result().models, once.models);
   assert.deepEqual(once.models[0].items.map(item => [item.asked, item.totalTokens, item.turns]), [[OPUS, 16, 3]]);
+});
+
+// ——— coda/token-lending v1 ———
+
+const H = 3_600_000;
+const lendingRow = (at, over = []) => [Date.UTC(2026, 10, 20) + at * H, 1, 0, 1, 2, 3, 4, 5, ...over].slice(0, 8);
+
+test('coda/token-lending：id 规则同月块日归档，撤回留下的 {} 才算撤回；真实的空汇总不是撤回', () => {
+  assert.equal(LENDING_SYNC_KIND, 'coda/token-lending');
+  assert.equal(isWithdrawn(LENDING_SYNC_KIND, withdrawnBody(LENDING_SYNC_KIND)), true);
+  assert.deepEqual(withdrawnBody(LENDING_SYNC_KIND), {});
+  assert.equal(isWithdrawn(LENDING_SYNC_KIND, { v: 1, models: [], rows: [], incomplete: false }), false);
+  assert.deepEqual([sourceOf(LENDING_SYNC_KIND, 'dev/2026-11-w2'), sourceOf('coda/token-day', 'dev/2026-11'), sourceOf('coda/token-today', 'dev'), sourceOf('coda/token-usage', '2026-11-01/dev')], ['dev', 'dev', 'dev', 'dev']);
+  assert.deepEqual([ownedBySource(LENDING_SYNC_KIND, 'me/2026-11', 'me'), ownedBySource(LENDING_SYNC_KIND, 'me2/2026-11', 'me'), ownedBySource(LENDING_SYNC_KIND, 'me', 'me'), ownedBySource(LENDING_SYNC_KIND, 5, 'me')], [true, false, false, false]);
+});
+
+test('readLendingRecord：只认 v1、合 id 的月块；整点不在月份与分块里、型号序号越界、计数不合格的行丢掉，空汇总读成零行', () => {
+  const body = { v: 1, models: ['opus', 'gpt'], incomplete: true, rows: [lendingRow(0), [Date.UTC(2026, 10, 20, 5), 2, 1, 1, 0, 0, 0, 1]] };
+  assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body }), { sourceId: 'dev', month: '2026-11', first: 1, last: 31, incomplete: true, rows: [
+    { start: Date.UTC(2026, 10, 20), role: 1, model: 'opus', input: 1, output: 2, cacheRead: 3, cacheWrite: 4, turns: 5 },
+    { start: Date.UTC(2026, 10, 20, 5), role: 2, model: 'gpt', input: 1, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1 }] });
+  const bad = { ...body, rows: [lendingRow(0.5), [Date.UTC(2026, 10, 20), 3, 0, 0, 0, 0, 0, 0], [Date.UTC(2026, 10, 20), 1, 2, 0, 0, 0, 0, 0], [Date.UTC(2026, 10, 20), 1, 0, 0, 0, 0, -1, 0], [Date.UTC(2026, 10, 20), 1, 0, 0, 0], [Date.UTC(2026, 9, 31, 23), 1, 0, 0, 0, 0, 0, 1], lendingRow(0)] };
+  assert.equal(readLendingRecord({ id: 'dev/2026-11', body: bad }).rows.length, 1);
+  assert.equal(readLendingRecord({ id: 'dev/2026-11-2', body: { ...body, rows: [lendingRow(0)] } }).rows.length, 1, '20 日在 16–31 日的后半月里');
+  assert.equal(readLendingRecord({ id: 'dev/2026-11-1', body: { ...body, rows: [lendingRow(0)] } }), null, '前半月里没有这一行：一行都不合格，整条丢掉');
+  assert.equal(readLendingRecord({ id: 'dev/2026-11-w3', body: { ...body, rows: [lendingRow(0)] } }).rows.length, 1);
+  assert.deepEqual(readLendingRecord({ id: 'dev/2026-12', body: { v: 1, models: [], rows: [], incomplete: false } }), { sourceId: 'dev', month: '2026-12', first: 1, last: 31, rows: [], incomplete: false });
+  for (const record of [{ id: 'dev/2026-11', body: {} }, { id: 'dev/2026-11', body: { ...body, v: 2 } }, { id: 'dev', body }, { id: 'dev/2026-11', body: { ...body, models: [1] } }, { id: 'dev/2026-11', body: { ...body, rows: 1 } }, null]) {
+    assert.equal(readLendingRecord(record), null);
+  }
+});
+
+test('readLendingRecord：缺必需字段（incomplete 不是布尔）、rows 非空却一行都不合格（非法角色、结构不对、型号序号越界）的记录是无效的，不当作已分享的零值；合格的空汇总才是零', () => {
+  const at = Date.UTC(2026, 10, 20);
+  const valid = { v: 1, models: ['opus'], rows: [[at, 1, 0, 1, 0, 0, 0, 1]], incomplete: false };
+  assert.equal(readLendingRecord({ id: 'dev/2026-11', body: valid }).rows.length, 1);
+  const { incomplete, ...noFlag } = valid;
+  assert.equal(readLendingRecord({ id: 'dev/2026-11', body: noFlag }), null);
+  assert.equal(readLendingRecord({ id: 'dev/2026-11', body: { ...valid, incomplete: 'no' } }), null);
+  for (const rows of [[[at, 3, 0, 1, 0, 0, 0, 1]], [[at, 1, 0, 1]], [[at, 1, 5, 1, 0, 0, 0, 1]], [[at, 1, 0, 1, 0, 0, 0, -1]], ['x']]) assert.equal(readLendingRecord({ id: 'dev/2026-11', body: { ...valid, rows } }), null, JSON.stringify(rows));
+  assert.equal(readLendingRecord({ id: 'dev/2026-11', body: { ...valid, rows: [[at, 3, 0, 1, 0, 0, 0, 1], ...valid.rows] } }).rows.length, 1, '还有合格的行：只丢坏的那行');
+  assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body: { v: 1, models: [], rows: [], incomplete: true } }).rows, []);
 });

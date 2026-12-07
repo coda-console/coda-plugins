@@ -5,7 +5,7 @@ import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { buildPriceRecord, mergePrices, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { buildTodayBody, rangeWindow, SLOT_MS } from '../../../plugins/token-board/lib/usage.mjs';
 import { DIGITS, NO_NAME, SAKURA, XS_A, XS_B } from '../../helpers/accord-keys.mjs';
-import { A, B, C, DAY, NOW, X, Y, bucket, mirrorDay, mirrorOf, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
+import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, lendingUsageOf, mirrorDay, mirrorLending, mirrorOf, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
 
 const WINDOW = { from: DAY, to: NOW + 1 };
 const inputOf = (summary, author) => summary.board.entries.find(entry => entry.author === author)?.input;
@@ -407,4 +407,148 @@ test('趋势·曲线停在昨天、归档是今天：今天的归档量记在今
   assert.deepEqual(lineOf(week, B).slice(-2), [40, 100]);
   assert.deepEqual(lineOf(week, B), ramp(7, [[5, 40], [6, 60]]));
   assert.equal(lineOf(week, B).at(-1), week.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+// ——— 借用三榜：消耗榜、慈善榜（originOut）、乞讨榜（finalIn） ———
+
+const D = `ed25519:${'d'.repeat(64)}`, E = `ed25519:${'e'.repeat(64)}`, F = `ed25519:${'f'.repeat(64)}`, G = `ed25519:${'0'.repeat(64)}`;
+// 一行：`[整点, 角色, 型号序号, input, output, cacheRead, cacheWrite, 回合]`；角色 0 finalIn、1 originOut、2 transit。
+const row = (hour, role, input, turns = 1, model = 0) => [DAY + hour * HOUR, role, model, input, 0, 0, 0, turns];
+const charity = (summary, author) => summary.charity.entries.find(entry => entry.author === author);
+const begging = (summary, author) => summary.begging.entries.find(entry => entry.author === author);
+
+test('三榜：好友三态——有借用汇总的进榜（0 也是真实的 0）、只分享了消耗的算 legacy、什么都没分享的算 unshared；撤回的 {} 不算分享；transit 不动名次也不进总数', () => {
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B, C, D, E, F, G] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }),
+    lendingUsageOf(X, { author: A, sourceId: 'x', rows: [row(1, 1, 100, 2), row(2, 0, 30, 1)] }),
+    mirrorLending(X, B, 'phone', [row(1, 1, 150, 1), row(1, 0, 5), row(2, 2, 90_000, 9)]),
+    mirrorLending(X, C, 'phone', [row(1, 1, 150, 2)]),
+    mirrorDay(X, D, 'phone', [bucket(DAY + 1000, 5)]),
+    mirrorLending(X, F, 'phone', [], { body: {} }),
+    mirrorLending(X, G, 'phone', []),
+  ], WINDOW);
+  assert.deepEqual(summary.charity.entries.map(entry => [entry.rank, entry.author, entry.totalTokens, entry.turns, entry.self]),
+    [[1, C, 150, 2, false], [2, B, 150, 1, false], [3, A, 100, 2, true], [4, G, 0, 0, false]], '名次：Token、回合、作者；transit 的 9 万不算');
+  assert.deepEqual([summary.charity.friends, summary.charity.legacy, summary.charity.unshared], [6, 1, 2]);
+  assert.equal(charity(summary, B).transit.totalTokens, 90_000);
+  assert.equal(charity(summary, B).transit.turns, 9);
+  assert.deepEqual(begging(summary, A).models.map(model => [model.model, model.input, model.totalTokens]), [['opus', 30, 30]]);
+  assert.deepEqual(summary.begging.entries.map(entry => [entry.rank, entry.author, entry.totalTokens]), [[1, A, 30], [2, B, 5], [3, G, 0], [4, C, 0]], '同为 0 按作者排');
+  assert.deepEqual([summary.begging.legacy, summary.begging.unshared], [1, 2]);
+  assert.equal(summary.charity.mine.totalTokens, 100);
+  assert.equal(summary.charity.mine.transit.totalTokens, 0);
+  assert.equal(summary.begging.mine.totalTokens, 30);
+  assert.equal(charity(summary, A).displayId.includes('#'), true);
+  assert.ok(summary.board.entries.every(entry => entry.author !== G), '借用记录不让谁进消耗榜');
+});
+
+test('三榜：只算窗口里的整点、按型号计价（查不到价的记未计价）、incomplete 跟着来源走', () => {
+  const rows = [row(1, 1, 1_000_000, 1), [DAY + 2 * HOUR, 1, 1, 1000, 0, 0, 0, 1], row(5, 1, 7), [DAY - HOUR, 1, 0, 9, 0, 0, 0, 1]];
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B] }),
+    lendingUsageOf(X, { author: A, sourceId: 'x', rows, models: ['opus', 'mystery'] }),
+    mirrorLending(Y, B, 'phone', [row(1, 1, 3)], { body: lendingBodyOf([row(1, 1, 3)], { incomplete: true }) }),
+  ], { from: DAY, to: NOW + 1, prices: { opus: [2, 8, 0, 0] } });
+  const self = charity(summary, A);
+  assert.deepEqual([self.totalTokens, self.cost, self.unpricedTokens, self.incomplete], [1_001_000, 2, 1000, false]);
+  assert.deepEqual(self.models.map(model => [model.model, model.totalTokens, model.cost, model.unpricedTokens]), [['opus', 1_000_000, 2, 0], ['mystery', 1000, 0, 1000]]);
+  assert.deepEqual([charity(summary, B).incomplete, charity(summary, B).cost, charity(summary, B).unpricedTokens], [true, 0.000006, 0]);
+  assert.deepEqual([summary.charity.mine.totalTokens, summary.charity.mine.cost, summary.charity.mine.incomplete], [1_001_000, 2, false]);
+});
+
+test('三榜·多设备：同（作者, sourceId）本机优先于镜像，退休来源与撤回的不算，同一块取版本最大的；我的几台合起来', () => {
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B] }), stateOf(Y, { author: A, friends: [B] }),
+    lendingUsageOf(X, { author: A, sourceId: 'x', legacy: ['old'], rows: [row(1, 1, 100)] }),
+    lendingUsageOf(Y, { author: A, sourceId: 'y', rows: [row(1, 1, 20)] }),
+    mirrorLending(X, A, 'y', [row(1, 1, 5)], { version: 9 }), mirrorLending(Y, A, 'x', [row(1, 1, 70)], { version: 9 }),
+    mirrorLending(Y, A, 'old', [row(1, 1, 400)]), mirrorLending(Y, A, 'tablet', [row(1, 1, 3)]), mirrorLending(Y, A, 'gone', [row(1, 1, 8)], { body: {} }),
+    mirrorLending(X, B, 'phone', [row(1, 1, 50)], { version: 3 }), mirrorLending(Y, B, 'phone', [row(1, 1, 80)], { version: 4 }),
+    mirrorLending(X, B, 'gone', [row(1, 1, 1000)], { body: {} }),
+  ], WINDOW);
+  assert.equal(charity(summary, A).totalTokens, 123, '本机 x + 本机 y + 兄弟机器 tablet');
+  assert.equal(charity(summary, B).totalTokens, 80, '版本 4 的那份');
+  assert.equal(summary.charity.mine.totalTokens, 120, '只算本机的两台');
+  assert.equal(summary.charity.entries.length, 2);
+});
+
+test('三榜·本机没有借用汇总的机器退而用自己的 lending 记录，有借用汇总的机器就不用它，不双计', () => {
+  const lending = rows => ({ friends: [B], grants: [{ key: 'in:p:a', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false, rows });
+  // [整点, 方向, 好友, 授权, 型号, input, output, cacheRead, cacheWrite, 回合]
+  const mine = (hour, dir, input) => [DAY + hour * HOUR, dir, 0, 0, 0, input, 0, 0, 0, 1];
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B] }), stateOf(Y, { author: A, friends: [B] }),
+    lendingUsageOf(X, { author: A, sourceId: 'x', rows: [row(1, 1, 100), row(1, 0, 40)] }),
+    lendingOf(X, lending([mine(1, 1, 100), mine(1, 0, 40)])),
+    lendingOf(Y, lending([mine(1, 1, 7), mine(2, 0, 3), mine(3, 2, 11)])),
+  ], WINDOW);
+  assert.deepEqual([summary.charity.mine.totalTokens, summary.charity.mine.transit.totalTokens, summary.begging.mine.totalTokens], [107, 11, 43]);
+  assert.deepEqual([charity(summary, A).totalTokens, charity(summary, A).transit.totalTokens, begging(summary, A).totalTokens], [107, 11, 43]);
+  assert.equal(summary.lending.totals.out.turns, 2, '页面原有的借用汇总照旧');
+  const alone = summarize([stateOf(X, { author: A }), lendingOf(X, lending([mine(1, 1, 7)]))], WINDOW);
+  assert.deepEqual([alone.charity.mine.totalTokens, charity(alone, A).totalTokens], [7, 7]);
+  const noIdentity = summarize([lendingOf(X, lending([mine(1, 1, 7)]))], WINDOW);
+  assert.deepEqual([noIdentity.charity.mine.totalTokens, noIdentity.charity.entries], [7, []]);
+});
+
+test('三榜·旧版兼容：借用汇总不进消耗榜、不改「我」的设备与合计、不改趋势；没有借用汇总时慈善榜与乞讨榜只有自己的一行', () => {
+  const base = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), mirrorDay(Y, B, 'phone', [bucket(DAY + 1000, 50)]), mirrorToday(Y, B, 'phone', [bucket(DAY + 1000, 50)])];
+  const plain = summarize(base, { ...WINDOW, range: 'today' });
+  const lent = summarize([...base, lendingUsageOf({ id: 'z', name: 'NAS' }, { author: A, sourceId: 'z', rows: [row(1, 1, 999)] }), mirrorLending(Y, B, 'phone', [row(1, 1, 999)])], { ...WINDOW, range: 'today' });
+  assert.deepEqual([lent.mine, lent.board, lent.trend], [plain.mine, plain.board, plain.trend]);
+  assert.deepEqual(lent.mine.machines, ['Mac']);
+  assert.deepEqual([plain.charity.entries.map(entry => [entry.author, entry.totalTokens]), plain.charity.legacy, plain.charity.unshared, plain.charity.friends], [[[A, 0]], 1, 0, 1]);
+  assert.deepEqual([plain.charity.mine.totalTokens, plain.charity.mine.models, plain.begging.mine.transit.totalTokens], [0, [], 0]);
+  assert.equal(summarize([], WINDOW).charity.entries.length, 0);
+});
+
+test('三榜·同来源新旧分片并存（整月块与半月块等）：同一天只取覆盖它的版本最大的那块，不把重叠的相加；同版本取覆盖更窄的；错峰镜像来的也一样', () => {
+  const nov5 = [Date.UTC(2026, 10, 5), 1, 0, 7, 0, 0, 0, 1], wide = { from: DAY - 30 * 86_400_000, to: NOW + 1 };
+  const total = (...entries) => charity(summarize([stateOf(X, { author: A, friends: [B] }), ...entries], wide), B).totalTokens;
+  const whole = (version, rows, machine = X) => mirrorLending(machine, B, 'phone', rows, { version });
+  const half = (version, rows, machine = X) => mirrorLending(machine, B, 'phone', rows, { version, part: '-2' });
+  assert.equal(total(whole(1, [nov5, row(1, 1, 5)]), half(2, [row(1, 1, 6), row(2, 1, 4)])), 7 + 6 + 4, '新的后半月盖住旧整月里 16–31 日的，1–15 日仍用旧整月的');
+  assert.equal(total(whole(3, [nov5, row(1, 1, 5)]), half(2, [row(1, 1, 6), row(2, 1, 4)])), 7 + 5, '整月更新：半月是旧的，不再加');
+  assert.equal(total(whole(2, [nov5, row(1, 1, 5)]), half(2, [row(1, 1, 6), row(2, 1, 4)])), 7 + 6 + 4, '同版本：更细的半月取 16–31 日');
+  assert.equal(total(whole(1, [nov5, row(1, 1, 5)], Y), half(2, [row(1, 1, 6), row(2, 1, 4)], X), half(1, [row(1, 1, 99)], Y)), 7 + 6 + 4, '各台镜像来的新旧不同版本，每一块取版本最大的，再按日择一');
+  assert.equal(total(whole(1, [nov5, row(1, 1, 5)]), half(2, [])), 7, '新的半月是空的：16–31 日就是 0，不回头用旧整月的');
+});
+
+test('三榜·旧机器的本地明细与它先前发布过的汇总（镜像）不双计：来源 ID 取同一台的本机用量记录，作者取它或这台的状态', () => {
+  const lending = rows => ({ friends: [B], grants: [{ key: 'in:p:a', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false, rows });
+  const mine = (hour, dir, input) => [DAY + hour * HOUR, dir, 0, 0, 0, input, 0, 0, 0, 1];
+  for (const author of [A, null]) {
+    const summary = summarize([
+      stateOf(Y, { author: A }), ...usageOf(Y, { author, sourceId: 'y', buckets: [bucket(DAY + 1000, 1)] }),
+      lendingOf(Y, lending([mine(1, 1, 7)])), mirrorLending(X, A, 'y', [row(1, 1, 7)], { version: 3 }), mirrorLending(X, A, 'tablet', [row(1, 1, 2)]),
+    ], WINDOW);
+    assert.deepEqual([charity(summary, A).totalTokens, summary.charity.mine.totalTokens], [9, 7], `用量记录的作者 ${author === null ? '没有' : '有'}：本机明细 7 + 兄弟机器 2，不再加上自己先前发布的 7`);
+  }
+});
+
+test('三榜·无效的借用记录（缺 incomplete、非法角色、行全不合格）不算分享：不进榜、不是零值；只有合法的空汇总才是已分享的零', () => {
+  const bad = [[DAY + HOUR, 5, 0, 1, 0, 0, 0, 1]];
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B, C, D, E] }),
+    mirrorLending(X, B, 'phone', bad),
+    mirrorLending(X, C, 'phone', [], { body: { v: 1, models: [], rows: [] } }),
+    mirrorDay(X, D, 'phone', [bucket(DAY + 1000, 5)]), mirrorLending(X, D, 'phone', [], { body: { v: 1, models: ['opus'], rows: [[DAY + HOUR, 1, 0, 1, 0, 0, 0, 1]], incomplete: 'x' } }),
+    mirrorLending(X, E, 'phone', []),
+  ], WINDOW);
+  assert.deepEqual(summary.charity.entries.map(entry => [entry.author, entry.totalTokens]).sort(), [[A, 0], [E, 0]].sort());
+  assert.deepEqual([summary.charity.legacy, summary.charity.unshared, summary.begging.legacy, summary.begging.unshared], [1, 2, 1, 2]);
+});
+
+test('三榜·换了身份而本机用量记录还署着旧作者：旧机器的本地明细仍归这台现在的状态里的作者，不消失、也不记到旧作者名下；只用署名一致或没署名的用量记录认来源', () => {
+  const lending = rows => ({ friends: [B], grants: [{ key: 'in:p:a', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false, rows });
+  const mine = (hour, dir, input) => [DAY + hour * HOUR, dir, 0, 0, 0, input, 0, 0, 0, 1];
+  const summary = summarize([
+    stateOf(Y, { author: A, friends: [C] }),
+    ...usageOf(Y, { author: C, sourceId: 'y-old', buckets: [bucket(DAY + 1000, 1)] }),
+    ...usageOf(Y, { author: A, sourceId: 'y', buckets: [bucket(DAY + 1000, 1)] }),
+    lendingOf(Y, lending([mine(1, 1, 7)])),
+    mirrorLending(X, A, 'y', [row(1, 1, 7)], { version: 3 }),
+  ], WINDOW);
+  assert.deepEqual([charity(summary, A).totalTokens, summary.charity.mine.totalTokens, charity(summary, C)], [7, 7, undefined], '归现在的作者 A，且不与 A 先前发布的 y 汇总双计，旧作者名下也没有');
 });

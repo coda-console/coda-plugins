@@ -3,7 +3,7 @@
 // 价格表 `{ "<键>": [input, output, cacheRead, cacheWrite] }`，单位是每百万 Token 的美元；键是 LiteLLM 的键（`claude-opus-5-5`、`gemini/gemini-4-neon`）。
 // 价格记录（协议 token-board/usage@1 的 record: 'prices'）是各台按榜单上出现过的型号名查出来的一小份：`models` 的键是型号名（lib/usage.mjs 的 modelName）。
 
-import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
+import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, LENDING_SYNC_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readLendingRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
 
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
@@ -165,17 +165,26 @@ export function resolvePrice(name, table, providers = OFFICIAL_PROVIDERS) {
 
 export const resolveModelsDevPrice = (name, table) => resolvePrice(name, table, MODELS_DEV_PROVIDERS);
 
-/** 一批记录（本机用量或镜像的记录：`{ kind, id, body }`）里出现过的型号名 → Token 用量。 */
+/**
+ * 一批记录里出现过的型号名 → Token 用量：本机用量或镜像的记录（`{ kind, id, body }`，含 coda/token-lending），
+ * 和这台自己的 `lending` 记录（`{ record: 'lending', body }`，见 lending.mjs 的 lendingBody）；只出现在借用里的型号也要能对价。
+ */
 export function usedModels(records) {
   const used = new Map();
+  const note = (name, tokens) => used.set(name, (used.get(name) ?? 0) + tokens);
   for (const record of records) {
+    if (record.record === 'lending') {
+      for (const row of record.body?.rows ?? []) note(record.body.models?.[row[4]] ?? 'unknown', row[5] + row[6] + row[7] + row[8]);
+      continue;
+    }
+    if (record.kind === LENDING_SYNC_KIND) {
+      for (const row of readLendingRecord(record)?.rows ?? []) note(row.model, row.input + row.output + row.cacheRead + row.cacheWrite);
+      continue;
+    }
     const rows = record.kind === DAY_ARCHIVE_KIND ? (readArchiveRecord(record)?.days ?? []).flatMap(day => day.rows)
       : record.kind === TODAY_CURVE_KIND ? (readTodayRecord(record)?.slots ?? []).flatMap(slot => slot.rows)
         : record.kind === USAGE_RECORD_KIND ? (readUsageRecord(record, { from: -Infinity, to: Infinity })?.rows ?? []) : [];
-    for (const row of rows) {
-      const name = modelName(row);
-      used.set(name, (used.get(name) ?? 0) + row.input + row.output + row.cacheRead + row.cacheWrite);
-    }
+    for (const row of rows) note(modelName(row), row.input + row.output + row.cacheRead + row.cacheWrite);
   }
   return used;
 }

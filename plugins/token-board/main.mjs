@@ -8,9 +8,10 @@
 // - 关掉分享或手动撤回，就按本机 sourceId 筛出自己的记录，逐条（带 id）经网关撤回，好友不再看得到；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
 //   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作：分享只在插件设置里开关。每种记录都是一份全集，用 `coda.replace` 整份交出；
-// - 借用：本机的借用执行记录（可选的 coda/usage@1 `executions`）对着好友插件的借用对照（可选的 friends/agent-lending@1）汇总成这台的 `lending` 记录，
-//   只留和好友之间的、近 32 天的，按大小切成几条（lib/lending.mjs）；只在本机目录里，不经好友网关发布；读不到（没有这组权限、没装好友插件）就不写；
-//   借用的记录写不进去时去掉它们再写一次，不挡住用量与榜单；
+// - 借用：本机的借用执行记录（可选的 coda/usage@1 `executions`）对着好友插件的借用对照（可选的 friends/agent-lending@1）汇总成两样（lib/lending.mjs）：
+//   这台的 `lending` 记录（和好友之间的、近 32 天的，按大小切成几条，含好友与授权，只在本机目录里）；和按型号汇总、不含好友身份与授权的 `coda/token-lending` v1 月块，
+//   与用量一起放进本机记录，分享开着时经好友网关发布给好友（慈善榜与乞讨榜的数据）；读不到（没有这组权限、没装好友插件）就不写、不发假的 0，也不影响用量与榜单；
+//   借用的 `lending` 记录写不进去时去掉它们再写一次，不挡住用量与榜单；
 // - 价格：每天分别刷新 LiteLLM 和 Models.dev（失败各自留上次成功结果），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
@@ -18,10 +19,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveModelsDevPrice, resolvePrice, usedModels } from './lib/prices.mjs';
 import {
-  DAY_ARCHIVE_KIND, DAY_MS, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
+  DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
 } from './lib/usage.mjs';
-import { LENDING_KIND, lendingBody, lendingMap, lendingParts } from './lib/lending.mjs';
+import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts } from './lib/lending.mjs';
 
 const KIND = 'token-board/usage@1';
 const USAGE = { kind: 'coda/usage@1', id: 'local' };
@@ -44,7 +45,8 @@ const ARCHIVE_DAYS = 32;   // 归档从 32 天前所在的月初起，盖住「�
 const MAX_PAGES = 50;
 const MAX_EXECUTION_PAGES = 4000;   // 借用执行记录一页 50 条，最多读二十万条；再多就标没读全
 const SOURCE_ID = /^[^\s/]{1,100}$/;
-const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, USAGE_RECORD_KIND];
+const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, LENDING_SYNC_KIND, USAGE_RECORD_KIND];
+const lendingKey = id => `${LENDING_SYNC_KIND}\0${id}`;
 const message = e => String(e?.message ?? e).slice(0, 200);
 // 找不到网关的几种错：没装、没权限、服务还没就绪。
 const NO_GATEWAY = new Set(['not_found', 'forbidden', 'service_unavailable']);
@@ -119,7 +121,7 @@ class Board {
     this.ready = false;                // 第一轮同步做完之前不写记录：写出去的是全集，不能拿半份换掉上次的
     this.settings = { share: null };
     this.prefs = this.dir ? readJson(join(this.dir, 'prefs.json'), {}) : {};
-    this.published = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'published.json'), {}) : {}).filter(([key]) => key.includes(`:${DAY_ARCHIVE_KIND}:`) || key.includes(`:${TODAY_CURVE_KIND}:`) || oldKey(key)));
+    this.published = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'published.json'), {}) : {}).filter(([key]) => key.includes(`:${DAY_ARCHIVE_KIND}:`) || key.includes(`:${TODAY_CURVE_KIND}:`) || key.includes(`:${LENDING_SYNC_KIND}:`) || oldKey(key)));
     this.source = this.loadSource();
     this.prices = this.loadPrices();
     const supplement = this.dir ? readJson(join(this.dir, 'models-dev-prices.json'), {}) : {};
@@ -139,6 +141,7 @@ class Board {
     this.debounce = null;
     this.lendingPending = false;   // 上次读借用记录遇到瞬时错误没读到：曲线下一分钟即使用量没变也补读一次
     this.lending = [];           // 这台的借用记录体（lib/lending.mjs 的 lendingParts）；没有借用或读不到是空的
+    this.lendingFresh = null;    // 最近一次 refreshLending 读到的、要发给好友的借用汇总 `{ 月块键: 记录体 }`；没读成是 null
   }
 
   // 本机的来源 ID：记录 ID 里带它，同一作者的多台设备靠它分开。`source.json` 是 `{ source: 'machine' | 'random', sourceId, legacy }`，
@@ -278,7 +281,7 @@ class Board {
   items() {
     const state = { record: 'state', share: this.share, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
       error: this.share ? this.lastError : null, withdrawal: this.share ? null : this.withdrawal, author: this.currentAuthor, friends: this.friends };
-    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat()]);
+    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.lending.map(body => ({ record: 'lending', body }))]);
     const prices = buildPriceRecord({ used, ...this.prices });
     const supplement = this.modelsDevPrices && buildPriceRecord({
       used: [...used].filter(([name]) => !resolvePrice(name, this.prices.table)),
@@ -415,10 +418,12 @@ class Board {
     return { records, truncated: true };
   }
 
-  // 借用：本机的借用执行记录翻页读全，对着各台好友插件写的借用对照汇总。没有 executions 权限组、好友插件没装（协议不在、读不到）时没有借用；
-  // 别的读失败留着上一份。对不上好友的一条也没有时不写这条记录，页面就和没有借用时一样。
+  // 借用：本机的借用执行记录翻页读全，对着各台好友插件写的借用对照汇总两样：这台的 `lending` 记录（只在本机目录），和要发给好友的 `coda/token-lending`（按型号、不含好友与授权）。
+  // 没有 executions 权限组、好友插件没装（协议不在、读不到）时没有借用，不生成记录；别的读失败留着上一份（含 this.local 里上次的借用汇总）。
+  // 对不上好友的一条也没有时不写 lending 记录，页面就和没有借用时一样；发给好友的汇总照样有，读全了没有借用是真实的 0。
   // 返回有没有读成：读完或确认没有借用能力是 true，瞬时错误没读到是 false。
   async refreshLending() {
+    this.lendingFresh = null;
     if (this.stopped) return true;
     const facts = [];
     let entries, complete = false;
@@ -433,13 +438,32 @@ class Board {
       }
       entries = await this.coda.list(LENDING_KIND);
     } catch (e) {
-      if (NO_GATEWAY.has(e?.code)) { this.lending = []; return true; }
+      // 明确没有这组能力（没权限、没装好友插件）：两份本地投影一起清空；别的错（含服务还没就绪）是瞬时的，两份一起留着，等下次读。
+      if (e?.code === 'not_found' || e?.code === 'forbidden') { this.setLending([], {}); return true; }
       console.error('Token 消耗榜读不到借用记录：', message(e));
       return false;
     }
     if (!complete) console.error(`Token 消耗榜的借用执行记录超过 ${MAX_EXECUTION_PAGES * 50} 条，没读全：页面标出数字可能偏少、额度未知`);
-    this.lending = lendingParts(lendingBody(facts, lendingMap(entries), { now: Date.now(), complete }));
+    // 两份投影出自同一次读取：都算完才一起换上，算不出来就都不动。
+    let parts, bodies;
+    try {
+      const map = lendingMap(entries), now = Date.now();
+      parts = lendingParts(lendingBody(facts, map, { now, complete }));
+      bodies = buildLendingSyncBodies(facts, map, { now, complete });
+    } catch (e) {
+      console.error('Token 消耗榜算不出借用记录：', message(e));
+      return false;
+    }
+    this.setLending(parts, bodies);
+    this.lendingFresh = bodies;
     return true;
+  }
+
+  // 换上这台的借用明细与要发给好友的借用汇总（本机记录里的 coda/token-lending 块）。
+  setLending(parts, bodies) {
+    this.lending = parts;
+    for (const key of [...this.local.keys()]) if (key.startsWith(lendingKey(''))) this.local.delete(key);
+    for (const [part, body] of Object.entries(bodies)) this.local.set(lendingKey(`${this.sourceId}/${part}`), this.usageSpec(LENDING_SYNC_KIND, `${this.sourceId}/${part}`, body, this.currentAuthor));
   }
 
   // ——— 发布与撤回（一次一件，按顺序做） ———
@@ -455,7 +479,6 @@ class Board {
     // 关着分享、索引里还有发布过的记录：上次没撤完，再撤一次（排了队的等续签之后能确认）。
     if (!this.share && this.published.size) await this.withdraw();
     await this.sync();
-    await this.serial(async () => { if (await this.refreshLending()) this.lendingPending = false; await this.project(); });
     this.refreshPrices();   // 两路独立刷新，不等网络、不拖住后面的订阅
     this.refreshModelsDevPrices();
   }
@@ -478,12 +501,17 @@ class Board {
         await this.refreshSource();
         const gateway = await this.gateway();
         author = gateway?.status.author ?? null;
+        // 借用与用量互不牵连：读不到借用不挡用量，也不发假的 0；读到了随用量一起发布。
+        if (await this.refreshLending()) this.lendingPending = false;
         const now = Date.now(), d = new Date(now - ARCHIVE_DAYS * DAY_MS);
         const from = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), sourceId = this.sourceId;
         // 本机用量记录与发布的都只有这个作者名下的用量：person 是它或无身份的行；别的身份的行不进以它签名的记录。
         const buckets = await this.ownRows(gateway, from, now + 1);
-        const jobs = [...Object.entries(buildArchiveBodies(buckets)).map(([part, body]) => [DAY_ARCHIVE_KIND, `${sourceId}/${part}`, body]), [TODAY_CURVE_KIND, sourceId, buildTodayBody(buckets, { now })]];
-        this.local = new Map(jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)]));
+        const jobs = [...Object.entries(buildArchiveBodies(buckets)).map(([part, body]) => [DAY_ARCHIVE_KIND, `${sourceId}/${part}`, body]), [TODAY_CURVE_KIND, sourceId, buildTodayBody(buckets, { now })],
+          ...Object.entries(this.lendingFresh ?? {}).map(([part, body]) => [LENDING_SYNC_KIND, `${sourceId}/${part}`, body])];
+        // 借用汇总没读成时，local 里上次读到的原样留着，不发布。
+        const kept = [...this.local].filter(([key]) => key.startsWith(lendingKey('')));
+        this.local = new Map([...kept, ...jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)])]);
         await this.refreshMirror(gateway);
         if (!this.share || !gateway) return;
         const { certState, pausedKinds = [] } = gateway.status;
@@ -505,18 +533,22 @@ class Board {
         let state = worst(sent)
           ?? (!author ? 'no_identity' : certState === 'needs_cert' ? 'needs_cert' : pausedKinds.some(kind => jobs.some(job => job[0] === kind)) ? 'paused' : 'synced');
         // 月块拆法变了（整月 ↔ 半月 ↔ 周），同一个月里不再用的旧块逐条（带 id）撤回，免得和新块重复；撤回没确认完成，整体就不是 synced。
+        // 借用汇总读全了的这一轮，本机名下已发布却不在这份快照里的借用块也一并撤（轮次改记到别的月以后，旧月的最后一块不会残留）；没读成、没读全就不动。
+        const wholeLending = this.lendingFresh && Object.values(this.lendingFresh).every(body => !body.incomplete);
         if (state === 'synced') {
-          const months = new Set(jobs.filter(([kind]) => kind === DAY_ARCHIVE_KIND).map(([, id]) => id.split('/')[1].slice(0, 7)));
           const current = new Set(jobs.map(([kind, id]) => publishedKey(author, kind, id)));
-          const prefix = publishedKey(author, DAY_ARCHIVE_KIND, '');
           const stale = [];
-          for (const key of [...this.published.keys()]) {
-            const id = key.slice(prefix.length);
-            if (!key.startsWith(prefix) || current.has(key) || !ownedBySource(DAY_ARCHIVE_KIND, id, sourceId) || !months.has(id.split('/')[1].slice(0, 7))) continue;
-            const result = await this.retractOne(gateway.ref, DAY_ARCHIVE_KIND, id);
-            if (result.state === 'retracted') this.published.delete(key);
-            else if (result.state === 'error') this.lastError = `撤回 ${id} 失败：${result.error ?? '未知错误'}`;
-            else stale.push(result.state);
+          for (const kind of [DAY_ARCHIVE_KIND, LENDING_SYNC_KIND]) {
+            const months = new Set(jobs.filter(job => job[0] === kind).map(([, id]) => id.split('/')[1].slice(0, 7)));
+            const prefix = publishedKey(author, kind, ''), sweep = kind === LENDING_SYNC_KIND && wholeLending;
+            for (const key of [...this.published.keys()]) {
+              const id = key.slice(prefix.length);
+              if (!key.startsWith(prefix) || current.has(key) || !ownedBySource(kind, id, sourceId) || !(sweep || months.has(id.split('/')[1].slice(0, 7)))) continue;
+              const result = await this.retractOne(gateway.ref, kind, id);
+              if (result.state === 'retracted') this.published.delete(key);
+              else if (result.state === 'error') this.lastError = `撤回 ${id} 失败：${result.error ?? '未知错误'}`;
+              else stale.push(result.state);
+            }
           }
           state = worst([state, ...stale]);
         }

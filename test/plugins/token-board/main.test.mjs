@@ -67,7 +67,7 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     routerServices: ['coda://openai-completions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'],   // 本机模型路由插件提供的服务
     routerReads: 0,
     machine: undefined,        // 本机的机器 ID；Error 表示读不到
-    executions: [],            // 本机的借用执行记录（coda/usage@1 的 executions）；Error 是读它抛这个错
+    executions: gone('forbidden'),   // 本机的借用执行记录（coda/usage@1 的 executions）；Error 是读它抛这个错；默认没有这组权限，借用的用例自己给
     lendingEntries: [],        // 各台好友插件写的借用对照（friends/agent-lending@1）；Error 是列它抛这个错
     gateway: true,             // 好友插件在不在
     listError: null,           // 非空就让列出好友网关抛它
@@ -955,8 +955,8 @@ test('镜像：好友与自己别的设备的记录经网关按作者、按种�
   assert.equal(mine.totalTokens, 116, '我：只有本机的用量记录');
   assert.equal(board.entries.find(entry => !entry.self).totalTokens, 3000, '三页都读到了');
   assert.equal(board.entries.find(entry => entry.self).totalTokens, 116 + 116, '本机 + 另一台');
-  const usageQuery = host.calls.find(([kind]) => kind === 'coda/usage@1');
-  assert.equal(usageQuery[1], 'buckets');
+  const usageQuery = host.calls.find(([kind, op]) => kind === 'coda/usage@1' && op === 'buckets');
+  assert.ok(usageQuery);
   assert.ok(usageQuery[2].limit <= 500);
   const social = host.calls.filter(([kind]) => kind === SOCIAL);
   assert.deepEqual(social.find(([, op]) => op === 'friends')[2], { includePending: false });
@@ -1367,6 +1367,7 @@ test('零直接访问 coda/accord@1：整套发布、榜单、撤回流程只碰
   freeze(t);
   const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
   host.machine = 'machine-1';
+  host.executions = [];
   activate(host.coda);
   await openAndSync(host);
   await host.friendsChanged();
@@ -2050,4 +2051,193 @@ test('曲线触发的借用记录读取遇到瞬时错误：下一分钟没有�
   assert.equal(rig.turns(), 2);
   await host.curve();
   assert.equal(rig.reads, 2, '读成功了，静止时不再扫库');
+});
+
+// ——— coda/token-lending：借用汇总随分享发给好友 ———
+
+const lendingKind = 'coda/token-lending';
+const PAL_AUTHOR = `ed25519:${'1'.repeat(64)}`, RUNTIME_ID = 'b0000000-0000-4000-8000-000000000001';
+const lendingSpecs = host => host.usageRecords().filter(spec => spec.kind === lendingKind);
+
+test('借用同步：读得到执行记录就随用量发布 coda/token-lending 月块（只有按型号的数，没有好友、授权、执行号），本机目录里是同一份；只出现在借用里的型号也有价格', async t => {
+  freeze(t);
+  const rig = borrowing(t), { host } = rig;
+  activate(host.coda);
+  await host.boot();
+  const [spec] = lendingSpecs(host), sourceId = spec.sourceId, month = monthOf(now);
+  assert.equal(spec.id, `${sourceId}/${month}`);
+  assert.equal(spec.author, AUTHOR);
+  assert.deepEqual(spec.body, { v: 1, models: ['claude-opus-5-5'], rows: [[Math.floor((now - 3_600_000) / 3_600_000) * 3_600_000, 0, 0, 10, 0, 0, 0, 1]], incomplete: false });
+  const sent = host.published.filter(item => item.kind === lendingKind);
+  assert.deepEqual(sent, [{ kind: lendingKind, id: spec.id, body: spec.body }]);
+  assert.ok(!JSON.stringify(host.published).includes(PAL_AUTHOR) && !JSON.stringify(host.published).includes(RUNTIME_ID) && !JSON.stringify(host.published).includes('e-1'));
+  assert.equal(host.state().syncState, 'synced');
+  assert.ok(Object.keys(indexOf(host.coda.plugin.state)).some(key => key.endsWith(`:${lendingKind}:${spec.id}`)));
+  assert.ok(host.written.find(item => item.key === 'prices').spec.models['claude-opus-5-5'], '借用独有的型号也能对上价');
+  const { charity, begging } = host.summary(startOfBucket(now) - 86_400_000, now + 1);
+  assert.deepEqual([charity.mine.totalTokens, begging.mine.totalTokens, begging.entries.map(entry => [entry.self, entry.totalTokens])], [0, 10, [[true, 10]]]);
+});
+
+test('借用同步：本机执行记录读得到、近 32 天没有借用时，当前月照样发一条空汇总（真实的 0）；读不到（没权限、没装好友插件、瞬时错误）不生成记录，也不发假的 0', async t => {
+  freeze(t);
+  const empty = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  empty.executions = [];
+  activate(empty.coda);
+  await empty.boot();
+  assert.deepEqual(lendingSpecs(empty).map(spec => [spec.id.slice(-7), spec.body]), [[monthOf(now), { v: 1, models: [], rows: [], incomplete: false }]]);
+  assert.deepEqual(empty.published.filter(item => item.kind === lendingKind).map(item => item.body.rows), [[]]);
+  deactivate();
+  for (const [what, set] of [['没有 executions 权限', h => { h.executions = gone('forbidden'); }], ['没装好友插件', h => { h.executions = []; h.lendingEntries = gone('not_found'); }],
+    ['读取抛错', h => { h.executions = Object.assign(new Error('boom'), { code: 'internal' }); }]]) {
+    const host = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+    set(host);
+    activate(host.coda);
+    await host.boot();
+    assert.deepEqual([lendingSpecs(host).length, host.published.filter(item => item.kind === lendingKind).length], [0, 0], what);
+    assert.deepEqual(kindsOf(host.published), [dayKind, todayKind], `${what}：消耗记录照常发布`);
+    assert.equal(host.state().syncState, 'synced', what);
+    deactivate();
+  }
+});
+
+test('借用同步：之后一次读失败，留着上次读到的汇总、不再发布它，用量照常发布、同步状态不受影响；读成功后恢复', async t => {
+  freeze(t);
+  const rig = borrowing(t), { host } = rig;
+  activate(host.coda);
+  await host.boot();
+  const [before] = lendingSpecs(host), sentBefore = host.published.length;
+  host.executions = Object.assign(new Error('boom'), { code: 'internal' });
+  host.usage = [bucket(startOfBucket(now), { input: 77 })];
+  await host.sync();
+  assert.deepEqual(lendingSpecs(host).map(spec => spec.body), [before.body], '上次的汇总还在本机目录里');
+  assert.deepEqual(kindsOf(host.published.slice(sentBefore)), [dayKind, todayKind], '用量变了照发，借用汇总没读成就不发');
+  assert.equal(host.state().syncState, 'synced');
+  assert.equal(host.state().error, null);
+  host.executions = [rig.run(1), rig.run(2)];
+  await host.sync();
+  assert.equal(host.published.filter(item => item.kind === lendingKind).at(-1).body.rows[0][7], 2);
+});
+
+test('借用同步：好友与自己别的设备的借用汇总照样镜像（本机自己的不镜像）；关分享只撤本机 sourceId 名下的，带 id，不动好友和别的设备', async t => {
+  freeze(t);
+  const month = monthOf(now), body = { v: 1, models: ['opus'], rows: [[Math.floor(now / 3_600_000) * 3_600_000 - 3_600_000, 1, 0, 5, 0, 0, 0, 1]], incomplete: false };
+  const records = [
+    { author: FRIEND, kind: lendingKind, id: `phone/${month}`, version: 2, local: false, body },
+    { author: AUTHOR, kind: lendingKind, id: `tablet/${month}`, version: 1, local: false, body },
+  ];
+  const rig = borrowing(t), { host } = rig;
+  host.records.push(...records);
+  activate(host.coda);
+  await host.boot();
+  const sourceId = lendingSpecs(host)[0].sourceId;
+  host.records.push({ author: AUTHOR, kind: lendingKind, id: `${sourceId}/${month}`, version: 5, local: true, body });
+  await host.sync();
+  assert.deepEqual(host.mirrored().filter(spec => spec.kind === lendingKind).map(spec => [spec.author === FRIEND ? 'friend' : 'me', spec.id, spec.version]).sort(),
+    [['friend', `phone/${month}`, 2], ['me', `tablet/${month}`, 1]]);
+  const { charity } = host.summary(startOfBucket(now) - 86_400_000, now + 1);
+  assert.deepEqual(charity.entries.map(entry => [entry.self, entry.totalTokens]).sort(), [[false, 5], [true, 5]], '好友一份、自己别的设备一份');
+  await host.setShare(false);
+  assert.deepEqual(retracts(host).filter(([kind]) => kind === lendingKind), [[lendingKind, `${sourceId}/${month}`]]);
+  assert.ok(host.retractCalls.every(call => typeof call.id === 'string' && !call.id.startsWith('phone/') && !call.id.startsWith('tablet/')));
+  assert.deepEqual(Object.keys(indexOf(host.coda.plugin.state)), []);
+});
+
+test('借用同步：月块拆法变了，同月不再用的旧借用块被逐条撤回；换成机器 ID 后，旧随机 UUID 的借用块也撤', async t => {
+  const state = mkdir(t), at = Date.UTC(2026, 10, 20, 10, 5), RUNTIME = RUNTIME_ID;
+  mock.timers.enable({ apis: ['Date'], now: at });
+  t.after(() => mock.timers.reset());
+  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
+  const run = (day, hour, model) => ({ providerId: RUNTIME, executionId: `e-${day}-${hour}-${model}`, authorizationId: 'a', startedAt: Date.UTC(2026, 10, day, hour, 1), endedAt: Date.UTC(2026, 10, day, hour, 2), state: 'completed', usage: { asked: `model-${model}`, input: 123_456, output: 1 } });
+  host.executions = [run(2, 1, 0)];
+  host.lendingEntries = [{ local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: PAL_AUTHOR, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
+  activate(host.coda);
+  await openAndSync(host);
+  const sourceId = sourceIdOf(state);
+  assert.deepEqual(host.published.filter(item => item.kind === lendingKind).map(item => item.id), [`${sourceId}/2026-11`]);
+  host.executions = Array.from({ length: 20 * 24 * 4 }, (_, i) => run(1 + Math.floor(i / 96), Math.floor(i / 4) % 24, i % 4));
+  await host.sync();
+  assert.deepEqual(host.published.filter(item => item.kind === lendingKind).slice(1).map(item => item.id), [`${sourceId}/2026-11-1`, `${sourceId}/2026-11-2`]);
+  assert.deepEqual(retracts(host).filter(([kind]) => kind === lendingKind), [[lendingKind, `${sourceId}/2026-11`]]);
+  assert.ok(host.published.filter(item => item.kind === lendingKind).every(item => Buffer.byteLength(JSON.stringify(item.body)) <= 60 * 1024));
+  assert.ok(!Object.keys(indexOf(state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/2026-11`)));
+  deactivate();
+
+  const old = '11111111-2222-3333-4444-555555555555', other = mkdir(t);
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, 'source.json'), JSON.stringify({ sourceId: old }));
+  writeFileSync(join(other, 'published.json'), JSON.stringify({ [`${AUTHOR}:${lendingKind}:${old}/2026-11`]: 'x', [`${AUTHOR}:${lendingKind}:someone-else/2026-11`]: 'x' }));
+  const moved = fake({ state: other, settings: { 'token-board.share': true }, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
+  moved.machine = 'machine-1';
+  moved.truncate = true;
+  activate(moved.coda);
+  await openAndSync(moved);
+  assert.deepEqual(retracts(moved), [[lendingKind, `${old}/2026-11`]], '旧 UUID 名下的借用块也撤，别人的不动');
+});
+
+test('协议：coda/token-lending 的记录体 v1 与消耗记录互斥；lending 记录的授权可带 chain 字符串数组；分享设置的说明写明借用汇总不含好友身份、授权号与额度', () => {
+  const usage = { record: 'usage', kind: lendingKind, id: 'dev/2026-11', author: null, sourceId: 'dev', legacy: [], body: { v: 1, models: ['opus'], rows: [[3_600_000, 1, 0, 1, 2, 3, 4, 5]], incomplete: false } };
+  const problem = spec => pointProblem(PROTOCOL.spec, spec, 'spec');
+  assert.equal(problem(usage), null);
+  assert.equal(problem({ ...usage, body: { ...usage.body, rows: [], models: [] } }), null);
+  for (const bad of [{ ...usage, body: { ...usage.body, v: 3 } }, { ...usage, body: { v: 1, models: [], rows: [] } }, { ...usage, body: { ...usage.body, rows: [[1, 2, 3]] } },
+    { ...usage, kind: dayKind }, { ...usage, kind: todayKind, body: usage.body }, { ...usage, kind: dayKind, body: { v: 3, days: {} }, extra: 1 }]) assert.notEqual(problem(bad), null);
+  assert.equal(problem({ ...usage, kind: dayKind, body: { v: 3, days: {} } }), null);
+  const lending = chain => ({ record: 'lending', body: { friends: [FRIEND], grants: [{ key: 'in:p:a', title: 't', agent: 'x', ...(chain === undefined ? {} : { chain }) }], models: ['opus'], rows: [[0, 2, 0, 0, 0, 1, 1, 1, 1, 1]], quotas: [], incomplete: false } });
+  for (const chain of [undefined, ['hop-1', 'hop-2']]) assert.equal(problem(lending(chain)), null);
+  for (const chain of ['hop', [], [1]]) assert.notEqual(problem(lending(chain)), null);
+  assert.match(JSON.parse(readFileSync(new URL('../../../plugins/token-board/package.json', import.meta.url), 'utf8')).contributes.configuration.properties['token-board.share'].description, /借用汇总.*不含好友身份、授权号与额度细节/);
+});
+
+// ——— 借用读取的两份本地投影 ———
+
+const lendingDetail = host => host.written.filter(item => item.spec.record === 'lending');
+
+test('借用读取：瞬时错误（含服务还没就绪）两份本地投影一起留着、不发布；明确没有这组能力（没权限、没装好友插件）两份一起清空，用量照常', async t => {
+  freeze(t);
+  for (const [what, set] of [['forbidden', h => { h.executions = gone('forbidden'); }], ['not_found', h => { h.lendingEntries = gone('not_found'); }]]) {
+    const rig = borrowing(t), { host } = rig;
+    activate(host.coda);
+    await host.boot();
+    assert.deepEqual([lendingDetail(host).length, lendingSpecs(host).length], [1, 1]);
+    const [kept] = lendingSpecs(host), sent = host.published.length;
+    for (const code of ['service_unavailable', 'internal']) {
+      host.executions = Object.assign(new Error('暂时读不到'), { code });
+      host.usage = [bucket(startOfBucket(now), { input: code.length })];
+      await host.sync();
+      assert.deepEqual([lendingDetail(host).length, lendingSpecs(host).map(spec => spec.body)], [1, [kept.body]], `${code}：两份都留着`);
+    }
+    assert.ok(host.published.slice(sent).every(item => item.kind !== lendingKind), '读不成不发布借用汇总');
+    host.executions = [rig.run(1)];
+    set(host);
+    host.usage = [bucket(startOfBucket(now), { input: 3 })];
+    await host.sync();
+    assert.deepEqual([lendingDetail(host).length, lendingSpecs(host).length], [0, 0], `${what}：两份一起清空`);
+    assert.equal(host.state().syncState, 'synced');
+    deactivate();
+  }
+});
+
+test('借用同步：读全了的这一轮，本机名下已发布却不在这份快照里的借用块一并撤回（轮次改记到别的月，旧月最后一块不残留）；读不成不误撤', async t => {
+  const at = Date.UTC(2026, 2, 5, 10), feb = Date.UTC(2026, 1, 20, 10);
+  mock.timers.enable({ apis: ['Date'], now: at });
+  t.after(() => mock.timers.reset());
+  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(at))] });
+  const run = (i, when) => ({ providerId: RUNTIME_ID, executionId: `e-${i}`, authorizationId: 'a', startedAt: when, endedAt: when + 1000, state: 'completed', usage: { asked: 'claude-opus-5-5', input: 10 } });
+  host.executions = [run(1, feb), run(2, at - 3_600_000)];
+  host.lendingEntries = [{ local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME_ID, authorizationId: 'a', friend: PAL_AUTHOR, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
+  activate(host.coda);
+  await host.boot();
+  const sourceId = sourceIdOf(state), sent = () => host.published.filter(item => item.kind === lendingKind).map(item => item.id);
+  assert.deepEqual(sent(), [`${sourceId}/2026-02`, `${sourceId}/2026-03`]);
+  // 读不成：旧月的块不动。
+  host.executions = Object.assign(new Error('boom'), { code: 'internal' });
+  await host.sync();
+  assert.deepEqual(retracts(host), []);
+  // 二月那一轮改记到了三月（或已没有）：这一轮读全了，二月那块不在快照里，撤回；三月的留着。
+  host.executions = [run(2, at - 3_600_000)];
+  await host.sync();
+  assert.deepEqual(retracts(host), [[lendingKind, `${sourceId}/2026-02`]]);
+  assert.ok(!Object.keys(indexOf(state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/2026-02`)));
+  assert.ok(Object.keys(indexOf(state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/2026-03`)));
+  assert.equal(host.state().syncState, 'synced');
 });
