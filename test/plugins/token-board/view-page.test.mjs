@@ -1014,3 +1014,66 @@ test('消耗榜·同一 Agent 仍有扣不下的借入格子：余量标「未�
   assert.equal(rest.length, 1);
   assert.ok(rest[0].startsWith('Second借自') && rest[0].includes('5.00K'), rest.join('|'));
 });
+
+// ——— unknown 占位型号 ———
+
+const noModelFact = (providerId, authorizationId, usage = {}) => fact(providerId, authorizationId, usage);
+const unknownBorrow = (usage = {}) => lendingEntry({ lent: [grantG1()], borrowed: [borrowA()] }, [noModelFact(RUNTIME, 'a', usage), noModelFact(MINE, 'g-1', usage)]);
+
+test('消耗榜·unknown 占位与 0 Token 的借用：「我」卡片与好友行都不出现 unknown 或「仅借用记录」；窗口里没有用量时也不画空壳型号行', async t => {
+  const zeroNamed = lendingEntry({ lent: [grantG1()], borrowed: [borrowA()] }, [fact(RUNTIME, 'a', { asked: 'gpt-5', input: 0 }), fact(MINE, 'g-1', { asked: 'gpt-5', input: 0 }), noModelFact(RUNTIME, 'a')]);
+  const shared = mirrorLending(X, B, 'phone', [], { body: lendingBodyOf([lrow(0, 0, 1)], { models: ['unknown'] }) });
+  const { page } = await open(t, friendsOf(zeroNamed, shared));
+  const plain = await open(t, friendsOf());
+  assert.deepEqual(rowsOf(page).map(r => r.children[0].textContent), rowsOf(plain.page).map(r => r.children[0].textContent), '榜单行不变');
+  rowButton(page, 1).fire('click');
+  assert.ok(!page.text().includes('unknown') && !page.text().includes('仅借用记录'), page.text());
+  assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', page.all(n => n.attrs.class === 'models')[0]).map(head => head.children[0].textContent), ['opus1.30K · $1.30'], '「我」卡片只有实名消耗型号');
+  // 窗口里没有用量：只有 unknown 与 0 Token 借用时不画型号列表。
+  const empty = await open(t, [stateOf(X, { author: A, friends: [B] }), zeroNamed]);
+  assert.ok(empty.page.text().includes('今天没有用量'));
+  assert.equal(empty.page.all(n => n.attrs?.class === 'models').length, 0);
+  assert.ok(!empty.page.text().includes('unknown') && !empty.page.text().includes('仅借用记录'));
+  // 实名且有借用 Token 的跨窗口型号仍照常给入口。
+  const real = await open(t, [stateOf(X, { author: A, friends: [B] }), lendingOfX(), unknownBorrow()]);
+  assert.deepEqual(real.page.all(n => n.attrs?.class === 'bar-head', real.page.all(n => n.attrs.class === 'models')[0]).map(head => head.children[0].textContent), ['opus仅借用记录0']);
+});
+
+test('慈善榜、乞讨榜·unknown 0 Token 占位行不显示：头部回合数保留；人物行展开只有占位时写「没有模型明细」，不留空壳', async t => {
+  const placeholder = mirrorLending(X, B, 'phone', [], { body: lendingBodyOf([lrow(1, 0, 3), lrow(0, 0, 2)], { models: ['unknown'] }) });
+  const { page } = await open(t, lendFriends(unknownBorrow(), placeholder));
+  for (const [label, turns] of [['慈善', '1 个回合'], ['乞讨', '1 个回合']]) {
+    switchTo(page, label);
+    assert.ok(page.all(n => n.attrs?.class === 'card')[0].textContent.includes(turns), `${label}：「我」卡片总回合数保留`);
+    assert.equal(page.all(n => n.attrs?.class === 'models').length, 0, `${label}：「我」卡片没有型号行`);
+    const friend = rowsOf(page).findIndex(r => r.textContent.includes(label === '慈善' ? '3 回合' : '2 回合'));
+    assert.ok(friend >= 0, `${label}：人物行回合数保留：${rowsOf(page).map(r => r.textContent).join('|')}`);
+    rowButton(page, friend).fire('click');
+    assert.deepEqual(texts(page, 'empty'), ['没有模型明细'], label);
+    assert.equal(page.all(n => n.attrs?.class === 'models').length, 0, label);
+    assert.ok(!page.text().includes('unknown'), label);
+    rowButton(page, friend).fire('click');
+  }
+});
+
+test('慈善榜、乞讨榜·unknown 且有 Token：显示「未知型号」，不露 unknown，展开明细顶部不再多写一行完整型号名；经手转借同样', async t => {
+  const body = lendingBodyOf([lrow(1, 70, 2), lrow(0, 70, 2)], { models: ['unknown'] });
+  const transit = lendingEntry({ lent: [grantG1({ dir: 2, title: '中转', chain: [B, C, UNKNOWN], quota: undefined })], borrowed: [borrowA()] }, [noModelFact(MINE, 'g-1', { input: 90 }), noModelFact(RUNTIME, 'a', { input: 60 })]);
+  const { page } = await open(t, lendFriends(transit, mirrorLending(X, B, 'phone', [], { body })));
+  for (const label of ['慈善', '乞讨']) {
+    switchTo(page, label);
+    const friend = rowsOf(page).findIndex(r => !r.attrs.class.includes('me'));
+    rowButton(page, friend).fire('click');
+    const detail = detailOf(page);
+    assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', detail).map(head => head.children[0].children[0].textContent), ['未知型号'], label);
+    headOf(page, '未知型号', detail).fire('click');
+    assert.equal(page.all(n => n.attrs?.class?.startsWith('mid'), detailOf(page)).length, 0, `${label}：没有原始型号名那一行`);
+    assert.ok(!page.text().includes('unknown'), `${label}：${page.text()}`);
+    rowButton(page, friend).fire('click');
+  }
+  switchTo(page, '慈善');
+  page.all(n => n.attrs?.class === 'transit-head')[0].fire('click');
+  const list = page.all(n => n.attrs?.class === 'items transit-list')[0];
+  assert.ok(list.textContent.includes('未知型号90'), list.textContent);
+  assert.ok(!page.text().includes('unknown'));
+});
