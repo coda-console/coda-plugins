@@ -8,8 +8,8 @@
 
 - `coda/usage@1` `read`：读本机按十分钟、人、Agent、模型身份（模型服务、请求的模型、实际型号）汇总的 Token 数与回合数（不含会话、目录、正文、费用）。
 - `coda/machine@1` `read`：只读本机的机器 ID，当作稳定的来源 ID（不读机器名等其他信息）。
-- `friends/social@1` `read`（**可选**，写在 `optionalUses`，不是硬依赖）：经好友插件的网关读本机身份、已互认的好友，以及好友发来的 `coda/token-day`、`coda/token-today` 与旧版 `coda/token-usage` 用量记录；不读好友名片。
-- `friends/social@1` `publish`（**可选**）：只在开启分享后，经网关发布本机的 `coda/token-day` 与 `coda/token-today` 记录，撤回时逐条（带记录 ID）撤回。
+- `friends/social@1` `read`（**可选**，写在 `optionalUses`，不是硬依赖）：经好友插件的网关读本机身份、已互认的好友，以及好友发来的 `coda/token-day`、`coda/token-today`、`coda/token-lending` 与旧版 `coda/token-usage` 用量记录；不读好友名片。
+- `friends/social@1` `publish`（**可选**）：只在开启分享后，经网关发布本机的 `coda/token-day`、`coda/token-today` 与 `coda/token-lending` 记录，撤回时逐条（带记录 ID）撤回。
 - `coda/usage@1` `executions`（**可选**，写在 `optionalUses`）：读本机的借用执行记录（借了谁的 Agent、谁借了我的 Agent 的每一轮：起止、状态、用量），只用来标出和好友之间的借用，见「三榜与和好友之间的借用」。后端没有这组权限时没有借用这一块，其余照常。
 - `friends/agent-lending@1` `read`（**可选**）：读好友插件的借用对照，把借用执行记录对到好友（授权号、出借方运行时 → 好友）。
 - `token-board/usage@1` `read`（本插件自己的协议，页面用）：读各台机器的用量、分享状态、价格记录与镜像的好友记录。协议没有操作，页面只读。
@@ -24,7 +24,7 @@
 
 - **月块日归档** `kind: coda/token-day`，`id: <sourceId>/<YYYY-MM>`，记录体 `{ v: 3, days: { "YYYY-MM-DD": { [agent]: [ { a, s, u, i, m, n } ] } } }`（一行的写法见下），按 UTC 日汇总，发布最近约 30 天所在的月份。一个月超过 60 KiB 时拆成 `<YYYY-MM>-1`（1–15 日）与 `-2`（16–31 日），再超按周 `-w1`…`-w5`，最后合并小型号。
 - **48 小时滚动曲线** `kind: coda/token-today`，`id: <sourceId>`，记录体 `{ v: 3, slotMs, windowStart, windowEnd, slots: { "<槽起点毫秒>": { [agent]: [ { a, s, u, i, m, n } ] } } }`，默认 30 分钟一槽（超 60 KiB 降为 60 分钟一槽），每次覆盖同一条。
-- **借用汇总** `kind: coda/token-lending`（v1）：按型号汇总的借出与借入，只给慈善榜与乞讨榜用，字段与隐私边界见「三榜与和好友之间的借用」。
+- **借用汇总** `kind: coda/token-lending`（v1）：本人按模型的借出、借入与经手转借汇总，不仅服务慈善榜与乞讨榜，也用于消耗榜展示好友模型的借入分解，字段与隐私边界见「三榜与和好友之间的借用」。
 - **一行** `{ a, s, u, i, m, n }`：`a` 请求的模型 ID（`asked`），`s` 实际型号（`served`），`u` 同型号映射归并后的名字（可选，没有归并就不写，见下；不混进 `a` 或 `s`），`i` 模型服务的接口种类（如 `openai-responses`，**不带服务的 UUID**，别人机器上的资源 ID 好友用不上也不该拿到），`m` 未分层的旧标签（只在没有分层信息的行上，与 `a`、`s`、`u`、`i` 不同时出现），`n` 是 `[input, output, cacheRead, cacheWrite, turns, reportedTurns]`；没有的不写。后端允许只带服务的行，这样的行只有 `i`，型号名取服务的接口种类名。`a`、`s`、`u`、`m` 是身份：读写都原样保存、按字符串完全相等比较（不压缩空白），边界上只验类型与长度（1–200 字、不含 NUL），不合法的行整行丢弃；清洗只在页面显示时做。写记录时各行原样保留，包括只有回合数的请求行，不预先分配回合。
 - **体积预算**：记录体不超过 60 KiB。放不下时按型号名（见下）逐级折叠：每个 Agent 只留 Token 最多的 32、8、2、1、0 个型号（并列取名字靠前的），其余各行并成一行 `m: "other"`；0 个也放不下就把每格所有 Agent 和型号合成 Agent `_` 下的一行 `m: "_"`，只留总量。折叠不改总量（含回合数），结果与输入顺序无关。
 - **读取端**同时认旧版：`v: 2`（每个型号一个旧标签：`{ [agent]: { [model]: [6 个数] } }`）与更早的 `coda/token-usage`，旧记录按旧标签显示。
