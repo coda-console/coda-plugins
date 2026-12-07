@@ -22,7 +22,7 @@ const MAX_BYTES = 1024 * 1024;
 const rpc = { jsonrpc: '2.0' };
 const preset = 'coda-friend';
 const methods = new Set(['initialize', 'session/new', 'session/resume', 'session/prompt', 'session/set_config_option', 'session/cancel']);
-const tools = ['workspace__read_file', 'workspace__write_file', 'workspace__bash'];
+// The project machine's workspace tools are the `workspace__` ones it lists; those (older ones list the first three) are what is exposed.
 const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 const exec = promisify(execFile);
@@ -112,9 +112,9 @@ export function deactivate() {
   return close?.();
 }
 
-export async function openRun({ directory, stop, signal: live, grant, forward, core = false, remember = () => {}, forget = () => {}, launch = start, executable,
+export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable,
   fail = (_code, message) => new Error(message) }) {
-  const run = { core, grant, directory, stop, signal: live, mcpNames: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
+  const run = { core, catalog, grant, directory, stop, signal: live, mcpNames: [], workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
   remember(run);
   run.started.promise.catch(() => {});
   const release = () => {
@@ -124,7 +124,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   };
   live.addEventListener('abort', release, { once: true });
   try {
-    run.router = await loopback(run.mcpNames, forward, () => run.toolListSent.resolve(), core);
+    run.router = await loopback(run.mcpNames, run.workspaceTools, forward, () => run.toolListSent.resolve(), catalog);
     run.mcpTools = new Map();
     run.discover = name => discoverTools(name, forward, live);
     live.throwIfAborted();
@@ -214,7 +214,7 @@ async function discoverCatalog(root, open, cancellation) {
   const directory = await mkdtemp(join(root, 'catalog-probe-'));
   let native, callId = 0;
   try {
-    native = await open({ directory, stop, signal, core: true, forward: () => ({ status: 403, body: '' }) });
+    native = await open({ directory, stop, signal, core: true, catalog: true, forward: () => ({ status: 403, body: '' }) });
     async function call(method, params) {
       const id = ++callId;
       await native.send({ ...rpc, id, method, params });
@@ -268,6 +268,8 @@ export async function start(run, { executable, login = readLogin, spawnAgent = s
   const token = await login(run.signal).catch(() => null);
   if (!token) throw new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录');
   run.signal.throwIfAborted();
+  if (!run.catalog) run.workspaceTools.push(...(await run.discover()).filter(name => name.startsWith('workspace__')));
+  run.signal.throwIfAborted();
   await mkdir(run.directory, { recursive: true, mode: 0o700 });
   // Seatbelt matches canonical paths, including when the state root starts with /var.
   const directory = await realpath(run.directory);
@@ -281,13 +283,13 @@ export async function start(run, { executable, login = readLogin, spawnAgent = s
   await mkdir(cwd, { recursive: true, mode: 0o700 });
   const node = await realpath(process.execPath);
   const shim = await realpath(MCP);
-  const eager = Object.fromEntries(tools.map(name => [name, { eager: true }]));
+  const eager = Object.fromEntries(run.workspaceTools.map(name => [name, { eager: true }]));
   await writeFile(join(agent, 'agent.md'), ['---', `name: ${preset}`, 'description: Coda friend agent',
     'mainAgent: true', 'subagent: false', 'inheritCustomizations: false', 'inheritMcp: true', 'tools: []', '---',
     'Use the workspace MCP tools with project-relative paths. All project files and commands are on the controller.',
   ].join('\n'));
   await writeFile(join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: {
-    workspace: { command: node, args: [shim, run.router.url, ...tools], tools: eager },
+    workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eager },
     ...Object.fromEntries([...run.mcpTools].map(([name, names]) => [name, {
       command: node, args: [shim, run.router.url + '/' + name, ...names],
       tools: Object.fromEntries(names.map(tool => [tool, { eager: true }])),
@@ -439,8 +441,9 @@ async function discoverTools(server, forward, deadline) {
   return [...names];
 }
 
-async function loopback(names, forward, ready, core) {
+async function loopback(names, tools, forward, ready, catalog) {
   const path = '/' + randomUUID();
+  const delivered = new Set();
   const server = createServer(async (request, response) => {
     const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
     if (request.method !== 'POST' || !(request.url === path || names.includes(name))) return response.writeHead(404).end();
@@ -463,8 +466,13 @@ async function loopback(names, forward, ready, core) {
         throw new Error('主控 MCP 应答不完整');
       const incoming = Object.fromEntries(['content-type', 'mcp-session-id']
         .filter(name => typeof result.headers?.[name] === 'string').map(name => [name, result.headers[name]]));
-      const listed = !name && command.method === 'tools/list' && result.status === 200
-        && (core || tools.every(name => result.body.includes(JSON.stringify(name))));
+      let listed = !name && command.method === 'tools/list' && result.status === 200;
+      if (listed && !catalog) {
+        // The list may arrive over several pages, as plain JSON or as event-stream data lines.
+        for (const line of result.body.startsWith('{') ? [result.body] : result.body.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6)))
+          try { for (const tool of JSON.parse(line).result?.tools ?? []) delivered.add(tool?.name); } catch { /* not a JSON list */ }
+        listed = tools.length > 0 && tools.every(tool => delivered.has(tool));
+      }
       response.writeHead(result.status, incoming).end(result.body, listed ? ready : undefined);
     } catch { response.writeHead(502).end('主控 MCP 已断开'); }
   });

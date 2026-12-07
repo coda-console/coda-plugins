@@ -3,6 +3,30 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
+// The project machine may grow the `workspace__` tools of its workspace service between a session and its resume: new tools, and
+// optional parameters on the ones saved (its description may be reworded). Everything else, including every named MCP service
+// whatever its tool names, must be what was saved, so nothing is revoked or narrowed.
+const growsWorkspace = (server, tool) => server === 'workspace' && tool.name.startsWith('workspace__');
+function sameTool(saved, now, server) {
+  if (!growsWorkspace(server, saved)) return isDeepStrictEqual(saved, now);
+  const { description: _, inputSchema: before = {}, ...rest } = saved, { description: __, inputSchema: after = {}, ...current } = now;
+  const { properties: oldProperties = {}, required: oldRequired = [], ...oldSchema } = before;
+  const { properties: newProperties = {}, required: newRequired = [], ...newSchema } = after;
+  return isDeepStrictEqual(rest, current) && isDeepStrictEqual(oldSchema, newSchema)
+    && isDeepStrictEqual([...oldRequired].sort(), [...newRequired].sort())
+    && Object.entries(oldProperties).every(([name, schema]) => isDeepStrictEqual(schema, newProperties[name]));
+}
+const byName = list => new Map(list.map(item => [item.name, item]));
+function resumable(saved, specs) {
+  const now = byName(specs), before = byName(saved);
+  return [...before.keys()].every(name => now.has(name)) && specs.every(spec => {
+    const old = before.get(spec.name), was = byName(old?.tools ?? []), has = byName(spec.tools);
+    return (!old || isDeepStrictEqual({ ...old, tools: 0 }, { ...spec, tools: 0 }))
+      && [...was.keys()].every(name => has.has(name))
+      && spec.tools.every(tool => was.has(tool.name) ? sameTool(was.get(tool.name), tool, spec.description) : growsWorkspace(spec.description, tool));
+  });
+}
+
 // Native MCP registration in 0.172.0 also exposes resource tools. Register the negotiated
 // tool schemas through app-server's dynamic tool API and leave its MCP registry empty.
 export function reverseTools(root, router) {
@@ -67,7 +91,7 @@ export function reverseTools(root, router) {
         // The CLI restores the dynamic schemas from its transcript on resume. Require the same
         // negotiated contract before reopening so revoked tools cannot reappear from that transcript.
         const saved = JSON.parse(readFileSync(join(manifests, params.threadId + '.json'), 'utf8'));
-        if (!isDeepStrictEqual(saved, specs)) throw new Error('反向 MCP 工具列表已变更，无法恢复隔离会话');
+        if (!resumable(saved, specs)) throw new Error('反向 MCP 工具列表已变更，无法恢复隔离会话');
       }
       const result = await request(resume ? params : { ...params, dynamicTools: specs });
       if (!resume) writeFileSync(join(manifests, result.thread.id + '.json'), JSON.stringify(specs), { mode: 0o600 });

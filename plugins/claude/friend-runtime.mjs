@@ -249,6 +249,7 @@ async function loopback(hasServer, forward, settled) {
       else response.writeHead(502).end('主控 MCP 已断开');
     }
   });
+  server.requestTimeout = 0;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   function suspend() { lease.abort(); server.closeAllConnections(); }
   return { url: 'http://127.0.0.1:' + server.address().port + path,
