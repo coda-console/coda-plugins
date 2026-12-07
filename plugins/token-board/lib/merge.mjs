@@ -76,7 +76,7 @@ function aggregate(records, authors, from, to, bucketOf) {
  * - 金额：「我」的合计、榜单每一行、每个型号行，以及型号行名下的 `items`、`agents`、`machines` 各行，都带 `cost`（按 `prices` 折算的美元）与 `unpricedTokens`（查不到价的那部分 Token）；
  *   `prices` 是 `{ 型号名: [input, output, cacheRead, cacheWrite] }`（每百万 Token 美元，见 prices.mjs 的 mergePrices），没有价格时 cost 为 0、所有 Token 都算未计价；排名仍按 Token；
  * - `board`：好友榜 `{ friends, entries, unshared }`：`friends` 是好友（不含自己）的人数；`entries` 是分享了的人（含「我」），已按总 Token 排名，
- *   每项带 `author`、`displayId`（`昵称 #4位尾号`，同昵称且尾号相撞时向左加位）、`self`、`rank`、合计与分模型；`unshared` 是没分享的好友个数；
+ *   每项带 `author`、`displayId`（`昵称 #4位尾号`，同昵称且尾号相撞时向左加位）、`self`、`rank`、合计与分模型；`self` 项另带 `allLocal`（参与榜单的记录里没有仅镜像的远端设备时为 true）；`unshared` 是没分享的好友个数；
  * - `trend`：给了 `range`（today、7d、30d，见 usage.mjs 的 trendBuckets）才有，累计 Token 的走势 `{ starts, lines }`：`starts` 是各时间桶的起点，
  *   `lines` 每个榜单行一条 `{ author, self, cumulative }`（按榜单顺序，取这一行作者的 series，所以「我」那行含经镜像收到的同作者别的设备，两个本机身份各有一条）；
  *   榜单没有行时只有一条「我」`{ author: null, self: true, cumulative }`（各台本机用量的合计，和 `mine` 一致）；
@@ -136,17 +136,17 @@ export function summarize(entries, { from, to, prices = {}, range }) {
     const key = keyOf(spec.author, spec.kind, spec.id);
     if (!latest.has(key) || spec.version > latest.get(key).version) latest.set(key, spec);
   }
-  const records = [
-    ...usage.filter(({ spec }) => spec.author).map(({ spec }) => asRecord(spec, spec.author, 0)),
-    ...[...latest.values()].filter(spec => {
-      const source = keyOf(spec.author, sourceOf(spec.kind, spec.id));
-      return !local.has(source) && !retired.has(source) && !withdrawn(spec);
-    }).map(spec => asRecord(spec, spec.author, spec.version)),
-  ];
+  const remote = [...latest.values()].filter(spec => {
+    const source = keyOf(spec.author, sourceOf(spec.kind, spec.id));
+    return !local.has(source) && !retired.has(source) && !withdrawn(spec);
+  });
+  const records = [...usage.filter(({ spec }) => spec.author).map(({ spec }) => asRecord(spec, spec.author, 0)), ...remote.map(spec => asRecord(spec, spec.author, spec.version))];
   // 展示名按这次榜单里的全部作者一起算：同昵称、末 4 位尾号相同的才向左加位。
   const titles = identityTitles(authors);
+  // 本人的消耗是不是全来自本机各台：参与榜单的记录里有仅镜像（本机没有那台的用量记录）的设备就不是，借用明细对不上那部分。
+  const mirrored = new Set(remote.map(spec => spec.author));
   const people = aggregate(records, authors, from, to, trend?.indexOf).entries
-    .map(person => ({ ...withTotals(person, prices), self: selves.has(person.author), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
+    .map(person => ({ ...withTotals(person, prices), self: selves.has(person.author), ...(selves.has(person.author) && { allLocal: !mirrored.has(person.author) }), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
   const ranked = people.filter(person => person.shared).map((person, index) => ({ ...person, rank: index + 1 }));
   const board = { friends: people.filter(person => !person.self).length, entries: ranked, unshared: people.filter(person => !person.shared).length };
 
@@ -168,9 +168,11 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   const fallback = lendingEntries.filter(entry => !syncDevices.has(deviceOf(entry))).map(entry => {
     // 作者先看这台现在的状态；缓存的用量记录可能还署着换身份之前的作者，只取署名与它一致（或没署名）的来源 ID。
     const same = usage.filter(one => deviceOf(one) === deviceOf(entry) && one.spec.sourceId).map(one => one.spec);
-    const author = deviceAuthor.get(entry.owner) ?? same.find(spec => spec.author)?.author ?? (selves.size === 1 ? [...selves][0] : null);
+    // 这台有借用汇总时，它的明细与汇总出自同一次原子快照：沿用汇总署的作者（身份刚换、借用刷新失败时缓存仍署旧作者；汇总匿名就保持匿名）；没有汇总才按这台现在的状态。
+    const synced = lendingUsage.filter(one => deviceOf(one) === deviceOf(entry));
+    const author = synced.length ? synced.find(one => one.spec.author)?.spec.author ?? null : deviceAuthor.get(entry.owner) ?? same.find(spec => spec.author)?.author ?? (selves.size === 1 ? [...selves][0] : null);
     const usageSpec = same.find(spec => !spec.author || spec.author === author);
-    const lendingRows = rowsOfLending(entry.spec.body), synced = lendingUsage.filter(one => deviceOf(one) === deviceOf(entry));
+    const lendingRows = rowsOfLending(entry.spec.body);
     return { ...lendingRows, incomplete: lendingRows.incomplete || synced.some(one => one.spec.body?.incomplete === true),
       author, local: true, source: author && usageSpec ? keyOf(author, usageSpec.sourceId) : null };
   });

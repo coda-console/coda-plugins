@@ -289,3 +289,16 @@ test('a run on my lent grant marked as transit still counts against that grant\'
   assert.deepEqual(body.quotas[0], { grant: 'out:g-1', friend: LILY, ...window, limit: 20, used: 3, totalLimit: 100, totalUsed: 3 });
   assert.deepEqual(body.rows.map(row => [row[1], row[9]]).sort(), [[1, 1], [2, 2]]);
 });
+
+test('summarizeLending marks a byModel cell partialBoundary when any hour in it straddles the window edge (half-hour time zones); whole-hour cells stay unmarked', () => {
+  const body = { friends: [PAL], grants: [{ key: 'in:p:a', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false,
+    rows: [[NOW - 5 * HOUR, 0, 0, 0, 0, 10, 0, 0, 0, 1], [NOW - HOUR, 2, 0, 0, 0, 7, 0, 0, 0, 1]] };
+  const half = summarizeLending([body], { from: NOW - 5 * HOUR + HOUR / 2, to: NOW + HOUR });
+  const cells = half.byModel.get('opus');
+  assert.equal(cells.find(cell => cell.dir === 'in').partialBoundary, true, '跨过起点的整点');
+  assert.equal(cells.find(cell => cell.dir === 'transit').partialBoundary, undefined);
+  const end = summarizeLending([body], { from: NOW - 6 * HOUR, to: NOW - HOUR / 2 });
+  assert.equal(end.byModel.get('opus').find(cell => cell.dir === 'transit').partialBoundary, true, '跨过终点的整点');
+  const whole = summarizeLending([body], { from: NOW - 6 * HOUR, to: NOW + HOUR });
+  assert.ok(whole.byModel.get('opus').every(cell => cell.partialBoundary === undefined));
+});

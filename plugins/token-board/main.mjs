@@ -423,7 +423,7 @@ class Board {
   // 没有 executions 权限组、好友插件没装（协议不在、读不到）时没有借用，不生成记录；别的读失败留着上一份（含 this.local 里上次的借用汇总）。
   // 对不上好友的一条也没有时不写 lending 记录，页面就和没有借用时一样；发给好友的汇总照样有，读全了没有借用是真实的 0。
   // 返回并记下（lendingState）这次的结果：读完是 'fresh'；明确没有借用能力（not_found、forbidden）是 'unavailable'，sync 据此撤回此前发布的借用汇总；
-  // 瞬时错误没读到是 'stale'，两份旧缓存留着、绝不误撤。
+  // 瞬时错误没读到、或好友插件还没写出任何借用对照（空数组）是 'stale'，两份旧缓存留着、绝不误撤。
   async refreshLending() {
     this.lendingFresh = null;
     this.lendingState = 'stale';
@@ -440,6 +440,8 @@ class Board {
         after = { providerId: last.providerId, executionId: last.executionId };
       }
       entries = await this.coda.list(LENDING_KIND);
+      // 好友插件算完后至少写出一条（可以是空的）对照；一条都没有是它还没就绪或首次计算失败，按瞬时处理，不发假的 0。
+      if (!entries.length) return this.lendingState;
     } catch (e) {
       // 明确没有这组能力（没权限、没装好友插件）：两份本地投影一起清空；别的错（含服务还没就绪）是瞬时的，两份一起留着，等下次读。
       if (e?.code === 'not_found' || e?.code === 'forbidden') { this.setLending([], {}); return (this.lendingState = 'unavailable'); }
@@ -559,7 +561,8 @@ class Board {
           state = worst([state, ...stale]);
         }
         this.save('published.json', Object.fromEntries(this.published));
-        if (state === 'synced' && !this.lastError) state = worst([state, await this.retireLegacy(gateway, author)]);
+        // 借用对照还没就绪（stale）时只撤旧消耗记录，旧借用块与「已撤」标记留到下一次同步，免得借用块先被撤、新的却还发不出去。
+        if (state === 'synced' && !this.lastError) state = worst([state, await this.retireLegacy(gateway, author, { skipLending: this.lendingState === 'stale' })]);
         if (this.lastError) state = 'error';
         this.lastSync = { state, author };
         if (state === 'synced') this.lastSyncAt = Date.now();
@@ -588,11 +591,11 @@ class Board {
   // 把 sourceIds 名下的记录（三种 kind）逐条经网关撤回：远端查到的（有作者才查，只取非空记录体）、网关待发队列里的、本机 published.json 记着发过的。
   // 没有身份时网关的撤回只取消本机还没发出去的待发项，返回 no_identity，这也算撤完。
   // 返回 { complete, state }：查询被截断或有一条没撤回成（排了队、出错），complete 为 false，本机索引原样留着下次再清；已确认撤回的键等整轮完成才一起删。
-  async retire(gateway, author, sourceIds) {
+  async retire(gateway, author, sourceIds, kinds = SHARED_KINDS) {
     let complete = true;
     const states = [], confirmed = [];
     const fail = text => { this.lastError = text; complete = false; states.push('error'); };
-    for (const kind of SHARED_KINDS) {
+    for (const kind of kinds) {
       const owned = id => sourceIds.some(sourceId => ownedBySource(kind, id, sourceId));
       const emptyBody = body => !body || !Object.keys(body).length || isWithdrawn(kind, body);
       const ids = new Set();
@@ -620,15 +623,15 @@ class Board {
     if (complete) for (const key of confirmed) this.published.delete(key);
     return { complete, state: worst(states) ?? 'synced' };
   }
-  // 换成机器 ID 之前的随机 UUID 留下的记录，同步成功后撤回；没撤回完整就下次同步再来。返回这一步的状态。
-  async retireLegacy(gateway, author) {
+  // 换成机器 ID 之前的随机 UUID 留下的记录，同步成功后撤回；没撤回完整就下次同步再来（skipLending：不碰借用块、也不记已撤）。返回这一步的状态。
+  async retireLegacy(gateway, author, { skipLending = false } = {}) {
     const todo = this.source.legacy.filter(id => !this.retired.has(id));
     if (!todo.length) return 'synced';
     let state = 'synced';
     try {
-      const done = await this.retire(gateway, author, todo);
+      const done = await this.retire(gateway, author, todo, skipLending ? SHARED_KINDS.filter(kind => kind !== LENDING_SYNC_KIND) : undefined);
       state = done.state;
-      if (done.complete) for (const id of todo) this.retired.add(id);
+      if (done.complete && !skipLending) for (const id of todo) this.retired.add(id);
     } catch (e) { this.lastError = message(e); }
     this.save('published.json', Object.fromEntries(this.published));
     return state;

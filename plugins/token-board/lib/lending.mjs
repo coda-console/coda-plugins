@@ -204,7 +204,8 @@ function add(target, row, price) {
  * - `friends`：好友 → `{ in, out, transit }`，各是按授权的行 `{ key, title, agent, models, ...计数, cost, unpricedTokens, quota? }`（`models` 是用到的型号名，按用量排；
  *   `quota` 是这条出借授权的额度读数，见 lendingBody）；
  * - `totals`：`{ in, out, transit }` 合计（含好友数 `friends`）；
- * - `byModel`：型号名 → 这个型号下借用的格子 `{ dir（'in' | 'out' | 'transit'）, friend, key, title, agent, chain?, ...计数 }`，给型号明细的 Agent 一节用；
+ * - `byModel`：型号名 → 这个型号下借用的格子 `{ dir（'in' | 'out' | 'transit'）, friend, key, title, agent, chain?, partialBoundary?, ...计数 }`，给型号明细的 Agent 一节用；
+ *   汇入格子的任一整点跨过 `[from, to)` 的边界（如半小时时区的午夜）时带 `partialBoundary: true`：这一格的数一部分在窗外，不能当整数从消耗里扣；
  * - `incomplete`：有哪台的执行记录没读全，数字可能偏少。
  * 没有任何借用时 `friends` 为空、合计为 0。
  */
@@ -232,6 +233,7 @@ export function summarizeLending(bodies, { from, to, prices = {} }) {
       const cells = byModel.get(model), cell = `${dir}\0${friend}\0${grant.key}`;
       if (!cells.has(cell)) cells.set(cell, { dir, friend, key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', ...chain, ...zero() });
       add(cells.get(cell), row, price);
+      if (row[0] < from || row[0] + HOUR_MS > to) cells.get(cell).partialBoundary = true;
     }
   }
   const lines = side => [...side.values()].map(({ modelTokens, ...line }) => ({ ...line, models: [...modelTokens].sort((a, b) => b[1] - a[1]).map(([name]) => name),

@@ -608,3 +608,38 @@ test('三榜·本机长尾：借用汇总超 60 KiB 把长尾型号并成 other 
   const partial = summarize([stateOf(X, { author: A, friends: [B] }), ...synced.map((entry, i) => (i ? entry : { ...entry, spec: { ...entry.spec, body: { ...entry.spec.body, incomplete: true } } })), ...parts.map(part => lendingOf(X, part))], wide);
   assert.deepEqual([partial.charity.mine.incomplete, partial.begging.mine.incomplete], [true, true], '汇总没读全的标记并进明细');
 });
+
+test('三榜·同一台设备的缓存身份：借用汇总署 A、本地 lending 明细出自同一次快照，换身份成 B 后借用刷新失败时，这笔借用仍归 A，不进 B 的慈善榜与乞讨榜', () => {
+  const lending = { friends: [C], grants: [{ key: 'in:p:a', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false,
+    rows: [[DAY + HOUR, 1, 0, 0, 0, 100, 0, 0, 0, 1], [DAY + HOUR, 0, 0, 0, 0, 40, 0, 0, 0, 1]] };
+  // A 仍是本人的另一个身份（别的设备还在用），所以 A 在榜上；这台现在的状态是 B。
+  const summary = summarize([
+    stateOf(X, { author: B, friends: [C] }), stateOf(Y, { author: A, friends: [C] }),
+    ...usageOf(X, { author: B, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }),
+    lendingUsageOf(X, { author: A, sourceId: 'x', rows: [row(1, 1, 100), row(1, 0, 40)] }),
+    lendingOf(X, lending),
+  ], WINDOW);
+  assert.deepEqual([charity(summary, A)?.totalTokens, begging(summary, A)?.totalTokens], [100, 40], '归署名的 A');
+  assert.equal(charity(summary, B), undefined, 'B 的慈善榜行不出现');
+  assert.equal(begging(summary, B), undefined, 'B 的乞讨榜行不出现');
+  // 这台没有借用汇总（旧设备兜底）时仍按现在的状态归 B。
+  const old = summarize([stateOf(X, { author: B, friends: [C] }), ...usageOf(X, { author: B, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }), lendingOf(X, lending)], WINDOW);
+  assert.deepEqual([charity(old, B)?.totalTokens, begging(old, B)?.totalTokens], [100, 40]);
+});
+
+test('三榜·同一台设备的借用汇总是匿名的（author: null）：本地明细保持匿名，不因这台现在的状态是 B 而归入 B 的榜行', () => {
+  const lending = { friends: [C], grants: [{ key: 'in:p:a', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false, rows: [[DAY + HOUR, 1, 0, 0, 0, 100, 0, 0, 0, 1]] };
+  const summary = summarize([
+    stateOf(X, { author: B, friends: [C] }), ...usageOf(X, { author: B, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }),
+    lendingUsageOf(X, { author: null, sourceId: 'x', rows: [row(1, 1, 100)] }), lendingOf(X, lending),
+  ], WINDOW);
+  assert.equal(charity(summary, B)?.totalTokens ?? 0, 0, '不进 B 的慈善榜行');
+  assert.equal(summary.charity.mine.totalTokens, 100, '本机合计照旧');
+});
+
+test('消耗榜：本人行带 allLocal——有仅镜像的远端设备时为 false，全来自本机时为 true；好友行不带', () => {
+  const local = summarize([stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }), mirrorToday(X, B, 'phone', [bucket(DAY + 3000, 50)])], WINDOW);
+  assert.deepEqual(local.board.entries.map(entry => [entry.self, entry.allLocal]).sort(), [[false, undefined], [true, true]]);
+  const mirrored = summarize([stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }), mirrorToday(X, A, 'tablet', [bucket(DAY + 2000, 7)])], WINDOW);
+  assert.equal(mirrored.board.entries.find(entry => entry.self).allLocal, false);
+});

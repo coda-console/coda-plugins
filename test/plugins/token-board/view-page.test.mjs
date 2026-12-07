@@ -718,7 +718,7 @@ test('慈善榜：按借出排名，0 也是真实的 0；旧版与未分享各�
   assert.deepEqual(rows.map(r => [r.children[0].children[0].textContent, r.children[0].children.at(-1).textContent]), [['1', '200'], ['2', '150'], ['3', '0']]);
   assert.equal(rows[0].attrs.class, 'row me');
   assert.ok(rows[2].textContent.includes('≈ $0 · 0 回合'), '真实的 0 照常在榜');
-  assert.ok(page.text().includes('还有 1 位好友版本较旧，暂无借用榜单数据') && page.text().includes('还有 1 位好友没有分享'));
+  assert.ok(page.text().includes('还有 1 位好友已分享消耗，暂无借用榜单数据') && page.text().includes('还有 1 位好友没有分享'));
   assert.equal(page.all(n => n.attrs?.class === 'dot').length, 0, '没有趋势线的色点');
 });
 
@@ -781,7 +781,7 @@ test('乞讨榜：按借入排名，「我」卡片写总借入；借入模型�
   assert.equal(texts(page, 'sub')[0], '≈ $0.50 · 2 个回合');
   const rows = rowsOf(page);
   assert.deepEqual(rows.map(r => [r.children[0].children[0].textContent, r.children[0].children.at(-1).textContent]), [['1', '500'], ['2', '80'], ['3', '0']]);
-  assert.ok(page.text().includes('乞讨榜') && page.text().includes('还有 1 位好友版本较旧，暂无借用榜单数据') && page.text().includes('还有 1 位好友没有分享'));
+  assert.ok(page.text().includes('乞讨榜') && page.text().includes('还有 1 位好友已分享消耗，暂无借用榜单数据') && page.text().includes('还有 1 位好友没有分享'));
   headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
   const source = sectOf(page, page.root, '借自谁');
   assert.equal(source.length, 1);
@@ -839,7 +839,7 @@ test('未读全：慈善、乞讨榜「我」卡片写一句；好友的借用�
   for (const label of ['慈善', '乞讨']) { switchTo(full.page, label); assert.deepEqual(texts(full.page, 'hint warn'), []); }
 });
 
-test('没有借用数据：慈善、乞讨榜「我」卡片写「暂未获取到借用数据」、自己不以 0 上榜，旧版好友写版本较旧；读到空汇总才是真实的 0；消耗榜型号明细没有借用子项', async t => {
+test('没有借用数据：慈善、乞讨榜「我」卡片写「暂未获取到借用数据」、自己不以 0 上榜，没有借用汇总的好友写已分享消耗；读到空汇总才是真实的 0；消耗榜型号明细没有借用子项', async t => {
   const { page } = await open(t, friendsOf());
   for (const row of rowsOf(page)) row.children[0].fire('click');
   assert.ok(!page.text().includes('借自') && !page.text().includes('借给'));
@@ -847,7 +847,7 @@ test('没有借用数据：慈善、乞讨榜「我」卡片写「暂未获取�
     switchTo(page, label);
     assert.deepEqual(rowsOf(page).map(r => r.attrs.class), [], label);
     assert.ok(page.text().includes('暂未获取到借用数据') && !page.text().includes(real), label);
-    assert.ok(page.text().includes('还有 1 位好友版本较旧，暂无借用榜单数据'), label);
+    assert.ok(page.text().includes('还有 1 位好友已分享消耗，暂无借用榜单数据'), label);
   }
   const zero = await open(t, friendsOf(lendingUsageOf(X, { author: A, sourceId: 'x', rows: [] })));
   for (const [label, real] of [['慈善', '今天没有借出'], ['乞讨', '今天没有借入']]) {
@@ -938,4 +938,79 @@ test('消耗榜·「我」窗口里没有用量、却有已确认借入：照旧
   assert.ok(borrowed.length === 1 && borrowed[0].startsWith('Claude借自') && borrowed[0].includes('500'), borrowed.join('|'));
   const none = await open(t, [stateOf(X, { author: A, friends: [B] })]);
   assert.equal(none.page.all(n => n.attrs?.class === 'models').length, 0, '没有借入就只有提示');
+});
+
+// ——— 整体复评的边界 ———
+
+test('消耗榜·跨时间窗边界的借用小时：半小时时区里窗口起点落在整点中间，即使消耗足够相减也不硬扣自用，单列「其中已确认借入」', async t => {
+  const tz = process.env.TZ;
+  process.env.TZ = 'Asia/Kolkata';
+  t.after(() => { process.env.TZ = tz; });
+  const from = DAY - 5.5 * HOUR;   // 印度「今天」的起点：UTC 18:30，落在 UTC 18:00–19:00 这个整点中间
+  const borrow = at => ({ providerId: RUNTIME, executionId: `e-${++lendingCount}`, authorizationId: 'a', startedAt: at, endedAt: at + 1000, state: 'completed', usage: { asked: 'opus', input: 500 } });
+  const inside = lendingEntry({ lent: [], borrowed: [borrowA()] }, [borrow(DAY - 5 * HOUR + 1000)]);   // 整点完全在窗口里
+  const straddle = lendingEntry({ lent: [], borrowed: [borrowA()] }, [borrow(from - 30 * 60_000 + 1000)]);   // 整点 UTC 18:00，跨过窗口起点
+  const entries = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(from + 5 * 60_000, 1000)] })];
+  const agentsOf = async lending => {
+    const { page } = await open(t, [...entries, lending], { now: DAY + 4 * HOUR });
+    headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+    return { lines: sectOf(page, page.root, 'Agent'), rest: sectOf(page, page.root, '其中已确认借入') };
+  };
+  const whole = await agentsOf(inside);
+  assert.ok(whole.lines[0].startsWith('claude自用500') && whole.rest === undefined, `整点在窗口里照常扣减：${whole.lines.join('|')}`);
+  const cut = await agentsOf(straddle);
+  assert.deepEqual(cut.lines.map(line => line.split(' · ')[0]), ['claude1.00K'], '不扣减自用');
+  assert.equal(cut.rest?.length, 1);
+  assert.ok(cut.rest[0].startsWith('Claude借自') && cut.rest[0].includes('500'), cut.rest?.join('|'));
+});
+
+test('消耗榜·余量标「未分解」而不是「自用」：本人行含仅镜像的设备的消耗，或借用记录没读全（lending.incomplete）时', async t => {
+  const agentLabels = async (entries, ownRow) => {
+    const { page } = await open(t, entries);
+    if (ownRow) { rowButton(page, 0).fire('click'); headOf(page, 'opus', detailOf(page)).fire('click'); return sectOf(page, detailOf(page), 'Agent'); }
+    headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+    return sectOf(page, page.root, 'Agent');
+  };
+  const base = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 1000), bucket(DAY + 1200, 300)] })];
+  // 全来自本机、读全：「我」卡片与本人行都标「自用」。
+  for (const row of [false, true]) { const lines = await agentLabels([...base, lendingOfX()], row); assert.ok(lines[0].startsWith("claude自用"), `全本机 ${row}：${lines.join("|")}`); }
+  // 本人另一台设备只有镜像（本机没有它的用量记录）：本人行的余量里有借用明细对不上的消耗，标「未分解」；「我」卡片只看本机，仍是自用。
+  const mirrored = [...base, mirrorToday(Y, A, 'tablet', [bucket(DAY + 2000, 300)]), lendingOfX()];
+  const own = await agentLabels(mirrored, true);
+  assert.ok(own[0].startsWith('claude未分解') && !own.join('|').includes('自用'), own.join('|'));
+  assert.ok((await agentLabels(mirrored, false))[0].startsWith('claude自用'));
+  // 借用记录没读全：「我」卡片与本人行都标「未分解」。
+  const partial = [...base, lendingOfX({ complete: false })];
+  for (const row of [false, true]) { const lines = await agentLabels(partial, row); assert.ok(lines[0].startsWith('claude未分解') && !lines.join('|').includes('自用'), `没读全 ${row}：${lines.join('|')}`); }
+});
+
+test('0 Token、非 0 回合的已确认借用关系：消耗榜好友行写「含借自我 N 回合」，慈善榜写「含借给我 N 回合」，乞讨榜写「含借自我 N 回合」，不误报「来源未分享」', async t => {
+  const zero = (providerId, authorizationId) => ({ providerId, executionId: `e-${++lendingCount}`, authorizationId, startedAt: DAY + 1000, endedAt: DAY + 2000, state: 'completed', usage: { asked: 'opus', input: 0 } });
+  const lending = lendingEntry({ lent: [grantG1()], borrowed: [borrowA()] }, [zero(MINE, 'g-1'), zero(RUNTIME, 'a')]);
+  const shared = mirrorLending(X, B, 'phone', [lrow(0, 0, 1), lrow(1, 0, 1)]);
+  const { page } = await open(t, friendsOf(lending, shared));
+  rowButton(page, 1).fire('click');
+  headOf(page, 'opus', detailOf(page)).fire('click');
+  assert.deepEqual(texts(page, 'lend-sum secondary num'), ['其中借入 0 · 含借自我 1 回合']);
+  for (const [label, note] of [['慈善', '含借给我 1 回合'], ['乞讨', '含借自我 1 回合']]) {
+    switchTo(page, label);
+    const friendRow = rowsOf(page).findIndex(row => !row.attrs.class.includes('me'));
+    rowButton(page, friendRow).fire('click');
+    headOf(page, 'opus', detailOf(page)).fire('click');
+    assert.deepEqual(texts(page, 'lend-sum secondary num'), [note], label);
+    rowButton(page, friendRow).fire('click');
+  }
+});
+
+test('消耗榜·同一 Agent 仍有扣不下的借入格子：余量标「未分解」而不是「自用」，扣不下的那笔继续单列「其中已确认借入」', async t => {
+  const run = (authorizationId, input) => fact(RUNTIME, authorizationId, { asked: 'opus', input });
+  const lending = lendingEntry({ lent: [], borrowed: [borrowA(), borrowA({ authorizationId: 'b', friend: C, title: 'Second' })] }, [run('a', 250), run('a', 250), run('b', 5000)]);
+  const { page } = await open(t, friendsOf(lending));
+  headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  const agents = sectOf(page, page.root, 'Agent');
+  assert.ok(agents[0].startsWith('claude未分解800') && !agents.join('|').includes('自用'), agents.join('|'));
+  assert.ok(agents[1].startsWith('Claude借自') && agents[1].includes('500'), agents.join('|'));
+  const rest = sectOf(page, page.root, '其中已确认借入');
+  assert.equal(rest.length, 1);
+  assert.ok(rest[0].startsWith('Second借自') && rest[0].includes('5.00K'), rest.join('|'));
 });
