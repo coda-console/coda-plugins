@@ -109,5 +109,5 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 .transit-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
 .transit b { font-weight: 600; color: var(--coda-foreground, #1d1d1f); }
 .transit-list { margin-top: 8px; gap: 8px; }
-.hint { margin: 10px 0 0; font-size: .85em; }
+.hint, .lend-hint { margin: 10px 0 0; font-size: .85em; }
 @media (max-width: 420px) { .detail { padding-left: 16px; } }

@@ -2241,3 +2241,42 @@ test('借用同步：读全了的这一轮，本机名下已发布却不在这�
   assert.ok(Object.keys(indexOf(state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/2026-03`)));
   assert.equal(host.state().syncState, 'synced');
 });
+
+test('借用同步：先发布了借用汇总，之后收回 executions 权限（forbidden），下次同步逐条带 id 撤回此前发布的借用块；撤回排队时整体不算 synced', async t => {
+  freeze(t);
+  for (const queued of [false, true]) {
+    const rig = borrowing(t), { host } = rig, state = host.coda.plugin.state;
+    activate(host.coda);
+    await host.boot();
+    const sourceId = sourceIdOf(state), id = `${sourceId}/${monthOf(now)}`;
+    assert.deepEqual(host.published.filter(item => item.kind === lendingKind).map(item => item.id), [id]);
+    host.executions = gone('forbidden');
+    if (queued) host.retractStates[id] = 'queued';
+    await host.sync();
+    assert.deepEqual(retracts(host), [[lendingKind, id]], '带 id 撤回本机名下发布过的借用块');
+    assert.deepEqual(lendingSpecs(host), []);
+    if (queued) {
+      assert.equal(host.state().syncState, 'queued', '撤回排了队：整体不算 synced');
+      assert.ok(Object.keys(indexOf(state)).some(key => key.endsWith(`:${lendingKind}:${id}`)), '没撤完，索引留着下次再撤');
+    } else {
+      assert.equal(host.state().syncState, 'synced');
+      assert.ok(!Object.keys(indexOf(state)).some(key => key.includes(`:${lendingKind}:`)));
+    }
+    deactivate();
+  }
+});
+
+test('借用同步：某类用量发布暂停（paused）时收回 executions 权限，照样逐条带 id 撤回此前发布的借用块，整体状态仍是 paused', async t => {
+  freeze(t);
+  const rig = borrowing(t), { host } = rig, state = host.coda.plugin.state;
+  activate(host.coda);
+  await host.boot();
+  const id = `${sourceIdOf(state)}/${monthOf(now)}`;
+  host.pausedKinds = [dayKind];
+  host.usage = [bucket(startOfBucket(now), { input: 99 })];
+  host.executions = gone('forbidden');
+  await host.sync();
+  assert.deepEqual(retracts(host), [[lendingKind, id]], '用量暂停不挡借用块的撤回');
+  assert.ok(!Object.keys(indexOf(state)).some(key => key.includes(`:${lendingKind}:`)));
+  assert.equal(host.state().syncState, 'paused');
+});

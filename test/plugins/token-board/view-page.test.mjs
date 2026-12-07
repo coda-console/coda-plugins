@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { FakeNode, deferred, flush, openPage } from '../view-dom.mjs';
-import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, mirrorLending, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
+import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, lendingUsageOf, mirrorLending, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
 
 process.env.TZ = 'UTC';
 const KIND = 'token-board/usage@1';
@@ -649,15 +649,16 @@ test('消耗榜·型号下的借用子项：「我」卡片与只有一个本人
   assert.ok(rowAgents[0].startsWith('claude自用800') && rowAgents[1].includes('借自') && rowAgents[1].includes('500'), rowAgents.join('|'));
 });
 
-test('消耗榜·好友行：本机有 TA 借我的就拆进 Agent 一节标「借自我」；TA 分享了这个型号的借入就写「其中借入」、含借自我与其他来源', async t => {
+test('消耗榜·好友行：本机有 TA 借我的就拆进 Agent 一节标「借自我」、余量标「未分解」不标「自用」；TA 分享了这个型号的借入就写「其中借入」、含借自我，不推算「其他来源」', async t => {
   const { page } = await open(t, friendsOf(lendingOfX({ lent: 30 }), mirrorLending(X, B, 'phone', [lrow(0, 80, 2)])));
   rowButton(page, 1).fire('click');
   headOf(page, 'opus', detailOf(page)).fire('click');
   const opened = detailOf(page);
   const agents = sectOf(page, opened, 'Agent');
   assert.equal(agents.length, 2, agents.join('|'));
-  assert.ok(agents[0].startsWith('claude自用20 · ') && agents[1].startsWith('Codex') && agents[1].includes('借自我') && agents[1].includes('30 · ') && agents[1].includes('1 回合'), agents.join('|'));
-  assert.deepEqual(texts(page, 'lend-sum secondary num'), ['其中借入 80 · 含借自我 30 · 其他来源 50']);
+  assert.ok(agents[0].startsWith('claude未分解20 · ') && agents[1].startsWith('Codex') && agents[1].includes('借自我') && agents[1].includes('30 · ') && agents[1].includes('1 回合'), agents.join('|'));
+  assert.ok(!opened.textContent.includes('自用') && !opened.textContent.includes('其他来源'), opened.textContent);
+  assert.deepEqual(texts(page, 'lend-sum secondary num'), ['其中借入 80 · 含借自我 30']);
   // 没有借自我的部分：来源未分享。
   const none = await open(t, friendsOf(mirrorLending(X, B, 'phone', [lrow(0, 80, 2)])));
   rowButton(none.page, 1).fire('click');
@@ -767,8 +768,8 @@ test('慈善榜·经手转借：原始出借为 0 也能在「我」卡片看到
   const chain = page.all(n => n.attrs?.class === 'chain secondary', list)[0];
   assert.ok(chain.textContent.includes('等 3 人'), chain.textContent);
   assert.ok(!page.text().includes('99999999'), '未知身份不露公钥');
-  // 没有用量、没有转借：写一句没有借出。
-  const empty = await open(t, lendFriends());
+  // 读到了空汇总（没有用量、没有转借）：写一句没有借出。
+  const empty = await open(t, lendFriends(lendingUsageOf(X, { author: A, sourceId: 'x', rows: [] })));
   switchTo(empty.page, '慈善');
   assert.ok(empty.page.text().includes('今天没有借出'));
 });
@@ -838,15 +839,22 @@ test('未读全：慈善、乞讨榜「我」卡片写一句；好友的借用�
   for (const label of ['慈善', '乞讨']) { switchTo(full.page, label); assert.deepEqual(texts(full.page, 'hint warn'), []); }
 });
 
-test('没有借用记录：慈善、乞讨榜只有自己的一行，旧版好友写版本较旧；消耗榜型号明细没有借用子项', async t => {
+test('没有借用数据：慈善、乞讨榜「我」卡片写「暂未获取到借用数据」、自己不以 0 上榜，旧版好友写版本较旧；读到空汇总才是真实的 0；消耗榜型号明细没有借用子项', async t => {
   const { page } = await open(t, friendsOf());
   for (const row of rowsOf(page)) row.children[0].fire('click');
   assert.ok(!page.text().includes('借自') && !page.text().includes('借给'));
-  switchTo(page, '慈善');
-  assert.deepEqual(rowsOf(page).map(r => r.attrs.class), ['row me']);
-  assert.ok(page.text().includes('还有 1 位好友版本较旧，暂无借用榜单数据'));
-  switchTo(page, '乞讨');
-  assert.deepEqual(rowsOf(page).map(r => r.attrs.class), ['row me']);
+  for (const [label, real] of [['慈善', '今天没有借出'], ['乞讨', '今天没有借入']]) {
+    switchTo(page, label);
+    assert.deepEqual(rowsOf(page).map(r => r.attrs.class), [], label);
+    assert.ok(page.text().includes('暂未获取到借用数据') && !page.text().includes(real), label);
+    assert.ok(page.text().includes('还有 1 位好友版本较旧，暂无借用榜单数据'), label);
+  }
+  const zero = await open(t, friendsOf(lendingUsageOf(X, { author: A, sourceId: 'x', rows: [] })));
+  for (const [label, real] of [['慈善', '今天没有借出'], ['乞讨', '今天没有借入']]) {
+    switchTo(zero.page, label);
+    assert.deepEqual(rowsOf(zero.page).map(r => r.attrs.class), ['row me'], label);
+    assert.ok(zero.page.text().includes(real) && !zero.page.text().includes('暂未获取到借用数据'), label);
+  }
 });
 
 test('未读全：0 用量但没读全时，慈善、乞讨榜「我」卡片仍写没读全，不能当成真实的 0', async t => {
@@ -875,4 +883,59 @@ test('消耗榜·同一型号多个 Agent：借入留在对上的 Agent 名下�
   headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
   assert.deepEqual(sectOf(page, page.root, 'Agent').map(line => line.split(' · ')[0]), ['claude1.30K', 'codex400']);
   assert.equal(sectOf(page, page.root, '其中已确认借入').length, 1);
+});
+
+test('消耗榜·只有借用记录的型号：窗口里有已确认借入、却不在消耗型号列表里，「我」卡片、本人行与好友行末尾各有一行「仅借用记录」（消耗 0），点开是「其中已确认借入」；合计与名次不变', async t => {
+  const lent = lendingEntry({ lent: [grantG1()], borrowed: [borrowA()] }, [fact(RUNTIME, 'a', { asked: 'gpt-5', input: 70 }), fact(MINE, 'g-1', { asked: 'gpt-5', input: 40 })]);
+  const shared = mirrorLending(X, B, 'phone', [lrow(0, 80, 2)], { body: lendingBodyOf([lrow(0, 80, 2)], { models: ['tiny'] }) });
+  const { page } = await open(t, friendsOf(lent, shared));
+  const plain = await open(t, friendsOf());
+  assert.deepEqual(rowsOf(page).map(r => r.children[0].textContent), rowsOf(plain.page).map(r => r.children[0].textContent), '榜单行的合计、金额、回合、名次不变');
+  assert.equal(page.all(n => n.attrs?.class === 'card')[0].children[0].textContent, plain.page.all(n => n.attrs?.class === 'card')[0].children[0].textContent);
+  const card = page.all(n => n.attrs.class === 'models')[0];
+  assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', card).map(head => head.children[0].textContent), ['opus1.30K · $1.30', 'gpt-5仅借用记录0']);
+  headOf(page, 'gpt-5', card).fire('click');
+  const mine = sectOf(page, page.all(n => n.attrs.class === 'models')[0], '其中已确认借入');
+  assert.ok(mine.length === 1 && mine[0].startsWith('Claude借自') && mine[0].includes('70'), mine.join('|'));
+  rowButton(page, 0).fire('click');
+  headOf(page, 'gpt-5', detailOf(page)).fire('click');
+  assert.ok(sectOf(page, detailOf(page), '其中已确认借入')[0].includes('70'), '单身份本人行同样有入口');
+  rowButton(page, 0).fire('click');
+  rowButton(page, 1).fire('click');
+  const friend = detailOf(page);
+  assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', friend).map(head => head.children[0].textContent), ['opus50 · $0.05', 'gpt-5仅借用记录0', 'tiny仅借用记录0']);
+  headOf(page, 'gpt-5', friend).fire('click');
+  const fromMe = sectOf(page, detailOf(page), '其中已确认借入');
+  assert.ok(fromMe.length === 1 && fromMe[0].startsWith('Codex借自我') && fromMe[0].includes('40'), fromMe.join('|'));
+  headOf(page, 'tiny', detailOf(page)).fire('click');
+  assert.deepEqual(texts(page, 'lend-sum secondary num'), ['其中借入 80 · 来源未分享']);
+});
+
+test('消耗榜·没读全：借用行为 0 但本机借用记录没读全，「我」卡片与展开的好友行各写一行简短提示；只有好友的借入汇总没读全时只在 TA 那一行写；读全了都不写', async t => {
+  const { page } = await open(t, friendsOf(lendingEntry({ lent: [], borrowed: [] }, [], { complete: false })));
+  assert.deepEqual(texts(page, 'lend-hint warn'), ['借用记录太多没读全，数字可能偏少。']);
+  rowButton(page, 1).fire('click');
+  assert.equal(texts(page, 'lend-hint warn').length, 2);
+  const friend = await open(t, friendsOf(mirrorLending(X, B, 'phone', [lrow(0, 80, 2)], { body: lendingBodyOf([lrow(0, 80, 2)], { incomplete: true }) })));
+  assert.deepEqual(texts(friend.page, 'lend-hint warn'), []);
+  rowButton(friend.page, 0).fire('click');
+  assert.deepEqual(texts(friend.page, 'lend-hint warn'), [], '本人行不写');
+  rowButton(friend.page, 1).fire('click');
+  assert.deepEqual(texts(friend.page, 'lend-hint warn'), ['借用记录太多没读全，数字可能偏少。']);
+  const full = await open(t, friendsOf(lendingOfX(), mirrorLending(X, B, 'phone', [lrow(0, 80, 2)])));
+  for (const row of rowsOf(full.page)) row.children[0].fire('click');
+  assert.deepEqual(texts(full.page, 'lend-hint warn'), []);
+});
+
+test('消耗榜·「我」窗口里没有用量、却有已确认借入：照旧写「今天没有用量」，下面仍有「仅借用记录」入口可展开', async t => {
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [B] }), lendingOfX()]);
+  assert.ok(page.text().includes('今天没有用量'));
+  assert.equal(page.all(n => n.attrs?.class === 'card').length, 0, '0 消耗不画合计卡片');
+  const list = page.all(n => n.attrs.class === 'models')[0];
+  assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', list).map(head => head.children[0].textContent), ['opus仅借用记录0']);
+  headOf(page, 'opus', list).fire('click');
+  const borrowed = sectOf(page, page.all(n => n.attrs.class === 'models')[0], '其中已确认借入');
+  assert.ok(borrowed.length === 1 && borrowed[0].startsWith('Claude借自') && borrowed[0].includes('500'), borrowed.join('|'));
+  const none = await open(t, [stateOf(X, { author: A, friends: [B] })]);
+  assert.equal(none.page.all(n => n.attrs?.class === 'models').length, 0, '没有借入就只有提示');
 });

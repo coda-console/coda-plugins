@@ -3,7 +3,8 @@
 //   汇总成这台的 `lending` 记录（lendingBody，按大小切成几条 lendingParts）：只要对得上好友的，自己几台机器之间的直连借用对不上，不算；
 // - 页面把各台的 `lending` 记录按时间窗合起来（summarizeLending）。
 // 一律按授权分开：同一位好友、同一个 Agent 可以有几条授权（各自的展示名与额度），执行记录的 authorizationId 就是授权号。
-// 同一轮执行（providerId + executionId）可能被几台机器、几次读取重复报上来，汇总前先按它去重，同一轮只算一次；没有执行号的旧记录各自独立。
+// 去重边界：dedupe() 只在这台的一次读取里按（providerId, executionId）去重（同一轮被重复报上来只算一次；没有执行号的旧记录各自独立），不跨机器去重；
+// 跨机靠唯一归属保证一轮只记一次：出借方只由持有这条出借授权的机器记 originOut（别台同步来的出借授权 `local: false` 不在本机匹配），借入方由会话所在的机器记 finalIn。
 // 方向：0 借入（finalIn，乞讨榜）、1 借出（originOut，慈善榜）、2 经手转借（transit，只作明细、不参与主榜排序）；
 // 另有 `buildLendingSyncBodies` 把同样的汇总去掉好友、授权后按型号写成 `coda/token-lending` 记录，随好友网关发给好友（拼成三榜在 merge.mjs）。
 // 计数口径：Coda 的用量桶按会话所在机器记账，借来的轮次已算在借用方（用的人）名下、出借方的榜上不算；这里只是把其中借用的那部分标出来，
@@ -70,13 +71,13 @@ function turnItems(usage) {
 }
 
 /**
- * 借用对照：各台好友插件写的记录合起来。`lent` 按授权号（本机写的带 `here`：额度只由持有授权的这台算）；
+ * 借用对照：各台好友插件写的记录合起来。`lent` 按授权号（本机写的带 `here`：额度只由持有授权的这台算；别台同步来的带 `remote`，不在本机当借出匹配）；
  * `borrowed` 按「出借方运行时 ID + 出借方授权号」，`byProvider` 按出借方运行时 ID（执行记录还没拿到授权号时用）。
  */
 export function lendingMap(entries) {
   const lent = new Map(), borrowed = new Map(), byProvider = new Map();
   for (const entry of entries ?? []) {
-    for (const one of entry?.status?.lent ?? []) if (typeof one?.authorizationId === 'string' && typeof one.friend === 'string') lent.set(one.authorizationId, { ...one, here: entry.local === true });
+    for (const one of entry?.status?.lent ?? []) if (typeof one?.authorizationId === 'string' && typeof one.friend === 'string') lent.set(one.authorizationId, { ...one, here: entry.local === true, remote: entry.local === false });
     for (const one of entry?.status?.borrowed ?? []) {
       if (typeof one?.providerId !== 'string' || typeof one.authorizationId !== 'string' || typeof one.friend !== 'string') continue;
       borrowed.set(`${one.providerId}\0${one.authorizationId}`, one);
@@ -89,7 +90,7 @@ export function lendingMap(entries) {
 const chainOf = entry => (Array.isArray(entry?.chain) && entry.chain.length && entry.chain.every(hop => typeof hop === 'string' && hop) ? { chain: entry.chain } : {});
 const transitOf = (fact, entry) => fact.role === 'transit' || fact.dir === 2 || entry?.role === 'transit' || entry?.dir === 2;
 
-// 一次执行是哪个方向、哪位好友、哪条授权：出借方运行时对得上好友借给我的是借入，授权号对得上我借给好友的是借出，都对不上（自己几台机器之间）不算。
+// 一次执行是哪个方向、哪位好友、哪条授权：出借方运行时对得上好友借给我的是借入，授权号对得上我借给好友的（且不是别台同步来的）是借出，都对不上（自己几台机器之间）不算。
 // 借入的执行记录还没拿到授权号（或授权号不在对照里）时，同一个出借方运行时只有一条授权就是它，有几条只认到好友。
 // 执行记录或对照项标明 role 为 transit（或 dir 为 2）的，是中间经手转借：方向记 2，好友与授权照常认。对照项可带 `chain`（经手的各跳），原样写进授权。
 function match(fact, map) {
@@ -99,7 +100,7 @@ function match(fact, map) {
   if (candidates?.length === 1 && !fact.authorizationId) return match({ ...fact, authorizationId: candidates[0].authorizationId }, map);
   if (candidates?.length) return { dir: 0, friend: candidates[0].friend, entry: candidates[0], grant: { key: `in:${fact.providerId}:?`, title: candidates[0].agent, agent: candidates[0].agent } };
   const lent = map.lent.get(fact.authorizationId);
-  if (lent) return { dir: 1, friend: lent.friend, entry: lent, grant: { key: `out:${lent.authorizationId}`, title: lent.title || lent.agentId, agent: lent.agentId ?? '' } };
+  if (lent && !lent.remote) return { dir: 1, friend: lent.friend, entry: lent, grant: { key: `out:${lent.authorizationId}`, title: lent.title || lent.agentId, agent: lent.agentId ?? '' } };
   return null;
 }
 function sideOf(fact, map) {

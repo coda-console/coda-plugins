@@ -85,7 +85,8 @@ function aggregate(records, authors, from, to, bucketOf) {
  * - `lending`：时间窗里和好友之间的借用（lending.mjs 的 summarizeLending），不改上面任何合计。
  * - `charity`（慈善榜，按 originOut 借出）与 `begging`（乞讨榜，按 finalIn 借入）：`{ friends, entries, unshared, legacy, mine }`，数据来自 `coda/token-lending` v1（同消耗榜的取舍；本机没有它的机器退而用自己的 lending 记录，不双计）。
  *   `entries` 是有借用汇总的人（含「我」，0 也是真实的 0），按 Token、回合、作者排名，每项带 `rank`、`author`、`displayId`、`self`、合计（含 `cost`、`unpricedTokens`、`models`、`incomplete`）与独立的 `transit`（经手转借的明细，同结构，不影响名次与合计）；
- *   `legacy` 是只分享了消耗、没有借用汇总的好友数，`unshared` 是什么都没分享的好友数；`mine` 是各台本机的合计（同结构，也带 `transit`）。借用汇总不进上面的消耗榜与「我」。
+ *   本人一个借用来源都没有时不进 `entries`（不是 0）；`legacy` 是只分享了消耗、没有借用汇总的好友数，`unshared` 是什么都没分享的好友数；
+ *   `mine` 是各台本机的合计（同结构，也带 `transit`），`available` 表示本机至少有一个借用来源（可读到的空汇总或 lending 记录），为 false 时合计的 0 不是真实的 0。借用汇总不进上面的消耗榜与「我」。
  */
 export function summarize(entries, { from, to, prices = {}, range }) {
   const trend = range && trendBuckets(range, from, to);
@@ -150,10 +151,12 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   const board = { friends: people.filter(person => !person.self).length, entries: ranked, unshared: people.filter(person => !person.shared).length };
 
   // 借用的慈善榜（originOut）与乞讨榜（finalIn）：来源的取舍同上，同一（作者, sourceId）有本机的借用记录就不用镜像、退休来源不要、撤回的不要；
-  // 本机没有借用记录的机器（没装好友插件、旧版本）退而用它自己的 lending 记录，有借用记录的机器就不再用，不双计。
+  // 本机的机器有非空的 lending 明细就用它（型号没被并成 other，能展开、能计价），这台的借用汇总只用来屏蔽同源镜像、并入没读全的标记；
+  // 没有明细行的（可读到的空借用）仍用借用汇总确认真实的 0；本机没有借用汇总的机器（没装好友插件、旧版本）也用自己的 lending 记录，不双计。
   const lendingRead = (spec, local) => { const read = readLendingRecord(spec); return read && { ...read, author: spec.author, version: spec.version ?? 0, id: spec.id, local }; };
   const deviceOf = entry => entry.owner || entry.spec.sourceId || entry.location;
-  const syncDevices = new Set(lendingUsage.map(deviceOf));
+  const detailed = new Set(lendingEntries.filter(entry => entry.spec.body?.rows?.length).map(deviceOf));
+  const syncDevices = new Set(lendingUsage.map(deviceOf).filter(device => !detailed.has(device)));
   const lendingRetired = new Set([...usage, ...lendingUsage].filter(({ spec }) => spec.author).flatMap(({ spec }) => spec.legacy.map(id => keyOf(spec.author, id))));
   const newest = new Map();
   for (const spec of lendingMirrors) {
@@ -167,11 +170,13 @@ export function summarize(entries, { from, to, prices = {}, range }) {
     const same = usage.filter(one => deviceOf(one) === deviceOf(entry) && one.spec.sourceId).map(one => one.spec);
     const author = deviceAuthor.get(entry.owner) ?? same.find(spec => spec.author)?.author ?? (selves.size === 1 ? [...selves][0] : null);
     const usageSpec = same.find(spec => !spec.author || spec.author === author);
-    return { ...rowsOfLending(entry.spec.body), author, local: true, source: author && usageSpec ? keyOf(author, usageSpec.sourceId) : null };
+    const lendingRows = rowsOfLending(entry.spec.body), synced = lendingUsage.filter(one => deviceOf(one) === deviceOf(entry));
+    return { ...lendingRows, incomplete: lendingRows.incomplete || synced.some(one => one.spec.body?.incomplete === true),
+      author, local: true, source: author && usageSpec ? keyOf(author, usageSpec.sourceId) : null };
   });
   const lendingLocal = new Set([...lendingUsage.filter(({ spec }) => spec.author).map(({ spec }) => keyOf(spec.author, spec.sourceId)), ...fallback.map(one => one.source).filter(Boolean)]);
   const blocks = [
-    ...lendingUsage.map(({ spec }) => lendingRead(spec, true)),
+    ...lendingUsage.filter(entry => !detailed.has(deviceOf(entry))).map(({ spec }) => lendingRead(spec, true)),
     ...[...newest.values()].filter(spec => {
       const source = keyOf(spec.author, sourceOf(spec.kind, spec.id));
       return !lendingLocal.has(source) && !lendingRetired.has(source) && !withdrawn(spec);
@@ -193,13 +198,15 @@ export function summarize(entries, { from, to, prices = {}, range }) {
     const options = { from, to, prices }, found = [];
     let legacy = 0, unshared = 0;
     for (const author of authors) {
+      // 一个借用来源都没有的不上榜，本人也一样（不拿假的 0 排名）；可读到的空汇总是真实的 0，照常上榜。
       const own = lendingSources.filter(source => source.author === author), self = selves.has(author);
-      if (!self && !own.length) { if (sharedConsumption.has(author)) legacy += 1; else unshared += 1; continue; }
+      if (!own.length) { if (!self) { if (sharedConsumption.has(author)) legacy += 1; else unshared += 1; } continue; }
       found.push({ author, self, displayId: titles.get(author) ?? '未知', ...roleTotals(own, role, options), transit: roleTotals(own, 2, options) });
     }
     const entries = found.sort(compareEntries).map((person, index) => ({ rank: index + 1, ...person }));
     const local = lendingSources.filter(source => source.local);
-    return { friends: authors.filter(author => !selves.has(author)).length, entries, unshared, legacy, mine: { ...roleTotals(local, role, options), transit: roleTotals(local, 2, options) } };
+    return { friends: authors.filter(author => !selves.has(author)).length, entries, unshared, legacy,
+      mine: { ...roleTotals(local, role, options), transit: roleTotals(local, 2, options), available: local.length > 0 } };
   };
 
   const cumulative = series => { let sum = 0; return trend.starts.map((_, bucket) => (sum += series.get(bucket) ?? 0)); };

@@ -55,6 +55,14 @@ test('a borrowed run without its grant yet goes to the only grant of that runtim
   assert.deepEqual(lendingBody([fact({ providerId: MINE, authorizationId: 'g-1' })], elsewhere, { now: NOW }).quotas, [], '额度只由持有授权的那台算');
 });
 
+test('a lent grant synced from another machine (local: false) is not matched here as originOut, in the detail or the sync body; without `local` it still matches', () => {
+  const run = fact({ providerId: MINE, authorizationId: 'g-1', usage: { asked: 'gpt-6-sol', input: 10 } });
+  assert.deepEqual(lendingBody([run], elsewhere, { now: NOW }).rows, [], '出借只由持有授权的那台记');
+  assert.deepEqual(buildLendingSyncBodies([run], elsewhere, { now: NOW })['2026-12'].rows, []);
+  assert.deepEqual(lineup(lendingBody([run], lendingMap(entries(undefined)), { now: NOW })).map(row => [row[0], row[2]]), [[1, 'out:g-1']]);
+  assert.deepEqual(lineup(lendingBody([run], map, { now: NOW })).map(row => [row[0], row[2]]), [[1, 'out:g-1']]);
+});
+
 test('refused, old and unreported runs; a breakdown counts the turn once', () => {
   const body = lendingBody([
     fact({ state: 'not_started', startedAt: null }),
