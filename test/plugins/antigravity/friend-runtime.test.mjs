@@ -217,6 +217,7 @@ test('a project machine that lists none of the allowed tools is never ready', as
 // The Core isolated entry (agent/isolated-entry.mjs) opens its run with `core: true` and forwards to Core's callback.
 async function coreBackend(t, backend) {
   const dir = await mkdtemp(join(tmpdir(), 'agy-core-workspace-'));
+  t.mock.property(process, 'platform', 'darwin');
   const stop = new AbortController();
   const native = await openRun({ directory: dir, stop, signal: stop.signal, core: true,
     executable: () => process.execPath,
