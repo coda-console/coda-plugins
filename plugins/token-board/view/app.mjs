@@ -195,7 +195,7 @@ function trendCard({ starts }, lines) {
 // 查不到价的型号没算进金额：写出 Token 数和最多两个型号名。
 function unpriced(total) {
   if (!total.unpricedTokens) return null;
-  const names = total.models.filter(m => m.unpricedTokens > 0).map(m => shown(shortModel(m.model)));
+  const names = total.models.filter(m => m.unpricedTokens > 0).map(m => modelLabel(m.model));
   return h('div', { class: 'unpriced' }, `另有 ${tokens(total.unpricedTokens)} 的型号查不到公开价格，没算进金额（${names.slice(0, 2).join('、')}${names.length > 2 ? '…' : ''}）`);
 }
 
@@ -212,6 +212,11 @@ const legend = c => h('div', { class: 'legend' }, PARTS.map(([key, label]) => h(
 const hasItems = m => m.items.length > 1 || m.items.some(item => (item.asked ?? m.model) !== m.model || (item.api && item.api !== m.model));
 // 型号名、asked、Agent、机器名是身份或外来文字，原样存取；清洗只在显示时做。
 const shown = text => cleanText(text, 200) ?? '?';
+// 占位型号 `unknown`（没报出型号）：0 Token 的占位行（失败、取消、运行中的借用没报用量产生）不显示；有 Token 时显示「未知型号」，不露原始英文，也不在明细顶部重复写完整型号名。
+const UNKNOWN_MODEL = 'unknown', UNKNOWN_LABEL = '未知型号';
+const modelLabel = name => (name === UNKNOWN_MODEL ? UNKNOWN_LABEL : shown(shortModel(name)));
+const fullModel = name => (name !== UNKNOWN_MODEL && shortModel(name) !== name ? h('div', { class: 'mid secondary selectable' }, shown(name)) : null);
+const visibleModels = models => (models ?? []).filter(m => !(m.model === UNKNOWN_MODEL && !(m.totalTokens > 0)));
 const percent = value => (value === 0 ? '0%' : value < 0.1 ? '<0.1%' : `${value.toFixed(1)}%`);
 const worth = (c, priced) => (priced ? approx(c.cost) : '未计价');
 const usedBy = (c, priced) => `${tokens(c.totalTokens)} · ${worth(c, priced)} · ${count(c.turns)} 回合`;
@@ -244,38 +249,39 @@ function modelDetail(m, total, scope) {
   const agents = (m.agents ?? []).filter(a => a.agent != null && a.agent !== '_');
   const direct = m.items.some(item => item.api);
   return h('div', { class: 'mdetail' },
-    shortModel(m.model) !== m.model ? h('div', { class: 'mid secondary selectable' }, shown(m.model)) : null,
+    fullModel(m.model),
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
     ...borrowParts(m, agents, scope, priced),
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
-    hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [shown(name), item.api ? (item.api !== name ? item.api : null) : direct ? '直连' : null, item]; }), priced) : null);
+    hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [name === UNKNOWN_MODEL ? UNKNOWN_LABEL : shown(name), item.api ? (item.api !== name ? item.api : null) : direct ? '直连' : null, item]; }), priced) : null);
 }
 // 消耗榜上，这个时间窗里有已确认借入、却不在消耗型号列表里的型号（借用与消耗跨时段错位）：「我」与单身份本人行看本机借入，好友行看本机借给 TA 的与 TA 分享的借入。
 function borrowedOnly(models, scope) {
   if (board !== 'usage') return [];
   const local = isLocal(scope), friend = !local && !selves.has(scope);
   if (!local && !friend) return [];
-  const names = new Set([...(lending?.byModel ?? [])].filter(([, cells]) => cells.some(cell => (local ? cell.dir === 'in' : cell.dir === 'out' && cell.friend === scope))).map(([name]) => name));
-  if (friend) for (const m of begging?.entries.find(e => e.author === scope)?.models ?? []) if (m.totalTokens > 0 || m.turns > 0) names.add(m.model);
-  return [...names].filter(name => !models.some(m => m.model === name)).sort();
+  // 只列实名、且确有借用 Token 的型号：`unknown` 占位与 0 Token（只有回合）的借用不单独成行。
+  const names = new Set([...(lending?.byModel ?? [])].filter(([, cells]) => sumOf(cells.filter(cell => (local ? cell.dir === 'in' : cell.dir === 'out' && cell.friend === scope))) > 0).map(([name]) => name));
+  if (friend) for (const m of begging?.entries.find(e => e.author === scope)?.models ?? []) if (m.totalTokens > 0) names.add(m.model);
+  return [...names].filter(name => name !== UNKNOWN_MODEL && !models.some(m => m.model === name)).sort();
 }
 // 只有借用记录的型号：列表末尾一行紧凑的入口，消耗写 0 并标「仅借用记录」，点开是「其中已确认借入」与来源；不改人物与「我」的合计、金额、回合与排名。
 function borrowedOnlyRow(name, scope) {
   const key = `${board}|${scope}|${name}|borrowed`, open = expanded.has(key);
   return h('li', {},
     h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
-      h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(name))), h('span', { class: 'btag self' }, '仅借用记录'), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, '0'), h('span', { class: 'chev', 'aria-hidden': 'true' }))),
-    open ? h('div', { class: 'mdetail' }, shortModel(name) !== name ? h('div', { class: 'mid secondary selectable' }, shown(name)) : null, ...borrowParts({ model: name }, [], scope, hasPrice(name))) : null);
+      h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, modelLabel(name)), h('span', { class: 'btag self' }, '仅借用记录'), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, '0'), h('span', { class: 'chev', 'aria-hidden': 'true' }))),
+    open ? h('div', { class: 'mdetail' }, fullModel(name), ...borrowParts({ model: name }, [], scope, hasPrice(name))) : null);
 }
-function modelList(models, total, scope, limit) {
-  const extra = borrowedOnly(models ?? [], scope);
-  if (!models?.length && !extra.length) return null;
+function modelList(all, total, scope, limit) {
+  const models = board === 'usage' ? (all ?? []) : visibleModels(all), extra = borrowedOnly(models, scope);
+  if (!models.length && !extra.length) return null;
   const rows = models.slice(0, limit).map(m => {
     const fill = h('span', {}), key = `${board}|${scope}|${m.model}`, open = expanded.has(key);
     fill.style.width = `${total ? Math.max(1, Math.round((m.totalTokens / total) * 100)) : 0}%`;
     return h('li', {},
       h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
-        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(m.model))), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, fill)),
+        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, fill)),
       open ? (board === 'usage' ? modelDetail(m, total, scope) : lendModelDetail(m, total, scope)) : null);
   });
   return h('ul', { class: 'models' }, rows, extra.map(name => borrowedOnlyRow(name, scope)), models.length > limit ? h('button', { class: 'more', onclick: () => { showAll = true; render(); } }, `展开全部 ${models.length} 个型号`) : null);
@@ -368,7 +374,7 @@ function lendModelDetail(m, total, scope) {
   const facts = [worth(m, priced), `${count(m.turns)} 回合`, total > 0 ? `占 ${percent((m.totalTokens / total) * 100)}` : null, m.cacheRead > 0 && cacheBase > 0 ? `缓存命中 ${percent((m.cacheRead / cacheBase) * 100)}` : null].filter(Boolean);
   const local = isLocal(scope), mixed = !local && !selves.has(scope) ? confirmed(cellsOf(m.model, cell => cell.dir === (out ? 'in' : 'out') && cell.friend === scope)) : null;
   return h('div', { class: 'mdetail' },
-    shortModel(m.model) !== m.model ? h('div', { class: 'mid secondary selectable' }, shown(m.model)) : null,
+    fullModel(m.model),
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
     local ? borrowSection(out ? '借给谁' : '借自谁', cellsOf(m.model, cell => cell.dir === (out ? 'out' : 'in')).map(cell => borrowRow(cell, { priced, label: h('span', {}, out ? '借给 ' : '借自 ', friendName(cell.friend)), tone: out ? 'out' : 'in', scope, model: m.model, quota: out }))) : null,
     mixed && hasBorrow(mixed) ? h('div', { class: 'lend-sum secondary num' }, `${within(mixed, m) ? '含' : '本地确认'}${out ? '借给我' : '借自我'} ${amountOf(mixed)}`) : null);
@@ -376,13 +382,13 @@ function lendModelDetail(m, total, scope) {
 // 慈善榜「我」卡片里的经手转借：不计入名次与合计，单独一块，点开按型号（和链路、好友）看；原始出借为 0 也看得到。
 function transitBlock(transit) {
   if (!(transit.totalTokens > 0 || transit.turns > 0)) return null;
-  const key = `${board}|transit`, open = expanded.has(key);
+  const key = `${board}|transit`, open = expanded.has(key), models = visibleModels(transit.models);
   return h('div', { class: 'transit' },
     h('button', { class: 'transit-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
       h('span', { class: 'num' }, '另经手转借 ', h('b', {}, tokens(transit.totalTokens)), '（不计入慈善榜排名）'), h('span', { class: 'chev', 'aria-hidden': 'true' })),
-    open ? h('ul', { class: 'items transit-list' }, transit.models.map(m => h('li', {},
-      h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(m.model))), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(m, hasPrice(m.model)))),
-      h('ul', { class: 'items' }, cellsOf(m.model, cell => cell.dir === 'transit').map(cell => borrowRow(cell, { priced: hasPrice(m.model), label: h('span', {}, '经手 ', friendName(cell.friend)), tone: 'out', scope: 'local', model: m.model })))))) : null);
+    open ? (!models.length ? h('p', { class: 'empty' }, '没有模型明细') : h('ul', { class: 'items transit-list' }, models.map(m => h('li', {},
+      h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(m, hasPrice(m.model)))),
+      h('ul', { class: 'items' }, cellsOf(m.model, cell => cell.dir === 'transit').map(cell => borrowRow(cell, { priced: hasPrice(m.model), label: h('span', {}, '经手 ', friendName(cell.friend)), tone: 'out', scope: 'local', model: m.model }))))))) : null);
 }
 // 慈善榜、乞讨榜的「我」卡片：借出（借入）的总量、金额、回合、四项分布与型号列表；经手转借（慈善榜）另起一块；没读全写一句。
 function lendMine(total, machines) {
