@@ -423,3 +423,51 @@ test('dynamic tool dispatch only forwards negotiated calls and rejects stale res
   advertised = 'new-tool';
   await assert.rejects(tools.thread({ threadId }, true, () => assert.fail('stale transcript reopened')), /工具列表已变更/);
 });
+
+test('a resumed isolated session accepts new workspace tools and optional parameters but nothing revoked or narrowed', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'coda-isolated-tool-growth-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+  const old = [
+    { name: 'workspace__read_file', description: 'Read', inputSchema: schema({ path: { type: 'string' } }, ['path']) },
+    { name: 'workspace__bash', description: 'Run', inputSchema: schema({ command: { type: 'string' } }, ['command']) },
+    { name: 'echo', description: 'Echo', inputSchema: schema({ text: { type: 'string' } }, ['text']) },
+  ];
+  let listed = old;
+  const server = createServer(async (req, res) => {
+    if (req.method === 'GET') return res.end('["workspace"]');
+    const { id, method } = JSON.parse(await new Response(req).text());
+    if (method === 'notifications/initialized') return res.writeHead(202).end();
+    res.end(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'initialize' ? { protocolVersion: '2025-03-26' } : { tools: listed } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const tools = reverseTools(root, 'http://127.0.0.1:' + server.address().port + '/'), threadId = randomUUID();
+  await tools.thread({}, false, async () => ({ thread: { id: threadId } }));
+  const resume = () => tools.thread({ threadId }, true, async () => ({ thread: { id: threadId } }));
+  const edit = (name, change) => old.map(tool => tool.name === name ? change(tool) : tool);
+  const withSchema = (name, change) => edit(name, tool => ({ ...tool, inputSchema: change(tool.inputSchema) }));
+
+  listed = old;
+  await resume();
+  listed = [...old, { name: 'workspace__bash_output', description: 'Output', inputSchema: schema({ id: { type: 'string' } }, ['id']) },
+    { name: 'workspace__bash_stop', description: 'Stop', inputSchema: schema({ id: { type: 'string' } }, ['id']) }];
+  await resume();
+  listed = withSchema('workspace__bash', input => ({ ...input, properties: { ...input.properties,
+    description: { type: 'string' }, timeout: { type: 'number' }, run_in_background: { type: 'boolean' } } }));
+  await resume();
+  listed = edit('workspace__bash', tool => ({ ...tool, description: 'Run, or in the background' }));
+  await resume();
+
+  const refused = async tools => { listed = tools; await assert.rejects(resume(), /工具列表已变更/); };
+  await refused(old.filter(tool => tool.name !== 'workspace__bash'));
+  await refused(withSchema('workspace__bash', input => ({ ...input, properties: { ...input.properties, timeout: { type: 'number' } }, required: ['command', 'timeout'] })));
+  await refused(withSchema('workspace__bash', input => ({ ...input, properties: { command: { type: 'number' } } })));
+  await refused(withSchema('workspace__bash', input => ({ ...input, required: [] })));
+  await refused(withSchema('workspace__bash', input => ({ ...input, properties: {} })));
+  await refused(withSchema('workspace__bash', input => ({ ...input, additionalProperties: true })));
+  await refused(edit('echo', tool => ({ ...tool, description: 'Echo, reworded' })));
+  await refused(withSchema('echo', input => ({ ...input, properties: { ...input.properties, loud: { type: 'boolean' } } })));
+  await refused([...old, { name: 'other_tool', description: 'New', inputSchema: schema({}) }]);
+  await refused(old.map(tool => tool.name === 'echo' ? { ...tool, name: 'workspace__echo' } : tool));
+});

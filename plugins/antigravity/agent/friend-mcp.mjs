@@ -14,6 +14,10 @@ createInterface({ input: process.stdin }).on('line', line => {
 });
 
 async function request(message, line) {
+  if (message.method === 'tools/call' && !allowed.includes(message.params?.name)) {
+    if (message.id !== undefined) console.log(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: '工具不在允许范围内' } }));
+    return;
+  }
   try {
     const response = await fetch(url, { method: 'POST', headers, body: line, redirect: 'error' });
     const session = response.headers.get('mcp-session-id');
@@ -29,7 +33,7 @@ async function request(message, line) {
       headers['mcp-protocol-version'] = result.result.protocolVersion;
       delete result.result.instructions;
     }
-    if (allowed.length && message.method === 'tools/list' && Array.isArray(result.result?.tools))
+    if (message.method === 'tools/list' && Array.isArray(result.result?.tools))
       result.result.tools = result.result.tools.filter(tool => allowed.includes(tool.name));
     console.log(JSON.stringify(result));
   } catch {

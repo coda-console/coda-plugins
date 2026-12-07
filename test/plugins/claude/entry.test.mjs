@@ -77,9 +77,17 @@ test('borrowed Claude uses only the trusted workspace MCP and denies native tool
   assert.equal(options.env.CODA_TOKEN, undefined);
   assert.equal(options.env.CLAUDE_CODE_SHELL, undefined);
   assert.equal(options.extraArgs['strict-mcp-config'], null);
-  assert.deepEqual(JSON.parse(readFileSync(options.extraArgs['mcp-config'], 'utf8')), { mcpServers: { controller: server, coda: { ...server, url: server.url + '/coda' } } });
+  assert.deepEqual(JSON.parse(readFileSync(options.extraArgs['mcp-config'], 'utf8')), { mcpServers: {
+    controller: { ...server, timeout: 660_000 }, coda: { ...server, url: server.url + '/coda', timeout: 660_000 } } });
   assert.equal((await options.canUseTool('Bash', {}, {})).behavior, 'deny');
   assert.equal((await options.canUseTool('mcp__controller__workspace__bash', {}, {})).behavior, 'allow');
+  for (const name of ['read_file', 'write_file', 'bash', 'bash_output', 'bash_stop']) {
+    assert.equal((await options.canUseTool(`mcp__controller__workspace__${name}`, {}, {})).behavior, 'allow');
+    assert.ok(options.allowedTools.includes(`mcp__controller__workspace__${name}`));
+  }
+  assert.equal((await options.canUseTool('mcp__controller__remote_exec', {}, {})).behavior, 'deny');
+  assert.equal((await options.canUseTool('mcp__controller__bash', {}, {})).behavior, 'deny');
+  assert.equal(options.allowedTools.includes('mcp__controller__*'), false);
   assert.equal((await options.canUseTool('mcp__coda__workflow_run', {}, {})).behavior, 'allow');
   assert.equal((await options.canUseTool('mcp__other__workspace__bash', {}, {})).behavior, 'deny');
   const mode = await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'mode', value: 'bypassPermissions' });

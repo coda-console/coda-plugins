@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
-import { activate, deactivate, signIn, start } from '../../../plugins/antigravity/friend-runtime.mjs';
+import { activate, deactivate, openRun, signIn, start } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
@@ -150,6 +150,125 @@ test('the friend runtime reads the CLI binding from the plugin process', async t
   bindings = {};
   await assert.rejects(connect(), { code: 'service_unavailable', message: '出借机没有可用的 Antigravity CLI' });
   assert.equal(loginReads, 1);
+});
+
+async function workspaceBackend(t, backend) {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-friend-workspace-'));
+  t.mock.property(process, 'platform', 'darwin');
+  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols },
+    openStream: async (_ref, _name, { body }) => {
+      const message = JSON.parse(JSON.parse(body).body);
+      const result = message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } }
+        : message.method === 'tools/list' ? { tools: backend.map(name => ({ name, inputSchema: { type: 'object' } })) } : {};
+      return Response.json({ status: message.id === undefined ? 202 : 200, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) });
+    } });
+  t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
+  const id = await activate(host.coda, { launch: run => start(run, {
+    executable: () => process.execPath, login: async () => fixtureToken,
+    spawnAgent: (_command, _args, options) => spawn(process.execPath, [fileURLToPath(new URL('shim-agent.mjs', import.meta.url))], options),
+  }) });
+  const identity = { caller: { plugin: 'friends' } };
+  const url = 'http://stream/?' + new URLSearchParams({ grant: randomUUID(), participant: randomUUID(), connection: randomUUID(), bridge: randomUUID() });
+  const out = await host.stream({ kind, id }, 'session', new Request(url), identity);
+  const read = readFrames(out.body);
+  t.after(() => read.return().catch(() => {}));
+  assert.deepEqual((await read.next()).value, { ready: true });
+  return async (rpcId, method, params) => {
+    await host.stream({ kind, id }, 'session', new Request(url, { method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: rpcId, method, params }) + '\n' }), identity);
+    for (;;) {
+      const { value, done } = await read.next();
+      assert.equal(done, false);
+      if (value.id === rpcId) return value;
+    }
+  };
+}
+
+test('the friend workspace tools are what the project machine lists of the allowed set, and the old three make it ready', async t => {
+  const call = await workspaceBackend(t, [...toolNames, 'remote_exec', 'workspace__other']);
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+  assert.equal(prompt.error, undefined);
+  assert.deepEqual(prompt.result._meta.tools, toolNames);
+  assert.deepEqual(prompt.result._meta.eager, toolNames);
+});
+
+test('a project machine that also lists the background command tools has them exposed', async t => {
+  const names = [...toolNames, 'workspace__bash_output', 'workspace__bash_stop'];
+  const call = await workspaceBackend(t, [...names, 'remote_exec']);
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+  assert.equal(prompt.error, undefined);
+  assert.deepEqual(prompt.result._meta.tools, names);
+  assert.deepEqual(prompt.result._meta.eager, names);
+});
+
+test('a project machine that lists none of the allowed tools is never ready', async t => {
+  const call = await workspaceBackend(t, ['remote_exec', 'workspace__other']);
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),
+    { message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
+});
+
+// The Core isolated entry (agent/isolated-entry.mjs) opens its run with `core: true` and forwards to Core's callback.
+async function coreBackend(t, backend) {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-core-workspace-'));
+  const stop = new AbortController();
+  const native = await openRun({ directory: dir, stop, signal: stop.signal, core: true,
+    executable: () => process.execPath,
+    launch: run => start(run, { executable: () => process.execPath, login: async () => fixtureToken,
+      spawnAgent: (_command, _args, options) => spawn(process.execPath, [fileURLToPath(new URL('shim-agent.mjs', import.meta.url))], options) }),
+    forward: async payload => {
+      const message = JSON.parse(JSON.parse(payload).body);
+      const result = message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } }
+        : message.method === 'tools/list' ? { tools: backend.map(name => ({ name, inputSchema: { type: 'object' } })) } : {};
+      return { status: message.id === undefined ? 202 : 200, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) };
+    } });
+  t.after(async () => { stop.abort(); await native.done; await native.output.return(); await rm(dir, { recursive: true, force: true }); });
+  const call = async (id, method, params) => {
+    await native.send({ jsonrpc: '2.0', id, method, params });
+    for (;;) {
+      const { value, done } = await native.output.next();
+      assert.equal(done, false);
+      if (value.id === id) return value;
+    }
+  };
+  call.shim = async () => {
+    const file = join(dir, 'home', 'shim.json');
+    for (let n = 0; n < 100 && !existsSync(file); n++) await delay(20);
+    return JSON.parse(await readFile(file, 'utf8'));
+  };
+  return call;
+}
+
+for (const [title, backend, exposed] of [
+  ['an old three-tool project machine', [...toolNames, 'remote_exec'], toolNames],
+  ['a five-tool project machine', [...toolNames, 'workspace__bash_output', 'workspace__bash_stop', 'remote_exec'],
+    [...toolNames, 'workspace__bash_output', 'workspace__bash_stop']],
+]) test(`the Core isolated entry exposes what ${title} lists of the allowed set and is ready`, async t => {
+  const call = await coreBackend(t, backend);
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+  assert.equal(prompt.error, undefined);
+  assert.deepEqual(prompt.result._meta.tools, exposed);
+  assert.deepEqual(prompt.result._meta.eager, exposed);
+});
+
+test('the Core isolated entry is never ready when the project machine lists none of the allowed tools', async t => {
+  const call = await coreBackend(t, ['remote_exec', 'workspace__other']);
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),
+    { message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
+  const { tools, call: refused } = await call.shim();
+  assert.deepEqual(tools, []);
+  assert.equal(refused.error.code, -32602);
 });
 
 test('the actual restricted agy discovers controller tools, rejects built-ins, and resumes', {

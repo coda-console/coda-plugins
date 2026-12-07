@@ -87,7 +87,11 @@ class InputStream {
   }
 }
 
-const CONTROLLER_TOOLS = new Set(['read_file', 'write_file', 'bash'].map(name => `mcp__controller__workspace__${name}`));
+// The project machine's `workspace__` tools (older backends list only the first three) are what the controller may be asked for.
+const CONTROLLER_PREFIX = 'mcp__controller__workspace__';
+const CONTROLLER_TOOLS = ['read_file', 'write_file', 'bash', 'bash_output', 'bash_stop'].map(name => `${CONTROLLER_PREFIX}${name}`);
+// Claude Code ends a tool call on an HTTP MCP server after 60 seconds unless the server says otherwise; remote-exec may run 600.
+const MCP_TOOL_TIMEOUT_MS = 660_000;
 
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
@@ -172,8 +176,8 @@ export class ClaudeSession {
   mcpServersForBorrowing() {
     const { server, names } = this.borrowed;
     if (!server) return {};
-    return { controller: server,
-      ...Object.fromEntries(names.map(name => [name, { type: 'http', url: server.url + '/' + name }])) };
+    return { controller: { ...server, timeout: MCP_TOOL_TIMEOUT_MS },
+      ...Object.fromEntries(names.map(name => [name, { type: 'http', url: server.url + '/' + name, timeout: MCP_TOOL_TIMEOUT_MS }])) };
   }
 
   async open({ cwd, mcpServers = [], additionalDirectories = [], systemPrompt, _meta }, resume) {
@@ -229,7 +233,7 @@ export class ClaudeSession {
         Object.assign(this.launch, {
           tools: [], settingSources: [], allowDangerouslySkipPermissions: false,
           ...(!this.borrowed.server && { persistSession: false }),
-          allowedTools: [...CONTROLLER_TOOLS, ...(this.borrowed.names ?? []).map(name => `mcp__${name}__*`)], permissionMode: 'dontAsk',
+          allowedTools: [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`, ...(this.borrowed.names ?? []).map(name => `mcp__${name}__*`)], permissionMode: 'dontAsk',
           extraArgs: { ...this.launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null },
         });
         delete this.launch.additionalDirectories;
@@ -624,7 +628,7 @@ export class ClaudeSession {
   permission(toolName, input, { signal, ...context }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve(denied);
     if (this.borrowed) {
-      const allowed = CONTROLLER_TOOLS.has(toolName) || this.borrowed.names?.some(name => toolName.startsWith(`mcp__${name}__`));
+      const allowed = toolName.startsWith(CONTROLLER_PREFIX) || this.borrowed.names?.some(name => toolName.startsWith(`mcp__${name}__`));
       return Promise.resolve(allowed ? { behavior: 'allow', updatedInput: input } : denied);
     }
     // A subagent's request opens no turn of Claude's own while a compaction Coda asked for goes (receive).
