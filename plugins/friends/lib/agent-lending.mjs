@@ -256,9 +256,10 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   async function grant({ machine, subject, agent, label = '', quota, shareQuota, grant: id } = {}, entrance) {
     if (stopped) throw fail('interrupted', '好友网关已停止');
     if (!ready) throw fail('service_unavailable', down ? `好友桥没能启动（${message(down)}），现在不能授出` : '好友桥还在启动，稍后再授');
-    const recipient = subject === undefined ? { kind: 'machine', key: machine } : subject;
-    if (!agentSubjectOk(recipient) || subject !== undefined && machine !== undefined)
-      throw fail('invalid_input', '请选择好友根身份或一台好友机器');
+    if (machine !== undefined || subject === undefined || subject?.kind === 'machine')
+      throw fail('invalid_input', 'Agent 授权只能授给已认证的好友身份，不支持按单台机器授出');
+    if (!agentSubjectOk(subject) || subject.kind !== 'rootAuthor')
+      throw fail('invalid_input', 'subject 须是 { kind: "rootAuthor", key } 形式的好友根身份');
     if (!agentLabelOk(label)) throw fail('invalid_input', '展示名最多 120 个字符，且不能包含换行或控制字符');
     validateQuota(quota);
     validateShareQuota(shareQuota);
@@ -271,7 +272,6 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     if (friendMcp && !await runtime()) throw fail('service_unavailable', '请在出借机更新 Claude 插件并确认它已启动');
     if (isLocalCodex(record)) {
       if (!lendsCodex(record)) throw fail('invalid_input', 'Codex 只能在 macOS 的出借端借出');
-      if (recipient.kind !== 'rootAuthor') throw fail('invalid_input', 'Codex 隔离运行时需要已互认的好友根身份');
     } else if (!friendMcp && !lendable(record)) {
       if (isLocalAntigravity(record)) throw fail('invalid_input', `Antigravity 只能在 macOS 的出借端借出，本机是 ${platform}`);
       throw fail('invalid_input', '好友 Agent 授权只支持本机的 Claude、Antigravity 和 Codex');
@@ -280,14 +280,13 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const me = await identity();
     if (!isAuthor(me.machine)) throw fail('invalid_state', '读不出本机的机器钥匙，不能授权');
     const bound = entrance
-      ? recipient.kind === 'rootAuthor' && (await coda.query({ kind: BRIDGE, id: entrance.id }, 'bound-root', { rootAuthor: recipient.key })).bound
-      : (recipient.kind === 'machine' ? me.bound : me.roots).has(recipient.key);
+      ? (await coda.query({ kind: BRIDGE, id: entrance.id }, 'bound-root', { rootAuthor: subject.key })).bound
+      : me.roots.has(subject.key);
     if (!bound)
       throw fail('invalid_input', '授权对象须是已互认的好友身份');
     const { entry } = await store.addAgentGrant({ id, holder: { machine: me.machine },
-      ...(subject === undefined && !label.trim() && !quota && !shareQuota ? { grantee: machine } : { subject: recipient, label: label.trim() }),
-      agent, createdAt: now(), friendMcp, quota: quota ?? undefined, shareQuota });
-    await syncCatalog(recipient);
+      subject, label: label.trim(), agent, createdAt: now(), friendMcp, quota: quota ?? undefined, shareQuota });
+    await syncCatalog(subject);
     await syncSpace();
     return describe(entry);
   }

@@ -64,7 +64,7 @@ test('the lend form has the share-quota box off by default, submits it on grant,
   const box = () => page.all(n => n.tag === 'input' && n.attrs.type === 'checkbox', picker)[0];
   const label = () => page.all(n => n.attrs['aria-label'] === '展示名', picker)[0];
   const submit = () => page.all(n => n.tag === 'form', picker)[0].fire('submit', { preventDefault() {} });
-  const choose = async () => { page.button('授出…').fire('click'); page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes('TA 名下的机器'), picker)[0].fire('click'); };
+  const choose = async () => { page.button('授出…').fire('click'); page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes('出借机：A'), picker)[0].fire('click'); };
 
   await choose();
   assert.equal(picker.hidden, false, 'the new grant form is visible');
