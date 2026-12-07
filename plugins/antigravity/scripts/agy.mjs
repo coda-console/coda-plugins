@@ -2,7 +2,9 @@
 // and the plugin's scripts run. Null when it did not (no variable, not JSON, no such entry), which a record says as "not
 // installed". Nothing here looks for one.
 import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 export function agyTool(env = process.env) {
   let path;
@@ -46,13 +48,14 @@ export function reading(binary, deadline, { ask = asked, report = usageReport, n
 
 // Whether the Antigravity CLI has a login on this machine: its credentials entry (service `gemini`, account `antigravity`)
 // is in the keychain, asked for the entry alone, never its secret. macOS: `security`; Linux: the Secret Service through
-// `secret-tool` (the entry's attributes are what go-keyring writes: not tried on a real machine), where the CLI's file
-// fallback for a machine without one is not looked for. True or false for what the keychain answers: on Linux, no
+// `secret-tool` (the entry's attributes are what go-keyring writes: not tried on a real machine), after the CLI's own token
+// file under the home (`.gemini/antigravity-cli/antigravity-oauth-token`, non-empty, never read), which alone is a login.
+// True or false for what the keychain answers: on Linux, no
 // `secret-tool`, or one that exits 1 saying nothing (its answer for no entry) is not signed in. An error for a keychain that
 // cannot be asked (macOS: any other answer than found or not found; Linux: `secret-tool` timing out, killed, failing to
 // start, or failing with a message, as for a Secret Service it cannot reach, which it also exits 1 for), which fails the
 // reading rather than showing a sign-out.
-export function signedIn(platform = process.platform, run = spawnSync) {
+export function signedIn(platform = process.platform, run = spawnSync, { homeDir = homedir(), stat = statSync } = {}) {
   if (platform === 'darwin') {
     const ran = run('security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'], timeout: 10_000 });
     // 44 is `security`'s errSecItemNotFound.
@@ -61,6 +64,10 @@ export function signedIn(platform = process.platform, run = spawnSync) {
     throw new Error(`读不了钥匙串：${`${ran.stderr ?? ''}`.trim().split('\n')[0] || ran.error?.code || ran.signal || ran.status}`);
   }
   if (platform === 'linux') {
+    try {
+      const info = stat(join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
+      if (info.isFile() && info.size > 0) return true;
+    } catch {}
     const ran = run('secret-tool', ['lookup', 'service', 'gemini', 'username', 'antigravity'], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'], timeout: 10_000 });
     if (ran.error?.code === 'ENOENT') return false;
     if (ran.status === 0) return true;

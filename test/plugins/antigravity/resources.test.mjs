@@ -17,24 +17,40 @@ import { pluginDir } from '../plugin.mjs';
 const record = async env => (await resourceRecords(pluginDir('antigravity'), { env }))[0];
 const keychain = process.platform === 'darwin' ? 'security' : 'secret-tool';
 
-test('a login is the keychain entry being there; a keychain that cannot be asked is not a sign-out', () => {
-  const asked = [];
+test('a login is the keychain entry being there; a keychain that cannot be asked is not a sign-out', async t => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'coda-antigravity-home-'));
+  t.after(() => rm(homeDir, { recursive: true, force: true }));
+  const asked = [], linux = run => signedIn('linux', run, { homeDir });
   const answer = status => (command, args, options) => { asked.push([command, args, options.stdio]); return { status, stderr: 'SecKeychainSearchCopyNext: boom\nmore' }; };
   assert.equal(signedIn('darwin', answer(0)), true);
   assert.equal(signedIn('darwin', answer(44)), false);
   assert.throws(() => signedIn('darwin', answer(36)), /读不了钥匙串：SecKeychainSearchCopyNext: boom/);
-  assert.equal(signedIn('linux', answer(0)), true);
+  assert.equal(linux(answer(0)), true);
   // `secret-tool lookup` exits 1 for no entry, saying nothing, and also for a query that failed, saying why.
-  assert.equal(signedIn('linux', () => ({ status: 1, stderr: '' })), false);
-  assert.throws(() => signedIn('linux', () => ({ status: 1, stderr: 'secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY\n' })), /读不了 Secret Service：secret-tool: Cannot autolaunch D-Bus/);
-  assert.throws(() => signedIn('linux', () => ({ status: 2, stderr: '' })), /读不了 Secret Service：2/);
+  assert.equal(linux(() => ({ status: 1, stderr: '' })), false);
+  assert.throws(() => linux(() => ({ status: 1, stderr: 'secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY\n' })), /读不了 Secret Service：secret-tool: Cannot autolaunch D-Bus/);
+  assert.throws(() => linux(() => ({ status: 2, stderr: '' })), /读不了 Secret Service：2/);
   // No `secret-tool` is not signed in; one that cannot answer (killed, timed out, failing to start) is no answer.
-  assert.equal(signedIn('linux', () => ({ status: null, error: Object.assign(new Error('spawn secret-tool ENOENT'), { code: 'ENOENT' }) })), false);
-  assert.throws(() => signedIn('linux', () => ({ status: null, signal: 'SIGKILL' })), /读不了 Secret Service：SIGKILL/);
-  assert.throws(() => signedIn('linux', () => ({ status: null, error: Object.assign(new Error('spawn secret-tool EACCES'), { code: 'EACCES' }) })), /读不了 Secret Service：EACCES/);
+  assert.equal(linux(() => ({ status: null, error: Object.assign(new Error('spawn secret-tool ENOENT'), { code: 'ENOENT' }) })), false);
+  assert.throws(() => linux(() => ({ status: null, signal: 'SIGKILL' })), /读不了 Secret Service：SIGKILL/);
+  assert.throws(() => linux(() => ({ status: null, error: Object.assign(new Error('spawn secret-tool EACCES'), { code: 'EACCES' }) })), /读不了 Secret Service：EACCES/);
   // A timeout as spawnSync reports it, from a real process that outlasts it.
-  assert.throws(() => signedIn('linux', (command, args, options) => spawnSync('sleep', ['5'], { ...options, timeout: 100 })), /读不了 Secret Service：ETIMEDOUT/);
+  assert.throws(() => linux((command, args, options) => spawnSync('sleep', ['5'], { ...options, timeout: 100 })), /读不了 Secret Service：ETIMEDOUT/);
   assert.equal(signedIn('win32', answer(0)), false);
+  // The CLI's token file under the home is a login on its own, with no `secret-tool` to ask; an empty one is not.
+  const none = () => { throw new Error('secret-tool must not be needed'); };
+  const noTool = () => ({ status: null, error: Object.assign(new Error('spawn secret-tool ENOENT'), { code: 'ENOENT' }) });
+  const file = join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  await mkdir(join(homeDir, '.gemini', 'antigravity-cli'), { recursive: true });
+  await writeFile(file, '');
+  assert.equal(linux(noTool), false);
+  await writeFile(file, 'secret that is never read');
+  assert.equal(linux(none), true);
+  // A token path that is a directory is not a login.
+  await rm(file);
+  await mkdir(file);
+  assert.equal(linux(noTool), false);
+  assert.equal(signedIn('darwin', answer(44), { homeDir }), false);
   // The entry alone is asked for: no `-w` or `-g` (which print the secret), and the output goes nowhere.
   assert.deepEqual(asked[0], ['security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'], ['ignore', 'ignore', 'pipe']]);
   assert.deepEqual(asked.find(a => a[0] === 'secret-tool'), ['secret-tool', ['lookup', 'service', 'gemini', 'username', 'antigravity'], ['ignore', 'ignore', 'pipe']]);

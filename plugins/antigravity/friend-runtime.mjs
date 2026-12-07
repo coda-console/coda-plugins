@@ -1,9 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -26,6 +27,7 @@ const methods = new Set(['initialize', 'session/new', 'session/resume', 'session
 const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 const exec = promisify(execFile);
+const supported = platform => platform === 'darwin' || platform === 'linux';
 let dispose;
 
 export function signIn(text) {
@@ -92,7 +94,7 @@ export async function activate(coda, { launch = start } = {}) {
     await rm(join(root, 'friend-sessions', grant), { recursive: true, force: true });
     return {};
   });
-  const runtime = process.platform === 'darwin' && await registerRuntime(coda, {
+  const runtime = supported(process.platform) && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
     discoverCatalog: signal => discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal),
   });
@@ -254,14 +256,24 @@ async function boundAgy(coda, signal) {
   return JSON.parse(output);
 }
 
-async function readLogin(signal) {
-  const { stdout } = await exec('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'],
-    { timeout: 5000, maxBuffer: MAX_BYTES, signal });
-  return signIn(stdout);
+// The CLI's own token file, read from the lender's home (never the friend session's private one).
+const fileLogin = async (homeDir, read) => signIn(await read(join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8').catch(() => null));
+
+export async function readLogin(signal, { platform = process.platform, homeDir = homedir(), run = exec, readFile: read = readFile } = {}) {
+  const ask = async (command, args) => signIn((await run(command, args, { timeout: 5000, maxBuffer: MAX_BYTES, signal })).stdout);
+  if (platform === 'darwin') {
+    return await ask('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w']).catch(() => null)
+      ?? await fileLogin(homeDir, read);
+  }
+  if (platform === 'linux') {
+    return await fileLogin(homeDir, read)
+      ?? await ask('secret-tool', ['lookup', 'service', 'gemini', 'username', 'antigravity']).catch(() => null);
+  }
+  return null;
 }
 
-export async function start(run, { executable, login = readLogin, spawnAgent = spawn }) {
-  if (process.platform !== 'darwin') throw new Error('Antigravity 只能在 macOS 的出借端借出');
+export async function start(run, { executable, login = readLogin, spawnAgent = spawn, platform = process.platform }) {
+  if (!supported(platform)) throw new Error('Antigravity 只能在 macOS 或 Linux 的出借端借出');
   const binary = await executable(run.signal);
   if (!binary) throw new Error('出借机没有可用的 Antigravity CLI');
   const agy = await realpath(binary).catch(() => { throw new Error('出借机没有可用的 Antigravity CLI'); });
@@ -271,7 +283,6 @@ export async function start(run, { executable, login = readLogin, spawnAgent = s
   if (!run.catalog) run.workspaceTools.push(...(await run.discover()).filter(name => name.startsWith('workspace__')));
   run.signal.throwIfAborted();
   await mkdir(run.directory, { recursive: true, mode: 0o700 });
-  // Seatbelt matches canonical paths, including when the state root starts with /var.
   const directory = await realpath(run.directory);
   const scratch = await mkdtemp(join(directory, 'process-'));
   run.scratch = scratch;
@@ -304,25 +315,7 @@ export async function start(run, { executable, login = readLogin, spawnAgent = s
   run.cwd = cwd;
   run.signal.throwIfAborted();
 
-  const readable = [agy, node, shim], writable = [scratch, home];
-  const parents = new Set([cwd]);
-  for (const path of [...readable, ...writable, cwd])
-    for (let parent = dirname(path); ; parent = dirname(parent)) {
-      parents.add(parent);
-      if (dirname(parent) === parent) break;
-    }
-  const paths = list => list.map(path => `(subpath ${JSON.stringify(path)})`).join(' ');
-  const profile = [
-    '(version 1)', '(deny default)', '(import "system.sb")', '(allow process-fork)',
-    '(allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/private/etc") (subpath "/private/var/select"))',
-    `(allow file-read-metadata ${[...parents].map(path => `(literal ${JSON.stringify(path)})`).join(' ')})`,
-    `(allow file-read* process-exec* file-map-executable ${paths(readable)})`,
-    `(allow file-read* file-write* ${paths(writable)})`,
-    `(allow file-read* (literal ${JSON.stringify(cwd)}))`,
-    '(system-network)', '(allow network-outbound)', '(allow network-inbound (local tcp "localhost:*"))',
-  ].join('\n');
-  const child = spawnAgent('/usr/bin/sandbox-exec', ['-p', profile, agy, 'acp', '--agent', preset,
-    '--disable-telemetry', '--dangerously-skip-permissions'], {
+  const child = spawnAgent(agy, ['acp', '--agent', preset, '--disable-telemetry', '--dangerously-skip-permissions'], {
     cwd, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
     env: { HOME: home, TMPDIR: scratch, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8',
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },

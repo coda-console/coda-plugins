@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, writeFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
-import { activate, deactivate, openRun, signIn, start } from '../../../plugins/antigravity/friend-runtime.mjs';
+import { activate, deactivate, openRun, readLogin, signIn, start } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
@@ -222,14 +222,17 @@ function page(backend, cursor) {
 }
 
 // The Core isolated entry (agent/isolated-entry.mjs) opens its run with `core: true` and forwards to Core's callback.
-async function coreBackend(t, backend) {
+async function coreBackend(t, backend, { platform = 'darwin', spawnAgent } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'agy-core-workspace-'));
-  t.mock.property(process, 'platform', 'darwin');
+  t.mock.property(process, 'platform', platform);
   const stop = new AbortController();
   const native = await openRun({ directory: dir, stop, signal: stop.signal, core: true,
     executable: () => process.execPath,
     launch: run => start(run, { executable: () => process.execPath, login: async () => fixtureToken,
-      spawnAgent: (_command, _args, options) => spawn(process.execPath, [fileURLToPath(new URL('shim-agent.mjs', import.meta.url))], options) }),
+      spawnAgent: (command, args, options) => {
+        spawnAgent?.(command, args, options);
+        return spawn(process.execPath, [fileURLToPath(new URL('shim-agent.mjs', import.meta.url))], options);
+      } }),
     forward: async payload => {
       const message = JSON.parse(JSON.parse(payload).body);
       const result = message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } }
@@ -246,6 +249,8 @@ async function coreBackend(t, backend) {
       if (value.id === id) return value;
     }
   };
+  call.dir = dir;
+  call.end = async () => { stop.abort(); await native.done; };
   call.shim = async () => {
     const file = join(dir, 'home', 'shim.json');
     for (let n = 0; n < 100 && !existsSync(file); n++) await delay(20);
@@ -290,8 +295,87 @@ test('the Core isolated entry is never ready when the project machine lists no `
   assert.equal(refused.error.code, -32602);
 });
 
+for (const platform of ['darwin', 'linux']) test(`on ${platform} agy is started directly, without an OS sandbox, in a private home, and its token is cleaned up`, async t => {
+  const launched = [];
+  const call = await coreBackend(t, toolNames, { platform, spawnAgent: (command, args, options) => launched.push({ command, args, options }) });
+  await call(1, 'initialize', { protocolVersion: 1 });
+  assert.equal(launched.length, 1);
+  const [{ command, args, options }] = launched;
+  const directory = await realpath(call.dir);
+  assert.equal(command, await realpath(process.execPath));
+  assert.deepEqual(args, ['acp', '--agent', 'coda-friend', '--disable-telemetry', '--dangerously-skip-permissions']);
+  assert.equal(options.cwd, join(directory, 'workspace'));
+  assert.equal(options.detached, true);
+  assert.deepEqual(options.stdio, ['pipe', 'pipe', 'ignore']);
+  assert.match(options.env.TMPDIR, new RegExp(`^${directory}/process-`));
+  assert.deepEqual({ ...options.env, TMPDIR: undefined }, { HOME: join(directory, 'home'), TMPDIR: undefined, PATH: '/usr/bin:/bin',
+    LANG: 'en_US.UTF-8', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+  assert.deepEqual(await readdir(options.cwd), []);
+  const config = join(options.env.HOME, '.gemini', 'config');
+  const preset = await readFile(join(config, 'agents', 'coda-friend', 'agent.md'), 'utf8');
+  assert.match(preset, /^tools: \[\]$/m);
+  assert.match(preset, /^inheritCustomizations: false$/m);
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(join(config, 'mcp_config.json'), 'utf8')).mcpServers), ['workspace']);
+  const data = join(options.env.HOME, '.gemini', 'antigravity-cli');
+  const token = join(data, 'antigravity-oauth-token');
+  assert.equal(await readFile(token, 'utf8'), fixtureToken);
+  assert.equal((await stat(token)).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await readFile(join(data, 'settings.json'), 'utf8')), { disableTelemetry: true });
+  await call.end();
+  assert.equal(existsSync(token), false);
+  assert.equal(existsSync(options.env.TMPDIR), false);
+});
+
+test('start only lends on macOS or Linux', async () => {
+  const run = { signal: new AbortController().signal };
+  await assert.rejects(start(run, { platform: 'win32', executable: () => process.execPath, login: async () => fixtureToken }),
+    { message: 'Antigravity 只能在 macOS 或 Linux 的出借端借出' });
+});
+
+// A home with the CLI's token file as the lender's own (never the friend session's private home).
+async function loginHome(t, token) {
+  const home = await mkdtemp(join(tmpdir(), 'agy-login-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  if (token !== undefined) {
+    await mkdir(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), token);
+  }
+  return home;
+}
+const keychainToken = JSON.stringify({ token: { refresh_token: 'keychain-only' }, auth_method: 'oauth-personal' });
+const answer = (calls, stdout) => async (command, args) => {
+  calls.push([command, ...args]);
+  if (stdout === undefined) throw new Error('not found');
+  return { stdout };
+};
+
+test('on Linux the login is the token file first, then the Secret Service', async t => {
+  const calls = [];
+  const signal = new AbortController().signal;
+  assert.equal(await readLogin(signal, { platform: 'linux', homeDir: await loginHome(t, fixtureToken), run: answer(calls, keychainToken) }), fixtureToken);
+  assert.deepEqual(calls, []);
+  // A missing or invalid file falls back to `secret-tool`.
+  for (const token of [undefined, '{"token":"x"}']) {
+    calls.length = 0;
+    assert.equal(await readLogin(signal, { platform: 'linux', homeDir: await loginHome(t, token), run: answer(calls, keychainToken) }), keychainToken);
+    assert.deepEqual(calls, [['secret-tool', 'lookup', 'service', 'gemini', 'username', 'antigravity']]);
+  }
+  assert.equal(await readLogin(signal, { platform: 'linux', homeDir: await loginHome(t), run: answer([], undefined) }), null);
+});
+
+test('on macOS the login is the keychain first, then the token file', async t => {
+  const calls = [];
+  const signal = new AbortController().signal;
+  assert.equal(await readLogin(signal, { platform: 'darwin', homeDir: await loginHome(t, fixtureToken), run: answer(calls, keychainToken) }), keychainToken);
+  assert.deepEqual(calls, [['/usr/bin/security', 'find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w']]);
+  assert.equal(await readLogin(signal, { platform: 'darwin', homeDir: await loginHome(t, fixtureToken), run: answer([], undefined) }), fixtureToken);
+  assert.equal(await readLogin(signal, { platform: 'darwin', homeDir: await loginHome(t, fixtureToken), run: answer([], 'not a login') }), fixtureToken);
+  assert.equal(await readLogin(signal, { platform: 'darwin', homeDir: await loginHome(t), run: answer([], undefined) }), null);
+  assert.equal(await readLogin(signal, { platform: 'win32', homeDir: await loginHome(t, fixtureToken), run: answer([], keychainToken) }), null);
+});
+
 test('the actual restricted agy discovers controller tools, rejects built-ins, and resumes', {
-  skip: process.platform !== 'darwin' || !agy,
+  skip: !['darwin', 'linux'].includes(process.platform) || !agy,
   timeout: 20000,
 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-runtime-'));

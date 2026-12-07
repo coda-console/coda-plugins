@@ -195,7 +195,7 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把 Agent 借给好友
 
-需要 Coda API Level 57。好友详情的「共享」→「借给 TA 的 Agent」列出本机和同空间可出借的 Claude SDK 与 Antigravity，按原生资源记录 UUID 选择。每条记录须有提供插件发布的隔离运行时绑定。Antigravity 出借机须运行 macOS。模型登录凭据留在资源持有机。
+需要 Coda API Level 57。好友详情的「共享」→「借给 TA 的 Agent」列出本机和同空间可出借的 Claude SDK 与 Antigravity，按原生资源记录 UUID 选择。每条记录须有提供插件发布的隔离运行时绑定。Antigravity 出借机须运行 macOS 或 Linux。模型登录凭据留在资源持有机。
 
 - **授出与管理**。Friends 0.30.0 起，新授权只授给已认证的好友根身份（`rootAuthor`），不再支持按单台好友机器新建；对方尚未完成身份认证时选择器提示暂无法借出。选择器每个可出借 Agent 只出现一次，先本机、再按出借机名与 Agent 名排序，副标题写「出借机：<机器名>」。可设置展示名、轮次时间窗和上限，或在行尾修改、撤销。资源持有机保存授权和参与者绑定，使用稳定的授权 UUID 和资源 UUID 定位。空间目录只同步发现用的摘要，详情与写入由持有机处理。
 - **命令**。用 `coda self agents.targets` 列资源，`coda self agents.list` 读授权。授出用 `coda self agents.grant '{"agent":"<资源 UUID>","subject":{"kind":"rootAuthor","key":"ed25519:…"},"label":"审阅"}'`。跨机修改和撤销用 `agents.edit` 和 `agents.revoke`，传列表项的 `agent`、`grant` 与 `holder`。传 `machine` 或 `subject.kind` 为 `machine` 会以 `invalid_input` 拒绝。升级前已存的单机授权保持原样（不会被改成根身份授权）：列表里标「旧版单机授权」，仍可修改、撤销，解绑该好友机器时自动撤销。
