@@ -2658,6 +2658,102 @@ test('a received proxy row with its split fields styles only the friend part of 
   assert.deepEqual(theirs.map(one => styled(page, one)), [[['sakura #6666', 'silver']], [['sakura #8888', 'gold']], [], [['xs #1234', 'standard']]]);
 });
 
+test('the lend picker lists each Agent once for the friend root, local first then by lender machine and name; a friend without a certified identity gets a notice instead', async t => {
+  const FM = `ed25519:${'4a'.repeat(32)}`, FM2 = `ed25519:${'4b'.repeat(32)}`;
+  const targets = [{ id: 'cccccccc-1', title: 'Codex' }, { id: 'rrrrrrr2-2', title: 'Claude', holder: 'h', machineName: 'Studio' }, { id: 'aaaaaaaa-3', title: 'Antigravity' },
+    { id: 'rrrrrrr1-4', title: 'Claude', holder: 'h', machineName: 'Studio' }, { id: 'bbbbbbbb-5', title: 'Claude' }, { id: 'rrrrrrr3-6', title: 'Antigravity', holder: 'h2', machineName: 'Attic' }];
+  const lendTo = async certified => {
+    const { page, log } = await open(t, { share: { 'agents.list': () => ({ grants: [] }), 'agents.targets': () => targets } });
+    log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio', certified }, { node: 'n2', author: FRIEND, bound: true, machine: FM2, peerNode: 'laptop', certified }] }));
+    await flush();
+    tiles(page)[0].fire('click');
+    await flush();
+    page.button('授出…').fire('click');
+    const picker = scrims(page)[2];
+    return { page, picker, picks: () => page.all(n => n.tag === 'button' && cls(n) === 'pick', picker) };
+  };
+  const unsure = await lendTo(false);
+  assert.equal(unsure.picks().length, 0);
+  assert.ok(unsure.picker.textContent.includes('对方尚未完成身份认证，暂无法借出 Agent。'));
+  assert.ok(!unsure.picker.textContent.includes('studio') && !unsure.picker.textContent.includes('laptop'));
+  const { page, picker, picks } = await lendTo(true);
+  assert.deepEqual(picks().map(one => one.textContent), ['Antigravity出借机：A', 'Claude出借机：A', 'Codex出借机：A',
+    'Antigravity出借机：Attic', 'Claude · rrrrrrr1出借机：Studio', 'Claude · rrrrrrr2出借机：Studio']);
+  assert.ok(!picker.textContent.includes('studio') && !picker.textContent.includes('laptop') && !picker.textContent.includes('TA 名下的机器'));
+  picks()[2].fire('click');
+  assert.equal(page.all(n => cls(n) === 'target-box', picker)[0].textContent, 'Codex出借机：A');
+});
+
+test('a friend row without an author opens the lend picker straight from its real detail and is told it is not certified', async t => {
+  const { page, log } = await open(t, { share: { 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [{ id: 'agent-claude', title: 'Claude' }] } });
+  log.watches[0].cb(accord({ friends: [{ node: 'qing-mac', bound: false, updatedAt: 1 }] }));
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const lend = page.button('授出…');
+  assert.ok(lend && !('disabled' in lend.attrs && lend.attrs.disabled), 'the button is not locked while there is no author');
+  lend.fire('click');
+  const picker = scrims(page)[2];
+  assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'pick', picker).length, 0);
+  assert.ok(picker.textContent.includes('对方尚未完成身份认证，暂无法借出 Agent。'));
+});
+
+test('a friend with an author but no certified identity opens the lend picker with the notice even when the agent list could not be read', async t => {
+  const FM = `ed25519:${'4a'.repeat(32)}`;
+  const { page, log } = await open(t, { share: { 'agents.list': () => { throw new Error('读不出来'); }, 'agents.targets': () => { throw new Error('读不出来'); } } });
+  log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio', certified: false }] }));
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const lend = page.button('授出…');
+  assert.ok(lend && !lend.attrs.disabled, 'the button is not locked');
+  lend.fire('click');
+  const picker = scrims(page)[2];
+  assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'pick', picker).length, 0);
+  assert.ok(picker.textContent.includes('对方尚未完成身份认证，暂无法借出 Agent。'));
+});
+
+test('a lent row keeps its lender and legacy marker when it also carries an error, and a cross-machine grant whose Agent left the candidates is not named after this machine', async t => {
+  const FM = `ed25519:${'4a'.repeat(32)}`;
+  const { page, log } = await open(t, { share: { 'agents.targets': () => [], 'agents.list': () => ({ grants: [
+    { grant: 'l1', machine: FM, agent: 'agent-claude', createdAt: 1, status: 'catalog_pending', catalogError: 'Accord 暂时不可用' },
+    { grant: 'l2', agent: 'agent-gone', holder: 'abcdef012345', createdAt: 1, status: 'available', subject: { kind: 'rootAuthor', key: FRIEND }, label: '' },
+    { grant: 'l3', agent: 'agent-gone', holder: 'a', createdAt: 1, status: 'available', subject: { kind: 'rootAuthor', key: FRIEND } }] }) } });
+  log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio', certified: true }] }));
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const rows = listRows(page, scrims(page)[0]);
+  assert.match(rows[0].textContent, /出借机：A · 旧版单机授权（studio）/);
+  assert.match(rows[0].textContent, /Accord 暂时不可用/);
+  assert.ok(rows[1].textContent.includes('出借机：abcdef01') && !rows[1].textContent.includes('出借机：A'), 'an unknown lender is not this machine');
+  assert.ok(rows[2].textContent.includes('Agent · A'), 'a holder that is a known member is named by it');
+});
+
+test('a stored machine grant stays listed marked as an old single-machine grant, its edit form says so, and it can still be revoked', async t => {
+  const FM = `ed25519:${'4a'.repeat(32)}`;
+  let listed = [{ grant: 'l1', machine: FM, agent: 'agent-claude', createdAt: 1, status: 'available' }];
+  const { page, log } = await open(t, { share: { 'agents.list': () => ({ grants: listed }), 'agents.targets': () => [{ id: 'agent-claude', title: 'Claude' }],
+    'agents.revoke': msg => ({ grant: msg.grant, machine: FM, agent: 'agent-claude', createdAt: 1, status: 'revoked', revokedAt: 3 }) } });
+  log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio', certified: true }] }));
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const [detail, , picker] = scrims(page);
+  const rows = () => listRows(page, detail);
+  assert.equal(rows().length, 1);
+  assert.match(rows()[0].textContent, /Claude · A.*出借机：A · 旧版单机授权（studio）/);
+  kebabOf(page, rows()[0]).fire('click');
+  page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('修改展示名'), detail)[0].fire('click');
+  assert.equal(page.all(n => cls(n) === 'target-box', picker)[0].textContent, 'Claude出借机：A · 旧版单机授权（studio）');
+  picker.hidden = true;
+  kebabOf(page, rows()[0]).fire('click');
+  page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('撤销'), detail)[0].fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'agents.revoke').map(s => [s.msg.grant, s.machine]), [['l1', 'a']]);
+  assert.equal(sentOf(log, 'agents.grant').length, 0, 'nothing is re-granted to the root');
+});
+
 test('the agents lent to the friend: each row says in use, catalog pending or cleanup unfinished from the module\'s list, with the reasons; in use goes as the list stops saying it; revoke from the menu, lend from the picker', async t => {
   const FM = `ed25519:${'4a'.repeat(32)}`, FM2 = `ed25519:${'4b'.repeat(32)}`, ELSE = `ed25519:${'4c'.repeat(32)}`, CLAUDE = 'agent-claude';
   const row = (grant, machine, over = {}) => ({ grant, machine, agent: CLAUDE, createdAt: 1, status: 'available', ...over });
@@ -2674,7 +2770,7 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   const rows = () => listRows(page, detail);
   // 别的好友机器的、撤了且清理完了的不列。
   assert.deepEqual(rows().map(one => badgeOf(page, one)), ['使用中', '目录待同步', '清理没完成']);
-  assert.match(rows()[0].textContent, /Claude · A · l1.*studio.*使用中/);
+  assert.match(rows()[0].textContent, /Claude · A · l1.*出借机：A · 旧版单机授权（studio）.*使用中/);
   assert.ok(rows()[1].textContent.includes('Claude · A · l2') && rows()[1].textContent.includes('Accord 暂时不可用'));
   assert.ok(rows()[2].textContent.includes('后端正在停止'));
   assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'kebab', rows()[2]).length, 0, 'a revoked row has nothing to press');
@@ -2690,11 +2786,13 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   await flush();
   assert.deepEqual(sentOf(log, 'agents.revoke').map(s => [s.msg.grant, s.machine]), [['l1', 'a']]);
   assert.deepEqual(rows().map(one => badgeOf(page, one)), ['目录待同步', '清理没完成']);
-  // 已有的机器授权仍可再授。选择根身份，填写并修改展示名。
+  // 存量的单机授权只留着看和撤；新授权只授给根身份，选择器每个 Agent 一张卡，不再列好友的机器。
   page.button('授出…').fire('click');
-  const choice = where => page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes(where), picker)[0];
-  assert.ok(choice('laptop') && !('disabled' in choice('laptop').attrs));
-  choice('TA 名下的机器').fire('click');
+  const picks = () => page.all(n => n.tag === 'button' && cls(n) === 'pick', picker);
+  assert.deepEqual(picks().map(one => one.textContent), ['Claude出借机：A']);
+  assert.ok(!picker.textContent.includes('laptop') && !picker.textContent.includes('TA 名下的机器'));
+  picks()[0].fire('click');
+  assert.equal(page.all(n => cls(n) === 'target-box', picker)[0].textContent, 'Claude出借机：A');
   const input = (name = '展示名') => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === name, picker)[0];
   const submit = () => page.all(n => n.tag === 'form', picker)[0].fire('submit', { preventDefault() {} });
   assert.equal(input().attrs.placeholder, 'Claude · A');
@@ -2722,5 +2820,6 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   await flush();
   assert.deepEqual(sentOf(log, 'agents.edit').map(s => [s.msg.grant, s.msg.label, s.machine]), [['l6', '', 'a']]);
   assert.equal(sentOf(log, 'agents.edit')[0].msg.quota, null);
-  assert.match(rows()[2].textContent, /Claude · A.*TA 名下的机器/);
+  assert.match(rows()[2].textContent, /Claude · A.*出借机：A/);
+  assert.ok(!rows()[2].textContent.includes('旧版单机授权') && !rows()[2].textContent.includes('TA 名下的机器'));
 });

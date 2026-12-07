@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.29.1",
+  "version": "0.30.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -343,7 +343,7 @@
       {
         "name": "friends/agent-bridge@1",
         "title": "借给好友的 Agent 的好友桥",
-        "description": "好友来访的兼容入口与同空间 Agent 授权管理。原生隔离运行时由持有机复查授权和额度。目录摘要仅供发现和管理。",
+        "description": "好友来访的兼容入口与同空间 Agent 授权管理。新建授权只按已认证的好友根身份授出；历史上的单机授权仍可列出与撤销。原生隔离运行时由持有机复查授权和额度。目录摘要仅供发现和管理。",
         "spec": { "type": "object", "properties": {"author": {"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}}, "additionalProperties": false },
         "status": { "type": "object", "properties": {
           "offers": { "type": "array", "items": { "type": "object", "properties": {
@@ -369,10 +369,11 @@
             "result": {"type":"object","properties":{"bound":{"type":"boolean"}},"required":["bound"],"additionalProperties":false}
           },
           "grant": {
+            "description": "新建 Agent 授权，只授给已认证的好友根身份（subject.kind 为 rootAuthor）；不再支持按单台好友机器新建，传 machine 的会被拒绝。",
             "input": { "type": "object", "properties": {
               "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
-              "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor","machine"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
+              "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
               "label": {"type":"string"},
               "quota": {"type":["object","null"]},
               "shareQuota": {"type":"boolean"}

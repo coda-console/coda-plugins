@@ -163,15 +163,25 @@ async function holder(t, net, { nativeOpen, nativeLaunch } = {}) {
     } };
   const gw = createGateway(coda, dir);
   await gw.start();
-  const startLending = () => createLending(coda, { store, runtimeGateway: () => NOWHERE, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin' });
+  const ticks = [];
+  const timers = { setInterval: fn => (ticks.push(fn), ticks.length), clearInterval() {} };
+  const startLending = () => createLending(coda, { store, runtimeGateway: () => NOWHERE, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: () => {}, platform: 'darwin', timers });
   let lending = startLending();
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
   await lending.start();
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   // H 的节点经它的通道身份可拨：来访者是哪台，宿主核过的身份就是哪台。
   net.channels.set('node:nh', { host, machine: H, bridge: bridge.id });
-  return { host, lending, lend, bridge, accord, self: lending.self, agents, store, dir,
+  return { host, lending, lend, bridge, accord, self: lending.self, agents, store, dir, tick: () => ticks.at(-1)(),
     async restart() { lending.stop(); lending = startLending(); await lending.start(); } };
+}
+
+// 新授权只授给根身份；这些旧隔离桥用例走的是升级前已落盘的单机授权，所以预置 grants.json 里的旧行，再让出借端补发目录。
+async function legacyGrant(h, net, machine, agent) {
+  const { entry } = await h.store.addAgentGrant({ holder: { machine: H }, grantee: machine, agent, createdAt: 0 });
+  h.tick();
+  await until(() => net.records.some(r => r.kind === KIND_AGENTS && r.author === H && r.audience.includes(machine) && r.body.agents.some(one => one.grant === entry.id)), '旧单机授权的目录');
+  return { grant: entry.id };
 }
 
 // 借用的一台 `me`：真实的社交网关与借用端网关；它的好友流开到网络里对应通道那台，以宿主核过的好友身份进去（那台给了 `base` 的，经真实 HTTP 到它）。
@@ -267,8 +277,8 @@ test('legacy isolated holder bridge with a fixture host: workspace round trips, 
     } });
     const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })]);
     const c = await borrower(t, net, C, [friendOf(H, { node: 'node:nh' })]);
-    const { grant } = await h.self['agents.grant']({ machine: B, agent: PRIMARY });
-    const { grant: otherGrant } = await h.self['agents.grant']({ machine: C, agent: PRIMARY });
+    const { grant } = await legacyGrant(h, net, B, PRIMARY);
+    const { grant: otherGrant } = await legacyGrant(h, net, C, PRIMARY);
     await Promise.all([b.gateway.refresh(), c.gateway.refresh()]);
     const [target] = (await b.runtimeCatalog()).targets, [otherTarget] = (await c.runtimeCatalog()).targets;
     const gateway = (await b.runtimeRecord()).id;
@@ -337,7 +347,7 @@ test('legacy isolated holder bridge with a fixture host: workspace round trips, 
     const borrowerConnection = b.opened.find(call => call.stream === 'runtime-out').params.connection;
     const bRecord = { kind: RUNTIME_GATEWAY, id: gateway };
     const write = id => ({ method: 'POST', body: '\n', search: `?target=${id}&connection=${borrowerConnection}` });
-    const { grant: secondGrant } = await h.self['agents.grant']({ machine: B, agent: AGY });
+    const { grant: secondGrant } = await legacyGrant(h, net, B, AGY);
     await b.gateway.refresh();
     const secondTarget = (await b.runtimeCatalog()).targets.find(one => one.id === targetId(H, `${secondGrant}\0${target.runtime.id}`));
     assert.ok(secondTarget);
@@ -492,7 +502,7 @@ test('legacy isolated holder bridge runs actual agy and returns the project work
     },
   }) });
   const b = await borrower(t, net, B, [friendOf(H, { node: 'node:nh' })]);
-  await h.self['agents.grant']({ machine: B, agent: PRIMARY });
+  await legacyGrant(h, net, B, PRIMARY);
   await b.gateway.refresh();
   const { targets: [target] } = await b.runtimeCatalog();
   const binding = { mode: 'remote-mcp', agent: target.agent, target: target.id,
