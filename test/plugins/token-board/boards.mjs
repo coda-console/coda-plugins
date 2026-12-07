@@ -6,7 +6,7 @@ export const A = `ed25519:${'a'.repeat(64)}`, B = `ed25519:${'b'.repeat(64)}`, C
 export const DAY = Date.UTC(2026, 10, 20);
 export const NOW = DAY + 4 * 3_600_000;
 export const X = { id: 'x', name: 'Mac' }, Y = { id: 'y', name: 'rig' };
-const DAY_KIND = 'coda/token-day', TODAY_KIND = 'coda/token-today';
+const DAY_KIND = 'coda/token-day', TODAY_KIND = 'coda/token-today', LENDING_KIND = 'coda/token-lending';
 
 export const bucket = (start, input) => ({ start, agent: 'claude', model: 'opus', input, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1 });
 
@@ -30,3 +30,11 @@ export const mirrorToday = (machine, author, sourceId, buckets, version = 1, now
 
 // 一台的价格记录：models 是 `{ 型号名: [input, output, cacheRead, cacheWrite] }`（美元每百万 Token）。
 export const pricesOf = (machine, models, { source = 'litellm', fetchedAt = NOW } = {}) => entry(machine, { record: 'prices', source, fetchedAt, models });
+
+// 借用：coda/token-lending v1 的记录体（rows 是 `[整点, 角色, 型号序号, input, output, cacheRead, cacheWrite, 回合]`）、本机记录、镜像记录，以及这台自己的 `lending` 记录。
+export const lendingBodyOf = (rows, { models = ['opus'], incomplete = false } = {}) => ({ v: 1, models, rows, incomplete });
+export const lendingUsageOf = (machine, { author, sourceId, rows, legacy = [], month = '2026-11', part = '', ...options }) =>
+  entry(machine, { record: 'usage', kind: LENDING_KIND, id: `${sourceId}/${month}${part}`, author, sourceId, legacy, body: lendingBodyOf(rows, options) });
+export const mirrorLending = (machine, author, sourceId, rows, { version = 1, month = '2026-11', part = '', body = lendingBodyOf(rows, {}) } = {}) =>
+  mirrorOf(machine, { author, kind: LENDING_KIND, id: `${sourceId}/${month}${part}`, version, body });
+export const lendingOf = (machine, body) => entry(machine, { record: 'lending', body });

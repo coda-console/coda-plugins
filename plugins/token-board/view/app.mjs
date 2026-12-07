@@ -2,8 +2,9 @@
 // 不带 machine 的 `coda.watch` 把视图里各台的记录都给了：本机用量、这台的状态、镜像来的好友记录；第一次 watch 给完才画第一屏，
 // 之后只在记录变化时重画（合到一帧）。时间窗按看页面这台设备的当地时间，用 rangeWindow 算；每次打开都从「今天」开始。
 // 「我」卡片与好友榜之间的趋势图是 summarize 给的累计 Token（`trend`），用 SVG 画；拖动时只改浮层和竖线，不重画页面。
-// 和好友之间的借用（summarize 的 `lending`）不单独成页：「我」卡片底部一行小字，榜单行展开后型号列表上方一块「借用」，型号明细的 Agent 一节里借用的部分单独成行；
-// 没有借用时这些都不出现，页面和没有借用时一样。合计不变：借来的轮次本来就记在用的人名下。
+// 页面顶上有三榜切换「消耗｜慈善｜乞讨」，默认消耗，三榜共用时间窗：消耗榜是上面这套（带趋势图）；慈善榜（借给别人多少，summarize 的 `charity`）与乞讨榜（从别人那里借了多少，`begging`）
+// 只有「我」卡片与好友榜，来自 coda/token-lending v1 的按型号汇总。借用不再有外层的块：人物展开直接是型号列表，点开型号后借用是型号下的子项（来自 summarize 的 `lending`，
+// 只有本机的明细；好友那边只有型号汇总）。借用的格子与 Agent 行对不齐时，不硬扣、不丢，单列「其中已确认借入」。合计不变：借来的轮次本来就记在用的人名下。
 // 页面没有分享开关（分享在插件设置里开关），最下面只写要人处理的提示；金额由各台的价格记录经 mergePrices 合成价格表后交给 summarize 折算。模型名等外来文字只经 textContent / 文本节点渲染，从不拼进 innerHTML。
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { summarize } from '../lib/merge.mjs';
@@ -16,6 +17,7 @@ const coda = window.coda;
 const root = document.getElementById('root');
 const KIND = 'token-board/usage@1';
 const RANGES = [{ id: 'today', label: '今天' }, { id: '7d', label: '近 7 天' }, { id: '30d', label: '近 30 天' }];
+const BOARDS = [{ id: 'usage', label: '消耗' }, { id: 'charity', label: '慈善' }, { id: 'begging', label: '乞讨' }];
 const PARTS = [['input', '输入'], ['output', '输出'], ['cacheRead', '缓存读'], ['cacheWrite', '缓存写']];
 const TOP_MODELS = 5;
 // 撤回没做完、又不是出错时，等的是什么。
@@ -24,9 +26,9 @@ const UNFINISHED = { needs_cert: '等代签证书续签', queued: '已排队，�
 let range = 'today';
 let ready = false, queued = false, loadError = null;
 let states = [], showAll = false, openError = null, prices = {}, highlight = null;
-let lending = null, friendTitles = new Map();   // 这个时间窗的借用（lib/lending.mjs 的 summarizeLending）与好友的展示名   // highlight：点中的榜单行的线（行的作者；没有榜单行时的本机线是 ME）
+let board = 'usage', lending = null, begging = null, friendTitles = new Map();   // 当前榜单；这个时间窗的借用（lib/lending.mjs 的 summarizeLending）、乞讨榜与好友的展示名   // highlight：点中的榜单行的线（行的作者；没有榜单行时的本机线是 ME）
 const records = new Map();   // `<持有方>\n<记录 ID>` → 目录条目
-const expanded = new Set();
+const expanded = new Set();   // 展开键都带榜单名：切榜互不串
 
 const SVG = 'http://www.w3.org/2000/svg';
 const build = (node, attrs, children) => {
@@ -92,28 +94,41 @@ function render() {
   const { from, to } = rangeWindow(range, Date.now());
   const all = [...records.values()];
   prices = mergePrices(all.filter(entry => entry.spec?.record === 'prices').map(entry => entry.spec));
-  const board = summarize(all, { from, to, prices, range });
-  states = board.states;
-  lending = board.lending;
-  // 好友的展示名：榜单上有的用榜单的（同一套去重），没上榜的（没分享）按借用里出现的好友另算。
-  const listed = new Map(board.board.entries.map(entry => [entry.author, entry.displayId]));
+  const summary = summarize(all, { from, to, prices, range });
+  states = summary.states;
+  lending = summary.lending;
+  begging = summary.begging;
+  // 好友的展示名：三榜上有的用榜单的（同一套去重），没上榜的（没分享）按借用里出现的好友另算。
+  const listed = new Map([...summary.board.entries, ...summary.charity.entries, ...summary.begging.entries].map(entry => [entry.author, entry.displayId]));
   const others = identityTitles([...lending.friends.keys()].filter(author => !listed.has(author)));
   friendTitles = new Map([...others, ...listed]);
-  selves = new Set(board.board.entries.filter(entry => entry.self).map(entry => entry.author));
-  const lines = trendLines(board);
-  root.replaceChildren(h('div', { class: 'page' }, [mine(board.mine), lines.length ? trendCard(board.trend, lines) : null, leaderboard(board.board, new Map(lines.map(line => [line.id, line.color]))), bottom()]));
+  selves = new Set(summary.board.entries.filter(entry => entry.self).map(entry => entry.author));
+  allLocal = new Set(summary.board.entries.filter(entry => entry.self && entry.allLocal).map(entry => entry.author));
+  const machines = summary.mine.machines;
+  let sections;
+  if (board === 'usage') {
+    const lines = trendLines(summary);
+    sections = [mine(summary.mine), lines.length ? trendCard(summary.trend, lines) : null, leaderboard(summary.board, new Map(lines.map(line => [line.id, line.color])))];
+  } else sections = [lendMine(summary[board].mine, machines), lendBoard(summary[board])];
+  root.replaceChildren(h('div', { class: 'page' }, [boardSwitch(), ...sections, bottom()]));
 }
 
+// 三榜切换：和顶栏的时间窗是两件事，放在页面最上面，三段平分一行，窄屏也不折；切榜清掉展开的「展开全部」与突出的线。
+const boardSwitch = () => h('div', { class: 'seg', role: 'group', 'aria-label': '榜单' }, BOARDS.map(({ id, label }) => h('button', {
+  class: id === board ? 'seg-btn on' : 'seg-btn', 'aria-pressed': id === board ? 'true' : 'false',
+  onclick: () => { if (id === board) return; board = id; showAll = false; highlight = null; render(); } }, label)));
+
+const mineTitle = (machines, text = '我') => h('h2', {}, machines.length ? `${text} · ${machines.join('、')}` : text);
 function mine(total) {
-  const body = !total.totalTokens && !total.turns ? h('p', { class: 'empty' }, `${rangeLabel()}没有用量`) : h('div', { class: 'card' },
+  // 没有用量的窗口里也可能有已确认借入的型号（借用与消耗跨时段错位）：提示照旧，下面仍给它们的入口，合计不变。
+  const body = !total.totalTokens && !total.turns ? [h('p', { class: 'empty' }, `${rangeLabel()}没有用量`), modelList([], 0, 'local', Infinity)] : h('div', { class: 'card' },
     h('div', { class: 'big num' }, tokens(total.totalTokens), h('small', {}, 'Token')),
     h('div', { class: 'sub' }, `${approx(total.cost)} 按 API 价 · ${count(total.turns)} 个回合`),
     stack(total),
     legend(total),
-    mineLending(),
     modelList(total.models, total.totalTokens, 'local', showAll ? Infinity : TOP_MODELS),
     unpriced(total));
-  return h('section', {}, h('h2', {}, total.machines.length ? `我 · ${total.machines.join('、')}` : '我'), body);
+  return h('section', {}, mineTitle(total.machines), body, lending?.incomplete ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
 }
 
 // ——— 趋势图 ———
@@ -203,24 +218,26 @@ const usedBy = (c, priced) => `${tokens(c.totalTokens)} · ${worth(c, priced)} �
 const section = (title, rows, priced) => h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, title), h('ul', { class: 'items' }, rows.map(([name, note, c]) => h('li', { class: 'bar-line' },
   h('span', { class: 'truncate' }, name), note ? h('span', { class: 'secondary truncate' }, note) : null, h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(c, priced))))));
 // 型号明细的 Agent 一节：借用的部分从它所在的 Agent 行里拆出来单独成行，两行合计等于原来的小计。
-// 「我」卡片（各台本机用量的合计，借来的轮次就在里面）拆出借来的；好友那一行拆出 TA 借我的（算在 TA 的合计里）。
-// 榜单上「我」那几行可能含别的身份、别的设备，借用对不上是哪个身份的，不拆。
+// 「我」卡片与只有一个本人身份时榜单上「我」那一行（各台本机用量的合计，借来的轮次就在里面）拆出借来的；好友那一行拆出 TA 借我的（算在 TA 的合计里）。
+// 榜单上「我」那几行含几个身份时借用对不上是哪个身份的，不拆。
+// 借入的格子留在它对上的 Agent 名下，借入来源紧随其下：「我」与单身份本人行（消耗全部来自本机、借用明细读全）掌握全部本机借入，余量标「自用」，否则标「未分解」；好友行只扣了本机确认的借自我，余量标「未分解」。没有借入的 Agent 照旧一行。
 // 只在原 Agent 行的每一项（四项 Token、回合、未计价 Token）都不少于借用格子时才拆，余下的就是原行减去借用，各项、金额、回合都对得回原小计；
-// 不够拆（好友的记录只留前几个 Agent，或用量桶与执行记录对不齐）的格子不列，原行原样留着。
+// 对不齐（时间槽偏差、Agent 缺失、好友的记录只留前几个 Agent）、或有整点跨过时间窗边界（partialBoundary，如半小时时区的午夜）的格子不扣、不丢，进 rest，在 Agent 一节下面单列「其中已确认借入」。
 const SPLIT = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'totalTokens', 'unpricedTokens'];
-function splitAgents(m, agents, scope) {
-  const cells = scope === 'local' ? (lending?.byModel.get(m.model) ?? []).filter(cell => cell.dir === 'in')
-    : selves.has(scope) ? [] : (lending?.byModel.get(m.model) ?? []).filter(cell => cell.dir === 'out' && cell.friend === scope);
-  const rows = agents.map(a => ({ ...a })), borrowed = [];
+function splitAgents(agents, cells) {
+  const groups = agents.map(a => ({ row: { ...a }, borrowed: [] })), rest = [];
   for (const cell of cells) {
-    const from = rows.find(a => a.agent === cell.agent && SPLIT.every(field => (a[field] ?? 0) >= (cell[field] ?? 0)));
-    if (!from) continue;
-    for (const field of SPLIT) from[field] = (from[field] ?? 0) - (cell[field] ?? 0);
-    from.cost = (from.cost ?? 0) - cell.cost;
-    borrowed.push(cell);
+    const from = !cell.partialBoundary && groups.find(({ row }) => row.agent === cell.agent && SPLIT.every(field => (row[field] ?? 0) >= (cell[field] ?? 0)));
+    if (!from) { rest.push(cell); continue; }
+    for (const field of SPLIT) from.row[field] = (from.row[field] ?? 0) - (cell[field] ?? 0);
+    from.row.cost = (from.row.cost ?? 0) - cell.cost;
+    from.borrowed.push(cell);
   }
-  return { rows: rows.filter(a => a.totalTokens > 0 || a.turns > 0), borrowed };
+  return { groups, rest };
 }
+// 这个范围（「我」卡片、榜单行）能不能对上本机的借用：「我」卡片与只有一个本人身份时的本人行可以。
+const isLocal = scope => scope === 'local' || (selves.size === 1 && selves.has(scope));
+const cellsOf = (model, test) => (lending?.byModel.get(model) ?? []).filter(test);
 function modelDetail(m, total, scope) {
   const cacheBase = m.input + m.cacheRead + m.cacheWrite;
   const priced = hasPrice(m.model), facts = [worth(m, priced), `${count(m.turns)} 回合`, total > 0 ? `占 ${percent((m.totalTokens / total) * 100)}` : null, m.cacheRead > 0 && cacheBase > 0 ? `缓存命中 ${percent((m.cacheRead / cacheBase) * 100)}` : null].filter(Boolean);
@@ -229,38 +246,50 @@ function modelDetail(m, total, scope) {
   return h('div', { class: 'mdetail' },
     shortModel(m.model) !== m.model ? h('div', { class: 'mid secondary selectable' }, shown(m.model)) : null,
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
-    agentSection(splitAgents(m, agents, scope), priced, scope),
+    ...borrowParts(m, agents, scope, priced),
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
     hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [shown(name), item.api ? (item.api !== name ? item.api : null) : direct ? '直连' : null, item]; }), priced) : null);
 }
+// 消耗榜上，这个时间窗里有已确认借入、却不在消耗型号列表里的型号（借用与消耗跨时段错位）：「我」与单身份本人行看本机借入，好友行看本机借给 TA 的与 TA 分享的借入。
+function borrowedOnly(models, scope) {
+  if (board !== 'usage') return [];
+  const local = isLocal(scope), friend = !local && !selves.has(scope);
+  if (!local && !friend) return [];
+  const names = new Set([...(lending?.byModel ?? [])].filter(([, cells]) => cells.some(cell => (local ? cell.dir === 'in' : cell.dir === 'out' && cell.friend === scope))).map(([name]) => name));
+  if (friend) for (const m of begging?.entries.find(e => e.author === scope)?.models ?? []) if (m.totalTokens > 0 || m.turns > 0) names.add(m.model);
+  return [...names].filter(name => !models.some(m => m.model === name)).sort();
+}
+// 只有借用记录的型号：列表末尾一行紧凑的入口，消耗写 0 并标「仅借用记录」，点开是「其中已确认借入」与来源；不改人物与「我」的合计、金额、回合与排名。
+function borrowedOnlyRow(name, scope) {
+  const key = `${board}|${scope}|${name}|borrowed`, open = expanded.has(key);
+  return h('li', {},
+    h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
+      h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(name))), h('span', { class: 'btag self' }, '仅借用记录'), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, '0'), h('span', { class: 'chev', 'aria-hidden': 'true' }))),
+    open ? h('div', { class: 'mdetail' }, shortModel(name) !== name ? h('div', { class: 'mid secondary selectable' }, shown(name)) : null, ...borrowParts({ model: name }, [], scope, hasPrice(name))) : null);
+}
 function modelList(models, total, scope, limit) {
-  if (!models?.length) return null;
+  const extra = borrowedOnly(models ?? [], scope);
+  if (!models?.length && !extra.length) return null;
   const rows = models.slice(0, limit).map(m => {
-    const fill = h('span', {}), key = `${scope}|${m.model}`, open = expanded.has(key);
+    const fill = h('span', {}), key = `${board}|${scope}|${m.model}`, open = expanded.has(key);
     fill.style.width = `${total ? Math.max(1, Math.round((m.totalTokens / total) * 100)) : 0}%`;
     return h('li', {},
       h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
         h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(m.model))), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, fill)),
-      open ? modelDetail(m, total, scope) : null);
+      open ? (board === 'usage' ? modelDetail(m, total, scope) : lendModelDetail(m, total, scope)) : null);
   });
-  return h('ul', { class: 'models' }, rows, models.length > limit ? h('button', { class: 'more', onclick: () => { showAll = true; render(); } }, `展开全部 ${models.length} 个型号`) : null);
+  return h('ul', { class: 'models' }, rows, extra.map(name => borrowedOnlyRow(name, scope)), models.length > limit ? h('button', { class: 'more', onclick: () => { showAll = true; render(); } }, `展开全部 ${models.length} 个型号`) : null);
 }
 
-// ——— 借用 ———
+// ——— 借用：型号明细里的子项 ———
 let selves = new Set();   // 榜单上「我」那几行的作者：型号明细按它认出是自己
+let allLocal = new Set();   // 其中消耗全部来自本机各台（没有仅镜像的远端设备）的作者
 const friendName = author => accordName({ author, title: friendTitles.get(author) ?? '好友' });
-function agentSection({ rows, borrowed }, priced, scope) {
-  if (!rows.length && !borrowed.length) return null;
-  return h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, 'Agent'), h('ul', { class: 'items' },
-    rows.map(a => h('li', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(a.agent)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(a, priced)))),
-    borrowed.map(cell => h('li', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(cell.title || cell.agent || 'Agent')),
-      h('span', { class: 'btag in' }, scope === 'local' ? h('span', {}, '借自 ', friendName(cell.friend)) : '借自我'),
-      h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(cell, priced))))));
-}
-const pad2 = n => String(n).padStart(2, '0');
-const untilDay = at => { const d = new Date(at); return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+const PARTIAL = '借用记录太多没读全，数字可能偏少。';
 // 出借授权的额度（借入的没有：出借方的额度这边看不到）：时间窗还没过的写「额度 已用/上限 轮（到 MM-DD）」，有累计上限再写「累计 已用/上限」；
 // 读数未知（执行记录没读全，或累计读数对不上运行时）写「?」，不拿部分计数充数。额度条取两者里用得更多的那个，未知的不画条。
+const pad2 = n => String(n).padStart(2, '0');
+const untilDay = at => { const d = new Date(at); return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
 function quotaOf(quota) {
   if (!quota) return null;
   const parts = [], shares = [];
@@ -272,51 +301,104 @@ function quotaOf(quota) {
   fill.style.width = `${Math.round(share * 100)}%`;
   return h('span', { class: 'quota' }, parts.join(' · '), known ? h('span', { class: share > 0.7 ? 'qbar low' : 'qbar' }, fill) : null);
 }
-// 借用行右侧的数字：总量、金额（及未计价量）、回合各自不折行，彼此之间窄屏时可以折到下一行，不撑出榜单的宽度。
-const lendNumbers = parts => h('span', { class: 'num secondary' }, parts.flatMap((part, i) => [i ? ' · ' : null, h('span', { class: 'part' }, part)]));
-function lendLine(dir, label, line) {
-  // 执行记录没报型号的记成 unknown：说明里只列认得出的型号。
-  const note = [shown(line.title || line.agent || 'Agent'), ...line.models.filter(model => model !== 'unknown').slice(0, 2).map(model => shown(shortModel(model)))].join(' · ');
-  const quota = dir === 'out' ? quotaOf(line.quota) : null;
-  return h('div', { class: 'lend-row' }, h('span', { class: `dir ${dir}` }, label), h('span'),
-    lendNumbers([tokens(line.totalTokens), ...worthOf(line).split(' · '), `${count(line.turns)} 回合`]),
-    h('span', { class: 'note' }, note, quota ? [' · ', quota] : null));
+// 连环借的链路（借用项带 `chain`：经手的各节点，二期才有；没有就不出现）：认得的好友写展示名，认不得的脱敏成「上游提供者」「好友」，不露公钥；
+// 不超过两个节点写一行「经 B、C」，更多的折成「经 B 等 N 人」，点开纵向列全部。
+const hopName = (hop, dir) => (friendTitles.has(hop) ? friendName(hop) : selves.has(hop) ? '我' : dir === 'in' ? '上游提供者' : '好友');
+function chainNote(cell, key) {
+  const hops = cell.chain;
+  if (!hops) return null;
+  if (hops.length <= 2) return h('div', { class: 'chain secondary' }, '经 ', hops.flatMap((hop, i) => [i ? '、' : null, hopName(hop, cell.dir)]));
+  const open = expanded.has(key);
+  return h('div', { class: 'chain secondary' },
+    h('button', { class: 'chain-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } }, '经 ', hopName(hops[0], cell.dir), ` 等 ${hops.length} 人`, h('span', { class: 'chev', 'aria-hidden': 'true' })),
+    open ? h('ul', { class: 'chain-list' }, hops.map(hop => h('li', {}, hopName(hop, cell.dir)))) : null);
 }
-const PARTIAL = '借用记录太多没读全，数字可能偏少。';
-let lendOpen = false;   // 「我」卡片底部的借用明细展开没有
-// 按好友逐条：借自谁、借给谁，每条授权一行。
-const byFriendLines = () => [...lending.friends].flatMap(([friend, { in: inn, out }]) => [
-  ...inn.map(line => lendLine('in', h('span', {}, '借自 ', friendName(friend)), line)),
-  ...out.map(line => lendLine('out', h('span', {}, '借给 ', friendName(friend)), line))]);
-// 榜单行展开后型号列表上方的「借用」：好友那一行只列我和 TA 之间的，「我」那一行按好友逐条列（只有一个本人身份时；几个身份分不出借用归谁）；
-// 每条授权一行。没有借用不画。
-function lendBlock(e) {
-  if (!lending) return null;
-  let rows;
-  if (e.self) {
-    if (selves.size > 1) return null;   // 几个本人身份分不出借用归谁：按好友的明细在「我」卡片底部展开
-    rows = byFriendLines();
-  } else {
-    const mine = lending.friends.get(e.author);
-    rows = mine ? [...mine.in.map(line => lendLine('in', 'TA 借给我', line)), ...mine.out.map(line => lendLine('out', '我借给 TA', line))] : [];
-  }
-  if (!rows.length) return null;
-  // 没有说明小字；只有执行记录没读全时写一句。
-  return h('div', { class: 'lend' }, h('div', { class: 'lend-title' }, '借用'), rows, lending.incomplete ? h('p', { class: 'lend-hint' }, PARTIAL) : null);
+// 一个借用格子一行：授权名、方向标签、总量金额回合；下面可跟链路、额度。
+const chainKey = (scope, model, cell) => ['chain', board, scope, model, cell.dir, cell.friend, cell.key].join('|');
+function borrowRow(cell, { priced, label, tone, scope, model, quota = false, sub = false }) {
+  const bar = quota ? quotaOf(lending?.friends.get(cell.friend)?.out.find(line => line.key === cell.key)?.quota) : null;
+  return h('li', { class: sub ? 'borrow sub' : 'borrow' },
+    h('div', { class: 'bar-line wrap' }, h('span', { class: 'truncate' }, shown(cell.title || cell.agent || 'Agent')), h('span', { class: `btag ${tone}` }, label),
+      h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(cell, priced))),
+    chainNote(cell, chainKey(scope, model, cell)), bar ? h('div', { class: 'note' }, bar) : null);
 }
-// 「我」卡片底部一行小字：借入、借出各多少，点开看按好友的明细（视图里各台的借用合在一起，不分本人身份）；没读全时另写一句。
-// 没有借用、也不是没读全时整行不出现。
-function mineLending() {
-  const { in: inn, out } = lending?.totals ?? {};
-  const used = inn?.totalTokens || inn?.turns || out?.totalTokens || out?.turns;
-  if (!used && !lending?.incomplete) return null;
-  const partial = lending.incomplete ? h('span', { class: 'warn' }, PARTIAL) : null;
-  if (!used) return h('div', { class: 'mine-lend num' }, partial);
-  const summary = [inn.totalTokens || inn.turns ? h('span', {}, `借自 ${count(inn.friends)} 位好友 `, h('b', {}, tokens(inn.totalTokens)), '（已计入）') : null,
-    out.totalTokens || out.turns ? h('span', {}, `借给 ${count(out.friends)} 位好友 `, h('b', {}, tokens(out.totalTokens)), '（计入好友）') : null];
-  return h('div', {},
-    h('button', { class: 'mine-lend num', 'aria-expanded': lendOpen ? 'true' : 'false', onclick: () => { lendOpen = !lendOpen; render(); } }, summary, h('span', { class: 'chev', 'aria-hidden': 'true' }), partial),
-    lendOpen ? h('div', { class: 'lend open' }, byFriendLines()) : null);
+const borrowSection = (title, rows) => (rows.length ? h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, title), h('ul', { class: 'items' }, rows)) : null);
+const sumOf = cells => cells.reduce((sum, cell) => sum + cell.totalTokens, 0);
+// 消耗榜的型号明细：Agent 一节里拆出余量与「借自 X」，对不齐的单列「其中已确认借入」；好友那一行还写 TA 自己分享的这个型号借入多少（含借自我多少）。
+function borrowParts(m, agents, scope, priced) {
+  const local = isLocal(scope), friend = !local && !selves.has(scope);
+  const cells = local ? cellsOf(m.model, cell => cell.dir === 'in') : friend ? cellsOf(m.model, cell => cell.dir === 'out' && cell.friend === scope) : [];
+  const { groups, rest } = splitAgents(agents, cells);
+  // 余量只有掌握了这个范围全部借入时才算「自用」：「我」卡片看本机全部；单身份本人行还要消耗全部来自本机；借用明细没读全一律「未分解」。
+  const whole = !lending?.incomplete && (scope === 'local' || (local && allLocal.has(scope)));
+  const label = cell => (local ? h('span', {}, '借自 ', friendName(cell.friend)) : '借自我');
+  const row = (cell, sub) => borrowRow(cell, { priced, label: label(cell), tone: 'in', scope, model: m.model, sub });
+  const remote = friend ? begging?.entries.find(e => e.author === scope)?.models.find(x => x.model === m.model) : null;
+  const lines = groups.flatMap(({ row: a, borrowed }) => {
+    const own = a.totalTokens > 0 || a.turns > 0;
+    if (!own && !borrowed.length) return [];
+    const undone = rest.some(cell => !cell.agent || cell.agent === a.agent);   // 还有没扣减的借入归它（或不知归谁）：余量里可能含借入，不能称「自用」
+    return [h('li', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(a.agent)), own && borrowed.length ? h('span', { class: 'btag self' }, whole && !undone ? '自用' : '未分解') : null, h('span', { class: 'spacer' }), own ? h('span', { class: 'num secondary' }, usedBy(a, priced)) : null),
+      ...borrowed.map(cell => row(cell, true))];
+  });
+  return [
+    lines.length ? h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, 'Agent'), h('ul', { class: 'items' }, lines)) : null,
+    borrowSection('其中已确认借入', rest.map(cell => row(cell, false))),
+    remote && (remote.totalTokens > 0 || remote.turns > 0) ? remoteNote(remote, confirmed(cells)) : null,
+  ];
+}
+// 本机确认的借用格子合计，和好友分享的汇总比：本地确认值只有不大于远端分享值（Token 与回合都是）才说「含」；
+// 同步时差让本地更大时，分开写远端分享值与本地确认值，不写「80 含 200」。
+const confirmed = cells => ({ totalTokens: sumOf(cells), turns: cells.reduce((sum, cell) => sum + cell.turns, 0) });
+// 0 Token 但有回合的确认借用也是真实的借用关系：没有 Token 可写时写回合数。
+const hasBorrow = c => c.totalTokens > 0 || c.turns > 0;
+const amountOf = c => (c.totalTokens > 0 ? tokens(c.totalTokens) : `${count(c.turns)} 回合`);
+const within = (local, remote) => local.totalTokens <= remote.totalTokens && local.turns <= remote.turns;
+// TA 分享的这个型号借入汇总：有借自我的部分就注明（含，或本地确认），不拿差额推算「其他来源」；没有借自我的写「来源未分享」。
+function remoteNote(remote, fromMe) {
+  const parts = [`其中借入 ${tokens(remote.totalTokens)}`];
+  if (!hasBorrow(fromMe)) parts.push('来源未分享');
+  else parts.push(`${within(fromMe, remote) ? '含借自我' : '本地确认借自我'} ${amountOf(fromMe)}`);
+  return h('div', { class: 'lend-sum secondary num' }, parts.join(' · '));
+}
+// 慈善榜（借给别人）与乞讨榜（从别人那里借）的型号明细：事实与四项 Token 照旧；
+// 「我」那一行按本机的借用格子列去向（慈善，带额度条）或来源（乞讨）；好友那一行只有 TA 分享的型号汇总，再标出其中和我之间的部分。
+function lendModelDetail(m, total, scope) {
+  const out = board === 'charity', priced = hasPrice(m.model), cacheBase = m.input + m.cacheRead + m.cacheWrite;
+  const facts = [worth(m, priced), `${count(m.turns)} 回合`, total > 0 ? `占 ${percent((m.totalTokens / total) * 100)}` : null, m.cacheRead > 0 && cacheBase > 0 ? `缓存命中 ${percent((m.cacheRead / cacheBase) * 100)}` : null].filter(Boolean);
+  const local = isLocal(scope), mixed = !local && !selves.has(scope) ? confirmed(cellsOf(m.model, cell => cell.dir === (out ? 'in' : 'out') && cell.friend === scope)) : null;
+  return h('div', { class: 'mdetail' },
+    shortModel(m.model) !== m.model ? h('div', { class: 'mid secondary selectable' }, shown(m.model)) : null,
+    h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
+    local ? borrowSection(out ? '借给谁' : '借自谁', cellsOf(m.model, cell => cell.dir === (out ? 'out' : 'in')).map(cell => borrowRow(cell, { priced, label: h('span', {}, out ? '借给 ' : '借自 ', friendName(cell.friend)), tone: out ? 'out' : 'in', scope, model: m.model, quota: out }))) : null,
+    mixed && hasBorrow(mixed) ? h('div', { class: 'lend-sum secondary num' }, `${within(mixed, m) ? '含' : '本地确认'}${out ? '借给我' : '借自我'} ${amountOf(mixed)}`) : null);
+}
+// 慈善榜「我」卡片里的经手转借：不计入名次与合计，单独一块，点开按型号（和链路、好友）看；原始出借为 0 也看得到。
+function transitBlock(transit) {
+  if (!(transit.totalTokens > 0 || transit.turns > 0)) return null;
+  const key = `${board}|transit`, open = expanded.has(key);
+  return h('div', { class: 'transit' },
+    h('button', { class: 'transit-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
+      h('span', { class: 'num' }, '另经手转借 ', h('b', {}, tokens(transit.totalTokens)), '（不计入慈善榜排名）'), h('span', { class: 'chev', 'aria-hidden': 'true' })),
+    open ? h('ul', { class: 'items transit-list' }, transit.models.map(m => h('li', {},
+      h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(shortModel(m.model))), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(m, hasPrice(m.model)))),
+      h('ul', { class: 'items' }, cellsOf(m.model, cell => cell.dir === 'transit').map(cell => borrowRow(cell, { priced: hasPrice(m.model), label: h('span', {}, '经手 ', friendName(cell.friend)), tone: 'out', scope: 'local', model: m.model })))))) : null);
+}
+// 慈善榜、乞讨榜的「我」卡片：借出（借入）的总量、金额、回合、四项分布与型号列表；经手转借（慈善榜）另起一块；没读全写一句。
+function lendMine(total, machines) {
+  const out = board === 'charity', transit = out ? total.transit : null;
+  const empty = !total.totalTokens && !total.turns && !(transit?.totalTokens || transit?.turns);
+  // 本机一个借用来源都没有（没权限、没装好友插件、还没读到）：不是真实的 0，和「没有借出 / 借入」分开写。
+  const body = !total.available ? h('p', { class: 'empty' }, '暂未获取到借用数据') : empty ? h('p', { class: 'empty' }, `${rangeLabel()}没有${out ? '借出' : '借入'}`) : h('div', { class: 'card' },
+    h('div', { class: 'big num' }, tokens(total.totalTokens), h('small', {}, 'Token')),
+    h('div', { class: 'sub' }, `${worthOf(total)} · ${count(total.turns)} 个回合`),
+    stack(total),
+    legend(total),
+    transit ? transitBlock(transit) : null,
+    modelList(total.models, total.totalTokens, 'local', showAll ? Infinity : TOP_MODELS),
+    unpriced(total));
+  // 没读全的提示在空态与非空态之外：0 用量但没读全不能当成真实的 0。
+  return h('section', {}, mineTitle(machines, out ? '我借出' : '我借入'), body, total.incomplete || lending?.incomplete ? h('p', { class: 'hint warn' }, PARTIAL) : null);
 }
 
 // 好友页由好友插件提供；打不开（没装好友插件等）写在页脚。
@@ -327,27 +409,43 @@ async function addFriend() {
 }
 const addButton = () => h('button', { class: 'act', onclick: addFriend }, '添加好友');
 
+const NO_FRIENDS = '还没有好友。加了好友、对方也开着分享，就能在这里比一比。';
+const noFriends = title => h('section', {}, h('h2', {}, title), h('p', { class: 'empty' }, NO_FRIENDS), h('div', { class: 'empty-act' }, addButton()));
 function leaderboard({ friends, entries, unshared }, colors) {
-  if (!friends) return h('section', {}, h('h2', {}, '好友榜'), h('p', { class: 'empty' }, '还没有好友。加了好友、对方也开着分享，就能在这里比一比。'), h('div', { class: 'empty-act' }, addButton()));
+  if (!friends) return noFriends('好友榜');
   return h('section', {},
     h('h2', {}, '好友榜', addButton()),
     h('div', { class: 'list' }, entries.map(e => entry(e, colors.get(e.author)))),
+    unshared ? h('p', { class: 'empty small' }, `还有 ${unshared} 位好友没有分享`) : null);
+}
+// 慈善榜与乞讨榜的好友榜：0 Token 的已分享好友照常在榜；只分享了消耗、没有借用汇总的（版本较旧或收回了借用权限）与什么都没分享的各写一行。
+function lendBoard({ friends, entries, unshared, legacy }) {
+  const title = board === 'charity' ? '慈善榜' : '乞讨榜';
+  if (!friends) return noFriends(title);
+  return h('section', {},
+    h('h2', {}, title, addButton()),
+    h('div', { class: 'list' }, entries.map(e => entry(e))),
+    legacy ? h('p', { class: 'empty small' }, `还有 ${legacy} 位好友已分享消耗，暂无借用榜单数据`) : null,
     unshared ? h('p', { class: 'empty small' }, `还有 ${unshared} 位好友没有分享`) : null);
 }
 
 // 榜单行的副行：有查不到价的 Token 时写明；全部查不到价，金额位置写「未计价」。
 const rowNote = e => [worthOf(e), `${count(e.turns)} 回合`].join(' · ');
 
-// 点一行：展开或收起明细，同时突出这个人的线（再点一次取消）；颜色是图上这条线的颜色，不在图上的没有。
+// 点一行：展开或收起明细（直接是型号列表，借用是型号下的子项）。消耗榜同时突出这个人的线（再点一次取消）；颜色是图上这条线的颜色，不在图上的没有。
+// 慈善、乞讨榜的好友有 incomplete（TA 的借用记录没读全）时，展开后写一句。
+// 消耗榜的好友行：TA 分享的借入汇总或本机的借用明细没读全时，展开后也写一句简短的提示（「我」卡片同理）。
 function entry(e, color) {
-  const open = expanded.has(e.author), id = e.author;
+  const key = `${board}|${e.author}`, open = expanded.has(key), id = e.author;
   return h('div', { class: e.self ? 'row me' : 'row' },
-    h('button', { 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(e.author); else expanded.add(e.author); highlight = highlight === id ? null : id; render(); } },
+    h('button', { 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); if (board === 'usage') highlight = highlight === id ? null : id; render(); } },
       h('span', { class: 'rank num' }, String(e.rank)),
       color ? dot(color) : null,
       h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, accordName({ author: e.author, title: e.displayId })), e.self ? h('span', { class: 'tag' }, '我') : null), h('span', { class: 's num' }, rowNote(e))),
       h('span', { class: 'amt num' }, tokens(e.totalTokens))),
-    open ? h('div', { class: 'detail' }, lendBlock(e), e.models.length ? modelList(e.models, e.totalTokens, e.author, Infinity) : h('p', { class: 'empty' }, '没有模型明细')) : null);
+    open ? h('div', { class: 'detail' }, modelList(e.models, e.totalTokens, e.author, Infinity) ?? h('p', { class: 'empty' }, '没有模型明细'),
+      board !== 'usage' && e.incomplete ? h('p', { class: 'hint warn' }, '这位好友的借用记录没读全，数字可能偏少。') : null,
+      board === 'usage' && !e.self && (begging?.entries.find(one => one.author === e.author)?.incomplete || lending?.incomplete) ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null) : null);
 }
 
 // 页面最下面只写要人处理的提示（读不到记录、打不开好友页、证书过期、同步出错、撤回没完成），没有就什么都不画。

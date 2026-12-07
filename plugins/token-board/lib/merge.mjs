@@ -13,7 +13,7 @@
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
+import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
@@ -34,6 +34,32 @@ function withTotals(entry, prices) {
   return { ...entry, models, cost: models.reduce((sum, model) => sum + model.cost, 0), unpricedTokens: models.reduce((sum, model) => sum + model.unpricedTokens, 0) };
 }
 
+// 借用三榜：一组来源（一条 coda/token-lending 记录，或这台自己的 lending 记录折成的同样的行）里某个角色的汇总，只算 [from, to) 里的整点；
+// 一行 `{ start, role, model, input, output, cacheRead, cacheWrite, turns }`，角色 0 finalIn（乞讨榜）、1 originOut（慈善榜）、2 transit（经手转借）。
+const HOUR_MS = 3_600_000;
+const COUNTS = ['input', 'output', 'cacheRead', 'cacheWrite'];
+function roleTotals(sources, role, { from, to, prices }) {
+  const cells = new Map();
+  for (const row of sources.flatMap(source => source.rows)) {
+    if (row.role !== role || row.start + HOUR_MS <= from || row.start >= to) continue;
+    const cell = cells.get(row.model) ?? { model: row.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0 };
+    for (const field of [...COUNTS, 'turns']) cell[field] += row[field];
+    cells.set(row.model, cell);
+  }
+  const models = [...cells.values()].map(cell => {
+    const price = Object.hasOwn(prices, cell.model) ? prices[cell.model] : null, totalTokens = cell.input + cell.output + cell.cacheRead + cell.cacheWrite;
+    return { ...cell, totalTokens, cost: price ? costOf(cell, price) : 0, unpricedTokens: price ? 0 : totalTokens };
+  }).sort((a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns || (a.model < b.model ? -1 : 1));
+  const total = field => models.reduce((sum, model) => sum + model[field], 0);
+  return { ...Object.fromEntries([...COUNTS, 'turns', 'totalTokens', 'cost', 'unpricedTokens'].map(field => [field, total(field)])), models, incomplete: sources.some(source => source.incomplete) };
+}
+// 这台自己的 `lending` 记录（含好友与授权的行 `[整点, 方向, 好友, 授权, 型号, input, output, cacheRead, cacheWrite, 回合]`）折成同样的行。
+const rowsOfLending = body => ({
+  incomplete: body.incomplete === true,
+  rows: (body.rows ?? []).filter(row => Array.isArray(row) && [0, 1, 2].includes(row[1])).map(row => ({
+    start: row[0], role: row[1], model: body.models?.[row[4]] ?? 'unknown', input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8], turns: row[9] })),
+});
+
 function aggregate(records, authors, from, to, bucketOf) {
   return aggregateLeaderboard({
     friends: authors.map(author => ({ author })), from, to, bucketOf,
@@ -50,23 +76,27 @@ function aggregate(records, authors, from, to, bucketOf) {
  * - 金额：「我」的合计、榜单每一行、每个型号行，以及型号行名下的 `items`、`agents`、`machines` 各行，都带 `cost`（按 `prices` 折算的美元）与 `unpricedTokens`（查不到价的那部分 Token）；
  *   `prices` 是 `{ 型号名: [input, output, cacheRead, cacheWrite] }`（每百万 Token 美元，见 prices.mjs 的 mergePrices），没有价格时 cost 为 0、所有 Token 都算未计价；排名仍按 Token；
  * - `board`：好友榜 `{ friends, entries, unshared }`：`friends` 是好友（不含自己）的人数；`entries` 是分享了的人（含「我」），已按总 Token 排名，
- *   每项带 `author`、`displayId`（`昵称 #4位尾号`，同昵称且尾号相撞时向左加位）、`self`、`rank`、合计与分模型；`unshared` 是没分享的好友个数；
+ *   每项带 `author`、`displayId`（`昵称 #4位尾号`，同昵称且尾号相撞时向左加位）、`self`、`rank`、合计与分模型；`self` 项另带 `allLocal`（参与榜单的记录里没有仅镜像的远端设备时为 true）；`unshared` 是没分享的好友个数；
  * - `trend`：给了 `range`（today、7d、30d，见 usage.mjs 的 trendBuckets）才有，累计 Token 的走势 `{ starts, lines }`：`starts` 是各时间桶的起点，
  *   `lines` 每个榜单行一条 `{ author, self, cumulative }`（按榜单顺序，取这一行作者的 series，所以「我」那行含经镜像收到的同作者别的设备，两个本机身份各有一条）；
  *   榜单没有行时只有一条「我」`{ author: null, self: true, cumulative }`（各台本机用量的合计，和 `mine` 一致）；
  *   `cumulative` 与 `starts` 等长，没有用量的桶沿用上一个值，终点就是对应行的 `totalTokens`（行进榜单的聚合时顺手按桶记的，不另挑记录）；
  * - `states`：各台的状态记录 `{ id, owner, machine, ...spec }`，页面拿它画分享开关与页脚；
  * - `lending`：时间窗里和好友之间的借用（lending.mjs 的 summarizeLending），不改上面任何合计。
+ * - `charity`（慈善榜，按 originOut 借出）与 `begging`（乞讨榜，按 finalIn 借入）：`{ friends, entries, unshared, legacy, mine }`，数据来自 `coda/token-lending` v1（同消耗榜的取舍；本机没有它的机器退而用自己的 lending 记录，不双计）。
+ *   `entries` 是有借用汇总的人（含「我」，0 也是真实的 0），按 Token、回合、作者排名，每项带 `rank`、`author`、`displayId`、`self`、合计（含 `cost`、`unpricedTokens`、`models`、`incomplete`）与独立的 `transit`（经手转借的明细，同结构，不影响名次与合计）；
+ *   本人一个借用来源都没有时不进 `entries`（不是 0）；`legacy` 是只分享了消耗、没有借用汇总的好友数，`unshared` 是什么都没分享的好友数；
+ *   `mine` 是各台本机的合计（同结构，也带 `transit`），`available` 表示本机至少有一个借用来源（可读到的空汇总或 lending 记录），为 false 时合计的 0 不是真实的 0。借用汇总不进上面的消耗榜与「我」。
  */
 export function summarize(entries, { from, to, prices = {}, range }) {
   const trend = range && trendBuckets(range, from, to);
-  const states = [], usage = [], mirrors = [], lending = [];
+  const states = [], usage = [], mirrors = [], lending = [], lendingUsage = [], lendingMirrors = [], lendingEntries = [];
   for (const entry of entries) {
     const record = entry.spec?.record;
     if (record === 'state') states.push(entry);
-    else if (record === 'usage') usage.push(entry);
-    else if (record === 'mirror') mirrors.push(entry.spec);
-    else if (record === 'lending') lending.push(entry.spec.body);
+    else if (record === 'usage') (entry.spec.kind === LENDING_SYNC_KIND ? lendingUsage : usage).push(entry);
+    else if (record === 'mirror') (entry.spec.kind === LENDING_SYNC_KIND ? lendingMirrors : mirrors).push(entry.spec);
+    else if (record === 'lending') { lending.push(entry.spec.body); lendingEntries.push(entry); }
   }
 
   // 「我」按机器各算一遍（各自的窗口去重与回合归因），再把各台的型号行并成总计：设备明细与型号总计出自同一份结果，Token 与回合完全守恒。
@@ -106,22 +136,83 @@ export function summarize(entries, { from, to, prices = {}, range }) {
     const key = keyOf(spec.author, spec.kind, spec.id);
     if (!latest.has(key) || spec.version > latest.get(key).version) latest.set(key, spec);
   }
-  const records = [
-    ...usage.filter(({ spec }) => spec.author).map(({ spec }) => asRecord(spec, spec.author, 0)),
-    ...[...latest.values()].filter(spec => {
-      const source = keyOf(spec.author, sourceOf(spec.kind, spec.id));
-      return !local.has(source) && !retired.has(source) && !withdrawn(spec);
-    }).map(spec => asRecord(spec, spec.author, spec.version)),
-  ];
+  const remote = [...latest.values()].filter(spec => {
+    const source = keyOf(spec.author, sourceOf(spec.kind, spec.id));
+    return !local.has(source) && !retired.has(source) && !withdrawn(spec);
+  });
+  const records = [...usage.filter(({ spec }) => spec.author).map(({ spec }) => asRecord(spec, spec.author, 0)), ...remote.map(spec => asRecord(spec, spec.author, spec.version))];
   // 展示名按这次榜单里的全部作者一起算：同昵称、末 4 位尾号相同的才向左加位。
   const titles = identityTitles(authors);
+  // 本人的消耗是不是全来自本机各台：参与榜单的记录里有仅镜像（本机没有那台的用量记录）的设备就不是，借用明细对不上那部分。
+  const mirrored = new Set(remote.map(spec => spec.author));
   const people = aggregate(records, authors, from, to, trend?.indexOf).entries
-    .map(person => ({ ...withTotals(person, prices), self: selves.has(person.author), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
+    .map(person => ({ ...withTotals(person, prices), self: selves.has(person.author), ...(selves.has(person.author) && { allLocal: !mirrored.has(person.author) }), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
   const ranked = people.filter(person => person.shared).map((person, index) => ({ ...person, rank: index + 1 }));
   const board = { friends: people.filter(person => !person.self).length, entries: ranked, unshared: people.filter(person => !person.shared).length };
+
+  // 借用的慈善榜（originOut）与乞讨榜（finalIn）：来源的取舍同上，同一（作者, sourceId）有本机的借用记录就不用镜像、退休来源不要、撤回的不要；
+  // 本机的机器有非空的 lending 明细就用它（型号没被并成 other，能展开、能计价），这台的借用汇总只用来屏蔽同源镜像、并入没读全的标记；
+  // 没有明细行的（可读到的空借用）仍用借用汇总确认真实的 0；本机没有借用汇总的机器（没装好友插件、旧版本）也用自己的 lending 记录，不双计。
+  const lendingRead = (spec, local) => { const read = readLendingRecord(spec); return read && { ...read, author: spec.author, version: spec.version ?? 0, id: spec.id, local }; };
+  const deviceOf = entry => entry.owner || entry.spec.sourceId || entry.location;
+  const detailed = new Set(lendingEntries.filter(entry => entry.spec.body?.rows?.length).map(deviceOf));
+  const syncDevices = new Set(lendingUsage.map(deviceOf).filter(device => !detailed.has(device)));
+  const lendingRetired = new Set([...usage, ...lendingUsage].filter(({ spec }) => spec.author).flatMap(({ spec }) => spec.legacy.map(id => keyOf(spec.author, id))));
+  const newest = new Map();
+  for (const spec of lendingMirrors) {
+    const key = keyOf(spec.author, spec.kind, spec.id);
+    if (!newest.has(key) || spec.version > newest.get(key).version) newest.set(key, spec);
+  }
+  // 没有借用汇总的旧机器：作者、来源 ID 取同一台的状态与本机用量记录，这样它先前发布过的汇总（镜像）不会再和它自己的明细双计。
+  const deviceAuthor = new Map(states.map(({ owner, spec }) => [owner, spec.author]));
+  const fallback = lendingEntries.filter(entry => !syncDevices.has(deviceOf(entry))).map(entry => {
+    // 作者先看这台现在的状态；缓存的用量记录可能还署着换身份之前的作者，只取署名与它一致（或没署名）的来源 ID。
+    const same = usage.filter(one => deviceOf(one) === deviceOf(entry) && one.spec.sourceId).map(one => one.spec);
+    // 这台有借用汇总时，它的明细与汇总出自同一次原子快照：沿用汇总署的作者（身份刚换、借用刷新失败时缓存仍署旧作者；汇总匿名就保持匿名）；没有汇总才按这台现在的状态。
+    const synced = lendingUsage.filter(one => deviceOf(one) === deviceOf(entry));
+    const author = synced.length ? synced.find(one => one.spec.author)?.spec.author ?? null : deviceAuthor.get(entry.owner) ?? same.find(spec => spec.author)?.author ?? (selves.size === 1 ? [...selves][0] : null);
+    const usageSpec = same.find(spec => !spec.author || spec.author === author);
+    const lendingRows = rowsOfLending(entry.spec.body);
+    return { ...lendingRows, incomplete: lendingRows.incomplete || synced.some(one => one.spec.body?.incomplete === true),
+      author, local: true, source: author && usageSpec ? keyOf(author, usageSpec.sourceId) : null };
+  });
+  const lendingLocal = new Set([...lendingUsage.filter(({ spec }) => spec.author).map(({ spec }) => keyOf(spec.author, spec.sourceId)), ...fallback.map(one => one.source).filter(Boolean)]);
+  const blocks = [
+    ...lendingUsage.filter(entry => !detailed.has(deviceOf(entry))).map(({ spec }) => lendingRead(spec, true)),
+    ...[...newest.values()].filter(spec => {
+      const source = keyOf(spec.author, sourceOf(spec.kind, spec.id));
+      return !lendingLocal.has(source) && !lendingRetired.has(source) && !withdrawn(spec);
+    }).map(spec => lendingRead(spec, false)),
+  ].filter(Boolean);
+  // 换拆法（整月 ↔ 半月 ↔ 周）时新旧块可能同时被读到：同一（作者, 来源, UTC 日）只采用覆盖它的版本最大的那块里的，同版本取覆盖更窄的（更细的）、再取 id 小的。
+  const cover = (one, day) => keyOf(one.author, one.sourceId, one.month, day);
+  const outranks = (a, b) => (a.version !== b.version ? a.version > b.version : a.last - a.first !== b.last - b.first ? a.last - a.first < b.last - b.first : a.id < b.id);
+  const owner = new Map();
+  for (const one of blocks) for (let day = one.first; day <= one.last; day++) if (!owner.has(cover(one, day)) || outranks(one, owner.get(cover(one, day)))) owner.set(cover(one, day), one);
+  const owns = (one, day) => owner.get(cover(one, day)) === one;
+  const lendingSources = [
+    ...blocks.map(one => ({ author: one.author, local: one.local, rows: one.rows.filter(row => owns(one, new Date(row.start).getUTCDate())),
+      incomplete: one.incomplete && Array.from({ length: one.last - one.first + 1 }, (_, i) => one.first + i).some(day => owns(one, day)) })),
+    ...fallback,
+  ];
+  const sharedConsumption = new Set(people.filter(person => person.shared).map(person => person.author));
+  const lendingBoard = role => {
+    const options = { from, to, prices }, found = [];
+    let legacy = 0, unshared = 0;
+    for (const author of authors) {
+      // 一个借用来源都没有的不上榜，本人也一样（不拿假的 0 排名）；可读到的空汇总是真实的 0，照常上榜。
+      const own = lendingSources.filter(source => source.author === author), self = selves.has(author);
+      if (!own.length) { if (!self) { if (sharedConsumption.has(author)) legacy += 1; else unshared += 1; } continue; }
+      found.push({ author, self, displayId: titles.get(author) ?? '未知', ...roleTotals(own, role, options), transit: roleTotals(own, 2, options) });
+    }
+    const entries = found.sort(compareEntries).map((person, index) => ({ rank: index + 1, ...person }));
+    const local = lendingSources.filter(source => source.local);
+    return { friends: authors.filter(author => !selves.has(author)).length, entries, unshared, legacy,
+      mine: { ...roleTotals(local, role, options), transit: roleTotals(local, 2, options), available: local.length > 0 } };
+  };
 
   const cumulative = series => { let sum = 0; return trend.starts.map((_, bucket) => (sum += series.get(bucket) ?? 0)); };
   const lines = trend && (ranked.length ? ranked.map(person => ({ author: person.author, self: person.self, cumulative: cumulative(person.series) })) : [{ author: null, self: true, cumulative: cumulative(mine.series) }]);
 
-  return { mine, board, lending: summarizeLending(lending, { from, to, prices }), ...(trend && { trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
+  return { mine, board, charity: lendingBoard(1), begging: lendingBoard(0), lending: summarizeLending(lending, { from, to, prices }), ...(trend && { trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
 }

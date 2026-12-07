@@ -84,23 +84,30 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 .foot { display: flex; flex-direction: column; gap: 4px; font-size: .85em; color: var(--coda-secondary, #6e6e73); }
 .warn { color: var(--coda-orange, #ff9500); }
 
-/* 和好友之间的借用：榜单行展开后的「借用」块、「我」卡片底部的小字、型号明细里借用的行 */
-.lend { display: flex; flex-direction: column; gap: 6px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); }
-.lend-title { font-size: .8em; color: var(--coda-secondary, #6e6e73); }
-.lend-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 8px; row-gap: 1px; align-items: baseline; font-size: .9em; }
-.lend-row > .num { min-width: 0; text-align: right; }
-.lend-row > .num .part { white-space: nowrap; }
-.lend-row .note { grid-column: 2 / 4; min-width: 0; font-size: .85em; color: var(--coda-secondary, #6e6e73); overflow-wrap: anywhere; }
-.dir { font-size: .85em; font-weight: 600; padding: 0 5px; border-radius: 4px; white-space: nowrap; }
-.dir.in, .btag.in { color: var(--coda-green, #34c759); background: color-mix(in srgb, var(--coda-green, #34c759) 14%, transparent); }
-.dir.out, .btag.out { color: var(--coda-orange, #ff9500); background: color-mix(in srgb, var(--coda-orange, #ff9500) 14%, transparent); }
-.lend-hint { margin: 0; font-size: .8em; color: var(--coda-secondary, #6e6e73); }
-.quota { display: inline-flex; align-items: center; gap: 5px; }
+/* 三榜切换：三段平分一行（手机宽度也放得下），当前段用强调色底 */
+.seg { display: flex; gap: 2px; padding: 2px; border-radius: 9px; background: var(--coda-fill, rgba(120, 120, 128, .12)); }
+.seg-btn { flex: 1 1 0; min-width: 0; padding: 5px 4px; border-radius: 7px; text-align: center; font-weight: 500; color: var(--coda-secondary, #6e6e73); white-space: nowrap; }
+.seg-btn.on { background: var(--coda-background, Canvas); color: var(--coda-foreground, #1d1d1f); box-shadow: 0 1px 3px rgba(0, 0, 0, .12); }
+
+/* 借用：型号明细里的子项（借自/借给的行、链路、额度条）、慈善榜「我」卡片的经手转借、各榜的提示 */
+.btag { flex: none; padding: 0 4px; border-radius: 4px; font-size: .78em; font-weight: 600; white-space: nowrap; }
+.btag.in { color: var(--coda-green, #34c759); background: color-mix(in srgb, var(--coda-green, #34c759) 14%, transparent); }
+.btag.out { color: var(--coda-orange, #ff9500); background: color-mix(in srgb, var(--coda-orange, #ff9500) 14%, transparent); }
+.btag.self { color: var(--coda-secondary, #6e6e73); background: var(--coda-fill, rgba(120, 120, 128, .12)); }
+.borrow.sub { padding-left: 12px; }
+.bar-line.wrap { flex-wrap: wrap; row-gap: 2px; }
+.borrow { display: flex; flex-direction: column; gap: 2px; }
+.borrow .note, .chain { font-size: .85em; overflow-wrap: anywhere; }
+.chain-head { display: inline-flex; align-items: center; gap: 2px; color: var(--coda-secondary, #6e6e73); }
+.chain-list { list-style: none; margin: 2px 0 0; padding: 0 0 0 12px; display: flex; flex-direction: column; gap: 1px; }
+.lend-sum { font-size: .85em; }
+.quota { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 5px; }
 .qbar { display: inline-block; width: 44px; height: 4px; border-radius: 2px; background: var(--coda-fill, rgba(120, 120, 128, .12)); overflow: hidden; }
 .qbar > span { display: block; height: 100%; background: var(--coda-green, #34c759); }
 .qbar.low > span { background: var(--coda-orange, #ff9500); }
-.btag { flex: none; padding: 0 4px; border-radius: 4px; font-size: .78em; font-weight: 600; white-space: nowrap; }
-.mine-lend { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 12px; font-size: .85em; color: var(--coda-secondary, #6e6e73); }
-.mine-lend b { font-weight: 600; color: var(--coda-foreground, #1d1d1f); }
-button.mine-lend { width: 100%; align-items: center; }
-.lend.open { margin: 8px 0 0; padding: 10px 0 0; border-bottom: 0; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); }
+.transit { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); font-size: .9em; color: var(--coda-secondary, #6e6e73); }
+.transit-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
+.transit b { font-weight: 600; color: var(--coda-foreground, #1d1d1f); }
+.transit-list { margin-top: 8px; gap: 8px; }
+.hint, .lend-hint { margin: 10px 0 0; font-size: .85em; }
+@media (max-width: 420px) { .detail { padding-left: 16px; } }

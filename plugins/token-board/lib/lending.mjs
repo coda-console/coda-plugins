@@ -3,10 +3,14 @@
 //   汇总成这台的 `lending` 记录（lendingBody，按大小切成几条 lendingParts）：只要对得上好友的，自己几台机器之间的直连借用对不上，不算；
 // - 页面把各台的 `lending` 记录按时间窗合起来（summarizeLending）。
 // 一律按授权分开：同一位好友、同一个 Agent 可以有几条授权（各自的展示名与额度），执行记录的 authorizationId 就是授权号。
+// 去重边界：dedupe() 只在这台的一次读取里按（providerId, executionId）去重（同一轮被重复报上来只算一次；没有执行号的旧记录各自独立），不跨机器去重；
+// 跨机靠唯一归属保证一轮只记一次：出借方只由持有这条出借授权的机器记 originOut（别台同步来的出借授权 `local: false` 不在本机匹配），借入方由会话所在的机器记 finalIn。
+// 方向：0 借入（finalIn，乞讨榜）、1 借出（originOut，慈善榜）、2 经手转借（transit，只作明细、不参与主榜排序）；
+// 另有 `buildLendingSyncBodies` 把同样的汇总去掉好友、授权后按型号写成 `coda/token-lending` 记录，随好友网关发给好友（拼成三榜在 merge.mjs）。
 // 计数口径：Coda 的用量桶按会话所在机器记账，借来的轮次已算在借用方（用的人）名下、出借方的榜上不算；这里只是把其中借用的那部分标出来，
 // 不改任何人的合计。
 import { costOf } from './prices.mjs';
-import { DAY_MS, modelName } from './usage.mjs';
+import { DAY_MS, MAX_BODY_BYTES, modelName } from './usage.mjs';
 
 export const LENDING_KIND = 'friends/agent-lending@1';
 export const LENDING_DAYS = 32;          // 盖住「近 30 天」
@@ -16,6 +20,20 @@ const COUNTS = ['input', 'output', 'cacheRead', 'cacheWrite'];
 const RAN = new Set(['completed', 'failed', 'cancelled', 'unknown', 'running', 'pending']);
 const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
 const ran = fact => fact && RAN.has(fact.state) && Number.isFinite(fact.startedAt);
+const FINAL = new Set(['completed', 'failed', 'cancelled']);
+const settled = fact => (FINAL.has(fact?.state) ? 2 : RAN.has(fact?.state) ? 1 : 0);
+const endedAtOf = fact => (Number.isFinite(fact.endedAt) ? fact.endedAt : -Infinity);
+// 同一轮执行留一条：终态优先，其次带用量的，再其次结束得晚的；平手留先到的。缺 providerId 或 executionId 的不去重。
+const better = (next, prev) => (settled(next) - settled(prev) || Boolean(next.usage) - Boolean(prev.usage) || endedAtOf(next) - endedAtOf(prev)) > 0;
+function dedupe(facts) {
+  const list = [], at = new Map();
+  for (const fact of facts ?? []) {
+    const unique = typeof fact?.providerId === 'string' && fact.providerId && typeof fact.executionId === 'string' && fact.executionId;
+    const key = unique && `${fact.providerId}\0${fact.executionId}`;
+    if (!unique || !at.has(key)) { if (unique) at.set(key, list.length); list.push(fact); } else if (better(fact, list[at.get(key)])) list[at.get(key)] = fact;
+  }
+  return list;
+}
 
 // 一次执行的用量按型号拆开：有 breakdown 的逐项，没有的整轮算一项；型号名同榜单（modelName），说不出型号的记 unknown。
 export function usageItems(usage) {
@@ -53,13 +71,13 @@ function turnItems(usage) {
 }
 
 /**
- * 借用对照：各台好友插件写的记录合起来。`lent` 按授权号（本机写的带 `here`：额度只由持有授权的这台算）；
+ * 借用对照：各台好友插件写的记录合起来。`lent` 按授权号（本机写的带 `here`：额度只由持有授权的这台算；别台同步来的带 `remote`，不在本机当借出匹配）；
  * `borrowed` 按「出借方运行时 ID + 出借方授权号」，`byProvider` 按出借方运行时 ID（执行记录还没拿到授权号时用）。
  */
 export function lendingMap(entries) {
   const lent = new Map(), borrowed = new Map(), byProvider = new Map();
   for (const entry of entries ?? []) {
-    for (const one of entry?.status?.lent ?? []) if (typeof one?.authorizationId === 'string' && typeof one.friend === 'string') lent.set(one.authorizationId, { ...one, here: entry.local === true });
+    for (const one of entry?.status?.lent ?? []) if (typeof one?.authorizationId === 'string' && typeof one.friend === 'string') lent.set(one.authorizationId, { ...one, here: entry.local === true, remote: entry.local === false });
     for (const one of entry?.status?.borrowed ?? []) {
       if (typeof one?.providerId !== 'string' || typeof one.authorizationId !== 'string' || typeof one.friend !== 'string') continue;
       borrowed.set(`${one.providerId}\0${one.authorizationId}`, one);
@@ -69,17 +87,26 @@ export function lendingMap(entries) {
   return { lent, borrowed, byProvider };
 }
 
-// 一次执行是哪个方向、哪位好友、哪条授权：出借方运行时对得上好友借给我的是借入，授权号对得上我借给好友的是借出，都对不上（自己几台机器之间）不算。
+const chainOf = entry => (Array.isArray(entry?.chain) && entry.chain.length && entry.chain.every(hop => typeof hop === 'string' && hop) ? { chain: entry.chain } : {});
+const transitOf = (fact, entry) => fact.role === 'transit' || fact.dir === 2 || entry?.role === 'transit' || entry?.dir === 2;
+
+// 一次执行是哪个方向、哪位好友、哪条授权：出借方运行时对得上好友借给我的是借入，授权号对得上我借给好友的（且不是别台同步来的）是借出，都对不上（自己几台机器之间）不算。
 // 借入的执行记录还没拿到授权号（或授权号不在对照里）时，同一个出借方运行时只有一条授权就是它，有几条只认到好友。
-function sideOf(fact, map) {
+// 执行记录或对照项标明 role 为 transit（或 dir 为 2）的，是中间经手转借：方向记 2，好友与授权照常认。对照项可带 `chain`（经手的各跳），原样写进授权。
+function match(fact, map) {
   const exact = map.borrowed.get(`${fact.providerId}\0${fact.authorizationId}`);
-  if (exact) return { dir: 0, friend: exact.friend, grant: { key: `in:${exact.providerId}:${exact.authorizationId}`, title: exact.title, agent: exact.agent } };
+  if (exact) return { dir: 0, friend: exact.friend, entry: exact, grant: { key: `in:${exact.providerId}:${exact.authorizationId}`, title: exact.title, agent: exact.agent } };
   const candidates = map.byProvider.get(fact.providerId);
-  if (candidates?.length === 1 && !fact.authorizationId) return sideOf({ ...fact, authorizationId: candidates[0].authorizationId }, map);
-  if (candidates?.length) return { dir: 0, friend: candidates[0].friend, grant: { key: `in:${fact.providerId}:?`, title: candidates[0].agent, agent: candidates[0].agent } };
+  if (candidates?.length === 1 && !fact.authorizationId) return match({ ...fact, authorizationId: candidates[0].authorizationId }, map);
+  if (candidates?.length) return { dir: 0, friend: candidates[0].friend, entry: candidates[0], grant: { key: `in:${fact.providerId}:?`, title: candidates[0].agent, agent: candidates[0].agent } };
   const lent = map.lent.get(fact.authorizationId);
-  if (lent) return { dir: 1, friend: lent.friend, grant: { key: `out:${lent.authorizationId}`, title: lent.title || lent.agentId, agent: lent.agentId ?? '' } };
+  if (lent && !lent.remote) return { dir: 1, friend: lent.friend, entry: lent, grant: { key: `out:${lent.authorizationId}`, title: lent.title || lent.agentId, agent: lent.agentId ?? '' } };
   return null;
+}
+function sideOf(fact, map) {
+  const side = match(fact, map);
+  // `lent`：命中的是我借给好友的授权（额度按它算），与统计在哪个角色（dir）无关，经手转借的执行也占这条授权的额度。
+  return side && { dir: transitOf(fact, side.entry) ? 2 : side.dir, lent: side.dir === 1, friend: side.friend, grant: { ...side.grant, ...chainOf(side.entry) } };
 }
 
 /**
@@ -93,12 +120,12 @@ export function lendingBody(facts, map, { now, since = now - LENDING_DAYS * DAY_
   const friends = [], grants = [], models = [];
   const index = (list, value, key = v => v) => { let i = list.findIndex(one => key(one) === key(value)); if (i < 0) { i = list.length; list.push(value); } return i; };
   const rows = new Map(), started = new Map(), providers = new Map(), byProvider = new Map();
-  for (const fact of facts ?? []) {
+  for (const fact of dedupe(facts)) {
     if (!ran(fact)) continue;
     byProvider.set(fact.providerId, (byProvider.get(fact.providerId) ?? 0) + 1);
     const side = sideOf(fact, map);
     if (!side) continue;
-    if (side.dir === 1) {
+    if (side.lent) {
       started.set(fact.authorizationId, [...started.get(fact.authorizationId) ?? [], fact.startedAt]);
       providers.set(fact.authorizationId, fact.providerId);
     }
@@ -161,6 +188,7 @@ export function lendingParts(body, limit = PART_BYTES) {
   return parts;
 }
 
+const SIDES = ['in', 'out', 'transit'];
 const zero = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, totalTokens: 0, cost: 0, unpricedTokens: 0 });
 function add(target, row, price) {
   const counts = { input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8] };
@@ -173,15 +201,16 @@ function add(target, row, price) {
 
 /**
  * 页面用：各台各份 `lending` 记录体合起来，只算 `[from, to)` 里的整点（时间窗的边界按整点取齐）。返回：
- * - `friends`：好友 → `{ in, out }`，各是按授权的行 `{ key, title, agent, models, ...计数, cost, unpricedTokens, quota? }`（`models` 是用到的型号名，按用量排；
+ * - `friends`：好友 → `{ in, out, transit }`，各是按授权的行 `{ key, title, agent, models, ...计数, cost, unpricedTokens, quota? }`（`models` 是用到的型号名，按用量排；
  *   `quota` 是这条出借授权的额度读数，见 lendingBody）；
- * - `totals`：`{ in, out }` 合计（含好友数 `friends`）；
- * - `byModel`：型号名 → 这个型号下借用的格子 `{ dir, friend, key, title, agent, ...计数 }`，给型号明细的 Agent 一节用；
+ * - `totals`：`{ in, out, transit }` 合计（含好友数 `friends`）；
+ * - `byModel`：型号名 → 这个型号下借用的格子 `{ dir（'in' | 'out' | 'transit'）, friend, key, title, agent, chain?, partialBoundary?, ...计数 }`，给型号明细的 Agent 一节用；
+ *   汇入格子的任一整点跨过 `[from, to)` 的边界（如半小时时区的午夜）时带 `partialBoundary: true`：这一格的数一部分在窗外，不能当整数从消耗里扣；
  * - `incomplete`：有哪台的执行记录没读全，数字可能偏少。
  * 没有任何借用时 `friends` 为空、合计为 0。
  */
 export function summarizeLending(bodies, { from, to, prices = {} }) {
-  const friends = new Map(), byModel = new Map(), quotas = new Map(), totals = { in: { ...zero(), friends: new Set() }, out: { ...zero(), friends: new Set() } };
+  const friends = new Map(), byModel = new Map(), quotas = new Map(), totals = Object.fromEntries(SIDES.map(dir => [dir, { ...zero(), friends: new Set() }]));
   let incomplete = false;
   for (const body of bodies ?? []) {
     if (!body || !Array.isArray(body.rows)) continue;
@@ -189,12 +218,12 @@ export function summarizeLending(bodies, { from, to, prices = {} }) {
     for (const quota of body.quotas ?? []) if (typeof quota?.grant === 'string' && !quotas.has(quota.grant)) quotas.set(quota.grant, quota);
     for (const row of body.rows) {
       if (!Array.isArray(row) || row[0] + HOUR_MS <= from || row[0] >= to) continue;
-      const dir = row[1] === 0 ? 'in' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = body.models?.[row[4]] ?? 'unknown';
+      const dir = row[1] === 0 ? 'in' : row[1] === 2 ? 'transit' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = body.models?.[row[4]] ?? 'unknown';
       if (typeof friend !== 'string' || typeof grant?.key !== 'string') continue;
       const price = Object.hasOwn(prices, model) ? prices[model] : null;
-      if (!friends.has(friend)) friends.set(friend, { in: new Map(), out: new Map() });
-      const side = friends.get(friend)[dir];
-      if (!side.has(grant.key)) side.set(grant.key, { key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', modelTokens: new Map(), ...zero() });
+      if (!friends.has(friend)) friends.set(friend, Object.fromEntries(SIDES.map(side => [side, new Map()])));
+      const side = friends.get(friend)[dir], chain = chainOf(grant);
+      if (!side.has(grant.key)) side.set(grant.key, { key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', ...chain, modelTokens: new Map(), ...zero() });
       const line = side.get(grant.key);
       add(line, row, price);
       line.modelTokens.set(model, (line.modelTokens.get(model) ?? 0) + row[5] + row[6] + row[7] + row[8]);
@@ -202,16 +231,81 @@ export function summarizeLending(bodies, { from, to, prices = {} }) {
       totals[dir].friends.add(friend);
       if (!byModel.has(model)) byModel.set(model, new Map());
       const cells = byModel.get(model), cell = `${dir}\0${friend}\0${grant.key}`;
-      if (!cells.has(cell)) cells.set(cell, { dir, friend, key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', ...zero() });
+      if (!cells.has(cell)) cells.set(cell, { dir, friend, key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', ...chain, ...zero() });
       add(cells.get(cell), row, price);
+      if (row[0] < from || row[0] + HOUR_MS > to) cells.get(cell).partialBoundary = true;
     }
   }
   const lines = side => [...side.values()].map(({ modelTokens, ...line }) => ({ ...line, models: [...modelTokens].sort((a, b) => b[1] - a[1]).map(([name]) => name),
     ...(quotas.has(line.key) ? { quota: quotas.get(line.key) } : {}) })).sort((a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns);
   return {
-    friends: new Map([...friends].map(([friend, { in: inn, out }]) => [friend, { in: lines(inn), out: lines(out) }])),
-    totals: { in: { ...totals.in, friends: totals.in.friends.size }, out: { ...totals.out, friends: totals.out.friends.size } },
+    friends: new Map([...friends].map(([friend, sides]) => [friend, Object.fromEntries(SIDES.map(dir => [dir, lines(sides[dir])]))])),
+    totals: Object.fromEntries(SIDES.map(dir => [dir, { ...totals[dir], friends: totals[dir].friends.size }])),
     byModel: new Map([...byModel].map(([model, cells]) => [model, [...cells.values()].sort((a, b) => b.totalTokens - a.totalTokens)])),
     incomplete,
   };
+}
+
+// ——— 跨好友同步：coda/token-lending v1 ———
+
+// 一月的块：整月；放不下按半月（-1：1–15 日，-2：16–31 日）；再不行按周（-w1…-w5，每 7 日）。拆法同月块日归档。
+const MONTH_PARTS = [() => '', day => (day <= 15 ? '-1' : '-2'), day => `-w${Math.ceil(day / 7)}`];
+const KEEPS = [Infinity, 32, 8, 2, 1, 0];
+const byteSize = body => Buffer.byteLength(JSON.stringify(body), 'utf8');
+const utcMonth = at => new Date(at).toISOString().slice(0, 7);
+
+// 一块的记录体：型号只留总量最大的 keep 个，其余并进 'other'（同一整点同一角色的各项相加，Token 与回合总量不变）。型号表与行都排好序，内容一样记录就一样。
+function syncBody(cells, keep, incomplete) {
+  const totals = new Map();
+  for (const cell of cells) totals.set(cell.model, (totals.get(cell.model) ?? 0) + sum(cell));
+  const kept = new Set([...totals].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, keep).map(([model]) => model));
+  const merged = new Map();
+  for (const cell of cells) {
+    const model = kept.has(cell.model) ? cell.model : 'other', key = [cell.hour, cell.role, model].join('\0');
+    const target = merged.get(key) ?? { hour: cell.hour, role: cell.role, model, ...Object.fromEntries(COUNTS.map(field => [field, 0])), turns: 0 };
+    for (const field of [...COUNTS, 'turns']) target[field] += cell[field];
+    merged.set(key, target);
+  }
+  const models = [...new Set([...merged.values()].map(cell => cell.model))].sort();
+  const rows = [...merged.values()].sort((a, b) => a.hour - b.hour || a.role - b.role || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))
+    .map(cell => [cell.hour, cell.role, models.indexOf(cell.model), ...COUNTS.map(field => cell[field]), cell.turns]);
+  return { v: 1, models, rows, incomplete };
+}
+
+/**
+ * 这台要发给好友的借用汇总：`{ 'YYYY-MM[-1|-2|-wN]': { v: 1, models, rows, incomplete } }`，记录 id 是 `<sourceId>/<键>`。
+ * 一行 `[整点（UTC 毫秒）, 角色 0 finalIn / 1 originOut / 2 transit, 型号序号, input, output, cacheRead, cacheWrite, 回合]`；
+ * 不含好友、授权、执行号与额度，只有按型号的数。去重与型号、回合的归属同 lendingBody。每块序列化后不超过 maxBytes：先拆半月、再拆周，仍超就把小型号并成 'other'。
+ * 本机执行记录读到了（`facts` 是读到的全部）、近 32 天却没有借用时，当前 UTC 月照样给一条空记录 `rows: []`：和撤回留下的 `{}`（没分享）区分开，是真实的零。
+ */
+export function buildLendingSyncBodies(facts, map, { now, since = now - LENDING_DAYS * DAY_MS, complete = true, maxBytes = MAX_BODY_BYTES }) {
+  const cells = new Map();
+  for (const fact of dedupe(facts)) {
+    if (!ran(fact)) continue;
+    const side = sideOf(fact, map), at = Number.isFinite(fact.endedAt) ? fact.endedAt : fact.startedAt;
+    if (!side || at < since) continue;
+    const hour = Math.floor(at / HOUR_MS) * HOUR_MS;
+    for (const item of turnItems(fact.usage)) {
+      const key = [hour, side.dir, item.model].join('\0'), target = cells.get(key) ?? { hour, role: side.dir, model: item.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0 };
+      for (const field of [...COUNTS, 'turns']) target[field] += item[field];
+      cells.set(key, target);
+    }
+  }
+  const months = Map.groupBy(cells.values(), cell => utcMonth(cell.hour)), bodies = {};
+  for (const [month, monthCells] of months) {
+    for (let level = 0; level < MONTH_PARTS.length; level++) {
+      const chunks = Map.groupBy(monthCells, cell => MONTH_PARTS[level](new Date(cell.hour).getUTCDate()));
+      if (level < MONTH_PARTS.length - 1 && [...chunks.values()].some(chunk => byteSize(syncBody(chunk, Infinity, !complete)) > maxBytes)) continue;
+      for (const [suffix, chunk] of chunks) {
+        let body;
+        for (const keep of KEEPS) { body = syncBody(chunk, keep, !complete); if (byteSize(body) <= maxBytes) break; }
+        if (byteSize(body) > maxBytes) throw new Error(`借用记录体即使合成 other 也有 ${byteSize(body)} 字节，超过 ${maxBytes} 字节的预算`);
+        bodies[`${month}${suffix}`] = body;
+      }
+      break;
+    }
+  }
+  const current = utcMonth(now);
+  if (!Object.keys(bodies).some(part => part.startsWith(current))) bodies[current] = { v: 1, models: [], rows: [], incomplete: !complete };
+  return bodies;
 }

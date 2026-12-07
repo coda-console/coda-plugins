@@ -242,6 +242,15 @@ test('usedModels：本机用量记录与镜像记录里各行的型号名（lib/
   assert.deepEqual(Object.fromEntries(used), { 'legacy-label': 200, 'claude-opus-5-5': 14, 'group/ds-flash': 10 });
 });
 
+test('usedModels：借用也算：coda/token-lending 记录与这台自己的 lending 记录里的型号（只出现在慈善榜或乞讨榜的型号）也能对上价', () => {
+  const body = { v: 1, models: ['claude-opus-5-5', 'grok-4.7'], incomplete: false, rows: [[Date.UTC(2026, 10, 20), 1, 0, 1, 2, 3, 4, 1], [Date.UTC(2026, 10, 20, 1), 0, 1, 10, 0, 0, 0, 1]] };
+  const local = { record: 'lending', body: { friends: [A], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: ['gemini-4-neon', 'unknown'], rows: [[DAY, 0, 0, 0, 0, 5, 6, 7, 8, 1], [DAY, 1, 0, 0, 1, 1, 0, 0, 0, 1]], quotas: [], incomplete: false } };
+  const used = usedModels([{ kind: 'coda/token-lending', id: 'x/2026-11', body }, { kind: 'coda/token-lending', id: 'x/2026-12', body: {} }, { kind: 'coda/token-lending', id: 'bad', body }, local]);
+  assert.deepEqual(Object.fromEntries(used), { 'claude-opus-5-5': 10, 'grok-4.7': 10, 'gemini-4-neon': 26, unknown: 1 });
+  const record = buildPriceRecord({ used, table, source: 'litellm', fetchedAt: 1 });
+  assert.deepEqual(Object.keys(record.models), ['claude-opus-5-5', 'gemini-4-neon', 'grok-4.7']);
+});
+
 test('buildPriceRecord：models 只放用到且查得到价的型号，按名字排序；来源与拉取时刻原样写入；合协议', () => {
   const used = new Map([['grok-4.7', 5], ['claude-opus-5-5', 9], ['group/ds-flash', 100], ['gpt-6.2-sol-20261015', 1]]);
   const record = buildPriceRecord({ used, table, source: 'litellm', fetchedAt: 1_700_000_000_000 });
