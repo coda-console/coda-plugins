@@ -9,12 +9,17 @@ import { createInterface } from 'node:readline';
 const config = JSON.parse(readFileSync(join(process.env.HOME, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
 const { command, args } = config.mcpServers.workspace;
 const shim = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'] });
-const listed = Promise.withResolvers();
+const listed = Promise.withResolvers(), names = [];
+let pages = 0;
 const send = message => shim.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 createInterface({ input: shim.stdout }).on('line', async line => {
   const { id, result } = JSON.parse(line);
   if (id === 1) { send({ method: 'notifications/initialized' }); send({ id: 2, method: 'tools/list' }); }
-  if (id === 2) { listed.resolve(result.tools.map(tool => tool.name)); send({ id: 3, method: 'tools/call', params: { name: 'remote_exec', arguments: {} } }); }
+  if (id === 2 || id >= 10) {
+    names.push(...result.tools.map(tool => tool.name));
+    if (result.nextCursor) send({ id: 10 + pages++, method: 'tools/list', params: { cursor: result.nextCursor } });
+    else { listed.resolve(names); send({ id: 3, method: 'tools/call', params: { name: 'remote_exec', arguments: {} } }); }
+  }
   if (id === 3) {
     const report = join(process.env.HOME, 'shim.json');
     writeFileSync(report + '.tmp', JSON.stringify({ tools: await listed.promise, call: JSON.parse(line) }));

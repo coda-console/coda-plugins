@@ -3,11 +3,12 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-// The project machine may grow its `workspace__` tools between a session and its resume: new tools, and optional parameters on
-// the ones saved (its description may be reworded). Everything else must be what was saved, so nothing is revoked or narrowed.
-const growsWorkspace = tool => tool.name.startsWith('workspace__');
-function sameTool(saved, now) {
-  if (!growsWorkspace(saved)) return isDeepStrictEqual(saved, now);
+// The project machine may grow the `workspace__` tools of its workspace service between a session and its resume: new tools, and
+// optional parameters on the ones saved (its description may be reworded). Everything else, including every named MCP service
+// whatever its tool names, must be what was saved, so nothing is revoked or narrowed.
+const growsWorkspace = (server, tool) => server === 'workspace' && tool.name.startsWith('workspace__');
+function sameTool(saved, now, server) {
+  if (!growsWorkspace(server, saved)) return isDeepStrictEqual(saved, now);
   const { description: _, inputSchema: before = {}, ...rest } = saved, { description: __, inputSchema: after = {}, ...current } = now;
   const { properties: oldProperties = {}, required: oldRequired = [], ...oldSchema } = before;
   const { properties: newProperties = {}, required: newRequired = [], ...newSchema } = after;
@@ -22,7 +23,7 @@ function resumable(saved, specs) {
     const old = before.get(spec.name), was = byName(old?.tools ?? []), has = byName(spec.tools);
     return (!old || isDeepStrictEqual({ ...old, tools: 0 }, { ...spec, tools: 0 }))
       && [...was.keys()].every(name => has.has(name))
-      && spec.tools.every(tool => was.has(tool.name) ? sameTool(was.get(tool.name), tool) : growsWorkspace(tool));
+      && spec.tools.every(tool => was.has(tool.name) ? sameTool(was.get(tool.name), tool, spec.description) : growsWorkspace(spec.description, tool));
   });
 }
 

@@ -185,14 +185,14 @@ async function workspaceBackend(t, backend) {
   };
 }
 
-test('the friend workspace tools are what the project machine lists of the allowed set, and the old three make it ready', async t => {
+test('the friend workspace tools are the `workspace__` ones the project machine lists, any new one included, and the old three make it ready', async t => {
   const call = await workspaceBackend(t, [...toolNames, 'remote_exec', 'workspace__other']);
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
   const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
   assert.equal(prompt.error, undefined);
-  assert.deepEqual(prompt.result._meta.tools, toolNames);
-  assert.deepEqual(prompt.result._meta.eager, toolNames);
+  assert.deepEqual(prompt.result._meta.tools, [...toolNames, 'workspace__other']);
+  assert.deepEqual(prompt.result._meta.eager, [...toolNames, 'workspace__other']);
 });
 
 test('a project machine that also lists the background command tools has them exposed', async t => {
@@ -206,13 +206,20 @@ test('a project machine that also lists the background command tools has them ex
   assert.deepEqual(prompt.result._meta.eager, names);
 });
 
-test('a project machine that lists none of the allowed tools is never ready', async t => {
-  const call = await workspaceBackend(t, ['remote_exec', 'workspace__other']);
+test('a project machine that lists no `workspace__` tool is never ready', async t => {
+  const call = await workspaceBackend(t, ['remote_exec', 'other__read_file']);
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
   await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),
     { message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
 });
+
+// A backend of name arrays is paged: each array is one `tools/list` page and `nextCursor` is the next page's index.
+function page(backend, cursor) {
+  const pages = Array.isArray(backend[0]) ? backend : [backend], index = Number(cursor ?? 0);
+  const result = { tools: pages[index].map(name => ({ name, inputSchema: { type: 'object' } })) };
+  return index + 1 < pages.length ? { ...result, nextCursor: String(index + 1) } : result;
+}
 
 // The Core isolated entry (agent/isolated-entry.mjs) opens its run with `core: true` and forwards to Core's callback.
 async function coreBackend(t, backend) {
@@ -226,7 +233,7 @@ async function coreBackend(t, backend) {
     forward: async payload => {
       const message = JSON.parse(JSON.parse(payload).body);
       const result = message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } }
-        : message.method === 'tools/list' ? { tools: backend.map(name => ({ name, inputSchema: { type: 'object' } })) } : {};
+        : message.method === 'tools/list' ? page(backend, message.params?.cursor) : {};
       return { status: message.id === undefined ? 202 : 200, headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) };
     } });
@@ -251,7 +258,8 @@ for (const [title, backend, exposed] of [
   ['an old three-tool project machine', [...toolNames, 'remote_exec'], toolNames],
   ['a five-tool project machine', [...toolNames, 'workspace__bash_output', 'workspace__bash_stop', 'remote_exec'],
     [...toolNames, 'workspace__bash_output', 'workspace__bash_stop']],
-]) test(`the Core isolated entry exposes what ${title} lists of the allowed set and is ready`, async t => {
+  ['a project machine with a new workspace tool', [...toolNames, 'remote_exec', 'workspace__other'], [...toolNames, 'workspace__other']],
+]) test(`the Core isolated entry exposes the \`workspace__\` tools ${title} lists and is ready`, async t => {
   const call = await coreBackend(t, backend);
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
@@ -261,8 +269,18 @@ for (const [title, backend, exposed] of [
   assert.deepEqual(prompt.result._meta.eager, exposed);
 });
 
-test('the Core isolated entry is never ready when the project machine lists none of the allowed tools', async t => {
-  const call = await coreBackend(t, ['remote_exec', 'workspace__other']);
+test('the Core isolated entry is ready once the `workspace__` tools of every page have been delivered', async t => {
+  const call = await coreBackend(t, [[...toolNames, 'remote_exec'], ['workspace__bash_output', 'workspace__bash_stop']]);
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+  assert.equal(prompt.error, undefined);
+  assert.deepEqual(prompt.result._meta.tools, [...toolNames, 'workspace__bash_output', 'workspace__bash_stop']);
+  assert.deepEqual(prompt.result._meta.eager, [...toolNames, 'workspace__bash_output', 'workspace__bash_stop']);
+});
+
+test('the Core isolated entry is never ready when the project machine lists no `workspace__` tool', async t => {
+  const call = await coreBackend(t, ['remote_exec', 'other__read_file']);
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
   await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),

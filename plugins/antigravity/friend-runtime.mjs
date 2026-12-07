@@ -22,8 +22,7 @@ const MAX_BYTES = 1024 * 1024;
 const rpc = { jsonrpc: '2.0' };
 const preset = 'coda-friend';
 const methods = new Set(['initialize', 'session/new', 'session/resume', 'session/prompt', 'session/set_config_option', 'session/cancel']);
-// What the controller's workspace MCP may offer; what the project machine lists of it (older ones list the first three) is what is exposed.
-const workspaceTools = ['read_file', 'write_file', 'bash', 'bash_output', 'bash_stop'].map(name => `workspace__${name}`);
+// The project machine's workspace tools are the `workspace__` ones it lists; those (older ones list the first three) are what is exposed.
 const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 const exec = promisify(execFile);
@@ -269,7 +268,7 @@ export async function start(run, { executable, login = readLogin, spawnAgent = s
   const token = await login(run.signal).catch(() => null);
   if (!token) throw new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录');
   run.signal.throwIfAborted();
-  if (!run.catalog) run.workspaceTools.push(...(await run.discover()).filter(name => workspaceTools.includes(name)));
+  if (!run.catalog) run.workspaceTools.push(...(await run.discover()).filter(name => name.startsWith('workspace__')));
   run.signal.throwIfAborted();
   await mkdir(run.directory, { recursive: true, mode: 0o700 });
   // Seatbelt matches canonical paths, including when the state root starts with /var.
@@ -444,6 +443,7 @@ async function discoverTools(server, forward, deadline) {
 
 async function loopback(names, tools, forward, ready, catalog) {
   const path = '/' + randomUUID();
+  const delivered = new Set();
   const server = createServer(async (request, response) => {
     const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
     if (request.method !== 'POST' || !(request.url === path || names.includes(name))) return response.writeHead(404).end();
@@ -466,8 +466,13 @@ async function loopback(names, tools, forward, ready, catalog) {
         throw new Error('主控 MCP 应答不完整');
       const incoming = Object.fromEntries(['content-type', 'mcp-session-id']
         .filter(name => typeof result.headers?.[name] === 'string').map(name => [name, result.headers[name]]));
-      const listed = !name && command.method === 'tools/list' && result.status === 200
-        && (catalog || tools.length > 0 && tools.every(name => result.body.includes(JSON.stringify(name))));
+      let listed = !name && command.method === 'tools/list' && result.status === 200;
+      if (listed && !catalog) {
+        // The list may arrive over several pages, as plain JSON or as event-stream data lines.
+        for (const line of result.body.startsWith('{') ? [result.body] : result.body.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6)))
+          try { for (const tool of JSON.parse(line).result?.tools ?? []) delivered.add(tool?.name); } catch { /* not a JSON list */ }
+        listed = tools.length > 0 && tools.every(tool => delivered.has(tool));
+      }
       response.writeHead(result.status, incoming).end(result.body, listed ? ready : undefined);
     } catch { response.writeHead(502).end('主控 MCP 已断开'); }
   });

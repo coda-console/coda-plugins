@@ -471,3 +471,31 @@ test('a resumed isolated session accepts new workspace tools and optional parame
   await refused([...old, { name: 'other_tool', description: 'New', inputSchema: schema({}) }]);
   await refused(old.map(tool => tool.name === 'echo' ? { ...tool, name: 'workspace__echo' } : tool));
 });
+
+test('a resumed isolated session holds a named MCP service to what was saved, even for tools named like the workspace ones', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'coda-isolated-named-growth-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+  const report = { name: 'workspace__report', description: 'Report', inputSchema: schema({ id: { type: 'string' } }, ['id']) };
+  const read = { name: 'workspace__read_file', description: 'Read', inputSchema: schema({ path: { type: 'string' } }, ['path']) };
+  let services = { workspace: [read], reports: [report] };
+  const server = createServer(async (req, res) => {
+    if (req.method === 'GET') return res.end(JSON.stringify(Object.keys(services)));
+    const { id, method } = JSON.parse(await new Response(req).text());
+    if (method === 'notifications/initialized') return res.writeHead(202).end();
+    res.end(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'initialize' ? { protocolVersion: '2025-03-26' } : { tools: services[req.url.slice(1)] } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const tools = reverseTools(root, 'http://127.0.0.1:' + server.address().port + '/'), threadId = randomUUID();
+  await tools.thread({}, false, async () => ({ thread: { id: threadId } }));
+  const resume = () => tools.thread({ threadId }, true, async () => ({ thread: { id: threadId } }));
+  const refused = async next => { services = next; await assert.rejects(resume(), /工具列表已变更/); };
+
+  await resume();
+  services = { workspace: [read, { ...report, name: 'workspace__bash' }], reports: [report] };
+  await resume();
+  await refused({ workspace: [read], reports: [{ ...report, inputSchema: schema({ id: { type: 'string' }, note: { type: 'string' } }, ['id']) }] });
+  await refused({ workspace: [read], reports: [report, { ...report, name: 'workspace__other' }] });
+  await refused({ workspace: [read], reports: [report], audit: [{ ...report, name: 'workspace__audit' }] });
+});

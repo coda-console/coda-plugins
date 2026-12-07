@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import { Readable, Writable } from 'node:stream';
 import { ndJsonStream } from '@agentclientprotocol/sdk';
 import { openIsolated } from '../friend-runtime.mjs';
+import { forwardRequest } from './forward.mjs';
 
 const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback, CODA_PLUGIN_STATE: state } = process.env;
 if (!directory || !callback || !state) throw new Error('缺少 Core 隔离运行时环境');
@@ -16,10 +17,9 @@ const native = await openIsolated({
   async forward({ server, method, headers, body }, requestSignal) {
     callbacks++;
     try {
-      const response = await fetch(server ? callback + '/' + server : callback, {
+      return await forwardRequest(server ? callback + '/' + server : callback, {
         method, headers, body, signal: AbortSignal.any([signal, requestSignal]),
       });
-      return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() };
     } finally { callbacks--; }
   },
 }, state);
