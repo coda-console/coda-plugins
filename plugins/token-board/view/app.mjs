@@ -253,7 +253,7 @@ function modelDetail(m, total, scope) {
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
     ...borrowParts(m, agents, scope, priced),
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
-    hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [shown(name), item.api ? (item.api !== name ? item.api : null) : direct ? '直连' : null, item]; }), priced) : null);
+    hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [name === UNKNOWN_MODEL ? UNKNOWN_LABEL : shown(name), item.api ? (item.api !== name ? item.api : null) : direct ? '直连' : null, item]; }), priced) : null);
 }
 // 消耗榜上，这个时间窗里有已确认借入、却不在消耗型号列表里的型号（借用与消耗跨时段错位）：「我」与单身份本人行看本机借入，好友行看本机借给 TA 的与 TA 分享的借入。
 function borrowedOnly(models, scope) {
@@ -382,13 +382,13 @@ function lendModelDetail(m, total, scope) {
 // 慈善榜「我」卡片里的经手转借：不计入名次与合计，单独一块，点开按型号（和链路、好友）看；原始出借为 0 也看得到。
 function transitBlock(transit) {
   if (!(transit.totalTokens > 0 || transit.turns > 0)) return null;
-  const key = `${board}|transit`, open = expanded.has(key);
+  const key = `${board}|transit`, open = expanded.has(key), models = visibleModels(transit.models);
   return h('div', { class: 'transit' },
     h('button', { class: 'transit-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
       h('span', { class: 'num' }, '另经手转借 ', h('b', {}, tokens(transit.totalTokens)), '（不计入慈善榜排名）'), h('span', { class: 'chev', 'aria-hidden': 'true' })),
-    open ? h('ul', { class: 'items transit-list' }, visibleModels(transit.models).map(m => h('li', {},
+    open ? (!models.length ? h('p', { class: 'empty' }, '没有模型明细') : h('ul', { class: 'items transit-list' }, models.map(m => h('li', {},
       h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(m, hasPrice(m.model)))),
-      h('ul', { class: 'items' }, cellsOf(m.model, cell => cell.dir === 'transit').map(cell => borrowRow(cell, { priced: hasPrice(m.model), label: h('span', {}, '经手 ', friendName(cell.friend)), tone: 'out', scope: 'local', model: m.model })))))) : null);
+      h('ul', { class: 'items' }, cellsOf(m.model, cell => cell.dir === 'transit').map(cell => borrowRow(cell, { priced: hasPrice(m.model), label: h('span', {}, '经手 ', friendName(cell.friend)), tone: 'out', scope: 'local', model: m.model }))))))) : null);
 }
 // 慈善榜、乞讨榜的「我」卡片：借出（借入）的总量、金额、回合、四项分布与型号列表；经手转借（慈善榜）另起一块；没读全写一句。
 function lendMine(total, machines) {

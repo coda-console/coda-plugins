@@ -1077,3 +1077,27 @@ test('慈善榜、乞讨榜·unknown 且有 Token：显示「未知型号」，�
   assert.ok(list.textContent.includes('未知型号90'), list.textContent);
   assert.ok(!page.text().includes('unknown'));
 });
+
+test('慈善榜·只有 unknown 0 Token 占位的经手转借：展开后写「没有模型明细」，不渲染空列表', async t => {
+  const transit = lendingEntry({ lent: [grantG1({ dir: 2, title: '中转', chain: [B, C, UNKNOWN], quota: undefined })], borrowed: [] }, [noModelFact(MINE, 'g-1')]);
+  const { page } = await open(t, lendFriends(transit));
+  switchTo(page, '慈善');
+  const head = page.all(n => n.attrs?.class === 'transit-head')[0];
+  assert.ok(head, '有一回合的经手转借仍显示入口');
+  head.fire('click');
+  assert.equal(page.all(n => n.attrs?.class === 'items transit-list').length, 0);
+  assert.deepEqual(texts(page, 'empty'), ['没有模型明细']);
+  assert.ok(!page.text().includes('unknown'));
+});
+
+test('消耗榜·请求来源：型号是 unknown 且有 Token（带服务接口）时，请求来源写「未知型号」而不是 unknown', async t => {
+  const rows = [row({ asked: 'unknown', service, served: 'unknown', input: 500 }), row({ asked: 'unknown', served: 'unknown', input: 100 })];
+  const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows })]);
+  assert.deepEqual(heads(page).map(head => head.children[0].children[0].textContent), ['未知型号']);
+  heads(page)[0].fire('click');
+  const sources = sections(page)['请求来源'];
+  assert.ok(sources?.length, page.text());
+  assert.ok(sources.every(text => text.startsWith('未知型号')), sources.join('|'));
+  assert.ok(sources.some(text => text.includes('openai-responses')) && sources.some(text => text.includes('直连')), sources.join('|'));
+  assert.ok(!page.text().includes('unknown'), page.text());
+});
