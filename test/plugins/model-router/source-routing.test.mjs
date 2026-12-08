@@ -1,7 +1,7 @@
 // 日常路由（逻辑模型组）引用 model-router/source@1：本机 Source 直接执行，别的机器的 Source 经持有机的 direct 流（mode=route）转发；
 // 候选、冷却、故障切换与物理服务同一套，且两种路径都不写评测回执。别的机器的持有机是第二个真实的 ModelRouter（自己的 Sources 与回执）。
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -544,4 +544,60 @@ test('Source 路径同样放宽尝试上限：9 个失败的 Source 之后第 10
   const answer = await h.ask('openai-completions');
   assert.equal(answer.status, 200);
   assert.equal(answer.headers.get('x-coda-router-leaf'), good.recordId);
+});
+
+const traceOf = h => readFileSync(join(h.state, 'route-trace.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+
+test('Source 路径的关联号与逐候选轨迹：与物理服务同口径（离线跳过、失败枚举、转发），recent 与落盘都不含 Key、请求与响应正文', async t => {
+  const h = await machine(t);
+  const off = await h.open(sse(), { id: 'off', name: '停用', enabled: false });
+  const unauthorized = await h.open(json(401, { error: 'source-secret-body' }), { id: 'bad', name: '鉴权失败' });
+  const good = await h.open(json(200, { secret: 'reply-body' }), { id: 'good', name: '好的' });
+  await h.save({ g: { tiers: free([[off.recordId, 'a'], [unauthorized.recordId, 'b'], [good.recordId, 'c']]) } });
+  const { status, headers } = await h.ask('openai-completions', { messages: [{ role: 'user', content: 'private prompt' }] }, { authorization: 'Bearer client-secret' });
+  assert.equal(status, 200);
+  const record = (await h.status()).recent.at(-1);
+  assert.equal(headers.get('x-coda-router-request'), record.requestId);
+  assert.match(record.requestId, /^[0-9a-f]{12}$/);
+  assert.deepEqual([record.attempts, record.skipped, record.budgetExhausted, record.streamBroken, record.switched], [2, 1, false, false, true]);
+  assert.deepEqual(record.steps.map(({ action, reason, outcome, status: code, cooldownScope, cooldownKind, leafId: id }) => [action, reason, outcome, code, cooldownScope, cooldownKind, id]), [
+    ['skipped', 'offline', undefined, undefined, undefined, undefined, off.recordId],
+    ['failed', undefined, 'http_error', 401, 'leaf', 'other', unauthorized.recordId],
+    ['forwarded', undefined, undefined, 200, undefined, undefined, good.recordId]]);
+  await h.router.stop();
+  const lines = traceOf(h);
+  assert.deepEqual(lines.map(line => line.requestId), [record.requestId]);
+  assert.deepEqual(lines[0].steps.map(step => step.action), ['skipped', 'failed', 'forwarded']);
+  assert.doesNotMatch(JSON.stringify([record, lines]), new RegExp(`${KEY}|client-secret|private prompt|source-secret-body|reply-body`));
+});
+
+test('Source 已提交流的上游中途断开：记录标 streamBroken，落盘一条完整记录；客户端在尝试途中取消记 499', async t => {
+  const h = await machine(t);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const broken = await h.open((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); gate.then(() => req.socket.destroy()); }, { id: 'broken', name: '断流' });
+  await h.save({ g: { tiers: free([[broken.recordId, 'm']]) } });
+  const response = await fetch(`${h.services.state.handles[0].url}/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }) });
+  const reader = response.body.getReader();
+  await reader.read();
+  assert.equal((await h.status()).recent.at(-1).streamBroken, false);
+  release();
+  await reader.read().catch(() => {});
+  await waitFor(async () => (await h.status()).recent.at(-1).streamBroken === true, '标记流中断');
+  const requestId = response.headers.get('x-coda-router-request');
+  assert.equal((await h.status()).recent.at(-1).requestId, requestId);
+
+  const hung = await h.open(() => {}, { id: 'hung', name: '挂住' });
+  await h.save({ g: { tiers: free([[hung.recordId, 'm']]) } });
+  const controller = new AbortController();
+  const pending = fetch(`${h.services.state.handles[0].url}/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }), signal: controller.signal }).catch(() => {});
+  await waitFor(() => received(hung.up).length === 1, '请求到了挂住的上游');
+  controller.abort();
+  await pending;
+  await waitFor(async () => (await h.status()).recent.length === 2, '499 记录');
+  const [first, second] = (await h.status()).recent;
+  assert.deepEqual([second.status, second.leafId, second.attempts, second.steps.map(({ outcome }) => outcome)], [499, null, 1, ['aborted']]);
+  await h.router.stop();
+  assert.deepEqual(traceOf(h).map(({ requestId: id, status, streamBroken }) => [id, status, streamBroken]), [[requestId, 200, true], [second.requestId, 499, false]]);
+  assert.equal(first.streamBroken, true);
 });

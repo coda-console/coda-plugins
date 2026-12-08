@@ -4,7 +4,7 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -68,7 +68,7 @@
         "operations": {
           "status": {
             "safe": true,
-            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表与空间里全部 Sources 的摘要（非密字段）、生效中的冷却项与最近的路由记录（至多 50 条）。",
+            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表与空间里全部 Sources 的摘要（非密字段）、生效中的冷却项与最近的路由记录（至多 50 条；每条带请求关联号 requestId 与脱敏的逐候选轨迹 steps，只含叶子 ID、型号、tier、状态码、耗时与固定枚举，不含请求、响应正文、认证头与上游错误文案）。",
             "input": { "type": "object", "additionalProperties": false },
             "result": {
               "type": "object",
@@ -168,7 +168,34 @@
                       "cost": { "type": ["string", "null"] },
                       "status": { "type": "integer" },
                       "ms": { "type": "integer" },
-                      "switched": { "type": "boolean" }
+                      "switched": { "type": "boolean" },
+                      "requestId": { "type": "string" },
+                      "attempts": { "type": "integer" },
+                      "skipped": { "type": "integer" },
+                      "budgetExhausted": { "type": "boolean" },
+                      "streamBroken": { "type": "boolean" },
+                      "steps": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "action": { "enum": ["skipped", "forwarded", "failed"] },
+                            "leafId": { "type": "string" },
+                            "model": { "type": "string" },
+                            "tier": { "type": "string" },
+                            "cost": { "type": "string" },
+                            "reason": { "enum": ["offline", "cooldown", "budget_attempts", "budget_timeout"] },
+                            "outcome": { "enum": ["http_error", "quota_exhausted", "transport_error", "connect_timeout", "headers_timeout", "aborted", "invalid_url"] },
+                            "status": { "type": "integer" },
+                            "ms": { "type": "integer" },
+                            "cooldownScope": { "enum": ["leaf", "pool"] },
+                            "cooldownKind": { "enum": ["quota", "transient", "other"] }
+                          },
+                          "required": ["action", "leafId", "model", "tier", "cost"],
+                          "additionalProperties": false
+                        }
+                      }
                     },
                     "required": ["at", "group", "api", "leafId", "model", "tier", "cost", "status", "ms", "switched"],
                     "additionalProperties": false

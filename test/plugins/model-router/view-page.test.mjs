@@ -503,6 +503,54 @@ test('诊断：锚点的生效冷却（范围、key、剩余时间、原因）�
   ], '最新的在前');
 });
 
+test('诊断的新版路由记录：关联号、流中断、预算与跳过提示，折叠的逐候选轨迹；旧版缺省这些字段的记录照旧显示', async t => {
+  const step = (action, fields) => ({ action, leafId: leafId(1), model: 'm1', tier: '免费', cost: 'free', ...fields });
+  const recent = [
+    { at: NOW - 90_000, group: 'g', api: CHAT, leafId: leafId(1), model: 'm1', tier: '免费', cost: 'free', status: 200, ms: 120, switched: false },
+    { at: NOW - 60_000, group: 'g', api: CHAT, leafId: leafId(2), model: 'm2', tier: '免费', cost: 'free', status: 200, ms: 300, switched: true, requestId: 'abc123def456', attempts: 2, skipped: 1, budgetExhausted: false, streamBroken: false, steps: [
+      step('skipped', { reason: 'offline', leafId: leafId(3) }),
+      step('failed', { outcome: 'http_error', status: 503, ms: 80, cooldownScope: 'leaf', cooldownKind: 'transient' }),
+      step('forwarded', { leafId: leafId(2), model: 'm2', status: 200, ms: 5 })] },
+    { at: NOW - 30_000, group: 'g', api: CHAT, leafId: leafId(1), model: 'm1', tier: '免费', cost: 'free', status: 200, ms: 900, switched: false, requestId: 'f00d00001111', attempts: 1, skipped: 0, budgetExhausted: false, streamBroken: true, steps: [step('forwarded', { status: 200, ms: 4 })] },
+    { at: NOW - 20_000, group: 'g', api: CHAT, leafId: null, model: null, tier: null, cost: null, status: 499, ms: 15, switched: false, requestId: 'cafe00002222', attempts: 1, skipped: 0, budgetExhausted: false, streamBroken: false, steps: [step('failed', { outcome: 'aborted', ms: 15 })] },
+    { at: NOW - 10_000, group: 'g', api: CHAT, leafId: null, model: null, tier: null, cost: null, status: 503, ms: 7, switched: true, requestId: 'beef00003333', attempts: 1, skipped: 2, budgetExhausted: true, streamBroken: false, steps: [
+      step('failed', { outcome: 'quota_exhausted', status: 429, ms: 3, cooldownScope: 'pool', cooldownKind: 'quota' }),
+      step('skipped', { reason: 'cooldown', leafId: leafId(2), cooldownScope: 'pool', cooldownKind: 'transient' }),
+      step('skipped', { reason: 'budget_attempts', leafId: leafId(3) })] },
+  ];
+  const v = await open(t, [node('x', 'Mac', { local: true, recent })]);
+  const routes = v.classes('route');
+  assert.deepEqual(routes.map(row => row.textContent.split('逐候选轨迹')[0]), [
+    '03:29:50 g · Chat · 切换过 · #beef00003333无可用叶子 · 503 · 7 毫秒触达尝试预算 · 跳过 2 个候选',
+    '03:29:40 g · Chat · #cafe00002222客户端取消 · 499 · 15 毫秒',
+    '03:29:30 g · Chat · #f00d00001111叶子一 · m1 · 免费（免费） · 200 · 900 毫秒流中途中断',
+    '03:29:00 g · Chat · 切换过 · #abc123def456叶子二 · m2 · 免费（免费） · 200 · 300 毫秒跳过 1 个候选 · 尝试 2 次',
+    '03:28:30 g · Chat叶子一 · m1 · 免费（免费） · 200 · 120 毫秒',
+  ]);
+  const detailsOf = row => v.page.all(n => n.tag === 'details', row)[0];
+  assert.deepEqual(routes.map(row => detailsOf(row)?.attrs.open), [undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual(routes.map(row => Boolean(detailsOf(row))), [true, true, true, true, false], '有切换、跳过、失败或流中断的才带轨迹；旧记录没有');
+  assert.deepEqual(v.page.all(n => n.tag === 'summary', routes[3]).map(n => n.textContent), ['逐候选轨迹（3 步）']);
+  const linesOf = row => v.page.all(n => n.attrs?.class === 'step-line', row).map(line => line.textContent);
+  assert.deepEqual(linesOf(routes[3]), [
+    '离线、停用或未就绪，跳过 · 叶子三 · m1',
+    '失败：HTTP 错误，冷却叶子 · 叶子一 · m1 · 503 · 80 毫秒',
+    '已转发 · 叶子二 · m2 · 200 · 5 毫秒',
+  ]);
+  assert.deepEqual(linesOf(routes[0]), [
+    '失败：配额耗尽，冷却额度池 · 叶子一 · m1 · 429 · 3 毫秒',
+    '冷却中，跳过（额度池 · 可重试） · 叶子二 · m1',
+    '尝试次数已达上限，未尝试 · 叶子三 · m1',
+  ]);
+  assert.deepEqual(linesOf(routes[1]), ['失败：客户端取消 · 叶子一 · m1 · 15 毫秒']);
+  assert.deepEqual(linesOf(routes[2]), ['已转发 · 叶子一 · m1 · 200 · 4 毫秒']);
+  // 展开状态按关联号记着，重绘后保持。
+  detailsOf(routes[3]).fire('toggle', { target: { open: true } });
+  await v.click(v.buttons('刷新').at(-1));
+  assert.equal(detailsOf(v.classes('route')[3]).attrs.open, '');
+  assert.equal(detailsOf(v.classes('route')[0]).attrs.open, undefined);
+});
+
 test('样式只用宿主主题变量：每个颜色字面量都是 var(--coda-*, 兜底) 里的兜底', async () => {
   const { readFileSync } = await import('node:fs');
   const css = readFileSync(new URL('../../../plugins/model-router/view/style.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');

@@ -39,7 +39,7 @@ export class ModelRouter {
       summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: policy => { this.policyChanged(policy); this.revise(); this.metadata.kick(); },
     });
     this.sources = new SourceService(coda, { dir: coda.plugin.state, now: this.now, log: this.log, machine: () => this.sync.machineName, owner: () => this.sync.machineId, listing: this.listing, maxBodyBytes: this.maxBodyBytes });
-    this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, getLimits: this.getLimits, callSource: (leaf, request, options) => this.callSource(leaf, request, options), cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits });
+    this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, getLimits: this.getLimits, callSource: (leaf, request, options) => this.callSource(leaf, request, options), cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits, stateDir: coda.plugin.state });
     try {
       this.disposables.push(
         coda.handle(POLICY, 'status', () => this.status()),

@@ -1,6 +1,9 @@
 // 本地路由器：候选队列、转发、故障分类与流式透传，以本地假上游服务验证；冷却用可注入的时钟。
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { COOLDOWN, Cooldowns, LIMITS, RouterServer, candidates, classify, headerValue, isQuotaExhausted, retryAfterMs, stripHeaders } from '../../../plugins/model-router/lib/router.mjs';
 import { FakeTimers, groups, json, leaf, leafId, resetting, snapshot, stalledTransport, upstream, waitFor } from './harness.mjs';
@@ -17,10 +20,10 @@ async function ask(port, path, body, { method = 'POST', headers = {} } = {}) {
 }
 
 // `spec` 是 harness.groups 的入参；叶子 1…n 各有一个假上游。
-async function setup(t, { spec, leaves = [], limits, timers, transports } = {}) {
+async function setup(t, { spec, leaves = [], limits, timers, transports, ...extra } = {}) {
   const clock = { t: T0 }, state = { policy: spec && { version: { generation: 1, editor: 'a' }, groups: groups(spec) }, leaves };
   const cooldowns = new Cooldowns(() => clock.t);
-  const server = new RouterServer({ getPolicy: () => state.policy, getLeaves: () => state.leaves, cooldowns, now: () => clock.t, limits, ...(timers && { timers }), ...(transports && { transports }) });
+  const server = new RouterServer({ getPolicy: () => state.policy, getLeaves: () => state.leaves, cooldowns, now: () => clock.t, limits, ...(timers && { timers }), ...(transports && { transports }), ...extra });
   const port = await server.listen();
   t.after(() => server.close());
   return { clock, state, cooldowns, server, port, ask: (...args) => ask(port, ...args) };
@@ -333,7 +336,11 @@ test('付费 tier 只在 paidFallback 时用：免费的都失败后才进', asy
   const answer = await on.ask('/openai/v1/chat/completions', body);
   assert.deepEqual(answer.json(), { from: 'paid' });
   assert.equal(answer.headers.get('x-coda-router-tier'), encodeURIComponent('付费'));
-  assert.deepEqual(on.server.recent()[0], { at: T0, group: 'g', api: 'openai-completions', leafId: leafId(2), model: 'p', tier: '付费', cost: 'paid', status: 200, ms: 0, switched: true });
+  const requestId = answer.headers.get('x-coda-router-request');
+  assert.deepEqual(on.server.recent()[0], { at: T0, group: 'g', api: 'openai-completions', leafId: leafId(2), model: 'p', tier: '付费', cost: 'paid', status: 200, ms: 0, switched: true,
+    requestId, attempts: 2, skipped: 0, budgetExhausted: false, streamBroken: false, steps: [
+      { action: 'failed', leafId: leafId(1), model: 'm', tier: '免费', cost: 'free', outcome: 'http_error', status: 500, cooldownScope: 'pool', cooldownKind: 'transient', ms: 0 },
+      { action: 'forwarded', leafId: leafId(2), model: 'p', tier: '付费', cost: 'paid', status: 200, ms: 0 }] });
 });
 
 test('全部失败：回最后一个留下的上游失败响应，没有就是 503（按各 api 的错误格式）', async t => {
@@ -502,7 +509,7 @@ test('路由记录是内存环形缓冲：只留最近若干条，不含正文�
   for (let i = 0; i < 5; i++) await r.ask('/openai/v1/chat/completions', { ...body, messages: [{ role: 'user', content: 'private prompt' }] }, { headers: { authorization: 'Bearer top-secret' } });
   const recent = r.server.recent();
   assert.equal(recent.length, 3);
-  assert.deepEqual(Object.keys(recent[0]).sort(), ['api', 'at', 'cost', 'group', 'leafId', 'model', 'ms', 'status', 'switched', 'tier']);
+  assert.deepEqual(Object.keys(recent[0]).sort(), ['api', 'at', 'attempts', 'budgetExhausted', 'cost', 'group', 'leafId', 'model', 'ms', 'requestId', 'skipped', 'status', 'steps', 'streamBroken', 'switched', 'tier']);
   assert.doesNotMatch(JSON.stringify(recent), /private prompt|top-secret|reply-body/);
 });
 
@@ -757,4 +764,263 @@ test('全部失败：队尾候选已被配额冷却挡住时不算预算截断�
   const answer = await r.ask(chat, body);
   assert.equal(answer.status, 429);
   assert.equal(other.requests.length, 0);
+});
+
+// ——— 请求关联号与逐候选轨迹 ———
+const stateDir = t => { const dir = mkdtempSync(join(tmpdir(), 'router-trace-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+const traceLines = dir => { try { return readFileSync(join(dir, 'route-trace.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)); } catch { return []; } };
+const last = server => server.recent().at(-1);
+
+test('x-coda-router-request：转发、全失败回放、503 与本地错误都带；不透传给上游；缺省是 12 位小写十六进制', async t => {
+  const good = await serve(t, json(200, { ok: true })), bad = await serve(t, json(500, { who: 'bad' }));
+  let n = 0;
+  const r = await setup(t, { nextRequestId: () => `req-${++n}`, limits: { body: 1024 },
+    spec: { g: { tiers: free([[1, 'm']]) }, bad: { tiers: free([[2, 'm']]) }, none: { tiers: free([[3, 'm']]) }, r: { api: 'openai-responses', tiers: free([[1, 'm']]) } },
+    leaves: [leaf(1, `${good.url}/v1`), leaf(2, `${bad.url}/v1`), leaf(3, 'u', { offline: true })] });
+  const forwarded = await r.ask(chat, body, { headers: { 'x-coda-router-request': 'forged' } });
+  assert.equal(forwarded.headers.get('x-coda-router-request'), 'req-1');
+  assert.equal(forwarded.headers.get('x-coda-router-leaf'), leafId(1));
+  assert.equal(good.requests[0].headers['x-coda-router-request'], undefined);
+  const replied = await r.ask(chat, { ...body, model: 'bad' });
+  assert.equal(replied.status, 500);
+  assert.equal(replied.headers.get('x-coda-router-request'), 'req-2');
+  const none = await r.ask(chat, { ...body, model: 'none' });
+  assert.equal(none.status, 503);
+  assert.equal(none.headers.get('x-coda-router-request'), 'req-3');
+  const errors = [
+    [await r.ask(chat, { ...body, model: 'nope' }), 404], [await r.ask(chat, '{nope'), 400], [await r.ask(chat, '[1]'), 400],
+    [await r.ask('/responses/v1/responses', { model: 'r', input: 'x', previous_response_id: 'p' }), 400], [await r.ask(chat, JSON.stringify({ ...body, pad: 'x'.repeat(2000) })), 413],
+  ];
+  errors.forEach(([answer, status], i) => { assert.equal(answer.status, status); assert.equal(answer.headers.get('x-coda-router-request'), `req-${4 + i}`); });
+  // 本地拒绝也留一条没有候选的记录，响应头里的关联号查得到；没验证过的 body.model 不进记录。
+  assert.deepEqual(r.server.recent().map(record => record.requestId), ['req-1', 'req-2', 'req-3', 'req-4', 'req-5', 'req-6', 'req-7', 'req-8']);
+  assert.deepEqual(r.server.recent().slice(3).map(({ group, status, leafId: id, model, tier, cost, attempts, skipped, budgetExhausted, streamBroken, steps }) => [group, status, id, model, tier, cost, attempts, skipped, budgetExhausted, streamBroken, steps]),
+    [['', 404, null, null, null, null, 0, 0, false, false, []], ['', 400, null, null, null, null, 0, 0, false, false, []], ['', 400, null, null, null, null, 0, 0, false, false, []],
+      ['r', 400, null, null, null, null, 0, 0, false, false, []], ['', 413, null, null, null, null, 0, 0, false, false, []]]);
+  // 未知路径、方法不对等 infer 之前的本地错误不属于推理请求，没有关联号。
+  assert.equal((await r.ask('/openai/v1/nope', body)).headers.get('x-coda-router-request'), null);
+
+  const plain = await setup(t, { spec: { g: { tiers: free([[1, 'm']]) } }, leaves: [leaf(1, `${good.url}/v1`)] });
+  const ids = [(await plain.ask(chat, body)).headers.get('x-coda-router-request'), (await plain.ask(chat, body)).headers.get('x-coda-router-request')];
+  for (const id of ids) assert.match(id, /^[0-9a-f]{12}$/);
+  assert.notEqual(ids[0], ids[1]);
+});
+
+test('steps：离线、叶子与额度池的冷却在尝试之前跳过，记范围与类别；转发项带状态码与耗时', async t => {
+  const good = await serve(t, json(200, { ok: true }));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'a'], [2, 'b', { pool: 'P' }], [3, 'c'], [4, 'd']]) } },
+    leaves: [leaf(1, 'u', { offline: true }), leaf(2, 'u'), leaf(3, 'u'), leaf(4, `${good.url}/v1`)] });
+  r.cooldowns.set('pool:P', 60_000, 'x', 'quota');
+  r.cooldowns.set(`leaf:${leafId(3)}`, 60_000, 'HTTP 502', 'transient');
+  const answer = await r.ask(chat, body);
+  assert.equal(answer.status, 200);
+  const record = last(r.server);
+  assert.equal(record.requestId, answer.headers.get('x-coda-router-request'));
+  assert.deepEqual([record.attempts, record.skipped, record.budgetExhausted, record.streamBroken, record.switched], [1, 3, false, false, false]);
+  assert.deepEqual(record.steps, [
+    { action: 'skipped', reason: 'offline', leafId: leafId(1), model: 'a', tier: '免费', cost: 'free' },
+    { action: 'skipped', reason: 'cooldown', leafId: leafId(2), model: 'b', tier: '免费', cost: 'free', cooldownScope: 'pool', cooldownKind: 'quota' },
+    { action: 'skipped', reason: 'cooldown', leafId: leafId(3), model: 'c', tier: '免费', cost: 'free', cooldownScope: 'leaf', cooldownKind: 'transient' },
+    { action: 'forwarded', leafId: leafId(4), model: 'd', tier: '免费', cost: 'free', status: 200, ms: 0 },
+  ]);
+});
+
+test('steps：尝试中途写下的冷却挡住后面的同池候选，记为 cooldown 而不是预算截断；失败项带枚举结果、状态码与冷却', async t => {
+  const limited = await serve(t, json(429, { error: { message: 'slow down, private-detail' } }, { 'retry-after': '10' })), good = await serve(t, json(200, {}));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'a', { pool: 'P' }], [2, 'b', { pool: 'P' }], [3, 'c']]) } },
+    leaves: [leaf(1, `${limited.url}/v1`), leaf(2, `${good.url}/v1`), leaf(3, `${good.url}/v1`)], limits: { attempts: 1 } });
+  assert.equal((await r.ask(chat, body)).status, 429);   // 回留下的最后一条可重试失败
+  assert.deepEqual(last(r.server).steps, [
+    { action: 'failed', leafId: leafId(1), model: 'a', tier: '免费', cost: 'free', outcome: 'http_error', status: 429, cooldownScope: 'pool', cooldownKind: 'transient', ms: 0 },
+    { action: 'skipped', reason: 'cooldown', leafId: leafId(2), model: 'b', tier: '免费', cost: 'free', cooldownScope: 'pool', cooldownKind: 'transient' },
+    { action: 'skipped', reason: 'budget_attempts', leafId: leafId(3), model: 'c', tier: '免费', cost: 'free' },
+  ]);
+  assert.equal(last(r.server).budgetExhausted, true);
+  assert.equal(good.requests.length, 0);
+});
+
+test('steps：失败结果的固定枚举——http_error、quota_exhausted、transport_error、invalid_url', async t => {
+  const e500 = await serve(t, json(500, {})), e503 = await serve(t, json(503, {})), e401 = await serve(t, json(401, {})), quota = await serve(t, json(429, quotaBody)), dead = await reset(t);
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm'], [3, 'm'], [4, 'm'], [5, 'm'], [6, 'm'], [7, 'm']]) } },
+    leaves: [leaf(1, `${e500.url}/v1`), leaf(2, `${e503.url}/v1`), leaf(3, `${e401.url}/v1`), leaf(4, `${quota.url}/v1`), leaf(5, `${dead.url}/v1`), leaf(6, 'not a url'), leaf(7, 'ftp://x.invalid/v1')] });
+  assert.equal((await r.ask(chat, body)).status, 503);
+  const fields = ({ leafId: id, outcome, status, cooldownScope, cooldownKind }) => [Number(id.slice(-12)), outcome, status, cooldownScope, cooldownKind];
+  assert.deepEqual(last(r.server).steps.map(fields), [
+    [1, 'http_error', 500, 'pool', 'transient'], [2, 'http_error', 503, 'leaf', 'transient'], [3, 'http_error', 401, 'pool', 'other'],
+    [4, 'quota_exhausted', 429, 'pool', 'quota'], [5, 'transport_error', undefined, 'leaf', 'transient'], [6, 'invalid_url', undefined, undefined, undefined], [7, 'invalid_url', undefined, undefined, undefined]]);
+});
+
+test('steps：连接超时与等响应头超时记为各自的枚举，并带叶子冷却', async t => {
+  const hung = await serve(t, () => {}), good = await serve(t, json(200, {}));
+  const timers = new FakeTimers(), stalled = stalledTransport();
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm'], [3, 'm']]) } }, timers, limits: { connectMs: 111, headersMs: 222 },
+    leaves: [leaf(1, 'https://stalled.invalid/v1'), leaf(2, `${hung.url}/v1`), leaf(3, `${good.url}/v1`)], transports: { 'http:': http, 'https:': stalled } });
+  const answer = r.ask(chat, body);
+  await waitFor(() => stalled.made.length === 1 && timers.live(111).length === 1, '连接定时器');
+  timers.fire(111);
+  await waitFor(() => hung.requests.length === 1, '请求到了挂住的上游');
+  timers.fire(222);
+  assert.equal((await answer).status, 200);
+  assert.deepEqual(last(r.server).steps.map(({ outcome, cooldownScope, cooldownKind, action }) => [action, outcome, cooldownScope, cooldownKind]),
+    [['failed', 'connect_timeout', 'leaf', 'transient'], ['failed', 'headers_timeout', 'leaf', 'transient'], ['forwarded', undefined, undefined, undefined]]);
+});
+
+test('steps：预算截断——尝试次数与总时限各记各的原因，每个没试的候选一条', async t => {
+  const ups = await Promise.all([1, 2, 3].map(() => serve(t, json(500, {}))));
+  const leaves = ups.map((up, i) => leaf(i + 1, `${up.url}/v1`));
+  const spec = { g: { tiers: free([[1, 'm'], [2, 'm'], [3, 'm']]) } };
+  const capped = await setup(t, { spec, leaves, limits: { attempts: 2 } });
+  assert.equal((await capped.ask(chat, body)).status, 500);
+  let record = last(capped.server);
+  assert.deepEqual([record.attempts, record.skipped, record.budgetExhausted], [2, 1, true]);
+  assert.deepEqual(record.steps.map(({ action, reason, leafId: id }) => [action, reason, Number(id.slice(-12))]), [['failed', undefined, 1], ['failed', undefined, 2], ['skipped', 'budget_attempts', 3]]);
+
+  const slow = await serve(t, (req, res) => { slow.clock.t += 1000; json(500, {})(req, res); });
+  const timed = await setup(t, { spec, leaves: [leaf(1, `${slow.url}/v1`), leaves[1], leaves[2]], limits: { totalMs: 500 } });
+  slow.clock = timed.clock;
+  assert.equal((await timed.ask(chat, body)).status, 500);
+  record = last(timed.server);
+  assert.deepEqual([record.attempts, record.skipped, record.budgetExhausted], [1, 2, true]);
+  assert.deepEqual(record.steps.map(({ action, reason, ms }) => [action, reason, ms]), [['failed', undefined, 1000], ['skipped', 'budget_timeout', undefined], ['skipped', 'budget_timeout', undefined]]);
+});
+
+test('steps 至多 64 条且尝试项不丢：跳过项最多占 steps 减尝试上限条，其余只计入 skipped', async t => {
+  const good = await serve(t, json(200, {}));
+  const offline = Array.from({ length: 100 }, (_, i) => leaf(i + 1, 'u', { offline: true }));
+  const r = await setup(t, { spec: { g: { tiers: free([...offline.map((_, i) => [i + 1, 'm']), [101, 'm']]) } }, leaves: [...offline, leaf(101, `${good.url}/v1`)] });
+  assert.equal((await r.ask(chat, body)).status, 200);
+  const record = last(r.server);
+  assert.equal(record.skipped, 100);
+  assert.equal(record.steps.length, LIMITS.steps - LIMITS.attempts + 1);
+  assert.equal(record.steps.at(-1).action, 'forwarded');
+});
+
+test('流中途出错：记录标 streamBroken 并更新最终耗时；客户端主动断开不算中断', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const broken = await serve(t, (req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); gate.then(() => req.socket.destroy()); });
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm']]) } }, leaves: [leaf(1, `${broken.url}/v1`)] });
+  const response = await fetch(`http://127.0.0.1:${r.port}${chat}`, { method: 'POST', body: JSON.stringify(body) });
+  const reader = response.body.getReader();
+  await reader.read();
+  assert.equal(last(r.server).streamBroken, false);   // 已提交的流立即可见，此刻还没中断
+  r.clock.t += 700;
+  release();
+  await assert.rejects(async () => { for (;;) if ((await reader.read()).done) return; });
+  await waitFor(() => last(r.server).streamBroken === true, '标记流中断');
+  const record = last(r.server);
+  assert.deepEqual([record.status, record.ms, record.steps.at(-1).action, record.steps.at(-1).ms], [200, 700, 'forwarded', 0]);
+
+  let closed = false;
+  const alive = await serve(t, (req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); res.on('close', () => { closed = true; }); });
+  const c = await setup(t, { spec: { g: { tiers: free([[1, 'm']]) } }, leaves: [leaf(1, `${alive.url}/v1`)] });
+  const controller = new AbortController();
+  const stream = await fetch(`http://127.0.0.1:${c.port}${chat}`, { method: 'POST', body: JSON.stringify(body), signal: controller.signal });
+  await stream.body.getReader().read();
+  controller.abort();
+  await waitFor(() => closed, '上游连接被销毁');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual([last(c.server).status, last(c.server).streamBroken], [200, false]);
+});
+
+test('客户端在尝试途中取消：记一条 499 完成态，已走过的候选与进行中的那次（aborted）都在 steps 里', async t => {
+  const failing = await serve(t, json(500, {})), hung = await serve(t, () => {});
+  const dir = stateDir(t);
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm']]) } }, leaves: [leaf(1, `${failing.url}/v1`), leaf(2, `${hung.url}/v1`)], stateDir: dir });
+  const controller = new AbortController();
+  const pending = fetch(`http://127.0.0.1:${r.port}${chat}`, { method: 'POST', body: JSON.stringify(body), signal: controller.signal }).catch(() => {});
+  await waitFor(() => hung.requests.length === 1, '请求到了挂住的上游');
+  controller.abort();
+  await pending;
+  await waitFor(() => r.server.recent().length === 1, '499 记录');
+  const record = last(r.server);
+  assert.deepEqual([record.status, record.leafId, record.attempts, record.streamBroken], [499, null, 2, false]);
+  assert.deepEqual(record.steps.map(({ action, outcome }) => [action, outcome]), [['failed', 'http_error'], ['failed', 'aborted']]);
+  await r.server.close();
+  assert.deepEqual(traceLines(dir).map(({ status, requestId }) => [status, requestId]), [[499, record.requestId]]);
+});
+
+test('隐私：recent 与落盘日志里只有叶子 ID、型号、tier、状态码、耗时与固定枚举，没有请求、响应正文、认证头、Key 与上游错误文案；recent() 返回深拷贝', async t => {
+  const dir = stateDir(t);
+  const bad = await serve(t, json(500, { error: 'upstream-secret-body' })), good = await serve(t, json(200, { secret: 'reply-body' }));
+  const dead = await reset(t);
+  const r = await setup(t, { spec: { g: { tiers: free([[3, 'm'], [1, 'm'], [2, 'm']]) } }, leaves: [leaf(1, `${bad.url}/v1?key=url-secret`), leaf(2, `${good.url}/v1?key=url-secret`), leaf(3, `${dead.url}/v1`)], stateDir: dir });
+  const answer = await r.ask(chat, { ...body, messages: [{ role: 'user', content: 'private prompt' }] }, { headers: { authorization: 'Bearer top-secret', 'x-api-key': 'sk-client-key' } });
+  assert.equal(answer.status, 200);
+  await r.server.close();
+  const allowed = new Set(['action', 'reason', 'leafId', 'model', 'tier', 'cost', 'outcome', 'status', 'ms', 'cooldownScope', 'cooldownKind']);
+  for (const record of [...r.server.recent(), ...traceLines(dir)]) for (const step of record.steps) for (const key of Object.keys(step)) assert.ok(allowed.has(key), key);
+  const dump = JSON.stringify([r.server.recent(), readFileSync(join(dir, 'route-trace.jsonl'), 'utf8')]);
+  assert.doesNotMatch(dump, /private prompt|top-secret|sk-client-key|upstream-secret-body|reply-body|url-secret|127\.0\.0\.1|ECONN|socket hang up/);
+  const copy = r.server.recent();
+  copy[0].steps.push('x'); copy[0].status = 0;
+  assert.equal(r.server.recent()[0].steps.length, 3);
+  assert.equal(r.server.recent()[0].status, 200);
+});
+
+test('本地拒绝（413、坏 JSON、非对象、未知组、previous_response_id）的关联号在 recent 与落盘日志里都查得到，且不写入未验证的 model 原文', async t => {
+  const dir = stateDir(t), up = await serve(t, json(200, {}));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm']]) }, r: { api: 'openai-responses', tiers: free([[1, 'm']]) } }, leaves: [leaf(1, `${up.url}/v1`), leaf(2, `${up.url}/v1`, { kind: 'openai-responses' })],
+    limits: { body: 1024 }, stateDir: dir });
+  const answers = [
+    await r.ask(chat, '{nope'), await r.ask(chat, { ...body, model: 'secret-unverified-name' }), await r.ask(chat, JSON.stringify({ ...body, pad: 'x'.repeat(2000) })),
+    await r.ask('/responses/v1/responses', { model: 'r', input: 'x', previous_response_id: 'p' }),
+  ];
+  assert.deepEqual(answers.map(({ status }) => status), [400, 404, 413, 400]);
+  await r.server.close();
+  const ids = answers.map(({ headers }) => headers.get('x-coda-router-request'));
+  for (const records of [r.server.recent(), traceLines(dir)]) {
+    assert.deepEqual(records.map(({ requestId }) => requestId), ids);
+    assert.deepEqual(records.map(({ group, status, attempts, steps }) => [group, status, attempts, steps]), [['', 400, 0, []], ['', 404, 0, []], ['', 413, 0, []], ['r', 400, 0, []]]);
+  }
+  assert.doesNotMatch(readFileSync(join(dir, 'route-trace.jsonl'), 'utf8'), /secret-unverified-name/);
+});
+
+test('close()：上游挂起时被取消的请求先收尾记下 499，再排空落盘日志', async t => {
+  const dir = stateDir(t), hung = await serve(t, () => {});
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm']]) } }, leaves: [leaf(1, `${hung.url}/v1`)], stateDir: dir });
+  const pending = r.ask(chat, body).catch(() => {});
+  await waitFor(() => hung.requests.length === 1, '请求到了挂住的上游');
+  await r.server.close();
+  await pending;
+  assert.deepEqual(r.server.recent().map(({ status, attempts }) => [status, attempts]), [[499, 1]]);
+  assert.deepEqual(traceLines(dir).map(({ status, requestId, steps }) => [status, requestId, steps.map(({ outcome }) => outcome)]), [[499, r.server.recent()[0].requestId, ['aborted']]]);
+});
+
+test('冷却原因与日志只写固定文案：连接类错误的异常原文（地址、查询串凭据）不进 status 的冷却', async t => {
+  const logs = [], leaked = 'https://leak.example/v1?key=sk-leak';
+  const dead = await reset(t), good = await serve(t, json(200, {}));
+  const bad = { ...leaf(2, 'u'), origin: 'source' };
+  const callSource = () => { throw new Error(`getaddrinfo ENOTFOUND ${leaked}`); };
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm'], [3, 'm']]) } }, leaves: [leaf(1, `${dead.url}/v1`), bad, leaf(3, `${good.url}/v1`)], callSource, log: text => logs.push(text) });
+  assert.equal((await r.ask(chat, body)).status, 200);
+  assert.deepEqual(r.cooldowns.map.size, 2);
+  assert.deepEqual([...r.cooldowns.map.values()].map(({ reason }) => reason).sort(), ['连接失败', '连接失败']);
+  assert.doesNotMatch(JSON.stringify([r.cooldowns.entries(), logs]), /leak\.example|sk-leak|ENOTFOUND|hang up|ECONN/);
+  assert.ok(logs.length >= 2);
+});
+
+test(`${LIMITS.steps} 条已满时预算截断项不丢：挤掉最后一条普通跳过项，保留上限`, async t => {
+  const up = await serve(t, json(500, {}));
+  const offline = Array.from({ length: 40 }, (_, i) => leaf(i + 1, 'u', { offline: true })), online = Array.from({ length: 25 }, (_, i) => leaf(41 + i, `${up.url}/v1`));
+  const r = await setup(t, { spec: { g: { tiers: free([...offline, ...online].map((_, i) => [i + 1, 'm'])) } }, leaves: [...offline, ...online] });
+  assert.equal((await r.ask(chat, body)).status, 500);
+  const record = last(r.server);
+  assert.deepEqual([record.attempts, record.skipped, record.budgetExhausted, record.steps.length], [24, 41, true, 64]);
+  assert.deepEqual(record.steps.filter(({ action }) => action === 'skipped').map(({ reason }) => reason).filter(reason => reason !== 'offline'), ['budget_attempts']);
+  assert.equal(record.steps.filter(({ reason }) => reason === 'offline').length, 39);
+  assert.deepEqual([record.steps.at(-1).action, record.steps.at(-1).reason, record.steps.at(-1).leafId], ['skipped', 'budget_attempts', leafId(65)]);
+});
+
+test(`预算截断填满 ${LIMITS.steps} 条后，队尾的冷却跳过不再追加；实际尝试与截断项都保留`, async t => {
+  const slow = await serve(t, (req, res) => { slow.clock.t += 1000; json(503, {})(req, res); });
+  const others = Array.from({ length: 66 }, (_, i) => leaf(i + 2, 'u'));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], ...others.map((_, i) => [i + 2, 'm']), [1, 'z']]) } }, leaves: [leaf(1, `${slow.url}/v1`), ...others], limits: { totalMs: 500 } });
+  slow.clock = r.clock;
+  assert.equal((await r.ask(chat, body)).status, 503);
+  const record = last(r.server);
+  assert.equal(record.steps.length, LIMITS.steps);
+  assert.deepEqual([record.attempts, record.budgetExhausted, record.steps[0].action, record.steps[0].leafId], [1, true, 'failed', leafId(1)]);
+  assert.equal(record.steps.filter(({ reason }) => reason === 'budget_timeout').length, LIMITS.steps - 1);
+  assert.equal(record.skipped, 67);   // 66 个预算截断 + 同叶另一型号的冷却跳过，超出的只计数
 });
