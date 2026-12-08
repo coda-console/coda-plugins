@@ -1,6 +1,6 @@
 // The 测试机 plugin's scripts, run as Coda runs them (plugins/testbed/README.md): its resources over the devices registered here
-// and their groups, the steps of use-testbed that find a device and put its black screen up, its part of host-sim (plugged
-// handed to by the host plugin's host-sim: the command testbed-sim and the record host/kind@1) and the step of run-on-device. The flow around them is Coda's engine's to run.
+// and their groups, the steps of use-testbed that find a device and put its black screen up, its command testbed-sim (used on its own,
+// or handed to by the host plugin's host-sim through the optional record host/kind@1) and the step of run-on-device. The flow around them is Coda's engine's to run.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -119,22 +119,20 @@ test('切黑屏 launches the black screen app over devicectl, or runs the device
   assert.deepEqual([own.code, own.stdout], [0, '切黑屏：echo "own $UDID"\nown TEST-IPHONE\n']);
 });
 
-test('the black screen build takes a build slot through host-sim: a command on a test device is not in one', async t => {
+test('the black screen build goes straight to building, needing no host-sim: here it stops at the provisioning profile, there being none', async t => {
   const tools = temporary(t);
-  writeFileSync(join(tools, 'host-sim'), `#!/bin/sh\nexec "${process.execPath}" "${join(pluginDir('host'), 'scripts/host-sim.mjs')}" "$@"\n`, { mode: 0o755 });
-  const build = extra => run('sh "$CODA_PLUGIN_PATH/blackscreen/build.sh" out profile', env({ CODA_THREAD_ID: 'thread', HOME: tools,
-    PATH: `${tools}:${process.env.PATH}`, ...extra }));
-  const device = await build({ HOST_SIM_LEASE: `coda-run:${phone.id}` });
-  assert.equal(device.code, 2); assert.match(device.stderr, /run-held/);
-  // In a slot it goes on to build: here it stops at the provisioning profile, there being none.
-  const slot = await build({ HOST_SIM_LEASE: 'coda-run:build' });
-  assert.equal(slot.code, 1); assert.match(slot.stderr, /找不到描述文件：profile/);
+  assert.doesNotMatch(readFileSync(join(dir, 'blackscreen/build.sh'), 'utf8'), /host-sim|run-held/);
+  const built = await run('sh "$CODA_PLUGIN_PATH/blackscreen/build.sh" out profile', env({ CODA_THREAD_ID: 'thread', HOME: tools, PATH: process.env.PATH }));
+  assert.equal(built.code, 1); assert.match(built.stderr, /找不到描述文件：profile/);
 });
 
-// The testbed's host-sim, as the host plugin's host-sim hands a device kind to the command its record host/kind@1 names: found on the
-// PATH, where Coda puts the commands of the plugins (a stand-in of the command's, running its manifest's line as the testbed).
-const hostCommand = manifest('host').contributes.commands.find(c => c.name === 'host-sim').command;
+// The testbed's own command, as Coda puts the commands of the plugins on the PATH: the manifest's line run as the testbed, no other plugin about.
 const testbedSim = manifest('testbed').contributes.commands.find(c => c.name === 'testbed-sim');
+function sim(args, extra) {
+  return run(`${testbedSim.command} ${args}`, env(extra));
+}
+// The same as the host plugin's host-sim hands a device kind to it, when that plugin is installed: the command found on the PATH.
+const hostCommand = manifest('host').contributes.commands.find(c => c.name === 'host-sim').command;
 function hostSim(args, extra) {
   // Both in the testbed's state, which the test removes: the shim on the PATH, and the host plugin's own state with its kinds.json.
   const state = extra.CODA_PLUGIN_STATE, tools = join(state, 'bin'), kindsState = join(state, 'host');
@@ -144,15 +142,15 @@ function hostSim(args, extra) {
   return run(`${hostCommand} ${args}`, env({ ...extra, CODA_PLUGIN_STATE: kindsState, PATH: `${tools}:${extra.PATH ?? process.env.PATH}` }, 'host'));
 }
 
-test('a session\'s host-sim for a device hands the command to run-on-device with what to run, where and with what', async t => {
+test('a session\'s testbed-sim for a device hands the command to run-on-device with what to run, where and with what', async t => {
   const state = registered(t, [phone]);
   const tools = temporary(t), log = join(tools, 'coda.log');
   // coda, standing in for Coda's: what it was asked, and the command the spec says, as run-on-device would read it.
   writeFileSync(join(tools, 'coda'), `#!/bin/sh\nprintf '%s\\n' "$@" > "${log}"\ncp "\${3#spec=}" "${tools}/spec.json"\nexit "\${STATUS:-6}"\n`, { mode: 0o755 });
   const temp = join(tools, 'tmp');
   mkdirSync(temp);
-  const asked = await hostSim(`run --kind ${phone.id} -- xcrun devicectl list`, { CODA_PLUGIN_STATE: state, CODA_THREAD_ID: 'thread', HOST_SIM_DEVICES: 'stale', TMPDIR: temp, PATH: `${tools}:${process.env.PATH}` });
-  // What coda run says is what host-sim says.
+  const asked = await sim(`run --kind ${phone.id} -- xcrun devicectl list`, { CODA_PLUGIN_STATE: state, CODA_THREAD_ID: 'thread', HOST_SIM_DEVICES: 'stale', TMPDIR: temp, PATH: `${tools}:${process.env.PATH}` });
+  // What coda run says is what testbed-sim says.
   assert.equal(asked.code, 6, asked.stderr);
   const [command, name, spec, device, label] = readFileSync(log, 'utf8').trim().split('\n');
   assert.deepEqual([command, name, device, label], ['run', 'run-on-device', `device=${phone.id}`, 'label=xcrun devicectl list']);
@@ -163,7 +161,7 @@ test('a session\'s host-sim for a device hands the command to run-on-device with
   // The spec, the session's environment in it, goes once the run is over or never started (the device not lent: 1);
   // coda run letting go (75) leaves the run going on, to read it later.
   const left = async status => {
-    const ended = await hostSim(`run --kind ${phone.id} -- true`, { CODA_PLUGIN_STATE: state, CODA_THREAD_ID: 'thread', STATUS: String(status), TMPDIR: temp, PATH: `${tools}:${process.env.PATH}` });
+    const ended = await sim(`run --kind ${phone.id} -- true`, { CODA_PLUGIN_STATE: state, CODA_THREAD_ID: 'thread', STATUS: String(status), TMPDIR: temp, PATH: `${tools}:${process.env.PATH}` });
     assert.equal(ended.code, status);
     return readdirSync(join(temp, 'coda-host-sim'));
   };
@@ -171,9 +169,9 @@ test('a session\'s host-sim for a device hands the command to run-on-device with
   assert.equal((await left(75)).length, 1);
 });
 
-test('inside a command on the device, or a step holding its group, host-sim runs at once; elsewhere it says how to get the device', async t => {
+test('inside a command on the device, or a step holding its group, testbed-sim runs at once; elsewhere it says how to get the device', async t => {
   const state = registered(t, [phone]);
-  const heldHostSim = (args, extra) => hostSim(args, { CODA_PLUGIN_STATE: state, ...extra });
+  const heldHostSim = (args, extra) => sim(args, { CODA_PLUGIN_STATE: state, ...extra });
   const lease = await heldHostSim(`run --kind ${phone.id} -- sh -c 'echo "$HOST_SIM_LEASE"'`, { CODA_THREAD_ID: 'thread', HOST_SIM_LEASE: `coda-run:${phone.id}` });
   assert.deepEqual([lease.code, lease.stdout], [0, `coda-run:${phone.id}\n`]);
   const group = await heldHostSim(`run --kind ${phone.id} -- sh -c 'echo "$HOST_SIM_LEASE"'`, { CODA_GROUPS: `host device:${phone.id}` });
@@ -181,11 +179,27 @@ test('inside a command on the device, or a step holding its group, host-sim runs
   assert.equal((await heldHostSim(`check --kind ${phone.id}`, { HOST_SIM_LEASE: `coda-run:${phone.id}` })).code, 0);
   // Holding another device, or a build slot, is not holding this one.
   const other = await heldHostSim(`check --kind ${phone.id}`, { CODA_THREAD_ID: 'thread', HOST_SIM_LEASE: 'coda-run:ipad-testbed' });
-  assert.equal(other.code, 1); assert.match(other.stderr, /不在测试机 iphone-testbed 里/);
+  assert.equal(other.code, 1); assert.match(other.stderr, /^testbed-sim：不在测试机 iphone-testbed 里：先用 testbed-sim run --kind iphone-testbed/);
   const step = await heldHostSim(`run --kind ${phone.id} -- true`, { CODA_GROUPS: 'host' });
-  assert.equal(step.code, 1); assert.match(step.stderr, /这一步没有占着组 device:iphone-testbed：测试机调用能力 use-testbed/);
+  assert.equal(step.code, 1); assert.match(step.stderr, /testbed-sim：这一步没有占着组 device:iphone-testbed：测试机调用能力 use-testbed/);
   const outside = await heldHostSim(`run --kind ${phone.id} -- true`, {});
   assert.equal(outside.code, 1); assert.match(outside.stderr, /只能在 Coda 的会话或流程步骤里用/);
+  const usage = await heldHostSim(`--kind ${phone.id}`, { CODA_THREAD_ID: 'thread' });
+  assert.equal(usage.code, 2); assert.match(usage.stderr, /testbed-sim：用法：testbed-sim run --kind iphone-testbed/);
+  const missing = await heldHostSim(`run --kind ${phone.id}`, { CODA_THREAD_ID: 'thread', HOST_SIM_LEASE: `coda-run:${phone.id}` });
+  assert.equal(missing.code, 2); assert.match(missing.stderr, /testbed-sim：用法：testbed-sim run --kind <设备名> -- <命令>/);
+});
+
+test('where the host plugin is installed, its host-sim hands a device to testbed-sim whole; the testbed asks nothing of it otherwise', async t => {
+  const state = registered(t, [phone]);
+  const lease = `coda-run:${phone.id}`;
+  const handed = await hostSim(`run --kind ${phone.id} -- sh -c 'echo "$HOST_SIM_LEASE"'`, { CODA_PLUGIN_STATE: state, CODA_THREAD_ID: 'thread', HOST_SIM_LEASE: lease });
+  assert.deepEqual([handed.code, handed.stdout], [0, `${lease}\n`]);
+  assert.equal((await hostSim(`check --kind ${phone.id}`, { CODA_PLUGIN_STATE: state, HOST_SIM_LEASE: lease })).code, 0);
+  // On its own, with nothing of the host plugin on the PATH or in the environment, the same command works.
+  const bare = temporary(t), node = await barePath(bare);
+  const alone = await sim(`run --kind ${phone.id} -- "${process.execPath}" -p 'process.env.HOST_SIM_LEASE'`, { CODA_PLUGIN_STATE: state, HOST_SIM_LEASE: lease, PATH: node, HOME: bare });
+  assert.deepEqual([alone.code, alone.stdout], [0, `${lease}\n`]);
 });
 
 test('在测试机上执行 runs the command handed over in the session\'s directory and environment, the device as its own, and says its status', async t => {
@@ -215,10 +229,14 @@ test('run-on-device cancelled ends as cancelled, its command stopped with it', a
   assert.equal(readFileSync(output, 'utf8'), 'exit_code=143\n');
 });
 
-test('the manifest drops the extension, implements host/kind@1 by a record naming the command testbed-sim, which is scripts/host-sim.mjs', async () => {
-  const { contributes } = manifest('testbed');
+test('the manifest needs no other plugin, names testbed-sim the way in, and offers host/kind@1 as an optional record naming that command', async () => {
+  const { contributes, extensionDependencies } = manifest('testbed');
+  assert.equal(extensionDependencies, undefined);
   assert.equal(contributes.extensions, undefined);
-  assert.ok(contributes.protocolImplementations.includes('host/kind@1'));
+  assert.ok(!contributes.protocolImplementations.includes('host/kind@1'));
+  assert.deepEqual(contributes.optionalProtocolImplementations, ['host/kind@1']);
+  assert.match(contributes.instructions, /testbed-sim run --kind <设备名> -- <命令>/);
+  assert.doesNotMatch(contributes.instructions, /host-sim/);
   assert.deepEqual(contributes.commands, [{ name: 'testbed-sim', command: '"$CODA_NODE" "$CODA_PLUGIN_PATH/scripts/host-sim.mjs"' }]);
   const { command } = contributes.records.find(record => record.kind === 'host/kind@1');
   const printed = await run(`node "$CODA_PLUGIN_PATH/${command}"`, env());

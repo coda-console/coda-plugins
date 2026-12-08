@@ -141,7 +141,7 @@ test('执行者从需求分支当前 head 开工；交付推到临时分支，�
   const call = f.calls('agent')[0];
   assert.deepEqual(call.args.slice(0, -2), ['--commit', branchHead, '--title', '输入框可以输入', '--agent', 'codex', '--model', 'cheap', '--effort', 'low', '--mode', 'auto',
     '--option', 'fast-mode=true', '--json']);
-  for (const text of ['执行者', '不再委派', 'AGENTS.md', '不推送', '不写防御性、冗余', '只跑与改动直接相关的快检查', '输入框没反应']) assert.ok(call.prompt.includes(text), text);
+  for (const text of ['执行者', '不再委派', 'AGENTS.md', '不推送', '不写防御性、冗余', '直接运行与本次改动直接相关的测试或构建', '输入框没反应']) assert.ok(call.prompt.includes(text), text);
   assert.ok(!call.prompt.includes('跟上目标分支'), '普通的块不带跟上目标分支的说明');
   const head = f.run('gate').outputs.head;
   assert.equal(head, f.state().executor.head);
@@ -572,15 +572,15 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   assert.doesNotMatch(workflow, /ultra|codex|claude|kimi|grok|opencode|cursor|gpt|sonnet|opus|haiku|gemini/i);
 });
 
-test('执行者固定说明：只跑涉及的测试文件，验证命令传出原始退出码，改坏验证只跑命中的用例，结果自己送回、不另起 Monitor', t => {
+test('执行者固定说明：直接运行与改动相关的测试或构建，验证命令传出原始退出码，改坏验证只跑命中的用例，结果自己送回、不另起 Monitor', t => {
   const f = fixture(t); f.task('one', 'first'); f.run('execute');
   const prompt = f.calls('agent')[0].prompt;
-  // run-held 在 zsh 里执行，status 是 zsh 的只读变量：退出码变量必须叫别的名字。
-  assert.doesNotMatch(prompt, /\bstatus=/);
-  for (const text of ['只跑改动直接涉及的测试文件', '不跑无文件参数的 `check.sh backend`、`--all`、完整 workflows 套件、客户端编译，任务明确要求的除外',
+  assert.doesNotMatch(prompt, /run-held|\bstatus=/);
+  assert.doesNotMatch(prompt, /check\.sh backend|完整 workflows 套件|客户端编译/);
+  for (const text of ['直接运行与本次改动直接相关的测试或构建', '与改动无关的全套或界面检查不在这里重复',
     '验证命令必须把原始检查的退出码传出去', 'rc=0; <检查> > "$log" 2>&1 || rc=$?; tail -n 80 "$log"; exit "$rc"',
     '改坏验证（故意改错看测试红）只跑命中的那个用例，沿用默认时限；挂住了先定位原因，不要调大时限重跑',
-    '不能只 echo 退出码，不能让最后一条 tail / grep / cmp 决定成败', 'run-held 和流程运行的结果会自己送回，不要另起 Monitor 或后台任务去盯日志']) assert.ok(prompt.includes(text), text);
+    '不能只 echo 退出码，不能让最后一条 tail / grep / cmp 决定成败', '流程运行的结果会自己送回，不要另起 Monitor 或后台任务去盯日志']) assert.ok(prompt.includes(text), text);
 });
 
 test('接回会话失败：清掉记录，同一次里从需求分支当前 head 新开会话给原任务，只回退一次', t => {

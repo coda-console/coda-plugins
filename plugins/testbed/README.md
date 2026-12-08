@@ -1,5 +1,7 @@
 # 测试机
 
+5.0.0（接口破坏性变更）：不再依赖宿主资源插件：删清单里的 `extensionDependencies`，`host/kind@1` 从 `protocolImplementations` 改到 `optionalProtocolImplementations`；会话里的入口就是命令 `testbed-sim run|check --kind <设备名> …`，面向会话的用法与报错都写 `testbed-sim`。装了宿主资源插件时，它的 `host-sim` 遇到设备名仍转交给 `testbed-sim`，旧用法不受影响。黑屏 App 的 `build.sh` 不再经 `host-sim` 占构建名额，直接编译。`engines.coda` 升到 17（`optionalProtocolImplementations` 的 Level），只给预览渠道。
+
 4.0.0（接口破坏性变更）：删清单里的 `extensions`，改写 `host/kind@1` 记录（命令 `scripts/kind.mjs`，key `devices`，spec 是 `{ "command": "testbed-sim" }`），并带命令 `testbed-sim`（就是原来的 `scripts/host-sim.mjs`）；宿主资源插件的 `host-sim` 遇到设备名，从 `PATH` 上找 `testbed-sim` 转交。`engines.coda` 仍是 6，只给预览渠道。
 
 3.1.0：资源「测试机」改由记录命令 `scripts/resource.mjs` 写 `coda/resource@1` 记录（类型 `devices`），不再是清单里的 `contributes.resources`。设备登记读不了时，命令以非零退出，原因写在标准错误的最后一行：Coda 保留上一份记录，资源页显示「更新失败：原因」。需要先带 `coda/resource@1` 的 Coda（API Level 6）。只给预览渠道。
@@ -16,8 +18,8 @@
 
 iPhone、iPad 测试机由这个插件登记归属；安卓由保管方（android 插件）登记。每台设备是一个[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组)，组名都是 `device:<设备名>`，容量 1；
 排到、装 App、交给会话写在它的能力 `use-testbed`（`.coda/capabilities/use-testbed.bpmn`）里，会话借用设备的命令走它的另一个能力 `run-on-device`。
-它依赖[宿主资源](../host/README.md)插件（`extensionDependencies`），写那边定义的记录 `host/kind@1`、带命令 `testbed-sim`：会话里 `host-sim --kind <设备名>` 由它的 `scripts/host-sim.mjs` 处理。
-从 Coda 的商店安装（npm 包 `@coda-console/testbed`），装它时一起装上宿主资源；给 Agent 的用法在 Skill `testbed`（`skills/testbed/SKILL.md`）。
+它不依赖其他插件，带命令 `testbed-sim`（`scripts/host-sim.mjs`）：会话里用 `testbed-sim run --kind <设备名> -- <命令>` 或 `testbed-sim check --kind <设备名>` 操作设备。同时可选地写[宿主资源](../host/README.md)插件定义的记录 `host/kind@1`（`optionalProtocolImplementations`）：装了宿主资源时，它的 `host-sim --kind <设备名>` 把设备名转交给 `testbed-sim`。
+从 Coda 的商店安装（npm 包 `@coda-console/testbed`），不必装宿主资源；给 Agent 的用法在 Skill `testbed`（`skills/testbed/SKILL.md`）。
 需要会话操作时调用 `use-testbed`。无需会话操作但需要独占设备的流程（如预览版直装、开发流程的设备验收），先调用 `resolve-testbed`（参数 device），读返回的 group、platform、adb（iOS 为空），再用 `hold-group` 占返回的 group（capacity 1）这一段，不自行拼组名，测试机会话排在它后面；流程负责自己的操作与收尾。
 
 **设备登记**：插件在这个后端的状态目录里的 `devices.json`（[`CODA_PLUGIN_STATE`](https://github.com/coda-console/coda/blob/main/docs/plugins.md#插件进程的环境)：默认实例是 `~/.local/state/coda/data/plugins/testbed/devices.json`，
@@ -34,7 +36,7 @@ iPhone、iPad 测试机由这个插件登记归属；安卓由保管方（androi
 登记在哪个实例就归哪个实例，`devices.json` 是归属的唯一事实来源。插件启动时声明 `device:<id>`，把 `name`、`udid`、`note`、`personal`、`platform` 发布到空间，以 `udid` 为唯一属性；文件变化时重新全量声明。空间里同一设备只能登记一次，同名或相同 UDID 的重复登记会使占用失败并报冲突。
 登记读不了时日志记录错误，保留已有声明；有效的空数组 `[]` 撤销全部声明。设备正被使用时不要改名或换 UDID。
 
-任何实例的会话都能用设备，由引擎在归属实例排队。安装、会话的 `host-sim` 命令和切黑屏在发起的机器上执行：iPhone、iPad 要这台 Mac 与设备配对，跑 XCTest 还须有本机 runner；安卓设备要这台装着 adb、连得上本机可达 adb 链路的 endpoint，且设备授权了这台的 adb 公钥。
+任何实例的会话都能用设备，由引擎在归属实例排队。安装、会话的 `testbed-sim` 命令和切黑屏在发起的机器上执行：iPhone、iPad 要这台 Mac 与设备配对，跑 XCTest 还须有本机 runner；安卓设备要这台装着 adb、连得上本机可达 adb 链路的 endpoint，且设备授权了这台的 adb 公钥。
 
 **入口**：
 - Agent：`workflow_run`，`workflow: "use-testbed"`，`inputs` 给 `device`（设备名，iOS 登记的 `id` 或安卓的 `android.name`）或 `select`（两个恰写一个，见下）、
@@ -52,9 +54,9 @@ iPhone、iPad 测试机由这个插件登记归属；安卓由保管方（androi
    个人设备（`personal: true`）排到后先给用户一张卡片「借用 <显示名>」，写明哪个任务、要不要先装 App 和 `instructions`：选「借给它」才往下走；
    选「现在不行」（备注可写什么时候方便）按拒绝结束，设备直接放开，调用者收到拒绝的理由。常驻测试机不出这张卡片。
    有 `app` 就装上（`xcrun devicectl device install app`，安卓设备 `adb install -r`），再把任务交给调用的会话：要求是 `instructions`，加上设备名、UDID、借用方法和登记里的说明。
-   做任务期间，这个会话（含子 Agent）用 `host-sim run --kind <设备名> -- <命令>` 操作设备：`host-sim` 经 `coda run` 把命令交给能力 `run-on-device`，
+   做任务期间，这个会话（含子 Agent）用 `testbed-sim run --kind <设备名> -- <命令>` 操作设备：`testbed-sim` 经 `coda run` 把命令交给能力 `run-on-device`，
    它用 `hold-group borrow="only"` 借这个组——只借给正在做这台设备任务的会话，别的情况立刻拒绝、不排队——借到后在会话的目录里、带会话的环境执行，
-   附上 `HOST_SIM_LEASE=coda-run:<设备名>`，安卓设备另附 `ANDROID_SERIAL=<adb 地址>`（命令里再调用 `host-sim run --kind <设备名>` 直接执行，`host-sim check` 通过），退出码交回 `host-sim`。
+   附上 `HOST_SIM_LEASE=coda-run:<设备名>`，安卓设备另附 `ANDROID_SERIAL=<adb 地址>`（命令里再调用 `testbed-sim run --kind <设备名>` 直接执行，`testbed-sim check` 通过），退出码交回 `testbed-sim`。
    任务答复、撤回或运行被取消时，还在执行的这些命令随之停下（[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组)「借用跟着任务走」），下一步等它们停完才开始。
 4. 个人 iOS 设备在不借、任务答复、出错、拒绝或取消后，等借用命令停完就直接离开「占用测试机」，放开设备，跳过切黑屏及其失败卡片。常驻 iOS 测试机「切黑屏」：任务答复、借用的命令停完后，在发起的 Mac 上用 `xcrun devicectl device process launch --terminate-existing` 在设备上打开[黑屏 App](#黑屏-app)，限时 2 分钟；
    设置「切黑屏命令」（`testbed.blackscreen`）里有这台设备的一行时，改为用 `sh` 执行那一行，设备的 UDID 在环境变量 `UDID` 里。安卓跳过切黑屏与人工卡片，由保管方归还，见[安卓测试机](#安卓测试机)。
@@ -83,11 +85,11 @@ iPhone、iPad 测试机由这个插件登记归属；安卓由保管方（androi
 
 `use-testbed select=platform=android` 不点名：`select` 是逗号分隔的 `键=值`，全部与组记录的 `attributes` 相等才算匹配（`platform=ios`、`platform=android,model=Mi 10 Pro`），`device`、`select` 恰写一个。
 流程先用 `hold-group select=…` 排到一台匹配、本机够得着的设备，排到后把得到的组名（`device:<设备名>`）按点名同样的办法解析，再连接（安卓 `adb connect`）；
-之后与点名一样：任务里说明排到的设备名，会话用 `host-sim run --kind <设备名>` 操作。没有匹配、够得着的设备时当场失败，不排队。
+之后与点名一样：任务里说明排到的设备名，会话用 `testbed-sim run --kind <设备名>` 操作。没有匹配、够得着的设备时当场失败，不排队。
 
 - **授权**：每台要用它的机器，设备上要有这台的 adb 公钥（`adb pubkey ~/.android/adbkey` 打出的一行；私钥在第一次运行 adb 时生成）。设备已 root 时，由能上它的机器把这一行追加进
   `/data/misc/adb/adb_keys`，不用在手机上点「允许 USB 调试」。没授权时「找测试机」就失败并说明，不排队。
-- **会话里**：`host-sim run --kind <设备名> -- adb shell …`，借用的命令里 `ANDROID_SERIAL` 已是这台（会话环境里原有的值不算数；这时查不到这台设备就不执行），
+- **会话里**：`testbed-sim run --kind <设备名> -- adb shell …`，借用的命令里 `ANDROID_SERIAL` 已是这台（会话环境里原有的值不算数；这时查不到这台设备就不执行），
   frida（经 `adb forward`）、scrcpy 照常可用。
 - **复原**：安卓设备的借出、归还由核心调用保管方记录上的 `lend`、`return` 操作执行；借出时记录 settings，归还时改回、停掉 frida-server、回到桌面并熄屏。
   testbed 不再拍安卓快照或执行复原，也不使用「切黑屏命令」或出重试、放锁卡片。归还失败由核心把这个组的 `status.state` 标成 failed、队列停住，等保管方重新给出记录时再试。
@@ -98,6 +100,6 @@ iPhone、iPad 测试机由这个插件登记归属；安卓由保管方（androi
 插件的 `blackscreen/BlackScreen.swift`：纯黑全屏、隐藏状态栏与主屏幕指示条的 App，iPhone、iPad 通用（OLED 黑色像素不发光；LCD 的 iPad 在它前台时把亮度压到最低，离开时还原）。
 Bundle ID 是 `com.leavan.blackscreen`，切黑屏默认打开的就是它。只有常驻测试机需要安装，每台装一次；个人设备无需安装。签名用的开发描述文件到期或换设备时重装：
 
-1. 在本仓库工作树的会话里，用持锁执行（`run-held`）运行 `sh plugins/testbed/blackscreen/build.sh <输出目录> <描述文件名>`，占一个构建名额；
+1. 在本仓库工作树里运行 `sh plugins/testbed/blackscreen/build.sh <输出目录> <描述文件名>`；
    编译后用登录钥匙串里的 Apple Development 证书和这份开发描述文件签名（描述文件须是通配 App ID、包含目标设备，Team 取自描述文件），得到 `<输出目录>/BlackScreen.app`。它不碰设备。
 2. 在与设备配对的 Mac 上调用 `use-testbed`，`app` 给这个 `.app`：装上后任务交给会话，答复后的切黑屏打开它，切得过去就是装好了。

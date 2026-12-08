@@ -1,13 +1,9 @@
 #!/bin/sh
 # 编译并签名黑屏 App（iPhone 与 iPad 通用），不装到设备：装经测试机插件的 use-testbed（app 给产物路径），见 README.md。
 # 用法：build.sh <输出目录> <描述文件名>。签名用登录钥匙串里的 Apple Development 证书与这份开发描述文件（须是通配 App ID、包含目标设备），
-# Team 取自描述文件。在 Coda 会话里交给持锁执行（run-held）运行，或在占着组 host 的流程步骤里：它经 host-sim 占构建名额。
+# Team 取自描述文件。
 set -eu
 [ $# -eq 2 ] || { echo "用法：$0 <输出目录> <描述文件名>" >&2; exit 2; }
-# 已在构建名额里才直接编译；测试机上执行的命令也带 HOST_SIM_LEASE，但占的不是构建名额，所以问 host-sim。
-if ! host-sim check --kind build 2>/dev/null; then
-  exec host-sim run --kind build -- sh "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" "$@"
-fi
 # blackscreen.mjs 默认打开的就是这个 Bundle ID。
 BUNDLE_ID=com.leavan.blackscreen
 PROFILE_NAME="$2"
