@@ -4,10 +4,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { pointProblem } from '@coda-console/protocol/validate';
 import { activate, deactivate } from '../../../plugins/model-router/main.mjs';
 import { revisionOf } from '../../../plugins/model-router/lib/revision.mjs';
 import { PolicySync } from '../../../plugins/model-router/lib/sync.mjs';
-import { FakeTimers, MACHINE_ID, createHarness, groups, json, leaf, leafId, resetting, settle, snapshot, upstream, waitFor } from './harness.mjs';
+import { FakeTimers, MACHINE_ID, createHarness, manifest, groups, json, leaf, leafId, resetting, settle, snapshot, upstream, waitFor } from './harness.mjs';
 
 const POLICY = 'model-router/policy@1';
 const free = members => [{ name: '免费', members }];
@@ -373,8 +374,62 @@ test('状态查询：版本、组名、冷却与最近的路由记录，不含�
   assert.equal(status.recent.length, 1);
   assert.deepEqual([status.recent[0].group, status.recent[0].leafId, status.recent[0].model, status.recent[0].tier, status.recent[0].cost, status.recent[0].status, status.recent[0].switched],
     ['g', leafId(2), 'm2', '免费', 'free', 200, true]);
-  assert.deepEqual(status.cooldowns.map(({ scope, key }) => [scope, key]), [['leaf', leafId(1)]]);
+  assert.deepEqual(status.cooldowns.map(({ scope, key }) => [scope, key]), [['pool', `${leafId(1)}:m1`]]);
   assert.doesNotMatch(JSON.stringify(status), /private prompt|upstream-body/);
+});
+
+test('路由轨迹：status.recent 严格符合清单 schema（新字段可选、旧形状仍合法、不认识的键被拒），并落盘到状态目录、stop 时排空', async t => {
+  const failing = await upstream(json(500, { private: 'upstream-body' })), good = await upstream(json(200, { ok: true }));
+  t.after(() => Promise.all([failing.close(), good.close()]));
+  const h = await start(t, { leaves: [leaf(1, `${failing.url}/v1`), leaf(2, `${good.url}/v1`), leaf(3, 'u', { offline: true })] });
+  await h.call('save', { groups: groups({ g: { tiers: free([[3, 'm0'], [1, 'm1'], [2, 'm2']]) }, only: { tiers: free([[1, 'm9']]) } }) });
+  const url = `http://127.0.0.1:${new URL(h.services.state.handles[0].url).port}/openai/v1/chat/completions`;
+  const ask = async model => (await fetch(url, { method: 'POST', body: JSON.stringify({ model, messages: [{ role: 'user', content: 'private prompt' }] }) }));
+  const switched = await ask('g'), failed = await ask('only');
+  assert.deepEqual([switched.status, failed.status], [200, 500]);
+  await switched.text(); await failed.text();
+  const status = await h.call('status', {}), { recent } = status;   // 经 mock 的结果校验
+  assert.deepEqual(recent.map(({ requestId }) => requestId), [switched.headers.get('x-coda-router-request'), failed.headers.get('x-coda-router-request')]);
+  assert.deepEqual(recent[0].steps.map(({ action, reason, outcome }) => [action, reason ?? outcome]), [['skipped', 'offline'], ['failed', 'http_error'], ['forwarded', undefined]]);
+
+  const schema = manifest.contributes.protocols.find(({ name }) => name === POLICY).operations.status.result;
+  const withRecent = item => ({ ...status, recent: [item] });
+  const old = { at: 1, group: 'g', api: 'openai-completions', leafId: null, model: null, tier: null, cost: null, status: 503, ms: 0, switched: false };
+  assert.equal(pointProblem(schema, withRecent(old), '结果'), null, '旧节点的记录没有新字段');
+  assert.equal(pointProblem(schema, withRecent(recent[0]), '结果'), null);
+  assert.notEqual(pointProblem(schema, withRecent({ ...old, body: 'x' }), '结果'), null);
+  assert.notEqual(pointProblem(schema, withRecent({ ...recent[0], steps: [{ ...recent[0].steps[0], url: 'http://x' }] }), '结果'), null);
+  assert.notEqual(pointProblem(schema, withRecent({ ...recent[0], steps: [{ ...recent[0].steps[0], outcome: '上游原文' }] }), '结果'), null);
+  assert.deepEqual(schema.properties.recent.items.required, ['at', 'group', 'api', 'leafId', 'model', 'tier', 'cost', 'status', 'ms', 'switched']);
+
+  await deactivate();   // 停止时等落盘队列排空
+  const written = readFileSync(join(h.state, 'route-trace.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+  assert.deepEqual(written, recent);
+  assert.doesNotMatch(JSON.stringify(written), /private prompt|upstream-body/);
+});
+
+test('策略更新（别处同步来或本机保存）清掉生效中的冷却；同版本重放与首次加载不清', async t => {
+  const quota = await upstream(json(429, { error: { code: 'insufficient_quota' } })), good = await upstream(json(200, { ok: true }));
+  t.after(() => Promise.all([quota.close(), good.close()]));
+  const h = await start(t, { leaves: [leaf(1, `${quota.url}/v1`), leaf(2, `${good.url}/v1`)] });
+  const spec = { g: { tiers: free([[1, 'm1'], [2, 'm2']]) } };
+  await h.call('save', { groups: groups(spec) });
+  const port = new URL(h.services.state.handles[0].url).port;
+  const ask = () => fetch(`http://127.0.0.1:${port}/openai/v1/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }) });
+  assert.equal((await ask()).status, 200);
+  assert.deepEqual((await h.call('status', {})).cooldowns.map(({ scope, key, reason }) => [scope, key, reason]), [['pool', `${leafId(1)}:m1`, 'HTTP 429 (quota)']]);
+  const same = (await h.own()).spec;
+  h.emit(same);
+  await settle(); await settle();
+  assert.equal((await h.call('status', {})).cooldowns.length, 1);
+  h.emit(snapshot(same.version.generation + 1, 'zzz', spec));   // 别处编辑后同步来的更高版本
+  await settle(); await settle();
+  assert.deepEqual((await h.call('status', {})).cooldowns, []);
+  assert.equal((await ask()).status, 200);
+  assert.equal(quota.requests.filter(({ method }) => method === 'POST').length, 2);   // 冷却清掉后叶子 1 又被试了一次
+  assert.equal((await h.call('status', {})).cooldowns.length, 1);
+  await h.call('save', { groups: groups(spec) });   // 本机保存新版本同样清冷却
+  assert.deepEqual((await h.call('status', {})).cooldowns, []);
 });
 
 test('deactivate：释放全部资源（登记的服务、订阅、监听端口、进行中的上游请求），可重复调用', async t => {

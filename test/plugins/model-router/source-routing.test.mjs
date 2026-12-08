@@ -1,7 +1,7 @@
 // 日常路由（逻辑模型组）引用 model-router/source@1：本机 Source 直接执行，别的机器的 Source 经持有机的 direct 流（mode=route）转发；
 // 候选、冷却、故障切换与物理服务同一套，且两种路径都不写评测回执。别的机器的持有机是第二个真实的 ModelRouter（自己的 Sources 与回执）。
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -168,7 +168,7 @@ test('远端持有机离线、返回 429 或 5xx：冷却并响应头前自动�
   assert.equal(first.headers.get('x-coda-router-model'), 'phys');
   assert.deepEqual(posted(h).map(({ id }) => id), [offline, limited, broken]);
   const { cooldowns, recent } = await h.status();
-  assert.deepEqual(cooldowns.map(({ scope, key }) => `${scope}:${key}`).sort(), [`leaf:${offline}`, `leaf:${broken}`, `pool:${limited}:b`].sort());
+  assert.deepEqual(cooldowns.map(({ scope, key }) => `${scope}:${key}`).sort(), [`leaf:${offline}`, `pool:${broken}:c`, `pool:${limited}:b`].sort());
   assert.equal(recent.at(-1).switched, true);
   assert.equal(recent.at(-1).leafId, leafId(1));
   // 冷却期间不再打扰这三个叶子。
@@ -210,7 +210,7 @@ test('本机 Source 的上游失败：401 冷却换下一个，客户端取消�
   const { status, headers } = await h.ask('openai-completions');
   assert.equal(status, 200);
   assert.equal(headers.get('x-coda-router-leaf'), good.recordId);
-  assert.deepEqual((await h.status()).cooldowns.map(({ scope, key }) => `${scope}:${key}`), [`leaf:${bad.recordId}`]);
+  assert.deepEqual((await h.status()).cooldowns.map(({ scope, key }) => `${scope}:${key}`), [`pool:${bad.recordId}:m`]);
   // 流式中途客户端走掉：上游连接被中止。
   let closed = false;
   const slow = await h.open((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); res.on('close', () => { closed = true; }); }, { id: 'slow', name: '慢的' });
@@ -470,4 +470,143 @@ test('机器静默断电不推送 watch：周期重读 coda/machine@1 看到 sta
   assert.equal((await h.ask('openai-completions')).status, 200);
   await h.router.stop();
   assert.equal(timers.live(30_000).length, 0);
+});
+
+const quotaBody = { error: { code: 'insufficient_quota', message: 'out of credits' } };
+const cooldownsOf = async h => (await h.status()).cooldowns.map(({ scope, key, reason }) => `${scope}:${key}:${reason}`);
+
+test('Source 的冷却粒度：连接类与 502 冷却整条 Source，401、403、429 冷却额度池（配额耗尽更久并标注），404 与 500 只冷却这一型号 冷却额度池（配额耗尽更久并标注），404 与 500 只冷却这一型号', async t => {
+  const h = await machine(t);
+  const good = await h.open(sse('ok'), { id: 'good', name: '好的' });
+  const cases = [[401, 'pool'], [403, 'pool'], [502, 'leaf'], [404, 'pool'], [500, 'pool']];
+  for (const [status, scope] of cases) {
+    const bad = await h.open(json(status, { error: 'x' }), { id: `bad${status}`, name: `坏 ${status}` });
+    await h.save({ g: { tiers: free([[bad.recordId, 'm'], [good.recordId, 'm']]) } });
+    assert.equal((await h.ask('openai-completions')).headers.get('x-coda-router-leaf'), good.recordId, String(status));
+    const key = scope === 'leaf' ? bad.recordId : `${bad.recordId}:m`;
+    assert.deepEqual((await cooldownsOf(h)).filter(line => line.includes(bad.recordId)), [`${scope}:${key}:HTTP ${status}`], String(status));
+  }
+  const quota = await h.open(json(429, quotaBody, { 'retry-after': '3600' }), { id: 'quota', name: '没额度' });
+  await h.save({ g: { tiers: free([[quota.recordId, 'm'], [good.recordId, 'm']]) } });
+  await h.ask('openai-completions');
+  const entry = (await h.status()).cooldowns.find(({ key }) => key === `${quota.recordId}:m`);
+  assert.equal(entry.scope, 'pool');
+  assert.equal(entry.reason, 'HTTP 429 (quota)');
+  assert.ok(entry.until - Date.now() > 3_500_000);
+});
+
+test('Source：403 只冷却出事型号的池，同一 Source 上分池或无池的别的型号不连坐，继续转发 200', async t => {
+  const h = await machine(t);
+  const agg = await h.open((req, res, { body: raw }) => { const { model } = req.method === 'POST' ? JSON.parse(raw) : {}; json(model === 'a' ? 403 : 200, model === 'a' ? { error: 'x' } : { model })(req, res); }, { id: 'agg', name: '聚合' });
+  await h.save({ g: { tiers: free([[agg.recordId, 'a'], [agg.recordId, 'b', { pool: 'P' }], [agg.recordId, 'c']]) } });
+  for (let i = 0; i < 2; i++) assert.equal((await h.ask('openai-completions')).status, 200);
+  assert.deepEqual(agg.up.requests.filter(({ method }) => method === 'POST').map(({ body: raw }) => JSON.parse(raw).model), ['a', 'b', 'b']);
+  assert.deepEqual(await cooldownsOf(h), [`pool:${agg.recordId}:a:HTTP 403`]);
+});
+
+test('Source 全部失败：尾部的 insufficient_quota 不掩盖前面的 500，全员配额耗尽才透传', async t => {
+  const h = await machine(t);
+  const five = await h.open(json(500, { who: 'five' }), { id: 'five', name: '坏的' }), quota = await h.open(json(429, quotaBody), { id: 'quota', name: '没额度' });
+  await h.save({ g: { tiers: free([[five.recordId, 'm'], [quota.recordId, 'm']]) } });
+  const mixed = await h.ask('openai-completions');
+  assert.equal(mixed.status, 500);
+  assert.deepEqual(JSON.parse(mixed.text), { who: 'five' });
+  const only = await h.open(json(429, { error: { code: 'insufficient_quota', who: 'only' } }), { id: 'only', name: '仅此一个' });
+  await h.save({ g: { tiers: free([[only.recordId, 'm']]) } });
+  const answer = await h.ask('openai-completions');
+  assert.equal(answer.status, 429);
+  assert.equal(JSON.parse(answer.text).error.who, 'only');
+});
+
+test('Source 已提交流的上游中途断开：记 15 秒短冷却；客户端主动断开不冷却', async t => {
+  const h = await machine(t);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const broken = await h.open((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); gate.then(() => req.socket.destroy()); }, { id: 'broken', name: '断流' });
+  await h.save({ g: { tiers: free([[broken.recordId, 'm']]) } });
+  const response = await fetch(`${h.services.state.handles[0].url}/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }) });
+  const reader = response.body.getReader();
+  await reader.read();
+  release();
+  await reader.read().catch(() => {});
+  await waitFor(async () => (await cooldownsOf(h)).length === 1, '断流冷却');
+  assert.deepEqual(await cooldownsOf(h), [`leaf:${broken.recordId}:上游流中断`]);
+
+  let closed = false;
+  const alive = await h.open((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); res.on('close', () => { closed = true; }); }, { id: 'alive', name: '活着' });
+  await h.save({ g: { tiers: free([[alive.recordId, 'm']]) } });
+  const controller = new AbortController();
+  const stream = await fetch(`${h.services.state.handles[0].url}/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }), signal: controller.signal });
+  await stream.body.getReader().read();
+  controller.abort();
+  await waitFor(() => closed, '上游连接被中止');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal((await cooldownsOf(h)).filter(line => line.includes(alive.recordId)).length, 0);
+});
+
+test('Source 路径同样放宽尝试上限：9 个失败的 Source 之后第 10 个仍被用上', async t => {
+  const h = await machine(t);
+  const bad = [];
+  for (let n = 1; n <= 9; n++) bad.push(await h.open(json(500, {}), { id: `bad${n}`, name: `坏 ${n}` }));
+  const good = await h.open(sse('tenth'), { id: 'good', name: '好的' });
+  await h.save({ g: { tiers: free([...bad.map(({ recordId }) => [recordId, 'm']), [good.recordId, 'm']]) } });
+  const answer = await h.ask('openai-completions');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.headers.get('x-coda-router-leaf'), good.recordId);
+});
+
+const traceOf = h => readFileSync(join(h.state, 'route-trace.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+
+test('Source 路径的关联号与逐候选轨迹：与物理服务同口径（离线跳过、失败枚举、转发），recent 与落盘都不含 Key、请求与响应正文', async t => {
+  const h = await machine(t);
+  const off = await h.open(sse(), { id: 'off', name: '停用', enabled: false });
+  const unauthorized = await h.open(json(401, { error: 'source-secret-body' }), { id: 'bad', name: '鉴权失败' });
+  const good = await h.open(json(200, { secret: 'reply-body' }), { id: 'good', name: '好的' });
+  await h.save({ g: { tiers: free([[off.recordId, 'a'], [unauthorized.recordId, 'b'], [good.recordId, 'c']]) } });
+  const { status, headers } = await h.ask('openai-completions', { messages: [{ role: 'user', content: 'private prompt' }] }, { authorization: 'Bearer client-secret' });
+  assert.equal(status, 200);
+  const record = (await h.status()).recent.at(-1);
+  assert.equal(headers.get('x-coda-router-request'), record.requestId);
+  assert.match(record.requestId, /^[0-9a-f]{12}$/);
+  assert.deepEqual([record.attempts, record.skipped, record.budgetExhausted, record.streamBroken, record.switched], [2, 1, false, false, true]);
+  assert.deepEqual(record.steps.map(({ action, reason, outcome, status: code, cooldownScope, cooldownKind, leafId: id }) => [action, reason, outcome, code, cooldownScope, cooldownKind, id]), [
+    ['skipped', 'offline', undefined, undefined, undefined, undefined, off.recordId],
+    ['failed', undefined, 'http_error', 401, 'pool', 'other', unauthorized.recordId],
+    ['forwarded', undefined, undefined, 200, undefined, undefined, good.recordId]]);
+  await h.router.stop();
+  const lines = traceOf(h);
+  assert.deepEqual(lines.map(line => line.requestId), [record.requestId]);
+  assert.deepEqual(lines[0].steps.map(step => step.action), ['skipped', 'failed', 'forwarded']);
+  assert.doesNotMatch(JSON.stringify([record, lines]), new RegExp(`${KEY}|client-secret|private prompt|source-secret-body|reply-body`));
+});
+
+test('Source 已提交流的上游中途断开：记录标 streamBroken，落盘一条完整记录；客户端在尝试途中取消记 499', async t => {
+  const h = await machine(t);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const broken = await h.open((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); gate.then(() => req.socket.destroy()); }, { id: 'broken', name: '断流' });
+  await h.save({ g: { tiers: free([[broken.recordId, 'm']]) } });
+  const response = await fetch(`${h.services.state.handles[0].url}/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }) });
+  const reader = response.body.getReader();
+  await reader.read();
+  assert.equal((await h.status()).recent.at(-1).streamBroken, false);
+  release();
+  await reader.read().catch(() => {});
+  await waitFor(async () => (await h.status()).recent.at(-1).streamBroken === true, '标记流中断');
+  const requestId = response.headers.get('x-coda-router-request');
+  assert.equal((await h.status()).recent.at(-1).requestId, requestId);
+
+  const hung = await h.open(() => {}, { id: 'hung', name: '挂住' });
+  await h.save({ g: { tiers: free([[hung.recordId, 'm']]) } });
+  const controller = new AbortController();
+  const pending = fetch(`${h.services.state.handles[0].url}/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }), signal: controller.signal }).catch(() => {});
+  await waitFor(() => received(hung.up).length === 1, '请求到了挂住的上游');
+  controller.abort();
+  await pending;
+  await waitFor(async () => (await h.status()).recent.length === 2, '499 记录');
+  const [first, second] = (await h.status()).recent;
+  assert.deepEqual([second.status, second.leafId, second.attempts, second.steps.map(({ outcome }) => outcome)], [499, null, 1, ['aborted']]);
+  await h.router.stop();
+  assert.deepEqual(traceOf(h).map(({ requestId: id, status, streamBroken }) => [id, status, streamBroken]), [[requestId, 200, true], [second.requestId, 499, false]]);
+  assert.equal(first.streamBroken, true);
 });
