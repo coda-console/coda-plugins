@@ -179,7 +179,8 @@ test('a delivery reads its pull request on the PR\'s own host: gh is given the f
     assert.deepEqual(merged.calls.filter(c => c.args).map(c => c.args.slice(0, 3)), [['pr', 'view', url]]);
     // The same owner, name and number on another host is another pull request.
     const elsewhere = f.run('simple', { ...env, VIEW: JSON.stringify({ state: 'MERGED', number: 7, url: [PUBLIC, ...GHE].find(other => other !== url), baseRefName: 'main', headRefOid: head, mergeCommit: { oid: 'c'.repeat(40) } }) }, 'acknowledged');
-    assert.equal(elsewhere.code, 1);
-    assert.match(elsewhere.said, /仓库 /);
+    assert.equal(elsewhere.code, 0, elsewhere.said);
+    assert.match(elsewhere.outputs, /route<<EOF_route\nrevise\nEOF_route/);
+    assert.match(JSON.parse(readFileSync(join(artifacts, 'simple.json'), 'utf8')).feedback, /仓库 /);
   }
 });

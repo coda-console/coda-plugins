@@ -98,6 +98,18 @@ test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提
   assert.equal(route('after-hook-stuck', { 'hook-stuck-result': { route: 'next' } }), 'hook-next');
   assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'merge' } }), 'merge');
   assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'collect' } }), 'context');
+  // 入队态选「交回收集」但 PR 仍在队列：留在对账，任务正文换成对账结论写明的原因。
+  assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'reconcile' } }), 'reconcile');
+  assert.ok(nodes.reconcile.documentation[0].text.startsWith('{{if reconcile-result.problem = null or reconcile-result.problem = "" then merge.problem else reconcile-result.problem}}'));
+  // 发布回执按 release-ask 定位的阶段核验，重放认得出已落盘的回执。
+  assert.equal(env('release-result').STAGE, '=release-ask.stage');
+  // 对账结论按对账卡的序号落盘：答的是哪张卡，看最近一次停下的是对账结论还是合并。
+  assert.equal(env('reconcile-result').HOLD, '=if reconcile-result.hold = null or reconcile-result.hold = "" then merge.hold else reconcile-result.hold');
+  for (const id of ['merge', 'reconcile-result']) assert.ok(nodes[id].extensionElements.values.some(v => v.$type === 'coda:Output' && v.name === 'hold'), id);
+  const hold = context => evaluateTyped(env('reconcile-result').HOLD.slice(1), context);
+  assert.equal(hold({ merge: { hold: '1' }, 'reconcile-result': null }), '1');
+  assert.equal(hold({ merge: { hold: '1' }, 'reconcile-result': { hold: '2' } }), '2');
+  assert.equal(hold({ merge: { hold: '3' }, 'reconcile-result': { hold: '' } }), '3');
   for (const [value, target] of [['release', 'release'], ['done', 'summary'], ['collect', 'context']]) assert.equal(route('after-release', { 'release-result': { route: value } }), target);
   assert.ok(!boundary('merge'), '合并失败不走错误边界，脚本自己判定并保留台账');
   assert.ok(!xml.includes('--auto'));

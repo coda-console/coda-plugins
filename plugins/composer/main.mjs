@@ -26,7 +26,7 @@ export async function activate(coda) {
     // 一条运行里一个节点这一轮的实例（时间正序，最新在最后）：各自的 executionId、state、error 与 called 子运行（coda/workflow-run@1 的 history，只读）。
     coda.self.handle('node-history', async ({ run, node } = {}) => {
       if (typeof run !== 'string' || !run || typeof node !== 'string' || !node) throw new Error('需要 run 与 node');
-      return { instances: (await coda.call({ kind: RUN, id: run }, 'history', { node })).instances };
+      return { instances: (await coda.query({ kind: RUN, id: run }, 'history', { node })).instances };
     }),
   ];
   const register = (id, handler) => coda.protocols.register('coda/submission@1', id, ({ spec }) => {

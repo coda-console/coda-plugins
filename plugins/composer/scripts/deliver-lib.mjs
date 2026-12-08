@@ -23,12 +23,42 @@ export const inputId = (member, option, input) => `i_${member}_${option}_${input
 const reclaims = (member, workflow) => member.ready.source === 'develop' && workflow === 'preview-lane-reclaim';
 export const systemInput = (member, workflow, id) => reclaims(member, workflow) && id === 'run';
 
-// 一组成员（台账里的序号）的卡片勾选项与 ID 映射：展示名加项目前缀。offered 是成员的 hook-joiners 列表（或重签时传入的那一份）。
+// 展示名（≤ 40 字）：先给序号 [i] 与同名动作的区分标识 tag 留够位置，余下的给「项目名: 动作名」；放不下时先缩短项目名，
+// 再放不下就不带项目名、只截动作名，绝不截掉 tag。
+function optionName(order, project, action, tag) {
+  const head = `[${order}] `, tail = tag ? ` (${tag})` : '', room = 40 - length(head) - length(tail);
+  const projectRoom = room - length(`: ${action}`);
+  return projectRoom >= 2 ? `${head}${clip(project, projectRoom)}: ${action}${tail}` : `${head}${clip(action, room)}${tail}`;
+}
+// 同名动作的区分标识：流程 ID 不长就用原样；长的从它与同组其他 ID 最长公共前缀之后（第一个不同的字符）起取，前面写「…」。
+const TAG = 16;
+function tagOf(id, ids) {
+  if (length(id) <= TAG) return id;
+  const start = Math.max(...ids.filter(other => other !== id).map(other => { let i = 0; while (i < other.length && other[i] === id[i]) i++; return i; }));
+  return start ? `…${clip(id.slice(start), TAG - 1)}` : clip(id, TAG);
+}
+// 整卡去重兜底：区分标识仍一样（如 production-…-east 与 staging-…-east 都留下「…east」）、或不同动作名截断后一样的，
+// 按出现顺序在区分标识后补「#序号」（同样先留位置再截动作名，≤ 40 字），跳过已被占用的名字：整卡的名字两两不同。
+function distinctNames(parts) {
+  const names = parts.map(part => optionName(...part)), count = new Map();
+  for (const name of names) count.set(name, (count.get(name) ?? 0) + 1);
+  const taken = new Set(names.filter(name => count.get(name) === 1));
+  return names.map((name, i) => {
+    if (count.get(name) === 1) return name;
+    const [order, project, action, tag] = parts[i];
+    let k = 0, next;
+    do next = optionName(order, project, action, `${tag ? `${tag} ` : ''}#${++k}`); while (taken.has(next));
+    taken.add(next);
+    return next;
+  });
+}
+// 一组成员（台账里的序号）的卡片勾选项与 ID 映射。展示名前缀是成员在这组里的序号（与批准卡正文的编号一致）和项目名，
+// 同一成员有同名动作时补上流程名；detail 写明仓库、PR 与流程名，截断、重名时也分得清。offered 是成员的 hook-joiners 列表（或重签时传入的那一份）。
 export function cardOptions(ledger, indexes, offeredOf = member => member.offered) {
-  const options = [], optionMap = {}, inputMap = {};
-  for (const m of indexes) {
-    const member = ledger.members[m];
-    offeredOf(member).forEach((offer, k) => {
+  const options = [], optionMap = {}, inputMap = {}, parts = [];
+  for (const [order, m] of indexes.entries()) {
+    const member = ledger.members[m], offered = offeredOf(member), title = offer => offer.name ?? offer.id;
+    offered.forEach((offer, k) => {
       const id = optionId(m, k), inputs = [];
       optionMap[id] = [member.id, offer.id];
       (offer.inputs ?? []).forEach((input, j) => {
@@ -37,10 +67,14 @@ export function cardOptions(ledger, indexes, offeredOf = member => member.offere
         inputMap[at] = [member.id, offer.id, input.id];
         inputs.push({ id: at, label: clip(input.label || input.id, 40) });
       });
-      options.push({ id, name: clip(`${member.name}: ${offer.name ?? offer.id}`, 40), ...offer.detail ? { detail: clip(offer.detail, 200) } : {},
+      const same = offered.filter(o => title(o) === title(offer)).map(o => o.id);
+      const detail = [`${member.ready.repo} PR #${member.ready.pr.number} · ${offer.id}`, offer.detail].filter(Boolean).join('：');
+      parts.push([order + 1, member.name, title(offer), same.length > 1 ? tagOf(offer.id, same) : '']);
+      options.push({ id, name: '', detail: clip(detail, 200),
         ...typeof offer.default === 'boolean' ? { default: offer.default } : {}, ...inputs.length ? { inputs } : {} });
     });
   }
+  distinctNames(parts).forEach((name, i) => { options[i].name = name; });
   return { options, optionMap, inputMap };
 }
 // 卡的答复按映射解码成每个成员本地的勾选：{ [memberId]: [{ workflow, inputs }] }，以及勾了却没写的输入（每项「成员名: 流程 的 输入」）。

@@ -87,9 +87,17 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     writeFileSync(join(root, 'parents.json'), JSON.stringify(parents));
   }
   writeFileSync(join(root, 'prs.json'), JSON.stringify(prs));
-  process.exit(0);
+  // queue-fail：入队已受理，但 gh 自己退出非零（如等待合并状态超时）。
+  process.exit(process.env.GH_MERGE === 'queue-fail' ? 1 : 0);
 }
-if (args[0] === 'run' && args[1] === 'view') { const found = load('actions')[args[2] + '@' + args[4]]; if (!found) process.exit(1); console.log(JSON.stringify(found)); process.exit(0); }
+// gh run view --json 只认真 gh 支持的字段（gh run view --help 的 JSON FIELDS），按请求的字段返回。
+const RUN_FIELDS = 'attempt conclusion createdAt databaseId displayTitle event headBranch headSha jobs name number startedAt status updatedAt url workflowDatabaseId workflowName'.split(' ');
+if (args[0] === 'run' && args[1] === 'view') {
+  if (args.length !== 7 || args[3] !== '-R' || args[5] !== '--json') wrong();
+  const unknown = args[6].split(',').find(field => !RUN_FIELDS.includes(field));
+  if (unknown) { console.error('Unknown JSON field: "' + unknown + '"'); process.exit(1); }
+  const found = load('actions')[args[2] + '@' + args[4]]; if (!found) process.exit(1); console.log(JSON.stringify(pick(found, args[6].split(',')))); process.exit(0);
+}
 if (args[0] === 'api') {
   if (args.length !== 6 || args[1] !== '--hostname' || !/^repos\/[^/]+\/[^/]+\/commits\/[0-9a-z]+$/.test(args[3]) || args[4] !== '--jq' || args[5] !== '.parents[0].sha') wrong();
   const parent = load('parents')[args[3].split('/').at(-1)]; if (!parent) process.exit(1); console.log(parent); process.exit(0);
@@ -218,7 +226,7 @@ test('环境发现：收集任务逐仓列出阻塞（含候选项目）、无�
   assert.doesNotMatch(text, /misc/, '没改动的成员只有映射诊断时不阻断，也不交付');
   const ref = `refs/heads/delivery/${RUN}/${sha('4')}`;
   assert.ok(text.includes(`git -C "ui" push --force-with-lease=${ref}: origin ${sha('4')}:${ref}`));
-  assert.ok(text.includes(`workflow_run(project="p-ui", workflow="simple", inputs={ delivery: "${RUN}", handoffRef: "${ref}", handoffHead: "${sha('4')}" })`));
+  assert.ok(text.includes(`workflow_run(project="p-ui", workflow="simple", inputs={ delivery: "${RUN}", handoffRef: "${ref}", handoffHead: "${sha('4')}", base: "main" })`));
   assert.match(text, /不要用跨项目 callActivity/);
   // 环境里还有待交付、被阻塞的改动时不能按「无待交付成员」结束。
   assert.equal(f.answer('register', { choice: 'none' }).route, 'collect');
@@ -326,9 +334,9 @@ test('单卡跨仓同名 deploy 用确定性短 ID（o_0_0、o_1_0）并通过�
   const options = JSON.parse(card.options);
   assert.equal(protocolOptionsProblem(options), null);
   assert.deepEqual(options, [
-    { id: 'o_0_0', name: 'coda: 部署', default: false, inputs: [{ id: 'i_0_0_0', label: '发布说明' }] },
-    { id: 'o_1_0', name: 'ui: 部署', default: false, inputs: [{ id: 'i_1_0_0', label: '发布说明' }] },
-    { id: 'o_1_1', name: 'ui: 回收泳道', default: false },
+    { id: 'o_0_0', name: '[1] coda: 部署', detail: 'github.com/acme/coda PR #1 · deploy', default: false, inputs: [{ id: 'i_0_0_0', label: '发布说明' }] },
+    { id: 'o_1_0', name: '[2] ui: 部署', detail: 'github.com/acme/ui PR #7 · deploy', default: false, inputs: [{ id: 'i_1_0_0', label: '发布说明' }] },
+    { id: 'o_1_1', name: '[2] ui: 回收泳道', detail: 'github.com/acme/ui PR #7 · preview-lane-reclaim', default: false },
   ], 'develop 成员的 run 由系统注入，不出现在卡上');
   const l = f.ledger();
   assert.deepEqual(l.optionMap, { o_0_0: ['simple-1', 'deploy'], o_1_0: ['develop-1', 'deploy'], o_1_1: ['develop-1', 'preview-lane-reclaim'] });
@@ -358,11 +366,12 @@ test('勾选项按协议 optionsProblem 校验；ID 不含冒号，输入 ID 不
     [{ id: 'o_0_0', name: 'x', default: 'yes' }], [{ id: 'o_0_0', name: 'x', inputs: [{ id: 'a', label: 'x' }, { id: 'a', label: 'y' }] }]];
   for (const list of good) assert.deepEqual([optionsProblem(list), protocolOptionsProblem(list)], [null, null], JSON.stringify(list));
   for (const list of bad) { assert.notEqual(protocolOptionsProblem(list), null, JSON.stringify(list)); assert.equal(optionsProblem(list), protocolOptionsProblem(list), JSON.stringify(list)); }
-  const ledger = { members: [{ id: 'r', name: '很长的项目名'.repeat(8), ready: { source: 'simple' }, offered: [{ id: 'deploy:prod', name: '部署到生产环境', inputs: [{ id: 'release-note', label: '说明'.repeat(30) }] }] }] };
+  const ledger = { members: [{ id: 'r', name: '很长的项目名'.repeat(8), ready: { source: 'simple', repo: 'github.com/acme/r', pr: { number: 1 } }, offered: [{ id: 'deploy:prod', name: '部署到生产环境', inputs: [{ id: 'release-note', label: '说明'.repeat(30) }] }] }] };
   const { options, optionMap, inputMap } = cardOptions(ledger, [0]);
   assert.equal(protocolOptionsProblem(options), null);
   assert.deepEqual([optionMap, inputMap], [{ o_0_0: ['r', 'deploy:prod'] }, { i_0_0_0: ['r', 'deploy:prod', 'release-note'] }]);
   assert.equal([...options[0].name].length, 40);
+  assert.ok(options[0].name.startsWith('[1] 很长的项目名') && options[0].name.endsWith('…: 部署到生产环境'), options[0].name);
 });
 
 test('本阶段两仓合计超过 12 项：按每页 12 项分页配置（缺字退回这一页），最终卡展示冻结清单，「返回修改」重配，「批准此清单」才签署', t => {
@@ -688,7 +697,7 @@ test('run-workflows 在真实 merge.oid 上带 expectedOptions；只给 develop 
   const run = [{ id: 'run', label: '运行' }];
   const { f } = approvedTwo(t, { hooks: { 'develop-1': [joiner('deploy', '部署', run), joiner('preview-lane-reclaim', '回收', run)] }, inputs: { i_1_0_0: 'prod-42' } });
   // 卡上：deploy 的 run 照常是输入框，preview-lane-reclaim 的 run 不上卡。
-  assert.deepEqual(cardOptions(f.ledger(), [1]).options, [{ id: 'o_1_0', name: 'ui: 部署', default: false, inputs: [{ id: 'i_1_0_0', label: '运行' }] }, { id: 'o_1_1', name: 'ui: 回收', default: false }]);
+  assert.deepEqual(cardOptions(f.ledger(), [1]).options, [{ id: 'o_1_0', name: '[1] ui: 部署', detail: 'github.com/acme/ui PR #7 · deploy', default: false, inputs: [{ id: 'i_1_0_0', label: '运行' }] }, { id: 'o_1_1', name: '[1] ui: 回收', detail: 'github.com/acme/ui PR #7 · preview-lane-reclaim', default: false }]);
   assert.deepEqual(f.ledger().members[1].selected.map(h => [h.workflow, h.inputs]), [['deploy', { run: 'prod-42' }], ['preview-lane-reclaim', {}]]);
   f.run('merge');
   const simple = f.run('hook-next').outputs;
@@ -759,7 +768,7 @@ test('真实 binding_conflict（没起子运行）：重列选项后停在重签
   assert.match(conflict.body, /签署时：sha256:1{64}，现在：sha256:9{64}/);
   assert.match(conflict.body, /已执行（保留）：deploy/);
   assert.match(conflict.body, /待重签：notify/);
-  assert.deepEqual(JSON.parse(f.run('rebind-next').outputs.options), [{ id: 'o_0_0', name: 'coda: 通知', default: false, inputs: [{ id: 'i_0_0_0', label: '频道' }] }]);
+  assert.deepEqual(JSON.parse(f.run('rebind-next').outputs.options), [{ id: 'o_0_0', name: '[1] coda: 通知', detail: 'github.com/acme/coda PR #1 · notify', default: false, inputs: [{ id: 'i_0_0_0', label: '频道' }] }]);
   assert.equal(f.ledger().state, 'hooks-approval');
   assert.equal(f.answer('rebind', { choice: 'approve', options: { o_0_0: true } }, { PAGE: '0' }).route, 'reapprove');
   assert.equal(f.answer('rebind', { choice: 'approve', options: { o_0_0: true }, inputs: { i_0_0_0: '#ops' } }, { PAGE: '0' }).route, 'next', '不超过 12 项时这一页就是批准卡');
@@ -846,8 +855,8 @@ test('同一 executionId 的挂点失败重放两次只入账一次：不污染�
 
 // —— 8. 分阶段依赖发布 ——
 // 成员合并后由 GitHub Actions 发布：fixture 里登记一条 headSha 为它合并提交、成功完成的运行。
-const published = (f, runIdNumber, repo, headSha, { conclusion = 'success', workflowName = 'Publish', createdAt = '2026-06-01T00:00:00Z' } = {}) => {
-  f.files.actions[`${runIdNumber}@${repo}`] = { headSha, status: 'completed', conclusion, workflowName, name: workflowName, createdAt };
+const published = (f, runIdNumber, repo, headSha, { conclusion = 'success', workflowName = 'Publish', createdAt = '2026-06-01T00:00:00Z', startedAt = createdAt, updatedAt = '2026-07-02T00:00:00Z' } = {}) => {
+  f.files.actions[`${runIdNumber}@${repo}`] = { headSha, status: 'completed', conclusion, workflowName, name: workflowName, createdAt, startedAt, updatedAt };
 };
 const receipt = (member, integrity, sourceRun, pkg = '@acme/ui') => JSON.stringify({ member, package: pkg, version: '2.0.0', integrity, sourceRun });
 
@@ -884,7 +893,7 @@ test('分阶段依赖发布：本阶段做完等 npm-published 回执，核实�
   refused(receipt(up.runId, 'sha512-fake', '503'), /integrity/);
   refused(receipt(up.runId, 'sha512-real', '504'), /GitHub Actions 运行 504（CI）不是发布流程/);
   refused(receipt(up.runId, 'sha512-real', '505'), /（Check）不是发布流程/);
-  refused(receipt(up.runId, 'sha512-real', '506'), /在 2026-07-01T00:00:00Z 就已发布，早于运行 506 开始/);
+  refused(receipt(up.runId, 'sha512-real', '506'), /发布时间 2026-07-01T00:00:00Z 不在运行 506 的起止（2026-08-01T00:00:00Z – 2026-07-02T00:00:00Z）之间/);
   // 本机 Coda 运行也可作来源：项目、提交对得上、是发布流程、成功结束，且版本在它运行期间发出。
   const codaRun = (id, workflow, startedAt = '2026-06-30T00:00:00Z') => { f.files.runs[id] = { id, local: true, project: 'p-ui', plugin: null, workflow, state: 'succeeded',
     spec: { project: 'p-ui', workflow, commit: oid }, status: { state: 'succeeded', startedAt, finishedAt: '2026-07-02T00:00:00Z' } }; };
@@ -933,7 +942,7 @@ test('发布回执绑定声明成员：两个成员声明同一包版本时不�
   assert.equal(f.run('hook-next').outputs.route, 'release');
   const [oidA, oidB] = f.ledger().members.map(m => m.merge.oid);
   f.files.npm['@acme/ui@2.0.0 dist.integrity'] = 'sha512-real';
-  f.files.npm['@acme/ui@2.0.0 time --json'] = '{}';
+  f.files.npm['@acme/ui@2.0.0 time --json'] = JSON.stringify({ '2.0.0': '2026-07-01T00:00:00Z' });
   published(f, '601', 'github.com/acme/coda', oidA);
   published(f, '602', 'github.com/acme/ui', oidB);
   const send = note => f.answer('release', { choice: 'published', note });
@@ -1000,7 +1009,7 @@ test('非环境会话登记两个项目：只在发起项目列出并运行合�
   assert.deepEqual(f.ledger().members.map(m => [m.offered, m.optionsDigest]), [[[joiner('deploy', '部署')], DIGEST('1')], [[], null]]);
   const card = f.run('sign-card').outputs;
   assert.deepEqual(JSON.parse(card.options).map(o => o.id), ['o_0_0']);
-  assert.match(card.body, /\*\*ui\*\*[\s\S]*非环境会话跳过非发起项目的合并后挂点；需跨仓挂点请从多仓环境会话发起交付/);
+  assert.match(card.body, /\*\*github\.com\/acme\/ui\*\* PR #7（ui，[\s\S]*非环境会话跳过非发起项目的合并后挂点；需跨仓挂点请从多仓环境会话发起交付/);
   f.answer('approval', { choice: 'approve', options: { o_0_0: true } }, { MODE: 'options' });
   f.run('merge');
   assert.deepEqual([f.run('hook-next').outputs.project, f.run('hook-next').outputs.commit], ['p-coda', sha('m1')]);
@@ -1135,4 +1144,231 @@ test('节点历史读不到 executionId：失败记到正在运行的那一项�
   assert.equal(f.run('hook-next').outputs.only, '["deploy"]');
   f.run('hook-done', { RUNS: '[]' });
   assert.deepEqual(f.ledger().members[0].selected.map(h => [h.workflow, h.state, h.running]), [['deploy', 'succeeded', undefined], ['notify', 'pending', undefined]]);
+});
+
+// —— 二次整体评审：入队态不丢账、阶段收尾与发布回执重放、发布来源严格核验、交接带冻结基线 ——
+test('gh pr merge 退出非零但实时 PR 已入队：保留 merging 与 intent.queued 停在对账，不清凭据', t => {
+  const { f } = approvedTwo(t);
+  const out = f.run('merge', { GH_MERGE: 'queue-fail' }).outputs;
+  assert.equal(out.route, 'reconcile');
+  assert.match(out.problem, /已进合并队列/);
+  const l = f.ledger();
+  assert.deepEqual([l.state, l.members[0].phase, l.members[0].intent.queued, l.members[0].status, l.members[1].status], ['reconcile', 'merging', true, 'approved', 'approved']);
+});
+
+test('入队态选「交回收集」：仍在队列里留在对账不丢账；期间已合并转正常对账；确认出队才交回收集', t => {
+  const queuedLedger = () => { const g = approvedTwo(t); assert.equal(g.f.run('merge', { GH_MERGE: 'queue' }).outputs.route, 'reconcile'); return g; };
+  // 仍在队列：留在对账，提示先移出合并队列或关闭自动合并。
+  const { f, a } = queuedLedger();
+  const held = f.answer('reconcile', { choice: 'collect' });
+  assert.equal(held.route, 'reconcile');
+  assert.match(held.problem, /仍在合并队列里.*不能交回收集：先在 GitHub 移出合并队列或关闭自动合并/);
+  let l = f.ledger();
+  assert.deepEqual([l.state, l.members[0].phase, l.members[0].intent.queued, l.members[0].invalidated, l.members[1].status], ['reconcile', 'merging', true, undefined, 'approved']);
+  // 选「交回收集」前 GitHub 已合并：严格对账补记，不交回收集。
+  Object.assign(f.files.prs[a.pr.url], { state: 'MERGED', mergeQueueEntry: null, mergeCommit: { oid: sha('7') } });
+  f.files.parents[sha('7')] = sha('b');
+  const merged = f.answer('reconcile', { choice: 'collect' });
+  assert.deepEqual([merged.route, merged.problem], ['hooks', '']);
+  l = f.ledger();
+  assert.deepEqual([l.state, l.members[0].merge.oid, l.members[0].status, l.members[1].status], ['approved', sha('7'), 'merged', 'approved']);
+  assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, '不重发合并');
+  // 实时确认已出队：才交回收集。
+  const g = queuedLedger();
+  delete g.f.files.prs[g.a.pr.url].mergeQueueEntry;
+  assert.equal(g.f.answer('reconcile', { choice: 'collect' }).route, 'collect');
+  assert.deepEqual(g.f.ledger().members.map(m => [m.status, m.phase, m.intent]), [['needs-recheck', null, null], ['needs-recheck', null, null]]);
+});
+
+const releaseStage = (t, plan) => {
+  const f = fixture(t), ui = member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') });
+  const up = f.add(ready('simple-up', { project: 'p-ui', repo: 'github.com/acme/ui', number: 3, head: sha('c') })), down = f.add(ready('simple-down', { head: sha('a') }));
+  // 只登记 ui 时 coda 没有改动，免得环境要求它也登记。
+  const stages = plan(up, down), withDown = stages.stages.some(s => s.members.includes(down.runId));
+  f.discover({ ...snapshot(), members: [withDown ? member('coda', { mapping: 'entry', head: sha('a') }) : unchanged('coda', { mapping: 'entry' }), ui] });
+  assert.equal(f.register(JSON.stringify(stages)).route, 'sign');
+  f.sign({});
+  f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' });
+  f.run('merge');
+  return { f, up, down };
+};
+const AFTER = up => [{ kind: 'npm-published', member: up.runId, package: '@acme/ui', version: '2.0.0' }];
+
+test('阶段收尾落盘后重放 hook-next：最后一仓带 after 仍去等发布（不进 done），跨阶段签署仍去签署或设备验收（不误报未签署）', t => {
+  const { f } = releaseStage(t, (up, down) => ({ stages: [{ members: [up.runId], after: AFTER(up) }, { members: [down.runId] }] }));
+  assert.equal(f.run('hook-next').outputs.route, 'release');
+  const cursor = f.ledger().cursor;
+  assert.equal(f.run('hook-next').outputs.route, 'release', '重放不进 done');
+  assert.deepEqual([f.ledger().state, f.ledger().cursor], ['releasing', cursor], 'cursor 不再前进');
+  // 只有一个阶段、最后一仓带 after：重放同样仍去等发布。
+  const solo = releaseStage(t, up => ({ stages: [{ members: [up.runId], after: AFTER(up) }] })).f;
+  assert.equal(solo.run('hook-next').outputs.route, 'release');
+  assert.equal(solo.run('hook-next').outputs.route, 'release');
+  assert.equal(solo.ledger().state, 'releasing');
+  // 跨阶段（无 after）：第一阶段收尾进入签署后重放。
+  const g = releaseStage(t, (up, down) => ({ stages: [{ members: [up.runId] }, { members: [down.runId] }] })).f;
+  assert.equal(g.run('hook-next').outputs.route, 'sign');
+  assert.deepEqual([g.ledger().state, g.ledger().cursor], ['signing', 1]);
+  assert.equal(g.run('hook-next').outputs.route, 'sign', '重放不落进 merge');
+  assert.equal(g.run('hook-next', { DEVICES: 'true' }).outputs.route, 'acceptance');
+  assert.deepEqual([g.ledger().state, g.ledger().cursor], ['signing', 1]);
+});
+
+test('release 回执落盘后用相同 STAGE 重放：照原出口返回，不报错、不重复作废', t => {
+  const { f, up } = releaseStage(t, (up, down) => ({ stages: [{ members: [up.runId], after: AFTER(up) }, { members: [down.runId] }] }));
+  assert.equal(f.run('hook-next').outputs.route, 'release');
+  const { stage } = f.run('release-ask').outputs;
+  assert.equal(stage, f.ledger().stages[0].id);
+  const oid = f.ledger().members[0].merge.oid;
+  f.files.npm['@acme/ui@2.0.0 dist.integrity'] = 'sha512-real';
+  f.files.npm['@acme/ui@2.0.0 time --json'] = JSON.stringify({ '2.0.0': '2026-07-01T00:00:00Z' });
+  published(f, '901', 'github.com/acme/ui', oid);
+  const send = () => f.answer('release', { choice: 'published', note: receipt(up.runId, 'sha512-real', '901') }, { STAGE: stage });
+  assert.deepEqual(send(), { feedback: '', route: 'collect' });
+  const before = f.ledger();
+  assert.deepEqual(send(), { feedback: '', route: 'collect' }, '重放照原出口');
+  assert.deepEqual(f.ledger(), before, '不重复作废、不改回执');
+  // 全部合完的单阶段：重放照样是 done。
+  const solo = releaseStage(t, up => ({ stages: [{ members: [up.runId], after: AFTER(up) }] }));
+  solo.f.run('hook-next');
+  const only = solo.f.run('release-ask').outputs.stage;
+  Object.assign(solo.f.files.npm, f.files.npm);
+  published(solo.f, '901', 'github.com/acme/ui', solo.f.ledger().members[0].merge.oid);
+  const again = () => solo.f.answer('release', { choice: 'published', note: receipt(solo.up.runId, 'sha512-real', '901') }, { STAGE: only }).route;
+  assert.deepEqual([again(), again()], ['done', 'done']);
+});
+
+test('发布来源严格核验：GitHub 运行结束后才发布、npm 查不到发布时间、非本机 Coda 运行、spec.commit 冲突（outputs.commit 相同）都拒收', t => {
+  const { f, up } = releaseStage(t, up => ({ stages: [{ members: [up.runId], after: AFTER(up) }] }));
+  assert.equal(f.run('hook-next').outputs.route, 'release');
+  const oid = f.ledger().members[0].merge.oid;
+  f.files.npm['@acme/ui@2.0.0 dist.integrity'] = 'sha512-real';
+  const send = run => f.answer('release', { choice: 'published', note: receipt(up.runId, 'sha512-real', run) });
+  const refused = (run, pattern) => { const out = send(run); assert.equal(out.route, 'release', run); assert.match(out.feedback, pattern); assert.equal(f.ledger().stages[0].receipts.length, 0); };
+  // 运行在 07-01 前就结束了，版本 07-01 才发布：不是这次运行发的。
+  f.files.npm['@acme/ui@2.0.0 time --json'] = JSON.stringify({ '2.0.0': '2026-07-01T00:00:00Z' });
+  published(f, '911', 'github.com/acme/ui', oid, { updatedAt: '2026-06-15T00:00:00Z' });
+  refused('911', /发布时间 2026-07-01T00:00:00Z 不在运行 911 的起止（2026-06-01T00:00:00Z – 2026-06-15T00:00:00Z）之间/);
+  assert.ok(f.calls().some(c => c[0] === 'gh' && c[2] === 'view' && c[1] === 'run' && c[7] === 'headSha,status,conclusion,workflowName,name,createdAt,startedAt,updatedAt'));
+  // npm 上查不到这个版本的发布时间：证据不足，留在发布等待。
+  published(f, '912', 'github.com/acme/ui', oid);
+  f.files.npm['@acme/ui@2.0.0 time --json'] = JSON.stringify({ created: '2025-01-01T00:00:00Z' });
+  refused('912', /发布时间暂未核验完成，请重试/);
+  f.files.npm['@acme/ui@2.0.0 time --json'] = JSON.stringify({ '2.0.0': '2026-07-01T00:00:00Z' });
+  const codaRun = (id, over = {}, spec = {}, status = {}) => { f.files.runs[id] = { id, local: true, project: 'p-ui', plugin: null, workflow: 'publish', state: 'succeeded', ...over,
+    spec: { project: 'p-ui', workflow: 'publish', commit: oid, ...spec }, status: { state: 'succeeded', startedAt: '2026-06-30T00:00:00Z', finishedAt: '2026-07-02T00:00:00Z', ...status } }; };
+  codaRun('remote-1', { local: false });
+  refused('remote-1', /Coda 运行 remote-1 不是项目 p-ui 在 .* 上成功结束的本机运行/);
+  codaRun('conflict-1', {}, { commit: sha('9') }, { outputs: { commit: oid } });
+  refused('conflict-1', /Coda 运行 conflict-1 不是项目 p-ui/);
+  codaRun('no-time-1', {}, {}, { finishedAt: undefined });
+  refused('no-time-1', /不在运行 no-time-1 的起止/);
+  // spec.commit 为空时才按 outputs.commit 核对。
+  codaRun('outputs-1', {}, { commit: null }, { outputs: { commit: oid } });
+  assert.equal(send('outputs-1').route, 'done');
+});
+
+test('环境交接指引带上成员的冻结基线：simple 与 develop 的启动参数都显式带 base', t => {
+  const f = fixture(t);
+  f.discover(snapshot(member('ui', { baseRef: 'release/2.0', head: sha('4') })));
+  const text = f.run('context').outputs.text;
+  assert.match(text, /- ui（github\.com\/acme\/ui，项目 p-ui）head 4{40}，冻结基线 release\/2\.0/);
+  const ref = `refs/heads/delivery/${RUN}/${sha('4')}`;
+  assert.ok(text.includes(`workflow="simple", inputs={ delivery: "${RUN}", handoffRef: "${ref}", handoffHead: "${sha('4')}", base: "release/2.0" })`), text);
+  assert.ok(text.includes(`workflow="develop"、inputs={ delivery: "${RUN}", base: "release/2.0", … }`), text);
+  assert.match(text, /若有意改投其他目标分支，请显式修改 base/);
+});
+
+test('批准卡选项防截断重名：超长项目名保留序号与完整动作名；同名不同组织仓库靠序号与 detail 区分；同成员同名动作补流程名', () => {
+  const at = (id, name, repo, number, offered) => ({ id, name, ready: { source: 'simple', repo, pr: { number } }, offered });
+  const long = 'a-really-long-project-name-for-the-delivery-card';
+  assert.ok(long.length > 35);
+  let { options } = cardOptions({ members: [at('r', long, `github.com/acme/${long}`, 3, [joiner('deploy-prod', '部署到生产'), joiner('deploy-staging', '部署到预发', [{ id: 'note', label: '说明' }])])] }, [0]);
+  assert.equal(protocolOptionsProblem(options), null);
+  assert.deepEqual(options.map(o => o.name), ['[1] a-really-long-project-name-f…: 部署到生产', '[1] a-really-long-project-name-f…: 部署到预发']);
+  assert.ok(options.every(o => [...o.name].length <= 40));
+  assert.deepEqual(options.map(o => o.detail), [`github.com/acme/${long} PR #3 · deploy-prod`, `github.com/acme/${long} PR #3 · deploy-staging`]);
+  // 两个组织下同名的 app 仓提供同名挂点：展示名按序号、detail 按仓库与 PR 分得清；原 detail 接在后面。
+  const deploy = { ...joiner('deploy', '部署'), detail: '部署到生产' };
+  ({ options } = cardOptions({ members: [at('a', 'app', 'github.com/org-a/app', 12, [deploy]), at('b', 'app', 'github.com/org-b/app', 12, [deploy])] }, [0, 1]));
+  assert.equal(protocolOptionsProblem(options), null);
+  assert.deepEqual(options.map(o => [o.name, o.detail]), [['[1] app: 部署', 'github.com/org-a/app PR #12 · deploy：部署到生产'], ['[2] app: 部署', 'github.com/org-b/app PR #12 · deploy：部署到生产']]);
+  // 同一成员两个挂点同名：补上流程名。
+  ({ options } = cardOptions({ members: [at('c', 'app', 'github.com/org-a/app', 1, [joiner('deploy-eu', '部署'), joiner('deploy-us', '部署')])] }, [0]));
+  assert.deepEqual(options.map(o => o.name), ['[1] app: 部署 (deploy-eu)', '[1] app: 部署 (deploy-us)']);
+  assert.equal(protocolOptionsProblem(options), null);
+});
+
+test('同一成员的长同名动作：先给序号与区分标识留位置再截动作名，名字 ≤ 40 字、互不相同，长流程 ID 留下不同的部分', () => {
+  const title = 'Deploy package to production registry', long = 'release-pipeline-for-production-registry';
+  assert.equal(title.length, 37);
+  const ids = ['deploy-prod-east', 'deploy-prod-west', `${long}-east`, `${long}-west`];
+  const ledger = { members: [{ id: 'r', name: 'app', ready: { source: 'simple', repo: 'github.com/acme/app', pr: { number: 1 } }, offered: ids.map(id => ({ ...joiner(id, title) })) }] };
+  const { options } = cardOptions(ledger, [0]);
+  assert.equal(protocolOptionsProblem(options), null);
+  const names = options.map(o => o.name);
+  assert.deepEqual(names, ['[1] Deploy package t… (deploy-prod-east)', '[1] Deploy package t… (deploy-prod-west)', '[1] Deploy package to productio… (…east)', '[1] Deploy package to productio… (…west)']);
+  assert.ok(names.every(name => [...name].length <= 40));
+  assert.equal(new Set(names).size, names.length);
+  assert.deepEqual(options.map(o => o.detail), ids.map(id => `github.com/acme/app PR #1 · ${id}`));
+});
+
+test('对账结论按对账卡序号落盘：「交回收集」查到已合并（干净或落点异常）后重放同一张卡照原出口；下一张卡上的新选择照常生效', t => {
+  const queuedHold = () => {
+    const g = approvedTwo(t), out = g.f.run('merge', { GH_MERGE: 'queue' }).outputs;
+    assert.deepEqual([out.route, out.hold], ['reconcile', '1']);
+    Object.assign(g.f.files.prs[g.a.pr.url], { state: 'MERGED', mergeQueueEntry: null, mergeCommit: { oid: sha('7') } });
+    return g;
+  };
+  const answer = (f, hold, choice) => f.answer('reconcile', { choice }, { HOLD: hold });
+  // 干净合并：补记后去合并后流程；重放同一张卡（HOLD 1）照样去，不退回收集、不作废后续成员。
+  const { f } = queuedHold();
+  f.files.parents[sha('7')] = sha('b');
+  const first = answer(f, '1', 'collect');
+  assert.deepEqual(first, { route: 'hooks', problem: '', hold: '' });
+  const merged = f.ledger();
+  assert.deepEqual(merged.reconciles['1'], first, '结论与台账变动一起落盘');
+  assert.deepEqual(merged.members.map(m => m.status), ['merged', 'approved']);
+  assert.deepEqual(answer(f, '1', 'collect'), first);
+  assert.deepEqual(f.ledger(), merged, '重放不改台账');
+  assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
+  // 落点异常：补记合并、停在新的对账卡（HOLD 2）；重放 HOLD 1 照原样停在这张卡。
+  const g = queuedHold().f;
+  g.files.parents[sha('7')] = sha('e');
+  const held = answer(g, '1', 'collect');
+  assert.deepEqual([held.route, held.hold], ['reconcile', '2']);
+  assert.match(held.problem, /已合并为 7{40}，但合并时目标分支已从核对的 b{40} 前进到 e{40}/);
+  const before = g.ledger();
+  assert.deepEqual([before.state, before.reconcileSeq, before.members[0].merge.oid, before.members[1].status], ['reconcile', 2, sha('7'), 'approved']);
+  assert.deepEqual(answer(g, '1', 'collect'), held);
+  assert.deepEqual(g.ledger(), before);
+  // 下一张卡（HOLD 2）上选「交回收集」：按新选择中止，保留已合的，剩余成员须重跑门禁。
+  assert.deepEqual(answer(g, '2', 'collect'), { problem: '', route: 'collect', hold: '' });
+  assert.deepEqual(g.ledger().members.map(m => [m.status, Boolean(m.merge)]), [['merged', true], ['needs-recheck', false]]);
+});
+
+test('写需求（brief）：备注第一行是需求名、其后是目标就去 init；缺一样回到 brief 说明怎么写（不因 output 未初始化而失败）', t => {
+  const f = fixture(t);
+  assert.deepEqual(f.answer('brief', { choice: 'done', note: ' 跨仓需求 \n\n目标：两仓一起上线\n完成标准：都合并 ' }),
+    { feedback: '', route: 'init', title: '跨仓需求', goal: '目标：两仓一起上线\n完成标准：都合并' });
+  for (const note of ['只有需求名', '', '\n\n只有目标']) {
+    const out = f.answer('brief', { choice: 'done', note });
+    assert.deepEqual([out.route, out.feedback], ['brief', '备注第一行写需求名，空一行后写目标与完成标准，两样都要有。'], JSON.stringify(note));
+  }
+});
+
+test('整卡选项名严格不重：多对长流程 ID 的区分标识相同、不同动作名截断后相同时补确定性序号，≤ 40 字并通过 optionsProblem', () => {
+  const title = 'Deploy package to production registry';
+  const at = (id, offered) => ({ id, name: 'app', ready: { source: 'simple', repo: 'github.com/acme/app', pr: { number: 1 } }, offered });
+  const ids = ['production-deployment-pipeline-east', 'production-deployment-pipeline-west', 'staging-deployment-pipeline-east', 'staging-deployment-pipeline-west'];
+  let { options } = cardOptions({ members: [at('r', ids.map(id => joiner(id, title)))] }, [0]);
+  const names = options.map(o => o.name);
+  assert.deepEqual(names, ['[1] Deploy package to produc… (…east #1)', '[1] Deploy package to produc… (…west #1)', '[1] Deploy package to produc… (…east #2)', '[1] Deploy package to produc… (…west #2)']);
+  assert.ok(names.every(name => [...name].length <= 40));
+  assert.equal(new Set(names).size, names.length);
+  assert.equal(protocolOptionsProblem(options), null);
+  // 动作名不同但截断后一样：同样补序号区分。
+  ({ options } = cardOptions({ members: [at('r', [joiner('a', `${title} for east`), joiner('b', `${title} for west`)])] }, [0]));
+  assert.deepEqual(options.map(o => o.name), ['[1] Deploy package to production r… (#1)', '[1] Deploy package to production r… (#2)']);
+  assert.equal(protocolOptionsProblem(options), null);
 });

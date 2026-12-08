@@ -312,7 +312,8 @@
 
 {{ready.memberReady}}
 
-交付合并后选「确认已合并」：流程只读核对 PR 已合并（仓库、编号、目标分支、提交与合并提交都对得上）就结束，不再合并、不运行合并后的流程。
+{{if acknowledged.route = "retry" then acknowledged.feedback else ""}}
+交付合并后选「确认已合并」：流程只读核对 PR 已合并（仓库、编号、目标分支、提交与合并提交都对得上）就结束，不再合并、不运行合并后的流程；还没合并就回到这里等交付合并，版本已变或 PR 已关闭就作废这一版、交回「修改后答复」。
 要改的选「退回修改」，备注写要改什么：交回「修改后答复」，改好后重新推送、重跑检查与评审。</documentation>
       <extensionElements>
         <coda:choice id="revise" name="退回修改" note="required" />
@@ -329,10 +330,15 @@
     </scriptTask>
     <sequenceFlow id="revise-problem" sourceRef="revise-record" targetRef="problem" />
     <scriptTask id="acknowledged" name="核对已合并" coda:timeout="5" coda:checkout="false" scriptFormat="bash">
-      <extensionElements><coda:output name="commit" /></extensionElements>
+      <extensionElements><coda:output name="route" /><coda:output name="feedback" /><coda:output name="commit" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" acknowledged</script>
     </scriptTask>
-    <sequenceFlow id="acknowledged-done" sourceRef="acknowledged" targetRef="delivered" />
+    <!-- 核对结论：done 结束；retry 还没合并，说明回到待交付；revise 对不上（已关闭、版本漂移、合并的不符）已作废这一版，带着原因回到「要修改的地方」。 -->
+    <sequenceFlow id="acknowledged-route-flow" sourceRef="acknowledged" targetRef="acknowledged-route" />
+    <exclusiveGateway id="acknowledged-route" name="核对结论" default="acknowledged-done" />
+    <sequenceFlow id="acknowledged-retry" sourceRef="acknowledged-route" targetRef="deliver"><conditionExpression xsi:type="tFormalExpression">=acknowledged.route = "retry"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="acknowledged-revise" sourceRef="acknowledged-route" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=acknowledged.route = "revise"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="acknowledged-done" sourceRef="acknowledged-route" targetRef="delivered" />
     <endEvent id="delivered" name="已交付" coda:status="已合并，交付完成">
       <extensionElements><coda:output name="pr" value="=pr.url" /><coda:output name="commit" value="=acknowledged.commit" /></extensionElements>
     </endEvent>

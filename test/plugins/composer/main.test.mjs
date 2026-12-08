@@ -132,7 +132,9 @@ async function peer() {
       return RECORDS.find(found => found.id === ref.id && ref.kind === 'coda/workflow-run@1') ?? null;
     },
     list: async (kind, filter) => { reads.push(['list', kind, filter]); return RECORDS; },
-    call: async (ref, operation, input) => { reads.push(['call', ref, operation, input]); return { instances: [{ executionId: 'e1', state: 'failed', error: '「读取环境改动」失败：运行所属的会话没有冻结的环境', called: [] }], retainedInstances: 1, historyPruned: false, next: null }; },
+    // 宿主把 history 声明为 safe 查询：用 coda.call 调会被拒。
+    call: async (ref, operation) => { reads.push(['call', ref, operation]); throw Object.assign(new Error(`invalid_input: coda/workflow-run@1/${operation} 是查询，用 coda.query`), { code: 'invalid_input' }); },
+    query: async (ref, operation, input) => { reads.push(['query', ref, operation, input]); return { instances: [{ executionId: 'e1', state: 'failed', error: '「读取环境改动」失败：运行所属的会话没有冻结的环境', called: [] }], retainedInstances: 1, historyPruned: false, next: null }; },
   };
   const handle = await activate(coda);
   return { ask: (name, input) => handlers.get(name)(input), handlers, reads, handle, disposed };
@@ -159,11 +161,11 @@ test('self pull-request-runs：项目里还没结束、跟着这个 PR 的运行
   for (const input of [{ project: 'p1' }, { url: RUN_URL }, { project: '', url: RUN_URL }, undefined]) await assert.rejects(ask('pull-request-runs', input), /需要 project 与 url/, JSON.stringify(input));
 });
 
-test('self node-history：经 coda/workflow-run@1 的 history 读一个节点的实例（含 error 与 called）', async () => {
+test('self node-history：经 coda/workflow-run@1 的 history 查询（coda.query）读一个节点的实例（含 error 与 called）', async () => {
   const { ask, reads } = await peer();
   assert.deepEqual(await ask('node-history', { run: 'deliver-1', node: 'discover' }),
     { instances: [{ executionId: 'e1', state: 'failed', error: '「读取环境改动」失败：运行所属的会话没有冻结的环境', called: [] }] });
-  assert.deepEqual(reads, [['call', { kind: 'coda/workflow-run@1', id: 'deliver-1' }, 'history', { node: 'discover' }]]);
+  assert.deepEqual(reads, [['query', { kind: 'coda/workflow-run@1', id: 'deliver-1' }, 'history', { node: 'discover' }]], 'history 是查询，走 coda.query 不走 coda.call');
   for (const input of [{ run: 'deliver-1' }, { node: 'discover' }, { run: '', node: 'x' }, undefined]) await assert.rejects(ask('node-history', input), /需要 run 与 node/, JSON.stringify(input));
 });
 

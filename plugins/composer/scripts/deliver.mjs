@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { command, output, ownEnv } from './shared.mjs';
+import { command, output as write, ownEnv } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem,
   parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
 
@@ -27,6 +27,11 @@ const now = () => new Date().toISOString();
 const short = sha => sha?.slice(0, 12) ?? '';
 const PAGE = 12;
 
+// 记下对账结论时（recording 不为空）先只收集输出、不落盘，最后连同结论一次落盘。
+let recording = null;
+const output = (name, value) => { if (recording) recording[name] = value; write(name, value); };
+const save = ledger => { if (!recording) saveAtomic(ledgerPath, ledger); };
+
 // 用户开启时由主 Agent 写的需求：备注第一行是需求名，其后是目标与完成标准。
 if (action === 'brief') {
   const [first = '', ...rest] = (response().note ?? '').trim().split(/\r?\n/);
@@ -38,7 +43,6 @@ if (action === 'brief') {
   process.exit(0);
 }
 
-const save = ledger => saveAtomic(ledgerPath, ledger);
 // 台账只认 v2：旧版产物（v1）不升级、不沿用任何批准，换成一份要重新登记签署的新台账。
 function load() {
   const found = existsSync(ledgerPath) ? JSON.parse(readFileSync(ledgerPath, 'utf8')) : null;
@@ -67,7 +71,13 @@ const viewPr = url => {
 // 合并已受理但还没合：进了合并队列，或开了自动合并。
 const queued = pr => pr.state === 'OPEN' && Boolean(pr.mergeQueueEntry || pr.autoMergeRequest);
 // 停在人工对账：写明原因，等主 Agent 在对账卡上「重新核对」或「交回收集」。
-const hold = (ledger, problem) => { ledger.state = 'reconcile'; save(ledger); output('route', 'reconcile'); output('problem', problem); };
+// 每次停下都是一张新的对账卡，带递增的序号（hold）：对账结论按它落盘，重放同一张卡的答复照原结论走。
+let held = '';
+const hold = (ledger, problem) => {
+  ledger.state = 'reconcile';
+  held = String(ledger.reconcileSeq = (ledger.reconcileSeq ?? 0) + 1);
+  save(ledger); output('route', 'reconcile'); output('problem', problem);
+};
 // 项目里跟着这个 PR 的进行中 pull-request 运行：有就是被接管了，写明是哪条，绝不取消。
 const followers = ready => self('pull-request-runs', { project: ready.projectId, url: ready.pr.url }).runs;
 const links = runs => runs.map(({ id }) => `coda://workflow-runs/${id}`).join('、');
@@ -122,9 +132,11 @@ function contextText(ledger) {
       lines.push('', '### 有改动，可交付（每仓先推送精确提交，再在那个项目发起成员流程；都要登记进某个阶段才能签署）');
       for (const m of ready) {
         const ref = `${handoff}/${m.head}`;
-        lines.push(`- ${m.mount}（${m.repo}，项目 ${m.projectId}）head ${m.head}`,
+        // 冻结基线是这个仓要投的目标分支：交接参数显式带上 base，不让成员流程按默认分支另找目标。
+        const base = m.baseRef ? `, base: "${m.baseRef}"` : '';
+        lines.push(`- ${m.mount}（${m.repo}，项目 ${m.projectId}）head ${m.head}，冻结基线 ${m.baseRef || '未知'}`,
           `  1. 推送：git -C "${m.mount}" push --force-with-lease=${ref}: origin ${m.head}:${ref}（只在引用不存在时成功；被拒时用 git ls-remote origin ${ref} 查看，已指向 ${m.head} 即算成功，否则是冲突，停下交用户，不要强推）`,
-          `  2. 发起：workflow_run(project="${m.projectId}", workflow="simple", inputs={ delivery: "${runId}", handoffRef: "${ref}", handoffHead: "${m.head}" })；复杂改动用 workflow="develop"、inputs={ delivery: "${runId}", … }。不要用跨项目 callActivity 调插件流程。`);
+          `  2. 发起：workflow_run(project="${m.projectId}", workflow="simple", inputs={ delivery: "${runId}", handoffRef: "${ref}", handoffHead: "${m.head}"${base} })；复杂改动用 workflow="develop"、inputs={ delivery: "${runId}"${base}, … }。${base ? `若有意改投其他目标分支，请显式修改 base。` : ''}不要用跨项目 callActivity 调插件流程。`);
       }
     }
     if (!blocked.length && !ready.length) lines.push('', '冻结环境里没有待交付的改动。');
@@ -149,7 +161,7 @@ function cardBody(ledger, frozen = false) {
   const lines = [`**交付**：${env.TITLE ?? ''}`, `### 第 ${stage + 1}/${ledger.stages.length} 阶段：按顺序逐仓合并`];
   pendingIn(ledger, stage).forEach(([member], order) => {
     const { ready } = member, checks = ready.checks ?? {};
-    lines.push(`${order + 1}. **${member.name}**（项目 ${ready.projectId}${mounts[ready.projectId] ? `，${mounts[ready.projectId]}` : ''}）${ready.pr.url}`,
+    lines.push(`${order + 1}. **${ready.repo}** PR #${ready.pr.number}（${member.name}，项目 ${ready.projectId}${mounts[ready.projectId] ? `，${mounts[ready.projectId]}` : ''}）${ready.pr.url}`,
       `   base ${ready.base} @ ${ready.checkedBase}，expectedHead ${ready.head}，合并方式 ${ready.method}`,
       `   检查：项目检查 ${checks.checkRuns?.length ?? 0} 项、合并前检查 ${checks.premergeRuns?.length ?? 0} 项、GitHub 检查于 ${short(checks.githubHead)}；设备验收：${member.acceptance ? `验收了 ${member.acceptance.head}` : '未参与'}`);
     if (member.released) lines.push(`   依赖发布后更新：head ${member.released.from} → ${ready.head}；前置发布回执：${receiptsText(ledger)}`);
@@ -163,7 +175,7 @@ function cardBody(ledger, frozen = false) {
     lines.push('### 依赖发布前置（不可取消）');
     for (const a of after) lines.push(`- 合并 ${byId(ledger, a.member)?.name ?? a.member} 后等 npm 发布 ${a.package}@${a.version}（发布流程：${a.workflow ?? '未声明，按名称像 publish 核验'}），核验回执后才进入后续阶段`);
   }
-  lines.push(frozen ? '' : '### 合并后动作：每仓独立勾选（卡上各项前缀是项目名）');
+  lines.push(frozen ? '' : '### 合并后动作：每仓独立勾选（卡上各项前缀 [序号] 对应上面的成员编号）');
   const later = ledger.stages.slice(stage + 1);
   if (later.length) {
     lines.push('### 后续阶段', '后续阶段须更新 pin、重跑门禁并另行批准，本次签署仅覆盖本阶段成员：');
@@ -227,30 +239,32 @@ const heldText = member => `${member.name} 的 PR ${member.ready.pr.url} 已合�
 const queuedText = member => `${member.name} 的 PR ${member.ready.pr.url} 已进合并队列（或自动合并已受理），还没合并：保留 merging，GitHub 合并后选「重新核对」对账；不会重发合并。`;
 
 // 发布回执的 sourceRun 要能核实是这个成员合并提交上真正的发布运行：GitHub Actions 运行（数字 ID）或本机 Coda 运行；
-// 流程名要是声明的 workflow（没声明时像发布流程），npm 上这个版本的发布时间不早于运行开始（拿早已存在的版本冒充本次发布不收）。
+// 流程名要是声明的 workflow（没声明时像发布流程），npm 上这个版本的发布时刻要落在运行起止之间（早于开始是拿旧版本冒充，晚于结束不是这次运行发的）。
 function sourceProblem(member, after, sourceRun) {
   const oid = member.merge.oid;
   const named = (name, fallback) => after.workflow ? name === after.workflow : fallback.test(name ?? '');
-  let published;
-  // 发布时间查不成（命令失败、不是 JSON）不能当作没有：留在发布等待重试。只有查成了且确实没有这个版本的时间，才不比时间。
-  const timeProblem = () => { const seen = npmTime(after); published = seen.time; return seen.failed ? `npm 上 ${after.package}@${after.version} 的发布时间暂未核验完成，请重试` : ''; };
-  const late = start => !published || !start || Date.parse(published) >= Date.parse(start);
+  // 发布时刻查不成（命令失败、不是 JSON）或查不到都是证据不足：留在发布等待重试，不跳过时间核验。
+  const timed = (start, end) => {
+    const { failed, time } = npmTime(after);
+    if (failed || !time) return `npm 上 ${after.package}@${after.version} 的发布时间暂未核验完成，请重试`;
+    return Date.parse(start) <= Date.parse(time) && Date.parse(time) <= Date.parse(end) ? ''
+      : `npm 上 ${after.package}@${after.version} 的发布时间 ${time} 不在运行 ${sourceRun} 的起止（${start} – ${end}）之间`;
+  };
   if (/^\d+$/.test(sourceRun)) {
-    const seen = spawnSync('gh', ['run', 'view', sourceRun, '-R', member.ready.repo, '--json', 'headSha,status,conclusion,workflowName,name,createdAt'], { encoding: 'utf8', env: ownEnv() });
+    const seen = spawnSync('gh', ['run', 'view', sourceRun, '-R', member.ready.repo, '--json', 'headSha,status,conclusion,workflowName,name,createdAt,startedAt,updatedAt'], { encoding: 'utf8', env: ownEnv() });
     let found = null;
     try { found = seen.status === 0 ? JSON.parse(seen.stdout) : null; } catch { found = null; }
     if (!(found?.headSha === oid && found.status === 'completed' && found.conclusion === 'success')) return `GitHub Actions 运行 ${sourceRun} 不是 ${member.ready.repo} 在 ${oid} 上成功完成的运行`;
     if (!named(found.workflowName, /publish/i) && !named(found.name, /publish/i)) return `GitHub Actions 运行 ${sourceRun}（${found.workflowName ?? found.name}）不是${after.workflow ? `声明的发布流程 ${after.workflow}` : '发布流程'}`;
-    return timeProblem() || (late(found.createdAt) ? '' : `npm 上 ${after.package}@${after.version} 在 ${published} 就已发布，早于运行 ${sourceRun} 开始（${found.createdAt}）`);
+    return timed(found.startedAt || found.createdAt, found.updatedAt);
   }
+  // 本机 Coda 运行：spec.commit 有值就以它为准（outputs.commit 不能盖过冲突的 spec.commit），没有才看 outputs.commit。
   const found = trySelf('run', { run: sourceRun });
-  if (!(found?.spec?.project === member.ready.projectId && found.status?.state === 'succeeded' && (found.spec.commit === oid || found.status.outputs?.commit === oid)))
-    return `Coda 运行 ${sourceRun} 不是项目 ${member.ready.projectId} 在 ${oid} 上成功结束的运行`;
+  const commit = found?.spec?.commit ? found.spec.commit === oid : found?.status?.outputs?.commit === oid;
+  if (!(found?.local === true && found.spec?.project === member.ready.projectId && found.status?.state === 'succeeded' && commit))
+    return `Coda 运行 ${sourceRun} 不是项目 ${member.ready.projectId} 在 ${oid} 上成功结束的本机运行`;
   if (!named(found.spec.workflow, /publish|release/i)) return `Coda 运行 ${sourceRun}（${found.spec.workflow}）不是${after.workflow ? `声明的发布流程 ${after.workflow}` : '发布流程'}`;
-  const { startedAt, finishedAt } = found.status, slow = timeProblem();
-  if (slow) return slow;
-  return late(startedAt) && (!published || !finishedAt || Date.parse(published) <= Date.parse(finishedAt)) ? ''
-    : `npm 上 ${after.package}@${after.version} 的发布时间 ${published} 不在运行 ${sourceRun} 的起止（${startedAt} – ${finishedAt}）之间`;
+  return timed(found.status.startedAt, found.status.finishedAt);
 }
 // npm 上这个版本的发布时间：{ time }（查成了，没有这个版本的时间是 null），查询失败或读不出 JSON 是 { failed: true }。
 function npmTime(after) {
@@ -483,7 +497,7 @@ switch (action) {
     outputOptions(cardOptions(ledger, stageIndexes(ledger)).options.filter(option => page.includes(option.id)));
     output('route', 'configure');
     output('page', String(k));
-    output('body', `配置本阶段合并后要运行的流程（${pageBody(ids, k)}，每项前缀是项目名）：勾上的每个文字都必填。都配完后在一张卡上统一批准。`);
+    output('body', `配置本阶段合并后要运行的流程（${pageBody(ids, k)}，每项前缀 [序号] 是本阶段成员的编号）：勾上的每个文字都必填。都配完后在一张卡上统一批准。`);
     break;
   }
   // 配置页的答复：页号由准备这一页的步骤给出，按页号覆盖写入；重放同一页得到同样的去向，不会吃掉还没看的下一页。
@@ -565,17 +579,37 @@ switch (action) {
     process.stderr.write(done.stderr);
     const after = viewPr(ready.pr.url);
     if (after.state === 'MERGED') { recordMerged(ledger, member, after); break; }
-    // 受理了但还没合（合并队列、自动合并）：保留 merging 与凭据，停在对账等重查同一个 PR。
-    if (done.status === 0 && queued(after)) { member.intent.queued = true; hold(ledger, queuedText(member)); break; }
+    // 受理了但还没合（合并队列、自动合并）：gh 退出码非零也一样（以实时 PR 为准），保留 merging 与凭据，停在对账等重查同一个 PR。
+    if (queued(after)) { member.intent.queued = true; hold(ledger, queuedText(member)); break; }
     member.phase = null;
     recheck(ledger, `${member.name} 的 PR ${ready.pr.url} 没有合并（${after.state}${after.mergeable ? `，${after.mergeable}` : ''}）：${(done.stderr || done.stdout).trim().split('\n').at(-1) ?? ''}`);
     break;
   }
   case 'reconcile': {
-    const { choice } = response();
-    if (choice === 'collect') { recheck(ledger, `${cursorMember().name} 对账没有通过，已交回收集。`); break; }
+    // 同一张对账卡（HOLD）的答复已有落盘的结论：照原样输出（落盘后中断的重放，不按已变的台账再判一次）。
+    const done = env.HOLD && ledger.reconciles?.[env.HOLD];
+    if (done) { for (const [name, value] of Object.entries(done)) write(name, value); process.exit(0); }
+    if (env.HOLD) recording = {};
+    // 停回对账的写明原因（problem），其余出口写空，对账任务就不会显示上次的原因。
+    const { choice } = response(), member = cursorMember();
+    if (choice === 'collect') {
+      // 已入队（或写了 merging）的成员先看实时 PR：期间合了就正常对账，还在队列里不交回收集（GitHub 随时可能合并它），确认出队才交回。
+      if (!member.merge && (member.intent?.queued || member.phase === 'merging')) {
+        const pr = viewPr(member.ready.pr.url);
+        if (pr.state === 'MERGED') { recordMerged(ledger, member, pr); if (ledger.state !== 'reconcile') output('problem', ''); break; }
+        if (queued(pr)) {
+          member.intent.queued = true;
+          hold(ledger, `${member.name} 的 PR ${member.ready.pr.url} 仍在合并队列里（或自动合并仍开着），不能交回收集：先在 GitHub 移出合并队列或关闭自动合并，再选「重新核对」或「交回收集」。保留 merging，不会重发合并。`);
+          break;
+        }
+      }
+      output('problem', '');
+      recheck(ledger, `${member.name} 对账没有通过，已交回收集。`);
+      break;
+    }
+    output('problem', '');
     // 已合并、落点核对不过：人工核实后继续，记下确认了什么。
-    const { merge } = cursorMember();
+    const { merge } = member;
     if (merge?.hold) { merge.confirmed = { problem: merge.hold, at: now() }; delete merge.hold; }
     ledger.state = 'approved';
     save(ledger);
@@ -584,7 +618,10 @@ switch (action) {
   }
   // cursor 成员已合并：逐项运行它批准的合并后流程（跳过已成功的）；做完前进到下一仓，或收尾本阶段。
   case 'hook-next': {
+    // 阶段收尾已落盘后重放：欠着发布回执就仍去等发布；已进入下一阶段签署就仍去签署，不按越过的 cursor 误判。
+    if (owed(ledger) >= 0) { ledger.state = 'releasing'; save(ledger); output('route', 'release'); break; }
     const member = cursorMember();
+    if (ledger.state === 'signing' && member && !member.merge) { output('route', env.DEVICES === 'true' ? 'acceptance' : 'sign'); break; }
     if (!member) { ledger.state = 'done'; save(ledger); output('route', 'done'); break; }
     if (!member.merge || member.merge.hold) { output('route', 'merge'); break; }
     const hook = firstPending(member);
@@ -714,11 +751,14 @@ switch (action) {
   // 记下后后续阶段成员作废旧凭据，须更新 pin、重跑门禁并重签。
   case 'release-ask': {
     const stage = ledger.stages[owed(ledger)];
+    output('stage', stage.id);
     output('text', stage.after.map(a => `- ${a.package}@${a.version}（由成员 ${a.member}「${byId(ledger, a.member)?.name ?? a.member}」的合并发布）`).join('\n'));
     break;
   }
   case 'release': {
-    const { note = '' } = response(), stage = ledger.stages[owed(ledger)], receipts = [];
+    const { note = '' } = response(), stage = env.STAGE ? ledger.stages.find(s => s.id === env.STAGE) : ledger.stages[owed(ledger)], receipts = [];
+    // 回执已落盘、在记下出口前中断后重放：照原出口走，不重复作废后续成员。
+    if (receiptsDone(stage)) { output('feedback', ''); output('route', ledger.members.some(m => !m.merge) ? 'collect' : 'done'); break; }
     const ask = text => { output('feedback', text); output('route', 'release'); process.exit(0); };
     let given;
     try { given = note.trim().split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line)); } catch { ask('每行一个 JSON 回执：{"member","package","version","integrity","sourceRun"}。'); }
@@ -763,4 +803,12 @@ switch (action) {
     break;
   }
   default: throw new Error(`未知交付步骤：${action}`);
+}
+// 合并与对账：停在对账时给出这张对账卡的序号，其余出口是空。对账结论连同台账变动一起落盘。
+if (action === 'merge' || action === 'reconcile') output('hold', held);
+if (recording) {
+  const record = recording;
+  recording = null;
+  (ledger.reconciles ??= {})[env.HOLD] = record;
+  save(ledger);
 }

@@ -260,7 +260,7 @@
     <!-- 逐仓串行合并：实时重验后写 merging intent，按签署的 head 合并；漂移、冲突、失败保留已合并的仓，退回收集重签全部剩余成员。
          进了合并队列（自动合并已受理）保留 merging 停在对账；合并后目标分支落点核对不过或读不到，保留合并提交停在对账，不跑挂点、不合后续仓。 -->
     <scriptTask id="merge" name="合并" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
-      <extensionElements><coda:output name="route" /><coda:output name="problem" /></extensionElements>
+      <extensionElements><coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" merge</script>
     </scriptTask>
     <sequenceFlow id="merge-route" sourceRef="merge" targetRef="after-merge" />
@@ -270,18 +270,23 @@
     <sequenceFlow id="merge-release" sourceRef="after-merge" targetRef="release-ask"><conditionExpression xsi:type="tFormalExpression">=merge.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-hooks" sourceRef="after-merge" targetRef="hook-next" />
     <userTask id="reconcile" name="人工对账" coda:noteLabel="对账说明">
-      <documentation>{{merge.problem}}
-主 Agent：在 GitHub 上核对这个 PR 实际合进了什么，交用户决定。没合并的（含还在合并队列里）选「重新核对」再读一次 PR；已合并但落点核对不过的，人工核实可以继续时选「重新核对」接着运行本仓合并后流程与后续仓。选「交回收集」中止：把还没合并的成员标为须重跑门禁。</documentation>
+      <documentation>{{if reconcile-result.problem = null or reconcile-result.problem = "" then merge.problem else reconcile-result.problem}}
+主 Agent：在 GitHub 上核对这个 PR 实际合进了什么，交用户决定。没合并的（含还在合并队列里）选「重新核对」再读一次 PR；还在合并队列里时「交回收集」不生效，须先在 GitHub 移出合并队列或关闭自动合并；已合并但落点核对不过的，人工核实可以继续时选「重新核对」接着运行本仓合并后流程与后续仓。选「交回收集」中止：把还没合并的成员标为须重跑门禁。</documentation>
       <extensionElements><coda:choice id="retry" name="重新核对" primary="true" /><coda:choice id="collect" name="交回收集" /></extensionElements>
     </userTask>
     <sequenceFlow id="reconcile-result-flow" sourceRef="reconcile" targetRef="reconcile-result" />
     <scriptTask id="reconcile-result" name="记下对账结论" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="RESPONSE" value="=reconcile" /><coda:output name="route" /></extensionElements>
+      <extensionElements>
+        <coda:env name="RESPONSE" value="=reconcile" />
+        <coda:env name="HOLD" value='=if reconcile-result.hold = null or reconcile-result.hold = "" then merge.hold else reconcile-result.hold' />
+        <coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" />
+      </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" reconcile</script>
     </scriptTask>
     <sequenceFlow id="reconcile-route" sourceRef="reconcile-result" targetRef="after-reconcile" />
     <exclusiveGateway id="after-reconcile" name="对账结论" default="reconcile-merge" />
     <sequenceFlow id="reconcile-collect" sourceRef="after-reconcile" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=reconcile-result.route = "collect"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="reconcile-again" sourceRef="after-reconcile" targetRef="reconcile"><conditionExpression xsi:type="tFormalExpression">=reconcile-result.route = "reconcile"</conditionExpression></sequenceFlow>
     <sequenceFlow id="reconcile-merge" sourceRef="after-reconcile" targetRef="merge" />
 
     <!-- 合并后流程：在这个仓真实的合并提交上逐项运行它批准的（expectedOptions 核对签署时的选项摘要）；develop 成员注入 run。 -->
@@ -406,7 +411,7 @@
 
     <!-- 依赖发布：本阶段声明的 npm 发布核验回执后，后续阶段的成员须更新 pin、重跑门禁并重新登记签署。 -->
     <scriptTask id="release-ask" name="整理依赖发布" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:output name="text" /></extensionElements>
+      <extensionElements><coda:output name="stage" /><coda:output name="text" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" release-ask</script>
     </scriptTask>
     <sequenceFlow id="release-ask-wait" sourceRef="release-ask" targetRef="release" />
@@ -421,7 +426,7 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
     </userTask>
     <sequenceFlow id="release-result-flow" sourceRef="release" targetRef="release-result" />
     <scriptTask id="release-result" name="核验发布回执" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="RESPONSE" value="=release" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
+      <extensionElements><coda:env name="RESPONSE" value="=release" /><coda:env name="STAGE" value="=release-ask.stage" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" release</script>
     </scriptTask>
     <sequenceFlow id="release-route" sourceRef="release-result" targetRef="after-release" />

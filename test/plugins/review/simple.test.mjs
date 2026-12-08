@@ -308,7 +308,7 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   assert.equal(route('approved', { approve: { chose: { stop: false } } }), 'approval');
   // 所有要主 Agent 修改的都先读出要改的地方，再进「修改后答复」，从推送重走。
   assert.deepEqual(elements.filter(e => e.targetRef?.id === 'fix').map(e => e.sourceRef.id), ['problem']);
-  assert.deepEqual(elements.filter(e => e.targetRef?.id === 'problem').map(e => e.sourceRef.id).sort(), ['after-acceptance', 'after-pr', 'checks-feedback', 'github-feedback', 'merged', 'premerge-feedback', 'pushed', 'ready-gate', 'revise-record']);
+  assert.deepEqual(elements.filter(e => e.targetRef?.id === 'problem').map(e => e.sourceRef.id).sort(), ['acknowledged-route', 'after-acceptance', 'after-pr', 'checks-feedback', 'github-feedback', 'merged', 'premerge-feedback', 'pushed', 'ready-gate', 'revise-record']);
   assert.equal(nodes['fix-push'].targetRef.id, 'push');
   assert.deepEqual(params('review').REVIEWER, '=inputs.reviewer');
   assert.deepEqual(params('checks'), { hook: 'check', commit: '=push.head' });
@@ -612,17 +612,41 @@ test('待交付：退回修改把交付的话交回主 Agent 并清掉旧版本�
 
   // 确认已合并：核对的是交出去的版本（交出的是 memberReady 的 head）。
   const merged = { GH_STATE: 'MERGED', GH_HEAD: again.head };
-  assert.deepEqual(f.run('acknowledged', { ...env, ...merged }), { commit: 'f'.repeat(40) });
+  assert.deepEqual(f.run('acknowledged', { ...env, ...merged }), { route: 'done', feedback: '', commit: 'f'.repeat(40) });
   assert.ok(f.calls().every(c => c.args[1] !== 'merge'), '只读，不合并');
   assert.equal(f.calls().filter(c => c.args[1] === 'view').at(-1).args[2], PR);
-  const wrong = [[{ GH_STATE: 'OPEN' }, /没有合并（OPEN）/], [{ GH_STATE: 'CLOSED' }, /没有合并（CLOSED）/], [{ GH_HEAD: head }, new RegExp(`提交 ${head}`)],
+  const delivered = readFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), 'utf8'), restore = () => writeFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), delivered);
+  // 还开着且仍是交出的版本（目标分支、它的提交、head 都没变）：说明还没合并，回到待交付，成员状态不动。
+  const open = f.run('acknowledged', { ...env, GH_STATE: 'OPEN', GH_HEAD: again.head });
+  assert.deepEqual(open, { route: 'retry', feedback: `PR ${PR} 还没合并（OPEN）：等交付统一合并后再选「确认已合并」。` });
+  assert.equal(readFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), 'utf8'), delivered, '待交付的状态不动');
+  // 已关闭、开着但版本漂移、合并的不是交出的那个：作废这一版的门禁与评审，写明原因交回修改。
+  const revised = [[{ GH_STATE: 'CLOSED' }, /没有合并（CLOSED）/], [{ GH_STATE: 'OPEN', GH_HEAD: again.head, GH_BASE_OID: '1'.repeat(40) }, /还开着，但与交付的版本不符.*目标分支的提交 1{40}（交出时是 /],
+    [{ GH_STATE: 'OPEN', GH_HEAD: head }, new RegExp(`还开着.*提交 ${head}`)], [{ GH_STATE: 'OPEN', GH_HEAD: again.head, GH_BASE: 'release' }, /还开着.*目标分支 release/],
+    [{ GH_HEAD: head }, new RegExp(`已合并，但与要合并的不符.*提交 ${head}`)],
     [{ GH_BASE: 'release' }, /目标分支 release/], [{ GH_URL: 'https://github.com/acme/other/pull/7' }, /仓库 https:\/\/github\.com\/acme\/other\/pull\/7/],
-    [{ GH_URL: 'https://ghe.example.org/acme/app/pull/7' }, /仓库 https:\/\/ghe\.example\.org/], [{ GH_NUMBER: '8' }, /编号 8/], [{ GH_MERGE_OID: '' }, /没有合并提交/],
-    [{ CODA_FOLLOWERS: JSON.stringify([{ id: 'pr-run-9', state: 'running' }]) }, /coda:\/\/workflow-runs\/pr-run-9/]];
-  for (const [extra, said] of wrong) {
-    assert.deepEqual(f.run('acknowledged', { ...env, ...merged, ...extra }, 1), {}, JSON.stringify(extra));
-    assert.match(f.said(), said, JSON.stringify(extra));
+    [{ GH_URL: 'https://ghe.example.org/acme/app/pull/7' }, /仓库 https:\/\/ghe\.example\.org/], [{ GH_NUMBER: '8' }, /编号 8/], [{ GH_MERGE_OID: '' }, /没有合并提交/]];
+  for (const [extra, said] of revised) {
+    restore();
+    assert.deepEqual(f.run('acknowledged', { ...merged, ...env, ...extra }).route, 'revise', JSON.stringify(extra));
+    const now = f.state();
+    assert.deepEqual([now.reviewed, now.rounds, now.head, now.deviceHead, now.review, now.gate, now.ready], [false, 0, '', '', undefined, undefined, undefined], JSON.stringify(extra));
+    assert.match(now.feedback, /^确认已合并核对未通过：/);
+    assert.match(now.feedback, said, JSON.stringify(extra));
+    // 作废落盘后重放：ready 已清掉，不崩溃，照样交回修改，不再改状态。
+    assert.equal(now.acknowledged, 'revise');
+    assert.deepEqual(f.run('acknowledged', { ...merged, ...env, ...extra }), { route: 'revise', feedback: '' }, JSON.stringify(extra));
+    assert.deepEqual(f.state(), now);
+    assert.equal(f.run('problem').text, now.feedback);
   }
+  // 再交出 memberReady 时作废标记清掉。
+  writeFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), JSON.stringify({ ...JSON.parse(delivered), acknowledged: 'revise' }));
+  assert.equal(f.run('ready', READY(env)).route, 'ready');
+  assert.equal(f.state().acknowledged, undefined);
+  // 别的运行跟着这个 PR：仍直接失败，不取消它。
+  restore();
+  assert.deepEqual(f.run('acknowledged', { ...env, ...merged, CODA_FOLLOWERS: JSON.stringify([{ id: 'pr-run-9', state: 'running' }]) }, 1), {});
+  assert.match(f.said(), /coda:\/\/workflow-runs\/pr-run-9/);
   assert.ok(signed.head !== again.head);
 });
 
@@ -662,7 +686,11 @@ test('简易开发的交付流程定义：门禁过后核对版本交出 memberR
   assert.equal(route('delivered-how', { deliver: { chose: { revise: false } } }), 'acknowledged');
   assert.equal(params('revise-record').REVISE, '=deliver');
   assert.equal(nodes['revise-problem'].targetRef.id, 'problem');
-  assert.equal(nodes['acknowledged-done'].targetRef.id, 'delivered');
+  // 核对结论三路：done 结束，retry 回到待交付，revise 与退回修改一样回到「要修改的地方」。
+  assert.deepEqual(values(nodes.acknowledged).map(v => v.name), ['route', 'feedback', 'commit']);
+  for (const [value, target] of [['done', 'delivered'], ['retry', 'deliver'], ['revise', 'problem']]) assert.equal(route('acknowledged-route', { acknowledged: { route: value } }), target, value);
+  assert.equal(nodes['acknowledged-route-flow'].targetRef.id, 'acknowledged-route');
+  assert.match(nodes.deliver.documentation[0].text, /\{\{if acknowledged\.route = "retry" then acknowledged\.feedback else ""\}\}/);
   assert.equal(nodes.delivered.$type, 'bpmn:EndEvent');
   // 待交付之后只到这几步：不经批准、合并、合并后的流程；退回修改走「要修改的地方」。
   const reach = new Set(['deliver']), queue = ['deliver'];
@@ -670,7 +698,7 @@ test('简易开发的交付流程定义：门禁过后核对版本交出 memberR
     const from = nodes[queue.shift()];
     for (const e of elements.filter(e => e.sourceRef === from)) if (!reach.has(e.targetRef.id) && e.targetRef.id !== 'problem') { reach.add(e.targetRef.id); queue.push(e.targetRef.id); }
   }
-  assert.deepEqual([...reach].sort(), ['acknowledged', 'delivered', 'delivered-how', 'deliver', 'revise-record'].sort());
+  assert.deepEqual([...reach].sort(), ['acknowledged', 'acknowledged-route', 'delivered', 'delivered-how', 'deliver', 'revise-record'].sort());
 });
 
 test('交付里评审与不改的决定属于推送时的版本：H1 过审后合并前检查没过，推 H2 要整个重新评审，不带 H1 的结论；还在改评审意见时轮数照旧', t => {

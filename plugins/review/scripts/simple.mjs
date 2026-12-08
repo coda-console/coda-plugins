@@ -257,7 +257,8 @@ switch (action) {
       repo: `${parsed.host}/${parsed.repo}`, pr: { number: Number(parsed.number), url: parsed.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
       lane: state.lane, method: ['merge', 'rebase', 'squash'].includes(env.METHOD) ? env.METHOD : 'squash',
       checks: { checkRuns: json('CHECK_RUNS', []), premergeRuns: json('PREMERGE_RUNS', []), githubHead: now.headRefOid } };
-    save({ ...state, attempt, ready });
+    const { acknowledged: _acknowledged, ...current } = state;
+    save({ ...current, attempt, ready });
     output('route', 'ready');
     output('memberReady', JSON.stringify(ready));
     break;
@@ -267,13 +268,28 @@ switch (action) {
     ask(renew(state), `交付要求修改：${(json('REVISE', {}).note ?? '').trim()}`);
     break;
   // The delivery says the pull request is merged: it is only read, here, never merged, and the merged hook is not run.
+  // Merged as handed in (repository, number, target branch, head, merge commit): done. Still open as handed in (target branch,
+  // its commit, head): not merged yet, back to waiting for the delivery (retry), the version still the delivery's. Open but moved,
+  // closed, or merged as something else: the version is void with its review and checks, back to the agent with why (revise).
   case 'acknowledged': {
-    const { ready } = state;
+    // Voided already (the version is gone with ready): a replay goes the same way.
+    if (!state.ready && state.acknowledged === 'revise') { output('route', 'revise'); output('feedback', ''); break; }
+    const { ready } = state, expect = { url: ready.pr.url, base: ready.base, head: ready.head };
     checkFollowers(state.pr);
-    const now = viewPr(ready.pr.url, 'state,number,url,baseRefName,headRefOid,mergeCommit');
-    const wrong = mergedProblem(now, { url: ready.pr.url, base: ready.base, head: ready.head });
-    if (wrong) fail(wrong);
-    output('commit', now.mergeCommit.oid);
+    const now = viewPr(ready.pr.url, 'state,number,url,baseRefName,baseRefOid,headRefOid,mergeCommit');
+    const off = now.state === 'OPEN' ? [...mismatches(now, expect), now.baseRefOid !== ready.checkedBase ? `目标分支的提交 ${now.baseRefOid}（交出时是 ${ready.checkedBase}）` : ''].filter(Boolean) : [];
+    const wrong = now.state === 'OPEN' ? off.length && `PR ${expect.url} 还开着，但与交付的版本不符（${expected(expect)}）：${off.join('；')}` : mergedProblem(now, expect);
+    if (!wrong && now.state === 'MERGED') {
+      output('route', 'done');
+      output('feedback', '');
+      output('commit', now.mergeCommit.oid);
+    } else if (!wrong) {
+      output('route', 'retry');
+      output('feedback', `PR ${expect.url} 还没合并（OPEN）：等交付统一合并后再选「确认已合并」。`);
+    } else {
+      ask({ ...renew(state), acknowledged: 'revise' }, `确认已合并核对未通过：${wrong}。已作废这次检查和评审，修好后答复：流程重新推送，重跑项目检查、评审、合并前检查和 GitHub 检查，再交出新的 memberReady。`);
+      output('route', 'revise');
+    }
     break;
   }
   default: throw new Error(`未知的简易开发步骤：${action}`);
