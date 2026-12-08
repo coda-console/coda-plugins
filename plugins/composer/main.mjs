@@ -2,15 +2,16 @@
 import { OFF, on } from './ultra.mjs';
 
 // 流程脚本经 `coda self <名字> <JSON>` 问宿主的三件事（只读 `coda/workflow-run@1` 记录，脚本不碰数据库）：
-// 记录宿主没有就是错误，不是答案。
+// 运行不存在是答案（{ found: false }，比如登记时输错了 ID）；宿主暂不可用、通信异常照样抛错，让步骤失败、可重试。
 const RUN = 'coda/workflow-run@1', ENDED = ['succeeded', 'failed', 'cancelled'];
 
 export async function activate(coda) {
   const answers = [
     // 一条运行：来自哪个项目、哪个提供者、是不是本机的，以及原样的 spec 与 status（已完成作业的输出、当前节点都在 status 里）。
     coda.self.handle('run', async ({ run } = {}) => {
-      const found = typeof run === 'string' && run ? await coda.get({ kind: RUN, id: run }) : null;
-      if (!found) throw new Error('运行不存在或宿主暂不可用');
+      if (typeof run !== 'string' || !run) throw new Error('需要 run');
+      const found = await coda.get({ kind: RUN, id: run });
+      if (!found) return { found: false };
       const { spec, status } = found;
       return { id: found.id, local: found.local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status };
     }),

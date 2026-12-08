@@ -1608,6 +1608,20 @@ test('交付：版本没变、没有别的运行跟着这个 PR，交出完整�
   assert.deepEqual(f.state().ready, JSON.parse(third), '记下交出去的那一份，确认已合并核对它');
 });
 
+test('交付「退回修改」：作废并落盘旧的项目检查、整体评审与块评审记录；不改代码、同一 base/head 重新提交验收也要重跑项目检查与整体评审', t => {
+  const f = fixture(t); delivered(f);
+  const before = f.state();
+  assert.ok(before.checks && before.overall);
+  ready(f);
+  assert.deepEqual(f.answer('delivery', 'DELIVERY_RESULT', 'revise', '交付验收：文案要改'), { feedback: '', route: 'progress' });
+  assert.ok(voided(f), '退回时就作废并落盘');
+  f.progress('submit', '汇报'); f.run('sync-base', { FIXER: 'true' });
+  const pr = f.run('pr', { DELIVERY: 'deliver-1' }).outputs;
+  assert.deepEqual([pr.base, pr.head], [before.baseCommit, before.head], '同一 base/head');
+  assert.equal(pr.checked, 'false', '要重跑项目检查');
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true', '要重跑整体评审');
+});
+
 test('交付：PR 已有别的进行中的 pull-request 运行（任何会话、任一提供者）时阻断并写明运行链接，不取消它；PR 不是开着的、版本变了也不交出', t => {
   const f = fixture(t); delivered(f);
   const followers = [{ id: 'pr-9', plugin: 'review', state: 'running' }, { id: 'pr-8', plugin: null, state: 'waiting' }];

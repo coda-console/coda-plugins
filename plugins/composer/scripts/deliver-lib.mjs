@@ -1,5 +1,5 @@
-// 需求交付（deliver.mjs）的纯函数：环境改动清单与勾选项的自足校验、成员凭据核对、单卡短 ID、规范化摘要与台账的原子写。
-// 不碰 gh、coda，测试直接引入；与协议包 @coda-console/protocol/workflow 的 environmentChangesProblem、optionsProblem 判定一致（测试交叉核对）。
+// 需求交付（deliver.mjs）的纯函数：环境改动清单与勾选项的校验、成员凭据核对、单卡短 ID、规范化摘要与台账的原子写。
+// 不碰 gh、coda，测试直接引入；环境改动清单与勾选项的校验用协议包 @coda-console/protocol/workflow 的 environmentChangesProblem、optionsProblem（插件运行时依赖）。
 import { createHash } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, renameSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -8,134 +8,20 @@ const SHA = /^[0-9a-f]{40}$/;
 const isText = value => typeof value === 'string' && /\S/u.test(value);
 const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 const length = value => [...value].length;
-// 对象恰有这些键（required 都在、没有别的）。
-const exactKeys = (value, keys, optional = []) => Object.keys(value).every(key => keys.includes(key) || optional.includes(key)) && keys.every(key => Object.hasOwn(value, key));
-const nullOr = (value, test) => value === null || test(value);
 const unique = list => new Set(list).size === list.length;
 
-// —— 环境改动清单（workflow/environment-changes.json 与其上的不变量）——
-const MAPPINGS = ['entry', 'unique', 'missing', 'ambiguous'];
-const TREES = ['present', 'absent', 'foreign', 'unreadable'];
-const DISPOSITIONS = ['unchanged', 'no-net-change', 'ready', 'blocked'];
-const REASONS = ['DIRTY', 'WRONG_BRANCH', 'DETACHED', 'DIVERGED', 'NO_PROJECT', 'AMBIGUOUS_PROJECT', 'TREE_ABSENT', 'FOREIGN_TREE', 'READ_FAILED'];
-const MAPPING_REASONS = ['NO_PROJECT', 'AMBIGUOUS_PROJECT'];
-const TREE_REASONS = { absent: 'TREE_ABSENT', foreign: 'FOREIGN_TREE', unreadable: 'READ_FAILED' };
-const GIT_REASONS = ['DIRTY', 'WRONG_BRANCH', 'DETACHED', 'DIVERGED'];
-export const MEMBER_FIELDS = ['mount', 'repo', 'baseRef', 'frozenCommit', 'expectedBranch', 'mapping', 'projectId', 'candidates', 'worktree', 'branch', 'head',
-  'dirty', 'descendsFromFrozen', 'treeChanged', 'disposition', 'reasons'];
-
-// 一个成员的形状（16 个字段与各自的类型、条件约束）：不合返回原因。
-function memberShape(member) {
-  if (!isObject(member)) return '须为对象';
-  if (!exactKeys(member, MEMBER_FIELDS)) return `须恰有 ${MEMBER_FIELDS.join('、')} 这 16 个字段`;
-  const { mapping, worktree, disposition, reasons, candidates } = member;
-  const bool = value => nullOr(value, v => typeof v === 'boolean');
-  const wrong = [
-    !['mount', 'repo', 'baseRef', 'expectedBranch'].every(key => isText(member[key])) && 'mount、repo、baseRef、expectedBranch 须为非空文字',
-    !(typeof member.frozenCommit === 'string' && SHA.test(member.frozenCommit)) && 'frozenCommit 须为 40 位小写十六进制',
-    !MAPPINGS.includes(mapping) && 'mapping 不合法',
-    !nullOr(member.projectId, isText) && 'projectId 须为非空文字或 null',
-    !(Array.isArray(candidates) && candidates.every(c => isObject(c) && exactKeys(c, ['id', 'name']) && isText(c.id) && isText(c.name)) && unique(candidates.map(c => c.id))) && 'candidates 不合法',
-    !TREES.includes(worktree) && 'worktree 不合法',
-    !nullOr(member.branch, isText) && 'branch 须为非空文字或 null',
-    !nullOr(member.head, v => typeof v === 'string' && SHA.test(v)) && 'head 须为 40 位小写十六进制或 null',
-    !['dirty', 'descendsFromFrozen', 'treeChanged'].every(key => bool(member[key])) && 'dirty、descendsFromFrozen、treeChanged 须为布尔或 null',
-    !DISPOSITIONS.includes(disposition) && 'disposition 不合法',
-    !(Array.isArray(reasons) && reasons.every(r => REASONS.includes(r)) && unique(reasons)) && 'reasons 不合法',
-  ].find(Boolean);
-  if (wrong) return wrong;
-  const git = [member.head, member.dirty, member.descendsFromFrozen, member.treeChanged];
-  if (worktree === 'present' && !(typeof member.head === 'string' && git.slice(1).every(v => typeof v === 'boolean'))) return 'worktree 为 present 时 head 须是提交，dirty、descendsFromFrozen、treeChanged 须是布尔';
-  if (worktree !== 'present' && !([member.branch, ...git].every(v => v === null) && disposition === 'blocked')) return `worktree 为 ${worktree} 时 Git 字段都须为 null、disposition 须为 blocked：不能当作没有改动`;
-  if (mapping === 'missing' && !(member.projectId === null && candidates.length === 0)) return 'mapping 为 missing 时 projectId 须为 null、candidates 为空';
-  if (mapping === 'ambiguous' && !(member.projectId === null && candidates.length >= 2)) return 'mapping 为 ambiguous 时 projectId 须为 null、candidates 至少 2 项';
-  if ((mapping === 'entry' || mapping === 'unique') && !(typeof member.projectId === 'string' && candidates.length === 1)) return 'mapping 为 entry 或 unique 时 projectId 须为文字、candidates 恰一项';
-  if (disposition === 'ready' && !(reasons.length === 0 && worktree === 'present' && member.dirty === false && member.descendsFromFrozen === true && member.treeChanged === true
-    && (mapping === 'entry' || mapping === 'unique'))) return 'ready 的事实不符';
-  if (disposition === 'blocked' && reasons.length < 1) return 'blocked 须至少有一个原因';
-  return null;
-}
-// 一个成员的跨字段不变量（形状已合）：映射与原因、树状态与 Git 事实、四种 disposition 各自的含义。
-function memberFacts(member) {
-  const { mapping, worktree, reasons, disposition } = member, has = reason => reasons.includes(reason);
-  const isUnique = mapping === 'entry' || mapping === 'unique', present = worktree === 'present';
-  if (isUnique && !(member.candidates[0].id === member.projectId && !MAPPING_REASONS.some(has))) return 'entry、unique 的候选须恰为 projectId，且不含映射原因';
-  if (mapping === 'missing' && !(has('NO_PROJECT') && !has('AMBIGUOUS_PROJECT'))) return 'missing 须含 NO_PROJECT 且不含 AMBIGUOUS_PROJECT';
-  if (mapping === 'ambiguous' && !(has('AMBIGUOUS_PROJECT') && !has('NO_PROJECT'))) return 'ambiguous 须含 AMBIGUOUS_PROJECT 且不含 NO_PROJECT';
-  if (!present) {
-    const own = TREE_REASONS[worktree];
-    if (!(has(own) && !GIT_REASONS.some(has) && Object.values(TREE_REASONS).every(r => r === own || !has(r)))) return `worktree 为 ${worktree} 时原因须恰含 ${own}，不含 Git 原因`;
-  } else {
-    const wrongBranch = member.branch !== null && member.branch !== member.expectedBranch;
-    if (Object.values(TREE_REASONS).some(has)) return 'present 时不含树状态原因';
-    if (has('DETACHED') !== (member.branch === null) || (member.branch === null && has('WRONG_BRANCH'))) return 'DETACHED 与 branch 为 null 不对应';
-    if (has('WRONG_BRANCH') !== wrongBranch) return 'WRONG_BRANCH 与分支不对应';
-    if (has('DIRTY') !== member.dirty) return 'DIRTY 与 dirty 不对应';
-    if (has('DIVERGED') !== (member.descendsFromFrozen === false)) return 'DIVERGED 与 descendsFromFrozen 不对应';
-    if (member.head === member.frozenCommit && member.treeChanged !== false) return 'head 等于 frozenCommit 时 treeChanged 须为 false';
-  }
-  const same = present && member.branch === member.expectedBranch && member.dirty === false && member.descendsFromFrozen === true && member.treeChanged === false;
-  if (disposition === 'unchanged') return same && member.head === member.frozenCommit ? null : 'unchanged 的事实不符';
-  if (disposition === 'no-net-change') return same && member.head !== member.frozenCommit ? null : 'no-net-change 的事实不符';
-  if (disposition === 'ready') {
-    return isUnique && present && member.branch === member.expectedBranch && member.head !== member.frozenCommit && member.dirty === false
-      && member.descendsFromFrozen === true && member.treeChanged === true && reasons.length === 0 ? null : 'ready 的事实不符';
-  }
-  const blocking = reasons.some(r => !MAPPING_REASONS.includes(r)) || (member.treeChanged === true && !isUnique);
-  return reasons.length >= 1 && blocking ? null : 'blocked 须有阻断的原因；没改动的成员只有映射诊断时不阻断';
-}
-// session-environment-changes 的 snapshot（已解析）：合法返回 null，否则一句原因。读不到、不存在、不是这个环境的工作树绝不当没有改动。
-export function snapshotProblem(snapshot) {
-  if (!isObject(snapshot) || !exactKeys(snapshot, ['version', 'checkoutId', 'entryProjectId', 'members'])) return '须为恰有 version、checkoutId、entryProjectId、members 的对象';
-  if (snapshot.version !== 1) return 'version 须为 1';
-  if (!isText(snapshot.checkoutId) || !isText(snapshot.entryProjectId)) return 'checkoutId、entryProjectId 须为非空文字';
-  const { members } = snapshot;
-  if (!Array.isArray(members) || !members.length) return 'members 至少一项';
-  for (const [index, member] of members.entries()) {
-    const problem = memberShape(member);
-    if (problem) return `成员 ${isObject(member) && isText(member.mount) ? member.mount : index + 1}：${problem}`;
-  }
-  if (!unique(members.map(m => m.mount))) return 'mount 不能重复';
-  if (members[0].mapping !== 'entry' || members.filter(m => m.mapping === 'entry').length !== 1) return 'members 须恰有一个 entry，且在最前';
-  if (members[0].projectId !== snapshot.entryProjectId) return '入口成员的 projectId 须等于 entryProjectId';
-  for (const member of members) {
-    const problem = memberFacts(member);
-    if (problem) return `成员 ${member.mount}：${problem}`;
-  }
-  return null;
-}
-
-// —— 单卡勾选项（workflow/options.json）——
-const OPTION_ID = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/, INPUT_ID = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const named = (value, max) => typeof value === 'string' && /\S/u.test(value) && length(value) <= max;
-// 一个答复的勾选项：合法返回 null，否则一句原因。
-export function optionsProblem(list) {
-  if (!Array.isArray(list)) return '勾选项须为数组';
-  if (list.length > 12) return '最多 12 个勾选项';
-  for (const [index, option] of list.entries()) {
-    const at = `勾选项 ${index + 1}`;
-    if (!isObject(option) || !exactKeys(option, ['id', 'name'], ['detail', 'default', 'inputs'])) return `${at} 须为有 id、name，可有 detail、default、inputs 的对象`;
-    if (typeof option.id !== 'string' || !OPTION_ID.test(option.id)) return `${at} 的 id 不合法`;
-    if (!named(option.name, 40)) return `${at} 的 name 须为 1–40 个字`;
-    if (option.detail !== undefined && !(typeof option.detail === 'string' && length(option.detail) <= 200)) return `${at} 的 detail 超过 200 字`;
-    if (option.default !== undefined && typeof option.default !== 'boolean') return `${at} 的 default 须为布尔`;
-    if (option.inputs !== undefined) {
-      const { inputs } = option;
-      if (!Array.isArray(inputs) || inputs.length > 4) return `${at} 最多带 4 个输入`;
-      if (!inputs.every(input => isObject(input) && exactKeys(input, ['id', 'label']) && typeof input.id === 'string' && INPUT_ID.test(input.id) && named(input.label, 40))) return `${at} 的输入不合法`;
-      if (!unique(inputs.map(input => input.id))) return `${at} 的输入 id 重复`;
-    }
-  }
-  return unique(list.map(option => option.id)) ? null : '勾选项 id 重复';
-}
+// 环境改动清单（session-environment-changes 的 snapshot）与单卡勾选项直接用协议包的校验器：合法返回 null，否则一句原因。
+export { environmentChangesProblem, optionsProblem } from '@coda-console/protocol/workflow';
 
 // 按字符截到 max 个（Unicode 码点），超了末尾换成「…」。
 export const clip = (value, max) => length(value) <= max ? value : `${[...value].slice(0, max - 1).join('')}…`;
 // 确定性短编号：成员在台账 members 里的序号、它的候选项在 hook-joiners 列表里的序号、输入在候选项 inputs 里的序号。不从流程名、输入名派生。
 export const optionId = (member, option) => `o_${member}_${option}`;
 export const inputId = (member, option, input) => `i_${member}_${option}_${input}`;
-// develop 成员的 run 由系统注入（preview-lane-reclaim 回收泳道），不出现在卡上，也不许卡片文字覆盖。
-export const systemInput = (member, id) => member.ready.source === 'develop' && id === 'run';
+// 系统派生的输入：只有 develop 成员的 preview-lane-reclaim（回收它的泳道）的 run 由系统注入成员运行 ID，不出现在卡上，也不许卡片文字覆盖；
+// 其他挂点（含自己声明了 run 输入的 deploy 等）的输入都照常上卡，用用户签署的值。
+const reclaims = (member, workflow) => member.ready.source === 'develop' && workflow === 'preview-lane-reclaim';
+export const systemInput = (member, workflow, id) => reclaims(member, workflow) && id === 'run';
 
 // 一组成员（台账里的序号）的卡片勾选项与 ID 映射：展示名加项目前缀。offered 是成员的 hook-joiners 列表（或重签时传入的那一份）。
 export function cardOptions(ledger, indexes, offeredOf = member => member.offered) {
@@ -146,7 +32,7 @@ export function cardOptions(ledger, indexes, offeredOf = member => member.offere
       const id = optionId(m, k), inputs = [];
       optionMap[id] = [member.id, offer.id];
       (offer.inputs ?? []).forEach((input, j) => {
-        if (systemInput(member, input.id)) return;
+        if (systemInput(member, offer.id, input.id)) return;
         const at = inputId(m, k, j);
         inputMap[at] = [member.id, offer.id, input.id];
         inputs.push({ id: at, label: clip(input.label || input.id, 40) });
@@ -174,8 +60,8 @@ export function decodeAnswer(ledger, answer, optionMap, inputMap) {
   }
   return { picked, missing };
 }
-// run-workflows 的 inputs：批准的文字；develop 成员再注入系统派生的 run（覆盖任何同名文字），simple 成员不注入。
-export const hookInputs = (member, hook) => ({ ...hook.inputs, ...member.ready.source === 'develop' ? { run: member.ready.runId } : {} });
+// run-workflows 的 inputs：批准的文字；develop 成员的 preview-lane-reclaim 再注入系统派生的 run（覆盖任何同名文字），其他挂点与 simple 成员不注入。
+export const hookInputs = (member, hook) => ({ ...hook.inputs, ...reclaims(member, hook.workflow) ? { run: member.ready.runId } : {} });
 
 // —— 规范化与摘要 ——
 export const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
@@ -213,8 +99,10 @@ export function readyOf(found, { runId, deliveryId, allowed = null }) {
   const flow = MEMBER_FLOWS[`${found?.plugin}/${found?.workflow}`];
   if (!found?.local || !flow) return { error: `${runId} 不是本机的 review/simple 或 composer/develop 运行` };
   if (found.spec?.inputs?.delivery !== deliveryId) return { error: `${runId} 的 inputs.delivery 不是本交付 ${deliveryId}` };
-  const waiting = (found.status?.current ?? []).some(place => (place?.node ?? place) === flow.task);
-  if (found.state !== 'waiting' || !waiting) return { error: `${runId} 没有停在「待交付」（${found.state}）` };
+  // 宿主开着人工任务时运行仍是 running：等答复的节点是 status.tasks 里开着的那张（step），或 status.current 里的节点。
+  const open = [...(found.status?.tasks ?? []).filter(task => task?.state === 'open').map(task => task.step),
+    ...(found.status?.current ?? []).map(place => place?.node ?? place)].includes(flow.task);
+  if (found.state !== 'running' || !open) return { error: `${runId} 没有停在「待交付」（${found.state}）` };
   const job = finishedJob(found.status, 'ready'), text = job?.outputs?.memberReady;
   let ready;
   try { ready = JSON.parse(text); } catch { ready = null; }
@@ -228,6 +116,8 @@ export function readyOf(found, { runId, deliveryId, allowed = null }) {
   if (allowed && !allowed.includes(ready.projectId)) return { error: `${runId} 的项目 ${ready.projectId} 不在冻结环境的 entry、unique 映射里` };
   return { ready, finishedAt: job.finishedAt ?? null };
 }
+// 读实时 PR 的 GraphQL：gh pr view --json 不支持 mergeQueueEntry。字段与 gh pr view 的同名（mergeCommit 只取 oid），另加合并队列与自动合并。
+export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRefOid headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id state position } autoMergeRequest { enabledAt mergeMethod } } } }';
 // 实时 PR 与 memberReady 不符之处（开着的、仓库、编号、目标分支与其提交、head）。
 export function prDrift(now, ready) {
   const repo = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/\d+$/i.exec(now.url ?? '');

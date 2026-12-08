@@ -126,7 +126,11 @@ async function peer() {
   const coda = {
     self: { handle: (name, handler) => { handlers.set(name, handler); return { dispose() { disposed.push(name); } }; } },
     protocols: { register() {} }, watch: async () => ({ dispose() {} }), tell: async () => {},
-    get: async ref => { reads.push(['get', ref]); return RECORDS.find(found => found.id === ref.id && ref.kind === 'coda/workflow-run@1') ?? null; },
+    get: async ref => {
+      reads.push(['get', ref]);
+      if (ref.id === 'unavailable') throw Object.assign(new Error('宿主暂不可用（service_unavailable）'), { code: 'service_unavailable' });
+      return RECORDS.find(found => found.id === ref.id && ref.kind === 'coda/workflow-run@1') ?? null;
+    },
     list: async (kind, filter) => { reads.push(['list', kind, filter]); return RECORDS; },
     call: async (ref, operation, input) => { reads.push(['call', ref, operation, input]); return { instances: [{ executionId: 'e1', state: 'failed', error: '「读取环境改动」失败：运行所属的会话没有冻结的环境', called: [] }], retainedInstances: 1, historyPruned: false, next: null }; },
   };
@@ -139,7 +143,10 @@ test('self run：按运行 ID 读一条 coda/workflow-run@1，带项目、提供
   assert.deepEqual(await ask('run', { run: 'deliver-1' }), { id: 'deliver-1', local: true, project: 'p1', plugin: 'composer', workflow: 'deliver', state: 'waiting', spec: deliver.spec, status: deliver.status });
   assert.deepEqual((await ask('run', { run: 'pr-project' })).plugin, null, '项目自己的流程没有提供者');
   assert.deepEqual(reads, [['get', { kind: 'coda/workflow-run@1', id: 'deliver-1' }], ['get', { kind: 'coda/workflow-run@1', id: 'pr-project' }]]);
-  for (const input of [{ run: 'missing' }, { run: '' }, { run: 7 }, {}, undefined]) await assert.rejects(ask('run', input), /运行不存在/, JSON.stringify(input));
+  // 运行不存在是答案（登记输错 ID 回到收集卡更正）；宿主暂不可用照样抛错，让步骤失败、可重试。
+  assert.deepEqual(await ask('run', { run: 'missing' }), { found: false });
+  await assert.rejects(ask('run', { run: 'unavailable' }), /service_unavailable/);
+  for (const input of [{ run: '' }, { run: 7 }, {}, undefined]) await assert.rejects(ask('run', input), /需要 run/, JSON.stringify(input));
 });
 
 test('self pull-request-runs：项目里还没结束、跟着这个 PR 的运行，不限会话、任一提供者，按小写地址认', async () => {

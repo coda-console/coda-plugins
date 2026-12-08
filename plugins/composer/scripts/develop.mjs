@@ -518,7 +518,8 @@ switch (action) {
   case 'delivery': {
     const { choice, note = '' } = JSON.parse(env.DELIVERY_RESULT);
     const missing = choice === 'revise' && !note.trim();
-    if (choice === 'revise' && !missing) back(`所属需求退回修改：\n${note}`);
+    // 退回修改：这一版的项目检查、整体评审、签核与块评审记录都作废并落盘，即使不改代码重新提交验收也要重跑，不能凭旧门禁签发新的 attempt。
+    if (choice === 'revise' && !missing) { voidGates(); back(`所属需求退回修改：\n${note}`); }
     output('feedback', missing ? '退回修改必须在备注中写具体意见。' : '');
     output('route', missing ? 'delivery' : choice === 'revise' ? 'progress' : 'acknowledge');
     break;

@@ -3,9 +3,9 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { command, ghOwn, output, ownEnv } from './shared.mjs';
-import { approvalPayload, canonical, cardOptions, currentApproval, decodeAnswer, digestOf, hookInputs, mergedDrift, newLedger, optionsProblem,
-  parseRegistration, prDrift, readyOf, saveAtomic, snapshotProblem } from './deliver-lib.mjs';
+import { command, output, ownEnv } from './shared.mjs';
+import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem,
+  parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID;
 const ledgerPath = join(env.CODA_ARTIFACTS, 'deliver.json'), environmentPath = join(env.CODA_ARTIFACTS, 'environment.json');
@@ -57,7 +57,17 @@ const environment = () => existsSync(environmentPath) ? JSON.parse(readFileSync(
 const allowedProjects = ({ mode, snapshot }) => mode === 'environment' ? snapshot.members.filter(m => m.mapping === 'entry' || m.mapping === 'unique').map(m => m.projectId) : null;
 // 非环境会话里宿主只许发起项目的跨项目挂点：别的项目的成员不列、不跑合并后流程。
 const hooksSkipped = (ledger, member) => environment().mode !== 'environment' && member.ready.projectId !== ledger.entryProjectId;
-const viewPr = url => JSON.parse(ghOwn('pr', 'view', url, '--json', 'state,number,url,baseRefName,baseRefOid,headRefOid,mergeCommit,mergeable'));
+// 实时 PR：gh pr view --json 没有合并队列字段，用 GraphQL 一次查全（GH_REPO 让 gh 按仓库的 owner 选账号，不带会话）。
+// owner、name 用 -f 原样传字符串（-F 会把纯数字、true/false/null 转型，把 @ 开头的当文件读），只有 number 用 -F 传整数。
+const viewPr = url => {
+  const [, host, owner, name, number] = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)$/i.exec(url);
+  return JSON.parse(command('gh', ['api', 'graphql', '--hostname', host, '-f', `query=${PR_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`,
+    '--jq', '.data.repository.pullRequest'], { ...ownEnv(), GH_REPO: `${host}/${owner}/${name}` }));
+};
+// 合并已受理但还没合：进了合并队列，或开了自动合并。
+const queued = pr => pr.state === 'OPEN' && Boolean(pr.mergeQueueEntry || pr.autoMergeRequest);
+// 停在人工对账：写明原因，等主 Agent 在对账卡上「重新核对」或「交回收集」。
+const hold = (ledger, problem) => { ledger.state = 'reconcile'; save(ledger); output('route', 'reconcile'); output('problem', problem); };
 // 项目里跟着这个 PR 的进行中 pull-request 运行：有就是被接管了，写明是哪条，绝不取消。
 const followers = ready => self('pull-request-runs', { project: ready.projectId, url: ready.pr.url }).runs;
 const links = runs => runs.map(({ id }) => `coda://workflow-runs/${id}`).join('、');
@@ -66,6 +76,7 @@ const pendingIn = (ledger, stage) => ledger.members.map((member, index) => [memb
 const byId = (ledger, id) => ledger.members.find(member => member.id === id);
 // 依赖发布回执按 (阶段, 成员, 包, 版本) 绑定：两个成员不能共用一份。
 const sameReceipt = (a, r) => r.member === a.member && r.package === a.package && r.version === a.version;
+const receiptsText = ledger => ledger.stages.flatMap(stage => stage.receipts).map(r => `${r.package}@${r.version}（integrity ${r.integrity}，来源 ${r.sourceRun}，核验于 ${r.observedAt}）`).join('、');
 const receiptsDone = stage => stage.after.every(a => stage.receipts.some(r => sameReceipt(a, r)));
 // 欠着发布回执的阶段：原有成员都合并且挂点做完（含 after 指的成员），回执还没齐。
 const owed = ledger => ledger.stages.findIndex(stage => stage.members.every(id => byId(ledger, id)?.status === 'done') && !receiptsDone(stage));
@@ -75,7 +86,7 @@ const invalidate = (member, reason, receiptAt) => ({ runId: member.id, attempt: 
 // 当前及之后未合并的成员都要重跑门禁、重签，记下作废的代次；已合并成员的合并与挂点回执保留，绝不回滚或重合。
 function recheck(ledger, reason) {
   for (const member of ledger.members.slice(ledger.cursor)) {
-    if (!member.merge) Object.assign(member, { status: 'needs-recheck', phase: null, recheck: reason, invalidated: invalidate(member, 'recheck') });
+    if (!member.merge) Object.assign(member, { status: 'needs-recheck', phase: null, intent: null, recheck: reason, invalidated: invalidate(member, 'recheck') });
   }
   ledger.state = 'collecting';
   save(ledger);
@@ -84,6 +95,9 @@ function recheck(ledger, reason) {
   output('route', 'collect');
 }
 
+// 已合并却没收尾的成员：落点对账没解决，或合并后流程没做完。之后合并任何成员前都先回到它。
+const settleText = member => member.merge.hold ? `；⚠ 落点对账未解决：${member.merge.hold}。批准后会先停在它的人工对账，确认前不合并后续成员`
+  : member.status !== 'done' ? '；合并后流程还没做完，合并后续成员前先做完它' : '';
 // 收集任务正文：环境发现（阻塞、无净改动、可交付及交接指引）、已登记成员、待处理反馈。
 function contextText(ledger) {
   const found = environment(), lines = [];
@@ -121,7 +135,7 @@ function contextText(ledger) {
   if (ledger.members.length) {
     lines.push('', '### 已登记成员');
     for (const member of ledger.members) {
-      lines.push(`- 阶段 ${member.stage + 1}：${member.name} ${member.ready.pr.url}（运行 ${member.id}，attempt ${member.ready.attempt}，head ${short(member.ready.head)}）${member.merge ? `已合并 ${member.merge.oid}` : member.status === 'needs-recheck' ? `须重跑门禁：${member.recheck}` : ''}`);
+      lines.push(`- 阶段 ${member.stage + 1}：${member.name} ${member.ready.pr.url}（运行 ${member.id}，attempt ${member.ready.attempt}，head ${short(member.ready.head)}）${member.merge ? `已合并 ${member.merge.oid}${settleText(member)}` : member.status === 'needs-recheck' ? `须重跑门禁：${member.recheck}` : ''}`);
     }
   }
   const feedback = told();
@@ -138,6 +152,7 @@ function cardBody(ledger, frozen = false) {
     lines.push(`${order + 1}. **${member.name}**（项目 ${ready.projectId}${mounts[ready.projectId] ? `，${mounts[ready.projectId]}` : ''}）${ready.pr.url}`,
       `   base ${ready.base} @ ${ready.checkedBase}，expectedHead ${ready.head}，合并方式 ${ready.method}`,
       `   检查：项目检查 ${checks.checkRuns?.length ?? 0} 项、合并前检查 ${checks.premergeRuns?.length ?? 0} 项、GitHub 检查于 ${short(checks.githubHead)}；设备验收：${member.acceptance ? `验收了 ${member.acceptance.head}` : '未参与'}`);
+    if (member.released) lines.push(`   依赖发布后更新：head ${member.released.from} → ${ready.head}；前置发布回执：${receiptsText(ledger)}`);
     if (hooksSkipped(ledger, member)) lines.push('   合并后动作：非环境会话跳过非发起项目的合并后挂点；需跨仓挂点请从多仓环境会话发起交付');
     else if (frozen) {
       lines.push(`   合并后动作：${hooksText(member.draft ?? [])}`);
@@ -173,27 +188,43 @@ const stageEntry = ledger => ledger.stages[stageOf(ledger)];
 const pageBody = (ids, k) => `第 ${k + 1}/${Math.max(1, Math.ceil(ids.length / PAGE))} 页`;
 const hooksText = hooks => hooks.length ? hooks.map(h => `${h.workflow}${Object.keys(h.inputs).length ? `（${Object.entries(h.inputs).map(([k, v]) => `${k}=${v}`).join('，')}）` : ''}`).join('；') : '不运行';
 
+// 一个提交的首父；读不到是空串。
+function parentOf(repo, sha) {
+  const [host, owner, name] = repo.split('/');
+  const read = spawnSync('gh', ['api', '--hostname', host, `repos/${owner}/${name}/commits/${sha}`, '--jq', '.parents[0].sha'], { encoding: 'utf8', env: ownEnv() });
+  const first = read.status === 0 ? read.stdout.trim() : '';
+  return /^[0-9a-f]{40}$/.test(first) ? first : '';
+}
+// 合并落在目标分支的哪个提交上：squash、merge 是合并提交的首父；rebase 是 PR 重放链首个提交的父提交（从最后一个重放提交沿首父回退 PR 的提交数）。读不到是空串。
+function landedOn(ready, oid) {
+  let steps = 1;
+  if (ready.method === 'rebase') {
+    const read = spawnSync('gh', ['pr', 'view', ready.pr.url, '--json', 'commits'], { encoding: 'utf8', env: ownEnv() });
+    try { steps = read.status === 0 ? JSON.parse(read.stdout).commits.length : 0; } catch { steps = 0; }
+  }
+  let at = steps > 0 ? oid : '';
+  for (let i = 0; i < steps && at; i++) at = parentOf(ready.repo, at);
+  return at;
+}
 // 已合并的 PR：仓库、编号、目标分支、head 与非空合并提交都对得上才补记 merged；否则停在 reconcile 人工对账。
+// 补记后按合并方式核对落点：读不到、或不是签署时核对的 checkedBase，保留真实的合并提交，停在 reconcile，不跑本仓挂点、不合后续仓，等人工核实。
 function recordMerged(ledger, member, pr) {
   const drift = mergedDrift(pr, member.ready);
-  if (drift.length) {
-    ledger.state = 'reconcile';
-    save(ledger);
-    output('route', 'reconcile');
-    output('problem', `PR ${member.ready.pr.url} 已合并，但与签署的不符：${drift.join('；')}。请人工对账，流程不会重合或回滚。`);
-    return;
-  }
+  if (drift.length) { hold(ledger, `PR ${member.ready.pr.url} 已合并，但与签署的不符：${drift.join('；')}。请人工对账，流程不会重合或回滚。`); return; }
   const merge = { oid: pr.mergeCommit.oid, prHead: pr.headRefOid, baseRef: pr.baseRefName, observedAt: now() };
-  // 能读到合并提交的首父时如实记下；与 checkedBase 不同说明合并窗口里目标分支前进了。
-  const [host, owner, name] = member.ready.repo.split('/');
-  const parent = spawnSync('gh', ['api', '--hostname', host, `repos/${owner}/${name}/commits/${merge.oid}`, '--jq', '.parents[0].sha'], { encoding: 'utf8', env: ownEnv() });
-  const first = parent.status === 0 ? parent.stdout.trim() : '';
-  if (/^[0-9a-f]{40}$/.test(first)) Object.assign(merge, { firstParent: first, baseDrift: first !== member.ready.checkedBase });
+  const first = landedOn(member.ready, merge.oid);
+  if (first) Object.assign(merge, { firstParent: first, baseDrift: first !== member.ready.checkedBase });
+  const problem = !first ? `读不到合并提交 ${merge.oid} 落在目标分支的哪个提交上（${member.ready.method}）`
+    : merge.baseDrift ? `合并时目标分支已从核对的 ${member.ready.checkedBase} 前进到 ${first}` : '';
+  if (problem) merge.hold = problem;
   Object.assign(member, { merge, phase: 'merged', status: 'merged' });
+  if (problem) { hold(ledger, heldText(member)); return; }
   ledger.state = 'approved';
   save(ledger);
   output('route', 'hooks');
 }
+const heldText = member => `${member.name} 的 PR ${member.ready.pr.url} 已合并为 ${member.merge.oid}，但${member.merge.hold}：合进的不一定是签署时核对的版本。已暂停本仓合并后流程与后续仓的合并；人工核实可以继续后选「重新核对」，要中止选「交回收集」。流程不会重合或回滚。`;
+const queuedText = member => `${member.name} 的 PR ${member.ready.pr.url} 已进合并队列（或自动合并已受理），还没合并：保留 merging，GitHub 合并后选「重新核对」对账；不会重发合并。`;
 
 // 发布回执的 sourceRun 要能核实是这个成员合并提交上真正的发布运行：GitHub Actions 运行（数字 ID）或本机 Coda 运行；
 // 流程名要是声明的 workflow（没声明时像发布流程），npm 上这个版本的发布时间不早于运行开始（拿早已存在的版本冒充本次发布不收）。
@@ -256,7 +287,7 @@ switch (action) {
   case 'environment': {
     let snapshot;
     try { snapshot = JSON.parse(env.SNAPSHOT); } catch { stop('环境改动清单不是 JSON'); }
-    const problem = snapshotProblem(snapshot);
+    const problem = environmentChangesProblem(snapshot);
     if (problem) stop(`环境改动清单不合规范：${problem}`);
     if (ledger.checkoutId && ledger.checkoutId !== snapshot.checkoutId) stop(`冻结环境变了：台账是 ${ledger.checkoutId}，现在是 ${snapshot.checkoutId}`);
     Object.assign(ledger, { checkoutId: snapshot.checkoutId, entryProjectId: snapshot.entryProjectId });
@@ -300,12 +331,15 @@ switch (action) {
     if (uncovered.length) fail(`须重新登记全部剩余未合并成员，缺 ${uncovered.map(m => m.id).join('、')}`);
     for (const id of listed) {
       if (kept.some(member => member.id === id)) fail(`${id} 已合并`);
-      const read = readyOf(self('run', { run: id }), { runId: id, deliveryId: runId, allowed });
+      const record = self('run', { run: id });
+      if (record.found === false) fail(`没有运行 ${id}：核对成员运行 ID 后重新登记`);
+      const read = readyOf(record, { runId: id, deliveryId: runId, allowed });
       if (read.error) fail(read.error);
       const { ready, finishedAt } = read, old = stale.find(member => member.id === id)?.invalidated;
       // 作废过的成员只收更新的门禁代次：同一份 (runId, attempt) 的旧凭据不收。
       if (old && !(ready.attempt > old.attempt)) fail(`${id} 仍是作废的旧凭据（attempt ${ready.attempt}、head ${ready.head}，${old.reason === 'release' ? '依赖发布后' : '退回后'}须重跑门禁交出 attempt 大于 ${old.attempt} 的新版本）`);
-      // 依赖发布后：交出它的门禁要在发布回执之后完成，等发布前就拿到的门禁代次不算。
+      // 依赖发布后：要换了 head（更新了 pin 的新提交），交出它的门禁也要在发布回执之后完成；原 head 重跑一次门禁、等发布前就拿到的门禁代次都不算。
+      if (old?.reason === 'release' && ready.head === old.head) fail(`${id} 仍是依赖发布前的 head ${ready.head}：更新 pin 提交新 head 后重跑门禁再登记`);
       if (old?.reason === 'release' && !(finishedAt && Date.parse(finishedAt) > Date.parse(old.receiptAt))) fail(`${id} 的门禁在依赖发布回执（${old.receiptAt}）之前就完成了（${finishedAt ?? '读不到完成时刻'}）：更新 pin 后重跑门禁再登记`);
       const taken = followers(ready);
       if (taken.length) fail(`${ready.pr.url} 已被进行中的 pull-request 运行接管：${links(taken)}（流程不会取消它）`);
@@ -313,7 +347,7 @@ switch (action) {
       if (drift.length) fail(`${id} 的 PR ${ready.pr.url} 与 memberReady 不符：${drift.join('；')}`);
       const mapped = found.snapshot?.members.find(m => m.projectId === ready.projectId);
       fresh.set(id, { id, stage: null, name: mapped?.candidates[0].name ?? ready.repo.split('/').at(-1), ready, status: 'registered', offered: null, optionsDigest: null,
-        signed: null, draft: null, selected: null, phase: null, merge: null, acceptance: null });
+        signed: null, draft: null, selected: null, phase: null, merge: null, acceptance: null, ...old?.reason === 'release' ? { released: { from: old.head } } : {} });
     }
     // 有已合并成员的阶段保留身份与 after 归属：它原来的成员重新登记时回到同一阶段；其余按登记的阶段接在后面。
     const homeOf = id => ledger.stages.find(stage => stage.members.includes(id) && stage.members.some(m => kept.some(k => k.id === m)));
@@ -410,11 +444,13 @@ switch (action) {
     }
     save(ledger);
     output('route', next ? 'joiners' : 'card');
-    if (next) { output('project', next[0].ready.projectId); output('commit', next[0].ready.head); }
+    if (next) { output('member', next[0].id); output('project', next[0].ready.projectId); output('commit', next[0].ready.head); }
     break;
   }
+  // 按 sign-next 给出的成员落盘：同一输入重放只覆盖这个成员，不写到下一个待签成员。
   case 'sign-record': {
-    const [member] = pendingIn(ledger, stageOf(ledger)).find(([m]) => m.signed !== ledger.revision || m.offered === null);
+    const member = pendingIn(ledger, stageOf(ledger)).map(([m]) => m).find(m => m.id === env.MEMBER);
+    if (!member) stop(`${env.MEMBER} 不是本阶段待签的成员`);
     const offered = JSON.parse(env.LIST || '[]');
     if (!Array.isArray(offered) || !/^sha256:[0-9a-f]{64}$/.test(env.DIGEST ?? '')) stop(`hook-joiners 没有给出合法的 list 与 optionsDigest：${env.DIGEST}`);
     Object.assign(member, { offered, optionsDigest: env.DIGEST, signed: ledger.revision, draft: null });
@@ -492,8 +528,11 @@ switch (action) {
   }
   // 逐仓串行合并 cursor 指的成员：实时重验，写 intent 落盘，按签署的 head 合并，再核实 MERGED 与合并提交。
   case 'merge': {
+    // 先收尾更早的成员：已合并却还没解决落点对账、或合并后流程没做完的，把 cursor 钉回它，绝不越过它合并后面的成员。
+    const unsettled = ledger.members.findIndex(m => m.merge && m.status !== 'done');
+    if (unsettled >= 0 && unsettled !== ledger.cursor) { ledger.cursor = unsettled; save(ledger); }
     const member = cursorMember();
-    if (member?.merge) { output('route', 'hooks'); break; }
+    if (member?.merge) { if (member.merge.hold) hold(ledger, heldText(member)); else output('route', 'hooks'); break; }
     if (!member || ledger.state !== 'approved' || !currentApproval(ledger, member.stage)) {
       ledger.state = 'collecting';
       save(ledger);
@@ -505,6 +544,13 @@ switch (action) {
     const { ready } = member, pr = viewPr(ready.pr.url);
     // 写 merging 后崩溃、或别处已合并：只对账，不重发合并。
     if (pr.state === 'MERGED') { recordMerged(ledger, member, pr); break; }
+    // 上次合并进了合并队列，或写了 merging 后中断、而 PR 现在就在队列里（受理后没来得及记下）：还在队列里就记下并停在对账，绝不重发合并；
+    // 曾入队现已出队（队列检查失败、被移出）或 PR 关了都没合并，明确交回收集。
+    if (member.intent?.queued || (member.phase === 'merging' && queued(pr))) {
+      if (queued(pr)) { member.intent.queued = true; hold(ledger, queuedText(member)); break; }
+      recheck(ledger, `${member.name} 的 PR ${ready.pr.url} ${pr.state === 'OPEN' ? '已出合并队列（队列检查失败或被移出）' : `已${pr.state === 'CLOSED' ? '关闭' : `是 ${pr.state}`}`}，没有合并。`);
+      break;
+    }
     const again = readyOf(self('run', { run: member.id }), { runId: member.id, deliveryId: runId, allowed: allowedProjects(environment()) });
     if (again.error || canonical(again.ready) !== canonical(ready)) { recheck(ledger, `${member.name}：成员凭据变了（${again.error ?? `现在交出的是 attempt ${again.ready.attempt}、head ${again.ready.head}`}）。`); break; }
     const taken = followers(ready);
@@ -519,6 +565,8 @@ switch (action) {
     process.stderr.write(done.stderr);
     const after = viewPr(ready.pr.url);
     if (after.state === 'MERGED') { recordMerged(ledger, member, after); break; }
+    // 受理了但还没合（合并队列、自动合并）：保留 merging 与凭据，停在对账等重查同一个 PR。
+    if (done.status === 0 && queued(after)) { member.intent.queued = true; hold(ledger, queuedText(member)); break; }
     member.phase = null;
     recheck(ledger, `${member.name} 的 PR ${ready.pr.url} 没有合并（${after.state}${after.mergeable ? `，${after.mergeable}` : ''}）：${(done.stderr || done.stdout).trim().split('\n').at(-1) ?? ''}`);
     break;
@@ -526,6 +574,9 @@ switch (action) {
   case 'reconcile': {
     const { choice } = response();
     if (choice === 'collect') { recheck(ledger, `${cursorMember().name} 对账没有通过，已交回收集。`); break; }
+    // 已合并、落点核对不过：人工核实后继续，记下确认了什么。
+    const { merge } = cursorMember();
+    if (merge?.hold) { merge.confirmed = { problem: merge.hold, at: now() }; delete merge.hold; }
     ledger.state = 'approved';
     save(ledger);
     output('route', 'merge');
@@ -535,13 +586,15 @@ switch (action) {
   case 'hook-next': {
     const member = cursorMember();
     if (!member) { ledger.state = 'done'; save(ledger); output('route', 'done'); break; }
-    if (!member.merge) { output('route', 'merge'); break; }
+    if (!member.merge || member.merge.hold) { output('route', 'merge'); break; }
     const hook = firstPending(member);
     if (hook) {
       // 这一项正要交给 run-workflows：记下它，失败时认得出是哪一项。
       hook.running = true;
       save(ledger);
       output('route', 'run');
+      output('member', member.id);
+      output('hook', hook.workflow);
       output('project', member.ready.projectId);
       output('commit', member.merge.oid);
       output('only', JSON.stringify([hook.workflow]));
@@ -560,8 +613,10 @@ switch (action) {
     output('route', !next ? 'done' : env.DEVICES === 'true' ? 'acceptance' : 'sign');
     break;
   }
+  // 按 hook-next 给出的 (成员, 挂点) 记成功：同一输入重放只覆盖这一项，不写到下一个还没运行的挂点。
   case 'hook-done': {
-    const hook = firstPending(cursorMember());
+    const hook = byId(ledger, env.MEMBER)?.selected?.find(h => h.workflow === env.HOOK);
+    if (!hook) stop(`台账里没有 ${env.MEMBER} 的合并后流程 ${env.HOOK}`);
     delete hook.running;
     Object.assign(hook, { state: 'succeeded', runs: JSON.parse(env.RUNS || '[]'), at: now() });
     save(ledger);

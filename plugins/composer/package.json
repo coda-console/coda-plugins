@@ -36,6 +36,9 @@
     "coda": 65
   },
   "main": "main.mjs",
+  "dependencies": {
+    "@coda-console/protocol": "6.49.0"
+  },
   "activationEvents": [
     "onStartupFinished"
   ],
