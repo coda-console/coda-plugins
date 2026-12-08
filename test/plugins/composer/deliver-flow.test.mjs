@@ -1,0 +1,105 @@
+// 需求交付的流程定义（plugins/composer/.coda/workflows/deliver.bpmn）：静态读 BPMN，网关条件用同版本 FEEL 求值。
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
+import { evaluateTyped } from './feel.mjs';
+
+const xml = readFileSync(new URL('../../../plugins/composer/.coda/workflows/deliver.bpmn', import.meta.url), 'utf8');
+
+async function load() {
+  const { root, problem } = await readWorkflow(xml, 'deliver');
+  assert.ok(!problem, problem);
+  const process = root.rootElements.find(e => e.$type === 'bpmn:Process');
+  const collect = list => list.flatMap(e => [e, ...e.flowElements ? collect(e.flowElements) : []]);
+  const elements = collect(process.flowElements), nodes = Object.fromEntries(elements.map(e => [e.id, e]));
+  const params = id => Object.fromEntries((nodes[id].extensionElements?.values ?? []).filter(v => v.$type === 'coda:Param').map(v => [v.name, v.value]));
+  const route = (id, context = {}) => {
+    const flows = elements.filter(e => e.sourceRef === nodes[id]);
+    return (flows.find(e => e.conditionExpression && evaluateTyped(e.conditionExpression.body.slice(1), context)) ?? nodes[id].default ?? flows[0]).targetRef.id;
+  };
+  const boundary = id => elements.find(e => e.$type === 'bpmn:BoundaryEvent' && e.attachedToRef === nodes[id]);
+  return { nodes, params, route, boundary, elements };
+}
+
+test('需求交付流程通过方言校验；发现读环境改动，失败经错误边界降级为非环境收集', async () => {
+  assert.equal(await workflowProblem(xml, 'deliver'), null);
+  const { nodes, route, boundary } = await load();
+  assert.equal(route('init'), 'discover');
+  assert.equal(nodes.discover.action, 'session-environment-changes');
+  assert.equal(route(boundary('discover').id), 'plain');
+  assert.equal(route('discover'), 'environment');
+  assert.equal(route('environment'), 'context');
+  assert.equal(route('plain'), 'context');
+  for (const [value, target] of [['collect', 'context'], ['discover', 'discover'], ['none', 'nothing'], ['stop', 'stopped'], ['acceptance', 'acceptance-heads'], ['sign', 'sign-next']]) {
+    assert.equal(route('after-register', { register: { route: value } }), target, value);
+  }
+  assert.deepEqual(nodes.collect.extensionElements.values.map(v => v.id), ['register', 'rescan', 'none', 'stop']);
+  assert.equal(route('acceptance-heads'), 'acceptance');
+  assert.equal(route('acceptance-route', { acceptance: { route: 'passed' } }), 'sign-next');
+});
+
+test('签署按成员逐个调用 hook-joiners（项目、head、merged），不超过 12 项进单张批准卡，超过先逐仓配置', async () => {
+  const { nodes, params, route } = await load();
+  assert.equal(route('sign-gate', { 'sign-next': { route: 'joiners' } }), 'joiners');
+  assert.equal(route('sign-gate', { 'sign-next': { route: 'card' } }), 'sign-card');
+  assert.equal(route('sign-gate', { 'sign-next': { route: 'collect' } }), 'context');
+  assert.equal(nodes.joiners.action, 'hook-joiners');
+  assert.deepEqual(params('joiners'), { project: '=sign-next.project', commit: '=sign-next.commit', hook: 'merged' });
+  assert.equal(route('joiners'), 'sign-record');
+  assert.equal(route('sign-record'), 'sign-next');
+  assert.equal(route('card-gate', { 'sign-card': { route: 'approve' } }), 'approve');
+  assert.equal(route('card-gate', { 'sign-card': { route: 'configure' } }), 'configure-next');
+  assert.equal(route('configure-gate', { 'configure-next': { route: 'configure' } }), 'configure');
+  assert.equal(route('configure-gate', { 'configure-next': { route: 'card' } }), 'approve-list');
+  assert.equal(route('configure-result-gate', { 'configure-result': { route: 'configure' } }), 'configure');
+  assert.equal(route('configure-result-gate', { 'configure-result': { route: 'next' } }), 'configure-next');
+  const choices = id => nodes[id].extensionElements.values.map(v => [v.id, v.name, v.optionList?.[0]?.value ?? v.optionList?.value ?? null]);
+  assert.deepEqual(choices('approve').map(([id, name]) => [id, name]), [['approve', '批准合并'], ['stop', '暂不合并']]);
+  assert.match(xml, /<coda:choice id="approve" name="批准合并" primary="true"><coda:optionList value="=sign-card.options" \/><\/coda:choice>/);
+  assert.deepEqual(choices('approve-list').map(([id, name]) => [id, name]), [['approve', '批准此清单'], ['revise', '返回修改'], ['stop', '暂不合并']]);
+  for (const [value, target] of [['approve', 'approve'], ['collect', 'context'], ['merge', 'merge']]) assert.equal(route('after-approval', { approval: { route: value } }), target);
+  for (const [value, target] of [['configure', 'configure-next'], ['collect', 'context'], ['merge', 'merge']]) assert.equal(route('after-approval-list', { 'approval-list': { route: value } }), target);
+  assert.ok(!xml.includes('fill'), '没有批准后补字');
+});
+
+test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提交、only、expectedOptions、inputs；失败经重列选项判断 binding_conflict', async () => {
+  const { nodes, params, route, boundary } = await load();
+  for (const [value, target] of [['hooks', 'hook-next'], ['collect', 'context'], ['reconcile', 'reconcile'], ['release', 'release-ask']]) assert.equal(route('after-merge', { merge: { route: value } }), target);
+  for (const [value, target] of [['run', 'run-hook'], ['merge', 'merge'], ['release', 'release-ask'], ['sign', 'sign-next'], ['acceptance', 'acceptance-heads'], ['done', 'summary']]) assert.equal(route('hook-gate', { 'hook-next': { route: value } }), target);
+  assert.equal(nodes['run-hook'].action, 'run-workflows');
+  assert.deepEqual(params('run-hook'), { project: '=hook-next.project', commit: '=hook-next.commit', hook: 'merged', only: '=hook-next.only', expectedOptions: '=hook-next.expected', inputs: '=hook-next.inputs' });
+  assert.equal(route('run-hook'), 'hook-done');
+  // 失败先记下原始错误与子运行，只有 binding_conflict 才重列选项；重列失败也交回主 Agent。
+  assert.equal(route(boundary('run-hook').id), 'hook-error');
+  assert.equal(route('hook-error-gate', { 'hook-error': { route: 'rebind' } }), 'hook-check');
+  assert.equal(route('hook-error-gate', { 'hook-error': { route: 'failed' } }), 'hook-stuck');
+  assert.deepEqual(params('hook-check'), { project: '=hook-next.project', commit: '=hook-next.commit', hook: 'merged' });
+  assert.equal(route(boundary('hook-check').id), 'hook-stuck');
+  assert.equal(route('hook-failed-gate', { 'hook-failed': { route: 'reapprove' } }), 'rebind-next');
+  assert.equal(route('rebind-next-gate', { 'rebind-next': { route: 'page' } }), 'hooks-approval');
+  assert.equal(route('rebind-next-gate', { 'rebind-next': { route: 'card' } }), 'hooks-final');
+  assert.deepEqual(nodes['hooks-final'].extensionElements.values.map(v => [v.id, v.name]), [['approve', '批准此清单'], ['revise', '返回修改'], ['skip', '都不运行']]);
+  assert.equal(route('hooks-final'), 'rebind-final');
+  assert.equal(route('after-rebind-final', { 'rebind-final': { route: 'page' } }), 'rebind-next');
+  assert.equal(route('after-rebind-final', { 'rebind-final': { route: 'next' } }), 'hook-next');
+  // 分页的答复带着准备这一页时定下的页号。
+  const env = id => Object.fromEntries(nodes[id].extensionElements.values.filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]));
+  assert.equal(env('rebind').PAGE, '=rebind-next.page');
+  assert.equal(env('configure-result').PAGE, '=configure-next.page');
+  assert.match(xml, /<coda:optionList value="=rebind-next\.options" \/>/);
+  assert.equal(route('after-rebind', { rebind: { route: 'page' } }), 'rebind-next');
+  assert.equal(route('hook-failed-gate', { 'hook-failed': { route: 'failed' } }), 'hook-stuck');
+  assert.equal(nodes['hooks-approval'].assignee, 'user');
+  assert.ok(nodes['hook-stuck'].documentation[0].text.startsWith('{{hook-error.body}}'));
+  assert.ok((nodes['hook-next'].extensionElements.values).some(v => v.name === 'DEVICES' && v.value === '=inputs.devices'));
+  assert.equal(route('after-rebind', { rebind: { route: 'reapprove' } }), 'hooks-approval');
+  assert.equal(route('after-rebind', { rebind: { route: 'next' } }), 'hook-next');
+  assert.equal(route('after-hook-stuck', { 'hook-stuck-result': { route: 'next' } }), 'hook-next');
+  assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'merge' } }), 'merge');
+  assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'collect' } }), 'context');
+  for (const [value, target] of [['release', 'release'], ['done', 'summary'], ['collect', 'context']]) assert.equal(route('after-release', { 'release-result': { route: value } }), target);
+  assert.ok(!boundary('merge'), '合并失败不走错误边界，脚本自己判定并保留台账');
+  assert.ok(!xml.includes('--auto'));
+  for (const old of ['integrate', 'release-merged', '放行合并', '最后一个合并提交']) assert.ok(!xml.includes(old), old);
+});

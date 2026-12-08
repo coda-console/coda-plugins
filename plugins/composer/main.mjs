@@ -1,7 +1,7 @@
 // 模式只补充发出的一条；参数、预设、发送计数和去向执行由 Coda 维护。
 import { OFF, on } from './ultra.mjs';
 
-// 流程脚本经 `coda self <名字> <JSON>` 问宿主的两件事（只读 `coda/workflow-run@1` 记录，脚本不碰数据库）：
+// 流程脚本经 `coda self <名字> <JSON>` 问宿主的三件事（只读 `coda/workflow-run@1` 记录，脚本不碰数据库）：
 // 记录宿主没有就是错误，不是答案。
 const RUN = 'coda/workflow-run@1', ENDED = ['succeeded', 'failed', 'cancelled'];
 
@@ -21,6 +21,11 @@ export async function activate(coda) {
       return { runs: (await coda.list(RUN, { scope: 'local' }))
         .filter(({ spec, status }) => spec.project === project && spec.workflow === 'pull-request' && spec.key === key && !ENDED.includes(status.state))
         .map(({ id, spec, status }) => ({ id, plugin: spec.plugin ?? null, state: status.state })) };
+    }),
+    // 一条运行里一个节点这一轮的实例（时间正序，最新在最后）：各自的 executionId、state、error 与 called 子运行（coda/workflow-run@1 的 history，只读）。
+    coda.self.handle('node-history', async ({ run, node } = {}) => {
+      if (typeof run !== 'string' || !run || typeof node !== 'string' || !node) throw new Error('需要 run 与 node');
+      return { instances: (await coda.call({ kind: RUN, id: run }, 'history', { node })).instances };
     }),
   ];
   const register = (id, handler) => coda.protocols.register('coda/submission@1', id, ({ spec }) => {
