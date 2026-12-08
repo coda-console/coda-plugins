@@ -124,7 +124,8 @@ switch (action) {
     const now = state ?? { base: target(),
       lane: `${flow}/${env.GITHUB_RUN_ID}`, head: '', pr: '', reviewed: false, rounds: 0, deviceHead: '' };
     if (!now.pr) now.report = (json('REPORT', {}).note ?? '').trim();
-    const back = now.pr ? 'fix' : 'report', branch = env.BRANCH;
+    // 解除了终态 PR 绑定的（priorPrs）仍在修改：推不上去时交回「修改后答复」，不是重写汇报。
+    const back = now.pr || now.priorPrs ? 'fix' : 'report', branch = env.BRANCH;
     git('fetch', '--quiet', 'origin', now.base);
     const baseOid = git('rev-parse', 'FETCH_HEAD');
     const head = tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`);
@@ -287,7 +288,10 @@ switch (action) {
       output('route', 'retry');
       output('feedback', `PR ${expect.url} 还没合并（OPEN）：等交付统一合并后再选「确认已合并」。`);
     } else {
-      ask({ ...renew(state), acknowledged: 'revise' }, `确认已合并核对未通过：${wrong}。已作废这次检查和评审，修好后答复：流程重新推送，重跑项目检查、评审、合并前检查和 GitHub 检查，再交出新的 memberReady。`);
+      // 已合并或已关闭的 PR 改不了、也合不进修正版：解除绑定（原地址留在 priorPrs），修好后的 pr 步骤为修正版另开新 PR。开着的沿用。
+      const ended = now.state === 'MERGED' || now.state === 'CLOSED';
+      const unbound = ended ? { pr: null, priorPrs: [...state.priorPrs ?? [], state.pr] } : {};
+      ask({ ...renew(state), ...unbound, acknowledged: 'revise' }, `确认已合并核对未通过：${wrong}。${ended ? `原 PR ${state.pr} 已${now.state === 'MERGED' ? '合并' : '关闭'}，不再沿用，修好后另开新 PR。` : ''}已作废这次检查和评审，修好后答复：流程重新推送，重跑项目检查、评审、合并前检查和 GitHub 检查，再交出新的 memberReady。`);
       output('route', 'revise');
     }
     break;

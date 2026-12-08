@@ -40,7 +40,7 @@ const args = process.argv.slice(2), root = process.env.FIXTURE;
 const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--body-file') + 1], 'utf8') : null;
 appendFileSync(root + '/gh-calls', JSON.stringify({ args, body, thread: process.env.CODA_THREAD_ID }) + '\n');
 if (args[0] === 'repo') console.log(args.includes('url') ? 'https://github.com/someone/else' : 'main');
-else if (args[1] === 'create') console.log('https://github.com/acme/app/pull/7');
+else if (args[1] === 'create') console.log(process.env.GH_CREATED || 'https://github.com/acme/app/pull/7');
 else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { console.error('merge refused'); process.exit(Number(process.env.MERGE_EXIT)); } }
 else if (args[1] === 'list') console.log(process.env.GH_LIST || '[]');
 else if (args[1] === 'view') {
@@ -648,6 +648,44 @@ test('待交付：退回修改把交付的话交回主 Agent 并清掉旧版本�
   assert.deepEqual(f.run('acknowledged', { ...env, ...merged, CODA_FOLLOWERS: JSON.stringify([{ id: 'pr-run-9', state: 'running' }]) }, 1), {});
   assert.match(f.said(), /coda:\/\/workflow-runs\/pr-run-9/);
   assert.ok(signed.head !== again.head);
+});
+
+test('确认已合并核对失败且 PR 已是终态（合并的不是交出的版本、已关闭）：解除旧 PR 绑定并留下原地址，修好重推后另开新 PR，不再编辑终态 PR；开着漂移的沿用原 PR', t => {
+  const NEW = 'https://github.com/acme/app/pull/8';
+  for (const [extra, said] of [[{ GH_STATE: 'MERGED', GH_HEAD: '9'.repeat(40) }, /已合并，但与要合并的不符.*提交 9{40}/], [{ GH_STATE: 'MERGED', GH_BASE: 'release' }, /已合并，但与要合并的不符.*目标分支 release/],
+    [{ GH_STATE: 'CLOSED' }, /没有合并（CLOSED）/]]) {
+    const f = fixture(t), { head, env } = gated(f);
+    f.run('ready', READY(env));
+    assert.equal(f.run('acknowledged', { ...env, ...extra }).route, 'revise', JSON.stringify(extra));
+    const now = f.state();
+    assert.deepEqual([now.pr, now.priorPrs, now.ready, now.acknowledged], [null, [PR], undefined, 'revise'], JSON.stringify(extra));
+    assert.match(now.feedback, said);
+    assert.ok(now.feedback.includes(`原 PR ${PR} 已${extra.GH_STATE === 'MERGED' ? '合并' : '关闭'}，不再沿用，修好后另开新 PR`), now.feedback);
+    // 修好重推：pr 步骤为修正版另开新 PR，不对终态的原 PR 调 gh pr edit。
+    const before = f.calls().length;
+    const fixed = f.commit('two', '修正');
+    assert.equal(f.run('push', { ...env, REPORT }).head, fixed);
+    assert.notEqual(fixed, head);
+    const opened = f.run('pr', { ...env, DEVICES: 'false', GH_CREATED: NEW });
+    assert.equal(opened.url, NEW);
+    const made = f.calls().slice(before).filter(c => c.args[0] === 'pr');
+    assert.deepEqual(made.map(c => c.args[1]), ['list', 'create'], JSON.stringify(extra));
+    assert.ok(!made.some(c => c.args.includes(PR)), '不再碰终态的原 PR');
+    assert.deepEqual([f.state().pr, f.state().priorPrs], [NEW, [PR]]);
+    f.run('reviewed', { REVIEW: JSON.stringify({ decision: 'COMMENT', line: '评审通过（COMMENT）', report: '没有要修的' }) });
+    const again = JSON.parse(f.run('ready', READY(env, { GH_URL: NEW, GH_NUMBER: '8' })).memberReady);
+    assert.deepEqual([again.pr, again.head, again.attempt], [{ number: 8, url: NEW }, fixed, 2]);
+  }
+  // 还开着、只是版本漂移：仍绑定原 PR，修好后更新它。
+  const f = fixture(t), { env } = gated(f);
+  f.run('ready', READY(env));
+  assert.equal(f.run('acknowledged', { ...env, GH_STATE: 'OPEN', GH_HEAD: '9'.repeat(40) }).route, 'revise');
+  assert.deepEqual([f.state().pr, f.state().priorPrs], [PR, undefined]);
+  f.commit('two', '修正');
+  f.run('push', env);
+  const before = f.calls().length;
+  assert.equal(f.run('pr', { ...env, DEVICES: 'false' }).url, PR);
+  assert.deepEqual(f.calls().slice(before).filter(c => c.args[0] === 'pr').map(c => c.args[1]), ['view', 'edit']);
 });
 
 test('独立运行遇到 PR 已合并：仓库、编号、目标分支、提交与合并提交都对得上才算合并，异 head 或没有合并提交报错停止', t => {

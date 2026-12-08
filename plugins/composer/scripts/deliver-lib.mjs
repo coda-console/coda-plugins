@@ -1,7 +1,7 @@
 // 需求交付（deliver.mjs）的纯函数：环境改动清单与勾选项的校验、成员凭据核对、单卡短 ID、规范化摘要与台账的原子写。
 // 不碰 gh、coda，测试直接引入；环境改动清单与勾选项的校验用协议包 @coda-console/protocol/workflow 的 environmentChangesProblem、optionsProblem（插件运行时依赖）。
 import { createHash } from 'node:crypto';
-import { closeSync, fsyncSync, openSync, renameSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -188,12 +188,28 @@ export function parseRegistration(note) {
 // —— 台账 ——
 export const newLedger = (deliveryId, entryProjectId = null, checkoutId = null) => ({ v: 2, deliveryId, checkoutId, entryProjectId, revision: 0, cursor: 0,
   state: 'collecting', stages: [], members: [], optionMap: {}, inputMap: {}, approvals: [] });
-// 同目录临时文件写入、fsync、rename，再 fsync 目录：崩溃后要么是旧台账、要么是新台账。
+// 同目录临时文件写满全部字节（writeSync 可能短写，按返回的字节数接着写）、fsync、rename，再 fsync 目录：崩溃后要么是旧台账、要么是新台账。
+// 写入、fsync、关闭、rename 任一步失败都关掉文件、删掉临时文件再抛出原错，原台账不动。
 export function saveAtomic(path, value) {
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.tmp`);
-  const file = openSync(temporary, 'w');
-  try { writeSync(file, JSON.stringify(value)); fsyncSync(file); } finally { closeSync(file); }
-  renameSync(temporary, path);
+  const bytes = Buffer.from(JSON.stringify(value));
+  let file = openSync(temporary, 'w');
+  try {
+    for (let offset = 0; offset < bytes.length;) {
+      const wrote = writeSync(file, bytes, offset, bytes.length - offset);
+      if (wrote <= 0) throw new Error(`写台账临时文件 ${temporary} 没有写进字节`);
+      offset += wrote;
+    }
+    fsyncSync(file);
+    const open = file;
+    file = null;
+    closeSync(open);
+    renameSync(temporary, path);
+  } catch (error) {
+    if (file !== null) try { closeSync(file); } catch { /* 已关不了，照样清理临时文件 */ }
+    try { unlinkSync(temporary); } catch { /* 没有临时文件可删 */ }
+    throw error;
+  }
   const folder = openSync(dirname(path), 'r');
   try { fsyncSync(folder); } finally { closeSync(folder); }
 }
