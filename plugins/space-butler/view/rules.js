@@ -4,7 +4,6 @@
 export const SIZE = 128, PAD = 8, REVEAL = 32, TUCK_AT = 40, SAFE = 48;
 export const BUBBLE_W = 280, CARET = 8, MIN_BUBBLE = 72, MAX_SURFACES = 8;
 export const CHAR_H = SIZE + PAD;                   // 角色所占窗口高度：角色框加脚下的 PAD
-export const LEAP = 2 * SIZE;                       // 窗口换形状时，新旧窗口原点相差超过这么远（或夹进视口的位置离目标站位这么远）就先藏着，等窗口与视口都到位（见 landing）
 export const DOCK_BELOW = 64;                       // 贴边窗口在脚底以下留的高度：歪着的角色框下角也在窗口里（到屏幕底边为止）
 export const SETTINGS_HINT = '前往 Coda → 设置 → 插件 → 空间管家';
 
@@ -205,11 +204,14 @@ export function settle(butler, visible) {
   return butler;
 }
 
-/** 拖着走：脚底跟着指针，始终在可见区里。 */
-export function carry(butler, hold, point, visible) {
-  const at = bounds(visible);
-  butler.x = clamp(point.x - hold.dx, at.left, at.right);
-  butler.foot = clamp(point.y - hold.dy, at.top, at.bottom);
+/**
+ * 拖着走：脚底跟着指针，夹在装得下所有 `screens`（与所在屏 `visible`）可见区的那一个外包盒里：单屏就是这块屏的可见区；多屏不论对齐、Dock 错位还是上下错开，
+ * 角色都随指针一点一点跨过每条屏缝与拐角，只在外包盒的边上夹住；松手时 settle 再按落点那块屏整个收进屏内。
+ */
+export function carry(butler, hold, point, visible, screens = []) {
+  const all = [visible, ...screens.map(s => s.visible)].map(bounds);
+  butler.x = clamp(point.x - hold.dx, Math.min(...all.map(b => b.left)), Math.max(...all.map(b => b.right)));
+  butler.foot = clamp(point.y - hold.dy, Math.min(...all.map(b => b.top)), Math.max(...all.map(b => b.bottom)));
   return butler;
 }
 
@@ -301,7 +303,7 @@ export function createDrag({ boot, origin }) {
       const butler = boot.butler, s = pointer = tracker.start(p, origin());
       if (butler.tucked) { butler.x = s.x; butler.tucked = null; hold = { dx: 0, dy: s.y - butler.foot }; } else hold = { dx: s.x - butler.x, dy: s.y - butler.foot };
     },
-    move(p) { if (hold) { pointer = tracker.move(p, origin()); carry(boot.butler, hold, pointer, target()); } },
+    move(p) { if (hold) { pointer = tracker.move(p, origin()); carry(boot.butler, hold, pointer, target(), boot.screens); } },
     end(p) {
       if (!hold) return;
       if (!p?.cancelled && Number.isFinite(p?.x) && Number.isFinite(p?.y)) pointer = tracker.move(p, origin());
@@ -364,7 +366,9 @@ function stack(foot, visible, panelHeight) {
  * `limited`（高度被屏幕顶边限住，里面该自己滚动）、`edges`（窗口的哪几条边就是屏幕可见区的边：页面可以靠它们挡住屏幕外的部分）。
  * 贴边窗口：探头、角色框整个在贴边那一带里站着（含 untuck 的位置、拖到边上）、以及这时打开的头顶那块，共用同一个窗口：一边贴住屏幕边、宽 dockWidth，
  * 从可见区顶边一直到脚底下 DOCK_BELOW（到可见区底边为止；翻到脚下的头顶那块也包在里面），原点不随探头、展开、开关头顶那块而变，这些切换都在页面里接着姿态走、不发 place。
- * 探头时 `foot`、`sprite` 是 untuck 后的站位。其余地方站着：窗底恒为 `foot + PAD`（脚底在屏幕上不动），水平居中于脚底并夹在可见区里。
+ * 探头时 `foot`、`sprite` 是 untuck 后的站位。其余地方站着：窗底恒为 `foot + PAD`（脚底在屏幕上不动），水平居中于脚底并夹在可见区里；
+ * 拖着跨过屏缝、角色框伸出可见区时（见 carry），紧凑窗口跟着伸出去：夹的范围随伸出多少放宽（伸出 PAD 时正好居中于脚底），始终包住整个角色框，
+ * 换所在屏的前后窗口也不跳（拖动时没有头顶那块）。
  * `holding`（正在拖）时锁定紧凑浮窗，不切进贴边窗口：窗口跟着角色走，松手（holding 为假）后才按落点换成贴边窗口或探头。
  */
 export function windowFor(butler, visible, panelHeight = 0, holding = false) {
@@ -380,7 +384,8 @@ export function windowFor(butler, visible, panelHeight = 0, holding = false) {
       caret: bubble && clamp(feet.x, bubble.x + 16, bubble.x + pw - 16), flipped: layout?.flipped ?? false, limited: layout?.limited ?? false,
       edges: { left, right: !left, top: true, bottom: bottom === low } };
   }
-  const width = layout ? pw : SIZE + 2 * PAD, left = clamp(x - width / 2, visible.x, Math.max(visible.x, right - width));
+  const width = layout ? pw : SIZE + 2 * PAD, out = layout ? 0 : 2 * Math.max(0, visible.x - (x - SIZE / 2), x + SIZE / 2 - right);
+  const left = clamp(x - width / 2, visible.x - out, Math.max(visible.x, right - width) + out);
   const top = layout ? layout.top : foot + PAD - CHAR_H, height = layout ? layout.height : CHAR_H;
   return { rect: { x: left, y: top, width, height }, foot: { x: x - left, y: foot - top }, sprite: x - left - SIZE / 2,
     bubble: layout && { x: 0, y: layout.bubbleTop - top, width, height: layout.bubbleHeight }, caret: layout && clamp(x - left, 16, width - 16),
@@ -532,7 +537,7 @@ export function restOf(g, depth = PLACEHOLDER_PEEK) {
  * 页面里的东西跟着窗口原点走，姿态按 g 的原点换成页面坐标：转过的角色框整个落在每个可能的视口里就照姿态画；
  * 只有每个可能的窗口原点都与目标相同（窗口不会再挪）时，才允许角色框伸出 g.edges 里那几条边（就是屏幕边，伸出去的部分本来就在屏幕外）——
  * 探头靠的就是这一条，所以窗口要挪、视口还没跟上时绝不把探头画到屏幕中部。照姿态画不了时：目标是探头、窗口还没定下来就先藏起来（`shown` 为 null，身子不进屏幕）；
- * 其余（目标站着，或 `final`：窗口已经定下来——宿主回过包、视口也跟上了——却被宿主夹小、放不下探头）立直画在目标站位（放不进视口就夹进去），连整只都放不下才藏起来。调用方在画不了姿态时把姿态落到目标上（见 present）。
+ * 其余（目标站着，或 `final`：窗口已经定下来——宿主回过包、视口也跟上了——却被宿主夹小、放不下探头）立直画在目标站位（放不进视口时：定下来了就夹进去，还没定下来、夹进去会偏离站位就先藏着），连整只都放不下才藏起来；窗口换了形状且原点也变、还没定下来时整个先藏着。调用方在画不了姿态时把姿态落到目标上（见 present）。
  * 头顶那块（连尖角）放不下就先藏起来。返回 `{ pose, posed, origin, shown, tucked, size, bubble, caret }`：`pose` 是页面里画的姿态（脚底的页面坐标、角度、镜像），
  * `posed` 是不是照着传入的姿态画的，`origin` 是换算所用的窗口原点，`shown` 是画出的角色框的外接矩形（藏着为 null），`tucked` 是呈现的探头边，
  * `size` 是呈现所用的视口尺寸（命中区域也按它算），`bubble` 是 g.bubble 或 null（藏着），`caret` 是尖角在页面里的位置（随头顶那块，已含翻转）。
@@ -541,8 +546,9 @@ export function restOf(g, depth = PLACEHOLDER_PEEK) {
 export function landing(g, windows, pose = restOf(g), final = false) {
   const width = Math.min(...windows.map(s => s.width)), height = Math.min(...windows.map(s => s.height)), b = g.bubble;
   const size = { width, height }, origin = { x: g.rect.x, y: g.rect.y };
-  // 窗口换了形状（紧凑 ↔ 贴边高窗、开关高大的头顶那块）且原点相差很远（目标窗口顶边贴屏顶时只要不同）、还没定下来：页面里的任何一个位置在新旧窗口里落到屏幕上都差出很远（会闪到屏顶），先整个藏着；纯平移（拖动跟随）不算。
-  if (!final && windows.some(w => Number.isFinite(w.x) && (w.width !== g.rect.width || w.height !== g.rect.height) && Math.hypot(w.x - origin.x, w.y - origin.y) > (g.edges.top ? 1 : LEAP))) {
+  // 窗口换了形状（紧凑 ↔ 贴边高窗、开关头顶那块，扩窗缩窗都算）且原点不同、还没定下来：页面里的同一个位置在新旧窗口里落到屏幕上不是同一处
+  // （目标窗口里的脚底画在还没换好的旧窗口里会错位，缩窗时闪到屏顶、扩窗时上跳气泡那么高），先整个藏着；纯平移（拖动跟随，尺寸不变）与原点不变的扩缩不算。
+  if (!final && windows.some(w => Number.isFinite(w.x) && (w.width !== g.rect.width || w.height !== g.rect.height) && (w.x !== origin.x || w.y !== origin.y))) {
     return { origin, size, bubble: null, caret: null, pose: null, posed: false, tucked: null, shown: null };
   }
   const still = windows.every(w => w.x === origin.x && w.y === origin.y), edges = still ? g.edges : NO_EDGES;
@@ -555,8 +561,8 @@ export function landing(g, windows, pose = restOf(g), final = false) {
   }
   if ((g.tucked && !final) || width < SIZE || height < SIZE) return { ...base, pose: null, posed: false, tucked: null, shown: null };
   const stand = { x: lie(g.sprite, SIZE, width) + SIZE / 2, y: lie(g.foot.y - SIZE, SIZE, height) + SIZE };
-  // 窗口已经挪到位、视口还没跟上：夹进视口的位置离目标站位太远（高窗的顶边就是屏顶，夹到视口底边就是画在屏顶；目标窗口顶边贴屏顶时不容许任何偏离，哪怕只偏几十点也会让头部贴到屏顶），窗口定下来之前先藏着。
-  if (!final && Math.hypot(stand.x - (g.sprite + SIZE / 2), stand.y - g.foot.y) > (g.edges.top ? 1 : LEAP)) return { ...base, bubble: null, caret: null, pose: null, posed: false, tucked: null, shown: null };
+  // 窗口已经挪到位、视口还没跟上：夹进视口的位置只要偏离目标站位，画出来就是错位（高窗的顶边就是屏顶，夹到视口底边就是画在屏顶；扩窗时上跳头顶那块那么高），窗口定下来之前先藏着。
+  if (!final && Math.hypot(stand.x - (g.sprite + SIZE / 2), stand.y - g.foot.y) > 1) return { ...base, bubble: null, caret: null, pose: null, posed: false, tucked: null, shown: null };
   return drawn({ ...stand, a: 0, m: pose.m }, false, null);
 }
 
@@ -571,18 +577,20 @@ export const badgeAt = at => at.tucked === 'left' ? { x: PEEK_HIT.width - 2, y: 
 /**
  * 几何提交：一次只有一个 place 在飞；在飞的期间来的新几何只留最新一个，旧的不会盖过新的。
  * `place` 要回传宿主实际放好的矩形（可能被夹过，尺寸也可能不同）；回传为空或失败就是这一步没成功，宿主保留着旧窗口：
- * 目标仍待提交；失败后的下一次 `show`（下一帧）把页面恢复成与旧窗口、旧命中区域配套的那份（上一次确认的几何；重载后还没确认过就按当前视口放得下的样子）而不重试，再下一次 `show` 才重试
- * （重试在飞时页面照缩窗的规矩先摆到新旧视口都容得下的位置，不能一直停在那里）。
+ * 目标仍待提交；失败后的 `show` 把页面恢复成与旧窗口、旧命中区域配套的那份（上一次确认的几何；重载后还没确认过就按当前视口放得下的样子）而不重试，
+ * 同一目标连续失败按退避（LAYOUT_RETRY 起、翻倍、至多 RETRY_MAX）等到点再重试，退避期内不算待画（`pending` 为假，页面可以睡），`onLayoutRetry(delay)` 到点唤醒页面；
+ * 目标几何变了、或用户动了手（`nudge()`）就不等退避立刻重试（重试在飞时页面照缩窗的规矩先摆到新旧视口都容得下的位置，不能一直停在那里）。
  * 命中区域（`layout({ surfaces })`）只按页面已经应用（写进 DOM）的那份呈现提交（hitOf），在应用的当下就提交、不排在 place 后面，所以宿主手上的命中区域始终是画面那一份；
  * 那份呈现在新旧视口里都放得下，place 生效前后都对。place 回包后先沿用已画的那份，下一帧画了新的再提交；提交失败的下次应用时再试。
- * `view()` 是页面此刻的视口尺寸（innerWidth、innerHeight）；`now()` 是毫秒时钟（默认 performance.now），`onLayoutRetry(delay)` 在命中区域被拒绝时调用，`delay` 毫秒后再画一帧就会重试。
+ * `view()` 是页面此刻的视口尺寸（innerWidth、innerHeight）；`now()` 是毫秒时钟（默认 performance.now），`onLayoutRetry(delay)` 在命中区域或 place 被拒绝时调用，`delay` 毫秒后再画一帧就会重试。
  * 每帧两步：`show(g, pose)` 登记最新几何（与此刻的姿态，默认目标的静止姿态）并返回页面此刻该怎么摆（landing），不提交任何东西；
- * 页面把它写进 DOM 之后调 `applied(at)`，队列才按它提交：先命中区域，再 place。缩窗时安全摆位本来就在新旧视口里，先摆好、提交它的命中区域，最后才发 place；
- * 扩窗时页面里的东西留在当前实际视口内，同样先命中区域后 place，视口生效后（回传的矩形与视口尺寸都到位）才挪到最终位置。
+ * 页面把它写进 DOM 之后调 `applied(at)`，队列才按它提交：先命中区域，再 place。缩窗时安全摆位本来就在新旧视口里，先摆好（原点也变了就先藏着，见 landing）、提交它的命中区域，最后才发 place；
+ * 扩窗时页面里的东西留在当前实际视口内（原点也变、或夹进旧视口会偏离站位就先藏着），同样先命中区域后 place，视口生效后（回传的矩形与视口尺寸都到位）才画到最终位置。
  */
 export function geometryQueue({ place, layout, view, now: clock = () => performance.now(), onLayoutRetry = () => {} }) {
   let look = null, actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null, laidFailures = 0, failedKey = null, retryAt = 0;
-  let wanted = false, busy = false, failed = false, restoring = false, idle = Promise.resolve();
+  let wanted = false, busy = false, failed = false, restoring = false, idle = Promise.resolve(), refused = null, refusals = 0, placeAt = 0;
+  const backoff = () => latest !== null && refused === JSON.stringify(latest.rect) && clock() < placeAt;   // 最新目标刚被拒绝过、还在退避期内
   const now = () => {                                                         // 此刻的窗口：宿主确认过的原点（还没确认过就不知道）与实际视口
     const seen = view();
     return actual ? { x: actual.x, y: actual.y, width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
@@ -605,9 +613,14 @@ export function geometryQueue({ place, layout, view, now: clock = () => performa
           maybe = g.rect;
           const got = await place(maybe);
           if (!isRect(got)) throw new Error('place 没有回传实际窗口');
-          actual = got; maybe = null; placed = key; confirmed = g;
+          actual = got; maybe = null; placed = key; confirmed = g; refused = null; refusals = 0;
         }
-      } catch { maybe = null; failed = JSON.stringify(latest.rect) === key; if (failed) wanted = false; }
+      } catch {
+        maybe = null; failed = JSON.stringify(latest.rect) === key; if (failed) wanted = false;
+        refusals = refused === key ? refusals + 1 : 1; refused = key;
+        const delay = Math.min(RETRY_MAX, LAYOUT_RETRY * 2 ** (refusals - 1));
+        placeAt = clock() + delay; onLayoutRetry(delay);
+      }
     }
     busy = false;
   };
@@ -616,7 +629,12 @@ export function geometryQueue({ place, layout, view, now: clock = () => performa
     get idle() { return idle; },
     // 命中区域没交上去（宿主拒绝）后，离可以重试还有多久（毫秒，没有失败是 Infinity）：退避期内同内容的 applied 不再提交，到点的下一帧 applied 重新提交。
     get layoutRetry() { return laid === null && failedKey !== null ? Math.max(0, retryAt - clock()) : Infinity; },
-    get pending() { return wanted || busy || restoring || (latest !== null && !final()); },   // 还有提交在飞、要重试，或视口还没跟上：页面还要画
+    // 离下一次可以重试（命中区域或被拒绝的 place）还有多久（毫秒，没有是 Infinity）。
+    get retry() { return Math.min(this.layoutRetry, backoff() ? placeAt - clock() : Infinity); },
+    // 还有提交在飞、要重试，或视口还没跟上：页面还要画；place 被拒绝后的退避期内不算（等 onLayoutRetry 或 retry 到点再画）。
+    get pending() { return wanted || busy || (!backoff() && (restoring || (latest !== null && !final()))); },
+    /** 用户动了手：被拒绝的 place 不等退避，下一帧就重试。 */
+    nudge() { placeAt = 0; },
     // 宿主上报了窗口此刻的位置（screens 事件的 frame）：没有提交在飞时，与已知的实际窗口不同就以它为准，并让下一帧按它重新提交目标（宿主纠正过、或窗口被挪了）。
     absorb(rect) {
       if (!isRect(rect) || busy || maybe) return;
@@ -624,7 +642,7 @@ export function geometryQueue({ place, layout, view, now: clock = () => performa
     },
     show(g, pose = restOf(g)) {
       latest = g; look = pose;
-      restoring = failed; failed = false;
+      restoring = backoff() || (failed && refused === JSON.stringify(g.rect)); failed = false;     // 目标变了就不恢复旧摆位，当帧提交新目标
       return current();
     },
     applied(at) {

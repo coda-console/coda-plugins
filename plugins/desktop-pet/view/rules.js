@@ -130,10 +130,15 @@ export function hitCache(measure) {
 }
 /** Picked up at a point of the screens: she hangs from it. */
 export function grab(pet, point) { pet.held = true; pet.since = pet.tick; touch(pet); return { dx: point.x - pet.x, dy: point.y - pet.foot }; }
-/** She hangs from the pointer, within the desk of the screen she is on: the pointer may go on beyond it. */
-export function carry(pet, hold, point, desk) {
-  const [left, right] = bounds(desk);
-  pet.x = clamp(point.x - hold.dx, left, right); pet.foot = clamp(point.y - hold.dy, desk.y + SIZE, ground(desk));
+/**
+ * She hangs from the pointer, within the one box that holds the desks of all the `screens` (and `desk`, the one she is on): on one screen that is its
+ * desk; on several, however they line up, she goes on across every seam and corner point for point with the pointer, held only at the box's edges.
+ * Let go, she lands within the screen she is on.
+ */
+export function carry(pet, hold, point, desk, screens = []) {
+  const all = [desk, ...screens.map(s => s.visible)].map(v => { const [left, right] = bounds(v); return { left, right, top: v.y + SIZE, bottom: ground(v) }; });
+  pet.x = clamp(point.x - hold.dx, Math.min(...all.map(b => b.left)), Math.max(...all.map(b => b.right)));
+  pet.foot = clamp(point.y - hold.dy, Math.min(...all.map(b => b.top)), Math.max(...all.map(b => b.bottom)));
 }
 /** Let go, moving as the pointer last moved (`velocity` in points a frame): she falls from there. */
 export function drop(pet, velocity) {
@@ -175,8 +180,8 @@ export const LAYOUT_RETRY = 250, RETRY_MAX = 30000;
 /**
  * Putting the window where she is and telling the host where the page takes clicks (`layout({ surfaces })`), as the page draws each frame (`show`).
  * One `place` is in flight at a time; while it is, only the newest target is kept and goes out when it answers (the host's answer is the window as it
- * really is: `actual`). A refused `place` or `layout` is tried again after a backoff, `onLayoutRetry(delay)` waking the page that may be asleep by then,
- * and the same surfaces are not sent again inside it. `absorb` takes the window's place as the host reports it (the `screens` event's `frame`).
+ * really is: `actual`; an answer with no whole window is a refusal, and `actual` stays the last confirmed). A refused `place` or `layout` is tried
+ * again after a backoff, `onLayoutRetry(delay)` waking the page that may be asleep by then, and the same surfaces are not sent again inside it. `absorb` takes the window's place as the host reports it (the `screens` event's `frame`).
  */
 export function geometryQueue({ place, layout, now: clock = () => performance.now(), onLayoutRetry = () => {} }) {
   let target = null, key = '', sent = null, actual = null, flying = false, placeFailures = 0, placeRetryAt = 0;
@@ -188,7 +193,8 @@ export function geometryQueue({ place, layout, now: clock = () => performance.no
       const rect = target, asked = key;
       try {
         const got = await place(rect);
-        actual = isRect(got) ? { x: got.x, y: got.y, width: got.width, height: got.height } : { ...rect };
+        if (!isRect(got)) throw new Error('place answered no window');
+        actual = { x: got.x, y: got.y, width: got.width, height: got.height };
         sent = asked; placeFailures = 0;
       } catch {
         const delay = backoff(++placeFailures);
@@ -276,7 +282,8 @@ export function createDrag({ pet, screens, origin, now = () => performance.now()
       if (!hold) return;
       const s = tracker.move(p, origin());
       if (pet.ball) { const d = deskOf(screens(), pet); pet.ballY = s.y - hold.dy; pet.side = s.x > d.x + d.width / 2 ? 1 : -1; return; }
-      carry(pet, hold, s, deskOf(screens(), { x: s.x - hold.dx, foot: s.y - hold.dy }));
+      const all = screens();
+      carry(pet, hold, s, deskOf(all, { x: s.x - hold.dx, foot: s.y - hold.dy }), all);
       trail.push([s.x, s.y, now()]); if (trail.length > 6) trail.shift();
     },
     end(p) {

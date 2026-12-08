@@ -28,6 +28,7 @@ const bridge = new Bridge();
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const world = { running: 0, waiting: [] };
 let screens = [], pet = null, menu = false;
+let raf = 0, timer = 0, forced = false;               // the loop's (below): set before anything can kick() it
 
 // The part above the Dock and below the menu bar of the screen she is on.
 const desk = () => deskOf(screens, pet);
@@ -131,7 +132,6 @@ addEventListener('resize', () => kick());
 
 // The loop: each frame is drawn, then rules.js's frameDelay says when the next is due: at once while she moves, after a while (one timer)
 // while she stands still, never (till kick()) while she sleeps, is a ball, or the page is hidden. The frames asleep still count.
-let raf = 0, timer = 0, forced = false;
 function kick(force = false) {
   forced ||= force;
   if (!pet || raf) return;

@@ -12,7 +12,7 @@ import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, DOCK_BELOW, 
   pickVisible, rereadsScreens, landing, hitOf, present, startup, FALLBACK_VISIBLE, dragTarget, firstScreen, anchorOf, standOf, pointerOf, isRect,
   dockWidth, dockOf, PEEKS, PLACEHOLDER_PEEK, peekOf, PEEK_ANGLE, DUCK_ANGLE, LEAN_ANGLE, LEAN_MS, DUCK_MS, MAX_PEEK_ANGLE, PEEK_SLACK, PEEK_NEAR, PEEK_HIT, MAX_DT,
   bump, fidgets, peekAngle, poseTarget, stepPose, rest, restOf, boxOf, peekHit, badgeAt,
-  LEAP, LAYOUT_RETRY, MAX_DRAG_STEP, SWAY_STEP, FRAME_MS, pointerTracker, createDrag, frameDelay, poseSettled } from '../../../plugins/space-butler/view/rules.js';
+  LAYOUT_RETRY, MAX_DRAG_STEP, SWAY_STEP, FRAME_MS, pointerTracker, createDrag, frameDelay, poseSettled } from '../../../plugins/space-butler/view/rules.js';
 
 const visible = { x: 0, y: 25, width: 1440, height: 800 };
 const at = (x, foot, tucked = null) => ({ x, foot, tucked });
@@ -430,9 +430,9 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const rectOf = (x, y, width, height) => ({ x, y, width, height });
 
 const setup = (seen, { clamp } = {}) => {
-  const gates = [], layouts = [], state = { seen };
+  const gates = [], layouts = [], state = { seen, now: 0 };                   // state.now：队列的毫秒时钟（place 被拒绝后的退避按它）
   const queue = geometryQueue({ place: rect => new Promise((resolve, reject) => { gates.push({ rect, resolve, reject }); }),
-    layout: async layout => { layouts.push(layout.surfaces); }, view: () => state.seen });
+    layout: async layout => { layouts.push(layout.surfaces); }, view: () => state.seen, now: () => state.now });
   return { gates, layouts, state, queue };
 };
 const sizeOf = rect => ({ width: rect.width, height: rect.height });
@@ -441,7 +441,7 @@ const step = (queue, g) => { const at = queue.show(g); queue.applied(at); return
 const insideSize = (surfacesList, size) => surfacesList.every(h => h.x >= 0 && h.y >= 0 && h.x + h.width <= size.width && h.y + h.height <= size.height);
 
 test('几何提交串行：在飞时只留最新，旧的不覆盖新的，相同的不重复，失败可重试', async () => {
-  const { gates, queue } = setup({ width: 9999, height: 9999 });
+  const { gates, state, queue } = setup({ width: 9999, height: 9999 });
   const g = n => ({ rect: rectOf(n, 0, 144, 136), sprite: 8, foot: { x: 72, y: 128 }, bubble: null, edges: { left: false, right: false, top: false, bottom: false } });
   step(queue, g(1));
   const first = queue.idle;
@@ -465,7 +465,11 @@ test('几何提交串行：在飞时只留最新，旧的不覆盖新的，相�
   assert.equal(gates.length, 3);
   step(queue, g(5));
   await flush();
-  assert.equal(gates.length, 4, '失败的不算已提交，再下一帧再试');
+  assert.equal(gates.length, 3, '退避期内不重试');
+  state.now += LAYOUT_RETRY;
+  step(queue, g(5));
+  await flush();
+  assert.equal(gates.length, 4, '失败的不算已提交，退避到点再试');
   gates[3].resolve(rectOf(5, 0, 144, 136));
 });
 
@@ -478,8 +482,7 @@ test('扩窗先提交、视口生效后才挪页面；缩窗先挪好再提交�
   const grow = step(queue, big);
   await flush();
   assert.deepEqual(gates[1].rect, big.rect, '先提交扩大的窗口');
-  assert.equal(grow.bubble, null, '提交在飞：头顶那块先不摆');
-  assert.ok(spriteOf(grow).x + SIZE <= small.rect.width && spriteOf(grow).y + SIZE <= small.rect.height, '小人留在当前视口里');
+  assert.deepEqual([grow.shown, grow.bubble], [null, null], '提交在飞、原点也要变：先藏着（画在旧窗口里会错位），头顶那块也不摆');
   gates[1].resolve(big.rect); await flush();
   assert.equal(step(queue, big).bubble, null, '回传到了但视口还没生效（innerWidth 还是旧的）：仍不摆');
   state.seen = sizeOf(big.rect);
@@ -488,9 +491,9 @@ test('扩窗先提交、视口生效后才挪页面；缩窗先挪好再提交�
   assert.deepEqual(spriteOf(done), { x: big.sprite, y: big.foot.y - SIZE });
   await flush();
   assert.ok(layouts.at(-1).some(h => h.id === 'panel'), '呈现变了，命中区域跟着换成同一份');
-  // 收起（缩窗）：最终位置本来就在新旧视口里，立刻摆好，同时提交
+  // 收起（缩窗）：原点也变了，最终位置画在还没缩的旧窗口里会错位，窗口同步之前先藏着，同时提交
   const shrink = step(queue, small);
-  assert.deepEqual(spriteOf(shrink), { x: small.sprite, y: small.foot.y - SIZE }, '缩窗：先按最终位置摆好');
+  assert.equal(shrink.shown, null, '缩窗且原点变了：窗口没同步前先藏着，不在旧的大窗口里错位');
   await flush();
   assert.deepEqual(gates[2].rect, small.rect);
   // place 回传被夹小的矩形：以它为准，页面与命中区域都按这个视口摆
@@ -566,7 +569,8 @@ test('place 回传为空：沿用已确认的旧窗口，命中区域始终跟�
   await flush();
   assert.equal(gates.length, 2);
   assert.deepEqual(spriteOf(rest), { x: small.sprite, y: small.foot.y - SIZE });
-  const retry = step(queue, big);                                              // 再下一帧：目标仍待提交，不因为去重而不再提交
+  state.now += LAYOUT_RETRY;
+  const retry = step(queue, big);                                              // 退避到点的那一帧：目标仍待提交，不因为去重而不再提交
   await flush();
   assert.equal(gates.length, 3);
   assert.deepEqual(gates[2].rect, big.rect);
@@ -602,7 +606,8 @@ test('向左探头的提交失败：窗口要挪时探头先藏着（身子不�
   assert.deepEqual(queue.actual, standing.rect);
   assert.deepEqual(layouts.at(-1), oldHit, '命中区域换回旧的那份，与摆回去的小人配套');
   assert.equal(gates.length, 2, '这一帧不重试');
-  const retry = step(queue, left);                                             // 再下一帧：目标仍待提交，重试
+  state.now += LAYOUT_RETRY;
+  const retry = step(queue, left);                                             // 退避到点的那一帧：目标仍待提交，重试
   await flush();
   assert.equal(gates.length, 3);
   assert.equal(retry.shown, null, '重试在飞：又先藏着');
@@ -643,9 +648,9 @@ test('气泡从高缩到矮时 place 返回空：恢复旧摆位后画出的气�
   const { gates, layouts, state, queue } = setup(sizeOf(tall.rect));
   step(queue, tall); await flush(); gates[0].resolve(tall.rect); await flush();
   assert.deepEqual(step(queue, tall).bubble, tall.bubble);
-  const shrinking = step(queue, short);                                      // 缩窗在飞：先按矮的摆
+  const shrinking = step(queue, short);                                      // 缩窗在飞、原点也变了：窗口同步之前先藏着
   await flush();
-  assert.deepEqual([shrinking.bubble, shrinking.caret], [short.bubble, { x: short.caret, y: short.bubble.y + short.bubble.height }]);
+  assert.deepEqual([shrinking.shown, shrinking.bubble, shrinking.caret], [null, null, null]);
   gates[1].resolve(null); await flush();                                     // 宿主保留旧窗口
   const restored = step(queue, short);                                        // 画的就是这一份
   await flush();
@@ -1004,16 +1009,16 @@ test('探头只在窗口原点与目标相同、视口够宽时才画；窗口�
 //  - 不判：重载后到启动完成之间页面里的默认摆位（那一段只有首帧的静态图，由 R2 判）。
 // 规则：R1 页面里小人和头顶那块在视口内、半藏时页面裁出的正是露出的那一条且角色像素达标；R2 每一步显示的都是有效图，加载就绪后在有限步内从占位切回角色；
 // R3 每一步宿主手上实际生效的命中区域都严格等于页面已应用（写进 DOM）的那份呈现算出来的（hitOf(page.at)）；静止后窗口在屏上、角色不藏着，命中区域按实际裁切对得上；
-// R4 重读屏幕不把角色挪出它本来所在的屏；R7 拿到屏幕列表之前不提交窗口（不按后备屏幕摆），每次提交的窗口都在页面读到的某块屏的可见区内；
+// R4 重读屏幕不把角色挪出它本来所在的屏；R7 拿到屏幕列表之前不提交窗口（不按后备屏幕摆），每次提交的窗口都在页面读到的某块屏的可见区内（拖着时只要求窗口去掉两侧透明的 PAD 在所有屏幕 frame 的外包盒内）；
 // R8 启动之前来的手势被忽略、不抛错（screens() 迟迟不回、失败、返回 [] 时手势照样随机送达）；
-// R9 拖动中与松手后，角色落在「指针减抓取偏移」的候选所在的那块屏上（候选在屏缝里就是最近的屏），贴边半藏按那块屏的左右边判，不被锁在原来的屏；
+// R9 拖动中（候选的中心在某块屏上时）与松手后，角色落在「指针减抓取偏移」的候选所在的那块屏上（候选在屏缝里就是最近的屏；拖动中候选在所有屏之外就只夹在外包盒里），贴边半藏按那块屏的左右边判，不被锁在原来的屏；
 // R10 首次放置的屏就是宿主窗口此刻所在的屏（窗口在非主屏也一样），读不到窗口矩形（place({}) 失败）才是主屏；
 // R11 按屏幕坐标逐步、逐像素看（strayPeek）：任何一步都不把角色的局部裁在屏幕中部（被窗口裁掉的像素必须本来就在屏幕外，宿主同步改窗口、回包与视口晚到时也一样）；
 //   探好头之后（目标是探头、脚底到过所贴屏幕边外 depth − PEEK_SLACK，直到目标不再是探头）屏幕里只有头部、离所贴的屏幕边不超过 PEEK_NEAR；展开站好后整只完整；
 // R12 连续：相邻两帧都照姿态画、画在宿主实际窗口原点上时，按屏幕坐标位置每帧至多挪 MAX_SPEED·dt、角度至多转 MAX_TURN·dt，镜像只在换边探头时翻；
 //   拖动（位置跟手）、重读屏幕把角色夹到别处或所在屏变了、重载、减少动态效果开着时不判；窗口在换（画在别的原点上、或视口还没跟上而立直夹进旧视口）的那几帧把链条断开——
 //   贴边窗口里的探头、展开、开菜单、菜单收起、松手贴边与小动作不换窗口，这几条路径另有确定性用例要求一帧都不断。
-const STEPS = 80, SETTLE = 200, SEEDS = process.env.BUTLER_SEED ? [Number(process.env.BUTLER_SEED)] : [2349, ...Array.from({ length: 99 }, (_, i) => 101 + i * 37)];
+const STEPS = 80, SETTLE = 300, RECOVER = 100, SEEDS = process.env.BUTLER_SEED ? [Number(process.env.BUTLER_SEED)] : [2349, ...Array.from({ length: 99 }, (_, i) => 101 + i * 37)];
 const ALL_HOSTS = [{ name: 'clamp', clamp: true, sync: false }, { name: 'exact', clamp: false, sync: false }, { name: 'clamp+sync', clamp: true, sync: true }, { name: 'exact+sync', clamp: false, sync: true },
   { name: 'exact+sync+view', clamp: false, sync: true, view: true }, { name: 'ios', clamp: false, sync: true, phone: true }];
 const HOSTS = process.env.BUTLER_HOST ? ALL_HOSTS.filter(h => h.name === process.env.BUTLER_HOST) : ALL_HOSTS;
@@ -1089,6 +1094,7 @@ const crossing = (a, b) => {
   const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y), right = Math.min(a.x + a.width, b.x + b.width), bottom = Math.min(a.y + a.height, b.y + b.height);
   return right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : null;
 };
+const hullOf = boxes => { const x = Math.min(...boxes.map(b => b.x)), y = Math.min(...boxes.map(b => b.y)); return { x, y, width: Math.max(...boxes.map(b => b.x + b.width)) - x, height: Math.max(...boxes.map(b => b.y + b.height)) - y }; };
 const sameRect = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 const within = (v, x, y) => x >= v.x && x < v.x + v.width && y >= v.y && y < v.y + v.height;
 // 独立于 pickVisible 的预期：候选脚底 `anchor` 的框中心落在哪块屏的可见区就是哪块；中心不在任何屏上、框也不碰任何屏时取离中心最近的；框压着屏缝的不判（undefined）。
@@ -1148,7 +1154,9 @@ function createWorld(seed, host) {
       place: rect => new Promise((resolve, reject) => {
         const basis = page.drawnOn ?? [];                                     // 提交的是最近画的那一帧的几何：按那一帧时页面读到的屏幕判
         if (!basis.length) violate(`R7 手上没有屏幕列表时提交了窗口 ${JSON.stringify(rect)}（按后备屏幕摆）`);
-        else if (!basis.some(s => isOn(rect, s.visible))) violate(`R7 提交的窗口 ${JSON.stringify(rect)} 不在页面读到的任何一块屏的可见区内：${JSON.stringify(basis.map(s => s.visible))}`);
+        else if (!basis.some(s => isOn(rect, s.visible)) && !(page.heldDrawn && isOn({ ...rect, x: rect.x + PAD, width: rect.width - 2 * PAD }, hullOf(basis.map(s => s.frame))))) {
+          violate(`R7 提交的窗口 ${JSON.stringify(rect)} 伸出了页面读到的屏幕${page.heldDrawn ? '的外包盒' : '可见区'}：${JSON.stringify(basis.map(s => page.heldDrawn ? s.frame : s.visible))}`);
+        }
         const op = { kind: 'place', rect, page, resolve, reject, applied: false };
         world.ops.push(op);
         if (host.sync) {                                                       // 宿主在调用的当下就改了窗口：此刻页面里已经画着的那份也得在新窗口里
@@ -1157,7 +1165,7 @@ function createWorld(seed, host) {
         }
       }),
       layout: ({ surfaces }) => new Promise(resolve => { world.hit = surfaces; world.ops.push({ kind: 'layout', surfaces, page, resolve }); }),
-      view: () => ({ ...world.view }),
+      view: () => ({ ...world.view }), now: () => world.clock,
     });
     page.sprites = spriteLoader({                                              // 预载是一个元素，显示是另一个元素：预载的完成或失败由世界送达，显示端出错当场回退
       load: path => new Promise((resolve, reject) => { page.requested.push(path); world.images.push({ page, path, resolve: () => { page.loaded.add(path); resolve(); }, reject }); }),
@@ -1176,9 +1184,10 @@ function createWorld(seed, host) {
         move: point => {
           const b = page.boot.butler;
           if (b.tucked) { b.x = point.x; b.tucked = null; }
-          page.last = point; carry(b, page.grab, point, dragTarget(point, page.grab, page.boot.screens)); page.dirty = true; page.holding = true; page.jolt = true;
+          page.last = point; carry(b, page.grab, point, dragTarget(point, page.grab, page.boot.screens), page.boot.screens); page.dirty = true; page.holding = true; page.jolt = true;
           const want = expectedScreen({ x: point.x - page.grab.dx, foot: point.y - page.grab.dy }, page.boot.screens), c = center(b);
-          if (want) assert.ok(within(want, c.x, c.y), `R9 拖动中指针在 ${JSON.stringify(point)}（抓取偏移 ${JSON.stringify(page.grab)}），角色应在屏 ${JSON.stringify(want)} 上，实际在 ${JSON.stringify(c)}：被锁在原来的屏`);
+          const onScreen = page.boot.screens.some(s => within(s.visible, point.x - page.grab.dx, point.y - page.grab.dy - SIZE / 2));     // 候选在所有屏之外（真机的指针到不了）：夹在外包盒里，松手再判
+          if (want && onScreen) assert.ok(within(want, c.x, c.y), `R9 拖动中指针在 ${JSON.stringify(point)}（抓取偏移 ${JSON.stringify(page.grab)}），角色应在屏 ${JSON.stringify(want)} 上，实际在 ${JSON.stringify(c)}：被锁在原来的屏`);
         },
         end: () => {
           const b = page.boot.butler;
@@ -1233,7 +1242,7 @@ function createWorld(seed, host) {
     page.lastClock = world.clock;
     const out = paint({ sprites: page.sprites, queue: page.queue, butler, visible: desk(), panelHeight: panel, character: page.character, state: stateOf(page), tick: page.tick, motion });
     ({ g: page.g, at: page.at, pose: page.pose, schedule: page.schedule, depth: page.depth, origin: page.origin } = out);
-    page.drawnOn = page.boot.screens; page.deskDrawn = desk();
+    page.drawnOn = page.boot.screens; page.deskDrawn = desk(); page.heldDrawn = page.holding;
     const target = poseTarget(butler, desk(), { now: world.clock, depth: out.depth, schedule: out.schedule, reduced: world.reduced, mirror: out.pose.m }), p = out.pose;
     page.dirty = !(Math.abs(p.x - target.x) < 0.5 && Math.abs(p.y - target.y) < 0.5 && Math.abs(p.a - target.a) < 1 && Math.abs(p.vx) < 5 && Math.abs(p.vy) < 5 && Math.abs(p.va) < 10);   // 姿态还在弹就还要画
     // R11 的状态：探好了头（见文件头）；展开站好（姿态停在目标上）。先按这一帧更新（同步宿主在 applied 里就会判），探好头要等窗口落定之后才算。
@@ -1404,10 +1413,11 @@ function createWorld(seed, host) {
     }
     // R3：静止下来（换屏、唤醒、重载之后）窗口在某块屏的可见区内；命中区域在实际视口内并覆盖小人的可点部分（宿主回传的尺寸与请求不同也一样，
     // place 失败、宿主保留旧窗口之后的每一步也一样：页面要恢复成与旧窗口、旧命中区域配套的那份）。
+    // 还拿着没松手的（拖动只送了 move）也不判窗口在屏上：拖动中角色只夹在所有屏的外包盒里，松手才收进屏内。
     // 唯一的例外：place 刚失败、目标还待重试时，宿主保留的旧窗口可能本来就不在屏上（换屏后），窗口在屏上与摆到最终位置这两条等重试成功再判；
     // 序列收尾要等到重试真正送达（目标不再等重试）才算静止，宿主一直不理就把它恢复正常再收尾。
     if (idle() && !(world.staleSince && !world.woke)) {
-      if (!waiting()) assert.ok(world.screens.some(s => isOn(world.host, s.visible)), `R3 窗口 ${JSON.stringify(world.host)} 不在任何一块屏的可见区内：${JSON.stringify(world.screens.map(s => s.visible))}`);
+      if (!waiting() && !page.holding) assert.ok(world.screens.some(s => isOn(world.host, s.visible)), `R3 窗口 ${JSON.stringify(world.host)} 不在任何一块屏的可见区内：${JSON.stringify(world.screens.map(s => s.visible))}`);
       const local = { x: 0, y: 0, width: view.width, height: view.height }, pose = page.at.pose;
       assert.ok(world.hit, 'R3 还没有提交过命中区域');
       // 按实际裁切与命中区域判：只有实际窗口放不下整只小人时才藏着；探头时角色那块命中区域贴着屏幕边、盖住屏幕里露出的头（贴边窗口里其余透明处都穿过去），展开时在角色框里。
@@ -1443,14 +1453,15 @@ function createWorld(seed, host) {
   } };
 }
 
-// 随机的 STEPS 步之后不再有用户操作和换屏，把还没送达的事件都送完、再轮询一次屏幕，系统静止下来就会判 R3。
+// 随机的 STEPS 步之后不再有用户操作和换屏，把还没送达的事件都送完、再轮询一次屏幕，系统静止下来就会判 R3。收尾的第 RECOVER 步宿主恢复正常，
+// 之后被拒绝过的 place 还要等退避到点（至多 RETRY_MAX，靠「时间过去」）才重试，所以收尾留到 SETTLE 步。
 async function runSequence(seed, host) {
   const { world, rand, events, check, boot, quiet, realFrame, wanted } = createWorld(seed, host);
   const fail = (step, message) => new Error(`种子 ${seed}（宿主 ${host.name}），${step ? `第 ${step} 步出错：` : ''}${message}\n到这一步为止的事件（最短失败前缀）：\n${world.trace.join('\n')}\n重放：BUTLER_SEED=${seed} BUTLER_HOST=${host.name} node --test test/plugins/space-butler/rules.test.mjs`);
   try { boot(); check(); } catch (error) { throw Object.assign(fail(0, `启动时：${error.message}`), { cause: error }); }
   for (let step = 1; step <= STEPS + SETTLE; step++) {
     const settling = step > STEPS;
-    if (step === STEPS + SETTLE / 2) { world.flaky = 0; world.broken.clear(); world.trace.push('  （收尾：宿主恢复正常，坏掉的素材恢复）'); }
+    if (step === STEPS + RECOVER) { world.flaky = 0; world.broken.clear(); world.trace.push('  （收尾：宿主恢复正常，坏掉的素材恢复）'); }
     if (settling && quiet() && realFrame() && !world.staleSince) return;
     const list = events().filter(e => !(settling && e.user)), total = list.reduce((n, e) => n + e.weight, 0);
     let roll = rand() * total, chosen = list[0];
@@ -1646,7 +1657,7 @@ test('多屏拖动：左右并排（底边不齐）与上下排列（顶边、�
     const label = `${name} 延迟 ${JSON.stringify(lag)}`, r = rig({ screens, ...lag, butler: start });
     await r.frame(); await r.frame();
     const top = Math.min(...screens.map(s => s.visible.y)), visited = new Set();
-    const out = await dragRun({ rig: r, path, frames: 120, label, tolY, top, maxStep: step * (lag.reply + lag.lag + 3) + 170 });
+    const out = await dragRun({ rig: r, path, frames: 120, label, tolY, top, maxStep: step * (lag.reply + lag.lag + 3) });
     r.drag.end({});
     for (let i = 0; i < 40; i++) { const f = await r.frame(); visited.add(f.desk); checkFrame(`${label} 松手后第 ${i} 帧`, f, { x: f.butler.x, y: f.butler.foot }, { tolX: 80, tolY: 12, top: f.desk.y }); }
     const f = await r.frame(), want = screens[0].visible, v = f.desk;
@@ -1661,7 +1672,7 @@ test('多屏拖动的中途松手：落在另一块屏上，按那块屏站住�
   for (const lag of LAGS) {
     const label = `延迟 ${JSON.stringify(lag)}`, r = rig({ screens, ...lag, butler: at(700, 600) });
     await r.frame(); await r.frame();
-    await dragRun({ rig: r, path: t => ({ x: 1000 * Math.min(1, t / 40), y: -100 * Math.min(1, t / 40) }), frames: 50, label, tolY: 120, top: -300 + 25, maxStep: 20 * (lag.reply + lag.lag + 3) + 170 });    // 过屏缝时脚底一下进到第二块屏的范围里（跳 SIZE/2 加屏缝），窗口随后才跟上
+    await dragRun({ rig: r, path: t => ({ x: 1000 * Math.min(1, t / 40), y: -100 * Math.min(1, t / 40) }), frames: 50, label, tolY: 120, top: -300 + 25, maxStep: 20 * (lag.reply + lag.lag + 3) });
     r.drag.end({});
     assert.deepEqual([r.boot.desk, r.boot.butler.tucked], [screens[1].visible, null], `${label}：落在第二块屏上站着`);
     for (let i = 0; i < 60; i++) { const f = await r.frame(); checkFrame(`${label} 松手后第 ${i} 帧`, f, { x: f.butler.x, y: f.butler.foot }, { tolX: 80, tolY: 12, top: f.desk.y }); }
@@ -1768,7 +1779,9 @@ test('geometryQueue.pending 与 absorb：提交在飞、重试、视口没跟上
   assert.deepEqual(queue.actual, corrected, '不完整的上报不吸收');
   const failing = setup({ width: 144, height: 136 });
   step(failing.queue, small); await flush(); failing.gates[0].reject(new Error('x')); await flush();
-  assert.equal(failing.queue.pending, true, '提交失败：下一帧要恢复并重试，还要画');
+  assert.deepEqual([failing.queue.pending, failing.queue.retry], [false, LAYOUT_RETRY], '提交失败：退避期内不要帧，按退避时间等一次唤醒');
+  failing.state.now += LAYOUT_RETRY;
+  assert.equal(failing.queue.pending, true, '退避到点：要恢复并重试，还要画');
 });
 
 test('帧图重试：离最近一次还没到点的重试多久，没有失败是 Infinity；到点的由那一帧的 draw 重试', async () => {
@@ -1917,4 +1930,182 @@ test('命中区域提交失败发生在页面睡着之后：异步拒绝主动�
     assert.equal(wakes.at(-1), Math.min(RETRY_MAX, LAYOUT_RETRY * 2 ** n), `第 ${n + 1} 次连续失败的退避`);
   }
   assert.equal(wakes.at(-1), RETRY_MAX, '退避有上限');
+});
+
+test('从已停靠的贴边高窗起拖（可见区 y=25、站位 (110, 308)，宿主延迟缩窗）：高窗换成紧凑窗的第一帧与过渡的每一帧，角色都不闪到屏顶，要么藏着要么在原处', async () => {
+  const screens = [frameOf(0, 0, 1440, 825, true)], stand = at(110, 308);
+  for (const lag of LAGS) {
+    const label = `延迟 ${JSON.stringify(lag)}`, r = rig({ screens, ...lag, butler: stand });
+    for (let i = 0; i < 30; i++) await r.frame();
+    const docked = windowFor(stand, r.boot.desk).rect;
+    assert.deepEqual([r.host.win, docked.y, docked.height > CHAR_H], [docked, 25, true], `${label}：起拖前停在顶边贴屏顶的贴边高窗里`);
+    assert.equal(r.queue.pending, false);
+    const press = { x: stand.x + 12, y: stand.foot - 50 };
+    r.drag.start(r.pointer(press));
+    const compact = windowFor(stand, r.boot.desk, 0, true).rect;
+    assert.deepEqual([compact.x, compact.y, compact.height], [38, 180, CHAR_H], '起拖后的目标是 (38, 180) 的紧凑窗');
+    let hidden = 0;
+    for (let t = 0; t <= 20; t++) {
+      r.drag.move(r.pointer({ x: press.x + t, y: press.y }));
+      const f = await r.frame(), truth = { x: f.butler.x, y: f.butler.foot };
+      for (const seen of [f.before, f.after]) {
+        if (!seen) continue;
+        assert.ok(Math.abs(seen.x - truth.x) <= lag.apply + lag.reply + lag.lag + 3 && Math.abs(seen.y - truth.y) <= 2, `${label} 第 ${t} 帧：画在 ${JSON.stringify([seen.x, seen.y])}，应在 ${JSON.stringify(truth)}（不许在还没缩的高窗里闪到屏顶）`);
+      }
+      if (!f.after) hidden++;
+    }
+    assert.ok(hidden > 0 && hidden <= 2 * (lag.apply + lag.lag + 2), `${label}：只在高窗换紧凑窗、窗口没同步的那几帧藏着（藏了 ${hidden} 帧）`);
+    r.drag.end({});
+  }
+});
+
+// 两块紧邻的屏（左右并排、上下排列：上下之间隔着下面那块屏的菜单栏），指针每帧挪 1 点跨过屏缝再折回来：角色（屏幕坐标）每帧正好跟着挪 1 点，
+// 屏缝处不跳；宿主立刻改窗口（回包晚一帧）时画出来的位置也一帧至多差 1 点；松手后整个落在那块屏的可见区里。
+test('拖动 1 点步长跨过左右并排、上下排列两屏之间的屏缝：角色每帧紧跟 1 点、屏缝处不跳，画面也不跳；松手后完整落在目标屏内', async () => {
+  const layouts = {
+    左右并排: { screens: [frameOf(0, 0, 1440, 900, true), frameOf(1440, 0, 1440, 900)], start: at(1300, 600), axis: 'x', path: [300, -150] },
+    上下排列: { screens: [frameOf(0, 0, 1440, 900, true), frameOf(0, 900, 1440, 900)], start: at(700, 800), axis: 'y', path: [300, -150] },
+  };
+  for (const [name, { screens, start, axis, path }] of Object.entries(layouts)) {
+    const r = rig({ screens, apply: 0, reply: 1, lag: 0, butler: start });
+    await r.frame(); await r.frame();
+    const press = { x: start.x + 12, y: start.foot - 50 }, pointer = { ...press }, b = r.boot.butler;
+    r.drag.start(r.pointer(pointer));
+    let model = { x: b.x, y: b.foot }, drawn = null, crossed = new Set();
+    for (const leg of path) for (let i = 0; i < Math.abs(leg); i++) {
+      pointer[axis] += Math.sign(leg);
+      r.drag.move(r.pointer(pointer));
+      const now = { x: b.x, y: b.foot }, moved = { x: now.x - model.x, y: now.y - model.y };
+      assert.deepEqual(moved, axis === 'x' ? { x: Math.sign(leg), y: 0 } : { x: 0, y: Math.sign(leg) }, `${name}：指针挪 1 点，角色从 ${JSON.stringify(model)} 挪到了 ${JSON.stringify(now)}`);
+      model = now;
+      const f = await r.frame();
+      crossed.add(JSON.stringify(f.desk));
+      if (f.after && drawn) assert.ok(Math.hypot(f.after.x - drawn.x, f.after.y - drawn.y) <= 1 + 1e-9, `${name}：画面一帧跳了 ${JSON.stringify([f.after.x - drawn.x, f.after.y - drawn.y])}`);
+      if (f.after) assert.ok(Math.abs(f.after.x - now.x) <= 1 && Math.abs(f.after.y - now.y) <= 1, `${name}：画在 ${JSON.stringify([f.after.x, f.after.y])}，角色在 ${JSON.stringify(now)}`);
+      drawn = f.after ?? drawn;
+    }
+    assert.equal(crossed.size, 2, `${name}：确实跨过了屏缝`);
+    r.drag.end({});
+    const v = r.boot.desk, box = { left: b.x - SIZE / 2, right: b.x + SIZE / 2, top: b.foot - SIZE, bottom: b.foot + PAD };
+    assert.ok(box.left >= v.x && box.right <= v.x + v.width && box.top >= v.y && box.bottom <= v.y + v.height, `${name}：松手后角色框 ${JSON.stringify(box)} 完整落在 ${JSON.stringify(v)} 里`);
+    for (let i = 0; i < 40; i++) await r.frame();
+    assert.equal(r.queue.pending, false, `${name}：落地后提交完了`);
+  }
+});
+
+test('静止时 place 一直回传为空或被拒绝：恢复旧摆位后按退避重试，60 帧里只发几次；退避期内帧循环可以睡，到点唤醒再试，宿主恢复后提交成功并恢复休眠', async () => {
+  const refusals = { 回传为空: async () => null, 被拒绝: async () => { throw new Error('宿主拒绝'); } };
+  for (const [name, refuse] of Object.entries(refusals)) {
+    const clock = { now: 1000 }, wakes = [], places = [], standing = { ...windowFor(at(700, 600), visible, 0), tucked: null };
+    let host = refuse;
+    const queue = geometryQueue({ place: rect => { places.push(rect); return host(rect); }, layout: async () => {}, view: () => sizeOf(standing.rect), now: () => clock.now,
+      onLayoutRetry: delay => wakes.push(delay) });
+    const sleeps = () => frameDelay({ ...calmInput, pending: queue.pending, retry: queue.retry });
+    const first = step(queue, standing); await flush();
+    assert.deepEqual([places.length, wakes], [1, [LAYOUT_RETRY]], `${name}：第一次失败，按退避时间约一次唤醒`);
+    const restored = step(queue, standing); await flush();
+    assert.deepEqual(hitOf(restored), hitOf(first), `${name}：失败后的那一帧恢复旧摆位（窗口没动过，就是原来那份）`);
+    assert.equal(sleeps(), LAYOUT_RETRY, `${name}：退避期内不连续画，只等到点的那次唤醒`);
+    for (let i = 0; i < 60; i++) { clock.now += FRAME_MS; step(queue, standing); await flush(); }      // 页面就算一直在画（别的原因醒着），60 帧也只发几次
+    assert.ok(places.length <= 3, `${name}：60 帧（约 1 秒）只按退避发了 ${places.length} 次 place，不是每两帧一次`);
+    assert.deepEqual(wakes, [LAYOUT_RETRY, 2 * LAYOUT_RETRY, 4 * LAYOUT_RETRY].slice(0, places.length), `${name}：连续失败的退避翻倍`);
+    assert.ok(sleeps() > 0, `${name}：退避期内可以睡`);
+    const sent = places.length;
+    queue.nudge();                                                                    // 用户按下或按键：不等退避
+    assert.equal(queue.pending, true, `${name}：用户动了手，下一帧就重试`);
+    step(queue, standing); await flush();
+    assert.deepEqual([places.length, wakes.length], [sent + 1, sent + 1], `${name}：立刻重试了一次（又被拒绝，接着退避）`);
+    const geometryChanged = { ...windowFor(at(720, 600), visible, 0), tucked: null };
+    step(queue, geometryChanged); await flush();
+    assert.deepEqual(places.at(-1), geometryChanged.rect, `${name}：目标几何变了不等退避，立刻提交新目标`);
+    host = async rect => ({ ...rect });                                               // 宿主恢复
+    clock.now += wakes.at(-1);                                                        // 到点唤醒
+    assert.equal(queue.pending, true, `${name}：退避到点，要画、要重试`);
+    for (let i = 0; i < 3; i++) { step(queue, geometryChanged); await flush(); }
+    assert.deepEqual([queue.actual, queue.pending, queue.retry, sleeps()], [geometryChanged.rect, false, Infinity, Infinity], `${name}：提交成功，不再要帧，恢复休眠`);
+  }
+});
+
+// 左右两块 1440×900 的屏，左边是带 Dock 的主屏（可见区底边 y=830），右边底边 y=900：指针在 y=880（Dock 那一段的高度）每帧横挪 1 点，左→右跨过屏缝再右→左回来。
+test('底边不齐（一块屏有 Dock、差 70 点）时 1 点步长来回跨屏缝：横向每帧正好 1 点、纵向至多 1 点，画面也不跳；松手后完整落在目标屏内', async () => {
+  const screens = [{ main: true, frame: { x: 0, y: 0, width: 1440, height: 900 }, visible: { x: 0, y: 25, width: 1440, height: 805 } },
+    { main: false, frame: { x: 1440, y: 0, width: 1440, height: 900 }, visible: { x: 1440, y: 25, width: 1440, height: 875 } }];
+  for (const [name, start, legs] of [['左→右', at(1300, 700), [300, -150]], ['右→左', at(1600, 700), [-300, 150]]]) {
+    const r = rig({ screens, apply: 0, reply: 1, lag: 0, butler: start });
+    await r.frame(); await r.frame();
+    const b = r.boot.butler, pointer = { x: start.x + 12, y: start.foot - 50 };
+    r.drag.start(r.pointer(pointer));
+    pointer.y = 880 - 50;                                                           // 脚底的候选在 y=880：左屏 Dock 那一段的高度
+    r.drag.move(r.pointer(pointer));
+    let model = { x: b.x, y: b.foot }, drawn = null;
+    const crossed = new Set();
+    for (const leg of legs) for (let i = 0; i < Math.abs(leg); i++) {
+      pointer.x += Math.sign(leg);
+      r.drag.move(r.pointer(pointer));
+      const now = { x: b.x, y: b.foot };
+      assert.ok(now.x - model.x === Math.sign(leg) && Math.abs(now.y - model.y) <= 1, `${name}：指针挪 1 点，角色从 ${JSON.stringify(model)} 跳到了 ${JSON.stringify(now)}`);
+      model = now;
+      const f = await r.frame();
+      crossed.add(JSON.stringify(f.desk));
+      if (f.after && drawn) assert.ok(Math.hypot(f.after.x - drawn.x, f.after.y - drawn.y) <= 2, `${name}：画面一帧跳了 ${JSON.stringify([f.after.x - drawn.x, f.after.y - drawn.y])}`);
+      drawn = f.after ?? drawn;
+    }
+    assert.equal(crossed.size, 2, `${name}：确实跨过了屏缝`);
+    r.drag.end({});
+    const v = r.boot.desk, box = { left: b.x - SIZE / 2, right: b.x + SIZE / 2, top: b.foot - SIZE, bottom: b.foot + PAD };
+    assert.ok(box.left >= v.x && box.right <= v.x + v.width && box.top >= v.y && box.bottom <= v.y + v.height, `${name}：松手后角色框 ${JSON.stringify(box)} 完整落在 ${JSON.stringify(v)} 里`);
+  }
+});
+
+test('站位 (700, 600) 打开 80 点的气泡（窗口原点也变）：宿主先挪窗口、回包与视口晚到的每一帧，角色都不错位（要么藏着要么在原处），到位后气泡出现', async () => {
+  const screens = [frameOf(0, 0, 1440, 825, true)], stand = at(700, 600);
+  const small = windowFor(stand, screens[0].visible).rect, big = windowFor(stand, screens[0].visible, 80).rect;
+  assert.deepEqual([small, big], [{ x: 628, y: 472, width: 144, height: 136 }, { x: 560, y: 384, width: 280, height: 224 }]);
+  for (const lag of LAGS) {
+    const label = `延迟 ${JSON.stringify(lag)}`, r = rig({ screens, ...lag, butler: stand });
+    for (let i = 0; i < 10; i++) await r.frame();
+    assert.deepEqual(r.host.win, small, `${label}：先站在紧凑窗里`);
+    r.state.panel = 80;
+    let hidden = 0, last = null;
+    for (let i = 0; i < 20; i++) {
+      const f = await r.frame();
+      for (const seen of [f.before, f.after]) if (seen) assert.ok(Math.abs(seen.x - stand.x) <= 1 && Math.abs(seen.y - stand.foot) <= 1, `${label} 第 ${i} 帧：画在 ${JSON.stringify([seen.x, seen.y])}，应在 ${JSON.stringify([stand.x, stand.foot])}`);
+      if (!f.after) hidden++;
+      last = f;
+    }
+    assert.ok(hidden > 0, `${label}：窗口换形、原点也变，没同步前先藏着`);
+    assert.deepEqual([last.win, Boolean(last.at.shown), Boolean(last.at.bubble)], [big, true, true], `${label}：到位后站在原处，气泡出现`);
+  }
+});
+
+// 左右两块屏上下错开：左边 (0, 0) 带 Dock，右边 (1440, 400)。脚底的候选在屏缝两侧（x=1439、x=1440）上下来回每帧挪 1 点，跨过右屏顶边 y=400 那一带。
+test('左右两块屏上下错开（(0,0) 与 (1440,400)）时沿屏缝 1 点步长上下来回：角色横向一点不动、纵向每帧正好 1 点，画面（换所在屏时的紧凑窗）也不横跳；松手后完整落在目标屏内', async () => {
+  const screens = [{ main: true, frame: { x: 0, y: 0, width: 1440, height: 900 }, visible: { x: 0, y: 25, width: 1440, height: 805 } },
+    { main: false, frame: { x: 1440, y: 400, width: 1440, height: 900 }, visible: { x: 1440, y: 425, width: 1440, height: 875 } }];
+  for (const x of [1439, 1440]) for (const legs of [[300, 200, -200], [500, -200, 200]]) for (const lag of LAGS) {
+    const label = `x=${x} 脚底从 ${legs[0]} 起 ${JSON.stringify(legs.slice(1))} 延迟 ${JSON.stringify(lag)}`, r = rig({ screens, ...lag, butler: at(1300, 500) });
+    await r.frame(); await r.frame();
+    const b = r.boot.butler, grab = { dx: 12, dy: -50 }, pointer = { x: b.x + grab.dx, y: b.foot + grab.dy };
+    r.drag.start(r.pointer(pointer));
+    Object.assign(pointer, { x: x + grab.dx, y: legs[0] + grab.dy });
+    r.drag.move(r.pointer(pointer));
+    for (let i = 0; i < 8; i++) await r.frame();                                    // 先跟上这一点，再开始逐点挪
+    let model = { x: b.x, y: b.foot }, drawn = null;
+    const desks = new Set();
+    for (const leg of legs.slice(1)) for (let i = 0; i < Math.abs(leg); i++) {
+      pointer.y += Math.sign(leg);
+      r.drag.move(r.pointer(pointer));
+      const now = { x: b.x, y: b.foot };
+      assert.deepEqual([now.x - model.x, now.y - model.y], [0, Math.sign(leg)], `${label}：指针挪 1 点，角色从 ${JSON.stringify(model)} 挪到了 ${JSON.stringify(now)}`);
+      model = now;
+      const f = await r.frame();
+      desks.add(JSON.stringify(f.desk));
+      if (f.after && drawn) assert.equal(f.after.x, drawn.x, `${label}：画面横跳了 ${f.after.x - drawn.x}`);
+      drawn = f.after ?? drawn;
+    }
+    if (x === 1440) assert.equal(desks.size, 2, `${label}：所在屏换过（紧凑窗按两块屏各算一次）`);
+    r.drag.end({});
+    const v = r.boot.desk, box = { left: b.x - SIZE / 2, right: b.x + SIZE / 2, top: b.foot - SIZE, bottom: b.foot + PAD };
+    assert.ok(box.left >= v.x && box.right <= v.x + v.width && box.top >= v.y && box.bottom <= v.y + v.height, `${label}：松手后角色框 ${JSON.stringify(box)} 完整落在 ${JSON.stringify(v)} 里`);
+  }
 });

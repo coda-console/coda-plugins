@@ -231,6 +231,29 @@ test('place keeps only the newest target while one is in flight, takes the host\
   assert.deepEqual(sent.at(-1), r(3));
 });
 
+test('a place answered with no window (or half a one) is refused: the last confirmed window stays, it goes again after a backoff, and only a whole rect confirms it', async () => {
+  const clock = { t: 1000 }, sent = [], answers = [], wakes = [];
+  const queue = geometryQueue({ place: rect => new Promise(resolve => { sent.push(rect); answers.push(resolve); }), layout: async () => {}, now: () => clock.t, onLayoutRetry: delay => wakes.push(delay) });
+  const r = x => ({ x, y: 10, width: 200, height: 196 });
+  queue.show(r(1), []); answers[0](r(1)); await flush();
+  assert.deepEqual(queue.actual, r(1));
+  queue.show(r(2), []);
+  answers[1](null); await flush();
+  assert.deepEqual(queue.actual, r(1), 'no answer: still the window the host last confirmed, not the one asked for');
+  assert.deepEqual([wakes, queue.pending, queue.retry], [[250], false, 250], 'refused: it waits out the backoff, the page may sleep');
+  queue.show(r(2), []);
+  assert.equal(sent.length, 2, 'not sent again inside the backoff');
+  clock.t += 250;
+  queue.show(r(2), []);
+  assert.equal(sent.length, 3, 'sent again once the backoff is over');
+  answers[2]({ x: 2, y: 10 }); await flush();
+  assert.deepEqual([queue.actual, wakes], [r(1), [250, 500]], 'half a rect is no answer either: the backoff doubles');
+  clock.t += 500;
+  queue.show(r(2), []);
+  answers[3](r(2)); await flush();
+  assert.deepEqual([queue.actual, queue.pending, queue.retry], [r(2), false, Infinity], 'a whole rect: placed');
+});
+
 test('let go after the pointer stopped, or cancelled, she does not fly off; a quick fling still throws her', () => {
   const trail = [[100, 300, 0], [130, 290, 16], [160, 280, 33]];
   assert.ok(releaseVelocity(trail, 40).x > 1.5);
@@ -255,13 +278,16 @@ test('let go after the pointer stopped, or cancelled, she does not fly off; a qu
 
 test('dragged across side by side and stacked screens, and let go outside them all, she is on the chosen one, inside it', () => {
   for (const screens of [side, stacked]) {
+    const all = screens.map(s => s.visible), hull = { x: Math.min(...all.map(v => v.x)), y: Math.min(...all.map(v => v.y)) };
+    Object.assign(hull, { width: Math.max(...all.map(v => v.x + v.width)) - hull.x, height: Math.max(...all.map(v => v.y + v.height)) - hull.y });
     for (const [px, py] of [[1900, 300], [700, -300], [-500, 100], [3000, 5000], [700, -4000], [700, 900]]) {
       const pet = run(createPet(desk), 10);
       const drag = createDrag({ pet, screens: () => screens, origin: () => ({ x: 0, y: 0 }), now: () => 0 });
       drag.start({ x: pet.x, y: pet.foot - 60 });
       drag.move({ x: px, y: py });
       const chosen = deskOf(screens, { x: px - 0, foot: py + 60 });
-      assert.ok(inside(chosen, pet.x, pet.foot), `held at ${px},${py}: ${pet.x},${pet.foot} in ${JSON.stringify(chosen)}`);
+      const onScreen = all.some(v => inside(v, px, py + 60 - SIZE / 2));
+      assert.ok(inside(onScreen ? chosen : hull, pet.x, pet.foot), `held at ${px},${py}: ${pet.x},${pet.foot} in ${JSON.stringify(onScreen ? chosen : hull)} (off all the screens, in the box that holds them)`);
       drag.end({});
       assert.equal(deskOf(screens, pet), chosen, 'she stays on the screen she was put on');
       let frames = 0;
@@ -274,6 +300,96 @@ test('dragged across side by side and stacked screens, and let go outside them a
   drop(pet, { x: 0, y: 0 });
   step(pet, idle, desk);
   assert.ok(pet.x <= desk.x + desk.width, 'let go with her feet down and her x out on the right: back in');
+});
+
+// Two screens that meet (side by side; stacked, with the lower one's menu bar between their desks), the pointer moving 1 point at a time across
+// the seam and back: she moves exactly that 1 point each time, with no jump at the seam; let go, she lands inside the screen she is on.
+test('carried 1 point at a time across the seam between two screens side by side or stacked, she follows the pointer point for point; let go, she lands inside the screen she is on', () => {
+  const screen = (x, y, width, height, main = false) => ({ main, frame: { x, y, width, height }, visible: { x, y: y + 25, width, height: height - 25 - (main ? 70 : 0) } });
+  const layouts = {
+    'side by side': { screens: [screen(0, 0, 1440, 900, true), screen(1440, 0, 1440, 900)], at: { x: 1300, foot: 600 }, axis: 'x' },
+    stacked: { screens: [screen(0, 0, 1440, 900), screen(0, 900, 1440, 900, true)], at: { x: 700, foot: 800 }, axis: 'y' },
+  };
+  for (const [name, { screens, at, axis }] of Object.entries(layouts)) {
+    const pet = run(createPet(desk), 10);
+    pet.x = at.x; pet.foot = at.foot;
+    let t = 0;
+    const drag = createDrag({ pet, screens: () => screens, origin: () => ({ x: 0, y: 0 }), now: () => t });
+    const pointer = { x: pet.x + 5, y: pet.foot - 60 }, desks = new Set();
+    drag.start(pointer);
+    for (const leg of [300, -150]) for (let i = 0; i < Math.abs(leg); i++) {
+      const before = { x: pet.x, foot: pet.foot };
+      pointer[axis] += Math.sign(leg); t += 16;
+      drag.move({ ...pointer });
+      const moved = { x: pet.x - before.x, foot: pet.foot - before.foot };
+      assert.deepEqual(moved, axis === 'x' ? { x: Math.sign(leg), foot: 0 } : { x: 0, foot: Math.sign(leg) }, `${name}: the pointer moved 1 point, she went from ${JSON.stringify(before)} to ${JSON.stringify({ x: pet.x, foot: pet.foot })}`);
+      desks.add(deskOf(screens, pet));
+    }
+    assert.equal(desks.size, 2, `${name}: she did cross the seam`);
+    t += STILL_MS + 20; drag.end({});
+    const chosen = deskOf(screens, pet);
+    let frames = 0;
+    while ((pet.foot < ground(chosen) || pet.vy) && frames++ < 400) step(pet, idle, chosen);
+    step(pet, idle, chosen);
+    assert.ok(pet.x >= chosen.x + SIZE / 2 - 20 && pet.x <= chosen.x + chosen.width - SIZE / 2 + 20 && pet.foot === ground(chosen), `${name}: let go, she stands at ${pet.x},${pet.foot} inside ${JSON.stringify(chosen)}`);
+  }
+});
+
+// Two 1440×900 screens side by side, the left one the main one with the Dock (its desk ends at y=830), the right one's at y=900: the pointer moves
+// 1 point at a time at the Dock's height (feet at y=880), left to right across the seam and back, and the other way round.
+test('carried 1 point at a time across the seam at the Dock\'s height, where the desks end 70 points apart, she moves 1 point across and at most 1 up or down each time; let go, she lands inside', () => {
+  const screens = [{ main: true, frame: { x: 0, y: 0, width: 1440, height: 900 }, visible: { x: 0, y: 25, width: 1440, height: 805 } },
+    { main: false, frame: { x: 1440, y: 0, width: 1440, height: 900 }, visible: { x: 1440, y: 25, width: 1440, height: 875 } }];
+  for (const [name, x, legs] of [['left to right', 1300, [300, -150]], ['right to left', 1600, [-300, 150]]]) {
+    const pet = run(createPet(desk), 10);
+    pet.x = x; pet.foot = 700;
+    let t = 0;
+    const drag = createDrag({ pet, screens: () => screens, origin: () => ({ x: 0, y: 0 }), now: () => t }), desks = new Set();
+    const pointer = { x: pet.x + 5, y: pet.foot - 60 };
+    drag.start({ ...pointer });
+    pointer.y = 880 - 60; t += 16; drag.move({ ...pointer });
+    for (const leg of legs) for (let i = 0; i < Math.abs(leg); i++) {
+      const before = { x: pet.x, foot: pet.foot };
+      pointer.x += Math.sign(leg); t += 16;
+      drag.move({ ...pointer });
+      assert.ok(pet.x - before.x === Math.sign(leg) && Math.abs(pet.foot - before.foot) <= 1, `${name}: the pointer moved 1 point, she went from ${JSON.stringify(before)} to ${JSON.stringify({ x: pet.x, foot: pet.foot })}`);
+      desks.add(deskOf(screens, pet));
+    }
+    assert.equal(desks.size, 2, `${name}: she did cross the seam`);
+    t += STILL_MS + 20; drag.end({});
+    const chosen = deskOf(screens, pet);
+    let frames = 0;
+    while ((pet.foot < ground(chosen) || pet.vy) && frames++ < 400) step(pet, idle, chosen);
+    step(pet, idle, chosen);
+    assert.ok(pet.x >= chosen.x + SIZE / 2 - 20 && pet.x <= chosen.x + chosen.width - SIZE / 2 + 20 && pet.foot === ground(chosen), `${name}: let go, she stands at ${pet.x},${pet.foot} inside ${JSON.stringify(chosen)}`);
+  }
+});
+
+// Two screens side by side, one 400 points lower than the other: (0, 0) with the Dock, (1440, 400). Her feet go up and down 1 point at a time by the
+// seam (x=1439 and x=1440), across the height where the lower screen's top edge is.
+test('carried 1 point at a time up and down by the seam of two screens 400 points apart in height, she does not move sideways at all; let go, she lands inside', () => {
+  const screens = [{ main: true, frame: { x: 0, y: 0, width: 1440, height: 900 }, visible: { x: 0, y: 25, width: 1440, height: 805 } },
+    { main: false, frame: { x: 1440, y: 400, width: 1440, height: 900 }, visible: { x: 1440, y: 425, width: 1440, height: 875 } }];
+  for (const x of [1439, 1440]) for (const legs of [[300, 200, -200], [500, -200, 200]]) {
+    const pet = run(createPet(desk), 10);
+    let t = 0;
+    const drag = createDrag({ pet, screens: () => screens, origin: () => ({ x: 0, y: 0 }), now: () => t });
+    const pointer = { x: pet.x + 5, y: pet.foot - 60 };
+    drag.start({ ...pointer });
+    Object.assign(pointer, { x: x + 5, y: legs[0] - 60 }); t += 16; drag.move({ ...pointer });
+    for (const leg of legs.slice(1)) for (let i = 0; i < Math.abs(leg); i++) {
+      const before = { x: pet.x, foot: pet.foot };
+      pointer.y += Math.sign(leg); t += 16;
+      drag.move({ ...pointer });
+      assert.deepEqual([pet.x - before.x, pet.foot - before.foot], [0, Math.sign(leg)], `x=${x}: the pointer moved 1 point, she went from ${JSON.stringify(before)} to ${JSON.stringify({ x: pet.x, foot: pet.foot })}`);
+    }
+    t += STILL_MS + 20; drag.end({});
+    const chosen = deskOf(screens, pet);
+    let frames = 0;
+    while ((pet.foot < ground(chosen) || pet.vy) && frames++ < 400) step(pet, idle, chosen);
+    step(pet, idle, chosen);
+    assert.ok(pet.x >= chosen.x + SIZE / 2 - 20 && pet.x <= chosen.x + chosen.width - SIZE / 2 + 20 && pet.foot === ground(chosen), `x=${x}: let go, she stands at ${pet.x},${pet.foot} inside ${JSON.stringify(chosen)}`);
+  }
 });
 
 // MARK: the loop sleeps when nothing moves

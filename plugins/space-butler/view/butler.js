@@ -96,7 +96,7 @@ const close = () => { if (ui.panel) { ui.panel = null; renderPanel(); } };
 // MARK: 画与提交
 
 const queue = geometryQueue({ place: rect => coda.place(rect), layout: layout => coda.layout(layout), view: () => ({ width: innerWidth, height: innerHeight }),
-  onLayoutRetry: delay => setTimeout(wake, delay) });                   // 命中区域被拒绝时页面可能已睡着：按退避时间单次唤醒
+  onLayoutRetry: delay => setTimeout(wake, delay) });                   // 命中区域或 place 被拒绝时页面可能已睡着：按退避时间单次唤醒
 
 function draw() {
   const butler = boot.butler, d = desk(), panel = ui.panel && !butler.tucked ? ui.panel : null;
@@ -231,7 +231,7 @@ setInterval(() => { if (!document.hidden) readScreens(); }, subscribed ? 30000 :
 for (const name of ['focus', 'pageshow', 'visibilitychange']) {
   addEventListener(name, () => { if (rereadsScreens(name, document.visibilityState)) readScreens(); wake(); });
 }
-for (const name of ['pointerdown', 'pointermove', 'keydown']) addEventListener(name, () => wake(), true);   // 用户一动就唤醒重画
+for (const name of ['pointerdown', 'pointermove', 'keydown']) addEventListener(name, () => { if (name !== 'pointermove') queue.nudge(); wake(); }, true);   // 用户一动就唤醒重画；按下或按键时被拒绝的 place 不等退避
 addEventListener('resize', () => wake());
 calm.addEventListener?.('change', () => wake());
 // 手势与帧循环：启动（第一次拿到非空屏幕列表）时才有。启动前按下的那一次还没有监听，不会到启动后才松手触发轻点或长按。
@@ -264,7 +264,7 @@ function run() {
   sync(1); draw();
   const butler = boot.butler, d = desk(), target = poseTarget(butler, d, { now: performance.now(), depth, schedule, reduced: calm.matches, mirror: pose.m });
   const wait = frameDelay({ hidden: document.hidden, holding: drag.holding, waving: tick < waveUntil, pending: queue.pending, settled: poseSettled(pose, target, Boolean(butler.tucked)),
-    reduced: calm.matches, tucked: Boolean(butler.tucked), state: spriteState({ waiting: world.threads.some(t => t.needsAction), working: world.working }), tick, schedule, now: performance.now(), retry: Math.min(sprites.retry, queue.layoutRetry) });
+    reduced: calm.matches, tucked: Boolean(butler.tucked), state: spriteState({ waiting: world.threads.some(t => t.needsAction), working: world.working }), tick, schedule, now: performance.now(), retry: Math.min(sprites.retry, queue.retry) });
   if (raf) return;                                                                           // 画的过程中已经被唤醒、排好了下一帧
   if (wait === 0) raf = requestAnimationFrame(run); else if (wait < Infinity) timer = setTimeout(() => { timer = 0; wake(); }, wait);
 }
