@@ -4,7 +4,7 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 实时的上下文压缩（自动或手动）作为 Coda 的「整理上下文」记录显示：开始报 `compaction_update` in_progress、完成报 completed，Coda 据此知道会话压缩过；回合失败或中断、压缩未完成时补报 failed，不再出「Compact conversation」工具卡。恢复会话时，历史里的压缩仍显示为「Compact conversation」工具卡，不上报，免得 Coda 把它当成新的压缩。
 
-**后台命令**（`agent/waits.mjs`）：Codex 没有自己的轮次。codex-acp 报的后台命令（`async_task_spawned`）在这一轮里作为可等待的 `_coda/wait`（`task`），轮正常结束（回复给 Coda 之前）单向放行：补发 `awaited: false`，不再卡住派发交回；放行后命令仍在跑，可由 `_coda/wait/stop` 停止，结束时照常上报终态（重复或迟到的终态不重复上报）。取消、出错的回复不放行；轮外才上报的命令（轮末之后、`session/load`、重连）首次即带 `awaited: false`。会话关闭时残留的后台命令在回复 `session/close` 前以 `cancelled` 收尾；进程异常退出时 codex-acp 自己报的 `failed` 照旧，漏报的补 `failed`，stdin 正常关闭则补 `cancelled`。`clock.sleep` 与原生子 Agent 不受影响。
+**后台命令**（`agent/waits.mjs`）：Codex 没有自己的轮次。codex-acp 报的后台命令（`async_task_spawned`）在这一轮里作为可等待的 `_coda/wait`（`task`），轮正常结束（回复给 Coda 之前）只放行属于这一轮的命令（按所属 prompt 精确归属，前一轮失败或取消留下的不会被后一轮放行）；原生子 Agent 运行中报的命令归该子 Agent 运行，在它 `completed` 时（先于 `done`）放行，`failed`/`cancelled`/`disconnected` 不放行。放行即补发 `awaited: false`（单向），不再卡住派发交回；放行后命令仍在跑，可由 `_coda/wait/stop` 停止，结束时照常上报终态（重复或迟到的终态不重复上报）。取消、出错的回复不放行；轮外才上报的命令（轮末之后、`session/load`、重连）首次即带 `awaited: false`。会话关闭时残留的后台命令在回复 `session/close` 前以 `cancelled` 收尾；进程异常退出时 codex-acp 自己报的 `failed` 照旧，漏报的补 `failed`，stdin 正常关闭则补 `cancelled`。`clock.sleep` 与原生子 Agent 不受影响。
 
 **Coda 自己的 MCP 服务器**（名为 `coda`、经后端的 mcp-shim 接入的那一个）在交给 Codex 时多带两项按服务器的设置：`default_tools_approval_mode = "approve"`（工具请求都交到 Coda 自己的权限边界）与 `tool_timeout_sec = 900`。Codex 对单次 MCP 工具调用默认只等 300 秒，到点就报 `timed out awaiting tools/call` 并取消；Coda 的工具里有远程执行，命令最长跑 10 分钟，所以给 Coda 的服务器 15 分钟。用户自己配的其他 MCP 服务器、以及 Codex 配置里本来就有的同名 `coda` 服务器不受影响，沿用它们自己的设置（没设就是 Codex 的 300 秒）。
 

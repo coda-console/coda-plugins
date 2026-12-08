@@ -8,7 +8,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AgentProcess } from '../../helpers/agent.mjs';
+import { AgentProcess, cleared } from '../../helpers/agent.mjs';
 import { CodexWaits } from '../../../plugins/codex/agent/waits.mjs';
 import { CodexQuestions } from '../../../plugins/codex/agent/questions.mjs';
 import { followCodexProcessExit } from '../../../plugins/codex/agent/process-exit.mjs';
@@ -53,19 +53,86 @@ test('a command left in the background is awaited in the turn and let go before 
   assert.deepEqual(told(), [2]);
 });
 
-test('a turn covers the commands of its own session only: a subagent session\'s are told as not awaited, being no turn of Coda\'s', () => {
-  const { fromCoda, fromAgent, told } = wired();
+const subagent = (sessionId, state) => update('root', { sessionUpdate: 'subagent_state_update', subagentSessionId: sessionId, state });
+const subagentSpawned = sessionId => update('root', { sessionUpdate: 'subagent_spawned', subagentSessionId: sessionId, name: '检查', task: '查', capabilities: { cancel: true } });
+
+test('a turn lets go of its own commands only: a native subagent\'s are awaited by its run and let go as it completes, before it is told done', () => {
+  const { fromCoda, fromAgent, told, codex } = wired();
   fromCoda(prompt(1));
+  fromAgent(subagentSpawned('child:generation:2'));
   fromAgent(spawned('child:generation:2', 'sub-cmd'));
   fromAgent(spawned('root', 'cmd'));
-  assert.deepEqual(told(), [['sub-cmd', 'waiting', false], ['cmd', 'waiting', undefined]]);
+  assert.deepEqual(told(), [['child:generation:2', 'waiting', undefined], ['sub-cmd', 'waiting', undefined], ['cmd', 'waiting', undefined]]);
+  // Awaited while the root turn goes on, so cancelling the parent call still stops it.
+  fromCoda({ jsonrpc: '2.0', id: 'stop-1', method: '_coda/wait/stop', params: { sessionId: 'root', waitId: 'sub-cmd' } });
+  assert.equal(codex.at(-1).method, '_session/async_task/stop');
+  fromAgent(subagent('child:generation:2', 'completed'));
+  assert.deepEqual(told(), [['sub-cmd', 'waiting', false], ['child:generation:2', 'done', undefined]]);
   fromAgent(ended(1));
   assert.deepEqual(told(), [['cmd', 'waiting', false], 1]);
-  fromCoda(prompt(2, 'child'));
-  fromAgent(spawned('child', 'sub-cmd-2'));
-  fromAgent(ended(2));
-  assert.deepEqual(told(), [['sub-cmd-2', 'waiting', undefined], ['sub-cmd-2', 'waiting', false], 2]);
+  // Told after its run ended, nothing awaits it.
+  fromAgent(spawned('child:generation:2', 'late'));
+  assert.deepEqual(told(), [['late', 'waiting', false]]);
 });
+
+for (const state of ['cancelled', 'failed', 'disconnected'])
+  test(`a native subagent that ${state} lets go of nothing, nor does the root turn's normal end`, () => {
+    const { fromCoda, fromAgent, told } = wired();
+    fromCoda(prompt(1));
+    fromAgent(subagentSpawned('child'));
+    fromAgent(spawned('child', 'sub-cmd'));
+    told();
+    fromAgent(subagent('child', state));
+    assert.deepEqual(told(), [['child', state === 'cancelled' ? 'cancelled' : 'failed', undefined]]);
+    fromAgent(ended(1));
+    assert.deepEqual(told(), [1]);
+    fromAgent(spawned('child', 'late'));
+    assert.deepEqual(told(), [['late', 'waiting', false]]);
+  });
+
+test('a command a former generation of a subagent tells after a new one began is not awaited, nor claimed by the new run', () => {
+  const { fromCoda, fromAgent, told } = wired();
+  fromCoda(prompt(1));
+  fromAgent(subagentSpawned('child:generation:1'));
+  fromAgent(subagent('child:generation:1', 'completed'));
+  fromAgent(subagentSpawned('child:generation:2'));
+  told();
+  fromAgent(spawned('child:generation:1', 'old'));
+  fromAgent(spawned('child:generation:2', 'new'));
+  assert.deepEqual(told(), [['old', 'waiting', false], ['new', 'waiting', undefined]]);
+  fromAgent(subagent('child:generation:2', 'completed'));
+  assert.deepEqual(told(), [['new', 'waiting', false], ['child:generation:2', 'done', undefined]]);
+});
+
+test('a prompt of Coda\'s to a subagent session awaits and lets go of its own commands only', () => {
+  const { fromCoda, fromAgent, told } = wired();
+  fromCoda(prompt(1));
+  fromAgent(subagentSpawned('child'));
+  fromAgent(spawned('child', 'by-run'));
+  fromCoda(prompt(2, 'child'));
+  fromAgent(spawned('child', 'by-prompt'));
+  told();
+  fromAgent(ended(2));
+  assert.deepEqual(told(), [['by-prompt', 'waiting', false], 2]);
+});
+
+for (const [name, reply, cancel] of [['failed', { jsonrpc: '2.0', id: 1, error: { code: -32603, message: 'boom' } }], ['cancelled', ended(1, 'cancelled')],
+  ['cancelled by Coda', ended(1), true]])
+  test(`the normal end of a second turn does not let go of what a ${name} first turn left`, () => {
+    const { fromCoda, fromAgent, told, codex } = wired();
+    fromCoda(prompt(1));
+    fromAgent(spawned('root', 'first'));
+    told();
+    if (cancel) fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'root' } });
+    fromAgent(reply);
+    assert.deepEqual(told(), [1]);
+    fromCoda(prompt(2));
+    fromAgent(ended(2));
+    assert.deepEqual(told(), [2]);
+    // Still awaited, still stoppable.
+    fromCoda({ jsonrpc: '2.0', id: 'stop-1', method: '_coda/wait/stop', params: { sessionId: 'root', waitId: 'first' } });
+    assert.equal(codex.at(-1).method, '_session/async_task/stop');
+  });
 
 const QUESTION = update('root', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '' }, _meta: { coda: { asyncQuestions: [{ title: '继续？', options: ['是', '否'] }] } } });
 
@@ -209,7 +276,7 @@ async function started(t) {
   await writeFile(codex, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`); await chmod(codex, 0o700);
   await writeFile(join(root, 'died'), '');
   const peer = new AgentProcess({ command: `exec ${quote(process.execPath)} ${quote(join(pluginDir('codex'), 'agent/entry.mjs'))}`, cwd: root,
-    env: { ...process.env, FAKE_CODEX_STATE: root, CODEX_PATH: codex, CODEX_HOME: join(root, 'home') }, onMessage: message => log.push(message) });
+    env: { ...cleared(process.env), FAKE_CODEX_STATE: root, CODEX_PATH: codex, CODEX_HOME: join(root, 'home') }, onMessage: message => log.push(message) });
   t.after(async () => { await peer.terminate(2000); peer.kill(); await rm(root, { recursive: true, force: true }); });
   const request = (method, params) => peer.request(method, params, { timeout: 10_000, onReply: reply => log.push({ replied: method }) });
   await request('initialize', { protocolVersion: 1, clientCapabilities: { _meta: { coda: { waits: {} } } } });

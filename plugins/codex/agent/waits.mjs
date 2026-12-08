@@ -23,13 +23,18 @@ export class CodexWaits {
     this.root = null; this.asked = new Map(); this.waits = new Map(); this.sleeps = new Map(); this.agentInfo = agentInfo;
     // Coda's prompts and session closes not answered yet, by id; whether Coda's input has closed (what ends then is cancelled).
     this.prompts = new Map(); this.closes = new Map(); this.stopping = false;
+    // What a command belongs to: the prompt of Coda's now running in a session, by session; the run of a native subagent now going on, by its session.
+    this.active = new Map(); this.activeSubagents = new Map();
   }
   // What Coda itself says, not what the entry asks of codex-acp on its own: the prompts (its turns), the cancels of them and the
   // session closes, as they decide when a command is awaited (`toCoda`).
   codaRequest(message) {
     const sessionId = message.params?.sessionId;
     if (!string(sessionId)) return;
-    if (message.method === 'session/prompt' && 'id' in message) this.prompts.set(message.id, { sessionId: base(sessionId), cancelled: false });
+    if (message.method === 'session/prompt' && 'id' in message) {
+      const prompt = { id: message.id, sessionId: base(sessionId), cancelled: false };
+      this.prompts.set(message.id, prompt); this.active.set(prompt.sessionId, prompt);
+    }
     else if (message.method === 'session/close' && 'id' in message) this.closes.set(message.id, base(sessionId));
     else if (message.method === 'session/cancel') for (const prompt of this.prompts.values()) if (prompt.sessionId === base(sessionId)) prompt.cancelled = true;
   }
@@ -43,21 +48,27 @@ export class CodexWaits {
     }
     return said;
   }
+  // The commands still awaited that belong to `owner`, let go (`awaited: false`).
+  release(owner) {
+    const said = [];
+    for (const [waitId, task] of this.waits) if (task.asyncTaskId && !task.released && task.owner === owner) {
+      task.released = true;
+      said.push({ jsonrpc: '2.0', method: '_coda/wait', params: { sessionId: task.sessionId, waitId, state: 'waiting', awaited: false } });
+    }
+    return said;
+  }
   // What goes to Coda last: the answer to a prompt that ends normally lets go of the commands it covers, before it; the answer to
   // a session close, whether it succeeded or not (codex-acp has dropped its commands either way), ends what that session had left.
   toCoda(message) {
     if (!('id' in message) || 'method' in message) return [message];
     const prompt = this.prompts.get(message.id), closed = this.closes.get(message.id);
     this.prompts.delete(message.id); this.closes.delete(message.id);
-    if (prompt && !prompt.cancelled && !message.error && message.result?.stopReason !== 'cancelled') {
-      const said = [];
-      for (const [waitId, task] of this.waits) if (task.asyncTaskId && !task.released && task.sessionId === prompt.sessionId) {
-        task.released = true;
-        said.push({ jsonrpc: '2.0', method: '_coda/wait', params: { sessionId: task.sessionId, waitId, state: 'waiting', awaited: false } });
-      }
-      return [...said, message];
-    }
-    return closed ? [...this.endTasks('cancelled', closed), message] : [message];
+    if (prompt && this.active.get(prompt.sessionId) === prompt) this.active.delete(prompt.sessionId);
+    if (prompt && !prompt.cancelled && !message.error && message.result?.stopReason !== 'cancelled') return [...this.release(`prompt:${prompt.id}`), message];
+    if (!closed) return [message];
+    this.active.delete(closed);
+    if (closed === this.root) this.activeSubagents.clear(); else this.activeSubagents.delete(closed);
+    return [...this.endTasks('cancelled', closed), message];
   }
   // What Coda says: `agent`, what codex-acp is told; `coda`, what Coda is answered here.
   fromCoda(message) {
@@ -111,6 +122,7 @@ export class CodexWaits {
       const finished = sessionId ? this.finishSleeps(base(sessionId), message.error ? 'failed' : message.result?.stopReason === 'cancelled' ? 'cancelled' : 'done') : [];
       return [...finished, this.answer(message)];
     }
+    const rawSessionId = message.params?.sessionId;
     if (record(message.params) && string(message.params.sessionId)) {
       message = { ...message, params: { ...message.params, sessionId: base(message.params.sessionId) } };
     }
@@ -136,20 +148,28 @@ export class CodexWaits {
         if (!string(u.subagentSessionId)) return [];
         const stoppable = u.capabilities?.cancel === true;
         this.waits.set(u.subagentSessionId, { subagentSessionId: u.subagentSessionId, stoppable });
+        this.activeSubagents.set(base(u.subagentSessionId), u.subagentSessionId);
         return said({ waitId: u.subagentSessionId, kind: 'subagent', state: 'waiting', title: cut(u.name, 500), detail: cut(u.task, 4000),
           childSessionId: base(u.subagentSessionId), stoppable });
       }
-      case 'subagent_state_update':
-        return string(u.subagentSessionId) && SUBAGENT_END[u.state] ? [
+      case 'subagent_state_update': {
+        if (!string(u.subagentSessionId) || !SUBAGENT_END[u.state]) return [];
+        if (this.activeSubagents.get(base(u.subagentSessionId)) === u.subagentSessionId) this.activeSubagents.delete(base(u.subagentSessionId));
+        return [
+          // Only a subagent that completed lets go of the commands it left.
+          ...(u.state === 'completed' ? this.release(`subagent:${u.subagentSessionId}`) : []),
           ...this.finishSleeps(base(u.subagentSessionId), SUBAGENT_END[u.state]),
           ...said({ waitId: u.subagentSessionId, state: SUBAGENT_END[u.state] }),
-        ] : [];
+        ];
+      }
       case 'async_task_spawned': {
         if (!string(u.asyncTaskId)) return [];
         const stoppable = u.canStop === true;
-        // Told outside a turn of Coda's (codex-acp finds its background commands after the turn), nothing awaits it.
-        const released = ![...this.prompts.values()].some(prompt => prompt.sessionId === sessionId);
-        this.waits.set(u.asyncTaskId, { asyncTaskId: u.asyncTaskId, sessionId, stoppable, released });
+        // It belongs to the prompt of Coda's running in its session, else to the run of the native subagent whose session it is. Told outside both
+        // (codex-acp finds its background commands after the turn), nothing awaits it.
+        const prompt = this.active.get(sessionId), subagent = this.activeSubagents.get(sessionId) === rawSessionId ? rawSessionId : null;
+        const owner = prompt ? `prompt:${prompt.id}` : subagent ? `subagent:${subagent}` : null, released = !owner;
+        this.waits.set(u.asyncTaskId, { asyncTaskId: u.asyncTaskId, sessionId, stoppable, released, owner });
         return said({ waitId: u.asyncTaskId, kind: 'task', state: 'waiting', title: cut(u.name, 500), stoppable, ...(released ? { awaited: false } : {}),
           ...(string(u.toolCallId) ? { toolCallId: u.toolCallId } : {}) });
       }
