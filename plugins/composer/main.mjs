@@ -1,7 +1,28 @@
 // 模式只补充发出的一条；参数、预设、发送计数和去向执行由 Coda 维护。
 import { OFF, on } from './ultra.mjs';
 
+// 流程脚本经 `coda self <名字> <JSON>` 问宿主的两件事（只读 `coda/workflow-run@1` 记录，脚本不碰数据库）：
+// 记录宿主没有就是错误，不是答案。
+const RUN = 'coda/workflow-run@1', ENDED = ['succeeded', 'failed', 'cancelled'];
+
 export async function activate(coda) {
+  const answers = [
+    // 一条运行：来自哪个项目、哪个提供者、是不是本机的，以及原样的 spec 与 status（已完成作业的输出、当前节点都在 status 里）。
+    coda.self.handle('run', async ({ run } = {}) => {
+      const found = typeof run === 'string' && run ? await coda.get({ kind: RUN, id: run }) : null;
+      if (!found) throw new Error('运行不存在或宿主暂不可用');
+      const { spec, status } = found;
+      return { id: found.id, local: found.local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status };
+    }),
+    // 项目里还没结束、跟着这个 PR 的运行：任何提供者（插件的或项目自己同名的）的流程 `pull-request`，按小写地址认，不限会话。
+    coda.self.handle('pull-request-runs', async ({ project, url } = {}) => {
+      if (typeof project !== 'string' || !project || typeof url !== 'string' || !url) throw new Error('需要 project 与 url');
+      const key = url.toLowerCase();
+      return { runs: (await coda.list(RUN, { scope: 'local' }))
+        .filter(({ spec, status }) => spec.project === project && spec.workflow === 'pull-request' && spec.key === key && !ENDED.includes(status.state))
+        .map(({ id, spec, status }) => ({ id, plugin: spec.plugin ?? null, state: status.state })) };
+    }),
+  ];
   const register = (id, handler) => coda.protocols.register('coda/submission@1', id, ({ spec }) => {
     const mode = spec.modes.find(mode => mode.mode === `composer/${id}`);
     return mode ? handler(spec, mode) : null;
@@ -88,5 +109,5 @@ export async function activate(coda) {
     await give(thread, state);
   });
   replayed = true;
-  return { dispose() { composers.dispose(); threads.dispose(); } };
+  return { dispose() { composers.dispose(); threads.dispose(); for (const answer of answers) answer.dispose(); } };
 }

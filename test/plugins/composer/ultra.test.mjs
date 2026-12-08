@@ -47,6 +47,7 @@ async function rig(replay = []) {
   const watchers = new Map(), told = [], submissions = new Map(), state = new Map();
   let rejecting = false;
   await activate({
+    self: { handle: () => ({ dispose() {} }) },
     protocols: { register: (_kind, id, handler) => submissions.set(id, handler) },
     watch: async (kind, handler) => {
       watchers.set(kind, handler);
@@ -299,7 +300,7 @@ test('未开 Ultra 的会话和新任务输入框不提醒；输入框删除后�
 
 test('activate 返回的 dispose 取消两个观察', async () => {
   let disposed = 0;
-  const handle = await activate({ protocols: { register() {} }, tell: async () => {},
+  const handle = await activate({ self: { handle: () => ({ dispose() {} }) }, protocols: { register() {} }, tell: async () => {},
     watch: async () => ({ dispose() { disposed++; } }) });
   handle.dispose();
   assert.equal(disposed, 2);

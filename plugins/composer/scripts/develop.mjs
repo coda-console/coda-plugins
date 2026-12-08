@@ -5,7 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
-import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, declinedIn, fail, gh, git, mergedCommit, mergePr, openPr, output, outputFilled, outputPicked, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
+import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
 const statePath = join(env.CODA_ARTIFACTS, 'develop.json');
@@ -17,6 +17,10 @@ const contractOf = () => {
   if (error) { console.error(`契约不合规范：${error}`); process.exit(1); }
   return contract;
 };
+
+// 本插件模块（main.mjs）经 `coda self` 回答的只读运行记录：步骤不碰数据库。
+const self = (name, input) => JSON.parse(command('coda', ['self', name, JSON.stringify(input)]));
+const stop = text => { console.error(text); process.exit(1); };
 
 // 用户开启时由主 Agent 写的需求：备注第一行是需求名，其后是目标与完成标准。
 if (action === 'brief') {
@@ -31,6 +35,11 @@ if (action === 'brief') {
 
 // 从目标分支最新提交建需求分支；运行从头重跑沿用已有分支，保留提交来源和仍待修改的直审版本。
 if (action === 'branch') {
+  // 所属需求交付：本机进行中的 composer/deliver 运行。
+  if (env.DELIVERY) {
+    const found = self('run', { run: env.DELIVERY });
+    if (!found.local || found.plugin !== 'composer' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state)) stop(`交付 ${env.DELIVERY} 不是本机进行中的 composer/deliver 运行`);
+  }
   if (contracted) {
     contractOf();
     if (env.REVIEWER !== 'true') { console.error('契约模式必须填整体评审者'); process.exit(1); }
@@ -52,18 +61,41 @@ if (action === 'branch') {
 
 const state = JSON.parse(readFileSync(statePath, 'utf8'));
 const direct = !contracted && Boolean(state.lead);
+// 监督开发（非契约）的每个版本都记目标分支与提交：门禁前后、交付、合并前核对，变了就作废这一轮的检查与评审。
+// 契约流程的有些步骤没传 CONTRACT，所以开 PR 之后以状态里有没有记下目标分支的提交为准（契约模式的 pr 不记）。
+const tracked = !contracted && (action === 'pr' || state.baseCommit !== undefined);
 const save = () => writeFileSync(statePath, JSON.stringify(state));
 // 回到「需求进行中」的原因，主 Agent 答复后清掉。
 const back = reason => { state.feedback = reason; save(); };
 
-const prRevision = () => JSON.parse(gh('pr', 'view', state.pr, '--json', 'baseRefName,baseRefOid,headRefOid'));
-const currentRevision = () => {
-  const { baseRefName, baseRefOid, headRefOid } = prRevision();
-  if (baseRefName === state.base && baseRefOid === state.baseCommit && headRefOid === state.head) return true;
-  delete state.signoff;
-  delete state.checks;
-  back(`PR 的 base 或 head 已变化。已作废这次检查和签核，请重新提交验收。\n预期：${state.base} ${state.baseCommit}…${state.head}\n当前：${baseRefName} ${baseRefOid}…${headRefOid}\n${state.pr}`);
-  return false;
+const viewPr = (url, fields) => JSON.parse(ghOwn('pr', 'view', url, '--json', fields));
+const prRevision = () => viewPr(state.pr, 'baseRefName,baseRefOid,headRefOid');
+// 这一版（目标分支与 PR 提交）上做的检查、评审、签核都作废：下次提交验收重新跑。
+const voidGates = () => {
+  for (const key of ['checks', 'overall', 'outcome', 'settled', 'reviewedPieces', 'signoff', 'leadSnapshot', 'leadEscalation']) delete state[key];
+};
+// PR 现在还是记下的这一版：目标分支名、目标分支的提交、PR 的提交都没变。变了先作废（只改内存，调用方随后落盘），返回原因；没变返回空串。
+// 目标分支被改成别的时要先在 GitHub 上改回去，改回后同样要重跑检查与评审。
+const revisionDrift = (now = prRevision()) => {
+  const { baseRefName, baseRefOid, headRefOid } = now;
+  if (baseRefName === state.base && baseRefOid === state.baseCommit && headRefOid === state.head) return '';
+  voidGates();
+  return baseRefName !== state.base
+    ? `PR 的目标分支现在是 ${baseRefName}，应是 ${state.base}：先在 GitHub 上把它改回 ${state.base}（gh pr edit ${state.pr} --base ${state.base}），合入 ${state.base} 解决不了。已作废这次检查与评审，改回后请重新提交验收。\n${state.pr}`
+    : `PR 的 base 或 head 已变化。已作废这次检查和评审，请重新提交验收。\n预期：${state.base} ${state.baseCommit}…${state.head}\n当前：${baseRefName} ${baseRefOid}…${headRefOid}\n${state.pr}`;
+};
+// 变了就落盘并带着原因回到进行中，返回 false。
+const currentRevision = now => {
+  const drift = revisionDrift(now);
+  if (drift) back(drift);
+  return !drift;
+};
+// 所属需求交付的 PR 要独占：项目里（不限会话）还有别的进行中的 pull-request 运行跟着它时，写明是哪条，不取消它。
+const checkFollowers = url => {
+  const { project } = self('run', { run: env.GITHUB_RUN_ID });
+  const { runs } = self('pull-request-runs', { project, url: parsePrUrl(url).url });
+  if (runs.length) stop(`PR ${url} 已有进行中的 pull-request 运行：${runs.map(({ id }) => `coda://workflow-runs/${id}`).join('、')}。先处理它（流程不会替你取消），再重跑这一步。`);
+  return project;
 };
 
 const leadReason = (auto, signoff) => {
@@ -232,8 +264,19 @@ switch (action) {
     git('fetch', 'origin', state.base);
     const base = git('rev-parse', 'FETCH_HEAD');
     git('fetch', 'origin', state.branch);
+    const before = { baseCommit: state.baseCommit, head: state.head };
     state.head = git('rev-parse', 'FETCH_HEAD');
-    if (direct) state.baseCommit = base;
+    // 已开的 PR 被改了目标分支：不再按目标分支找（找不到会另开一个），先作废这一版，改回后才往下走。
+    const opened = tracked && state.pr ? prRevision() : null;
+    if (opened && opened.baseRefName !== state.base) {
+      currentRevision(opened);
+      output('route', 'progress');
+      break;
+    }
+    // 覆盖记下的版本之前先比：目标分支的提交变了，或交付的成员换了提交（交付的每一版都要重新过全部门禁和评审），旧的检查与整体评审先作废并落盘，
+    // 否则退回进行中之后、重新提交验收之前发生的漂移会让旧评审签发新版本的 memberReady。
+    if (tracked && before.baseCommit !== undefined && (base !== before.baseCommit || (env.DELIVERY && state.head !== before.head))) { voidGates(); save(); }
+    if (tracked) state.baseCommit = base;
     // 合进过哪几块（块的运行 ID）：说明带 Coda-Piece 的提交，跟上目标分支的块（执行者的合并提交）和流程直接推的不算。整体评审按它定评不评。
     state.landed = git('log', '--format=%(trailers:key=Coda-Piece,valueonly)', `${base}..${state.head}`).split('\n').filter(Boolean);
     const pushedSummary = state.pushed?.length ? `\n\n### 流程直接推到需求分支的提交\n${state.pushed.map(p => `- \`${p.commit.slice(0, 12)}\` ${p.subject}（${p.why}）`).join('\n')}` : '';
@@ -241,12 +284,15 @@ switch (action) {
     const summary = `${state.report}\n\n### 块\n${pieces(base, state.head)}${pushedSummary}\n\n${changes(base, state.head)}`;
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, summary);
-    state.pr = gh('pr', 'list', '--head', state.branch, '--base', state.base, '--state', 'open', '--limit', '1', '--json', 'url', '--jq', '.[].url');
-    if (state.pr) gh('pr', 'edit', state.pr, '--body-file', path);
-    else state.pr = openPr('--base', state.base, '--head', state.branch, '--title', state.title, '--body-file', path);
+    // 开着的 PR 只认 origin 这个仓库里同名分支进目标分支的那个，不认 fork 里同名分支的。
+    const origin = originRepo();
+    state.pr = ownPr(origin, { lane: state.branch, base: state.base });
+    if (state.pr) ghOwn('pr', 'edit', state.pr, '--body-file', path);
+    else state.pr = openPr('-R', origin.repo, '--base', state.base, '--head', state.branch, '--title', state.title, '--body-file', path);
     save();
     // 项目检查的结果带不带契约要和这次一致：同一个 head，不带契约通过的不能当作带契约通过，反过来也不行。
-    output('checked', String(state.checks?.head === state.head && (!direct || state.checks.base === base) && (!contracted || Boolean(state.checks.contract) === withContract())));
+    output('checked', String(state.checks?.head === state.head && (!tracked || state.checks.base === base) && (!contracted || Boolean(state.checks.contract) === withContract())));
+    if (tracked) output('route', 'pass');
     if (contracted) output('withContract', String(withContract()));
     output('url', state.pr);
     output('head', state.head);
@@ -271,22 +317,30 @@ switch (action) {
     break;
   }
   case 'checks-passed':
-    state.checks = { head: state.head, runs: JSON.parse(env.RUNS), ...contracted && { contract: withContract() }, ...direct && { base: state.baseCommit } };
+    state.checks = { head: state.head, runs: JSON.parse(env.RUNS), ...contracted && { contract: withContract() }, ...tracked && { base: state.baseCommit } };
     save();
     break;
   case 'github-checks': {
-    if (direct && !currentRevision()) { output('route', 'progress'); break; }
+    if (tracked && !currentRevision()) { output('route', 'progress'); break; }
     const status = await waitForGitHubChecks(state.pr, state.head);
     if (status !== 0) process.exit(status);
-    if (direct) output('route', currentRevision() ? 'pass' : 'progress');
+    if (tracked) output('route', currentRevision() ? 'pass' : 'progress');
     break;
   }
-  case 'check-failed':
-    back(`${env.STEP}未通过，需求分支 head ${state.head}。\n运行：coda://workflow-runs/${env.GITHUB_RUN_ID}\n请用 workflow_status 查看本运行「${env.STEP}」及其调用的失败流程，读取错误和日志；派一块修好后再提交验收。`);
+  // 检查失败的出口也核对一次：失败的同时 PR 的版本变了，旧的整体评审与检查一并作废，重新提交验收要重跑。
+  case 'check-failed': {
+    // GitHub 暂时读不到 PR 也要能回到进行中：核实不了就当版本变了，作废旧门禁与评审。
+    const read = tracked && state.pr ? spawnSync('gh', ['pr', 'view', state.pr, '--json', 'baseRefName,baseRefOid,headRefOid'], { encoding: 'utf8', env: ownEnv() }) : null;
+    const drift = !read ? '' : read.status === 0 ? revisionDrift(JSON.parse(read.stdout)) : (voidGates(), '版本暂无法核实，已作废旧门禁与评审，请重新提交验收。');
+    back(`${env.STEP}未通过，需求分支 head ${state.head}。\n运行：coda://workflow-runs/${env.GITHUB_RUN_ID}\n请用 workflow_status 查看本运行「${env.STEP}」及其调用的失败流程，读取错误和日志；派一块修好后再提交验收。${drift ? `\n同时：${drift}` : ''}`);
     break;
+  }
   // 项目检查有了结论，定这次评不评：填了整体评审者，且这次勾了「重新整体评审」，或——契约模式——需求分支 head 与最近一次评完的整体评审的 head 不同，
   // ——非契约模式——既不是只合进了一块且它评成过、这次运行也还没评过。evidence 是交给评审者的已有验证。
   case 'overall-plan':
+    // 评审之前先核对版本：变了就不评一个已经不是 PR 上的版本，作废后回到进行中。
+    if (tracked && !currentRevision()) { output('route', 'progress'); break; }
+    output('route', 'pass');
     delete state.outcome;
     delete state.settled;
     if (direct) {
@@ -366,12 +420,13 @@ switch (action) {
   // 有就更新 PR 描述；auto 是自动合并的唯一判定：开了 autoMerge，且——非契约模式——这次运行评成过（整体评审，或合进的每一块都评成过）、整体评审没出过必须修；
   // ——契约模式——没勾「交用户批准」，范围门禁是在当前 head 上算的且没有违例，最近一次评完的整体评审就是当前 head 且没有必须修（旧提交上出过的必须修不再粘住），且这次提交没有发起了却没评成的评审（o 存在且没评成）。
   case 'overall': {
+    // 评审之后、往下走之前再核对一次：评审期间版本变了，刚评完的结果也作废。
+    if (tracked && !currentRevision()) {
+      output('route', 'progress');
+      output('auto', 'false');
+      break;
+    }
     if (direct) {
-      if (!currentRevision()) {
-        output('route', 'progress');
-        output('auto', 'false');
-        break;
-      }
       const reason = leadReason(env.AUTO, state.signoff);
       output('route', 'accept');
       output('summary', [state.signoff && `主 Agent 签核结论：${state.signoff.note}`, reason && `人工合并批准：${reason}。`, env.SUMMARY].filter(Boolean).join('\n\n'));
@@ -391,7 +446,7 @@ switch (action) {
     if (minor.length) {
       const path = join(env.RUNNER_TEMP, 'pr.md');
       writeFileSync(path, body);
-      gh('pr', 'edit', state.pr, '--body-file', path);
+      ghOwn('pr', 'edit', state.pr, '--body-file', path);
     }
     // 交用户批准的这次提交：批准卡和待交付卡先显示的汇总最前面写明，不进 PR 描述。
     const escalated = contracted && state.escalate === true;
@@ -441,12 +496,56 @@ switch (action) {
     output('route', choice === 'no' ? 'progress' : 'passed');
     break;
   }
+  // 交付：门禁都过了，版本（目标分支、PR 的提交）没变、也没有别的运行跟着这个 PR 才交出 memberReady；变了作废这一版、回到进行中。
+  // 合并由交付做，本运行不写合并：memberReady 里的 head 就是交付批准、合并的那个提交。
+  case 'ready': {
+    const url = parsePrUrl(state.pr), project = checkFollowers(state.pr);
+    const now = viewPr(state.pr, 'state,baseRefName,baseRefOid,headRefOid');
+    if (now.state !== 'OPEN') stop(`PR ${state.pr} 不是开着的（${now.state}）`);
+    if (!currentRevision(now)) { output('route', 'progress'); break; }
+    const attempt = (state.attempt ?? 0) + 1;
+    const ready = { v: 1, delivery: env.DELIVERY, source: 'develop', runId: env.GITHUB_RUN_ID, attempt, projectId: project,
+      repo: `${url.host}/${url.repo}`, pr: { number: Number(url.number), url: url.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
+      lane: state.branch, method: 'merge',
+      checks: { checkRuns: state.checks.runs, premergeRuns: JSON.parse(env.PREMERGE_RUNS), githubHead: now.headRefOid } };
+    state.attempt = attempt;
+    state.ready = ready;
+    save();
+    output('route', 'ready');
+    output('memberReady', JSON.stringify(ready));
+    break;
+  }
   case 'delivery': {
     const { choice, note = '' } = JSON.parse(env.DELIVERY_RESULT);
     const missing = choice === 'revise' && !note.trim();
     if (choice === 'revise' && !missing) back(`所属需求退回修改：\n${note}`);
     output('feedback', missing ? '退回修改必须在备注中写具体意见。' : '');
-    output('route', missing ? 'delivery' : choice === 'revise' ? 'progress' : 'merge');
+    output('route', missing ? 'delivery' : choice === 'revise' ? 'progress' : 'acknowledge');
+    break;
+  }
+  // 交付说 PR 已合并：只读核对，绝不 gh pr merge、不运行合并后的流程。PR 要确是已合并的那一个（仓库、编号、目标分支、memberReady 里的提交、合并提交都对得上）。
+  // 核对通过是 done；PR 还开着且仍是交出的版本是 retry（说明回到待交付，等合并后再确认）；已关闭、或仓库、编号、目标分支、提交、合并提交不符是 revise：
+  // 作废这一版的检查与评审、落盘，带着原因回到进行中。别的运行跟着这个 PR 仍直接失败，不取消它。
+  case 'acknowledged': {
+    const { ready } = state, expect = { url: ready.pr.url, base: ready.base, head: ready.head };
+    checkFollowers(ready.pr.url);
+    const now = viewPr(ready.pr.url, 'state,number,url,baseRefName,baseRefOid,headRefOid,mergeCommit');
+    // 还开着时目标分支的提交也要还是交出时核对的那个（已合并的 PR 目标分支已含合并提交，不比）。
+    const off = now.state === 'OPEN' ? [...prProblems(now, expect), now.baseRefOid !== ready.checkedBase ? `目标分支的提交 ${now.baseRefOid}（交出时是 ${ready.checkedBase}）` : ''].filter(Boolean) : [];
+    const wrong = now.state === 'OPEN' ? off.length && `PR ${expect.url} 还开着，但与交付的版本不符（${prExpected(expect)}）：${off.join('；')}` : mergedProblem(now, expect);
+    if (!wrong && now.state === 'MERGED') {
+      output('route', 'done');
+      output('feedback', '');
+      output('commit', now.mergeCommit.oid);
+    } else if (!wrong) {
+      output('route', 'retry');
+      output('feedback', `PR ${expect.url} 还没合并（OPEN）：等交付合并后再选「确认已合并」。`);
+    } else {
+      voidGates();
+      back(`确认已合并核对未通过：${wrong}。已作废这次检查和评审，请重新提交验收。\n${expect.url}`);
+      output('route', 'revise');
+      output('feedback', '');
+    }
     break;
   }
   // 批准卡：「暂不合并」带着原因回到进行中；「合并」记下勾了哪些合并后的流程（shared.mjs outputPicked）。
@@ -472,10 +571,23 @@ switch (action) {
     break;
   }
   // 用合并提交进目标分支：目标分支的 first-parent 历史里一个需求一个提交，需求分支里每个块一个提交。
+  // 写入 GitHub 之前先读 PR：已合并的只读核对（必须是要合并的那一个）；已关闭、仓库或编号不对的拒绝；开着的，目标分支或提交变了就作废这一版、
+  // 带着原因回到进行中（契约开发不记这一版，直接拒绝），不往别的分支合。
   case 'merge': {
-    let commit = mergedCommit(state.pr, state.head);
-    if (!commit && direct && !currentRevision()) { output('route', 'conflict'); break; }
-    commit ??= mergePr(state.pr, state.head, 'merge');
+    const expect = { url: state.pr, base: state.base, head: state.head };
+    const now = viewPr(state.pr, 'state,number,url,baseRefName,baseRefOid,headRefOid,mergeCommit');
+    let commit;
+    if (now.state === 'MERGED') {
+      const wrong = mergedProblem(now, expect);
+      if (wrong) stop(wrong);
+      commit = now.mergeCommit.oid;
+    } else {
+      if (now.state !== 'OPEN') stop(`PR ${state.pr} 已关闭但未合并`);
+      const wrong = tracked ? prIdentityProblems(now, state.pr) : prProblems(now, expect);
+      if (wrong.length) stop(`PR ${state.pr} 与要合并的不符（${prExpected(expect)}），没有合并：${wrong.join('；')}`);
+      if (tracked && !currentRevision(now)) { output('route', 'conflict'); break; }
+      commit = mergePr(state.pr, state.head, 'merge');
+    }
     if (!commit) {
       back(`PR ${state.pr} 与目标分支 ${state.base} 存在合并冲突，需求分支 head ${state.head}。\n请选「跟上目标分支」派一块，让执行者把最新目标分支合进来、解冲突、顺延撞号的迁移版本；合进需求分支后再提交验收，重新跑检查、批准合并及合并后的流程。`);
       output('route', 'conflict');

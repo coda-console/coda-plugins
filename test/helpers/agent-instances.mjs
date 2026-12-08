@@ -20,6 +20,15 @@ export function fakeCoda(bin) {
   writeFileSync(path, `#!${process.execPath}\n` + String.raw`
 const table = ${JSON.stringify(table)};
 const [group, command, ref] = process.argv.slice(2), found = table[ref];
+// 插件模块经 coda self 回答的运行记录（照 CODA_RUNS 按运行 ID 取、CODA_FOLLOWERS 是跟着 PR 的运行）；问过什么记在 $FIXTURE/coda-calls。
+if (group === 'self') {
+  const env = process.env, input = JSON.parse(ref), run = JSON.parse(env.CODA_RUNS || '{}')[input.run];
+  if (env.FIXTURE) require('node:fs').appendFileSync(env.FIXTURE + '/coda-calls', JSON.stringify(process.argv.slice(2)) + '\n');
+  if (command === 'run') { if (!run) { console.error('运行不存在或宿主暂不可用'); process.exit(1); } console.log(JSON.stringify({ id: input.run, ...run })); }
+  else if (command === 'pull-request-runs') console.log(JSON.stringify({ runs: JSON.parse(env.CODA_FOLLOWERS || '[]') }));
+  else process.exit(9);
+  process.exit(0);
+}
 if (group !== 'resources' || command !== 'explain' || !found) { console.error('这台找不到 ' + ref); process.exit(1); }
 console.log('Agent：' + found.title + ' · ' + found.where);
 console.log('用法：开会话时 spawn（或 new_session）的 agent 原样写这个引用 ' + ref + '，不用换成 Agent 的 ID（这里是 ' + found.impl + '）');
