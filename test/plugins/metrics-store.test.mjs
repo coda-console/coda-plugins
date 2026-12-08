@@ -1,0 +1,638 @@
+// 观测存储（plugins/metrics）第一块：清单与两份协议的静态校验，本地 SQLite 分层时序存储的写入去重、gauge / counter / delta 语义、
+// 先汇总后裁剪的降采样与崩溃续跑、来源停用后的过期清理、容量与序列数上限、range 的分辨率、缺口、覆盖率与 P95 口径、
+// storage 的真实字节、保留期预演与应用、按来源清除，以及预览的 2048 字节硬上限。时钟由测试注入，库建在临时目录。
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { test } from 'node:test';
+import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol/protocol';
+import { manifestProblem, pointProblem } from '@coda-console/protocol/validate';
+import * as main from '../../plugins/metrics/main.mjs';
+import { buildPreviews, compactValue, PREVIEW_MAX_BYTES, previewBytes } from '../../plugins/metrics/lib/preview.mjs';
+import { decodeSeriesId, encodeSeriesId, openStore } from '../../plugins/metrics/lib/store.mjs';
+
+const DIR = new URL('../../plugins/metrics/', import.meta.url);
+const MANIFEST = JSON.parse(await import('node:fs').then(fs => fs.readFileSync(new URL('package.json', DIR), 'utf8')));
+const [SOURCE, SERIES] = MANIFEST.contributes.protocols;
+const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const T0 = Date.UTC(2026, 0, 1);
+const MAC = { sourceId: 'mac', objectId: 'mac-studio', name: 'Mac Studio', sourceType: 'machine', intervalSeconds: 10 };
+const NAS = { sourceId: 'nas', objectId: 'nas-1', name: 'NAS', sourceType: 'nas', intervalSeconds: 10 };
+
+const sample = (kind, seriesId, observedAt, value, extra = {}) => ({ seriesId, name: seriesId, unit: kind === 'gauge' ? '%' : 'B', kind, observedAt, value, quality: 'ok', ...extra });
+const gauge = (...args) => sample('gauge', ...args);
+const counter = (...args) => sample('counter', ...args);
+const delta = (...args) => sample('delta', ...args);
+const fileBytes = path => statSync(path).size + statSync(`${path}-wal`).size;
+const valid = (operation, value) => assert.equal(pointProblem(SERIES.operations[operation].result, value, operation), null);
+
+function setup(t, config = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'metrics-store-'));
+  const ctx = { dir, clock: { t: T0 } };
+  ctx.open = () => (ctx.store = openStore({ stateDir: dir, config, now: () => ctx.clock.t }));
+  ctx.reopen = () => { ctx.store.close(); return ctx.open(); };
+  ctx.all = (sql, ...params) => ctx.store.db.prepare(sql).all(...params).map(row => ({ ...row }));
+  ctx.get = (sql, ...params) => ({ ...ctx.store.db.prepare(sql).get(...params) });
+  ctx.count = table => ctx.get(`SELECT COUNT(*) AS n FROM ${table}`).n;
+  ctx.open();
+  t.after(() => { ctx.store.close(); rmSync(dir, { recursive: true, force: true }); });
+  return ctx;
+}
+
+// 从 from 到 to（不含）每 step 毫秒采一批，时钟跟着走；every 毫秒跑一次 maintain。
+function feed(ctx, source, from, to, step, batch, every = 0) {
+  for (let at = from; at < to; at += step) {
+    ctx.clock.t = at;
+    ctx.store.ingest(source, batch(at));
+    if (every && (at - from) % every === 0) ctx.store.maintain();
+  }
+}
+
+test('manifest and both protocols pass the protocol schema; permissions, uses, configuration and views are as specified', () => {
+  assert.equal(manifestProblem(MANIFEST, DIR.pathname), null);
+  assert.equal(ownedProtocolsProblem(MANIFEST), null);
+  for (const definition of MANIFEST.contributes.protocols) assert.equal(definitionProblem(definition, { namespace: 'metrics', where: definition.name }), null);
+  assert.equal(MANIFEST.id, 'metrics');
+  assert.equal(MANIFEST.name, '@coda-console/metrics');
+  assert.deepEqual(MANIFEST.files, ['main.mjs', 'lib', 'view']);
+  assert.equal(MANIFEST.dependencies, undefined);
+  assert.deepEqual([SOURCE.name, SERIES.name], ['metrics/source@1', 'metrics/series@1']);
+  assert.deepEqual(SOURCE.permissions, { collect: { title: SOURCE.permissions.collect.title, read: true, operations: ['sample'] } });
+  assert.equal(SOURCE.operations.sample.safe, true);
+  assert.deepEqual(SERIES.permissions.read, { title: SERIES.permissions.read.title, read: true, sessions: true, operations: ['describe', 'range', 'storage'] });
+  assert.deepEqual(SERIES.permissions.admin.operations, ['preview-retention', 'apply-retention', 'purge-source']);
+  assert.equal(SERIES.permissions.admin.sessions, undefined);
+  for (const op of ['describe', 'range', 'storage', 'preview-retention']) assert.equal(SERIES.operations[op].safe, true, op);
+  for (const op of ['apply-retention', 'purge-source']) assert.equal(SERIES.operations[op].idempotent, true, op);
+  assert.deepEqual(SERIES.resource, { columns: ['name', 'machineName', 'sourceCount', 'seriesCount'], symbol: 'chart.xyaxis.line' });
+  assert.equal(SERIES.title, '观测存储');
+  assert.deepEqual(MANIFEST.contributes.protocolImplementations, ['metrics/series@1']);
+  assert.deepEqual(MANIFEST.uses, { 'metrics/source@1': ['collect'], 'metrics/series@1': ['read', 'admin'] });
+  const defaults = Object.fromEntries(Object.entries(MANIFEST.contributes.configuration.properties).map(([key, setting]) => [key, setting.default]));
+  assert.deepEqual(defaults, { 'metrics.rawRetentionHours': 2, 'metrics.m1RetentionHours': 48, 'metrics.m15RetentionDays': 30, 'metrics.maxStorageMB': 128, 'metrics.maxSeries': 500, 'metrics.sampleIntervalSeconds': 10 });
+  assert.deepEqual(MANIFEST.contributes.views, [{ id: 'storage', title: '观测存储', entry: 'view/index.html', in: ['page'], icon: 'internaldrive', frame: 'document' }]);
+  assert.equal(typeof main.activate, 'function');
+  assert.equal(typeof main.deactivate, 'function');
+  // 来源的 sample 结果：合法的一批通过，类型、质量、非数值被拒。
+  const result = SOURCE.operations.sample.result;
+  const ok = { samples: [gauge('cpu', T0, 12.5, { overview: true, group: 'cpu' }), counter('rx', T0, 1e9), delta('req', T0, 3, { bucketStartMs: T0 - MIN, bucketEndMs: T0 }), gauge('temp', T0, null, { quality: 'unsupported', error: '没有传感器' })] };
+  assert.equal(pointProblem(result, ok, 'sample'), null);
+  for (const bad of [{ kind: 'histogram' }, { quality: 'bad' }, { value: 'x' }, { observedAt: -1 }]) assert.notEqual(pointProblem(result, { samples: [{ ...ok.samples[0], ...bad }] }, 'sample'), null, JSON.stringify(bad));
+});
+
+test('gauge: replays are idempotent, the average is duration-weighted, raw P95 is the exact sample P95 and gaps show where samples stop', t => {
+  const ctx = setup(t);
+  const batch = [gauge('cpu', T0 + 10 * SEC, 10), gauge('cpu', T0 + 20 * SEC, 20), gauge('cpu', T0 + 50 * SEC, 50)].map(s => [s]);
+  for (const b of batch) assert.equal(ctx.store.ingest(MAC, b).accepted, 1);
+  for (const b of batch) assert.deepEqual(ctx.store.ingest(MAC, b), { accepted: 0, duplicates: 1, skipped: 0, rejected: 0, late: 0, errors: [] });
+  assert.equal(ctx.count('raw'), 3);
+  ctx.clock.t = T0 + 55 * SEC;
+  const range = ctx.store.range({ seriesIds: ['mac/cpu'], from: T0, to: T0 + 55 * SEC });
+  valid('range', range);
+  const [series] = range.series;
+  assert.equal(series.resolution, 'raw');
+  assert.deepEqual(series.points.map(p => [p.at - T0, p.value, p.coveredMs]), [[10 * SEC, 10, 10 * SEC], [20 * SEC, 20, 10 * SEC], [50 * SEC, 50, 20 * SEC]]);
+  // 覆盖 [0,10) [10,20) [30,50)：(10·10 + 20·10 + 50·20) / 40 = 32.5，而样本均值是 26.67。
+  assert.deepEqual(series.stats, { min: 10, max: 50, avg: 32.5, avgBasis: 'duration', sum: null, count: 3, p95: 50, p95Basis: 'raw_samples' });
+  assert.deepEqual(series.gaps, [{ from: T0 + 20 * SEC, to: T0 + 30 * SEC, reason: 'no_data' }]);
+  assert.equal(series.coverageRatio, 40 / 55);
+  // 1..100 打乱写入，精确的最近秩 P95 是 95。
+  const values = Array.from({ length: 100 }, (_, i) => ((i * 37) % 100) + 1);
+  for (const [i, v] of values.entries()) ctx.store.ingest(MAC, [gauge('load', T0 + HOUR + i * 10 * SEC, v)]);
+  ctx.clock.t = T0 + HOUR + 1000 * SEC;
+  const exact = ctx.store.range({ seriesIds: ['mac/load'], from: T0 + HOUR, to: T0 + HOUR + 1000 * SEC }).series[0];
+  assert.deepEqual([exact.resolution, exact.stats.p95, exact.stats.min, exact.stats.max, exact.stats.count], ['raw', 95, 1, 100, 100]);
+});
+
+test('counter: rates from adjacent samples; a counter going back, an error and an over-long interval start a new segment with a gap and never a spike; replays change nothing', t => {
+  const ctx = setup(t);
+  const run = [
+    counter('rx', T0 + 10 * SEC, 1000), counter('rx', T0 + 20 * SEC, 2000), counter('rx', T0 + 30 * SEC, 3000),
+    counter('rx', T0 + 40 * SEC, 500), // 设备重启：回退
+    counter('rx', T0 + 50 * SEC, 1500),
+    counter('rx', T0 + 60 * SEC, null, { quality: 'error', error: '超时' }),
+    counter('rx', T0 + 70 * SEC, 2500), counter('rx', T0 + 80 * SEC, 3500),
+    counter('rx', T0 + 480 * SEC, 999_999), // 400 秒没采到：超过 max(300 s, 5 × 10 s)
+    counter('rx', T0 + 490 * SEC, 1_000_999),
+  ];
+  for (const s of run) {
+    ctx.store.ingest(MAC, [s]);
+    if (s.quality === 'error') assert.match(ctx.get('SELECT last_error FROM sources').last_error, /超时/);
+  }
+  const rows = () => ctx.all('SELECT at, value, dur FROM raw ORDER BY at').map(r => [(r.at - T0) / SEC, r.value, r.dur / SEC]);
+  const first = rows();
+  assert.deepEqual(first, [[20, 100, 10], [30, 100, 10], [50, 100, 10], [80, 100, 10], [490, 100, 10]]);
+  for (const s of run) ctx.store.ingest(MAC, [s]);
+  assert.deepEqual(rows(), first);
+  assert.deepEqual(ctx.get('SELECT value, at FROM baselines'), { value: 1_000_999, at: T0 + 490 * SEC });
+  ctx.clock.t = T0 + 495 * SEC;
+  const [series] = ctx.store.range({ seriesIds: ['mac/rx'], from: T0, to: T0 + 500 * SEC }).series;
+  assert.equal(series.unit, 'B/s');
+  assert.deepEqual(series.gaps.map(g => [(g.from - T0) / SEC, (g.to - T0) / SEC, g.reason]), [[0, 10, 'no_data'], [30, 40, 'reset'], [50, 70, 'no_data'], [80, 480, 'no_data']]);
+  assert.deepEqual([series.stats.min, series.stats.max, series.stats.avgBasis], [100, 100, 'duration']);
+  assert.equal(ctx.store.describe().series[0].unit, 'B/s');
+});
+
+test('counter: a bad sample keeps the baseline as a watermark, so replayed older samples stay blocked and the next later sample starts a clean segment', t => {
+  const ctx = setup(t);
+  ctx.store.ingest(MAC, [counter('rx', T0 + 10 * SEC, 1000)]);
+  ctx.store.ingest(MAC, [counter('rx', T0 + 20 * SEC, 2000)]);
+  assert.equal(ctx.store.ingest(MAC, [counter('rx', T0 + 30 * SEC, null, { quality: 'error', error: '超时' })]).skipped, 1);
+  assert.deepEqual(ctx.get('SELECT value, at, valid FROM baselines'), { value: 2000, at: T0 + 30 * SEC, valid: 0 });
+  // 重放坏样本之前的样本与坏样本本身：都当重放拦下，基线不动。
+  assert.equal(ctx.store.ingest(MAC, [counter('rx', T0 + 10 * SEC, 1000)]).duplicates, 1);
+  assert.equal(ctx.store.ingest(MAC, [counter('rx', T0 + 30 * SEC, null, { quality: 'error' })]).duplicates, 1);
+  assert.equal(ctx.store.ingest(MAC, [counter('rx', T0 + 25 * SEC, null, { quality: 'error' })]).duplicates, 1);
+  assert.deepEqual(ctx.get('SELECT at, valid FROM baselines'), { at: T0 + 30 * SEC, valid: 0 });
+  // 坏样本之后第一个有效样本只开新段（不出跨坏样本的速率），再下一个才出点，且带着中断标记。
+  ctx.store.ingest(MAC, [counter('rx', T0 + 40 * SEC, 100_000)]);
+  ctx.store.ingest(MAC, [counter('rx', T0 + 50 * SEC, 101_000)]);
+  assert.deepEqual(ctx.all('SELECT at, value, flag FROM raw ORDER BY at').map(r => [(r.at - T0) / SEC, r.value, r.flag]), [[20, 100, 0], [50, 100, 1]]);
+});
+
+test('delta: an explicit bucket reported again is corrected in place, not added; buckets roll up by sum, and a correction after rollup recomputes the bucket', t => {
+  const ctx = setup(t);
+  const bucket = (start, value) => delta('req', start + MIN, value, { bucketStartMs: start, bucketEndMs: start + MIN });
+  assert.equal(ctx.store.ingest(MAC, [bucket(T0, 5)]).accepted, 1);
+  assert.equal(ctx.store.ingest(MAC, [bucket(T0, 7)]).accepted, 1);
+  assert.equal(ctx.store.ingest(MAC, [bucket(T0, 7)]).duplicates, 1);
+  ctx.store.ingest(MAC, [bucket(T0 + MIN, 3), delta('req', T0 + 130 * SEC, 1)]);
+  assert.deepEqual(ctx.all('SELECT at, value, dur FROM raw ORDER BY at').map(r => [(r.at - T0) / SEC, r.value, r.dur / SEC]), [[0, 7, 60], [60, 3, 60], [120, 1, 10]]);
+  ctx.clock.t = T0 + 130 * SEC;
+  const raw = ctx.store.range({ seriesIds: ['mac/req'], from: T0, to: T0 + 130 * SEC }).series[0];
+  assert.deepEqual([raw.stats.sum, raw.stats.avg, raw.stats.avgBasis], [11, 11 / 3, 'sample']);
+  ctx.store.ingest(MAC, [delta('req', T0 + 180 * SEC, 0)]); // 第 4 个原始点：3 个点的上限下只能用 1m
+  ctx.clock.t = T0 + 10 * MIN;
+  ctx.store.maintain();
+  const rolled = () => ctx.store.range({ seriesIds: ['mac/req'], from: T0, to: T0 + 3 * MIN, maxPoints: 3 }).series[0];
+  assert.equal(rolled().resolution, '1m');
+  assert.deepEqual(rolled().points.map(p => p.value), [7, 3, 1]);
+  assert.equal(rolled().stats.sum, 11);
+  assert.equal(ctx.store.ingest(MAC, [bucket(T0 + MIN, 4)]).accepted, 1);
+  assert.deepEqual(rolled().points.map(p => p.value), [7, 4, 1]);
+  assert.deepEqual(ctx.get('SELECT sum, count FROM m1 WHERE start = ?', T0 + MIN), { sum: 4, count: 1 });
+});
+
+test('rollup writes buckets and the watermark in one transaction; a crash before pruning resumes cleanly and re-running a rollup never double counts', t => {
+  const ctx = setup(t);
+  feed(ctx, MAC, T0, T0 + 3 * HOUR, 10 * SEC, at => [gauge('cpu', at, Math.floor((at - T0) / MIN) % 60)]);
+  ctx.clock.t = T0 + 3 * HOUR;
+  // 汇总事务半路崩溃：桶与水位一起回滚。
+  const setMeta = ctx.store.setMeta;
+  ctx.store.setMeta = () => { throw new Error('crash'); };
+  assert.throws(() => ctx.store.rollup(), /crash/);
+  ctx.store.setMeta = setMeta;
+  assert.deepEqual([ctx.count('m1'), ctx.store.meta('w1', 0)], [0, 0]);
+  // 汇总提交后、裁剪前崩溃：重开后原始点一条不少，水位在，续跑只裁已汇总且过期的。
+  assert.deepEqual(ctx.store.rollup(), { m1Buckets: 179, m15Buckets: 11 });
+  ctx.reopen();
+  assert.equal(ctx.count('raw'), 1080);
+  assert.deepEqual([ctx.store.meta('w1'), ctx.store.meta('w15')], [T0 + 3 * HOUR - MIN, T0 + 2 * HOUR + 45 * MIN]);
+  const buckets = ctx.all('SELECT * FROM m1 ORDER BY series, start');
+  assert.ok(buckets.every(b => b.count === 6 && b.covered === MIN && b.sum === 6 * b.min && b.min === b.max));
+  const result = ctx.store.maintain();
+  assert.deepEqual(result.pruned, { rawPoints: 360, m1Buckets: 0, m15Buckets: 0 });
+  assert.equal(ctx.get('SELECT MIN(at) AS at FROM raw').at, T0 + HOUR);
+  assert.deepEqual(ctx.all('SELECT * FROM m1 ORDER BY series, start'), buckets);
+  // 水位丢了也只是按桶整体重算：值不变、不累加。
+  ctx.store.setMeta('w1', 0);
+  ctx.store.setMeta('w15', 0);
+  const m15 = ctx.all('SELECT * FROM m15 ORDER BY series, start');
+  ctx.store.rollup();
+  assert.deepEqual(ctx.all('SELECT * FROM m1 ORDER BY series, start'), buckets);
+  assert.deepEqual(ctx.all('SELECT * FROM m15 ORDER BY series, start'), m15);
+  assert.deepEqual(m15.map(b => b.count), Array(11).fill(90));
+  // 晚到的样本落进已汇总的分钟：重算那个桶；落在已裁掉的时段：丢弃。
+  const minute = T0 + 2 * HOUR + 30 * MIN;
+  assert.equal(ctx.store.ingest(MAC, [gauge('cpu', minute + 5 * SEC, 30)]).accepted, 1);
+  assert.deepEqual(ctx.get('SELECT count, max FROM m1 WHERE start = ?', minute), { count: 7, max: 30 });
+  assert.equal(ctx.get('SELECT count FROM m15 WHERE start = ?', minute).count, 91);
+  assert.equal(ctx.store.ingest(MAC, [gauge('cpu', T0 + 5 * SEC, 1)]).late, 1);
+});
+
+test('pruning cuts raw points at whole minutes and 1m buckets at whole 15 minutes, so a late point never rebuilds a bucket from a partly pruned finer level', t => {
+  const ctx = setup(t);
+  feed(ctx, MAC, T0, T0 + 3 * HOUR, 10 * SEC, at => [gauge('cpu', at, 1)], HOUR);
+  // 现在不在整分钟上：保留期的截断落在 T0 + 1h + 30s，裁剪退到整分钟 T0 + 1h。
+  ctx.clock.t = T0 + 3 * HOUR + 30 * SEC;
+  ctx.store.maintain();
+  assert.deepEqual([ctx.store.meta('rawFloor'), ctx.get('SELECT MIN(at) AS at FROM raw').at], [T0 + HOUR, T0 + HOUR]);
+  assert.equal(ctx.get('SELECT COUNT(*) AS n FROM raw WHERE at >= ? AND at < ?', T0 + HOUR, T0 + HOUR + MIN).n, 6);
+  const accepted = ctx.store.ingest(MAC, [gauge('cpu', T0 + HOUR + 45 * SEC, 9)]);
+  assert.equal(accepted.accepted, 1);
+  assert.deepEqual(ctx.get('SELECT count, max FROM m1 WHERE start = ?', T0 + HOUR), { count: 7, max: 9 });
+  assert.equal(ctx.get('SELECT count FROM m15 WHERE start = ?', T0 + HOUR).count, 91);
+  // 再早一分钟的原始点已裁掉：晚到的点不接收，完整的汇总桶不被残缺重算。
+  assert.equal(ctx.store.ingest(MAC, [gauge('cpu', T0 + HOUR - 15 * SEC, 9)]).late, 1);
+  assert.deepEqual(ctx.get('SELECT count, max FROM m1 WHERE start = ?', T0 + HOUR - MIN), { count: 6, max: 1 });
+
+  // 1 分钟桶保留 1 小时：截断 T0 + 2h + 0m30s 退到整 15 分钟 T0 + 2h，留下的每个 15 分钟都有完整的 15 个 1 分钟桶。
+  ctx.store.applyRetention({ rawRetentionHours: 1, m1RetentionHours: 1 });
+  assert.deepEqual([ctx.store.meta('m1Floor'), ctx.get('SELECT MIN(start) AS start FROM m1').start], [T0 + 2 * HOUR, T0 + 2 * HOUR]);
+  assert.equal(ctx.get('SELECT COUNT(*) AS n FROM m1 WHERE start >= ? AND start < ?', T0 + 2 * HOUR, T0 + 2 * HOUR + 15 * MIN).n, 15);
+});
+
+test('after a source stops, expired rows are still rolled up and pruned on schedule', t => {
+  const ctx = setup(t);
+  feed(ctx, MAC, T0, T0 + HOUR, 10 * SEC, at => [gauge('cpu', at, 1)], 10 * MIN);
+  ctx.clock.t = T0 + HOUR;
+  ctx.store.maintain();
+  ctx.clock.t = T0 + 3 * DAY;
+  ctx.store.maintain();
+  assert.deepEqual([ctx.count('raw'), ctx.count('m1'), ctx.count('m15')], [0, 0, 4]);
+  assert.equal(ctx.get('SELECT SUM(count) AS n FROM m15').n, 360);
+  const describe = ctx.store.describe();
+  assert.deepEqual(describe.series[0].resolutions, ['15m']);
+  assert.deepEqual([describe.series[0].earliestAt, describe.series[0].latestAt], [T0, T0 + HOUR]);
+  ctx.clock.t = T0 + 32 * DAY;
+  ctx.store.maintain();
+  assert.equal(ctx.count('m15'), 0);
+});
+
+test('capacity: new series past maxSeries are refused and recorded; past maxBytes the oldest data goes first and overBudget is set', t => {
+  const ctx = setup(t, { maxSeries: 2 });
+  const batch = at => ['a', 'b', 'c'].map(id => gauge(id, at, 1));
+  const first = ctx.store.ingest(MAC, batch(T0 + 10 * SEC));
+  assert.deepEqual([first.accepted, first.rejected, first.errors], [2, 1, [{ seriesId: 'c', code: 'max_series' }]]);
+  assert.equal(ctx.store.ingest(MAC, batch(T0 + 20 * SEC)).accepted, 2);
+  const storage = ctx.store.storage();
+  assert.deepEqual([storage.budget.seriesCount, storage.budget.maxSeries], [2, 2]);
+  assert.match(storage.budget.lastError, /max_series/);
+  assert.match(storage.sources[0].lastError, /max_series/);
+  assert.equal(ctx.count('series'), 2);
+
+  // 按主库加 WAL 的真实文件字节裁剪，并用 incremental_vacuum 真正缩小文件。
+  const big = setup(t, { maxBytes: 256 * 1024 });
+  const ids = Array.from({ length: 20 }, (_, i) => `s${i}`);
+  feed(big, MAC, T0, T0 + 2 * HOUR, 10 * SEC, at => ids.map(id => gauge(id, at, at % 97)));
+  big.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  const before = big.store.storage(), path = before.path;
+  assert.ok(fileBytes(path) > 256 * 1024);
+  const { budget } = big.store.maintain();
+  assert.deepEqual([budget.overBudget, budget.deleted > 0], [false, true]);
+  // 报告的是写完状态、截断 WAL 之后的最终落盘字节。
+  assert.deepEqual([budget.bytes, statSync(`${path}-wal`).size], [fileBytes(path), 0]);
+  assert.ok(fileBytes(path) <= 256 * 1024, String(fileBytes(path)));
+  assert.ok(statSync(path).size < before.dbBytes);
+  const after = big.store.storage();
+  assert.deepEqual([after.budget.overBudget, after.budget.maxBytes], [false, 256 * 1024]);
+  assert.match(after.budget.lastError, /over_budget/);
+  assert.ok(after.windows.raw.earliestAt > before.windows.raw.earliestAt);
+  assert.equal(after.windows.raw.latestAt, before.windows.raw.latestAt);
+  assert.equal(big.store.ingest(MAC, ids.map(id => gauge(id, T0 + 2 * HOUR, 1))).accepted, 20);
+
+  // 历史删光了文件仍超预算：保持 overBudget，拒收新写入。
+  const tiny = setup(t, { maxBytes: 4096 });
+  tiny.store.ingest(MAC, [gauge('cpu', T0 + 10 * SEC, 1)]);
+  assert.equal(tiny.store.maintain().budget.overBudget, true);
+  assert.deepEqual([tiny.count('raw'), tiny.store.storage().budget.overBudget], [0, true]);
+  assert.match(tiny.store.status.lastError, /仍超出预算，暂停写入/);
+  assert.match(tiny.store.maintain().budget.overBudget && tiny.store.status.lastError, /已无可删的历史/);
+  const refused = tiny.store.ingest(MAC, [gauge('cpu', T0 + 20 * SEC, 1)]);
+  assert.deepEqual([refused.accepted, refused.errors], [0, [{ seriesId: 'cpu', code: 'over_budget' }]]);
+  assert.equal(tiny.count('raw'), 0);
+  // 超预算期间预览缓存也不扩。
+  tiny.store.refreshPreviews();
+  assert.equal(tiny.count('previews'), 0);
+  const final = tiny.store.maintain().budget;
+  assert.deepEqual([final.overBudget, final.bytes, tiny.store.status.overBudget], [true, fileBytes(tiny.store.path), true]);
+});
+
+test('range picks raw, 1m or 15m from the window and maxPoints, reports gaps and coverage, gives P95 only at raw precision, and bounds queries', t => {
+  const ctx = setup(t);
+  const SLOW = { ...MAC, intervalSeconds: 60 };
+  const outage = [T0 + 30 * HOUR, T0 + 32 * HOUR];
+  feed(ctx, SLOW, T0, T0 + 3 * DAY, MIN, at => (at >= outage[0] && at < outage[1] ? [] : [gauge('cpu', at, (at / MIN) % 10)]), HOUR);
+  const now = ctx.clock.t = T0 + 3 * DAY;
+  ctx.store.maintain();
+  const query = (from, extra = {}) => ctx.store.range({ seriesIds: ['mac/cpu'], from, to: now, ...extra }).series[0];
+  const hour = query(now - HOUR);
+  assert.deepEqual([hour.resolution, hour.points.length, hour.stats.p95Basis, hour.stats.p95], ['raw', 60, 'raw_samples', 9]);
+  const six = query(now - 6 * HOUR);
+  assert.deepEqual([six.resolution, six.points.length, six.stats.p95, six.stats.p95Basis, six.stats.min, six.stats.max], ['1m', 360, null, 'unavailable_at_rollup', 0, 9]);
+  assert.equal(six.coverageRatio, 1);
+  assert.deepEqual(six.gaps, []);
+  const all = query(T0);
+  assert.deepEqual([all.resolution, all.stepMs, all.points.length], ['15m', 15 * MIN, 280]);
+  // 恢复后的第一个 15 分钟桶里那个点记着前面的中断，桶内标记单独上报。
+  assert.deepEqual(all.gaps, [{ from: outage[0], to: outage[1], reason: 'no_data' }, { from: outage[1], to: outage[1] + 15 * MIN, reason: 'interrupted' }]);
+  assert.deepEqual([all.effectiveFrom, all.effectiveTo], [T0, now]);
+  assert.ok(all.coverageRatio > 0.95 && all.coverageRatio < 0.99, String(all.coverageRatio));
+  assert.deepEqual([all.stats.p95, all.stats.p95Basis, all.stats.avgBasis], [null, 'unavailable_at_rollup', 'duration']);
+  assert.equal(query(now - HOUR, { maxPoints: 30 }).resolution, '15m');
+  assert.equal(query(now - HOUR, { maxPoints: 60 }).resolution, 'raw');
+  // 对齐后的桶数也不能超：[now − 6h − 30s, now − 30s) 对齐到分钟是 361 个桶。
+  const shifted = (maxPoints) => ctx.store.range({ seriesIds: ['mac/cpu'], from: now - 6 * HOUR - 30 * SEC, to: now - 30 * SEC, maxPoints }).series[0];
+  assert.deepEqual([shifted(360).resolution, shifted(360).points.length], ['15m', 25]);
+  const minute = shifted(361);
+  assert.deepEqual([minute.resolution, minute.points.length, minute.effectiveFrom, minute.effectiveTo], ['1m', 361, now - 6 * HOUR - MIN, now]);
+  assert.equal(minute.coverageRatio, minute.points.reduce((sum, p) => sum + p.coveredMs, 0) / (minute.effectiveTo - minute.effectiveFrom));
+  // 未汇总的最近几分钟由原始点现算，1m 结果一直接到现在。
+  assert.equal(six.points.at(-1).at, now - MIN);
+  const both = ctx.store.range({ seriesIds: ['mac/cpu', 'mac/nope'], from: now - HOUR, to: now });
+  assert.deepEqual([both.series.length, both.missing], [1, ['mac/nope']]);
+  valid('range', both);
+  assert.throws(() => ctx.store.range({ seriesIds: ['mac/cpu'], from: now, to: now }), { code: 'invalid_input' });
+  assert.throws(() => ctx.store.range({ seriesIds: ['mac/cpu'], from: now - 401 * DAY, to: now }), { code: 'invalid_input' });
+  assert.throws(() => ctx.store.range({ seriesIds: Array.from({ length: 51 }, (_, i) => `x/${i}`), from: now - HOUR, to: now }), { code: 'invalid_input' });
+  assert.throws(() => ctx.store.range({ seriesIds: ['mac/cpu'], from: now - 30 * DAY, to: now, maxPoints: 100 }), { code: 'too_many_points' });
+});
+
+test('range never returns more than maxPoints: raw is counted for real, so samples denser than declared fall back to 1m', t => {
+  const ctx = setup(t);
+  const DECLARED = { ...MAC, intervalSeconds: 60 };
+  feed(ctx, DECLARED, T0, T0 + HOUR, 10 * SEC, at => [gauge('cpu', at, 1)]);
+  const now = ctx.clock.t = T0 + HOUR;
+  const query = maxPoints => ctx.store.range({ seriesIds: ['mac/cpu'], from: now - HOUR, to: now, maxPoints }).series[0];
+  assert.deepEqual([query(100).resolution, query(100).points.length], ['1m', 60]);
+  assert.deepEqual([query(360).resolution, query(360).points.length], ['raw', 360]);
+  for (const maxPoints of [4, 59, 60, 359, 360]) assert.ok(query(maxPoints).points.length <= maxPoints, String(maxPoints));
+});
+
+test('rolled-up buckets keep interruptions and counter resets inside them, and range reports them as gaps of the bucket', t => {
+  const ctx = setup(t);
+  for (let at = T0; at < T0 + 10 * MIN; at += 10 * SEC) {
+    ctx.clock.t = at;
+    const skip = at === T0 + 2 * MIN + 10 * SEC || at === T0 + 2 * MIN + 20 * SEC;
+    const value = at < T0 + 5 * MIN + 20 * SEC ? (at - T0) / SEC : (at - T0) / SEC - 300; // 5:20 起计数回退
+    ctx.store.ingest(MAC, [...(skip ? [] : [gauge('cpu', at, 1)]), counter('rx', at, value)]);
+  }
+  ctx.clock.t = T0 + 15 * MIN;
+  const raw = ctx.store.range({ seriesIds: ['mac/cpu', 'mac/rx'], from: T0, to: T0 + 9 * MIN + 55 * SEC }).series;
+  assert.deepEqual(raw[0].gaps, [{ from: T0 + 2 * MIN, to: T0 + 2 * MIN + 10 * SEC, reason: 'no_data' }]);
+  assert.deepEqual(raw[1].gaps, [{ from: T0 + 5 * MIN + 10 * SEC, to: T0 + 5 * MIN + 20 * SEC, reason: 'reset' }]);
+  ctx.store.maintain();
+  assert.deepEqual(ctx.all('SELECT start, gaps, resets FROM m1 WHERE gaps > 0 OR resets > 0 ORDER BY start'), [{ start: T0 + 2 * MIN, gaps: 1, resets: 0 }, { start: T0 + 5 * MIN, gaps: 0, resets: 1 }]);
+  const [cpu, rx] = ctx.store.range({ seriesIds: ['mac/cpu', 'mac/rx'], from: T0 + 30 * SEC, to: T0 + 15 * MIN, maxPoints: 15 }).series;
+  assert.deepEqual([cpu.resolution, cpu.effectiveFrom, cpu.effectiveTo], ['1m', T0, T0 + 15 * MIN]);
+  assert.deepEqual(cpu.gaps, [{ from: T0 + 2 * MIN, to: T0 + 3 * MIN, reason: 'interrupted' }, { from: T0 + 10 * MIN, to: T0 + 15 * MIN, reason: 'no_data' }]);
+  assert.deepEqual(rx.gaps, [{ from: T0 + 5 * MIN, to: T0 + 6 * MIN, reason: 'reset' }, { from: T0 + 10 * MIN, to: T0 + 15 * MIN, reason: 'no_data' }]);
+  assert.equal(cpu.coverageRatio, cpu.points.reduce((sum, p) => sum + p.coveredMs, 0) / (15 * MIN));
+  // 再汇总进 15 分钟桶，标记不丢。
+  ctx.clock.t = T0 + 30 * MIN;
+  ctx.store.maintain();
+  assert.deepEqual(ctx.all('SELECT gaps, resets FROM m15 ORDER BY series'), [{ gaps: 1, resets: 0 }, { gaps: 0, resets: 1 }]);
+  const coarse = ctx.store.range({ seriesIds: ['mac/rx'], from: T0, to: T0 + 15 * MIN, maxPoints: 1 }).series[0];
+  assert.deepEqual([coarse.resolution, coarse.gaps], ['15m', [{ from: T0, to: T0 + 15 * MIN, reason: 'reset' }]]);
+});
+
+test('range only refuses when a series really has to fall back to 15m and that is still too many points', t => {
+  const ctx = setup(t);
+  const now = ctx.clock.t = T0 + 3 * HOUR;
+  for (const ago of [80, 40, 10]) ctx.store.ingest(MAC, [gauge('cpu', now - ago * MIN, ago)]);
+  // 90 分钟窗口对齐到 15 分钟是 6 个桶，超过 5；但原始点只有 3 个，用 raw 就够。
+  const sparse = ctx.store.range({ seriesIds: ['mac/cpu'], from: now - 90 * MIN, to: now, maxPoints: 5 }).series[0];
+  assert.deepEqual([sparse.resolution, sparse.points.map(p => p.value)], ['raw', [80, 40, 10]]);
+  assert.throws(() => ctx.store.range({ seriesIds: ['mac/cpu'], from: now - 30 * DAY, to: now, maxPoints: 100 }), { code: 'too_many_points' });
+});
+
+test('bucket markers are reported even right after an empty bucket, and the open bucket is read only up to effectiveTo', t => {
+  const ctx = setup(t);
+  for (let at = T0; at < T0 + 5 * MIN + 30 * SEC; at += 10 * SEC) {
+    ctx.clock.t = at;
+    const batch = [gauge('cpu', at, 1)];
+    if (at < T0 + 3 * MIN) batch.push(counter('rx', at, (at - T0) / SEC + 1000));
+    else if (at >= T0 + 4 * MIN) batch.push(counter('rx', at, (at - T0) / SEC)); // 第 3 分钟没采到，回来时计数已回退
+    ctx.store.ingest(MAC, batch);
+  }
+  ctx.clock.t = T0 + 5 * MIN + 30 * SEC;
+  ctx.store.ingest(MAC, [gauge('cpu', T0 + 5 * MIN + 50 * SEC, 99)]); // 时钟偏快的来源：时间戳在现在之后
+  ctx.store.maintain();
+  const [cpu, rx] = ctx.store.range({ seriesIds: ['mac/cpu', 'mac/rx'], from: T0, to: T0 + 10 * MIN, maxPoints: 10 }).series;
+  assert.deepEqual([rx.resolution, rx.gaps], ['1m', [{ from: T0 + 3 * MIN, to: T0 + 4 * MIN, reason: 'no_data' }, { from: T0 + 4 * MIN, to: T0 + 5 * MIN, reason: 'reset' }]]);
+  assert.deepEqual([cpu.resolution, cpu.effectiveTo, cpu.points.at(-1).at, cpu.points.at(-1).count, cpu.points.at(-1).max, cpu.stats.count], ['1m', T0 + 5 * MIN + 30 * SEC, T0 + 5 * MIN, 3, 1, 33]);
+});
+
+test('global series IDs encode source and series reversibly, so slashes in either never collide', t => {
+  const ctx = setup(t);
+  ctx.store.ingest({ ...MAC, sourceId: 'a/b', objectId: 'x' }, [gauge('c', T0 + 10 * SEC, 1)]);
+  ctx.store.ingest({ ...MAC, sourceId: 'a', objectId: 'y' }, [gauge('b/c', T0 + 10 * SEC, 2)]);
+  const ids = ctx.store.describe().series.map(s => s.seriesId);
+  assert.deepEqual(ids, ['a%2Fb/c', 'a/b%2Fc']);
+  assert.deepEqual(ids.map(decodeSeriesId), [{ sourceId: 'a/b', seriesId: 'c' }, { sourceId: 'a', seriesId: 'b/c' }]);
+  assert.equal(encodeSeriesId('100%/x', 'y%2F'), '100%25%2Fx/y%252F');
+  assert.deepEqual(decodeSeriesId(encodeSeriesId('100%/x', 'y%2F')), { sourceId: '100%/x', seriesId: 'y%2F' });
+  ctx.clock.t = T0 + 20 * SEC;
+  const range = ctx.store.range({ seriesIds: [...ids, 'a/b/c', '%E0/x'], from: T0, to: T0 + 20 * SEC });
+  assert.deepEqual(range.series.map(s => [s.seriesId, s.points[0].value]), [['a%2Fb/c', 1], ['a/b%2Fc', 2]]);
+  assert.deepEqual(range.missing, ['a/b/c', '%E0/x']);
+  ctx.store.refreshPreviews();
+  assert.deepEqual(ctx.store.record({ name: 'x', machineName: 'm' }).previews.items.map(i => i.seriesId), ['a%2Fb/c', 'a/b%2Fc']);
+});
+
+test('describe pages through the catalog and filters by source and object', t => {
+  const ctx = setup(t);
+  ctx.store.ingest(MAC, ['a', 'b', 'c'].map(id => gauge(id, T0 + SEC, 1, { group: 'cpu', overview: id === 'a' })));
+  ctx.store.ingest(NAS, [counter('disk', T0 + SEC, 5)]);
+  const first = ctx.store.describe({ limit: 2 });
+  valid('describe', first);
+  assert.deepEqual(first.series.map(s => s.seriesId), ['mac/a', 'mac/b']);
+  const second = ctx.store.describe({ limit: 2, cursor: first.nextCursor });
+  assert.deepEqual([second.series.map(s => s.seriesId), second.nextCursor], [['mac/c', 'nas/disk'], null]);
+  assert.deepEqual(ctx.store.describe({ objectId: 'nas-1' }).series.map(s => [s.seriesId, s.kind, s.resolutions, s.earliestAt]), [['nas/disk', 'counter', [], null]]);
+  assert.deepEqual(ctx.store.describe({ sourceId: 'mac' }).series.map(s => [s.overview, s.group, s.expectedIntervalMs]), [[true, 'cpu', 10 * SEC], [false, 'cpu', 10 * SEC], [false, 'cpu', 10 * SEC]]);
+  assert.throws(() => ctx.store.describe({ cursor: 'x' }), { code: 'invalid_input' });
+});
+
+test('storage reports the real absolute path, file, WAL and SHM bytes, reclaimable freelist bytes, windows and per-source estimates', t => {
+  const ctx = setup(t);
+  feed(ctx, MAC, T0, T0 + 3 * HOUR, 10 * SEC, at => [gauge('cpu', at, 1), counter('rx', at, at)], HOUR);
+  feed(ctx, NAS, T0 + 3 * HOUR, T0 + 3 * HOUR + 10 * MIN, 10 * SEC, at => [gauge('disk', at, 1)]);
+  ctx.store.maintain();
+  const storage = ctx.store.storage();
+  valid('storage', storage);
+  assert.ok(isAbsolute(storage.path));
+  assert.equal(storage.path, join(ctx.dir, 'metrics.sqlite'));
+  assert.equal(storage.dbBytes, statSync(storage.path).size);
+  assert.equal(storage.walBytes, statSync(`${storage.path}-wal`).size);
+  assert.equal(storage.shmBytes, statSync(`${storage.path}-shm`).size);
+  assert.equal(storage.totalBytes, storage.dbBytes + storage.walBytes + storage.shmBytes);
+  const pages = ctx.get('PRAGMA page_size').page_size, freelist = ctx.get('PRAGMA freelist_count').freelist_count;
+  assert.equal(storage.reclaimableBytes, pages * freelist);
+  assert.deepEqual(storage.retention, { rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30 });
+  assert.deepEqual([storage.windows.raw.retentionMs, storage.windows.m1.earliestAt, storage.windows.m15.earliestAt], [2 * HOUR, T0, T0]);
+  const [mac, nas] = storage.sources;
+  assert.deepEqual([mac.sourceId, mac.sourceName, mac.seriesCount, mac.earliestAt, nas.sourceId, nas.rawPoints, nas.m1Buckets], ['mac', 'Mac Studio', 2, T0, 'nas', 60, 8]);
+  assert.equal(mac.rawPoints, ctx.get("SELECT COUNT(*) AS n FROM raw JOIN series s ON s.id = raw.series WHERE s.source_id = 'mac'").n);
+  assert.ok(mac.estimatedBytes > nas.estimatedBytes && nas.estimatedBytes > 0);
+  assert.ok(mac.estimatedBytes + nas.estimatedBytes <= storage.usedBytes);
+  assert.deepEqual([mac.lastWriteAt, nas.lastWriteAt], [T0 + 3 * HOUR - 10 * SEC, T0 + 3 * HOUR + 10 * MIN - 10 * SEC]);
+});
+
+test('preview-retention counts exactly what apply-retention deletes; apply is idempotent and invalid retention is refused', t => {
+  const ctx = setup(t);
+  feed(ctx, MAC, T0, T0 + 3 * HOUR, 10 * SEC, at => [gauge('cpu', at, 1)], HOUR);
+  ctx.clock.t = T0 + 3 * HOUR;
+  ctx.store.maintain();
+  const raw = ctx.count('raw');
+  const preview = ctx.store.previewRetention({ rawRetentionHours: 1, m1RetentionHours: 2 });
+  valid('preview-retention', preview);
+  const now = ctx.clock.t;
+  assert.deepEqual(preview.cutoffs, { raw: now - HOUR, m1: now - 2 * HOUR, m15: now - 30 * DAY });
+  assert.equal(preview.earliestKeptAt, now - 30 * DAY);
+  assert.deepEqual(preview.affected, { rawPoints: 360, m1Buckets: 60, m15Buckets: 0 });
+  assert.deepEqual(preview.sources, [{ sourceId: 'mac', sourceName: 'Mac Studio', rawPoints: 360, m1Buckets: 60, m15Buckets: 0 }]);
+  assert.equal(ctx.count('raw'), raw);
+  const applied = ctx.store.applyRetention({ rawRetentionHours: 1, m1RetentionHours: 2 });
+  valid('apply-retention', applied);
+  assert.deepEqual(applied.deleted, preview.affected);
+  assert.deepEqual(applied.retention, { rawRetentionHours: 1, m1RetentionHours: 2, m15RetentionDays: 30 });
+  assert.equal(applied.after.walBytes, 0);
+  assert.ok(applied.after.reclaimableBytes >= applied.before.reclaimableBytes);
+  assert.deepEqual(ctx.store.applyRetention({ rawRetentionHours: 1, m1RetentionHours: 2 }).deleted, { rawPoints: 0, m1Buckets: 0, m15Buckets: 0 });
+  assert.equal(ctx.store.storage().retention.rawRetentionHours, 1);
+  assert.throws(() => ctx.store.previewRetention({ rawRetentionHours: 3 }), { code: 'invalid_input' });
+  assert.throws(() => ctx.store.applyRetention({ m15RetentionDays: 0 }), { code: 'invalid_input' });
+});
+
+test('preview-retention also counts buckets apply-retention rolls up and deletes at once; the applied policy is persisted only on commit and survives a restart', t => {
+  const ctx = setup(t);
+  // 一直没跑过维护：应用时先从原始点汇总出 1 分钟桶，其中早于新保留期的随即被删，预演须一并算上。
+  feed(ctx, MAC, T0, T0 + 3 * HOUR, 10 * SEC, at => [gauge('cpu', at, 1)]);
+  ctx.clock.t = T0 + 3 * HOUR;
+  const proposal = { rawRetentionHours: 1, m1RetentionHours: 2 };
+  const preview = ctx.store.previewRetention(proposal);
+  assert.deepEqual(preview.affected, { rawPoints: 720, m1Buckets: 60, m15Buckets: 0 });
+  assert.deepEqual([ctx.count('m1'), ctx.store.meta('w1', 0)], [0, 0]);
+  // 事务半路失败：策略表、数据与内存里的策略都不变。
+  const setMeta = ctx.store.setMeta;
+  ctx.store.setMeta = () => { throw new Error('crash'); };
+  assert.throws(() => ctx.store.applyRetention(proposal), /crash/);
+  ctx.store.setMeta = setMeta;
+  assert.deepEqual([ctx.count('retention_policy'), ctx.count('raw'), ctx.count('m1'), ctx.store.storage().retention.rawRetentionHours], [0, 1080, 0, 2]);
+  const applied = ctx.store.applyRetention(proposal);
+  assert.deepEqual(applied.deleted, preview.affected);
+  // 重开（配置给的是默认值）：以持久化的策略为准。
+  ctx.store.close();
+  const reopened = openStore({ stateDir: ctx.dir, config: { rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30 }, now: () => ctx.clock.t });
+  ctx.store = reopened;
+  assert.deepEqual(reopened.storage().retention, { rawRetentionHours: 1, m1RetentionHours: 2, m15RetentionDays: 30 });
+  assert.deepEqual(reopened.previewRetention({}).affected, { rawPoints: 0, m1Buckets: 0, m15Buckets: 0 });
+});
+
+test('purge-source clears raw points, whole expired buckets, baselines and preview cache before a fixed cutoff, is idempotent and keeps other sources', t => {
+  const ctx = setup(t);
+  feed(ctx, MAC, T0, T0 + 3 * HOUR, 10 * SEC, at => [gauge('cpu', at, 1, { overview: true }), counter('rx', at, at / 1000)], HOUR);
+  feed(ctx, NAS, T0, T0 + 10 * MIN, 10 * SEC, at => [gauge('disk', at, 2)]);
+  ctx.clock.t = T0 + 3 * HOUR;
+  ctx.store.maintain();
+  ctx.store.refreshPreviews();
+  const nasBefore = ctx.all("SELECT * FROM raw JOIN series s ON s.id = raw.series WHERE s.source_id = 'nas'").length;
+  const beforeAt = ctx.clock.t - HOUR - 30 * SEC;
+  const keptRaw = ctx.get("SELECT COUNT(*) AS n FROM raw WHERE series IN (SELECT id FROM series WHERE source_id = 'mac') AND at >= ?", beforeAt).n;
+  const result = ctx.store.purgeSource({ sourceId: 'mac', beforeAt });
+  valid('purge-source', result);
+  const mac = "series IN (SELECT id FROM series WHERE source_id = 'mac')";
+  assert.equal(ctx.get(`SELECT COUNT(*) AS n FROM raw WHERE ${mac} AND at < ?`, beforeAt).n, 0);
+  assert.equal(ctx.get(`SELECT COUNT(*) AS n FROM m1 WHERE ${mac} AND start < ?`, beforeAt - 30 * SEC).n, 0);
+  // 跨截止时刻的 1 分钟桶与 15 分钟桶整桶保留、不重算；它们之前的数据各档都已清除。
+  assert.deepEqual(ctx.all(`SELECT count FROM m1 WHERE ${mac} AND start = ?`, beforeAt - 30 * SEC).map(r => r.count), [6, 6]);
+  const effective = beforeAt - 14 * MIN - 30 * SEC;
+  assert.equal(result.effectiveBeforeAt, effective);
+  assert.deepEqual(ctx.all(`SELECT start, count FROM m15 WHERE ${mac} AND start < ?`, beforeAt), [{ start: effective, count: 90 }, { start: effective, count: 90 }]);
+  for (const [table, column] of [['raw', 'at'], ['m1', 'start'], ['m15', 'start']]) assert.equal(ctx.get(`SELECT COUNT(*) AS n FROM ${table} WHERE ${mac} AND ${column} < ?`, effective).n, 0, table);
+  assert.equal(ctx.get(`SELECT COUNT(*) AS n FROM raw WHERE ${mac} AND at >= ?`, beforeAt).n, keptRaw);
+  assert.equal(result.deleted.previews, 1);
+  assert.deepEqual(ctx.all('SELECT source_id FROM previews').map(r => r.source_id), ['nas']);
+  assert.equal(result.deletedPoints, result.deleted.rawPoints + result.deleted.m1Buckets + result.deleted.m15Buckets);
+  assert.ok(result.deleted.rawPoints > 0 && result.deleted.m15Buckets > 0 && result.deleted.baselines === 0);
+  assert.equal(result.reclaimableBytes, result.after.reclaimableBytes);
+  assert.ok(result.after.reclaimableBytes > result.before.reclaimableBytes);
+  assert.equal(ctx.all("SELECT * FROM raw JOIN series s ON s.id = raw.series WHERE s.source_id = 'nas'").length, nasBefore);
+  const again = ctx.store.purgeSource({ sourceId: 'mac', beforeAt });
+  assert.deepEqual(again.deleted, { rawPoints: 0, m1Buckets: 0, m15Buckets: 0, baselines: 0, previews: 0, series: 0 });
+  // 截止之前迟到的样本不再写入，之后的照常。
+  const late = ctx.store.ingest(MAC, [gauge('cpu', beforeAt - 10 * SEC, 9)]);
+  assert.deepEqual([late.rejected, late.errors[0].code], [1, 'purged']);
+  assert.equal(ctx.store.ingest(MAC, [gauge('cpu', ctx.clock.t + 10 * SEC, 9)]).accepted, 1);
+  // 清到现在：基线随之删除，没有数据的序列移出目录。
+  ctx.clock.t += 20 * SEC;
+  const all = ctx.store.purgeSource({ sourceId: 'mac', beforeAt: ctx.clock.t });
+  assert.deepEqual([all.deleted.baselines, all.deleted.series], [1, 2]);
+  assert.deepEqual(ctx.store.describe({ sourceId: 'mac' }).series, []);
+  assert.throws(() => ctx.store.purgeSource({ sourceId: 'mac', beforeAt: ctx.clock.t + 1 }), { code: 'invalid_input' });
+  assert.throws(() => ctx.store.purgeSource({ sourceId: 'ghost', beforeAt: T0 }), { code: 'not_found' });
+});
+
+test('after purge-source, late points into a minute or 15 minutes whose finer level that source no longer has in full do not rebuild the kept boundary buckets', t => {
+  const ctx = setup(t);
+  feed(ctx, MAC, T0, T0 + 3 * HOUR, 10 * SEC, at => [gauge('cpu', at, 1)], HOUR);
+  ctx.clock.t = T0 + 3 * HOUR;
+  ctx.store.maintain();
+  const beforeAt = T0 + HOUR + 46 * MIN + 30 * SEC;
+  ctx.store.purgeSource({ sourceId: 'mac', beforeAt });
+  const m1 = start => ctx.get('SELECT count, max FROM m1 WHERE start = ?', start), m15 = start => ctx.get('SELECT count, max FROM m15 WHERE start = ?', start);
+  assert.deepEqual([m1(T0 + HOUR + 46 * MIN), m15(T0 + HOUR + 45 * MIN)], [{ count: 6, max: 1 }, { count: 90, max: 1 }]);
+  // 跨界的那一分钟原始点已不完整；跨界的那 15 分钟里 1 分钟桶已不完整：落进去的晚到点都不收。
+  assert.equal(ctx.store.ingest(MAC, [gauge('cpu', beforeAt + 5 * SEC, 9)]).late, 1);
+  assert.equal(ctx.store.ingest(MAC, [gauge('cpu', T0 + HOUR + 50 * MIN + 5 * SEC, 9)]).late, 1);
+  assert.deepEqual([m1(T0 + HOUR + 46 * MIN), m1(T0 + HOUR + 50 * MIN), m15(T0 + HOUR + 45 * MIN)], [{ count: 6, max: 1 }, { count: 6, max: 1 }, { count: 90, max: 1 }]);
+  // 跨界的 15 分钟之后细档完整，照常重算。
+  assert.equal(ctx.store.ingest(MAC, [gauge('cpu', T0 + 2 * HOUR + 5 * SEC, 9)]).accepted, 1);
+  assert.deepEqual([m1(T0 + 2 * HOUR), m15(T0 + 2 * HOUR)], [{ count: 7, max: 9 }, { count: 91, max: 9 }]);
+});
+
+test('purge-source never rebuilds a boundary bucket from an already pruned finer level, so observations at or after beforeAt survive', t => {
+  const ctx = setup(t);
+  feed(ctx, { ...MAC, intervalSeconds: 60 }, T0, T0 + HOUR, MIN, at => [gauge('cpu', at, 1)]);
+  ctx.clock.t = T0 + 3 * DAY;
+  ctx.store.maintain();
+  assert.deepEqual([ctx.count('raw'), ctx.count('m1'), ctx.count('m15')], [0, 0, 4]);
+  const beforeAt = T0 + 5 * MIN + 30 * SEC;
+  const result = ctx.store.purgeSource({ sourceId: 'mac', beforeAt });
+  assert.deepEqual([result.deletedPoints, result.effectiveBeforeAt], [0, T0]);
+  assert.deepEqual(ctx.all('SELECT start, count FROM m15 ORDER BY start').map(r => [r.start - T0, r.count]), [[0, 15], [15 * MIN, 15], [30 * MIN, 15], [45 * MIN, 15]]);
+  assert.equal(ctx.store.range({ seriesIds: ['mac/cpu'], from: T0, to: T0 + HOUR }).series[0].stats.count, 60);
+});
+
+test('previews: up to two preferred series per object with 24 rounded values, degrading step by step and never over 2048 bytes', t => {
+  const object = (objectId, n, name = 'x') => ({ objectId, series: Array.from({ length: n }, (_, i) => ({
+    seriesId: `${objectId}/s${i}`, name: `${name}${i}`, unit: '%', overview: i === n - 1, start: T0, stepMs: MIN,
+    values: Array.from({ length: 24 }, (_, k) => (k === 3 ? null : 12.345678 + k)),
+  })) });
+  const small = buildPreviews([object('b', 3), object('a', 3)]);
+  assert.equal(small.level, 'full');
+  assert.deepEqual(small.items.map(i => i.seriesId), ['a/s2', 'a/s0', 'b/s2', 'b/s0']);
+  assert.deepEqual(small.items[0].values.slice(0, 5), [12.35, 13.35, 14.35, null, 16.35]);
+  assert.deepEqual([small.items[0].start, small.items[0].stepMs, small.items[0].values.length], [T0, MIN, 24]);
+  assert.deepEqual([compactValue(123456.7), compactValue(-0.0000123456), compactValue(Number.NaN), Object.is(compactValue(-0), 0)], [123500, -0.00001235, null, true]);
+  const trimmed = buildPreviews(Array.from({ length: 5 }, (_, i) => object(`o${i}`, 2)));
+  assert.equal(trimmed.level, 'secondary_trimmed');
+  assert.equal(trimmed.items.length, 5);
+  const reduced = buildPreviews(Array.from({ length: 9 }, (_, i) => object(`o${i}`, 2)));
+  assert.equal(reduced.level, 'points_reduced');
+  assert.equal(reduced.items[0].start, T0 + (24 - reduced.items[0].values.length) * MIN);
+  const many = buildPreviews(Array.from({ length: 300 }, (_, i) => object(`object-${i}`, 3, '很长的指标名称'.repeat(4))));
+  assert.equal(many.level, 'reference_only');
+  assert.ok(many.omittedObjects > 0 && many.items.length + many.omittedObjects === 300);
+  assert.equal(many.items[0].values, undefined);
+  for (let n = 0; n <= 300; n += 7) assert.ok(previewBytes(buildPreviews(Array.from({ length: n }, (_, i) => object(`o-${i}`, 3, '名'.repeat(40))))) <= PREVIEW_MAX_BYTES, String(n));
+
+  // 存储侧：预览缓存按来源取首选序列最近 24 分钟，记录 spec 合乎协议。
+  const ctx = setup(t);
+  feed(ctx, MAC, T0, T0 + HOUR, 10 * SEC, at => [gauge('cpu', at, 50, { overview: true }), gauge('mem', at, 70), gauge('swap', at, 1)]);
+  for (let i = 0; i < 60; i++) ctx.store.ingest({ ...NAS, sourceId: `nas-${i}`, objectId: `nas-${i}` }, [gauge('disk', T0 + HOUR - 10 * SEC, i)]);
+  ctx.clock.t = T0 + HOUR;
+  ctx.store.refreshPreviews();
+  const record = ctx.store.record({ name: '观测存储', machineName: 'Mac Studio' });
+  assert.equal(pointProblem(SERIES.spec, record, 'spec'), null);
+  assert.deepEqual([record.sourceCount, record.seriesCount], [61, 63]);
+  assert.ok(previewBytes(record.previews) <= PREVIEW_MAX_BYTES);
+  const one = ctx.store.record({ name: '观测存储', machineName: 'Mac Studio' });
+  assert.deepEqual(one, record);
+  ctx.store.purgeSource({ sourceId: 'mac', beforeAt: T0 });
+  const cached = ctx.all('SELECT source_id FROM previews').map(r => r.source_id);
+  assert.ok(!cached.includes('mac') && cached.length === 60);
+});
+
+test('a store reopened on the same directory keeps data, watermarks and status', t => {
+  const ctx = setup(t, { maxSeries: 1 });
+  feed(ctx, MAC, T0, T0 + 10 * MIN, 10 * SEC, at => [gauge('cpu', at, 1), gauge('mem', at, 2)]);
+  ctx.store.maintain();
+  const snapshot = [ctx.count('raw'), ctx.count('m1'), ctx.store.meta('w1'), ctx.store.status.lastError];
+  ctx.reopen();
+  assert.deepEqual([ctx.count('raw'), ctx.count('m1'), ctx.store.meta('w1'), ctx.store.status.lastError], snapshot);
+  assert.match(snapshot[3], /max_series/);
+  assert.equal(ctx.get('PRAGMA journal_mode').journal_mode, 'wal');
+});

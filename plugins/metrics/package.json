@@ -1,0 +1,1821 @@
+{
+  "name": "@coda-console/metrics",
+  "id": "metrics",
+  "displayName": "观测存储",
+  "description": "本机唯一的时序库：采样各观测来源，分层保存并查询",
+  "icon": {
+    "symbol": "chart.xyaxis.line",
+    "color": "teal"
+  },
+  "version": "0.1.0",
+  "categories": [
+    "机器与资源"
+  ],
+  "engines": {
+    "node": ">=24",
+    "coda": 22
+  },
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "uses": {
+    "metrics/source@1": [
+      "collect"
+    ],
+    "metrics/series@1": [
+      "read",
+      "admin"
+    ]
+  },
+  "contributes": {
+    "configuration": {
+      "title": "观测存储",
+      "properties": {
+        "metrics.rawRetentionHours": {
+          "title": "原始点保留（小时）",
+          "type": "integer",
+          "order": 0,
+          "default": 2,
+          "minimum": 1,
+          "maximum": 168,
+          "description": "10 秒级原始点保留多久；过期且已汇总进 1 分钟桶的才删除。"
+        },
+        "metrics.m1RetentionHours": {
+          "title": "1 分钟桶保留（小时）",
+          "type": "integer",
+          "order": 1,
+          "default": 48,
+          "minimum": 1,
+          "maximum": 2160,
+          "description": "1 分钟桶保留多久；过期且已汇总进 15 分钟桶的才删除。须不小于原始点保留期。"
+        },
+        "metrics.m15RetentionDays": {
+          "title": "15 分钟桶保留（天）",
+          "type": "integer",
+          "order": 2,
+          "default": 30,
+          "minimum": 1,
+          "maximum": 3650,
+          "description": "15 分钟桶保留多久。须不短于 1 分钟桶保留期。"
+        },
+        "metrics.maxStorageMB": {
+          "title": "容量预算（MB）",
+          "type": "integer",
+          "order": 3,
+          "default": 128,
+          "minimum": 1,
+          "maximum": 65536,
+          "description": "时序库主库加 WAL 文件合计字节的上限；超出时从最旧的数据起裁剪并回收文件体积，仍超出就标出超预算并暂停写入。"
+        },
+        "metrics.maxSeries": {
+          "title": "序列数上限",
+          "type": "integer",
+          "order": 4,
+          "default": 500,
+          "minimum": 1,
+          "maximum": 100000,
+          "description": "最多登记多少条序列；到上限后拒绝新序列并记录错误，防止动态指标名撑爆磁盘。"
+        },
+        "metrics.sampleIntervalSeconds": {
+          "title": "采样周期（秒）",
+          "type": "integer",
+          "order": 5,
+          "default": 10,
+          "minimum": 1,
+          "maximum": 3600,
+          "description": "调各来源 sample 的默认周期；来源声明的 intervalSeconds 更长时按来源的。"
+        }
+      }
+    },
+    "protocols": [
+      {
+        "name": "metrics/source@1",
+        "title": "观测来源",
+        "description": "能被观测存储采样的对象（本机、路由器、NAS 等）：采集插件经 optionalProtocolImplementations 实现，观测存储按 intervalSeconds 调 sample 取当前一批观测写进本机时序库。",
+        "spec": {
+          "type": "object",
+          "properties": {
+            "objectId": {
+              "type": "string",
+              "description": "被观测对象的稳定 ID，同一对象的多个来源共用。",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "name": {
+              "type": "string",
+              "description": "对象显示名。",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "sourceType": {
+              "type": "string",
+              "description": "来源类型，如 machine、openwrt、nas。",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "intervalSeconds": {
+              "type": "integer",
+              "description": "期望的最小采样周期，秒。",
+              "minimum": 1,
+              "maximum": 3600
+            },
+            "group": {
+              "type": "string",
+              "description": "可选分组，如所在站点。",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "objectId",
+            "name",
+            "sourceType",
+            "intervalSeconds"
+          ],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "ok",
+                "error",
+                "idle"
+              ],
+              "description": "最近一次采集：ok 成功；error 失败；idle 还没采过。"
+            },
+            "lastSampleAt": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "最近一次成功采集的时刻，epoch 毫秒；没有为 null。"
+            },
+            "error": {
+              "type": "string",
+              "description": "最近一次失败的错误摘要。",
+              "maxLength": 500
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        "operations": {
+          "sample": {
+            "description": "只读地返回这一刻的一批观测，不改动来源；每条观测带稳定 seriesId、类型与质量，counter 给累计原值，delta 可带显式区间。",
+            "input": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "samples": {
+                  "type": "array",
+                  "maxItems": 500,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "seriesId": {
+                        "type": "string",
+                        "description": "序列在本来源内的稳定 ID。",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "name": {
+                        "type": "string",
+                        "description": "序列显示名。",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "group": {
+                        "type": "string",
+                        "description": "分组，如 cpu、网络。",
+                        "maxLength": 64
+                      },
+                      "unit": {
+                        "type": "string",
+                        "description": "单位（counter 写累计量的单位，存储换算为「单位/s」）；无单位写空串。",
+                        "maxLength": 32
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "gauge",
+                          "counter",
+                          "delta"
+                        ],
+                        "description": "gauge 瞬时值；counter 单调累计值（存储换算为每秒速率）；delta 区间增量（按桶求和）。"
+                      },
+                      "observedAt": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "观测时刻，epoch 毫秒。"
+                      },
+                      "value": {
+                        "type": [
+                          "number",
+                          "null"
+                        ],
+                        "description": "观测值：有限数值；无值为 null。"
+                      },
+                      "quality": {
+                        "type": "string",
+                        "enum": [
+                          "ok",
+                          "error",
+                          "unsupported"
+                        ],
+                        "description": "质量：ok 正常；error 这次采集失败；unsupported 来源不支持该指标。"
+                      },
+                      "error": {
+                        "type": "string",
+                        "description": "质量不是 ok 时的错误摘要。",
+                        "maxLength": 500
+                      },
+                      "overview": {
+                        "type": "boolean",
+                        "description": "是否首选概览指标：预览微曲线优先选它。"
+                      },
+                      "bucketStartMs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "delta 的显式区间起点（含），epoch 毫秒；与 bucketEndMs 同给。"
+                      },
+                      "bucketEndMs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "delta 的显式区间终点（不含），epoch 毫秒；同一区间重报按它覆盖修正，不重复叠加。"
+                      }
+                    },
+                    "required": [
+                      "seriesId",
+                      "name",
+                      "unit",
+                      "kind",
+                      "observedAt",
+                      "value",
+                      "quality"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "description": "这一批观测。"
+                }
+              },
+              "required": [
+                "samples"
+              ],
+              "additionalProperties": false
+            },
+            "safe": true,
+            "timeout": 15000
+          }
+        },
+        "permissions": {
+          "collect": {
+            "title": "读取观测来源的记录并采样当前观测",
+            "read": true,
+            "operations": [
+              "sample"
+            ]
+          }
+        }
+      },
+      {
+        "name": "metrics/series@1",
+        "title": "观测存储",
+        "description": "每台采集机唯一的本地时序库：持有机发布一条发现记录（来源数、序列数与有界微曲线预览），按需查询序列目录、区间数据、统计与存储占用，并管理保留期与按来源清理。",
+        "spec": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "记录名。",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "名称"
+            },
+            "machineName": {
+              "type": "string",
+              "description": "持有机名。",
+              "title": "机器",
+              "maxLength": 128
+            },
+            "sourceCount": {
+              "type": "integer",
+              "description": "来源数。",
+              "minimum": 0,
+              "title": "来源"
+            },
+            "seriesCount": {
+              "type": "integer",
+              "description": "序列数。",
+              "minimum": 0,
+              "title": "序列"
+            },
+            "previews": {
+              "type": "object",
+              "properties": {
+                "level": {
+                  "type": "string",
+                  "enum": [
+                    "full",
+                    "secondary_trimmed",
+                    "points_reduced",
+                    "reference_only"
+                  ],
+                  "description": "为守住 2048 字节上限做到的降级档。"
+                },
+                "items": {
+                  "type": "array",
+                  "maxItems": 64,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "objectId": {
+                        "type": "string",
+                        "description": "对象 ID。"
+                      },
+                      "seriesId": {
+                        "type": "string",
+                        "description": "序列 ID。"
+                      },
+                      "name": {
+                        "type": "string",
+                        "description": "显示名。"
+                      },
+                      "unit": {
+                        "type": "string",
+                        "description": "单位。"
+                      },
+                      "start": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "首个桶起点。"
+                      },
+                      "stepMs": {
+                        "type": "integer",
+                        "description": "桶宽，毫秒。",
+                        "minimum": 1
+                      },
+                      "values": {
+                        "type": "array",
+                        "maxItems": 24,
+                        "items": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "description": "等距桶的值，缺口为 null。"
+                      }
+                    },
+                    "required": [
+                      "objectId",
+                      "seriesId",
+                      "name",
+                      "unit"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "omittedObjects": {
+                  "type": "integer",
+                  "description": "连引用也放不下而略去的对象数。",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "level",
+                "items",
+                "omittedObjects"
+              ],
+              "additionalProperties": false,
+              "description": "有界微曲线预览：每对象至多 2 条首选指标、每条至多最近 24 个等距桶，序列化后不超过 2048 字节。"
+            }
+          },
+          "required": [
+            "name",
+            "machineName",
+            "sourceCount",
+            "seriesCount",
+            "previews"
+          ],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "overBudget": {
+              "type": "boolean",
+              "description": "裁剪后主库加 WAL 仍超出容量预算，此时拒收新写入。"
+            },
+            "lastError": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "最近的存储错误。"
+            },
+            "updatedAt": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "状态更新时刻。"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "resource": {
+          "columns": [
+            "name",
+            "machineName",
+            "sourceCount",
+            "seriesCount"
+          ],
+          "symbol": "chart.xyaxis.line"
+        },
+        "operations": {
+          "describe": {
+            "description": "分页列出序列目录与元数据，可按 sourceId 或 objectId 筛选；cursor 取上一页返回的 nextCursor。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "sourceId": {
+                  "type": "string",
+                  "description": "只列这个来源。",
+                  "minLength": 1
+                },
+                "objectId": {
+                  "type": "string",
+                  "description": "只列这个对象。",
+                  "minLength": 1
+                },
+                "cursor": {
+                  "type": "string",
+                  "description": "上一页的 nextCursor。",
+                  "minLength": 1
+                },
+                "limit": {
+                  "type": "integer",
+                  "description": "每页条数，默认 100。",
+                  "minimum": 1,
+                  "maximum": 500
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "series": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "seriesId": {
+                        "type": "string",
+                        "description": "存储内的全局序列 ID：来源 ID 与来源内序列 ID 各自 encodeURIComponent 后用「/」连接，可逆。",
+                        "minLength": 1
+                      },
+                      "sourceSeriesId": {
+                        "type": "string",
+                        "description": "来源内的序列 ID。",
+                        "minLength": 1
+                      },
+                      "sourceId": {
+                        "type": "string",
+                        "description": "来源 ID。",
+                        "minLength": 1
+                      },
+                      "objectId": {
+                        "type": "string",
+                        "description": "被观测对象 ID。",
+                        "minLength": 1
+                      },
+                      "name": {
+                        "type": "string",
+                        "description": "显示名。"
+                      },
+                      "group": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "分组。"
+                      },
+                      "unit": {
+                        "type": "string",
+                        "description": "存储值的单位（counter 为「单位/s」）。"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "gauge",
+                          "counter",
+                          "delta"
+                        ],
+                        "description": "gauge 瞬时值；counter 单调累计值（存储换算为每秒速率）；delta 区间增量（按桶求和）。"
+                      },
+                      "overview": {
+                        "type": "boolean",
+                        "description": "是否首选概览指标。"
+                      },
+                      "expectedIntervalMs": {
+                        "type": "integer",
+                        "description": "期望采样间隔，毫秒。",
+                        "minimum": 1
+                      },
+                      "resolutions": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "raw",
+                            "1m",
+                            "15m"
+                          ]
+                        },
+                        "description": "目前有数据的精度。"
+                      },
+                      "earliestAt": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "description": "最早数据时刻；没有为 null。"
+                      },
+                      "latestAt": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "description": "最新数据时刻；没有为 null。"
+                      }
+                    },
+                    "required": [
+                      "seriesId",
+                      "sourceSeriesId",
+                      "sourceId",
+                      "objectId",
+                      "name",
+                      "group",
+                      "unit",
+                      "kind",
+                      "overview",
+                      "expectedIntervalMs",
+                      "resolutions",
+                      "earliestAt",
+                      "latestAt"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "nextCursor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "下一页游标；没有更多为 null。"
+                }
+              },
+              "required": [
+                "series",
+                "nextCursor"
+              ],
+              "additionalProperties": false
+            },
+            "safe": true
+          },
+          "range": {
+            "description": "查 UTC 半开区间 [from, to) 的数据：每个序列按窗口与 maxPoints 选用 raw、1m 或 15m，返回点、缺口、覆盖率与统计；P95 只在原始点精度下精确给出，降采样桶下为 null。窗口至多 400 天、序列至多 50 条。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "seriesIds": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 50,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "description": "describe 返回的 seriesId。"
+                },
+                "from": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "窗口起点（含），epoch 毫秒。"
+                },
+                "to": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "窗口终点（不含），epoch 毫秒；须大于 from。"
+                },
+                "maxPoints": {
+                  "type": "integer",
+                  "description": "每个序列最多点数，默认 1000。",
+                  "minimum": 1,
+                  "maximum": 10000
+                }
+              },
+              "required": [
+                "seriesIds",
+                "from",
+                "to"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "series": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "seriesId": {
+                        "type": "string",
+                        "description": "序列 ID。"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "gauge",
+                          "counter",
+                          "delta"
+                        ],
+                        "description": "gauge 瞬时值；counter 单调累计值（存储换算为每秒速率）；delta 区间增量（按桶求和）。"
+                      },
+                      "unit": {
+                        "type": "string",
+                        "description": "单位。"
+                      },
+                      "resolution": {
+                        "type": "string",
+                        "enum": [
+                          "raw",
+                          "1m",
+                          "15m"
+                        ]
+                      },
+                      "stepMs": {
+                        "type": "integer",
+                        "description": "精度步长，毫秒；原始点为期望采样间隔。",
+                        "minimum": 1
+                      },
+                      "effectiveFrom": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "实际统计区间起点：原始点为 from，桶为 from 向下对齐到桶边界。"
+                      },
+                      "effectiveTo": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "实际统计区间终点（不含）：原始点为 min(to, 现在)，桶为 min(to 向上对齐到桶边界, 现在)。"
+                      },
+                      "points": {
+                        "type": "array",
+                        "maxItems": 10000,
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "原始点为观测时刻（覆盖 [at-coveredMs, at)）；桶为桶起点。"
+                            },
+                            "value": {
+                              "type": [
+                                "number",
+                                "null"
+                              ],
+                              "description": "原始值；桶为 avg（gauge、counter）或区间和（delta）。"
+                            },
+                            "avg": {
+                              "type": [
+                                "number",
+                                "null"
+                              ],
+                              "description": "均值：原始点同 value。"
+                            },
+                            "min": {
+                              "type": [
+                                "number",
+                                "null"
+                              ],
+                              "description": "最小值。"
+                            },
+                            "max": {
+                              "type": [
+                                "number",
+                                "null"
+                              ],
+                              "description": "最大值。"
+                            },
+                            "count": {
+                              "type": "integer",
+                              "description": "样本数。",
+                              "minimum": 0
+                            },
+                            "coveredMs": {
+                              "type": "integer",
+                              "description": "覆盖毫秒数。",
+                              "minimum": 0
+                            }
+                          },
+                          "required": [
+                            "at",
+                            "value",
+                            "avg",
+                            "min",
+                            "max",
+                            "count",
+                            "coveredMs"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "description": "点数不超过 maxPoints。"
+                      },
+                      "gaps": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "from": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "缺口起点（含）。"
+                            },
+                            "to": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "缺口终点（不含）。"
+                            },
+                            "reason": {
+                              "type": "string",
+                              "enum": [
+                                "no_data",
+                                "reset",
+                                "interrupted"
+                              ],
+                              "description": "no_data 没有数据；reset 计数器回退；interrupted 桶精度下这个桶内有断采（具体位置在桶内）。"
+                            }
+                          },
+                          "required": [
+                            "from",
+                            "to",
+                            "reason"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "description": "断采、计数回退或重置留下的缺口，落在实际统计区间内。"
+                      },
+                      "coverageRatio": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "description": "覆盖时长占实际统计区间 [effectiveFrom, effectiveTo) 的比例。"
+                      },
+                      "stats": {
+                        "type": "object",
+                        "properties": {
+                          "min": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "description": "最小值。"
+                          },
+                          "max": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "description": "最大值。"
+                          },
+                          "avg": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "description": "均值。"
+                          },
+                          "avgBasis": {
+                            "type": "string",
+                            "enum": [
+                              "duration",
+                              "sample"
+                            ],
+                            "description": "duration 按覆盖时长加权；sample 按样本数平均。"
+                          },
+                          "sum": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "description": "delta 的区间和；其余类型为 null。"
+                          },
+                          "count": {
+                            "type": "integer",
+                            "description": "样本数。",
+                            "minimum": 0
+                          },
+                          "p95": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "description": "P95：原始点精度下为精确样本 P95；降采样桶精度下为 null，绝不从桶均值推算。"
+                          },
+                          "p95Basis": {
+                            "type": "string",
+                            "enum": [
+                              "raw_samples",
+                              "unavailable_at_rollup"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "min",
+                          "max",
+                          "avg",
+                          "avgBasis",
+                          "sum",
+                          "count",
+                          "p95",
+                          "p95Basis"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "seriesId",
+                      "kind",
+                      "unit",
+                      "resolution",
+                      "stepMs",
+                      "effectiveFrom",
+                      "effectiveTo",
+                      "points",
+                      "gaps",
+                      "coverageRatio",
+                      "stats"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "missing": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "不存在的 seriesId。"
+                }
+              },
+              "required": [
+                "series",
+                "missing"
+              ],
+              "additionalProperties": false
+            },
+            "safe": true
+          },
+          "storage": {
+            "description": "返回持有机上时序库的真实路径与文件字节、可复用空闲字节、保留策略与每档实际可查时间窗、容量预算状态与按来源统计。",
+            "input": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "主库在持有机上的绝对路径。"
+                },
+                "dbBytes": {
+                  "type": "integer",
+                  "description": "主库文件字节数。",
+                  "minimum": 0
+                },
+                "walBytes": {
+                  "type": "integer",
+                  "description": "WAL 文件字节数。",
+                  "minimum": 0
+                },
+                "shmBytes": {
+                  "type": "integer",
+                  "description": "SHM 文件字节数。",
+                  "minimum": 0
+                },
+                "totalBytes": {
+                  "type": "integer",
+                  "description": "三者合计。",
+                  "minimum": 0
+                },
+                "reclaimableBytes": {
+                  "type": "integer",
+                  "description": "SQLite 空闲页可复用字节（freelist_count × page_size）。",
+                  "minimum": 0
+                },
+                "usedBytes": {
+                  "type": "integer",
+                  "description": "已用页字节（(page_count − freelist_count) × page_size）。",
+                  "minimum": 0
+                },
+                "retention": {
+                  "type": "object",
+                  "properties": {
+                    "rawRetentionHours": {
+                      "type": "integer",
+                      "description": "原始点保留小时数。",
+                      "minimum": 1
+                    },
+                    "m1RetentionHours": {
+                      "type": "integer",
+                      "description": "1 分钟桶保留小时数。",
+                      "minimum": 1
+                    },
+                    "m15RetentionDays": {
+                      "type": "integer",
+                      "description": "15 分钟桶保留天数。",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "rawRetentionHours",
+                    "m1RetentionHours",
+                    "m15RetentionDays"
+                  ],
+                  "additionalProperties": false
+                },
+                "windows": {
+                  "type": "object",
+                  "properties": {
+                    "raw": {
+                      "type": "object",
+                      "properties": {
+                        "retentionMs": {
+                          "type": "integer",
+                          "description": "保留期，毫秒。",
+                          "minimum": 1
+                        },
+                        "earliestAt": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "这一档实际最早可查时刻。"
+                        },
+                        "latestAt": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "这一档实际最新时刻。"
+                        }
+                      },
+                      "required": [
+                        "retentionMs",
+                        "earliestAt",
+                        "latestAt"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "m1": {
+                      "type": "object",
+                      "properties": {
+                        "retentionMs": {
+                          "type": "integer",
+                          "description": "保留期，毫秒。",
+                          "minimum": 1
+                        },
+                        "earliestAt": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "这一档实际最早可查时刻。"
+                        },
+                        "latestAt": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "这一档实际最新时刻。"
+                        }
+                      },
+                      "required": [
+                        "retentionMs",
+                        "earliestAt",
+                        "latestAt"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "m15": {
+                      "type": "object",
+                      "properties": {
+                        "retentionMs": {
+                          "type": "integer",
+                          "description": "保留期，毫秒。",
+                          "minimum": 1
+                        },
+                        "earliestAt": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "这一档实际最早可查时刻。"
+                        },
+                        "latestAt": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "这一档实际最新时刻。"
+                        }
+                      },
+                      "required": [
+                        "retentionMs",
+                        "earliestAt",
+                        "latestAt"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "raw",
+                    "m1",
+                    "m15"
+                  ],
+                  "additionalProperties": false
+                },
+                "budget": {
+                  "type": "object",
+                  "properties": {
+                    "maxBytes": {
+                      "type": "integer",
+                      "description": "容量预算字节。",
+                      "minimum": 1
+                    },
+                    "maxSeries": {
+                      "type": "integer",
+                      "description": "序列数上限。",
+                      "minimum": 1
+                    },
+                    "seriesCount": {
+                      "type": "integer",
+                      "description": "当前序列数。",
+                      "minimum": 0
+                    },
+                    "overBudget": {
+                      "type": "boolean",
+                      "description": "裁剪后主库加 WAL 仍超出预算（已无历史可删），此时拒收新写入。"
+                    },
+                    "lastError": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "maxBytes",
+                    "maxSeries",
+                    "seriesCount",
+                    "overBudget",
+                    "lastError"
+                  ],
+                  "additionalProperties": false
+                },
+                "sources": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "sourceId": {
+                        "type": "string",
+                        "description": "来源 ID。"
+                      },
+                      "sourceName": {
+                        "type": "string",
+                        "description": "来源显示名。"
+                      },
+                      "objectId": {
+                        "type": "string",
+                        "description": "被观测对象 ID。"
+                      },
+                      "seriesCount": {
+                        "type": "integer",
+                        "description": "序列数。",
+                        "minimum": 0
+                      },
+                      "rawPoints": {
+                        "type": "integer",
+                        "description": "原始点行数。",
+                        "minimum": 0
+                      },
+                      "m1Buckets": {
+                        "type": "integer",
+                        "description": "1 分钟桶行数。",
+                        "minimum": 0
+                      },
+                      "m15Buckets": {
+                        "type": "integer",
+                        "description": "15 分钟桶行数。",
+                        "minimum": 0
+                      },
+                      "estimatedBytes": {
+                        "type": "integer",
+                        "description": "按各表实际页字节与行数占比估算的字节数。",
+                        "minimum": 0
+                      },
+                      "earliestAt": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "description": "最早数据时刻。"
+                      },
+                      "latestAt": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "description": "最新数据时刻。"
+                      },
+                      "lastWriteAt": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "description": "最近写入时刻。"
+                      },
+                      "lastError": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "最近的写入错误。"
+                      }
+                    },
+                    "required": [
+                      "sourceId",
+                      "sourceName",
+                      "objectId",
+                      "seriesCount",
+                      "rawPoints",
+                      "m1Buckets",
+                      "m15Buckets",
+                      "estimatedBytes",
+                      "earliestAt",
+                      "latestAt",
+                      "lastWriteAt",
+                      "lastError"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "path",
+                "dbBytes",
+                "walBytes",
+                "shmBytes",
+                "totalBytes",
+                "reclaimableBytes",
+                "usedBytes",
+                "retention",
+                "windows",
+                "budget",
+                "sources"
+              ],
+              "additionalProperties": false
+            },
+            "safe": true
+          },
+          "preview-retention": {
+            "description": "按拟议保留期预演清理：返回各档预计删除的行数、各档保留截断时刻与涉及的来源，不改数据。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "rawRetentionHours": {
+                  "type": "integer",
+                  "description": "原始点保留小时数，不给沿用当前值。",
+                  "minimum": 1,
+                  "maximum": 168
+                },
+                "m1RetentionHours": {
+                  "type": "integer",
+                  "description": "1 分钟桶保留小时数，不给沿用当前值；须不小于原始点保留期。",
+                  "minimum": 1,
+                  "maximum": 2160
+                },
+                "m15RetentionDays": {
+                  "type": "integer",
+                  "description": "15 分钟桶保留天数，不给沿用当前值；须不短于 1 分钟桶保留期。",
+                  "minimum": 1,
+                  "maximum": 3650
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "retention": {
+                  "type": "object",
+                  "properties": {
+                    "rawRetentionHours": {
+                      "type": "integer",
+                      "description": "原始点保留小时数。",
+                      "minimum": 1
+                    },
+                    "m1RetentionHours": {
+                      "type": "integer",
+                      "description": "1 分钟桶保留小时数。",
+                      "minimum": 1
+                    },
+                    "m15RetentionDays": {
+                      "type": "integer",
+                      "description": "15 分钟桶保留天数。",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "rawRetentionHours",
+                    "m1RetentionHours",
+                    "m15RetentionDays"
+                  ],
+                  "additionalProperties": false
+                },
+                "cutoffs": {
+                  "type": "object",
+                  "properties": {
+                    "raw": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "早于它的原始点将删除（对齐到整分钟，且只删已汇总的）。"
+                    },
+                    "m1": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "起点早于它的 1 分钟桶将删除（对齐到整 15 分钟，且只删已汇总的）。"
+                    },
+                    "m15": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "结束不晚于它的 15 分钟桶将删除。"
+                    }
+                  },
+                  "required": [
+                    "raw",
+                    "m1",
+                    "m15"
+                  ],
+                  "additionalProperties": false
+                },
+                "earliestKeptAt": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "清理后最早仍保留的时刻。"
+                },
+                "affected": {
+                  "type": "object",
+                  "properties": {
+                    "rawPoints": {
+                      "type": "integer",
+                      "description": "原始点行数。",
+                      "minimum": 0
+                    },
+                    "m1Buckets": {
+                      "type": "integer",
+                      "description": "1 分钟桶行数。",
+                      "minimum": 0
+                    },
+                    "m15Buckets": {
+                      "type": "integer",
+                      "description": "15 分钟桶行数。",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "rawPoints",
+                    "m1Buckets",
+                    "m15Buckets"
+                  ],
+                  "additionalProperties": false,
+                  "description": "预计删除的行数，含应用时先从细档新汇总、随即过期被删的桶，与 apply-retention 实际删除一致。"
+                },
+                "sources": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "sourceId": {
+                        "type": "string",
+                        "description": "来源 ID。"
+                      },
+                      "sourceName": {
+                        "type": "string",
+                        "description": "来源显示名。"
+                      },
+                      "rawPoints": {
+                        "type": "integer",
+                        "description": "原始点行数。",
+                        "minimum": 0
+                      },
+                      "m1Buckets": {
+                        "type": "integer",
+                        "description": "1 分钟桶行数。",
+                        "minimum": 0
+                      },
+                      "m15Buckets": {
+                        "type": "integer",
+                        "description": "15 分钟桶行数。",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "sourceId",
+                      "sourceName",
+                      "rawPoints",
+                      "m1Buckets",
+                      "m15Buckets"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "retention",
+                "cutoffs",
+                "earliestKeptAt",
+                "affected",
+                "sources"
+              ],
+              "additionalProperties": false
+            },
+            "safe": true
+          },
+          "apply-retention": {
+            "description": "应用新保留期：在一个事务里记下新策略（重启后仍生效）、把未汇总的数据汇总进粗粒度桶、删除过期行；返回实际删除数与存储前后变化。重发做同一件事。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "rawRetentionHours": {
+                  "type": "integer",
+                  "description": "原始点保留小时数，不给沿用当前值。",
+                  "minimum": 1,
+                  "maximum": 168
+                },
+                "m1RetentionHours": {
+                  "type": "integer",
+                  "description": "1 分钟桶保留小时数，不给沿用当前值；须不小于原始点保留期。",
+                  "minimum": 1,
+                  "maximum": 2160
+                },
+                "m15RetentionDays": {
+                  "type": "integer",
+                  "description": "15 分钟桶保留天数，不给沿用当前值；须不短于 1 分钟桶保留期。",
+                  "minimum": 1,
+                  "maximum": 3650
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "retention": {
+                  "type": "object",
+                  "properties": {
+                    "rawRetentionHours": {
+                      "type": "integer",
+                      "description": "原始点保留小时数。",
+                      "minimum": 1
+                    },
+                    "m1RetentionHours": {
+                      "type": "integer",
+                      "description": "1 分钟桶保留小时数。",
+                      "minimum": 1
+                    },
+                    "m15RetentionDays": {
+                      "type": "integer",
+                      "description": "15 分钟桶保留天数。",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "rawRetentionHours",
+                    "m1RetentionHours",
+                    "m15RetentionDays"
+                  ],
+                  "additionalProperties": false
+                },
+                "deleted": {
+                  "type": "object",
+                  "properties": {
+                    "rawPoints": {
+                      "type": "integer",
+                      "description": "原始点行数。",
+                      "minimum": 0
+                    },
+                    "m1Buckets": {
+                      "type": "integer",
+                      "description": "1 分钟桶行数。",
+                      "minimum": 0
+                    },
+                    "m15Buckets": {
+                      "type": "integer",
+                      "description": "15 分钟桶行数。",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "rawPoints",
+                    "m1Buckets",
+                    "m15Buckets"
+                  ],
+                  "additionalProperties": false,
+                  "description": "实际删除的行数。"
+                },
+                "before": {
+                  "type": "object",
+                  "properties": {
+                    "dbBytes": {
+                      "type": "integer",
+                      "description": "主库文件字节数。",
+                      "minimum": 0
+                    },
+                    "walBytes": {
+                      "type": "integer",
+                      "description": "WAL 文件字节数。",
+                      "minimum": 0
+                    },
+                    "shmBytes": {
+                      "type": "integer",
+                      "description": "SHM 文件字节数。",
+                      "minimum": 0
+                    },
+                    "totalBytes": {
+                      "type": "integer",
+                      "description": "三者合计。",
+                      "minimum": 0
+                    },
+                    "reclaimableBytes": {
+                      "type": "integer",
+                      "description": "SQLite 空闲页可复用字节（freelist_count × page_size）。",
+                      "minimum": 0
+                    },
+                    "usedBytes": {
+                      "type": "integer",
+                      "description": "已用页字节（(page_count − freelist_count) × page_size）。",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "dbBytes",
+                    "walBytes",
+                    "shmBytes",
+                    "totalBytes",
+                    "reclaimableBytes",
+                    "usedBytes"
+                  ],
+                  "additionalProperties": false,
+                  "description": "清理前。"
+                },
+                "after": {
+                  "type": "object",
+                  "properties": {
+                    "dbBytes": {
+                      "type": "integer",
+                      "description": "主库文件字节数。",
+                      "minimum": 0
+                    },
+                    "walBytes": {
+                      "type": "integer",
+                      "description": "WAL 文件字节数。",
+                      "minimum": 0
+                    },
+                    "shmBytes": {
+                      "type": "integer",
+                      "description": "SHM 文件字节数。",
+                      "minimum": 0
+                    },
+                    "totalBytes": {
+                      "type": "integer",
+                      "description": "三者合计。",
+                      "minimum": 0
+                    },
+                    "reclaimableBytes": {
+                      "type": "integer",
+                      "description": "SQLite 空闲页可复用字节（freelist_count × page_size）。",
+                      "minimum": 0
+                    },
+                    "usedBytes": {
+                      "type": "integer",
+                      "description": "已用页字节（(page_count − freelist_count) × page_size）。",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "dbBytes",
+                    "walBytes",
+                    "shmBytes",
+                    "totalBytes",
+                    "reclaimableBytes",
+                    "usedBytes"
+                  ],
+                  "additionalProperties": false,
+                  "description": "清理后。"
+                }
+              },
+              "required": [
+                "retention",
+                "deleted",
+                "before",
+                "after"
+              ],
+              "additionalProperties": false
+            },
+            "idempotent": true
+          },
+          "purge-source": {
+            "description": "清除一个来源在固定截止时刻 beforeAt 之前的原始点、结束不晚于 beforeAt 的 1 分钟与 15 分钟桶、计数器基线与预览缓存；跨 beforeAt 的桶整桶保留，不早于 beforeAt 的观测绝不删除；之后迟到的更早样本不再写入；重发做同一件事。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "sourceId": {
+                  "type": "string",
+                  "description": "来源 ID。",
+                  "minLength": 1
+                },
+                "beforeAt": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "截止时刻（不含），epoch 毫秒，不能晚于现在。"
+                }
+              },
+              "required": [
+                "sourceId",
+                "beforeAt"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "sourceId": {
+                  "type": "string",
+                  "description": "来源 ID。"
+                },
+                "beforeAt": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "截止时刻。"
+                },
+                "effectiveBeforeAt": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "实际生效的截止：beforeAt 向下对齐到 15 分钟，早于它的数据在各档都已清除；它与 beforeAt 之间的观测可能仍在跨界的整桶里。"
+                },
+                "deletedPoints": {
+                  "type": "integer",
+                  "description": "删除的原始点与桶的总行数。",
+                  "minimum": 0
+                },
+                "deleted": {
+                  "type": "object",
+                  "properties": {
+                    "rawPoints": {
+                      "type": "integer",
+                      "description": "原始点行数。",
+                      "minimum": 0
+                    },
+                    "m1Buckets": {
+                      "type": "integer",
+                      "description": "1 分钟桶行数。",
+                      "minimum": 0
+                    },
+                    "m15Buckets": {
+                      "type": "integer",
+                      "description": "15 分钟桶行数。",
+                      "minimum": 0
+                    },
+                    "baselines": {
+                      "type": "integer",
+                      "description": "删除的计数器基线。",
+                      "minimum": 0
+                    },
+                    "previews": {
+                      "type": "integer",
+                      "description": "删除的预览缓存。",
+                      "minimum": 0
+                    },
+                    "series": {
+                      "type": "integer",
+                      "description": "因无数据而移除的序列。",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "rawPoints",
+                    "m1Buckets",
+                    "m15Buckets",
+                    "baselines",
+                    "previews",
+                    "series"
+                  ],
+                  "additionalProperties": false
+                },
+                "reclaimableBytes": {
+                  "type": "integer",
+                  "description": "清理后可复用的空闲字节。",
+                  "minimum": 0
+                },
+                "before": {
+                  "type": "object",
+                  "properties": {
+                    "dbBytes": {
+                      "type": "integer",
+                      "description": "主库文件字节数。",
+                      "minimum": 0
+                    },
+                    "walBytes": {
+                      "type": "integer",
+                      "description": "WAL 文件字节数。",
+                      "minimum": 0
+                    },
+                    "shmBytes": {
+                      "type": "integer",
+                      "description": "SHM 文件字节数。",
+                      "minimum": 0
+                    },
+                    "totalBytes": {
+                      "type": "integer",
+                      "description": "三者合计。",
+                      "minimum": 0
+                    },
+                    "reclaimableBytes": {
+                      "type": "integer",
+                      "description": "SQLite 空闲页可复用字节（freelist_count × page_size）。",
+                      "minimum": 0
+                    },
+                    "usedBytes": {
+                      "type": "integer",
+                      "description": "已用页字节（(page_count − freelist_count) × page_size）。",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "dbBytes",
+                    "walBytes",
+                    "shmBytes",
+                    "totalBytes",
+                    "reclaimableBytes",
+                    "usedBytes"
+                  ],
+                  "additionalProperties": false,
+                  "description": "清理前。"
+                },
+                "after": {
+                  "type": "object",
+                  "properties": {
+                    "dbBytes": {
+                      "type": "integer",
+                      "description": "主库文件字节数。",
+                      "minimum": 0
+                    },
+                    "walBytes": {
+                      "type": "integer",
+                      "description": "WAL 文件字节数。",
+                      "minimum": 0
+                    },
+                    "shmBytes": {
+                      "type": "integer",
+                      "description": "SHM 文件字节数。",
+                      "minimum": 0
+                    },
+                    "totalBytes": {
+                      "type": "integer",
+                      "description": "三者合计。",
+                      "minimum": 0
+                    },
+                    "reclaimableBytes": {
+                      "type": "integer",
+                      "description": "SQLite 空闲页可复用字节（freelist_count × page_size）。",
+                      "minimum": 0
+                    },
+                    "usedBytes": {
+                      "type": "integer",
+                      "description": "已用页字节（(page_count − freelist_count) × page_size）。",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "dbBytes",
+                    "walBytes",
+                    "shmBytes",
+                    "totalBytes",
+                    "reclaimableBytes",
+                    "usedBytes"
+                  ],
+                  "additionalProperties": false,
+                  "description": "清理后。"
+                }
+              },
+              "required": [
+                "sourceId",
+                "beforeAt",
+                "effectiveBeforeAt",
+                "deletedPoints",
+                "deleted",
+                "reclaimableBytes",
+                "before",
+                "after"
+              ],
+              "additionalProperties": false
+            },
+            "idempotent": true
+          }
+        },
+        "permissions": {
+          "read": {
+            "title": "读取观测存储的目录、区间数据、统计与存储占用",
+            "read": true,
+            "sessions": true,
+            "operations": [
+              "describe",
+              "range",
+              "storage"
+            ]
+          },
+          "admin": {
+            "title": "预演与应用保留期、按来源清除观测数据",
+            "operations": [
+              "preview-retention",
+              "apply-retention",
+              "purge-source"
+            ]
+          }
+        }
+      }
+    ],
+    "protocolImplementations": [
+      "metrics/series@1"
+    ],
+    "views": [
+      {
+        "id": "storage",
+        "title": "观测存储",
+        "entry": "view/index.html",
+        "in": [
+          "page"
+        ],
+        "icon": "internaldrive",
+        "frame": "document"
+      }
+    ]
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/metrics"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "main.mjs",
+    "lib",
+    "view"
+  ]
+}
