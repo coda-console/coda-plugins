@@ -1,5 +1,5 @@
-// This plugin's command `testbed-sim`, which the host plugin's `host-sim` hands a device kind to (the record `host/kind@1`, README.md):
-// `host-sim run|check --kind <设备名> …` for a test device, handed over whole. In a session doing that device's task, a
+// This plugin's command `testbed-sim` (README.md): `testbed-sim run|check --kind <设备名> …` for a test device. The host plugin's
+// `host-sim`, when installed, hands a device kind to it whole (the record `host/kind@1`). In a session doing that device's task, a
 // command is handed to the capability 在测试机上执行 and followed with `coda run`: Coda lends it the device the task holds
 // and runs it in the session's directory, with its environment. Inside that command (`HOST_SIM_LEASE=coda-run:<设备名>`),
 // or in a step whose run holds the device's group (`CODA_GROUPS` names device:<设备名>), it runs at once.
@@ -26,7 +26,7 @@ const held = stepHeld || lease === `coda-run:${kind}`;
 
 if (command === 'run' && (held || thread)) {
   const at = args.indexOf('--'), argv = at >= 0 ? args.slice(at + 1) : [];
-  if (!argv.length) fail('用法：host-sim run --kind <设备名> -- <命令> [参数…]', 2);
+  if (!argv.length) fail('用法：testbed-sim run --kind <设备名> -- <命令> [参数…]', 2);
   // Already inside a command on the device (a project script calling itself again): it is this one's.
   if (held) {
     if (device.platform === 'android') {
@@ -48,11 +48,11 @@ if (command === 'run' && (held || thread)) {
       code => { if (code !== null && code !== 75) rmSync(spec, { force: true }); });
   }
 } else if (command === 'check' && held) {
-  process.stderr.write(`host-sim：在借到的测试机 ${kind} 上\n`);
+  process.stderr.write(`testbed-sim：在借到的测试机 ${kind} 上\n`);
 } else if (!['run', 'check'].includes(command)) {
-  fail(`用法：host-sim run --kind ${kind} -- <命令>，或在借到的测试机上用 check`, 2);
+  fail(`用法：testbed-sim run --kind ${kind} -- <命令>，或在借到的测试机上用 check`, 2);
 } else if (thread) {
-  fail(`不在测试机 ${kind} 里：先用 host-sim run --kind ${kind} -- <命令>`, 1);
+  fail(`不在测试机 ${kind} 里：先用 testbed-sim run --kind ${kind} -- <命令>`, 1);
 } else if (process.env.CODA_GROUPS !== undefined) {
   fail(`这一步没有占着组 ${group}：测试机调用能力 use-testbed`, 1);
 } else {
@@ -67,4 +67,4 @@ function follow([program, ...rest], env, ended = () => {}) {
   child.on('error', error => { ended(127); fail(error.message, 127); });
   child.on('close', (code, signal) => { ended(code); process.exit(code ?? 128 + (system.signals[signal] ?? 0)); });
 }
-function fail(message, code) { process.stderr.write(`host-sim：${message}\n`); process.exit(code); }
+function fail(message, code) { process.stderr.write(`testbed-sim：${message}\n`); process.exit(code); }

@@ -1,8 +1,8 @@
-// The step of 在测试机上执行 that runs the command a session's host-sim handed over for a test device (scripts/host-sim.mjs),
-// once the device is lent to it: in the session's directory, with the session's environment, as if host-sim had run it
+// The step of 在测试机上执行 that runs the command a session's testbed-sim handed over for a test device (scripts/host-sim.mjs),
+// once the device is lent to it: in the session's directory, with the session's environment, as if testbed-sim had run it
 // there; for an Android device, with `ANDROID_SERIAL` its adb address. Its commands see the device as theirs
-// (`HOST_SIM_LEASE`), so that a project script calling host-sim again for it inside runs at once. The command's exit
-// status is the step's output `exit_code`; the step itself succeeds, so that the status reaches host-sim as the command
+// (`HOST_SIM_LEASE`), so that a project script calling testbed-sim again for it inside runs at once. The command's exit
+// status is the step's output `exit_code`; the step itself succeeds, so that the status reaches testbed-sim as the command
 // gave it.
 import { spawn } from 'node:child_process';
 import { appendFileSync, readFileSync, rmSync } from 'node:fs';
@@ -31,7 +31,7 @@ child.on('error', error => { process.stderr.write(`执行不了：${error.messag
 // lets that handler run first.
 child.on('close', (code, signal) => setTimeout(done, 100, code ?? 128 + (constants.signals[signal] ?? 0)));
 
-// Its status to host-sim, and the end of this step.
+// Its status to testbed-sim, and the end of this step.
 function done(status) {
   appendFileSync(process.env.GITHUB_OUTPUT, `exit_code=${status}\n`);
   process.exit(ending ? 143 : 0);
