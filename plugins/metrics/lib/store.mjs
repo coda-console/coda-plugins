@@ -29,6 +29,15 @@ export function decodeSeriesId(id) {
   try { return { sourceId: decodeURIComponent(parts[0]), seriesId: decodeURIComponent(parts[1]) }; } catch { return null; }
 }
 
+// 规范对象地址：coda://<种类复数名>/<UUID>（种类 ^[a-z][a-z0-9-]{0,62}$，同 @coda-console/protocol 的 plural）。
+// 入参里的 UUID 大小写不限，归一化为小写；无 scheme 的裸字符串、别的 scheme、?query、#fragment、多余路径段都不是。
+const OBJECT_ID = /^coda:\/\/([a-z][a-z0-9-]{0,62})\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+export function normalizeObjectId(value) {
+  const match = typeof value === 'string' ? OBJECT_ID.exec(value) : null;
+  return match && `coda://${match[1]}/${match[2].toLowerCase()}`;
+}
+export const isCanonicalObjectId = value => typeof value === 'string' && normalizeObjectId(value) === value;
+
 const KINDS = new Set(['gauge', 'counter', 'delta']);
 const QUALITIES = new Set(['ok', 'error', 'unsupported']);
 const BUCKET_COLUMNS = 'min, max, sum, count, covered, wsum, gaps, resets';
@@ -139,16 +148,24 @@ class Store {
   // —— 写入 ——
 
   // source：{ sourceId, objectId, name, sourceType, intervalSeconds, group? }（metrics/source@1 的记录 ID 与 spec）；samples：sample 的结果。
+  // 来源已登记的对象绑定；没登记过返回 undefined。
+  objectOf(sourceId) { return this.q('SELECT object_id FROM sources WHERE source_id = ?').get(sourceId)?.object_id; }
+
   // 超出容量预算且已无历史可删时（overBudget）整批拒收。
+  // 一个来源记录终身绑定一个目标对象：objectId 不是规范地址、或与已登记的不同，整批拒绝（抛错），不改 sources 与既有序列。
   ingest(source, samples) {
+    const objectId = normalizeObjectId(source.objectId);
+    if (objectId === null) throw invalid(`来源 ${source.sourceId} 的 objectId 不是规范 Coda 对象地址（coda://<种类>/<UUID>）`);
+    const bound = this.objectOf(source.sourceId);
+    if (bound !== undefined && bound !== objectId) throw new MetricsError('conflict', `来源 ${source.sourceId} 已绑定 ${bound}，不能改绑 ${objectId}：换目标请发布新的来源记录`);
     const now = this.now(), result = { accepted: 0, duplicates: 0, skipped: 0, rejected: 0, late: 0, errors: [] };
     const reject = (sample, code) => { result.rejected++; if (result.errors.length < 20) result.errors.push({ seriesId: typeof sample?.seriesId === 'string' ? sample.seriesId : null, code }); };
     if (this.status.overBudget) { for (const sample of samples) reject(sample, 'over_budget'); return result; }
     transaction(this.db, () => {
       const intervalMs = source.intervalSeconds * 1000;
       const { purged_before: purgedBefore, purged_raw_until: purgedRawUntil, purged_m1_until: purgedM1Until } = this.q(`INSERT INTO sources (source_id, object_id, name, source_type, interval_ms, grp) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT (source_id) DO UPDATE SET object_id = excluded.object_id, name = excluded.name, source_type = excluded.source_type, interval_ms = excluded.interval_ms, grp = excluded.grp
-        RETURNING purged_before, purged_raw_until, purged_m1_until`).get(source.sourceId, source.objectId, source.name, source.sourceType, intervalMs, source.group ?? null);
+        ON CONFLICT (source_id) DO UPDATE SET name = excluded.name, source_type = excluded.source_type, interval_ms = excluded.interval_ms, grp = excluded.grp
+        RETURNING purged_before, purged_raw_until, purged_m1_until`).get(source.sourceId, objectId, source.name, source.sourceType, intervalMs, source.group ?? null);
       const w1 = this.meta('w1', 0), w15 = this.meta('w15', 0), floor = Math.max(this.meta('rawFloor', 0), this.meta('m1Floor', 0));
       const dirty = new Map();
       let lastError = null;
@@ -185,7 +202,7 @@ class Store {
     return result;
   }
 
-  // 序列目录里的这条序列；没有就登记，到了 maxSeries 上限返回 'max_series'。类型变了返回 'kind_mismatch'。
+  // 序列目录里的这条序列；没有就登记，到了 maxSeries 上限返回 'max_series'。类型或单位变了返回 'kind_mismatch'、'unit_mismatch'（不写该样本）；显示名、分组、overview 可更新。
   seriesFor(sourceId, sample, expectedMs) {
     const row = this.q('SELECT * FROM series WHERE source_id = ? AND series_key = ?').get(sourceId, sample.seriesId);
     const fields = [sample.name, sample.group ?? null, sample.unit, sample.overview ? 1 : 0, expectedMs];
@@ -194,8 +211,9 @@ class Store {
       return this.q('INSERT INTO series (source_id, series_key, kind, name, grp, unit, overview, expected_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *').get(sourceId, sample.seriesId, sample.kind, ...fields);
     }
     if (row.kind !== sample.kind) return 'kind_mismatch';
-    if (row.name !== fields[0] || row.grp !== fields[1] || row.unit !== fields[2] || row.overview !== fields[3] || row.expected_ms !== fields[4]) {
-      this.q('UPDATE series SET name = ?, grp = ?, unit = ?, overview = ?, expected_ms = ? WHERE id = ?').run(...fields, row.id);
+    if (row.unit !== sample.unit) return 'unit_mismatch';
+    if (row.name !== fields[0] || row.grp !== fields[1] || row.overview !== fields[3] || row.expected_ms !== fields[4]) {
+      this.q('UPDATE series SET name = ?, grp = ?, overview = ?, expected_ms = ? WHERE id = ?').run(fields[0], fields[1], fields[3], fields[4], row.id);
       return { ...row, expected_ms: expectedMs };
     }
     return row;
@@ -319,10 +337,11 @@ class Store {
 
   describe({ sourceId, objectId, cursor, limit = 100 } = {}) {
     if (cursor !== undefined && !/^\d+$/.test(cursor)) throw invalid('cursor 无效');
+    if (objectId !== undefined && normalizeObjectId(objectId) === null) throw invalid('objectId 须为规范 Coda 对象地址（coda://<种类>/<UUID>）');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw invalid('limit 须在 1 到 500 之间');
     const rows = this.q(`SELECT s.*, src.object_id FROM series s JOIN sources src USING (source_id)
       WHERE (?1 IS NULL OR s.source_id = ?1) AND (?2 IS NULL OR src.object_id = ?2) AND s.id > ?3 ORDER BY s.id LIMIT ?4`)
-      .all(sourceId ?? null, objectId ?? null, cursor === undefined ? 0 : Number(cursor), limit + 1);
+      .all(sourceId ?? null, objectId === undefined ? null : normalizeObjectId(objectId), cursor === undefined ? 0 : Number(cursor), limit + 1);
     const page = rows.slice(0, limit);
     const series = page.map(row => {
       const e = this.q(`SELECT (SELECT MIN(at) FROM raw WHERE series = ?1) AS rawLo, (SELECT MAX(at) FROM raw WHERE series = ?1) AS rawHi,
@@ -555,16 +574,20 @@ class Store {
 
   // —— 预览 ——
 
-  // 每个来源取至多 2 条首选序列最近 24 个完整分钟的值，缓存进 previews 表；超出容量预算期间不写（同 ingest 拒收），返回 { refreshed: false, reason: 'over_budget' }，调用方据此知道缓存没有更新。
-  refreshPreviews() {
+  // 当前有效来源（activeSourceIds，不给就是库里全部来源）各取至多 2 条首选序列最近 24 个完整分钟的值，缓存进 previews 表，其余来源的缓存撤掉；
+  // 已停用的来源历史仍在库里（storage、describe、range 照常），只是不再出现在现行预览里。
+  // 超出容量预算期间不写（同 ingest 拒收），返回 { refreshed: false, reason: 'over_budget' }，调用方据此知道缓存没有更新。
+  refreshPreviews(activeSourceIds) {
     if (this.status.overBudget) return { refreshed: false, reason: 'over_budget' };
-    const end = floorTo(this.now(), MINUTE), start = end - PREVIEW_POINTS * MINUTE;
+    const end = floorTo(this.now(), MINUTE), start = end - PREVIEW_POINTS * MINUTE, active = activeSourceIds && new Set(activeSourceIds);
     transaction(this.db, () => {
+      for (const { source_id: id } of this.q('SELECT source_id FROM previews').all()) if (active && !active.has(id)) this.q('DELETE FROM previews WHERE source_id = ?').run(id);
       for (const src of this.q('SELECT source_id, object_id FROM sources').all()) {
+        if (active && !active.has(src.source_id)) continue;
         const picks = this.q('SELECT * FROM series WHERE source_id = ? ORDER BY overview DESC, id LIMIT ?').all(src.source_id, PREVIEW_SERIES_PER_OBJECT);
         const series = picks.map(row => {
           const byStart = new Map(this.bucketRows(row.id, '1m', start, end).map(r => [r.start, row.kind === 'delta' ? r.sum : r.covered ? r.wsum / r.covered : r.sum / r.count]));
-          return { seriesId: encodeSeriesId(row.source_id, row.series_key), name: row.name, unit: row.kind === 'counter' ? `${row.unit}/s` : row.unit, overview: row.overview === 1,
+          return { sourceId: row.source_id, seriesId: encodeSeriesId(row.source_id, row.series_key), name: row.name, unit: row.kind === 'counter' ? `${row.unit}/s` : row.unit, overview: row.overview === 1,
             start, stepMs: MINUTE, values: Array.from({ length: PREVIEW_POINTS }, (_, i) => byStart.get(start + i * MINUTE) ?? null) };
         });
         this.q('INSERT INTO previews (source_id, object_id, body, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (source_id) DO UPDATE SET object_id = excluded.object_id, body = excluded.body, updated_at = excluded.updated_at')
@@ -574,10 +597,11 @@ class Store {
     return { refreshed: true };
   }
 
-  // metrics/series@1 发现记录的 spec：来源数、序列数与按对象合并的有界预览（来自预览缓存）。
-  record({ name, machineName }) {
-    const objects = new Map();
-    for (const row of this.q('SELECT object_id, body FROM previews ORDER BY source_id').all()) {
+  // metrics/series@1 发现记录的 spec：来源数、序列数与按对象合并的有界预览（来自预览缓存，只含 activeSourceIds 里的当前有效来源；不给就是缓存里全部）。
+  record({ name, machineName, activeSourceIds }) {
+    const objects = new Map(), active = activeSourceIds && new Set(activeSourceIds);
+    for (const row of this.q('SELECT source_id, object_id, body FROM previews ORDER BY source_id').all()) {
+      if (active && !active.has(row.source_id)) continue;
       const series = objects.get(row.object_id) ?? [];
       objects.set(row.object_id, series.concat(JSON.parse(row.body)));
     }

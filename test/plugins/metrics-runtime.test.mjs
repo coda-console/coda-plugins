@@ -3,6 +3,7 @@
 // 0 来源与来源停用后维护照常裁剪、6 个协议处理器端到端、设置热更新不覆盖已持久化的保留策略、deactivate 干净收尾，
 // 以及第 1 块遗留的 #8（超长错误文案截断、超预算与回到预算内的双向核定）。时钟用 node:test 的 mock.timers，库建在临时目录。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,7 +21,8 @@ const SERIES = 'metrics/series@1', MACHINE = 'coda/machine@1';
 const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN;
 const T0 = Date.UTC(2026, 0, 1);
 
-const spec = id => ({ objectId: `obj-${id}`, name: `Source ${id}`, sourceType: 'machine', intervalSeconds: 10 });
+const oid = name => createHash('md5').update(name).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, 'coda://machines/$1-$2-$3-$4-$5');
+const spec = id => ({ objectId: oid(id), name: `Source ${id}`, sourceType: 'machine', intervalSeconds: 10 });
 const mine = id => ({ kind: SOURCE, id, owner: TEST_OWNER, plugin: 'collector', spec: spec(id) });
 const theirs = id => ({ kind: SOURCE, id, owner: 'other-machine', plugin: 'collector', spec: spec(id) });
 const machine = { kind: MACHINE, id: TEST_OWNER, owner: TEST_OWNER, plugin: 'coda', spec: { name: 'Mac Studio' } };
@@ -369,7 +371,7 @@ test('maintenance keeps pruning with zero sources, and after the only source is 
 test('maintenance prunes data an earlier run left behind even when there are no sources at all', async t => {
   const w = world(t, { records: [machine], settings: { 'metrics.rawRetentionHours': 1 } });
   const old = openStore({ stateDir: w.dir, now: () => Date.now() });
-  old.ingest({ sourceId: 'gone', objectId: 'gone', name: 'Gone', sourceType: 'machine', intervalSeconds: 10 }, [gauge('cpu', 1, { observedAt: T0 - 90 * MIN })]);
+  old.ingest({ sourceId: 'gone', objectId: oid('gone'), name: 'Gone', sourceType: 'machine', intervalSeconds: 10 }, [gauge('cpu', 1, { observedAt: T0 - 90 * MIN })]);
   old.close();
   await w.start();
   const stored = async () => (await w.call('storage')).sources[0];
@@ -411,7 +413,7 @@ test('all six series operations work end to end with the declared result shapes;
   assert.notEqual(first.nextCursor, null);
   const rest = await w.call('describe', { limit: 2, cursor: first.nextCursor });
   assert.equal(rest.nextCursor, null);
-  const all = (await w.call('describe', { objectId: 'obj-mac' })).series;
+  const all = (await w.call('describe', { objectId: oid('mac') })).series;
   assert.deepEqual(all.map(series => series.seriesId).sort(), ['mac/cpu', 'mac/req', 'mac/rx']);
   assert.deepEqual((await w.call('describe', { sourceId: 'nope' })).series, []);
 
@@ -503,7 +505,7 @@ test('deactivate stops at once: no timers, samples, writes or publishes afterwar
 
 // —— #8：第 1 块留下的两处边界 ——
 
-const MAC = { sourceId: 'mac', objectId: 'mac', name: 'Mac', sourceType: 'machine', intervalSeconds: 10 };
+const MAC = { sourceId: 'mac', objectId: oid('mac'), name: 'Mac', sourceType: 'machine', intervalSeconds: 10 };
 
 function store(t, config = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'metrics-runtime-store-'));
@@ -581,4 +583,134 @@ test('refreshPreviews says whether it refreshed: skipped while over budget, done
   s.configure({ maxBytes: 64 * 1024 * 1024 });
   s.maintain();
   assert.deepEqual(s.refreshPreviews(), { refreshed: true });
+});
+
+test('a source rebound to another object mid-flight has that result dropped with a clear error; an illegal objectId is never sampled; a later rebind is refused by the store', async t => {
+  const first = deferred();
+  const w = world(t, { records: [machine, mine('mac'), { ...mine('bad'), spec: { ...spec('bad'), objectId: 'bad-object' } }], behaviors: { mac: () => first.promise } });
+  let rebound = null;
+  const list = w.host.coda.list;
+  w.host.coda.list = async (kind, filter) => (await list(kind, filter)).map(entry => (rebound && entry.id === 'mac' ? { ...entry, spec: { ...entry.spec, objectId: rebound } } : entry));
+  const store = openStore({ stateDir: w.dir, now: () => Date.now() });
+  const scheduler = new Scheduler({ coda: w.host.coda, store, self: () => TEST_OWNER, intervalMs: 10 * SEC, notify() {} });
+  t.after(() => { scheduler.stop(); store.close(); });
+  await scheduler.start();
+  await advance(1);
+  assert.deepEqual([w.count('mac'), w.count('bad')], [1, 0]);
+  const state = id => scheduler.status().find(source => source.id === id);
+  assert.match(state('bad').error, /不是规范 Coda 对象地址/);
+  // 在途时来源被改绑：这次结果丢弃，不入库。
+  rebound = oid('elsewhere');
+  await scheduler.reconcile();
+  first.resolve({ samples: [gauge('cpu', 50)] });
+  await advance(1);
+  assert.equal(state('mac').state, 'error');
+  assert.match(state('mac').error, /objectId 在采样期间由 .* 改成了 .*丢弃这次结果/);
+  assert.equal(store.storage().sources.length, 0);
+  // 之后的一轮锁定新的 objectId 采样，库里原先若已绑定别的对象就由 store 拒收。
+  store.ingest({ sourceId: 'mac', objectId: oid('mac'), name: 'Source mac', sourceType: 'machine', intervalSeconds: 10 }, [gauge('cpu', 40)]);
+  w.behaviors.mac = async () => ({ samples: [gauge('cpu', 51)] });
+  await advance(60 * SEC, 10 * SEC);
+  assert.match(state('mac').error, /不能改绑/);
+  assert.deepEqual(store.storage().sources.map(source => [source.sourceId, source.objectId]), [['mac', oid('mac')]]);
+  assert.equal(store.storage().sources[0].rawPoints, 1);
+});
+
+test('the discovery record previews only current sources, with their sourceId, and takes a deactivated source off at once while its history stays in storage and can be purged', async t => {
+  const w = world(t, { records: [machine, mine('mac'), mine('nas')] });
+  await w.start();
+  await advance(1);
+  const items = async () => (await w.record()).previews.items;
+  assert.deepEqual((await items()).map(item => [item.objectId, item.sourceId, item.seriesId]).sort(), [[oid('mac'), 'mac', 'mac/cpu'], [oid('nas'), 'nas', 'nas/cpu']]);
+  assert.ok(previewBytes((await w.record()).previews) <= PREVIEW_MAX_BYTES);
+  const published = w.replaces.length;
+  // 来源撤销：不等维护周期，对账一发现就撤下它的预览并重新发布。
+  w.hidden.add('nas');
+  await advance(60 * SEC, 10 * SEC);
+  assert.ok(w.replaces.length > published);
+  assert.deepEqual((await items()).map(item => item.sourceId), ['mac']);
+  assert.deepEqual((await w.call('storage')).sources.map(source => [source.sourceId, source.objectId]), [['mac', oid('mac')], ['nas', oid('nas')]]);
+  assert.deepEqual((await w.call('describe', { objectId: oid('nas') })).series.map(row => row.seriesId), ['nas/cpu']);
+  assert.equal((await w.call('purge-source', { sourceId: 'nas', beforeAt: Date.now() })).deleted.series, 1);
+  assert.deepEqual((await items()).map(item => item.sourceId), ['mac']);
+  // 来源回来，预览随之回来。
+  w.hidden.delete('nas');
+  await advance(80 * SEC, 10 * SEC);
+  assert.deepEqual((await items()).map(item => item.sourceId).sort(), ['mac', 'nas']);
+});
+
+// 一个来源的在途 sample 由测试放行；来源记录的 objectId 可由 retarget 改写，撤销用 w.hidden。
+async function inflightWorld(t) {
+  const first = deferred();
+  const w = world(t, { records: [machine, mine('mac')], behaviors: { mac: () => first.promise } });
+  w.target = null;
+  const list = w.host.coda.list;
+  w.host.coda.list = async (kind, filter) => (await list(kind, filter)).map(entry => (w.target && entry.id === 'mac' ? { ...entry, spec: { ...entry.spec, objectId: w.target } } : entry));
+  w.store = openStore({ stateDir: w.dir, now: () => Date.now() });
+  w.scheduler = new Scheduler({ coda: w.host.coda, store: w.store, self: () => TEST_OWNER, intervalMs: 10 * SEC, notify() {} });
+  t.after(() => { w.scheduler.stop(); w.store.close(); });
+  await w.scheduler.start();
+  await advance(1);
+  assert.equal(w.count('mac'), 1);
+  w.first = first;
+  w.state = () => w.scheduler.status().find(source => source.id === 'mac');
+  return w;
+}
+
+test('a source withdrawn and restored under the same ID while a sample is in flight does not let the old reply through; the next round samples normally', async t => {
+  const w = await inflightWorld(t);
+  w.hidden.add('mac');
+  await w.scheduler.reconcile();
+  assert.equal(w.state(), undefined);
+  w.hidden.delete('mac');
+  await w.scheduler.reconcile();
+  assert.equal(w.state().state, 'idle');
+  w.first.resolve({ samples: [gauge('cpu', 1)] });
+  await advance(1);
+  assert.equal(w.store.storage().sources.length, 0);
+  assert.deepEqual([w.state().state, w.state().lastSampleAt], ['idle', null]);
+  assert.equal(w.count('mac'), 1);
+  w.behaviors.mac = async () => ({ samples: [gauge('cpu', 2)] });
+  await advance(10 * SEC, SEC);
+  assert.equal(w.count('mac'), 2);
+  assert.deepEqual([w.state().state, w.store.storage().sources[0].rawPoints], ['ok', 1]);
+});
+
+test('a target moved A to B and back to A while a sample is in flight has the old reply dropped with an error; the next round samples normally', async t => {
+  const w = await inflightWorld(t);
+  w.target = oid('elsewhere');
+  await w.scheduler.reconcile();
+  w.target = null;
+  await w.scheduler.reconcile();
+  w.first.resolve({ samples: [gauge('cpu', 1)] });
+  await advance(1);
+  assert.equal(w.store.storage().sources.length, 0);
+  assert.equal(w.state().state, 'error');
+  assert.match(w.state().error, /objectId 在采样期间由 .* 改成了 .*丢弃这次结果/);
+  w.behaviors.mac = async () => ({ samples: [gauge('cpu', 2)] });
+  await advance(25 * SEC, SEC);
+  assert.deepEqual([w.state().state, w.store.storage().sources.map(source => [source.sourceId, source.objectId, source.rawPoints])], ['ok', [['mac', oid('mac'), 1]]]);
+});
+
+test('a source whose objectId was rebound is refused by the store and drops out of the previews at once, while its history stays in storage', async t => {
+  const w = world(t, { records: [machine, mine('mac'), mine('nas')] });
+  let target = null;
+  const list = w.host.coda.list;
+  w.host.coda.list = async (kind, filter) => (await list(kind, filter)).map(entry => (target && entry.id === 'mac' ? { ...entry, spec: { ...entry.spec, objectId: target } } : entry));
+  await w.start();
+  await advance(1);
+  const items = async () => (await w.record()).previews.items.map(item => [item.sourceId, item.objectId]).sort();
+  assert.deepEqual(await items(), [['mac', oid('mac')], ['nas', oid('nas')]]);
+  const published = w.replaces.length;
+  target = oid('elsewhere');
+  await advance(60 * SEC, 10 * SEC);
+  assert.ok(w.replaces.length > published);
+  assert.deepEqual(await items(), [['nas', oid('nas')]]);
+  assert.deepEqual((await w.call('storage')).sources.map(source => [source.sourceId, source.objectId]), [['mac', oid('mac')], ['nas', oid('nas')]]);
+  assert.deepEqual((await w.call('describe', { objectId: oid('mac') })).series.map(row => row.seriesId), ['mac/cpu']);
+  assert.equal((await w.call('describe', { objectId: oid('elsewhere') })).series.length, 0);
+  // 改回原对象，资格随之恢复。
+  target = null;
+  await advance(60 * SEC, 10 * SEC);
+  assert.deepEqual(await items(), [['mac', oid('mac')], ['nas', oid('nas')]]);
 });

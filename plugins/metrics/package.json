@@ -102,8 +102,8 @@
           "properties": {
             "objectId": {
               "type": "string",
-              "description": "被观测对象的稳定 ID，同一对象的多个来源共用。",
-              "minLength": 1,
+              "description": "被观测对象的规范 Coda 对象资源地址 coda://<种类>/<UUID>（UUID 大小写不限，入库归一化为小写；允许离线对象）；同一对象的多个来源共用。一个来源记录终身绑定一个对象，换目标请发布新的来源记录。",
+              "pattern": "^coda://[a-z][a-z0-9-]{0,62}/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
               "maxLength": 256
             },
             "name": {
@@ -345,7 +345,14 @@
                     "properties": {
                       "objectId": {
                         "type": "string",
-                        "description": "对象 ID。"
+                        "description": "对象的规范 Coda 对象资源地址。",
+                        "pattern": "^coda://[a-z][a-z0-9-]{0,62}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                        "maxLength": 256
+                      },
+                      "sourceId": {
+                        "type": "string",
+                        "description": "来源 ID：这条预览取自哪个当前有效的来源。",
+                        "minLength": 1
                       },
                       "seriesId": {
                         "type": "string",
@@ -383,6 +390,7 @@
                     },
                     "required": [
                       "objectId",
+                      "sourceId",
                       "seriesId",
                       "name",
                       "unit"
@@ -459,8 +467,9 @@
                 },
                 "objectId": {
                   "type": "string",
-                  "description": "只列这个对象。",
-                  "minLength": 1
+                  "description": "只列这个对象（规范 Coda 对象资源地址，UUID 大小写不限）。",
+                  "pattern": "^coda://[a-z][a-z0-9-]{0,62}/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                  "maxLength": 256
                 },
                 "cursor": {
                   "type": "string",
@@ -502,8 +511,9 @@
                       },
                       "objectId": {
                         "type": "string",
-                        "description": "被观测对象 ID。",
-                        "minLength": 1
+                        "description": "被观测对象的规范 Coda 对象资源地址。",
+                        "pattern": "^coda://[a-z][a-z0-9-]{0,62}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                        "maxLength": 256
                       },
                       "name": {
                         "type": "string",
@@ -1127,7 +1137,9 @@
                       },
                       "objectId": {
                         "type": "string",
-                        "description": "被观测对象 ID。"
+                        "description": "被观测对象的规范 Coda 对象资源地址。",
+                        "pattern": "^coda://[a-z][a-z0-9-]{0,62}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                        "maxLength": 256
                       },
                       "seriesCount": {
                         "type": "integer",

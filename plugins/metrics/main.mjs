@@ -1,7 +1,7 @@
 // 观测存储的插件入口（Coda 的 docs/plugins.md「插件宿主」）：常驻，随后端启动（activationEvents: onStartupFinished）。
 // 打开 <状态目录>/metrics.sqlite，登记 metrics/series@1 的 6 个操作，由调度器采样本机持有的 metrics/source@1，并发布本机唯一的一条 metrics/series@1 发现记录。
 // 设置变化只热更新采样周期、容量上限与默认保留期；apply-retention 已持久化在库里的保留策略优先于设置里的保留期。
-// 发现记录的发布有界：启动就绪、每轮维护（60 秒）、来源数或序列数变化、apply-retention 与 purge-source 完成后各一次；
+// 发现记录的发布有界：启动就绪、每轮维护（60 秒）、来源数或序列数变化、有效来源集合变化、apply-retention 与 purge-source 完成后各一次；
 // 10 秒一次的采样本身不发布。发布全部合并成单飞：进行中时来的请求并进紧接着的一次。
 // 预览重算或发布失败时不回滚已提交的数据改动：previewDirty（refreshError 或 publishError 非空，即刷新或发布还欠着）保持为真，每轮维护的刷新会自动重试；
 // apply-retention、purge-source 的结果里带 previewSynced 与脱敏后的 previewError，让调用方知道目录里的预览还没跟上。
@@ -32,7 +32,7 @@ export async function activate(coda) {
   } };
 
   // —— 发现记录 ——
-  const item = () => ({ key: KEY, spec: store.record({ name: NAME, machineName: (machine.name ?? hostname()).slice(0, 128) }), status: store.status });
+  const item = () => ({ key: KEY, spec: store.record({ name: NAME, machineName: (machine.name ?? hostname()).slice(0, 128), activeSourceIds: scheduler.activeIds() }), status: store.status });
   const publish = () => {
     pending = true;
     return loop ??= (async () => {
@@ -45,14 +45,14 @@ export async function activate(coda) {
       } finally { loop = null; }
     })();
   };
-  // 来源数与序列数：变了就要重算预览并发布。
-  const shape = () => { const { sources, series } = store.q('SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM series) AS series').get(); return `${sources}/${series}`; };
+  // 来源数、序列数与当前有效来源的集合：变了就要重算预览并发布。
+  const shape = () => { const { sources, series } = store.q('SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM series) AS series').get(); return `${sources}/${series}/${JSON.stringify(scheduler.activeIds().sort())}`; };
   // 重算预览缓存再发布；publishStale 为假时，缓存没能更新（超预算跳过或重算失败）就不发布，免得把过期的预览当成刚清掉数据后的结果发出去。
   const refresh = (publishStale = true) => {
     if (stopped) return;
     let synced = true;
     try {
-      const result = store.refreshPreviews();
+      const result = store.refreshPreviews(scheduler.activeIds());
       refreshError = result.refreshed ? null : '预览没有刷新：超出容量预算，暂停写入';
       synced = result.refreshed;
     } catch (error) { synced = false; refreshError = brief('刷新预览失败', error); report('刷新预览失败，下一轮再试')(error); }
@@ -122,7 +122,7 @@ export async function activate(coda) {
   ready = true;
   await scheduler.start();
   if (stopped) return;
-  await refresh();
+  await (signature === null ? refresh() : loop);
 }
 
 export function deactivate() {

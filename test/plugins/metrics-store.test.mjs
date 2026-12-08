@@ -2,6 +2,7 @@
 // 先汇总后裁剪的降采样与崩溃续跑、来源停用后的过期清理、容量与序列数上限、range 的分辨率、缺口、覆盖率与 P95 口径、
 // storage 的真实字节、保留期预演与应用、按来源清除，以及预览的 2048 字节硬上限。时钟由测试注入，库建在临时目录。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -10,15 +11,16 @@ import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol
 import { manifestProblem, pointProblem } from '@coda-console/protocol/validate';
 import * as main from '../../plugins/metrics/main.mjs';
 import { buildPreviews, compactValue, PREVIEW_MAX_BYTES, previewBytes } from '../../plugins/metrics/lib/preview.mjs';
-import { decodeSeriesId, encodeSeriesId, openStore } from '../../plugins/metrics/lib/store.mjs';
+import { decodeSeriesId, encodeSeriesId, isCanonicalObjectId, normalizeObjectId, openStore } from '../../plugins/metrics/lib/store.mjs';
 
 const DIR = new URL('../../plugins/metrics/', import.meta.url);
 const MANIFEST = JSON.parse(await import('node:fs').then(fs => fs.readFileSync(new URL('package.json', DIR), 'utf8')));
 const [SOURCE, SERIES] = MANIFEST.contributes.protocols;
 const SEC = 1000, MIN = 60 * SEC, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const T0 = Date.UTC(2026, 0, 1);
-const MAC = { sourceId: 'mac', objectId: 'mac-studio', name: 'Mac Studio', sourceType: 'machine', intervalSeconds: 10 };
-const NAS = { sourceId: 'nas', objectId: 'nas-1', name: 'NAS', sourceType: 'nas', intervalSeconds: 10 };
+const oid = name => createHash('md5').update(name).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, 'coda://machines/$1-$2-$3-$4-$5');
+const MAC = { sourceId: 'mac', objectId: oid('mac-studio'), name: 'Mac Studio', sourceType: 'machine', intervalSeconds: 10 };
+const NAS = { sourceId: 'nas', objectId: oid('nas-1'), name: 'NAS', sourceType: 'nas', intervalSeconds: 10 };
 
 const sample = (kind, seriesId, observedAt, value, extra = {}) => ({ seriesId, name: seriesId, unit: kind === 'gauge' ? '%' : 'B', kind, observedAt, value, quality: 'ok', ...extra });
 const gauge = (...args) => sample('gauge', ...args);
@@ -406,8 +408,8 @@ test('bucket markers are reported even right after an empty bucket, and the open
 
 test('global series IDs encode source and series reversibly, so slashes in either never collide', t => {
   const ctx = setup(t);
-  ctx.store.ingest({ ...MAC, sourceId: 'a/b', objectId: 'x' }, [gauge('c', T0 + 10 * SEC, 1)]);
-  ctx.store.ingest({ ...MAC, sourceId: 'a', objectId: 'y' }, [gauge('b/c', T0 + 10 * SEC, 2)]);
+  ctx.store.ingest({ ...MAC, sourceId: 'a/b', objectId: oid('x') }, [gauge('c', T0 + 10 * SEC, 1)]);
+  ctx.store.ingest({ ...MAC, sourceId: 'a', objectId: oid('y') }, [gauge('b/c', T0 + 10 * SEC, 2)]);
   const ids = ctx.store.describe().series.map(s => s.seriesId);
   assert.deepEqual(ids, ['a%2Fb/c', 'a/b%2Fc']);
   assert.deepEqual(ids.map(decodeSeriesId), [{ sourceId: 'a/b', seriesId: 'c' }, { sourceId: 'a', seriesId: 'b/c' }]);
@@ -418,7 +420,7 @@ test('global series IDs encode source and series reversibly, so slashes in eithe
   assert.deepEqual(range.series.map(s => [s.seriesId, s.points[0].value]), [['a%2Fb/c', 1], ['a/b%2Fc', 2]]);
   assert.deepEqual(range.missing, ['a/b/c', '%E0/x']);
   ctx.store.refreshPreviews();
-  assert.deepEqual(ctx.store.record({ name: 'x', machineName: 'm' }).previews.items.map(i => i.seriesId), ['a%2Fb/c', 'a/b%2Fc']);
+  assert.deepEqual(ctx.store.record({ name: 'x', machineName: 'm' }).previews.items.map(i => i.seriesId).sort(), ['a%2Fb/c', 'a/b%2Fc']);
 });
 
 test('describe pages through the catalog and filters by source and object', t => {
@@ -430,7 +432,7 @@ test('describe pages through the catalog and filters by source and object', t =>
   assert.deepEqual(first.series.map(s => s.seriesId), ['mac/a', 'mac/b']);
   const second = ctx.store.describe({ limit: 2, cursor: first.nextCursor });
   assert.deepEqual([second.series.map(s => s.seriesId), second.nextCursor], [['mac/c', 'nas/disk'], null]);
-  assert.deepEqual(ctx.store.describe({ objectId: 'nas-1' }).series.map(s => [s.seriesId, s.kind, s.resolutions, s.earliestAt]), [['nas/disk', 'counter', [], null]]);
+  assert.deepEqual(ctx.store.describe({ objectId: oid('nas-1') }).series.map(s => [s.seriesId, s.kind, s.resolutions, s.earliestAt]), [['nas/disk', 'counter', [], null]]);
   assert.deepEqual(ctx.store.describe({ sourceId: 'mac' }).series.map(s => [s.overview, s.group, s.expectedIntervalMs]), [[true, 'cpu', 10 * SEC], [false, 'cpu', 10 * SEC], [false, 'cpu', 10 * SEC]]);
   assert.throws(() => ctx.store.describe({ cursor: 'x' }), { code: 'invalid_input' });
 });
@@ -588,12 +590,13 @@ test('purge-source never rebuilds a boundary bucket from an already pruned finer
 
 test('previews: up to two preferred series per object with 24 rounded values, degrading step by step and never over 2048 bytes', t => {
   const object = (objectId, n, name = 'x') => ({ objectId, series: Array.from({ length: n }, (_, i) => ({
-    seriesId: `${objectId}/s${i}`, name: `${name}${i}`, unit: '%', overview: i === n - 1, start: T0, stepMs: MIN,
+    sourceId: `src-${objectId}`, seriesId: `${objectId}/s${i}`, name: `${name}${i}`, unit: '%', overview: i === n - 1, start: T0, stepMs: MIN,
     values: Array.from({ length: 24 }, (_, k) => (k === 3 ? null : 12.345678 + k)),
   })) });
   const small = buildPreviews([object('b', 3), object('a', 3)]);
   assert.equal(small.level, 'full');
   assert.deepEqual(small.items.map(i => i.seriesId), ['a/s2', 'a/s0', 'b/s2', 'b/s0']);
+  assert.deepEqual(small.items.map(i => i.sourceId), ['src-a', 'src-a', 'src-b', 'src-b']);
   assert.deepEqual(small.items[0].values.slice(0, 5), [12.35, 13.35, 14.35, null, 16.35]);
   assert.deepEqual([small.items[0].start, small.items[0].stepMs, small.items[0].values.length], [T0, MIN, 24]);
   assert.deepEqual([compactValue(123456.7), compactValue(-0.0000123456), compactValue(Number.NaN), Object.is(compactValue(-0), 0)], [123500, -0.00001235, null, true]);
@@ -612,7 +615,7 @@ test('previews: up to two preferred series per object with 24 rounded values, de
   // 存储侧：预览缓存按来源取首选序列最近 24 分钟，记录 spec 合乎协议。
   const ctx = setup(t);
   feed(ctx, MAC, T0, T0 + HOUR, 10 * SEC, at => [gauge('cpu', at, 50, { overview: true }), gauge('mem', at, 70), gauge('swap', at, 1)]);
-  for (let i = 0; i < 60; i++) ctx.store.ingest({ ...NAS, sourceId: `nas-${i}`, objectId: `nas-${i}` }, [gauge('disk', T0 + HOUR - 10 * SEC, i)]);
+  for (let i = 0; i < 60; i++) ctx.store.ingest({ ...NAS, sourceId: `nas-${i}`, objectId: oid(`nas-${i}`) }, [gauge('disk', T0 + HOUR - 10 * SEC, i)]);
   ctx.clock.t = T0 + HOUR;
   ctx.store.refreshPreviews();
   const record = ctx.store.record({ name: '观测存储', machineName: 'Mac Studio' });
@@ -635,4 +638,106 @@ test('a store reopened on the same directory keeps data, watermarks and status',
   assert.deepEqual([ctx.count('raw'), ctx.count('m1'), ctx.store.meta('w1'), ctx.store.status.lastError], snapshot);
   assert.match(snapshot[3], /max_series/);
   assert.equal(ctx.get('PRAGMA journal_mode').journal_mode, 'wal');
+});
+
+test('objectId is a canonical Coda object address: UUID case is normalized, everything else is refused', t => {
+  const id = 'coda://machines/0A1B2C3D-4e5f-4a6b-8c7d-9E0F1A2B3C4D', canonical = id.toLowerCase();
+  assert.equal(normalizeObjectId(id), canonical);
+  assert.equal(normalizeObjectId(canonical), canonical);
+  assert.equal(normalizeObjectId('coda://openwrt-1router-21/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'), 'coda://openwrt-1router-21/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d');
+  assert.deepEqual([isCanonicalObjectId(canonical), isCanonicalObjectId(id), isCanonicalObjectId(null), isCanonicalObjectId(undefined)], [true, false, false, false]);
+  for (const bad of [
+    'mac-studio', '', null, undefined, 7, {}, 'machines/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+    'coda+space://machines/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', 'http://machines/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+    `${canonical}?x=1`, `${canonical}#f`, `${canonical}/extra`, `${canonical}/`, ` ${canonical}`, `${canonical}\n`,
+    'coda://machines/not-a-uuid', 'coda://machines/0a1b2c3d4e5f4a6b8c7d9e0f1a2b3c4d', 'coda://machines/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4',
+    'coda://Machines/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', 'coda://1machines/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', 'coda:///0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+  ]) assert.equal(normalizeObjectId(bad), null, String(bad));
+  const ctx = setup(t);
+  assert.throws(() => ctx.store.ingest({ ...MAC, objectId: 'mac-studio' }, [gauge('cpu', T0 + 10 * SEC, 1)]), { code: 'invalid_input' });
+  assert.equal(ctx.count('sources'), 0);
+  assert.throws(() => ctx.store.describe({ objectId: 'mac-studio' }), { code: 'invalid_input' });
+  ctx.store.ingest({ ...MAC, objectId: id }, [gauge('cpu', T0 + 10 * SEC, 1)]);
+  assert.equal(ctx.get('SELECT object_id FROM sources').object_id, canonical);
+  assert.deepEqual([id, canonical].map(objectId => ctx.store.describe({ objectId }).series.map(row => row.objectId)), [[canonical], [canonical]]);
+  assert.deepEqual(ctx.store.storage().sources.map(source => source.objectId), [canonical]);
+  valid('describe', ctx.store.describe());
+  valid('storage', ctx.store.storage());
+  const spec = { objectId: id, name: 'n', sourceType: 'machine', intervalSeconds: 10 };
+  assert.equal(pointProblem(SOURCE.spec, spec, 'spec'), null);
+  for (const objectId of ['mac-studio', `${canonical}?x=1`, `${canonical}#f`, 'coda+space://machines/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d']) assert.notEqual(pointProblem(SOURCE.spec, { ...spec, objectId }, 'spec'), null, objectId);
+  assert.notEqual(pointProblem(SERIES.operations.describe.input, { objectId: 'mac-studio' }, 'describe'), null);
+  assert.equal(pointProblem(SERIES.operations.describe.input, { objectId: id }, 'describe'), null);
+});
+
+test('two sources of one object with same-named metrics are stored side by side and both come back by objectId', t => {
+  const ctx = setup(t);
+  const object = oid('router'), a = { ...MAC, sourceId: 'router-a', objectId: object }, b = { ...MAC, sourceId: 'router-b', objectId: object };
+  for (let i = 1; i <= 3; i++) {
+    ctx.clock.t = T0 + i * 10 * SEC;
+    ctx.store.ingest(a, [gauge('cpu', T0 + i * 10 * SEC, 10 + i)]);
+    ctx.store.ingest(b, [gauge('cpu', T0 + i * 10 * SEC, 20 + i)]);
+  }
+  const series = ctx.store.describe({ objectId: object }).series;
+  assert.deepEqual(series.map(row => [row.seriesId, row.sourceId, row.objectId]), [['router-a/cpu', 'router-a', object], ['router-b/cpu', 'router-b', object]]);
+  ctx.clock.t = T0 + MIN;
+  const range = ctx.store.range({ seriesIds: series.map(row => row.seriesId), from: T0, to: T0 + MIN });
+  assert.deepEqual(range.series.map(row => row.points.map(point => point.value)), [[11, 12, 13], [21, 22, 23]]);
+  assert.deepEqual(ctx.store.describe({ objectId: oid('other') }).series, []);
+});
+
+test('a source record never moves to another object: the store refuses and keeps the old binding and history, while name, group and period still update', t => {
+  const ctx = setup(t);
+  ctx.store.ingest(MAC, [gauge('cpu', T0 + 10 * SEC, 1)]);
+  const before = { sources: ctx.all('SELECT * FROM sources'), raw: ctx.all('SELECT * FROM raw'), series: ctx.all('SELECT * FROM series') };
+  assert.throws(() => ctx.store.ingest({ ...MAC, objectId: oid('someone-else') }, [gauge('cpu', T0 + 20 * SEC, 2), gauge('mem', T0 + 20 * SEC, 3)]), { code: 'conflict', message: /不能改绑/ });
+  assert.deepEqual({ sources: ctx.all('SELECT * FROM sources'), raw: ctx.all('SELECT * FROM raw'), series: ctx.all('SELECT * FROM series') }, before);
+  assert.deepEqual(ctx.store.describe({ objectId: oid('someone-else') }).series, []);
+  assert.deepEqual(ctx.store.describe({ objectId: MAC.objectId }).series.map(row => row.seriesId), ['mac/cpu']);
+  // 同一对象下改名称、分组、采样周期照常。
+  ctx.store.ingest({ ...MAC, objectId: MAC.objectId.toUpperCase().replace('CODA://MACHINES/', 'coda://machines/'), name: 'Renamed', group: 'lab', intervalSeconds: 30 }, [gauge('cpu', T0 + 30 * SEC, 2)]);
+  assert.deepEqual(ctx.get('SELECT object_id, name, grp, interval_ms FROM sources'), { object_id: MAC.objectId, name: 'Renamed', grp: 'lab', interval_ms: 30_000 });
+  // 换目标要发布新的来源记录：新来源 ID 下是另一条历史。
+  ctx.store.ingest({ ...MAC, sourceId: 'mac-2', objectId: oid('someone-else') }, [gauge('cpu', T0 + 30 * SEC, 9)]);
+  assert.deepEqual(ctx.store.describe({ objectId: oid('someone-else') }).series.map(row => row.seriesId), ['mac-2/cpu']);
+});
+
+test('a registered series keeps its kind and unit: a changed unit is refused without touching the old one, while name, group and overview still update', t => {
+  const ctx = setup(t);
+  ctx.store.ingest(MAC, [gauge('cpu', T0 + 10 * SEC, 1)]);
+  const bad = ctx.store.ingest(MAC, [gauge('cpu', T0 + 20 * SEC, 2, { unit: 'B' }), gauge('cpu', T0 + 30 * SEC, 3, { unit: 'B' }), gauge('mem', T0 + 20 * SEC, 4)]);
+  assert.deepEqual([bad.accepted, bad.rejected, bad.errors], [1, 2, [{ seriesId: 'cpu', code: 'unit_mismatch' }, { seriesId: 'cpu', code: 'unit_mismatch' }]]);
+  assert.match(ctx.get('SELECT last_error FROM sources').last_error, /unit_mismatch：cpu/);
+  assert.deepEqual(ctx.store.describe().series.map(row => [row.seriesId, row.unit]), [['mac/cpu', '%'], ['mac/mem', '%']]);
+  ctx.clock.t = T0 + MIN;
+  assert.deepEqual(ctx.store.range({ seriesIds: ['mac/cpu'], from: T0, to: T0 + MIN }).series[0].points.map(point => [point.value]), [[1]]);
+  const renamed = ctx.store.ingest(MAC, [gauge('cpu', T0 + 40 * SEC, 5, { name: 'CPU load', group: 'cpu', overview: true })]);
+  assert.equal(renamed.accepted, 1);
+  assert.deepEqual(ctx.store.describe().series.map(row => [row.name, row.group, row.unit, row.overview]).slice(0, 1), [['CPU load', 'cpu', '%', true]]);
+  assert.equal(ctx.store.ingest(MAC, [counter('cpu', T0 + 50 * SEC, 5)]).errors[0].code, 'kind_mismatch');
+});
+
+test('previews carry the sourceId, stay within 2048 bytes and cover only the active sources; a deactivated source keeps its history in storage and can still be purged', t => {
+  const ctx = setup(t);
+  const object = oid('router'), one = { ...NAS, sourceId: 'router-a', objectId: object }, two = { ...NAS, sourceId: 'router-b', objectId: object };
+  for (const source of [MAC, one, two]) ctx.store.ingest(source, [gauge('cpu', T0 + 10 * SEC, 1, { overview: true }), gauge('mem', T0 + 10 * SEC, 2)]);
+  ctx.clock.t = T0 + 5 * MIN;
+  ctx.store.refreshPreviews(['mac', 'router-a']);
+  const record = ctx.store.record({ name: 'x', machineName: 'm', activeSourceIds: ['mac', 'router-a'] });
+  assert.ok(previewBytes(record.previews) <= PREVIEW_MAX_BYTES);
+  assert.deepEqual(record.previews.items.map(item => [item.objectId, item.sourceId, item.seriesId]).sort(), [[MAC.objectId, 'mac', 'mac/cpu'], [MAC.objectId, 'mac', 'mac/mem'], [object, 'router-a', 'router-a/cpu'], [object, 'router-a', 'router-a/mem']].sort());
+  assert.equal(pointProblem(SERIES.spec, record, 'spec'), null);
+  assert.deepEqual(ctx.all('SELECT source_id FROM previews ORDER BY source_id').map(row => row.source_id), ['mac', 'router-a']);
+  // 来源停用：现行预览撤下，库里的历史照旧可查、可清。
+  ctx.store.refreshPreviews(['mac']);
+  const after = ctx.store.record({ name: 'x', machineName: 'm', activeSourceIds: ['mac'] });
+  assert.deepEqual([...new Set(after.previews.items.map(item => item.sourceId))], ['mac']);
+  assert.equal(ctx.store.record({ name: 'x', machineName: 'm', activeSourceIds: [] }).previews.items.length, 0);
+  assert.deepEqual(ctx.store.storage().sources.map(source => source.sourceId), ['mac', 'router-a', 'router-b']);
+  assert.deepEqual(ctx.store.describe({ sourceId: 'router-b' }).series.map(row => row.seriesId), ['router-b/cpu', 'router-b/mem']);
+  assert.equal(ctx.store.range({ seriesIds: ['router-b/cpu'], from: T0, to: T0 + MIN }).series[0].points.length, 1);
+  assert.equal(ctx.store.purgeSource({ sourceId: 'router-b', beforeAt: T0 + MIN }).deleted.rawPoints, 2);
+  // 不给 activeSourceIds 就是库里全部来源；已清空的 router-b 没有序列，自然没有预览。
+  ctx.store.refreshPreviews();
+  assert.deepEqual([...new Set(ctx.store.record({ name: 'x', machineName: 'm' }).previews.items.map(item => item.sourceId))].sort(), ['mac', 'router-a']);
 });

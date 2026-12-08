@@ -5,8 +5,14 @@
 //   排期：每个来源一个计时器，上一轮 sample 真正返回（成功、失败或宿主自己的超时）之后才排下一轮，同一来源绝不重叠；周期 = max(全局周期, 来源声明的周期)，
 //         连续失败按 2 的幂退避（至多 5 分钟，来源自己的周期更长就按它的）；一个来源的超时与报错只记在它自己的状态里。
 //         在途占位按来源 ID 记在 inflight 里，不随来源撤销而清：身份失效又恢复后，同一来源的新一轮要等原查询 settle 才发。
+//         每次 sample 发起时锁定当时的目标 objectId（须是规范 Coda 对象地址，否则不发查询、记错误），并发一枚只会作废、不会恢复的令牌：
+//         对账一旦看到这个来源被撤销，或它的 objectId 变了（含 A→B→A 改回），就当场作废令牌（改绑另记一条错误）；结果回来时令牌已作废就丢弃，不写库、不记状态；
+//         来源撤销后又恢复，或改绑后又改回，旧查询的回包也不会被新一轮放行。
+//         已登记的来源在库里终身绑定一个 objectId，改绑后的下一轮由 store 拒收并记错误（换目标要发布新的来源记录）。
 //         本地的超时只记账（记错误、加退避计数、abort signal），不放开在途占位：查询没返回之前不排下一轮；超时后才返回的结果不写库。
 //   维护：每 MAINTENANCE_MS 一次 store.maintain()（降采样、过期清理、容量裁剪），不看有没有来源、来源是否停用。
+import { normalizeObjectId } from './store.mjs';
+
 export const SOURCE = 'metrics/source@1';
 export const SAMPLE_TIMEOUT_MS = 15_000;
 export const MAINTENANCE_MS = 60_000;
@@ -16,7 +22,7 @@ const report = what => error => console.error(`观测存储：${what}：${error?
 const text = value => typeof value === 'string' && value !== '';
 const usable = spec => text(spec?.objectId) && text(spec.name) && text(spec.sourceType) && Number.isInteger(spec.intervalSeconds) && spec.intervalSeconds >= 1;
 
-// store：openStore 的结果；self：() => 本机 ID；notify('ingest' | 'tick')：写入了一批 / 维护完一轮。
+// store：openStore 的结果；self：() => 本机 ID；notify('ingest' | 'tick' | 'sources')：写入了一批 / 维护完一轮 / 有效来源的集合变了。
 export class Scheduler {
   constructor({ coda, store, self, intervalMs, notify, maintenanceMs = MAINTENANCE_MS }) {
     Object.assign(this, { coda, store, self, intervalMs, notify, maintenanceMs });
@@ -48,8 +54,19 @@ export class Scheduler {
 
   // 撤掉全部来源：计时器、超时计时器与在途查询的 signal 都停掉；在途的结果回来时因为 gone 被丢弃。
   drop() {
-    for (const source of this.sources.values()) { source.gone = true; clearTimeout(source.timer); clearTimeout(source.deadline); source.abort?.abort(); }
+    const had = [...this.sources.values()].some(source => !source.gone);
+    for (const source of this.sources.values()) { source.gone = true; if (source.token) source.token.valid = false; clearTimeout(source.timer); clearTimeout(source.deadline); source.abort?.abort(); }
     this.sources.clear();
+    if (had && !this.stopped) this.notify('sources');
+  }
+
+  // 当前有预览资格的来源 ID：本机持有、未撤销，且当前声明的规范 objectId 与库里登记的绑定一致（还没入过库也算）；
+  // 改绑被拒的来源失去资格，旁路预览不再发布它旧对象的预览，历史仍在库里可查可清。
+  activeIds() {
+    return [...this.sources.values()].filter(source => {
+      const bound = this.store.objectOf(source.id);
+      return !source.gone && (bound === undefined || bound === normalizeObjectId(source.spec.objectId));
+    }).map(source => source.id);
   }
 
   // 本机身份变了（含变成 null）就当场撤掉旧身份下的全部来源。
@@ -96,9 +113,11 @@ export class Scheduler {
     this.follow(me);
     if (this.stopped || !text(me)) return;
     const present = new Map(entries.filter(entry => entry?.owner === me && text(entry.id) && usable(entry.spec)).map(entry => [entry.id, entry.spec]));
+    const before = JSON.stringify(this.activeIds().sort());
     for (const source of this.sources.values()) {
       if (present.has(source.id) || source.gone) continue;
       source.gone = true;
+      if (source.token) source.token.valid = false;
       clearTimeout(source.timer);
       if (!source.running) this.sources.delete(source.id);
     }
@@ -110,11 +129,16 @@ export class Scheduler {
         this.schedule(source);
       } else {
         const changed = known.gone || known.spec.intervalSeconds !== spec.intervalSeconds;
+        if (known.token?.valid && normalizeObjectId(spec.objectId) !== known.token.target) {
+          known.token.valid = false;
+          this.fail(known, new Error(`来源 ${id} 的 objectId 在采样期间由 ${known.token.target} 改成了 ${spec.objectId}，丢弃这次结果`));
+        }
         known.spec = spec;
         known.gone = false;
         if (changed && !known.running) this.schedule(known);
       }
     }
+    if (JSON.stringify(this.activeIds().sort()) !== before) this.notify('sources');
   }
 
   gap(source) {
@@ -136,6 +160,7 @@ export class Scheduler {
     const busy = this.inflight.get(source.id);
     if (busy) { busy.then(() => { if (!this.stopped && !source.gone && !source.running) this.schedule(source); }); return; }
     source.running = true;
+    const token = source.token = { valid: true, target: normalizeObjectId(source.spec.objectId) };
     source.abort = new AbortController();
     let timedOut = false;
     source.deadline = setTimeout(() => {
@@ -144,20 +169,23 @@ export class Scheduler {
       source.abort.abort();
     }, SAMPLE_TIMEOUT_MS);
     try {
+      const { target } = token;
+      if (target === null) throw new Error(`来源 ${source.id} 的 objectId 不是规范 Coda 对象地址（coda://<种类>/<UUID>）：${source.spec.objectId}`);
       const query = this.coda.query({ kind: SOURCE, id: source.id }, 'sample', {}, { timeout: SAMPLE_TIMEOUT_MS, signal: source.abort.signal });
       const held = query.then(() => {}, () => {}).then(() => { if (this.inflight.get(source.id) === held) this.inflight.delete(source.id); });
       this.inflight.set(source.id, held);
       const result = await query;
-      if (timedOut || this.stopped || source.gone || source.owner !== this.self()) return;
+      if (timedOut || this.stopped || source.gone || !token.valid || source.owner !== this.self()) return;
       if (!Array.isArray(result?.samples)) throw new Error('sample 的结果里没有 samples 数组');
       const { objectId, name, sourceType, intervalSeconds, group } = source.spec;
-      this.store.ingest({ sourceId: source.id, objectId, name, sourceType, intervalSeconds, group }, result.samples);
+      this.store.ingest({ sourceId: source.id, objectId: target, name, sourceType, intervalSeconds, group }, result.samples);
       Object.assign(source, { state: 'ok', lastSampleAt: Date.now(), failures: 0, error: undefined });
       this.notify('ingest');
     } catch (error) {
-      if (!timedOut && !this.stopped && !source.gone) this.fail(source, error);
+      if (!timedOut && !this.stopped && !source.gone && token.valid) this.fail(source, error);
     } finally {
       clearTimeout(source.deadline);
+      source.token = null;
       source.running = false;
       source.finishedAt = Date.now();
       if (source.gone) { if (this.sources.get(source.id) === source) this.sources.delete(source.id); }

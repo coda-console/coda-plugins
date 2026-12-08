@@ -14,13 +14,13 @@ export const previewBytes = previews => Buffer.byteLength(JSON.stringify(preview
 const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 function item(objectId, series, points) {
-  const head = { objectId, seriesId: series.seriesId, name: series.name, unit: series.unit };
+  const head = { objectId, sourceId: series.sourceId, seriesId: series.seriesId, name: series.name, unit: series.unit };
   if (!points) return head;
   const n = Math.min(points, series.values.length);
   return { ...head, start: series.start + (series.values.length - n) * series.stepMs, stepMs: series.stepMs, values: series.values.slice(-n).map(compactValue) };
 }
 
-// objects：[{ objectId, series: [{ seriesId, name, unit, overview, start, stepMs, values }] }]，values 是从 start 起的等距桶。
+// objects：[{ objectId, series: [{ sourceId, seriesId, name, unit, overview, start, stepMs, values }] }]，values 是从 start 起的等距桶。
 export function buildPreviews(objects, { maxBytes = PREVIEW_MAX_BYTES } = {}) {
   const picked = objects
     .map(({ objectId, series }) => ({ objectId, series: [...series].sort((a, b) => Number(b.overview) - Number(a.overview) || order(a.seriesId, b.seriesId)).slice(0, PREVIEW_SERIES_PER_OBJECT) }))
