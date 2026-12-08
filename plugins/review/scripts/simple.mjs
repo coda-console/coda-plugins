@@ -7,10 +7,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { json, output } from './step.mjs';
+import { json, output, parsePrUrl } from './step.mjs';
 
 const env = process.env, action = process.argv[2];
 const selfReview = env.SELF_REVIEW === 'true';
+// Not empty: this run is a member of that delivery (composer/deliver), which merges; it only gets its pull request ready.
+const delivery = env.DELIVERY ?? '';
 const flow = selfReview ? 'develop-reflect' : 'simple';
 const statePath = join(env.CODA_ARTIFACTS, 'simple.json');
 const run = (command, args, commandEnv = env) => execFileSync(command, args, { env: commandEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
@@ -18,8 +20,81 @@ const git = (...args) => run('git', args), gh = (...args) => run('gh', args);
 const tryGit = (...args) => { const done = spawnSync('git', args, { encoding: 'utf8' }); return done.status === 0 ? done.stdout.trim() : null; };
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
 const save = value => writeFileSync(statePath, JSON.stringify(value));
+// What a review of a version left: not the next version's.
+const forget = ({ review: _review, kept: _kept, keptBy: _keptBy, ...rest }) => ({ ...rest, reviewed: false });
+// A delivery's version is gone, its review and checks with it: the next push starts the gates again, from the same commit too.
+const renew = state => ({ ...forget(state), head: '', rounds: 0, deviceHead: '', gate: undefined, ready: undefined });
 // What the agent is asked to change: kept for the next 「修改后答复」 (`problem`).
 const ask = (value, text) => { save({ ...value, feedback: text }); output('feedback', text); };
+
+// What this plugin's module answers (main.mjs), as the process may ask: Coda's records, never its database.
+const self = (name, input) => JSON.parse(run('coda', ['self', name, JSON.stringify(input)]));
+const fail = text => { console.error(text); process.exit(1); };
+// The run's own pull request is its own: it is opened as no session's, so the PR watch starts no other run for it.
+const { CODA_THREAD_ID: _thread, ...withoutThread } = env;
+const ghOwn = (...args) => run('gh', args, selfReview || delivery ? withoutThread : env);
+const viewPr = (url, fields) => JSON.parse(ghOwn('pr', 'view', url, '--json', fields));
+
+// The delivery is an active composer/deliver run of this machine.
+function checkDelivery() {
+  const found = self('run', { run: delivery });
+  if (!found.local || found.plugin !== 'composer' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state))
+    fail(`交付 ${delivery} 不是本机进行中的 composer/deliver 运行`);
+}
+// The change the delivery hands in: both parts or none, the commit named by the ref it was pushed under.
+function handoff() {
+  const ref = env.HANDOFF_REF ?? '', head = env.HANDOFF_HEAD ?? '';
+  if (!ref !== !head) fail('handoffRef 与 handoffHead 须同时给出或同时留空');
+  if (!ref) return null;
+  if (!/^[0-9a-f]{40}$/.test(head)) fail(`handoffHead 须是 40 位小写十六进制：${head}`);
+  if (ref !== `refs/heads/delivery/${delivery}/${head}`) fail(`handoffRef 须是 refs/heads/delivery/${delivery}/${head}：${ref}`);
+  return { ref, head };
+}
+// The pull request is not followed by a run of its own already (another session's, a manual one): that one is shown, never cancelled.
+function checkFollowers(url) {
+  const { project } = self('run', { run: env.GITHUB_RUN_ID });
+  const { runs } = self('pull-request-runs', { project, url: parsePrUrl(url).url });
+  if (runs.length) fail(`PR ${url} 已有进行中的 pull-request 运行：${runs.map(({ id }) => `coda://workflow-runs/${id}`).join('、')}。先处理它（流程不会替你取消），再重跑这一步。`);
+}
+// Where the pull request is not the one asked for: its repository, number, target branch and head.
+function mismatches(now, { url, base, head }) {
+  const was = parsePrUrl(now.url), want = parsePrUrl(url);
+  return [!was || `${was.host}/${was.repo}`.toLowerCase() !== `${want.host}/${want.repo}`.toLowerCase() ? `仓库 ${now.url}` : '',
+    now.number !== Number(want.number) ? `编号 ${now.number}` : '', now.baseRefName !== base ? `目标分支 ${now.baseRefName}` : '',
+    now.headRefOid !== head ? `提交 ${now.headRefOid}` : ''].filter(Boolean);
+}
+const expected = ({ url, base, head }) => { const want = parsePrUrl(url); return `应是 ${want.host}/${want.repo}#${want.number}、目标分支 ${base}、提交 ${head}`; };
+// A merged pull request is the one asked for, and says the commit it merged.
+function mergedProblem(now, expect) {
+  if (now.state !== 'MERGED') return `PR ${expect.url} 没有合并（${now.state}）`;
+  const wrong = [...mismatches(now, expect), now.mergeCommit?.oid ? '' : '没有合并提交'].filter(Boolean);
+  return wrong.length ? `PR ${expect.url} 已合并，但与要合并的不符（${expected(expect)}）：${wrong.join('；')}` : '';
+}
+// The pull request is still aimed at the branch it was made for: nothing is written to, nor merged into, another. Whether the
+// step is to stop: a delivery's version is void with its target (nothing it was checked or reviewed as stays; back on the right
+// branch, the next push starts the gates again), another run fails.
+function offTarget(url, now, base) {
+  if (now === base) return false;
+  const wrong = `PR ${url} 的目标分支现在是 ${now}，应是 ${base}：先在 GitHub 上把这个 PR 的目标分支改回 ${base}（gh pr edit ${url} --base ${base}）；合入 ${base} 解决不了。`;
+  if (!delivery) fail(wrong);
+  ask(renew(state), `${wrong}改回后再答复：流程重新推送，重跑项目检查、评审、合并前检查和 GitHub 检查。`);
+  output('route', 'drift');
+  return true;
+}
+// The repository the branch is pushed to (`git push origin`), as gh names it: the host only where it is not github.com.
+function originRepo() {
+  const at = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(git('remote', 'get-url', 'origin'));
+  if (!at) fail('origin 不是 GitHub 仓库的地址，不知道 PR 开在哪个仓库');
+  const [, host, owner, name] = at;
+  return { owner, name, repo: `${host.toLowerCase() === 'github.com' ? '' : `${host.toLowerCase()}/`}${owner}/${name}` };
+}
+// The run's own pull request already made on the repository (a fork's of the same branch name is another's): by this lane into this base.
+function ownPr({ owner, name, repo }, { lane, base }) {
+  const same = (a, b) => a?.toLowerCase() === b.toLowerCase();
+  const found = JSON.parse(ghOwn('pr', 'list', '-R', repo, '--head', lane, '--base', base, '--state', 'open', '--json', 'headRefName,baseRefName,isCrossRepository,headRepositoryOwner,headRepository,url,number'))
+    .find(pr => !pr.isCrossRepository && same(pr.headRepositoryOwner?.login, owner) && same(pr.headRepository?.name, name) && pr.headRefName === lane && pr.baseRefName === base);
+  return found?.url ?? '';
+}
 
 const target = () => env.BASE || gh('repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name');
 
@@ -28,9 +103,15 @@ switch (action) {
     // The agent that started the run names its branch (or works on its session's); given none, one is cut here from the
     // latest target for it, kept as it is when the run goes over this again. Only the branch: the agent opens its own
     // worktree on it, in the repository this step's checkout shares its branches with.
-    if (env.BRANCH) { output('branch', env.BRANCH); output('made', 'false'); break; }
-    const base = target(), branch = `agent/${flow}-${env.GITHUB_RUN_ID}`;
-    git('fetch', '--quiet', 'origin', base);
+    // A delivery's change is handed in as one commit, fetched by its ref and checked against the commit it says: the branch is cut
+    // from exactly that, whatever the session is on.
+    const given = delivery ? (checkDelivery(), handoff()) : null;
+    if (env.BRANCH && !given) { output('branch', env.BRANCH); output('made', 'false'); break; }
+    const base = target(), branch = given ? `simple/${env.GITHUB_RUN_ID}` : `agent/${flow}-${env.GITHUB_RUN_ID}`;
+    if (given) {
+      git('fetch', '--quiet', 'origin', given.ref);
+      if (git('rev-parse', 'FETCH_HEAD') !== given.head) fail(`${given.ref} 的提交不是 handoffHead ${given.head}`);
+    } else git('fetch', '--quiet', 'origin', base);
     if (!tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)) git('branch', '--no-track', branch, 'FETCH_HEAD');
     output('branch', branch);
     output('made', 'true');
@@ -45,6 +126,7 @@ switch (action) {
     if (!now.pr) now.report = (json('REPORT', {}).note ?? '').trim();
     const back = now.pr ? 'fix' : 'report', branch = env.BRANCH;
     git('fetch', '--quiet', 'origin', now.base);
+    const baseOid = git('rev-parse', 'FETCH_HEAD');
     const head = tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`);
     if (!head) { ask(now, `读不到分支 ${branch}：请把改动提交到这个分支再答复。`); output('route', back); break; }
     if (git('rev-list', '--count', `FETCH_HEAD..${head}`) === '0') { ask(now, `分支 ${branch} 上没有比 ${now.base} 新的提交：请把改动提交到这个分支再答复。`); output('route', back); break; }
@@ -54,7 +136,11 @@ switch (action) {
     git('push', '--quiet', '--force', '--no-follow-tags', 'origin', `${head}:refs/heads/${now.lane}`);
     // The pull request is titled as the first commit of the change says.
     const title = now.title || git('log', '--reverse', '--format=%s', `FETCH_HEAD..${head}`).split('\n')[0];
-    save({ ...now, head, title, feedback: '' });
+    // A delivery's gates (checks, review, premerge, GitHub's checks) are of this version of the target branch and of the head;
+    // `ready` reads it again after them.
+    // A review, and a decision not to change, are of the version they were made on: a push is a new version of it, which is reviewed whole.
+    const gate = { baseRefName: now.base, baseRefOid: baseOid, headRefOid: head };
+    save(delivery ? { ...forget(now), rounds: now.reviewed ? 0 : now.rounds, head, title, feedback: '', gate } : { ...now, head, title, feedback: '' });
     output('route', 'checks');
     output('feedback', '');
     output('head', head);
@@ -92,11 +178,12 @@ switch (action) {
     const summary = [state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : '', state.kept ? `**${state.keptBy === 'user' ? '评审三轮没过，用户决定不改，放行的理由' : '没有照评审意见改的'}**：\n${state.kept}` : state.keptBy === 'user' ? '**评审三轮没过，用户决定不改，放行。**' : ''].filter(Boolean).join('\n\n');
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, [summary, state.review?.report ? `<details><summary>评审意见</summary>\n\n${state.review.report}\n\n</details>` : ''].filter(Boolean).join('\n\n'));
-    // Self-review owns the entire PR lifecycle. Opening its PR without a thread keeps PR observation from starting another workflow.
-    const { CODA_THREAD_ID: _thread, ...withoutThread } = env;
-    const pr = state.pr ? (gh('pr', 'edit', state.pr, '--body-file', path), state.pr)
-      : run('gh', ['pr', 'create', '--base', state.base, '--head', state.lane, '--title', state.title, '--body-file', path],
-        selfReview ? withoutThread : env);
+    // Self-review and a delivery own the entire PR lifecycle (ghOwn: no thread, so PR observation starts no other workflow).
+    // One made by an earlier try of this step and not yet written down is the run's own: it is taken, not made twice.
+    if (state.pr && offTarget(state.pr, viewPr(state.pr, 'baseRefName').baseRefName, state.base)) break;
+    const origin = state.pr ? null : originRepo(), open = state.pr || ownPr(origin, state);
+    const pr = open ? (ghOwn('pr', 'edit', open, '--body-file', path), open)
+      : ghOwn('pr', 'create', '-R', origin.repo, '--base', state.base, '--head', state.lane, '--title', state.title, '--body-file', path);
     save({ ...state, pr });
     output('url', pr);
     output('head', state.head);
@@ -124,10 +211,25 @@ switch (action) {
     // The run's own branch goes with the merge; --repo keeps gh off the local branches of the step's checkout.
     const url = new URL(state.pr), repo = `${url.host}/${url.pathname.split('/').slice(1, 3).join('/')}`;
     const method = ['merge', 'rebase', 'squash'].includes(env.METHOD) ? env.METHOD : 'squash';
+    // Before anything is written: merged already, it is read as merged; open, it is the one asked for, or it is left alone.
+    const expect = { url: state.pr, base: state.base, head: state.head }, fields = 'state,mergeable,mergeCommit,number,url,baseRefName,headRefOid';
+    const before = viewPr(state.pr, fields);
+    if (before.state === 'MERGED') {
+      const wrong = mergedProblem(before, expect);
+      if (wrong) fail(wrong);
+      output('route', 'merged'); output('commit', before.mergeCommit.oid); break;
+    }
+    if (before.state !== 'OPEN') fail(`PR ${state.pr} 是 ${before.state}，没有合并`);
+    const off = mismatches(before, expect);
+    if (off.length) fail(`PR ${state.pr} 与要合并的不符（${expected(expect)}），没有合并：${off.join('；')}`);
     const done = spawnSync('gh', ['pr', 'merge', state.pr, '--repo', repo, `--${method}`, '--match-head-commit', state.head, '--delete-branch'], { encoding: 'utf8' });
     process.stdout.write(done.stdout ?? ''); process.stderr.write(done.stderr ?? '');
-    const now = JSON.parse(gh('pr', 'view', state.pr, '--json', 'state,mergeable,mergeCommit'));
-    if (now.state === 'MERGED') { output('route', 'merged'); output('commit', now.mergeCommit.oid); break; }
+    const now = viewPr(state.pr, fields);
+    if (now.state === 'MERGED') {
+      const wrong = mergedProblem(now, expect);
+      if (wrong) fail(wrong);
+      output('route', 'merged'); output('commit', now.mergeCommit.oid); break;
+    }
     if (now.state === 'OPEN' && now.mergeable === 'CONFLICTING') {
       ask(state, `PR ${state.pr} 与目标分支 ${state.base} 有冲突，没有合并。把最新的 ${state.base} 合入分支 ${env.BRANCH}，解决冲突、跑相关检查后提交；之后重跑项目检查、合并前检查，再请用户批准。`);
       output('route', 'conflict');
@@ -135,6 +237,44 @@ switch (action) {
     }
     console.error(`没有合并 ${state.pr}：${(done.stderr || done.stdout || '').trim().split('\n').at(-1) || now.state}`);
     process.exit(done.status || 1);
+  }
+  case 'ready': {
+    // After the gates: the version they ran on is still the pull request's, and nothing else follows it. A delivery, not this run,
+    // merges: what it is given is the version, the pull request and the checks.
+    const parsed = parsePrUrl(state.pr), gate = state.gate;
+    checkFollowers(state.pr);
+    const now = viewPr(state.pr, 'state,baseRefName,baseRefOid,headRefOid');
+    if (now.state !== 'OPEN') fail(`PR ${state.pr} 不是开着的（${now.state}）`);
+    if (offTarget(state.pr, now.baseRefName, state.base)) break;
+    const moved = [['目标分支的提交', gate.baseRefOid, now.baseRefOid], ['PR 的提交', gate.headRefOid, now.headRefOid]].filter(([, was, is]) => was !== is);
+    if (moved.length) {
+      ask(renew(state), `检查、评审期间版本变了，之前的检查和评审不算数：${moved.map(([what, was, is]) => `${what} ${was} → ${is}`).join('；')}。把最新的 ${state.base} 合入分支 ${env.BRANCH}（有冲突就解决）、跑相关检查后提交再答复；流程重新推送，重跑项目检查、评审、合并前检查和 GitHub 检查。`);
+      output('route', 'drift');
+      break;
+    }
+    const attempt = (state.attempt ?? 0) + 1;
+    const ready = { v: 1, delivery, source: 'simple', runId: env.GITHUB_RUN_ID, attempt, projectId: self('run', { run: env.GITHUB_RUN_ID }).project,
+      repo: `${parsed.host}/${parsed.repo}`, pr: { number: Number(parsed.number), url: parsed.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
+      lane: state.lane, method: ['merge', 'rebase', 'squash'].includes(env.METHOD) ? env.METHOD : 'squash',
+      checks: { checkRuns: json('CHECK_RUNS', []), premergeRuns: json('PREMERGE_RUNS', []), githubHead: now.headRefOid } };
+    save({ ...state, attempt, ready });
+    output('route', 'ready');
+    output('memberReady', JSON.stringify(ready));
+    break;
+  }
+  // The delivery asks for the version back: its note is what to change, and nothing of the review or the checks stays.
+  case 'revise':
+    ask(renew(state), `交付要求修改：${(json('REVISE', {}).note ?? '').trim()}`);
+    break;
+  // The delivery says the pull request is merged: it is only read, here, never merged, and the merged hook is not run.
+  case 'acknowledged': {
+    const { ready } = state;
+    checkFollowers(state.pr);
+    const now = viewPr(ready.pr.url, 'state,number,url,baseRefName,headRefOid,mergeCommit');
+    const wrong = mergedProblem(now, { url: ready.pr.url, base: ready.base, head: ready.head });
+    if (wrong) fail(wrong);
+    output('commit', now.mergeCommit.oid);
+    break;
   }
   default: throw new Error(`未知的简易开发步骤：${action}`);
 }

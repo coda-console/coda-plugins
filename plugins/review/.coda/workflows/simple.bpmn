@@ -8,7 +8,9 @@
      或写明不改的理由、不再评审。第三次评审仍要求修改时交你决定：继续修（次数清零），或暂不合并。评审通过后再改只重跑检查。
      设备验收（可选）：主 Agent 装预览版，你在设备上验收，「不行」交回主 Agent。
      合并前检查、GitHub 检查都通过后请你批准；合并后运行你勾选的合并后流程（挂点 merged），
-     结束时的输出 afterMerge 写明它们的结果：都成功（逐项列出）或没有要跑的，发起会话据此知道合并后的流程已全部结束；有一项没成功时运行失败，错误里写明是哪一项。BPMN 2.0，由 Coda 执行（docs/workflows.md）。 -->
+     结束时的输出 afterMerge 写明它们的结果：都成功（逐项列出）或没有要跑的，发起会话据此知道合并后的流程已全部结束；有一项没成功时运行失败，错误里写明是哪一项。
+     交付（输入 delivery 非空，是 composer/deliver 的一个成员）：改动由交付提交成一个提交交进来（handoffRef、handoffHead），门禁照走；GitHub 检查过后不批准、不合并，
+     核对版本没变就交出结构化的 memberReady，停在「待交付」，由交付合并后答复确认已合并，流程只读核对 PR 已合并就结束；也可退回修改。BPMN 2.0，由 Coda 执行（docs/workflows.md）。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="simple-definitions" targetNamespace="https://coda.pub/plugins/review">
   <process id="simple" name="简易开发" isExecutable="true" coda:title="简易开发">
@@ -19,6 +21,9 @@
       <coda:input name="devices" label="设备验收" type="boolean" default="false" description="改了客户端、要在 Mac 或 iPhone 上验收时打开" />
       <coda:input name="device" label="验收设备" default="" description="测试机设备名，如 duo-testbed；验收期间独占它；留空不占设备" />
       <coda:input name="base" label="目标分支" default="" description="留空用仓库默认分支" />
+      <coda:input name="delivery" label="交付" default="" description="本机进行中的 composer/deliver 运行 ID；留空是独立的简易开发。给了：门禁通过后不批准、不合并，交出 memberReady 等交付合并" />
+      <coda:input name="handoffRef" label="交付的引用" default="" description="交付推送改动的引用 refs/heads/delivery/&lt;交付&gt;/&lt;handoffHead&gt;；与 handoffHead 同时给或同时留空；给了就从它的提交开 simple/&lt;运行 ID&gt;，不用会话所在的分支" />
+      <coda:input name="handoffHead" label="交付的提交" default="" description="40 位小写十六进制，须是 handoffRef 指向的提交" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-lane" sourceRef="start" targetRef="lane" />
@@ -28,6 +33,7 @@
       <extensionElements>
         <coda:env name="BRANCH" value="=inputs.branch" />
         <coda:env name="BASE" value="=inputs.base" />
+        <coda:env name="DELIVERY" value="=inputs.delivery" /><coda:env name="HANDOFF_REF" value="=inputs.handoffRef" /><coda:env name="HANDOFF_HEAD" value="=inputs.handoffHead" />
         <coda:output name="branch" /><coda:output name="made" /><coda:output name="base" /><coda:output name="repo" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" lane</script>
@@ -53,6 +59,7 @@
         <coda:env name="BRANCH" value="=lane.branch" />
         <coda:env name="BASE" value="=inputs.base" />
         <coda:env name="REPORT" value="=report" />
+        <coda:env name="DELIVERY" value="=inputs.delivery" />
         <coda:output name="route" /><coda:output name="feedback" /><coda:output name="head" /><coda:output name="lane" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" push</script>
@@ -78,17 +85,21 @@
     <scriptTask id="pr" name="开 PR 或更新" coda:timeout="5" scriptFormat="bash">
       <extensionElements>
         <coda:env name="DEVICES" value="=inputs.devices" />
-        <coda:output name="url" /><coda:output name="head" /><coda:output name="review" /><coda:output name="device" /><coda:output name="summary" />
+        <coda:env name="DELIVERY" value="=inputs.delivery" />
+        <coda:output name="route" /><coda:output name="url" /><coda:output name="head" /><coda:output name="review" /><coda:output name="device" /><coda:output name="summary" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" pr</script>
     </scriptTask>
     <sequenceFlow id="pr-next" sourceRef="pr" targetRef="after-pr" />
     <exclusiveGateway id="after-pr" name="接下来" default="pr-premerge" />
+    <!-- 交付：PR 的目标分支被改了，这一版作废，交回主 Agent，改回后重新推送。 -->
+    <sequenceFlow id="pr-drift" sourceRef="after-pr" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=pr.route = "drift"</conditionExpression></sequenceFlow>
     <sequenceFlow id="pr-review" sourceRef="after-pr" targetRef="review"><conditionExpression xsi:type="tFormalExpression">=pr.review = true</conditionExpression></sequenceFlow>
     <sequenceFlow id="pr-device" sourceRef="after-pr" targetRef="acceptance"><conditionExpression xsi:type="tFormalExpression">=pr.device = true</conditionExpression></sequenceFlow>
     <sequenceFlow id="pr-premerge" sourceRef="after-pr" targetRef="premerge" />
 
-    <!-- 评审：要求修改后主 Agent 改了就复评（LAST 是上次的评审），不改或通过后再改只重跑检查。 -->
+    <!-- 评审：要求修改后主 Agent 改了就复评（LAST 是上次的评审），不改或通过后再改只重跑检查。
+         交付：每个新版本整个重新评审，不带上次的评审（LAST 空），旧版本的评审结论与不改的决定在推送时清掉。 -->
     <scriptTask id="review" name="评审" coda:audience="user" coda:timeout="120" coda:status="评审中" scriptFormat="bash">
       <extensionElements>
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
@@ -97,7 +108,7 @@
         <coda:env name="SESSION" value="=github.event.coda.session" />
         <coda:env name="SESSION_AGENT_IMPL" value="=github.event.coda.sessionAgentImpl" />
         <coda:env name="PR" value="=pr.url" />
-        <coda:env name="LAST" value="=review" />
+        <coda:env name="LAST" value='=if inputs.delivery != "" then null else review' />
         <coda:output name="decision" /><coda:output name="passed" /><coda:output name="changes" /><coda:output name="line" />
         <coda:output name="findings" /><coda:output name="report" /><coda:output name="rules" /><coda:output name="files" />
         <coda:output name="pr" /><coda:output name="open" /><coda:output name="head" /><coda:output name="base" /><coda:output name="count" /><coda:output name="changesAt" />
@@ -256,6 +267,7 @@
     <sequenceFlow id="github-checked" sourceRef="github-checks" targetRef="github-how" />
     <exclusiveGateway id="github-how" name="都过了吗" default="github-passed" />
     <sequenceFlow id="github-failed" sourceRef="github-how" targetRef="github-feedback"><conditionExpression xsi:type="tFormalExpression">=not(github-checks.passed)</conditionExpression></sequenceFlow>
+    <sequenceFlow id="github-delivery" sourceRef="github-how" targetRef="ready"><conditionExpression xsi:type="tFormalExpression">=github-checks.passed and inputs.delivery != ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="github-passed" sourceRef="github-how" targetRef="joiners" />
     <scriptTask id="github-feedback" name="交回 GitHub 检查失败" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements><coda:env name="STEP" value="GitHub 检查" /><coda:env name="LINES" value="=github-checks.lines" /></extensionElements>
@@ -276,6 +288,54 @@
       <extensionElements><coda:choice id="done" name="已修改" primary="true" /></extensionElements>
     </userTask>
     <sequenceFlow id="fix-push" sourceRef="fix" targetRef="push" />
+
+    <!-- 交付：门禁都过了，版本（目标分支、PR 的提交）没变才交出 memberReady；变了从推送重来，之前的检查与评审不算数。
+         PR 已有别的进行中的 pull-request 运行时这一步失败并写明是哪条，不取消它。 -->
+    <scriptTask id="ready" name="核对版本" coda:timeout="5" coda:checkout="false" scriptFormat="bash">
+      <extensionElements>
+        <coda:env name="DELIVERY" value="=inputs.delivery" />
+        <coda:env name="BRANCH" value="=lane.branch" />
+        <coda:env name="METHOD" value="=vars.review.mergeMethod" />
+        <coda:env name="CHECK_RUNS" value="=checks.runs" />
+        <coda:env name="PREMERGE_RUNS" value="=premerge.runs" />
+        <coda:output name="route" /><coda:output name="memberReady" />
+      </extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" ready</script>
+    </scriptTask>
+    <sequenceFlow id="ready-how" sourceRef="ready" targetRef="ready-gate" />
+    <exclusiveGateway id="ready-gate" name="版本没变吗" default="ready-deliver" />
+    <sequenceFlow id="ready-drift" sourceRef="ready-gate" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=ready.route = "drift"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="ready-deliver" sourceRef="ready-gate" targetRef="deliver" />
+
+    <userTask id="deliver" name="待交付" coda:status="检查通过：等交付合并">
+      <documentation>PR {{pr.url}} 的检查都过了，这个版本等交付合并（本运行不批准、不合并）：
+
+{{ready.memberReady}}
+
+交付合并后选「确认已合并」：流程只读核对 PR 已合并（仓库、编号、目标分支、提交与合并提交都对得上）就结束，不再合并、不运行合并后的流程。
+要改的选「退回修改」，备注写要改什么：交回「修改后答复」，改好后重新推送、重跑检查与评审。</documentation>
+      <extensionElements>
+        <coda:choice id="revise" name="退回修改" note="required" />
+        <coda:choice id="acknowledge-merged" name="确认已合并" primary="true" />
+      </extensionElements>
+    </userTask>
+    <sequenceFlow id="deliver-how" sourceRef="deliver" targetRef="delivered-how" />
+    <exclusiveGateway id="delivered-how" name="交付怎么说" default="delivered-acknowledged" />
+    <sequenceFlow id="delivered-revise" sourceRef="delivered-how" targetRef="revise-record"><conditionExpression xsi:type="tFormalExpression">=deliver.chose.revise</conditionExpression></sequenceFlow>
+    <sequenceFlow id="delivered-acknowledged" sourceRef="delivered-how" targetRef="acknowledged" />
+    <scriptTask id="revise-record" name="记下退回修改" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="REVISE" value="=deliver" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" revise</script>
+    </scriptTask>
+    <sequenceFlow id="revise-problem" sourceRef="revise-record" targetRef="problem" />
+    <scriptTask id="acknowledged" name="核对已合并" coda:timeout="5" coda:checkout="false" scriptFormat="bash">
+      <extensionElements><coda:output name="commit" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" acknowledged</script>
+    </scriptTask>
+    <sequenceFlow id="acknowledged-done" sourceRef="acknowledged" targetRef="delivered" />
+    <endEvent id="delivered" name="已交付" coda:status="已合并，交付完成">
+      <extensionElements><coda:output name="pr" value="=pr.url" /><coda:output name="commit" value="=acknowledged.commit" /></extensionElements>
+    </endEvent>
 
     <!-- 合并卡只放做决定用得到的数据和控件；勾选项是项目在这个提交上加入挂点 merged 的流程（hook-joiners），默认勾不勾由它们自己声明。 -->
     <serviceTask id="joiners" name="合并后的流程" coda:action="hook-joiners">
