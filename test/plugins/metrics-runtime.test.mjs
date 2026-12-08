@@ -795,3 +795,22 @@ test('#8 a source with history that later times out or has a whole batch refused
   assert.match(mac().lastError, /整批拒收：over_budget/);
   assert.equal(mac().lastWriteAt, second);
 });
+
+// —— 整体评审第二轮：调度相关的 #3 ——
+
+test('o2 #3 a batch that writes nothing because every sample is late is recorded as an error, not as a success', async t => {
+  let stale = false;
+  const w = world(t, { records: [machine, mine('mac')], behaviors: { mac: async () => ({ samples: [gauge('cpu', 50, stale ? { observedAt: Date.now() - 3 * HOUR } : {})] }) } });
+  const store = openStore({ stateDir: w.dir, now: () => Date.now() });
+  const scheduler = new Scheduler({ coda: w.host.coda, store, self: () => TEST_OWNER, intervalMs: 10 * SEC, notify() {} });
+  t.after(() => { scheduler.stop(); store.close(); });
+  await scheduler.start();
+  await advance(1);
+  assert.equal(scheduler.status()[0].state, 'ok');
+  // 维护推进了 rawFloor：3 小时前的样本落在细档已裁剪的时段，整批迟到、一条没写。
+  store.maintain();
+  stale = true;
+  await advance(10 * SEC, SEC);
+  assert.equal(scheduler.status()[0].state, 'error');
+  assert.match(scheduler.annotate(store.storage()).sources[0].lastError, /整批拒收：late ×1/);
+});

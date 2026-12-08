@@ -11,7 +11,7 @@
 //         来源撤销后又恢复，或改绑后又改回，旧查询的回包也不会被新一轮放行。
 //         已登记的来源在库里终身绑定一个 objectId，改绑后的下一轮由 store 拒收并记错误（换目标要发布新的来源记录）。
 //         本地的超时只记账（记错误、加退避计数、abort signal），不放开在途占位：查询没返回之前不排下一轮；超时后才返回的结果不写库。
-//   状态：sample 抛错、超时，或写入被整批拒收（全部样本都被拒）都记为 error；annotate 把这些状态并进 storage() 的按来源统计。
+//   状态：sample 抛错、超时，或写入被整批拒收（一条都没入库，且有被拒或迟到的样本）都记为 error；annotate 把这些状态并进 storage() 的按来源统计。
 //   维护：每 MAINTENANCE_MS 一次 store.maintain()（降采样、过期清理、容量裁剪），不看有没有来源、来源是否停用。
 import { normalizeObjectId } from './store.mjs';
 
@@ -203,10 +203,10 @@ export class Scheduler {
       if (!Array.isArray(result?.samples)) throw new Error('sample 的结果里没有 samples 数组');
       const { objectId, name, sourceType, intervalSeconds, group } = source.spec;
       const written = this.store.ingest({ sourceId: source.id, objectId: target, name, sourceType, intervalSeconds, expectedIntervalMs: this.interval(source), group }, result.samples);
-      const refused = result.samples.length > 0 && written.rejected === result.samples.length;
+      const refused = written.accepted === 0 && (written.rejected > 0 || written.late > 0);
       if (!refused) Object.assign(source, { state: 'ok', lastSampleAt: Date.now(), failures: 0, error: undefined });
       this.notify('ingest');
-      if (refused) throw new Error(`写入被整批拒收：${[...new Set(written.errors.map(error => error.code))].join('、')}`);
+      if (refused) throw new Error(`写入被整批拒收：${[...new Set(written.errors.map(error => error.code)), ...(written.late ? [`late ×${written.late}（落在细档已裁剪的时段）`] : [])].join('、')}`);
     } catch (error) {
       if (!timedOut && !this.stopped && !source.gone && token.valid) this.fail(source, error);
     } finally {

@@ -11,7 +11,7 @@ import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol
 import { manifestProblem, pointProblem } from '@coda-console/protocol/validate';
 import * as main from '../../plugins/metrics/main.mjs';
 import { buildPreviews, compactValue, PREVIEW_MAX_BYTES, previewBytes } from '../../plugins/metrics/lib/preview.mjs';
-import { decodeSeriesId, encodeSeriesId, isCanonicalObjectId, normalizeObjectId, openStore } from '../../plugins/metrics/lib/store.mjs';
+import { decodeSeriesId, encodeSeriesId, isCanonicalObjectId, normalizeObjectId, openStore, RANGE_MAX_BYTES, RANGE_MAX_POINTS } from '../../plugins/metrics/lib/store.mjs';
 
 const DIR = new URL('../../plugins/metrics/', import.meta.url);
 const MANIFEST = JSON.parse(await import('node:fs').then(fs => fs.readFileSync(new URL('package.json', DIR), 'utf8')));
@@ -1047,4 +1047,210 @@ test('r3 #7 preview-retention over hundreds of thousands of buckets still to rol
   // 最早的是 T0 那一点按期望间隔向前覆盖到的 T0 之前那个 15 分钟桶。
   assert.deepEqual([preview.earliestKeptAt, preview.affected.m1Buckets], [T0 - 15 * MIN, 0]);
   assert.ok(preview.affected.rawPoints > 0);
+});
+
+// —— 整体评审第二轮的 8 项回归 ——
+
+test('o2 #1 a capacity cut past now raises the complete-retention floors only to closed minute and quarter edges, so a sample in the open minute still rolls up into 1m after its raw point expires', t => {
+  const ctx = setup(t, { maxBytes: 256 * 1024 });
+  const NOON = T0 + 12 * HOUR;
+  ctx.clock.t = NOON;
+  ctx.store.ingest(MAC, Array.from({ length: 100 }, (_, i) => gauge(`s${i}`, NOON, 1)));
+  // 12:00–12:05 每秒一点，撑过预算；12:05 维护时容量裁剪的截断向上对齐到 12:15，越过了现在。
+  ctx.store.db.prepare(`WITH RECURSIVE m(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM m WHERE k < 299)
+    INSERT INTO raw (series, at, value, dur, flag) SELECT s.id, ? + k * ${SEC}, 1, ${SEC}, 0 FROM series s, m`).run(NOON);
+  ctx.clock.t = NOON + 5 * MIN;
+  const { budget } = ctx.store.maintain();
+  assert.deepEqual([budget.overBudget, budget.deleted > 0, ctx.count('raw')], [false, true, 0]);
+  assert.deepEqual([ctx.store.meta('rawFloor'), ctx.store.meta('m1Floor')], [NOON + 5 * MIN, NOON]);
+  assert.equal(ctx.store.ingest(MAC, [gauge('cpu', NOON + 5 * MIN + 10 * SEC, 42)]).accepted, 1);
+  ctx.clock.t = NOON + 3 * HOUR;
+  ctx.store.maintain();
+  assert.equal(ctx.count('raw'), 0);
+  const [cpu] = ctx.store.range({ seriesIds: ['mac/cpu'], from: NOON + 5 * MIN, to: NOON + 6 * MIN }).series;
+  assert.deepEqual([cpu.resolution, cpu.points.map(p => [p.at, p.value, p.coveredMs])], ['1m', [[NOON + 5 * MIN, 42, 10 * SEC]]]);
+});
+
+test('o2 #2 purge-source keeps a delta that runs past the cutoff: the span after the cutoff stays covered, the purged part is not covered or sampled again, and the series stays listed', t => {
+  const ctx = setup(t);
+  const NOON = T0 + 12 * HOUR;
+  ctx.clock.t = NOON + 5 * MIN;
+  ctx.store.ingest(MAC, [delta('req', NOON + 5 * MIN, 5, { bucketStartMs: NOON, bucketEndMs: NOON + 5 * MIN })]);
+  const purged = ctx.store.purgeSource({ sourceId: 'mac', beforeAt: NOON + 2 * MIN });
+  assert.deepEqual([purged.deleted.rawPoints, purged.deleted.series, ctx.count('raw')], [0, 0, 1]);
+  assert.deepEqual(ctx.store.describe().series.map(s => s.seriesId), ['mac/req']);
+  const [kept] = ctx.store.range({ seriesIds: ['mac/req'], from: NOON + 3 * MIN, to: NOON + 5 * MIN }).series;
+  assert.deepEqual([kept.resolution, kept.coverageRatio, kept.gaps], ['raw', 1, []]);
+  // 汇总后：[12:00, 12:02) 没有覆盖、也没有把样本归回 12:00 的桶；[12:02, 12:05) 整分钟覆盖。
+  ctx.clock.t = NOON + 10 * MIN;
+  ctx.store.maintain();
+  assert.deepEqual(ctx.all('SELECT start, count, covered FROM m1 ORDER BY start').map(r => [(r.start - NOON) / MIN, r.count, r.covered / SEC]), [[2, 0, 60], [3, 0, 60], [4, 0, 60]]);
+});
+
+test('o2 #3 after maintenance raised rawFloor, a 3-hour delta that just ended is accepted: only its tail past the floor is credited and the latest minute stays covered; one ending before the floor is late', t => {
+  const ctx = setup(t);
+  const end = T0 + 3 * HOUR;
+  ctx.clock.t = end;
+  ctx.store.maintain();
+  assert.equal(ctx.store.meta('rawFloor'), T0 + HOUR);
+  const written = ctx.store.ingest(MAC, [delta('req', end, 180, { bucketStartMs: T0, bucketEndMs: end })]);
+  assert.deepEqual([written.accepted, written.late], [1, 0]);
+  const last = ctx.store.range({ seriesIds: ['mac/req'], from: end - MIN, to: end }).series[0];
+  assert.deepEqual([last.resolution, last.coverageRatio, last.gaps], ['raw', 1, []]);
+  // 早于 rawFloor 的已汇总分钟不动；rawFloor 之后已汇总的分钟按尾部重算出整分钟覆盖。
+  const m1 = ctx.all('SELECT start, count, covered FROM m1 ORDER BY start');
+  assert.deepEqual([m1.length, m1[0].start, m1.at(-1).start], [119, T0 + HOUR, end - 2 * MIN]);
+  assert.ok(m1.every(r => r.count === 0 && r.covered === MIN));
+  assert.equal(ctx.store.ingest(MAC, [delta('req', T0 + HOUR, 1, { bucketStartMs: T0, bucketEndMs: T0 + HOUR })]).late, 1);
+});
+
+test('o2 #4 a late gauge that stretches its successor widens spanMax and recomputes the buckets of the old and new spans together', t => {
+  const ctx = setup(t);
+  // 期望周期 10 秒：先写第 25 秒（覆盖 [15, 25)），汇总后再写第 5 秒，第 25 秒那一点的覆盖拉长成 [5, 25)。
+  ctx.store.ingest(MAC, [gauge('cpu', T0 + 25 * SEC, 1)]);
+  ctx.clock.t = T0 + 2 * MIN;
+  ctx.store.maintain();
+  ctx.store.ingest(MAC, [gauge('cpu', T0 + 5 * SEC, 1)]);
+  const [stretched] = ctx.store.range({ seriesIds: ['mac/cpu'], from: T0 + 6 * SEC, to: T0 + 12 * SEC }).series;
+  assert.deepEqual([stretched.resolution, stretched.coverageRatio, stretched.gaps], ['raw', 1, []]);
+  const rows = source => ctx.all('SELECT start, count, covered FROM m1 WHERE series = (SELECT id FROM series WHERE source_id = ?) ORDER BY start', source).map(r => [(r.start - T0) / SEC, r.count, r.covered / SEC]);
+  assert.deepEqual(rows('mac'), [[-60, 0, 5], [0, 2, 25]]);
+  // 期望周期 60 秒：第 3 分钟那一点先到并已汇总（覆盖第 2 分钟），第 30 秒晚到，把它拉长到第 1、2 分钟：新拉进来的第 1 分钟也要重算。
+  const SLOW = { ...NAS, intervalSeconds: 60 };
+  ctx.store.ingest(SLOW, [gauge('cpu', T0 + 3 * MIN, 1)]);
+  ctx.clock.t = T0 + 5 * MIN;
+  ctx.store.maintain();
+  ctx.store.ingest(SLOW, [gauge('cpu', T0 + 30 * SEC, 1)]);
+  assert.deepEqual(rows('nas'), [[-60, 0, 30], [0, 1, 30], [60, 0, 60], [120, 0, 60], [180, 1, 0]]);
+});
+
+test('o2 #5 raw and 1m agree on the duration-weighted average: every span is weighted by its overlap with the window', t => {
+  const ctx = setup(t);
+  for (let s = 0; s <= 60; s += 10) ctx.store.ingest(MAC, [gauge('cpu', T0 + s * SEC, s ? 0 : 100)]);
+  ctx.clock.t = T0 + 2 * MIN;
+  const query = maxPoints => ctx.store.range({ seriesIds: ['mac/cpu'], from: T0, to: T0 + MIN, maxPoints }).series[0];
+  // 第 0 秒那一点覆盖 [−10 s, 0)，与窗口不相交；第 10 到 60 秒的 0 覆盖整个窗口。
+  const raw = query(10), minute = query(5);
+  assert.deepEqual([raw.resolution, raw.stats.avg, raw.stats.count, raw.stats.p95], ['raw', 0, 6, 100]);
+  assert.deepEqual([minute.resolution, minute.stats.avg], ['1m', 0]);
+});
+
+test('o2 #6 describe and storage give a delta series its span end as latestAt', t => {
+  const ctx = setup(t);
+  const NOON = T0 + 12 * HOUR;
+  ctx.clock.t = NOON + 5 * MIN;
+  ctx.store.ingest(MAC, [delta('req', NOON + 5 * MIN, 5, { bucketStartMs: NOON, bucketEndMs: NOON + 5 * MIN })]);
+  const [described] = ctx.store.describe().series, storage = ctx.store.storage();
+  assert.deepEqual([described.earliestAt, described.latestAt], [NOON, NOON + 5 * MIN]);
+  assert.deepEqual([storage.sources[0].earliestAt, storage.sources[0].latestAt], [NOON, NOON + 5 * MIN]);
+  assert.deepEqual([storage.windows.raw.earliestAt, storage.windows.raw.latestAt], [NOON, NOON + 5 * MIN]);
+});
+
+test('o2 #7 a range over many series stays under the host result limit: 16 series × maxPoints 1000 fall back to 15m together', t => {
+  const ctx = setup(t);
+  const SLOW = { ...MAC, intervalSeconds: 60 };
+  const ids = Array.from({ length: 16 }, (_, i) => `s${i}`);
+  feed(ctx, SLOW, T0, T0 + 1000 * MIN, MIN, at => ids.map((id, i) => gauge(id, at, (((at - T0) / MIN) % 97 + i) / 7)));
+  ctx.clock.t = T0 + 1001 * MIN;
+  ctx.store.maintain();
+  const seriesIds = ids.map(id => `mac/${id}`), window = { from: T0, to: T0 + 1000 * MIN };
+  // 单条序列 1000 个 1 分钟桶不超 maxPoints，仍给 1m。
+  assert.equal(ctx.store.range({ ...window, seriesIds: seriesIds.slice(0, 1) }).series[0].resolution, '1m');
+  const range = ctx.store.range({ ...window, seriesIds });
+  valid('range', range);
+  assert.ok(RANGE_MAX_BYTES < 1_048_576);
+  assert.ok(Buffer.byteLength(JSON.stringify(range)) <= RANGE_MAX_BYTES);
+  assert.deepEqual([range.series.length, [...new Set(range.series.map(s => s.resolution))]], [16, ['15m']]);
+});
+
+test('o2 #8 observedAt 0 is a valid timestamp: it passes the protocol schema and is written', t => {
+  const ctx = setup(t);
+  const zero = gauge('cpu', 0, 1);
+  assert.equal(pointProblem(SOURCE.operations.sample.result, { samples: [zero] }, 'sample'), null);
+  assert.deepEqual(ctx.store.ingest(MAC, [zero]), { accepted: 1, duplicates: 0, skipped: 0, rejected: 0, late: 0, errors: [] });
+  assert.deepEqual(ctx.all('SELECT at, value FROM raw'), [{ at: 0, value: 1 }]);
+});
+
+// —— 整体评审第三轮的 4 项回归 ——
+
+// 12:05 维护时容量裁剪把数据删光、截断越过现在：w1 停在 12:04，rawFloor 推到 12:05（w1 < rawFloor）。
+function cutPastNow(t) {
+  const ctx = setup(t, { maxBytes: 256 * 1024 }), NOON = T0 + 12 * HOUR;
+  ctx.clock.t = NOON;
+  ctx.store.ingest(MAC, Array.from({ length: 100 }, (_, i) => gauge(`s${i}`, NOON, 1)));
+  ctx.store.db.prepare(`WITH RECURSIVE m(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM m WHERE k < 299)
+    INSERT INTO raw (series, at, value, dur, flag) SELECT s.id, ? + k * ${SEC}, 1, ${SEC}, 0 FROM series s, m`).run(NOON);
+  ctx.clock.t = NOON + 5 * MIN;
+  assert.equal(ctx.store.maintain().budget.overBudget, false);
+  assert.deepEqual([ctx.store.meta('w1'), ctx.store.meta('rawFloor'), ctx.count('raw'), ctx.count('m1')], [NOON + 4 * MIN, NOON + 5 * MIN, 0, 0]);
+  return { ctx, NOON };
+}
+
+test('o3 #1 with w1 behind rawFloor, a delta ending exactly at rawFloor is late', t => {
+  const { ctx, NOON } = cutPastNow(t);
+  const written = ctx.store.ingest(MAC, [delta('req', NOON + 5 * MIN, 2, { bucketStartMs: NOON + 3 * MIN, bucketEndMs: NOON + 5 * MIN })]);
+  assert.deepEqual([written.accepted, written.late, ctx.count('raw')], [0, 1, 0]);
+});
+
+test('o3 #1 with w1 behind rawFloor, a delta ending past rawFloor is accepted, and live 1m and 15m buckets only count its tail from rawFloor', t => {
+  const { ctx, NOON } = cutPastNow(t);
+  ctx.clock.t = NOON + 5 * MIN + 30 * SEC;
+  assert.equal(ctx.store.ingest(MAC, [delta('req', NOON + 5 * MIN + 30 * SEC, 3, { bucketStartMs: NOON + 3 * MIN, bucketEndMs: NOON + 5 * MIN + 30 * SEC })]).accepted, 1);
+  const pick = maxPoints => ctx.store.range({ seriesIds: ['mac/req'], from: NOON + 4 * MIN, to: NOON + 6 * MIN, maxPoints }).series[0];
+  // 只有 [12:05, 12:05:30) 算覆盖：[12:04, 12:05) 在 rawFloor 之前，已被容量裁剪删掉。
+  const minute = pick(10), quarter = pick(1);
+  assert.deepEqual([minute.resolution, minute.effectiveFrom, minute.effectiveTo, minute.coverageRatio], ['1m', NOON + 4 * MIN, NOON + 5 * MIN + 30 * SEC, 30 / 90]);
+  assert.deepEqual([quarter.resolution, quarter.effectiveFrom, quarter.coverageRatio], ['15m', NOON, (30 * SEC) / (5 * MIN + 30 * SEC)]);
+});
+
+test('o3 #2 gauge and counter averages are duration-weighted whenever spans meet the window, even without a sample in it; with no span time they fall back to the sample mean marked as such', t => {
+  const ctx = setup(t);
+  // 期望 10 秒：第 60 秒 7（覆盖 [50, 60)），第 120 秒 3（覆盖 [100, 120)）。
+  ctx.store.ingest(MAC, [gauge('cpu', T0 + 60 * SEC, 7)]);
+  ctx.store.ingest(MAC, [gauge('cpu', T0 + 120 * SEC, 3)]);
+  // 期望 60 秒：第 1 分钟 7，第 3 分钟 3（覆盖第 1、2 分钟）。
+  const SLOW = { ...NAS, intervalSeconds: 60 };
+  ctx.store.ingest(SLOW, [gauge('cpu', T0 + MIN, 7)]);
+  ctx.store.ingest(SLOW, [gauge('cpu', T0 + 3 * MIN, 3)]);
+  const stats = (id, from, to) => { const [s] = ctx.store.range({ seriesIds: [id], from, to }).series; return [s.resolution, s.stats.count, s.stats.avg, s.stats.avgBasis, s.stats.p95]; };
+  ctx.clock.t = T0 + 3 * MIN;
+  assert.deepEqual(stats('mac/cpu', T0 + 100 * SEC, T0 + 110 * SEC), ['raw', 0, 3, 'duration', null]);
+  assert.deepEqual(stats('mac/cpu', T0 + 60 * SEC, T0 + 61 * SEC), ['raw', 1, 7, 'sample', 7]);
+  // 原始点仍在、但窗口已出了原始点保留期：从 1 分钟桶现算。
+  ctx.clock.t = T0 + 3 * HOUR;
+  assert.deepEqual(stats('nas/cpu', T0 + 2 * MIN, T0 + 3 * MIN), ['1m', 0, 3, 'duration', null]);
+  assert.deepEqual(stats('nas/cpu', T0 + 3 * MIN, T0 + 4 * MIN), ['1m', 1, 3, 'sample', null]);
+});
+
+test('o3 #3 describe and storage merge the largest endpoint of every level, and start a kept cross-cutoff delta at the purge cutoff', t => {
+  const ctx = setup(t);
+  const NOON = T0 + 12 * HOUR;
+  ctx.clock.t = NOON + 5 * MIN;
+  ctx.store.ingest(MAC, [delta('req', NOON + 5 * MIN, 5, { bucketStartMs: NOON, bucketEndMs: NOON + 5 * MIN })]);
+  ctx.store.purgeSource({ sourceId: 'mac', beforeAt: NOON + 2 * MIN });
+  const window = () => { const [d] = ctx.store.describe({ sourceId: 'mac' }).series, st = ctx.store.storage(); return [[d.earliestAt, d.latestAt], [st.sources[0].earliestAt, st.sources[0].latestAt], [st.windows.raw.earliestAt, st.windows.raw.latestAt]]; };
+  assert.deepEqual(window(), Array(3).fill([NOON + 2 * MIN, NOON + 5 * MIN]));
+  // 原始点止于 12:00:50，汇总后 1 分钟桶止于 12:01、15 分钟桶止于 12:15：取最大的。
+  for (let s = 10; s <= 50; s += 10) ctx.store.ingest(NAS, [gauge('cpu', NOON + s * SEC, 1)]);
+  ctx.clock.t = NOON + 20 * MIN;
+  ctx.store.maintain();
+  const [nas] = ctx.store.describe({ sourceId: 'nas' }).series;
+  assert.deepEqual([nas.latestAt, ctx.store.storage().sources.find(s => s.sourceId === 'nas').latestAt], [NOON + 15 * MIN, NOON + 15 * MIN]);
+});
+
+test('o3 #4 range picks resolutions against a total point quota before building any points: 16 series × 720 raw points with maxPoints 10000 go to 1m without building raw', t => {
+  const ctx = setup(t);
+  const ids = Array.from({ length: 16 }, (_, i) => `s${i}`);
+  feed(ctx, MAC, T0, T0 + 2 * HOUR, 10 * SEC, at => ids.map(id => gauge(id, at, 1)));
+  ctx.clock.t = T0 + 2 * HOUR;
+  let built = 0;
+  const rawRange = ctx.store.rawRange;
+  ctx.store.rawRange = function (...args) { built++; return rawRange.apply(this, args); };
+  const window = { from: T0, to: T0 + 2 * HOUR, maxPoints: 10000 };
+  assert.ok(16 * 720 > Math.max(RANGE_MAX_POINTS, window.maxPoints));
+  const range = ctx.store.range({ ...window, seriesIds: ids.map(id => `mac/${id}`) });
+  assert.deepEqual([built, [...new Set(range.series.map(s => s.resolution))], range.series[0].points.length], [0, ['1m'], 120]);
+  // 一条序列不超配额，照样按 maxPoints 给 raw。
+  const [one] = ctx.store.range({ ...window, seriesIds: ['mac/s0'] }).series;
+  assert.deepEqual([built, one.resolution, one.points.length], [1, 'raw', 720]);
 });
