@@ -43,7 +43,7 @@
           "default": 2,
           "minimum": 1,
           "maximum": 168,
-          "description": "10 秒级原始点保留多久；过期且已汇总进 1 分钟桶的才删除。"
+          "description": "10 秒级原始点保留多久；过期且已汇总进 1 分钟桶的才删除。只在首次建库时定下初始保留策略；之后改这里不生效，请在「观测存储」页先预览再应用。"
         },
         "metrics.m1RetentionHours": {
           "title": "1 分钟桶保留（小时）",
@@ -52,7 +52,7 @@
           "default": 48,
           "minimum": 1,
           "maximum": 2160,
-          "description": "1 分钟桶保留多久；过期且已汇总进 15 分钟桶的才删除。须不小于原始点保留期。"
+          "description": "1 分钟桶保留多久；过期且已汇总进 15 分钟桶的才删除。须不小于原始点保留期。只在首次建库时定下初始保留策略；之后改这里不生效，请在「观测存储」页先预览再应用。"
         },
         "metrics.m15RetentionDays": {
           "title": "15 分钟桶保留（天）",
@@ -61,7 +61,7 @@
           "default": 30,
           "minimum": 1,
           "maximum": 3650,
-          "description": "15 分钟桶保留多久。须不短于 1 分钟桶保留期。"
+          "description": "15 分钟桶保留多久。须不短于 1 分钟桶保留期。只在首次建库时定下初始保留策略；之后改这里不生效，请在「观测存储」页先预览再应用。"
         },
         "metrics.maxStorageMB": {
           "title": "容量预算（MB）",
@@ -257,6 +257,15 @@
                         "type": "integer",
                         "minimum": 0,
                         "description": "delta 的显式区间终点（不含），epoch 毫秒；同一区间重报按它覆盖修正，不重复叠加。"
+                      },
+                      "resetToken": {
+                        "type": "string",
+                        "description": "counter 的计数器代际标识（如设备 bootId、网卡索引）：与上一个样本的不同时视为换了一个计数器，即便累计值更大也只建新基线、不出跨代速率。",
+                        "maxLength": 128
+                      },
+                      "reset": {
+                        "type": "boolean",
+                        "description": "counter 显式断段：为 true 时这个样本只建新基线、记一次回退，不与上一个样本算速率。"
                       }
                     },
                     "required": [
@@ -1234,7 +1243,7 @@
             "safe": true
           },
           "preview-retention": {
-            "description": "按拟议保留期预演清理：返回各档预计删除的行数、各档保留截断时刻与涉及的来源，不改数据。",
+            "description": "按拟议保留期预演清理：返回各档预计删除的行数、各档保留截断时刻、应用后实际最早留存的时刻与涉及的来源，不改数据；另发一枚绑定这组保留期与截止时刻 asOf 的短期预览令牌，缩短保留期的 apply-retention 必须带它。",
             "input": {
               "type": "object",
               "properties": {
@@ -1289,6 +1298,21 @@
                   ],
                   "additionalProperties": false
                 },
+                "asOf": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "预演按这个时刻截断，epoch 毫秒；带 previewToken 的 apply-retention 也按它截断。"
+                },
+                "expiresAt": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "previewToken 的失效时刻，epoch 毫秒。"
+                },
+                "previewToken": {
+                  "type": "string",
+                  "description": "绑定这组保留期与 asOf 的预览令牌：在 expiresAt 之前原样交给 apply-retention；观测存储重启后失效。",
+                  "maxLength": 256
+                },
                 "cutoffs": {
                   "type": "object",
                   "properties": {
@@ -1316,9 +1340,12 @@
                   "additionalProperties": false
                 },
                 "earliestKeptAt": {
-                  "type": "integer",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
                   "minimum": 0,
-                  "description": "清理后最早仍保留的时刻。"
+                  "description": "应用后实际还留着的数据里最早的时刻（各档留下的行与应用时新汇总出的桶取最早）；没有任何留存数据为 null。"
                 },
                 "affected": {
                   "type": "object",
@@ -1389,6 +1416,9 @@
               },
               "required": [
                 "retention",
+                "asOf",
+                "expiresAt",
+                "previewToken",
                 "cutoffs",
                 "earliestKeptAt",
                 "affected",
@@ -1399,7 +1429,7 @@
             "safe": true
           },
           "apply-retention": {
-            "description": "应用新保留期：在一个事务里记下新策略（重启后仍生效）、把未汇总的数据汇总进粗粒度桶、删除过期行；返回实际删除数与存储前后变化。重发做同一件事。",
+            "description": "应用新保留期：在一个事务里记下新策略（重启后仍生效）、把未汇总的数据汇总进粗粒度桶、删除过期行；返回实际删除数与存储前后变化。任何一档比现行策略短都必须带 preview-retention 发的、策略一致且未过期的 previewToken（否则报 preview_required，要重新预览），并按预览的 asOf 截断；同一枚有效令牌重发做同一件事。",
             "input": {
               "type": "object",
               "properties": {
@@ -1420,6 +1450,11 @@
                   "description": "15 分钟桶保留天数，不给沿用当前值；须不短于 1 分钟桶保留期。",
                   "minimum": 1,
                   "maximum": 3650
+                },
+                "previewToken": {
+                  "type": "string",
+                  "description": "preview-retention 返回的 previewToken：缩短任何一档保留期时必填，须与这组保留期一致且未过期；给了就按预览的 asOf 截断。",
+                  "maxLength": 256
                 }
               },
               "required": [],

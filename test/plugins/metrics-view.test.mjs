@@ -32,6 +32,7 @@ const catalog = [
   { seriesId: 's-a/net', sourceSeriesId: 'net', sourceId: 's-a', objectId: oid(1), name: '网络入站', group: null, unit: 'B/s', kind: 'counter', overview: false, expectedIntervalMs: 10000, resolutions: ['1m', '15m'], earliestAt: NOW - 3 * DAY, latestAt: NOW },
 ];
 const counts = n => ({ rawPoints: n, m1Buckets: n * 2, m15Buckets: n * 3 });
+const token = previewToken => ({ asOf: NOW, expiresAt: NOW + 600_000, previewToken });
 const bytesOf = (total, reclaimable) => ({ dbBytes: total, walBytes: 0, shmBytes: 0, totalBytes: total, reclaimableBytes: reclaimable, usedBytes: total - reclaimable });
 
 // 只有 list / query / call / on：别的方法不存在，页面用了会 TypeError。`handlers` 按操作名覆盖回答，`records` 是持有机上的存储记录。
@@ -138,7 +139,7 @@ test('序列目录只拉第一页，仍有 nextCursor 时显示「加载更多�
 });
 
 test('保留期两步：先 preview-retention 展示影响，改动输入后需重新预览，再 apply-retention 展示实际删除', async t => {
-  const preview = { retention: { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 30 }, cutoffs: { raw: NOW - HOUR, m1: NOW - DAY, m15: NOW - 30 * DAY }, earliestKeptAt: NOW - DAY, affected: counts(10),
+  const preview = { retention: { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 30 }, ...token('tok-1'), cutoffs: { raw: NOW - HOUR, m1: NOW - DAY, m15: NOW - 30 * DAY }, earliestKeptAt: NOW - DAY, affected: counts(10),
     sources: [{ sourceId: 's-a', sourceName: 'Mac mini', ...counts(10) }] };
   const applied = { retention: preview.retention, deleted: counts(10), before: bytesOf(10_000_000, 100_000), after: bytesOf(9_000_000, 1_100_000), previewSynced: true, previewError: null };
   const { page, log } = await open(t, { handlers: { 'preview-retention': () => preview, 'apply-retention': () => applied } });
@@ -161,7 +162,8 @@ test('保留期两步：先 preview-retention 展示影响，改动输入后需�
   await flush();
   page.button('确认应用').click();
   await flush();
-  assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), [['apply-retention', { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 30 }, { machine: 'm-1' }]]);
+  // 确认时原样带上预览发的令牌。
+  assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), [['apply-retention', { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 30, previewToken: 'tok-1' }, { machine: 'm-1' }]]);
   assert.match(page.text(), /已应用，实际删除 60 行/);
   assert.match(page.text(), /文件体积：9\.5 MB → 8\.6 MB/);
   assert.match(page.text(), /预览与发现记录已同步/);
@@ -177,6 +179,32 @@ test('apply-retention 返回 previewSynced:false 时明确提示历史已生效�
   page.button('确认应用').click();
   await flush();
   assert.match(page.text(), /历史改动已生效，但预览与发现记录尚未刷新（发布失败）；目录预览将在后续每分钟维护中自动重试/);
+});
+
+test('预览令牌失效（preview_required）时作废这份预览、提示重新预览；重新预览后带新令牌应用', async t => {
+  let previews = 0, applies = 0;
+  const preview = () => ({ retention: {}, ...token(`tok-${++previews}`), cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: null, affected: counts(2), sources: [] });
+  const apply = () => {
+    if (++applies === 1) throw Object.assign(new Error('预览已过期（10 分钟内有效）：请重新预览后再应用'), { code: 'preview_required' });
+    return { retention: {}, deleted: counts(2), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null };
+  };
+  const { page, log } = await open(t, { handlers: { 'preview-retention': preview, 'apply-retention': apply } });
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  // 应用后实际不会留下任何数据时如实说明。
+  assert.match(page.text(), /清理后最早保留：无留存数据/);
+  page.button('确认应用').click();
+  await flush();
+  assert.match(page.text(), /预览已失效，请重新点「预览影响」后再确认（预览已过期/);
+  assert.doesNotMatch(page.text(), /预计删除/);
+  assert.ok('disabled' in page.button('确认应用').attrs, 'the voided preview cannot be confirmed again');
+  page.button('预览影响').click();
+  await flush();
+  page.button('确认应用').click();
+  await flush();
+  assert.deepEqual(log.calls.map(c => c.input.previewToken), ['tok-1', 'tok-2']);
+  assert.match(page.text(), /已应用，实际删除 12 行/);
 });
 
 test('保留期填写不合法时不发请求；服务端拒绝时显示原因', async t => {
@@ -301,7 +329,7 @@ test('预览在飞行中草稿被改：回来的旧预览丢弃，不能确认�
 
 test('应用在飞行中草稿被改：应用的是预览时的值，新草稿不被覆盖也不被当成已保存', async t => {
   const gate = deferred();
-  const preview = { retention: {}, cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: NOW, affected: counts(1), sources: [] };
+  const preview = { retention: {}, ...token('tok-2'), cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: NOW, affected: counts(1), sources: [] };
   const { page, log } = await open(t, { handlers: { 'preview-retention': () => preview, 'apply-retention': () => gate.promise } });
   type(page, '原始点保留（小时）', '1');
   page.button('预览影响').click();
@@ -311,7 +339,7 @@ test('应用在飞行中草稿被改：应用的是预览时的值，新草稿�
   type(page, '原始点保留（小时）', '5');
   gate.resolve({ retention: {}, deleted: counts(1), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null });
   await flush();
-  assert.deepEqual(log.calls[0].input, { rawRetentionHours: 1, m1RetentionHours: 48, m15RetentionDays: 30 });
+  assert.deepEqual(log.calls[0].input, { rawRetentionHours: 1, m1RetentionHours: 48, m15RetentionDays: 30, previewToken: 'tok-2' });
   assert.equal(input(page, '原始点保留（小时）').value, '5', 'the newer draft survives the refresh');
   assert.ok('disabled' in page.button('确认应用').attrs);
 });

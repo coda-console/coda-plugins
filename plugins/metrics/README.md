@@ -20,7 +20,8 @@
 - `objectId`、`name`、`sourceType`、`intervalSeconds`（必填）与可选 `group`；
 - 一条来源记录终身绑定一个 `objectId`，换目标请发布新记录；序列的 `kind`（`gauge` 瞬时值 / `counter` 单调累计值 / `delta` 区间增量）与 `unit` 一旦首次登记就不可变，类型或单位变了的样本不会写入，须换新的 `seriesId`；
 - 实现只读操作 `sample`，返回这一刻的一批观测（每批至多 500 条，带稳定 `seriesId`、`observedAt`、`value`、`quality`）。`counter` 给累计原值，存储换算为「单位/s」；`delta` 可带 `bucketStartMs` / `bucketEndMs`，同一区间重报按它覆盖修正；
-- 观测存储只拉本机持有的来源，按 `max(设置的采样周期, 来源的 intervalSeconds)` 调 `sample`。
+- `counter` 遇到设备重启、换口等累计值可能不降反升的换代，带上可选的 `resetToken`（如设备 bootId、网卡索引；与上一样本不同即换代）或 `reset: true`（显式断段）：这一样本只建新基线、记一次回退，绝不把跨代差值算成速率；
+- 观测存储只拉本机持有的来源，按 `max(设置的采样周期, 来源的 intervalSeconds)` 调 `sample`，并按这个实际周期判断缺口与计数器断段（设置的周期热更新后同步生效）。
 
 ## `metrics/series@1` 的 6 个公开操作
 
@@ -28,12 +29,12 @@
 
 - `describe`：分页列出序列目录与元数据，可按 `sourceId` 或 `objectId` 筛选，`cursor` 取上一页的 `nextCursor`；
 - `range`：查 UTC 半开区间 `[from, to)`（至多 400 天、50 条序列），每个序列按窗口与 `maxPoints` 选用 `raw`、`1m` 或 `15m`，返回点、缺口、覆盖率与统计；
-- `storage`：持有机上库的真实路径与各文件字节、可复用空闲字节、保留策略与每档实际可查窗口、容量预算与按来源统计。
+- `storage`：持有机上库的真实路径与各文件字节、可复用空闲字节、保留策略与每档实际可查窗口、容量预算与按来源统计；已发现但还没写入过（如首轮就超时）的来源也列出，采样失败或写入被整批拒收时 `lastError` 是最近一次失败的原因，`lastWriteAt` 仍是最后一次成功写入的时刻。
 
 管理权限 `admin`：
 
-- `preview-retention`：按拟议保留期预演，返回各档预计删除行数与截断时刻，不改数据；
-- `apply-retention`：一个事务里记下新策略（重启仍生效）、把未汇总的数据汇总进粗粒度桶、删除过期行；
+- `preview-retention`：按拟议保留期预演，返回各档预计删除行数、截断时刻与应用后实际最早留存的时刻 `earliestKeptAt`（没有留存数据为 `null`），不改数据；同时发一枚绑定这组保留期与截止时刻 `asOf` 的预览令牌 `previewToken`（`expiresAt` 前有效，观测存储重启后失效）；
+- `apply-retention`：一个事务里记下新策略（重启仍生效）、把未汇总的数据汇总进粗粒度桶、删除过期行。任何一档比现行策略短都必须带上策略一致、未过期的 `previewToken`，按预览的 `asOf` 截断，同一枚令牌重发不会多删；令牌缺失、失效或策略不符时报 `preview_required`，须重新预览；
 - `purge-source`：清除一个来源在固定截止时刻 `beforeAt` 之前的数据，跨截止的桶整桶保留，重发做同一件事。
 
 两个写操作的结果里 `previewSynced: false` 表示数据改动已经提交、预览与发现记录尚未刷新，会由每分钟的维护自动重试。
@@ -42,7 +43,8 @@
 
 - `min` / `max` / `avg`：`avgBasis` 为 `duration` 时按覆盖时长加权，为 `sample` 时按样本数平均（`delta` 用后者），`delta` 另给区间和 `sum`；
 - `p95`：只在 `raw` 精度下按原始样本精确计算（`p95Basis: raw_samples`）；降采样桶精度下为 `null`（`unavailable_at_rollup`），不会从桶均值推算；
-- `coverageRatio`：覆盖时长占实际统计区间 `[effectiveFrom, effectiveTo)` 的比例；`gaps` 标出 `no_data`、`reset`（计数器回退）与 `interrupted`（桶内断采）。
+- `coverageRatio`：覆盖时长占实际统计区间 `[effectiveFrom, effectiveTo)` 的比例，按观测区间与窗口、桶的交集计：`gauge`、`counter` 的观测覆盖它之前的 `[at − dur, at)`，`delta` 覆盖 `[at, at + dur)`，跨几个桶就按交集计入几个桶（样本值仍只归 `at` 所在的桶），重叠的区间按并集只算一次；`gaps` 标出 `no_data`、`reset`（计数器回退）与 `interrupted`（桶内断采）；
+- 精度选择：查询起点早于某档完整留存的下界（已被裁剪或按来源清除过）时不选那一档，改读仍完整的粗档，所以延长保留期后也不会从已裁空的细档读出空结果。
 
 ## 三档保留期与容量预算
 
@@ -52,8 +54,8 @@
 | 1m | 1 分钟桶 | 48 小时 | `metrics.m1RetentionHours`（不小于原始点保留期） |
 | 15m | 15 分钟桶 | 30 天 | `metrics.m15RetentionDays`（不短于 1 分钟桶保留期） |
 
-细档的数据只有在汇总进粗档之后才会被删。`metrics.maxStorageMB`（默认 128）限制主库加 WAL 的合计字节：超出时从最旧的数据起裁剪并回收，仍超出就标记 `overBudget` 并暂停写入；`metrics.maxSeries`（默认 500）限制序列数，到上限后拒绝新序列并记录错误。
-通过 `apply-retention` 应用的保留期持久保存在库里，重启后不会被设置页里的默认值覆盖。
+细档的数据只有在汇总进粗档之后才会被删；`delta` 原始点要整段区间都早于截断才删，尾部还没汇总的长区间会留着。`metrics.maxStorageMB`（默认 128）限制主库加 WAL 的合计字节：超出时从最旧的数据起裁剪并回收，仍超出就标记 `overBudget` 并暂停写入；`metrics.maxSeries`（默认 500）限制序列数，到上限后拒绝新序列并记录错误。
+设置页里的三项保留期只在首次建库时定下初始策略并持久保存在库里；此后改设置不会改保留期（更不会静默缩短、删除数据），调整请在「观测存储」视图里先预览再应用。
 
 ## 「观测存储」视图
 

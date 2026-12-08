@@ -65,6 +65,8 @@ function world(t, { records = [], settings = {}, behaviors = {}, leak = false, u
   w.count = id => w.calls.filter(call => call.id === id).length;
   w.ref = { kind: SERIES, id: 'metrics-record' };
   w.call = (operation, input) => host.call(w.ref, operation, input);
+  // 缩短保留期：先预览，再带预览令牌应用。
+  w.shorten = async input => w.call('apply-retention', { ...input, previewToken: (await w.call('preview-retention', input)).previewToken });
   w.record = async () => (await host.coda.list(SERIES, { scope: 'local' }))[0]?.spec;
   w.start = async () => { await main.activate(host.coda); await settle(); };
   t.after(() => { main.deactivate(); host.close(); mock.timers.reset(); rmSync(dir, { recursive: true, force: true }); });
@@ -262,7 +264,7 @@ test('sampling does not republish the discovery record; start, the minute tick, 
   assert.deepEqual((await w.host.coda.list(SERIES, { scope: 'local' })).map(entry => entry.key), ['local']);
 
   await advance(5 * SEC);
-  await w.call('apply-retention', { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
+  await w.shorten({ rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
   assert.equal(w.replaces.length, 4);
   // 清除后立刻不再残留在目录预览里，不用等下一个周期。
   await w.call('purge-source', { sourceId: 'mac', beforeAt: Date.now() });
@@ -286,7 +288,7 @@ test('apply-retention and purge-source keep the committed change when publishing
   assert.equal((await w.call('apply-retention', { rawRetentionHours: 5 })).previewError, null);
 
   w.replaceFails = `EACCES: permission denied, open '${w.dir}/directory.json'`;
-  const applied = await w.call('apply-retention', { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
+  const applied = await w.shorten({ rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
   assert.equal(applied.previewSynced, false);
   assert.match(applied.previewError, /^发布发现记录失败：EACCES/);
   assert.ok(!applied.previewError.includes(w.dir) && applied.previewError.length <= 200, applied.previewError);
@@ -314,7 +316,7 @@ test('a failed preview recompute after apply-retention is reported, not swallowe
   const other = new DatabaseSync(join(w.dir, 'metrics.sqlite'));
   t.after(() => other.close());
   other.exec('ALTER TABLE previews RENAME TO previews_away');
-  const applied = await w.call('apply-retention', { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
+  const applied = await w.shorten({ rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
   assert.equal(applied.previewSynced, false);
   assert.match(applied.previewError, /^刷新预览失败：/);
   assert.equal((await w.call('storage')).retention.rawRetentionHours, 1);
@@ -333,7 +335,7 @@ test('a preview refresh skipped for being over budget is reported by apply-reten
   t.after(() => other.close());
   other.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('status', '{"overBudget":true,"lastError":"over_budget：测试","updatedAt":1}')`);
   const published = w.replaces.length;
-  const applied = await w.call('apply-retention', { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
+  const applied = await w.shorten({ rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
   assert.deepEqual([applied.previewSynced, applied.previewError], [false, '预览没有刷新：超出容量预算，暂停写入']);
   assert.equal((await w.call('storage')).retention.rawRetentionHours, 1);
   await advance(5 * SEC);
@@ -377,7 +379,8 @@ test('maintenance prunes data an earlier run left behind even when there are no 
   const stored = async () => (await w.call('storage')).sources[0];
   assert.equal((await stored()).rawPoints, 1);
   await advance(2 * MIN, MIN);
-  assert.deepEqual([(await stored()).rawPoints, (await stored()).m1Buckets], [0, 1]);
+  // 1 分钟桶两个：那一点所在的分钟，加上它按期望间隔向前覆盖到的前一分钟。
+  assert.deepEqual([(await stored()).rawPoints, (await stored()).m1Buckets], [0, 2]);
   assert.equal(w.calls.length, 0);
 });
 
@@ -431,7 +434,8 @@ test('all six series operations work end to end with the declared result shapes;
 
   const preview = await w.call('preview-retention', { rawRetentionHours: 1 });
   assert.equal(preview.retention.rawRetentionHours, 1);
-  const applied = await w.call('apply-retention', { rawRetentionHours: 1 });
+  await assert.rejects(w.call('apply-retention', { rawRetentionHours: 1 }), { code: 'preview_required' });
+  const applied = await w.call('apply-retention', { rawRetentionHours: 1, previewToken: preview.previewToken });
   assert.equal(applied.retention.rawRetentionHours, 1);
   assert.equal((await w.call('storage')).retention.rawRetentionHours, 1);
   const purged = await w.call('purge-source', { sourceId: 'mac', beforeAt: Date.now() });
@@ -445,30 +449,38 @@ test('all six series operations work end to end with the declared result shapes;
   assert.equal((await w.call('storage')).retention.rawRetentionHours, 1);
 });
 
-test('settings changes hot-update period, capacity and default retention, but never override a retention persisted by apply-retention', async t => {
+test('the retention in settings only founds the policy of a new database; later settings changes hot-update capacity but never touch retention, and a restart keeps the stored policy', async t => {
   mock.method(console, 'error', () => {});
-  const w = world(t, { records: [machine, mine('mac')] });
+  const w = world(t, { records: [machine, mine('mac')], settings: { 'metrics.rawRetentionHours': 3, 'metrics.m1RetentionHours': 50, 'metrics.m15RetentionDays': 40 } });
   await w.start();
   await advance(1);
-  await w.host.setSettings({ 'metrics.maxStorageMB': 64, 'metrics.maxSeries': 7, 'metrics.rawRetentionHours': 3, 'metrics.m1RetentionHours': 50, 'metrics.m15RetentionDays': 40 });
+  const founded = { rawRetentionHours: 3, m1RetentionHours: 50, m15RetentionDays: 40 };
+  assert.deepEqual((await w.call('storage')).retention, founded);
+  // 建库时就持久化了初始策略。
+  const other = new DatabaseSync(join(w.dir, 'metrics.sqlite'));
+  t.after(() => other.close());
+  const policy = () => ({ ...other.prepare('SELECT raw_hours, m1_hours, m15_days FROM retention_policy').get() });
+  assert.deepEqual(policy(), { raw_hours: 3, m1_hours: 50, m15_days: 40 });
+  // 之后改设置：容量照常热更新，保留期（含缩短）一律不动，没有经过预览就不会删数据。
+  await w.host.setSettings({ 'metrics.maxStorageMB': 64, 'metrics.maxSeries': 7, 'metrics.rawRetentionHours': 1, 'metrics.m1RetentionHours': 24, 'metrics.m15RetentionDays': 7 });
   let storage = await w.call('storage');
-  assert.deepEqual([storage.budget.maxBytes, storage.budget.maxSeries], [64 * 1024 * 1024, 7]);
-  assert.deepEqual(storage.retention, { rawRetentionHours: 3, m1RetentionHours: 50, m15RetentionDays: 40 });
-  // 设置里写出相互矛盾的保留期：忽略这一组，容量设置照常生效。
+  assert.deepEqual([storage.budget.maxBytes, storage.budget.maxSeries, storage.retention], [64 * 1024 * 1024, 7, founded]);
+  assert.deepEqual(policy(), { raw_hours: 3, m1_hours: 50, m15_days: 40 });
   await w.host.setSettings({ 'metrics.maxSeries': 9, 'metrics.rawRetentionHours': 100, 'metrics.m1RetentionHours': 50 });
   storage = await w.call('storage');
-  assert.deepEqual([storage.budget.maxSeries, storage.retention.rawRetentionHours], [9, 3]);
+  assert.deepEqual([storage.budget.maxSeries, storage.retention], [9, founded]);
 
-  await w.call('apply-retention', { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 10 });
+  // 只延长不删数据：不带令牌也能应用；改了之后设置照旧不覆盖它。
+  await w.call('apply-retention', { rawRetentionHours: 4, m1RetentionHours: 60, m15RetentionDays: 40 });
   await w.host.setSettings({ 'metrics.maxSeries': 11, 'metrics.rawRetentionHours': 5, 'metrics.m1RetentionHours': 60, 'metrics.m15RetentionDays': 90 });
   storage = await w.call('storage');
-  assert.deepEqual([storage.budget.maxSeries, storage.retention], [11, { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 10 }]);
+  assert.deepEqual([storage.budget.maxSeries, storage.retention], [11, { rawRetentionHours: 4, m1RetentionHours: 60, m15RetentionDays: 40 }]);
 
-  // 重启后也一样：库里的策略优先于设置里的默认。
+  // 重启后也一样：库里的策略优先于设置。
   main.deactivate();
-  await w.host.setSettings({ 'metrics.rawRetentionHours': 9, 'metrics.m1RetentionHours': 70 });
+  await w.host.setSettings({ 'metrics.rawRetentionHours': 1, 'metrics.m1RetentionHours': 1 });
   await w.start();
-  assert.deepEqual((await w.call('storage')).retention, { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 10 });
+  assert.deepEqual((await w.call('storage')).retention, { rawRetentionHours: 4, m1RetentionHours: 60, m15RetentionDays: 40 });
 });
 
 test('deactivate stops at once: no timers, samples, writes or publishes afterwards, in-flight results are dropped, the database is closed', async t => {
@@ -713,4 +725,73 @@ test('a source whose objectId was rebound is refused by the store and drops out 
   target = null;
   await advance(60 * SEC, 10 * SEC);
   assert.deepEqual(await items(), [['mac', oid('mac')], ['nas', oid('nas')]]);
+});
+
+// —— 整体评审（PR #592）的 9 项回归：调度相关的 #2、#8 ——
+
+test('#2 the store judges gaps and counter breaks by the period actually scheduled: a 10 s source under a 600 s global period gets counter rates and continuous gauge coverage, and a changed global period re-times the catalog', async t => {
+  let n = 0;
+  const w = world(t, {
+    records: [machine, mine('mac')], settings: { 'metrics.sampleIntervalSeconds': 600 },
+    behaviors: { mac: async () => ({ samples: [gauge('cpu', 50), { seriesId: 'rx', name: 'rx', unit: 'B', kind: 'counter', observedAt: Date.now(), value: 6000 * ++n, quality: 'ok' }] }) },
+  });
+  await w.start();
+  await advance(1);
+  await advance(600 * SEC, 10 * SEC);
+  const [s1, s2] = w.calls.map(call => call.at);
+  assert.deepEqual([w.calls.length, s2 - s1], [2, 600 * SEC]);
+  const [cpu] = (await w.call('range', { seriesIds: ['mac/cpu'], from: s1, to: s2 })).series;
+  assert.deepEqual([cpu.gaps, cpu.coverageRatio], [[], 1]);
+  await advance(1);
+  const [rx] = (await w.call('range', { seriesIds: ['mac/rx'], from: s1, to: s2 + 1 })).series;
+  assert.deepEqual(rx.points.map(point => [point.at, point.value]), [[s2, 10]]);
+  assert.deepEqual((await w.call('describe', {})).series.map(series => series.expectedIntervalMs), [600 * SEC, 600 * SEC]);
+  await w.host.setSettings({ 'metrics.sampleIntervalSeconds': 300 });
+  assert.deepEqual((await w.call('describe', {})).series.map(series => series.expectedIntervalMs), [300 * SEC, 300 * SEC]);
+});
+
+test('#8 a source that times out on its very first sample is listed by storage with its error and no write yet', async t => {
+  const w = world(t, { records: [machine, mine('mac'), mine('hang')], behaviors: { hang: () => new Promise(() => {}) } });
+  await w.start();
+  await advance(1);
+  // 刚发现、首轮还在途：已经列出，还没有错误。
+  assert.deepEqual((await w.call('storage')).sources.map(source => [source.sourceId, source.lastError]), [['hang', null], ['mac', null]]);
+  await advance(SAMPLE_TIMEOUT_MS, SEC);
+  const storage = await w.call('storage');
+  const hang = storage.sources.find(source => source.sourceId === 'hang');
+  assert.deepEqual([hang.sourceName, hang.objectId, hang.seriesCount, hang.rawPoints, hang.earliestAt, hang.lastWriteAt], ['Source hang', oid('hang'), 0, 0, null, null]);
+  assert.match(hang.lastError, /没有返回/);
+  assert.ok(storage.sources.find(source => source.sourceId === 'mac').lastWriteAt > 0);
+});
+
+test('#8 a source with history that later times out or has a whole batch refused shows the new error and keeps its last successful write time', async t => {
+  let mode = 'ok', release;
+  const w = world(t, { records: [machine, mine('mac')], behaviors: { mac: () => (mode === 'hang' ? new Promise(resolve => { release = resolve; }) : sampled()) } });
+  const store = openStore({ stateDir: w.dir, now: () => Date.now() });
+  const scheduler = new Scheduler({ coda: w.host.coda, store, self: () => TEST_OWNER, intervalMs: 10 * SEC, notify() {} });
+  t.after(() => { scheduler.stop(); store.close(); });
+  await scheduler.start();
+  await advance(1);
+  const mac = () => scheduler.annotate(store.storage()).sources.find(source => source.sourceId === 'mac');
+  const first = mac().lastWriteAt;
+  assert.ok(first > 0);
+  assert.equal(mac().lastError, null);
+  mode = 'hang';
+  await advance(10 * SEC);
+  await advance(SAMPLE_TIMEOUT_MS, SEC);
+  assert.match(mac().lastError, /没有返回/);
+  assert.equal(mac().lastWriteAt, first);
+  // 慢查询返回后按退避重试成功，状态恢复。
+  mode = 'ok';
+  release({ samples: [] });
+  await advance(25 * SEC, SEC);
+  const second = mac().lastWriteAt;
+  assert.ok(second > first);
+  assert.deepEqual([scheduler.status()[0].state, mac().lastError], ['ok', null]);
+  // 超出容量预算：整批拒收，不算成功。
+  store.setStatus({ overBudget: true });
+  await advance(10 * SEC, SEC);
+  assert.equal(scheduler.status()[0].state, 'error');
+  assert.match(mac().lastError, /整批拒收：over_budget/);
+  assert.equal(mac().lastWriteAt, second);
 });

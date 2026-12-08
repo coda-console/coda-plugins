@@ -2,10 +2,12 @@
 // 表：sources 来源、series 序列目录、raw 原始点、m1 / m15 降采样桶、baselines 计数器基线、previews 预览缓存、meta 水位与状态。
 // raw 的一行覆盖 [at - dur, at)（delta 为 [at, at + dur)）：gauge 为观测值，counter 为相邻有效样本的每秒速率，delta 为区间增量；
 // flag 标记这一点之前有中断：1 断采（或质量异常、超长间隔），2 计数器回退。
-// 桶存 min、max、sum、count、covered（覆盖毫秒）、wsum（Σ 值 × 覆盖毫秒）、gaps / resets（桶内中断与回退次数），可无损再汇总成更粗的桶。
+// 桶存 min、max、sum、count、covered（覆盖毫秒）、wsum（Σ 值 × 覆盖毫秒）、gaps / resets（桶内中断与回退次数），可无损再汇总成更粗的桶；
+// covered 是桶内各观测区间交集的并集长度（区间跨桶就按交集拆进各桶）；只被别的桶里的点覆盖、没有样本归属的桶 count 为 0，min / max 为 NULL。
+// series 的 active 为 0 表示按源清空后已没有数据的序列：不占 maxSeries 名额、不出现在目录里，但 kind / unit 的身份绑定仍在，不能改报。
 // baselines 是 counter 的基线：at 是已处理的最晚观测时刻（不晚于它的重放一律拦下），valid 为 0 表示最近一次是坏样本，
-// pending 是下一个速率点要带的中断标记。sources 的 purged_raw_until / purged_m1_until 是按源清除后这个来源的原始点、1 分钟桶
-// 不再完整的时段上界（对齐到整分钟、整 15 分钟），晚到的点落进去不触发重算。retention_policy 是 apply-retention 应用过的保留策略，重开时优先于默认配置。
+// pending 是下一个速率点要带的中断标记，reset_token 是基线所在的计数器代际（来源给的 resetToken）。sources 的 purged_raw_until / purged_m1_until 是按源清除后这个来源的原始点、1 分钟桶
+// 不再完整的时段上界（对齐到整分钟、整 15 分钟），晚到的点落进去不触发重算。retention_policy 是建库时定下、此后只由 apply-retention 改动的保留策略，重开时优先于默认配置。
 // auto_vacuum 为 INCREMENTAL：容量裁剪后用 incremental_vacuum 真正缩小文件。
 import { mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -38,6 +40,7 @@ CREATE TABLE IF NOT EXISTS series (
   kind TEXT NOT NULL,
   overview INTEGER NOT NULL,
   expected_ms INTEGER NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
   UNIQUE (source_id, series_key)
 );
 CREATE TABLE IF NOT EXISTS raw (
@@ -51,19 +54,19 @@ CREATE TABLE IF NOT EXISTS raw (
 CREATE INDEX IF NOT EXISTS raw_at ON raw (at);
 CREATE TABLE IF NOT EXISTS m1 (
   series INTEGER NOT NULL, start INTEGER NOT NULL,
-  min REAL NOT NULL, max REAL NOT NULL, sum REAL NOT NULL, count INTEGER NOT NULL, covered INTEGER NOT NULL, wsum REAL NOT NULL,
+  min REAL, max REAL, sum REAL NOT NULL, count INTEGER NOT NULL, covered INTEGER NOT NULL, wsum REAL NOT NULL,
   gaps INTEGER NOT NULL, resets INTEGER NOT NULL,
   PRIMARY KEY (series, start)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS m1_start ON m1 (start);
 CREATE TABLE IF NOT EXISTS m15 (
   series INTEGER NOT NULL, start INTEGER NOT NULL,
-  min REAL NOT NULL, max REAL NOT NULL, sum REAL NOT NULL, count INTEGER NOT NULL, covered INTEGER NOT NULL, wsum REAL NOT NULL,
+  min REAL, max REAL, sum REAL NOT NULL, count INTEGER NOT NULL, covered INTEGER NOT NULL, wsum REAL NOT NULL,
   gaps INTEGER NOT NULL, resets INTEGER NOT NULL,
   PRIMARY KEY (series, start)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS m15_start ON m15 (start);
-CREATE TABLE IF NOT EXISTS baselines (series INTEGER PRIMARY KEY, value REAL NOT NULL, at INTEGER NOT NULL, valid INTEGER NOT NULL, pending INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS baselines (series INTEGER PRIMARY KEY, value REAL NOT NULL, at INTEGER NOT NULL, valid INTEGER NOT NULL, pending INTEGER NOT NULL, reset_token TEXT);
 CREATE TABLE IF NOT EXISTS retention_policy (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   raw_hours INTEGER NOT NULL, m1_hours INTEGER NOT NULL, m15_days INTEGER NOT NULL, applied_at INTEGER NOT NULL

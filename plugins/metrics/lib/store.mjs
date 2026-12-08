@@ -3,13 +3,18 @@
 //
 // 时间口径：原始点按 at 落桶（桶 [B, B + 步长) 收 at ∈ [B, B + 步长)），查询窗口 [from, to) 也按 at 取。
 //   gauge   at = 观测时刻，覆盖 [at − dur, at)，dur = min(与上一点的间隔, 2 × 期望间隔)，没有上一点为期望间隔；
-//   counter at = 观测时刻，值为与基线之间的每秒速率，覆盖 [基线时刻, at)；计数回退、质量异常、无值或间隔超过
-//           max(300 s, 5 × 期望间隔) 时只换基线、不出点，留下缺口，绝不产生假尖峰；不晚于已处理最晚时刻的样本一律当重放拦下；
+//   counter at = 观测时刻，值为与基线之间的每秒速率，覆盖 [基线时刻, at)；计数回退、来源标明断段（reset: true）或换了计数器代际（resetToken 变了）、
+//           质量异常、无值或间隔超过 max(300 s, 5 × 期望间隔) 时只换基线、不出点，留下缺口，绝不产生假尖峰；不晚于已处理最晚时刻的样本一律当重放拦下；
 //   delta   at = 区间起点（bucketStartMs，没给就是 观测时刻 − 期望间隔），覆盖 [at, at + dur)；同一区间重报按 at 覆盖修正。
+// 期望间隔是调度实际采用的周期 max(全局采样周期, 来源声明的周期)。晚到的 gauge、delta 插进已有点之前时，同一事务里重算直接后继点的覆盖与中断标记。
 // 降采样：汇总桶与进度水位在同一事务里落盘（w1：早于它的 1 分钟桶都已汇总；w15 同理），裁剪在汇总提交之后另做，
-// 只删已汇总且过期的细粒度行，原始点按整分钟、1 分钟桶按整 15 分钟裁（rawFloor、m1Floor 记下裁到哪），
+// 只删已汇总且过期的细粒度行，原始点按整分钟、1 分钟桶按整 15 分钟裁（rawFloor、m1Floor 记下裁到哪；delta 原始点要整段区间都早于截断才删，见 RAW_EXPIRED），
 // 所以留下来的每个 1 分钟、15 分钟时段的细档都是完整的；中途崩溃重启后从水位续跑，汇总按桶整体重算（upsert），重跑不会重复累加。
-// 晚到的样本落进已汇总的分钟时按完整的细档重算那个 1 分钟桶（及所在 15 分钟桶）；细档已被裁掉的时段不再接受晚到样本。
+// 晚到的样本落进已汇总的分钟时按完整的细档重算受影响的 1 分钟桶（及所在 15 分钟桶）；细档已被裁掉的时段不再接受晚到样本。
+// 覆盖按观测区间与桶、窗口的交集计：gauge、counter 的 [at − dur, at) 与 delta 的 [at, at + dur) 跨几个桶就拆进几个桶，同一桶、同一窗口里重叠的区间按并集只算一次（见 rollRaw、rawRange）。
+// range 只在查询起点不早于细档完整留存的下界（全局裁剪水位 rawFloor / m1Floor 与该来源的按源清除水位）时才选细档。
+// 缩短保留期必须先 preview-retention：预览发一枚绑定「策略 + 截止时刻 asOf」的短期令牌，apply-retention 凭它按同一个 asOf 截断。
+import { createHmac, randomBytes } from 'node:crypto';
 import { closeDb, fileStats, openDb, tableBytes, transaction } from './db.mjs';
 import { buildPreviews, PREVIEW_POINTS, PREVIEW_SERIES_PER_OBJECT } from './preview.mjs';
 
@@ -17,6 +22,7 @@ const MINUTE = 60_000, M15 = 15 * MINUTE, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
 export const LATE_MS = MINUTE;
 export const MAX_RANGE_MS = 400 * DAY;
 export const DEFAULT_MAX_POINTS = 1000;
+export const PREVIEW_TTL_MS = 10 * MINUTE;
 export const DEFAULTS = Object.freeze({ rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30, maxBytes: 128 * 1024 * 1024, maxSeries: 500 });
 export const counterBreakMs = expectedMs => Math.max(300_000, 5 * expectedMs);
 const GAP = 1, RESET = 2;
@@ -42,8 +48,9 @@ const KINDS = new Set(['gauge', 'counter', 'delta']);
 const QUALITIES = new Set(['ok', 'error', 'unsupported']);
 const BUCKET_COLUMNS = 'min, max, sum, count, covered, wsum, gaps, resets';
 const UPSERT_BUCKET = `ON CONFLICT (series, start) DO UPDATE SET min = excluded.min, max = excluded.max, sum = excluded.sum, count = excluded.count, covered = excluded.covered, wsum = excluded.wsum, gaps = excluded.gaps, resets = excluded.resets`;
-const RAW_AGGREGATE = `MIN(value), MAX(value), SUM(value), COUNT(*), SUM(dur), SUM(value * dur), SUM(flag = ${GAP}), SUM(flag = ${RESET})`;
-const FROM_RAW = (step, where) => `SELECT series, (at / ${step}) * ${step} AS b, ${RAW_AGGREGATE} FROM raw WHERE ${where} GROUP BY series, b`;
+// 原始点里已过期、可删的行（?1 是截断时刻）：at 早于截断，且整段区间都不晚于截断——gauge、counter 的区间止于 at；delta 的止于 at + dur，
+// 尾部还伸进截断之后（尚未汇总）的长 delta 留着。维护裁剪与 preview-retention 共用。
+const RAW_EXPIRED = `at < ?1 AND (at + dur <= ?1 OR series IN (SELECT id FROM series WHERE kind <> 'delta'))`;
 const FROM_M1 = where => `SELECT series, (start / ${M15}) * ${M15} AS b, MIN(min), MAX(max), SUM(sum), SUM(count), SUM(covered), SUM(wsum), SUM(gaps), SUM(resets) FROM m1 WHERE ${where} GROUP BY series, b`;
 
 export class MetricsError extends Error {
@@ -53,7 +60,18 @@ const invalid = message => new MetricsError('invalid_input', message);
 
 const floorTo = (at, step) => Math.floor(at / step) * step;
 const ceilTo = (at, step) => Math.ceil(at / step) * step;
-const minOf = (...values) => { const known = values.filter(v => v !== null && v !== undefined); return known.length ? Math.min(...known) : null; };
+// 一组值里（跳过 null / undefined）最小、最大的；没有为 null。逐个比较，不展开成参数，几十万个值也不会撑爆调用栈。
+const minOf = values => { let low = null; for (const v of values) if (v !== null && v !== undefined && (low === null || v < low)) low = v; return low; };
+const maxOf = values => { let high = null; for (const v of values) if (v !== null && v !== undefined && (high === null || v > high)) high = v; return high; };
+// 一行原始点的观测区间 [起, 止)：delta 向后 [at, at + dur)；gauge、counter 向前 [at − dur, at)，但起点不早于该来源按源清除的截止时刻 purgedBefore，
+// 免得截止之后留下的点把已清除的时段又算回覆盖。raw 查询与汇总共用。
+const spanOf = (kind, at, dur, purgedBefore) => (kind === 'delta' ? [at, at + dur] : [Math.max(at - dur, purgedBefore), at]);
+// 若干 [起, 止) 区间并集的长度：重叠部分只算一次。
+const unionLength = spans => {
+  let total = 0, reached = -Infinity;
+  for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) if (to > reached) { total += to - Math.max(from, reached); reached = to; }
+  return total;
+};
 const latestOf = (rawHi, m1Hi, m15Hi) => rawHi ?? (m1Hi === null || m1Hi === undefined ? (m15Hi === null || m15Hi === undefined ? null : m15Hi + M15) : m1Hi + MINUTE);
 // 持久化进库的错误文案至多这么长，免得超长的序列 ID 或来源报错撑大库。
 export const ERROR_MAX = 512;
@@ -71,7 +89,7 @@ const retentionMsOf = r => ({ raw: r.rawRetentionHours * HOUR, m1: r.m1Retention
 
 function sampleProblem(sample) {
   if (!sample || typeof sample !== 'object') return 'invalid_sample';
-  const { seriesId, name, unit, kind, observedAt, value, quality, bucketStartMs, bucketEndMs } = sample;
+  const { seriesId, name, unit, kind, observedAt, value, quality, bucketStartMs, bucketEndMs, resetToken, reset } = sample;
   if (typeof seriesId !== 'string' || !seriesId) return 'invalid_sample:seriesId';
   if (typeof name !== 'string' || !name) return 'invalid_sample:name';
   if (typeof unit !== 'string') return 'invalid_sample:unit';
@@ -80,20 +98,28 @@ function sampleProblem(sample) {
   if (!QUALITIES.has(quality)) return 'invalid_sample:quality';
   if (value !== null && !Number.isFinite(value)) return 'invalid_sample:value';
   if ((bucketStartMs !== undefined || bucketEndMs !== undefined) && !(isMs(bucketStartMs) && isMs(bucketEndMs) && bucketStartMs < bucketEndMs)) return 'invalid_sample:bucket';
+  if (resetToken !== undefined && typeof resetToken !== 'string') return 'invalid_sample:resetToken';
+  if (reset !== undefined && typeof reset !== 'boolean') return 'invalid_sample:reset';
   return null;
 }
 
-// 细粒度桶并成粗粒度桶（桶行：start、min、max、sum、count、covered、wsum、gaps、resets）。
+// 细粒度桶并成粗粒度桶（桶行：start、min、max、sum、count、covered、wsum、gaps、resets；只有覆盖的桶 min / max 为 null）。
 function mergeBuckets(rows, step) {
   const merged = new Map();
   for (const row of rows) {
     const start = floorTo(row.start, step), into = merged.get(start);
     if (!into) { merged.set(start, { ...row, start }); continue; }
-    into.min = Math.min(into.min, row.min); into.max = Math.max(into.max, row.max);
+    into.min = minOf([into.min, row.min]); into.max = maxOf([into.max, row.max]);
     into.sum += row.sum; into.count += row.count; into.covered += row.covered; into.wsum += row.wsum; into.gaps += row.gaps; into.resets += row.resets;
   }
   return [...merged.values()].sort((a, b) => a.start - b.start);
 }
+
+// gauge、delta 的一点相对前一点（prev：{ at, dur }）的覆盖与中断标记：gauge 覆盖 min(间隔, 2 × 期望间隔)，没有前一点为期望间隔，间隔 ≥ 3 × 期望间隔记中断；
+// delta 覆盖自己的区间 dur，与前一区间终点之间空出不短于期望间隔记中断。
+const follow = (kind, expected, prev, at, dur) => (kind === 'delta'
+  ? { dur, flag: prev && at - (prev.at + prev.dur) >= expected ? GAP : 0 }
+  : { dur: prev ? Math.min(at - prev.at, 2 * expected) : expected, flag: prev && at - prev.at >= 3 * expected ? GAP : 0 });
 
 export function openStore({ stateDir, config = {}, now = Date.now }) {
   return new Store(stateDir, config, now);
@@ -104,6 +130,8 @@ class Store {
     ({ db: this.db, path: this.path } = openDb(stateDir));
     this.now = now;
     this.statements = new Map();
+    // 预览令牌的签名钥匙只在内存里：重启后旧令牌一律失效，要重新预览。
+    this.previewKey = randomBytes(32);
     this.config = { ...DEFAULTS };
     this.configure(config);
     const policy = this.q('SELECT raw_hours, m1_hours, m15_days FROM retention_policy').get();
@@ -147,7 +175,8 @@ class Store {
 
   // —— 写入 ——
 
-  // source：{ sourceId, objectId, name, sourceType, intervalSeconds, group? }（metrics/source@1 的记录 ID 与 spec）；samples：sample 的结果。
+  // source：{ sourceId, objectId, name, sourceType, intervalSeconds, group?, expectedIntervalMs? }（metrics/source@1 的记录 ID 与 spec，
+  // expectedIntervalMs 是调度实际采用的周期，不给按 intervalSeconds）；samples：sample 的结果。
   // 来源已登记的对象绑定；没登记过返回 undefined。
   objectOf(sourceId) { return this.q('SELECT object_id FROM sources WHERE source_id = ?').get(sourceId)?.object_id; }
 
@@ -162,16 +191,24 @@ class Store {
     const reject = (sample, code) => { result.rejected++; if (result.errors.length < 20) result.errors.push({ seriesId: typeof sample?.seriesId === 'string' ? sample.seriesId : null, code }); };
     if (this.status.overBudget) { for (const sample of samples) reject(sample, 'over_budget'); return result; }
     transaction(this.db, () => {
-      const intervalMs = source.intervalSeconds * 1000;
+      const intervalMs = source.expectedIntervalMs ?? source.intervalSeconds * 1000;
       const { purged_before: purgedBefore, purged_raw_until: purgedRawUntil, purged_m1_until: purgedM1Until } = this.q(`INSERT INTO sources (source_id, object_id, name, source_type, interval_ms, grp) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (source_id) DO UPDATE SET name = excluded.name, source_type = excluded.source_type, interval_ms = excluded.interval_ms, grp = excluded.grp
         RETURNING purged_before, purged_raw_until, purged_m1_until`).get(source.sourceId, objectId, source.name, source.sourceType, intervalMs, source.group ?? null);
       const w1 = this.meta('w1', 0), w15 = this.meta('w15', 0), floor = Math.max(this.meta('rawFloor', 0), this.meta('m1Floor', 0));
+      // 已汇总的分钟：细档（这一分钟的原始点；所在 15 分钟也已汇总时，还有那 15 分钟的 1 分钟桶）完整才能按它重算，免得残缺重算覆盖汇总桶。
+      const whole = at => !(at < w1 && at < Math.max(floor, floorTo(at, M15) < w15 ? purgedM1Until : purgedRawUntil));
+      // 要重算的已汇总 1 分钟桶：观测区间 [from, to) 跨过的、早于 w1 且细档完整的整分钟。
       const dirty = new Map();
-      let lastError = null;
+      const touch = (series, from, to) => { for (let start = floorTo(from, MINUTE); start < Math.min(to, w1); start += MINUTE) if (whole(start)) dirty.set(`${series}:${start}`, [series, start]); };
+      let spanMax = 0, lastError = null;
       for (const sample of samples) {
         const problem = sampleProblem(sample);
         if (problem) { reject(sample, problem); continue; }
+        // 先按清理水位拦，再登记序列、动基线：截止前的样本、落进细档已不完整时段的晚到样本不复活已清空的序列，也不写回旧基线。
+        const at = sample.kind === 'delta' ? sample.bucketStartMs ?? sample.observedAt - intervalMs : sample.observedAt;
+        if (at < purgedBefore) { reject(sample, 'purged'); continue; }
+        if (!whole(at)) { result.late++; continue; }
         const series = this.seriesFor(source.sourceId, sample, intervalMs);
         if (typeof series === 'string') { reject(sample, series); lastError = `${series}：${sample.seriesId}`; continue; }
         if (sample.quality !== 'ok' || sample.value === null) {
@@ -181,70 +218,133 @@ class Store {
           if (sample.quality === 'error') lastError = `${sample.seriesId}：${sample.error ?? 'error'}`;
           continue;
         }
-        const at = series.kind === 'delta' ? sample.bucketStartMs ?? sample.observedAt - series.expected_ms : sample.observedAt;
-        if (at < purgedBefore) { reject(sample, 'purged'); continue; }
-        // 已汇总的分钟：细档（这一分钟的原始点；所在 15 分钟也已汇总时，还有那 15 分钟的 1 分钟桶）不完整就不接收，免得残缺重算覆盖汇总桶。
-        if (at < w1 && at < Math.max(floor, floorTo(at, M15) < w15 ? purgedM1Until : purgedRawUntil)) { result.late++; continue; }
         const point = this.pointFor(series, sample, at);
         if (point === 'duplicate') { result.duplicates++; continue; }
         if (point === null) continue;
-        const sql = series.kind === 'delta'
+        const delta = series.kind === 'delta', before = delta ? this.q('SELECT dur FROM raw WHERE series = ? AND at = ?').get(series.id, at) : undefined;
+        const sql = delta
           ? 'INSERT INTO raw (series, at, value, dur, flag) VALUES (?, ?, ?, ?, ?) ON CONFLICT (series, at) DO UPDATE SET value = excluded.value, dur = excluded.dur WHERE raw.value <> excluded.value OR raw.dur <> excluded.dur'
           : 'INSERT INTO raw (series, at, value, dur, flag) VALUES (?, ?, ?, ?, ?) ON CONFLICT (series, at) DO NOTHING';
         if (!this.q(sql).run(series.id, at, point.value, point.dur, point.flag).changes) { result.duplicates++; continue; }
         result.accepted++;
-        if (at < w1) dirty.set(`${series.id}:${floorTo(at, MINUTE)}`, [series.id, floorTo(at, MINUTE)]);
+        spanMax = Math.max(spanMax, point.dur);
+        // 这一点的观测区间跨过的桶都要重算（gauge、counter 向前覆盖 [at − dur, at)）；delta 改了区间终点时，旧区间覆盖过的桶也要。
+        if (delta) touch(series.id, at, at + Math.max(point.dur, before?.dur ?? 0));
+        else touch(series.id, at - point.dur, at + 1);
+        // 插在已有点之前的 gauge、delta（含改了终点的 delta）：直接后继点的覆盖与中断标记跟着改，它所在的桶一并重算。
+        if (series.kind === 'counter') continue;
+        const next = this.q('SELECT at, dur, flag FROM raw WHERE series = ? AND at > ? ORDER BY at LIMIT 1').get(series.id, at);
+        if (!next) continue;
+        const fixed = follow(series.kind, series.expected_ms, { at, dur: point.dur }, next.at, next.dur);
+        if (fixed.dur === next.dur && fixed.flag === next.flag) continue;
+        this.q('UPDATE raw SET dur = ?, flag = ? WHERE series = ? AND at = ?').run(fixed.dur, fixed.flag, series.id, next.at);
+        if (delta) touch(series.id, next.at, next.at + next.dur);
+        else touch(series.id, next.at - next.dur, next.at + 1);
       }
-      for (const [series, start] of dirty.values()) this.recompute(series, start, w1, w15);
+      this.raiseMeta('spanMax', spanMax);
+      this.recompute(dirty.values(), w1, w15);
       this.q('UPDATE sources SET last_write_at = CASE WHEN ? THEN ? ELSE last_write_at END, last_error = ? WHERE source_id = ?').run(result.accepted ? 1 : 0, now, lastError && clip(lastError), source.sourceId);
       if (lastError?.startsWith('max_series')) this.setStatus({ lastError });
     });
     return result;
   }
 
-  // 序列目录里的这条序列；没有就登记，到了 maxSeries 上限返回 'max_series'。类型或单位变了返回 'kind_mismatch'、'unit_mismatch'（不写该样本）；显示名、分组、overview 可更新。
+  // 序列目录里的这条序列；没有就登记。类型或单位与登记过的（含已清空、不再活跃的）不同返回 'kind_mismatch'、'unit_mismatch'（不写该样本）；
+  // 新登记或重新启用一条不活跃的序列要占 maxSeries 名额，到了上限返回 'max_series'。显示名、分组、overview 可更新。
   seriesFor(sourceId, sample, expectedMs) {
     const row = this.q('SELECT * FROM series WHERE source_id = ? AND series_key = ?').get(sourceId, sample.seriesId);
     const fields = [sample.name, sample.group ?? null, sample.unit, sample.overview ? 1 : 0, expectedMs];
-    if (!row) {
-      if (this.q('SELECT COUNT(*) AS n FROM series').get().n >= this.config.maxSeries) return 'max_series';
-      return this.q('INSERT INTO series (source_id, series_key, kind, name, grp, unit, overview, expected_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *').get(sourceId, sample.seriesId, sample.kind, ...fields);
-    }
-    if (row.kind !== sample.kind) return 'kind_mismatch';
-    if (row.unit !== sample.unit) return 'unit_mismatch';
-    if (row.name !== fields[0] || row.grp !== fields[1] || row.overview !== fields[3] || row.expected_ms !== fields[4]) {
-      this.q('UPDATE series SET name = ?, grp = ?, overview = ?, expected_ms = ? WHERE id = ?').run(fields[0], fields[1], fields[3], fields[4], row.id);
-      return { ...row, expected_ms: expectedMs };
+    if (row && row.kind !== sample.kind) return 'kind_mismatch';
+    if (row && row.unit !== sample.unit) return 'unit_mismatch';
+    if ((!row || !row.active) && this.q('SELECT COUNT(*) AS n FROM series WHERE active = 1').get().n >= this.config.maxSeries) return 'max_series';
+    if (!row) return this.q('INSERT INTO series (source_id, series_key, kind, name, grp, unit, overview, expected_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *').get(sourceId, sample.seriesId, sample.kind, ...fields);
+    if (!row.active || row.name !== fields[0] || row.grp !== fields[1] || row.overview !== fields[3] || row.expected_ms !== fields[4]) {
+      this.q('UPDATE series SET name = ?, grp = ?, overview = ?, expected_ms = ?, active = 1 WHERE id = ?').run(fields[0], fields[1], fields[3], fields[4], row.id);
+      return { ...row, expected_ms: expectedMs, active: 1 };
     }
     return row;
   }
 
+  // 调度的实际周期变了（全局采样周期热更新）：来源与它的序列的期望周期跟着改，缺口与计数器断段按新周期判。
+  retime(sourceId, intervalMs) {
+    transaction(this.db, () => {
+      this.q('UPDATE sources SET interval_ms = ? WHERE source_id = ?').run(intervalMs, sourceId);
+      this.q('UPDATE series SET expected_ms = ? WHERE source_id = ?').run(intervalMs, sourceId);
+    });
+  }
+
   // 一条有效样本要写的原始点：{ value, dur, flag }；counter 的段起点返回 null（只记基线），重放或乱序返回 'duplicate'。
   // flag：这一点之前有没有覆盖不到的中断（GAP），或计数器回退（RESET）。
+  // counter 换了代际（reset: true，或 resetToken 与基线的不同）时即便累计值更大也只换基线、记回退，不出跨代的速率点。
   pointFor(series, sample, at) {
     const expected = series.expected_ms;
     if (series.kind !== 'counter') {
       const prev = this.q('SELECT at, dur FROM raw WHERE series = ? AND at < ? ORDER BY at DESC LIMIT 1').get(series.id, at);
-      if (series.kind === 'delta') return { value: sample.value, dur: sample.bucketEndMs === undefined ? expected : sample.bucketEndMs - sample.bucketStartMs, flag: prev && at - (prev.at + prev.dur) >= expected ? GAP : 0 };
-      return { value: sample.value, dur: prev ? Math.min(at - prev.at, 2 * expected) : expected, flag: prev && at - prev.at >= 3 * expected ? GAP : 0 };
+      return { value: sample.value, ...follow(series.kind, expected, prev, at, sample.bucketEndMs === undefined ? expected : sample.bucketEndMs - sample.bucketStartMs) };
     }
-    const base = this.q('SELECT value, at, valid, pending FROM baselines WHERE series = ?').get(series.id);
+    const base = this.q('SELECT value, at, valid, pending, reset_token FROM baselines WHERE series = ?').get(series.id);
     if (base && at <= base.at) return 'duplicate';
-    const resumed = base && base.valid === 1 && sample.value >= base.value && at - base.at <= counterBreakMs(expected);
-    const pending = resumed || !base ? 0 : base.valid === 1 && sample.value < base.value ? RESET : GAP;
-    this.q('INSERT INTO baselines (series, value, at, valid, pending) VALUES (?, ?, ?, 1, ?) ON CONFLICT (series) DO UPDATE SET value = excluded.value, at = excluded.at, valid = 1, pending = excluded.pending')
-      .run(series.id, sample.value, at, pending);
+    const token = sample.resetToken ?? null, restarted = sample.reset === true || (base && base.reset_token !== token);
+    const resumed = base && !restarted && base.valid === 1 && sample.value >= base.value && at - base.at <= counterBreakMs(expected);
+    const pending = resumed || !base ? 0 : base.valid === 1 && (restarted || sample.value < base.value) ? RESET : GAP;
+    this.q(`INSERT INTO baselines (series, value, at, valid, pending, reset_token) VALUES (?, ?, ?, 1, ?, ?)
+      ON CONFLICT (series) DO UPDATE SET value = excluded.value, at = excluded.at, valid = 1, pending = excluded.pending, reset_token = excluded.reset_token`)
+      .run(series.id, sample.value, at, pending, token);
     if (!resumed) return null;
     return { value: (sample.value - base.value) / ((at - base.at) / 1000), dur: at - base.at, flag: base.pending };
   }
 
-  // 按原始点重算一个已汇总的 1 分钟桶，并按 1 分钟桶重算它所在的已汇总 15 分钟桶。只对细档完整的时段调用（见 ingest 的 floor）。
-  recompute(series, start, w1, w15) {
-    if (start >= w1) return;
-    this.q(`INSERT INTO m1 (series, start, ${BUCKET_COLUMNS}) ${FROM_RAW(MINUTE, 'series = ? AND at >= ? AND at < ?')} ${UPSERT_BUCKET}`).run(series, start, start + MINUTE);
-    const start15 = floorTo(start, M15);
-    if (start15 >= w15) return;
-    this.q(`INSERT INTO m15 (series, start, ${BUCKET_COLUMNS}) ${FROM_M1('series = ? AND start >= ? AND start < ?')} ${UPSERT_BUCKET}`).run(series, start15, start15 + M15);
+  // 按原始点重算已汇总的 1 分钟桶（dirty：[序列, 桶起点]），再按 1 分钟桶重算它们所在的已汇总 15 分钟桶；整桶先删后算，算出来没有了的桶（如 delta 区间改短）就此消失。
+  // 只对细档完整的时段调用（见 ingest 的 floor）。
+  recompute(dirty, w1, w15) {
+    const coarse = new Map();
+    for (const [series, start] of dirty) {
+      if (start >= w1) continue;
+      this.q('DELETE FROM m1 WHERE series = ? AND start = ?').run(series, start);
+      for (const row of this.rollRaw(start, start + MINUTE, series)) this.putBucket(row);
+      const start15 = floorTo(start, M15);
+      if (start15 < w15) coarse.set(`${series}:${start15}`, [series, start15]);
+    }
+    for (const [series, start15] of coarse.values()) {
+      this.q('DELETE FROM m15 WHERE series = ? AND start = ?').run(series, start15);
+      this.q(`INSERT INTO m15 (series, start, ${BUCKET_COLUMNS}) ${FROM_M1('series = ? AND start >= ? AND start < ?')}`).run(series, start15, start15 + M15);
+    }
+  }
+
+  // 原始点汇总成 1 分钟桶，桶起点 ∈ [lo, hi)（lo 对齐到整分钟；hi 不对齐时覆盖截到 hi），series 不给就是全部序列。
+  // min、max、sum、count、gaps、resets 归 at 所在的桶；覆盖按观测区间（gauge、counter 为 [at − dur, at)，delta 为 [at, at + dur)）与桶的交集计：
+  // 跨几个桶就拆进几个桶，covered 是桶里各段交集的并集长度（重叠的区间只算一次），wsum 是 Σ 值 × 交集长度。只被覆盖、没有样本归属的桶 count 为 0、min / max 为 null。
+  // 与 [lo, hi) 相交的区间一个不漏：at ∈ [lo − spanMax, hi + spanMax)，spanMax 是写入过的最长区间。
+  rollRaw(lo, hi, series) {
+    const reach = this.meta('spanMax', 0), one = series !== undefined;
+    const rows = this.q(`SELECT r.series, r.at, r.value, r.dur, r.flag, s.kind, src.purged_before FROM raw r JOIN series s ON s.id = r.series JOIN sources src USING (source_id)
+      WHERE ${one ? 'r.series = ? AND ' : ''}r.at >= ? AND r.at < ?`)
+      .all(...(one ? [series] : []), lo - reach, hi + reach);
+    const buckets = new Map();
+    const bucket = (id, start) => {
+      const key = `${id}:${start}`;
+      let row = buckets.get(key);
+      if (!row) buckets.set(key, row = { series: id, start, min: null, max: null, sum: 0, count: 0, covered: 0, wsum: 0, gaps: 0, resets: 0, spans: [] });
+      return row;
+    };
+    for (const { series: id, at, value, dur, flag, kind, purged_before: purgedBefore } of rows) {
+      if (at >= lo && at < hi) {
+        const own = bucket(id, floorTo(at, MINUTE));
+        Object.assign(own, { min: minOf([own.min, value]), max: maxOf([own.max, value]), sum: own.sum + value, count: own.count + 1, gaps: own.gaps + (flag === GAP), resets: own.resets + (flag === RESET) });
+      }
+      const [from, to] = spanOf(kind, at, dur, purgedBefore);
+      for (let start = Math.max(floorTo(from, MINUTE), lo); start < Math.min(to, hi); start += MINUTE) {
+        const piece = [Math.max(from, start), Math.min(to, start + MINUTE, hi)], into = bucket(id, start);
+        into.spans.push(piece);
+        into.wsum += value * (piece[1] - piece[0]);
+      }
+    }
+    return [...buckets.values()].map(({ spans, ...row }) => ({ ...row, covered: unionLength(spans) })).sort((a, b) => a.series - b.series || a.start - b.start);
+  }
+
+  putBucket(row) {
+    this.q(`INSERT INTO m1 (series, start, ${BUCKET_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ${UPSERT_BUCKET}`)
+      .run(row.series, row.start, row.min, row.max, row.sum, row.count, row.covered, row.wsum, row.gaps, row.resets);
   }
 
   // —— 降采样、清理与预算 ——
@@ -254,20 +354,23 @@ class Store {
   }
 
   // 汇总并按 retentionMs 裁剪之后的水位与各档截断（不改库）；裁剪与 preview-retention、apply-retention 共用。
+  //   r1 是这次汇总的起点：不早于原始点完整留存的下界 rawFloor——水位丢了重跑时，裁剪线之后的点向前覆盖进已裁时段的那一小段不会把那里完整的桶改写成残缺的。
   //   原始点删 at < rawCut（整分钟、已汇总）；1 分钟桶删 start < m1Cut（整 15 分钟、已汇总）；15 分钟桶删 start + 15 分钟 ≤ m15Cut。
   plan(retentionMs, now) {
     const w1 = this.meta('w1', 0), w15 = this.meta('w15', 0), W1 = Math.max(w1, floorTo(now - LATE_MS, MINUTE)), W15 = Math.max(w15, floorTo(W1, M15));
-    return { w1, w15, W1, W15, rawCut: floorTo(Math.min(W1, now - retentionMs.raw), MINUTE), m1Cut: floorTo(Math.min(W15, now - retentionMs.m1), M15), m15Cut: now - retentionMs.m15 };
+    return { w1, w15, W1, W15, r1: Math.max(w1, this.meta('rawFloor', 0)), rawCut: floorTo(Math.min(W1, now - retentionMs.raw), MINUTE), m1Cut: floorTo(Math.min(W15, now - retentionMs.m1), M15), m15Cut: now - retentionMs.m15 };
   }
 
   // 汇总：结束早于 现在 − LATE_MS 的分钟汇总进 1 分钟桶，整段已汇总的 15 分钟汇总进 15 分钟桶；桶与水位同一事务落盘。
   rollup() { return transaction(this.db, () => this.rollupIn(this.now())); }
 
   rollupIn(now) {
-    const { w1, w15, W1, W15 } = this.plan(this.retentionMs, now);
+    const { w1, w15, W1, W15, r1 } = this.plan(this.retentionMs, now);
     let m1Buckets = 0, m15Buckets = 0;
     if (W1 > w1) {
-      m1Buckets = this.q(`INSERT INTO m1 (series, start, ${BUCKET_COLUMNS}) ${FROM_RAW(MINUTE, 'at >= ? AND at < ?')} ${UPSERT_BUCKET}`).run(w1, W1).changes;
+      const rows = this.rollRaw(r1, W1);
+      for (const row of rows) this.putBucket(row);
+      m1Buckets = rows.length;
       this.setMeta('w1', W1);
     }
     if (W15 > w15) {
@@ -282,7 +385,7 @@ class Store {
 
   pruneIn(now, retentionMs) {
     const { rawCut, m1Cut, m15Cut } = this.plan(retentionMs, now);
-    const rawPoints = this.q('DELETE FROM raw WHERE at < ?').run(rawCut).changes;
+    const rawPoints = this.q(`DELETE FROM raw WHERE ${RAW_EXPIRED}`).run(rawCut).changes;
     const m1Buckets = this.q('DELETE FROM m1 WHERE start < ?').run(m1Cut).changes;
     const m15Buckets = this.q('DELETE FROM m15 WHERE start <= ?').run(m15Cut - M15).changes;
     this.raiseMeta('rawFloor', rawCut);
@@ -332,7 +435,8 @@ class Store {
 
   seriesByGlobalId(id) {
     const key = decodeSeriesId(id);
-    return key && (this.q('SELECT s.*, src.object_id FROM series s JOIN sources src USING (source_id) WHERE s.source_id = ? AND s.series_key = ?').get(key.sourceId, key.seriesId) ?? null);
+    return key && (this.q(`SELECT s.*, src.object_id, src.purged_before, src.purged_raw_until, src.purged_m1_until FROM series s JOIN sources src USING (source_id)
+      WHERE s.source_id = ? AND s.series_key = ? AND s.active = 1`).get(key.sourceId, key.seriesId) ?? null);
   }
 
   describe({ sourceId, objectId, cursor, limit = 100 } = {}) {
@@ -340,7 +444,7 @@ class Store {
     if (objectId !== undefined && normalizeObjectId(objectId) === null) throw invalid('objectId 须为规范 Coda 对象地址（coda://<种类>/<UUID>）');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw invalid('limit 须在 1 到 500 之间');
     const rows = this.q(`SELECT s.*, src.object_id FROM series s JOIN sources src USING (source_id)
-      WHERE (?1 IS NULL OR s.source_id = ?1) AND (?2 IS NULL OR src.object_id = ?2) AND s.id > ?3 ORDER BY s.id LIMIT ?4`)
+      WHERE s.active = 1 AND (?1 IS NULL OR s.source_id = ?1) AND (?2 IS NULL OR src.object_id = ?2) AND s.id > ?3 ORDER BY s.id LIMIT ?4`)
       .all(sourceId ?? null, objectId === undefined ? null : normalizeObjectId(objectId), cursor === undefined ? 0 : Number(cursor), limit + 1);
     const page = rows.slice(0, limit);
     const series = page.map(row => {
@@ -352,7 +456,7 @@ class Store {
         name: row.name, group: row.grp, unit: row.kind === 'counter' ? `${row.unit}/s` : row.unit, kind: row.kind, overview: row.overview === 1,
         expectedIntervalMs: row.expected_ms,
         resolutions: [['raw', e.rawLo], ['1m', e.m1Lo], ['15m', e.m15Lo]].filter(([, lo]) => lo !== null).map(([name]) => name),
-        earliestAt: minOf(e.rawLo, e.m1Lo, e.m15Lo), latestAt: latestOf(e.rawHi, e.m1Hi, e.m15Hi),
+        earliestAt: minOf([e.rawLo, e.m1Lo, e.m15Lo]), latestAt: latestOf(e.rawHi, e.m1Hi, e.m15Hi),
       };
     });
     return { series, nextCursor: rows.length > limit ? String(page.at(-1).id) : null };
@@ -363,8 +467,7 @@ class Store {
     if (resolution === '1m') {
       const w1 = this.meta('w1', 0);
       const stored = this.q(`SELECT start, ${BUCKET_COLUMNS} FROM m1 WHERE series = ? AND start >= ? AND start < ? ORDER BY start`).all(series, lo, Math.min(hi, w1));
-      const live = this.q(`SELECT (at / ${MINUTE}) * ${MINUTE} AS start, MIN(value) AS min, MAX(value) AS max, SUM(value) AS sum, COUNT(*) AS count, SUM(dur) AS covered, SUM(value * dur) AS wsum,
-        SUM(flag = ${GAP}) AS gaps, SUM(flag = ${RESET}) AS resets FROM raw WHERE series = ? AND at >= ? AND at < ? GROUP BY start ORDER BY start`).all(series, Math.max(lo, w1), hi);
+      const live = this.rollRaw(Math.max(lo, w1), hi, series);
       return [...stored, ...live];
     }
     const w15 = this.meta('w15', 0);
@@ -373,8 +476,9 @@ class Store {
     return [...stored, ...(from < hi ? mergeBuckets(this.bucketRows(series, '1m', from, hi), M15) : [])];
   }
 
-  // 每个序列从细到粗选第一档点数不超过 maxPoints 的：raw 要窗口在原始点保留期内且实际点数（带上限地数）不超；
-  // 1m 要窗口在 1 分钟桶保留期内且对齐后的桶数不超；只有真要落到 15m 且对齐后仍超时才拒绝（too_many_points）。
+  // 每个序列从细到粗选第一档点数不超过 maxPoints 的：raw 要窗口在原始点保留期内、起点不早于原始点完整留存的下界且实际点数（带上限地数）不超；
+  // 1m 要窗口在 1 分钟桶保留期内、起点不早于 1 分钟桶完整留存的下界且对齐后的桶数不超；只有真要落到 15m 且对齐后仍超时才拒绝（too_many_points）。
+  // 完整留存的下界是全局裁剪水位（rawFloor / m1Floor，延长保留期后它仍挡着已裁掉的时段）与该来源按源清除后的水位中较晚的那个。
   range({ seriesIds, from, to, maxPoints = DEFAULT_MAX_POINTS } = {}) {
     if (!Array.isArray(seriesIds) || !seriesIds.length || seriesIds.length > 50 || !seriesIds.every(id => typeof id === 'string' && id)) throw invalid('seriesIds 须为 1 到 50 个非空字符串');
     if (!isMs(from) || !isMs(to) || to <= from) throw invalid('from、to 须为毫秒时刻且 to 大于 from');
@@ -382,11 +486,14 @@ class Store {
     if (!Number.isSafeInteger(maxPoints) || maxPoints < 1 || maxPoints > 10000) throw invalid('maxPoints 须在 1 到 10000 之间');
     const buckets = step => (ceilTo(to, step) - floorTo(from, step)) / step;
     const now = this.now(), retention = this.retentionMs, end = Math.max(from, Math.min(to, now)), series = [], missing = [];
+    const rawFloor = this.meta('rawFloor', 0), m1Floor = this.meta('m1Floor', 0);
     for (const id of seriesIds) {
       const row = this.seriesByGlobalId(id);
       if (!row) { missing.push(id); continue; }
       const rawFits = () => this.q('SELECT COUNT(*) AS n FROM (SELECT 1 FROM raw WHERE series = ? AND at >= ? AND at < ? LIMIT ?)').get(row.id, from, end, maxPoints + 1).n <= maxPoints;
-      const resolution = from >= now - retention.raw && rawFits() ? 'raw' : from >= now - retention.m1 && buckets(MINUTE) <= maxPoints ? '1m' : '15m';
+      const rawWhole = from >= now - retention.raw && from >= Math.max(rawFloor, row.purged_raw_until);
+      const m1Whole = from >= now - retention.m1 && from >= Math.max(m1Floor, row.purged_m1_until);
+      const resolution = rawWhole && rawFits() ? 'raw' : m1Whole && buckets(MINUTE) <= maxPoints ? '1m' : '15m';
       if (resolution === '15m' && buckets(M15) > maxPoints) throw new MetricsError('too_many_points', `${id} 在 15 分钟精度下也要 ${buckets(M15)} 个点，超过 maxPoints ${maxPoints}：缩小窗口或调大 maxPoints`);
       const head = { seriesId: id, kind: row.kind, unit: row.kind === 'counter' ? `${row.unit}/s` : row.unit, resolution };
       series.push(resolution === 'raw' ? { ...head, ...this.rawRange(row, from, end) } : { ...head, ...this.bucketRange(row, resolution, from, to, now) });
@@ -394,12 +501,13 @@ class Store {
     return { series, missing };
   }
 
-  // 点与统计取 at ∈ [from, end)；覆盖与缺口按各点的覆盖区间算，gauge、counter 的点向前覆盖，所以多取 end 之后一段的点补上窗口尾部。
+  // 点与统计取 at ∈ [from, end)；覆盖与缺口按与窗口相交的全部观测区间（起 < end 且止 > from，含 end 之后向前覆盖的 gauge、counter 点与
+  // from 之前开始的 delta，后两者不算进点与统计）的并集计，重叠的区间只算一次。
   rawRange(row, from, end) {
-    const delta = row.kind === 'delta';
-    const covering = this.q('SELECT at, value, dur, flag FROM raw WHERE series = ? AND at >= ? AND at < ? ORDER BY at').all(row.id, from, delta ? end : end + counterBreakMs(row.expected_ms));
-    const rows = covering.filter(r => r.at < end);
-    const spans = covering.map(({ at, dur, flag }) => (delta ? [at, at + dur, flag] : [at - dur, at, flag])).sort((a, b) => a[0] - b[0]);
+    const delta = row.kind === 'delta', reach = this.meta('spanMax', 0);
+    const near = this.q('SELECT at, value, dur, flag FROM raw WHERE series = ? AND at >= ? AND at < ? ORDER BY at').all(row.id, from - reach, end + reach);
+    const rows = near.filter(r => r.at >= from && r.at < end);
+    const spans = near.map(({ at, dur, flag }) => [...spanOf(row.kind, at, dur, row.purged_before), flag]).filter(([start, stop]) => start < end && stop > from).sort((a, b) => a[0] - b[0]);
     const gaps = [];
     let cursor = from, covered = 0;
     for (const [start, stop, flag] of spans) {
@@ -425,7 +533,9 @@ class Store {
   }
 
   // 桶档的实际统计区间是 [from 向下对齐, min(to 向上对齐, 现在))：点、统计、缺口与覆盖率都按它算。
-  // 缺口：没有桶的连续时段（no_data），以及桶内记有中断或回退的桶（interrupted / reset），后者不论前一个桶在不在都单独上报。
+  // 只被别的桶里的点跨桶覆盖、没有样本归属的桶（count 为 0）算覆盖、不算缺口，但不出点、不进统计。
+  // 缺口：没有覆盖的连续时段（no_data：没有桶，或桶的覆盖为 0——有样本归属、但还没有区间覆盖到它），
+  // 以及桶内记有中断或回退的桶（interrupted / reset），后者与 no_data 各自独立，不论前一个桶在不在都单独上报。
   // 取数上界就是 effectiveTo：未结束的桶只取到现在。
   bucketRange(row, resolution, from, to, now) {
     const step = resolution === '1m' ? MINUTE : M15, delta = row.kind === 'delta', lo = floorTo(from, step), hi = ceilTo(to, step);
@@ -436,24 +546,22 @@ class Store {
     let open = null;
     for (let start = lo; start < effectiveTo; start += step) {
       const r = byStart.get(start), stop = Math.min(start + step, effectiveTo);
-      if (!r) {
+      if (!r?.covered) {
         if (open) open.to = stop;
         else gaps.push(open = { from: start, to: stop, reason: 'no_data' });
-      } else {
-        if (r.gaps || r.resets) gaps.push({ from: start, to: stop, reason: r.resets ? 'reset' : 'interrupted' });
-        open = null;
-      }
+      } else open = null;
+      if (r?.gaps || r?.resets) gaps.push({ from: start, to: stop, reason: r.resets ? 'reset' : 'interrupted' });
     }
-    const covered = rows.reduce((sum, r) => sum + Math.min(r.covered, step), 0);
+    const covered = rows.reduce((sum, r) => sum + Math.min(r.covered, step), 0), sampled = rows.filter(r => r.count);
     const count = rows.reduce((sum, r) => sum + r.count, 0), total = rows.reduce((sum, r) => sum + r.sum, 0);
     const weight = rows.reduce((sum, r) => sum + r.covered, 0), wsum = rows.reduce((sum, r) => sum + r.wsum, 0);
     return {
       stepMs: step, effectiveFrom: lo, effectiveTo,
-      points: rows.map(r => ({ at: r.start, value: delta ? r.sum : avgOf(r), avg: avgOf(r), min: r.min, max: r.max, count: r.count, coveredMs: Math.min(r.covered, step) })),
+      points: sampled.map(r => ({ at: r.start, value: delta ? r.sum : avgOf(r), avg: avgOf(r), min: r.min, max: r.max, count: r.count, coveredMs: Math.min(r.covered, step) })),
       gaps: gaps.filter(gap => gap.reason !== 'no_data' || gap.to - gap.from >= row.expected_ms),
       coverageRatio: effectiveTo > lo ? Math.min(1, covered / (effectiveTo - lo)) : 0,
       stats: {
-        min: rows.length ? Math.min(...rows.map(r => r.min)) : null, max: rows.length ? Math.max(...rows.map(r => r.max)) : null,
+        min: minOf(sampled.map(r => r.min)), max: maxOf(sampled.map(r => r.max)),
         avg: !count ? null : delta || !weight ? total / count : wsum / weight,
         avgBasis: delta ? 'sample' : 'duration', sum: delta && count ? total : null, count,
         p95: null, p95Basis: 'unavailable_at_rollup',
@@ -474,13 +582,13 @@ class Store {
 
   storage() {
     const files = fileStats(this.db, this.path), bytes = tableBytes(this.db), retention = this.retentionMs, status = this.status;
-    const totals = this.q('SELECT (SELECT COUNT(*) FROM raw) AS raw, (SELECT COUNT(*) FROM m1) AS m1, (SELECT COUNT(*) FROM m15) AS m15, (SELECT COUNT(*) FROM series) AS series').get();
+    const totals = this.q('SELECT (SELECT COUNT(*) FROM raw) AS raw, (SELECT COUNT(*) FROM m1) AS m1, (SELECT COUNT(*) FROM m15) AS m15, (SELECT COUNT(*) FROM series WHERE active = 1) AS series').get();
     const window = (table, column, step, retentionMs) => {
       const { lo, hi } = this.q(`SELECT MIN(${column}) AS lo, MAX(${column}) AS hi FROM ${table}`).get();
       return { retentionMs, earliestAt: lo, latestAt: hi === null ? null : hi + step };
     };
     const counts = this.perSource();
-    const seriesCounts = new Map(this.q('SELECT source_id, COUNT(*) AS n FROM series GROUP BY source_id').all().map(row => [row.source_id, row.n]));
+    const seriesCounts = new Map(this.q('SELECT source_id, COUNT(*) AS n FROM series WHERE active = 1 GROUP BY source_id').all().map(row => [row.source_id, row.n]));
     const share = (table, n, total) => (total ? (bytes[table] ?? 0) * n / total : 0);
     const sources = this.q('SELECT * FROM sources ORDER BY source_id').all().map(src => {
       const c = counts.get(src.source_id) ?? {}, seriesCount = seriesCounts.get(src.source_id) ?? 0;
@@ -488,7 +596,7 @@ class Store {
       return {
         sourceId: src.source_id, sourceName: src.name, objectId: src.object_id, seriesCount, rawPoints, m1Buckets, m15Buckets,
         estimatedBytes: Math.round(share('raw', rawPoints, totals.raw) + share('m1', m1Buckets, totals.m1) + share('m15', m15Buckets, totals.m15) + share('series', seriesCount, totals.series)),
-        earliestAt: minOf(c.raw?.lo, c.m1?.lo, c.m15?.lo), latestAt: latestOf(c.raw?.hi ?? null, c.m1?.hi ?? null, c.m15?.hi ?? null),
+        earliestAt: minOf([c.raw?.lo, c.m1?.lo, c.m15?.lo]), latestAt: latestOf(c.raw?.hi ?? null, c.m1?.hi ?? null, c.m15?.hi ?? null),
         lastWriteAt: src.last_write_at, lastError: src.last_error,
       };
     });
@@ -511,32 +619,79 @@ class Store {
     return proposed;
   }
 
-  // 只读地数出 apply-retention 会删的行：已有的过期行，加上应用时先从细档新汇总出来、随即又过期被删的桶。
+  // 预览令牌：「截止时刻 asOf . HMAC(策略, asOf)」，只认本进程签的、策略一致、未过期（asOf + PREVIEW_TTL_MS）的。
+  sign(retention, asOf) {
+    return createHmac('sha256', this.previewKey).update(JSON.stringify([retention.rawRetentionHours, retention.m1RetentionHours, retention.m15RetentionDays, asOf])).digest('base64url');
+  }
+
+  // 令牌绑定的 asOf；无效、与这组保留期不符或已过期就抛 preview_required，要调用方重新预览。
+  previewAsOf(token, retention, now) {
+    const [head, signature, ...rest] = typeof token === 'string' ? token.split('.') : [];
+    const asOf = /^\d+$/.test(head ?? '') ? Number(head) : null;
+    if (asOf === null || rest.length || signature !== this.sign(retention, asOf)) throw new MetricsError('preview_required', 'previewToken 无效或与这组保留期不符：请重新预览后再应用');
+    if (now > asOf + PREVIEW_TTL_MS) throw new MetricsError('preview_required', `预览已过期（${PREVIEW_TTL_MS / MINUTE} 分钟内有效）：请重新预览后再应用`);
+    return asOf;
+  }
+
+  // 只读地数出 apply-retention 会删的行：已有的过期行，加上应用时先从细档新汇总出来、随即又过期被删的桶；
+  // earliestKeptAt 是应用后实际还留着的数据里最早的时刻（各档留下的行与新汇总出来的桶取最早，没有数据为 null）。
+  // 返回的 previewToken 绑定这组策略与截止时刻 asOf，凭它在 expiresAt 之前 apply-retention 按同一个 asOf 截断。
   previewRetention(input) {
     const now = this.now(), retention = this.proposedRetention(input);
-    const { w1, w15, W1, W15, rawCut, m1Cut, m15Cut } = this.plan(retentionMsOf(retention), now);
-    const m15Limit = Math.min(W15, floorTo(m15Cut, M15));
+    const { w1, w15, W1, W15, r1, rawCut, m1Cut, m15Cut } = this.plan(retentionMsOf(retention), now);
+    const m15Limit = Math.min(W15, floorTo(m15Cut, M15)), m15Kept = ceilTo(m15Cut - M15 + 1, M15);
     const bySource = (sql, ...params) => new Map(this.q(`SELECT s.source_id AS id, COUNT(*) AS n FROM (${sql}) t JOIN series s ON s.id = t.series GROUP BY s.source_id`).all(...params).map(r => [r.id, r.n]));
     const add = (...maps) => { const sum = new Map(); for (const map of maps) for (const [id, n] of map) sum.set(id, (sum.get(id) ?? 0) + n); return sum; };
-    const raw = bySource('SELECT series FROM raw WHERE at < ?', rawCut);
-    const m1 = add(bySource('SELECT series FROM m1 WHERE start < ?', m1Cut), bySource(`SELECT DISTINCT series, at / ${MINUTE} FROM raw WHERE at >= ? AND at < ?`, w1, Math.min(W1, m1Cut)));
-    const m15 = add(bySource('SELECT series FROM m15 WHERE start <= ?', m15Cut - M15),
-      bySource(`SELECT series, start / ${M15} FROM m1 WHERE start >= ? AND start < ? UNION SELECT series, at / ${M15} FROM raw WHERE at >= ? AND at < ?`, w15, m15Limit, w1, m15Limit));
+    const owner = new Map(this.q('SELECT id, source_id FROM series').all().map(row => [row.id, row.source_id]));
+    // 应用时新汇总出的桶（rollRaw 的行）按来源计数；进 15 分钟桶的按 (序列, 15 分钟) 去重。
+    const tally = rows => { const sum = new Map(); for (const { series } of rows) sum.set(owner.get(series), (sum.get(owner.get(series)) ?? 0) + 1); return sum; };
+    const raw = bySource(`SELECT series FROM raw WHERE ${RAW_EXPIRED}`, rawCut);
+    const m1 = add(bySource('SELECT series FROM m1 WHERE start < ?', m1Cut), tally(this.rollRaw(r1, Math.min(W1, m1Cut))));
+    const quarters = [...this.q('SELECT series, start FROM m1 WHERE start >= ? AND start < ?').all(w15, m15Limit), ...this.rollRaw(r1, m15Limit)];
+    const m15 = add(bySource('SELECT series FROM m15 WHERE start <= ?', m15Cut - M15), tally(new Map(quarters.map(r => [`${r.series}:${floorTo(r.start, M15)}`, r])).values()));
     const names = new Map(this.q('SELECT source_id, name FROM sources').all().map(row => [row.source_id, row.name]));
     const sources = [...new Set([...raw.keys(), ...m1.keys(), ...m15.keys()])].sort().map(sourceId => ({ sourceId, sourceName: names.get(sourceId) ?? sourceId, rawPoints: raw.get(sourceId) ?? 0, m1Buckets: m1.get(sourceId) ?? 0, m15Buckets: m15.get(sourceId) ?? 0 }));
     const affected = sources.reduce((sum, s) => ({ rawPoints: sum.rawPoints + s.rawPoints, m1Buckets: sum.m1Buckets + s.m1Buckets, m15Buckets: sum.m15Buckets + s.m15Buckets }), { rawPoints: 0, m1Buckets: 0, m15Buckets: 0 });
-    return { retention, cutoffs: { raw: rawCut, m1: m1Cut, m15: m15Cut }, earliestKeptAt: m15Cut, affected, sources };
+    const first = (sql, ...params) => this.q(sql).get(...params).t;
+    const earliestRolled = (lo, hi) => minOf(this.rollRaw(lo, hi).map(r => r.start));
+    const new15 = minOf([first('SELECT MIN(start) AS t FROM m1 WHERE start >= ? AND start < ?', Math.max(w15, m15Kept), W15), earliestRolled(Math.max(r1, m15Kept), W15)]);
+    const earliestKeptAt = minOf([
+      first(`SELECT MIN(at) AS t FROM raw WHERE NOT (${RAW_EXPIRED})`, rawCut),
+      first('SELECT MIN(start) AS t FROM m1 WHERE start >= ?', m1Cut),
+      earliestRolled(Math.max(r1, m1Cut), W1),
+      first('SELECT MIN(start) AS t FROM m15 WHERE start >= ?', m15Kept),
+      new15 === null ? null : floorTo(new15, M15),
+    ]);
+    return { retention, asOf: now, expiresAt: now + PREVIEW_TTL_MS, previewToken: `${now}.${this.sign(retention, now)}`, cutoffs: { raw: rawCut, m1: m1Cut, m15: m15Cut }, earliestKeptAt, affected, sources };
+  }
+
+  writePolicy(retention, at) {
+    this.q(`INSERT INTO retention_policy (id, raw_hours, m1_hours, m15_days, applied_at) VALUES (1, ?, ?, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET raw_hours = excluded.raw_hours, m1_hours = excluded.m1_hours, m15_days = excluded.m15_days, applied_at = excluded.applied_at`)
+      .run(retention.rawRetentionHours, retention.m1RetentionHours, retention.m15RetentionDays, at);
+  }
+
+  // 库里还没有保留策略（首次建库）时，按 input（不给的沿用当前值）定下初始策略并持久化；已有策略就什么都不做——之后只有 apply-retention 能改它。
+  initRetention(input) {
+    if (this.q('SELECT 1 FROM retention_policy').get()) return;
+    const retention = this.proposedRetention(input);
+    this.writePolicy(retention, this.now());
+    this.configure(retention);
   }
 
   // 在一个事务里写入保留策略、汇总、按新保留期裁剪；提交成功后才换内存里的策略。重开时以写入的策略为准。
+  // 任何一档比现行策略短（会删数据）都必须带 preview-retention 发的、策略一致且未过期的 previewToken；带了令牌就按它的 asOf 汇总与截断，
+  // 同一枚有效令牌重发做同一件事。只延长或不变的可以不带令牌，按现在截断。
   applyRetention(input) {
-    const now = this.now(), retention = this.proposedRetention(input), before = fileStats(this.db, this.path);
+    const now = this.now(), retention = this.proposedRetention(input), current = retentionOf(this.config);
+    const shorter = Object.keys(retention).some(key => retention[key] < current[key]);
+    if (input.previewToken === undefined && shorter) throw new MetricsError('preview_required', '缩短保留期会删除数据：先 preview-retention 预览，再带它返回的 previewToken 应用');
+    const asOf = input.previewToken === undefined ? now : this.previewAsOf(input.previewToken, retention, now);
+    const before = fileStats(this.db, this.path);
     const deleted = transaction(this.db, () => {
-      this.q(`INSERT INTO retention_policy (id, raw_hours, m1_hours, m15_days, applied_at) VALUES (1, ?, ?, ?, ?)
-        ON CONFLICT (id) DO UPDATE SET raw_hours = excluded.raw_hours, m1_hours = excluded.m1_hours, m15_days = excluded.m15_days, applied_at = excluded.applied_at`)
-        .run(retention.rawRetentionHours, retention.m1RetentionHours, retention.m15RetentionDays, now);
-      this.rollupIn(now);
-      return this.pruneIn(now, retentionMsOf(retention));
+      this.writePolicy(retention, now);
+      this.rollupIn(asOf);
+      return this.pruneIn(asOf, retentionMsOf(retention));
     });
     this.configure(retention);
     this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -545,7 +700,8 @@ class Store {
 
   // 清除一个来源 beforeAt 之前的原始点、结束不晚于 beforeAt 的完整桶、基线与预览缓存；跨 beforeAt 的桶整桶保留，不重算。
   // effectiveBeforeAt（beforeAt 向下对齐到 15 分钟）之前的数据在各档都已清除，[effectiveBeforeAt, beforeAt) 的观测可能仍在跨界的桶里；
-  // 不早于 beforeAt 的观测绝不删除。记下 purged_before，之后迟到的更早样本不再写入；记下细档不再完整的时段上界，落进去的晚到点不触发跨界桶重算；不再有任何数据的序列从目录移除（让出序列名额）。
+  // 不早于 beforeAt 的观测绝不删除。记下 purged_before，之后迟到的更早样本不再写入；记下细档不再完整的时段上界，落进去的晚到点不触发跨界桶重算；
+  // 不再有任何数据的序列停用（active = 0）：移出目录、让出序列名额，但 kind / unit 的身份绑定保留，之后同一序列 ID 改报类型或单位仍被拒绝。
   purgeSource({ sourceId, beforeAt } = {}) {
     if (typeof sourceId !== 'string' || !sourceId) throw invalid('sourceId 须为非空字符串');
     const now = this.now();
@@ -561,7 +717,7 @@ class Store {
         baselines: this.q(`DELETE FROM baselines WHERE series IN (${ids}) AND at < ?`).run(sourceId, beforeAt).changes,
         previews: this.q('DELETE FROM previews WHERE source_id = ?').run(sourceId).changes,
       };
-      counts.series = this.q(`DELETE FROM series WHERE source_id = ? AND NOT EXISTS (SELECT 1 FROM raw WHERE series = series.id) AND NOT EXISTS (SELECT 1 FROM m1 WHERE series = series.id)
+      counts.series = this.q(`UPDATE series SET active = 0 WHERE source_id = ? AND active = 1 AND NOT EXISTS (SELECT 1 FROM raw WHERE series = series.id) AND NOT EXISTS (SELECT 1 FROM m1 WHERE series = series.id)
         AND NOT EXISTS (SELECT 1 FROM m15 WHERE series = series.id) AND NOT EXISTS (SELECT 1 FROM baselines WHERE series = series.id)`).run(sourceId).changes;
       this.q('UPDATE sources SET purged_before = MAX(purged_before, ?), purged_raw_until = MAX(purged_raw_until, ?), purged_m1_until = MAX(purged_m1_until, ?) WHERE source_id = ?')
         .run(beforeAt, ceilTo(beforeAt, MINUTE), ceilTo(beforeAt, M15), sourceId);
@@ -584,9 +740,9 @@ class Store {
       for (const { source_id: id } of this.q('SELECT source_id FROM previews').all()) if (active && !active.has(id)) this.q('DELETE FROM previews WHERE source_id = ?').run(id);
       for (const src of this.q('SELECT source_id, object_id FROM sources').all()) {
         if (active && !active.has(src.source_id)) continue;
-        const picks = this.q('SELECT * FROM series WHERE source_id = ? ORDER BY overview DESC, id LIMIT ?').all(src.source_id, PREVIEW_SERIES_PER_OBJECT);
+        const picks = this.q('SELECT * FROM series WHERE source_id = ? AND active = 1 ORDER BY overview DESC, id LIMIT ?').all(src.source_id, PREVIEW_SERIES_PER_OBJECT);
         const series = picks.map(row => {
-          const byStart = new Map(this.bucketRows(row.id, '1m', start, end).map(r => [r.start, row.kind === 'delta' ? r.sum : r.covered ? r.wsum / r.covered : r.sum / r.count]));
+          const byStart = new Map(this.bucketRows(row.id, '1m', start, end).filter(r => r.count).map(r => [r.start, row.kind === 'delta' ? r.sum : r.covered ? r.wsum / r.covered : r.sum / r.count]));
           return { sourceId: row.source_id, seriesId: encodeSeriesId(row.source_id, row.series_key), name: row.name, unit: row.kind === 'counter' ? `${row.unit}/s` : row.unit, overview: row.overview === 1,
             start, stepMs: MINUTE, values: Array.from({ length: PREVIEW_POINTS }, (_, i) => byStart.get(start + i * MINUTE) ?? null) };
         });
@@ -605,7 +761,7 @@ class Store {
       const series = objects.get(row.object_id) ?? [];
       objects.set(row.object_id, series.concat(JSON.parse(row.body)));
     }
-    const counts = this.q('SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM series) AS series').get();
+    const counts = this.q('SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM series WHERE active = 1) AS series').get();
     return { name, machineName, sourceCount: counts.sources, seriesCount: counts.series, previews: buildPreviews([...objects].map(([objectId, series]) => ({ objectId, series }))) };
   }
 }

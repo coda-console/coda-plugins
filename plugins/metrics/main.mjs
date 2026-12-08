@@ -1,6 +1,7 @@
 // 观测存储的插件入口（Coda 的 docs/plugins.md「插件宿主」）：常驻，随后端启动（activationEvents: onStartupFinished）。
 // 打开 <状态目录>/metrics.sqlite，登记 metrics/series@1 的 6 个操作，由调度器采样本机持有的 metrics/source@1，并发布本机唯一的一条 metrics/series@1 发现记录。
-// 设置变化只热更新采样周期、容量上限与默认保留期；apply-retention 已持久化在库里的保留策略优先于设置里的保留期。
+// 保留期只在首次建库时取设置里的值并持久化进库，此后设置变化只热更新采样周期与容量上限，绝不改保留期（缩短要经 preview-retention 预览、带令牌 apply-retention）。
+// storage 的按来源统计合并调度器的当前状态：已发现但还没写入、或首轮就失败的来源也列出，失败原因进 lastError。
 // 发现记录的发布有界：启动就绪、每轮维护（60 秒）、来源数或序列数变化、有效来源集合变化、apply-retention 与 purge-source 完成后各一次；
 // 10 秒一次的采样本身不发布。发布全部合并成单飞：进行中时来的请求并进紧接着的一次。
 // 预览重算或发布失败时不回滚已提交的数据改动：previewDirty（refreshError 或 publishError 非空，即刷新或发布还欠着）保持为真，每轮维护的刷新会自动重试；
@@ -46,7 +47,7 @@ export async function activate(coda) {
     })();
   };
   // 来源数、序列数与当前有效来源的集合：变了就要重算预览并发布。
-  const shape = () => { const { sources, series } = store.q('SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM series) AS series').get(); return `${sources}/${series}/${JSON.stringify(scheduler.activeIds().sort())}`; };
+  const shape = () => { const { sources, series } = store.q('SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM series WHERE active = 1) AS series').get(); return `${sources}/${series}/${JSON.stringify(scheduler.activeIds().sort())}`; };
   // 重算预览缓存再发布；publishStale 为假时，缓存没能更新（超预算跳过或重算失败）就不发布，免得把过期的预览当成刚清掉数据后的结果发出去。
   const refresh = (publishStale = true) => {
     if (stopped) return;
@@ -65,11 +66,10 @@ export async function activate(coda) {
   const applySettings = settings => {
     const size = settings['metrics.maxStorageMB'];
     try { store.configure({ maxBytes: size === undefined ? undefined : size * MB, maxSeries: settings['metrics.maxSeries'] }); } catch (error) { report('容量设置无效，沿用原来的')(error); }
-    if (!store.q('SELECT 1 FROM retention_policy').get()) {
-      try {
-        store.configure({ rawRetentionHours: settings['metrics.rawRetentionHours'], m1RetentionHours: settings['metrics.m1RetentionHours'], m15RetentionDays: settings['metrics.m15RetentionDays'] });
-      } catch (error) { report('保留期设置无效，沿用原来的')(error); }
-    }
+    // 库里还没有保留策略（首次建库）才按设置定下初始策略；已有策略时这是空操作。
+    try {
+      store.initRetention({ rawRetentionHours: settings['metrics.rawRetentionHours'], m1RetentionHours: settings['metrics.m1RetentionHours'], m15RetentionDays: settings['metrics.m15RetentionDays'] });
+    } catch (error) { report('保留期设置无效，按默认值建库')(error); store.initRetention({}); }
     scheduler.setIntervalMs((settings['metrics.sampleIntervalSeconds'] ?? DEFAULT_INTERVAL_SECONDS) * 1000);
   };
 
@@ -96,7 +96,7 @@ export async function activate(coda) {
 
   own(coda.handle(SERIES, 'describe', operation(input => store.describe(input))));
   own(coda.handle(SERIES, 'range', operation(input => store.range(input))));
-  own(coda.handle(SERIES, 'storage', operation(() => store.storage())));
+  own(coda.handle(SERIES, 'storage', operation(() => scheduler.annotate(store.storage()))));
   own(coda.handle(SERIES, 'preview-retention', operation(input => store.previewRetention(input))));
   own(coda.handle(SERIES, 'apply-retention', operation(input => changed(store.applyRetention(input)))));
   own(coda.handle(SERIES, 'purge-source', operation(input => changed(store.purgeSource(input)))));

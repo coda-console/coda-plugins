@@ -123,20 +123,23 @@ async function previewRetention() {
   }
   s.busy = null; render();
 }
+// 确认应用时原样带上预览发的 previewToken：服务端按预览那一刻截断；令牌失效或与策略不符（preview_required）时作废这份预览，提示重新预览。
 async function applyRetention() {
   const s = state;
   if (s.busy || !s.preview || s.preview.version !== s.draftVersion) return;
-  const { input, version } = s.preview;
+  const { input, version, result: { previewToken } } = s.preview;
   s.busy = 'apply'; s.retentionError = null; render();
   try {
-    const result = await write(s, 'apply-retention', input);
+    const result = await write(s, 'apply-retention', { ...input, previewToken });
     if (s !== state) return;
     s.retentionOut = result;
     s.preview = null;
     if (version === s.draftVersion) s.dirty = false;
   } catch (error) {
     if (s !== state) return;
-    s.retentionError = message(error);
+    const expired = error?.code === 'preview_required';
+    s.retentionError = expired ? `预览已失效，请重新点「预览影响」后再确认（${message(error)}）` : message(error);
+    if (expired) s.preview = null;
   }
   s.busy = null;
   await load();
@@ -310,7 +313,7 @@ function previewBox({ affected, cutoffs, earliestKeptAt, sources: affectedSource
   return h('div', { class: 'report' },
     h('p', { class: 'strong' }, total ? `预计删除 ${count(total)} 行（原始 ${count(affected.rawPoints)} · 1 分钟 ${count(affected.m1Buckets)} · 15 分钟 ${count(affected.m15Buckets)}）` : '按这组保留期不会删除任何数据'),
     h('p', { class: 'secondary' }, `截断时刻：原始 ${when(cutoffs.raw)} · 1 分钟 ${when(cutoffs.m1)} · 15 分钟 ${when(cutoffs.m15)}`),
-    h('p', { class: 'secondary' }, `清理后最早保留：${when(earliestKeptAt)}`),
+    h('p', { class: 'secondary' }, `清理后最早保留：${earliestKeptAt === null ? '无留存数据' : when(earliestKeptAt)}`),
     affectedSources.filter(s => sourcePoints(s) > 0).map(s => h('p', { class: 'secondary small-text' }, `${s.sourceName}：${count(s.rawPoints)} / ${count(s.m1Buckets)} / ${count(s.m15Buckets)}`)));
 }
 function appliedBox(result) {

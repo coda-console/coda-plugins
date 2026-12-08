@@ -3,6 +3,7 @@
 //         watch 只触发一次重新对账，维护循环每轮也对账一次，所以漏掉通知也只晚一轮。
 //         本机身份（self()）变成 null 或换了，当场撤掉全部已登记的来源（计时器、在途查询的 signal），在途的结果回来时核对 owner 与是否仍登记，不符就丢弃；身份恢复后再对账建表。
 //   排期：每个来源一个计时器，上一轮 sample 真正返回（成功、失败或宿主自己的超时）之后才排下一轮，同一来源绝不重叠；周期 = max(全局周期, 来源声明的周期)，
+//         这个实际周期也作为期望间隔交给存储（缺口与计数器断段按它判），全局周期热更新时同步改库里已登记来源的期望间隔；
 //         连续失败按 2 的幂退避（至多 5 分钟，来源自己的周期更长就按它的）；一个来源的超时与报错只记在它自己的状态里。
 //         在途占位按来源 ID 记在 inflight 里，不随来源撤销而清：身份失效又恢复后，同一来源的新一轮要等原查询 settle 才发。
 //         每次 sample 发起时锁定当时的目标 objectId（须是规范 Coda 对象地址，否则不发查询、记错误），并发一枚只会作废、不会恢复的令牌：
@@ -10,6 +11,7 @@
 //         来源撤销后又恢复，或改绑后又改回，旧查询的回包也不会被新一轮放行。
 //         已登记的来源在库里终身绑定一个 objectId，改绑后的下一轮由 store 拒收并记错误（换目标要发布新的来源记录）。
 //         本地的超时只记账（记错误、加退避计数、abort signal），不放开在途占位：查询没返回之前不排下一轮；超时后才返回的结果不写库。
+//   状态：sample 抛错、超时，或写入被整批拒收（全部样本都被拒）都记为 error；annotate 把这些状态并进 storage() 的按来源统计。
 //   维护：每 MAINTENANCE_MS 一次 store.maintain()（降采样、过期清理、容量裁剪），不看有没有来源、来源是否停用。
 import { normalizeObjectId } from './store.mjs';
 
@@ -79,13 +81,32 @@ export class Scheduler {
   setIntervalMs(ms) {
     if (ms === this.intervalMs) return;
     this.intervalMs = ms;
-    for (const source of this.sources.values()) if (!source.running && !source.gone) this.schedule(source);
+    for (const source of this.sources.values()) {
+      if (source.gone) continue;
+      this.store.retime(source.id, this.interval(source));
+      if (!source.running) this.schedule(source);
+    }
   }
 
   // 各来源的当前状态：state 是 idle（还没采过）、ok 或 error，error 是最近一次失败的摘要。
   status() {
     return [...this.sources.values()].filter(source => !source.gone)
       .map(({ id, spec, state, lastSampleAt, error }) => ({ id, objectId: spec.objectId, state, lastSampleAt, ...(error && { error }) }));
+  }
+
+  // storage() 的结果并上调度状态：已发现、库里还没有的来源也列出（各档 0 点、lastWriteAt 为 null）；当前失败的来源 lastError 换成这次失败的原因，
+  // lastWriteAt 仍是库里最后一次成功写入的时刻。
+  annotate(storage) {
+    const sources = new Map(storage.sources.map(source => [source.sourceId, source]));
+    for (const source of this.sources.values()) {
+      const known = sources.get(source.id), objectId = normalizeObjectId(source.spec.objectId), error = source.state === 'error' ? source.error : null;
+      if (source.gone || (!known && objectId === null)) continue;
+      sources.set(source.id, known ? { ...known, lastError: error ?? known.lastError } : {
+        sourceId: source.id, sourceName: source.spec.name, objectId, seriesCount: 0, rawPoints: 0, m1Buckets: 0, m15Buckets: 0, estimatedBytes: 0,
+        earliestAt: null, latestAt: null, lastWriteAt: null, lastError: error,
+      });
+    }
+    return { ...storage, sources: [...sources.values()].sort((a, b) => (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0)) };
   }
 
   tick() {
@@ -141,8 +162,11 @@ export class Scheduler {
     if (JSON.stringify(this.activeIds().sort()) !== before) this.notify('sources');
   }
 
+  // 调度实际采用的周期。
+  interval(source) { return Math.max(this.intervalMs, source.spec.intervalSeconds * 1000); }
+
   gap(source) {
-    const interval = Math.max(this.intervalMs, source.spec.intervalSeconds * 1000);
+    const interval = this.interval(source);
     return source.failures ? Math.min(interval * 2 ** Math.min(source.failures, 6), Math.max(interval, BACKOFF_MAX_MS)) : interval;
   }
 
@@ -178,9 +202,11 @@ export class Scheduler {
       if (timedOut || this.stopped || source.gone || !token.valid || source.owner !== this.self()) return;
       if (!Array.isArray(result?.samples)) throw new Error('sample 的结果里没有 samples 数组');
       const { objectId, name, sourceType, intervalSeconds, group } = source.spec;
-      this.store.ingest({ sourceId: source.id, objectId: target, name, sourceType, intervalSeconds, group }, result.samples);
-      Object.assign(source, { state: 'ok', lastSampleAt: Date.now(), failures: 0, error: undefined });
+      const written = this.store.ingest({ sourceId: source.id, objectId: target, name, sourceType, intervalSeconds, expectedIntervalMs: this.interval(source), group }, result.samples);
+      const refused = result.samples.length > 0 && written.rejected === result.samples.length;
+      if (!refused) Object.assign(source, { state: 'ok', lastSampleAt: Date.now(), failures: 0, error: undefined });
       this.notify('ingest');
+      if (refused) throw new Error(`写入被整批拒收：${[...new Set(written.errors.map(error => error.code))].join('、')}`);
     } catch (error) {
       if (!timedOut && !this.stopped && !source.gone && token.valid) this.fail(source, error);
     } finally {
