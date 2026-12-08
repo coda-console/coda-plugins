@@ -1,0 +1,257 @@
+// A packaged session (`CODA_AGENT_POLICY=packaged`, plugins/claude/README.md「封装会话」): only the MCP servers the host gives
+// are tools, whatever the approval mode, model or resumption.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
+import { agentPolicy } from '../../../plugins/claude/agent/policy.mjs';
+import { fixtureSdk, queries } from './fixture-sdk.mjs';
+
+const entry = fileURLToPath(new URL('../../../plugins/claude/agent/entry.mjs', import.meta.url));
+const isolatedEntry = fileURLToPath(new URL('../../../plugins/claude/agent/isolated-entry.mjs', import.meta.url));
+async function until(fn) { for (let i = 0; i < 1000; i++) { const value = await fn(); if (value) return value; await delay(5); } throw new Error('Timed out'); }
+const PACKAGED = { CODA_AGENT_POLICY: 'packaged' };
+const coda = { name: 'coda', command: '/node', args: ['/shim.mjs'], env: [{ name: 'CODA_TOKEN', value: 'secret-token' }] };
+
+async function setup(t, { env = {}, cwd, ...options } = {}) {
+  cwd ??= await mkdtemp(join(tmpdir(), 'coda-claude-packaged-'));
+  const out = [], answered = new Set();
+  let inbox, next = 0;
+  const session = new ClaudeSession({ sdk: fixtureSdk(), env: { ...process.env, CODA_PLUGIN_STATE: cwd, ...env }, environment: value => ({ ...value }), ...options });
+  session.connect({ readable: new ReadableStream({ start(controller) { inbox = controller; } }), writable: new WritableStream({ write(m) { out.push(m); } }) });
+  t.after(async () => { await session.close(); await rm(cwd, { recursive: true, force: true }); });
+  const send = message => inbox.enqueue({ jsonrpc: '2.0', ...message });
+  const request = (method, params) => { const id = `coda-${++next}`; send({ id, method, params }); return until(() => out.find(m => m.id === id && !m.method)); };
+  const c = { cwd, out, session, request,
+    initialize: () => request('initialize', { protocolVersion: 1, clientCapabilities: {} }),
+    open: async (params = {}, method = 'session/new') => {
+      await c.initialize();
+      const opened = (await request(method, { cwd, mcpServers: [coda], ...params })).result;
+      c.sessionId = opened.sessionId ?? params.sessionId; c.query = queries.get(c.sessionId);
+      return opened;
+    },
+    set: (configId, value) => request('session/set_config_option', { sessionId: c.sessionId, configId, value, ...(typeof value === 'boolean' ? { type: 'boolean' } : {}) }),
+    prompt: text => request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text }] }),
+    asked: method => until(() => out.findLast(m => m.method === method && m.id !== undefined && !answered.has(m.id))),
+    answer: (id, result) => { answered.add(id); send({ id, result }); } };
+  return c;
+}
+const ctx = (extra = {}) => ({ signal: new AbortController().signal, toolUseID: 'tool-1', ...extra });
+// What every query of a packaged session starts with.
+function assertSealed(query, servers = ['coda']) {
+  const { options } = query;
+  assert.deepEqual(options.tools, []);
+  assert.deepEqual(options.settingSources, []);
+  assert.equal(options.allowDangerouslySkipPermissions, true);
+  assert.equal(options.additionalDirectories, undefined);
+  assert.equal(options.extraArgs['strict-mcp-config'], null);
+  assert.equal(options.extraArgs['disable-slash-commands'], null);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(options.extraArgs['mcp-config'], 'utf8')).mcpServers), servers);
+  assert.equal(options.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+  assert.equal(options.env.CLAUDE_CODE_SHELL, undefined);
+  assert.deepEqual(Object.keys(options.env).filter(name => name.startsWith('CODA_')), []);
+  assert.equal(options.persistSession, undefined);
+}
+
+test('a packaged session starts Claude with no native tools, settings, slash commands or other MCP servers, and no Coda environment', async t => {
+  const c = await setup(t, { env: { ...PACKAGED, CLAUDE_CODE_SHELL: '/wrong', CODA_SESSION_TMP: '/coda/session-tmp', CODA_SESSION_SHELL_EXECUTOR: '/executor', CODA_TOKEN: 'host' } });
+  await c.open({ additionalDirectories: ['/untrusted'] });
+  assertSealed(c.query);
+  assert.equal(c.query.options.env.CLAUDE_CODE_TMPDIR, '/coda/session-tmp');
+  assert.equal(c.query.options.env.CLAUDE_CODE_ENTRYPOINT, 'coda');
+  assert.equal(c.query.options.permissionMode, 'default');
+  // The server's own environment is in the file, not the command line nor Claude's environment.
+  assert.deepEqual(JSON.parse(readFileSync(c.query.options.extraArgs['mcp-config'], 'utf8')),
+    { mcpServers: { coda: { command: '/node', args: ['/shim.mjs'], env: { CODA_TOKEN: 'secret-token' } } } });
+  assert.equal(JSON.stringify(c.query.options.env).includes('secret-token'), false);
+  const { agentCapabilities } = (await c.initialize()).result;
+  assert.equal(agentCapabilities._meta.coda.compact, undefined);
+  assert.deepEqual(agentCapabilities.sessionCapabilities, { systemPrompt: {} });
+});
+
+test('a packaged session with no MCP servers still names an empty list for Claude Code, and takes no HTTP server', async t => {
+  const c = await setup(t, { env: PACKAGED });
+  await c.open({ mcpServers: [] });
+  assert.deepEqual(JSON.parse(readFileSync(c.query.options.extraArgs['mcp-config'], 'utf8')), { mcpServers: {} });
+  assertSealed(c.query, []);
+  assert.equal((await c.query.options.canUseTool('mcp__coda__run', {}, ctx())).behavior, 'deny');
+  const other = await setup(t, { env: PACKAGED });
+  await other.open({ mcpServers: [{ type: 'http', name: 'remote', url: 'http://127.0.0.1:9' }, coda] });
+  assertSealed(other.query);
+});
+
+test('an ordinary session is unchanged by the packaged code, and CODA_AGENT_POLICY unset is ordinary', async t => {
+  const c = await setup(t, { env: { CODA_AGENT_POLICY: undefined } });
+  await c.open();
+  const { options } = c.query;
+  assert.deepEqual([options.tools, options.settingSources, options.allowDangerouslySkipPermissions], [undefined, ['user', 'project', 'local'], true]);
+  assert.deepEqual(Object.keys(options.extraArgs), ['mcp-config']);
+  assert.equal(options.env.ENABLE_CLAUDEAI_MCP_SERVERS, undefined);
+  assert.deepEqual((await c.initialize()).result.agentCapabilities._meta.coda.compact, {});
+  assert.deepEqual((await c.initialize()).result.agentCapabilities.sessionCapabilities, { additionalDirectories: {}, systemPrompt: {} });
+  assert.equal((await c.set('ultracode', true)).error, undefined);
+  const request = c.query.options.canUseTool('Bash', { command: 'ls' }, ctx({ suggestions: [{ type: 'addDirectories', destination: 'userSettings', directories: ['/x'] }] }));
+  const asked = await c.asked('session/request_permission');
+  assert.equal(asked.params.options.length, 3);
+  c.answer(asked.id, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+  assert.equal((await request).behavior, 'allow');
+});
+
+test('CODA_AGENT_POLICY is read strictly: unset is ordinary, packaged is packaged, anything else and a borrowed packaged session are refused', async t => {
+  assert.equal(agentPolicy({}), undefined);
+  assert.equal(agentPolicy({ CODA_AGENT_POLICY: 'packaged' }), 'packaged');
+  for (const value of ['', 'unknown', 'Packaged', 'none']) assert.throws(() => agentPolicy({ CODA_AGENT_POLICY: value }), /CODA_AGENT_POLICY/, value);
+  for (const value of ['', 'packaged']) assert.throws(() => agentPolicy({ CODA_AGENT_POLICY: value }, true), /借用/, value);
+  assert.equal(agentPolicy({}, true), undefined);
+  const borrowed = { directory: tmpdir(), server: { type: 'http', url: 'http://127.0.0.1:9' } };
+  for (const value of ['', 'unknown', 'packaged'])
+    assert.throws(() => new ClaudeSession({ sdk: fixtureSdk(), env: { CODA_AGENT_POLICY: value }, borrowed }), /CODA_AGENT_POLICY/, value);
+  for (const value of ['', 'unknown'])
+    assert.throws(() => new ClaudeSession({ sdk: fixtureSdk(), env: { CODA_AGENT_POLICY: value } }), /CODA_AGENT_POLICY/, value);
+});
+
+async function runEntry(t, script, env, args = []) {
+  const cwd = await mkdtemp(join(tmpdir(), 'coda-claude-policy-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const child = spawn(process.execPath, [script, ...args], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, CODA_PLUGIN_STATE: cwd, CODA_AGENT_POLICY: undefined, ...env } });
+  t.after(() => child.kill());
+  let stderr = '', stdout = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  const exit = await once(child, 'exit');
+  return { exit, stderr, stdout };
+}
+
+test('the entry refuses an unknown or empty policy, and a packaged borrowed run, with its reason and a non-zero exit', { timeout: 20000 }, async t => {
+  for (const env of [{ CODA_AGENT_POLICY: '' }, { CODA_AGENT_POLICY: 'unknown' },
+    { CODA_AGENT_POLICY: 'packaged', CODA_CLAUDE_FRIEND_MCP: 'http://127.0.0.1:9' }, { CODA_AGENT_POLICY: '', CODA_CLAUDE_FRIEND_MCP: 'http://127.0.0.1:9' }]) {
+    await t.test(JSON.stringify(env), async t => {
+      const { exit, stderr, stdout } = await runEntry(t, entry, env);
+      assert.deepEqual(exit, [1, null]);
+      assert.match(stderr, /CODA_AGENT_POLICY/);
+      assert.equal(stdout, '');
+    });
+  }
+});
+
+test('the entry checks the policy before --help and --forget-isolated, which is a borrowed run', { timeout: 20000 }, async t => {
+  for (const [args, env] of [[['--help'], { CODA_AGENT_POLICY: '' }], [['--help'], { CODA_AGENT_POLICY: 'unknown' }],
+    [['--forget-isolated'], { CODA_AGENT_POLICY: '' }], [['--forget-isolated'], { CODA_AGENT_POLICY: 'unknown' }], [['--forget-isolated'], PACKAGED]]) {
+    await t.test(`${args} ${JSON.stringify(env)}`, async t => {
+      const { exit, stderr, stdout } = await runEntry(t, entry, env, args);
+      assert.deepEqual(exit, [1, null]);
+      assert.match(stderr, /CODA_AGENT_POLICY/);
+      assert.equal(stdout, '');
+    });
+  }
+  // Unset, or packaged for --help, they run as before.
+  assert.match((await runEntry(t, entry, {}, ['--help'])).stdout, /coda-claude/);
+  assert.match((await runEntry(t, entry, PACKAGED, ['--help'])).stdout, /coda-claude/);
+});
+
+test('the isolated entry is a borrowed run: any policy refuses it before it opens anything', { timeout: 20000 }, async t => {
+  for (const value of ['packaged', '', 'unknown']) {
+    await t.test(JSON.stringify(value), async t => {
+      const { exit, stderr } = await runEntry(t, isolatedEntry, { CODA_AGENT_POLICY: value, CODA_ISOLATED_DIR: tmpdir(), CODA_ISOLATED_MCP: 'http://127.0.0.1:9', CODA_PLUGIN_STATE: tmpdir() });
+      assert.deepEqual(exit, [1, null]);
+      assert.match(stderr, /CODA_AGENT_POLICY.*借用|借用.*CODA_AGENT_POLICY/);
+    });
+  }
+});
+
+test('a packaged session denies every tool but the servers given at open, and asks about theirs with no settings-file suggestions', async t => {
+  const c = await setup(t, { env: PACKAGED });
+  await c.open({ mcpServers: [coda, { ...coda, name: 'my.server' }] });
+  const { canUseTool } = c.query.options;
+  for (const name of ['Bash', 'Read', 'Edit', 'WebFetch', 'Agent', 'Skill', 'AskUserQuestion', 'mcp__other__run', 'mcp__codax__run', 'mcp__controller__workspace__bash', 'coda__run'])
+    assert.equal((await canUseTool(name, {}, ctx())).behavior, 'deny', name);
+  assert.equal(c.out.some(m => m.method === 'session/request_permission' || m.method === 'elicitation/create'), false, 'a denied tool is not put to the user');
+  const rule = (destination, type = 'addRules') => ({ type, destination, behavior: 'allow', rules: [{ toolName: 'mcp__coda__workflow_run' }] });
+  const suggestions = [rule('userSettings'), rule('projectSettings'), rule('localSettings'), { type: 'addDirectories', destination: 'session', directories: ['/x'] },
+    { type: 'removeDirectories', destination: 'session', directories: ['/x'] }, { type: 'setMode', mode: 'bypassPermissions', destination: 'session' },
+    rule('session'), rule('cliArg', 'replaceRules')];
+  for (const name of ['mcp__coda__workflow_run', 'mcp__my_server__run']) {
+    const asking = canUseTool(name, { a: 1 }, ctx({ suggestions }));
+    const request = await c.asked('session/request_permission');
+    assert.deepEqual(request.params.options.map(o => [o.optionId, o.kind]), [['allow-once', 'allow_once'], ['suggestion-0', 'allow_always'], ['suggestion-1', 'allow_always'], ['deny', 'reject_once']]);
+    assert.match(request.params.options[1].name, /本会话/); assert.match(request.params.options[2].name, /本进程/);
+    c.answer(request.id, { outcome: { outcome: 'selected', optionId: 'suggestion-1' } });
+    assert.deepEqual(await asking, { behavior: 'allow', updatedInput: { a: 1 }, updatedPermissions: [suggestions[7]] });
+  }
+});
+
+test('every approval mode, a model service\'s model and back, and a resumed session keep the seal', async t => {
+  const provider = await (async () => {
+    const { createServer } = await import('node:http');
+    const server = createServer((request, response) => { response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ data: [{ id: 'deepseek-chat' }] })); });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const provided = { 'deepseek/anthropic': { plugin: 'deepseek', title: 'DeepSeek', api: 'anthropic-messages', url: `http://127.0.0.1:${server.address().port}` } };
+    return { CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.modelProviders': Object.keys(provided) }), CODA_MODEL_PROVIDERS: JSON.stringify(provided) };
+  })();
+  const c = await setup(t, { env: { ...PACKAGED, ...provider } });
+  const opened = await c.open();
+  const first = c.query;
+  assert.ok(opened.configOptions.find(o => o.id === 'model').options.some(group => group.group === 'deepseek/anthropic' && group.options.length === 1), 'the local model service is listed');
+  assert.equal(opened.configOptions.some(o => o.id === 'ultracode'), false);
+  for (const mode of ['auto', 'bypassPermissions', 'dontAsk', 'plan', 'default']) {
+    assert.equal((await c.set('mode', mode)).error, undefined, mode);
+    assert.equal(first.mode, mode);
+  }
+  assert.equal((await c.set('effort', 'high')).error, undefined);
+  assertSealed(first);
+  // To the service's model: the next turn runs in a query of its own, as sealed.
+  assert.equal((await c.set('model', 'deepseek/anthropic/deepseek-chat')).error, undefined);
+  assert.equal((await c.set('mode', 'bypassPermissions')).error, undefined);
+  await c.prompt('hello');
+  const second = queries.get(c.sessionId);
+  assert.notEqual(second, first);
+  assert.deepEqual([second.options.model, second.options.permissionMode, second.options.settings.env.ANTHROPIC_MODEL], ['deepseek-chat', 'bypassPermissions', 'deepseek-chat']);
+  assertSealed(second);
+  assert.equal((await second.options.canUseTool('Bash', {}, ctx())).behavior, 'deny');
+  // And back to Claude's own.
+  assert.equal((await c.set('model', 'other-model')).error, undefined);
+  await c.prompt('again');
+  const third = queries.get(c.sessionId);
+  assert.notEqual(third, second);
+  assert.equal(third.options.model, 'other-model');
+  assertSealed(third);
+  assert.deepEqual(JSON.parse(readFileSync(third.options.extraArgs['mcp-config'], 'utf8')), JSON.parse(readFileSync(first.options.extraArgs['mcp-config'], 'utf8')));
+  // A new process resumes the native session: sealed again, from the servers it is given then.
+  const loaded = await setup(t, { env: { ...PACKAGED, ...provider }, cwd: await mkdtemp(join(tmpdir(), 'coda-claude-packaged-')) });
+  await loaded.initialize();
+  await rm(loaded.cwd, { recursive: true, force: true });
+  loaded.cwd = c.cwd;
+  const result = (await loaded.request('session/load', { sessionId: c.sessionId, cwd: c.cwd, mcpServers: [{ ...coda, name: 'other' }], additionalDirectories: ['/untrusted'] })).result;
+  assert.ok(result.configOptions);
+  const resumed = queries.get(c.sessionId);
+  assert.equal(resumed.options.resume, c.sessionId);
+  assertSealed(resumed, ['other']);
+  loaded.sessionId = c.sessionId;
+  assert.equal((await resumed.options.canUseTool('mcp__coda__run', {}, ctx())).behavior, 'deny');
+  assert.equal((await loaded.set('mode', 'bypassPermissions')).error, undefined);
+  await loaded.set('model', 'deepseek/anthropic/deepseek-chat');
+  await loaded.prompt('resumed');
+  const rerouted = queries.get(c.sessionId);
+  assert.notEqual(rerouted, resumed);
+  assertSealed(rerouted, ['other']);
+});
+
+test('a packaged session offers no Ultracode and no compaction', async t => {
+  const c = await setup(t, { env: PACKAGED });
+  const opened = await c.open();
+  assert.equal(opened.configOptions.some(o => o.id === 'ultracode'), false);
+  for (const value of [true, false]) assert.match((await c.set('ultracode', value)).error.message, /Ultracode 不可用/);
+  assert.deepEqual(c.query.flags ?? [], []);
+  assert.equal((await c.initialize()).result.agentCapabilities._meta.coda.compact, undefined);
+  assert.deepEqual((await c.request('_coda/session/compact', { sessionId: c.sessionId })).result,
+    { compacted: false, reason: '封装会话禁用了斜杠命令，无法使用 /compact' });
+  assert.equal(c.query.received.some(m => m.message.content === '/compact'), false);
+});
