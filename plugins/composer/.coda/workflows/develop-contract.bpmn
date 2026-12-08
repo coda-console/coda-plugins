@@ -361,7 +361,7 @@ PR：{{pr.url}}
           <coda:optionList value="=joiners.list" />
           <coda:option id="notify" name="全部完成后通知 Agent" default="true" />
         </coda:choice>
-        <coda:choice id="stop" name="暂不合并" note="required" />
+        <coda:choice id="stop" name="暂不合并" />
       </extensionElements>
     </userTask>
     <sequenceFlow id="approve-route" sourceRef="approve" targetRef="approval-result" />

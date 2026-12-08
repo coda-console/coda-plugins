@@ -89,7 +89,7 @@ switch (action) {
     // 紧凑 Markdown，PR 描述与批准卡共用：汇报原样在前（不解析、不补标题），评审与不改的理由用加粗的标签。
     const reflection = selfReview ? (env.REFLECTION ?? '').trim() : '';
     if (selfReview && !reflection) throw new Error('请写明自审与反思结论再交付。');
-    const summary = [state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : '', state.kept ? `**${state.keptBy === 'user' ? '评审三轮没过，用户决定不改，放行的理由' : '没有照评审意见改的'}**：\n${state.kept}` : ''].filter(Boolean).join('\n\n');
+    const summary = [state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : '', state.kept ? `**${state.keptBy === 'user' ? '评审三轮没过，用户决定不改，放行的理由' : '没有照评审意见改的'}**：\n${state.kept}` : state.keptBy === 'user' ? '**评审三轮没过，用户决定不改，放行。**' : ''].filter(Boolean).join('\n\n');
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, [summary, state.review?.report ? `<details><summary>评审意见</summary>\n\n${state.review.report}\n\n</details>` : ''].filter(Boolean).join('\n\n'));
     // Self-review owns the entire PR lifecycle. Opening its PR without a thread keeps PR observation from starting another workflow.
@@ -111,7 +111,8 @@ switch (action) {
     if (env.ROUTE === 'failed') {
       const { note = '', attachments = [] } = json('DEVICE', {});
       const files = attachments.length ? `附件：\n${attachments.map(path => `- ${path}`).join('\n')}` : '';
-      ask(state, `设备验收不通过（提交 ${state.head}）：\n${[note.trim() && note, files].filter(Boolean).join('\n')}`);
+      // 用户的卡不要求附言：没写意见也没附截图时只说不通过，不留空行和悬空的冒号。
+      ask(state, [`设备验收不通过（提交 ${state.head}）${note.trim() || files ? '：' : '。'}`, note.trim() && note, files].filter(Boolean).join('\n'));
       output('route', 'fix');
       break;
     }

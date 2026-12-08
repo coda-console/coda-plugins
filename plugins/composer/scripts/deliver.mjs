@@ -116,12 +116,14 @@ const originIdOf = url => {
   return `${sshHost(host, user, port)}/${ownerRepo}`.toLowerCase();
 };
 const localMembers = () => state.members.filter(member => prIdOf(member.url) === state.repository);
-// 人工任务的必填备注由脚本检查，缺少时回到同一张卡。用户附上的文件也算附言，路径随反馈交回主 Agent。
-const answer = (route, required) => {
+// 主 Agent 的任务：必填备注由脚本检查，缺少时回到同一张卡。用户附上的文件也算附言，路径随反馈交回主 Agent。
+// 用户的卡（设备验收、批准交付）不要求附言，选定答复项就流转：lead 是用户选的结论，有备注、附件时写成「结论：」加换行再附上，一样都没有就只写「结论。」。
+const answer = (route, required, lead = '') => {
   const { note = '', attachments = [] } = JSON.parse(env.RESPONSE);
   const missing = required && !note.trim() && !attachments.length;
   const files = attachments.length ? `附件：\n${attachments.map(path => `- ${path}`).join('\n')}` : '';
-  state.feedback = missing ? '此选项必须填写备注。' : [note.trim() && note, files].filter(Boolean).join('\n');
+  const body = [note.trim() && note, files].filter(Boolean).join('\n');
+  state.feedback = missing ? '此选项必须填写备注。' : !lead ? body : body ? `${lead}：\n${body}` : `${lead}。`;
   save();
   output('feedback', missing ? state.feedback : '');
   output('route', missing ? action : route);
@@ -187,7 +189,7 @@ switch (action) {
   }
   case 'device': {
     const { choice } = JSON.parse(env.RESPONSE);
-    answer(choice === 'no' ? 'confirm' : 'report', choice === 'no');
+    answer(choice === 'no' ? 'confirm' : 'report', false, choice === 'no' ? '设备验收不通过' : '');
     break;
   }
   case 'report':
@@ -196,7 +198,7 @@ switch (action) {
   // 批准卡：「暂不合并」带着原因回到确认；「批准合并」记下勾了哪些合并后的流程（shared.mjs outputPicked）。
   case 'approval': {
     const response = JSON.parse(env.RESPONSE);
-    if (answer(response.choice === 'stop' ? 'confirm' : 'release', response.choice === 'stop')) outputPicked(response, env.JOINERS);
+    if (answer(response.choice === 'stop' ? 'confirm' : 'release', false, response.choice === 'stop' ? '用户选了暂不合并' : '')) outputPicked(response, env.JOINERS);
     break;
   }
   // 验证说明和结果通知说的合并后流程按这里实际要运行的（only）算，不按批准时勾的。

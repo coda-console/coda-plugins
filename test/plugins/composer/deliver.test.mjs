@@ -403,7 +403,7 @@ test('设备退回后刷新成员，从新工作区重建同一个交付分支�
   f.confirm(); const first = f.run('integrate').outputs;
   assert.equal(f.answer('preview', 'installed').route, 'device');
   assert.equal(f.answer('device', 'no', '按钮没有响应').route, 'confirm');
-  assert.equal(f.run('context').outputs.feedback, '按钮没有响应');
+  assert.equal(f.run('context').outputs.feedback, '设备验收不通过：\n按钮没有响应');
   f.git('switch', '-C', member.headRefName, f.base);
   member.headRefOid = f.commit('one', 'fixed'); f.git('push', '-q', '--force', 'origin', member.headRefName);
   assert.equal(f.confirm().round, '2');
@@ -424,7 +424,7 @@ test('用户开启时主 Agent 写的需求：第一行需求名，其后是目�
   f.member(2, 'one', 'old'); f.confirm(); f.run('integrate');
   const shot = f.run('device', { RESPONSE: JSON.stringify({ choice: 'no', note: '', attachments: ['/uploads/a/shot.png'] }) }).outputs;
   assert.equal(shot.route, 'confirm');
-  assert.equal(f.run('context').outputs.feedback, '附件：\n- /uploads/a/shot.png');
+  assert.equal(f.run('context').outputs.feedback, '设备验收不通过：\n附件：\n- /uploads/a/shot.png');
 });
 
 test('集成冲突保留具体原因并失败，返回确认后可以修复重集成', t => {
@@ -440,12 +440,12 @@ test('集成冲突保留具体原因并失败，返回确认后可以修复重�
   assert.ok(f.run('integrate').outputs.head);
 });
 
-test('无设备验收直接写汇报，必填备注返回原卡，批准退回与最终结论保留原文', t => {
+test('无设备验收直接写汇报，主 Agent 的必填备注返回原卡；用户的卡（设备验收、批准）不要求附言，批准退回与最终结论保留原文', t => {
   const f = fixture(t, false);
   f.member(2, 'one', 'one');
   assert.equal(f.confirm().route, 'report');
   assert.equal(f.git('ls-remote', 'origin', 'refs/heads/delivery/*'), '');
-  for (const [action, choice] of [['confirm', 'start'], ['preview', 'confirm'], ['device', 'no'], ['report', 'ready'], ['approval', 'stop'], ['merged', 'merged'], ['verify', 'no']]) {
+  for (const [action, choice] of [['confirm', 'start'], ['preview', 'confirm'], ['report', 'ready'], ['merged', 'merged'], ['verify', 'no']]) {
     for (const note of [undefined, '', '  ']) {
       const result = f.answer(action, choice, note);
       assert.equal(result.route, action); assert.match(result.feedback, /必须填写备注/);
@@ -455,9 +455,24 @@ test('无设备验收直接写汇报，必填备注返回原卡，批准退回�
   assert.equal(f.run('context').outputs.feedback, '安装失败');
   const body = '交付：输入框\n交付了什么：支持交付\nEOF_body\nPR：链接';
   assert.equal(f.answer('report', 'ready', body).body, body);
+  // 用户的卡不要求附言：没写备注、只写空白都照常流转，反馈干净（没有空行，没有悬空的冒号）。
+  for (const note of [undefined, '', '  ']) {
+    const refused = f.answer('device', 'no', note);
+    assert.equal(refused.route, 'confirm'); assert.equal(refused.feedback, '');
+    assert.equal(f.state().feedback, '设备验收不通过。');
+  }
+  assert.equal(f.answer('device', 'yes').route, 'report');
+  assert.equal(f.state().feedback, '');
+  for (const note of [undefined, '', '  ']) {
+    const refused = f.answer('approval', 'stop', note);
+    assert.equal(refused.route, 'confirm'); assert.equal(refused.feedback, '');
+    assert.equal(f.state().feedback, '用户选了暂不合并。');
+    assert.equal(f.run('context').outputs.feedback, '用户选了暂不合并。');
+  }
   assert.equal(f.answer('approval', 'stop', '需要补充说明').route, 'confirm');
-  assert.equal(f.run('context').outputs.feedback, '需要补充说明');
+  assert.equal(f.run('context').outputs.feedback, '用户选了暂不合并：\n需要补充说明');
   assert.equal(f.answer('approval', 'merge').route, 'release');
+  assert.equal(f.state().feedback, '', '批准合并没有附言也不带反馈');
   assert.equal(f.answer('merged', 'merged', `  ${'f'.repeat(40)}\n`).commit, 'f'.repeat(40));
   assert.equal(f.answer('verify', 'no', '真实环境仍有问题').route, 'done');
   assert.equal(f.state().feedback, '真实环境仍有问题');
@@ -515,8 +530,8 @@ test('需求流程回路、人工任务、结果通知和合并后的流程契�
     }
     assert.equal(evaluate(expression, { inputs: { title: '输入框' }, run: { message: '能输入' } }).value, field === 'TITLE' ? '输入框' : '能输入');
   }
-  assert.deepEqual(values(nodes.device).map(v => [v.id, v.note]), [['yes', undefined], ['no', 'required']]);
-  assert.deepEqual(values(nodes.approve).map(v => [v.id, v.note]), [['merge', undefined], ['stop', 'required']]);
+  assert.deepEqual(values(nodes.device).map(v => [v.id, v.note]), [['yes', undefined], ['no', undefined]]);
+  assert.deepEqual(values(nodes.approve).map(v => [v.id, v.note]), [['merge', undefined], ['stop', undefined]]);
   assert.equal(nodes.start.eventDefinitions, undefined);
   for (const id of ['confirm', 'preview', 'report', 'release', 'verify']) assert.equal(nodes[id].assignee, undefined);
   for (const id of ['device', 'approve']) assert.equal(nodes[id].assignee, 'user');

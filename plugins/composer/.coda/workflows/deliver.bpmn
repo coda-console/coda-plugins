@@ -123,9 +123,9 @@
 集成提交：{{integrate.head}}
 安装结果：{{preview.note}}
 {{if inputs.device = "" then "" else "验收期间设备 " + inputs.device + " 一直被本段占着。"}}
-请在设备上验收。选「不行」时写具体意见或附上截图，交回主 Agent 修改，改好后重新安装验收。
+请在设备上验收。选「不行」时建议写具体意见或附上截图（不强制），交回主 Agent 修改，改好后重新安装验收。
 {{if device-result.feedback = null then "" else device-result.feedback}}</documentation>
-        <extensionElements><coda:choice id="yes" name="通过" primary="true" /><coda:choice id="no" name="不行" note="required" /></extensionElements>
+        <extensionElements><coda:choice id="yes" name="通过" primary="true" /><coda:choice id="no" name="不行" /></extensionElements>
       </userTask>
       <sequenceFlow id="device-result-flow" sourceRef="device" targetRef="device-result" />
       <scriptTask id="device-result" name="记录验收意见" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
@@ -187,7 +187,7 @@
 {{if approval-result.route = "approval" then approval-result.feedback else ""}}</documentation>
       <extensionElements>
         <coda:choice id="merge" name="批准合并" primary="true"><coda:optionList value="=joiners.list" /></coda:choice>
-        <coda:choice id="stop" name="暂不合并" note="required" />
+        <coda:choice id="stop" name="暂不合并" />
       </extensionElements>
     </userTask>
     <sequenceFlow id="approve-result-flow" sourceRef="approve" targetRef="approval-result" />

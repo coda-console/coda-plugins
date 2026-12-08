@@ -432,13 +432,13 @@ switch (action) {
     break;
   }
   case 'device': {
-    // 「不行」必须附言（写意见或附截图）；截图的路径随意见交回主 Agent，它能直接看。
+    // 用户侧的卡：选「不行」不要求附言；写了意见或附了截图就带回主 Agent（截图路径随意见交回，它能直接看），都没有就只说不通过。
     const { choice, note = '', attachments = [] } = JSON.parse(env.DEVICE);
-    const missing = choice === 'no' && !note.trim() && !attachments.length;
     const files = attachments.length ? `附件：\n${attachments.map(path => `- ${path}`).join('\n')}` : '';
-    if (choice === 'no' && !missing) back(`设备验收不通过：\n${[note.trim() && note, files].filter(Boolean).join('\n')}`);
-    output('feedback', missing ? '选择「不行」必须写验收意见或附上截图。' : '');
-    output('route', missing ? 'device' : choice === 'no' ? 'progress' : 'passed');
+    const body = [note.trim() && note, files].filter(Boolean).join('\n');
+    if (choice === 'no') back(body ? `设备验收不通过：\n${body}` : '设备验收不通过。');
+    output('feedback', '');
+    output('route', choice === 'no' ? 'progress' : 'passed');
     break;
   }
   case 'delivery': {
@@ -456,7 +456,7 @@ switch (action) {
     const auto = contracted && env.AUTO === 'true' && autoApproval(contractOf().hooks, env.JOINERS);
     const answer = !auto ? JSON.parse(env.APPROVAL) : auto.unknown.length ? { choice: 'stop' } : auto.answer;
     if (auto && answer.choice === 'stop') back(`自动合并没有合并：契约的 hooks 里有名字不是需求分支 head 上挂点 merged 的加入者：${auto.unknown.join('、')}。\n当前 head 上挂点 merged 的加入者：${auto.known.join('、') || '没有'}。\n处理：让需求分支上有这些加入者（项目的流程加入挂点 merged）后再提交验收；契约开工时已锁定，写错了的名字只能由用户重新开工，或提交验收时勾「交用户批准」，由用户在批准卡上决定。`);
-    else if (answer.choice === 'stop') back(`用户选了暂不合并：\n${answer.note ?? ''}`);
+    else if (answer.choice === 'stop') back(String(answer.note ?? '').trim() ? `用户选了暂不合并：\n${answer.note}` : '用户选了暂不合并。');
     output('route', answer.choice === 'stop' ? 'stop' : 'merge');
     outputPicked(answer, env.JOINERS);
     break;

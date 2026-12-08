@@ -388,6 +388,17 @@ test('收尾的失败与「暂不合并」都带着原因回到需求进行中',
   f.progress('submit', '汇报');
   assert.equal(f.run('device', { DEVICE: JSON.stringify({ choice: 'no', note: '', attachments: ['/uploads/a/shot.png'] }) }).outputs.route, 'progress', '只附截图也算附言');
   assert.equal(f.reason(), '设备验收不通过：\n附件：\n- /uploads/a/shot.png');
+  // 用户的卡不要求附言：没写备注、也没附截图照样流转，反馈干净（没有空行，没有悬空的冒号）。
+  for (const note of [undefined, '', '  \n ']) {
+    f.progress('submit', '汇报');
+    const device = f.run('device', { DEVICE: JSON.stringify({ choice: 'no', note }) }).outputs;
+    assert.deepEqual([device.route, device.feedback], ['progress', ''], '设备验收不行');
+    assert.equal(f.reason(), '设备验收不通过。');
+    f.progress('submit', '汇报');
+    assert.equal(f.answer('approval', 'APPROVAL', 'stop', note).route, 'stop');
+    assert.equal(f.reason(), '用户选了暂不合并。');
+  }
+  assert.equal(f.answer('device', 'DEVICE', 'yes').route, 'passed');
   f.progress('submit', '汇报');
   f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3' }]));
   assert.deepEqual(f.answer('review', 'REVIEW', 'progress', '先修登录'), { route: 'progress' });
@@ -395,8 +406,8 @@ test('收尾的失败与「暂不合并」都带着原因回到需求进行中',
   f.progress('submit', '汇报');
   assert.deepEqual(f.answer('review', 'REVIEW', 'continue'), { route: 'continue' });
   assert.equal(f.reason(), '', '继续验收不回去');
-  // 缺必填意见时留在原卡，不回到进行中。
-  for (const [action, name, choice, route, text] of [['preview', 'PREVIEW', 'progress', 'preview', /回到进行中必须/], ['device', 'DEVICE', 'no', 'device', /必须写验收意见或附上截图/], ['delivery', 'DELIVERY_RESULT', 'revise', 'delivery', /退回修改必须/]]) {
+  // 主 Agent 的卡缺必填意见时留在原卡，不回到进行中（用户的设备验收、批准卡不要求附言，见上）。
+  for (const [action, name, choice, route, text] of [['preview', 'PREVIEW', 'progress', 'preview', /回到进行中必须/], ['delivery', 'DELIVERY_RESULT', 'revise', 'delivery', /退回修改必须/]]) {
     const result = f.answer(action, name, choice, '  ');
     assert.equal(result.route, route); assert.match(result.feedback, text);
     assert.equal(f.reason(), '');
@@ -842,7 +853,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.deepEqual(params('joiners'), { hook: 'merged', commit: '=pr.head' });
   assert.equal(next('joiners'), 'approve');
   assert.equal(nodes.approve.assignee, 'user');
-  assert.deepEqual(values(nodes.approve).map(v => [v.id, v.note]), [['merge', undefined], ['stop', 'required']]);
+  assert.deepEqual(values(nodes.approve).map(v => [v.id, v.note]), [['merge', undefined], ['stop', undefined]]);
   assert.deepEqual(values(nodes.approve)[0].options.map(o => [o.$type, o.value ?? o.id, o.default]), [['coda:OptionList', '=joiners.list', undefined], ['coda:Option', 'notify', 'true']]);
   const face = nodes.approve.documentation[0].text;
   // 汇总之后用分隔线隔开检查与 PR 两行，写法同 review 插件的批准卡。

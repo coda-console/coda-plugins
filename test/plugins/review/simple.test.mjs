@@ -87,6 +87,9 @@ test('简易开发推送主 Agent 分支的最新提交到运行自己的分支�
   assert.deepEqual(f.run('accepted', { ROUTE: 'failed', DEVICE: JSON.stringify({ choice: 'no', note: '', attachments: ['/uploads/a/shot.png'] }) }), {
     feedback: `设备验收不通过（提交 ${first}）：\n附件：\n- /uploads/a/shot.png`, route: 'fix' });
   assert.equal(f.run('problem').text, `设备验收不通过（提交 ${first}）：\n附件：\n- /uploads/a/shot.png`);
+  // 用户的卡不要求附言：没写意见也没附截图时只说不通过，不留空行和悬空的冒号。
+  for (const note of [undefined, '', '  \n']) assert.deepEqual(f.run('accepted', { ROUTE: 'failed', DEVICE: JSON.stringify({ choice: 'no', note }) }), { feedback: `设备验收不通过（提交 ${first}）。`, route: 'fix' });
+  assert.deepEqual(f.run('accepted', { ROUTE: 'failed', DEVICE: JSON.stringify({ choice: 'no', note: '按钮没反应' }) }), { feedback: `设备验收不通过（提交 ${first}）：\n按钮没反应`, route: 'fix' });
   assert.equal(f.run('push').route, 'fix');
   assert.match(f.run('problem').text, /分支 agent\/work 上没有新的提交/);
   const second = f.commit('input', '按截图修好');
@@ -114,6 +117,11 @@ test('评审三轮没过用户选「不改，往下走」：理由写进 PR 和�
   assert.match(f.calls().filter(c => c.args[1] === 'edit').at(-1).body, /用户决定不改，放行的理由\*\*：\n这条风险我接受/);
   f.commit('one', '检查没过后修的'); f.run('push');
   assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'false', '放行后再改只重跑检查');
+  // 用户的卡不要求附言：没写理由也放行，PR 和批准卡只写用户的决定，没有空的理由。
+  for (const note of [undefined, '', '  ']) {
+    f.run('kept', { ANSWER: JSON.stringify({ choice: 'kept', note }), BY: 'user' });
+    assert.equal(f.run('pr', { DEVICES: 'false' }).summary, '汇报\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**评审三轮没过，用户决定不改，放行。**');
+  }
 });
 
 test('评审要求修改：改了就复评；第三次仍要求修改出用户卡，继续修清零；通过后不再评审', t => {
@@ -172,7 +180,7 @@ test('检查没过交回主 Agent 并写明运行；合并冲突交回，其余�
   f.run('merge', { MERGE_EXIT: '1', GH_STATE: 'OPEN', GH_MERGEABLE: 'MERGEABLE' }, 1);
 });
 
-test('简易开发的流程定义：开启时什么都不必选，第一张任务不叫醒主 Agent，修改后复评、三轮没过交用户，拒绝必须附言', async () => {
+test('简易开发的流程定义：开启时什么都不必选，第一张任务不叫醒主 Agent，修改后复评、三轮没过交用户，用户的卡不要求附言、主 Agent 的拒绝必须附言', async () => {
   const { root, problem } = await readWorkflow(workflow, 'simple'); assert.ok(!problem, problem);
   const process = root.rootElements.find(e => e.$type === 'bpmn:Process');
   const acceptance = process.flowElements.find(e => e.id === 'acceptance');
@@ -194,7 +202,7 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   assert.deepEqual([inputs.devices.type, inputs.devices.default], ['boolean', 'false']);
   assert.deepEqual([nodes.report.wake, nodes.report.assignee], ['false', undefined]);
   for (const [id, choices] of [['report', [['done', 'required']]], ['answer', [['fixed', undefined], ['kept', 'required']]],
-    ['device', [['yes', undefined], ['no', 'required']]], ['approve', [['merge', undefined], ['stop', 'required']]], ['stuck', [['more', undefined], ['kept', 'required'], ['stop', 'required']]], ['preview', [['installed', undefined], ['changed', 'required']]]])
+    ['device', [['yes', undefined], ['no', undefined]]], ['approve', [['merge', undefined], ['stop', undefined]]], ['stuck', [['more', undefined], ['kept', undefined], ['stop', undefined]]], ['preview', [['installed', undefined], ['changed', 'required']]]])
     assert.deepEqual(values(nodes[id]).map(v => [v.id, v.note]), choices, id);
   for (const id of ['device', 'approve', 'stuck']) assert.equal(nodes[id].assignee, 'user');
   for (const id of ['report', 'answer', 'fix', 'preview', 'fill']) assert.equal(nodes[id].assignee, undefined, id);
@@ -226,7 +234,7 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   assert.deepEqual(taken('kept'), ['用户的答复', 'user']);
   assert.deepEqual(taken('more'), ['主 Agent 的答复', 'agent']);
   assert.deepEqual([evaluate(params('kept-record').ANSWER.slice(1), { answer: { note: 'x' } }).value.note, evaluate(params('kept-record').BY.slice(1), { answer: { note: 'x' } }).value], ['x', 'agent'], '没出过用户卡');
-  assert.match(nodes.stuck.documentation[0].text, /继续修[\s\S]*不改，往下走[\s\S]*备注必填[\s\S]*注明是你定的[\s\S]*暂不合并/);
+  assert.match(nodes.stuck.documentation[0].text, /继续修[\s\S]*不改，往下走[\s\S]*备注可不写[\s\S]*注明是你定的[\s\S]*暂不合并/);
   assert.match(nodes.stuck.documentation[0].text, /评审了三次仍要求修改。还开着的必须修：\n\n\{\{review\.findings\}\}/);
   assert.deepEqual([params('review').LAST, params('review').BLOCKING], ['=review', undefined], '复评拿上次的评审，没有阻塞级别');
   assert.equal(route('answer-how', { answer: { chose: { kept: true } } }), 'kept-record');

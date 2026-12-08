@@ -842,6 +842,11 @@ test('自动合并在「读取批准」里合成答复：只勾契约 hooks 白�
   assert.deepEqual([manual.route, manual.only, manual.inputs], ['merge', '["lint","publish-preview"]', '{"notes":"说明"}']);
   assert.match(f.run('approval', { AUTO: 'false', CONTRACT: contract(['deploy']), JOINERS: LIST, APPROVAL: JSON.stringify({ choice: 'stop', note: '再等等' }) }).outputs.route, /stop/);
   assert.match(f.reason(), /用户选了暂不合并：\n再等等/);
+  // 用户的批准卡不要求附言：没写原因时不退回原卡，原因写成干净的一句。
+  for (const note of [undefined, '', ' \n']) {
+    assert.equal(f.run('approval', { AUTO: 'false', CONTRACT: contract(['deploy']), JOINERS: LIST, APPROVAL: JSON.stringify({ choice: 'stop', note }) }).outputs.route, 'stop');
+    assert.equal(f.reason(), '用户选了暂不合并。');
+  }
 });
 
 test('自动合并时白名单里有不是当前 head 上挂点 merged 加入者的名字：不合并，带着原因回到进行中，原因写明名字和当前有哪些加入者', t => {
