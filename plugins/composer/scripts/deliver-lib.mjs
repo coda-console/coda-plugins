@@ -1,0 +1,215 @@
+// 需求交付（deliver.mjs）的纯函数：环境改动清单与勾选项的校验、成员凭据核对、单卡短 ID、规范化摘要与台账的原子写。
+// 不碰 gh、coda，测试直接引入；环境改动清单与勾选项的校验用协议包 @coda-console/protocol/workflow 的 environmentChangesProblem、optionsProblem（插件运行时依赖）。
+import { createHash } from 'node:crypto';
+import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+
+const SHA = /^[0-9a-f]{40}$/;
+const isText = value => typeof value === 'string' && /\S/u.test(value);
+const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+const length = value => [...value].length;
+const unique = list => new Set(list).size === list.length;
+
+// 环境改动清单（session-environment-changes 的 snapshot）与单卡勾选项直接用协议包的校验器：合法返回 null，否则一句原因。
+export { environmentChangesProblem, optionsProblem } from '@coda-console/protocol/workflow';
+
+// 按字符截到 max 个（Unicode 码点），超了末尾换成「…」。
+export const clip = (value, max) => length(value) <= max ? value : `${[...value].slice(0, max - 1).join('')}…`;
+// 确定性短编号：成员在台账 members 里的序号、它的候选项在 hook-joiners 列表里的序号、输入在候选项 inputs 里的序号。不从流程名、输入名派生。
+export const optionId = (member, option) => `o_${member}_${option}`;
+export const inputId = (member, option, input) => `i_${member}_${option}_${input}`;
+// 系统派生的输入：只有 develop 成员的 preview-lane-reclaim（回收它的泳道）的 run 由系统注入成员运行 ID，不出现在卡上，也不许卡片文字覆盖；
+// 其他挂点（含自己声明了 run 输入的 deploy 等）的输入都照常上卡，用用户签署的值。
+const reclaims = (member, workflow) => member.ready.source === 'develop' && workflow === 'preview-lane-reclaim';
+export const systemInput = (member, workflow, id) => reclaims(member, workflow) && id === 'run';
+
+// 展示名（≤ 40 字）：先给序号 [i] 与同名动作的区分标识 tag 留够位置，余下的给「项目名: 动作名」；放不下时先缩短项目名，
+// 再放不下就不带项目名、只截动作名，绝不截掉 tag。
+function optionName(order, project, action, tag) {
+  const head = `[${order}] `, tail = tag ? ` (${tag})` : '', room = 40 - length(head) - length(tail);
+  const projectRoom = room - length(`: ${action}`);
+  return projectRoom >= 2 ? `${head}${clip(project, projectRoom)}: ${action}${tail}` : `${head}${clip(action, room)}${tail}`;
+}
+// 同名动作的区分标识：流程 ID 不长就用原样；长的从它与同组其他 ID 最长公共前缀之后（第一个不同的字符）起取，前面写「…」。
+const TAG = 16;
+function tagOf(id, ids) {
+  if (length(id) <= TAG) return id;
+  const start = Math.max(...ids.filter(other => other !== id).map(other => { let i = 0; while (i < other.length && other[i] === id[i]) i++; return i; }));
+  return start ? `…${clip(id.slice(start), TAG - 1)}` : clip(id, TAG);
+}
+// 整卡去重兜底：区分标识仍一样（如 production-…-east 与 staging-…-east 都留下「…east」）、或不同动作名截断后一样的，
+// 按出现顺序在区分标识后补「#序号」（同样先留位置再截动作名，≤ 40 字），跳过已被占用的名字：整卡的名字两两不同。
+function distinctNames(parts) {
+  const names = parts.map(part => optionName(...part)), count = new Map();
+  for (const name of names) count.set(name, (count.get(name) ?? 0) + 1);
+  const taken = new Set(names.filter(name => count.get(name) === 1));
+  return names.map((name, i) => {
+    if (count.get(name) === 1) return name;
+    const [order, project, action, tag] = parts[i];
+    let k = 0, next;
+    do next = optionName(order, project, action, `${tag ? `${tag} ` : ''}#${++k}`); while (taken.has(next));
+    taken.add(next);
+    return next;
+  });
+}
+// 一组成员（台账里的序号）的卡片勾选项与 ID 映射。展示名前缀是成员在这组里的序号（与批准卡正文的编号一致）和项目名，
+// 同一成员有同名动作时补上流程名；detail 写明仓库、PR 与流程名，截断、重名时也分得清。offered 是成员的 hook-joiners 列表（或重签时传入的那一份）。
+export function cardOptions(ledger, indexes, offeredOf = member => member.offered) {
+  const options = [], optionMap = {}, inputMap = {}, parts = [];
+  for (const [order, m] of indexes.entries()) {
+    const member = ledger.members[m], offered = offeredOf(member), title = offer => offer.name ?? offer.id;
+    offered.forEach((offer, k) => {
+      const id = optionId(m, k), inputs = [];
+      optionMap[id] = [member.id, offer.id];
+      (offer.inputs ?? []).forEach((input, j) => {
+        if (systemInput(member, offer.id, input.id)) return;
+        const at = inputId(m, k, j);
+        inputMap[at] = [member.id, offer.id, input.id];
+        inputs.push({ id: at, label: clip(input.label || input.id, 40) });
+      });
+      const same = offered.filter(o => title(o) === title(offer)).map(o => o.id);
+      const detail = [`${member.ready.repo} PR #${member.ready.pr.number} · ${offer.id}`, offer.detail].filter(Boolean).join('：');
+      parts.push([order + 1, member.name, title(offer), same.length > 1 ? tagOf(offer.id, same) : '']);
+      options.push({ id, name: '', detail: clip(detail, 200),
+        ...typeof offer.default === 'boolean' ? { default: offer.default } : {}, ...inputs.length ? { inputs } : {} });
+    });
+  }
+  distinctNames(parts).forEach((name, i) => { options[i].name = name; });
+  return { options, optionMap, inputMap };
+}
+// 卡的答复按映射解码成每个成员本地的勾选：{ [memberId]: [{ workflow, inputs }] }，以及勾了却没写的输入（每项「成员名: 流程 的 输入」）。
+export function decodeAnswer(ledger, answer, optionMap, inputMap) {
+  const ticked = answer?.options ?? {}, written = answer?.inputs ?? {}, picked = {}, missing = [];
+  const byId = Object.fromEntries(ledger.members.map(member => [member.id, member]));
+  for (const [id, [memberId, workflow]] of Object.entries(optionMap)) {
+    if (ticked[id] !== true) continue;
+    const inputs = {};
+    for (const [at, [owner, flow, local]] of Object.entries(inputMap)) {
+      if (owner !== memberId || flow !== workflow) continue;
+      const text = String(written[at] ?? '').trim();
+      if (text) inputs[local] = text;
+      else missing.push(`${byId[memberId].name}: ${workflow} 的 ${local}`);
+    }
+    (picked[memberId] ??= []).push({ workflow, inputs });
+  }
+  return { picked, missing };
+}
+// run-workflows 的 inputs：批准的文字；develop 成员的 preview-lane-reclaim 再注入系统派生的 run（覆盖任何同名文字），其他挂点与 simple 成员不注入。
+export const hookInputs = (member, hook) => ({ ...hook.inputs, ...reclaims(member, hook.workflow) ? { run: member.ready.runId } : {} });
+
+// —— 规范化与摘要 ——
+export const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
+  : isObject(value) ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
+export const digestOf = value => `sha256:${createHash('sha256').update(canonical(value)).digest('hex')}`;
+// 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，以及本阶段的依赖发布前置与后续阶段。
+export function approvalPayload(ledger, stage, picked) {
+  const members = ledger.members.filter(member => member.stage === stage && !member.merge).map(member => ({
+    run: member.id, source: member.ready.source, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
+    base: member.ready.base, checkedBase: member.ready.checkedBase, expectedHead: member.ready.head, method: member.ready.method, optionsDigest: member.optionsDigest,
+    acceptance: member.acceptance?.head ?? null, selected: (picked[member.id] ?? []).map(({ workflow, inputs }) => ({ workflow, inputs })),
+  }));
+  return { deliveryId: ledger.deliveryId, revision: ledger.revision, stage, stageId: ledger.stages[stage].id, members, after: ledger.stages[stage].after,
+    later: ledger.stages.slice(stage + 1).map(later => later.members) };
+}
+// 本阶段的有效签署：同一 revision 与阶段，摘要对得上内容，且内容里的版本仍是台账里的。
+export function currentApproval(ledger, stage) {
+  const approval = ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage);
+  if (!approval || digestOf(approval.payload) !== approval.payloadDigest) return null;
+  const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
+  return pending.every(member => approval.payload.members.some(signed => signed.run === member.id && signed.expectedHead === member.ready.head
+    && signed.checkedBase === member.ready.checkedBase)) ? approval : null;
+}
+
+// —— 成员凭据 ——
+// 成员运行停在「待交付」的那张任务：review/simple 是 deliver，composer/develop 是 delivery。
+export const MEMBER_FLOWS = { 'review/simple': { source: 'simple', task: 'deliver' }, 'composer/develop': { source: 'develop', task: 'delivery' } };
+const finishedJob = (status, id) => {
+  const jobs = Array.isArray(status?.jobs) ? status.jobs : Object.entries(status?.jobs ?? {}).map(([job, value]) => ({ job, ...value }));
+  const job = jobs.find(j => j.job === id);
+  return job && (job.state === undefined || job.state === 'succeeded') ? job : null;
+};
+// coda self run 读到的成员运行（受信任的 coda/workflow-run@1）：返回 { ready, finishedAt }（交出它的「核对版本」作业完成的时刻）或 { error }。环境模式下 allowed 是冻结环境里 entry、unique 映射的项目。
+export function readyOf(found, { runId, deliveryId, allowed = null }) {
+  const flow = MEMBER_FLOWS[`${found?.plugin}/${found?.workflow}`];
+  if (!found?.local || !flow) return { error: `${runId} 不是本机的 review/simple 或 composer/develop 运行` };
+  if (found.spec?.inputs?.delivery !== deliveryId) return { error: `${runId} 的 inputs.delivery 不是本交付 ${deliveryId}` };
+  // 宿主开着人工任务时运行仍是 running：等答复的节点是 status.tasks 里开着的那张（step），或 status.current 里的节点。
+  const open = [...(found.status?.tasks ?? []).filter(task => task?.state === 'open').map(task => task.step),
+    ...(found.status?.current ?? []).map(place => place?.node ?? place)].includes(flow.task);
+  if (found.state !== 'running' || !open) return { error: `${runId} 没有停在「待交付」（${found.state}）` };
+  const job = finishedJob(found.status, 'ready'), text = job?.outputs?.memberReady;
+  let ready;
+  try { ready = JSON.parse(text); } catch { ready = null; }
+  if (!isObject(ready) || ready.v !== 1) return { error: `${runId} 没有 memberReady v1（旧版成员不收，请升级后重新提交验收）` };
+  const bad = [
+    ready.delivery !== deliveryId && 'delivery', ready.source !== flow.source && 'source', ready.runId !== runId && 'runId', ready.projectId !== found.project && 'projectId',
+    !isText(ready.repo) && 'repo', !(isObject(ready.pr) && Number.isInteger(ready.pr.number) && isText(ready.pr.url)) && 'pr', !isText(ready.base) && 'base',
+    !SHA.test(ready.checkedBase ?? '') && 'checkedBase', !SHA.test(ready.head ?? '') && 'head', !['merge', 'squash', 'rebase'].includes(ready.method) && 'method',
+  ].filter(Boolean);
+  if (bad.length) return { error: `${runId} 的 memberReady 不合法：${bad.join('、')}` };
+  if (allowed && !allowed.includes(ready.projectId)) return { error: `${runId} 的项目 ${ready.projectId} 不在冻结环境的 entry、unique 映射里` };
+  return { ready, finishedAt: job.finishedAt ?? null };
+}
+// 读实时 PR 的 GraphQL：gh pr view --json 不支持 mergeQueueEntry。字段与 gh pr view 的同名（mergeCommit 只取 oid），另加合并队列与自动合并。
+export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRefOid headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id state position } autoMergeRequest { enabledAt mergeMethod } } } }';
+// 实时 PR 与 memberReady 不符之处（开着的、仓库、编号、目标分支与其提交、head）。
+export function prDrift(now, ready) {
+  const repo = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/\d+$/i.exec(now.url ?? '');
+  return [now.state !== 'OPEN' && `状态 ${now.state}`, (!repo || `${repo[1]}/${repo[2]}/${repo[3]}`.toLowerCase() !== ready.repo.toLowerCase()) && `仓库 ${now.url}`,
+    now.number !== ready.pr.number && `编号 ${now.number}`, now.baseRefName !== ready.base && `目标分支 ${now.baseRefName}`,
+    now.baseRefOid !== ready.checkedBase && `目标分支提交 ${now.baseRefOid}（核对时 ${ready.checkedBase}）`, now.headRefOid !== ready.head && `head ${now.headRefOid}（应为 ${ready.head}）`].filter(Boolean);
+}
+// 已合并的 PR 能否对账补记：仓库、编号、目标分支、head 与非空合并提交都要对得上。返回不符之处。
+export const mergedDrift = (now, ready) => [now.state !== 'MERGED' && `状态 ${now.state}`,
+  ...prDrift({ ...now, state: 'OPEN', baseRefOid: ready.checkedBase }, ready), !now.mergeCommit?.oid && '没有合并提交'].filter(Boolean);
+
+// 登记的备注：每行一个成员运行 ID（一个阶段），或 JSON { stages: [{ members: [...], after: [{ kind, member, package, version }] }] }。返回 { stages } 或 { error }。
+export function parseRegistration(note) {
+  const text = String(note ?? '').trim();
+  const id = value => String(value).trim().replace(/^coda:\/\/workflow-runs\//, '');
+  let stages;
+  if (text.startsWith('{')) {
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { return { error: '登记的 JSON 读不出来' }; }
+    if (!Array.isArray(parsed?.stages) || !parsed.stages.length) return { error: 'stages 须为非空数组' };
+    stages = parsed.stages.map(stage => ({ members: Array.isArray(stage?.members) ? stage.members.map(id) : [], after: stage?.after ?? [] }));
+  } else stages = [{ members: text.split(/\r?\n/).map(id).filter(Boolean), after: [] }];
+  const all = stages.flatMap(stage => stage.members);
+  if (stages.some(stage => !stage.members.length || stage.members.some(m => !m))) return { error: '每个阶段至少一个成员运行 ID' };
+  if (!unique(all)) return { error: '同一个成员运行不能登记两次' };
+  for (const stage of stages) {
+    if (!Array.isArray(stage.after) || !stage.after.every(a => isObject(a) && a.kind === 'npm-published' && stage.members.includes(a.member) && isText(a.package) && isText(a.version)
+      && (a.workflow === undefined || isText(a.workflow))))
+      return { error: 'after 每项须为 { kind: "npm-published", member（本阶段的成员）, package, version }，可选 workflow（发布它的流程名）' };
+  }
+  return { stages };
+}
+
+// —— 台账 ——
+export const newLedger = (deliveryId, entryProjectId = null, checkoutId = null) => ({ v: 2, deliveryId, checkoutId, entryProjectId, revision: 0, cursor: 0,
+  state: 'collecting', stages: [], members: [], optionMap: {}, inputMap: {}, approvals: [] });
+// 同目录临时文件写满全部字节（writeSync 可能短写，按返回的字节数接着写）、fsync、rename，再 fsync 目录：崩溃后要么是旧台账、要么是新台账。
+// 写入、fsync、关闭、rename 任一步失败都关掉文件、删掉临时文件再抛出原错，原台账不动。
+export function saveAtomic(path, value) {
+  const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.tmp`);
+  const bytes = Buffer.from(JSON.stringify(value));
+  let file = openSync(temporary, 'w');
+  try {
+    for (let offset = 0; offset < bytes.length;) {
+      const wrote = writeSync(file, bytes, offset, bytes.length - offset);
+      if (wrote <= 0) throw new Error(`写台账临时文件 ${temporary} 没有写进字节`);
+      offset += wrote;
+    }
+    fsyncSync(file);
+    const open = file;
+    file = null;
+    closeSync(open);
+    renameSync(temporary, path);
+  } catch (error) {
+    if (file !== null) try { closeSync(file); } catch { /* 已关不了，照样清理临时文件 */ }
+    try { unlinkSync(temporary); } catch { /* 没有临时文件可删 */ }
+    throw error;
+  }
+  const folder = openSync(dirname(path), 'r');
+  try { fsyncSync(folder); } finally { closeSync(folder); }
+}

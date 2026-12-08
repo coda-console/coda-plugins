@@ -59,11 +59,59 @@ export const agentArgs = ({ options = {}, ...chosen }) => {
 };
 
 // 流程步骤替运行所属的会话说话（CODA_THREAD_ID），GitHub 插件的 gh 会把它开的 PR 报给「PR 观察」，
-// 进而启动 review 插件的 PR 生命流程。监督开发开的 PR 由流程自己检查、评审、合并，开的时候不带会话，不上报。
-export const openPr = (...args) => {
+// 进而启动 review 插件的 PR 生命流程。监督开发开的 PR 由流程自己检查、评审、合并：凡是动 PR 的 gh（开、改、读、ready）都不带会话，不上报；
+// 其余环境（含 GH_CONFIG_DIR）原样保留。
+export const ownEnv = () => {
   const { CODA_THREAD_ID: _thread, ...env } = process.env;
-  return command('gh', ['pr', 'create', ...args], env);
+  return env;
 };
+export const ghOwn = (...args) => command('gh', args, ownEnv());
+export const openPr = (...args) => ghOwn('pr', 'create', ...args);
+
+// origin 推送到的仓库，按 gh 的叫法：只有不是 github.com 时才带主机。
+export function originRepo() {
+  const at = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(git('remote', 'get-url', 'origin'));
+  if (!at) throw new Error('origin 不是 GitHub 仓库的地址，不知道 PR 开在哪个仓库');
+  const [, host, owner, name] = at;
+  return { owner, name, repo: `${host.toLowerCase() === 'github.com' ? '' : `${host.toLowerCase()}/`}${owner}/${name}` };
+}
+// 本运行已在这个仓库开着的 PR（别的仓库 fork 里同名分支的是别人的）：同仓库、精确的 head 分支、进这个目标分支。
+export function ownPr({ owner, name, repo }, { lane, base }) {
+  const same = (a, b) => a?.toLowerCase() === b.toLowerCase();
+  return JSON.parse(ghOwn('pr', 'list', '-R', repo, '--head', lane, '--base', base, '--state', 'open', '--json', 'headRefName,baseRefName,isCrossRepository,headRepositoryOwner,headRepository,url,number'))
+    .find(pr => !pr.isCrossRepository && same(pr.headRepositoryOwner?.login, owner) && same(pr.headRepository?.name, name) && pr.headRefName === lane && pr.baseRefName === base)?.url ?? '';
+}
+
+// PR 地址：只认标准的 https://<主机>/<owner>/<repo>/pull/<编号>（主机是带点的域名，不接受用户信息、端口、查询参数、片段、末尾斜杠），返回规范地址（主机小写）；其余是 null。
+const LABEL = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?';
+const PR_URL = new RegExp(`^[hH][tT][tT][pP][sS]://((?:${LABEL}\\.)+${LABEL})/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)$`);
+export function parsePrUrl(url) {
+  const at = PR_URL.exec(url ?? '');
+  if (!at || [at[2], at[3]].some(part => part === '.' || part === '..')) return null;
+  const [, , owner, name, number] = at, host = at[1].toLowerCase();
+  if (host.length > 253 || /^\d+$/.test(host.split('.').at(-1))) return null;
+  return { host, owner, name, repo: `${owner}/${name}`, number, url: `https://${host}/${owner}/${name}/pull/${number}` };
+}
+// 读到的 PR 与要的不一样的地方：仓库、编号。
+export function prIdentityProblems(now, url) {
+  const was = parsePrUrl(now.url), want = parsePrUrl(url);
+  return [!was || `${was.host}/${was.repo}`.toLowerCase() !== `${want.host}/${want.repo}`.toLowerCase() ? `仓库 ${now.url}` : '',
+    now.number !== Number(want.number) ? `编号 ${now.number}` : ''].filter(Boolean);
+}
+// 目标分支和提交也要一样。
+export const prProblems = (now, { url, base, head }) => [...prIdentityProblems(now, url),
+  now.baseRefName !== base ? `目标分支 ${now.baseRefName}` : '', now.headRefOid !== head ? `提交 ${now.headRefOid}` : ''].filter(Boolean);
+export function prExpected({ url, base, head }) {
+  const want = parsePrUrl(url);
+  return `应是 ${want.host}/${want.repo}#${want.number}、目标分支 ${base}、提交 ${head}`;
+}
+// 已合并的 PR 必须就是要合的那一个，并有合并提交：返回不符的说明，符合是空串。
+export function mergedProblem(now, expect) {
+  if (now.state === 'CLOSED') return `PR ${expect.url} 已关闭但未合并`;
+  if (now.state !== 'MERGED') return `PR ${expect.url} 没有合并（${now.state}）`;
+  const wrong = [...prProblems(now, expect), now.mergeCommit?.oid ? '' : '没有合并提交'].filter(Boolean);
+  return wrong.length ? `PR ${expect.url} 已合并，但与要合并的不符（${prExpected(expect)}）：${wrong.join('；')}` : '';
+}
 
 // 一次交付的项目检查结果，每个检查一行：审查卡的「项目检查结果」和交给评审者的已有验证是同一段。
 export const checksText = (record, head) => record?.head === head
@@ -144,17 +192,6 @@ export const scopeViolations = ({ required, allowed }, declared, files) => {
 
 // PR 地址里的 host/owner/repo：给 gh 显式 --repo，它就只删除远端分支，不碰本地分支，分离 HEAD 也能用。
 export const repoOf = url => { const { host, pathname } = new URL(url); return `${host}/${pathname.split('/').slice(1, 3).join('/')}`; };
-
-// PR 的终态，合并前先认它，从失败处继续时不重新改一个已经合并的 PR：已合并且 head 一致时返回原合并提交；
-// 已合并但 head 不一致、已关闭未合并时报错；还开着返回 undefined。
-export function mergedCommit(url, head) {
-  const pr = JSON.parse(gh('pr', 'view', url, '--json', 'state,headRefOid,mergeCommit'));
-  if (pr.state === 'MERGED') {
-    if (pr.headRefOid !== head) throw new Error(`PR 已合并，但 head 不一致：预期 ${head}，实际 ${pr.headRefOid}`);
-    return pr.mergeCommit.oid;
-  }
-  if (pr.state === 'CLOSED') throw new Error(`PR 已关闭但未合并：${url}`);
-}
 
 // 合并开着的 PR，返回合并提交。合并命令失败后查一次 PR：仍开着且与 base 冲突时返回 null，交给调用方带反馈回去；
 // 其余失败保留原退出码，不按错误文案判断。head 由 --match-head-commit 校验。

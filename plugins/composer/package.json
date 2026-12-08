@@ -4,7 +4,7 @@
   "displayName": "输入框模式",
   "description": "交接、子会话、! 命令、Ultra 与循环",
   "icon": { "symbol": "character.cursor.ibeam", "color": "blue" },
-  "version": "13.0.2",
+  "version": "14.0.0",
   "categories": [
     "工作流程"
   ],
@@ -13,7 +13,8 @@
   ],
   "uses": {
     "coda/composer@1": ["read"],
-    "coda/thread@1": ["read"]
+    "coda/thread@1": ["read"],
+    "coda/workflow-run@1": ["read"]
   },
   "license": "MIT",
   "repository": {
@@ -32,9 +33,12 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
-    "coda": 62
+    "coda": 65
   },
   "main": "main.mjs",
+  "dependencies": {
+    "@coda-console/protocol": "6.49.0"
+  },
   "activationEvents": [
     "onStartupFinished"
   ],

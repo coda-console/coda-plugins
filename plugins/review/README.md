@@ -19,7 +19,8 @@
 .coda/workflows/simple.bpmn         简易开发
 .coda/workflows/develop-reflect.bpmn    反思开发
 .coda/capabilities/review-commit.bpmn  能力：评审一段提交
-scripts/simple.mjs                  简易开发与反思开发共用的推送、PR 与合并
+scripts/simple.mjs                  简易开发与反思开发共用的推送、PR 与合并；交付成员的核对版本、交付后的确认
+main.mjs                            插件模块：`coda self run`、`coda self pull-request-runs`，只读流程运行记录
 scripts/checks.mjs                  等 GitHub 检查
 scripts/review.mjs                  交叉评审：选评审方、开会话、读结论、写 PR 评论；带参数 commit 时评一段提交
 scripts/base.mjs                    看 base（叠放）
@@ -60,6 +61,8 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 5.0.0 需要 coda 后端支持 Agent 实例引用（[Coda #3285](https://github.com/coda-console/coda/issues/3285)），即插件 API Level 62（清单 `engines.coda: 62`，Level 61 及更早的后端不会装上这一版）：评审方的 `agent` 是实例引用 `coda://agents/<UUID>`，不再传 `coda-agent --agent-target`；按作者会话匹配评审组合时用 `github.event.coda.sessionAgentImpl`（实现 ID），行键照旧写实现 ID；摘要与 PR 评论里的评审方显示实例的名字（`coda resources explain` 的 `title`）。
 
 5.0.1 用户的卡不再强制附言：简易开发和反思开发里设备验收「不行」、批准卡「暂不合并」，以及简易开发「评审三轮没过」的「不改，往下走」「暂不合并」选定即可发送；没写意见也没附截图时反馈只写设备验收不通过，「不改，往下走」没写理由时 PR 和批准卡只写用户决定不改、放行。主 Agent 的任务（处理评审意见选「不改」、填合并后文字等）仍要求备注。「让 Agent 处理评审意见」没写补充要求时写「没有」。
+
+5.1.0 简易开发可作为交付（composer/deliver）的一个成员，需要插件 API Level 65（清单 `engines.coda: 65`）：新输入 `delivery`、`handoffRef`、`handoffHead`（默认都空，空时与以前完全一样）；插件模块 `main.mjs` 用 `coda self` 只读 `coda/workflow-run@1` 记录（清单 `uses`）核对交付运行和查谁在跟着这个 PR。独立运行的补强：已有 PR 先按分支与目标分支查到再沿用，不建第二个；合并前先读 PR，已合并的只读核对，开着的须仓库、编号、目标分支、提交都对得上才执行 `gh pr merge`，不符或已关闭在写入前拒绝；合并后仍复核（含合并提交），异 head 报错停止。
 
 设置按「本目录 > 本机插件设置 > 默认值」取值，目录覆盖适用于该目录所有会话的 PR。同仓库登记为不同目录、不同机器上的目录各自配置；空间批量修改时才一起改。Tag 只决定插件在哪些目录启用，不增加设置层。
 目标分支不支持会话或单次运行覆盖。运行开始时读取设置，新设置不改变正在运行的这一轮；重跑或原地恢复时重新读取。
@@ -216,6 +219,16 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
 7. **合并前检查与 GitHub 检查**：在 PR 的提交上跑一次加入挂点 `premerge` 的流程，再等 GitHub 上的检查都有结果；没通过交回主 Agent。
 8. **批准合并**：卡片上是改动汇报、评审结论、不改的理由、检查结果与 PR。「合并」按 `review.mergeMethod` 合并这个提交，可勾项目里加入挂点 `merged` 的流程（`hook-joiners` 列出，默认由各自声明）与「全部完成后通知 Agent」（默认勾选）；「暂不合并」不强制写原因（有就写），交给主 Agent 跟进。合并时删除运行自己的分支；与目标分支冲突时交回主 Agent 合入、解冲突，再重跑检查、重新批准。其余合并失败让这一步失败。
 9. **合并后的流程**：合并后在合并提交上运行勾了的；它们要的文字卡上没写的先交主 Agent 逐项补写（下文「挂点 merged」）。运行结束时交给发起会话的消息里有输出 `afterMerge`：勾的都成功时是「合并后的流程已全部结束，不用再等：部署：成功；…」（名字是合并卡上勾选项的名字），没有要跑的是「没有运行合并后的流程，没有什么要再等的」，会话据此知道已经全部跑完。有一项没成功时运行失败，错误里写明是哪一项。
+
+### 作为交付的成员
+
+输入 `delivery` 非空时，这条运行是本机进行中的 `composer/deliver` 运行的一个成员（启动时用 `coda self run` 核对，不是就失败）；空时一切照上面，不问 Coda。
+
+- **交上改动**：`handoffRef` 与 `handoffHead` 同时给或同时留空。给了：`handoffHead` 须是 40 位小写十六进制，`handoffRef` 须正是 `refs/heads/delivery/<delivery>/<handoffHead>`；流程 `git fetch origin <handoffRef>`，`FETCH_HEAD` 须等于 `handoffHead`，从这个提交开本运行的 `simple/<运行 ID>`（不用 `branch`、不看会话所在的分支）。没给就照常准备分支。
+- **PR**：开 PR、改 PR 都剔除 `CODA_THREAD_ID`（其余环境，含 `GH_CONFIG_DIR` 与账号包装不变），PR 不属于任何会话，PR 观察不会再起 `pull-request`；开之前先在 `git remote get-url origin` 指向的仓库（与 `git push origin` 一致，不用 `gh` 的默认仓库；查重与 `gh pr create` 都带 `-R`）按 head `simple/<运行 ID>` 与目标分支查本运行已有的 PR，只认同仓库（非 fork）、head 与目标分支都精确对得上的，有就沿用。PR 的目标分支被改成别的时，开 PR 的步骤和「核对版本」先作废这一版（评审、不改的决定、门禁都清掉并存进 `simple.json`）再交回「修改后答复」，写明要先在 GitHub 把它改回原目标分支；改回后答复，重新推送、重跑检查与整个评审，不沿用之前的结论。
+- **门禁的版本**：每次推送记下（目标分支名、目标分支的提交、PR 的提交），项目检查、评审、合并前检查、GitHub 检查之后再向 GitHub 读一遍；任一项变了，这一轮作废：旧的评审、不改的决定、设备验收都不继承，交回主 Agent 合入最新目标分支，推送后全部重跑。评审与不改的决定属于推送时的版本：每次推送（含检查没过后修好重推）都清掉它们，新版本整个重新评审，评审不带上次的结论（`LAST` 空）；只有「评审要求修改」之后的改动，评审次数接着数。
+- **memberReady**：版本没变，且项目里没有别的进行中的 `pull-request` 运行跟着这个 PR（`coda self pull-request-runs` 按项目查，不限会话，项目自己同名流程也算）时，步骤「核对版本」交出 JSON 输出 `memberReady`：`v`（1）、`delivery`、`source`（`simple`）、`runId`、`attempt`（这条运行第几次交出）、`projectId`、`repo`（`主机/所有者/仓库`）、`pr`（`number`、`url`）、`base`、`checkedBase`（门禁时目标分支的提交）、`head`、`lane`（`simple/<运行 ID>`）、`method`（`review.mergeMethod`）、`checks`（`checkRuns`、`premergeRuns`、`githubHead`）。有别的运行跟着时这一步失败，写明那条运行的链接，不取消它。
+- **待交付**：不批准、不合并、不运行合并后的流程，停在「待交付」，只有两个选项：「退回修改」（备注必填，交回「修改后答复」，旧版本的结论清零，重新推送重跑门禁，再交出 `attempt` 加一的 `memberReady`）；「确认已合并」：只读核对 PR 确是 `MERGED`，仓库、编号、目标分支、提交（`memberReady.head`）和合并提交都对得上才结束；还开着且目标分支、它的提交与 head 都仍是交出的版本时说明还没合并，回到「待交付」等交付合并；已关闭、开着但版本已变、或合并的不是交出的那个，就作废这一版的检查与评审，写明原因交回「修改后答复」（同「退回修改」；作废落盘后重放这一步照样交回，不再读已清掉的 `memberReady`）。别的运行跟着这个 PR 时仍失败，绝不 `gh pr merge`。
 
 所有交回主 Agent 修改的（评审意见除外）都是同一张「修改后答复」，写明要改的是什么；答复后从推送重新走。进度存在本次运行的产物 `simple.json` 里。需要支持流程参数 `agent` 类型、`coda:wake` 与 `note="required"` 的 Coda。
 

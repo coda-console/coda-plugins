@@ -52,10 +52,10 @@ for (const name of ['develop', 'deliver']) {
     assert.equal(route('preview-result'), 'after-preview');
     assert.equal(route('device'), 'device-result');
     assert.equal(route('device-result'), 'after-device');
-    const back = name === 'develop' ? 'progress' : 'confirm';
+    const back = name === 'develop' ? 'progress' : 'collect';
     for (const [gateway, result, outcomes] of [
       ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device' }],
-      ['after-device', 'device-result', { device: 'device', [back]: 'acceptance-return', [name === 'develop' ? 'passed' : 'report']: 'acceptance-passed' }],
+      ['after-device', 'device-result', { device: 'device', [back]: 'acceptance-return', passed: 'acceptance-passed' }],
     ]) for (const [value, expected] of Object.entries(outcomes)) {
       assert.equal(route(gateway, { [result]: { route: value } }), expected);
     }
@@ -64,10 +64,10 @@ for (const name of ['develop', 'deliver']) {
       assert.equal(end.$type, 'bpmn:EndEvent');
       assert.deepEqual(values(end).map(v => [v.name, v.value]), [['route', outcome]]);
       assert.equal(route('acceptance-route', { acceptance: { route: outcome } }),
-        outcome === 'return' ? (name === 'develop' ? 'resume' : 'context') : (name === 'develop' ? 'tell-device' : 'report'));
+        outcome === 'return' ? (name === 'develop' ? 'resume' : 'context') : (name === 'develop' ? 'tell-device' : 'sign-next'));
     }
     assert.equal(route('acceptance'), 'acceptance-route');
-    const entry = name === 'develop' ? 'acceptance-needed' : 'integrate-preview';
+    const entry = name === 'develop' ? 'acceptance-needed' : 'acceptance-heads-enter';
     assert.equal(nodes[entry].targetRef, segment, '每轮重新进入段并走占用网关');
     for (const device of ['', 'duo-testbed']) {
       const context = { inputs: { device } };

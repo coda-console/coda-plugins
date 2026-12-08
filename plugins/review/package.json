@@ -4,7 +4,7 @@
   "displayName": "PR 生命流程",
   "description": "PR 从检查、评审到批准合并；简易开发与反思开发",
   "icon": { "symbol": "checkmark.bubble.fill", "color": "purple" },
-  "version": "5.0.1",
+  "version": "5.1.0",
   "categories": [
     "工作流程"
   ],
@@ -12,7 +12,10 @@
     "github"
   ],
   "engines": {
-    "coda": 62
+    "coda": 65
+  },
+  "uses": {
+    "coda/workflow-run@1": ["read"]
   },
   "contributes": {
     "capabilities": [
@@ -176,6 +179,11 @@
   "files": [
     "scripts",
     ".coda",
-    "prompts"
+    "prompts",
+    "main.mjs"
+  ],
+  "main": "main.mjs",
+  "activationEvents": [
+    "onStartupFinished"
   ]
 }

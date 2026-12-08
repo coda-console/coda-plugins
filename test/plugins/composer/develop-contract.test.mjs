@@ -49,16 +49,17 @@ const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--bo
 calls.push({ args, body, thread: process.env.CODA_THREAD_ID ?? null }); writeFileSync(join(root, 'gh-calls'), JSON.stringify(calls));
 const state = () => JSON.parse(readFileSync(join(process.env.CODA_ARTIFACTS, 'develop.json'), 'utf8'));
 if (args[0] === 'repo') console.log('main');
-else if (args[1] === 'list') { if (process.env.OPEN_PR) console.log(process.env.OPEN_PR); }
+else if (args[1] === 'list') console.log(process.env.OPEN_PR ? JSON.stringify([{ url: process.env.OPEN_PR, number: 1, headRefName: 'req/run-1', baseRefName: 'main', isCrossRepository: false, headRepositoryOwner: { login: 'example' }, headRepository: { name: 'fixture' } }]) : '[]');
 else if (args[1] === 'create') console.log('${PR}');
 else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { process.stderr.write(process.env.MERGE_STDERR || ''); process.exit(Number(process.env.MERGE_EXIT)); } }
-else if (args[1] === 'view' && args.includes('headRefOid,statusCheckRollup')) {
-  console.log(JSON.stringify({ headRefOid: process.env.PR_HEAD || state().head, statusCheckRollup: [{}] }));
-  process.exit(Number(process.env.CHECKS_QUERY_EXIT || 0));
+else if (args[1] === 'view' && args.includes('--jq')) console.log('f'.repeat(40));
+else if (args[1] === 'view') {
+  const env = process.env, s = state();
+  const remote = ref => require('node:child_process').execFileSync('git', ['ls-remote', 'origin', ref], { encoding: 'utf8' }).split('\t')[0];
+  console.log(JSON.stringify({ state: env.PR_STATE || 'OPEN', mergeable: env.PR_MERGEABLE || 'MERGEABLE', mergeCommit: { oid: 'f'.repeat(40) }, number: 1, url: '${PR}',
+    baseRefName: s.base, baseRefOid: remote(s.base), headRefOid: env.PR_HEAD || s.head, statusCheckRollup: [{}] }));
+  process.exit(Number(env.CHECKS_QUERY_EXIT || 0));
 }
-else if (args[1] === 'view' && (args.includes('state,headRefOid,mergeCommit') || args.includes('state,mergeable')))
-  console.log(JSON.stringify({ state: process.env.PR_STATE || 'OPEN', mergeable: process.env.PR_MERGEABLE || 'MERGEABLE', headRefOid: process.env.PR_HEAD || state().head, mergeCommit: { oid: 'f'.repeat(40) } }));
-else if (args[1] === 'view') console.log('f'.repeat(40));
 else if (args[1] === 'checks') {
   process.stdout.write(process.env.CHECKS_STDOUT || 'checks passed\n');
   process.stderr.write(process.env.CHECKS_STDERR || '');
@@ -67,6 +68,14 @@ else if (args[1] === 'checks') {
 `);
   chmodSync(gh, 0o755);
   writeFileSync(join(root, 'gh-calls'), '[]');
+  // git：系统的，只有 origin 的地址是 GitHub 上的仓库（推送照样去临时的那个）。
+  writeFileSync(join(bin, 'git'), `#!${process.execPath}\n` + String.raw`
+const { existsSync } = require('node:fs'), args = process.argv.slice(2);
+if (args.join(' ') === 'remote get-url origin') { console.log('https://github.com/example/fixture.git'); process.exit(0); }
+const real = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
+process.exit(require('node:child_process').spawnSync(real, args, { stdio: 'inherit' }).status ?? 1);
+`);
+  chmodSync(join(bin, 'git'), 0o755);
   const state = () => JSON.parse(readFileSync(join(artifacts, 'develop.json'), 'utf8'));
   const calls = () => JSON.parse(readFileSync(join(root, 'gh-calls'), 'utf8'));
   const run = (action, extra = {}, expected = 0) => {
@@ -208,8 +217,6 @@ const DIFFERENT = {
   'approval-result': '多传 AUTO、CONTRACT：自动合并合成答复、核对 hooks 白名单',
   'merged-only': '条件里没有需求交付的特例，只看 only 是否为空',
   fill: '说明按自动合并与人工批准分两种写法',
-  'done-none': 'notify 表达式没有需求交付的分支',
-  done: 'notify 表达式没有需求交付的分支',
 };
 const elementsOf = async name => {
   const { elements } = await definition(readFileSync(workflowUrl(name), 'utf8'), name);
@@ -901,9 +908,9 @@ test('没有 CONTRACT 时脚本与监督开发一样：状态里没有契约模�
   assert.deepEqual(Object.keys(f.state()).sort(), ['again', 'base', 'branch', 'feedback', 'goal', 'report', 'title'], '勾了 escalate 也不记');
   f.run('sync-base', { FIXER: 'true' });
   const pr = f.run('pr').outputs;
-  assert.deepEqual(Object.keys(pr).sort(), ['base', 'branch', 'checked', 'head', 'summary', 'task', 'url']);
+  assert.deepEqual(Object.keys(pr).sort(), ['base', 'branch', 'checked', 'head', 'route', 'summary', 'task', 'url']);
   f.run('checks-passed', { RUNS });
-  assert.deepEqual(f.state().checks, { head: pr.head, runs: JSON.parse(RUNS) });
+  assert.deepEqual(f.state().checks, { head: pr.head, runs: JSON.parse(RUNS), base: pr.base }, '监督开发还记下目标分支的提交');
   assert.equal(f.run('pr').outputs.checked, 'true', '按 head 复用');
   assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true');
   f.run('overall-reviewed', reviewed([]));
@@ -989,4 +996,19 @@ test('假宿主走一遍契约开发加自动合并加空白名单：同样不�
   assert.ok(f.calls().some(c => c.args[1] === 'merge'), '照常合并');
   assert.equal(values(nodes['done-none']).find(v => v.name === 'afterMerge').value, '没有运行合并后的流程，没有什么要再等的');
   assert.equal(nodes['done-none'].status, '已完成，没有要跑的合并后流程');
+});
+
+test('契约开发不记目标分支的提交：流程里没传 CONTRACT 的步骤（GitHub 检查、检查失败出口）也不核对版本、不作废', t => {
+  const f = fixture(t);
+  f.run('branch', { CONTRACT, REVIEWER: 'true' }); change(f, () => put(f, 'docs/a.md', 'a'));
+  const pr = submitContract(f);
+  f.run('checks-passed', { RUNS, CONTRACT });
+  f.run('overall-reviewed', reviewed([]));
+  f.git('fetch', '-q', 'origin', 'main'); f.git('switch', '-q', '--detach', 'FETCH_HEAD'); put(f, 'moved', 'm'); f.git('add', '-A'); f.git('commit', '-qm', 'main moved'); f.git('push', '-q', 'origin', 'HEAD:refs/heads/main');
+  assert.equal(f.state().baseCommit, undefined);
+  assert.deepEqual(f.run('github-checks').outputs, {}, '不输出版本核对的路由');
+  f.run('check-failed', { STEP: '合并前检查' });
+  assert.ok(f.state().checks && f.state().overall, '检查、整体评审照旧');
+  assert.doesNotMatch(f.reason(), /同时|PR 的/);
+  assert.equal(pr.head, f.state().head);
 });

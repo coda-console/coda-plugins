@@ -1,7 +1,34 @@
 // 模式只补充发出的一条；参数、预设、发送计数和去向执行由 Coda 维护。
 import { OFF, on } from './ultra.mjs';
 
+// 流程脚本经 `coda self <名字> <JSON>` 问宿主的三件事（只读 `coda/workflow-run@1` 记录，脚本不碰数据库）：
+// 运行不存在是答案（{ found: false }，比如登记时输错了 ID）；宿主暂不可用、通信异常照样抛错，让步骤失败、可重试。
+const RUN = 'coda/workflow-run@1', ENDED = ['succeeded', 'failed', 'cancelled'];
+
 export async function activate(coda) {
+  const answers = [
+    // 一条运行：来自哪个项目、哪个提供者、是不是本机的，以及原样的 spec 与 status（已完成作业的输出、当前节点都在 status 里）。
+    coda.self.handle('run', async ({ run } = {}) => {
+      if (typeof run !== 'string' || !run) throw new Error('需要 run');
+      const found = await coda.get({ kind: RUN, id: run });
+      if (!found) return { found: false };
+      const { spec, status } = found;
+      return { id: found.id, local: found.local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status };
+    }),
+    // 项目里还没结束、跟着这个 PR 的运行：任何提供者（插件的或项目自己同名的）的流程 `pull-request`，按小写地址认，不限会话。
+    coda.self.handle('pull-request-runs', async ({ project, url } = {}) => {
+      if (typeof project !== 'string' || !project || typeof url !== 'string' || !url) throw new Error('需要 project 与 url');
+      const key = url.toLowerCase();
+      return { runs: (await coda.list(RUN, { scope: 'local' }))
+        .filter(({ spec, status }) => spec.project === project && spec.workflow === 'pull-request' && spec.key === key && !ENDED.includes(status.state))
+        .map(({ id, spec, status }) => ({ id, plugin: spec.plugin ?? null, state: status.state })) };
+    }),
+    // 一条运行里一个节点这一轮的实例（时间正序，最新在最后）：各自的 executionId、state、error 与 called 子运行（coda/workflow-run@1 的 history，只读）。
+    coda.self.handle('node-history', async ({ run, node } = {}) => {
+      if (typeof run !== 'string' || !run || typeof node !== 'string' || !node) throw new Error('需要 run 与 node');
+      return { instances: (await coda.query({ kind: RUN, id: run }, 'history', { node })).instances };
+    }),
+  ];
   const register = (id, handler) => coda.protocols.register('coda/submission@1', id, ({ spec }) => {
     const mode = spec.modes.find(mode => mode.mode === `composer/${id}`);
     return mode ? handler(spec, mode) : null;
@@ -88,5 +115,5 @@ export async function activate(coda) {
     await give(thread, state);
   });
   replayed = true;
-  return { dispose() { composers.dispose(); threads.dispose(); } };
+  return { dispose() { composers.dispose(); threads.dispose(); for (const answer of answers) answer.dispose(); } };
 }
