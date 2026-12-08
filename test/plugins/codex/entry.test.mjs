@@ -34,6 +34,7 @@ test('subagents and background commands are waits; a continued subagent is a new
   const waits = new CodexWaits();
   waits.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/', mcpServers: [] } });
   waits.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: 'root' } });
+  // No turn of Coda's is going, so the command is told as not awaited.
   const said = [
     update('root', { sessionUpdate: 'subagent_spawned', subagentSessionId: 'child', name: '检查', task: '检查目录', capabilities: {} }),
     update('child', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '在查' } }),
@@ -52,7 +53,7 @@ test('subagents and background commands are waits; a continued subagent is a new
     { sessionId: 'root', waitId: 'child', state: 'done' },
     { sessionId: 'root', waitId: 'child:generation:2', kind: 'subagent', state: 'waiting', title: '检查', detail: '再查', childSessionId: 'child', stoppable: false },
     { sessionId: 'root', waitId: 'child:generation:2', state: 'failed' },
-    { sessionId: 'root', waitId: 'cmd', kind: 'task', state: 'waiting', title: 'npm test', stoppable: true, toolCallId: 'cmd' },
+    { sessionId: 'root', waitId: 'cmd', kind: 'task', state: 'waiting', title: 'npm test', stoppable: true, awaited: false, toolCallId: 'cmd' },
     { sessionId: 'root', waitId: 'cmd', state: 'cancelled' },
   ]);
   // Nothing of AIR reaches Coda, and every session it names is the one Coda knows.
