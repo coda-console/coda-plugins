@@ -115,7 +115,7 @@ listenGestures({
   // The menu: a right click or two fingers, or (with no right click on a phone) a long press. On the ball she comes out to it.
   two: hands(toggleMenu),
   long: hands(toggleMenu),
-  drag: { start: hands(p => { menu = false; drag.start(p); }), move: hands(p => drag.move(p)), end: hands(p => drag.end(p)) },
+  drag: { start: hands(p => { menu = false; drag.start(p); }), move: hands(p => drag.move(p)), end: p => { settle(); drag.end(p); kick(true); } },
 });
 $('bubble').addEventListener('click', openWaiting);
 $('to-ball').addEventListener('click', hands(() => { menu = false; curl(pet, true, desk()); }));

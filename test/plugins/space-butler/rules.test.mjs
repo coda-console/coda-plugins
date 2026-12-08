@@ -1715,6 +1715,23 @@ test('拖动指针：用宿主确认的原点锚定，之后只用屏幕坐标�
   assert.deepEqual(t.move({ x: 5, y: 6, screenX: 1, screenY: 2 }, origin), pointerOf(origin, { x: 5, y: 6 }), '没有锚点（没开始或已结束）：用窗口原点');
 });
 
+test('拖动手势：拖在屏缝上时重读屏幕列表（holding）不做单屏 fit，角色不横跳；松手 settle 才收进目标屏', () => {
+  const screens = LAYOUTS.并排, boot = startup();
+  boot.read(structuredClone(screens), { x: 628, y: 472, width: 144, height: 136 });
+  const drag = createDrag({ boot, origin: () => ({ x: 0, y: 0 }) });
+  drag.start({ x: boot.butler.x, y: boot.butler.foot, screenX: boot.butler.x, screenY: boot.butler.foot });
+  drag.move({ x: 1440, y: 500, screenX: 1440, screenY: 500 });
+  assert.equal(boot.butler.x, 1440, '拖到屏缝');
+  assert.equal(boot.read(structuredClone(screens), null, { holding: drag.holding }), 'fit');
+  assert.equal(boot.butler.x, 1440, '拖着重读屏幕列表：指针没动，角色不横跳');
+  drag.move({ x: 1440, y: 500, screenX: 1440, screenY: 500 });
+  assert.equal(boot.butler.x, 1440);
+  drag.end({ x: 1440, y: 500, screenX: 1440, screenY: 500 });
+  const right = screens[1].visible;
+  assert.ok(boot.butler.x >= right.x + SIZE / 2 && boot.butler.x <= right.x + right.width - SIZE / 2, '松手后收进目标屏');
+  assert.equal(boot.read(structuredClone(screens)), 'fit');
+});
+
 test('拖动手势：宿主窗口异步移动时指针不错配；旧做法（页内坐标加没回包的旧窗口原点）会错配', () => {
   const screens = [frameOf(0, 0, 1440, 825, true)], boot = startup(), win = { x: 628, y: 472 };
   boot.read(structuredClone(screens), { x: 628, y: 472, width: 144, height: 136 });

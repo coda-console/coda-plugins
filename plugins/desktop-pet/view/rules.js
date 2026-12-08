@@ -299,14 +299,14 @@ export function createDrag({ pet, screens, origin, now = () => performance.now()
 /**
  * After a frame, how long till the next one (milliseconds): 0 is the next animation frame, Infinity is until something wakes the page (the user, Coda's news,
  * the screens, a refused request's retry, the page shown again). `pending` is a `place` in flight, `retry` how long a refused request waits.
- * Moving, falling, squashed back to shape, happy, held, or placing is drawn all the time; standing still, it is the next change in what is drawn:
+ * Moving, falling (also the fall pose on the ground, which the next step ends), squashed back to shape, happy, held, or placing is drawn all the time; standing still, it is the next change in what is drawn:
  * her blink, the next picture of a pose (none under `reduced` motion), what she does next, falling asleep, tucking away.
  */
 export function frameDelay(pet, world, desk, { hidden = false, reduced = false, pending = false, retry = Infinity } = {}) {
   if (hidden) return Infinity;
   if (pending || pet.held) return 0;
   if (pet.ball) return retry;
-  if (pet.foot < ground(desk) - 0.5 || pet.vy < 0 || pet.squash > 0 || pet.happy > 0 || pet.state === 'walk') return 0;
+  if (pet.foot < ground(desk) - 0.5 || pet.vy < 0 || pet.squash > 0 || pet.happy > 0 || pet.state === 'walk' || pet.state === 'fall') return 0;
   let ahead = Infinity;
   const at = tick => { ahead = Math.min(ahead, Math.max(1, tick - pet.tick)); };
   const age = pet.tick - pet.since, name = pose(pet, desk);

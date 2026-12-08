@@ -479,6 +479,24 @@ test('the frame loop sleeps, a refused layout wakes it after the backoff and is 
   assert.equal(calls.length, 3, 'other surfaces go at once');
 });
 
+test('on a 120 Hz screen, set down on the ground at no speed (let go or pointercancel), she does not sleep in the fall pose: the next frame lands her idle, even under reduced motion', () => {
+  for (const cancelled of [false, true]) for (const reduced of [false, true]) {
+    const pet = run(createPet(desk), 10), clock = ticker();
+    for (let i = clock.frames(pet, 0); i > 0; i--) step(pet, idle, desk, reduced);          // the frame at 0 ms
+    const drag = createDrag({ pet, screens: () => [screenAt(desk, true)], origin: () => ({ x: 0, y: 0 }), now: () => 3 });
+    drag.start({ x: pet.x, y: pet.foot - 60 });
+    drag.end({ cancelled });                                                                // 3 ms: set down where she stood
+    assert.equal(pet.state, 'fall');
+    let wait = frameDelay(pet, idle, desk, { reduced });
+    assert.notEqual(wait, Infinity, `${cancelled ? 'cancelled' : 'let go'}, reduced ${reduced}: the fall pose is not slept on`);
+    for (let t = 8; t <= 40 && wait !== Infinity; t += 8) {                                 // 8 ms a frame: the first is not a whole 16.6 ms step yet
+      for (let i = clock.frames(pet, t); i > 0; i--) step(pet, idle, desk, reduced);
+      wait = frameDelay(pet, idle, desk, { reduced });
+    }
+    assert.equal(pet.state, 'idle', 'landed');
+  }
+});
+
 // MARK: what the review found
 
 test('after sleeping past the tuck time, a tap unfurls her and she stays out: the time slept is lived before the tap is written into her', () => {

@@ -45,14 +45,14 @@ async function readScreens() {
   homeRect ??= await home;
   let list = null;
   try { list = await coda.screens(); } catch { /* 失败：交给 boot 沿用上一份 */ }
-  if (boot.read(list, homeRect) === 'start') start();
+  if (boot.read(list, homeRect, { holding: drag.holding }) === 'start') start();
   wake();
 }
 // 宿主的 screens 事件（只在浮窗里发）：屏幕变了或窗口被挪了发一次，载荷 `{ screens, frame }`，frame 是窗口现在的矩形（宿主夹过、挪过的也在里面）。
 async function onScreens(report) {
   homeRect ??= (await home) ?? (isRect(report?.frame) ? report.frame : null);               // 首次放置的屏要按窗口一开始的位置选：事件先于 place({}) 的回包到时也等它
   if (isRect(report?.frame)) queue.absorb(report.frame);
-  if (boot.read(report?.screens, homeRect) === 'start') start();
+  if (boot.read(report?.screens, homeRect, { holding: drag.holding }) === 'start') start();
   wake();
 }
 

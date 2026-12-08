@@ -742,6 +742,7 @@ export function frameDelay({ hidden = false, holding = false, waving = false, pe
 /**
  * 页面启动与屏幕列表：角色、帧循环（也就是几何提交）与手势都等第一次拿到非空屏幕列表才有；在那之前宿主的窗口原样不动，不按 FALLBACK_VISIBLE 提交任何几何，页面里只有首帧那一张。
  * `read(list, home)` 是一次 screens() 回包：`list` 为屏幕列表（可能为空），失败为 null；`home` 是宿主窗口此刻的矩形（读不到为 null）。空列表或失败沿用上一份有效的，返回 'keep'；
+ * `holding`（正在拖）时只更新列表，不做单屏 fit（角色此刻可能正压在屏缝上，单屏收拢会让它在指针没动时横跳），留给松手的 settle，拖动中的外包盒夹取由 carry 负责。
  * 第一次拿到非空列表就创建角色，返回 'start'（页面这时开帧循环）：Mac 上站在窗口所在的屏、靠近窗口的位置（没有 `home` 就是主屏右下），iPhone 一开始探头在右边；之后的把角色夹回当前屏的可见区，返回 'fit'。
  * screens() 迟迟不回就一直停在启动期间，不设超时，等轮询或唤醒重读。
  * `booting` 为还在启动期间（首帧那一张随配置、预载重画）；`screens`、`butler`、`desk` 是此刻沿用的屏幕列表、角色（启动前为 null）与角色所在屏的可见区。
@@ -755,10 +756,10 @@ export function startup({ phone = false } = {}) {
     get screens() { return screens; },
     get butler() { return butler; },
     get desk() { return pickVisible(screens, butler); },
-    read(list, home = null) {
+    read(list, home = null, { holding = false } = {}) {
       if (!list?.length) return 'keep';
       screens = list;
-      if (butler) { fit(butler, pickVisible(screens, butler)); return 'fit'; }
+      if (butler) { if (!holding) fit(butler, pickVisible(screens, butler)); return 'fit'; }
       const visible = firstScreen(home, screens);
       butler = createButler(visible, { phone, near: home && standOf(home, visible) });
       return 'start';
