@@ -1,12 +1,11 @@
 // 空间管家的浮窗：平时只有角色与一个极小的待签红点。轻点在 Mac 上开头顶的输入框、在 iPhone 上直达原生草稿页；长按或右键是菜单；
 // 拖到左右边缘就贴边探头。几何、姿态与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject）。
 // 点击只落在角色与头顶那块上（`layout({ surfaces })`），别处穿过去。
-import { frameLoop } from 'coda-view://lib/v1/loop.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
 import { listNodes } from './list.js';
-import { SIZE, badgeAt, spriteState, spriteLoader, firstPaint, configArrived, startup, settle, carry, tuck, untuck, panelWidth, prepareFlow, rereadsScreens,
-  tapAction, draftTarget, isSubmit, canRestore, isRestore, inputFocus, badgeOf, geometryQueue, paint, dragTarget, pointerOf, isRect } from './rules.js';
+import { SIZE, badgeAt, spriteState, spriteLoader, firstPaint, configArrived, startup, tuck, untuck, panelWidth, prepareFlow, rereadsScreens,
+  tapAction, draftTarget, isSubmit, canRestore, isRestore, inputFocus, badgeOf, geometryQueue, paint, createDrag, poseTarget, poseSettled, frameDelay, FRAME_MS, isRect } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
 const $ = id => document.getElementById(id);
@@ -20,13 +19,13 @@ const sprites = spriteLoader({
   load: path => new Promise((resolve, reject) => { const img = new Image(); img.onload = resolve; img.onerror = () => reject(new Error(path)); img.src = path; }),
   show: src => sprite.setAttribute('src', src),
   now: () => performance.now(),
-  settled: () => { if (boot.booting) paintFirst(); },                                  // 启动期间没有帧循环：预载一落定就把图换上去
+  settled: () => { if (boot.booting) paintFirst(); wake(); },                          // 启动期间没有帧循环：预载一落定就把图换上去；之后唤醒帧循环换图
 });
 sprite.addEventListener('load', () => sprites.shown(sprite.getAttribute('src')));
-sprite.addEventListener('error', () => sprites.error(sprite.getAttribute('src')));
+sprite.addEventListener('error', () => { sprites.error(sprite.getAttribute('src')); wake(); });
 
 let world = { agent: null, character: null, project: null, pendingCount: null, threads: [], working: false };
-let tick = 0, waveUntil = 0;
+let tick = 0, waveUntil = 0, started = false, raf = 0, timer = 0, tickAt = null;   // 帧循环：开了没有、排着的 rAF 与 setTimeout、上次推进 tick 的时刻
 let pose = null, schedule = null, depth, origin = null, lastFrame = null;  // 姿态、小动作的时间表、探头深度与窗口原点：每帧交给 rules.js 的 paint，再拿回下一帧的
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const ui = { panel: null, text: '', busy: false, error: null, force: false, reused: false, settingsOpen: false };
@@ -46,7 +45,15 @@ async function readScreens() {
   homeRect ??= await home;
   let list = null;
   try { list = await coda.screens(); } catch { /* 失败：交给 boot 沿用上一份 */ }
-  if (boot.read(list, homeRect) === 'start') start();
+  if (boot.read(list, homeRect, { holding: drag.holding }) === 'start') start();
+  wake();
+}
+// 宿主的 screens 事件（只在浮窗里发）：屏幕变了或窗口被挪了发一次，载荷 `{ screens, frame }`，frame 是窗口现在的矩形（宿主夹过、挪过的也在里面）。
+async function onScreens(report) {
+  homeRect ??= (await home) ?? (isRect(report?.frame) ? report.frame : null);               // 首次放置的屏要按窗口一开始的位置选：事件先于 place({}) 的回包到时也等它
+  if (isRect(report?.frame)) queue.absorb(report.frame);
+  if (boot.read(report?.screens, homeRect, { holding: drag.holding }) === 'start') start();
+  wake();
 }
 
 // MARK: 头顶那块
@@ -63,7 +70,7 @@ function renderPanel() {
     if (key !== listKey) { listKey = key; $('list').replaceChildren(...nodes); }
   } else listKey = '';
   if (panel === 'input') fitText();
-  measure = true;
+  measure = true; wake();
 }
 
 function fitText() {
@@ -78,7 +85,7 @@ function fitText() {
 function restore() {
   const ta = $('text');
   ta.value = lastSubmitted;
-  fitText(); measure = true;
+  fitText(); measure = true; wake();
   ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 
@@ -88,7 +95,8 @@ const close = () => { if (ui.panel) { ui.panel = null; renderPanel(); } };
 
 // MARK: 画与提交
 
-const queue = geometryQueue({ place: rect => coda.place(rect), layout: layout => coda.layout(layout), view: () => ({ width: innerWidth, height: innerHeight }) });
+const queue = geometryQueue({ place: rect => coda.place(rect), layout: layout => coda.layout(layout), view: () => ({ width: innerWidth, height: innerHeight }),
+  onLayoutRetry: delay => setTimeout(wake, delay) });                   // 命中区域或 place 被拒绝时页面可能已睡着：按退避时间单次唤醒
 
 function draw() {
   const butler = boot.butler, d = desk(), panel = ui.panel && !butler.tucked ? ui.panel : null;
@@ -102,7 +110,7 @@ function draw() {
   const now = performance.now(), dt = lastFrame === null ? 0 : (now - lastFrame) / 1000;
   lastFrame = now;
   const drawn = paint({ sprites, queue, butler, visible: d, panelHeight: panel ? natural : 0, character, state, tick,
-    motion: { pose, schedule, depth, origin, now, dt, reduced: calm.matches, holding: Boolean(hold), random: Math.random } });
+    motion: { pose, schedule, depth, origin, now, dt, reduced: calm.matches, holding: drag.holding, random: Math.random } });
   const { at } = drawn;
   ({ pose, schedule, depth, origin } = drawn);
   const me = $('butler'), badgeStyle = $('badge').style, badge = badgeOf(world.pendingCount);
@@ -126,12 +134,12 @@ function draw() {
 
 // MARK: 用户的手
 
-// 指针在屏幕上的位置：宿主确认过的实际窗口原点加页面里的点（不读 WebKit 的屏幕坐标，它与宿主的 Y 基准不同）。
-const screenPoint = p => pointerOf(queue.actual ?? homeRect ?? { x: 0, y: 0 }, p);
-const wave = () => { waveUntil = tick + WAVE; };
+// 拖动：指针的屏幕位置由按下时宿主确认的窗口原点加 WebKit 屏幕坐标的增量算出（与窗口异步移动无关，见 rules.js 的 pointerTracker）；窗口原点没有时用启动时读到的。
+const drag = createDrag({ boot, origin: () => queue.actual ?? homeRect ?? { x: 0, y: 0 } });
+const wave = () => { sync(); waveUntil = tick + WAVE; wake(); };
 const warn = error => console.warn(error?.message ?? error);
 
-let fromPanel = false, hold = null, pointer = null;
+let fromPanel = false;
 document.addEventListener('pointerdown', event => { fromPanel = Boolean(event.target.closest?.('#panel')); }, true);
 
 async function submit() {
@@ -161,7 +169,7 @@ const menu = () => {
   if (ui.panel === 'menu') close(); else open('menu');
 };
 
-$('text').addEventListener('input', () => { fitText(); measure = true; });
+$('text').addEventListener('input', () => { fitText(); measure = true; wake(); });
 $('text').addEventListener('keydown', event => {
   if (event.key === 'Escape') { close(); return; }
   if (isRestore(event, $('text').value, lastSubmitted)) { event.preventDefault(); restore(); return; }
@@ -212,31 +220,53 @@ bridge.on('state', message => {
   if (ui.panel === 'prepare' && world.project?.status === 'ready') close();
   else if (ui.panel === 'candidates' && world.project?.status !== 'ambiguous') close();
   else renderPanel();
+  wake();
 });
 bridge.on('prepared', message => preparing.reply(message));
 bridge.on('close', () => coda.close());
-// 宿主还没有屏幕变化的事件：这里先靠 3 秒轮询加 focus、pageshow、visibilitychange 兜底，有了事件再接进来。
-setInterval(readScreens, 3000);
+// 屏幕与窗口位置的变化靠宿主的 screens 事件；旧宿主没有 `on` 或不发事件时，3 秒轮询兜底。订阅了就放慢成 30 秒，页面隐藏时不读。focus、pageshow、visibilitychange 照旧立刻重读。
+const subscribed = typeof coda.on === 'function';
+coda.on?.('screens', onScreens);
+setInterval(() => { if (!document.hidden) readScreens(); }, subscribed ? 30000 : 3000);
 for (const name of ['focus', 'pageshow', 'visibilitychange']) {
-  addEventListener(name, () => { if (rereadsScreens(name, document.visibilityState)) readScreens(); });
+  addEventListener(name, () => { if (rereadsScreens(name, document.visibilityState)) readScreens(); wake(); });
 }
+for (const name of ['pointerdown', 'pointermove', 'keydown']) addEventListener(name, () => { if (name !== 'pointermove') queue.nudge(); wake(); }, true);   // 用户一动就唤醒重画；按下或按键时被拒绝的 place 不等退避
+addEventListener('resize', () => wake());
+calm.addEventListener?.('change', () => wake());
 // 手势与帧循环：启动（第一次拿到非空屏幕列表）时才有。启动前按下的那一次还没有监听，不会到启动后才松手触发轻点或长按。
 function start() {
   listenGestures(boot.gestures({
     tap, two: menu, long: menu,
     drag: {
-      start(p) {
-        if (fromPanel) return;
-        const butler = boot.butler, s = screenPoint(p);
-        close();
-        pointer = s;
-        if (butler.tucked) { butler.x = s.x; butler.tucked = null; hold = { dx: 0, dy: s.y - butler.foot }; } else hold = { dx: s.x - butler.x, dy: s.y - butler.foot };
-      },
-      move(p) { if (hold) { pointer = screenPoint(p); carry(boot.butler, hold, pointer, dragTarget(pointer, hold, boot.screens)); } },
-      end() { if (hold) { settle(boot.butler, dragTarget(pointer, hold, boot.screens)); hold = null; } },
+      start(p) { if (fromPanel) return; close(); drag.start(p); wake(); },
+      move(p) { drag.move(p); wake(); },
+      end(p) { drag.end(p); wake(); },
     },
   }), { longMs: 450 });
-  frameLoop(() => { tick += 1; draw(); });
+  started = true;
+  wake();
+}
+
+// 帧循环：画完一帧按 rules.js 的 frameDelay 决定下一次——连续动画用 rAF，只有慢变化用一次 setTimeout，静止、收起已稳态、页面隐藏就睡着，等 wake() 叫醒。
+function sync(min = 0) {                                                                    // tick 按时间走（60 个一秒），睡过的时间也算上，挥手与换图的节奏不变
+  const at = performance.now();
+  tick += Math.max(min, tickAt === null ? 0 : Math.floor((at - tickAt) / FRAME_MS));
+  tickAt = at;
+}
+function wake() {
+  if (!started || raf) return;
+  clearTimeout(timer); timer = 0;
+  raf = requestAnimationFrame(run);
+}
+function run() {
+  raf = 0; timer = 0;
+  sync(1); draw();
+  const butler = boot.butler, d = desk(), target = poseTarget(butler, d, { now: performance.now(), depth, schedule, reduced: calm.matches, mirror: pose.m });
+  const wait = frameDelay({ hidden: document.hidden, holding: drag.holding, waving: tick < waveUntil, pending: queue.pending, settled: poseSettled(pose, target, Boolean(butler.tucked)),
+    reduced: calm.matches, tucked: Boolean(butler.tucked), state: spriteState({ waiting: world.threads.some(t => t.needsAction), working: world.working }), tick, schedule, now: performance.now(), retry: Math.min(sprites.retry, queue.retry) });
+  if (raf) return;                                                                           // 画的过程中已经被唤醒、排好了下一帧
+  if (wait === 0) raf = requestAnimationFrame(run); else if (wait < Infinity) timer = setTimeout(() => { timer = 0; wake(); }, wait);
 }
 
 // hello 先发，不等屏幕列表；首帧也不等屏幕列表与第一轮 rAF，先摆一张有效的静态图。屏幕列表失败或迟迟不回就一直停在首帧，等轮询或唤醒重读。

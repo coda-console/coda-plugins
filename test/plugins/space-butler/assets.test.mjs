@@ -118,5 +118,5 @@ test('署名、说明与许可文件都在，含原作者与 CC BY 4.0，且全�
   assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://creativecommons.org/licenses/by/4.0/'));
   assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://github.com/springtiger07/codex-chibi-girl-pets'));
   for (const file of ['main.mjs', 'view', 'skills']) assert.ok(manifest.files.includes(file), `${file} 在 files 里`);
-  assert.equal(manifest.version, '0.1.3');
+  assert.equal(manifest.version, '0.1.4');
 });

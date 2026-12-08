@@ -66,7 +66,7 @@ if (!env.CODEX_PATH && usesAccountBridge(env) && env.CODA_PLUGIN_STATE) {
 const version = codexVersion();
 const waits = new CodexWaits({ agentInfo: version ? { name: 'codex', version } : null }), parse = line => { try { return JSON.parse(line); } catch { return null; } };
 const reviews = new CodexReviews(), questions = new CodexQuestions(), unrecognized = new CodexUnrecognized();
-const say = message => process.stdout.write(`${JSON.stringify(message)}\n`);
+const say = message => { for (const each of waits.toCoda(message)) process.stdout.write(`${JSON.stringify(each)}\n`); };
 const toCodex = message => {
   const { agent, coda } = waits.fromCoda(message);
   for (const each of agent) input.write(`${JSON.stringify(each)}\n`);
@@ -82,20 +82,21 @@ listen(line => {
 });
 // The Codex process ended on its own, not as Coda's input closing stops it: the log and the turns waiting on it say how
 // (process-exit.mjs).
-let stopping = false;
+// What codex-acp did not fail itself of the commands in the background is failed before stdout is flushed.
 listenExit(exit => {
-  if (stopping) return;
+  if (waits.stopping) return;
   const message = describeExit(exit);
   process.stderr.write(`${message}\n`);
   for (const each of waits.fail(message)) say(each);
-});
+}, () => { for (const each of waits.endTasks(waits.stopping ? 'cancelled' : 'failed')) say(each); });
 listenUnrecognized(report => { for (const each of unrecognized.report({ ...report, sessionId: report.sessionId ?? waits.root })) say(each); });
 readLines(process.stdin).on('line', line => {
   const message = parse(line);
   if (!message || typeof message !== 'object') return;
+  waits.codaRequest(message);
   unrecognized.fromCoda(message);
   pass(questions.fromCoda(message));
-}).on('close', () => { stopping = true; input.end(); });
+}).on('close', () => { waits.stopping = true; for (const each of waits.endTasks('cancelled')) say(each); input.end(); });
 
 // codex-acp as Node finds it from here (its package names dist/index.js as its main): the plugin's own dependency.
 const adapter = new URL(import.meta.resolve('@agentclientprotocol/codex-acp'));

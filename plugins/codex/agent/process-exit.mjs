@@ -8,11 +8,12 @@
 const before = `.once("exit", () => {
       if (generation !== this.codexProcessGeneration) return;
       void this.finishAllAsyncTasks("failed", "after the Codex process exited");`;
-// Exit only after stdout has flushed the failed background tasks.
+// The tasks codex-acp did not fail are told to the entry (`settled`) before stdout is flushed and the process exits.
 const after = `.once("exit", (code, signal) => {
       if (generation !== this.codexProcessGeneration) return;
       codaProcessExit.exited({ code, signal, stderr: this.getRecentStderr() });
       void this.finishAllAsyncTasks("failed", "after the Codex process exited").finally(() => {
+        codaProcessExit.settled();
         logger.log("Codex process exited; ending the adapter with it");
         process.stdout.write("", () => process.exit(1));
       });`;
@@ -21,9 +22,10 @@ export function followCodexProcessExit(source) {
   return `import * as codaProcessExit from ${JSON.stringify(import.meta.url)};\n${source.replace(/^#![^\n]*\n/, '').replace(before, after)}`;
 }
 
-let heard = () => {};
-export const listenExit = listener => { heard = listener; };
+let heard = () => {}, finished = () => {};
+export const listenExit = (listener, settle = () => {}) => { heard = listener; finished = settle; };
 export const exited = exit => heard(exit);
+export const settled = () => finished();
 // What Coda's turn error and the log say of it: how the Codex process ended, and the last lines it wrote to stderr.
 export function describeExit({ code, signal, stderr }) {
   const tail = stderr.trim().split('\n').slice(-5).join('\n').slice(-1000);
