@@ -1,0 +1,337 @@
+// 观测存储管理页（插件设置浮窗）：只经公开协议 metrics/series@1 读写持有机上的本地时序库——
+// coda.list 找到持有机上的存储记录，coda.query 读 storage / describe 与预演 preview-retention，coda.call 管理 apply-retention / purge-source；没有私有桥。
+// 所有外来文字（来源名、错误）一律走 textContent / DOM API，不拼 HTML。
+import { PURGE_OPTIONS, beforeAt, bytes, count, hoursText, message, percent, range, signed, sourcePoints, span, when } from './format.mjs';
+
+const coda = window.coda;
+const root = document.getElementById('root');
+const SERIES = 'metrics/series@1';
+const DESCRIBE_PAGE = 500;
+const TIERS = [
+  { key: 'raw', field: 'rawRetentionHours', label: '原始点保留（小时）', name: '原始点', unit: '小时' },
+  { key: 'm1', field: 'm1RetentionHours', label: '1 分钟桶保留（小时）', name: '1 分钟桶', unit: '小时' },
+  { key: 'm15', field: 'm15RetentionDays', label: '15 分钟桶保留（天）', name: '15 分钟桶', unit: '天' },
+];
+const FIELDS = TIERS.map(tier => tier.field);
+
+const h = (tag, attrs = {}, ...children) => {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value); else node.setAttribute(key, value === true ? '' : value);
+  }
+  node.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
+  return node;
+};
+
+const fresh = () => ({
+  phase: 'loading', error: null, refreshing: false, recordMachineName: null, machine: null, target: null, storage: null, readAt: null,
+  expanded: new Map(), draft: null, draftVersion: 0, dirty: false, preview: null, retentionOut: null, retentionError: null,
+  confirm: null, purged: new Map(), purgeErrors: new Map(), busy: null,
+});
+let state = fresh();
+let retentionNode = null;
+let generation = 0;
+
+// 每个异步操作发起时就锁定当时的 state（切换持有机会换一个新的）：返回时 s !== state 说明已切机，旧机的回包一律丢弃。
+const read = (s, operation, input = {}) => coda.query(s.target, operation, input, { machine: s.machine.id });
+const write = (s, operation, input) => coda.call(s.target, operation, input, { machine: s.machine.id });
+
+async function load() {
+  const run = ++generation;
+  const machine = coda.machine;
+  if (state.machine?.id !== machine?.id) state = fresh();
+  state.machine = machine;
+  state.refreshing = true;
+  render();
+  try {
+    const records = await coda.list(SERIES, { scope: 'local' }, { machine: machine.id });
+    if (run !== generation) return;
+    const record = records.find(r => r?.id !== undefined);
+    if (!record) throw new Error('这台机器上还没有观测存储记录，插件可能尚未启动');
+    state.target = { kind: SERIES, id: record.id };
+    state.recordMachineName = record.spec?.machineName;
+    const storage = await read(state, 'storage');
+    if (run !== generation) return;
+    state.storage = storage;
+    state.readAt = Date.now();
+    state.error = null;
+    state.phase = 'ready';
+    if (!state.dirty) state.draft = Object.fromEntries(FIELDS.map(field => [field, String(storage.retention[field])]));
+    for (const sourceId of [...state.expanded.keys()]) if (!storage.sources.some(s => s.sourceId === sourceId)) state.expanded.delete(sourceId);
+    state.refreshing = false;
+    render();
+    await Promise.all([...state.expanded.keys()].map(sourceId => loadSeries(sourceId)));
+  } catch (error) {
+    if (run !== generation) return;
+    state.error = message(error);
+    state.phase = state.storage ? 'ready' : 'error';
+    state.refreshing = false; render();
+    return false;
+  }
+  if (run !== generation) return;
+  state.refreshing = false; render();
+  return true;
+}
+
+// 一次一页；还有下一页（cursor）时由「加载更多」按钮接着按游标拉，不静默截断。
+async function loadSeries(sourceId, entry = { series: [], cursor: null, error: null }) {
+  const s = state, current = () => s === state && s.expanded.get(sourceId) === entry;
+  s.expanded.set(sourceId, entry);
+  entry.state = 'loading'; entry.error = null;
+  render();
+  try {
+    const result = await read(s, 'describe', { sourceId, limit: DESCRIBE_PAGE, ...(entry.cursor ? { cursor: entry.cursor } : {}) });
+    if (!current()) return;
+    entry.series.push(...result.series);
+    entry.cursor = result.nextCursor;
+    entry.state = 'ready';
+  } catch (error) {
+    if (!current()) return;
+    Object.assign(entry, { state: 'error', error: message(error) });
+  }
+  render();
+}
+
+const toggle = sourceId => {
+  if (state.expanded.has(sourceId)) { state.expanded.delete(sourceId); render(); } else loadSeries(sourceId);
+};
+
+// ——— 保留期：先预览、再确认 ———
+const draftInput = () => {
+  const input = {};
+  for (const field of FIELDS) {
+    const value = Number(state.draft[field]);
+    if (!Number.isInteger(value) || value < 1) throw new Error('保留期须填正整数');
+    input[field] = value;
+  }
+  return input;
+};
+async function previewRetention() {
+  if (state.busy) return;
+  const s = state;
+  s.retentionError = null; s.retentionOut = null;
+  try {
+    const input = draftInput(), version = s.draftVersion;
+    s.busy = 'preview'; render();
+    const result = await read(s, 'preview-retention', input);
+    if (s !== state) return;
+    s.preview = version === s.draftVersion ? { input, version, result } : null;
+  } catch (error) {
+    if (s !== state) return;
+    s.retentionError = message(error); s.preview = null;
+  }
+  s.busy = null; render();
+}
+async function applyRetention() {
+  const s = state;
+  if (s.busy || !s.preview || s.preview.version !== s.draftVersion) return;
+  const { input, version } = s.preview;
+  s.busy = 'apply'; s.retentionError = null; render();
+  try {
+    const result = await write(s, 'apply-retention', input);
+    if (s !== state) return;
+    s.retentionOut = result;
+    s.preview = null;
+    if (version === s.draftVersion) s.dirty = false;
+  } catch (error) {
+    if (s !== state) return;
+    s.retentionError = message(error);
+  }
+  s.busy = null;
+  await load();
+}
+// 草稿一动，版本就变：之前发出的预览回来时对不上版本即丢弃，已有的预览立刻作废。
+const editDraft = (field, value) => {
+  state.draft[field] = value; state.dirty = true; state.draftVersion++;
+  if (state.preview || state.retentionOut || state.retentionError) { state.preview = null; state.retentionOut = null; state.retentionError = null; drawRetentionOut(); }
+};
+
+// ——— 按来源清理：截止时刻在选定的一刻固定下来，确认后的重发是同一个请求 ———
+const choosePurge = (source, option) => { state.confirm = { sourceId: source.sourceId, option, beforeAt: beforeAt(option, Date.now()) }; state.purgeErrors.delete(source.sourceId); render(); };
+async function purge() {
+  const s = state, { confirm } = s;
+  if (s.busy || !confirm) return;
+  s.busy = 'purge'; s.purgeErrors.delete(confirm.sourceId); render();
+  let report = null;
+  try {
+    const result = await write(s, 'purge-source', { sourceId: confirm.sourceId, beforeAt: confirm.beforeAt });
+    if (s !== state) return;
+    s.confirm = null;
+    report = { result, after: null };
+    s.purged.set(confirm.sourceId, report);
+  } catch (error) {
+    if (s !== state) return;
+    s.purgeErrors.set(confirm.sourceId, message(error));
+  }
+  s.busy = null;
+  // 只有本次清理成功、重读 storage() 也成功、且这份报告仍在显示，才拿最新快照当「清理后」；本次失败的刷新不碰上一次成功的报告；失败时用 purge-source 自己返回的 after，刷新失败的提示由 load 留着。
+  const reread = await load();
+  if (reread && report && s === state && s.purged.get(confirm.sourceId) === report) { report.after = s.storage; render(); }
+}
+
+// ——— 画面 ———
+const note = (kind, ...children) => h('p', { class: `note ${kind}`, role: kind === 'bad' ? 'alert' : null }, ...children);
+const kv = (label, value, extra) => h('div', { class: 'kv' }, h('span', { class: 'secondary' }, label), h('span', { class: `strong ${extra ?? ''}` }, value));
+const copy = text => navigator.clipboard?.writeText(text).catch(() => {});
+const lastWrite = storage => storage.sources.reduce((latest, s) => Math.max(latest, s.lastWriteAt ?? 0), 0);
+
+function header() {
+  const { storage, machine } = state;
+  const name = state.recordMachineName ?? machine.name ?? machine.id;
+  const last = storage ? lastWrite(storage) : 0;
+  return h('header', { class: 'head' },
+    h('div', { class: 'head-top' },
+      h('div', { class: 'head-title' }, h('h1', {}, '观测存储'), h('p', { class: 'where' }, `历史存于 ${name}`)),
+      h('button', { class: 'btn', disabled: state.refreshing || state.busy ? true : null, onclick: () => load() }, state.refreshing ? '读取中…' : '刷新')),
+    storage ? h('div', { class: 'path' },
+      h('code', { class: 'mono selectable path-text' }, storage.path),
+      h('button', { class: 'btn small', onclick: () => copy(storage.path) }, '复制路径')) : null,
+    storage ? h('p', { class: 'secondary meta' }, `最后写入：${last ? when(last) : '尚无写入'}${state.readAt ? ` · 读取于 ${when(state.readAt)}` : ''}`) : null);
+}
+
+function overview() {
+  const { storage } = state, { budget } = storage;
+  const budgeted = storage.dbBytes + storage.walBytes, pct = percent(budgeted, budget.maxBytes);
+  return h('section', { class: 'card' },
+    h('h2', {}, '磁盘占用与预算'),
+    budget.overBudget ? note('bad', `已超出容量预算（${bytes(budget.maxBytes)}）：已无更早的历史可删，新写入暂停。可调低保留期或清理来源释放空间。`) : null,
+    budget.lastError ? note('bad', `最近的存储错误：${budget.lastError}`) : null,
+    h('div', { class: 'total' }, h('span', { class: 'big' }, bytes(storage.totalBytes)), h('span', { class: 'secondary' }, '三个文件合计（主库 + WAL + SHM）')),
+    h('p', { class: 'budget' }, `容量预算 ${pct}%：主库 + WAL ${bytes(budgeted)} / ${bytes(budget.maxBytes)}（SHM 不计入预算）`),
+    h('progress', { class: budget.overBudget ? 'bar over' : 'bar', max: '100', value: String(pct), 'aria-label': '容量预算占用' }),
+    h('div', { class: 'kvs' },
+      kv('主库', bytes(storage.dbBytes)), kv('WAL', bytes(storage.walBytes)), kv('SHM', bytes(storage.shmBytes)),
+      kv('已用页', bytes(storage.usedBytes)), kv('可复用空闲', bytes(storage.reclaimableBytes)),
+      kv('序列数', `${count(budget.seriesCount)} / ${count(budget.maxSeries)}`)),
+    h('p', { class: 'secondary hint' }, '可复用空闲是 SQLite 已释放、会被新数据复用的页，不一定立刻缩小文件。'));
+}
+
+function sources() {
+  const { storage } = state;
+  return h('section', {},
+    h('h2', {}, '采集源', h('span', { class: 'count' }, String(storage.sources.length))),
+    storage.sources.length
+      ? h('ul', { class: 'cards' }, storage.sources.map(sourceCard))
+      : h('p', { class: 'empty' }, '尚无采集源。采集插件发布 metrics/source@1 记录后，这里会列出它们。'));
+}
+
+function sourceCard(source) {
+  const open = state.expanded.get(source.sourceId);
+  const confirm = state.confirm?.sourceId === source.sourceId ? state.confirm : null;
+  const purged = state.purged.get(source.sourceId), failed = state.purgeErrors.get(source.sourceId);
+  const empty = sourcePoints(source) === 0;
+  return h('li', { class: 'card source' },
+    h('div', { class: 'line' }, h('span', { class: 'strong truncate' }, source.sourceName), h('span', { class: 'spacer' }),
+      empty ? h('span', { class: 'tag' }, '尚无样本') : null),
+    h('div', { class: 'mono selectable secondary wrap' }, source.objectId),
+    h('div', { class: 'chips' },
+      h('span', { class: 'tag' }, `${count(source.seriesCount)} 条序列`),
+      h('span', { class: 'tag' }, `原始 ${count(source.rawPoints)}`), h('span', { class: 'tag' }, `1 分钟 ${count(source.m1Buckets)}`), h('span', { class: 'tag' }, `15 分钟 ${count(source.m15Buckets)}`),
+      h('span', { class: 'tag' }, `估算 ${bytes(source.estimatedBytes)}`)),
+    h('div', { class: 'kvs one' },
+      kv('可查区间', range(source.earliestAt, source.latestAt)),
+      kv('最后写入', source.lastWriteAt ? when(source.lastWriteAt) : '尚无写入')),
+    source.lastError ? note('bad', `来源错误：${source.lastError}`) : null,
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn small', onclick: () => toggle(source.sourceId) }, open ? '收起序列' : '展开序列'),
+      PURGE_OPTIONS.map(option => h('button', { class: 'btn small danger', disabled: state.busy ? true : null, onclick: () => choosePurge(source, option) }, option.label))),
+    open ? seriesList(source.sourceId, open) : null,
+    confirm ? h('div', { class: 'confirm' },
+      h('p', {}, confirm.option.id === 'all'
+        ? `将清除「${source.sourceName}」截止 ${when(confirm.beforeAt)} 之前的全部历史。`
+        : `将清除「${source.sourceName}」${when(confirm.beforeAt)} 之前的历史。`),
+      h('p', { class: 'secondary' }, '截止时刻已固定，失败后重试不会多删；跨截止的整桶会保留，清除不可恢复。'),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn small danger-solid', disabled: state.busy ? true : null, onclick: purge }, state.busy === 'purge' ? '清理中…' : '确认清理'),
+        h('button', { class: 'btn small', disabled: state.busy ? true : null, onclick: () => { state.confirm = null; render(); } }, '取消'))) : null,
+    failed ? note('bad', `清理失败：${failed}。清理按固定截止时刻幂等，可点「确认清理」重试。`) : null,
+    purged ? purgeReport(purged) : null);
+}
+
+function purgeReport({ result, after }) {
+  const { deleted } = result, now = after ?? result.after;
+  return h('div', { class: 'report' },
+    h('p', { class: 'strong' }, `已清理 ${count(result.deletedPoints)} 个点（原始 ${count(deleted.rawPoints)} · 1 分钟 ${count(deleted.m1Buckets)} · 15 分钟 ${count(deleted.m15Buckets)}）`),
+    h('p', { class: 'secondary' }, `实际生效截止 ${when(result.effectiveBeforeAt)}；序列移除 ${count(deleted.series)}`),
+    h('p', { class: 'secondary' }, `可复用空闲：${signed(result.before.reclaimableBytes, now.reclaimableBytes)}`),
+    h('p', { class: 'secondary' }, `文件体积：${signed(result.before.totalBytes, now.totalBytes)}`),
+    syncNote(result));
+}
+const syncNote = result => (result.previewSynced === false
+  ? note('warn', `历史改动已生效，但预览与发现记录尚未刷新${result.previewError ? `（${result.previewError}）` : ''}；目录预览将在后续每分钟维护中自动重试。`)
+  : result.previewSynced === true ? h('p', { class: 'secondary' }, '预览与发现记录已同步。') : null);
+
+function seriesList(sourceId, entry) {
+  const list = entry.series.length
+    ? h('ul', { class: 'series' }, entry.series.map(s => h('li', {},
+      h('div', { class: 'line' }, h('span', { class: 'strong truncate' }, s.name), h('span', { class: 'spacer' }), h('span', { class: 'tag' }, s.kind), s.unit ? h('span', { class: 'tag' }, s.unit) : null),
+      h('div', { class: 'secondary small-text' }, `可查窗口 ${range(s.earliestAt, s.latestAt)} · 精度 ${s.resolutions.length ? s.resolutions.join(' / ') : '无'}`))))
+    : null;
+  return h('div', {},
+    list,
+    entry.state === 'loading' ? h('p', { class: 'secondary pad' }, '正在读取序列目录…') : null,
+    entry.state === 'error' ? note('bad', `读取序列目录失败：${entry.error}`) : null,
+    entry.state === 'ready' && !entry.series.length ? h('p', { class: 'empty pad' }, '这个来源还没有序列。') : null,
+    entry.cursor && entry.state !== 'loading' ? h('button', { class: 'btn small', onclick: () => loadSeries(sourceId, entry) }, entry.state === 'error' ? '重试加载更多' : '加载更多') : null);
+}
+
+function retention() {
+  retentionNode = h('div', { class: 'retention-out' });
+  const { storage, draft } = state;
+  return h('section', { class: 'card' },
+    h('h2', {}, '保留期'),
+    h('p', { class: 'secondary hint' }, '先点「预览影响」看会删多少，再确认应用；确认后保留期会持久保存，重启仍生效。'),
+    h('div', { class: 'tiers' }, TIERS.map(tier => {
+      const win = storage.windows[tier.key];
+      const input = h('input', { class: 'field', type: 'number', inputmode: 'numeric', min: '1', 'aria-label': tier.label, oninput: event => editDraft(tier.field, event.target.value) });
+      input.value = draft[tier.field];
+      return h('div', { class: 'tier' },
+        h('div', { class: 'line' }, h('span', { class: 'strong' }, tier.name), h('span', { class: 'spacer' }), input, h('span', { class: 'secondary' }, tier.unit)),
+        h('div', { class: 'secondary small-text' }, `当前 ${tier.key === 'm15' ? `${storage.retention[tier.field]} 天` : hoursText(storage.retention[tier.field])} · 实际可查 ${range(win.earliestAt, win.latestAt)}（保留期 ${span(win.retentionMs)}）`));
+    })),
+    retentionNode);
+}
+
+function drawRetentionOut() {
+  const out = retentionNode;
+  const { preview, retentionOut, retentionError, busy } = state;
+  const applied = retentionOut, items = [];
+  items.push(h('div', { class: 'actions' },
+    h('button', { class: 'btn small', disabled: busy ? true : null, onclick: previewRetention }, busy === 'preview' ? '预览中…' : '预览影响'),
+    h('button', { class: 'btn small primary', disabled: busy || !preview ? true : null, onclick: applyRetention }, busy === 'apply' ? '应用中…' : '确认应用')));
+  if (retentionError) items.push(note('bad', retentionError));
+  if (preview) items.push(previewBox(preview.result));
+  if (applied) items.push(appliedBox(applied));
+  out.replaceChildren(...items);
+}
+function previewBox({ affected, cutoffs, earliestKeptAt, sources: affectedSources }) {
+  const total = affected.rawPoints + affected.m1Buckets + affected.m15Buckets;
+  return h('div', { class: 'report' },
+    h('p', { class: 'strong' }, total ? `预计删除 ${count(total)} 行（原始 ${count(affected.rawPoints)} · 1 分钟 ${count(affected.m1Buckets)} · 15 分钟 ${count(affected.m15Buckets)}）` : '按这组保留期不会删除任何数据'),
+    h('p', { class: 'secondary' }, `截断时刻：原始 ${when(cutoffs.raw)} · 1 分钟 ${when(cutoffs.m1)} · 15 分钟 ${when(cutoffs.m15)}`),
+    h('p', { class: 'secondary' }, `清理后最早保留：${when(earliestKeptAt)}`),
+    affectedSources.filter(s => sourcePoints(s) > 0).map(s => h('p', { class: 'secondary small-text' }, `${s.sourceName}：${count(s.rawPoints)} / ${count(s.m1Buckets)} / ${count(s.m15Buckets)}`)));
+}
+function appliedBox(result) {
+  const { deleted } = result;
+  return h('div', { class: 'report' },
+    h('p', { class: 'strong' }, `已应用，实际删除 ${count(deleted.rawPoints + deleted.m1Buckets + deleted.m15Buckets)} 行（原始 ${count(deleted.rawPoints)} · 1 分钟 ${count(deleted.m1Buckets)} · 15 分钟 ${count(deleted.m15Buckets)}）`),
+    h('p', { class: 'secondary' }, `可复用空闲：${signed(result.before.reclaimableBytes, result.after.reclaimableBytes)} · 文件体积：${signed(result.before.totalBytes, result.after.totalBytes)}`),
+    syncNote(result));
+}
+
+function render() {
+  const body = [header()];
+  if (state.phase === 'loading') body.push(h('p', { class: 'empty' }, '正在读取观测存储…'));
+  else if (state.phase === 'error') body.push(note('bad', `读不到观测存储：${state.error}`), h('p', {}, h('button', { class: 'btn', onclick: () => load() }, '重试')));
+  else {
+    if (state.error) body.push(note('bad', `刷新失败：${state.error}（下面是上一次读到的内容）`));
+    body.push(overview(), sources(), retention());
+  }
+  root.replaceChildren(h('div', { class: 'page' }, ...body));
+  if (state.phase === 'ready') drawRetentionOut();
+}
+
+coda.on('context', () => load());
+load();
