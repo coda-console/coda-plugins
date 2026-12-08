@@ -373,8 +373,32 @@ test('状态查询：版本、组名、冷却与最近的路由记录，不含�
   assert.equal(status.recent.length, 1);
   assert.deepEqual([status.recent[0].group, status.recent[0].leafId, status.recent[0].model, status.recent[0].tier, status.recent[0].cost, status.recent[0].status, status.recent[0].switched],
     ['g', leafId(2), 'm2', '免费', 'free', 200, true]);
-  assert.deepEqual(status.cooldowns.map(({ scope, key }) => [scope, key]), [['leaf', leafId(1)]]);
+  assert.deepEqual(status.cooldowns.map(({ scope, key }) => [scope, key]), [['pool', `${leafId(1)}:m1`]]);
   assert.doesNotMatch(JSON.stringify(status), /private prompt|upstream-body/);
+});
+
+test('策略更新（别处同步来或本机保存）清掉生效中的冷却；同版本重放与首次加载不清', async t => {
+  const quota = await upstream(json(429, { error: { code: 'insufficient_quota' } })), good = await upstream(json(200, { ok: true }));
+  t.after(() => Promise.all([quota.close(), good.close()]));
+  const h = await start(t, { leaves: [leaf(1, `${quota.url}/v1`), leaf(2, `${good.url}/v1`)] });
+  const spec = { g: { tiers: free([[1, 'm1'], [2, 'm2']]) } };
+  await h.call('save', { groups: groups(spec) });
+  const port = new URL(h.services.state.handles[0].url).port;
+  const ask = () => fetch(`http://127.0.0.1:${port}/openai/v1/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }) });
+  assert.equal((await ask()).status, 200);
+  assert.deepEqual((await h.call('status', {})).cooldowns.map(({ scope, key, reason }) => [scope, key, reason]), [['pool', `${leafId(1)}:m1`, 'HTTP 429 (quota)']]);
+  const same = (await h.own()).spec;
+  h.emit(same);
+  await settle(); await settle();
+  assert.equal((await h.call('status', {})).cooldowns.length, 1);
+  h.emit(snapshot(same.version.generation + 1, 'zzz', spec));   // 别处编辑后同步来的更高版本
+  await settle(); await settle();
+  assert.deepEqual((await h.call('status', {})).cooldowns, []);
+  assert.equal((await ask()).status, 200);
+  assert.equal(quota.requests.filter(({ method }) => method === 'POST').length, 2);   // 冷却清掉后叶子 1 又被试了一次
+  assert.equal((await h.call('status', {})).cooldowns.length, 1);
+  await h.call('save', { groups: groups(spec) });   // 本机保存新版本同样清冷却
+  assert.deepEqual((await h.call('status', {})).cooldowns, []);
 });
 
 test('deactivate：释放全部资源（登记的服务、订阅、监听端口、进行中的上游请求），可重复调用', async t => {

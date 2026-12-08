@@ -36,7 +36,7 @@ export class ModelRouter {
     });
     this.sync = new PolicySync(coda, {
       now: this.now, log: this.log, refreshMs: this.refreshMs,
-      summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: () => { this.revise(); this.metadata.kick(); },
+      summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: policy => { this.policyChanged(policy); this.revise(); this.metadata.kick(); },
     });
     this.sources = new SourceService(coda, { dir: coda.plugin.state, now: this.now, log: this.log, machine: () => this.sync.machineName, owner: () => this.sync.machineId, listing: this.listing, maxBodyBytes: this.maxBodyBytes });
     this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, getLimits: this.getLimits, callSource: (leaf, request, options) => this.callSource(leaf, request, options), cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits });
@@ -82,6 +82,12 @@ export class ModelRouter {
       this.metadata.begin();
       this.scheduleMachines();
     } catch (error) { await this.stop(); throw error; }
+  }
+
+  // 已有旧策略时换了新版本（别处编辑同步来或本机保存）：清掉冷却，充值或改策略后无需重启就能恢复被长冷却的池；首次加载不清。
+  policyChanged({ version }) {
+    if (this.appliedVersion && this.appliedVersion !== JSON.stringify(version)) this.cooldowns.clear();
+    this.appliedVersion = JSON.stringify(version);
   }
 
   getLimits = (name, api) => this.metadata.limits(name, api);

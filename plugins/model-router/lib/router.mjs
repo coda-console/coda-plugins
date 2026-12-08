@@ -15,10 +15,13 @@ export const SERVICES = [
   { id: 'anthropic', api: 'anthropic-messages', base: '/anthropic', infer: '/v1/messages', list: ['/v1/models', '/models'] },
 ];
 export const LIMITS = {
-  body: 32 * 1024 * 1024, attempts: 8, connectMs: 10_000, headersMs: 600_000, totalMs: 15 * 60_000,
+  body: 32 * 1024 * 1024, attempts: 24, connectMs: 10_000, headersMs: 600_000, totalMs: 15 * 60_000,
   failureBody: 256 * 1024, failureBodyMs: 10_000, recent: 50,
 };
-export const COOLDOWN = { fail: 15_000, auth: 5 * 60_000, retryDefault: 60_000, retryMin: 5_000, retryMax: 300_000 };
+export const COOLDOWN = {
+  fail: 15_000, auth: 5 * 60_000, retryDefault: 60_000, retryMin: 5_000, retryMax: 300_000,
+  quotaDefault: 15 * 60_000, quotaMin: 5 * 60_000, quotaMax: 6 * 60 * 60_000,
+};
 const HOP = new Set(['connection', 'keep-alive', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const message = error => String(error?.message ?? error).slice(0, 200);
@@ -41,30 +44,70 @@ export function stripHeaders(headers, extra = []) {
   return out;
 }
 
-// Retry-After：秒数或 HTTP 日期；缺省 60 秒，钳在 5–300 秒。
-export function retryAfterMs(value, now = Date.now()) {
-  let ms = COOLDOWN.retryDefault;
+// HTTP 日期的三种格式（IMF-fixdate、RFC 850、asctime）：只认这些，别的字符串（如 `-1`）Date.parse 也可能解出过去的日期；asctime 没有时区，补 GMT。
+const HTTP_DATES = [
+  [/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/, ''],
+  [/^[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT$/, ''],
+  [/^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/, ' GMT'],
+];
+// Retry-After：秒数或 HTTP 日期，毫秒数；缺失或不合法为 null。
+function parseRetryAfter(value, now) {
   const text = String(value ?? '').trim();
-  if (/^\d+(\.\d+)?$/.test(text)) ms = Number(text) * 1000;
-  else if (text) { const at = Date.parse(text); if (Number.isFinite(at)) ms = at - now; }
-  return Math.min(COOLDOWN.retryMax, Math.max(COOLDOWN.retryMin, ms));
+  if (/^\d+(\.\d+)?$/.test(text)) return Number(text) * 1000;
+  const date = HTTP_DATES.find(([pattern]) => pattern.test(text));
+  const at = date ? Date.parse(text + date[1]) : NaN;
+  return Number.isFinite(at) ? at - now : null;
 }
 
-// 响应头提交前的故障分类：forward 原样回客户端（成功，以及换叶子也没用的 4xx，404 不在内：已选叶子的 404 多为资源入口或供应商缺项），否则换下一个并冷却：leaf 冷却叶子，pool 冷却额度池。
-export function classify(status, headers, now) {
+// 普通限流的冷却：缺省 60 秒，钳在 5–300 秒。
+export function retryAfterMs(value, now = Date.now()) {
+  return Math.min(COOLDOWN.retryMax, Math.max(COOLDOWN.retryMin, parseRetryAfter(value, now) ?? COOLDOWN.retryDefault));
+}
+
+const QUOTA_CODES = new Set(['insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached', 'account_deactivated']);
+const QUOTA_TEXTS = ['out of its allowance', 'usage limit reached', 'credits exhausted', 'quota exceeded', 'insufficient_quota', '额度已用尽', '余额不足'];
+
+// 429 的响应体是否表示长期配额耗尽（而不是短暂限流）：JSON 的 error.code / code / error.type，或文案。
+export function isQuotaExhausted(body) {
+  if (body === null || body === undefined) return false;
+  let text = typeof body === 'string' ? body : Buffer.from(body).toString('utf8');
+  try {
+    // 先按 JSON 解码（\uXXXX 转义还原），再小写归一化匹配。
+    const parsed = JSON.parse(text);
+    if ([parsed?.error?.code, parsed?.code, parsed?.error?.type].some(value => typeof value === 'string' && QUOTA_CODES.has(value.toLowerCase()))) return true;
+    text = JSON.stringify(parsed);
+  } catch { /* 纯文本 */ }
+  text = text.toLowerCase();
+  return QUOTA_TEXTS.some(phrase => text.includes(phrase));
+}
+
+// 响应头提交前的故障分类：{ forward: true } 原样回客户端（成功，以及换叶子也没用的 4xx），否则换下一个并冷却：
+// scope 为冷却范围（leaf 整片叶子、pool 额度池、member 单叶子单型号），ms 冷却时长，kind 为 quota（长期配额耗尽）、transient（可重试：5xx 与普通限流）、other（鉴权、404）。
+// 429 要读完响应体才分得出配额耗尽，body 缺省（还没读）按普通限流；转发与否只看状态码。
+export function classify(status, headers, now, origin = 'service', body = null) {
   if (status >= 200 && status < 300) return { forward: true };
-  if (status === 429) return { pool: retryAfterMs(headers['retry-after'], now) };
-  if (status === 401 || status === 403) return { leaf: COOLDOWN.auth };
-  if (status === 404 || status >= 500) return { leaf: COOLDOWN.fail };
+  const reason = `HTTP ${status}`;
+  if (status === 429) {
+    if (!isQuotaExhausted(body)) return { scope: 'pool', ms: retryAfterMs(headers['retry-after'], now), kind: 'transient', reason };
+    const after = parseRetryAfter(headers['retry-after'], now);
+    return { scope: 'pool', ms: after === null ? COOLDOWN.quotaDefault : Math.min(COOLDOWN.quotaMax, Math.max(COOLDOWN.quotaMin, after)), kind: 'quota', reason: `${reason} (quota)` };
+  }
+  if (status === 401 || status === 403) return { scope: origin === 'source' ? 'leaf' : 'pool', ms: COOLDOWN.auth, kind: 'other', reason };
+  if (status === 502 || status === 503 || status === 504) return { scope: 'leaf', ms: COOLDOWN.fail, kind: 'transient', reason };
+  if (status === 404) return { scope: 'member', ms: COOLDOWN.fail, kind: 'other', reason };
+  if (status >= 500) return { scope: 'member', ms: COOLDOWN.fail, kind: 'transient', reason };
   return { forward: true };
 }
 
 export class Cooldowns {
-  constructor(now = Date.now) { this.now = now; this.map = new Map(); }
-  set(key, ms, reason) {
+  constructor(now = Date.now) { this.now = now; this.map = new Map(); this.generation = 0; }
+  // `generation`：写入方冻结的代次；clear() 之后旧代次的写入忽略（清冷却前就开始的请求不能把冷却写回来）。同刻到期时配额耗尽升级覆盖普通冷却。
+  set(key, ms, reason, kind, generation = this.generation) {
+    if (generation !== this.generation) return;
     const until = this.now() + ms, old = this.map.get(key);
-    if (!old || old.until < until) this.map.set(key, { until, reason });
+    if (!old || old.until < until || (old.until === until && kind === 'quota' && old.kind !== 'quota')) this.map.set(key, { until, reason, kind });
   }
+  clear() { this.map.clear(); this.generation++; }
   active(key) {
     const found = this.map.get(key);
     if (found && found.until <= this.now()) this.map.delete(key);
@@ -76,10 +119,19 @@ export class Cooldowns {
 }
 export const leafKey = leaf => `leaf:${leaf.id}`;
 export const poolKey = member => `pool:${member.pool || `${member.leafId}:${member.model}`}`;
+export const memberKey = member => `pool:${member.leafId}:${member.model}`;
+const cooldownKey = (scope, leaf, member) => scope === 'leaf' ? leafKey(leaf) : scope === 'pool' ? poolKey(member) : memberKey(member);
+
+// 挡住这个候选的冷却：没有为 null；挡着的全是长期配额耗尽为 'quota'，否则 'other'。
+function blockedBy(cooldowns, leaf, member) {
+  const kinds = [leafKey(leaf), poolKey(member), memberKey(member)].filter(key => cooldowns.active(key)).map(key => cooldowns.map.get(key).kind);
+  return kinds.length === 0 ? null : kinds.every(kind => kind === 'quota') ? 'quota' : 'other';
+}
 
 // 本次请求的候选队列：按 tier 顺序；付费 tier 只在 paidFallback 时进；tier 内本机叶子优先（preferLocal !== false），其余保持显式顺序；
 // 按 (leafId, model) 去重；跳过停用的、宿主标离线的、冷却中的叶子与额度池、叶子表里没有或接口不符的。
-export function candidates(snapshot, name, api, leaves, cooldowns) {
+// `skipped` 可选：因非配额冷却跳过过候选时置 `skipped.transient = true`（全失败时用来区分「只是暂时不可用」与「确属配额耗尽」）。
+export function candidates(snapshot, name, api, leaves, cooldowns, skipped = {}) {
   const byId = new Map(leaves.map(leaf => [leaf.id, leaf]));
   const seen = new Set(), queue = [];
   for (const { tier, members } of eligibleTiers(snapshot, name, api, byId)) {
@@ -87,7 +139,8 @@ export function candidates(snapshot, name, api, leaves, cooldowns) {
     for (const { member, leaf } of members) {
       const same = `${member.leafId}\0${member.model}`;
       if (leaf.offline === true || seen.has(same)) continue;
-      if (cooldowns.active(leafKey(leaf)) || cooldowns.active(poolKey(member))) continue;
+      const blocked = blockedBy(cooldowns, leaf, member);
+      if (blocked) { if (blocked === 'other') skipped.transient = true; continue; }
       seen.add(same);
       (tier.preferLocal !== false && leaf.local ? local : rest).push({ leaf, member, tier });
     }
@@ -224,14 +277,18 @@ export class RouterServer {
     const gone = { value: false, request: null };
     res.on('close', () => { if (!res.writableFinished) { gone.value = true; gone.request?.destroy(); } });
     const headers = this.upstreamHeaders(req.headers, api);
-    const queue = candidates(policy, name, api, this.getLeaves(), this.cooldowns);
-    let attempts = 0, failure = null;
+    const generation = this.cooldowns.generation, cool = (key, ms, reason, kind) => this.cooldowns.set(key, ms, reason, kind, generation);
+    const skipped = {}, queue = candidates(policy, name, api, this.getLeaves(), this.cooldowns, skipped);
+    let attempts = 0;
+    // 全失败时回哪个响应：留下各类失败里最后一条带体的，以及有没有遇到过「只是暂时不可用」。
+    const kept = { transient: null, other: null, quota: null }, trouble = { transient: skipped.transient === true, other: false };
     for (const { leaf, member, tier } of queue) {
       if (gone.value) return;
-      if (attempts >= this.limits.attempts || this.now() - started > this.limits.totalMs) break;
-      if (this.cooldowns.active(leafKey(leaf)) || this.cooldowns.active(poolKey(member))) continue;
+      const blocked = blockedBy(this.cooldowns, leaf, member);
+      if (blocked) { if (blocked === 'other') trouble.transient = true; continue; }
+      if (attempts >= this.limits.attempts || this.now() - started > this.limits.totalMs) { trouble.transient = true; break; }
       attempts++;
-      const outcome = await this.attempt({ res, gone, rest, body, headers, leaf, member, tier });
+      const outcome = await this.attempt({ res, gone, rest, body, headers, leaf, member, tier, cool });
       if (outcome.forwarded) {
         const record = { at: started, group: name, api, leafId: leaf.id, model: member.model, tier: tier.name, cost: tier.cost, status: outcome.status, ms: this.now() - started, switched: attempts > 1 };
         this.record(record);
@@ -239,14 +296,18 @@ export class RouterServer {
         return;
       }
       if (outcome.gone) return;
-      if (outcome.failure) failure = { ...outcome.failure, leaf, member, tier };
+      if (outcome.kind === undefined || (outcome.kind === 'transient' && !outcome.failure)) trouble.transient = true;   // 没有响应（连不上、超时）或可重试但响应体没留下
+      if (outcome.kind === 'other') trouble.other = true;   // 鉴权、404 等：响应体没留下也不能让尾部的配额耗尽顶替
+      if (outcome.failure) kept[outcome.kind] = { ...outcome.failure, leaf, member, tier };
     }
     if (gone.value) return;
+    // 优先级：可重试的 HTTP 失败 > 暂时不可用（503）> 鉴权、404 等 > 长期配额耗尽；尾部的配额耗尽不盖掉前面的临时故障。
+    const failure = kept.transient ?? (trouble.transient ? null : kept.other ?? (trouble.other ? null : kept.quota));
     if (failure) {
       this.reply(res, failure);
       this.record({ at: started, group: name, api, leafId: failure.leaf.id, model: failure.member.model, tier: failure.tier.name, cost: failure.tier.cost, status: failure.status, ms: this.now() - started, switched: attempts > 1 });
     } else {
-      sendError(res, api, 503, `模型组 ${name} 此刻没有可用的叶子`);
+      sendError(res, api, 503, `模型组 ${name} ${trouble.transient ? '暂时' : '此刻'}没有可用的叶子`);
       this.record({ at: started, group: name, api, leafId: null, model: null, tier: null, cost: null, status: 503, ms: this.now() - started, switched: attempts > 1 });
     }
   }
@@ -272,7 +333,7 @@ export class RouterServer {
   attempt(args) { return args.leaf.origin === 'source' ? this.attemptSource(args) : this.attemptService(args); }
 
   // Source 叶子：本机的直接执行，远端的经持有机的 direct 流；分类、冷却与透传和物理服务同一套。
-  async attemptSource({ res, gone, rest, body, headers, leaf, member, tier }) {
+  async attemptSource({ res, gone, rest, body, headers, leaf, member, tier, cool }) {
     const query = rest.indexOf('?'), path = query < 0 ? rest : rest.slice(0, query), search = query < 0 ? '' : rest.slice(query);
     const stop = new AbortController(), payload = JSON.stringify({ ...body, model: member.model });
     // Source 的路径是协议的后缀：Anthropic 的 /v1 在它的 baseUrl 里。
@@ -283,28 +344,37 @@ export class RouterServer {
     const timer = this.timers.set(() => stop.abort(), this.limits.headersMs);
     let response;
     try { response = await this.callSource(leaf, request, { signal: stop.signal, overrideModel: member.model }); } catch (error) {
-      if (!gone.value) { this.cooldowns.set(leafKey(leaf), COOLDOWN.fail, message(error)); this.log(`叶子 ${leaf.id} 连不上或没有回应：${message(error)}`); }
+      if (!gone.value) { cool(leafKey(leaf), COOLDOWN.fail, message(error)); this.log(`叶子 ${leaf.id} 连不上或没有回应：${message(error)}`); }
       return gone.value ? { gone: true } : {};
     } finally { this.timers.clear(timer); this.active.delete(handle); }
     const drop = () => { response.body?.cancel().catch(() => {}); };
     if (gone.value) { drop(); return { gone: true }; }
-    if (stop.signal.aborted) { drop(); this.cooldowns.set(leafKey(leaf), COOLDOWN.fail, '等响应头超时'); return {}; }
-    const answer = Object.fromEntries(response.headers), verdict = classify(response.status, answer, this.now());
+    if (stop.signal.aborted) { drop(); cool(leafKey(leaf), COOLDOWN.fail, '等响应头超时'); return {}; }
+    const answer = Object.fromEntries(response.headers);
+    const verdict = classify(response.status, answer, this.now(), leaf.origin);
     if (verdict.forward) {
       this.active.add(handle);
       res.writeHead(response.status, { ...stripHeaders(answer), ...this.diagnostics(leaf, member, tier) });
       res.flushHeaders();
-      if (response.body) pipeline(Readable.fromWeb(response.body), res).catch(() => {}).finally(() => this.active.delete(handle));
+      if (response.body) {
+        // 上游流出错时 pipeline 会先销毁 res（把 gone 置位），所以在源流自己的 error 事件上判断客户端是否还在。
+        const source = Readable.fromWeb(response.body);
+        source.once('error', () => { if (!gone.value) cool(leafKey(leaf), COOLDOWN.fail, '上游流中断'); });
+        pipeline(source, res).catch(() => {}).finally(() => this.active.delete(handle));
+      }
       else { res.end(); this.active.delete(handle); }
       return { forwarded: true, status: response.status };
     }
-    const reason = `HTTP ${response.status}`;
-    if (verdict.pool) this.cooldowns.set(poolKey(member), verdict.pool, reason); else this.cooldowns.set(leafKey(leaf), verdict.leaf, reason);
+    // 先按状态码冷却（读体期间别的请求就不再选它），读完响应体再按是否配额耗尽升级。
+    cool(cooldownKey(verdict.scope, leaf, member), verdict.ms, verdict.reason, verdict.kind);
     const stored = response.body ? await collect(Readable.fromWeb(response.body), this.limits.failureBody, this.limits.failureBodyMs, this.timers) : Buffer.alloc(0);
-    return gone.value ? { gone: true } : { failure: stored && { status: response.status, headers: answer, body: stored } };
+    if (gone.value) return { gone: true };
+    const final = classify(response.status, answer, this.now(), leaf.origin, stored);
+    cool(cooldownKey(final.scope, leaf, member), final.ms, final.reason, final.kind);
+    return { kind: final.kind, failure: stored && { status: response.status, headers: answer, body: stored } };
   }
 
-  attemptService({ res, gone, rest, body, headers, leaf, member, tier }) {
+  attemptService({ res, gone, rest, body, headers, leaf, member, tier, cool }) {
     return new Promise(resolve => {
       let target;
       try { target = new URL(upstreamUrl(leaf, rest)); } catch { resolve({}); return; }
@@ -316,29 +386,30 @@ export class RouterServer {
         settled = true; this.timers.clear(connectTimer); this.timers.clear(headersTimer);
         resolve(gone.value ? { gone: true } : outcome);
       };
-      const cool = (key, ms, reason) => this.cooldowns.set(key, ms, reason);
       const request = this.transports[target.protocol].request({
         hostname: target.hostname.replace(/^\[|\]$/g, ''), port: target.port || undefined, path: target.pathname + target.search,
         method: 'POST', agent: false, headers: { ...headers, 'content-length': payload.length },
       }, response => {
         this.timers.clear(headersTimer);
         responded = true;
-        const verdict = classify(response.statusCode, response.headers, this.now());
+        const verdict = classify(response.statusCode, response.headers, this.now(), leaf.origin);
         if (verdict.forward) {
           forwarding = true;
           const out = { ...stripHeaders(response.headers), ...this.diagnostics(leaf, member, tier) };
           res.writeHead(response.statusCode, out);
           res.flushHeaders();
-          response.once('error', () => res.destroy());
-          response.once('close', () => { if (!response.complete) res.destroy(); });
+          const broke = () => { if (!gone.value) cool(leafKey(leaf), COOLDOWN.fail, '上游流中断'); res.destroy(); };
+          response.once('error', broke);
+          response.once('close', () => { if (!response.complete) broke(); });
           response.pipe(res);
           finish({ forwarded: true, status: response.statusCode });
           return;
         }
-        const reason = `HTTP ${response.statusCode}`;
-        if (verdict.pool) cool(poolKey(member), verdict.pool, reason); else cool(leafKey(leaf), verdict.leaf, reason);
+        cool(cooldownKey(verdict.scope, leaf, member), verdict.ms, verdict.reason, verdict.kind);
         collect(response, this.limits.failureBody, this.limits.failureBodyMs, this.timers).then(stored => {
-          finish({ failure: stored && { status: response.statusCode, headers: response.headers, body: stored } });
+          const final = classify(response.statusCode, response.headers, this.now(), leaf.origin, stored);
+          cool(cooldownKey(final.scope, leaf, member), final.ms, final.reason, final.kind);
+          finish({ kind: final.kind, failure: stored && { status: response.statusCode, headers: response.headers, body: stored } });
         });
       });
       gone.request = request;
@@ -351,7 +422,7 @@ export class RouterServer {
       });
       headersTimer = this.timers.set(() => request.destroy(new Error('等响应头超时')), this.limits.headersMs);
       request.on('error', error => {
-        if (forwarding) { res.destroy(); return; }
+        if (forwarding) { if (!gone.value) cool(leafKey(leaf), COOLDOWN.fail, '上游流中断'); res.destroy(); return; }
         if (!gone.value) { cool(leafKey(leaf), COOLDOWN.fail, message(error)); this.log(`叶子 ${leaf.id} 连不上或没有回应：${message(error)}`); }
         finish({});
       });
