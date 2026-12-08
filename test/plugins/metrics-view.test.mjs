@@ -1,0 +1,424 @@
+// 观测存储（plugins/metrics）管理页：用最小假 DOM 与假的 window.coda 驱动 view/app.mjs。
+// 页面只许经 coda.list / coda.query / coda.call（带 machine）走公开协议 metrics/series@1；假的 coda 没有别的方法，用了就抛。
+import assert from 'node:assert/strict';
+import { mock, test } from 'node:test';
+import { deferred, flush, openPage } from './view-dom.mjs';
+
+process.env.TZ = 'UTC';
+const SERIES = 'metrics/series@1';
+const NOW = Date.UTC(2026, 5, 10, 12, 0, 0);
+const HOUR = 3_600_000, DAY = 24 * HOUR;
+const MACHINE = { id: 'm-1', name: 'Studio' };
+const PATH = '/Users/someone/.coda/metrics/metrics.sqlite';
+const oid = n => `coda://machines/00000000-0000-4000-8000-00000000000${n}`;
+
+const tier = (retentionMs, earliestAt, latestAt) => ({ retentionMs, earliestAt, latestAt });
+const storageOf = (over = {}) => ({
+  path: PATH, dbBytes: 8 * 1024 * 1024, walBytes: 2 * 1024 * 1024, shmBytes: 32 * 1024, totalBytes: 10 * 1024 * 1024 + 32 * 1024,
+  reclaimableBytes: 512 * 1024, usedBytes: 7.5 * 1024 * 1024,
+  retention: { rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30 },
+  windows: { raw: tier(2 * HOUR, NOW - HOUR, NOW), m1: tier(48 * HOUR, NOW - 2 * DAY, NOW), m15: tier(30 * DAY, null, null) },
+  budget: { maxBytes: 128 * 1024 * 1024, maxSeries: 500, seriesCount: 3, overBudget: false, lastError: null },
+  sources: [
+    { sourceId: 's-a', sourceName: 'Mac mini', objectId: oid(1), seriesCount: 2, rawPoints: 1200, m1Buckets: 300, m15Buckets: 20, estimatedBytes: 4 * 1024 * 1024,
+      earliestAt: NOW - 3 * DAY, latestAt: NOW - 1000, lastWriteAt: NOW - 1000, lastError: null },
+    { sourceId: 's-b', sourceName: 'Router', objectId: oid(2), seriesCount: 1, rawPoints: 0, m1Buckets: 0, m15Buckets: 0, estimatedBytes: 0,
+      earliestAt: null, latestAt: null, lastWriteAt: null, lastError: 'sample timeout' },
+  ],
+  ...over,
+});
+const catalog = [
+  { seriesId: 's-a/cpu', sourceSeriesId: 'cpu', sourceId: 's-a', objectId: oid(1), name: 'CPU 占用', group: null, unit: '%', kind: 'gauge', overview: true, expectedIntervalMs: 10000, resolutions: ['raw', '1m'], earliestAt: NOW - 3 * DAY, latestAt: NOW },
+  { seriesId: 's-a/net', sourceSeriesId: 'net', sourceId: 's-a', objectId: oid(1), name: '网络入站', group: null, unit: 'B/s', kind: 'counter', overview: false, expectedIntervalMs: 10000, resolutions: ['1m', '15m'], earliestAt: NOW - 3 * DAY, latestAt: NOW },
+];
+const counts = n => ({ rawPoints: n, m1Buckets: n * 2, m15Buckets: n * 3 });
+const token = previewToken => ({ asOf: NOW, expiresAt: NOW + 600_000, previewToken });
+const bytesOf = (total, reclaimable) => ({ dbBytes: total, walBytes: 0, shmBytes: 0, totalBytes: total, reclaimableBytes: reclaimable, usedBytes: total - reclaimable });
+
+// 只有 list / query / call / on：别的方法不存在，页面用了会 TypeError。`handlers` 按操作名覆盖回答，`records` 是持有机上的存储记录。
+function fakeCoda({ handlers = {}, records = [{ kind: SERIES, id: 'local', spec: { name: '观测存储', machineName: 'Studio' } }], storages = [storageOf()] } = {}) {
+  const log = { lists: [], queries: [], calls: [], listeners: {} };
+  let storageReads = 0;
+  const answer = (operation, input, options) => {
+    if (handlers[operation]) return handlers[operation](input, options);
+    if (operation === 'storage') return storages[Math.min(storageReads++, storages.length - 1)];
+    if (operation === 'describe') return { series: catalog, nextCursor: null };
+    throw new Error(`没有准备 ${operation}`);
+  };
+  const coda = {
+    machine: MACHINE,
+    list: async (kind, filter, options) => { log.lists.push({ kind, filter, options }); if (handlers.list) return handlers.list(options); return records; },
+    query: async (target, operation, input, options) => { log.queries.push({ target, operation, input, options }); return answer(operation, input, options); },
+    call: async (target, operation, input, options) => { log.calls.push({ target, operation, input, options }); return answer(operation, input, options); },
+    on: (name, fn) => { (log.listeners[name] ??= []).push(fn); },
+  };
+  return { coda, log };
+}
+
+async function open(t, options) {
+  mock.timers.reset();
+  mock.timers.enable({ apis: ['Date'], now: NOW });
+  t.after(() => mock.timers.reset());
+  const host = fakeCoda(options);
+  const page = await openPage(t, 'plugins/metrics/view/app.mjs', host.coda);
+  await flush();
+  return { ...host, page };
+}
+const input = (page, label) => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === label)[0];
+const type = (page, label, value) => { const node = input(page, label); node.value = value; node.fire('input'); };
+
+test('只经 list / query / call 走公开协议并带上持有机；展示机器名、真实路径、占用、WAL 与可复用空间', async t => {
+  const { page, log } = await open(t);
+  assert.deepEqual(log.lists, [{ kind: SERIES, filter: { scope: 'local' }, options: { machine: 'm-1' } }]);
+  assert.deepEqual(log.queries.map(q => q.operation), ['storage']);
+  assert.deepEqual(log.queries[0].target, { kind: SERIES, id: 'local' });
+  assert.deepEqual(log.queries[0].options, { machine: 'm-1' });
+  const text = page.text();
+  assert.match(text, /历史存于 Studio/);
+  assert.match(text, new RegExp(PATH.replaceAll('.', '\\.')));
+  assert.match(text, /10\.0 MB/);
+  assert.match(text, /WAL2\.0 MB/);
+  assert.match(text, /可复用空闲512 KB/);
+  assert.match(text, /最后写入：2026-06-10 11:59:59/);
+  assert.match(text, /Mac mini/);
+  assert.match(text, /估算 4\.0 MB/);
+  assert.match(text, /原始 1,200/);
+  assert.ok(page.button('复制路径'));
+  assert.doesNotMatch(text, /已超出容量预算/);
+  assert.equal(page.all(n => n.tag === 'progress')[0].attrs.value, '8');
+});
+
+test('超预算与来源错误显示告警；没有样本的来源标出尚无样本', async t => {
+  const over = storageOf({ budget: { maxBytes: 8 * 1024 * 1024, maxSeries: 500, seriesCount: 3, overBudget: true, lastError: 'disk full' } });
+  const { page } = await open(t, { storages: [over] });
+  const text = page.text();
+  assert.match(text, /已超出容量预算（8\.0 MB）/);
+  assert.match(text, /最近的存储错误：disk full/);
+  assert.match(text, /来源错误：sample timeout/);
+  assert.match(text, /尚无样本/);
+  assert.equal(page.all(n => n.tag === 'progress')[0].attrs.class, 'bar over');
+});
+
+test('展开来源用 describe({ sourceId }) 展示单位、种类与可查窗口，收起后不再显示', async t => {
+  const { page, log } = await open(t);
+  page.button('展开序列').click();
+  await flush();
+  const describe = log.queries.find(q => q.operation === 'describe');
+  assert.deepEqual(describe.input, { sourceId: 's-a', limit: 500 });
+  assert.deepEqual(describe.options, { machine: 'm-1' });
+  assert.match(page.text(), /CPU 占用gauge%/);
+  assert.match(page.text(), /网络入站counterB\/s/);
+  assert.match(page.text(), /可查窗口 2026-06-07 12:00:00 – 2026-06-10 12:00:00 · 精度 raw \/ 1m/);
+  page.button('收起序列').click();
+  assert.doesNotMatch(page.text(), /CPU 占用/);
+});
+
+test('序列目录只拉第一页，仍有 nextCursor 时显示「加载更多」，按游标接着拉直到读完，读取失败可重试', async t => {
+  let failNext = false;
+  const pages = { undefined: { series: [catalog[0]], nextCursor: 'c1' }, c1: { series: [catalog[1]], nextCursor: null } };
+  const { page, log } = await open(t, { handlers: { describe: input => { if (failNext) { failNext = false; throw new Error('连不上'); } return pages[input.cursor]; } } });
+  page.button('展开序列').click();
+  await flush();
+  assert.deepEqual(log.queries.filter(q => q.operation === 'describe').map(q => q.input.cursor), [undefined]);
+  assert.match(page.text(), /CPU 占用/);
+  assert.doesNotMatch(page.text(), /网络入站/);
+  failNext = true;
+  page.button('加载更多').click();
+  await flush();
+  assert.match(page.text(), /读取序列目录失败：连不上/);
+  assert.match(page.text(), /CPU 占用/, 'the page already read stays');
+  page.button('重试加载更多').click();
+  await flush();
+  assert.deepEqual(log.queries.filter(q => q.operation === 'describe').map(q => q.input.cursor), [undefined, 'c1', 'c1']);
+  assert.match(page.text(), /网络入站/);
+  assert.equal(page.button('加载更多'), undefined, 'no cursor, no button');
+  const failing = await open(t, { handlers: { describe: () => { throw new Error('连不上'); } } });
+  failing.page.button('展开序列').click();
+  await flush();
+  assert.match(failing.page.text(), /读取序列目录失败：连不上/);
+});
+
+test('保留期两步：先 preview-retention 展示影响，改动输入后需重新预览，再 apply-retention 展示实际删除', async t => {
+  const preview = { retention: { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 30 }, ...token('tok-1'), cutoffs: { raw: NOW - HOUR, m1: NOW - DAY, m15: NOW - 30 * DAY }, earliestKeptAt: NOW - DAY, affected: counts(10),
+    sources: [{ sourceId: 's-a', sourceName: 'Mac mini', ...counts(10) }] };
+  const applied = { retention: preview.retention, deleted: counts(10), before: bytesOf(10_000_000, 100_000), after: bytesOf(9_000_000, 1_100_000), previewSynced: true, previewError: null };
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => preview, 'apply-retention': () => applied } });
+  assert.match(page.text(), /当前 2 小时 · 实际可查 2026-06-10 11:00:00 – 2026-06-10 12:00:00（保留期 2 小时）/);
+  assert.ok('disabled' in page.button('确认应用').attrs, 'nothing to confirm before a preview');
+  type(page, '原始点保留（小时）', '1');
+  type(page, '1 分钟桶保留（小时）', '24');
+  page.button('预览影响').click();
+  await flush();
+  assert.deepEqual(log.queries.at(-1).input, { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 30 });
+  assert.equal(log.calls.length, 0, 'preview changes nothing');
+  assert.match(page.text(), /预计删除 60 行（原始 10 · 1 分钟 20 · 15 分钟 30）/);
+  assert.match(page.text(), /截断时刻：原始 2026-06-10 11:00:00/);
+  assert.ok(!('disabled' in page.button('确认应用').attrs));
+  type(page, '原始点保留（小时）', '3');
+  assert.doesNotMatch(page.text(), /预计删除/, 'an edit invalidates the preview');
+  assert.ok('disabled' in page.button('确认应用').attrs);
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  page.button('确认应用').click();
+  await flush();
+  // 确认时原样带上预览发的令牌。
+  assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), [['apply-retention', { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 30, previewToken: 'tok-1' }, { machine: 'm-1' }]]);
+  assert.match(page.text(), /已应用，实际删除 60 行/);
+  assert.match(page.text(), /文件体积：9\.5 MB → 8\.6 MB/);
+  assert.match(page.text(), /预览与发现记录已同步/);
+});
+
+test('apply-retention 返回 previewSynced:false 时明确提示历史已生效、预览将自动重试', async t => {
+  const preview = { retention: {}, cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: NOW, affected: counts(0), sources: [] };
+  const applied = { retention: {}, deleted: counts(1), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: false, previewError: '发布失败' };
+  const { page } = await open(t, { handlers: { 'preview-retention': () => preview, 'apply-retention': () => applied } });
+  page.button('预览影响').click();
+  await flush();
+  assert.match(page.text(), /按这组保留期不会删除任何数据/);
+  page.button('确认应用').click();
+  await flush();
+  assert.match(page.text(), /历史改动已生效，但预览与发现记录尚未刷新（发布失败）；目录预览将在后续每分钟维护中自动重试/);
+});
+
+test('预览令牌失效（preview_required）时作废这份预览、提示重新预览；重新预览后带新令牌应用', async t => {
+  let previews = 0, applies = 0;
+  const preview = () => ({ retention: {}, ...token(`tok-${++previews}`), cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: null, affected: counts(2), sources: [] });
+  const apply = () => {
+    if (++applies === 1) throw Object.assign(new Error('预览已过期（10 分钟内有效）：请重新预览后再应用'), { code: 'preview_required' });
+    return { retention: {}, deleted: counts(2), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null };
+  };
+  const { page, log } = await open(t, { handlers: { 'preview-retention': preview, 'apply-retention': apply } });
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  // 应用后实际不会留下任何数据时如实说明。
+  assert.match(page.text(), /清理后最早保留：无留存数据/);
+  page.button('确认应用').click();
+  await flush();
+  assert.match(page.text(), /预览已失效，请重新点「预览影响」后再确认（预览已过期/);
+  assert.doesNotMatch(page.text(), /预计删除/);
+  assert.ok('disabled' in page.button('确认应用').attrs, 'the voided preview cannot be confirmed again');
+  page.button('预览影响').click();
+  await flush();
+  page.button('确认应用').click();
+  await flush();
+  assert.deepEqual(log.calls.map(c => c.input.previewToken), ['tok-1', 'tok-2']);
+  assert.match(page.text(), /已应用，实际删除 12 行/);
+});
+
+test('保留期填写不合法时不发请求；服务端拒绝时显示原因', async t => {
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => { throw new Error('1 分钟桶保留期须不小于原始点保留期'); } } });
+  type(page, '原始点保留（小时）', '');
+  page.button('预览影响').click();
+  await flush();
+  assert.match(page.text(), /保留期须填正整数/);
+  assert.equal(log.queries.filter(q => q.operation === 'preview-retention').length, 0);
+  type(page, '原始点保留（小时）', '100');
+  page.button('预览影响').click();
+  await flush();
+  assert.match(page.text(), /1 分钟桶保留期须不小于原始点保留期/);
+});
+
+test('清理来源：点范围后固定 beforeAt，确认才调 purge-source，随后重查 storage 展示点数、可复用与文件体积变化', async t => {
+  const before = storageOf();
+  const after = storageOf({ totalBytes: 6 * 1024 * 1024, reclaimableBytes: 3 * 1024 * 1024 });
+  const result = { sourceId: 's-a', beforeAt: NOW - 7 * DAY, effectiveBeforeAt: NOW - 7 * DAY, deletedPoints: 111, deleted: { rawPoints: 100, m1Buckets: 10, m15Buckets: 1, baselines: 2, previews: 1, series: 0 },
+    reclaimableBytes: 4 * 1024 * 1024, before: bytesOf(10 * 1024 * 1024, 512 * 1024), after: bytesOf(9 * 1024 * 1024, 4 * 1024 * 1024), previewSynced: true, previewError: null };
+  const { page, log } = await open(t, { storages: [before, after], handlers: { 'purge-source': () => result } });
+  page.button('清理 7 天前').click();
+  assert.equal(log.calls.length, 0, 'choosing a range does not purge');
+  assert.match(page.text(), /将清除「Mac mini」2026-06-03 12:00:00 之前的历史/);
+  mock.timers.setTime(NOW + HOUR);
+  page.button('确认清理').click();
+  await flush();
+  assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), [['purge-source', { sourceId: 's-a', beforeAt: NOW - 7 * DAY }, { machine: 'm-1' }]]);
+  assert.equal(log.queries.filter(q => q.operation === 'storage').length, 2, 'storage is read again after the purge');
+  const text = page.text();
+  assert.match(text, /已清理 111 个点（原始 100 · 1 分钟 10 · 15 分钟 1）/);
+  assert.match(text, /可复用空闲：512 KB → 3\.0 MB/);
+  assert.match(text, /文件体积：10\.0 MB → 6\.0 MB/);
+  assert.match(text, /预览与发现记录已同步/);
+  assert.doesNotMatch(text, /将清除/, 'the confirmation is gone');
+});
+
+test('清理失败保留同一个固定 beforeAt，重试发出一模一样的请求；清空全部历史截止到点击那一刻', async t => {
+  let attempts = 0;
+  const result = { sourceId: 's-a', beforeAt: NOW, effectiveBeforeAt: NOW, deletedPoints: 0, deleted: { rawPoints: 0, m1Buckets: 0, m15Buckets: 0, baselines: 0, previews: 0, series: 0 }, reclaimableBytes: 0,
+    before: bytesOf(5, 1), after: bytesOf(5, 1), previewSynced: false, previewError: '刷新失败' };
+  const { page, log } = await open(t, { handlers: { 'purge-source': () => { if (!attempts++) throw new Error('超时'); return result; } } });
+  page.button('清空全部历史').click();
+  mock.timers.setTime(NOW + 5 * HOUR);
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /清理失败：超时/);
+  page.button('确认清理').click();
+  await flush();
+  assert.deepEqual(log.calls.map(c => c.input), [{ sourceId: 's-a', beforeAt: NOW }, { sourceId: 's-a', beforeAt: NOW }]);
+  assert.match(page.text(), /历史改动已生效，但预览与发现记录尚未刷新（刷新失败）/);
+});
+
+test('空态：没有采集源时给出提示', async t => {
+  const { page } = await open(t, { storages: [storageOf({ sources: [], budget: { maxBytes: 1024, maxSeries: 5, seriesCount: 0, overBudget: false, lastError: null } })] });
+  assert.match(page.text(), /尚无采集源/);
+  assert.match(page.text(), /历史存于 Studio/);
+});
+
+test('加载态、没有存储记录与读取失败：显示原因并可重试；上下文变化与刷新会重读', async t => {
+  const gate = deferred();
+  const loading = await open(t, { handlers: { storage: () => gate.promise } });
+  assert.match(loading.page.text(), /正在读取观测存储/);
+  gate.resolve(storageOf());
+  await flush();
+  assert.match(loading.page.text(), /Mac mini/);
+
+  const none = await open(t, { records: [] });
+  assert.match(none.page.text(), /读不到观测存储：这台机器上还没有观测存储记录/);
+  assert.equal(none.log.queries.length, 0);
+
+  let fail = true;
+  const down = await open(t, { handlers: { storage: () => { if (fail) throw new Error('机器离线'); return storageOf(); } } });
+  assert.match(down.page.text(), /读不到观测存储：机器离线/);
+  fail = false;
+  down.page.button('重试').click();
+  await flush();
+  assert.match(down.page.text(), /Mac mini/);
+
+  const again = await open(t);
+  again.page.button('刷新').click();
+  await flush();
+  again.log.listeners.context[0]({});
+  await flush();
+  assert.equal(again.log.queries.filter(q => q.operation === 'storage').length, 3);
+  assert.equal(again.log.listeners.context.length, 1);
+});
+
+test('刷新失败时保留上一次读到的内容并提示', async t => {
+  let fail = false;
+  const { page } = await open(t, { handlers: { storage: () => { if (fail) throw new Error('超时'); return storageOf(); } } });
+  fail = true;
+  page.button('刷新').click();
+  await flush();
+  assert.match(page.text(), /刷新失败：超时（下面是上一次读到的内容）/);
+  assert.match(page.text(), /Mac mini/);
+});
+
+test('预算进度只按主库 + WAL 对比预算，SHM 只在合计里出现，界面标明口径', async t => {
+  const MB = 1024 * 1024;
+  const { page } = await open(t, { storages: [storageOf({ dbBytes: 8 * MB, walBytes: 2 * MB, shmBytes: MB, totalBytes: 11 * MB, budget: { maxBytes: 12 * MB, maxSeries: 500, seriesCount: 3, overBudget: false, lastError: null } })] });
+  assert.equal(page.all(n => n.tag === 'progress')[0].attrs.value, '83', '10/12, not 11/12');
+  assert.match(page.text(), /11\.0 MB三个文件合计（主库 \+ WAL \+ SHM）/);
+  assert.match(page.text(), /容量预算 83%：主库 \+ WAL 10\.0 MB \/ 12\.0 MB（SHM 不计入预算）/);
+});
+
+test('预览在飞行中草稿被改：回来的旧预览丢弃，不能确认应用', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => gate.promise } });
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  type(page, '原始点保留（小时）', '3');
+  gate.resolve({ retention: {}, cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: NOW, affected: counts(5), sources: [] });
+  await flush();
+  assert.doesNotMatch(page.text(), /预计删除|不会删除/);
+  assert.ok('disabled' in page.button('确认应用').attrs);
+  page.button('确认应用').click();
+  await flush();
+  assert.equal(log.calls.length, 0, 'a stale preview is never applied');
+});
+
+test('应用在飞行中草稿被改：应用的是预览时的值，新草稿不被覆盖也不被当成已保存', async t => {
+  const gate = deferred();
+  const preview = { retention: {}, ...token('tok-2'), cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: NOW, affected: counts(1), sources: [] };
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => preview, 'apply-retention': () => gate.promise } });
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  page.button('确认应用').click();
+  await flush();
+  type(page, '原始点保留（小时）', '5');
+  gate.resolve({ retention: {}, deleted: counts(1), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null });
+  await flush();
+  assert.deepEqual(log.calls[0].input, { rawRetentionHours: 1, m1RetentionHours: 48, m15RetentionDays: 30, previewToken: 'tok-2' });
+  assert.equal(input(page, '原始点保留（小时）').value, '5', 'the newer draft survives the refresh');
+  assert.ok('disabled' in page.button('确认应用').attrs);
+});
+
+// 切机竞态：在旧机上发出的操作（gate 挂住）在切到另一台之后才回包；回包不许改界面、不许再读、不许发新请求。
+const OTHER = { id: 'm-2', name: 'Other' };
+const PREVIEW = { retention: {}, cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: NOW, affected: counts(9), sources: [] };
+const PURGED = { sourceId: 's-a', beforeAt: NOW, effectiveBeforeAt: NOW, deletedPoints: 7, deleted: { rawPoints: 7, m1Buckets: 0, m15Buckets: 0, baselines: 0, previews: 0, series: 0 }, reclaimableBytes: 0, before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null };
+async function racing(t, handlers, start, settle) {
+  const gate = deferred();
+  const named = name => storageOf({ sources: [{ ...storageOf().sources[0], sourceName: name }] });
+  const host = await open(t, { handlers: { storage: (_, options) => named(options.machine === 'm-1' ? 'OldSource' : 'NewSource'), ...handlers(gate) } });
+  await start(host.page);
+  await flush();
+  const calls = host.log.calls.length;
+  host.coda.machine = OTHER;
+  host.log.listeners.context[0]({});
+  await flush();
+  assert.match(host.page.text(), /NewSource/);
+  assert.doesNotMatch(host.page.text(), /OldSource/);
+  const reads = host.log.queries.length;
+  await settle(gate);
+  await flush();
+  assert.equal(host.log.queries.length, reads, 'nothing is read again because of the old machine');
+  assert.equal(host.log.calls.length, calls);
+  assert.ok(host.log.queries.slice(reads).every(q => q.options.machine === 'm-2'));
+  assert.ok(!('disabled' in host.page.button('预览影响').attrs), 'the new machine is not left busy');
+  return host.page;
+}
+
+test('切机竞态：旧机的 describe 与预览回包被忽略', async t => {
+  const page = await racing(t, gate => ({ describe: (_, options) => (options.machine === 'm-1' ? gate.promise : { series: [], nextCursor: null }), 'preview-retention': () => gate.promise }),
+    async page => { page.button('展开序列').click(); await flush(); type(page, '原始点保留（小时）', '1'); page.button('预览影响').click(); },
+    async gate => gate.resolve({ ...PREVIEW, series: [catalog[0]], nextCursor: "more" }));
+  assert.doesNotMatch(page.text(), /CPU 占用|加载更多|预计删除/);
+});
+
+test('切机竞态：旧机的应用回包被忽略，不会在新机上重读', async t => {
+  const page = await racing(t, gate => ({ 'preview-retention': () => PREVIEW, 'apply-retention': () => gate.promise }),
+    async page => { page.button('预览影响').click(); await flush(); page.button('确认应用').click(); },
+    async gate => gate.resolve({ retention: {}, deleted: counts(1), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null }));
+  assert.doesNotMatch(page.text(), /已应用/);
+});
+
+test('切机竞态：旧机的清理回包被忽略，不会在新机上重读', async t => {
+  const page = await racing(t, gate => ({ 'purge-source': () => gate.promise }),
+    async page => { page.button('清理 24 小时前').click(); page.button('确认清理').click(); },
+    async gate => gate.resolve(PURGED));
+  assert.doesNotMatch(page.text(), /已清理/);
+});
+
+test('清理后重读 storage 失败：体积变化用 purge-source 自己返回的 after，不拿旧缓存冒充，并保留刷新失败提示', async t => {
+  const result = { sourceId: 's-a', beforeAt: NOW, effectiveBeforeAt: NOW, deletedPoints: 5, deleted: { rawPoints: 5, m1Buckets: 0, m15Buckets: 0, baselines: 0, previews: 0, series: 0 }, reclaimableBytes: 0,
+    before: bytesOf(10 * 1024 * 1024, 512 * 1024), after: bytesOf(9 * 1024 * 1024, 2 * 1024 * 1024), previewSynced: true, previewError: null };
+  let reads = 0;
+  const { page } = await open(t, { handlers: { storage: () => { if (reads++) throw new Error('读超时'); return storageOf(); }, 'purge-source': () => result } });
+  page.button('清空全部历史').click();
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /文件体积：10\.0 MB → 9\.0 MB/);
+  assert.match(page.text(), /可复用空闲：512 KB → 2\.0 MB/);
+  assert.match(page.text(), /刷新失败：读超时/);
+});
+
+test('第二次清理失败后的刷新只更新总览，不改写上一次成功清理的体积报告', async t => {
+  const MB = 1024 * 1024;
+  let purges = 0;
+  const result = { sourceId: 's-a', beforeAt: NOW, effectiveBeforeAt: NOW, deletedPoints: 5, deleted: { rawPoints: 5, m1Buckets: 0, m15Buckets: 0, baselines: 0, previews: 0, series: 0 }, reclaimableBytes: 0,
+    before: bytesOf(10 * MB, 512 * 1024), after: bytesOf(7 * MB, MB), previewSynced: true, previewError: null };
+  const { page } = await open(t, { storages: [storageOf(), storageOf({ totalBytes: 6 * MB }), storageOf({ totalBytes: 5 * MB })],
+    handlers: { 'purge-source': () => { if (purges++) throw new Error('超时'); return result; } } });
+  page.button('清空全部历史').click();
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /文件体积：10\.0 MB → 6\.0 MB/);
+  page.button('清空全部历史').click();
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /清理失败：超时/);
+  assert.match(page.text(), /文件体积：10\.0 MB → 6\.0 MB/, 'the earlier report keeps its own after');
+  assert.match(page.text(), /磁盘占用与预算5\.0 MB/, 'the overview shows the newest read');
+});
