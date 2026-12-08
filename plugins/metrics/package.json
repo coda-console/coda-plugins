@@ -27,6 +27,9 @@
     "metrics/series@1": [
       "read",
       "admin"
+    ],
+    "coda/machine@1": [
+      "read"
     ]
   },
   "contributes": {
@@ -1555,6 +1558,18 @@
                   ],
                   "additionalProperties": false,
                   "description": "清理后。"
+                },
+                "previewSynced": {
+                  "type": "boolean",
+                  "description": "数据改动已提交之后，预览与发现记录是否已刷新并发布；false 时改动仍已生效，预览由后续每分钟的维护自动重试。"
+                },
+                "previewError": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "previewSynced 为 false 时的失败摘要，否则为 null。",
+                  "maxLength": 500
                 }
               },
               "required": [
@@ -1749,6 +1764,18 @@
                   ],
                   "additionalProperties": false,
                   "description": "清理后。"
+                },
+                "previewSynced": {
+                  "type": "boolean",
+                  "description": "数据改动已提交之后，预览与发现记录是否已刷新并发布；false 时改动仍已生效，预览由后续每分钟的维护自动重试。"
+                },
+                "previewError": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "previewSynced 为 false 时的失败摘要，否则为 null。",
+                  "maxLength": 500
                 }
               },
               "required": [

@@ -46,6 +46,9 @@ const floorTo = (at, step) => Math.floor(at / step) * step;
 const ceilTo = (at, step) => Math.ceil(at / step) * step;
 const minOf = (...values) => { const known = values.filter(v => v !== null && v !== undefined); return known.length ? Math.min(...known) : null; };
 const latestOf = (rawHi, m1Hi, m15Hi) => rawHi ?? (m1Hi === null || m1Hi === undefined ? (m15Hi === null || m15Hi === undefined ? null : m15Hi + M15) : m1Hi + MINUTE);
+// 持久化进库的错误文案至多这么长，免得超长的序列 ID 或来源报错撑大库。
+export const ERROR_MAX = 512;
+const clip = text => (text.length > ERROR_MAX ? `${text.slice(0, ERROR_MAX - 1)}…` : text);
 const isMs = value => Number.isSafeInteger(value) && value >= 0;
 
 function retentionProblem({ rawRetentionHours: raw, m1RetentionHours: m1, m15RetentionDays: m15 }) {
@@ -117,7 +120,7 @@ class Store {
 
   get status() { return this.meta('status', { overBudget: false, lastError: null, updatedAt: 0 }); }
 
-  setStatus(patch) { this.setMeta('status', { ...this.status, ...patch, updatedAt: this.now() }); }
+  setStatus(patch) { this.setMeta('status', { ...this.status, ...patch, ...(typeof patch.lastError === 'string' && { lastError: clip(patch.lastError) }), updatedAt: this.now() }); }
 
   // 设置：rawRetentionHours、m1RetentionHours、m15RetentionDays、maxBytes、maxSeries；不给的沿用当前值。
   configure(config) {
@@ -176,7 +179,7 @@ class Store {
         if (at < w1) dirty.set(`${series.id}:${floorTo(at, MINUTE)}`, [series.id, floorTo(at, MINUTE)]);
       }
       for (const [series, start] of dirty.values()) this.recompute(series, start, w1, w15);
-      this.q('UPDATE sources SET last_write_at = CASE WHEN ? THEN ? ELSE last_write_at END, last_error = ? WHERE source_id = ?').run(result.accepted ? 1 : 0, now, lastError, source.sourceId);
+      this.q('UPDATE sources SET last_write_at = CASE WHEN ? THEN ? ELSE last_write_at END, last_error = ? WHERE source_id = ?').run(result.accepted ? 1 : 0, now, lastError && clip(lastError), source.sourceId);
       if (lastError?.startsWith('max_series')) this.setStatus({ lastError });
     });
     return result;
@@ -293,17 +296,17 @@ class Store {
       });
       bytes = disk();
     }
-    let over = bytes > maxBytes;
-    const lastError = deleted ? `over_budget：文件 ${before} 字节超出预算 ${maxBytes}，从最旧的数据起裁剪了 ${deleted} 行${over ? '，仍超出预算，暂停写入' : ''}`
-      : over ? `over_budget：文件 ${bytes} 字节超出预算 ${maxBytes}，已无可删的历史，暂停写入` : null;
-    transaction(this.db, () => this.setStatus(lastError ? { overBudget: over, lastError } : { overBudget: false }));
-    // 写完状态再截断 WAL，按最终落盘的字节核定；写状态本身把文件推过预算的，也记为超预算。
-    bytes = disk();
-    if (!over && bytes > maxBytes) {
-      over = true;
-      transaction(this.db, () => this.setStatus({ overBudget: true, lastError: `over_budget：文件 ${bytes} 字节超出预算 ${maxBytes}，暂停写入` }));
+    let over = false;
+    // 按当前字节核定并写状态，写完再截断 WAL 重新量：状态写入把文件推过预算（未超 → 超）、或截断后回到预算内（超 → 回到预算内），都按最终字节再核定，至多再核定 3 次。
+    const settle = () => {
+      over = bytes > maxBytes;
+      const lastError = deleted ? `over_budget：文件 ${before} 字节超出预算 ${maxBytes}，从最旧的数据起裁剪了 ${deleted} 行${over ? '，仍超出预算，暂停写入' : ''}`
+        : over ? `over_budget：文件 ${bytes} 字节超出预算 ${maxBytes}，已无可删的历史，暂停写入` : null;
+      transaction(this.db, () => this.setStatus(lastError ? { overBudget: over, lastError } : { overBudget: false }));
       bytes = disk();
-    }
+    };
+    settle();
+    for (let again = 0; again < 3 && over !== bytes > maxBytes; again++) settle();
     return { overBudget: over, bytes, deleted };
   }
 
@@ -552,9 +555,9 @@ class Store {
 
   // —— 预览 ——
 
-  // 每个来源取至多 2 条首选序列最近 24 个完整分钟的值，缓存进 previews 表；超出容量预算期间不写（同 ingest 拒收）。
+  // 每个来源取至多 2 条首选序列最近 24 个完整分钟的值，缓存进 previews 表；超出容量预算期间不写（同 ingest 拒收），返回 { refreshed: false, reason: 'over_budget' }，调用方据此知道缓存没有更新。
   refreshPreviews() {
-    if (this.status.overBudget) return;
+    if (this.status.overBudget) return { refreshed: false, reason: 'over_budget' };
     const end = floorTo(this.now(), MINUTE), start = end - PREVIEW_POINTS * MINUTE;
     transaction(this.db, () => {
       for (const src of this.q('SELECT source_id, object_id FROM sources').all()) {
@@ -568,6 +571,7 @@ class Store {
           .run(src.source_id, src.object_id, JSON.stringify(series), this.now());
       }
     });
+    return { refreshed: true };
   }
 
   // metrics/series@1 发现记录的 spec：来源数、序列数与按对象合并的有界预览（来自预览缓存）。
