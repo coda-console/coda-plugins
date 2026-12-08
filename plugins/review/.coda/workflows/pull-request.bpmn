@@ -363,7 +363,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 
 {{review.report}}
 
-补充要求：{{approve.note}}
+补充要求：{{if approve.note = null or approve.note = "" then "没有。" else approve.note}}
 
 请先核实意见在当前版本是否仍成立，再修改、验证并推送，然后答复 completed；新版本会重新评审，再请用户批准。做不了就答复 rejected。</documentation>
         </userTask>

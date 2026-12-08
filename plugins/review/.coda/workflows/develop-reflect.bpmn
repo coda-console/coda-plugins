@@ -156,7 +156,7 @@
           <coda:optionList value="=joiners.list" />
           <coda:option default="true" id="notify" name="全部完成后通知 Agent" detail="合并及所选流程结束后通知" />
         </coda:choice>
-        <coda:choice id="stop" name="暂不合并" note="required" />
+        <coda:choice id="stop" name="暂不合并" />
       </extensionElements>
     </userTask>
     <sequenceFlow id="approve-how" sourceRef="approve" targetRef="approved" />

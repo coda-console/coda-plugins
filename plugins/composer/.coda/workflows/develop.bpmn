@@ -431,8 +431,8 @@ PR：{{pr.url}}
 {{if device-result.feedback = null then "" else device-result.feedback}}
 {{if inputs.device = "" then "" else "验收期间设备 " + inputs.device + " 一直被本段占着。"}}
 {{if inputs.hold = "" then "" else "验收期间组 " + inputs.hold + " 也一直被本段占着。"}}
-请在设备上验收。选「不行」必须写具体意见或附上截图，交回主 Agent，回到需求进行中。</documentation>
-        <extensionElements><coda:choice id="yes" name="通过" primary="true" /><coda:choice id="no" name="不行" note="required" /></extensionElements>
+请在设备上验收。选「不行」时建议写具体意见或附上截图（不强制），交回主 Agent，回到需求进行中。</documentation>
+        <extensionElements><coda:choice id="yes" name="通过" primary="true" /><coda:choice id="no" name="不行" /></extensionElements>
       </userTask>
       <sequenceFlow id="device-result-flow" sourceRef="device" targetRef="device-result" />
       <scriptTask id="device-result" name="读取验收意见" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
@@ -533,7 +533,7 @@ head：{{pr.head}}
           <coda:optionList value="=joiners.list" />
           <coda:option id="notify" name="全部完成后通知 Agent" default="true" />
         </coda:choice>
-        <coda:choice id="stop" name="暂不合并" note="required" />
+        <coda:choice id="stop" name="暂不合并" />
       </extensionElements>
     </userTask>
     <sequenceFlow id="approve-route" sourceRef="approve" targetRef="approval-result" />
