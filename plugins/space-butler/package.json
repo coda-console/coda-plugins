@@ -4,7 +4,7 @@
   "displayName": "空间管家",
   "description": "悬浮在屏幕上的空间管家：随时发起管家会话、看本机待签控制面操作与近期管家会话",
   "icon": { "symbol": "sparkles", "color": "indigo" },
-  "version": "0.1.3",
+  "version": "0.1.4",
   "categories": ["Skills 与工具"],
   "type": "module",
   "main": "main.mjs",
