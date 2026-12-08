@@ -67,6 +67,9 @@ select { flex: 1 1 180px; }
 .models { margin-top: 2px; }
 .row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding: 3px 0; }
 .route { padding: 4px 0; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); overflow-wrap: anywhere; }
+.steps { margin-top: 2px; }
+.steps summary { cursor: pointer; color: var(--coda-accent, #0a84ff); }
+.step-line { margin: 2px 0 0 8px; font-variant-numeric: tabular-nums; color: var(--coda-secondary, #6e6e73); padding-left: 8px; border-left: 2px solid var(--coda-separator, rgba(60, 60, 67, .18)); }
 
 /* 来源页签 */
 .sources { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }

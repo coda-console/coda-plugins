@@ -308,6 +308,33 @@ function leafRow(leaf) {
     list?.state === 'error' ? h('p', { class: 'warn small' }, `拉不到型号：${list.error}`) : null);
 }
 
+// 逐候选轨迹（新节点的路由记录才有；旧节点没有 requestId、steps，照旧只画一行摘要）。
+const SKIPS = { offline: '离线、停用或未就绪，跳过', budget_attempts: '尝试次数已达上限，未尝试', budget_timeout: '总时限已到，未尝试' };
+const OUTCOMES = { http_error: 'HTTP 错误', quota_exhausted: '配额耗尽', transport_error: '连接失败', connect_timeout: '连接超时', headers_timeout: '等响应头超时', aborted: '客户端取消', invalid_url: '地址无效' };
+const SCOPES = { leaf: '叶子', pool: '额度池' };
+const KINDS = { quota: '配额耗尽', transient: '可重试', other: '鉴权或找不到' };
+const opened = new Set();   // 展开了轨迹的请求（按关联号），重绘后保持
+
+function stepText(step, known) {
+  const action = step.action === 'forwarded' ? '已转发'
+    : step.action === 'skipped' ? (step.reason === 'cooldown' ? `冷却中，跳过（${SCOPES[step.cooldownScope] ?? ''} · ${KINDS[step.cooldownKind] ?? ''}）` : SKIPS[step.reason] ?? step.reason)
+      : `失败：${OUTCOMES[step.outcome] ?? step.outcome}${step.cooldownScope ? `，冷却${SCOPES[step.cooldownScope] ?? ''}` : ''}`;
+  return [action, known(step.leafId), step.model, step.status, step.ms === undefined ? null : `${step.ms} 毫秒`].filter(x => x !== null && x !== undefined && x !== '').join(' · ');
+}
+
+function routeRow(item, known) {
+  const flags = [item.streamBroken ? '流中途中断' : null, item.budgetExhausted ? '触达尝试预算' : null, item.skipped > 0 ? `跳过 ${item.skipped} 个候选` : null, item.attempts > 1 ? `尝试 ${item.attempts} 次` : null].filter(Boolean);
+  const detailed = item.steps?.length && (item.switched || item.skipped > 0 || item.streamBroken || item.steps.some(step => step.action === 'failed'));
+  const key = item.requestId ?? `${item.at}`;
+  return h('div', { class: 'route' },
+    h('div', { class: 'num' }, `${clock(item.at)} ${item.group} · ${API_LABELS[item.api] ?? item.api}${item.switched ? ' · 切换过' : ''}${item.requestId ? ` · #${item.requestId}` : ''}`),
+    h('div', { class: 'secondary num' }, [item.leafId ? known(item.leafId) : item.status === 499 ? '客户端取消' : '无可用叶子', item.model, item.tier ? `${item.tier}（${COST_LABELS[item.cost] ?? item.cost}）` : null, item.status, `${item.ms} 毫秒`].filter(x => x !== null && x !== '').join(' · ')),
+    flags.length ? h('div', { class: 'warn small' }, flags.join(' · ')) : null,
+    detailed ? h('details', { class: 'steps', open: opened.has(key), ontoggle: event => { if (event.target.open) opened.add(key); else opened.delete(key); } },
+      h('summary', {}, `逐候选轨迹（${item.steps.length} 步）`),
+      item.steps.map(step => h('div', { class: 'step-line' }, stepText(step, known)))) : null);
+}
+
 function drawDiag() {
   const at = anchorNode(), now = Date.now(), cooldowns = status?.cooldowns ?? [], recent = [...(status?.recent ?? [])].reverse();
   const known = id => leafTitle(id);
@@ -319,9 +346,7 @@ function drawDiag() {
       cooldowns.length ? cooldowns.map(item => h('div', { class: 'row' }, h('span', { class: 'truncate' }, `${item.scope === 'leaf' ? '叶子' : '额度池'} ${item.scope === 'leaf' ? known(item.key) : item.key}`),
         h('span', { class: 'secondary num' }, `剩余 ${span(item.until - now)} · ${item.reason}`))) : empty('没有冷却中的叶子或额度池。', true),
       h('h3', {}, '最近的路由'),
-      recent.length ? recent.map(item => h('div', { class: 'route' },
-        h('div', { class: 'num' }, `${clock(item.at)} ${item.group} · ${API_LABELS[item.api] ?? item.api}${item.switched ? ' · 切换过' : ''}`),
-        h('div', { class: 'secondary num' }, [item.leafId ? known(item.leafId) : '无可用叶子', item.model, item.tier ? `${item.tier}（${COST_LABELS[item.cost] ?? item.cost}）` : null, item.status, `${item.ms} 毫秒`].filter(x => x !== null && x !== '').join(' · ')))) : empty('还没有路由记录。', true)) : null);
+      recent.length ? recent.map(item => routeRow(item, known)) : empty('还没有路由记录。', true)) : null);
 }
 
 // ——— 启动 ———
