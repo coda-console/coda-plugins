@@ -3,6 +3,10 @@ import { Readable, Writable } from 'node:stream';
 import { ndJsonStream } from '@agentclientprotocol/sdk';
 import { openIsolated } from '../friend-runtime.mjs';
 import { forwardRequest } from './forward.mjs';
+import { agentPolicy } from './policy.mjs';
+
+try { agentPolicy(process.env, true); }
+catch (error) { process.stderr.write(`${error.message}\n`); process.exit(1); }
 
 const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback, CODA_PLUGIN_STATE: state } = process.env;
 if (!directory || !callback || !state) throw new Error('缺少 Core 隔离运行时环境');

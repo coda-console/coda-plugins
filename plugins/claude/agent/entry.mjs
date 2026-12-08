@@ -5,6 +5,11 @@
 import { Readable, Writable } from 'node:stream';
 import { ndJsonStream } from '@agentclientprotocol/sdk';
 import { ClaudeSession } from './session.mjs';
+import { agentPolicy } from './policy.mjs';
+
+// Before anything the entry does, whichever way it was started: forgetting isolated sessions is a borrowed run's too.
+try { agentPolicy(process.env, !!process.env.CODA_CLAUDE_FRIEND_MCP || process.argv[2] === '--forget-isolated'); }
+catch (error) { process.stderr.write(`${error.message}\n`); process.exit(1); }
 
 if (process.argv.includes('--help')) {
   process.stdout.write('coda-claude: Claude Code as an ACP agent for Coda over standard input and output; no terminal UI.\n');
