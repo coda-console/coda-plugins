@@ -6,6 +6,21 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash（含后台命令的 `workspace__bash_output`、`workspace__bash_stop`，主控有这两个工具才有）由主控执行，Bash 走 Coda 审批。借用会话里给主控和各 MCP 的 HTTP 配置都带 `timeout: 660000`（毫秒）：Claude Code 对 HTTP MCP 的单次调用默认只等 60 秒，会让主控转发的远程执行（最长 600 秒）在 60 秒撞上 `The operation timed out.`。放行的主控工具是 `workspace__` 开头的那些，其余主控工具不放行；只有前三个工具的旧主控照常使用。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
 
+## 封装会话（`CODA_AGENT_POLICY=packaged`）
+
+宿主设 `CODA_AGENT_POLICY=packaged` 启动入口时（`"packaged": true`），会话是封装会话：Agent 的工具只有宿主在 `session/new`、`session/load` 的 `mcpServers` 里交来的 stdio 服务（如 `coda`）。该变量未设是普通会话，设了而不是 `packaged`（含空字符串）一律拒绝：`entry.mjs` 往 stderr 写原因并以退出码 1 结束，`ClaudeSession` 抛错。封装与好友借用（`CODA_CLAUDE_FRIEND_MCP`、隔离入口）互斥，同时出现同样拒绝。校验在 `agent/policy.mjs`。
+
+四条封装承诺靠这些开关兑现：
+
+- **没有原生工具、Skill、斜杠命令：** `tools: []`（`--tools ''`）、`--disable-slash-commands`；`additionalDirectories` 不论宿主或调用方是否传入都丢弃。
+- **不读外部配置、不走外部 MCP：** `settingSources: []`（`--setting-sources ''`）、`--strict-mcp-config`，并总是写出 `{ mcpServers }` 的 `mcp-config` 文件，没有 MCP 服务也是 `{ mcpServers: {} }`，Claude Code 不会回头找默认或项目里的 MCP；`ENABLE_CLAUDEAI_MCP_SERVERS=false` 关掉 claude.ai 的连接器。
+- **没有宿主的环境和 Shell：** 不启会话 Shell；Claude 进程环境里删掉 `CLAUDE_CODE_SHELL` 和所有 `CODA_*`（先把 `CODA_SESSION_TMP` 写进 `CLAUDE_CODE_TMPDIR`）。MCP 服务自己的 `env`（如 `CODA_TOKEN`）在 `mcp-config` 文件里，不受影响。
+- **审批模式照常：** 封装与审批档正交，`default`、`plan`、`dontAsk`、`auto`、`bypassPermissions` 都能切（保留 `allowDangerouslySkipPermissions`）。`bypassPermissions` 只让传入的 MCP 工具不再询问，因为 `tools: []` 与 `strict-mcp-config` 之下没有别的工具可放行。`canUseTool` 另有一道：工具名不以 `mcp__<传入的服务名>__` 开头（含 `AskUserQuestion`）一律拒绝；传入服务的工具走审批卡片，卡片上只留「仅允许本次」和 `session`、`cliArg` 范围的规则建议，写 `userSettings`、`projectSettings`、`localSettings`、增删目录、切换模式的建议不展示。
+
+本地的 `claude.modelProviders`（如 DeepSeek 的 `anthropic-messages` 服务）和本机 Claude 登录照常可用。换模型（含在 Claude 自己的模型与服务的模型间重启查询）、换审批档和推理强度、`session/load` 续接，用的都是同一份封口后的启动参数。
+
+封装会话不支持：`/compact`（`initialize` 不宣告 `compact`，直接请求回 `compacted: false`）、`ultracode`（不暴露，设置被拒）、借用运行。
+
 ## 隔离借用的休眠
 
 隔离借用的轮次完成后，Claude 空闲且 ACP 回执、MCP 回调和后台工作都已结算时，出借端退出原生 Claude CLI。Core 继续托管 ACP 连接。下轮用原生历史恢复，沿用会话指令、MCP 定义和主控的本会话审批。休眠期间可以改下轮配置、取消或查执行回执。

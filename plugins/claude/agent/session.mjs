@@ -21,6 +21,7 @@ import { chosenServices, listedModels, serviceReference, serviceSettings } from 
 import { SessionTitle } from './titles.mjs';
 import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
 import { permissionRequest } from './permissions.mjs';
+import { agentPolicy } from './policy.mjs';
 import { toolCallFields, ToolCallCache } from './tools.mjs';
 import { elicitationForm, questionForm } from './questions.mjs';
 import { ClaudeWaits } from './waits.mjs';
@@ -65,6 +66,9 @@ const refused = error => {
   return new RequestError(error.code ?? -32603, error.message, { _meta: { coda: { failure } } });
 };
 const denied = { behavior: 'deny', message: 'Coda 没有在请求结束前给出审批' };
+const sealed = { behavior: 'deny', message: '封装会话只能使用宿主传入的 MCP 工具' };
+// What a packaged session offers to remember of an approval stays with that session: no settings file, directory or mode of Coda's.
+const SESSION_RULES = new Set(['addRules', 'replaceRules', 'removeRules']), SESSION_SCOPES = new Set(['session', 'cliArg']);
 // A child session's output that comes before its task, kept until the task names that session: all of it, since what streamed
 // counts as said, a message's streamed pieces as one.
 const CHUNKS = new Set(['agent_message_chunk', 'agent_thought_chunk']);
@@ -90,6 +94,16 @@ class InputStream {
 // The project machine's `workspace__` tools (older backends list only the first three) are what the controller may be asked for.
 const CONTROLLER_PREFIX = 'mcp__controller__workspace__';
 const CONTROLLER_TOOLS = ['read_file', 'write_file', 'bash', 'bash_output', 'bash_stop'].map(name => `${CONTROLLER_PREFIX}${name}`);
+// What a borrowed and a packaged session share: no native tools, no settings files, no slash commands (so no skills), no
+// Coda variables in Claude's environment, and only the MCP servers that were configured (`mcp-config`).
+function seal(launch) {
+  for (const name of Object.keys(launch.env)) {
+    if (name.startsWith('CODA_') || name === 'CLAUDE_CODE_SHELL') delete launch.env[name];
+  }
+  launch.env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
+  Object.assign(launch, { tools: [], settingSources: [], extraArgs: { ...launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null } });
+  delete launch.additionalDirectories;
+}
 // Claude Code ends a tool call on an HTTP MCP server after 60 seconds unless the server says otherwise; remote-exec may run 600.
 const MCP_TOOL_TIMEOUT_MS = 660_000;
 
@@ -108,6 +122,8 @@ export class ClaudeSession {
     this.turnModels = new Set();
     // The model services chosen in Coda (providers.mjs), and the service's model the query runs on: null on Claude's own.
     this.borrowed = borrowed;
+    // Packaged by the host (`CODA_AGENT_POLICY`, policy.mjs): its tools are only the MCP servers it gives at open.
+    this.packaged = agentPolicy(env, !!borrowed) === 'packaged';
     if (borrowed?.isolated) this.pendingInputs = [];
     this.services = borrowed ? [] : chosenServices(env); this.serviceModel = null;
     this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
@@ -133,7 +149,7 @@ export class ClaudeSession {
       .onRequest('initialize', params => params ?? {}, ({ params }) => {
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
-          agentCapabilities: { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && { compact: {} }), sessionState: {} } } },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {} } } },
           _meta: { steering: { supported: true } } };
       })
       // Read these requests as sent: the SDK's own parsers drop fields its schema does not name.
@@ -191,11 +207,13 @@ export class ClaudeSession {
       const environment = this.borrowed ? { ...this.env } : await this.environment(this.env);
       if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       this.sessionId = resume ?? randomUUID(); this.cwd = dir;
-      const shell = this.borrowed ? null : sessionShell(this.env, dir);
+      const shell = this.borrowed || this.packaged ? null : sessionShell(this.env, dir);
       // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
       if (this.borrowed) this.borrowed.names = _meta?.coda?.friendMcpNames ?? [];
       const servers = this.borrowed ? this.mcpServersForBorrowing() : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
+      // The tool names Claude Code gives these servers' tools (its names for the servers keep letters, digits, `_` and `-`).
+      if (this.packaged) this.prefixes = Object.keys(servers).map(name => `mcp__${name.replace(/[^a-zA-Z0-9_-]/g, '_')}__`);
       // What every query of the session starts with; a model of a chosen service runs in a query of its own (`reroute`).
       this.launch = {
         // Skipping every approval is a mode the user may switch to later; the SDK refuses it unless allowed at start.
@@ -206,7 +224,8 @@ export class ClaudeSession {
         // message would start a turn Coda cannot attribute. Continuing a native subagent is in-process and unaffected.
         settings: { crossSessionInbound: 'refuse' },
         includePartialMessages: true, forwardSubagentText: true, cwd: dir,
-        ...(Object.keys(servers).length ? { extraArgs: { 'mcp-config': this.mcpConfig({ mcpServers: servers }) } } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
+        // A packaged session always has its own list, empty or not, so that Claude Code never looks for another.
+        ...(Object.keys(servers).length || this.packaged ? { extraArgs: { 'mcp-config': this.mcpConfig({ mcpServers: servers }) } } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
         // Identify Coda even when a parent supplied an SDK label (anthropics/claude-code#97074).
         // Claude Code reports running and idle only when asked: idle is what ends a task's wait.
         // Claude Code's own temp root (scratchpad, tasks) goes under the directory Coda reclaims with the session; older backends give none.
@@ -224,19 +243,16 @@ export class ClaudeSession {
         onElicitation: (request, context) => this.elicitation(request, context),
         stderr: data => process.stderr.write(data),
       };
+      // A packaged session keeps the approval modes, bypass included (`allowDangerouslySkipPermissions`): a mode only decides
+      // whether the host's MCP tools are asked about, and with `tools: []` and no settings there are no others to skip asking for.
+      if (this.packaged) seal(this.launch);
       if (this.borrowed) {
-        const env = this.launch.env;
-        for (const name of Object.keys(env)) {
-          if (name.startsWith('CODA_') || name === 'CLAUDE_CODE_SHELL') delete env[name];
-        }
-        Object.assign(env, { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
+        seal(this.launch);
         Object.assign(this.launch, {
-          tools: [], settingSources: [], allowDangerouslySkipPermissions: false,
+          allowDangerouslySkipPermissions: false,
           ...(!this.borrowed.server && { persistSession: false }),
           allowedTools: [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`, ...(this.borrowed.names ?? []).map(name => `mcp__${name}__*`)], permissionMode: 'dontAsk',
-          extraArgs: { ...this.launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null },
         });
-        delete this.launch.additionalDirectories;
         this.current.mode = 'dontAsk';
       }
       const listed = listedModels(this.services, this.env.CODA_PLUGIN_STATE);
@@ -319,6 +335,7 @@ export class ClaudeSession {
   }
   // Whether the query's model can run Ultracode (sdk Settings.ultracode), and whether it does; null where it cannot.
   async ultracode() {
+    if (this.packaged) return null;
     const { applied } = await this.query.getSettings();
     return applied.ultracodeAvailable ? applied.ultracode === true : null;
   }
@@ -582,6 +599,7 @@ export class ClaudeSession {
   compact({ sessionId }) {
     if (sessionId !== this.sessionId) throw failure('没有这个会话', -32602);
     if (this.pendingInputs) return { compacted: false, reason: '隔离 Claude 禁用了斜杠命令，无法使用 /compact' };
+    if (this.packaged) return { compacted: false, reason: '封装会话禁用了斜杠命令，无法使用 /compact' };
     if (this.phase !== 'running' || this.rerouting) return { compacted: false, reason: 'Claude 会话未在运行' };
     if (this.prompts.size || this.turning || this.opening || this.compacting || this.waits.handling || this.waits.unclaimed) return { compacted: false, reason: '会话正在进行一轮' };
     return new Promise(answer => {
@@ -630,6 +648,10 @@ export class ClaudeSession {
     if (this.borrowed) {
       const allowed = toolName.startsWith(CONTROLLER_PREFIX) || this.borrowed.names?.some(name => toolName.startsWith(`mcp__${name}__`));
       return Promise.resolve(allowed ? { behavior: 'allow', updatedInput: input } : denied);
+    }
+    if (this.packaged) {
+      if (!this.prefixes.some(prefix => toolName.startsWith(prefix))) return Promise.resolve(sealed);
+      context = { ...context, suggestions: context.suggestions?.filter(change => SESSION_RULES.has(change.type) && SESSION_SCOPES.has(change.destination)) };
     }
     // A subagent's request opens no turn of Claude's own while a compaction Coda asked for goes (receive).
     if (!this.compacting || !context.agentID) this.begin();
