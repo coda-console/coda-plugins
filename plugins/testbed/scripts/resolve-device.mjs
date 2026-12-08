@@ -1,4 +1,4 @@
-// Resolve names once for workflows and host-sim. Links in the group-owner answer are already filtered to this machine by Coda;
+// Resolve names once for workflows and testbed-sim. Links in the group-owner answer are already filtered to this machine by Coda;
 // an answer with `reachable: false` is a group this machine cannot reach, held at `location`, reached by `reachedBy`.
 import { execFileSync } from 'node:child_process';
 import { devices } from './registry.mjs';
