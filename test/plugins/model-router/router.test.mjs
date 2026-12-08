@@ -5,6 +5,8 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import net from 'node:net';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { COOLDOWN, Cooldowns, LIMITS, RouterServer, candidates, classify, headerValue, isQuotaExhausted, retryAfterMs, stripHeaders } from '../../../plugins/model-router/lib/router.mjs';
 import { FakeTimers, groups, json, leaf, leafId, resetting, snapshot, stalledTransport, upstream, waitFor } from './harness.mjs';
 
@@ -79,7 +81,7 @@ test('逐跳头、Retry-After 与状态码分类的单元规则', () => {
   for (const status of [500, 501, 505, 529]) assert.deepEqual(classify(status, {}, T0), { scope: 'member', ms: COOLDOWN.fail, kind: 'transient', reason: `HTTP ${status}` }, String(status));
   for (const status of [401, 403]) {
     assert.deepEqual(classify(status, {}, T0), { scope: 'pool', ms: COOLDOWN.auth, kind: 'other', reason: `HTTP ${status}` }, String(status));
-    assert.deepEqual(classify(status, {}, T0, 'source'), { scope: 'leaf', ms: COOLDOWN.auth, kind: 'other', reason: `HTTP ${status}` }, String(status));
+    assert.deepEqual(classify(status, {}, T0, 'source'), { scope: 'pool', ms: COOLDOWN.auth, kind: 'other', reason: `HTTP ${status}` }, String(status));
   }
   assert.deepEqual(classify(404, {}, T0), { scope: 'member', ms: COOLDOWN.fail, kind: 'other', reason: 'HTTP 404' });
   assert.deepEqual(classify(429, { 'retry-after': '30' }, T0), { scope: 'pool', ms: 30_000, kind: 'transient', reason: 'HTTP 429' });
@@ -589,7 +591,7 @@ test('候选队列：叶子、额度池与「叶子+型号」三种冷却都跳�
   const clock = { t: T0 }, cooldowns = new Cooldowns(() => clock.t), leaves = [leaf(1, 'u'), leaf(2, 'u')];
   const spec = { version: { generation: 1, editor: 'a' }, groups: groups({ g: { tiers: free([[1, 'a', { pool: 'P' }], [1, 'b', { pool: 'P' }], [2, 'c']]) } }) };
   const ids = skipped => candidates(spec, 'g', 'openai-completions', leaves, cooldowns, skipped).map(({ member: { model } }) => model);
-  cooldowns.set(`pool:${leafId(1)}:a`, 1000, 'x', 'transient');
+  cooldowns.set(`member:${leafId(1)}:a`, 1000, 'x', 'transient');
   const skipped = {};
   assert.deepEqual(ids(skipped), ['b', 'c']);
   assert.equal(skipped.transient, true);
@@ -733,6 +735,21 @@ test('全部失败：401 的响应体没留下时，尾部的配额 429 也不�
   const answer = await r.ask(chat, body);
   assert.equal(answer.status, 503);
   assert.match(answer.json().error.message, /没有可用的叶子/);
+});
+
+test('配额判定：明确的限流码或短窗口速率文案不升级为长期配额耗尽；长期额度池耗尽文案照旧', () => {
+  const rate = message => JSON.stringify({ error: { code: 'rate_limit_exceeded', message } });
+  for (const message of ['Requests per minute quota exceeded', 'quota exceeded', 'usage limit reached', 'Tokens per minute limit'])
+    assert.equal(isQuotaExhausted(rate(message)), false, message);
+  for (const message of ['This key is out of its allowance', 'Credits exhausted', '额度已用尽', '余额不足', 'Billing hard limit reached', 'Free usage limit reached', 'Monthly usage limit reached'])
+    assert.equal(isQuotaExhausted(rate(message)), true, message);
+  for (const code of ['rate_limited', 'too_many_requests', 'requests_per_minute', 'tokens_per_minute', 'rpm_limit_exceeded', 'tpm_limit_exceeded', 'concurrency_limit_exceeded'])
+    assert.equal(isQuotaExhausted(JSON.stringify({ code, message: 'quota exceeded' })), false, code);
+  for (const text of ['Requests per minute quota exceeded', 'quota exceeded: 60 rpm', 'Usage limit reached, tokens per second'])
+    assert.equal(isQuotaExhausted(text), false, text);
+  assert.equal(isQuotaExhausted(JSON.stringify({ error: { code: 'insufficient_quota', message: 'per minute' } })), true);
+  assert.equal(isQuotaExhausted(JSON.stringify({ error: { code: 'x', message: 'Quota exceeded' } })), true);
+  assert.equal(isQuotaExhausted(JSON.stringify({ meta: 'quota exceeded', error: { code: 'x', message: 'slow down' } })), false, '只看错误消息字段');
 });
 
 test('配额判定：JSON 转义（\\uXXXX）与大小写不影响错误码与文案匹配', () => {
@@ -1023,4 +1040,109 @@ test(`预算截断填满 ${LIMITS.steps} 条后，队尾的冷却跳过不再追
   assert.deepEqual([record.attempts, record.budgetExhausted, record.steps[0].action, record.steps[0].leafId], [1, true, 'failed', leafId(1)]);
   assert.equal(record.steps.filter(({ reason }) => reason === 'budget_timeout').length, LIMITS.steps - 1);
   assert.equal(record.skipped, 67);   // 66 个预算截断 + 同叶另一型号的冷却跳过，超出的只计数
+});
+
+// 上游带 content-encoding 回压缩的 429：路由器解开后分类，回放仍是原始字节与头。
+const encoded = (encoding, bytes, status = 429) => (req, res) => { res.writeHead(status, { 'content-type': 'application/json', 'content-encoding': encoding, 'content-length': bytes.length }); res.end(bytes); };
+const quotaText = JSON.stringify(quotaBody);
+
+for (const [encoding, bytes] of [['gzip', gzipSync(quotaText)], ['x-gzip', gzipSync(quotaText)], ['deflate', deflateSync(quotaText)], ['br', brotliCompressSync(quotaText)], ['gzip, br', brotliCompressSync(gzipSync(quotaText))], ['identity', Buffer.from(quotaText)]]) {
+  test(`压缩的 429 响应体（${encoding}）解开后按配额耗尽长冷却；全失败时客户端收到的是候选 1 的 503，而不是后到的压缩 429`, async t => {
+    const down = await serve(t, json(503, { from: 'down' })), packed = await serve(t, encoded(encoding, bytes));
+    const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm']]) } }, leaves: [leaf(1, `${down.url}/v1`), leaf(2, `${packed.url}/v1`)] });
+    const answer = await r.ask(chat, body);
+    assert.equal(answer.status, 503);
+    assert.deepEqual(answer.json(), { from: 'down' });
+    assert.deepEqual(r.cooldowns.entries().map(({ scope, key, until, reason }) => [scope, key, until, reason]), [
+      ['leaf', leafId(1), T0 + COOLDOWN.fail, 'HTTP 503'], ['pool', `${leafId(2)}:m`, T0 + COOLDOWN.quotaDefault, 'HTTP 429 (quota)']]);
+  });
+}
+
+test('压缩的 429 全部失败时原样回放：状态、content-encoding 头与原始字节都不改', async t => {
+  const bytes = gzipSync(quotaText), packed = await serve(t, encoded('gzip', bytes));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm']]) } }, leaves: [leaf(1, `${packed.url}/v1`)] });
+  const answer = await new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port: r.port, path: chat, method: 'POST', headers: { 'content-type': 'application/json', 'accept-encoding': 'gzip' } }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, encoding: res.headers['content-encoding'], bytes: Buffer.concat(chunks) }));
+    });
+    request.on('error', reject);
+    request.end(JSON.stringify(body));
+  });
+  assert.deepEqual([answer.status, answer.encoding], [429, 'gzip']);
+  assert.ok(answer.bytes.equals(bytes));
+});
+
+test('畸形、未知或超限（解压炸弹）的压缩 429 体不抛异常：回退原文按普通限流分类', async t => {
+  const cases = [['gzip', Buffer.from('not gzip at all')], ['gzip', gzipSync(Buffer.alloc(LIMITS.failureBody * 4))], ['zstd', Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3])], ['gzip, bogus', gzipSync(quotaText)]];
+  for (const [encoding, bytes] of cases) {
+    const bad = await serve(t, encoded(encoding, bytes)), good = await serve(t, json(200, { from: 'good' }));
+    const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm']]) } }, leaves: [leaf(1, `${bad.url}/v1`), leaf(2, `${good.url}/v1`)] });
+    assert.equal((await r.ask(chat, body)).status, 200, encoding);
+    assert.deepEqual(r.cooldowns.entries().map(({ scope, key, until, reason }) => [scope, key, until, reason]), [['pool', `${leafId(1)}:m`, T0 + COOLDOWN.retryDefault, 'HTTP 429']], encoding);
+  }
+});
+
+test('429 的限流码加短窗口文案（Requests per minute quota exceeded）仍是普通限流，按 Retry-After 冷却 10 秒', async t => {
+  const limited = await serve(t, json(429, { error: { code: 'rate_limit_exceeded', message: 'Requests per minute quota exceeded' } }, { 'retry-after': '10' })), good = await serve(t, json(200, { from: 'good' }));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm']]) } }, leaves: [leaf(1, `${limited.url}/v1`), leaf(2, `${good.url}/v1`)] });
+  assert.equal((await r.ask(chat, body)).status, 200);
+  assert.deepEqual(r.cooldowns.entries().map(({ scope, key, until, reason }) => [scope, key, until, reason]), [['pool', `${leafId(1)}:m`, T0 + 10_000, 'HTTP 429']]);
+  assert.equal(classify(429, { 'retry-after': '10' }, T0, 'service', Buffer.from(JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'Requests per minute quota exceeded' } }))).kind, 'transient');
+});
+
+for (const status of [404, 500]) {
+  test(`${status}：单型号冷却不与显式命名成「叶子:型号」的共享池冲突，用这个池名的别的成员不受影响`, async t => {
+    const a = await serve(t, json(status, { error: 'x' })), b = await serve(t, json(200, { from: 'b' }));
+    const r = await setup(t, { spec: { g: { tiers: free([[1, 'm1'], [2, 'm2', { pool: `${leafId(1)}:m1` }]]) } }, leaves: [leaf(1, `${a.url}/v1`), leaf(2, `${b.url}/v1`)] });
+    assert.deepEqual((await r.ask(chat, body)).json(), { from: 'b' });
+    assert.deepEqual((await r.ask(chat, body)).json(), { from: 'b' });
+    assert.equal(a.requests.length, 1);
+    assert.equal(b.requests.length, 2);
+    assert.deepEqual(r.cooldowns.entries().map(({ scope, key }) => [scope, key]), [['pool', `${leafId(1)}:m1`]]);
+    assert.deepEqual([...r.cooldowns.map.keys()], [`member:${leafId(1)}:m1`]);
+  });
+}
+
+test('429 冷却共享池 pool:叶子:型号：显式用这个池名的别的成员按共享池跳过', async t => {
+  const a = await serve(t, json(429, {}, { 'retry-after': '30' })), b = await serve(t, json(200, { from: 'b' })), c = await serve(t, json(200, { from: 'c' }));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm1'], [2, 'm2', { pool: `${leafId(1)}:m1` }], [3, 'm3']]) } }, leaves: [leaf(1, `${a.url}/v1`), leaf(2, `${b.url}/v1`), leaf(3, `${c.url}/v1`)] });
+  assert.deepEqual((await r.ask(chat, body)).json(), { from: 'c' });
+  assert.equal(b.requests.length, 0);
+  assert.deepEqual([...r.cooldowns.map.keys()], [`pool:${leafId(1)}:m1`]);
+});
+
+test('close()：Source 挂起等响应头时停机，同步标记为已取消：不去试备选 Source、不写伪造的超时冷却，recent 与落盘都记 499', async t => {
+  const dir = stateDir(t), calls = [];
+  const callSource = (one, request, { signal }) => {
+    calls.push(one.id);
+    return one.id === leafId(1) ? new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')))) : Promise.resolve(new Response('{}', { status: 200 }));
+  };
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm'], [2, 'm']]) } }, leaves: [{ ...leaf(1, 'http://x/v1'), origin: 'source' }, { ...leaf(2, 'http://x/v1'), origin: 'source' }], callSource, stateDir: dir });
+  const pending = r.ask(chat, body).catch(() => {});
+  await waitFor(() => calls.length === 1, 'Source A 被调用');
+  await r.server.close();
+  await pending;
+  assert.deepEqual(calls, [leafId(1)]);
+  assert.equal(r.cooldowns.size, 0);
+  assert.deepEqual(r.server.recent().map(({ status, attempts }) => [status, attempts]), [[499, 1]]);
+  assert.deepEqual(traceLines(dir).map(({ status, requestId }) => [status, requestId]), [[499, r.server.recent()[0].requestId]]);
+});
+
+test('客户端上传请求体途中断开：recent 与落盘日志都补一条 499 关联记录（没有候选、不写响应）', async t => {
+  const dir = stateDir(t), up = await serve(t, json(200, {}));
+  const r = await setup(t, { spec: { g: { tiers: free([[1, 'm']]) } }, leaves: [leaf(1, `${up.url}/v1`)], stateDir: dir });
+  const socket = net.connect(r.port, '127.0.0.1');
+  await new Promise(resolve => socket.once('connect', resolve));
+  socket.write(`POST ${chat} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"model":"g",`);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  socket.destroy();
+  await waitFor(() => r.server.recent().length === 1, '499 记录');
+  await r.server.close();
+  assert.equal(up.requests.length, 0);
+  for (const records of [r.server.recent(), traceLines(dir)]) {
+    assert.deepEqual(records.map(({ group, status, attempts, steps, leafId: id }) => [group, status, attempts, steps, id]), [['', 499, 0, [], null]]);
+    assert.match(records[0].requestId, /^[0-9a-f]{12}$/);
+  }
 });

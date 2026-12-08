@@ -155,8 +155,8 @@
 | `502`、`503`、`504` | 叶子 15 秒 | 换下一个（同一叶子上别的型号也跳过） |
 | `404`（含 Coda 资源入口的「找不到资源」「这台没有资源」与上游供应商的 `model_not_found`）、`500` 及别的 5xx | 叶子+型号 15 秒 | 换下一个（同一叶子上别的型号不受影响；付费备选仍须开启 `paidFallback`） |
 | `429`，响应体不是配额耗尽 | 额度池，按 `Retry-After`（秒或 HTTP 日期，缺省 60 秒，钳在 5–300 秒） | 换下一个；经别的机器 `direct` 流转发的来源，宿主响应头白名单不透传 `Retry-After`，一律按默认 60 秒 |
-| `429`，响应体是长期配额耗尽（`error.code`、`code`、`error.type` 为 `insufficient_quota`、`quota_exceeded`、`billing_hard_limit_reached`、`account_deactivated`，或文案含 `usage limit reached`、`quota exceeded`、`额度已用尽`、`余额不足` 等） | 额度池，缺省 15 分钟，按 `Retry-After` 钳在 5 分钟–6 小时，原因标注 `(quota)` | 换下一个；同池别的型号跳过，不同池照用。判定要读完响应体（至多 256 KiB、10 秒），读体期间先按普通 `429` 冷却 |
-| `401`、`403` | 物理叶子：额度池；Source：叶子；5 分钟 | 换下一个 |
+| `429`，响应体是长期配额耗尽（`error.code`、`code`、`error.type` 为 `insufficient_quota`、`quota_exceeded`、`billing_hard_limit_reached`、`account_deactivated`，或错误消息含 `out of its allowance`、`credits exhausted`、`额度已用尽`、`余额不足` 等；通用的 `usage limit reached`、`quota exceeded` 在没有 `rate_limit_exceeded` 等限流码、也不含 `per minute`、`rpm` 等短窗速率信号时才算；JSON 体只看错误消息字段，压缩的响应体按 `Content-Encoding` 解开后判定，回放仍是原始字节） | 额度池，缺省 15 分钟，按 `Retry-After` 钳在 5 分钟–6 小时，原因标注 `(quota)` | 换下一个；同池别的型号跳过，不同池照用。判定要读完响应体（至多 256 KiB、10 秒），读体期间先按普通 `429` 冷却 |
+| `401`、`403` | 额度池（物理叶子与 Source 相同；聚合多型号且分池或未设池时，单个型号的鉴权失败不连坐同一 Source 的别的型号）；5 分钟 | 换下一个 |
 | `400`、`413`、`422` 及别的 4xx（`401`、`403`、`404`、`429` 除外） | 无 | 不重试、不进付费兜底，原样把上游的状态、头、体返回客户端 |
 | `2xx` | 无 | 透传状态、头与流；加诊断头 `x-coda-router-leaf`、`x-coda-router-model`、`x-coda-router-tier`（非 ASCII 的用 `encodeURIComponent`）与下面的 `x-coda-router-request` |
 

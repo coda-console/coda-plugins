@@ -4,6 +4,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes } from 'node:crypto';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { eligibleTiers, groupNames, hasApi } from './policy.mjs';
@@ -67,20 +68,43 @@ export function retryAfterMs(value, now = Date.now()) {
 }
 
 const QUOTA_CODES = new Set(['insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached', 'account_deactivated']);
-const QUOTA_TEXTS = ['out of its allowance', 'usage limit reached', 'credits exhausted', 'quota exceeded', 'insufficient_quota', '额度已用尽', '余额不足'];
+const RATE_CODES = new Set(['rate_limit_exceeded', 'rate_limited', 'too_many_requests', 'requests_per_minute', 'tokens_per_minute', 'rpm_limit_exceeded', 'tpm_limit_exceeded', 'concurrency_limit_exceeded']);
+// 明确的长期账单、月度或额度池耗尽；通用的 quota exceeded、usage limit reached 要排除短窗速率限制才算。
+const LONG_TEXTS = ['out of its allowance', 'credits exhausted', 'billing hard limit', 'free usage limit reached', '额度已用尽', '余额不足'];
+const GENERIC_TEXTS = ['usage limit reached', 'quota exceeded', 'insufficient_quota'];
+const SHORT_WINDOW = ['per second', 'per minute', 'rpm', 'tpm', 'requests per', 'tokens per'];
+const DECODERS = { gzip: gunzipSync, 'x-gzip': gunzipSync, deflate: inflateSync, br: brotliDecompressSync };
 
-// 429 的响应体是否表示长期配额耗尽（而不是短暂限流）：JSON 的 error.code / code / error.type，或文案。
+// 429 的响应体是否表示长期配额耗尽（而不是短暂限流）：JSON 的 error.code / code / error.type，或文案（JSON 只看错误消息字段）。
 export function isQuotaExhausted(body) {
   if (body === null || body === undefined) return false;
-  let text = typeof body === 'string' ? body : Buffer.from(body).toString('utf8');
+  let text = typeof body === 'string' ? body : Buffer.from(body).toString('utf8'), rate = false;
   try {
     // 先按 JSON 解码（\uXXXX 转义还原），再小写归一化匹配。
     const parsed = JSON.parse(text);
-    if ([parsed?.error?.code, parsed?.code, parsed?.error?.type].some(value => typeof value === 'string' && QUOTA_CODES.has(value.toLowerCase()))) return true;
-    text = JSON.stringify(parsed);
+    if (isObject(parsed)) {
+      const codes = [parsed.error?.code, parsed.code, parsed.error?.type].filter(value => typeof value === 'string').map(value => value.toLowerCase());
+      if (codes.some(code => QUOTA_CODES.has(code))) return true;
+      rate = codes.some(code => RATE_CODES.has(code));
+      text = [parsed.error, parsed.error?.message, parsed.message, parsed.msg, parsed.detail].filter(value => typeof value === 'string').join('\n');
+    }
   } catch { /* 纯文本 */ }
   text = text.toLowerCase();
-  return QUOTA_TEXTS.some(phrase => text.includes(phrase));
+  if (LONG_TEXTS.some(phrase => text.includes(phrase)) || (text.includes('usage limit reached') && text.includes('monthly'))) return true;
+  return !rate && GENERIC_TEXTS.some(phrase => text.includes(phrase)) && !SHORT_WINDOW.some(phrase => text.includes(phrase));
+}
+
+// 失败响应体按 content-encoding（可多层，逆序解）解开再分类；未知、畸形或超限的编码回退原文。回放仍用原始字节与头。
+function decodeBody(body, encoding, limit) {
+  if (!body) return body;
+  try {
+    let out = body;
+    for (const name of String(encoding ?? '').split(',').map(one => one.trim().toLowerCase()).filter(one => one && one !== 'identity').reverse()) {
+      if (!DECODERS[name]) return body;
+      out = DECODERS[name](out, { maxOutputLength: limit });
+    }
+    return out;
+  } catch { return body; }
 }
 
 // 响应头提交前的故障分类：{ forward: true } 原样回客户端（成功，以及换叶子也没用的 4xx），否则换下一个并冷却：
@@ -94,7 +118,7 @@ export function classify(status, headers, now, origin = 'service', body = null) 
     const after = parseRetryAfter(headers['retry-after'], now);
     return { scope: 'pool', ms: after === null ? COOLDOWN.quotaDefault : Math.min(COOLDOWN.quotaMax, Math.max(COOLDOWN.quotaMin, after)), kind: 'quota', reason: `${reason} (quota)` };
   }
-  if (status === 401 || status === 403) return { scope: origin === 'source' ? 'leaf' : 'pool', ms: COOLDOWN.auth, kind: 'other', reason };
+  if (status === 401 || status === 403) return { scope: 'pool', ms: COOLDOWN.auth, kind: 'other', reason };
   if (status === 502 || status === 503 || status === 504) return { scope: 'leaf', ms: COOLDOWN.fail, kind: 'transient', reason };
   if (status === 404) return { scope: 'member', ms: COOLDOWN.fail, kind: 'other', reason };
   if (status >= 500) return { scope: 'member', ms: COOLDOWN.fail, kind: 'transient', reason };
@@ -117,11 +141,11 @@ export class Cooldowns {
   }
   sweep() { for (const key of [...this.map.keys()]) this.active(key); }
   get size() { this.sweep(); return this.map.size; }
-  entries() { this.sweep(); return [...this.map].map(([key, { until, reason }]) => ({ scope: key.slice(0, key.indexOf(':')), key: key.slice(key.indexOf(':') + 1), until, reason })); }
+  entries() { this.sweep(); return [...this.map].map(([key, { until, reason }]) => ({ scope: key.startsWith('member:') ? 'pool' : key.slice(0, key.indexOf(':')), key: key.slice(key.indexOf(':') + 1), until, reason })); }
 }
 export const leafKey = leaf => `leaf:${leaf.id}`;
 export const poolKey = member => `pool:${member.pool || `${member.leafId}:${member.model}`}`;
-export const memberKey = member => `pool:${member.leafId}:${member.model}`;
+export const memberKey = member => `member:${member.leafId}:${member.model}`;
 // 轨迹里一次 HTTP 失败的安全摘要：状态码与写下的冷却（member 归 pool），不带响应体。
 // 冷却原因与日志只写固定文案：异常、解析器或上游的原文可能带地址、查询串里的凭据。
 const REASONS = { transport_error: '连接失败', connect_timeout: '连接超时', headers_timeout: '等响应头超时' };
@@ -214,7 +238,7 @@ export class RouterServer {
   constructor({ getPolicy, getLeaves, getLimits = () => ({}), callSource, cooldowns, now = Date.now, log = () => {}, limits = {}, timers = { set: setTimeout, clear: clearTimeout }, transports = { 'http:': http, 'https:': https }, stateDir, maxBytes, maxQueue, nextRequestId = () => randomBytes(6).toString('hex') }) {
     Object.assign(this, { getPolicy, getLeaves, getLimits, callSource, cooldowns, now, log, timers, transports, nextRequestId });
     this.limits = { ...LIMITS, ...limits };
-    this.server = null; this.active = new Set(); this.inflight = new Set(); this.records = [];
+    this.server = null; this.closing = false; this.active = new Set(); this.activeGone = new Set(); this.inflight = new Set(); this.records = [];
     this.trace = stateDir ? new TraceLog({ dir: stateDir, maxBytes, maxQueue, log }) : null;
   }
 
@@ -234,6 +258,8 @@ export class RouterServer {
     const { server } = this;
     if (!server) return;
     this.server = null;
+    this.closing = true;   // 先同步标记在途请求已取消：销毁上游后的拒绝比 res 的 close 事件先到，不能被当成上游故障去试下一个候选
+    for (const gone of this.activeGone) gone.value = true;
     for (const request of this.active) request.destroy();
     this.active.clear();
     await new Promise(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
@@ -275,7 +301,13 @@ export class RouterServer {
     res.end(body);
   }
 
-  async infer(req, res, { api }, rest) {
+  async infer(req, res, service, rest) {
+    const gone = { value: this.closing, request: null };
+    this.activeGone.add(gone);
+    try { await this.route(req, res, service, rest, gone); } finally { this.activeGone.delete(gone); }
+  }
+
+  async route(req, res, { api }, rest, gone) {
     const started = this.now(), requestId = this.nextRequestId(), mark = { 'x-coda-router-request': requestId };
     // 脱敏的逐候选轨迹：只记叶子 ID、型号、tier、状态码、耗时与固定枚举，不记任何请求、响应正文、认证头与上游错误文案。
     // 普通跳过项至多占 steps - attempts 条（尝试项一条不丢），超出的只计数；预算截断项优先保留（见 skip）。
@@ -298,7 +330,7 @@ export class RouterServer {
       if (failure.tooLarge) {
         refuse(413, `请求体超过 ${this.limits.body} 字节`, { connection: 'close' });
         res.once('finish', () => req.destroy());
-      }
+      } else if (failure.aborted) finish({ leafId: null, model: null, tier: null, cost: null, status: 499 });   // 客户端上传途中走了：没有响应可回，只补一条记录
       return;
     }
     let body;
@@ -311,7 +343,6 @@ export class RouterServer {
       refuse(400, '跨节点路由不支持有状态的 previous_response_id，请带完整的上下文重试');
       return;
     }
-    const gone = { value: false, request: null };
     res.on('close', () => { if (!res.writableFinished) { gone.value = true; gone.request?.destroy(); } });
     const headers = this.upstreamHeaders(req.headers, api);
     const generation = this.cooldowns.generation, cool = (key, ms, reason, kind) => this.cooldowns.set(key, ms, reason, kind, generation);
@@ -470,7 +501,7 @@ export class RouterServer {
         }
         cool(cooldownKey(verdict.scope, leaf, member), verdict.ms, verdict.reason, verdict.kind);
         collect(response, this.limits.failureBody, this.limits.failureBodyMs, this.timers).then(stored => {
-          const final = classify(response.statusCode, response.headers, this.now(), leaf.origin, stored);
+          const final = classify(response.statusCode, response.headers, this.now(), leaf.origin, decodeBody(stored, response.headers['content-encoding'], this.limits.failureBody));
           cool(cooldownKey(final.scope, leaf, member), final.ms, final.reason, final.kind);
           finish({ kind: final.kind, failed: failedOf(response.statusCode, final), failure: stored && { status: response.statusCode, headers: response.headers, body: stored } });
         });

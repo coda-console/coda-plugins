@@ -210,7 +210,7 @@ test('本机 Source 的上游失败：401 冷却换下一个，客户端取消�
   const { status, headers } = await h.ask('openai-completions');
   assert.equal(status, 200);
   assert.equal(headers.get('x-coda-router-leaf'), good.recordId);
-  assert.deepEqual((await h.status()).cooldowns.map(({ scope, key }) => `${scope}:${key}`), [`leaf:${bad.recordId}`]);
+  assert.deepEqual((await h.status()).cooldowns.map(({ scope, key }) => `${scope}:${key}`), [`pool:${bad.recordId}:m`]);
   // 流式中途客户端走掉：上游连接被中止。
   let closed = false;
   const slow = await h.open((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); res.on('close', () => { closed = true; }); }, { id: 'slow', name: '慢的' });
@@ -475,10 +475,10 @@ test('机器静默断电不推送 watch：周期重读 coda/machine@1 看到 sta
 const quotaBody = { error: { code: 'insufficient_quota', message: 'out of credits' } };
 const cooldownsOf = async h => (await h.status()).cooldowns.map(({ scope, key, reason }) => `${scope}:${key}:${reason}`);
 
-test('Source 的冷却粒度：401、403 与连接类失败冷却整条 Source，429 冷却额度池（配额耗尽更久并标注），404 与 500 只冷却这一型号', async t => {
+test('Source 的冷却粒度：连接类与 502 冷却整条 Source，401、403、429 冷却额度池（配额耗尽更久并标注），404 与 500 只冷却这一型号 冷却额度池（配额耗尽更久并标注），404 与 500 只冷却这一型号', async t => {
   const h = await machine(t);
   const good = await h.open(sse('ok'), { id: 'good', name: '好的' });
-  const cases = [[401, 'leaf'], [403, 'leaf'], [502, 'leaf'], [404, 'pool'], [500, 'pool']];
+  const cases = [[401, 'pool'], [403, 'pool'], [502, 'leaf'], [404, 'pool'], [500, 'pool']];
   for (const [status, scope] of cases) {
     const bad = await h.open(json(status, { error: 'x' }), { id: `bad${status}`, name: `坏 ${status}` });
     await h.save({ g: { tiers: free([[bad.recordId, 'm'], [good.recordId, 'm']]) } });
@@ -493,6 +493,15 @@ test('Source 的冷却粒度：401、403 与连接类失败冷却整条 Source�
   assert.equal(entry.scope, 'pool');
   assert.equal(entry.reason, 'HTTP 429 (quota)');
   assert.ok(entry.until - Date.now() > 3_500_000);
+});
+
+test('Source：403 只冷却出事型号的池，同一 Source 上分池或无池的别的型号不连坐，继续转发 200', async t => {
+  const h = await machine(t);
+  const agg = await h.open((req, res, { body: raw }) => { const { model } = req.method === 'POST' ? JSON.parse(raw) : {}; json(model === 'a' ? 403 : 200, model === 'a' ? { error: 'x' } : { model })(req, res); }, { id: 'agg', name: '聚合' });
+  await h.save({ g: { tiers: free([[agg.recordId, 'a'], [agg.recordId, 'b', { pool: 'P' }], [agg.recordId, 'c']]) } });
+  for (let i = 0; i < 2; i++) assert.equal((await h.ask('openai-completions')).status, 200);
+  assert.deepEqual(agg.up.requests.filter(({ method }) => method === 'POST').map(({ body: raw }) => JSON.parse(raw).model), ['a', 'b', 'b']);
+  assert.deepEqual(await cooldownsOf(h), [`pool:${agg.recordId}:a:HTTP 403`]);
 });
 
 test('Source 全部失败：尾部的 insufficient_quota 不掩盖前面的 500，全员配额耗尽才透传', async t => {
@@ -562,7 +571,7 @@ test('Source 路径的关联号与逐候选轨迹：与物理服务同口径（�
   assert.deepEqual([record.attempts, record.skipped, record.budgetExhausted, record.streamBroken, record.switched], [2, 1, false, false, true]);
   assert.deepEqual(record.steps.map(({ action, reason, outcome, status: code, cooldownScope, cooldownKind, leafId: id }) => [action, reason, outcome, code, cooldownScope, cooldownKind, id]), [
     ['skipped', 'offline', undefined, undefined, undefined, undefined, off.recordId],
-    ['failed', undefined, 'http_error', 401, 'leaf', 'other', unauthorized.recordId],
+    ['failed', undefined, 'http_error', 401, 'pool', 'other', unauthorized.recordId],
     ['forwarded', undefined, undefined, 200, undefined, undefined, good.recordId]]);
   await h.router.stop();
   const lines = traceOf(h);
