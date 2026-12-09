@@ -14,6 +14,7 @@ import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
+import { Turns } from './agent/turns.mjs';
 
 const KIND = 'antigravity/friend-runtime@1', BRIDGE = 'friends/agent-bridge@1';
 const MCP = fileURLToPath(new URL('./agent/friend-mcp.mjs', import.meta.url));
@@ -117,6 +118,9 @@ export function deactivate() {
 export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable,
   fail = (_code, message) => new Error(message) }) {
   const run = { core, catalog, grant, directory, stop, signal: live, mcpNames: [], workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
+  // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
+  run.turns = new Turns({ home: () => run.home });
+  run.flush = []; // notices a new prompt let go of, to be passed on before the next message of agy
   remember(run);
   run.started.promise.catch(() => {});
   const release = () => {
@@ -165,6 +169,10 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
         const child = await run.started.promise;
         for await (const value of readFrames(Readable.toWeb(child.stdout), { maxBytes: core ? 2 * MAX_BYTES : MAX_BYTES })) {
           if (value?.jsonrpc !== '2.0') continue;
+          for (const late of run.flush.splice(0)) yield late;
+          const screened = run.turns.screen(value);
+          for (const held of screened.before) yield held;
+          if (!screened.keep) continue;
           if (value.method && Object.hasOwn(value, 'id')) {
             // The only executable workspace tools come from the fixed MCP. Approval is handled on the controller.
             await send(run, { ...rpc, id: value.id, error: { code: -32601, message: '出借端不接受 ACP 工具回调' } });
@@ -186,7 +194,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
           if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
           yield value;
         }
-      } finally { if (!core) { stop.abort(); await cleanup; } }
+      } finally { run.turns.clear(); run.flush.length = 0; if (!core) { stop.abort(); await cleanup; } }
     }
     return { output: messages(), done: cleanup, send: async value => {
       try { await input(run, value); } catch (error) {
@@ -313,6 +321,7 @@ export async function start(run, { executable, login = readLogin, spawnAgent = s
   run.tokenFile = tokenFile;
   await writeFile(join(data, 'settings.json'), JSON.stringify({ disableTelemetry: true }));
   run.cwd = cwd;
+  run.home = home;
   run.signal.throwIfAborted();
 
   const child = spawnAgent(agy, ['acp', '--agent', preset, '--disable-telemetry', '--dangerously-skip-permissions'], {
@@ -389,7 +398,14 @@ async function input(run, value) {
       }
     }
     const prompt = Array.isArray(params.prompt) ? params.prompt.filter(item => item?.type === 'text' || item?.type === 'image') : [];
-    return send(run, { ...rpc, id, method, params: { sessionId: run.selected, prompt } });
+    // Registered before the write, so that an answer cannot come first; undone when the write fails.
+    const tracked = Object.hasOwn(value, 'id');
+    run.signal.throwIfAborted();
+    if (tracked) run.flush.push(...run.turns.begin(id, run.selected));
+    try { return await send(run, { ...rpc, id, method, params: { sessionId: run.selected, prompt } }); } catch (error) {
+      if (tracked) run.turns.abandon(id);
+      throw error;
+    }
   }
   if (method === 'session/set_config_option') {
     const { configId, value } = params;

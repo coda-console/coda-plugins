@@ -23,6 +23,9 @@ export function failedError(text, { server = SERVER_ERROR.test(text), now = Date
 // anything else in it is the answer's. The error text without the "⚠ " in front, or null for any other message.
 const TERMINAL = /^⚠ ([A-Z][A-Z0-9_]* \(code [45]\d\d\): [^\r\n\u2028\u2029]+)$/;
 
+// Updates that say nothing of a turn's progress, so they do not end the holding of the notice.
+export const META_UPDATES = new Set(['usage_update', 'available_commands_update', 'current_mode_update', 'config_option_update', 'session_info_update']);
+
 // Whether the text `terminalErrorNotice` told is a server error by its own head: a 4xx whose text quotes a "(code 503):" is not.
 export const serverNotice = text => /^[A-Z][A-Z0-9_]* \(code 5\d\d\):/.test(text);
 
