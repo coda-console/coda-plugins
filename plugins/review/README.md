@@ -29,6 +29,7 @@ scripts/target-branch.mjs           review-target-branch：读取本目录有效
 scripts/approval.mjs                记下批准：时刻与合并后要做的事；带参数 inputs 时整理合并后流程的参数，带 ran 时写出合并后流程的结果
 scripts/merge.mjs                   合并
 scripts/delete-branch.mjs           合并确认后删除远程源分支
+scripts/details.mjs                 顶层 <details> 折叠块的安全拼装（detailsBlock、escapeDetails、closeFences）
 scripts/step.mjs                    各脚本共用：读参数、写输出与摘要、读 PR 的 base；放行理由的校验与文案、超三轮的提醒
 prompts/review.md                   评审方收到的提示词
 prompts/rules.md                    评审的规则：评审方照它评审，开 PR 的会话照它判断意见成不成立
@@ -75,6 +76,12 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 5.3.0 简易开发与反思开发确认合并后安全快进本机 Coda 托管克隆（协议 6.53.0 的流程动作 `fast-forward-repo`，下文「简易开发」第 9 步）：结果写进结束输出 `localSync`，跳过、失败乃至这一步出错都不推翻已确认的合并、不挡合并后的流程。没有这个动作的旧宿主读不进这两条流程，需要实现了它的 Coda。PR 生命流程（`pull-request`）不变。
 
 5.3.1 将清单 `engines.coda` 升至 `68`（对应实现 `fast-forward-repo` 的宿主 API Level），防止仍停留在 API Level 67 及更早版本的旧宿主自动升级本插件。流程逻辑不变。
+
+5.4.0 配合 coda-client 卡片的 GFM 顶层 `<details>` 折叠，带问题放行的 PR 正文与批准卡改成先读主 Agent 的意见、冗长内容默认收起（需要渲染顶层 `<details>` 的 Coda 客户端，旧客户端会把标签当文字显示）：
+- 新增 `scripts/details.mjs`（与 composer 的同名脚本同一实现，两个插件各自独立发布 npm，不跨插件导入）：`detailsBlock(summary, body)` 输出 0 缩进、含空行的 `<details>` 块，摘要压成单行并转义 `<`；正文在围栏代码块与行内反引号之外把字面的 `<details`、`</details` 转成 `&lt;`（行首的 `<details`、`</details` 行与空行、ATX 标题行一样切开段落，前后行的反引号包不住它），并补上末尾没闭合的围栏；`closeFences(text)` 单独收束自由文本里没闭合的围栏，免得它吞掉后面的 `<details>` 或外层 `</details>`。
+- 简易开发 / 反思开发（`simple.mjs`）：带问题放行的一段提到汇总最前面（在改动汇报之前）：警示标题（返工轮数）与「还有 N 条必须修未关闭、不会自动合并」一行，紧接「主 Agent 的意见」（原样保留段落、换行与编号），未关闭的必须修收进默认收起的顶层 `<details>`；PR 正文的「评审意见」同样用 `detailsBlock` 封装。`memberReady.reviewOverride` v1 结构不变，`reason` 没闭合的围栏补上闭合，否则原样。
+- PR 生命流程：`review.mjs` 在既有输出之外新增 `openCount`、`openDetails`（未关闭必须修的折叠块，没有则空）、`reportDetails`（最近一次评审全文，先截到 12000 字再封装，截断留下的围栏与正文里的 `</details>` 不会破坏外层折叠）。带问题放行的批准卡顺序是：警示（返工轮数、未关闭条数）→ 主 Agent 的意见 → 默认收起的未关闭必须修 → 「不同意」的去向，之后是评审、改动、分支、检查、PR 元信息，卡尾的评审全文改为默认收起的折叠块（无报告时省略）。`release.mjs` 把放行理由没闭合的围栏补上闭合再输出，写回 PR 正文标记段时也是主 Agent 的意见在前、未关闭的必须修收进折叠块（新增环境变量 `OPEN_COUNT`）。不跨提交沿用带病批准的逻辑不变。
+- 「处理评审意见」卡（`simple`、`pull-request`）补一句：放行理由会直接置顶展示给用户看卡拍板，请用简明人话先给结论，再说明不修的原因与风险边界。
 
 设置按「本目录 > 本机插件设置 > 默认值」取值，目录覆盖适用于该目录所有会话的 PR。同仓库登记为不同目录、不同机器上的目录各自配置；空间批量修改时才一起改。Tag 只决定插件在哪些目录启用，不增加设置层。
 目标分支不支持会话或单次运行覆盖。运行开始时读取设置，新设置不改变正在运行的这一轮；重跑或原地恢复时重新读取。

@@ -8,10 +8,11 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { closeFences } from './details.mjs';
 import { RELEASE_REASON_MISSING, json, output, overrideRecord, parsePrUrl, releaseReason, withOverrideRecord } from './step.mjs';
 
-const reason = releaseReason(json('ANSWER', {}));
-const pr = reason && process.env.PR ? parsePrUrl(process.env.PR) : null;
+const answered = releaseReason(json('ANSWER', {})), reason = closeFences(answered);
+const pr = answered && process.env.PR ? parsePrUrl(process.env.PR) : null;
 if (pr) {
   const gh = (...args) => {
     const done = spawnSync('gh', ['api', '--hostname', pr.host, `repos/${pr.repo}/pulls/${pr.number}`, ...args], { encoding: 'utf8' });
@@ -21,10 +22,10 @@ if (pr) {
   const body = gh('--jq', '.body // ""').replace(/\n$/, '');
   const file = join(mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'release-')), 'body.json');
   const runId = process.env.GITHUB_RUN_ID ?? '';
-  writeFileSync(file, JSON.stringify({ body: withOverrideRecord(body, overrideRecord({ runId, head: process.env.HEAD ?? '', reworks: process.env.REWORKS || '0', openList: process.env.OPEN_LIST ?? '', reason }), runId) }));
+  writeFileSync(file, JSON.stringify({ body: withOverrideRecord(body, overrideRecord({ runId, head: process.env.HEAD ?? '', reworks: process.env.REWORKS || '0', openCount: process.env.OPEN_COUNT, openList: process.env.OPEN_LIST ?? '', reason }), runId) }));
   gh('-X', 'PATCH', '--input', file);
 }
-output('route', reason ? 'released' : 'fix');
+output('route', answered ? 'released' : 'fix');
 output('reason', reason);
 output('token', process.env.TOKEN ?? '');
-output('feedback', reason ? '' : RELEASE_REASON_MISSING);
+output('feedback', answered ? '' : RELEASE_REASON_MISSING);

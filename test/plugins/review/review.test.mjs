@@ -279,6 +279,7 @@ test('pull request: every new version is reviewed, past three reworks the sessio
     assert.doesNotMatch(text, /第 \d+ 次评审/);
     assert.match(text, /如果不是非常大、绝对必须修的问题，这里就应该选「不改，带问题放行」，在备注写明放行理由；次要问题可按需自行记录 issue，把链接附在理由里（流程不强制建单）。只有确认存在绝对必须修的大问题时才继续修。\n\n$/);
   }
+  assert.match(doc, /放行理由会直接置顶展示给用户看卡拍板，请用简明人话先给结论，再说明不修的原因与风险边界。/);
   const feedback = /\{\{(if release-check\.route[^}]*)\}\}$/.exec(doc)[1];
   const token = evaluate(envs('release-check').TOKEN.slice(1), { review: { head: 'h4', count: '5' } }).value;
   assert.equal(token, 'h4:5', '评审实例：提交与这条运行第几次评审');
@@ -290,11 +291,11 @@ test('pull request: every new version is reviewed, past three reworks the sessio
   assert.equal(route('fix-how', { fix: { chose: { fixed: true } } }), 'fixing');
   assert.equal(route('fix-how', { fix: { chose: { release: true } } }), 'release-check');
   assert.deepEqual(envs('release-check'), { ANSWER: '=fix', TOKEN: '=review.head + ":" + string(review.count)',
-    PR: '=if github.event.pull_request.html_url != null then github.event.pull_request.html_url else inputs.pr', HEAD: '=review.head', REWORKS: '=review.reworks', OPEN_LIST: '=review.openList' });
+    PR: '=if github.event.pull_request.html_url != null then github.event.pull_request.html_url else inputs.pr', HEAD: '=review.head', REWORKS: '=review.reworks', OPEN_LIST: '=review.openList', OPEN_COUNT: '=review.openCount' });
   // 放行记录写回的 PR：自动的是事件里的 PR，手动发起的是参数里的。
   assert.equal(evaluate(envs('release-check').PR.slice(1), { github: { event: { pull_request: { html_url: 'https://github.com/o/r/pull/7' } } }, inputs: { pr: 'x' } }).value, 'https://github.com/o/r/pull/7');
   assert.equal(evaluate(envs('release-check').PR.slice(1), { github: { event: {} }, inputs: { pr: 'https://github.com/o/r/pull/8' } }).value, 'https://github.com/o/r/pull/8');
-  assert.ok(values('review').some(v => v.$type === 'coda:Output' && v.name === 'openList'));
+  for (const name of ['openList', 'openCount', 'openDetails', 'reportDetails']) assert.ok(values('review').some(v => v.$type === 'coda:Output' && v.name === name), name);
   // 上次已带问题放行的提交（reviewing.head）交给评审：之后再推的提交（如合并前检查没过后修的）不算返工。
   // 真实的 BPMN 表达式求值：H1 带问题放行后，用户在批准卡选「合并」（随后合并前检查没过推 H2）或还没答批准卡、卡上没答复：传 H1，H2 不算评审返工；
   // 用户选「让 Agent 处理评审意见」退回（推 H2 是按评审意见修）：不传，H2 照算返工。没放行过的不传。
@@ -331,13 +332,22 @@ test('pull request: every new version is reviewed, past three reworks the sessio
   assert.equal(evaluate(status, { reviewing: { overridden: true } }).value, '评审要求修改（主 Agent 带问题放行）：等你确认合并');
   assert.equal(evaluate(status, { reviewing: { overridden: false } }).value, '评审通过：等你批准合并');
   const top = /^\{\{(if reviewing\.overridden[\s\S]*?)\}\}\n/.exec(nodes.approve.documentation[0].text)[1];
-  const card = evaluate(top, { reviewing: { overridden: true, overrideReworks: 4, overrideReason: '只在少见路径' }, review: { openList: '- abc-1 漏了空值（`a.js`）', findings: '截断了的长说明' }, github: { event: { number: 7 } } }).value;
-  assert.match(card, /^\*\*⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 4 轮）\*\*/);
-  assert.match(card, /\*\*主 Agent 的放行理由\*\*：\n只在少见路径/);
-  assert.match(card, /\*\*未关闭的必须修\*\*：\n- abc-1 漏了空值（`a\.js`）/, '批准卡用逐条清单，不用截断过的 findings');
-  assert.doesNotMatch(card, /截断了的长说明/);
-  assert.doesNotMatch(card, /评审通过|可以合并/);
+  const open = '<details>\n<summary>未关闭的必须修（1 条）</summary>\n\n- abc-1 漏了空值（`a.js`）\n\n</details>';
+  const card = evaluate(top, { reviewing: { overridden: true, overrideReworks: 4, overrideReason: '只在少见路径\n1. 已记 issue' }, review: { openCount: '1', openDetails: open, openList: '- abc-1 漏了空值（`a.js`）', findings: '截断了的长说明' }, github: { event: { number: 7 } } }).value;
+  // 顺序：警示（返工轮数与未关闭条数）→ 主 Agent 的意见（换行与编号原样）→ 顶层默认收起的未关闭必须修 → 不同意怎么办。
+  assert.match(card, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 4 轮）\n.*带着 1 条必须修放行的，不会自动合并，请你确认是否合并。\n\n\*\*主 Agent 的意见\*\*\n只在少见路径\n1\. 已记 issue\n\n<details>\n<summary>未关闭的必须修（1 条）<\/summary>\n\n- abc-1 漏了空值（`a\.js`）\n\n<\/details>\n\n不同意就选「让 Agent 处理评审意见」或「关闭 PR」。$/);
+  assert.doesNotMatch(card, /截断了的长说明|评审通过|可以合并/);
+  assert.doesNotMatch(card, /^ +<details/m, '折叠块 0 缩进');
+  // 没有未关闭的必须修：不留空的折叠块。
+  assert.doesNotMatch(evaluate(top, { reviewing: { overridden: true, overrideReworks: 4, overrideReason: '理由' }, review: { openCount: '0', openDetails: '' }, github: { event: { number: 7 } } }).value, /<details/);
   assert.equal(evaluate(top, { reviewing: { overridden: false }, github: { event: { number: 7 } } }).value, 'PR #7 可以合并。');
+  // 卡尾的评审全文是顶层默认收起的折叠块（review.mjs 封装好），没有报告就省略；不再平铺 review.report。
+  const approveDoc = nodes.approve.documentation[0].text;
+  assert.match(approveDoc, /- \*\*PR\*\*：\{\{github\.event\.pull_request\.html_url\}\}\n\n\{\{if review\.reportDetails = null or review\.reportDetails = "" then "" else review\.reportDetails\}\}$/);
+  assert.doesNotMatch(approveDoc, /review\.report\}\}|最近一次评审（提交/);
+  const tail = /\{\{(if review\.reportDetails[\s\S]*?)\}\}$/.exec(approveDoc)[1];
+  assert.equal(evaluate(tail, { review: { reportDetails: '<details>\n<summary>x</summary>\n\n报告\n\n</details>' } }).value, '<details>\n<summary>x</summary>\n\n报告\n\n</details>');
+  for (const review of [{}, { reportDetails: '' }]) assert.equal(evaluate(tail, { review }).value, '');
   assert.deepEqual(values('approve').filter(v => v.$type === 'coda:Choice').map(v => v.id), ['merge', 'send', 'close']);
   // maxReviews 只管别人 PR 的只评审流程。
   const manifest = JSON.parse(readFileSync(new URL('../../../plugins/review/package.json', import.meta.url), 'utf8'));
@@ -419,15 +429,15 @@ else process.exit(3);
     writeFileSync(out, ''); writeFileSync(calls, '');
     const done = spawnSync(process.execPath, [release], { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}`, FIXTURE: root, RUNNER_TEMP: root, GITHUB_OUTPUT: out,
       ANSWER: JSON.stringify({ result: 'completed', choice: 'release', note }), TOKEN: 'h:3', PR: 'https://github.com/acme/app/pull/7', HEAD: 'a'.repeat(40), REWORKS: '4', GITHUB_RUN_ID: 'run-77',
-      OPEN_LIST: '- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', ...extra } });
+      OPEN_LIST: '- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', OPEN_COUNT: '2', ...extra } });
     assert.equal(done.status, code, done.stderr);
     return { stderr: done.stderr, calls: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)),
       outputs: Object.fromEntries([...readFileSync(out, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value])) };
   };
   const author = '## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n';
   writeFileSync(bodyFile, author);
-  const block = reason => ['<!-- coda:review-override:run-77 -->', '### ⚠ 评审要求修改 · 主 Agent 带问题放行', `- **被评提交**：\`${'a'.repeat(40)}\``, '- **已返工**：4 轮',
-    '- **未关闭的必须修**：\n- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', `- **主 Agent 的放行理由**：\n${reason}`, '<!-- /coda:review-override:run-77 -->'].join('\n');
+  const block = reason => ['<!-- coda:review-override:run-77 -->', '### ⚠ 评审要求修改 · 主 Agent 带问题放行', `- **被评提交**：\`${'a'.repeat(40)}\``, '- **已返工**：4 轮', '', `**主 Agent 的意见**：\n${reason}`, '',
+    '<details>\n<summary>未关闭的必须修（2 条）</summary>\n\n- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）\n\n</details>', '<!-- /coda:review-override:run-77 -->'].join('\n');
   const first = run(' 只影响少见路径\n已记 issue #9 ');
   assert.equal(first.outputs.route, 'released');
   assert.equal(readFileSync(bodyFile, 'utf8'), `## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n\n${block('> 只影响少见路径\n> 已记 issue #9')}`);
@@ -452,6 +462,15 @@ else process.exit(3);
   writeFileSync(bodyFile, '');
   run('空正文');
   assert.equal(readFileSync(bodyFile, 'utf8'), block('> 空正文'));
+  // 理由里有没闭合的围栏：补上闭合，免得它吞掉后面的折叠块与标记；输出的 reason（批准卡用）同样收束。
+  writeFileSync(bodyFile, '');
+  const fenced = run('先说结论\n```js\nfoo()');
+  assert.equal(fenced.outputs.reason, '先说结论\n```js\nfoo()\n```');
+  assert.equal(readFileSync(bodyFile, 'utf8'), block('> 先说结论\n> ```js\n> foo()\n> ```'));
+  // 没有未关闭的必须修：不写折叠块。
+  writeFileSync(bodyFile, '');
+  run('理由', { OPEN_COUNT: '0', OPEN_LIST: '（没有必须修的）' });
+  assert.doesNotMatch(readFileSync(bodyFile, 'utf8'), /<details/);
   // 理由为空：不碰 PR；没给 PR 地址：不写回，照常放行；写不进去：这一步失败，不当作已放行。
   writeFileSync(bodyFile, author);
   assert.deepEqual([run('  ').calls, run('  ').outputs.route], [[], 'fix']);
@@ -491,4 +510,20 @@ test('review.mjs lists every open must in openList, number, title and place only
   const card = evaluate(top.replaceAll('&amp;', '&'), { reviewing: { overridden: true, overrideReworks: 3, overrideReason: '理由' }, review: out, github: { event: { number: 1 } } }).value;
   assert.ok(card.includes(`- ${prefix}-2 第二条：排在长意见后面（\`b.js:2\`）`), card);
   assert.doesNotMatch(card, /很长很长/);
+  // 批准卡用的折叠块：条数、顶层 <details> 的未关闭必须修、评审全文（先截断再封装）。
+  assert.equal(out.openCount, '2');
+  assert.equal(out.openDetails, `<details>\n<summary>未关闭的必须修（2 条）</summary>\n\n${out.openList}\n\n</details>`);
+  assert.match(out.reportDetails, new RegExp(`^<details>\\n<summary>最近一次评审全文（提交 ${head}）</summary>\\n\\n[\\s\\S]*\\n\\n</details>$`));
+  assert.ok(out.reportDetails.includes(out.report.trim()), '全文就是 report');
+  // 报告里有字面的 </details>、截断（12000）时正好落在围栏代码块里：封装后折叠块仍只有一个，围栏补上闭合，外层 </details> 不被吞。
+  writeFileSync(join(root, 'reply.txt'), ['```review', JSON.stringify({ findings: [{ level: 'must', title: '含标签', location: 'c.js:3', detail: `说明 </details> 与 <details> 字样\n\`\`\`js\n${'x'.repeat(13000)}` }] }), '```'].join('\n'));
+  writeFileSync(outputs, '');
+  const again = spawnSync(process.execPath, [script], { cwd: work, encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root, GITHUB_OUTPUT: outputs,
+    REVIEWERS: JSON.stringify({ '*': { agent: 'codex' } }), PRINCIPLES: '[]',
+    PULL_REQUEST: JSON.stringify({ number: 1, html_url: 'https://github.com/acme/app/pull/1', head: { sha: head, ref: 'f' }, base: { sha: base, ref: 'main' } }) } });
+  assert.equal(again.status, 0, again.stderr);
+  const next = Object.fromEntries([...readFileSync(outputs, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
+  assert.ok(next.report.length === 12000 && next.report.includes('</details>'), '报告在 12000 处截断，且含字面的 </details>');
+  assert.equal(next.reportDetails.match(/<\/details>/g).length, 1, '正文里的 </details> 转义，只剩外层这一个');
+  assert.ok(next.reportDetails.includes('&lt;/details>') && next.reportDetails.endsWith('\n```\n\n</details>'), '截断留下的围栏补上闭合，外层 </details> 在围栏之外');
 });

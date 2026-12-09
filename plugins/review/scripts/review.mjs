@@ -25,6 +25,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { detailsBlock } from './details.mjs';
 import { json, output, parsePrUrl, summary } from './step.mjs';
 
 const fail = message => { console.error(message); summary(`交叉评审没有进行：${message}`); process.exit(1); };
@@ -272,6 +273,8 @@ output('changes', decision === 'REQUEST_CHANGES');
 output('line', `评审${verdict}`);
 output('findings', pr ? (musts.length ? list(musts) : '（没有必须修的）').slice(0, 3000) : JSON.stringify(findings));
 output('report', (pr ? report : reply).slice(0, 12000));
+// 批准卡卡尾的折叠块：先截断再封装，detailsBlock 会补上被截断留下的围栏，正文里的 </details> 也不会提前闭合。
+output('reportDetails', detailsBlock(`最近一次评审全文（提交 ${head}）`, (pr ? report : reply).slice(0, 12000)));
 output('rules', rules);
 output('files', files());
 if (pr) {
@@ -284,7 +287,10 @@ if (pr) {
   // Every `must` still open, one line each with only its number, title and place (`findings` above is cut at 3000 characters with
   // the details in it, which a long first one can fill): what the approval card and the record of a release list. Details stay in
   // the report and the pull request's comment.
-  output('openList', opened.map(f => `- ${f.id} ${f.title}${f.location ? `（\`${f.location}\`）` : ''}`).join('\n') || '（没有必须修的）');
+  const openList = opened.map(f => `- ${f.id} ${f.title}${f.location ? `（\`${f.location}\`）` : ''}`).join('\n') || '（没有必须修的）';
+  output('openList', openList);
+  output('openCount', opened.length);
+  output('openDetails', opened.length ? detailsBlock(`未关闭的必须修（${opened.length} 条）`, openList) : '');
 }
 output('head', head);
 output('base', pr ? pr.base?.ref ?? '' : base);
