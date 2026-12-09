@@ -180,7 +180,8 @@ test('the execution grant for a packet asks Core for one turn at a time with set
   h.packetStore.confirmCharge({ grantId: grant, providerId: RUNTIME_ID, executionId: 'u1', revision: 4 });
   assert.equal((await h.grantCheck()).settlementRevision, 4);
   h.packetStore.recordCharge({ grantId: grant, providerId: RUNTIME_ID, executionId: 'u2', state: 'unresolved' });
-  assert.deepEqual((await h.grantCheck()).denied.code, 'paused_audit');
+  assert.deepEqual((await h.grantCheck()).denied, { code: 'usage_unavailable', message: '红包有待核算的轮次，暂停开新轮' }, '准入拒绝码是 usage_unavailable');
+  assert.equal(h.packetStore.grant(grant).status, 'paused_audit', '正本状态仍是 paused_audit');
   assert.equal((await h.grantCheck()).limit, 0);
   // 收回：先推进 Core 的版本，再落账；之后拒绝带 revoked，目录撤掉这份。
   const revoked = await h.packets.self['packets.revoke']({ packet: packet.packetId });
@@ -348,6 +349,10 @@ test('an ingress machine in the same space republishes a packet offer with its k
   const catalog = await directed.promise;
   const spec = catalog.body.agents.find(one => one.grant === grant).spec;
   assert.deepEqual([spec.grantKind, spec.packetExpiresAt, spec.shareQuota, spec.isolatedOnly, spec.lender.author], ['packet', packet.expiresAt, undefined, true, MK]);
+  // 经同空间入口发布的原生 offer：lineage 记持有机（桥记录上的 nodeTag），不是入口机的。
+  assert.equal(published.status.nodeTag, lender.packetStore.nodeTag());
+  assert.deepEqual(spec.lineage, [lender.packetStore.nodeTag()]);
+  assert.notEqual(ingressPackets.nodeTag(), lender.packetStore.nodeTag());
 
   // 借入端照这份目录认出红包目标，只读 packet-budget。
   const gateway = createAgentGateway({ get: async () => ({ spec: { author: F1 }, status: { certificate: { key: F1M, root: F1, active: true },
@@ -550,7 +555,7 @@ test('a manual write-off of the paused rounds resumes the grant from paused_audi
   const { grant } = await (await h.open('packet-claim', { packet: packet.packetId })).json();
   await h.store.checkAgentParticipant({ grant, target: RUNTIME_ID, participant: PARTICIPANT, caller: h.caller(F1M, F1), create: true });
   for (const id of ['u1', 'u2']) h.packetStore.recordCharge({ grantId: grant, providerId: RUNTIME_ID, executionId: id, state: 'unresolved' });
-  assert.equal((await h.grantCheck()).denied.code, 'paused_audit');
+  assert.equal((await h.grantCheck()).denied.code, 'usage_unavailable');
   const after = await h.packets.self['packets.writeOff']({ grant, providerId: RUNTIME_ID, executionId: 'u2' });
   assert.deepEqual([after.status, after.unresolvedCount, after.spentMicroUsd], ['active', 1, 0]);
   assert.deepEqual(h.advances.map(one => one.changeKey), [`off:${RUNTIME_ID}:u2`]);

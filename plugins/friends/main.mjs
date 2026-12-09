@@ -103,7 +103,8 @@ export async function activate(coda) {
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
   borrowedQuota = createBorrowedQuota(coda, { targets: () => agentGateway?.targets() ?? [] });
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord,
-    onTargets: () => { lendingRecord?.refresh(); borrowedQuota.sync(); },
+    // 借入目标变了：转借红包在同空间发布的 offer（上游 lineage、可用性）跟着重发。
+    onTargets: () => { lendingRecord?.refresh(); borrowedQuota.sync(); lending?.syncSpace(); },
     onPoll: () => { borrowedQuota.scan(); },
     lendRoute: request => {
       if (!lending) throw coda.error('service_unavailable', '好友 Agent 出借尚未就绪', { effects: 'none' });

@@ -5,6 +5,7 @@ let loaded = 0;
 export class FakeNode {
   constructor(tag) { Object.assign(this, { tag, children: [], attrs: {}, listeners: {}, style: {}, className: '', _text: '', hidden: false, disabled: false, value: '' }); }
   setAttribute(key, value) { this.attrs[key] = String(value); }
+  removeAttribute(key) { delete this.attrs[key]; }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = [...nodes]; }

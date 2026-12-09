@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
-import { BRIDGE, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { AGENT, BRIDGE, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createLendingRecord, lentOf } from '../../../plugins/friends/lib/lending-record.mjs';
 import { decodePacketCode } from '../../../plugins/friends/lib/packet-code.mjs';
 import { openPacketStore } from '../../../plugins/friends/lib/packet-store.mjs';
@@ -42,7 +42,8 @@ async function setup(t, { transitRuntime = true, targets = [borrowedTarget()], r
   const accord = { kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: ROOT },
     status: { certificate: { key: MK, root: ROOT, active: true }, friends: [{ node: 'n1', scope: 'tailnet/x', author: F1, bound: true, machine: F1M, certified: true }] } };
   const signs = [], published = [], retracted = [], stopped = [], advances = [];
-  const h = { targets, readings };
+  // space：同空间别台的好友桥记录（带它们的 nodeTag），测试往里加。
+  const h = { targets, readings, space: [] };
   const coda = { ...host.coda,
     get: async ref => (ref.kind === ACCORD ? structuredClone(accord) : host.coda.get(ref)),
     query: async (ref, operation, input) => {
@@ -67,7 +68,7 @@ async function setup(t, { transitRuntime = true, targets = [borrowedTarget()], r
     list: async (kind, options) => {
       const hold = kind === RUNTIME && h.holdList;
       if (hold) { h.holdList = null; hold.entered.resolve(); await hold.release.promise; }
-      return host.coda.list(kind, options);
+      return kind === BRIDGE ? [...await host.coda.list(kind, options), ...h.space] : host.coda.list(kind, options);
     },
     openStream: async (ref, name, { search }) => host.stream(ref, name, new Request(`http://stream${search}`), { caller: caller(F1M, F1) }),
     // 宿主的 stopIsolated：Core 停流、叫上游 forget、清理映射。
@@ -119,10 +120,12 @@ test('lineage: an old end without one is [], a malformed one is not taken, and a
   assert.deepEqual(lineageOf(undefined), []);
   assert.deepEqual(lineageOf([TAG_A]), [TAG_A]);
   for (const bad of ['x', [1], ['mac-mini'], Array(MAX_HOPS + 1).fill(TAG_A)]) assert.equal(lineageOf(bad), null);
-  assert.equal(lineageDenial([TAG_A], TAG_X), null);
-  assert.equal(lineageDenial([TAG_A, TAG_X], TAG_X).code, 'lineage_loop');
-  assert.equal(lineageDenial(Array(MAX_HOPS - 1).fill(TAG_A), TAG_X), null, '加上本机正好 16 层');
-  assert.equal(lineageDenial(Array(MAX_HOPS).fill(TAG_A), TAG_X).code, 'lineage_too_deep');
+  const space = new Set([TAG_X]);
+  assert.equal(lineageDenial([TAG_A], space), null);
+  assert.equal(lineageDenial([TAG_A, TAG_X], space).code, 'lineage_loop');
+  assert.equal(lineageDenial([TAG_A], new Set([TAG_X, TAG_A])).code, 'lineage_loop', '命中本空间别台的标记也是成环');
+  assert.equal(lineageDenial(Array(MAX_HOPS - 1).fill(TAG_A), space), null, '加上本机正好 16 层');
+  assert.equal(lineageDenial(Array(MAX_HOPS).fill(TAG_A), space).code, 'lineage_too_deep');
 });
 
 test('borrowed targets are offered as packet sources after this machine\'s own, and a forwarded packet needs this Core\'s transitRuntime, not the upstream\'s', async t => {
@@ -439,4 +442,127 @@ test('an ordinary or pending upstream falls back to the weekly median of this ma
   const denied = await estimate();
   assert.deepEqual([denied.basis, denied.estimatedRemainingMicroUsd], ['default', 200_000_000]);
   assert.match(denied.hint, /未开启本机用量统计读取/);
+});
+
+// 同空间防环：A1 借给 B，B 转给与 A1 同空间的 A2。A2 自己的标记不在 B 的 lineage 里，但同空间 A1 的桥记录发布了 A1 的标记，
+// A2 按本空间的标记集合判：发包、目录（定向目录与同空间 offer）、建链全按回环拒绝。
+test('A1 lends to B and B relays to A2 in A1\'s space: A2 counts A1\'s tag as its space\'s and refuses the loop when issuing, in the catalogs and when routing', async t => {
+  const TAG_A1 = '1a'.repeat(16);
+  const h = await setup(t, { targets: [borrowedTarget({ lineage: [TAG_X] })] });
+  const { packet, grant } = await claimed(h);
+  const transitId = h.packetStore.packet(packet.packetId).transitRuntimeId, tag = h.packetStore.nodeTag();
+  await h.store.checkAgentParticipant({ grant, target: transitId, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  const offers = async () => (await h.host.coda.list(BRIDGE, { scope: 'local' }))[0].status;
+  assert.deepEqual((await offers()).offers.find(one => one.grant === grant)?.lineage, [TAG_X, tag], '不成环时同空间 offer 照发');
+  assert.equal((await offers()).nodeTag, tag, '桥记录带本机标记');
+  h.space.push({ kind: BRIDGE, id: '00000000-0000-4000-8000-0000000000a1', owner: 'a1-owner', location: 'a1-owner', local: false, plugin: 'friends',
+    spec: { author: key('f') }, status: { offers: [], nodeTag: TAG_A1 } });
+  h.targets = [borrowedTarget({ lineage: [TAG_A1, TAG_X] })];
+  assert.deepEqual(await h.lending.spaceTags(), new Set([tag, TAG_A1]));
+  await assert.rejects(forward(h), { code: 'lineage_loop' }, '发包');
+  assert.match((await h.packets.self['packets.sources']()).sources[0].problem, /成环/);
+  assert.equal(await h.transit.catalogEntry(h.packetStore.agentRow(grant)), null, '定向目录不发');
+  await h.lending.syncSpace();
+  assert.equal((await offers()).offers.some(one => one.grant === grant), false, '同空间 offer 不发');
+  await assert.rejects(h.routeOf(transitId), { code: 'lineage_loop' }, '建链');
+});
+
+// 同空间入口发现转借红包：B1 转发借入目标发红包，好友 C 只与同空间的 B2 互认（B1 的好友表里没有 C）。C 经 B2 领到后，
+// B2 的定向目录里有这个目标（指向 B1 的中转运行时，lineage 用 B1 算好的），经 B2 读 packet-budget，经 B2 首次开轮在 B1 绑好参与者。
+test('a relayed packet held on B1 is found through B2 in the same space: claimed via B2, listed in B2\'s catalog, its budget read and its first turn bound through B2', async t => {
+  const b1 = await setup(t);
+  b1.accord.status.friends = [];
+  const packet = await forward(b1);
+  const transitId = b1.packetStore.packet(packet.packetId).transitRuntimeId;
+  const LENDER = 'b1-owner', B2 = 'b2-owner', B2M = key('d');
+  const dir = await mkdtemp(join(tmpdir(), 'friends-transit-ingress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const remote = entry => ({ ...entry, owner: LENDER, location: LENDER, local: false });
+  const host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
+  t.after(() => host.close());
+  // B2 转交给 B1 的一跳：宿主带上 B2 这台与核过的 C 的根身份。
+  const relayed = { machine: B2, plugin: 'friends', delegatedFriend: { machine: F1M, rootAuthor: F1 } };
+  const forwarded = [];
+  let wanted = null;
+  const directed = Promise.withResolvers();
+  const coda = { ...host.coda,
+    get: async ref => (ref.kind === ACCORD ? { kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: B2M },
+      status: { certificate: null, friends: [{ node: 'n1', scope: 'tailnet/x', author: F1, bound: true, machine: F1M, certified: true }] } } : host.coda.get(ref)),
+    query: async () => ({ records: [], truncated: false }),
+    list: async (kind, options) => (kind === AGENT ? [] : kind === RUNTIME ? (await b1.host.coda.list(kind, { scope: 'local' })).map(remote)
+      : kind === BRIDGE ? [...await host.coda.list(kind, options), ...(await b1.host.coda.list(BRIDGE, { scope: 'local' })).map(remote)] : host.coda.list(kind, options)),
+    watch: async (kind, listener, options) => (kind === BRIDGE ? b1.host.coda.watch(kind, event => listener({ ...event, entry: remote(event.entry) }), { scope: 'local' })
+      : kind === AGENT ? { dispose() {} } : host.coda.watch(kind, listener, options)),
+    openStream: async (ref, name, { search, delegateFriend }) => {
+      forwarded.push([name, delegateFriend]);
+      return b1.host.stream(ref, name, new Request(`http://stream${search}`), { caller: relayed });
+    },
+    call: async (ref, operation, input, options) => {
+      if (ref.kind !== BRIDGE || ref.id !== b1.bridge.id) return host.coda.call(ref, operation, input);
+      forwarded.push([operation, options?.delegateFriend]);
+      return b1.host.call(ref, operation, input, { caller: relayed });
+    } };
+  const ingressPackets = openPacketStore(dir);
+  t.after(() => ingressPackets.close());
+  const ingress = createLending(coda, { runtimeGateway: () => GATEWAY, store: createRpcStore(dir), packets: ingressPackets, platform: 'darwin',
+    signRpc: async record => {
+      if (record.kind === KIND_AGENT_TARGETS && record.id === agentTargetsId('rootAuthor', F1) && record.body.agents.some(one => one.grant === wanted)) directed.resolve(structuredClone(record));
+    }, retractRpc: async () => {}, onError: () => {}, timers: { setInterval: () => 1, clearInterval: () => {} } });
+  t.after(() => ingress.stop());
+  await ingress.start();
+  const [ingressBridge] = await host.coda.list(BRIDGE, { scope: 'local' });
+  const friend = { caller: { friend: { machine: F1M, channel: 'node:n1', scope: 'tailnet/x' } } };
+
+  // C 经 B2 领：B2 按签名体里的正本机单跳交给 B1。
+  const body = await (await host.stream({ kind: BRIDGE, id: ingressBridge.id }, 'packet-claim',
+    new Request(`http://stream?packet=${packet.packetId}&issuer=${encodeURIComponent(MK)}`), friend)).json();
+  assert.equal(body.ok, true, JSON.stringify(body));
+  const { grant } = body;
+  wanted = grant;
+  await b1.lending.drainPackets();
+  const [holder] = await b1.host.coda.list(BRIDGE, { scope: 'local' });
+  assert.deepEqual(holder.status.offers.find(one => one.grant === grant), { transit: true, agent: UPSTREAM, grant, runtime: transitId, subject: { kind: 'rootAuthor', key: F1 },
+    label: 'Claude', grantKind: 'packet', expiresAt: packet.expiresAt, lineage: [TAG_A, b1.packetStore.nodeTag()] });
+  assert.equal(holder.status.nodeTag, b1.packetStore.nodeTag());
+
+  // B2 的定向目录里有这个目标：指向 B1 的中转运行时，lineage 保留 B1 算好的。
+  const late = new Promise((_, reject) => setTimeout(() => reject(new Error('B2 没发出带这份红包的定向目录')), 2_000).unref());
+  const catalog = await Promise.race([directed.promise, late]);
+  assert.deepEqual(catalog.body.agents.find(one => one.grant === grant), { grant, agent: UPSTREAM, label: 'Claude',
+    spec: { plugin: 'claude', agent: 'claude-sdk', title: 'Claude', friendMcp: true, isolatedOnly: true, delegatedRuntime: true, grantKind: 'packet',
+      packetExpiresAt: packet.expiresAt, lender: { author: MK, name: LENDER }, lineage: [TAG_A, b1.packetStore.nodeTag()],
+      isolatedRuntime: { v: 1, target: transitId, agent: 'claude-sdk', title: 'Claude', models: [{ id: 'opus' }], defaultModel: 'opus', efforts: [], isolated: true } } });
+
+  // 经 B2 读余额：单跳交给 B1。
+  const budget = await (await host.stream({ kind: BRIDGE, id: ingressBridge.id }, 'packet-budget', new Request(`http://stream?grant=${grant}`), friend)).json();
+  assert.deepEqual(budget, { kind: 'packet_budget', grant, budgetMicroUsd: 500_000, spentMicroUsd: 0, remainingMicroUsd: 500_000, expiresAt: packet.expiresAt,
+    status: 'active', unpricedTokens: 0, pendingAudit: false });
+
+  // 首次开轮：B2 调 B1 的 bind-participant 绑在中转运行时上，B1 的 transit-route 与执行授权随即认这个参与者。
+  const route = await ingress.gatewayRoute({ stream: 'runtime-out', renew: false, caller: { friend: { machine: F1M, rootAuthor: F1 } },
+    input: { target: targetId(MK, `${grant}\0${transitId}`), participant: PARTICIPANT, connection: '22222222-2222-4222-8222-222222222222' } });
+  assert.deepEqual([route?.runtime, route?.delegate], [{ id: transitId, owner: LENDER }, LENDER]);
+  assert.deepEqual(forwarded.map(([name]) => name), ['packet-claim', 'packet-budget', 'bind-participant']);
+  assert.deepEqual((await b1.routeOf(transitId)).route.runtime, { id: UPSTREAM_RUNTIME, author: UPSTREAM_AUTHOR });
+  assert.equal((await b1.grantOf(transitId)).limit, Number.MAX_SAFE_INTEGER);
+});
+
+// 发包、首领之后，同空间 A1 的桥记录（带 A1 标记）才同步到 A2：上游 lineage 此刻对本空间成环。新领取不给（不扣份），
+// 已领的照样幂等查回原来那份，余额状态不再是 active。
+test('a relayed packet whose upstream lineage loops back into the space only after it was issued refuses new claims without taking a share, still returns the share already claimed, and reports its budget unavailable', async t => {
+  const TAG_A1 = '1a'.repeat(16), F2 = key('2'), F2M = key('5');
+  const h = await setup(t, { targets: [borrowedTarget({ lineage: [TAG_A1, TAG_X] })] });
+  h.accord.status.friends.push({ node: 'n2', scope: 'tailnet/x', author: F2, bound: true, machine: F2M, certified: true });
+  const { packet, grant } = await claimed(h);
+  h.space.push({ kind: BRIDGE, id: '00000000-0000-4000-8000-0000000000a1', owner: 'a1-owner', location: 'a1-owner', local: false, plugin: 'friends',
+    spec: { author: key('f') }, status: { offers: [], nodeTag: TAG_A1 } });
+  const left = h.packetStore.packet(packet.packetId).remainingShares;
+  const refused = await (await h.open('packet-claim', { packet: packet.packetId }, caller(F2M, F2))).json();
+  assert.deepEqual([refused.ok, refused.code], [false, 'service_unavailable']);
+  assert.match(refused.message, /成环/);
+  assert.equal(h.packetStore.packet(packet.packetId).remainingShares, left, '没扣份');
+  const again = await (await h.open('packet-claim', { packet: packet.packetId })).json();
+  assert.deepEqual([again.ok, again.created, again.grant], [true, false, grant], '已领的幂等查回');
+  const budget = await (await h.open('packet-budget', { grant })).json();
+  assert.equal(budget.status, 'upstream_unavailable');
 });

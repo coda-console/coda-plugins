@@ -7,7 +7,7 @@
 // 授出与修改只填展示名（历史授权的轮次额度只读显示，改名不动它），好友默认能读脱敏的剩余套餐额度；「借入的 Agent」读详情所在那台模块的 borrowed.list / borrowed.refresh（脱敏额度的缓存，与资源看板同一份），不碰隐私字段。
 // 红包：身份卡（几台时是各节）上的「发红包」在那台电脑上发本机原生 Agent 或转发它借入的 Agent 的红包（packets.*），出分享码与二维码、列出发过的并可收回；
 // 领红包只由客户端带 args.claimPacket（初次打开的 coda.args 或之后的 context）打开确认弹层，页内没有手动领取的入口；确认前只做验签预览，
-// 几台电脑时须选定领到哪一台，确认领到后回 completePacketClaim('claimed')，取消或关闭回 'cancelled'。
+// 几台电脑时须选定领到哪一台（分属几个身份时不预选，第一次提交后锁定那个身份），确认领到后回 completePacketClaim('claimed')，取消或关闭回 'cancelled'。
 // 网络节点（friendNodes / removeFriendNode，试用）：分节标题行的入口打开抽屉，列出入了网却没完成互认的残留节点，删除由客户端弹确认框；
 // 移除好友后留在网络里的节点（status.networkRemovals）显示在分节里，用户点「重试」才读、才删，页面不会自己调用。
 // 昵称、头像都由 Accord 公钥推出（WebView 标准库 coda-view://lib/v1/accord.js、avatar.mjs），没有可编辑的名片；
@@ -1178,6 +1178,8 @@ const PACKET_GRANT_STATUS = { active: ['可用', 'bound'], exhausted: ['已用�
   paused_audit: ['待核算，已暂停', 'conflict'], upstream_unavailable: ['上游不可用', 'conflict'] };
 
 // 发红包：在那台电脑上发它自己的原生 Agent，或转发它借入的 Agent（注明借自谁；不能转的列出原因、不可选）。表单里的输入框不随重画重建（打字不丢焦点），输入只更新合计与按钮。
+// 总额先按推算填上；用户动过总额（输入框或滑杆）之后，推算只更新滑杆上限与提示，不再改用户的金额。滑杆按「每份整美分」的网格走（步长 N 美分），停在哪都能平分；
+// 还没有推算上限（在推算、推算失败）或上限连一格都放不下时滑杆禁用，只能手输。
 // 选项的值是「来源种类:ID」。
 const sourceOf = value => { const at = value.indexOf(':'); return at < 0 ? null : { kind: value.slice(0, at), id: value.slice(at + 1) }; };
 let pk = null;
@@ -1185,9 +1187,14 @@ const packetsDialog = makeDialog({ title: '发红包', close: '完成', onClose:
 function openPackets(m) {
   const form = {
     agent: h('select', { 'aria-label': 'Agent', onchange: e => choosePacketAgent(e.target.value) }),
-    slider: h('input', { type: 'range', min: '0', step: '0.01', 'aria-label': '总额滑杆', oninput: e => { pk.form.total.value = e.target.value; drawPacketSummary(); } }),
-    total: h('input', { type: 'number', min: '0.01', step: '0.01', inputmode: 'decimal', 'aria-label': '总额（美元）', oninput: e => { pk.form.slider.value = e.target.value; drawPacketSummary(); } }),
-    shares: h('input', { type: 'number', min: '1', step: '1', inputmode: 'numeric', 'aria-label': '份数', oninput: drawPacketSummary }),
+    slider: h('input', { type: 'range', min: '0.01', step: '0.01', 'aria-label': '总额滑杆', oninput: () => {
+      if (pk.form.slider.disabled) return;
+      pk.edited = true;
+      pk.form.slider.value = pk.form.total.value = onGrid(pk.form.slider.value);
+      drawPacketSummary();
+    } }),
+    total: h('input', { type: 'number', min: '0.01', step: '0.01', inputmode: 'decimal', 'aria-label': '总额（美元）', oninput: e => { pk.edited = true; pk.form.slider.value = e.target.value; drawPacketSummary(); } }),
+    shares: h('input', { type: 'number', min: '1', step: '1', inputmode: 'numeric', 'aria-label': '份数', oninput: () => { syncSlider(); drawPacketSummary(); } }),
     custom: h('input', { type: 'number', min: '1', step: '1', inputmode: 'numeric', 'aria-label': '自定义天数', placeholder: '自定义天数',
       oninput: e => { pk.days = e.target.value ? null : pk.days ?? 7; drawPacketDays(); drawPacketSummary(); } }),
     days: h('div', { class: 'segs', role: 'radiogroup', 'aria-label': '有效期' }),
@@ -1195,7 +1202,8 @@ function openPackets(m) {
     issue: h('button', { class: 'btn', type: 'button', onclick: issuePacket }, '发出红包'), list: h('ul', { class: 'glist' }),
   };
   form.shares.value = '1';
-  pk = { m, form, agents: null, agentsProblem: null, agent: null, estimate: null, days: 7, busy: false, made: null, copied: false, problem: null, list: null, listProblem: null, revoking: new Set(), revokeErrors: new Map(),
+  form.slider.disabled = true;
+  pk = { m, form, agents: null, agentsProblem: null, agent: null, estimate: null, estimateSeq: 0, edited: false, days: 7, busy: false, made: null, copied: false, problem: null, list: null, listProblem: null, revoking: new Set(), revokeErrors: new Map(),
     writingOff: new Set(), writeOffErrors: new Map() };
   packetsDialog.heading.textContent = multi ? `发红包 · ${m.name}` : '发红包';
   showDialog(packetsDialog);
@@ -1211,21 +1219,45 @@ async function readPackets(mine) {
   for (const packet of mine.list ?? []) if (packet.status === 'revoked') mine.revokeErrors.delete(packet.packetId);
   if (pk === mine) drawPackets();
 }
+// 每次选 Agent 一个递增序号，只认最新那次的推算：快速换 Agent（含 A→B→A）时先发的晚到不算。
 async function choosePacketAgent(agent) {
-  const mine = pk;
+  const mine = pk, seq = ++mine.estimateSeq;
   Object.assign(mine, { agent: agent || null, estimate: null, problem: null });
+  // 换了来源：上一个来源的上限作废，滑杆等新的推算。
+  syncSlider();
   drawPackets();
   const source = agent && sourceOf(agent);
   if (!source) return;
-  try { mine.estimate = await ask(mine.m, 'packets.estimate', { agent: source.id, sourceKind: source.kind }, undefined, 30_000); }
-  catch (e) { mine.estimate = { error: e.message }; }
-  if (pk !== mine || mine.agent !== agent) return;
-  const { form, estimate } = mine;
-  if (estimate.ceilingUsd) {
-    form.slider.setAttribute('max', String(estimate.ceilingUsd));
-    form.total.value = form.slider.value = (Math.min(estimate.estimatedRemainingMicroUsd / MICRO_USD, estimate.ceilingUsd)).toFixed(2);
-  }
+  let estimate;
+  try { estimate = await ask(mine.m, 'packets.estimate', { agent: source.id, sourceKind: source.kind }, undefined, 30_000); }
+  catch (e) { estimate = { error: e.message }; }
+  if (pk !== mine || seq !== mine.estimateSeq) return;
+  mine.estimate = estimate;
+  if (!mine.edited && sliderGrid().usable) mine.form.total.value = onGrid(Math.min(estimate.estimatedRemainingMicroUsd / MICRO_USD, estimate.ceilingUsd));
+  syncSlider();
   drawPackets();
+}
+// 滑杆的网格：N 份时一格 N 美分；上限是推算上限往下取到 N 美分的整数倍。没有推算上限、或上限不到一格（usable 为 false）就没有可停的档位。
+function sliderGrid() {
+  const shares = Number(pk.form.shares.value), n = Number.isSafeInteger(shares) && shares > 0 ? shares : 1;
+  const ceiling = pk.estimate?.ceilingUsd ? Math.floor(Math.round(pk.estimate.ceilingUsd * 100) / n) * n : null;
+  return { n, ceiling, usable: ceiling !== null && ceiling >= n };
+}
+const centsUsd = cents => (cents / 100).toFixed(2);
+// 金额落到最近的格上，夹在一格与上限之间（只在有档位时用）。
+function onGrid(usd) {
+  const { n, ceiling } = sliderGrid();
+  return centsUsd(Math.min(Math.max(n, Math.round(Math.round(Number(usd) * 100) / n) * n), ceiling));
+}
+// 份数、来源或推算上限变了：有档位就换网格、停到总额就近的格上，没有就禁用并去掉旧上限；总额输入框不动（手输的不能平分的金额照样按整美分对齐提示）。
+function syncSlider() {
+  const { form } = pk, { n, ceiling, usable } = sliderGrid();
+  form.slider.disabled = !usable;
+  form.slider.setAttribute('min', centsUsd(n));
+  form.slider.setAttribute('step', centsUsd(n));
+  if (!usable) return form.slider.removeAttribute('max');
+  form.slider.setAttribute('max', centsUsd(ceiling));
+  form.slider.value = onGrid(form.total.value || 0);
 }
 // 按表单现值算出要发的：每份按整美分对齐（与模块同一套 alignPacketBudget），不合规给 problem。
 function packetDraft() {
@@ -1356,6 +1388,19 @@ const claimBusy = () => openDialog === claimDialog && claim?.phase === 'busy';
 const claimDialog = makeDialog({ title: '领红包', close: '关闭', cancel: () => { if (!claimBusy()) closeDialog(); }, onClose: () => finishClaim(claim, 'cancelled') });
 // 能领到的电脑：有身份的各台。
 const claimTargets = () => members.filter(m => m.loaded && isAuthor(m.author));
+// 未明的领取提交（点了领取、没收到确认）按已验签的「发放人根身份:红包号」记下当时用的根身份：关掉弹层再打开同一个红包也锁在这个身份上，
+// 不能换身份再领一份。存在内存里，sessionStorage 能用时同步一份（只存 issuerRoot、packetId、root、expiresAt，不存分享码）；确认领到或过期后清掉。
+const CLAIM_LOCKS = 'friends.claimLocks';
+const claimLocks = new Map((() => { try { return Object.entries(JSON.parse(sessionStorage.getItem(CLAIM_LOCKS) ?? '{}')); } catch { return []; } })());
+const lockKey = preview => `${preview.issuerRoot}:${preview.packetId}`;
+function saveClaimLocks() {
+  try { sessionStorage.setItem(CLAIM_LOCKS, JSON.stringify(Object.fromEntries(claimLocks))); } catch { /* 存不了就只留内存里的 */ }
+}
+function lockedRoot(preview) {
+  const lock = claimLocks.get(lockKey(preview));
+  if (lock && lock.expiresAt <= Date.now()) { claimLocks.delete(lockKey(preview)); saveClaimLocks(); return null; }
+  return lock?.root ?? null;
+}
 function finishClaim(c, outcome) {
   if (!c || c.completed) return;
   c.completed = true;
@@ -1376,37 +1421,53 @@ function flushClaim() {
   pendingClaim = null;
   // 前一张还开着、没点过领取：它算取消。
   if (openDialog === claimDialog) closeDialog();
-  // 默认领到第一台在线的；都离线才退回第一台。
-  const targets = claimTargets(), mine = claim = { requestId, code, phase: 'loading', preview: null, target: targets.find(m => !m.offline) ?? targets[0] ?? null, error: null, completed: false };
+  // 几台都是同一个身份：默认领到第一台在线的，都离线才退回第一台。分属不同身份（每个身份各限领一份）：不预选，要用户自己选领到哪个身份。
+  const targets = claimTargets(), preset = new Set(targets.map(m => m.author)).size > 1 ? null : targets.find(m => !m.offline) ?? targets[0] ?? null;
+  const mine = claim = { requestId, code, phase: 'loading', preview: null, target: preset, error: null, completed: false };
   showDialog(claimDialog);
   if (!targets.length) return Object.assign(mine, { phase: 'error', error: '这里没有建好身份的电脑，领不了红包：先在客户端「设置 › 身份」创建身份' }), drawClaim();
   previewClaim(mine);
 }
-// 预览与好友关系都按此刻选中的那台读：换一台就重读。每次预览一个递增序号，只认最新那次的答复；已在领取或领完了的不再被预览改写
-// （A→B→A 切回同一台时，先发的那次晚到也不算）。
+// 预览与好友关系都按此刻选中的那台读：换一台就重读；还没选（几个身份）的先用一台在线的解码给人看，不说好友关系。每次预览一个递增序号，
+// 只认最新那次的答复；已在领取或领完了的不再被预览改写（A→B→A 切回同一台时，先发的那次晚到也不算）。
 function previewClaim(c) {
-  const seq = c.previewSeq = ++previewSeq;
+  const seq = c.previewSeq = ++previewSeq, targets = claimTargets();
   Object.assign(c, { phase: 'loading', preview: null, error: null });
   drawClaim();
-  ask(c.target, 'packets.preview', { code: c.code }, undefined, 15_000).then(preview => ({ phase: 'ready', preview }),
+  ask(c.target ?? targets.find(m => !m.offline) ?? targets[0], 'packets.preview', { code: c.code }, undefined, 15_000).then(preview => ({ phase: 'ready', preview }),
     e => ({ phase: 'error', error: `这个红包读不出来：${e.message}` })).then(next => {
     if (seq !== c.previewSeq || c.phase === 'busy' || c.phase === 'done') return;
     Object.assign(c, next);
+    // 这个红包之前有未明的提交：恢复那个身份的锁，选着别的身份的那台就取消选中。
+    c.root ??= next.preview && lockedRoot(next.preview);
+    if (c.root && c.target && c.target.author !== c.root) c.target = null;
     if (claim === c) drawClaim();
   });
 }
+// 第一次提交就记下用的根身份（root）：没领到（断网、回执丢了）回到 ready 后只能在同一身份的电脑上重试核对，不能换身份再领一份。
 async function confirmClaim() {
   const c = claim;
-  if (!c || c.phase !== 'ready' || !c.target) return;
-  Object.assign(c, { phase: 'busy', error: null, attempted: true });
+  if (!c || c.phase !== 'ready' || !c.target || c.root && c.target.author !== c.root) return;
+  const hadLock = Boolean(c.root);
+  Object.assign(c, { phase: 'busy', error: null, attempted: true, root: c.root ?? c.target.author });
+  claimLocks.set(lockKey(c.preview), { issuerRoot: c.preview.issuerRoot, packetId: c.preview.packetId, root: c.root, expiresAt: c.preview.expiresAt });
+  saveClaimLocks();
   drawClaim();
   try { c.result = await ask(c.target, 'packets.claim', { code: c.code }, undefined, 30_000); }
   catch (e) {
+    // 模块明确什么也没写（refused）且这是头一次提交：撤掉这次记下的身份锁，可以改选别的身份；之前已有结果不明的提交就留着原来的锁。
+    if (e.refused && !hadLock) {
+      claimLocks.delete(lockKey(c.preview));
+      saveClaimLocks();
+      c.root = null;
+    }
     Object.assign(c, { phase: 'ready', error: `没有领到：${e.message}` });
     if (claim === c) drawClaim();
     return;
   }
   c.phase = 'done';
+  claimLocks.delete(lockKey(c.preview));
+  saveClaimLocks();
   finishClaim(c, 'claimed');
   if (claim === c) drawClaim();
   flushClaim();
@@ -1418,15 +1479,22 @@ function drawClaim() {
   if (!c) return;
   const { preview } = c, targets = claimTargets(), done = c.phase === 'done';
   claimDialog.heading.textContent = '领红包';
-  // 选中的那台离线或预览失败也留着选择器，好换到别的在线电脑。
+  // 选中的那台离线或预览失败也留着选择器，好换到别的在线电脑。分属几个身份的标出各台的身份；提交过的，别的身份的电脑不能再选。
+  const mixed = new Set(targets.map(m => m.author)).size > 1, titles = memberTitles(members);
   const choose = targets.length > 1 && !done ? h('div', { class: 'opts', role: 'radiogroup', 'aria-label': '领到哪台电脑' },
     h('span', { class: 'g-name' }, '领到哪台电脑'),
-    targets.map(m => h('label', { class: `opt${c.target === m ? ' on' : ''}` },
-      h('input', { type: 'radio', name: 'claim-target', checked: c.target === m, disabled: c.phase === 'busy',
-        onchange: () => { c.target = m; previewClaim(c); } }),
-      h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, m.name), m.offline ? h('span', { class: 'g-sub' }, '离线') : null)))) : null;
+    targets.map(m => {
+      const locked = Boolean(c.root) && m.author !== c.root;
+      const sub = [mixed ? `身份 ${titles.get(m.author)}` : null, m.offline ? '离线' : null, locked ? '已用另一个身份提交过领取' : null].filter(Boolean).join(' · ');
+      return h('label', { class: `opt${c.target === m ? ' on' : ''}` },
+        h('input', { type: 'radio', name: 'claim-target', checked: c.target === m, disabled: c.phase === 'busy' || locked,
+          onchange: () => { if (locked) return; c.target = m; previewClaim(c); } }),
+        h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, m.name), sub ? h('span', { class: 'g-sub' }, sub) : null));
+    })) : null;
+  const pick = !mixed || done ? null : c.root ? h('p', { class: 'hint' }, `已用「${titles.get(c.root)}」这个身份提交过领取：只能在这个身份的电脑上重试或查询，不能换身份再领一份`)
+    : !c.target ? h('p', { class: 'hint' }, '这几台电脑属于不同的身份，每个身份限领一份：先选好领到哪台电脑') : null;
   if (c.phase === 'loading' || c.phase === 'error') {
-    return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'), choose));
+    return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'), pick, choose));
   }
   const expired = preview.expiresAt <= Date.now();
   // 领到或查回的按正本此刻的状态说：只有 active 才说会出现在借入的 Agent 里；没给或不认识的状态只说查到了记录，不说能用。
@@ -1436,9 +1504,9 @@ function drawClaim() {
     personView(preview.issuerRoot, memberTitles(members).get(preview.issuerRoot) ?? identityTitles([preview.issuerRoot]).get(preview.issuerRoot), h('div', { class: 'secondary' }, '发来的红包')),
     h('dl', { class: 'facts' }, ...fact('Agent', preview.agentName), ...fact('每份金额', usd(preview.perShareMicroUsd)), ...fact('份数', `共 ${preview.shares} 份，每人限领一份`),
       ...fact('过期时间', `${formatTime(preview.expiresAt)}（${daysLeft(preview.expiresAt)}）`)),
-    preview.friend ? null : h('p', { class: 'warn-box' }, '发红包的人还不是你的好友：要先互加好友才能领。'),
+    preview.friend || !c.target ? null : h('p', { class: 'warn-box' }, '发红包的人还不是你的好友：要先互加好友才能领。'),
     expired && !done ? h('p', { class: 'warn-box' }, '红包已过期，领不了新的一份；之前领到过的可以查回来。') : null,
-    choose,
+    pick, choose,
     c.error ? h('p', { class: 'error', role: 'alert' }, c.error) : null,
     done ? status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said)
       : h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: confirmClaim },

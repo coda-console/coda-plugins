@@ -1,11 +1,12 @@
 // 红包授权的结算（持有机）：Core 对 requireSettlement 的授权每轮留一笔待结算（coda/usage@1 的 pending-settlements），
 // 这里按块 1 的价表冻结扣款、写进红包正本，再 confirm-settlement 释放 Core 的占位。
 // - 启动全量翻页扫一次；之后 watch coda/usage@1，status.settlementSeq 变了就再扫（同一时刻只扫一遍，扫的时候又变了扫完再来一遍）。
-//   扫描、复查、确认或调整有一样临时失败，或扫完还有没确认、没落账的，按 2s → 5s → 15s → 30s → 60s 封顶单飞退避重扫，不等新的 settlementSeq
-//   （唯一一份授权 maxInflight 为 1，占位没释放就不会有新轮）；一遍扫干净了就停。
+//   读 coda/usage@1 或订阅它临时失败（不是 Core 明确不支持）也走下面的退避：每次扫之前先补订阅，订阅上了马上补扫；发包也会促发一次补订阅。
+//   扫描、复查、确认或调整有一样临时失败，或扫完还有没确认、没落账、待核算的，按 2s → 5s → 15s → 30s → 60s 封顶单飞退避重扫，不等新的 settlementSeq
+//   （唯一一份授权 maxInflight 为 1，占位没释放就不会有新轮；待核算的要等 Core 刷出上游的执行事实）；一遍扫干净了就停。
 // - 每轮：Core 证明没开轮（not_started）记零；有用量按价计费；缺用量先记 pending_recheck，带 refresh 复查这一轮：
 //   查到用量照常计费，查到 not_started 记零，两样都没有才记 unresolved（累计到 2 笔暂停开新轮），都照样 confirm 释放占位。
-//   之后的扫描再查 unresolved 的：有了用量排一笔迟到补账，Core 证明没开轮排一笔零元补账，都走下面的调整，了结后不够暂停的恢复。
+//   之后的扫描再带 refresh 查 unresolved 的：有了用量排一笔迟到补账，Core 证明没开轮排一笔零元补账，都走下面的调整，了结后不够暂停的恢复。
 // - 迟到补账、人工核销、撤权：先写进 pending_adjustments，再按授权单飞串行：先 advance-grant-revision 让 Core 封掉旧版本许可，
 //   拿到新版本后在一个事务里落账、版本单调取大、删掉待办。重启后启动扫描接着做没做完的。
 // 同一授权的结算与调整共用一条队，不会交错。
@@ -49,7 +50,8 @@ export const settleKey = (providerId, executionId) => `settle:${providerId}:${ex
  */
 export function createPacketSettlement(coda, { store, prices, onAdjusted = () => {}, log = message => console.error(message), timers = globalThis }) {
   const lanes = new Map();
-  let stopped = false, draining = null, again = false, failed = false, lastSeq, watch = null, retry = null, attempt = 0;
+  // `enabled`：Core 支不支持红包结算，读到 coda/usage@1 之前是 null；`started`：start() 调过了。
+  let stopped = false, draining = null, again = false, failed = false, lastSeq, watch = null, retry = null, attempt = 0, enabled = null, started = false;
   const note = what => e => { failed = true; log(`${what}：${e?.message ?? e}`); };
 
   // 退避重扫单飞：已排着的不再排；一遍扫干净了 settled() 清掉并把退避归零。
@@ -122,18 +124,43 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
     await resume();
   }
 
-  // 单飞：扫的时候又被叫，扫完再来一遍。
+  // 读 coda/usage@1 并订阅它：Core 明确不支持（没有记录或没声明 grantSettlement）记下不再订阅；读或订阅失败抛出，由调用方排退避。
+  async function subscribe() {
+    let usage = null;
+    try { usage = await coda.get(USAGE); } catch (e) { if (e?.code !== 'not_found') throw e; }
+    enabled = usage?.spec?.capabilities?.grantSettlement === true;
+    if (!enabled) return;
+    lastSeq = usage.status?.settlementSeq;
+    const handle = await coda.watch(USAGE.kind, ({ entry }) => {
+      const seq = entry?.status?.settlementSeq;
+      if (seq === lastSeq) return;
+      lastSeq = seq;
+      drain();
+    }, { scope: 'local' });
+    if (stopped) handle?.dispose?.();
+    else watch = handle;
+  }
+
+  // 单飞：扫的时候又被叫，扫完再来一遍。还没订阅上的先补订阅，补不上排退避再来；Core 明确不支持就什么也不做。
   function drain() {
-    if (stopped) return Promise.resolve();
+    if (stopped || enabled === false) return Promise.resolve();
     if (draining) { again = true; return draining; }
     draining = (async () => {
+      if (!watch) {
+        try { await subscribe(); } catch (e) {
+          log(`红包结算没订阅上 Core 的待结算：${e?.message ?? e}`);
+          retryLater();
+          return;
+        }
+        if (!watch) return;
+      }
       do {
         again = false;
         failed = false;
         await drainNow().catch(note('红包待结算没扫完'));
       } while (again && !stopped);
       if (stopped) return;
-      if (failed || store.unconfirmed().length || store.adjustments().length) retryLater();
+      if (failed || store.unconfirmed().length || store.adjustments().length || store.unresolved().length) retryLater();
       else settled();
     })().finally(() => { draining = null; });
     return draining;
@@ -153,7 +180,7 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
   async function recheckUnresolved() {
     for (const one of store.unresolved()) {
       if (stopped) return;
-      const read = await coda.query(USAGE, 'execution', { providerId: one.providerId, executionId: one.executionId })
+      const read = await coda.query(USAGE, 'execution', { providerId: one.providerId, executionId: one.executionId, refresh: true })
         .catch(note(`红包授权 ${one.grantId} 待核算的一轮没复查上`));
       const fact = read?.fact, target = { providerId: one.providerId, executionId: one.executionId };
       const payload = hasUsage(fact?.usage) ? { ...target, ...priceUsage(fact.usage, await prices.current()), usage: fact.usage }
@@ -198,20 +225,14 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
     },
     runAdjustments,
     resume,
-    // Core 没声明 grantSettlement 就没有红包授权可结（发包门禁同样拦着），不扫也不订阅。
+    // Core 没声明 grantSettlement 就没有红包授权可结（发包门禁同样拦着），不扫也不订阅；读或订阅临时失败的由退避补上。
     async start() {
-      let usage = null;
-      try { usage = await coda.get(USAGE); } catch (e) { if (e?.code !== 'not_found') throw e; }
-      if (usage?.spec?.capabilities?.grantSettlement !== true) return;
-      lastSeq = usage.status?.settlementSeq;
-      watch = await coda.watch(USAGE.kind, ({ entry }) => {
-        const seq = entry?.status?.settlementSeq;
-        if (seq === lastSeq) return;
-        lastSeq = seq;
-        drain();
-      }, { scope: 'local' });
-      if (stopped) watch?.dispose?.();
+      started = true;
       await drain();
+    },
+    /** 启动时没订阅上的（还在退避里）此刻就补一次；已订阅、还没启动或 Core 不支持的什么也不做。 */
+    recover() {
+      if (started && !watch) drain();
     },
     stop() {
       stopped = true;

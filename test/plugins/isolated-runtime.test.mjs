@@ -187,7 +187,7 @@ const R = `ed25519:${'a'.repeat(64)}`, M = `ed25519:${'b'.repeat(64)}`, M2 = `ed
 const G = randomUUID(), subject = { kind: 'rootAuthor', key: R };
 const packetAnswers = [
   { subject, id: G, from: 0, to: 9_000_000_000_000, limit: Number.MAX_SAFE_INTEGER, maxInflight: 1, settlementRevision: 4, requireSettlement: true, isolation: { machine: M2, rootAuthor: R } },
-  { subject, id: G, from: 0, to: 9_000_000_000_000, limit: 0, denied: { code: 'paused_audit', message: '红包有待核算的轮次，暂停开新轮' }, isolation: { machine: M2, rootAuthor: R } },
+  { subject, id: G, from: 0, to: 9_000_000_000_000, limit: 0, denied: { code: 'usage_unavailable', message: '红包有待核算的轮次，暂停开新轮' }, isolation: { machine: M2, rootAuthor: R } },
   { subject, id: G, from: 1, to: 10, limit: 3, totalLimit: 5 },
 ];
 const passed = ({ subject: _, isolation: __, ...grant }) => grant;

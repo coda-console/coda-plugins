@@ -3,8 +3,9 @@
 // - transit-route：Core 首次为下游参与者建上游链时问，答本机借入上游目标的参与者绑定 `{ route }`（经本机好友网关）；
 // - execution-grant：同原生运行时的纯只读准入（红包一次一轮、要结算），上游已知不可用时答 upstream_unavailable 且 limit 为 0；
 // - forget：交给宿主 stopIsolated，Core 停流、叫上游 forget 并清理映射。
-// 防环：每个节点在状态目录里有个随机不透明的 nodeTag；定向目录的 lineage 原生出借发 [本机]，转借发 [...上游, 本机]；
-// 上游 lineage 已含本机（成环）或加上本机超过 MAX_HOPS 一律拒绝。上游旧端不带 lineage 视为 []。
+// 防环：每个节点在状态目录里有个随机不透明的 nodeTag，并发布在本机好友桥记录上，同空间各台的合成本空间的标记集合；
+// 定向目录的 lineage 原生出借发 [持有机]，转借发 [...上游, 本机]；上游 lineage 含本空间任一标记（成环）或加上本机超过 MAX_HOPS 一律拒绝。
+// 上游旧端不带 lineage 视为 []。
 import { isDeepStrictEqual } from 'node:util';
 
 export const RUNTIME = 'coda/agent-runtime@1';
@@ -15,17 +16,29 @@ export const UPSTREAM_UNAVAILABLE = Object.freeze({ code: 'upstream_unavailable'
 // 上游红包的这几种状态已经不能再开轮（本层有余额也一样）。
 const UPSTREAM_DEAD = new Set(['revoked', 'expired', 'exhausted', 'paused_audit', 'upstream_unavailable']);
 
+export const isNodeTag = tag => typeof tag === 'string' && TAG.test(tag);
+
 /** 目录 spec 里的 lineage：没有是 []（旧端），合规的标记数组原样给回，不合规给 null（这一项不认）。 */
 export function lineageOf(value) {
   if (value === undefined) return [];
-  return Array.isArray(value) && value.length <= MAX_HOPS && value.every(tag => typeof tag === 'string' && TAG.test(tag)) ? value : null;
+  return Array.isArray(value) && value.length <= MAX_HOPS && value.every(isNodeTag) ? value : null;
 }
 
-/** 本机 `tag` 能不能接在上游 `lineage` 后面转借：能给 null，否则给 `{ code, message }`。 */
-export function lineageDenial(lineage, tag) {
-  if (lineage.includes(tag)) return { code: 'lineage_loop', message: '这个借入的 Agent 经过转借又回到了这台电脑，不能再转借（会成环）' };
+/** 本机能不能接在上游 `lineage` 后面转借（`tags` 是本空间各台的标记集合）：能给 null，否则给 `{ code, message }`。 */
+export function lineageDenial(lineage, tags) {
+  if (lineage.some(tag => tags.has(tag))) return { code: 'lineage_loop', message: '这个借入的 Agent 经过转借又回到了这台电脑，不能再转借（会成环）' };
   if (lineage.length + 1 > MAX_HOPS) return { code: 'lineage_too_deep', message: `这个借入的 Agent 已经转借了 ${lineage.length} 层，超过上限 ${MAX_HOPS} 层` };
   return null;
+}
+
+/**
+ * 转借红包对外的目录规格（持有机的定向目录与同空间入口机转发的同一份）：镜像中转运行时 `runtime` 的规格，只走隔离运行时、经宿主委托，
+ * 带红包到期时刻、`lineage` 与可选的档位 `tiers`；永远不带 shareQuota。入口机另补 lender。
+ */
+export function transitSpec(runtime, { expiresAt, lineage, tiers }) {
+  const { agent, title, models, defaultModel, efforts, isolated } = runtime.spec;
+  return { plugin: PLUGINS[agent], agent, title, friendMcp: true, isolatedOnly: true, delegatedRuntime: true, grantKind: 'packet', packetExpiresAt: expiresAt, lineage,
+    isolatedRuntime: { v: 1, target: runtime.id, agent, title, models, defaultModel, efforts, isolated, ...(tiers ? { tiers } : {}) } };
 }
 
 /** 中转运行时记录的 key：由上游目标 UUID 派生，宿主按 key 派生出稳定的记录 ID。 */
@@ -33,7 +46,7 @@ export const transitKey = upstreamTarget => `transit/${upstreamTarget}`;
 
 /**
  * `store`：红包正本（nodeTag、transitSources）；`gateway`：好友借给本机的网关（targets、binding）；`quota`：借用额度（list，上游红包的已知读数）；
- * `lending`：Agent 出借（transitGrant，复用纯只读准入）。
+ * `lending`：Agent 出借（transitGrant，复用纯只读准入；spaceTags，本空间各台的标记集合）。
  */
 export function createTransitRuntimes(coda, { store, gateway, quota, lending, platform = process.platform, now = Date.now, onError = e => console.error(e.message) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -52,9 +65,17 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
     return null;
   }
 
-  // 借入目标当作转借来源的问题（不可用、成环、太深），能转给 null。
-  function sourceDenial(target) {
-    const loop = target.lineage && lineageDenial(target.lineage, store.nodeTag());
+  /**
+   * 已发出的转借红包此刻能不能再领、余额能不能算可用：上游 lineage（目录里此刻的，不在目录里用发包时落盘的 `recorded`）对本空间成环、太深，
+   * 或上游已知不可用，给 `{ code, message }`；能用给 null。
+   */
+  async function relayDenial(id, recorded = []) {
+    return lineageDenial(upstreamOf(id)?.lineage ?? recorded, await lending.spaceTags()) ?? upstreamDenial(id);
+  }
+
+  // 借入目标当作转借来源的问题（不可用、对本空间成环、太深），能转给 null。
+  function sourceDenial(target, tags) {
+    const loop = target.lineage && lineageDenial(target.lineage, tags);
     return loop ?? upstreamDenial(target.targetId);
   }
 
@@ -64,10 +85,10 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
   };
 
   /** 发转发红包前：核对上游目标、防环与上游可用，不写任何东西。给借入目标（网关 targets() 的一项）。 */
-  function check(id) {
+  async function check(id) {
     const target = upstreamOf(id);
     if (!target || !target.catalog) throw fail('not_found', '这台电脑没有借入这个 Agent，或它已不可用');
-    const denied = sourceDenial(target);
+    const denied = sourceDenial(target, await lending.spaceTags());
     if (denied) throw fail(denied.code, denied.message);
     return target;
   }
@@ -93,9 +114,10 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
   });
 
   /** 发红包弹层的来源：本机借入且可用的目标，标出借给本机的好友；不能转的带 `problem`。 */
-  function candidates() {
+  async function candidates() {
+    const tags = await lending.spaceTags();
     return gateway.targets().filter(target => target.available && target.catalog).map(target => {
-      const denied = sourceDenial(target);
+      const denied = sourceDenial(target, tags);
       return { kind: 'borrowed', id: target.targetId, title: target.label, friendName: target.friendName, agent: target.agent,
         ...(target.grantKind === 'packet' ? { grantKind: 'packet' } : {}), ...(denied ? { problem: denied.message } : {}) };
     });
@@ -115,17 +137,12 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
    */
   async function catalogEntry(row) {
     const record = await coda.get({ kind: RUNTIME, id: row.transitRuntime }).catch(error => { if (error?.code !== 'not_found') throw error; });
-    if (record?.local !== true || record.spec?.transit?.upstreamTarget !== row.agent) return null;
+    if (record?.local !== true || record.plugin !== 'friends' || record.spec?.transit?.upstreamTarget !== row.agent) return null;
     const current = upstreamOf(row.agent)?.lineage ?? store.packet(row.packet.packetId)?.upstreamLineage ?? [];
-    const tag = store.nodeTag();
-    if (lineageDenial(current, tag)) return null;
-    const { agent, title, models, defaultModel, efforts, isolated } = record.spec;
+    if (lineageDenial(current, await lending.spaceTags())) return null;
     // 档位不进 Core 的运行时记录（schema 没有它），只随定向目录转给下游：取上游目录此刻声明的。
-    const tiers = upstreamOf(row.agent)?.catalog.tiers;
     return { grant: row.id, agent: row.agent, label: row.label,
-      spec: { plugin: PLUGINS[agent], agent, title, friendMcp: true, isolatedOnly: true, delegatedRuntime: true, grantKind: 'packet',
-        packetExpiresAt: row.packet.expiresAt, lineage: [...current, tag],
-        isolatedRuntime: { v: 1, target: record.id, agent, title, models, defaultModel, efforts, isolated, ...(tiers ? { tiers } : {}) } } };
+      spec: transitSpec(record, { expiresAt: row.packet.expiresAt, lineage: [...current, store.nodeTag()], tiers: upstreamOf(row.agent)?.catalog.tiers }) };
   }
 
   // 本机发布的中转运行时；不是给 null。
@@ -138,11 +155,12 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
   // 再对账本机已发布的中转运行时：正本里没有红包引用它的（发包落盘没成、中途崩溃留下的）也撤掉。
   async function sync() {
     const sources = store.transitSources();
+    let tags;
     for (const { sourceId, transitRuntimeId, live } of sources) {
       try {
         const target = upstreamOf(sourceId);
         if (!live) await reclaim(sourceId, rows => rows.some(one => one.sourceId === sourceId && one.live));
-        else if (target?.catalog && !(target.lineage && lineageDenial(target.lineage, store.nodeTag()))
+        else if (target?.catalog && !(target.lineage && lineageDenial(target.lineage, tags ??= await lending.spaceTags()))
           && !isDeepStrictEqual((await held(transitRuntimeId))?.spec, specOf(target))) await coda.put({ kind: RUNTIME, key: transitKey(sourceId) }, { spec: specOf(target) });
       } catch (error) { onError(error); }
     }
@@ -173,7 +191,7 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
     if (!policy) throw fail('forbidden', '这个参与者没有转借给它的授权');
     if (policy.denied) throw fail(policy.denied.code, policy.denied.message);
     const target = upstreamOf(upstream);
-    const loop = target?.lineage && lineageDenial(target.lineage, store.nodeTag());
+    const loop = target?.lineage && lineageDenial(target.lineage, await lending.spaceTags());
     if (loop) throw fail(loop.code, loop.message);
     const route = gateway.binding(upstream);
     if (!route) throw fail(UPSTREAM_UNAVAILABLE.code, UPSTREAM_UNAVAILABLE.message);
@@ -193,7 +211,7 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
   }
 
   return {
-    check, publish, candidates, upstreamBudget, upstreamDenial, upstreamOf, catalogEntry, sync,
+    check, publish, candidates, upstreamBudget, upstreamDenial, relayDenial, upstreamOf, catalogEntry, sync,
     async start() {
       handles.push(coda.protocols.register(RUNTIME, 'execution-grant', executionGrant));
       handles.push(coda.protocols.register(RUNTIME, 'transit-route', transitRoute));

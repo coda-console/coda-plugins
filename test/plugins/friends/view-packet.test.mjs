@@ -17,7 +17,7 @@ const claimDialog = page => scrims(page).at(-1), packetsDialog = page => scrims(
 const buttonIn = (page, node, label) => page.all(n => n.tag === 'button' && n.textContent === label, node)[0];
 const sentOf = (log, type) => log.sent.filter(s => s.msg.type === type);
 
-async function open(t, { args, machines = [A], answers = {}, offline = [] } = {}) {
+async function open(t, { args, machines = [A], answers = {}, offline = [], authors = {} } = {}) {
   const holder = {}, log = { sent: [], completed: [], context: null };
   const replies = { 'packets.preview': () => PREVIEW, 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: true, status: 'active' }), 'packets.sources': () => ({ sources: [{ kind: 'native', id: AGENT, title: 'Claude' },
       { kind: 'borrowed', id: BORROWED, title: '小王的 Claude', friendName: '小王' },
@@ -40,7 +40,7 @@ async function open(t, { args, machines = [A], answers = {}, offline = [] } = {}
       });
     },
     watch(kind, cb) {
-      for (const m of machines) cb({ type: 'ADDED', entry: { owner: m.id, spec: { author: ME }, status: { friends: [] } } });
+      for (const m of machines) cb({ type: 'ADDED', entry: { owner: m.id, spec: { author: authors[m.id] ?? ME }, status: { friends: [] } } });
       return Promise.resolve({ dispose() {} });
     },
   };
@@ -175,7 +175,7 @@ test('issuing a packet: this machine\'s own and borrowed agents are offered, the
   await flush();
   assert.deepEqual(sentOf(log, 'packets.estimate').map(s => [s.msg.agent, s.msg.sourceKind]), [[BORROWED, 'borrowed'], [AGENT, 'native']]);
   const input = label => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === label, dialog)[0];
-  assert.equal(input('总额滑杆').attrs.max, '50');
+  assert.equal(input('总额滑杆').attrs.max, '50.00');
   assert.equal(input('总额（美元）').value, '42.00');
   input('总额（美元）').value = '1';
   input('总额（美元）').fire('input', { target: input('总额（美元）') });
@@ -428,4 +428,240 @@ test('a queued packet never opens over the add-friend dialog that replaced a fai
   await flush();
   assert.deepEqual(scrims(page).filter(n => !n.hidden), [claim], '添加好友关了才换上排着的那张');
   assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE, 'coda-packet-v1:second.sig']);
+});
+
+// 几个根身份：每个身份各限领一份，所以不预选、要用户自己选；第一次提交后锁定那个身份，没领到回到可重试时不能换身份再领。
+const OTHER = `ed25519:${'cd'.repeat(32)}`;
+test('machines of two different identities: nothing is preselected and claiming stays disabled until the user picks one', async t => {
+  const { page, log } = await open(t, { machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } } });
+  const dialog = claimDialog(page);
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'checked' in n.attrs), [false, false], '不预选');
+  assert.ok(dialog.textContent.includes('属于不同的身份'), dialog.textContent);
+  assert.ok(dialog.textContent.includes('Claude 主力'), '没选也先解码给人看');
+  assert.equal(buttonIn(page, dialog, '领取').attrs.disabled, '', '没选不能领');
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim'), []);
+  radiosIn(page, dialog)[1].fire('change');
+  await flush();
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'checked' in n.attrs), [false, true]);
+  assert.equal(buttonIn(page, dialog, '领取').attrs.disabled, undefined, '选好了才能领');
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['b']);
+});
+
+test('after a first claim submitted from one identity fails back to ready, the other identity cannot be picked to claim a second share; the same identity can retry', async t => {
+  const C = { id: 'c', name: 'Mini' };
+  let fail = true;
+  const { page, log } = await open(t, { machines: [A, B, C], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.claim': () => { if (fail) throw new Error('模块没有回应'); return { packetId: 'p1', grant: 'g1', created: false, status: 'active' }; } } });
+  const dialog = claimDialog(page);
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('没有领到'));
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true, false], '另一个身份的那台锁住');
+  assert.ok(dialog.textContent.includes('不能换身份再领'));
+  radiosIn(page, dialog)[1].fire('change');
+  await flush();
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'checked' in n.attrs), [true, false, false], '换不过去');
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a'], '没有经另一个身份领第二份');
+  // 同一身份的另一台可以重试核对。
+  radiosIn(page, dialog)[2].fire('change');
+  await flush();
+  fail = false;
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a', 'c']);
+  assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
+});
+
+const packetInput = (page, dialog, label) => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === label, dialog)[0];
+async function packetForm(t, answers) {
+  const { page, log } = await open(t, { answers });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  const select = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === 'Agent', dialog)[0];
+  return { page, log, dialog, input: label => packetInput(page, dialog, label), choose: value => select.fire('change', { target: { value } }) };
+}
+
+test('an amount typed while the estimate is on its way is kept when the estimate lands; only the slider ceiling and the hint follow it', async t => {
+  const pending = [];
+  const { dialog, input, choose } = await packetForm(t, { 'packets.estimate': () => new Promise(resolve => pending.push(resolve)) });
+  choose(`native:${AGENT}`);
+  await flush();
+  input('总额（美元）').value = '5';
+  input('总额（美元）').fire('input');
+  pending[0]({ estimatedRemainingMicroUsd: 20_000_000, ceilingUsd: 30, hint: '按近 2 周估算约 $20.00（仅供参考）' });
+  await flush();
+  assert.equal(input('总额（美元）').value, '5', '不覆盖手输的金额');
+  assert.equal(input('总额滑杆').attrs.max, '30.00');
+  assert.ok(dialog.textContent.includes('按近 2 周估算约 $20.00'));
+});
+
+test('switching A→B quickly: A\'s late estimate overwrites neither B\'s estimate nor its hint', async t => {
+  const pending = {};
+  const { dialog, input, choose } = await packetForm(t, { 'packets.estimate': msg => new Promise(resolve => { pending[msg.sourceKind] = resolve; }) });
+  choose(`native:${AGENT}`);
+  await flush();
+  choose(`borrowed:${BORROWED}`);
+  await flush();
+  pending.borrowed({ estimatedRemainingMicroUsd: 3_000_000, ceilingUsd: 10, hint: 'B 的推算' });
+  await flush();
+  pending.native({ estimatedRemainingMicroUsd: 40_000_000, ceilingUsd: 50, hint: 'A 的推算' });
+  await flush();
+  assert.equal(input('总额（美元）').value, '3.00');
+  assert.equal(input('总额滑杆').attrs.max, '10.00');
+  assert.ok(dialog.textContent.includes('B 的推算') && !dialog.textContent.includes('A 的推算'));
+});
+
+test('the slider moves on a grid of N whole cents: with 3 shares it steps by $0.03 and lands on totals that split evenly; changing shares regrids it; a typed $1.00 still shows the alignment', async t => {
+  const { dialog, input, choose } = await packetForm(t);
+  choose(`native:${AGENT}`);
+  await flush();
+  input('份数').value = '3';
+  input('份数').fire('input');
+  const slider = input('总额滑杆');
+  assert.deepEqual([slider.attrs.min, slider.attrs.step, slider.attrs.max], ['0.03', '0.03', '49.98']);
+  slider.value = '10.00';
+  slider.fire('input');
+  assert.equal(input('总额（美元）').value, '9.99', '落在 $0.03 的整数倍上');
+  assert.ok(dialog.textContent.includes('共 3 份，每份 $3.33，合计 $9.99'));
+  assert.ok(!dialog.textContent.includes('按整美分对齐'), '没有对齐差额');
+  input('份数').value = '7';
+  input('份数').fire('input');
+  assert.deepEqual([slider.attrs.min, slider.attrs.step, slider.attrs.max], ['0.07', '0.07', '49.98']);
+  assert.equal(slider.value, '10.01', '滑杆停到就近的格上');
+  assert.equal(input('总额（美元）').value, '9.99', '改份数不动输入框');
+  input('份数').value = '3';
+  input('份数').fire('input');
+  input('总额（美元）').value = '1';
+  input('总额（美元）').fire('input');
+  assert.ok(dialog.textContent.includes('每份 $0.33，合计 $0.99（按整美分对齐，原 $1.00）'));
+});
+
+test('a claim submitted from identity A whose receipt was lost stays locked to A after the dialog is closed and the same code is opened again', async t => {
+  let fail = true;
+  const { page, log } = await open(t, { machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.claim': () => { if (fail) throw new Error('模块没有回应'); return { packetId: 'p1', grant: 'g1', created: false, status: 'active' }; } } });
+  const dialog = claimDialog(page);
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('没有领到'));
+  buttonIn(page, dialog, '关闭').fire('click');
+  await flush();
+  assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'cancelled' }]);
+  // 同一个分享码再打开：预览完就恢复身份 A 的锁。
+  log.context({ args: { claimPacket: { requestId: 'again', code: CODE, source: 'scan' } } });
+  await flush();
+  assert.equal(dialog.hidden, false);
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '身份 B 的那台不能选');
+  assert.ok(dialog.textContent.includes('不能换身份再领'));
+  radiosIn(page, dialog)[1].fire('change');
+  await flush();
+  assert.equal(buttonIn(page, dialog, '领取').attrs.disabled, '', '换不到身份 B');
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a'], '没有经身份 B 再领');
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  fail = false;
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a']);
+  assert.deepEqual(log.completed.at(-1), { requestId: 'again', outcome: 'claimed' });
+});
+
+test('the slider is disabled while the estimate is pending and when the ceiling fits no whole-cent step for the shares, and its events never rewrite the total', async t => {
+  const pending = [];
+  const { input, choose } = await packetForm(t, { 'packets.estimate': () => new Promise(resolve => pending.push(resolve)) });
+  assert.equal(input('总额滑杆').disabled, true, '没选来源时禁用');
+  choose(`native:${AGENT}`);
+  await flush();
+  assert.equal(input('总额滑杆').disabled, true, '等推算时禁用');
+  pending[0]({ estimatedRemainingMicroUsd: 8_000_000, ceilingUsd: 10, hint: '约 $8.00' });
+  await flush();
+  assert.deepEqual([input('总额滑杆').disabled, input('总额（美元）').value], [false, '8.00']);
+  input('份数').value = '1001';
+  input('份数').fire('input');
+  const slider = input('总额滑杆');
+  assert.equal(slider.disabled, true, '$10 放不下 1001 份的一格');
+  assert.equal(slider.attrs.max, undefined);
+  slider.value = '5';
+  slider.fire('input');
+  assert.equal(input('总额（美元）').value, '8.00', '滑杆事件不把金额改成 0');
+});
+
+test('switching from an estimated source to one whose estimate fails drops the old ceiling and disables the slider, keeping the typed amount', async t => {
+  const { input, choose, dialog } = await packetForm(t, { 'packets.estimate': msg => {
+    if (msg.sourceKind === 'borrowed') throw new Error('推算暂时读不出来');
+    return { estimatedRemainingMicroUsd: 42_000_000, ceilingUsd: 50, hint: 'A 的推算' };
+  } });
+  choose(`native:${AGENT}`);
+  await flush();
+  assert.equal(input('总额滑杆').attrs.max, '50.00');
+  input('总额（美元）').value = '7';
+  input('总额（美元）').fire('input');
+  choose(`borrowed:${BORROWED}`);
+  await flush();
+  assert.ok(dialog.textContent.includes('推算暂时读不出来'));
+  assert.deepEqual([input('总额滑杆').attrs.max, input('总额滑杆').disabled, input('总额（美元）').value], [undefined, true, '7']);
+});
+
+// 头一次提交模块明确没写（effects: none，比如身份 A 还不是发放方的好友）：不锁身份，当场和关掉重开都能改选身份 B 领到。
+test('a first claim from identity A that the module refuses with effects none leaves no identity lock: B can be picked at once and after reopening, and receives the share', async t => {
+  const machineOf = msg => log.sent.find(s => s.msg.rid === msg.rid).machine;
+  const { page, log } = await open(t, { machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.claim': msg => {
+      if (machineOf(msg) === 'a') throw Object.assign(new Error('发红包的人还不是这台电脑的好友'), { effects: 'none' });
+      return { packetId: 'p1', grant: 'g1', created: true, status: 'active' };
+    } } });
+  const dialog = claimDialog(page);
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('还不是这台电脑的好友'));
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, false], '当场就能改选身份 B');
+  assert.ok(!dialog.textContent.includes('不能换身份再领'));
+  buttonIn(page, dialog, '关闭').fire('click');
+  await flush();
+  log.context({ args: { claimPacket: { requestId: 'again', code: CODE, source: 'scan' } } });
+  await flush();
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, false], '重开后身份 B 也能选');
+  radiosIn(page, dialog)[1].fire('change');
+  await flush();
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'b']);
+  assert.deepEqual(log.completed.at(-1), { requestId: 'again', outcome: 'claimed' });
+});
+
+test('a lock left by a claim whose outcome is unknown is kept when a later retry is refused with effects none', async t => {
+  let answer = () => { throw new Error('模块没有回应'); };
+  const { page, log } = await open(t, { machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.claim': () => answer() } });
+  const dialog = claimDialog(page);
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  answer = () => { throw Object.assign(new Error('发放方暂时答不上'), { effects: 'none' }); };
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('发放方暂时答不上'));
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '仍锁在身份 A');
+  buttonIn(page, dialog, '关闭').fire('click');
+  await flush();
+  log.context({ args: { claimPacket: { requestId: 'again', code: CODE, source: 'scan' } } });
+  await flush();
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '重开后也锁在身份 A');
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a']);
 });

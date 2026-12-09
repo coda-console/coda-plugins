@@ -56,7 +56,7 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
   async function transitGate(target) {
     if ((await capabilities()).transitRuntime !== true) throw fail('unsupported', '这台电脑的 Coda 还不支持转发借入的 Agent，请先升级本机 Coda');
     if (!transit) throw fail('service_unavailable', '转借还没就绪，稍后再发');
-    const source = transit.check(target);
+    const source = await transit.check(target);
     return { record: { id: source.targetId, spec: { title: source.catalog.title, agent: source.catalog.agent } }, friendMcp: false, source };
   }
 
@@ -91,7 +91,10 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     const save = borrowed => store.createPacket({ packetId, issuerRoot: author, issuerMachine: machine, sourceId: record.id, ...borrowed, agentName: body.agentName, friendMcp,
       perShareMicroUsd, shares, issuedAt, expiresAt: body.expiresAt, code });
     // 校验与签名都过了才发布中转运行时，发布与落盘同在这个上游的队列里（transit.sync 回收时不会插进来）；落盘没成的由 transit.sync 对账回收。
-    return source ? transit.publish(source, transitRuntimeId => save({ sourceKind: 'borrowed', transitRuntimeId, upstreamLineage: source.lineage })) : save();
+    const made = source ? await transit.publish(source, transitRuntimeId => save({ sourceKind: 'borrowed', transitRuntimeId, upstreamLineage: source.lineage })) : save();
+    // 结算订阅启动时没建起来、还在退避的，借发包马上再试一次。
+    settlement.recover();
+    return made;
   }
 
   // 待核算的轮次（`packet` 给了只看这个红包的）：发放方据此人工核销。
@@ -184,7 +187,7 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
   // 发红包弹层的来源：本机原生 Agent 在前，然后是本机借入的目标（标出借给本机的好友，不能转借的带 problem）。
   async function sources() {
     const native = (await lending.self['agents.targets']()).filter(one => !one.holder).map(one => ({ kind: 'native', id: one.id, title: one.title }));
-    return { sources: [...native, ...(transit?.candidates() ?? [])] };
+    return { sources: [...native, ...(await transit?.candidates() ?? [])] };
   }
 
   // 本机执行记录（coda/usage@1:executions）翻页读，至多 EXECUTION_PAGES 页：已结束、在 `from` 之后结束、`match` 认的折成支出（同一轮按执行号只算一次）。
