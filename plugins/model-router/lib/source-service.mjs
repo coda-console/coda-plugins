@@ -8,6 +8,12 @@ import { SourceStore } from './source-store.mjs';
 import { baseOf, failure, invokeSource, resolve } from './upstream.mjs';
 
 const message = error => String(error?.message ?? error).slice(0, 200);
+
+// 来源的非密摘要投影：持有机记录的 spec、source-save 回执与 list 摘要共用这一处计算。
+export function projectSourceSummary(source) {
+  const { id, name, protocol, baseUrl, models, capabilities, enabled, keySet, configRevision } = source, open = authOf(source).kind === 'none';
+  return { id, name, protocol, baseUrlHost: new URL(baseUrl).host, authMode: open ? 'none' : 'configured', models, capabilities, enabled, keySet, configRevision, ready: enabled && (open || keySet) };
+}
 // 读完请求体，边读边累计字节，超过 maxBytes 立即放下读取并抛 413；信号中止时同样立刻放下读取（上传还开着也不挂住）并抛出。
 async function readBody(request, signal, maxBytes) {
   const chunks = [];
@@ -56,12 +62,8 @@ export class SourceService {
   }
 
   recordOf(source) {
-    const { id, name, protocol, baseUrl, models, capabilities, enabled, keySet, configRevision } = source, open = authOf(source).kind === 'none';
-    const error = this.errors.get(id);
-    return {
-      spec: { id, name, protocol, baseUrlHost: new URL(baseUrl).host, authMode: open ? 'none' : 'configured', models, capabilities, enabled, keySet, configRevision },
-      status: { machine: this.machine(), ready: enabled && (open || keySet), refreshedAt: this.now(), ...(error ? { lastError: error } : {}) },
-    };
+    const { ready, ...spec } = projectSourceSummary(source), error = this.errors.get(source.id);
+    return { spec, status: { machine: this.machine(), ready, refreshedAt: this.now(), ...(error ? { lastError: error } : {}) } };
   }
 
   async publish(id) {
@@ -80,12 +82,16 @@ export class SourceService {
   list() { return this.store.list().map(source => this.entry(source)); }
 
   // 配置不合规则抛 TypeError；落盘后发布记录，发布失败时配置已存下，下次启动会补发。
-  save(config, key) {
+  save(config, key) { return this.saveDetail(config, key).then(({ entry }) => entry); }
+
+  // 同 save，另回 created（在串行区里、落盘前判定，并发保存不会都当成新建）。落盘之后（发布记录时）的任何失败都抛 persisted: true、effects: 'unknown' 的普通 Error：配置已经存下。
+  saveDetail(config, key) {
     return this.exclusive(async () => {
-      const saved = this.store.save(config, key);
+      const created = !this.store.has(config?.id);
+      const saved = this.store.save(config, key);   // 它抛的错（TypeError、409、effects）原样透传
       this.errors.delete(saved.id);
-      await this.publish(saved.id);
-      return this.entry(saved);
+      try { await this.publish(saved.id); } catch (error) { throw Object.assign(new Error(message(error)), { persisted: true, effects: 'unknown' }); }
+      return { created, entry: this.entry(saved) };
     });
   }
 
