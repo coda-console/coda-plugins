@@ -69,7 +69,14 @@ test('a free-tier copy (-free, :free) is its base model; a declaration and what 
   assert.deepEqual(sameNames({ ids, same })['opencode-zen/deepseek-v4.1-flash-free'], 'DeepSeek V4.1 Flash (free)');
   assert.deepEqual(sameNames({ ids, same })['opencode-go/deepseek-v4.1-flash:free'], 'deepseek-v4.1-flash:free', 'a declared name is taken as written, not stripped');
   // What the user wrote is over all of it, also a free copy written as its own name (not merged).
-  assert.deepEqual(withWritten(sameNames({ ids }), { 'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash-free' })['opencode-zen/deepseek-v4.1-flash-free'], undefined);
+  // A free-tier ID written as its own name stays in the result as written: its name is final, which the reader (token-board) must not take `-free` off again.
+  assert.equal(withWritten(sameNames({ ids }), { 'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash-free' })['opencode-zen/deepseek-v4.1-flash-free'], 'opencode-zen/deepseek-v4.1-flash-free');
+  // The same for a declaration of an ID as its own name; an ordinary ID declared as itself has no entry.
+  assert.equal(sameNames({ ids: ['p/m-free', 'p/m'], same: { 'p/m-free': 'p/m-free', 'p/m': 'p/m' } })['p/m-free'], 'p/m-free');
+  assert.equal(Object.hasOwn(sameNames({ ids: ['p/m'], same: { 'p/m': 'p/m' } }), 'p/m'), false);
+  // A name the user declared with the suffix is not taken off again in `auto/<name>`; one nobody declared is.
+  assert.equal(sameNames({ ids: ['auto/special:free'], same: { 'a/x': 'special:free' } })['auto/special:free'], 'special:free');
+  assert.equal(sameNames({ ids: ['auto/special:free'] })['auto/special:free'], 'special');
 });
 
 test('a group made by hand of a free copy and a paid one is one model', () => {

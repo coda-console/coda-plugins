@@ -185,7 +185,7 @@ test('settings that cannot be read declare nothing', async t => {
 test('what the user wrote (magpie.modelNames) is over the rules: written, over the rules\' own, none for its own name, bad entries ignored', async t => {
   const written = {
     'group/differ': 'deepseek-v4.1-flash',                                       // the rules gave none
-    'group/free': 'group/free', 'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash-free',   // its own name: a free copy the user keeps apart
+    'group/free': 'group/free', 'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash-free',   // its own name: not merged (a free copy the user keeps apart stays in the result)
     'group/same': 'my-flash', 'opencode-go/deepseek-v4.1-flash': 'my-flash',   // the rules gave another
     'auto/deepseek-v4.1-flash': 'auto/deepseek-v4.1-flash',                    // its own name: not merged, whatever the rules gave
     'group/not-listed': 'deepseek-v4.1-flash',                                 // not in the gateway's list: still written
@@ -196,9 +196,10 @@ test('what the user wrote (magpie.modelNames) is over the rules: written, over t
   const { names, services } = JSON.parse(stdout);
   assert.deepEqual(names, {
     'group/differ': 'deepseek-v4.1-flash', 'group/same': 'my-flash', 'opencode-go/deepseek-v4.1-flash': 'my-flash', 'group/not-listed': 'deepseek-v4.1-flash',
-    'opencode-go/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'workbuddy/deepseek-v4.1-flash': 'deepseek-v4.1-flash' });
+    'opencode-go/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'workbuddy/deepseek-v4.1-flash': 'deepseek-v4.1-flash',
+    'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash-free' });
   assert.equal(Object.hasOwn(names, 'group/free'), false, 'written as its own name: not merged');
-  assert.equal(Object.hasOwn(names, 'opencode-zen/deepseek-v4.1-flash-free'), false, 'written as its own name: not merged');
+  assert.equal(names['opencode-zen/deepseek-v4.1-flash-free'], 'opencode-zen/deepseek-v4.1-flash-free', 'a free-tier ID written as its own name stays, as final: token-board does not take -free off it');
   assert.deepEqual(services.sort(), [...LOCAL].sort());
 });
 

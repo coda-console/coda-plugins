@@ -10,7 +10,7 @@
 // 计数口径：Coda 的用量桶按会话所在机器记账，借来的轮次已算在借用方（用的人）名下、出借方的榜上不算；这里只是把其中借用的那部分标出来，
 // 不改任何人的合计。
 import { costOf } from './prices.mjs';
-import { DAY_MS, MAX_BODY_BYTES, canonicalModelName, modelName } from './usage.mjs';
+import { DAY_MS, MAX_BODY_BYTES, aliasModelName, canonicalModelName, modelName } from './usage.mjs';
 
 export const LENDING_KIND = 'friends/agent-lending@1';
 export const LENDING_DAYS = 32;          // 盖住「近 30 天」
@@ -149,7 +149,8 @@ export function lendingBody(facts, map, { now, since = now - LENDING_DAYS * DAY_
       ...(one.quota.totalLimit !== undefined ? { totalLimit: one.quota.totalLimit, totalUsed: complete && provider ? byProvider.get(provider) : null } : {}),
     };
   });
-  return { friends, grants, models, rows: [...rows.values()].sort((a, b) => b[0] - a[0]), quotas, incomplete: !complete };
+  // `normalized`：`models` 已由 modelName 归并过一次，读回时只套精确别名，不再剥 -free／:free。
+  return { friends, grants, models, rows: [...rows.values()].sort((a, b) => b[0] - a[0]), quotas, incomplete: !complete, normalized: true };
 }
 
 /**
@@ -160,7 +161,7 @@ export function lendingParts(body, limit = PART_BYTES) {
   const parts = [], bytes = value => Buffer.byteLength(JSON.stringify(value)) + 1;
   let part = null, size = 0;
   const fresh = () => {
-    part = { friends: [], grants: [], models: [], rows: [], quotas: [], incomplete: body.incomplete };
+    part = { friends: [], grants: [], models: [], rows: [], quotas: [], incomplete: body.incomplete, ...(body.normalized === true ? { normalized: true } : {}) };
     size = bytes(part);
   };
   // 放进这一份要多出的字节：行本身，加上三张表里还没有的项。
@@ -218,7 +219,7 @@ export function summarizeLending(bodies, { from, to, prices = {} }) {
     for (const quota of body.quotas ?? []) if (typeof quota?.grant === 'string' && !quotas.has(quota.grant)) quotas.set(quota.grant, quota);
     for (const row of body.rows) {
       if (!Array.isArray(row) || row[0] + HOUR_MS <= from || row[0] >= to) continue;
-      const dir = row[1] === 0 ? 'in' : row[1] === 2 ? 'transit' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = canonicalModelName(body.models?.[row[4]] ?? 'unknown');
+      const dir = row[1] === 0 ? 'in' : row[1] === 2 ? 'transit' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = (body.normalized === true ? aliasModelName : canonicalModelName)(body.models?.[row[4]] ?? 'unknown');
       if (typeof friend !== 'string' || typeof grant?.key !== 'string') continue;
       const price = Object.hasOwn(prices, model) ? prices[model] : null;
       if (!friends.has(friend)) friends.set(friend, Object.fromEntries(SIDES.map(side => [side, new Map()])));
@@ -269,11 +270,11 @@ function syncBody(cells, keep, incomplete) {
   const models = [...new Set([...merged.values()].map(cell => cell.model))].sort();
   const rows = [...merged.values()].sort((a, b) => a.hour - b.hour || a.role - b.role || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))
     .map(cell => [cell.hour, cell.role, models.indexOf(cell.model), ...COUNTS.map(field => cell[field]), cell.turns]);
-  return { v: 1, models, rows, incomplete };
+  return { v: 1, models, rows, incomplete, normalized: true };
 }
 
 /**
- * 这台要发给好友的借用汇总：`{ 'YYYY-MM[-1|-2|-wN]': { v: 1, models, rows, incomplete } }`，记录 id 是 `<sourceId>/<键>`。
+ * 这台要发给好友的借用汇总：`{ 'YYYY-MM[-1|-2|-wN]': { v: 1, models, rows, incomplete, normalized: true } }`（`normalized` 可选：`models` 已按 modelName 归并过一次，读回不再剥 -free／:free；旧版读端忽略这个字段），记录 id 是 `<sourceId>/<键>`。
  * 一行 `[整点（UTC 毫秒）, 角色 0 finalIn / 1 originOut / 2 transit, 型号序号, input, output, cacheRead, cacheWrite, 回合]`；
  * 不含好友、授权、执行号与额度，只有按型号的数。去重与型号、回合的归属同 lendingBody。每块序列化后不超过 maxBytes：先拆半月、再拆周，仍超就把小型号并成 'other'。
  * 本机执行记录读到了（`facts` 是读到的全部）、近 32 天却没有借用时，当前 UTC 月照样给一条空记录 `rows: []`：和撤回留下的 `{}`（没分享）区分开，是真实的零。
@@ -306,6 +307,6 @@ export function buildLendingSyncBodies(facts, map, { now, since = now - LENDING_
     }
   }
   const current = utcMonth(now);
-  if (!Object.keys(bodies).some(part => part.startsWith(current))) bodies[current] = { v: 1, models: [], rows: [], incomplete: !complete };
+  if (!Object.keys(bodies).some(part => part.startsWith(current))) bodies[current] = { v: 1, models: [], rows: [], incomplete: !complete, normalized: true };
   return bodies;
 }

@@ -392,14 +392,14 @@ test('update-prices：命令行遇到 HTTP 503 以非零退出，真正的内置
   assert.equal(readFileSync(snapshot, 'utf8'), before);
 });
 
-test('resolvePrice：-free／:free 的直接查询落到基础型号的公开费率；基础型号没有报价时不借转售商的零价；别名先于后缀', () => {
-  const flash = [0.1, 0.4, 0.01, 0], priced = { 'deepseek/deepseek-v4.1-flash': flash, 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2], 'deepseek-r1:free': [0, 0, 0, 0] };
-  for (const name of ['deepseek-v4.1-flash-free', 'deepseek-v4.1-flash:free', 'opencode-zen/deepseek-v4.1-flash-free', 'deepseek-v4.1-flash:FREE']) assert.deepEqual(resolvePrice(name, priced), flash, name);
-  assert.deepEqual(resolvePrice('kimi-code/k3.1-pro:free', priced), [2, 10, 0.2, 2]);
-  assert.deepEqual(resolvePrice('moonshot/kimi-k3.1-pro-free', priced), [2, 10, 0.2, 2]);
-  assert.equal(resolvePrice('deepseek-r1', priced), null, '基础型号没有报价：照旧未计价');
-  assert.equal(resolvePrice('deepseek-v4.1-flash-mini', priced), null, '别的后缀不退化');
-  assert.equal(resolvePrice('my-free-model', priced), null);
+test('resolvePrice：按榜单上已归并的型号名直接查价，不再剥 -free／:free：已归并的 x-free 查 x-free，不借 x 的价', () => {
+  const flash = [0.1, 0.4, 0.01, 0], priced = { 'deepseek/deepseek-v4.1-flash': flash, 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2], 'x-free': [1, 1, 1, 1], x: [9, 9, 9, 9] };
+  assert.deepEqual(resolvePrice(modelName({ asked: 'opencode-zen/deepseek-v4.1-flash-free' }), { 'opencode-zen/deepseek-v4.1-flash': flash }), flash, '归并后的名字直接命中');
+  assert.deepEqual(resolvePrice(modelName({ asked: 'deepseek-v4.1-flash:free' }), priced), flash);
+  assert.deepEqual(resolvePrice(modelName({ asked: 'kimi-code/k3.1-pro:free' }), priced), [2, 10, 0.2, 2]);
+  assert.equal(resolvePrice('deepseek-v4.1-flash-free', { 'deepseek/deepseek-v4.1-flash': flash }), null, '没经归并的带后缀名字不借基础型号的价');
+  assert.deepEqual(resolvePrice(modelName({ asked: 'x-free-free' }), priced), [1, 1, 1, 1], 'x-free-free 归并成 x-free，不二次剥成 x');
+  assert.equal(resolvePrice(modelName({ asked: 'x-free-free' }), { x: [9, 9, 9, 9] }), null);
 });
 
 test('usedModels：本机与镜像的 lending 记录里 -free／:free 的型号按基础型号累计', () => {
@@ -408,14 +408,13 @@ test('usedModels：本机与镜像的 lending 记录里 -free／:free 的型号�
   assert.deepEqual(Object.fromEntries(usedModels([{ kind: 'coda/token-lending', id: 'x/2026-11', body }, local])), { 'deepseek-v4.1-flash': 16 });
 });
 
-test('mergePrices：历史上以 -free／:free 为键的零价条目不覆盖基础型号的报价，也不给没有报价的基础型号造 $0；规范键自己的零价、非零价照旧', () => {
+test('mergePrices：键只套精确别名：旧价格记录里 :free 的零价留在自己的键下，不碰基础型号的报价', () => {
   const record = (source, fetchedAt, models) => ({ record: 'prices', source, fetchedAt, models });
   const flash = [0.1, 0.4, 0.01, 0];
   const merged = mergePrices([
     record('litellm', 100, { 'deepseek-v4.1-flash': flash }),
-    record('litellm', 900, { 'deepseek-v4.1-flash:free': [0, 0, 0, 0], 'deepseek-v4.1-flash-free': [0, 0, 5, 5], 'deepseek-r1:free': [0, 0, 0, 0], 'zai/glm-4.5-flash': [0, 0, 0, 0] }),
-    record('litellm', 50, { 'other-free': [1, 2, 3, 4] }),
+    record('litellm', 900, { 'deepseek-v4.1-flash:free': [0, 0, 0, 0], 'zai/glm-4.5-flash': [0, 0, 0, 0] }),
+    record('litellm', 50, { 'opencode-go/kimi-k3.1-pro': [1, 2, 3, 4] }),
   ]);
-  assert.deepEqual(merged, { 'deepseek-v4.1-flash': flash, 'zai/glm-4.5-flash': [0, 0, 0, 0], other: [1, 2, 3, 4] });
-  assert.equal(Object.hasOwn(merged, 'deepseek-r1'), false, '没有报价的基础型号不会得到假的 $0');
+  assert.deepEqual(merged, { 'deepseek-v4.1-flash': flash, 'deepseek-v4.1-flash:free': [0, 0, 0, 0], 'zai/glm-4.5-flash': [0, 0, 0, 0], 'moonshot/kimi-k3.1-pro': [1, 2, 3, 4] });
 });

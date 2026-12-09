@@ -977,10 +977,11 @@ test('canonicalModelName：精确别名最先；只剥一次白名单后缀 -fre
   for (const name of untouched) assert.equal(canonicalModelName(name), name, String(name));
 });
 
-test('型号名：-free／:free 的请求归并进基础型号，served、same、asked、旧标签各路都一样；精确别名先于剥后缀', () => {
+test('型号名：原始的 served、asked、旧标签 -free／:free 归并进基础型号；同型号映射的 same 是最终名字，只套精确别名；精确别名先于剥后缀', () => {
   assert.equal(modelName({ asked: 'opencode-zen/deepseek-v4.1-flash-free', served: null }), 'opencode-zen/deepseek-v4.1-flash');
   assert.equal(modelName({ asked: 'deepseek-v4.1-flash-free' }), 'deepseek-v4.1-flash');
-  assert.equal(modelName({ asked: 'group/ds-flash', same: 'deepseek-v4.1-flash:free' }), 'deepseek-v4.1-flash');
+  assert.equal(modelName({ asked: 'group/ds-flash', same: 'deepseek-v4.1-flash' }), 'deepseek-v4.1-flash');
+  assert.equal(modelName({ asked: 'group/ds-flash', same: 'deepseek-v4.1-flash:free' }), 'deepseek-v4.1-flash:free', '映射给出的名字不再剥');
   assert.equal(modelName({ asked: 'x', served: 'deepseek-v4.1-flash:free' }), 'deepseek-v4.1-flash');
   assert.equal(modelName({ asked: null, served: null, model: 'deepseek-r1:free' }), 'deepseek-r1');
   assert.equal(modelName({ asked: 'kimi-code/k3.1-pro:free' }), 'moonshot/kimi-k3.1-pro');

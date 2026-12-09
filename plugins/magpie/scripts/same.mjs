@@ -43,8 +43,9 @@ function modelOf(member, listed) {
 // The name of one ID, or null for none. `groups`: `{ [id]: members }` of the groups made by hand, id as agents pick it
 // (`group/<id>`); `path` the groups being taken apart now.
 function nameOf(id, rules, path = []) {
-  const { same, groups, listed } = rules;
-  if (id.startsWith('auto/')) return withoutFree(id.slice('auto/'.length)) || null;
+  const { same, groups, listed, declaredTargets } = rules;
+  // `auto/<name>` is a name that may be one the user declared (`special:free`): that one is taken as it is, not taken off again.
+  if (id.startsWith('auto/')) { const raw = id.slice('auto/'.length); return (declaredTargets.has(raw) ? raw : withoutFree(raw)) || null; }
   if (id.startsWith('group/')) {
     if (path.includes(id) || !own(groups, id) || !groups[id].length) return null;
     const names = new Set(groups[id].map(member => nameOf(member, rules, [...path, id])));
@@ -61,23 +62,26 @@ function nameOf(id, rules, path = []) {
  */
 export function sameNames({ ids = [], same = {}, groups = {} }) {
   const listed = new Set(ids), names = {};
+  const declaredTargets = new Set(Object.keys(same).map(id => declared(same, id)).filter(Boolean));
   for (const id of new Set([...ids, ...Object.keys(same)])) {
-    const name = id ? nameOf(id, { same, groups, listed }) : null;
-    if (name && name !== id) names[id] = name;
+    const name = id ? nameOf(id, { same, groups, listed, declaredTargets }) : null;
+    // A free-tier ID declared as its own name stays: it says the user keeps it apart, which the one reading it (token-board) would otherwise take off again.
+    if (name && (name !== id || withoutFree(id) !== id)) names[id] = name;
   }
   return names;
 }
 
 /**
  * `names` with what the user wrote (the plugin setting `magpie.modelNames`, `{ "<asked ID>": "<name>" }`) over it: a written ID has
- * its written name, whatever the rules gave it or none, and one written as its own name has none (the user says it is not merged).
+ * its written name, whatever the rules gave it or none, and one written as its own name has none (the user says it is not merged); except a free-tier ID
+ * (`p/m-free`) written as its own name, which stays as written: the name is its own and final, so the reader does not take `-free` off it.
  * An entry that is not a non-empty text of 1 to 200 characters on each side is ignored.
  */
 export function withWritten(names, written) {
   const text = value => (typeof value === 'string' && value.trim().length <= 200 ? value.trim() : '');
   const entries = Object.entries(written && typeof written === 'object' ? written : {}).map(([id, name]) => [text(id), text(name)]).filter(([id, name]) => id && name);
   const ids = new Set(entries.map(([id]) => id));
-  return Object.fromEntries([...Object.entries(names).filter(([id]) => !ids.has(id)), ...entries.filter(([id, name]) => id !== name)]);
+  return Object.fromEntries([...Object.entries(names).filter(([id]) => !ids.has(id)), ...entries.filter(([id, name]) => id !== name || withoutFree(id) !== id)]);
 }
 
 /**

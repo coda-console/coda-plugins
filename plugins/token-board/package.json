@@ -133,7 +133,8 @@
                     "v": { "const": 1 },
                     "models": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array", "items": { "type": "array", "minItems": 8, "maxItems": 8, "items": { "type": "integer", "minimum": 0 } } },
-                    "incomplete": { "type": "boolean" }
+                    "incomplete": { "type": "boolean" },
+                    "normalized": { "type": "boolean" }
                   }
                 }
               },
@@ -181,7 +182,8 @@
                     "models": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array", "items": { "type": "array", "minItems": 10, "maxItems": 10, "items": { "type": "integer", "minimum": 0 } } },
                     "quotas": { "type": "array", "items": { "type": "object" } },
-                    "incomplete": { "type": "boolean" }
+                    "incomplete": { "type": "boolean" },
+                    "normalized": { "type": "boolean" }
                   }
                 }
               },

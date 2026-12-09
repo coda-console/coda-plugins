@@ -70,7 +70,12 @@ export function stripFreeSuffix(name) {
   const base = name.slice(0, matched.index);
   return base.slice(base.lastIndexOf('/') + 1) && !/[-:/\s]$/.test(base) ? base : name;
 }
-/** 型号归并名：精确别名最先；否则剥掉 `-free`／`:free` 后缀，剥完再查一次别名（`kimi-code/k3.1-pro:free` → `moonshot/kimi-k3.1-pro`）。 */
+/** 只套精确的全局型号别名，不剥后缀：已经归并过的名字（同型号映射的 `same`、`normalized` 的借用记录、价格键）用它，严格幂等。 */
+export const aliasModelName = name => MODEL_NAME_ALIASES.get(name) ?? name;
+/**
+ * 原始（未经映射、未归并）型号 ID 的归并名：精确别名最先；否则**只剥一次** `-free`／`:free` 后缀，剥完再查一次别名
+ * （`kimi-code/k3.1-pro:free` → `kimi-code/k3.1-pro` → `moonshot/kimi-k3.1-pro`）。已归并的名字不能再过它，否则 `x-free-free` 会被剥第二次。
+ */
 export function canonicalModelName(name) {
   if (MODEL_NAME_ALIASES.has(name)) return MODEL_NAME_ALIASES.get(name);
   const base = stripFreeSuffix(name);
@@ -78,11 +83,16 @@ export function canonicalModelName(name) {
 }
 
 /**
- * 一行归并用的型号名：依次取 `served`、`same`、`asked`、旧标签 `model` 或服务接口种类，再套精确型号别名。
+ * 一行归并用的型号名：依次取 `served`、`same`、`asked`、旧标签 `model` 或服务接口种类。原始 ID（`served`、`asked`、`model`、接口种类）套精确别名并单次剥 `-free`／`:free`；
+ * 同型号映射给出的 `same` 已是最终名字（含用户显式写下的、带后缀的名字，和写成自身表示不归并的名字），只套精确别名，不再剥后缀。
  * `same` 只在本机行取数时（markSame）或读到别人记录里的 `u` 时才有，
  * 展开的请求项仍是原始 `asked` 与接口种类（不改写，`-free`／`:free` 的原请求 ID 照旧作为子项）。
  */
-export const modelName = row => canonicalModelName(row.served ?? row.same ?? row.asked ?? row.model ?? row.api);
+export const modelName = row => {
+  if (row.served != null) return canonicalModelName(row.served);
+  if (row.same != null) return aliasModelName(row.same);
+  return canonicalModelName(row.asked ?? row.model ?? row.api);
+};
 /**
  * 同型号映射（Magpie 插件的 `magpie/models@1` 或模型路由插件的 `model-router/models@1`，一路一次：`names` 是 `{ [asked]: 名字 }`，`services` 是本机这个插件提供的模型服务的资源引用）套到本机桶上：
  * 只套 `service` 在 `services` 里、没有实际型号（`served` 为空）、`asked` 在 `names` 里、还没有被别的映射套过（`same` 为空，两路的服务本不相交，真重叠时先套的生效）的行，名字记在桶的 `same` 上；
@@ -403,13 +413,16 @@ export function readArchiveRecord(record) {
 export function readLendingRecord(record) {
   const matched = ARCHIVE_ID.exec(String(record?.id ?? '')), body = record?.body;
   if (!matched || body?.v !== 1 || !Array.isArray(body.models) || !body.models.every(validName) || !Array.isArray(body.rows) || typeof body.incomplete !== 'boolean') return null;
+  // `normalized: true`（0.14.2 起）：`models` 已按 modelName 归并过一次，只套精确别名；没有这个字段的旧记录补做一次原始名的归并。
+  if (body.normalized !== undefined && typeof body.normalized !== 'boolean') return null;
+  const normalize = body.normalized === true ? aliasModelName : canonicalModelName;
   const [, sourceId, year, month, part] = matched, [first, last] = partRange(part);
   const rows = [];
   for (const row of body.rows) {
     if (!Array.isArray(row) || row.length !== 8 || !row.every(value => Number.isSafeInteger(value) && value >= 0)) continue;
     const [start, role, model, input, output, cacheRead, cacheWrite, turns] = row, at = new Date(start);
     if (start % 3_600_000 || role > 2 || model >= body.models.length || utcDate(start).slice(0, 7) !== `${year}-${month}` || at.getUTCDate() < first || at.getUTCDate() > last) continue;
-    rows.push({ start, role, model: canonicalModelName(body.models[model]), input, output, cacheRead, cacheWrite, turns });
+    rows.push({ start, role, model: normalize(body.models[model]), input, output, cacheRead, cacheWrite, turns });
   }
   if (body.rows.length && !rows.length) return null;
   return { sourceId, month: `${year}-${month}`, first, last, rows, incomplete: body.incomplete };

@@ -2067,7 +2067,7 @@ test('借用同步：读得到执行记录就随用量发布 coda/token-lending 
   const [spec] = lendingSpecs(host), sourceId = spec.sourceId, month = monthOf(now);
   assert.equal(spec.id, `${sourceId}/${month}`);
   assert.equal(spec.author, AUTHOR);
-  assert.deepEqual(spec.body, { v: 1, models: ['claude-opus-5-5'], rows: [[Math.floor((now - 3_600_000) / 3_600_000) * 3_600_000, 0, 0, 10, 0, 0, 0, 1]], incomplete: false });
+  assert.deepEqual(spec.body, { v: 1, models: ['claude-opus-5-5'], rows: [[Math.floor((now - 3_600_000) / 3_600_000) * 3_600_000, 0, 0, 10, 0, 0, 0, 1]], incomplete: false, normalized: true });
   const sent = host.published.filter(item => item.kind === lendingKind);
   assert.deepEqual(sent, [{ kind: lendingKind, id: spec.id, body: spec.body }]);
   assert.ok(!JSON.stringify(host.published).includes(PAL_AUTHOR) && !JSON.stringify(host.published).includes(RUNTIME_ID) && !JSON.stringify(host.published).includes('e-1'));
@@ -2085,7 +2085,7 @@ test('借用同步：本机执行记录读得到、近 32 天没有借用时，�
   empty.lendingEntries = [{ local: false, status: { lent: [], borrowed: [] } }];   // 好友插件算完了、没有任何授权：至少一条空对照
   activate(empty.coda);
   await empty.boot();
-  assert.deepEqual(lendingSpecs(empty).map(spec => [spec.id.slice(-7), spec.body]), [[monthOf(now), { v: 1, models: [], rows: [], incomplete: false }]]);
+  assert.deepEqual(lendingSpecs(empty).map(spec => [spec.id.slice(-7), spec.body]), [[monthOf(now), { v: 1, models: [], rows: [], incomplete: false, normalized: true }]]);
   assert.deepEqual(empty.published.filter(item => item.kind === lendingKind).map(item => item.body.rows), [[]]);
   deactivate();
   for (const [what, set] of [['没有 executions 权限', h => { h.executions = gone('forbidden'); }], ['没装好友插件', h => { h.executions = []; h.lendingEntries = gone('not_found'); }],
