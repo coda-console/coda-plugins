@@ -22,7 +22,7 @@ import {
   DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
 } from './lib/usage.mjs';
-import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts } from './lib/lending.mjs';
+import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
 const KIND = 'token-board/usage@1';
 const USAGE = { kind: 'coda/usage@1', id: 'local' };
@@ -308,9 +308,9 @@ class Board {
     return this.writes;
   }
   // 本机桶里算作当前作者的：有好友网关就按它的身份（没有身份只含无身份的行）；没装好友插件时没有作者可归属，不按身份切。
-  async ownRows(gateway, from, to) {
+  async ownRows(gateway, from, to, loadSame = this.sameLoader()) {
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
-    const buckets = (await this.sameNames(fetched)).reduce((rows, [names, services]) => markSame(rows, names, services), fetched);
+    const buckets = (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
     return gateway ? ownBuckets(buckets, gateway.status.author ?? null) : buckets;
   }
   usageSpec(kind, id, body, author) { return { record: 'usage', kind, id, author, sourceId: this.sourceId, legacy: this.source.legacy, body }; }
@@ -321,10 +321,11 @@ class Board {
       try {
         await this.refreshSource();
         const gateway = await this.gateway(), now = Date.now();
-        const buckets = await this.ownRows(gateway, now - CURVE_HOURS * 3_600_000, now + 1);
+        const loadSame = this.sameLoader();
+        const buckets = await this.ownRows(gateway, now - CURVE_HOURS * 3_600_000, now + 1, loadSame);
         const key = `${TODAY_CURVE_KIND}\0${this.sourceId}`, body = buildTodayBody(buckets, { now });
         // 本机用量有变化（刚结束了一轮）、或上次没读到，就先把借用记录读到最新，两者经下面同一次 project 写进目录；没变化不翻页读执行记录。
-        if (usageChanged(this.local.get(key)?.body, body) || this.lendingPending) this.lendingPending = await this.refreshLending() === 'stale';
+        if (usageChanged(this.local.get(key)?.body, body) || this.lendingPending) this.lendingPending = await this.refreshLending(loadSame) === 'stale';
         this.local.set(key, this.usageSpec(TODAY_CURVE_KIND, this.sourceId, body, gateway?.status.author ?? null));
       } catch (e) { console.error('Token 消耗榜算不出曲线：', message(e)); }
       await this.project();
@@ -381,17 +382,22 @@ class Board {
     }
   }
 
-  // 本机 Magpie 插件与本机模型路由插件各自的同型号映射，每一路一个 `[names, services]`（顺序同 SAME）：`names` 是 `{ [asked]: 名字 }`，`services` 是这个插件提供的模型服务的引用；
+  // 本机 Magpie 插件与本机模型路由插件各自的同型号映射，每一路一个 `[names, services, final]`（顺序同 SAME）：`names` 是 `{ [asked]: 名字 }`，`services` 是这个插件提供的模型服务的引用；
+  // `final` 为真表示 names 已是最终名字：模型路由的名字是策略显式写下的 `canonicalModel`，新版 Magpie 回 `normalized: true`；旧版 Magpie 没有这个字段，名字没按 -free／:free 归并过，套的时候补做一次；
   // 每一路的 names 只套在它自己的 services 上（两路不合并：同一个 asked 名在两个插件里可能指向不同的型号）。
   // 只在有行用得上时读，两路并行、各自超时；没装、没启动、读不到或超时的那一路就是没有映射，不抛错，也不影响另一路。
-  async sameNames(buckets) {
-    if (!needsSame(buckets)) return [];
+  // 一轮（同步或曲线重算）里消耗与借用共用的懒加载：用得上才查，查一次，成功或失败兜底的结果都给两边复用。
+  sameLoader() {
+    let pending = null;
+    return buckets => (!needsSame(buckets) ? Promise.resolve([]) : (pending ??= this.querySameNames()));
+  }
+  async querySameNames() {
     return Promise.all(SAME.map(async kind => {
       try {
         const entry = (await this.coda.list(kind, { scope: 'local' }))?.[0];
-        const { names, services } = await this.coda.query({ kind, id: entry.id }, 'names', {}, { timeout: SAME_TIMEOUT_MS });
-        return [names, services];
-      } catch { return [{}, []]; }
+        const { names, services, normalized } = await this.coda.query({ kind, id: entry.id }, 'names', {}, { timeout: SAME_TIMEOUT_MS });
+        return [names, services, normalized === true || kind === 'model-router/models@1'];
+      } catch { return [{}, [], true]; }
     }));
   }
   // 好友网关（friends/social@1）：本机记录里取第一条；没装、没权限、服务没就绪，或没有记录，都是 null（没有网关），不抛错。
@@ -424,7 +430,7 @@ class Board {
   // 对不上好友的一条也没有时不写 lending 记录，页面就和没有借用时一样；发给好友的汇总照样有，读全了没有借用是真实的 0。
   // 返回并记下（lendingState）这次的结果：读完是 'fresh'；明确没有借用能力（not_found、forbidden）是 'unavailable'，sync 据此撤回此前发布的借用汇总；
   // 瞬时错误没读到、或好友插件还没写出任何借用对照（空数组）是 'stale'，两份旧缓存留着、绝不误撤。
-  async refreshLending() {
+  async refreshLending(loadSame = this.sameLoader()) {
     this.lendingFresh = null;
     this.lendingState = 'stale';
     if (this.stopped) return this.lendingState;
@@ -453,8 +459,11 @@ class Board {
     let parts, bodies;
     try {
       const map = lendingMap(entries), now = Date.now();
-      parts = lendingParts(lendingBody(facts, map, { now, complete }));
-      bodies = buildLendingSyncBodies(facts, map, { now, complete });
+      // 本机对应服务的执行项也走同一份同型号映射（和用量桶一样），借用明细、同步汇总与消耗榜的型号键才一致；映射读不到就是没有映射。
+      const maps = await loadSame(lendingUsageItems(facts));
+      const mapped = maps.length ? markFactsSame(facts, maps) : facts;
+      parts = lendingParts(lendingBody(mapped, map, { now, complete }));
+      bodies = buildLendingSyncBodies(mapped, map, { now, complete });
     } catch (e) {
       console.error('Token 消耗榜算不出借用记录：', message(e));
       return this.lendingState;
@@ -507,11 +516,13 @@ class Board {
         const gateway = await this.gateway();
         author = gateway?.status.author ?? null;
         // 借用与用量互不牵连：读不到借用不挡用量，也不发假的 0；读到了随用量一起发布。
-        if (await this.refreshLending() !== 'stale') this.lendingPending = false;
+        // 这一轮的消耗与借用共用一次映射查询的结果（成功或失败兜底），两边的型号键不会分裂。
+        const loadSame = this.sameLoader();
+        if (await this.refreshLending(loadSame) !== 'stale') this.lendingPending = false;
         const now = Date.now(), d = new Date(now - ARCHIVE_DAYS * DAY_MS);
         const from = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), sourceId = this.sourceId;
         // 本机用量记录与发布的都只有这个作者名下的用量：person 是它或无身份的行；别的身份的行不进以它签名的记录。
-        const buckets = await this.ownRows(gateway, from, now + 1);
+        const buckets = await this.ownRows(gateway, from, now + 1, loadSame);
         const jobs = [...Object.entries(buildArchiveBodies(buckets)).map(([part, body]) => [DAY_ARCHIVE_KIND, `${sourceId}/${part}`, body]), [TODAY_CURVE_KIND, sourceId, buildTodayBody(buckets, { now })],
           ...Object.entries(this.lendingFresh ?? {}).map(([part, body]) => [LENDING_SYNC_KIND, `${sourceId}/${part}`, body])];
         // 借用汇总没读成时，local 里上次读到的原样留着，不发布。
