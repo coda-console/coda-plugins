@@ -3,15 +3,25 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { zstdDecompressSync } from 'node:zlib';
 
-export async function fakeResponses(t, models, selectTool = () => undefined) {
+// `answers`: what other paths answer (ChatGPT's backend and sign-in, for a CLI signed in to an account), or a function that gives
+// it as it is asked; what is posted to them is kept as `text`.
+export async function fakeResponses(t, models, selectTool = () => undefined, answers = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') return res.writeHead(200, { 'content-type': 'application/json' })
       .end(JSON.stringify({ data: models.map(id => ({ id })) }));
+    if (Object.hasOwn(answers, req.url)) {
+      const text = await new Response(req).text();
+      if (req.method === 'POST') requests.push({ path: req.url, text });
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(typeof answers[req.url] === 'function' ? answers[req.url]() : answers[req.url]));
+    }
     if (req.method !== 'POST') return res.writeHead(404).end();
 
-    const body = JSON.parse(await new Response(req).text());
+    // Signed in to an account, the CLI compresses what it sends.
+    const raw = Buffer.from(await new Response(req).arrayBuffer());
+    const body = JSON.parse(req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw);
     requests.push({ path: req.url, authorization: req.headers.authorization, body });
     if (req.url !== '/v1/responses') return res.writeHead(404).end();
     const id = requests.length;

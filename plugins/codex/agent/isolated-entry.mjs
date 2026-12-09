@@ -1,5 +1,5 @@
 // Only the isolated runtime starts this adapter. Every startCodexConnection, including provider replacement,
-// launches the native CLI through the same Seatbelt profile and locked catalog.
+// launches the native CLI through the same Seatbelt profile and locked catalog (sealed-adapter.mjs).
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import { instructedCodexThreads } from './instructions.mjs';
 import { manualCodexApproval } from './manual-mode.mjs';
 import { codexOptionsAsShown } from './options.mjs';
 import { reverseTools } from './isolated-tools.mjs';
+import { sealRuntime, sealedCodexAdapter } from './sealed-adapter.mjs';
 import { countedCodexUsage } from './usage.mjs';
 
 requireDarwin();
@@ -43,59 +44,16 @@ process.env.TMPDIR = plan.env.TMPDIR;
 process.env.CODEX_CONFIG = JSON.stringify({ ...config, ...provider, model_providers: { [slot]: defaultProvider } });
 process.env.MODEL_PROVIDER = slot;
 
-export const isolatedLaunch = plan;
-export const isolatedTools = reverseTools(root, router);
-const knownModels = new Set(entries.models.map(model => model.slug));
-export function lockedModel(model) {
-  if (!knownModels.has(model)) throw new Error('模型不在隔离 Codex 目录中');
-  return model;
-}
+sealRuntime({ launch: plan, workspace: join(root, 'workspace'), tools: reverseTools(root, router),
+  models: new Set(entries.models.map(model => model.slug)) });
 
 const adapter = import.meta.resolve('@agentclientprotocol/codex-acp');
-const patches = [
-  [`  const spawnEnv = env ?? process.env;
-  let codex;
-  if (codexPath) {
-    codex = process.platform === "win32" ? spawn(\`"\${codexPath}" app-server\`, { shell: true, env: spawnEnv }) : spawn(codexPath, ["app-server"], { env: spawnEnv });
-  } else {
-    const bundledCodexPath = createRequire(import.meta.url).resolve("@openai/codex/bin/codex.js");
-    codex = spawn(process.execPath, [bundledCodexPath, "app-server"], { env: spawnEnv });
-  }`, `  const { command, args, cwd, env: safeEnv } = isolatedLaunch;
-  const codex = spawn(command, args, { cwd, env: safeEnv });
-  codex.on("error", () => process.exit(1));`],
-  [`      model: codaServices.wire(modelId.model),`, `      model: lockedModel(codaServices.wire(modelId.model)),`],
-  [`      model: modelId.model,
-      reasoning_effort: modelId.effort,`, `      model: lockedModel(codaServices.wire(modelId.model)),
-      reasoning_effort: modelId.effort,`],
-  ['    const command = this.parseCommand(prompt);', '    const command = null;'],
-  [`      if (sessionState.titleGen) {
-        const promptText = params.prompt.filter((b) => b.type === "text").map((b) => b.text).join(" ").trim();
-        sessionState.titleGen.onTurnCompleted(promptText);
-      }`, ''],
-  [`      approvalPolicy: agentMode.approvalPolicy,
-      approvalsReviewer: agentMode.approvalsReviewer,
-      sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories),`, `      approvalPolicy: "never",
-      approvalsReviewer: "user",
-      sandboxPolicy: { type: "readOnly" },`],
-  ['  connection.listen();\n  codex.on("exit"', `  connection.onRequest("item/tool/call", (params, token) => isolatedTools.call(params, token));
-  connection.listen();
-  codex.on("exit"`],
-  ['  async sendRequest(request) {', `  async sendRequest(request) {
-    if (request.method === "thread/start" || request.method === "thread/resume") {
-      return isolatedTools.thread(request.params, request.method === "thread/resume",
-        params => this.connection.sendRequest(request.method, params));
-    }`],
-];
 registerHooks({ load(url, context, nextLoad) {
   const loaded = nextLoad(url, context);
   if (url !== adapter) return loaded;
   let source = Buffer.from(loaded.source).toString('utf8');
   for (const patch of [servedCodexModels, instructedCodexThreads, manualCodexApproval, codexOptionsAsShown, countedCodexUsage, reportedCodexFailures])
     source = patch(source);
-  for (const [before, after] of patches) {
-    if (source.split(before).length !== 2) throw new Error('codex-acp isolated patch no longer matches the locked adapter');
-    source = source.replace(before, after);
-  }
-  return { ...loaded, source: `import { isolatedLaunch, isolatedTools, lockedModel } from ${JSON.stringify(import.meta.url)};\n${source}` };
+  return { ...loaded, source: sealedCodexAdapter(source) };
 } });
 void import(adapter).catch(error => { console.error(error.message); process.exit(1); });

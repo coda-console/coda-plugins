@@ -3,7 +3,7 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.5.9",
+  "version": "2.6.0",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -33,6 +33,7 @@
       {
         "id": "codex",
         "displayName": "Codex",
+        "packaged": true,
         "icon": {
           "light": "icons/openai.pdf",
           "template": true

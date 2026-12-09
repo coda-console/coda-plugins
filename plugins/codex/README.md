@@ -12,6 +12,16 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 **审批模式**：除 codex-acp 自带的 `read-only`（短名「按需审批」）、`agent`（「自动审批」）、`agent-full-access`（「完全访问」）外，入口给它的唯一一张模式表加了第四个 `manual`（「人工审批」）：`approvalPolicy: untrusted`、审批人是用户、workspace-write 沙箱且不开网络（`agent/manual-mode.mjs`，锚点对不上就启动失败）。Codex 要运行不在它可信命令里的命令时，经 ACP 的 `session/request_permission` 交给 Coda 由人答复；会话临时目录同样在它的可写根里。`read-only` 保留给已有会话，它是 `on-request`（由模型自己决定问不问）且允许写工作区，所以不归入 `safe`。清单的 `modes` 因此是 `manual: "manual"`、`auto: "agent"`、`full: "agent-full-access"`、`safe: []`、`default: "full"`，与未指定模式时的启动默认（完全访问）一致。
 
+## 封装会话（`CODA_AGENT_POLICY=packaged`）
+
+宿主设 `CODA_AGENT_POLICY=packaged` 启动入口时（清单 `"packaged": true`），`agent/entry.mjs` 转到 `agent/packaged-entry.mjs`；未设是普通会话（`agent/ordinary-entry.mjs`），设了别的值（含空字符串）往 stderr 写原因并以退出码 1 结束。封装会话只在 macOS 上运行：其他系统，或 Seatbelt 起不来锁定的原生 CLI（启动时先在同一沙箱配置里跑一次 `codex debug models --bundled`），一律拒绝启动，不退回普通会话。
+
+- **只有宿主交来的工具**：`session/new`、`session/load` 的 `mcpServers` 只收 stdio 服务（可多个或为空），由入口自己起子进程（只继承 `HOME`、`PATH` 等几个变量，加上服务自己的 `env`），`tools/list` 的工具经 app-server 的 `thread/start.dynamicTools` 交给模型（命名空间 `coda_<服务名>`），`item/tool/call` 转成对应服务的 `tools/call`（15 分钟超时）。打开一个接一个进行（前一个得到答复前，Coda 之后说的都先留着）；每次打开先在本地校验完参数（MCP 服务列表含各项的 `args`、`env`，以及 `session/new`、`session/load`、`session/resume` 的会话指令；没有请求 ID 的打开直接忽略），本地拒绝的不起任何服务，交给 codex-acp 时才为这次打开单独起一组服务：其中一个起不来就停掉已起的；打开失败（含恢复时工具清单与新建时保存的不一致）只停这一组，原来的不动；打开成功才换上它并停掉旧的。`session/close` 成功即停掉这个会话的服务并忘掉它的工具（正在打开的另一会话不受影响），进程结束时也全部停掉。服务退出、管道断开或被关闭后，等着它的和之后的调用都立即失败。
+- **没有原生工具**：模型目录取原生 CLI 自带的每个模型的声明（保留 `supported_reasoning_levels` 与 `default_reasoning_level`，如 `gpt-6.2-sol` 的 `low`…`ultra`），逐个关掉 `shell_type`、`apply_patch_tool_type`、`experimental_supported_tools`、`multi_agent_version`、`supports_search_tool` 与 code mode，并换掉 Codex 的编程提示词；命令行再关 shell、`view_image`、网页搜索、多 Agent、`js_repl`、Skills（含内置）和 `AGENTS.md`（`project_doc_max_bytes=0`）。斜杠命令、标题生成与改动文件的回读都去掉。切模式、切模型与推理强度、`session/load` 都不会放开它们；推理强度照常经 `session/set_config_option` 切换并带到 `turn/start`。
+- **不碰宿主的文件、不见别的会话**：原生 CLI 在 Seatbelt 里运行，`HOME`、`CODEX_HOME`、`TMPDIR` 与空工作区是这个会话自己的：在 `CODA_SESSION_TMP` 下的 `codex-packaged/`；没有它时在插件状态目录的 `packaged/sessions/<CODA_THREAD_ID 的 sha256>/`；两者都没有时是进程自己的临时目录，退出时删掉。别的封装会话的线程在这里既列不出也加载不到，同一会话换进程仍能 `session/load`。读不到本机或项目的 `.codex/config.toml`、MCP 配置、Skills、`AGENTS.md`/`CODEX.md`。每个线程开在空工作区、只读、从不询问；每一轮都强制 `sandboxPolicy: readOnly`、`approvalPolicy: never`。codex-acp 向 Coda 要权限、文件或终端的请求一律拒绝。
+- **登录与模型服务**：没选模型服务时用 Codex 自己的模型，账号令牌由入口经 `account/login/start`（`chatgptAuthTokens`）交给 app-server、按需续期，不写进它的目录：开了「多账号」或账号托管时用所选的托管账号，否则读本机 `${CODEX_HOME:-~/.codex}/auth.json` 的登录（只支持文件存储）：快过期（不到 60 秒）或 app-server 要求续期时，把这份 `auth.json` 单独拷进一个临时目录，由锁定的 CLI 在同样的 Seatbelt 配置里续期，再只把新令牌原子写回，不会在本机的 `~/.codex` 上起 app-server。同一份本机登录同时只有一次续期（插件状态目录里的文件锁，进程内合并）；写回前在锁内重读 `auth.json`，它已不是续期所据的那份（换了账号或已被更新的令牌替换）时不写回，会话改用它现在的登录。选了模型服务时同隔离运行时，所有模型都走同一个服务槽位（起初是第一个服务），Key 只交给 codex-acp、不上 CLI 命令行。
+- **指令**：开发者指令只有封装运行的一句说明和宿主的会话指令（`systemPrompt` 或 `_meta["coda/sessionInstructions"]`），不读 Codex 配置里的 `developer_instructions`。
+
 ## 好友借用隔离运行时（A1）
 
 A1 要求 Core 57，出借机须为支持 `sandbox-exec` 的 macOS。Codex 用锁定的 CLI 0.172.0 与 codex-acp 1.12.0 启动隔离会话。其他平台不发布这个隔离运行时，好友借用也不会回退到普通 Codex 会话。

@@ -31,9 +31,9 @@ function hosted(env) {
   return { selected: () => asked(() => service.selected(), () => managed.selected()), tokens: (account, options) => asked(() => service.tokens(account, options), () => managed.tokens(account, options)),
     reportFault: info => service.reportFault(info), close() {} };
 }
-const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
+export const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
 // What a source gives for tokens: a lease (`{ tokens, generation, expiresAt }`), or the tokens alone.
-const leased = value => value?.tokens && typeof value.tokens === 'object' ? value : { tokens: value };
+export const leased = value => value?.tokens && typeof value.tokens === 'object' ? value : { tokens: value };
 // Whether two choices are the same account: its ID, and the instance of it (an account removed and signed in again is another).
 const same = (a, b) => a?.id === b?.id && (a?.instanceId ?? null) === (b?.instanceId ?? null);
 // The native entry points that set the model to work: each takes the chosen account first, as a turn does.
