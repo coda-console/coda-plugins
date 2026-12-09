@@ -11,6 +11,15 @@ const readyText = source => !source.enabled ? '已停用' : source.ready ? '已�
 
 // 回 { result: saved|failed|unknown, effects: applied|none|unknown, created, source, reason, message }，不抛。
 export async function applySource({ plan, values, apiKeyFile = '' }, run = runCoda) {
+  const result = await attempt({ plan, values, apiKeyFile }, run);
+  // 兜底销毁没被 source-save 读走的临时密文；删不掉要告诉用户（结论不变，提示不含路径）。
+  const left = apiKeyFile ? discardApiKeyFile(apiKeyFile).error : undefined;
+  if (!left) return result;
+  const add = text => !text ? left : text.includes('清理临时 API Key') ? text : `${text}；${left}`;
+  return { ...result, reason: add(result.reason), message: add(result.message) };
+}
+
+async function attempt({ plan, values, apiKeyFile }, run) {
   const hide = text => String(text).split(apiKeyFile || '\0').join('…').slice(0, 300);
   const done = (result, effects, reason, message, extra = {}) => ({ result, effects, created: false, source: '', reason, message, ...extra });
   const failed = reason => done('failed', 'none', hide(reason), `没有保存：${hide(reason)}`);
@@ -41,8 +50,6 @@ export async function applySource({ plan, values, apiKeyFile = '' }, run = runCo
     return unknown('source-save 的回包不合规');
   } catch (error) {
     return failed(error.message);
-  } finally {
-    if (apiKeyFile) discardApiKeyFile(apiKeyFile);
   }
 }
 

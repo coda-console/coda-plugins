@@ -13,37 +13,56 @@ import { projectSourceSummary } from './source-service.mjs';
 const PLUGIN = 'model-router';
 const KEY_ACTIONS = ['keep', 'set', 'clear'];
 const KEY_FILE_BYTES = 8192;
+const PAGE_BYTES = 512 * 1024;   // source-list 一页的 JSON 字节预算：远低于 coda.self 回包的 1 MiB 上限
 export const CHECK = '请用 source-get 或持有机的管理页核对实际配置（list-sources 只看已发布的记录摘要），不要盲目重试';
 const UPGRADE = '目标机的 model-router 版本尚未支持远程配置来源，请先升级该机插件，或在该机的管理页直接操作';
 const message = error => String(error?.message ?? error).slice(0, 200);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+const isKeyPath = file => typeof file === 'string' && isAbsolute(file) && basename(file) === 'apiKey' && basename(dirname(file)).startsWith('save-source-');
+const isKeyFile = stat => stat.isFile() && stat.size <= KEY_FILE_BYTES && (process.platform === 'win32' || (stat.mode & 0o777) === 0o600);
+const openKeyFile = file => openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+// 删掉合法的密文临时文件，再尽力删空的上级目录；密文删不掉就抛（系统错误带路径，只留错误码）。
+function removeKeyFile(file) {
+  try { rmSync(file, { force: true }); } catch (error) { throw new Error(`清理临时 API Key 文件失败（${error.code ?? 'IO_ERROR'}）`); }
+  try { rmdirSync(dirname(file)); } catch {}
+}
+
 // 读出并立刻销毁密文临时文件：O_NONBLOCK 让没有写端的 FIFO 不会卡住 open；路径、符号链接、文件类型、大小与权限全部通过才算合法的临时文件（读完成败都删，连同空的上级目录；密文文件删不掉则中止保存）；没通过的一概不动。抛错的消息里没有 Key 与路径。
 function takeApiKey(file) {
-  if (typeof file !== 'string' || !isAbsolute(file) || basename(file) !== 'apiKey' || !basename(dirname(file)).startsWith('save-source-'))
-    throw new TypeError('apiKeyFile 须为 save-source-*/apiKey 形式的绝对路径');
+  if (!isKeyPath(file)) throw new TypeError('apiKeyFile 须为 save-source-*/apiKey 形式的绝对路径');
   let fd;
-  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); } catch { throw new TypeError('apiKeyFile 打不开（不存在、是符号链接或无权读取）'); }
+  try { fd = openKeyFile(file); } catch { throw new TypeError('apiKeyFile 打不开（不存在、是符号链接或无权读取）'); }
   let owned = false;
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > KEY_FILE_BYTES || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0))
+    if (!isKeyFile(fstatSync(fd)))
       throw new TypeError(`apiKeyFile 须为不超过 ${KEY_FILE_BYTES} 字节、仅属主可读写的常规文件`);
     owned = true;
     return normalizeApiKey(readFileSync(fd, 'utf8').replace(/\r?\n$/, ''));
   } finally {
     closeSync(fd);
-    if (owned) {
-      try { rmSync(file, { force: true }); } catch (error) { throw new Error(`清理临时 API Key 文件失败（${error.code ?? 'IO_ERROR'}）`); }   // 密文删不掉就中止保存；系统错误带路径，只留错误码
-      try { rmdirSync(dirname(file)); } catch {}
-    }
+    if (owned) removeKeyFile(file);   // 密文删不掉就中止保存
   }
 }
 
-// 工作流脚本的兜底：没走到 source-save 时销毁合法的密文临时文件（规则同 takeApiKey，不合法的路径一概不动，已不存在也无妨）。
+// 工作流脚本的兜底：没走到 source-save 时销毁合法的密文临时文件（规则同 takeApiKey）。
+// 回 { removed: true }（没有文件或已删掉）、{ removed: false, skipped: true }（不是合法的临时文件，不动）或 { removed: false, error }（合法但删不掉；error 不含路径）。
 export function discardApiKeyFile(file) {
-  try { takeApiKey(file); } catch {}
+  if (file === '') return { removed: true };
+  if (!isKeyPath(file)) return { removed: false, skipped: true };
+  let fd, legit;
+  try { fd = openKeyFile(file); } catch (error) { return error.code === 'ENOENT' ? { removed: true } : { removed: false, skipped: true }; }
+  try { legit = isKeyFile(fstatSync(fd)); } finally { closeSync(fd); }
+  if (!legit) return { removed: false, skipped: true };
+  try { removeKeyFile(file); } catch (error) { return { removed: false, error: error.message }; }
+  return { removed: true };
 }
+
+// 旧版持有机发布的 lastError 可能带密文路径：路径段换成「…」。
+// 先按 Node 文件系统错误的路径字段（`, open '…`）整行脱敏（路径被截断在 source-secrets 之前、或含另一种引号也不漏）；再兜底：引号包裹的（目录名可含空格与另一类引号，缺闭合引号的也算）和无引号的路径。
+const FS_PATH = /(,\s*(?:open|read|stat|lstat|scandir|unlink|rename|mkdir|chmod|access)\s+)(['"])[^\r\n]*/gi;
+const PATH = /'[^'\r\n]*(?:source-secrets|\.key)[^'\r\n]*'?|"[^"\r\n]*(?:source-secrets|\.key)[^"\r\n]*"?|(?:[A-Za-z]:)?[\\/][^\s'"]*(?:source-secrets|\.key)[^\s'"]*/g;
+const scrub = text => typeof text === 'string' ? text.replace(FS_PATH, '$1$2…$2').replace(PATH, found => /['"]/.test(found[0]) ? `${found[0]}…${found[0]}` : '…') : text;
 
 // 精确命中返回配置；只差大小写的返回 clashId；都没有两者皆空。
 function lookup(sources, id) {
@@ -81,8 +100,9 @@ const CLIENT_CODES = { 400: 'invalid_input', 403: 'forbidden', 404: 'unsupported
 
 export class SourceOps {
   // `router`：ModelRouter；`timeouts`：远端请求的时限（毫秒）。
-  constructor(router, { get = 15_000, save = 20_000 } = {}) {
-    Object.assign(this, { router, timeouts: { get, save } });
+  // `pageBytes`：source-list 一页的字节预算。
+  constructor(router, { get = 15_000, save = 20_000, pageBytes = PAGE_BYTES } = {}) {
+    Object.assign(this, { router, timeouts: { get, save }, pageBytes });
   }
 
   fail(code, text) { return this.router.coda.error(code, text, { effects: 'none' }); }
@@ -93,6 +113,7 @@ export class SourceOps {
     await sync.writing;
     const owners = new Map();
     for (const record of await coda.list(POLICY)) {
+      if (record.plugin !== PLUGIN || (record.local && record.key !== 'node')) continue;   // 别的插件发布的同名协议记录不是持有机
       const kept = owners.get(record.owner);
       if (!kept || (record.local && !kept.local) || (!kept.local && record.key === 'node' && kept.key !== 'node')) owners.set(record.owner, record);
     }
@@ -122,14 +143,35 @@ export class SourceOps {
     return found[0];
   }
 
-  async list({ holder } = {}) {
+  // 按字节预算分页：来源按 (holder, id, recordId) 稳定排序，取排序键严格大于 cursor 的装满一页（至少一条），后面还有就给 nextCursor（本页末项的排序键 JSON）；只有首页（cursor 省略或空）带 holders。
+  // 键集游标不记服务端状态：翻页期间删记录不会漏项。
+  async list({ holder, cursor = '', maxBytes = this.pageBytes } = {}) {
+    let after = null;
+    if (typeof cursor !== 'string') throw this.fail('invalid_input', 'cursor 须为字符串');
+    if (cursor) {
+      try { after = JSON.parse(cursor); } catch {}
+      if (!Array.isArray(after) || after.length !== 3 || after.some(part => typeof part !== 'string')) throw this.fail('invalid_input', 'cursor 不合规，须为上一页给出的 nextCursor');
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw this.fail('invalid_input', 'maxBytes 须为正整数');
     const holders = await this.holders(), all = holder === undefined || holder === '';
     const chosen = all ? holders : [await this.resolveHolder(holder, { requireOnline: false })];
     const names = new Map(holders.map(one => [one.machine, one.name]));
+    const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0), keyOf = source => [source.holder, source.id, source.recordId ?? ''];
+    const compare = (x, y) => order(x[0], y[0]) || order(x[1], y[1]) || order(x[2], y[2]);
     const sources = this.router.status().sources
       .filter(source => all || source.owner === chosen[0].machine)
-      .map(({ owner, location, ...rest }) => ({ holder: owner, holderName: names.get(owner) ?? location, ...rest }));
-    return { holders: chosen, sources };
+      .map(({ owner, location, lastError, ...rest }) => ({ holder: owner, holderName: names.get(owner) ?? location, ...rest, ...(lastError === undefined ? {} : { lastError: scrub(lastError) }) }))
+      .sort((a, b) => compare(keyOf(a), keyOf(b)))
+      .filter(source => !after || compare(keyOf(source), after) > 0);
+    const page = [], first = !cursor;
+    let bytes = first ? Buffer.byteLength(JSON.stringify(chosen)) : 0;
+    for (const source of sources) {
+      const size = Buffer.byteLength(JSON.stringify(source)) + 1;
+      if (page.length && bytes + size > maxBytes) break;
+      page.push(source);
+      bytes += size;
+    }
+    return { holders: first ? chosen : [], sources: page, ...(page.length < sources.length ? { nextCursor: JSON.stringify(keyOf(page.at(-1))) } : {}) };
   }
 
   async get({ holder, id } = {}) {
@@ -175,6 +217,7 @@ export class SourceOps {
       return { ok: true, created, holder, source: summaryOf(entry, holder) };
     } catch (error) {
       if (error instanceof TypeError || error.status === 409) return { ok: false, effects: 'none', code: error.status === 409 ? 'conflict' : 'invalid_input', message: message(error) };
+      if (error.effects === 'none') return { ok: false, effects: 'none', code: 'write_failed', message: message(error) };
       return {
         ok: false, effects: 'unknown', code: error.persisted ? 'publish_failed' : 'write_failed',
         message: `${error.persisted ? '配置已写入持有机，但没能发布记录' : '写入持有机时出错'}（${message(error)}）；${CHECK}`,
@@ -188,6 +231,7 @@ export class SourceOps {
     if (summary) return { ok: true, created: value.created, holder, source: { ...summary, holder: holder.machine, holderName: holder.name } };
     if (legacy) return { ok: false, effects: 'none', code: 'unsupported', message: UPGRADE };
     if (Object.hasOwn(CLIENT_CODES, status)) return { ok: false, effects: 'none', code: CLIENT_CODES[status], message: String(value?.error?.message ?? `持有机拒绝了请求（HTTP ${status}）`).slice(0, 200) };
+    if (status >= 500 && value?.error?.effects === 'none') return { ok: false, effects: 'none', code: typeof value.error.code === 'string' ? value.error.code : 'write_failed', message: message(value.error.message ?? `持有机拒绝了请求（HTTP ${status}）`) };
     return { ok: false, effects: 'unknown', code: 'unknown', message: `持有机 ${holder.name} 没有给出确定的结果（${reason ?? `HTTP ${status}`}），配置可能已写入；${CHECK}` };
   }
 
@@ -247,7 +291,7 @@ export function serveSourceOps(sources, log = () => {}) {
       if (error instanceof TypeError) return refuse(400, 'invalid_input', message(error));
       if (error.status === 409) return refuse(409, 'conflict', message(error));
       log(`source-ops 保存失败：${message(error)}`);
-      return refuse(500, 'internal', `保存失败：${message(error)}`);
+      return reply(500, { error: { code: 'internal', effects: error.effects === 'none' ? 'none' : 'unknown', message: `保存失败：${message(error)}` } });
     }
   };
 }

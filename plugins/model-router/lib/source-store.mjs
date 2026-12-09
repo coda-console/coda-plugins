@@ -68,10 +68,12 @@ export class SourceStore {
   keySet(id) { return existsSync(this.keyFile(id)); }
 
   // 仅供本机持有机发上游请求：没有 Key 是 null。
+  // 文件系统错误的 message 带完整路径（会进探测的 lastError）：除了不存在，一律只留错误码。
   readSecret(id) {
-    try { return readFileSync(this.keyFile(id), 'utf8'); } catch (error) {
+    const file = this.keyFile(id);
+    try { return readFileSync(file, 'utf8'); } catch (error) {
       if (error.code === 'ENOENT') return null;
-      throw error;
+      throw Object.assign(new Error(`读取本地 API Key 失败（${error.code ?? 'IO_ERROR'}）`), { code: error.code });
     }
   }
 
@@ -106,12 +108,15 @@ export class SourceStore {
     const nextRevision = Math.max(this.sources.get(source.id)?.configRevision ?? 0, this.retired.get(lower) ?? 0) + 1;
     if (!Number.isSafeInteger(nextRevision)) throw new TypeError('来源版本号已达上限');
     const entry = { ...source, configRevision: nextRevision, updatedAt: this.now() };
-    // 密文先于配置：写不下或删不掉就什么配置也没变；配置写不下时，新建的 Source 不留下刚写的密文。
-    if (key !== null) this.writeSecret(source.id, key);
-    else if (apiKeyAction === 'clear') this.removeSecret(source.id);
+    // 密文先于配置：写不下或删不掉就什么配置也没变（effects: none）；配置写不下时，新建的 Source 回滚刚写的密文：回滚成功仍是 none，其余动过 Key 的都是 unknown。
+    try {
+      if (key !== null) this.writeSecret(source.id, key);
+      else if (apiKeyAction === 'clear') this.removeSecret(source.id);
+    } catch (error) { throw Object.assign(error, { effects: 'none' }); }
     try { this.persist(new Map(this.sources).set(source.id, entry), nextRetired); } catch (error) {
-      if (key !== null && fresh) this.removeSecret(source.id);
-      throw error;
+      let untouched = apiKeyAction === 'keep';
+      if (key !== null && fresh) try { this.removeSecret(source.id); untouched = true; } catch {}
+      throw Object.assign(error, { effects: untouched ? 'none' : 'unknown' });
     }
     this.sources.set(source.id, entry);
     this.retired = nextRetired;

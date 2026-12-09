@@ -11,10 +11,10 @@ import { ModelRouter } from '../../../plugins/model-router/lib/plugin.mjs';
 import { PROTOCOLS } from '../../../plugins/model-router/lib/protocols.mjs';
 import { PROTOCOL_NAMES, applyCard, parseInput, parseModels, planCard } from '../../../plugins/model-router/lib/source-card.mjs';
 import { listSources } from '../../../plugins/model-router/scripts/list-sources.mjs';
-import { CHECK } from '../../../plugins/model-router/lib/source-ops.mjs';
+import { CHECK, discardApiKeyFile } from '../../../plugins/model-router/lib/source-ops.mjs';
 import { applySource } from '../../../plugins/model-router/scripts/save-source-apply.mjs';
 import { checkSource } from '../../../plugins/model-router/scripts/save-source-check.mjs';
-import { createHarness, manifest, settle } from './harness.mjs';
+import { createHarness, manifest, settle, waitFor } from './harness.mjs';
 
 const POLICY = 'model-router/policy@1';
 const KEY = 'sk-SECRET-0123456789';
@@ -812,4 +812,102 @@ test('端到端：check 的输出原样交给 apply，卡片值回填后写入�
   for (const leak of [KEY, file]) assert.equal(textOf([out, result, h.logs]).includes(leak), false, leak);
   const listed = await listSources('{}', cliOf(h));
   assert.deepEqual(JSON.parse(listed.sources).map(({ id, keySet, ready }) => [id, keySet, ready]), [['main', true, true]]);
+});
+
+// ---------- 二次评审回归 ----------
+
+test('回归：本机密文不可读导致探测失败时，source-list 与 list-sources 的 lastError 不含密钥文件路径；旧版持有机已发布的带路径 lastError 同样被脱敏', async t => {
+  const a = await boot(t, { records: [peerRecord('p-b', 'machine-bbbb', 'Mac B')] });
+  await seed(a, t);
+  const keyPath = join(a.state, 'source-secrets', 'main.key');
+  rmSync(keyPath);
+  mkdirSync(keyPath);   // 读 Key 得到真实的 EISDIR（系统错误自带完整路径）
+  await assert.rejects(a.router.sources.probe('main'), error => /^读取本地 API Key 失败（EISDIR）$/.test(error.message) && error.code === 'EISDIR');
+  const old = `EACCES: permission denied, open '${a.state}/source-secrets/remote.key'`;
+  a.peers.add({ id: 'src-b', owner: 'machine-bbbb', location: 'Mac B', status: { machine: 'Mac B', ready: true, refreshedAt: 1, lastError: old }, spec: { id: 'remote', name: '远端', protocol: 'openai-responses', baseUrlHost: 'b.example.com', authMode: 'none', models: [], capabilities: ['text'], enabled: true, keySet: false, configRevision: 1 } });
+  await waitFor(async () => (await a.host.self('source-list')).sources.some(({ id, lastError }) => id === 'main' && lastError), '本机探测失败写进记录');
+  const listed = await a.host.self('source-list'), script = await listSources('{}', cliOf(a));
+  assert.equal(script.ok, true, script.message);
+  for (const out of [listed, script]) {
+    const text = textOf(out);
+    assert.equal(/source-secrets|\.key|model-router-save-source/.test(text) || text.includes(a.state), false, text);
+  }
+  const sources = Object.fromEntries(listed.sources.map(source => [source.id, source]));
+  assert.equal(sources.main.lastError, '读取本地 API Key 失败（EISDIR）');
+  assert.equal(sources.remote.lastError, "EACCES: permission denied, open '…'");
+  assert.deepEqual(JSON.parse(script.sources), listed.sources);
+});
+
+test('回归：卡片地址改成非法值、临时 Key 文件又删不掉（目录只读）：failed / none，同时提示 baseUrl 错误与清理失败，输出零路径泄漏', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, t => {
+  const file = keyFile(t), dir = dirname(file), { plan } = planOf(base());
+  const values = JSON.stringify({ name: '主上游', baseUrl: 'not a url', models: '' });
+  const fake = fakeCoda(t, { 'source-save': { stdout: '{}' } });
+  chmodSync(dir, 0o500);
+  try {
+    const ended = fake.spawn('save-source-apply', { PLAN: JSON.stringify(plan), CARD_VALUES: values, API_KEY_FILE: file });
+    assert.equal(ended.status, 0, ended.stderr);
+    const text = readFileSync(fake.output, 'utf8'), outputs = parseOutputs(text);
+    assert.deepEqual([outputs.result, outputs.effects, outputs.created, outputs.source], ['failed', 'none', 'false', '']);
+    for (const field of ['reason', 'message']) assert.match(outputs[field], /baseUrl.*清理临时 API Key 文件失败（[A-Z_]+）$/, field);
+    assert.equal(outputs.message.split('清理临时 API Key').length, 2);
+    assert.equal(existsSync(file), true);
+    assert.throws(() => fake.calls(), /ENOENT/);   // 没走到 source-save
+    for (const out of [text, ended.stdout, ended.stderr]) for (const leak of [KEY, file, dir]) assert.equal(out.includes(leak), false, leak);
+  } finally { chmodSync(dir, 0o700); }
+});
+
+test('回归：discardApiKeyFile 区分不存在、不合规与真实删除失败', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, t => {
+  const file = keyFile(t), dir = dirname(file);
+  assert.deepEqual([discardApiKeyFile(''), discardApiKeyFile(join(tmpdir(), 'save-source-gone', 'apiKey'))], [{ removed: true }, { removed: true }]);
+  const wrong = keyFile(t, KEY, { mode: 0o644 }), other = keyFile(t, KEY, { prefix: 'other-' }), link = join(dirname(keyFile(t, KEY, { name: 'real' })), 'apiKey');
+  symlinkSync(join(link, '..', 'real'), link);
+  for (const bad of [wrong, other, 'relative/apiKey', link]) assert.deepEqual(discardApiKeyFile(bad), { removed: false, skipped: true }, bad);
+  for (const kept of [wrong, other]) assert.equal(existsSync(kept), true);
+  chmodSync(dir, 0o500);
+  try {
+    const stuck = discardApiKeyFile(file);
+    assert.deepEqual([stuck.removed, /^清理临时 API Key 文件失败（[A-Z_]+）$/.test(stuck.error)], [false, true]);
+  } finally { chmodSync(dir, 0o700); }
+  assert.deepEqual(discardApiKeyFile(file), { removed: true });
+  assert.equal(existsSync(dir), false);
+});
+
+test('回归：list-sources 循环取齐 source-list 的分页：多页合并去重、holders 取首页、输出与单页一致；分页回包异常时失败而不死循环', async t => {
+  const h = await boot(t);
+  h.router.sourceOps.pageBytes = 1200;
+  const models = Array.from({ length: 20 }, (_, i) => `model-${i}-${'x'.repeat(30)}`);
+  for (const id of ['s3', 's1', 's2', 's4']) await h.host.self('source-save', { source: base({ id, models }) });
+  const calls = [], paged = await listSources('{}', cliOf(h, calls));
+  assert.equal(paged.ok, true, paged.message);
+  assert.ok(calls.length > 1, `只取了 ${calls.length} 页`);
+  assert.deepEqual([JSON.parse(calls[0][2]).cursor, typeof JSON.parse(calls[1][2]).cursor], [undefined, 'string']);
+  assert.deepEqual(JSON.parse(paged.sources).map(({ id }) => id), ['s1', 's2', 's3', 's4']);
+  const whole = await h.host.self('source-list', { maxBytes: 10_000_000 });
+  assert.deepEqual([JSON.parse(paged.holders), JSON.parse(paged.sources)], [whole.holders, whole.sources]);
+  assert.match(paged.message, /1 台持有机、4 条来源/);
+  // 回包重复同一页、游标不前进、一直有下一页：都是失败，不挂住
+  const page = { holders: whole.holders, sources: whole.sources.slice(0, 1) };
+  for (const next of [{ nextCursor: '' }, { nextCursor: 5 }, { nextCursor: '["h","s1",""]' }]) {   // 空串、非字符串、游标原地不动
+    const out = await listSources('{}', async () => ({ code: 0, stdout: JSON.stringify({ ...page, ...next }), stderr: '' }));
+    assert.deepEqual([out.ok, out.holders, out.sources], [false, '[]', '[]']);
+  }
+  let n = 0;
+  const endless = await listSources('{}', async () => ({ code: 0, stdout: JSON.stringify({ ...page, nextCursor: JSON.stringify(['h', `s${++n}`, '']) }), stderr: '' }));
+  assert.equal(endless.ok, false);
+  assert.ok(n <= 1000);
+});
+
+test('回归：list-sources 翻页期间来源被删，键集游标续页不漏项', async t => {
+  const h = await boot(t);
+  h.router.sourceOps.pageBytes = 1;
+  for (const id of ['a', 'b', 'c']) await h.host.self('source-save', { source: base({ id }) });
+  const calls = [], cli = cliOf(h, calls);
+  const out = await listSources('{}', async args => {
+    const ended = await cli(args);
+    if (calls.length === 1) { await h.router.sources.remove('a'); await settle(); }
+    return ended;
+  });
+  assert.equal(out.ok, true, out.message);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(JSON.parse(out.sources).map(({ id }) => id), ['a', 'b', 'c']);
 });

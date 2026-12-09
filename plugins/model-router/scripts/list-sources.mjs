@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { PROTOCOL_NAMES } from '../lib/source-card.mjs';
 import { failureOf, runCoda, writeOutputs } from '../lib/step.mjs';
 
+const MAX_PAGES = 1000;
 const stateOf = source => !source.enabled ? '已停用' : source.ready ? '已就绪' : '未就绪';
 const sourceLabel = source => `${source.id}（${PROTOCOL_NAMES[source.protocol] ?? source.protocol}，${stateOf(source)}，v${source.configRevision}）`;
 
@@ -12,10 +13,21 @@ export async function listSources(payload, run = runCoda) {
   const fail = reason => ({ ok: false, holders: '[]', sources: '[]', message: `没有查到来源：${reason}` });
   try {
     const { holder = '' } = JSON.parse(payload);
-    const ended = await run(['self', 'source-list', JSON.stringify(holder === '' ? {} : { holder })]);
-    if (ended.code !== 0) return fail(failureOf(ended));
-    const { holders, sources } = JSON.parse(ended.stdout);
-    if (!Array.isArray(holders) || !Array.isArray(sources)) return fail('回包不合规');
+    // source-list 按字节分页（nextCursor）：循环取齐，holders 取首页，来源按 recordId（没有则 holder:id）去重。
+    let holders, cursor = '';
+    const found = new Map();
+    for (let pages = 1; ; pages++) {
+      const ended = await run(['self', 'source-list', JSON.stringify({ ...(holder === '' ? {} : { holder }), ...(cursor ? { cursor } : {}) })]);
+      if (ended.code !== 0) return fail(failureOf(ended));
+      const page = JSON.parse(ended.stdout);
+      if (!Array.isArray(page.holders) || !Array.isArray(page.sources)) return fail('回包不合规');
+      if (!cursor) holders = page.holders;
+      for (const source of page.sources) found.set(source.recordId || `${source.holder}:${source.id}`, source);
+      if (page.nextCursor === undefined || page.nextCursor === null) break;
+      if (typeof page.nextCursor !== 'string' || !page.nextCursor || page.nextCursor === cursor || pages >= MAX_PAGES) return fail('分页回包不合规');
+      cursor = page.nextCursor;
+    }
+    const sources = [...found.values()];
     const lines = holders.map(one => {
       const mine = sources.filter(source => source.holder === one.machine);
       return `- ${one.name}（机器 ID ${one.machine}${one.local ? '，本机' : ''}${one.offline ? '，离线' : ''}）：${mine.length ? mine.map(sourceLabel).join('、') : '还没有来源'}`;

@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ModelRouter } from '../../../plugins/model-router/lib/plugin.mjs';
 import { MAX_BODY } from '../../../plugins/model-router/lib/source-admin.mjs';
+import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
+import { discardApiKeyFile } from '../../../plugins/model-router/lib/source-ops.mjs';
 import { createHarness, manifest, settle } from './harness.mjs';
 
 const POLICY = 'model-router/policy@1';
@@ -569,8 +571,9 @@ test('回归：密钥文件操作的真实文件系统错误不把路径带进�
   // 本机：写密文失败
   blockSecretWrite(a);
   const local = await save(a, { source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
-  assert.deepEqual([local.ok, local.effects, local.code], [false, 'unknown', 'write_failed']);
+  assert.deepEqual([local.ok, local.effects, local.code], [false, 'none', 'write_failed']);
   assert.match(local.message, /写入本地 API Key 失败（EISDIR）/);
+  assert.deepEqual([a.router.sources.list(), existsSync(join(a.state, 'source-secrets', 'main.key'))], [[], false]);
   assert.equal(leaksPath(a, JSON.stringify([local, a.logs])), false, JSON.stringify([local, a.logs]));
   // 跨机：持有机 b 上同样失败，流服务端回 500，持有机日志与 a 的回执都没有路径
   blockSecretWrite(b);
@@ -579,8 +582,10 @@ test('回归：密钥文件操作的真实文件系统错误不把路径带进�
   const text = await served.text();
   assert.equal(served.status, 500);
   assert.match(text, /写入本地 API Key 失败（EISDIR）/);
+  assert.deepEqual(JSON.parse(text).error, { code: 'internal', effects: 'none', message: JSON.parse(text).error.message });
   const remote = await save(a, { holder: 'Mac B', source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
-  assert.equal(remote.ok, false);
+  assert.deepEqual([remote.ok, remote.effects, remote.code], [false, 'none', 'internal']);
+  assert.match(remote.message, /写入本地 API Key 失败（EISDIR）/);
   assert.equal(leaksPath(b, JSON.stringify([text, remote, b.logs, a.logs])), false, JSON.stringify([text, remote, b.logs, a.logs]));
   assert.ok(b.logs.some(line => line.includes('EISDIR')));
   // 配置文件写不下、密文删不掉：同样只有错误码
@@ -589,6 +594,7 @@ test('回归：密钥文件操作的真实文件系统错误不把路径带进�
   mkdirSync(join(c.state, 'sources.json.tmp'));
   const persist = await save(c, { source: base() });
   assert.match(persist.message, /写入本地来源配置失败（EISDIR）/);
+  assert.deepEqual([persist.ok, persist.effects], [false, 'none']);
   assert.equal(leaksPath(c, JSON.stringify([persist, c.logs])), false);
   rmSync(join(c.state, 'sources.json.tmp'), { recursive: true });
   await save(c, { source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
@@ -596,6 +602,7 @@ test('回归：密钥文件操作的真实文件系统错误不把路径带进�
   mkdirSync(join(c.state, 'source-secrets', 'main.key', 'x'), { recursive: true });
   const cleared = await save(c, { source: base(), apiKeyAction: 'clear' });
   assert.match(cleared.message, /删除本地 API Key 失败（\w+）/);
+  assert.deepEqual([cleared.ok, cleared.effects], [false, 'none']);
   assert.equal(leaksPath(c, JSON.stringify([cleared, c.logs])), false);
 });
 
@@ -609,4 +616,143 @@ test('回归：临时密文文件删不掉（所在目录只读）时中止保�
     assert.equal(leaksPath(h, JSON.stringify([out, h.logs])) || JSON.stringify([out, h.logs]).includes(dir), false);
     assert.deepEqual([h.router.sources.list(), secretOf(h)], [[], null]);
   } finally { chmodSync(dir, 0o700); }
+});
+
+test('回归：存储错误准确区分 effects：新建来源配置写不下时回滚新 Key 仍是 none；改了已有来源的 Key 后配置写不下、落盘后发布失败是 unknown', async t => {
+  const h = await boot(t);
+  const blockPersist = () => mkdirSync(join(h.state, 'sources.json.tmp'));
+  const unblockPersist = () => rmSync(join(h.state, 'sources.json.tmp'), { recursive: true });
+  const keyPath = join(h.state, 'source-secrets', 'main.key');
+  // 新建 + set：配置写不下，刚写的 Key 回滚成功 → none
+  blockPersist();
+  const fresh = await save(h, { source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
+  assert.deepEqual([fresh.ok, fresh.effects, fresh.code], [false, 'none', 'write_failed']);
+  assert.deepEqual([h.router.sources.list(), existsSync(keyPath)], [[], false]);
+  // 新建 + set：回滚也失败（Key 路径被换成非空目录）→ unknown
+  const store = h.router.sources.store, writeSecret = store.writeSecret.bind(store);
+  store.writeSecret = (id, key) => { writeSecret(id, key); rmSync(keyPath); mkdirSync(join(keyPath, 'x'), { recursive: true }); };
+  const stuck = await save(h, { source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
+  store.writeSecret = writeSecret;
+  assert.deepEqual([stuck.ok, stuck.effects], [false, 'unknown']);
+  assert.equal(leaksPath(h, JSON.stringify([stuck, h.logs])), false);
+  rmSync(keyPath, { recursive: true });
+  unblockPersist();
+  // 已有来源：keep 时配置写不下 → none；set 新 Key 后配置写不下 → unknown（Key 已换）
+  await save(h, { source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
+  blockPersist();
+  const kept = await save(h, { source: base({ name: '改名' }) });
+  assert.deepEqual([kept.ok, kept.effects], [false, 'none']);
+  const swapped = await save(h, { source: base({ name: '改名' }), apiKeyAction: 'set', apiKeyFile: keyFile(t, KEY2) });
+  assert.deepEqual([swapped.ok, swapped.effects, swapped.code], [false, 'unknown', 'write_failed']);
+  assert.equal(secretOf(h), KEY2);
+  unblockPersist();
+  // 落盘后发布记录失败 → unknown，配置已存
+  const put = h.coda.put;
+  h.coda.put = async () => { throw new Error('宿主拒绝'); };
+  const published = await save(h, { source: base({ name: '再改' }) });
+  h.coda.put = put;
+  assert.deepEqual([published.ok, published.effects, published.code], [false, 'unknown', 'publish_failed']);
+  assert.equal(h.router.sources.store.toPublicRecord('main').name, '再改');
+});
+
+test('回归：跨机 500 只有持有机明确声明 effects none 才算没写入；其他 500、畸形回包仍是 unknown', async t => {
+  const { a } = await pair(t);
+  const reply = (status, body) => async () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+  for (const [open, effects] of [
+    [reply(500, { error: { code: 'internal', effects: 'none', message: '保存失败：写入本地 API Key 失败（EISDIR）' } }), 'none'],
+    [reply(500, { error: { code: 'internal', effects: 'unknown', message: 'x' } }), 'unknown'],
+    [reply(500, { error: { code: 'internal', message: '旧版持有机' } }), 'unknown'],
+    [reply(200, { error: { effects: 'none' } }), 'unknown'],
+    [reply(500, 'oops'), 'unknown'],
+  ]) {
+    a.coda.openStream = open;
+    const out = await save(a, { holder: 'Mac B', source: base() });
+    assert.deepEqual([out.ok, out.effects], [false, effects], JSON.stringify(out));
+  }
+});
+
+test('回归：source-list 内部按字节分页：稳定排序、首页才带 holders、nextCursor 续取、参数校验', async t => {
+  const a = await boot(t, { records: [peerRecord('p-b', 'machine-bbbb', 'Mac B')] });
+  const models = Array.from({ length: 20 }, (_, i) => `model-${i}-${'x'.repeat(30)}`);
+  for (const id of ['s3', 's1', 's2']) await save(a, { source: base({ id, models }) });
+  a.peers.add({ id: 'src-b', owner: 'machine-bbbb', location: 'Mac B', spec: { id: 'remote', name: '远端', protocol: 'openai-responses', baseUrlHost: 'b.example.com', authMode: 'none', models, capabilities: ['text'], enabled: true, keySet: false, configRevision: 1 } });
+  await settle();
+  const whole = await a.host.self('source-list');
+  assert.equal(whole.nextCursor, undefined);
+  assert.equal(whole.sources.length, 4);
+  const seen = [];
+  let cursor = '', pages = 0;
+  for (;;) {
+    const page = await a.host.self('source-list', { maxBytes: 1500, ...(cursor ? { cursor } : {}) });
+    pages++;
+    assert.deepEqual([page.holders.length, page.sources.length >= 1], [cursor === '' ? 2 : 0, true]);
+    seen.push(...page.sources);
+    if (page.nextCursor === undefined) break;
+    assert.notEqual(page.nextCursor, cursor);
+    cursor = page.nextCursor;
+  }
+  assert.ok(pages > 1);
+  assert.deepEqual(seen, whole.sources);
+  assert.deepEqual(whole.sources.map(({ holder, id }) => [holder, id]), [...whole.sources].map(({ holder, id }) => [holder, id]).sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : x[1] < y[1] ? -1 : 1)));
+  assert.deepEqual((await a.host.self('source-list', { maxBytes: 1 })).sources.length, 1);   // 一页至少一条
+  for (const bad of [{ cursor: 1 }, { cursor: '1' }, { cursor: 'oops' }, { cursor: '["a","b"]' }, { cursor: '["a","b",3]' }, { maxBytes: 0 }, { maxBytes: 'x' }])
+    await assert.rejects(a.host.self('source-list', bad), error => error.code === 'invalid_input', JSON.stringify(bad));
+});
+
+test('回归：持有机只认 model-router 自己发布的策略记录：异插件的同名协议记录排在前面也不被选中，只有异插件记录的机器不是持有机', async t => {
+  const b = await boot(t), recordB = (await b.own()).id, opened = [];
+  const fake = (id, owner, name) => ({ ...peerRecord(id, owner, name), plugin: 'other-plugin' });
+  const a = await boot(t, { records: [
+    fake('fake-b', 'machine-bbbb', 'Fake B'), peerRecord(recordB, 'machine-bbbb', 'Mac B'), fake('fake-c', 'machine-cccc', 'Fake C'),
+    { ...peerRecord('fake-local', TEST_OWNER, 'Fake Local'), plugin: 'other-plugin' },
+  ] });
+  a.coda.openStream = async (ref, name, { method, headers, body, signal }) => {
+    opened.push(ref.id);
+    return b.host.stream({ kind: POLICY, id: ref.id }, name, new Request('http://localhost/', { method, headers, body, signal }), { caller: NODE });
+  };
+  const { holders } = await a.host.self('source-list');
+  const mine = (await a.recordsOf(POLICY)).find(({ key }) => key === 'node');
+  assert.deepEqual(holders.map(({ machine, name, recordId }) => [machine, name, recordId]), [[mine.owner, 'Mac A', mine.id], ['machine-bbbb', 'Mac B', recordB]]);
+  assert.equal((await a.host.self('source-get', { holder: 'machine-bbbb', id: 'main' })).source, null);
+  const saved = await save(a, { holder: 'machine-bbbb', source: base() });
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+  assert.deepEqual(opened, [recordB, recordB]);
+  for (const holder of ['machine-cccc', 'Fake C']) {
+    const refused = await save(a, { holder, source: base({ id: 'other' }) });
+    assert.deepEqual([refused.ok, refused.effects, refused.code], [false, 'none', 'not_found'], holder);
+    await assert.rejects(a.host.self('source-get', { holder, id: 'main' }), error => error.code === 'not_found');
+  }
+  assert.deepEqual(opened, [recordB, recordB]);
+});
+
+test('回归：source-list 键集游标：翻页期间删掉已翻过的来源，续页不漏项', async t => {
+  const a = await boot(t);
+  for (const id of ['a', 'b', 'c']) await save(a, { source: base({ id }) });
+  const first = await a.host.self('source-list', { maxBytes: 1 });
+  assert.deepEqual(first.sources.map(({ id }) => id), ['a']);
+  assert.equal(typeof first.nextCursor, 'string');
+  await a.router.sources.remove('a');
+  await settle();
+  const rest = await a.host.self('source-list', { cursor: first.nextCursor });
+  assert.deepEqual([rest.sources.map(({ id }) => id), rest.holders, rest.nextCursor], [['b', 'c'], [], undefined]);
+});
+
+test('回归：旧版持有机已发布的 lastError 带含空格目录的路径（引号包裹、双引号、被截断缺闭合引号、无引号、单引号内含双引号、路径在 source-secrets 之前就被截断）也被脱敏', async t => {
+  const a = await boot(t, { records: [peerRecord('p-b', 'machine-bbbb', 'Mac B')] });
+  const dir = '/Users/Test User/Private State/source-secrets';
+  const errors = [`EACCES: permission denied, open '${dir}/a.key'`, `EISDIR: open "${dir}/a.key"`, `EACCES: permission denied, open '${dir}/a.k`, `读取失败 ${dir.replace(/ /g, '_')}/a.key 了`,
+    `EACCES: permission denied, open '/Users/A "B"/source-secrets/a.key'`, `EACCES: permission denied, open '/Users/Very Long Dir Name/Private State/`];
+  errors.forEach((lastError, i) => a.peers.add({ id: `src-${i}`, owner: 'machine-bbbb', location: 'Mac B', status: { machine: 'Mac B', ready: true, refreshedAt: 1, lastError }, spec: { id: `r${i}`, name: '远端', protocol: 'openai-responses', baseUrlHost: 'b.example.com', authMode: 'none', models: [], capabilities: ['text'], enabled: true, keySet: false, configRevision: 1 } }));
+  await settle();
+  const { sources } = await a.host.self('source-list');
+  assert.deepEqual(sources.map(({ lastError }) => lastError), ["EACCES: permission denied, open '…'", 'EISDIR: open "…"', "EACCES: permission denied, open '…'", '读取失败 … 了', "EACCES: permission denied, open '…'", "EACCES: permission denied, open '…'"]);
+  assert.equal(/Test User|Private State|Very Long|"B"|source-secrets|\.key/.test(JSON.stringify(sources)), false);
+});
+
+test('回归：临时密文文件权限须恰为 0600：0400 的合法路径也不删除、不读取', { skip: process.platform === 'win32' }, async t => {
+  const a = await boot(t), file = keyFile(t, `${KEY}\n`, { mode: 0o400 });
+  assert.deepEqual(discardApiKeyFile(file), { removed: false, skipped: true });
+  assert.equal(existsSync(file), true);
+  const out = await save(a, { source: base(), apiKeyAction: 'set', apiKeyFile: file });
+  assert.deepEqual([out.ok, out.effects, existsSync(file)], [false, 'none', true]);
 });
