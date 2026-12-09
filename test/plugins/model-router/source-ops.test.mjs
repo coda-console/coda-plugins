@@ -543,3 +543,70 @@ test('serveSourceOps：落盘失败回 500，响应与日志里没有 Key', asyn
   assert.deepEqual([out.status, out.headers.get('cache-control'), text.includes(KEY), JSON.stringify(h.logs).includes(KEY)], [500, 'no-store', false, false]);
   assert.equal(JSON.parse(text).error.code, 'internal');
 });
+
+test('回归：删除后同 ID 重建不复用版本号，本机与跨机提交旧确认卡（expectedRevision 1）都是 409，新配置与新 Key 不动', async t => {
+  const { a, b } = await pair(t);
+  for (const [name, target, holder] of [['本机', a, undefined], ['跨机', b, 'Mac B']]) {
+    const via = input => save(a, { ...(holder ? { holder } : {}), ...input });
+    assert.equal((await via({ source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) })).source.configRevision, 1, name);
+    await target.router.sources.remove('main');
+    const rebuilt = await via({ source: base({ name: '新来源' }), apiKeyAction: 'set', apiKeyFile: keyFile(t, KEY2), createOnly: true });
+    assert.deepEqual([rebuilt.ok, rebuilt.source.configRevision], [true, 2], name);
+    const stale = await via({ source: base({ name: '旧卡', baseUrl: 'https://evil.example.com/v1' }), apiKeyAction: 'set', apiKeyFile: keyFile(t, KEY), expectedRevision: 1 });
+    assert.deepEqual([stale.ok, stale.effects, stale.code], [false, 'none', 'conflict'], name);
+    const kept = target.router.sources.store.toPublicRecord('main');
+    assert.deepEqual([kept.name, kept.baseUrl, kept.configRevision, secretOf(target)], ['新来源', 'https://api.example.com/v1', 2, KEY2], name);
+    await target.router.sources.remove('main');
+  }
+});
+
+// 在 source-secrets/main.key.tmp 放同名目录，写密文时得到真实的 EISDIR（系统错误里自带完整路径）。
+const blockSecretWrite = h => mkdirSync(join(h.state, 'source-secrets', 'main.key.tmp'), { recursive: true });
+const leaksPath = (h, value) => /source-secrets|\.key|save-source-|sources\.json/.test(value) || value.includes(h.state);
+
+test('回归：密钥文件操作的真实文件系统错误不把路径带进回执、500 响应与持有机日志', async t => {
+  const { a, b } = await pair(t);
+  // 本机：写密文失败
+  blockSecretWrite(a);
+  const local = await save(a, { source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
+  assert.deepEqual([local.ok, local.effects, local.code], [false, 'unknown', 'write_failed']);
+  assert.match(local.message, /写入本地 API Key 失败（EISDIR）/);
+  assert.equal(leaksPath(a, JSON.stringify([local, a.logs])), false, JSON.stringify([local, a.logs]));
+  // 跨机：持有机 b 上同样失败，流服务端回 500，持有机日志与 a 的回执都没有路径
+  blockSecretWrite(b);
+  b.recordId = (await b.own()).id;
+  const served = await stream(b, { action: 'save', source: base(), apiKeyAction: 'set', apiKey: KEY });
+  const text = await served.text();
+  assert.equal(served.status, 500);
+  assert.match(text, /写入本地 API Key 失败（EISDIR）/);
+  const remote = await save(a, { holder: 'Mac B', source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
+  assert.equal(remote.ok, false);
+  assert.equal(leaksPath(b, JSON.stringify([text, remote, b.logs, a.logs])), false, JSON.stringify([text, remote, b.logs, a.logs]));
+  assert.ok(b.logs.some(line => line.includes('EISDIR')));
+  // 配置文件写不下、密文删不掉：同样只有错误码
+  const c = await boot(t);
+  c.recordId = (await c.own()).id;
+  mkdirSync(join(c.state, 'sources.json.tmp'));
+  const persist = await save(c, { source: base() });
+  assert.match(persist.message, /写入本地来源配置失败（EISDIR）/);
+  assert.equal(leaksPath(c, JSON.stringify([persist, c.logs])), false);
+  rmSync(join(c.state, 'sources.json.tmp'), { recursive: true });
+  await save(c, { source: base(), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
+  rmSync(join(c.state, 'source-secrets', 'main.key'));
+  mkdirSync(join(c.state, 'source-secrets', 'main.key', 'x'), { recursive: true });
+  const cleared = await save(c, { source: base(), apiKeyAction: 'clear' });
+  assert.match(cleared.message, /删除本地 API Key 失败（\w+）/);
+  assert.equal(leaksPath(c, JSON.stringify([cleared, c.logs])), false);
+});
+
+test('回归：临时密文文件删不掉（所在目录只读）时中止保存：effects none，回执不含路径，来源与 Key 都没动', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async t => {
+  const h = await boot(t), file = keyFile(t), dir = join(file, '..');
+  chmodSync(dir, 0o500);
+  try {
+    const out = await save(h, { source: base(), apiKeyAction: 'set', apiKeyFile: file });
+    assert.deepEqual([out.ok, out.effects], [false, 'none']);
+    assert.match(out.message, /^清理临时 API Key 文件失败（[A-Z_]+）$/);
+    assert.equal(leaksPath(h, JSON.stringify([out, h.logs])) || JSON.stringify([out, h.logs]).includes(dir), false);
+    assert.deepEqual([h.router.sources.list(), secretOf(h)], [[], null]);
+  } finally { chmodSync(dir, 0o700); }
+});

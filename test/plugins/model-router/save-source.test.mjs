@@ -192,11 +192,24 @@ test('卡片 summary：持有机、操作、标识、协议、鉴权、能力与
   const remote = planCard(parseInput({ id: 'main', reason: 'r', name: '改名' }), { holder: { ...holder, machine: 'machine-bbbb', name: 'Mac B', local: false }, source: stored(), clashId: null }, '1');
   for (const part of ['Mac B', '远端', 'machine-bbbb', '更新来源（当前 v3，已配置 API Key）']) assert.ok(text(remote).includes(part), part);
   const updated = text(planOf({ protocol: 'decisions', authMode: 'none', enabled: 'false' }, stored({ keySet: false })));
-  for (const part of ['未配置 API Key', 'OpenAI Chat（openai-completions） → OpenRouter Decisions（decisions）', '默认：Authorization: Bearer → 免鉴权', 'text、structured、vision → decision', '启用 → 停用']) assert.ok(updated.includes(part), part);
+  for (const part of ['未配置 API Key', 'OpenAI Chat（openai-completions） → OpenRouter Decisions（decisions）', '默认：Authorization: Bearer → 免鉴权', '**能力**：text、structured、vision\n', '启用 → 停用']) assert.ok(updated.includes(part), part);
   assert.ok(text(planOf({ clearApiKey: true }, stored())).includes('**本次将清除现有 API Key**'));
   assert.ok(text(planOf(base({ authMode: 'none' }))).includes('免鉴权'));
   assert.ok(text(planOf(base({ authMode: 'header', authHeader: 'X-Token' }))).includes('自定义头 `x-token`'));
   assert.ok(text(planOf(base())).length <= 4000);
+});
+
+test('确认卡标题：新建或更新、来源显示名与持有机，相同 id 在不同持有机或名称下可区分', () => {
+  const on = (machine, name, payload, source = null) => planCard(parseInput({ id: 'main', reason: 'r', ...payload }), { holder: { ...holder, machine, name, local: false }, source, clashId: null }, '1').title;
+  const titles = [
+    on('machine-aaaa', 'Mac A', base()), on('machine-bbbb', 'Mac B', base()), on('machine-aaaa', 'Mac A', base({ name: '备用上游' })),
+    on('machine-aaaa', 'Mac A', { name: '主上游' }, stored()),
+  ];
+  assert.deepEqual(titles, ['新建来源：主上游（Mac A）', '新建来源：主上游（Mac B）', '新建来源：备用上游（Mac A）', '更新来源：主上游（Mac A）']);
+  assert.equal(new Set(titles).size, 4);
+  assert.equal(on('machine-aaaa', 'Mac\nA', base()), '新建来源：主上游（Mac A）');
+  assert.equal(on('machine-aaaa', ' \r\n ', base()), '新建来源：主上游（machine-aaaa）');
+  assert.equal(titles.some(title => /[\r\n]/.test(title)), false);
 });
 
 test('parseInput 与 parseModels：规整入参，坏值给明确原因', () => {
@@ -268,7 +281,7 @@ test('check：6 种协议新建，默认值、能力与计划都对', async t =>
     assert.deepEqual(plan, { holder: me, holderName: 'Mac A', isNew: true, createOnly: true, clearApiKey: false });
     assert.deepEqual([source.protocol, source.authMode, source.models, source.headers, source.extraBody, source.capabilities, source.enabled], [protocol, 'default', [], {}, {}, PROTOCOLS[protocol].capabilities, true]);
     assert.equal(out.askKey, true);
-    assert.equal(out.title, `新建模型来源 s-${protocol}`);
+    assert.equal(out.title, `新建来源：主上游（Mac A）`);
     assert.equal(out.reason, '为了测试');
     assert.equal(out.error, '');
     assert.equal(fieldsProblem(cardOf(out), protocol), null);
@@ -284,7 +297,7 @@ test('check：局部更新保留未传字段，绑定现有版本与持有机', 
   const { source, ...plan } = JSON.parse(out.plan);
   assert.deepEqual(plan, { holder: me, holderName: 'Mac A', isNew: false, createOnly: false, expectedRevision: 1, clearApiKey: false });
   assert.deepEqual(source, { id: 'main', name: '改名', protocol: 'openai-completions', baseUrl: 'https://api.example.com/v1', authMode: 'header', authHeader: 'x-token', models: ['m1', 'm2'], headers: { 'x-org': 'acme' }, extraBody: { top_p: 0.5 }, capabilities: ['text'], enabled: false });
-  assert.equal(out.title, '更新模型来源 main');
+  assert.equal(out.title, '更新来源：改名（Mac A）');
   assert.equal(field(out, 'name').default, '改名');
   assert.equal(field(out, 'baseUrl').default, 'https://api.example.com/v1');
   assert.equal(field(out, 'models').default, 'm1\nm2');
@@ -294,13 +307,14 @@ test('check：局部更新保留未传字段，绑定现有版本与持有机', 
   assert.ok(field(out, 'summary').text.includes('更新来源（当前 v1，已配置 API Key）'));
 });
 
-test('check：改 protocol 取新协议默认能力，protocol 不变保留原能力；显式传 capabilities 优先', async t => {
+test('check：新建未传 capabilities 取协议默认；更新一律保留原能力（换协议也不改），显式传 capabilities 优先', async t => {
   const h = await boot(t);
   await seed(h, t, base({ capabilities: ['text'] }));
   assert.deepEqual(JSON.parse((await check(h, { id: 'main', name: 'x' })).plan).source.capabilities, ['text']);
   assert.deepEqual(JSON.parse((await check(h, { id: 'main', protocol: 'openai-completions' })).plan).source.capabilities, ['text']);
-  assert.deepEqual(JSON.parse((await check(h, { id: 'main', protocol: 'decisions' })).plan).source.capabilities, ['decision']);
-  assert.deepEqual(JSON.parse((await check(h, { id: 'main', protocol: 'google-gemini' })).plan).source.capabilities, PROTOCOLS['google-gemini'].capabilities);
+  assert.deepEqual(JSON.parse((await check(h, { id: 'main', protocol: 'openai-responses' })).plan).source.capabilities, ['text']);
+  assert.deepEqual(JSON.parse((await check(h, { id: 'main', protocol: 'decisions' })).plan).source.capabilities, ['text']);
+  assert.deepEqual(JSON.parse((await check(h, { id: 'main', protocol: 'google-gemini' })).plan).source.capabilities, ['text']);
   assert.deepEqual(JSON.parse((await check(h, { id: 'main', protocol: 'decisions', capabilities: '["text","vision"]' })).plan).source.capabilities, ['text', 'vision']);
   const bad = await check(h, { id: 'main', capabilities: '["audio"]' });
   assert.equal(bad.ok, false);
@@ -583,7 +597,7 @@ test('apply：远端 400/409 是 failed；超时与断连是 unknown（effects: 
     assert.match(result.message, pattern);
     if (result.result === 'unknown') {
       assert.equal(result.message.split('不要盲目重试').length - 1, 1, '核对提示不叠加');
-      assert.match(result.message, /管理页核对实际配置/);
+      assert.match(result.message, /请先用 list-sources（holder="[^"]+"）核对目标机状态；若刚落盘但发布滞后，请到持有机管理页核对实际配置，不要盲目重试$/);
     }
     assert.equal(existsSync(file), false, pattern.source);
     assert.equal(textOf(result).includes(KEY), false);
@@ -611,7 +625,7 @@ test('apply：coda 调用异常时兜底销毁合法临时文件；effects: none
     const result = await applySource({ plan: out.plan, values, apiKeyFile: file }, async args => (args[1] === 'source-save' ? ended : null));
     assert.deepEqual([result.result, result.effects], expected, textOf(ended));
     if (result.result === 'unknown') assert.equal(result.message.split('不要盲目重试').length - 1, 1, textOf(ended));
-    if (ended.stderr === '连接断开') assert.match(result.message, /^保存结果未知：连接断开。请到持有机管理页核对实际配置（或再次发起读取核实），不要盲目重试$/);
+    if (ended.stderr === '连接断开') assert.match(result.message, /^保存结果未知：连接断开。请先用 list-sources（holder="[^"]+"）核对目标机状态；若刚落盘但发布滞后，请到持有机管理页核对实际配置，不要盲目重试$/);
     assert.equal(existsSync(file), false, textOf(ended));
     assert.equal(textOf(result).includes(file), false);
   }
@@ -688,7 +702,7 @@ test('回归：超长的未知结果消息（机器名自带「不要盲目重�
   const result = await applySource({ plan: JSON.stringify(plan), values: JSON.stringify({ name: '主上游', baseUrl: 'https://api.example.com/v1' }) },
     async () => ({ code: 0, stdout: JSON.stringify({ ok: false, effects: 'unknown', code: 'unknown', message }), stderr: '' }));
   assert.deepEqual([result.result, result.effects], ['unknown', 'unknown']);
-  assert.ok(result.message.endsWith('。请到持有机管理页核对实际配置（或再次发起读取核实），不要盲目重试'));
+  assert.ok(result.message.endsWith(`。请先用 list-sources（holder="${plan.holder}"）核对目标机状态；若刚落盘但发布滞后，请到持有机管理页核对实际配置，不要盲目重试`));
   assert.ok(result.message.startsWith('保存结果未知：持有机 不要盲目重试的机器'));
   assert.equal(result.message.includes('source-get'), false);
   assert.equal(result.reason.length, 300);
@@ -744,7 +758,7 @@ test('save-source-check 入口：成功写出卡片与计划，失败退出 0 �
   assert.equal(ended.status, 0, ended.stderr);
   const outputs = parseOutputs(readFileSync(ok.output, 'utf8'));
   assert.deepEqual(Object.keys(outputs), ['ok', 'error', 'askKey', 'title', 'reason', 'fields', 'plan']);
-  assert.deepEqual([outputs.ok, outputs.askKey, outputs.title, outputs.reason, outputs.error], ['true', 'true', '新建模型来源 main', '入口测试', '']);
+  assert.deepEqual([outputs.ok, outputs.askKey, outputs.title, outputs.reason, outputs.error], ['true', 'true', '新建来源：主上游（Mac A）', '入口测试', '']);
   assert.equal(fieldsProblem(JSON.parse(outputs.fields)), null);
   assert.equal(JSON.parse(outputs.fields).find(({ id }) => id === 'apiKey').dir, 'save-source-run-entry');
   assert.equal(JSON.parse(outputs.fields).find(({ id }) => id === 'models').default, 'a\nb');

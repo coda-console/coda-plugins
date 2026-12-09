@@ -6,8 +6,9 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { basename, dirname, isAbsolute } from 'node:path';
 import { POLICY } from './policy.mjs';
-import { authOf, normalizeApiKey, normalizeSource } from './protocols.mjs';
+import { normalizeApiKey, normalizeSource } from './protocols.mjs';
 import { MAX_BODY } from './source-admin.mjs';
+import { projectSourceSummary } from './source-service.mjs';
 
 const PLUGIN = 'model-router';
 const KEY_ACTIONS = ['keep', 'set', 'clear'];
@@ -17,7 +18,7 @@ const UPGRADE = '目标机的 model-router 版本尚未支持远程配置来源�
 const message = error => String(error?.message ?? error).slice(0, 200);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// 读出并立刻销毁密文临时文件：O_NONBLOCK 让没有写端的 FIFO 不会卡住 open；路径、符号链接、文件类型、大小与权限全部通过才算合法的临时文件（读完成败都删，连同空的上级目录）；没通过的一概不动。抛 TypeError，消息里没有 Key。
+// 读出并立刻销毁密文临时文件：O_NONBLOCK 让没有写端的 FIFO 不会卡住 open；路径、符号链接、文件类型、大小与权限全部通过才算合法的临时文件（读完成败都删，连同空的上级目录；密文文件删不掉则中止保存）；没通过的一概不动。抛错的消息里没有 Key 与路径。
 function takeApiKey(file) {
   if (typeof file !== 'string' || !isAbsolute(file) || basename(file) !== 'apiKey' || !basename(dirname(file)).startsWith('save-source-'))
     throw new TypeError('apiKeyFile 须为 save-source-*/apiKey 形式的绝对路径');
@@ -33,7 +34,7 @@ function takeApiKey(file) {
   } finally {
     closeSync(fd);
     if (owned) {
-      rmSync(file, { force: true });
+      try { rmSync(file, { force: true }); } catch (error) { throw new Error(`清理临时 API Key 文件失败（${error.code ?? 'IO_ERROR'}）`); }   // 密文删不掉就中止保存；系统错误带路径，只留错误码
       try { rmdirSync(dirname(file)); } catch {}
     }
   }
@@ -53,12 +54,7 @@ function lookup(sources, id) {
 
 // 保存后的非密摘要（holder 有就带上持有机）。
 function summaryOf(saved, holder) {
-  const open = authOf(saved).kind === 'none';
-  return {
-    recordId: saved.recordId, id: saved.id, ...(holder ? { holder: holder.machine, holderName: holder.name } : {}), name: saved.name, protocol: saved.protocol,
-    baseUrlHost: new URL(saved.baseUrl).host, authMode: open ? 'none' : 'configured', models: saved.models, capabilities: saved.capabilities,
-    enabled: saved.enabled, keySet: saved.keySet, ready: saved.enabled && (open || saved.keySet), configRevision: saved.configRevision,
-  };
+  return { recordId: saved.recordId, ...(holder ? { holder: holder.machine, holderName: holder.name } : {}), ...projectSourceSummary(saved) };
 }
 
 const isStrings = value => Array.isArray(value) && value.every(item => typeof item === 'string');

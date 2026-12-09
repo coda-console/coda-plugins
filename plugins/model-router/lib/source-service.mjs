@@ -8,6 +8,12 @@ import { SourceStore } from './source-store.mjs';
 import { baseOf, failure, invokeSource, resolve } from './upstream.mjs';
 
 const message = error => String(error?.message ?? error).slice(0, 200);
+
+// 来源的非密摘要投影：持有机记录的 spec、source-save 回执与 list 摘要共用这一处计算。
+export function projectSourceSummary(source) {
+  const { id, name, protocol, baseUrl, models, capabilities, enabled, keySet, configRevision } = source, open = authOf(source).kind === 'none';
+  return { id, name, protocol, baseUrlHost: new URL(baseUrl).host, authMode: open ? 'none' : 'configured', models, capabilities, enabled, keySet, configRevision, ready: enabled && (open || keySet) };
+}
 // 读完请求体，边读边累计字节，超过 maxBytes 立即放下读取并抛 413；信号中止时同样立刻放下读取（上传还开着也不挂住）并抛出。
 async function readBody(request, signal, maxBytes) {
   const chunks = [];
@@ -56,12 +62,8 @@ export class SourceService {
   }
 
   recordOf(source) {
-    const { id, name, protocol, baseUrl, models, capabilities, enabled, keySet, configRevision } = source, open = authOf(source).kind === 'none';
-    const error = this.errors.get(id);
-    return {
-      spec: { id, name, protocol, baseUrlHost: new URL(baseUrl).host, authMode: open ? 'none' : 'configured', models, capabilities, enabled, keySet, configRevision },
-      status: { machine: this.machine(), ready: enabled && (open || keySet), refreshedAt: this.now(), ...(error ? { lastError: error } : {}) },
-    };
+    const { ready, ...spec } = projectSourceSummary(source), error = this.errors.get(source.id);
+    return { spec, status: { machine: this.machine(), ready, refreshedAt: this.now(), ...(error ? { lastError: error } : {}) } };
   }
 
   async publish(id) {

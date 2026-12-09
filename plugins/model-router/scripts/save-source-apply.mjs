@@ -6,7 +6,6 @@ import { applyCard } from '../lib/source-card.mjs';
 import { CHECK, discardApiKeyFile } from '../lib/source-ops.mjs';
 import { failureOf, runCoda, writeOutputs } from '../lib/step.mjs';
 
-const GUIDE = '请到持有机管理页核对实际配置（或再次发起读取核实），不要盲目重试';
 const NONE = /[（(]effects: none[）)]/;
 const readyText = source => !source.enabled ? '已停用' : source.ready ? '已就绪' : '未就绪（还没配置 API Key）';
 
@@ -16,12 +15,15 @@ export async function applySource({ plan, values, apiKeyFile = '' }, run = runCo
   const done = (result, effects, reason, message, extra = {}) => ({ result, effects, created: false, source: '', reason, message, ...extra });
   const failed = reason => done('failed', 'none', hide(reason), `没有保存：${hide(reason)}`);
   // source-ops 在末尾附了自己的核对提示（CHECK）：先剥掉，脱敏截断后再统一拼上本流程的指引，截断不会切掉它。
+  let holder;   // 解析出 plan 之后才有；之前的失败都是 failed，用不到
   const unknown = reason => {
     const own = `；${CHECK}`, text = hide(String(reason).endsWith(own) ? String(reason).slice(0, -own.length) : reason);
-    return done('unknown', 'unknown', text, `保存结果未知：${text}。${GUIDE}`);
+    const guide = `请先用 list-sources${holder ? `（holder="${holder}"）` : ''}核对目标机状态；若刚落盘但发布滞后，请到持有机管理页核对实际配置，不要盲目重试`;
+    return done('unknown', 'unknown', text, `保存结果未知：${text}。${guide}`);
   };
   try {
     const parsed = JSON.parse(plan);
+    holder = typeof parsed.holder === 'string' && parsed.holder ? parsed.holder : undefined;
     const source = applyCard(parsed, JSON.parse(values || '{}'));
     const apiKeyAction = parsed.clearApiKey ? 'clear' : apiKeyFile ? 'set' : 'keep';
     const ended = await run(['self', 'source-save', JSON.stringify({

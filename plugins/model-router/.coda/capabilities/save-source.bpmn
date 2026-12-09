@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Agent 预填一条模型来源的配置，弹确认卡请用户核对（可微调名称、地址、型号）并在卡上填 API Key，确认后写入指定持有机。
      API Key 只在用户卡片的密文字段里：含 coda:fields 的卡片只有用户能答，Key 由 Coda 写成 0600 临时文件，只把路径交给 source-save 读完即删，不进对话、输出与日志。
-     终态：saved（已保存，effects=applied）、failed（确定没写，effects=none）、unknown（结果未知，effects=unknown，到持有机管理页核对实际配置，不要盲目重试）、
+     终态：saved（已保存，effects=applied）、failed（确定没写，effects=none）、unknown（结果未知，effects=unknown，先用 list-sources（带 holder）核对目标机状态，必要时到持有机管理页核对实际配置，不要盲目重试）、
      invalid（入参或目标机不通过，未弹卡，effects=none）、declined / declined-noted（用户拒绝，可带理由，effects=none）。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/model-router" id="save-source-definitions">
   <process id="save-source" name="配置模型来源" isExecutable="true" coda:inline="true" coda:title="{{if check.title != null and check.title != &quot;&quot; then check.title else &quot;配置模型来源&quot;}}">
@@ -15,7 +15,7 @@
       <coda:input name="authMode" default="" description="default、bearer、header、none；新建留空为 default，更新留空保留原值" />
       <coda:input name="authHeader" default="" description="仅 authMode 为 header 时必填，是放 API Key 的头名；更新留空保留原值，把 authMode 改离 header 时自动清除" />
       <coda:input name="models" default="" description="静态型号：JSON 字符串数组，或逗号、换行分隔文本；新建留空为空列表（由持有机去问上游），更新留空保留原值，写 [] 清空" />
-      <coda:input name="capabilities" default="" description="JSON 字符串数组，取 text、structured、vision、decision；新建留空取协议默认，更新留空时协议没变保留原值、协议变了取新协议默认" />
+      <coda:input name="capabilities" default="" description="JSON 字符串数组，取 text、structured、vision、decision；新建留空取协议默认，更新留空一律保留原值（换协议也不改）" />
       <coda:input name="headers" default="" description="额外普通请求头的 JSON 对象文本，不许放凭据头与传输头；新建留空为 {}，更新留空保留原值" />
       <coda:input name="extraBody" default="" description="额外顶层默认请求体的 JSON 对象文本；新建留空为 {}，更新留空保留原值" />
       <coda:input name="enabled" default="" description="留空（新建启用、更新保留原值）、true 或 false" />

@@ -9,7 +9,7 @@
 
 ## 来源（Sources，`model-router/source@1`）
 
-每条来源是**持有它的那台机器**上的一条记录（key 是来源的 `id`，单机唯一，字母、数字、`-`、`_`，至多 64 个字符；禁用的也保留，记录 ID 不漂移）。记录只含非密摘要：`name`、`protocol`、`baseUrlHost`（只有主机与端口）、`authMode`（`none` 或 `configured`）、`models`、`capabilities`、`enabled`、`keySet`（有没有 Key，不含 Key）、`configRevision`（每次保存加一），`status` 里有 `ready`（已启用，且免鉴权或已配 Key）与最近一次探测失败的 `lastError`。别的机器读得到这些摘要，读不到完整地址、Key、请求头与 `extraBody`。
+每条来源是**持有它的那台机器**上的一条记录（key 是来源的 `id`，单机唯一，字母、数字、`-`、`_`，至多 64 个字符；禁用的也保留，记录 ID 不漂移）。记录只含非密摘要：`name`、`protocol`、`baseUrlHost`（只有主机与端口）、`authMode`（`none` 或 `configured`）、`models`、`capabilities`、`enabled`、`keySet`（有没有 Key，不含 Key）、`configRevision`（每次保存加一；删除后同 id 重建接着已删的最高版本往上加，旧确认卡不会覆盖新来源），`status` 里有 `ready`（已启用，且免鉴权或已配 Key）与最近一次探测失败的 `lastError`。别的机器读得到这些摘要，读不到完整地址、Key、请求头与 `extraBody`。
 
 ### 6 种协议
 
@@ -103,7 +103,7 @@
 
 Agent 不用操作管理页，也能让用户在一张确认卡上核对并保存来源；两个能力都经 `workflow_run` 调用。
 
-**`list-sources`**（只读，`.coda/capabilities/list-sources.bpmn`）：`inputs.holder` 可选，写机器名称（忽略大小写）或机器 ID，留空查全空间。返回 `holders`（候选持有机：`machine`、`name`、`local`、`offline`、`recordId`）、`sources`（各条来源的非密摘要，字段同 `status` 里的 `sources`）、`ok` 与一段中文摘要 `message`；查不到（如机器名不存在、同名歧义）是 `ok=false` 加原因，不是运行失败。绝不含 API Key、完整 `baseUrl`、`headers`、`extraBody`。
+**`list-sources`**（只读，`.coda/capabilities/list-sources.bpmn`）：`inputs.holder` 可选，写机器名称（忽略大小写）或机器 ID，留空查全空间。返回 `holders`（候选持有机：`machine`、`name`、`local`、`offline`、`recordId`）、`sources`（各条来源的非密摘要，字段基于 `status` 里的 `sources`，其 `owner`、`location` 投影为 `holder`、`holderName`；`holderName` 取持有机显示名，回退 `location`）、`ok` 与一段中文摘要 `message`；查不到（如机器名不存在、同名歧义）是 `ok=false` 加原因，不是运行失败。绝不含 API Key、完整 `baseUrl`、`headers`、`extraBody`。
 
 **`save-source`**（交互式，`.coda/capabilities/save-source.bpmn`）：
 
@@ -115,7 +115,7 @@ Agent 不用操作管理页，也能让用户在一张确认卡上核对并保�
 | `name`、`protocol`、`baseUrl` | 新建必填；更新留空保留原值 |
 | `authMode`、`authHeader` | 新建 `authMode` 留空为 `default`；`authHeader` 仅 `header` 时必填；更新留空保留原值，把 `authMode` 改离 `header` 且未传 `authHeader` 时自动清掉旧头名 |
 | `models` | JSON 字符串数组或逗号、换行分隔文本；新建留空为 `[]`，更新留空保留原值，传 `"[]"` 清空 |
-| `capabilities` | JSON 字符串数组（`text`、`structured`、`vision`、`decision` 的子集）；新建留空取协议默认，更新留空时协议没变保留原值、协议变了取新协议默认 |
+| `capabilities` | JSON 字符串数组（`text`、`structured`、`vision`、`decision` 的子集）；新建留空取协议默认，更新留空一律保留原值（换协议也不改） |
 | `headers`、`extraBody` | JSON 对象文本；新建留空为 `{}`，更新留空保留原值（`"{}"` 清空）；`headers` 不许放凭据头与传输头 |
 | `enabled` | 留空（新建启用、更新保留）、`true`、`false`，其他值拒绝 |
 | `clearApiKey` | 更新已有来源时清除现有 Key；新建传 `true` 直接拒绝 |
@@ -124,7 +124,7 @@ Agent 不用操作管理页，也能让用户在一张确认卡上核对并保�
 流程分三步：
 
 1. **核对（`check`）**：校验入参，经 `coda self source-get` 读目标持有机上的现状（本机直接读，别的机器经下面的 `source-ops` 流），与入参合并（没传的保留原值）后按同一套规则完整校验，再构造确认卡。任何不通过（入参不合规、id 只差大小写、`createOnly` 已存在、新建带 `clearApiKey`、目标机离线或还是旧版、内容超出卡片能展示的长度）都是 `result=invalid`、`effects=none`，**不弹卡**，运行正常结束。超长内容的原因里会写明「请在管理页配置」。
-2. **确认卡**：顶部是 `reason`；`summary` 写明持有机（本机或远端与机器 ID）、新建或更新（当前版本与有没有 Key）、协议、鉴权、能力、启用状态，更新里有变化的写成 `旧 → 新`，清 Key 时醒目标出；有额外请求头或请求体时用 `code` 字段完整展示；用户可以微调名称、`baseUrl`、静态型号；需要 Key 的来源（`authMode` 不是 `none` 且不是清 Key）多一个密文输入框。新建且启用时 Key 必填，更新或停用时可留空：更新留空是保留现有 Key。点「拒绝」可以附理由。卡片字段由流程动态生成，所以**只有用户本人能答**，任何一层 Agent 都不能代答。
+2. **确认卡**：标题是「新建/更新来源：显示名（持有机名）」，顶部是 `reason`；`summary` 写明持有机（本机或远端与机器 ID）、新建或更新（当前版本与有没有 Key）、协议、鉴权、能力、启用状态，更新里有变化的写成 `旧 → 新`，清 Key 时醒目标出；有额外请求头或请求体时用 `code` 字段完整展示；用户可以微调名称、`baseUrl`、静态型号；需要 Key 的来源（`authMode` 不是 `none` 且不是清 Key）多一个密文输入框。新建且启用时 Key 必填，更新或停用时可留空：更新留空是保留现有 Key。点「拒绝」可以附理由。卡片字段由流程动态生成，所以**只有用户本人能答**，任何一层 Agent 都不能代答。
 3. **写入（`apply`）**：把卡片上微调的名称、地址、型号回填并重新校验，经 `coda self source-save` 写入持有机；`apiKeyAction` 是 `clear`（`clearApiKey`）、`set`（卡片里填了 Key）或 `keep`。写入绑定了核对时看到的持有机机器 ID 与版本（更新带 `expectedRevision`，新建带 `createOnly`），核对之后别人改过或抢先创建会失败而不是覆盖。
 
 终态都带 `result`、`effects` 与 `message`：
@@ -133,7 +133,7 @@ Agent 不用操作管理页，也能让用户在一张确认卡上核对并保�
 | --- | --- | --- |
 | `saved` | `applied` | 已写入；`created` 是新建还是更新，`source` 是保存后的非密摘要（`ready`、`keySet`、`configRevision` 等） |
 | `failed` | `none` | 确定没写（版本冲突、被抢先创建、配置不合规、目标机拒绝），`reason`、`message` 写明原因 |
-| `unknown` | `unknown` | 超时、断连等，可能已写入：请到持有机管理页核对实际配置（或再次发起读取核实；`list-sources` 只看已发布的记录摘要，可能滞后），不要盲目重试 |
+| `unknown` | `unknown` | 超时、断连等，可能已写入：`message` 带可直接执行的指引：先用 `list-sources`（`holder` 为目标持有机）核对目标机状态；若刚落盘但发布滞后（`list-sources` 只看已发布的记录摘要），请到持有机管理页核对实际配置，不要盲目重试 |
 | `invalid` | `none` | 核对没通过，未弹卡 |
 | `declined` | `none` | 用户拒绝；带理由时 `note` 是理由 |
 

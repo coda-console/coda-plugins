@@ -62,15 +62,14 @@ export function parseInput(raw) {
   };
 }
 
-// 已有配置（更新）或空（新建）与入参合并成待校验的配置：没传的保留原值；authMode 离开 header 时旧 authHeader 一并清掉；协议变了而没传能力就取新协议的默认能力。
+// 已有配置（更新）或空（新建）与入参合并成待校验的配置：没传的保留原值；authMode 离开 header 时旧 authHeader 一并清掉；没传能力：更新一律沿用原有能力（换协议也不改），新建取协议默认。
 export function mergeSource(existing, input) {
   const pick = key => input[key] ?? existing?.[key];
   const authMode = input.authMode ?? existing?.authMode ?? 'default';
   const authHeader = authMode === 'header' ? input.authHeader ?? (existing?.authMode === 'header' ? existing.authHeader : undefined) : input.authHeader;
-  const protocolChanged = existing && input.protocol !== undefined && input.protocol !== existing.protocol;
   return {
     id: input.id, name: pick('name'), protocol: pick('protocol'), baseUrl: pick('baseUrl'), authMode, authHeader, models: pick('models') ?? [],
-    headers: pick('headers') ?? {}, extraBody: pick('extraBody') ?? {}, capabilities: input.capabilities ?? (protocolChanged ? undefined : existing?.capabilities),
+    headers: pick('headers') ?? {}, extraBody: pick('extraBody') ?? {}, capabilities: input.capabilities ?? existing?.capabilities,
     enabled: input.enabled ?? existing?.enabled ?? true,
   };
 }
@@ -138,7 +137,7 @@ export function planCard(input, found, runId) {
     { type: 'text', id: 'note', label: '拒绝理由', required: false, maxLength: 2000 },
   ];
   return {
-    title: `${isNew ? '新建' : '更新'}模型来源 ${input.id}`, reason: input.reason, askKey, fields,
+    title: `${isNew ? '新建' : '更新'}来源：${merged.name}（${holder.name.replace(/[\r\n]+/g, ' ').trim() || holder.machine}）`, reason: input.reason, askKey, fields,
     plan: { holder: holder.machine, holderName: holder.name, isNew, createOnly: isNew, ...(isNew ? {} : { expectedRevision: existing.configRevision }), clearApiKey: input.clearApiKey, source: merged },
   };
 }
