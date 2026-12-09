@@ -4,7 +4,7 @@
   "displayName": "输入框模式",
   "description": "交接、子会话、! 命令、Ultra 与循环",
   "icon": { "symbol": "character.cursor.ibeam", "color": "blue" },
-  "version": "14.2.0",
+  "version": "14.2.1",
   "categories": [
     "工作流程"
   ],
@@ -33,7 +33,7 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
-    "coda": 65
+    "coda": 68
   },
   "main": "main.mjs",
   "dependencies": {
