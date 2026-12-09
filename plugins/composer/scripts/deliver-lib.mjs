@@ -22,6 +22,13 @@ export const inputId = (member, option, input) => `i_${member}_${option}_${input
 // 其他挂点（含自己声明了 run 输入的 deploy 等）的输入都照常上卡，用用户签署的值。
 const reclaims = (member, workflow) => member.ready.source === 'develop' && workflow === 'preview-lane-reclaim';
 export const systemInput = (member, workflow, id) => reclaims(member, workflow) && id === 'run';
+// 父交付自己管着这个成员所在阶段的共享泳道（台账 lanes 里登记过任何泳道，不论状态）时，成员的 preview-lane-reclaim 一律不上卡、不进映射、不注入、不执行，
+// 由交付统一回收；成员的 offered 与 optionsDigest 不动，其余选项的 ID 仍按原 offered 下标，不重新编号。旧台账没有 lanes，按没有泳道读，行为不变。
+export const laneManaged = (ledger, member) => {
+  const stageId = ledger.stages?.[member.stage]?.id;
+  return stageId !== undefined && (ledger.lanes ?? []).some(lane => lane.stageId === stageId);
+};
+export const reclaimByDelivery = (ledger, member, workflow) => reclaims(member, workflow) && laneManaged(ledger, member);
 
 // 展示名（≤ 40 字）：先给序号 [i] 与同名动作的区分标识 tag 留够位置，余下的给「项目名: 动作名」；放不下时先缩短项目名，
 // 再放不下就不带项目名、只截动作名，绝不截掉 tag。
@@ -59,6 +66,7 @@ export function cardOptions(ledger, indexes, offeredOf = member => member.offere
   for (const [order, m] of indexes.entries()) {
     const member = ledger.members[m], offered = offeredOf(member), title = offer => offer.name ?? offer.id;
     offered.forEach((offer, k) => {
+      if (reclaimByDelivery(ledger, member, offer.id)) return;
       const id = optionId(m, k), inputs = [];
       optionMap[id] = [member.id, offer.id];
       (offer.inputs ?? []).forEach((input, j) => {
@@ -82,7 +90,7 @@ export function decodeAnswer(ledger, answer, optionMap, inputMap) {
   const ticked = answer?.options ?? {}, written = answer?.inputs ?? {}, picked = {}, missing = [];
   const byId = Object.fromEntries(ledger.members.map(member => [member.id, member]));
   for (const [id, [memberId, workflow]] of Object.entries(optionMap)) {
-    if (ticked[id] !== true) continue;
+    if (ticked[id] !== true || reclaimByDelivery(ledger, byId[memberId], workflow)) continue;
     const inputs = {};
     for (const [at, [owner, flow, local]] of Object.entries(inputMap)) {
       if (owner !== memberId || flow !== workflow) continue;
@@ -94,8 +102,10 @@ export function decodeAnswer(ledger, answer, optionMap, inputMap) {
   }
   return { picked, missing };
 }
-// run-workflows 的 inputs：批准的文字；develop 成员的 preview-lane-reclaim 再注入系统派生的 run（覆盖任何同名文字），其他挂点与 simple 成员不注入。
-export const hookInputs = (member, hook) => ({ ...hook.inputs, ...reclaims(member, hook.workflow) ? { run: member.ready.runId } : {} });
+// run-workflows 的 inputs：批准的文字；develop 成员的 preview-lane-reclaim 再注入系统派生的 run（覆盖任何同名文字），其他挂点与 simple 成员不注入；
+// 传入台账且成员已是父管理泳道时也不注入（它不会被执行，绝不按成员运行 ID 回收）。
+export const hookInputs = (member, hook, ledger = null) => ({ ...hook.inputs,
+  ...reclaims(member, hook.workflow) && !(ledger && laneManaged(ledger, member)) ? { run: member.ready.runId } : {} });
 
 // —— 规范化与摘要 ——
 export const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
@@ -107,7 +117,7 @@ export function approvalPayload(ledger, stage, picked) {
   const members = ledger.members.filter(member => member.stage === stage && !member.merge).map(member => ({
     run: member.id, source: member.ready.source, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
     base: member.ready.base, checkedBase: member.ready.checkedBase, expectedHead: member.ready.head, method: member.ready.method, optionsDigest: member.optionsDigest,
-    acceptance: member.acceptance?.head ?? null, selected: (picked[member.id] ?? []).map(({ workflow, inputs }) => ({ workflow, inputs })),
+    acceptance: member.acceptance?.head ?? null, selected: (picked[member.id] ?? []).filter(({ workflow }) => !reclaimByDelivery(ledger, member, workflow)).map(({ workflow, inputs }) => ({ workflow, inputs })),
     reviewOverride: member.ready.reviewOverride ?? null,
   }));
   return { deliveryId: ledger.deliveryId, revision: ledger.revision, stage, stageId: ledger.stages[stage].id, members, after: ledger.stages[stage].after,
@@ -120,6 +130,74 @@ export function currentApproval(ledger, stage) {
   const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
   return pending.every(member => approval.payload.members.some(signed => signed.run === member.id && signed.expectedHead === member.ready.head
     && signed.checkedBase === member.ready.checkedBase && canonical(signed.reviewOverride ?? null) === canonical(member.ready.reviewOverride ?? null))) ? approval : null;
+}
+
+// —— 泳道台账（共享多仓泳道由交付自己登记、回收） ——
+// LaneBinding v1：后端与客户端按同一份契约实现，字段与类型逐字一致，不认识的键一律拒收。
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const isSha = value => typeof value === 'string' && SHA.test(value);
+const BINDING_KEYS = ['v', 'ownerRunId', 'attemptId', 'backendProjectId', 'backendCommit', 'heads', 'machine', 'space', 'spaceName', 'network', 'planDigest', 'host'];
+// 合法返回 null，否则一句原因。
+export function laneBindingProblem(binding) {
+  if (!isObject(binding)) return 'LaneBinding 须为对象';
+  const extra = Object.keys(binding).find(key => !BINDING_KEYS.includes(key));
+  if (extra !== undefined) return `LaneBinding 有不认识的字段 ${extra}`;
+  if (binding.v !== 1) return 'LaneBinding.v 须为 1';
+  for (const key of ['ownerRunId', 'attemptId', 'backendProjectId', 'machine']) if (typeof binding[key] !== 'string' || !UUID.test(binding[key])) return `${key} 须为小写 UUID`;
+  if (!isSha(binding.backendCommit)) return 'backendCommit 须为 40 位小写十六进制';
+  if (!Array.isArray(binding.heads) || !binding.heads.length) return 'heads 须为非空数组';
+  for (const head of binding.heads) {
+    if (!isObject(head) || Object.keys(head).some(key => key !== 'repo' && key !== 'commit')) return 'heads 每项须为 { repo, commit }';
+    if (!isText(head.repo)) return 'heads 的 repo 须为非空字符串';
+    if (!isSha(head.commit)) return `heads 的 ${head.repo} commit 须为 40 位小写十六进制`;
+  }
+  if (!unique(binding.heads.map(head => head.repo))) return 'heads 的仓库不能重复';
+  for (const key of ['space', 'planDigest']) if (!isText(binding[key])) return `${key} 须为非空字符串`;
+  for (const key of ['spaceName', 'network', 'host']) if (binding[key] !== undefined && !isText(binding[key])) return `${key} 出现时须为非空字符串`;
+  return null;
+}
+const lanesOf = ledger => ledger.lanes ??= [];
+// state：active | reclaim-pending | reclaimed | reconcile。以下函数原地改台账（调用方 save），登记与回收结果不通过不改动。
+const newReclaim = () => ({ attempts: 0, lastError: null, at: null, run: null, instanceReclaimed: false, spaceDeleted: false, spaceDeletionPending: false });
+// 登记一条泳道：attemptId 不能重复（重验、换 head、退回修改都要换新 attemptId），ownerRunId 须是本交付；同一阶段原来 active 的泳道转为 reclaim-pending。返回 { lane } 或 { error }。
+export function registerLane(ledger, binding, stageId) {
+  const problem = laneBindingProblem(binding);
+  if (problem) return { error: problem };
+  if (binding.ownerRunId !== ledger.deliveryId) return { error: `ownerRunId ${binding.ownerRunId} 不是本交付 ${ledger.deliveryId}` };
+  if (!isText(stageId)) return { error: 'stageId 须为非空字符串' };
+  if (lanesOf(ledger).some(lane => lane.binding?.attemptId === binding.attemptId)) return { error: `attemptId ${binding.attemptId} 已登记过：重验、换 head、退回修改都要换新的 attemptId` };
+  for (const lane of ledger.lanes) if (lane.stageId === stageId && lane.state === 'active') lane.state = 'reclaim-pending';
+  const lane = { binding, stageId, state: 'active', registeredAt: new Date().toISOString(), reclaim: newReclaim() };
+  ledger.lanes.push(lane);
+  return { lane };
+}
+// 把 active 的泳道转为待回收（设备验收 yes/no、阶段结束、放弃）：给 stageId 只动那个阶段，否则全部。reason 记在泳道上。返回转出的泳道。
+export function releaseLanes(ledger, { stageId, reason }) {
+  const released = lanesOf(ledger).filter(lane => lane.state === 'active' && (stageId === undefined || lane.stageId === stageId));
+  for (const lane of released) Object.assign(lane, { state: 'reclaim-pending', releaseReason: reason });
+  return released;
+}
+// 下一条要回收的泳道与 reclaim 的调用参数。binding 缺失或不合法的泳道标 reconcile 交人工，绝不按成员 ID 或猜出来的 UUID 去删。没有就是 null。
+export function nextReclaim(ledger) {
+  for (const lane of lanesOf(ledger)) if ((lane.state === 'active' || lane.state === 'reclaim-pending') && laneBindingProblem(lane.binding)) lane.state = 'reconcile';
+  const lane = ledger.lanes.find(l => l.state === 'reclaim-pending');
+  if (!lane) return null;
+  const { backendProjectId, backendCommit, host, attemptId, ownerRunId } = lane.binding;
+  return { lane, project: backendProjectId, commit: backendCommit, inputs: { ...host ? { host } : {}, run: attemptId, ownerRunId, strict: true } };
+}
+// 记一次回收结果 { ok, error?, run?, instanceReclaimed?, spaceDeleted?, spaceDeletionPending? }：成功才转 reclaimed，空间删除照实写（待删时不算已删）；
+// 失败或不可达保持 reclaim-pending、attempts+1、记 lastError，之后可重试，绝不静默标成已收。返回 { lane } 或 { error }。
+export function recordReclaim(ledger, attemptId, outcome) {
+  const lane = lanesOf(ledger).find(l => l.binding?.attemptId === attemptId);
+  if (!lane) return { error: `没有泳道 ${attemptId}` };
+  if (lane.state !== 'reclaim-pending') return { error: `泳道 ${attemptId} 不在待回收（${lane.state}）` };
+  const at = outcome.at ?? new Date().toISOString(), run = outcome.run ?? null;
+  if (outcome.ok === true) {
+    const pending = outcome.spaceDeletionPending === true;
+    lane.state = 'reclaimed';
+    Object.assign(lane.reclaim, { at, run, instanceReclaimed: outcome.instanceReclaimed === true, spaceDeleted: outcome.spaceDeleted === true && !pending, spaceDeletionPending: pending });
+  } else Object.assign(lane.reclaim, { attempts: lane.reclaim.attempts + 1, lastError: isText(outcome.error) ? outcome.error : '回收失败（没有给出原因）', at, run });
+  return { lane };
 }
 
 // —— 成员凭据 ——
@@ -195,7 +273,7 @@ export function parseRegistration(note) {
 
 // —— 台账 ——
 export const newLedger = (deliveryId, entryProjectId = null, checkoutId = null) => ({ v: 2, deliveryId, checkoutId, entryProjectId, revision: 0, cursor: 0,
-  state: 'collecting', stages: [], members: [], optionMap: {}, inputMap: {}, approvals: [] });
+  state: 'collecting', stages: [], members: [], optionMap: {}, inputMap: {}, approvals: [], lanes: [] });
 // 同目录临时文件写满全部字节（writeSync 可能短写，按返回的字节数接着写）、fsync、rename，再 fsync 目录：崩溃后要么是旧台账、要么是新台账。
 // 写入、fsync、关闭、rename 任一步失败都关掉文件、删掉临时文件再抛出原错，原台账不动。
 export function saveAtomic(path, value) {

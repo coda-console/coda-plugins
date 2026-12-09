@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { command, output as write, ownEnv } from './shared.mjs';
-import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem,
+import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem, reclaimByDelivery,
   parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID;
@@ -291,9 +291,11 @@ function npmTime(after) {
 }
 
 // 重签落定：没勾的未执行动作记为跳过，批准写进台账，接着运行。
-function settleRebind(member, picked) {
+function settleRebind(member, chosen) {
   const { rebind } = member, ran = member.selected.filter(h => h.state === 'succeeded'), left = member.selected.filter(h => h.state !== 'succeeded');
-  const dropped = left.filter(h => !picked.some(p => p.workflow === h.workflow)).map(h => ({ ...h, state: 'skipped', reason: '绑定变化后重签时没有勾选' }));
+  const taken = h => reclaimByDelivery(ledger, member, h.workflow), picked = chosen.filter(h => !taken(h));
+  const dropped = left.filter(h => taken(h) || !picked.some(p => p.workflow === h.workflow))
+    .map(h => ({ ...h, state: 'skipped', reason: taken(h) ? '由交付统一回收' : '绑定变化后重签时没有勾选' }));
   const payload = { deliveryId: runId, revision: ledger.revision, member: member.id, mergeOid: member.merge.oid, optionsDigest: rebind.optionsDigest, selected: picked };
   ledger.approvals.push({ kind: 'hooks', revision: ledger.revision, stage: member.stage, payload, payloadDigest: digestOf(payload), at: now() });
   Object.assign(member, { offered: rebind.offered, optionsDigest: rebind.optionsDigest, selected: [...ran, ...dropped, ...picked.map(hook => ({ ...hook, state: 'pending' }))] });
@@ -680,6 +682,8 @@ switch (action) {
       output('repo', member.ready.repo);
       break;
     }
+    // 成员所在阶段的泳道由本交付统一回收：旧签署里留着的 preview-lane-reclaim 不执行。
+    for (const h of member.selected ?? []) if (h.state === 'pending' && reclaimByDelivery(ledger, member, h.workflow)) Object.assign(h, { state: 'skipped', reason: '由交付统一回收' });
     const hook = firstPending(member);
     if (hook) {
       // 这一项正要交给 run-workflows：记下它，失败时认得出是哪一项。
@@ -692,7 +696,7 @@ switch (action) {
       output('commit', member.merge.oid);
       output('only', JSON.stringify([hook.workflow]));
       output('expected', member.optionsDigest);
-      output('inputs', JSON.stringify(hookInputs(member, hook)));
+      output('inputs', JSON.stringify(hookInputs(member, hook, ledger)));
       break;
     }
     member.status = 'done';
@@ -754,11 +758,12 @@ switch (action) {
     const { optionMap, inputMap } = cardOptions(ledger, [index], () => offered);
     Object.assign(ledger, { state: 'hooks-approval', optionMap, inputMap });
     save(ledger);
-    const left = member.selected.filter(h => h.state !== 'succeeded'), ran = member.selected.filter(h => h.state === 'succeeded');
+    const left = member.selected.filter(h => h.state !== 'succeeded' && !reclaimByDelivery(ledger, member, h.workflow)), ran = member.selected.filter(h => h.state === 'succeeded');
+    const offeredText = list => list.filter(o => !reclaimByDelivery(ledger, member, o.id)).map(o => o.id).join('、') || '无';
     output('route', 'reapprove');
     output('body', [`**${member.name}** 已合并为 ${member.merge.oid}，但合并后流程的绑定变了（binding_conflict），未执行的动作要重新签署；不会重新合并。`,
       `签署时：${member.optionsDigest}，现在：${env.DIGEST}`,
-      `签署时提供：${member.offered.map(o => o.id).join('、') || '无'}`, `现在提供：${offered.map(o => o.id).join('、') || '无'}`,
+      `签署时提供：${offeredText(member.offered)}`, `现在提供：${offeredText(offered)}`,
       `已执行（保留）：${ran.map(h => h.workflow).join('、') || '无'}`, `待重签：${left.map(h => h.workflow).join('、') || '无'}`].join('\n'));
     break;
   }
@@ -767,7 +772,7 @@ switch (action) {
     const member = cursorMember(), ids = Object.keys(ledger.optionMap), k = openPage(ids, member.rebind.pages);
     if (k < 0) {
       output('route', 'card');
-      output('body', `重签的合并后动作清单（批准后才运行）：${hooksText(fromPages(member.rebind.pages)[member.id] ?? [])}`);
+      output('body', `重签的合并后动作清单（批准后才运行）：${hooksText((fromPages(member.rebind.pages)[member.id] ?? []).filter(h => !reclaimByDelivery(ledger, member, h.workflow)))}`);
       break;
     }
     const page = pageIds(ids, k);

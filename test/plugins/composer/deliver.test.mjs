@@ -134,6 +134,7 @@ console.log(found);`);
   const answerSync = value => { localSync = value; };
   const answer = (action, value, extra = {}) => run(action, { RESPONSE: JSON.stringify(value), ...extra }).outputs;
   const ledger = () => JSON.parse(readFileSync(join(artifacts, 'deliver.json'), 'utf8'));
+  const setLedger = change => { const value = ledger(); change(value); writeFileSync(join(artifacts, 'deliver.json'), JSON.stringify(value)); };
   const calls = () => readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   // 一个成员：运行记录与开着的 PR。
   const add = (memberReady, finishedAt) => { files.runs[memberReady.runId] = record(memberReady, finishedAt); files.prs[memberReady.pr.url] = prOf(memberReady); return memberReady; };
@@ -150,7 +151,7 @@ console.log(found);`);
     return run('sign-card').outputs;
   };
   run('init', { TITLE: '跨仓需求', GOAL: '目标' });
-  return { root, artifacts, files, env, run, answer, ledger, calls, add, discover, register, sign, answerSync };
+  return { root, artifacts, files, env, run, answer, ledger, setLedger, calls, add, discover, register, sign, answerSync };
 }
 
 // —— 1. 环境发现与非环境降级 ——
@@ -296,7 +297,7 @@ test('simple 与 develop 双入口登记：核对本机运行、delivery、停�
   const registered = f.register(`${simple.runId}\ncoda://workflow-runs/${develop.runId}`);
   assert.equal(registered.route, 'sign');
   const l = f.ledger();
-  assert.deepEqual(Object.keys(l).sort(), ['approvals', 'checkoutId', 'cursor', 'deliveryId', 'entryProjectId', 'inputMap', 'members', 'optionMap', 'revision', 'stages', 'state', 'v']);
+  assert.deepEqual(Object.keys(l).sort(), ['approvals', 'checkoutId', 'cursor', 'deliveryId', 'entryProjectId', 'inputMap', 'lanes', 'members', 'optionMap', 'revision', 'stages', 'state', 'v']);
   assert.deepEqual([l.v, l.revision, l.state, l.stages.length], [2, 1, 'signing', 1]);
   assert.deepEqual(l.members.map(m => [m.id, m.name, m.ready.source]), [['simple-1', 'coda', 'simple'], ['develop-1', 'ui', 'develop']]);
   assert.equal(f.run('acceptance-heads').outputs.text, `github.com/acme/coda ${sha('a')}\ngithub.com/acme/ui ${sha('c')}`);
@@ -421,11 +422,13 @@ test('本阶段两仓合计超过 12 项：按每页 12 项分页配置（缺字
 });
 
 // —— 4. 台账 v2、逐仓合并与漂移 ——
-function approvedTwo(t, { hooks = {}, inputs = {} } = {}) {
+// lanes：登记之后、签署之前往台账写入的泳道记录（l => 数组）；返回 undefined 是把 lanes 字段删掉（旧台账）。
+function approvedTwo(t, { hooks = {}, inputs = {}, lanes = null } = {}) {
   const f = fixture(t);
   f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));
   const a = f.add(ready('simple-1')), b = f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') }));
   f.register(`${a.runId}\n${b.runId}`);
+  if (lanes) f.setLedger(l => { const value = lanes(l); if (value === undefined) delete l.lanes; else l.lanes = value; });
   f.sign({ [a.runId]: hooks[a.runId] ?? [joiner('deploy', '部署')], [b.runId]: hooks[b.runId] ?? [joiner('deploy', '部署'), joiner('preview-lane-reclaim', '回收', [{ id: 'run', label: '运行' }])] });
   const options = Object.fromEntries(Object.keys(f.ledger().optionMap).map(id => [id, true]));
   assert.equal(f.answer('approval', { choice: 'approve', options, inputs }, { MODE: 'options' }).route, 'merge');
@@ -783,6 +786,133 @@ test('run-workflows 在真实 merge.oid 上带 expectedOptions；只给 develop 
   assert.match(summary, /coda\*\* https:\/\/github\.com\/acme\/coda\/pull\/1 → m1m1/);
   assert.match(summary, /preview-lane-reclaim：已运行/);
   assert.match(summary, /acknowledge-merged/);
+});
+
+// —— 6b. 父交付管理共享泳道：成员的 preview-lane-reclaim 不再由成员自己回收 ——
+const UUID = seed => `${seed.repeat(8)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(12)}`;
+const laneIn = (stageId, over = {}) => ({ binding: { v: 1, ownerRunId: UUID('1'), attemptId: UUID('2'), backendProjectId: UUID('3'), backendCommit: sha('d'),
+  heads: [{ repo: 'github.com/acme/ui', commit: sha('c') }], machine: UUID('4'), space: 'space-1', planDigest: DIGEST('9') }, stageId, state: 'active', registeredAt: '2026-01-01T00:00:00.000Z',
+  reclaim: { attempts: 0, lastError: null, at: null, run: null, instanceReclaimed: false, spaceDeleted: false, spaceDeletionPending: false }, ...over });
+const RUN_INPUT = [{ id: 'run', label: '运行' }];
+
+test('台账登记了父管理泳道：develop 成员的 preview-lane-reclaim 不上卡、不进映射、不注入成员 runId、不执行；offered 与 optionsDigest 不动，其余选项 ID 沿用原下标', t => {
+  const { f } = approvedTwo(t, { lanes: l => [laneIn(l.stages[0].id)], inputs: { i_1_1_0: 'prod-42' },
+    hooks: { 'develop-1': [joiner('preview-lane-reclaim', '回收', RUN_INPUT), joiner('deploy', '部署', RUN_INPUT)] } });
+  const l = f.ledger();
+  assert.deepEqual(cardOptions(l, [1]).options.map(o => o.id), ['o_1_1'], '卡上只有 deploy，不重新编号');
+  assert.deepEqual(cardOptions(l, [1], member => member.offered).options.map(o => o.id), ['o_1_1']);
+  assert.deepEqual(cardOptions(l, [1], () => [joiner('preview-lane-reclaim', '回收', RUN_INPUT), joiner('x', 'X')]).options.map(o => o.id), ['o_1_1'], 'hook-failed 重签卡也走它');
+  assert.deepEqual(l.optionMap, { o_0_0: ['simple-1', 'deploy'], o_1_1: ['develop-1', 'deploy'] });
+  assert.deepEqual(l.inputMap, { i_1_1_0: ['develop-1', 'deploy', 'run'] });
+  assert.deepEqual(l.members[1].offered.map(o => o.id), ['preview-lane-reclaim', 'deploy']);
+  assert.equal(l.members[1].optionsDigest, DIGEST('1'));
+  assert.deepEqual(l.members[1].selected.map(h => [h.workflow, h.inputs]), [['deploy', { run: 'prod-42' }]]);
+  assert.deepEqual(l.approvals[0].payload.members[1].selected, [{ workflow: 'deploy', inputs: { run: 'prod-42' } }]);
+  assert.deepEqual(hookInputs(l.members[1], { workflow: 'preview-lane-reclaim', inputs: { note: 'x' } }, l), { note: 'x' }, '不再注入成员 runId');
+  f.run('merge');
+  f.run('hook-next');
+  f.run('hook-done', { RUNS: '[]' });
+  f.run('hook-next');
+  f.run('merge');
+  const develop = f.run('hook-next').outputs;
+  assert.deepEqual([develop.hook, develop.only, develop.expected, JSON.parse(develop.inputs)], ['deploy', '["deploy"]', DIGEST('1'), { run: 'prod-42' }]);
+  f.run('hook-done', { RUNS: '[]' });
+  assert.equal(f.run('hook-next').outputs.route, 'done');
+  assert.deepEqual(f.ledger().members[1].selected.map(h => [h.workflow, h.state]), [['deploy', 'succeeded']]);
+});
+
+test('已签署的旧 selected 里有 preview-lane-reclaim、成员后来成了父管理：执行时跳过并记「由交付统一回收」', t => {
+  const { f } = approvedTwo(t);
+  assert.deepEqual(f.ledger().members[1].selected.map(h => h.workflow), ['deploy', 'preview-lane-reclaim']);
+  f.setLedger(l => Object.assign(l, { lanes: [laneIn(l.stages[0].id, { state: 'reclaim-pending' })] }));
+  f.run('merge');
+  f.run('hook-next');
+  f.run('hook-done', { RUNS: '[]' });
+  f.run('hook-next');
+  f.run('merge');
+  assert.equal(f.run('hook-next').outputs.hook, 'deploy');
+  f.run('hook-done', { RUNS: '[]' });
+  assert.equal(f.run('hook-next').outputs.route, 'done');
+  const reclaim = f.ledger().members[1].selected.find(h => h.workflow === 'preview-lane-reclaim');
+  assert.deepEqual([reclaim.state, reclaim.reason], ['skipped', '由交付统一回收']);
+});
+
+test('台账没有父管理泳道（旧台账没有 lanes、或登记的泳道属于别的阶段）：行为不变，仍注入成员 runId、卡上仍有 reclaim', t => {
+  for (const [hasLanes, lanes] of [[false, () => undefined], [true, () => []], [true, l => [laneIn(`${l.stages[0].id}-other`)]]]) {
+    const { f } = approvedTwo(t, { lanes });
+    const l = f.ledger();
+    assert.equal('lanes' in l, hasLanes, '旧台账确实没有 lanes 字段');
+    assert.deepEqual(cardOptions(l, [1]).options.map(o => o.id), ['o_1_0', 'o_1_1']);
+    assert.deepEqual(l.optionMap, { o_0_0: ['simple-1', 'deploy'], o_1_0: ['develop-1', 'deploy'], o_1_1: ['develop-1', 'preview-lane-reclaim'] });
+    assert.deepEqual(hookInputs(l.members[1], { workflow: 'preview-lane-reclaim', inputs: { note: 'x' } }, l), { run: 'develop-1', note: 'x' });
+    f.run('merge');
+    f.run('hook-next');
+    f.run('hook-done', { RUNS: '[]' });
+    f.run('hook-next');
+    f.run('merge');
+    f.run('hook-next');
+    f.run('hook-done', { RUNS: '[]' });
+    const reclaim = f.run('hook-next').outputs;
+    assert.deepEqual([reclaim.only, JSON.parse(reclaim.inputs)], ['["preview-lane-reclaim"]', { run: 'develop-1' }]);
+    assert.equal('lanes' in f.ledger(), hasLanes, '整个流程里没有凭空补出 lanes');
+  }
+});
+
+test('合并后重签（binding_conflict）：已被父交付接管的 preview-lane-reclaim 不进「待重签」「提供」正文、重签卡、签署内容与执行队列', t => {
+  const { f } = approvedTwo(t);
+  assert.deepEqual(f.ledger().members[1].selected.map(h => h.workflow), ['deploy', 'preview-lane-reclaim'], '旧签署同时含部署和回收');
+  f.setLedger(l => Object.assign(l, { lanes: [laneIn(l.stages[0].id, { state: 'reclaim-pending' })] }));
+  f.run('merge');
+  f.run('hook-next');
+  f.run('hook-done', { RUNS: '[]' });
+  f.run('hook-next');
+  f.run('merge');
+  assert.equal(f.run('hook-next').outputs.hook, 'deploy');
+  assert.deepEqual(f.ledger().members[1].selected.map(h => [h.workflow, h.state, h.reason]), [['deploy', 'pending', undefined], ['preview-lane-reclaim', 'skipped', '由交付统一回收']]);
+  f.files.history['run-hook'] = BINDING;
+  assert.equal(f.run('hook-error').outputs.route, 'rebind');
+  const offered = [joiner('preview-lane-reclaim', '回收', RUN_INPUT), joiner('deploy', '部署')];
+  const conflict = f.run('hook-failed', { LIST: JSON.stringify(offered), DIGEST: DIGEST('9') }).outputs;
+  assert.equal(conflict.route, 'reapprove');
+  assert.match(conflict.body, /待重签：deploy$/);
+  assert.match(conflict.body, /签署时提供：deploy\n/, '签署时的 offered 也不列回收');
+  assert.match(conflict.body, /现在提供：deploy\n/);
+  assert.doesNotMatch(conflict.body, /preview-lane-reclaim/);
+  assert.deepEqual(JSON.parse(f.run('rebind-next').outputs.options).map(o => o.id), ['o_1_1'], '重签卡不含回收，选项 ID 沿用原下标');
+  assert.deepEqual(f.ledger().optionMap, { o_1_1: ['develop-1', 'deploy'] });
+  assert.equal(f.answer('rebind', { choice: 'approve', options: { o_1_0: true, o_1_1: true } }, { PAGE: '0' }).route, 'next');
+  const l = f.ledger();
+  assert.deepEqual(l.approvals.at(-1).payload.selected, [{ workflow: 'deploy', inputs: {} }]);
+  assert.deepEqual(l.members[1].selected.map(h => [h.workflow, h.state, h.reason]), [['preview-lane-reclaim', 'skipped', '由交付统一回收'], ['deploy', 'pending', undefined]]);
+  const next = f.run('hook-next').outputs;
+  assert.deepEqual([next.only, next.expected, next.inputs], ['["deploy"]', DIGEST('9'), '{}']);
+  f.run('hook-done', { RUNS: '[]' });
+  assert.equal(f.run('hook-next').outputs.route, 'done');
+});
+
+test('合并后重签超过 12 项：冻结清单与最终批准不含已被父交付接管的回收', t => {
+  const { f } = approvedTwo(t);
+  f.setLedger(l => Object.assign(l, { lanes: [laneIn(l.stages[0].id)] }));
+  f.run('merge');
+  f.run('hook-next');
+  f.run('hook-done', { RUNS: '[]' });
+  f.run('hook-next');
+  f.run('merge');
+  f.run('hook-next');
+  f.files.history['run-hook'] = BINDING;
+  f.run('hook-error');
+  const offered = [joiner('preview-lane-reclaim', '回收', RUN_INPUT), ...many(13)];
+  assert.equal(f.run('hook-failed', { LIST: JSON.stringify(offered), DIGEST: DIGEST('9') }).outputs.route, 'reapprove');
+  assert.equal(Object.keys(f.ledger().optionMap).length, 13, '13 个候选项，回收不占位');
+  const rebind = (page, options) => f.answer('rebind', { choice: 'approve', options }, { PAGE: page }).route;
+  assert.equal(rebind('0', { o_1_2: true }), 'page');
+  assert.equal(rebind('1', { o_1_13: true }), 'page');
+  const final = f.run('rebind-next').outputs;
+  assert.deepEqual([final.route, /preview-lane-reclaim/.test(final.body)], ['card', false]);
+  assert.equal(f.answer('rebind-final', { choice: 'approve' }).route, 'next');
+  const l = f.ledger();
+  assert.deepEqual(l.approvals.at(-1).payload.selected.map(h => h.workflow), ['flow-1', 'flow-12']);
+  assert.ok(!l.members[1].selected.some(h => h.workflow === 'preview-lane-reclaim' && h.state === 'pending'));
 });
 
 // —— 7. 挂点失败：先落盘原始错误与子运行，再判 binding_conflict ——

@@ -1,0 +1,137 @@
+// 泳道台账与父管理判定（deliver-lib 的纯函数）：LaneBinding v1 校验、登记、释放、回收重试、旧台账兼容。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { cardOptions, decodeAnswer, hookInputs, laneBindingProblem, laneManaged, newLedger, nextReclaim, recordReclaim, registerLane, releaseLanes }
+  from '../../../plugins/composer/scripts/deliver-lib.mjs';
+
+const sha = seed => seed.repeat(40).slice(0, 40);
+const uuid = seed => `${seed.repeat(8)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(12)}`;
+const OWNER = uuid('1');
+const binding = (over = {}) => ({ v: 1, ownerRunId: OWNER, attemptId: uuid('2'), backendProjectId: uuid('3'), backendCommit: sha('d'),
+  heads: [{ repo: 'github.com/acme/ui', commit: sha('c') }, { repo: 'github.com/acme/coda', commit: sha('a') }], machine: uuid('4'), space: 'space-1', planDigest: 'sha256:x', ...over });
+const ledgerWith = () => Object.assign(newLedger(OWNER), { stages: [{ id: '1.0', members: ['develop-1'] }, { id: '1.1', members: ['simple-1'] }] });
+
+test('LaneBinding v1：合法返回 null；字段、类型、可选字段与不认识的键逐条拒收', () => {
+  assert.equal(laneBindingProblem(binding()), null);
+  assert.equal(laneBindingProblem(binding({ spaceName: '空间', network: 'net', host: 'mac-1' })), null);
+  for (const [why, bad] of [
+    ['不是对象', null], ['数组', []], ['v 不是 1', binding({ v: 2 })], ['多余的键', binding({ extra: 1 })], ['空字符串键', binding({ '': 1 })],
+    ['ownerRunId 不是 UUID', binding({ ownerRunId: 'deliver-1' })], ['UUID 大写', binding({ attemptId: uuid('a').toUpperCase() })],
+    ['attemptId 缺失', Object.fromEntries(Object.entries(binding()).filter(([key]) => key !== 'attemptId'))],
+    ['backendProjectId 不是 UUID', binding({ backendProjectId: 'p-1' })], ['machine 不是 UUID', binding({ machine: 3 })],
+    ['SHA 短', binding({ backendCommit: 'abc' })], ['SHA 大写', binding({ backendCommit: sha('A') })],
+    ['heads 空', binding({ heads: [] })], ['heads 不是数组', binding({ heads: {} })],
+    ['heads 项多余键', binding({ heads: [{ repo: 'r', commit: sha('a'), extra: 1 }] })],
+    ['heads 仓库重复', binding({ heads: [{ repo: 'r', commit: sha('a') }, { repo: 'r', commit: sha('b') }] })],
+    ['heads 的 commit 非法', binding({ heads: [{ repo: 'r', commit: 'zz' }] })], ['heads 的 repo 为空', binding({ heads: [{ repo: ' ', commit: sha('a') }] })],
+    ['space 为空', binding({ space: '' })], ['planDigest 不是字符串', binding({ planDigest: 1 })],
+    ['可选 spaceName 为空', binding({ spaceName: '' })], ['可选 network 不是字符串', binding({ network: 1 })], ['可选 host 为空白', binding({ host: '  ' })],
+  ]) assert.equal(typeof laneBindingProblem(bad), 'string', why);
+});
+
+test('registerLane：校验 binding 与属主、attemptId 不能重复；同阶段原 active 转 reclaim-pending；别的阶段不动', () => {
+  const ledger = ledgerWith();
+  assert.match(registerLane(ledger, binding({ extra: 1 }), '1.0').error, /不认识的字段/);
+  assert.match(registerLane(ledger, binding({ ownerRunId: uuid('9') }), '1.0').error, /不是本交付/);
+  assert.match(registerLane(ledger, binding({ '': 1 }), '1.0').error, /不认识的字段/, '键为空字符串也拒收');
+  assert.deepEqual(ledger.lanes, [], '拒绝的不登记');
+  const first = registerLane(ledger, binding(), '1.0').lane;
+  assert.deepEqual([first.state, first.stageId, first.reclaim], ['active', '1.0', { attempts: 0, lastError: null, at: null, run: null, instanceReclaimed: false, spaceDeleted: false, spaceDeletionPending: false }]);
+  assert.match(registerLane(ledger, binding(), '1.0').error, /已登记过/, '重验、换 head、退回修改都要换新 attemptId');
+  assert.match(registerLane(ledger, binding({ heads: [{ repo: 'x', commit: sha('e') }] }), '1.1').error, /已登记过/, '换 stage 也不行');
+  const other = registerLane(ledger, binding({ attemptId: uuid('5') }), '1.1').lane;
+  const second = registerLane(ledger, binding({ attemptId: uuid('6') }), '1.0').lane;
+  assert.deepEqual(ledger.lanes.map(l => l.state), ['reclaim-pending', 'active', 'active']);
+  assert.deepEqual([other.state, second.state], ['active', 'active']);
+});
+
+test('releaseLanes：只把 active 转 reclaim-pending；带 stageId 只动那个阶段', () => {
+  const ledger = ledgerWith();
+  registerLane(ledger, binding(), '1.0');
+  registerLane(ledger, binding({ attemptId: uuid('5') }), '1.1');
+  assert.equal(releaseLanes(ledger, { stageId: '1.0', reason: '设备验收通过' }).length, 1);
+  assert.deepEqual(ledger.lanes.map(l => l.state), ['reclaim-pending', 'active']);
+  assert.equal(releaseLanes(ledger, { stageId: '1.0', reason: '再来一次' }).length, 0);
+  assert.equal(releaseLanes(ledger, { reason: '放弃' }).length, 1);
+  assert.deepEqual(ledger.lanes.map(l => l.state), ['reclaim-pending', 'reclaim-pending']);
+});
+
+test('nextReclaim：给出 reclaim 调用参数（host 有才给、strict 是布尔 true）；没有待收返回 null', () => {
+  const ledger = ledgerWith();
+  assert.equal(nextReclaim(ledger), null);
+  registerLane(ledger, binding(), '1.0');
+  assert.equal(nextReclaim(ledger), null, 'active 的不收');
+  releaseLanes(ledger, { reason: '阶段结束' });
+  const next = nextReclaim(ledger);
+  assert.deepEqual([next.lane, next.project, next.commit, next.inputs], [ledger.lanes[0], uuid('3'), sha('d'), { run: uuid('2'), ownerRunId: OWNER, strict: true }]);
+  assert.equal(next.inputs.strict, true);
+  assert.equal('host' in next.inputs, false);
+  const hosted = ledgerWith();
+  registerLane(hosted, binding({ host: 'mac-1' }), '1.0');
+  releaseLanes(hosted, { reason: '阶段结束' });
+  assert.deepEqual(nextReclaim(hosted).inputs, { host: 'mac-1', run: uuid('2'), ownerRunId: OWNER, strict: true });
+});
+
+test('recordReclaim：成功才 reclaimed 并照实记空间删除；失败或不可达保持待收、attempts+1、记 lastError，可重试；待删不伪装成已删', () => {
+  const ledger = ledgerWith();
+  registerLane(ledger, binding(), '1.0');
+  releaseLanes(ledger, { reason: '阶段结束' });
+  assert.match(recordReclaim(ledger, uuid('9'), { ok: true }).error, /没有泳道/);
+  for (const [n, outcome] of [[1, { ok: false, error: '宿主不可达' }], [2, { ok: false }], [3, { error: '没有 ok 字段按失败' }]]) {
+    const { lane } = recordReclaim(ledger, uuid('2'), { ...outcome, run: 'run-1', at: '2026-01-01T00:00:00.000Z' });
+    assert.deepEqual([lane.state, lane.reclaim.attempts, typeof lane.reclaim.lastError, lane.reclaim.instanceReclaimed], ['reclaim-pending', n, 'string', false], '失败不静默标成已收');
+    assert.equal(nextReclaim(ledger).lane, lane, '之后可以重试');
+  }
+  assert.equal(ledger.lanes[0].reclaim.lastError, '没有 ok 字段按失败');
+  const done = recordReclaim(ledger, uuid('2'), { ok: true, run: 'run-2', instanceReclaimed: true, spaceDeleted: true, spaceDeletionPending: true, at: '2026-01-02T00:00:00.000Z' }).lane;
+  assert.deepEqual([done.state, done.reclaim.instanceReclaimed, done.reclaim.spaceDeleted, done.reclaim.spaceDeletionPending, done.reclaim.run, done.reclaim.attempts],
+    ['reclaimed', true, false, true, 'run-2', 3], '空间待删：spaceDeleted 为 false、spaceDeletionPending 为 true');
+  assert.equal(nextReclaim(ledger), null);
+  assert.match(recordReclaim(ledger, uuid('2'), { ok: false, error: '迟到' }).error, /不在待回收/, '已收的不被迟到的失败改回');
+  const clean = ledgerWith();
+  registerLane(clean, binding(), '1.0');
+  releaseLanes(clean, { reason: '阶段结束' });
+  assert.deepEqual(recordReclaim(clean, uuid('2'), { ok: true, instanceReclaimed: true, spaceDeleted: true }).lane.reclaim,
+    { attempts: 0, lastError: null, at: clean.lanes[0].reclaim.at, run: null, instanceReclaimed: true, spaceDeleted: true, spaceDeletionPending: false });
+});
+
+test('binding 缺失或不合法的泳道标 reconcile：不被 nextReclaim 返回（绝不按成员 ID 或猜出来的 UUID 去删），仍算父管理', () => {
+  const ledger = ledgerWith();
+  ledger.lanes = [{ binding: null, stageId: '1.0', state: 'reclaim-pending', registeredAt: 'x', reclaim: {} },
+    { binding: { ...binding(), attemptId: 'develop-1' }, stageId: '1.1', state: 'active', registeredAt: 'x', reclaim: {} }];
+  ledger.lanes.push({ binding: JSON.parse(`{"v":1,"ownerRunId":"${OWNER}","attemptId":"${uuid('5')}","backendProjectId":"${uuid('3')}","backendCommit":"${sha('d')}",`
+    + `"heads":[{"repo":"r","commit":"${sha('a')}"}],"machine":"${uuid('4')}","space":"s","planDigest":"p","":1}`), stageId: '1.0', state: 'reclaim-pending', registeredAt: 'x', reclaim: {} });
+  assert.equal(nextReclaim(ledger), null);
+  assert.deepEqual(ledger.lanes.map(l => l.state), ['reconcile', 'reconcile', 'reconcile']);
+  assert.deepEqual([laneManaged(ledger, { stage: 0 }), laneManaged(ledger, { stage: 1 })], [true, true]);
+});
+
+test('laneManaged：成员所在阶段登记过任何泳道（不论状态）才算；旧台账没有 lanes 按没有；没有阶段的成员不算', () => {
+  const ledger = ledgerWith();
+  assert.equal(laneManaged(ledger, { stage: 0 }), false);
+  delete ledger.lanes;
+  assert.equal(laneManaged(ledger, { stage: 0 }), false, '旧台账没有 lanes');
+  assert.deepEqual(nextReclaim(ledger), null);
+  registerLane(ledger, binding(), '1.0');
+  assert.equal(releaseLanes(ledger, { reason: '阶段结束' }).length, 1);
+  const done = recordReclaim(ledger, uuid('2'), { ok: true, instanceReclaimed: true, spaceDeleted: true });
+  assert.deepEqual([done.lane, done.lane.state, done.error], [ledger.lanes[0], 'reclaimed', undefined]);
+  assert.deepEqual([laneManaged(ledger, { stage: 0 }), laneManaged(ledger, { stage: 1 }), laneManaged(ledger, { stage: null })], [true, false, false]);
+  assert.deepEqual(newLedger('d').lanes, []);
+});
+
+test('父管理的 develop 成员：卡选项、答复解码都剔除 preview-lane-reclaim；simple 成员与别的挂点不受影响', () => {
+  const ledger = ledgerWith();
+  const reclaim = { id: 'preview-lane-reclaim', name: '回收', inputs: [{ id: 'run', label: '运行' }] }, deploy = { id: 'deploy', name: '部署' };
+  const develop = { id: 'develop-1', name: 'ui', stage: 0, offered: [reclaim, deploy], ready: { source: 'develop', repo: 'github.com/acme/ui', pr: { number: 7 }, runId: 'develop-1' } };
+  const simple = { id: 'simple-1', name: 'coda', stage: 1, offered: [reclaim, deploy], ready: { source: 'simple', repo: 'github.com/acme/coda', pr: { number: 1 }, runId: 'simple-1' } };
+  ledger.members = [develop, simple];
+  registerLane(ledger, binding(), '1.0');
+  const { options, optionMap } = cardOptions(ledger, [0, 1]);
+  assert.deepEqual(options.map(o => o.id), ['o_0_1', 'o_1_0', 'o_1_1']);
+  assert.deepEqual(Object.keys(optionMap), ['o_0_1', 'o_1_0', 'o_1_1']);
+  const stale = { o_0_0: ['develop-1', 'preview-lane-reclaim'], o_0_1: ['develop-1', 'deploy'] };
+  assert.deepEqual(decodeAnswer(ledger, { options: { o_0_0: true, o_0_1: true } }, stale, {}).picked, { 'develop-1': [{ workflow: 'deploy', inputs: {} }] });
+  assert.deepEqual(hookInputs(develop, { workflow: 'preview-lane-reclaim', inputs: {} }, ledger), {});
+  assert.deepEqual(hookInputs(develop, { workflow: 'preview-lane-reclaim', inputs: {} }), { run: 'develop-1' }, '不传台账是老行为');
+});
