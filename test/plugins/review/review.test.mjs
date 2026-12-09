@@ -289,7 +289,12 @@ test('pull request: every new version is reviewed, past three reworks the sessio
   // 已修改并推送：等新提交；带问题放行：先核对理由，空白回原卡，有理由从「带问题放行」出口结束评审。
   assert.equal(route('fix-how', { fix: { chose: { fixed: true } } }), 'fixing');
   assert.equal(route('fix-how', { fix: { chose: { release: true } } }), 'release-check');
-  assert.deepEqual(envs('release-check'), { ANSWER: '=fix', TOKEN: '=review.head + ":" + string(review.count)' });
+  assert.deepEqual(envs('release-check'), { ANSWER: '=fix', TOKEN: '=review.head + ":" + string(review.count)',
+    PR: '=if github.event.pull_request.html_url != null then github.event.pull_request.html_url else inputs.pr', HEAD: '=review.head', REWORKS: '=review.reworks', OPEN_LIST: '=review.openList' });
+  // 放行记录写回的 PR：自动的是事件里的 PR，手动发起的是参数里的。
+  assert.equal(evaluate(envs('release-check').PR.slice(1), { github: { event: { pull_request: { html_url: 'https://github.com/o/r/pull/7' } } }, inputs: { pr: 'x' } }).value, 'https://github.com/o/r/pull/7');
+  assert.equal(evaluate(envs('release-check').PR.slice(1), { github: { event: {} }, inputs: { pr: 'https://github.com/o/r/pull/8' } }).value, 'https://github.com/o/r/pull/8');
+  assert.ok(values('review').some(v => v.$type === 'coda:Output' && v.name === 'openList'));
   // 上次已带问题放行的提交（reviewing.head）交给评审：之后再推的提交（如合并前检查没过后修的）不算返工。
   assert.equal(evaluate(envs('review').RELEASED.slice(1), { reviewing: { overridden: true, head: 'h4' } }).value, 'h4');
   assert.equal(evaluate(envs('review').RELEASED.slice(1), { reviewing: { overridden: false, head: 'h4' } }).value, '');
@@ -318,10 +323,11 @@ test('pull request: every new version is reviewed, past three reworks the sessio
   assert.equal(evaluate(status, { reviewing: { overridden: true } }).value, '评审要求修改（主 Agent 带问题放行）：等你确认合并');
   assert.equal(evaluate(status, { reviewing: { overridden: false } }).value, '评审通过：等你批准合并');
   const top = /^\{\{(if reviewing\.overridden[\s\S]*?)\}\}\n/.exec(nodes.approve.documentation[0].text)[1];
-  const card = evaluate(top, { reviewing: { overridden: true, overrideReworks: 4, overrideReason: '只在少见路径' }, review: { findings: '- 漏了空值（`a.js`）' }, github: { event: { number: 7 } } }).value;
+  const card = evaluate(top, { reviewing: { overridden: true, overrideReworks: 4, overrideReason: '只在少见路径' }, review: { openList: '- abc-1 漏了空值（`a.js`）', findings: '截断了的长说明' }, github: { event: { number: 7 } } }).value;
   assert.match(card, /^\*\*⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 4 轮）\*\*/);
   assert.match(card, /\*\*主 Agent 的放行理由\*\*：\n只在少见路径/);
-  assert.match(card, /\*\*未关闭的必须修\*\*：\n- 漏了空值（`a\.js`）/);
+  assert.match(card, /\*\*未关闭的必须修\*\*：\n- abc-1 漏了空值（`a\.js`）/, '批准卡用逐条清单，不用截断过的 findings');
+  assert.doesNotMatch(card, /截断了的长说明/);
   assert.doesNotMatch(card, /评审通过|可以合并/);
   assert.equal(evaluate(top, { reviewing: { overridden: false }, github: { event: { number: 7 } } }).value, 'PR #7 可以合并。');
   assert.deepEqual(values('approve').filter(v => v.$type === 'coda:Choice').map(v => v.id), ['merge', 'send', 'close']);
@@ -337,7 +343,7 @@ test('release.mjs: a blank reason goes back to the card, a reason is trimmed; th
   const out = join(root, 'out'), release = fileURLToPath(new URL('../../../plugins/review/scripts/release.mjs', import.meta.url));
   const run = (answer, token = `${'a'.repeat(40)}:3`) => {
     writeFileSync(out, '');
-    const done = spawnSync(process.execPath, [release], { encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_OUTPUT: out, ANSWER: JSON.stringify(answer), TOKEN: token } });
+    const done = spawnSync(process.execPath, [release], { encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_OUTPUT: out, ANSWER: JSON.stringify(answer), TOKEN: token, RUNNER_TEMP: root } });
     assert.equal(done.status, 0, done.stderr);
     return Object.fromEntries([...readFileSync(out, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
   };
@@ -381,4 +387,91 @@ test('review.mjs counts a rework when the last review asked for changes and this
   // 上次要求修改、但主 Agent 已在那个提交上带问题放行（RELEASED），之后再推的提交（如合并前检查没过后修的）不是评审返工。
   assert.deepEqual(review({ changes: 'true', head: other, base: 'main', reworks: '3', count: '4' }, { RELEASED: other }), ['3', '5', 'true']);
   assert.deepEqual(review({ changes: 'true', head: other, base: 'main', reworks: '3', count: '4' }, { RELEASED: 'c'.repeat(40) }), ['4', '5', 'true'], '放行的是别的提交：照算');
+});
+
+test('release.mjs writes the release back to the pull request body between fixed markers: the author\'s text stays, a retry or a later release replaces the same block', t => {
+  const root = mkdtempSync(join(tmpdir(), 'review-release-pr-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin'), out = join(root, 'out'), bodyFile = join(root, 'body.md'), calls = join(root, 'calls');
+  mkdirSync(bin);
+  // gh：gh api --hostname <主机> repos/<仓库>/pulls/<编号> 读（--jq）就给出正文，PATCH --input 就把请求里的 body 存下来。
+  writeFileSync(join(bin, 'gh'), `#!${process.execPath}\n${String.raw`
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2), root = process.env.FIXTURE;
+appendFileSync(root + '/calls', JSON.stringify(args) + '\n');
+if (process.env.GH_FAIL) { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
+if (args.slice(0, 4).join(' ') !== 'api --hostname github.com repos/acme/app/pulls/7') process.exit(2);
+if (args[4] === '--jq') process.stdout.write(readFileSync(root + '/body.md', 'utf8') + '\n');
+else if (args[4] === '-X' && args[5] === 'PATCH' && args[6] === '--input') writeFileSync(root + '/body.md', JSON.parse(readFileSync(args[7], 'utf8')).body);
+else process.exit(3);
+`}`);
+  chmodSync(join(bin, 'gh'), 0o755);
+  const release = fileURLToPath(new URL('../../../plugins/review/scripts/release.mjs', import.meta.url));
+  const run = (note, extra = {}, code = 0) => {
+    writeFileSync(out, ''); writeFileSync(calls, '');
+    const done = spawnSync(process.execPath, [release], { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}`, FIXTURE: root, RUNNER_TEMP: root, GITHUB_OUTPUT: out,
+      ANSWER: JSON.stringify({ result: 'completed', choice: 'release', note }), TOKEN: 'h:3', PR: 'https://github.com/acme/app/pull/7', HEAD: 'a'.repeat(40), REWORKS: '4',
+      OPEN_LIST: '- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', ...extra } });
+    assert.equal(done.status, code, done.stderr);
+    return { stderr: done.stderr, calls: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)),
+      outputs: Object.fromEntries([...readFileSync(out, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value])) };
+  };
+  const author = '## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n';
+  writeFileSync(bodyFile, author);
+  const block = reason => ['<!-- coda:review-override -->', '### ⚠ 评审要求修改 · 主 Agent 带问题放行', `- **被评提交**：\`${'a'.repeat(40)}\``, '- **已返工**：4 轮',
+    '- **未关闭的必须修**：\n- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', `- **主 Agent 的放行理由**：\n${reason}`, '<!-- /coda:review-override -->'].join('\n');
+  const first = run(' 只影响少见路径\n已记 issue #9 ');
+  assert.equal(first.outputs.route, 'released');
+  assert.equal(readFileSync(bodyFile, 'utf8'), `## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n\n${block('> 只影响少见路径\n> 已记 issue #9')}`);
+  assert.deepEqual(first.calls.map(c => c.slice(4, 6)), [['--jq', '.body // ""'], ['-X', 'PATCH']], '只用 gh api 读写这个 PR，不用 gh pr edit');
+  // 重试（同一次放行再跑）：同一段原地替换，不叠第二段。
+  run(' 只影响少见路径\n已记 issue #9 ');
+  assert.equal(readFileSync(bodyFile, 'utf8').split('<!-- coda:review-override -->').length, 2);
+  // 作者之后在放行记录后面又写了东西；再次放行（新理由）：只替换那一段，前后的原文都在。
+  writeFileSync(bodyFile, `${readFileSync(bodyFile, 'utf8')}\n\n作者后来补的一段。`);
+  run('换了理由');
+  assert.equal(readFileSync(bodyFile, 'utf8'), `## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n\n${block('> 换了理由')}\n\n作者后来补的一段。`);
+  // 正文原来是空的：放行记录就是整个正文。
+  writeFileSync(bodyFile, '');
+  run('空正文');
+  assert.equal(readFileSync(bodyFile, 'utf8'), block('> 空正文'));
+  // 理由为空：不碰 PR；没给 PR 地址：不写回，照常放行；写不进去：这一步失败，不当作已放行。
+  writeFileSync(bodyFile, author);
+  assert.deepEqual([run('  ').calls, run('  ').outputs.route], [[], 'fix']);
+  assert.deepEqual([run('有理由', { PR: '' }).calls, run('有理由', { PR: '' }).outputs.route, readFileSync(bodyFile, 'utf8')], [[], 'released', author]);
+  const failed = run('有理由', { GH_FAIL: '1' }, 1);
+  assert.match(failed.stderr, /没能把放行记录写回 PR https:\/\/github\.com\/acme\/app\/pull\/7：HTTP 502: Bad Gateway/);
+  assert.deepEqual(failed.outputs, {});
+});
+
+test('review.mjs lists every open must in openList, number, title and place only: a first one with a very long detail does not push the second out', t => {
+  const root = mkdtempSync(join(tmpdir(), 'review-open-list-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin'), work = join(root, 'work'), outputs = join(root, 'outputs');
+  mkdirSync(bin); mkdirSync(work);
+  const stub = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+  stub('gh', 'exit 0');
+  const findings = [{ level: 'must', title: '第一条：长说明', location: 'a.js:1', detail: '很长'.repeat(2000) }, { level: 'must', title: '第二条：排在长意见后面', location: 'b.js:2', detail: '短' }];
+  writeFileSync(join(root, 'reply.txt'), ['```review', JSON.stringify({ findings }), '```'].join('\n'));
+  stub('coda-agent', `cat ${JSON.stringify(join(root, 'reply.txt'))}`);
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgSign=false', ...args], { cwd: work, encoding: 'utf8' }).stdout.trim();
+  git('init', '-q'); writeFileSync(join(work, 'a'), '1'); git('add', '.'); git('commit', '-qm', 'base');
+  const base = git('rev-parse', 'HEAD');
+  writeFileSync(join(work, 'a'), '2'); git('add', '.'); git('commit', '-qm', 'head');
+  const head = git('rev-parse', 'HEAD');
+  writeFileSync(outputs, '');
+  const done = spawnSync(process.execPath, [script], { cwd: work, encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root, GITHUB_OUTPUT: outputs,
+    REVIEWERS: JSON.stringify({ '*': { agent: 'codex' } }), PRINCIPLES: '[]',
+    PULL_REQUEST: JSON.stringify({ number: 1, html_url: 'https://github.com/acme/app/pull/1', head: { sha: head, ref: 'f' }, base: { sha: base, ref: 'main' } }) } });
+  assert.equal(done.status, 0, done.stderr);
+  const out = Object.fromEntries([...readFileSync(outputs, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
+  assert.ok(out.findings.length <= 3000 && !out.findings.includes('第二条'), '带说明的 findings 截断后第二条没了（这正是批准卡不再用它的原因）');
+  const prefix = head.slice(0, 12);
+  assert.equal(out.openList, `- ${prefix}-1 第一条：长说明（\`a.js:1\`）\n- ${prefix}-2 第二条：排在长意见后面（\`b.js:2\`）`);
+  // 批准卡渲染出来：两条都在，长说明不在卡上。
+  const source = readFileSync(new URL('../../../plugins/review/.coda/workflows/pull-request.bpmn', import.meta.url), 'utf8');
+  const top = /<userTask id="approve"[\s\S]*?<documentation>\{\{(if reviewing\.overridden[\s\S]*?)\}\}\n/.exec(source)[1];
+  const card = evaluate(top.replaceAll('&amp;', '&'), { reviewing: { overridden: true, overrideReworks: 3, overrideReason: '理由' }, review: out, github: { event: { number: 1 } } }).value;
+  assert.ok(card.includes(`- ${prefix}-2 第二条：排在长意见后面（\`b.js:2\`）`), card);
+  assert.doesNotMatch(card, /很长很长/);
 });

@@ -671,12 +671,19 @@ test('契约模式整体评审结论卡：选「回到进行中」写的「不�
   assert.equal(card(f, '修 #1\n- #2 不改：不影响用户', 'progress').route, 'progress');
   assert.deepEqual(declinedOf(f), { '#1': 'open', '#2': 'declined' });
   assert.equal(f.state().settled, undefined, '回到进行中不算继续验收');
-  // head 没变再提交验收：不重评，只剩 #1 没关，auto 为假。
+  // head 没变再提交验收：不重评；当前 head 上保存的评审还剩 #1 没关、又没有针对它的放行：照样出「整体评审结论」，不能绕过。
   ({ pr, plan } = round({}, false));
   assert.equal(plan(), 'false');
   let out = overall(pr);
-  assert.deepEqual([out.route, out.auto], ['accept', 'false']);
+  assert.deepEqual([out.route, out.auto], ['review', 'false']);
+  assert.match(out.review, /必须修 1 条：\n- #1 登录后停在空白页（app\.mjs:3）/);
+  assert.equal(card(f, '').route, 'review', '还有 #1：继续验收要理由');
+  assert.equal(card(f, '#1 先放行，下一版再看').route, 'continue');
+  assert.deepEqual(declinedOf(f), { '#1': 'open', '#2': 'declined' });
+  out = overall(pr);
+  assert.deepEqual([out.route, out.auto, out.overridden], ['accept', 'false', 'true']);
   assert.match(out.summary, /定了不改\n- #2 退出不清缓存：不影响用户（在 head [0-9a-f]{12} 上关掉）/);
+  assert.match(out.summary, /- #1 登录后停在空白页（app\.mjs:3）\n  - 主 Agent 的放行理由：#1 先放行，下一版再看/);
   // 评审是旧 head 的、这次没评成：备注里的「不改」不动旧 head 的评审；旧 head 上还开着的 #1 在新 head 上待复核，列在卡上，继续验收要另写理由。
   ({ pr, plan } = round());
   assert.equal(plan(), 'true');
@@ -1090,4 +1097,28 @@ test('契约模式：带问题合入的块 + 整体评审报了必须修、主 A
   assert.deepEqual([out.route, out.auto, out.overridden], ['accept', 'false', 'true'], '块的未关闭必须修没被压掉，不自动合并');
   assert.match(out.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行\n[\s\S]*块「块一」（运行 piece-1，已退回 3 轮）[\s\S]*漏了失败路径[\s\S]*只影响少见路径/);
   assert.doesNotMatch(out.summary, /### 背景：块评审曾带问题放行/);
+});
+
+
+test('契约开发同一提交重新验收（回到进行中、不改提交、不勾重评）：仍回到「整体评审结论」，按当前 head 保存的评审处理「#编号 不改」与放行理由，批准卡写明', t => {
+  const { f, round, overall } = contracted(t);
+  let { pr, plan } = round();
+  plan();
+  f.run('overall-reviewed', reviewed(MUSTS.slice(0, 2), { CONTRACT: f.contract }));
+  assert.equal(overall(pr).route, 'review');
+  assert.equal(card(f, '先回去看看', 'progress').route, 'progress');
+  ({ pr, plan } = round({}, false));
+  assert.equal(plan(), 'false', '同一 head 不重评');
+  const again = overall(pr);
+  assert.deepEqual([again.route, again.auto], ['review', 'false'], '不能直接 accept 跳过放行决定');
+  assert.match(again.review, /必须修 2 条：\n- #1 登录后停在空白页（app\.mjs:3）\n- #2 退出不清缓存/);
+  assert.equal(card(f, '#1 不改：边角').route, 'review', '#2 还开着，「#编号 不改」不算理由');
+  assert.deepEqual(declinedOf(f), { '#1': 'open', '#2': 'open' }, '没继续：什么都不记');
+  assert.equal(card(f, '#1 不改：边角\n#2 只在弱网出现，先放行').route, 'continue');
+  assert.deepEqual(declinedOf(f), { '#1': 'declined', '#2': 'open' });
+  assert.deepEqual([f.state().overallOverride.head, f.state().overallOverride.reason, f.state().overallOverride.openFindings.map(m => m.id)], [f.state().head, '#2 只在弱网出现，先放行', ['#2']]);
+  const out = overall(pr);
+  assert.deepEqual([out.route, out.auto, out.overridden], ['accept', 'false', 'true']);
+  assert.match(out.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行\n[\s\S]*- #2 退出不清缓存\n  - 主 Agent 的放行理由：#2 只在弱网出现，先放行/);
+  assert.match(out.summary, /定了不改\n- #1 登录后停在空白页（app\.mjs:3）：边角/);
 });

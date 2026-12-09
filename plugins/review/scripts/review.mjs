@@ -279,7 +279,12 @@ if (pr) {
   // A new `must` is numbered on from the highest number this head's findings already have: reviewed again on the same commit,
   // an upheld old one keeps its id and no new one takes it.
   const prefix = `${head.slice(0, 12)}-`, taken = Math.max(0, ...left.filter(f => f.id?.startsWith(prefix)).map(f => Number(f.id.slice(prefix.length))));
-  output('open', JSON.stringify([...upheld, ...findings.filter(f => f.level === 'must').map((f, i) => ({ id: `${prefix}${taken + i + 1}`, ...f }))]));
+  const opened = [...upheld, ...findings.filter(f => f.level === 'must').map((f, i) => ({ id: `${prefix}${taken + i + 1}`, ...f }))];
+  output('open', JSON.stringify(opened));
+  // Every `must` still open, one line each with only its number, title and place (`findings` above is cut at 3000 characters with
+  // the details in it, which a long first one can fill): what the approval card and the record of a release list. Details stay in
+  // the report and the pull request's comment.
+  output('openList', opened.map(f => `- ${f.id} ${f.title}${f.location ? `（\`${f.location}\`）` : ''}`).join('\n') || '（没有必须修的）');
 }
 output('head', head);
 output('base', pr ? pr.base?.ref ?? '' : base);

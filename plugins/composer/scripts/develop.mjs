@@ -72,7 +72,10 @@ const back = reason => { state.feedback = reason; save(); };
 const viewPr = (url, fields) => JSON.parse(ghOwn('pr', 'view', url, '--json', fields));
 const prRevision = () => viewPr(state.pr, 'baseRefName,baseRefOid,headRefOid');
 // 这一版（目标分支与 PR 提交）上做的检查、评审、签核都作废：下次提交验收重新跑。
+// 作废的整体评审还有没关的必须修：单独留在 state.pendingMust { head, must }，它们没被独立评审关掉，在新 head 上待复核（overallCard），
+// 直到新 head 上的整体评审评完、给出新结论才清掉。
 const voidGates = () => {
+  if (state.overall && openMust(state.overall).length) state.pendingMust = { head: state.overall.head, must: openMust(state.overall) };
   for (const key of ['checks', 'overall', 'outcome', 'settled', 'reviewedPieces', 'signoff', 'leadSnapshot', 'leadEscalation', 'overallOverride']) delete state[key];
 };
 // PR 现在还是记下的这一版：目标分支名、目标分支的提交、PR 的提交都没变。变了先作废（只改内存，调用方随后落盘），返回原因；没变返回空串。
@@ -177,17 +180,22 @@ const overallText = o => o.lost ? `没评成：调用 review-commit 没有成功
   : [o.line, `必须修 ${openMust(o).length} 条${openMust(o).length ? '：' : '。'}`, ...openMust(o).map(findingLine), `小问题 ${o.nit.length} 条，原有问题 ${o.existing.length} 条。`, `评审原文：${o.report}`].join('\n');
 // 「整体评审结论」卡、继续验收的理由校验和回到进行中的说明共用同一份记录（绝不读不存在的评审）：
 // - record：卡上那次评审，这次提交评的（outcome，评完或没评成）；这次没评（同一 head 再提交验收）就是当前 head 上评完的（overall）；
-// - unresolved：还开着的必须修，这次评完的看它自己；这次没评完、或没评，看最近一次评完的（overall）——它在别的 head 上时，这些条目在当前 head 上
-//   没有重新核实（pending，待复核），照样算未关闭：卡上列出，继续验收要写理由，写进放行记录。
+// - unresolved：还开着的必须修，这次评完的看它自己；这次没评完、或没评，看最近一次评完的（overall；它被版本作废了就是留下的 pendingMust）——
+//   不是卡上那次评审本身时（在别的 head 上、或这次重评没评成），这些条目在当前 head 上没有重新核实（pending，待复核），照样算未关闭：
+//   卡上列出，继续验收要写理由，写进放行记录。
 const overallCard = () => {
   const o = state.outcome, done = state.overall;
+  const kept = done ?? (state.pendingMust ? { head: state.pendingMust.head, must: state.pendingMust.must } : null);
   const record = o ?? (done?.head === state.head ? done : null);
-  const unresolved = o?.report ? openMust(o) : done ? openMust(done) : [];
-  const pending = !o?.report && done && done.head !== state.head ? openMust(done) : [];
+  const unresolved = o?.report ? openMust(o) : kept ? openMust(kept) : [];
+  const pending = !o?.report && kept && record !== kept ? openMust(kept) : [];
   const text = [record ? overallText(record) : '', pending.length
-    ? `上一次评完的整体评审（需求分支 head ${done.head.slice(0, 12)}）还没关的必须修，这一轮没有重新核实，在当前 head 上待复核：\n${pending.map(findingLine).join('\n')}` : ''].filter(Boolean).join('\n');
+    ? `上一次评完的整体评审（需求分支 head ${kept.head.slice(0, 12)}）还没关的必须修，这一轮没有重新核实，在当前 head 上待复核：\n${pending.map(findingLine).join('\n')}` : ''].filter(Boolean).join('\n');
   return { record, unresolved, text };
 };
+// 带 Coda-Piece 合进需求分支、却没收到合入回执的块（pieceResults 里没有它）：它的评审没人知道。当前 head 上独立的整体评审没评清之前，
+// 填了整体评审者就得重评，也不自动合并。
+const unreceipted = () => (state.landed ?? []).filter(run => !state.pieceResults?.[run]);
 
 // 带问题放行（README.md「带问题放行」）：块合入时带着未关闭的必须修（piece 的 overridden，记在 state.pieceResults，按块运行 ID），
 // 或主 Agent 在「整体评审结论」带着未关闭的必须修选了「继续验收」（state.overallOverride { head, reason, openFindings }，绑定当时的需求分支 head，
@@ -411,8 +419,10 @@ switch (action) {
     save();
     // 监督开发：这次运行还没评过时评（只合进了一块、它评成过且没有块带问题放行才跳过）；评过了，但那次评审有没关的必须修或在它上面带问题放行过、
     // 而 head 已经变了，也在新 head 上重评，不把旧结论与旧理由带过来。契约模式按 head 评。
+    // 版本作废时留下的待复核必须修（pendingMust）、没收到合入回执的块：当前 head 上还没评过就要评。
     const stale = state.overall && state.overall.head !== state.head && (openMust(state.overall).length > 0 || staleOverride);
-    output('review', String(!direct && env.REVIEWER === 'true' && (state.again || (contracted ? state.overall?.head !== state.head
+    const unvetted = state.overall?.head !== state.head && (Boolean(state.pendingMust) || unreceipted().length > 0);
+    output('review', String(!direct && env.REVIEWER === 'true' && (state.again || unvetted || (contracted ? state.overall?.head !== state.head
       : state.overall ? stale : !(state.landed.length === 1 && piecesReviewed() && !pieceOverrides().length)))));
     output('evidence', `项目检查：\n${checksText(state.checks, state.head)}`);
     break;
@@ -476,8 +486,9 @@ switch (action) {
       writeFileSync(report, env.REPORT);
       state.overall = state.outcome = { head: state.head, line: env.LINE, report, must: of('must').map((f, i) => contracted ? { ...f, id: `#${i + 1}` } : f), nit: of('nit'), existing: of('existing') };
       if (state.overall.must.length) state.overallMust = true;
-      // 新的整体评审结论替换旧的：之前在旧结论上带问题继续验收的理由不再算数。
+      // 新的整体评审结论替换旧的：之前在旧结论上带问题继续验收的理由、作废版本留下的待复核必须修都不再算数。
       delete state.overallOverride;
+      delete state.pendingMust;
     }
     save();
     break;
@@ -520,14 +531,16 @@ switch (action) {
     // 交用户批准的这次提交：批准卡和待交付卡先显示的汇总最前面写明，不进 PR 描述。
     const escalated = contracted && state.escalate === true;
     const summary = escalated ? `【交用户批准】这次提交是主 Agent 交给用户批准的，项目检查没有按契约校验，不自动合并。\n范围门禁的违例：${state.gate.outside.length || state.gate.missing.length ? `\n${violationText(state.gate)}` : '没有。'}\n\n${body}` : body;
-    // 监督开发同一个 head 再提交验收（没重评）：当前 head 上评完的整体评审还有没关的必须修，又没有针对这个 head 的放行，照样出「整体评审结论」，
-    // 要么写理由带问题放行，要么回去修，不能绕过。
-    const unanswered = !contracted && !o && done?.head === state.head && openMust(done).length > 0 && !overallOverride();
+    // 同一个 head 再提交验收（没重评，监督开发与契约开发都一样）：当前 head 上评完的整体评审还有没关的必须修，又没有针对这个 head 的放行，
+    // 照样出「整体评审结论」，要么写理由带问题放行（契约模式可以「#编号 不改」关条目），要么回去修，不能绕过。
+    const unanswered = !o && done?.head === state.head && openMust(done).length > 0 && !overallOverride();
     output('route', !state.settled && ((o && (o.lost || !o.report || openMust(o).length)) || unanswered) ? 'review' : 'accept');
     output('summary', summary);
     const gate = state.gate, scoped = gate?.head === state.head && !gate.outside.length && !gate.missing.length;
     // 带问题放行（reviewOverride）的一律不自动合并，交用户在批准卡上最终确认。
-    output('auto', String(!escalated && !held && env.AUTO === 'true' && (contracted ? scoped && done?.head === state.head && !openMust(done).length && !(o && (o.lost || !o.report)) : Boolean(done || piecesReviewed()) && !state.overallMust)));
+    // 没收到合入回执的块、当前 head 上独立的整体评审又没评清：不自动合并。
+    const unvetted = unreceipted().length > 0 && !cleanPass();
+    output('auto', String(!escalated && !held && !unvetted && env.AUTO === 'true' && (contracted ? scoped && done?.head === state.head && !openMust(done).length && !(o && (o.lost || !o.report)) : Boolean(done || piecesReviewed()) && !state.overallMust)));
     output('review', o || unanswered ? overallCard().text : '');
     output('note', !done ? '' : done.head === state.head ? '，整条需求分支已整体评审' : `，整条需求分支在 ${done.head.slice(0, 12)} 时整体评审过`);
     break;
@@ -537,7 +550,8 @@ switch (action) {
     // 选「继续验收」时还开着的必须修（overallCard 的 unresolved：这次评完的结论；这次没评完或没评就是最近一次评完的，含别的 head 上待复核的）。
     // 契约模式先扣掉这次备注里「#编号 不改」关掉的（只关这次评完、卡上列出的）。还有就是带问题放行：必须写明放行理由（契约模式不算「#编号 不改」那几行），
     // 空白的带着原因回到这张卡，什么都不记。
-    const card = overallCard(), closing = contracted && state.outcome?.must ? declinedIn(note).map(d => d.id) : [];
+    // 「#编号 不改」只关卡上那次评完的评审（这次评完的，或同一 head 再提交时当前 head 上保存的那次）。
+    const card = overallCard(), closable = card.record?.report ? card.record : null, closing = contracted && closable ? declinedIn(note).map(d => d.id) : [];
     const remaining = choice === 'continue' ? card.unresolved.filter(f => !closing.includes(f.id)) : [];
     const reason = (contracted ? note.replace(/^[^\S\n]*(?:[-*][^\S\n]*)?#\d+[^\S\n]*不改[^\S\n]*(?:$|[：:，,].*$)/gm, '') : note).trim();
     if (remaining.length && !reason) {
@@ -550,15 +564,15 @@ switch (action) {
       if (remaining.length) state.overallOverride = { head: state.head, reason, openFindings: compact(remaining) };
       else delete state.overallOverride;
     }
-    // 契约模式：备注里单独一行写「#编号 不改」（shared.mjs declinedIn）只关掉这张卡上列出的必须修（这次提交评完的 outcome，没评成的卡上没有条目），不存在的编号不理；
+    // 契约模式：备注里单独一行写「#编号 不改」（shared.mjs declinedIn）只关掉这张卡上列出的那次评完的评审的必须修（没评成的卡上没有可关的条目），不存在的编号不理；
     // 关掉的记在 overall 的条目上，并记进 state.declined 留到最后的汇总。选「继续验收」回到「整理整体评审」按关掉后的结果重算汇总与自动合并，不再出这张卡（settled，下次提交验收清掉）。
     // 监督开发同样回到「整理整体评审」，把带问题放行写进汇总与批准卡。
     if (choice === 'continue') state.settled = true;
     if (contracted) {
-      for (const { id, reason } of state.outcome?.must ? declinedIn(note) : []) {
-        const f = state.outcome.must.find(f => f.id === id);
+      for (const { id, reason } of closable ? declinedIn(note) : []) {
+        const f = closable.must.find(f => f.id === id);
         if (!f || f.status === 'declined') continue;
-        for (const record of [state.outcome, state.overall]) Object.assign(record.must.find(g => g.id === id), { status: 'declined', reason });
+        for (const record of [state.outcome, state.overall]) { const g = record?.head === closable.head && record.must.find(g => g.id === id); if (g) Object.assign(g, { status: 'declined', reason }); }
         // 同一 head 重评后又把同一条关掉，不重复记。
         if (!state.declined?.some(d => d.head === state.head && d.title === f.title && d.location === f.location)) (state.declined ??= []).push({ head: state.head, id, title: f.title, location: f.location, reason });
       }

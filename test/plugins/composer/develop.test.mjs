@@ -466,10 +466,11 @@ test('合并：用合并提交进目标分支（--merge），冲突带着原因�
 });
 
 // 提交验收到项目检查有了结论：答复「提交验收」（options 是勾选项），跟上目标分支，开或更新 PR，记下通过的检查。
-const submitTo = (f, options = {}) => {
+// prEnv 照正式流程给「开 PR」的环境变量（develop.bpmn 的 pr 步骤传 DELIVERY：交付成员换了提交就作废这一版的门禁与整体评审）。
+const submitTo = (f, options = {}, prEnv = {}) => {
   f.run('progress', { PROGRESS: JSON.stringify({ choice: 'submit', note: '汇报', options }) });
   f.run('sync-base', { FIXER: 'true' });
-  const pr = f.run('pr').outputs;
+  const pr = f.run('pr', prEnv).outputs;
   if (pr.checked !== 'true') f.run('checks-passed', { RUNS: JSON.stringify([{ workflow: 'test', state: 'succeeded', runId: 'c1' }]) });
   return pr;
 };
@@ -568,7 +569,9 @@ test('整理整体评审：没评或没有必须修往下走，小问题与原�
   assert.deepEqual([must.route, must.auto], ['review', 'false']);
   assert.equal(must.review, `评审要求修改\n必须修 2 条：\n- 登录后停在空白页（app.mjs:3）\n- 第二套缓存（cache.mjs:1）\n小问题 1 条，原有问题 0 条。\n评审原文：${report(2)}`);
   // 派块修好、再提交验收：上次整体评审有没关的必须修、head 变了，在新 head 上重评（不把旧结论带过来）；这次运行出过必须修，照常出批准卡。
-  f.land('three', 'fix', '修登录\n\nCoda-Piece: piece-3');
+  // 块都正常结束、交回了合入回执（没回执的块另有规则：当前 head 上没评清就要重评、不自动合并）。
+  const receipt = (run, commit) => f.run('piece-landed', { TITLE: run, COMMIT: commit, PIECE_RUN: run, REVIEWED: 'true', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
+  receipt('piece-3', f.land('three', 'fix', '修登录\n\nCoda-Piece: piece-3'));
   pr = submitTo(f);
   assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true');
   f.run('overall-reviewed', reviewed([{ level: 'nit', title: '变量名', location: 'one:1' }]));
@@ -576,7 +579,7 @@ test('整理整体评审：没评或没有必须修往下走，小问题与原�
   assert.deepEqual([after.route, after.auto, after.review.split('\n')[0], after.note], ['accept', 'false', '评审通过', '，整条需求分支已整体评审']);
   // 只有小问题的那次评审之后 head 又变了：不再评，往下走；小问题是在旧 head 上评的，写明。
   const old = f.state().head;
-  f.land('four', 'more', '再一块\n\nCoda-Piece: piece-4');
+  receipt('piece-4', f.land('four', 'more', '再一块\n\nCoda-Piece: piece-4'));
   pr = submitTo(f);
   assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'false');
   const later = overall();
@@ -1965,15 +1968,18 @@ test('同一 head 重现的「整体评审结论」卡上再选「回到进行�
 
 test('H1 整体评审有没关的必须修、H2 复评没评成（调用没成或 INCOMPLETE）：H1 的必须修在 H2 上待复核，卡上列出，继续验收要写理由，记进放行、进汇总与 memberReady、不自动合并', t => {
   for (const fail of ['lost', 'incomplete']) {
-    const f = fixture(t); f.run('branch', { DELIVERY: 'deliver-1' });
+    const f = fixture(t), asMember = { DELIVERY: 'deliver-1' }; f.run('branch', asMember);
     f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
-    let pr = submitTo(f);
+    let pr = submitTo(f, {}, asMember);
     f.run('overall-plan', { REVIEWER: 'true' });
     f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }]));
     const h1 = f.state().head;
     f.answer('review', 'REVIEW', 'progress', '先修');
     f.land('two', 'fix', '修登录\n\nCoda-Piece: piece-2');
-    pr = submitTo(f);
+    // 照正式流程给 pr 传 DELIVERY：交付成员换了提交，这一版的门禁与整体评审作废；H1 没关的必须修留作待复核（pendingMust），不跟着丢。
+    pr = submitTo(f, {}, asMember);
+    assert.equal(f.state().overall, undefined, 'H1 的整体评审随版本作废');
+    assert.deepEqual([f.state().pendingMust.head, f.state().pendingMust.must.map(m => m.title)], [h1, ['登录后停在空白页']]);
     assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true', fail);
     if (fail === 'lost') f.run('overall-lost');
     else f.run('overall-reviewed', reviewed([], { DECISION: 'INCOMPLETE', LINE: '评审没有完成：没有合格的 review 代码块', FINDINGS: '[]', REPORT: '' }));
@@ -2011,4 +2017,32 @@ test('带 Coda-Piece 却没收到块正常合入回执的块：PR 与批准卡�
   assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true');
   f.run('overall-plan', { REVIEWER: 'false' });
   assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.auto, 'false');
+});
+
+
+test('H1 整体评审干净后又合进一块、却没收到它的合入回执（删临时分支失败走了 piece-failed）：旧 head 的干净评审不授权，填了整体评审者就重评，没填或没评清不自动合并', t => {
+  const f = fixture(t); f.run('branch');
+  const one = f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  f.run('piece-landed', { TITLE: '块一', COMMIT: one, PIECE_RUN: 'piece-1', REVIEWED: 'true', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
+  let pr = submitTo(f, { again: true });
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([]));
+  assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.auto, 'true', 'H1 上干净：可以自动合并');
+  // 回到进行中又合进一块（它其实带着必须修），推完需求分支后删临时分支失败：需求运行只收到 piece-failed。
+  f.land('two', 'second', '块二\n\nCoda-Piece: piece-2');
+  f.run('piece-failed', { TITLE: '块二' });
+  pr = submitTo(f);
+  assert.deepEqual(f.state().landed.includes('piece-2') && !f.state().pieceResults['piece-2'], true);
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true', '填了整体评审者：H2 上重评');
+  // 没填整体评审者（不评）：旧 head 的干净评审不授权自动合并。
+  f.run('overall-plan', { REVIEWER: 'false' });
+  const unreviewed = f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+  assert.deepEqual([unreviewed.route, unreviewed.auto], ['accept', 'false']);
+  // H2 上评了但没评成：也不自动合并；评清了（H2 上干净）才行。
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-lost');
+  assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.auto, 'false');
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([]));
+  assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.auto, 'true', 'H2 上独立的整体评审干净：可以自动合并');
 });
