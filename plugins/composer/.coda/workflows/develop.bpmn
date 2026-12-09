@@ -127,7 +127,7 @@
     </scriptTask>
     <sequenceFlow id="piece-dispatched" sourceRef="piece-dispatch" targetRef="piece" />
     <sequenceFlow id="progress-pause" sourceRef="after-progress" targetRef="paused"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "pause"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="progress-abandon" sourceRef="after-progress" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "abandon"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="progress-abandon" sourceRef="after-progress" targetRef="abandoned-scope"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "abandon"</conditionExpression></sequenceFlow>
     <!-- 放弃时还有登记过的受管泳道：先进回收循环，收完再续接放弃后的流程。 -->
     <sequenceFlow id="progress-lanes" sourceRef="after-progress" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "lanes"</conditionExpression></sequenceFlow>
     <!-- 派块：调用块（piece），是本运行的子运行（取消需求运行时一起停，运行页「调用的流程」列出每一块），它的人工任务照旧交给发起需求运行的会话。
@@ -183,11 +183,21 @@
     </scriptTask>
     <sequenceFlow id="paused-route" sourceRef="paused-result" targetRef="after-paused" />
     <exclusiveGateway id="after-paused" name="继续还是放弃" default="paused-continue" />
-    <sequenceFlow id="paused-abandon" sourceRef="after-paused" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=paused-result.route = "abandon"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="paused-abandon" sourceRef="after-paused" targetRef="abandoned-scope"><conditionExpression xsi:type="tFormalExpression">=paused-result.route = "abandon"</conditionExpression></sequenceFlow>
     <sequenceFlow id="paused-lanes" sourceRef="after-paused" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=paused-result.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="paused-continue" sourceRef="after-paused" targetRef="resume" />
     <!-- 放弃（需求进行中选「放弃」、暂停后选「放弃」）先运行加入挂点 abandoned 的流程，再结束：项目在这里收回这个需求占着的东西。
-         不写 only：加入者全跑，不出卡；不写 commit：放弃时没有合并提交，用本次运行的提交；不挂出错边界：失败就让运行失败，和 merged 一致。
+         三条放弃路线都先按本运行的台账分流：没有 v1 泳道记录时照原样调用（abandoned-flows）；有记录时（泳道已按 attemptId 回收或待人工对账）
+         先列出加入者、去掉 preview-lane-reclaim，只跑其余的（abandoned-own-flows，only 为空数组时一个都不启动）。 -->
+    <scriptTask id="abandoned-scope" name="本运行用了受管泳道吗" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:output name="managed" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" abandoned-scope</script>
+    </scriptTask>
+    <sequenceFlow id="abandoned-scope-route" sourceRef="abandoned-scope" targetRef="abandoned-managed" />
+    <exclusiveGateway id="abandoned-managed" name="是否剔除回收挂点" default="abandoned-all" />
+    <sequenceFlow id="abandoned-all" sourceRef="abandoned-managed" targetRef="abandoned-flows" />
+    <sequenceFlow id="abandoned-own" sourceRef="abandoned-managed" targetRef="abandoned-joiners"><conditionExpression xsi:type="tFormalExpression">=abandoned-scope.managed = true</conditionExpression></sequenceFlow>
+    <!-- 没有 v1 泳道记录：不写 only：加入者全跑，不出卡；不写 commit：放弃时没有合并提交，用本次运行的提交；不挂出错边界：失败就让运行失败，和 merged 一致。
          只传 run 和 branch：composer 不认识项目的目录和流程名。 -->
     <serviceTask id="abandoned-flows" name="放弃后的流程" coda:action="run-workflows">
       <extensionElements>
@@ -195,8 +205,24 @@
       </extensionElements>
     </serviceTask>
     <sequenceFlow id="abandoned-flows-done" sourceRef="abandoned-flows" targetRef="abandoned-lanes" />
-    <!-- 结束前写出仍待对账（reconcile）的受管泳道（轮次、阶段、原因），交给发起会话人工核对；没有就不出现。 -->
-    <scriptTask id="abandoned-lanes" name="整理待对账的泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+    <!-- 有 v1 泳道记录：列出加入者，去掉 preview-lane-reclaim 后作为 only，其余同上。 -->
+    <serviceTask id="abandoned-joiners" name="放弃后的流程有哪些" coda:action="hook-joiners">
+      <extensionElements><coda:param name="hook" value="abandoned" /></extensionElements>
+    </serviceTask>
+    <sequenceFlow id="abandoned-joiners-pick" sourceRef="abandoned-joiners" targetRef="abandoned-pick" />
+    <scriptTask id="abandoned-pick" name="整理放弃后的流程" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="LIST" value="=abandoned-joiners.list" /><coda:output name="only" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" abandoned-joiners</script>
+    </scriptTask>
+    <sequenceFlow id="abandoned-pick-flows" sourceRef="abandoned-pick" targetRef="abandoned-own-flows" />
+    <serviceTask id="abandoned-own-flows" name="放弃后的流程（不含回收挂点）" coda:action="run-workflows">
+      <extensionElements>
+        <coda:param name="hook" value="abandoned" /><coda:param name="only" value="=abandoned-pick.only" /><coda:param name="inputs" value="={run: run.id, branch: req.branch}" />
+      </extensionElements>
+    </serviceTask>
+    <sequenceFlow id="abandoned-own-flows-done" sourceRef="abandoned-own-flows" targetRef="abandoned-lanes" />
+    <!-- 结束前写出未收完的受管泳道（待对账、未回收、空间待删除：轮次、阶段、空间、回收运行、原因），交给发起会话人工处理；没有就不出现。 -->
+    <scriptTask id="abandoned-lanes" name="整理未收完的泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements><coda:output name="lanes" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" abandoned</script>
     </scriptTask>
@@ -558,7 +584,7 @@ PR：{{pr.url}}
     <exclusiveGateway id="lane-gate" name="还有要回收的泳道吗" default="lane-reclaim-flow" />
     <sequenceFlow id="lane-passed" sourceRef="lane-gate" targetRef="tell-device"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "passed"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-progress" sourceRef="lane-gate" targetRef="resume"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "progress"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="lane-abandon" sourceRef="lane-gate" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "abandon"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-abandon" sourceRef="lane-gate" targetRef="abandoned-scope"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "abandon"</conditionExpression></sequenceFlow>
     <!-- 换轮或登记时转出的旧泳道收完：回到本轮的安装卡（attemptId 不变）。 -->
     <sequenceFlow id="lane-install" sourceRef="lane-gate" targetRef="acceptance"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "install"</conditionExpression></sequenceFlow>
     <!-- 结果待读的泳道重读同一个子运行仍读不到：记一次失败交回收失败卡，不重新发起回收。 -->
@@ -709,7 +735,13 @@ head：{{pr.head}}
     <serviceTask id="joiners" name="合并后的流程" coda:action="hook-joiners">
       <extensionElements><coda:param name="hook" value="merged" /><coda:param name="commit" value="=pr.head" /></extensionElements>
     </serviceTask>
-    <sequenceFlow id="joiners-approve" sourceRef="joiners" targetRef="approve" />
+    <sequenceFlow id="joiners-shown" sourceRef="joiners" targetRef="merged-joiners" />
+    <!-- 本运行用了受管泳道（台账里有 v1 泳道记录）时，加入者里去掉 preview-lane-reclaim：泳道已按 attemptId 回收或待人工对账，合并卡不展示、合并后也不运行它；没有 v1 记录时原样。 -->
+    <scriptTask id="merged-joiners" name="整理合并后的流程" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="LIST" value="=joiners.list" /><coda:output name="list" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" merged-joiners</script>
+    </scriptTask>
+    <sequenceFlow id="joiners-approve" sourceRef="merged-joiners" targetRef="approve" />
     <userTask id="approve" name="批准合并" coda:noteLabel="备注（可选）" coda:assignee="user" coda:status='=if overall.overridden = true then "评审要求修改（主 Agent 带问题放行）：等你确认合并" else "检查通过：等你批准合并"'>
       <documentation>{{overall.summary}}
 
@@ -719,7 +751,7 @@ head：{{pr.head}}
 - **PR**：{{pr.url}}</documentation>
       <extensionElements>
         <coda:choice id="merge" name="合并" primary="true">
-          <coda:optionList value="=joiners.list" />
+          <coda:optionList value="=merged-joiners.list" />
           <coda:option id="notify" name="全部完成后通知 Agent" default="true" />
         </coda:choice>
         <coda:choice id="stop" name="暂不合并" />
@@ -728,7 +760,7 @@ head：{{pr.head}}
     <sequenceFlow id="approve-route" sourceRef="approve" targetRef="approval-result" />
     <scriptTask id="approval-result" name="读取批准" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="APPROVAL" value="=approve" /><coda:env name="JOINERS" value="=joiners.list" />
+        <coda:env name="APPROVAL" value="=approve" /><coda:env name="JOINERS" value="=merged-joiners.list" />
         <coda:output name="route" /><coda:output name="only" /><coda:output name="picked" /><coda:output name="inputs" /><coda:output name="missing" /><coda:output name="asks" /><coda:output name="needs" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" approval</script>
@@ -794,7 +826,7 @@ PR：{{pr.url}}
          没跑任何合并后的流程的几条路（没勾、补填时都选了不跑、自动合并）都到 done-none，写没有运行。 -->
     <scriptTask id="after-run" name="记下合并后流程的结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="RUNS" value="=run-merged.runs" /><coda:env name="JOINERS" value="=joiners.list" />
+        <coda:env name="RUNS" value="=run-merged.runs" /><coda:env name="JOINERS" value="=merged-joiners.list" />
         <coda:output name="line" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" ran</script>

@@ -864,27 +864,30 @@ test('已签署的旧 selected 里有 preview-lane-reclaim、成员后来成了�
   assert.deepEqual([reclaim.state, reclaim.reason], ['skipped', '由交付统一回收']);
 });
 
-test('阶段里只有待对账记录（binding 为 null）：不算父管理，simple 与 develop 成员的 preview-lane-reclaim 照常上卡、进映射与签署、注入并执行', t => {
+test('阶段里只有待对账记录（binding 为 null）：仍是 v1 记录，simple 与 develop 成员的 preview-lane-reclaim 一律不上卡、不进映射与签署、不注入、不执行，重签也剔除；交付结果列出待对账', t => {
   const pending = l => [{ attemptId: UUID('2'), stageId: l.stages[0].id, ownerRunId: RUN, state: 'reconcile', binding: null, reason: 'LaneBinding 不是 JSON', raw: '{' }];
   const hooks = { 'simple-1': [joiner('preview-lane-reclaim', '回收', RUN_INPUT), joiner('deploy', '部署')] };
   const { f } = approvedTwo(t, { lanes: pending, hooks, inputs: { i_0_0_0: 'typed' } });
   const l = f.ledger();
-  assert.deepEqual(cardOptions(l, [0, 1]).options.map(o => o.id), ['o_0_0', 'o_0_1', 'o_1_0', 'o_1_1']);
-  assert.deepEqual(l.optionMap, { o_0_0: ['simple-1', 'preview-lane-reclaim'], o_0_1: ['simple-1', 'deploy'], o_1_0: ['develop-1', 'deploy'], o_1_1: ['develop-1', 'preview-lane-reclaim'] });
-  assert.deepEqual(l.approvals[0].payload.members.map(m => m.selected.map(h => h.workflow)), [['preview-lane-reclaim', 'deploy'], ['deploy', 'preview-lane-reclaim']]);
+  assert.deepEqual(cardOptions(l, [0, 1]).options.map(o => o.id), ['o_0_1', 'o_1_0'], '其余选项 ID 沿用原下标');
+  assert.deepEqual([l.optionMap, l.inputMap], [{ o_0_1: ['simple-1', 'deploy'], o_1_0: ['develop-1', 'deploy'] }, {}]);
+  assert.deepEqual(l.members.map(m => m.offered.map(o => o.id)), [['preview-lane-reclaim', 'deploy'], ['deploy', 'preview-lane-reclaim']], 'offered 不动');
+  assert.deepEqual(l.approvals[0].payload.members.map(m => m.selected.map(h => h.workflow)), [['deploy'], ['deploy']]);
+  assert.deepEqual(l.members.map(m => m.selected.map(h => h.workflow)), [['deploy'], ['deploy']]);
+  assert.deepEqual(hookInputs(l.members[1], { workflow: 'preview-lane-reclaim', inputs: {} }, l), {}, 'develop 成员不注入成员运行 ID');
+  assert.deepEqual(cardOptions(l, [1], () => [joiner('preview-lane-reclaim', '回收', RUN_INPUT), joiner('x', 'X')]).options.map(o => o.id), ['o_1_1'], 'hook-failed 重签卡同样剔除');
   f.run('merge');
-  const simple = f.run('hook-next').outputs;
-  assert.deepEqual([simple.only, JSON.parse(simple.inputs)], ['["preview-lane-reclaim"]', { run: 'typed' }], 'simple 成员的回收照常执行');
-  f.run('hook-done', { RUNS: '[]' });
-  f.run('hook-next');
+  assert.equal(f.run('hook-next').outputs.hook, 'deploy');
   f.run('hook-done', { RUNS: '[]' });
   f.run('hook-next');
   f.run('merge');
-  f.run('hook-next');
-  f.run('hook-done', { RUNS: '[]' });
   const develop = f.run('hook-next').outputs;
-  assert.deepEqual([develop.only, JSON.parse(develop.inputs)], ['["preview-lane-reclaim"]', { run: 'develop-1' }], 'develop 成员照旧注入成员运行 ID 并执行');
+  assert.deepEqual([develop.hook, develop.only, JSON.parse(develop.inputs)], ['deploy', '["deploy"]', {}]);
+  f.run('hook-done', { RUNS: '[]' });
+  assert.equal(f.run('hook-next').outputs.route, 'done', '待对账记录不回收，直接收尾');
+  assert.deepEqual(f.ledger().members.map(m => m.selected.map(h => [h.workflow, h.state])), [[['deploy', 'succeeded']], [['deploy', 'succeeded']]]);
   assert.deepEqual(f.ledger().lanes.map(lane => lane.state), ['reconcile']);
+  assert.match(f.run('summary').outputs.text, new RegExp(`### 泳道没收完\\n- 泳道 ${UUID('2')}（阶段 1\\.0）：待对账：绑定缺失或不合法（LaneBinding 不是 JSON）`));
 });
 
 test('台账没有父管理泳道（旧台账没有 lanes、或登记的泳道属于别的阶段）：行为不变，仍注入成员 runId、卡上仍有 reclaim', t => {
@@ -1095,6 +1098,8 @@ test('声明开过泳道却拿不到合法绑定：留本轮的待对账记录�
   assert.equal(f.answer('register', { choice: 'stop' }).route, 'stop');
   assert.deepEqual(f.ledger().lanes.map(l => l.state), ['reconcile']);
   assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\.0）：待对账：绑定缺失或不合法（LaneBinding 有不认识的字段 extra），流程不会按猜出来的 ID 回收，须人工核对删除$`));
+  // 带着待对账记录放弃：已放弃的结果同样列出它。
+  assert.equal(f.run('stopped').outputs.lanes, `未收完的受管泳道（须人工处理）：\n- 泳道 ${attempt}（阶段 1.0）：待对账：绑定缺失或不合法（LaneBinding 有不认识的字段 extra），流程不会按猜出来的 ID 回收，须人工核对删除`);
   // 补交：同一 attemptId 的待对账记录原地升级为 active 登记。
   const { f: g, attempt: id } = atPreview(t);
   installed(g, '');
@@ -1143,7 +1148,7 @@ test('设备验收「通过」：本阶段泳道转待回收，出验收段进�
   assert.deepEqual([state, reclaim.run, reclaim.instanceReclaimed, reclaim.spaceDeleted, reclaim.spaceDeletionPending], ['reclaimed', 'reclaim-1', true, false, true], '空间待删不写成已删');
   assert.equal(f.run('lane-done', { ATTEMPT: attempt, RUNS: runs }).outputs.route, 'next', '重放不改已收的记录');
   assert.equal(f.run('lane-next').outputs.route, 'sign');
-  assert.match(f.run('summary').outputs.text, new RegExp(`没有合并任何成员。\\n### 泳道没收完\\n- 泳道 ${attempt}（阶段 1\\.0）：实例已回收，空间 0123456789ab 待删除（回收运行 reclaim-1）$`));
+  assert.match(f.run('summary').outputs.text, new RegExp(`没有合并任何成员。\\n### 泳道没收完\\n- 泳道 ${attempt}（阶段 1\\.0，空间 0123456789ab，回收运行 coda://workflow-runs/reclaim-1）：实例已回收，空间待删除$`));
 });
 
 test('设备验收「不行」与登记卡「放弃」也先回收：分别续接收集与已放弃；都收完后再放弃直接结束', t => {
@@ -1218,12 +1223,17 @@ test('回收失败保持待回收并可重试：run-workflows 出错按节点历
   assert.equal(f.answer('lane-stuck', { choice: 'keep', note: '后端主机维护中' }, { ATTEMPT: attempt }).route, 'next');
   assert.equal(f.run('lane-next').outputs.route, 'sign', '本轮跳过它，续接签署');
   assert.deepEqual([f.ledger().lanes[0].state, f.ledger().lanes[0].deferred.reason], ['reclaim-pending', '后端主机维护中']);
-  assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\\.0）：未回收（reclaim-pending；已失败 3 次，最近：读不到回收运行 gone（结果待读，重试时重读这个子运行）；先保留的理由：后端主机维护中）`));
+  assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\\.0，空间 0123456789ab，回收运行 coda://workflow-runs/gone）：未回收（reclaim-pending；已失败 3 次，最近：读不到回收运行 gone（结果待读，重试时重读这个子运行）；先保留的理由：后端主机维护中）`));
   // 下一个回收点（这里是放弃）再试这一条：结果待读，重读同一个子运行，仍读不到就交回收失败卡，不重新发起回收。
   assert.equal(f.answer('register', { choice: 'stop' }).route, 'lanes');
   const unread = f.run('lane-next').outputs;
   assert.deepEqual([unread.route, unread.attempt, unread.project], ['failed', attempt, undefined]);
   assert.equal(f.ledger().lanes[0].reclaim.attempts, 4);
+  // 放弃时回收仍失败、再选「先保留待回收」：回收循环续接放弃，已放弃的结果列出这一条（空间、回收运行与原因）。
+  f.run('lane-ask', { ATTEMPT: attempt });
+  assert.equal(f.answer('lane-stuck', { choice: 'keep', note: '后端主机仍在维护' }, { ATTEMPT: attempt }).route, 'next');
+  assert.equal(f.run('lane-next').outputs.route, 'stop');
+  assert.match(f.run('stopped').outputs.lanes, new RegExp(`^未收完的受管泳道（须人工处理）：\\n- 泳道 ${attempt}（阶段 1\\.0，空间 0123456789ab，回收运行 coda://workflow-runs/gone）：未回收（reclaim-pending；已失败 4 次，最近：读不到回收运行 gone（结果待读，重试时重读这个子运行）；先保留的理由：后端主机仍在维护）$`));
 });
 
 test('安装卡早退（备注为空、「仓库 提交」不对）也留对账：同一答复勾了登记而绑定缺失或不合法时先落盘待对账记录再回卡；合法绑定早退时照样登记为本轮 active，答复仍拒收', t => {
@@ -1326,7 +1336,7 @@ test('回收子运行已成功、读结果失败：子运行 ID 先落盘，记�
     ['reclaimed', 'reclaim-1', true, false, true, false]);
   assert.equal(f.run('lane-done', { ATTEMPT: attempt, RUNS: reclaimRun(f, 'reclaim-2', { instanceReclaimed: 'false' }) }).outputs.route, 'next', '迟到的新运行不覆盖已收的记录');
   assert.equal(f.ledger().lanes[0].reclaim.spaceDeletionPending, true);
-  assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\\.0）：实例已回收，空间 0123456789ab 待删除（回收运行 reclaim-1）$`));
+  assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\\.0，空间 0123456789ab，回收运行 coda://workflow-runs/reclaim-1）：实例已回收，空间待删除$`));
 });
 
 test('泳道已开好再回到登记：回到登记仍要写原因；填了绑定按契约、属主、attempt、head、项目权限核对后登记（只为回收，不要求 spaceName、network），随即放开进回收循环，收完续接收集；不合格回到安装卡不登记', t => {

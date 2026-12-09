@@ -18,17 +18,20 @@ export const clip = (value, max) => length(value) <= max ? value : `${[...value]
 // 确定性短编号：成员在台账 members 里的序号、它的候选项在 hook-joiners 列表里的序号、输入在候选项 inputs 里的序号。不从流程名、输入名派生。
 export const optionId = (member, option) => `o_${member}_${option}`;
 export const inputId = (member, option, input) => `i_${member}_${option}_${input}`;
-// 系统派生的输入（旧兼容，只在成员所在阶段没有父管理泳道时生效）：只有 develop 成员的 preview-lane-reclaim（回收它的泳道）的 run 由系统注入成员运行 ID，
+// 系统派生的输入（旧兼容，只在成员所在阶段没有任何 v1 泳道记录时生效）：只有 develop 成员的 preview-lane-reclaim（回收它的泳道）的 run 由系统注入成员运行 ID，
 // 不出现在卡上，也不许卡片文字覆盖；其他挂点（含自己声明了 run 输入的 deploy 等）的输入都照常上卡，用用户签署的值。
 const reclaims = (member, workflow) => member.ready.source === 'develop' && workflow === 'preview-lane-reclaim';
 export const systemInput = (member, workflow, id) => reclaims(member, workflow) && id === 'run';
-// 父交付自己管着这个成员所在阶段的共享泳道（台账 lanes 里这个阶段有 binding 不为空的 active、reclaim-pending 或 reclaimed 登记）时，所有来源（develop、simple）成员的
-// preview-lane-reclaim 一律不上卡、不进映射、不注入、不执行，由交付统一回收；成员的 offered 与 optionsDigest 不动，其余选项的 ID 仍按原 offered 下标，不重新编号。
-// 只有待对账（reconcile）记录的阶段不算：父交付不会回收它，成员的挂点照常保留。旧台账没有 lanes，按没有泳道读，行为不变。
-const MANAGED = ['active', 'reclaim-pending', 'reclaimed'];
+// 台账里有没有 v1 泳道记录（active、reclaim-pending、reclaimed、reconcile 都算）：给 stageId 只看那个阶段，否则看全部。旧台账没有 lanes，按没有读。
+// 有记录就由泳道台账（owner 按 attemptId 回收、或待人工对账）管，成员与独立 develop 自己的 preview-lane-reclaim 一律不跑，绝不按成员运行 ID 去猜。
+// 需求交付（laneManaged）与独立 develop（经 lanes.mjs）共用这一个判定。
+export const lanesRecorded = (ledger, stageId) => (ledger.lanes ?? []).some(lane => stageId === undefined || lane.stageId === stageId);
+// 成员所在阶段有 v1 泳道记录（含只有待对账 reconcile 记录、binding 为 null 的）时，所有来源（develop、simple）成员的
+// preview-lane-reclaim 一律不上卡、不进映射、不注入、不执行：有绑定的由交付统一回收，待对账的只在交付结果里列出、等人工对账；
+// 成员的 offered 与 optionsDigest 不动，其余选项的 ID 仍按原 offered 下标，不重新编号。只有完全没有 v1 记录的阶段（旧台账、无泳道项目）走旧逻辑。
 export const laneManaged = (ledger, member) => {
   const stageId = ledger.stages?.[member.stage]?.id;
-  return stageId !== undefined && (ledger.lanes ?? []).some(lane => lane.stageId === stageId && lane.binding !== null && MANAGED.includes(lane.state));
+  return stageId !== undefined && lanesRecorded(ledger, stageId);
 };
 export const reclaimByDelivery = (ledger, member, workflow) => workflow === 'preview-lane-reclaim' && laneManaged(ledger, member);
 
@@ -105,7 +108,7 @@ export function decodeAnswer(ledger, answer, optionMap, inputMap) {
   return { picked, missing };
 }
 // run-workflows 的 inputs：批准的文字；develop 成员的 preview-lane-reclaim 再注入系统派生的 run（覆盖任何同名文字），其他挂点与 simple 成员不注入；
-// 传入台账且成员已是父管理泳道时也不注入（它不会被执行，绝不按成员运行 ID 回收）。
+// 传入台账且成员所在阶段有 v1 泳道记录时也不注入（它不会被执行，绝不按成员运行 ID 回收）。
 export const hookInputs = (member, hook, ledger = null) => ({ ...hook.inputs,
   ...reclaims(member, hook.workflow) && !(ledger && laneManaged(ledger, member)) ? { run: member.ready.runId } : {} });
 

@@ -91,12 +91,20 @@
     <sequenceFlow id="register-collect" sourceRef="after-register" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=register.route = "collect"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-discover" sourceRef="after-register" targetRef="discover"><conditionExpression xsi:type="tFormalExpression">=register.route = "discover"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-none" sourceRef="after-register" targetRef="nothing"><conditionExpression xsi:type="tFormalExpression">=register.route = "none"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="register-stop" sourceRef="after-register" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=register.route = "stop"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="register-stop" sourceRef="after-register" targetRef="stopped-lanes"><conditionExpression xsi:type="tFormalExpression">=register.route = "stop"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-lanes" sourceRef="after-register" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=register.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-acceptance" sourceRef="after-register" targetRef="acceptance-heads"><conditionExpression xsi:type="tFormalExpression">=register.route = "acceptance"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-sign" sourceRef="after-register" targetRef="sign-next" />
     <endEvent id="nothing" name="无待交付成员" />
-    <endEvent id="stopped" name="已放弃" />
+    <!-- 放弃交付的各条路（直接放弃、回收循环收完后续接放弃）都先写出未收完的泳道（待对账、未回收、空间待删除），交给发起会话人工处理；没有就不出现。 -->
+    <scriptTask id="stopped-lanes" name="整理未收完的泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:output name="lanes" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" stopped</script>
+    </scriptTask>
+    <sequenceFlow id="stopped-lanes-done" sourceRef="stopped-lanes" targetRef="stopped" />
+    <endEvent id="stopped" name="已放弃">
+      <extensionElements><coda:output name="lanes" value="=stopped-lanes.lanes" /></extensionElements>
+    </endEvent>
 
     <!-- 设备验收按当前阶段：登记后、以及开了设备验收时进入下一阶段签署前，都先验收这一阶段的各仓 head。
          每次签发新一轮 attemptId 时，旧轮还 active 的泳道立即转待回收：有要回收的先进回收循环，收完（续接点 install）再进本轮的安装卡。 -->
@@ -505,7 +513,7 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
     <exclusiveGateway id="lane-gate" name="还有要回收的泳道吗" default="lane-reclaim-flow" />
     <sequenceFlow id="lane-sign" sourceRef="lane-gate" targetRef="sign-next"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "sign"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-collect" sourceRef="lane-gate" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "collect"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="lane-stop" sourceRef="lane-gate" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "stop"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-stop" sourceRef="lane-gate" targetRef="stopped-lanes"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "stop"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-release" sourceRef="lane-gate" targetRef="release-ask"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-acceptance" sourceRef="lane-gate" targetRef="acceptance-heads"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "acceptance"</conditionExpression></sequenceFlow>
     <!-- 换轮或登记时转出的旧泳道收完：回到本轮的安装卡（attemptId 不变）。 -->

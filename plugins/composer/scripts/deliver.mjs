@@ -8,7 +8,7 @@ import { closeFences, detailsBlock } from './details.mjs';
 import { command, lastFailure as failureIn, output as write, ownEnv, trySelf } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentProjects, hookInputs, mergedDrift, newLedger,
   optionsProblem, reclaimByDelivery, parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
-import { deviceCard, enterLanes as enter, environmentOf, laneLabel, laneRefusal, laneStep, noEnvironment, pendAnswer, registerAnswer as register } from './lanes.mjs';
+import { deviceCard, enterLanes as enter, environmentOf, laneRefusal, laneStep, noEnvironment, pendAnswer, registerAnswer as register, unfinishedText } from './lanes.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID;
 const ledgerPath = join(env.CODA_ARTIFACTS, 'deliver.json'), environmentPath = join(env.CODA_ARTIFACTS, 'environment.json');
@@ -921,12 +921,15 @@ switch (action) {
       ...hooksSkipped(ledger, member) ? ['  - 合并后流程：非环境会话跳过非发起项目的挂点'] : [],
       ...member.selected.map(hook => `  - ${hook.workflow}：${{ succeeded: '已运行', skipped: `跳过（${hook.reason}）`, failed: '失败', pending: '未运行' }[hook.state]}`),
       `  成员运行 coda://workflow-runs/${member.id}：在它的「待交付」选「确认已合并」（acknowledge-merged）收尾`].join('\n'));
-    // 仍未回收、待对账（reconcile）与空间待删除的泳道，附 attemptId 与原因。
-    const lanes = (ledger.lanes ?? []).filter(lane => lane.state !== 'reclaimed' || lane.reclaim.spaceDeletionPending).map(lane => `- ${laneLabel(lane)}（阶段 ${lane.stageId}）：${
-      lane.state === 'reconcile' ? `待对账：绑定缺失或不合法${lane.reason ? `（${lane.reason}）` : ''}，流程不会按猜出来的 ID 回收，须人工核对删除`
-        : lane.state === 'reclaimed' ? `实例已回收，空间 ${lane.binding.space} 待删除（回收运行 ${lane.reclaim.run ?? '读不到'}）`
-          : `未回收（${lane.state}；已失败 ${lane.reclaim.attempts} 次${lane.reclaim.lastError ? `，最近：${lane.reclaim.lastError}` : ''}${lane.deferred ? `；先保留的理由：${lane.deferred.reason}` : ''}）`}`);
-    output('text', [lines.join('\n') || '没有合并任何成员。', ...lanes.length ? ['### 泳道没收完', ...lanes] : []].join('\n'));
+    // 未收完的泳道（lanes.mjs 的共用清单）：待对账、未回收与空间待删除的，附 attemptId、阶段、空间、回收运行与原因。
+    const lanes = unfinishedText(ledger);
+    output('text', [lines.join('\n') || '没有合并任何成员。', ...lanes ? ['### 泳道没收完', lanes] : []].join('\n'));
+    break;
+  }
+  // 已放弃：结束前写出未收完的泳道（lanes.mjs 的共用清单），交给发起会话人工处理；没有就不写这个输出。
+  case 'stopped': {
+    const lanes = unfinishedText(ledger);
+    if (lanes) output('lanes', `未收完的受管泳道（须人工处理）：\n${lanes}`);
     break;
   }
   // 回收循环（lanes.mjs）：下一条待回收的泳道交给 run-workflows 在后端项目上跑 preview-lane-reclaim，记下结果，失败交主 Agent 重试或先保留；没有了就续接记下的路线。

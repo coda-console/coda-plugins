@@ -8,7 +8,7 @@ import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
 import { environmentProjects, saveAtomic } from './deliver-lib.mjs';
-import { deviceCard, enterLanes, environmentOf, laneLabel, laneRefusal, laneStep, noEnvironment, pendAnswer, registerAnswer } from './lanes.mjs';
+import { deviceCard, enterLanes, environmentOf, lanesRecorded, laneRefusal, laneStep, noEnvironment, pendAnswer, registerAnswer, unfinishedText } from './lanes.mjs';
 import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, lastFailure, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
@@ -317,12 +317,14 @@ const laneCheck = entry => {
     scope: '只有本项目或冻结环境里的成员项目能开受管泳道' };
 };
 const laneAnswer = (answer, entry) => answer.options?.lane === true ? registerAnswer(state, answer, LANE_STAGE, laneCheck(entry)) : { released: [] };
-// 结束时（已完成、已放弃）交给发起会话的输出 lanes：仍待对账（reconcile）的轮次、阶段与原因，流程不会回收，须人工核对删除；没有就不写这个输出。
-const outputReconciled = () => {
-  const lanes = (state.lanes ?? []).filter(lane => lane.state === 'reconcile');
-  if (lanes.length) output('lanes', ['待对账的受管泳道（流程不会回收，须人工核对删除）：',
-    ...lanes.map(lane => `- ${laneLabel(lane)}（阶段 ${lane.stageId}）：${lane.reason ?? '绑定缺失或不合法'}`)].join('\n'));
+// 结束时（已完成、已放弃）交给发起会话的输出 lanes：未收完的泳道（lanes.mjs 的共用清单：待对账、未回收、空间待删除），须人工处理；没有就不写这个输出。
+const outputUnfinished = () => {
+  const lanes = unfinishedText(state);
+  if (lanes) output('lanes', `未收完的受管泳道（须人工处理）：\n${lanes}`);
 };
+// 本运行用了受管泳道（台账里有任何 v1 泳道记录，与需求交付同一个判定 lanesRecorded）时，泳道由本运行按 attemptId 回收或待人工对账：
+// 挂点（merged、abandoned）的加入者里去掉 preview-lane-reclaim，不展示、不执行，免得它再按运行 ID 回收旧实例；其他加入者照旧。没有 v1 记录时原样返回。
+const ownJoiners = list => lanesRecorded(state) ? list.filter(joiner => joiner.id !== 'preview-lane-reclaim') : list;
 
 switch (action) {
   case 'resume':
@@ -817,9 +819,21 @@ switch (action) {
   case 'inputs':
     outputFilled();
     break;
-  // 已放弃：放弃后的流程跑完，结束前写出仍待对账的泳道。
+  // 合并卡（挂点 merged）上展示、可勾的加入者：hook-joiners 的列表（LIST）按 ownJoiners 去掉交给泳道台账的回收挂点。
+  case 'merged-joiners':
+    output('list', JSON.stringify(ownJoiners(JSON.parse(env.LIST || '[]'))));
+    break;
+  // 放弃路线的分流：本运行台账里有 v1 泳道记录（lanesRecorded）才列出加入者剔除回收挂点，没有就照原样调用放弃后的流程（不写 only）。
+  case 'abandoned-scope':
+    output('managed', String(lanesRecorded(state)));
+    break;
+  // 有 v1 泳道记录时放弃后要运行的加入者（挂点 abandoned）：hook-joiners 的列表（LIST）按 ownJoiners 去掉交给泳道台账的回收挂点，给 run-workflows 的 only。
+  case 'abandoned-joiners':
+    output('only', JSON.stringify(ownJoiners(JSON.parse(env.LIST || '[]')).map(joiner => joiner.id)));
+    break;
+  // 已放弃：放弃后的流程跑完，结束前写出未收完的泳道。
   case 'abandoned':
-    outputReconciled();
+    outputUnfinished();
     break;
   // 合并后的流程都成功（run-workflows 有一项没成功就让运行失败）：结束时交给发起会话的一句话，各项用批准卡上勾选项的名字，拿不到用流程名。
   // 没跑任何合并后的流程的结束直接写在流程定义里，措辞同 review 插件的简易开发。
@@ -853,7 +867,7 @@ switch (action) {
     }
     // 紧随其后的 fast-forward-repo 用：确认合并的目标分支、合并提交与仓库（host/owner/name），宿主据此只快进本机托管克隆的默认分支。
     const { host, repo } = parsePrUrl(state.pr);
-    outputReconciled();
+    outputUnfinished();
     output('route', 'merged');
     output('commit', commit);
     output('branch', state.base);

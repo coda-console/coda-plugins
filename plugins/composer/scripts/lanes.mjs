@@ -3,6 +3,9 @@
 import { canonical, environmentChangesProblem, fieldsProblem, laneBindingProblem, nextReclaim, recordReclaim, reconcileLane, registerLane, releaseLanes } from './deliver-lib.mjs';
 import { lastFailure, trySelf } from './shared.mjs';
 
+// 有没有 v1 泳道记录：需求交付按阶段判（deliver-lib 的 laneManaged），独立 develop 判本运行的整个台账（有就不再跑自己的 preview-lane-reclaim 挂点）。
+export { lanesRecorded } from './deliver-lib.mjs';
+
 const isTrue = value => value === true || value === 'true';
 export const laneOf = (ledger, attemptId) => (ledger.lanes ?? []).find(lane => lane.binding?.attemptId === attemptId);
 export const laneLabel = lane => `泳道 ${lane.binding?.attemptId ?? lane.attemptId ?? '（绑定缺失）'}`;
@@ -57,6 +60,21 @@ export function pendAnswer(ledger, answer, stageId, check) {
   return true;
 }
 export const laneRefusal = problem => `受管泳道绑定没有登记：${problem}。改正后重新答复；不需要泳道就不勾「登记受管泳道」。`;
+
+// 未收完的泳道清单（需求交付与独立 develop 的各结束路径共用）：待对账（reconcile）、还没回收（reclaim-pending，含回收失败后「先保留待回收」、
+// 结果待读或待核对的；收尾时不该还有 active，有也算）、实例已回收但空间待删除（spaceDeletionPending）。每项 { attemptId（绑定缺失又没记下时为 null）, stageId, space?, run?, reason }。
+export function unfinishedLanes(ledger) {
+  return (ledger.lanes ?? []).flatMap(lane => {
+    const { reclaim, binding } = lane;
+    const reason = lane.state === 'reconcile' ? `待对账：绑定缺失或不合法${lane.reason ? `（${lane.reason}）` : ''}，流程不会按猜出来的 ID 回收，须人工核对删除`
+      : lane.state === 'reclaimed' ? reclaim.spaceDeletionPending && '实例已回收，空间待删除'
+        : `未回收（${lane.state}；已失败 ${reclaim.attempts} 次${reclaim.lastError ? `，最近：${reclaim.lastError}` : ''}${lane.deferred ? `；先保留的理由：${lane.deferred.reason}` : ''}）`;
+    return reason ? [{ attemptId: binding?.attemptId ?? lane.attemptId ?? null, stageId: lane.stageId, ...binding?.space && { space: binding.space }, ...reclaim?.run && { run: reclaim.run }, reason }] : [];
+  });
+}
+// 清单的文字（每项一行，Markdown 列表）；没有未收完的是空串。
+export const unfinishedText = ledger => unfinishedLanes(ledger).map(item => `- 泳道 ${item.attemptId ?? '（绑定缺失）'}（阶段 ${item.stageId}${item.space ? `，空间 ${item.space}` : ''}${
+  item.run ? `，回收运行 coda://workflow-runs/${item.run}` : ''}）：${item.reason}`).join('\n');
 
 // 读冻结环境（session-environment-changes）的共用判定，需求交付与独立 develop 都用这一份：
 // 动作失败时，只有宿主明确说会话没有冻结环境（不是环境会话）才算「没有冻结环境」；读不到、越权、说不清原因都是读取失败，只能重新扫描或放弃。

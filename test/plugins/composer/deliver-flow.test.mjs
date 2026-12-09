@@ -31,7 +31,7 @@ test('需求交付流程通过方言校验；发现读环境改动，失败经�
   assert.equal(route('discover'), 'environment');
   assert.equal(route('environment'), 'context');
   assert.equal(route('plain'), 'context');
-  for (const [value, target] of [['collect', 'context'], ['discover', 'discover'], ['none', 'nothing'], ['stop', 'stopped'], ['acceptance', 'acceptance-heads'], ['sign', 'sign-next']]) {
+  for (const [value, target] of [['collect', 'context'], ['discover', 'discover'], ['none', 'nothing'], ['stop', 'stopped-lanes'], ['acceptance', 'acceptance-heads'], ['sign', 'sign-next']]) {
     assert.equal(route('after-register', { register: { route: value } }), target, value);
   }
   assert.deepEqual(nodes.collect.extensionElements.values.map(v => v.id), ['register', 'rescan', 'none', 'stop']);
@@ -172,7 +172,7 @@ test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项�
   assert.equal(route('after-release', { 'release-result': { route: 'lanes' } }), 'lane-next');
   assert.equal(route('acceptance-heads-gate', { 'acceptance-heads': { route: 'lanes' } }), 'lane-next', '换一轮先回收旧泳道');
   assert.equal(route('lane-next'), 'lane-gate');
-  for (const [value, target] of [['sign', 'sign-next'], ['collect', 'context'], ['stop', 'stopped'], ['release', 'release-ask'], ['acceptance', 'acceptance-heads'], ['done', 'summary'], ['reclaim', 'lane-reclaim'],
+  for (const [value, target] of [['sign', 'sign-next'], ['collect', 'context'], ['stop', 'stopped-lanes'], ['release', 'release-ask'], ['acceptance', 'acceptance-heads'], ['done', 'summary'], ['reclaim', 'lane-reclaim'],
     ['install', 'acceptance'], ['failed', 'lane-ask']]) {
     assert.equal(route('lane-gate', { 'lane-next': { route: value } }), target, value);
   }
@@ -194,6 +194,12 @@ test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项�
   assert.deepEqual(env('lane-stuck-result'), { RESPONSE: '=lane-stuck', ATTEMPT: '=lane-next.attempt' });
   assert.equal(route('after-lane-stuck', { 'lane-stuck-result': { route: 'stuck' } }), 'lane-stuck');
   assert.equal(route('after-lane-stuck', { 'lane-stuck-result': { route: 'next' } }), 'lane-next');
+  // 放弃的两条路（直接放弃、回收循环收完续接放弃）都先整理未收完的泳道再结束，结束输出 lanes。
+  assert.match(nodes['stopped-lanes'].script, /deliver\.mjs" stopped$/);
+  assert.equal(route('stopped-lanes'), 'stopped');
+  assert.deepEqual(elements.filter(e => e.targetRef === nodes['stopped-lanes']).map(e => e.sourceRef.id).sort(), ['after-register', 'lane-gate']);
+  assert.deepEqual(elements.filter(e => e.targetRef === nodes.stopped).map(e => e.sourceRef.id), ['stopped-lanes'], '只有整理未收完的泳道能到已放弃');
+  assert.deepEqual(values('stopped').map(v => [v.name, v.value]), [['lanes', '=stopped-lanes.lanes']]);
   // lane-next 只从各回收点、回收结果与失败处理进来。
   assert.deepEqual(elements.filter(e => e.targetRef === nodes['lane-next']).map(e => e.sourceRef.id).sort(),
     ['acceptance-heads-gate', 'acceptance-route', 'after-lane-stuck', 'after-register', 'after-release', 'hook-gate', 'lane-done-gate']);
