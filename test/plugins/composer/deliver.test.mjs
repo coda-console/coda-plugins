@@ -1265,6 +1265,41 @@ test('安装卡早退（备注为空、「仓库 提交」不对）也留对账�
   assert.equal(f.ledger().lanes[0].state, 'reclaimed');
 });
 
+test('早退时登记了合法绑定、同一轮又漏填绑定、再补回原绑定：重放消解同一轮的待对账记录，回收后台账只有一条 reclaimed、结束清单不列它；别一轮的待对账记录不动', t => {
+  const { f, attempt } = atPreview(t);
+  f.setLedger(l => { l.lanes = [{ attemptId: UUID('5'), stageId: '1.0', ownerRunId: RUN, state: 'reconcile', binding: null, reason: '旧一轮', raw: '' }]; });
+  const answer = (note, binding) => f.answer('preview', { choice: 'installed', note, options: { lane: true }, inputs: { laneBinding: binding ? JSON.stringify(binding) : '' } });
+  assert.match(answer('', bound(attempt)).feedback, /已装好时备注每行写「仓库 提交」/, '备注不合格，绑定合法照样登记');
+  assert.match(answer(NOTE).feedback, /勾了「登记受管泳道」却没有填绑定/);
+  assert.deepEqual(f.ledger().lanes.map(l => [l.binding?.attemptId ?? l.attemptId, l.state]), [[UUID('5'), 'reconcile'], [attempt, 'active'], [attempt, 'reconcile']]);
+  assert.equal(answer(NOTE, bound(attempt)).route, 'device-lane', '补回原绑定按重放');
+  assert.deepEqual(f.ledger().lanes.map(l => [l.binding?.attemptId ?? l.attemptId, l.state]), [[UUID('5'), 'reconcile'], [attempt, 'active']], '同一轮只留这一条登记');
+  assert.equal(f.answer('device', { choice: 'yes' }).route, 'lanes');
+  assert.equal(f.run('lane-next').outputs.attempt, attempt);
+  f.run('lane-done', { ATTEMPT: attempt, RUNS: reclaimRun(f, 'reclaim-1', RECLAIMED) });
+  assert.equal(f.run('lane-next').outputs.route, 'sign');
+  assert.deepEqual(f.ledger().lanes.map(l => [l.binding?.attemptId ?? l.attemptId, l.state]), [[UUID('5'), 'reconcile'], [attempt, 'reclaimed']]);
+  const text = f.run('summary').outputs.text;
+  assert.match(text, new RegExp(`- 泳道 ${UUID('5')}（阶段 1\\.0）：待对账`));
+  assert.doesNotMatch(text, new RegExp(attempt));
+});
+
+test('绑定的规范 JSON 超过 16384 字符：拒收、记本轮待对账，不登记 active、不发入场字段；恰为 16384 照常登记，设备卡字段过协议 fieldsProblem', t => {
+  const { f, attempt } = atPreview(t);
+  const sized = size => {
+    const b = bound(attempt, { heads: Array.from({ length: 64 }, (_, i) => ({ repo: `acme/${String(i).padStart(2, '0')}${'x'.repeat(192)}`, commit: sha('c') })) });
+    let excess = canonical(b).length - size;
+    for (const head of b.heads) { const cut = Math.min(excess, head.repo.length - 8); head.repo = head.repo.slice(0, head.repo.length - cut); excess -= cut; }
+    return b;
+  };
+  const over = installed(f, sized(16385));
+  assert.deepEqual([over.route, over.feedback], ['preview', '受管泳道绑定没有登记：LaneBinding 规范 JSON 有 16385 个字符，超过 16384 字符（宿主单个输入与卡片字段文本的上限）。改正后重新答复；不需要泳道就不勾「登记受管泳道」。']);
+  assert.deepEqual(f.ledger().lanes.map(l => [l.attemptId, l.state, l.binding]), [[attempt, 'reconcile', null]]);
+  const ok = installed(f, sized(16384)), fields = JSON.parse(ok.fields);
+  assert.deepEqual([ok.route, fields[1].text.length, fieldsProblem(fields, '设备验收')], ['device-lane', 16384, null]);
+  assert.deepEqual(f.ledger().lanes.map(l => [l.binding.attemptId, l.state]), [[attempt, 'active']]);
+});
+
 test('早退时只为回收而登记的绑定（缺 spaceName、network）不阻断设备验收：之后「已装好」不勾登记，设备卡照常发出、没有入场字段，泳道仍在台账等回收', t => {
   const { f, attempt } = atPreview(t);
   const recycleOnly = bound(attempt, { spaceName: undefined, network: undefined });

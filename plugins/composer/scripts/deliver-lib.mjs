@@ -155,6 +155,8 @@ const CREDENTIAL = [/\bbearer\s+\S/i, /\bsk-[A-Za-z0-9_-]{16,}/, /\b(?:token|sec
 const plainProblem = value => typeof value !== 'string' ? '须为字符串' : length(value) < 1 || length(value) > 200 ? '长度须在 1..200 个字符'
   : CONTROL.test(value) || NEWLINE.test(value) ? '含控制字符或换行' : value.includes('://') ? '不能含 URL' : UUID_LIKE.test(value) ? '不能含 UUID 样式的 ID'
     : CREDENTIAL.some(pattern => pattern.test(value)) ? '不能含凭据样式的内容' : SHELL.test(value) ? '含不允许的符号' : null;
+// 规范 JSON（canonical，即设备验收卡 lane-binding-v1 字段的文本）的长度上限（UTF-16 字符）：宿主单个选项输入与协议卡片字段文本的上限都是 16384。
+const LANE_BINDING_MAX = 16384;
 // 合法返回 null，否则一句原因。
 export function laneBindingProblem(binding) {
   if (!isObject(binding)) return 'LaneBinding 须为对象';
@@ -180,6 +182,8 @@ export function laneBindingProblem(binding) {
     const problem = binding[key] === undefined ? null : plainProblem(binding[key]);
     if (problem) return `${key} ${problem}`;
   }
+  const size = canonical(binding).length;
+  if (size > LANE_BINDING_MAX) return `LaneBinding 规范 JSON 有 ${size} 个字符，超过 ${LANE_BINDING_MAX} 字符（宿主单个输入与卡片字段文本的上限）`;
   return null;
 }
 const lanesOf = ledger => ledger.lanes ??= [];

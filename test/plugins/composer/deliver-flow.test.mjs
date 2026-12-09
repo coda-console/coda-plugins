@@ -152,7 +152,7 @@ test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项�
   assert.deepEqual(options, [{ id: 'lane', name: '登记受管泳道', detail: '要验收后端或需要泳道时勾上，填 preview-lane-open 给的受管就绪绑定',
     inputs: [{ id: 'laneBinding', label: '受管泳道绑定（LaneBinding v1 JSON）' }] }]);
   const doc = nodes.preview.documentation[0].text;
-  for (const text of ['ownerRunId={{run.id}}，attemptId={{acceptance-heads.attempt}}', 'preview-lane-open', 'requirement={{acceptance-heads.attempt}}', 'managed=true', '不会再另发一张「验收完了」卡',
+  for (const text of ['ownerRunId={{run.id}}，attemptId={{acceptance-heads.attempt}}', 'preview-lane-open', 'requirement={{acceptance-heads.attempt}}', 'managed=true', 'backendProjectId 传后端项目的 UUID，不能用默认名', '不会再另发一张「验收完了」卡',
     'backendProjectId 要是后端项目的 UUID，不能用默认名', '只有发起项目或冻结环境里的成员项目能开受管泳道', '已开泳道再回到登记时必须填绑定']) assert.ok(doc.includes(text), text);
   for (const name of ['attempt', 'route']) assert.ok(values('acceptance-heads').some(v => v.$type === 'coda:Output' && v.name === name), name);
   assert.deepEqual(values('preview-result').filter(v => v.$type === 'coda:Output').map(v => v.name), ['route', 'feedback', 'fields']);

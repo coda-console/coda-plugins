@@ -1,14 +1,22 @@
 // 泳道台账与父管理判定（deliver-lib 的纯函数）：LaneBinding v1 校验、登记、释放、回收重试、旧台账兼容。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cardOptions, decodeAnswer, hookInputs, laneBindingProblem, laneManaged, newLedger, nextReclaim, recordReclaim, registerLane, releaseLanes }
+import { canonical, cardOptions, decodeAnswer, hookInputs, laneBindingProblem, laneManaged, newLedger, nextReclaim, recordReclaim, registerLane, releaseLanes }
   from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { laneBindingOf } from '../../../plugins/composer/scripts/lanes.mjs';
 
 const sha = seed => seed.repeat(40).slice(0, 40);
 const uuid = seed => `${seed.repeat(8)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(12)}`;
 const OWNER = uuid('1');
 const binding = (over = {}) => ({ v: 1, ownerRunId: OWNER, attemptId: uuid('2'), backendProjectId: uuid('3'), backendCommit: sha('d'),
   heads: [{ repo: 'acme/ui', commit: sha('c') }, { repo: 'acme/coda', commit: sha('a') }], machine: uuid('4'), space: '0123456789ab', planDigest: '9'.repeat(64), ...over });
+// 规范 JSON 恰为 size 字符的 64 个 head 的合法绑定（make 是给 heads 覆盖的绑定工厂）：repo 先取近 200 字的上限，再依次截短到正好。
+const sizedBinding = (make, size) => {
+  const b = make({ heads: Array.from({ length: 64 }, (_, i) => ({ repo: `acme/${String(i).padStart(2, '0')}${'x'.repeat(192)}`, commit: sha('c') })) });
+  let excess = canonical(b).length - size;
+  for (const head of b.heads) { const cut = Math.min(excess, head.repo.length - 8); head.repo = head.repo.slice(0, head.repo.length - cut); excess -= cut; }
+  return b;
+};
 const ledgerWith = () => Object.assign(newLedger(OWNER), { stages: [{ id: '1.0', members: ['develop-1'] }, { id: '1.1', members: ['simple-1'] }] });
 
 test('LaneBinding v1：与后端 validateBinding 一致，合法返回 null；字段、类型、格式、可选字段与不认识的键逐条拒收', () => {
@@ -183,4 +191,24 @@ test('laneManaged：阶段里有任何 v1 泳道记录（含只有待对账记�
     ledger.lanes = [{ binding: binding(), stageId: '1.0', state, reclaim: {} }];
     assert.equal(laneManaged(ledger, { stage: 0 }), true, state);
   }
+});
+
+test('laneBindingOf：成员仓库带任意主机（企业主机、github.com、https、.git）都按去掉主机后的 owner/repo（不分大小写）对上绑定 heads 并核对 commit；不同主机同名有歧义拒收；对不上的照旧不比对', () => {
+  const check = heads => ({ who: '本交付', owner: OWNER, attemptId: uuid('2'), entry: false, heads, headName: '成员的 head', mayRun: () => true, scope: '' });
+  const text = JSON.stringify(binding({ heads: [{ repo: 'acme/ui', commit: sha('a') }] }));
+  for (const repo of ['git.example.org/acme/ui', 'https://git.example.org/Acme/UI.git', 'github.com/acme/ui']) {
+    assert.deepEqual(laneBindingOf(text, check([{ projectId: 'p', repo, commit: sha('b') }])), { error: `acme/ui 的 commit ${sha('a')} 不是成员的 head ${sha('b')}` }, repo);
+    assert.deepEqual(laneBindingOf(text, check([{ projectId: 'p', repo, commit: sha('a') }])), { binding: JSON.parse(text) }, repo);
+  }
+  const ambiguous = laneBindingOf(text, check([{ projectId: 'p', repo: 'github.com/acme/ui', commit: sha('a') }, { projectId: 'q', repo: 'git.example.org/acme/ui', commit: sha('a') }]));
+  assert.deepEqual(ambiguous, { error: 'acme/ui 对应多个成员仓库（github.com/acme/ui、git.example.org/acme/ui），按 owner/repo 分不清该核对哪一个的 commit' });
+  assert.deepEqual(laneBindingOf(text, check([{ projectId: 'p', repo: 'git.example.org/acme/other', commit: sha('b') }])), { binding: JSON.parse(text) }, '成员里找不到的仓库不比对');
+});
+
+test('LaneBinding v1：规范 JSON（与 lane-binding-v1 字段同一序列化）超过 16384 字符拒收，恰为 16384 接受', () => {
+  const ok = sizedBinding(binding, 16384), over = sizedBinding(binding, 16385);
+  assert.deepEqual([canonical(ok).length, canonical(over).length, ok.heads.length], [16384, 16385, 64]);
+  assert.equal(laneBindingProblem(ok), null);
+  assert.equal(laneBindingProblem(over), 'LaneBinding 规范 JSON 有 16385 个字符，超过 16384 字符（宿主单个输入与卡片字段文本的上限）');
+  assert.deepEqual(registerLane(ledgerWith(), over, '1.0'), { error: laneBindingProblem(over) });
 });

@@ -9,11 +9,13 @@ export { lanesRecorded } from './deliver-lib.mjs';
 const isTrue = value => value === true || value === 'true';
 export const laneOf = (ledger, attemptId) => (ledger.lanes ?? []).find(lane => lane.binding?.attemptId === attemptId);
 export const laneLabel = lane => `泳道 ${lane.binding?.attemptId ?? lane.attemptId ?? '（绑定缺失）'}`;
-// 仓库标识统一成小写的 owner/repo：去掉 https://、github.com/ 前缀和 .git 后缀（后端 heads 写 owner/repo，composer 成员写 github.com/owner/repo）。只用于比对，绑定本身的 repo 须是严格的 owner/repo。
-export const repoKey = repo => repo.trim().toLowerCase().replace(/^https:\/\//, '').replace(/^github\.com\//, '').replace(/\.git$/, '');
+// 仓库标识统一成小写的 owner/repo：去掉 https://、.git 后缀，取去掉主机后的最后两段（后端 heads 写 owner/repo，composer 成员写 github.com/owner/repo 或企业主机 host/owner/repo）。
+// 只用于比对，不改写台账与卡面上的原值；绑定本身的 repo 须是严格的 owner/repo。
+export const repoKey = repo => repo.trim().toLowerCase().replace(/^https:\/\//, '').replace(/\.git$/, '').split('/').slice(-2).join('/');
 
 // 安装卡上勾了「登记受管泳道」时填的绑定：LaneBinding v1，属主是 owner（原因里称作 who）、attemptId 是本轮签发的，
 // 绑定 heads 里凡是能对应到 heads（本次验收的 [{ projectId, repo, commit }]，两边都按 repoKey 比对）的仓库，commit 都要一致（原因里称作 headName）；
+// 对应到多个成员仓库（不同主机同名）分不清该比哪一个，拒收；
 // backendProjectId 正是本次验收的项目时，backendCommit 也要是它的待验 head（后端部署的就是这次要验的版本）；不在本次验收里的后端项目不比对。
 // 另有 composer 自己的登记规则：后端项目是本运行能运行回收的（mayRun，scope 写明哪些能）；要发入场卡（entry，「已装好」）时还要带 spaceName 与 network
 // （客户端 space.join 三项必填），只为回收而登记时不要求这两项。返回 { binding } 或 { error }。
@@ -29,8 +31,10 @@ export function laneBindingOf(text, { who, owner, attemptId, entry, heads, headN
   const backend = heads.find(h => h.projectId === binding.backendProjectId);
   if (backend && binding.backendCommit !== backend.commit)
     return { error: `backendCommit ${binding.backendCommit} 不是后端项目 ${binding.backendProjectId} 的${headName} ${backend.commit}（后端在本次验收中时，preview-lane-open 要传 commit=它的待验 head）` };
+  const members = Map.groupBy(heads, h => repoKey(h.repo));
   for (const head of binding.heads) {
-    const expected = heads.find(h => repoKey(h.repo) === repoKey(head.repo));
+    const [expected, ...more] = members.get(repoKey(head.repo)) ?? [];
+    if (more.length) return { error: `${head.repo} 对应多个成员仓库（${[expected, ...more].map(h => h.repo).join('、')}），按 owner/repo 分不清该核对哪一个的 commit` };
     if (expected && expected.commit !== head.commit) return { error: `${head.repo} 的 commit ${head.commit} 不是${headName} ${expected.commit}` };
   }
   return { binding };
@@ -43,6 +47,7 @@ const answerBinding = (answer, check) => {
 const pend = (ledger, stageId, check, reason, raw) => reconcileLane(ledger, { attemptId: check.attemptId, stageId, ownerRunId: check.owner, reason, raw });
 // 安装卡答复里的绑定：勾了「登记受管泳道」就按 check（laneBindingOf 的参数）核对后登记到 stageId（同一份已登记过的是重放，不再登记）。
 // 勾了却拒收（绑定缺失或不合法）时声明过开了泳道，在台账留一条本轮的待对账记录（reconcileLane）。调用方无论登记与否都要落盘。
+// 合法的绑定登记或重放后，同属主同一轮先前留下的待对账记录就此消解：每个 attemptId 只留这一条登记（别一轮的不动）。
 // 返回 { error }（拒收的原因），或 { released }（登记时同阶段转为待回收的旧泳道，调用方随即进回收循环；没勾或重放是空列表）。
 export function registerAnswer(ledger, answer, stageId, check) {
   if (answer.options?.lane !== true) return { released: [] };
@@ -50,6 +55,10 @@ export function registerAnswer(ledger, answer, stageId, check) {
   const known = lane.binding && laneOf(ledger, lane.binding.attemptId);
   const done = lane.error ? lane : known && canonical(known.binding) === canonical(lane.binding) ? { released: [] } : registerLane(ledger, lane.binding, stageId);
   if (done.error) pend(ledger, stageId, check, done.error, text);
+  else {
+    const { ownerRunId, attemptId } = lane.binding;
+    ledger.lanes = ledger.lanes.filter(l => !(l.state === 'reconcile' && l.binding === null && l.attemptId === attemptId && l.ownerRunId === ownerRunId));
+  }
   return done.error ? { error: done.error } : { released: done.released };
 }
 // 答复在核对绑定之前就被拒收（备注为空、「仓库 提交」不对等早退）：勾了「登记受管泳道」时照样按 registerAnswer 核对——合法的绑定（泳道已经开了）
