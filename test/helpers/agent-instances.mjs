@@ -20,12 +20,13 @@ export function fakeCoda(bin) {
   writeFileSync(path, `#!${process.execPath}\n` + String.raw`
 const table = ${JSON.stringify(table)};
 const [group, command, ref] = process.argv.slice(2), found = table[ref];
-// 插件模块经 coda self 回答的运行记录（照 CODA_RUNS 按运行 ID 取、CODA_FOLLOWERS 是跟着 PR 的运行）；问过什么记在 $FIXTURE/coda-calls。
+// 插件模块经 coda self 回答的运行记录（照 CODA_RUNS 按运行 ID 取、CODA_FOLLOWERS 是跟着 PR 的运行、CODA_HISTORY 是按节点的失败实例）；问过什么记在 $FIXTURE/coda-calls。
 if (group === 'self') {
   const env = process.env, input = JSON.parse(ref), run = JSON.parse(env.CODA_RUNS || '{}')[input.run];
   if (env.FIXTURE) require('node:fs').appendFileSync(env.FIXTURE + '/coda-calls', JSON.stringify(process.argv.slice(2)) + '\n');
   if (command === 'run') { if (!run) { console.error('运行不存在或宿主暂不可用'); process.exit(1); } console.log(JSON.stringify({ id: input.run, ...run })); }
   else if (command === 'pull-request-runs') console.log(JSON.stringify({ runs: JSON.parse(env.CODA_FOLLOWERS || '[]') }));
+  else if (command === 'node-history') console.log(JSON.stringify({ instances: JSON.parse(env.CODA_HISTORY || '{}')[input.node] ?? [] }));
   else process.exit(9);
   process.exit(0);
 }

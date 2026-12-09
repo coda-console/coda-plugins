@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
-import { environmentChangesProblem, environmentProjects, saveAtomic } from './deliver-lib.mjs';
-import { deviceCard, enterLanes, laneLabel, laneRefusal, laneStep, pendAnswer, registerAnswer } from './lanes.mjs';
-import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
+import { environmentProjects, saveAtomic } from './deliver-lib.mjs';
+import { deviceCard, enterLanes, environmentOf, laneLabel, laneRefusal, laneStep, noEnvironment, pendAnswer, registerAnswer } from './lanes.mjs';
+import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, lastFailure, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
 const statePath = join(env.CODA_ARTIFACTS, 'develop.json');
@@ -307,12 +307,13 @@ const proceed = (resume, reason) => {
   if (state.lanes?.length) save();
   return lanes ? 'lanes' : resume;
 };
-// 安装卡答复里的绑定：属主是本运行、attemptId 是本轮签发的，绑定 heads 里本仓库的 commit 要是 PR 的 head，后端项目是本运行能运行回收的（本轮记下的 projects）；
+// 安装卡答复里的绑定：属主是本运行、attemptId 是本轮签发的，绑定 heads 里本仓库的 commit 要是 PR 的 head，后端项目是本运行能运行回收的（本轮记下的 projects），
+// 后端项目就是本项目（projects 的第一项）时 backendCommit 也要是 PR 的 head；
 // 「已装好」（entry）还要带 spaceName 与 network。返回 { error } 或 { released }（见 lanes.mjs），没勾时不读 PR。
 const laneCheck = entry => {
   const url = parsePrUrl(state.pr);
   return { who: '本运行', owner: env.GITHUB_RUN_ID, attemptId: state.laneAttempt?.id, entry,
-    heads: [{ repo: `${url.host}/${url.repo}`, commit: state.head }], headName: 'PR 的 head', mayRun: id => state.laneAttempt?.projects.includes(id),
+    heads: [{ projectId: state.laneAttempt?.projects[0], repo: `${url.host}/${url.repo}`, commit: state.head }], headName: 'PR 的 head', mayRun: id => state.laneAttempt?.projects.includes(id),
     scope: '只有本项目或冻结环境里的成员项目能开受管泳道' };
 };
 const laneAnswer = (answer, entry) => answer.options?.lane === true ? registerAnswer(state, answer, LANE_STAGE, laneCheck(entry)) : { released: [] };
@@ -665,11 +666,23 @@ switch (action) {
     output('route', choice);
     break;
   }
-  // 每进一次安装与设备验收段签发新一轮的 attemptId，开受管泳道时用它；记下本轮能开受管泳道（运行回收）的项目：本项目，环境会话里另有冻结环境 entry、unique 映射的成员项目
-  // （SNAPSHOT 是最近一次读到的环境改动；不是环境会话、读不到或不合规范时只有本项目）。
+  // 「读取环境改动」（lane-scope）失败：按与需求交付同一份判定（lanes.mjs 的 noEnvironment）记下是「没有冻结环境」还是「读取失败」（带宿主原话），
+  // 交给紧接着的「签发验收轮次」用一次。
+  case 'lane-plain': {
+    const { error } = lastFailure(env.GITHUB_RUN_ID, 'lane-scope');
+    state.laneScope = noEnvironment(error) ? { mode: 'plain' } : { mode: 'failed', error: error || '读不到「读取环境改动」失败的原因，不能确认没有冻结环境' };
+    save();
+    break;
+  }
+  // 每进一次安装与设备验收段签发新一轮的 attemptId，开受管泳道时用它；记下本轮能开受管泳道（运行回收）的项目：本项目，环境会话里另有冻结环境 entry、unique 映射的成员项目。
+  // 读环境成功时 SNAPSHOT 是这次读到的改动清单，严格校验；失败时用 lane-plain 刚记下的结论：没有冻结环境只有本项目。
+  // 读取失败（含清单不合规范）不签发本轮、不进安装，交主 Agent 重新扫描或回到进行中（route failed，error 是原因）。
   case 'lane-attempt': {
-    const snapshot = JSON.parse(env.SNAPSHOT || 'null'), { project } = self('run', { run: env.GITHUB_RUN_ID });
-    const members = snapshot && !environmentChangesProblem(snapshot) ? environmentProjects(snapshot) : [];
+    const scope = state.laneScope;
+    delete state.laneScope;
+    const found = scope ? (scope.mode === 'plain' ? { snapshot: null } : { error: scope.error }) : environmentOf(env.SNAPSHOT);
+    if (found.error) { save(); output('error', found.error); output('route', 'failed'); break; }
+    const members = found.snapshot ? environmentProjects(found.snapshot) : [], { project } = self('run', { run: env.GITHUB_RUN_ID });
     state.ownerRunId = env.GITHUB_RUN_ID;
     state.laneAttempt = { id: randomUUID(), stageId: LANE_STAGE, issuedAt: new Date().toISOString(), projects: [...new Set([project, ...members])] };
     // 换了一轮，旧轮还 active 的泳道立即转待回收：有要回收的先进回收循环，收完续接本轮的安装卡（install）；没有泳道照原路线。
@@ -679,12 +692,19 @@ switch (action) {
     output('route', route);
     break;
   }
+  // 读取冻结环境失败卡的答复：「重新扫描」回到读取环境改动；「回到进行中」（备注必填）带着原因回到需求进行中，本轮不签发。
+  case 'lane-rescan': {
+    const { choice, note = '' } = JSON.parse(env.RESPONSE);
+    if (choice === 'progress') back(`读取冻结环境失败，没有进入安装与设备验收：\n${note}`);
+    output('route', choice === 'progress' ? 'progress' : 'rescan');
+    break;
+  }
   // 安装结果：勾了「登记受管泳道」的绑定核对后登记，不合格回到本卡写明原因、不登记。已装好给出合一设备验收卡的字段；
   // 带着绑定回到进行中（只为回收而登记，不要求 spaceName、network）先回收再续接进行中。
   case 'preview': {
     const answer = JSON.parse(env.PREVIEW), { choice, note = '' } = answer;
     if (choice === 'progress' && !note.trim()) {
-      // 早退也要留对账：勾了登记而绑定缺失或不合法时先留待对账记录并落盘（合法绑定不在这里登记）。
+      // 早退也照样核对勾了的绑定并落盘：合法的登记为本轮 active 以便回收，缺失或不合法的留待对账记录。
       if (answer.options?.lane === true && pendAnswer(state, answer, LANE_STAGE, laneCheck(false))) save();
       output('feedback', '回到进行中必须在备注中写具体意见。'); output('route', 'preview'); break;
     }

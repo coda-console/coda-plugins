@@ -1,16 +1,17 @@
 // 受管泳道（README「受管泳道」）：需求交付（deliver.mjs）与独立监督开发（develop.mjs）共用的绑定核对与登记、合一设备验收卡的字段、owner 回收循环。
 // 台账是调用方的 deliver.json / develop.json（形状见 deliver-lib 的泳道台账），这里原地改传入的台账，由调用方落盘。
-import { canonical, fieldsProblem, laneBindingProblem, nextReclaim, recordReclaim, reconcileLane, registerLane, releaseLanes } from './deliver-lib.mjs';
+import { canonical, environmentChangesProblem, fieldsProblem, laneBindingProblem, nextReclaim, recordReclaim, reconcileLane, registerLane, releaseLanes } from './deliver-lib.mjs';
 import { lastFailure, trySelf } from './shared.mjs';
 
 const isTrue = value => value === true || value === 'true';
 export const laneOf = (ledger, attemptId) => (ledger.lanes ?? []).find(lane => lane.binding?.attemptId === attemptId);
 export const laneLabel = lane => `泳道 ${lane.binding?.attemptId ?? lane.attemptId ?? '（绑定缺失）'}`;
-// 仓库标识统一成小写的 owner/repo：去掉 https://、github.com/ 前缀和 .git 后缀（后端 heads 写 owner/repo，composer 成员写 github.com/owner/repo）。
+// 仓库标识统一成小写的 owner/repo：去掉 https://、github.com/ 前缀和 .git 后缀（后端 heads 写 owner/repo，composer 成员写 github.com/owner/repo）。只用于比对，绑定本身的 repo 须是严格的 owner/repo。
 export const repoKey = repo => repo.trim().toLowerCase().replace(/^https:\/\//, '').replace(/^github\.com\//, '').replace(/\.git$/, '');
 
 // 安装卡上勾了「登记受管泳道」时填的绑定：LaneBinding v1，属主是 owner（原因里称作 who）、attemptId 是本轮签发的，
-// 绑定 heads 里凡是能对应到 heads（本次验收的 [{ repo, commit }]，两边都按 repoKey 比对）的仓库，commit 都要一致（原因里称作 headName）；
+// 绑定 heads 里凡是能对应到 heads（本次验收的 [{ projectId, repo, commit }]，两边都按 repoKey 比对）的仓库，commit 都要一致（原因里称作 headName）；
+// backendProjectId 正是本次验收的项目时，backendCommit 也要是它的待验 head（后端部署的就是这次要验的版本）；不在本次验收里的后端项目不比对。
 // 另有 composer 自己的登记规则：后端项目是本运行能运行回收的（mayRun，scope 写明哪些能）；要发入场卡（entry，「已装好」）时还要带 spaceName 与 network
 // （客户端 space.join 三项必填），只为回收而登记时不要求这两项。返回 { binding } 或 { error }。
 export function laneBindingOf(text, { who, owner, attemptId, entry, heads, headName, mayRun, scope }) {
@@ -22,6 +23,9 @@ export function laneBindingOf(text, { who, owner, attemptId, entry, heads, headN
   if (binding.attemptId !== attemptId) return { error: `attemptId ${binding.attemptId} 不是本轮签发的 ${attemptId}（旧一轮的绑定不收，请用本轮的 attemptId 重新开泳道）` };
   if (entry && (binding.spaceName === undefined || binding.network === undefined)) return { error: '绑定缺 spaceName 或 network：客户端 space.join 要求 id、name、network 三项必填' };
   if (!mayRun(binding.backendProjectId)) return { error: `backendProjectId ${binding.backendProjectId} 不是${who}能运行回收的项目（${scope}）` };
+  const backend = heads.find(h => h.projectId === binding.backendProjectId);
+  if (backend && binding.backendCommit !== backend.commit)
+    return { error: `backendCommit ${binding.backendCommit} 不是后端项目 ${binding.backendProjectId} 的${headName} ${backend.commit}（后端在本次验收中时，preview-lane-open 要传 commit=它的待验 head）` };
   for (const head of binding.heads) {
     const expected = heads.find(h => repoKey(h.repo) === repoKey(head.repo));
     if (expected && expected.commit !== head.commit) return { error: `${head.repo} 的 commit ${head.commit} 不是${headName} ${expected.commit}` };
@@ -45,20 +49,32 @@ export function registerAnswer(ledger, answer, stageId, check) {
   if (done.error) pend(ledger, stageId, check, done.error, text);
   return done.error ? { error: done.error } : { released: done.released };
 }
-// 答复在核对绑定之前就被拒收（备注为空、「仓库 提交」不对等早退）：勾了「登记受管泳道」而绑定缺失或不合法时，同样先留本轮的待对账记录；
-// 合法的绑定不在这里登记，等正常答复时再登记。留了记录返回 true（调用方落盘）。
+// 答复在核对绑定之前就被拒收（备注为空、「仓库 提交」不对等早退）：勾了「登记受管泳道」时照样按 registerAnswer 核对——合法的绑定（泳道已经开了）
+// 持久登记为本轮 active，之后照常回收，重放同一份按幂等处理；缺失或不合法的留本轮的待对账记录。这次答复仍然拒收。勾了就返回 true（调用方落盘）。
 export function pendAnswer(ledger, answer, stageId, check) {
   if (answer.options?.lane !== true) return false;
-  const { text, lane } = answerBinding(answer, check);
-  if (lane.error) pend(ledger, stageId, check, lane.error, text);
-  return Boolean(lane.error);
+  registerAnswer(ledger, answer, stageId, check);
+  return true;
 }
 export const laneRefusal = problem => `受管泳道绑定没有登记：${problem}。改正后重新答复；不需要泳道就不勾「登记受管泳道」。`;
 
-// 合一的「设备验收」卡：本轮（attemptId）登记了 active 且合法的绑定时，先「进入验收」（加入泳道空间、打开泳道机器）再给出规范化的绑定；
-// 本轮没登记就是空列表，卡和原来一样（上一轮还 active 的泳道不上卡，留在台账里等回收）。
+// 读冻结环境（session-environment-changes）的共用判定，需求交付与独立 develop 都用这一份：
+// 动作失败时，只有宿主明确说会话没有冻结环境（不是环境会话）才算「没有冻结环境」；读不到、越权、说不清原因都是读取失败，只能重新扫描或放弃。
+export const noEnvironment = error => /运行所属的会话没有冻结的环境|没有本机会话/.test(error);
+// 动作成功给出的改动清单（JSON 文字）：严格校验，返回 { snapshot } 或 { error }（不合规范是读取失败，不当作没有改动）。
+export function environmentOf(text) {
+  let snapshot;
+  try { snapshot = JSON.parse(text); } catch { return { error: '环境改动清单不是 JSON' }; }
+  const problem = environmentChangesProblem(snapshot);
+  return problem ? { error: `环境改动清单不合规范：${problem}` } : { snapshot };
+}
+
+// 合一的「设备验收」卡：本轮（attemptId）登记了 active 且合法、能入场（带 spaceName 与 network，space.join 三项必填）的绑定时，
+// 先「进入验收」（加入泳道空间、打开泳道机器）再给出规范化的绑定；本轮没登记、或只为回收而登记（缺这两项）就是空列表，卡和原来一样，
+// 泳道照样留在台账里等回收（上一轮还 active 的泳道同样不上卡）。
 export function laneFields(ledger, attemptId) {
-  const lane = (ledger.lanes ?? []).find(l => l.binding?.attemptId === attemptId && l.state === 'active' && !laneBindingProblem(l.binding));
+  const lane = (ledger.lanes ?? []).find(l => l.binding?.attemptId === attemptId && l.state === 'active' && !laneBindingProblem(l.binding)
+    && l.binding.spaceName !== undefined && l.binding.network !== undefined);
   if (!lane) return [];
   const { space, spaceName, network, machine } = lane.binding;
   return [{ type: 'operations', id: 'lane-entry-v1', label: '进入验收', steps: [

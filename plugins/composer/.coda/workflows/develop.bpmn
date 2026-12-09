@@ -392,21 +392,45 @@ PR：{{pr.url}}
     <exclusiveGateway id="acceptance-choice" name="是否设备验收" default="acceptance-skip" />
     <sequenceFlow id="acceptance-needed" sourceRef="acceptance-choice" targetRef="lane-scope"><conditionExpression xsi:type="tFormalExpression">=inputs.devices and inputs.delivery = ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="acceptance-skip" sourceRef="acceptance-choice" targetRef="premerge" />
-    <!-- 每次进入安装与设备验收段之前签发新一轮的 attemptId（受管泳道用，安装卡上写出）：先读会话的冻结环境，环境里 entry、unique 映射的成员项目也能开受管泳道；
-         不是环境会话（动作失败）只有本项目。备注写错回到安装卡不经过这里，attemptId 不变。 -->
+    <!-- 每次进入安装与设备验收段之前签发新一轮的 attemptId（受管泳道用，安装卡上写出）：先读会话的冻结环境，环境里 entry、unique 映射的成员项目也能开受管泳道。
+         动作失败时按与需求交付同一份判定区分：宿主明确说没有冻结环境（不是环境会话）只有本项目；读取失败（含清单不合规范）不签发、不进安装，
+         交主 Agent 重新扫描或回到进行中。备注写错回到安装卡不经过这里，attemptId 不变。 -->
     <serviceTask id="lane-scope" name="读取环境改动" coda:action="session-environment-changes" />
     <boundaryEvent id="lane-scope-plain" attachedToRef="lane-scope"><errorEventDefinition /></boundaryEvent>
-    <sequenceFlow id="lane-scope-plain-flow" sourceRef="lane-scope-plain" targetRef="lane-attempt" />
+    <sequenceFlow id="lane-scope-plain-flow" sourceRef="lane-scope-plain" targetRef="lane-plain" />
+    <scriptTask id="lane-plain" name="读环境失败的原因" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-plain</script>
+    </scriptTask>
+    <sequenceFlow id="lane-plain-attempt" sourceRef="lane-plain" targetRef="lane-attempt" />
     <sequenceFlow id="lane-scope-done" sourceRef="lane-scope" targetRef="lane-attempt" />
     <scriptTask id="lane-attempt" name="签发验收轮次" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="SNAPSHOT" value="=lane-scope.snapshot" /><coda:output name="attempt" /><coda:output name="route" /></extensionElements>
+      <extensionElements><coda:env name="SNAPSHOT" value="=lane-scope.snapshot" /><coda:output name="attempt" /><coda:output name="route" /><coda:output name="error" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-attempt</script>
     </scriptTask>
     <!-- 签发新一轮时，旧轮还 active 的泳道立即转待回收：有要回收的先进回收循环，收完（续接点 install）再进本轮的安装卡。 -->
     <sequenceFlow id="lane-attempt-route" sourceRef="lane-attempt" targetRef="lane-attempt-gate" />
     <exclusiveGateway id="lane-attempt-gate" name="换轮先回收旧泳道吗" default="lane-attempt-enter" />
     <sequenceFlow id="lane-attempt-lanes" sourceRef="lane-attempt-gate" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=lane-attempt.route = "lanes"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-attempt-failed" sourceRef="lane-attempt-gate" targetRef="lane-scope-failed"><conditionExpression xsi:type="tFormalExpression">=lane-attempt.route = "failed"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-attempt-enter" sourceRef="lane-attempt-gate" targetRef="acceptance" />
+    <userTask id="lane-scope-failed" name="读取冻结环境失败" coda:noteLabel="回到进行中的原因">
+      <documentation>主 Agent：进入安装与设备验收之前读取会话的冻结环境失败，本轮没有签发 attemptId，不能装预览版、开受管泳道：
+{{lane-attempt.error}}
+排查后选「重新扫描」重新读取；要先回去处理就选「回到进行中」，备注写原因。</documentation>
+      <extensionElements>
+        <coda:choice id="rescan" name="重新扫描" primary="true" />
+        <coda:choice id="progress" name="回到进行中" note="required" />
+      </extensionElements>
+    </userTask>
+    <sequenceFlow id="lane-scope-failed-answer" sourceRef="lane-scope-failed" targetRef="lane-rescan" />
+    <scriptTask id="lane-rescan" name="读取环境失败的处理" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="RESPONSE" value="=lane-scope-failed" /><coda:output name="route" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-rescan</script>
+    </scriptTask>
+    <sequenceFlow id="lane-rescan-route" sourceRef="lane-rescan" targetRef="lane-rescan-gate" />
+    <exclusiveGateway id="lane-rescan-gate" name="重新扫描吗" default="lane-rescan-again" />
+    <sequenceFlow id="lane-rescan-progress" sourceRef="lane-rescan-gate" targetRef="resume"><conditionExpression xsi:type="tFormalExpression">=lane-rescan.route = "progress"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-rescan-again" sourceRef="lane-rescan-gate" targetRef="lane-scope" />
     <subProcess id="acceptance" name="安装与设备验收" coda:optional="true">
       <startEvent id="acceptance-start" />
       <sequenceFlow id="acceptance-enter" sourceRef="acceptance-start" targetRef="hold-choice" />
@@ -458,7 +482,7 @@ PR：{{pr.url}}
 {{if inputs.device = "" then "" else "你发起的运行如果要用设备之外的组、而本段没占着它，会在占着设备时去排队，可能和别的需求互相等住；只有验收期间要独占的共享环境组（比如需求分支专用的后端部署组）才有这个风险，这样的组要在开工时填进「验收时占用」；host 这类构建名额组不要填。"}}
 {{if inputs.hold = "" then "" else "本段还占着组 " + inputs.hold + "：你在这张任务里发起、要用这个组的运行借用它，不另排队；别的要用这个组的运行，按这个组的名额排队。"}}
 本轮：ownerRunId={{run.id}}，attemptId={{lane-attempt.attempt}}。
-要验收后端或需要泳道时：在本项目（或冻结环境里的成员项目）调 preview-lane-open，传 ownerRunId={{run.id}}、requirement={{lane-attempt.attempt}}、managed=true，可选 plan（JSON）和 heads（本仓库写 {{pr.head}}），backendProjectId 传后端项目的 UUID，不能用默认名；拿到受管就绪绑定（LaneBinding v1 JSON）后，答「已装好」时勾上「登记受管泳道」，把绑定原样填进它的「受管泳道绑定」，流程核对属主、本轮 attemptId、项目与 head 后登记，由本运行按时回收。绑定须带 spaceName 与 network（客户端加入空间要这三项）。不需要泳道就不勾，卡面和原来一样。
+要验收后端或需要泳道时：在本项目（或冻结环境里的成员项目）调 preview-lane-open，传 ownerRunId={{run.id}}、requirement={{lane-attempt.attempt}}、managed=true，可选 plan（JSON）和 heads（本仓库写 {{pr.head}}），backendProjectId 传后端项目的 UUID，不能用默认名；后端项目就是本项目（在本次验收中）时还要传 commit={{pr.head}}（该后端项目的待验 head），绑定的 backendCommit 须与它一致；拿到受管就绪绑定（LaneBinding v1 JSON）后，答「已装好」时勾上「登记受管泳道」，把绑定原样填进它的「受管泳道绑定」，流程核对属主、本轮 attemptId、项目与 head 后登记，由本运行按时回收。绑定须带 spaceName 与 network（客户端加入空间要这三项）。不需要泳道就不勾，卡面和原来一样。
 已开泳道再回到进行中时必须填绑定：选「回到进行中」也勾上「登记受管泳道」填进去，流程登记后随即回收这条泳道。
 不会再另发一张「验收完了」卡：用户在合一的「设备验收」卡上点「进入验收」进泳道、给结论。
 需要先修改时选「回到进行中」，备注必填，说明待处理问题；回到「需求进行中」后派一块修好再提交验收。</documentation>

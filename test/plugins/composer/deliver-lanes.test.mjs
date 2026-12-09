@@ -8,26 +8,39 @@ const sha = seed => seed.repeat(40).slice(0, 40);
 const uuid = seed => `${seed.repeat(8)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(12)}`;
 const OWNER = uuid('1');
 const binding = (over = {}) => ({ v: 1, ownerRunId: OWNER, attemptId: uuid('2'), backendProjectId: uuid('3'), backendCommit: sha('d'),
-  heads: [{ repo: 'github.com/acme/ui', commit: sha('c') }, { repo: 'github.com/acme/coda', commit: sha('a') }], machine: uuid('4'), space: 'space-1', planDigest: 'sha256:x', ...over });
+  heads: [{ repo: 'acme/ui', commit: sha('c') }, { repo: 'acme/coda', commit: sha('a') }], machine: uuid('4'), space: '0123456789ab', planDigest: '9'.repeat(64), ...over });
 const ledgerWith = () => Object.assign(newLedger(OWNER), { stages: [{ id: '1.0', members: ['develop-1'] }, { id: '1.1', members: ['simple-1'] }] });
 
-test('LaneBinding v1：合法返回 null（heads 可以是空数组）；字段、类型、可选字段与不认识的键逐条拒收', () => {
+test('LaneBinding v1：与后端 validateBinding 一致，合法返回 null；字段、类型、格式、可选字段与不认识的键逐条拒收', () => {
   assert.equal(laneBindingProblem(binding()), null);
-  assert.equal(laneBindingProblem(binding({ heads: [] })), null, '后端不传 heads 时给 []');
-  assert.equal(laneBindingProblem(binding({ spaceName: '空间', network: 'net', host: 'mac-1' })), null);
+  assert.equal(laneBindingProblem(binding({ spaceName: '空间', network: 'net', host: 'coda-preview@rig' })), null);
+  assert.equal(laneBindingProblem(binding({ heads: [{ repo: 'Acme_1/ui.web-2', commit: sha('c') }], spaceName: 'x'.repeat(200) })), null, 'owner/repo 的字符集与 200 字上限');
   for (const [why, bad] of [
     ['不是对象', null], ['数组', []], ['v 不是 1', binding({ v: 2 })], ['多余的键', binding({ extra: 1 })], ['空字符串键', binding({ '': 1 })],
     ['ownerRunId 不是 UUID', binding({ ownerRunId: 'deliver-1' })], ['UUID 大写', binding({ attemptId: uuid('a').toUpperCase() })],
     ['attemptId 缺失', Object.fromEntries(Object.entries(binding()).filter(([key]) => key !== 'attemptId'))],
     ['backendProjectId 不是 UUID', binding({ backendProjectId: 'p-1' })], ['machine 不是 UUID', binding({ machine: 3 })],
     ['SHA 短', binding({ backendCommit: 'abc' })], ['SHA 大写', binding({ backendCommit: sha('A') })],
-    ['heads 不是数组', binding({ heads: {} })], ['后端多给的 projectId', binding({ projectId: uuid('3') })], ['后端多给的 fixtureCommit', binding({ fixtureCommit: sha('d') })],
-    ['heads 项多余键', binding({ heads: [{ repo: 'r', commit: sha('a'), extra: 1 }] })],
-    ['heads 仓库重复', binding({ heads: [{ repo: 'r', commit: sha('a') }, { repo: 'r', commit: sha('b') }] })],
-    ['heads 的 commit 非法', binding({ heads: [{ repo: 'r', commit: 'zz' }] })], ['heads 的 repo 为空', binding({ heads: [{ repo: ' ', commit: sha('a') }] })],
+    ['heads 不是数组', binding({ heads: {} })], ['heads 为空', binding({ heads: [] })],
+    ['heads 超过 64 项', binding({ heads: Array.from({ length: 65 }, (_, i) => ({ repo: `acme/r${i}`, commit: sha('a') })) })],
+    ['repo 带 github.com 前缀', binding({ heads: [{ repo: 'github.com/acme/ui', commit: sha('c') }] })], ['repo 是 URL', binding({ heads: [{ repo: 'https://github.com/acme/ui', commit: sha('c') }] })],
+    ['repo 以点开头', binding({ heads: [{ repo: '.acme/ui', commit: sha('c') }] })], ['repo 缺 owner', binding({ heads: [{ repo: 'ui', commit: sha('c') }] })],
+    ['repo 含凭据样式', binding({ heads: [{ repo: 'acme/sk-abcdefghijklmnopqrstu', commit: sha('c') }] })], ['heads 项缺 commit', binding({ heads: [{ repo: 'acme/ui' }] })],
+    ['space 不是 12 位十六进制', binding({ space: 'space-1' })], ['space 大写', binding({ space: '0123456789AB' })],
+    ['planDigest 带前缀', binding({ planDigest: 'sha256:x' })], ['planDigest 带 sha256: 前缀的 64 位', binding({ planDigest: `sha256:${'9'.repeat(64)}` })],
+    ['host 带 ://', binding({ host: 'https://rig' })], ['spaceName 带 UUID', binding({ spaceName: `泳道 ${uuid('a')}` })], ['network 带 shell 字符', binding({ network: 'net;rm' })],
+    ['spaceName 换行', binding({ spaceName: 'a\nb' })], ['host 带凭据样式', binding({ host: 'token=abc' })], ['spaceName 超过 200 字', binding({ spaceName: 'x'.repeat(201) })], ['后端多给的 projectId', binding({ projectId: uuid('3') })], ['后端多给的 fixtureCommit', binding({ fixtureCommit: sha('d') })],
+    ['heads 项多余键', binding({ heads: [{ repo: 'acme/r', commit: sha('a'), extra: 1 }] })],
+    ['heads 仓库重复', binding({ heads: [{ repo: 'acme/r', commit: sha('a') }, { repo: 'acme/r', commit: sha('b') }] })],
+    ['repo 是 toString 为 null 的对象', binding({ heads: [{ repo: { toString: null }, commit: 'bad' }] })], ['repo 是对象', binding({ heads: [{ repo: { toString: null }, commit: sha('a') }] })],
+    ['repo 是数字', binding({ heads: [{ repo: 1, commit: sha('a') }] })],
+    ['heads 的 commit 非法', binding({ heads: [{ repo: 'acme/r', commit: 'zz' }] })], ['heads 的 repo 为空', binding({ heads: [{ repo: ' ', commit: sha('a') }] })],
     ['space 为空', binding({ space: '' })], ['planDigest 不是字符串', binding({ planDigest: 1 })],
-    ['可选 spaceName 为空', binding({ spaceName: '' })], ['可选 network 不是字符串', binding({ network: 1 })], ['可选 host 为空白', binding({ host: '  ' })],
+    ['可选 spaceName 为空', binding({ spaceName: '' })], ['可选 network 不是字符串', binding({ network: 1 })],
   ]) assert.equal(typeof laneBindingProblem(bad), 'string', why);
+  // 原因只写字段路径，不对畸形的原始值做字符串转换（toString 为 null 的对象也不抛异常）。
+  assert.equal(laneBindingProblem(binding({ heads: [{ repo: { toString: null }, commit: 'bad' }] })), 'heads[0].commit 须为 40 位小写十六进制');
+  assert.equal(laneBindingProblem(binding({ heads: [{ repo: 'acme/a', commit: sha('a') }, { repo: { toString: null }, commit: sha('a') }] })), 'heads[1].repo 须为字符串');
 });
 
 test('registerLane：校验 binding 与属主、attemptId 不能重复；同阶段原 active 转 reclaim-pending；别的阶段不动', () => {
@@ -39,7 +52,7 @@ test('registerLane：校验 binding 与属主、attemptId 不能重复；同阶�
   const first = registerLane(ledger, binding(), '1.0').lane;
   assert.deepEqual([first.state, first.stageId, first.reclaim], ['active', '1.0', { attempts: 0, lastError: null, at: null, run: null, instanceReclaimed: false, spaceDeleted: false, spaceDeletionPending: false }]);
   assert.match(registerLane(ledger, binding(), '1.0').error, /已登记过/, '重验、换 head、退回修改都要换新 attemptId');
-  assert.match(registerLane(ledger, binding({ heads: [{ repo: 'x', commit: sha('e') }] }), '1.1').error, /已登记过/, '换 stage 也不行');
+  assert.match(registerLane(ledger, binding({ heads: [{ repo: 'acme/x', commit: sha('e') }] }), '1.1').error, /已登记过/, '换 stage 也不行');
   const other = registerLane(ledger, binding({ attemptId: uuid('5') }), '1.1').lane;
   const second = registerLane(ledger, binding({ attemptId: uuid('6') }), '1.0').lane;
   assert.deepEqual(ledger.lanes.map(l => l.state), ['reclaim-pending', 'active', 'active']);

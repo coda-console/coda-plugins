@@ -6,9 +6,9 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { closeFences, detailsBlock } from './details.mjs';
 import { command, lastFailure as failureIn, output as write, ownEnv, trySelf } from './shared.mjs';
-import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, environmentProjects, hookInputs, mergedDrift, newLedger,
+import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentProjects, hookInputs, mergedDrift, newLedger,
   optionsProblem, reclaimByDelivery, parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
-import { deviceCard, enterLanes as enter, laneLabel, laneRefusal, laneStep, pendAnswer, registerAnswer as register } from './lanes.mjs';
+import { deviceCard, enterLanes as enter, environmentOf, laneLabel, laneRefusal, laneStep, noEnvironment, pendAnswer, registerAnswer as register } from './lanes.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID;
 const ledgerPath = join(env.CODA_ARTIFACTS, 'deliver.json'), environmentPath = join(env.CODA_ARTIFACTS, 'environment.json');
@@ -321,14 +321,15 @@ const enterLanes = (resume, release) => enter(ledger, resume, release);
 const proceed = (route, release) => { const lanes = enterLanes(route, release); save(ledger); output('route', lanes ? 'lanes' : route); };
 // 本交付能对哪个项目调 run-workflows（回收泳道）：环境会话是冻结环境里 entry、unique 映射的项目，非环境会话只有发起项目（同 hooksSkipped）。
 const mayRun = projectId => { const found = environment(); return found.mode === 'environment' ? allowedProjects(found).includes(projectId) : projectId === ledger.entryProjectId; };
-// 安装卡答复里的绑定：属主是本交付、attemptId 是本轮签发的，绑定里凡是当前阶段成员仓库的 head 都要是成员的 head，后端项目是本交付能回收的；
+// 安装卡答复里的绑定：属主是本交付、attemptId 是本轮签发的，绑定里凡是当前阶段成员仓库的 head 都要是成员的 head，后端项目是本交付能回收的，
+// 后端项目正是当前阶段某个成员的项目时 backendCommit 要是那个成员的 head；
 // 要发入场卡（entry，「已装好」）时还要带 spaceName 与 network，「回到登记」只为回收而登记，不要求这两项。返回 { error } 或 { released }（见 lanes.mjs）。
 const laneCheck = (current, entry) => ({ who: '本交付', owner: runId, attemptId: ledger.attempt?.id, entry,
-  heads: current.map(m => ({ repo: m.ready.repo, commit: m.ready.head })), headName: '成员的 head', mayRun, scope: '只有发起项目或冻结环境里的成员项目能开受管泳道' });
+  heads: current.map(m => ({ projectId: m.ready.projectId, repo: m.ready.repo, commit: m.ready.head })), headName: '成员的 head', mayRun, scope: '只有发起项目或冻结环境里的成员项目能开受管泳道' });
 const registerAnswer = (answer, current, stageId, entry) => register(ledger, answer, stageId, laneCheck(current, entry));
 // 拒收：台账里可能多了本轮的待对账记录，先落盘再回到安装卡。
 const laneRefused = problem => { save(ledger); output('feedback', laneRefusal(problem)); output('route', 'preview'); };
-// 备注不合格的早退：同一答复勾了登记而绑定缺失或不合法时先留待对账记录并落盘（合法绑定不在这里登记），再带着原因回到安装卡。
+// 备注不合格的早退：同一答复勾了登记时照样核对绑定并落盘（合法的登记为本轮 active 以便回收，缺失或不合法的留待对账记录），再带着原因回到安装卡。
 const noteRefused = (answer, current, stageId, entry, feedback) => {
   if (pendAnswer(ledger, answer, stageId, laneCheck(current, entry))) save(ledger);
   output('feedback', feedback); output('route', 'preview');
@@ -343,10 +344,8 @@ switch (action) {
     break;
   // 环境会话：严格校验冻结环境的改动清单；不合规范直接失败，不当作没有改动。
   case 'environment': {
-    let snapshot;
-    try { snapshot = JSON.parse(env.SNAPSHOT); } catch { stop('环境改动清单不是 JSON'); }
-    const problem = environmentChangesProblem(snapshot);
-    if (problem) stop(`环境改动清单不合规范：${problem}`);
+    const { snapshot, error } = environmentOf(env.SNAPSHOT);
+    if (error) stop(error);
     if (ledger.checkoutId && ledger.checkoutId !== snapshot.checkoutId) stop(`冻结环境变了：台账是 ${ledger.checkoutId}，现在是 ${snapshot.checkoutId}`);
     Object.assign(ledger, { checkoutId: snapshot.checkoutId, entryProjectId: snapshot.entryProjectId });
     save(ledger);
@@ -357,7 +356,7 @@ switch (action) {
   // 清单读不到、越权、或问不清原因时一律阻断，把宿主的原话交给主 Agent，只能重新扫描或放弃。
   case 'plain': {
     const { error } = lastFailure('discover');
-    if (!ledger.checkoutId && /运行所属的会话没有冻结的环境|没有本机会话/.test(error)) {
+    if (!ledger.checkoutId && noEnvironment(error)) {
       ledger.entryProjectId ??= self('run', { run: runId }).project;
       save(ledger);
       writeFileSync(environmentPath, JSON.stringify({ mode: 'plain', snapshot: null }));

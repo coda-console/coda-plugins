@@ -135,27 +135,48 @@ export function currentApproval(ledger, stage) {
 }
 
 // —— 泳道台账（共享多仓泳道由交付自己登记、回收） ——
-// LaneBinding v1：后端与客户端按同一份契约实现，字段与类型逐字一致，不认识的键一律拒收。
+// LaneBinding v1：与后端 coda 仓 scripts/lane-plugins/lane-walkthrough/plan.mjs 的 validateBinding（后端提交 3519191c3）逐条一致，后端拒收的这里都拒收：
+// 闭合字段集（其余键一律拒收）；四个小写 UUID；backendCommit 与 heads 的 commit 是 40 位、planDigest 是 64 位、space 是 12 位小写十六进制；
+// heads 1..64 项、每项只有 repo（严格的 owner/repo，按原值不重复）与 commit；repo 与可选的 spaceName、network、host 都要过后端的 plain 关。
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const isSha = value => typeof value === 'string' && SHA.test(value);
-const BINDING_KEYS = ['v', 'ownerRunId', 'attemptId', 'backendProjectId', 'backendCommit', 'heads', 'machine', 'space', 'spaceName', 'network', 'planDigest', 'host'];
+const DIGEST = /^[0-9a-f]{64}$/, SPACE_ID = /^[0-9a-f]{12}$/;
+const OWNER_REPO = /^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const BINDING_REQUIRED = ['v', 'ownerRunId', 'attemptId', 'backendProjectId', 'backendCommit', 'heads', 'machine', 'space', 'planDigest'];
+const BINDING_KEYS = [...BINDING_REQUIRED, 'spaceName', 'network', 'host'];
+const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/, NEWLINE = /[\n\r]/, SHELL = /[`;|&<>\\$]/;
+const UUID_LIKE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const CREDENTIAL = [/\bbearer\s+\S/i, /\bsk-[A-Za-z0-9_-]{16,}/, /\b(?:token|secret|password|passwd|authorization|api[_-]?key)\s*[:=]/i,
+  /\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{8,}/, /\bgithub_pat_[A-Za-z0-9_]{8,}/, /\bxox[abprs]-/, /\bAKIA[0-9A-Z]{16}\b/];
+// 后端的 plain（max 200）：字符串、可见长度 1..200、单行无控制字符、不含 URL、UUID 样式与凭据样式、没有 shell 字符。合格返回 null，否则一句原因。
+const plainProblem = value => typeof value !== 'string' ? '须为字符串' : length(value) < 1 || length(value) > 200 ? '长度须在 1..200 个字符'
+  : CONTROL.test(value) || NEWLINE.test(value) ? '含控制字符或换行' : value.includes('://') ? '不能含 URL' : UUID_LIKE.test(value) ? '不能含 UUID 样式的 ID'
+    : CREDENTIAL.some(pattern => pattern.test(value)) ? '不能含凭据样式的内容' : SHELL.test(value) ? '含不允许的符号' : null;
 // 合法返回 null，否则一句原因。
 export function laneBindingProblem(binding) {
   if (!isObject(binding)) return 'LaneBinding 须为对象';
   const extra = Object.keys(binding).find(key => !BINDING_KEYS.includes(key));
   if (extra !== undefined) return `LaneBinding 有不认识的字段 ${extra}`;
+  const missing = BINDING_REQUIRED.find(key => binding[key] === undefined);
+  if (missing) return `LaneBinding 缺必填字段 ${missing}`;
   if (binding.v !== 1) return 'LaneBinding.v 须为 1';
   for (const key of ['ownerRunId', 'attemptId', 'backendProjectId', 'machine']) if (typeof binding[key] !== 'string' || !UUID.test(binding[key])) return `${key} 须为小写 UUID`;
   if (!isSha(binding.backendCommit)) return 'backendCommit 须为 40 位小写十六进制';
-  if (!Array.isArray(binding.heads)) return 'heads 须为数组';
-  for (const head of binding.heads) {
-    if (!isObject(head) || Object.keys(head).some(key => key !== 'repo' && key !== 'commit')) return 'heads 每项须为 { repo, commit }';
-    if (!isText(head.repo)) return 'heads 的 repo 须为非空字符串';
-    if (!isSha(head.commit)) return `heads 的 ${head.repo} commit 须为 40 位小写十六进制`;
+  if (typeof binding.planDigest !== 'string' || !DIGEST.test(binding.planDigest)) return 'planDigest 须为 64 位小写十六进制';
+  if (typeof binding.space !== 'string' || !SPACE_ID.test(binding.space)) return 'space 须为 12 位小写十六进制';
+  if (!Array.isArray(binding.heads) || binding.heads.length < 1 || binding.heads.length > 64) return 'heads 须为 1..64 项的数组';
+  // 先判类型再用值，原因只写字段路径（heads[i].repo）：畸形的原始输入（对象、数字）不做隐式字符串转换。
+  for (const [i, head] of binding.heads.entries()) {
+    if (!isObject(head) || Object.keys(head).some(key => key !== 'repo' && key !== 'commit')) return `heads[${i}] 须为 { repo, commit }`;
+    if (!isSha(head.commit)) return `heads[${i}].commit 须为 40 位小写十六进制`;
+    const problem = plainProblem(head.repo) ?? (OWNER_REPO.test(head.repo) && !head.repo.startsWith('.') ? null : '须为 owner/repo');
+    if (problem) return `heads[${i}].repo ${problem}`;
   }
   if (!unique(binding.heads.map(head => head.repo))) return 'heads 的仓库不能重复';
-  for (const key of ['space', 'planDigest']) if (!isText(binding[key])) return `${key} 须为非空字符串`;
-  for (const key of ['spaceName', 'network', 'host']) if (binding[key] !== undefined && !isText(binding[key])) return `${key} 出现时须为非空字符串`;
+  for (const key of ['spaceName', 'network', 'host']) {
+    const problem = binding[key] === undefined ? null : plainProblem(binding[key]);
+    if (problem) return `${key} ${problem}`;
+  }
   return null;
 }
 const lanesOf = ledger => ledger.lanes ??= [];
