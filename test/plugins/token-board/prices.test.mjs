@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { OFFICIAL_PROVIDERS, buildPriceRecord, costOf, mergePrices, officialTable, priceTable, resaleTable, resolveModelsDevPrice, resolvePrice, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
+import { MODELS_DEV_PROVIDERS, OFFICIAL_PROVIDERS, buildPriceRecord, costOf, mergePrices, officialTable, priceTable, resaleTable, resolveAcross, resolveModelsDevPrice, resolvePrice, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { buildArchiveBodies, buildTodayBody, modelName } from '../../../plugins/token-board/lib/usage.mjs';
 import { A, B, DAY, NOW, X, Y, bucket, mirrorToday, stateOf, usageOf } from './boards.mjs';
@@ -228,6 +228,41 @@ test('Kimi K3.1 Pro 在缺 Moonshot 报价时保持未计价', () => {
     assert.equal(resolvePrice(name, table), null, asked);
     assert.equal(resolveModelsDevPrice(name, table), null, asked);
   }
+});
+
+test('resolvePrice 档位尾缀：前面都没命中时剥掉推理档位尾缀（-high、-medium、-low、-xhigh、-thinking，可连写）按基础型号查；表里写了带尾缀的完整型号就用它，不降级', () => {
+  const builtin = JSON.parse(readFileSync(new URL('../../../plugins/token-board/lib/prices-builtin.json', import.meta.url), 'utf8'));
+  assert.deepEqual(resolvePrice('gemini-4-carbon-high', builtin), builtin['gemini/gemini-4-carbon']);
+  assert.deepEqual(resolvePrice('antigravity/gemini-4-carbon-low', builtin), builtin['gemini/gemini-4-carbon']);
+  assert.deepEqual(resolvePrice('claude-opus-4-6-thinking', builtin), builtin['claude-opus-4-6']);
+  assert.deepEqual(resolvePrice('claude-opus-4-6-thinking-high', builtin), builtin['claude-opus-4-6']);
+  assert.deepEqual(resolvePrice('claude-opus-4-6-20260205-thinking', builtin), builtin['claude-opus-4-6']);
+  for (const name of ['gpt-6.2-sol-medium', 'gpt-6.2-sol-xhigh']) assert.deepEqual(resolvePrice(name, table), [2, 10, 0.1, 2.5], name);
+  // 带尾缀的完整键自己有价：精确命中，不剥成基础型号。
+  assert.deepEqual(resolvePrice('dashscope/qwen3-vl-32b-thinking', builtin), builtin['dashscope/qwen3-vl-32b-thinking']);
+  const own = { 'claude-opus-4-6': [5, 25, 0.5, 6.25], 'claude-opus-4-6-thinking': [9, 45, 0.9, 11] };
+  assert.deepEqual(resolvePrice('claude-opus-4-6-thinking', own), [9, 45, 0.9, 11]);
+  assert.deepEqual(resolvePrice('anthropic/claude-opus-4-6-thinking', own), [9, 45, 0.9, 11]);
+  // 不是档位尾缀的不剥；基础型号也查不到的仍是 null。
+  assert.equal(resolvePrice('moonshot/kimi-k3.1-pro-highspeed', { 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2] }), null);
+  for (const name of ['unknown-x-high', '-thinking', 'high']) assert.equal(resolvePrice(name, table), null, name);
+  // 转售商单独报了带尾缀型号的价：兜底表留着它，不因基础型号有官方价就丢掉。
+  const raw = { 'claude-opus-4-6': { litellm_provider: 'anthropic', input_cost_per_token: 5e-6, output_cost_per_token: 2.5e-5 },
+    'bedrock/claude-opus-4-6-thinking': { litellm_provider: 'bedrock', input_cost_per_token: 9e-6, output_cost_per_token: 4.5e-5 } };
+  assert.deepEqual(resolvePrice('claude-opus-4-6-thinking', priceTable(raw)), [9, 45, 0, 0]);
+});
+
+test('resolveAcross：先按价源优先级查不剥尾缀的完整型号，都没命中才剥推理档位尾缀再按同一优先级查', () => {
+  const litellm = { table: { 'claude-opus-4-6': [5, 25, 0.5, 6.25] } };
+  const modelsDev = { table: { 'anthropic/claude-opus-4-6-thinking': [9, 45, 0.9, 11], 'anthropic/claude-x': [1, 2, 0, 0] }, providers: MODELS_DEV_PROVIDERS };
+  const sources = [litellm, modelsDev];
+  assert.deepEqual(resolveAcross('claude-opus-4-6-thinking', sources), { at: 1, price: [9, 45, 0.9, 11] }, '副表的完整型号价优先于主表剥尾缀');
+  assert.deepEqual(resolveAcross('claude-opus-4-6', sources), { at: 0, price: [5, 25, 0.5, 6.25] });
+  assert.deepEqual(resolveAcross('claude-opus-4-6-high', sources), { at: 0, price: [5, 25, 0.5, 6.25] }, '都没有完整型号才剥尾缀，主表优先');
+  assert.deepEqual(resolveAcross('claude-x-thinking', sources), { at: 1, price: [1, 2, 0, 0] });
+  assert.equal(resolveAcross('unknown-high', sources), null);
+  // 同一张表里完整型号也优先于剥尾缀。
+  assert.deepEqual(resolveAcross('claude-opus-4-6-thinking', [{ table: { ...litellm.table, 'claude-opus-4-6-thinking': [7, 7, 7, 7] } }, modelsDev]), { at: 0, price: [7, 7, 7, 7] });
 });
 
 const rowsOf = names => Object.fromEntries(names.map(name => [name, [1, 2, 3, 4]]));

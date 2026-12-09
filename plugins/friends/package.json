@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.31.0",
+  "version": "0.32.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -37,7 +37,7 @@
     "coda/agent@1": ["read"],
     "coda/agent-quota@1": ["read"],
     "coda/resource@1": ["read"],
-    "coda/usage@1": ["executions"]
+    "coda/usage@1": ["read", "executions"]
   },
   "optionalUses": {
     "claude/friend-runtime@1": ["session"],
@@ -521,7 +521,7 @@
             }
           },
           "quota-summary": {
-            "description": "好友读本机借出 Agent 的脱敏剩余套餐额度，只含各窗口的名称、剩余比例与重置时间。授权须开启 shareQuota，由持有机复验；不启动 Agent、不占轮次。",
+            "description": "好友读本机借出 Agent 的脱敏剩余套餐额度，只含各窗口的名称、剩余比例与重置时间。普通授权默认可读，红包授权与显式屏蔽的不给，由持有机复验；不启动 Agent、不占轮次。",
             "shape": "read",
             "input": {
               "type": "object",

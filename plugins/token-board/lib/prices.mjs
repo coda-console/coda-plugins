@@ -37,7 +37,7 @@ function median(values) {
 }
 
 /**
- * 转售商兜底价：按官方表（officialTable 的结果）走完 resolvePrice 仍查不到的型号名（键里最后一个 `/` 之后的部分），
+ * 转售商兜底价：按官方表（officialTable 的结果）走完 resolvePrice 的 ①～④ 仍查不到的型号名（键里最后一个 `/` 之后的部分），
  * 取各家转售商报价的中位数。input、output 都有价的条目才算数；同一家（litellm_provider）常按区域各报一条、多是在基础价上加价，
  * 所以同一型号同一家先合成一条，每项取这家的最低价；再跨家四项各取各的中位数，缓存价缺失的那家不参与那一项，全都缺就按 0。
  * 键是这个裸型号名的小写：resolvePrice 按各家公布的最后一段对上时，大小写不同的写法（`GLM-5.4` 与 `glm-5.4`）是同一个型号。
@@ -50,14 +50,14 @@ export function resaleTable(raw, official) {
     const quote = [entry.input_cost_per_token, entry.output_cost_per_token, entry.cache_read_input_token_cost, entry.cache_creation_input_token_cost].map(perMillion);
     if (quote[0] === null || quote[1] === null) continue;
     const bare = fold(bareOf(key));
-    if (!bare || resolvePrice(bare, official)) continue;
+    if (!bare || resolveListed(bare, official)) continue;
     if (!quotes.has(bare)) quotes.set(bare, new Map());
     const byProvider = quotes.get(bare), seen = byProvider.get(entry.litellm_provider);
     byProvider.set(entry.litellm_provider, seen ? seen.map((value, field) => (value === null ? quote[field] : quote[field] === null ? value : Math.min(value, quote[field]))) : quote);
   }
   const table = {};
   for (const [bare, byProvider] of quotes) {
-    if (resolvePrice(bare, official)) continue;
+    if (resolveListed(bare, official)) continue;
     table[bare] = [0, 1, 2, 3].map(field => { const values = [...byProvider.values()].map(quote => quote[field]).filter(value => value !== null); return values.length ? median(values) : 0; });
   }
   return table;
@@ -70,7 +70,7 @@ export function priceTable(raw) {
 }
 
 // Models.dev 已经以美元每百万 Token 报价。订阅计划的零价占位不能拿来估算 API 用量。
-const MODELS_DEV_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'deepseek', 'moonshotai', 'zai', 'alibaba', 'mistral', 'minimax'];
+export const MODELS_DEV_PROVIDERS = ['anthropic', 'openai', 'google', 'xai', 'deepseek', 'moonshotai', 'zai', 'alibaba', 'mistral', 'minimax'];
 const rate = value => Number.isFinite(value) && value >= 0 ? value : null;
 export function modelsDevTable(raw) {
   const entries = [];
@@ -148,19 +148,44 @@ const MODEL_ALIASES = {
   'kimi-code/k3.1-pro-highspeed': 'moonshot/kimi-k3.1-pro-highspeed',
 };
 
-/**
- * 型号名 → `[input, output, cacheRead, cacheWrite]`（每百万 Token 美元）；查不到是 null，不猜。依次试，命中就停：
- * ① 精确匹配表里的键，大小写不同的同一条完整键也算命中；② 取最后一个 `/` 之后的型号名，对上各家键里已经写下的同一段（大小写不同算同一个；
- *    多家都写了时按 OFFICIAL_PROVIDERS 的顺序，没有前缀的官方键次之）；③ 去掉日期后缀后再来一遍 ①～②；
- * ④ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～②）。
- * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。
- */
-export function resolvePrice(name, table, providers = OFFICIAL_PROVIDERS) {
+// 供应方与推理档位的尾缀（Antigravity 的 `gemini-4-carbon-high`、`claude-opus-4-6-thinking`，可连写成 `-thinking-high`）：同一型号的不同档位按基础型号计价。
+const TIER_SUFFIX = /(?:-(?:xhigh|high|medium|low|minimal|thinking))+$/i;
+
+// ①～④：名字本身（含去日期后缀与精确别名）在表里的价。
+function resolveListed(name, table, providers = OFFICIAL_PROVIDERS) {
   // K3.1 Pro 的归并名也是 Moonshot 的报价键，缺价时不借用其他厂商的同名报价。
   if (name === KIMI_K31_PRO) return Object.hasOwn(table, name) ? table[name] : null;
   return lookup(name, table, providers)
     ?? (DATE_SUFFIX.test(name) ? lookup(name.replace(DATE_SUFFIX, ''), table, providers) : null)
     ?? (Object.hasOwn(MODEL_ALIASES, name) && Object.hasOwn(table, MODEL_ALIASES[name]) ? table[MODEL_ALIASES[name]] : null);
+}
+
+/**
+ * 跨几张价表查价（`sources` 按优先级排：`[{ table, providers }]`，providers 省略为 OFFICIAL_PROVIDERS），分两阶段：
+ * 先按优先级在各表里查名字本身（①～④，不剥档位尾缀），都没命中才剥掉推理档位尾缀（TIER_SUFFIX）再按同一优先级查一遍。
+ * 这样副表里带尾缀的完整型号报价优先于主表剥尾缀后的基础型号价。命中给 `{ at, price }`（at 是 sources 里的下标），查不到是 null。
+ */
+export function resolveAcross(name, sources) {
+  const base = name.replace(TIER_SUFFIX, '');
+  for (const candidate of base && base !== name ? [name, base] : [name]) {
+    for (const [at, { table, providers }] of sources.entries()) {
+      const price = resolveListed(candidate, table, providers);
+      if (price) return { at, price };
+    }
+  }
+  return null;
+}
+
+/**
+ * 型号名 → `[input, output, cacheRead, cacheWrite]`（每百万 Token 美元）；查不到是 null，不猜。依次试，命中就停：
+ * ① 精确匹配表里的键，大小写不同的同一条完整键也算命中；② 取最后一个 `/` 之后的型号名，对上各家键里已经写下的同一段（大小写不同算同一个；
+ *    多家都写了时按 OFFICIAL_PROVIDERS 的顺序，没有前缀的官方键次之）；③ 去掉日期后缀后再来一遍 ①～②；
+ * ④ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～②）；
+ * ⑤ 以上都没命中时，剥掉推理档位尾缀（TIER_SUFFIX）再来一遍 ①～④。表里写了带尾缀的完整型号（如独立定价的 `-thinking`）就在 ①～④ 命中，不会降成基础型号。
+ * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。
+ */
+export function resolvePrice(name, table, providers = OFFICIAL_PROVIDERS) {
+  return resolveAcross(name, [{ table, providers }])?.price ?? null;
 }
 
 export const resolveModelsDevPrice = (name, table) => resolvePrice(name, table, MODELS_DEV_PROVIDERS);

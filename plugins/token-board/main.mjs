@@ -17,7 +17,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveModelsDevPrice, resolvePrice, usedModels } from './lib/prices.mjs';
+import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
@@ -283,12 +283,11 @@ class Board {
     const state = { record: 'state', share: this.share, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
       error: this.share ? this.lastError : null, withdrawal: this.share ? null : this.withdrawal, author: this.currentAuthor, friends: this.friends };
     const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.lending.map(body => ({ record: 'lending', body }))]);
-    const prices = buildPriceRecord({ used, ...this.prices });
-    const supplement = this.modelsDevPrices && buildPriceRecord({
-      used: [...used].filter(([name]) => !resolvePrice(name, this.prices.table)),
-      ...this.modelsDevPrices,
-      resolve: resolveModelsDevPrice,
-    });
+    // 两个价源一起两阶段查（resolveAcross）：型号记在命中的那张表的价格记录里，副表的完整型号价优先于主表剥档位尾缀的价。
+    const sources = [{ table: this.prices.table }, ...(this.modelsDevPrices ? [{ table: this.modelsDevPrices.table, providers: MODELS_DEV_PROVIDERS }] : [])];
+    const from = at => name => { const hit = resolveAcross(name, sources); return hit?.at === at ? hit.price : null; };
+    const prices = buildPriceRecord({ used, ...this.prices, resolve: from(0) });
+    const supplement = this.modelsDevPrices && buildPriceRecord({ used, ...this.modelsDevPrices, resolve: from(1) });
     return [{ key: 'state', spec: state },
       ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
       ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),

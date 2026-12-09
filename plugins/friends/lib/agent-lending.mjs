@@ -25,6 +25,8 @@ export function isCodexAgent(spec) {
 }
 const isLocalCodex = entry => entry?.local === true && entry.plugin === 'coda' && isCodexAgent(entry.spec);
 const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'coda' && isAntigravityAgent(entry.spec);
+// 普通授权（含没写 shareQuota 的历史授权）默认让好友读出借方的全部套餐额度；红包授权与显式屏蔽（shareQuota: false）的不给。
+const quotaShared = row => row.kind !== 'packet' && row.shareQuota !== false;
 export const RUNTIME = 'coda/agent-runtime@1';
 export const RUNTIME_STREAMS = ['runtime-out', 'runtime-in'];
 const runtimeKind = plugin => `${plugin}/friend-runtime@1`;
@@ -149,7 +151,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       }
       if (row.subject) agents.push({ grant: row.id, agent: row.agent, label: row.label,
         spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer } : {}),
-          ...(delegated ? { delegatedRuntime: true } : {}), ...(row.quota || codex ? { isolatedOnly: true } : {}), ...(row.shareQuota ? { shareQuota: true } : {}) } });
+          ...(delegated ? { delegatedRuntime: true } : {}), ...(row.quota || codex ? { isolatedOnly: true } : {}), ...(quotaShared(row) ? { shareQuota: true } : {}) } });
     }
     if (subject.kind === 'rootAuthor' && roots.has(subject.key)) {
       for (const { offer, record, provider, bridge } of await spaceOffers()) {
@@ -213,7 +215,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const pending = live && dirty.get(subjectKey(subject))?.error, cleanup = unclean.get(row.id);
     return { grant: row.id, subject, label: row.label ?? '', target: targetId(row.holder.machine, row.id),
       ...(subject.kind === 'machine' ? { machine: subject.key } : {}), agent: row.agent, createdAt: row.createdAt, ...(live ? {} : { revokedAt: row.revokedAt }),
-      ...(row.quota ? { quota: row.quota } : {}), ...(row.shareQuota ? { shareQuota: true } : {}), holder: owner,
+      ...(row.quota ? { quota: row.quota } : {}), ...(row.shareQuota === undefined ? {} : { shareQuota: row.shareQuota }), holder: owner,
       status: !live ? 'revoked' : pending ? 'catalog_pending' : 'available', ...(pending ? { catalogError: message(pending) } : {}),
       ...(live && (connected.get(row.id) || sessions.inUse(row.id)) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
   }
@@ -425,7 +427,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         if (row.revokedAt !== undefined || row.subject?.kind !== 'rootAuthor') continue;
         const record = await agentRecord(row.agent);
         const provider = native(record) && await isolatedRuntime(record);
-        if (provider) offers.push({ agent: row.agent, grant: row.id, runtime: provider.id, subject: row.subject, label: row.label, ...(row.shareQuota ? { shareQuota: true } : {}) });
+        if (provider) offers.push({ agent: row.agent, grant: row.id, runtime: provider.id, subject: row.subject, label: row.label, ...(quotaShared(row) ? { shareQuota: true } : {}) });
       }
       const next = { spec: { author: machine }, status: { offers } };
       if (isDeepStrictEqual(next, published)) return;
@@ -644,7 +646,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     }
     // 自身桥的普通好友入站不带 rootAuthor，由宿主重新验签后交给同一处理函数。
     if (row.revokedAt === undefined && row.subject?.kind === 'rootAuthor' && caller.friend && !caller.friend.rootAuthor) return forward(bridgeId, owner);
-    const record = row.revokedAt === undefined && row.shareQuota === true && matchesAgentSubject(row, caller) ? await agentRecord(row.agent) : null;
+    const record = row.revokedAt === undefined && quotaShared(row) && matchesAgentSubject(row, caller) ? await agentRecord(row.agent) : null;
     const me = record && await identity({ strict: true });
     if (!record || !native(record) || stopped || row.holder.machine !== me.machine
       || !caller.delegatedFriend && agentSubject(row).kind === 'machine' && !me.bound.has(friend)) throw refused();

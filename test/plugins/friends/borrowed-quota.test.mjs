@@ -464,7 +464,7 @@ const pluginDir = fileURLToPath(new URL('../../../plugins/friends/', import.meta
 test('the manifest declares the usage read, the resource implementation and the record command, and the command is executable', async () => {
   const manifest = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'));
   assert.equal(manifest.engines.coda, 60);
-  assert.deepEqual(manifest.uses['coda/usage@1'], ['executions']);
+  assert.deepEqual(manifest.uses['coda/usage@1'], ['read', 'executions']);
   assert.ok(manifest.contributes.protocolImplementations.includes('coda/resource@1'));
   assert.deepEqual(manifest.contributes.records, [{ kind: 'coda/resource@1', command: 'scripts/resource.mjs' }]);
   assert.ok(manifest.files.includes('scripts'));

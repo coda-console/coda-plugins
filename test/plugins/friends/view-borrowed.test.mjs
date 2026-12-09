@@ -55,52 +55,42 @@ async function openFriend(page, author) {
 
 const grantRow = (grant, over = {}) => ({ grant, agent: CLAUDE, createdAt: 1, status: 'available', subject: { kind: 'rootAuthor', key: FRIEND }, ...over });
 
-test('the lend form has the share-quota box off by default, submits it on grant, shows it when editing, saves it alone on edit, and the list marks a shared grant', async t => {
+test('the lend form only asks for the display name: no round limit, UTC window or share box; grant and rename send neither quota nor shareQuota, and the list no longer marks sharing', async t => {
   const { page, log } = await open(t, {
-    'agents.grant': msg => grantRow('l1', { subject: msg.subject, label: msg.label, ...(msg.shareQuota ? { shareQuota: true } : {}) }),
-    'agents.edit': msg => grantRow(msg.grant, { label: msg.label, ...(msg.shareQuota ? { shareQuota: true } : {}) }),
+    'agents.grant': msg => grantRow('l1', { subject: msg.subject, label: msg.label }),
+    'agents.edit': msg => grantRow(msg.grant, { label: msg.label }),
   });
   const detail = await openFriend(page, FRIEND), picker = scrims(page)[2];
-  const box = () => page.all(n => n.tag === 'input' && n.attrs.type === 'checkbox', picker)[0];
   const label = () => page.all(n => n.attrs['aria-label'] === '展示名', picker)[0];
   const submit = () => page.all(n => n.tag === 'form', picker)[0].fire('submit', { preventDefault() {} });
   const choose = async () => { page.button('授出…').fire('click'); page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes('出借机：A'), picker)[0].fire('click'); };
 
   await choose();
   assert.equal(picker.hidden, false, 'the new grant form is visible');
-  assert.equal(box().checked, false, 'off by default');
-  assert.ok(picker.textContent.includes('向好友分享剩余额度') && picker.textContent.includes('脱敏'));
-  // 轮次额度表单项与它互相独立：不填额度也能只开分享。
+  assert.equal(page.all(n => n.tag === 'input' && n.attrs.type === 'checkbox', picker).length, 0);
+  assert.equal(page.all(n => n.tag === 'input', picker).length, 1, 'only the display name');
+  assert.ok(!picker.textContent.includes('向好友分享剩余额度') && !picker.textContent.includes('轮次') && picker.textContent.includes('剩余套餐额度'));
+  label().value = 'Claude 主力';
   submit();
   await flush();
-  assert.equal(sentOf(log, 'agents.grant')[0].msg.shareQuota, false);
-  assert.ok(!('quota' in sentOf(log, 'agents.grant')[0].msg));
+  const [made] = sentOf(log, 'agents.grant');
+  assert.equal(made.msg.label, 'Claude 主力');
+  assert.ok(!('shareQuota' in made.msg) && !('quota' in made.msg));
   assert.ok(!listRows(page, detail).some(row => row.textContent.includes('已分享剩余额度')));
 
-  // 勾选后新建。
-  await choose();
-  label().value = 'Claude 主力';
-  box().checked = true;
-  submit();
-  await flush();
-  assert.equal(sentOf(log, 'agents.grant')[1].msg.shareQuota, true);
-  assert.ok(listRows(page, detail).some(row => row.textContent.includes('已分享剩余额度')), 'the merged row says it is shared');
-
-  // 编辑：回显已开；只取消勾选（不动别的）也能保存，保存后列表立即去掉标记。
-  const sharedRow = () => listRows(page, detail).find(row => row.textContent.includes('已分享剩余额度'));
-  kebabOf(page, sharedRow()).fire('click');
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('Claude 主力'));
+  kebabOf(page, row()).fire('click');
   page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('修改展示名'), detail)[0].fire('click');
   assert.equal(picker.hidden, false, 'the edit form is visible');
   assert.equal(detail.hidden, false, 'the friend detail stays open under the edit form');
   assert.equal(label().value, 'Claude 主力');
-  assert.equal(box().checked, true);
-  box().checked = false;
+  label().value = '写文档';
   submit();
   await flush();
   const [edit] = sentOf(log, 'agents.edit');
-  assert.deepEqual([edit.msg.grant, edit.msg.label, edit.msg.shareQuota, edit.msg.quota, edit.machine], ['l1', 'Claude 主力', false, null, 'a']);
+  assert.deepEqual([edit.msg.grant, edit.msg.label, edit.machine], ['l1', '写文档', 'a']);
+  assert.ok(!('shareQuota' in edit.msg) && !('quota' in edit.msg), 'a rename keeps the holder\'s historic quota as it is');
   assert.equal(picker.hidden, true);
-  assert.ok(!sharedRow(), 'the marker goes with the switch');
 });
 
 const SHARED = { targetId: 't2', friend: FRIEND, friendName: 'xs', label: 'Claude 主力', agent: 'claude-sdk', available: true, shareQuota: true };
@@ -130,6 +120,19 @@ test('the borrowed block lists only this friend\'s targets: unshared ones say so
   assert.equal(page.all(n => cls(n) === 'bar-fill', bar)[0].style.width, '42%');
   assert.ok(!shared.textContent.includes('剩余 0%'));
   assert.ok(buttonIn(page, shared, '刷新'));
+});
+
+test('an ordinary borrowed grant shows every window the lender reads (Antigravity) and states plainly when the agent has no quota reading (Codex)', async t => {
+  const { page } = await open(t, borrowed([
+    { ...SHARED, targetId: 'g', label: 'Antigravity · Studio', agent: 'antigravity', quota: quotaOf({ windows: [
+      { label: 'Gemini 5 小时', remainingFraction: 0.4 }, { label: 'Claude 5 小时', remainingFraction: 0.7 }, { label: 'Gemini 每周', remainingFraction: 0.9 }] }) },
+    { ...SHARED, targetId: 'c', label: 'Codex · Studio', agent: 'codex', quota: { status: 'unavailable', reason: 'unsupported', windows: [], fetchedAt: 2 } },
+  ]));
+  const [agy, codex] = borrowRows(page, await openFriend(page, FRIEND));
+  for (const part of ['Gemini 5 小时', '剩余 40%', 'Claude 5 小时', '剩余 70%', 'Gemini 每周', '剩余 90%']) assert.ok(agy.textContent.includes(part), part);
+  assert.equal(bars(page, agy).length, 3);
+  assert.ok(codex.textContent.includes('这个 Agent 不提供额度'));
+  assert.equal(bars(page, codex).length, 0);
 });
 
 test('a block with no borrowed target for this friend is not drawn; a failed read says so', async t => {

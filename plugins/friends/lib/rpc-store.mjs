@@ -63,7 +63,7 @@ const agentFieldsOk = entry => {
   return (hasKeys(entry, [...base, 'grantee'], optionalKeys) && isAuthor(entry.grantee) && isText(entry.agent)
     || hasKeys(entry, [...base, 'subject', 'label'], [...optionalKeys, 'quota']) && agentSubjectOk(entry.subject)
       && agentLabelOk(entry.label) && isUuid(entry.agent) && optional(entry.quota, agentQuotaOk))
-    && optional(entry.friendMcp, value => value === true) && optional(entry.shareQuota, value => value === true) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine)
+    && optional(entry.friendMcp, value => value === true) && optional(entry.shareQuota, isFlag) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine)
     && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
 };
 const grantOk = entry => (isAgentRow(entry) ? agentFieldsOk(entry) : grantFieldsOk(entry)) && isText(entry.id);
@@ -268,7 +268,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
 
   const addAgentGrant = ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota, shareQuota }) => serial(async () => {
     const fields = { type: 'agent', holder, agent, createdAt, ...(subject === undefined ? { grantee } : { subject, label }),
-      ...(friendMcp ? { friendMcp: true } : {}), ...(shareQuota ? { shareQuota: true } : {}), ...(quota === undefined ? {} : { quota }) };
+      ...(friendMcp ? { friendMcp: true } : {}), ...(shareQuota === undefined ? {} : { shareQuota }), ...(quota === undefined ? {} : { quota }) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
     const grants = await load('grants');
     if (id !== undefined) {
@@ -299,7 +299,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     const { grantee, quota: previousQuota, shareQuota: previousShare, ...entry } = row;
     const nextQuota = quota === undefined ? previousQuota : quota, nextShare = shareQuota === undefined ? previousShare : shareQuota;
     grants[id] = { ...entry, subject: entry.subject ?? { kind: 'machine', key: grantee }, label: label ?? entry.label ?? '',
-      ...(nextQuota ? { quota: nextQuota } : {}), ...(nextShare ? { shareQuota: true } : {}) };
+      ...(nextQuota ? { quota: nextQuota } : {}), ...(nextShare === undefined ? {} : { shareQuota: nextShare }) };
     await save('grants', grants);
     return grants[id];
   });

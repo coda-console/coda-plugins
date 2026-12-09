@@ -11,7 +11,7 @@
 // - 好友借用端（lib/agent-gateway.mjs）发布隔离运行时目录，按宿主认证转发。
 // 持有方、调用方、出借端的这几样（shared）好友页也经视图消息调用。
 // - 好友页是目录聚合视图，读的是目录里的 friends/machine@1：模块跟着网关已有的 Accord 订阅，把本机的身份与好友摘要写成一条记录（lib/machine-record.mjs）。
-// - 借用额度（lib/borrowed-quota.mjs）：好友借给本机、开了 shareQuota 的 Agent，经好友流读脱敏额度，轮后（本机 coda/usage@1 的借用执行）按冷却刷新，
+// - 借用额度（lib/borrowed-quota.mjs）：好友借给本机、目录带 shareQuota（普通授权默认带）的 Agent，经好友流读脱敏额度，轮后（本机 coda/usage@1 的借用执行）按冷却刷新，
 //   发布成资源看板的 coda/resource@1（scripts/resource.mjs 经 `coda self borrowed.refresh` 拉新并打印同一份）；`borrowed.list|borrowed.refresh` 给好友页。
 // - 借用对照 friends/agent-lending@1（lib/lending-record.mjs）：这台借给好友的 Agent 授权与好友借给这台的目标，供 Token 消耗榜把借用执行记录对到好友。
 import { rm } from 'node:fs/promises';

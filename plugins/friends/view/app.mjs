@@ -4,7 +4,7 @@
 // 没有这条记录的成员不出节。写：添加好友、互认、移除等（coda/accord@1 的 accept、handshake、remove）都带 { machine } 发往它所在的那一台，那台离线时失败并写出原因。
 // 「共享」（授给好友的、好友授给本机的远程执行、最近的操作）经 postMessage(…, { machine }) 问各台的模块。
 // 「借给 TA 的 Agent」（出借端的 Agent 授权行：授出、撤销、状态）同样问详情所在那台的模块；状态都由模块的 agents.list 给，详情开着时每隔几秒重读一次。
-// 授出时可勾选「向好友分享剩余额度」（shareQuota）；「借入的 Agent」读详情所在那台模块的 borrowed.list / borrowed.refresh（脱敏额度的缓存，与资源看板同一份），不碰隐私字段。
+// 授出与修改只填展示名（历史授权的轮次额度只读显示，改名不动它），好友默认能读脱敏的剩余套餐额度；「借入的 Agent」读详情所在那台模块的 borrowed.list / borrowed.refresh（脱敏额度的缓存，与资源看板同一份），不碰隐私字段。
 // 网络节点（friendNodes / removeFriendNode，试用）：分节标题行的入口打开抽屉，列出入了网却没完成互认的残留节点，删除由客户端弹确认框；
 // 移除好友后留在网络里的节点（status.networkRemovals）显示在分节里，用户点「重试」才读、才删，页面不会自己调用。
 // 昵称、头像都由 Accord 公钥推出（WebView 标准库 coda-view://lib/v1/accord.js、avatar.mjs），没有可编辑的名片；
@@ -771,19 +771,9 @@ function openLendForm(m, row, choice, grant) {
   const target = sh.agentTitles?.get(agent), resource = target?.title ?? 'Agent';
   const holder = grant?.holder ?? target?.holder;
   const recipient = lendSub(m, sh, { agent, subject, holder }, friendMachines(row));
-  picker.dialog.heading.textContent = grant ? '修改展示名、额度与分享' : '把 Agent 借给 TA';
+  picker.dialog.heading.textContent = grant ? '修改展示名' : '把 Agent 借给 TA';
   const input = h('input', { type: 'text', placeholder: `${resource} · ${lenderName(m, sh, agent, holder)}`, 'aria-label': '展示名' });
   input.value = grant?.label ?? '';
-  const from = h('input', { type: 'datetime-local', step: '0.001', 'aria-label': '开始时间（UTC，含）' });
-  const to = h('input', { type: 'datetime-local', step: '0.001', 'aria-label': '结束时间（UTC，不含）' });
-  const limit = h('input', { type: 'number', min: '0', step: '1', 'aria-label': '时间窗轮次上限' });
-  const total = h('input', { type: 'number', min: '0', step: '1', 'aria-label': '累计轮次上限' });
-  from.value = grant?.quota ? utc(grant.quota.from).slice(0, -1) : '';
-  to.value = grant?.quota ? utc(grant.quota.to).slice(0, -1) : '';
-  limit.value = grant?.quota?.limit ?? '';
-  total.value = grant?.quota?.totalLimit ?? '';
-  const share = h('input', { type: 'checkbox' });
-  share.checked = grant?.shareQuota === true;
   const notice = h('p', { class: 'error', role: 'alert', hidden: true });
   const save = h('button', { class: 'btn', type: 'submit' }, grant ? '保存' : '授出');
   const form = h('form', { class: 'stack scope-form', onsubmit: async event => {
@@ -794,12 +784,9 @@ function openLendForm(m, row, choice, grant) {
     notice.hidden = true;
     try {
       const label = input.value;
-      const quota = [from, to, limit, total].some(field => field.value !== '') ? {
-        from: Date.parse(from.value + 'Z'), to: Date.parse(to.value + 'Z'), limit: limit.value === '' ? NaN : Number(limit.value),
-        ...(total.value === '' ? {} : { totalLimit: Number(total.value) }),
-      } : null;
+      // 改名只发展示名：不带 quota、shareQuota，持有机原样留着历史授权的轮次额度。
       mergeAgent(sh, await ask(m, grant ? 'agents.edit' : 'agents.grant',
-        grant ? { agent, holder, grant: grant.grant, label, quota, shareQuota: share.checked } : { subject, agent, holder, label, shareQuota: share.checked, ...(quota ? { quota } : {}) }));
+        grant ? { agent, holder, grant: grant.grant, label } : { subject, agent, holder, label }));
       if (picker.ctx === ctx) closePicker();
     } catch (error) {
       notice.textContent = error.message;
@@ -811,13 +798,7 @@ function openLendForm(m, row, choice, grant) {
     }
   } }, h('div', { class: 'target-box' }, h('span', { class: 'g-name' }, resource), h('span', { class: 'g-sub' }, recipient)),
   h('label', { class: 'stack' }, '展示名（选填）', input),
-  h('fieldset', { class: 'stack' }, h('legend', {}, '轮次额度（全部留空则不限）'),
-    h('label', { class: 'stack' }, '开始时间（UTC，含）', from),
-    h('label', { class: 'stack' }, '结束时间（UTC，不含）', to),
-    h('label', { class: 'stack' }, '时间窗轮次上限', limit),
-    h('label', { class: 'stack' }, '累计轮次上限（选填，同一运行时跨授权和时间窗）', total)),
-  h('label', { class: 'opt' }, share, h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, '向好友分享剩余额度'),
-    h('span', { class: 'g-sub' }, '只共享脱敏的剩余百分比与重置时间；开启后会在 TA 的空间同步显示，与轮次额度互不影响。'))),
+  h('p', { class: 'g-sub' }, 'TA 可以看到这个 Agent 脱敏后的剩余套餐额度（剩余百分比与重置时间）。'),
   notice, h('div', { class: 'actions' }, save));
   fill(picker.dialog.body, form);
   picker.dialog.scrim.hidden = false;
@@ -856,9 +837,9 @@ function lendBlock(m, row) {
     const quota = g.quota && h('div', { class: 'g-sub' },
       `[${utc(g.quota.from)}, ${utc(g.quota.to)}) · 最多 ${g.quota.limit} 轮`,
       g.quota.totalLimit === undefined ? '' : ` · 运行时累计最多 ${g.quota.totalLimit} 轮`);
-    return shareRow({ key: `a:${g.grant}`, name: display, sub: recipient, scope: [problem ? h('div', { class: 'g-sub error' }, problem) : null, quota, g.shareQuota ? h('div', { class: 'g-sub' }, '已分享剩余额度') : null], badge, busy,
+    return shareRow({ key: `a:${g.grant}`, name: display, sub: recipient, scope: [problem ? h('div', { class: 'g-sub error' }, problem) : null, quota], badge, busy,
       menu: g.revokedAt === undefined ? [
-        { label: '修改展示名、额度与分享…', run: () => { state.menu = null; openLendForm(m, row, null, g); draw(); } },
+        { label: '修改展示名…', run: () => { state.menu = null; openLendForm(m, row, null, g); draw(); } },
         { label: '撤销', note: '同时断开 TA 正在用的连接', danger: true, run: () => unlend(m, g) },
       ] : null });
   });
