@@ -99,6 +99,54 @@
 `save-policy`（`.coda/capabilities/save-policy.bpmn`）让 Agent 经 `workflow_run` 保存策略，不用操作管理页：`inputs.groups` 是完整逻辑模型组的 JSON 对象文本（会替换当前 `groups`，不是增量补丁），`inputs.base` 可选，是加载策略时的 `version` JSON 文本（`null` 表示还没有策略，留空不检查冲突）。
 流程步骤以本插件身份调用本机 `model-router/policy@1` 的 `node.save`，返回保存后的 `version`；`base` 的冲突检查与直接调 `save` 相同。同一次运行用运行 ID 作幂等键，重试不会重复保存。
 
+## 来源的原生能力：`list-sources` 与 `save-source`
+
+Agent 不用操作管理页，也能让用户在一张确认卡上核对并保存来源；两个能力都经 `workflow_run` 调用。
+
+**`list-sources`**（只读，`.coda/capabilities/list-sources.bpmn`）：`inputs.holder` 可选，写机器名称（忽略大小写）或机器 ID，留空查全空间。返回 `holders`（候选持有机：`machine`、`name`、`local`、`offline`、`recordId`）、`sources`（各条来源的非密摘要，字段同 `status` 里的 `sources`）、`ok` 与一段中文摘要 `message`；查不到（如机器名不存在、同名歧义）是 `ok=false` 加原因，不是运行失败。绝不含 API Key、完整 `baseUrl`、`headers`、`extraBody`。
+
+**`save-source`**（交互式，`.coda/capabilities/save-source.bpmn`）：
+
+| 参数 | 说明 |
+| --- | --- |
+| `id`（必填） | 来源标识，1–64 位字母、数字、`-`、`_`，单机大小写不敏感唯一；更新就写已有的 id |
+| `reason`（必填） | 一句话说明用途，显示在卡片顶部 |
+| `holder` | 目标持有机的名称或机器 ID（先用 `list-sources` 确认），留空为本机 |
+| `name`、`protocol`、`baseUrl` | 新建必填；更新留空保留原值 |
+| `authMode`、`authHeader` | 新建 `authMode` 留空为 `default`；`authHeader` 仅 `header` 时必填；更新留空保留原值，把 `authMode` 改离 `header` 且未传 `authHeader` 时自动清掉旧头名 |
+| `models` | JSON 字符串数组或逗号、换行分隔文本；新建留空为 `[]`，更新留空保留原值，传 `"[]"` 清空 |
+| `capabilities` | JSON 字符串数组（`text`、`structured`、`vision`、`decision` 的子集）；新建留空取协议默认，更新留空时协议没变保留原值、协议变了取新协议默认 |
+| `headers`、`extraBody` | JSON 对象文本；新建留空为 `{}`，更新留空保留原值（`"{}"` 清空）；`headers` 不许放凭据头与传输头 |
+| `enabled` | 留空（新建启用、更新保留）、`true`、`false`，其他值拒绝 |
+| `clearApiKey` | 更新已有来源时清除现有 Key；新建传 `true` 直接拒绝 |
+| `createOnly` | 只新建：目标机上已有同 id（含只差大小写）直接拒绝 |
+
+流程分三步：
+
+1. **核对（`check`）**：校验入参，经 `coda self source-get` 读目标持有机上的现状（本机直接读，别的机器经下面的 `source-ops` 流），与入参合并（没传的保留原值）后按同一套规则完整校验，再构造确认卡。任何不通过（入参不合规、id 只差大小写、`createOnly` 已存在、新建带 `clearApiKey`、目标机离线或还是旧版、内容超出卡片能展示的长度）都是 `result=invalid`、`effects=none`，**不弹卡**，运行正常结束。超长内容的原因里会写明「请在管理页配置」。
+2. **确认卡**：顶部是 `reason`；`summary` 写明持有机（本机或远端与机器 ID）、新建或更新（当前版本与有没有 Key）、协议、鉴权、能力、启用状态，更新里有变化的写成 `旧 → 新`，清 Key 时醒目标出；有额外请求头或请求体时用 `code` 字段完整展示；用户可以微调名称、`baseUrl`、静态型号；需要 Key 的来源（`authMode` 不是 `none` 且不是清 Key）多一个密文输入框。新建且启用时 Key 必填，更新或停用时可留空：更新留空是保留现有 Key。点「拒绝」可以附理由。卡片字段由流程动态生成，所以**只有用户本人能答**，任何一层 Agent 都不能代答。
+3. **写入（`apply`）**：把卡片上微调的名称、地址、型号回填并重新校验，经 `coda self source-save` 写入持有机；`apiKeyAction` 是 `clear`（`clearApiKey`）、`set`（卡片里填了 Key）或 `keep`。写入绑定了核对时看到的持有机机器 ID 与版本（更新带 `expectedRevision`，新建带 `createOnly`），核对之后别人改过或抢先创建会失败而不是覆盖。
+
+终态都带 `result`、`effects` 与 `message`：
+
+| `result` | `effects` | 含义 |
+| --- | --- | --- |
+| `saved` | `applied` | 已写入；`created` 是新建还是更新，`source` 是保存后的非密摘要（`ready`、`keySet`、`configRevision` 等） |
+| `failed` | `none` | 确定没写（版本冲突、被抢先创建、配置不合规、目标机拒绝），`reason`、`message` 写明原因 |
+| `unknown` | `unknown` | 超时、断连等，可能已写入：请到持有机管理页核对实际配置（或再次发起读取核实；`list-sources` 只看已发布的记录摘要，可能滞后），不要盲目重试 |
+| `invalid` | `none` | 核对没通过，未弹卡 |
+| `declined` | `none` | 用户拒绝；带理由时 `note` 是理由 |
+
+### 跨机写入与权限
+
+别的机器上的来源经 `model-router/policy@1` 的流 `source-ops` 读写（`get` 读非密完整配置，`save` 写入配置与可选的 Key）：只收 model-router 插件自己的后端节点，且只开在 `key` 为 `node` 的策略记录上，请求体至多 256 KiB，响应 `no-store`、绝不回显 Key。它在**独立的 `manage-sources` 权限组**里，不属于 `read` 与 `write`：本插件按这个权限组声明使用，**更新插件后需要重新确认权限**。远端写入还要求**目标机的 model-router 也升到 0.4.0**，旧版目标机会被明确拒绝（提示先升级或在该机的管理页操作），不会静默失败。
+
+### 安全边界
+
+- API Key 只在用户卡片的密文字段里：Coda 把它写成只有本会话用的 `0600` 临时文件（`save-source-<运行ID>/apiKey`），流程只拿到路径，经 `source-save` 的 `apiKeyFile` 交给本机模块；模块读完即删（成败都删，连同空目录），路径、符号链接、文件类型、大小与权限不合法的一概不读不删。写入步骤在没走到 `source-save`（回填校验失败、`coda` 调用失败或超时）时兜底销毁合法的临时文件。
+- Key 本身从不出现在命令行、对话、SQLite、发件箱、流程输出、日志与错误文本里（命令行上只有临时文件的路径）；流程所有终态的输出里既没有密文也没有文件路径。跨机时 Key 只在这一次 `source-ops` 请求里到持有机，不落盘在发起机。
+- 切勿在对话里索要或粘贴 API Key；用户在卡片上填。
+
 ## 同型号映射（`model-router/models@1`）
 
 与 `magpie/models@1` 同形，让 Token 消耗榜等把走本机模型路由的请求归并成一行：协议的 spec 是 `{ version: 1 }`，模块启动后在本机发布一条记录（key `local`），一个只读的安全查询 `names`（权限组 `read`，输入 `{}`），返回

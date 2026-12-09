@@ -323,6 +323,7 @@ test('source-save：合法的临时密文文件读完立刻删（连同空目录
     { source: base({ id: 'x' }), holder: 'nobody' },
     { source: base({ id: 'x' }), createOnly: true, expectedRevision: 1 },
     { source: base({ id: 'x' }), createOnly: 'yes' },
+    { source: base({ id: 'x' }), exactHolder: 'yes' },
     { source: base({ id: 'x' }), expectedRevision: 0 },
   ];
   for (const extra of cases) {
@@ -337,6 +338,34 @@ test('source-save：合法的临时密文文件读完立刻删（连同空目录
   writeFileSync(join(nested, '..', 'extra'), 'x');
   await save(h, { source: base(), apiKeyAction: 'set', apiKeyFile: nested });
   assert.deepEqual([existsSync(nested), existsSync(join(nested, '..', 'extra'))], [false, true]);   // 目录非空时只删密文文件
+});
+
+test('source-save exactHolder：只按机器 ID 精确匹配，不省略、不回落到名称；原持有机消失而另一台恰好同名时拒绝（effects none）并销毁临时文件', async t => {
+  const a = await boot(t, { records: [peerRecord('p-b', 'machine-bbbb', 'Mac B'), peerRecord('p-c', 'machine-cccc', 'machine-gone')] });
+  const opened = [];
+  a.coda.openStream = async (ref, name, { body }) => { opened.push(JSON.parse(body).action); return new Response(JSON.stringify({ created: true, source: { recordId: null, id: 'main', name: '主上游', protocol: 'openai-completions', baseUrlHost: 'api.example.com', authMode: 'configured', models: [], capabilities: ['text'], enabled: true, keySet: true, ready: true, configRevision: 1 } }), { status: 200 }); };
+  const me = (await a.own()).owner;
+  const refused = async (extra, code, pattern) => {
+    const file = keyFile(t, KEY2), out = await save(a, { source: base(), apiKeyAction: 'set', apiKeyFile: file, exactHolder: true, ...extra });
+    assert.deepEqual([out.ok, out.effects, out.code], [false, 'none', code], JSON.stringify(extra));
+    assert.match(out.message, pattern);
+    assert.equal(existsSync(file), false);
+    assert.equal(JSON.stringify([out, a.logs]).includes(KEY2), false);
+  };
+  await refused({ holder: 'machine-gone' }, 'not_found', /没有这台持有机：machine-gone/);
+  await refused({ holder: 'Mac B' }, 'not_found', /没有这台持有机：Mac B/);
+  await refused({ holder: 'mac b' }, 'not_found', /没有这台持有机/);
+  await refused({}, 'invalid_input', /要求 holder 是持有机的机器 ID/);
+  await refused({ holder: '' }, 'invalid_input', /要求 holder 是持有机的机器 ID/);
+  assert.deepEqual(opened, []);
+  assert.equal(a.router.sources.store.has('main'), false);
+  // 不加 exactHolder 时仍按名称解析（既有行为），所以确认单写回才必须加。
+  const named = await save(a, { holder: 'machine-gone', source: base() });
+  assert.deepEqual([named.ok, named.holder.machine], [true, 'machine-cccc']);
+  // 机器 ID 精确命中：远端与本机都能写。
+  assert.equal((await save(a, { holder: 'machine-bbbb', exactHolder: true, source: base() })).holder.machine, 'machine-bbbb');
+  const local = await save(a, { holder: me, exactHolder: true, source: base({ id: 'mine' }), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
+  assert.deepEqual([local.ok, local.holder.local, secretOf(a, 'mine')], [true, true, KEY]);
 });
 
 test('source-save 远端：经 source-ops 流写入持有机，Key 只落在持有机；回执只有摘要', async t => {

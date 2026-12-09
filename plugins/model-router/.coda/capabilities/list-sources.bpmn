@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 只读列出空间里装了 model-router 的各台持有机与它们的模型来源（非密摘要：不含 API Key、完整地址、请求头与 extraBody），供 Agent 在 save-source 之前确认目标机与现状。 -->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/model-router" id="list-sources-definitions">
+  <process id="list-sources" name="查看模型来源" isExecutable="true" coda:inline="true">
+    <extensionElements>
+      <coda:input name="holder" default="" description="可选：只看这台持有机的来源，写机器名称（忽略大小写）或机器 ID；留空查全空间" />
+    </extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-list" sourceRef="start" targetRef="list" />
+    <scriptTask id="list" name="查询来源" scriptFormat="bash" coda:checkout="false" coda:timeout="1">
+      <extensionElements>
+        <coda:env name="PAYLOAD" value="={ holder: inputs.holder }" />
+        <coda:output name="ok" />
+        <coda:output name="holders" />
+        <coda:output name="sources" />
+        <coda:output name="message" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/list-sources.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="listed" sourceRef="list" targetRef="end" />
+    <endEvent id="end"><extensionElements>
+      <coda:output name="ok" value="=list.ok" />
+      <coda:output name="holders" value="=list.holders" />
+      <coda:output name="sources" value="=list.sources" />
+      <coda:output name="message" value="=list.message" />
+    </extensionElements></endEvent>
+  </process>
+</definitions>

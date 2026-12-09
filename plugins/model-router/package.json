@@ -4,7 +4,7 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.3.0",
+  "version": "0.4.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -15,8 +15,8 @@
     "model-router/source@1": ["read", "invoke"]
   },
   "contributes": {
-    "capabilities": ["save-policy"],
-    "instructions": "保存模型路由策略用 workflow_run，workflow 为 save-policy，inputs 给 groups（完整逻辑模型组的 JSON 对象文本，不是增量补丁）和 base（可选，加载策略时的 version JSON 文本；null 表示还没有策略，留空不检查冲突），返回保存后的 version。",
+    "capabilities": ["save-policy", "list-sources", "save-source"],
+    "instructions": "用 workflow_run：list-sources 查持有机与来源；save-source 预填来源配置，用户在卡上核对并填 API Key（勿在对话索要）；save-policy 的 groups 是完整 JSON 文本（非增量），base 可选（null=还没有策略）。",
     "modelProviders": [
       { "id": "openai", "title": "模型路由 · OpenAI Chat", "api": "openai-completions", "scope": "local" },
       { "id": "responses", "title": "模型路由 · OpenAI Responses", "api": "openai-responses", "scope": "local" },

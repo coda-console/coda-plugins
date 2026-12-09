@@ -12,7 +12,7 @@ import { MAX_BODY } from './source-admin.mjs';
 const PLUGIN = 'model-router';
 const KEY_ACTIONS = ['keep', 'set', 'clear'];
 const KEY_FILE_BYTES = 8192;
-const CHECK = '请用 source-get 或持有机的管理页核对实际配置（list-sources 只看已发布的记录摘要），不要盲目重试';
+export const CHECK = '请用 source-get 或持有机的管理页核对实际配置（list-sources 只看已发布的记录摘要），不要盲目重试';
 const UPGRADE = '目标机的 model-router 版本尚未支持远程配置来源，请先升级该机插件，或在该机的管理页直接操作';
 const message = error => String(error?.message ?? error).slice(0, 200);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -37,6 +37,11 @@ function takeApiKey(file) {
       try { rmdirSync(dirname(file)); } catch {}
     }
   }
+}
+
+// 工作流脚本的兜底：没走到 source-save 时销毁合法的密文临时文件（规则同 takeApiKey，不合法的路径一概不动，已不存在也无妨）。
+export function discardApiKeyFile(file) {
+  try { takeApiKey(file); } catch {}
 }
 
 // 精确命中返回配置；只差大小写的返回 clashId；都没有两者皆空。
@@ -102,8 +107,10 @@ export class SourceOps {
   }
 
   // 省略或空字符串是本机；否则先按机器 ID，再按名称（忽略大小写）精确匹配。
-  async resolveHolder(input, { requireOnline = true } = {}) {
+  // exact：只按机器 ID 精确匹配（不许省略，也不回落到名称），确认单写回时锁定用户看到的那台机器。
+  async resolveHolder(input, { requireOnline = true, exact = false } = {}) {
     const holders = await this.holders();
+    if (exact && (typeof input !== 'string' || !input)) throw this.fail('invalid_input', 'exactHolder 要求 holder 是持有机的机器 ID');
     if (input === undefined || input === '') {
       const local = holders.find(holder => holder.local);
       if (!local) throw this.fail('unavailable', '本机的持有机记录还没有就绪，请稍后再试');
@@ -112,7 +119,7 @@ export class SourceOps {
     if (typeof input !== 'string') throw this.fail('invalid_input', 'holder 须为字符串（持有机的名称或机器 ID）');
     const listed = holders.map(holder => `${holder.name}（${holder.machine}）`).join('、');
     let found = holders.filter(holder => holder.machine === input);
-    if (!found.length) found = holders.filter(holder => holder.name.toLowerCase() === input.toLowerCase());
+    if (!found.length && !exact) found = holders.filter(holder => holder.name.toLowerCase() === input.toLowerCase());
     if (!found.length) throw this.fail('not_found', `没有这台持有机：${input}；当前可用：${listed || '无'}`);
     if (found.length > 1) throw this.fail('invalid_input', `有多台持有机叫 ${input}：${found.map(holder => `${holder.name}（${holder.machine}）`).join('、')}；请改用机器 ID 指定`);
     if (requireOnline && found[0].offline) throw this.fail('unavailable', `持有机 ${found[0].name}（${found[0].machine}）当前离线，稍后再试`);
@@ -148,16 +155,17 @@ export class SourceOps {
   async save(input = {}) {
     const refuse = (code, text) => ({ ok: false, effects: 'none', code, message: text });
     try {
-      const { holder, source, apiKeyAction = 'keep', apiKeyFile = '', createOnly = false, expectedRevision } = input;
+      const { holder, source, apiKeyAction = 'keep', apiKeyFile = '', createOnly = false, exactHolder = false, expectedRevision } = input;
       if (Object.hasOwn(input, 'apiKey')) return refuse('invalid_input', '不接受 apiKey：API Key 只能经 apiKeyFile 传入');
       if (!KEY_ACTIONS.includes(apiKeyAction)) return refuse('invalid_input', `apiKeyAction 须为 ${KEY_ACTIONS.join('、')} 之一`);
       if (apiKeyAction !== 'set' && apiKeyFile) return refuse('invalid_input', 'apiKeyFile 只能与 apiKeyAction 为 set 同用');
       const apiKey = apiKeyAction === 'set' ? takeApiKey(apiKeyFile) : null;   // 先读先销毁：之后不论成败，磁盘上都没有密文临时文件
       if (typeof createOnly !== 'boolean') return refuse('invalid_input', 'createOnly 须为布尔');
+      if (typeof exactHolder !== 'boolean') return refuse('invalid_input', 'exactHolder 须为布尔');
       if (expectedRevision !== undefined && !isRevision(expectedRevision)) return refuse('invalid_input', 'expectedRevision 须为正整数');
       const { source: normalized, problem } = normalizeSource(source);
       if (problem) return refuse('invalid_input', problem);
-      const target = await this.resolveHolder(holder);
+      const target = await this.resolveHolder(holder, { exact: exactHolder });
       const request = { source: normalized, apiKeyAction, ...(apiKey !== null ? { apiKey } : {}), createOnly, ...(expectedRevision !== undefined ? { expectedRevision } : {}) };
       return target.local ? await this.saveLocal(target, request) : await this.saveRemote(target, request);
     } catch (error) {
