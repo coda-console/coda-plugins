@@ -177,14 +177,22 @@
       <extensionElements>
         <coda:env name="METHOD" value="=vars.review.mergeMethod" />
         <coda:env name="BRANCH" value="=lane.branch" />
-        <coda:output name="route" /><coda:output name="commit" />
+        <coda:output name="route" /><coda:output name="commit" /><coda:output name="branch" /><coda:output name="repo" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" merge</script>
     </scriptTask>
     <sequenceFlow id="merge-how" sourceRef="merge" targetRef="merged" />
     <exclusiveGateway id="merged" name="合并了吗" default="merged-after" />
     <sequenceFlow id="merge-conflict" sourceRef="merged" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=merge.route = "conflict"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="merged-after" sourceRef="merged" targetRef="after-merged" />
+    <sequenceFlow id="merged-after" sourceRef="merged" targetRef="sync-local" />
+    <!-- 确认合并后由宿主快进本机 Coda 托管克隆的目标分支（只动 repos/ 下正检出该分支、干净且可快进的克隆）：跳过、失败乃至这一步出错都不推翻已完成的合并，
+         照常往下走，结果写进结束时的 localSync。 -->
+    <serviceTask id="sync-local" name="同步本机托管克隆" coda:action="fast-forward-repo">
+      <extensionElements><coda:param name="branch" value="=merge.branch" /><coda:param name="commit" value="=merge.commit" /><coda:param name="repo" value="=merge.repo" /></extensionElements>
+    </serviceTask>
+    <boundaryEvent id="sync-local-broke" attachedToRef="sync-local"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="sync-local-error" sourceRef="sync-local-broke" targetRef="after-merged" />
+    <sequenceFlow id="sync-local-done" sourceRef="sync-local" targetRef="after-merged" />
 
     <!-- 合并后：运行批准卡上勾的流程（only），它们要的文字卡上没写的先交主 Agent 逐项写。 -->
     <exclusiveGateway id="after-merged" name="运行合并后的流程吗" default="to-fill-choice" />
@@ -232,11 +240,13 @@ PR {{pr.url}} 已合并，合并提交 {{merge.commit}}。
     <sequenceFlow id="after-run-done" sourceRef="after-run" targetRef="done" />
     <endEvent id="done-none" name="已合并" coda:status="已合并，没有要跑的合并后流程" coda:notify="=approval.notify">
       <extensionElements><coda:output name="pr" value="=pr.url" /><coda:output name="commit" value="=merge.commit" /><coda:output name="notify" value="=approval.notify" />
-        <coda:output name="afterMerge" value="没有运行合并后的流程，没有什么要再等的" /></extensionElements>
+        <coda:output name="afterMerge" value="没有运行合并后的流程，没有什么要再等的" />
+        <coda:output name="localSync" value='=if sync-local.result = null then "没有同步本机托管克隆：同步这一步出错（见本运行的「同步本机托管克隆」），不影响已完成的合并" else "本机托管克隆：" + sync-local.result + (if sync-local.reason = null or sync-local.reason = "" then "" else "（" + sync-local.reason + "）")' /></extensionElements>
     </endEvent>
     <endEvent id="done" name="已合并" coda:notify="=approval.notify">
       <extensionElements><coda:output name="pr" value="=pr.url" /><coda:output name="commit" value="=merge.commit" /><coda:output name="notify" value="=approval.notify" />
-        <coda:output name="afterMerge" value="=after-run.line" /></extensionElements>
+        <coda:output name="afterMerge" value="=after-run.line" />
+        <coda:output name="localSync" value='=if sync-local.result = null then "没有同步本机托管克隆：同步这一步出错（见本运行的「同步本机托管克隆」），不影响已完成的合并" else "本机托管克隆：" + sync-local.result + (if sync-local.reason = null or sync-local.reason = "" then "" else "（" + sync-local.reason + "）")' /></extensionElements>
     </endEvent>
   </process>
 </definitions>

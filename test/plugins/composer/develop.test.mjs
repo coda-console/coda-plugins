@@ -12,6 +12,7 @@ import { evaluate } from 'feelin';
 import { vendorOf } from '../../../plugins/composer/scripts/lead-review.mjs';
 import { fakeCoda, instance } from '../../helpers/agent-instances.mjs';
 import { evaluateTyped, typedOutputs } from './feel.mjs';
+import { checkLocalSync } from '../../helpers/local-sync.mjs';
 
 const script = fileURLToPath(new URL('../../../plugins/composer/scripts/develop.mjs', import.meta.url));
 const workflow = readFileSync(new URL('../../../plugins/composer/.coda/workflows/develop.bpmn', import.meta.url), 'utf8');
@@ -447,10 +448,10 @@ test('收尾的失败与「暂不合并」都带着原因回到需求进行中',
 test('合并：用合并提交进目标分支（--merge），冲突带着原因回到进行中，重跑不再合并', t => {
   const f = fixture(t); f.run('branch'); f.land('one', 'first'); f.progress('submit', '汇报'); f.run('pr');
   f.git('switch', '--detach');
-  assert.deepEqual(f.run('merge').outputs, { route: 'merged', commit: 'f'.repeat(40) });
+  assert.deepEqual(f.run('merge').outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture' });
   assert.deepEqual(f.calls().find(c => c.args[1] === 'merge').args,
     ['pr', 'merge', PR, '--repo', 'github.com/example/fixture', '--merge', '--match-head-commit', f.state().head, '--delete-branch']);
-  assert.deepEqual(f.run('merge', { PR_STATE: 'MERGED' }).outputs, { route: 'merged', commit: 'f'.repeat(40) });
+  assert.deepEqual(f.run('merge', { PR_STATE: 'MERGED' }).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture' });
   assert.equal(f.calls().filter(c => c.args[1] === 'merge').length, 1, '重跑不再合并');
   assert.match(f.run('merge', { PR_STATE: 'MERGED', PR_HEAD: 'a'.repeat(40) }, 1).stderr, /已合并，但与要合并的不符[\s\S]*提交 a{40}/);
   assert.match(f.run('merge', { PR_STATE: 'CLOSED' }, 1).stderr, /已关闭但未合并/);
@@ -947,7 +948,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.deepEqual(outputs('approval-result'), ['route', 'only', 'picked', 'inputs', 'missing', 'asks', 'needs']);
   for (const [value, target] of [['stop', 'resume'], ['merge', 'merge']]) assert.equal(route('after-approval', { 'approval-result': { route: value } }), target);
   assert.equal(route('after-merge', { merge: { route: 'conflict' } }), 'resume');
-  assert.equal(route('after-merge', { merge: { route: 'merged' } }), 'merged-choice');
+  assert.equal(route('after-merge', { merge: { route: 'merged' } }), 'sync-local');
   assert.ok(!elements.some(e => e.id === 'stopped'), '暂不合并不再结束运行');
   for (const id of ['kinds', 'write-notes', 'notes-result', 'deploy', 'publish-preview', 'publish-release']) assert.ok(!nodes[id], id);
 
@@ -978,8 +979,8 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
     assert.equal(evaluate(nodes.done.notify.slice(1), { overall: { auto }, approve: { options: { notify } } }).value, auto || notify);
   }
   // 结束时交给发起会话的 afterMerge 写明合并后流程的结果：跑了的是 after-run 写的一句，没跑的各条路都到 done-none；两个结束输出的名字一样（同上一块的简易开发）。
-  assert.deepEqual(values(nodes.done).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge']);
-  assert.deepEqual(values(nodes['done-none']).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge']);
+  assert.deepEqual(values(nodes.done).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'localSync']);
+  assert.deepEqual(values(nodes['done-none']).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'localSync']);
   assert.equal(values(nodes.done).find(v => v.name === 'afterMerge').value, '=after-run.line');
   assert.equal(values(nodes['done-none']).find(v => v.name === 'afterMerge').value, '没有运行合并后的流程，没有什么要再等的');
   assert.deepEqual(params('after-run'), { RUNS: '=run-merged.runs', JOINERS: '=joiners.list', line: undefined });
@@ -1587,6 +1588,27 @@ test('开 PR 只认 origin 这个仓库里同名分支进目标分支的那个�
   assert.deepEqual(g.calls().find(c => c.args[1] === 'create').args.slice(0, 4), ['pr', 'create', '-R', 'ghe.corp.example/acme/app']);
 });
 
+test('监督开发与契约开发：确认合并后接 fast-forward-repo（协议 6.53.0 校验通过），参数取合并步骤交出的目标分支、合并提交与仓库，同步结果不挡合并后的流程', async () => {
+  for (const name of ['develop', 'develop-contract']) {
+    const xml = readFileSync(new URL(`../../../plugins/composer/.coda/workflows/${name}.bpmn`, import.meta.url), 'utf8');
+    await checkLocalSync(xml, name, { from: 'after-merge', next: 'merged-choice' });
+  }
+  // 归属需求交付的成员不在这里合并（交付合并后由需求交付按成员同步），「确认已合并」的结束不经过 sync-local。
+  const { nodes, route } = await definition();
+  assert.equal(route('acknowledged-route', { acknowledged: { route: 'done' } }), 'delivered');
+  assert.equal(nodes.delivered.$type, 'bpmn:EndEvent');
+});
+
+test('合并交给 fast-forward-repo 的目标分支是 PR 真实的 base（不写死 main）与 GitHub 企业版的 host/owner/name', t => {
+  const f = fixture(t);
+  f.git('push', '-q', 'origin', 'main:refs/heads/release');
+  f.run('branch', { BASE: 'release' }); f.land('one', 'first'); f.progress('submit', '汇报'); f.run('pr');
+  f.git('switch', '--detach');
+  const url = 'https://ghe.corp.example/acme/app/pull/1';
+  writeFileSync(join(f.root, 'artifacts', 'develop.json'), JSON.stringify({ ...f.state(), pr: url }));
+  assert.deepEqual(f.run('merge', { PR_STATE: 'MERGED', PR_URL: url }).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'release', repo: 'ghe.corp.example/acme/app' });
+});
+
 test('合并写入 GitHub 之前先读 PR：开着但目标分支或提交变了作废这一版、回到进行中、不写；已合并的只读核对，不符就拒绝', t => {
   const f = fixture(t); gated(f);
   const merges = () => f.calls().filter(c => c.args[1] === 'merge').length;
@@ -1600,7 +1622,7 @@ test('合并写入 GitHub 之前先读 PR：开着但目标分支或提交变了
   assert.equal(merges(), 0, '以上都没有写');
   // 已合并：只读核对，不再写。
   const merged = { PR_STATE: 'MERGED' };
-  assert.deepEqual(f.run('merge', merged).outputs, { route: 'merged', commit: 'f'.repeat(40) });
+  assert.deepEqual(f.run('merge', merged).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture' });
   for (const [extra, wrong] of [[{ PR_BASE_NAME: 'release' }, '目标分支 release'], [{ PR_HEAD: 'a'.repeat(40) }, `提交 ${'a'.repeat(40)}`], [{ PR_NUMBER: '2' }, '编号 2'],
     [{ PR_URL: 'https://github.com/other/repo/pull/1' }, '仓库 https://github.com/other/repo/pull/1'], [{ PR_MERGE_OID: '' }, '没有合并提交']]) {
     assert.match(f.run('merge', { ...merged, ...extra }, 1).stderr, new RegExp(`已合并，但与要合并的不符[\\s\\S]*${wrong}`), wrong);

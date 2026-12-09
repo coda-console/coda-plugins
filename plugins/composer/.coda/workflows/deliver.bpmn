@@ -294,12 +294,14 @@
     <scriptTask id="hook-next" name="下一个合并后流程" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="DEVICES" value="=inputs.devices" />
-        <coda:output name="route" /><coda:output name="member" /><coda:output name="hook" /><coda:output name="project" /><coda:output name="commit" /><coda:output name="only" /><coda:output name="expected" /><coda:output name="inputs" />
+        <coda:output name="route" /><coda:output name="member" /><coda:output name="hook" /><coda:output name="project" /><coda:output name="branch" /><coda:output name="commit" /><coda:output name="repo" />
+        <coda:output name="only" /><coda:output name="expected" /><coda:output name="inputs" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" hook-next</script>
     </scriptTask>
     <sequenceFlow id="hook-next-route" sourceRef="hook-next" targetRef="hook-gate" />
     <exclusiveGateway id="hook-gate" name="接下来做什么" default="hook-run" />
+    <sequenceFlow id="hook-sync" sourceRef="hook-gate" targetRef="sync-local"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-merge" sourceRef="hook-gate" targetRef="merge"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "merge"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-release" sourceRef="hook-gate" targetRef="release-ask"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-acceptance" sourceRef="hook-gate" targetRef="acceptance-heads"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "acceptance"</conditionExpression></sequenceFlow>
@@ -320,6 +322,29 @@
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" hook-done</script>
     </scriptTask>
     <sequenceFlow id="hook-done-next" sourceRef="hook-done" targetRef="hook-next" />
+    <!-- 成员已合并且落点核对通过（或人工对账放行）后、跑它的合并后流程之前，由宿主快进这个成员的本机 Coda 托管克隆（显式带成员的项目、目标分支、合并提交与仓库）。
+         只入队还没合并、落点对账没解决的成员到不了这里。跳过、失败乃至这一步出错都只记进台账与交付结果，回到 hook-next 照常往下走，不推翻合并。 -->
+    <serviceTask id="sync-local" name="同步本机托管克隆" coda:action="fast-forward-repo">
+      <extensionElements>
+        <coda:param name="project" value="=hook-next.project" /><coda:param name="branch" value="=hook-next.branch" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="repo" value="=hook-next.repo" />
+      </extensionElements>
+    </serviceTask>
+    <boundaryEvent id="sync-local-broke" attachedToRef="sync-local"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="sync-local-error" sourceRef="sync-local-broke" targetRef="sync-broke" />
+    <sequenceFlow id="sync-local-done" sourceRef="sync-local" targetRef="sync-done" />
+    <scriptTask id="sync-done" name="记下本机同步结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements>
+        <coda:env name="MEMBER" value="=hook-next.member" /><coda:env name="RESULT" value="=sync-local.result" /><coda:env name="REASON" value="=sync-local.reason" />
+        <coda:env name="BEFORE" value="=sync-local.before" /><coda:env name="AFTER" value="=sync-local.after" />
+      </extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sync-done</script>
+    </scriptTask>
+    <sequenceFlow id="sync-done-next" sourceRef="sync-done" targetRef="hook-next" />
+    <scriptTask id="sync-broke" name="记下本机同步出错" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
+      <extensionElements><coda:env name="MEMBER" value="=hook-next.member" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sync-done</script>
+    </scriptTask>
+    <sequenceFlow id="sync-broke-next" sourceRef="sync-broke" targetRef="hook-next" />
     <!-- 先从节点历史读出这次失败的原始错误与子运行写进台账；只有没起子运行、错误明确是 binding_conflict 才重列选项。 -->
     <scriptTask id="hook-error" name="记下失败原因" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
       <extensionElements><coda:output name="route" /><coda:output name="body" /></extensionElements>

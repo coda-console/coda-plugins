@@ -115,3 +115,22 @@ test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提
   assert.ok(!xml.includes('--auto'));
   for (const old of ['integrate', 'release-merged', '放行合并', '最后一个合并提交']) assert.ok(!xml.includes(old), old);
 });
+
+test('合并后按成员同步本机托管克隆：hook-next 给出 sync 才走 fast-forward-repo，显式带项目、目标分支、合并提交与仓库；正常结束与出错边界都记下结果后回到 hook-next', async () => {
+  const { nodes, params, route, boundary, elements } = await load();
+  assert.equal(route('hook-gate', { 'hook-next': { route: 'sync' } }), 'sync-local');
+  assert.equal(nodes['sync-local'].action, 'fast-forward-repo');
+  assert.deepEqual(params('sync-local'), { project: '=hook-next.project', branch: '=hook-next.branch', commit: '=hook-next.commit', repo: '=hook-next.repo' });
+  const outputs = nodes['hook-next'].extensionElements.values.filter(v => v.$type === 'coda:Output').map(v => v.name);
+  for (const name of ['member', 'project', 'branch', 'commit', 'repo']) assert.ok(outputs.includes(name), name);
+  assert.deepEqual(elements.filter(e => e.targetRef === nodes['sync-local']).map(e => e.sourceRef.id), ['hook-gate'], '只从 hook-next 进来');
+  assert.equal(route('sync-local'), 'sync-done');
+  assert.equal(route(boundary('sync-local').id), 'sync-broke');
+  const env = id => Object.fromEntries(nodes[id].extensionElements.values.filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]));
+  assert.deepEqual(env('sync-done'), { MEMBER: '=hook-next.member', RESULT: '=sync-local.result', REASON: '=sync-local.reason', BEFORE: '=sync-local.before', AFTER: '=sync-local.after' });
+  assert.deepEqual(env('sync-broke'), { MEMBER: '=hook-next.member' }, '出错边界不读 sync-local 留下的旧结果');
+  for (const id of ['sync-done', 'sync-broke']) {
+    assert.match(nodes[id].script, /deliver\.mjs" sync-done$/);
+    assert.equal(route(id), 'hook-next');
+  }
+});
