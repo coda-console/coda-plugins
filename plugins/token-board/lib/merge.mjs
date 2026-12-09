@@ -13,7 +13,7 @@
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
+import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
@@ -54,11 +54,15 @@ function roleTotals(sources, role, { from, to, prices }) {
   return { ...Object.fromEntries([...COUNTS, 'turns', 'totalTokens', 'cost', 'unpricedTokens'].map(field => [field, total(field)])), models, incomplete: sources.some(source => source.incomplete) };
 }
 // 这台自己的 `lending` 记录（含好友与授权的行 `[整点, 方向, 好友, 授权, 型号, input, output, cacheRead, cacheWrite, 回合]`）折成同样的行。
-const rowsOfLending = body => ({
-  incomplete: body.incomplete === true,
-  rows: (body.rows ?? []).filter(row => Array.isArray(row) && [0, 1, 2].includes(row[1])).map(row => ({
-    start: row[0], role: row[1], model: body.models?.[row[4]] ?? 'unknown', input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8], turns: row[9] })),
-});
+// 型号表读不懂（`models` 不是数组、`normalized` 不是布尔）的整条丢弃，同 lendingModels 的其他读取处。
+function rowsOfLending(body, models = lendingModels(body)) {
+  if (!models) return { incomplete: false, rows: [] };
+  return {
+    incomplete: body.incomplete === true,
+    rows: (body.rows ?? []).filter(row => Array.isArray(row) && [0, 1, 2].includes(row[1])).map(row => ({
+      start: row[0], role: row[1], model: models[row[4]] ?? 'unknown', input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8], turns: row[9] })),
+  };
+}
 
 function aggregate(records, authors, from, to, bucketOf) {
   return aggregateLeaderboard({
@@ -155,7 +159,9 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   // 没有明细行的（可读到的空借用）仍用借用汇总确认真实的 0；本机没有借用汇总的机器（没装好友插件、旧版本）也用自己的 lending 记录，不双计。
   const lendingRead = (spec, local) => { const read = readLendingRecord(spec); return read && { ...read, author: spec.author, version: spec.version ?? 0, id: spec.id, local }; };
   const deviceOf = entry => entry.owner || entry.spec.sourceId || entry.location;
-  const detailed = new Set(lendingEntries.filter(entry => entry.spec.body?.rows?.length).map(deviceOf));
+  // 读不懂的本机 lending 记录（normalized 不是布尔、models 不是数组）先剔除：它既不屏蔽同设备合法的借用汇总，也不变成一个空的来源去上榜。
+  const validLending = lendingEntries.flatMap(entry => { const models = lendingModels(entry.spec.body); return models ? [{ entry, models }] : []; });
+  const detailed = new Set(validLending.filter(({ entry }) => entry.spec.body?.rows?.length).map(({ entry }) => deviceOf(entry)));
   const syncDevices = new Set(lendingUsage.map(deviceOf).filter(device => !detailed.has(device)));
   const lendingRetired = new Set([...usage, ...lendingUsage].filter(({ spec }) => spec.author).flatMap(({ spec }) => spec.legacy.map(id => keyOf(spec.author, id))));
   const newest = new Map();
@@ -165,14 +171,14 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   }
   // 没有借用汇总的旧机器：作者、来源 ID 取同一台的状态与本机用量记录，这样它先前发布过的汇总（镜像）不会再和它自己的明细双计。
   const deviceAuthor = new Map(states.map(({ owner, spec }) => [owner, spec.author]));
-  const fallback = lendingEntries.filter(entry => !syncDevices.has(deviceOf(entry))).map(entry => {
+  const fallback = validLending.filter(({ entry }) => !syncDevices.has(deviceOf(entry))).map(({ entry, models }) => {
     // 作者先看这台现在的状态；缓存的用量记录可能还署着换身份之前的作者，只取署名与它一致（或没署名）的来源 ID。
     const same = usage.filter(one => deviceOf(one) === deviceOf(entry) && one.spec.sourceId).map(one => one.spec);
     // 这台有借用汇总时，它的明细与汇总出自同一次原子快照：沿用汇总署的作者（身份刚换、借用刷新失败时缓存仍署旧作者；汇总匿名就保持匿名）；没有汇总才按这台现在的状态。
     const synced = lendingUsage.filter(one => deviceOf(one) === deviceOf(entry));
     const author = synced.length ? synced.find(one => one.spec.author)?.spec.author ?? null : deviceAuthor.get(entry.owner) ?? same.find(spec => spec.author)?.author ?? (selves.size === 1 ? [...selves][0] : null);
     const usageSpec = same.find(spec => !spec.author || spec.author === author);
-    const lendingRows = rowsOfLending(entry.spec.body);
+    const lendingRows = rowsOfLending(entry.spec.body, models);
     return { ...lendingRows, incomplete: lendingRows.incomplete || synced.some(one => one.spec.body?.incomplete === true),
       author, local: true, source: author && usageSpec ? keyOf(author, usageSpec.sourceId) : null };
   });

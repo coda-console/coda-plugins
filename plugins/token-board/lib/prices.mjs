@@ -3,7 +3,7 @@
 // 价格表 `{ "<键>": [input, output, cacheRead, cacheWrite] }`，单位是每百万 Token 的美元；键是 LiteLLM 的键（`claude-opus-5-5`、`gemini/gemini-4-neon`）。
 // 价格记录（协议 token-board/usage@1 的 record: 'prices'）是各台按榜单上出现过的型号名查出来的一小份：`models` 的键是型号名（lib/usage.mjs 的 modelName）。
 
-import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, LENDING_SYNC_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readLendingRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
+import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, LENDING_SYNC_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, aliasModelName, canonicalModelName, modelName, readArchiveRecord, readLendingRecord, readTodayRecord, readUsageRecord, lendingModels } from './usage.mjs';
 
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
@@ -199,7 +199,9 @@ export function usedModels(records) {
   const note = (name, tokens) => used.set(name, (used.get(name) ?? 0) + tokens);
   for (const record of records) {
     if (record.record === 'lending') {
-      for (const row of record.body?.rows ?? []) note(record.body.models?.[row[4]] ?? 'unknown', row[5] + row[6] + row[7] + row[8]);
+      const models = lendingModels(record.body);
+      if (!models) continue;
+      for (const row of record.body.rows ?? []) note(models[row[4]] ?? 'unknown', row[5] + row[6] + row[7] + row[8]);
       continue;
     }
     if (record.kind === LENDING_SYNC_KIND) {
@@ -223,24 +225,28 @@ const bytesOf = text => new TextEncoder().encode(text).length;
 export function buildPriceRecord({ used, table, source, fetchedAt, resolve = resolvePrice, maxBytes = MAX_BODY_BYTES }) {
   const priced = [...used].flatMap(([name, tokens]) => { const price = resolve(name, table); return price ? [{ name, tokens, price }] : []; })
     .sort((a, b) => b.tokens - a.tokens || (a.name < b.name ? -1 : 1));
-  let size = bytesOf(JSON.stringify({ record: 'prices', source, fetchedAt, models: {} }));
+  let size = bytesOf(JSON.stringify({ record: 'prices', source, fetchedAt, normalized: true, models: {} }));
   const kept = [];
   for (const entry of priced) {
     size += bytesOf(`${JSON.stringify(entry.name)}:${JSON.stringify(entry.price)},`);
     if (size > maxBytes) break;
     kept.push(entry);
   }
-  return { record: 'prices', source, fetchedAt, models: Object.fromEntries(kept.sort((a, b) => (a.name < b.name ? -1 : 1)).map(({ name, price }) => [name, price])) };
+  return { record: 'prices', source, fetchedAt, normalized: true, models: Object.fromEntries(kept.sort((a, b) => (a.name < b.name ? -1 : 1)).map(({ name, price }) => [name, price])) };
 }
 
-/** 各台的价格记录合成一张 `{ 型号名: 价格 }`：按 LiteLLM、内置、Models.dev 的顺序取，同来源取最新，同时间优先取归并名下的价格。 */
+/** 各台的价格记录合成一张 `{ 型号名: 价格 }`：按 LiteLLM、内置、Models.dev 的顺序取，同来源取最新，同时间优先取归并名下的价格；旧记录（没有 `normalized`）的键先按原始名归并。 */
 export function mergePrices(records) {
   const best = new Map();
-  for (const { source, fetchedAt, models } of records) {
+  for (const { source, fetchedAt, models, normalized } of records) {
+    // `normalized: true`（0.14.2 起）：键已是榜单上最终的型号名，只套精确别名；没有这个字段的旧记录补做一次原始名的归并（`other-free` 的非零价归到 `other`）。字段不是布尔的整条跳过。
+    if (normalized !== undefined && typeof normalized !== 'boolean') continue;
+    const keyOf = normalized === true ? aliasModelName : canonicalModelName;
     const priority = ['models.dev', 'builtin', 'litellm'].indexOf(source), at = fetchedAt ?? 0;
     for (const [name, price] of Object.entries(models)) {
-      // 已发布的旧价格记录仍可能以原请求 ID 为键。
-      const key = canonicalModelName(name), canonical = key === name, old = best.get(key);
+      const key = keyOf(name), canonical = key === name, old = best.get(key);
+      // 旧记录里 `x:free`／`x-free` 四项全零的价（升级前的机器发的转售商免费条目）不能凭较新的时间盖掉基础型号的正常报价，也不能给没有报价的基础型号造出假 $0；规范键本身为 0 的官方免费型号照旧保留。
+      if (!canonical && price.every(rate => rate === 0)) continue;
       if (!old || priority > old.priority || (priority === old.priority && (at > old.at || (at === old.at && canonical && !old.canonical)))) {
         best.set(key, { priority, at, canonical, price });
       }

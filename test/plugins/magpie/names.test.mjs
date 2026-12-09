@@ -17,11 +17,12 @@ const SECRET = 'sk-this-is-not-to-be-read';
 const group = (id, members) => `  ${id}  group/${id}\n  routing   order\n  stays     off\n  models    ${members.map((member, i) => `${i + 1} ${member}  Some · Model`).join('\n            ')}\n`;
 const GROUPS = {
   same: group('same', ['opencode-go/deepseek-v4.1-flash', 'workbuddy/deepseek-v4.1-flash:fast', 'auto/deepseek-v4.1-flash']),
-  differ: group('differ', ['opencode-go/deepseek-v4.1-flash-free', 'workbuddy/deepseek-v4.1-flash']),
+  differ: group('differ', ['opencode-go/deepseek-v4.1-flash', 'workbuddy/deepseek-v4.1-pro']),
+  free: group('free', ['opencode-zen/deepseek-v4.1-flash-free', 'opencode-go/deepseek-v4.1-flash:free', 'workbuddy/deepseek-v4.1-flash']),
   declared: group('declared', ['rig/opencode-go/deepseek-v4.1-flash', 'workbuddy/deepseek-v4.1-flash']),
   patterns: readFileSync(new URL('../../fixtures/magpie/group-show-rules-patterns.txt', import.meta.url), 'utf8').replace('group/t1', 'group/patterns'),
 };
-const IDS = ['group/same', 'group/differ', 'group/declared', 'group/patterns', 'group/gone', 'auto/deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash-free', 'workbuddy/deepseek-v4.1-flash'];
+const IDS = ['group/same', 'group/differ', 'group/free', 'group/declared', 'group/patterns', 'group/gone', 'auto/deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash-free', 'opencode-zen/deepseek-v4.1-flash-free', 'workbuddy/deepseek-v4.1-flash'];
 // What `coda resources list <api>` and `explain <ref>` say of the model services: this machine's Magpie ones, another machine's, another plugin's.
 const U = n => `00000000-0000-4000-8000-00000000000${n}`;
 const SERVICES = {
@@ -121,14 +122,16 @@ test('names: by the gateway\'s models, the user\'s declarations and the members 
   const settings = { modelSameAs: { 'rig/opencode-go/deepseek-v4.1-flash': 'deepseek-v4.1-flash' } };
   const { code, stdout, stderr, asked } = await ran(t, { settings });
   assert.equal(code, 0, stderr);
-  const { names } = JSON.parse(stdout);
+  const { names, normalized } = JSON.parse(stdout);
+  assert.equal(normalized, true, 'the names are final: token-board does not take -free off them again');
   assert.deepEqual(names, {
-    'auto/deepseek-v4.1-flash': 'deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash': 'deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash-free',
+    'auto/deepseek-v4.1-flash': 'deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash': 'deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash',
+    'opencode-zen/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'group/free': 'deepseek-v4.1-flash',
     'workbuddy/deepseek-v4.1-flash': 'deepseek-v4.1-flash', 'group/same': 'deepseek-v4.1-flash', 'group/declared': 'deepseek-v4.1-flash', 'rig/opencode-go/deepseek-v4.1-flash': 'deepseek-v4.1-flash' });
   for (const id of ['group/differ', 'group/patterns', 'group/gone']) assert.equal(names[id], undefined, `${id} stays its own: members of different models, a pattern that matches nothing, no output`);
   assert.ok(!stdout.includes(SECRET) && !stderr.includes(SECRET));
   // Only `magpie group show group/<id>` for each group, with the agents' sign-ins unread.
-  assert.deepEqual(asked.map(([command, verb, id]) => [command, verb, id]).sort(), ['declared', 'differ', 'gone', 'patterns', 'same'].map(id => ['group', 'show', `group/${id}`]));
+  assert.deepEqual(asked.map(([command, verb, id]) => [command, verb, id]).sort(), ['declared', 'differ', 'free', 'gone', 'patterns', 'same'].map(id => ['group', 'show', `group/${id}`]));
   assert.ok(asked.every(([, , , rest, accounts]) => rest === 0 && accounts === '1'));
 });
 
@@ -183,6 +186,7 @@ test('settings that cannot be read declare nothing', async t => {
 test('what the user wrote (magpie.modelNames) is over the rules: written, over the rules\' own, none for its own name, bad entries ignored', async t => {
   const written = {
     'group/differ': 'deepseek-v4.1-flash',                                       // the rules gave none
+    'group/free': 'group/free', 'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash-free',   // its own name: not merged (a free copy the user keeps apart stays in the result)
     'group/same': 'my-flash', 'opencode-go/deepseek-v4.1-flash': 'my-flash',   // the rules gave another
     'auto/deepseek-v4.1-flash': 'auto/deepseek-v4.1-flash',                    // its own name: not merged, whatever the rules gave
     'group/not-listed': 'deepseek-v4.1-flash',                                 // not in the gateway's list: still written
@@ -193,7 +197,10 @@ test('what the user wrote (magpie.modelNames) is over the rules: written, over t
   const { names, services } = JSON.parse(stdout);
   assert.deepEqual(names, {
     'group/differ': 'deepseek-v4.1-flash', 'group/same': 'my-flash', 'opencode-go/deepseek-v4.1-flash': 'my-flash', 'group/not-listed': 'deepseek-v4.1-flash',
-    'opencode-go/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash-free', 'workbuddy/deepseek-v4.1-flash': 'deepseek-v4.1-flash' });
+    'opencode-go/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'workbuddy/deepseek-v4.1-flash': 'deepseek-v4.1-flash',
+    'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash-free' });
+  assert.equal(Object.hasOwn(names, 'group/free'), false, 'written as its own name: not merged');
+  assert.equal(names['opencode-zen/deepseek-v4.1-flash-free'], 'opencode-zen/deepseek-v4.1-flash-free', 'a free-tier ID written as its own name stays, as final: token-board does not take -free off it');
   assert.deepEqual(services.sort(), [...LOCAL].sort());
 });
 

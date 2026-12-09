@@ -93,6 +93,7 @@
             },
             "source": { "enum": ["litellm", "builtin", "models.dev"] },
             "fetchedAt": { "type": ["integer", "null"], "minimum": 0 },
+            "normalized": { "type": "boolean" },
             "models": {
               "type": "object",
               "additionalProperties": {
@@ -114,7 +115,8 @@
                 "body": {
                   "required": ["v"],
                   "properties": {
-                    "v": { "const": 3 }
+                    "v": { "const": 3 },
+                    "normalized": { "type": "boolean" }
                   }
                 }
               },
@@ -133,7 +135,8 @@
                     "v": { "const": 1 },
                     "models": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array", "items": { "type": "array", "minItems": 8, "maxItems": 8, "items": { "type": "integer", "minimum": 0 } } },
-                    "incomplete": { "type": "boolean" }
+                    "incomplete": { "type": "boolean" },
+                    "normalized": { "type": "boolean" }
                   }
                 }
               },
@@ -165,7 +168,7 @@
               "properties": {
                 "record": { "const": "prices" }
               },
-              "propertyNames": { "enum": ["record", "source", "fetchedAt", "models"] }
+              "propertyNames": { "enum": ["record", "source", "fetchedAt", "normalized", "models"] }
             },
             {
               "title": "和好友之间的借用",
@@ -181,7 +184,8 @@
                     "models": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array", "items": { "type": "array", "minItems": 10, "maxItems": 10, "items": { "type": "integer", "minimum": 0 } } },
                     "quotas": { "type": "array", "items": { "type": "object" } },
-                    "incomplete": { "type": "boolean" }
+                    "incomplete": { "type": "boolean" },
+                    "normalized": { "type": "boolean" }
                   }
                 }
               },

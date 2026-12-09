@@ -4,7 +4,7 @@
   "displayName": "Magpie",
   "description": "接入本机 Magpie 的模型服务",
   "icon": { "symbol": "bird.fill", "color": "indigo" },
-  "version": "1.9.5",
+  "version": "1.9.6",
   "engines": {
     "coda": 52
   },
@@ -80,7 +80,8 @@
                 "services": {
                   "type": "array",
                   "items": { "type": "string", "minLength": 1 }
-                }
+                },
+                "normalized": { "type": "boolean" }
               },
               "required": ["names", "services"],
               "additionalProperties": false

@@ -61,4 +61,5 @@ async function read() {
 // The user's own: a setting that is not a table of texts is none written.
 const written = (() => { try { return JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}')['magpie.modelNames']; } catch { return {}; } })();
 const [names, held] = await Promise.all([read().catch(() => ({})), services().catch(() => [])]);
-console.log(JSON.stringify({ names: withWritten(names, written), services: held }));
+// `normalized: true`：names 里的名字已是最终名字（-free／:free 已按规则归并，用户写下或声明的名字原样保留），Token 榜读到就不再剥后缀；旧版没有这个字段。
+console.log(JSON.stringify({ names: withWritten(names, written), services: held, normalized: true }));

@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { buildArchiveBodies, buildTodayBody, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
+import { buildArchiveBodies, buildTodayBody, modelName, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_RULES, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
@@ -154,7 +154,7 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
           assert.ok(options.timeout > 0, '读映射要有期限');
           host.sameReads += 1;
           if (host.sameNames instanceof Error) throw host.sameNames;
-          return { names: host.sameNames, services: host.sameServices };
+          return { names: host.sameNames, services: host.sameServices, ...(host.sameNormalized === undefined ? {} : { normalized: host.sameNormalized }) };
         }
         if (ref.kind === ROUTER) {
           assert.deepEqual([ref, operation, input], [{ kind: ROUTER, id: 'router-1' }, 'names', {}]);
@@ -1707,7 +1707,7 @@ test('价目表：启动后拉一次（带 60 秒超时），官方价加转售�
   assert.equal(PRICE_TIMEOUT_MS, 60_000);
   assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, rules: PRICE_RULES, fetchedAt: now, table: priceTable(LITELLM) });
   // 键是榜单上的型号名（带日期后缀、前缀的照原样）；只有转售商报价的取中位数兜底；查不到价的（组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
-  assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now,
+  assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, normalized: true,
     models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'xai/grok-4.7': [2, 6, 0.5, 0] } });
   assert.equal(resolvePrice('xai/grok-4.7', officialTable(LITELLM)).join('/'), '2/6/0.5/0');
 });
@@ -1723,7 +1723,7 @@ test('价目表：重启先用状态目录里的缓存，不到 24 小时不重�
     activate(host.coda);
     await host.boot();
     assert.equal(host.fetches.length, fetched, `缓存 ${age / 3_600_000} 小时`);
-    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt, models: { 'claude-opus-5-5': price } });
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt, normalized: true, models: { 'claude-opus-5-5': price } });
     deactivate();
   }
 });
@@ -1741,7 +1741,7 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
     activate(host.coda);
     await host.boot();
     assert.equal(host.fetches.length, 1);
-    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: old, models: { 'claude-opus-5-5': [1, 2, 3, 4] } });
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: old, normalized: true, models: { 'claude-opus-5-5': [1, 2, 3, 4] } });
     assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, rules: PRICE_RULES, fetchedAt: old, table: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '缓存原样留着，记下这次尝试');
     host.litellm = LITELLM;
     mock.timers.tick(23 * 3_600_000);
@@ -1750,7 +1750,7 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
     mock.timers.tick(3_600_000);
     await host.sync();
     assert.equal(host.fetches.length, 2, '满 24 小时再请求');
-    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-opus-5-5': [4, 20, 0.2, 5] } });
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, normalized: true, models: { 'claude-opus-5-5': [4, 20, 0.2, 5] } });
     deactivate();
   }
 });
@@ -1764,7 +1764,7 @@ test('价目表：旧规则筛出的缓存（0.10.0 没有转售商兜底价、�
   activate(host.coda);
   await host.boot();
   assert.equal(host.fetches.length, 1, '旧规则的缓存不认上次尝试，重拉');
-  assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
+  assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, normalized: true, models: { 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
   assert.equal(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).rules, PRICE_RULES);
   deactivate();
 });
@@ -1779,7 +1779,7 @@ test('价目表：升级后首次重拉失败，旧规则的缓存照用、原�
   activate(first.coda);
   await first.boot();
   assert.equal(first.fetches.length, 1, '刚升级：还没按新规则试过，启动即拉');
-  assert.deepEqual(pricesOf(first), { record: 'prices', source: 'litellm', fetchedAt: earlier, models: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '旧表里有价的照样计价');
+  assert.deepEqual(pricesOf(first), { record: 'prices', source: 'litellm', fetchedAt: earlier, normalized: true, models: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '旧表里有价的照样计价');
   assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, fetchedAt: earlier, table: old }, '旧表和它的规则版本都没被覆盖，记下按新规则的这次尝试');
   deactivate();
   const second = fake({ state, usage: [named(at, 'claude-opus-5-5'), named(at, 'deepseek-v4.1-flash')] });
@@ -1791,7 +1791,7 @@ test('价目表：升级后首次重拉失败，旧规则的缓存照用、原�
   mock.timers.tick(24 * 3_600_000);
   await second.sync();
   assert.equal(second.fetches.length, 1, '满 24 小时再拉');
-  assert.deepEqual(pricesOf(second), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
+  assert.deepEqual(pricesOf(second), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, normalized: true, models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
   assert.equal(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).rules, PRICE_RULES);
   deactivate();
 });
@@ -1824,12 +1824,12 @@ test('价目表：拉不到、本地也没有缓存（含没有状态目录）�
     activate(host.coda);
     await host.boot();
     assert.equal(host.fetches.length, 1);
-    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'builtin', fetchedAt: null, models: { 'claude-haiku-4-5': BUILTIN['claude-haiku-4-5'] } });
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'builtin', fetchedAt: null, normalized: true, models: { 'claude-haiku-4-5': BUILTIN['claude-haiku-4-5'] } });
     if (state) assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES }, '只记下这次尝试，没有缓存');
     mock.timers.tick(24 * 3_600_000);
     host.litellm = { 'claude-haiku-4-5': { litellm_provider: 'anthropic', input_cost_per_token: 2e-6, output_cost_per_token: 3e-6 } };
     await host.sync();
-    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-haiku-4-5': [2, 3, 0, 0] } });
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, normalized: true, models: { 'claude-haiku-4-5': [2, 3, 0, 0] } });
     deactivate();
   }
 });
@@ -1870,7 +1870,7 @@ test('Models.dev 只补缺价，两路刷新各自保留上次成功的报价', 
   activate(first.coda);
   await first.boot();
   assert.equal(first.modelsDevFetches.length, 1);
-  const supplemental = { record: 'prices', source: 'models.dev', fetchedAt: now, models: { [model]: [0.8, 3.1, 0.05, 0] } };
+  const supplemental = { record: 'prices', source: 'models.dev', fetchedAt: now, normalized: true, models: { [model]: [0.8, 3.1, 0.05, 0] } };
   assert.deepEqual(fallbackOf(first), supplemental, 'LiteLLM 离线时仍可用补充源，优先匹配供应商且忽略零价占位');
   assert.equal(pricesOf(first).source, 'builtin');
   deactivate();
@@ -2083,7 +2083,7 @@ test('借用同步：读得到执行记录就随用量发布 coda/token-lending 
   const [spec] = lendingSpecs(host), sourceId = spec.sourceId, month = monthOf(now);
   assert.equal(spec.id, `${sourceId}/${month}`);
   assert.equal(spec.author, AUTHOR);
-  assert.deepEqual(spec.body, { v: 1, models: ['claude-opus-5-5'], rows: [[Math.floor((now - 3_600_000) / 3_600_000) * 3_600_000, 0, 0, 10, 0, 0, 0, 1]], incomplete: false });
+  assert.deepEqual(spec.body, { v: 1, models: ['claude-opus-5-5'], rows: [[Math.floor((now - 3_600_000) / 3_600_000) * 3_600_000, 0, 0, 10, 0, 0, 0, 1]], incomplete: false, normalized: true });
   const sent = host.published.filter(item => item.kind === lendingKind);
   assert.deepEqual(sent, [{ kind: lendingKind, id: spec.id, body: spec.body }]);
   assert.ok(!JSON.stringify(host.published).includes(PAL_AUTHOR) && !JSON.stringify(host.published).includes(RUNTIME_ID) && !JSON.stringify(host.published).includes('e-1'));
@@ -2101,7 +2101,7 @@ test('借用同步：本机执行记录读得到、近 32 天没有借用时，�
   empty.lendingEntries = [{ local: false, status: { lent: [], borrowed: [] } }];   // 好友插件算完了、没有任何授权：至少一条空对照
   activate(empty.coda);
   await empty.boot();
-  assert.deepEqual(lendingSpecs(empty).map(spec => [spec.id.slice(-7), spec.body]), [[monthOf(now), { v: 1, models: [], rows: [], incomplete: false }]]);
+  assert.deepEqual(lendingSpecs(empty).map(spec => [spec.id.slice(-7), spec.body]), [[monthOf(now), { v: 1, models: [], rows: [], incomplete: false, normalized: true }]]);
   assert.deepEqual(empty.published.filter(item => item.kind === lendingKind).map(item => item.body.rows), [[]]);
   deactivate();
   for (const [what, set] of [['没有 executions 权限', h => { h.executions = gone('forbidden'); }], ['没装好友插件', h => { h.executions = []; h.lendingEntries = gone('not_found'); }],
@@ -2333,4 +2333,71 @@ test('借用同步：某类用量发布暂停（paused）时收回 executions �
   assert.deepEqual(retracts(host), [[lendingKind, id]], '用量暂停不挡借用块的撤回');
   assert.ok(!Object.keys(indexOf(state)).some(key => key.includes(`:${lendingKind}:`)));
   assert.equal(host.state().syncState, 'paused');
+});
+
+// 显式保留的带后缀名字（Magpie 把 p/m-free 映射成自身）：消耗榜、本机借用明细、同步的借用记录三处同一个型号键；本机映射只套本机 Magpie 的服务。
+test('借用执行项也套本机同型号映射：p/m-free 映射成自身时，消耗榜、本机借用明细、同步借用记录与页面借用榜全是 p/m-free；非本机服务的执行项不套；旧版 Magpie（没有 normalized）补做一次归并', async t => {
+  freeze(t);
+  const FOREIGN = 'coda://openai-responses/99999999-8888-7777-6666-555555555555', MAGPIE = 'coda://openai-responses/11111111-2222-3333-4444-555555555555';
+  const at = startOfBucket(now), lendingKind = 'coda/token-lending';
+  const read = async (normalized, names = { 'p/m-free': 'p/m-free' }) => {
+    const { host, run } = borrowing(t);
+    host.usage = [viaMagpie(at, 'p/m-free')];
+    host.sameNames = names;
+    host.sameNormalized = normalized;
+    const fact = (i, usage) => ({ ...run(i), usage });
+    host.executions = [fact(1, { asked: 'p/m-free', service: MAGPIE, input: 10 }), fact(2, { asked: 'p/m-free', service: FOREIGN, input: 7 }),
+      fact(3, { asked: 'p/m-free', service: MAGPIE, breakdown: [{ asked: 'p/m-free', input: 3 }, { served: 'real', input: 1 }] })];
+    activate(host.coda);
+    await host.boot();
+    const lending = host.written.find(item => item.key === 'lending/0').spec.body, sync = host.published.find(item => item.kind === lendingKind).body;
+    const summary = host.summary(...win());
+    const result = { consumption: summary.mine.models.map(model => model.model), detail: lending.models.slice().sort(), synced: sync.models.slice().sort(), board: [...summary.lending.byModel.keys()].sort(),
+      flags: [lending.normalized, sync.normalized] };
+    deactivate();
+    return result;
+  };
+  assert.deepEqual(await read(true), { consumption: ['p/m-free'], detail: ['p/m', 'p/m-free', 'real'], synced: ['p/m', 'p/m-free', 'real'], board: ['p/m', 'p/m-free', 'real'], flags: [true, true] },
+    '本机服务的 p/m-free 保持原样（含 breakdown 子项）；别的服务的 p/m-free 是原始 ID，剥一次成 p/m');
+  // 旧版 Magpie（没有 normalized）自动推导出的名字（p/m-free → m-free）补剥一次；用户显式配置的名字（p/m-free → p/m-free）原样。
+  assert.deepEqual(await read(undefined, { 'p/m-free': 'm-free' }), { consumption: ['m'], detail: ['m', 'p/m', 'real'], synced: ['m', 'p/m', 'real'], board: ['m', 'p/m', 'real'], flags: [true, true] }, '旧版 Magpie：自动推导的映射补做一次归并');
+  assert.deepEqual(await read(undefined), { consumption: ['p/m-free'], detail: ['p/m', 'p/m-free', 'real'], synced: ['p/m', 'p/m-free', 'real'], board: ['p/m', 'p/m-free', 'real'], flags: [true, true] }, '旧版 Magpie：显式配置的名字不改写');
+});
+
+test('同一轮同步与曲线重算里，消耗与借用共用一次映射查询（失败的结果也复用）：每轮只查 1 次，两边的型号键不分裂', async t => {
+  freeze(t);
+  const MAGPIE = 'coda://openai-responses/11111111-2222-3333-4444-555555555555', at = startOfBucket(now);
+  const { host, run } = borrowing(t);
+  host.usage = [viaMagpie(at, 'p/m-free')];
+  host.sameNames = { 'p/m-free': 'p/m-free' };
+  host.sameNormalized = true;
+  const execution = i => ({ ...run(i), usage: { asked: 'p/m-free', service: MAGPIE, input: 10 } });
+  host.executions = [execution(1)];
+  const query = host.coda.query;
+  let reads = 0, failed = false;
+  host.coda.query = async (ref, ...rest) => {
+    if (ref.kind === SAME) { reads += 1; if (!failed) { failed = true; throw new Error('timeout'); } }   // 第一次查询超时，之后的成功
+    return query(ref, ...rest);
+  };
+  activate(host.coda);
+  await host.boot();
+  const lendingModels = () => host.written.find(item => item.key === 'lending/0').spec.body.models;
+  const curveModels = () => {
+    const spec = host.usageRecords().find(one => one.kind === todayKind);
+    return [...new Set(readTodayRecord({ id: spec.id, body: spec.body }).slots.flatMap(slot => slot.rows).map(row => modelName(row)))];
+  };
+  assert.equal(reads, 1, '同步一轮：消耗与借用只查一次');
+  assert.deepEqual([lendingModels(), curveModels(), host.summary(...win()).mine.models.map(model => model.model)], [['p/m'], ['p/m'], ['p/m']], '失败的结果两边共用：都没有映射，都是 p/m');
+  host.usage = [viaMagpie(at, 'p/m-free', { input: 50 })];
+  host.executions.push(execution(2));
+  reads = 0;
+  await host.curve();
+  assert.equal(reads, 1, '曲线重算一轮：消耗与借用只查一次');
+  assert.deepEqual([lendingModels(), curveModels()], [['p/m-free'], ['p/m-free']], '这次查询成功：两边都是 p/m-free');
+  // 用不上映射的一轮一次也不查。
+  host.usage = [bucket(at, { input: 70 })];
+  host.executions = [{ ...run(3), usage: { asked: 'claude-opus-5-5', input: 10 } }];
+  reads = 0;
+  await host.curve();
+  assert.equal(reads, 0);
 });
