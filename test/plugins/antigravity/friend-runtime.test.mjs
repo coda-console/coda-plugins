@@ -20,6 +20,8 @@ const fixtureToken = JSON.stringify({ token: { refresh_token: 'fixture-only' }, 
 const toolNames = ['workspace__read_file', 'workspace__write_file', 'workspace__bash'];
 const agy = process.env.CODA_TEST_AGY;
 const runtime = 'coda/agent-runtime@1';
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+const jpeg = '/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A7iiiiv8AQA+XP//Z';
 
 test('Claude and Antigravity leave runtime streams to Core and resolve grants with the authenticated subject', async () => {
   for (const id of ['claude', 'antigravity']) {
@@ -274,6 +276,17 @@ for (const [title, backend, exposed] of [
   assert.deepEqual(prompt.result._meta.eager, exposed);
 });
 
+test('the Core isolated entry hands the text and image blocks of a prompt to agy unchanged and drops other blocks', async t => {
+  const call = await coreBackend(t, toolNames);
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  const blocks = [{ type: 'text', text: 'look' }, { type: 'image', mimeType: 'image/png', data: png },
+    { type: 'audio', mimeType: 'audio/wav', data: 'AAAA' }, { type: 'image', mimeType: 'image/jpeg', data: jpeg }];
+  const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: blocks });
+  assert.equal(prompt.error, undefined);
+  assert.deepEqual(prompt.result._meta.prompt, [blocks[0], blocks[1], blocks[3]]);
+});
+
 test('the Core isolated entry is ready once the `workspace__` tools of every page have been delivered', async t => {
   const call = await coreBackend(t, [[...toolNames, 'remote_exec'], ['workspace__bash_output', 'workspace__bash_stop']]);
   await call(1, 'initialize', { protocolVersion: 1 });
@@ -380,12 +393,13 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-runtime-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const seen = [], tools = [];
+  const seen = [], tools = [], inlined = [];
   let phase, requested = false;
   const mock = createServer(async (req, res) => {
     const input = await new Response(req).json();
     const names = input.tools?.flatMap(group => group.functionDeclarations?.map(tool => tool.name) ?? []) ?? [];
     let part = { text: 'fixture response' };
+    if (JSON.stringify(input.contents).includes(phase)) inlined.push(...input.contents.flatMap(content => content.parts ?? []).filter(item => item.inlineData));
     if (names.length && JSON.stringify(input.contents).includes(phase)) {
       seen.push({ names, content: input.contents.at(-1) });
       if (requested === false) {
@@ -477,7 +491,7 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
     await Promise.race([listed.promise, delay(5000, null, { ref: false }).then(() => { throw new Error('MCP discovery timed out'); })]);
     phase = resume ? 'fixture-reopen' : 'fixture-first';
     requested = false;
-    await call(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: phase }] });
+    await call(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: phase }, ...resume ? [] : [{ type: 'image', mimeType: 'image/png', data: png }]] });
     stop.abort();
     await read.return().catch(() => {});
     const tokenPath = join(dir, 'friend-sessions', grant, participant, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
@@ -491,4 +505,6 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
   assert.deepEqual(tools, ['workspace__read_file', 'workflow_run', 'workspace__read_file', 'workflow_run']);
   assert.match(JSON.stringify(seen), /unknown tool.*run_command/);
   assert.match(JSON.stringify(seen), /CONTROLLER_FIXTURE_RESULT/);
+  assert.ok(inlined.length);
+  assert.deepEqual(inlined.filter(({ inlineData }) => inlineData.mimeType !== 'image/png' || inlineData.data !== png), []);
 });

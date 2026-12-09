@@ -1,5 +1,5 @@
 // A stand-in for `agy acp` that starts the workspace MCP shim the way agy does from its mcp_config.json, asks it for its tools,
-// and answers a prompt with the names the shim listed. What it saw is also in `shim.json` of its home, as the shim's answer to
+// and answers a prompt with the names the shim listed and the prompt blocks it received. What it saw is also in `shim.json` of its home, as the shim's answer to
 // a call of `remote_exec`, which no run allows.
 import { spawn } from 'node:child_process';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -30,8 +30,8 @@ send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', cap
 
 const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
 createInterface({ input: process.stdin }).on('line', async line => {
-  const { id, method } = JSON.parse(line);
+  const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') reply(id, { protocolVersion: 1, agentCapabilities: {} });
   if (method === 'session/new') reply(id, { sessionId: '11111111-1111-4111-8111-111111111111' });
-  if (method === 'session/prompt') reply(id, { stopReason: 'end_turn', _meta: { tools: await listed.promise, eager: Object.keys(config.mcpServers.workspace.tools) } });
+  if (method === 'session/prompt') reply(id, { stopReason: 'end_turn', _meta: { prompt: params.prompt, tools: await listed.promise, eager: Object.keys(config.mcpServers.workspace.tools) } });
 });
