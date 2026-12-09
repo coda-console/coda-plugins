@@ -38,7 +38,7 @@ for (const name of ['develop', 'deliver']) {
     assert.equal(nodes['device-resolve'].calledElement, 'resolve-testbed');
     assert.equal(route('device-resolve'), name === 'develop' ? 'device-group-choice' : 'device-lock');
     assert.equal(route('device-lock'), 'preview');
-    for (const id of ['preview', 'preview-result', 'device', 'device-result', 'device-lock']) {
+    for (const id of ['preview', 'preview-result', 'device', 'device-lane', 'device-result', 'device-lock']) {
       assert.ok(segment.flowElements.includes(nodes[id]));
       assert.equal(elements.filter(e => e.id === id).length, 1);
     }
@@ -51,10 +51,11 @@ for (const name of ['develop', 'deliver']) {
     assert.equal(route('preview'), 'preview-result');
     assert.equal(route('preview-result'), 'after-preview');
     assert.equal(route('device'), 'device-result');
+    assert.equal(route('device-lane'), 'device-result', '受管设备卡与普通卡交同一个后续处理');
     assert.equal(route('device-result'), 'after-device');
     const back = name === 'develop' ? 'progress' : 'collect';
     for (const [gateway, result, outcomes] of [
-      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device', lanes: 'acceptance-lanes' }],
+      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device', 'device-lane': 'device-lane', lanes: 'acceptance-lanes' }],
       ['after-device', 'device-result', { device: 'device', [back]: 'acceptance-return', passed: 'acceptance-passed', lanes: 'acceptance-lanes' }],
     ]) for (const [value, expected] of Object.entries(outcomes)) {
       assert.equal(route(gateway, { [result]: { route: value } }), expected);

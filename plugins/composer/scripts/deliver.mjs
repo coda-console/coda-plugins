@@ -505,9 +505,8 @@ switch (action) {
     const card = deviceCard(ledger, ledger.attempt?.id);
     if (card.problem) stop(`设备验收卡的字段不合规范：${card.problem}`);
     output('fields', card.fields);
-    output('laneNote', card.note);
     output('feedback', '');
-    output('route', 'device');
+    output('route', card.route);
     break;
   }
   case 'device': {

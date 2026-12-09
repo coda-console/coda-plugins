@@ -1,4 +1,4 @@
-// 受管泳道（README「受管泳道」）：需求交付（deliver.mjs）与独立监督开发（develop.mjs）共用的绑定核对与登记、合一设备验收卡的字段、owner 回收循环。
+// 受管泳道（README「受管泳道」）：需求交付（deliver.mjs）与独立监督开发（develop.mjs）共用的绑定核对与登记、受管设备验收卡的字段、owner 回收循环。
 // 台账是调用方的 deliver.json / develop.json（形状见 deliver-lib 的泳道台账），这里原地改传入的台账，由调用方落盘。
 import { canonical, environmentChangesProblem, fieldsProblem, laneBindingProblem, nextReclaim, recordReclaim, reconcileLane, registerLane, releaseLanes } from './deliver-lib.mjs';
 import { lastFailure, trySelf } from './shared.mjs';
@@ -87,8 +87,8 @@ export function environmentOf(text) {
   return problem ? { error: `环境改动清单不合规范：${problem}` } : { snapshot };
 }
 
-// 合一的「设备验收」卡：本轮（attemptId）登记了 active 且合法、能入场（带 spaceName 与 network，space.join 三项必填）的绑定时，
-// 先「进入验收」（加入泳道空间、打开泳道机器）再给出规范化的绑定；本轮没登记、或只为回收而登记（缺这两项）就是空列表，卡和原来一样，
+// 受管设备验收卡（device-lane）的字段：本轮（attemptId）登记了 active 且合法、能入场（带 spaceName 与 network，space.join 三项必填）的绑定时，
+// 先「进入验收」（加入泳道空间、打开泳道机器）再给出规范化的绑定；本轮没登记、或只为回收而登记（缺这两项）就是空列表，走原来的普通设备验收卡，
 // 泳道照样留在台账里等回收（上一轮还 active 的泳道同样不上卡）。
 export function laneFields(ledger, attemptId) {
   const lane = (ledger.lanes ?? []).find(l => l.binding?.attemptId === attemptId && l.state === 'active' && !laneBindingProblem(l.binding)
@@ -100,11 +100,10 @@ export function laneFields(ledger, attemptId) {
     { op: 'machine.open', args: { id: machine } }] },
   { type: 'code', id: 'lane-binding-v1', label: '泳道绑定', text: canonical(lane.binding) }];
 }
-// 设备验收卡的输出：fields（JSON）与卡上的提示 note；字段不合协议规范时 problem 是原因。
+// 设备验收卡的输出：fields（JSON）与走哪张卡 route：有入场字段走受管卡 device-lane，否则走原来的普通卡 device；字段不合协议规范时 problem 是原因。
 export function deviceCard(ledger, attemptId) {
   const fields = laneFields(ledger, attemptId);
-  return { problem: fieldsProblem(fields, '设备验收'), fields: JSON.stringify(fields),
-    note: fields.length ? '点「进入验收」进泳道；验收完在本卡（或新版客户端悬浮球上）选「通过 / 不行」。' : '' };
+  return { problem: fieldsProblem(fields, '设备验收'), fields: JSON.stringify(fields), route: fields.length ? 'device-lane' : 'device' };
 }
 
 // 回收点：先按 release（{ stageId?, reason }；null 是不放开，只收已待回收的）把 active 的泳道转为待回收，有要回收的就记下续接点（resume）进回收循环，返回 true；

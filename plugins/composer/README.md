@@ -96,7 +96,7 @@
 - 需求交付（`deliver`）的批准卡（`approve`、`approve-list` 共用）：顶部提示先看各成员的主 Agent 意见；带问题放行的成员下只写警示（返工轮数、未关闭条数）与主 Agent 的意见（逐行引用，段落间的空行也保留，只裁掉首尾空白行），未关闭的必须修在成员列表结束后每个成员一个顶层 `<details>`（不缩进在列表项里）。签署内容 `payloadDigest` 仍覆盖完整的 `reviewOverride`（含 `openFindings`），不变。
 - 块审查卡、监督开发与契约开发「整体评审结论」卡的带问题放行说明补一句：放行理由会直接置顶展示给用户看卡拍板，请先给结论，再说明不修的原因与风险边界。
 
-14.4.0 受管泳道（LaneBinding v1）由属主统一登记、回收（下文「受管泳道」）：需求交付与独立监督开发（`delivery` 为空、开了设备验收）每轮验收签发 `attemptId`，安装卡上勾「登记受管泳道」填 `preview-lane-open` 给的绑定，设备验收卡合一为带 `lane-entry-v1`、`lane-binding-v1` 字段的同一张卡；验收给了结论、带着绑定回去、换一轮、阶段结束、放弃与交付收尾时，由属主在后端项目上跑 `preview-lane-reclaim`，失败留在待回收台账，可重试或写明理由先保留。父交付管着成员的泳道时，成员自己的 `preview-lane-reclaim` 不再上卡、不再执行。没开泳道时卡片与路线不变。
+14.4.0 受管泳道（LaneBinding v1）由属主统一登记、回收（下文「受管泳道」）：需求交付与独立监督开发（`delivery` 为空、开了设备验收）每轮验收签发 `attemptId`，安装卡上勾「登记受管泳道」填 `preview-lane-open` 给的绑定，登记了能入场的泳道时设备验收走带 `lane-entry-v1`、`lane-binding-v1` 字段的受管卡（`device-lane`），否则仍是原来的普通设备验收卡；验收给了结论、带着绑定回去、换一轮、阶段结束、放弃与交付收尾时，由属主在后端项目上跑 `preview-lane-reclaim`，失败留在待回收台账，可重试或写明理由先保留。父交付管着成员的泳道时，成员自己的 `preview-lane-reclaim` 不再上卡、不再执行。没开泳道时卡片与路线不变。
 
 插件只返回补充，不改正文、附件、引用或输入框的执行者。多个模式的补充由 Coda 合并，`tell` 是字符串数组，按列表追加后随这条发送到每个收到它的会话；只要有一项 `divert: true` 就不发给默认去向，各模式追加的去向仍分别执行。
 
@@ -631,12 +631,12 @@ composer 只读也只校验 `required`、`allowed`、`hooks` 三个键；别的�
 
 ## 受管泳道
 
-需要验收后端、或验收要用一套隔离环境时，主 Agent 在后端项目里开一条受管泳道（`preview-lane-open`，`managed=true`），把它给的 LaneBinding v1 交回流程登记。泳道的属主就是登记它的运行：需求交付（`deliver`）的属主是交付运行；独立监督开发（`inputs.delivery` 为空、开了设备验收的 `develop`）的属主是这次需求运行，`ownerRunId` 是它的 `run.id`。属主自己登记、自己回收；交付模式的 `develop` 不进验收段，不登记泳道。两边共用 `scripts/lanes.mjs`（绑定核对与登记、合一卡的字段、回收循环），台账的纯函数在 `scripts/deliver-lib.mjs`。
+需要验收后端、或验收要用一套隔离环境时，主 Agent 在后端项目里开一条受管泳道（`preview-lane-open`，`managed=true`），把它给的 LaneBinding v1 交回流程登记。泳道的属主就是登记它的运行：需求交付（`deliver`）的属主是交付运行；独立监督开发（`inputs.delivery` 为空、开了设备验收的 `develop`）的属主是这次需求运行，`ownerRunId` 是它的 `run.id`。属主自己登记、自己回收；交付模式的 `develop` 不进验收段，不登记泳道。两边共用 `scripts/lanes.mjs`（绑定核对与登记、受管卡的字段、回收循环），台账的纯函数在 `scripts/deliver-lib.mjs`。
 
 **LaneBinding v1**：与后端 coda 仓 `scripts/lane-plugins/lane-walkthrough/plan.mjs` 的 `validateBinding` 逐条一致（后端拒收的这里都拒收），闭合字段集，其余键（含空串键）一律拒收。必填 `v`（1）；`ownerRunId`、`attemptId`、`backendProjectId`、`machine`（小写 UUID）；`backendCommit`（40 位小写十六进制）；`heads`（1–64 项，每项只有 `repo`、`commit`：`repo` 是严格的 `owner/repo`，不以 `.` 开头、按原值不重复，`commit` 40 位小写十六进制）；`space`（12 位小写十六进制）；`planDigest`（64 位小写十六进制）。可选 `spaceName`、`network`、`host`。`heads` 的 `repo` 与三个可选字段都按后端的 plain 规则校验：字符串、1–200 个字符、单行无控制字符，不含 `://`、UUID 样式子串、凭据样式（`bearer`、`sk-…`、`token`/`secret`/`password`/`api_key` 等后接 `:` 或 `=`、`ghp_` 等、`github_pat_`、`xox?-`、`AKIA…`）与 shell 字符（`` ` ``、`;`、`|`、`&`、`<`、`>`、`\`、`$`）。流程另外核对：
 
 - `ownerRunId` 是本运行，`attemptId` 是本轮签发的（旧一轮的不收）。
-- `backendProjectId` 是本运行能运行回收的项目：发起项目，或冻结环境里 entry、unique 映射的成员项目。独立 `develop` 每次进验收段前读一次会话的冻结环境（`session-environment-changes`），与需求交付共用同一份判定（`lanes.mjs` 的 `noEnvironment`、`environmentOf`）：宿主明确说没有冻结环境时只有本项目；读取失败（读不到、说不清原因、清单不合规范）不签发本轮、不进安装，交主 Agent「读取冻结环境失败」卡，选「重新扫描」重读，或「回到进行中」（备注必填）。
+- `backendProjectId` 是本运行能运行回收的项目：发起项目，或冻结环境里 entry、unique 映射的成员项目。独立 `develop` 签发本轮不读环境，只在安装答复勾了「登记受管泳道」、本轮还没读过时，在验收段里读一次会话的冻结环境（`session-environment-changes`），读完回到「读取安装意见」核对同一份答复；与需求交付共用同一份判定（`lanes.mjs` 的 `noEnvironment`、`environmentOf`）：宿主明确说没有冻结环境时只有本项目；读取失败（读不到、说不清原因、清单不合规范）不登记，交主 Agent「读取冻结环境失败」卡，选「重新扫描」重读，或「回到进行中」（备注必填，勾过的绑定在台账留一条待对账记录）。没勾登记的安装与设备验收不读环境，非入口成员项目、纯前端项目照旧验收。
 - `heads` 里凡是能对应到要验收的仓库，commit 要一致：交付是当前阶段各成员的 head，独立 `develop` 是本仓库的 PR head。composer 成员写 `github.com/owner/repo`，比对时两边统一成小写的 `owner/repo`（去掉 `https://`、`github.com/` 前缀和 `.git` 后缀），只用于比对；同一仓带别的 SHA 照样拒收。
 - `backendProjectId` 正是本次验收的项目（交付是当前阶段某个成员的项目，独立 `develop` 是本项目）时，`backendCommit` 要等于它的待验 head：安装卡指引此时调 `preview-lane-open` 要传 `commit=<该后端项目的待验 head>`。后端项目不在本次验收里（只是被调用的后端环境成员）时不比对。
 - 要发入场卡（「已装好」）时还要带 `spaceName` 与 `network`（客户端 `space.join` 三项必填）；只为回收而登记（回到登记、回到进行中）时不要求。
@@ -647,7 +647,7 @@ composer 只读也只校验 `required`、`allowed`、`hooks` 三个键；别的�
 
 **待对账记录**：勾了「登记受管泳道」却没填绑定、或绑定拒收时，除了回到安装卡，还在台账记一条 `{ attemptId（本轮签发的）, stageId, ownerRunId, state: "reconcile", binding: null, reason, raw }`（`raw` 是截断到 1000 字的原文；同一轮只一条，随最近一次拒收更新）。答复在核对绑定之前就被拒收（「已装好」备注为空或「仓库 提交」不对、「回到登记 / 回到进行中」备注为空）时照样核对勾了的绑定：缺失或不合法的同样先留这条记录；通过全部核对的（泳道已经开了）像正常登记一样持久登记为本轮 active，之后照常回收，重放同一份按幂等处理。这次答复仍然拒收、回卡。之后补交同一 `attemptId` 的合法绑定，这条记录原地升级为 active 登记；改为不勾照常推进时它留在台账。只有待对账记录的泳道绝不回收，只在结束时的未收完清单里列出、等人工对账（见下文「待回收台账与重试」）。
 
-**合一的设备验收卡**：仍是交给用户的「设备验收」（通过 / 不行），用卡片字段（`coda:fields`）带上泳道。本轮有 active、合法且能入场（带 `spaceName` 与 `network`）的绑定时依次是 `lane-entry-v1`（`operations`，「进入验收」：`space.join { id, name, network }`、`machine.open { id }`）与 `lane-binding-v1`（`code`，规范化的绑定 JSON：键按字典序、无空白）；没有绑定、或只有为回收而登记的绑定（如早退时登记的、缺这两项）时是空列表，卡照常发出，泳道仍在台账等回收。不出现 `machine.open-view`，也不另发一张「验收完了」卡：用户点「进入验收」进泳道，验收完在本卡（或新版客户端的悬浮球上）给结论。不认识卡片字段的旧客户端照样看到正文与通过 / 不行，照常答复。
+**受管设备验收卡**：普通的「设备验收」卡（`device`）与以前完全一样，不带卡片字段。只有本轮有 active、合法且能入场（带 `spaceName` 与 `network`）的绑定时，才改走另一张交给用户的「设备验收」（`device-lane`，同样是通过 / 不行），用卡片字段（`coda:fields`）依次带上 `lane-entry-v1`（`operations`，「进入验收」：`space.join { id, name, network }`、`machine.open { id }`）与 `lane-binding-v1`（`code`，规范化的绑定 JSON：键按字典序、无空白）；没有绑定、或只有为回收而登记的绑定（如早退时登记的、缺这两项）时走普通卡，泳道仍在台账等回收。两张卡的答复交同一个后续步骤。受管卡不提示附截图（后端拒收带附件的这类答复）：选「不行」时写具体意见，截图可另发给主 Agent。不出现 `machine.open-view`，也不另发一张「验收完了」卡：用户点「进入验收」进泳道，验收完在本卡（或新版客户端的悬浮球上）给结论。不认识卡片字段的旧客户端照样看到正文与通过 / 不行，照常答复。
 
 **回收时机**：
 

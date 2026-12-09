@@ -144,7 +144,7 @@
 要验收后端或需要泳道时：在后端项目调 preview-lane-open，传 ownerRunId={{run.id}}、requirement={{acceptance-heads.attempt}}、managed=true，可选 plan（JSON）和 heads；拿到受管就绪绑定（LaneBinding v1 JSON）后，答「已装好」时勾上「登记受管泳道」，把绑定原样填进它的「受管泳道绑定」，流程核对属主、本轮 attemptId 与各成员 head 后登记，由本交付按时回收。不需要泳道（纯前端、插件）时不勾。绑定不要写进备注的「仓库 提交」列表。
 绑定的 backendProjectId 要是后端项目的 UUID，不能用默认名；后端项目在本次验收中（是当前阶段某个成员的项目）时，调用 preview-lane-open 要传 commit=&lt;该后端项目的待验 head&gt;（上面列出的那个仓的 head），绑定的 backendCommit 须与它一致；须带 spaceName 与 network（客户端加入空间要这三项）。只有发起项目或冻结环境里的成员项目能开受管泳道，别的项目的绑定不收。
 已开泳道再回到登记时必须填绑定：选「回到登记」也勾上「登记受管泳道」填进去，流程登记后随即回收这条泳道。
-不会再另发一张「验收完了」卡：用户在合一的「设备验收」卡上点「进入验收」进泳道、给结论。
+不会再另发一张「验收完了」卡：登记了能入场的泳道时，用户在受管的「设备验收」卡上点「进入验收」进泳道、给结论。
 需要处理问题时选「回到登记」，备注必填。
 {{if preview-result.feedback = null then "" else preview-result.feedback}}</documentation>
         <extensionElements>
@@ -160,7 +160,7 @@
       <sequenceFlow id="preview-result-flow" sourceRef="preview" targetRef="preview-result" />
       <scriptTask id="preview-result" name="记录验收的版本" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
         <extensionElements>
-          <coda:env name="RESPONSE" value="=preview" /><coda:output name="route" /><coda:output name="feedback" /><coda:output name="fields" /><coda:output name="laneNote" />
+          <coda:env name="RESPONSE" value="=preview" /><coda:output name="route" /><coda:output name="feedback" /><coda:output name="fields" />
         </extensionElements>
         <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" preview</script>
       </scriptTask>
@@ -169,22 +169,33 @@
       <sequenceFlow id="preview-note" sourceRef="after-preview" targetRef="preview"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "preview"</conditionExpression></sequenceFlow>
       <sequenceFlow id="preview-collect" sourceRef="after-preview" targetRef="acceptance-return"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "collect"</conditionExpression></sequenceFlow>
       <sequenceFlow id="preview-lanes" sourceRef="after-preview" targetRef="acceptance-lanes"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "lanes"</conditionExpression></sequenceFlow>
+      <sequenceFlow id="preview-device-lane" sourceRef="after-preview" targetRef="device-lane"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "device-lane"</conditionExpression></sequenceFlow>
       <sequenceFlow id="preview-device" sourceRef="after-preview" targetRef="device" />
       <userTask id="device" name="设备验收" coda:assignee="user" coda:noteLabel="验收意见">
         <documentation>需求：{{init.title}}
 目标与完成标准：{{init.goal}}
 安装的版本：{{preview.note}}
 {{if inputs.device = "" then "" else "验收期间设备 " + inputs.device + " 一直被本段占着。"}}
-请在设备上验收。选「不行」时建议写具体意见或附上截图（不强制），交回主 Agent 修改，改好后重新登记、安装、验收。
-{{preview-result.laneNote}}</documentation>
+请在设备上验收。选「不行」时建议写具体意见或附上截图（不强制），交回主 Agent 修改，改好后重新登记、安装、验收。</documentation>
+        <extensionElements><coda:choice id="yes" name="通过" primary="true" /><coda:choice id="no" name="不行" /></extensionElements>
+      </userTask>
+      <sequenceFlow id="device-result-flow" sourceRef="device" targetRef="device-result" />
+      <!-- 受管设备验收卡：本轮登记了能入场的泳道（preview-result 给出非空 fields）时才走这张，其余一律走上面的普通设备验收卡。
+           带卡片字段只能交用户；后端拒收带附件的这类答复，所以不提示附截图。答复与普通卡交给同一个「记录验收意见」。 -->
+      <userTask id="device-lane" name="设备验收" coda:assignee="user" coda:noteLabel="验收意见">
+        <documentation>需求：{{init.title}}
+目标与完成标准：{{init.goal}}
+安装的版本：{{preview.note}}
+{{if inputs.device = "" then "" else "验收期间设备 " + inputs.device + " 一直被本段占着。"}}
+点「进入验收」进泳道，在设备上验收；验收完在本卡（或新版客户端悬浮球上）选「通过 / 不行」。选「不行」时写具体意见；截图可另发给主 Agent。交回主 Agent 修改，改好后重新登记、安装、验收。</documentation>
         <extensionElements>
           <coda:fields value="=preview-result.fields" />
           <coda:choice id="yes" name="通过" primary="true" /><coda:choice id="no" name="不行" />
         </extensionElements>
       </userTask>
-      <sequenceFlow id="device-result-flow" sourceRef="device" targetRef="device-result" />
+      <sequenceFlow id="device-lane-result-flow" sourceRef="device-lane" targetRef="device-result" />
       <scriptTask id="device-result" name="记录验收意见" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-        <extensionElements><coda:env name="RESPONSE" value="=device" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
+        <extensionElements><coda:env name="RESPONSE" value='=if preview-result.route = "device-lane" then device-lane else device' /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
         <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" device</script>
       </scriptTask>
       <sequenceFlow id="device-route" sourceRef="device-result" targetRef="after-device" />

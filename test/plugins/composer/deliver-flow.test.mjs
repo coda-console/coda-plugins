@@ -136,7 +136,7 @@ test('合并后按成员同步本机托管克隆：hook-next 给出 sync 才走 
   }
 });
 
-test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项的文字输入（不是卡片字段、不进备注）；合一的设备验收卡读 preview-result.fields；各回收点经 lane-next 回收后续接原路线', async () => {
+test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项的文字输入（不是卡片字段、不进备注）；普通设备验收卡与 main 一致，有入场字段才走读 preview-result.fields 的受管设备卡；各回收点经 lane-next 回收后续接原路线', async () => {
   const { nodes, params, route, boundary, elements } = await load();
   const values = id => nodes[id].extensionElements.values;
   // 安装卡：没有指派给用户、没有 coda:field；文档写出本轮 ownerRunId 与 attemptId 和受管泳道指引。
@@ -155,12 +155,23 @@ test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项�
   for (const text of ['ownerRunId={{run.id}}，attemptId={{acceptance-heads.attempt}}', 'preview-lane-open', 'requirement={{acceptance-heads.attempt}}', 'managed=true', '不会再另发一张「验收完了」卡',
     'backendProjectId 要是后端项目的 UUID，不能用默认名', '只有发起项目或冻结环境里的成员项目能开受管泳道', '已开泳道再回到登记时必须填绑定']) assert.ok(doc.includes(text), text);
   for (const name of ['attempt', 'route']) assert.ok(values('acceptance-heads').some(v => v.$type === 'coda:Output' && v.name === name), name);
-  for (const name of ['fields', 'laneNote']) assert.ok(values('preview-result').some(v => v.$type === 'coda:Output' && v.name === name), name);
-  // 设备验收卡：仍指派给用户、仍是通过/不行，字段来自 preview-result（device-note 回卡时仍是这一份）。
+  assert.deepEqual(values('preview-result').filter(v => v.$type === 'coda:Output').map(v => v.name), ['route', 'feedback', 'fields']);
+  // 普通设备验收卡与 main 一致：交用户、通过/不行，没有卡片字段，文案保留截图提示；没有入场字段的路线一律走它。
   assert.equal(nodes.device.assignee, 'user');
-  assert.deepEqual(values('device').filter(v => v.$type === 'coda:Fields').map(v => v.value), ['=preview-result.fields']);
-  assert.deepEqual(values('device').filter(v => v.$type === 'coda:Choice').map(v => [v.id, v.name]), [['yes', '通过'], ['no', '不行']]);
-  assert.ok(nodes.device.documentation[0].text.endsWith('{{preview-result.laneNote}}'));
+  assert.deepEqual(values('device').map(v => [v.$type, v.id, v.name]), [['coda:Choice', 'yes', '通过'], ['coda:Choice', 'no', '不行']]);
+  assert.ok(nodes.device.documentation[0].text.endsWith('请在设备上验收。选「不行」时建议写具体意见或附上截图（不强制），交回主 Agent 修改，改好后重新登记、安装、验收。'));
+  assert.equal(route('after-preview', { 'preview-result': { route: 'device' } }), 'device');
+  // 受管设备验收卡：只有 route 为 device-lane 时走，字段来自 preview-result，yes/no 与普通卡相同，交用户，不提示附截图；答复交同一个「记录验收意见」。
+  assert.equal(route('after-preview', { 'preview-result': { route: 'device-lane' } }), 'device-lane');
+  assert.equal(nodes['device-lane'].assignee, 'user');
+  assert.deepEqual(values('device-lane').map(v => [v.$type, v.id ?? v.value, v.name]), [['coda:Fields', '=preview-result.fields', undefined], ['coda:Choice', 'yes', '通过'], ['coda:Choice', 'no', '不行']]);
+  const laneDoc = nodes['device-lane'].documentation[0].text;
+  assert.doesNotMatch(laneDoc, /附上截图/);
+  for (const text of ['进入验收', '选「不行」时写具体意见；截图可另发给主 Agent。']) assert.ok(laneDoc.includes(text), text);
+  for (const card of ['device', 'device-lane']) assert.equal(route(card), 'device-result');
+  for (const card of ['device', 'device-lane']) {
+    assert.equal(evaluateTyped(values('device-result').find(v => v.$type === 'coda:Env' && v.name === 'RESPONSE').value.slice(1), { 'preview-result': { route: card }, device: { card: 'device' }, 'device-lane': { card: 'device-lane' } }).card, card);
+  }
   assert.ok(!xml.includes('machine.open-view'));
   // 有泳道要回收：设备验收先出验收段（放开设备），各回收点都到 lane-next。
   assert.equal(route('after-device', { 'device-result': { route: 'lanes' } }), 'acceptance-lanes');

@@ -1043,11 +1043,11 @@ test('安装卡：每进一次签发新的 attemptId；「登记受管泳道」�
   refused(undefined, /^「\{"v":1,.*」不是当前阶段成员的仓库与 head/, `${NOTE}\n${JSON.stringify(bound(attempt))}`);
   refused(undefined, /^「coda:\/\/machines\/.*」不是当前阶段成员的仓库与 head/, `${NOTE}\ncoda://machines/${UUID('4')}`);
   const out = installed(f, bound(attempt));
-  assert.deepEqual([out.route, out.feedback], ['device', '']);
+  assert.deepEqual([out.route, out.feedback], ['device-lane', '']);
   const l = f.ledger();
   assert.deepEqual(l.lanes.map(lane => [lane.binding.attemptId, lane.stageId, lane.state, 'reason' in lane]), [[attempt, l.stages[0].id, 'active', false]], '待对账记录原地升级为 active 登记');
   assert.deepEqual(l.members.map(m => m.acceptance.head), [sha('a'), sha('c')]);
-  assert.equal(installed(f, bound(attempt)).route, 'device', '重放同一份答复');
+  assert.equal(installed(f, bound(attempt)).route, 'device-lane', '重放同一份答复');
   assert.equal(f.ledger().lanes.length, 1, '不重复登记');
 });
 
@@ -1065,7 +1065,7 @@ test('换一轮验收（签发新 attemptId）时旧轮 active 的泳道立即�
   assert.equal(f.ledger().lanes[0].state, 'reclaimed');
   // 没勾「登记受管泳道」时填了也不读：和原来一样。
   const unticked = f.answer('preview', { choice: 'installed', note: NOTE, options: { lane: false }, inputs: { laneBinding: JSON.stringify(bound(next)) } });
-  assert.deepEqual([unticked.route, unticked.fields, unticked.laneNote, f.ledger().lanes.length], ['device', '[]', '', 1]);
+  assert.deepEqual([unticked.route, unticked.fields, f.ledger().lanes.length], ['device', '[]', 1]);
   // 都收完了：再换一轮没有要回收的，照原路线进安装卡。
   assert.equal(f.run('acceptance-heads').outputs.route, 'install');
 });
@@ -1081,7 +1081,7 @@ test('登记时同阶段还有 active 的旧泳道（如从头恢复的台账）
   f.run('lane-done', { ATTEMPT: UUID('5'), RUNS: reclaimRun(f, 'reclaim-1', RECLAIMED) });
   assert.equal(f.run('lane-next').outputs.route, 'install');
   const again = installed(f, bound(attempt));
-  assert.deepEqual([again.route, JSON.parse(again.fields)[0].id], ['device', 'lane-entry-v1']);
+  assert.deepEqual([again.route, JSON.parse(again.fields)[0].id], ['device-lane', 'lane-entry-v1']);
   assert.deepEqual(f.ledger().lanes.map(l => l.state), ['reclaimed', 'active']);
 });
 
@@ -1105,14 +1105,14 @@ test('声明开过泳道却拿不到合法绑定：留本轮的待对账记录�
   installed(g, '');
   installed(g, bound(id, { heads: [{ repo: 'acme/ui', commit: sha('e') }] }));
   assert.deepEqual(g.ledger().lanes.map(l => [l.attemptId, l.state, l.reason]), [[id, 'reconcile', 'acme/ui 的 commit eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 不是成员的 head cccccccccccccccccccccccccccccccccccccccc']]);
-  assert.equal(installed(g, bound(id)).route, 'device');
+  assert.equal(installed(g, bound(id)).route, 'device-lane');
   assert.deepEqual(g.ledger().lanes.map(l => [l.binding.attemptId, l.state, l.attemptId]), [[id, 'active', undefined]]);
 });
 
-test('合一的设备验收卡：有 active 绑定时 fields 依次是「进入验收」（只有 space.join 带齐 id、name、network，与 machine.open）与规范化的绑定，过协议 fieldsProblem；没有绑定是空列表', t => {
+test('设备验收卡：有 active 绑定时走受管卡 device-lane，fields 依次是「进入验收」（只有 space.join 带齐 id、name、network，与 machine.open）与规范化的绑定，过协议 fieldsProblem；没有绑定走普通卡 device、是空列表', t => {
   const { f, attempt } = atPreview(t);
   const plain = installed(f);
-  assert.deepEqual([plain.route, plain.fields, plain.laneNote], ['device', '[]', '']);
+  assert.deepEqual([plain.route, plain.fields], ['device', '[]']);
   assert.equal(fieldsProblem([], '设备验收'), null);
   const full = bound(attempt, { host: 'coda-preview@rig', heads: [{ repo: 'acme/backend', commit: sha('e') }] });
   const out = installed(f, full), fields = JSON.parse(out.fields);
@@ -1124,7 +1124,7 @@ test('合一的设备验收卡：有 active 绑定时 fields 依次是「进入�
     + `"ownerRunId":"${RUN}","planDigest":"${PLAN}","space":"0123456789ab","spaceName":"需求泳道","v":1}`, '键按字典序、无空白');
   assert.equal(fieldsProblem(fields, '设备验收'), null);
   assert.doesNotMatch(out.fields, /machine\.open-view/);
-  assert.equal(out.laneNote, '点「进入验收」进泳道；验收完在本卡（或新版客户端悬浮球上）选「通过 / 不行」。');
+  assert.equal(out.route, 'device-lane');
   // 换一轮：同阶段旧的 active 泳道转待回收，卡上只给新的。
   const next = f.run('acceptance-heads').outputs.attempt;
   const again = JSON.parse(installed(f, bound(next, { spaceName: '第二轮', network: 'net-2' })).fields);
@@ -1272,7 +1272,7 @@ test('早退时只为回收而登记的绑定（缺 spaceName、network）不阻
   assert.deepEqual([back.route, back.feedback], ['preview', '回到登记必须在备注中写原因。']);
   assert.deepEqual(f.ledger().lanes.map(l => [l.binding.attemptId, l.state, 'spaceName' in l.binding]), [[attempt, 'active', false]], '早退照样登记，用于回收');
   const out = installed(f);
-  assert.deepEqual([out.route, out.fields, out.laneNote], ['device', '[]', ''], '退回普通设备卡，不出 lane-entry-v1');
+  assert.deepEqual([out.route, out.fields], ['device', '[]'], '退回普通设备卡，不出 lane-entry-v1');
   assert.equal(f.answer('device', { choice: 'yes' }).route, 'lanes');
   assert.deepEqual([f.ledger().lanes[0].state, f.run('lane-next').outputs.attempt], ['reclaim-pending', attempt], '泳道照常回收');
 });
@@ -1283,11 +1283,11 @@ test('后端项目正是本阶段验收的成员项目：backendCommit 要是那
   assert.equal(out.route, 'preview');
   assert.match(out.feedback, new RegExp(`backendCommit d{40} 不是后端项目 6{8}-6{4}-6{4}-6{4}-6{12} 的成员的 head c{40}（后端在本次验收中时，preview-lane-open 要传 commit=它的待验 head）`));
   assert.deepEqual(f.ledger().lanes.map(l => [l.attemptId, l.state, l.binding]), [[attempt, 'reconcile', null]]);
-  assert.equal(installed(f, bound(attempt, { backendProjectId: UUID('6'), backendCommit: sha('c') })).route, 'device');
+  assert.equal(installed(f, bound(attempt, { backendProjectId: UUID('6'), backendCommit: sha('c') })).route, 'device-lane');
   assert.deepEqual(f.ledger().lanes.map(l => [l.binding.attemptId, l.binding.backendCommit, l.state]), [[attempt, sha('c'), 'active']]);
   // 只是被调用的后端环境成员（UUID('3') 没改动、不在本阶段验收）：backendCommit 不比对。
   const { f: g, attempt: other } = atPreview(t);
-  assert.equal(installed(g, bound(other, { backendCommit: sha('d') })).route, 'device');
+  assert.equal(installed(g, bound(other, { backendCommit: sha('d') })).route, 'device-lane');
 });
 
 test('回收子运行已成功但回执没报告实例已回收（instanceReclaimed 缺失）：保留子运行、记为待核对；重试重读同一个子运行，不起第二个回收运行；「先保留待回收」照常可用', t => {
@@ -1376,7 +1376,7 @@ test('非环境会话：只有发起项目能开受管泳道', t => {
   const other = installed(f, bound(attempt, { backendProjectId: UUID('7') }), note);
   assert.equal(other.route, 'preview');
   assert.match(other.feedback, /backendProjectId 7{8}-.* 不是本交付能运行回收的项目（只有发起项目或冻结环境里的成员项目能开受管泳道）/);
-  assert.equal(installed(f, bound(attempt), note).route, 'device', '发起项目可以');
+  assert.equal(installed(f, bound(attempt), note).route, 'device-lane', '发起项目可以');
   assert.equal(f.ledger().lanes[0].binding.backendProjectId, UUID('3'));
 });
 
@@ -1393,7 +1393,7 @@ test('台账没有泳道（含没有 lanes 字段的旧台账）：安装、设�
     const { f } = atPreview(t);
     if (old) f.setLedger(l => { delete l.lanes; });
     assert.equal(f.answer('preview', { choice: 'collect', note: '再改改' }).route, 'collect');
-    assert.deepEqual(['route', 'fields', 'laneNote'].map(k => installed(f)[k]), ['device', '[]', '']);
+    assert.deepEqual(['route', 'fields'].map(k => installed(f)[k]), ['device', '[]']);
     assert.equal(f.answer('device', { choice: 'no' }).route, 'collect');
     assert.equal(f.answer('device', { choice: 'yes' }).route, 'passed');
     assert.equal(f.answer('register', { choice: 'stop' }).route, 'stop');

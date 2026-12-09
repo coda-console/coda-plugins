@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
-import { environmentProjects, saveAtomic } from './deliver-lib.mjs';
+import { environmentProjects, reconcileLane, saveAtomic } from './deliver-lib.mjs';
 import { deviceCard, enterLanes, environmentOf, lanesRecorded, laneRefusal, laneStep, noEnvironment, pendAnswer, registerAnswer, unfinishedText } from './lanes.mjs';
 import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, lastFailure, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
@@ -669,24 +669,17 @@ switch (action) {
     break;
   }
   // 「读取环境改动」（lane-scope）失败：按与需求交付同一份判定（lanes.mjs 的 noEnvironment）记下是「没有冻结环境」还是「读取失败」（带宿主原话），
-  // 交给紧接着的「签发验收轮次」用一次。
+  // 交给紧接着的「核对能开泳道的项目」用一次。
   case 'lane-plain': {
     const { error } = lastFailure(env.GITHUB_RUN_ID, 'lane-scope');
     state.laneScope = noEnvironment(error) ? { mode: 'plain' } : { mode: 'failed', error: error || '读不到「读取环境改动」失败的原因，不能确认没有冻结环境' };
     save();
     break;
   }
-  // 每进一次安装与设备验收段签发新一轮的 attemptId，开受管泳道时用它；记下本轮能开受管泳道（运行回收）的项目：本项目，环境会话里另有冻结环境 entry、unique 映射的成员项目。
-  // 读环境成功时 SNAPSHOT 是这次读到的改动清单，严格校验；失败时用 lane-plain 刚记下的结论：没有冻结环境只有本项目。
-  // 读取失败（含清单不合规范）不签发本轮、不进安装，交主 Agent 重新扫描或回到进行中（route failed，error 是原因）。
+  // 每进一次安装与设备验收段签发新一轮的 attemptId，开受管泳道时用它。签发不读环境：本轮能开受管泳道的项目（projects）等安装答复勾了「登记受管泳道」时才读（lane-projects）。
   case 'lane-attempt': {
-    const scope = state.laneScope;
-    delete state.laneScope;
-    const found = scope ? (scope.mode === 'plain' ? { snapshot: null } : { error: scope.error }) : environmentOf(env.SNAPSHOT);
-    if (found.error) { save(); output('error', found.error); output('route', 'failed'); break; }
-    const members = found.snapshot ? environmentProjects(found.snapshot) : [], { project } = self('run', { run: env.GITHUB_RUN_ID });
     state.ownerRunId = env.GITHUB_RUN_ID;
-    state.laneAttempt = { id: randomUUID(), stageId: LANE_STAGE, issuedAt: new Date().toISOString(), projects: [...new Set([project, ...members])] };
+    state.laneAttempt = { id: randomUUID(), stageId: LANE_STAGE, issuedAt: new Date().toISOString() };
     // 换了一轮，旧轮还 active 的泳道立即转待回收：有要回收的先进回收循环，收完续接本轮的安装卡（install）；没有泳道照原路线。
     const route = proceed('install', '换新一轮验收');
     save();
@@ -694,17 +687,37 @@ switch (action) {
     output('route', route);
     break;
   }
-  // 读取冻结环境失败卡的答复：「重新扫描」回到读取环境改动；「回到进行中」（备注必填）带着原因回到需求进行中，本轮不签发。
+  // 记下本轮能开受管泳道（运行回收）的项目：本项目，环境会话里另有冻结环境 entry、unique 映射的成员项目；之后回到「读取安装意见」重新核对同一份答复。
+  // 读环境成功时 SNAPSHOT 是这次读到的改动清单，严格校验；失败时用 lane-plain 刚记下的结论：没有冻结环境只有本项目。
+  // 读取失败（含清单不合规范）不登记，交主 Agent 重新扫描或回到进行中（route failed，error 是原因）。
+  case 'lane-projects': {
+    const scope = state.laneScope;
+    delete state.laneScope;
+    const found = scope ? (scope.mode === 'plain' ? { snapshot: null } : { error: scope.error }) : environmentOf(env.SNAPSHOT);
+    if (found.error) { save(); output('error', found.error); output('route', 'failed'); break; }
+    const members = found.snapshot ? environmentProjects(found.snapshot) : [], { project } = self('run', { run: env.GITHUB_RUN_ID });
+    state.laneAttempt.projects = [...new Set([project, ...members])];
+    save();
+    output('route', 'preview');
+    break;
+  }
+  // 读取冻结环境失败卡的答复：「重新扫描」回到读取环境改动；「回到进行中」（备注必填）带着原因回到需求进行中。
+  // 绑定没能核对：勾了「登记受管泳道」的答复在台账留一条本轮的待对账记录，泳道可能已经开了。
   case 'lane-rescan': {
     const { choice, note = '' } = JSON.parse(env.RESPONSE);
-    if (choice === 'progress') back(`读取冻结环境失败，没有进入安装与设备验收：\n${note}`);
+    if (choice === 'progress') {
+      reconcileLane(state, { attemptId: state.laneAttempt.id, stageId: LANE_STAGE, ownerRunId: env.GITHUB_RUN_ID, reason: '读取冻结环境失败，绑定没有核对', raw: String(JSON.parse(env.PREVIEW).inputs?.laneBinding ?? '') });
+      back(`读取冻结环境失败，受管泳道绑定没有登记：\n${note}`);
+    }
     output('route', choice === 'progress' ? 'progress' : 'rescan');
     break;
   }
-  // 安装结果：勾了「登记受管泳道」的绑定核对后登记，不合格回到本卡写明原因、不登记。已装好给出合一设备验收卡的字段；
+  // 安装结果：勾了「登记受管泳道」的绑定核对后登记，不合格回到本卡写明原因、不登记。已装好时有入场字段走受管设备验收卡（device-lane），否则走普通设备验收卡；
   // 带着绑定回到进行中（只为回收而登记，不要求 spaceName、network）先回收再续接进行中。
   case 'preview': {
     const answer = JSON.parse(env.PREVIEW), { choice, note = '' } = answer;
+    // 勾了「登记受管泳道」而本轮还没读过能开泳道的项目：先读冻结环境（lane-scope），再回到这里核对同一份答复。
+    if (answer.options?.lane === true && !state.laneAttempt.projects) { output('route', 'scope'); break; }
     if (choice === 'progress' && !note.trim()) {
       // 早退也照样核对勾了的绑定并落盘：合法的登记为本轮 active 以便回收，缺失或不合法的留待对账记录。
       if (answer.options?.lane === true && pendAnswer(state, answer, LANE_STAGE, laneCheck(false))) save();
@@ -729,8 +742,7 @@ switch (action) {
     const card = deviceCard(state, state.laneAttempt?.id);
     if (card.problem) stop(`设备验收卡的字段不合规范：${card.problem}`);
     output('fields', card.fields);
-    output('laneNote', card.note);
-    output('route', 'device');
+    output('route', card.route);
     break;
   }
   case 'device': {
