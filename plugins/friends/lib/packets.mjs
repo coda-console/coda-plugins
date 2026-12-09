@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { estimateShareableBudget, MICRO_USD, sliderCeilingUsd } from './packet-budget.mjs';
 import { FIELD_BYTES, NAME_MAX, PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, verifyPacketRecord } from './packet-code.mjs';
+import { priceUsage } from './packet-settlement.mjs';
 import { estimateTurnMicroUsd } from './prices.mjs';
 import { BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
@@ -16,7 +17,8 @@ import { KIND_AGENT_TARGETS, isAuthor, isUuid, machineOf, signerOf } from './rpc
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' }, USAGE = { kind: 'coda/usage@1', id: 'local' };
 const BRIDGE = 'friends/agent-bridge@1', QUOTA = 'coda/agent-quota@1';
-const DAY = 24 * 60 * 60 * 1000, MAX_DAYS = 365, HISTORY_DAYS = 28;
+const DAY = 24 * 60 * 60 * 1000, MAX_DAYS = 365, HISTORY_DAYS = 28, BUCKET = 10 * 60 * 1000, EXECUTION_PAGES = 40;
+const ENDED = new Set(['completed', 'failed', 'cancelled']);
 const PLUGIN_NAMES = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex' };
 // 公开名称（分享码 agentName、红包正本、领取应答、定向目录 label 共用）：去掉控制、换行与双向控制字符，按红包分享码（客户端按 UTF-8 字节）
 // 与定向目录 label（按码点）的交集，在整码点处截到不超过 120 个码点且不超过 256 个 UTF-8 字节；截完是空的用 `fallback`（Agent 程序 ID）。
@@ -37,7 +39,7 @@ export function publicAgentName(text, fallback) {
 
 /**
  * `store`：packet-store；`lending`：agent-lending（packetSource、id、drainPackets、self['agents.targets']）；`settlement`：packet-settlement；`prices`：价格来源；
- * `transit`：转借（lib/transit-runtime.mjs：check、publish、candidates、upstreamBudget）。
+ * `transit`：转借（lib/transit-runtime.mjs：check、publish、candidates、upstreamBudget、upstreamOf）。
  */
 export function createPackets(coda, { store, lending, settlement, prices, transit = null, now = Date.now }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -92,7 +94,24 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     return source ? transit.publish(source, transitRuntimeId => save({ sourceKind: 'borrowed', transitRuntimeId, upstreamLineage: source.lineage })) : save();
   }
 
-  const list = () => ({ packets: store.packets().map(packet => ({ ...packet, grants: store.grants(packet.packetId) })) });
+  // 待核算的轮次（`packet` 给了只看这个红包的）：发放方据此人工核销。
+  const unresolvedOf = packet => store.unresolved().map(one => ({ packetId: store.grant(one.grantId).packetId, grantId: one.grantId, providerId: one.providerId,
+    executionId: one.executionId, updatedAt: one.updatedAt })).filter(one => packet === undefined || one.packetId === packet);
+  const list = () => ({ packets: store.packets().map(packet => ({ ...packet, grants: store.grants(packet.packetId), unresolved: unresolvedOf(packet.packetId) })) });
+
+  // 人工核销一轮待核算的：按 $0 了结，同样先封 Core 旧版本再落账；不够暂停的解除暂停。没落完的结算侧退避接着做。
+  // 正本在入队与落账时都核对这一轮还待核算；已结清或已有别的待办（如自动复查排上的迟到补账）就不排。
+  async function writeOff({ grant, providerId, executionId } = {}) {
+    if (store.charge(grant, providerId, executionId)?.state !== 'unresolved') throw fail('not_found', '没有这一轮待核算的记录，可能已经核算过了');
+    if (!await settlement.enqueue(grant, { kind: 'write_off', changeKey: `off:${providerId}:${executionId}`, payload: { providerId, executionId } })) {
+      throw fail('invalid_state', '这一轮已经核算过，或已有别的调整在落账，没有再核销');
+    }
+    // 核销已落盘：只有推进没成才说稍后重试。
+    try { await settlement.runAdjustments(grant); } catch (error) {
+      throw coda.error('write_off_pending', `已记下核销，但还没落账（${error?.message ?? error}），稍后会自动重试`, { effects: 'some' });
+    }
+    return store.grant(grant);
+  }
 
   // 收回：已收回中的再调一次就是重试没推进完的授权。有授权没撤完，红包停在 revoking（已停止新领），报错让页面留着重试入口。
   async function revoke({ packet } = {}) {
@@ -168,42 +187,85 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     return { sources: [...native, ...(transit?.candidates() ?? [])] };
   }
 
-  // 转发借入目标的推算：上游是没有待核算的红包就直读它的剩余；普通借入或有待核算的不拿本机用量套上游比例，回退到默认上限并说明原因。
-  function estimateBorrowed(target) {
-    const at = now(), upstream = transit?.upstreamBudget(target) ?? { kind: 'ordinary' };
-    const result = estimateShareableBudget({ now: at, upstream, usageAccess: 'granted', quota: null, spend: [] });
+  // 本机执行记录（coda/usage@1:executions）翻页读，至多 EXECUTION_PAGES 页：已结束、在 `from` 之后结束、`match` 认的折成支出（同一轮按执行号只算一次）。
+  // 给 `{ spend, complete }`，没读完是 complete 为 false。
+  async function executionSpend(match, from, table) {
+    const spend = [];
+    let after;
+    for (let page = 0; page < EXECUTION_PAGES; page++) {
+      const read = await coda.query(USAGE, 'executions', { limit: 50, ...(after ? { after } : {}) });
+      for (const fact of read?.facts ?? []) {
+        if (!ENDED.has(fact?.state) || !fact.usage || !(fact.endedAt >= from) || !match(fact)) continue;
+        spend.push({ at: fact.endedAt, microUsd: priceUsage(fact.usage, table).microUsd, key: `${fact.providerId}\0${fact.executionId}` });
+      }
+      const last = read?.facts?.at(-1);
+      if (!read?.more || !last) return { spend, complete: true };
+      after = { providerId: last.providerId, executionId: last.executionId };
+    }
+    return { spend, complete: false };
+  }
+
+  // 本机这个 Agent 的用量桶：查询里直接限定 agent，被截断（truncated）就把窗口对半分，分到一个桶宽仍截断就是读不全，不再往下读。
+  async function agentBuckets(agent, from, to, out) {
+    const result = await coda.query(USAGE, 'buckets', { from, to, agent, limit: 500 });
+    if (result?.truncated) {
+      const middle = from + Math.max(BUCKET, Math.floor((to - from) / 2));
+      if (to - from <= BUCKET || middle >= to) return false;
+      return await agentBuckets(agent, from, middle, out) && agentBuckets(agent, middle, to, out);
+    }
+    out.push(...(result?.buckets ?? []).filter(bucket => bucket.agent === agent));
+    return true;
+  }
+
+  // 转发借入目标的推算：上游是没有待核算的红包就直读它的剩余；普通借入或有待核算的不拿本机用量套上游比例，
+  // 改按本机近 4 周经这个借入目标跑完的执行（出借方运行时与授权号对得上）的周中位数估，读不到执行记录是未获准、没读全或没有是默认上限。
+  async function estimateBorrowed(id) {
+    const at = now(), upstream = transit?.upstreamBudget(id) ?? { kind: 'ordinary' };
+    const direct = upstream.kind === 'packet' && !(upstream.pendingTurns > 0) && Number.isSafeInteger(upstream.remainingMicroUsd);
+    let usageAccess = 'granted', spend = [], complete = true;
+    if (!direct) {
+      const target = transit?.upstreamOf(id), table = await prices.current();
+      try {
+        if (target) ({ spend, complete } = await executionSpend(fact => fact.providerId === target.providerId && fact.authorizationId === target.grant, at - HISTORY_DAYS * DAY, table));
+      } catch { usageAccess = 'denied'; }
+    }
+    const result = estimateShareableBudget({ now: at, upstream, usageAccess, quota: null, spend, spendComplete: complete });
     const ceilingUsd = sliderCeilingUsd(result.estimatedRemainingMicroUsd / MICRO_USD);
     if (result.basis === 'upstream_packet') return { ...result, ceilingUsd };
     const why = upstream.kind === 'ordinary' ? '上游是普通借入，读不到它还剩多少额度' : '上游红包有待核算的轮次或还没读到余额，暂不按它的剩余推算';
-    return { ...result, reason: upstream.kind === 'ordinary' ? 'upstream_ordinary' : 'upstream_pending', ceilingUsd,
-      hint: `${why}，使用默认上限 $${(result.estimatedRemainingMicroUsd / MICRO_USD).toFixed(2)}，可手输（仅供参考）` };
+    return { ...result, ceilingUsd, hint: `${why}；${result.hint}` };
   }
 
-  // 发红包弹层的推算：本机这个 Agent 的套餐窗口与近 4 周用量（读不到就是未获准），交给块 1 的 estimateShareableBudget。
+  // 发红包弹层的推算：本机这个 Agent 的套餐窗口、近 4 周本机用量桶与本机借给好友跑完的执行（用量桶按会话所在机器记账，借出的轮次不在本机桶里，
+  // 两者不重复），交给块 1 的 estimateShareableBudget。用量桶读不到是未获准；桶或执行记录读不全就不按比例推算，也不拿残缺的支出算中位数。
   async function estimate({ agent, sourceKind = 'native' } = {}) {
     if (sourceKind === 'borrowed') return estimateBorrowed(agent);
-    const { record } = await lending.packetSource(agent);
+    const { record, provider } = await lending.packetSource(agent);
     if (!record) throw fail('not_found', '这台电脑上没有可发红包的这个 Agent');
     const at = now(), table = await prices.current();
     const quotas = (await coda.list(QUOTA, { scope: 'local' }).catch(() => [])).filter(entry => entry.spec?.plugin === record.spec.plugin);
     const quota = { ambiguous: quotas.length > 1, windows: Object.entries(quotas[0]?.spec?.windows ?? {}).map(([id, one]) => ({ id,
       remainingFraction: Number.isFinite(one?.usedFraction) ? Math.min(1, Math.max(0, 1 - one.usedFraction)) : null, resetsAt: one?.resetsAt })) };
-    let usageAccess = 'granted';
-    const spend = [];
+    let usageAccess = 'granted', complete = true;
+    const spend = [], buckets = [];
     try {
-      for (let day = HISTORY_DAYS; day > 0; day--) {
-        const { buckets = [] } = await coda.query(USAGE, 'buckets', { from: at - day * DAY, to: at - (day - 1) * DAY, limit: 500 });
-        for (const bucket of buckets) {
-          if (bucket.agent !== record.spec.agent) continue;
-          spend.push({ at: bucket.start, microUsd: estimateTurnMicroUsd({ input: bucket.input ?? 0, output: bucket.output ?? 0, cacheRead: bucket.cacheRead ?? 0,
-            cacheWrite: bucket.cacheWrite ?? 0 }, bucket, table).microUsd });
-        }
-      }
+      for (let day = HISTORY_DAYS; day > 0 && complete; day--) complete = await agentBuckets(record.spec.agent, at - day * DAY, at - (day - 1) * DAY, buckets);
     } catch { usageAccess = 'denied'; }
-    const result = estimateShareableBudget({ now: at, usageAccess, quota, spend });
+    for (const bucket of buckets) {
+      spend.push({ at: bucket.start, microUsd: estimateTurnMicroUsd({ input: bucket.input ?? 0, output: bucket.output ?? 0, cacheRead: bucket.cacheRead ?? 0,
+        cacheWrite: bucket.cacheWrite ?? 0 }, bucket, table).microUsd });
+    }
+    if (usageAccess === 'granted' && complete && provider) {
+      try {
+        const lent = await executionSpend(fact => fact.providerId === provider.id, at - HISTORY_DAYS * DAY, table);
+        spend.push(...lent.spend);
+        complete = lent.complete;
+      } catch { complete = false; }
+    }
+    const result = estimateShareableBudget({ now: at, usageAccess, quota, spend, spendComplete: complete });
     return { ...result, ceilingUsd: sliderCeilingUsd(result.estimatedRemainingMicroUsd / MICRO_USD) };
   }
 
   return { self: { 'packets.list': list, 'packets.issue': issue, 'packets.revoke': revoke, 'packets.preview': preview, 'packets.claim': claim,
-    'packets.estimate': estimate, 'packets.sources': sources }, gate };
+    'packets.estimate': estimate, 'packets.sources': sources, 'packets.unresolved': ({ packet } = {}) => ({ rounds: unresolvedOf(packet) }), 'packets.writeOff': writeOff }, gate };
 }

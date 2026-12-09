@@ -47,6 +47,7 @@ async function setup(t, { transitRuntime = true, targets = [borrowedTarget()], r
     get: async ref => (ref.kind === ACCORD ? structuredClone(accord) : host.coda.get(ref)),
     query: async (ref, operation, input) => {
       if (ref.kind === ACCORD && operation === 'records') return { records: [], truncated: false };
+      if (ref.kind === USAGE && operation === 'executions' && h.executions) return h.executions(input);
       return host.coda.query(ref, operation, input);
     },
     call: async (ref, operation, input) => {
@@ -55,7 +56,11 @@ async function setup(t, { transitRuntime = true, targets = [borrowedTarget()], r
         return { record: { author: input.expectAuthor, kind: input.kind, id: input.id, version: input.version, body: input.body,
           cert: { key: MK, root: ROOT, from: 0, until: 9e12, sig: 'ce'.repeat(64) }, sig: '5a'.repeat(64), audience: [] } };
       }
-      if (ref.kind === USAGE && operation === 'advance-grant-revision') { advances.push(input); return { revision: 100 + advances.length, applied: true }; }
+      if (ref.kind === USAGE && operation === 'advance-grant-revision') {
+        advances.push(input);
+        if (h.advanceFails) throw Object.assign(new Error('Core 暂时不在'), { code: 'peer_offline' });
+        return { revision: 100 + advances.length, applied: true };
+      }
       return host.coda.call(ref, operation, input);
     },
     // 测试可以把下一次列中转运行时挂住（h.holdList），看 sync 与发包交错。
@@ -87,7 +92,8 @@ async function setup(t, { transitRuntime = true, targets = [borrowedTarget()], r
   t.after(() => transit.stop());
   await lending.start();
   await transit.start();
-  const settlement = createPacketSettlement(coda, { store: packetStore, prices, onAdjusted: () => lending.drainPackets() });
+  const settlement = createPacketSettlement(coda, { store: packetStore, prices, onAdjusted: () => lending.drainPackets(), log: () => {} });
+  t.after(() => settlement.stop());
   const packets = createPackets(coda, { store: packetStore, lending, settlement, prices, transit, now: () => clock.at });
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   const open = (name, params, who = caller(F1M, F1)) => host.stream({ kind: BRIDGE, id: bridge.id }, name, new Request(`http://stream?${new URLSearchParams(params)}`), { caller: who });
@@ -384,4 +390,53 @@ test('a first relayed packet published while sync is listing runtimes is kept: s
   hold.release.resolve();
   await syncing;
   assert.deepEqual((await transits(h)).map(one => one.id), [packet.transitRuntimeId], '刚发布的中转运行时没被当成孤儿删掉');
+});
+
+test('a transit packet with an adjustment left pending by a failed advance refuses new rounds until it lands; a pending revoke answers revoked', async t => {
+  const h = await setup(t);
+  const { packet, grant } = await claimed(h);
+  const transitId = h.packetStore.packet(packet.packetId).transitRuntimeId;
+  await h.store.checkAgentParticipant({ grant, target: transitId, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  h.packetStore.recordCharge({ grantId: grant, providerId: transitId, executionId: 'u1', state: 'unresolved' });
+  h.advanceFails = true;
+  await assert.rejects(h.settlement.adjust(grant, { kind: 'write_off', changeKey: `off:${transitId}:u1`, payload: { providerId: transitId, executionId: 'u1' } }), { code: 'peer_offline' });
+  const adjusting = await h.grantOf(transitId);
+  assert.deepEqual([adjusting.limit, adjusting.denied.code, adjusting.requireSettlement], [0, 'grant_adjusting', undefined]);
+  await assert.rejects(h.routeOf(transitId), { code: 'grant_adjusting' });
+  h.advanceFails = false;
+  await h.settlement.resume();
+  assert.equal((await h.grantOf(transitId)).denied, undefined, '落账清空后恢复放行');
+  h.advanceFails = true;
+  await assert.rejects(h.packets.self['packets.revoke']({ packet: packet.packetId }), { code: 'revoke_incomplete' });
+  const revoking = await h.grantOf(transitId);
+  assert.deepEqual([revoking.limit, revoking.denied.code], [0, 'revoked']);
+});
+
+test('an ordinary or pending upstream falls back to the weekly median of this machine\'s runs through that borrowed target, telling no access apart from no history', async t => {
+  const h = await setup(t);
+  const DAY = 86_400_000, at = h.clock.at;
+  const run = (id, endedAt, input, over = {}) => ({ providerId: UPSTREAM_RUNTIME, executionId: id, authorizationId: 'up-grant', state: 'completed', startedAt: endedAt - 1000, endedAt,
+    usage: { input, output: 0, served: 'mystery-model' }, ...over });
+  const estimate = () => h.packets.self['packets.estimate']({ agent: UPSTREAM, sourceKind: 'borrowed' });
+  // 近 4 周各周：$1.5、$4.5、$7.5（兜底费率 $15/百万输入），别的授权与 5 周前的不算。
+  h.executions = () => ({ facts: [run('a', at - DAY, 100_000), run('b', at - 8 * DAY, 300_000), run('c', at - 15 * DAY, 500_000),
+    run('d', at - DAY, 900_000, { authorizationId: 'other' }), run('e', at - 35 * DAY, 900_000)], more: false });
+  const median = await estimate();
+  assert.deepEqual([median.basis, median.reason, median.estimatedRemainingMicroUsd], ['history_median', 'upstream_ordinary', 4_500_000]);
+  assert.match(median.hint, /普通借入.*中位数/);
+  h.executions = () => ({ facts: [], more: false });
+  const none = await estimate();
+  assert.deepEqual([none.basis, none.reason, none.estimatedRemainingMicroUsd], ['default', 'no_history', 200_000_000]);
+  assert.match(none.hint, /暂无可用的历史用量/);
+  // 翻到页数上限还有 more：历史没读全，不算中位数也不报「暂无历史」。
+  let pages = 0;
+  h.executions = () => { pages++; return { facts: [run(`p${pages}`, at - DAY, 100_000)], more: true }; };
+  const partial = await estimate();
+  assert.deepEqual([partial.basis, partial.reason, partial.estimatedRemainingMicroUsd, pages], ['default', 'usage_incomplete', 200_000_000, 40]);
+  assert.match(partial.hint, /历史记录未读全/);
+  assert.doesNotMatch(partial.hint, /暂无可用的历史用量/);
+  h.executions = () => { throw Object.assign(new Error('没有权限'), { code: 'forbidden' }); };
+  const denied = await estimate();
+  assert.deepEqual([denied.basis, denied.estimatedRemainingMicroUsd], ['default', 200_000_000]);
+  assert.match(denied.hint, /未开启本机用量统计读取/);
 });

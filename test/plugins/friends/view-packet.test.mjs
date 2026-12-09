@@ -334,6 +334,65 @@ test('a revoke that did not finish keeps its reason on the row across the list r
   assert.equal(sentOf(log, 'packets.revoke').length, 2);
 });
 
+test('a packet with pending-audit rounds says so and offers a manual write-off per round, which is sent with that round and then the list is reread', async t => {
+  const round = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e7', updatedAt: Date.now() - 60_000 };
+  const packet = { packetId: 'p7', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 1, remainingShares: 0, status: 'exhausted', expiresAt: Date.now() + 86_400_000, unresolved: [round] };
+  let fail = true;
+  const { page, log } = await open(t, { answers: {
+    'packets.list': () => ({ packets: [packet] }),
+    'packets.writeOff': () => {
+      if (fail) throw Object.assign(new Error('Core 暂时不在'), { effects: 'some' });
+      packet.unresolved = [];
+      return { grantId: 'g7', status: 'active', unresolvedCount: 0 };
+    },
+  } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  const kebab = () => page.all(n => n.tag === 'button' && cls(n) === 'kebab', dialog)[0];
+  const item = label => page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith(label), dialog)[0];
+  assert.ok(dialog.textContent.includes('1 轮待核算'));
+  assert.ok(dialog.textContent.includes('待核算'));
+  kebab().fire('click');
+  item('人工核销（按 $0 解除待核算）').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.writeOff').map(s => [s.msg.grant, s.msg.providerId, s.msg.executionId]), [['g7', 'rt', 'e7']]);
+  assert.ok(dialog.textContent.includes('核销没落账：Core 暂时不在'), '没落账的原因留在这一行');
+  fail = false;
+  kebab().fire('click');
+  item('人工核销（按 $0 解除待核算）').fire('click');
+  await flush();
+  assert.equal(sentOf(log, 'packets.list').length, 3, '每次核销后都重读列表');
+  assert.ok(!dialog.textContent.includes('待核算'), '核销后不再提示待核算');
+  assert.ok(!dialog.textContent.includes('核销没落账'));
+  assert.ok(dialog.textContent.includes('已领完'));
+});
+
+test('two pending-audit rounds entering in the same minute get distinguishable write-off items, each writing off its own round', async t => {
+  const at = Date.now() - 60_000;
+  const rounds = [{ packetId: 'p6', grantId: 'aaaa1111-0000', providerId: 'rt', executionId: 'exec0001-x', updatedAt: at },
+    { packetId: 'p6', grantId: 'bbbb2222-0000', providerId: 'rt', executionId: 'exec0002-y', updatedAt: at }];
+  const packet = { packetId: 'p6', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 2, remainingShares: 0, status: 'exhausted', expiresAt: Date.now() + 86_400_000, unresolved: rounds };
+  const { page, log } = await open(t, { answers: { 'packets.list': () => ({ packets: [packet] }), 'packets.writeOff': () => ({ status: 'active' }) } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  const kebab = () => page.all(n => n.tag === 'button' && cls(n) === 'kebab', dialog)[0];
+  const items = () => page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('人工核销'), dialog);
+  kebab().fire('click');
+  const texts = items().map(n => n.textContent);
+  assert.equal(texts.length, 2);
+  assert.notEqual(texts[0], texts[1], '同一分钟的两轮文案分得开');
+  assert.ok(texts[0].includes('aaaa1111') && texts[0].includes('exec0001'), texts[0]);
+  assert.ok(texts[1].includes('bbbb2222') && texts[1].includes('exec0002'), texts[1]);
+  items()[1].fire('click');
+  await flush();
+  kebab().fire('click');
+  items()[0].fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.writeOff').map(s => [s.msg.grant, s.msg.executionId]), [['bbbb2222-0000', 'exec0002-y'], ['aaaa1111-0000', 'exec0001-x']]);
+});
+
 test('when the list confirms a packet revoked, the row drops the stale revoke failure left by a lost reply', async t => {
   const packet = { packetId: 'p8', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 1, remainingShares: 0, status: 'active', expiresAt: Date.now() + 86_400_000 };
   const { page } = await open(t, { answers: {

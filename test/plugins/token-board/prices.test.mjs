@@ -456,3 +456,15 @@ test('mergePrices：新记录（normalized）的键就是最终型号键，只�
     'moonshot/kimi-k3.1-pro': [1, 2, 3, 4], other: [1, 2, 3, 4] });
   assert.deepEqual(mergePrices([record('litellm', 1, { a: [1, 1, 1, 1] }, 'true'), record('litellm', 1, { b: [1, 1, 1, 1] }, 1)]), {}, 'normalized 不是布尔的整条跳过');
 });
+
+test('resolvePrice 档位尾缀只对已知用这套命名的供应方与模型族剥：other/custom-high 即使表里有 other/custom 也是未计价', () => {
+  const own = { 'other/custom': [1, 2, 0, 0], 'claude-opus-4-6': [5, 25, 0.5, 6.25], 'gemini/gemini-4-carbon': [2, 12, 0.2, 0] };
+  assert.equal(resolvePrice('other/custom-high', own), null);
+  assert.equal(resolveAcross('other/custom-high', [{ table: own }]), null);
+  assert.deepEqual(resolvePrice('other/custom', own), [1, 2, 0, 0], '完整键照常精确命中');
+  assert.deepEqual(resolvePrice('anthropic/claude-opus-4-6-high', own), own['claude-opus-4-6']);
+  assert.deepEqual(resolvePrice('antigravity/gemini-4-carbon-low', own), own['gemini/gemini-4-carbon']);
+  assert.deepEqual(resolvePrice('opencode-go/claude-opus-4-6-thinking', own), own['claude-opus-4-6'], '已知模型族换了转售前缀也剥');
+  const record = buildPriceRecord({ used: new Map([['other/custom-high', 1000], ['claude-opus-4-6-high', 10]]), table: own, source: 'litellm', fetchedAt: 1 });
+  assert.deepEqual(Object.keys(record.models), ['claude-opus-4-6-high'], '榜上 other/custom-high 记为未定价');
+});

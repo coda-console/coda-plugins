@@ -6,6 +6,7 @@
 //   packet_grants        每份红包授权的正本：额度、已扣、Core 已结算版本 settled_revision、待核算笔数、状态；
 //   packet_charges       每轮冻结扣款，(grant_id, provider_id, execution_id) 唯一；
 //   pending_adjustments  迟到补账 / 人工核销 / 撤权待办，(grant_id, change_key) 唯一；先封 Core 旧版本再落账，落账后删除；
+//                        补账与核销只对还待核算的轮次，入队与落账两处都核对，同一轮同时只有一笔；
 //   packet_outbox        领取、撤权后要补的目录发布与清理，崩溃重启后接着做；
 //   node_tag             本机随机不透明的节点标记（lineage 防环用，不含机器名、公钥或上游拓扑），只有一行。
 // 转发借入目标的红包（source_kind 为 borrowed）：source_id 是本机借入的上游目标 UUID，transit_runtime_id 是本机发布的中转运行时，
@@ -157,6 +158,7 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
   const getGrantRow = id => one('SELECT * FROM packet_grants WHERE grant_id = ?', id);
 
   // 红包授权当作一行 Agent 授权给借出流程（目录、路由、参与者绑定、清理）：kind 为 packet；撤了的、过期的带 revokedAt，目录与路由就不再给它。
+  // 还有没落账的调整时 packet 带 adjusting（有撤权待办是 revoke，别的是 adjust），执行授权据此在落账前就拒开新轮。
   function agentRowOf(row) {
     if (!row) return null;
     const status = grantStatus(row, now());
@@ -167,10 +169,12 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
       ...(row.source_kind === 'borrowed' ? { sourceKind: 'borrowed', transitRuntime: row.transit_runtime_id } : {}),
       ...(status === 'revoked' ? { revokedAt: row.revoked_at ?? row.expires_at } : status === 'expired' ? { revokedAt: row.expires_at } : {}),
       packet: { packetId: row.packet_id, providerId: row.provider_id, status, budgetMicroUsd: row.budget_micro_usd, spentMicroUsd: row.spent_micro_usd,
-        settledRevision: row.settled_revision, unresolvedCount: row.unresolved_count, expiresAt: row.expires_at },
+        settledRevision: row.settled_revision, unresolvedCount: row.unresolved_count, expiresAt: row.expires_at, ...(row.adjusting ? { adjusting: row.adjusting } : {}) },
     };
   }
-  const AGENT_ROWS = `SELECT g.*, p.issuer_machine, p.source_kind, p.source_id, p.transit_runtime_id, p.agent_name, p.friend_mcp FROM packet_grants g JOIN packets p USING (packet_id)`;
+  const AGENT_ROWS = `SELECT g.*, p.issuer_machine, p.source_kind, p.source_id, p.transit_runtime_id, p.agent_name, p.friend_mcp,
+    (SELECT CASE WHEN MAX(a.kind = 'revoke') THEN 'revoke' WHEN COUNT(*) THEN 'adjust' END FROM pending_adjustments a WHERE a.grant_id = g.grant_id) AS adjusting
+    FROM packet_grants g JOIN packets p USING (packet_id)`;
 
   // ---- 红包与领取 ----
 
@@ -287,11 +291,22 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
 
   // ---- 调整（迟到补账、人工核销、撤权） ----
 
+  // 迟到补账与人工核销只了结还待核算（unresolved）的那一轮。
+  const stillUnresolved = (grantId, { providerId, executionId }) => chargeOf(grantId, providerId, executionId)?.state === 'unresolved';
+
+  /**
+   * 排一笔待办，给是否排上。迟到补账与人工核销要这一轮此刻还待核算、且这一轮没有别的待办（同一 change_key 的重复入队照样算排上）；
+   * 不满足的不排（比如已被人工核销结清，后到的自动复查不再覆写）。撤权不看这些。
+   */
   function addAdjustment({ grantId, changeKey, kind, payload = {} }) {
     return tx(() => {
       if (!getGrantRow(grantId)) throw refuse('not_found', `没有红包授权 ${grantId}`);
-      run('INSERT OR IGNORE INTO pending_adjustments (grant_id, change_key, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)',
+      if (one('SELECT 1 FROM pending_adjustments WHERE grant_id = ? AND change_key = ?', grantId, changeKey)) return true;
+      if (kind !== 'revoke' && (!stillUnresolved(grantId, payload) || one(`SELECT 1 FROM pending_adjustments WHERE grant_id = ? AND kind != 'revoke'
+        AND json_extract(payload_json, '$.providerId') = ? AND json_extract(payload_json, '$.executionId') = ?`, grantId, payload.providerId, payload.executionId))) return false;
+      run('INSERT INTO pending_adjustments (grant_id, change_key, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)',
         grantId, changeKey, kind, JSON.stringify(payload), now());
+      return true;
     });
   }
   const adjustmentView = row => ({ grantId: row.grant_id, changeKey: row.change_key, kind: row.kind, payload: JSON.parse(row.payload_json), createdAt: row.created_at });
@@ -307,39 +322,37 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
 
   /**
    * 落一笔调整（调用方已拿到 Core 推进后的 `revision`）：幂等应用、settled_revision 单调取大、删掉这条待办，同一事务。
-   * 待办已不在（重放）只推进版本。给 `{ grant, applied, kind }`。
+   * 待办已不在（重放）只推进版本；迟到补账与人工核销落账时这一轮已不是待核算的（已被别的调整结清），不动扣款、只清掉待办。
+   * 给 `{ grant, applied, kind }`。
    */
   function applyAdjustment({ grantId, changeKey, revision }) {
     return tx(() => {
       const row = one('SELECT * FROM pending_adjustments WHERE grant_id = ? AND change_key = ?', grantId, changeKey);
       const at = now();
+      const payload = row && JSON.parse(row.payload_json);
+      const applies = Boolean(row) && (row.kind === 'revoke' || stillUnresolved(grantId, payload));
       if (row) {
-        const payload = JSON.parse(row.payload_json);
         if (row.kind === 'revoke') {
           const grant = getGrantRow(grantId);
           if (grant.status !== 'revoked') {
             run('UPDATE packet_grants SET status = \'revoked\', revoked_at = ? WHERE grant_id = ?', at, grantId);
             run('INSERT INTO packet_outbox (kind, grant_id, subject_root, created_at) VALUES (\'revoke\', ?, ?, ?)', grantId, grant.grantee_root, at);
           }
-        } else {
-          // 迟到补账覆写这一轮的扣款（多退少补）；人工核销把这一轮记成 0。原来是待核算的，了结它。
-          const prior = chargeOf(grantId, payload.providerId, payload.executionId);
+        } else if (applies) {
+          // 迟到补账给这一轮记上真实扣款；人工核销把这一轮记成 0。都了结这笔待核算。
           const microUsd = row.kind === 'write_off' ? 0 : payload.microUsd;
-          const before = prior?.state === 'settled' ? prior.micro_usd : 0;
-          const values = [microUsd, row.kind === 'write_off' ? 'write_off' : payload.priceSource ?? null, payload.priceVersion ?? null,
-            payload.rates ? JSON.stringify(payload.rates) : null, payload.unpricedTokens ?? 0, payload.usage ? JSON.stringify(payload.usage) : null, at];
-          if (prior) run(`UPDATE packet_charges SET state = 'settled', micro_usd = ?, price_source = ?, price_version = ?, rates_json = ?, unpriced_tokens = ?, usage_json = ?, updated_at = ?
-            WHERE grant_id = ? AND provider_id = ? AND execution_id = ?`, ...values, grantId, payload.providerId, payload.executionId);
-          else run(`INSERT INTO packet_charges (state, micro_usd, price_source, price_version, rates_json, unpriced_tokens, usage_json, updated_at, confirmed, grant_id, provider_id, execution_id)
-            VALUES ('settled', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`, ...values, grantId, payload.providerId, payload.executionId);
-          if (microUsd !== before) settleSpent(grantId, microUsd - before);
-          if (prior?.state === 'unresolved') resolveUnresolved(grantId);
+          run(`UPDATE packet_charges SET state = 'settled', micro_usd = ?, price_source = ?, price_version = ?, rates_json = ?, unpriced_tokens = ?, usage_json = ?, updated_at = ?
+            WHERE grant_id = ? AND provider_id = ? AND execution_id = ?`, microUsd, row.kind === 'write_off' ? 'write_off' : payload.priceSource ?? null,
+          payload.priceVersion ?? null, payload.rates ? JSON.stringify(payload.rates) : null, payload.unpricedTokens ?? 0, payload.usage ? JSON.stringify(payload.usage) : null,
+          at, grantId, payload.providerId, payload.executionId);
+          if (microUsd > 0) settleSpent(grantId, microUsd);
+          resolveUnresolved(grantId);
         }
         run('DELETE FROM pending_adjustments WHERE grant_id = ? AND change_key = ?', grantId, changeKey);
         if (row.kind === 'revoke') finishRevoke(getGrantRow(grantId).packet_id);
       }
       run('UPDATE packet_grants SET settled_revision = MAX(settled_revision, ?) WHERE grant_id = ?', revision, grantId);
-      return { grant: grantView(getGrantRow(grantId)), applied: Boolean(row), kind: row?.kind ?? null };
+      return { grant: grantView(getGrantRow(grantId)), applied: applies, kind: row?.kind ?? null };
     });
   }
 

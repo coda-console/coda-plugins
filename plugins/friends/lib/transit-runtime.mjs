@@ -193,7 +193,7 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
   }
 
   return {
-    check, publish, candidates, upstreamBudget, upstreamDenial, catalogEntry, sync,
+    check, publish, candidates, upstreamBudget, upstreamDenial, upstreamOf, catalogEntry, sync,
     async start() {
       handles.push(coda.protocols.register(RUNTIME, 'execution-grant', executionGrant));
       handles.push(coda.protocols.register(RUNTIME, 'transit-route', transitRoute));

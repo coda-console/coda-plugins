@@ -248,3 +248,101 @@ test('an unresolved round whose usage shows up later in the execution fact gets 
   assert.deepEqual(ops(fake, 'advance-grant-revision').map(input => input.changeKey), [`late:${PROVIDER}:slow`]);
   assert.deepEqual([store.charge(grant, PROVIDER, 'slow').state, store.charge(grant, PROVIDER, 'slow').microUsd, store.grant(grant).unresolvedCount], ['settled', 30_000, 0]);
 });
+
+// 可手动拨的调度：记下每次排的延迟，fire() 跑排着的那一个。
+function manualTimers() {
+  const timers = { delays: [], pending: null, cleared: 0 };
+  timers.setTimeout = (fn, delay) => { timers.delays.push(delay); timers.pending = fn; return { delay }; };
+  timers.clearTimeout = () => { timers.pending = null; timers.cleared++; };
+  timers.fire = async () => { const fn = timers.pending; timers.pending = null; fn(); for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+  return timers;
+}
+
+test('a failed refresh recheck on the only grant is retried with bounded backoff, with no new settlementSeq, until it settles and frees the slot', async t => {
+  const { store, grants: [grant] } = await setup(t, { shares: 1 });
+  const fake = core({ pending: [item(grant, 'only')] });
+  let failures = 6;
+  fake.onExecution = input => {
+    if (input.refresh && failures-- > 0) throw Object.assign(new Error('Core 暂时答不上'), { code: 'service_unavailable' });
+    return input.refresh ? { state: 'completed', usage: usage(1000) } : null;
+  };
+  const timers = manualTimers();
+  const settlement = createPacketSettlement(fake.coda, { store, prices, timers, log: () => {} });
+  t.after(() => settlement.stop());
+  await settlement.start();
+  assert.equal(store.charge(grant, PROVIDER, 'only').state, 'pending_recheck');
+  assert.equal(fake.pending.length, 1, '占位还没释放');
+  for (let i = 0; i < 5; i++) await timers.fire();
+  assert.deepEqual(timers.delays, [2_000, 5_000, 15_000, 30_000, 60_000, 60_000], '2s → 5s → 15s → 30s → 60s 封顶');
+  await timers.fire();
+  assert.equal(fake.seq, 1, '没有新的 settlementSeq');
+  assert.deepEqual([store.charge(grant, PROVIDER, 'only').state, store.charge(grant, PROVIDER, 'only').confirmed], ['settled', true]);
+  assert.equal(fake.pending.length, 0, '名额释放了');
+  assert.equal(timers.pending, null, '扫干净就不再排');
+  assert.equal(timers.delays.length, 6);
+});
+
+test('a failed advance is retried by the backoff timer, and stop() clears a pending retry', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  let down = true;
+  const fake = core({ advance: (input, f) => { if (down) throw Object.assign(new Error('Core 不在'), { code: 'peer_offline' }); return { revision: ++f.revision, applied: true }; } });
+  const timers = manualTimers();
+  const settlement = createPacketSettlement(fake.coda, { store, prices, timers, log: () => {} });
+  await assert.rejects(settlement.adjust(grant, { kind: 'revoke', changeKey: 'revoke:p' }), { code: 'peer_offline' });
+  assert.deepEqual(timers.delays, [2_000]);
+  down = false;
+  await timers.fire();
+  assert.deepEqual([store.grant(grant).status, store.adjustments().length], ['revoked', 0]);
+  down = true;
+  store.recordCharge({ grantId: grant, providerId: PROVIDER, executionId: 'x', state: 'unresolved' });
+  assert.equal(store.addAdjustment({ grantId: grant, changeKey: 'late:x', kind: 'late_charge', payload: { providerId: PROVIDER, executionId: 'x', microUsd: 1 } }), true);
+  await settlement.drain();
+  assert.notEqual(timers.pending, null);
+  settlement.stop();
+  assert.equal(timers.pending, null);
+});
+
+test('an unresolved round that Core later proves not_started is written off at zero through the adjustment path and lifts paused_audit', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const fake = core({ pending: [item(grant, 'u1'), item(grant, 'u2')] });
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  await settlement.start();
+  assert.deepEqual([store.grant(grant).status, store.grant(grant).unresolvedCount], ['paused_audit', 2]);
+  fake.executions.u2 = { providerId: PROVIDER, executionId: 'u2', state: 'not_started' };
+  await settlement.drain();
+  assert.deepEqual(ops(fake, 'advance-grant-revision').map(input => input.changeKey), [`late:${PROVIDER}:u2`], '先升版、再落账');
+  const charge = store.charge(grant, PROVIDER, 'u2');
+  assert.deepEqual([charge.state, charge.microUsd, charge.priceSource], ['settled', 0, 'not_started']);
+  assert.deepEqual([store.grant(grant).status, store.grant(grant).unresolvedCount, store.grant(grant).spentMicroUsd], ['active', 1, 0]);
+  assert.deepEqual(store.adjustments(), []);
+});
+
+test('a manual write-off that lands while the automatic recheck waits on Core is not overwritten when the recheck comes back with usage', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  store.recordCharge({ grantId: grant, providerId: PROVIDER, executionId: 'u1', state: 'unresolved' });
+  const fake = core();
+  let entered, release;
+  const waiting = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const query = fake.coda.query;
+  fake.coda.query = async (ref, operation, input) => {
+    if (operation !== 'execution' || input.refresh) return query(ref, operation, input);
+    entered();
+    await gate;
+    return { fact: { providerId: PROVIDER, executionId: 'u1', state: 'completed', usage: usage(2000) } };
+  };
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  const draining = settlement.drain();
+  await waiting;
+  // 复查还在等 Core：发放方这时按 $0 核销，先升版再落账。
+  assert.equal(await settlement.adjust(grant, { kind: 'write_off', changeKey: `off:${PROVIDER}:u1`, payload: { providerId: PROVIDER, executionId: 'u1' } }), true);
+  assert.deepEqual([store.charge(grant, PROVIDER, 'u1').state, store.charge(grant, PROVIDER, 'u1').microUsd], ['settled', 0]);
+  release();
+  await draining;
+  const charge = store.charge(grant, PROVIDER, 'u1');
+  assert.deepEqual([charge.state, charge.microUsd, charge.priceSource], ['settled', 0, 'write_off'], '迟到的回执不覆写已核销的这一轮');
+  assert.deepEqual([store.grant(grant).spentMicroUsd, store.grant(grant).unresolvedCount], [0, 0]);
+  assert.deepEqual(store.adjustments(), []);
+  assert.deepEqual(ops(fake, 'advance-grant-revision').map(input => input.changeKey), [`off:${PROVIDER}:u1`], '复查没有再排迟到补账');
+});

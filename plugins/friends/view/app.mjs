@@ -1195,7 +1195,8 @@ function openPackets(m) {
     issue: h('button', { class: 'btn', type: 'button', onclick: issuePacket }, '发出红包'), list: h('ul', { class: 'glist' }),
   };
   form.shares.value = '1';
-  pk = { m, form, agents: null, agentsProblem: null, agent: null, estimate: null, days: 7, busy: false, made: null, copied: false, problem: null, list: null, listProblem: null, revoking: new Set(), revokeErrors: new Map() };
+  pk = { m, form, agents: null, agentsProblem: null, agent: null, estimate: null, days: 7, busy: false, made: null, copied: false, problem: null, list: null, listProblem: null, revoking: new Set(), revokeErrors: new Map(),
+    writingOff: new Set(), writeOffErrors: new Map() };
   packetsDialog.heading.textContent = multi ? `发红包 · ${m.name}` : '发红包';
   showDialog(packetsDialog);
   drawPackets();
@@ -1280,14 +1281,33 @@ async function revokePacket(packet) {
   mine.revoking.delete(packet.packetId);
   readPackets(mine);
 }
+// 人工核销一轮待核算的（按 $0 解除待核算）：没落账的原因记在这个红包那一行上，重试成功才清。
+async function writeOffRound(round) {
+  const mine = pk;
+  state.menu = null;
+  mine.writingOff.add(round.packetId);
+  drawPackets();
+  try {
+    await ask(mine.m, 'packets.writeOff', { grant: round.grantId, providerId: round.providerId, executionId: round.executionId }, undefined, 30_000);
+    mine.writeOffErrors.delete(round.packetId);
+  } catch (e) { mine.writeOffErrors.set(round.packetId, `核销没落账：${e.message}`); }
+  mine.writingOff.delete(round.packetId);
+  readPackets(mine);
+}
 function packetRow(packet) {
-  const busy = pk.revoking.has(packet.packetId), claimed = packet.shares - packet.remainingShares, failed = pk.revokeErrors.get(packet.packetId);
-  return shareRow({ key: `pk:${packet.packetId}`, name: packet.agentName, busy, sub: failed ?? `每份 ${usd(packet.perShareMicroUsd)} × ${packet.shares} · 已领 ${claimed} 份 · ${formatTime(packet.expiresAt)} 过期`,
-    subKind: failed ? 'error' : null,
-    badge: busy ? ['收回中', 'busy'] : PACKET_STATUS[packet.status] ?? PACKET_STATUS.expired,
-    menu: packet.status === 'revoked' ? null : [packet.status === 'revoking'
+  const busy = pk.revoking.has(packet.packetId) || pk.writingOff.has(packet.packetId), claimed = packet.shares - packet.remainingShares;
+  const failed = pk.revokeErrors.get(packet.packetId) ?? pk.writeOffErrors.get(packet.packetId), rounds = packet.unresolved ?? [];
+  const audit = rounds.length ? ` · ${rounds.length} 轮待核算` : '';
+  // 同一分钟可能有几轮：带上这份授权与这一轮执行号的短前缀，各项才分得开。
+  const menu = [...rounds.map(round => ({ label: '人工核销（按 $0 解除待核算）',
+      note: `${formatTime(round.updatedAt)} · 授权 ${round.grantId.slice(0, 8)} · 轮次 ${round.executionId.slice(0, 8)}`, run: () => writeOffRound(round) })),
+    ...packet.status === 'revoked' ? [] : [packet.status === 'revoking'
       ? { label: '继续收回', note: '还有已领的没收回完', danger: true, run: () => revokePacket(packet) }
-      : { label: '收回', note: '已领的也一并停用', danger: true, run: () => revokePacket(packet) }] });
+      : { label: '收回', note: '已领的也一并停用', danger: true, run: () => revokePacket(packet) }]];
+  return shareRow({ key: `pk:${packet.packetId}`, name: packet.agentName, busy, sub: failed ?? `每份 ${usd(packet.perShareMicroUsd)} × ${packet.shares} · 已领 ${claimed} 份 · ${formatTime(packet.expiresAt)} 过期${audit}`,
+    subKind: failed ? 'error' : null,
+    badge: busy ? [pk.writingOff.has(packet.packetId) ? '核销中' : '收回中', 'busy'] : rounds.length ? ['待核算', 'conflict'] : PACKET_STATUS[packet.status] ?? PACKET_STATUS.expired,
+    menu: menu.length ? menu : null });
 }
 function drawPackets() {
   if (!pk) return;

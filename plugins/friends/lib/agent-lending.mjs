@@ -31,10 +31,11 @@ const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'c
 const quotaShared = row => row.kind !== 'packet' && row.shareQuota !== false;
 // 设了轮次额度的与红包授权只走经 Core 预占（红包还要结算）的隔离运行时，不给旧的 ACP 直连。
 const metered = row => Boolean(row?.quota) || row?.kind === 'packet';
-// 红包授权此刻为什么不能开新轮：撤权、过期、待核算暂停、用尽；能用给 null。
+// 红包授权此刻为什么不能开新轮：撤权（含没落账的撤权待办）、过期、还有没落账的调整、待核算暂停、用尽；能用给 null。
 export function packetDenial(packet, at) {
-  if (packet.status === 'revoked') return { code: 'revoked', message: '红包已被收回' };
+  if (packet.status === 'revoked' || packet.adjusting === 'revoke') return { code: 'revoked', message: '红包已被收回' };
   if (packet.status === 'expired' || at >= packet.expiresAt) return { code: 'expired', message: '红包已过期' };
+  if (packet.adjusting) return { code: 'grant_adjusting', message: '红包正在调整扣款，落账后再开新轮' };
   if (packet.status === 'paused_audit') return { code: 'paused_audit', message: '红包有待核算的轮次，暂停开新轮' };
   if (packet.status === 'exhausted' || packet.budgetMicroUsd - packet.spentMicroUsd <= 0) return { code: 'exhausted', message: '红包额度已用完' };
   return null;

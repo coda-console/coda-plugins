@@ -35,7 +35,7 @@ test('activate registers the policy and sharing handlers, the gateway operations
   await activate(h.coda);
   await settled();
   assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
-    'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.preview', 'packets.revoke', 'packets.sources', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets']);
+    'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets']);
   // 转借：中转运行时的 execution-grant、transit-route 与 forget。
   assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
     ...['execution-grant', 'forget', 'transit-route'].map(name => `coda/agent-runtime@1/${name}`),
@@ -120,7 +120,7 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
   // 借用端的网关不要状态目录，照样登记、照样撤掉。
   assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
     'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
-    'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.preview', 'packets.revoke', 'packets.sources',
+    'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff',
     'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets',
     'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'watch']);
   deactivate();

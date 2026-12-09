@@ -25,7 +25,7 @@ const DAY = 86_400_000;
 const PRICES = { version: 'v', table: {} };
 const prices = { current: async () => PRICES, refresh: async () => PRICES };
 
-async function setup(t, { grantSettlement = true, settlementOwner = 'friends', clock = { at: 1_800_000_000_000 }, protocols = manifest.contributes.protocols } = {}) {
+async function setup(t, { grantSettlement = true, settlementOwner = 'friends', clock = { at: 1_800_000_000_000 }, protocols = manifest.contributes.protocols, prices: priceSource = prices } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'friends-packets-flow-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const agent = { kind: AGENT, id: AGY, owner: TEST_OWNER, plugin: 'coda', spec: { agent: 'antigravity', title: 'Antigravity', plugin: 'antigravity', models: [], defaultModel: '' } };
@@ -80,15 +80,16 @@ async function setup(t, { grantSettlement = true, settlementOwner = 'friends', c
     return one;
   };
   const lending = await makeLending();
-  const settlement = createPacketSettlement(coda, { store: packetStore, prices, onAdjusted: () => h.lending.drainPackets() });
-  const packets = createPackets(coda, { store: packetStore, lending, settlement, prices, now: () => clock.at });
+  const settlement = createPacketSettlement(coda, { store: packetStore, prices: priceSource, onAdjusted: () => h.lending.drainPackets(), log: () => {} });
+  t.after(() => settlement.stop());
+  const packets = createPackets(coda, { store: packetStore, lending, settlement, prices: priceSource, now: () => clock.at });
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   const open = (name, params, who = caller(F1M, F1)) => host.stream({ kind: BRIDGE, id: bridge.id }, name, new Request(`http://stream?${new URLSearchParams(params)}`), { caller: who });
   const grantCheck = () => host.call({ kind: BRIDGE, id: bridge.id }, 'execution-grant', { target: RUNTIME_ID, participant: PARTICIPANT, authorizationId: null },
     { caller: { machine: TEST_OWNER, plugin: 'antigravity' } });
   const catalogFor = root => published.filter(record => record.kind === KIND_AGENT_TARGETS && record.id === agentTargetsId('rootAuthor', root)).at(-1);
   return Object.assign(h, { host, coda, store, packetStore, lending, packets, bridge, open, grantCheck, catalogFor, signs, published, retracted, listed, advances, clock, accord, caller, errors,
-    settlement, prices,
+    settlement,
     // 插件换代：旧实例停掉，同一份正本上起新实例（启动时消费 outbox）。
     async restart() { h.lending.stop(); h.lending = await makeLending(); return h.lending; } });
 }
@@ -510,4 +511,118 @@ test('a new claimer claims directly from an older issuer whose packet-claim take
   issuer.clock.at = packet.expiresAt + 1;
   const again = await service.self['packets.claim']({ code: packet.code });
   assert.deepEqual([again.created, again.grant, again.status], [false, claimed.grant, 'expired'], '历史记录照样查得回');
+});
+
+test('a pending adjustment left by a failed advance closes the packet at once: grant_adjusting until it lands, revoked for a pending revoke', async t => {
+  const h = await setup(t);
+  const packet = await issue(h);
+  const { grant } = await (await h.open('packet-claim', { packet: packet.packetId })).json();
+  await h.store.checkAgentParticipant({ grant, target: RUNTIME_ID, participant: PARTICIPANT, caller: h.caller(F1M, F1), create: true });
+  h.packetStore.recordCharge({ grantId: grant, providerId: RUNTIME_ID, executionId: 'u1', state: 'unresolved' });
+  assert.equal((await h.grantCheck()).denied, undefined, '一笔待核算还能开轮');
+  const rounds = (await h.packets.self['packets.unresolved']({ packet: packet.packetId })).rounds;
+  assert.deepEqual(rounds.map(one => [one.packetId, one.grantId, one.providerId, one.executionId]), [[packet.packetId, grant, RUNTIME_ID, 'u1']]);
+  assert.deepEqual((await h.packets.self['packets.list']()).packets[0].unresolved, rounds);
+  // 人工核销：Core 暂时不在，待办留着，新轮先封住。
+  h.advanceFails = () => true;
+  await assert.rejects(h.packets.self['packets.writeOff']({ grant, providerId: RUNTIME_ID, executionId: 'u1' }), { code: 'write_off_pending' });
+  assert.equal(h.packetStore.adjustments(grant).length, 1);
+  const adjusting = await h.grantCheck();
+  assert.deepEqual([adjusting.limit, adjusting.denied.code, adjusting.requireSettlement], [0, 'grant_adjusting', undefined]);
+  // 先升版、再落账，清空后恢复放行。
+  h.advanceFails = null;
+  await h.settlement.resume();
+  assert.deepEqual([h.packetStore.adjustments(grant).length, h.packetStore.grant(grant).unresolvedCount, h.packetStore.charge(grant, RUNTIME_ID, 'u1').priceSource], [0, 0, 'write_off']);
+  const open = await h.grantCheck();
+  assert.deepEqual([open.denied, open.limit, open.settlementRevision], [undefined, Number.MAX_SAFE_INTEGER, 100 + h.advances.length]);
+  await assert.rejects(h.packets.self['packets.writeOff']({ grant, providerId: RUNTIME_ID, executionId: 'u1' }), { code: 'not_found' }, '核算过的不再核销');
+  // 撤权待办没落账：报 revoked 且 limit 为 0。
+  h.advanceFails = () => true;
+  await assert.rejects(h.packets.self['packets.revoke']({ packet: packet.packetId }), { code: 'revoke_incomplete' });
+  assert.equal(h.packetStore.grant(grant).status, 'active', '没拿到新版本就不落账');
+  const revoking = await h.grantCheck();
+  assert.deepEqual([revoking.limit, revoking.denied.code], [0, 'revoked']);
+});
+
+test('a manual write-off of the paused rounds resumes the grant from paused_audit once fewer than two are left', async t => {
+  const h = await setup(t);
+  const packet = await issue(h);
+  const { grant } = await (await h.open('packet-claim', { packet: packet.packetId })).json();
+  await h.store.checkAgentParticipant({ grant, target: RUNTIME_ID, participant: PARTICIPANT, caller: h.caller(F1M, F1), create: true });
+  for (const id of ['u1', 'u2']) h.packetStore.recordCharge({ grantId: grant, providerId: RUNTIME_ID, executionId: id, state: 'unresolved' });
+  assert.equal((await h.grantCheck()).denied.code, 'paused_audit');
+  const after = await h.packets.self['packets.writeOff']({ grant, providerId: RUNTIME_ID, executionId: 'u2' });
+  assert.deepEqual([after.status, after.unresolvedCount, after.spentMicroUsd], ['active', 1, 0]);
+  assert.deepEqual(h.advances.map(one => one.changeKey), [`off:${RUNTIME_ID}:u2`]);
+  assert.equal((await h.grantCheck()).denied, undefined);
+});
+
+const NOW = 1_800_000_000_000;
+// 推算用的替身 Core：buckets 按查询里的 agent 与时间窗答（`truncated` 决定截不截断），executions 按页答出借的执行。
+function usageCore(h, { buckets = [], truncated = () => false, executions = [] } = {}) {
+  const seen = { buckets: [], executions: 0 };
+  const query = h.coda.query;
+  h.coda.query = async (ref, operation, input) => {
+    if (ref.kind === USAGE && operation === 'buckets') {
+      seen.buckets.push(input);
+      if (truncated(input)) return { buckets: [], truncated: true };
+      return { buckets: buckets.filter(one => one.agent === input.agent && one.start >= input.from && one.start < input.to), truncated: false };
+    }
+    if (ref.kind === USAGE && operation === 'executions') { seen.executions++; return { facts: executions, more: false }; }
+    return query(ref, operation, input);
+  };
+  return seen;
+}
+const lentFact = (id, endedAt, input, over = {}) => ({ providerId: RUNTIME_ID, executionId: id, authorizationId: 'g', state: 'completed', startedAt: endedAt - 1000, endedAt,
+  usage: { input, output: 0, cacheRead: 0, cacheWrite: 0, served: 'claude-opus-5-5' }, ...over });
+const PRICED = { version: 'v', table: { 'claude-opus-5-5': [10, 0, 0, 0] } };
+
+test('a plan lent only to friends this week is estimated from the lent executions: no local buckets needed, duplicates count once', async t => {
+  const h = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  h.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
+  // 本周出借了两轮（同一轮报了两次），各 $10；另一台运行时的执行不算，还在跑的不算。
+  const seen = usageCore(h, { executions: [lentFact('e1', NOW - DAY, 1_000_000), lentFact('e1', NOW - DAY, 1_000_000), lentFact('e2', NOW - 2 * DAY, 1_000_000),
+    lentFact('x', NOW - DAY, 9_000_000, { providerId: 'other' }), lentFact('r', NOW - DAY, 9_000_000, { state: 'running' })] });
+  const result = await h.packets.self['packets.estimate']({ agent: AGY });
+  assert.ok(seen.buckets.every(input => input.agent === 'antigravity'), '查询直接限定目标 agent');
+  assert.equal(seen.buckets.length, 28);
+  assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd], ['proportional', null, 60_000_000], '$20 用了 25%，剩 $60');
+});
+
+test('buckets that stay truncated down to one bucket width are not trusted: no proportional formula, a default with a clear reason', async t => {
+  const h = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  h.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
+  const seen = usageCore(h, { truncated: () => true, executions: [lentFact('e1', NOW - DAY, 1_000_000)] });
+  const result = await h.packets.self['packets.estimate']({ agent: AGY });
+  assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd], ['default', 'usage_incomplete', 200_000_000]);
+  assert.match(result.hint, /历史记录未读全/);
+  assert.ok(seen.buckets.length < 20, `读不全就停：${seen.buckets.length} 次`);
+  assert.ok(seen.buckets.every(input => input.to - input.from >= 10 * 60 * 1000));
+  // 截断的窗口对半分后能读全的照常算。
+  const split = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  usageCore(split, { truncated: input => input.to - input.from > 12 * 60 * 60 * 1000,
+    buckets: [{ start: NOW - 3 * DAY, agent: 'antigravity', input: 1_000_000, served: 'claude-opus-5-5' }] });
+  const ok = await split.packets.self['packets.estimate']({ agent: AGY });
+  assert.deepEqual([ok.basis, ok.estimatedRemainingMicroUsd], ['history_median', 10_000_000]);
+});
+
+test('a write-off for a round that already has a pending late charge is refused as a conflict at once, without pushing that late charge or calling it pending', async t => {
+  const h = await setup(t);
+  const packet = await issue(h);
+  const { grant } = await (await h.open('packet-claim', { packet: packet.packetId })).json();
+  h.packetStore.recordCharge({ grantId: grant, providerId: RUNTIME_ID, executionId: 'u1', state: 'unresolved' });
+  // 自动复查排上了迟到补账，Core 暂时推进不了。
+  h.advanceFails = () => true;
+  await assert.rejects(h.settlement.adjust(grant, { kind: 'late_charge', changeKey: `late:${RUNTIME_ID}:u1`,
+    payload: { providerId: RUNTIME_ID, executionId: 'u1', microUsd: 70_000, priceSource: 'exact' } }), { code: 'peer_offline' });
+  const tried = h.advances.length;
+  await assert.rejects(h.packets.self['packets.writeOff']({ grant, providerId: RUNTIME_ID, executionId: 'u1' }), { code: 'invalid_state' });
+  assert.equal(h.advances.length, tried, '没排上就不推进别的待办');
+  assert.deepEqual(h.packetStore.adjustments(grant).map(one => one.kind), ['late_charge'], '库里没有 write_off 待办');
+  // Core 恢复：原有的迟到补账按真实用量落账。
+  h.advanceFails = null;
+  await h.settlement.resume();
+  const charge = h.packetStore.charge(grant, RUNTIME_ID, 'u1');
+  assert.deepEqual([charge.state, charge.microUsd, charge.priceSource], ['settled', 70_000, 'exact']);
+  assert.deepEqual([h.packetStore.grant(grant).spentMicroUsd, h.packetStore.adjustments().length], [70_000, 0]);
 });

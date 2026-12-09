@@ -195,3 +195,24 @@ test('an old cache that stored the Models.dev prices as a bare table still price
     assert.equal(estimateTurnMicroUsd(usage, 'claude-x', prices).priceSource, 'fallback');
   }
 });
+
+test('tier suffixes are only stripped for providers and families known to use them: other/custom-high is charged at the fallback rate and counted unpriced, same as Token board', () => {
+  const table = { 'other/custom': [1, 2, 0, 0], 'claude-opus-4-6': [5, 25, 0.5, 6.25], 'gemini/gemini-4-carbon': [2, 12, 0.2, 0] };
+  assert.equal(resolvePrice('other/custom-high', table), null);
+  assert.equal(resolvePrice('custom-thinking', { custom: [1, 2, 0, 0] }), null);
+  for (const [name, key] of [['claude-opus-4-6-high', 'claude-opus-4-6'], ['anthropic/claude-opus-4-6-thinking', 'claude-opus-4-6'], ['opencode-go/claude-opus-4-6-low', 'claude-opus-4-6'],
+    ['antigravity/gemini-4-carbon-medium', 'gemini/gemini-4-carbon'], ['google/gemini-4-carbon-xhigh', 'gemini/gemini-4-carbon']]) assert.deepEqual(resolvePrice(name, table), table[key], name);
+  const quote = estimateTurnMicroUsd({ input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, 'other/custom-high', { version: 'v', table });
+  assert.deepEqual([quote.priceSource, quote.priceVersion, quote.microUsd], ['fallback', `fallback:${FALLBACK_PRICE_VERSION}`, 1000 * FALLBACK_RATES[0]]);
+  // 两个插件同一套归并：已知的、未知的、无前缀的。
+  const names = ['other/custom-high', 'other/custom-thinking-high', 'custom-high', 'openai/gpt-6.2-sol-xhigh', 'o3-high', 'o4-mini-low', 'gemini-4-carbon-high', 'antigravity/claude-opus-4-6-thinking',
+    'google/custom-high', 'deepseek/deepseek-v4-high', 'claude-opus-4-6-high', 'gpt-6.2-sol-medium'];
+  const wide = { ...table, ...priceTable(LITELLM), 'other/custom': [1, 2, 0, 0], custom: [3, 4, 0, 0], 'google/custom': [5, 6, 0, 0], 'deepseek/deepseek-v4': [7, 8, 0, 0], 'o3': [2, 8, 0, 0], 'o4-mini': [1, 4, 0, 0] };
+  for (const name of names) assert.deepEqual(resolvePrice(name, wide), board.resolvePrice(name, wide), name);
+  for (const name of names) {
+    const sources = [{ table: wide }, { table: { 'other/custom': [9, 9, 0, 0] }, providers: friends.MODELS_DEV_PROVIDERS }];
+    assert.deepEqual(friends.resolveAcross(name, sources)?.price ?? null, board.resolveAcross(name, sources)?.price ?? null, name);
+  }
+  assert.equal(resolvePrice('deepseek/deepseek-v4-high', wide), null, '不在已知模型族里的不剥');
+  assert.deepEqual(resolvePrice('o3-high', wide), [2, 8, 0, 0]);
+});

@@ -22,6 +22,10 @@ const KIMI_K31_PRO = 'moonshot/kimi-k3.1-pro';
 const PLACEHOLDER = 'sample_spec';
 const DATE_SUFFIX = /(?:[-@]\d{8}|-\d{4}-\d{2}-\d{2})$/;
 const TIER_SUFFIX = /(?:-(?:xhigh|high|medium|low|minimal|thinking))+$/i;
+// 只有已知用这套档位命名的供应方（官方前缀）与模型族才剥尾缀：别家独立的新型号（如 `other/custom-high`）即使表里有 `other/custom` 也不剥，按未计价处理。
+const TIER_PROVIDERS = new Set(['anthropic', 'openai', 'google', 'gemini', 'antigravity']);
+const TIER_FAMILY = /^(?:gemini|claude|gpt|o[134])-/i;
+const tierBase = name => (TIER_PROVIDERS.has(fold(name.slice(0, Math.max(name.indexOf('/'), 0)))) || TIER_FAMILY.test(bareOf(name)) ? name.replace(TIER_SUFFIX, '') : name);
 const fold = name => name.toLowerCase();
 const bareOf = name => name.slice(name.lastIndexOf('/') + 1);
 const perMillion = value => (typeof value === 'number' && value >= 0 ? Number((value * 1e6).toPrecision(10)) : null);
@@ -154,7 +158,7 @@ function listed(name, table, providers = OFFICIAL_PROVIDERS) {
  * 都没命中才剥推理档位尾缀再按同一优先级查（剥尾缀命中的算别名）。命中给 `{ at, key, via, price }`，查不到是 null。
  */
 export function resolveAcross(name, sources) {
-  const base = name.replace(TIER_SUFFIX, '');
+  const base = tierBase(name);
   for (const candidate of base && base !== name ? [name, base] : [name]) {
     for (const [at, { table, providers }] of sources.entries()) {
       const found = listed(candidate, table, providers);

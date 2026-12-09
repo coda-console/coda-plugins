@@ -15,7 +15,8 @@
 //   发布成资源看板的 coda/resource@1（scripts/resource.mjs 经 `coda self borrowed.refresh` 拉新并打印同一份）；`borrowed.list|borrowed.refresh` 给好友页。
 // - 借用对照 friends/agent-lending@1（lib/lending-record.mjs）：这台借给好友的 Agent 授权与好友借给这台的目标，供 Token 消耗榜把借用执行记录对到好友。
 // - 红包（lib/packets.mjs、lib/packet-store.mjs、lib/packet-settlement.mjs）：限时限额的 Agent 借用，正本在状态目录的 SQLite 里；
-//   `coda self packets.list|packets.issue|packets.revoke|packets.preview|packets.claim|packets.estimate|packets.sources` 给好友页；每轮由 Core 留待结算，这里按价扣款后确认。
+//   `coda self packets.list|packets.issue|packets.revoke|packets.preview|packets.claim|packets.estimate|packets.sources` 给好友页，
+//   `packets.unresolved|packets.writeOff` 列出待核算的轮次、按 $0 人工核销；每轮由 Core 留待结算，这里按价扣款后确认。
 // - 转借（lib/transit-runtime.mjs）：借入的 Agent 再发成红包时，本机发布中转 coda/agent-runtime@1（spec.transit），答 Core 的 transit-route、
 //   execution-grant 与 forget；lineage 防环。
 import { rm } from 'node:fs/promises';
@@ -39,7 +40,8 @@ import { createTransitRuntimes } from './lib/transit-runtime.mjs';
 
 const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'ledger.list'];
 const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.targets'];
-const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.preview', 'packets.claim', 'packets.estimate', 'packets.sources'];
+const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.preview', 'packets.claim', 'packets.estimate', 'packets.sources',
+  'packets.unresolved', 'packets.writeOff'];
 const TARGET_KIND = 'remote-exec/machine@1';
 let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
 let packetStore = null, settlement = null, packets = null, transit = null;

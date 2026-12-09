@@ -150,6 +150,10 @@ const MODEL_ALIASES = {
 
 // 供应方与推理档位的尾缀（Antigravity 的 `gemini-4-carbon-high`、`claude-opus-4-6-thinking`，可连写成 `-thinking-high`）：同一型号的不同档位按基础型号计价。
 const TIER_SUFFIX = /(?:-(?:xhigh|high|medium|low|minimal|thinking))+$/i;
+// 只有已知用这套档位命名的供应方（官方前缀）与模型族才剥尾缀：别家独立的新型号（如 `other/custom-high`）即使表里有 `other/custom` 也不剥，按未计价处理。
+const TIER_PROVIDERS = new Set(['anthropic', 'openai', 'google', 'gemini', 'antigravity']);
+const TIER_FAMILY = /^(?:gemini|claude|gpt|o[134])-/i;
+const tierBase = name => (TIER_PROVIDERS.has(fold(name.slice(0, Math.max(name.indexOf('/'), 0)))) || TIER_FAMILY.test(bareOf(name)) ? name.replace(TIER_SUFFIX, '') : name);
 
 // ①～④：名字本身（含去日期后缀与精确别名）在表里的价。
 function resolveListed(name, table, providers = OFFICIAL_PROVIDERS) {
@@ -166,7 +170,7 @@ function resolveListed(name, table, providers = OFFICIAL_PROVIDERS) {
  * 这样副表里带尾缀的完整型号报价优先于主表剥尾缀后的基础型号价。命中给 `{ at, price }`（at 是 sources 里的下标），查不到是 null。
  */
 export function resolveAcross(name, sources) {
-  const base = name.replace(TIER_SUFFIX, '');
+  const base = tierBase(name);
   for (const candidate of base && base !== name ? [name, base] : [name]) {
     for (const [at, { table, providers }] of sources.entries()) {
       const price = resolveListed(candidate, table, providers);
@@ -181,7 +185,7 @@ export function resolveAcross(name, sources) {
  * ① 精确匹配表里的键，大小写不同的同一条完整键也算命中；② 取最后一个 `/` 之后的型号名，对上各家键里已经写下的同一段（大小写不同算同一个；
  *    多家都写了时按 OFFICIAL_PROVIDERS 的顺序，没有前缀的官方键次之）；③ 去掉日期后缀后再来一遍 ①～②；
  * ④ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～②）；
- * ⑤ 以上都没命中时，剥掉推理档位尾缀（TIER_SUFFIX）再来一遍 ①～④。表里写了带尾缀的完整型号（如独立定价的 `-thinking`）就在 ①～④ 命中，不会降成基础型号。
+ * ⑤ 以上都没命中时，已知用档位命名的供应方与模型族（tierBase）剥掉推理档位尾缀（TIER_SUFFIX）再来一遍 ①～④，别家型号不剥。表里写了带尾缀的完整型号（如独立定价的 `-thinking`）就在 ①～④ 命中，不会降成基础型号。
  * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。
  */
 export function resolvePrice(name, table, providers = OFFICIAL_PROVIDERS) {

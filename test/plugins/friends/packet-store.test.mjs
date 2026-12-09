@@ -136,6 +136,35 @@ test('charges are frozen once: settled spends the budget, unresolved counts and 
   assert.deepEqual([store.grant(grantId).status, store.grant(grantId).remainingMicroUsd], ['exhausted', 0]);
 });
 
+test('a late charge or write-off is queued and applied only while the round is still unresolved, and never next to another pending one for that round', async t => {
+  const { store } = await open(t);
+  const { grant: { grantId } } = claim(store, ROOTS[0]);
+  const base = { grantId, providerId: 'runtime-1' };
+  const late = (executionId, microUsd = 100_000) => ({ grantId, changeKey: `late:${executionId}`, kind: 'late_charge', payload: { providerId: 'runtime-1', executionId, microUsd } });
+  const off = executionId => ({ grantId, changeKey: `off:${executionId}`, kind: 'write_off', payload: { providerId: 'runtime-1', executionId } });
+  store.recordCharge({ ...base, executionId: 'done', state: 'settled', microUsd: 10_000 });
+  assert.equal(store.addAdjustment(late('done')), false, '已结清的不排');
+  assert.equal(store.addAdjustment(late('missing')), false, '没有这一轮的不排');
+  store.recordCharge({ ...base, executionId: 'e1', state: 'unresolved' });
+  assert.equal(store.addAdjustment(late('e1')), true);
+  assert.equal(store.addAdjustment(late('e1')), true, '同一 change_key 重复入队照样算排上');
+  assert.equal(store.addAdjustment(off('e1')), false, '这一轮已有别的待办');
+  assert.deepEqual(store.adjustments(grantId).map(one => one.changeKey), ['late:e1']);
+  // 人工核销先落账，后到的迟到补账（例如旧版本留下的待办）落账时跳过并清掉，不覆写 $0。
+  store.recordCharge({ ...base, executionId: 'e2', state: 'unresolved' });
+  assert.equal(store.addAdjustment(off('e2')), true);
+  store.applyAdjustment({ grantId, changeKey: 'off:e2', revision: 3 });
+  assert.equal(store.addAdjustment(late('e2')), false, '核销过的不再排补账');
+  store.db.prepare('INSERT INTO pending_adjustments (grant_id, change_key, kind, payload_json, created_at) VALUES (?, ?, \'late_charge\', ?, 1)')
+    .run(grantId, 'late:e2', JSON.stringify({ providerId: 'runtime-1', executionId: 'e2', microUsd: 90_000 }));
+  const skipped = store.applyAdjustment({ grantId, changeKey: 'late:e2', revision: 4 });
+  assert.deepEqual([skipped.applied, skipped.grant.settledRevision, skipped.grant.spentMicroUsd], [false, 4, 10_000]);
+  assert.deepEqual([store.charge(grantId, 'runtime-1', 'e2').microUsd, store.charge(grantId, 'runtime-1', 'e2').priceSource], [0, 'write_off']);
+  assert.deepEqual(store.adjustments(grantId).map(one => one.changeKey), ['late:e1'], '跳过的待办也清掉');
+  // 撤权不看轮次。
+  assert.equal(store.addAdjustment({ grantId, changeKey: 'revoke:x', kind: 'revoke' }), true);
+});
+
 test('revoking a packet nobody claimed is final at once', async t => {
   const { store } = await open(t);
   assert.deepEqual(store.revokePacket(PACKET), []);
