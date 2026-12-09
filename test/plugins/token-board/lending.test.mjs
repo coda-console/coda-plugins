@@ -302,3 +302,20 @@ test('summarizeLending marks a byModel cell partialBoundary when any hour in it 
   const whole = summarizeLending([body], { from: NOW - 6 * HOUR, to: NOW + HOUR });
   assert.ok(whole.byModel.get('opus').every(cell => cell.partialBoundary === undefined));
 });
+
+test('-free／:free 的型号：借用记录按基础型号记；回合仍记在请求型号上；缓存的旧记录读回时也按基础型号归并', () => {
+  const FLASH = 'deepseek-v4.1-flash';
+  const [models, turns] = byModel({ asked: `${FLASH}-free`, breakdown: [{ served: 'claude-haiku-5-5', input: 50 }, { model: `${FLASH}-free`, input: 7 }, { served: `${FLASH}:free`, input: 3 }] });
+  assert.deepEqual(models, { 'claude-haiku-5-5': [50, 0, 0, 0, 0], [FLASH]: [10, 0, 0, 0, 1] });
+  assert.equal(turns, 1);
+  assert.deepEqual(byModel({ asked: `opencode-zen/${FLASH}-free`, input: 4 })[0], { [`opencode-zen/${FLASH}`]: [4, 0, 0, 0, 1] });
+  // 升级前已写下的 lending 记录里还是带后缀的名字：页面按基础型号合起来，与消耗榜同一个键。
+  const old = { friends: [PAL], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: [`${FLASH}-free`, `${FLASH}:free`, FLASH], quotas: [], incomplete: false,
+    rows: [0, 1, 2].map(model => [NOW - HOUR, 0, 0, 0, model, 1, 0, 0, 0, 1]) };
+  const summary = summarizeLending([old], { ...window, prices: { [FLASH]: [10, 0, 0, 0] } });
+  assert.deepEqual([...summary.byModel.keys()], [FLASH]);
+  assert.deepEqual(summary.friends.get(PAL).in[0].models, [FLASH]);
+  assert.equal(summary.totals.in.totalTokens, 3);
+  assert.ok(Math.abs(summary.totals.in.cost - 30 / 1e6) < 1e-12, '三行都按基础型号的价计');
+  assert.equal(summary.totals.in.unpricedTokens, 0);
+});

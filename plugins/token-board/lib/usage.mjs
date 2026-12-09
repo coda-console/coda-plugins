@@ -59,12 +59,28 @@ const MODEL_NAME_ALIASES = new Map([
   ['kimi-code/k3.1-pro', KIMI_K31_PRO],
   ['opencode-go/kimi-k3.1-pro', KIMI_K31_PRO],
 ]);
-export const canonicalModelName = name => MODEL_NAME_ALIASES.get(name) ?? name;
+// 免费来源的后缀：`-free`、`:free`（大小写不敏感，只剥一次）与同名的付费型号是同一个模型，归并进基础型号一行；只认这一个白名单后缀，
+// 不做通用前缀退化（`-mini`、`-pro`、`-flash`、`-highspeed`、`-thinking`、版本号都是别的型号）。剥完的名字必须还是个型号：最后一个 `/` 之后
+// 那一段非空、末尾不是分隔符（`-`、`:`、`/`）或空白，所以 `-free`、`provider/:free`、`foo--free`、`foo:-free` 原样返回；裸词 `free`、`my-free-model` 本就不匹配。
+const FREE_SUFFIX = /[-:]free$/i;
+export function stripFreeSuffix(name) {
+  if (typeof name !== 'string' || !name) return name;
+  const matched = FREE_SUFFIX.exec(name);
+  if (!matched) return name;
+  const base = name.slice(0, matched.index);
+  return base.slice(base.lastIndexOf('/') + 1) && !/[-:/\s]$/.test(base) ? base : name;
+}
+/** 型号归并名：精确别名最先；否则剥掉 `-free`／`:free` 后缀，剥完再查一次别名（`kimi-code/k3.1-pro:free` → `moonshot/kimi-k3.1-pro`）。 */
+export function canonicalModelName(name) {
+  if (MODEL_NAME_ALIASES.has(name)) return MODEL_NAME_ALIASES.get(name);
+  const base = stripFreeSuffix(name);
+  return base === name ? name : MODEL_NAME_ALIASES.get(base) ?? base;
+}
 
 /**
  * 一行归并用的型号名：依次取 `served`、`same`、`asked`、旧标签 `model` 或服务接口种类，再套精确型号别名。
  * `same` 只在本机行取数时（markSame）或读到别人记录里的 `u` 时才有，
- * 展开的请求项仍是 `asked` 与接口种类。
+ * 展开的请求项仍是原始 `asked` 与接口种类（不改写，`-free`／`:free` 的原请求 ID 照旧作为子项）。
  */
 export const modelName = row => canonicalModelName(row.served ?? row.same ?? row.asked ?? row.model ?? row.api);
 /**
@@ -393,7 +409,7 @@ export function readLendingRecord(record) {
     if (!Array.isArray(row) || row.length !== 8 || !row.every(value => Number.isSafeInteger(value) && value >= 0)) continue;
     const [start, role, model, input, output, cacheRead, cacheWrite, turns] = row, at = new Date(start);
     if (start % 3_600_000 || role > 2 || model >= body.models.length || utcDate(start).slice(0, 7) !== `${year}-${month}` || at.getUTCDate() < first || at.getUTCDate() > last) continue;
-    rows.push({ start, role, model: body.models[model], input, output, cacheRead, cacheWrite, turns });
+    rows.push({ start, role, model: canonicalModelName(body.models[model]), input, output, cacheRead, cacheWrite, turns });
   }
   if (body.rows.length && !rows.length) return null;
   return { sourceId, month: `${year}-${month}`, first, last, rows, incomplete: body.incomplete };

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  BUCKET_MS, DAY_MS, aggregateLeaderboard, aggregateTodayCurve, buildArchiveBodies, buildDailyUsageBodies, buildTodayBody, fetchUsageBuckets, filterBucketsByPerson,
+  BUCKET_MS, DAY_MS, aggregateLeaderboard, canonicalModelName, aggregateTodayCurve, buildArchiveBodies, buildDailyUsageBodies, buildTodayBody, fetchUsageBuckets, filterBucketsByPerson,
   LENDING_SYNC_KIND, Tally, isWithdrawn, markSame, modelName, needsSame, ownBuckets, ownedBySource, rangeWindow, readArchiveRecord, readLendingRecord, readTodayRecord, sourceOf, serviceKind, settleTurns, summarizeBuckets, withdrawnBody,
 } from '../../../plugins/token-board/lib/usage.mjs';
 
@@ -963,4 +963,44 @@ test('readLendingRecord：缺必需字段（incomplete 不是布尔）、rows �
   for (const rows of [[[at, 3, 0, 1, 0, 0, 0, 1]], [[at, 1, 0, 1]], [[at, 1, 5, 1, 0, 0, 0, 1]], [[at, 1, 0, 1, 0, 0, 0, -1]], ['x']]) assert.equal(readLendingRecord({ id: 'dev/2026-11', body: { ...valid, rows } }), null, JSON.stringify(rows));
   assert.equal(readLendingRecord({ id: 'dev/2026-11', body: { ...valid, rows: [[at, 3, 0, 1, 0, 0, 0, 1], ...valid.rows] } }).rows.length, 1, '还有合格的行：只丢坏的那行');
   assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body: { v: 1, models: [], rows: [], incomplete: true } }).rows, []);
+});
+
+test('canonicalModelName：精确别名最先；只剥一次白名单后缀 -free／:free（大小写不敏感），剥完再查别名；别的后缀、边界与非字符串不动', () => {
+  const same = {
+    'deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash', 'deepseek-v4.1-flash:free': 'deepseek-v4.1-flash',
+    'opencode-go/deepseek-v4.1-flash:FREE': 'opencode-go/deepseek-v4.1-flash', 'x-Free': 'x', 'x-free-free': 'x-free',
+    'kimi-code/k3.1-pro:free': 'moonshot/kimi-k3.1-pro', 'opencode-go/kimi-k3.1-pro-free': 'moonshot/kimi-k3.1-pro', 'kimi-code/k3.1-pro': 'moonshot/kimi-k3.1-pro',
+  };
+  for (const [name, canonical] of Object.entries(same)) assert.equal(canonicalModelName(name), canonical, name);
+  const untouched = ['-free', ':free', 'provider/-free', 'provider/:free', 'foo--free', 'foo:-free', 'foo-:free', 'foo -free', 'foo/:free', 'free', 'my-free-model', 'a-freedom', 'x-freex',
+    'm-mini', 'm-pro', 'm-flash', 'm-highspeed', 'm-thinking', 'm-v2', 'm:custom', 'kimi-code/k3.1-pro-highspeed', 'coda://openai-responses/1', 'openai-responses', '', null, undefined, 5];
+  for (const name of untouched) assert.equal(canonicalModelName(name), name, String(name));
+});
+
+test('型号名：-free／:free 的请求归并进基础型号，served、same、asked、旧标签各路都一样；精确别名先于剥后缀', () => {
+  assert.equal(modelName({ asked: 'opencode-zen/deepseek-v4.1-flash-free', served: null }), 'opencode-zen/deepseek-v4.1-flash');
+  assert.equal(modelName({ asked: 'deepseek-v4.1-flash-free' }), 'deepseek-v4.1-flash');
+  assert.equal(modelName({ asked: 'group/ds-flash', same: 'deepseek-v4.1-flash:free' }), 'deepseek-v4.1-flash');
+  assert.equal(modelName({ asked: 'x', served: 'deepseek-v4.1-flash:free' }), 'deepseek-v4.1-flash');
+  assert.equal(modelName({ asked: null, served: null, model: 'deepseek-r1:free' }), 'deepseek-r1');
+  assert.equal(modelName({ asked: 'kimi-code/k3.1-pro:free' }), 'moonshot/kimi-k3.1-pro');
+});
+
+test('Tally：-free／:free 的请求与基础型号合成一行，展开的请求项仍是各自原始的请求 ID，Token 与回合守恒', () => {
+  const FLASH = 'deepseek-v4.1-flash';
+  const rows = [direct({ asked: FLASH, ...tokensOf(10), ...turnsOf(1) }), direct({ asked: `${FLASH}-free`, ...tokensOf(20), ...turnsOf(2) }), direct({ asked: `opencode-zen/${FLASH}-free`, ...tokensOf(5), ...turnsOf(1) }),
+    direct({ asked: `${FLASH}:free`, ...tokensOf(1), ...turnsOf(1) }), direct({ asked: `${FLASH}-pro`, ...tokensOf(100) })];
+  const { models, totalTokens } = sumOf(rows);
+  const flash = models.find(model => model.model === FLASH);
+  assert.deepEqual(flash.items.map(item => [item.asked, item.totalTokens, item.turns]).sort(), [[FLASH, 10, 1], [`${FLASH}-free`, 20, 2], [`${FLASH}:free`, 1, 1]]);
+  assert.equal(flash.totalTokens, 31);
+  assert.equal(models.find(model => model.model === 'opencode-zen/deepseek-v4.1-flash').items[0].asked, `opencode-zen/${FLASH}-free`);
+  assert.ok(models.some(model => model.model === `${FLASH}-pro`), '别的后缀不归并');
+  assert.equal(totalTokens, 136);
+});
+
+test('readLendingRecord：历史记录里 -free／:free 的型号读回时也归并到基础型号', () => {
+  const body = { v: 1, models: ['deepseek-v4.1-flash-free', 'deepseek-v4.1-flash:free', 'deepseek-v4.1-flash', 'my-free-model'], incomplete: false,
+    rows: [0, 1, 2, 3].map(model => [Date.UTC(2026, 10, 20), 0, model, 1, 0, 0, 0, 1]) };
+  assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body }).rows.map(row => row.model), ['deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'my-free-model']);
 });

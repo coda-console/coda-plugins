@@ -10,7 +10,7 @@
 // 计数口径：Coda 的用量桶按会话所在机器记账，借来的轮次已算在借用方（用的人）名下、出借方的榜上不算；这里只是把其中借用的那部分标出来，
 // 不改任何人的合计。
 import { costOf } from './prices.mjs';
-import { DAY_MS, MAX_BODY_BYTES, modelName } from './usage.mjs';
+import { DAY_MS, MAX_BODY_BYTES, canonicalModelName, modelName } from './usage.mjs';
 
 export const LENDING_KIND = 'friends/agent-lending@1';
 export const LENDING_DAYS = 32;          // 盖住「近 30 天」
@@ -60,7 +60,7 @@ function turnItems(usage) {
     const raw = usage.breakdown.filter(item => item && typeof item === 'object'), asked = typeof usage.asked === 'string' && usage.asked ? usage.asked : null;
     const pick = predicate => { const list = items.filter((_, i) => predicate(raw[i], items[i])); return list.length ? heaviest(list) : null; };
     if (asked) {
-      turn = pick(one => one.asked === asked) ?? pick((one, item) => one.served === asked || item.model === asked);
+      turn = pick(one => one.asked === asked) ?? pick((one, item) => one.served === asked || item.model === asked || item.model === canonicalModelName(asked));
       if (!turn) {
         turn = { model: modelName({ asked, service: usage.service }) ?? asked, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
         extra.push(turn);
@@ -218,7 +218,7 @@ export function summarizeLending(bodies, { from, to, prices = {} }) {
     for (const quota of body.quotas ?? []) if (typeof quota?.grant === 'string' && !quotas.has(quota.grant)) quotas.set(quota.grant, quota);
     for (const row of body.rows) {
       if (!Array.isArray(row) || row[0] + HOUR_MS <= from || row[0] >= to) continue;
-      const dir = row[1] === 0 ? 'in' : row[1] === 2 ? 'transit' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = body.models?.[row[4]] ?? 'unknown';
+      const dir = row[1] === 0 ? 'in' : row[1] === 2 ? 'transit' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = canonicalModelName(body.models?.[row[4]] ?? 'unknown');
       if (typeof friend !== 'string' || typeof grant?.key !== 'string') continue;
       const price = Object.hasOwn(prices, model) ? prices[model] : null;
       if (!friends.has(friend)) friends.set(friend, Object.fromEntries(SIDES.map(side => [side, new Map()])));

@@ -40,16 +40,47 @@ test('a group made by hand: the one name all its members have, else it stays its
 });
 
 test('a member\'s routing (:fast, an effort, an account) is not part of its model; an ID the gateway lists as it is keeps its colon', () => {
-  const groups = { 'group/routed': ['pc/gpt-6.1-sol:high:fast', 'pa/gpt-6.1-sol:low+high', 'pb/gpt-6.1-sol#acct-1', 'pb/gpt-6.1-sol:FAST#acct-2'], 'group/colon': ['or/deepseek-r1:free', 'x/deepseek-r1:free'],
-    'group/own-high': ['pa/m:high', 'pb/m'], 'group/mixed': ['pa/m:high', 'pb/m:free'] };
+  const groups = { 'group/routed': ['pc/gpt-6.1-sol:high:fast', 'pa/gpt-6.1-sol:low+high', 'pb/gpt-6.1-sol#acct-1', 'pb/gpt-6.1-sol:FAST#acct-2'], 'group/colon': ['or/deepseek-r1:custom', 'x/deepseek-r1:custom'],
+    'group/own-high': ['pa/m:high', 'pb/m'], 'group/mixed': ['pa/m:high', 'pb/m:beta'] };
   const names = sameNames({ ids: [...Object.keys(groups), 'pa/m:high', 'pa/m'], groups });
   assert.equal(names['group/routed'], 'gpt-6.1-sol');
-  assert.equal(names['group/colon'], 'deepseek-r1:free', 'a last part that is no level or fast is the model\'s own');
+  assert.equal(names['group/colon'], 'deepseek-r1:custom', 'a last part that is no level or fast is the model\'s own');
   assert.equal(names['pa/m:high'], 'm:high', 'listed as it is: a model of its own, not m at high effort');
   assert.equal(names['group/own-high'], undefined, 'pa/m:high is that model, pb/m another');
   assert.equal(names['group/mixed'], undefined);
   // Declarations are of the model, whatever the member carries.
   assert.equal(sameNames({ ids: ['group/g'], groups: { 'group/g': ['a/x:fast', 'b/y:high#acct'] }, same: { 'a/x': 'N', 'b/y': 'N' } })['group/g'], 'N');
+});
+
+test('a free-tier copy (-free, :free) is its base model; a declaration and what is not that suffix are left as they are', () => {
+  const ids = ['opencode-zen/deepseek-v4.1-flash-free', 'opencode-go/deepseek-v4.1-flash:free', 'rig/opencode-zen/deepseek-v4.1-flash-FREE', 'deepseek-v4.1-flash-free', 'auto/deepseek-v4.1-flash-free', 'opencode-go/deepseek-v4.1-flash'];
+  assert.deepEqual(sameNames({ ids }), {
+    'opencode-zen/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash:free': 'deepseek-v4.1-flash', 'rig/opencode-zen/deepseek-v4.1-flash-FREE': 'opencode-zen/deepseek-v4.1-flash',
+    'deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'auto/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash': 'deepseek-v4.1-flash' });
+  // Only that suffix, once: no other trailing part is taken off.
+  const others = ['a/m-mini', 'a/m-pro', 'a/m-flash', 'a/m-highspeed', 'a/m-thinking', 'a/m-v2', 'a/m:custom', 'a/m-free-model', 'a/free', 'a/my-free-model', 'a/m-free-free', 'a/m-freedom'];
+  assert.deepEqual(sameNames({ ids: others }), { 'a/m-mini': 'm-mini', 'a/m-pro': 'm-pro', 'a/m-flash': 'm-flash', 'a/m-highspeed': 'm-highspeed', 'a/m-thinking': 'm-thinking', 'a/m-v2': 'm-v2', 'a/m:custom': 'm:custom',
+    'a/m-free-model': 'm-free-model', 'a/free': 'free', 'a/my-free-model': 'my-free-model', 'a/m-free-free': 'm-free', 'a/m-freedom': 'm-freedom' });
+  // Nothing is left of the model: the ID stays as it is.
+  const bare = ['a/-free', 'a/:free', 'a/foo--free', 'a/foo:-free', 'a/foo-:free', 'a/foo -free', 'a/foo/:free', 'x', 'a/b/-free'];
+  assert.deepEqual(sameNames({ ids: bare }), { 'a/-free': '-free', 'a/:free': ':free', 'a/foo--free': 'foo--free', 'a/foo:-free': 'foo:-free', 'a/foo-:free': 'foo-:free', 'a/foo -free': 'foo -free', 'a/foo/:free': 'foo/:free', 'a/b/-free': 'b/-free' });
+  // A declaration of the ID asked is over the suffix, which is taken off only when nothing was declared.
+  const same = { 'opencode-zen/deepseek-v4.1-flash-free': 'DeepSeek V4.1 Flash (free)', 'opencode-go/deepseek-v4.1-flash:free': 'deepseek-v4.1-flash:free' };
+  assert.deepEqual(sameNames({ ids, same })['opencode-zen/deepseek-v4.1-flash-free'], 'DeepSeek V4.1 Flash (free)');
+  assert.deepEqual(sameNames({ ids, same })['opencode-go/deepseek-v4.1-flash:free'], 'deepseek-v4.1-flash:free', 'a declared name is taken as written, not stripped');
+  // What the user wrote is over all of it, also a free copy written as its own name (not merged).
+  assert.deepEqual(withWritten(sameNames({ ids }), { 'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash-free' })['opencode-zen/deepseek-v4.1-flash-free'], undefined);
+});
+
+test('a group made by hand of a free copy and a paid one is one model', () => {
+  const groups = { 'group/ds-flash': ['opencode-zen/deepseek-v4.1-flash-free', 'workbuddy/deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash:free'],
+    'group/ds-rig': ['rig/opencode-zen/deepseek-v4.1-flash-free', 'opencode-go/deepseek-v4.1-flash'], 'group/ds-pro': ['opencode-zen/deepseek-v4.1-flash-free', 'opencode-go/deepseek-v4.1-pro'] };
+  const names = sameNames({ ids: Object.keys(groups), groups });
+  assert.equal(names['group/ds-flash'], 'deepseek-v4.1-flash');
+  assert.equal(names['group/ds-rig'], undefined, 'a peer Magpie\'s model keeps its provider until declared');
+  assert.equal(names['group/ds-pro'], undefined, 'another model');
+  assert.equal(sameNames({ ids: Object.keys(groups), groups, same: { 'rig/opencode-zen/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash' } })['group/ds-rig'], 'deepseek-v4.1-flash');
+  assert.equal(withWritten(names, { 'group/ds-flash': 'group/ds-flash' })['group/ds-flash'], undefined, 'written as its own name: not merged');
 });
 
 test('nested groups are taken apart to the end; a group that holds itself, directly or through others, has no name', () => {

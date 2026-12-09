@@ -13,7 +13,7 @@
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
+import { aggregateLeaderboard, canonicalModelName, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
@@ -57,7 +57,7 @@ function roleTotals(sources, role, { from, to, prices }) {
 const rowsOfLending = body => ({
   incomplete: body.incomplete === true,
   rows: (body.rows ?? []).filter(row => Array.isArray(row) && [0, 1, 2].includes(row[1])).map(row => ({
-    start: row[0], role: row[1], model: body.models?.[row[4]] ?? 'unknown', input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8], turns: row[9] })),
+    start: row[0], role: row[1], model: canonicalModelName(body.models?.[row[4]] ?? 'unknown'), input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8], turns: row[9] })),
 });
 
 function aggregate(records, authors, from, to, bucketOf) {

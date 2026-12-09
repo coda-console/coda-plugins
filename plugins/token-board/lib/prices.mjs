@@ -3,7 +3,7 @@
 // 价格表 `{ "<键>": [input, output, cacheRead, cacheWrite] }`，单位是每百万 Token 的美元；键是 LiteLLM 的键（`claude-opus-5-5`、`gemini/gemini-4-neon`）。
 // 价格记录（协议 token-board/usage@1 的 record: 'prices'）是各台按榜单上出现过的型号名查出来的一小份：`models` 的键是型号名（lib/usage.mjs 的 modelName）。
 
-import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, LENDING_SYNC_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readLendingRecord, readTodayRecord, readUsageRecord } from './usage.mjs';
+import { DAY_ARCHIVE_KIND, KIMI_K31_PRO, LENDING_SYNC_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, USAGE_RECORD_KIND, canonicalModelName, modelName, readArchiveRecord, readLendingRecord, readTodayRecord, readUsageRecord, stripFreeSuffix } from './usage.mjs';
 
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
 export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
@@ -156,6 +156,12 @@ const MODEL_ALIASES = {
  * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。
  */
 export function resolvePrice(name, table, providers = OFFICIAL_PROVIDERS) {
+  // `-free`／`:free` 的请求按基础型号的公开费率计价：先按归并名查，基础型号没有报价时才回到原名（表里本来就有的那一条）。
+  if (stripFreeSuffix(name) !== name) return resolveAs(canonicalModelName(name), table, providers) ?? resolveAs(name, table, providers);
+  return resolveAs(name, table, providers);
+}
+
+function resolveAs(name, table, providers) {
   // K3.1 Pro 的归并名也是 Moonshot 的报价键，缺价时不借用其他厂商的同名报价。
   if (name === KIMI_K31_PRO) return Object.hasOwn(table, name) ? table[name] : null;
   return lookup(name, table, providers)
@@ -174,7 +180,7 @@ export function usedModels(records) {
   const note = (name, tokens) => used.set(name, (used.get(name) ?? 0) + tokens);
   for (const record of records) {
     if (record.record === 'lending') {
-      for (const row of record.body?.rows ?? []) note(record.body.models?.[row[4]] ?? 'unknown', row[5] + row[6] + row[7] + row[8]);
+      for (const row of record.body?.rows ?? []) note(canonicalModelName(record.body.models?.[row[4]] ?? 'unknown'), row[5] + row[6] + row[7] + row[8]);
       continue;
     }
     if (record.kind === LENDING_SYNC_KIND) {
@@ -216,6 +222,9 @@ export function mergePrices(records) {
     for (const [name, price] of Object.entries(models)) {
       // 已发布的旧价格记录仍可能以原请求 ID 为键。
       const key = canonicalModelName(name), canonical = key === name, old = best.get(key);
+      // 未升级的机器可能把 `x:free`／`x-free` 的零价（转售商的免费条目）发在非规范键下：它不能凭较新的时间盖掉基础型号的正常报价，也不能给没有报价的基础型号造出假 $0。
+      // 规范键本身的零价（如官方免费型号 `zai/glm-4.5-flash`）照旧保留。
+      if (!canonical && price[0] === 0 && price[1] === 0) continue;
       if (!old || priority > old.priority || (priority === old.priority && (at > old.at || (at === old.at && canonical && !old.canonical)))) {
         best.set(key, { priority, at, canonical, price });
       }
