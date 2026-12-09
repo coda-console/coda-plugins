@@ -3,6 +3,7 @@
 import { appendFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { detailsBlock } from './details.mjs';
 
 // A value the process gave as JSON (an object, or a step's outputs); none or unreadable is the fallback.
 export const json = (name, fallback = null) => { try { return JSON.parse(process.env[name] || 'null') ?? fallback; } catch { return fallback; } };
@@ -54,11 +55,12 @@ export async function baseOf(url, targetBranch = '') {
 // PR 生命流程写回 PR 正文的放行记录（release.mjs）。标记带本运行的 ID：作者正文里（比如代码围栏中的文档示例）出现的通用写法
 // `<!-- coda:review-override -->` 或别的运行的标记都不是它，绝不替换；本运行的标记已在就原地替换那一段（重试、再次放行），没有就接在作者原文后面。
 export const overrideMarkers = runId => [`<!-- coda:review-override:${runId} -->`, `<!-- /coda:review-override:${runId} -->`];
-export const overrideRecord = ({ runId, head, reworks, openList, reason }) => {
+// 主 Agent 的意见在前；未关闭的必须修（openCount 条，清单 openList）冗长，收进默认收起的顶层 <details>，没有就不写。reason 由调用方先收束未闭合的围栏。
+export const overrideRecord = ({ runId, head, reworks, openCount, openList, reason }) => {
   const [open, close] = overrideMarkers(runId);
-  return [open, '### ⚠ 评审要求修改 · 主 Agent 带问题放行',
-    `- **被评提交**：\`${head}\``, `- **已返工**：${reworks} 轮`, `- **未关闭的必须修**：\n${openList.trim() || '（没有列出）'}`,
-    `- **主 Agent 的放行理由**：\n${reason.split(/\r?\n/).map(line => `> ${line}`).join('\n')}`, close].join('\n');
+  return [open, '### ⚠ 评审要求修改 · 主 Agent 带问题放行', `- **被评提交**：\`${head}\``, `- **已返工**：${reworks} 轮`, '',
+    `**主 Agent 的意见**：\n${reason.split(/\r?\n/).map(line => `> ${line}`).join('\n')}`,
+    ...Number(openCount) > 0 ? ['', detailsBlock(`未关闭的必须修（${Number(openCount)} 条）`, openList.trim())] : [], close].join('\n');
 };
 export const withOverrideRecord = (body, block, runId) => {
   const [open, close] = overrideMarkers(runId), text = String(body ?? ''), start = text.indexOf(open), end = start >= 0 ? text.indexOf(close, start) : -1;
