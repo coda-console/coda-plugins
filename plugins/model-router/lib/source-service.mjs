@@ -80,12 +80,16 @@ export class SourceService {
   list() { return this.store.list().map(source => this.entry(source)); }
 
   // 配置不合规则抛 TypeError；落盘后发布记录，发布失败时配置已存下，下次启动会补发。
-  save(config, key) {
+  save(config, key) { return this.saveDetail(config, key).then(({ entry }) => entry); }
+
+  // 同 save，另回 created（在串行区里、落盘前判定，并发保存不会都当成新建）。落盘之后（发布记录时）的任何失败都抛 persisted: true 的普通 Error：配置已经存下。
+  saveDetail(config, key) {
     return this.exclusive(async () => {
+      const created = !this.store.has(config?.id);
       const saved = this.store.save(config, key);
       this.errors.delete(saved.id);
-      await this.publish(saved.id);
-      return this.entry(saved);
+      try { await this.publish(saved.id); } catch (error) { throw Object.assign(new Error(message(error)), { persisted: true }); }
+      return { created, entry: this.entry(saved) };
     });
   }
 
