@@ -122,8 +122,16 @@ console.log(found);`);
     Object.assign(files, { prs: read('prs'), parents: read('parents') });
     const outputs = Object.fromEntries([...readFileSync(env.GITHUB_OUTPUT, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
     carried[action] = outputs;
+    // 照流程定义接线：hook-next 要同步本机托管克隆（sync）时，fast-forward-repo 答 localSync（默认 up-to-date）、sync-done 记下后再回到 hook-next；
+    // localSync 设为 null 时不代答，原样交给用例自己走 sync-local。
+    if (action === 'hook-next' && outputs.route === 'sync' && localSync) {
+      run('sync-done', { MEMBER: outputs.member, ...localSync });
+      return run('hook-next', extra, expected);
+    }
     return { ...result, outputs };
   };
+  let localSync = { RESULT: 'up-to-date' };
+  const answerSync = value => { localSync = value; };
   const answer = (action, value, extra = {}) => run(action, { RESPONSE: JSON.stringify(value), ...extra }).outputs;
   const ledger = () => JSON.parse(readFileSync(join(artifacts, 'deliver.json'), 'utf8'));
   const calls = () => readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
@@ -142,7 +150,7 @@ console.log(found);`);
     return run('sign-card').outputs;
   };
   run('init', { TITLE: '跨仓需求', GOAL: '目标' });
-  return { root, artifacts, files, env, run, answer, ledger, calls, add, discover, register, sign };
+  return { root, artifacts, files, env, run, answer, ledger, calls, add, discover, register, sign, answerSync };
 }
 
 // —— 1. 环境发现与非环境降级 ——
@@ -497,6 +505,57 @@ test('合并前发现 PR 被接管：写明冲突运行并停下，不取消也�
   const stopped = f.run('merge', {}, 1);
   assert.match(stopped.stderr, /coda:\/\/workflow-runs\/pr-run-2/);
   assert.ok(!f.calls().some(c => c[0] === 'gh' && c[2] === 'merge'));
+});
+
+test('合并且落点核对通过后才请宿主同步本机托管克隆：按成员带项目、目标分支、合并提交与仓库，每个成员一次；skipped、failed 与这一步出错都记进台账与交付结果，照常跑完挂点与后续仓', t => {
+  const { f, a, b } = approvedTwo(t);
+  f.answerSync(null);
+  assert.equal(f.run('merge').outputs.route, 'hooks');
+  const sync = f.run('hook-next').outputs;
+  assert.deepEqual({ ...sync, only: undefined, expected: undefined, inputs: undefined, hook: undefined },
+    { route: 'sync', member: a.runId, project: 'p-coda', branch: 'main', commit: sha('m1'), repo: 'github.com/acme/coda', only: undefined, expected: undefined, inputs: undefined, hook: undefined });
+  assert.equal(f.run('hook-next').outputs.route, 'sync', '没记下结果前重放仍去同步');
+  f.run('sync-done', { MEMBER: a.runId, RESULT: 'skipped', REASON: '本机克隆不在默认分支' });
+  assert.deepEqual({ ...f.ledger().members[0].localSync, at: undefined }, { result: 'skipped', reason: '本机克隆不在默认分支', before: '', after: '', at: undefined });
+  assert.equal(f.run('hook-next').outputs.route, 'run', '跳过不挡本仓的合并后流程');
+  f.run('hook-done', { RUNS: JSON.stringify([{ workflow: 'deploy', runId: 'child-1', state: 'succeeded' }]) });
+  assert.equal(f.run('hook-next').outputs.route, 'merge', '同步只做一次，挂点做完进下一仓');
+  // 第二仓在别的项目、别的仓库：带它自己的项目与仓库；fast-forward-repo 这一步出错（错误边界，没有 RESULT）记为 failed，原因取节点历史。
+  assert.equal(f.run('merge').outputs.route, 'hooks');
+  const second = f.run('hook-next').outputs;
+  assert.deepEqual([second.route, second.member, second.project, second.branch, second.commit, second.repo], ['sync', b.runId, 'p-ui', 'main', f.ledger().members[1].merge.oid, 'github.com/acme/ui']);
+  f.files.history['sync-local'] = [{ executionId: 'e1', error: 'unknown action fast-forward-repo' }];
+  f.run('sync-done', { MEMBER: b.runId });
+  assert.deepEqual([f.ledger().members[1].localSync.result, f.ledger().members[1].localSync.reason], ['failed', '同步这一步出错：unknown action fast-forward-repo']);
+  assert.equal(f.run('hook-next').outputs.route, 'run');
+  // 交付结果保留每仓的合并提交，并写明本机同步结果。
+  const summary = f.run('summary').outputs.text;
+  assert.match(summary, /coda\*\* https:\/\/github\.com\/acme\/coda\/pull\/1 → (m1){20}\n  - 本机托管克隆：skipped（本机克隆不在默认分支）/);
+  assert.match(summary, /\n  - 本机托管克隆：failed（同步这一步出错：unknown action fast-forward-repo）/);
+});
+
+test('本机同步的触发边界：只入队还没合并、落点对账没解决都不同步；已合并重入与人工对账放行后才同步', t => {
+  // 进了合并队列：停在对账，hook-next 只会回到合并，不同步。
+  const q = approvedTwo(t); q.f.answerSync(null);
+  assert.equal(q.f.run('merge', { GH_MERGE: 'queue' }).outputs.route, 'reconcile');
+  assert.equal(q.f.run('hook-next').outputs.route, 'merge');
+  assert.equal(q.f.ledger().members[0].localSync, undefined);
+  // 之后 GitHub 合并了（已合并重入）：严格对账补记后才同步，带真实合并提交。
+  Object.assign(q.f.files.prs[q.a.pr.url], { state: 'MERGED', mergeQueueEntry: null, mergeCommit: { oid: sha('7') } });
+  q.f.files.parents[sha('7')] = sha('b');
+  q.f.answer('reconcile', { choice: 'retry' });
+  assert.equal(q.f.run('merge').outputs.route, 'hooks');
+  assert.deepEqual([q.f.run('hook-next').outputs.route, q.f.run('hook-next').outputs.commit], ['sync', sha('7')]);
+  // 落点漂移：保留合并提交停在对账，不同步；人工确认放行后才同步。
+  const d = approvedTwo(t); d.f.answerSync(null);
+  d.f.files.parents[sha('m1')] = sha('e');
+  assert.equal(d.f.run('merge').outputs.route, 'reconcile');
+  assert.equal(d.f.run('hook-next').outputs.route, 'merge');
+  assert.equal(d.f.ledger().members[0].localSync, undefined);
+  d.f.answer('reconcile', { choice: 'retry' });
+  assert.equal(d.f.run('merge').outputs.route, 'hooks');
+  const released = d.f.run('hook-next').outputs;
+  assert.deepEqual([released.route, released.project, released.branch, released.commit, released.repo], ['sync', 'p-coda', 'main', sha('m1'), 'github.com/acme/coda']);
 });
 
 // —— 5. 写 merging 后崩溃的对账 ——

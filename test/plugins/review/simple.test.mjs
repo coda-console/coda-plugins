@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
+import { checkLocalSync } from '../../helpers/local-sync.mjs';
 
 const script = fileURLToPath(new URL('../../../plugins/review/scripts/simple.mjs', import.meta.url));
 const workflow = readFileSync(new URL('../../../plugins/review/.coda/workflows/simple.bpmn', import.meta.url), 'utf8');
@@ -241,13 +242,40 @@ test('检查没过交回主 Agent 并写明运行；合并冲突交回，其余�
   f.run('push', { REPORT: JSON.stringify({ note: '汇报' }) }); f.run('pr', { DEVICES: 'false' });
   f.run('failed', { STEP: 'GitHub 检查', LINES: '\n  - ci：没通过' });
   assert.equal(f.run('problem').text, `GitHub 检查没通过，提交 ${head}。运行：coda://workflow-runs/run-1，用 workflow_status 查看「GitHub 检查」调用的流程、失败的步骤和日志，查明原因修好。\n- ci：没通过`);
-  assert.deepEqual(f.run('merge', { METHOD: 'squash' }), { route: 'merged', commit: 'f'.repeat(40) });
+  assert.deepEqual(f.run('merge', { METHOD: 'squash' }), { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/acme/app' });
   const merged = f.calls().find(c => c.args[1] === 'merge');
   assert.deepEqual(merged.args, ['pr', 'merge', 'https://github.com/acme/app/pull/7', '--repo', 'github.com/acme/app', '--squash', '--match-head-commit', head, '--delete-branch']);
   const conflict = f.run('merge', { MERGE_EXIT: '1', GH_STATE: 'OPEN', GH_MERGEABLE: 'CONFLICTING' });
   assert.equal(conflict.route, 'conflict');
   assert.match(f.run('problem').text, /与目标分支 main 有冲突[\s\S]*合入分支 agent\/work/);
   f.run('merge', { MERGE_EXIT: '1', GH_STATE: 'OPEN', GH_MERGEABLE: 'MERGEABLE' }, 1);
+});
+
+test('合并后交给 fast-forward-repo 的是 PR 真实的目标分支（不写死 main）、合并提交与 host/owner/name；已合并重入也一样', t => {
+  const f = fixture(t);
+  f.git('push', '-q', 'origin', 'main:refs/heads/release');
+  f.git('switch', '-q', '-c', 'agent/work'); f.commit('one', '改动');
+  f.run('push', { BASE: 'release', REPORT: JSON.stringify({ note: '汇报' }) }); f.run('pr', { DEVICES: 'false' });
+  assert.equal(f.state().base, 'release');
+  const expected = { route: 'merged', commit: '9'.repeat(40), branch: 'release', repo: 'github.com/acme/app' };
+  assert.deepEqual(f.run('merge', { METHOD: 'squash', GH_MERGE_OID: '9'.repeat(40) }), expected);
+  assert.deepEqual(f.run('merge', { METHOD: 'squash', GH_STATE: 'MERGED', GH_MERGE_OID: '9'.repeat(40) }), expected, '已合并重入');
+  assert.equal(f.calls().filter(c => c.args[1] === 'merge').length, 1);
+});
+
+test('简易开发与反思开发：确认合并后接 fast-forward-repo（协议 6.53.0 校验通过），本机同步跳过、失败或出错都照常走完合并后的流程并写进 localSync', async () => {
+  for (const name of ['simple', 'develop-reflect']) {
+    const xml = readFileSync(new URL(`../../../plugins/review/.coda/workflows/${name}.bpmn`, import.meta.url), 'utf8');
+    const { nodes, elements } = await checkLocalSync(xml, name, { from: 'merged', next: 'after-merged' });
+    // 冲突不同步；同步后（含 skipped、failed）没勾合并后流程就到 done-none，照样交出 PR 与合并提交。
+    const route = (id, context) => {
+      const flows = elements.filter(e => e.sourceRef === nodes[id]);
+      return (flows.find(e => e.conditionExpression && evaluate(e.conditionExpression.body.slice(1), context).value) ?? nodes[id].default).targetRef.id;
+    };
+    assert.equal(route('merged', { merge: { route: 'conflict' } }), 'problem', name);
+    assert.equal(route('merged', { merge: { route: 'merged' } }), 'sync-local', name);
+    for (const result of ['skipped', 'failed']) assert.equal(route('after-merged', { 'sync-local': { result }, approval: { only: '[]' } }), 'done-none', `${name} ${result}`);
+  }
 });
 
 test('简易开发的流程定义：开启时什么都不必选，第一张任务不叫醒主 Agent，修改后复评，不论第几轮都交回主 Agent 原卡（没有三轮用户卡），带问题放行必须附言', async () => {
@@ -323,7 +351,7 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   for (const [chose, target] of [[{ changed: true }, 'acceptance-changed'], [{ changed: false }, 'device']]) assert.equal(route('after-preview', { preview: { chose } }), target);
   for (const [passed, delivery, target] of [[false, '', 'github-feedback'], [true, '', 'joiners'], [false, 'deliver-1', 'github-feedback'], [true, 'deliver-1', 'ready']])
     assert.equal(route('github-how', { 'github-checks': { passed }, inputs: { delivery }, github: { event: {} } }), target);
-  for (const [value, target] of [['conflict', 'problem'], ['merged', 'after-merged']]) assert.equal(route('merged', { merge: { route: value } }), target);
+  for (const [value, target] of [['conflict', 'problem'], ['merged', 'sync-local']]) assert.equal(route('merged', { merge: { route: value } }), target);
   // 批准卡：勾选项是项目在这个提交上加入挂点 merged 的流程，卡上只有数据。
   assert.deepEqual(params('joiners'), { hook: 'merged', commit: '=pr.head' });
   assert.equal(nodes['joiners-approve'].targetRef.id, 'approve');
@@ -734,7 +762,7 @@ test('独立运行遇到 PR 已合并：仓库、编号、目标分支、提交�
   const f = fixture(t);
   f.git('switch', '-q', '-c', 'agent/work'); const head = f.commit('one', '改动');
   f.run('push', { REPORT }); f.run('pr', { DEVICES: 'false' });
-  assert.deepEqual(f.run('merge', { METHOD: 'squash', GH_STATE: 'MERGED' }), { route: 'merged', commit: 'f'.repeat(40) });
+  assert.deepEqual(f.run('merge', { METHOD: 'squash', GH_STATE: 'MERGED' }), { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/acme/app' });
   for (const [extra, said] of [[{ GH_HEAD: '3'.repeat(40) }, new RegExp(`应是 github\\.com/acme/app#7、目标分支 main、提交 ${head}.*提交 3{40}`)], [{ GH_BASE: 'release' }, /目标分支 release/],
     [{ GH_NUMBER: '9' }, /编号 9/], [{ GH_URL: 'https://github.com/acme/other/pull/7' }, /仓库 /], [{ GH_MERGE_OID: '' }, /没有合并提交/]]) {
     assert.deepEqual(f.run('merge', { METHOD: 'squash', GH_STATE: 'MERGED', ...extra }, 1), {}, JSON.stringify(extra));
@@ -902,7 +930,7 @@ test('独立合并在写入之前先核对 PR：目标分支、提交、仓库�
     assert.equal(writes(), 0, `${JSON.stringify(extra)}：写入前拒绝`);
   }
   // 已经合并的：不再合并，只读核对。
-  assert.deepEqual(f.run('merge', { GH_STATE: 'MERGED' }), { route: 'merged', commit: 'f'.repeat(40) });
+  assert.deepEqual(f.run('merge', { GH_STATE: 'MERGED' }), { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/acme/app' });
   assert.equal(writes(), 0);
   // 对得上的才合并；合并的瞬间 PR 的提交变了，合并后复核仍报错停止。
   f.run('merge', { METHOD: 'squash', GH_AFTER_HEAD: '5'.repeat(40) }, 1);

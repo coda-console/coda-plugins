@@ -244,6 +244,8 @@ switch (action) {
   case 'merge': {
     // The run's own branch goes with the merge; --repo keeps gh off the local branches of the step's checkout.
     const url = new URL(state.pr), repo = `${url.host}/${url.pathname.split('/').slice(1, 3).join('/')}`;
+    // Merged: the next step (fast-forward-repo) is given the confirmed target branch, merge commit and repository (host/owner/name).
+    const merged = commit => { output('route', 'merged'); output('commit', commit); output('branch', state.base); output('repo', repo); };
     const method = ['merge', 'rebase', 'squash'].includes(env.METHOD) ? env.METHOD : 'squash';
     // Before anything is written: merged already, it is read as merged; open, it is the one asked for, or it is left alone.
     const expect = { url: state.pr, base: state.base, head: state.head }, fields = 'state,mergeable,mergeCommit,number,url,baseRefName,headRefOid';
@@ -251,7 +253,7 @@ switch (action) {
     if (before.state === 'MERGED') {
       const wrong = mergedProblem(before, expect);
       if (wrong) fail(wrong);
-      output('route', 'merged'); output('commit', before.mergeCommit.oid); break;
+      merged(before.mergeCommit.oid); break;
     }
     if (before.state !== 'OPEN') fail(`PR ${state.pr} 是 ${before.state}，没有合并`);
     const off = mismatches(before, expect);
@@ -262,7 +264,7 @@ switch (action) {
     if (now.state === 'MERGED') {
       const wrong = mergedProblem(now, expect);
       if (wrong) fail(wrong);
-      output('route', 'merged'); output('commit', now.mergeCommit.oid); break;
+      merged(now.mergeCommit.oid); break;
     }
     if (now.state === 'OPEN' && now.mergeable === 'CONFLICTING') {
       ask(state, `PR ${state.pr} 与目标分支 ${state.base} 有冲突，没有合并。把最新的 ${state.base} 合入分支 ${env.BRANCH}，解决冲突、跑相关检查后提交；之后重跑项目检查、合并前检查，再请用户批准。`);

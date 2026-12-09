@@ -973,7 +973,7 @@ async function host(f, inputs, message, answers) {
 }
 
 // 契约开发的需求：一块、提交验收、门禁与整体评审都在当前 head 上，自动合并；hooks 是契约的白名单，joiners 是 head 上挂点 merged 的加入者。
-async function autoRun(t, hooks, joiners) {
+async function autoRun(t, hooks, joiners, sync = { result: 'fast-forwarded', before: 'a'.repeat(40), after: 'f'.repeat(40) }) {
   const f = fixture(t);
   const contract = JSON.stringify({ required: ['one'], allowed: ['one'], approved: { skeleton: {} }, hooks });
   const progress = [{ choice: 'piece', note: '块一\n做第一块' }, { choice: 'submit', note: '做了什么\n- 输入框能输入\n需要你知道：无', options: { again: false, escalate: false } }];
@@ -985,6 +985,7 @@ async function autoRun(t, hooks, joiners) {
     'overall-call': () => { reviews.push(f.state().head); return { decision: 'APPROVE', line: '评审通过', report: '评审原文', findings: '[]', head: f.state().head }; },
     joiners: () => ({ list: joiners }),
     'run-merged': () => ({ runs: hooks.map(id => ({ workflow: id, runId: `r-${id}`, state: 'succeeded' })) }),
+    'sync-local': () => sync,
   });
   return { f, contract, reviews, ...run };
 }
@@ -1014,13 +1015,31 @@ test('假宿主走一遍契约开发加自动合并加空白名单：同样不�
   const { nodes, values } = await definition();
   const { f, visited, cards, context, end } = await autoRun(t, [], [{ id: 'lint', name: '代码检查', default: true }]);
   assert.ok(!visited.includes('approve') && !cards.some(c => c.step === 'approve'), '不出批准卡');
-  assert.deepEqual(visited.slice(visited.indexOf('approval-result')), ['approval-result', 'after-approval', 'merge', 'after-merge', 'merged-choice'], '合并后直接判定没有要跑的');
+  assert.deepEqual(visited.slice(visited.indexOf('approval-result')), ['approval-result', 'after-approval', 'merge', 'after-merge', 'sync-local', 'merged-choice'], '合并后同步本机托管克隆，再直接判定没有要跑的');
   assert.deepEqual([context['approval-result'].route, context['approval-result'].only], ['merge', '[]'], '默认勾选的 lint 也不跑');
   assert.equal(end, 'done-none');
   assert.ok(!visited.includes('run-merged'));
   assert.ok(f.calls().some(c => c.args[1] === 'merge'), '照常合并');
   assert.equal(values(nodes['done-none']).find(v => v.name === 'afterMerge').value, '没有运行合并后的流程，没有什么要再等的');
   assert.equal(nodes['done-none'].status, '已完成，没有要跑的合并后流程');
+});
+
+test('假宿主走契约开发自动合并：fast-forward-repo 拿到合并步骤交出的目标分支、合并提交与仓库；本机同步 skipped 或 failed 时照常跑完合并后的流程，结束仍交出合并提交并写明同步结果', async t => {
+  const { nodes, values, params, elements } = await definition();
+  assert.equal(nodes['sync-local'].action, 'fast-forward-repo');
+  for (const sync of [{ result: 'skipped', reason: '本机克隆不在默认分支' }, { result: 'failed', reason: 'fetch 失败' }]) {
+    const { f, visited, context, end } = await autoRun(t, ['deploy'], [{ id: 'deploy', name: '部署', default: false }], sync);
+    assert.deepEqual(visited.slice(visited.indexOf('merge')), ['merge', 'after-merge', 'sync-local', 'merged-choice', 'fill-choice', 'merged-inputs', 'left', 'run-merged', 'after-run'], sync.result);
+    assert.equal(end, 'done', sync.result);
+    assert.deepEqual(Object.fromEntries(Object.entries(params('sync-local')).map(([k, v]) => [k, evaluateTyped(v.slice(1), context)])),
+      { branch: 'main', commit: 'f'.repeat(40), repo: 'github.com/example/fixture' });
+    assert.ok(f.calls().some(c => c.args[1] === 'merge'));
+    const out = name => evaluateTyped(values(nodes[end]).find(v => v.name === name).value.slice(1), context);
+    assert.deepEqual([out('commit'), out('afterMerge'), out('localSync')], ['f'.repeat(40), '合并后的流程已全部结束，不用再等：部署：成功', `本机托管克隆：${sync.result}（${sync.reason}）`]);
+  }
+  // 这一步出错走错误边界，同样回到合并后的流程。
+  const broke = elements.find(e => e.$type === 'bpmn:BoundaryEvent' && e.attachedToRef === nodes['sync-local']);
+  assert.equal(elements.find(e => e.sourceRef === broke).targetRef.id, 'merged-choice');
 });
 
 test('契约开发不记目标分支的提交：流程里没传 CONTRACT 的步骤（GitHub 检查、检查失败出口）也不核对版本、不作废', t => {

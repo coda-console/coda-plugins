@@ -668,6 +668,18 @@ switch (action) {
     if (ledger.state === 'signing' && member && !member.merge) { output('route', env.DEVICES === 'true' ? 'acceptance' : 'sign'); break; }
     if (!member) { ledger.state = 'done'; save(ledger); output('route', 'done'); break; }
     if (!member.merge || member.merge.hold) { output('route', 'merge'); break; }
+    // 落点已核对（或人工对账放行）：先请宿主快进这个成员的本机托管克隆，每个成员一次。结果只记进台账与交付结果，跳过、失败都不影响合并与之后的步骤。
+    // 非环境会话里宿主只许发起项目，别的项目不请求，记为跳过（同合并后流程）。
+    if (!member.localSync && hooksSkipped(ledger, member)) { member.localSync = { result: 'skipped', reason: '非环境会话不同步非发起项目的本机托管克隆', at: now() }; save(ledger); }
+    if (!member.localSync) {
+      output('route', 'sync');
+      output('member', member.id);
+      output('project', member.ready.projectId);
+      output('branch', member.merge.baseRef);
+      output('commit', member.merge.oid);
+      output('repo', member.ready.repo);
+      break;
+    }
     const hook = firstPending(member);
     if (hook) {
       // 这一项正要交给 run-workflows：记下它，失败时认得出是哪一项。
@@ -692,6 +704,15 @@ switch (action) {
     save(ledger);
     // 开了设备验收：下一阶段先验收再签署。
     output('route', !next ? 'done' : env.DEVICES === 'true' ? 'acceptance' : 'sign');
+    break;
+  }
+  // fast-forward-repo 的结果记到 hook-next 给出的成员；从错误边界来的（没有 RESULT）记为 failed，原因取节点历史里的原始错误。
+  case 'sync-done': {
+    const member = byId(ledger, env.MEMBER);
+    if (!member?.merge) stop(`台账里没有已合并的成员 ${env.MEMBER}`);
+    member.localSync = env.RESULT ? { result: env.RESULT, reason: env.REASON ?? '', before: env.BEFORE ?? '', after: env.AFTER ?? '', at: now() }
+      : { result: 'failed', reason: `同步这一步出错：${lastFailure('sync-local').error || '读不到原因'}`, at: now() };
+    save(ledger);
     break;
   }
   // 按 hook-next 给出的 (成员, 挂点) 记成功：同一输入重放只覆盖这一项，不写到下一个还没运行的挂点。
@@ -837,6 +858,7 @@ switch (action) {
   // 全部阶段完成：逐仓 PR、实际合并提交、挂点结果与跳过原因；主 Agent 在各成员「待交付」确认已合并，再做真实环境验证。
   case 'summary': {
     const lines = ledger.members.filter(member => member.merge).map(member => [`- **${member.name}** ${member.ready.pr.url} → ${member.merge.oid}${member.merge.baseDrift ? `（合并时目标分支已从 ${member.ready.checkedBase} 前进到 ${member.merge.firstParent}）` : ''}`,
+      `  - 本机托管克隆：${member.localSync ? `${member.localSync.result}${member.localSync.reason ? `（${member.localSync.reason}）` : ''}` : '没有同步'}`,
       ...hooksSkipped(ledger, member) ? ['  - 合并后流程：非环境会话跳过非发起项目的挂点'] : [],
       ...member.selected.map(hook => `  - ${hook.workflow}：${{ succeeded: '已运行', skipped: `跳过（${hook.reason}）`, failed: '失败', pending: '未运行' }[hook.state]}`),
       `  成员运行 coda://workflow-runs/${member.id}：在它的「待交付」选「确认已合并」（acknowledge-merged）收尾`].join('\n'));

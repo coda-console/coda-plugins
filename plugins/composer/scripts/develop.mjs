@@ -731,8 +731,12 @@ switch (action) {
       output('route', 'conflict');
       break;
     }
+    // 紧随其后的 fast-forward-repo 用：确认合并的目标分支、合并提交与仓库（host/owner/name），宿主据此只快进本机托管克隆的默认分支。
+    const { host, repo } = parsePrUrl(state.pr);
     output('route', 'merged');
     output('commit', commit);
+    output('branch', state.base);
+    output('repo', `${host}/${repo}`);
     break;
   }
   // 提交验收先跟上目标分支（README.md「跟上目标分支」），两端 SHA 在这里固定：需求分支已包含目标分支不动；需求分支是它的祖先就快进；
