@@ -32,7 +32,8 @@ function hosted(env) {
     reportFault: info => service.reportFault(info), close() {} };
 }
 export const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
-// What a source gives for tokens: a lease (`{ tokens, generation, expiresAt }`), or the tokens alone.
+// What a source gives for tokens: a lease (`{ tokens, generation, expiresAt }`, and `instanceId`, whose login they are, null when
+// that cannot be told, from a source whose account may be taken over by another login, as this machine's own may), or the tokens alone.
 export const leased = value => value?.tokens && typeof value.tokens === 'object' ? value : { tokens: value };
 // Whether two choices are the same account: its ID, and the instance of it (an account removed and signed in again is another).
 export const same = (a, b) => a?.id === b?.id && (a?.instanceId ?? null) === (b?.instanceId ?? null);
@@ -43,11 +44,13 @@ export async function signInTokens(request, tokens) {
   if (account?.type !== 'chatgpt' || workspaceRouting?.chatgptAccountId !== tokens.chatgptAccountId) throw new Error('Codex 登录后的账号与所选的不符');
 }
 // Codex's request to renew the tokens it was handed (`account/chatgptAuthTokens/refresh`, its `previousAccountId`), for the account
-// `account` signed in as `accountId` with tokens of `generation`: never answered with another account's.
+// `account` signed in as `accountId` with tokens of `generation`: never answered with another account's, nor with another user's
+// of the same workspace where the source says whose they are, nor at all where it cannot tell.
 export async function renewedTokens(source, { account, accountId, generation }, previousAccountId) {
   if (!account || (previousAccountId && previousAccountId !== accountId)) throw new Error('当前没有 Coda 交给 Codex 的账号');
   const lease = leased(await source.tokens(account.id, { refresh: true, ...(generation ? { rejectedGeneration: generation } : {}) }));
-  if (lease.tokens.chatgptAccountId !== accountId) throw new Error('账号来源给的凭据属于另一个账号');
+  if (lease.tokens.chatgptAccountId !== accountId || lease.instanceId === null || (lease.instanceId !== undefined && lease.instanceId !== account.instanceId))
+    throw new Error('账号来源给的凭据属于另一个账号');
   return { tokens: lease.tokens, generation: lease.generation ?? null };
 }
 // The native entry points that set the model to work: each takes the chosen account first, as a turn does.

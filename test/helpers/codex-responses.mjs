@@ -6,10 +6,12 @@ import { createServer } from 'node:http';
 import { zstdDecompressSync } from 'node:zlib';
 
 // `answers`: what other paths answer (ChatGPT's backend and sign-in, for a CLI signed in to an account), or a function that gives
-// it as it is asked; what is posted to them is kept as `text`.
-export async function fakeResponses(t, models, selectTool = () => undefined, answers = {}) {
-  const requests = [];
+// it as it is asked; what is posted to them is kept as `text`. A model request `refuse` says yes to is answered 401, as one whose
+// access token was rejected. `seen` keeps the method, path and authorization of every request, whatever it is.
+export async function fakeResponses(t, models, selectTool = () => undefined, answers = {}, refuse = () => false) {
+  const requests = [], seen = [];
   const server = createServer(async (req, res) => {
+    seen.push({ method: req.method, path: req.url, authorization: req.headers.authorization });
     if (req.method === 'GET' && req.url === '/v1/models') return res.writeHead(200, { 'content-type': 'application/json' })
       .end(JSON.stringify({ data: models.map(id => ({ id })) }));
     if (Object.hasOwn(answers, req.url)) {
@@ -24,6 +26,8 @@ export async function fakeResponses(t, models, selectTool = () => undefined, ans
     const body = JSON.parse(req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw);
     requests.push({ path: req.url, authorization: req.headers.authorization, body });
     if (req.url !== '/v1/responses') return res.writeHead(404).end();
+    if (refuse(requests.at(-1))) return res.writeHead(401, { 'content-type': 'application/json' })
+      .end(JSON.stringify({ error: { message: 'Your access token was rejected', type: 'invalid_request_error', code: 'token_expired' } }));
     const id = requests.length;
     const call = selectTool(body);
     const item = call ? { type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id,
@@ -44,7 +48,7 @@ export async function fakeResponses(t, models, selectTool = () => undefined, ans
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
-  return { url: 'http://127.0.0.1:' + server.address().port + '/v1', requests };
+  return { url: 'http://127.0.0.1:' + server.address().port + '/v1', requests, seen };
 }
 
 function declarations(tools, path, namespace = '') {

@@ -26,6 +26,7 @@ import { explainCodexError, reportedCodexFailures } from './errors.mjs';
 import { INSTRUCTIONS, codaDeveloperInstructions, instructedCodexThreads, sessionInstructions, settleInstructions, stageInstructions } from './instructions.mjs';
 import { nativeCodex, packagedCatalog, packagedConfig, requireDarwin, sandboxCommand } from './isolated-config.mjs';
 import { checkServers, stdioTools } from './isolated-tools.mjs';
+import { keychainItem } from './keychain.mjs';
 import { isSessionId } from '../lib/isolated-session.mjs';
 import { readLines } from './lines.mjs';
 import { manualCodexApproval } from './manual-mode.mjs';
@@ -92,7 +93,6 @@ env.MODEL_PROVIDER = slot;
 // packaged sessions (a lock in the plugin's state) and within this one (a renewal under way is joined); and what it renewed is
 // written back where it is kept, its tokens alone, only over the very login it was renewed from: a login replaced meanwhile, by
 // another account or by newer tokens, stays, and is what the session goes on with.
-const SECURITY = '/usr/bin/security';
 function ownLogin() {
   const home = host.CODEX_HOME || join(homedir(), '.codex'), file = join(home, 'auth.json');
   const locks = join(host.CODA_PLUGIN_STATE ?? tmpdir(), 'locks');
@@ -110,17 +110,8 @@ function ownLogin() {
         writeFileSync(`${file}.${process.pid}`, text, { mode: 0o600 }); renameSync(`${file}.${process.pid}`, file);
       } };
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const item = ['-s', 'Codex Auth', '-a', `cli|${key()}`];
-    const found = spawnSync(SECURITY, ['find-generic-password', ...item, '-w'], { encoding: 'utf8' });
-    // Only an item that is not there is no login; a keychain locked, denied or not to be asked is said as it is.
-    if (found.status === 44) return null;
-    if (found.status !== 0) throw new Error(`读不了钥匙串里的 Codex 登录（${found.stderr?.trim() || found.error?.message || `退出码 ${found.status}`}）`);
-    // Written back through `security`'s own input, not its command line.
-    return { from: 'keychain', text: found.stdout.replace(/\n$/, ''), write(text) {
-      const written = spawnSync(SECURITY, ['-i'], { encoding: 'utf8',
-        input: `add-generic-password -U ${item.map(part => JSON.stringify(part)).join(' ')} -X ${Buffer.from(text).toString('hex')}\n` });
-      if (written.status !== 0) throw new Error(`续期后的 Codex 登录没能写回钥匙串（${written.stderr.trim() || `退出码 ${written.status}`}）`);
-    } };
+    const item = keychainItem('Codex Auth', `cli|${key()}`), text = item.read();
+    return text === null ? null : { from: 'keychain', text, write: text => item.write(text) };
   }
   const stale = login => login.expires <= Date.now() + 60_000;
   const generationOf = login => sha(login.tokens.accessToken).slice(0, 16);
@@ -155,6 +146,12 @@ function ownLogin() {
   // An API key: the login's own, Codex's (`auth_mode`) or the only one it has, else this host's when there is no login at all.
   const apiKeyOf = given => typeof given?.OPENAI_API_KEY === 'string' && given.OPENAI_API_KEY && (given.auth_mode === 'apikey' || !given.tokens)
     ? given.OPENAI_API_KEY : null;
+  // Whose a ChatGPT login (`current`) kept at `from` is: its account and user, by the user's ID, else their email; null when it
+  // says neither, as nothing then tells one user of its workspace from another.
+  const chatgptOf = (from, current) => {
+    const user = current.userId ? `user:${current.userId}` : current.email ? `email:${current.email}` : null;
+    return user && `${from}:chatgpt:${current.tokens.chatgptAccountId}:${user}`;
+  };
   // The login as it is now: where it is kept and whose it is (a ChatGPT account and user, or a digest of an API key), and for a
   // ChatGPT login the generation of its tokens, so that one changed, replaced or removed between turns is signed in again, or
   // fails, as the next turn begins (a renewal of this session's own is the generation it goes on with); null when there is none.
@@ -164,22 +161,24 @@ function ownLogin() {
     const given = JSON.parse(source.text), apiKey = apiKeyOf(given);
     if (apiKey) return { id: 'own', instanceId: `${source.from}:apiKey:${sha(apiKey)}` };
     const current = authOf(given);
-    return { id: 'own', instanceId: `${source.from}:chatgpt:${current.tokens.chatgptAccountId}:${current.userId ?? ''}`, generation: generationOf(current) };
+    return { id: 'own', instanceId: chatgptOf(source.from, current), generation: generationOf(current) };
   }
-  // Read as a sign-in begins (a login in the keychain may be read only once the owner allows it), and again after a renewal.
+  // Read as a sign-in begins (a login in the keychain may be read only once the owner allows it), and again after a renewal; with
+  // whose they are (`instanceId`, as `selected` says it), as the login may have been replaced by another user's since it was chosen.
   return { selected, missing: '这台机器没有 Codex 登录', async tokens(_, { refresh = false, rejectedGeneration } = {}) {
-    const source = kept();
-    if (!source && host.OPENAI_API_KEY) return { tokens: { apiKey: host.OPENAI_API_KEY } };
+    let source = kept();
+    if (!source && host.OPENAI_API_KEY) return { tokens: { apiKey: host.OPENAI_API_KEY }, instanceId: `env:${sha(host.OPENAI_API_KEY)}` };
     if (!source) throw new Error('这台机器没有 Codex 登录');
     const given = JSON.parse(source.text), apiKey = apiKeyOf(given);
-    if (apiKey) return { tokens: { apiKey } };
+    if (apiKey) return { tokens: { apiKey }, instanceId: `${source.from}:apiKey:${sha(apiKey)}` };
     const due = current => stale(current) || refresh && (!rejectedGeneration || rejectedGeneration === generationOf(current));
     let current = authOf(given);
     if (due(current)) {
       await (renewing ??= renew(due).finally(() => { renewing = null; }));
-      current = authOf(JSON.parse(kept()?.text ?? 'null'));
+      source = kept();
+      current = authOf(JSON.parse(source?.text ?? 'null'));
     }
-    return { tokens: current.tokens, generation: generationOf(current) };
+    return { tokens: current.tokens, generation: generationOf(current), instanceId: chatgptOf(source.from, current) };
   } };
 }
 const accounts = usesAccountBridge(host) ? sourceOf(host) : ownLogin();
@@ -204,7 +203,8 @@ function signIn(connection, { method, params }) {
       state.applied = null;
       if (lease.tokens.apiKey) await request('account/login/start', { type: 'apiKey', apiKey: lease.tokens.apiKey });
       else await signInTokens(request, lease.tokens);
-      Object.assign(state, { applied: selected, accountId: lease.tokens.chatgptAccountId ?? null, generation: lease.generation ?? null });
+      // Whose they are, should the login have been replaced since it was chosen (null when that cannot be told).
+      Object.assign(state, { applied: 'instanceId' in lease ? { ...selected, instanceId: lease.instanceId } : selected, accountId: lease.tokens.chatgptAccountId ?? null, generation: lease.generation ?? null });
     } catch (error) {
       throw new Error(`封装 Codex 没能登录 Codex 账号：${error.message}`);
     }
@@ -273,8 +273,9 @@ listen(line => {
     }
     if (sessionId) opened = sessionId;
   }
+  // A close answered with an error closed it too: codex-acp forgets the session whatever its close met.
   if (message && !message.method && closing.has(message.id)) {
-    if (!message.error && closing.get(message.id) === opened) { tools.release(opened); opened = null; }
+    if (closing.get(message.id) === opened) { tools.release(opened); opened = null; }
     closing.delete(message.id);
   }
   if (message?.params?.update?.sessionUpdate === 'available_commands_update') return;

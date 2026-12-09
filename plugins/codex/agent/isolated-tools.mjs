@@ -82,23 +82,34 @@ export function reverseTools(root, router) {
   });
 }
 
+// How long a stdio MCP server that is stopped has to end, once its input is closed and it is asked to, before it is killed.
+const STOP_GRACE = 2_000;
 // What a host's stdio MCP server inherits of this process's environment, as the MCP SDK has it; its own `env` adds to it.
 const INHERITED = ['HOME', 'LOGNAME', 'PATH', 'SHELL', 'TERM', 'USER'];
 // A stdio MCP server the host gives a packaged session (ACP `McpServerStdio`), run outside Codex's sandbox as the host's own
 // tool, in the session's directory. Its requests of the client are not served (a ping is answered). Once it exits, fails, its
-// pipe breaks, its output ends or it is closed, it is over for good: what waits on it and whatever is sent after fails at once with why.
+// pipe breaks, its output ends or it is closed, it is over for good: what waits on it and whatever is sent after fails at once with why,
+// and the process, if it still runs, is stopped: its input closed and SIGTERM, then SIGKILL once it outlives a grace period.
 async function stdioServer({ name, command, args = [], env = [] }, cwd, signal) {
   const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], env: {
     ...Object.fromEntries(INHERITED.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])),
     ...Object.fromEntries(env.map(variable => [variable.name, variable.value])) } });
   const pending = new Map();
-  let next = 0, ended = null;
+  let next = 0, ended = null, stopping = false;
+  const stop = () => {
+    if (stopping || child.exitCode !== null || child.signalCode !== null) return;
+    stopping = true;
+    child.stdin.end();
+    child.kill('SIGTERM');
+    const timer = setTimeout(() => child.kill('SIGKILL'), STOP_GRACE).unref();
+    child.once('exit', () => clearTimeout(timer));
+  };
   const end = error => {
     if (ended) return;
     ended = error;
-    child.kill();
     for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
+    stop();
   };
   const write = message => {
     if (!ended) child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n', error => error && end(new Error(`MCP 服务 ${name} 的管道已断开`)));
@@ -158,14 +169,18 @@ export function checkServers(list) {
 
 // The packaged session's tools: the stdio MCP servers the host gives as a session opens. The openings are one at a time (the
 // entry holds the next until one is answered): each `stage`s a set of its own (checked before anything starts; one that fails
-// to start stops those started before it), which its threads are opened with, their calls staged with it; `settle` keeps it and
+// to start stops those started before it), which its threads are opened with, their calls staged with it, while a thread
+// `restored` meanwhile (the session open, resumed by codex-acp on an app-server restarted for a model service, whatever the
+// opening names) goes on with the set kept, its calls taking effect at once; `settle` keeps it and
 // those calls once the session opened, stopping the set before, or stops it if the opening failed, the set and the calls before
 // untouched (a thread resumed before the opening failed goes on calling the services it had). `release` stops the set kept and forgets
 // the tools of the session that closed, leaving an opening under way its own; `close` stops them all as the process ends.
 export function stdioTools(root) {
   let staged = null, kept = null;
-  const tools = dynamicTools(root, async signal => Promise.all((await (staged ?? kept)?.servers ?? [])
-    .map(async server => ({ server: server.name, tools: await listTools(server.send, signal) }))), commit => staged?.commits.push(commit));
+  const setOf = restored => restored ? kept : staged ?? kept;
+  const tools = dynamicTools(root, async (signal, restored) => Promise.all((await setOf(restored)?.servers ?? [])
+    .map(async server => ({ server: server.name, tools: await listTools(server.send, signal) }))),
+  (commit, restored) => !restored && !!staged?.commits.push(commit));
   function start(list, cwd) {
     checkServers(list);
     const started = [];
@@ -208,18 +223,18 @@ export function stdioTools(root) {
   };
 }
 
-// The schemas of `servers` (`signal` → [{ server, tools }]) as one namespace a server, given on a thread's start and checked
-// against what was given on its resume; and the calls Codex makes of them, sent on to their server. A thread's calls take effect
-// as it opens, unless `defer` takes their commit to make later.
+// The schemas of `servers` (`signal`, and whether the thread is `restored` → [{ server, tools }]) as one namespace a server, given
+// on a thread's start and checked against what was given on its resume; and the calls Codex makes of them, sent on to their
+// server. A thread's calls take effect as it opens, unless `defer` (told whether it is `restored` too) takes their commit to make later.
 export function dynamicTools(root, servers, defer = () => false) {
   const registered = new Map();
   const manifests = join(root, 'tool-manifests');
   mkdirSync(manifests, { recursive: true, mode: 0o700 });
 
-  async function prepare() {
+  async function prepare(restored) {
     const signal = AbortSignal.timeout(10_000);
     const calls = new Map(), specs = [];
-    for (const { server, tools } of await servers(signal)) {
+    for (const { server, tools } of await servers(signal, restored)) {
       if (!tools.length) continue;
       const namespace = server.length <= 59 ? 'coda_' + server : 'codaLong_' + createHash('sha256').update(server).digest('hex').slice(0, 32);
       const sorted = tools.sort((a, b) => a.spec.name.localeCompare(b.spec.name));
@@ -230,10 +245,10 @@ export function dynamicTools(root, servers, defer = () => false) {
   }
 
   return {
-    async thread(params, resume, request) {
+    async thread(params, resume, request, restored = false) {
       // A thread's ID names its manifest: nothing else is read as one.
       if (resume && !isSessionId(params.threadId)) throw new Error('Codex 会话标识无效');
-      const { specs, calls } = await prepare();
+      const { specs, calls } = await prepare(restored);
       if (resume) {
         // The CLI restores the dynamic schemas from its transcript on resume. Require the same
         // negotiated contract before reopening so revoked tools cannot reappear from that transcript.
@@ -243,7 +258,7 @@ export function dynamicTools(root, servers, defer = () => false) {
       const result = await request(resume ? params : { ...params, dynamicTools: specs });
       if (!resume) writeFileSync(join(manifests, result.thread.id + '.json'), JSON.stringify(specs), { mode: 0o600 });
       const commit = () => registered.set(result.thread.id, calls);
-      if (!defer(commit)) commit();
+      if (!defer(commit, restored)) commit();
       return result;
     },
     forget(threadId) { registered.delete(threadId); },

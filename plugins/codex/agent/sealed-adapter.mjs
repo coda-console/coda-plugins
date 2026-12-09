@@ -4,9 +4,12 @@
 // is read-only and never asks, whatever mode codex-acp is in; no slash command, generated title, Skills refresh or host file read
 // to show a change. A runtime gives what is its own with `sealRuntime`: `ready(connection, request)`, awaited before anything but
 // `initialize` is asked of an app-server, `refresh(connection, params)`, which answers the app-server's token renewals, and
-// `opensSignedOut`, whether sessions open and are listed with no account signed in (codex-acp's own check skipped). Fails
-// loudly once the locked adapter changes.
-const runtime = {};
+// `opensSignedOut`, whether sessions open and are listed with no account signed in (codex-acp's own check skipped). A thread is
+// opened with `tools.thread(params, resume, send, restored)`, `restored` when codex-acp resumes a session it has open on the
+// app-server it restarted for a model provider, not for an opening of the host's. Fails loudly once the locked adapter changes.
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const runtime = {}, restoring = new AsyncLocalStorage();
 export const sealRuntime = given => { Object.assign(runtime, given); };
 
 // What the patched adapter calls (the import its source is given).
@@ -26,7 +29,8 @@ export const codaSealed = {
       return { method, params: { ...params, approvalPolicy: 'never', approvalsReviewer: 'user', sandboxPolicy: { type: 'readOnly' } } };
     return request;
   },
-  thread({ method, params }, send) { return runtime.tools.thread(params, method === 'thread/resume', send); },
+  thread({ method, params }, send) { return runtime.tools.thread(params, method === 'thread/resume', send, restoring.getStore() === true); },
+  restoring(work) { return restoring.run(true, work); },
   model(model) {
     if (!runtime.models.has(model)) throw new Error('模型不在锁定的 Codex 模型目录中');
     return model;
@@ -55,6 +59,17 @@ const patches = [
   [`      model: modelId.model,
       reasoning_effort: modelId.effort,`, `      model: codaSealed.model(codaServices.wire(modelId.model)),
       reasoning_effort: modelId.effort,`],
+  [`          await replacement.resumeSession({
+            sessionId: session.sessionId,
+            cwd: session.cwd,
+            additionalDirectories: session.additionalDirectories,
+            mcpServers: session.mcpServers ?? []
+          });`, `          await codaSealed.restoring(() => replacement.resumeSession({
+            sessionId: session.sessionId,
+            cwd: session.cwd,
+            additionalDirectories: session.additionalDirectories,
+            mcpServers: session.mcpServers ?? []
+          }));`],
   ['    const command = this.parseCommand(prompt);', '    const command = null;'],
   ['  async checkAuthorization() {\n', '  async checkAuthorization() {\n    if (codaSealed.opensSignedOut) return;\n'],
   ['  async refreshSkills(cwd, additionalRoots) {\n', '  async refreshSkills(cwd, additionalRoots) {\n    return;\n'],
