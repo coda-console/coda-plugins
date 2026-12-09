@@ -309,10 +309,16 @@ test('块结束回到需求进行中：合进了写上提交和块的运行；�
   const landed = f.reason();
   for (const part of ['块「修好登录跳转」已合进需求分支 req/run-1', `提交 ${'c'.repeat(40)}`, 'coda://workflow-runs/piece-7']) assert.ok(landed.includes(part), part);
   assert.equal(landed, `块「修好登录跳转」已合进需求分支 req/run-1：提交 ${'c'.repeat(40)}，运行 coda://workflow-runs/piece-7。`);
-  f.run('piece-landed', { TITLE: '修好登录跳转', COMMIT: 'c'.repeat(40), PIECE_RUN: 'piece-7', BY: '' });
-  assert.equal(f.reason(), landed, '不是用户定的：写法不变');
-  f.run('piece-landed', { TITLE: '修好登录跳转', COMMIT: 'c'.repeat(40), PIECE_RUN: 'piece-7', BY: 'user' });
-  assert.equal(f.reason(), `${landed}\n这是用户定的：你对这一块的退回已满三次，这次又要退回，用户改成了不退，合进需求分支。`);
+  f.run('piece-landed', { TITLE: '修好登录跳转', COMMIT: 'c'.repeat(40), PIECE_RUN: 'piece-7', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '1' });
+  assert.equal(f.reason(), landed, '评审通过合入：写法不变');
+  assert.deepEqual(f.state().pieceResults['piece-7'], { commit: 'c'.repeat(40), title: '修好登录跳转', overridden: false, reason: '', open: [], returns: 1 });
+  // 带着未关闭的必须修合入（主 Agent 写了放行理由）：记下，并提醒会写进汇总与批准卡、不会自动合并。
+  const open = [{ id: '#1', level: 'must', kind: 'correctness', title: '漏了失败路径', location: 'one:1', detail: '失败时没有退出码', status: 'open' }];
+  f.run('piece-landed', { TITLE: '修好登录跳转', COMMIT: 'c'.repeat(40), PIECE_RUN: 'piece-7', BY: 'agent', PIECE_OVERRIDDEN: 'true',
+    PIECE_REASON: ' 只影响少见路径 ', PIECE_OPEN: JSON.stringify(open), PIECE_RETURNS: '4' });
+  assert.equal(f.reason(), `${landed}\n这一块带着 1 条未关闭的必须修合入（你写的放行理由：只影响少见路径）：会写进最终汇总与合并批准卡，不会自动合并，由用户最终确认；填了整体评审者的不会因为只合进这一块而跳过整体评审。`);
+  assert.deepEqual(f.state().pieceResults['piece-7'], { commit: 'c'.repeat(40), title: '修好登录跳转', overridden: true, reason: '只影响少见路径',
+    open: [{ id: '#1', level: 'must', title: '漏了失败路径', location: 'one:1', detail: '失败时没有退出码' }], returns: 4 });
   f.dispatch('piece', '下一块\n任务');
   assert.equal(f.reason(), '', '下一块派出去就清掉');
   // 块已推进需求分支、随后删临时分支失败（piece.test.mjs「删临时分支失败」）：块失败，但不能说没合进、需求分支没动。
@@ -328,6 +334,8 @@ test('提交验收开需求分支进目标分支的 PR：不带会话开，正�
   const f = fixture(t); f.run('branch');
   const first = f.land('one', 'first', '修 `items[0]` 越界，见 <https://example.com>\n\nCoda-Piece: piece-9');
   const head = f.land('two', 'second', '补齐状态\n\nCoda-Piece: piece-12');
+  // 两块都正常结束、交回了合入回执（没回执的块在汇总里另有注明，见「没收到块正常合入回执」一条）。
+  for (const [run, commit] of [['piece-9', first], ['piece-12', head]]) f.run('piece-landed', { TITLE: run, COMMIT: commit, PIECE_RUN: run, BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
   f.progress('submit', '汇报');
   const opened = f.run('pr').outputs;
   // 紧凑 Markdown：短提交号是行内代码并链到块的运行，标题原样跟在链接后面（行内代码、网址不转义，不会截断链接），改动统计是一行 ### 标题。
@@ -358,6 +366,7 @@ test('块列表也列出在合并提交第二父链上的块：跟上目标分�
   const f = fixture(t); f.run('branch');
   const start = f.remote('req/run-1');
   const other = f.land('b', 'b', '补齐状态\n\nCoda-Piece: piece-b');
+  f.run('piece-landed', { TITLE: '补齐状态', COMMIT: other, PIECE_RUN: 'piece-b', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
   const main = f.advanceMain('m', 'm');
   // 跟上目标分支的块：从开工时的需求分支 head 合并目标分支，再把已前进的需求分支合进来，快进进需求分支。
   f.git('switch', '-q', '--detach', start); f.git('merge', '-q', '--no-ff', '--no-edit', main);
@@ -417,10 +426,12 @@ test('收尾的失败与「暂不合并」都带着原因回到需求进行中',
   assert.equal(f.answer('device', 'DEVICE', 'yes').route, 'passed');
   f.progress('submit', '汇报');
   f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3' }]));
-  assert.deepEqual(f.answer('review', 'REVIEW', 'progress', '先修登录'), { route: 'progress' });
+  assert.deepEqual(f.answer('review', 'REVIEW', 'progress', '先修登录'), { feedback: '', route: 'progress' });
   assert.equal(f.reason(), `整体评审后主 Agent 选了回到进行中。\n先修登录\n整体评审的结论：\n评审要求修改\n必须修 1 条：\n- 登录后停在空白页（app.mjs:3）\n小问题 0 条，原有问题 0 条。\n评审原文：${join(f.env.CODA_ARTIFACTS, 'overall-review-1.md')}`);
   f.progress('submit', '汇报');
-  assert.deepEqual(f.answer('review', 'REVIEW', 'continue'), { route: 'continue' });
+  // 还有未关闭的必须修时继续验收是带问题放行：没写理由留在原卡；写了才继续，不回到进行中。
+  assert.deepEqual(f.answer('review', 'REVIEW', 'continue').route, 'review');
+  assert.deepEqual(f.answer('review', 'REVIEW', 'continue', '只在旧浏览器出现，先放行'), { feedback: '', route: 'continue' });
   assert.equal(f.reason(), '', '继续验收不回去');
   // 主 Agent 的卡缺必填意见时留在原卡，不回到进行中（用户的设备验收、批准卡不要求附言，见上）。
   for (const [action, name, choice, route, text] of [['preview', 'PREVIEW', 'progress', 'preview', /回到进行中必须/], ['delivery', 'DELIVERY_RESULT', 'revise', 'delivery', /退回修改必须/]]) {
@@ -531,7 +542,7 @@ test('整理整体评审：没评或没有必须修往下走，小问题与原�
   const report = n => join(f.env.CODA_ARTIFACTS, `overall-review-${n}.md`);
   f.run('overall-plan', { REVIEWER: 'false' });
   const before = edits().length;
-  assert.deepEqual(overall(), { route: 'accept', summary: pr.summary, auto: 'false', review: '', note: '' }, '块评审者、整体评审者都没有：往下走，开了 autoMerge 也出批准卡');
+  assert.deepEqual(overall(), { overridden: 'false', route: 'accept', summary: pr.summary, auto: 'false', review: '', note: '' }, '块评审者、整体评审者都没有：往下走，开了 autoMerge 也出批准卡');
   landed('piece-1', 'true');
   assert.equal(overall().auto, 'false', '块二没评成：还是出批准卡');
   landed('piece-2', 'true');
@@ -544,7 +555,7 @@ test('整理整体评审：没评或没有必须修往下走，小问题与原�
   f.run('overall-reviewed', reviewed([{ level: 'nit', title: '变量名', location: 'one:1', detail: '可以更短' }, { level: 'existing', title: '旧的重复', location: 'base:1' }]));
   assert.equal(readFileSync(report(1), 'utf8'), '评审原文');
   const tail = '### 整体评审的小问题（没有修）\n- 变量名（one:1）\n  可以更短\n\n### 整体评审提到的原有问题（不是这个需求引入的）\n- 旧的重复（base:1）';
-  assert.deepEqual(overall(), { route: 'accept', summary: `${pr.summary}\n\n${tail}`, auto: 'true', note: '，整条需求分支已整体评审',
+  assert.deepEqual(overall(), { overridden: 'false', route: 'accept', summary: `${pr.summary}\n\n${tail}`, auto: 'true', note: '，整条需求分支已整体评审',
     review: `评审通过\n必须修 0 条。\n小问题 1 条，原有问题 1 条。\n评审原文：${report(1)}` });
   assert.deepEqual([edits().at(-1).args.slice(0, 3), edits().at(-1).body], [['pr', 'edit', PR], `${pr.summary}\n\n${tail}`]);
 
@@ -556,14 +567,21 @@ test('整理整体评审：没评或没有必须修往下走，小问题与原�
   const must = overall();
   assert.deepEqual([must.route, must.auto], ['review', 'false']);
   assert.equal(must.review, `评审要求修改\n必须修 2 条：\n- 登录后停在空白页（app.mjs:3）\n- 第二套缓存（cache.mjs:1）\n小问题 1 条，原有问题 0 条。\n评审原文：${report(2)}`);
-  // 派块修好、再提交验收：不再评，往下走；这次运行出过必须修，照常出批准卡。小问题是在旧 head 上评的，写明。
-  const old = f.state().head;
+  // 派块修好、再提交验收：上次整体评审有没关的必须修、head 变了，在新 head 上重评（不把旧结论带过来）；这次运行出过必须修，照常出批准卡。
   f.land('three', 'fix', '修登录\n\nCoda-Piece: piece-3');
   pr = submitTo(f);
-  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'false');
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true');
+  f.run('overall-reviewed', reviewed([{ level: 'nit', title: '变量名', location: 'one:1' }]));
   const after = overall();
-  assert.deepEqual([after.route, after.auto, after.review, after.note], ['accept', 'false', '', `，整条需求分支在 ${old.slice(0, 12)} 时整体评审过`]);
-  assert.ok(after.summary.endsWith(`### 整体评审的小问题（没有修，评审时需求分支 head ${old.slice(0, 12)}）\n- 变量名（one:1）`), after.summary);
+  assert.deepEqual([after.route, after.auto, after.review.split('\n')[0], after.note], ['accept', 'false', '评审通过', '，整条需求分支已整体评审']);
+  // 只有小问题的那次评审之后 head 又变了：不再评，往下走；小问题是在旧 head 上评的，写明。
+  const old = f.state().head;
+  f.land('four', 'more', '再一块\n\nCoda-Piece: piece-4');
+  pr = submitTo(f);
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'false');
+  const later = overall();
+  assert.deepEqual([later.route, later.auto, later.review, later.note], ['accept', 'false', '', `，整条需求分支在 ${old.slice(0, 12)} 时整体评审过`]);
+  assert.ok(later.summary.endsWith(`### 整体评审的小问题（没有修，评审时需求分支 head ${old.slice(0, 12)}）\n- 变量名（one:1）`), later.summary);
 
   // 没评成：调用没成、没评完都交主 Agent，写明原因。
   pr = submitTo(f, { again: true });
@@ -779,12 +797,13 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('piece-lost'), 'resume', '块失败回到进行中，需求运行不失败');
   assert.equal(next('piece'), 'piece-landed');
   assert.equal(next('piece-landed'), 'resume');
-  assert.deepEqual(params('piece-landed'), { TITLE: '=progress-result.title', COMMIT: '=piece.commit', PIECE_RUN: '=piece.run', REVIEWED: '=piece.reviewed', BY: '=piece.by', PIECE_SOURCE: '=piece.source' });
+  assert.deepEqual(params('piece-landed'), { TITLE: '=progress-result.title', COMMIT: '=piece.commit', PIECE_RUN: '=piece.run', REVIEWED: '=piece.reviewed', BY: '=piece.by',
+    PIECE_OVERRIDDEN: '=piece.overridden', PIECE_REASON: '=piece.overrideReason', PIECE_OPEN: '=piece.open', PIECE_RETURNS: '=piece.returns', PIECE_SOURCE: '=piece.source' });
   assert.deepEqual(params('progress-result').FIXER, '=inputs.executor != null');
   // 填了整体评审者，提交验收的说明里写怎么评；批准卡写评没评过的是「整理整体评审」的 note。
   const overallSaid = [...doc.matchAll(/{{(.*?)}}/gs)].find(m => m[1].includes('inputs.overallReviewer'))[1];
   assert.equal(evaluate(overallSaid, { inputs: { overallReviewer: null } }).value, '');
-  assert.equal(evaluate(overallSaid, { inputs: { overallReviewer: { agent: 'c' } } }).value, '这次运行还没整体评审过时由整体评审者评一次整条需求分支（只合进了一块且它评成过时跳过；勾「重新整体评审」就当没评过），有必须修或没评成时交你看结论，');
+  assert.equal(evaluate(overallSaid, { inputs: { overallReviewer: { agent: 'c' } } }).value, '这次运行还没整体评审过时由整体评审者评一次整条需求分支（只合进了一块、它评成过且没有块带问题放行时跳过；勾「重新整体评审」就当没评过），有必须修或没评成时交你看结论，');
   const reasonLine = [...doc.matchAll(/{{(.*?)}}/gs)].find(m => m[1].includes('resume.reason'))[1];
   assert.equal(evaluate(reasonLine, { resume: { reason: '' } }).value, '');
   assert.equal(evaluate(reasonLine, { resume: { reason: '合并前检查未通过' } }).value, '回到进行中的原因：\n合并前检查未通过\n');
@@ -794,7 +813,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(own, '再交用户设备验收，然后跑合并前检查与 GitHub 检查，通过后由用户批准合并（合并提交）。任何失败和用户的「暂不合并」都带着原因回到这里。');
   assert.equal(evaluate(ending, { inputs: { delivery: '', devices: false } }).value, '然后跑合并前检查与 GitHub 检查，通过后由用户批准合并（合并提交）。任何失败和用户的「暂不合并」都带着原因回到这里。');
   assert.equal(evaluate(ending, { inputs: { delivery: '', devices: false, autoMerge: true } }).value,
-    '然后跑合并前检查与 GitHub 检查，通过后直接合并（合并提交；这次运行一次都没评成过、或整体评审出过必须修时照常由用户批准）。任何失败和用户的「暂不合并」都带着原因回到这里。', '自动合并不看填没填整体评审者');
+    '然后跑合并前检查与 GitHub 检查，通过后直接合并（合并提交；这次运行一次都没评成过、整体评审出过必须修、或有带问题放行时照常由用户批准）。任何失败和用户的「暂不合并」都带着原因回到这里。', '自动合并不看填没填整体评审者');
   assert.equal(member, '然后跑合并前检查与 GitHub 检查，通过后核对版本、交出 memberReady 进入「待交付」，由需求交付运行 deliver-1 统一验收、批准、合并，合并后在「待交付」选「确认已合并」；本运行不批准、不合并，没有用户的「暂不合并」。任何失败和待交付的「退回修改」都带着原因回到这里。');
   assert.equal(nodes.paused.assignee, 'user');
   assert.deepEqual(values(nodes.paused).map(v => [v.id, v.name]), [['continue', '继续'], ['abandon', '放弃']]);
@@ -851,13 +870,22 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(nodes['overall-failed'].attachedToRef.id, 'overall-call');
   assert.deepEqual([next('overall-failed'), next('overall-lost'), next('overall-call'), next('overall-reviewed')], ['overall-lost', 'overall', 'overall-reviewed', 'overall']);
   assert.deepEqual(params('overall-reviewed'), { DECISION: '=overall-call.decision', FINDINGS: '=overall-call.findings', LINE: '=overall-call.line', REPORT: '=overall-call.report' });
-  assert.deepEqual(params('overall'), { SUMMARY: '=pr.summary', AUTO: '=inputs.autoMerge', route: undefined, summary: undefined, auto: undefined, review: undefined, note: undefined });
+  assert.deepEqual(params('overall'), { SUMMARY: '=pr.summary', AUTO: '=inputs.autoMerge', route: undefined, summary: undefined, auto: undefined, review: undefined, note: undefined, overridden: undefined });
   for (const [value, target] of [['review', 'review'], ['accept', 'acceptance-choice']]) assert.equal(route('overall-route', { overall: { route: value } }), target);
   for (const id of ['overall-round', 'reviews', 'overall-triage', 'overall-fix', 'overall-rounds', 'reviewed']) assert.ok(!nodes[id], `${id} 已删`);
   assert.equal(nodes.review.assignee, undefined);
   assert.deepEqual(values(nodes.review).map(v => [v.id, v.name]), [['continue', '继续验收'], ['progress', '回到进行中']]);
   assert.equal(route('after-review', { 'review-result': { route: 'progress' } }), 'resume');
-  assert.equal(route('after-review', { 'review-result': { route: 'continue' } }), 'acceptance-choice');
+  // 继续验收回到「整理整体评审」（写进带问题放行、重算 auto）；带着必须修继续却没写理由回到这张卡。
+  assert.equal(route('after-review', { 'review-result': { route: 'continue' } }), 'overall');
+  assert.equal(route('after-review', { 'review-result': { route: 'review' } }), 'review');
+  assert.deepEqual(params('review-result'), { REVIEW: '=review', route: undefined, feedback: undefined });
+  assert.match(nodes.review.documentation[0].text, /还有必须修时选「继续验收」就是带问题放行：备注必填，写明放行理由[\s\S]*不会自动合并/);
+  const feedbackLine = /\{\{(if review-result\.feedback[^}]*)\}\}$/.exec(nodes.review.documentation[0].text.trimEnd())[1];
+  assert.deepEqual([evaluate(feedbackLine, {}).value, evaluate(feedbackLine, { 'review-result': { feedback: '' } }).value, evaluate(feedbackLine, { 'review-result': { feedback: '要写理由' } }).value], ['', '', '\n要写理由']);
+  // 批准卡：带问题放行时状态写明，等用户确认。
+  assert.equal(evaluate(nodes.approve.status.slice(1), { overall: { overridden: true } }).value, '评审要求修改（主 Agent 带问题放行）：等你确认合并');
+  assert.equal(evaluate(nodes.approve.status.slice(1), { overall: { overridden: false } }).value, '检查通过：等你批准合并');
   for (const [devices, delivery, target] of [[true, '', 'acceptance'], [false, '', 'premerge'], [true, 'deliver-1', 'premerge']]) {
     assert.equal(route('acceptance-choice', { inputs: { devices, delivery } }), target);
   }
@@ -1119,10 +1147,11 @@ test('提交验收的顺序：跟上目标分支、开 PR、项目检查、整�
   // 同一 head 的项目检查复用，评审时检查已有结论；没评也一样往下走，合并前检查仍在设备验收之后。
   const reused = walk(flow, 'pr', { ...context, pr: { checked: true }, 'overall-plan': { review: false } }, ['approve']);
   assert.deepEqual(reused.filter(id => order.includes(id)), ['pr', 'overall-plan', 'overall', 'acceptance', 'premerge', 'github-checks']);
-  // 有必须修：先交主 Agent，继续验收才接着走设备验收和合并前检查；回到进行中就不跑。
+  // 有必须修：先交主 Agent；继续验收回到「整理整体评审」（那时 route 为 accept），才接着走设备验收和合并前检查；回到进行中就不跑。
   const escalated = { ...context, overall: { route: 'review', auto: false } };
-  assert.deepEqual(walk(flow, 'overall', { ...escalated, 'review-result': { route: 'continue' } }, ['approve']).filter(id => [...order, 'review'].includes(id)),
-    ['overall', 'review', 'acceptance', 'premerge', 'github-checks']);
+  assert.deepEqual(walk(flow, 'overall', escalated, ['review']), ['overall', 'overall-route', 'review']);
+  assert.deepEqual(walk(flow, 'review', { ...escalated, 'review-result': { route: 'continue' } }, ['overall']).at(-1), 'overall');
+  assert.deepEqual(walk(flow, 'overall', context, ['approve']).filter(id => order.includes(id)), ['overall', 'acceptance', 'premerge', 'github-checks']);
   assert.deepEqual(walk(flow, 'overall', { ...escalated, 'review-result': { route: 'progress' } }, ['resume', 'premerge']).at(-1), 'resume');
 });
 
@@ -1175,28 +1204,31 @@ async function host(f, inputs, message, answers, session, sessionAgentImpl) {
   return { visited, cards, context };
 }
 
-test('假宿主走一遍：两块的需求提交验收，整体评审有必须修回到进行中，派块修好再提交验收不再评，合并前检查后出批准卡', async t => {
+test('假宿主走一遍：两块的需求提交验收，整体评审有必须修回到进行中，派块修好再提交验收在新 head 上重评，没有必须修了，合并前检查后出批准卡', async t => {
   const f = fixture(t);
   const pieces = [['块一', 'one'], ['块二', 'two'], ['修登录跳转', 'fix']];
   const progress = [
     { choice: 'piece', note: '块一\n做第一块' }, { choice: 'piece', note: '块二\n做第二块' }, { choice: 'submit', note: '做了什么\n- 输入框能输入\n需要你知道：无', options: { again: false } },
     { choice: 'piece', note: '修登录跳转\n只修整体评审的必须修 1' }, { choice: 'submit', note: '### 做了什么\n- 输入框能输入，登录跳转修好\n### 需要你知道\n无', options: { again: false } },
   ];
-  let landed = 0;
+  let landed = 0, reviews = 0;
   const run = await host(f, { title: '输入框', devices: false, device: '', hold: '', delivery: '', executor: { agent: 'codex' }, executor2: null, reviewer: { agent: 'kimi' },
     overallReviewer: { agent: 'grok' }, autoMerge: true, base: '' }, '输入框可以输入', {
     progress: () => progress.shift(),
     piece: () => { const [title, file] = pieces[landed++]; return { commit: f.land(file, title, `${title}\n\nCoda-Piece: piece-${landed}`), run: `piece-${landed}` }; },
     checks: () => ({ runs: [{ workflow: 'test', state: 'succeeded', runId: 'c1' }] }),
-    'overall-call': () => ({ decision: 'REQUEST_CHANGES', line: '评审要求修改（REQUEST_CHANGES）', report: '评审原文', resolutions: '[]', head: f.state().head, base: f.remote('main'),
-      findings: JSON.stringify([{ level: 'must', kind: 'correctness', title: '登录后停在空白页', location: 'app.mjs:3', detail: '' }, { level: 'nit', kind: 'style', title: '变量名', location: 'one:1', detail: '可以更短' }]) }),
+    'overall-call': () => (reviews++ === 0
+      ? { decision: 'REQUEST_CHANGES', line: '评审要求修改（REQUEST_CHANGES）', report: '评审原文', resolutions: '[]', head: f.state().head, base: f.remote('main'),
+        findings: JSON.stringify([{ level: 'must', kind: 'correctness', title: '登录后停在空白页', location: 'app.mjs:3', detail: '' }, { level: 'nit', kind: 'style', title: '变量名', location: 'one:1', detail: '可以更短' }]) }
+      : { decision: 'COMMENT', line: '评审通过（COMMENT）', report: '评审原文', resolutions: '[]', head: f.state().head, base: f.remote('main'),
+        findings: JSON.stringify([{ level: 'nit', kind: 'style', title: '变量名', location: 'one:1', detail: '可以更短' }]) }),
     review: () => ({ choice: 'progress', note: '先修登录跳转' }),
     joiners: () => ({ list: [] }),
     approve: () => ({ choice: 'merge', options: { notify: true }, inputs: {} }),
   });
   const { visited, cards } = run;
-  assert.equal(visited.filter(id => id === 'overall-call').length, 1, '整体评审只评一次');
-  assert.deepEqual(visited.filter(id => ['overall-call', 'review', 'premerge', 'github-checks', 'approve', 'merge'].includes(id)), ['overall-call', 'review', 'premerge', 'github-checks', 'approve', 'merge']);
+  assert.equal(visited.filter(id => id === 'overall-call').length, 2, '第一次有必须修，改了代码（head 变了）在新 head 上重评');
+  assert.deepEqual(visited.filter(id => ['overall-call', 'review', 'premerge', 'github-checks', 'approve', 'merge'].includes(id)), ['overall-call', 'review', 'overall-call', 'premerge', 'github-checks', 'approve', 'merge']);
   assert.ok(!visited.slice(0, visited.indexOf('review')).includes('premerge'), '有必须修回到进行中之前没跑合并前检查');
   const card = id => cards.find(c => c.step === id).text;
   const overallCard = card('review'), approveCard = card('approve'), backCard = cards.filter(c => c.step === 'progress')[3].text;
@@ -1204,7 +1236,7 @@ test('假宿主走一遍：两块的需求提交验收，整体评审有必须�
     assert.ok(overallCard.includes(text), text);
   assert.ok(backCard.includes('整体评审后主 Agent 选了回到进行中。\n先修登录跳转\n整体评审的结论：'), backCard);
   // 第一次提交验收是旧的纯文本汇报，第二次照模板写了 ###：汇报都原样放在最前面，流程不另补标题。
-  for (const text of ['### 做了什么\n- 输入框能输入，登录跳转修好\n### 需要你知道\n无\n\n### 块\n- [`', '### 整体评审的小问题（没有修，评审时需求分支 head', '- 变量名（one:1）', '\n\n---\n\n- **检查**：项目检查、合并前检查、GitHub 检查已通过，整条需求分支在 ']) assert.ok(approveCard.includes(text), text);
+  for (const text of ['### 做了什么\n- 输入框能输入，登录跳转修好\n### 需要你知道\n无\n\n### 块\n- [`', '### 整体评审的小问题（没有修）', '- 变量名（one:1）', '\n\n---\n\n- **检查**：项目检查、合并前检查、GitHub 检查已通过，整条需求分支已整体评审']) assert.ok(approveCard.includes(text), text);
   t.diagnostic(`「整体评审结论」卡：\n${overallCard}`);
   t.diagnostic(`「批准合并」卡：\n${approveCard}`);
 });
@@ -1776,4 +1808,207 @@ test('覆盖记下的版本之前先比：交付成员换了提交、或目标�
   moved.progress('submit', '汇报'); moved.run('sync-base', { FIXER: 'true' }); moved.run('pr');
   assert.ok(voided(moved), '目标分支的提交变了：作废并落盘');
   assert.equal(moved.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true');
+});
+
+// 带问题放行（块带着未关闭的必须修合入、或整体评审带着必须修继续验收）：写进汇总与批准卡、禁止自动合并、不跳过整体评审、随 memberReady 交出；
+// 最新评完的整体评审就在当前 head 上且干净时，块的放行只作背景。
+const OPEN = [{ id: '#1', level: 'must', title: '漏了失败路径', location: 'one:1', detail: '失败时没有退出码' }];
+const overriddenPiece = (f, run, commit, extra = {}) => f.run('piece-landed', { TITLE: `块 ${run}`, COMMIT: commit, PIECE_RUN: run, REVIEWED: 'true', BY: 'agent',
+  PIECE_OVERRIDDEN: 'true', PIECE_REASON: '只影响少见路径', PIECE_OPEN: JSON.stringify(OPEN), PIECE_RETURNS: '4', ...extra });
+
+test('带问题放行的块：只合进它一块也不跳过整体评审；没填整体评审者时直接进汇总与批准卡，不自动合并；只认需求分支上还在的块', t => {
+  const f = fixture(t); f.run('branch');
+  const commit = f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  overriddenPiece(f, 'piece-1', commit);
+  // 另一块的记录，它的提交不在需求分支上（比如那次合入被别处回退）：不算。
+  overriddenPiece(f, 'piece-gone', 'e'.repeat(40), { PIECE_REASON: '不该出现' });
+  let pr = submitTo(f);
+  assert.deepEqual(f.state().livePieces, ['piece-1']);
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true', '唯一的一块带问题放行：不跳过整体评审');
+  // 没填整体评审者：不评，块的放行写进汇总最上面与 PR 描述，开了 autoMerge 也不自动合并。
+  f.run('overall-plan', { REVIEWER: 'false' });
+  const out = f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+  const block = '### ⚠ 评审要求修改 · 主 Agent 带问题放行\n下面这些必须修没有关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认：\n- **块「块 piece-1」（运行 piece-1，已退回 4 轮）**\n  - #1 漏了失败路径（one:1）\n  - 主 Agent 的放行理由：只影响少见路径';
+  assert.deepEqual([out.route, out.auto, out.overridden, out.summary], ['accept', 'false', 'true', `${block}\n\n${pr.summary}`]);
+  assert.doesNotMatch(out.summary, /不该出现|piece-gone/);
+  assert.equal(f.calls().filter(c => c.args[1] === 'edit').at(-1).body, `${block}\n\n${pr.summary}`, 'PR 描述同样写明');
+  // 对照：同样一块评审通过合入，单块跳过整体评审，满足条件就自动合并。
+  const g = fixture(t); g.run('branch');
+  const clean = g.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  g.run('piece-landed', { TITLE: '块一', COMMIT: clean, PIECE_RUN: 'piece-1', REVIEWED: 'true', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
+  pr = submitTo(g);
+  assert.equal(g.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'false');
+  const plain = g.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+  assert.deepEqual([plain.auto, plain.overridden, plain.summary], ['true', 'false', pr.summary]);
+});
+
+test('整体评审带着必须修继续验收：理由必填（空白回到这张卡、什么都不记），写了就记下放行、回「整理整体评审」写进汇总并禁止自动合并；当前 head 上干净的整体评审让块的放行降为背景', t => {
+  const f = fixture(t); f.run('branch');
+  const commit = f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  overriddenPiece(f, 'piece-1', commit);
+  let pr = submitTo(f);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }]));
+  const overall = () => f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+  assert.equal(overall().route, 'review');
+  for (const note of ['', '  \n']) {
+    assert.deepEqual(f.answer('review', 'REVIEW', 'continue', note), { route: 'review', feedback: '还有 1 条未关闭的必须修，带着它们继续验收必须在备注写明放行理由（为什么现在不修、依据；次要问题可按需自行记录 issue 并附链接）。这次没有继续。' });
+    assert.deepEqual([f.state().overallOverride, f.state().settled], [undefined, undefined]);
+  }
+  assert.deepEqual(f.answer('review', 'REVIEW', 'continue', ' 空白页只在旧浏览器出现，已记 issue #12 '), { route: 'continue', feedback: '' });
+  assert.deepEqual(f.state().overallOverride, { head: f.state().head, reason: '空白页只在旧浏览器出现，已记 issue #12', openFindings: [{ id: '', level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }] });
+  const after = overall();
+  assert.deepEqual([after.route, after.auto, after.overridden], ['accept', 'false', 'true'], '回到整理整体评审：不再出卡，不自动合并');
+  assert.ok(after.summary.startsWith('### ⚠ 评审要求修改 · 主 Agent 带问题放行\n'), after.summary);
+  for (const part of [`- **整体评审（head ${f.state().head.slice(0, 12)}）**\n  - 登录后停在空白页（app.mjs:3）\n  - 主 Agent 的放行理由：空白页只在旧浏览器出现，已记 issue #12`,
+    '- **块「块 piece-1」（运行 piece-1，已退回 4 轮）**']) assert.ok(after.summary.includes(part), part);
+  // 回到进行中不要理由，也不记放行。
+  const g = fixture(t); g.run('branch'); g.land('one', 'first', '块一\n\nCoda-Piece: piece-1'); submitTo(g); g.run('overall-plan', { REVIEWER: 'true' });
+  g.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3' }]));
+  assert.equal(g.answer('review', 'REVIEW', 'progress', '').route, 'progress');
+  assert.equal(g.state().overallOverride, undefined);
+  // 派块修好、勾「重新整体评审」：当前 head 上评完且干净，整条需求分支不带未决问题；块的放行只作背景，可以自动合并。
+  pr = submitTo(f, { again: true });
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([]));
+  assert.equal(f.state().overallOverride, undefined, '新的整体评审结论替换旧的放行');
+  const passed = overall();
+  assert.deepEqual([passed.route, passed.overridden], ['accept', 'false']);
+  assert.ok(passed.summary.startsWith('### 背景：块评审曾带问题放行（整体评审已在当前 head 通过，不再算未决）\n- **块「块 piece-1」'), passed.summary);
+  assert.equal(passed.auto, 'false', '这次运行整体评审出过必须修，照旧出批准卡');
+});
+
+test('交付：带问题放行的版本 memberReady（仍是 v1、原字段不变）附 reviewOverride；当前 head 上整体评审干净就不附；从头重跑 branch 保留块的合入结果', t => {
+  const f = fixture(t); f.run('branch', { DELIVERY: 'deliver-1' });
+  const commit = f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  overriddenPiece(f, 'piece-1', commit);
+  f.progress('submit', '汇报'); f.run('sync-base', { FIXER: 'false' }); f.run('pr'); f.run('checks-passed', { RUNS: JSON.stringify(CHECKS) });
+  const member = JSON.parse(ready(f).outputs.memberReady);
+  assert.deepEqual(Object.keys(member), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'lane', 'method', 'checks', 'reviewOverride']);
+  assert.equal(member.v, 1);
+  assert.deepEqual(member.reviewOverride, { by: 'agent', reason: '块「块 piece-1」（运行 piece-1，已退回 4 轮）：只影响少见路径', openFindings: OPEN }, '收口为 { by, reason, openFindings }');
+  // 从头重跑建需求分支：块的合入结果留着。
+  f.run('branch', { DELIVERY: 'deliver-1' });
+  assert.equal(f.state().pieceResults['piece-1'].overridden, true);
+  // 当前 head 上整体评审评完且干净：不附。
+  f.progress('submit', '汇报'); f.run('sync-base', { FIXER: 'false' }); f.run('pr'); f.run('checks-passed', { RUNS: JSON.stringify(CHECKS) });
+  f.run('overall-reviewed', reviewed([]));
+  assert.equal(JSON.parse(ready(f).outputs.memberReady).reviewOverride, undefined);
+});
+
+test('整体评审要求修改后回到进行中、同一 head 不改代码再提交验收（没勾重评）：仍出「整体评审结论」，要么写理由放行要么回去修，不能绕过', t => {
+  const f = fixture(t); f.run('branch');
+  f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  let pr = submitTo(f);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3' }]));
+  const overall = () => f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+  assert.equal(overall().route, 'review');
+  assert.equal(f.answer('review', 'REVIEW', 'progress', '先看看').route, 'progress');
+  // 同一 head 再提交验收：不重评，但那次评审的必须修还开着、又没有针对这个 head 的放行，照样出卡，卡上列出那次的必须修。
+  pr = submitTo(f);
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'false');
+  const again = overall();
+  assert.deepEqual([again.route, again.auto], ['review', 'false']);
+  assert.match(again.review, /必须修 1 条：\n- 登录后停在空白页（app\.mjs:3）/);
+  assert.equal(f.answer('review', 'REVIEW', 'continue', '').route, 'review', '继续验收要写理由');
+  assert.equal(f.answer('review', 'REVIEW', 'continue', '只在旧浏览器出现，先放行').route, 'continue');
+  const released = overall();
+  assert.deepEqual([released.route, released.overridden, released.auto], ['accept', 'true', 'false']);
+  // 已有针对这个 head 的放行：同一 head 再提交验收不再出卡，放行照样在汇总里。
+  pr = submitTo(f);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  const kept = overall();
+  assert.deepEqual([kept.route, kept.overridden], ['accept', 'true']);
+  assert.match(kept.summary, /主 Agent 的放行理由：只在旧浏览器出现，先放行/);
+});
+
+test('H1 上带理由放行整体评审后需求分支推进到 H2：旧放行作废、不挂到 H2 上，在 H2 上重评', t => {
+  const f = fixture(t); f.run('branch');
+  f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  let pr = submitTo(f);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3' }]));
+  f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' });
+  assert.equal(f.answer('review', 'REVIEW', 'continue', 'H1 上的理由').route, 'continue');
+  const h1 = f.state().head;
+  assert.equal(f.state().overallOverride.head, h1);
+  // 比如设备验收不行，派块修了再提交验收：head 变成 H2。
+  f.land('two', 'fix', '修设备上的问题\n\nCoda-Piece: piece-2');
+  pr = submitTo(f);
+  assert.notEqual(f.state().head, h1);
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true', 'H2 重评');
+  assert.equal(f.state().overallOverride, undefined, 'H1 的放行作废');
+  // 即使这次没评成，汇总里也不会出现 H1 的理由。
+  f.run('overall-lost');
+  const lost = f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+  assert.equal(lost.route, 'review');
+  assert.doesNotMatch(lost.summary, /H1 上的理由/);
+  // 没填整体评审者的运行不会有整体评审，也就没有这条规则；评过但干净的不重评（上一条用例）。
+});
+
+test('同一 head 重现的「整体评审结论」卡上再选「回到进行中」：照常回到进行中，带出那次评审的结论，不读不存在的评审', t => {
+  const f = fixture(t); f.run('branch');
+  f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  let pr = submitTo(f);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3' }]));
+  f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' });
+  assert.equal(f.answer('review', 'REVIEW', 'progress', '先看看').route, 'progress');
+  pr = submitTo(f);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  assert.equal(f.state().outcome, undefined, '这次没评');
+  assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.route, 'review');
+  assert.deepEqual(f.answer('review', 'REVIEW', 'progress', '还是回去修'), { feedback: '', route: 'progress' });
+  assert.equal(f.reason(), `整体评审后主 Agent 选了回到进行中。\n还是回去修\n整体评审的结论：\n评审要求修改\n必须修 1 条：\n- 登录后停在空白页（app.mjs:3）\n小问题 0 条，原有问题 0 条。\n评审原文：${join(f.env.CODA_ARTIFACTS, 'overall-review-1.md')}`);
+});
+
+test('H1 整体评审有没关的必须修、H2 复评没评成（调用没成或 INCOMPLETE）：H1 的必须修在 H2 上待复核，卡上列出，继续验收要写理由，记进放行、进汇总与 memberReady、不自动合并', t => {
+  for (const fail of ['lost', 'incomplete']) {
+    const f = fixture(t); f.run('branch', { DELIVERY: 'deliver-1' });
+    f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+    let pr = submitTo(f);
+    f.run('overall-plan', { REVIEWER: 'true' });
+    f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }]));
+    const h1 = f.state().head;
+    f.answer('review', 'REVIEW', 'progress', '先修');
+    f.land('two', 'fix', '修登录\n\nCoda-Piece: piece-2');
+    pr = submitTo(f);
+    assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true', fail);
+    if (fail === 'lost') f.run('overall-lost');
+    else f.run('overall-reviewed', reviewed([], { DECISION: 'INCOMPLETE', LINE: '评审没有完成：没有合格的 review 代码块', FINDINGS: '[]', REPORT: '' }));
+    const overall = () => f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+    const card = overall();
+    assert.equal(card.route, 'review', fail);
+    assert.ok(card.review.startsWith('没评成'), card.review);
+    assert.ok(card.review.endsWith(`上一次评完的整体评审（需求分支 head ${h1.slice(0, 12)}）还没关的必须修，这一轮没有重新核实，在当前 head 上待复核：\n- 登录后停在空白页（app.mjs:3）`), card.review);
+    assert.deepEqual(f.answer('review', 'REVIEW', 'continue', ''), { route: 'review', feedback: '还有 1 条未关闭的必须修，带着它们继续验收必须在备注写明放行理由（为什么现在不修、依据；次要问题可按需自行记录 issue 并附链接）。这次没有继续。' });
+    assert.equal(f.state().overallOverride, undefined);
+    assert.equal(f.answer('review', 'REVIEW', 'continue', '已改过跳转，复评没评成，先放行').route, 'continue');
+    assert.deepEqual(f.state().overallOverride, { head: f.state().head, reason: '已改过跳转，复评没评成，先放行', openFindings: [{ id: '', level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }] });
+    const released = overall();
+    assert.deepEqual([released.route, released.overridden, released.auto], ['accept', 'true', 'false'], fail);
+    assert.match(released.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行\n[\s\S]*登录后停在空白页（app\.mjs:3）[\s\S]*已改过跳转，复评没评成，先放行/);
+    const member = JSON.parse(ready(f).outputs.memberReady);
+    assert.deepEqual(member.reviewOverride.openFindings.map(x => x.title), ['登录后停在空白页'], fail);
+  }
+});
+
+test('带 Coda-Piece 却没收到块正常合入回执的块：PR 与批准卡汇总里那一行注明，收到回执的不注', t => {
+  const f = fixture(t); f.run('branch');
+  const one = f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  f.run('piece-landed', { TITLE: '块一', COMMIT: one, PIECE_RUN: 'piece-1', REVIEWED: 'true', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
+  // 块二推完需求分支后删临时分支失败，需求运行走了 piece-failed，主 Agent 没重跑就提交验收。
+  f.land('two', 'second', '块二\n\nCoda-Piece: piece-2');
+  f.run('piece-failed', { TITLE: '块二' });
+  const pr = submitTo(f);
+  const lines = pr.summary.split('\n').filter(line => line.startsWith('- ['));
+  assert.equal(lines.length, 2);
+  assert.ok(lines[0].endsWith(' 块一'), lines[0]);
+  assert.ok(lines[1].endsWith(' 块二 （未收到正常合入回执，请核对块评审记录）'), lines[1]);
+  assert.equal(f.calls().filter(c => c.args[1] === 'create' || c.args[1] === 'edit').at(-1).body.includes('块二 （未收到正常合入回执，请核对块评审记录）'), true, 'PR 描述同样注明');
+  // 它不算评成过：只合进了这两块也照常整体评审，开了 autoMerge 也不靠块评审自动合并。
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true');
+  f.run('overall-plan', { REVIEWER: 'false' });
+  assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.auto, 'false');
 });

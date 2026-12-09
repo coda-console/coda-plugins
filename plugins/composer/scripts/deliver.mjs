@@ -156,15 +156,22 @@ function contextText(ledger) {
   return lines.join('\n');
 }
 
-// 批准卡正文：执行顺序、每仓项目与挂载、PR、base 与 checkedBase、expectedHead、合并方式、检查与设备证据、依赖发布前置、后续阶段。
+// 成员带问题放行（memberReady.reviewOverride）在批准卡上该成员那一段醒目写明：未关闭的必须修与主 Agent 的放行理由（逐行缩进在成员下）。
+const overrideLines = o => !o ? [] : [`   ⚠ **评审要求修改 · 主 Agent 带问题放行**${Number.isInteger(o.reworks) ? `（已返工 ${o.reworks} 轮）` : ''}：未关闭的必须修 ${o.openFindings.length} 条`,
+  ...o.openFindings.map(f => `   - ${f.id ? `${f.id} ` : ''}${f.title}${f.location ? `（${f.location}）` : ''}`),
+  '   主 Agent 的放行理由：', ...o.reason.split(/\r?\n/).filter(line => line.trim()).map(line => `   > ${line}`)];
+// 批准卡正文：执行顺序、每仓项目与挂载、PR、base 与 checkedBase、expectedHead、合并方式、检查与设备证据、带问题放行、依赖发布前置、后续阶段。
 function cardBody(ledger, frozen = false) {
   const stage = stageOf(ledger), mounts = Object.fromEntries((environment().snapshot?.members ?? []).filter(m => m.projectId).map(m => [m.projectId, m.mount]));
-  const lines = [`**交付**：${env.TITLE ?? ''}`, `### 第 ${stage + 1}/${ledger.stages.length} 阶段：按顺序逐仓合并`];
-  pendingIn(ledger, stage).forEach(([member], order) => {
+  const pending = pendingIn(ledger, stage), released = pending.filter(([member]) => member.ready.reviewOverride).map(([member]) => member.name);
+  const lines = [`**交付**：${env.TITLE ?? ''}`, ...released.length ? [`**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（${released.join('、')}）：请看下面各成员的未关闭必须修与放行理由，确认后再批准。**`] : [],
+    `### 第 ${stage + 1}/${ledger.stages.length} 阶段：按顺序逐仓合并`];
+  pending.forEach(([member], order) => {
     const { ready } = member, checks = ready.checks ?? {};
     lines.push(`${order + 1}. **${ready.repo}** PR #${ready.pr.number}（${member.name}，项目 ${ready.projectId}${mounts[ready.projectId] ? `，${mounts[ready.projectId]}` : ''}）${ready.pr.url}`,
       `   base ${ready.base} @ ${ready.checkedBase}，expectedHead ${ready.head}，合并方式 ${ready.method}`,
-      `   检查：项目检查 ${checks.checkRuns?.length ?? 0} 项、合并前检查 ${checks.premergeRuns?.length ?? 0} 项、GitHub 检查于 ${short(checks.githubHead)}；设备验收：${member.acceptance ? `验收了 ${member.acceptance.head}` : '未参与'}`);
+      `   检查：项目检查 ${checks.checkRuns?.length ?? 0} 项、合并前检查 ${checks.premergeRuns?.length ?? 0} 项、GitHub 检查于 ${short(checks.githubHead)}；设备验收：${member.acceptance ? `验收了 ${member.acceptance.head}` : '未参与'}`,
+      ...overrideLines(ready.reviewOverride));
     const guard = ledger.releaseGuards?.[member.id];
     if (guard) lines.push(`   依赖发布后更新：head ${guard.froms.join('、')} → ${ready.head}；前置发布回执：${receiptsText(ledger)}`);
     if (hooksSkipped(ledger, member)) lines.push('   合并后动作：非环境会话跳过非发起项目的合并后挂点；需跨仓挂点请从多仓环境会话发起交付');

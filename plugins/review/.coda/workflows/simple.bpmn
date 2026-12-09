@@ -5,7 +5,9 @@
      推送：流程把那个分支的最新提交推到自己的分支 simple/<运行>，开 PR 到目标分支；之后每次修改都推同一个分支、更新同一个 PR。
      检查：在这个提交上调用项目加入挂点 check 的流程（检查），没通过交回主 Agent。
      评审：评审方（发起时选的，没选按设置「评审组合」）在只读会话里评审；只有「必须修」要求修改，交回主 Agent，它改了就复评（只评上次评过的提交之后的变动），
-     或写明不改的理由、不再评审。第三次评审仍要求修改时交你决定：继续修（次数清零），或暂不合并。评审通过后再改只重跑检查。
+     或写明理由带问题放行（绑定当前提交，之后只重跑检查），或暂不合并。每次推送新提交都复评，评审通过、带问题放行的结论只属于那一版。
+     返工次数（主 Agent 选「已修改」的次数）累计、不清零；满三轮起每一轮都在主 Agent 的卡上提醒：非绝对必须修的大问题应带理由放行。中途不出用户卡，
+     带问题放行的记录（未关闭的必须修与理由）写进 PR 与批准卡，交付时随 memberReady 的 reviewOverride 交出，由你最终确认。
      设备验收（可选）：主 Agent 装预览版，你在设备上验收，「不行」交回主 Agent。
      合并前检查、GitHub 检查都通过后请你批准；合并后运行你勾选的合并后流程（挂点 merged），
      结束时的输出 afterMerge 写明它们的结果：都成功（逐项列出）或没有要跑的，发起会话据此知道合并后的流程已全部结束；有一项没成功时运行失败，错误里写明是哪一项。
@@ -86,7 +88,7 @@
       <extensionElements>
         <coda:env name="DEVICES" value="=inputs.devices" />
         <coda:env name="DELIVERY" value="=inputs.delivery" />
-        <coda:output name="route" /><coda:output name="url" /><coda:output name="head" /><coda:output name="review" /><coda:output name="device" /><coda:output name="summary" />
+        <coda:output name="route" /><coda:output name="url" /><coda:output name="head" /><coda:output name="review" /><coda:output name="device" /><coda:output name="summary" /><coda:output name="overridden" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" pr</script>
     </scriptTask>
@@ -98,8 +100,8 @@
     <sequenceFlow id="pr-device" sourceRef="after-pr" targetRef="acceptance"><conditionExpression xsi:type="tFormalExpression">=pr.device = true</conditionExpression></sequenceFlow>
     <sequenceFlow id="pr-premerge" sourceRef="after-pr" targetRef="premerge" />
 
-    <!-- 评审：要求修改后主 Agent 改了就复评（LAST 是上次的评审），不改或通过后再改只重跑检查。
-         交付：每个新版本整个重新评审，不带上次的评审（LAST 空），旧版本的评审结论与不改的决定在推送时清掉。 -->
+    <!-- 评审：每个新提交都复评（LAST 是上次的评审，只评之后的变动）；同一版评审通过或带问题放行后，只重跑检查。
+         交付：每个新版本整个重新评审，不带上次的评审（LAST 空）。旧版本的评审结论与带问题放行在推送时都清掉，返工次数不清。 -->
     <scriptTask id="review" name="评审" coda:audience="user" coda:timeout="120" coda:status="评审中" scriptFormat="bash">
       <extensionElements>
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
@@ -111,48 +113,24 @@
         <coda:env name="LAST" value='=if inputs.delivery != "" then null else review' />
         <coda:output name="decision" /><coda:output name="passed" /><coda:output name="changes" /><coda:output name="line" />
         <coda:output name="findings" /><coda:output name="report" /><coda:output name="rules" /><coda:output name="files" />
-        <coda:output name="pr" /><coda:output name="open" /><coda:output name="head" /><coda:output name="base" /><coda:output name="count" /><coda:output name="changesAt" />
+        <coda:output name="pr" /><coda:output name="open" /><coda:output name="head" /><coda:output name="base" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/review.mjs"</script>
     </scriptTask>
     <sequenceFlow id="reviewed" sourceRef="review" targetRef="reviewed-record" />
     <scriptTask id="reviewed-record" name="记下评审" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="REVIEW" value="=review" /><coda:output name="route" /></extensionElements>
+      <extensionElements><coda:env name="REVIEW" value="=review" /><coda:output name="route" /><coda:output name="reworks" /><coda:output name="notice" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" reviewed</script>
     </scriptTask>
     <sequenceFlow id="reviewed-verdict" sourceRef="reviewed-record" targetRef="verdict" />
     <exclusiveGateway id="verdict" name="要求修改吗" default="review-passed" />
     <sequenceFlow id="review-changes" sourceRef="verdict" targetRef="answer"><conditionExpression xsi:type="tFormalExpression">=reviewed-record.route = "answer"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="review-stuck" sourceRef="verdict" targetRef="stuck"><conditionExpression xsi:type="tFormalExpression">=reviewed-record.route = "stuck"</conditionExpression></sequenceFlow>
     <!-- 通过：回到「开 PR 或更新」，PR 正文和批准卡换成这一轮的结论，再按那里的门去验收或合并前检查。 -->
     <sequenceFlow id="review-passed" sourceRef="verdict" targetRef="pr" />
 
-    <!-- 第三次评审仍要求修改：不再交给主 Agent，由你决定继续修（次数清零）、不改往下走（同主 Agent 在「处理评审意见」选「不改」）还是暂不合并。 -->
-    <userTask id="stuck" name="评审三轮没过" coda:assignee="user" coda:status="评审三轮没过：等你决定">
-      <documentation>PR {{review.pr}} 评审了三次仍要求修改。还开着的必须修：
-
-{{review.findings}}
-
-选「继续修」：交回主 Agent 处理评审意见，重新计数。
-选「不改，往下走」：备注可不写，建议写为什么放行；与主 Agent 在「处理评审意见」选「不改」同一条路：记下理由，之后只重跑检查，不再评审，然后到批准卡；理由会写进 PR 和批准卡，注明是你定的。
-选「暂不合并」：流程到此结束，不合并。</documentation>
-      <extensionElements>
-        <coda:choice id="more" name="继续修" primary="true" />
-        <coda:choice id="kept" name="不改，往下走" />
-        <coda:choice id="stop" name="暂不合并" />
-      </extensionElements>
-    </userTask>
-    <sequenceFlow id="stuck-how" sourceRef="stuck" targetRef="stuck-choice" />
-    <exclusiveGateway id="stuck-choice" name="继续修吗" default="stuck-more" />
-    <sequenceFlow id="stuck-kept" sourceRef="stuck-choice" targetRef="kept-record"><conditionExpression xsi:type="tFormalExpression">=stuck.chose.kept</conditionExpression></sequenceFlow>
-    <sequenceFlow id="stuck-stop" sourceRef="stuck-choice" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=stuck.chose.stop</conditionExpression></sequenceFlow>
-    <sequenceFlow id="stuck-more" sourceRef="stuck-choice" targetRef="again" />
-    <scriptTask id="again" name="重新计数" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" again</script>
-    </scriptTask>
-    <sequenceFlow id="again-answer" sourceRef="again" targetRef="answer" />
-    <userTask id="answer" name="处理评审意见" coda:noteLabel="改了什么，或不改的理由">
-      <documentation>评审方要求修改 PR {{review.pr}}，必须修的问题：
+    <!-- 要求修改：不论第几轮都交主 Agent 在这张卡上决定，中途不出用户卡。返工满三轮起（reworks ≥ 3）卡上醒目提醒：非绝对必须修的大问题应带理由放行。 -->
+    <userTask id="answer" name="处理评审意见" coda:noteLabel="改了什么，或带问题放行的理由">
+      <documentation>{{if reviewed-record.notice = null or reviewed-record.notice = "" then "" else reviewed-record.notice + "\n\n"}}评审方要求修改 PR {{review.pr}}（已返工 {{reviewed-record.reworks}} 轮），必须修的问题：
 
 {{review.findings}}
 
@@ -161,25 +139,31 @@
 {{review.rules}}
 
 请照这些规则独立核实：没有可达的触发路径的、属于规则说不报的、按级别的定义其实不算必须修的，都不算成立。
-成立的就修改，提交到分支 {{lane.branch}}，选「已修改」，备注写改了什么；流程重跑检查后复评，只评这次的修改。不改的选「不改」，备注写明理由和依据的规则，会写进 PR 与批准卡，由用户批准时判断，之后只重跑检查，不再评审。</documentation>
+成立且值得现在修的就修改，提交到分支 {{lane.branch}}，选「已修改」，备注写改了什么；流程推送、重跑检查后复评，只评这次的修改，推送出新提交才算一轮返工。
+不改的选「不改，带问题放行」，备注必填，写明放行理由和依据的规则（次要问题可按需自行记录 issue，把链接附在理由里，流程不强制建单）：这一版之后只重跑检查、不再评审，
+PR 与批准卡写明「评审要求修改 · 主 Agent 带问题放行」、未关闭的必须修和你的理由，由用户最终确认是否合并；再推新提交会照常复评，这次放行随之作废。
+不想合并的选「暂不合并」，流程到此结束。
+{{if answer-record.feedback = null or answer-record.feedback = "" then "" else "\n" + answer-record.feedback}}</documentation>
       <extensionElements>
         <coda:choice id="fixed" name="已修改" primary="true" />
-        <coda:choice id="kept" name="不改" note="required" />
+        <coda:choice id="kept" name="不改，带问题放行" note="required" />
+        <coda:choice id="stop" name="暂不合并" />
       </extensionElements>
     </userTask>
     <sequenceFlow id="answered" sourceRef="answer" targetRef="answer-how" />
-    <exclusiveGateway id="answer-how" name="改了吗" default="answer-push" />
-    <sequenceFlow id="answer-kept" sourceRef="answer-how" targetRef="kept-record"><conditionExpression xsi:type="tFormalExpression">=answer.chose.kept</conditionExpression></sequenceFlow>
-    <sequenceFlow id="answer-push" sourceRef="answer-how" targetRef="push" />
-    <scriptTask id="kept-record" name="记下不改的理由" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <!-- 主 Agent 在「处理评审意见」选「不改」，或你在「评审三轮没过」选「不改，往下走」：同一步记下理由，BY 区分是谁定的。 -->
-      <extensionElements>
-        <coda:env name="ANSWER" value="=if stuck.chose.kept = true then stuck else answer" />
-        <coda:env name="BY" value='=if stuck.chose.kept = true then "user" else "agent"' />
-      </extensionElements>
-      <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" kept</script>
+    <exclusiveGateway id="answer-how" name="暂不合并吗" default="answer-record-flow" />
+    <sequenceFlow id="answer-stop" sourceRef="answer-how" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=answer.chose.stop</conditionExpression></sequenceFlow>
+    <sequenceFlow id="answer-record-flow" sourceRef="answer-how" targetRef="answer-record" />
+    <!-- 「已修改」算一次返工（累计、不清零）后去推送；「不改，带问题放行」理由为空交回这张卡，有理由就记下放行（绑定当前提交）回「开 PR 或更新」。 -->
+    <scriptTask id="answer-record" name="记下处理评审意见" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="ANSWER" value="=answer" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/simple.mjs" answered</script>
     </scriptTask>
-    <sequenceFlow id="kept-pr" sourceRef="kept-record" targetRef="pr" />
+    <sequenceFlow id="answer-recorded" sourceRef="answer-record" targetRef="answer-route" />
+    <exclusiveGateway id="answer-route" name="改了还是放行" default="answer-push" />
+    <sequenceFlow id="answer-again" sourceRef="answer-route" targetRef="answer"><conditionExpression xsi:type="tFormalExpression">=answer-record.route = "answer"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="answer-kept" sourceRef="answer-route" targetRef="pr"><conditionExpression xsi:type="tFormalExpression">=answer-record.route = "pr"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="answer-push" sourceRef="answer-route" targetRef="push" />
 
     <subProcess id="acceptance" name="安装与设备验收" coda:optional="true">
       <startEvent id="acceptance-start" />
@@ -348,7 +332,7 @@
       <extensionElements><coda:param name="hook" value="merged" /><coda:param name="commit" value="=pr.head" /></extensionElements>
     </serviceTask>
     <sequenceFlow id="joiners-approve" sourceRef="joiners" targetRef="approve" />
-    <userTask id="approve" name="批准合并" coda:assignee="user" coda:status="检查通过：等你批准合并">
+    <userTask id="approve" name="批准合并" coda:assignee="user" coda:status='=if pr.overridden = true then "评审要求修改（主 Agent 带问题放行）：等你确认合并" else "检查通过：等你批准合并"'>
       <documentation>{{pr.summary}}
 
 ---

@@ -2,7 +2,8 @@
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="deliver-definitions" targetNamespace="https://coda.pub/plugins/composer">
   <!-- 需求交付：统一的多仓开发交付协调器（README「需求交付」）。发现冻结环境的改动，登记成员（review/simple、composer/develop 停在「待交付」交出的 memberReady v1），
-       单张批准卡签署本阶段，逐仓串行合并，在每仓真实的合并提交上运行它批准的合并后流程；台账是产物里的 deliver.json v2。BPMN 2.0，由 Coda 执行。 -->
+       单张批准卡签署本阶段，逐仓串行合并，在每仓真实的合并提交上运行它批准的合并后流程；台账是产物里的 deliver.json v2。
+       成员的 memberReady 带可选字段 reviewOverride（评审要求修改、主 Agent 带问题放行）时，批准卡在该成员下写明未关闭的必须修与放行理由，它也是签署内容的一部分。BPMN 2.0，由 Coda 执行。 -->
   <process id="deliver" name="需求交付" isExecutable="true" coda:title='{{if inputs.title = "" then "需求交付" else "交付：" + inputs.title}}'>
     <extensionElements>
       <coda:input name="title" label="需求名" default="" description="留空时由主 Agent 在第一张任务里写" />

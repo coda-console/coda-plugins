@@ -51,8 +51,9 @@ if (action === 'branch') {
     git('fetch', 'origin', base);
     git('push', 'origin', `FETCH_HEAD:refs/heads/${branch}`);
   }
-  const { pushed, lead, sources, leadChangesRequested } = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {};
-  writeFileSync(statePath, JSON.stringify({ title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed },
+  // 块的合入结果（含带问题放行）是合进需求分支的事实，从头重跑也留着：按需求分支上还在的提交再认。
+  const { pushed, lead, sources, leadChangesRequested, pieceResults } = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {};
+  writeFileSync(statePath, JSON.stringify({ title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed }, ...pieceResults && { pieceResults },
     ...configuredLead && { lead: lead ?? { threadId: env.CODA_THREAD_ID, selection: JSON.parse(env.LEAD_SESSION || 'null'), impl: env.LEAD_AGENT_IMPL || null },
       sources: sources ?? {}, leadChangesRequested } }));
   for (const [name, value] of Object.entries({ title: env.TITLE, goal: env.GOAL, base, branch })) output(name, value);
@@ -72,7 +73,7 @@ const viewPr = (url, fields) => JSON.parse(ghOwn('pr', 'view', url, '--json', fi
 const prRevision = () => viewPr(state.pr, 'baseRefName,baseRefOid,headRefOid');
 // 这一版（目标分支与 PR 提交）上做的检查、评审、签核都作废：下次提交验收重新跑。
 const voidGates = () => {
-  for (const key of ['checks', 'overall', 'outcome', 'settled', 'reviewedPieces', 'signoff', 'leadSnapshot', 'leadEscalation']) delete state[key];
+  for (const key of ['checks', 'overall', 'outcome', 'settled', 'reviewedPieces', 'signoff', 'leadSnapshot', 'leadEscalation', 'overallOverride']) delete state[key];
 };
 // PR 现在还是记下的这一版：目标分支名、目标分支的提交、PR 的提交都没变。变了先作废（只改内存，调用方随后落盘），返回原因；没变返回空串。
 // 目标分支被改成别的时要先在 GitHub 上改回去，改回后同样要重跑检查与评审。
@@ -117,12 +118,15 @@ const leadReason = (auto, signoff) => {
 // 再加上 first-parent 上没带它的提交（跟上目标分支的块的合并提交等）。流程直接推的另列，不算块。
 // 汇总是紧凑 Markdown，批准卡与 PR 描述共用：短提交号写成行内代码，块的短提交号链到它的运行（GitHub 不认 coda:// 链接，只显示提交号）；
 // 链接只包住提交号，标题原样跟在后面，标题里的行内代码、网址照常渲染，不用转义。
+// 带 Coda-Piece 却没收到块正常结束的合入回执（state.pieceResults 里没有它：块推完需求分支后删临时分支失败、需求运行走了 piece-failed 等）的块，
+// 那一行后面注明，批准的人不会当它已经评审干净（它也不算评成过，不跳过整体评审、不自动合并）。
+const UNCONFIRMED = '（未收到正常合入回执，请核对块评审记录）';
 const pieces = (base, head) => {
   const direct = new Set((state.pushed ?? []).map(p => p.commit)), range = `${base}..${head}`;
   const first = new Set(git('log', '--first-parent', '--format=%H', range).split('\n'));
   const lines = git('log', '--topo-order', '--reverse', '--format=%H%x09%s%x09%(trailers:key=Coda-Piece,valueonly,separator=%x2C)', range).split('\n').filter(Boolean);
   return lines.map(line => line.split('\t')).filter(([commit, , run]) => (run || first.has(commit)) && !direct.has(commit))
-    .map(([commit, subject, run]) => `- ${run ? `[\`${commit.slice(0, 12)}\`](coda://workflow-runs/${run})` : `\`${commit.slice(0, 12)}\``} ${subject}`).join('\n') || '（还没有合进需求分支的块）';
+    .map(([commit, subject, run]) => `- ${run ? `[\`${commit.slice(0, 12)}\`](coda://workflow-runs/${run})` : `\`${commit.slice(0, 12)}\``} ${subject}${run && !state.pieceResults?.[run] ? ` ${UNCONFIRMED}` : ''}`).join('\n') || '（还没有合进需求分支的块）';
 };
 
 // 这次提交验收的项目检查是否带契约：契约模式，且这次没勾「交用户批准」。
@@ -171,6 +175,49 @@ const openMust = o => o.must.filter(f => f.status !== 'declined');
 const overallText = o => o.lost ? `没评成：调用 review-commit 没有成功，原因见本运行 coda://workflow-runs/${env.GITHUB_RUN_ID} 的「评审整条需求分支」（workflow_status）。`
   : !o.report ? `没评成：${o.line}`
   : [o.line, `必须修 ${openMust(o).length} 条${openMust(o).length ? '：' : '。'}`, ...openMust(o).map(findingLine), `小问题 ${o.nit.length} 条，原有问题 ${o.existing.length} 条。`, `评审原文：${o.report}`].join('\n');
+// 「整体评审结论」卡、继续验收的理由校验和回到进行中的说明共用同一份记录（绝不读不存在的评审）：
+// - record：卡上那次评审，这次提交评的（outcome，评完或没评成）；这次没评（同一 head 再提交验收）就是当前 head 上评完的（overall）；
+// - unresolved：还开着的必须修，这次评完的看它自己；这次没评完、或没评，看最近一次评完的（overall）——它在别的 head 上时，这些条目在当前 head 上
+//   没有重新核实（pending，待复核），照样算未关闭：卡上列出，继续验收要写理由，写进放行记录。
+const overallCard = () => {
+  const o = state.outcome, done = state.overall;
+  const record = o ?? (done?.head === state.head ? done : null);
+  const unresolved = o?.report ? openMust(o) : done ? openMust(done) : [];
+  const pending = !o?.report && done && done.head !== state.head ? openMust(done) : [];
+  const text = [record ? overallText(record) : '', pending.length
+    ? `上一次评完的整体评审（需求分支 head ${done.head.slice(0, 12)}）还没关的必须修，这一轮没有重新核实，在当前 head 上待复核：\n${pending.map(findingLine).join('\n')}` : ''].filter(Boolean).join('\n');
+  return { record, unresolved, text };
+};
+
+// 带问题放行（README.md「带问题放行」）：块合入时带着未关闭的必须修（piece 的 overridden，记在 state.pieceResults，按块运行 ID），
+// 或主 Agent 在「整体评审结论」带着未关闭的必须修选了「继续验收」（state.overallOverride { head, reason, openFindings }，绑定当时的需求分支 head，
+// head 变了就作废）。state.livePieces 是 pr 步骤按需求分支目标分支提交..head 之间还在的提交认出的块（含跟上目标分支的块），只有它们的放行算数。
+// 独立的整体评审在当前 head 上评完、本身就没报必须修（cleanPass；靠主 Agent「#编号 不改」关掉的不算）时整条需求分支不带未决问题，块的放行只作背景；
+// 否则有放行就是这一版的 reviewOverride { by, reason, openFindings }：写进汇总与批准卡，禁止自动合并，随 memberReady 交出。
+const compact = list => (Array.isArray(list) ? list : []).filter(f => f && typeof f.title === 'string')
+  .map(({ id = '', level = 'must', title, location = '', detail = '' }) => ({ id, level, title, location, detail }));
+const cleanPass = () => Boolean(state.overall?.report && state.overall.head === state.head && !state.overall.must.length);
+const overallOverride = () => state.overallOverride?.head === state.head ? state.overallOverride : null;
+const pieceOverrides = () => (state.livePieces ?? []).map(run => ({ run, ...state.pieceResults?.[run] })).filter(p => p.overridden);
+const overrideEntries = () => [
+  ...overallOverride() ? [{ kind: 'overall', head: state.overallOverride.head, reason: state.overallOverride.reason, openFindings: state.overallOverride.openFindings }] : [],
+  ...pieceOverrides().map(p => ({ kind: 'piece', run: p.run, title: p.title, commit: p.commit, returns: p.returns, reason: p.reason, openFindings: p.open })),
+];
+const entryLabel = e => e.kind === 'overall' ? `整体评审（head ${e.head.slice(0, 12)}）` : `块「${e.title}」（运行 ${e.run}，已退回 ${e.returns} 轮）`;
+function reviewOverride() {
+  const entries = overrideEntries();
+  if (cleanPass() || !entries.length) return null;
+  return { by: 'agent', reason: entries.map(e => `${entryLabel(e)}：${e.reason}`).join('\n'), openFindings: entries.flatMap(e => e.openFindings) };
+}
+// 每块的退回轮数与理由写在 reason 里（entryLabel），交付的批准卡按成员原样列出。
+// 汇总与批准卡最上面的醒目一段：每条放行的出处、未关闭的必须修与主 Agent 的理由。整体评审已在当前 head 通过时，块的放行降为背景说明。
+const overrideText = () => {
+  const entries = overrideEntries();
+  if (!entries.length) return '';
+  const body = entries.map(e => [`- **${entryLabel(e)}**`, ...e.openFindings.map(f => `  - ${findingLine(f).slice(2)}`), `  - 主 Agent 的放行理由：${flat(e.reason)}`].join('\n')).join('\n');
+  return cleanPass() ? `### 背景：块评审曾带问题放行（整体评审已在当前 head 通过，不再算未决）\n${body}`
+    : `### ⚠ 评审要求修改 · 主 Agent 带问题放行\n下面这些必须修没有关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认：\n${body}`;
+};
 
 // 「需求进行中」派块时备注最前面换人的行（README.md「派块」）：一行一个角色，冒号后先写 Agent 实例引用（coda://agents/<UUID>），再按需写「模型 …」「强度 …」「模式 …」，逗号隔开；
 // 可带 Markdown 列表的「- 」。备用执行者和评审者写「无」表示这一块不用。没写的角色用开工值（流程里用 FEEL 拼成 agent 对象）。
@@ -237,7 +284,7 @@ switch (action) {
     break;
   }
   // 块合进了需求分支：下一次「需求进行中」写上合入的提交和块的运行。最后一次交付评成了的块记进 reviewedPieces，整体评审与自动合并看它。
-  case 'piece-landed':
+  case 'piece-landed': {
     if (env.REVIEWED === 'true') (state.reviewedPieces ??= []).push(env.PIECE_RUN);
     if (direct && env.PIECE_SOURCE) {
       const source = JSON.parse(env.PIECE_SOURCE);
@@ -246,8 +293,15 @@ switch (action) {
         for (const sha of source.commits) state.sources[sha] ??= { agent, openMust, run: env.PIECE_RUN, ...sha === source.landed && { note } };
       }
     }
-    back(`块「${env.TITLE}」已合进需求分支 ${state.branch}：提交 ${env.COMMIT}，运行 coda://workflow-runs/${env.PIECE_RUN}。${env.BY === 'user' ? '\n这是用户定的：你对这一块的退回已满三次，这次又要退回，用户改成了不退，合进需求分支。' : ''}`);
+    // 块的合入结果按块运行记下，关联合入的提交：之后只认需求分支上还在的（state.livePieces）。
+    let open = [];
+    try { open = compact(JSON.parse(env.PIECE_OPEN || '[]')); } catch { open = []; }
+    const overridden = env.PIECE_OVERRIDDEN === 'true', reason = (env.PIECE_REASON ?? '').trim();
+    (state.pieceResults ??= {})[env.PIECE_RUN] = { commit: env.COMMIT, title: env.TITLE, overridden, reason, open, returns: Number(env.PIECE_RETURNS) || 0 };
+    back(`块「${env.TITLE}」已合进需求分支 ${state.branch}：提交 ${env.COMMIT}，运行 coda://workflow-runs/${env.PIECE_RUN}。${overridden
+      ? `\n这一块带着 ${open.length} 条未关闭的必须修合入（你写的放行理由：${flat(reason)}）：会写进最终汇总与合并批准卡，不会自动合并，由用户最终确认；填了整体评审者的不会因为只合进这一块而跳过整体评审。` : ''}`);
     break;
+  }
   // 块没正常结束（失败、被取消，或主 Agent 在块里选了放弃）：引擎只把调用失败交给出错边界，不带被调运行的原因，所以指向本运行里调用的块。
   // 合入状态不能断言：piece.mjs 的 land 先推需求分支再删临时分支，删除失败时块失败但提交已经合进去了。
   case 'piece-failed':
@@ -279,6 +333,9 @@ switch (action) {
     if (tracked) state.baseCommit = base;
     // 合进过哪几块（块的运行 ID）：说明带 Coda-Piece 的提交，跟上目标分支的块（执行者的合并提交）和流程直接推的不算。整体评审按它定评不评。
     state.landed = git('log', '--format=%(trailers:key=Coda-Piece,valueonly)', `${base}..${state.head}`).split('\n').filter(Boolean);
+    // 块的合入结果只认合入提交还在需求分支上（目标分支提交..head 之间）的：跟上目标分支的块（合并提交没有 trailer）也按提交认。
+    const live = new Set(git('rev-list', `${base}..${state.head}`).split('\n').filter(Boolean));
+    state.livePieces = Object.keys(state.pieceResults ?? {}).filter(run => live.has(state.pieceResults[run].commit));
     const pushedSummary = state.pushed?.length ? `\n\n### 流程直接推到需求分支的提交\n${state.pushed.map(p => `- \`${p.commit.slice(0, 12)}\` ${p.subject}（${p.why}）`).join('\n')}` : '';
     // 汇报原样放最前面，不解析也不补标题：主 Agent 写没写「###」都照样拼。
     const summary = `${state.report}\n\n### 块\n${pieces(base, state.head)}${pushedSummary}\n\n${changes(base, state.head)}`;
@@ -343,13 +400,20 @@ switch (action) {
     output('route', 'pass');
     delete state.outcome;
     delete state.settled;
+    // 整体评审的带问题放行绑定当时的 head：head 变了就作废，不把旧 head 上的理由挂到新 head 上。
+    const staleOverride = Boolean(state.overallOverride && state.overallOverride.head !== state.head);
+    if (staleOverride) delete state.overallOverride;
     if (direct) {
       delete state.signoff;
       delete state.leadSnapshot;
       delete state.leadEscalation;
     }
     save();
-    output('review', String(!direct && env.REVIEWER === 'true' && (state.again || (contracted ? state.overall?.head !== state.head : !(state.landed.length === 1 && piecesReviewed()) && !state.overall))));
+    // 监督开发：这次运行还没评过时评（只合进了一块、它评成过且没有块带问题放行才跳过）；评过了，但那次评审有没关的必须修或在它上面带问题放行过、
+    // 而 head 已经变了，也在新 head 上重评，不把旧结论与旧理由带过来。契约模式按 head 评。
+    const stale = state.overall && state.overall.head !== state.head && (openMust(state.overall).length > 0 || staleOverride);
+    output('review', String(!direct && env.REVIEWER === 'true' && (state.again || (contracted ? state.overall?.head !== state.head
+      : state.overall ? stale : !(state.landed.length === 1 && piecesReviewed() && !pieceOverrides().length)))));
     output('evidence', `项目检查：\n${checksText(state.checks, state.head)}`);
     break;
   case 'lead-plan': {
@@ -412,6 +476,8 @@ switch (action) {
       writeFileSync(report, env.REPORT);
       state.overall = state.outcome = { head: state.head, line: env.LINE, report, must: of('must').map((f, i) => contracted ? { ...f, id: `#${i + 1}` } : f), nit: of('nit'), existing: of('existing') };
       if (state.overall.must.length) state.overallMust = true;
+      // 新的整体评审结论替换旧的：之前在旧结论上带问题继续验收的理由不再算数。
+      delete state.overallOverride;
     }
     save();
     break;
@@ -426,10 +492,13 @@ switch (action) {
       output('auto', 'false');
       break;
     }
+    // 有效的带问题放行只判一次：直审与非直审都据此不自动合并。
+    const released = overrideText(), override = reviewOverride(), held = override ? '有带着未关闭必须修的放行，须用户最终确认' : '';
+    output('overridden', String(Boolean(override)));
     if (direct) {
-      const reason = leadReason(env.AUTO, state.signoff);
+      const reason = leadReason(env.AUTO, state.signoff) || held;
       output('route', 'accept');
-      output('summary', [state.signoff && `主 Agent 签核结论：${state.signoff.note}`, reason && `人工合并批准：${reason}。`, env.SUMMARY].filter(Boolean).join('\n\n'));
+      output('summary', [released, state.signoff && `主 Agent 签核结论：${state.signoff.note}`, reason && `人工合并批准：${reason}。`, env.SUMMARY].filter(Boolean).join('\n\n'));
       output('auto', String(!reason));
       output('review', '');
       output('note', state.signoff ? '，已记录直审签核结论' : '');
@@ -442,8 +511,8 @@ switch (action) {
     // 契约模式主 Agent 在整体评审卡上关掉的必须修（state.declined，换 head 重评、修了别的条目也留着）：写进汇总让用户看到取舍，标明是在哪个 head 上关的。
     const declined = state.declined ?? [];
     if (declined.length) minor.unshift(['### 需要你知道：整体评审的必须修，主 Agent 定了不改', ...declined.map(f => `${findingLine(f)}${f.reason ? `：${flat(f.reason)}` : ''}（在 head ${f.head.slice(0, 12)} 上关掉）`)].join('\n'));
-    const body = [env.SUMMARY, ...minor].join('\n\n');
-    if (minor.length) {
+    const body = [released, env.SUMMARY, ...minor].filter(Boolean).join('\n\n');
+    if (minor.length || released) {
       const path = join(env.RUNNER_TEMP, 'pr.md');
       writeFileSync(path, body);
       ghOwn('pr', 'edit', state.pr, '--body-file', path);
@@ -451,18 +520,40 @@ switch (action) {
     // 交用户批准的这次提交：批准卡和待交付卡先显示的汇总最前面写明，不进 PR 描述。
     const escalated = contracted && state.escalate === true;
     const summary = escalated ? `【交用户批准】这次提交是主 Agent 交给用户批准的，项目检查没有按契约校验，不自动合并。\n范围门禁的违例：${state.gate.outside.length || state.gate.missing.length ? `\n${violationText(state.gate)}` : '没有。'}\n\n${body}` : body;
-    output('route', !state.settled && o && (o.lost || !o.report || openMust(o).length) ? 'review' : 'accept');
+    // 监督开发同一个 head 再提交验收（没重评）：当前 head 上评完的整体评审还有没关的必须修，又没有针对这个 head 的放行，照样出「整体评审结论」，
+    // 要么写理由带问题放行，要么回去修，不能绕过。
+    const unanswered = !contracted && !o && done?.head === state.head && openMust(done).length > 0 && !overallOverride();
+    output('route', !state.settled && ((o && (o.lost || !o.report || openMust(o).length)) || unanswered) ? 'review' : 'accept');
     output('summary', summary);
     const gate = state.gate, scoped = gate?.head === state.head && !gate.outside.length && !gate.missing.length;
-    output('auto', String(!escalated && env.AUTO === 'true' && (contracted ? scoped && done?.head === state.head && !openMust(done).length && !(o && (o.lost || !o.report)) : Boolean(done || piecesReviewed()) && !state.overallMust)));
-    output('review', o ? overallText(o) : '');
+    // 带问题放行（reviewOverride）的一律不自动合并，交用户在批准卡上最终确认。
+    output('auto', String(!escalated && !held && env.AUTO === 'true' && (contracted ? scoped && done?.head === state.head && !openMust(done).length && !(o && (o.lost || !o.report)) : Boolean(done || piecesReviewed()) && !state.overallMust)));
+    output('review', o || unanswered ? overallCard().text : '');
     output('note', !done ? '' : done.head === state.head ? '，整条需求分支已整体评审' : `，整条需求分支在 ${done.head.slice(0, 12)} 时整体评审过`);
     break;
   }
   case 'review': {
     const { choice, note = '' } = JSON.parse(env.REVIEW);
+    // 选「继续验收」时还开着的必须修（overallCard 的 unresolved：这次评完的结论；这次没评完或没评就是最近一次评完的，含别的 head 上待复核的）。
+    // 契约模式先扣掉这次备注里「#编号 不改」关掉的（只关这次评完、卡上列出的）。还有就是带问题放行：必须写明放行理由（契约模式不算「#编号 不改」那几行），
+    // 空白的带着原因回到这张卡，什么都不记。
+    const card = overallCard(), closing = contracted && state.outcome?.must ? declinedIn(note).map(d => d.id) : [];
+    const remaining = choice === 'continue' ? card.unresolved.filter(f => !closing.includes(f.id)) : [];
+    const reason = (contracted ? note.replace(/^[^\S\n]*(?:[-*][^\S\n]*)?#\d+[^\S\n]*不改[^\S\n]*(?:$|[：:，,].*$)/gm, '') : note).trim();
+    if (remaining.length && !reason) {
+      output('route', 'review');
+      output('feedback', `还有 ${remaining.length} 条未关闭的必须修，带着它们继续验收必须在备注写明放行理由（为什么现在不修、依据；次要问题可按需自行记录 issue 并附链接）${contracted ? '；单独一行的「#编号 不改」只关那一条，不算放行理由' : ''}。这次没有继续。`);
+      break;
+    }
+    output('feedback', '');
+    if (choice === 'continue') {
+      if (remaining.length) state.overallOverride = { head: state.head, reason, openFindings: compact(remaining) };
+      else delete state.overallOverride;
+    }
     // 契约模式：备注里单独一行写「#编号 不改」（shared.mjs declinedIn）只关掉这张卡上列出的必须修（这次提交评完的 outcome，没评成的卡上没有条目），不存在的编号不理；
     // 关掉的记在 overall 的条目上，并记进 state.declined 留到最后的汇总。选「继续验收」回到「整理整体评审」按关掉后的结果重算汇总与自动合并，不再出这张卡（settled，下次提交验收清掉）。
+    // 监督开发同样回到「整理整体评审」，把带问题放行写进汇总与批准卡。
+    if (choice === 'continue') state.settled = true;
     if (contracted) {
       for (const { id, reason } of state.outcome?.must ? declinedIn(note) : []) {
         const f = state.outcome.must.find(f => f.id === id);
@@ -471,10 +562,9 @@ switch (action) {
         // 同一 head 重评后又把同一条关掉，不重复记。
         if (!state.declined?.some(d => d.head === state.head && d.title === f.title && d.location === f.location)) (state.declined ??= []).push({ head: state.head, id, title: f.title, location: f.location, reason });
       }
-      if (choice === 'continue') state.settled = true;
-      save();
     }
-    if (choice === 'progress') back(`整体评审后主 Agent 选了回到进行中。${note.trim() ? `\n${note}` : ''}\n整体评审的结论：\n${overallText(state.outcome)}`);
+    save();
+    if (choice === 'progress') back(`整体评审后主 Agent 选了回到进行中。${note.trim() ? `\n${note}` : ''}\n整体评审的结论：\n${overallCard().text}`);
     output('route', choice);
     break;
   }
@@ -508,6 +598,9 @@ switch (action) {
       repo: `${url.host}/${url.repo}`, pr: { number: Number(url.number), url: url.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
       lane: state.branch, method: 'merge',
       checks: { checkRuns: state.checks.runs, premergeRuns: JSON.parse(env.PREMERGE_RUNS), githubHead: now.headRefOid } };
+    // 这一版带问题放行：附上放行记录（可选字段，v1 其余字段不变），交付在批准卡上写明、纳入签署内容。
+    const override = reviewOverride();
+    if (override) ready.reviewOverride = override;
     state.attempt = attempt;
     state.ready = ready;
     save();

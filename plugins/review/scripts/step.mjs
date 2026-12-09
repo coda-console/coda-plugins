@@ -11,6 +11,15 @@ export const output = (name, value) => {
 };
 export const summary = text => { if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`); };
 
+// 「不改，带问题放行」的理由（简易开发的「处理评审意见」与 PR 生命流程的「核对放行理由」共用）：答复的备注去掉首尾空白；空白不放行，带着这句回到原卡。
+// Agent 侧的卡已要求备注，这里是脚本侧的兜底。
+export const releaseReason = answer => String(answer?.note ?? '').trim();
+export const RELEASE_REASON_MISSING = '选「不改，带问题放行」必须在备注写明放行理由（为什么这些必须修可以不修、依据的规则；次要问题可附自行记录的 issue 链接）。这次没有放行，请重新答复。';
+// 返工满三轮起每一轮都在主 Agent 的原卡上提醒（简易开发、PR 生命流程同一句话）：写实际返工了几轮，不推算评审序号。
+export const overdue = reworks => `⚠ 已超三轮：已按评审意见返工 ${reworks} 轮，评审仍要求修改，返工效率已经很低。`
+  + '如果不是非常大、绝对必须修的问题，这里就应该选「不改，带问题放行」，在备注写明放行理由；次要问题可按需自行记录 issue，把链接附在理由里（流程不强制建单）。'
+  + '只有确认存在绝对必须修的大问题时才继续修。';
+
 // A pull request's standard HTTPS address on any GitHub host (github.com or an Enterprise one): `https://host/owner/name/pull/N`
 // and nothing else (`pull` in lower case, as gh has it); the host is lower-cased, at most 253 characters, and no IP literal (its last
 // label is not all digits). Null for anything else.

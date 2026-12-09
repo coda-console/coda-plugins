@@ -104,16 +104,16 @@ test('简易开发推送主 Agent 分支的最新提交到运行自己的分支�
   assert.equal(f.remote('refs/heads/simple/run-1'), first);
   assert.equal(f.remote('refs/heads/agent/work'), '', '主 Agent 的分支不推');
   const opened = f.run('pr', { DEVICES: 'true' });
-  assert.deepEqual(opened, { url: 'https://github.com/acme/app/pull/7', head: first, review: 'true', device: 'true', summary: report });
+  assert.deepEqual(opened, { url: 'https://github.com/acme/app/pull/7', head: first, review: 'true', device: 'true', summary: report, overridden: 'false' });
   const created = f.calls().find(c => c.args[1] === 'create');
   assert.deepEqual(created.args.slice(0, 10), ['pr', 'create', '-R', 'acme/app', '--base', 'main', '--head', 'simple/run-1', '--title', '修好输入框']);
   assert.equal(created.body, report);
-  // 评审要求修改后主 Agent 不改，理由写进 PR 与批准卡；之后不再评审。
-  assert.deepEqual(f.run('reviewed', { REVIEW: JSON.stringify({ decision: 'REQUEST_CHANGES', line: '评审要求修改（REQUEST_CHANGES）', report: '必须修 1 条。\n\n### 必须修\n\n- 漏了空值' }) }), { route: 'answer' });
-  f.run('kept', { ANSWER: JSON.stringify({ choice: 'kept', note: '空值在上游已挡住' }) });
+  // 评审要求修改后主 Agent 带问题放行，理由写进 PR 与批准卡；这一版之后不再评审。
+  assert.deepEqual(f.run('reviewed', { REVIEW: JSON.stringify({ decision: 'REQUEST_CHANGES', line: '评审要求修改（REQUEST_CHANGES）', report: '必须修 1 条。\n\n### 必须修\n\n- 漏了空值' }) }), { route: 'answer', reworks: '0', notice: '' });
+  assert.deepEqual(f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: '空值在上游已挡住' }) }), { route: 'pr', feedback: '' });
   const kept = f.run('pr', { DEVICES: 'true' });
-  assert.equal(kept.review, 'false');
-  assert.equal(kept.summary, `${report}\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**没有照评审意见改的**：\n空值在上游已挡住`);
+  assert.deepEqual([kept.review, kept.overridden], ['false', 'true']);
+  assert.equal(kept.summary, `${report}\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）**\n\n**主 Agent 的放行理由**：\n空值在上游已挡住`);
   const edited = f.calls().filter(c => c.args[1] === 'edit');
   assert.deepEqual(edited.map(c => c.args.slice(0, 3)), [['pr', 'edit', 'https://github.com/acme/app/pull/7']]);
   assert.match(edited[0].body, /<details><summary>评审意见<\/summary>\n\n必须修 1 条。\n\n### 必须修/);
@@ -137,48 +137,84 @@ test('简易开发推送主 Agent 分支的最新提交到运行自己的分支�
   assert.equal(f.calls().filter(c => c.args[1] === 'create').length, 1);
 });
 
-test('评审三轮没过用户选「不改，往下走」：理由写进 PR 和批准卡并注明是用户定的，之后不再评审；主 Agent 选「不改」的写法不变', t => {
-  const f = fixture(t);
-  f.git('switch', '-q', '-c', 'agent/work'); f.commit('one', '改动');
-  f.run('push', { REPORT: JSON.stringify({ note: '汇报' }) });
-  const changes = JSON.stringify({ decision: 'REQUEST_CHANGES', line: '评审要求修改（REQUEST_CHANGES）', report: '必须修 1 条。' });
-  for (let n = 1; n <= 3; n++) { if (n > 1) { f.commit('one', `第 ${n} 次`); f.run('push'); } assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'true'); f.run('reviewed', { REVIEW: changes }); }
-  assert.equal(f.state().rounds, 3);
-  f.run('kept', { ANSWER: JSON.stringify({ choice: 'kept', note: '这条风险我接受' }), BY: 'user' });
-  const opened = f.run('pr', { DEVICES: 'false' });
-  assert.equal(opened.review, 'false', '之后不再评审');
-  assert.equal(opened.summary, '汇报\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**评审三轮没过，用户决定不改，放行的理由**：\n这条风险我接受');
-  assert.match(f.calls().filter(c => c.args[1] === 'edit').at(-1).body, /用户决定不改，放行的理由\*\*：\n这条风险我接受/);
-  f.commit('one', '检查没过后修的'); f.run('push');
-  assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'false', '放行后再改只重跑检查');
-  // 用户的卡不要求附言：没写理由也放行，PR 和批准卡只写用户的决定，没有空的理由。
-  for (const note of [undefined, '', '  ']) {
-    f.run('kept', { ANSWER: JSON.stringify({ choice: 'kept', note }), BY: 'user' });
-    assert.equal(f.run('pr', { DEVICES: 'false' }).summary, '汇报\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**评审三轮没过，用户决定不改，放行。**');
-  }
-});
+// 评审要求修改的一轮：主 Agent 选「已修改」（算一次返工）、提交、推送、开 PR 或更新（要评审）、记下评审。
+const CHANGES = JSON.stringify({ decision: 'REQUEST_CHANGES', line: '评审要求修改（REQUEST_CHANGES）', report: '必须修 1 条。', findings: '- 漏了空值',
+  open: JSON.stringify([{ id: 'abc-1', level: 'must', kind: 'correctness', title: '漏了空值', location: 'a.js:3', detail: '空值时崩溃', lacking: '还缺判空' }]) });
+const PASSED = JSON.stringify({ decision: 'COMMENT', line: '评审通过（COMMENT）：没有要修的', report: '没有要修的；小问题 1 条。' });
+const rework = (f, n, review = CHANGES) => {
+  assert.deepEqual(f.run('answered', { ANSWER: JSON.stringify({ choice: 'fixed', note: `第 ${n} 次` }) }), { route: 'push', feedback: '' });
+  assert.equal(f.state().reworks, n - 1, '答「已修改」时还不算');
+  f.commit('one', `第 ${n} 次`);
+  assert.equal(f.run('push').route, 'checks');
+  assert.deepEqual([f.state().reworks, f.state().pendingRework], [n, undefined], '推送出新提交才算一轮');
+  assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'true', `第 ${n} 次返工后复评`);
+  return f.run('reviewed', { REVIEW: review });
+};
 
-test('评审要求修改：改了就复评；第三次仍要求修改出用户卡，继续修清零；通过后不再评审', t => {
+test('评审要求修改：每轮都交回主 Agent 原卡，返工次数累计不清零；满三轮起每一轮都提醒带问题放行，不出用户卡', t => {
   const f = fixture(t);
   f.git('switch', '-q', '-c', 'agent/work'); f.commit('one', '改动');
   f.run('push', { REPORT: JSON.stringify({ note: '汇报' }) });
-  const changes = JSON.stringify({ decision: 'REQUEST_CHANGES', line: '评审要求修改（REQUEST_CHANGES）', report: '必须修 1 条。' });
-  const round = (n, review = changes) => { f.commit('one', `第 ${n} 次`); f.run('push'); assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'true', `第 ${n} 次`); return f.run('reviewed', { REVIEW: review }).route; };
   assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'true');
-  assert.equal(f.run('reviewed', { REVIEW: changes }).route, 'answer');
-  assert.equal(round(2), 'answer');
-  assert.equal(round(3), 'stuck');
-  assert.equal(f.state().rounds, 3);
-  f.run('again');
-  assert.equal(f.state().rounds, 0);
-  assert.equal(round(4), 'answer');
-  assert.equal(round(5, JSON.stringify({ decision: 'COMMENT', line: '评审通过（COMMENT）：没有要修的', report: '没有要修的；小问题 1 条。' })), 'passed');
-  // 复评通过后回到「开 PR 或更新」：批准卡的 summary 和 PR 正文都是这一轮的结论，不再评审。
+  assert.deepEqual(f.run('reviewed', { REVIEW: CHANGES }), { route: 'answer', reworks: '0', notice: '' });
+  for (const n of [1, 2]) assert.deepEqual(rework(f, n), { route: 'answer', reworks: String(n), notice: '' }, `返工 ${n} 轮还不提醒`);
+  // 第 3 次返工修完、第 4 次评审起，之后每一轮（第 4、5 次返工……）都提醒，不封顶、不截断，仍是主 Agent 的卡。
+  for (const n of [3, 4, 5]) {
+    const out = rework(f, n);
+    assert.deepEqual([out.route, out.reworks], ['answer', String(n)]);
+    assert.ok(out.notice.startsWith(`⚠ 已超三轮：已按评审意见返工 ${n} 轮，评审仍要求修改，返工效率已经很低。`), out.notice);
+    assert.doesNotMatch(out.notice, /第 \d+ 次评审/, '只写实际返工轮数，不推算评审序号');
+    assert.match(out.notice, /如果不是非常大、绝对必须修的问题，这里就应该选「不改，带问题放行」，在备注写明放行理由；次要问题可按需自行记录 issue，把链接附在理由里（流程不强制建单）/);
+    assert.equal(f.state().reworks, n);
+  }
+  // 通过不清零；通过后再推新提交照常复评（增量），次数接着数。
+  assert.deepEqual(rework(f, 6, PASSED), { route: 'passed', reworks: '6', notice: '' });
   const passed = f.run('pr', { DEVICES: 'false' });
-  assert.deepEqual([passed.review, passed.summary], ['false', '汇报\n\n**评审**：评审通过（COMMENT）：没有要修的']);
+  assert.deepEqual([passed.review, passed.summary, passed.overridden], ['false', '汇报\n\n**评审**：评审通过（COMMENT）：没有要修的', 'false']);
   assert.match(f.calls().filter(c => c.args[1] === 'edit').at(-1).body, /<summary>评审意见<\/summary>\n\n没有要修的；小问题 1 条。/);
   f.commit('one', '检查没过后修的'); f.run('push');
-  assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'false', '通过后再改只重跑检查');
+  assert.deepEqual([f.state().reviewed, f.state().reworks, f.state().review], [false, 6, undefined]);
+  assert.equal(f.run('pr', { DEVICES: 'false' }).review, 'true', '新提交照常复评');
+  const again = f.run('reviewed', { REVIEW: CHANGES });
+  assert.deepEqual([again.route, again.reworks], ['answer', '6']);
+  assert.match(again.notice, /已按评审意见返工 6 轮，评审仍要求修改/);
+  // 设备验收、检查失败再改不算返工。
+  f.run('accepted', { ROUTE: 'failed', DEVICE: JSON.stringify({ choice: 'no', note: '不行' }) });
+  assert.equal(f.state().reworks, 6);
+});
+
+test('带问题放行：理由为空回到原卡；有理由记为主 Agent 放行（绑定当前提交），PR 与批准卡写明未关闭的必须修与理由；新提交作废旧放行', t => {
+  const f = fixture(t);
+  f.git('switch', '-q', '-c', 'agent/work'); f.commit('one', '改动');
+  f.run('push', { REPORT: JSON.stringify({ note: '汇报' }) });
+  f.run('pr', { DEVICES: 'false' });
+  f.run('reviewed', { REVIEW: CHANGES });
+  for (const n of [1, 2, 3]) rework(f, n);
+  const head = f.state().head;
+  // Agent 侧的卡已要求备注，脚本再兜一次底：空白理由不放行，带着原因回到「处理评审意见」。
+  for (const note of [undefined, '', ' \n ']) {
+    assert.deepEqual(f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note }) }), { route: 'answer', feedback: '选「不改，带问题放行」必须在备注写明放行理由（为什么这些必须修可以不修、依据的规则；次要问题可附自行记录的 issue 链接）。这次没有放行，请重新答复。' });
+    assert.deepEqual([f.state().reviewed, f.state().reviewOverride, f.state().reworks], [false, undefined, 3], JSON.stringify(note));
+  }
+  assert.deepEqual(f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: ' 只在少见路径，已记 https://github.com/acme/app/issues/9 \n' }) }), { route: 'pr', feedback: '' });
+  const reason = '只在少见路径，已记 https://github.com/acme/app/issues/9';
+  assert.deepEqual([f.state().reviewed, f.state().reworks, 'kept' in f.state(), 'keptBy' in f.state()], [true, 3, false, false], '放行只记在 reviewOverride 一处');
+  assert.deepEqual(f.state().reviewOverride, { by: 'agent', head, reworks: 3, reason,
+    openFindings: [{ id: 'abc-1', level: 'must', title: '漏了空值', location: 'a.js:3', detail: '空值时崩溃' }] });
+  const released = f.run('pr', { DEVICES: 'false' });
+  assert.deepEqual([released.review, released.overridden], ['false', 'true'], '这一版只重跑检查，批准卡显示带问题放行');
+  assert.equal(released.summary, `汇报\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 3 轮）**\n\n**未关闭的必须修**：\n- abc-1 漏了空值（\`a.js:3\`）\n\n**主 Agent 的放行理由**：\n${reason}`);
+  assert.doesNotMatch(released.summary, /用户/, '放行署名主 Agent，绝不写成用户');
+  assert.ok(f.calls().filter(c => c.args[1] === 'edit').at(-1).body.startsWith(released.summary), 'PR 正文同样写明');
+  // 新提交：旧版本的放行与评审结论作废，照常复评；返工次数不清。
+  f.commit('one', '合并前检查没过后修的'); f.run('push');
+  const now = f.state();
+  assert.deepEqual([now.reviewed, now.reviewOverride, now.review, now.reworks], [false, undefined, undefined, 3]);
+  const next = f.run('pr', { DEVICES: 'false' });
+  assert.deepEqual([next.review, next.overridden, next.summary], ['true', 'false', '汇报']);
+  // 放行只认绑定的那一版：状态里留着旧版本的放行（如重放）也不写进新版本的批准卡。
+  writeFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), JSON.stringify({ ...f.state(), reviewOverride: { by: 'agent', head, reworks: 3, reason, openFindings: [] } }));
+  assert.equal(f.run('pr', { DEVICES: 'false' }).overridden, 'false');
 });
 
 test('准备分支：给了就用给的；没给就从目标分支的最新提交开 agent/simple-<运行>，再走同一遍时沿用', t => {
@@ -214,7 +250,7 @@ test('检查没过交回主 Agent 并写明运行；合并冲突交回，其余�
   f.run('merge', { MERGE_EXIT: '1', GH_STATE: 'OPEN', GH_MERGEABLE: 'MERGEABLE' }, 1);
 });
 
-test('简易开发的流程定义：开启时什么都不必选，第一张任务不叫醒主 Agent，修改后复评、三轮没过交用户，用户的卡不要求附言、主 Agent 的拒绝必须附言', async () => {
+test('简易开发的流程定义：开启时什么都不必选，第一张任务不叫醒主 Agent，修改后复评，不论第几轮都交回主 Agent 原卡（没有三轮用户卡），带问题放行必须附言', async () => {
   const { root, problem } = await readWorkflow(workflow, 'simple'); assert.ok(!problem, problem);
   const process = root.rootElements.find(e => e.$type === 'bpmn:Process');
   const acceptance = process.flowElements.find(e => e.id === 'acceptance');
@@ -235,10 +271,15 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   assert.deepEqual([inputs.reviewer.type, inputs.reviewer.defaultFrom, inputs.reviewer.required], ['agent', undefined, undefined], '不选按评审组合');
   assert.deepEqual([inputs.devices.type, inputs.devices.default], ['boolean', 'false']);
   assert.deepEqual([nodes.report.wake, nodes.report.assignee], ['false', undefined]);
-  for (const [id, choices] of [['report', [['done', 'required']]], ['answer', [['fixed', undefined], ['kept', 'required']]],
-    ['device', [['yes', undefined], ['no', undefined]]], ['approve', [['merge', undefined], ['stop', undefined]]], ['stuck', [['more', undefined], ['kept', undefined], ['stop', undefined]]], ['preview', [['installed', undefined], ['changed', 'required']]]])
+  for (const [id, choices] of [['report', [['done', 'required']]], ['answer', [['fixed', undefined], ['kept', 'required'], ['stop', undefined]]],
+    ['device', [['yes', undefined], ['no', undefined]]], ['approve', [['merge', undefined], ['stop', undefined]]], ['preview', [['installed', undefined], ['changed', 'required']]]])
     assert.deepEqual(values(nodes[id]).map(v => [v.id, v.note]), choices, id);
-  for (const id of ['device', 'approve', 'stuck']) assert.equal(nodes[id].assignee, 'user');
+  assert.deepEqual(values(nodes.answer).map(v => v.name), ['已修改', '不改，带问题放行', '暂不合并']);
+  assert.equal(values(nodes.answer)[0].primary, true);
+  for (const id of ['device', 'approve']) assert.equal(nodes[id].assignee, 'user');
+  // 中途打扰用户的「评审三轮没过」与它的分支都没有了。
+  for (const id of ['stuck', 'stuck-choice', 'again', 'kept-record', 'review-stuck', 'stuck-kept', 'again-answer']) assert.equal(nodes[id], undefined, id);
+  assert.doesNotMatch(workflow, /三轮没过|次数清零|BY"/);
   for (const id of ['report', 'answer', 'fix', 'preview', 'fill']) assert.equal(nodes[id].assignee, undefined, id);
   // 先准备分支，之后所有步骤与任务都用它定下的分支。
   assert.equal(nodes['start-lane'].targetRef.id, 'lane');
@@ -254,29 +295,30 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   // 开 PR 之后：没评审过先评审，要验收先验收，否则合并前检查。
   for (const [review, device, target] of [[true, true, 'review'], [false, true, 'acceptance'], [false, false, 'premerge']])
     assert.equal(route('after-pr', { pr: { review, device } }), target);
-  for (const [value, target] of [['answer', 'answer'], ['stuck', 'stuck'], ['passed', 'pr']]) assert.equal(route('verdict', { 'reviewed-record': { route: value } }), target);
+  for (const [value, target] of [['answer', 'answer'], ['passed', 'pr']]) assert.equal(route('verdict', { 'reviewed-record': { route: value } }), target);
   assert.equal(nodes['after-review'], undefined, '通过后经「开 PR 或更新」写上这一轮的结论，再由那里的门去验收或合并前检查');
-  // 评审三轮没过：继续修先清零再回到处理评审意见，暂不合并走批准卡同一个结束。
-  assert.equal(route('stuck-choice', { stuck: { chose: { more: true } } }), 'again');
-  assert.equal(route('stuck-choice', { stuck: { chose: { stop: true } } }), 'stopped');
-  assert.equal(route('stuck-choice', { stuck: { chose: { kept: true } } }), 'kept-record', '不改，往下走：与「处理评审意见」选「不改」同一步');
-  assert.equal(nodes['stuck-kept'].targetRef.id, 'kept-record');
-  assert.equal(nodes['again-answer'].targetRef.id, 'answer');
-  // 记下不改的理由取谁的答复：用户在三轮没过卡上选了就取那张卡，否则取主 Agent 的（之前选过「继续修」留下的旧答复不算）。
-  const taken = chose => { const context = { answer: { choice: 'fixed', note: '主 Agent 的答复' }, stuck: { choice: chose, note: '用户的答复', chose: { [chose]: true } } };
-    return [evaluate(params('kept-record').ANSWER.slice(1), context).value.note, evaluate(params('kept-record').BY.slice(1), context).value]; };
-  assert.deepEqual(taken('kept'), ['用户的答复', 'user']);
-  assert.deepEqual(taken('more'), ['主 Agent 的答复', 'agent']);
-  assert.deepEqual([evaluate(params('kept-record').ANSWER.slice(1), { answer: { note: 'x' } }).value.note, evaluate(params('kept-record').BY.slice(1), { answer: { note: 'x' } }).value], ['x', 'agent'], '没出过用户卡');
-  assert.match(nodes.stuck.documentation[0].text, /继续修[\s\S]*不改，往下走[\s\S]*备注可不写[\s\S]*注明是你定的[\s\S]*暂不合并/);
-  assert.match(nodes.stuck.documentation[0].text, /评审了三次仍要求修改。还开着的必须修：\n\n\{\{review\.findings\}\}/);
+  assert.deepEqual(values(nodes['reviewed-record']).map(v => v.name), ['REVIEW', 'route', 'reworks', 'notice']);
+  // 超三轮的提醒放在原卡最上面，没有提醒时不留空行；理由为空交回的原因放在卡末。
+  const doc = nodes.answer.documentation[0].text, head = /^\{\{(if reviewed-record\.notice[^}]*)\}\}/.exec(doc)[1];
+  assert.equal(evaluate(head, { 'reviewed-record': { notice: '' } }).value, '');
+  assert.equal(evaluate(head, { 'reviewed-record': { notice: null } }).value, '');
+  assert.equal(evaluate(head, { 'reviewed-record': { notice: '⚠ 已超三轮' } }).value, '⚠ 已超三轮\n\n');
+  assert.match(doc, /已返工 \{\{reviewed-record\.reworks\}\} 轮/);
+  assert.match(doc, /不改，带问题放行」，备注必填[\s\S]*次要问题可按需自行记录 issue[\s\S]*由用户最终确认[\s\S]*暂不合并/);
+  const tail = /\{\{(if answer-record\.feedback[^}]*)\}\}$/.exec(doc)[1];
+  assert.deepEqual([evaluate(tail, { 'answer-record': null }).value, evaluate(tail, { 'answer-record': { feedback: '' } }).value, evaluate(tail, { 'answer-record': { feedback: '要写理由' } }).value], ['', '', '\n要写理由']);
   assert.equal(params('review').BLOCKING, undefined, '没有阻塞级别');
   // 复评拿上次的评审；交付的每个新版本整个重评，不拿。
   const last = (delivery, review) => evaluate(params('review').LAST.slice(1), { inputs: { delivery }, review }).value;
   assert.deepEqual([last('', { open: ['x'] }), last('deliver-1', { open: ['x'] })], [{ open: ['x'] }, null]);
-  assert.equal(route('answer-how', { answer: { chose: { kept: true } } }), 'kept-record');
-  assert.equal(route('answer-how', { answer: { chose: { kept: false } } }), 'push');
-  assert.equal(nodes['kept-pr'].targetRef.id, 'pr', '不改也只更新 PR，不再评审（kept 记下 reviewed）');
+  // 处理评审意见：暂不合并直接结束；其余经「记下处理评审意见」：理由为空回原卡，放行回「开 PR 或更新」（不再评审），已修改去推送。
+  assert.equal(route('answer-how', { answer: { chose: { stop: true } } }), 'stopped');
+  for (const chose of [{ kept: true }, { fixed: true }]) assert.equal(route('answer-how', { answer: { chose } }), 'answer-record');
+  assert.equal(params('answer-record').ANSWER, '=answer');
+  for (const [value, target] of [['answer', 'answer'], ['pr', 'pr'], ['push', 'push']]) assert.equal(route('answer-route', { 'answer-record': { route: value } }), target, value);
+  // 批准卡的状态：带问题放行的版本写明，等用户确认。
+  assert.equal(evaluate(nodes.approve.status.slice(1), { pr: { overridden: true } }).value, '评审要求修改（主 Agent 带问题放行）：等你确认合并');
+  assert.equal(evaluate(nodes.approve.status.slice(1), { pr: { overridden: false } }).value, '检查通过：等你批准合并');
   for (const [value, target] of [['push', 'push'], ['fix', 'problem'], ['premerge', 'premerge']]) assert.equal(route('after-acceptance', { accepted: { route: value } }), target);
   for (const [chose, target] of [[{ changed: true }, 'acceptance-changed'], [{ changed: false }, 'device']]) assert.equal(route('after-preview', { preview: { chose } }), target);
   for (const [passed, delivery, target] of [[false, '', 'github-feedback'], [true, '', 'joiners'], [false, 'deliver-1', 'github-feedback'], [true, 'deliver-1', 'ready']])
@@ -578,12 +620,12 @@ test('交付的门禁前后目标分支、目标分支的提交、PR 的提交�
   assert.equal(f.state().reviewed, true);
   const drifts = [[{ GH_BASE_OID: '1'.repeat(40) }, /目标分支的提交 [0-9a-f]{40} → 1{40}/], [{ GH_HEAD: '2'.repeat(40) }, new RegExp(`PR 的提交 ${head} → 2{40}`)]];
   for (const [extra, said] of drifts) {
-    f.run('kept', { ANSWER: JSON.stringify({ choice: 'kept', note: '不改' }), BY: 'agent' });
+    f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: '不改' }) });
     const out = f.run('ready', READY(env, extra));
     assert.deepEqual(out.route, 'drift');
     assert.equal(out.memberReady, undefined);
     const now = f.state();
-    assert.deepEqual([now.reviewed, now.rounds, now.head, now.deviceHead, now.review, now.kept, now.keptBy, now.gate, now.ready], [false, 0, '', '', undefined, undefined, undefined, undefined, undefined]);
+    assert.deepEqual([now.reviewed, now.reworks, now.head, now.deviceHead, now.review, now.reviewOverride, now.gate, now.ready], [false, 0, '', '', undefined, undefined, undefined, undefined]);
     assert.match(now.feedback, /之前的检查和评审不算数/);
     assert.match(now.feedback, said);
     assert.equal(f.run('problem').text, now.feedback);
@@ -630,7 +672,7 @@ test('待交付：退回修改把交付的话交回主 Agent 并清掉旧版本�
     restore();
     assert.deepEqual(f.run('acknowledged', { ...merged, ...env, ...extra }).route, 'revise', JSON.stringify(extra));
     const now = f.state();
-    assert.deepEqual([now.reviewed, now.rounds, now.head, now.deviceHead, now.review, now.gate, now.ready], [false, 0, '', '', undefined, undefined, undefined], JSON.stringify(extra));
+    assert.deepEqual([now.reviewed, now.reworks, now.head, now.deviceHead, now.review, now.gate, now.ready], [false, 0, '', '', undefined, undefined, undefined], JSON.stringify(extra));
     assert.match(now.feedback, /^确认已合并核对未通过：/);
     assert.match(now.feedback, said, JSON.stringify(extra));
     // 作废落盘后重放：ready 已清掉，不崩溃，照样交回修改，不再改状态。
@@ -739,30 +781,40 @@ test('简易开发的交付流程定义：门禁过后核对版本交出 memberR
   assert.deepEqual([...reach].sort(), ['acknowledged', 'acknowledged-route', 'delivered', 'delivered-how', 'deliver', 'revise-record'].sort());
 });
 
-test('交付里评审与不改的决定属于推送时的版本：H1 过审后合并前检查没过，推 H2 要整个重新评审，不带 H1 的结论；还在改评审意见时轮数照旧', t => {
+test('交付里评审与带问题放行属于推送时的版本：H1 过审后合并前检查没过，推 H2 要整个重新评审，不带 H1 的结论；放行的版本 memberReady 附 reviewOverride；返工次数不清零', t => {
   const f = fixture(t), { head: h1, env } = gated(f);
-  assert.deepEqual([f.state().reviewed, f.state().rounds, f.state().review.line], [true, 0, '评审通过（COMMENT）']);
+  assert.deepEqual([f.state().reviewed, f.state().reworks, f.state().review.line], [true, 0, '评审通过（COMMENT）']);
+  assert.equal(JSON.parse(f.run('ready', READY(env)).memberReady).reviewOverride, undefined, '评审通过的版本不带放行记录');
   f.run('failed', { STEP: '合并前检查' });
   const h2 = f.commit('two', '修好合并前检查');
   assert.equal(f.run('push', env).head, h2);
   const pushed = f.state();
-  assert.deepEqual([pushed.reviewed, pushed.rounds, pushed.review, pushed.kept, pushed.keptBy, pushed.gate.headRefOid], [false, 0, undefined, undefined, undefined, h2]);
+  assert.deepEqual([pushed.reviewed, pushed.reworks, pushed.review, pushed.reviewOverride, pushed.gate.headRefOid], [false, 0, undefined, undefined, h2]);
   const opened = f.run('pr', { ...env, DEVICES: 'false' });
   assert.equal(opened.review, 'true', 'H2 要评审，不是只重跑检查');
   assert.equal(opened.summary, '汇报', 'H1 的评审结论不写在 H2 的 PR 上');
-  // 不改的决定也一样：H1 上不改放行，GitHub 检查没过后推 H2，H2 重新评审。
-  f.run('reviewed', { REVIEW: JSON.stringify({ decision: 'REQUEST_CHANGES', line: '评审要求修改', report: '必须修 1 条。' }) });
-  f.run('kept', { ANSWER: JSON.stringify({ choice: 'kept', note: '上游已挡住' }), BY: 'agent' });
-  assert.equal(f.run('pr', { ...env, DEVICES: 'false' }).review, 'false');
+  // 带问题放行也一样：H2 上放行，memberReady 附上放行记录（v1 其余字段不变）；GitHub 检查没过后推 H3，H3 重新评审，旧放行作废。
+  f.run('reviewed', { REVIEW: CHANGES });
+  f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: '上游已挡住' }) });
+  assert.deepEqual([f.run('pr', { ...env, DEVICES: 'false' }).review, f.state().reviewOverride.head], ['false', h2]);
+  const released = JSON.parse(f.run('ready', READY(env)).memberReady);
+  assert.deepEqual(released.reviewOverride, { by: 'agent', reworks: 0, reason: '上游已挡住',
+    openFindings: [{ id: 'abc-1', level: 'must', title: '漏了空值', location: 'a.js:3', detail: '空值时崩溃' }] });
+  assert.deepEqual([released.v, released.head, released.source, released.attempt], [1, h2, 'simple', 2]);
+  assert.deepEqual(Object.keys(released), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'lane', 'method', 'checks', 'reviewOverride']);
   const h3 = f.commit('three', '修好 GitHub 检查');
   f.run('push', env);
-  assert.deepEqual([f.state().reviewed, f.state().kept, f.state().rounds], [false, undefined, 0]);
+  assert.deepEqual([f.state().reviewed, f.state().reviewOverride, f.state().reworks], [false, undefined, 0]);
   assert.equal(f.run('pr', { ...env, DEVICES: 'false' }).review, 'true');
-  // 评审要求修改、主 Agent 改了再推：还没有结论，次数接着数（三次交用户），不清零。
-  f.run('reviewed', { REVIEW: JSON.stringify({ decision: 'REQUEST_CHANGES', line: '评审要求修改', report: '必须修 1 条。' }) });
+  // 评审要求修改、主 Agent 改了再推：算一轮返工，交付的新版本整个重评，次数接着数、不清零。
+  f.run('reviewed', { REVIEW: CHANGES });
+  f.run('answered', { ANSWER: JSON.stringify({ choice: 'fixed', note: '按意见改' }) });
   f.commit('four', '按意见改');
   f.run('push', env);
-  assert.deepEqual([f.state().reviewed, f.state().rounds], [false, 1]);
+  assert.deepEqual([f.state().reviewed, f.state().reworks], [false, 1]);
+  // 交付退回修改、版本作废（renew）也不清零。
+  f.run('revise', { REVISE: JSON.stringify({ choice: 'revise', note: '再补测试' }) });
+  assert.equal(f.state().reworks, 1);
   assert.ok(h1 !== h2 && h2 !== h3);
 });
 
@@ -778,7 +830,7 @@ test('交付里 PR 的目标分支被改成别的：pr 与 ready 先作废这一
       assert.equal(out.route, 'drift');
       assert.equal(out.memberReady, undefined);
       const now = f.state();
-      assert.deepEqual([now.reviewed, now.review, now.kept, now.keptBy, now.gate, now.ready, now.head, now.rounds], [false, undefined, undefined, undefined, undefined, undefined, '', 0]);
+      assert.deepEqual([now.reviewed, now.review, now.reviewOverride, now.gate, now.ready, now.head, now.reworks], [false, undefined, undefined, undefined, undefined, '', 0]);
       assert.match(now.feedback, /PR https:\/\/github\.com\/acme\/app\/pull\/7 的目标分支现在是 release，应是 main：先在 GitHub 上把这个 PR 的目标分支改回 main[\s\S]*合入 main 解决不了[\s\S]*改回后再答复/);
       assert.equal(out.feedback, now.feedback);
       assert.equal(f.run('problem').text, now.feedback);
@@ -877,4 +929,46 @@ test('本运行已建的 PR 只认同一个仓库里 head 与目标分支都精�
   assert.equal(g.run('pr', { ...env, DEVICES: 'false', GH_LIST: JSON.stringify([...others, listed({ url: 'https://github.com/acme/app/pull/9', number: 9 })]) }).url, 'https://github.com/acme/app/pull/9');
   assert.deepEqual(g.calls().filter(c => c.args[0] === 'pr').map(c => c.args[1]), ['list', 'edit']);
   assert.equal(g.calls().find(c => c.args[1] === 'edit').args[2], 'https://github.com/acme/app/pull/9');
+});
+
+test('返工只在「已修改」之后推送出新提交时算一轮：推不上去、没有新提交再答复、重复答复都不多算', t => {
+  const f = fixture(t);
+  f.git('switch', '-q', '-c', 'agent/work'); f.commit('one', '改动');
+  f.run('push', { REPORT: JSON.stringify({ note: '汇报' }) }); f.run('pr', { DEVICES: 'false' });
+  f.run('reviewed', { REVIEW: CHANGES });
+  const head = f.state().head;
+  f.run('answered', { ANSWER: JSON.stringify({ choice: 'fixed', note: '改了' }) });
+  assert.deepEqual([f.state().reworks, f.state().pendingRework], [0, head]);
+  // 没有新提交就答复：交回「修改后答复」，不算。
+  assert.equal(f.run('push').route, 'fix');
+  assert.deepEqual([f.state().reworks, f.state().pendingRework], [0, head]);
+  f.run('answered', { ANSWER: JSON.stringify({ choice: 'fixed', note: '又答了一次' }) });
+  assert.equal(f.state().reworks, 0, '重复答复不算');
+  // 推送出新提交：算一轮，清掉待算的记号；之后检查没过再改的推送不算。
+  f.commit('one', '真的改了');
+  assert.equal(f.run('push').route, 'checks');
+  assert.deepEqual([f.state().reworks, f.state().pendingRework], [1, undefined]);
+  f.commit('one', '检查没过后修的');
+  f.run('push');
+  assert.equal(f.state().reworks, 1);
+});
+
+test('简易开发的「开 PR 或更新」声明了 overridden 输出：按声明的输出过滤后，批准卡的状态照样认出带问题放行', async t => {
+  const { root, problem } = await readWorkflow(workflow, 'simple'); assert.ok(!problem, problem);
+  const nodes = Object.fromEntries(root.rootElements.find(e => e.$type === 'bpmn:Process').flowElements.map(e => [e.id, e]));
+  const declared = new Set((nodes.pr.extensionElements?.values ?? []).filter(v => v.$type === 'coda:Output').map(v => v.name));
+  assert.ok(declared.has('overridden'), '没声明的输出引擎不拷进流程变量');
+  // 真跑一次「开 PR 或更新」，只留声明了的输出（引擎照此拷贝，"true"/"false" 转布尔），再渲染批准卡的状态。
+  const f = fixture(t);
+  f.git('switch', '-q', '-c', 'agent/work'); f.commit('one', '改动');
+  f.run('push', { REPORT: JSON.stringify({ note: '汇报' }) }); f.run('pr', { DEVICES: 'false' });
+  f.run('reviewed', { REVIEW: CHANGES });
+  f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: '上游已挡住' }) });
+  const typed = value => value === 'true' ? true : value === 'false' ? false : value;
+  const outputs = Object.fromEntries(Object.entries(f.run('pr', { DEVICES: 'false' })).filter(([name]) => declared.has(name)).map(([k, v]) => [k, typed(v)]));
+  assert.equal(outputs.overridden, true);
+  assert.equal(evaluate(nodes.approve.status.slice(1), { pr: outputs }).value, '评审要求修改（主 Agent 带问题放行）：等你确认合并');
+  // simple 的评审步骤只声明它用得到的输出：没有 count、changesAt、reworks。
+  const reviewOutputs = (nodes.review.extensionElements?.values ?? []).filter(v => v.$type === 'coda:Output').map(v => v.name);
+  for (const name of ['count', 'changesAt', 'reworks']) assert.ok(!reviewOutputs.includes(name), name);
 });

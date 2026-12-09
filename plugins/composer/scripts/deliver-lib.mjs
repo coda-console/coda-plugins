@@ -102,11 +102,13 @@ export const canonical = value => Array.isArray(value) ? `[${value.map(canonical
   : isObject(value) ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
 export const digestOf = value => `sha256:${createHash('sha256').update(canonical(value)).digest('hex')}`;
 // 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，以及本阶段的依赖发布前置与后续阶段。
+// 签署内容也含成员的带问题放行记录（memberReady 的可选字段 reviewOverride，没有为 null）：放行内容变了，旧签署不再有效。
 export function approvalPayload(ledger, stage, picked) {
   const members = ledger.members.filter(member => member.stage === stage && !member.merge).map(member => ({
     run: member.id, source: member.ready.source, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
     base: member.ready.base, checkedBase: member.ready.checkedBase, expectedHead: member.ready.head, method: member.ready.method, optionsDigest: member.optionsDigest,
     acceptance: member.acceptance?.head ?? null, selected: (picked[member.id] ?? []).map(({ workflow, inputs }) => ({ workflow, inputs })),
+    reviewOverride: member.ready.reviewOverride ?? null,
   }));
   return { deliveryId: ledger.deliveryId, revision: ledger.revision, stage, stageId: ledger.stages[stage].id, members, after: ledger.stages[stage].after,
     later: ledger.stages.slice(stage + 1).map(later => later.members) };
@@ -117,7 +119,7 @@ export function currentApproval(ledger, stage) {
   if (!approval || digestOf(approval.payload) !== approval.payloadDigest) return null;
   const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
   return pending.every(member => approval.payload.members.some(signed => signed.run === member.id && signed.expectedHead === member.ready.head
-    && signed.checkedBase === member.ready.checkedBase)) ? approval : null;
+    && signed.checkedBase === member.ready.checkedBase && canonical(signed.reviewOverride ?? null) === canonical(member.ready.reviewOverride ?? null))) ? approval : null;
 }
 
 // —— 成员凭据 ——
@@ -128,6 +130,11 @@ const finishedJob = (status, id) => {
   const job = jobs.find(j => j.job === id);
   return job && (job.state === undefined || job.state === 'succeeded') ? job : null;
 };
+// memberReady 的可选字段 reviewOverride（成员带着未关闭的必须修、由主 Agent 写明理由放行）：没有就不管；有就只能是 { by, reworks?, reason, openFindings }：
+// by 为 agent、理由非空、openFindings 为带标题的条目数组，reworks（simple 成员已返工几轮）可选、是整数；多出别的字段也不收。没问题返回 false。
+const OVERRIDE_KEYS = ['by', 'reworks', 'reason', 'openFindings'];
+const overrideProblem = o => o !== undefined && !(isObject(o) && Object.keys(o).every(key => OVERRIDE_KEYS.includes(key)) && o.by === 'agent' && isText(o.reason)
+  && Array.isArray(o.openFindings) && o.openFindings.every(f => isObject(f) && isText(f.title)) && (o.reworks === undefined || Number.isInteger(o.reworks)));
 // coda self run 读到的成员运行（受信任的 coda/workflow-run@1）：返回 { ready, finishedAt }（交出它的「核对版本」作业完成的时刻）或 { error }。环境模式下 allowed 是冻结环境里 entry、unique 映射的项目。
 export function readyOf(found, { runId, deliveryId, allowed = null }) {
   const flow = MEMBER_FLOWS[`${found?.plugin}/${found?.workflow}`];
@@ -145,6 +152,7 @@ export function readyOf(found, { runId, deliveryId, allowed = null }) {
     ready.delivery !== deliveryId && 'delivery', ready.source !== flow.source && 'source', ready.runId !== runId && 'runId', ready.projectId !== found.project && 'projectId',
     !isText(ready.repo) && 'repo', !(isObject(ready.pr) && Number.isInteger(ready.pr.number) && isText(ready.pr.url)) && 'pr', !isText(ready.base) && 'base',
     !SHA.test(ready.checkedBase ?? '') && 'checkedBase', !SHA.test(ready.head ?? '') && 'head', !['merge', 'squash', 'rebase'].includes(ready.method) && 'method',
+    overrideProblem(ready.reviewOverride) && 'reviewOverride',
   ].filter(Boolean);
   if (bad.length) return { error: `${runId} 的 memberReady 不合法：${bad.join('、')}` };
   if (allowed && !allowed.includes(ready.projectId)) return { error: `${runId} 的项目 ${ready.projectId} 不在冻结环境的 entry、unique 映射里` };

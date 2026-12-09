@@ -255,11 +255,17 @@ if (foreign && note) { console.error(note); process.exit(1); }
 
 // For the process: the verdict, the `must`s, the rules it was judged by, the change by top-level directory for the
 // approval card, the commit and the base branch reviewed (another base is another change); the `must`s still open, each
-// numbered, for the next re-review; the reviews this run made and when one last asked for changes, carried on from the
-// last (`LAST`): an approval to merge given before then is void.
+// numbered, for the next re-review; the reviews this run made, the reworks, and when one last asked for changes, carried on
+// from the last (`LAST`): an approval to merge given before then is void.
 // A commit's caller is given every new finding as JSON instead, the reviewer's reply as it is, and the two commits.
 const count = (Number(last.count) || 0) + (automatic ? 1 : 0);
 const changesAt = decision === 'REQUEST_CHANGES' ? Date.now() : Number(last.changesAt) || 0;
+// How many times the pull request was reworked for a review: the last review asked for changes and this one is of another commit (the
+// session pushed its fix, whether it answered the card or the push took it over). The same commit again counts nothing, nor does a
+// commit pushed after the agent let that review's findings through (RELEASED, the head it released: a premerge fix is no rework); never
+// reset. Its own counter, apart from `count` (what reviewing cost, what pull-request-review caps, and which review this is).
+const asked = last.changes === true || last.changes === 'true';
+const reworks = (Number(last.reworks) || 0) + (asked && hex(last.head) && last.head !== head && last.head !== process.env.RELEASED ? 1 : 0);
 output('decision', decision);
 output('passed', decision !== 'REQUEST_CHANGES');
 output('changes', decision === 'REQUEST_CHANGES');
@@ -279,6 +285,7 @@ output('head', head);
 output('base', pr ? pr.base?.ref ?? '' : base);
 output('count', count);
 output('changesAt', changesAt);
+if (pr && !foreign) output('reworks', reworks);
 // A commit's caller is also given the verdict on every old finding of a re-review (none otherwise).
 if (commit) output('resolutions', JSON.stringify(resolutions));
 

@@ -5,7 +5,8 @@
 // for that the card left empty, `asks`, a line for each, in the same order, saying which of them asks, and `needs`, for
 // each of those ids the ticked workflows that ask for it (JSON). `what` is the
 // choice as the merge step says it. Put out here, not by the merge step, so that the process follows the choice however it
-// hears of the merge: after the merge step, or from GitHub while that step still runs.
+// hears of the merge: after the merge step, or from GitHub while that step still runs. `overridden`: the approval was given to a version
+// the agent let through with findings open (OVERRIDDEN, pull-request.bpmn): it is never carried over to another commit.
 //
 // With `inputs`, after the merge: what run-workflows gives them, the card's text and what the session wrote for each of
 // `missing` (FILLS, one task each, in order); one written with no text fails the step, naming it. A text the session
@@ -46,6 +47,7 @@ for (const joiner of ticked) for (const { id, label } of joiner.inputs ?? []) {
 }
 output('at', Date.now());
 output('base', process.env.BASE);
+output('overridden', process.env.OVERRIDDEN === 'true');
 output('deleteBranch', chosen('deleteBranch'));
 output('notify', chosen('notify'));
 output('only', JSON.stringify(ticked.map(joiner => joiner.id)));
