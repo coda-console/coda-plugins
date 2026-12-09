@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
 import { environmentChangesProblem, environmentProjects, saveAtomic } from './deliver-lib.mjs';
@@ -30,7 +31,7 @@ const stop = text => { console.error(text); process.exit(1); };
 // 函数声明：branch 在下面的常量初始化之前就用它。
 function pendingMustOf(s) {
   const open = (s?.overall?.must ?? []).filter(f => f.status !== 'declined');
-  return open.length ? { head: s.overall.head, must: open } : s?.pendingMust;
+  return open.length ? { head: s.overall.head, must: open, ...s.overall.released && { released: true } } : s?.pendingMust;
 }
 
 // 用户开启时由主 Agent 写的需求：备注第一行是需求名，其后是目标与完成标准。
@@ -67,7 +68,7 @@ if (action === 'branch') {
   const old = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {}, { pushed, lead, sources, leadChangesRequested, pieceResults, lostSyncs, lanes, ownerRunId } = old;
   const pendingMust = pendingMustOf(old);
   saveAtomic(statePath, { title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed }, ...pieceResults && { pieceResults },
-    ...pendingMust && { pendingMust }, ...lostSyncs && { lostSyncs }, ...lanes && { lanes, ownerRunId },
+    ...pendingMust && { pendingMust }, ...old.overallReworks && { overallReworks: old.overallReworks }, ...lostSyncs && { lostSyncs }, ...lanes && { lanes, ownerRunId },
     ...configuredLead && { lead: lead ?? { threadId: env.CODA_THREAD_ID, selection: JSON.parse(env.LEAD_SESSION || 'null'), impl: env.LEAD_AGENT_IMPL || null },
       sources: sources ?? {}, leadChangesRequested } });
   for (const [name, value] of Object.entries({ title: env.TITLE, goal: env.GOAL, base, branch })) output(name, value);
@@ -228,23 +229,35 @@ const cleanPass = () => Boolean(state.overall?.report && state.overall.head === 
 const overallOverride = () => state.overallOverride?.head === state.head ? state.overallOverride : null;
 const pieceOverrides = () => (state.livePieces ?? []).map(run => ({ run, ...state.pieceResults?.[run] })).filter(p => p.overridden);
 const overrideEntries = () => [
-  ...overallOverride() ? [{ kind: 'overall', head: state.overallOverride.head, reason: state.overallOverride.reason, openFindings: state.overallOverride.openFindings }] : [],
+  ...overallOverride() ? [{ kind: 'overall', head: state.overallOverride.head, reason: state.overallOverride.reason, openFindings: state.overallOverride.openFindings, reworks: state.overallOverride.reworks }] : [],
   ...pieceOverrides().map(p => ({ kind: 'piece', run: p.run, title: p.title, commit: p.commit, returns: p.returns, reason: p.reason, openFindings: p.open })),
 ];
 const entryLabel = e => e.kind === 'overall' ? `整体评审（head ${e.head.slice(0, 12)}）` : `块「${e.title}」（运行 ${e.run}，已退回 ${e.returns} 轮）`;
 function reviewOverride() {
   const entries = overrideEntries();
   if (cleanPass() || !entries.length) return null;
-  return { by: 'agent', reason: entries.map(e => `${entryLabel(e)}：${e.reason}`).join('\n'), openFindings: entries.flatMap(e => e.openFindings) };
+  return { by: 'agent', reason: entries.map(e => `${entryLabel(e)}：\n${closeFences(e.reason)}`).join('\n'), openFindings: entries.flatMap(e => e.openFindings) };
 }
 // 每块的退回轮数与理由写在 reason 里（entryLabel），交付的批准卡按成员原样列出。
-// 汇总与批准卡最上面的醒目一段：每条放行的出处、未关闭的必须修与主 Agent 的理由。整体评审已在当前 head 通过时，块的放行降为背景说明。
+// 汇总与批准卡最上面的醒目一段：用户在卡上先读到主 Agent 的意见（原样保留段落、换行与编号，不压成一行），冗长的未关闭必须修与块放行记录收进默认收起的顶层 <details>（details.mjs）。
+// 整体评审已在当前 head 通过时，块的放行降为整体收起的背景说明。块只写块名与退回轮数，不带运行 ID、提交号。
+const WARN = '### ⚠ 评审要求修改 · 主 Agent 带问题放行';
+const opinion = text => escapeDetails(String(text ?? '').trim());
+const pieceRecords = pieces => pieces.map(e => [`#### 块「${flat(e.title)}」（已退回 ${e.returns} 轮，${e.openFindings.length} 条未关闭）`, `**主 Agent 的意见**\n${opinion(e.reason)}`,
+  ...e.openFindings.length ? [`未关闭的必须修：\n${e.openFindings.map(findingLine).join('\n')}`] : []].join('\n\n')).join('\n\n');
 const overrideText = () => {
   const entries = overrideEntries();
   if (!entries.length) return '';
-  const body = entries.map(e => [`- **${entryLabel(e)}**`, ...e.openFindings.map(f => `  - ${findingLine(f).slice(2)}`), `  - 主 Agent 的放行理由：${flat(e.reason)}`].join('\n')).join('\n');
-  return cleanPass() ? `### 背景：块评审曾带问题放行（整体评审已在当前 head 通过，不再算未决）\n${body}`
-    : `### ⚠ 评审要求修改 · 主 Agent 带问题放行\n下面这些必须修没有关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认：\n${body}`;
+  const overall = entries.find(e => e.kind === 'overall'), pieces = entries.filter(e => e.kind === 'piece');
+  const open = pieces.reduce((sum, e) => sum + e.openFindings.length, 0);
+  if (cleanPass()) return pieces.length ? detailsBlock(`背景：块评审曾带问题放行（${pieces.length} 个块，整体评审已通过）`, `整体评审已在当前 head 通过，块的放行不再算未决。\n\n${pieceRecords(pieces)}`) : '';
+  if (overall) return [`${WARN}（已返工 ${overall.reworks} 轮）\n整体评审还有 ${overall.openFindings.length} 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认。`, `**主 Agent 的意见**\n${opinion(overall.reason)}`,
+    ...overall.openFindings.length ? [detailsBlock(`未关闭的必须修（${overall.openFindings.length} 条）`, overall.openFindings.map(findingLine).join('\n'))] : [],
+    ...pieces.length ? [detailsBlock(`块评审放行记录（${pieces.length} 个块，${open} 条未关闭）`, pieceRecords(pieces))] : []].join('\n\n');
+  return [`${WARN}\n${pieces.length} 个块带着 ${open} 条未关闭的必须修合入，是主 Agent 决定带着放行的，不会自动合并，请你最终确认。`,
+    ...pieces.map(e => `**主 Agent 的意见**（块「${flat(e.title)}」，已退回 ${e.returns} 轮）\n${opinion(e.reason)}`),
+    ...open ? [detailsBlock(`未关闭的必须修（${open} 条）`, pieces.filter(e => e.openFindings.length)
+      .map(e => `${pieces.length > 1 ? `**块「${flat(e.title)}」**\n\n` : ''}${e.openFindings.map(findingLine).join('\n')}`).join('\n\n'))] : []].join('\n\n');
 };
 
 // 「需求进行中」派块时备注最前面换人的行（README.md「派块」）：一行一个角色，冒号后先写 Agent 实例引用（coda://agents/<UUID>），再按需写「模型 …」「强度 …」「模式 …」，逗号隔开；
@@ -542,6 +555,10 @@ switch (action) {
     if (env.DECISION === 'INCOMPLETE') state.outcome = { head: state.head, line: env.LINE };
     else {
       const findings = JSON.parse(env.FINDINGS), of = level => findings.filter(f => f.level === level);
+      // 整体评审实际返工轮数：上一次评完的整体评审有没关的必须修，这次在不同 head 上重评就算返工一轮；同一 head 原地重评、
+      // 主 Agent 已带着它们放行（released，随那条记录走：作废成待复核、从头重跑都留着，被新一次评完的整体评审替换）之后与评审无关的修复不算。
+      const prev = pendingMustOf(state);
+      if (prev && prev.head !== state.head && !prev.released) state.overallReworks = (state.overallReworks ?? 0) + 1;
       state.reviews = (state.reviews ?? 0) + 1;
       const report = join(env.CODA_ARTIFACTS, `overall-review-${state.reviews}.md`);
       writeFileSync(report, env.REPORT);
@@ -578,8 +595,8 @@ switch (action) {
     }
     const o = state.outcome, done = state.overall;
     const at = done && done.head !== state.head ? `，评审时需求分支 head ${done.head.slice(0, 12)}` : '';
-    const minor = done ? [[done.nit, `### 整体评审的小问题（没有修${at}）`], [done.existing, `### 整体评审提到的原有问题（不是这个需求引入的${at}）`]]
-      .filter(([list]) => list.length).map(([list, heading]) => [heading, ...list.map(f => `${findingLine(f)}${f.detail ? `\n  ${f.detail.replace(/\n/g, '\n  ')}` : ''}`)].join('\n')) : [];
+    const minor = done ? [[done.nit, `整体评审的小问题（${done.nit.length} 条，没有修${at}）`], [done.existing, `整体评审提到的原有问题（${done.existing.length} 条，不是这个需求引入的${at}）`]]
+      .filter(([list]) => list.length).map(([list, summary]) => detailsBlock(summary, list.map(f => `${findingLine(f)}${f.detail ? `\n  ${f.detail.replace(/\n/g, '\n  ')}` : ''}`).join('\n'))) : [];
     // 契约模式主 Agent 在整体评审卡上关掉的必须修（state.declined，换 head 重评、修了别的条目也留着）：写进汇总让用户看到取舍，标明是在哪个 head 上关的。
     const declined = state.declined ?? [];
     if (declined.length) minor.unshift(['### 需要你知道：整体评审的必须修，主 Agent 定了不改', ...declined.map(f => `${findingLine(f)}${f.reason ? `：${flat(f.reason)}` : ''}（在 head ${f.head.slice(0, 12)} 上关掉）`)].join('\n'));
@@ -591,7 +608,9 @@ switch (action) {
     }
     // 交用户批准的这次提交：批准卡和待交付卡先显示的汇总最前面写明，不进 PR 描述。
     const escalated = contracted && state.escalate === true;
-    const summary = escalated ? `【交用户批准】这次提交是主 Agent 交给用户批准的，项目检查没有按契约校验，不自动合并。\n范围门禁的违例：${state.gate.outside.length || state.gate.missing.length ? `\n${violationText(state.gate)}` : '没有。'}\n\n${body}` : body;
+    // 有带问题放行的警示时它排在最前，越界文件再多首屏也先看到主 Agent 的意见。
+    const notice = () => `【交用户批准】这次提交是主 Agent 交给用户批准的，项目检查没有按契约校验，不自动合并。\n范围门禁的违例：${state.gate.outside.length || state.gate.missing.length ? `\n${violationText(state.gate)}` : '没有。'}`;
+    const summary = !escalated ? body : (released && !cleanPass() ? [released, notice(), env.SUMMARY, ...minor] : [notice(), released, env.SUMMARY, ...minor]).filter(Boolean).join('\n\n');
     // 同一个 head 再提交验收（没重评，监督开发与契约开发都一样）：当前 head 上评完的整体评审还有没关的必须修，又没有针对这个 head 的放行，
     // 照样出「整体评审结论」，要么写理由带问题放行（契约模式可以「#编号 不改」关条目），要么回去修，不能绕过。
     const unanswered = !o && done?.head === state.head && openMust(done).length > 0 && !overallOverride();
@@ -622,7 +641,10 @@ switch (action) {
     }
     output('feedback', '');
     if (choice === 'continue') {
-      if (remaining.length) state.overallOverride = { head: state.head, reason, openFindings: compact(remaining) };
+      if (remaining.length) {
+        state.overallOverride = { head: state.head, reason, openFindings: compact(remaining), reworks: state.overallReworks ?? 0 };
+        (state.overall && openMust(state.overall).length ? state.overall : state.pendingMust).released = true;
+      }
       else delete state.overallOverride;
     }
     // 契约模式：备注里单独一行写「#编号 不改」（shared.mjs declinedIn）只关掉这张卡上列出的那次评完的评审的必须修（没评成的卡上没有可关的条目），不存在的编号不理；

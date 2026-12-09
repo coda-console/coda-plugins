@@ -114,10 +114,10 @@ test('简易开发推送主 Agent 分支的最新提交到运行自己的分支�
   assert.deepEqual(f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: '空值在上游已挡住' }) }), { route: 'pr', feedback: '' });
   const kept = f.run('pr', { DEVICES: 'true' });
   assert.deepEqual([kept.review, kept.overridden], ['false', 'true']);
-  assert.equal(kept.summary, `${report}\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）**\n\n**主 Agent 的放行理由**：\n空值在上游已挡住`);
+  assert.equal(kept.summary, `### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n还有 0 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你确认是否合并。\n\n**主 Agent 的意见**\n空值在上游已挡住\n\n${report}\n\n**评审**：评审要求修改（REQUEST_CHANGES）`);
   const edited = f.calls().filter(c => c.args[1] === 'edit');
   assert.deepEqual(edited.map(c => c.args.slice(0, 3)), [['pr', 'edit', 'https://github.com/acme/app/pull/7']]);
-  assert.match(edited[0].body, /<details><summary>评审意见<\/summary>\n\n必须修 1 条。\n\n### 必须修/);
+  assert.match(edited[0].body, /\n\n<details>\n<summary>评审意见<\/summary>\n\n必须修 1 条。\n\n### 必须修/);
   // 设备验收不行：意见和截图交回主 Agent；没有新提交就答复的，再交回一次。
   assert.deepEqual(f.run('accepted', { ROUTE: 'failed', DEVICE: JSON.stringify({ choice: 'no', note: '', attachments: ['/uploads/a/shot.png'] }) }), {
     feedback: `设备验收不通过（提交 ${first}）：\n附件：\n- /uploads/a/shot.png`, route: 'fix' });
@@ -204,9 +204,20 @@ test('带问题放行：理由为空回到原卡；有理由记为主 Agent 放�
     openFindings: [{ id: 'abc-1', level: 'must', title: '漏了空值', location: 'a.js:3', detail: '空值时崩溃' }] });
   const released = f.run('pr', { DEVICES: 'false' });
   assert.deepEqual([released.review, released.overridden], ['false', 'true'], '这一版只重跑检查，批准卡显示带问题放行');
-  assert.equal(released.summary, `汇报\n\n**评审**：评审要求修改（REQUEST_CHANGES）\n\n**⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 3 轮）**\n\n**未关闭的必须修**：\n- abc-1 漏了空值（\`a.js:3\`）\n\n**主 Agent 的放行理由**：\n${reason}`);
+  const folded = '<details>\n<summary>未关闭的必须修（1 条）</summary>\n\n- abc-1 漏了空值（`a.js:3`）\n\n</details>';
+  assert.equal(released.summary, `### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 3 轮）\n还有 1 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你确认是否合并。\n\n**主 Agent 的意见**\n${reason}\n\n${folded}\n\n汇报\n\n**评审**：评审要求修改（REQUEST_CHANGES）`);
+  assert.ok(released.summary.indexOf('主 Agent 的意见') < released.summary.indexOf('汇报'), '主 Agent 的意见置顶，在改动汇报之前');
+  assert.doesNotMatch(released.summary, /^[ \t]+<\/?details/m, '折叠块 0 缩进');
   assert.doesNotMatch(released.summary, /用户/, '放行署名主 Agent，绝不写成用户');
   assert.ok(f.calls().filter(c => c.args[1] === 'edit').at(-1).body.startsWith(released.summary), 'PR 正文同样写明');
+  // 意见保留段落、换行与编号；理由里没闭合的围栏补上闭合，免得吞掉后面的折叠块与评审意见块，评审意见里的字面 </details> 不提前闭合外层。
+  const multi = '先说结论：可以放行。\n\n1. 只在少见路径\n2. 已记 issue\n```sh\nrm -rf x';
+  writeFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), JSON.stringify({ ...f.state(), review: { line: '评审要求修改', report: '必须修。</details> 后面还有 <details>' }, reviewOverride: { by: 'agent', head: f.state().head, reworks: 3, reason: multi, openFindings: f.state().reviewOverride.openFindings } }));
+  const fenced = f.run('pr', { DEVICES: 'false' });
+  assert.ok(fenced.summary.includes(`**主 Agent 的意见**\n${multi}\n\`\`\`\n\n${folded}`), fenced.summary);
+  const body = f.calls().filter(c => c.args[1] === 'edit').at(-1).body;
+  assert.equal(body.match(/<\/details>/g).length, 2, '未关闭的必须修一块、评审意见一块，评审意见里的字面标签已转义');
+  assert.ok(body.endsWith('必须修。&lt;/details> 后面还有 &lt;details>\n\n</details>'), body);
   // 新提交：旧版本的放行与评审结论作废，照常复评；返工次数不清。
   f.commit('one', '合并前检查没过后修的'); f.run('push');
   const now = f.state();
@@ -328,6 +339,7 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   assert.deepEqual(values(nodes['reviewed-record']).map(v => v.name), ['REVIEW', 'route', 'reworks', 'notice']);
   // 超三轮的提醒放在原卡最上面，没有提醒时不留空行；理由为空交回的原因放在卡末。
   const doc = nodes.answer.documentation[0].text, head = /^\{\{(if reviewed-record\.notice[^}]*)\}\}/.exec(doc)[1];
+  assert.match(doc, /放行理由会直接置顶展示给用户看卡拍板，请用简明人话先给结论，再说明不修的原因与风险边界。/);
   assert.equal(evaluate(head, { 'reviewed-record': { notice: '' } }).value, '');
   assert.equal(evaluate(head, { 'reviewed-record': { notice: null } }).value, '');
   assert.equal(evaluate(head, { 'reviewed-record': { notice: '⚠ 已超三轮' } }).value, '⚠ 已超三轮\n\n');
@@ -614,6 +626,13 @@ test('交付的 PR 不挂会话：查、建、改都剔除 CODA_THREAD_ID 而留
   assert.equal(g.run('pr', { ...env, DEVICES: 'false', GH_LIST: JSON.stringify([listed()]) }).url, PR);
   assert.deepEqual(g.calls().filter(c => c.args[0] === 'pr').map(c => c.args[1]), ['list', 'edit']);
   assert.equal(g.state().pr, PR);
+});
+
+test('交付：带问题放行的版本把放行记录交给交付，理由里没闭合的围栏补上闭合，没有则原样', t => {
+  const f = fixture(t), { head, env } = gated(f);
+  const override = reason => { writeFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), JSON.stringify({ ...f.state(), reviewOverride: { by: 'agent', head, reworks: 2, reason, openFindings: [{ id: 'abc-1', level: 'must', title: '漏了空值' }] } })); return JSON.parse(f.run('ready', READY(env)).memberReady).reviewOverride; };
+  assert.deepEqual(override('只在少见路径\n1. 已记 issue'), { by: 'agent', reworks: 2, reason: '只在少见路径\n1. 已记 issue', openFindings: [{ id: 'abc-1', level: 'must', title: '漏了空值' }] });
+  assert.equal(override('结论\n```js\nfoo()').reason, '结论\n```js\nfoo()\n```');
 });
 
 test('交付的门禁前记下目标分支与提交，门禁后版本没变才交出 memberReady，PR 没有别的运行跟着；它不合并', t => {
