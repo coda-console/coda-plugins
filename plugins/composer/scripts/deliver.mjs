@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { closeFence, detailsBlock } from './details.mjs';
+import { closeFences, detailsBlock } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem,
   parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
@@ -157,10 +157,16 @@ function contextText(ledger) {
   return lines.join('\n');
 }
 
-// 成员带问题放行（memberReady.reviewOverride）在批准卡上该成员那一段醒目写明：先读主 Agent 的意见（逐非空行引用，保留原换行与编号）；
+// 成员带问题放行（memberReady.reviewOverride）在批准卡上该成员那一段醒目写明：先读主 Agent 的意见（逐行引用，保留原换行、编号与段落间空行，只裁掉首尾空白行）；
 // 未关闭的必须修不在列表项下铺开，成员列表结束后每个成员各收进一个顶层 <details>（cardBody；列表项内缩进的 <details> 解析器不折叠）。
+const quoted = text => {
+  const lines = text.split(/\r?\n/);
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines.at(-1).trim()) lines.pop();
+  return lines.map(line => line.trim() ? `   > ${line}` : '   >');
+};
 const overrideLines = o => !o ? [] : [`   ⚠ **评审要求修改 · 主 Agent 带问题放行**${Number.isInteger(o.reworks) ? `（已返工 ${o.reworks} 轮）` : ''}：未关闭的必须修 ${o.openFindings.length} 条`,
-  '   **主 Agent 的意见**', ...closeFence(o.reason).split(/\r?\n/).filter(line => line.trim()).map(line => `   > ${line}`)];
+  '   **主 Agent 的意见**', ...quoted(closeFences(o.reason))];
 // 批准卡正文：执行顺序、每仓项目与挂载、PR、base 与 checkedBase、expectedHead、合并方式、检查与设备证据、带问题放行、依赖发布前置、后续阶段。
 function cardBody(ledger, frozen = false) {
   const stage = stageOf(ledger), mounts = Object.fromEntries((environment().snapshot?.members ?? []).filter(m => m.projectId).map(m => [m.projectId, m.mount]));

@@ -638,7 +638,7 @@ test('契约模式整体评审结论卡：必须修带编号，备注里单独�
   assert.match(out.summary, /### 需要你知道：整体评审的必须修，主 Agent 定了不改\n- #1 登录后停在空白页（app\.mjs:3）：边角，只影响少见路径（在 head [0-9a-f]{12} 上关掉）/);
   assert.doesNotMatch(out.summary.slice(out.summary.indexOf('### 需要你知道')), /- #2 |- #3 /, '没关掉的不算「定了不改」');
   // 没关掉的 #2、#3 是带问题放行：备注里「#编号 不改」以外的文字就是理由，写在汇总最上面。
-  assert.ok(out.summary.startsWith('### ⚠ 评审要求修改 · 主 Agent 带问题放行\n'), out.summary);
+  assert.ok(out.summary.startsWith('### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n'), out.summary);
   assert.match(out.summary, /\*\*主 Agent 的意见\*\*\n修 #3，#3 不改的话会失败\n还有 #2 不改\n\n<details>\n<summary>未关闭的必须修（2 条）<\/summary>\n\n- #2 退出不清缓存\n- #3 重试没有上限（net\.mjs:9）\n\n<\/details>/, '理由保留换行，必须修收进折叠块');
   assert.equal(out.overridden, 'true');
   assert.match(f.calls().findLast(c => c.args[1] === 'edit').body, /定了不改/, 'PR 描述也带上');
@@ -767,7 +767,7 @@ test('没有 CONTRACT 时整体评审结论卡：必须修不带编号，备注�
   out = f.run('overall', { AUTO: 'true', SUMMARY: pr.summary }).outputs;
   assert.deepEqual([out.route, out.auto, out.overridden], ['accept', 'false', 'true']);
   assert.doesNotMatch(out.summary, /定了不改/);
-  assert.match(out.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行\n[\s\S]*\*\*主 Agent 的意见\*\*\n- #1 不改：边角[\s\S]*<summary>未关闭的必须修（\d+ 条）<\/summary>\n\n- 登录后停在空白页（app\.mjs:3）/);
+  assert.match(out.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n[\s\S]*\*\*主 Agent 的意见\*\*\n- #1 不改：边角[\s\S]*<summary>未关闭的必须修（\d+ 条）<\/summary>\n\n- 登录后停在空白页（app\.mjs:3）/);
 });
 
 test('提交验收的顺序：跟上目标分支、开 PR、范围门禁、项目检查、整体评审、合并前检查、GitHub 检查，之后列出合并后的流程，最后批准', async () => {
@@ -1070,10 +1070,10 @@ test('契约模式整体评审结论卡带问题放行：「#编号 不改」关
   }
   assert.deepEqual(card(f, '- #1 不改：边角\n#2 不改\n#3 只在弱网出现，先放行，已记 issue #40'), { route: 'continue', feedback: '' });
   assert.deepEqual(declinedOf(f), { '#1': 'declined', '#2': 'declined', '#3': 'open' });
-  assert.deepEqual(f.state().overallOverride, { head: f.state().head, reason: '#3 只在弱网出现，先放行，已记 issue #40', openFindings: [{ id: '#3', level: 'must', title: '重试没有上限', location: 'net.mjs:9', detail: '' }] });
+  assert.deepEqual(f.state().overallOverride, { head: f.state().head, reason: '#3 只在弱网出现，先放行，已记 issue #40', openFindings: [{ id: '#3', level: 'must', title: '重试没有上限', location: 'net.mjs:9', detail: '' }], reworks: 0 });
   const out = overall(pr);
   assert.deepEqual([out.route, out.auto, out.overridden], ['accept', 'false', 'true']);
-  assert.ok(out.summary.startsWith(`### ⚠ 评审要求修改 · 主 Agent 带问题放行\n整体评审还有 1 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认。\n\n**主 Agent 的意见**\n#3 只在弱网出现，先放行，已记 issue #40\n\n<details>\n<summary>未关闭的必须修（1 条）</summary>\n\n- #3 重试没有上限（net.mjs:9）\n\n</details>`), out.summary);
+  assert.ok(out.summary.startsWith(`### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n整体评审还有 1 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认。\n\n**主 Agent 的意见**\n#3 只在弱网出现，先放行，已记 issue #40\n\n<details>\n<summary>未关闭的必须修（1 条）</summary>\n\n- #3 重试没有上限（net.mjs:9）\n\n</details>`), out.summary);
   assert.match(out.summary, /定了不改\n- #1 登录后停在空白页/, '关掉的取舍照旧写进汇总');
   // 同一张卡把剩下的也关掉：不再是带问题放行，满足条件照常自动合并。
   assert.equal(card(f, '#3 不改：上层兜底').route, 'continue');
@@ -1139,6 +1139,69 @@ test('契约开发同一提交重新验收（回到进行中、不改提交、�
   assert.deepEqual([f.state().overallOverride.head, f.state().overallOverride.reason, f.state().overallOverride.openFindings.map(m => m.id)], [f.state().head, '#2 只在弱网出现，先放行', ['#2']]);
   const out = overall(pr);
   assert.deepEqual([out.route, out.auto, out.overridden], ['accept', 'false', 'true']);
-  assert.match(out.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行\n[\s\S]*\*\*主 Agent 的意见\*\*\n#2 只在弱网出现，先放行\n\n<details>\n<summary>未关闭的必须修（1 条）<\/summary>\n\n- #2 退出不清缓存\n\n<\/details>/);
+  assert.match(out.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n[\s\S]*\*\*主 Agent 的意见\*\*\n#2 只在弱网出现，先放行\n\n<details>\n<summary>未关闭的必须修（1 条）<\/summary>\n\n- #2 退出不清缓存\n\n<\/details>/);
   assert.match(out.summary, /定了不改\n- #1 登录后停在空白页（app\.mjs:3）：边角/);
+});
+
+// 整体评审实际返工轮数（state.overallReworks）：上一次评完的整体评审有未关闭必须修，后续在不同 head 上评完新一次才 +1；
+// 同一 head 原地重评不加；写进整体放行（overallOverride.reworks）与汇总标题，memberReady 的 reviewOverride 字段不变。
+test('契约模式整体放行写明已返工轮数：首次评审即放行 0 轮、同一 head 原地重评仍 0 轮、返回修改推新 head 重评后再放行 1 轮', t => {
+  const title = n => `### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 ${n} 轮）\n`;
+  // 首次整体评审就放行：0 轮。
+  const a = contracted(t);
+  let { pr, plan } = a.round();
+  plan();
+  a.f.run('overall-reviewed', reviewed(MUSTS, { CONTRACT: a.f.contract }));
+  assert.equal(card(a.f, '先放行，已记 issue #1').route, 'continue');
+  assert.equal(a.f.state().overallOverride.reworks, 0);
+  assert.ok(a.overall(pr).summary.startsWith(title(0)));
+  // 同一 head 原地重评（勾「重新整体评审」）：没有新 head，仍是 0 轮。
+  const b = contracted(t);
+  ({ pr, plan } = b.round());
+  plan();
+  b.f.run('overall-reviewed', reviewed(MUSTS, { CONTRACT: b.f.contract }));
+  assert.equal(card(b.f, '回去看看', 'progress').route, 'progress');
+  ({ pr, plan } = b.round({ again: true }, false));
+  assert.equal(plan(), 'true');
+  b.f.run('overall-reviewed', reviewed(MUSTS, { CONTRACT: b.f.contract }));
+  assert.equal(b.f.state().overallReworks, undefined);
+  assert.equal(card(b.f, '先放行').route, 'continue');
+  assert.equal(b.f.state().overallOverride.reworks, 0);
+  // 返回修改、推新 head、重评后再放行：1 轮；放行之后与评审无关的修复（新 head 再评）不再加。
+  const c = contracted(t);
+  ({ pr, plan } = c.round());
+  plan();
+  c.f.run('overall-reviewed', reviewed(MUSTS, { CONTRACT: c.f.contract }));
+  assert.equal(card(c.f, '回去修', 'progress').route, 'progress');
+  ({ pr, plan } = c.round());
+  assert.equal(plan(), 'true');
+  c.f.run('overall-reviewed', reviewed(MUSTS.slice(0, 1), { CONTRACT: c.f.contract }));
+  assert.equal(c.f.state().overallReworks, 1);
+  assert.equal(card(c.f, '先放行，已记 issue #2').route, 'continue');
+  assert.deepEqual([c.f.state().overallOverride.reworks, c.f.state().overall.released === true], [1, true]);
+  const out = c.overall(pr);
+  assert.ok(out.summary.startsWith(title(1)), out.summary);
+  ({ pr, plan } = c.round());
+  assert.equal(plan(), 'true');
+  c.f.run('overall-reviewed', reviewed([], { CONTRACT: c.f.contract }));
+  assert.equal(c.f.state().overallReworks, 1, '放行过的 head 之后的新 head：与评审无关，不加');
+});
+
+test('契约模式交用户批准与带问题放行并存：批准卡汇总先是带问题放行警示与主 Agent 意见，再是「交用户批准」与范围门禁违例，再是汇总与小问题；PR 描述不带「交用户批准」', t => {
+  const { f, round, overall } = contracted(t);
+  change(f, () => put(f, 'src/x.txt', 'x'));
+  const { pr, plan } = round({ escalate: true }, false);
+  plan();
+  f.run('overall-reviewed', reviewed([...MUSTS.slice(0, 1), { level: 'nit', title: '变量名', location: 'a:1' }], { CONTRACT: f.contract }));
+  assert.equal(overall(pr).route, 'review');
+  assert.equal(card(f, '先放行，已记 issue #7').route, 'continue');
+  const out = overall(pr);
+  assert.deepEqual([out.route, out.auto, out.overridden], ['accept', 'false', 'true']);
+  const at = text => out.summary.indexOf(text);
+  assert.ok(out.summary.startsWith('### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n'), out.summary);
+  assert.ok(at('**主 Agent 的意见**') < at('<details>') && at('<details>') < at('【交用户批准】'), '意见与折叠的必须修在前，交用户批准在后');
+  assert.ok(at('【交用户批准】') < at('范围门禁的违例：\n越界的改动') && at('范围门禁的违例') < at(pr.summary) && at(pr.summary) < at('整体评审的小问题'), out.summary);
+  assert.equal(out.summary.match(/【交用户批准】/g).length, 1);
+  const edit = f.calls().findLast(c => c.args[1] === 'edit');
+  assert.ok(!edit.body.includes('交用户批准') && edit.body.startsWith('### ⚠ 评审要求修改'), 'PR 描述不带「交用户批准」');
 });

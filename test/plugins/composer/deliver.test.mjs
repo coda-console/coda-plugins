@@ -1721,7 +1721,7 @@ test('saveAtomic 短写分片时接着写满全部字节再 fsync、rename；写
 
 // 成员带问题放行（评审要求修改、主 Agent 写明理由放行）：memberReady 仍是 v1，可选字段 reviewOverride 照收；批准卡在该成员下醒目写明，放行内容是签署的一部分。
 test('成员的 reviewOverride：v1 照收、写得不对拒收；批准卡（单卡与超 12 项的清单卡）在该成员下写明未关闭的必须修与主 Agent 理由；放行内容变了旧签署失效', t => {
-  const override = { by: 'agent', reworks: 3, reason: '只影响少见路径\n已记 https://github.com/acme/coda/issues/9',
+  const override = { by: 'agent', reworks: 3, reason: '\n只影响少见路径\n\n1. 已记 https://github.com/acme/coda/issues/9\n\n2. 无\n\n',
     openFindings: [{ id: 'abc-1', level: 'must', title: '漏了空值', location: 'a.js:3', detail: '空值时崩溃' }] };
   const at = { runId: 'simple-1', deliveryId: RUN };
   assert.deepEqual(readyOf(record({ ...ready('simple-1'), reviewOverride: override }), at).ready.reviewOverride, override);
@@ -1739,7 +1739,8 @@ test('成员的 reviewOverride：v1 照收、写得不对拒收；批准卡（�
   const card = f.sign({ [a.runId]: [joiner('deploy', '部署')], [b.runId]: [] });
   assert.ok(card.body.includes('**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（coda）：请先看下面各成员的主 Agent 意见，确认后再批准。**'), card.body);
   const section = card.body.slice(card.body.indexOf('1. **github.com/acme/coda**'), card.body.indexOf('2. **github.com/acme/ui**'));
-  assert.ok(section.includes('   ⚠ **评审要求修改 · 主 Agent 带问题放行**（已返工 3 轮）：未关闭的必须修 1 条\n   **主 Agent 的意见**\n   > 只影响少见路径\n   > 已记 https://github.com/acme/coda/issues/9'), section);
+  assert.ok(section.includes('   ⚠ **评审要求修改 · 主 Agent 带问题放行**（已返工 3 轮）：未关闭的必须修 1 条\n   **主 Agent 的意见**\n   > 只影响少见路径\n   >\n   > 1. 已记 https://github.com/acme/coda/issues/9\n   >\n   > 2. 无\n'), section);
+  assert.doesNotMatch(section, /主 Agent 的意见\*\*\n   >\n/, '首尾空白行裁掉');
   assert.doesNotMatch(section, /abc-1|漏了空值/, '未关闭的必须修不再铺开在成员列表项下');
   assert.doesNotMatch(card.body.slice(card.body.indexOf('2. **github.com/acme/ui**')), /带问题放行\*\*/, '没放行的成员不写');
   // 成员列表结束后，每个放行成员一个顶层（0 缩进、前后空行）折叠块，不在列表项里。
@@ -1775,7 +1776,7 @@ test('成员的 reviewOverride：v1 照收、写得不对拒收；批准卡（�
   g.answer('configure-result', { choice: 'save', options: {} }, { PAGE: '1' });
   const list = g.run('configure-next').outputs;
   assert.equal(list.route, 'card');
-  assert.ok(list.body.includes('⚠ **评审要求修改 · 主 Agent 带问题放行**（已返工 3 轮）') && list.body.includes('   **主 Agent 的意见**\n   > 只影响少见路径'), list.body);
+  assert.ok(list.body.includes('⚠ **评审要求修改 · 主 Agent 带问题放行**（已返工 3 轮）') && list.body.includes('   **主 Agent 的意见**\n   > 只影响少见路径\n   >\n   > 1. 已记'), list.body);
   assert.match(list.body, /\n\n<details>\n<summary>github\.com\/acme\/coda PR #\d+ 未关闭的必须修（1 条）<\/summary>\n\n- abc-1 漏了空值（a\.js:3）\n\n<\/details>/, '清单卡（approve-list）同样是顶层折叠块');
   assert.doesNotMatch(list.body, /^[^\S\n]+<\/?(?:details|summary)/m);
 });

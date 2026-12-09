@@ -39,7 +39,7 @@ test('an ATX heading is a block of its own: its lone backtick does not pair with
   assert.equal(escapeDetails('正文 `孤立\r\n##\r\n</details>\r\n`x`'), '正文 `孤立\r\n##\r\n&lt;/details>\r\n`x`');
   // 标题自己的行内代码照常保护；不是标题（`#` 后无空白、缩进 4 格）的行仍是同一段落。
   assert.equal(escapeDetails('# 标题 `</details>`'), '# 标题 `</details>`');
-  assert.equal(escapeDetails('#号 `孤立\n</details> `x`'), '#号 `孤立\n</details> `x`');
+  assert.equal(escapeDetails('#号 `孤立\n正文 </details> `x`'), '#号 `孤立\n正文 </details> `x`');
   assert.equal(escapeDetails('段落 `孤立\n    # 缩进代码 </details> `x`'), '段落 `孤立\n    # 缩进代码 </details> `x`');
 });
 
@@ -57,4 +57,20 @@ test('many short inline code spans in one block: the trailing tag is still found
   assert.ok(escaped.startsWith('`a` `a` ') && escaped.endsWith('&lt;/details>\n\n``b`` &lt;/details> ``c``'), '长度不同的串互不配对，span 内原样');
   // 配对规则不变：等长配对、较长的串不被短的闭合、孤立的不配。
   assert.equal(escapeDetails('``a ` </details> `` </details> ` </details>'), '``a ` </details> `` &lt;/details> ` &lt;/details>');
+});
+
+test('a line starting with <details / </details is a block of its own: backticks of the lines around it cannot wrap it into a code span', () => {
+  assert.equal(escapeDetails('复核时见到单个 `\n</details>\n后续风险与 `x`'), '复核时见到单个 `\n&lt;/details>\n后续风险与 `x`');
+  assert.equal(escapeDetails('前文 `孤立\n   <details open>\n后文 `x`'), '前文 `孤立\n   &lt;details open>\n后文 `x`');
+  assert.equal(escapeDetails('复核 `\r\n</DETAILS>\r\n后续 `x`'), '复核 `\r\n&lt;/DETAILS>\r\n后续 `x`');
+  // 不是行首标签（缩进 4 格、标签名更长）仍在同一段落里，行内 span 照常保护。
+  assert.equal(escapeDetails('段落 `孤立\n    </details> `x`'), '段落 `孤立\n    </details> `x`');
+  assert.equal(escapeDetails('段落 `孤立\n<detailsx> `x`'), '段落 `孤立\n<detailsx> `x`');
+  // 围栏里的标签行不动。
+  assert.equal(escapeDetails('```\n</details>\n```'), '```\n</details>\n```');
+});
+
+test('detailsBlock summary: whitespace runs holding a line break become one space, other runs stay (a long run of spaces is kept)', () => {
+  assert.equal(detailsBlock('a \t\r\n \t b  c', 'x'), '<details>\n<summary>a b  c</summary>\n\nx\n\n</details>');
+  assert.equal(detailsBlock(`${' '.repeat(200_000)}a${' '.repeat(200_000)}b`, 'x'), `<details>\n<summary>a${' '.repeat(200_000)}b</summary>\n\nx\n\n</details>`);
 });

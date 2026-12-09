@@ -1885,17 +1885,17 @@ test('整体评审带着必须修继续验收：理由必填（空白回到这�
     assert.deepEqual([f.state().overallOverride, f.state().settled], [undefined, undefined]);
   }
   assert.deepEqual(f.answer('review', 'REVIEW', 'continue', ' 空白页只在旧浏览器出现，已记 issue #12 '), { route: 'continue', feedback: '' });
-  assert.deepEqual(f.state().overallOverride, { head: f.state().head, reason: '空白页只在旧浏览器出现，已记 issue #12', openFindings: [{ id: '', level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }] });
+  assert.deepEqual(f.state().overallOverride, { head: f.state().head, reason: '空白页只在旧浏览器出现，已记 issue #12', openFindings: [{ id: '', level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }], reworks: 0 });
   const after = overall();
   assert.deepEqual([after.route, after.auto, after.overridden], ['accept', 'false', 'true'], '回到整理整体评审：不再出卡，不自动合并');
-  assert.ok(after.summary.startsWith('### ⚠ 评审要求修改 · 主 Agent 带问题放行\n'), after.summary);
+  assert.ok(after.summary.startsWith('### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n'), after.summary);
   // 整体放行 + 块放行同时有：整体的意见置顶，整体的未关闭必须修与块放行记录各是一个顶层折叠块。
-  assert.equal(after.summary.split('\n\n<details>')[0], '### ⚠ 评审要求修改 · 主 Agent 带问题放行\n整体评审还有 1 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认。\n\n**主 Agent 的意见**\n空白页只在旧浏览器出现，已记 issue #12');
+  assert.equal(after.summary.split('\n\n<details>')[0], '### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n整体评审还有 1 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认。\n\n**主 Agent 的意见**\n空白页只在旧浏览器出现，已记 issue #12');
   const folds = after.summary.match(/^<details>\n<summary>.*<\/summary>\n\n[\s\S]*?\n\n<\/details>$/gm);
   assert.deepEqual(folds, [
     '<details>\n<summary>未关闭的必须修（1 条）</summary>\n\n- 登录后停在空白页（app.mjs:3）\n\n</details>',
     '<details>\n<summary>块评审放行记录（1 个块，1 条未关闭）</summary>\n\n#### 块「块 piece-1」（已退回 4 轮，1 条未关闭）\n\n**主 Agent 的意见**\n只影响少见路径\n\n未关闭的必须修：\n- #1 漏了失败路径（one:1）\n\n</details>']);
-  assert.ok(after.summary.startsWith(`${WARN}\n`) && after.summary.indexOf('**主 Agent 的意见**') < after.summary.indexOf('<details>'), '意见在折叠块之前');
+  assert.ok(after.summary.startsWith(`${WARN}（已返工 0 轮）\n`) && after.summary.indexOf('**主 Agent 的意见**') < after.summary.indexOf('<details>'), '意见在折叠块之前');
   assert.doesNotMatch(after.summary, /运行 piece-1|[0-9a-f]{40}/);
   // 回到进行中不要理由，也不记放行。
   const g = fixture(t); g.run('branch'); g.land('one', 'first', '块一\n\nCoda-Piece: piece-1'); submitTo(g); g.run('overall-plan', { REVIEWER: 'true' });
@@ -2066,10 +2066,10 @@ test('H1 整体评审有没关的必须修、H2 复评没评成（调用没成�
     assert.deepEqual(f.answer('review', 'REVIEW', 'continue', ''), { route: 'review', feedback: '还有 1 条未关闭的必须修，带着它们继续验收必须在备注写明放行理由（为什么现在不修、依据；次要问题可按需自行记录 issue 并附链接）。这次没有继续。' });
     assert.equal(f.state().overallOverride, undefined);
     assert.equal(f.answer('review', 'REVIEW', 'continue', '已改过跳转，复评没评成，先放行').route, 'continue');
-    assert.deepEqual(f.state().overallOverride, { head: f.state().head, reason: '已改过跳转，复评没评成，先放行', openFindings: [{ id: '', level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }] });
+    assert.deepEqual(f.state().overallOverride, { head: f.state().head, reason: '已改过跳转，复评没评成，先放行', openFindings: [{ id: '', level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }], reworks: 0 });
     const released = overall();
     assert.deepEqual([released.route, released.overridden, released.auto], ['accept', 'true', 'false'], fail);
-    assert.match(released.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行\n[\s\S]*已改过跳转，复评没评成，先放行[\s\S]*<summary>未关闭的必须修（1 条）<\/summary>\n\n- 登录后停在空白页（app\.mjs:3）/);
+    assert.match(released.summary, /^### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 0 轮）\n[\s\S]*已改过跳转，复评没评成，先放行[\s\S]*<summary>未关闭的必须修（1 条）<\/summary>\n\n- 登录后停在空白页（app\.mjs:3）/);
     const member = JSON.parse(ready(f).outputs.memberReady);
     assert.deepEqual(member.reviewOverride.openFindings.map(x => x.title), ['登录后停在空白页'], fail);
   }
@@ -2192,4 +2192,104 @@ test('需求运行从头重跑（branch 重写 develop.json）：整体评审没
   f.run('overall-plan', { REVIEWER: 'true' });
   f.run('overall-reviewed', reviewed([]));
   assert.equal(f.state().pendingMust, undefined);
+});
+
+test('整体放行写明已返工轮数：首次评审即放行 0 轮、同一 head 原地重评仍 0 轮、返回修改推新 head 重评后再放行 1 轮；memberReady 的 reviewOverride 不带轮数', t => {
+  const must = [{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }];
+  const title = n => `### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 ${n} 轮）\n`;
+  const run = () => { const f = fixture(t); f.run('branch'); f.land('one', 'first', '块一\n\nCoda-Piece: piece-1'); return f; };
+  const review = (f, findings) => { f.run('overall-plan', { REVIEWER: 'true' }); f.run('overall-reviewed', reviewed(findings)); };
+  // 首次评审即放行。
+  const a = run(), prA = submitTo(a);
+  review(a, must);
+  assert.equal(a.answer('review', 'REVIEW', 'continue', '先放行，已记 issue #1').route, 'continue');
+  assert.equal(a.state().overallOverride.reworks, 0);
+  const outA = a.run('overall', { SUMMARY: prA.summary, AUTO: 'true' }).outputs;
+  assert.ok(outA.summary.startsWith(title(0)), outA.summary);
+  assert.deepEqual(Object.keys(JSON.parse(ready(a).outputs.memberReady).reviewOverride), ['by', 'reason', 'openFindings']);
+  // 同一 head 原地重评：仍 0 轮。
+  const b = run();
+  submitTo(b);
+  review(b, must);
+  assert.equal(b.answer('review', 'REVIEW', 'progress', '再看看').route, 'progress');
+  submitTo(b, { again: true });
+  review(b, must);
+  assert.equal(b.state().overallReworks, undefined);
+  assert.equal(b.answer('review', 'REVIEW', 'continue', '先放行').route, 'continue');
+  assert.equal(b.state().overallOverride.reworks, 0);
+  // 返回修改、推新 head、重评后再放行：1 轮。
+  const c = run();
+  submitTo(c);
+  review(c, must);
+  assert.equal(c.answer('review', 'REVIEW', 'progress', '先修').route, 'progress');
+  c.land('two', 'fix', '修登录\n\nCoda-Piece: piece-2');
+  const prC = submitTo(c);
+  review(c, must);
+  assert.equal(c.state().overallReworks, 1);
+  assert.equal(c.answer('review', 'REVIEW', 'continue', '修了一半，先放行').route, 'continue');
+  assert.equal(c.state().overallOverride.reworks, 1);
+  const outC = c.run('overall', { SUMMARY: prC.summary, AUTO: 'true' }).outputs;
+  assert.ok(outC.summary.startsWith(title(1)), outC.summary);
+  assert.deepEqual(Object.keys(JSON.parse(ready(c).outputs.memberReady).reviewOverride), ['by', 'reason', 'openFindings']);
+});
+
+// 放行标记（released）绑在产生未关闭必须修的那次已完成整体评审记录上：作废成待复核、从头重跑都跟着走，被新一次评完的整体评审替换。
+test('返工轮数与放行标记：同一 head 重评撤销旧放行后，返回修改推新 head 重评照算一轮', t => {
+  const must = [{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }];
+  const f = fixture(t); f.run('branch'); f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  const review = () => { f.run('overall-plan', { REVIEWER: 'true' }); f.run('overall-reviewed', reviewed(must)); };
+  submitTo(f);
+  review();
+  assert.equal(f.answer('review', 'REVIEW', 'continue', '先放行').route, 'continue');
+  assert.equal(f.state().overall.released, true);
+  // 同一 head 勾「重新整体评审」：新的评审结论替换旧记录，放行连同标记一起撤销，这次主 Agent 选回去修。
+  submitTo(f, { again: true });
+  review();
+  assert.equal(f.state().overall.released, undefined);
+  assert.equal(f.answer('review', 'REVIEW', 'progress', '还是修').route, 'progress');
+  f.land('two', 'fix', '修登录\n\nCoda-Piece: piece-2');
+  submitTo(f);
+  review();
+  assert.equal(f.state().overallReworks, 1, '放行已撤销：这是实打实的一轮返工');
+});
+
+test('返工轮数与放行标记：复评没评成、主 Agent 放行了旧的待复核必须修，之后再修检查重评不多算', t => {
+  const must = [{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }], asMember = { DELIVERY: 'deliver-1' };
+  const f = fixture(t); f.run('branch', asMember); f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  submitTo(f, {}, asMember);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed(must));
+  f.answer('review', 'REVIEW', 'progress', '先修');
+  f.land('two', 'fix', '修登录\n\nCoda-Piece: piece-2');
+  submitTo(f, {}, asMember);
+  assert.equal(f.state().overall, undefined, 'H1 的整体评审随版本作废，必须修留作待复核');
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-lost');
+  assert.equal(f.answer('review', 'REVIEW', 'continue', '复评没评成，先放行').route, 'continue');
+  assert.equal(f.state().pendingMust.released, true, '放行标记记在待复核的记录上');
+  // 之后检查没过、再修一个提交：新 head 上的评审与评审意见无关，不算返工。
+  f.land('three', 'fix checks', '修检查\n\nCoda-Piece: piece-3');
+  submitTo(f, {}, asMember);
+  assert.equal(f.state().pendingMust.released, true, '再次作废待复核，标记照留');
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed(must));
+  assert.equal(f.state().overallReworks, undefined);
+  assert.equal(f.state().pendingMust, undefined, '新一次评完的整体评审替换待复核');
+});
+
+test('返工轮数与放行标记：放行后从头重跑保留待复核与标记，重跑后新 head 上评审不多算', t => {
+  const must = [{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }], asMember = { DELIVERY: 'deliver-1' };
+  const f = fixture(t); f.run('branch', asMember); f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  submitTo(f, {}, asMember);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed(must));
+  assert.equal(f.answer('review', 'REVIEW', 'continue', '先放行').route, 'continue');
+  f.run('branch', asMember);
+  assert.equal(f.state().overall, undefined);
+  assert.equal(f.state().pendingMust.released, true);
+  f.land('two', 'more', '再改\n\nCoda-Piece: piece-2');
+  submitTo(f, {}, asMember);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed(must));
+  assert.equal(f.state().overallReworks, undefined);
 });
