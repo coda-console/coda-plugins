@@ -20,8 +20,9 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     throw error;
   })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === agent)?.spec;
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
+  // settlementOwner：红包授权每轮的结算归好友插件（Core 据此核验归属，好友插件据此放行发红包）；执行授权的其余字段原样交给 Core。
   const spec = { agent, title, platform: process.platform, isolated: true, models, defaultModel, efforts,
-    ...(native ? { nativeAgent: native.id } : {}) };
+    ...(native ? { nativeAgent: native.id } : {}), settlementOwner: 'friends' };
   const { id, owner } = await coda.put(resource, { spec });
 
   async function friendGrant(peer, participant, authorizationId, legacyMachine) {

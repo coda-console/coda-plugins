@@ -1,0 +1,250 @@
+// 红包结算（lib/packet-settlement.mjs）：对着替身 Core 的 coda/usage@1 结算操作跑。待结算按游标翻页、确认后从 Core 的待结算里拿掉；
+// 迟到补账、人工核销、撤权先 advance-grant-revision 再落账，按授权串行。
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { openPacketStore } from '../../../plugins/friends/lib/packet-store.mjs';
+import { createPacketSettlement, priceUsage, settleKey } from '../../../plugins/friends/lib/packet-settlement.mjs';
+
+const key = c => `ed25519:${c.repeat(64)}`;
+const PACKET = '00000000-0000-4000-8000-0000000000a1', PROVIDER = 'runtime-1';
+const PRICES = { version: 'test-v1', table: { 'claude-opus-5-5': [15, 75, 1.5, 18.75] } };
+const prices = { current: async () => PRICES, refresh: async () => PRICES };
+const usage = (input, model = 'claude-opus-5-5') => ({ input, output: 0, cacheRead: 0, cacheWrite: 0, served: model });
+
+async function setup(t, { shares = 3, budget = 5_000_000 } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'friends-settle-'));
+  const store = openPacketStore(dir, { now: () => 1_000 });
+  t.after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  store.createPacket({ packetId: PACKET, issuerRoot: key('a'), issuerMachine: key('b'), sourceId: 'agent-1', agentName: 'Claude', perShareMicroUsd: budget,
+    shares, issuedAt: 1_000, expiresAt: 10_000_000_000_000, code: 'x' });
+  const grants = Array.from({ length: shares }, (_, at) => store.claim({ packetId: PACKET, rootAuthor: key(String(at + 1)), granteeMachine: key('9'), providerId: PROVIDER }).grant.grantId);
+  return { dir, store, grants };
+}
+
+// 替身 Core：pending 是待结算（按 providerId、executionId 排序翻页），confirm 后拿掉（同一 changeKey 幂等给回同一版本）；
+// executions 是复查时答的执行记录，execution 照 Core 的契约答 { fact }；log 按先后记下每个操作。
+function core({ pending = [], executions = {}, advance } = {}) {
+  const fake = { pending: [...pending], executions, log: [], revision: 0, listeners: new Set(), seq: 1, confirmed: new Map() };
+  const order = item => `${item.providerId}\0${item.executionId}`;
+  fake.coda = {
+    get: async ref => (assert.equal(ref.kind, 'coda/usage@1'), { spec: { capabilities: { grantSettlement: true } }, status: { settlementSeq: fake.seq } }),
+    async query(ref, operation, input) {
+      fake.log.push([operation, structuredClone(input)]);
+      if (operation === 'pending-settlements') {
+        const sorted = fake.pending.sort((a, b) => (order(a) < order(b) ? -1 : 1)), from = input.after ? sorted.findIndex(item => order(item) > order(input.after)) : 0;
+        const rest = from < 0 ? [] : sorted.slice(from), page = rest.slice(0, input.limit), last = page.at(-1);
+        return { settlements: structuredClone(page), more: rest.length > page.length, nextCursor: rest.length > page.length ? { providerId: last.providerId, executionId: last.executionId } : null };
+      }
+      if (operation === 'execution') return { fact: fake.onExecution?.(input) ?? fake.executions[input.executionId] ?? null };
+      throw new Error(`unexpected ${operation}`);
+    },
+    async call(ref, operation, input) {
+      fake.log.push([operation, structuredClone(input)]);
+      if (operation === 'confirm-settlement') {
+        const alreadySettled = fake.confirmed.has(input.changeKey);
+        if (!alreadySettled) fake.confirmed.set(input.changeKey, ++fake.revision);
+        fake.pending = fake.pending.filter(item => !(item.providerId === input.providerId && item.executionId === input.executionId));
+        if (fake.dropReceipt?.(input)) throw Object.assign(new Error('回执丢了'), { code: 'peer_offline' });
+        return { revision: fake.confirmed.get(input.changeKey), alreadySettled };
+      }
+      if (operation === 'advance-grant-revision') return advance ? advance(input, fake) : { revision: ++fake.revision, applied: true };
+      throw new Error(`unexpected ${operation}`);
+    },
+    async watch(kind, listener) { fake.listeners.add(listener); return { dispose: () => fake.listeners.delete(listener) }; },
+  };
+  fake.bump = () => { fake.seq++; for (const listener of fake.listeners) listener({ type: 'MODIFIED', entry: { status: { settlementSeq: fake.seq } } }); };
+  return fake;
+}
+const item = (grant, executionId, more = {}) => ({ providerId: PROVIDER, executionId, authorizationId: grant, state: 'completed', startedAt: 1, endedAt: 2, usage: null, settledRevision: 0, ...more });
+const ops = (fake, name) => fake.log.filter(([operation]) => operation === name).map(([, input]) => input);
+
+test('priceUsage freezes per-model prices, sums a breakdown and counts fallback-priced tokens as unpriced', () => {
+  assert.deepEqual(priceUsage(usage(1000), PRICES), { microUsd: 15_000, priceSource: 'exact', priceVersion: 'test-v1', rates: [{ model: 'claude-opus-5-5', rates: [15, 75, 1.5, 18.75] }], unpricedTokens: 0 });
+  const mixed = priceUsage({ asked: 'claude-opus-5-5', breakdown: [usage(1000), { input: 10, output: 20, served: 'mystery-model' }] }, PRICES);
+  assert.equal(mixed.priceSource, 'fallback');
+  assert.equal(mixed.unpricedTokens, 30);
+  assert.equal(mixed.microUsd, 15_000 + 10 * 15 + 20 * 75);
+  assert.equal(mixed.priceVersion, 'fallback:v1,test-v1');
+});
+
+test('startup pages through every pending settlement with the cursor; a proven not_started round is a zero charge and is confirmed', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const fake = core({ pending: Array.from({ length: 450 }, (_, at) => item(grant, `e${String(at).padStart(3, '0')}`, { state: 'not_started' })) });
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  await settlement.start();
+  const pages = ops(fake, 'pending-settlements');
+  assert.deepEqual(pages.map(input => input.limit), [200, 200, 200]);
+  assert.deepEqual(pages.map(input => input.after?.executionId ?? null), [null, 'e199', 'e399']);
+  assert.equal(fake.pending.length, 0, '每一笔都确认了');
+  assert.equal(store.charges(grant, 'zero_not_started').length, 450);
+  assert.equal(store.grant(grant).spentMicroUsd, 0);
+  assert.equal(store.grant(grant).settledRevision, 450);
+  assert.deepEqual(ops(fake, 'confirm-settlement')[0], { providerId: PROVIDER, executionId: 'e000', authorizationId: grant, changeKey: settleKey(PROVIDER, 'e000') });
+  // 不是红包授权的待结算不碰。
+  fake.pending.push(item('00000000-0000-4000-8000-0000000000ff', 'x1', { usage: usage(1) }));
+  fake.bump();
+  await settlement.drain();
+  assert.equal(fake.pending.length, 1);
+});
+
+test('usage is charged at once; a missing usage is recorded as pending_recheck first, then rechecked: usage or not_started settles it, neither leaves it unresolved', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const fake = core({ pending: [item(grant, 'a-usage', { usage: usage(1000) }), item(grant, 'b-late-usage'), item(grant, 'c-not-started'), item(grant, 'd-none'), item(grant, 'e-none')] });
+  fake.onExecution = input => {
+    // 不带 refresh 的是扫完之后对待核算轮次的迟到补账复查。
+    if (!input.refresh) return { state: 'unknown' };
+    assert.equal(store.charge(grant, PROVIDER, input.executionId).state, 'pending_recheck', '复查前先落 pending_recheck');
+    return { 'b-late-usage': { state: 'completed', usage: usage(2000) }, 'c-not-started': { state: 'not_started' } }[input.executionId] ?? { state: 'unknown' };
+  };
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  await settlement.start();
+  const state = id => store.charge(grant, PROVIDER, id);
+  assert.deepEqual([state('a-usage').state, state('a-usage').microUsd, state('a-usage').priceVersion], ['settled', 15_000, 'test-v1']);
+  assert.deepEqual([state('b-late-usage').state, state('b-late-usage').microUsd], ['settled', 30_000]);
+  assert.equal(state('c-not-started').state, 'zero_not_started');
+  assert.deepEqual([state('d-none').state, state('e-none').state], ['unresolved', 'unresolved']);
+  assert.deepEqual(ops(fake, 'execution').filter(input => input.refresh).map(input => input.executionId), ['b-late-usage', 'c-not-started', 'd-none', 'e-none']);
+  const after = store.grant(grant);
+  assert.deepEqual([after.spentMicroUsd, after.unresolvedCount, after.status], [45_000, 2, 'paused_audit'], '两笔都查不到才暂停');
+  assert.equal(fake.pending.length, 0, '待核算的照样确认，释放 Core 的占位');
+});
+
+test('one unresolved round lets the grant go on; a confirmed round is not charged twice when Core lists it again', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const fake = core({ pending: [item(grant, 'only-none')] });
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  await settlement.start();
+  assert.deepEqual([store.grant(grant).unresolvedCount, store.grant(grant).status], [1, 'active']);
+  // 落了账、没确认上就崩了：Core 还列着它，重来只补确认。
+  store.recordCharge({ grantId: grant, providerId: PROVIDER, executionId: 'crash', state: 'settled', microUsd: 7_000 });
+  fake.pending.push(item(grant, 'crash', { usage: usage(9999) }));
+  fake.bump();
+  await settlement.drain();
+  assert.equal(store.grant(grant).spentMicroUsd, 7_000);
+  assert.equal(store.charge(grant, PROVIDER, 'crash').confirmed, true);
+});
+
+test('an adjustment advances Core first and lands only after the new revision; revoke, late charge and write-off all go that way', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const adjusted = [];
+  const fake = core({ advance: (input, f) => {
+    // 先封旧版：调到这里时本地还没落账。
+    assert.equal(store.adjustments(grant).some(one => one.changeKey === input.changeKey), true);
+    assert.notEqual(store.grant(grant).status, 'revoked');
+    return { revision: ++f.revision + 10, applied: true };
+  } });
+  const settlement = createPacketSettlement(fake.coda, { store, prices, onAdjusted: (id, kind) => adjusted.push([id, kind]) });
+  t.after(() => settlement.stop());
+  store.recordCharge({ grantId: grant, providerId: PROVIDER, executionId: 'u1', state: 'unresolved' });
+  await settlement.adjust(grant, { kind: 'late_charge', changeKey: 'late:u1', payload: { providerId: PROVIDER, executionId: 'u1', microUsd: 40_000 } });
+  assert.deepEqual([store.grant(grant).spentMicroUsd, store.grant(grant).unresolvedCount, store.grant(grant).settledRevision], [40_000, 0, 11]);
+  await settlement.adjust(grant, { kind: 'revoke', changeKey: 'revoke:x' });
+  assert.deepEqual([store.grant(grant).status, store.grant(grant).settledRevision], ['revoked', 12]);
+  assert.deepEqual(ops(fake, 'advance-grant-revision'), [{ providerId: PROVIDER, authorizationId: grant, changeKey: 'late:u1' }, { providerId: PROVIDER, authorizationId: grant, changeKey: 'revoke:x' }]);
+  assert.deepEqual(adjusted, [[grant, 'late_charge'], [grant, 'revoke']]);
+  assert.deepEqual(store.adjustments(), []);
+});
+
+test('a crash before Core answers leaves the adjustment pending, and the next start resumes it', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const down = core({ advance: () => { throw Object.assign(new Error('Core 不在'), { code: 'peer_offline' }); } });
+  const first = createPacketSettlement(down.coda, { store, prices, log: () => {} });
+  await assert.rejects(first.adjust(grant, { kind: 'revoke', changeKey: 'revoke:p' }), { code: 'peer_offline' });
+  first.stop();
+  assert.equal(store.adjustments(grant).length, 1);
+  assert.equal(store.grant(grant).status, 'active', '没拿到新版本就不落账');
+  const up = core();
+  const second = createPacketSettlement(up.coda, { store, prices });
+  t.after(() => second.stop());
+  await second.start();
+  assert.deepEqual(ops(up, 'advance-grant-revision').map(input => input.changeKey), ['revoke:p']);
+  assert.equal(store.grant(grant).status, 'revoked');
+  assert.deepEqual(store.adjustments(), []);
+});
+
+test('two change keys on one grant run one at a time, and a smaller revision answered later never rolls the local revision back', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  let inflight = 0, most = 0;
+  const answers = [9, 7];
+  const fake = core({ advance: async () => {
+    most = Math.max(most, ++inflight);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    inflight--;
+    return { revision: answers.shift(), applied: true };
+  } });
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  store.recordCharge({ grantId: grant, providerId: PROVIDER, executionId: 'u1', state: 'unresolved' });
+  store.recordCharge({ grantId: grant, providerId: PROVIDER, executionId: 'u2', state: 'unresolved' });
+  await Promise.all([
+    settlement.adjust(grant, { kind: 'write_off', changeKey: 'off:u1', payload: { providerId: PROVIDER, executionId: 'u1' } }),
+    settlement.adjust(grant, { kind: 'write_off', changeKey: 'off:u2', payload: { providerId: PROVIDER, executionId: 'u2' } }),
+  ]);
+  assert.equal(most, 1, '同一授权同一时刻只有一笔调整在推进');
+  assert.equal(store.grant(grant).settledRevision, 9);
+  assert.deepEqual([store.grant(grant).unresolvedCount, store.adjustments().length], [0, 0]);
+});
+
+test('a later settlementSeq triggers another scan, the same one does not, and without grantSettlement nothing is scanned', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const fake = core();
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  await settlement.start();
+  assert.equal(ops(fake, 'pending-settlements').length, 1);
+  for (const listener of fake.listeners) listener({ type: 'MODIFIED', entry: { status: { settlementSeq: fake.seq } } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ops(fake, 'pending-settlements').length, 1, '序号没变不扫');
+  fake.pending.push(item(grant, 'n1', { usage: usage(100) }));
+  fake.bump();
+  for (let i = 0; i < 50 && !store.charge(grant, PROVIDER, 'n1')?.confirmed; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ops(fake, 'pending-settlements').length, 2, '序号变了由订阅触发再扫');
+  assert.equal(store.charge(grant, PROVIDER, 'n1').state, 'settled');
+  const old = core();
+  old.coda.get = async () => ({ spec: {}, status: {} });
+  const idle = createPacketSettlement(old.coda, { store, prices });
+  await idle.start();
+  assert.deepEqual(old.log, []);
+  assert.equal(old.listeners.size, 0);
+});
+
+test('a confirm that Core committed but whose receipt was lost is replayed with the same change key after a restart, and the local revision catches up', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const fake = core({ pending: [item(grant, 'r1', { usage: usage(1000) }), item(grant, 'r2', { state: 'not_started' })] });
+  fake.dropReceipt = input => input.executionId === 'r2';
+  const first = createPacketSettlement(fake.coda, { store, prices, log: () => {} });
+  await first.start();
+  first.stop();
+  const before = ops(fake, 'confirm-settlement').filter(input => input.executionId === 'r2').length;
+  // Core 已经提交了 r2、它也离开了待结算，本地却没收到版本。
+  assert.deepEqual([fake.pending.length, fake.revision], [0, 2]);
+  assert.deepEqual([store.charge(grant, PROVIDER, 'r2').confirmed, store.grant(grant).settledRevision], [false, 1]);
+  fake.dropReceipt = null;
+  const restarted = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => restarted.stop());
+  await restarted.start();
+  const replays = ops(fake, 'confirm-settlement').filter(input => input.executionId === 'r2');
+  assert.equal(replays.length, before + 1, '重启后的扫描重放一次');
+  assert.ok(replays.every(input => input.changeKey === settleKey(PROVIDER, 'r2')), '同一 changeKey 重放');
+  assert.deepEqual([store.charge(grant, PROVIDER, 'r2').confirmed, store.grant(grant).settledRevision], [true, 2], '本地版本追平 Core');
+  assert.equal(store.grant(grant).spentMicroUsd, 15_000, '重放不重扣');
+});
+
+test('an unresolved round whose usage shows up later in the execution fact gets a late charge through the adjustment path', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  const fake = core({ pending: [item(grant, 'slow')] });
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  await settlement.start();
+  assert.equal(store.charge(grant, PROVIDER, 'slow').state, 'unresolved');
+  fake.executions.slow = { providerId: PROVIDER, executionId: 'slow', state: 'completed', usage: usage(2000) };
+  await settlement.drain();
+  assert.deepEqual(ops(fake, 'advance-grant-revision').map(input => input.changeKey), [`late:${PROVIDER}:slow`]);
+  assert.deepEqual([store.charge(grant, PROVIDER, 'slow').state, store.charge(grant, PROVIDER, 'slow').microUsd, store.grant(grant).unresolvedCount], ['settled', 30_000, 0]);
+});

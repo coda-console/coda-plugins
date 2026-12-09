@@ -122,7 +122,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           // 借用额度只用这份：不进目录，额度读数变了也不动 catalogRevision。
           targets.push({ targetId: runtimeTarget, providerId: target, grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope,
             friend: nick(friend), friendName: name, label: display ?? catalogSpec.title, agent: catalogSpec.agent, location: where, available: true,
-            shareQuota: v2 && Boolean(spec?.shareQuota) });
+            // 红包授权只读这份红包自己的余额（packet-budget），出借方写了 shareQuota 也不读套餐。
+            ...(v2 && spec.grantKind === 'packet' ? { shareQuota: false, grantKind: 'packet',
+              ...(Number.isSafeInteger(spec.packetExpiresAt) ? { expiresAt: spec.packetExpiresAt } : {}) } : { shareQuota: v2 && Boolean(spec?.shareQuota) }) });
           const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
           runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
             ...(gateway ? { gateway } : {}),

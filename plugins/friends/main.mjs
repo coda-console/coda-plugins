@@ -14,6 +14,8 @@
 // - 借用额度（lib/borrowed-quota.mjs）：好友借给本机、目录带 shareQuota（普通授权默认带）的 Agent，经好友流读脱敏额度，轮后（本机 coda/usage@1 的借用执行）按冷却刷新，
 //   发布成资源看板的 coda/resource@1（scripts/resource.mjs 经 `coda self borrowed.refresh` 拉新并打印同一份）；`borrowed.list|borrowed.refresh` 给好友页。
 // - 借用对照 friends/agent-lending@1（lib/lending-record.mjs）：这台借给好友的 Agent 授权与好友借给这台的目标，供 Token 消耗榜把借用执行记录对到好友。
+// - 红包（lib/packets.mjs、lib/packet-store.mjs、lib/packet-settlement.mjs）：限时限额的 Agent 借用，正本在状态目录的 SQLite 里；
+//   `coda self packets.list|packets.issue|packets.revoke|packets.preview|packets.claim|packets.estimate` 给好友页；每轮由 Core 留待结算，这里按价扣款后确认。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createAgentGateway } from './lib/agent-gateway.mjs';
@@ -23,6 +25,10 @@ import { createSessionRead, SHARE } from './lib/session-read.mjs';
 import { createGateway } from './lib/gateway.mjs';
 import { createLendingRecord } from './lib/lending-record.mjs';
 import { createMachineRecord } from './lib/machine-record.mjs';
+import { openPacketStore } from './lib/packet-store.mjs';
+import { createPacketSettlement } from './lib/packet-settlement.mjs';
+import { createPackets } from './lib/packets.mjs';
+import { createPriceSource } from './lib/prices.mjs';
 import { createCaller } from './lib/rpc-caller.mjs';
 import { sandboxHint } from './lib/rpc-format.mjs';
 import { createHolder } from './lib/rpc-holder.mjs';
@@ -30,8 +36,10 @@ import { createRpcStore } from './lib/rpc-store.mjs';
 
 const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'ledger.list'];
 const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.targets'];
+const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.preview', 'packets.claim', 'packets.estimate'];
 const TARGET_KIND = 'remote-exec/machine@1';
 let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
+let packetStore = null, settlement = null, packets = null;
 const handles = [];
 
 export async function activate(coda) {
@@ -51,6 +59,10 @@ export async function activate(coda) {
     ...Object.fromEntries(LENDING_ACTIONS.map(name => [name, input => {
       if (!lending) throw new Error('这台机器没有插件状态目录，借出 Agent 的授权存不下');
       return lending.self[name](input);
+    }])),
+    ...Object.fromEntries(PACKET_ACTIONS.map(name => [name, input => {
+      if (!packets) throw new Error('这台机器没有插件状态目录，红包存不下');
+      return packets.self[name](input);
     }])),
     'borrowed.list': () => ({ targets: borrowedQuota.list() }),
     // 手动刷新：默认不看冷却；records 是同一份资源看板记录（scripts/resource.mjs 打印它）。
@@ -97,7 +109,8 @@ export async function activate(coda) {
   if (dir) {
     await rm(join(dir, 'workspace-relay-v1'), { recursive: true, force: true })
       .catch(error => console.error(`清理旧 Claude 目录缓存失败：${error.message}`));
-    store = createRpcStore(dir);
+    packetStore = openPacketStore(dir);
+    store = createRpcStore(dir, { extraAgentGrant: id => packetStore.agentRow(id) });
     const rpc = { store, signRpc: gateway.signRpc, retractRpc: gateway.retractRpc, onAccord: gateway.onAccord, pages: gateway.pages };
     try {
       holder = createHolder(coda, rpc);
@@ -111,15 +124,21 @@ export async function activate(coda) {
         callerDown = absent ? '不可用：这台没装远程执行插件，好友授给本机的远程执行用不了' : `好友授给本机的远程执行没能启动：${e?.message ?? e}`;
       });
     } catch { caller = null; }
-    lending = createLending(coda, { ...rpc, runtimeGateway: agentGateway.runtimeId });
+    lending = createLending(coda, { ...rpc, packets: packetStore, runtimeGateway: agentGateway.runtimeId });
     lending.start().catch(e => console.error(`借给好友的 Agent 没能启动：${e?.message ?? e}`));
+    const prices = createPriceSource({ dir });
+    settlement = createPacketSettlement(coda, { store: packetStore, prices, onAdjusted: () => lending?.drainPackets() });
+    settlement.start().catch(e => console.error(`红包结算没能启动：${e?.message ?? e}`));
+    packets = createPackets(coda, { store: packetStore, lending, settlement, prices });
   }
-  lendingRecord = createLendingRecord(coda, { dir, grants: store && (() => store.listAgentGrants()), borrowed: agentGateway.borrowed });
+  lendingRecord = createLendingRecord(coda, { dir, grants: store && (async () => [...await store.listAgentGrants(), ...packetStore.agentRows()]), borrowed: agentGateway.borrowed });
   lendingRecord.start().catch(() => {});
   for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));
 }
 
 export function deactivate() {
+  settlement?.stop();
+  settlement = packets = null;
   borrowedQuota?.close();
   borrowedQuota = null;
   lendingRecord?.stop();
@@ -128,6 +147,8 @@ export function deactivate() {
   agentGateway = null;
   lending?.stop();
   lending = null;
+  packetStore?.close();
+  packetStore = null;
   caller?.stop();
   caller = null;
   callerStart = callerDown = null;

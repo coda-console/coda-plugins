@@ -185,7 +185,8 @@ const ledgerRowOk = row => isPlain(row) && (row.outcome === 'rejected' ? rejecti
  * 操作记录的顺手清扫失败（如跨截止日的月份文件损坏）不影响读写，用 `ledger_maintenance` 错误交给 `onMaintenanceError`（默认写到 stderr），下次再试。
  * 所有方法都是异步的、排成一条队；读到损坏的表就抛 `corrupt`（见 `isCorrupt`）。
  */
-export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, onMaintenanceError = e => console.error(e.message) } = {}) {
+// `extraAgentGrant(id)`：本表以外的 Agent 授权行（红包授权，lib/packet-store.mjs 的 agentRow），参与者绑定与执行授权查得到它；本表里有的优先。
+export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, onMaintenanceError = e => console.error(e.message), extraAgentGrant = () => null } = {}) {
   const dir = join(stateDir, 'rpc');
   let chain = Promise.resolve(), prunedDay = null;
   const serial = work => {
@@ -328,7 +329,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   // Core 校验的凭证固定原 participant UUID。保留它的授权归属，以免经另一份授予续接或回查。
   // 首次连接选定隔离目录的身份，后续同根连接复用，包含升级前以好友机器钥匙定位的目录。
   const checkAgentParticipant = ({ grant, target, participant, caller, create }) => serial(async () => {
-    const row = (await load('grants'))[grant];
+    const row = (await load('grants'))[grant] ?? extraAgentGrant(grant);
     if (!isAgentRow(row) || row.revokedAt !== undefined || !matchesAgentSubject(row, caller)) return false;
     const entries = await load('participants'), entry = { grant, target, participant, delegated: true }, key = participantKey(entry);
     if (create && (!entries[key] || entries[key].grant === grant && !entries[key].isolation)) {
@@ -341,9 +342,10 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   const agentExecutionGrant = ({ target, participant, authorizationId, agent, holder, legacyMachine }) => serial(async () => {
     const bound = (await load('participants'))[participantKey({ target, participant, delegated: true })];
     const grants = await load('grants');
-    const valid = row => isAgentRow(row) && row.revokedAt === undefined && row.agent === agent && row.holder.machine === holder;
+    // 红包授权撤了、过期了也交回去：由执行授权答结构化的拒绝。
+    const valid = row => isAgentRow(row) && (row.revokedAt === undefined || row.kind === 'packet') && row.agent === agent && row.holder.machine === holder;
     if (bound) {
-      const row = grants[bound.grant];
+      const row = grants[bound.grant] ?? extraAgentGrant(bound.grant);
       return valid(row) && (authorizationId === null || authorizationId === row.id) ? { row, isolation: bound.isolation } : null;
     }
     // 旧定向目录直达运行时，没有参与者映射。只用未设额度的机器授权开新轮；已有执行复查原授权。

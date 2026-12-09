@@ -1,0 +1,126 @@
+// 红包的发、收回、预览与领取（好友页经视图消息与 `coda self packets.*` 调用）。
+// - 发（本机是正本机）：先过本机能力门禁：Core 的 coda/usage@1 声明 capabilities.grantSettlement，且目标原生 Agent 的隔离运行时声明
+//   settlementOwner 为 friends；再以本机个人根身份经 coda/accord@1:sign 签出 friends/quota-packet，编成单行分享码，正本写进 SQLite。
+//   entryHint 是本机好友桥记录的 ID：领取方据此找到领取入口。
+// - 收回：红包标为已撤，每份已领的授权排一笔撤权调整，先封 Core 旧版本再落账（lib/packet-settlement.mjs）。
+// - 预览与领取（领取方）：本机验签后给人看；用户确认才经好友流向发放方正本机的 packet-claim 领一份。
+import { randomUUID } from 'node:crypto';
+import { estimateShareableBudget, MICRO_USD, sliderCeilingUsd } from './packet-budget.mjs';
+import { PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, verifyPacketRecord } from './packet-code.mjs';
+import { estimateTurnMicroUsd } from './prices.mjs';
+import { statusOf } from './friends.mjs';
+import { isAuthor, isUuid, machineOf, signerOf } from './rpc-format.mjs';
+
+const ACCORD = { kind: 'coda/accord@1', id: 'local' }, USAGE = { kind: 'coda/usage@1', id: 'local' };
+const BRIDGE = 'friends/agent-bridge@1', QUOTA = 'coda/agent-quota@1';
+const DAY = 24 * 60 * 60 * 1000, MAX_DAYS = 365, HISTORY_DAYS = 28;
+const PLUGIN_NAMES = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex' };
+
+/** `store`：packet-store；`lending`：agent-lending（packetSource、id、drainPackets）；`settlement`：packet-settlement；`prices`：价格来源。 */
+export function createPackets(coda, { store, lending, settlement, prices, now = Date.now }) {
+  const fail = (code, message) => coda.error(code, message, { effects: 'none' });
+
+  // 发包门禁：Core 能结算、目标原生 Agent 的隔离运行时由好友插件结算；任何一样不满足都不签。
+  async function gate(agent) {
+    let usage = null;
+    try { usage = await coda.get(USAGE); } catch (e) { if (e?.code !== 'not_found') throw e; }
+    if (usage?.spec?.capabilities?.grantSettlement !== true) throw fail('unsupported', '这台电脑的 Coda 还不支持红包结算，请先升级 Coda');
+    const { record, provider, friendMcp } = await lending.packetSource(agent);
+    if (!record) throw fail('not_found', '这台电脑上没有可发红包的这个 Agent');
+    const name = PLUGIN_NAMES[record.spec.plugin] ?? record.spec.plugin;
+    if (!provider) throw fail('service_unavailable', `请在这台电脑更新并启用 ${name} 插件`);
+    if (provider.spec.settlementOwner !== 'friends') throw fail('unsupported', `这台电脑的 ${name} 插件还不支持红包结算，请先升级它`);
+    return { record, friendMcp };
+  }
+
+  async function issue({ agent, perShareMicroUsd, shares, days } = {}) {
+    if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) throw fail('invalid_input', `有效天数须是 1 到 ${MAX_DAYS} 的整数`);
+    const { record, friendMcp } = await gate(agent);
+    const accord = await coda.get(ACCORD), signer = signerOf(accord), machine = machineOf(accord), bridge = lending.id();
+    if (!signer.person || !signer.canSign) throw fail('invalid_state', '发红包要用个人身份签名：前往客户端「设置 › 身份」绑定或续期证书');
+    if (!isAuthor(machine)) throw fail('invalid_state', '读不出本机的机器钥匙');
+    if (!bridge) throw fail('service_unavailable', '好友桥还在启动，稍后再发');
+    const issuedAt = now(), packetId = randomUUID();
+    const body = { v: 1, issuerMachine: machine, agentName: [...(record.spec.title || record.spec.agent)].slice(0, 200).join(''), perShareMicroUsd, shares,
+      issuedAt, expiresAt: issuedAt + days * DAY, entryHint: bridge };
+    const problem = packetBodyProblem(body);
+    if (problem) throw fail('invalid_input', problem);
+    const signed = (await coda.call(ACCORD, 'sign', { kind: PACKET_KIND, id: packetId, version: issuedAt, body, expectAuthor: signer.author })).record;
+    if (signed?.author !== signer.author || signed.version !== issuedAt) throw fail('invalid_state', '签出的红包和请求的不一致，没有发出');
+    const { author, kind, id, version, sig, cert } = signed;
+    const code = encodePacketCode({ author, kind, id, version, body: signed.body, sig, ...(cert === undefined ? {} : { cert }) });
+    return store.createPacket({ packetId, issuerRoot: author, issuerMachine: machine, sourceId: record.id, agentName: body.agentName, friendMcp,
+      perShareMicroUsd, shares, issuedAt, expiresAt: body.expiresAt, code });
+  }
+
+  const list = () => ({ packets: store.packets().map(packet => ({ ...packet, grants: store.grants(packet.packetId) })) });
+
+  // 收回：已收回中的再调一次就是重试没推进完的授权。有授权没撤完，红包停在 revoking（已停止新领），报错让页面留着重试入口。
+  async function revoke({ packet } = {}) {
+    if (!isUuid(packet) || !store.packet(packet)) throw fail('not_found', '没有这个红包');
+    const grants = store.revokePacket(packet);
+    const failed = (await Promise.allSettled(grants.map(grantId => settlement.runAdjustments(grantId)))).filter(one => one.status === 'rejected');
+    if (failed.length) {
+      throw coda.error('revoke_incomplete', `已停止新领，但还有 ${failed.length} 份已领的没收回（${failed[0].reason?.message ?? failed[0].reason}），可重试收回`, { effects: 'some' });
+    }
+    return { ...store.packet(packet), grants: store.grants(packet) };
+  }
+
+  // 领取方：解码、宿主验签，验不过的不给人看。
+  async function verified(code) {
+    const record = decodePacketCode(code);
+    if (!await verifyPacketRecord(coda, record)) throw fail('invalid_input', '红包分享码的签名验不过');
+    return record;
+  }
+  async function issuerFriend(record) {
+    const accord = await coda.get(ACCORD);
+    return (accord?.status?.friends ?? []).find(friend => statusOf(friend) === 'bound' && friend.machine === record.body.issuerMachine) ?? null;
+  }
+
+  async function preview({ code } = {}) {
+    const record = await verified(code), friend = await issuerFriend(record), { body } = record;
+    return { packetId: record.id, issuerRoot: record.author, issuerMachine: body.issuerMachine, agentName: body.agentName,
+      perShareMicroUsd: body.perShareMicroUsd, shares: body.shares, issuedAt: body.issuedAt, expiresAt: body.expiresAt, friend: Boolean(friend) };
+  }
+
+  async function claim({ code } = {}) {
+    // 过期与否由正本判：同一根身份已领过的，过期后重试照样给回原来那份。
+    const record = await verified(code), { body } = record;
+    const friend = await issuerFriend(record);
+    if (!friend) throw fail('forbidden', '发红包的人还不是这台电脑的好友：先互加好友再领');
+    if (!isUuid(body.entryHint)) throw fail('invalid_input', '分享码里没有领取入口');
+    const suffix = `/${[friend.node, friend.scope, BRIDGE, body.entryHint].map(encodeURIComponent).join('/')}/streams/packet-claim`;
+    const response = await coda.openStream(ACCORD, 'friend', { suffix, search: `?${new URLSearchParams({ packet: record.id })}` });
+    if (!response.ok) throw fail(response.status === 403 ? 'forbidden' : 'unavailable', response.status === 403 ? '发放方没有认出你的身份' : `发放方没能答复（${response.status}）`);
+    const result = await response.json();
+    if (result?.ok !== true) throw fail(typeof result?.code === 'string' ? result.code : 'failed', typeof result?.message === 'string' ? result.message : '没有领到');
+    return { packetId: record.id, grant: result.grant, created: result.created === true, agentName: body.agentName, budgetMicroUsd: result.budgetMicroUsd, expiresAt: result.expiresAt };
+  }
+
+  // 发红包弹层的推算：本机这个 Agent 的套餐窗口与近 4 周用量（读不到就是未获准），交给块 1 的 estimateShareableBudget。
+  async function estimate({ agent } = {}) {
+    const { record } = await lending.packetSource(agent);
+    if (!record) throw fail('not_found', '这台电脑上没有可发红包的这个 Agent');
+    const at = now(), table = await prices.current();
+    const quotas = (await coda.list(QUOTA, { scope: 'local' }).catch(() => [])).filter(entry => entry.spec?.plugin === record.spec.plugin);
+    const quota = { ambiguous: quotas.length > 1, windows: Object.entries(quotas[0]?.spec?.windows ?? {}).map(([id, one]) => ({ id,
+      remainingFraction: Number.isFinite(one?.usedFraction) ? Math.min(1, Math.max(0, 1 - one.usedFraction)) : null, resetsAt: one?.resetsAt })) };
+    let usageAccess = 'granted';
+    const spend = [];
+    try {
+      for (let day = HISTORY_DAYS; day > 0; day--) {
+        const { buckets = [] } = await coda.query(USAGE, 'buckets', { from: at - day * DAY, to: at - (day - 1) * DAY, limit: 500 });
+        for (const bucket of buckets) {
+          if (bucket.agent !== record.spec.agent) continue;
+          spend.push({ at: bucket.start, microUsd: estimateTurnMicroUsd({ input: bucket.input ?? 0, output: bucket.output ?? 0, cacheRead: bucket.cacheRead ?? 0,
+            cacheWrite: bucket.cacheWrite ?? 0 }, bucket, table).microUsd });
+        }
+      }
+    } catch { usageAccess = 'denied'; }
+    const result = estimateShareableBudget({ now: at, usageAccess, quota, spend });
+    return { ...result, ceilingUsd: sliderCeilingUsd(result.estimatedRemainingMicroUsd / MICRO_USD) };
+  }
+
+  return { self: { 'packets.list': list, 'packets.issue': issue, 'packets.revoke': revoke, 'packets.preview': preview, 'packets.claim': claim,
+    'packets.estimate': estimate }, gate };
+}

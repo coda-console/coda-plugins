@@ -464,7 +464,7 @@ const pluginDir = fileURLToPath(new URL('../../../plugins/friends/', import.meta
 test('the manifest declares the usage read, the resource implementation and the record command, and the command is executable', async () => {
   const manifest = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'));
   assert.equal(manifest.engines.coda, 60);
-  assert.deepEqual(manifest.uses['coda/usage@1'], ['read', 'executions']);
+  assert.deepEqual(manifest.uses['coda/usage@1'], ['read', 'executions', 'settlement']);
   assert.ok(manifest.contributes.protocolImplementations.includes('coda/resource@1'));
   assert.deepEqual(manifest.contributes.records, [{ kind: 'coda/resource@1', command: 'scripts/resource.mjs' }]);
   assert.ok(manifest.files.includes('scripts'));
@@ -486,4 +486,45 @@ test('the record command prints what the module answers, and fails plainly when 
   assert.equal(resourceRecordsProblem(ok.result), null);
   const broken = await runResourceCommand(pluginDir, 'scripts/resource.mjs', { ...env, BROKEN: '1' });
   assert.equal(broken.error, '模块没有回答');
+});
+
+// 红包授权：目录带 grantKind: packet。只读 packet-budget，只投影剩余美元（含待核算提示）与到期，不读也不显示出借方套餐的百分比。
+test('a packet target reads only its own packet-budget and shows the remaining dollars and the expiry, never a lender plan percentage', async () => {
+  const expiresAt = START + 3 * 24 * HOUR + 1;
+  const budget = { kind: 'packet_budget', grant: GRANT, budgetMicroUsd: 2_000_000, spentMicroUsd: 750_000, remainingMicroUsd: 1_250_000, expiresAt,
+    status: 'active', unpricedTokens: 0, pendingAudit: true, windows: [five(iso(START + HOUR))], account: SECRET };
+  const h = rig({ targets: [target({ shareQuota: false, grantKind: 'packet', expiresAt })], answers: [budget] });
+  const [listed] = await h.quota.refresh({ force: true });
+  assert.equal(h.opened[0].suffix.endsWith('/streams/packet-budget'), true);
+  assert.equal(h.opened[0].search, `?grant=${GRANT}`);
+  assert.deepEqual(listed.packet, { expiresAt, budgetMicroUsd: 2_000_000, spentMicroUsd: 750_000, remainingMicroUsd: 1_250_000, status: 'active', unpricedTokens: 0,
+    pendingAudit: true, fetchedAt: START });
+  assert.deepEqual([listed.quota, listed.shareQuota, listed.grantKind], [null, false, 'packet']);
+  const values = valuesOf(h);
+  assert.deepEqual(values, [{ label: '剩余', value: '$1.25（有待核算）' }, { label: '到期', value: '剩 4 天', time: iso(expiresAt) }]);
+  assert.ok(!values.some(value => 'fraction' in value) && !JSON.stringify(lastRecords(h)).includes(SECRET) && !JSON.stringify(lastRecords(h)).includes('%'));
+  assert.equal(resourceRecordsProblem(lastRecords(h)), null);
+  // 用尽、收回之类的状态照实写出来。
+  h.answers = [{ ...budget, remainingMicroUsd: 0, status: 'exhausted', pendingAudit: false }];
+  await h.quota.refresh({ force: true });
+  assert.deepEqual(valuesOf(h).map(value => value.value), ['$0.00', '剩 4 天', '已用完']);
+});
+
+test('a packet offer in the directory becomes a packet target that never reads the plan quota, even if the lender wrote shareQuota', async t => {
+  const time = clock(), expiresAt = START + 7 * 24 * HOUR;
+  const base = directory(true);
+  base.body = { ...base.body, agents: base.body.agents.map(one => ({ ...one, spec: { ...one.spec, grantKind: 'packet', packetExpiresAt: expiresAt } })) };
+  const accord = { spec: { author: M }, status: { certificate: null, friends: [{ node: 'node:f', mode: 'node', scope: SCOPE, author: F, bound: true, machine: F, certified: false }] } };
+  const gateway = createAgentGateway({ get: async () => accord, put: async () => ({ id: 'gw', owner: 'o' }), handle: async () => ({ dispose() {} }),
+    protocols: { register: () => ({ dispose() {} }) }, error: (code, message) => Object.assign(new Error(message), { code }) },
+  { pages: async ({ kind }) => ({ records: kind === KIND_AGENT_TARGETS ? [{ ...base, local: false }] : [] }), log: () => {}, timers: { setInterval: () => 1, clearInterval() {} } });
+  t.after(() => gateway.stop());
+  await gateway.start();
+  const [one] = gateway.targets();
+  assert.deepEqual([one.shareQuota, one.grantKind, one.expiresAt], [false, 'packet', expiresAt]);
+  const opened = [];
+  const quota = createBorrowedQuota({ openStream: async (ref, name, params) => { opened.push(params.suffix); return new Response(JSON.stringify({ kind: 'packet_budget', remainingMicroUsd: 1, expiresAt })); },
+    replace: async () => {} }, { targets: gateway.targets, timers: time.timers, now: time.now, log: () => {} });
+  await quota.refresh({ force: true });
+  assert.deepEqual(opened.map(suffix => suffix.split('/').at(-1)), ['packet-budget']);
 });

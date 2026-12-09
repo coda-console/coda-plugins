@@ -172,7 +172,7 @@ test('the bridge protocol is valid, exposes its friend streams and only reads co
   const definition = manifest.contributes.protocols.find(one => one.name === BRIDGE);
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: BRIDGE }), null);
   const streams = ['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out'];
-  assert.deepEqual(Object.keys(definition.streams).sort(), [...streams, 'mcp-local', 'quota-summary', 'runtime-in', 'runtime-out', 'session-v2'].sort());
+  assert.deepEqual(Object.keys(definition.streams).sort(), [...streams, 'mcp-local', 'packet-budget', 'packet-claim', 'quota-summary', 'runtime-in', 'runtime-out', 'session-v2'].sort());
   for (const name of streams) {
     const stream = definition.streams[name];
     const own = AGENT_PROTOCOL.streams[name];
@@ -188,7 +188,7 @@ test('the bridge protocol is valid, exposes its friend streams and only reads co
   assert.deepEqual(definition.permissions['mcp-local'].streams, ['mcp-local']);
   assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] },
     { kind: 'coda/agent-runtime-gateway@1', streams: ['runtime-out', 'runtime-in', 'runtime-result'] },
-    { kind: BRIDGE, streams: [...streams, 'runtime-out', 'runtime-in', 'session-v2', 'quota-summary'] }]);
+    { kind: BRIDGE, streams: [...streams, 'runtime-out', 'runtime-in', 'session-v2', 'quota-summary', 'packet-claim', 'packet-budget'] }]);
   assert.deepEqual(definition.streams['quota-summary'].input.required, ['grant']);
   assert.equal(definition.streams['quota-summary'].shape, 'read');
   assert.deepEqual(manifest.uses['coda/agent-quota@1'], ['read']);
@@ -1313,8 +1313,8 @@ test('ordinary grants share the quota by default: shareQuota is published in the
   const respec = grant => targetsOf(restarted.accord, F1).find(row => row.grant === grant).spec.shareQuota;
   assert.deepEqual([plain, shared, closed].map(({ grant }) => respec(grant)), [undefined, true, undefined]);
 
-  // 红包标记（store 还不写，先在读处模拟）：同样不发 shareQuota。
-  markRows(restarted, row => (row.id === shared.grant ? { kind: 'packet' } : {}));
+  // 标成红包授权的行：同样不发 shareQuota。
+  markRows(restarted, row => (row.id === shared.grant ? { kind: 'packet', packet: { expiresAt: 8_000_000_000_000 } } : {}));
   await restarted.self['agents.edit']({ grant: shared.grant, label: '红包' });
   assert.equal(respec(shared.grant), undefined);
   assert.equal(new Map((await restarted.host.coda.list(BRIDGE, { scope: 'local' }))[0].status.offers.map(offer => [offer.grant, offer])).get(shared.grant).shareQuota, undefined);

@@ -26,7 +26,8 @@ export async function registerIsolated(coda, { platform = process.platform } = {
   })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === 'codex')?.spec;
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
   const { id, owner } = await coda.put({ kind: KIND, key: 'local' }, {
-    spec: { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts },
+    // settlementOwner：红包授权每轮的结算归好友插件；执行授权的其余字段原样交给 Core。
+    spec: { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts, settlementOwner: 'friends' },
   });
   const revocation = await coda.put({ kind: REVOCATION, key: 'local' }, { spec: {} });
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });

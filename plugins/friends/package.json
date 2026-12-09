@@ -37,7 +37,7 @@
     "coda/agent@1": ["read"],
     "coda/agent-quota@1": ["read"],
     "coda/resource@1": ["read"],
-    "coda/usage@1": ["read", "executions"]
+    "coda/usage@1": ["read", "executions", "settlement"]
   },
   "optionalUses": {
     "claude/friend-runtime@1": ["session"],
@@ -352,7 +352,9 @@
             "runtime": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
             "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor","machine"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
             "label": {"type":"string"},
-            "shareQuota": {"type":"boolean"}
+            "shareQuota": {"type":"boolean"},
+            "grantKind": {"const":"packet"},
+            "expiresAt": {"type":"integer","minimum":0}
           }, "required": ["grant", "agent", "runtime", "subject", "label"], "additionalProperties": false } }
         }, "additionalProperties": false },
         "operations": {
@@ -434,7 +436,16 @@
                 "to": { "type": "integer", "minimum": 0 },
                 "limit": { "type": "integer", "minimum": 0 },
                 "isolation": {"type":"object","properties":{"machine":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"},"rootAuthor":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["machine"],"additionalProperties":false},
-                "totalLimit": { "type": "integer", "minimum": 0 }
+                "totalLimit": { "type": "integer", "minimum": 0 },
+                "maxInflight": { "type": "integer", "minimum": 1 },
+                "settlementRevision": { "type": "integer", "minimum": 0 },
+                "requireSettlement": { "type": "boolean" },
+                "denied": {
+                  "type": "object",
+                  "properties": { "code": { "type": "string", "minLength": 1 }, "message": { "type": "string" } },
+                  "required": ["code", "message"],
+                  "additionalProperties": false
+                }
               },
               "required": ["subject", "id", "from", "to", "limit"],
               "additionalProperties": false
@@ -530,6 +541,26 @@
               "additionalProperties": false
             }
           },
+          "packet-claim": {
+            "description": "已互认的好友领一份本机发出的红包：按宿主核过的好友根身份限领一次，同一根身份重复领给回原来那份；应答 JSON 的 ok 为 false 时带 code（expired、exhausted、revoked、not_found、service_unavailable）。",
+            "shape": "read",
+            "input": {
+              "type": "object",
+              "properties": { "packet": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"} },
+              "required": ["packet"],
+              "additionalProperties": false
+            }
+          },
+          "packet-budget": {
+            "description": "好友读自己领到的那份红包的余额：额度、已扣、剩余、过期时刻、状态与待核算，不含出借方的套餐额度。",
+            "shape": "read",
+            "input": {
+              "type": "object",
+              "properties": { "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"} },
+              "required": ["grant"],
+              "additionalProperties": false
+            }
+          },
           "session-v2": { "shape": "http", "subprotocol": "coda-friend-session/2", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "mcp-local": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
           "file-out": {
@@ -567,7 +598,7 @@
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
       { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary"] }
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary", "packet-claim", "packet-budget"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",
@@ -575,7 +606,8 @@
       "friends/rpc-answer",
       "friends/rpc-agents",
       "friends/rpc-agent-targets",
-      "friends/session-read"
+      "friends/session-read",
+      "friends/quota-packet"
     ]
   },
   "license": "MIT",

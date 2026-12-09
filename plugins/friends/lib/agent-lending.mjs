@@ -27,6 +27,16 @@ const isLocalCodex = entry => entry?.local === true && entry.plugin === 'coda' &
 const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'coda' && isAntigravityAgent(entry.spec);
 // 普通授权（含没写 shareQuota 的历史授权）默认让好友读出借方的全部套餐额度；红包授权与显式屏蔽（shareQuota: false）的不给。
 const quotaShared = row => row.kind !== 'packet' && row.shareQuota !== false;
+// 设了轮次额度的与红包授权只走经 Core 预占（红包还要结算）的隔离运行时，不给旧的 ACP 直连。
+const metered = row => Boolean(row?.quota) || row?.kind === 'packet';
+// 红包授权此刻为什么不能开新轮：撤权、过期、待核算暂停、用尽；能用给 null。
+export function packetDenial(packet, at) {
+  if (packet.status === 'revoked') return { code: 'revoked', message: '红包已被收回' };
+  if (packet.status === 'expired' || at >= packet.expiresAt) return { code: 'expired', message: '红包已过期' };
+  if (packet.status === 'paused_audit') return { code: 'paused_audit', message: '红包有待核算的轮次，暂停开新轮' };
+  if (packet.status === 'exhausted' || packet.budgetMicroUsd - packet.spentMicroUsd <= 0) return { code: 'exhausted', message: '红包额度已用完' };
+  return null;
+}
 export const RUNTIME = 'coda/agent-runtime@1';
 export const RUNTIME_STREAMS = ['runtime-out', 'runtime-in'];
 const runtimeKind = plugin => `${plugin}/friend-runtime@1`;
@@ -47,7 +57,8 @@ const message = e => String(e?.message ?? e);
  * `store`：rpc-store；`signRpc`、`retractRpc`、`onAccord`：网关的内部签名、撤回入口与 Accord 变化通知。
  * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
  */
-export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, runtimeGateway = () => undefined } = {}) {
+/** `packets`：红包正本（lib/packet-store.mjs），没有状态目录时不给；红包授权当作 kind 为 packet 的授权行并进各处。 */
+export function createLending(coda, { store, packets = null, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, runtimeGateway = () => undefined } = {}) {
   const lendable = entry => (platform === 'darwin' || platform === 'linux') && isLocalAntigravity(entry);
   const lendsCodex = entry => platform === 'darwin' && isLocalCodex(entry);
   const native = entry => entry?.plugin === 'coda' && (isClaudeAgent(entry.spec) || isAntigravityAgent(entry.spec) || isCodexAgent(entry.spec));
@@ -66,6 +77,9 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   let projection = Promise.resolve(), published;
 
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
+  // 普通授权行并上红包授权行。
+  const grantRows = async () => [...await store.listAgentGrants(), ...(packets?.agentRows() ?? [])];
+  const grantRow = async id => (await store.getAgentGrant(id)) ?? packets?.agentRow(id) ?? null;
 
   // `strict`（route、execution-grant 复核路径用）：只有 not_found 算没有身份，别的读失败是答不上；按没有身份往下走会答 null，Core 就结束连接。
   async function identity({ strict = false } = {}) {
@@ -132,7 +146,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const { machine, roots } = await identity();
     if (stopped) return;
     if (!isAuthor(machine)) throw fail('invalid_state', '读不出本机的机器钥匙，借出 Agent 的目录没有发出');
-    const rows = (await store.listAgentGrants()).filter(row => row.revokedAt === undefined && row.holder.machine === machine
+    const rows = (await grantRows()).filter(row => row.revokedAt === undefined && row.holder.machine === machine
       && subjectKey(agentSubject(row)) === subjectKey(subject)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     const legacy = [], agents = [], gateway = runtimeGateway();
     for (const row of rows) {
@@ -151,13 +165,15 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       }
       if (row.subject) agents.push({ grant: row.id, agent: row.agent, label: row.label,
         spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer } : {}),
-          ...(delegated ? { delegatedRuntime: true } : {}), ...(row.quota || codex ? { isolatedOnly: true } : {}), ...(quotaShared(row) ? { shareQuota: true } : {}) } });
+          ...(delegated ? { delegatedRuntime: true } : {}), ...(metered(row) || codex ? { isolatedOnly: true } : {}), ...(quotaShared(row) ? { shareQuota: true } : {}),
+          ...(row.kind === 'packet' ? { grantKind: 'packet', packetExpiresAt: row.packet.expiresAt } : {}) } });
     }
     if (subject.kind === 'rootAuthor' && roots.has(subject.key)) {
       for (const { offer, record, provider, bridge } of await spaceOffers()) {
         if (offer.subject.key !== subject.key) continue;
         agents.push({ grant: offer.grant, agent: offer.agent, label: offer.label,
           spec: { ...record.spec, friendMcp: true, isolatedOnly: true, delegatedRuntime: true, ...(offer.shareQuota ? { shareQuota: true } : {}),
+            ...(offer.grantKind === 'packet' ? { grantKind: 'packet', packetExpiresAt: offer.expiresAt } : {}),
             lender: { author: bridge.spec.author, name: await lenderName(bridge.owner) },
             isolatedRuntime: { v: 1, target: provider.id, ...runtimeSpec(provider, record) } } });
       }
@@ -175,7 +191,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   // 本机 Agent 记录变了（模型、名字）或没了：指向它的授权所在的目录重发。订阅不上的写日志，定时重试（见 tick）。
   async function watchAgents() {
     try {
-      const handle = await coda.watch(AGENT, ({ id }) => { store.listAgentGrants().then(all => syncGrantees(all.filter(row => row.agent === id)), onError); });
+      const handle = await coda.watch(AGENT, ({ id }) => { grantRows().then(all => syncGrantees(all.filter(row => row.agent === id)), onError); });
       if (stopped) return void handle?.dispose?.();
       handles.push(handle);
       watched = true;
@@ -185,11 +201,12 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   async function tick() {
     retry();
     if (!watched) await watchAgents();
-    const rows = await store.listAgentGrants();
+    const rows = await grantRows();
     syncGrantees(rows);
     await syncSpace();
     for (const key of (await identity()).roots) syncCatalog({ kind: 'rootAuthor', key });
     for (const row of rows) if (unclean.has(row.id)) await forget(row);
+    await drainPackets();
   }
 
   // 本机 Accord 变了：补没跟上的目录；好友表里原来有的机器不见了，授给它的每份授权按撤销撤掉（落盘、断流、forget、撤回目录）。
@@ -216,6 +233,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     return { grant: row.id, subject, label: row.label ?? '', target: targetId(row.holder.machine, row.id),
       ...(subject.kind === 'machine' ? { machine: subject.key } : {}), agent: row.agent, createdAt: row.createdAt, ...(live ? {} : { revokedAt: row.revokedAt }),
       ...(row.quota ? { quota: row.quota } : {}), ...(row.shareQuota === undefined ? {} : { shareQuota: row.shareQuota }), holder: owner,
+      ...(row.kind === 'packet' ? { kind: 'packet', packet: row.packet } : {}),
       status: !live ? 'revoked' : pending ? 'catalog_pending' : 'available', ...(pending ? { catalogError: message(pending) } : {}),
       ...(live && (connected.get(row.id) || sessions.inUse(row.id)) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
   }
@@ -385,7 +403,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         ...(friend.certified && isAuthor(friend.author) ? { rootAuthor: friend.author } : {}) }));
   }
 
-  const localList = async () => ({ grants: (await store.listAgentGrants()).map(describe) });
+  const localList = async () => ({ grants: (await grantRows()).map(describe) });
 
   async function bridges() {
     return (await coda.list(BRIDGE)).filter(bridge => bridge.plugin === 'friends' && isAuthor(bridge.spec.author));
@@ -423,11 +441,12 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       const { machine } = await identity();
       if (!isAuthor(machine) || stopped) return;
       const offers = [];
-      for (const row of await store.listAgentGrants()) {
+      for (const row of await grantRows()) {
         if (row.revokedAt !== undefined || row.subject?.kind !== 'rootAuthor') continue;
         const record = await agentRecord(row.agent);
         const provider = native(record) && await isolatedRuntime(record);
-        if (provider) offers.push({ agent: row.agent, grant: row.id, runtime: provider.id, subject: row.subject, label: row.label, ...(quotaShared(row) ? { shareQuota: true } : {}) });
+        if (provider) offers.push({ agent: row.agent, grant: row.id, runtime: provider.id, subject: row.subject, label: row.label, ...(quotaShared(row) ? { shareQuota: true } : {}),
+          ...(row.kind === 'packet' ? { grantKind: 'packet', expiresAt: row.packet.expiresAt } : {}) });
       }
       const next = { spec: { author: machine }, status: { offers } };
       if (isDeepStrictEqual(next, published)) return;
@@ -500,8 +519,14 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const policy = await store.agentExecutionGrant({ target, participant, authorizationId, agent: provider.spec.nativeAgent, holder, legacyMachine });
     if (!policy || caller.plugin === 'codex' && agentSubject(policy.row).kind !== 'rootAuthor') return null;
     const { row, isolation } = policy;
-    return { subject: agentSubject(row), id: row.id, ...(isolation ? { isolation } : {}),
-      ...(row.quota ?? { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER }) };
+    const head = { subject: agentSubject(row), id: row.id, ...(isolation ? { isolation } : {}) };
+    // 红包授权：只读正本此刻的状态；不能用就给结构化的拒绝且 limit 为 0，能用就要求每轮结算、一次只跑一轮。
+    if (row.kind === 'packet') {
+      const denied = packetDenial(row.packet, now());
+      return { ...head, from: 0, to: row.packet.expiresAt, ...(denied ? { limit: 0, denied }
+        : { limit: Number.MAX_SAFE_INTEGER, maxInflight: 1, settlementRevision: row.packet.settledRevision, requireSettlement: true }) };
+    }
+    return { ...head, ...(row.quota ?? { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER }) };
   }
 
   async function register(name, handler) {
@@ -565,9 +590,9 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       if (counted) { counted = false; const left = connected.get(input.grant) - 1; if (left) connected.set(input.grant, left); else connected.delete(input.grant); }
     };
     try {
-      const row = isAuthor(friend) ? await store.getAgentGrant(input.grant) : null;
+      const row = isAuthor(friend) ? await grantRow(input.grant) : null;
       const both = AbortSignal.any([signal, controller.signal]);
-      if (!row?.quota && row?.revokedAt === undefined && row?.subject?.kind === 'rootAuthor' && caller?.friend && !caller.friend.rootAuthor) {
+      if (!metered(row) && row?.revokedAt === undefined && row?.subject?.kind === 'rootAuthor' && caller?.friend && !caller.friend.rootAuthor) {
         // 自身桥的普通好友入站不带 rootAuthor，由宿主重新验签后交给同一处理函数。
         const upstream = await coda.openStream({ kind: BRIDGE, id: bridgeId }, name, {
           search: new URL(request.url).search, signal: both, delegateFriend: owner,
@@ -576,7 +601,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         release();
         return upstream;
       }
-      const record = row && !row.quota && row.revokedAt === undefined && matchesAgentSubject(row, caller) ? await agentRecord(row.agent) : null;
+      const record = row && !metered(row) && row.revokedAt === undefined && matchesAgentSubject(row, caller) ? await agentRecord(row.agent) : null;
       const me = record && await identity();
       const ok = row && record && row.holder.machine === me.machine && (row.friendMcp ? localClaude(record) : lendable(record));
       if (!ok || stopped || controller.signal.aborted) throw refused();
@@ -637,7 +662,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   async function quotaSummary(request, { input, caller, signal }) {
     const friend = (caller?.delegatedFriend ?? caller?.friend)?.machine;
     if (stopped || !isAuthor(friend)) throw refused();
-    const row = await store.getAgentGrant(input.grant);
+    const row = await grantRow(input.grant);
     const forward = (id, delegateFriend) => coda.openStream({ kind: BRIDGE, id }, 'quota-summary', { search: new URL(request.url).search, signal, delegateFriend });
     if (!row) {
       const remote = !caller.delegatedFriend && (await spaceOffers()).find(({ offer }) => offer.grant === input.grant);
@@ -653,9 +678,104 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     return new Response(JSON.stringify(await readQuotaSummary(coda, record.spec.plugin, now())), { headers: { 'content-type': 'application/json' } });
   }
 
+  // ---- 红包 ----
+
+  // 好友直连的入站不带 rootAuthor：经本机桥再委托一次，由宿主重新验签后带着根身份交回同一处理函数。
+  const redelegate = (name, request, { caller, signal }) => caller.friend && !caller.friend.rootAuthor
+    && coda.openStream({ kind: BRIDGE, id: bridgeId }, name, { search: new URL(request.url).search, signal, delegateFriend: owner });
+  const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+
+  // 好友领一份红包：只认宿主核过、且已互认的好友根身份；同一根身份重复领给回原来那份。拒领（过期、领完、收回）答 ok: false。
+  async function packetClaim(request, ctx) {
+    const peer = ctx.caller?.delegatedFriend ?? ctx.caller?.friend;
+    if (stopped || !packets || !isAuthor(peer?.machine)) throw refused();
+    const forwarded = redelegate('packet-claim', request, ctx);
+    if (forwarded) return forwarded;
+    const { machine, roots } = await identity({ strict: true });
+    const packet = packets.packet(ctx.input.packet);
+    if (!isAuthor(peer.rootAuthor) || !roots.has(peer.rootAuthor) || !packet || packet.issuerMachine !== machine) throw refused();
+    const answer = (grant, created) => json({ ok: true, created, grant: grant.grantId, agentName: packet.agentName, budgetMicroUsd: grant.budgetMicroUsd,
+      expiresAt: grant.expiresAt, status: grant.status });
+    // 已领过的（上次的应答丢了来重试）先按正本给回原来那份：运行时离线、红包到期都不挡。
+    const prior = packets.claimOf(packet.packetId, peer.rootAuthor);
+    if (prior) return answer(prior, false);
+    const { provider } = await packetSource(packet.sourceId);
+    if (!provider) return json({ ok: false, code: 'service_unavailable', message: '出借方的 Agent 暂时不可用，稍后再领' });
+    let claimed;
+    try { claimed = packets.claim({ packetId: packet.packetId, rootAuthor: peer.rootAuthor, granteeMachine: peer.machine, providerId: provider.id }); }
+    catch (error) {
+      if (!['revoked', 'expired', 'exhausted', 'not_found'].includes(error.code)) throw error;
+      return json({ ok: false, code: error.code, message: error.message });
+    }
+    drainPackets();
+    return answer(claimed.grant, claimed.created);
+  }
+
+  // 好友读自己那份红包的余额：只有这份的额度、已扣、剩余、过期时刻、状态与待核算，不碰出借方的套餐。
+  // 同空间里不在本机的红包授权单跳交给正本机，身份与授权在那里重新核对（同 quota-summary）。
+  async function packetBudget(request, ctx) {
+    const peer = ctx.caller?.delegatedFriend ?? ctx.caller?.friend;
+    if (stopped || !packets || !isAuthor(peer?.machine)) throw refused();
+    const row = packets.agentRow(ctx.input.grant);
+    if (!row) {
+      const remote = !ctx.caller.delegatedFriend && (await spaceOffers()).find(({ offer }) => offer.grant === ctx.input.grant && offer.grantKind === 'packet');
+      if (!remote) throw refused();
+      return coda.openStream({ kind: BRIDGE, id: remote.bridge.id }, 'packet-budget', { search: new URL(request.url).search, signal: ctx.signal, delegateFriend: remote.bridge.owner });
+    }
+    const forwarded = redelegate('packet-budget', request, ctx);
+    if (forwarded) return forwarded;
+    const { machine } = await identity({ strict: true });
+    if (row.holder.machine !== machine || !matchesAgentSubject(row, ctx.caller)) throw refused();
+    const grant = packets.grant(row.id);
+    return json({ kind: 'packet_budget', grant: grant.grantId, budgetMicroUsd: grant.budgetMicroUsd, spentMicroUsd: grant.spentMicroUsd,
+      remainingMicroUsd: grant.remainingMicroUsd, expiresAt: grant.expiresAt, status: grant.status, unpricedTokens: grant.unpricedTokens,
+      pendingAudit: grant.unresolvedCount > 0 || grant.pendingRecheck > 0 });
+  }
+
+  // 红包的来源：本机可借出的原生 Agent 与它绑定的隔离运行时（发包门禁与领取都看它）。
+  async function packetSource(agent) {
+    const record = isUuid(agent) ? await agentRecord(agent) : null;
+    const lendableRecord = record && (localClaude(record) || lendable(record) || lendsCodex(record));
+    return { record: lendableRecord ? record : null, provider: lendableRecord ? await isolatedRuntime(record) : undefined, friendMcp: Boolean(record && localClaude(record)) };
+  }
+
+  // 撤掉的红包授权：断开在用的连接、清理隔离会话；清理没做完就抛出，outbox 留着这条下次再清。
+  async function packetRevoked(row) {
+    authorizationRevision++;
+    sessions.revoke(row.id);
+    for (const controller of active.get(row.id) ?? []) controller.abort(fail('revoked', '红包已收回'));
+    await forget(row);
+    if (unclean.has(row.id)) throw unclean.get(row.id);
+  }
+
+  // 领取、撤权后补的目录发布与清理：做成一条删一条，没做成的留着，下次（定时兜底、重启）再来。
+  let packetDrain = null;
+  function drainPackets() {
+    if (!packets || !ready || stopped) return Promise.resolve();
+    packetDrain ??= (async () => {
+      for (const item of packets.outbox()) {
+        if (stopped) return;
+        try {
+          const row = packets.agentRow(item.grantId), subject = { kind: 'rootAuthor', key: item.subjectRoot };
+          // 清理失败也先把目录撤掉，再按失败留下这条：目录与隔离会话都做成了才删。
+          const cleanup = item.kind === 'revoke' && row ? packetRevoked(row).then(() => null, error => error) : null;
+          const run = chain.then(() => syncCatalogNow(subject));
+          chain = run.catch(() => {});
+          await run;
+          dirty.delete(subjectKey(subject));
+          const failed = await cleanup;
+          if (failed) throw failed;
+          packets.outboxDone(item.id);
+        } catch (error) { packets.outboxFailed(item.id, error); onError(error); }
+      }
+      await syncSpace();
+    })().finally(() => { packetDrain = null; });
+    return packetDrain;
+  }
+
   // 目标 UUID 固定授权号和签回执的原生运行时记录。
   async function gatewayGrant(target, caller, machine) {
-    for (const row of await store.listAgentGrants()) {
+    for (const row of await grantRows()) {
       if (!row.subject || row.revokedAt !== undefined || row.holder.machine !== machine || !matchesAgentSubject(row, caller)) continue;
       const record = await agentRecord(row.agent);
       if (!(row.friendMcp && localClaude(record) || lendable(record) || lendsCodex(record))) continue;
@@ -712,6 +832,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   return {
     id: () => bridgeId,
     gatewayRoute,
+    packetSource,
+    drainPackets,
     // `coda self` 的处理函数。
     self: { 'agents.list': list, 'agents.targets': targets, 'agents.grant': input => manage('grant', input),
       'agents.edit': input => manage('edit-grant', input), 'agents.revoke': input => manage('revoke-grant', input) },
@@ -741,6 +863,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         handles.push(await coda.handle(BRIDGE, 'bind-participant', bindParticipant));
         for (const name of [...BRIDGE_STREAMS, ...RUNTIME_STREAMS]) await register(name, (request, ctx) => bridge(name, request, ctx));
         await register('quota-summary', quotaSummary);
+        await register('packet-claim', packetClaim);
+        await register('packet-budget', packetBudget);
         await register('mcp-local', mcpLocal);
         if (!stopped && onAccord) handles.push(onAccord(onAccordChange));
         await register('session-v2', sessions.incoming);
@@ -761,8 +885,9 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
           if (!row.friendMcp && localClaude(record)) await revoke({ grant: row.id });
         } catch (error) { onError(error); }
       }
-      for (const subject of subjectsOf(rows).values()) await syncCatalog(subject);
+      for (const subject of subjectsOf([...rows, ...(packets?.agentRows() ?? [])]).values()) await syncCatalog(subject);
       if (stopped) return;
+      await drainPackets();
       const watchBridge = await coda.watch(BRIDGE, event => {
         if (event.entry?.local) return;
         identity().then(({ roots }) => {

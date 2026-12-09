@@ -669,8 +669,8 @@ test('the friends are split by machine, titled with the machine name; the same f
   const [a, b, c] = page.all(n => n.tag === 'section' && !cls(n).startsWith('hero'));
   assert.deepEqual([a, b, c].map(section => page.all(n => n.tag === 'button' && cls(n).startsWith('f-tile'), section).length), [1, 2, 0]);
   assert.equal(addButtons(page).length, 3, 'every machine, even one without friends, has its own add-friend');
-  assert.ok(!c.textContent.includes('还没有好友') && !c.textContent.includes('位已互认'), 'a machine with no friends has only its group-chat entry and add-friend');
-  assert.deepEqual(page.all(n => n.tag === 'button', c).map(n => n.textContent), ['群聊', '添加好友']);
+  assert.ok(!c.textContent.includes('还没有好友') && !c.textContent.includes('位已互认'), 'a machine with no friends has only its group-chat, red-packet and add-friend entries');
+  assert.deepEqual(page.all(n => n.tag === 'button', c).map(n => n.textContent), ['群聊', '发红包', '添加好友']);
   assert.ok(!a.textContent.includes('位已互认'), 'and nothing needs attention on A, so no status strip');
   assert.ok(b.textContent.includes('1 位已互认') && b.textContent.includes('1 待互认'), 'B has a pending friend, so its own strip shows');
 });
