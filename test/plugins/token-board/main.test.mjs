@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { buildArchiveBodies, buildTodayBody, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
+import { buildArchiveBodies, buildTodayBody, modelName, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_RULES, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
@@ -2324,10 +2324,10 @@ test('借用执行项也套本机同型号映射：p/m-free 映射成自身时�
   freeze(t);
   const FOREIGN = 'coda://openai-responses/99999999-8888-7777-6666-555555555555', MAGPIE = 'coda://openai-responses/11111111-2222-3333-4444-555555555555';
   const at = startOfBucket(now), lendingKind = 'coda/token-lending';
-  const read = async (normalized) => {
+  const read = async (normalized, names = { 'p/m-free': 'p/m-free' }) => {
     const { host, run } = borrowing(t);
     host.usage = [viaMagpie(at, 'p/m-free')];
-    host.sameNames = { 'p/m-free': 'p/m-free' };
+    host.sameNames = names;
     host.sameNormalized = normalized;
     const fact = (i, usage) => ({ ...run(i), usage });
     host.executions = [fact(1, { asked: 'p/m-free', service: MAGPIE, input: 10 }), fact(2, { asked: 'p/m-free', service: FOREIGN, input: 7 }),
@@ -2343,5 +2343,45 @@ test('借用执行项也套本机同型号映射：p/m-free 映射成自身时�
   };
   assert.deepEqual(await read(true), { consumption: ['p/m-free'], detail: ['p/m', 'p/m-free', 'real'], synced: ['p/m', 'p/m-free', 'real'], board: ['p/m', 'p/m-free', 'real'], flags: [true, true] },
     '本机服务的 p/m-free 保持原样（含 breakdown 子项）；别的服务的 p/m-free 是原始 ID，剥一次成 p/m');
-  assert.deepEqual(await read(undefined), { consumption: ['p/m'], detail: ['p/m', 'real'], synced: ['p/m', 'real'], board: ['p/m', 'real'], flags: [true, true] }, '旧版 Magpie：映射补做一次归并');
+  // 旧版 Magpie（没有 normalized）自动推导出的名字（p/m-free → m-free）补剥一次；用户显式配置的名字（p/m-free → p/m-free）原样。
+  assert.deepEqual(await read(undefined, { 'p/m-free': 'm-free' }), { consumption: ['m'], detail: ['m', 'p/m', 'real'], synced: ['m', 'p/m', 'real'], board: ['m', 'p/m', 'real'], flags: [true, true] }, '旧版 Magpie：自动推导的映射补做一次归并');
+  assert.deepEqual(await read(undefined), { consumption: ['p/m-free'], detail: ['p/m', 'p/m-free', 'real'], synced: ['p/m', 'p/m-free', 'real'], board: ['p/m', 'p/m-free', 'real'], flags: [true, true] }, '旧版 Magpie：显式配置的名字不改写');
+});
+
+test('同一轮同步与曲线重算里，消耗与借用共用一次映射查询（失败的结果也复用）：每轮只查 1 次，两边的型号键不分裂', async t => {
+  freeze(t);
+  const MAGPIE = 'coda://openai-responses/11111111-2222-3333-4444-555555555555', at = startOfBucket(now);
+  const { host, run } = borrowing(t);
+  host.usage = [viaMagpie(at, 'p/m-free')];
+  host.sameNames = { 'p/m-free': 'p/m-free' };
+  host.sameNormalized = true;
+  const execution = i => ({ ...run(i), usage: { asked: 'p/m-free', service: MAGPIE, input: 10 } });
+  host.executions = [execution(1)];
+  const query = host.coda.query;
+  let reads = 0, failed = false;
+  host.coda.query = async (ref, ...rest) => {
+    if (ref.kind === SAME) { reads += 1; if (!failed) { failed = true; throw new Error('timeout'); } }   // 第一次查询超时，之后的成功
+    return query(ref, ...rest);
+  };
+  activate(host.coda);
+  await host.boot();
+  const lendingModels = () => host.written.find(item => item.key === 'lending/0').spec.body.models;
+  const curveModels = () => {
+    const spec = host.usageRecords().find(one => one.kind === todayKind);
+    return [...new Set(readTodayRecord({ id: spec.id, body: spec.body }).slots.flatMap(slot => slot.rows).map(row => modelName(row)))];
+  };
+  assert.equal(reads, 1, '同步一轮：消耗与借用只查一次');
+  assert.deepEqual([lendingModels(), curveModels(), host.summary(...win()).mine.models.map(model => model.model)], [['p/m'], ['p/m'], ['p/m']], '失败的结果两边共用：都没有映射，都是 p/m');
+  host.usage = [viaMagpie(at, 'p/m-free', { input: 50 })];
+  host.executions.push(execution(2));
+  reads = 0;
+  await host.curve();
+  assert.equal(reads, 1, '曲线重算一轮：消耗与借用只查一次');
+  assert.deepEqual([lendingModels(), curveModels()], [['p/m-free'], ['p/m-free']], '这次查询成功：两边都是 p/m-free');
+  // 用不上映射的一轮一次也不查。
+  host.usage = [bucket(at, { input: 70 })];
+  host.executions = [{ ...run(3), usage: { asked: 'claude-opus-5-5', input: 10 } }];
+  reads = 0;
+  await host.curve();
+  assert.equal(reads, 0);
 });

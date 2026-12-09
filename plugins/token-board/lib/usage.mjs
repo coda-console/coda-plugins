@@ -100,10 +100,15 @@ export const modelName = row => {
  */
 const mappable = (bucket, services) => services.includes(bucket.service) && bucket.served == null && bucket.same == null && typeof bucket.asked === 'string';
 export const needsSame = buckets => buckets.some(bucket => bucket.service && bucket.served == null && typeof bucket.asked === 'string');
+// 旧版 Magpie（1.9.5 及之前）自动推导出的映射：去掉第一段前缀（`provider/m-free`、`auto/m-free`）或手建组（`group/...`）；
+// 其余（模型路由 `a=g → u=special:free`、显式重命名 `a=p/m → u=special:free`）属于显式命名，兼容读取时保留原样。
+// 旧格式中对 `group/...` 显式改名成带 `-free`／`:free` 的情形无法与旧组自动推导区分，按旧组归并处理。
+const legacyAutoSame = (asked, same) => typeof asked === 'string'
+  && (asked.startsWith('group/') || (asked.includes('/') && asked.slice(asked.indexOf('/') + 1) === same));
 // `final`：这一路映射给出的名字已是最终名字（新版 Magpie 的 `normalized: true`、模型路由的显式 `canonicalModel`），原样写进 `same`；
-// 不是（旧版 Magpie 没按 -free／:free 归并过）就补做一次原始名的归并，所以写进记录的 `u` 总是最终名。
+// 不是（旧版 Magpie 没按 -free／:free 归并过）就对自动推导出的名字（legacyAutoSame）补做一次原始名的归并，用户显式配置的名字原样，所以写进记录的 `u` 总是最终名。
 export const markSame = (buckets, names, services, { final = true } = {}) => buckets.map(bucket => (mappable(bucket, services) && Object.hasOwn(names, bucket.asked)
-  ? { ...bucket, same: final ? names[bucket.asked] : canonicalModelName(names[bucket.asked]) } : bucket));
+  ? { ...bucket, same: final || !legacyAutoSame(bucket.asked, names[bucket.asked]) ? names[bucket.asked] : canonicalModelName(names[bucket.asked]) } : bucket));
 /** 本机桶（coda/usage@1 的 buckets 一行）→ 统一的一行：`api` 是服务的接口种类，计数夹成非负安全整数。 */
 const rowOf = bucket => ({ start: bucket.start, agent: bucket.agent, api: serviceKind(bucket.service), asked: bucket.asked ?? null, served: bucket.served ?? null, same: bucket.same ?? null, model: bucket.model ?? null,
   ...Object.fromEntries(FIELDS.map(field => [field, counter(bucket[field])])) });
@@ -366,13 +371,13 @@ const countsOf = row => Object.fromEntries(FIELDS.map((field, i) => [field, row[
 // asked、served、旧标签是身份：记录两端原样保存、按字符串完全相等比较，边界上只验类型与长度（同后端：1–200 字、不含 NUL）；清洗留给渲染层。
 const validName = value => typeof value === 'string' && value.length > 0 && Array.from(value).length <= 200 && !value.includes('\0');
 // v3 的一行 `{ a, s, u, i, m, n }`：旧标签 m 单独成立，否则 a、s、i 至少有一个（只带服务的行也合法），`u` 是可选的归并名；任何一项不合格整行丢弃，返回 null。
-// `normalized`（记录体的 `normalized: true`）：`u` 已是最终名字，原样保留；没有的旧记录里的 `u` 可能是旧版 Magpie 没按 -free／:free 归并过的名字，补做一次原始名的归并。
+// `normalized`（记录体的 `normalized: true`）：`u` 已是最终名字，原样保留；没有的旧记录里的 `u` 若是旧版 Magpie 自动推导、没按 -free／:free 归并过的名字（legacyAutoSame），补做一次原始名的归并；显式命名的保留原样。
 function wireRead(item, normalized) {
   if (!item || typeof item !== 'object' || !validRow(item.n)) return null;
   const [asked, served, same, model] = [item.a, item.s, item.u, item.m].map(value => value ?? null), api = item.i ?? null;
   if ([asked, served, same, model].some(value => value !== null && !validName(value)) || (api !== null && !(typeof api === 'string' && API_KIND.test(api)))) return null;
   if (model !== null ? asked !== null || served !== null || same !== null || api !== null : asked === null && served === null && api === null) return null;
-  return { api, asked, served, same: normalized || same === null ? same : canonicalModelName(same), model, ...countsOf(item.n) };
+  return { api, asked, served, same: normalized || same === null || !legacyAutoSame(asked, same) ? same : canonicalModelName(same), model, ...countsOf(item.n) };
 }
 // 一格里的 Agent → 行摊平成行；不合格的丢掉。v2 是 { [agent]: { [model]: [6 个数] } }（旧标签），v3 是 { [agent]: [{ a, s, i, m, n }] }。
 function rowsOf(agents, version, normalized = false) {

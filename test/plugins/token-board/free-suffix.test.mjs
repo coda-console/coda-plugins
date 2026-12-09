@@ -8,7 +8,7 @@ import { buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, summariz
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { buildPriceRecord, mergePrices, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { Tally, aliasModelName, lendingModels, buildArchiveBodies, buildTodayBody, canonicalModelName, markSame, modelName, readArchiveRecord, readLendingRecord, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
-import { A, B, DAY, NOW, X, lendingOf, mirrorLending, pricesOf, stateOf, usageOf } from './boards.mjs';
+import { A, B, DAY, NOW, X, lendingOf, lendingUsageOf, mirrorLending, pricesOf, stateOf, usageOf } from './boards.mjs';
 
 const SERVICE = 'coda://openai-responses/11111111-2222-3333-4444-555555555555';
 const row = (asked, over = {}) => ({ start: DAY + 3_600_000, person: '', agent: 'codex', service: SERVICE, asked, served: null, input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1, ...over });
@@ -157,11 +157,18 @@ const archive = (rows, extra = {}) => ({ id: 'dev/2026-11', body: { v: 3, ...ext
 const todayOf = (rows, extra = {}) => ({ id: 'dev', body: { v: 3, ...extra, slotMs: 1_800_000, windowStart: AT - 1_800_000 * 4, windowEnd: AT + 1_800_000 * 4, slots: { [AT]: { codex: rows } } } });
 const rowsFrom = read => tallyOf(read.flatMap(part => part.rows)).models.map(model => [model.model, model.totalTokens]).sort();
 
-test('旧归档与曲线（没有 normalized）里的 u 补做一次归并，新版写出的（normalized: true）原样保留；非法 normalized 整条丢弃', () => {
-  const oldRows = [line('p/m-free', 'm-free'), line('p/m', 'm'), line('p/x', 'x-free-free'), line('g', 'special:free')];
-  assert.deepEqual(rowsFrom(readArchiveRecord(archive(oldRows)).days), [['m', 20], ['special', 10], ['x-free', 10]], '旧 u：m-free 与 m 合并，x-free-free 只剥一次');
-  assert.deepEqual(rowsFrom(readTodayRecord(todayOf(oldRows)).slots), [['m', 20], ['special', 10], ['x-free', 10]]);
-  assert.deepEqual(rowsFrom(readArchiveRecord(archive(oldRows, { normalized: false })).days), [['m', 20], ['special', 10], ['x-free', 10]]);
+test('旧归档与曲线（没有 normalized）：只对旧版 Magpie 自动推导出的 u 补剥一次，模型路由与显式重命名的 u 保留；新版写出的原样；非法 normalized 整条丢弃', () => {
+  // 自动推导：去掉第一段前缀（provider/、auto/）或手建组（group/...）；x-free-free 的旧 u 是 x-free-free（旧版没剥），只剥一次。
+  const auto = [line('p/m-free', 'm-free'), line('p/m', 'm'), line('auto/m-free', 'm-free'), line('group/g', 'm-free'), line('p/x-free-free', 'x-free-free')];
+  // 显式命名：模型路由 a=g → u=special:free，显式重命名 a=p/m → u=special:free。
+  const explicit = [line('g', 'special:free'), line('p/n', 'special:free')];
+  const expected = [['m', 40], ['special:free', 20], ['x-free', 10]];
+  assert.deepEqual(rowsFrom(readArchiveRecord(archive([...auto, ...explicit])).days), expected);
+  assert.deepEqual(rowsFrom(readTodayRecord(todayOf([...auto, ...explicit])).slots), expected);
+  assert.deepEqual(rowsFrom(readArchiveRecord(archive([...auto, ...explicit], { normalized: false })).days), expected);
+  // 同一个模型路由策略：旧归档（a=g, u=special:free）与新归档（normalized: true）合并后只有一行 special:free，不拆行。
+  const router = [...readArchiveRecord(archive([line('g', 'special:free')])).days, ...readArchiveRecord(archive([line('g', 'special:free')], { normalized: true })).days];
+  assert.deepEqual(rowsFrom(router), [['special:free', 20]]);
   const fresh = [line('p/m-free', 'p/m-free'), line('g', 'special:free'), line('p/x-free-free', 'x-free'), line('p/m', 'm')];
   assert.deepEqual(rowsFrom(readArchiveRecord(archive(fresh, { normalized: true })).days), [['m', 10], ['p/m-free', 10], ['special:free', 10], ['x-free', 10]]);
   assert.deepEqual(rowsFrom(readTodayRecord(todayOf(fresh, { normalized: true })).slots), [['m', 10], ['p/m-free', 10], ['special:free', 10], ['x-free', 10]]);
@@ -171,13 +178,14 @@ test('旧归档与曲线（没有 normalized）里的 u 补做一次归并，新
   }
 });
 
-test('新版 token-board 对接旧版 Magpie（没有 normalized）：markSame 补做一次归并并写出 normalized: true；新版 Magpie 的显式保留名字原样穿透归档与曲线', () => {
-  const names = { 'p/m-free': 'p/m-free', 'p/m': 'm', 'p/x': 'x-free-free', 'g': 'special:free' };
-  const buckets = markSame(Object.keys(names).map(asked => row(asked)), names, [SERVICE], { final: false });
-  assert.deepEqual(buckets.map(bucket => bucket.same), ['p/m', 'm', 'x-free', 'special:free'.replace(':free', '')], '旧版 Magpie：每个名字剥一次');
+test('新版 token-board 对接旧版 Magpie（没有 normalized）：只对自动推导的名字补剥一次，用户显式配置的名字不改写；写出 normalized: true；新版 Magpie 的名字原样穿透归档与曲线', () => {
+  const legacy = { 'p/m-free': 'm-free', 'auto/m-free': 'm-free', 'group/g': 'm-free', 'p/x-free-free': 'x-free-free', 'p/m': 'special:free', 'p/k-free': 'p/k-free' };
+  const buckets = markSame(Object.keys(legacy).map(asked => row(asked)), legacy, [SERVICE], { final: false });
+  assert.deepEqual(buckets.map(bucket => bucket.same), ['m', 'm', 'm', 'x-free', 'special:free', 'p/k-free'], '旧版 Magpie：自动推导的剥一次，显式配置的（p/m → special:free、p/k-free 写成自身）保留');
   const body = buildArchiveBodies(buckets)['2026-11'], today = buildTodayBody(buckets, { now: AT });
   assert.equal(body.normalized, true);
   assert.equal(today.normalized, true);
+  const names = { 'p/m-free': 'p/m-free', 'p/m': 'm', 'p/x': 'x-free-free', 'g': 'special:free' };
   const kept = markSame(Object.keys(names).map(asked => row(asked)), names, [SERVICE]);
   assert.deepEqual(kept.map(bucket => bucket.same), ['p/m-free', 'm', 'x-free-free', 'special:free'], '新版 Magpie：原样');
   const keptBody = buildArchiveBodies(kept)['2026-11'], keptToday = buildTodayBody(kept, { now: AT });
@@ -204,4 +212,27 @@ test('normalized 不是布尔（\'true\'、1、null、{}）的借用记录在四
     const summary = summarize([stateOf(X, { author: A }), lendingOf(X, local({ normalized: bad }))], window);
     assert.deepEqual([summary.begging.mine.totalTokens, summary.begging.mine.models.length, summary.lending.byModel.size], [0, 0, 0], label);
   }
+});
+
+test('非法的本机 lending 记录不屏蔽同设备合法的 coda/token-lending 汇总，也不变成 0 Token 的空来源上榜', () => {
+  const bad = { friends: [PAL], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: ['m'], quotas: [], incomplete: false, normalized: 'true', rows: [[DAY, 0, 0, 0, 0, 100, 0, 0, 0, 1]] };
+  const window = { from: DAY, to: NOW + 1 };
+  const valid = lendingUsageOf(X, { author: A, sourceId: 'x', rows: [[DAY, 0, 0, 100, 0, 0, 0, 1]], models: ['m'] });
+  const withBoth = summarize([stateOf(X, { author: A }), valid, lendingOf(X, bad)], window);
+  assert.equal(withBoth.begging.mine.totalTokens, 100, '合法的 100 Token 照常入榜，不被非法的本机记录变成 0');
+  assert.deepEqual(withBoth.begging.entries.map(entry => [entry.author, entry.totalTokens]), [[A, 100]]);
+  const onlyBad = summarize([stateOf(X, { author: A }), lendingOf(X, bad)], window);
+  assert.deepEqual([onlyBad.begging.entries.length, onlyBad.charity.entries.length, onlyBad.begging.mine.available, onlyBad.lending.byModel.size], [0, 0, false, 0], '没有别的借用记录：不产生排名条目');
+  const good = summarize([stateOf(X, { author: A }), lendingOf(X, { ...bad, normalized: true })], window);
+  assert.deepEqual(good.begging.entries.map(entry => [entry.author, entry.totalTokens]), [[A, 100]], '同样的记录 normalized 合法就正常');
+});
+
+test('旧价格记录里只有缓存读价的 -free 报价（[0, 0, 2, 0]）不被当成零价丢掉：归并到基础型号，缓存 Token 正常计价；四项全零照旧跳过', () => {
+  const record = (models, normalized) => ({ record: 'prices', source: 'litellm', fetchedAt: 100, ...(normalized === undefined ? {} : { normalized }), models });
+  const merged = mergePrices([record({ 'm-free': [0, 0, 2, 0] })]);
+  assert.deepEqual(merged, { m: [0, 0, 2, 0] });
+  const summary = summarize([stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [{ ...row('m', { input: 0, cacheRead: 1_000_000 }), service: null }] })], { from: DAY, to: NOW + 1, prices: merged });
+  assert.deepEqual(summary.mine.models.map(model => [model.model, model.cost, model.unpricedTokens]), [['m', 2, 0]]);
+  assert.deepEqual(mergePrices([record({ 'm-free': [0, 0, 0, 0] })]), {});
+  assert.deepEqual(mergePrices([record({ 'm-free': [0, 0, 2, 0] }, true)]), { 'm-free': [0, 0, 2, 0] }, '新记录的键是最终键，原样');
 });

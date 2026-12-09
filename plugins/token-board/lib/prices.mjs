@@ -220,8 +220,8 @@ export function mergePrices(records) {
     const priority = ['models.dev', 'builtin', 'litellm'].indexOf(source), at = fetchedAt ?? 0;
     for (const [name, price] of Object.entries(models)) {
       const key = keyOf(name), canonical = key === name, old = best.get(key);
-      // 旧记录里 `x:free`／`x-free` 的零价（升级前的机器发的转售商免费条目）不能凭较新的时间盖掉基础型号的正常报价，也不能给没有报价的基础型号造出假 $0；规范键本身为 0 的官方免费型号照旧保留。
-      if (!canonical && price[0] === 0 && price[1] === 0) continue;
+      // 旧记录里 `x:free`／`x-free` 四项全零的价（升级前的机器发的转售商免费条目）不能凭较新的时间盖掉基础型号的正常报价，也不能给没有报价的基础型号造出假 $0；规范键本身为 0 的官方免费型号照旧保留。
+      if (!canonical && price.every(rate => rate === 0)) continue;
       if (!old || priority > old.priority || (priority === old.priority && (at > old.at || (at === old.at && canonical && !old.canonical)))) {
         best.set(key, { priority, at, canonical, price });
       }
