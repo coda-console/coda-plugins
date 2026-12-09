@@ -14,6 +14,8 @@ import { createSessionV2 } from './session-v2.mjs';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const localClaude = entry => entry?.local === true && entry.plugin === 'coda' && isClaudeAgent(entry.spec);
 export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_KEY = 'local';
+// 好友桥入口：本机机器钥匙直签、公开给互认好友的 { v: 1, holder, bridge }，好友不靠 Agent 授权目录也能找到本机的桥（如领红包）。
+export const KIND_BRIDGE_ENTRY = 'friends/bridge-entry', BRIDGE_ENTRY_ID = 'entry';
 export function isClaudeAgent(spec) {
   return spec?.plugin === 'claude' && spec.agent === 'claude-sdk';
 }
@@ -68,7 +70,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     && (!isCodexAgent(record.spec) || provider.spec.platform === 'darwin');
   // `ready`：桥记录建好、六条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
   let stopped = false, bridgeId = null, owner = null, timer = null, chain = Promise.resolve(), ready = false, down = null, watched = false, lastMachines = null;
-  let authorizationRevision = 0;
+  let authorizationRevision = 0, entryPublished = null;
   const handles = [];
   const mcpLinks = new Map(), runtimeLinks = new Map();
   const active = new Map(); // 请求带的授权号 → 正在转的流各自的 AbortController
@@ -205,9 +207,10 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       watched = true;
     } catch (e) { onError(new Error(`没能订阅本机 Agent 记录的变化（${message(e)}），借出 Agent 的目录定时重试订阅`, { cause: e })); }
   }
-  // 定时兜底：补没跟上的目录、重试 Agent 订阅，并核对隔离运行时的上下线。
+  // 定时兜底：补没跟上的目录与没发出去的桥入口、重试 Agent 订阅，并核对隔离运行时的上下线。
   async function tick() {
     retry();
+    publishEntry().catch(onError);
     if (!watched) await watchAgents();
     const rows = await grantRows();
     syncGrantees(rows);
@@ -226,9 +229,18 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     if (listed && lastMachines) for (const gone of lastMachines) if (!listed.has(gone)) dropMachine(gone).catch(onError);
     if (listed) lastMachines = listed;
     retry();
+    publishEntry().catch(onError);
     for (const friend of entry?.status?.friends ?? []) {
       if (friend.certified && isAuthor(friend.author)) syncCatalog({ kind: 'rootAuthor', key: friend.author });
     }
+  }
+  // 启动时与好友表变了时发桥入口；内容没变不重发。
+  async function publishEntry() {
+    const { machine } = await identity();
+    const body = { v: 1, holder: machine, bridge: bridgeId }, text = JSON.stringify(body);
+    if (stopped || !ready || !isAuthor(machine) || text === entryPublished) return;
+    await coda.call(ACCORD, 'publish', { kind: KIND_BRIDGE_ENTRY, id: BRIDGE_ENTRY_ID, body, audience: ['public'], signer: 'machine', expectAuthor: machine });
+    entryPublished = text;
   }
   async function dropMachine(machine) {
     for (const row of await store.listAgentGrants()) if (row.revokedAt === undefined && agentSubject(row).kind === 'machine' && agentSubject(row).key === machine) await revoke({ grant: row.id });
@@ -507,7 +519,8 @@ export function createLending(coda, { store, packets = null, transit = () => nul
 
   async function bindParticipant({ agent, grant, runtime, participant }, { record, caller, signal }) {
     if (record.id !== bridgeId || stopped || !caller?.delegatedFriend?.rootAuthor) throw refused();
-    const row = await store.getAgentGrant(grant);
+    // 同空间入口发现的可能是红包授权：普通授权与红包正本都要查得到；撤了、过期的由下面的参与者核对拦下。
+    const row = await grantRow(grant);
     const { machine } = await identity({ strict: true });
     const resource = row?.agent === agent && row.holder.machine === machine && await agentRecord(agent);
     const provider = native(resource) && await isolatedRuntime(resource);
@@ -709,14 +722,24 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
 
   // 好友领一份红包：只认宿主核过、且已互认的好友根身份；同一根身份重复领给回原来那份。拒领（过期、领完、收回）答 ok: false。
+  // 同空间入口：issuer（签名体里的正本机）是同空间别台的，直接以原始好友入站单跳交给它的桥，由宿主在这一跳核根身份并带上
+  // delegatedFriend；不先同机自委托（自委托之后宿主不再给二次委托）。正本机认这一跳（来访者只和入口互认），不再往下转。
+  // 所有入口最终都在正本机同一笔事务里按 (红包, 根身份) 限领一次。
   async function packetClaim(request, ctx) {
-    const peer = ctx.caller?.delegatedFriend ?? ctx.caller?.friend;
+    const { caller } = ctx, peer = caller?.delegatedFriend ?? caller?.friend;
     if (stopped || !packets || !isAuthor(peer?.machine)) throw refused();
+    const { issuer } = ctx.input;
+    if (caller.friend && isAuthor(issuer) && issuer !== (await identity({ strict: true })).machine) {
+      const holder = (await bridges()).find(bridge => !bridge.local && bridge.spec.author === issuer);
+      if (!holder) throw refused();
+      return coda.openStream({ kind: BRIDGE, id: holder.id }, 'packet-claim', { search: new URL(request.url).search, signal: ctx.signal, delegateFriend: holder.owner });
+    }
     const forwarded = redelegate('packet-claim', request, ctx);
     if (forwarded) return forwarded;
     const { machine, roots } = await identity({ strict: true });
     const packet = packets.packet(ctx.input.packet);
-    if (!isAuthor(peer.rootAuthor) || !roots.has(peer.rootAuthor) || !packet || packet.issuerMachine !== machine) throw refused();
+    const relayed = Boolean(caller.delegatedFriend) && caller.plugin === 'friends' && Boolean(caller.machine) && caller.machine !== owner;
+    if (!isAuthor(peer.rootAuthor) || !relayed && !roots.has(peer.rootAuthor) || !packet || packet.issuerMachine !== machine) throw refused();
     const answer = (grant, created) => json({ ok: true, created, grant: grant.grantId, agentName: packet.agentName, budgetMicroUsd: grant.budgetMicroUsd,
       expiresAt: grant.expiresAt, status: grant.status });
     // 已领过的（上次的应答丢了来重试）先按正本给回原来那份：运行时离线、红包到期都不挡。
@@ -905,6 +928,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       } catch (e) { down = e; throw e; }
       if (stopped) return;
       ready = true;
+      publishEntry().catch(onError);
       await syncSpace();
       ({ listed: lastMachines } = await identity());
       const rows = await store.listAgentGrants();

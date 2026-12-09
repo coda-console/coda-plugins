@@ -25,9 +25,13 @@ export async function registerIsolated(coda, { platform = process.platform } = {
     throw error;
   })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === 'codex')?.spec;
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
-  const { id, owner } = await coda.put({ kind: KIND, key: 'local' }, {
-    // settlementOwner：红包授权每轮的结算归好友插件；执行授权的其余字段原样交给 Core。
-    spec: { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts, settlementOwner: 'friends' },
+  const resource = { kind: KIND, key: 'local' };
+  const spec = { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts };
+  // settlementOwner：红包授权每轮的结算归好友插件；执行授权的其余字段原样交给 Core。
+  // Level 69 前的宿主 schema 不认这个字段，整条拒收，退回不带它发布，普通借用照常。
+  const { id, owner } = await coda.put(resource, { spec: { ...spec, settlementOwner: 'friends' } }).catch(error => {
+    if (error?.code !== 'invalid_input') throw error;
+    return coda.put(resource, { spec });
   });
   const revocation = await coda.put({ kind: REVOCATION, key: 'local' }, { spec: {} });
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });

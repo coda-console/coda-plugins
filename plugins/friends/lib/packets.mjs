@@ -8,21 +8,31 @@
 // - 预览与领取（领取方）：本机验签后给人看；用户确认才经好友流向发放方正本机的 packet-claim 领一份。
 import { randomUUID } from 'node:crypto';
 import { estimateShareableBudget, MICRO_USD, sliderCeilingUsd } from './packet-budget.mjs';
-import { PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, verifyPacketRecord } from './packet-code.mjs';
+import { FIELD_BYTES, NAME_MAX, PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, verifyPacketRecord } from './packet-code.mjs';
 import { estimateTurnMicroUsd } from './prices.mjs';
+import { BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
-import { isAuthor, isUuid, machineOf, signerOf } from './rpc-format.mjs';
+import { KIND_AGENT_TARGETS, isAuthor, isUuid, machineOf, signerOf } from './rpc-format.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' }, USAGE = { kind: 'coda/usage@1', id: 'local' };
 const BRIDGE = 'friends/agent-bridge@1', QUOTA = 'coda/agent-quota@1';
 const DAY = 24 * 60 * 60 * 1000, MAX_DAYS = 365, HISTORY_DAYS = 28;
 const PLUGIN_NAMES = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex' };
-// 公开名称（分享码 agentName、红包正本、领取应答、定向目录 label 共用）：去掉控制、换行与双向控制字符，按红包分享码与定向目录 label 的交集
-// 截到 120 个字符；截完是空的用 `fallback`（Agent 程序 ID）。
-const NAME_DROPPED = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, NAME_MAX = 120;
+// 公开名称（分享码 agentName、红包正本、领取应答、定向目录 label 共用）：去掉控制、换行与双向控制字符，按红包分享码（客户端按 UTF-8 字节）
+// 与定向目录 label（按码点）的交集，在整码点处截到不超过 120 个码点且不超过 256 个 UTF-8 字节；截完是空的用 `fallback`（Agent 程序 ID）。
+const NAME_DROPPED = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+function clip(text) {
+  let bytes = 0, out = '';
+  for (const char of [...text].slice(0, NAME_MAX)) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > FIELD_BYTES) break;
+    out += char;
+  }
+  return out;
+}
 export function publicAgentName(text, fallback) {
-  const name = [...String(text ?? '').toWellFormed().replace(NAME_DROPPED, '').trim()].slice(0, NAME_MAX).join('').trim();
-  return name || [...fallback].slice(0, NAME_MAX).join('');
+  const name = clip(String(text ?? '').toWellFormed().replace(NAME_DROPPED, '').trim()).trim();
+  return name || clip(fallback);
 }
 
 /**
@@ -101,29 +111,55 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     if (!await verifyPacketRecord(coda, record)) throw fail('invalid_input', '红包分享码的签名验不过');
     return record;
   }
-  async function issuerFriend(record) {
-    const accord = await coda.get(ACCORD);
-    return (accord?.status?.friends ?? []).find(friend => statusOf(friend) === 'bound' && friend.machine === record.body.issuerMachine) ?? null;
+  // 能领的入口：正本机本身（机器钥匙对得上）在前，其次同一个人的其他电脑（已认证的根身份就是签发者，同空间入口替正本机收领取）。
+  async function issuerFriends(record) {
+    const accord = await coda.get(ACCORD), { issuerMachine } = record.body;
+    const bound = (accord?.status?.friends ?? []).filter(friend => statusOf(friend) === 'bound');
+    return [...bound.filter(friend => friend.machine === issuerMachine),
+      ...bound.filter(friend => friend.machine !== issuerMachine && friend.certified === true && friend.author === record.author)];
+  }
+  // 一位好友上可试的桥：它公开的桥入口（与有没有 Agent 授权无关）在前；旧版好友没有入口记录，再试 entryHint 与它发给本机的定向目录里写的桥。
+  async function bridgesOf(friend, hint) {
+    const read = (kind, more) => coda.query(ACCORD, 'records', { kind, author: friend.machine, ...more }).then(one => one?.records ?? [], () => []);
+    const [entries, catalogs] = await Promise.all([read(KIND_BRIDGE_ENTRY, { id: BRIDGE_ENTRY_ID, limit: 1 }), read(KIND_AGENT_TARGETS, { limit: 20 })]);
+    const entry = entries.filter(one => one?.author === friend.machine && one.body?.holder === friend.machine).map(one => one.body.bridge);
+    return [...new Set([...entry, hint, ...catalogs.map(one => one?.body?.bridge)].filter(isUuid))];
   }
 
   async function preview({ code } = {}) {
-    const record = await verified(code), friend = await issuerFriend(record), { body } = record;
+    const record = await verified(code), friends = await issuerFriends(record), { body } = record;
     return { packetId: record.id, issuerRoot: record.author, issuerMachine: body.issuerMachine, agentName: body.agentName,
-      perShareMicroUsd: body.perShareMicroUsd, shares: body.shares, issuedAt: body.issuedAt, expiresAt: body.expiresAt, friend: Boolean(friend) };
+      perShareMicroUsd: body.perShareMicroUsd, shares: body.shares, issuedAt: body.issuedAt, expiresAt: body.expiresAt, friend: friends.length > 0 };
   }
 
+  // 依次试各入口：找不到这座桥、入口不认（没升级、不在同空间）就换下一个；正本答了（领到或拒领）就停。
   async function claim({ code } = {}) {
     // 过期与否由正本判：同一根身份已领过的，过期后重试照样给回原来那份。
     const record = await verified(code), { body } = record;
-    const friend = await issuerFriend(record);
-    if (!friend) throw fail('forbidden', '发红包的人还不是这台电脑的好友：先互加好友再领');
-    if (!isUuid(body.entryHint)) throw fail('invalid_input', '分享码里没有领取入口');
-    const suffix = `/${[friend.node, friend.scope, BRIDGE, body.entryHint].map(encodeURIComponent).join('/')}/streams/packet-claim`;
-    const response = await coda.openStream(ACCORD, 'friend', { suffix, search: `?${new URLSearchParams({ packet: record.id })}` });
-    if (!response.ok) throw fail(response.status === 403 ? 'forbidden' : 'unavailable', response.status === 403 ? '发放方没有认出你的身份' : `发放方没能答复（${response.status}）`);
-    const result = await response.json();
-    if (result?.ok !== true) throw fail(typeof result?.code === 'string' ? result.code : 'failed', typeof result?.message === 'string' ? result.message : '没有领到');
-    return { packetId: record.id, grant: result.grant, created: result.created === true, agentName: body.agentName, budgetMicroUsd: result.budgetMicroUsd, expiresAt: result.expiresAt };
+    const friends = await issuerFriends(record);
+    if (!friends.length) throw fail('forbidden', '发红包的人还不是这台电脑的好友：先互加好友再领');
+    let last = fail('unavailable', '找不到发放方的领取入口：等 TA 的电脑在线后再试');
+    for (const friend of friends) {
+      // 直连正本机只传 { packet }（旧版正本的流只收它）；经同空间入口才带 issuer（签名体里的正本机），入口据此单跳交给它。
+      const search = `?${new URLSearchParams({ packet: record.id, ...(friend.machine === body.issuerMachine ? {} : { issuer: body.issuerMachine }) })}`;
+      for (const bridge of await bridgesOf(friend, body.entryHint)) {
+        const suffix = `/${[friend.node, friend.scope, BRIDGE, bridge].map(encodeURIComponent).join('/')}/streams/packet-claim`;
+        let response;
+        try { response = await coda.openStream(ACCORD, 'friend', { suffix, search }); } catch (error) {
+          last = error;
+          continue;
+        }
+        if (!response.ok) {
+          last = fail(response.status === 403 ? 'forbidden' : 'unavailable', response.status === 403 ? '发放方没有认出你的身份' : `发放方没能答复（${response.status}）`);
+          continue;
+        }
+        const result = await response.json();
+        if (result?.ok !== true) throw fail(typeof result?.code === 'string' ? result.code : 'failed', typeof result?.message === 'string' ? result.message : '没有领到');
+        return { packetId: record.id, grant: result.grant, created: result.created === true, agentName: body.agentName, budgetMicroUsd: result.budgetMicroUsd,
+          expiresAt: result.expiresAt, status: result.status };
+      }
+    }
+    throw last;
   }
 
   // 发红包弹层的来源：本机原生 Agent 在前，然后是本机借入的目标（标出借给本机的好友，不能转借的带 problem）。

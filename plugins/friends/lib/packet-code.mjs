@@ -13,11 +13,14 @@ const SIG = /^[0-9a-f]{128}$/;
 const B64URL = /^[A-Za-z0-9_-]*$/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
 const BODY_KEYS = ['v', 'issuerMachine', 'agentName', 'perShareMicroUsd', 'shares', 'issuedAt', 'expiresAt'];
-const TEXT_MAX = 200;
+// 客户端按 UTF-8 字节校验文本字段（1...256 字节；issuerMachine 是定长 72 字节的 ed25519 公钥，isAuthor 已管住）；
+// agentName 还要进定向目录 label（至多 120 个码点），取两者的交集。
+export const FIELD_BYTES = 256, NAME_MAX = 120;
 
 const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isTime = value => Number.isSafeInteger(value) && value >= 0;
-const textOk = value => typeof value === 'string' && value !== '' && value.isWellFormed() && !CONTROL.test(value) && [...value].length <= TEXT_MAX;
+const textOk = (value, chars = Infinity) => typeof value === 'string' && value !== '' && value.isWellFormed() && !CONTROL.test(value)
+  && Buffer.byteLength(value) <= FIELD_BYTES && [...value].length <= chars;
 const invalid = message => Object.assign(new Error(message), { code: 'invalid_input', effects: 'none' });
 
 /** RFC 8785 JCS：对象键按 UTF-16 码元排序，数字按 ECMAScript 的最短写法，字符串只转义 JSON 必须转义的；孤立代理项与非有限数抛错。 */
@@ -46,8 +49,8 @@ export function packetBodyProblem(body) {
   if (BODY_KEYS.some(key => !keys.includes(key)) || keys.some(key => !BODY_KEYS.includes(key) && key !== 'entryHint')) return '正文的字段不对';
   if (body.v !== 1) return '不支持的红包版本';
   if (!isAuthor(body.issuerMachine)) return 'issuerMachine 须是 ed25519 机器公钥';
-  if (!textOk(body.agentName)) return 'agentName 须是非空、无控制字符的文本';
-  if (body.entryHint !== undefined && !textOk(body.entryHint)) return 'entryHint 须是非空、无控制字符的文本';
+  if (!textOk(body.agentName, NAME_MAX)) return `agentName 须是非空、无控制字符、至多 ${NAME_MAX} 个字符且不超过 ${FIELD_BYTES} 个 UTF-8 字节的文本`;
+  if (body.entryHint !== undefined && !textOk(body.entryHint)) return `entryHint 须是非空、无控制字符、不超过 ${FIELD_BYTES} 个 UTF-8 字节的文本`;
   if (!Number.isSafeInteger(body.perShareMicroUsd) || body.perShareMicroUsd <= 0 || body.perShareMicroUsd % CENT_MICRO_USD)
     return '每份金额须是正的整美分';
   if (!Number.isSafeInteger(body.shares) || body.shares < 1) return '份数须是正整数';

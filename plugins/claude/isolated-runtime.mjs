@@ -21,11 +21,22 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     throw error;
   })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === agent)?.spec;
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
-  // settlementOwner：红包授权每轮的结算归好友插件（Core 据此核验归属，好友插件据此放行发红包）；执行授权的其余字段原样交给 Core。
   const spec = { agent, title, platform: process.platform, isolated: true, models, defaultModel, efforts,
-    ...(native ? { nativeAgent: native.id } : {}), settlementOwner: 'friends' };
+    ...(native ? { nativeAgent: native.id } : {}) };
   const resource = { kind: KIND, key: 'local' };
-  const { id, owner } = await coda.put(resource, { spec });
+  // settlementOwner：红包授权每轮的结算归好友插件（Core 据此核验归属，好友插件据此放行发红包）；执行授权的其余字段原样交给 Core。
+  // Level 69 前的宿主 schema 不认这个字段，整条拒收，退回不带它发布，普通借用照常。
+  let settles = true;
+  async function publish(spec) {
+    if (settles) try {
+      return await coda.put(resource, { spec: { ...spec, settlementOwner: 'friends' } });
+    } catch (error) {
+      if (error?.code !== 'invalid_input') throw error;
+      settles = false;
+    }
+    return coda.put(resource, { spec });
+  }
+  const { id, owner } = await publish(spec);
   const catalogStop = new AbortController();
   let discovery = null, nextProbeAt = 0;
   function probeCatalog(retry = true) {
@@ -34,7 +45,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     if (retry) nextProbeAt = Date.now() + CATALOG_RETRY_MS;
     discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(async catalog => {
       if (signal.aborted || !catalog.models.length) return;
-      await coda.put(resource, { spec: { ...spec, ...catalog } });
+      await publish({ ...spec, ...catalog });
       nextProbeAt = Infinity;
     }).catch(() => {
       if (!signal.aborted) console.error('Claude 隔离运行时暂时无法更新模型目录');

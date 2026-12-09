@@ -20,10 +20,21 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     throw error;
   })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === agent)?.spec;
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
-  // settlementOwner：红包授权每轮的结算归好友插件（Core 据此核验归属，好友插件据此放行发红包）；执行授权的其余字段原样交给 Core。
   const spec = { agent, title, platform: process.platform, isolated: true, models, defaultModel, efforts,
-    ...(native ? { nativeAgent: native.id } : {}), settlementOwner: 'friends' };
-  const { id, owner } = await coda.put(resource, { spec });
+    ...(native ? { nativeAgent: native.id } : {}) };
+  // settlementOwner：红包授权每轮的结算归好友插件（Core 据此核验归属，好友插件据此放行发红包）；执行授权的其余字段原样交给 Core。
+  // Level 69 前的宿主 schema 不认这个字段，整条拒收，退回不带它发布，普通借用照常。
+  let settles = true;
+  async function publish(spec) {
+    if (settles) try {
+      return await coda.put(resource, { spec: { ...spec, settlementOwner: 'friends' } });
+    } catch (error) {
+      if (error?.code !== 'invalid_input') throw error;
+      settles = false;
+    }
+    return coda.put(resource, { spec });
+  }
+  const { id, owner } = await publish(spec);
 
   async function friendGrant(peer, participant, authorizationId, legacyMachine) {
     const bridges = await coda.list(BRIDGE, { scope: 'local' }).catch(error => {
@@ -101,7 +112,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
 
   const catalogStop = new AbortController();
   const discovery = discoverCatalog?.(catalogStop.signal).then(async catalog => {
-    if (!catalogStop.signal.aborted) await coda.put(resource, { spec: { ...spec, ...catalog } });
+    if (!catalogStop.signal.aborted) await publish({ ...spec, ...catalog });
   }).catch(() => {
     if (!catalogStop.signal.aborted) console.warn('Antigravity 隔离运行时暂时无法更新模型目录');
   });

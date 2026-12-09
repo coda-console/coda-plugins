@@ -7,12 +7,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { createAgentGateway } from '../../../plugins/friends/lib/agent-gateway.mjs';
-import { AGENT, BRIDGE, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
-import { decodePacketCode } from '../../../plugins/friends/lib/packet-code.mjs';
+import { AGENT, BRIDGE, BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { decodePacketCode, encodePacketCode } from '../../../plugins/friends/lib/packet-code.mjs';
 import { openPacketStore } from '../../../plugins/friends/lib/packet-store.mjs';
 import { createPacketSettlement } from '../../../plugins/friends/lib/packet-settlement.mjs';
 import { createPackets } from '../../../plugins/friends/lib/packets.mjs';
-import { KIND_AGENT_TARGETS, agentTargetsId } from '../../../plugins/friends/lib/rpc-format.mjs';
+import { KIND_AGENT_TARGETS, agentTargetsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
@@ -25,14 +25,14 @@ const DAY = 86_400_000;
 const PRICES = { version: 'v', table: {} };
 const prices = { current: async () => PRICES, refresh: async () => PRICES };
 
-async function setup(t, { grantSettlement = true, settlementOwner = 'friends', clock = { at: 1_800_000_000_000 } } = {}) {
+async function setup(t, { grantSettlement = true, settlementOwner = 'friends', clock = { at: 1_800_000_000_000 }, protocols = manifest.contributes.protocols } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'friends-packets-flow-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const agent = { kind: AGENT, id: AGY, owner: TEST_OWNER, plugin: 'coda', spec: { agent: 'antigravity', title: 'Antigravity', plugin: 'antigravity', models: [], defaultModel: '' } };
   const runtime = { kind: RUNTIME, id: RUNTIME_ID, owner: TEST_OWNER, plugin: 'antigravity',
     spec: { agent: 'antigravity', title: 'Antigravity', nativeAgent: AGY, isolated: true, models: [], defaultModel: '', efforts: [], ...(settlementOwner ? { settlementOwner } : {}) } };
   const usage = { kind: USAGE, id: 'local', owner: TEST_OWNER, plugin: 'coda', spec: { capabilities: { grantSettlement } }, status: { settlementSeq: 0 } };
-  const host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols }, records: [agent, runtime, usage] });
+  const host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols }, records: [agent, runtime, usage] });
   t.after(() => host.close());
   const friends = [{ node: 'n1', scope: 'tailnet/x', author: F1, bound: true, machine: F1M, certified: true }];
   const accord = { kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: ROOT }, status: { certificate: { key: MK, root: ROOT, active: true }, friends } };
@@ -209,7 +209,8 @@ test('the claiming side previews a verified code and claims it from the issuer o
   let friends = [{ node: 'peer-node', scope: 'tailnet/y', author: ROOT, bound: true, machine: MK, certified: true }];
   const coda = { ...claimer.coda,
     get: async () => ({ kind: ACCORD, id: 'local', spec: { author: F1 }, status: { certificate: { key: F1M, root: F1, active: true }, friends } }),
-    query: async (ref, operation, input) => (assert.equal(operation, 'verify'), { ok: input.record.sig === '5a'.repeat(64), author: input.record.author, signer: input.record.cert.key }),
+    query: async (ref, operation, input) => (operation === 'records' ? { records: [], truncated: false }
+      : (assert.equal(operation, 'verify'), { ok: input.record.sig === '5a'.repeat(64), author: input.record.author, signer: input.record.cert.key })),
     openStream: async (ref, name, { suffix, search }) => {
       opened.push({ ref, name, suffix, search });
       const [, channel, scope, kind, id, , stream] = suffix.split('/').map(decodeURIComponent);
@@ -223,11 +224,16 @@ test('the claiming side previews a verified code and claims it from the issuer o
   const [head] = packet.code.split('.');
   await assert.rejects(service.self['packets.preview']({ code: `${head}.${Buffer.alloc(64, 1).toString('base64url')}` }), { code: 'invalid_input' }, '签名验不过');
   const claimed = await service.self['packets.claim']({ code: packet.code });
-  assert.deepEqual([claimed.packetId, claimed.created, claimed.budgetMicroUsd], [packet.packetId, true, 500_000]);
+  assert.deepEqual([claimed.packetId, claimed.created, claimed.budgetMicroUsd, claimed.status], [packet.packetId, true, 500_000, 'active']);
   assert.equal(opened[0].suffix, `/peer-node/${encodeURIComponent('tailnet/y')}/${encodeURIComponent(BRIDGE)}/${issuer.bridge.id}/streams/packet-claim`);
+  assert.equal(opened[0].search, `?packet=${packet.packetId}`, '直连正本机只传 packet');
   assert.equal((await service.self['packets.claim']({ code: packet.code })).grant, claimed.grant, '重复领幂等');
   issuer.clock.at = packet.expiresAt + 1;
-  assert.equal((await service.self['packets.claim']({ code: packet.code })).grant, claimed.grant, '过期后重试由正本查回原来那份，领取方不先拦');
+  const expired = await service.self['packets.claim']({ code: packet.code });
+  assert.deepEqual([expired.grant, expired.status], [claimed.grant, 'expired'], '过期后重试由正本查回原来那份与它此刻的状态，领取方不先拦');
+  issuer.clock.at = packet.expiresAt - 1;
+  await issuer.packets.self['packets.revoke']({ packet: packet.packetId });
+  assert.equal((await service.self['packets.claim']({ code: packet.code })).status, 'revoked', '收回的照实说已收回');
   friends = [];
   await assert.rejects(service.self['packets.claim']({ code: packet.code }), { code: 'forbidden' }, '发放方不是好友');
 });
@@ -294,7 +300,7 @@ test('a root that already claimed gets its share back on retry even when the run
   assert.equal((await (await h.open('packet-claim', { packet: packet.packetId }, h.caller(F2M, F2))).json()).code, 'expired');
 });
 
-test('an ingress machine in the same space republishes a packet offer with its kind and expiry, no shareQuota, and forwards packet-budget to the holder', async t => {
+test('an ingress machine in the same space republishes a packet offer with its kind and expiry, no shareQuota, forwards packet-budget to the holder, and opens the first turn through it', async t => {
   const lender = await setup(t);
   const packet = await issue(lender);
   const { grant } = await (await lender.open('packet-claim', { packet: packet.packetId })).json();
@@ -323,6 +329,11 @@ test('an ingress machine in the same space republishes a packet offer with its k
     openStream: async (ref, name, { search, delegateFriend }) => {
       forwarded.push({ ref, name, delegateFriend });
       return lender.host.stream({ kind: ref.kind, id: ref.id }, name, new Request(`http://stream${search}`), { caller: lender.caller(F1M, F1) });
+    },
+    call: async (ref, operation, input, options) => {
+      if (ref.kind !== BRIDGE || ref.id !== published.id) return host.coda.call(ref, operation, input);
+      forwarded.push({ ref, name: operation, delegateFriend: options?.delegateFriend });
+      return lender.host.call(ref, operation, input, { caller: { machine: LENDER, plugin: 'friends', delegatedFriend: { machine: F1M, rootAuthor: F1 } } });
     } };
   const ingressPackets = openPacketStore(dir);
   t.after(() => ingressPackets.close());
@@ -353,4 +364,150 @@ test('an ingress machine in the same space republishes a packet offer with its k
   assert.deepEqual(forwarded.map(one => [one.name, one.delegateFriend, one.ref.id]), [['packet-budget', LENDER, published.id]]);
   assert.deepEqual(await response.json(), { kind: 'packet_budget', grant, budgetMicroUsd: 500_000, spentMicroUsd: 0, remainingMicroUsd: 500_000,
     expiresAt: packet.expiresAt, status: 'active', unpricedTokens: 0, pendingAudit: false });
+
+  // 首次开轮：入口机为 runtime-out 调持有机的 bind-participant（红包授权在 SQLite 正本里，不在普通授权表），持有机的执行授权随即放行一轮。
+  const route = await ingress.gatewayRoute({ stream: 'runtime-out', renew: false, caller: { friend: { machine: F1M, rootAuthor: F1 } },
+    input: { target: targetId(MK, `${grant}\0${RUNTIME_ID}`), participant: PARTICIPANT, connection: '22222222-2222-4222-8222-222222222222' } });
+  assert.ok(route, '入口机认出红包目标并在持有机绑好参与者');
+  assert.deepEqual([route.runtime, route.delegate], [{ id: RUNTIME_ID, owner: LENDER }, LENDER]);
+  assert.deepEqual(forwarded.at(-1).name, 'bind-participant');
+  const policy = await lender.grantCheck();
+  assert.deepEqual([policy.id, policy.limit, policy.maxInflight, policy.requireSettlement, policy.denied], [grant, Number.MAX_SAFE_INTEGER, 1, true, undefined]);
+  // 收回后入口机不再给新轮路由。
+  await lender.packets.self['packets.revoke']({ packet: packet.packetId });
+  assert.equal(await ingress.gatewayRoute({ stream: 'runtime-out', renew: false, caller: { friend: { machine: F1M, rootAuthor: F1 } },
+    input: { target: targetId(MK, `${grant}\0${RUNTIME_ID}`), participant: '33333333-3333-4333-8333-333333333333', connection: '22222222-2222-4222-8222-222222222222' } }), null);
+});
+
+// 同空间入口单跳领取：正本机 A（lender）与入口机 B 同在一个空间，领取者 C 只与 B 互认、两边零授权（B 没给 C 发过定向目录）。
+// C 从 B 公开的桥入口找到 B 的桥，带不带 entryHint（A 的桥号在 B 上找不到）都能领到。B 收到的是原始好友入站，按签名体里的正本机
+// 直接单跳委托给 A（不先同机自委托），宿主在这一跳认出 C 的根身份交给 A；A 在同一笔事务里按 (红包, 根身份) 只给一份。
+// 测试宿主照真实宿主约束：好友流只开本机持有的记录；只有原始好友入站能委托，同机自委托交回的处理函数再委托即拒。
+test('a friend of only the ingress machine, with no grant or catalog between them, claims through it by its bridge entry with or without entryHint, one share per root', async t => {
+  const lender = await setup(t);
+  const packet = await issue(lender);
+  const [published] = await lender.host.coda.list(BRIDGE, { scope: 'local' });
+  const LENDER = 'lender-owner', INGRESS = 'ingress-owner', IMK = key('d'), CR = key('e'), CM = key('f');
+  const dir = await mkdtemp(join(tmpdir(), 'friends-packet-ingress-claim-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const remote = entry => ({ ...entry, owner: LENDER, location: LENDER, local: false });
+  const host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
+  t.after(() => host.close());
+  const forwarded = [], entries = [], denied = () => Object.assign(new Error('好友委托被拒'), { code: 'forbidden' });
+  // 宿主由好友绑定认出的根身份；`inbound` 是此刻处理函数的入站：friend（原始好友入站，可委托）、self（同机自委托交回的，不能再委托）。
+  const roots = new Map([[CM, CR]]);
+  let inbound = null, visitor = null, ingressBridge = null;
+  const ingressCoda = { ...host.coda,
+    get: async ref => (ref.kind === ACCORD ? { kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: ROOT },
+      status: { certificate: { key: IMK, root: ROOT, active: true }, friends: [{ node: 'nc', scope: 'tailnet/z', author: CR, bound: true, machine: CM, certified: true }] } } : host.coda.get(ref)),
+    query: async () => ({ records: [], truncated: false }),
+    call: async (ref, operation, input) => {
+      assert.deepEqual([ref.kind, operation, input.kind], [ACCORD, 'publish', KIND_BRIDGE_ENTRY]);
+      entries.push({ author: input.expectAuthor, kind: input.kind, id: input.id, version: entries.length + 1, body: structuredClone(input.body) });
+      return { author: input.expectAuthor, kind: input.kind, id: input.id, version: entries.length, audience: input.audience };
+    },
+    list: async (kind, options) => (kind === AGENT || kind === RUNTIME ? (await lender.host.coda.list(kind, { scope: 'local' })).map(remote)
+      : kind === BRIDGE ? [...await host.coda.list(kind, options), ...(await lender.host.coda.list(BRIDGE, { scope: 'local' })).map(remote)] : host.coda.list(kind, options)),
+    watch: async () => ({ dispose() {} }),
+    // 两台的测试宿主按 (插件, 种类, key) 给记录号：B 的桥换个 key，好与 A 的桥号分开。
+    put: (ref, value) => host.coda.put(ref.kind === BRIDGE ? { ...ref, key: 'ingress' } : ref, value),
+    openStream: async (ref, name, { search, delegateFriend }) => {
+      if (inbound !== 'friend') throw denied();
+      const friend = { machine: visitor, rootAuthor: roots.get(visitor) }, request = new Request(`http://stream${search}`);
+      if (ref.id === ingressBridge.id) {
+        assert.equal(delegateFriend, TEST_OWNER);
+        inbound = 'self';
+        try { return await host.stream(ref, name, request, { caller: { delegatedFriend: friend } }); } finally { inbound = 'friend'; }
+      }
+      assert.equal(delegateFriend, LENDER);
+      forwarded.push({ id: ref.id, name, search });
+      return lender.host.stream({ kind: ref.kind, id: ref.id }, name, request, { caller: { machine: INGRESS, plugin: 'friends', delegatedFriend: friend } });
+    } };
+  const ingressPackets = openPacketStore(dir);
+  t.after(() => ingressPackets.close());
+  const ingress = createLending(ingressCoda, { runtimeGateway: () => RUNTIME_ID, store: createRpcStore(dir), packets: ingressPackets, platform: 'darwin',
+    signRpc: async () => { throw new Error('零授权不该发目录'); }, retractRpc: async () => {}, onError: () => {}, timers: { setInterval: () => 1, clearInterval: () => {} } });
+  t.after(() => ingress.stop());
+  await ingress.start();
+  [ingressBridge] = await host.coda.list(BRIDGE, { scope: 'local' });
+  assert.notEqual(ingressBridge.id, published.id);
+  assert.deepEqual(entries.map(one => [one.author, one.id, one.body]), [[IMK, BRIDGE_ENTRY_ID, { v: 1, holder: IMK, bridge: ingressBridge.id }]], 'B 启动就公开桥入口');
+
+  // 领取方 C：好友表里只有 B（已认证，根身份就是签发者），读得到 B 的桥入口，没有 B 的定向目录。
+  const claimer = createMockCoda({ plugin: { id: 'friends' } });
+  t.after(() => claimer.close());
+  const tried = [];
+  const service = createPackets({ ...claimer.coda,
+    get: async () => ({ kind: ACCORD, id: 'local', spec: { author: CR }, status: { certificate: { key: CM, root: CR, active: true },
+      friends: [{ node: 'n-ingress', scope: 'tailnet/z', author: ROOT, bound: true, machine: IMK, certified: true }] } }),
+    query: async (ref, operation, input) => (operation === 'verify' ? { ok: true, author: input.record.author, signer: input.record.cert.key }
+      : { records: entries.filter(one => one.kind === input.kind && one.author === input.author && (input.id === undefined || one.id === input.id)).slice(-1), truncated: false }),
+    openStream: async (ref, name, { suffix, search }) => {
+      const [, channel, , kind, id, , stream] = suffix.split('/').map(decodeURIComponent);
+      tried.push(id);
+      assert.equal(channel, 'n-ingress');
+      // 好友流只开 B 自己持有的记录：A 的桥号在 B 上找不到。
+      if (id !== ingressBridge.id) throw Object.assign(new Error('接口不存在'), { code: 'not_found' });
+      inbound = 'friend';
+      visitor = CM;
+      try {
+        return await host.stream({ kind, id }, stream, new Request(`http://stream${search}`),
+          { caller: { friend: { author: null, machine: CM, bindingAuthor: CM, channel: 'node:nc', scope: 'tailnet/z' } } });
+      } finally { inbound = null; }
+    } }, { store: null, lending: null, settlement: null, prices, now: () => lender.clock.at });
+
+  const preview = await service.self['packets.preview']({ code: packet.code });
+  assert.equal(preview.friend, true, '签发者的另一台电脑是已认证的好友，就算好友');
+
+  // 带 entryHint（A 的桥号）：按 B 公开的桥入口找到 B 的桥，经 B 单跳交给 A。
+  const first = await service.self['packets.claim']({ code: packet.code });
+  assert.deepEqual([first.created, first.status, first.budgetMicroUsd], [true, 'active', 500_000]);
+  assert.deepEqual(tried, [ingressBridge.id]);
+  assert.deepEqual(forwarded.map(one => [one.id, one.name]), [[published.id, 'packet-claim']], '原始好友入站直接单跳到 A，没有先自委托');
+  assert.equal(new URLSearchParams(forwarded[0].search).get('issuer'), MK, '经入口才带 issuer，来自签名体');
+  assert.deepEqual(lender.packetStore.claims(packet.packetId).map(one => [one.rootAuthor, one.granteeMachine]), [[CR, CM]]);
+
+  // 不带 entryHint：照样经 B 领，同一根身份只得原来那份，不扣第二份。
+  const { body, sig, ...rest } = decodePacketCode(packet.code);
+  const { entryHint: _, ...bare } = body;
+  const hintless = encodePacketCode({ ...rest, body: bare, sig });
+  tried.length = 0;
+  const again = await service.self['packets.claim']({ code: hintless });
+  assert.deepEqual([again.created, again.grant], [false, first.grant]);
+  assert.deepEqual(tried, [ingressBridge.id]);
+  assert.equal(lender.packetStore.packet(packet.packetId).remainingShares, 1);
+
+  // 已委托过的来访（不是原始好友入站）不再往 A 转，B 自己也不认它。
+  const before = forwarded.length;
+  await assert.rejects(host.stream({ kind: BRIDGE, id: ingressBridge.id }, 'packet-claim', new Request(`http://stream?packet=${packet.packetId}&issuer=${encodeURIComponent(MK)}`),
+    { caller: { delegatedFriend: { machine: STRANGER_M, rootAuthor: STRANGER } } }), { code: 'forbidden' });
+  assert.equal(forwarded.length, before);
+  // A 不让入口委托来的再往下转：正本不在 A 上的直接拒。
+  await assert.rejects(lender.host.stream({ kind: BRIDGE, id: published.id }, 'packet-claim', new Request(`http://stream?packet=00000000-0000-4000-8000-0000000000ff&issuer=${encodeURIComponent(IMK)}`),
+    { caller: { machine: INGRESS, plugin: 'friends', delegatedFriend: { machine: CM, rootAuthor: CR } } }), { code: 'forbidden' });
+});
+
+// 混合版本：旧版正本机的 packet-claim 只收 { packet }（additionalProperties: false）。新版领取端直连它时只传 packet，领取与重查都照常。
+test('a new claimer claims directly from an older issuer whose packet-claim takes only { packet }', async t => {
+  const protocols = structuredClone(manifest.contributes.protocols);
+  protocols.find(one => one.name === BRIDGE).streams['packet-claim'].input = { type: 'object',
+    properties: { packet: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' } }, required: ['packet'], additionalProperties: false };
+  const issuer = await setup(t, { protocols });
+  const packet = await issue(issuer);
+  const claimer = createMockCoda({ plugin: { id: 'friends' } });
+  t.after(() => claimer.close());
+  const service = createPackets({ ...claimer.coda,
+    get: async () => ({ kind: ACCORD, id: 'local', spec: { author: F1 }, status: { certificate: { key: F1M, root: F1, active: true },
+      friends: [{ node: 'peer-node', scope: 'tailnet/y', author: ROOT, bound: true, machine: MK, certified: true }] } }),
+    // 旧版正本没有桥入口记录，也没给领取方发过目录：只靠 entryHint。
+    query: async (ref, operation, input) => (operation === 'records' ? { records: [], truncated: false } : { ok: true, author: input.record.author, signer: input.record.cert.key }),
+    openStream: async (ref, name, { suffix, search }) => {
+      const [, , , kind, id, , stream] = suffix.split('/').map(decodeURIComponent);
+      return issuer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`), { caller: issuer.caller(F1M, F1) });
+    } }, { store: null, lending: null, settlement: null, prices, now: () => issuer.clock.at });
+  const claimed = await service.self['packets.claim']({ code: packet.code });
+  assert.deepEqual([claimed.created, claimed.status], [true, 'active']);
+  issuer.clock.at = packet.expiresAt + 1;
+  const again = await service.self['packets.claim']({ code: packet.code });
+  assert.deepEqual([again.created, again.grant, again.status], [false, claimed.grant, 'expired'], '历史记录照样查得回');
 });

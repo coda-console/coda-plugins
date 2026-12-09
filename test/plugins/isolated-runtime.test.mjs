@@ -230,3 +230,53 @@ test('codex declares Friends as the settlement owner and passes packet grant fie
     assert.deepEqual(got, { ...passed(answer), scope: JSON.stringify(['friend', R, answer.isolation?.machine ?? M]) });
   }
 });
+
+// 旧宿主（Level 61–68）的 coda/agent-runtime@1 schema 不认 settlementOwner，整条 invalid_input 拒收；
+// 三家适配器都退回不带它发布，隔离运行时照常上线，普通借用不受影响。
+function legacySchema(coda) {
+  const put = coda.put.bind(coda), refused = [];
+  coda.put = async (ref, value) => {
+    if (ref.kind === kind && 'settlementOwner' in value.spec) {
+      refused.push(value.spec);
+      throw Object.assign(new Error('additionalProperties'), { code: 'invalid_input' });
+    }
+    return put(ref, value);
+  };
+  return refused;
+}
+for (const [plugin, agent] of [['claude', 'claude-sdk'], ['antigravity', 'antigravity']]) {
+  test(`${plugin} falls back to publishing without settlementOwner when an older host rejects it`, async t => {
+    const { registerRuntime } = await import(`../../plugins/${plugin}/isolated-runtime.mjs`);
+    const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin, agent } };
+    const host = createMockCoda({ plugin: { id: plugin }, records: [native], protocols: [protocol] });
+    const refused = legacySchema(host.coda);
+    const put = host.coda.put, catalog = Promise.withResolvers();
+    host.coda.put = async (ref, value) => {
+      const written = await put(ref, value);
+      if (value.spec.defaultModel === 'm') catalog.resolve();
+      return written;
+    };
+    const dispose = await registerRuntime(host.coda, { agent, title: plugin,
+      discoverCatalog: async () => ({ models: [{ id: 'm', title: 'M' }], defaultModel: 'm', efforts: [] }) });
+    t.after(async () => { await dispose(); await host.close(); });
+    await catalog.promise;
+    const [entry] = await host.coda.list(kind, { scope: 'local' });
+    assert.equal(entry.spec.nativeAgent, native.id);
+    assert.equal(entry.spec.defaultModel, 'm', '模型目录更新同样走降级发布');
+    assert.equal('settlementOwner' in entry.spec, false);
+    assert.equal(refused.length, 1, '拒收一次后不再带 settlementOwner 重试');
+  });
+}
+
+test('codex falls back to publishing without settlementOwner when an older host rejects it', async t => {
+  const { registerIsolated } = await import('../../plugins/codex/lib/isolated-runtime.mjs');
+  const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'codex', agent: 'codex' } };
+  const host = createMockCoda({ plugin: { id: 'codex', state: await mkdtemp(join(tmpdir(), 'codex-legacy-')) }, records: [native], protocols: [protocol] });
+  const refused = legacySchema(host.coda);
+  const stop = await registerIsolated(host.coda, { platform: 'darwin' });
+  t.after(async () => { await stop(); host.close(); await rm(host.coda.plugin.state, { recursive: true, force: true }); });
+  const [entry] = await host.coda.list(kind, { scope: 'local' });
+  assert.equal(entry.spec.nativeAgent, native.id);
+  assert.equal('settlementOwner' in entry.spec, false);
+  assert.equal(refused.length, 1);
+});

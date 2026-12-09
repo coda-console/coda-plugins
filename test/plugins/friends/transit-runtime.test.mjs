@@ -284,7 +284,7 @@ test('the lending projection marks grants lent through a transit runtime as role
 
 const transits = h => h.host.coda.list(RUNTIME, { scope: 'local' });
 
-test('the public name of a relayed packet is the upstream agent title: never the local label with the lender\'s device or friend name, and within 120 plain characters', async t => {
+test('the public name of a relayed packet is the upstream agent title: never the local label with the lender\'s device or friend name, and within 120 plain characters and 256 UTF-8 bytes', async t => {
   // 上游授权没写展示名：本机网关的 label 拼着上游设备名（agent-gateway 的「Agent 名 · 设备名」）。
   const h = await setup(t, { targets: [borrowedTarget({ label: 'Claude · 小王的 Studio' })] });
   assert.equal((await h.packets.self['packets.sources']()).sources[0].title, 'Claude · 小王的 Studio', '本机弹层照样认得借自谁');
@@ -298,14 +298,14 @@ test('the public name of a relayed packet is the upstream agent title: never the
   }
   assert.deepEqual([packet.agentName, answer.agentName, offer.label], ['Claude', 'Claude', 'Claude']);
 
-  // 上游给的标题 150 个字符、带控制与双向字符，本地 label 180 个字符：公开名称去掉那些字符、截到 120，目录照常发出。
+  // 上游给的标题 150 个汉字、带控制与双向字符，本地 label 180 个字符：公开名称去掉那些字符，在整字处截到 256 个 UTF-8 字节以内（85 个汉字），目录照常发出。
   const long = await setup(t, { targets: [borrowedTarget({ label: '长'.repeat(180), catalog: { ...borrowedTarget().catalog, title: `\u202e${'名'.repeat(150)}\n` } })] });
   const longPacket = await forward(long);
-  assert.equal(longPacket.agentName, '名'.repeat(120));
+  assert.equal(longPacket.agentName, '名'.repeat(85));
   const { grant } = await (await long.open('packet-claim', { packet: longPacket.packetId })).json();
   await long.lending.drainPackets();
   const longOffer = long.catalogFor(F1).body.agents.find(one => one.grant === grant);
-  assert.ok(agentLabelOk(longOffer.label) && [...longOffer.label].length === 120);
+  assert.ok(agentLabelOk(longOffer.label) && longOffer.label === '名'.repeat(85));
   assert.deepEqual(long.packetStore.outbox(), [], '目录发布一次就成，不会因超长反复失败');
 });
 

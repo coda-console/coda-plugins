@@ -10,7 +10,7 @@
   ],
   "type": "module",
   "engines": {
-    "coda": 60
+    "coda": 61
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -37,9 +37,10 @@
     "coda/agent@1": ["read"],
     "coda/agent-quota@1": ["read"],
     "coda/resource@1": ["read"],
-    "coda/usage@1": ["read", "executions", "settlement"]
+    "coda/usage@1": ["read", "executions"]
   },
   "optionalUses": {
+    "coda/usage@1": ["settlement"],
     "claude/friend-runtime@1": ["session"],
     "antigravity/friend-runtime@1": ["session"],
     "codex/friend-runtime@1": ["session"],
@@ -545,11 +546,14 @@
             }
           },
           "packet-claim": {
-            "description": "已互认的好友领一份本机发出的红包：按宿主核过的好友根身份限领一次，同一根身份重复领给回原来那份；应答 JSON 的 ok 为 false 时带 code（expired、exhausted、revoked、not_found、service_unavailable）。",
+            "description": "已互认的好友领一份本机发出的红包（issuer 是签名体里的正本机：正本在同空间别台的，入口单跳交给它）：按宿主核过的好友根身份限领一次，同一根身份重复领给回原来那份；应答 JSON 的 ok 为 false 时带 code（expired、exhausted、revoked、not_found、service_unavailable）。",
             "shape": "read",
             "input": {
               "type": "object",
-              "properties": { "packet": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"} },
+              "properties": {
+                "packet": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+                "issuer": {"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}
+              },
               "required": ["packet"],
               "additionalProperties": false
             }
@@ -612,7 +616,8 @@
       "friends/rpc-agents",
       "friends/rpc-agent-targets",
       "friends/session-read",
-      "friends/quota-packet"
+      "friends/quota-packet",
+      "friends/bridge-entry"
     ]
   },
   "license": "MIT",

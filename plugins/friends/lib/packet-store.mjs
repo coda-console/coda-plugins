@@ -131,7 +131,8 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
 
   // ---- 读 ----
 
-  const packetStatus = (row, at) => (row.status === 'active' && at >= row.expires_at ? 'expired' : row.status);
+  // 撤着的、撤完的照旧；领完的到期同样算过期（份额已按过期算，列表别一直显示已领完）。
+  const packetStatus = (row, at) => ((row.status === 'active' || row.status === 'exhausted') && at >= row.expires_at ? 'expired' : row.status);
   const packetView = row => row && {
     packetId: row.packet_id, issuerRoot: row.issuer_root, issuerMachine: row.issuer_machine, sourceKind: row.source_kind, sourceId: row.source_id,
     agentName: row.agent_name, perShareMicroUsd: row.per_share_micro_usd, shares: row.shares, remainingShares: row.remaining_shares,

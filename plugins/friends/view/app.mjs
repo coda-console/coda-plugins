@@ -1330,7 +1330,7 @@ function drawPacketList() {
 }
 
 // 领红包：客户端识别到分享码后带 { claimPacket: { requestId, code, source } } 打开好友页。确认前只验签预览、不写任何东西。
-let claim = null, pendingClaim = null;
+let claim = null, pendingClaim = null, previewSeq = 0;
 const claimBusy = () => openDialog === claimDialog && claim?.phase === 'busy';
 // 关掉时没领到的算取消；排着的下一张由 closeDialog 之后再换上。
 const claimDialog = makeDialog({ title: '领红包', close: '关闭', cancel: () => { if (!claimBusy()) closeDialog(); }, onClose: () => finishClaim(claim, 'cancelled') });
@@ -1356,12 +1356,24 @@ function flushClaim() {
   pendingClaim = null;
   // 前一张还开着、没点过领取：它算取消。
   if (openDialog === claimDialog) closeDialog();
-  const targets = claimTargets(), mine = claim = { requestId, code, phase: 'loading', preview: null, target: targets.length === 1 ? targets[0] : null, error: null, completed: false };
+  // 默认领到第一台在线的；都离线才退回第一台。
+  const targets = claimTargets(), mine = claim = { requestId, code, phase: 'loading', preview: null, target: targets.find(m => !m.offline) ?? targets[0] ?? null, error: null, completed: false };
   showDialog(claimDialog);
-  drawClaim();
   if (!targets.length) return Object.assign(mine, { phase: 'error', error: '这里没有建好身份的电脑，领不了红包：先在客户端「设置 › 身份」创建身份' }), drawClaim();
-  ask(targets[0], 'packets.preview', { code }, undefined, 15_000).then(preview => Object.assign(mine, { phase: 'ready', preview }),
-    e => Object.assign(mine, { phase: 'error', error: `这个红包读不出来：${e.message}` })).then(() => { if (claim === mine) drawClaim(); });
+  previewClaim(mine);
+}
+// 预览与好友关系都按此刻选中的那台读：换一台就重读。每次预览一个递增序号，只认最新那次的答复；已在领取或领完了的不再被预览改写
+// （A→B→A 切回同一台时，先发的那次晚到也不算）。
+function previewClaim(c) {
+  const seq = c.previewSeq = ++previewSeq;
+  Object.assign(c, { phase: 'loading', preview: null, error: null });
+  drawClaim();
+  ask(c.target, 'packets.preview', { code: c.code }, undefined, 15_000).then(preview => ({ phase: 'ready', preview }),
+    e => ({ phase: 'error', error: `这个红包读不出来：${e.message}` })).then(next => {
+    if (seq !== c.previewSeq || c.phase === 'busy' || c.phase === 'done') return;
+    Object.assign(c, next);
+    if (claim === c) drawClaim();
+  });
 }
 async function confirmClaim() {
   const c = claim;
@@ -1379,20 +1391,27 @@ async function confirmClaim() {
   if (claim === c) drawClaim();
   flushClaim();
 }
+const CLAIM_STATUS = { paused_audit: '已领取，这份额度当前因待核算暂停使用', expired: '这份之前领到的红包已过期，不能再用了',
+  revoked: '这份之前领到的红包已被收回，不能再用了', exhausted: '这份之前领到的红包额度已用完' };
 function drawClaim() {
   const c = claim;
   if (!c) return;
-  const { preview } = c, targets = claimTargets();
+  const { preview } = c, targets = claimTargets(), done = c.phase === 'done';
   claimDialog.heading.textContent = '领红包';
-  if (c.phase === 'loading' || c.phase === 'error') {
-    return fill(claimDialog.body, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'));
-  }
-  const expired = preview.expiresAt <= Date.now(), done = c.phase === 'done';
+  // 选中的那台离线或预览失败也留着选择器，好换到别的在线电脑。
   const choose = targets.length > 1 && !done ? h('div', { class: 'opts', role: 'radiogroup', 'aria-label': '领到哪台电脑' },
     h('span', { class: 'g-name' }, '领到哪台电脑'),
     targets.map(m => h('label', { class: `opt${c.target === m ? ' on' : ''}` },
-      h('input', { type: 'radio', name: 'claim-target', checked: c.target === m, disabled: c.phase === 'busy', onchange: () => { c.target = m; drawClaim(); } }),
-      h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, m.name))))) : null;
+      h('input', { type: 'radio', name: 'claim-target', checked: c.target === m, disabled: c.phase === 'busy',
+        onchange: () => { c.target = m; previewClaim(c); } }),
+      h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, m.name), m.offline ? h('span', { class: 'g-sub' }, '离线') : null)))) : null;
+  if (c.phase === 'loading' || c.phase === 'error') {
+    return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'), choose));
+  }
+  const expired = preview.expiresAt <= Date.now();
+  // 领到或查回的按正本此刻的状态说：只有 active 才说会出现在借入的 Agent 里；没给或不认识的状态只说查到了记录，不说能用。
+  const status = c.result?.status;
+  const said = Object.hasOwn(CLAIM_STATUS, status ?? '') ? CLAIM_STATUS[status] : '已查到这份领取记录，暂时读不出它现在能不能用';
   fill(claimDialog.body, h('div', { class: 'stack' },
     personView(preview.issuerRoot, memberTitles(members).get(preview.issuerRoot) ?? identityTitles([preview.issuerRoot]).get(preview.issuerRoot), h('div', { class: 'secondary' }, '发来的红包')),
     h('dl', { class: 'facts' }, ...fact('Agent', preview.agentName), ...fact('每份金额', usd(preview.perShareMicroUsd)), ...fact('份数', `共 ${preview.shares} 份，每人限领一份`),
@@ -1401,7 +1420,7 @@ function drawClaim() {
     expired && !done ? h('p', { class: 'warn-box' }, '红包已过期，领不了新的一份；之前领到过的可以查回来。') : null,
     choose,
     c.error ? h('p', { class: 'error', role: 'alert' }, c.error) : null,
-    done ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`)
+    done ? status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said)
       : h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: confirmClaim },
         c.phase === 'busy' ? '正在领取…' : expired ? '查询已领结果' : '领取'))));
 }

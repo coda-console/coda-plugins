@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { readFrames } from '@coda-console/protocol/frames';
-import { AGENT, BRIDGE, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { AGENT, BRIDGE, BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
@@ -40,7 +40,7 @@ const until = async (check, what = '条件') => {
 // 本机 Accord：本机没绑个人身份（作者就是机器钥匙 MK）；记录按 (作者, kind, id) 存最新版本，受众为空是撤回；本机的发布与撤回记在 calls。
 // `publishError` 给了就以它拒绝发布；`setFriends` 换掉好友表并告诉监听。
 function accordFake() {
-  const fake = { records: [], calls: [], listeners: new Set(), friends: structuredClone(FRIENDS) };
+  const fake = { records: [], calls: [], entries: [], listeners: new Set(), friends: structuredClone(FRIENDS) };
   const entry = () => ({ kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: MK }, status: { friends: structuredClone(fake.friends), certificate: null } });
   Object.assign(fake, {
     get: async () => entry(),
@@ -52,6 +52,8 @@ function accordFake() {
     call: async (ref, operation, input) => {
       assert.deepEqual([ref.kind, operation, input.signer, input.expectAuthor], [ACCORD, 'publish', 'machine', MK]);
       if (fake.publishError) throw fake.publishError;
+      // 好友桥入口另记（见 the bridge entry 用例），calls 只记目录。
+      if (input.kind === KIND_BRIDGE_ENTRY) return (fake.entries.push(structuredClone(input)), { author: MK, kind: input.kind, id: input.id, version: fake.entries.length, audience: input.audience });
       fake.calls.push(structuredClone(input));
       const at = fake.records.findIndex(r => r.author === MK && r.kind === input.kind && r.id === input.id), version = (at < 0 ? 0 : fake.records[at].version) + 1;
       if (at >= 0) fake.records.splice(at, 1);
@@ -104,12 +106,12 @@ function lendingFake(store) {
 
 // `streamError` 给了，登记那条桥流时以它失败（桥没就绪）；`watchErrors` 是前几次订阅 Agent 记录各以什么失败。定时兜底由测试经 `tick` 推。
 // `platform` 是出借端的系统（默认 darwin，同 macOS 上的原行为；Linux 的用例传 linux）。
-async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null, noAgyRuntime = false, isolated, clock, records = [], remoteAgents = [] } = {}) {
+async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin', runtime = null, noAgyRuntime = false, isolated, clock, records = [], remoteAgents = [], publishError } = {}) {
   if (!dir) {
     dir = await mkdtemp(join(tmpdir(), 'friends-lending-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
   }
-  const accord = accordFake(), agents = new Map([[CLAUDE, agentRecord(CLAUDE, claudeSpec())], [PRIMARY, agentRecord(PRIMARY, primarySpec())], [AGY, agentRecord(AGY, antigravitySpec())], [CODEX,agentRecord(CODEX, { ...primarySpec(), agent: 'codex', title: 'Codex', plugin: 'codex' })], ...remoteAgents.map(record => [record.id, record])]);
+  const accord = Object.assign(accordFake(), { publishError }), agents = new Map([[CLAUDE, agentRecord(CLAUDE, claudeSpec())], [PRIMARY, agentRecord(PRIMARY, primarySpec())], [AGY, agentRecord(AGY, antigravitySpec())], [CODEX,agentRecord(CODEX, { ...primarySpec(), agent: 'codex', title: 'Codex', plugin: 'codex' })], ...remoteAgents.map(record => [record.id, record])]);
   const store = createRpcStore(dir), lend = lendingFake(store), host = createMockCoda({
     plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols }, records: [...(isolated ? [isolated] : []), ...records],
   });
@@ -198,7 +200,42 @@ test('the bridge protocol is valid, exposes its friend streams and only reads co
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read']);
   assert.equal(manifest.contributes.agentWorkspaceDriver, undefined);
-  assert.equal(manifest.engines.coda, 60);
+  assert.equal(manifest.engines.coda, 61);
+});
+
+// 好友桥入口：不论有没有 Agent 授权，启动就以机器钥匙公开发 { v: 1, holder, bridge }，互认好友据此找到本机的桥（领红包）；
+// 不往旧的定向目录里塞空的 agents。好友表变了再核一次，内容没变不重发，上次没发出去的这时补上。
+test('the bridge entry is published at start with no grant at all, public and machine-signed; a friend table update republishes only when it was not sent', async t => {
+  const h = await setup(t);
+  await until(() => h.accord.entries.length === 1, '启动时发出桥入口');
+  assert.deepEqual(h.accord.entries, [{ kind: KIND_BRIDGE_ENTRY, id: BRIDGE_ENTRY_ID, body: { v: 1, holder: MK, bridge: h.bridge.id }, audience: ['public'],
+    signer: 'machine', expectAuthor: MK }]);
+  assert.deepEqual(h.accord.calls, [], '零授权不发任何目录');
+  await h.accord.setFriends([...FRIENDS, { node: 'n9', scope: 'tailnet/x', author: key('9'), bound: true, machine: key('8'), certified: true }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.accord.entries.length, 1, '内容没变不重发');
+  assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_BRIDGE_ENTRY), '机器钥匙直签要保留这个种类');
+
+  const failed = await setup(t, { publishError: Object.assign(new Error('Accord 暂时不在'), { code: 'service_unavailable' }) });
+  await until(() => failed.errors.some(e => e.code === 'service_unavailable'), '启动时发不出去记下错误');
+  assert.deepEqual(failed.accord.entries, []);
+  delete failed.accord.publishError;
+  await failed.accord.setFriends(FRIENDS);
+  await until(() => failed.accord.entries.length === 1, '好友表更新时补发');
+});
+
+// 启动时桥入口遇到临时错误、此后好友表一直不变：定时兜底补发，发成了就不再重发。
+test('a bridge entry the start failed to publish is published by the next tick while the friend table stays the same', async t => {
+  const h = await setup(t, { publishError: Object.assign(new Error('Accord 暂时不在'), { code: 'service_unavailable' }) });
+  await until(() => h.errors.some(e => e.code === 'service_unavailable'), '启动时发不出去记下错误');
+  assert.deepEqual(h.accord.entries, []);
+  delete h.accord.publishError;
+  await h.tick();
+  await until(() => h.accord.entries.length === 1, '定时兜底补发桥入口');
+  assert.deepEqual(h.accord.entries[0].body, { v: 1, holder: MK, bridge: h.bridge.id });
+  await h.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.accord.entries.length, 1, '发成了就不再重发');
 });
 
 test('Agent grants go only to a certified friend root: the machine forms are refused as invalid input, nothing is written for a refusal', async t => {

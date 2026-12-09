@@ -64,6 +64,17 @@ test('one root identity gets one share however many devices claim, and the last 
   assert.deepEqual(store.outbox().map(item => [item.kind, item.subjectRoot]), [['catalog', ROOTS[0]], ['catalog', results.find(one => one.status === 'fulfilled').value.grant.granteeRoot]]);
 });
 
+test('a packet that ran out shows exhausted until it expires, then expired like its shares; a revoked one stays revoked', async t => {
+  const { store, clock } = await open(t, { shares: 1 });
+  const { grant } = claim(store, ROOTS[0]);
+  assert.equal(store.packet(PACKET).status, 'exhausted');
+  clock.at = 1_000 + HOUR;
+  assert.deepEqual([store.packet(PACKET).status, store.grant(grant.grantId).status], ['expired', 'expired'], '领完的到期也是已过期');
+  assert.deepEqual(store.packets().map(one => one.status), ['expired'], '发包列表同样');
+  store.revokePacket(PACKET);
+  assert.notEqual(store.packet(PACKET).status, 'expired', '收回的不改成已过期');
+});
+
 test('a second connection on the same file (another process) sees the taken last share inside its own write transaction', async t => {
   const { dir, store, clock } = await open(t, { shares: 1 });
   const other = openPacketStore(dir, { now: () => clock.at });

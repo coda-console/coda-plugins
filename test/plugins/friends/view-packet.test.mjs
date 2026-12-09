@@ -17,16 +17,17 @@ const claimDialog = page => scrims(page).at(-1), packetsDialog = page => scrims(
 const buttonIn = (page, node, label) => page.all(n => n.tag === 'button' && n.textContent === label, node)[0];
 const sentOf = (log, type) => log.sent.filter(s => s.msg.type === type);
 
-async function open(t, { args, machines = [A], answers = {} } = {}) {
+async function open(t, { args, machines = [A], answers = {}, offline = [] } = {}) {
   const holder = {}, log = { sent: [], completed: [], context: null };
-  const replies = { 'packets.preview': () => PREVIEW, 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: true }), 'packets.sources': () => ({ sources: [{ kind: 'native', id: AGENT, title: 'Claude' },
+  const replies = { 'packets.preview': () => PREVIEW, 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: true, status: 'active' }), 'packets.sources': () => ({ sources: [{ kind: 'native', id: AGENT, title: 'Claude' },
       { kind: 'borrowed', id: BORROWED, title: '小王的 Claude', friendName: '小王' },
       { kind: 'borrowed', id: LOOPED, title: '绕回来的', friendName: '小李', problem: '会成环' }] }),
     'packets.list': () => ({ packets: [] }), 'packets.estimate': () => ({ estimatedRemainingMicroUsd: 42_000_000, ceilingUsd: 50, hint: '按近 2 周估算约 $42.00（仅供参考）' }),
     'packets.issue': msg => ({ packetId: 'p2', agentName: 'Claude', perShareMicroUsd: msg.perShareMicroUsd, shares: msg.shares, remainingShares: msg.shares, status: 'active',
       expiresAt: Date.now() + msg.days * 86_400_000, code: 'coda-packet-v1:issued.sig' }), ...answers };
   const coda = {
-    machine: machines[0], machines, args, getState: () => ({}), setState() {}, toolbar: async () => {}, header: async () => {}, async list() { return []; },
+    machine: machines[0], machines, args, getState: () => ({}), setState() {}, toolbar: async () => {}, header: async () => {},
+    async list(kind) { return kind === 'coda/machine@1' ? offline.map(id => ({ id, status: { offline: true } })) : []; },
     on(type, fn) { if (type === 'context') log.context = fn; },
     async completePacketClaim(input) { log.completed.push(input); },
     async copy(text) { log.copied = text; },
@@ -102,22 +103,59 @@ test('a failed claim keeps the dialog open with the reason and can still be canc
   assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'cancelled' }]);
 });
 
-test('with several machines the user must pick which one receives the packet: nothing is chosen by default', async t => {
+const radiosIn = (page, dialog) => page.all(n => n.tag === 'input' && n.attrs.type === 'radio', dialog);
+test('with several machines the first online one is chosen and previewed; switching re-previews on the newly chosen one, which then receives the packet', async t => {
   const { page, log } = await open(t, { machines: [A, B], args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } } });
   const dialog = claimDialog(page);
-  const radios = page.all(n => n.tag === 'input' && n.attrs.type === 'radio', dialog);
+  const radios = radiosIn(page, dialog);
   assert.equal(radios.length, 2);
-  assert.ok(radios.every(n => !('checked' in n.attrs)), '不默选');
-  assert.equal(buttonIn(page, dialog, '领取').attrs.disabled, '', '没选之前不能领');
-  buttonIn(page, dialog, '领取').fire('click');
+  assert.deepEqual(radios.map(n => 'checked' in n.attrs), [true, false], '默选第一台在线的');
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.machine), ['a']);
+  radios[1].fire('change');
   await flush();
-  assert.deepEqual(writes(log), []);
-  page.all(n => n.tag === 'input' && n.attrs.type === 'radio', dialog)[1].fire('change');
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.machine), ['a', 'b'], '换一台就用它重读预览');
   assert.equal(buttonIn(page, dialog, '领取').attrs.disabled, undefined);
   buttonIn(page, dialog, '领取').fire('click');
   await flush();
   assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['b']);
   assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
+});
+
+test('with the first machine offline, the online second one is chosen; a failed preview on the offline one keeps the picker, and the friend hint follows the chosen machine', async t => {
+  // a 离线、与发包人不是好友（预览也读不到）；b 在线且互认。
+  const preview = msg => (msg.machine === 'a' ? Promise.reject(new Error('模块没有回应')) : PREVIEW);
+  const { page, log } = await open(t, { machines: [A, B], offline: ['a'], args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.preview': msg => preview({ machine: sentOf(log, 'packets.preview').find(s => s.msg.rid === msg.rid).machine }) } });
+  const dialog = claimDialog(page);
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'checked' in n.attrs), [false, true], '默选在线的第二台');
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.machine), ['b']);
+  assert.ok(dialog.textContent.includes('离线'), '离线的那台标出离线');
+  assert.ok(!dialog.textContent.includes('还不是你的好友'));
+  // 换到离线的第一台：预览失败，选择器还在。
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  assert.ok(dialog.textContent.includes('这个红包读不出来'));
+  assert.equal(buttonIn(page, dialog, '领取'), undefined, '预览失败不能领');
+  assert.equal(radiosIn(page, dialog).length, 2, '预览失败也留着选择器');
+  // 换回在线的第二台：重读预览与好友关系，然后领到它。
+  radiosIn(page, dialog)[1].fire('change');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.machine), ['b', 'a', 'b']);
+  assert.ok(!dialog.textContent.includes('读不出来') && !dialog.textContent.includes('还不是你的好友'));
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['b']);
+  assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
+});
+
+test('the friend hint comes from the machine actually chosen: switching to one that is not the issuer\'s friend says so', async t => {
+  const { page, log } = await open(t, { machines: [A, B], args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.preview': msg => ({ ...PREVIEW, friend: sentOf(log, 'packets.preview').find(s => s.msg.rid === msg.rid).machine === 'a' }) } });
+  const dialog = claimDialog(page);
+  assert.ok(!dialog.textContent.includes('还不是你的好友'));
+  radiosIn(page, dialog)[1].fire('change');
+  await flush();
+  assert.ok(dialog.textContent.includes('还不是你的好友'));
 });
 
 test('issuing a packet: this machine\'s own and borrowed agents are offered, the total snaps to whole cents per share, and the code is shown with a QR code', async t => {
@@ -203,6 +241,60 @@ test('if the in-flight claim fails, the queued packet waits until the user close
   assert.deepEqual(log.completed, [{ requestId: 'first', outcome: 'cancelled' }]);
   assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE, 'coda-packet-v1:second.sig']);
   assert.equal(dialog.hidden, false);
+});
+
+// 只有 active 才说会出现在借入的 Agent 里：待核算暂停、过期、收回、用完各说各的；没给或不认识的状态只说查到了记录。
+for (const [status, text] of [['expired', '这份之前领到的红包已过期'], ['revoked', '这份之前领到的红包已被收回'], ['exhausted', '这份之前领到的红包额度已用完'],
+  ['paused_audit', '当前因待核算暂停使用'], [undefined, '暂时读不出它现在能不能用'], ['frozen', '暂时读不出它现在能不能用']]) {
+  test(`a share claimed before that is now ${status ?? 'without a status'} says so after the lookup, never that it will show up among borrowed agents`, async t => {
+    const { page } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+      answers: { 'packets.preview': () => ({ ...PREVIEW, expiresAt: Date.now() - 1000 }),
+        'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: false, ...(status === undefined ? {} : { status }) }) } });
+    const dialog = claimDialog(page);
+    buttonIn(page, dialog, '查询已领结果').fire('click');
+    await flush();
+    assert.ok(dialog.textContent.includes(text), dialog.textContent);
+    assert.ok(!dialog.textContent.includes('借入的 Agent'));
+  });
+}
+
+// 预览序号：A→B→A 切机，先发的两次预览晚到都不算；已点了领取，旧预览晚到也不冲掉领取中与按钮禁用。
+test('switching A→B→A drops late previews from earlier requests, even one that arrives while the claim is being submitted', async t => {
+  const previews = [], claims = [];
+  const { page, log } = await open(t, { machines: [A, B], args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.preview': () => new Promise(resolve => previews.push(resolve)), 'packets.claim': () => new Promise(resolve => claims.push(resolve)) } });
+  await flush();
+  const dialog = claimDialog(page);
+  radiosIn(page, dialog)[1].fire('change');
+  await flush();
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.machine), ['a', 'b', 'a']);
+  previews[2](PREVIEW);
+  await flush();
+  assert.equal(buttonIn(page, dialog, '领取').attrs.disabled, undefined, '最新一次（A）到了就能领');
+  previews[1]({ ...PREVIEW, friend: false });
+  await flush();
+  assert.ok(!dialog.textContent.includes('还不是你的好友'), 'B 那次晚到不算');
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  previews[0]({ ...PREVIEW, friend: false });
+  await flush();
+  assert.equal(buttonIn(page, dialog, '正在领取…').attrs.disabled, '', '领取中不被第一次 A 的晚到答复冲掉');
+  assert.ok(!dialog.textContent.includes('还不是你的好友'));
+  claims[0]({ packetId: 'p1', grant: 'g1', created: true, status: 'active' });
+  await flush();
+  assert.ok(dialog.textContent.includes('稍后会出现在 TA 的「借入的 Agent」里'));
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a']);
+  assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
+});
+test('a share looked up again that is still active says it will show up among borrowed agents', async t => {
+  const { page } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: false, status: 'active' }) } });
+  const dialog = claimDialog(page);
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('稍后会出现在 TA 的「借入的 Agent」里'));
 });
 
 test('an expired packet still lets the user ask the issuer for a share already claimed', async t => {

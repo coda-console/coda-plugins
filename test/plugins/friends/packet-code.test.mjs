@@ -5,6 +5,7 @@ import { createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto'
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { PACKET_KIND, canonicalize, decodePacketCode, encodePacketCode, packetBodyProblem, verifyPacketRecord } from '../../../plugins/friends/lib/packet-code.mjs';
+import { publicAgentName } from '../../../plugins/friends/lib/packets.mjs';
 
 const vectors = JSON.parse(await readFile(new URL('../../../node_modules/@coda-console/protocol/vectors/jcs.json', import.meta.url), 'utf8'));
 const SPKI = Buffer.from('302a300506032b6570032100', 'hex');
@@ -130,4 +131,30 @@ test('a valid code whose payload gains a UTF-8 BOM, signature kept, is rejected 
   const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(head, 'base64url')]).toString('base64url');
   assert.throws(() => decodePacketCode(`coda-packet-v1:${bom}.${tail}`), { code: 'invalid_input', message: /规范 JCS/ });
   assert.equal(await verifyPacketRecord(host, decodePacketCode(code)), MACHINE.author, '原码照常');
+});
+
+// 跨端：客户端 QuotaPacketCode.swift 按 UTF-8 字节限文本字段（1...256），定向目录 label 限 120 个码点；发包前的公开名称取两者的交集，
+// 解码时超过 256 字节的畸形载荷明确拒绝，不把客户端会拒的码当合格。
+test('a multi-byte agent name is clipped on whole code points to at most 256 UTF-8 bytes and 120 code points; longer fields are rejected on decode', () => {
+  const name = publicAgentName('汉'.repeat(90), 'claude');
+  assert.equal(Buffer.byteLength('汉'.repeat(90)), 270);
+  assert.equal(name, '汉'.repeat(85));
+  assert.ok(Buffer.byteLength(name) <= 256 && [...name].length <= 120);
+  assert.equal(packetBodyProblem(body({ agentName: name })), null);
+  // 四字节字符（emoji）不切半个：64 个正好 256 字节，第 65 个整个不要。
+  assert.equal(publicAgentName('😀'.repeat(70), 'x'), '😀'.repeat(64));
+  // 单字节的仍按 120 个码点截。
+  assert.equal(publicAgentName('a'.repeat(150), 'x'), 'a'.repeat(120));
+  // 截完为空退回 Agent 程序 ID，同样受两道上限。
+  assert.equal(publicAgentName('‮', '汉'.repeat(90)), '汉'.repeat(85));
+
+  for (const [more, why] of [[{ agentName: '汉'.repeat(86) }, 'agentName 258 字节'], [{ agentName: 'a'.repeat(121) }, 'agentName 121 个码点'],
+    [{ entryHint: '汉'.repeat(86) }, 'entryHint 258 字节']]) {
+    assert.notEqual(packetBodyProblem(body(more)), null, why);
+    const record = signed();
+    const { sig, ...unsigned } = record;
+    const payload = Buffer.from(canonicalize({ ...unsigned, body: { ...unsigned.body, ...more } })).toString('base64url');
+    assert.throws(() => decodePacketCode(`coda-packet-v1:${payload}.${Buffer.from(sig, 'hex').toString('base64url')}`), { code: 'invalid_input' }, `解码拒绝：${why}`);
+  }
+  assert.equal(packetBodyProblem(body({ entryHint: '汉'.repeat(85) })), null, 'entryHint 255 字节合格');
 });
