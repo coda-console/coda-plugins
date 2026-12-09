@@ -1,0 +1,153 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Agent 预填一条模型来源的配置，弹确认卡请用户核对（可微调名称、地址、型号）并在卡上填 API Key，确认后写入指定持有机。
+     API Key 只在用户卡片的密文字段里：含 coda:fields 的卡片只有用户能答，Key 由 Coda 写成 0600 临时文件，只把路径交给 source-save 读完即删，不进对话、输出与日志。
+     终态：saved（已保存，effects=applied）、failed（确定没写，effects=none）、unknown（结果未知，effects=unknown，先用 list-sources（带 holder）核对目标机状态，必要时到持有机管理页核对实际配置，不要盲目重试）、
+     invalid（入参或目标机不通过，未弹卡，effects=none）、declined / declined-noted（用户拒绝，可带理由，effects=none）。 -->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/model-router" id="save-source-definitions">
+  <process id="save-source" name="配置模型来源" isExecutable="true" coda:inline="true" coda:title="{{if check.title != null and check.title != &quot;&quot; then check.title else &quot;配置模型来源&quot;}}">
+    <extensionElements>
+      <coda:input name="id" required="true" description="来源标识：1–64 位字母、数字、- 或 _，单机大小写不敏感唯一；更新已有来源就写它的 id" />
+      <coda:input name="reason" required="true" description="一行说明为什么要配置这个来源，显示在卡片顶部" />
+      <coda:input name="holder" default="" description="目标持有机的名称或机器 ID（先用 list-sources 确认）；留空为本机" />
+      <coda:input name="name" default="" description="显示名称；新建必填，更新留空保留原值" />
+      <coda:input name="protocol" default="" description="openai-completions、openai-responses、anthropic-messages、google-gemini、decisions、system-one 之一；新建必填，更新留空保留原值" />
+      <coda:input name="baseUrl" default="" description="上游接口地址（http/https，不带用户名密码、查询串与片段）；新建必填，更新留空保留原值" />
+      <coda:input name="authMode" default="" description="default、bearer、header、none；新建留空为 default，更新留空保留原值" />
+      <coda:input name="authHeader" default="" description="仅 authMode 为 header 时必填，是放 API Key 的头名；更新留空保留原值，把 authMode 改离 header 时自动清除" />
+      <coda:input name="models" default="" description="静态型号：JSON 字符串数组，或逗号、换行分隔文本；新建留空为空列表（由持有机去问上游），更新留空保留原值，写 [] 清空" />
+      <coda:input name="capabilities" default="" description="JSON 字符串数组，取 text、structured、vision、decision；新建留空取协议默认，更新留空一律保留原值（换协议也不改）" />
+      <coda:input name="headers" default="" description="额外普通请求头的 JSON 对象文本，不许放凭据头与传输头；新建留空为 {}，更新留空保留原值" />
+      <coda:input name="extraBody" default="" description="额外顶层默认请求体的 JSON 对象文本；新建留空为 {}，更新留空保留原值" />
+      <coda:input name="enabled" default="" description="留空（新建启用、更新保留原值）、true 或 false" />
+      <coda:input name="clearApiKey" type="boolean" default="false" description="更新已有来源时清除现有 API Key；新建来源传 true 会被拒绝" />
+      <coda:input name="createOnly" type="boolean" default="false" description="只新建：目标机上已有同 id 就拒绝，不弹卡" />
+    </extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-check" sourceRef="start" targetRef="check" />
+
+    <!-- 校验不过也以 0 结束，只写 ok=false 与原因，不弹卡。 -->
+    <scriptTask id="check" name="核对来源配置" scriptFormat="bash" coda:checkout="false" coda:timeout="1">
+      <extensionElements>
+        <coda:env name="PAYLOAD" value="={ id: inputs.id, reason: inputs.reason, holder: inputs.holder, name: inputs.name, protocol: inputs.protocol, baseUrl: inputs.baseUrl, authMode: inputs.authMode, authHeader: inputs.authHeader, models: inputs.models, capabilities: inputs.capabilities, headers: inputs.headers, extraBody: inputs.extraBody, enabled: inputs.enabled, clearApiKey: inputs.clearApiKey, createOnly: inputs.createOnly }" />
+        <coda:output name="ok" />
+        <coda:output name="error" />
+        <coda:output name="askKey" />
+        <coda:output name="title" />
+        <coda:output name="reason" />
+        <coda:output name="fields" />
+        <coda:output name="plan" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/save-source-check.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="checked" sourceRef="check" targetRef="gate" />
+    <!-- 宿主把步骤输出的 "true"/"false" 转成布尔值；没通过（含任何意外）走默认流到 invalid。 -->
+    <exclusiveGateway id="gate" default="to-invalid" />
+    <sequenceFlow id="to-ask" sourceRef="gate" targetRef="ask"><conditionExpression xsi:type="tFormalExpression">=check.ok = true and check.askKey = true</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-ask-no-key" sourceRef="gate" targetRef="ask-no-key"><conditionExpression xsi:type="tFormalExpression">=check.ok = true and check.askKey = false</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-invalid" sourceRef="gate" targetRef="invalid" />
+
+    <!-- 卡片字段由 check 构造（coda:fields），所以只有用户能答；需要 Key 与不需要 Key 的卡片字段不同，保存按钮提交的字段分开写。 -->
+    <userTask id="ask" name="=check.title" coda:assignee="user" coda:status="等你核对并填写来源配置">
+      <documentation>=check.reason</documentation>
+      <extensionElements>
+        <coda:fields value="=check.fields" />
+        <coda:choice id="save" name="保存" primary="true" fields="name,baseUrl,models,apiKey" />
+        <coda:choice id="decline" name="拒绝" fields="note" />
+      </extensionElements>
+    </userTask>
+    <userTask id="ask-no-key" name="=check.title" coda:assignee="user" coda:status="等你核对来源配置">
+      <documentation>=check.reason</documentation>
+      <extensionElements>
+        <coda:fields value="=check.fields" />
+        <coda:choice id="save" name="保存" primary="true" fields="name,baseUrl,models" />
+        <coda:choice id="decline" name="拒绝" fields="note" />
+      </extensionElements>
+    </userTask>
+    <sequenceFlow id="asked" sourceRef="ask" targetRef="answered" />
+    <sequenceFlow id="asked-no-key" sourceRef="ask-no-key" targetRef="answered-no-key" />
+    <exclusiveGateway id="answered" default="not-saved" />
+    <sequenceFlow id="to-apply" sourceRef="answered" targetRef="apply"><conditionExpression xsi:type="tFormalExpression">=ask.chose.save</conditionExpression></sequenceFlow>
+    <sequenceFlow id="not-saved" sourceRef="answered" targetRef="noted" />
+    <exclusiveGateway id="answered-no-key" default="not-saved-no-key" />
+    <sequenceFlow id="to-apply-no-key" sourceRef="answered-no-key" targetRef="apply"><conditionExpression xsi:type="tFormalExpression">=ask-no-key.chose.save</conditionExpression></sequenceFlow>
+    <sequenceFlow id="not-saved-no-key" sourceRef="answered-no-key" targetRef="noted" />
+
+    <scriptTask id="apply" name="保存来源" scriptFormat="bash" coda:checkout="false" coda:timeout="2">
+      <extensionElements>
+        <coda:env name="PLAN" value="=check.plan" />
+        <coda:env name="CARD_VALUES" value="=if ask.chose.save then ask.values else ask-no-key.values" />
+        <coda:env name="API_KEY_FILE" value="=if ask.chose.save then ask.secrets.apiKey else &quot;&quot;" />
+        <coda:output name="result" />
+        <coda:output name="effects" />
+        <coda:output name="created" />
+        <coda:output name="source" />
+        <coda:output name="reason" />
+        <coda:output name="message" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/save-source-apply.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="applied" sourceRef="apply" targetRef="result" />
+    <exclusiveGateway id="result" default="to-unknown" />
+    <sequenceFlow id="to-saved" sourceRef="result" targetRef="saved"><conditionExpression xsi:type="tFormalExpression">=apply.result = "saved"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-failed" sourceRef="result" targetRef="failed"><conditionExpression xsi:type="tFormalExpression">=apply.result = "failed"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-unknown" sourceRef="result" targetRef="unknown" />
+
+    <exclusiveGateway id="noted" default="to-declined" />
+    <sequenceFlow id="to-declined-noted" sourceRef="noted" targetRef="declined-noted"><conditionExpression xsi:type="tFormalExpression">=(if ask.chose.decline then ask.values.note else ask-no-key.values.note) != ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-declined" sourceRef="noted" targetRef="declined" />
+
+    <endEvent id="saved" name="已保存" coda:status="来源已保存">
+      <extensionElements>
+        <coda:output name="result" value="=apply.result" />
+        <coda:output name="effects" value="=apply.effects" />
+        <coda:output name="created" value="=apply.created" />
+        <coda:output name="source" value="=apply.source" />
+        <coda:output name="reason" value="=apply.reason" />
+        <coda:output name="message" value="=apply.message" />
+      </extensionElements>
+    </endEvent>
+    <endEvent id="failed" name="没有保存" coda:status="来源没有保存">
+      <extensionElements>
+        <coda:output name="result" value="=apply.result" />
+        <coda:output name="effects" value="=apply.effects" />
+        <coda:output name="created" value="=apply.created" />
+        <coda:output name="source" value="=apply.source" />
+        <coda:output name="reason" value="=apply.reason" />
+        <coda:output name="message" value="=apply.message" />
+      </extensionElements>
+    </endEvent>
+    <endEvent id="unknown" name="结果未知" coda:status="保存结果未知">
+      <extensionElements>
+        <coda:output name="result" value="=apply.result" />
+        <coda:output name="effects" value="=apply.effects" />
+        <coda:output name="created" value="=apply.created" />
+        <coda:output name="source" value="=apply.source" />
+        <coda:output name="reason" value="=apply.reason" />
+        <coda:output name="message" value="=apply.message" />
+      </extensionElements>
+    </endEvent>
+    <endEvent id="invalid" name="未弹卡" coda:status="没有通过核对，未弹卡">
+      <extensionElements>
+        <coda:output name="result" value="invalid" />
+        <coda:output name="effects" value="none" />
+        <coda:output name="reason" value="=check.error" />
+        <coda:output name="message" value="没有弹卡，什么也没写：{{check.error}}。按原因修正入参后再调 save-source。" />
+      </extensionElements>
+    </endEvent>
+    <endEvent id="declined-noted" name="用户拒绝" coda:status="用户拒绝保存">
+      <extensionElements>
+        <coda:output name="result" value="declined" />
+        <coda:output name="effects" value="none" />
+        <coda:output name="note" value="=if ask.chose.decline then ask.values.note else ask-no-key.values.note" />
+        <coda:output name="message" value="用户拒绝了保存，什么也没写。理由：{{if ask.chose.decline then ask.values.note else ask-no-key.values.note}}。不要再次请求，除非用户另有说明。" />
+      </extensionElements>
+    </endEvent>
+    <endEvent id="declined" name="用户拒绝" coda:status="用户拒绝保存">
+      <extensionElements>
+        <coda:output name="result" value="declined" />
+        <coda:output name="effects" value="none" />
+        <coda:output name="message" value="用户拒绝了保存，什么也没写，也没说明理由。不要再次请求，除非用户另有说明。" />
+      </extensionElements>
+    </endEvent>
+  </process>
+</definitions>

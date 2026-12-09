@@ -573,3 +573,74 @@ test('source-admin expectedRevision：过期表单 409，最新配置与 Key 完
   assert.deepEqual((await h.admin('/sources')).body.sources, []);
   assert.equal(existsSync(keyFile), false);
 });
+
+test('SourceStore：删除后同 id 重建从已删的最高版本往上续（重启后同样），旧确认卡 409，其他新 id 仍从 v1 起步', t => {
+  const dir = tempDir(t), file = join(dir, 'sources.json');
+  let store = new SourceStore(dir);
+  store.save(base(), { apiKeyAction: 'set', apiKey: 'one' });
+  store.save(base({ name: '二' }));
+  assert.equal(store.delete('main').configRevision, 2);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).retired, { main: 2 });
+  assert.equal(store.save(base({ id: 'other' })).configRevision, 1);
+  assert.throws(() => store.save(base({ name: '旧卡' }), { expectedRevision: 1, apiKeyAction: 'set', apiKey: 'old' }), error => error.status === 409);
+  const rebuilt = store.save(base({ id: 'MAIN2' }));
+  assert.equal(rebuilt.configRevision, 1);
+  assert.equal(store.save(base({ name: '新' }), { createOnly: true, apiKeyAction: 'set', apiKey: 'two' }).configRevision, 3);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).retired, undefined);   // 水位随重建清掉，文件保持整洁
+  assert.throws(() => store.save(base({ name: '旧卡' }), { expectedRevision: 1, apiKeyAction: 'set', apiKey: 'old' }), error => error.status === 409);
+  assert.deepEqual([store.toPublicRecord('main').name, store.readSecret('main')], ['新', 'two']);
+  // 重启：删除后水位随文件保留，重建继续往上
+  assert.equal(store.delete('main').configRevision, 3);
+  store = new SourceStore(dir);
+  store.load();
+  assert.equal(store.save(base(), { createOnly: true }).configRevision, 4);
+  store.delete('main');
+  store = new SourceStore(dir);
+  store.load();
+  assert.equal(store.save(base({ id: 'Main' })).configRevision, 5);   // 大小写不同的写法共用一个水位
+});
+
+test('SourceStore：版本号到安全整数上限时拒绝保存，不写 Key 也不落盘', t => {
+  const dir = tempDir(t), file = join(dir, 'sources.json');
+  writeFileSync(file, JSON.stringify({ version: 1, sources: {}, retired: { main: Number.MAX_SAFE_INTEGER } }));
+  const store = new SourceStore(dir);
+  store.load();
+  const before = readFileSync(file, 'utf8');
+  assert.throws(() => store.save(base(), { apiKeyAction: 'set', apiKey: 'one' }), error => error instanceof TypeError && /版本号已达上限/.test(error.message));
+  assert.deepEqual([readFileSync(file, 'utf8'), existsSync(join(dir, 'source-secrets')), store.has('main')], [before, false, false]);
+});
+
+test('SourceStore.load：retired 向后兼容，非法键与非正整数被忽略；水位写不进盘时内存不变', t => {
+  const dir = tempDir(t), file = join(dir, 'sources.json');
+  writeFileSync(file, JSON.stringify({ version: 1, sources: {}, retired: { gone: 4, Bad: 2, 'a b': 3, zero: 0, frac: 1.5, text: '2', nil: null } }));
+  const store = new SourceStore(dir);
+  store.load();
+  assert.deepEqual([...store.retired], [['gone', 4]]);
+  assert.equal(store.save(base({ id: 'gone' })).configRevision, 5);
+  const legacy = tempDir(t);
+  writeFileSync(join(legacy, 'sources.json'), JSON.stringify({ version: 1, sources: {} }));
+  const old = new SourceStore(legacy);
+  old.load();
+  assert.equal(old.retired.size, 0);
+  assert.equal(old.save(base()).configRevision, 1);
+  mkdirSync(join(dir, 'sources.json.tmp'));
+  assert.throws(() => store.delete('gone'));
+  assert.deepEqual([store.has('gone'), [...store.retired]], [true, []]);
+});
+
+test('SourceStore：文件系统错误只留错误码，不带路径（写密文、写配置、删密文）', t => {
+  const dir = tempDir(t), store = new SourceStore(dir), secrets = join(dir, 'source-secrets');
+  store.save(base(), { apiKeyAction: 'set', apiKey: 'one' });
+  const messageOf = work => { try { work(); } catch (error) { return error.message; } assert.fail('应当抛出'); };
+  mkdirSync(join(secrets, 'main.key.tmp'));
+  assert.equal(messageOf(() => store.save(base(), { apiKeyAction: 'set', apiKey: 'two' })), '写入本地 API Key 失败（EISDIR）');
+  rmSync(join(secrets, 'main.key.tmp'), { recursive: true });
+  mkdirSync(join(dir, 'sources.json.tmp'));
+  assert.equal(messageOf(() => store.save(base({ name: 'x' }))), '写入本地来源配置失败（EISDIR）');
+  rmSync(join(dir, 'sources.json.tmp'), { recursive: true });
+  rmSync(join(secrets, 'main.key'));
+  mkdirSync(join(secrets, 'main.key', 'x'), { recursive: true });
+  const message = messageOf(() => store.delete('main'));
+  assert.match(message, /^删除本地 API Key 失败（[A-Z_]+）$/);
+  assert.equal(message.includes(dir), false);
+});
