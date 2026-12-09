@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startAccountBridge } from '../../../plugins/codex/agent/accounts.mjs';
+import { resolveFrom } from '../plugin.mjs';
 
 async function until(fn) { for (let i = 0; i < 1000; i++) { if (await fn()) return; await delay(10); } throw Error('timed out'); }
 const turns = () => new Promise(resolve => setImmediate(() => setImmediate(resolve)));
@@ -260,11 +261,13 @@ for (const outcome of ['release', 'fail']) {
 const bridgeDir = mkdtempSync(join(tmpdir(), 'codex-bridge-'));
 process.on('exit', () => rmSync(bridgeDir, { recursive: true, force: true }));
 const bridgeScript = join(bridgeDir, 'bridge.mjs');
+// From the plugin's own node_modules: without it (plugins/codex not installed) this file fails here, saying how to install it,
+// rather than every bridge below ending before it is ready.
+const lockLibrary = resolveFrom('codex', 'proper-lockfile');
 writeFileSync(bridgeScript, `
 import { runAccountBridge } from ${JSON.stringify(pathToFileURL(new URL('../../../plugins/codex/agent/accounts.mjs', import.meta.url).pathname).href)};
 import { AppServer } from ${JSON.stringify(pathToFileURL(new URL('../../../plugins/codex/scripts/app-server.mjs', import.meta.url).pathname).href)};
-import { createRequire } from 'node:module';
-createRequire(${JSON.stringify(new URL('../../../plugins/codex/package.json', import.meta.url).pathname)})('proper-lockfile');
+await import(${JSON.stringify(pathToFileURL(lockLibrary).href)});
 const command = JSON.parse(process.argv[2]);
 runAccountBridge({ source: { close() {} }, makeServer: options => new AppServer({ ...options, command }) });
 process.stderr.write('ready\\n');
@@ -274,8 +277,17 @@ const waiting = 'setInterval(() => {}, 1000)';
 function runBridge(command) {
   const child = spawn(process.execPath, [bridgeScript, JSON.stringify(command)], { stdio: ['pipe', 'pipe', 'pipe'] });
   let stderr = '';
-  const ready = new Promise(resolve => child.stderr.on('data', chunk => { stderr += chunk; if (stderr.includes('ready')) resolve(); }));
   const ended = new Promise(resolve => child.on('exit', (code, signal) => resolve({ code, signal })));
+  // A bridge that ends before it says it is ready never will: waiting on is failing, with what it said (once its stderr is
+  // read, or a second on), not hanging the run.
+  const ready = new Promise((resolve, reject) => {
+    child.stderr.on('data', chunk => { stderr += chunk; if (stderr.includes('ready')) resolve(); });
+    void ended.then(async ({ code, signal }) => {
+      await Promise.race([new Promise(done => child.stderr.once('close', done)), delay(1000, undefined, { ref: false })]);
+      reject(Error(`the bridge ended before it was ready (code ${code}, signal ${signal}): ${stderr}`));
+    });
+  });
+  ready.catch(() => {});
   return { child, ready, ended, stderr: () => stderr };
 }
 

@@ -14,6 +14,11 @@ import { identity, leaseTokens, list, readAuth, saveLogin, tokenGeneration, toke
 import { CodexHub } from '../../../plugins/codex/lib/hub.mjs';
 import { managedResource, windows } from '../../../plugins/codex/scripts/quota.mjs';
 import { summarizeQuota } from '../../../plugins/codex/lib/quota-summary.mjs';
+import { resolveFrom } from '../plugin.mjs';
+
+// The managed accounts take their locks with the plugin's own proper-lockfile: without it (plugins/codex not installed) this
+// file fails here, saying how to install it, rather than as the cases that lock.
+resolveFrom('codex', 'proper-lockfile');
 
 const settings = value => ({ CODA_PLUGIN_SETTINGS: JSON.stringify(value) });
 const jwt = value => `x.${Buffer.from(JSON.stringify(value)).toString('base64url')}.x`;
