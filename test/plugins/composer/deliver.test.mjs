@@ -896,7 +896,7 @@ test('分阶段依赖发布：本阶段做完等 npm-published 回执，核实�
   refused(receipt(up.runId, 'sha512-fake', '503'), /integrity/);
   refused(receipt(up.runId, 'sha512-real', '504'), /GitHub Actions 运行 504（CI）不是发布流程/);
   refused(receipt(up.runId, 'sha512-real', '505'), /（Check）不是发布流程/);
-  refused(receipt(up.runId, 'sha512-real', '506'), /发布时间 2026-07-01T00:00:00Z 不在运行 506 的起止（2026-08-01T00:00:00Z – 2026-07-02T00:00:00Z）之间/);
+  refused(receipt(up.runId, 'sha512-real', '506'), /发布时间 2026-07-01T00:00:00Z 不在运行 506 的起止（2026-08-01T00:00:00Z – 2026-07-02T00:00:00Z）之间（允许晚于运行结束最多 15 分钟，截止 2026-07-02T00:15:00.000Z）/);
   // 本机 Coda 运行也可作来源：项目、提交对得上、是发布流程、成功结束，且版本在它运行期间发出。
   const codaRun = (id, workflow, startedAt = '2026-06-30T00:00:00Z') => { f.files.runs[id] = { id, local: true, project: 'p-ui', plugin: null, workflow, state: 'succeeded',
     spec: { project: 'p-ui', workflow, commit: oid }, status: { state: 'succeeded', startedAt, finishedAt: '2026-07-02T00:00:00Z' } }; };
@@ -1266,7 +1266,7 @@ test('发布来源严格核验：GitHub 运行结束后才发布、npm 查不到
   // 运行在 07-01 前就结束了，版本 07-01 才发布：不是这次运行发的。
   f.files.npm['@acme/ui@2.0.0 time --json'] = JSON.stringify({ '2.0.0': '2026-07-01T00:00:00Z' });
   published(f, '911', 'github.com/acme/ui', oid, { updatedAt: '2026-06-15T00:00:00Z' });
-  refused('911', /发布时间 2026-07-01T00:00:00Z 不在运行 911 的起止（2026-06-01T00:00:00Z – 2026-06-15T00:00:00Z）之间/);
+  refused('911', /发布时间 2026-07-01T00:00:00Z 不在运行 911 的起止（2026-06-01T00:00:00Z – 2026-06-15T00:00:00Z）之间（允许晚于运行结束最多 15 分钟，截止 2026-06-15T00:15:00.000Z）/);
   assert.ok(f.calls().some(c => c[0] === 'gh' && c[2] === 'view' && c[1] === 'run' && c[7] === 'headSha,status,conclusion,workflowName,name,createdAt,startedAt,updatedAt'));
   // npm 上查不到这个版本的发布时间：证据不足，留在发布等待。
   published(f, '912', 'github.com/acme/ui', oid);
@@ -1284,6 +1284,45 @@ test('发布来源严格核验：GitHub 运行结束后才发布、npm 查不到
   // spec.commit 为空时才按 outputs.commit 核对。
   codaRun('outputs-1', {}, { commit: null }, { outputs: { commit: oid } });
   assert.equal(send('outputs-1').route, 'done');
+});
+
+test('npm 异步处理宽限：发布时间可晚于运行结束最多 15 分钟（现场 70.4 秒、5 分 52 秒），下界与超出上界仍拒收，缺失或无效的结束时间不抛 RangeError', t => {
+  // 运行 2026-06-01 ~ 2026-07-02T00:00:00Z（published 默认）；每个用例用全新阶段，成功会落盘回执。
+  const END = '2026-07-02T00:00:00Z', endMs = Date.parse(END), GRACE = 15 * 60_000;
+  const at = ms => new Date(endMs + ms).toISOString();
+  const attempt = (time, { local = false, ...rest } = {}) => {
+    const finishedAt = 'finishedAt' in rest ? rest.finishedAt : END; // 显式传 undefined 表示缺失，不套默认值
+    const { f, up } = releaseStage(t, up => ({ stages: [{ members: [up.runId], after: AFTER(up) }] }));
+    assert.equal(f.run('hook-next').outputs.route, 'release');
+    const oid = f.ledger().members[0].merge.oid;
+    f.files.npm['@acme/ui@2.0.0 dist.integrity'] = 'sha512-real';
+    f.files.npm['@acme/ui@2.0.0 time --json'] = JSON.stringify({ '2.0.0': time });
+    if (local) f.files.runs['pub-1'] = { id: 'pub-1', local: true, project: 'p-ui', plugin: null, workflow: 'publish', state: 'succeeded',
+      spec: { project: 'p-ui', workflow: 'publish', commit: oid }, status: { state: 'succeeded', startedAt: '2026-06-30T00:00:00Z', finishedAt } };
+    else published(f, '921', 'github.com/acme/ui', oid, { updatedAt: finishedAt });
+    const out = f.answer('release', { choice: 'published', note: receipt(up.runId, 'sha512-real', local ? 'pub-1' : '921') });
+    return { f, out };
+  };
+  const accepted = (time, opts) => { const { f, out } = attempt(time, opts); assert.equal(out.route, 'done', `${time} 应通过`); assert.equal(f.ledger().stages[0].receipts.length, 1, `${time} 应落盘`); };
+  const rejected = (time, opts) => { const { f, out } = attempt(time, opts); assert.equal(out.route, 'release', `${time} 应被拒收`); assert.equal(f.ledger().stages[0].receipts.length, 0, `${time} 不应落盘`); return out.feedback; };
+  // 现场比例的晚到、运行结束瞬间、精确上界：都通过并落盘（GitHub Actions 与本机 Coda 运行共用同一核验）。
+  for (const delta of [0, 70_400, 352_000, GRACE]) { accepted(at(delta)); accepted(at(delta), { local: true }); }
+  // 超出上界 1 毫秒：拒收，文案写明起止与宽限截止时刻。
+  const late = rejected(at(GRACE + 1));
+  assert.match(late, new RegExp(`发布时间 ${at(GRACE + 1)} 不在运行 921 的起止（2026-06-01T00:00:00Z – ${END}）之间`));
+  assert.ok(late.includes('15 分钟') && late.includes(at(GRACE)), late);
+  assert.match(rejected(at(GRACE + 1), { local: true }), /不在运行 pub-1 的起止/);
+  // 下界仍严格：早于运行开始（旧包冒充）拒收；晚 16 天更不行。
+  assert.match(rejected('2026-05-31T23:59:59.999Z'), /不在运行 921 的起止/);
+  rejected(at(16 * 86_400_000));
+  // 结束时间缺失或无效：照常拒收，且不因 new Date(NaN).toISOString() 抛 RangeError。
+  for (const finishedAt of [undefined, null, '', 'not-a-date']) {
+    const msg = rejected(at(0), { local: true, finishedAt });
+    assert.match(msg, /不在运行 pub-1 的起止/, String(finishedAt));
+    assert.ok(!/RangeError|Invalid time value/.test(msg), msg);
+    assert.ok(!msg.includes('15 分钟'), `结束时间无效时不写宽限截止：${msg}`);
+  }
+  assert.match(rejected(at(0), { finishedAt: 'not-a-date' }), /不在运行 921 的起止/);
 });
 
 test('环境交接指引带上成员的冻结基线：simple 与 develop 的启动参数都显式带 base', t => {
