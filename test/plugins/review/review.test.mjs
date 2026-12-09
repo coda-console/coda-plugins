@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
+import { RELEASE_REASON_MISSING } from '../../../plugins/review/scripts/step.mjs';
 
 const script = fileURLToPath(new URL('../../../plugins/review/scripts/review.mjs', import.meta.url));
 
@@ -128,12 +129,14 @@ test('the approval names the ticked workflows of the hook merged, what the card 
   const run = approvalRunner(t);
   const approve = (options, inputs = {}) => { const { at, ...rest } = run([], { APPROVED: JSON.stringify({ choice: 'merge', options, inputs }), JOINERS }).outputs; assert.match(at, /^\d+$/); return rest; };
   assert.deepEqual(approve({ deleteBranch: false, deploy: false, 'publish-preview': false, 'publish-release': false, notify: false }),
-    { base: '', deleteBranch: 'false', notify: 'false', only: '[]', inputs: '{}', missing: '', asks: '', needs: '{}', what: '合并' });
+    { base: '', overridden: 'false', deleteBranch: 'false', notify: 'false', only: '[]', inputs: '{}', missing: '', asks: '', needs: '{}', what: '合并' });
   assert.deepEqual(approve({ deleteBranch: true, deploy: true, 'publish-preview': true, 'publish-release': true, notify: true }, { notes: '' }),
-    { base: '', deleteBranch: 'true', notify: 'true', only: '["deploy","publish-preview","publish-release"]', inputs: '{}', missing: 'notes',
+    { base: '', overridden: 'false', deleteBranch: 'true', notify: 'true', only: '["deploy","publish-preview","publish-release"]', inputs: '{}', missing: 'notes',
       asks: '「发布说明」：发布预览版、发布正式版要', needs: '{"notes":["publish-preview","publish-release"]}', what: '合并 · 合并后删除远程分支 · 部署 · 发布预览版 · 发布正式版 · 全部完成后通知 Agent' });
   assert.deepEqual(approve({ 'publish-release': true }, { notes: ' 新版说明 ' }),
-    { base: '', deleteBranch: 'false', notify: 'false', only: '["publish-release"]', inputs: '{"notes":"新版说明"}', missing: '', asks: '', needs: '{}', what: '合并 · 发布正式版' });
+    { base: '', overridden: 'false', deleteBranch: 'false', notify: 'false', only: '["publish-release"]', inputs: '{"notes":"新版说明"}', missing: '', asks: '', needs: '{}', what: '合并 · 发布正式版' });
+  // 批准的是主 Agent 带问题放行的版本：记下，这份批准不跨提交沿用。
+  assert.equal(run([], { APPROVED: JSON.stringify({ choice: 'merge', options: {} }), JOINERS, OVERRIDDEN: 'true' }).outputs.overridden, 'true');
 
   assert.deepEqual(run(['inputs'], { INPUTS: '{"notes":"卡上的"}', MISSING: '', ASKS: '', FILLS: 'null', ONLY: '["deploy"]' }).outputs, { inputs: '{"notes":"卡上的"}', only: '["deploy"]' });
   assert.deepEqual(run(['inputs'], { INPUTS: '{}', MISSING: 'notes', ASKS: '「发布说明」：发布正式版要', FILLS: JSON.stringify([{ result: 'completed', choice: 'done', note: '会话写的' }]),
@@ -169,7 +172,7 @@ test('the merge card offers the workflows joining the hook merged, and after the
   const [merge] = values('approve');
   assert.deepEqual(merge.options.map(o => o.id ?? o.value), ['deleteBranch', '=joiners.list', 'notify']);
   assert.doesNotMatch(nodes.approve.documentation[0].text, /「合并」以|部署|发布|作废|点「/);
-  assert.deepEqual(envs('approval'), { APPROVED: '=approve', BASE: '=based.base', JOINERS: '=joiners.list' });
+  assert.deepEqual(envs('approval'), { APPROVED: '=approve', BASE: '=based.base', JOINERS: '=joiners.list', OVERRIDDEN: '=reviewing.overridden' });
   assert.equal(route('delivering-or-not', { approval: { only: '[]' } }), 'merged-here');
   assert.equal(route('delivering-or-not', { approval: { only: '["deploy"]' } }), 'delivering');
   assert.equal(nodes.delivering.optional, true);
@@ -248,4 +251,244 @@ test('fixing a failed version: pushed waits for the new version, again reruns th
   assert.equal(nodes.waiting.messageRef.name, 'pull_request.synchronize');
   assert.equal(next('waiting', { github: { event: { pull_request: { draft: false } } } }), 'checking');
   assert.equal(next('after-checking', { checking: { outcome: 'passed' } }), 'reviewing');
+});
+
+// 统一「评」与「打回」：自己的 PR 每个新版本都照常评审（没有上限卡、没有仲裁），返工次数累计；超三轮每一轮都只在会话的原卡上提醒；
+// 带问题放行必填理由，绑定那一版，批准卡写明并绝不沿用旧批准。
+test('pull request: every new version is reviewed, past three reworks the session card reminds each round, a release needs a reason and never reuses an approval', async () => {
+  const { nodes, values, envs, route } = await pullRequestGraph();
+  for (const id of ['limit', 'limit-how', 'released-at-limit', 'arbitrate', 'disputed', 'upheld']) assert.equal(nodes[id], undefined, id);
+  // 同一提交同一 base 通过过才不评；其余不论自动评审了多少次、返工了多少轮都照常评审（count 只作成本观测）。
+  const event = { coda: { heard: 'pull_request.synchronize' }, pull_request: { head: { sha: 'h5' }, base: { ref: 'main' } } };
+  const vars = { review: { maxReviews: 3 } };
+  assert.equal(route('whether', { github: { event }, vars, review: { passed: true, head: 'h5', base: 'main', count: '9' } }), 'passed');
+  for (const review of [{ passed: false, changes: true, head: 'h4', base: 'main', count: '4', reworks: '3' }, { passed: true, head: 'h4', base: 'main', count: '50' }, null])
+    assert.equal(route('whether', { github: { event }, vars, review }), 'review', JSON.stringify(review));
+  assert.equal(envs('review').LAST, '=review');
+  assert.ok(values('review').some(v => v.$type === 'coda:Output' && v.name === 'reworks'));
+  // 处理评审意见：两个选项，没有「不同意」交用户仲裁的出口。
+  assert.deepEqual(values('fix').filter(v => v.$type === 'coda:Choice').map(v => [v.id, v.name, v.note, v.primary]),
+    [['fixed', '已修改并推送', undefined, true], ['release', '不改，带问题放行', 'required', undefined]]);
+  assert.deepEqual([nodes.fix.assignee, nodes.fix.completeLabel, nodes.fix.rejectLabel], [undefined, undefined, undefined]);
+  assert.equal(Object.values(nodes).some(n => n.$type === 'bpmn:BoundaryEvent' && n.attachedToRef.id === 'fix'), false);
+  const doc = nodes.fix.documentation[0].text, reminder = /^\{\{(if number\(review\.reworks\)[\s\S]*?)\}\}交叉评审要求修改/.exec(doc)[1];
+  for (const n of [0, 1, 2]) assert.equal(evaluate(reminder, { review: { reworks: String(n) } }).value, '', `返工 ${n} 轮不提醒`);
+  for (const n of [3, 4, 7]) {
+    const text = evaluate(reminder, { review: { reworks: String(n) } }).value;
+    assert.ok(text.startsWith(`⚠ 已超三轮：已按评审意见返工 ${n} 轮，评审仍要求修改，返工效率已经很低。`), text);
+    assert.doesNotMatch(text, /第 \d+ 次评审/);
+    assert.match(text, /如果不是非常大、绝对必须修的问题，这里就应该选「不改，带问题放行」，在备注写明放行理由；次要问题可按需自行记录 issue，把链接附在理由里（流程不强制建单）。只有确认存在绝对必须修的大问题时才继续修。\n\n$/);
+  }
+  const feedback = /\{\{(if release-check\.route[^}]*)\}\}$/.exec(doc)[1];
+  const token = evaluate(envs('release-check').TOKEN.slice(1), { review: { head: 'h4', count: '5' } }).value;
+  assert.equal(token, 'h4:5', '评审实例：提交与这条运行第几次评审');
+  assert.equal(evaluate(feedback, { 'release-check': { route: 'fix', token, feedback: '要写理由' }, review: { head: 'h4', count: '5' } }).value, '\n要写理由');
+  assert.equal(evaluate(feedback, { 'release-check': { route: 'fix', token: 'h3:4', feedback: '要写理由' }, review: { head: 'h4', count: '5' } }).value, '', '上一版的提示不带到新一版');
+  assert.equal(evaluate(feedback, { 'release-check': { route: 'fix', token, feedback: '要写理由' }, review: { head: 'h4', count: '6' } }).value, '', '同一提交换 base 重评：不带出旧提示');
+  assert.equal(evaluate(feedback, { review: { head: 'h4', count: '5' } }).value, '');
+  // 已修改并推送：等新提交；带问题放行：先核对理由，空白回原卡，有理由从「带问题放行」出口结束评审。
+  assert.equal(route('fix-how', { fix: { chose: { fixed: true } } }), 'fixing');
+  assert.equal(route('fix-how', { fix: { chose: { release: true } } }), 'release-check');
+  assert.deepEqual(envs('release-check'), { ANSWER: '=fix', TOKEN: '=review.head + ":" + string(review.count)',
+    PR: '=if github.event.pull_request.html_url != null then github.event.pull_request.html_url else inputs.pr', HEAD: '=review.head', REWORKS: '=review.reworks', OPEN_LIST: '=review.openList' });
+  // 放行记录写回的 PR：自动的是事件里的 PR，手动发起的是参数里的。
+  assert.equal(evaluate(envs('release-check').PR.slice(1), { github: { event: { pull_request: { html_url: 'https://github.com/o/r/pull/7' } } }, inputs: { pr: 'x' } }).value, 'https://github.com/o/r/pull/7');
+  assert.equal(evaluate(envs('release-check').PR.slice(1), { github: { event: {} }, inputs: { pr: 'https://github.com/o/r/pull/8' } }).value, 'https://github.com/o/r/pull/8');
+  assert.ok(values('review').some(v => v.$type === 'coda:Output' && v.name === 'openList'));
+  // 上次已带问题放行的提交（reviewing.head）交给评审：之后再推的提交（如合并前检查没过后修的）不算返工。
+  // 真实的 BPMN 表达式求值：H1 带问题放行后，用户在批准卡选「合并」（随后合并前检查没过推 H2）或还没答批准卡、卡上没答复：传 H1，H2 不算评审返工；
+  // 用户选「让 Agent 处理评审意见」退回（推 H2 是按评审意见修）：不传，H2 照算返工。没放行过的不传。
+  const released = context => evaluate(envs('review').RELEASED.slice(1), context).value;
+  const h1 = { reviewing: { overridden: true, head: 'h4' } };
+  assert.equal(released(h1), 'h4', '没进过批准卡（approve 为空）');
+  assert.equal(released({ ...h1, approve: null }), 'h4');
+  assert.equal(released({ ...h1, approve: { result: 'completed', choice: 'merge', chose: { merge: true } } }), 'h4', '选了合并：之后的提交是修合并前检查，不算返工');
+  assert.equal(released({ ...h1, approve: { result: 'completed', choice: 'merge', chose: { merge: true, send: false, close: false } } }), 'h4');
+  assert.equal(released({ ...h1, approve: { result: 'completed', choice: 'send', chose: { send: true } } }), '', '选了「让 Agent 处理评审意见」：H2 算返工');
+  assert.equal(released({ reviewing: { overridden: false, head: 'h4' }, approve: { chose: { merge: true } } }), '');
+  assert.equal(released({}), '');
+  assert.equal(route('release-how', { 'release-check': { route: 'fix' } }), 'fix');
+  assert.equal(route('release-how', { 'release-check': { route: 'released' } }), 'released');
+  const ended = (id, context) => Object.fromEntries(values(id).filter(v => v.$type === 'coda:Output').map(v => [v.name, v.value.startsWith('=') ? evaluate(v.value.slice(1), context).value : v.value]));
+  const context = { review: { head: 'h4', reworks: 4 }, 'release-check': { reason: '只在少见路径' } };
+  assert.deepEqual(ended('released', context), { outcome: 'passed', head: 'h4', overridden: true, overrideReason: '只在少见路径', overrideReworks: 4 });
+  assert.deepEqual(ended('passed', context), { outcome: 'passed', head: 'h4', overridden: false, overrideReason: '' });
+  // 带问题放行照常往下（看 base、请你确认）；手动发起的只写状态，不把评审报告交给会话。
+  assert.equal(route('after-reviewing', { github: { event }, reviewing: { outcome: 'passed', overridden: true } }), 'based');
+  const byHand = nodes['reviewed-by-hand'].status.slice(1);
+  assert.equal(evaluate(byHand, { reviewing: { outcome: 'passed', overridden: true }, review: { changes: true, line: '评审要求修改（REQUEST_CHANGES）' } }).value, '评审要求修改，主 Agent 已带理由放行');
+  assert.equal(evaluate(byHand, { reviewing: { outcome: 'fixing' }, review: { changes: true, line: '评审要求修改（REQUEST_CHANGES）' } }).value, '评审要求修改（REQUEST_CHANGES）');
+  // 旧批准：带问题放行的版本绝不沿用（即使批准晚于最近一次要求修改），要你重新确认。
+  const approved = { approval: { base: 'main', at: '30' }, based: { base: 'main' }, review: { changesAt: '10' }, 'base-changed': { at: null } };
+  assert.equal(route('standing', { ...approved, reviewing: { overridden: false } }), 'premerge');
+  assert.equal(route('standing', { ...approved, reviewing: { overridden: true } }), 'joiners');
+  // 批准给的是带问题放行的版本（approval.overridden）：之后的提交评审通过了也不沿用这份批准。
+  assert.equal(route('standing', { ...approved, approval: { ...approved.approval, overridden: true }, reviewing: { overridden: false } }), 'joiners');
+  assert.equal(route('standing', { ...approved, approval: { ...approved.approval, overridden: false }, reviewing: { overridden: false } }), 'premerge');
+  assert.ok(values('approval').some(v => v.$type === 'coda:Output' && v.name === 'overridden'));
+  // 批准卡：带问题放行时状态与正文写明，不说「评审通过」。
+  const status = nodes.approve.status.slice(1);
+  assert.equal(evaluate(status, { reviewing: { overridden: true } }).value, '评审要求修改（主 Agent 带问题放行）：等你确认合并');
+  assert.equal(evaluate(status, { reviewing: { overridden: false } }).value, '评审通过：等你批准合并');
+  const top = /^\{\{(if reviewing\.overridden[\s\S]*?)\}\}\n/.exec(nodes.approve.documentation[0].text)[1];
+  const card = evaluate(top, { reviewing: { overridden: true, overrideReworks: 4, overrideReason: '只在少见路径' }, review: { openList: '- abc-1 漏了空值（`a.js`）', findings: '截断了的长说明' }, github: { event: { number: 7 } } }).value;
+  assert.match(card, /^\*\*⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 4 轮）\*\*/);
+  assert.match(card, /\*\*主 Agent 的放行理由\*\*：\n只在少见路径/);
+  assert.match(card, /\*\*未关闭的必须修\*\*：\n- abc-1 漏了空值（`a\.js`）/, '批准卡用逐条清单，不用截断过的 findings');
+  assert.doesNotMatch(card, /截断了的长说明/);
+  assert.doesNotMatch(card, /评审通过|可以合并/);
+  assert.equal(evaluate(top, { reviewing: { overridden: false }, github: { event: { number: 7 } } }).value, 'PR #7 可以合并。');
+  assert.deepEqual(values('approve').filter(v => v.$type === 'coda:Choice').map(v => v.id), ['merge', 'send', 'close']);
+  // maxReviews 只管别人 PR 的只评审流程。
+  const manifest = JSON.parse(readFileSync(new URL('../../../plugins/review/package.json', import.meta.url), 'utf8'));
+  assert.match(manifest.contributes.configuration.properties['review.maxReviews'].description, /只用于别人写的 PR 的「只评审」流程（pull-request-review）/);
+  assert.doesNotMatch(readFileSync(new URL('../../../plugins/review/.coda/workflows/pull-request.bpmn', import.meta.url), 'utf8'), /maxReviews/);
+});
+
+test('release.mjs: a blank reason goes back to the card, a reason is trimmed; the card shows why only for the same review (token)', t => {
+  const root = mkdtempSync(join(tmpdir(), 'review-release-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const out = join(root, 'out'), release = fileURLToPath(new URL('../../../plugins/review/scripts/release.mjs', import.meta.url));
+  const run = (answer, token = `${'a'.repeat(40)}:3`) => {
+    writeFileSync(out, '');
+    const done = spawnSync(process.execPath, [release], { encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_OUTPUT: out, ANSWER: JSON.stringify(answer), TOKEN: token, RUNNER_TEMP: root } });
+    assert.equal(done.status, 0, done.stderr);
+    return Object.fromEntries([...readFileSync(out, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
+  };
+  for (const note of [undefined, '', '  \n ']) {
+    const blank = run({ result: 'completed', choice: 'release', note });
+    assert.deepEqual([blank.route, blank.reason, blank.token], ['fix', '', `${'a'.repeat(40)}:3`]);
+    assert.equal(blank.feedback, RELEASE_REASON_MISSING, '与简易开发共用同一句');
+  }
+  assert.deepEqual(run({ result: 'completed', choice: 'release', note: ' 只在少见路径 \n' }), { route: 'released', reason: '只在少见路径', token: `${'a'.repeat(40)}:3`, feedback: '' });
+});
+
+test('review.mjs counts a rework when the last review asked for changes and this one is of another commit; the same commit again counts nothing, nothing resets it', t => {
+  const root = mkdtempSync(join(tmpdir(), 'review-reworks-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin'), work = join(root, 'work'), outputs = join(root, 'outputs');
+  mkdirSync(bin); mkdirSync(work);
+  const stub = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+  stub('gh', 'exit 0');
+  stub('coda-agent', `printf '%s\\n' '\`\`\`review' '{"findings":[{"level":"must","title":"t"}]}' '\`\`\`'`);
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgSign=false', ...args], { cwd: work, encoding: 'utf8' }).stdout.trim();
+  git('init', '-q'); writeFileSync(join(work, 'a'), '1'); git('add', '.'); git('commit', '-qm', 'base');
+  const base = git('rev-parse', 'HEAD');
+  writeFileSync(join(work, 'a'), '2'); git('add', '.'); git('commit', '-qm', 'head');
+  const head = git('rev-parse', 'HEAD'), other = 'b'.repeat(40);
+  const review = (last, extra = {}) => {
+    writeFileSync(outputs, '');
+    const done = spawnSync(process.execPath, [script], { cwd: work, encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root, GITHUB_OUTPUT: outputs, ...extra,
+      REVIEWERS: JSON.stringify({ '*': { agent: 'codex' } }), PRINCIPLES: '[]', LAST: JSON.stringify(last),
+      PULL_REQUEST: JSON.stringify({ number: 1, html_url: 'https://github.com/acme/app/pull/1', head: { sha: head, ref: 'f' }, base: { sha: base, ref: 'main' } }) } });
+    assert.equal(done.status, 0, done.stderr);
+    const out = Object.fromEntries([...readFileSync(outputs, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
+    return [out.reworks, out.count, out.changes];
+  };
+  assert.deepEqual(review(null), ['0', '1', 'true'], '第一次评审');
+  // 上次要求修改、这次是新提交（会话推了修复，不论答没答卡、是不是被新提交抢占）：算一轮。
+  assert.deepEqual(review({ changes: 'true', head: other, base: 'main', reworks: '2', count: '3' }), ['3', '4', 'true']);
+  assert.deepEqual(review({ changes: true, head: other, base: 'main', reworks: 5, count: 9 }), ['6', '10', 'true'], '布尔与数字同样认');
+  // 同一提交重评、上次通过、上次没有提交号：不算，也不清零。
+  for (const last of [{ changes: 'true', head, base: 'main', reworks: '3', count: '4' }, { changes: 'false', head: other, base: 'main', reworks: '3', count: '4' },
+    { changes: 'true', base: 'main', reworks: '3', count: '4' }]) assert.deepEqual(review(last), ['3', '5', 'true'], JSON.stringify(last));
+  // 上次要求修改、但主 Agent 已在那个提交上带问题放行（RELEASED），之后再推的提交（如合并前检查没过后修的）不是评审返工。
+  assert.deepEqual(review({ changes: 'true', head: other, base: 'main', reworks: '3', count: '4' }, { RELEASED: other }), ['3', '5', 'true']);
+  assert.deepEqual(review({ changes: 'true', head: other, base: 'main', reworks: '3', count: '4' }, { RELEASED: 'c'.repeat(40) }), ['4', '5', 'true'], '放行的是别的提交：照算');
+});
+
+test('release.mjs writes the release back to the pull request body between this run\'s markers: the author\'s text (even a fenced example of the marker) stays, a retry or a later release replaces only this run\'s block', t => {
+  const root = mkdtempSync(join(tmpdir(), 'review-release-pr-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin'), out = join(root, 'out'), bodyFile = join(root, 'body.md'), calls = join(root, 'calls');
+  mkdirSync(bin);
+  // gh：gh api --hostname <主机> repos/<仓库>/pulls/<编号> 读（--jq）就给出正文，PATCH --input 就把请求里的 body 存下来。
+  writeFileSync(join(bin, 'gh'), `#!${process.execPath}\n${String.raw`
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2), root = process.env.FIXTURE;
+appendFileSync(root + '/calls', JSON.stringify(args) + '\n');
+if (process.env.GH_FAIL) { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
+if (args.slice(0, 4).join(' ') !== 'api --hostname github.com repos/acme/app/pulls/7') process.exit(2);
+if (args[4] === '--jq') process.stdout.write(readFileSync(root + '/body.md', 'utf8') + '\n');
+else if (args[4] === '-X' && args[5] === 'PATCH' && args[6] === '--input') writeFileSync(root + '/body.md', JSON.parse(readFileSync(args[7], 'utf8')).body);
+else process.exit(3);
+`}`);
+  chmodSync(join(bin, 'gh'), 0o755);
+  const release = fileURLToPath(new URL('../../../plugins/review/scripts/release.mjs', import.meta.url));
+  const run = (note, extra = {}, code = 0) => {
+    writeFileSync(out, ''); writeFileSync(calls, '');
+    const done = spawnSync(process.execPath, [release], { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}`, FIXTURE: root, RUNNER_TEMP: root, GITHUB_OUTPUT: out,
+      ANSWER: JSON.stringify({ result: 'completed', choice: 'release', note }), TOKEN: 'h:3', PR: 'https://github.com/acme/app/pull/7', HEAD: 'a'.repeat(40), REWORKS: '4', GITHUB_RUN_ID: 'run-77',
+      OPEN_LIST: '- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', ...extra } });
+    assert.equal(done.status, code, done.stderr);
+    return { stderr: done.stderr, calls: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)),
+      outputs: Object.fromEntries([...readFileSync(out, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value])) };
+  };
+  const author = '## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n';
+  writeFileSync(bodyFile, author);
+  const block = reason => ['<!-- coda:review-override:run-77 -->', '### ⚠ 评审要求修改 · 主 Agent 带问题放行', `- **被评提交**：\`${'a'.repeat(40)}\``, '- **已返工**：4 轮',
+    '- **未关闭的必须修**：\n- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', `- **主 Agent 的放行理由**：\n${reason}`, '<!-- /coda:review-override:run-77 -->'].join('\n');
+  const first = run(' 只影响少见路径\n已记 issue #9 ');
+  assert.equal(first.outputs.route, 'released');
+  assert.equal(readFileSync(bodyFile, 'utf8'), `## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n\n${block('> 只影响少见路径\n> 已记 issue #9')}`);
+  assert.deepEqual(first.calls.map(c => c.slice(4, 6)), [['--jq', '.body // ""'], ['-X', 'PATCH']], '只用 gh api 读写这个 PR，不用 gh pr edit');
+  // 重试（同一次放行再跑）：同一段原地替换，不叠第二段。
+  run(' 只影响少见路径\n已记 issue #9 ');
+  assert.equal(readFileSync(bodyFile, 'utf8').split('<!-- coda:review-override:run-77 -->').length, 2);
+  // 作者正文的代码围栏里引用了通用标记的写法（文档示例），还有别的运行留下的放行记录：都不是本运行的标记，原样保留；本运行的记录接在末尾，重试只换本运行那段。
+  const kept = readFileSync(bodyFile, 'utf8');
+  const example = '## 说明\n\n```html\n<!-- coda:review-override -->\n示例正文\n<!-- /coda:review-override -->\n```\n\n<!-- coda:review-override:run-1 -->\n别的运行的记录\n<!-- /coda:review-override:run-1 -->';
+  writeFileSync(bodyFile, example);
+  run('第一次');
+  assert.equal(readFileSync(bodyFile, 'utf8'), `${example}\n\n${block('> 第一次')}`);
+  run('重试');
+  assert.equal(readFileSync(bodyFile, 'utf8'), `${example}\n\n${block('> 重试')}`, '围栏示例与别的运行的记录原样，本运行那段幂等替换');
+  writeFileSync(bodyFile, kept);
+  // 作者之后在放行记录后面又写了东西；再次放行（新理由）：只替换那一段，前后的原文都在。
+  writeFileSync(bodyFile, `${readFileSync(bodyFile, 'utf8')}\n\n作者后来补的一段。`);
+  run('换了理由');
+  assert.equal(readFileSync(bodyFile, 'utf8'), `## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n\n${block('> 换了理由')}\n\n作者后来补的一段。`);
+  // 正文原来是空的：放行记录就是整个正文。
+  writeFileSync(bodyFile, '');
+  run('空正文');
+  assert.equal(readFileSync(bodyFile, 'utf8'), block('> 空正文'));
+  // 理由为空：不碰 PR；没给 PR 地址：不写回，照常放行；写不进去：这一步失败，不当作已放行。
+  writeFileSync(bodyFile, author);
+  assert.deepEqual([run('  ').calls, run('  ').outputs.route], [[], 'fix']);
+  assert.deepEqual([run('有理由', { PR: '' }).calls, run('有理由', { PR: '' }).outputs.route, readFileSync(bodyFile, 'utf8')], [[], 'released', author]);
+  const failed = run('有理由', { GH_FAIL: '1' }, 1);
+  assert.match(failed.stderr, /没能把放行记录写回 PR https:\/\/github\.com\/acme\/app\/pull\/7：HTTP 502: Bad Gateway/);
+  assert.deepEqual(failed.outputs, {});
+});
+
+test('review.mjs lists every open must in openList, number, title and place only: a first one with a very long detail does not push the second out', t => {
+  const root = mkdtempSync(join(tmpdir(), 'review-open-list-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin'), work = join(root, 'work'), outputs = join(root, 'outputs');
+  mkdirSync(bin); mkdirSync(work);
+  const stub = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+  stub('gh', 'exit 0');
+  const findings = [{ level: 'must', title: '第一条：长说明', location: 'a.js:1', detail: '很长'.repeat(2000) }, { level: 'must', title: '第二条：排在长意见后面', location: 'b.js:2', detail: '短' }];
+  writeFileSync(join(root, 'reply.txt'), ['```review', JSON.stringify({ findings }), '```'].join('\n'));
+  stub('coda-agent', `cat ${JSON.stringify(join(root, 'reply.txt'))}`);
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgSign=false', ...args], { cwd: work, encoding: 'utf8' }).stdout.trim();
+  git('init', '-q'); writeFileSync(join(work, 'a'), '1'); git('add', '.'); git('commit', '-qm', 'base');
+  const base = git('rev-parse', 'HEAD');
+  writeFileSync(join(work, 'a'), '2'); git('add', '.'); git('commit', '-qm', 'head');
+  const head = git('rev-parse', 'HEAD');
+  writeFileSync(outputs, '');
+  const done = spawnSync(process.execPath, [script], { cwd: work, encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root, GITHUB_OUTPUT: outputs,
+    REVIEWERS: JSON.stringify({ '*': { agent: 'codex' } }), PRINCIPLES: '[]',
+    PULL_REQUEST: JSON.stringify({ number: 1, html_url: 'https://github.com/acme/app/pull/1', head: { sha: head, ref: 'f' }, base: { sha: base, ref: 'main' } }) } });
+  assert.equal(done.status, 0, done.stderr);
+  const out = Object.fromEntries([...readFileSync(outputs, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
+  assert.ok(out.findings.length <= 3000 && !out.findings.includes('第二条'), '带说明的 findings 截断后第二条没了（这正是批准卡不再用它的原因）');
+  const prefix = head.slice(0, 12);
+  assert.equal(out.openList, `- ${prefix}-1 第一条：长说明（\`a.js:1\`）\n- ${prefix}-2 第二条：排在长意见后面（\`b.js:2\`）`);
+  // 批准卡渲染出来：两条都在，长说明不在卡上。
+  const source = readFileSync(new URL('../../../plugins/review/.coda/workflows/pull-request.bpmn', import.meta.url), 'utf8');
+  const top = /<userTask id="approve"[\s\S]*?<documentation>\{\{(if reviewing\.overridden[\s\S]*?)\}\}\n/.exec(source)[1];
+  const card = evaluate(top.replaceAll('&amp;', '&'), { reviewing: { overridden: true, overrideReworks: 3, overrideReason: '理由' }, review: out, github: { event: { number: 1 } } }).value;
+  assert.ok(card.includes(`- ${prefix}-2 第二条：排在长意见后面（\`b.js:2\`）`), card);
+  assert.doesNotMatch(card, /很长很长/);
 });

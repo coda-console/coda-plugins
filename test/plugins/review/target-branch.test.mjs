@@ -123,5 +123,10 @@ test('the workflow passes the displayed target to merge and invalidates approval
   ]) {
     const variables = { approval: { base: 'main', at: '30' }, based: { base }, review: { changesAt: String(changesAt) }, 'base-changed': { at: changedAt === null ? null : String(changedAt) } };
     assert.equal(evaluate(condition, variables).value, allowed);
+    assert.equal(evaluate(condition, { ...variables, reviewing: { overridden: false } }).value, allowed);
+    // 主 Agent 带问题放行的版本：不论批准多晚都不沿用，再请你确认。
+    assert.equal(evaluate(condition, { ...variables, reviewing: { overridden: true } }).value, false);
+    // 原批准给的是带问题放行的版本：之后的提交评审通过了也不沿用。
+    assert.equal(evaluate(condition, { ...variables, approval: { ...variables.approval, overridden: true } }).value, false);
   }
 });

@@ -1,13 +1,13 @@
 // Git and delivery steps shared by simple.bpmn and develop-reflect.bpmn: the
 // branch the lead agent hands its change in on, and what it hands in pushed from there to the run's own branch and opened as
-// one pull request, updated by every later change. What the run has seen so far — the report, the head pushed, the review
-// and how many in a row asked for changes,
+// one pull request, updated by every later change. What the run has seen so far — the report, the head pushed, the review,
+// how many times the agent reworked its change for a review (`reworks`, never reset), a decision to let open findings through,
 // what the user accepted on a device, what the agent is to change next — stays in the run's artifacts, every step's
 // checkout being its own.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { json, output, parsePrUrl } from './step.mjs';
+import { RELEASE_REASON_MISSING, json, output, overdue, parsePrUrl, releaseReason } from './step.mjs';
 
 const env = process.env, action = process.argv[2];
 const selfReview = env.SELF_REVIEW === 'true';
@@ -20,10 +20,18 @@ const git = (...args) => run('git', args), gh = (...args) => run('gh', args);
 const tryGit = (...args) => { const done = spawnSync('git', args, { encoding: 'utf8' }); return done.status === 0 ? done.stdout.trim() : null; };
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
 const save = value => writeFileSync(statePath, JSON.stringify(value));
-// What a review of a version left: not the next version's.
-const forget = ({ review: _review, kept: _kept, keptBy: _keptBy, ...rest }) => ({ ...rest, reviewed: false });
+// What a review of a version left, and a decision to let its open findings through: not the next version's.
+const forget = ({ review: _review, reviewOverride: _override, ...rest }) => ({ ...rest, reviewed: false });
 // A delivery's version is gone, its review and checks with it: the next push starts the gates again, from the same commit too.
-const renew = state => ({ ...forget(state), head: '', rounds: 0, deviceHead: '', gate: undefined, ready: undefined });
+// The reworks counted so far stay: they are the run's, not the version's.
+const renew = state => ({ ...forget(state), head: '', deviceHead: '', gate: undefined, ready: undefined });
+// How many times the agent reworked its change for a review: it chose 「已修改」 (`pendingRework`, the head then) and a new commit was
+// pushed after it. Counted on, never reset (an older run's state has none). From the third on, every review still asking for changes
+// reminds the agent, on its own card, that letting the open findings through with a reason is the default now (step.mjs `overdue`).
+const reworksOf = state => Number(state.reworks) || 0;
+// The decision to let the open findings through holds for the version it was made on only.
+const overrideOf = state => state.reviewOverride && state.reviewOverride.head === state.head ? state.reviewOverride : null;
+const findingsText = list => list.map(f => `- ${f.id ? `${f.id} ` : ''}${f.title}${f.location ? `（\`${f.location}\`）` : ''}`).join('\n');
 // What the agent is asked to change: kept for the next 「修改后答复」 (`problem`).
 const ask = (value, text) => { save({ ...value, feedback: text }); output('feedback', text); };
 
@@ -122,7 +130,7 @@ switch (action) {
   case 'push': {
     // The first time, before a pull request: the report the agent wrote, which heads the pull request and the approval card.
     const now = state ?? { base: target(),
-      lane: `${flow}/${env.GITHUB_RUN_ID}`, head: '', pr: '', reviewed: false, rounds: 0, deviceHead: '' };
+      lane: `${flow}/${env.GITHUB_RUN_ID}`, head: '', pr: '', reviewed: false, reworks: 0, deviceHead: '' };
     if (!now.pr) now.report = (json('REPORT', {}).note ?? '').trim();
     // 解除了终态 PR 绑定的（priorPrs）仍在修改：推不上去时交回「修改后答复」，不是重写汇报。
     const back = now.pr || now.priorPrs ? 'fix' : 'report', branch = env.BRANCH;
@@ -139,9 +147,13 @@ switch (action) {
     const title = now.title || git('log', '--reverse', '--format=%s', `FETCH_HEAD..${head}`).split('\n')[0];
     // A delivery's gates (checks, review, premerge, GitHub's checks) are of this version of the target branch and of the head;
     // `ready` reads it again after them.
-    // A review, and a decision not to change, are of the version they were made on: a push is a new version of it, which is reviewed whole.
+    // A review, and a decision to let its open findings through, are of the version they were made on: a push is a new version, reviewed
+    // again (only what came after the commit reviewed last, outside a delivery; a delivery's whole). The reworks counted stay; the agent's
+    // 「已修改」 counts one only now, when a new commit is pushed after it.
     const gate = { baseRefName: now.base, baseRefOid: baseOid, headRefOid: head };
-    save(delivery ? { ...forget(now), rounds: now.reviewed ? 0 : now.rounds, head, title, feedback: '', gate } : { ...now, head, title, feedback: '' });
+    const { pendingRework, ...pushed } = forget(now), reworked = pendingRework !== undefined && pendingRework !== head;
+    const next = { ...pushed, ...reworked ? { reworks: reworksOf(now) + 1 } : pendingRework !== undefined && { pendingRework }, head, title, feedback: '' };
+    save(delivery ? { ...next, gate } : next);
     output('route', 'checks');
     output('feedback', '');
     output('head', head);
@@ -158,25 +170,45 @@ switch (action) {
     output('text', state.feedback);
     break;
   case 'reviewed': {
-    // Asked for changes, the agent's fix is reviewed again (`reviewed` stays false); the third time in a row, the user decides.
-    const review = json('REVIEW', {}), changes = review.decision === 'REQUEST_CHANGES';
-    const rounds = changes ? state.rounds + 1 : 0;
-    save({ ...state, reviewed: !changes, rounds, review: { line: review.line ?? '', report: review.report ?? '' } });
-    output('route', !changes ? 'passed' : rounds >= 3 ? 'stuck' : 'answer');
+    // Asked for changes, the agent decides on its card: fix it (reviewed again), or let the open findings through with a reason. However many
+    // reworks there were, the card is the agent's; from the third on it carries the reminder (`notice`).
+    const review = json('REVIEW', {}), changes = review.decision === 'REQUEST_CHANGES', reworks = reworksOf(state);
+    let open = [];
+    try { open = Array.isArray(review.open) ? review.open : JSON.parse(review.open || '[]'); } catch { open = []; }
+    save({ ...state, reviewed: !changes, reworks, review: { line: review.line ?? '', report: review.report ?? '',
+      open: open.filter(f => f && typeof f.title === 'string').map(({ id = '', level = 'must', title, location = '', detail = '' }) => ({ id, level, title, location, detail })) } });
+    output('route', changes ? 'answer' : 'passed');
+    output('reworks', reworks);
+    output('notice', changes && reworks >= 3 ? overdue(reworks) : '');
     break;
   }
-  case 'again':
-    save({ ...state, rounds: 0 });
+  // 「处理评审意见」的答复（「暂不合并」由流程直接结束）：「已修改」记下当时的提交（pendingRework），推送出新提交时才算一轮返工，推不上去或
+  // 没有新提交再答复都不多算；「不改，带问题放行」要写明理由（step.mjs releaseReason），记下主 Agent 的放行（reviewOverride，绑定当前提交，
+  // 唯一的事实来源），之后只重跑检查、不再评审，PR 与批准卡写明是主 Agent 带着未关闭的必须修放行的。
+  case 'answered': {
+    const answer = json('ANSWER', {});
+    if (answer.choice === 'kept') {
+      const reason = releaseReason(answer);
+      if (!reason) { output('route', 'answer'); output('feedback', RELEASE_REASON_MISSING); break; }
+      save({ ...state, reviewed: true, reviewOverride: { by: 'agent', head: state.head, reworks: reworksOf(state), reason, openFindings: state.review?.open ?? [] } });
+      output('route', 'pr');
+      output('feedback', '');
+      break;
+    }
+    save({ ...state, pendingRework: state.head });
+    output('route', 'push');
+    output('feedback', '');
     break;
-  // 不改的理由：主 Agent 在「处理评审意见」选的，或用户在「评审三轮没过」选的（BY 为 user），之后都只重跑检查、不再评审。
-  case 'kept':
-    save({ ...state, reviewed: true, kept: (json('ANSWER', {}).note ?? '').trim(), keptBy: env.BY });
-    break;
+  }
   case 'pr': {
     // 紧凑 Markdown，PR 描述与批准卡共用：汇报原样在前（不解析、不补标题），评审与不改的理由用加粗的标签。
     const reflection = selfReview ? (env.REFLECTION ?? '').trim() : '';
     if (selfReview && !reflection) throw new Error('请写明自审与反思结论再交付。');
-    const summary = [state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : '', state.kept ? `**${state.keptBy === 'user' ? '评审三轮没过，用户决定不改，放行的理由' : '没有照评审意见改的'}**：\n${state.kept}` : state.keptBy === 'user' ? '**评审三轮没过，用户决定不改，放行。**' : ''].filter(Boolean).join('\n\n');
+    // 带问题放行的是主 Agent（绝不写成用户）：放行的标签、未关闭的必须修与理由都写进 PR 正文和批准卡。
+    const override = overrideOf(state);
+    const released = override && [`**⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 ${override.reworks} 轮）**`,
+      override.openFindings.length ? `**未关闭的必须修**：\n${findingsText(override.openFindings)}` : '', `**主 Agent 的放行理由**：\n${override.reason}`].filter(Boolean).join('\n\n');
+    const summary = [state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : '', released].filter(Boolean).join('\n\n');
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, [summary, state.review?.report ? `<details><summary>评审意见</summary>\n\n${state.review.report}\n\n</details>` : ''].filter(Boolean).join('\n\n'));
     // Self-review and a delivery own the entire PR lifecycle (ghOwn: no thread, so PR observation starts no other workflow).
@@ -191,6 +223,7 @@ switch (action) {
     output('review', String(!selfReview && !state.reviewed));
     output('device', String(env.DEVICES === 'true' && state.deviceHead !== state.head));
     output('summary', summary);
+    output('overridden', String(Boolean(override)));
     break;
   }
   case 'accepted': {
@@ -258,6 +291,9 @@ switch (action) {
       repo: `${parsed.host}/${parsed.repo}`, pr: { number: Number(parsed.number), url: parsed.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
       lane: state.lane, method: ['merge', 'rebase', 'squash'].includes(env.METHOD) ? env.METHOD : 'squash',
       checks: { checkRuns: json('CHECK_RUNS', []), premergeRuns: json('PREMERGE_RUNS', []), githubHead: now.headRefOid } };
+    // 这一版是主 Agent 带着未关闭的必须修放行的：附上放行记录（可选字段，旧版交付不认也不影响 v1 的其余字段）。
+    const override = overrideOf(state);
+    if (override) ready.reviewOverride = { by: 'agent', reworks: override.reworks, reason: override.reason, openFindings: override.openFindings };
     const { acknowledged: _acknowledged, ...current } = state;
     save({ ...current, attempt, ready });
     output('route', 'ready');

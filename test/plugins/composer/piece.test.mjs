@@ -224,6 +224,18 @@ test('删临时分支失败：合入提交已推进需求分支，这一步仍�
   assert.match(failed.stderr, /不许删/);
   assert.deepEqual(f.landedCommits().length, 1, '需求分支已有这一块的合入提交');
   assert.equal(f.remote(TEMP), f.state().executor.head, '临时分支还在');
+  // 合入结果在推进需求分支前就记下了；再跑 land 时即使状态又变了（比如评审账本、退回次数），认出已合入的提交就原样交出记下的结果。
+  const landedResult = f.state().landedResult;
+  assert.deepEqual({ ...landedResult, commit: undefined }, { commit: undefined, reviewed: false, by: 'agent', overridden: false, overrideReason: '', returns: 0, open: [] });
+  assert.equal(landedResult.commit, f.landedCommits()[0]);
+  const state = f.state();
+  writeFileSync(join(f.env.CODA_ARTIFACTS, 'piece.json'), JSON.stringify({ ...state, returns: 7, overrideReason: '后来的理由',
+    findings: [{ id: '#1', level: 'must', title: '后来才评出来的', location: 'x', detail: '', status: 'open' }], outcome: { head: state.executor.head, report: 'r' } }));
+  rmSync(hook);
+  const replay = f.run('land').outputs;
+  assert.deepEqual(replay, { route: 'landed', commit: landedResult.commit, reviewed: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0' });
+  assert.equal(f.landedCommits().length, 1, '不合入第二次');
+  assert.equal(f.remote(TEMP), '', '这次删掉了临时分支');
 });
 
 test('重跑不重复合入：合入后需求分支又前进了，再跑 land 认出已合入的提交、原样交出，不再推送；临时分支已删也照样成功', t => {
@@ -290,7 +302,7 @@ test('跟上目标分支的块：执行者收到合并 origin/<base> 的说明�
   const head = f.state().executor.head;
   assert.equal(f.git('rev-parse', `${head}^@`).split('\n').length, 2, '执行者交的是合并提交');
   f.delivered();
-  assert.deepEqual(f.run('land').outputs, { route: 'landed', commit: head, reviewed: 'false', by: '' });
+  assert.deepEqual(f.run('land').outputs, { route: 'landed', commit: head, reviewed: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0' });
   assert.equal(f.remote(BRANCH), head, '需求分支快进到这个合并提交');
   f.git('merge-base', '--is-ancestor', main, f.remote(BRANCH));
   assert.equal(f.remote(TEMP), '');
@@ -500,7 +512,7 @@ test('换备用执行者失败后再跑：接回这次新开的备用会话，�
   assert.equal(f.state().executor.session, 'worker-4');
 });
 
-test('块的流程定义：输入、回路、审查卡答复、结束输出与放弃的出错结束；只在三轮没过时出用户卡，不开 PR、不装机、不部署、不跑合并前检查', async () => {
+test('块的流程定义：输入、回路、审查卡答复、结束输出与放弃的出错结束；不出用户卡（没有三轮没过），不开 PR、不装机、不部署、不跑合并前检查', async () => {
   const { process, elements, nodes, values, params, route, next } = await definition();
   assert.equal(process.name, '块'); assert.equal(process.kind, undefined, '不是一种开发流程实现');
   const inputs = Object.fromEntries(values(process).map(v => [v.name, v]));
@@ -517,18 +529,24 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   assert.deepEqual(JSON.parse(JSON.stringify(evaluate(params('execute').EXECUTOR.slice(1), { inputs: { executor } }).value)), executor);
   assert.equal(params('swap').EXECUTOR, '=inputs.executor2');
 
-  assert.deepEqual(elements.filter(e => e.$type === 'bpmn:UserTask').map(e => [e.id, e.assignee]), [['review', undefined], ['stuck', 'user']], '主 Agent 的审查卡，和三轮没过时给用户的卡');
+  assert.deepEqual(elements.filter(e => e.$type === 'bpmn:UserTask').map(e => [e.id, e.assignee]), [['review', undefined]], '只有主 Agent 的审查卡，退回多少轮都不出用户卡');
+  for (const id of ['stuck', 'stuck-result', 'stuck-route', 'how-stuck', 'stuck-land', 'stuck-abandon', 'stuck-revise']) assert.equal(nodes[id], undefined, id);
+  assert.deepEqual(values(nodes.decide).map(v => v.name), ['REVIEW', 'BACKUP', 'route']);
+  assert.doesNotMatch(workflow, /三轮没过|交用户决定|stuck/);
   assert.deepEqual(elements.filter(e => e.action === 'run-workflows').map(e => [e.id, params(e.id).hook, params(e.id).commit]), [['checks', 'check', '=gate.head']]);
   assert.ok(!elements.some(e => ['hold-group', 'tell-session', 'workflow-kinds'].includes(e.action)));
   assert.deepEqual(values(nodes.review).map(v => [v.id, v.name]), [['revise', '退回修改'], ['sync', '让执行者合并需求分支'], ['swap', '换备用执行者重做'], ['land', '合进需求分支'], ['abandon', '放弃']]);
-  for (const [value, target] of [['review', 'report'], ['revise', 'revise'], ['stuck', 'stuck'], ['swap', 'swap'], ['abandon', 'abandon'], ['land', 'land']]) assert.equal(route('how', { decide: { route: value } }), target);
+  for (const [value, target] of [['review', 'report'], ['revise', 'revise'], ['swap', 'swap'], ['abandon', 'abandon'], ['land', 'land']]) assert.equal(route('how', { decide: { route: value } }), target);
+  // 审查卡最上面：退回满三轮起（第 3、4、5…… 次）每一轮都醒目提醒，不满三轮没有；返工次数说明累计不清零。
+  const doc = nodes.review.documentation[0].text, reminder = /^\{\{(if number\(report\.returns\)[\s\S]*?)\}\}这一块/.exec(doc)[1];
+  for (const n of ['0', '1', '2']) assert.equal(evaluate(reminder, { report: { returns: n } }).value, '', n);
+  for (const n of [3, 4, 9]) assert.equal(evaluate(reminder, { report: { returns: String(n) } }).value,
+    `⚠ 已退回修改 ${n} 轮（已超 3 轮），当前效率很低；如果不是非常大、绝对必须修的问题，这里应该选「合进需求分支」放行，并在备注写明理由；次要问题可按需自行建 issue 并附链接。\n\n`);
+  assert.match(doc, /已退回 \{\{report\.returns\}\} 次（只数你选的「退回修改」，累计不清零；退回多少轮都由你在这张卡上决定，不交用户）/);
+  assert.match(doc, /还有未关闭的必须修时选「合进需求分支」就是带问题放行：备注必填，写明放行理由/);
   assert.equal(next('report'), 'review');
   assert.equal(nodes.report.checkout, undefined, '改动范围要读 diff，检出仓库');
   assert.equal(params('report').REVIEWER, '=inputs.reviewer != null');
-  assert.deepEqual(values(nodes.stuck).map(v => [v.id, v.name]), [['continue', '继续修'], ['land', '不退了，合进需求分支'], ['abandon', '放弃这一块']]);
-  assert.equal(next('stuck'), 'stuck-result');
-  assert.equal(params('stuck-result').STUCK, '=stuck');
-  for (const [value, target] of [['revise', 'revise'], ['land', 'land'], ['abandon', 'abandon']]) assert.equal(route('stuck-route', { 'stuck-result': { route: value } }), target);
   for (const id of ['execute', 'revise', 'swap']) assert.equal(next(id), 'gate');
   assert.equal(next('gate'), 'has-new');
   assert.equal(route('has-new', { gate: { empty: 'false' } }), 'checks');
@@ -543,7 +561,9 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   assert.equal(route('after-land', { land: { route: 'landed' } }), 'landed');
   for (const id of ['landed', 'abandoned']) assert.equal(nodes[id].notify, 'true', `${id} 结果回发起会话`);
   assert.deepEqual(values(nodes.landed).map(v => [v.name, v.value]), [['commit', '=land.commit'], ['run', '=run.id'], ['reviewed', '=land.reviewed'], ['by', '=land.by'],
-    ['source', '=if inputs.leadDirectReview then land.source else ""']]);
+    ['source', '=if inputs.leadDirectReview then land.source else ""'], ['overridden', '=land.overridden'], ['overrideReason', '=land.overrideReason'],
+    ['open', '=land.open'], ['returns', '=land.returns']]);
+  assert.deepEqual(values(nodes.land).map(v => v.name), ['route', 'commit', 'reviewed', 'by', 'source', 'overridden', 'overrideReason', 'open', 'returns']);
   assert.equal(next('abandon'), 'abandoned');
   // 放弃以出错结束：运行失败，原因就是这个结束事件的名字，callActivity 调它的流程由出错边界接住、拿到原因。
   assert.deepEqual(nodes.abandoned.eventDefinitions.map(e => e.$type), ['bpmn:ErrorEventDefinition']);
@@ -825,7 +845,7 @@ test('换人或合并需求分支之后完整评审没评成、主 Agent 再退�
     sync: f => { assert.equal(f.decide('sync'), 'revise'); f.task('one', 'merged', BRANCH); f.run('revise'); },
     swap: f => { assert.equal(f.decide('swap', '换人', 'true'), 'swap'); f.task('redo', 'redo'); f.run('swap', { EXECUTOR: JSON.stringify({ agent: 'backup' }) }); },
     land: f => {
-      f.advance('one', 'other piece'); assert.equal(f.decide('land'), 'land'); assert.equal(f.run('land').outputs.route, 'sync');
+      f.advance('one', 'other piece'); assert.equal(f.decide('land', '只影响少见路径，放行'), 'land'); assert.equal(f.run('land').outputs.route, 'sync');
       f.task('one', 'resolved', BRANCH); f.run('revise');
     },
   };
@@ -885,56 +905,77 @@ test('合进需求分支时输出 reviewed：最后一次交付有评成的评�
   assert.equal(landed(f => { f.run('reviewed', verdict([MUST])); f.decide('revise', '修 #1'); f.task('one', 'fixed'); f.run('revise'); f.run('gate'); f.run('gate-failed'); }), 'false', '评过的是之前的交付');
 });
 
-test('同一块退回满三次后再退回：不退回，出用户卡「这一块三轮没过」列这次的意见和还开着的必须修；继续修清零并按这次的意见退回，放弃同主 Agent 放弃', t => {
+test('退回满三次后照常退回：不出用户卡，退回次数累计不清零，每一轮审查卡都带着次数；退回意见照常交同一执行会话', t => {
   const f = fixture(t); f.task('one', 'first'); f.run('execute'); f.delivered();
   f.run('reviewed', verdict([MUST]));
-  for (let i = 1; i <= 3; i++) { assert.equal(f.decide('revise', `第 ${i} 次`), 'revise'); f.task('one', `fix ${i}`); f.run('revise'); }
-  const calls = f.calls('agent').length;
-  const stuck = f.run('decide', { REVIEW: JSON.stringify({ choice: 'revise', note: '第 4 次：#1 还没修' }), BACKUP: 'false' }).outputs;
-  assert.deepEqual(stuck, { route: 'stuck', stuck: '主 Agent 这次的退回意见：\n第 4 次：#1 还没修\n\n还开着的必须修：\n- #1 漏了失败路径（one:1）' });
-  assert.equal(f.state().returns, 3, '没退回，次数不变');
-  assert.equal(f.state().notes.length, 3);
-  assert.equal(f.run('stuck', { STUCK: JSON.stringify({ choice: 'continue' }) }).outputs.route, 'revise');
-  assert.deepEqual([f.state().returns, f.state().feedback, f.state().notes.at(-1), f.state().pending], [1, '第 4 次：#1 还没修', '第 4 次：#1 还没修', undefined], '清零后按这次的意见退回，算新一轮的第一次');
-  f.task('one', 'fix 4'); f.run('revise');
-  assert.equal(f.calls('agent').length, calls + 1);
-  assert.ok(f.calls('agent').at(-1).prompt.includes('第 4 次：#1 还没修'));
-  assert.equal(f.decide('revise', '再退一次'), 'revise', '清零后又能退回');
-
-  const g = fixture(t); g.task('one', 'first'); g.run('execute'); g.delivered();
-  for (let i = 1; i <= 3; i++) { g.decide('revise', `第 ${i} 次`); g.task('one', `fix ${i}`); g.run('revise'); }
-  assert.equal(g.decide('revise', '还要改'), 'stuck');
-  assert.equal(g.run('stuck', { STUCK: JSON.stringify({ choice: 'abandon' }) }).outputs.route, 'abandon');
-  assert.ok(g.run('decide', { REVIEW: JSON.stringify({ choice: 'revise', note: '还要改' }), BACKUP: 'false' }).outputs.stuck.endsWith('还开着的必须修：\n没有'));
+  for (let i = 1; i <= 5; i++) {
+    const calls = f.calls('agent').length;
+    assert.equal(f.decide('revise', `第 ${i} 次：#1 还没修`), 'revise', `第 ${i} 次退回不交用户`);
+    assert.deepEqual([f.state().returns, f.state().feedback, f.state().notes.length], [i, `第 ${i} 次：#1 还没修`, i]);
+    f.task('one', `fix ${i}`); f.run('revise');
+    assert.equal(f.calls('agent').length, calls + 1);
+    assert.ok(f.calls('agent').at(-1).prompt.includes(`第 ${i} 次：#1 还没修`));
+    f.run('gate'); f.run('gate-passed', { RUNS: '[]' });
+    f.run('reviewed', verdict([], { DECISION: 'REQUEST_CHANGES', RESOLUTIONS: JSON.stringify([{ id: '#1', status: 'upheld', reason: '还没修' }]) }));
+    assert.equal(f.run('review', { REVIEWER: 'true' }).outputs.returns, String(i));
+  }
+  // 换人、合并需求分支、检查失败的自动退回都不算，也不清零。
+  assert.equal(f.decide('sync'), 'revise');
+  assert.equal(f.state().returns, 5);
+  for (const key of ['pending', 'userLand']) assert.equal(f.state()[key], undefined, key);
 });
 
-test('三轮没过用户选「不退了，合进需求分支」：不再退回执行者，走同一个 land 合进需求分支，结果记明是用户定的；主 Agent 自己合进的不带这个记号', t => {
+test('带问题放行：还有未关闭的必须修时合进需求分支必须写理由，空白回到审查卡不合入；写了就合入，结果带上未关闭的必须修、理由与退回次数，署名主 Agent', t => {
+  const f = fixture(t); f.task('one', 'first'); f.run('execute'); f.delivered();
+  f.run('reviewed', verdict([MUST, CONTRACT, NIT]));
+  for (let i = 1; i <= 3; i++) { f.decide('revise', `第 ${i} 次`); f.task('one', `fix ${i}`); f.run('revise'); f.run('gate'); f.run('gate-passed', { RUNS: '[]' });
+    f.run('reviewed', verdict([], { DECISION: 'REQUEST_CHANGES', RESOLUTIONS: JSON.stringify([{ id: '#1', status: 'upheld', reason: '还没修' }, { id: '#2', status: i === 3 ? 'resolved' : 'upheld', reason: '还没修' }]) })); }
+  const tip = f.git('rev-parse', `origin/${BRANCH}`);
+  for (const note of ['', '  \n ']) {
+    assert.equal(f.decide('land', note), 'review', JSON.stringify(note));
+    assert.equal(f.state().feedback, '还有 1 条未关闭的必须修，带着它们合进需求分支必须在备注写明放行理由（为什么现在不修、依据；次要问题可按需自行记录 issue 并附链接）。这次没有合入。');
+    assert.equal(f.state().overrideReason, undefined);
+    assert.match(f.run('review', { REVIEWER: 'true' }).outputs.feedback, /必须在备注写明放行理由/);
+  }
+  assert.equal(f.remote(BRANCH), tip, '没合入');
+  assert.equal(f.decide('land', ' 只影响少见路径，已记 https://github.com/acme/app/issues/3 \n'), 'land');
+  assert.equal(f.state().overrideReason, '只影响少见路径，已记 https://github.com/acme/app/issues/3');
+  const landed = f.run('land').outputs;
+  assert.deepEqual({ ...landed, commit: undefined }, { route: 'landed', commit: undefined, reviewed: 'true', by: 'agent', overridden: 'true',
+    overrideReason: '只影响少见路径，已记 https://github.com/acme/app/issues/3', open: JSON.stringify([{ id: '#1', level: 'must', title: '漏了失败路径', location: 'one:1', detail: '失败时没有退出码' }]), returns: '3' });
+  assert.equal(f.remote(BRANCH), landed.commit);
+  // 重跑 land（已合入）：照样交出同样的结果。
+  assert.deepEqual(f.run('land').outputs, landed);
+
+  // 没有未关闭的必须修：合入备注可空，评成且没有必须修是 passed，不带放行。
+  const g = fixture(t); g.task('one', 'first'); g.run('execute'); g.delivered();
+  g.run('reviewed', verdict([NIT]));
+  assert.equal(g.decide('land'), 'land');
+  const clean = g.run('land').outputs;
+  assert.deepEqual([clean.reviewed, clean.overridden, clean.overrideReason, clean.open, clean.returns, clean.by, 'passed' in clean], ['true', 'false', '', '[]', '0', 'agent', false]);
+  // 「#编号 不改」只在退回修改时关条目：关掉之后合入不算带问题放行。
+  const h = fixture(t); h.task('one', 'first'); h.run('execute'); h.delivered();
+  h.run('reviewed', verdict([MUST]));
+  h.decide('revise', '#1 不改：上游已挡住'); h.task('one', 'same'); h.run('revise'); h.run('gate'); h.run('gate-passed', { RUNS: '[]' });
+  h.run('reviewed', verdict([], { DECISION: 'APPROVE', RESOLUTIONS: '[]' }));
+  assert.equal(h.decide('land'), 'land');
+  assert.deepEqual([h.run('land').outputs.overridden, h.state().findings[0].status], ['false', 'declined']);
+});
+
+test('带问题放行的理由只对那次决定有效：合入试合并冲突交回执行者、复评出了新结论后，再合入要按新结论重新决定', t => {
   const f = fixture(t); f.task('one', 'first'); f.run('execute'); f.delivered();
   f.run('reviewed', verdict([MUST]));
-  for (let i = 1; i <= 3; i++) { f.decide('revise', `第 ${i} 次`); f.task('one', `fix ${i}`); f.run('revise'); }
-  assert.equal(f.decide('revise', '第 4 次'), 'stuck');
-  const agentCalls = f.calls('agent').length, head = f.state().executor.head, tip = f.git('rev-parse', `origin/${BRANCH}`);
-  assert.equal(f.run('stuck', { STUCK: JSON.stringify({ choice: 'land' }) }).outputs.route, 'land');
-  assert.equal(f.state().pending, undefined);
-  assert.equal(f.calls('agent').length, agentCalls, '没有退回执行者');
+  f.advance('one', 'other piece');
+  assert.equal(f.decide('land', '先放行'), 'land');
+  assert.equal(f.run('land').outputs.route, 'sync', '冲突交回执行者');
+  assert.equal(f.state().overrideReason, '先放行');
+  f.task('one', 'resolved', BRANCH); f.run('revise'); f.run('gate'); f.run('gate-passed', { RUNS: '[]' });
+  f.run('reviewed', verdict([CONTRACT]));
+  assert.equal(f.state().overrideReason, undefined, '新的评审结论到了，旧理由作废');
+  assert.equal(f.decide('land'), 'review', '新结论还有必须修，仍要写理由');
+  assert.equal(f.decide('land', '契约改动已和调用方对齐'), 'land');
   const landed = f.run('land').outputs;
-  assert.deepEqual([landed.route, landed.by], ['landed', 'user']);
-  assert.equal(f.remote(BRANCH), landed.commit, '合进了需求分支');
-  assert.equal(f.git('rev-parse', `${landed.commit}^@`), tip, '同「合进需求分支」：squash 成一个提交接在需求分支 head 上');
-  assert.equal(f.git('log', '-1', '--format=%B', landed.commit), '输入框可以输入\n\nCoda-Piece: pr-run-1');
-  assert.notEqual(head, landed.commit);
-  assert.equal(f.state().returns, 3, '退回次数不变');
-
-  // 主 Agent 自己合进：没有用户记号；用户选了合进但有冲突交回执行者后，主 Agent 再答复，记号清掉。
-  const g = fixture(t); g.task('one', 'first'); g.run('execute'); g.delivered();
-  assert.equal(g.decide('land'), 'land');
-  assert.equal(g.run('land').outputs.by, '');
-  const h = fixture(t); h.task('one', 'first'); h.run('execute'); h.delivered();
-  for (let i = 1; i <= 3; i++) { h.decide('revise', `第 ${i} 次`); h.task('one', `fix ${i}`); h.run('revise'); }
-  h.decide('revise', '第 4 次'); h.run('stuck', { STUCK: JSON.stringify({ choice: 'land' }) });
-  assert.equal(h.state().userLand, true);
-  h.decide('land');
-  assert.equal(h.state().userLand, undefined);
+  assert.deepEqual([landed.overridden, landed.overrideReason, JSON.parse(landed.open).map(x => x.title)], ['true', '契约改动已和调用方对齐', ['改了输出格式']]);
 });
 
 test('「不改」只认独立成行的写法：行首（可带 -、*）是「#编号 不改」，后面是行尾或「：」「:」「，」「,」接理由；句子中间提到的不算', t => {

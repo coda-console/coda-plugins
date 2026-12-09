@@ -2,7 +2,9 @@
 <!-- PR 生命流程（docs/plugins.md「内置插件：PR 生命流程」）：会话开的 PR 从开出来起一条运行，走到合并或关闭才结束。
      草稿：等作者标记为可评审。
      检查：在这个提交上调用项目加入挂点 check 的流程（检查），再等它在 GitHub 上的检查都有结果；有没通过的交给开 PR 的会话。
-     评审：另一家 Agent 评审这个版本，只有「必须修」要求修改，交给开 PR 的会话，它不同意交给你仲裁。有新提交就从头再来；再评时只评上次评过的提交之后的变动。
+     评审：另一家 Agent 评审这个版本，只有「必须修」要求修改，交给开 PR 的会话：修好推新提交，或写明理由带问题放行（只对这一版有效）。
+     有新提交就从头再来，每一版都照常评审；再评时只评上次评过的提交之后的变动。返工次数（review.reworks）累计、不清零，满三轮起每一轮都在会话的卡上提醒，
+     中途不出用户卡；带问题放行的版本到批准卡时写明未关闭的必须修与理由，不沿用旧批准，由你最终确认。
      叠放：base 不是合并目标分支的不合并，等 base 改过去再接着走。
      合并：请你批准，再在这个提交上调用项目加入挂点 premerge 的流程（合并前检查），都通过才合并；没通过或 GitHub 没合并就交给开 PR 的会话，
      它推了新提交、评审通过后按你的批准合并，不再问。
@@ -138,16 +140,14 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
     </sequenceFlow>
     <sequenceFlow id="to-reviewing" sourceRef="after-checking" targetRef="reviewing" />
 
-    <!-- 评审这个版本：同一个提交在同一个 base 上评审通过过就不再评；自动评审到了上限请你决定。结束时 head 是通过的那个提交，合并只合它。 -->
+    <!-- 评审这个版本：同一个提交在同一个 base 上评审通过过就不再评，别的每一版都照常评审（review.count 只作成本观测与评审实例的标识，不拦）。
+         结束时 head 是通过（或主 Agent 带问题放行）的那个提交，合并只合它；overridden 说是不是带问题放行的。 -->
     <subProcess id="reviewing" name="评审">
       <startEvent id="reviewing-in" />
       <sequenceFlow id="r-in" sourceRef="reviewing-in" targetRef="whether" />
       <exclusiveGateway id="whether" name="评审吗" default="go" />
       <sequenceFlow id="same" sourceRef="whether" targetRef="passed">
         <conditionExpression xsi:type="tFormalExpression">=review.passed and review.head = github.event.pull_request.head.sha and review.base = github.event.pull_request.base.ref</conditionExpression>
-      </sequenceFlow>
-      <sequenceFlow id="at-limit" sourceRef="whether" targetRef="limit">
-        <conditionExpression xsi:type="tFormalExpression">=github.event.coda.heard != null and number(review.count) >= vars.review.maxReviews</conditionExpression>
       </sequenceFlow>
       <sequenceFlow id="go" sourceRef="whether" targetRef="review" />
 
@@ -162,6 +162,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
           <coda:env name="FOCUS" value="=inputs.focus" />
           <coda:env name="CHECKS" value="=checks.lines" />
           <coda:env name="LAST" value="=review" />
+          <coda:env name="RELEASED" value='=if reviewing.overridden = true and not(approve.chose.send = true) then reviewing.head else ""' />
           <coda:output name="decision" />
           <coda:output name="passed" />
           <coda:output name="changes" />
@@ -176,6 +177,8 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
           <coda:output name="base" />
           <coda:output name="count" />
           <coda:output name="changesAt" />
+          <coda:output name="reworks" />
+          <coda:output name="openList" />
         </extensionElements>
         <script>node "${CODA_PLUGIN_PATH}/scripts/review.mjs"</script>
       </scriptTask>
@@ -186,28 +189,8 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
       </sequenceFlow>
       <sequenceFlow id="approved" sourceRef="verdict" targetRef="passed" />
 
-      <userTask id="limit" name="评审次数已到上限" coda:assignee="user" coda:status="评审次数已到上限：等你决定">
-        <documentation>PR #{{github.event.number}} 在这条运行里已自动评审 {{review.count}} 次，到了上限（{{vars.review.maxReviews}} 次）。当前版本 {{github.event.pull_request.head.sha}} 还没评审过。
-
-最近一次评审（提交 {{review.head}}）：{{review.line}}
-
-{{review.findings}}
-
-放行只对当前版本有效，之后的新提交仍会问你。</documentation>
-        <extensionElements>
-          <coda:choice id="release" name="放行当前版本" primary="true" />
-          <coda:choice id="again" name="再评审一次" />
-        </extensionElements>
-      </userTask>
-      <sequenceFlow id="decided" sourceRef="limit" targetRef="limit-how" />
-      <exclusiveGateway id="limit-how" name="再评审吗" default="released" />
-      <sequenceFlow id="review-again" sourceRef="limit-how" targetRef="review">
-        <conditionExpression xsi:type="tFormalExpression">=limit.chose.again</conditionExpression>
-      </sequenceFlow>
-      <sequenceFlow id="released" sourceRef="limit-how" targetRef="released-at-limit" />
-
-      <userTask id="fix" name="处理评审意见" coda:status="评审要求修改：处理评审意见" coda:completeLabel="已修改并推送" coda:rejectLabel="不同意评审意见">
-        <documentation>交叉评审要求修改 PR {{review.pr}}，必须修的问题如下（本任务只处理这些问题）：
+      <userTask id="fix" name="处理评审意见" coda:status="评审要求修改：处理评审意见" coda:noteLabel="改了什么，或带问题放行的理由">
+        <documentation>{{if number(review.reworks) >= 3 then "⚠ 已超三轮：已按评审意见返工 " + string(review.reworks) + " 轮，评审仍要求修改，返工效率已经很低。如果不是非常大、绝对必须修的问题，这里就应该选「不改，带问题放行」，在备注写明放行理由；次要问题可按需自行记录 issue，把链接附在理由里（流程不强制建单）。只有确认存在绝对必须修的大问题时才继续修。\n\n" else ""}}交叉评审要求修改 PR {{review.pr}}，必须修的问题如下（本任务只处理这些问题）：
 
 {{review.findings}}
 
@@ -216,32 +199,59 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 {{review.rules}}
 
 请照这些规则独立核实：没有可达的触发路径的、属于规则说不报的、按级别的定义其实不算必须修的，都不算成立。
-成立的就修改、验证并推送新版本（新版本会自动重新评审），然后用 completed 答复。不同意的，用 rejected 答复，在 note 里写明理由和依据的规则，交给用户仲裁；用户维持评审意见时这个任务会再交给你。</documentation>
+成立且值得现在修的就修改、验证并推送新版本（新版本会自动重新评审，这算一轮返工），然后选「已修改并推送」。
+不改的选「不改，带问题放行」，备注必填，写明放行理由和依据的规则（次要问题可按需自行记录 issue，把链接附在理由里，流程不强制建单）：
+这一版不再评审，接着请用户确认合并，批准卡写明「评审要求修改 · 主 Agent 带问题放行」、未关闭的必须修和你的理由；之后再推新提交会照常评审，这次放行随之作废。
+{{if release-check.route = "fix" and release-check.token = review.head + ":" + string(review.count) then "\n" + release-check.feedback else ""}}</documentation>
+        <extensionElements>
+          <coda:choice id="fixed" name="已修改并推送" primary="true" />
+          <coda:choice id="release" name="不改，带问题放行" note="required" />
+        </extensionElements>
       </userTask>
-      <sequenceFlow id="fixed" sourceRef="fix" targetRef="fixing" />
-      <boundaryEvent id="disputed" name="不同意" attachedToRef="fix"><errorEventDefinition /></boundaryEvent>
-      <sequenceFlow id="to-arbitrate" sourceRef="disputed" targetRef="arbitrate" />
-      <userTask id="arbitrate" name="仲裁评审意见" coda:assignee="user" coda:status="评审意见有分歧：等你仲裁" coda:completeLabel="放行本次评审" coda:rejectLabel="按评审意见修改">
-        <documentation>交叉评审要求修改 PR {{review.pr}}，开 PR 的会话不同意，理由在这次运行的「处理评审意见」任务里。必须修的问题：
-
-{{review.findings}}
-
-放行就接着请你批准合并；按评审意见修改则交回开 PR 的会话。</documentation>
-      </userTask>
-      <sequenceFlow id="arbitrated" sourceRef="arbitrate" targetRef="passed" />
-      <boundaryEvent id="upheld" name="按评审意见修改" attachedToRef="arbitrate"><errorEventDefinition /></boundaryEvent>
-      <sequenceFlow id="back-to-fix" sourceRef="upheld" targetRef="fix" />
+      <sequenceFlow id="answered" sourceRef="fix" targetRef="fix-how" />
+      <exclusiveGateway id="fix-how" name="改了还是放行" default="to-fixing" />
+      <sequenceFlow id="to-fixing" sourceRef="fix-how" targetRef="fixing" />
+      <sequenceFlow id="to-release" sourceRef="fix-how" targetRef="release-check">
+        <conditionExpression xsi:type="tFormalExpression">=fix.chose.release</conditionExpression>
+      </sequenceFlow>
+      <!-- 放行理由必填：空白的带着原因回到「处理评审意见」（原因按评审实例 token = 提交:第几次评审 显示，换 base 重评同一提交不带出旧提示），
+           有理由就先把放行记录（被评提交、已返工轮数、未关闭的必须修、理由）写回 PR 正文（固定标记之间，幂等替换），再从「带问题放行」出口结束评审，
+           绑定这次评审的提交。 -->
+      <scriptTask id="release-check" name="核对放行理由" coda:timeout="5" coda:checkout="false" scriptFormat="bash">
+        <extensionElements>
+          <coda:env name="ANSWER" value="=fix" />
+          <coda:env name="TOKEN" value='=review.head + ":" + string(review.count)' />
+          <coda:env name="PR" value="=if github.event.pull_request.html_url != null then github.event.pull_request.html_url else inputs.pr" />
+          <coda:env name="HEAD" value="=review.head" />
+          <coda:env name="REWORKS" value="=review.reworks" />
+          <coda:env name="OPEN_LIST" value="=review.openList" />
+          <coda:output name="route" /><coda:output name="reason" /><coda:output name="token" /><coda:output name="feedback" />
+        </extensionElements>
+        <script>node "${CODA_PLUGIN_PATH}/scripts/release.mjs"</script>
+      </scriptTask>
+      <sequenceFlow id="release-checked" sourceRef="release-check" targetRef="release-how" />
+      <exclusiveGateway id="release-how" name="写了理由吗" default="to-released" />
+      <sequenceFlow id="release-again" sourceRef="release-how" targetRef="fix">
+        <conditionExpression xsi:type="tFormalExpression">=release-check.route = "fix"</conditionExpression>
+      </sequenceFlow>
+      <sequenceFlow id="to-released" sourceRef="release-how" targetRef="released" />
 
       <endEvent id="passed" name="通过">
         <extensionElements>
           <coda:output name="outcome" value="passed" />
           <coda:output name="head" value="=review.head" />
+          <coda:output name="overridden" value="=false" />
+          <coda:output name="overrideReason" value='=""' />
         </extensionElements>
       </endEvent>
-      <endEvent id="released-at-limit" name="你放行了">
+      <!-- 主 Agent 带问题放行：outcome 仍是 passed（之后照常看 base、请你批准），overridden 让批准卡写明并不沿用旧批准。 -->
+      <endEvent id="released" name="主 Agent 带问题放行">
         <extensionElements>
           <coda:output name="outcome" value="passed" />
-          <coda:output name="head" value="=github.event.pull_request.head.sha" />
+          <coda:output name="head" value="=review.head" />
+          <coda:output name="overridden" value="=true" />
+          <coda:output name="overrideReason" value="=release-check.reason" />
+          <coda:output name="overrideReworks" value="=review.reworks" />
         </extensionElements>
       </endEvent>
       <endEvent id="fixing" name="等修改"><extensionElements><coda:output name="outcome" value="fixing" /></extensionElements></endEvent>
@@ -262,7 +272,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
       <conditionExpression xsi:type="tFormalExpression">=reviewing.outcome = "fixing"</conditionExpression>
     </sequenceFlow>
     <sequenceFlow id="to-based" sourceRef="after-reviewing" targetRef="based" />
-    <endEvent id="reviewed-by-hand" coda:status='=if review.changes and reviewing.outcome = "passed" then "评审要求修改，你已放行" else review.line' />
+    <endEvent id="reviewed-by-hand" coda:status='=if reviewing.overridden = true then "评审要求修改，主 Agent 已带理由放行" else review.line' />
 
     <receiveTask id="waiting" name="等新提交" messageRef="synchronize" coda:status="等新提交" />
     <sequenceFlow id="waited" sourceRef="waiting" targetRef="opening" />
@@ -304,7 +314,8 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
     <boundaryEvent id="closed-while-stacked" name="PR 关闭" attachedToRef="stacking"><messageEventDefinition messageRef="closed" /></boundaryEvent>
     <sequenceFlow id="stacked-closed" sourceRef="closed-while-stacked" targetRef="ended" />
 
-    <!-- 合并：你批准过、之后只是合并前检查没通过或 GitHub 没合并（冲突等），这个版本评审通过就按原批准合并；评审要求修改过（review.changesAt 晚于批准）就再问你。 -->
+    <!-- 合并：你批准过、之后只是合并前检查没通过或 GitHub 没合并（冲突等），这个版本评审通过就按原批准合并；评审要求修改过（review.changesAt 晚于批准）
+         或这一版是主 Agent 带问题放行的（reviewing.overridden），或原批准给的是带问题放行的版本（approval.overridden，不跨提交沿用），就再问你。 -->
     <subProcess id="merging" name="合并">
       <startEvent id="merging-in" />
       <sequenceFlow id="m-in" sourceRef="merging-in" targetRef="preparing" />
@@ -315,7 +326,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
         <sequenceFlow id="preparing-started" sourceRef="preparing-in" targetRef="standing" />
         <exclusiveGateway id="standing" name="按原批准合并吗" default="ask" />
         <sequenceFlow id="as-approved" sourceRef="standing" targetRef="premerge">
-          <conditionExpression xsi:type="tFormalExpression">=approval.base = based.base and number(approval.at) > number(review.changesAt) and (base-changed.at = null or number(approval.at) > number(base-changed.at))</conditionExpression>
+          <conditionExpression xsi:type="tFormalExpression">=approval.base = based.base and number(approval.at) > number(review.changesAt) and (base-changed.at = null or number(approval.at) > number(base-changed.at)) and not(reviewing.overridden = true) and not(approval.overridden = true)</conditionExpression>
         </sequenceFlow>
         <sequenceFlow id="ask" sourceRef="standing" targetRef="joiners" />
         <!-- 批准卡只放做决定用得到的数据和控件；合并后的勾选项是项目在这个提交上加入挂点 merged 的流程（hook-joiners），默认勾不勾由它们自己声明。 -->
@@ -327,8 +338,8 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
         </serviceTask>
         <sequenceFlow id="joiners-known" sourceRef="joiners" targetRef="approve" />
 
-        <userTask id="approve" name="批准合并" coda:assignee="user" coda:status="评审通过：等你批准合并">
-          <documentation>PR #{{github.event.number}} 可以合并。
+        <userTask id="approve" name="批准合并" coda:assignee="user" coda:status='=if reviewing.overridden = true then "评审要求修改（主 Agent 带问题放行）：等你确认合并" else "评审通过：等你批准合并"'>
+          <documentation>{{if reviewing.overridden = true then "**⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 " + string(reviewing.overrideReworks) + " 轮）**：评审没有通过，是开 PR 的会话决定不改、带着下面的必须修放行的，请你确认是否合并。\n\n**主 Agent 的放行理由**：\n" + reviewing.overrideReason + "\n\n**未关闭的必须修**：\n" + review.openList + "\n\n不同意就选「让 Agent 处理评审意见」或「关闭 PR」。" else "PR #" + string(github.event.number) + " 可以合并。"}}
 
 - **评审**：{{review.line}}
 - **改动**：{{review.files}}
@@ -378,8 +389,10 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
             <coda:env name="APPROVED" value="=approve" />
             <coda:env name="BASE" value="=based.base" />
             <coda:env name="JOINERS" value="=joiners.list" />
+            <coda:env name="OVERRIDDEN" value="=reviewing.overridden" />
             <coda:output name="at" />
             <coda:output name="base" />
+            <coda:output name="overridden" />
             <coda:output name="deleteBranch" />
             <coda:output name="notify" />
             <coda:output name="what" />

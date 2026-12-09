@@ -110,7 +110,13 @@
     <sequenceFlow id="progress-route" sourceRef="progress-result" targetRef="after-progress" />
     <exclusiveGateway id="after-progress" name="派块、提交验收、暂停还是放弃" default="progress-submit" />
     <sequenceFlow id="progress-note" sourceRef="after-progress" targetRef="progress"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "progress"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="progress-piece" sourceRef="after-progress" targetRef="piece"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "piece"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="progress-piece" sourceRef="after-progress" targetRef="piece-dispatch"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "piece"</conditionExpression></sequenceFlow>
+    <!-- 派块之前记下需求分支当时的 head：跟上目标分支的块不带 Coda-Piece，没正常结束时据它认出推进来的、没收到回执的合入。 -->
+    <scriptTask id="piece-dispatch" name="记下派块前的需求分支" scriptFormat="bash" coda:timeout="5">
+      <extensionElements><coda:env name="TITLE" value="=progress-result.title" /><coda:env name="SYNC" value="=progress-result.sync" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" piece-dispatch</script>
+    </scriptTask>
+    <sequenceFlow id="piece-dispatched" sourceRef="piece-dispatch" targetRef="piece" />
     <sequenceFlow id="progress-pause" sourceRef="after-progress" targetRef="paused"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "pause"</conditionExpression></sequenceFlow>
     <sequenceFlow id="progress-abandon" sourceRef="after-progress" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "abandon"</conditionExpression></sequenceFlow>
     <!-- 派块：调用块（piece），是本运行的子运行（取消需求运行时一起停，运行页「调用的流程」列出每一块），它的人工任务照旧交给发起需求运行的会话。
@@ -139,6 +145,8 @@
     <scriptTask id="piece-landed" name="记下合进的块" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="TITLE" value="=progress-result.title" /><coda:env name="COMMIT" value="=piece.commit" /><coda:env name="PIECE_RUN" value="=piece.run" /><coda:env name="REVIEWED" value="=piece.reviewed" /><coda:env name="BY" value="=piece.by" />
+        <coda:env name="PIECE_OVERRIDDEN" value="=piece.overridden" /><coda:env name="PIECE_REASON" value="=piece.overrideReason" />
+        <coda:env name="PIECE_OPEN" value="=piece.open" /><coda:env name="PIECE_RETURNS" value="=piece.returns" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" piece-landed</script>
     </scriptTask>
@@ -280,7 +288,7 @@
     <scriptTask id="overall" name="整理整体评审" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="SUMMARY" value="=pr.summary" /><coda:env name="AUTO" value="=inputs.autoMerge" /><coda:env name="CONTRACT" value="=inputs.contract" />
-        <coda:output name="route" /><coda:output name="summary" /><coda:output name="auto" /><coda:output name="review" /><coda:output name="note" />
+        <coda:output name="route" /><coda:output name="summary" /><coda:output name="auto" /><coda:output name="review" /><coda:output name="note" /><coda:output name="overridden" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" overall</script>
     </scriptTask>
@@ -288,7 +296,7 @@
     <exclusiveGateway id="overall-route" name="往下走还是交主 Agent" default="overall-accept" />
     <sequenceFlow id="overall-escalate" sourceRef="overall-route" targetRef="review"><conditionExpression xsi:type="tFormalExpression">=overall.route = "review"</conditionExpression></sequenceFlow>
     <sequenceFlow id="overall-accept" sourceRef="overall-route" targetRef="premerge" />
-    <userTask id="review" name="整体评审结论" coda:noteLabel="回到进行中的说明（可选）">
+    <userTask id="review" name="整体评审结论" coda:noteLabel="回到进行中的说明，或带着必须修继续验收的放行理由">
       <documentation>需求：{{req.title}}
 PR：{{pr.url}}
 需求分支 head：{{pr.head}}
@@ -298,7 +306,8 @@ PR：{{pr.url}}
 取舍标准：只有必须修才回到进行中派块修；评审者说成立不等于现在要修。必须修是合并后用户会遇到错的结果、丢数据、安全问题，对外契约写错，测试是红的或会偶发失败，漏了任务书要求的事或做了任务书之外的事，以及会扩散、越晚越难改的结构问题（跨模块或会被照着写：绕过已有边界、依赖方向反过来、第二个事实来源或第二套做同一件事的机制、迁移只做一半）；其余是小问题。修复块只修那一条，不顺手带小问题，不加设计改动，不把以后的需求提前做进来。
 要先修的选「回到进行中」，备注写要修哪几条，派块修好后再提交验收；需求分支 head 变了，再提交验收会在新 head 上重评；要在 head 没变时再评就勾「重新整体评审」。不必修的、或没评成也决定往下走的，选「继续验收」。
 上面每条必须修前有编号（#1、#2……）。你判定某条不必修，就在备注里单独一行写 `#编号 不改`，后面可以接理由（如 `- #2 不改：只影响少见路径`；行首只允许空白或列表符号 -、*，「不改」后面是行尾，或「：」「:」「，」「,」接理由；句子中间提到的不算）：流程就此关掉这条，它不再算当前 head 上的必须修，并连同理由写进 PR 汇总的「需要你知道」，最后给用户看。写了不存在的编号不生效。
-拿不准的取舍由你自己定，记下来，最后汇报，不为这类取舍去找用户。选「继续验收」时，如果还有没关掉的必须修，就不会自动合并，检查通过后会出用户的批准卡；必须修都关掉了，满足其余条件就自动合并。</documentation>
+拿不准的取舍由你自己定，记下来，最后汇报，不为这类取舍去找用户。选「继续验收」时，如果还有没关掉的必须修，就是带问题放行：备注里除了「#编号 不改」那几行，还必须写明放行理由（为什么现在不修、依据；次要问题可按需自行记录 issue 并附链接），没写回到这张卡；理由与未关闭的必须修写进 PR 汇总与批准卡，不会自动合并，检查通过后由用户最终确认。必须修都关掉了，满足其余条件就自动合并。
+{{if review-result.feedback = null or review-result.feedback = "" then "" else "\n" + review-result.feedback}}</documentation>
       <extensionElements>
         <coda:choice id="continue" name="继续验收" primary="true" />
         <coda:choice id="progress" name="回到进行中" />
@@ -306,12 +315,14 @@ PR：{{pr.url}}
     </userTask>
     <sequenceFlow id="review-result-flow" sourceRef="review" targetRef="review-result" />
     <scriptTask id="review-result" name="读取整体评审结论" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="REVIEW" value="=review" /><coda:env name="CONTRACT" value="=inputs.contract" /><coda:output name="route" /></extensionElements>
+      <extensionElements><coda:env name="REVIEW" value="=review" /><coda:env name="CONTRACT" value="=inputs.contract" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" review</script>
     </scriptTask>
     <sequenceFlow id="review-route" sourceRef="review-result" targetRef="after-review" />
     <exclusiveGateway id="after-review" name="整体评审之后" default="review-continue" />
     <sequenceFlow id="review-progress" sourceRef="after-review" targetRef="resume"><conditionExpression xsi:type="tFormalExpression">=review-result.route = "progress"</conditionExpression></sequenceFlow>
+    <!-- 带着未关闭的必须修继续验收却没写放行理由：带着原因回到这张卡。 -->
+    <sequenceFlow id="review-reason" sourceRef="after-review" targetRef="review"><conditionExpression xsi:type="tFormalExpression">=review-result.route = "review"</conditionExpression></sequenceFlow>
     <!-- 选「继续验收」回到「整理整体评审」：按备注里关掉的必须修重算汇总和 auto（那时 route 为 accept，不再出本卡）。 -->
     <sequenceFlow id="review-continue" sourceRef="after-review" targetRef="overall" />
 
@@ -349,7 +360,7 @@ PR：{{pr.url}}
       <extensionElements><coda:param name="hook" value="merged" /><coda:param name="commit" value="=pr.head" /></extensionElements>
     </serviceTask>
     <sequenceFlow id="joiners-auto-choice" sourceRef="joiners" targetRef="auto-merge-choice" />
-    <userTask id="approve" name="批准合并" coda:noteLabel="备注（可选）" coda:assignee="user">
+    <userTask id="approve" name="批准合并" coda:noteLabel="备注（可选）" coda:assignee="user" coda:status='=if overall.overridden = true then "评审要求修改（主 Agent 带问题放行）：等你确认合并" else "检查通过：等你批准合并"'>
       <documentation>{{overall.summary}}
 
 ---

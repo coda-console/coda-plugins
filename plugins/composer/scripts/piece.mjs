@@ -1,5 +1,6 @@
 // 块（README.md「块」）：执行者从需求分支 head 开工，交付推到临时分支 piece/<运行 ID> 供检查和评审取用，不开 PR；
 // 项目检查、一位评审者评过后由主 Agent 审查，squash 成一个提交快进进需求分支（跟上目标分支的块以合并提交快进），再删掉临时分支。
+// 退回次数（returns）累计、不清零，退回多少轮都由主 Agent 在审查卡上收敛（满三轮起卡上提醒），不出用户卡；带着未关闭的必须修合入要写明放行理由，随合入结果交回需求运行。
 // 每步的工作区都会回收；执行会话、反馈与评审账本留在本次运行的产物里。
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -205,6 +206,8 @@ switch (action) {
         if (status === 'upheld') f.reason = reason; else f.status = status;
       }
       for (const { level, kind, title, location, detail } of findings.filter(f => f.level === 'must')) ledger.push({ id: `#${ledger.length + 1}`, level, kind, title, location, detail, status: 'open' });
+      // 新的评审结论到了：之前带问题放行的理由针对的是旧结论，作废，合入前按这次的结论重新决定。
+      delete state.overrideReason;
       state.round = (state.round ?? 0) + 1;
       const report = join(env.CODA_ARTIFACTS, `review-${state.round}.md`);
       writeFileSync(report, env.REPORT);
@@ -243,38 +246,25 @@ switch (action) {
   }
   case 'decide': {
     const { choice, note = '' } = JSON.parse(env.REVIEW);
-    delete state.userLand;
+    // 每次审查答复都重新决定：上一次带问题放行的理由不沿用。
+    delete state.overrideReason;
+    // 带着未关闭的必须修合进需求分支：主 Agent 决定不修，必须写明放行理由（「#编号 不改」只在退回修改时关条目，合入时照旧不解析）。
+    const unresolved = open().length;
     // 引擎不能按条件隐藏答复：没填备用执行者时「换备用执行者重做」照样能选，选了回到审查卡说明。
-    const blocked = !note.trim() ? { revise: '退回修改必须在备注中写具体意见。', swap: '换备用执行者重做必须在备注中写为什么换、接手的人要注意什么。' }[choice]
+    const blocked = !note.trim() ? { revise: '退回修改必须在备注中写具体意见。', swap: '换备用执行者重做必须在备注中写为什么换、接手的人要注意什么。',
+      ...unresolved && { land: `还有 ${unresolved} 条未关闭的必须修，带着它们合进需求分支必须在备注写明放行理由（为什么现在不修、依据；次要问题可按需自行记录 issue 并附链接）。这次没有合入。` } }[choice]
       : choice === 'swap' && env.BACKUP !== 'true' ? '没有填备用执行者，不能换人重做；请改选别的答复。' : '';
-    // 退回次数只数主 Agent 的「退回修改」；检查失败的自动退回、换人和合并需求分支都不算。满三次后再退回不退，交用户决定（stuck）。
-    const stuck = !blocked && choice === 'revise' && state.returns >= 3;
+    // 退回次数只数主 Agent 的「退回修改」，累计、不清零；检查失败的自动退回、换人和合并需求分支都不算。退回多少轮都照退，不交用户。
     if (blocked) state.feedback = blocked;
-    else if (stuck) {
-      state.pending = note;
-      output('stuck', `主 Agent 这次的退回意见：\n${note}\n\n还开着的必须修：\n${open().map(mustLine).join('\n') || '没有'}`);
-    } else if (choice === 'revise') sendBack(note);
+    else if (choice === 'revise') sendBack(note);
     else {
       state.feedback = choice === 'sync' ? `${syncText(state.branch)}${note.trim() ? `\n\n主 Agent 的备注：\n${note}` : ''}` : note;
+      if (choice === 'land' && unresolved) state.overrideReason = note.trim();
       // 换人从需求分支 head 重做、合并需求分支会带进别的块：之后的评审都是完整评审，直到有一次评成。
       if (choice === 'sync' || choice === 'swap') delete state.reviewed;
     }
     save();
-    output('route', blocked ? 'review' : stuck ? 'stuck' : choice === 'sync' ? 'revise' : choice);
-    break;
-  }
-  // 用户在「这一块三轮没过」的答复：继续修就把退回次数清零，按主 Agent 这次的意见退回（算新一轮的第一次）；放弃同主 Agent 选放弃；
-  // 合进同主 Agent 选合进（走 land），记下是用户定的，直到主 Agent 下一次审查答复（decide）清掉。
-  case 'stuck': {
-    const { choice } = JSON.parse(env.STUCK);
-    if (choice === 'continue') {
-      state.returns = 0;
-      sendBack(state.pending);
-    }
-    if (choice === 'land') state.userLand = true;
-    delete state.pending;
-    save();
-    output('route', choice === 'continue' ? 'revise' : choice);
+    output('route', blocked ? 'review' : choice === 'sync' ? 'revise' : choice);
     break;
   }
   // 先认是否已合入（重跑不合入第二次）：需求分支里有带本运行 trailer 的提交；跟上目标分支的块看推送前记下的 landing（从头重跑 execute 会换掉
@@ -300,11 +290,22 @@ switch (action) {
         openMust: open().length, note: lastReply(state.executor.answer ?? '') } : null;
       save();
     };
+    // 这次合入的结果（landedResult）在推进需求分支之前就按要合入的提交记下：推送后删临时分支失败、再跑 land 认出已合入的提交时原样交出，
+    // 不重读之后可能变了的交付、评审与退回次数。合入都是主 Agent 定的（by 为 agent）；带着未关闭的必须修合入时附上它们与放行理由。
+    const remember = landed => {
+      if (state.landedResult?.commit === landed) return;
+      const must = open();
+      state.landedResult = { commit: landed, reviewed: Boolean(state.outcome?.report && state.outcome.head === head), by: 'agent', overridden: must.length > 0,
+        overrideReason: must.length ? state.overrideReason ?? '' : '', returns: state.returns,
+        open: must.map(({ id, level, title, location, detail }) => ({ id, level, title, location: location ?? '', detail: detail ?? '' })),
+        ...state.leadDirectReview && { source: state.landingSource?.landed === landed ? state.landingSource : null } };
+      save();
+    };
     if (!commit && state.sync) {
       if (ancestor(tip, head)) {
         state.landing = head;
         record(head);
-        save();
+        remember(head);
         git('push', 'origin', `${head}:refs/heads/${state.branch}`);
         commit = head;
       }
@@ -323,6 +324,7 @@ switch (action) {
       if (merged.tree) {
         commit = git('commit-tree', merged.tree, '-p', tip, '-m', `${state.title}\n\n${trailer}`);
         record(commit);
+        remember(commit);
         git('push', 'origin', `${commit}:refs/heads/${state.branch}`);
       }
     }
@@ -333,13 +335,20 @@ switch (action) {
       output('route', 'sync');
       break;
     }
+    // 已合入的提交（含重跑认出来的）：有记下的结果就原样用，没有（更早的版本合入的）才按现在的状态记一份。
+    remember(commit);
     removeTemp();
+    const result = state.landedResult;
     output('route', 'landed');
     output('commit', commit);
-    // 这一块最后一次交付有没有评成的评审：需求运行只在唯一的一块评成过时跳过整体评审。
-    output('reviewed', String(Boolean(state.outcome?.report && state.outcome.head === head)));
-    output('by', state.userLand ? 'user' : '');
-    if (state.leadDirectReview) output('source', JSON.stringify(state.landingSource?.landed === commit ? state.landingSource : null));
+    // reviewed：这一块最后一次交付有没有评成的评审，需求运行只在唯一的一块评成过、且没有带问题放行时跳过整体评审。
+    output('reviewed', String(result.reviewed));
+    output('by', result.by);
+    output('overridden', String(result.overridden));
+    output('overrideReason', result.overrideReason);
+    output('open', JSON.stringify(result.open));
+    output('returns', result.returns);
+    if (state.leadDirectReview) output('source', JSON.stringify(result.source ?? null));
     break;
   }
   // 主 Agent 放弃：删掉临时分支，需求分支不动；之后流程走到出错结束，调用方的出错边界接得到。临时分支已不在（重跑）就跳过。

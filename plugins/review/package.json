@@ -4,7 +4,7 @@
   "displayName": "PR 生命流程",
   "description": "PR 从检查、评审到批准合并；简易开发与反思开发",
   "icon": { "symbol": "checkmark.bubble.fill", "color": "purple" },
-  "version": "5.1.0",
+  "version": "5.2.0",
   "categories": [
     "工作流程"
   ],
@@ -108,13 +108,13 @@
           "description": "评审方按勾选的几项看改动，每项一段要求放进提示词；都不勾时只按通用要求评审。"
         },
         "review.maxReviews": {
-          "title": "每个 PR 最多自动评审",
+          "title": "他人 PR 最多自动评审",
           "type": "integer",
           "order": 4,
           "minimum": 1,
           "maximum": 100,
           "default": 3,
-          "description": "一条运行里最多自动评审几次。到了上限，新版本交给你决定：放行，或再评审一次。手动发起不计次数。"
+          "description": "只用于别人写的 PR 的「只评审」流程（pull-request-review）：同一个 PR 最多自动评审几次，到了上限之后的新版本不再评，等 PR 关闭。手动发起不计次数。自己的 PR（PR 生命流程、简易开发）每个新版本都照常评审，不受它限制；返工超过三轮由主 Agent 在原卡上决定继续修还是带问题放行。"
         },
         "review.targetBranch": {
           "title": "合并目标分支",
