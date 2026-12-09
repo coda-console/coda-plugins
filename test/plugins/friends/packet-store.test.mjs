@@ -27,6 +27,7 @@ test('the database is created with the seven tables in WAL and a user_version, a
   const tables = store.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name);
   assert.deepEqual(tables, ['claims', 'node_tag', 'packet_charges', 'packet_grants', 'packet_outbox', 'packets', 'pending_adjustments']);
   assert.equal(store.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+  assert.equal(store.db.prepare('PRAGMA synchronous').get().synchronous, 2, 'synchronous = FULL：提交即落盘');
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
   claim(store, ROOTS[0]);
   store.close();
@@ -208,4 +209,19 @@ test('a packet forwarding a borrowed target keeps its upstream, transit runtime 
   const again = openPacketStore(dir);
   t.after(() => again.close());
   assert.equal(again.nodeTag(), tag, '重开不换标记');
+});
+
+test('a packet written again under the same packetId with the same core parameters gives back the first one with its share code; other parameters are a conflict', async t => {
+  const { store } = await open(t);
+  const write = more => store.createPacket({ packetId: PACKET, issuerRoot: ISSUER, issuerMachine: MACHINE, sourceId: 'agent-1', agentName: 'Claude', perShareMicroUsd: 500_000,
+    shares: 2, issuedAt: 5_000, expiresAt: 5_000 + HOUR, code: 'coda-packet-v1:later.sig', ...more });
+  const again = write();
+  assert.deepEqual([again.code, again.issuedAt], ['coda-packet-v1:x.y', 1_000], '给回先落盘的那个与它的分享码');
+  assert.equal(store.packets().length, 1);
+  assert.deepEqual(store.issued({ packetId: PACKET, sourceId: 'agent-1', perShareMicroUsd: 500_000, shares: 2, durationMs: HOUR }).code, 'coda-packet-v1:x.y');
+  assert.equal(store.issued({ packetId: '00000000-0000-4000-8000-0000000000ff', sourceId: 'agent-1', perShareMicroUsd: 500_000, shares: 2, durationMs: HOUR }), null);
+  for (const more of [{ shares: 3 }, { perShareMicroUsd: 600_000 }, { sourceId: 'agent-2' }, { expiresAt: 5_000 + 2 * HOUR }]) {
+    assert.throws(() => write(more), { code: 'conflict', effects: 'none' }, JSON.stringify(more));
+  }
+  assert.equal(store.packets().length, 1);
 });

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import * as friends from '../../../plugins/friends/lib/prices.mjs';
 import * as board from '../../../plugins/token-board/lib/prices.mjs';
+import * as boardUsage from '../../../plugins/token-board/lib/usage.mjs';
 import { LITELLM } from '../token-board/litellm.mjs';
 
 const { FALLBACK_PRICE_VERSION, FALLBACK_RATES, MODELS_DEV_URL, PRICE_URL, createPriceSource, estimateTurnMicroUsd, priceTable, resolvePrice } = friends;
@@ -215,4 +216,64 @@ test('tier suffixes are only stripped for providers and families known to use th
   }
   assert.equal(resolvePrice('deepseek/deepseek-v4-high', wide), null, '不在已知模型族里的不剥');
   assert.deepEqual(resolvePrice('o3-high', wide), [2, 8, 0, 0]);
+});
+
+test('raw model names merge from the same source as Token board, and Friends charges what Token board prices for the same raw names', () => {
+  for (const name of ['stripFreeSuffix', 'aliasModelName', 'canonicalModelName', 'modelName']) assert.equal(friends[name].toString(), boardUsage[name].toString(), name);
+  const rawNames = ['kimi-code/k3.1-pro:free', 'opencode-go/kimi-k3.1-pro-free', 'kimi-code/k3.1-pro', 'opencode-go/kimi-k3.1-pro', 'claude-opus-4-6-high', 'x-free-free', 'foo:-free', 'free', 'Model:FREE'];
+  for (const raw of rawNames) {
+    assert.equal(friends.canonicalModelName(raw), boardUsage.canonicalModelName(raw), raw);
+    assert.equal(friends.aliasModelName(raw), boardUsage.aliasModelName(raw), raw);
+    for (const row of [{ served: raw }, { asked: raw }, { model: raw }, { same: raw }]) assert.equal(friends.modelName(row), boardUsage.modelName(row), JSON.stringify(row));
+  }
+  const usage = { input: 1_000_000, output: 100_000, cacheRead: 20_000, cacheWrite: 3_000 };
+  for (const [raw, key] of [['kimi-code/k3.1-pro:free', 'moonshot/kimi-k3.1-pro'], ['opencode-go/kimi-k3.1-pro-free', 'moonshot/kimi-k3.1-pro'], ['claude-opus-4-6-high', 'claude-opus-4-6']]) {
+    // Token 消耗榜的实际计价：行的型号名（modelName）→ 价格记录（buildPriceRecord + resolveAcross）→ 合并（mergePrices）→ costOf。
+    const name = boardUsage.modelName({ asked: raw });
+    const record = board.buildPriceRecord({ used: new Map([[name, 1]]), table: builtin, source: 'builtin', fetchedAt: 1,
+      resolve: one => board.resolveAcross(one, [{ table: builtin }])?.price ?? null });
+    const price = board.mergePrices([record])[name];
+    const ours = estimateTurnMicroUsd(usage, { asked: raw }, { version: 'builtin', table: builtin });
+    assert.deepEqual([ours.priceSource === 'fallback', ours.resolvedModel], [false, key], raw);
+    assert.deepEqual(price, builtin[key], raw);
+    assert.deepEqual([...ours.rates], price, raw);
+    assert.equal(ours.microUsd, Math.ceil(Number((board.costOf(usage, price) * 1e6).toPrecision(12))), raw);
+  }
+  // 归并前 Friends 把 :free 按兜底价 $15/百万计，Token 消耗榜按 $2：现在都是 $2。
+  assert.equal(estimateTurnMicroUsd({ input: 1_000_000 }, 'kimi-code/k3.1-pro:free', { version: 'builtin', table: builtin }).microUsd, 2_000_000);
+});
+
+test('a corrupt or malformed price cache falls back to the built-in snapshot, still prices turns, and a refresh overwrites it', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'friends-prices-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'prices.json');
+  for (const bad of ['{"version": "litellm:x", "table": {', JSON.stringify({ version: 'litellm:x', table: { 'claude-opus-4-6': 'oops' } }), JSON.stringify({ version: 'litellm:x', table: [] })]) {
+    writeFileSync(file, bad);
+    const source = createPriceSource({ fetch: async url => (url === PRICE_URL ? response(LITELLM) : response({}, 503)), dir, now: () => 1 });
+    const current = await source.current();
+    assert.equal(current.version, 'builtin', bad);
+    assert.deepEqual(current.table, builtin);
+    assert.equal(estimateTurnMicroUsd({ input: 1000 }, 'claude-opus-4-6', current).microUsd, 5000);
+    const fresh = await source.refresh();
+    assert.match(fresh.version, /^litellm:/);
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    assert.deepEqual([saved.version, saved.table], [fresh.version, priceTable(LITELLM)], '坏缓存被覆写');
+  }
+});
+
+test('an empty table or a negative rate in the price cache is not trusted: the main table falls back to the built-in snapshot and the Models.dev table to none', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'friends-prices-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const offline = async () => { throw new Error('offline'); };
+  const write = cache => writeFileSync(join(dir, 'prices.json'), JSON.stringify({ attemptedAt: 0, ...cache }));
+  for (const table of [{}, { 'claude-opus-4-6': [-5, 25, 0.5, 6.25] }, { 'claude-opus-4-6': [5, 25, 0.5, -1] }]) {
+    write({ version: 'litellm:x', table });
+    const prices = await createPriceSource({ fetch: offline, dir, now: () => 1 }).current();
+    assert.deepEqual([prices.version, prices.table], ['builtin', builtin], JSON.stringify(table));
+    assert.equal(estimateTurnMicroUsd({ input: 1000 }, 'claude-opus-4-6', prices).microUsd, 5000);
+    for (const modelsDev of [table, { version: 'models.dev:x', table }]) {
+      write({ version: 'builtin', table: builtin, modelsDev });
+      assert.equal((await createPriceSource({ fetch: offline, dir, now: () => 1 }).current()).modelsDev, null, JSON.stringify(modelsDev));
+    }
+  }
 });

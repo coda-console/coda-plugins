@@ -1,4 +1,4 @@
-// 红包正本：插件状态目录下的 packets.sqlite（Node 内置 node:sqlite，WAL，写事务一律 BEGIN IMMEDIATE，PRAGMA user_version 迁移）。
+// 红包正本：插件状态目录下的 packets.sqlite（Node 内置 node:sqlite，WAL 且 synchronous = FULL：领取应答、扣款与结算确认之前事务已落盘；写事务一律 BEGIN IMMEDIATE，PRAGMA user_version 迁移）。
 // 与普通授权的 rpc/grants.json 分开存，不动它的结构。表：
 //   packets              发出的红包（份数、剩余份数、过期时刻、状态、分享码）；收回时先是 revoking（停止新领，已领的授权还有撤权没落账），
 //                        全部落账后才是 revoked；
@@ -107,7 +107,7 @@ const FINAL = new Set(['settled', 'unresolved', 'zero_not_started']);
 export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(dir, PACKET_DB));
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   const tx = fn => {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -178,11 +178,26 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
 
   // ---- 红包与领取 ----
 
+  /**
+   * 同一个 packetId 已发过的（发包幂等重试）：核心参数（来源、每份金额、份数、有效时长）一致就给回原来那个红包（含原分享码），不一致抛 conflict；
+   * 没发过是 null。
+   */
+  function issued({ packetId, sourceKind = 'native', sourceId, perShareMicroUsd, shares, durationMs }) {
+    const row = one('SELECT * FROM packets WHERE packet_id = ?', packetId);
+    if (!row) return null;
+    if (row.source_kind !== sourceKind || row.source_id !== sourceId || row.per_share_micro_usd !== perShareMicroUsd || row.shares !== shares
+      || row.expires_at - row.issued_at !== durationMs) throw refuse('conflict', '这个红包号已经发过另一份不同的红包，没有再发');
+    return packetView(row);
+  }
+
   function createPacket({ packetId, issuerRoot, issuerMachine, sourceKind = 'native', sourceId, transitRuntimeId = null, upstreamLineage = [], agentName,
     friendMcp = false, perShareMicroUsd, shares, issuedAt, expiresAt, code }) {
     const borrowed = sourceKind === 'borrowed';
     if (borrowed && !transitRuntimeId) throw refuse('invalid_input', '转发借入目标的红包须绑定本机中转运行时');
     return tx(() => {
+      // 并发的同号重试（前一次还在签、这一次也签出了）：落盘时再核一次，给回先落盘的那个。
+      const prior = issued({ packetId, sourceKind, sourceId, perShareMicroUsd, shares, durationMs: expiresAt - issuedAt });
+      if (prior) return prior;
       run(`INSERT INTO packets (packet_id, issuer_root, issuer_machine, source_kind, source_id, transit_runtime_id, upstream_lineage_json, agent_name, friend_mcp,
         per_share_micro_usd, shares, remaining_shares, issued_at, expires_at, status, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
       packetId, issuerRoot, issuerMachine, sourceKind, sourceId, borrowed ? transitRuntimeId : null, borrowed ? JSON.stringify(upstreamLineage) : null,
@@ -390,6 +405,7 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
     db,
     nodeTag,
     transitSources,
+    issued,
     createPacket,
     packet: id => packetView(one('SELECT * FROM packets WHERE packet_id = ?', id)),
     packets: () => all('SELECT * FROM packets ORDER BY issued_at DESC, packet_id').map(packetView),

@@ -18,7 +18,49 @@ export const PRICE_REFRESH_MS = 24 * 60 * 60 * 1000;
 const PRICE_TIMEOUT_MS = 60_000;
 const BUILTIN = new URL('./prices-builtin.json', import.meta.url);
 
-const KIMI_K31_PRO = 'moonshot/kimi-k3.1-pro';
+export const KIMI_K31_PRO = 'moonshot/kimi-k3.1-pro';
+// ---- 原始型号归并：与 Token 消耗榜 plugins/token-board/lib/usage.mjs 的同名几项逐字同源（插件须自包含，不能跨插件 import；
+// test/plugins/friends/prices.test.mjs 核对两份一致），两边须一起改。 ----
+const MODEL_NAME_ALIASES = new Map([
+  ['kimi-code/k3.1-pro', KIMI_K31_PRO],
+  ['opencode-go/kimi-k3.1-pro', KIMI_K31_PRO],
+]);
+// 免费来源的后缀：`-free`、`:free`（大小写不敏感，只剥一次）与同名的付费型号是同一个模型，归并进基础型号一行；只认这一个白名单后缀，
+// 不做通用前缀退化（`-mini`、`-pro`、`-flash`、`-highspeed`、`-thinking`、版本号都是别的型号）。剥完的名字必须还是个型号：最后一个 `/` 之后
+// 那一段非空、末尾不是分隔符（`-`、`:`、`/`）或空白，所以 `-free`、`provider/:free`、`foo--free`、`foo:-free` 原样返回；裸词 `free`、`my-free-model` 本就不匹配。
+const FREE_SUFFIX = /[-:]free$/i;
+export function stripFreeSuffix(name) {
+  if (typeof name !== 'string' || !name) return name;
+  const matched = FREE_SUFFIX.exec(name);
+  if (!matched) return name;
+  const base = name.slice(0, matched.index);
+  return base.slice(base.lastIndexOf('/') + 1) && !/[-:/\s]$/.test(base) ? base : name;
+}
+/** 只套精确的全局型号别名，不剥后缀：已经归并过的名字（同型号映射的 `same`、`normalized` 的借用记录、价格键）用它，严格幂等。 */
+export const aliasModelName = name => MODEL_NAME_ALIASES.get(name) ?? name;
+/**
+ * 原始（未经映射、未归并）型号 ID 的归并名：精确别名最先；否则**只剥一次** `-free`／`:free` 后缀，剥完再查一次别名
+ * （`kimi-code/k3.1-pro:free` → `kimi-code/k3.1-pro` → `moonshot/kimi-k3.1-pro`）。已归并的名字不能再过它，否则 `x-free-free` 会被剥第二次。
+ */
+export function canonicalModelName(name) {
+  if (MODEL_NAME_ALIASES.has(name)) return MODEL_NAME_ALIASES.get(name);
+  const base = stripFreeSuffix(name);
+  return base === name ? name : MODEL_NAME_ALIASES.get(base) ?? base;
+}
+
+/**
+ * 一行归并用的型号名：依次取 `served`、`same`、`asked`、旧标签 `model` 或服务接口种类。原始 ID（`served`、`asked`、`model`、接口种类）套精确别名并单次剥 `-free`／`:free`；
+ * 同型号映射给出的 `same` 已是最终名字（含用户显式写下的、带后缀的名字，和写成自身表示不归并的名字），只套精确别名，不再剥后缀。
+ * `same` 只在本机行取数时（markSame）或读到别人记录里的 `u` 时才有，
+ * 展开的请求项仍是原始 `asked` 与接口种类（不改写，`-free`／`:free` 的原请求 ID 照旧作为子项）。
+ */
+export const modelName = row => {
+  if (row.served != null) return canonicalModelName(row.served);
+  if (row.same != null) return aliasModelName(row.same);
+  return canonicalModelName(row.asked ?? row.model ?? row.api);
+};
+// ---- 原始型号归并到此为止 ----
+
 const PLACEHOLDER = 'sample_spec';
 const DATE_SUFFIX = /(?:[-@]\d{8}|-\d{4}-\d{2}-\d{2})$/;
 const TIER_SUFFIX = /(?:-(?:xhigh|high|medium|low|minimal|thinking))+$/i;
@@ -143,7 +185,6 @@ const MODEL_ALIASES = {
   'kimi-code/k3-256k': 'moonshot/kimi-k3',
   'kimi-code/k3.1-pro-highspeed': 'moonshot/kimi-k3.1-pro-highspeed',
 };
-const CANONICAL = new Map([['kimi-code/k3.1-pro', KIMI_K31_PRO], ['opencode-go/kimi-k3.1-pro', KIMI_K31_PRO]]);
 
 // ①～④（同 token-board）：名字本身、去日期后缀、精确别名。返回 { key, via }，查不到是 null。
 function listed(name, table, providers = OFFICIAL_PROVIDERS) {
@@ -197,13 +238,13 @@ const versionOf = (source, table) => `${source}:${createHash('sha256').update(JS
  * 各有自己的版本；`dir` 给了就把拉到的表缓存在 `dir/prices.json`。
  * `refresh()` 直接经 HTTPS 拉 LiteLLM 与 Models.dev（一天最多一次，`force` 不受限）；哪一路拉不到就留着那一路已有的表与版本，主价源没有缓存就是内置快照。
  */
-// 每项都是四个有限数的价格表。
-const isTable = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-  && Object.values(value).every(price => Array.isArray(price) && price.length === 4 && price.every(Number.isFinite));
+// 非空、每项都是四个有限非负数的价格表。
+const isTable = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0
+  && Object.values(value).every(price => Array.isArray(price) && price.length === 4 && price.every(rate => Number.isFinite(rate) && rate >= 0));
 // 缓存里的 Models.dev 副表：`{ version, table }`；旧缓存直接存的是价格表，读时补上按内容算的版本；别的形状当作没有。
 function cachedModelsDev(saved) {
   if (typeof saved?.version === 'string' && isTable(saved.table)) return { version: saved.version, table: saved.table };
-  return isTable(saved) && Object.keys(saved).length ? { version: versionOf('models.dev', saved), table: saved } : null;
+  return isTable(saved) ? { version: versionOf('models.dev', saved), table: saved } : null;
 }
 
 export function createPriceSource({ fetch = globalThis.fetch, dir = null, now = Date.now } = {}) {
@@ -212,8 +253,10 @@ export function createPriceSource({ fetch = globalThis.fetch, dir = null, now = 
 
   async function load() {
     if (current) return current;
-    const saved = file && await readFile(file, 'utf8').then(JSON.parse, () => null);
-    if (saved && typeof saved.version === 'string' && saved.table && typeof saved.table === 'object') {
+    // 缓存缺失、JSON 损坏或主表不是合法价格表都当作没有缓存，回退内置快照；之后 refresh() 照常覆写。
+    let saved = null;
+    if (file) try { saved = JSON.parse(await readFile(file, 'utf8')); } catch {}
+    if (typeof saved?.version === 'string' && isTable(saved.table)) {
       attemptedAt = Number.isFinite(saved.attemptedAt) ? saved.attemptedAt : null;
       current = { version: saved.version, table: saved.table, modelsDev: cachedModelsDev(saved.modelsDev) };
     } else current = { ...await builtinPrices(), modelsDev: null };
@@ -241,7 +284,6 @@ export function createPriceSource({ fetch = globalThis.fetch, dir = null, now = 
 }
 
 const COUNTS = ['input', 'output', 'cacheRead', 'cacheWrite'];
-const modelOf = identity => (typeof identity === 'string' ? identity : identity?.served ?? identity?.asked ?? identity?.model);
 
 /**
  * 一轮用量按型号计价：`usage` 是 `{ input, output, cacheRead, cacheWrite }`（非负整数 Token），`modelIdentity` 是型号名或 `{ served, asked, model }`，
@@ -254,8 +296,9 @@ export function estimateTurnMicroUsd(usage, modelIdentity, priceTable) {
   for (const field of COUNTS) {
     if (!Number.isSafeInteger(usage?.[field] ?? 0) || (usage?.[field] ?? 0) < 0) throw new TypeError(`usage.${field} 须是非负整数`);
   }
-  const asked = modelOf(modelIdentity);
-  const name = typeof asked === 'string' ? CANONICAL.get(asked) ?? asked : '';
+  // 与 Token 消耗榜一样先归并原始型号（精确别名、单次剥 `-free`／`:free`）再查价。
+  const merged = typeof modelIdentity === 'string' ? canonicalModelName(modelIdentity) : modelName(modelIdentity ?? {});
+  const name = typeof merged === 'string' ? merged : '';
   const sources = [{ version: priceTable.version, table: priceTable.table },
     ...(priceTable.modelsDev ? [{ ...priceTable.modelsDev, providers: MODELS_DEV_PROVIDERS }] : [])];
   const found = name ? resolveAcross(name, sources) : null;

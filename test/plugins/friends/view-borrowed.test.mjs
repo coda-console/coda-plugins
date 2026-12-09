@@ -308,3 +308,38 @@ test('a relayed packet whose upstream is unavailable says so on the card, with t
   const [row] = borrowRows(page, await openFriend(page, FRIEND));
   assert.ok(row.textContent.includes('剩余 $0.50') && row.textContent.includes('上游不可用'), row.textContent);
 });
+
+test('a borrowed packet\'s badge follows the same live status as its body: used up, paused for audit, expired and upstream unavailable are never shown as available', async t => {
+  const at = Date.now(), packetOf = (id, over) => ({ targetId: id, friend: FRIEND, label: `红包 ${id}`, agent: 'claude-sdk', available: true, shareQuota: false, grantKind: 'packet', quota: null,
+    packet: { expiresAt: at + 3 * 86_400_000, budgetMicroUsd: 500_000, spentMicroUsd: 0, remainingMicroUsd: 500_000, status: 'active', fetchedAt: 1, ...over } });
+  const { page } = await open(t, borrowed([
+    packetOf('ok', {}),
+    packetOf('used', { status: 'exhausted', spentMicroUsd: 500_000, remainingMicroUsd: 0 }),
+    packetOf('audit', { status: 'paused_audit' }),
+    packetOf('expired', { status: 'expired' }),
+    packetOf('clock', { expiresAt: at - 1000 }),
+    packetOf('upstream', { status: 'upstream_unavailable' }),
+  ]));
+  const rows = borrowRows(page, await openFriend(page, FRIEND));
+  const badges = rows.map(row => page.all(n => n.tag === 'span' && cls(n).startsWith('badge '), row)[0]);
+  assert.deepEqual(badges.map(n => [n.textContent, cls(n)]), [
+    ['可用', 'badge bound'],
+    ['已用完', 'badge pending'],
+    ['待核算，已暂停', 'badge conflict'],
+    ['已过期', 'badge pending'],
+    ['已过期', 'badge pending'],
+    ['上游不可用', 'badge conflict'],
+  ]);
+  assert.ok(rows[4].textContent.includes('已过期'), '正文同样按时钟说已过期');
+});
+
+test('a borrowed packet with no expiry read yet is not called expired', async t => {
+  for (const expiresAt of [null, undefined]) {
+    const { page } = await open(t, borrowed([{ targetId: 'p', friend: FRIEND, label: '红包 p', agent: 'claude-sdk', available: true, shareQuota: false, grantKind: 'packet', quota: null,
+      packet: { expiresAt } }]));
+    const [row] = borrowRows(page, await openFriend(page, FRIEND));
+    const badge = page.all(n => n.tag === 'span' && cls(n).startsWith('badge '), row)[0];
+    assert.deepEqual([badge.textContent, cls(badge)], ['可用', 'badge bound'], String(expiresAt));
+    assert.ok(!row.textContent.includes('已过期'), row.textContent);
+  }
+});

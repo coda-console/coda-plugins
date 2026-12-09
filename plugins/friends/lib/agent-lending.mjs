@@ -545,6 +545,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   // ---- 好友桥 ----
 
   const refused = () => fail('forbidden', '来访身份没有这份 Agent 授权');
+  const UNSETTLED = { code: 'unsupported', message: '出借方的 Agent 插件暂不支持红包结算' };
 
   function manageFrom(ctx) {
     const { caller } = ctx;
@@ -584,7 +585,8 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     const { machine: holder } = await identity({ strict: true });
     const policy = await store.agentExecutionGrant({ target, participant, authorizationId, agent: provider.spec.nativeAgent, holder, legacyMachine });
     if (!policy || caller.plugin === 'codex' && agentSubject(policy.row).kind !== 'rootAuthor') return null;
-    return grantPolicy(policy);
+    // 红包授权：运行时此刻不再声明由好友插件结算（适配器降级）就不开新轮。
+    return grantPolicy(policy, () => (provider.spec.settlementOwner === 'friends' ? null : UNSETTLED));
   }
 
   // 一份授权此刻的执行授权（纯只读）。红包授权：只读正本此刻的状态，不能用（本层，或 `upstream()` 说上游已知不可用）就给结构化的拒绝且 limit 为 0，
@@ -793,6 +795,8 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     if (upstream) return json({ ok: false, code: 'service_unavailable', message: `${upstream.message}，稍后再领` });
     const provider = packet.sourceKind === 'borrowed' ? { id: packet.transitRuntimeId } : (await packetSource(packet.sourceId)).provider;
     if (!provider) return json({ ok: false, code: 'service_unavailable', message: '出借方的 Agent 暂时不可用，稍后再领' });
+    // 原生的：隔离运行时此刻还要声明由好友插件结算（适配器降级后不再声明的先不给领，不扣份）。
+    if (packet.sourceKind !== 'borrowed' && provider.spec?.settlementOwner !== 'friends') return json({ ok: false, ...UNSETTLED, message: `${UNSETTLED.message}，稍后再领` });
     let claimed;
     try { claimed = packets.claim({ packetId: packet.packetId, rootAuthor: peer.rootAuthor, granteeMachine: peer.machine, providerId: provider.id }); }
     catch (error) {

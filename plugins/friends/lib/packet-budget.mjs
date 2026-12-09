@@ -116,6 +116,11 @@ export function sliderCeilingUsd(estimatedUsd) {
   for (let scale = 1000; ; scale *= 10) for (const step of [1, 2, 5]) if (step * scale >= target) return step * scale;
 }
 
+/** 推算结果的滑杆上限（美元）：有效推算值（上游红包、比例公式、历史中位数）按 sliderCeilingUsd 加裕量进档；回退到默认上限的就是默认上限本身（$200），与提示一致。 */
+export function budgetCeilingUsd(result) {
+  return result.basis === 'default' ? DEFAULT_BUDGET_MICRO_USD / MICRO_USD : sliderCeilingUsd(result.estimatedRemainingMicroUsd / MICRO_USD);
+}
+
 /**
  * 每份金额按整美分对齐：取最接近 `totalMicroUsd / shares` 的整美分（至少 $0.01）。
  * 返回 `{ perShareMicroUsd, shares, actualTotalMicroUsd, adjusted }`；`$1.00 / 3` 是每份 330_000、合计 990_000。

@@ -631,3 +631,97 @@ test('a write-off for a round that already has a pending late charge is refused 
   assert.deepEqual([charge.state, charge.microUsd, charge.priceSource], ['settled', 70_000, 'exact']);
   assert.deepEqual([h.packetStore.grant(grant).spentMicroUsd, h.packetStore.adjustments().length], [70_000, 0]);
 });
+
+test('issuing again with the same packetId gives back the same packet and share code without signing a second one; other parameters are a conflict', async t => {
+  const h = await setup(t);
+  const packetId = '00000000-0000-4000-8000-0000000000a1';
+  const first = await issue(h, { packetId });
+  assert.equal(first.packetId, packetId);
+  h.clock.at += 60_000;
+  const again = await issue(h, { packetId });
+  assert.deepEqual(again, first, '原红包与原分享码');
+  assert.equal(h.signs.length, 1, '没有再签');
+  assert.equal(h.packetStore.packets().length, 1, '正本里只有一个');
+  await assert.rejects(issue(h, { packetId, shares: 3 }), { code: 'conflict', effects: 'none' });
+  await assert.rejects(issue(h, { packetId: 'not-a-uuid' }), { code: 'invalid_input' });
+  assert.equal(h.packetStore.packets().length, 1);
+  assert.notEqual((await issue(h)).packetId, packetId, '不给 packetId 是新红包');
+});
+
+test('a native runtime that stops declaring Friends as settlement owner refuses first claims without taking a share and new rounds, while a share already claimed is still returned', async t => {
+  const h = await setup(t);
+  const packet = await issue(h);
+  const first = await (await h.open('packet-claim', { packet: packet.packetId })).json();
+  await h.store.checkAgentParticipant({ grant: first.grant, target: RUNTIME_ID, participant: PARTICIPANT, caller: h.caller(F1M, F1), create: true });
+  assert.equal((await h.grantCheck()).limit, Number.MAX_SAFE_INTEGER);
+  // 适配器降级：隔离运行时还在，但不再声明 settlementOwner。
+  const [runtime] = await h.host.coda.list(RUNTIME, { scope: 'local' });
+  const { settlementOwner: _owner, ...spec } = runtime.spec, stale = { ...runtime, spec };
+  h.onList = kind => (kind === RUNTIME ? [stale] : undefined);
+  const get = h.coda.get;
+  h.coda.get = async ref => (ref.kind === RUNTIME && ref.id === RUNTIME_ID ? stale : get(ref));
+  addFriend2(h);
+  const refused = await (await h.open('packet-claim', { packet: packet.packetId }, h.caller(F2M, F2))).json();
+  assert.deepEqual([refused.ok, refused.code], [false, 'unsupported']);
+  assert.equal(h.packetStore.packet(packet.packetId).remainingShares, 1, '没扣份');
+  const again = await (await h.open('packet-claim', { packet: packet.packetId })).json();
+  assert.deepEqual([again.ok, again.created, again.grant], [true, false, first.grant], '已领的幂等查回');
+  const denied = await h.grantCheck();
+  assert.deepEqual([denied.limit, denied.denied?.code, denied.requireSettlement], [0, 'unsupported', undefined]);
+});
+
+test('a claim tried on several entries keeps an unknown outcome: after a broken link or an HTTP 5xx, a later clean refusal does not turn it into effects none', async t => {
+  const issuer = await setup(t);
+  const packet = await issue(issuer);
+  const claimer = createMockCoda({ plugin: { id: 'friends' } });
+  t.after(() => claimer.close());
+  const friends = [{ node: 'peer-node', scope: 'tailnet/y', author: ROOT, bound: true, machine: MK, certified: true },
+    { node: 'peer-2', scope: 'tailnet/y', author: ROOT, bound: true, machine: key('7'), certified: true }];
+  // `first`：直连正本机那个入口的结果，抛出的错误或 HTTP 状态码；第二个入口答 403。
+  const service = first => createPackets({ ...claimer.coda,
+    get: async () => ({ kind: ACCORD, id: 'local', spec: { author: F1 }, status: { certificate: { key: F1M, root: F1, active: true }, friends } }),
+    query: async (ref, operation, input) => (operation === 'records' ? { records: [], truncated: false } : { ok: true, author: input.record.author, signer: input.record.cert.key }),
+    openStream: async (ref, name, { suffix }) => {
+      if (!suffix.startsWith('/peer-node/')) return new Response('', { status: 403 });
+      if (first instanceof Error) throw first;
+      return new Response('', { status: first });
+    } }, { store: null, lending: null, settlement: null, prices, now: () => issuer.clock.at });
+  const outcome = async first => {
+    const error = await service(first).self['packets.claim']({ code: packet.code }).catch(one => one);
+    return [error.code, error.effects];
+  };
+  assert.deepEqual(await outcome(new Error('连接超时')), ['forbidden', 'unknown'], '断线在先，最后的拒绝不能说什么都没写');
+  for (const status of [500, 502, 503]) assert.deepEqual(await outcome(status), ['forbidden', 'unknown'], `HTTP ${status} 在先同样结果不明`);
+  assert.deepEqual(await outcome(Object.assign(new Error('入口不认'), { code: 'not_found', effects: 'none' })), ['forbidden', 'none'], '明确说没写的错误');
+  for (const status of [400, 403, 404]) assert.deepEqual(await outcome(status), ['forbidden', 'none'], `提交前就拒的 HTTP ${status}`);
+});
+
+test('lent executions that ended without usage make the spend incomplete: no proportional formula, the default limit with a $200 ceiling', async t => {
+  const h = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  h.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
+  usageCore(h, { executions: [lentFact('e1', NOW - DAY, 1_000_000), lentFact('e2', NOW - 2 * DAY, 1_000_000, { usage: undefined })] });
+  const result = await h.packets.self['packets.estimate']({ agent: AGY });
+  assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd, result.ceilingUsd], ['default', 'usage_incomplete', 200_000_000, 200]);
+  assert.match(result.hint, /未读全/);
+});
+
+test('local buckets with fewer reported turns than turns make the spend incomplete: no proportional formula', async t => {
+  const h = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  h.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
+  usageCore(h, { buckets: [{ start: NOW - DAY, agent: 'antigravity', input: 1_000_000, served: 'claude-opus-5-5', turns: 3, reportedTurns: 2 }] });
+  const result = await h.packets.self['packets.estimate']({ agent: AGY });
+  assert.deepEqual([result.basis, result.reason, result.ceilingUsd], ['default', 'usage_incomplete', 200]);
+  // 都报上了的照常按比例。
+  const full = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  full.onList = h.onList;
+  usageCore(full, { buckets: [{ start: NOW - DAY, agent: 'antigravity', input: 1_000_000, served: 'claude-opus-5-5', turns: 3, reportedTurns: 3 }] });
+  assert.equal((await full.packets.self['packets.estimate']({ agent: AGY })).basis, 'proportional');
+});
+
+test('a native agent with no history falls back to the default limit and its slider ceiling is that $200, not a padded $300', async t => {
+  const h = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  usageCore(h);
+  const result = await h.packets.self['packets.estimate']({ agent: AGY });
+  assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd, result.ceilingUsd], ['default', 'no_history', 200_000_000, 200]);
+  assert.match(result.hint, /默认上限 \$200\.00/);
+});

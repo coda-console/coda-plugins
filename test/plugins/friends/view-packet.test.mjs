@@ -188,7 +188,8 @@ test('issuing a packet: this machine\'s own and borrowed agents are offered, the
   assert.deepEqual(writes(log), []);
   issue.fire('click');
   await flush();
-  assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.msg).map(({ type, rid, ...rest }) => rest), [{ agent: AGENT, sourceKind: 'native', perShareMicroUsd: 330_000, shares: 3, days: 14 }]);
+  assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.msg).map(({ type, rid, packetId, ...rest }) => rest), [{ agent: AGENT, sourceKind: 'native', perShareMicroUsd: 330_000, shares: 3, days: 14 }]);
+  assert.match(sentOf(log, 'packets.issue')[0].msg.packetId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, '带一个幂等的 packetId');
   assert.ok(dialog.textContent.includes('coda-packet-v1:issued.sig'));
   assert.equal(page.all(n => n.tag === 'svg' && n.attrs.role === 'img', dialog).length, 1, '二维码');
   buttonIn(page, dialog, '复制分享码').fire('click');
@@ -664,4 +665,170 @@ test('a lock left by a claim whose outcome is unknown is kept when a later retry
   await flush();
   assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '重开后也锁在身份 A');
   assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a']);
+});
+
+test('a failed issue retried with the same form reuses its packetId; a changed form or a success starts a new one', async t => {
+  let fail = true;
+  const { page, log } = await open(t, { answers: { 'packets.issue': msg => {
+    if (fail) throw new Error('模块没有回应');
+    return { packetId: msg.packetId, agentName: 'Claude', perShareMicroUsd: msg.perShareMicroUsd, shares: msg.shares, remainingShares: msg.shares, status: 'active',
+      expiresAt: Date.now() + msg.days * 86_400_000, code: 'coda-packet-v1:issued.sig' };
+  } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  page.all(n => n.tag === 'select' && n.attrs['aria-label'] === 'Agent', dialog)[0].fire('change', { target: { value: `native:${AGENT}` } });
+  await flush();
+  const input = label => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === label, dialog)[0];
+  const issue = () => page.all(n => n.tag === 'button' && /发出/.test(n.textContent), dialog)[0].fire('click');
+  const ids = () => sentOf(log, 'packets.issue').map(s => s.msg.packetId);
+  issue();
+  await flush();
+  assert.ok(dialog.textContent.includes('模块没有回应'));
+  issue();
+  await flush();
+  assert.equal(ids().length, 2);
+  assert.equal(ids()[1], ids()[0], '同一份表单重试沿用同一个 packetId');
+  input('份数').value = '2';
+  input('份数').fire('input');
+  issue();
+  await flush();
+  assert.notEqual(ids()[2], ids()[0], '表单变了换新号');
+  fail = false;
+  issue();
+  await flush();
+  assert.equal(ids()[3], ids()[2], '变了之后的重试沿用新号');
+  assert.ok(dialog.textContent.includes('coda-packet-v1:issued.sig'));
+  buttonIn(page, dialog, '再发一个').fire('click');
+  await flush();
+  issue();
+  await flush();
+  assert.notEqual(ids()[4], ids()[3], '发成功之后再发是新号');
+});
+
+test('any edit of the form drops the packetId left by a lost reply: shares 2→3→2 back to the same values still issues under a new packetId, and so does each other field', async t => {
+  const { page, log } = await open(t, { answers: { 'packets.issue': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  const select = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === 'Agent', dialog)[0];
+  select.fire('change', { target: { value: `native:${AGENT}` } });
+  await flush();
+  const input = label => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === label, dialog)[0];
+  const set = (label, value) => { input(label).value = value; input(label).fire('input', { target: input(label) }); };
+  const issue = async () => { page.all(n => n.tag === 'button' && /发出/.test(n.textContent), dialog)[0].fire('click'); await flush(); };
+  const ids = () => sentOf(log, 'packets.issue').map(s => s.msg.packetId);
+  set('份数', '2');
+  await issue();
+  await issue();
+  assert.equal(ids()[1], ids()[0], '没动过表单的重试沿用同一个');
+  set('份数', '3');
+  set('份数', '2');
+  await issue();
+  assert.equal(new Set(ids()).size, 2, '份数改了又改回：同样的参数也是新号');
+  const [before, after] = sentOf(log, 'packets.issue').slice(-2).map(({ msg: { rid, packetId, ...rest } }) => rest);
+  assert.deepEqual(after, before, '参数与改之前完全一样');
+  assert.equal(after.shares, 2);
+  const edits = [
+    () => set('总额（美元）', input('总额（美元）').value),
+    () => set('自定义天数', ''),
+    () => page.all(n => n.tag === 'button' && n.textContent === '14 天', dialog)[0].fire('click'),
+    () => { select.fire('change', { target: { value: `native:${AGENT}` } }); return flush(); },
+  ];
+  for (const edit of edits) {
+    const before = new Set(ids()).size;
+    await edit();
+    await issue();
+    assert.equal(new Set(ids()).size, before + 1, edit.toString());
+  }
+});
+
+test('clicking the days already chosen is no edit: the retry keeps its packetId; moving to 14 days and back to 7 starts a new one', async t => {
+  const { page, log } = await open(t, { answers: { 'packets.issue': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  page.all(n => n.tag === 'select' && n.attrs['aria-label'] === 'Agent', dialog)[0].fire('change', { target: { value: `native:${AGENT}` } });
+  await flush();
+  const days = label => page.all(n => n.tag === 'button' && n.textContent === label, dialog)[0].fire('click');
+  const issue = async () => { page.all(n => n.tag === 'button' && /发出/.test(n.textContent), dialog)[0].fire('click'); await flush(); };
+  const ids = () => sentOf(log, 'packets.issue').map(s => s.msg.packetId);
+  await issue();
+  days('7 天');
+  await issue();
+  assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.msg.days), [7, 7]);
+  assert.equal(ids()[1], ids()[0], '再点已选的 7 天不算改动');
+  days('14 天');
+  days('7 天');
+  await issue();
+  assert.equal(sentOf(log, 'packets.issue')[2].msg.days, 7);
+  assert.notEqual(ids()[2], ids()[0], '换到 14 天再回 7 天是新号');
+});
+
+test('an estimate landing after a failed submit leaves the submitted total alone, and the retry sends the same packetId and amount', async t => {
+  const pending = {};
+  const { page, log, input, choose } = await packetForm(t, {
+    'packets.estimate': msg => new Promise(resolve => { pending[msg.sourceKind] = resolve; }),
+    'packets.issue': () => { throw new Error('模块没有回应'); },
+  });
+  choose(`native:${AGENT}`);
+  await flush();
+  pending.native({ estimatedRemainingMicroUsd: 42_000_000, ceilingUsd: 50, hint: 'A 的推算' });
+  await flush();
+  assert.equal(input('总额（美元）').value, '42.00');
+  // 换来源，新推算还没回来就点发出（失败，留下待重试的 packetId）。
+  choose(`borrowed:${BORROWED}`);
+  await flush();
+  const issue = async () => { page.all(n => n.tag === 'button' && /发出/.test(n.textContent), packetsDialog(page))[0].fire('click'); await flush(); };
+  await issue();
+  pending.borrowed({ estimatedRemainingMicroUsd: 3_000_000, ceilingUsd: 10, hint: 'B 的推算' });
+  await flush();
+  assert.equal(input('总额（美元）').value, '42.00', '迟到的推算不改已提交的总额');
+  assert.equal(input('总额滑杆').attrs.max, '10.00', '滑杆上限照常跟上');
+  await issue();
+  const [first, retry] = sentOf(log, 'packets.issue').map(({ msg: { rid, ...rest } }) => rest);
+  assert.deepEqual(retry, first, '同一 packetId、同一金额');
+  assert.equal(first.perShareMicroUsd, 42_000_000);
+});
+
+test('an issued packet still claimable offers to copy its share code again and to show its QR code from the history row', async t => {
+  const packet = { packetId: 'p7', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 2, remainingShares: 1, status: 'active', expiresAt: Date.now() + 86_400_000,
+    code: 'coda-packet-v1:kept.sig', grants: [], unresolved: [] };
+  const gone = { ...packet, packetId: 'p8', status: 'revoked', code: 'coda-packet-v1:gone.sig' };
+  const { page, log } = await open(t, { answers: { 'packets.list': () => ({ packets: [packet, gone] }) } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  const kebabs = () => page.all(n => n.tag === 'button' && cls(n) === 'kebab', dialog);
+  const item = label => page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith(label), dialog)[0];
+  assert.equal(kebabs().length, 1, '已收回的没有菜单');
+  kebabs()[0].fire('click');
+  item('复制分享码').fire('click');
+  await flush();
+  assert.equal(log.copied, 'coda-packet-v1:kept.sig');
+  assert.ok(dialog.textContent.includes('coda-packet-v1:kept.sig') && buttonIn(page, dialog, '已复制'));
+  assert.equal(page.all(n => n.tag === 'svg' && n.attrs.role === 'img', dialog).length, 1, '二维码');
+  buttonIn(page, dialog, '再发一个').fire('click');
+  await flush();
+  assert.equal(page.all(n => n.tag === 'svg' && n.attrs.role === 'img', dialog).length, 0);
+  kebabs()[0].fire('click');
+  item('查看分享码与二维码').fire('click');
+  await flush();
+  assert.equal(page.all(n => n.tag === 'svg' && n.attrs.role === 'img', dialog).length, 1);
+  assert.ok(buttonIn(page, dialog, '复制分享码'));
+  assert.deepEqual(writes(log), [], '只是再拿出分享码，不发新红包');
+});
+
+test('a submitted claim whose outcome is unknown keeps the identity lock even though the last error was a clean refusal from another entry', async t => {
+  // 首个入口 HTTP 500、下一个入口 403：模块（packets.claim）抛出的错误是 effects: 'unknown'，页面按结果不明处理，锁住身份 A。
+  const { page, log } = await open(t, { machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.claim': () => { throw Object.assign(new Error('发放方没有认出你的身份'), { effects: 'unknown' }); } } });
+  const dialog = claimDialog(page);
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('发放方没有认出你的身份'));
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '身份 B 的那台不能选');
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a']);
 });

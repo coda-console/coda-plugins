@@ -1,7 +1,7 @@
 // 发红包弹层的纯逻辑：可分享剩余美元推算（比例公式的前提、回退链）、1-2-5 滑杆上限、整美分每份对齐。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DEFAULT_BUDGET_MICRO_USD, alignPacketBudget, estimateShareableBudget, sliderCeilingUsd } from '../../../plugins/friends/lib/packet-budget.mjs';
+import { DEFAULT_BUDGET_MICRO_USD, alignPacketBudget, budgetCeilingUsd, estimateShareableBudget, sliderCeilingUsd } from '../../../plugins/friends/lib/packet-budget.mjs';
 
 const HOUR = 3_600_000, DAY = 24 * HOUR, WEEK = 7 * DAY, USD = 1_000_000;
 const NOW = Date.UTC(2026, 11, 9, 12);
@@ -97,4 +97,15 @@ test('each share is aligned to whole cents and the actual total follows', () => 
     { totalMicroUsd: Number.MAX_SAFE_INTEGER, shares: 2 ** 40 }]) {
     assert.throws(() => alignPacketBudget(bad), RangeError, JSON.stringify(bad));
   }
+});
+
+test('the slider ceiling of a default fallback is the default $200 itself; only real estimates get the 15% margin and the step', () => {
+  for (const input of [{ usageAccess: 'denied' }, { usageAccess: 'granted', spend: [] }, { usageAccess: 'granted', spendComplete: false }, { usageAccess: 'granted', upstream: { kind: 'ordinary' } }]) {
+    const result = estimateShareableBudget({ now: 0, ...input });
+    assert.equal(result.basis, 'default', JSON.stringify(input));
+    assert.equal(budgetCeilingUsd(result), 200, JSON.stringify(input));
+    assert.equal(sliderCeilingUsd(DEFAULT_BUDGET_MICRO_USD / 1_000_000), 300, '同样的 $200 当推算值是会进到 $300 的');
+  }
+  assert.equal(budgetCeilingUsd(estimateShareableBudget({ now: 0, upstream: { kind: 'packet', remainingMicroUsd: 12_340_000 } })), 20);
+  assert.equal(budgetCeilingUsd({ basis: 'history_median', estimatedRemainingMicroUsd: 200_000_000 }), 300);
 });

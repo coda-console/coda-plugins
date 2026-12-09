@@ -176,8 +176,9 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
     const runtime = await held(record.id);
     const peer = caller?.delegatedFriend ?? caller?.friend;
     if (!runtime || !peer || principal?.[0] !== 'friend' || principal[1] !== (peer.rootAuthor ?? null)) return null;
-    const policy = await lending.transitGrant({ target: runtime.id, upstreamTarget: runtime.spec.transit.upstreamTarget, participant, authorizationId,
-      upstream: () => upstreamDenial(runtime.spec.transit.upstreamTarget) });
+    // 已建链的新轮 Core 复用持久路由、不再调 transit-route：这里同样按 lineage 查同空间成环（标记晚到也拒开新轮）。
+    const upstream = runtime.spec.transit.upstreamTarget, denied = await relayDenial(upstream);
+    const policy = await lending.transitGrant({ target: runtime.id, upstreamTarget: upstream, participant, authorizationId, upstream: () => denied });
     if (!policy || peer[policy.subject.kind] !== policy.subject.key) return null;
     const { subject: _subject, isolation: _isolation, ...grant } = policy;
     return grant;

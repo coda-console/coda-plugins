@@ -7,7 +7,7 @@
 // - 收回：红包标为已撤，每份已领的授权排一笔撤权调整，先封 Core 旧版本再落账（lib/packet-settlement.mjs）。
 // - 预览与领取（领取方）：本机验签后给人看；用户确认才经好友流向发放方正本机的 packet-claim 领一份。
 import { randomUUID } from 'node:crypto';
-import { estimateShareableBudget, MICRO_USD, sliderCeilingUsd } from './packet-budget.mjs';
+import { budgetCeilingUsd, estimateShareableBudget } from './packet-budget.mjs';
 import { FIELD_BYTES, NAME_MAX, PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, verifyPacketRecord } from './packet-code.mjs';
 import { priceUsage } from './packet-settlement.mjs';
 import { estimateTurnMicroUsd } from './prices.mjs';
@@ -71,15 +71,20 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     return { record, friendMcp };
   }
 
-  async function issue({ agent, sourceKind = 'native', perShareMicroUsd, shares, days } = {}) {
+  // `packetId`：调用方给的幂等号（同一次表单提交的重试用同一个）。正本里已有这个号、核心参数一致就原样给回那个红包与分享码，不再签第二个；
+  // 不一致报 conflict。不给就新起一个。
+  async function issue({ agent, sourceKind = 'native', perShareMicroUsd, shares, days, packetId = randomUUID() } = {}) {
     if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) throw fail('invalid_input', `有效天数须是 1 到 ${MAX_DAYS} 的整数`);
     if (!['native', 'borrowed'].includes(sourceKind)) throw fail('invalid_input', 'sourceKind 须是 native 或 borrowed');
+    if (!isUuid(packetId)) throw fail('invalid_input', 'packetId 须是 UUID');
+    const prior = store.issued({ packetId, sourceKind, sourceId: agent, perShareMicroUsd, shares, durationMs: days * DAY });
+    if (prior) return prior;
     const { record, friendMcp, source } = sourceKind === 'borrowed' ? await transitGate(agent) : await gate(agent);
     const accord = await coda.get(ACCORD), signer = signerOf(accord), machine = machineOf(accord), bridge = lending.id();
     if (!signer.person || !signer.canSign) throw fail('invalid_state', '发红包要用个人身份签名：前往客户端「设置 › 身份」绑定或续期证书');
     if (!isAuthor(machine)) throw fail('invalid_state', '读不出本机的机器钥匙');
     if (!bridge) throw fail('service_unavailable', '好友桥还在启动，稍后再发');
-    const issuedAt = now(), packetId = randomUUID();
+    const issuedAt = now();
     const body = { v: 1, issuerMachine: machine, agentName: publicAgentName(record.spec.title, record.spec.agent), perShareMicroUsd, shares,
       issuedAt, expiresAt: issuedAt + days * DAY, entryHint: bridge };
     const problem = packetBodyProblem(body);
@@ -160,7 +165,9 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     const record = await verified(code), { body } = record;
     const friends = await issuerFriends(record);
     if (!friends.length) throw fail('forbidden', '发红包的人还不是这台电脑的好友：先互加好友再领');
-    let last = fail('unavailable', '找不到发放方的领取入口：等 TA 的电脑在线后再试');
+    // 有一次结果不明（断线、超时、5xx 等，没有明确说 effects: 'none' 或在提交前就拒的 400/403/404）就可能已在正本领到：
+    // 之后的入口再明确拒绝，最后的错误也不能说什么都没写。
+    let last = fail('unavailable', '找不到发放方的领取入口：等 TA 的电脑在线后再试'), uncertain = false;
     for (const friend of friends) {
       // 直连正本机只传 { packet }（旧版正本的流只收它）；经同空间入口才带 issuer（签名体里的正本机），入口据此单跳交给它。
       const search = `?${new URLSearchParams({ packet: record.id, ...(friend.machine === body.issuerMachine ? {} : { issuer: body.issuerMachine }) })}`;
@@ -169,9 +176,11 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
         let response;
         try { response = await coda.openStream(ACCORD, 'friend', { suffix, search }); } catch (error) {
           last = error;
+          uncertain ||= error?.effects !== 'none';
           continue;
         }
         if (!response.ok) {
+          uncertain ||= ![400, 403, 404].includes(response.status);
           last = fail(response.status === 403 ? 'forbidden' : 'unavailable', response.status === 403 ? '发放方没有认出你的身份' : `发放方没能答复（${response.status}）`);
           continue;
         }
@@ -181,6 +190,7 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
           expiresAt: result.expiresAt, status: result.status };
       }
     }
+    if (uncertain && last?.effects === 'none') throw coda.error(last.code, last.message, { effects: 'unknown' });
     throw last;
   }
 
@@ -191,18 +201,19 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
   }
 
   // 本机执行记录（coda/usage@1:executions）翻页读，至多 EXECUTION_PAGES 页：已结束、在 `from` 之后结束、`match` 认的折成支出（同一轮按执行号只算一次）。
-  // 给 `{ spend, complete }`，没读完是 complete 为 false。
+  // 给 `{ spend, complete }`，没读完、或窗口里有已结束却缺用量的执行是 complete 为 false。
   async function executionSpend(match, from, table) {
     const spend = [];
-    let after;
+    let after, complete = true;
     for (let page = 0; page < EXECUTION_PAGES; page++) {
       const read = await coda.query(USAGE, 'executions', { limit: 50, ...(after ? { after } : {}) });
       for (const fact of read?.facts ?? []) {
-        if (!ENDED.has(fact?.state) || !fact.usage || !(fact.endedAt >= from) || !match(fact)) continue;
-        spend.push({ at: fact.endedAt, microUsd: priceUsage(fact.usage, table).microUsd, key: `${fact.providerId}\0${fact.executionId}` });
+        if (!ENDED.has(fact?.state) || !(fact.endedAt >= from) || !match(fact)) continue;
+        if (!fact.usage) complete = false;
+        else spend.push({ at: fact.endedAt, microUsd: priceUsage(fact.usage, table).microUsd, key: `${fact.providerId}\0${fact.executionId}` });
       }
       const last = read?.facts?.at(-1);
-      if (!read?.more || !last) return { spend, complete: true };
+      if (!read?.more || !last) return { spend, complete };
       after = { providerId: last.providerId, executionId: last.executionId };
     }
     return { spend, complete: false };
@@ -233,7 +244,7 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
       } catch { usageAccess = 'denied'; }
     }
     const result = estimateShareableBudget({ now: at, upstream, usageAccess, quota: null, spend, spendComplete: complete });
-    const ceilingUsd = sliderCeilingUsd(result.estimatedRemainingMicroUsd / MICRO_USD);
+    const ceilingUsd = budgetCeilingUsd(result);
     if (result.basis === 'upstream_packet') return { ...result, ceilingUsd };
     const why = upstream.kind === 'ordinary' ? '上游是普通借入，读不到它还剩多少额度' : '上游红包有待核算的轮次或还没读到余额，暂不按它的剩余推算';
     return { ...result, ceilingUsd, hint: `${why}；${result.hint}` };
@@ -254,6 +265,8 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     try {
       for (let day = HISTORY_DAYS; day > 0 && complete; day--) complete = await agentBuckets(record.spec.agent, at - day * DAY, at - (day - 1) * DAY, buckets);
     } catch { usageAccess = 'denied'; }
+    // 桶里有没报上用量的轮次（reportedTurns 少于 turns）：支出是残缺的，同样不按比例或历史推算。
+    if (buckets.some(bucket => bucket.turns > (bucket.reportedTurns ?? bucket.turns))) complete = false;
     for (const bucket of buckets) {
       spend.push({ at: bucket.start, microUsd: estimateTurnMicroUsd({ input: bucket.input ?? 0, output: bucket.output ?? 0, cacheRead: bucket.cacheRead ?? 0,
         cacheWrite: bucket.cacheWrite ?? 0 }, bucket, table).microUsd });
@@ -266,7 +279,7 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
       } catch { complete = false; }
     }
     const result = estimateShareableBudget({ now: at, usageAccess, quota, spend, spendComplete: complete });
-    return { ...result, ceilingUsd: sliderCeilingUsd(result.estimatedRemainingMicroUsd / MICRO_USD) };
+    return { ...result, ceilingUsd: budgetCeilingUsd(result) };
   }
 
   return { self: { 'packets.list': list, 'packets.issue': issue, 'packets.revoke': revoke, 'packets.preview': preview, 'packets.claim': claim,

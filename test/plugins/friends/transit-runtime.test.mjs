@@ -566,3 +566,26 @@ test('a relayed packet whose upstream lineage loops back into the space only aft
   const budget = await (await h.open('packet-budget', { grant })).json();
   assert.equal(budget.status, 'upstream_unavailable');
 });
+
+test('a linked transit participant whose upstream lineage later loops into the space is refused its next round by execution-grant alone, without transit-route', async t => {
+  const TAG_A1 = '1a'.repeat(16);
+  const h = await setup(t, { targets: [borrowedTarget({ lineage: [TAG_A1, TAG_X] })] });
+  const { packet, grant } = await claimed(h);
+  const transitId = h.packetStore.packet(packet.packetId).transitRuntimeId;
+  await h.store.checkAgentParticipant({ grant, target: transitId, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  await h.routeOf(transitId);
+  assert.equal((await h.grantOf(transitId)).limit, Number.MAX_SAFE_INTEGER, '建链后先能开轮');
+  // 同空间别台的成环标记晚到：Core 复用持久路由、不再调 transit-route，只问 execution-grant。
+  h.space.push({ kind: BRIDGE, id: '00000000-0000-4000-8000-0000000000a1', owner: 'a1-owner', location: 'a1-owner', local: false, plugin: 'friends',
+    spec: { author: key('f') }, status: { offers: [], nodeTag: TAG_A1 } });
+  const denied = await h.grantOf(transitId);
+  assert.deepEqual([denied.limit, denied.denied?.code, denied.requireSettlement], [0, 'lineage_loop', undefined]);
+});
+
+test('a borrowed source falling back to the default limit offers a $200 slider ceiling, the same as its hint', async t => {
+  const h = await setup(t);
+  h.executions = () => ({ facts: [], more: false });
+  const result = await h.packets.self['packets.estimate']({ agent: UPSTREAM, sourceKind: 'borrowed' });
+  assert.deepEqual([result.basis, result.estimatedRemainingMicroUsd, result.ceilingUsd], ['default', 200_000_000, 200]);
+  assert.match(result.hint, /默认上限 \$200\.00/);
+});

@@ -901,6 +901,8 @@ function quotaWindow({ label, remainingFraction, resetsAt }) {
     known ? h('div', { class: 'bar', role: 'progressbar', 'aria-label': label, 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct) }, inner) : null,
     known && resetsAt ? h('span', { class: 'g-sub' }, `重置于 ${formatTime(resetsAt)}`) : null);
 }
+// 借入红包此刻的状态（徽标与正文共用）：有到期时刻且时钟已过的按已过期，其余按读到的余额状态（含上游不可用）；还没读到状态的是 null。
+const borrowedPacketStatus = packet => (Number.isFinite(packet?.expiresAt) && packet.expiresAt <= Date.now() ? 'expired' : packet?.status ?? null);
 // 借入的红包：只有这份红包剩余的美元（有待核算时注明）与剩余天数、到期时间，没有出借方的套餐百分比。
 function packetBody(t, busy) {
   const { packet } = t, expiresAt = packet?.expiresAt;
@@ -910,11 +912,12 @@ function packetBody(t, busy) {
   }
   return [h('p', { class: 'qwin-v' }, `剩余 ${usd(packet.remainingMicroUsd)}`, packet.pendingAudit ? h('span', { class: 'g-sub' }, '（有待核算的轮次）') : null),
     h('p', { class: 'g-sub' }, `${daysLeft(packet.expiresAt)} · ${formatTime(packet.expiresAt)} 到期`),
-    packet.status !== 'active' ? h('p', { class: 'g-sub error' }, PACKET_GRANT_STATUS[packet.status]?.[0] ?? '不可用') : null,
+    borrowedPacketStatus(packet) !== 'active' ? h('p', { class: 'g-sub error' }, PACKET_GRANT_STATUS[borrowedPacketStatus(packet)]?.[0] ?? '不可用') : null,
     packet.error ? h('p', { class: 'g-sub error' }, '刷新失败，显示的是上次读数') : null];
 }
 function borrowRow(m, t, busy, failure) {
-  const { quota } = t, isPacket = t.grantKind === 'packet';
+  const { quota } = t, isPacket = t.grantKind === 'packet', status = isPacket && t.available ? borrowedPacketStatus(t.packet) : null;
+  const badge = status && status !== 'active' ? PACKET_GRANT_STATUS[status] ?? ['不可用', 'pending'] : t.available ? ['可用', 'bound'] : ['不可用', 'pending'];
   let body;
   if (isPacket) body = packetBody(t, busy);
   else if (!t.shareQuota) body = [h('p', { class: 'g-sub' }, '未分享额度')];
@@ -928,7 +931,7 @@ function borrowRow(m, t, busy, failure) {
   if (failure) body.push(h('p', { class: 'g-sub error' }, failure));
   return h('li', { class: 'g-row borrow', 'aria-busy': busy ? 'true' : null },
     h('div', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, t.label), h('span', { class: 'g-sub truncate' }, isPacket ? `红包 · ${t.agent}` : t.agent)),
-    h('span', { class: `badge ${t.available ? 'bound' : 'pending'}` }, t.available ? '可用' : '不可用'),
+    h('span', { class: `badge ${badge[1]}` }, badge[0]),
     h('div', { class: 'borrow-body' }, ...body,
       t.shareQuota || isPacket ? h('div', { class: 'actions' }, h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => refreshBorrowed(m, t.targetId, true) }, busy ? '刷新中…' : '刷新')) : null));
 }
@@ -1186,17 +1189,18 @@ let pk = null;
 const packetsDialog = makeDialog({ title: '发红包', close: '完成', onClose: () => { pk = null; } });
 function openPackets(m) {
   const form = {
-    agent: h('select', { 'aria-label': 'Agent', onchange: e => choosePacketAgent(e.target.value) }),
+    agent: h('select', { 'aria-label': 'Agent', onchange: e => { pk.issuing = null; choosePacketAgent(e.target.value); } }),
     slider: h('input', { type: 'range', min: '0.01', step: '0.01', 'aria-label': '总额滑杆', oninput: () => {
       if (pk.form.slider.disabled) return;
       pk.edited = true;
+      pk.issuing = null;
       pk.form.slider.value = pk.form.total.value = onGrid(pk.form.slider.value);
       drawPacketSummary();
     } }),
-    total: h('input', { type: 'number', min: '0.01', step: '0.01', inputmode: 'decimal', 'aria-label': '总额（美元）', oninput: e => { pk.edited = true; pk.form.slider.value = e.target.value; drawPacketSummary(); } }),
-    shares: h('input', { type: 'number', min: '1', step: '1', inputmode: 'numeric', 'aria-label': '份数', oninput: () => { syncSlider(); drawPacketSummary(); } }),
+    total: h('input', { type: 'number', min: '0.01', step: '0.01', inputmode: 'decimal', 'aria-label': '总额（美元）', oninput: e => { pk.edited = true; pk.issuing = null; pk.form.slider.value = e.target.value; drawPacketSummary(); } }),
+    shares: h('input', { type: 'number', min: '1', step: '1', inputmode: 'numeric', 'aria-label': '份数', oninput: () => { pk.issuing = null; syncSlider(); drawPacketSummary(); } }),
     custom: h('input', { type: 'number', min: '1', step: '1', inputmode: 'numeric', 'aria-label': '自定义天数', placeholder: '自定义天数',
-      oninput: e => { pk.days = e.target.value ? null : pk.days ?? 7; drawPacketDays(); drawPacketSummary(); } }),
+      oninput: e => { pk.issuing = null; pk.days = e.target.value ? null : pk.days ?? 7; drawPacketDays(); drawPacketSummary(); } }),
     days: h('div', { class: 'segs', role: 'radiogroup', 'aria-label': '有效期' }),
     hint: h('p', { class: 'hint' }), summary: h('p', { class: 'hint', role: 'status' }), notice: h('div', { 'aria-live': 'polite' }),
     issue: h('button', { class: 'btn', type: 'button', onclick: issuePacket }, '发出红包'), list: h('ul', { class: 'glist' }),
@@ -1233,7 +1237,8 @@ async function choosePacketAgent(agent) {
   catch (e) { estimate = { error: e.message }; }
   if (pk !== mine || seq !== mine.estimateSeq) return;
   mine.estimate = estimate;
-  if (!mine.edited && sliderGrid().usable) mine.form.total.value = onGrid(Math.min(estimate.estimatedRemainingMicroUsd / MICRO_USD, estimate.ceilingUsd));
+  // 用户动过总额、或已提交过还待重试（重试要沿用同一 packetId 与同一金额）：推算只更新滑杆上限与提示，不改总额。
+  if (!mine.edited && !mine.issuing && sliderGrid().usable) mine.form.total.value = onGrid(Math.min(estimate.estimatedRemainingMicroUsd / MICRO_USD, estimate.ceilingUsd));
   syncSlider();
   drawPackets();
 }
@@ -1280,17 +1285,21 @@ function drawPacketSummary() {
 }
 function drawPacketDays() {
   fill(pk.form.days, PACKET_DAYS.map(days => h('button', { type: 'button', role: 'radio', class: pk.days === days ? 'on' : '', 'aria-checked': String(pk.days === days),
-    onclick: () => { pk.days = days; pk.form.custom.value = ''; drawPacketDays(); drawPacketSummary(); } }, `${days} 天`)));
+    onclick: () => { if (pk.days !== days || pk.form.custom.value !== '') pk.issuing = null; pk.days = days; pk.form.custom.value = ''; drawPacketDays(); drawPacketSummary(); } }, `${days} 天`)));
 }
+// 发包的幂等号（pk.issuing）：没动过表单的超时或失败重试沿用同一个 packetId，正本据此给回已发的那个，不会发出第二个；
+// 任一表单项一编辑就清掉（改了又改回原值也算新的一份），弹层关了（pk 作废）或发成功了同样换新号。
 async function issuePacket() {
   const mine = pk, draft = packetDraft();
   if (!mine || mine.busy || draft.problem) return;
   Object.assign(mine, { busy: true, problem: null });
   drawPackets();
+  const source = sourceOf(mine.agent), input = { agent: source.id, sourceKind: source.kind, perShareMicroUsd: draft.perShareMicroUsd, shares: draft.shares, days: draft.days };
+  mine.issuing ??= crypto.randomUUID();
   try {
-    const source = sourceOf(mine.agent);
-    mine.made = await ask(mine.m, 'packets.issue', { agent: source.id, sourceKind: source.kind, perShareMicroUsd: draft.perShareMicroUsd, shares: draft.shares, days: draft.days }, undefined, 60_000);
+    mine.made = await ask(mine.m, 'packets.issue', { ...input, packetId: mine.issuing }, undefined, 60_000);
     mine.copied = false;
+    mine.issuing = null;
   } catch (e) { mine.problem = e.message; }
   mine.busy = false;
   if (pk !== mine) return;
@@ -1301,6 +1310,13 @@ async function copyPacket() {
   const mine = pk;
   try { await coda.copy(mine.made.code); mine.copied = true; } catch (e) { mine.problem = `复制失败：${e.message}`; }
   if (pk === mine) drawPackets();
+}
+// 发过的、还能领的红包：随时再拿出它的分享码与二维码（正本里存着原签名的分享码）；`copy` 是顺带复制一次。
+function showPacket(packet, copy) {
+  state.menu = null;
+  Object.assign(pk, { made: packet, copied: false, problem: null });
+  drawPackets();
+  if (copy) copyPacket();
 }
 async function revokePacket(packet) {
   const mine = pk;
@@ -1333,6 +1349,7 @@ function packetRow(packet) {
   // 同一分钟可能有几轮：带上这份授权与这一轮执行号的短前缀，各项才分得开。
   const menu = [...rounds.map(round => ({ label: '人工核销（按 $0 解除待核算）',
       note: `${formatTime(round.updatedAt)} · 授权 ${round.grantId.slice(0, 8)} · 轮次 ${round.executionId.slice(0, 8)}`, run: () => writeOffRound(round) })),
+    ...packet.status === 'active' ? [{ label: '复制分享码', run: () => showPacket(packet, true) }, { label: '查看分享码与二维码', run: () => showPacket(packet, false) }] : [],
     ...packet.status === 'revoked' ? [] : [packet.status === 'revoking'
       ? { label: '继续收回', note: '还有已领的没收回完', danger: true, run: () => revokePacket(packet) }
       : { label: '收回', note: '已领的也一并停用', danger: true, run: () => revokePacket(packet) }]];
