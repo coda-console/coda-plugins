@@ -418,6 +418,22 @@ test('a relay that cached its upstream packet as paused re-reads it after the re
   h.quota.close();
 });
 
+test('an active packet with one round pending audit is re-read after the recovery cooldown until the lender settles it, then stops', async () => {
+  const expiresAt = START + 3 * 24 * HOUR;
+  const budget = pendingAudit => ({ kind: 'packet_budget', budgetMicroUsd: 2_000_000, spentMicroUsd: 100_000, remainingMicroUsd: 1_900_000, expiresAt, status: 'active', unpricedTokens: 0, pendingAudit });
+  const h = rig({ targets: [target({ shareQuota: false, grantKind: 'packet', expiresAt })], answers: [budget(true)] });
+  h.quota.sync();
+  await settle();
+  assert.deepEqual([h.opened.length, h.quota.list()[0].packet.pendingAudit, h.time.pending.size], [1, true, 1], '单笔待核算也约一次重读');
+  // 出借方结清了这一轮：冷却到期自己再读，读到清掉就不再约。
+  h.answers = [budget(false)];
+  await h.time.advance(RECOVER_MS);
+  await settle();
+  assert.deepEqual([h.opened.length, h.quota.list()[0].packet.pendingAudit], [2, false]);
+  assert.equal(h.time.pending.size, 0);
+  h.quota.close();
+});
+
 // ——— 网关层：目录里的 shareQuota 与 catalogRevision ———
 
 const M = `ed25519:${'a'.repeat(64)}`, F = `ed25519:${'b'.repeat(64)}`, SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';

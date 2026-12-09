@@ -7,7 +7,8 @@
 // 授出与修改只填展示名（历史授权的轮次额度只读显示，改名不动它），好友默认能读脱敏的剩余套餐额度；「借入的 Agent」读详情所在那台模块的 borrowed.list / borrowed.refresh（脱敏额度的缓存，与资源看板同一份），不碰隐私字段。
 // 红包：身份卡（几台时是各节）上的「发红包」在那台电脑上发本机原生 Agent 或转发它借入的 Agent 的红包（packets.*），出分享码与二维码、列出发过的并可收回；
 // 领红包只由客户端带 args.claimPacket（初次打开的 coda.args 或之后的 context）打开确认弹层，页内没有手动领取的入口；确认前只做验签预览，
-// 几台电脑时须选定领到哪一台（分属几个身份时不预选，第一次提交后锁定那个身份），确认领到后回 completePacketClaim('claimed')，取消或关闭回 'cancelled'。
+// 几台电脑时须选定领到哪一台（分属几个身份时不预选，第一次提交后锁定那个身份），确认领到后回 completePacketClaim('claimed')，取消或关闭回 'cancelled'；
+// 回执送到了才算这张完成、才换排着的下一张（先来先弹），没送到的留着同一个结果给人重试。
 // 网络节点（friendNodes / removeFriendNode，试用）：分节标题行的入口打开抽屉，列出入了网却没完成互认的残留节点，删除由客户端弹确认框；
 // 移除好友后留在网络里的节点（status.networkRemovals）显示在分节里，用户点「重试」才读、才删，页面不会自己调用。
 // 昵称、头像都由 Accord 公钥推出（WebView 标准库 coda-view://lib/v1/accord.js、avatar.mjs），没有可编辑的名片；
@@ -1399,9 +1400,10 @@ function drawPacketList() {
 }
 
 // 领红包：客户端识别到分享码后带 { claimPacket: { requestId, code, source } } 打开好友页。确认前只验签预览、不写任何东西。
-let claim = null, pendingClaim = null, previewSeq = 0;
+let claim = null, previewSeq = 0;
+const claimQueue = [];
 const claimBusy = () => openDialog === claimDialog && claim?.phase === 'busy';
-// 关掉时没领到的算取消；排着的下一张由 closeDialog 之后再换上。
+// 关掉时没领到的算取消（回执没送到的再关一次就是重送同一个结果）；排着的下一张等这张的回执送到再换上。
 const claimDialog = makeDialog({ title: '领红包', close: '关闭', cancel: () => { if (!claimBusy()) closeDialog(); }, onClose: () => finishClaim(claim, 'cancelled') });
 // 能领到的电脑：有身份的各台。
 const claimTargets = () => members.filter(m => m.loaded && isAuthor(m.author));
@@ -1418,25 +1420,44 @@ function lockedRoot(preview) {
   if (lock && lock.expiresAt <= Date.now()) { claimLocks.delete(lockKey(preview)); saveClaimLocks(); return null; }
   return lock?.root ?? null;
 }
+// 结果（outcome）定下就不再改；completed 只在客户端收下回执之后才置上。
 function finishClaim(c, outcome) {
-  if (!c || c.completed) return;
-  c.completed = true;
-  if (claim === c && outcome === 'cancelled') claim = null;
-  Promise.resolve(coda.completePacketClaim?.({ requestId: c.requestId, outcome })).catch(() => {});
+  if (!c || c.completed || c.syncing) return;
+  c.outcome ??= outcome;
+  sendReceipt(c);
+}
+// 送回执：没送到的留着 requestId 与结果、提示失败给「重试」，重试只重送这一个回执，不再领。送到了才换下一张。
+async function sendReceipt(c) {
+  Object.assign(c, { syncing: true, syncError: null });
+  try {
+    // 客户端没有这个接口也是没送到：同样留着重试，不当已完成。
+    if (typeof coda.completePacketClaim !== 'function') throw new Error('这个客户端收不了领取结果，请升级客户端');
+    await coda.completePacketClaim({ requestId: c.requestId, outcome: c.outcome });
+    c.completed = true;
+  } catch (e) { c.syncError = e?.message ?? String(e); }
+  c.syncing = false;
+  // 重试送到了取消的回执：弹回来的那层收掉。
+  if (c.completed && c.outcome === 'cancelled' && claim === c && openDialog === claimDialog) closeDialog();
+  else if (claim === c) drawClaim();
+  flushClaim();
 }
 function requestClaim(args) {
   const one = args?.claimPacket;
   if (typeof one?.requestId !== 'string' || typeof one.code !== 'string') return;
-  pendingClaim = one;
+  claimQueue.push(one);
   flushClaim();
 }
-// 用户已点过领取、还没有结果的那张（在途，或失败后等用户再试或关掉）不被新来的顶掉：新的排着（只留最新的），等它领到或被关掉再换；
-// 别的弹层（如添加好友）开着时也排着，等它关了再弹，不叠两层。
+// 当前这张没完成（还开着、领取在途或失败后等用户再试或关掉、回执还没送到）就不被新来的顶掉：新的按到达先后排着，一张完成再弹下一张；
+// 回执没送到的那张关掉后又弹回来给人重试。别的弹层（如添加好友）开着时也排着，等它关了再弹，不叠两层。
 function flushClaim() {
-  if (!pendingClaim || !firstRead || claim?.attempted && !claim.completed || openDialog && openDialog !== claimDialog) return;
-  const { requestId, code } = pendingClaim;
-  pendingClaim = null;
-  // 前一张还开着、没点过领取：它算取消。
+  if (!firstRead || openDialog && openDialog !== claimDialog) return;
+  if (claim && !claim.completed) {
+    if (claim.syncError && !openDialog) { showDialog(claimDialog); drawClaim(); }
+    return;
+  }
+  if (!claimQueue.length) return;
+  const { requestId, code } = claimQueue.shift();
+  // 前一张已完成、还开着（领到的结果）：换下去。
   if (openDialog === claimDialog) closeDialog();
   // 几台都是同一个身份：默认领到第一台在线的，都离线才退回第一台。分属不同身份（每个身份各限领一份）：不预选，要用户自己选领到哪个身份。
   const targets = claimTargets(), preset = new Set(targets.map(m => m.author)).size > 1 ? null : targets.find(m => !m.offline) ?? targets[0] ?? null;
@@ -1487,8 +1508,10 @@ async function confirmClaim() {
   saveClaimLocks();
   finishClaim(c, 'claimed');
   if (claim === c) drawClaim();
-  flushClaim();
 }
+// 结果已定、回执没送到客户端：提示并给「重试」，只重送同一个回执。
+const receiptRetry = c => (c.syncError ? h('div', { class: 'stack' }, h('p', { class: 'error', role: 'alert' }, `${c.outcome === 'claimed' ? '已领到' : '已取消领取'}，但没能告诉客户端：${c.syncError}`),
+  h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (!c.syncing) sendReceipt(c); } }, '重试'))) : null);
 const CLAIM_STATUS = { paused_audit: '已领取，这份额度当前因待核算暂停使用', expired: '这份之前领到的红包已过期，不能再用了',
   revoked: '这份之前领到的红包已被收回，不能再用了', exhausted: '这份之前领到的红包额度已用完' };
 function drawClaim() {
@@ -1496,6 +1519,7 @@ function drawClaim() {
   if (!c) return;
   const { preview } = c, targets = claimTargets(), done = c.phase === 'done';
   claimDialog.heading.textContent = '领红包';
+  if (c.outcome === 'cancelled') return fill(claimDialog.body, receiptRetry(c));
   // 选中的那台离线或预览失败也留着选择器，好换到别的在线电脑。分属几个身份的标出各台的身份；提交过的，别的身份的电脑不能再选。
   const mixed = new Set(targets.map(m => m.author)).size > 1, titles = memberTitles(members);
   const choose = targets.length > 1 && !done ? h('div', { class: 'opts', role: 'radiogroup', 'aria-label': '领到哪台电脑' },
@@ -1525,7 +1549,7 @@ function drawClaim() {
     expired && !done ? h('p', { class: 'warn-box' }, '红包已过期，领不了新的一份；之前领到过的可以查回来。') : null,
     pick, choose,
     c.error ? h('p', { class: 'error', role: 'alert' }, c.error) : null,
-    done ? status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said)
+    done ? [status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said), receiptRetry(c)]
       : h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: confirmClaim },
         c.phase === 'busy' ? '正在领取…' : expired ? '查询已领结果' : '领取'))));
 }

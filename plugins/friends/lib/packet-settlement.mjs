@@ -194,8 +194,8 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
     return lane(grantId, async () => {
       for (const { changeKey, kind } of store.adjustments(grantId)) {
         if (stopped) return;
-        const grant = store.grant(grantId);
-        const { revision } = await coda.call(USAGE, 'advance-grant-revision', { providerId: grant.providerId, authorizationId: grantId, changeKey });
+        // 宿主按（调用插件, authorizationId）推进版本，不带 providerId：运行时已卸载或回收的照样能收回。
+        const { revision } = await coda.call(USAGE, 'advance-grant-revision', { authorizationId: grantId, changeKey });
         store.applyAdjustment({ grantId, changeKey, revision });
         onAdjusted(grantId, kind);
       }

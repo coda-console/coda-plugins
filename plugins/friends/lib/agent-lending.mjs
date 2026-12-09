@@ -4,6 +4,7 @@ import { hostname } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { readQuotaSummary } from './agent-quota.mjs';
 import { statusOf } from './friends.mjs';
+import { packetCodeDigest } from './packet-code.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentLabelOk, agentSubject, agentSubjectOk, agentTargetsId, agentTargetsRecord,
   agentsId, agentsRecord, isAuthor, isUuid, machineNameOk, machineOf, matchesAgentSubject, targetId } from './rpc-format.mjs';
@@ -788,6 +789,10 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     const { expectedRoot } = ctx.input;
     if (expectedRoot !== undefined && expectedRoot !== peer.rootAuthor) {
       return json({ ok: false, code: 'conflict', message: '你这台电脑的个人身份已经变了，和确认领取时选的不一样：请重新打开红包确认后再领' });
+    }
+    // 领取方确认的分享码（codeDigest）与正本存的不是同一个：同样在查重、扣份之前就拒。
+    if (ctx.input.codeDigest !== undefined && ctx.input.codeDigest !== packetCodeDigest(packet.code)) {
+      return json({ ok: false, code: 'conflict', message: '你确认的分享码和发放方的红包对不上，没有领取' });
     }
     const answer = (grant, created) => json({ ok: true, created, grant: grant.grantId, agentName: packet.agentName, budgetMicroUsd: grant.budgetMicroUsd,
       expiresAt: grant.expiresAt, status: grant.status });

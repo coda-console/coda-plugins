@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { createAgentGateway } from '../../../plugins/friends/lib/agent-gateway.mjs';
 import { AGENT, BRIDGE, BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
-import { decodePacketCode, encodePacketCode } from '../../../plugins/friends/lib/packet-code.mjs';
+import { decodePacketCode, encodePacketCode, packetCodeDigest } from '../../../plugins/friends/lib/packet-code.mjs';
 import { openPacketStore } from '../../../plugins/friends/lib/packet-store.mjs';
 import { createPacketSettlement } from '../../../plugins/friends/lib/packet-settlement.mjs';
 import { createPackets } from '../../../plugins/friends/lib/packets.mjs';
@@ -185,7 +185,7 @@ test('the execution grant for a packet asks Core for one turn at a time with set
   assert.equal((await h.grantCheck()).limit, 0);
   // 收回：先推进 Core 的版本，再落账；之后拒绝带 revoked，目录撤掉这份。
   const revoked = await h.packets.self['packets.revoke']({ packet: packet.packetId });
-  assert.deepEqual(h.advances, [{ providerId: RUNTIME_ID, authorizationId: grant, changeKey: `revoke:${packet.packetId}` }]);
+  assert.deepEqual(h.advances, [{ authorizationId: grant, changeKey: `revoke:${packet.packetId}` }]);
   assert.equal(revoked.status, 'revoked');
   const denied = await h.grantCheck();
   assert.deepEqual([denied.limit, denied.denied.code, denied.requireSettlement], [0, 'revoked', undefined]);
@@ -228,7 +228,7 @@ test('the claiming side previews a verified code and claims it from the issuer o
   const claimed = await service.self['packets.claim']({ code: packet.code });
   assert.deepEqual([claimed.packetId, claimed.created, claimed.budgetMicroUsd, claimed.status], [packet.packetId, true, 500_000, 'active']);
   assert.equal(opened[0].suffix, `/peer-node/${encodeURIComponent('tailnet/y')}/${encodeURIComponent(BRIDGE)}/${issuer.bridge.id}/streams/packet-claim`);
-  assert.equal(opened[0].search, `?packet=${packet.packetId}`, '直连正本机只传 packet');
+  assert.equal(opened[0].search, `?${new URLSearchParams({ packet: packet.packetId, codeDigest: packetCodeDigest(packet.code) })}`, '直连正本机不带 issuer，只带 code 也带摘要');
   assert.equal((await service.self['packets.claim']({ code: packet.code })).grant, claimed.grant, '重复领幂等');
   issuer.clock.at = packet.expiresAt + 1;
   const expired = await service.self['packets.claim']({ code: packet.code });
@@ -472,17 +472,28 @@ test('a friend of only the ingress machine, with no grant or catalog between the
   assert.deepEqual(forwarded.map(one => [one.id, one.name]), [[published.id, 'packet-claim']], '原始好友入站直接单跳到 A，没有先自委托');
   assert.equal(new URLSearchParams(forwarded[0].search).get('issuer'), MK, '经入口才带 issuer，来自签名体');
   assert.equal(new URLSearchParams(forwarded[0].search).get('expectedRoot'), CR);
+  assert.equal(new URLSearchParams(forwarded[0].search).get('codeDigest'), packetCodeDigest(packet.code), '入口原样透传确认的分享码摘要');
   assert.deepEqual(lender.packetStore.claims(packet.packetId).map(one => [one.rootAuthor, one.granteeMachine]), [[CR, CM]]);
 
-  // 不带 entryHint：照样经 B 领，同一根身份只得原来那份，不扣第二份。
+  // 只带 code 的领取同样带摘要、经 B 透传：改了签名体的分享码与 A 存的对不上，A 拒领，不扣份。
   const { body, sig, ...rest } = decodePacketCode(packet.code);
   const { entryHint: _, ...bare } = body;
-  const hintless = encodePacketCode({ ...rest, body: bare, sig });
+  const altered = encodePacketCode({ ...rest, body: bare, sig });
   tried.length = 0;
-  const again = await service.self['packets.claim']({ code: hintless });
-  assert.deepEqual([again.created, again.grant], [false, first.grant]);
-  assert.deepEqual(tried, [ingressBridge.id]);
+  await assert.rejects(service.self['packets.claim']({ code: altered }), { code: 'conflict', effects: 'none' });
+  assert.equal(new URLSearchParams(forwarded.at(-1).search).get('codeDigest'), packetCodeDigest(altered));
   assert.equal(lender.packetStore.packet(packet.packetId).remainingShares, 1);
+  // 不带 entryHint 的红包（A 存的就是这个分享码）：按 B 公开的桥入口照样经 B 领，同一根身份只得一份。
+  const HINTLESS = '00000000-0000-4000-8000-0000000000c1', stored = lender.packetStore.packet(packet.packetId);
+  const hintless = encodePacketCode({ ...rest, id: HINTLESS, body: bare, sig });
+  lender.packetStore.createPacket({ ...stored, packetId: HINTLESS, code: hintless });
+  tried.length = 0;
+  const fresh = await service.self['packets.claim']({ code: hintless });
+  assert.equal(fresh.created, true);
+  assert.deepEqual(tried, [ingressBridge.id]);
+  const again = await service.self['packets.claim']({ code: hintless });
+  assert.deepEqual([again.created, again.grant], [false, fresh.grant]);
+  assert.equal(lender.packetStore.packet(HINTLESS).remainingShares, 1);
 
   // 已委托过的来访（不是原始好友入站）不再往 A 转，B 自己也不认它。
   const before = forwarded.length;
@@ -494,12 +505,13 @@ test('a friend of only the ingress machine, with no grant or catalog between the
     { caller: { machine: INGRESS, plugin: 'friends', delegatedFriend: { machine: CM, rootAuthor: CR } } }), { code: 'forbidden' });
 });
 
-// 混合版本：旧版正本机的 packet-claim 只收 { packet }（additionalProperties: false）。新版领取端直连它时只传 packet，领取与重查都照常；
+// 正本的 packet-claim 不收 expectedRoot（只收 { packet, codeDigest }，additionalProperties: false）：只带 code 的领取（带摘要）与重查都照常；
 // 带了 expectedRoot 的领取它不收，就是领不到，领取端绝不去掉 expectedRoot 重发。
-test('a new claimer claims directly from an older issuer whose packet-claim takes only { packet }', async t => {
+test('an issuer whose packet-claim takes no expectedRoot: a code-only claim with its digest goes through, one with expectedRoot is never resent without it', async t => {
   const protocols = structuredClone(manifest.contributes.protocols);
   protocols.find(one => one.name === BRIDGE).streams['packet-claim'].input = { type: 'object',
-    properties: { packet: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' } }, required: ['packet'], additionalProperties: false };
+    properties: { packet: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' }, codeDigest: { type: 'string', pattern: '^[0-9a-f]{64}$' } },
+    required: ['packet'], additionalProperties: false };
   const issuer = await setup(t, { protocols });
   const packet = await issue(issuer);
   const claimer = createMockCoda({ plugin: { id: 'friends' } });
@@ -759,6 +771,44 @@ test('a claim whose expected root is no longer the identity this machine is cert
   assert.deepEqual([claimed.created, claimed.status], [true, 'active'], '选定的身份就是此刻认证的根身份照常领');
 });
 
+test('a confirmed claim carries the share code digest; the issuer refuses a digest that is not its stored code before the dedupe or taking a share', async t => {
+  const issuer = await setup(t);
+  addFriend2(issuer);
+  const packet = await issue(issuer);
+  const claimer = createMockCoda({ plugin: { id: 'friends' } });
+  t.after(() => claimer.close());
+  const opened = [];
+  const coda = { ...claimer.coda,
+    get: async () => ({ kind: ACCORD, id: 'local', spec: { author: F1 }, status: { certificate: { key: F1M, root: F1, active: true },
+      friends: [{ node: 'peer-node', scope: 'tailnet/y', author: ROOT, bound: true, machine: MK, certified: true }] } }),
+    query: async (ref, operation, input) => (operation === 'records' ? { records: [], truncated: false } : { ok: true, author: input.record.author, signer: input.record.cert.key }),
+    openStream: async (ref, name, { suffix, search }) => {
+      opened.push(search);
+      const [, channel, scope, kind, id, , stream] = suffix.split('/').map(decodeURIComponent);
+      return issuer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`), { caller: issuer.caller(F1M, F1), channel, scope });
+    } };
+  const service = createPackets(coda, { store: null, lending: null, settlement: null, prices, now: () => issuer.clock.at });
+  const claimed = await service.self['packets.claim']({ code: ` ${packet.code}\n`, expectedRoot: F1 });
+  assert.deepEqual([claimed.created, claimed.status], [true, 'active']);
+  const digest = new URLSearchParams(opened[0]).get('codeDigest');
+  assert.equal(digest, packetCodeDigest(packet.code));
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  // 摘要对不上：新领的（F2）不扣份，已领过的（F1）也不给回原来那份。
+  const wrong = 'ab'.repeat(32);
+  const fresh = await (await issuer.open('packet-claim', { packet: packet.packetId, expectedRoot: F2, codeDigest: wrong }, issuer.caller(F2M, F2))).json();
+  assert.deepEqual([fresh.ok, fresh.code], [false, 'conflict']);
+  const prior = await (await issuer.open('packet-claim', { packet: packet.packetId, expectedRoot: F1, codeDigest: wrong })).json();
+  assert.deepEqual([prior.ok, prior.code], [false, 'conflict']);
+  // 只带 code 的直连领取同样带摘要：签名体被改过的分享码与正本存的对不上，已领过的也不给回。
+  const { body, sig, ...rest } = decodePacketCode(packet.code);
+  const altered = encodePacketCode({ ...rest, body: { ...body, agentName: '改过的名字' }, sig });
+  await assert.rejects(service.self['packets.claim']({ code: altered }), { code: 'conflict', effects: 'none' });
+  assert.equal(new URLSearchParams(opened.at(-1)).get('codeDigest'), packetCodeDigest(altered));
+  assert.equal(new URLSearchParams(opened.at(-1)).get('expectedRoot'), null);
+  assert.equal(issuer.packetStore.packet(packet.packetId).remainingShares, 1, '没有多扣');
+  assert.deepEqual(issuer.packetStore.claims(packet.packetId).map(one => one.rootAuthor), [F1], '没写新的领取记录');
+});
+
 test('an unknown-state execution that ended in the window counts its usage, and one without usage makes the spend incomplete', async t => {
   const withUsage = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
   withUsage.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
@@ -790,9 +840,11 @@ test('local buckets mixed with this machine borrowing the same kind of agent fro
     assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd, result.ceilingUsd], ['default', 'borrowed_mixed', 200_000_000, 200]);
     assert.match(result.hint, /借用好友同种 Agent/);
   }
-  // 还在跑的借入执行同样算。
-  use([borrowedFact('b2', { state: 'running', endedAt: undefined })]);
-  assert.equal((await estimate()).reason, 'borrowed_mixed');
+  // 还在跑的借入执行同样算：真实 SQLite 给的是 endedAt: null，旧数据可能没有这个字段。
+  for (const endedAt of [null, undefined]) {
+    use([borrowedFact('b2', { state: 'running', endedAt })]);
+    assert.equal((await estimate()).reason, 'borrowed_mixed', `endedAt: ${endedAt}`);
+  }
   // 借的是别种 Agent：不影响本机这个 Agent 的桶。
   use([borrowedFact('b1')]);
   h.borrowed = [{ providerId: FRIEND_RT, authorizationId: 'fg', agent: 'codex' }];

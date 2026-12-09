@@ -149,7 +149,7 @@ test('an adjustment advances Core first and lands only after the new revision; r
   assert.deepEqual([store.grant(grant).spentMicroUsd, store.grant(grant).unresolvedCount, store.grant(grant).settledRevision], [40_000, 0, 11]);
   await settlement.adjust(grant, { kind: 'revoke', changeKey: 'revoke:x' });
   assert.deepEqual([store.grant(grant).status, store.grant(grant).settledRevision], ['revoked', 12]);
-  assert.deepEqual(ops(fake, 'advance-grant-revision'), [{ providerId: PROVIDER, authorizationId: grant, changeKey: 'late:u1' }, { providerId: PROVIDER, authorizationId: grant, changeKey: 'revoke:x' }]);
+  assert.deepEqual(ops(fake, 'advance-grant-revision'), [{ authorizationId: grant, changeKey: 'late:u1' }, { authorizationId: grant, changeKey: 'revoke:x' }]);
   assert.deepEqual(adjusted, [[grant, 'late_charge'], [grant, 'revoke']]);
   assert.deepEqual(store.adjustments(), []);
 });
@@ -168,6 +168,21 @@ test('a crash before Core answers leaves the adjustment pending, and the next st
   await second.start();
   assert.deepEqual(ops(up, 'advance-grant-revision').map(input => input.changeKey), ['revoke:p']);
   assert.equal(store.grant(grant).status, 'revoked');
+  assert.deepEqual(store.adjustments(), []);
+});
+
+test('revoke after the claimer\'s runtime is gone still lands: advance-grant-revision goes by authorizationId alone', async t => {
+  const { store, grants: [grant] } = await setup(t);
+  // 宿主契约：按（调用插件, authorizationId）推进；带上已不存在的运行时就拒。
+  const fake = core({ advance: (input, f) => {
+    if ('providerId' in input) throw Object.assign(new Error('没有这个运行时'), { code: 'forbidden' });
+    return { revision: ++f.revision, applied: true };
+  } });
+  const settlement = createPacketSettlement(fake.coda, { store, prices });
+  t.after(() => settlement.stop());
+  await settlement.adjust(grant, { kind: 'revoke', changeKey: 'revoke:gone' });
+  assert.equal(store.grant(grant).status, 'revoked');
+  assert.deepEqual(ops(fake, 'advance-grant-revision'), [{ authorizationId: grant, changeKey: 'revoke:gone' }]);
   assert.deepEqual(store.adjustments(), []);
 });
 

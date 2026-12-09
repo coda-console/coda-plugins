@@ -8,7 +8,7 @@
 // - 预览与领取（领取方）：本机验签后给人看；用户确认才经好友流向发放方正本机的 packet-claim 领一份。
 import { randomUUID } from 'node:crypto';
 import { budgetCeilingUsd, estimateShareableBudget } from './packet-budget.mjs';
-import { FIELD_BYTES, NAME_MAX, PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, verifyPacketRecord } from './packet-code.mjs';
+import { FIELD_BYTES, NAME_MAX, PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, packetCodeDigest, verifyPacketRecord } from './packet-code.mjs';
 import { priceUsage } from './packet-settlement.mjs';
 import { estimateTurnMicroUsd } from './prices.mjs';
 import { BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY } from './agent-lending.mjs';
@@ -164,6 +164,7 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
   // 依次试各入口：找不到这座桥、入口不认（没升级、不在同空间）就换下一个；正本答了（领到或拒领）就停。
   // `expectedRoot`：页面确认弹层上选定的根身份。每次开领取流前核对本机此刻认证的根身份还是它（预览后切换了个人身份就不发），
   // 并随请求带给正本：正本在查重、扣份之前核对它与宿主认证的来访根身份一致，开流前后身份又换了也不会按新身份扣一份。
+  // 验过签的分享码一律另带摘要（codeDigest）：正本在查重、扣份之前核对与自己存的分享码是同一个，不是就不领。
   async function claim({ code, expectedRoot } = {}) {
     // 过期与否由正本判：同一根身份已领过的，过期后重试照样给回原来那份。
     const record = await verified(code), { body } = record;
@@ -183,8 +184,8 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     }
     for (const friend of friends) {
       // 直连正本机不带 issuer；经同空间入口才带 issuer（签名体里的正本机），入口据此单跳交给它。
-      // expectedRoot 给了就一律随请求带上：对端不收就是领不到，绝不去掉它重发。
-      const search = `?${new URLSearchParams({ packet: record.id, ...(friend.machine === body.issuerMachine ? {} : { issuer: body.issuerMachine }),
+      // codeDigest 一律带；expectedRoot 给了也一律带上：对端不收就是领不到，绝不去掉它们重发。
+      const search = `?${new URLSearchParams({ packet: record.id, codeDigest: packetCodeDigest(code), ...(friend.machine === body.issuerMachine ? {} : { issuer: body.issuerMachine }),
         ...(expectedRoot === undefined ? {} : { expectedRoot }) })}`;
       for (const bridge of await bridgesOf(friend, body.entryHint)) {
         const suffix = `/${[friend.node, friend.scope, BRIDGE, bridge].map(encodeURIComponent).join('/')}/streams/packet-claim`;
@@ -227,7 +228,8 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     for (let page = 0; page < EXECUTION_PAGES; page++) {
       const read = await coda.query(USAGE, 'executions', { limit: 50, ...(after ? { after } : {}) });
       for (const fact of read?.facts ?? []) {
-        if (fact && !(fact.endedAt < from)) observe(fact);
+        // 还在跑的 endedAt 是 null（null < from 为真），没有结束时刻的照样交给 observe。
+        if (fact && !(fact.endedAt != null && fact.endedAt < from)) observe(fact);
         if (!ENDED.has(fact?.state) || !(fact.endedAt >= from) || !match(fact)) continue;
         if (!fact.usage) complete = false;
         else spend.push({ at: fact.endedAt, microUsd: priceUsage(fact.usage, table).microUsd, key: `${fact.providerId}\0${fact.executionId}` });

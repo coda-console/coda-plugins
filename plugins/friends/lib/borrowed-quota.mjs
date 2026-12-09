@@ -6,7 +6,7 @@
 // - 目标从目录消失、关了分享、出借方答 forbidden / not_found：马上清掉读数并重投影。离线、超时：留着上次的读数与时刻，只标失败。
 // - 过了重置点的窗口一律是「未知」，不给 fraction；缓存里最早的未来重置点到了就重投影。
 // - 红包授权（目录带 grantKind: packet）不读出借方套餐：读 packet-budget，只展示这份红包剩余的美元（含待核算提示）与到期时间。
-//   读到可恢复的状态（待核算暂停、上游不可用）或没读到（离线、超时）时，过 RECOVER_MS 再自动读一次，直到恢复或不可恢复：
+//   读到可恢复的状态（待核算暂停、还能用但有待核算、上游不可用）或没读到（离线、超时）时，过 RECOVER_MS 再自动读一次，直到恢复或不可恢复：
 //   中转机据此读数拦下游，上游解除暂停后不必等新的执行或重启就能放行。
 import { BRIDGE } from './agent-lending.mjs';
 
@@ -42,9 +42,10 @@ function sanitize(body) {
 
 const PACKET_STATUS = { revoked: '已被收回', expired: '已过期', exhausted: '已用完', paused_audit: '有待核算的轮次，暂停使用', upstream_unavailable: '上游不可用' };
 const isPacket = target => target?.grantKind === 'packet';
-// 红包读数里过一阵可能自己好的状态：再读一次才知道。
+// 红包读数里过一阵可能自己好的状态：再读一次才知道。还能用但有一笔待核算的（出借方结清或核销后清掉）也算。
 const RECOVERABLE = new Set(['paused_audit', 'upstream_unavailable']);
-const recoverable = entry => entry.status === 'failed' || Boolean(entry.error) || RECOVERABLE.has(entry.packetStatus);
+const recoverable = entry => entry.status === 'failed' || Boolean(entry.error) || RECOVERABLE.has(entry.packetStatus)
+  || entry.packetStatus === 'active' && entry.pendingAudit === true;
 const money = microUsd => `$${(microUsd / 1_000_000).toFixed(2)}`;
 const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
 // 出借方答来的红包余额只认这几个字段。

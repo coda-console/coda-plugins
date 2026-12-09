@@ -3,6 +3,7 @@
 // unsignedRecord 是 coda/accord@1:sign 签出的记录去掉顶层 sig：{ author, kind, id, version, body, cert? }，不带 audience。
 // 编码是唯一的：解码时 base64url 须是规范写法（无填充、尾位为零）、载荷须是规范 JCS（RFC 8785），否则拒绝。
 // 签名本身（含可选 cert）交宿主 coda/accord@1:verify 验，这里只管格式。
+import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
 
 export const PACKET_KIND = 'friends/quota-packet';
@@ -93,6 +94,9 @@ export function encodePacketCode(record) {
   const { sig, ...unsigned } = record;
   return `${PACKET_PREFIX}${toBase64Url(Buffer.from(canonicalize(unsigned), 'utf8'))}.${toBase64Url(Buffer.from(sig, 'hex'))}`;
 }
+
+/** 分享码摘要：去掉前后空白后的 SHA-256 小写十六进制。领取方随领取请求带上，正本核对与自己存的分享码是同一个。 */
+export const packetCodeDigest = code => createHash('sha256').update(code.trim()).digest('hex');
 
 /** 分享码 → 签好的红包记录（格式核对过、签名未验）。前后空白容忍，其余不规范一律拒绝。 */
 export function decodePacketCode(code) {

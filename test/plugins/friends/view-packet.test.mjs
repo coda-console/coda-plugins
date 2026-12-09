@@ -17,7 +17,9 @@ const claimDialog = page => scrims(page).at(-1), packetsDialog = page => scrims(
 const buttonIn = (page, node, label) => page.all(n => n.tag === 'button' && n.textContent === label, node)[0];
 const sentOf = (log, type) => log.sent.filter(s => s.msg.type === type);
 
-async function open(t, { args, machines = [A], answers = {}, offline = [], authors = {} } = {}) {
+// `complete`：替身客户端收回执（抛错就是没收下）；log.completed 记下每一次送达的尝试。
+// `noReceipt`：客户端没挂 completePacketClaim。
+async function open(t, { args, machines = [A], answers = {}, offline = [], authors = {}, complete = () => {}, noReceipt = false } = {}) {
   const holder = {}, log = { sent: [], completed: [], context: null };
   const replies = { 'packets.preview': () => PREVIEW, 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: true, status: 'active' }), 'packets.sources': () => ({ sources: [{ kind: 'native', id: AGENT, title: 'Claude' },
       { kind: 'borrowed', id: BORROWED, title: '小王的 Claude', friendName: '小王' },
@@ -29,7 +31,7 @@ async function open(t, { args, machines = [A], answers = {}, offline = [], autho
     machine: machines[0], machines, args, getState: () => ({}), setState() {}, toolbar: async () => {}, header: async () => {},
     async list(kind) { return kind === 'coda/machine@1' ? offline.map(id => ({ id, status: { offline: true } })) : []; },
     on(type, fn) { if (type === 'context') log.context = fn; },
-    async completePacketClaim(input) { log.completed.push(input); },
+    async completePacketClaim(input) { log.completed.push(input); await complete(input); },
     async copy(text) { log.copied = text; },
     async postMessage(msg, options) {
       log.sent.push({ msg, machine: options.machine });
@@ -44,6 +46,7 @@ async function open(t, { args, machines = [A], answers = {}, offline = [], autho
       return Promise.resolve({ dispose() {} });
     },
   };
+  if (noReceipt) delete coda.completePacketClaim;
   holder.page = await openPage(t, 'plugins/friends/view/app.mjs', coda);
   await flush();
   return { page: holder.page, log };
@@ -209,10 +212,11 @@ test('issuing a packet: this machine\'s own and borrowed agents are offered, the
   assert.equal(log.copied, 'coda-packet-v1:issued.sig');
 });
 
-test('a new context while a confirmed claim is in flight is queued: the first still reports claimed, then the queued one is shown', async t => {
+test('new contexts while a confirmed claim is in flight queue up in arrival order: every request is shown in turn and gets its receipt', async t => {
   const pending = [];
+  const names = { [CODE]: 'Claude 主力', 'coda-packet-v1:second.sig': '第二个红包', 'coda-packet-v1:third.sig': '第三个红包' };
   const { page, log } = await open(t, { answers: { 'packets.claim': () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
-    'packets.preview': msg => ({ ...PREVIEW, agentName: msg.code === CODE ? 'Claude 主力' : '第二个红包' }) } });
+    'packets.preview': msg => ({ ...PREVIEW, agentName: names[msg.code] }) } });
   log.context({ args: { claimPacket: { requestId: 'first', code: CODE, source: 'scan' } } });
   await flush();
   const dialog = claimDialog(page);
@@ -227,12 +231,74 @@ test('a new context while a confirmed claim is in flight is queued: the first st
   pending[0].resolve({ packetId: 'p1', grant: 'g1', created: true });
   await flush();
   assert.deepEqual(log.completed, [{ requestId: 'first', outcome: 'claimed' }]);
-  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE, 'coda-packet-v1:third.sig'], '只留最新排着的那张');
-  assert.equal(dialog.hidden, false);
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE, 'coda-packet-v1:second.sig'], '先到的第二张先弹，第三张还排着');
   assert.ok(dialog.textContent.includes('第二个红包') && buttonIn(page, dialog, '领取'));
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  pending[1].resolve({ packetId: 'p1', grant: 'g2', created: true });
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE, 'coda-packet-v1:second.sig', 'coda-packet-v1:third.sig']);
+  assert.ok(dialog.textContent.includes('第三个红包'));
   buttonIn(page, dialog, '关闭').fire('click');
   await flush();
-  assert.deepEqual(log.completed, [{ requestId: 'first', outcome: 'claimed' }, { requestId: 'third', outcome: 'cancelled' }]);
+  assert.deepEqual(log.completed, [{ requestId: 'first', outcome: 'claimed' }, { requestId: 'second', outcome: 'claimed' }, { requestId: 'third', outcome: 'cancelled' }]);
+  assert.equal(dialog.hidden, true);
+});
+
+test('a receipt the client fails to take is not marked done: retry resends only that receipt, never claims again, and the queue moves on once it lands', async t => {
+  let refuse = 1;
+  const { page, log } = await open(t, { complete: () => { if (refuse-- > 0) throw new Error('客户端没响应'); },
+    answers: { 'packets.preview': msg => ({ ...PREVIEW, agentName: msg.code === CODE ? 'Claude 主力' : '第二个红包' }) } });
+  log.context({ args: { claimPacket: { requestId: 'first', code: CODE, source: 'scan' } } });
+  await flush();
+  const dialog = claimDialog(page);
+  buttonIn(page, dialog, '领取').fire('click');
+  log.context({ args: { claimPacket: { requestId: 'second', code: 'coda-packet-v1:second.sig', source: 'scan' } } });
+  await flush();
+  assert.deepEqual(log.completed, [{ requestId: 'first', outcome: 'claimed' }]);
+  assert.ok(dialog.textContent.includes('没能告诉客户端：客户端没响应'), dialog.textContent);
+  assert.equal(sentOf(log, 'packets.preview').length, 1, '回执没送到，不换下一张');
+  buttonIn(page, dialog, '重试').fire('click');
+  await flush();
+  assert.equal(sentOf(log, 'packets.claim').length, 1, '重试不再领');
+  assert.deepEqual(log.completed, [{ requestId: 'first', outcome: 'claimed' }, { requestId: 'first', outcome: 'claimed' }], '只重送同一个回执');
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE, 'coda-packet-v1:second.sig'], '送到了才弹下一张');
+  assert.ok(dialog.textContent.includes('第二个红包'));
+});
+
+test('a client without completePacketClaim never gets a claim marked done: the queue does not move on and a retry is offered', async t => {
+  const { page, log } = await open(t, { noReceipt: true });
+  log.context({ args: { claimPacket: { requestId: 'first', code: CODE, source: 'scan' } } });
+  await flush();
+  const dialog = claimDialog(page);
+  buttonIn(page, dialog, '领取').fire('click');
+  log.context({ args: { claimPacket: { requestId: 'second', code: 'coda-packet-v1:second.sig', source: 'scan' } } });
+  await flush();
+  assert.ok(dialog.textContent.includes('已领到，但没能告诉客户端'), dialog.textContent);
+  assert.ok(buttonIn(page, dialog, '重试'));
+  assert.equal(sentOf(log, 'packets.preview').length, 1, '没送到回执，不换下一张');
+  buttonIn(page, dialog, '重试').fire('click');
+  await flush();
+  assert.equal(sentOf(log, 'packets.claim').length, 1, '重试不再领');
+  assert.equal(sentOf(log, 'packets.preview').length, 1);
+  assert.ok(buttonIn(page, dialog, '重试'));
+});
+
+test('a cancel receipt the client fails to take brings the dialog back with a retry that resends the same cancel', async t => {
+  let refuse = 1;
+  const { page, log } = await open(t, { complete: () => { if (refuse-- > 0) throw new Error('客户端没响应'); } });
+  log.context({ args: { claimPacket: { requestId: 'first', code: CODE, source: 'scan' } } });
+  await flush();
+  const dialog = claimDialog(page);
+  buttonIn(page, dialog, '关闭').fire('click');
+  await flush();
+  assert.equal(dialog.hidden, false, '回执没送到，弹回来给人重试');
+  assert.ok(dialog.textContent.includes('已取消领取，但没能告诉客户端'));
+  buttonIn(page, dialog, '重试').fire('click');
+  await flush();
+  assert.deepEqual(log.completed, [{ requestId: 'first', outcome: 'cancelled' }, { requestId: 'first', outcome: 'cancelled' }]);
+  assert.deepEqual(writes(log), []);
+  assert.equal(dialog.hidden, true, '送到了就收掉');
 });
 
 test('if the in-flight claim fails, the queued packet waits until the user closes the failed one, which reports cancelled', async t => {
