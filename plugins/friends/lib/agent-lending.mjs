@@ -765,7 +765,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     && coda.openStream({ kind: BRIDGE, id: bridgeId }, name, { search: new URL(request.url).search, signal, delegateFriend: owner });
   const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
 
-  // 好友领一份红包：只认宿主核过、且已互认的好友根身份；同一根身份重复领给回原来那份。拒领（过期、领完、收回）答 ok: false。
+  // 好友领一份红包：只认宿主核过、且已互认的好友根身份；同一根身份重复领给回原来那份。拒领（过期、领完、收回、身份已换）答 ok: false。
   // 同空间入口：issuer（签名体里的正本机）是同空间别台的，直接以原始好友入站单跳交给它的桥，由宿主在这一跳核根身份并带上
   // delegatedFriend；不先同机自委托（自委托之后宿主不再给二次委托）。正本机认这一跳（来访者只和入口互认），不再往下转。
   // 所有入口最终都在正本机同一笔事务里按 (红包, 根身份) 限领一次。
@@ -784,6 +784,11 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     const packet = packets.packet(ctx.input.packet);
     const relayed = Boolean(caller.delegatedFriend) && caller.plugin === 'friends' && Boolean(caller.machine) && caller.machine !== owner;
     if (!isAuthor(peer.rootAuthor) || !relayed && !roots.has(peer.rootAuthor) || !packet || packet.issuerMachine !== machine) throw refused();
+    // 领取方确认时选定的根身份（expectedRoot）与宿主认证的来访根身份对不上（开流前后换了身份）：查重、扣份之前就拒，不按请求体代领。
+    const { expectedRoot } = ctx.input;
+    if (expectedRoot !== undefined && expectedRoot !== peer.rootAuthor) {
+      return json({ ok: false, code: 'conflict', message: '你这台电脑的个人身份已经变了，和确认领取时选的不一样：请重新打开红包确认后再领' });
+    }
     const answer = (grant, created) => json({ ok: true, created, grant: grant.grantId, agentName: packet.agentName, budgetMicroUsd: grant.budgetMicroUsd,
       expiresAt: grant.expiresAt, status: grant.status });
     // 已领过的（上次的应答丢了来重试）先按正本给回原来那份：运行时离线、红包到期都不挡。

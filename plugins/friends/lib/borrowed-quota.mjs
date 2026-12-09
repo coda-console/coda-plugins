@@ -6,11 +6,13 @@
 // - 目标从目录消失、关了分享、出借方答 forbidden / not_found：马上清掉读数并重投影。离线、超时：留着上次的读数与时刻，只标失败。
 // - 过了重置点的窗口一律是「未知」，不给 fraction；缓存里最早的未来重置点到了就重投影。
 // - 红包授权（目录带 grantKind: packet）不读出借方套餐：读 packet-budget，只展示这份红包剩余的美元（含待核算提示）与到期时间。
+//   读到可恢复的状态（待核算暂停、上游不可用）或没读到（离线、超时）时，过 RECOVER_MS 再自动读一次，直到恢复或不可恢复：
+//   中转机据此读数拦下游，上游解除暂停后不必等新的执行或重启就能放行。
 import { BRIDGE } from './agent-lending.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' }, USAGE = { kind: 'coda/usage@1', id: 'local' };
 export const RESOURCE = 'coda/resource@1';
-export const COOLDOWN_MS = 15_000, TIMEOUT_MS = 8_000;
+export const COOLDOWN_MS = 15_000, TIMEOUT_MS = 8_000, RECOVER_MS = 60_000;
 const MAX_PAGES = 4000, MAX_TIMER_MS = 2 ** 31 - 1, MAX_RESOURCES = 50, MAX_VALUES = 8;
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'unknown']);
 // coda/resource@1 的 time 取值格式。
@@ -40,6 +42,9 @@ function sanitize(body) {
 
 const PACKET_STATUS = { revoked: '已被收回', expired: '已过期', exhausted: '已用完', paused_audit: '有待核算的轮次，暂停使用', upstream_unavailable: '上游不可用' };
 const isPacket = target => target?.grantKind === 'packet';
+// 红包读数里过一阵可能自己好的状态：再读一次才知道。
+const RECOVERABLE = new Set(['paused_audit', 'upstream_unavailable']);
+const recoverable = entry => entry.status === 'failed' || Boolean(entry.error) || RECOVERABLE.has(entry.packetStatus);
 const money = microUsd => `$${(microUsd / 1_000_000).toFixed(2)}`;
 const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
 // 出借方答来的红包余额只认这几个字段。
@@ -95,9 +100,9 @@ export function projectResourceRecords(targets, cache, now) {
 }
 
 /**
- * `targets()`：网关此刻的借入目标；`timers`、`now`、`timeoutMs`、`cooldownMs` 供测试注入。
+ * `targets()`：网关此刻的借入目标；`timers`、`now`、`timeoutMs`、`cooldownMs`、`recoverMs` 供测试注入。
  */
-export function createBorrowedQuota(coda, { targets, timers = globalThis, now = Date.now, timeoutMs = TIMEOUT_MS, cooldownMs = COOLDOWN_MS,
+export function createBorrowedQuota(coda, { targets, timers = globalThis, now = Date.now, timeoutMs = TIMEOUT_MS, cooldownMs = COOLDOWN_MS, recoverMs = RECOVER_MS,
   log = message => console.error(message) }) {
   const cache = new Map(), inflight = new Map(), attempted = new Map(), later = new Map(), seen = new Set(), startedAt = now();
   let stopped = false, expiry = null, written = null, chain = Promise.resolve(), scanning = null, baselined = false;
@@ -156,6 +161,14 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
     later.delete(id);
   }
 
+  // 红包读数可恢复：过 recoverMs 再读一次（与冷却补刷共用一个预约，已有的先到先读，读完仍可恢复的再约）。
+  function recoverLater(id) {
+    if (stopped || later.has(id)) return;
+    const timer = timers.setTimeout(() => { later.delete(id); refreshTarget(id, false); }, recoverMs);
+    timer?.unref?.();
+    later.set(id, timer);
+  }
+
   // 取消进行中的请求并从表里拿掉：它的结果不会再写缓存。
   function cancel(id) {
     const request = inflight.get(id);
@@ -181,6 +194,7 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
     if (stopped || inflight.get(target.targetId) !== request) return null;
     if (entry.status === 'denied') clearLater(target.targetId);
     cache.set(target.targetId, entry);
+    if (isPacket(target) && recoverable(entry)) recoverLater(target.targetId);
     await changed();
     return entry;
   }

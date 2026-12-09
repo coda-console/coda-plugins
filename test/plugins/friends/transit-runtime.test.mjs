@@ -194,6 +194,21 @@ test('A→B→C→D: each hop appends its own tag to the lineage it borrowed, th
   assert.equal(new Set(lineages[1]).size, 3, '各跳的标记互不相同');
 });
 
+test('a legacy direct isolated target (no delegatedRuntime, no lineage) is a relay source: listed, forwarded, published as a transit runtime and catalog, and routed', async t => {
+  // agent-gateway 给旧目录或没声明 delegatedRuntime 的隔离运行时目标的形状：lineage []，catalog 取自 isolatedRuntime，不是红包。
+  const h = await setup(t, { targets: [borrowedTarget({ lineage: [], catalog: { agent: 'claude-sdk', title: 'Claude', models: [{ id: 'opus' }], defaultModel: 'opus', efforts: [], isolated: true } })] });
+  const { sources } = await h.packets.self['packets.sources']();
+  assert.deepEqual(sources.filter(one => one.kind === 'borrowed').map(one => [one.id, one.problem]), [[UPSTREAM, undefined]]);
+  const { packet, grant } = await claimed(h);
+  const transitId = h.packetStore.packet(packet.packetId).transitRuntimeId;
+  const [held] = await h.host.coda.list(RUNTIME, { scope: 'local' });
+  assert.deepEqual([held.id, held.spec.transit], [transitId, { upstreamTarget: UPSTREAM }]);
+  const offer = h.catalogFor(F1).body.agents.find(one => one.grant === grant);
+  assert.deepEqual([offer.spec.lineage, offer.spec.isolatedRuntime.target], [[h.packetStore.nodeTag()], transitId]);
+  await h.store.checkAgentParticipant({ grant, target: transitId, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  assert.deepEqual((await h.routeOf(transitId)).route, { provider: { kind: 'gateway', gateway: GATEWAY, machine: TEST_OWNER }, target: UPSTREAM, runtime: { id: UPSTREAM_RUNTIME, author: UPSTREAM_AUTHOR } });
+});
+
 test('Core\'s transit contract: transit-route answers the upstream binding, execution-grant reuses the packet admission, and both refuse once the upstream is gone', async t => {
   const h = await setup(t);
   const { packet, grant } = await claimed(h);

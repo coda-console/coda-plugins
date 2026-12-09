@@ -256,13 +256,13 @@ test('resolveAcross：先按价源优先级查不剥尾缀的完整型号，都�
   const litellm = { table: { 'claude-opus-4-6': [5, 25, 0.5, 6.25] } };
   const modelsDev = { table: { 'anthropic/claude-opus-4-6-thinking': [9, 45, 0.9, 11], 'anthropic/claude-x': [1, 2, 0, 0] }, providers: MODELS_DEV_PROVIDERS };
   const sources = [litellm, modelsDev];
-  assert.deepEqual(resolveAcross('claude-opus-4-6-thinking', sources), { at: 1, price: [9, 45, 0.9, 11] }, '副表的完整型号价优先于主表剥尾缀');
-  assert.deepEqual(resolveAcross('claude-opus-4-6', sources), { at: 0, price: [5, 25, 0.5, 6.25] });
-  assert.deepEqual(resolveAcross('claude-opus-4-6-high', sources), { at: 0, price: [5, 25, 0.5, 6.25] }, '都没有完整型号才剥尾缀，主表优先');
-  assert.deepEqual(resolveAcross('claude-x-thinking', sources), { at: 1, price: [1, 2, 0, 0] });
+  assert.deepEqual(resolveAcross('claude-opus-4-6-thinking', sources), { at: 1, key: 'anthropic/claude-opus-4-6-thinking', via: 'exact', price: [9, 45, 0.9, 11] }, '副表的完整型号价优先于主表剥尾缀');
+  assert.deepEqual(resolveAcross('claude-opus-4-6', sources), { at: 0, key: 'claude-opus-4-6', via: 'exact', price: [5, 25, 0.5, 6.25] });
+  assert.deepEqual(resolveAcross('claude-opus-4-6-high', sources), { at: 0, key: 'claude-opus-4-6', via: 'alias', price: [5, 25, 0.5, 6.25] }, '都没有完整型号才剥尾缀，主表优先');
+  assert.deepEqual(resolveAcross('claude-x-thinking', sources), { at: 1, key: 'anthropic/claude-x', via: 'alias', price: [1, 2, 0, 0] });
   assert.equal(resolveAcross('unknown-high', sources), null);
   // 同一张表里完整型号也优先于剥尾缀。
-  assert.deepEqual(resolveAcross('claude-opus-4-6-thinking', [{ table: { ...litellm.table, 'claude-opus-4-6-thinking': [7, 7, 7, 7] } }, modelsDev]), { at: 0, price: [7, 7, 7, 7] });
+  assert.deepEqual(resolveAcross('claude-opus-4-6-thinking', [{ table: { ...litellm.table, 'claude-opus-4-6-thinking': [7, 7, 7, 7] } }, modelsDev]), { at: 0, key: 'claude-opus-4-6-thinking', via: 'exact', price: [7, 7, 7, 7] });
 });
 
 const rowsOf = names => Object.fromEntries(names.map(name => [name, [1, 2, 3, 4]]));

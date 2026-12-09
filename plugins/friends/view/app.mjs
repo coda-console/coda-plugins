@@ -1470,7 +1470,7 @@ async function confirmClaim() {
   claimLocks.set(lockKey(c.preview), { issuerRoot: c.preview.issuerRoot, packetId: c.preview.packetId, root: c.root, expiresAt: c.preview.expiresAt });
   saveClaimLocks();
   drawClaim();
-  try { c.result = await ask(c.target, 'packets.claim', { code: c.code }, undefined, 30_000); }
+  try { c.result = await ask(c.target, 'packets.claim', { code: c.code, expectedRoot: c.root }, undefined, 30_000); }
   catch (e) {
     // 模块明确什么也没写（refused）且这是头一次提交：撤掉这次记下的身份锁，可以改选别的身份；之前已有结果不明的提交就留着原来的锁。
     if (e.refused && !hadLock) {

@@ -73,17 +73,20 @@ function historyMedian(spend, now) {
  * - `spend`：本机 buckets 与出借 executions 折成的支出 `[{ at, microUsd, key? }]`，同一事实的 `key` 相同（只算一次）；
  * - `spendComplete`：`spend` 是否读全了；为 false（用量桶持续截断、执行记录翻到上限还没读完）时既不套比例公式也不算中位数（转借按本机历史回退时同样），
  *   回退到默认上限（reason 为 usage_incomplete）；上游红包直读剩余的不看它。
+ * - `spendMixed`：本机用量桶里可能混着本机会话借用好友同种 Agent 的支出（剥不开）；为 true 时同样既不套比例公式也不算中位数，
+ *   回退到默认上限（reason 为 borrowed_mixed）。
  * 返回 `{ basis, reason, estimatedRemainingMicroUsd, hint }`：`basis` 是 upstream_packet、proportional、history_median 或 default；
  * `reason`：用了比例公式或上游红包是 null；回退到历史中位数时是比例公式没用上的原因；回退到默认上限时，未获准读取是 usage_read_denied，
- * 获准了但支出没读全是 usage_incomplete，读全了但没有正的历史支出是 no_history。
+ * 获准了但支出没读全是 usage_incomplete，混着借用好友的支出是 borrowed_mixed，读全了但没有正的历史支出是 no_history。
  */
-export function estimateShareableBudget({ now = Date.now(), upstream, usageAccess, quota, spend, spendComplete = true } = {}) {
+export function estimateShareableBudget({ now = Date.now(), upstream, usageAccess, quota, spend, spendComplete = true, spendMixed = false } = {}) {
   if (upstream?.kind === 'packet' && !(upstream.pendingTurns > 0) && Number.isSafeInteger(upstream.remainingMicroUsd) && upstream.remainingMicroUsd >= 0) {
     return { basis: 'upstream_packet', reason: null, estimatedRemainingMicroUsd: upstream.remainingMicroUsd,
       hint: `上游红包剩余 ${usd(upstream.remainingMicroUsd)}（${NOTE}）` };
   }
   const check = upstream?.kind === 'packet' ? { reason: 'upstream_pending' } : upstream?.kind === 'ordinary' ? { reason: 'upstream_ordinary' }
-    : spendComplete === false && usageAccess === 'granted' ? { reason: 'usage_incomplete' } : proportional({ now, usageAccess, quota, spend });
+    : spendComplete === false && usageAccess === 'granted' ? { reason: 'usage_incomplete' }
+      : spendMixed && usageAccess === 'granted' ? { reason: 'borrowed_mixed' } : proportional({ now, usageAccess, quota, spend });
   if (!check.reason) {
     const estimated = Math.floor(Number((check.spent * check.window.remainingFraction / check.used).toPrecision(12)));
     return { basis: 'proportional', reason: null, estimatedRemainingMicroUsd: estimated,
@@ -96,6 +99,10 @@ export function estimateShareableBudget({ now = Date.now(), upstream, usageAcces
   if (spendComplete === false) {
     return { basis: 'default', reason: 'usage_incomplete', estimatedRemainingMicroUsd: DEFAULT_BUDGET_MICRO_USD,
       hint: `本机历史记录未读全，不按套餐比例或历史推算，使用默认上限 ${usd(DEFAULT_BUDGET_MICRO_USD)}，可手输（${NOTE}）` };
+  }
+  if (check.reason === 'borrowed_mixed') {
+    return { basis: 'default', reason: 'borrowed_mixed', estimatedRemainingMicroUsd: DEFAULT_BUDGET_MICRO_USD,
+      hint: `近 4 周这台电脑有借用好友同种 Agent 的会话，本机用量里混着好友承担的支出，不按套餐比例或历史推算，使用默认上限 ${usd(DEFAULT_BUDGET_MICRO_USD)}，可手输（${NOTE}）` };
   }
   const history = historyMedian(spend, now);
   if (history.microUsd > 0) {

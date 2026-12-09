@@ -137,7 +137,7 @@ export async function activate(coda) {
     const prices = createPriceSource({ dir });
     settlement = createPacketSettlement(coda, { store: packetStore, prices, onAdjusted: () => lending?.drainPackets() });
     settlement.start().catch(e => console.error(`红包结算没能启动：${e?.message ?? e}`));
-    packets = createPackets(coda, { store: packetStore, lending, settlement, prices, transit });
+    packets = createPackets(coda, { store: packetStore, lending, settlement, prices, transit, borrowed: () => agentGateway?.borrowed() ?? [] });
   }
   lendingRecord = createLendingRecord(coda, { dir, grants: store && (async () => [...await store.listAgentGrants(), ...packetStore.agentRows()]), borrowed: agentGateway.borrowed });
   lendingRecord.start().catch(() => {});

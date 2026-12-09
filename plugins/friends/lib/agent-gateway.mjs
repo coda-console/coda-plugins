@@ -126,9 +126,10 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           // 借用额度只用这份：不进目录，额度读数变了也不动 catalogRevision。
           targets.push({ targetId: runtimeTarget, providerId: target, grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope,
             friend: nick(friend), friendName: name, label: display ?? catalogSpec.title, agent: catalogSpec.agent, location: where, available: true,
-            // 转借用：只有 v2（经网关委托）的目标能当转借来源，带上目录规格与上游 lineage。
-            ...(v2 && spec.delegatedRuntime === true ? { lineage, catalog: { agent: catalogSpec.agent, title: catalogSpec.title, models: catalogSpec.models,
-              defaultModel: catalogSpec.defaultModel, efforts: catalogSpec.efforts, ...(catalogSpec.tiers ? { tiers: catalogSpec.tiers } : {}) } } : {}),
+            // 转借用：校验过的隔离运行时目标（旧目录、没声明 delegatedRuntime 的直连目标也算）都能当转借来源，带上目录规格与上游 lineage（旧端是 []），
+            // 转借时沿用网关给它的直连或委托路由。
+            lineage, catalog: { agent: catalogSpec.agent, title: catalogSpec.title, models: catalogSpec.models, defaultModel: catalogSpec.defaultModel,
+              efforts: catalogSpec.efforts, isolated: catalogSpec.isolated, ...(catalogSpec.tiers ? { tiers: catalogSpec.tiers } : {}) },
             // 红包授权只读这份红包自己的余额（packet-budget），出借方写了 shareQuota 也不读套餐。
             ...(v2 && spec.grantKind === 'packet' ? { shareQuota: false, grantKind: 'packet',
               ...(Number.isSafeInteger(spec.packetExpiresAt) ? { expiresAt: spec.packetExpiresAt } : {}) } : { shareQuota: v2 && Boolean(spec?.shareQuota) }) });

@@ -16,9 +16,10 @@ import { statusOf } from './friends.mjs';
 import { KIND_AGENT_TARGETS, isAuthor, isUuid, machineOf, signerOf } from './rpc-format.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' }, USAGE = { kind: 'coda/usage@1', id: 'local' };
-const BRIDGE = 'friends/agent-bridge@1', QUOTA = 'coda/agent-quota@1';
+const BRIDGE = 'friends/agent-bridge@1', QUOTA = 'coda/agent-quota@1', RUNTIME = 'coda/agent-runtime@1';
 const DAY = 24 * 60 * 60 * 1000, MAX_DAYS = 365, HISTORY_DAYS = 28, BUCKET = 10 * 60 * 1000, EXECUTION_PAGES = 40;
-const ENDED = new Set(['completed', 'failed', 'cancelled']);
+// 已结束的执行：结果不明（unknown）但有结束时刻的也算，带用量照计，缺用量就是支出没读全。
+const ENDED = new Set(['completed', 'failed', 'cancelled', 'unknown']);
 const PLUGIN_NAMES = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex' };
 // 公开名称（分享码 agentName、红包正本、领取应答、定向目录 label 共用）：去掉控制、换行与双向控制字符，按红包分享码（客户端按 UTF-8 字节）
 // 与定向目录 label（按码点）的交集，在整码点处截到不超过 120 个码点且不超过 256 个 UTF-8 字节；截完是空的用 `fallback`（Agent 程序 ID）。
@@ -39,9 +40,10 @@ export function publicAgentName(text, fallback) {
 
 /**
  * `store`：packet-store；`lending`：agent-lending（packetSource、id、drainPackets、self['agents.targets']）；`settlement`：packet-settlement；`prices`：价格来源；
- * `transit`：转借（lib/transit-runtime.mjs：check、publish、candidates、upstreamBudget、upstreamOf）。
+ * `transit`：转借（lib/transit-runtime.mjs：check、publish、candidates、upstreamBudget、upstreamOf）；
+ * `borrowed()`：好友借给本机的授权（agent-gateway 的 borrowed()：providerId、authorizationId、agent），推算时据此认出本机借入执行是哪种 Agent。
  */
-export function createPackets(coda, { store, lending, settlement, prices, transit = null, now = Date.now }) {
+export function createPackets(coda, { store, lending, settlement, prices, transit = null, borrowed = () => [], now = Date.now }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
 
   async function capabilities() {
@@ -160,7 +162,9 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
   }
 
   // 依次试各入口：找不到这座桥、入口不认（没升级、不在同空间）就换下一个；正本答了（领到或拒领）就停。
-  async function claim({ code } = {}) {
+  // `expectedRoot`：页面确认弹层上选定的根身份。每次开领取流前核对本机此刻认证的根身份还是它（预览后切换了个人身份就不发），
+  // 并随请求带给正本：正本在查重、扣份之前核对它与宿主认证的来访根身份一致，开流前后身份又换了也不会按新身份扣一份。
+  async function claim({ code, expectedRoot } = {}) {
     // 过期与否由正本判：同一根身份已领过的，过期后重试照样给回原来那份。
     const record = await verified(code), { body } = record;
     const friends = await issuerFriends(record);
@@ -168,11 +172,23 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     // 有一次结果不明（断线、超时、5xx 等，没有明确说 effects: 'none' 或在提交前就拒的 400/403/404）就可能已在正本领到：
     // 之后的入口再明确拒绝，最后的错误也不能说什么都没写。
     let last = fail('unavailable', '找不到发放方的领取入口：等 TA 的电脑在线后再试'), uncertain = false;
+    async function checkRoot() {
+      if (expectedRoot === undefined) return;
+      let accord = null;
+      try { accord = await coda.get(ACCORD); } catch (e) { if (e?.code !== 'not_found') throw coda.error('service_unavailable', `读不出这台电脑的身份：${e?.message ?? e}`, { effects: uncertain ? 'unknown' : 'none' }); }
+      const signer = signerOf(accord);
+      if (!signer.person || signer.author !== expectedRoot) {
+        throw coda.error('identity_changed', '这台电脑的个人身份已经换了，和确认领取时选的不一样：请重新打开红包确认后再领', { effects: uncertain ? 'unknown' : 'none' });
+      }
+    }
     for (const friend of friends) {
-      // 直连正本机只传 { packet }（旧版正本的流只收它）；经同空间入口才带 issuer（签名体里的正本机），入口据此单跳交给它。
-      const search = `?${new URLSearchParams({ packet: record.id, ...(friend.machine === body.issuerMachine ? {} : { issuer: body.issuerMachine }) })}`;
+      // 直连正本机不带 issuer；经同空间入口才带 issuer（签名体里的正本机），入口据此单跳交给它。
+      // expectedRoot 给了就一律随请求带上：对端不收就是领不到，绝不去掉它重发。
+      const search = `?${new URLSearchParams({ packet: record.id, ...(friend.machine === body.issuerMachine ? {} : { issuer: body.issuerMachine }),
+        ...(expectedRoot === undefined ? {} : { expectedRoot }) })}`;
       for (const bridge of await bridgesOf(friend, body.entryHint)) {
         const suffix = `/${[friend.node, friend.scope, BRIDGE, bridge].map(encodeURIComponent).join('/')}/streams/packet-claim`;
+        await checkRoot();
         let response;
         try { response = await coda.openStream(ACCORD, 'friend', { suffix, search }); } catch (error) {
           last = error;
@@ -185,7 +201,10 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
           continue;
         }
         const result = await response.json();
-        if (result?.ok !== true) throw fail(typeof result?.code === 'string' ? result.code : 'failed', typeof result?.message === 'string' ? result.message : '没有领到');
+        // 正本明确拒领（含身份对不上的 conflict），但之前的入口结果不明（可能已领到）时仍是 unknown。
+        if (result?.ok !== true) {
+          throw coda.error(typeof result?.code === 'string' ? result.code : 'failed', typeof result?.message === 'string' ? result.message : '没有领到', { effects: uncertain ? 'unknown' : 'none' });
+        }
         return { packetId: record.id, grant: result.grant, created: result.created === true, agentName: body.agentName, budgetMicroUsd: result.budgetMicroUsd,
           expiresAt: result.expiresAt, status: result.status };
       }
@@ -201,13 +220,14 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
   }
 
   // 本机执行记录（coda/usage@1:executions）翻页读，至多 EXECUTION_PAGES 页：已结束、在 `from` 之后结束、`match` 认的折成支出（同一轮按执行号只算一次）。
-  // 给 `{ spend, complete }`，没读完、或窗口里有已结束却缺用量的执行是 complete 为 false。
-  async function executionSpend(match, from, table) {
+  // 给 `{ spend, complete }`，没读完、或窗口里有已结束却缺用量的执行是 complete 为 false。窗口里的每条执行（还在跑的也算）另交给 `observe`。
+  async function executionSpend(match, from, table, observe = () => {}) {
     const spend = [];
     let after, complete = true;
     for (let page = 0; page < EXECUTION_PAGES; page++) {
       const read = await coda.query(USAGE, 'executions', { limit: 50, ...(after ? { after } : {}) });
       for (const fact of read?.facts ?? []) {
+        if (fact && !(fact.endedAt < from)) observe(fact);
         if (!ENDED.has(fact?.state) || !(fact.endedAt >= from) || !match(fact)) continue;
         if (!fact.usage) complete = false;
         else spend.push({ at: fact.endedAt, microUsd: priceUsage(fact.usage, table).microUsd, key: `${fact.providerId}\0${fact.executionId}` });
@@ -250,8 +270,23 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     return { ...result, ceilingUsd, hint: `${why}；${result.hint}` };
   }
 
+  // 窗口里有没有本机会话借用好友的执行可能混进本机这个 Agent 的用量桶（用量桶按会话所在机器、按程序名记账，剥不开）：
+  // 出借方运行时不在本机（本机出借、中转的不算；本机中转的一轮在上游那段执行号相同，也不算），且认不出它是别种 Agent 的（目录里对上的都是别种才放过）；
+  // 明确未开轮（not_started）的不算，在跑、已结束与结果不明的都算。
+  function borrowedMix(facts, local, agent) {
+    const relayed = new Set(facts.filter(fact => local.has(fact.providerId)).map(fact => fact.executionId));
+    const known = borrowed() ?? [];
+    return facts.some(fact => {
+      // 明确没开轮的（好友额度不足等）没有支出，不会混进用量桶。
+      if (fact.state === 'not_started' || local.has(fact.providerId) || relayed.has(fact.executionId)) return false;
+      const entries = known.filter(one => one.providerId === fact.providerId);
+      return !entries.length || entries.some(one => one.agent === agent);
+    });
+  }
+
   // 发红包弹层的推算：本机这个 Agent 的套餐窗口、近 4 周本机用量桶与本机借给好友跑完的执行（用量桶按会话所在机器记账，借出的轮次不在本机桶里，
-  // 两者不重复），交给块 1 的 estimateShareableBudget。用量桶读不到是未获准；桶或执行记录读不全就不按比例推算，也不拿残缺的支出算中位数。
+  // 两者不重复），交给块 1 的 estimateShareableBudget。用量桶读不到是未获准；桶或执行记录读不全就不按比例推算，也不拿残缺的支出算中位数；
+  // 窗口里有本机会话借用好友同种（或认不出种类的）Agent 的执行，用量桶里混着好友承担的支出，同样不按比例或历史推算（borrowedMix）。
   async function estimate({ agent, sourceKind = 'native' } = {}) {
     if (sourceKind === 'borrowed') return estimateBorrowed(agent);
     const { record, provider } = await lending.packetSource(agent);
@@ -271,14 +306,17 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
       spend.push({ at: bucket.start, microUsd: estimateTurnMicroUsd({ input: bucket.input ?? 0, output: bucket.output ?? 0, cacheRead: bucket.cacheRead ?? 0,
         cacheWrite: bucket.cacheWrite ?? 0 }, bucket, table).microUsd });
     }
-    if (usageAccess === 'granted' && complete && provider) {
+    let mixed = false;
+    if (usageAccess === 'granted' && complete) {
       try {
-        const lent = await executionSpend(fact => fact.providerId === provider.id, at - HISTORY_DAYS * DAY, table);
+        const local = new Set((await coda.list(RUNTIME, { scope: 'local' })).filter(one => one?.local === true).map(one => one.id)), seen = [];
+        const lent = await executionSpend(fact => Boolean(provider) && fact.providerId === provider.id, at - HISTORY_DAYS * DAY, table, fact => seen.push(fact));
         spend.push(...lent.spend);
         complete = lent.complete;
+        mixed = borrowedMix(seen, local, record.spec.agent);
       } catch { complete = false; }
     }
-    const result = estimateShareableBudget({ now: at, usageAccess, quota, spend, spendComplete: complete });
+    const result = estimateShareableBudget({ now: at, usageAccess, quota, spend, spendComplete: complete, spendMixed: mixed });
     return { ...result, ceilingUsd: budgetCeilingUsd(result) };
   }
 

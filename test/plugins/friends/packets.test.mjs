@@ -82,7 +82,7 @@ async function setup(t, { grantSettlement = true, settlementOwner = 'friends', c
   const lending = await makeLending();
   const settlement = createPacketSettlement(coda, { store: packetStore, prices: priceSource, onAdjusted: () => h.lending.drainPackets(), log: () => {} });
   t.after(() => settlement.stop());
-  const packets = createPackets(coda, { store: packetStore, lending, settlement, prices: priceSource, now: () => clock.at });
+  const packets = createPackets(coda, { store: packetStore, lending, settlement, prices: priceSource, borrowed: () => h.borrowed ?? [], now: () => clock.at });
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   const open = (name, params, who = caller(F1M, F1)) => host.stream({ kind: BRIDGE, id: bridge.id }, name, new Request(`http://stream?${new URLSearchParams(params)}`), { caller: who });
   const grantCheck = () => host.call({ kind: BRIDGE, id: bridge.id }, 'execution-grant', { target: RUNTIME_ID, participant: PARTICIPANT, authorizationId: null },
@@ -465,12 +465,13 @@ test('a friend of only the ingress machine, with no grant or catalog between the
   const preview = await service.self['packets.preview']({ code: packet.code });
   assert.equal(preview.friend, true, '签发者的另一台电脑是已认证的好友，就算好友');
 
-  // 带 entryHint（A 的桥号）：按 B 公开的桥入口找到 B 的桥，经 B 单跳交给 A。
-  const first = await service.self['packets.claim']({ code: packet.code });
+  // 带 entryHint（A 的桥号）：按 B 公开的桥入口找到 B 的桥，经 B 单跳交给 A。页面带的 expectedRoot 由入口原样透传，A 核对它就是认证的来访根身份。
+  const first = await service.self['packets.claim']({ code: packet.code, expectedRoot: CR });
   assert.deepEqual([first.created, first.status, first.budgetMicroUsd], [true, 'active', 500_000]);
   assert.deepEqual(tried, [ingressBridge.id]);
   assert.deepEqual(forwarded.map(one => [one.id, one.name]), [[published.id, 'packet-claim']], '原始好友入站直接单跳到 A，没有先自委托');
   assert.equal(new URLSearchParams(forwarded[0].search).get('issuer'), MK, '经入口才带 issuer，来自签名体');
+  assert.equal(new URLSearchParams(forwarded[0].search).get('expectedRoot'), CR);
   assert.deepEqual(lender.packetStore.claims(packet.packetId).map(one => [one.rootAuthor, one.granteeMachine]), [[CR, CM]]);
 
   // 不带 entryHint：照样经 B 领，同一根身份只得原来那份，不扣第二份。
@@ -493,7 +494,8 @@ test('a friend of only the ingress machine, with no grant or catalog between the
     { caller: { machine: INGRESS, plugin: 'friends', delegatedFriend: { machine: CM, rootAuthor: CR } } }), { code: 'forbidden' });
 });
 
-// 混合版本：旧版正本机的 packet-claim 只收 { packet }（additionalProperties: false）。新版领取端直连它时只传 packet，领取与重查都照常。
+// 混合版本：旧版正本机的 packet-claim 只收 { packet }（additionalProperties: false）。新版领取端直连它时只传 packet，领取与重查都照常；
+// 带了 expectedRoot 的领取它不收，就是领不到，领取端绝不去掉 expectedRoot 重发。
 test('a new claimer claims directly from an older issuer whose packet-claim takes only { packet }', async t => {
   const protocols = structuredClone(manifest.contributes.protocols);
   protocols.find(one => one.name === BRIDGE).streams['packet-claim'].input = { type: 'object',
@@ -502,15 +504,21 @@ test('a new claimer claims directly from an older issuer whose packet-claim take
   const packet = await issue(issuer);
   const claimer = createMockCoda({ plugin: { id: 'friends' } });
   t.after(() => claimer.close());
+  const opened = [];
   const service = createPackets({ ...claimer.coda,
     get: async () => ({ kind: ACCORD, id: 'local', spec: { author: F1 }, status: { certificate: { key: F1M, root: F1, active: true },
       friends: [{ node: 'peer-node', scope: 'tailnet/y', author: ROOT, bound: true, machine: MK, certified: true }] } }),
     // 旧版正本没有桥入口记录，也没给领取方发过目录：只靠 entryHint。
     query: async (ref, operation, input) => (operation === 'records' ? { records: [], truncated: false } : { ok: true, author: input.record.author, signer: input.record.cert.key }),
     openStream: async (ref, name, { suffix, search }) => {
+      opened.push(search);
       const [, , , kind, id, , stream] = suffix.split('/').map(decodeURIComponent);
       return issuer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`), { caller: issuer.caller(F1M, F1) });
     } }, { store: null, lending: null, settlement: null, prices, now: () => issuer.clock.at });
+  const refused = await service.self['packets.claim']({ code: packet.code, expectedRoot: F1 }).catch(one => one);
+  assert.equal(refused.code, 'invalid_input');
+  assert.deepEqual(opened.map(search => new URLSearchParams(search).get('expectedRoot')), [F1], '只开了一次流，没有去掉 expectedRoot 重发');
+  assert.deepEqual(issuer.packetStore.claims(packet.packetId), []);
   const claimed = await service.self['packets.claim']({ code: packet.code });
   assert.deepEqual([claimed.created, claimed.status], [true, 'active']);
   issuer.clock.at = packet.expiresAt + 1;
@@ -585,7 +593,8 @@ const PRICED = { version: 'v', table: { 'claude-opus-5-5': [10, 0, 0, 0] } };
 test('a plan lent only to friends this week is estimated from the lent executions: no local buckets needed, duplicates count once', async t => {
   const h = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
   h.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
-  // 本周出借了两轮（同一轮报了两次），各 $10；另一台运行时的执行不算，还在跑的不算。
+  // 本周出借了两轮（同一轮报了两次），各 $10；另一台运行时（本机借好友的别种 Agent）的执行不算，还在跑的不算。
+  h.borrowed = [{ providerId: 'other', authorizationId: 'g', agent: 'codex' }];
   const seen = usageCore(h, { executions: [lentFact('e1', NOW - DAY, 1_000_000), lentFact('e1', NOW - DAY, 1_000_000), lentFact('e2', NOW - 2 * DAY, 1_000_000),
     lentFact('x', NOW - DAY, 9_000_000, { providerId: 'other' }), lentFact('r', NOW - DAY, 9_000_000, { state: 'running' })] });
   const result = await h.packets.self['packets.estimate']({ agent: AGY });
@@ -724,4 +733,174 @@ test('a native agent with no history falls back to the default limit and its sli
   const result = await h.packets.self['packets.estimate']({ agent: AGY });
   assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd, result.ceilingUsd], ['default', 'no_history', 200_000_000, 200]);
   assert.match(result.hint, /默认上限 \$200\.00/);
+});
+
+test('a claim whose expected root is no longer the identity this machine is certified as is refused with effects none, before any friend stream opens', async t => {
+  const issuer = await setup(t);
+  const packet = await issue(issuer);
+  const claimer = createMockCoda({ plugin: { id: 'friends' } });
+  t.after(() => claimer.close());
+  const opened = [];
+  const friends = [{ node: 'peer-node', scope: 'tailnet/y', author: ROOT, bound: true, machine: MK, certified: true }];
+  const coda = { ...claimer.coda,
+    get: async () => ({ kind: ACCORD, id: 'local', spec: { author: F1 }, status: { certificate: { key: F1M, root: F1, active: true }, friends } }),
+    query: async (ref, operation, input) => (operation === 'records' ? { records: [], truncated: false } : { ok: true, author: input.record.author, signer: input.record.cert.key }),
+    openStream: async (ref, name, { suffix, search }) => {
+      opened.push(suffix);
+      const [, channel, scope, kind, id, , stream] = suffix.split('/').map(decodeURIComponent);
+      return issuer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`), { caller: issuer.caller(F1M, F1), channel, scope });
+    } };
+  const service = createPackets(coda, { store: null, lending: null, settlement: null, prices, now: () => issuer.clock.at });
+  const error = await service.self['packets.claim']({ code: packet.code, expectedRoot: F2 }).catch(one => one);
+  assert.deepEqual([error.code, error.effects], ['identity_changed', 'none']);
+  assert.deepEqual(opened, [], '身份对不上就不发跨机领取流');
+  assert.deepEqual(issuer.packetStore.claims(packet.packetId), []);
+  const claimed = await service.self['packets.claim']({ code: packet.code, expectedRoot: F1 });
+  assert.deepEqual([claimed.created, claimed.status], [true, 'active'], '选定的身份就是此刻认证的根身份照常领');
+});
+
+test('an unknown-state execution that ended in the window counts its usage, and one without usage makes the spend incomplete', async t => {
+  const withUsage = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  withUsage.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
+  usageCore(withUsage, { executions: [lentFact('e1', NOW - DAY, 1_000_000), lentFact('e2', NOW - 2 * DAY, 1_000_000, { state: 'unknown' })] });
+  const counted = await withUsage.packets.self['packets.estimate']({ agent: AGY });
+  assert.deepEqual([counted.basis, counted.estimatedRemainingMicroUsd], ['proportional', 60_000_000], '带用量的 unknown 终态照计：$20 用了 25%，剩 $60');
+  const missing = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  missing.onList = withUsage.onList;
+  usageCore(missing, { executions: [lentFact('e1', NOW - DAY, 1_000_000), lentFact('e2', NOW - 2 * DAY, 1_000_000, { state: 'unknown', usage: undefined })] });
+  const result = await missing.packets.self['packets.estimate']({ agent: AGY });
+  assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd, result.ceilingUsd], ['default', 'usage_incomplete', 200_000_000, 200]);
+});
+
+test('local buckets mixed with this machine borrowing the same kind of agent from a friend are not used for the plan ratio or history: the default limit, saying why', async t => {
+  const h = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  h.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
+  const FRIEND_RT = '00000000-0000-4000-8000-0000000000f1';
+  const borrowedFact = (id, over = {}) => lentFact(id, NOW - DAY, 3_000_000, { providerId: FRIEND_RT, authorizationId: 'fg', ...over });
+  const executions = [], use = facts => executions.splice(0, Infinity, ...facts);
+  usageCore(h, { buckets: [{ start: NOW - DAY, agent: 'antigravity', input: 2_000_000, served: 'claude-opus-5-5' }], executions });
+  const estimate = () => h.packets.self['packets.estimate']({ agent: AGY });
+  // 没有借入执行：按比例推算（本机桶 $20，用了 25%，剩 $60）。
+  assert.deepEqual([(await estimate()).basis, (await estimate()).estimatedRemainingMicroUsd], ['proportional', 60_000_000]);
+  // 借入好友同种 Agent（目录对得上 antigravity）、或认不出种类（目录里没有这个出借方）：都不按比例或历史推算。
+  use([borrowedFact('b1')]);
+  for (const known of [[{ providerId: FRIEND_RT, authorizationId: 'fg', agent: 'antigravity' }], []]) {
+    h.borrowed = known;
+    const result = await estimate();
+    assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd, result.ceilingUsd], ['default', 'borrowed_mixed', 200_000_000, 200]);
+    assert.match(result.hint, /借用好友同种 Agent/);
+  }
+  // 还在跑的借入执行同样算。
+  use([borrowedFact('b2', { state: 'running', endedAt: undefined })]);
+  assert.equal((await estimate()).reason, 'borrowed_mixed');
+  // 借的是别种 Agent：不影响本机这个 Agent 的桶。
+  use([borrowedFact('b1')]);
+  h.borrowed = [{ providerId: FRIEND_RT, authorizationId: 'fg', agent: 'codex' }];
+  assert.equal((await estimate()).basis, 'proportional');
+  // 本机经手中转的一轮：上游那段执行号与本机运行时那段相同，不是本机会话借入。
+  h.borrowed = [];
+  use([borrowedFact('relay'), lentFact('relay', NOW - DAY, 0)]);
+  assert.equal((await estimate()).basis, 'proportional');
+  // 执行记录读不出来：同样不按比例推算。
+  h.coda.query = async (ref, operation, input) => { if (operation === 'executions') throw new Error('不准读'); return { buckets: [], truncated: false }; };
+  assert.equal((await estimate()).reason, 'usage_incomplete');
+});
+
+test('switching identity while the entries are being looked up: the claimer re-checks before opening, and the issuer refuses a stale expectedRoot before taking a share', async t => {
+  const issuer = await setup(t);
+  addFriend2(issuer);
+  const packet = await issue(issuer);
+  const claimer = createMockCoda({ plugin: { id: 'friends' } });
+  t.after(() => claimer.close());
+  // accordRoot：本机读到的身份；hostRoot：开流时宿主认证的身份（换身份后两者可能有先后）。
+  const ident = { accordRoot: F1, hostRoot: F1 }, machineOf = root => (root === F1 ? F1M : F2M);
+  let gate = null;
+  const opened = [];
+  const coda = { ...claimer.coda,
+    get: async () => ({ kind: ACCORD, id: 'local', spec: { author: ident.accordRoot }, status: { certificate: { key: machineOf(ident.accordRoot), root: ident.accordRoot, active: true },
+      friends: [{ node: 'peer-node', scope: 'tailnet/y', author: ROOT, bound: true, machine: MK, certified: true }] } }),
+    query: async (ref, operation, input) => {
+      if (operation !== 'records') return { ok: true, author: input.record.author, signer: input.record.cert.key };
+      await gate?.promise;
+      return { records: [], truncated: false };
+    },
+    openStream: async (ref, name, { suffix, search }) => {
+      opened.push(search);
+      const [, channel, scope, kind, id, , stream] = suffix.split('/').map(decodeURIComponent);
+      return issuer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`), { caller: issuer.caller(machineOf(ident.hostRoot), ident.hostRoot), channel, scope });
+    } };
+  const service = createPackets(coda, { store: null, lending: null, settlement: null, prices, now: () => issuer.clock.at });
+  const switching = async change => {
+    gate = Promise.withResolvers();
+    const pending = service.self['packets.claim']({ code: packet.code, expectedRoot: F1 }).catch(one => one);
+    await new Promise(resolve => setImmediate(resolve));
+    Object.assign(ident, change);
+    gate.resolve();
+    return pending;
+  };
+  // 入口查询挂着时本机换成同样互认的 F2：开流前再核对，不发领取流。
+  const local = await switching({ accordRoot: F2, hostRoot: F2 });
+  assert.deepEqual([local.code, local.effects], ['identity_changed', 'none']);
+  assert.deepEqual(opened, []);
+  // 本机读到的还是旧身份、宿主开流时已按新身份认证：正本收到 F2 与 expectedRoot F1 对不上，查重、扣份之前就拒。
+  Object.assign(ident, { accordRoot: F1, hostRoot: F1 });
+  const remote = await switching({ hostRoot: F2 });
+  assert.deepEqual([remote.code, remote.effects], ['conflict', 'none']);
+  assert.deepEqual(opened.map(search => new URLSearchParams(search).get('expectedRoot')), [F1], '领取请求带着确认时选定的根身份');
+  assert.deepEqual(issuer.packetStore.claims(packet.packetId), [], '一份也没扣');
+});
+
+test('a borrowed execution that never started (the friend had no quota left) is not mixed into this machine\'s buckets: the plan ratio still applies', async t => {
+  const h = await setup(t, { prices: { current: async () => PRICED, refresh: async () => PRICED } });
+  h.onList = kind => (kind === QUOTA ? [{ spec: { plugin: 'antigravity', windows: { seven_day: { usedFraction: 0.25, resetsAt: new Date(NOW + 5 * DAY).toISOString() } } } }] : undefined);
+  const FRIEND_RT = '00000000-0000-4000-8000-0000000000f1';
+  h.borrowed = [{ providerId: FRIEND_RT, authorizationId: 'fg', agent: 'antigravity' }];
+  usageCore(h, { buckets: [{ start: NOW - DAY, agent: 'antigravity', input: 2_000_000, served: 'claude-opus-5-5' }],
+    executions: [{ providerId: FRIEND_RT, executionId: 'n1', authorizationId: 'fg', state: 'not_started', startedAt: NOW - DAY }] });
+  const result = await h.packets.self['packets.estimate']({ agent: AGY });
+  assert.deepEqual([result.basis, result.reason, result.estimatedRemainingMicroUsd], ['proportional', null, 60_000_000]);
+});
+
+test('after an entry with an unknown outcome, a later identity change, identity read failure or issuer conflict keeps effects unknown, never none', async t => {
+  const issuer = await setup(t);
+  addFriend2(issuer);
+  const packet = await issue(issuer);
+  const claimer = createMockCoda({ plugin: { id: 'friends' } });
+  t.after(() => claimer.close());
+  // 正本公开的桥入口是一座断线的桥（第一个入口结果不明），entryHint 是它真正的桥（第二个入口）。
+  const BROKEN = '00000000-0000-4000-8000-0000000000dd';
+  const ident = { accordRoot: F1, hostRoot: F1 }, machineOf = root => (root === F1 ? F1M : F2M);
+  let onBroken = () => {};
+  const coda = { ...claimer.coda,
+    get: async () => {
+      if (ident.readFails) throw Object.assign(new Error('Accord 暂时读不出来'), { code: 'peer_offline' });
+      return { kind: ACCORD, id: 'local', spec: { author: ident.accordRoot }, status: { certificate: { key: machineOf(ident.accordRoot), root: ident.accordRoot, active: true },
+        friends: [{ node: 'peer-node', scope: 'tailnet/y', author: ROOT, bound: true, machine: MK, certified: true }] } };
+    },
+    query: async (ref, operation, input) => {
+      if (operation !== 'records') return { ok: true, author: input.record.author, signer: input.record.cert.key };
+      return { records: input.kind === KIND_BRIDGE_ENTRY ? [{ author: MK, body: { holder: MK, bridge: BROKEN } }] : [], truncated: false };
+    },
+    openStream: async (ref, name, { suffix, search }) => {
+      const [, channel, scope, kind, id, , stream] = suffix.split('/').map(decodeURIComponent);
+      if (id === BROKEN) { onBroken(); throw Object.assign(new Error('连接断了'), { code: 'peer_offline', effects: 'unknown' }); }
+      return issuer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`), { caller: issuer.caller(machineOf(ident.hostRoot), ident.hostRoot), channel, scope });
+    } };
+  const service = createPackets(coda, { store: null, lending: null, settlement: null, prices, now: () => issuer.clock.at });
+  const claim = () => service.self['packets.claim']({ code: packet.code, expectedRoot: F1 }).catch(one => one);
+  // 第一个入口断线后本机换了身份：第二个入口开流前被拦，仍是 unknown。
+  onBroken = () => Object.assign(ident, { accordRoot: F2, hostRoot: F2 });
+  const local = await claim();
+  assert.deepEqual([local.code, local.effects], ['identity_changed', 'unknown']);
+  // 第一个入口断线后宿主按新身份认证：正本答 conflict，仍是 unknown。
+  Object.assign(ident, { accordRoot: F1, hostRoot: F1 });
+  onBroken = () => Object.assign(ident, { hostRoot: F2 });
+  const remote = await claim();
+  assert.deepEqual([remote.code, remote.effects], ['conflict', 'unknown']);
+  // 第一个入口断线后，第二个入口开流前读本机身份出错（不是 not_found）：仍是 unknown。
+  Object.assign(ident, { accordRoot: F1, hostRoot: F1 });
+  onBroken = () => { ident.readFails = true; };
+  const unread = await claim();
+  assert.deepEqual([unread.code, unread.effects], ['service_unavailable', 'unknown']);
+  assert.deepEqual(issuer.packetStore.claims(packet.packetId), []);
 });

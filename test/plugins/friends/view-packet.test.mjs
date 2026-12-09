@@ -83,7 +83,7 @@ test('a claim arriving through context is confirmed by the user, then reported c
   assert.deepEqual(writes(log), []);
   buttonIn(page, dialog, '领取').fire('click');
   await flush();
-  assert.deepEqual(sentOf(log, 'packets.claim').map(s => [s.msg.code, s.machine]), [[CODE, 'a']]);
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => [s.msg.code, s.machine, s.msg.expectedRoot]), [[CODE, 'a', ME]]);
   assert.deepEqual(log.completed, [{ requestId: 'req-2', outcome: 'claimed' }]);
   assert.ok(dialog.textContent.includes('已领到'));
   buttonIn(page, dialog, '关闭').fire('click');
@@ -119,6 +119,18 @@ test('with several machines the first online one is chosen and previewed; switch
   await flush();
   assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['b']);
   assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
+});
+
+test('the claim carries the root identity chosen in the dialog as expectedRoot, so a machine that switched identity since can refuse it', async t => {
+  const OTHER = `ed25519:${'cd'.repeat(32)}`;
+  const { page, log } = await open(t, { machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } } });
+  const dialog = claimDialog(page);
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'checked' in n.attrs), [false, false], '分属两个身份不预选');
+  radiosIn(page, dialog)[1].fire('change');
+  await flush();
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => [s.machine, s.msg.code, s.msg.expectedRoot]), [['b', CODE, OTHER]]);
 });
 
 test('with the first machine offline, the online second one is chosen; a failed preview on the offline one keeps the picker, and the friend hint follows the chosen machine', async t => {

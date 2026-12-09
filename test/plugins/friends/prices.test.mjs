@@ -18,9 +18,18 @@ test('the built-in snapshot is byte for byte the one Token board ships', () => {
   assert.deepEqual(readFileSync(FRIENDS_SNAPSHOT), readFileSync(BOARD_SNAPSHOT));
 });
 
+test('the price core is byte for byte the one Token board ships', () => {
+  assert.deepEqual(readFileSync(new URL('../../../plugins/friends/lib/price-core.mjs', import.meta.url)),
+    readFileSync(new URL('../../../plugins/token-board/lib/price-core.mjs', import.meta.url)));
+});
+
 test('the module is self-contained: no import reaches outside the friends plugin', () => {
-  const source = readFileSync(new URL('../../../plugins/friends/lib/prices.mjs', import.meta.url), 'utf8');
-  for (const [, from] of source.matchAll(/\bfrom\s+'([^']+)'/g)) assert.ok(from.startsWith('node:') || from.startsWith('./'), from);
+  for (const file of ['prices.mjs', 'price-core.mjs']) {
+    const source = readFileSync(new URL(`../../../plugins/friends/lib/${file}`, import.meta.url), 'utf8');
+    for (const [, from] of source.matchAll(/\bfrom\s+'([^']+)'/g)) assert.ok(from.startsWith('node:') || from.startsWith('./'), from);
+  }
+  // 价核心是纯模块：Token 消耗榜的页面也加载它，不能有任何 import。
+  assert.doesNotMatch(readFileSync(new URL('../../../plugins/friends/lib/price-core.mjs', import.meta.url), 'utf8'), /^\s*(import|export\s+[^;]*\bfrom\b)/m);
 });
 
 test('the tables and the lookups agree with Token board on every snapshot key, tier variant and fixture name', () => {
