@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { startAccountBridge } from '../../../plugins/codex/agent/accounts.mjs';
+import { renewedTokens, startAccountBridge } from '../../../plugins/codex/agent/accounts.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
 async function until(fn) { for (let i = 0; i < 1000; i++) { if (await fn()) return; await delay(10); } throw Error('timed out'); }
@@ -325,4 +325,29 @@ test('the bridge process closing on its client going away or being told to stop 
     await stopped.ready; stopped.child.kill(signal);
     assert.deepEqual(await stopped.ended, { code: 0, signal: null }, signal);
   }
+});
+
+// The renewal the account bridge and the packaged runtime share: made only for the account Codex says it was signed in to
+// (`previousAccountId`), and only with that account's tokens.
+test('a renewal is made only for the account Codex was signed in to, and never answered with another account\'s tokens', async () => {
+  const asked = [];
+  const source = { tokens: async (account, options) => {
+    asked.push([account, options]);
+    return { tokens: { accessToken: `renewed-${account}`, chatgptAccountId: `acct-${account}` }, generation: `next-${account}` };
+  } };
+  const signedIn = { account: { id: 'a' }, accountId: 'acct-a', generation: 'first-a' };
+  assert.deepEqual(await renewedTokens(source, signedIn, 'acct-a'), { tokens: { accessToken: 'renewed-a', chatgptAccountId: 'acct-a' }, generation: 'next-a' });
+  assert.deepEqual(asked, [['a', { refresh: true, rejectedGeneration: 'first-a' }]]);
+  await assert.rejects(renewedTokens(source, signedIn, 'acct-b'), /当前没有 Coda 交给 Codex 的账号/);
+  await assert.rejects(renewedTokens(source, { account: null }, undefined), /当前没有 Coda 交给 Codex 的账号/);
+  assert.equal(asked.length, 1, 'a renewal for an account Codex was not signed in to was asked of the source');
+  await assert.rejects(renewedTokens(source, { ...signedIn, account: { id: 'b' } }, 'acct-a'), /账号来源给的凭据属于另一个账号/);
+  // A source that says whose its tokens are (this machine's own login): another user's of the same workspace is refused too.
+  const own = whose => ({ tokens: async () => ({ tokens: { accessToken: 'renewed', chatgptAccountId: 'acct-a' }, generation: 'next', instanceId: whose }) });
+  const user = { account: { id: 'own', instanceId: 'auth.json:chatgpt:acct-a:user-a' }, accountId: 'acct-a' };
+  assert.equal((await renewedTokens(own('auth.json:chatgpt:acct-a:user-a'), user, 'acct-a')).tokens.accessToken, 'renewed');
+  await assert.rejects(renewedTokens(own('auth.json:chatgpt:acct-a:user-b'), user, 'acct-a'), /账号来源给的凭据属于另一个账号/);
+  // One that cannot tell whose they are (a login that names neither a user ID nor an email) is refused, whoever was signed in.
+  await assert.rejects(renewedTokens(own(null), user, 'acct-a'), /账号来源给的凭据属于另一个账号/);
+  await assert.rejects(renewedTokens(own(null), { ...user, account: { id: 'own', instanceId: null } }, 'acct-a'), /账号来源给的凭据属于另一个账号/);
 });

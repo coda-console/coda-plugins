@@ -23,10 +23,19 @@ export async function carriedInstructions(work) {
   carrying = true;
   try { return await work(); } finally { carrying = false; }
 }
+// An entry that sees each opening answered (packaged-entry.mjs) keeps an opening's instructions aside while it is under way
+// (`stageInstructions`) and makes them the session's only once it opened (`settleInstructions(true)`): one that failed leaves
+// those of the session open as they were.
+let staging = false, staged;
+export function stageInstructions() { staging = true; staged = undefined; }
+export function settleInstructions(succeeded) {
+  if (staging && succeeded) opened = staged;
+  staging = false; staged = undefined;
+}
 // The thread's developer instructions for a session request: its own configuration's, then Coda's.
 export async function codaDeveloperInstructions(codexClient, request) {
-  if (!carrying) opened = request._meta?.[INSTRUCTIONS];
-  const ours = opened;
+  const ours = carrying ? opened : request._meta?.[INSTRUCTIONS];
+  if (!carrying) { if (staging) staged = ours; else opened = ours; }
   if (!ours) return void 0;
   const own = (await codexClient.configRead({ cwd: request.cwd, includeLayers: false }))?.config?.developer_instructions;
   return own ? `${own}\n\n${ours}` : ours;

@@ -31,13 +31,30 @@ function hosted(env) {
   return { selected: () => asked(() => service.selected(), () => managed.selected()), tokens: (account, options) => asked(() => service.tokens(account, options), () => managed.tokens(account, options)),
     reportFault: info => service.reportFault(info), close() {} };
 }
-const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
-// What a source gives for tokens: a lease (`{ tokens, generation, expiresAt }`), or the tokens alone.
-const leased = value => value?.tokens && typeof value.tokens === 'object' ? value : { tokens: value };
+export const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
+// What a source gives for tokens: a lease (`{ tokens, generation, expiresAt }`, and `instanceId`, whose login they are, null when
+// that cannot be told, from a source whose account may be taken over by another login, as this machine's own may), or the tokens alone.
+export const leased = value => value?.tokens && typeof value.tokens === 'object' ? value : { tokens: value };
 // Whether two choices are the same account: its ID, and the instance of it (an account removed and signed in again is another).
-const same = (a, b) => a?.id === b?.id && (a?.instanceId ?? null) === (b?.instanceId ?? null);
+export const same = (a, b) => a?.id === b?.id && (a?.instanceId ?? null) === (b?.instanceId ?? null);
+// Hands an app-server (`request`) the tokens of a ChatGPT account and checks that Codex signed in to that very account.
+export async function signInTokens(request, tokens) {
+  await request('account/login/start', { type: 'chatgptAuthTokens', ...rpcTokens(tokens) });
+  const { account, workspaceRouting } = await request('account/read', { refreshToken: false });
+  if (account?.type !== 'chatgpt' || workspaceRouting?.chatgptAccountId !== tokens.chatgptAccountId) throw new Error('Codex 登录后的账号与所选的不符');
+}
+// Codex's request to renew the tokens it was handed (`account/chatgptAuthTokens/refresh`, its `previousAccountId`), for the account
+// `account` signed in as `accountId` with tokens of `generation`: never answered with another account's, nor with another user's
+// of the same workspace where the source says whose they are, nor at all where it cannot tell.
+export async function renewedTokens(source, { account, accountId, generation }, previousAccountId) {
+  if (!account || (previousAccountId && previousAccountId !== accountId)) throw new Error('当前没有 Coda 交给 Codex 的账号');
+  const lease = leased(await source.tokens(account.id, { refresh: true, ...(generation ? { rejectedGeneration: generation } : {}) }));
+  if (lease.tokens.chatgptAccountId !== accountId || lease.instanceId === null || (lease.instanceId !== undefined && lease.instanceId !== account.instanceId))
+    throw new Error('账号来源给的凭据属于另一个账号');
+  return { tokens: lease.tokens, generation: lease.generation ?? null };
+}
 // The native entry points that set the model to work: each takes the chosen account first, as a turn does.
-const TURNS = ['turn/start', 'review/start', 'thread/compact/start', 'thread/goal/set'];
+export const TURNS = ['turn/start', 'review/start', 'thread/compact/start', 'thread/goal/set'];
 
 // A consumer's Codex home: a private directory of its own, kept between runs, in which nothing of a login stays.
 function remoteHome(env) {
@@ -70,11 +87,6 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
   }
   const active = new Map(), starting = new Map();
   const schedule = work => { const next = queue.then(work); queue = next.catch(() => {}); return next; };
-  async function login(tokens) {
-    await server.request('account/login/start', { type: 'chatgptAuthTokens', ...rpcTokens(tokens) });
-    const { account, workspaceRouting } = await server.request('account/read', { refreshToken: false });
-    if (account?.type !== 'chatgpt' || workspaceRouting?.chatgptAccountId !== tokens.chatgptAccountId) throw new Error('Codex 登录后的账号与所选的不符');
-  }
   // Signs in to the chosen account when nothing is under way; with a turn under way, the next boundary does.
   async function synchronize() {
     if (!initialized || closing) return null;
@@ -91,7 +103,7 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
       if (closing) return selected;
       // Once login begins a failed one means the actual account is unknown.
       applied = null; accountId = null; appliedGeneration = null;
-      await login(tokens);
+      await signInTokens((method, params) => server.request(method, params), tokens);
       applied = selected; accountId = tokens.chatgptAccountId; appliedGeneration = generation ?? null; problem = null;
       return selected;
     } catch (error) { problem = failed(selected, error); throw problem; }
@@ -108,11 +120,9 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
       const account = applied;
       void (async () => {
         try {
-          if (!account || (message.params?.previousAccountId && message.params.previousAccountId !== accountId)) throw new Error('当前没有 Coda 交给 Codex 的账号');
-          const { tokens, generation } = leased(await source.tokens(account.id, { refresh: true, ...(appliedGeneration ? { rejectedGeneration: appliedGeneration } : {}) }));
+          const { tokens, generation } = await renewedTokens(source, { account, accountId, generation: appliedGeneration }, message.params?.previousAccountId);
           if (closing) return;
-          if (tokens.chatgptAccountId !== accountId) throw new Error('账号来源给的凭据属于另一个账号');
-          if (applied === account) appliedGeneration = generation ?? null;
+          if (applied === account) appliedGeneration = generation;
           server.send({ id: message.id, result: rpcTokens(tokens) });
         } catch (error) { if (!closing) server.send({ id: message.id, error: { code: -32000, message: failed(account, error).message } }); }
       })(); return;

@@ -41,6 +41,25 @@ export function isolatedCatalog(models) {
   })) };
 }
 
+// The packaged runtime (packaged-entry.mjs): the isolated configuration, with no project documents (AGENTS.md and the like) and
+// no Skills, not even the CLI's own.
+export const packagedConfig = catalog => ({ ...isolatedConfig(catalog),
+  skills: { bundled: { enabled: false }, include_instructions: false }, project_doc_max_bytes: 0 });
+
+// The packaged catalog: each of the locked CLI's own models as it declares itself (`codex debug models --bundled`), its reasoning levels
+// and default included, with every native tool taken away and Codex's coding-agent prompt replaced; the model services' models, unknown
+// to the CLI, as the isolated catalog has them.
+export function packagedCatalog(bundled, served) {
+  const own = bundled.models.map(model => ({ ...model,
+    base_instructions: 'Use the available tools when needed to answer the user.', model_messages: null,
+    shell_type: 'disabled', apply_patch_tool_type: null, tool_mode: 'direct', experimental_supported_tools: [],
+    supports_search_tool: false, multi_agent_version: 'disabled', node_repl_disabled: true,
+    include_skills_usage_instructions: false, include_plugin_usage_instructions: false, include_apps_usage_instructions: false }));
+  const slugs = new Set(own.map(model => model.slug)), after = Math.max(0, ...own.map(model => model.priority)) + 1;
+  return { models: [...own, ...isolatedCatalog(served).models.filter(model => !slugs.has(model.slug))
+    .map((model, index) => ({ ...model, priority: after + index }))] };
+}
+
 const cliArgs = (config, parent = []) => Object.entries(config).flatMap(([key, value]) => {
   const path = [...parent, key];
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -56,7 +75,8 @@ export function nativeCodex() {
 }
 
 // The executable allowlist is the native binary itself. No Node loader, shell or project root is granted to Codex.
-export function sandboxCommand({ executable, root, config, endpoints }) {
+// `args` default to the app-server with `config`; the packaged runtime also reads the CLI's model catalog this way.
+export function sandboxCommand({ executable, root, config, endpoints, args: run = ['app-server', ...cliArgs(config)] }) {
   requireDarwin();
   const home = join(root, 'home'), tmp = join(root, 'tmp'), cwd = join(root, 'workspace');
   const hosts = [...new Set(endpoints.map(endpoint => {
@@ -81,7 +101,7 @@ export function sandboxCommand({ executable, root, config, endpoints }) {
   ].join('\n');
   const params = { CLI: executable, CATALOG: config.model_catalog_json, CWD: cwd, HOME_DIR: home, TMP_DIR: tmp };
   const args = [...Object.entries(params).flatMap(([key, value]) => ['-D', key + '=' + value]),
-    '-p', profile, executable, 'app-server', ...cliArgs(config)];
+    '-p', profile, executable, ...run];
   return { command: '/usr/bin/sandbox-exec', args, cwd, env: { HOME: home, CODEX_HOME: home, TMPDIR: tmp,
     PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' } };
 }

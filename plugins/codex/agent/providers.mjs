@@ -97,9 +97,11 @@ export class ServiceModels {
   // A stop that comes while a turn waits on the move has no turn of codex-acp's to interrupt yet: it is the waiting turn's,
   // which ends cancelled with its input not given (`route` says so).
   cancel(sessionId) { if (this.moving === sessionId) this.stopped = true; }
+  // The model a turn is on is taken as the turn begins (`codaModel`): the session moves for it, and the turn is sent and its usage
+  // said on it, whatever model is chosen while the session moves.
   async route(server, params) {
     const state = server.sessions.get(params.sessionId);
-    if (state) state.codaRequested = null;
+    if (state) { state.codaRequested = null; state.codaModel = state.currentModelId; }
     this.moving = params.sessionId; this.stopped = false;
     try { await this.move(server, params); } finally { this.moving = null; }
     return this.stopped;
@@ -111,7 +113,7 @@ export class ServiceModels {
   async move(server, { sessionId, prompt }) {
     const state = server.sessions.get(sessionId);
     if (!state) return;
-    const served = this.served(state.currentModelId.replace(/\[[^\]]*\]$/, ''));
+    const served = this.served(state.codaModel.replace(/\[[^\]]*\]$/, ''));
     const service = served ? this.services.find(s => s.ref === served.codaService) : null, wanted = service?.ref ?? null;
     if (this.on === wanted) return;
     if (this.on !== undefined) {
@@ -139,12 +141,14 @@ const patches = [
   ['    } while (cursor);\n    return models;\n  }', '    } while (cursor);\n    return [...models, ...await codaServices.list()];\n  }', 1],
   // Listed in groups once a service's are among them.
   ['    currentValue: currentBaseModelId,\n    options,\n', '    currentValue: currentBaseModelId,\n    options: codaServices.grouped(options),\n', 1],
-  // A turn first moves the session to the provider of its model, and names the model as that provider does.
+  // A turn first moves the session to the provider of its model, is sent on the model it moved for, and names the model as that
+  // provider does.
   ['  async prompt(params, signal, onTurnStarted) {\n    if (this.providerUpdate !== null) {',
     '  async prompt(params, signal, onTurnStarted) {\n    if (await codaServices.route(this, params)) return { stopReason: "cancelled" };\n    if (this.providerUpdate !== null) {', 1],
   // A stop while the session moves is the moving turn's.
   ['  async cancel(params) {\n    const sessionState = this.sessions.get(params.sessionId);',
     '  async cancel(params) {\n    codaServices.cancel(params.sessionId);\n    const sessionState = this.sessions.get(params.sessionId);', 1],
+  ['      const modelId = ModelId.fromString(sessionState.currentModelId);\n', '      const modelId = ModelId.fromString(sessionState.codaModel);\n', 1],
   // The model a turn is sent on is bound to the session, and the usage a prompt answers with says it.
   ['      sessionState.lastTokenUsage = null;\n      ensurePendingTurnStart();\n      const sendPromptPromise', '      codaServices.bind(sessionState, modelId.model);\n      sessionState.lastTokenUsage = null;\n      ensurePendingTurnStart();\n      const sendPromptPromise', 1],
   ['this.buildPromptUsage(sessionState.lastTokenUsage)', 'codaServices.usage(sessionState, this.buildPromptUsage(sessionState.lastTokenUsage))', 4],

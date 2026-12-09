@@ -96,7 +96,7 @@ export const usage = {
   // The usage a prompt of the session answers with. Its own model as it is told: the service and model asked of it when this prompt was
   // bound to them (providers.mjs), else Codex's own model's name (none for a service's model that was not bound: unknown).
   take(sessionState) {
-    const model = bare(sessionState.currentModelId), requested = sessionState.codaRequested;
+    const model = bare(sessionState.codaModel), requested = sessionState.codaRequested;
     return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null));
   },
 };

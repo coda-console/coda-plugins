@@ -145,8 +145,14 @@ function matches(expected, actual) {
   return !(expected.userId && actual.userId && expected.userId !== actual.userId) && !(expected.email && actual.email && expected.email !== actual.email);
 }
 export function readAuth(home, expected) {
+  let auth;
+  try { auth = readJSON(join(home, 'auth.json')); } catch { throw new SignInAgain(unavailable); }
+  return authOf(auth, expected);
+}
+// A ChatGPT login as Codex keeps it (an auth.json document, wherever it is kept), read as `readAuth` reads it.
+export function authOf(auth, expected) {
   try {
-    const auth = readJSON(join(home, 'auth.json')), accessToken = auth.tokens.access_token;
+    const accessToken = auth.tokens.access_token;
     const claims = JSON.parse(Buffer.from(accessToken.split('.')[1], 'base64url').toString('utf8'));
     const info = claims['https://api.openai.com/auth'], chatgptAccountId = info.chatgpt_account_id;
     let email; try { email = normalEmail(JSON.parse(Buffer.from(auth.tokens.id_token.split('.')[1], 'base64url').toString('utf8')).email); } catch {}
