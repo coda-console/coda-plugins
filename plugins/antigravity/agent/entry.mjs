@@ -24,6 +24,7 @@
 //    of substance follows it (or the prompt ends otherwise). (b) The last step of the turn in the transcript is an upstream error: the
 //    error is told unless the turn already said something on ACP (a reply text, a tool that succeeded) or the transcript could not be
 //    read. Nothing else of the relay changes.
+// (The state of 5 and 8 — the prompts, the held chunk, the retry notices, the transcript — is turns.mjs, which friend-runtime.mjs uses, too.)
 // 9. Auto answers agy's permission request for verified host MCP once; the shim still delegates to Coda's socket.
 import { spawn } from 'node:child_process';
 import { writeSync } from 'node:fs';
@@ -31,9 +32,8 @@ import { agyTool } from '../scripts/agy.mjs';
 import { createCatalog } from './catalog.mjs';
 import { PREFIX, Probes, probeMark } from './probe.mjs';
 import { describeExit, endedError } from './exit.mjs';
-import { retryNotice } from './retry.mjs';
 import { Background } from './background.mjs';
-import { failedError, serverNotice, terminalErrorNotice } from './failure.mjs';
+import { Turns } from './turns.mjs';
 import { deleteSession } from './delete.mjs';
 import { sessionInstructions, translateInstructions } from './instructions.mjs';
 import { identifyCodaMcp, reportsMode } from './mcp-policy.mjs';
@@ -48,12 +48,6 @@ if (!binary) {
 const agy = spawn(binary, ['acp'], { stdio: ['pipe', 'pipe', 'pipe'] });
 let stderr = '';
 agy.stderr.on('data', chunk => { process.stderr.write(chunk); stderr = (stderr + chunk).slice(-2048); });
-// The prompts Coda has asked and agy has not answered yet: request id -> session.
-const prompts = new Map();
-// The final upstream error a running prompt has told as a chunk, held back until the prompt's answer: session -> { message, text }.
-const held = new Map();
-// Updates that say nothing of the turn's progress, so they do not end the holding.
-const META_UPDATES = new Set(['usage_update', 'available_commands_update', 'current_mode_update', 'config_option_update', 'session_info_update']);
 const initializing = new Set();
 const sessionRequests = new Map();
 const codaMcp = new Map(); // native session id -> the current open's host MCP and confirmed agy mode
@@ -70,15 +64,16 @@ const answer = (id, reply) => process.stdout.write(`${JSON.stringify({ jsonrpc: 
 let stopping = false;
 let waits = false; // Coda declared `_meta.coda.waits` in `initialize`
 const background = new Background({ waits: () => waits, send: params => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: '_coda/wait', params })}\n`) });
-
-// The held chunk of a session goes on to Coda as it came.
-function release(sessionId) {
-  const chunk = held.get(sessionId);
-  if (!chunk) return;
-  held.delete(sessionId);
-  process.stdout.write(`${JSON.stringify(chunk.message)}\n`);
-  background.spoke(sessionId);
-}
+// The prompts Coda has asked and agy has not answered yet, the final upstream error a running prompt tells as a chunk (held back until the
+// prompt's answer), agy's retry notices, and the transcript's last step (turns.mjs); `stderr` words what the entry says of them.
+const NOTES = {
+  held: text => `agy 答 end_turn，但这一轮以一条上游错误提示收尾，提示不转给 Coda，改作这一轮的错误：${text}\n`,
+  transcript: text => `agy 答 end_turn，但会话记录里这一轮最后一步是上游错误，改作这一轮的错误：${text}\n`,
+  retry: text => `agy 重试模型请求，提示不转给 Coda：${text.trim()}\n`,
+};
+const turns = new Turns({ background, warn: (kind, text) => process.stderr.write(NOTES[kind](text)) });
+// Messages the turns let go of are told to Coda as they came.
+const tell = messages => { for (const message of messages) process.stdout.write(`${JSON.stringify(message)}\n`); };
 
 // Only LF separates JSON messages; readline would also split literal Unicode line separators inside JSON strings.
 // A line that is not a JSON object passes through as it is. `change` returns false for a message that is not forwarded.
@@ -143,7 +138,7 @@ relay(process.stdin, agy.stdin, message => {
     const run = deleteSession(binary, sessionId).then(error => {
       runs.delete(run);
       if (!runs.size && deleting.get(sessionId) === runs) deleting.delete(sessionId);
-      if (!error) { full.delete(sessionId); held.delete(sessionId); codaMcp.delete(sessionId); }
+      if (!error) { full.delete(sessionId); turns.dropSession(sessionId); codaMcp.delete(sessionId); }
       answer(id, error ? { error } : { result: {} });
     });
     runs.add(run);
@@ -154,18 +149,17 @@ relay(process.stdin, agy.stdin, message => {
     codaMcp.delete(sessionId);
     Promise.all(deleting.get(sessionId)).then(() => {
       background.closeSession(sessionId);
-      held.delete(sessionId);
+      turns.dropSession(sessionId);
       if (!stopping && agy.stdin.writable) agy.stdin.write(`${JSON.stringify(message)}\n`);
     });
     return false;
   }
   if (method === 'session/prompt' && 'id' in message) {
-    if (typeof params?.sessionId === 'string') { release(params.sessionId); background.begin(params.sessionId); }
-    prompts.set(id, params?.sessionId);
+    tell(turns.begin(id, params?.sessionId));
   }
   if (method === 'initialize' && 'id' in message) { initializing.add(id); waits = !!params?.clientCapabilities?._meta?.coda?.waits; }
   if (method === 'session/close' && typeof params?.sessionId === 'string') {
-    background.closeSession(params.sessionId); held.delete(params.sessionId); codaMcp.delete(params.sessionId);
+    background.closeSession(params.sessionId); turns.dropSession(params.sessionId); codaMcp.delete(params.sessionId);
   }
   if (['session/new', 'session/load', 'session/resume'].includes(method)) {
     try { translateInstructions(params); } catch (error) {
@@ -191,25 +185,10 @@ relay(process.stdin, agy.stdin, message => {
 });
 relay(agy.stdout, process.stdout, message => {
   const { method, params, id } = message;
+  const screened = turns.screen(message);
+  tell(screened.before);
+  if (!screened.keep) return false;
   if (!method) {
-    if (prompts.has(id)) {
-      const sessionId = prompts.get(id);
-      const endTurn = !message.error && message.result?.stopReason === 'end_turn';
-      const failure = background.finish(sessionId, endTurn);
-      prompts.delete(id);
-      const chunk = held.get(sessionId);
-      held.delete(sessionId);
-      if (endTurn && chunk) {
-        process.stderr.write(`agy 答 end_turn，但这一轮以一条上游错误提示收尾，提示不转给 Coda，改作这一轮的错误：${chunk.text}\n`);
-        delete message.result;
-        message.error = failedError(chunk.text, { server: serverNotice(chunk.text) });
-      } else if (chunk && !message.error) process.stdout.write(`${JSON.stringify(chunk.message)}\n`);
-      else if (failure) {
-        process.stderr.write(`agy 答 end_turn，但会话记录里这一轮最后一步是上游错误，改作这一轮的错误：${failure}\n`);
-        delete message.result;
-        message.error = failedError(failure);
-      }
-    }
     if (initializing.delete(id) && message.result?.agentCapabilities) {
       const capabilities = message.result.agentCapabilities;
       const instructed = capabilities._meta?.antigravity?.systemPrompt?.append === true;
@@ -248,18 +227,6 @@ relay(agy.stdout, process.stdout, message => {
   }
   const update = params?.update;
   const hostMcp = codaMcp.get(params?.sessionId);
-  if (held.has(params?.sessionId) && !(method === 'session/update' && META_UPDATES.has(update?.sessionUpdate))) release(params.sessionId);
-  const terminal = terminalErrorNotice(message);
-  if (terminal !== null && typeof params.sessionId === 'string' && [...prompts.values()].includes(params.sessionId)) {
-    held.set(params.sessionId, { message, text: terminal });
-    return false;
-  }
-  const notice = retryNotice(message);
-  if (notice !== null) {
-    process.stderr.write(`agy 重试模型请求，提示不转给 Coda：${notice.trim()}\n`);
-    return false;
-  }
-  if (method === 'session/update' && typeof params?.sessionId === 'string' && (update?.sessionUpdate === 'agent_message_chunk' || (['tool_call', 'tool_call_update'].includes(update?.sessionUpdate) && update.status === 'completed'))) background.spoke(params.sessionId);
   if (waits && method === 'session/update' && ['tool_call', 'tool_call_update'].includes(update?.sessionUpdate) && typeof params.sessionId === 'string') background.observe(params.sessionId, update);
   if (method === 'session/update' && update?.sessionUpdate === 'current_mode_update') {
     if (hostMcp?.ready) { hostMcp.mode = update.currentModeId; hostMcp.modeUpdate = update; }
@@ -290,12 +257,13 @@ agy.stdin.on('error', () => {});
 agy.on('error', () => process.exit(1));
 agy.on('close', (code, signal) => {
   const exitCode = stopping ? 0 : code ?? 1; // as agy ended: Coda's input closing during the drain below does not make it a stop
-  held.clear();
+  const pending = turns.pendingIds();
+  turns.clear();
   if (!stopping) background.closeAll();
-  if (!stopping && (code !== 0 || prompts.size)) {
+  if (!stopping && (code !== 0 || pending.length)) {
     const message = describeExit({ code, signal, stderr });
     process.stderr.write(`${message}\n`);
-    for (const id of prompts.keys()) answer(id, { error: endedError(message) });
+    for (const id of pending) answer(id, { error: endedError(message) });
   }
   catalog.abort(); // agy may end by itself, with Coda's input still open: a collection still running is stopped, and so is its wait
   catalog.drain().then(() => process.stdout.write('', () => process.exit(exitCode)));
