@@ -249,8 +249,10 @@ function recordMerged(ledger, member, pr) {
 const heldText = member => `${member.name} 的 PR ${member.ready.pr.url} 已合并为 ${member.merge.oid}，但${member.merge.hold}：合进的不一定是签署时核对的版本。已暂停本仓合并后流程与后续仓的合并；人工核实可以继续后选「重新核对」，要中止选「交回收集」。流程不会重合或回滚。`;
 const queuedText = member => `${member.name} 的 PR ${member.ready.pr.url} 已进合并队列（或自动合并已受理），还没合并：保留 merging，GitHub 合并后选「重新核对」对账；不会重发合并。`;
 
+// npm 发布走 OIDC 异步处理，registry 记录的发布时间可能晚于运行结束；下界仍严格，上界给这段宽限。
+const NPM_PUBLISH_GRACE_MS = 15 * 60_000;
 // 发布回执的 sourceRun 要能核实是这个成员合并提交上真正的发布运行：GitHub Actions 运行（数字 ID）或本机 Coda 运行；
-// 流程名要是声明的 workflow（没声明时像发布流程），npm 上这个版本的发布时刻要落在运行起止之间（早于开始是拿旧版本冒充，晚于结束不是这次运行发的）。
+// 流程名要是声明的 workflow（没声明时像发布流程），npm 上这个版本的发布时刻不得早于运行开始（那是拿旧版本冒充），也不得晚于运行结束超过 15 分钟（npm 异步处理的宽限；再晚不是这次运行发的）。
 function sourceProblem(member, after, sourceRun) {
   const oid = member.merge.oid;
   const named = (name, fallback) => after.workflow ? name === after.workflow : fallback.test(name ?? '');
@@ -258,8 +260,12 @@ function sourceProblem(member, after, sourceRun) {
   const timed = (start, end) => {
     const { failed, time } = npmTime(after);
     if (failed || !time) return `npm 上 ${after.package}@${after.version} 的发布时间暂未核验完成，请重试`;
-    return Date.parse(start) <= Date.parse(time) && Date.parse(time) <= Date.parse(end) ? ''
-      : `npm 上 ${after.package}@${after.version} 的发布时间 ${time} 不在运行 ${sourceRun} 的起止（${start} – ${end}）之间`;
+    const startMs = Date.parse(start), endMs = Date.parse(end), timeMs = Date.parse(time);
+    if (startMs <= timeMs && timeMs <= endMs + NPM_PUBLISH_GRACE_MS) return '';
+    const base = `npm 上 ${after.package}@${after.version} 的发布时间 ${time} 不在运行 ${sourceRun} 的起止（${start} – ${end}）之间`;
+    // 起止或发布时间任一不是有效时刻时没有可算的截止，只报起止（避免 new Date(NaN).toISOString() 抛 RangeError）。
+    return Number.isFinite(startMs) && Number.isFinite(endMs) && Number.isFinite(timeMs)
+      ? `${base}（允许晚于运行结束最多 15 分钟，截止 ${new Date(endMs + NPM_PUBLISH_GRACE_MS).toISOString()}）` : base;
   };
   if (/^\d+$/.test(sourceRun)) {
     const seen = spawnSync('gh', ['run', 'view', sourceRun, '-R', member.ready.repo, '--json', 'headSha,status,conclusion,workflowName,name,createdAt,startedAt,updatedAt'], { encoding: 'utf8', env: ownEnv() });
