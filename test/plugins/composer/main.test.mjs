@@ -175,6 +175,6 @@ test('插件的 dispose 一并撤掉 self 的三个回答；清单声明只读 c
   handle.dispose();
   assert.deepEqual(disposed.sort(), ['node-history', 'pull-request-runs', 'run']);
   assert.deepEqual(manifest.uses, { 'coda/composer@1': ['read'], 'coda/thread@1': ['read'], 'coda/workflow-run@1': ['read'] });
-  assert.deepEqual([manifest.engines.coda, manifest.version, manifest.main], [65, '14.1.0', 'main.mjs']);
+  assert.deepEqual([manifest.engines.coda, manifest.version, manifest.main], [65, '14.1.1', 'main.mjs']);
   assert.ok(manifest.files.includes('main.mjs') && manifest.files.includes('scripts') && manifest.activationEvents.includes('onStartupFinished'));
 });
