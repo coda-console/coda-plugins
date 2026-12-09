@@ -7,7 +7,7 @@ import { sameNames, withWritten } from '../../../plugins/magpie/scripts/same.mjs
 import { buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, summarizeLending } from '../../../plugins/token-board/lib/lending.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { buildPriceRecord, mergePrices, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
-import { Tally, aliasModelName, buildArchiveBodies, buildTodayBody, canonicalModelName, markSame, modelName, readArchiveRecord, readLendingRecord, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
+import { Tally, aliasModelName, lendingModels, buildArchiveBodies, buildTodayBody, canonicalModelName, markSame, modelName, readArchiveRecord, readLendingRecord, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { A, B, DAY, NOW, X, lendingOf, mirrorLending, pricesOf, stateOf, usageOf } from './boards.mjs';
 
 const SERVICE = 'coda://openai-responses/11111111-2222-3333-4444-555555555555';
@@ -126,18 +126,82 @@ test('没有 normalized 的旧借用记录（coda/token-lending 与本机 lendin
   assert.deepEqual(summary.begging.mine.models.map(model => [model.model, model.cost]).sort(), [['deepseek-v4.1-flash', 1], ['x-free', 0]]);
 });
 
-test('旧价格记录里非规范键的 :free 零价留在自己的键下：不覆盖基础型号的报价，基础型号没有报价时也不会得到假的 $0；Kimi 旧键照旧归并', () => {
-  const record = (source, fetchedAt, models) => ({ record: 'prices', source, fetchedAt, models });
+test('价格记录：旧记录（没有 normalized）的 -free 非零价归并到基础型号继续计价，旧 :free 零价被跳过不覆盖也不造假 $0；新记录的最终键原样保留', () => {
+  const record = (fetchedAt, models, normalized) => ({ record: 'prices', source: 'litellm', fetchedAt, ...(normalized === undefined ? {} : { normalized }), models });
+  // 旧记录：other-free 的非零价归到 other，other 照常计价。
+  const old = mergePrices([record(100, { 'other-free': [1, 2, 3, 4] })]);
+  assert.deepEqual(old, { other: [1, 2, 3, 4] });
+  const priced = summarize([stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [{ ...row('other'), service: null }] })], { from: DAY, to: NOW + 1, prices: old });
+  assert.deepEqual(priced.mine.models.map(model => [model.model, model.cost, model.unpricedTokens]), [['other', 1, 0]]);
+  // 旧零价：不覆盖基础型号的报价，基础型号没有报价时不造 $0。
   const r1 = [0.55, 2.19, 0.14, 0];
-  const merged = mergePrices([record('litellm', 100, { 'deepseek-r1': r1 }), record('litellm', 900, { 'deepseek-r1:free': [0, 0, 0, 0], 'deepseek-v4.1-flash-free': [0, 0, 0, 0] })]);
-  assert.deepEqual(merged['deepseek-r1'], r1);
-  assert.deepEqual(merged['deepseek-r1:free'], [0, 0, 0, 0]);
-  const bare = mergePrices([record('litellm', 900, { 'deepseek-r1:free': [0, 0, 0, 0] })]);
-  assert.equal(Object.hasOwn(bare, 'deepseek-r1'), false);
-  // 榜单上基础型号没有报价：未计价，不拿 :free 的零价当 $0。
-  const summary = summarize([stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [{ ...row('deepseek-r1:free'), service: null }] }), pricesOf(X, { 'deepseek-r1:free': [0, 0, 0, 0] })],
-    { from: DAY, to: NOW + 1, prices: bare });
-  assert.deepEqual(summary.mine.models.map(model => [model.model, model.cost, model.unpricedTokens]), [['deepseek-r1', 0, 1_000_000]]);
-  const kimi = mergePrices([record('litellm', 100, { 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2] }), record('litellm', 50, { 'kimi-code/k3.1-pro': [1, 1, 1, 1] }), record('litellm', 100, { 'opencode-go/kimi-k3.1-pro': [5, 5, 5, 5] })]);
-  assert.deepEqual(kimi, { 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2] }, '旧 Kimi 键仍归并，同时间时规范键的报价优先');
+  assert.deepEqual(mergePrices([record(100, { 'deepseek-r1': r1 }, true), record(900, { 'deepseek-r1:free': [0, 0, 0, 0], 'deepseek-v4.1-flash-free': [0, 0, 0, 0] })]), { 'deepseek-r1': r1 });
+  const bare = mergePrices([record(900, { 'deepseek-r1:free': [0, 0, 0, 0] })]);
+  assert.deepEqual(bare, {});
+  const unpriced = summarize([stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [{ ...row('deepseek-r1:free'), service: null }] }), pricesOf(X, { 'deepseek-r1:free': [0, 0, 0, 0] })], { from: DAY, to: NOW + 1, prices: bare });
+  assert.deepEqual(unpriced.mine.models.map(model => [model.model, model.cost, model.unpricedTokens]), [['deepseek-r1', 0, 1_000_000]]);
+  // 新记录：最终键（x-free、p/m-free、special:free）留在自己的键下，不被二次剥离。
+  const fresh = mergePrices([record(100, { 'x-free': [1, 1, 1, 1], 'p/m-free': [2, 2, 2, 2], 'special:free': [3, 3, 3, 3], x: [9, 9, 9, 9] }, true)]);
+  assert.deepEqual(fresh, { 'x-free': [1, 1, 1, 1], 'p/m-free': [2, 2, 2, 2], 'special:free': [3, 3, 3, 3], x: [9, 9, 9, 9] });
+  // 旧 Kimi 键照旧归并；buildPriceRecord 写出 normalized: true。
+  const kimi = mergePrices([record(100, { 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2] }), record(50, { 'kimi-code/k3.1-pro': [1, 1, 1, 1] }), record(100, { 'opencode-go/kimi-k3.1-pro': [5, 5, 5, 5] })]);
+  assert.deepEqual(kimi, { 'moonshot/kimi-k3.1-pro': [2, 10, 0.2, 2] });
+  assert.equal(buildPriceRecord({ used: new Map(), table: {}, source: 'builtin', fetchedAt: null }).normalized, true);
+});
+
+// ——— 旧归档与旧 Magpie：u 的兼容归并与新版显式保留 ———
+
+const AT = DAY + 3_600_000;
+const line = (asked, u, over = {}) => ({ a: asked, i: 'openai-responses', ...(u === undefined ? {} : { u }), n: [10, 0, 0, 0, 1, 1], ...over });
+const archive = (rows, extra = {}) => ({ id: 'dev/2026-11', body: { v: 3, ...extra, days: { '2026-11-20': { codex: rows } } } });
+const todayOf = (rows, extra = {}) => ({ id: 'dev', body: { v: 3, ...extra, slotMs: 1_800_000, windowStart: AT - 1_800_000 * 4, windowEnd: AT + 1_800_000 * 4, slots: { [AT]: { codex: rows } } } });
+const rowsFrom = read => tallyOf(read.flatMap(part => part.rows)).models.map(model => [model.model, model.totalTokens]).sort();
+
+test('旧归档与曲线（没有 normalized）里的 u 补做一次归并，新版写出的（normalized: true）原样保留；非法 normalized 整条丢弃', () => {
+  const oldRows = [line('p/m-free', 'm-free'), line('p/m', 'm'), line('p/x', 'x-free-free'), line('g', 'special:free')];
+  assert.deepEqual(rowsFrom(readArchiveRecord(archive(oldRows)).days), [['m', 20], ['special', 10], ['x-free', 10]], '旧 u：m-free 与 m 合并，x-free-free 只剥一次');
+  assert.deepEqual(rowsFrom(readTodayRecord(todayOf(oldRows)).slots), [['m', 20], ['special', 10], ['x-free', 10]]);
+  assert.deepEqual(rowsFrom(readArchiveRecord(archive(oldRows, { normalized: false })).days), [['m', 20], ['special', 10], ['x-free', 10]]);
+  const fresh = [line('p/m-free', 'p/m-free'), line('g', 'special:free'), line('p/x-free-free', 'x-free'), line('p/m', 'm')];
+  assert.deepEqual(rowsFrom(readArchiveRecord(archive(fresh, { normalized: true })).days), [['m', 10], ['p/m-free', 10], ['special:free', 10], ['x-free', 10]]);
+  assert.deepEqual(rowsFrom(readTodayRecord(todayOf(fresh, { normalized: true })).slots), [['m', 10], ['p/m-free', 10], ['special:free', 10], ['x-free', 10]]);
+  for (const bad of ['true', 1, null, {}]) {
+    assert.equal(readArchiveRecord(archive(fresh, { normalized: bad })), null, String(bad));
+    assert.equal(readTodayRecord(todayOf(fresh, { normalized: bad })), null, String(bad));
+  }
+});
+
+test('新版 token-board 对接旧版 Magpie（没有 normalized）：markSame 补做一次归并并写出 normalized: true；新版 Magpie 的显式保留名字原样穿透归档与曲线', () => {
+  const names = { 'p/m-free': 'p/m-free', 'p/m': 'm', 'p/x': 'x-free-free', 'g': 'special:free' };
+  const buckets = markSame(Object.keys(names).map(asked => row(asked)), names, [SERVICE], { final: false });
+  assert.deepEqual(buckets.map(bucket => bucket.same), ['p/m', 'm', 'x-free', 'special:free'.replace(':free', '')], '旧版 Magpie：每个名字剥一次');
+  const body = buildArchiveBodies(buckets)['2026-11'], today = buildTodayBody(buckets, { now: AT });
+  assert.equal(body.normalized, true);
+  assert.equal(today.normalized, true);
+  const kept = markSame(Object.keys(names).map(asked => row(asked)), names, [SERVICE]);
+  assert.deepEqual(kept.map(bucket => bucket.same), ['p/m-free', 'm', 'x-free-free', 'special:free'], '新版 Magpie：原样');
+  const keptBody = buildArchiveBodies(kept)['2026-11'], keptToday = buildTodayBody(kept, { now: AT });
+  assert.deepEqual(rowsFrom(readArchiveRecord({ id: 'dev/2026-11', body: keptBody }).days), [['m', 1_000_000], ['p/m-free', 1_000_000], ['special:free', 1_000_000], ['x-free-free', 1_000_000]]);
+  assert.deepEqual(rowsFrom(readTodayRecord({ id: 'dev', body: keptToday }).slots), [['m', 1_000_000], ['p/m-free', 1_000_000], ['special:free', 1_000_000], ['x-free-free', 1_000_000]]);
+});
+
+// ——— 借用记录 normalized 的唯一判断处 ———
+
+test('normalized 不是布尔（\'true\'、1、null、{}）的借用记录在四个消费点一致整条丢弃：readLendingRecord、summarizeLending、summarize（rowsOfLending）、usedModels', () => {
+  const at = Date.UTC(2026, 10, 20), window = { from: at - HOUR, to: at + 2 * HOUR };
+  const local = extra => ({ friends: [PAL], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: ['m-free'], quotas: [{ grant: 'in:p:a', friend: PAL, from: 0, to: 1, limit: 1, used: 0 }], incomplete: true,
+    rows: [[at, 0, 0, 0, 0, 1_000_000, 0, 0, 0, 1]], ...extra });
+  const sync = extra => ({ v: 1, models: ['m-free'], incomplete: false, rows: [[at, 0, 0, 1, 0, 0, 0, 1]], ...extra });
+  assert.deepEqual(lendingModels(local()), ['m'], '没有 normalized：旧记录补做一次');
+  assert.deepEqual(lendingModels(local({ normalized: true })), ['m-free']);
+  for (const bad of ['true', 1, null, {}]) {
+    const label = String(bad);
+    assert.equal(lendingModels(local({ normalized: bad })), null, label);
+    assert.equal(readLendingRecord({ id: 'dev/2026-11', body: sync({ normalized: bad }) }), null, label);
+    const lending = summarizeLending([local({ normalized: bad })], window);
+    assert.deepEqual([lending.byModel.size, lending.friends.size, lending.incomplete, lending.totals.in.totalTokens], [0, 0, false, 0], `${label}：整条跳过，不计额度与 incomplete`);
+    assert.equal(usedModels([{ record: 'lending', body: local({ normalized: bad }) }]).size, 0, label);
+    const summary = summarize([stateOf(X, { author: A }), lendingOf(X, local({ normalized: bad }))], window);
+    assert.deepEqual([summary.begging.mine.totalTokens, summary.begging.mine.models.length, summary.lending.byModel.size], [0, 0, 0], label);
+  }
 });

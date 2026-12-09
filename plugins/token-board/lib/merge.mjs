@@ -13,7 +13,7 @@
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, aliasModelName, canonicalModelName, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
+import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
@@ -54,11 +54,16 @@ function roleTotals(sources, role, { from, to, prices }) {
   return { ...Object.fromEntries([...COUNTS, 'turns', 'totalTokens', 'cost', 'unpricedTokens'].map(field => [field, total(field)])), models, incomplete: sources.some(source => source.incomplete) };
 }
 // 这台自己的 `lending` 记录（含好友与授权的行 `[整点, 方向, 好友, 授权, 型号, input, output, cacheRead, cacheWrite, 回合]`）折成同样的行。
-const rowsOfLending = body => ({
-  incomplete: body.incomplete === true,
-  rows: (body.rows ?? []).filter(row => Array.isArray(row) && [0, 1, 2].includes(row[1])).map(row => ({
-    start: row[0], role: row[1], model: (body.normalized === true ? aliasModelName : canonicalModelName)(body.models?.[row[4]] ?? 'unknown'), input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8], turns: row[9] })),
-});
+// 型号表读不懂（`models` 不是数组、`normalized` 不是布尔）的整条丢弃，同 lendingModels 的其他读取处。
+function rowsOfLending(body) {
+  const models = lendingModels(body);
+  if (!models) return { incomplete: false, rows: [] };
+  return {
+    incomplete: body.incomplete === true,
+    rows: (body.rows ?? []).filter(row => Array.isArray(row) && [0, 1, 2].includes(row[1])).map(row => ({
+      start: row[0], role: row[1], model: models[row[4]] ?? 'unknown', input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8], turns: row[9] })),
+  };
+}
 
 function aggregate(records, authors, from, to, bucketOf) {
   return aggregateLeaderboard({

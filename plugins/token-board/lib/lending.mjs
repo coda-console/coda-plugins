@@ -10,7 +10,7 @@
 // 计数口径：Coda 的用量桶按会话所在机器记账，借来的轮次已算在借用方（用的人）名下、出借方的榜上不算；这里只是把其中借用的那部分标出来，
 // 不改任何人的合计。
 import { costOf } from './prices.mjs';
-import { DAY_MS, MAX_BODY_BYTES, aliasModelName, canonicalModelName, modelName } from './usage.mjs';
+import { DAY_MS, MAX_BODY_BYTES, lendingModels, markSame, modelName } from './usage.mjs';
 
 export const LENDING_KIND = 'friends/agent-lending@1';
 export const LENDING_DAYS = 32;          // 盖住「近 30 天」
@@ -33,6 +33,36 @@ function dedupe(facts) {
     if (!unique || !at.has(key)) { if (unique) at.set(key, list.length); list.push(fact); } else if (better(fact, list[at.get(key)])) list[at.get(key)] = fact;
   }
   return list;
+}
+
+// 借用执行的用量里，能拿去查同型号映射的行：顶层与 breakdown 各项 `{ service, asked, served }`（子项没写 service 的沿用顶层的）。
+// 给 main.mjs 判断要不要读映射（needsSame）用。
+export function lendingUsageItems(facts) {
+  const items = [];
+  for (const usage of (facts ?? []).map(fact => fact?.usage)) {
+    if (!usage || typeof usage !== 'object') continue;
+    items.push({ service: usage.service, asked: usage.asked, served: usage.served });
+    for (const item of Array.isArray(usage.breakdown) ? usage.breakdown : []) if (item && typeof item === 'object') items.push({ service: item.service ?? usage.service, asked: item.asked, served: item.served });
+  }
+  return items;
+}
+
+// 把本机同型号映射（main.mjs 的 sameNames：每一路 `[names, services, final]`）套到借用执行的用量上，名字记在 `same`，和用量桶（markSame）同一套规则：
+// 只套 service 属于本机该插件、没有 served、asked 在映射里的顶层与 breakdown 各项（子项没写 service 的沿用顶层的）；好友远端服务的执行项不会误套。返回新的 facts，不改原对象。
+export function markFactsSame(facts, maps) {
+  const sameOf = row => maps.reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), [row])[0].same;
+  return (facts ?? []).map(fact => {
+    const usage = fact?.usage;
+    if (!usage || typeof usage !== 'object') return fact;
+    const top = sameOf({ service: usage.service, asked: usage.asked, served: usage.served, same: usage.same });
+    const breakdown = Array.isArray(usage.breakdown)
+      ? usage.breakdown.map(item => {
+        if (!item || typeof item !== 'object') return item;
+        const same = sameOf({ service: item.service ?? usage.service, asked: item.asked, served: item.served, same: item.same });
+        return same == null || item.same != null ? item : { ...item, same };
+      }) : undefined;
+    return { ...fact, usage: { ...usage, ...(top == null || usage.same != null ? {} : { same: top }), ...(breakdown ? { breakdown } : {}) } };
+  });
 }
 
 // 一次执行的用量按型号拆开：有 breakdown 的逐项，没有的整轮算一项；型号名同榜单（modelName），说不出型号的记 unknown。
@@ -60,9 +90,10 @@ function turnItems(usage) {
     const raw = usage.breakdown.filter(item => item && typeof item === 'object'), asked = typeof usage.asked === 'string' && usage.asked ? usage.asked : null;
     const pick = predicate => { const list = items.filter((_, i) => predicate(raw[i], items[i])); return list.length ? heaviest(list) : null; };
     if (asked) {
-      turn = pick(one => one.asked === asked) ?? pick((one, item) => one.served === asked || item.model === asked || item.model === canonicalModelName(asked));
+      const askedModel = modelName({ asked, same: usage.same, service: usage.service });
+      turn = pick(one => one.asked === asked) ?? pick((one, item) => one.served === asked || item.model === asked || item.model === askedModel);
       if (!turn) {
-        turn = { model: modelName({ asked, service: usage.service }) ?? asked, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+        turn = { model: askedModel ?? asked, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
         extra.push(turn);
       }
     } else turn = pick(one => typeof one.asked === 'string' && one.asked) ?? (items.some(item => sum(item) > 0) ? heaviest(items) : items[0]);
@@ -215,11 +246,13 @@ export function summarizeLending(bodies, { from, to, prices = {} }) {
   let incomplete = false;
   for (const body of bodies ?? []) {
     if (!body || !Array.isArray(body.rows)) continue;
+    const models = lendingModels(body);
+    if (!models) continue;
     incomplete ||= body.incomplete === true;
     for (const quota of body.quotas ?? []) if (typeof quota?.grant === 'string' && !quotas.has(quota.grant)) quotas.set(quota.grant, quota);
     for (const row of body.rows) {
       if (!Array.isArray(row) || row[0] + HOUR_MS <= from || row[0] >= to) continue;
-      const dir = row[1] === 0 ? 'in' : row[1] === 2 ? 'transit' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = (body.normalized === true ? aliasModelName : canonicalModelName)(body.models?.[row[4]] ?? 'unknown');
+      const dir = row[1] === 0 ? 'in' : row[1] === 2 ? 'transit' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = models[row[4]] ?? 'unknown';
       if (typeof friend !== 'string' || typeof grant?.key !== 'string') continue;
       const price = Object.hasOwn(prices, model) ? prices[model] : null;
       if (!friends.has(friend)) friends.set(friend, Object.fromEntries(SIDES.map(side => [side, new Map()])));

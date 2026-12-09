@@ -254,12 +254,12 @@ test('usedModels：借用也算：coda/token-lending 记录与这台自己的 le
 test('buildPriceRecord：models 只放用到且查得到价的型号，按名字排序；来源与拉取时刻原样写入；合协议', () => {
   const used = new Map([['grok-4.7', 5], ['claude-opus-5-5', 9], ['group/ds-flash', 100], ['gpt-6.2-sol-20261015', 1]]);
   const record = buildPriceRecord({ used, table, source: 'litellm', fetchedAt: 1_700_000_000_000 });
-  assert.deepEqual(record, { record: 'prices', source: 'litellm', fetchedAt: 1_700_000_000_000,
+  assert.deepEqual(record, { record: 'prices', source: 'litellm', fetchedAt: 1_700_000_000_000, normalized: true,
     models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'grok-4.7': [2, 6, 0.5, 0] } });
   assert.deepEqual(Object.keys(record.models), ['claude-opus-5-5', 'gpt-6.2-sol-20261015', 'grok-4.7']);
   assert.equal(pointProblem(PROTOCOL.spec, record, 'spec'), null);
   assert.equal(pointProblem(PROTOCOL.spec, buildPriceRecord({ used, table, source: 'builtin', fetchedAt: null }), 'spec'), null);
-  assert.deepEqual(buildPriceRecord({ used: new Map(), table, source: 'builtin', fetchedAt: null }), { record: 'prices', source: 'builtin', fetchedAt: null, models: {} });
+  assert.deepEqual(buildPriceRecord({ used: new Map(), table, source: 'builtin', fetchedAt: null }), { record: 'prices', source: 'builtin', fetchedAt: null, normalized: true, models: {} });
   for (const bad of [{ ...record, source: 'other' }, { ...record, models: { x: [1, 2, 3] } }, { ...record, models: { x: [1, 2, 3, -1] } }, { ...record, extra: 1 }, { ...record, fetchedAt: undefined }]) {
     assert.notEqual(pointProblem(PROTOCOL.spec, bad, 'spec'), null);
   }
@@ -268,7 +268,7 @@ test('buildPriceRecord：models 只放用到且查得到价的型号，按名字
 test('buildPriceRecord：超出预算时按 Token 用量从小到大丢掉型号（并列丢名字靠后的），留下的合预算', () => {
   const small = rowsOf(['a', 'b', 'c']);
   const entryBytes = JSON.stringify({ a: [1, 2, 3, 4] }).length - 2 + 1;   // 一个型号在 models 里占的字节（含逗号）
-  const base = JSON.stringify({ record: 'prices', source: 'litellm', fetchedAt: 1, models: {} }).length;
+  const base = JSON.stringify({ record: 'prices', source: 'litellm', fetchedAt: 1, normalized: true, models: {} }).length;
   const used = new Map([['a', 5], ['b', 50], ['c', 5]]);
   const one = buildPriceRecord({ used, table: small, source: 'litellm', fetchedAt: 1, maxBytes: base + entryBytes });
   assert.deepEqual(Object.keys(one.models), ['b']);
@@ -408,13 +408,16 @@ test('usedModels：本机与镜像的 lending 记录里 -free／:free 的型号�
   assert.deepEqual(Object.fromEntries(usedModels([{ kind: 'coda/token-lending', id: 'x/2026-11', body }, local])), { 'deepseek-v4.1-flash': 16 });
 });
 
-test('mergePrices：键只套精确别名：旧价格记录里 :free 的零价留在自己的键下，不碰基础型号的报价', () => {
-  const record = (source, fetchedAt, models) => ({ record: 'prices', source, fetchedAt, models });
+test('mergePrices：新记录（normalized）的键就是最终型号键，只套精确别名；旧记录（没有 normalized）的键先按原始名归并，旧的非规范零价跳过', () => {
+  const record = (source, fetchedAt, models, normalized) => ({ record: 'prices', source, fetchedAt, ...(normalized === undefined ? {} : { normalized }), models });
   const flash = [0.1, 0.4, 0.01, 0];
   const merged = mergePrices([
-    record('litellm', 100, { 'deepseek-v4.1-flash': flash }),
-    record('litellm', 900, { 'deepseek-v4.1-flash:free': [0, 0, 0, 0], 'zai/glm-4.5-flash': [0, 0, 0, 0] }),
+    record('litellm', 100, { 'deepseek-v4.1-flash': flash }, true),
+    record('litellm', 900, { 'deepseek-v4.1-flash:free': [0, 0, 0, 0], 'zai/glm-4.5-flash': [0, 0, 0, 0], 'x-free': [1, 1, 1, 1], 'p/m-free': [2, 2, 2, 2], 'special:free': [3, 3, 3, 3] }, true),
     record('litellm', 50, { 'opencode-go/kimi-k3.1-pro': [1, 2, 3, 4] }),
+    record('litellm', 40, { 'other-free': [1, 2, 3, 4], 'deepseek-r1:free': [0, 0, 0, 0] }),
   ]);
-  assert.deepEqual(merged, { 'deepseek-v4.1-flash': flash, 'deepseek-v4.1-flash:free': [0, 0, 0, 0], 'zai/glm-4.5-flash': [0, 0, 0, 0], 'moonshot/kimi-k3.1-pro': [1, 2, 3, 4] });
+  assert.deepEqual(merged, { 'deepseek-v4.1-flash': flash, 'deepseek-v4.1-flash:free': [0, 0, 0, 0], 'zai/glm-4.5-flash': [0, 0, 0, 0], 'x-free': [1, 1, 1, 1], 'p/m-free': [2, 2, 2, 2], 'special:free': [3, 3, 3, 3],
+    'moonshot/kimi-k3.1-pro': [1, 2, 3, 4], other: [1, 2, 3, 4] });
+  assert.deepEqual(mergePrices([record('litellm', 1, { a: [1, 1, 1, 1] }, 'true'), record('litellm', 1, { b: [1, 1, 1, 1] }, 1)]), {}, 'normalized 不是布尔的整条跳过');
 });

@@ -100,7 +100,10 @@ export const modelName = row => {
  */
 const mappable = (bucket, services) => services.includes(bucket.service) && bucket.served == null && bucket.same == null && typeof bucket.asked === 'string';
 export const needsSame = buckets => buckets.some(bucket => bucket.service && bucket.served == null && typeof bucket.asked === 'string');
-export const markSame = (buckets, names, services) => buckets.map(bucket => (mappable(bucket, services) && Object.hasOwn(names, bucket.asked) ? { ...bucket, same: names[bucket.asked] } : bucket));
+// `final`：这一路映射给出的名字已是最终名字（新版 Magpie 的 `normalized: true`、模型路由的显式 `canonicalModel`），原样写进 `same`；
+// 不是（旧版 Magpie 没按 -free／:free 归并过）就补做一次原始名的归并，所以写进记录的 `u` 总是最终名。
+export const markSame = (buckets, names, services, { final = true } = {}) => buckets.map(bucket => (mappable(bucket, services) && Object.hasOwn(names, bucket.asked)
+  ? { ...bucket, same: final ? names[bucket.asked] : canonicalModelName(names[bucket.asked]) } : bucket));
 /** 本机桶（coda/usage@1 的 buckets 一行）→ 统一的一行：`api` 是服务的接口种类，计数夹成非负安全整数。 */
 const rowOf = bucket => ({ start: bucket.start, agent: bucket.agent, api: serviceKind(bucket.service), asked: bucket.asked ?? null, served: bucket.served ?? null, same: bucket.same ?? null, model: bucket.model ?? null,
   ...Object.fromEntries(FIELDS.map(field => [field, counter(bucket[field])])) });
@@ -254,7 +257,7 @@ export function buildArchiveBodies(buckets, { maxBytes = MAX_BODY_BYTES } = {}) 
   }
   const bodies = {};
   for (const [month, monthDays] of months) {
-    const build = chunk => keep => ({ v: RECORD_VERSION, days: treeObject(fold(chunk, keep)) });
+    const build = chunk => keep => ({ v: RECORD_VERSION, normalized: true, days: treeObject(fold(chunk, keep)) });
     for (let level = 0; level < MONTH_PARTS.length; level++) {
       const chunks = new Map();
       for (const [date, tree] of monthDays) {
@@ -279,7 +282,7 @@ export function buildTodayBody(buckets, { now, slotMs = SLOT_MS, windowHours = 4
   const build = (ms, keep) => {
     const windowEnd = (Math.floor(now / ms) + 1) * ms, windowStart = windowEnd - windowHours * 3_600_000;
     const inside = (buckets ?? []).filter(bucket => bucket?.start >= windowStart && bucket.start < windowEnd);
-    return { v: RECORD_VERSION, slotMs: ms, windowStart, windowEnd, slots: treeObject(fold(collect(inside, at => Math.floor(at / ms) * ms), keep)) };
+    return { v: RECORD_VERSION, normalized: true, slotMs: ms, windowStart, windowEnd, slots: treeObject(fold(collect(inside, at => Math.floor(at / ms) * ms), keep)) };
   };
   const coarse = slotMs < 3_600_000 ? 3_600_000 : slotMs;
   const first = build(slotMs, Infinity);
@@ -363,15 +366,16 @@ const countsOf = row => Object.fromEntries(FIELDS.map((field, i) => [field, row[
 // asked、served、旧标签是身份：记录两端原样保存、按字符串完全相等比较，边界上只验类型与长度（同后端：1–200 字、不含 NUL）；清洗留给渲染层。
 const validName = value => typeof value === 'string' && value.length > 0 && Array.from(value).length <= 200 && !value.includes('\0');
 // v3 的一行 `{ a, s, u, i, m, n }`：旧标签 m 单独成立，否则 a、s、i 至少有一个（只带服务的行也合法），`u` 是可选的归并名；任何一项不合格整行丢弃，返回 null。
-function wireRead(item) {
+// `normalized`（记录体的 `normalized: true`）：`u` 已是最终名字，原样保留；没有的旧记录里的 `u` 可能是旧版 Magpie 没按 -free／:free 归并过的名字，补做一次原始名的归并。
+function wireRead(item, normalized) {
   if (!item || typeof item !== 'object' || !validRow(item.n)) return null;
   const [asked, served, same, model] = [item.a, item.s, item.u, item.m].map(value => value ?? null), api = item.i ?? null;
   if ([asked, served, same, model].some(value => value !== null && !validName(value)) || (api !== null && !(typeof api === 'string' && API_KIND.test(api)))) return null;
   if (model !== null ? asked !== null || served !== null || same !== null || api !== null : asked === null && served === null && api === null) return null;
-  return { api, asked, served, same, model, ...countsOf(item.n) };
+  return { api, asked, served, same: normalized || same === null ? same : canonicalModelName(same), model, ...countsOf(item.n) };
 }
 // 一格里的 Agent → 行摊平成行；不合格的丢掉。v2 是 { [agent]: { [model]: [6 个数] } }（旧标签），v3 是 { [agent]: [{ a, s, i, m, n }] }。
-function rowsOf(agents, version) {
+function rowsOf(agents, version, normalized = false) {
   const rows = [];
   if (!agents || typeof agents !== 'object') return rows;
   for (const [agent, list] of Object.entries(agents)) {
@@ -380,7 +384,7 @@ function rowsOf(agents, version) {
       if (!list || typeof list !== 'object') continue;
       for (const [model, row] of Object.entries(list)) if (validRow(row)) rows.push({ agent: name, api: null, asked: null, served: null, same: null, model: cleanText(model, 200) ?? '?', ...countsOf(row) });
     } else if (Array.isArray(list)) {
-      for (const item of list) { const row = wireRead(item); if (row) rows.push({ agent: name, ...row }); }
+      for (const item of list) { const row = wireRead(item, normalized); if (row) rows.push({ agent: name, ...row }); }
     }
   }
   return rows;
@@ -391,6 +395,7 @@ const partRange = part => (part === '1' ? [1, 15] : part === '2' ? [16, 31] : pa
 export function readArchiveRecord(record) {
   const matched = ARCHIVE_ID.exec(String(record?.id ?? ''));
   if (!matched || !READABLE_VERSIONS.includes(record.body?.v) || !record.body.days || typeof record.body.days !== 'object') return null;
+  if (record.body.normalized !== undefined && typeof record.body.normalized !== 'boolean') return null;
   const [, sourceId, year, month, part] = matched;
   const [first, last] = partRange(part);
   const days = [];
@@ -399,9 +404,21 @@ export function readArchiveRecord(record) {
     if (!at || at[1] !== year || at[2] !== month) continue;
     const start = Date.UTC(Number(year), Number(month) - 1, Number(at[3]));
     if (utcDate(start) !== date || Number(at[3]) < first || Number(at[3]) > last) continue;
-    days.push({ date, start, rows: rowsOf(agents, record.body.v) });
+    days.push({ date, start, rows: rowsOf(agents, record.body.v, record.body.normalized === true) });
   }
   return { sourceId, days };
+}
+
+/**
+ * 借用记录体（`coda/token-lending` 与这台的 `lending`）的型号表按归并规则读回，是 `normalized` 的唯一判断处：
+ * `normalized: true`（0.14.2 起）表示 `models` 已按 modelName 归并过一次，只套精确别名；没有这个字段的旧记录补做一次原始名的归并（每个名字各剥一次）；
+ * `normalized` 不是布尔，或 `models` 不是数组，返回 null（整条丢弃）。
+ */
+export function lendingModels(body) {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.models)) return null;
+  if (body.normalized !== undefined && typeof body.normalized !== 'boolean') return null;
+  const normalize = body.normalized === true ? aliasModelName : canonicalModelName;
+  return body.models.map(normalize);
 }
 
 /**
@@ -413,16 +430,15 @@ export function readArchiveRecord(record) {
 export function readLendingRecord(record) {
   const matched = ARCHIVE_ID.exec(String(record?.id ?? '')), body = record?.body;
   if (!matched || body?.v !== 1 || !Array.isArray(body.models) || !body.models.every(validName) || !Array.isArray(body.rows) || typeof body.incomplete !== 'boolean') return null;
-  // `normalized: true`（0.14.2 起）：`models` 已按 modelName 归并过一次，只套精确别名；没有这个字段的旧记录补做一次原始名的归并。
-  if (body.normalized !== undefined && typeof body.normalized !== 'boolean') return null;
-  const normalize = body.normalized === true ? aliasModelName : canonicalModelName;
+  const models = lendingModels(body);
+  if (!models) return null;
   const [, sourceId, year, month, part] = matched, [first, last] = partRange(part);
   const rows = [];
   for (const row of body.rows) {
     if (!Array.isArray(row) || row.length !== 8 || !row.every(value => Number.isSafeInteger(value) && value >= 0)) continue;
     const [start, role, model, input, output, cacheRead, cacheWrite, turns] = row, at = new Date(start);
     if (start % 3_600_000 || role > 2 || model >= body.models.length || utcDate(start).slice(0, 7) !== `${year}-${month}` || at.getUTCDate() < first || at.getUTCDate() > last) continue;
-    rows.push({ start, role, model: normalize(body.models[model]), input, output, cacheRead, cacheWrite, turns });
+    rows.push({ start, role, model: models[model], input, output, cacheRead, cacheWrite, turns });
   }
   if (body.rows.length && !rows.length) return null;
   return { sourceId, month: `${year}-${month}`, first, last, rows, incomplete: body.incomplete };
@@ -432,13 +448,14 @@ export function readLendingRecord(record) {
 export function readTodayRecord(record) {
   const id = String(record?.id ?? ''), body = record?.body;
   if (!SOURCE_ID.test(id) || !READABLE_VERSIONS.includes(body?.v) || ![SLOT_MS, 3_600_000].includes(body.slotMs)) return null;
+  if (body.normalized !== undefined && typeof body.normalized !== 'boolean') return null;
   const { slotMs, windowStart, windowEnd } = body;
   if (!Number.isSafeInteger(windowStart) || !Number.isSafeInteger(windowEnd) || windowStart % slotMs || windowEnd % slotMs || windowEnd <= windowStart || !body.slots || typeof body.slots !== 'object') return null;
   const slots = [];
   for (const [key, agents] of Object.entries(body.slots)) {
     const start = /^\d{1,16}$/.test(key) ? Number(key) : NaN;
     if (!Number.isSafeInteger(start) || start % slotMs || start < windowStart || start >= windowEnd) continue;
-    slots.push({ start, rows: rowsOf(agents, body.v) });
+    slots.push({ start, rows: rowsOf(agents, body.v, body.normalized === true) });
   }
   return { sourceId: id, slotMs, windowStart, windowEnd, slots };
 }

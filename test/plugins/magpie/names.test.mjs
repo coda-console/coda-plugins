@@ -122,7 +122,8 @@ test('names: by the gateway\'s models, the user\'s declarations and the members 
   const settings = { modelSameAs: { 'rig/opencode-go/deepseek-v4.1-flash': 'deepseek-v4.1-flash' } };
   const { code, stdout, stderr, asked } = await ran(t, { settings });
   assert.equal(code, 0, stderr);
-  const { names } = JSON.parse(stdout);
+  const { names, normalized } = JSON.parse(stdout);
+  assert.equal(normalized, true, 'the names are final: token-board does not take -free off them again');
   assert.deepEqual(names, {
     'auto/deepseek-v4.1-flash': 'deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash': 'deepseek-v4.1-flash', 'opencode-go/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash',
     'opencode-zen/deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'group/free': 'deepseek-v4.1-flash',

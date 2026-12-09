@@ -45,6 +45,12 @@
   剥完必须还是个型号：最后一个 `/` 之后那一段要非空、末尾不能是 `-`、`:`、`/` 或空白，所以 `-free`、`provider/:free`、`foo--free`、`foo:-free` 这类边界串原样保留；裸词 `free`、中间带 `-free-` 的 `my-free-model` 不匹配。
   **只对原始 ID 剥一次**：`served`、`asked`、旧标签 `model`、接口种类这些原始名走 `canonicalModelName`（精确别名 → 单次剥后缀 → 精确别名）；而经过映射或归并的名字——同型号映射的 `same`（记录里的 `u`）、带 `normalized` 的借用记录、价格键——只套严格幂等的精确别名 `aliasModelName`，**不再剥后缀**。所以 Magpie 对 `p/x-free-free` 剥一次得到的 `x-free` 到榜单上仍是 `x-free`（不会被剥成 `x`）；用户在 Magpie 里声明或写明的名字也原样保留：`modelSameAs`／`magpie.modelNames` 把 `p/m-free` 写成它自己（表示不归并，Magpie 会把这一项留在映射里）、或写成 `special:free`，榜单上就是 `p/m-free`、`special:free`。
   展开明细的「请求来源」不改写，仍列原始请求 ID（`deepseek-v4.1-flash`、`deepseek-v4.1-flash-free`、`deepseek-v4.1-flash:free` 各是一项）。
+  **`normalized: true` 的各处**（0.14.2 起写出，旧版读端忽略）：
+  - `magpie/models@1` 的 `names` 返回 `normalized: true`（模型路由的 `names` 是策略显式写下的 `canonicalModel`，同样当最终名字）：本机套映射时原样写进 `same`；旧版 Magpie 没有这个字段，套之前补做一次原始名的归并，所以写进记录的 `u` 总是最终名字。
+  - `coda/token-day`、`coda/token-today`（仍是 `v: 3`）记录体带 `normalized: true`：表示行里的 `u` 已是最终名字，读回原样保留（`p/m-free`、`special:free`、`x-free` 不会被再剥）；没有这个字段的旧记录里的 `u` 读回时补做一次原始名的归并（旧 `a=p/m-free, u=m-free` 与 `u=m` 合并成 `m`，`u=x-free-free` 只剥一次成 `x-free`）；`normalized` 不是布尔的整条丢弃。
+  - 型号价格记录（`record: 'prices'`）带 `normalized: true`：键是最终的型号键；旧记录的键先按原始名归并（`other-free` 的非零价归到 `other` 继续计价），旧记录里非规范键的零价跳过；`normalized` 不是布尔的整条跳过。
+  - **借用执行项也套本机同型号映射**：`refreshLending` 在生成本机 `lending` 明细和同步的 `coda/token-lending` 前，用与用量桶同一套规则（`markSame`）把本机 Magpie／模型路由对应服务的执行项（顶层与 breakdown 各项）套上映射，别台、好友远端服务的执行项不套。Magpie 把 `p/m-free` 映射成自身时，消耗榜、借用明细（页面的「其中已确认借入」）和同步记录都是 `p/m-free`。
+  - 借用记录的 `models` 由单一入口 `lendingModels` 读回（`readLendingRecord`、`summarizeLending`、`summarize` 里的本机 `lending` 行、`usedModels` 四处共用）：`normalized` 不是布尔的整条丢弃，`normalized: true` 只套精确别名，没有的旧记录补做一次原始名的归并。
   **借用记录的 `normalized`**：`coda/token-lending` v1 与这台的 `lending` 记录新增可选字段 `normalized: true`，表示 `models` 已按上面的规则归并过一次，读回只套精确别名；没有这个字段的旧记录（0.14.1 及之前）读回时补做一次原始名的归并（每个名字各剥一次）；字段不是布尔的整条丢掉。旧版读端忽略这个字段，格式仍是 `v: 1`。借用三榜与消耗榜的型号键因此对得上。
 - **同型号映射**：经 Magpie 或模型路由走的请求拿不到实际型号（`served` 为空），请求的模型 ID 形如 `group/ds-flash`、`opencode-go/deepseek-v4.1-flash`（模型路由的是组名）。装了 Magpie 插件时，取数（重算本机用量记录、同步发布）开头向它读一次映射 `{ "<asked>": "<底层型号名>" }`（规则与怎样在 Magpie 里声明同型号见 Magpie 插件的 README；
   **手建组要所有成员的底层型号名都相同才归并**，否则它保持自己的名字单独一行），再套到本机行上：`asked` 命中、`served` 为空、行的 `service` **是本机 Magpie 插件提供的服务**（映射连同这些服务的资源引用一起返回）的，型号名取映射后的名字；有 `served` 的行、旧标签行，以及走别台或别的插件提供的服务的行都不套（A 机的 Agent 用 B 机的 Magpie 服务是常见用法，那些行的 `asked` 是 B 机 Magpie 里的名字）。

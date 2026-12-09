@@ -62,7 +62,8 @@ Pi 等选用模型服务的插件直接选它，不用填地址和 Key。Magpie 
 ```
 
 写明的**优先于上面的自动推导**：写明的行直接用写明的名字，不管自动推导给了别的名字还是没有；名字与行名相同（如 `"group/ds-flash": "group/ds-flash"`）表示这个型号不归并，也盖掉自动推导，也盖掉 `-free`／`:free` 的自动归并（如 `"opencode-zen/deepseek-v4.1-flash-free": "opencode-zen/deepseek-v4.1-flash-free"` 让这个免费来源自成一行：带 `-free`／`:free` 的行名写成自己，返回里保留这一项，让 Token 榜不再剥它；普通行名写成自己仍是从映射里去掉）。
-行名或名字不是 1–200 字的非空文本的行被忽略。写明的行不依赖 Magpie 在线（它不在网关的模型列表里也照样给），所以没装 Magpie、没启动或读取超时时它们仍然返回；`services` 单独向 Coda 取，取不到就是空（没有 `services`，Token 榜不套映射）。
+行名或名字不是 1–200 字的非空文本的行被忽略。返回里带 `normalized: true`（`magpie/models@1` 的 `names` 结果新增的可选布尔字段）：表示 `names` 里的名字已是最终名字（`-free`／`:free` 已按上面的规则归并，用户声明或写明的名字原样保留），Token 榜读到就原样用、不再剥后缀；没有这个字段的旧版 Magpie 插件（1.9.5 及之前），Token 榜对每个名字补做一次原始名的归并。
+写明的行不依赖 Magpie 在线（它不在网关的模型列表里也照样给），所以没装 Magpie、没启动或读取超时时它们仍然返回；`services` 单独向 Coda 取，取不到就是空（没有 `services`，Token 榜不套映射）。
 
 数据来源（只读，不要 Magpie 的图形界面开着）：网关的 `GET /v1/models`（有哪些模型 ID）、`~/.config/magpie/settings.json` 的 `modelSameAs`、
 `magpie group show group/<id>`（Coda 交来的那份 `magpie`；每个手建组的成员，运行时带 `MAGPIE_NO_ACCOUNTS=1`，让它不读 Agent 的登录）。

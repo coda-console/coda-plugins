@@ -22,7 +22,7 @@ import {
   DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
 } from './lib/usage.mjs';
-import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts } from './lib/lending.mjs';
+import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
 const KIND = 'token-board/usage@1';
 const USAGE = { kind: 'coda/usage@1', id: 'local' };
@@ -310,7 +310,7 @@ class Board {
   // 本机桶里算作当前作者的：有好友网关就按它的身份（没有身份只含无身份的行）；没装好友插件时没有作者可归属，不按身份切。
   async ownRows(gateway, from, to) {
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
-    const buckets = (await this.sameNames(fetched)).reduce((rows, [names, services]) => markSame(rows, names, services), fetched);
+    const buckets = (await this.sameNames(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
     return gateway ? ownBuckets(buckets, gateway.status.author ?? null) : buckets;
   }
   usageSpec(kind, id, body, author) { return { record: 'usage', kind, id, author, sourceId: this.sourceId, legacy: this.source.legacy, body }; }
@@ -381,7 +381,8 @@ class Board {
     }
   }
 
-  // 本机 Magpie 插件与本机模型路由插件各自的同型号映射，每一路一个 `[names, services]`（顺序同 SAME）：`names` 是 `{ [asked]: 名字 }`，`services` 是这个插件提供的模型服务的引用；
+  // 本机 Magpie 插件与本机模型路由插件各自的同型号映射，每一路一个 `[names, services, final]`（顺序同 SAME）：`names` 是 `{ [asked]: 名字 }`，`services` 是这个插件提供的模型服务的引用；
+  // `final` 为真表示 names 已是最终名字：模型路由的名字是策略显式写下的 `canonicalModel`，新版 Magpie 回 `normalized: true`；旧版 Magpie 没有这个字段，名字没按 -free／:free 归并过，套的时候补做一次；
   // 每一路的 names 只套在它自己的 services 上（两路不合并：同一个 asked 名在两个插件里可能指向不同的型号）。
   // 只在有行用得上时读，两路并行、各自超时；没装、没启动、读不到或超时的那一路就是没有映射，不抛错，也不影响另一路。
   async sameNames(buckets) {
@@ -389,9 +390,9 @@ class Board {
     return Promise.all(SAME.map(async kind => {
       try {
         const entry = (await this.coda.list(kind, { scope: 'local' }))?.[0];
-        const { names, services } = await this.coda.query({ kind, id: entry.id }, 'names', {}, { timeout: SAME_TIMEOUT_MS });
-        return [names, services];
-      } catch { return [{}, []]; }
+        const { names, services, normalized } = await this.coda.query({ kind, id: entry.id }, 'names', {}, { timeout: SAME_TIMEOUT_MS });
+        return [names, services, normalized === true || kind === 'model-router/models@1'];
+      } catch { return [{}, [], true]; }
     }));
   }
   // 好友网关（friends/social@1）：本机记录里取第一条；没装、没权限、服务没就绪，或没有记录，都是 null（没有网关），不抛错。
@@ -453,8 +454,11 @@ class Board {
     let parts, bodies;
     try {
       const map = lendingMap(entries), now = Date.now();
-      parts = lendingParts(lendingBody(facts, map, { now, complete }));
-      bodies = buildLendingSyncBodies(facts, map, { now, complete });
+      // 本机对应服务的执行项也走同一份同型号映射（和用量桶一样），借用明细、同步汇总与消耗榜的型号键才一致；映射读不到就是没有映射。
+      const maps = await this.sameNames(lendingUsageItems(facts));
+      const mapped = maps.length ? markFactsSame(facts, maps) : facts;
+      parts = lendingParts(lendingBody(mapped, map, { now, complete }));
+      bodies = buildLendingSyncBodies(mapped, map, { now, complete });
     } catch (e) {
       console.error('Token 消耗榜算不出借用记录：', message(e));
       return this.lendingState;

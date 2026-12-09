@@ -93,6 +93,7 @@
             },
             "source": { "enum": ["litellm", "builtin", "models.dev"] },
             "fetchedAt": { "type": ["integer", "null"], "minimum": 0 },
+            "normalized": { "type": "boolean" },
             "models": {
               "type": "object",
               "additionalProperties": {
@@ -114,7 +115,8 @@
                 "body": {
                   "required": ["v"],
                   "properties": {
-                    "v": { "const": 3 }
+                    "v": { "const": 3 },
+                    "normalized": { "type": "boolean" }
                   }
                 }
               },
@@ -166,7 +168,7 @@
               "properties": {
                 "record": { "const": "prices" }
               },
-              "propertyNames": { "enum": ["record", "source", "fetchedAt", "models"] }
+              "propertyNames": { "enum": ["record", "source", "fetchedAt", "normalized", "models"] }
             },
             {
               "title": "和好友之间的借用",

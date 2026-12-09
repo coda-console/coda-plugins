@@ -80,7 +80,8 @@
                 "services": {
                   "type": "array",
                   "items": { "type": "string", "minLength": 1 }
-                }
+                },
+                "normalized": { "type": "boolean" }
               },
               "required": ["names", "services"],
               "additionalProperties": false
