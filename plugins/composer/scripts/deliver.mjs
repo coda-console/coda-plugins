@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { command, lastFailure as failureIn, output as write, ownEnv, trySelf } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, environmentProjects, hookInputs, mergedDrift, newLedger,
   optionsProblem, reclaimByDelivery, parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
-import { deviceCard, enterLanes as enter, laneLabel, laneRefusal, laneStep, registerAnswer as register } from './lanes.mjs';
+import { deviceCard, enterLanes as enter, laneLabel, laneRefusal, laneStep, pendAnswer, registerAnswer as register } from './lanes.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID;
 const ledgerPath = join(env.CODA_ARTIFACTS, 'deliver.json'), environmentPath = join(env.CODA_ARTIFACTS, 'environment.json');
@@ -310,10 +310,17 @@ const proceed = (route, release) => { const lanes = enterLanes(route, release); 
 // 本交付能对哪个项目调 run-workflows（回收泳道）：环境会话是冻结环境里 entry、unique 映射的项目，非环境会话只有发起项目（同 hooksSkipped）。
 const mayRun = projectId => { const found = environment(); return found.mode === 'environment' ? allowedProjects(found).includes(projectId) : projectId === ledger.entryProjectId; };
 // 安装卡答复里的绑定：属主是本交付、attemptId 是本轮签发的，绑定里凡是当前阶段成员仓库的 head 都要是成员的 head，后端项目是本交付能回收的；
-// 要发入场卡（entry，「已装好」）时还要带 spaceName 与 network，「回到登记」只为回收而登记，不要求这两项。返回拒收的原因，没勾或登记了是 null。
-const registerAnswer = (answer, current, stageId, entry) => register(ledger, answer, stageId, { who: '本交付', owner: runId, attemptId: ledger.attempt?.id, entry,
+// 要发入场卡（entry，「已装好」）时还要带 spaceName 与 network，「回到登记」只为回收而登记，不要求这两项。返回 { error } 或 { released }（见 lanes.mjs）。
+const laneCheck = (current, entry) => ({ who: '本交付', owner: runId, attemptId: ledger.attempt?.id, entry,
   heads: current.map(m => ({ repo: m.ready.repo, commit: m.ready.head })), headName: '成员的 head', mayRun, scope: '只有发起项目或冻结环境里的成员项目能开受管泳道' });
-const laneRefused = problem => { output('feedback', laneRefusal(problem)); output('route', 'preview'); };
+const registerAnswer = (answer, current, stageId, entry) => register(ledger, answer, stageId, laneCheck(current, entry));
+// 拒收：台账里可能多了本轮的待对账记录，先落盘再回到安装卡。
+const laneRefused = problem => { save(ledger); output('feedback', laneRefusal(problem)); output('route', 'preview'); };
+// 备注不合格的早退：同一答复勾了登记而绑定缺失或不合法时先留待对账记录并落盘（合法绑定不在这里登记），再带着原因回到安装卡。
+const noteRefused = (answer, current, stageId, entry, feedback) => {
+  if (pendAnswer(ledger, answer, stageId, laneCheck(current, entry))) save(ledger);
+  output('feedback', feedback); output('route', 'preview');
+};
 const firstPending = member => member.selected?.find(hook => hook.state === 'pending');
 const failedHook = member => member.selected.find(hook => hook.state === 'failed');
 
@@ -437,20 +444,24 @@ switch (action) {
     break;
   }
   // 设备验收按当前阶段：列出这一阶段要验收的「仓库 提交」。每进一次（重新登记、验收不行回来、换阶段）签发新一轮的 attemptId，开受管泳道时用它。
-  case 'acceptance-heads':
+  // 换了一轮，旧轮还 active 的泳道立即转待回收：有要回收的先进回收循环，收完续接本轮的安装卡（install）；没有泳道照原路线。
+  case 'acceptance-heads': {
     ledger.attempt = { id: randomUUID(), stageId: stageEntry(ledger).id, issuedAt: now() };
+    const lanes = enterLanes('install', { reason: '换新一轮验收' });
     save(ledger);
     output('text', pendingIn(ledger, stageOf(ledger)).map(([m]) => `${m.ready.repo} ${m.ready.head}`).join('\n'));
     output('attempt', ledger.attempt.id);
+    output('route', lanes ? 'lanes' : 'install');
     break;
+  }
   // 安装预览：备注每行「仓库 提交」，须是当前阶段某个成员的 (仓库, head)；记下实际验收涉及的各仓 SHA。
   case 'preview': {
     const answer = response(), { choice, note = '' } = answer, current = pendingIn(ledger, stageOf(ledger)).map(([m]) => m);
     const lines = note.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean), stageId = stageEntry(ledger).id;
     if (choice === 'collect') {
-      if (!note.trim()) { output('feedback', '回到登记必须在备注中写原因。'); output('route', 'preview'); break; }
+      if (!note.trim()) { noteRefused(answer, current, stageId, false, '回到登记必须在备注中写原因。'); break; }
       // 泳道已经开好再回到登记：填了绑定就登记，随即放开、进回收循环，收完续接收集。
-      const refused = registerAnswer(answer, current, stageId, false);
+      const refused = registerAnswer(answer, current, stageId, false).error;
       if (refused) { laneRefused(refused); break; }
       tell(`安装预览版需处理：\n${note}`);
       output('feedback', '');
@@ -463,13 +474,20 @@ switch (action) {
     for (const line of lines) {
       const [repo, head] = line.split(/\s+/);
       const member = current.find(m => m.ready.repo.toLowerCase() === repo?.toLowerCase() && m.ready.head === head);
-      if (!member) { output('feedback', `「${line}」不是当前阶段成员的仓库与 head：每行写「仓库 提交」，如 ${current[0]?.ready.repo ?? 'github.com/owner/repo'} <40 位 head>。`); output('route', 'preview'); process.exit(0); }
+      if (!member) { noteRefused(answer, current, stageId, true, `「${line}」不是当前阶段成员的仓库与 head：每行写「仓库 提交」，如 ${current[0]?.ready.repo ?? 'github.com/owner/repo'} <40 位 head>。`); process.exit(0); }
       heads.push([member, head]);
     }
-    if (!heads.length) { output('feedback', '已装好时备注每行写「仓库 提交」，列出这次验收装的各仓 head。'); output('route', 'preview'); break; }
+    if (!heads.length) { noteRefused(answer, current, stageId, true, '已装好时备注每行写「仓库 提交」，列出这次验收装的各仓 head。'); break; }
     // 受管泳道绑定：勾了没填或不合格就不登记、回到本卡写明原因。
-    const refused = registerAnswer(answer, current, stageId, true);
-    if (refused) { laneRefused(refused); break; }
+    const registered = registerAnswer(answer, current, stageId, true);
+    if (registered.error) { laneRefused(registered.error); break; }
+    // 登记时把同阶段旧的 active 泳道转成了待回收：登记已落盘，先出验收段收掉它们，收完回到本卡再答一次（同一份绑定按重放处理）。
+    if (registered.released.length && enterLanes('install', null)) {
+      save(ledger);
+      output('feedback', '本轮泳道已登记；同阶段上一条泳道已先回收。请再答一次「已装好」（同一份绑定按重放处理）。');
+      output('route', 'lanes');
+      break;
+    }
     for (const member of current) member.acceptance = null;
     for (const [member, head] of heads) member.acceptance = { head, stage: ledger.stages[member.stage].id, at: now() };
     save(ledger);
@@ -894,7 +912,7 @@ switch (action) {
       `  成员运行 coda://workflow-runs/${member.id}：在它的「待交付」选「确认已合并」（acknowledge-merged）收尾`].join('\n'));
     // 仍未回收、待对账（reconcile）与空间待删除的泳道，附 attemptId 与原因。
     const lanes = (ledger.lanes ?? []).filter(lane => lane.state !== 'reclaimed' || lane.reclaim.spaceDeletionPending).map(lane => `- ${laneLabel(lane)}（阶段 ${lane.stageId}）：${
-      lane.state === 'reconcile' ? '待对账：绑定缺失或不合法，流程不会按猜出来的 ID 回收，须人工核对删除'
+      lane.state === 'reconcile' ? `待对账：绑定缺失或不合法${lane.reason ? `（${lane.reason}）` : ''}，流程不会按猜出来的 ID 回收，须人工核对删除`
         : lane.state === 'reclaimed' ? `实例已回收，空间 ${lane.binding.space} 待删除（回收运行 ${lane.reclaim.run ?? '读不到'}）`
           : `未回收（${lane.state}；已失败 ${lane.reclaim.attempts} 次${lane.reclaim.lastError ? `，最近：${lane.reclaim.lastError}` : ''}${lane.deferred ? `；先保留的理由：${lane.deferred.reason}` : ''}）`}`);
     output('text', [lines.join('\n') || '没有合并任何成员。', ...lanes.length ? ['### 泳道没收完', ...lanes] : []].join('\n'));

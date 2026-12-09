@@ -194,8 +194,16 @@
         <coda:param name="hook" value="abandoned" /><coda:param name="inputs" value="={run: run.id, branch: req.branch}" />
       </extensionElements>
     </serviceTask>
-    <sequenceFlow id="abandoned-flows-done" sourceRef="abandoned-flows" targetRef="abandoned" />
-    <endEvent id="abandoned" name="已放弃" coda:notify="true" />
+    <sequenceFlow id="abandoned-flows-done" sourceRef="abandoned-flows" targetRef="abandoned-lanes" />
+    <!-- 结束前写出仍待对账（reconcile）的受管泳道（轮次、阶段、原因），交给发起会话人工核对；没有就不出现。 -->
+    <scriptTask id="abandoned-lanes" name="整理待对账的泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:output name="lanes" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" abandoned</script>
+    </scriptTask>
+    <sequenceFlow id="abandoned-lanes-done" sourceRef="abandoned-lanes" targetRef="abandoned" />
+    <endEvent id="abandoned" name="已放弃" coda:notify="true">
+      <extensionElements><coda:output name="lanes" value="=abandoned-lanes.lanes" /></extensionElements>
+    </endEvent>
 
     <!-- 提交验收先跟上目标分支：需求分支已包含它不动，是它的祖先就快进，分叉能干净合并就做保留双亲的合并提交，都是普通推送（不 force）；
          有冲突交开工执行者从需求分支 head 合并、解冲突（只合并不变基），没填执行者、推送被拒（需求分支被别人推进了）都带着原因回到进行中。
@@ -391,10 +399,14 @@ PR：{{pr.url}}
     <sequenceFlow id="lane-scope-plain-flow" sourceRef="lane-scope-plain" targetRef="lane-attempt" />
     <sequenceFlow id="lane-scope-done" sourceRef="lane-scope" targetRef="lane-attempt" />
     <scriptTask id="lane-attempt" name="签发验收轮次" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="SNAPSHOT" value="=lane-scope.snapshot" /><coda:output name="attempt" /></extensionElements>
+      <extensionElements><coda:env name="SNAPSHOT" value="=lane-scope.snapshot" /><coda:output name="attempt" /><coda:output name="route" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-attempt</script>
     </scriptTask>
-    <sequenceFlow id="lane-attempt-enter" sourceRef="lane-attempt" targetRef="acceptance" />
+    <!-- 签发新一轮时，旧轮还 active 的泳道立即转待回收：有要回收的先进回收循环，收完（续接点 install）再进本轮的安装卡。 -->
+    <sequenceFlow id="lane-attempt-route" sourceRef="lane-attempt" targetRef="lane-attempt-gate" />
+    <exclusiveGateway id="lane-attempt-gate" name="换轮先回收旧泳道吗" default="lane-attempt-enter" />
+    <sequenceFlow id="lane-attempt-lanes" sourceRef="lane-attempt-gate" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=lane-attempt.route = "lanes"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-attempt-enter" sourceRef="lane-attempt-gate" targetRef="acceptance" />
     <subProcess id="acceptance" name="安装与设备验收" coda:optional="true">
       <startEvent id="acceptance-start" />
       <sequenceFlow id="acceptance-enter" sourceRef="acceptance-start" targetRef="hold-choice" />
@@ -523,6 +535,10 @@ PR：{{pr.url}}
     <sequenceFlow id="lane-passed" sourceRef="lane-gate" targetRef="tell-device"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "passed"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-progress" sourceRef="lane-gate" targetRef="resume"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "progress"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-abandon" sourceRef="lane-gate" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "abandon"</conditionExpression></sequenceFlow>
+    <!-- 换轮或登记时转出的旧泳道收完：回到本轮的安装卡（attemptId 不变）。 -->
+    <sequenceFlow id="lane-install" sourceRef="lane-gate" targetRef="acceptance"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "install"</conditionExpression></sequenceFlow>
+    <!-- 结果待读的泳道重读同一个子运行仍读不到：记一次失败交回收失败卡，不重新发起回收。 -->
+    <sequenceFlow id="lane-unread" sourceRef="lane-gate" targetRef="lane-ask"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "failed"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-reclaim-flow" sourceRef="lane-gate" targetRef="lane-reclaim" />
     <serviceTask id="lane-reclaim" name="回收泳道" coda:action="run-workflows">
       <extensionElements>
@@ -698,7 +714,7 @@ head：{{pr.head}}
     <sequenceFlow id="approval-stop" sourceRef="after-approval" targetRef="resume"><conditionExpression xsi:type="tFormalExpression">=approval-result.route = "stop"</conditionExpression></sequenceFlow>
     <sequenceFlow id="approval-merge" sourceRef="after-approval" targetRef="merge" />
     <scriptTask id="merge" name="合并" scriptFormat="bash" coda:checkout="false" coda:timeout="10" coda:retry="3">
-      <extensionElements><coda:output name="commit" /><coda:output name="route" /><coda:output name="branch" /><coda:output name="repo" /></extensionElements>
+      <extensionElements><coda:output name="commit" /><coda:output name="route" /><coda:output name="branch" /><coda:output name="repo" /><coda:output name="lanes" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" merge</script>
     </scriptTask>
     <sequenceFlow id="merge-route" sourceRef="merge" targetRef="after-merge" />
@@ -763,12 +779,14 @@ PR：{{pr.url}}
     <endEvent id="done-none" name="已完成" coda:status="已完成，没有要跑的合并后流程" coda:notify='=if overall.auto = true then true else approve.options.notify'>
       <extensionElements><coda:output name="pr" value="=pr.url" /><coda:output name="commit" value="=merge.commit" /><coda:output name="notify" value='=if overall.auto = true then true else approve.options.notify' />
         <coda:output name="afterMerge" value="没有运行合并后的流程，没有什么要再等的" />
-        <coda:output name="localSync" value='=if sync-local.result = null then "没有同步本机托管克隆：同步这一步出错（见本运行的「同步本机托管克隆」），不影响已完成的合并" else "本机托管克隆：" + sync-local.result + (if sync-local.reason = null or sync-local.reason = "" then "" else "（" + sync-local.reason + "）")' /></extensionElements>
+        <coda:output name="localSync" value='=if sync-local.result = null then "没有同步本机托管克隆：同步这一步出错（见本运行的「同步本机托管克隆」），不影响已完成的合并" else "本机托管克隆：" + sync-local.result + (if sync-local.reason = null or sync-local.reason = "" then "" else "（" + sync-local.reason + "）")' />
+        <coda:output name="lanes" value="=merge.lanes" /></extensionElements>
     </endEvent>
     <endEvent id="done" name="已完成" coda:notify='=if overall.auto = true then true else approve.options.notify'>
       <extensionElements><coda:output name="pr" value="=pr.url" /><coda:output name="commit" value="=merge.commit" /><coda:output name="notify" value='=if overall.auto = true then true else approve.options.notify' />
         <coda:output name="afterMerge" value="=after-run.line" />
-        <coda:output name="localSync" value='=if sync-local.result = null then "没有同步本机托管克隆：同步这一步出错（见本运行的「同步本机托管克隆」），不影响已完成的合并" else "本机托管克隆：" + sync-local.result + (if sync-local.reason = null or sync-local.reason = "" then "" else "（" + sync-local.reason + "）")' /></extensionElements>
+        <coda:output name="localSync" value='=if sync-local.result = null then "没有同步本机托管克隆：同步这一步出错（见本运行的「同步本机托管克隆」），不影响已完成的合并" else "本机托管克隆：" + sync-local.result + (if sync-local.reason = null or sync-local.reason = "" then "" else "（" + sync-local.reason + "）")' />
+        <coda:output name="lanes" value="=merge.lanes" /></extensionElements>
     </endEvent>
   </process>
 </definitions>

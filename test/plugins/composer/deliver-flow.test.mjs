@@ -35,7 +35,8 @@ test('需求交付流程通过方言校验；发现读环境改动，失败经�
     assert.equal(route('after-register', { register: { route: value } }), target, value);
   }
   assert.deepEqual(nodes.collect.extensionElements.values.map(v => v.id), ['register', 'rescan', 'none', 'stop']);
-  assert.equal(route('acceptance-heads'), 'acceptance');
+  assert.equal(route('acceptance-heads'), 'acceptance-heads-gate');
+  assert.equal(route('acceptance-heads-gate', { 'acceptance-heads': { route: 'install' } }), 'acceptance');
   assert.equal(route('acceptance-route', { acceptance: { route: 'passed' } }), 'sign-next');
 });
 
@@ -153,7 +154,7 @@ test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项�
   const doc = nodes.preview.documentation[0].text;
   for (const text of ['ownerRunId={{run.id}}，attemptId={{acceptance-heads.attempt}}', 'preview-lane-open', 'requirement={{acceptance-heads.attempt}}', 'managed=true', '不会再另发一张「验收完了」卡',
     'backendProjectId 要是后端项目的 UUID，不能用默认名', '只有发起项目或冻结环境里的成员项目能开受管泳道', '已开泳道再回到登记时必须填绑定']) assert.ok(doc.includes(text), text);
-  assert.ok(values('acceptance-heads').some(v => v.$type === 'coda:Output' && v.name === 'attempt'));
+  for (const name of ['attempt', 'route']) assert.ok(values('acceptance-heads').some(v => v.$type === 'coda:Output' && v.name === name), name);
   for (const name of ['fields', 'laneNote']) assert.ok(values('preview-result').some(v => v.$type === 'coda:Output' && v.name === name), name);
   // 设备验收卡：仍指派给用户、仍是通过/不行，字段来自 preview-result（device-note 回卡时仍是这一份）。
   assert.equal(nodes.device.assignee, 'user');
@@ -169,8 +170,10 @@ test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项�
   assert.equal(route('after-register', { register: { route: 'lanes' } }), 'lane-next');
   assert.equal(route('hook-gate', { 'hook-next': { route: 'lanes' } }), 'lane-next');
   assert.equal(route('after-release', { 'release-result': { route: 'lanes' } }), 'lane-next');
+  assert.equal(route('acceptance-heads-gate', { 'acceptance-heads': { route: 'lanes' } }), 'lane-next', '换一轮先回收旧泳道');
   assert.equal(route('lane-next'), 'lane-gate');
-  for (const [value, target] of [['sign', 'sign-next'], ['collect', 'context'], ['stop', 'stopped'], ['release', 'release-ask'], ['acceptance', 'acceptance-heads'], ['done', 'summary'], ['reclaim', 'lane-reclaim']]) {
+  for (const [value, target] of [['sign', 'sign-next'], ['collect', 'context'], ['stop', 'stopped'], ['release', 'release-ask'], ['acceptance', 'acceptance-heads'], ['done', 'summary'], ['reclaim', 'lane-reclaim'],
+    ['install', 'acceptance'], ['failed', 'lane-ask']]) {
     assert.equal(route('lane-gate', { 'lane-next': { route: value } }), target, value);
   }
   assert.equal(nodes['lane-reclaim'].action, 'run-workflows');
@@ -193,5 +196,5 @@ test('受管泳道：安装卡交主 Agent，绑定是「已装好」勾选项�
   assert.equal(route('after-lane-stuck', { 'lane-stuck-result': { route: 'next' } }), 'lane-next');
   // lane-next 只从各回收点、回收结果与失败处理进来。
   assert.deepEqual(elements.filter(e => e.targetRef === nodes['lane-next']).map(e => e.sourceRef.id).sort(),
-    ['acceptance-route', 'after-lane-stuck', 'after-register', 'after-release', 'hook-gate', 'lane-done-gate']);
+    ['acceptance-heads-gate', 'acceptance-route', 'after-lane-stuck', 'after-register', 'after-release', 'hook-gate', 'lane-done-gate']);
 });

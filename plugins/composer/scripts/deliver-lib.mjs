@@ -18,17 +18,19 @@ export const clip = (value, max) => length(value) <= max ? value : `${[...value]
 // 确定性短编号：成员在台账 members 里的序号、它的候选项在 hook-joiners 列表里的序号、输入在候选项 inputs 里的序号。不从流程名、输入名派生。
 export const optionId = (member, option) => `o_${member}_${option}`;
 export const inputId = (member, option, input) => `i_${member}_${option}_${input}`;
-// 系统派生的输入：只有 develop 成员的 preview-lane-reclaim（回收它的泳道）的 run 由系统注入成员运行 ID，不出现在卡上，也不许卡片文字覆盖；
-// 其他挂点（含自己声明了 run 输入的 deploy 等）的输入都照常上卡，用用户签署的值。
+// 系统派生的输入（旧兼容，只在成员所在阶段没有父管理泳道时生效）：只有 develop 成员的 preview-lane-reclaim（回收它的泳道）的 run 由系统注入成员运行 ID，
+// 不出现在卡上，也不许卡片文字覆盖；其他挂点（含自己声明了 run 输入的 deploy 等）的输入都照常上卡，用用户签署的值。
 const reclaims = (member, workflow) => member.ready.source === 'develop' && workflow === 'preview-lane-reclaim';
 export const systemInput = (member, workflow, id) => reclaims(member, workflow) && id === 'run';
-// 父交付自己管着这个成员所在阶段的共享泳道（台账 lanes 里登记过任何泳道，不论状态）时，成员的 preview-lane-reclaim 一律不上卡、不进映射、不注入、不执行，
-// 由交付统一回收；成员的 offered 与 optionsDigest 不动，其余选项的 ID 仍按原 offered 下标，不重新编号。旧台账没有 lanes，按没有泳道读，行为不变。
+// 父交付自己管着这个成员所在阶段的共享泳道（台账 lanes 里这个阶段有 binding 不为空的 active、reclaim-pending 或 reclaimed 登记）时，所有来源（develop、simple）成员的
+// preview-lane-reclaim 一律不上卡、不进映射、不注入、不执行，由交付统一回收；成员的 offered 与 optionsDigest 不动，其余选项的 ID 仍按原 offered 下标，不重新编号。
+// 只有待对账（reconcile）记录的阶段不算：父交付不会回收它，成员的挂点照常保留。旧台账没有 lanes，按没有泳道读，行为不变。
+const MANAGED = ['active', 'reclaim-pending', 'reclaimed'];
 export const laneManaged = (ledger, member) => {
   const stageId = ledger.stages?.[member.stage]?.id;
-  return stageId !== undefined && (ledger.lanes ?? []).some(lane => lane.stageId === stageId);
+  return stageId !== undefined && (ledger.lanes ?? []).some(lane => lane.stageId === stageId && lane.binding !== null && MANAGED.includes(lane.state));
 };
-export const reclaimByDelivery = (ledger, member, workflow) => reclaims(member, workflow) && laneManaged(ledger, member);
+export const reclaimByDelivery = (ledger, member, workflow) => workflow === 'preview-lane-reclaim' && laneManaged(ledger, member);
 
 // 展示名（≤ 40 字）：先给序号 [i] 与同名动作的区分标识 tag 留够位置，余下的给「项目名: 动作名」；放不下时先缩短项目名，
 // 再放不下就不带项目名、只截动作名，绝不截掉 tag。
@@ -158,19 +160,29 @@ export function laneBindingProblem(binding) {
 }
 const lanesOf = ledger => ledger.lanes ??= [];
 // state：active | reclaim-pending | reclaimed | reconcile。以下函数原地改台账（调用方 save），登记与回收结果不通过不改动。
+// 待对账记录：安装卡上声明开过泳道（勾了「登记受管泳道」）却拿不到合法绑定时记下的 { attemptId, stageId, ownerRunId, state: 'reconcile', binding: null, reason, raw }，
+// raw 是截断后的原文；同一 attemptId 只留一条（再拒收就更新原因与原文），之后补交合法绑定时由 registerLane 原地升级为 active。绝不拿它去回收。
+export function reconcileLane(ledger, { attemptId, stageId, ownerRunId, reason, raw }) {
+  const found = lanesOf(ledger).find(lane => lane.state === 'reconcile' && lane.binding === null && lane.attemptId === attemptId);
+  const record = { attemptId, stageId, ownerRunId, state: 'reconcile', binding: null, reason, raw: clip(raw, 1000), at: new Date().toISOString() };
+  if (found) Object.assign(found, record); else ledger.lanes.push(record);
+}
 const newReclaim = () => ({ attempts: 0, lastError: null, at: null, run: null, instanceReclaimed: false, spaceDeleted: false, spaceDeletionPending: false });
 // 登记一条泳道：attemptId 不能重复（重验、换 head、退回修改都要换新 attemptId），ownerRunId 须是台账属主（独立监督开发的 develop.json 记 ownerRunId，
-// 交付台账是 deliveryId）；同一阶段原来 active 的泳道转为 reclaim-pending。返回 { lane } 或 { error }。
+// 交付台账是 deliveryId）；同一阶段原来 active 的泳道转为 reclaim-pending（released，调用方随即进回收循环）；同一 attemptId 的待对账记录原地升级为这条登记。
+// 返回 { lane, released } 或 { error }。
 export function registerLane(ledger, binding, stageId) {
   const problem = laneBindingProblem(binding), owner = ledger.ownerRunId ?? ledger.deliveryId;
   if (problem) return { error: problem };
   if (binding.ownerRunId !== owner) return { error: `ownerRunId ${binding.ownerRunId} 不是${ledger.ownerRunId ? '本运行' : '本交付'} ${owner}` };
   if (!isText(stageId)) return { error: 'stageId 须为非空字符串' };
   if (lanesOf(ledger).some(lane => lane.binding?.attemptId === binding.attemptId)) return { error: `attemptId ${binding.attemptId} 已登记过：重验、换 head、退回修改都要换新的 attemptId` };
-  for (const lane of ledger.lanes) if (lane.stageId === stageId && lane.state === 'active') lane.state = 'reclaim-pending';
+  const released = ledger.lanes.filter(lane => lane.stageId === stageId && lane.state === 'active');
+  for (const lane of released) Object.assign(lane, { state: 'reclaim-pending', releaseReason: '同阶段登记了新泳道' });
   const lane = { binding, stageId, state: 'active', registeredAt: new Date().toISOString(), reclaim: newReclaim() };
-  ledger.lanes.push(lane);
-  return { lane };
+  const pending = ledger.lanes.findIndex(l => l.state === 'reconcile' && l.binding === null && l.attemptId === binding.attemptId);
+  if (pending < 0) ledger.lanes.push(lane); else ledger.lanes[pending] = lane;
+  return { lane, released };
 }
 // 把 active 的泳道转为待回收（设备验收 yes/no、阶段结束、放弃）：给 stageId 只动那个阶段，否则全部。reason 记在泳道上。返回转出的泳道。
 export function releaseLanes(ledger, { stageId, reason }) {
@@ -187,8 +199,9 @@ export function nextReclaim(ledger, skip = []) {
   const { backendProjectId, backendCommit, host, attemptId, ownerRunId } = lane.binding;
   return { lane, project: backendProjectId, commit: backendCommit, inputs: { ...host ? { host } : {}, run: attemptId, ownerRunId, strict: true } };
 }
-// 记一次回收结果 { ok, error?, run?, instanceReclaimed?, spaceDeleted?, spaceDeletionPending? }：成功才转 reclaimed，空间删除照实写（待删时不算已删）；
-// 失败或不可达保持 reclaim-pending、attempts+1、记 lastError，之后可重试，绝不静默标成已收。返回 { lane } 或 { error }。
+// 记一次回收结果 { ok, error?, run?, unread?, instanceReclaimed?, spaceDeleted?, spaceDeletionPending? }：成功才转 reclaimed，空间删除照实写（待删时不算已删）；
+// 失败或不可达保持 reclaim-pending、attempts+1、记 lastError，之后可重试，绝不静默标成已收。unread 是子运行已起、只是结果没读到（结果待读）：
+// 记在 reclaim.unread，重试时重读这个子运行，不重新发起回收。返回 { lane } 或 { error }。
 export function recordReclaim(ledger, attemptId, outcome) {
   const lane = lanesOf(ledger).find(l => l.binding?.attemptId === attemptId);
   if (!lane) return { error: `没有泳道 ${attemptId}` };
@@ -198,7 +211,11 @@ export function recordReclaim(ledger, attemptId, outcome) {
     const pending = outcome.spaceDeletionPending === true;
     lane.state = 'reclaimed';
     Object.assign(lane.reclaim, { at, run, instanceReclaimed: outcome.instanceReclaimed === true, spaceDeleted: outcome.spaceDeleted === true && !pending, spaceDeletionPending: pending });
-  } else Object.assign(lane.reclaim, { attempts: lane.reclaim.attempts + 1, lastError: isText(outcome.error) ? outcome.error : '回收失败（没有给出原因）', at, run });
+    delete lane.reclaim.unread;
+  } else {
+    Object.assign(lane.reclaim, { attempts: lane.reclaim.attempts + 1, lastError: isText(outcome.error) ? outcome.error : '回收失败（没有给出原因）', at, run });
+    if (outcome.unread === true) lane.reclaim.unread = true; else delete lane.reclaim.unread;
+  }
   return { lane };
 }
 

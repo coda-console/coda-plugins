@@ -96,7 +96,7 @@ test('recordReclaim：成功才 reclaimed 并照实记空间删除；失败或�
     { attempts: 0, lastError: null, at: clean.lanes[0].reclaim.at, run: null, instanceReclaimed: true, spaceDeleted: true, spaceDeletionPending: false });
 });
 
-test('binding 缺失或不合法的泳道标 reconcile：不被 nextReclaim 返回（绝不按成员 ID 或猜出来的 UUID 去删），仍算父管理', () => {
+test('binding 缺失或不合法的泳道标 reconcile：不被 nextReclaim 返回（绝不按成员 ID 或猜出来的 UUID 去删），也不算父管理', () => {
   const ledger = ledgerWith();
   ledger.lanes = [{ binding: null, stageId: '1.0', state: 'reclaim-pending', registeredAt: 'x', reclaim: {} },
     { binding: { ...binding(), attemptId: 'develop-1' }, stageId: '1.1', state: 'active', registeredAt: 'x', reclaim: {} }];
@@ -104,7 +104,7 @@ test('binding 缺失或不合法的泳道标 reconcile：不被 nextReclaim 返�
     + `"heads":[{"repo":"r","commit":"${sha('a')}"}],"machine":"${uuid('4')}","space":"s","planDigest":"p","":1}`), stageId: '1.0', state: 'reclaim-pending', registeredAt: 'x', reclaim: {} });
   assert.equal(nextReclaim(ledger), null);
   assert.deepEqual(ledger.lanes.map(l => l.state), ['reconcile', 'reconcile', 'reconcile']);
-  assert.deepEqual([laneManaged(ledger, { stage: 0 }), laneManaged(ledger, { stage: 1 })], [true, true]);
+  assert.deepEqual([laneManaged(ledger, { stage: 0 }), laneManaged(ledger, { stage: 1 })], [false, false], '父交付不回收的不算父管理');
 });
 
 test('laneManaged：成员所在阶段登记过任何泳道（不论状态）才算；旧台账没有 lanes 按没有；没有阶段的成员不算', () => {
@@ -135,4 +135,34 @@ test('父管理的 develop 成员：卡选项、答复解码都剔除 preview-la
   assert.deepEqual(decodeAnswer(ledger, { options: { o_0_0: true, o_0_1: true } }, stale, {}).picked, { 'develop-1': [{ workflow: 'deploy', inputs: {} }] });
   assert.deepEqual(hookInputs(develop, { workflow: 'preview-lane-reclaim', inputs: {} }, ledger), {});
   assert.deepEqual(hookInputs(develop, { workflow: 'preview-lane-reclaim', inputs: {} }), { run: 'develop-1' }, '不传台账是老行为');
+  // simple 成员挪到父管理的阶段：它的 preview-lane-reclaim 同样剔除（不注入的老行为不变）。
+  simple.stage = 0;
+  assert.deepEqual(cardOptions(ledger, [0, 1]).options.map(o => o.id), ['o_0_1', 'o_1_1']);
+  assert.deepEqual(decodeAnswer(ledger, { options: { o_1_0: true, o_1_1: true } }, { o_1_0: ['simple-1', 'preview-lane-reclaim'], o_1_1: ['simple-1', 'deploy'] }, {}).picked,
+    { 'simple-1': [{ workflow: 'deploy', inputs: {} }] });
+  assert.deepEqual(hookInputs(simple, { workflow: 'preview-lane-reclaim', inputs: { note: 'x' } }, ledger), { note: 'x' });
+});
+
+test('registerLane：同一 attemptId 的待对账记录原地升级为 active；同阶段转出的旧 active 作为 released 返回', () => {
+  const ledger = ledgerWith();
+  const old = registerLane(ledger, binding({ attemptId: uuid('5') }), '1.0').lane;
+  ledger.lanes.push({ attemptId: uuid('2'), stageId: '1.0', ownerRunId: OWNER, state: 'reconcile', binding: null, reason: 'x', raw: '' });
+  assert.equal(nextReclaim(ledger), null, '待对账记录不回收');
+  const { lane, released } = registerLane(ledger, binding(), '1.0');
+  assert.deepEqual([released, old.state, old.releaseReason], [[old], 'reclaim-pending', '同阶段登记了新泳道']);
+  assert.deepEqual(ledger.lanes, [old, lane], '待对账记录被这条登记替换');
+});
+
+test('laneManaged 只认合法登记：阶段里只有待对账记录（binding 为 null）时不算父管理；有 binding 的 active、reclaim-pending、reclaimed 才算', () => {
+  const ledger = ledgerWith();
+  ledger.lanes = [{ attemptId: uuid('2'), stageId: '1.0', ownerRunId: OWNER, state: 'reconcile', binding: null, reason: 'x', raw: '' }];
+  assert.equal(laneManaged(ledger, { stage: 0 }), false);
+  const develop = { id: 'develop-1', name: 'ui', stage: 0, offered: [{ id: 'preview-lane-reclaim', name: '回收' }], ready: { source: 'develop', repo: 'r', pr: { number: 7 }, runId: 'develop-1' } };
+  ledger.members = [develop];
+  assert.deepEqual(cardOptions(ledger, [0]).options.map(o => o.id), ['o_0_0'], '成员挂点照常上卡');
+  assert.deepEqual(hookInputs(develop, { workflow: 'preview-lane-reclaim', inputs: {} }, ledger), { run: 'develop-1' }, '照旧注入成员运行 ID');
+  for (const state of ['active', 'reclaim-pending', 'reclaimed']) {
+    ledger.lanes = [{ binding: binding(), stageId: '1.0', state, reclaim: {} }];
+    assert.equal(laneManaged(ledger, { stage: 0 }), true, state);
+  }
 });

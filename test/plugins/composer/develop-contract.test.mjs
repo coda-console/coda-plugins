@@ -216,6 +216,12 @@ const DIFFERENT = {
   'approval-result': '多传 AUTO、CONTRACT：自动合并合成答复、核对 hooks 白名单',
   'merged-only': '条件里没有需求交付的特例，只看 only 是否为空',
   fill: '说明按自动合并与人工批准分两种写法',
+  // 契约开发没有设备验收、不登记受管泳道：结束时不写待对账泳道（lanes）。
+  'abandoned-flows-done': '监督开发放弃后先整理待对账泳道再结束',
+  abandoned: '监督开发结束时输出待对账泳道 lanes',
+  merge: '监督开发合并时写出待对账泳道 lanes',
+  'done-none': '监督开发结束时输出待对账泳道 lanes',
+  done: '监督开发结束时输出待对账泳道 lanes',
 };
 const elementsOf = async name => {
   const { elements } = await definition(readFileSync(workflowUrl(name), 'utf8'), name);

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
 import { environmentChangesProblem, environmentProjects, saveAtomic } from './deliver-lib.mjs';
-import { deviceCard, enterLanes, laneRefusal, laneStep, registerAnswer } from './lanes.mjs';
+import { deviceCard, enterLanes, laneLabel, laneRefusal, laneStep, pendAnswer, registerAnswer } from './lanes.mjs';
 import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
@@ -287,20 +287,27 @@ const pieceOf = (choice, note) => {
 // —— 受管泳道（独立监督开发，lanes.mjs）：台账在 develop.json 的 lanes，属主 ownerRunId 是本运行，本轮是 laneAttempt ——
 // state.attempt 已是交付模式 memberReady 的序号，本轮另记在 laneAttempt { id, stageId, issuedAt, projects }。泳道都登记在同一个「阶段」上：换一轮登记时旧的转待回收。
 const LANE_STAGE = 'acceptance';
-// 回收点（设备验收给了结论、带着绑定回到进行中、放弃）：放开全部泳道，有要回收的就记下续接点 resume、落盘，返回 lanes 让流程先进回收循环；没有泳道照原路线 resume。
+// 回收点（设备验收给了结论、带着绑定回到进行中、放弃、换一轮）：放开全部泳道，有要回收的就记下续接点 resume，返回 lanes 让流程先进回收循环；没有泳道照原路线 resume。
+// 台账里有泳道就落盘（只把损坏的记录改成 reconcile、没有可回收的也要存下）；reason 为 null 是不放开，只收已待回收的。
 const proceed = (resume, reason) => {
-  const lanes = enterLanes(state, resume, { reason });
-  if (lanes) save();
+  const lanes = enterLanes(state, resume, reason === null ? null : { reason });
+  if (state.lanes?.length) save();
   return lanes ? 'lanes' : resume;
 };
 // 安装卡答复里的绑定：属主是本运行、attemptId 是本轮签发的，绑定 heads 里本仓库的 commit 要是 PR 的 head，后端项目是本运行能运行回收的（本轮记下的 projects）；
-// 「已装好」（entry）还要带 spaceName 与 network。返回拒收的原因，没勾（不读 PR）或登记了是 null。
-const laneAnswer = (answer, entry) => {
-  if (answer.options?.lane !== true) return null;
+// 「已装好」（entry）还要带 spaceName 与 network。返回 { error } 或 { released }（见 lanes.mjs），没勾时不读 PR。
+const laneCheck = entry => {
   const url = parsePrUrl(state.pr);
-  return registerAnswer(state, answer, LANE_STAGE, { who: '本运行', owner: env.GITHUB_RUN_ID, attemptId: state.laneAttempt?.id, entry,
+  return { who: '本运行', owner: env.GITHUB_RUN_ID, attemptId: state.laneAttempt?.id, entry,
     heads: [{ repo: `${url.host}/${url.repo}`, commit: state.head }], headName: 'PR 的 head', mayRun: id => state.laneAttempt?.projects.includes(id),
-    scope: '只有本项目或冻结环境里的成员项目能开受管泳道' });
+    scope: '只有本项目或冻结环境里的成员项目能开受管泳道' };
+};
+const laneAnswer = (answer, entry) => answer.options?.lane === true ? registerAnswer(state, answer, LANE_STAGE, laneCheck(entry)) : { released: [] };
+// 结束时（已完成、已放弃）交给发起会话的输出 lanes：仍待对账（reconcile）的轮次、阶段与原因，流程不会回收，须人工核对删除；没有就不写这个输出。
+const outputReconciled = () => {
+  const lanes = (state.lanes ?? []).filter(lane => lane.state === 'reconcile');
+  if (lanes.length) output('lanes', ['待对账的受管泳道（流程不会回收，须人工核对删除）：',
+    ...lanes.map(lane => `- ${laneLabel(lane)}（阶段 ${lane.stageId}）：${lane.reason ?? '绑定缺失或不合法'}`)].join('\n'));
 };
 
 switch (action) {
@@ -643,17 +650,31 @@ switch (action) {
     const members = snapshot && !environmentChangesProblem(snapshot) ? environmentProjects(snapshot) : [];
     state.ownerRunId = env.GITHUB_RUN_ID;
     state.laneAttempt = { id: randomUUID(), stageId: LANE_STAGE, issuedAt: new Date().toISOString(), projects: [...new Set([project, ...members])] };
+    // 换了一轮，旧轮还 active 的泳道立即转待回收：有要回收的先进回收循环，收完续接本轮的安装卡（install）；没有泳道照原路线。
+    const route = proceed('install', '换新一轮验收');
     save();
     output('attempt', state.laneAttempt.id);
+    output('route', route);
     break;
   }
   // 安装结果：勾了「登记受管泳道」的绑定核对后登记，不合格回到本卡写明原因、不登记。已装好给出合一设备验收卡的字段；
   // 带着绑定回到进行中（只为回收而登记，不要求 spaceName、network）先回收再续接进行中。
   case 'preview': {
     const answer = JSON.parse(env.PREVIEW), { choice, note = '' } = answer;
-    if (choice === 'progress' && !note.trim()) { output('feedback', '回到进行中必须在备注中写具体意见。'); output('route', 'preview'); break; }
-    const refused = laneAnswer(answer, choice === 'installed');
-    if (refused) { output('feedback', laneRefusal(refused)); output('route', 'preview'); break; }
+    if (choice === 'progress' && !note.trim()) {
+      // 早退也要留对账：勾了登记而绑定缺失或不合法时先留待对账记录并落盘（合法绑定不在这里登记）。
+      if (answer.options?.lane === true && pendAnswer(state, answer, LANE_STAGE, laneCheck(false))) save();
+      output('feedback', '回到进行中必须在备注中写具体意见。'); output('route', 'preview'); break;
+    }
+    const registered = laneAnswer(answer, choice === 'installed');
+    // 拒收：台账里可能多了本轮的待对账记录，先落盘再回到安装卡。
+    if (registered.error) { save(); output('feedback', laneRefusal(registered.error)); output('route', 'preview'); break; }
+    // 「已装好」登记时把旧的 active 泳道转成了待回收：登记已落盘，先出验收段收掉它们，收完回到本卡再答一次（同一份绑定按重放处理）。
+    if (choice === 'installed' && registered.released.length && proceed('install', null) === 'lanes') {
+      output('feedback', '本轮泳道已登记；上一条泳道已先回收。请再答一次「已装好」（同一份绑定按重放处理）。');
+      output('route', 'lanes');
+      break;
+    }
     output('feedback', '');
     if (choice === 'progress') {
       back(`安装预览版需处理：\n${note}`);
@@ -754,6 +775,10 @@ switch (action) {
   case 'inputs':
     outputFilled();
     break;
+  // 已放弃：放弃后的流程跑完，结束前写出仍待对账的泳道。
+  case 'abandoned':
+    outputReconciled();
+    break;
   // 合并后的流程都成功（run-workflows 有一项没成功就让运行失败）：结束时交给发起会话的一句话，各项用批准卡上勾选项的名字，拿不到用流程名。
   // 没跑任何合并后的流程的结束直接写在流程定义里，措辞同 review 插件的简易开发。
   case 'ran': {
@@ -786,6 +811,7 @@ switch (action) {
     }
     // 紧随其后的 fast-forward-repo 用：确认合并的目标分支、合并提交与仓库（host/owner/name），宿主据此只快进本机托管克隆的默认分支。
     const { host, repo } = parsePrUrl(state.pr);
+    outputReconciled();
     output('route', 'merged');
     output('commit', commit);
     output('branch', state.base);

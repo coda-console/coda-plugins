@@ -98,12 +98,16 @@
     <endEvent id="nothing" name="无待交付成员" />
     <endEvent id="stopped" name="已放弃" />
 
-    <!-- 设备验收按当前阶段：登记后、以及开了设备验收时进入下一阶段签署前，都先验收这一阶段的各仓 head。 -->
+    <!-- 设备验收按当前阶段：登记后、以及开了设备验收时进入下一阶段签署前，都先验收这一阶段的各仓 head。
+         每次签发新一轮 attemptId 时，旧轮还 active 的泳道立即转待回收：有要回收的先进回收循环，收完（续接点 install）再进本轮的安装卡。 -->
     <scriptTask id="acceptance-heads" name="整理要验收的版本" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:output name="text" /><coda:output name="attempt" /></extensionElements>
+      <extensionElements><coda:output name="text" /><coda:output name="attempt" /><coda:output name="route" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" acceptance-heads</script>
     </scriptTask>
-    <sequenceFlow id="acceptance-heads-enter" sourceRef="acceptance-heads" targetRef="acceptance" />
+    <sequenceFlow id="acceptance-heads-route" sourceRef="acceptance-heads" targetRef="acceptance-heads-gate" />
+    <exclusiveGateway id="acceptance-heads-gate" name="换轮先回收旧泳道吗" default="acceptance-heads-enter" />
+    <sequenceFlow id="acceptance-heads-lanes" sourceRef="acceptance-heads-gate" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=acceptance-heads.route = "lanes"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="acceptance-heads-enter" sourceRef="acceptance-heads-gate" targetRef="acceptance" />
     <subProcess id="acceptance" name="安装与设备验收" coda:optional="true">
       <startEvent id="acceptance-start" />
       <sequenceFlow id="acceptance-enter" sourceRef="acceptance-start" targetRef="device-lock-choice" />
@@ -504,6 +508,10 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
     <sequenceFlow id="lane-stop" sourceRef="lane-gate" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "stop"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-release" sourceRef="lane-gate" targetRef="release-ask"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-acceptance" sourceRef="lane-gate" targetRef="acceptance-heads"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "acceptance"</conditionExpression></sequenceFlow>
+    <!-- 换轮或登记时转出的旧泳道收完：回到本轮的安装卡（attemptId 不变）。 -->
+    <sequenceFlow id="lane-install" sourceRef="lane-gate" targetRef="acceptance"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "install"</conditionExpression></sequenceFlow>
+    <!-- 结果待读的泳道重读同一个子运行仍读不到：记一次失败交回收失败卡，不重新发起回收。 -->
+    <sequenceFlow id="lane-unread" sourceRef="lane-gate" targetRef="lane-ask"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "failed"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-summary" sourceRef="lane-gate" targetRef="summary"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "done"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-reclaim-flow" sourceRef="lane-gate" targetRef="lane-reclaim" />
     <serviceTask id="lane-reclaim" name="回收泳道" coda:action="run-workflows">

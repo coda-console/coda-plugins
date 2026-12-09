@@ -1,14 +1,16 @@
 // 受管泳道（README「受管泳道」）：需求交付（deliver.mjs）与独立监督开发（develop.mjs）共用的绑定核对与登记、合一设备验收卡的字段、owner 回收循环。
 // 台账是调用方的 deliver.json / develop.json（形状见 deliver-lib 的泳道台账），这里原地改传入的台账，由调用方落盘。
-import { canonical, fieldsProblem, laneBindingProblem, nextReclaim, recordReclaim, registerLane, releaseLanes } from './deliver-lib.mjs';
+import { canonical, fieldsProblem, laneBindingProblem, nextReclaim, recordReclaim, reconcileLane, registerLane, releaseLanes } from './deliver-lib.mjs';
 import { lastFailure, trySelf } from './shared.mjs';
 
 const isTrue = value => value === true || value === 'true';
 export const laneOf = (ledger, attemptId) => (ledger.lanes ?? []).find(lane => lane.binding?.attemptId === attemptId);
-export const laneLabel = lane => `泳道 ${lane.binding?.attemptId ?? '（绑定缺失）'}`;
+export const laneLabel = lane => `泳道 ${lane.binding?.attemptId ?? lane.attemptId ?? '（绑定缺失）'}`;
+// 仓库标识统一成小写的 owner/repo：去掉 https://、github.com/ 前缀和 .git 后缀（后端 heads 写 owner/repo，composer 成员写 github.com/owner/repo）。
+export const repoKey = repo => repo.trim().toLowerCase().replace(/^https:\/\//, '').replace(/^github\.com\//, '').replace(/\.git$/, '');
 
 // 安装卡上勾了「登记受管泳道」时填的绑定：LaneBinding v1，属主是 owner（原因里称作 who）、attemptId 是本轮签发的，
-// 绑定 heads 里凡是 heads（要验收的 [{ repo, commit }]，仓库不分大小写）列出的仓库，commit 都要一致（原因里称作 headName）；
+// 绑定 heads 里凡是能对应到 heads（本次验收的 [{ repo, commit }]，两边都按 repoKey 比对）的仓库，commit 都要一致（原因里称作 headName）；
 // 另有 composer 自己的登记规则：后端项目是本运行能运行回收的（mayRun，scope 写明哪些能）；要发入场卡（entry，「已装好」）时还要带 spaceName 与 network
 // （客户端 space.join 三项必填），只为回收而登记时不要求这两项。返回 { binding } 或 { error }。
 export function laneBindingOf(text, { who, owner, attemptId, entry, heads, headName, mayRun, scope }) {
@@ -21,20 +23,35 @@ export function laneBindingOf(text, { who, owner, attemptId, entry, heads, headN
   if (entry && (binding.spaceName === undefined || binding.network === undefined)) return { error: '绑定缺 spaceName 或 network：客户端 space.join 要求 id、name、network 三项必填' };
   if (!mayRun(binding.backendProjectId)) return { error: `backendProjectId ${binding.backendProjectId} 不是${who}能运行回收的项目（${scope}）` };
   for (const head of binding.heads) {
-    const expected = heads.find(h => h.repo.toLowerCase() === head.repo.toLowerCase());
+    const expected = heads.find(h => repoKey(h.repo) === repoKey(head.repo));
     if (expected && expected.commit !== head.commit) return { error: `${head.repo} 的 commit ${head.commit} 不是${headName} ${expected.commit}` };
   }
   return { binding };
 }
-// 安装卡答复里的绑定：勾了「登记受管泳道」就按 check（laneBindingOf 的参数）核对后登记到 stageId（同一份已登记过的是重放，不再登记）。
-// 返回拒收的原因，没勾或登记了是 null。
-export function registerAnswer(ledger, answer, stageId, check) {
-  if (answer.options?.lane !== true) return null;
+// 勾了「登记受管泳道」的答复里的绑定文字与核对结果（{ binding } 或 { error }）。
+const answerBinding = (answer, check) => {
   const text = String(answer.inputs?.laneBinding ?? '').trim();
-  const lane = text ? laneBindingOf(text, check) : { error: '勾了「登记受管泳道」却没有填绑定' };
-  if (lane.error) return lane.error;
-  const known = laneOf(ledger, lane.binding.attemptId);
-  return known && canonical(known.binding) === canonical(lane.binding) ? null : registerLane(ledger, lane.binding, stageId).error ?? null;
+  return { text, lane: text ? laneBindingOf(text, check) : { error: '勾了「登记受管泳道」却没有填绑定' } };
+};
+const pend = (ledger, stageId, check, reason, raw) => reconcileLane(ledger, { attemptId: check.attemptId, stageId, ownerRunId: check.owner, reason, raw });
+// 安装卡答复里的绑定：勾了「登记受管泳道」就按 check（laneBindingOf 的参数）核对后登记到 stageId（同一份已登记过的是重放，不再登记）。
+// 勾了却拒收（绑定缺失或不合法）时声明过开了泳道，在台账留一条本轮的待对账记录（reconcileLane）。调用方无论登记与否都要落盘。
+// 返回 { error }（拒收的原因），或 { released }（登记时同阶段转为待回收的旧泳道，调用方随即进回收循环；没勾或重放是空列表）。
+export function registerAnswer(ledger, answer, stageId, check) {
+  if (answer.options?.lane !== true) return { released: [] };
+  const { text, lane } = answerBinding(answer, check);
+  const known = lane.binding && laneOf(ledger, lane.binding.attemptId);
+  const done = lane.error ? lane : known && canonical(known.binding) === canonical(lane.binding) ? { released: [] } : registerLane(ledger, lane.binding, stageId);
+  if (done.error) pend(ledger, stageId, check, done.error, text);
+  return done.error ? { error: done.error } : { released: done.released };
+}
+// 答复在核对绑定之前就被拒收（备注为空、「仓库 提交」不对等早退）：勾了「登记受管泳道」而绑定缺失或不合法时，同样先留本轮的待对账记录；
+// 合法的绑定不在这里登记，等正常答复时再登记。留了记录返回 true（调用方落盘）。
+export function pendAnswer(ledger, answer, stageId, check) {
+  if (answer.options?.lane !== true) return false;
+  const { text, lane } = answerBinding(answer, check);
+  if (lane.error) pend(ledger, stageId, check, lane.error, text);
+  return Boolean(lane.error);
 }
 export const laneRefusal = problem => `受管泳道绑定没有登记：${problem}。改正后重新答复；不需要泳道就不勾「登记受管泳道」。`;
 
@@ -56,24 +73,25 @@ export function deviceCard(ledger, attemptId) {
     note: fields.length ? '点「进入验收」进泳道；验收完在本卡（或新版客户端悬浮球上）选「通过 / 不行」。' : '' };
 }
 
-// 回收点：先按 release（{ stageId?, reason }）把 active 的泳道转为待回收，有要回收的就记下续接点（resume）进回收循环，返回 true；
+// 回收点：先按 release（{ stageId?, reason }；null 是不放开，只收已待回收的）把 active 的泳道转为待回收，有要回收的就记下续接点（resume）进回收循环，返回 true；
 // 台账里没有泳道时什么也不碰（不补出 lanes 字段），照原路线走。调用方落盘。
 export function enterLanes(ledger, resume, release) {
   if (!ledger.lanes?.length) return false;
-  releaseLanes(ledger, release);
+  if (release) releaseLanes(ledger, release);
   const pending = nextReclaim(ledger) !== null;
   if (pending) ledger.laneLoop = { resume, skipped: [] };
   return pending;
 }
 
-// 回收运行成功结束后的结果：run-workflows 的 runs（JSON）只有 { workflow, runId, state }，子运行的输出按 runId 读运行记录；
-// 读不到或没报告实例已回收按失败记，绝不当作已收。返回 recordReclaim 的 outcome。
-function reclaimOutcome(runs) {
-  const run = JSON.parse(runs || '[]').find(r => r.workflow === 'preview-lane-reclaim')?.runId ?? null;
-  const record = run && trySelf('run', { run }), found = record?.found === false ? null : record, outputs = found?.status?.outputs ?? {};
-  const ok = found?.state === 'succeeded' && isTrue(outputs.instanceReclaimed);
+// 回收子运行 run 的结果：按 runId 读运行记录（coda self run）。读不到是「结果待读」，读到已成功但回执没报告实例已回收（instanceReclaimed 缺失或为假）是「待核对」：
+// 两者都记 unread，重试时重读同一个子运行，不重新发起回收。只有子运行本身没成功才按失败记、重试时重新回收。绝不当作已收。返回 recordReclaim 的 outcome。
+function reclaimOutcome(run) {
+  const record = trySelf('run', { run }), found = record?.found === false ? null : record, outputs = found?.status?.outputs ?? {};
+  const succeeded = found?.state === 'succeeded', ok = succeeded && isTrue(outputs.instanceReclaimed);
   return ok ? { ok, run, instanceReclaimed: true, spaceDeleted: isTrue(outputs.spaceDeleted), spaceDeletionPending: isTrue(outputs.spaceDeletionPending) }
-    : { ok, run, error: !run ? 'run-workflows 没有给出 preview-lane-reclaim 的子运行' : !found ? `读不到回收运行 ${run}` : `回收运行 ${run} 没有报告实例已回收（instanceReclaimed=${outputs.instanceReclaimed ?? '无'}）` };
+    : !found ? { ok, run, unread: true, error: `读不到回收运行 ${run}（结果待读，重试时重读这个子运行）` }
+      : succeeded ? { ok, run, unread: true, error: `回收运行 ${run} 没有报告实例已回收（instanceReclaimed=${outputs.instanceReclaimed ?? '无'}；子运行已成功，回执待核对，重试时重读这个子运行）` }
+        : { ok, run, error: `回收运行 ${run} 没有成功（${found.state}），重试时重新回收` };
 }
 
 // 回收循环的各步（流程图上 lane-next、lane-done、lane-error、lane-ask、lane-stuck 节点，环境变量 ATTEMPT、RUNS、RESPONSE）：
@@ -83,9 +101,15 @@ export function laneStep(action, ledger, { save, output, where }) {
   const env = process.env, attempt = env.ATTEMPT, lane = laneOf(ledger, attempt);
   switch (action) {
     // 下一条待回收的泳道（本轮先保留的跳过），交给 run-workflows；没有了就续接记下的路线。
+    // 结果待读的（子运行已起、上次没读到结果）先重读同一个子运行：读到就照实记下、接着看下一条，还读不到就记一次失败交回收失败卡（route failed）。
     case 'lane-next': {
-      const next = nextReclaim(ledger, ledger.laneLoop.skipped);
+      let next;
+      while ((next = nextReclaim(ledger, ledger.laneLoop.skipped))?.lane.reclaim.unread) {
+        recordReclaim(ledger, next.lane.binding.attemptId, reclaimOutcome(next.lane.reclaim.run));
+        if (next.lane.state === 'reclaim-pending') break;
+      }
       save();
+      if (next?.lane.reclaim.unread) { output('route', 'failed'); output('attempt', next.lane.binding.attemptId); break; }
       if (!next) { output('route', ledger.laneLoop.resume); break; }
       output('route', 'reclaim');
       output('attempt', next.lane.binding.attemptId);
@@ -94,9 +118,12 @@ export function laneStep(action, ledger, { save, output, where }) {
       output('inputs', JSON.stringify(next.inputs));
       break;
     }
+    // run-workflows 成功：先把子运行 ID 落盘到 lane.reclaim.run，再读它的结果（读不到记为结果待读）。
     case 'lane-done': {
       if (lane.state !== 'reclaim-pending') { output('route', 'next'); break; }
-      const outcome = reclaimOutcome(env.RUNS);
+      const run = JSON.parse(env.RUNS || '[]').find(r => r.workflow === 'preview-lane-reclaim')?.runId ?? null;
+      if (run) { lane.reclaim.run = run; save(); }
+      const outcome = run ? reclaimOutcome(run) : { ok: false, run, error: 'run-workflows 没有给出 preview-lane-reclaim 的子运行' };
       recordReclaim(ledger, attempt, outcome);
       save();
       output('route', outcome.ok ? 'next' : 'failed');
