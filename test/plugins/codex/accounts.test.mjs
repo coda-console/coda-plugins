@@ -256,11 +256,13 @@ for (const outcome of ['release', 'fail']) {
 }
 
 // The bridge as a process, over a real child standing in for Codex's native program (`fake`, a script of its own): how it
-// ends is how the child ended. `ready` on stderr says the bridge has started and its signal handlers are in place. The
+// ends is how the child ended. A line of its own on stderr, READY, says the bridge has started and its signal handlers are
+// in place (a line, so that no error that mentions being ready is taken for it). The
 // managed accounts' lock library is loaded, as it is once a lock has been taken: its exit handlers listen for signals too.
 const bridgeDir = mkdtempSync(join(tmpdir(), 'codex-bridge-'));
 process.on('exit', () => rmSync(bridgeDir, { recursive: true, force: true }));
 const bridgeScript = join(bridgeDir, 'bridge.mjs');
+const READY = 'codex-bridge-test: ready';
 // From the plugin's own node_modules: without it (plugins/codex not installed) this file fails here, saying how to install it,
 // rather than every bridge below ending before it is ready.
 const lockLibrary = resolveFrom('codex', 'proper-lockfile');
@@ -270,18 +272,18 @@ import { AppServer } from ${JSON.stringify(pathToFileURL(new URL('../../../plugi
 await import(${JSON.stringify(pathToFileURL(lockLibrary).href)});
 const command = JSON.parse(process.argv[2]);
 runAccountBridge({ source: { close() {} }, makeServer: options => new AppServer({ ...options, command }) });
-process.stderr.write('ready\\n');
+process.stderr.write(${JSON.stringify(READY + '\n')});
 `);
 const node = code => [process.execPath, '-e', code];
 const waiting = 'setInterval(() => {}, 1000)';
-function runBridge(command) {
-  const child = spawn(process.execPath, [bridgeScript, JSON.stringify(command)], { stdio: ['pipe', 'pipe', 'pipe'] });
+function runBridge(command, script = bridgeScript) {
+  const child = spawn(process.execPath, [script, JSON.stringify(command)], { stdio: ['pipe', 'pipe', 'pipe'] });
   let stderr = '';
   const ended = new Promise(resolve => child.on('exit', (code, signal) => resolve({ code, signal })));
   // A bridge that ends before it says it is ready never will: waiting on is failing, with what it said (once its stderr is
   // read, or a second on), not hanging the run.
   const ready = new Promise((resolve, reject) => {
-    child.stderr.on('data', chunk => { stderr += chunk; if (stderr.includes('ready')) resolve(); });
+    child.stderr.on('data', chunk => { stderr += chunk; if (stderr.split('\n').slice(0, -1).includes(READY)) resolve(); });
     void ended.then(async ({ code, signal }) => {
       await Promise.race([new Promise(done => child.stderr.once('close', done)), delay(1000, undefined, { ref: false })]);
       reject(Error(`the bridge ended before it was ready (code ${code}, signal ${signal}): ${stderr}`));
@@ -304,6 +306,15 @@ for (const [name, command, expected] of [
     if (name === 'not starting at all') assert.match(bridge.stderr(), /Codex 无法启动：ENOENT/);
   });
 }
+
+// One that fails before it is ready, with an error that says so: waiting for it fails with that error, at once.
+test('a bridge that ends before it is ready fails the wait with what it said, however its error is worded', async () => {
+  const failing = join(bridgeDir, 'failing.mjs');
+  writeFileSync(failing, "process.stderr.write('Error: setup failed before ready\\n'); process.exit(1);\n");
+  const bridge = runBridge(node(waiting), failing);
+  await assert.rejects(bridge.ready, /ended before it was ready \(code 1, signal null\): Error: setup failed before ready/);
+  assert.deepEqual(await bridge.ended, { code: 1, signal: null });
+});
 
 test('the bridge process closing on its client going away or being told to stop is a normal end, not its app-server failing', async () => {
   const closed = runBridge(node(waiting));
