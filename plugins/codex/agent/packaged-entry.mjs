@@ -103,18 +103,20 @@ function ownLogin() {
   };
   // One lock a login, however its home is named.
   const lock = () => join(locks, `codex-own-login-${key()}`);
-  // The login as it is kept now, its text and how to write another over it; null when there is none.
+  // The login as it is kept now, where (`from`), its text and how to write another over it; null when there is none.
   function kept() {
     try {
-      return { text: readFileSync(file, 'utf8'), write(text) {
+      return { from: 'auth.json', text: readFileSync(file, 'utf8'), write(text) {
         writeFileSync(`${file}.${process.pid}`, text, { mode: 0o600 }); renameSync(`${file}.${process.pid}`, file);
       } };
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     const item = ['-s', 'Codex Auth', '-a', `cli|${key()}`];
     const found = spawnSync(SECURITY, ['find-generic-password', ...item, '-w'], { encoding: 'utf8' });
-    if (found.status !== 0) return null;
+    // Only an item that is not there is no login; a keychain locked, denied or not to be asked is said as it is.
+    if (found.status === 44) return null;
+    if (found.status !== 0) throw new Error(`读不了钥匙串里的 Codex 登录（${found.stderr?.trim() || found.error?.message || `退出码 ${found.status}`}）`);
     // Written back through `security`'s own input, not its command line.
-    return { text: found.stdout.replace(/\n$/, ''), write(text) {
+    return { from: 'keychain', text: found.stdout.replace(/\n$/, ''), write(text) {
       const written = spawnSync(SECURITY, ['-i'], { encoding: 'utf8',
         input: `add-generic-password -U ${item.map(part => JSON.stringify(part)).join(' ')} -X ${Buffer.from(text).toString('hex')}\n` });
       if (written.status !== 0) throw new Error(`续期后的 Codex 登录没能写回钥匙串（${written.stderr.trim() || `退出码 ${written.status}`}）`);
@@ -153,8 +155,19 @@ function ownLogin() {
   // An API key: the login's own, Codex's (`auth_mode`) or the only one it has, else this host's when there is no login at all.
   const apiKeyOf = given => typeof given?.OPENAI_API_KEY === 'string' && given.OPENAI_API_KEY && (given.auth_mode === 'apikey' || !given.tokens)
     ? given.OPENAI_API_KEY : null;
-  // Read once a sign-in (a login in the keychain may be read only once the owner allows it), and again after a renewal.
-  return { selected: async () => ({ id: 'own' }), async tokens(_, { refresh = false, rejectedGeneration } = {}) {
+  // The login as it is now: where it is kept and whose it is (a ChatGPT account and user, or a digest of an API key), and for a
+  // ChatGPT login the generation of its tokens, so that one changed, replaced or removed between turns is signed in again, or
+  // fails, as the next turn begins (a renewal of this session's own is the generation it goes on with); null when there is none.
+  async function selected() {
+    const source = kept();
+    if (!source) return host.OPENAI_API_KEY ? { id: 'own', instanceId: `env:${sha(host.OPENAI_API_KEY)}` } : null;
+    const given = JSON.parse(source.text), apiKey = apiKeyOf(given);
+    if (apiKey) return { id: 'own', instanceId: `${source.from}:apiKey:${sha(apiKey)}` };
+    const current = authOf(given);
+    return { id: 'own', instanceId: `${source.from}:chatgpt:${current.tokens.chatgptAccountId}:${current.userId ?? ''}`, generation: generationOf(current) };
+  }
+  // Read as a sign-in begins (a login in the keychain may be read only once the owner allows it), and again after a renewal.
+  return { selected, missing: '这台机器没有 Codex 登录', async tokens(_, { refresh = false, rejectedGeneration } = {}) {
     const source = kept();
     if (!source && host.OPENAI_API_KEY) return { tokens: { apiKey: host.OPENAI_API_KEY } };
     if (!source) throw new Error('这台机器没有 Codex 登录');
@@ -185,8 +198,8 @@ function signIn(connection, { method, params }) {
   const next = state.queue.then(async () => {
     try {
       const selected = await accounts.selected();
-      if (!selected) throw new Error('还没有选定账号，请在「资源」选择或登录一个');
-      if (same(selected, state.applied)) return;
+      if (!selected) throw new Error(accounts.missing ?? '还没有选定账号，请在「资源」选择或登录一个');
+      if (same(selected, state.applied) && (!selected.generation || selected.generation === state.generation)) return;
       const lease = leased(await accounts.tokens(selected.id)), request = (name, given) => connection.sendRequest(name, given);
       state.applied = null;
       if (lease.tokens.apiKey) await request('account/login/start', { type: 'apiKey', apiKey: lease.tokens.apiKey });
@@ -235,7 +248,9 @@ const declared = ({ agentCapabilities: { promptCapabilities, sessionCapabilities
 
 // The session opening under way (its request and the MCP services staged for it, its instructions staged with them), the
 // session open, the closes asked of it and the handshake asked. What Coda says while a session opens waits until that opening
-// is answered, so that openings never overlap.
+// is answered, so that openings never overlap. One session is open at a time: another that opens in its place closes it in
+// codex-acp too (which would otherwise resume it on the new one's tools as the session moves to a model service), and what
+// Coda says waits until that close is answered as well.
 let opening = null, opened = null, initializing;
 const closing = new Map(), held = [];
 listen(line => {
@@ -246,18 +261,24 @@ listen(line => {
   // A session that opened keeps the services and instructions it was opened with, one that did not drops them; one closed
   // stops its services.
   const answered = message && !message.method && opening?.id === message.id && opening;
-  if (answered) {
+  if (answered) opening = null;
+  if (answered?.set) {
     tools.settle(answered.set, !message.error);
     settleInstructions(!message.error);
-    if (!message.error) opened = message.result?.sessionId ?? answered.sessionId;
-    opening = null;
+    const sessionId = !message.error && (message.result?.sessionId ?? answered.sessionId);
+    if (sessionId && opened && opened !== sessionId) {
+      tools.forget(opened);
+      opening = { id: `coda-replaced-${opened}` };
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: opening.id, method: 'session/close', params: { sessionId: opened } })}\n`);
+    }
+    if (sessionId) opened = sessionId;
   }
   if (message && !message.method && closing.has(message.id)) {
     if (!message.error && closing.get(message.id) === opened) { tools.release(opened); opened = null; }
     closing.delete(message.id);
   }
   if (message?.params?.update?.sessionUpdate === 'available_commands_update') return;
-  for (const each of waits.fromAgent(message)) say(explainCodexError(each));
+  if (!answered || answered.set) for (const each of waits.fromAgent(message)) say(explainCodexError(each));
   while (!opening && held.length) fromCoda(held.shift());
 });
 listenExit(exit => {
@@ -282,6 +303,11 @@ function fromCoda(line) {
   // is refused before anything starts or is read.
   if ((NAMED.has(message.method) || Object.hasOwn(params, 'sessionId')) && !isSessionId(params.sessionId)) {
     if ('id' in message) say({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Codex 会话标识无效' } });
+    return;
+  }
+  // Anything else that names a session names the one open.
+  if (Object.hasOwn(params, 'sessionId') && !OPENS.has(message.method) && !NAMED.has(message.method) && params.sessionId !== opened) {
+    if ('id' in message) say({ jsonrpc: '2.0', id: message.id, error: { code: -32002, message: '这个 Codex 会话不是当前打开的会话' } });
     return;
   }
   // A session opens in the workspace, with the host's MCP services run here and nothing else of the host's request; they start

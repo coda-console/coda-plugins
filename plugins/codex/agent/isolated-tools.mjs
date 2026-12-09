@@ -158,13 +158,14 @@ export function checkServers(list) {
 
 // The packaged session's tools: the stdio MCP servers the host gives as a session opens. The openings are one at a time (the
 // entry holds the next until one is answered): each `stage`s a set of its own (checked before anything starts; one that fails
-// to start stops those started before it), which its threads are opened with; `settle` keeps it once the session opened,
-// stopping the set before, or stops it if the opening failed, the set before untouched. `release` stops the set kept and forgets
+// to start stops those started before it), which its threads are opened with, their calls staged with it; `settle` keeps it and
+// those calls once the session opened, stopping the set before, or stops it if the opening failed, the set and the calls before
+// untouched (a thread resumed before the opening failed goes on calling the services it had). `release` stops the set kept and forgets
 // the tools of the session that closed, leaving an opening under way its own; `close` stops them all as the process ends.
 export function stdioTools(root) {
   let staged = null, kept = null;
   const tools = dynamicTools(root, async signal => Promise.all((await (staged ?? kept)?.servers ?? [])
-    .map(async server => ({ server: server.name, tools: await listTools(server.send, signal) }))));
+    .map(async server => ({ server: server.name, tools: await listTools(server.send, signal) }))), commit => staged?.commits.push(commit));
   function start(list, cwd) {
     checkServers(list);
     const started = [];
@@ -184,13 +185,14 @@ export function stdioTools(root) {
       }
     })();
     servers.catch(() => {});
-    return { servers, close() { stopped = true; for (const server of started) server.close(); } };
+    return { servers, commits: [], close() { stopped = true; for (const server of started) server.close(); } };
   }
   return { ...tools,
     stage(list, cwd) { return staged = start(list, cwd); },
     settle(set, opened) {
       if (staged === set) staged = null;
       if (!opened) return set.close();
+      for (const commit of set.commits.splice(0)) commit();
       if (kept !== set) kept?.close();
       kept = set;
     },
@@ -207,8 +209,9 @@ export function stdioTools(root) {
 }
 
 // The schemas of `servers` (`signal` → [{ server, tools }]) as one namespace a server, given on a thread's start and checked
-// against what was given on its resume; and the calls Codex makes of them, sent on to their server.
-export function dynamicTools(root, servers) {
+// against what was given on its resume; and the calls Codex makes of them, sent on to their server. A thread's calls take effect
+// as it opens, unless `defer` takes their commit to make later.
+export function dynamicTools(root, servers, defer = () => false) {
   const registered = new Map();
   const manifests = join(root, 'tool-manifests');
   mkdirSync(manifests, { recursive: true, mode: 0o700 });
@@ -239,7 +242,8 @@ export function dynamicTools(root, servers) {
       }
       const result = await request(resume ? params : { ...params, dynamicTools: specs });
       if (!resume) writeFileSync(join(manifests, result.thread.id + '.json'), JSON.stringify(specs), { mode: 0o600 });
-      registered.set(result.thread.id, calls);
+      const commit = () => registered.set(result.thread.id, calls);
+      if (!defer(commit)) commit();
       return result;
     },
     forget(threadId) { registered.delete(threadId); },
