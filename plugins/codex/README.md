@@ -12,6 +12,14 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 **审批模式**：除 codex-acp 自带的 `read-only`（短名「按需审批」）、`agent`（「自动审批」）、`agent-full-access`（「完全访问」）外，入口给它的唯一一张模式表加了第四个 `manual`（「人工审批」）：`approvalPolicy: untrusted`、审批人是用户、workspace-write 沙箱且不开网络（`agent/manual-mode.mjs`，锚点对不上就启动失败）。Codex 要运行不在它可信命令里的命令时，经 ACP 的 `session/request_permission` 交给 Coda 由人答复；会话临时目录同样在它的可写根里。`read-only` 保留给已有会话，它是 `on-request`（由模型自己决定问不问）且允许写工作区，所以不归入 `safe`。清单的 `modes` 因此是 `manual: "manual"`、`auto: "agent"`、`full: "agent-full-access"`、`safe: []`、`default: "full"`，与未指定模式时的启动默认（完全访问）一致。
 
+## 封装会话（`CODA_AGENT_POLICY=packaged`）
+
+宿主设 `CODA_AGENT_POLICY=packaged` 启动入口时（清单 `"packaged": true`），`agent/entry.mjs` 转到 `agent/packaged-entry.mjs`：会话跑在下一节的隔离运行时里，只支持 macOS。该变量未设或为空是普通会话（`agent/native-entry.mjs`）；设了别的值，入口往 stderr 写原因并以退出码 1 结束。封装与好友借用互斥：隔离入口 `core-isolated-entry.mjs` 带着这个变量同样拒绝启动。校验在 `agent/policy.mjs`。
+
+- **隔离**：原生 CLI 的 `HOME`、`CODEX_HOME`、临时目录和空工作区在插件状态目录的 `packaged/` 下，环境只有这几项与 `PATH`、`LANG` 和 `SSL_CERT_FILE`（不带 `CODA_*`），Seatbelt 封住用户目录、`~/.ssh`、Coda 状态与项目目录。本机 `~/.codex` 的 `config.toml`（含 `developer_instructions`、`mcp_servers`）、`AGENTS.md` 和 Skill 都读不到；线程的开发者指令只有 Coda 的会话指令（`systemPrompt`）。
+- **工具**：只有宿主在 `session/new`、`session/load` 的 `mcpServers` 里交来的 stdio 服务（如 `coda`），由入口在沙箱外按交来的命令启动，工具经线程的动态工具交给模型；原生 MCP 注册表为空，shell、`apply_patch`、看图、网页搜索、插件、子 Agent 等都关着。审批模式照常能切，但每轮都是只读沙箱、`approvalPolicy: never`，打不开原生工具。恢复会话时按宿主这次交来的工具重新核对：Codex 从记录里恢复出的旧工具，宿主这次没给的，调用一律回「工具未协商」。
+- **模型与账号**：选了模型服务（`codex.modelProviders`）时同隔离运行时，走所选的服务；没选时走 Codex 自己的模型，账号桥（`agent/packaged-auth.mjs`）把令牌交给沙箱里的 CLI：开了「多账号」或空间托管时是所选的账号，否则是本机 Codex 的登录（`CODEX_HOME` 或 `~/.codex` 的 `auth.json`，由 Codex 在那里续期）。`gpt-6.2-sol` 提供推理强度 `high` 与速度「加速」「超高速」（`priority`、`ultrafast`）。
+
 ## 好友借用隔离运行时（A1）
 
 A1 要求 Core 57，出借机须为支持 `sandbox-exec` 的 macOS。Codex 用锁定的 CLI 0.172.0 与 codex-acp 1.12.0 启动隔离会话。其他平台不发布这个隔离运行时，好友借用也不会回退到普通 Codex 会话。

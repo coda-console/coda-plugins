@@ -3,6 +3,10 @@ import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { readFrames } from '@coda-console/protocol/frames';
 import { FRAME_BYTES, openIsolated } from '../lib/isolated-session.mjs';
+import { agentPolicy } from './policy.mjs';
+
+try { agentPolicy(process.env, true); }
+catch (error) { process.stderr.write(`${error.message}\n`); process.exit(1); }
 
 const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback } = process.env;
 if (!directory || !callback) throw new Error('缺少 Core 隔离运行时环境');

@@ -28,8 +28,10 @@ function resumable(saved, specs) {
 }
 
 // Native MCP registration in 0.172.0 also exposes resource tools. Register the negotiated
-// tool schemas through app-server's dynamic tool API and leave its MCP registry empty.
-export function reverseTools(root, router) {
+// tool schemas through app-server's dynamic tool API and leave its MCP registry empty. A thread's calls are always checked
+// against the tools granted as it last opened or resumed; `refuseChanged` also refuses a resume whose grant no longer
+// holds what was saved.
+export function reverseTools(root, router, { refuseChanged = true } = {}) {
   const registered = new Map();
   const manifests = join(root, 'tool-manifests');
   mkdirSync(manifests, { recursive: true, mode: 0o700 });
@@ -87,7 +89,7 @@ export function reverseTools(root, router) {
   return {
     async thread(params, resume, request) {
       const { specs, calls } = await prepare();
-      if (resume) {
+      if (resume && refuseChanged) {
         // The CLI restores the dynamic schemas from its transcript on resume. Require the same
         // negotiated contract before reopening so revoked tools cannot reappear from that transcript.
         const saved = JSON.parse(readFileSync(join(manifests, params.threadId + '.json'), 'utf8'));

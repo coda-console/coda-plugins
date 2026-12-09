@@ -1,4 +1,4 @@
-// The account bridge: what codex-acp runs as its Codex (`CODEX_PATH`, set by entry.mjs) when the accounts are managed: 「多账号」
+// The account bridge: what codex-acp runs as its Codex (`CODEX_PATH`, set by native-entry.mjs) when the accounts are managed: 「多账号」
 // (the setting `codex.multipleAccounts`) or the space's hosting (`codex.accountHosting`, host or remote). Between codex-acp and the
 // real app-server, it signs the app-server in to the managed account chosen (the source), by handing it that account's tokens; they
 // stay on this private pipe, below ACP and the session's journal. The source is this machine's managed accounts (scripts/manager.mjs)
@@ -31,7 +31,7 @@ function hosted(env) {
   return { selected: () => asked(() => service.selected(), () => managed.selected()), tokens: (account, options) => asked(() => service.tokens(account, options), () => managed.tokens(account, options)),
     reportFault: info => service.reportFault(info), close() {} };
 }
-const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
+export const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
 // What a source gives for tokens: a lease (`{ tokens, generation, expiresAt }`), or the tokens alone.
 const leased = value => value?.tokens && typeof value.tokens === 'object' ? value : { tokens: value };
 // Whether two choices are the same account: its ID, and the instance of it (an account removed and signed in again is another).
@@ -52,10 +52,10 @@ function remoteHome(env) {
 
 class AccountError extends Error {}
 
-export function startAccountBridge({ env = process.env, source = sourceOf(env), strict = isRemoteMode(env), makeServer = options => new AppServer(options), input = process.stdin,
-  output = value => process.stdout.write(`${JSON.stringify(value)}\n`) } = {}) {
+// `home`: the Codex home a strict bridge runs its app-server in; a packaged session's sandboxed CLI has its own (packaged-auth.mjs).
+export function startAccountBridge({ env = process.env, source = sourceOf(env), strict = isRemoteMode(env), home = strict ? remoteHome(env) : null,
+  makeServer = options => new AppServer(options), input = process.stdin, output = value => process.stdout.write(`${JSON.stringify(value)}\n`) } = {}) {
   let initialized = false, initializeId, applied = null, appliedGeneration = null, accountId = null, problem = null, queue = Promise.resolve(), closing = false;
-  const home = strict ? remoteHome(env) : null;
   const failed = (account, error) => new AccountError(strict
     ? `没能从托管机取得所选的 Codex 账号${account ? ` ${account.name}` : ''}：${error?.message || '凭据不可用'}`
     : `没能换到所选的 Codex 账号${account ? ` ${account.name}` : ''}：${error?.message || '凭据不可用'}。去「资源」重新选择或登录`);

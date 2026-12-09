@@ -77,7 +77,8 @@ async function stopGroup(child) {
   }
 }
 
-export async function openIsolated(coda, { directory, signal, stop, forward }) {
+// `servers`: the names of the MCP servers a session open grants, served by `forward`; a friend's are what its project machine negotiated.
+export async function openIsolated(coda, { directory, signal, stop, forward, servers = params => params?._meta?.coda?.friendMcpNames }) {
   requireDarwin();
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const root = await realpath(directory), cwd = join(root, 'workspace');
@@ -120,7 +121,7 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
       throw invalid(-32602, 'Codex 会话标识无效');
     if (sessionOpen.has(method)) {
       names.clear();
-      for (const name of negotiate(params?._meta?.coda?.friendMcpNames)) names.add(name);
+      for (const name of negotiate(await servers(params))) names.add(name);
       value = { jsonrpc: '2.0', id, method, params: { cwd, mcpServers: [], sessionId: params?.sessionId,
         _meta: params?._meta?.['coda/sessionInstructions'] ? { 'coda/sessionInstructions': params._meta['coda/sessionInstructions'] } : undefined } };
     } else if (method === 'initialize') {

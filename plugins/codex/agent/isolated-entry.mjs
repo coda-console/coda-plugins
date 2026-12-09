@@ -1,8 +1,9 @@
-// Only the isolated runtime starts this adapter. Every startCodexConnection, including provider replacement,
-// launches the native CLI through the same Seatbelt profile and locked catalog.
+// Only the isolated runtime starts this adapter, for a friend's borrowing or a packaged session (packaged-entry.mjs). Every
+// startCodexConnection, including provider replacement, launches the native CLI through the same Seatbelt profile and locked catalog.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_MODEL, isolatedCatalog, isolatedConfig, nativeCodex, requireDarwin, sandboxCommand } from './isolated-config.mjs';
 import { reportedCodexFailures } from './errors.mjs';
 import { instructedCodexThreads } from './instructions.mjs';
@@ -10,9 +11,11 @@ import { manualCodexApproval } from './manual-mode.mjs';
 import { codexOptionsAsShown } from './options.mjs';
 import { reverseTools } from './isolated-tools.mjs';
 import { countedCodexUsage } from './usage.mjs';
+import { agentPolicy } from './policy.mjs';
 
 requireDarwin();
 const [root, router] = process.argv.slice(2);
+const packaged = agentPolicy(process.env) === 'packaged', host = { ...process.env };
 for (const name of ['home', 'tmp']) mkdirSync(join(root, name), { recursive: true, mode: 0o700 });
 delete process.env.CODA_PLUGIN_STATE;
 delete process.env.CODEX_PATH;
@@ -27,24 +30,30 @@ const entries = isolatedCatalog(discovered.map(model => model.model));
 writeFileSync(catalog, JSON.stringify(entries), { mode: 0o600 });
 const config = isolatedConfig(catalog);
 const first = services.services[0];
-const baseUrl = first?.url ?? 'https://api.openai.com/v1';
+// A packaged session with no model service chosen goes out on Codex's own provider, signed in to this machine's Codex
+// account: the account bridge hands the sandboxed CLI that account's tokens (packaged-auth.mjs).
+const signedIn = packaged && !first;
+const baseUrl = first?.url ?? (signedIn ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1');
 const token = first ? first.key : process.env.OPENAI_API_KEY;
 // The locked CLI binds the provider ID to the transcript. Route all approved services through
 // the same slot so provider replacement can resume it with exactly the same catalog.
 const slot = 'custom-gateway';
 const base = { name: first?.title ?? 'OpenAI', base_url: baseUrl, wire_api: 'responses', requires_openai_auth: false };
-const provider = { model_provider: slot, model_providers: { [slot]: base } };
+const provider = signedIn ? {} : { model_provider: slot, model_providers: { [slot]: base } };
 const plan = sandboxCommand({ executable: nativeCodex(), root, config: { ...config, ...provider, model: DEFAULT_MODEL },
   endpoints: [baseUrl, ...services.services.map(service => service.url)] });
 const defaultProvider = { ...base, ...(token && { http_headers: { Authorization: 'Bearer ' + token } }) };
 process.env.HOME = plan.env.HOME;
 process.env.CODEX_HOME = plan.env.CODEX_HOME;
 process.env.TMPDIR = plan.env.TMPDIR;
-process.env.CODEX_CONFIG = JSON.stringify({ ...config, ...provider, model_providers: { [slot]: defaultProvider } });
-process.env.MODEL_PROVIDER = slot;
+process.env.CODEX_CONFIG = JSON.stringify(signedIn ? config : { ...config, ...provider, model_providers: { [slot]: defaultProvider } });
+if (signedIn) delete process.env.MODEL_PROVIDER;
+else process.env.MODEL_PROVIDER = slot;
 
-export const isolatedLaunch = plan;
-export const isolatedTools = reverseTools(root, router);
+export const isolatedLaunch = signedIn ? { command: process.execPath, args: [fileURLToPath(new URL('./packaged-auth.mjs', import.meta.url))],
+  cwd: plan.cwd, env: { ...host, CODA_PACKAGED_LAUNCH: JSON.stringify(plan) } } : plan;
+// A friend's resumed session must keep every tool it was given; a packaged one is resumed with what the host gives now.
+export const isolatedTools = reverseTools(root, router, { refuseChanged: !packaged });
 const knownModels = new Set(entries.models.map(model => model.slug));
 export function lockedModel(model) {
   if (!knownModels.has(model)) throw new Error('模型不在隔离 Codex 目录中');
