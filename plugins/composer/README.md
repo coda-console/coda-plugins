@@ -90,6 +90,8 @@
 
 14.2.1 将清单 `engines.coda` 升至 `68`（对应实现 `fast-forward-repo` 的宿主 API Level），防止仍停留在 API Level 67 及更早版本的旧宿主自动升级本插件。流程逻辑不变。
 
+14.3.0 受管泳道（LaneBinding v1）由属主统一登记、回收（下文「受管泳道」）：需求交付与独立监督开发（`delivery` 为空、开了设备验收）每轮验收签发 `attemptId`，安装卡上勾「登记受管泳道」填 `preview-lane-open` 给的绑定，设备验收卡合一为带 `lane-entry-v1`、`lane-binding-v1` 字段的同一张卡；验收给了结论、带着绑定回去、换一轮、阶段结束、放弃与交付收尾时，由属主在后端项目上跑 `preview-lane-reclaim`，失败留在待回收台账，可重试或写明理由先保留。父交付管着成员的泳道时，成员自己的 `preview-lane-reclaim` 不再上卡、不再执行。没开泳道时卡片与路线不变。
+
 插件只返回补充，不改正文、附件、引用或输入框的执行者。多个模式的补充由 Coda 合并，`tell` 是字符串数组，按列表追加后随这条发送到每个收到它的会话；只要有一项 `divert: true` 就不发给默认去向，各模式追加的去向仍分别执行。
 
 | 模式 | 发出的一条的补充 |
@@ -620,6 +622,34 @@ composer 只读也只校验 `required`、`allowed`、`hooks` 三个键；别的�
 9. **收尾**：全部阶段完成后列出各仓 PR、实际合并提交、本机托管克隆的同步结果、合并后流程的结果与跳过原因；主 Agent 先在各成员「待交付」选「确认已合并」（`acknowledge-merged`）收尾，再做真实环境验证，用 `tell-session` 告知发起会话后结束。
 
 台账是 `$CODA_ARTIFACTS/deliver.json`（v2：`v`、`deliveryId`、`checkoutId`、`entryProjectId`、`revision`、`cursor`、`state`、`stages`、`members`、`optionMap`、`inputMap`、`approvals`，签署含规范化 `payload` 与 `payloadDigest`），每次以同目录临时文件、`fsync`、`rename` 原子写入；读到 v1 产物不升级成已批准，要求重新登记签署。
+
+## 受管泳道
+
+需要验收后端、或验收要用一套隔离环境时，主 Agent 在后端项目里开一条受管泳道（`preview-lane-open`，`managed=true`），把它给的 LaneBinding v1 交回流程登记。泳道的属主就是登记它的运行：需求交付（`deliver`）的属主是交付运行；独立监督开发（`inputs.delivery` 为空、开了设备验收的 `develop`）的属主是这次需求运行，`ownerRunId` 是它的 `run.id`。属主自己登记、自己回收；交付模式的 `develop` 不进验收段，不登记泳道。两边共用 `scripts/lanes.mjs`（绑定核对与登记、合一卡的字段、回收循环），台账的纯函数在 `scripts/deliver-lib.mjs`。
+
+**LaneBinding v1**：后端与客户端按同一份契约实现，不认识的键一律拒收。字段 `v`（1）；`ownerRunId`、`attemptId`、`backendProjectId`、`machine`（小写 UUID）；`backendCommit`（40 位小写十六进制）；`heads`（`[{ repo, commit }]`，仓库不重复）；`space`、`planDigest`（非空）；可选 `spaceName`、`network`、`host`。流程另外核对：
+
+- `ownerRunId` 是本运行，`attemptId` 是本轮签发的（旧一轮的不收）。
+- `backendProjectId` 是本运行能运行回收的项目：发起项目，或冻结环境里 entry、unique 映射的成员项目。独立 `develop` 每次进验收段前读一次会话的冻结环境（`session-environment-changes`），不是环境会话时只有本项目。
+- `heads` 里凡是要验收的仓库，commit 要一致：交付是当前阶段各成员的 head，独立 `develop` 是本仓库的 PR head。
+- 要发入场卡（「已装好」）时还要带 `spaceName` 与 `network`（客户端 `space.join` 三项必填）；只为回收而登记（回到登记、回到进行中）时不要求。
+
+不合格的回到安装卡写明原因，不登记。
+
+**签发与登记**：每次进入安装与设备验收段签发新的 `attemptId`（`randomUUID`）：交付在「整理要验收的版本」，独立 `develop` 在进段前的「签发验收轮次」，记在台账的 `attempt`（交付）或 `laneAttempt`（`develop.json` 的 `attempt` 已是交付模式 `memberReady` 的序号）。备注写错回到安装卡不换；验收不行、回到登记或进行中后再进段就是新一轮。安装卡写出 `ownerRunId`、`attemptId` 与指引：在本项目（或冻结环境的成员项目）调 `preview-lane-open`，传 `ownerRunId`、`requirement=<attemptId>`、`managed=true`，可选 `plan`（JSON）与 `heads`，`backendProjectId` 传 UUID。「已装好」和「回到登记 / 回到进行中」带同一个可选勾选项「登记受管泳道」（输入「受管泳道绑定」）：安装卡交主 Agent 答，卡片输入字段（`coda:field`）只许交给用户的任务，所以绑定走勾选项的输入。不需要泳道就不勾，卡面和原来一样；已开了泳道再回去也要勾上填绑定，流程登记后随即回收。同一份绑定重放不重复登记；换一轮登记时，原来 active 的泳道转为待回收。
+
+**合一的设备验收卡**：仍是交给用户的「设备验收」（通过 / 不行），用卡片字段（`coda:fields`）带上泳道。有 active 且合法的绑定时依次是 `lane-entry-v1`（`operations`，「进入验收」：`space.join { id, name, network }`、`machine.open { id }`）与 `lane-binding-v1`（`code`，规范化的绑定 JSON：键按字典序、无空白）；没有绑定时是空列表。不出现 `machine.open-view`，也不另发一张「验收完了」卡：用户点「进入验收」进泳道，验收完在本卡（或新版客户端的悬浮球上）给结论。不认识卡片字段的旧客户端照样看到正文与通过 / 不行，照常答复。
+
+**回收时机**：
+
+- 需求交付：设备验收「通过」（续接签署）或「不行」（续接收集）；带着绑定「回到登记」（续接收集）；换一轮登记；阶段结束（只收本阶段的，续接下一阶段的验收、签署或依赖发布）；「放弃」（续接已放弃）；交付收尾（收其余全部，续接交付结果）。
+- 独立监督开发：设备验收「通过」（续接「告诉主 Agent 验收通过」与合并前检查）或「不行」（续接需求进行中）；安装卡带着绑定「回到进行中」（续接需求进行中）；换一轮登记；「需求进行中」或「需求已暂停」选「放弃」（先回收，再续接放弃后的流程）。
+
+回收点先把泳道转为待回收、记下续接点，出验收段（放开设备与组）进回收循环：逐条在泳道的 `backendProjectId`、`backendCommit` 上 `run-workflows`（`hook=merged`、`only=["preview-lane-reclaim"]`、`inputs={ host?, run: attemptId, ownerRunId, strict: true }`），挂出错边界。成功以回收子运行的输出为准：`instanceReclaimed` 为真才算收了，`spaceDeleted`、`spaceDeletionPending` 照实记，待删不算已删。收完按续接点回到原路线。台账里没有泳道时不经过循环，路线与卡片不变。
+
+**待回收台账与重试**：泳道记在属主台账（`deliver.json` 或 `develop.json`）的 `lanes`，状态 `active`、`reclaim-pending`、`reclaimed`、`reconcile`。回收运行失败、读不到子运行、子运行没报告实例已回收，都按失败记（次数加一，记下原因与回收运行；同一次失败重放只记一次），仍是待回收，绝不静默标成已收；交主 Agent「泳道回收失败」：处理后选「重试」再收一次，或写明理由「先保留待回收」，本轮跳过它续接原路线，下一个回收点再试。绑定缺失或不合法的泳道标 `reconcile` 交人工，绝不按猜出来的 ID 去删。交付结果列出没收完、待对账与空间待删除的泳道；独立 `develop` 从头重跑时保留登记过的泳道。
+
+**父管理泳道剔除成员重复回收**：需求交付的台账为成员所在阶段登记过泳道时，由交付统一回收：该成员（`develop`）的 `preview-lane-reclaim` 不上批准卡、不进映射、不注入成员运行 ID、不执行（已签署的旧选择记为「由交付统一回收」跳过），成员的其余合并后流程照常；没登记泳道的旧台账行为不变。
 
 测试在 `test/plugins/composer/`，用临时目录与假的 coda-agent、coda、gh、npm 验证，不发真实 PR 或部署。网关条件用同版本 FEEL 求值真实 BPMN（脚本输出先照引擎把 `"true"` / `"false"` 转为布尔值），覆盖块不开 PR、squash 成一个提交与以合并提交快进合进需求分支、试合并冲突、重跑不重复合入、放弃以出错结束，需求运行的建需求分支与沿用、进行中的三种答复、PR 正文、检查复用、整体评审评不评与去向、提交验收的顺序、自动合并、各处失败回到进行中与合并方式，另有一个假宿主照流程定义从开始走到合并（脚本真跑，人工任务按引擎展开文字后作答）；check 包仅校验流程方言，这些测试不运行完整 BPMN 引擎。需求交付的环境改动清单与勾选项直接用协议包的 `environmentChangesProblem`、`optionsProblem`，测试核对插件目录能自己解析它。设备验收段测试覆盖有无设备时的分流、占用范围、退出和重入路径。
 委派文案的基础采用 [oh-my-claudecode 的委派规则](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/82602887b71a3984e040fac2839ec8d27a7c67b6/docs/CLAUDE.md#L16)，适配 Coda 开发流程与只读 spawn。版权与 MIT 许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

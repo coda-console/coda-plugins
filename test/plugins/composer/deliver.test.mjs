@@ -982,8 +982,11 @@ test('安装卡：每进一次签发新的 attemptId；「登记受管泳道」�
   assert.equal(f.ledger().lanes.length, 1, '不重复登记');
   // 没勾「登记受管泳道」时填了也不读：和原来一样。
   const next = f.run('acceptance-heads').outputs.attempt;
-  assert.equal(f.answer('preview', { choice: 'installed', note: NOTE, options: { lane: false }, inputs: { laneBinding: JSON.stringify(bound(next)) } }).route, 'device');
+  const unticked = f.answer('preview', { choice: 'installed', note: NOTE, options: { lane: false }, inputs: { laneBinding: JSON.stringify(bound(next)) } });
+  assert.equal(unticked.route, 'device');
   assert.equal(f.ledger().lanes.length, 1);
+  // 新一轮没登记：上一轮还 active 的泳道不上设备验收卡，留在台账等回收。
+  assert.deepEqual([unticked.fields, unticked.laneNote, f.ledger().lanes[0].state], ['[]', '', 'active']);
 });
 
 test('合一的设备验收卡：有 active 绑定时 fields 依次是「进入验收」（只有 space.join 带齐 id、name、network，与 machine.open）与规范化的绑定，过协议 fieldsProblem；没有绑定是空列表', t => {

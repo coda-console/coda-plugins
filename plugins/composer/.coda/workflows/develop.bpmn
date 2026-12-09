@@ -128,6 +128,8 @@
     <sequenceFlow id="piece-dispatched" sourceRef="piece-dispatch" targetRef="piece" />
     <sequenceFlow id="progress-pause" sourceRef="after-progress" targetRef="paused"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "pause"</conditionExpression></sequenceFlow>
     <sequenceFlow id="progress-abandon" sourceRef="after-progress" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "abandon"</conditionExpression></sequenceFlow>
+    <!-- 放弃时还有登记过的受管泳道：先进回收循环，收完再续接放弃后的流程。 -->
+    <sequenceFlow id="progress-lanes" sourceRef="after-progress" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "lanes"</conditionExpression></sequenceFlow>
     <!-- 派块：调用块（piece），是本运行的子运行（取消需求运行时一起停，运行页「调用的流程」列出每一块），它的人工任务照旧交给发起需求运行的会话。
          人选默认取开工值，备注里换了的由答复里的标量拼成 agent 对象（参数保留表达式的类型，对象原样传给 agent 参数）。
          一次一块，结束后回到「需求进行中」：合进了带上提交和块的运行，没正常结束（失败、被取消、主 Agent 在块里放弃）带着原因，合入状态待主 Agent 核实。 -->
@@ -182,6 +184,7 @@
     <sequenceFlow id="paused-route" sourceRef="paused-result" targetRef="after-paused" />
     <exclusiveGateway id="after-paused" name="继续还是放弃" default="paused-continue" />
     <sequenceFlow id="paused-abandon" sourceRef="after-paused" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=paused-result.route = "abandon"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="paused-lanes" sourceRef="after-paused" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=paused-result.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="paused-continue" sourceRef="after-paused" targetRef="resume" />
     <!-- 放弃（需求进行中选「放弃」、暂停后选「放弃」）先运行加入挂点 abandoned 的流程，再结束：项目在这里收回这个需求占着的东西。
          不写 only：加入者全跑，不出卡；不写 commit：放弃时没有合并提交，用本次运行的提交；不挂出错边界：失败就让运行失败，和 merged 一致。
@@ -379,8 +382,19 @@ PR：{{pr.url}}
     <sequenceFlow id="review-continue" sourceRef="after-review" targetRef="overall" />
 
     <exclusiveGateway id="acceptance-choice" name="是否设备验收" default="acceptance-skip" />
-    <sequenceFlow id="acceptance-needed" sourceRef="acceptance-choice" targetRef="acceptance"><conditionExpression xsi:type="tFormalExpression">=inputs.devices and inputs.delivery = ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="acceptance-needed" sourceRef="acceptance-choice" targetRef="lane-scope"><conditionExpression xsi:type="tFormalExpression">=inputs.devices and inputs.delivery = ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="acceptance-skip" sourceRef="acceptance-choice" targetRef="premerge" />
+    <!-- 每次进入安装与设备验收段之前签发新一轮的 attemptId（受管泳道用，安装卡上写出）：先读会话的冻结环境，环境里 entry、unique 映射的成员项目也能开受管泳道；
+         不是环境会话（动作失败）只有本项目。备注写错回到安装卡不经过这里，attemptId 不变。 -->
+    <serviceTask id="lane-scope" name="读取环境改动" coda:action="session-environment-changes" />
+    <boundaryEvent id="lane-scope-plain" attachedToRef="lane-scope"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="lane-scope-plain-flow" sourceRef="lane-scope-plain" targetRef="lane-attempt" />
+    <sequenceFlow id="lane-scope-done" sourceRef="lane-scope" targetRef="lane-attempt" />
+    <scriptTask id="lane-attempt" name="签发验收轮次" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="SNAPSHOT" value="=lane-scope.snapshot" /><coda:output name="attempt" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-attempt</script>
+    </scriptTask>
+    <sequenceFlow id="lane-attempt-enter" sourceRef="lane-attempt" targetRef="acceptance" />
     <subProcess id="acceptance" name="安装与设备验收" coda:optional="true">
       <startEvent id="acceptance-start" />
       <sequenceFlow id="acceptance-enter" sourceRef="acceptance-start" targetRef="hold-choice" />
@@ -431,21 +445,33 @@ PR：{{pr.url}}
 {{if inputs.device = "" then "" else "发起 ios-preview-install 时还要传 device=\"" + inputs.device + "\"。安装运行会借本段占着的设备，不另排队。"}}
 {{if inputs.device = "" then "" else "你发起的运行如果要用设备之外的组、而本段没占着它，会在占着设备时去排队，可能和别的需求互相等住；只有验收期间要独占的共享环境组（比如需求分支专用的后端部署组）才有这个风险，这样的组要在开工时填进「验收时占用」；host 这类构建名额组不要填。"}}
 {{if inputs.hold = "" then "" else "本段还占着组 " + inputs.hold + "：你在这张任务里发起、要用这个组的运行借用它，不另排队；别的要用这个组的运行，按这个组的名额排队。"}}
+本轮：ownerRunId={{run.id}}，attemptId={{lane-attempt.attempt}}。
+要验收后端或需要泳道时：在本项目（或冻结环境里的成员项目）调 preview-lane-open，传 ownerRunId={{run.id}}、requirement={{lane-attempt.attempt}}、managed=true，可选 plan（JSON）和 heads（本仓库写 {{pr.head}}），backendProjectId 传后端项目的 UUID，不能用默认名；拿到受管就绪绑定（LaneBinding v1 JSON）后，答「已装好」时勾上「登记受管泳道」，把绑定原样填进它的「受管泳道绑定」，流程核对属主、本轮 attemptId、项目与 head 后登记，由本运行按时回收。绑定须带 spaceName 与 network（客户端加入空间要这三项）。不需要泳道就不勾，卡面和原来一样。
+已开泳道再回到进行中时必须填绑定：选「回到进行中」也勾上「登记受管泳道」填进去，流程登记后随即回收这条泳道。
+不会再另发一张「验收完了」卡：用户在合一的「设备验收」卡上点「进入验收」进泳道、给结论。
 需要先修改时选「回到进行中」，备注必填，说明待处理问题；回到「需求进行中」后派一块修好再提交验收。</documentation>
         <extensionElements>
-          <coda:choice id="installed" name="已装好" primary="true" />
-          <coda:choice id="progress" name="回到进行中" />
+          <!-- 绑定是两个选项上可选勾选项带的文字输入：任务交主 Agent 答，卡片输入字段（coda:field）只许交给用户的任务。 -->
+          <coda:choice id="installed" name="已装好" primary="true">
+            <coda:optionList value='=[{id: "lane", name: "登记受管泳道", detail: "要验收后端或需要泳道时勾上，填 preview-lane-open 给的受管就绪绑定", inputs: [{id: "laneBinding", label: "受管泳道绑定（LaneBinding v1 JSON）"}]}]' />
+          </coda:choice>
+          <coda:choice id="progress" name="回到进行中">
+            <coda:optionList value='=[{id: "lane", name: "登记受管泳道", detail: "要验收后端或需要泳道时勾上，填 preview-lane-open 给的受管就绪绑定", inputs: [{id: "laneBinding", label: "受管泳道绑定（LaneBinding v1 JSON）"}]}]' />
+          </coda:choice>
         </extensionElements>
       </userTask>
       <sequenceFlow id="preview-result-flow" sourceRef="preview" targetRef="preview-result" />
       <scriptTask id="preview-result" name="读取安装意见" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-        <extensionElements><coda:env name="PREVIEW" value="=preview" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
+        <extensionElements>
+          <coda:env name="PREVIEW" value="=preview" /><coda:output name="route" /><coda:output name="feedback" /><coda:output name="fields" /><coda:output name="laneNote" />
+        </extensionElements>
         <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" preview</script>
       </scriptTask>
       <sequenceFlow id="preview-route" sourceRef="preview-result" targetRef="after-preview" />
       <exclusiveGateway id="after-preview" name="安装结论" default="preview-device" />
       <sequenceFlow id="preview-note" sourceRef="after-preview" targetRef="preview"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "preview"</conditionExpression></sequenceFlow>
       <sequenceFlow id="preview-progress" sourceRef="after-preview" targetRef="acceptance-return"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "progress"</conditionExpression></sequenceFlow>
+      <sequenceFlow id="preview-lanes" sourceRef="after-preview" targetRef="acceptance-lanes"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "lanes"</conditionExpression></sequenceFlow>
       <sequenceFlow id="preview-device" sourceRef="after-preview" targetRef="device" />
       <userTask id="device" name="设备验收" coda:assignee="user" coda:noteLabel="验收意见">
         <documentation>需求：{{req.title}}
@@ -454,8 +480,12 @@ PR：{{pr.url}}
 {{if device-result.feedback = null then "" else device-result.feedback}}
 {{if inputs.device = "" then "" else "验收期间设备 " + inputs.device + " 一直被本段占着。"}}
 {{if inputs.hold = "" then "" else "验收期间组 " + inputs.hold + " 也一直被本段占着。"}}
-请在设备上验收。选「不行」时建议写具体意见或附上截图（不强制），交回主 Agent，回到需求进行中。</documentation>
-        <extensionElements><coda:choice id="yes" name="通过" primary="true" /><coda:choice id="no" name="不行" /></extensionElements>
+请在设备上验收。选「不行」时建议写具体意见或附上截图（不强制），交回主 Agent，回到需求进行中。
+{{preview-result.laneNote}}</documentation>
+        <extensionElements>
+          <coda:fields value="=preview-result.fields" />
+          <coda:choice id="yes" name="通过" primary="true" /><coda:choice id="no" name="不行" />
+        </extensionElements>
       </userTask>
       <sequenceFlow id="device-result-flow" sourceRef="device" targetRef="device-result" />
       <scriptTask id="device-result" name="读取验收意见" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
@@ -466,14 +496,78 @@ PR：{{pr.url}}
       <exclusiveGateway id="after-device" name="验收结论" default="device-passed" />
       <sequenceFlow id="device-note" sourceRef="after-device" targetRef="device"><conditionExpression xsi:type="tFormalExpression">=device-result.route = "device"</conditionExpression></sequenceFlow>
       <sequenceFlow id="device-progress" sourceRef="after-device" targetRef="acceptance-return"><conditionExpression xsi:type="tFormalExpression">=device-result.route = "progress"</conditionExpression></sequenceFlow>
+      <sequenceFlow id="device-lanes" sourceRef="after-device" targetRef="acceptance-lanes"><conditionExpression xsi:type="tFormalExpression">=device-result.route = "lanes"</conditionExpression></sequenceFlow>
       <sequenceFlow id="device-passed" sourceRef="after-device" targetRef="acceptance-passed" />
       <endEvent id="acceptance-return"><extensionElements><coda:output name="route" value="return" /></extensionElements></endEvent>
       <endEvent id="acceptance-passed"><extensionElements><coda:output name="route" value="passed" /></extensionElements></endEvent>
+      <!-- 验收有了结论、或开了泳道又回到进行中，有泳道要回收：先出验收段（放开设备与组）进回收循环，续接点记在 develop.json 里。 -->
+      <endEvent id="acceptance-lanes"><extensionElements><coda:output name="route" value="lanes" /></extensionElements></endEvent>
     </subProcess>
     <sequenceFlow id="acceptance-finished" sourceRef="acceptance" targetRef="acceptance-route" />
     <exclusiveGateway id="acceptance-route" name="验收段结论" default="acceptance-continue" />
     <sequenceFlow id="acceptance-back" sourceRef="acceptance-route" targetRef="resume"><conditionExpression xsi:type="tFormalExpression">=acceptance.route = "return"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="acceptance-lanes-flow" sourceRef="acceptance-route" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=acceptance.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="acceptance-continue" sourceRef="acceptance-route" targetRef="tell-device" />
+
+    <!-- 受管泳道的回收循环（同需求交付）：设备验收给了结论、带着绑定回到进行中、放弃时，脚本把泳道转为待回收、记下续接点再进来。
+         逐条在泳道的后端项目、提交上跑 preview-lane-reclaim（run 是 attemptId、ownerRunId 是本运行、strict）；成功照实记下实例与空间的回收结果，
+         失败记一次失败（仍待回收）交主 Agent 重试或写明理由先保留；没有要收的就按续接点回到原路线。没登记过泳道时不经过这里。 -->
+    <scriptTask id="lane-next" name="下一条要回收的泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements>
+        <coda:output name="route" /><coda:output name="attempt" /><coda:output name="project" /><coda:output name="commit" /><coda:output name="inputs" />
+      </extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-next</script>
+    </scriptTask>
+    <sequenceFlow id="lane-next-route" sourceRef="lane-next" targetRef="lane-gate" />
+    <exclusiveGateway id="lane-gate" name="还有要回收的泳道吗" default="lane-reclaim-flow" />
+    <sequenceFlow id="lane-passed" sourceRef="lane-gate" targetRef="tell-device"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "passed"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-progress" sourceRef="lane-gate" targetRef="resume"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "progress"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-abandon" sourceRef="lane-gate" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "abandon"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-reclaim-flow" sourceRef="lane-gate" targetRef="lane-reclaim" />
+    <serviceTask id="lane-reclaim" name="回收泳道" coda:action="run-workflows">
+      <extensionElements>
+        <coda:param name="project" value="=lane-next.project" /><coda:param name="commit" value="=lane-next.commit" /><coda:param name="hook" value="merged" />
+        <coda:param name="only" value='["preview-lane-reclaim"]' /><coda:param name="inputs" value="=lane-next.inputs" />
+      </extensionElements>
+    </serviceTask>
+    <boundaryEvent id="lane-broke" attachedToRef="lane-reclaim"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="lane-broke-error" sourceRef="lane-broke" targetRef="lane-error" />
+    <sequenceFlow id="lane-reclaim-done" sourceRef="lane-reclaim" targetRef="lane-done" />
+    <scriptTask id="lane-done" name="记下回收结果" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
+      <extensionElements><coda:env name="ATTEMPT" value="=lane-next.attempt" /><coda:env name="RUNS" value="=lane-reclaim.runs" /><coda:output name="route" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-done</script>
+    </scriptTask>
+    <sequenceFlow id="lane-done-route" sourceRef="lane-done" targetRef="lane-done-gate" />
+    <exclusiveGateway id="lane-done-gate" name="回收成功了吗" default="lane-done-next" />
+    <sequenceFlow id="lane-done-failed" sourceRef="lane-done-gate" targetRef="lane-ask"><conditionExpression xsi:type="tFormalExpression">=lane-done.route = "failed"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-done-next" sourceRef="lane-done-gate" targetRef="lane-next" />
+    <scriptTask id="lane-error" name="记下回收失败" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
+      <extensionElements><coda:env name="ATTEMPT" value="=lane-next.attempt" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-error</script>
+    </scriptTask>
+    <sequenceFlow id="lane-error-ask" sourceRef="lane-error" targetRef="lane-ask" />
+    <scriptTask id="lane-ask" name="整理回收失败" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="ATTEMPT" value="=lane-next.attempt" /><coda:output name="body" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-ask</script>
+    </scriptTask>
+    <sequenceFlow id="lane-ask-stuck" sourceRef="lane-ask" targetRef="lane-stuck" />
+    <userTask id="lane-stuck" name="泳道回收失败" coda:noteLabel="先保留的理由">
+      <documentation>需求：{{req.title}}
+{{lane-ask.body}}
+主 Agent：看回收运行的失败原因，处理后选「重试」再回收一次；暂时收不了就选「先保留待回收」，备注写理由：本轮跳过它、继续原来的路线，下一个回收点（再次给出设备验收结论、换一轮登记、放弃）会再试。
+{{if lane-stuck-result.feedback = null then "" else lane-stuck-result.feedback}}</documentation>
+      <extensionElements><coda:choice id="retry" name="重试" primary="true" /><coda:choice id="keep" name="先保留待回收" note="required" /></extensionElements>
+    </userTask>
+    <sequenceFlow id="lane-stuck-result-flow" sourceRef="lane-stuck" targetRef="lane-stuck-result" />
+    <scriptTask id="lane-stuck-result" name="记下回收失败的处理" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="RESPONSE" value="=lane-stuck" /><coda:env name="ATTEMPT" value="=lane-next.attempt" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" lane-stuck</script>
+    </scriptTask>
+    <sequenceFlow id="lane-stuck-route" sourceRef="lane-stuck-result" targetRef="after-lane-stuck" />
+    <exclusiveGateway id="after-lane-stuck" name="处理结论" default="lane-stuck-next" />
+    <sequenceFlow id="lane-stuck-again" sourceRef="after-lane-stuck" targetRef="lane-stuck"><conditionExpression xsi:type="tFormalExpression">=lane-stuck-result.route = "stuck"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-stuck-next" sourceRef="after-lane-stuck" targetRef="lane-next" />
+
     <serviceTask id="tell-device" name="告诉主 Agent 验收通过" coda:action="tell-session">
       <extensionElements>
         <coda:param name="key" value='=run.id + ":device:" + pr.head' />

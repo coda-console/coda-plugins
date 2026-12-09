@@ -54,20 +54,22 @@ for (const name of ['develop', 'deliver']) {
     assert.equal(route('device-result'), 'after-device');
     const back = name === 'develop' ? 'progress' : 'collect';
     for (const [gateway, result, outcomes] of [
-      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device' }],
-      ['after-device', 'device-result', { device: 'device', [back]: 'acceptance-return', passed: 'acceptance-passed' }],
+      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device', lanes: 'acceptance-lanes' }],
+      ['after-device', 'device-result', { device: 'device', [back]: 'acceptance-return', passed: 'acceptance-passed', lanes: 'acceptance-lanes' }],
     ]) for (const [value, expected] of Object.entries(outcomes)) {
       assert.equal(route(gateway, { [result]: { route: value } }), expected);
     }
-    for (const outcome of ['return', 'passed']) {
+    // 有受管泳道要回收：先出段（放开设备）进回收循环。
+    for (const outcome of ['return', 'passed', 'lanes']) {
       const end = nodes[`acceptance-${outcome}`];
       assert.equal(end.$type, 'bpmn:EndEvent');
       assert.deepEqual(values(end).map(v => [v.name, v.value]), [['route', outcome]]);
-      assert.equal(route('acceptance-route', { acceptance: { route: outcome } }),
-        outcome === 'return' ? (name === 'develop' ? 'resume' : 'context') : (name === 'develop' ? 'tell-device' : 'sign-next'));
+      assert.equal(route('acceptance-route', { acceptance: { route: outcome } }), outcome === 'lanes' ? 'lane-next'
+        : outcome === 'return' ? (name === 'develop' ? 'resume' : 'context') : (name === 'develop' ? 'tell-device' : 'sign-next'));
     }
     assert.equal(route('acceptance'), 'acceptance-route');
-    const entry = name === 'develop' ? 'acceptance-needed' : 'acceptance-heads-enter';
+    // develop 进段前先签发本轮 attemptId（lane-attempt），deliver 在 acceptance-heads 里签发。
+    const entry = name === 'develop' ? 'lane-attempt-enter' : 'acceptance-heads-enter';
     assert.equal(nodes[entry].targetRef, segment, '每轮重新进入段并走占用网关');
     for (const device of ['', 'duo-testbed']) {
       const context = { inputs: { device } };

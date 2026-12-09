@@ -1,10 +1,13 @@
 // 需求运行（README.md「监督开发」）：一个需求一条需求分支 req/<运行 ID>，主 Agent 在「需求进行中」派块（piece，本运行调用的子运行）往里提改动，提交验收后需求分支开 PR 进目标分支。
 // 每步的工作区都会回收；反馈与汇报暂存在本次运行的产物里。进度以 GitHub 为准：需求分支、已合并的块和需求分支进目标分支的 PR，从头重跑也接得上。
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
+import { environmentChangesProblem, environmentProjects, saveAtomic } from './deliver-lib.mjs';
+import { deviceCard, enterLanes, laneRefusal, laneStep, registerAnswer } from './lanes.mjs';
 import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
@@ -60,13 +63,13 @@ if (action === 'branch') {
     git('push', 'origin', `FETCH_HEAD:refs/heads/${branch}`);
   }
   // 块的合入结果（含带问题放行）是合进需求分支的事实，从头重跑也留着：按需求分支上还在的提交再认。
-  // 待复核的必须修、没收到回执的跟上目标分支的块，同块回执一样是这条需求分支上的事实，从头重跑也留着。
-  const old = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {}, { pushed, lead, sources, leadChangesRequested, pieceResults, lostSyncs } = old;
+  // 待复核的必须修、没收到回执的跟上目标分支的块，同块回执一样是这条需求分支上的事实，从头重跑也留着；登记过的受管泳道（及台账属主）还要回收，也留着。
+  const old = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {}, { pushed, lead, sources, leadChangesRequested, pieceResults, lostSyncs, lanes, ownerRunId } = old;
   const pendingMust = pendingMustOf(old);
-  writeFileSync(statePath, JSON.stringify({ title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed }, ...pieceResults && { pieceResults },
-    ...pendingMust && { pendingMust }, ...lostSyncs && { lostSyncs },
+  saveAtomic(statePath, { title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed }, ...pieceResults && { pieceResults },
+    ...pendingMust && { pendingMust }, ...lostSyncs && { lostSyncs }, ...lanes && { lanes, ownerRunId },
     ...configuredLead && { lead: lead ?? { threadId: env.CODA_THREAD_ID, selection: JSON.parse(env.LEAD_SESSION || 'null'), impl: env.LEAD_AGENT_IMPL || null },
-      sources: sources ?? {}, leadChangesRequested } }));
+      sources: sources ?? {}, leadChangesRequested } });
   for (const [name, value] of Object.entries({ title: env.TITLE, goal: env.GOAL, base, branch })) output(name, value);
   process.exit(0);
 }
@@ -76,7 +79,8 @@ const direct = !contracted && Boolean(state.lead);
 // 监督开发（非契约）的每个版本都记目标分支与提交：门禁前后、交付、合并前核对，变了就作废这一轮的检查与评审。
 // 契约流程的有些步骤没传 CONTRACT，所以开 PR 之后以状态里有没有记下目标分支的提交为准（契约模式的 pr 不记）。
 const tracked = !contracted && (action === 'pr' || state.baseCommit !== undefined);
-const save = () => writeFileSync(statePath, JSON.stringify(state));
+// develop.json 原子写（同目录临时文件、fsync、rename）：中途崩溃留下的要么是旧状态、要么是新状态，不会是写了一半的。
+const save = () => saveAtomic(statePath, state);
 // 回到「需求进行中」的原因，主 Agent 答复后清掉。
 const back = reason => { state.feedback = reason; save(); };
 
@@ -280,6 +284,25 @@ const pieceOf = (choice, note) => {
   return { roles, title, task, sync: false };
 };
 
+// —— 受管泳道（独立监督开发，lanes.mjs）：台账在 develop.json 的 lanes，属主 ownerRunId 是本运行，本轮是 laneAttempt ——
+// state.attempt 已是交付模式 memberReady 的序号，本轮另记在 laneAttempt { id, stageId, issuedAt, projects }。泳道都登记在同一个「阶段」上：换一轮登记时旧的转待回收。
+const LANE_STAGE = 'acceptance';
+// 回收点（设备验收给了结论、带着绑定回到进行中、放弃）：放开全部泳道，有要回收的就记下续接点 resume、落盘，返回 lanes 让流程先进回收循环；没有泳道照原路线 resume。
+const proceed = (resume, reason) => {
+  const lanes = enterLanes(state, resume, { reason });
+  if (lanes) save();
+  return lanes ? 'lanes' : resume;
+};
+// 安装卡答复里的绑定：属主是本运行、attemptId 是本轮签发的，绑定 heads 里本仓库的 commit 要是 PR 的 head，后端项目是本运行能运行回收的（本轮记下的 projects）；
+// 「已装好」（entry）还要带 spaceName 与 network。返回拒收的原因，没勾（不读 PR）或登记了是 null。
+const laneAnswer = (answer, entry) => {
+  if (answer.options?.lane !== true) return null;
+  const url = parsePrUrl(state.pr);
+  return registerAnswer(state, answer, LANE_STAGE, { who: '本运行', owner: env.GITHUB_RUN_ID, attemptId: state.laneAttempt?.id, entry,
+    heads: [{ repo: `${url.host}/${url.repo}`, commit: state.head }], headName: 'PR 的 head', mayRun: id => state.laneAttempt?.projects.includes(id),
+    scope: '只有本项目或冻结环境里的成员项目能开受管泳道' });
+};
+
 switch (action) {
   case 'resume':
     output('reason', state.feedback);
@@ -295,7 +318,8 @@ switch (action) {
       save();
     }
     output('feedback', missing || '');
-    output('route', missing ? 'progress' : piece.title ? 'piece' : choice);
+    // 放弃：先回收登记过的受管泳道，再续接放弃后的流程。
+    output('route', missing ? 'progress' : piece.title ? 'piece' : choice === 'abandon' ? proceed('abandon', '放弃需求') : choice);
     // 派块的参数都是标量：角色写空是用开工值，「无」是不用，否则是 Agent 实例引用与没写就空的模型、强度、模式。
     output('title', piece.title ?? '');
     output('task', piece.task ?? '');
@@ -343,7 +367,7 @@ switch (action) {
   case 'paused': {
     const { choice, note = '' } = JSON.parse(env.PAUSED);
     if (choice === 'continue') back(`用户在「需求已暂停」选了继续。${note.trim() ? `\n用户的话：\n${note}` : ''}`);
-    output('route', choice);
+    output('route', choice === 'abandon' ? proceed('abandon', '放弃需求') : choice);
     break;
   }
   // 开或更新需求分支进目标分支的 PR：汇报、合进需求分支的块、改动区域。已开着的 PR 从 GitHub 找，不靠运行暂存。
@@ -612,12 +636,36 @@ switch (action) {
     output('route', choice);
     break;
   }
+  // 每进一次安装与设备验收段签发新一轮的 attemptId，开受管泳道时用它；记下本轮能开受管泳道（运行回收）的项目：本项目，环境会话里另有冻结环境 entry、unique 映射的成员项目
+  // （SNAPSHOT 是最近一次读到的环境改动；不是环境会话、读不到或不合规范时只有本项目）。
+  case 'lane-attempt': {
+    const snapshot = JSON.parse(env.SNAPSHOT || 'null'), { project } = self('run', { run: env.GITHUB_RUN_ID });
+    const members = snapshot && !environmentChangesProblem(snapshot) ? environmentProjects(snapshot) : [];
+    state.ownerRunId = env.GITHUB_RUN_ID;
+    state.laneAttempt = { id: randomUUID(), stageId: LANE_STAGE, issuedAt: new Date().toISOString(), projects: [...new Set([project, ...members])] };
+    save();
+    output('attempt', state.laneAttempt.id);
+    break;
+  }
+  // 安装结果：勾了「登记受管泳道」的绑定核对后登记，不合格回到本卡写明原因、不登记。已装好给出合一设备验收卡的字段；
+  // 带着绑定回到进行中（只为回收而登记，不要求 spaceName、network）先回收再续接进行中。
   case 'preview': {
-    const { choice, note = '' } = JSON.parse(env.PREVIEW);
-    const missing = choice === 'progress' && !note.trim();
-    if (choice === 'progress' && !missing) back(`安装预览版需处理：\n${note}`);
-    output('feedback', missing ? '回到进行中必须在备注中写具体意见。' : '');
-    output('route', missing ? 'preview' : choice === 'progress' ? 'progress' : 'device');
+    const answer = JSON.parse(env.PREVIEW), { choice, note = '' } = answer;
+    if (choice === 'progress' && !note.trim()) { output('feedback', '回到进行中必须在备注中写具体意见。'); output('route', 'preview'); break; }
+    const refused = laneAnswer(answer, choice === 'installed');
+    if (refused) { output('feedback', laneRefusal(refused)); output('route', 'preview'); break; }
+    output('feedback', '');
+    if (choice === 'progress') {
+      back(`安装预览版需处理：\n${note}`);
+      output('route', proceed('progress', '回到进行中'));
+      break;
+    }
+    save();
+    const card = deviceCard(state, state.laneAttempt?.id);
+    if (card.problem) stop(`设备验收卡的字段不合规范：${card.problem}`);
+    output('fields', card.fields);
+    output('laneNote', card.note);
+    output('route', 'device');
     break;
   }
   case 'device': {
@@ -627,9 +675,14 @@ switch (action) {
     const body = [note.trim() && note, files].filter(Boolean).join('\n');
     if (choice === 'no') back(body ? `设备验收不通过：\n${body}` : '设备验收不通过。');
     output('feedback', '');
-    output('route', choice === 'no' ? 'progress' : 'passed');
+    // 验收给了结论，泳道就交回收：有要回收的先出验收段进回收循环，再续接合并前检查（通过）或进行中（不行）。
+    output('route', choice === 'no' ? proceed('progress', '设备验收不行') : proceed('passed', '设备验收通过'));
     break;
   }
+  // 回收循环（lanes.mjs）：逐条在泳道的后端项目上跑 preview-lane-reclaim，失败交主 Agent 重试或先保留；没有了就续接记下的路线。
+  case 'lane-next': case 'lane-done': case 'lane-error': case 'lane-ask': case 'lane-stuck':
+    laneStep(action, state, { save, output, where: () => '' });
+    break;
   // 交付：门禁都过了，版本（目标分支、PR 的提交）没变、也没有别的运行跟着这个 PR 才交出 memberReady；变了作废这一版、回到进行中。
   // 合并由交付做，本运行不写合并：memberReady 里的 head 就是交付批准、合并的那个提交。
   case 'ready': {

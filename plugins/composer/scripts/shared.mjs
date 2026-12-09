@@ -13,6 +13,16 @@ export const command = (bin, args, env = process.env) => {
   if (result.status !== 0) process.exit(result.status ?? 1);
   return result.stdout.trim();
 };
+// 经 coda self 问宿主（插件模块 main.mjs 回答的只读运行记录），问不到时返回 null（由调用方当作没能确认），不让这一步失败。
+export const trySelf = (name, input) => {
+  const done = spawnSync('coda', ['self', name, JSON.stringify(input)], { encoding: 'utf8' });
+  try { return done.status === 0 ? JSON.parse(done.stdout) : null; } catch { return null; }
+};
+// 运行 run 里节点 node 最新实例的失败原因与它调用的子运行；读不到时 error 为空。
+export const lastFailure = (run, node) => {
+  const instance = trySelf('node-history', { run, node })?.instances?.at(-1);
+  return { executionId: instance?.executionId ?? null, error: instance?.error ?? '', called: instance?.called ?? [] };
+};
 export const git = (...args) => command('git', args);
 export const gh = (...args) => command('gh', args);
 

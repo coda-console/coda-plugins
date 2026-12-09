@@ -159,11 +159,12 @@ export function laneBindingProblem(binding) {
 const lanesOf = ledger => ledger.lanes ??= [];
 // state：active | reclaim-pending | reclaimed | reconcile。以下函数原地改台账（调用方 save），登记与回收结果不通过不改动。
 const newReclaim = () => ({ attempts: 0, lastError: null, at: null, run: null, instanceReclaimed: false, spaceDeleted: false, spaceDeletionPending: false });
-// 登记一条泳道：attemptId 不能重复（重验、换 head、退回修改都要换新 attemptId），ownerRunId 须是本交付；同一阶段原来 active 的泳道转为 reclaim-pending。返回 { lane } 或 { error }。
+// 登记一条泳道：attemptId 不能重复（重验、换 head、退回修改都要换新 attemptId），ownerRunId 须是台账属主（独立监督开发的 develop.json 记 ownerRunId，
+// 交付台账是 deliveryId）；同一阶段原来 active 的泳道转为 reclaim-pending。返回 { lane } 或 { error }。
 export function registerLane(ledger, binding, stageId) {
-  const problem = laneBindingProblem(binding);
+  const problem = laneBindingProblem(binding), owner = ledger.ownerRunId ?? ledger.deliveryId;
   if (problem) return { error: problem };
-  if (binding.ownerRunId !== ledger.deliveryId) return { error: `ownerRunId ${binding.ownerRunId} 不是本交付 ${ledger.deliveryId}` };
+  if (binding.ownerRunId !== owner) return { error: `ownerRunId ${binding.ownerRunId} 不是${ledger.ownerRunId ? '本运行' : '本交付'} ${owner}` };
   if (!isText(stageId)) return { error: 'stageId 须为非空字符串' };
   if (lanesOf(ledger).some(lane => lane.binding?.attemptId === binding.attemptId)) return { error: `attemptId ${binding.attemptId} 已登记过：重验、换 head、退回修改都要换新的 attemptId` };
   for (const lane of ledger.lanes) if (lane.stageId === stageId && lane.state === 'active') lane.state = 'reclaim-pending';
@@ -200,6 +201,9 @@ export function recordReclaim(ledger, attemptId, outcome) {
   } else Object.assign(lane.reclaim, { attempts: lane.reclaim.attempts + 1, lastError: isText(outcome.error) ? outcome.error : '回收失败（没有给出原因）', at, run });
   return { lane };
 }
+
+// 冻结环境（session-environment-changes 的 snapshot）里能对它运行流程的项目：entry、unique 映射的成员。
+export const environmentProjects = snapshot => snapshot.members.filter(m => m.mapping === 'entry' || m.mapping === 'unique').map(m => m.projectId);
 
 // —— 成员凭据 ——
 // 成员运行停在「待交付」的那张任务：review/simple 是 deliver，composer/develop 是 delivery。
