@@ -3,6 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { closeFence, detailsBlock } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem,
   parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
@@ -156,15 +157,15 @@ function contextText(ledger) {
   return lines.join('\n');
 }
 
-// 成员带问题放行（memberReady.reviewOverride）在批准卡上该成员那一段醒目写明：未关闭的必须修与主 Agent 的放行理由（逐行缩进在成员下）。
+// 成员带问题放行（memberReady.reviewOverride）在批准卡上该成员那一段醒目写明：先读主 Agent 的意见（逐非空行引用，保留原换行与编号）；
+// 未关闭的必须修不在列表项下铺开，成员列表结束后每个成员各收进一个顶层 <details>（cardBody；列表项内缩进的 <details> 解析器不折叠）。
 const overrideLines = o => !o ? [] : [`   ⚠ **评审要求修改 · 主 Agent 带问题放行**${Number.isInteger(o.reworks) ? `（已返工 ${o.reworks} 轮）` : ''}：未关闭的必须修 ${o.openFindings.length} 条`,
-  ...o.openFindings.map(f => `   - ${f.id ? `${f.id} ` : ''}${f.title}${f.location ? `（${f.location}）` : ''}`),
-  '   主 Agent 的放行理由：', ...o.reason.split(/\r?\n/).filter(line => line.trim()).map(line => `   > ${line}`)];
+  '   **主 Agent 的意见**', ...closeFence(o.reason).split(/\r?\n/).filter(line => line.trim()).map(line => `   > ${line}`)];
 // 批准卡正文：执行顺序、每仓项目与挂载、PR、base 与 checkedBase、expectedHead、合并方式、检查与设备证据、带问题放行、依赖发布前置、后续阶段。
 function cardBody(ledger, frozen = false) {
   const stage = stageOf(ledger), mounts = Object.fromEntries((environment().snapshot?.members ?? []).filter(m => m.projectId).map(m => [m.projectId, m.mount]));
   const pending = pendingIn(ledger, stage), released = pending.filter(([member]) => member.ready.reviewOverride).map(([member]) => member.name);
-  const lines = [`**交付**：${env.TITLE ?? ''}`, ...released.length ? [`**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（${released.join('、')}）：请看下面各成员的未关闭必须修与放行理由，确认后再批准。**`] : [],
+  const lines = [`**交付**：${env.TITLE ?? ''}`, ...released.length ? [`**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（${released.join('、')}）：请先看下面各成员的主 Agent 意见，确认后再批准。**`] : [],
     `### 第 ${stage + 1}/${ledger.stages.length} 阶段：按顺序逐仓合并`];
   pending.forEach(([member], order) => {
     const { ready } = member, checks = ready.checks ?? {};
@@ -179,6 +180,11 @@ function cardBody(ledger, frozen = false) {
       lines.push(`   合并后动作：${hooksText(member.draft ?? [])}`);
     }
   });
+  // 顶层 0 缩进的折叠块：前后各留一个空行（空串元素会在末尾被滤掉，所以空行写在元素里）。
+  for (const [{ ready }] of pending) {
+    const open = ready.reviewOverride?.openFindings ?? [];
+    if (open.length) lines.push(`\n${detailsBlock(`${ready.repo} PR #${ready.pr.number} 未关闭的必须修（${open.length} 条）`, open.map(f => `- ${f.id ? `${f.id} ` : ''}${f.title}${f.location ? `（${f.location}）` : ''}`).join('\n'))}\n`);
+  }
   const after = ledger.stages[stage].after;
   if (after.length) {
     lines.push('### 依赖发布前置（不可取消）');

@@ -1726,7 +1726,7 @@ test('成员的 reviewOverride：v1 照收、写得不对拒收；批准卡（�
   const at = { runId: 'simple-1', deliveryId: RUN };
   assert.deepEqual(readyOf(record({ ...ready('simple-1'), reviewOverride: override }), at).ready.reviewOverride, override);
   assert.equal(readyOf(record(ready('simple-1')), at).ready.reviewOverride, undefined, '没有就是没有，旧成员照收');
-  const developShape = { by: 'agent', reason: '块「a」（运行 p-1，已退回 4 轮）：理由', openFindings: [{ title: 't' }] };
+  const developShape = { by: 'agent', reason: '块「a」（运行 p-1，已退回 4 轮）：\n理由', openFindings: [{ title: 't' }] };
   assert.deepEqual(readyOf(record({ ...ready('develop-1', { source: 'develop' }), reviewOverride: developShape }), { ...at, runId: 'develop-1' }).ready.reviewOverride, developShape, 'develop 的形状：没有 reworks');
   for (const bad of [null, 'x', { ...override, by: 'user' }, { ...override, reason: ' ' }, { ...override, openFindings: 'x' }, { ...override, openFindings: [{ id: '1' }] },
     { ...override, reworks: 1.5 }, { ...override, decision: 'REQUEST_CHANGES' }, { ...override, entries: [] }])
@@ -1737,10 +1737,16 @@ test('成员的 reviewOverride：v1 照收、写得不对拒收；批准卡（�
   const a = f.add({ ...ready('simple-1'), reviewOverride: override }), b = f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') }));
   assert.equal(f.register(`${a.runId}\n${b.runId}`).route, 'sign');
   const card = f.sign({ [a.runId]: [joiner('deploy', '部署')], [b.runId]: [] });
-  assert.ok(card.body.includes('**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（coda）：请看下面各成员的未关闭必须修与放行理由，确认后再批准。**'), card.body);
+  assert.ok(card.body.includes('**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（coda）：请先看下面各成员的主 Agent 意见，确认后再批准。**'), card.body);
   const section = card.body.slice(card.body.indexOf('1. **github.com/acme/coda**'), card.body.indexOf('2. **github.com/acme/ui**'));
-  assert.ok(section.includes('   ⚠ **评审要求修改 · 主 Agent 带问题放行**（已返工 3 轮）：未关闭的必须修 1 条\n   - abc-1 漏了空值（a.js:3）\n   主 Agent 的放行理由：\n   > 只影响少见路径\n   > 已记 https://github.com/acme/coda/issues/9'), section);
-  assert.doesNotMatch(card.body.slice(card.body.indexOf('2. **github.com/acme/ui**')), /带问题放行/, '没放行的成员不写');
+  assert.ok(section.includes('   ⚠ **评审要求修改 · 主 Agent 带问题放行**（已返工 3 轮）：未关闭的必须修 1 条\n   **主 Agent 的意见**\n   > 只影响少见路径\n   > 已记 https://github.com/acme/coda/issues/9'), section);
+  assert.doesNotMatch(section, /abc-1|漏了空值/, '未关闭的必须修不再铺开在成员列表项下');
+  assert.doesNotMatch(card.body.slice(card.body.indexOf('2. **github.com/acme/ui**')), /带问题放行\*\*/, '没放行的成员不写');
+  // 成员列表结束后，每个放行成员一个顶层（0 缩进、前后空行）折叠块，不在列表项里。
+  assert.match(card.body, /\n\n<details>\n<summary>github\.com\/acme\/coda PR #\d+ 未关闭的必须修（1 条）<\/summary>\n\n- abc-1 漏了空值（a\.js:3）\n\n<\/details>\n\n/);
+  assert.doesNotMatch(card.body, /^[^\S\n]+<\/?(?:details|summary)/m, '折叠标签不缩进');
+  assert.ok(card.body.indexOf('<details>') > card.body.indexOf('2. **github.com/acme/ui**'), '在成员列表之后');
+  assert.ok(card.body.indexOf('主 Agent 的意见') < card.body.indexOf('<details>'), '意见先于折叠块');
   // 签署内容含放行记录；放行内容变了（同一 head 上重新放行），旧签署不再有效。
   assert.equal(f.answer('approval', { choice: 'approve', options: { o_0_0: true } }, { MODE: 'options' }).route, 'merge');
   const ledger = f.ledger(), signed = ledger.approvals.at(-1);
@@ -1769,20 +1775,45 @@ test('成员的 reviewOverride：v1 照收、写得不对拒收；批准卡（�
   g.answer('configure-result', { choice: 'save', options: {} }, { PAGE: '1' });
   const list = g.run('configure-next').outputs;
   assert.equal(list.route, 'card');
-  assert.ok(list.body.includes('⚠ **评审要求修改 · 主 Agent 带问题放行**（已返工 3 轮）') && list.body.includes('   > 只影响少见路径'), list.body);
+  assert.ok(list.body.includes('⚠ **评审要求修改 · 主 Agent 带问题放行**（已返工 3 轮）') && list.body.includes('   **主 Agent 的意见**\n   > 只影响少见路径'), list.body);
+  assert.match(list.body, /\n\n<details>\n<summary>github\.com\/acme\/coda PR #\d+ 未关闭的必须修（1 条）<\/summary>\n\n- abc-1 漏了空值（a\.js:3）\n\n<\/details>/, '清单卡（approve-list）同样是顶层折叠块');
+  assert.doesNotMatch(list.body, /^[^\S\n]+<\/?(?:details|summary)/m);
+});
+
+test('成员放行理由里未闭合的围栏：批准卡引用的意见在成员列表结束前补上闭合围栏，后面的折叠块照常', t => {
+  const f = fixture(t);
+  f.discover(snapshot());
+  const a = f.add({ ...ready('simple-1'), reviewOverride: { by: 'agent', reworks: 1, reason: '先放行\n```\n没写完', openFindings: [{ id: '#1', level: 'must', title: '漏了空值', location: 'a.js:3', detail: '' }] } });
+  assert.equal(f.register(a.runId).route, 'sign');
+  const body = f.sign({ [a.runId]: [] }).body;
+  assert.ok(body.includes('   > 先放行\n   > ```\n   > 没写完\n   > ```\n'), body);
+  assert.match(body, /\n\n<details>\n<summary>github\.com\/acme\/coda PR #\d+ 未关闭的必须修（1 条）<\/summary>/);
+});
+
+test('develop 成员放行理由首行就是闭合的围栏、后面还有块意见：批准卡原样引用，不多补闭合围栏、后一段意见不进围栏', t => {
+  const f = fixture(t);
+  f.discover(snapshot());
+  const reason = '块「a」（运行 p-1，已退回 4 轮）：\n```\n命令\n```\n块「b」（运行 p-2，已退回 3 轮）：\n意见二';
+  const a = f.add({ ...ready('simple-1'), reviewOverride: { by: 'agent', reason, openFindings: [{ id: '', level: 'must', title: '漏了空值', location: '', detail: '' }] } });
+  assert.equal(f.register(a.runId).route, 'sign');
+  const body = f.sign({ [a.runId]: [] }).body;
+  assert.ok(body.includes('   > 块「a」（运行 p-1，已退回 4 轮）：\n   > ```\n   > 命令\n   > ```\n   > 块「b」（运行 p-2，已退回 3 轮）：\n   > 意见二\n'), body);
+  assert.doesNotMatch(body, /意见二\n   > ```/);
 });
 
 test('develop 成员的 reviewOverride { by, reason, openFindings }：批准卡表头不写返工轮数，放行理由逐行列明各块已退回几轮与理由', t => {
   const f = fixture(t);
   f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));
-  const override = { by: 'agent', reason: '块「修登录」（运行 piece-1，已退回 4 轮）：只影响少见路径\n整体评审（head cccccccccccc）：已记 issue #12',
+  const override = { by: 'agent', reason: '块「修登录」（运行 piece-1，已退回 4 轮）：\n只影响少见路径\n整体评审（head cccccccccccc）：\n已记 issue #12',
     openFindings: [{ id: '#1', level: 'must', title: '漏了失败路径', location: 'one:1', detail: '' }, { id: '', level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '' }] };
   const a = f.add(ready('simple-1')), b = f.add({ ...ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') }), reviewOverride: override });
   assert.equal(f.register(`${a.runId}\n${b.runId}`).route, 'sign');
   const body = f.sign({ [a.runId]: [], [b.runId]: [] }).body;
-  assert.ok(body.includes('（ui）：请看下面各成员的未关闭必须修与放行理由'), body);
+  assert.ok(body.includes('（ui）：请先看下面各成员的主 Agent 意见'), body);
   const section = body.slice(body.indexOf('2. **github.com/acme/ui**'));
-  assert.ok(section.includes('   ⚠ **评审要求修改 · 主 Agent 带问题放行**：未关闭的必须修 2 条\n   - #1 漏了失败路径（one:1）\n   - 登录后停在空白页（app.mjs:3）\n   主 Agent 的放行理由：\n'
-    + '   > 块「修登录」（运行 piece-1，已退回 4 轮）：只影响少见路径\n   > 整体评审（head cccccccccccc）：已记 issue #12'), section);
+  assert.ok(section.includes('   ⚠ **评审要求修改 · 主 Agent 带问题放行**：未关闭的必须修 2 条\n   **主 Agent 的意见**\n'
+    + '   > 块「修登录」（运行 piece-1，已退回 4 轮）：\n   > 只影响少见路径\n   > 整体评审（head cccccccccccc）：\n   > 已记 issue #12'), section);
+  assert.match(section, /\n\n<details>\n<summary>github\.com\/acme\/ui PR #7 未关闭的必须修（2 条）<\/summary>\n\n- #1 漏了失败路径（one:1）\n- 登录后停在空白页（app\.mjs:3）\n\n<\/details>\n\n/);
+  assert.doesNotMatch(section.slice(0, section.indexOf('<details>')), /- #1 漏了失败路径/, '折叠块之前不铺开');
   assert.doesNotMatch(body.slice(0, body.indexOf('2. **github.com/acme/ui**')), /主 Agent 带问题放行\*\*/, 'simple 成员没放行，不写');
 });
