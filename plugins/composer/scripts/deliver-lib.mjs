@@ -10,8 +10,8 @@ const isObject = value => typeof value === 'object' && value !== null && !Array.
 const length = value => [...value].length;
 const unique = list => new Set(list).size === list.length;
 
-// 环境改动清单（session-environment-changes 的 snapshot）与单卡勾选项直接用协议包的校验器：合法返回 null，否则一句原因。
-export { environmentChangesProblem, optionsProblem } from '@coda-console/protocol/workflow';
+// 环境改动清单（session-environment-changes 的 snapshot）、单卡勾选项与动态卡片字段直接用协议包的校验器：合法返回 null，否则一句原因。
+export { environmentChangesProblem, fieldsProblem, optionsProblem } from '@coda-console/protocol/workflow';
 
 // 按字符截到 max 个（Unicode 码点），超了末尾换成「…」。
 export const clip = (value, max) => length(value) <= max ? value : `${[...value].slice(0, max - 1).join('')}…`;
@@ -145,7 +145,7 @@ export function laneBindingProblem(binding) {
   if (binding.v !== 1) return 'LaneBinding.v 须为 1';
   for (const key of ['ownerRunId', 'attemptId', 'backendProjectId', 'machine']) if (typeof binding[key] !== 'string' || !UUID.test(binding[key])) return `${key} 须为小写 UUID`;
   if (!isSha(binding.backendCommit)) return 'backendCommit 须为 40 位小写十六进制';
-  if (!Array.isArray(binding.heads) || !binding.heads.length) return 'heads 须为非空数组';
+  if (!Array.isArray(binding.heads)) return 'heads 须为数组';
   for (const head of binding.heads) {
     if (!isObject(head) || Object.keys(head).some(key => key !== 'repo' && key !== 'commit')) return 'heads 每项须为 { repo, commit }';
     if (!isText(head.repo)) return 'heads 的 repo 须为非空字符串';
@@ -178,9 +178,10 @@ export function releaseLanes(ledger, { stageId, reason }) {
   return released;
 }
 // 下一条要回收的泳道与 reclaim 的调用参数。binding 缺失或不合法的泳道标 reconcile 交人工，绝不按成员 ID 或猜出来的 UUID 去删。没有就是 null。
-export function nextReclaim(ledger) {
+// skip 是这一轮回收里主 Agent 选了「先保留待回收」的 attemptId：本轮跳过，仍是待回收，下一个回收点再试。
+export function nextReclaim(ledger, skip = []) {
   for (const lane of lanesOf(ledger)) if ((lane.state === 'active' || lane.state === 'reclaim-pending') && laneBindingProblem(lane.binding)) lane.state = 'reconcile';
-  const lane = ledger.lanes.find(l => l.state === 'reclaim-pending');
+  const lane = ledger.lanes.find(l => l.state === 'reclaim-pending' && !skip.includes(l.binding.attemptId));
   if (!lane) return null;
   const { backendProjectId, backendCommit, host, attemptId, ownerRunId } = lane.binding;
   return { lane, project: backendProjectId, commit: backendCommit, inputs: { ...host ? { host } : {}, run: attemptId, ownerRunId, strict: true } };

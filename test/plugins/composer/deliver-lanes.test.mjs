@@ -11,8 +11,9 @@ const binding = (over = {}) => ({ v: 1, ownerRunId: OWNER, attemptId: uuid('2'),
   heads: [{ repo: 'github.com/acme/ui', commit: sha('c') }, { repo: 'github.com/acme/coda', commit: sha('a') }], machine: uuid('4'), space: 'space-1', planDigest: 'sha256:x', ...over });
 const ledgerWith = () => Object.assign(newLedger(OWNER), { stages: [{ id: '1.0', members: ['develop-1'] }, { id: '1.1', members: ['simple-1'] }] });
 
-test('LaneBinding v1：合法返回 null；字段、类型、可选字段与不认识的键逐条拒收', () => {
+test('LaneBinding v1：合法返回 null（heads 可以是空数组）；字段、类型、可选字段与不认识的键逐条拒收', () => {
   assert.equal(laneBindingProblem(binding()), null);
+  assert.equal(laneBindingProblem(binding({ heads: [] })), null, '后端不传 heads 时给 []');
   assert.equal(laneBindingProblem(binding({ spaceName: '空间', network: 'net', host: 'mac-1' })), null);
   for (const [why, bad] of [
     ['不是对象', null], ['数组', []], ['v 不是 1', binding({ v: 2 })], ['多余的键', binding({ extra: 1 })], ['空字符串键', binding({ '': 1 })],
@@ -20,7 +21,7 @@ test('LaneBinding v1：合法返回 null；字段、类型、可选字段与不�
     ['attemptId 缺失', Object.fromEntries(Object.entries(binding()).filter(([key]) => key !== 'attemptId'))],
     ['backendProjectId 不是 UUID', binding({ backendProjectId: 'p-1' })], ['machine 不是 UUID', binding({ machine: 3 })],
     ['SHA 短', binding({ backendCommit: 'abc' })], ['SHA 大写', binding({ backendCommit: sha('A') })],
-    ['heads 空', binding({ heads: [] })], ['heads 不是数组', binding({ heads: {} })],
+    ['heads 不是数组', binding({ heads: {} })], ['后端多给的 projectId', binding({ projectId: uuid('3') })], ['后端多给的 fixtureCommit', binding({ fixtureCommit: sha('d') })],
     ['heads 项多余键', binding({ heads: [{ repo: 'r', commit: sha('a'), extra: 1 }] })],
     ['heads 仓库重复', binding({ heads: [{ repo: 'r', commit: sha('a') }, { repo: 'r', commit: sha('b') }] })],
     ['heads 的 commit 非法', binding({ heads: [{ repo: 'r', commit: 'zz' }] })], ['heads 的 repo 为空', binding({ heads: [{ repo: ' ', commit: sha('a') }] })],

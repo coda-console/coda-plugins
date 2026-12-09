@@ -9,10 +9,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { environmentChangesProblem, optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
-import { approvalPayload, cardOptions, currentApproval, digestOf, PR_QUERY, environmentChangesProblem as libEnvironmentChangesProblem, hookInputs, optionsProblem, readyOf, saveAtomic } from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { approvalPayload, canonical, cardOptions, currentApproval, digestOf, PR_QUERY, environmentChangesProblem as libEnvironmentChangesProblem, fieldsProblem, hookInputs, optionsProblem, readyOf, saveAtomic } from '../../../plugins/composer/scripts/deliver-lib.mjs';
 
 const script = fileURLToPath(new URL('../../../plugins/composer/scripts/deliver.mjs', import.meta.url));
-const RUN = 'deliver-1';
+// 交付运行 ID 是 UUID：受管泳道绑定（LaneBinding v1）的 ownerRunId 就是它。
+const RUN = '0e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b';
 const sha = seed => seed.repeat(40).slice(0, 40);
 const DIGEST = seed => `sha256:${seed.repeat(64).slice(0, 64)}`;
 
@@ -817,7 +818,8 @@ test('台账登记了父管理泳道：develop 成员的 preview-lane-reclaim �
   const develop = f.run('hook-next').outputs;
   assert.deepEqual([develop.hook, develop.only, develop.expected, JSON.parse(develop.inputs)], ['deploy', '["deploy"]', DIGEST('1'), { run: 'prod-42' }]);
   f.run('hook-done', { RUNS: '[]' });
-  assert.equal(f.run('hook-next').outputs.route, 'done');
+  assert.equal(f.run('hook-next').outputs.route, 'lanes', '交付收尾：泳道交回收循环，做完再去 summary');
+  assert.equal(f.ledger().laneLoop.resume, 'done');
   assert.deepEqual(f.ledger().members[1].selected.map(h => [h.workflow, h.state]), [['deploy', 'succeeded']]);
 });
 
@@ -832,7 +834,7 @@ test('已签署的旧 selected 里有 preview-lane-reclaim、成员后来成了�
   f.run('merge');
   assert.equal(f.run('hook-next').outputs.hook, 'deploy');
   f.run('hook-done', { RUNS: '[]' });
-  assert.equal(f.run('hook-next').outputs.route, 'done');
+  assert.equal(f.run('hook-next').outputs.route, 'lanes');
   const reclaim = f.ledger().members[1].selected.find(h => h.workflow === 'preview-lane-reclaim');
   assert.deepEqual([reclaim.state, reclaim.reason], ['skipped', '由交付统一回收']);
 });
@@ -887,7 +889,7 @@ test('合并后重签（binding_conflict）：已被父交付接管的 preview-l
   const next = f.run('hook-next').outputs;
   assert.deepEqual([next.only, next.expected, next.inputs], ['["deploy"]', DIGEST('9'), '{}']);
   f.run('hook-done', { RUNS: '[]' });
-  assert.equal(f.run('hook-next').outputs.route, 'done');
+  assert.equal(f.run('hook-next').outputs.route, 'lanes');
 });
 
 test('合并后重签超过 12 项：冻结清单与最终批准不含已被父交付接管的回收', t => {
@@ -913,6 +915,258 @@ test('合并后重签超过 12 项：冻结清单与最终批准不含已被父�
   const l = f.ledger();
   assert.deepEqual(l.approvals.at(-1).payload.selected.map(h => h.workflow), ['flow-1', 'flow-12']);
   assert.ok(!l.members[1].selected.some(h => h.workflow === 'preview-lane-reclaim' && h.state === 'pending'));
+});
+
+// —— 6c. 受管泳道：安装卡登记绑定、合一的设备验收卡、交付自己回收 ——
+// 开了设备验收、两仓一个阶段（simple 的 coda head a，develop 的 ui head c），停在安装预览版；返回本轮签发的 attemptId。
+// 冻结环境里另有没改动的后端仓（项目 UUID('3')，unique 映射）：受管泳道的后端项目要是本交付能运行回收的。
+function atPreview(t) {
+  const f = fixture(t);
+  f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') }),
+    unchanged('backend', { projectId: UUID('3'), candidates: [{ id: UUID('3'), name: 'backend' }] })));
+  f.add(ready('simple-1'));
+  f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') }));
+  assert.equal(f.answer('register', { choice: 'register', note: 'simple-1\ndevelop-1' }, { DEVICES: 'true' }).route, 'acceptance');
+  return { f, attempt: f.run('acceptance-heads').outputs.attempt };
+}
+const NOTE = `github.com/acme/coda ${sha('a')}\ngithub.com/acme/ui ${sha('c')}`;
+// 后端 preview-lane-open 受管模式给的就绪绑定：heads 里有不是成员的后端仓（不核对），成员仓的 commit 要是成员 head；带齐 spaceName、network。
+const bound = (attemptId, over = {}) => ({ v: 1, ownerRunId: RUN, attemptId, backendProjectId: UUID('3'), backendCommit: sha('d'),
+  heads: [{ repo: 'github.com/acme/coda', commit: sha('a') }, { repo: 'github.com/acme/ui', commit: sha('c') }, { repo: 'github.com/acme/backend', commit: sha('e') }],
+  machine: UUID('4'), space: 'space-1', spaceName: '需求泳道', network: 'net-1', planDigest: DIGEST('9'), ...over });
+// 「已装好」：binding 给了就勾上「登记受管泳道」并填它的输入（字符串原样填）。
+const installed = (f, binding, note = NOTE) => f.answer('preview', { choice: 'installed', note,
+  ...binding === undefined ? {} : { options: { lane: true }, inputs: { laneBinding: typeof binding === 'string' ? binding : JSON.stringify(binding) } } });
+// 回收子运行：run-workflows 的 runs 只有 { workflow, runId, state }，它的输出由 coda self run 读运行记录（status.outputs）。
+const reclaimRun = (f, id, outputs, state = 'succeeded') => {
+  f.files.runs[id] = { id, local: false, project: UUID('3'), plugin: null, workflow: 'preview-lane-reclaim', state, spec: {}, status: { state, outputs } };
+  return JSON.stringify([{ workflow: 'preview-lane-reclaim', runId: id, state }]);
+};
+const RECLAIMED = { instanceReclaimed: 'true', spaceDeleted: 'true', spaceDeletionPending: 'false' };
+
+test('安装卡：每进一次签发新的 attemptId；「登记受管泳道」的绑定逐条核对 JSON、契约、属主、本轮 attemptId 与成员 head，不合格回到安装卡不登记；「仓库 提交」照旧解析', t => {
+  const { f, attempt: stale } = atPreview(t);
+  assert.match(stale, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.deepEqual([f.ledger().attempt.id, f.ledger().attempt.stageId], [stale, f.ledger().stages[0].id]);
+  const attempt = f.run('acceptance-heads').outputs.attempt;
+  assert.notEqual(attempt, stale, '再进一次安装就是新一轮');
+  const refused = (binding, pattern, note) => {
+    const out = installed(f, binding, note);
+    assert.equal(out.route, 'preview');
+    assert.match(out.feedback, pattern);
+    assert.deepEqual(f.ledger().lanes, [], '不登记');
+    assert.deepEqual(f.ledger().members.map(m => m.acceptance), [null, null]);
+  };
+  refused('{"v":1,', /^受管泳道绑定没有登记：LaneBinding 不是 JSON/);
+  refused(bound(attempt, { ownerRunId: UUID('9') }), /ownerRunId 9{8}-9{4}-9{4}-9{4}-9{12} 不是本交付/);
+  refused(bound(stale), new RegExp(`attemptId ${stale} 不是本轮签发的 ${attempt}（旧一轮的绑定不收`));
+  refused(bound(attempt, { heads: [{ repo: 'GitHub.com/Acme/UI', commit: sha('e') }] }), /GitHub\.com\/Acme\/UI 的 commit e{40} 不是成员的 head c{40}/);
+  refused(bound(attempt, { extra: 1 }), /不认识的字段 extra/);
+  refused(bound(attempt, { fixtureCommit: sha('d') }), /不认识的字段 fixtureCommit/);
+  refused(bound(attempt, { backendProjectId: 'backend' }), /backendProjectId 须为小写 UUID/);
+  for (const missing of ['spaceName', 'network']) {
+    refused(bound(attempt, { [missing]: undefined }), /绑定缺 spaceName 或 network：客户端 space\.join 要求 id、name、network 三项必填/);
+  }
+  refused(bound(attempt, { backendProjectId: UUID('7') }), /backendProjectId 7{8}-7{4}-7{4}-7{4}-7{12} 不是本交付能运行回收的项目（只有发起项目或冻结环境里的成员项目能开受管泳道）/);
+  refused('  ', /勾了「登记受管泳道」却没有填绑定/);
+  // 「仓库 提交」逐行解析与验签原样：先于绑定核对，绑定、机器链接都不算那份列表里的行。
+  refused(bound(attempt), /^「github\.com\/acme\/coda」不是当前阶段成员的仓库与 head：每行写「仓库 提交」/, 'github.com/acme/coda');
+  refused(undefined, /^「\{"v":1,.*」不是当前阶段成员的仓库与 head/, `${NOTE}\n${JSON.stringify(bound(attempt))}`);
+  refused(undefined, /^「coda:\/\/machines\/.*」不是当前阶段成员的仓库与 head/, `${NOTE}\ncoda://machines/${UUID('4')}`);
+  const out = installed(f, bound(attempt));
+  assert.deepEqual([out.route, out.feedback], ['device', '']);
+  const l = f.ledger();
+  assert.deepEqual(l.lanes.map(lane => [lane.binding.attemptId, lane.stageId, lane.state]), [[attempt, l.stages[0].id, 'active']]);
+  assert.deepEqual(l.members.map(m => m.acceptance.head), [sha('a'), sha('c')]);
+  assert.equal(installed(f, bound(attempt)).route, 'device', '重放同一份答复');
+  assert.equal(f.ledger().lanes.length, 1, '不重复登记');
+  // 没勾「登记受管泳道」时填了也不读：和原来一样。
+  const next = f.run('acceptance-heads').outputs.attempt;
+  assert.equal(f.answer('preview', { choice: 'installed', note: NOTE, options: { lane: false }, inputs: { laneBinding: JSON.stringify(bound(next)) } }).route, 'device');
+  assert.equal(f.ledger().lanes.length, 1);
+});
+
+test('合一的设备验收卡：有 active 绑定时 fields 依次是「进入验收」（只有 space.join 带齐 id、name、network，与 machine.open）与规范化的绑定，过协议 fieldsProblem；没有绑定是空列表', t => {
+  const { f, attempt } = atPreview(t);
+  const plain = installed(f);
+  assert.deepEqual([plain.route, plain.fields, plain.laneNote], ['device', '[]', '']);
+  assert.equal(fieldsProblem([], '设备验收'), null);
+  const full = bound(attempt, { host: 'coda-preview@rig', heads: [] });
+  const out = installed(f, full), fields = JSON.parse(out.fields);
+  assert.deepEqual(fields, [
+    { type: 'operations', id: 'lane-entry-v1', label: '进入验收', steps: [{ op: 'space.join', args: { id: 'space-1', name: '需求泳道', network: 'net-1' } }, { op: 'machine.open', args: { id: UUID('4') } }] },
+    { type: 'code', id: 'lane-binding-v1', label: '泳道绑定', text: canonical(full) }]);
+  assert.equal(fields[1].text, `{"attemptId":"${attempt}","backendCommit":"${sha('d')}","backendProjectId":"${UUID('3')}",`
+    + `"heads":[],"host":"coda-preview@rig","machine":"${UUID('4')}","network":"net-1",`
+    + `"ownerRunId":"${RUN}","planDigest":"${DIGEST('9')}","space":"space-1","spaceName":"需求泳道","v":1}`, '键按字典序、无空白');
+  assert.equal(fieldsProblem(fields, '设备验收'), null);
+  assert.doesNotMatch(out.fields, /machine\.open-view/);
+  assert.equal(out.laneNote, '点「进入验收」进泳道；验收完在本卡（或新版客户端悬浮球上）选「通过 / 不行」。');
+  // 换一轮：同阶段旧的 active 泳道转待回收，卡上只给新的。
+  const next = f.run('acceptance-heads').outputs.attempt;
+  const again = JSON.parse(installed(f, bound(next, { spaceName: '第二轮', network: 'net-2' })).fields);
+  assert.deepEqual(again[0].steps, [{ op: 'space.join', args: { id: 'space-1', name: '第二轮', network: 'net-2' } }, { op: 'machine.open', args: { id: UUID('4') } }]);
+  assert.match(again[1].text, new RegExp(`"attemptId":"${next}"`));
+  assert.equal(fieldsProblem(again, '设备验收'), null);
+  assert.deepEqual(f.ledger().lanes.map(l => l.state), ['reclaim-pending', 'active']);
+});
+
+test('设备验收「通过」：本阶段泳道转待回收，出验收段进回收循环；回收带后端项目、提交与 { host, run: attemptId, ownerRunId, strict: true }，照实记下空间待删，收完续接签署', t => {
+  const { f, attempt } = atPreview(t);
+  installed(f, bound(attempt, { host: 'coda-preview@rig' }));
+  assert.equal(f.answer('device', { choice: 'yes' }).route, 'lanes');
+  assert.deepEqual([f.ledger().lanes[0].state, f.ledger().lanes[0].releaseReason, f.ledger().laneLoop], ['reclaim-pending', '设备验收通过', { resume: 'sign', skipped: [] }]);
+  const next = f.run('lane-next').outputs;
+  assert.deepEqual([next.route, next.attempt, next.project, next.commit, JSON.parse(next.inputs)],
+    ['reclaim', attempt, UUID('3'), sha('d'), { host: 'coda-preview@rig', run: attempt, ownerRunId: RUN, strict: true }]);
+  const runs = reclaimRun(f, 'reclaim-1', { instanceReclaimed: 'true', spaceDeleted: 'false', spaceDeletionPending: 'true' });
+  assert.equal(f.run('lane-done', { ATTEMPT: attempt, RUNS: runs }).outputs.route, 'next');
+  const { state, reclaim } = f.ledger().lanes[0];
+  assert.deepEqual([state, reclaim.run, reclaim.instanceReclaimed, reclaim.spaceDeleted, reclaim.spaceDeletionPending], ['reclaimed', 'reclaim-1', true, false, true], '空间待删不写成已删');
+  assert.equal(f.run('lane-done', { ATTEMPT: attempt, RUNS: runs }).outputs.route, 'next', '重放不改已收的记录');
+  assert.equal(f.run('lane-next').outputs.route, 'sign');
+  assert.match(f.run('summary').outputs.text, new RegExp(`没有合并任何成员。\\n### 泳道没收完\\n- 泳道 ${attempt}（阶段 1\\.0）：实例已回收，空间 space-1 待删除（回收运行 reclaim-1）$`));
+});
+
+test('设备验收「不行」与登记卡「放弃」也先回收：分别续接收集与已放弃；都收完后再放弃直接结束', t => {
+  const { f, attempt } = atPreview(t);
+  installed(f, bound(attempt));
+  assert.equal(f.answer('device', { choice: 'no', note: '按钮错位' }).route, 'lanes');
+  assert.deepEqual([f.ledger().lanes[0].releaseReason, f.ledger().laneLoop.resume], ['设备验收不行', 'collect']);
+  assert.equal(f.run('lane-next').outputs.attempt, attempt);
+  f.run('lane-done', { ATTEMPT: attempt, RUNS: reclaimRun(f, 'reclaim-1', RECLAIMED) });
+  assert.equal(f.run('lane-next').outputs.route, 'collect');
+  assert.match(f.run('context').outputs.text, /设备验收不通过：\n按钮错位/);
+  const second = f.run('acceptance-heads').outputs.attempt;
+  installed(f, bound(second));
+  assert.equal(f.answer('register', { choice: 'stop' }).route, 'lanes');
+  assert.deepEqual([f.ledger().state, f.ledger().lanes[1].releaseReason, f.ledger().laneLoop.resume], ['stopped', '放弃交付', 'stop']);
+  assert.equal(f.run('lane-next').outputs.attempt, second);
+  f.run('lane-done', { ATTEMPT: second, RUNS: reclaimRun(f, 'reclaim-2', RECLAIMED) });
+  assert.equal(f.run('lane-next').outputs.route, 'stop');
+  assert.equal(f.answer('register', { choice: 'stop' }).route, 'stop', '没有要回收的不进循环');
+  assert.doesNotMatch(f.run('summary').outputs.text, /泳道/, '都收完了，交付结果不列泳道');
+});
+
+test('阶段结束只放开本阶段的泳道，收完续接下一阶段的验收；全部阶段完成时交付收尾放开其余泳道，收完续接 summary', t => {
+  const f = fixture(t);
+  f.discover(snapshot());
+  const one = f.add(ready('simple-1')), two = f.add(ready('simple-2', { number: 2, head: sha('d') }));
+  f.register(JSON.stringify({ stages: [{ members: [one.runId] }, { members: [two.runId] }] }));
+  f.setLedger(l => { l.lanes = [laneIn('1.0', { binding: bound(UUID('5')) }), laneIn('1.1', { binding: bound(UUID('6')) })]; });
+  const pass = () => {
+    f.sign({});
+    assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+    f.run('merge');
+    return f.run('hook-next', { DEVICES: 'true' }).outputs.route;
+  };
+  assert.equal(pass(), 'lanes');
+  assert.deepEqual(f.ledger().lanes.map(l => [l.state, l.releaseReason]), [['reclaim-pending', '阶段结束'], ['active', undefined]]);
+  assert.equal(f.ledger().laneLoop.resume, 'acceptance');
+  assert.equal(f.run('lane-next').outputs.attempt, UUID('5'));
+  f.run('lane-done', { ATTEMPT: UUID('5'), RUNS: reclaimRun(f, 'reclaim-1', RECLAIMED) });
+  assert.equal(f.run('lane-next').outputs.route, 'acceptance');
+  assert.equal(pass(), 'lanes');
+  assert.deepEqual([f.ledger().state, f.ledger().lanes[1].releaseReason, f.ledger().laneLoop.resume], ['done', '交付收尾', 'done']);
+  assert.equal(f.run('lane-next').outputs.attempt, UUID('6'));
+  f.run('lane-done', { ATTEMPT: UUID('6'), RUNS: reclaimRun(f, 'reclaim-2', RECLAIMED) });
+  assert.equal(f.run('lane-next').outputs.route, 'done');
+  assert.deepEqual(f.ledger().lanes.map(l => l.state), ['reclaimed', 'reclaimed']);
+});
+
+test('回收失败保持待回收并可重试：run-workflows 出错按节点历史记一次（重放不重记）；读不到子运行或没报告实例已回收也按失败记；「先保留待回收」须写理由，本轮跳过续接原路线，下一个回收点再试', t => {
+  const { f, attempt } = atPreview(t);
+  installed(f, bound(attempt));
+  f.answer('device', { choice: 'yes' });
+  f.run('lane-next');
+  f.files.history['lane-reclaim'] = [{ executionId: 'e1', state: 'failed', error: '宿主不可达', called: [{ run: 'reclaim-1', workflow: 'preview-lane-reclaim', state: 'failed' }] }];
+  f.run('lane-error', { ATTEMPT: attempt });
+  f.run('lane-error', { ATTEMPT: attempt });
+  let lane = f.ledger().lanes[0];
+  assert.deepEqual([lane.state, lane.reclaim.attempts, lane.reclaim.lastError, lane.reclaim.run], ['reclaim-pending', 1, '宿主不可达', 'reclaim-1'], '同一次失败重放只记一次');
+  const body = f.run('lane-ask', { ATTEMPT: attempt }).outputs.body;
+  assert.match(body, new RegExp(`^泳道 ${attempt}（阶段 1\\.0，后端项目 ${UUID('3')} @ d{40}，空间 space-1）回收失败，第 1 次：宿主不可达\\n回收运行：coda://workflow-runs/reclaim-1\\n泳道仍记为待回收`));
+  assert.equal(f.answer('lane-stuck', { choice: 'retry' }, { ATTEMPT: attempt }).route, 'next');
+  assert.equal(f.run('lane-next').outputs.attempt, attempt, '重试还是这一条');
+  assert.equal(f.run('lane-done', { ATTEMPT: attempt, RUNS: reclaimRun(f, 'reclaim-2', { spaceDeleted: 'true' }) }).outputs.route, 'failed');
+  assert.match(f.ledger().lanes[0].reclaim.lastError, /回收运行 reclaim-2 没有报告实例已回收（instanceReclaimed=无）/);
+  assert.equal(f.run('lane-done', { ATTEMPT: attempt, RUNS: JSON.stringify([{ workflow: 'preview-lane-reclaim', runId: 'gone', state: 'succeeded' }]) }).outputs.route, 'failed');
+  lane = f.ledger().lanes[0];
+  assert.deepEqual([lane.state, lane.reclaim.attempts, lane.reclaim.lastError, lane.reclaim.instanceReclaimed, lane.reclaim.spaceDeleted], ['reclaim-pending', 3, '读不到回收运行 gone', false, false]);
+  const blank = f.answer('lane-stuck', { choice: 'keep', note: ' ' }, { ATTEMPT: attempt });
+  assert.deepEqual([blank.route, blank.feedback], ['stuck', '先保留待回收必须在备注中写理由。']);
+  assert.equal(f.ledger().lanes[0].deferred, undefined);
+  assert.equal(f.answer('lane-stuck', { choice: 'keep', note: '后端主机维护中' }, { ATTEMPT: attempt }).route, 'next');
+  assert.equal(f.run('lane-next').outputs.route, 'sign', '本轮跳过它，续接签署');
+  assert.deepEqual([f.ledger().lanes[0].state, f.ledger().lanes[0].deferred.reason], ['reclaim-pending', '后端主机维护中']);
+  assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\\.0）：未回收（reclaim-pending；已失败 3 次，最近：读不到回收运行 gone；先保留的理由：后端主机维护中）`));
+  // 下一个回收点（这里是放弃）再试这一条。
+  assert.equal(f.answer('register', { choice: 'stop' }).route, 'lanes');
+  assert.equal(f.run('lane-next').outputs.attempt, attempt);
+});
+
+test('泳道已开好再回到登记：回到登记仍要写原因；填了绑定按契约、属主、attempt、head、项目权限核对后登记（只为回收，不要求 spaceName、network），随即放开进回收循环，收完续接收集；不合格回到安装卡不登记', t => {
+  const { f, attempt } = atPreview(t);
+  const back = (binding, note = '后端接口要改') => f.answer('preview', { choice: 'collect', note,
+    ...binding === undefined ? {} : { options: { lane: true }, inputs: { laneBinding: JSON.stringify(binding) } } });
+  assert.deepEqual(['route', 'feedback'].map(k => back(bound(attempt), ' ')[k]), ['preview', '回到登记必须在备注中写原因。']);
+  for (const [binding, pattern] of [[bound(attempt, { ownerRunId: UUID('9') }), /不是本交付/], [bound(attempt, { extra: 1 }), /不认识的字段 extra/],
+    [bound(UUID('8')), /不是本轮签发的/], [bound(attempt, { heads: [{ repo: 'github.com/acme/ui', commit: sha('e') }] }), /不是成员的 head/],
+    [bound(attempt, { backendProjectId: UUID('7') }), /不是本交付能运行回收的项目/]]) {
+    const out = back(binding);
+    assert.equal(out.route, 'preview');
+    assert.match(out.feedback, pattern);
+    assert.deepEqual(f.ledger().lanes, []);
+  }
+  assert.doesNotMatch(f.run('context').outputs.text, /安装预览版需处理/, '没登记就没交回收集');
+  // 缺 network 的绑定照样登记并进入回收：不发入场卡，用不着 space.join。
+  assert.equal(back(bound(attempt, { network: undefined })).route, 'lanes');
+  assert.equal('network' in f.ledger().lanes[0].binding, false);
+  assert.deepEqual([f.ledger().lanes[0].state, f.ledger().lanes[0].releaseReason, f.ledger().laneLoop], ['reclaim-pending', '回到登记', { resume: 'collect', skipped: [] }]);
+  const next = f.run('lane-next').outputs;
+  assert.deepEqual([next.route, next.attempt, JSON.parse(next.inputs)], ['reclaim', attempt, { run: attempt, ownerRunId: RUN, strict: true }]);
+  f.run('lane-done', { ATTEMPT: attempt, RUNS: reclaimRun(f, 'reclaim-1', RECLAIMED) });
+  assert.equal(f.run('lane-next').outputs.route, 'collect');
+  assert.match(f.run('context').outputs.text, /安装预览版需处理：\n后端接口要改/);
+  f.run('acceptance-heads');
+  assert.equal(back().route, 'collect', '没开泳道就照原路线回到登记');
+});
+
+test('非环境会话：只有发起项目能开受管泳道', t => {
+  const f = plainFixture(t);
+  f.files.runs[RUN].project = UUID('3');
+  f.run('plain');
+  f.add(ready('simple-1'));
+  assert.equal(f.answer('register', { choice: 'register', note: 'simple-1' }, { DEVICES: 'true' }).route, 'acceptance');
+  const attempt = f.run('acceptance-heads').outputs.attempt, note = `github.com/acme/coda ${sha('a')}`;
+  const other = installed(f, bound(attempt, { backendProjectId: UUID('7') }), note);
+  assert.equal(other.route, 'preview');
+  assert.match(other.feedback, /backendProjectId 7{8}-.* 不是本交付能运行回收的项目（只有发起项目或冻结环境里的成员项目能开受管泳道）/);
+  assert.equal(installed(f, bound(attempt), note).route, 'device', '发起项目可以');
+  assert.equal(f.ledger().lanes[0].binding.backendProjectId, UUID('3'));
+});
+
+test('绑定缺失或不合法的泳道标为待对账，不去回收，交付结果写明', t => {
+  const { f } = atPreview(t);
+  f.setLedger(l => { l.lanes = [laneIn('1.0', { binding: null })]; });
+  assert.equal(f.answer('device', { choice: 'yes' }).route, 'passed', '没有可回收的，照原路线');
+  assert.equal(f.ledger().lanes[0].state, 'reconcile');
+  assert.match(f.run('summary').outputs.text, /- 泳道 （绑定缺失）（阶段 1\.0）：待对账：绑定缺失或不合法，流程不会按猜出来的 ID 回收，须人工核对删除$/);
+});
+
+test('台账没有泳道（含没有 lanes 字段的旧台账）：安装、设备验收、放弃都照原路线走，不进回收循环，也不补出 lanes', t => {
+  for (const old of [false, true]) {
+    const { f } = atPreview(t);
+    if (old) f.setLedger(l => { delete l.lanes; });
+    assert.equal(f.answer('preview', { choice: 'collect', note: '再改改' }).route, 'collect');
+    assert.deepEqual(['route', 'fields', 'laneNote'].map(k => installed(f)[k]), ['device', '[]', '']);
+    assert.equal(f.answer('device', { choice: 'no' }).route, 'collect');
+    assert.equal(f.answer('device', { choice: 'yes' }).route, 'passed');
+    assert.equal(f.answer('register', { choice: 'stop' }).route, 'stop');
+    assert.equal('lanes' in f.ledger(), !old);
+    assert.equal(f.ledger().laneLoop, undefined);
+    assert.equal(f.run('summary').outputs.text, '没有合并任何成员。');
+  }
 });
 
 // —— 7. 挂点失败：先落盘原始错误与子运行，再判 binding_conflict ——

@@ -1,11 +1,12 @@
 // 需求交付（README「需求交付」）：发现冻结环境的改动，登记成员（review/simple、composer/develop 停在「待交付」的 memberReady v1），
 // 单张批准卡签署本阶段，逐仓串行合并并在真实合并提交上运行各仓的合并后流程。台账是本次运行产物里的 deliver.json（v2，原子写）。
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { command, output as write, ownEnv } from './shared.mjs';
-import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem, reclaimByDelivery,
-  parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
+import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, fieldsProblem, hookInputs, laneBindingProblem, mergedDrift, newLedger,
+  nextReclaim, optionsProblem, reclaimByDelivery, parseRegistration, prDrift, readyOf, recordReclaim, registerLane, releaseLanes, saveAtomic } from './deliver-lib.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID;
 const ledgerPath = join(env.CODA_ARTIFACTS, 'deliver.json'), environmentPath = join(env.CODA_ARTIFACTS, 'environment.json');
@@ -308,6 +309,61 @@ function settleRebind(member, chosen) {
 
 const ledger = load();
 const cursorMember = () => ledger.members[ledger.cursor];
+
+// —— 受管泳道：交付自己登记、回收 ——
+// 回收点（设备验收给了结论、阶段结束、放弃、交付收尾）：先把 active 的泳道转为待回收，有要回收的就记下续接点（resume）进回收循环，返回 true；
+// 台账里没有泳道时什么也不碰（不补出 lanes 字段），照原路线走。调用方落盘。
+function enterLanes(resume, release) {
+  if (!ledger.lanes?.length) return false;
+  releaseLanes(ledger, release);
+  const pending = nextReclaim(ledger) !== null;
+  if (pending) ledger.laneLoop = { resume, skipped: [] };
+  return pending;
+}
+const proceed = (route, release) => { const lanes = enterLanes(route, release); save(ledger); output('route', lanes ? 'lanes' : route); };
+const laneOf = attemptId => ledger.lanes.find(lane => lane.binding?.attemptId === attemptId);
+const isTrue = value => value === true || value === 'true';
+// 本交付能对哪个项目调 run-workflows（回收泳道）：环境会话是冻结环境里 entry、unique 映射的项目，非环境会话只有发起项目（同 hooksSkipped）。
+const mayRun = projectId => { const found = environment(); return found.mode === 'environment' ? allowedProjects(found).includes(projectId) : projectId === ledger.entryProjectId; };
+// 安装卡上勾了「登记受管泳道」时填的绑定：LaneBinding v1，属主是本交付、attemptId 是本轮签发的，绑定里凡是当前阶段成员仓库的 head 都要是成员的 head；
+// 另有 composer 自己的登记规则：后端项目是本交付能回收的；要发入场卡（entry，「已装好」）时还要带 spaceName 与 network（客户端 space.join 三项必填），
+// 「回到登记」只为回收而登记，不要求这两项。返回 { binding } 或 { error }。
+function laneBindingOf(text, current, entry) {
+  let binding;
+  try { binding = JSON.parse(text); } catch { return { error: 'LaneBinding 不是 JSON' }; }
+  const problem = laneBindingProblem(binding);
+  if (problem) return { error: problem };
+  if (binding.ownerRunId !== runId) return { error: `ownerRunId ${binding.ownerRunId} 不是本交付 ${runId}` };
+  if (binding.attemptId !== ledger.attempt?.id) return { error: `attemptId ${binding.attemptId} 不是本轮签发的 ${ledger.attempt?.id}（旧一轮的绑定不收，请用本轮的 attemptId 重新开泳道）` };
+  if (entry && (binding.spaceName === undefined || binding.network === undefined)) return { error: '绑定缺 spaceName 或 network：客户端 space.join 要求 id、name、network 三项必填' };
+  if (!mayRun(binding.backendProjectId)) return { error: `backendProjectId ${binding.backendProjectId} 不是本交付能运行回收的项目（只有发起项目或冻结环境里的成员项目能开受管泳道）` };
+  for (const head of binding.heads) {
+    const member = current.find(m => m.ready.repo.toLowerCase() === head.repo.toLowerCase());
+    if (member && member.ready.head !== head.commit) return { error: `${head.repo} 的 commit ${head.commit} 不是成员的 head ${member.ready.head}` };
+  }
+  return { binding };
+}
+// 安装卡答复里的绑定：勾了「登记受管泳道」就核对后登记（同一份已登记过的是重放，不再登记）。返回拒收的原因，没勾或登记了是 null。
+function registerAnswer(answer, current, stageId, entry) {
+  if (answer.options?.lane !== true) return null;
+  const text = String(answer.inputs?.laneBinding ?? '').trim();
+  const lane = text ? laneBindingOf(text, current, entry) : { error: '勾了「登记受管泳道」却没有填绑定' };
+  if (lane.error) return lane.error;
+  const known = laneOf(lane.binding.attemptId);
+  return known && canonical(known.binding) === canonical(lane.binding) ? null : registerLane(ledger, lane.binding, stageId).error ?? null;
+}
+const laneRefused = problem => { output('feedback', `受管泳道绑定没有登记：${problem}。改正后重新答复；不需要泳道就不勾「登记受管泳道」。`); output('route', 'preview'); };
+// 合一的「设备验收」卡：当前阶段有 active 且合法的绑定时，先「进入验收」（加入泳道空间、打开泳道机器）再给出规范化的绑定；没有就是空列表，卡和原来一样。
+function laneFields(stageId) {
+  const lane = (ledger.lanes ?? []).find(l => l.stageId === stageId && l.state === 'active' && !laneBindingProblem(l.binding));
+  if (!lane) return [];
+  const { space, spaceName, network, machine } = lane.binding;
+  return [{ type: 'operations', id: 'lane-entry-v1', label: '进入验收', steps: [
+    { op: 'space.join', args: { id: space, name: spaceName, network } },
+    { op: 'machine.open', args: { id: machine } }] },
+  { type: 'code', id: 'lane-binding-v1', label: '泳道绑定', text: canonical(lane.binding) }];
+}
+const laneLabel = lane => `泳道 ${lane.binding?.attemptId ?? '（绑定缺失）'}`;
 const firstPending = member => member.selected?.find(hook => hook.state === 'pending');
 const failedHook = member => member.selected.find(hook => hook.state === 'failed');
 
@@ -344,7 +400,7 @@ switch (action) {
     break;
   case 'register': {
     const { choice, note = '' } = response(), found = environment();
-    if (choice === 'stop') { ledger.state = 'stopped'; save(ledger); output('route', 'stop'); break; }
+    if (choice === 'stop') { ledger.state = 'stopped'; proceed('stop', { reason: '放弃交付' }); break; }
     if (choice === 'rescan') { output('route', 'discover'); break; }
     if (found.mode === 'failed') { tell(`读取冻结环境失败，不能登记也不能结束为无待交付成员：${found.error}\n排查后选「重新扫描」或「放弃」。`); output('route', 'collect'); break; }
     const pending = (found.snapshot?.members ?? []).filter(m => m.disposition === 'ready' || m.disposition === 'blocked');
@@ -430,19 +486,27 @@ switch (action) {
     output('route', env.DEVICES === 'true' ? 'acceptance' : 'sign');
     break;
   }
-  // 设备验收按当前阶段：列出这一阶段要验收的「仓库 提交」。
+  // 设备验收按当前阶段：列出这一阶段要验收的「仓库 提交」。每进一次（重新登记、验收不行回来、换阶段）签发新一轮的 attemptId，开受管泳道时用它。
   case 'acceptance-heads':
+    ledger.attempt = { id: randomUUID(), stageId: stageEntry(ledger).id, issuedAt: now() };
+    save(ledger);
     output('text', pendingIn(ledger, stageOf(ledger)).map(([m]) => `${m.ready.repo} ${m.ready.head}`).join('\n'));
+    output('attempt', ledger.attempt.id);
     break;
   // 安装预览：备注每行「仓库 提交」，须是当前阶段某个成员的 (仓库, head)；记下实际验收涉及的各仓 SHA。
   case 'preview': {
-    const { choice, note = '' } = response(), current = pendingIn(ledger, stageOf(ledger)).map(([m]) => m);
-    const lines = note.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const answer = response(), { choice, note = '' } = answer, current = pendingIn(ledger, stageOf(ledger)).map(([m]) => m);
+    const lines = note.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean), stageId = stageEntry(ledger).id;
     if (choice === 'collect') {
       if (!note.trim()) { output('feedback', '回到登记必须在备注中写原因。'); output('route', 'preview'); break; }
+      // 泳道已经开好再回到登记：填了绑定就登记，随即放开、进回收循环，收完续接收集。
+      const refused = registerAnswer(answer, current, stageId, false);
+      if (refused) { laneRefused(refused); break; }
       tell(`安装预览版需处理：\n${note}`);
       output('feedback', '');
-      output('route', 'collect');
+      const lanes = enterLanes('collect', { stageId, reason: '回到登记' });
+      save(ledger);
+      output('route', lanes ? 'lanes' : 'collect');
       break;
     }
     const heads = [];
@@ -453,9 +517,16 @@ switch (action) {
       heads.push([member, head]);
     }
     if (!heads.length) { output('feedback', '已装好时备注每行写「仓库 提交」，列出这次验收装的各仓 head。'); output('route', 'preview'); break; }
+    // 受管泳道绑定：勾了没填或不合格就不登记、回到本卡写明原因。
+    const refused = registerAnswer(answer, current, stageId, true);
+    if (refused) { laneRefused(refused); break; }
     for (const member of current) member.acceptance = null;
     for (const [member, head] of heads) member.acceptance = { head, stage: ledger.stages[member.stage].id, at: now() };
     save(ledger);
+    const fields = laneFields(stageId), problem = fieldsProblem(fields, '设备验收');
+    if (problem) stop(`设备验收卡的字段不合规范：${problem}`);
+    output('fields', JSON.stringify(fields));
+    output('laneNote', fields.length ? '点「进入验收」进泳道；验收完在本卡（或新版客户端悬浮球上）选「通过 / 不行」。' : '');
     output('feedback', '');
     output('route', 'device');
     break;
@@ -470,7 +541,10 @@ switch (action) {
       tell(body ? `设备验收不通过：\n${body}` : '设备验收不通过。');
     }
     output('feedback', '');
-    output('route', choice === 'no' ? 'collect' : 'passed');
+    // 验收给了结论，本阶段的泳道就交回收：有要回收的先出验收段进回收循环，再续接签署（通过）或收集（不行）。
+    const lanes = enterLanes(choice === 'no' ? 'collect' : 'sign', { stageId: stageEntry(ledger).id, reason: choice === 'no' ? '设备验收不行' : '设备验收通过' });
+    save(ledger);
+    output('route', lanes ? 'lanes' : choice === 'no' ? 'collect' : 'passed');
     break;
   }
   // 签署：本阶段每个待签成员按顺序交给 hook-joiners（项目、head、挂点 merged），记下 optionsDigest 与候选项。
@@ -665,10 +739,10 @@ switch (action) {
   // cursor 成员已合并：逐项运行它批准的合并后流程（跳过已成功的）；做完前进到下一仓，或收尾本阶段。
   case 'hook-next': {
     // 阶段收尾已落盘后重放：欠着发布回执就仍去等发布；已进入下一阶段签署就仍去签署，不按越过的 cursor 误判。
-    if (owed(ledger) >= 0) { ledger.state = 'releasing'; save(ledger); output('route', 'release'); break; }
+    if (owed(ledger) >= 0) { ledger.state = 'releasing'; proceed('release', { stageId: ledger.stages[owed(ledger)].id, reason: '阶段结束' }); break; }
     const member = cursorMember();
-    if (ledger.state === 'signing' && member && !member.merge) { output('route', env.DEVICES === 'true' ? 'acceptance' : 'sign'); break; }
-    if (!member) { ledger.state = 'done'; save(ledger); output('route', 'done'); break; }
+    if (ledger.state === 'signing' && member && !member.merge) { proceed(env.DEVICES === 'true' ? 'acceptance' : 'sign', { stageId: ledger.stages[member.stage - 1].id, reason: '阶段结束' }); break; }
+    if (!member) { ledger.state = 'done'; proceed('done', { reason: '交付收尾' }); break; }
     if (!member.merge || member.merge.hold) { output('route', 'merge'); break; }
     // 落点已核对（或人工对账放行）：先请宿主快进这个成员的本机托管克隆，每个成员一次。结果只记进台账与交付结果，跳过、失败都不影响合并与之后的步骤。
     // 非环境会话里宿主只许发起项目，别的项目不请求，记为跳过（同合并后流程）。
@@ -703,11 +777,11 @@ switch (action) {
     ledger.cursor += 1;
     const next = cursorMember(), stage = ledger.stages[member.stage];
     if (next && next.stage === member.stage) { save(ledger); output('route', 'merge'); break; }
-    if (!receiptsDone(stage)) { ledger.state = 'releasing'; save(ledger); output('route', 'release'); break; }
+    // 本阶段结束：它的泳道交回收（全部完成是交付收尾，收全部），回收循环做完再续接原路线。
+    if (!receiptsDone(stage)) { ledger.state = 'releasing'; proceed('release', { stageId: stage.id, reason: '阶段结束' }); break; }
     ledger.state = next ? 'signing' : 'done';
-    save(ledger);
     // 开了设备验收：下一阶段先验收再签署。
-    output('route', !next ? 'done' : env.DEVICES === 'true' ? 'acceptance' : 'sign');
+    proceed(!next ? 'done' : env.DEVICES === 'true' ? 'acceptance' : 'sign', next ? { stageId: stage.id, reason: '阶段结束' } : { reason: '交付收尾' });
     break;
   }
   // fast-forward-repo 的结果记到 hook-next 给出的成员；从错误边界来的（没有 RESULT）记为 failed，原因取节点历史里的原始错误。
@@ -828,7 +902,7 @@ switch (action) {
   case 'release': {
     const { note = '' } = response(), stage = env.STAGE ? ledger.stages.find(s => s.id === env.STAGE) : ledger.stages[owed(ledger)], receipts = [];
     // 回执已落盘、在记下出口前中断后重放：照原出口走，不重复作废后续成员。
-    if (receiptsDone(stage)) { output('feedback', ''); output('route', ledger.members.some(m => !m.merge) ? 'collect' : 'done'); break; }
+    if (receiptsDone(stage)) { output('feedback', ''); if (ledger.members.some(m => !m.merge)) output('route', 'collect'); else proceed('done', { reason: '交付收尾' }); break; }
     const ask = text => { output('feedback', text); output('route', 'release'); process.exit(0); };
     let given;
     try { given = note.trim().split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line)); } catch { ask('每行一个 JSON 回执：{"member","package","version","integrity","sourceRun"}。'); }
@@ -857,7 +931,8 @@ switch (action) {
     save(ledger);
     if (later.length) tell(`依赖发布已核验：${receipts.map(r => `${r.package}@${r.version}`).join('、')}。之前的签署不再覆盖后续阶段：后续阶段的成员须更新 pin、重跑门禁，交出新的 memberReady 后重新登记并签署全部剩余成员。`);
     output('feedback', '');
-    output('route', later.length ? 'collect' : 'done');
+    if (later.length) output('route', 'collect');
+    else proceed('done', { reason: '交付收尾' });
     break;
   }
   // 全部阶段完成：逐仓 PR、实际合并提交、挂点结果与跳过原因；主 Agent 在各成员「待交付」确认已合并，再做真实环境验证。
@@ -867,7 +942,67 @@ switch (action) {
       ...hooksSkipped(ledger, member) ? ['  - 合并后流程：非环境会话跳过非发起项目的挂点'] : [],
       ...member.selected.map(hook => `  - ${hook.workflow}：${{ succeeded: '已运行', skipped: `跳过（${hook.reason}）`, failed: '失败', pending: '未运行' }[hook.state]}`),
       `  成员运行 coda://workflow-runs/${member.id}：在它的「待交付」选「确认已合并」（acknowledge-merged）收尾`].join('\n'));
-    output('text', lines.join('\n') || '没有合并任何成员。');
+    // 仍未回收、待对账（reconcile）与空间待删除的泳道，附 attemptId 与原因。
+    const lanes = (ledger.lanes ?? []).filter(lane => lane.state !== 'reclaimed' || lane.reclaim.spaceDeletionPending).map(lane => `- ${laneLabel(lane)}（阶段 ${lane.stageId}）：${
+      lane.state === 'reconcile' ? '待对账：绑定缺失或不合法，流程不会按猜出来的 ID 回收，须人工核对删除'
+        : lane.state === 'reclaimed' ? `实例已回收，空间 ${lane.binding.space} 待删除（回收运行 ${lane.reclaim.run ?? '读不到'}）`
+          : `未回收（${lane.state}；已失败 ${lane.reclaim.attempts} 次${lane.reclaim.lastError ? `，最近：${lane.reclaim.lastError}` : ''}${lane.deferred ? `；先保留的理由：${lane.deferred.reason}` : ''}）`}`);
+    output('text', [lines.join('\n') || '没有合并任何成员。', ...lanes.length ? ['### 泳道没收完', ...lanes] : []].join('\n'));
+    break;
+  }
+  // 回收循环：下一条待回收的泳道（本轮先保留的跳过），交给 run-workflows 在后端项目上跑 preview-lane-reclaim；没有了就续接记下的路线。
+  case 'lane-next': {
+    const next = nextReclaim(ledger, ledger.laneLoop.skipped);
+    save(ledger);
+    if (!next) { output('route', ledger.laneLoop.resume); break; }
+    output('route', 'reclaim');
+    output('attempt', next.lane.binding.attemptId);
+    output('project', next.project);
+    output('commit', next.commit);
+    output('inputs', JSON.stringify(next.inputs));
+    break;
+  }
+  // 回收运行成功结束：run-workflows 的 runs 只有 { workflow, runId, state }，子运行的输出按 runId 读运行记录；读不到或没报告实例已回收按失败记，绝不当作已收。
+  case 'lane-done': {
+    const lane = laneOf(env.ATTEMPT);
+    if (lane.state !== 'reclaim-pending') { output('route', 'next'); break; }
+    const run = JSON.parse(env.RUNS || '[]').find(r => r.workflow === 'preview-lane-reclaim')?.runId ?? null;
+    const record = run && trySelf('run', { run }), found = record?.found === false ? null : record, outputs = found?.status?.outputs ?? {};
+    const ok = found?.state === 'succeeded' && isTrue(outputs.instanceReclaimed);
+    recordReclaim(ledger, env.ATTEMPT, ok
+      ? { ok, run, instanceReclaimed: true, spaceDeleted: isTrue(outputs.spaceDeleted), spaceDeletionPending: isTrue(outputs.spaceDeletionPending) }
+      : { ok, run, error: !run ? 'run-workflows 没有给出 preview-lane-reclaim 的子运行' : !found ? `读不到回收运行 ${run}` : `回收运行 ${run} 没有报告实例已回收（instanceReclaimed=${outputs.instanceReclaimed ?? '无'}）` });
+    save(ledger);
+    output('route', ok ? 'next' : 'failed');
+    break;
+  }
+  // run-workflows 失败：从节点历史读出这一次的原始错误与子运行，记一次失败（仍待回收）；同一次失败（同一个 executionId）重放只记一次。
+  case 'lane-error': {
+    const lane = laneOf(env.ATTEMPT), { executionId, error, called } = lastFailure('lane-reclaim');
+    if (!(executionId && lane.reclaim.execution === executionId)) {
+      recordReclaim(ledger, env.ATTEMPT, { ok: false, error: error || '读不到失败原因', run: called[0]?.run ?? null });
+      lane.reclaim.execution = executionId;
+      save(ledger);
+    }
+    break;
+  }
+  case 'lane-ask': {
+    const lane = laneOf(env.ATTEMPT), { binding, reclaim } = lane;
+    output('body', [`${laneLabel(lane)}（阶段 ${lane.stageId}，后端项目 ${binding.backendProjectId} @ ${binding.backendCommit}，空间 ${binding.space}）回收失败，第 ${reclaim.attempts} 次：${reclaim.lastError}`,
+      reclaim.run ? `回收运行：coda://workflow-runs/${reclaim.run}` : '', '泳道仍记为待回收，不会当作已收。'].filter(Boolean).join('\n'));
+    break;
+  }
+  // 「重试」回到回收循环再收这一条；「先保留待回收」写明理由，本轮跳过它续接原路线，下一个回收点或交付收尾时再试。
+  case 'lane-stuck': {
+    const { choice, note = '' } = response(), lane = laneOf(env.ATTEMPT);
+    if (choice === 'keep') {
+      if (!note.trim()) { output('feedback', '先保留待回收必须在备注中写理由。'); output('route', 'stuck'); break; }
+      lane.deferred = { reason: note.trim(), at: now() };
+      if (!ledger.laneLoop.skipped.includes(env.ATTEMPT)) ledger.laneLoop.skipped.push(env.ATTEMPT);
+      save(ledger);
+    }
+    output('feedback', '');
+    output('route', 'next');
     break;
   }
   case 'verify': {
