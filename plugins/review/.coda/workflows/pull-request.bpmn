@@ -162,7 +162,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
           <coda:env name="FOCUS" value="=inputs.focus" />
           <coda:env name="CHECKS" value="=checks.lines" />
           <coda:env name="LAST" value="=review" />
-          <coda:env name="RELEASED" value='=if reviewing.overridden = true then reviewing.head else ""' />
+          <coda:env name="RELEASED" value='=if reviewing.overridden = true and not(approve.chose.send = true) then reviewing.head else ""' />
           <coda:output name="decision" />
           <coda:output name="passed" />
           <coda:output name="changes" />

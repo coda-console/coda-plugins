@@ -22,6 +22,14 @@ const contractOf = () => {
 const self = (name, input) => JSON.parse(command('coda', ['self', name, JSON.stringify(input)]));
 const stop = text => { console.error(text); process.exit(1); };
 
+// 整体评审还没关的必须修，没被独立评审关掉就一直待复核（state.pendingMust { head, must }）：整体评审随版本作废（voidGates）、需求运行从头重跑
+// （branch 重写 develop.json）都留下它们；有更早留下的就沿用。新 head 上的整体评审评完、给出新结论才清掉（overall-reviewed）。
+// 函数声明：branch 在下面的常量初始化之前就用它。
+function pendingMustOf(s) {
+  const open = (s?.overall?.must ?? []).filter(f => f.status !== 'declined');
+  return open.length ? { head: s.overall.head, must: open } : s?.pendingMust;
+}
+
 // 用户开启时由主 Agent 写的需求：备注第一行是需求名，其后是目标与完成标准。
 if (action === 'brief') {
   const [first = '', ...rest] = (JSON.parse(env.BRIEF).note ?? '').trim().split(/\r?\n/);
@@ -52,8 +60,11 @@ if (action === 'branch') {
     git('push', 'origin', `FETCH_HEAD:refs/heads/${branch}`);
   }
   // 块的合入结果（含带问题放行）是合进需求分支的事实，从头重跑也留着：按需求分支上还在的提交再认。
-  const { pushed, lead, sources, leadChangesRequested, pieceResults } = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {};
+  // 待复核的必须修、没收到回执的跟上目标分支的块，同块回执一样是这条需求分支上的事实，从头重跑也留着。
+  const old = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {}, { pushed, lead, sources, leadChangesRequested, pieceResults, lostSyncs } = old;
+  const pendingMust = pendingMustOf(old);
   writeFileSync(statePath, JSON.stringify({ title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed }, ...pieceResults && { pieceResults },
+    ...pendingMust && { pendingMust }, ...lostSyncs && { lostSyncs },
     ...configuredLead && { lead: lead ?? { threadId: env.CODA_THREAD_ID, selection: JSON.parse(env.LEAD_SESSION || 'null'), impl: env.LEAD_AGENT_IMPL || null },
       sources: sources ?? {}, leadChangesRequested } }));
   for (const [name, value] of Object.entries({ title: env.TITLE, goal: env.GOAL, base, branch })) output(name, value);
@@ -75,7 +86,8 @@ const prRevision = () => viewPr(state.pr, 'baseRefName,baseRefOid,headRefOid');
 // 作废的整体评审还有没关的必须修：单独留在 state.pendingMust { head, must }，它们没被独立评审关掉，在新 head 上待复核（overallCard），
 // 直到新 head 上的整体评审评完、给出新结论才清掉。
 const voidGates = () => {
-  if (state.overall && openMust(state.overall).length) state.pendingMust = { head: state.overall.head, must: openMust(state.overall) };
+  const pending = pendingMustOf(state);
+  if (pending) state.pendingMust = pending;
   for (const key of ['checks', 'overall', 'outcome', 'settled', 'reviewedPieces', 'signoff', 'leadSnapshot', 'leadEscalation', 'overallOverride']) delete state[key];
 };
 // PR 现在还是记下的这一版：目标分支名、目标分支的提交、PR 的提交都没变。变了先作废（只改内存，调用方随后落盘），返回原因；没变返回空串。
@@ -129,7 +141,7 @@ const pieces = (base, head) => {
   const first = new Set(git('log', '--first-parent', '--format=%H', range).split('\n'));
   const lines = git('log', '--topo-order', '--reverse', '--format=%H%x09%s%x09%(trailers:key=Coda-Piece,valueonly,separator=%x2C)', range).split('\n').filter(Boolean);
   return lines.map(line => line.split('\t')).filter(([commit, , run]) => (run || first.has(commit)) && !direct.has(commit))
-    .map(([commit, subject, run]) => `- ${run ? `[\`${commit.slice(0, 12)}\`](coda://workflow-runs/${run})` : `\`${commit.slice(0, 12)}\``} ${subject}${run && !state.pieceResults?.[run] ? ` ${UNCONFIRMED}` : ''}`).join('\n') || '（还没有合进需求分支的块）';
+    .map(([commit, subject, run]) => `- ${run ? `[\`${commit.slice(0, 12)}\`](coda://workflow-runs/${run})` : `\`${commit.slice(0, 12)}\``} ${subject}${(run ? !state.pieceResults?.[run] : syncUnreceipted().includes(commit)) ? ` ${UNCONFIRMED}` : ''}`).join('\n') || '（还没有合进需求分支的块）';
 };
 
 // 这次提交验收的项目检查是否带契约：契约模式，且这次没勾「交用户批准」。
@@ -195,7 +207,11 @@ const overallCard = () => {
 };
 // 带 Coda-Piece 合进需求分支、却没收到合入回执的块（pieceResults 里没有它）：它的评审没人知道。当前 head 上独立的整体评审没评清之前，
 // 填了整体评审者就得重评，也不自动合并。
-const unreceipted = () => (state.landed ?? []).filter(run => !state.pieceResults?.[run]);
+// 跟上目标分支的块以执行者的合并提交快进、不带 Coda-Piece：它没正常结束时（piece-failed）记下派它之前的需求分支 head（state.lostSyncs），
+// 开 PR 时（pr，有检出）看需求分支是不是从那里推进了：推进来的 first-parent 提交里，不带 Coda-Piece、不是流程直接推的、也不是收到回执的块的，
+// 就是它没回执的合入（state.syncUnreceipted，提交号）。
+const syncUnreceipted = () => state.syncUnreceipted ?? [];
+const unreceipted = () => [...(state.landed ?? []).filter(run => !state.pieceResults?.[run]), ...syncUnreceipted()];
 
 // 带问题放行（README.md「带问题放行」）：块合入时带着未关闭的必须修（piece 的 overridden，记在 state.pieceResults，按块运行 ID），
 // 或主 Agent 在「整体评审结论」带着未关闭的必须修选了「继续验收」（state.overallOverride { head, reason, openFindings }，绑定当时的需求分支 head，
@@ -293,6 +309,7 @@ switch (action) {
   }
   // 块合进了需求分支：下一次「需求进行中」写上合入的提交和块的运行。最后一次交付评成了的块记进 reviewedPieces，整体评审与自动合并看它。
   case 'piece-landed': {
+    delete state.dispatched;
     if (env.REVIEWED === 'true') (state.reviewedPieces ??= []).push(env.PIECE_RUN);
     if (direct && env.PIECE_SOURCE) {
       const source = JSON.parse(env.PIECE_SOURCE);
@@ -312,7 +329,15 @@ switch (action) {
   }
   // 块没正常结束（失败、被取消，或主 Agent 在块里选了放弃）：引擎只把调用失败交给出错边界，不带被调运行的原因，所以指向本运行里调用的块。
   // 合入状态不能断言：piece.mjs 的 land 先推需求分支再删临时分支，删除失败时块失败但提交已经合进去了。
+  // 派块之前记下需求分支当时的 head（这一步有检出）：跟上目标分支的块没正常结束时，据它认出它推进来的提交。
+  case 'piece-dispatch':
+    state.dispatched = { title: env.TITLE, sync: env.SYNC === 'true', before: fetched(state.branch) };
+    save();
+    break;
   case 'piece-failed':
+    if (state.dispatched?.sync) (state.lostSyncs ??= []).push({ title: state.dispatched.title, before: state.dispatched.before });
+    delete state.dispatched;
+    save();
     back(`块「${env.TITLE}」没有正常结束：块运行失败、被取消，或你在块里选了放弃。它可能已经合进需求分支 ${state.branch}（比如合入后删临时分支失败），合入状态待核实。\n先核实再决定：看需求分支 ${state.branch} 最新的提交里有没有这一块（普通的块说明带 Coda-Piece: <块运行 ID>，跟上目标分支的块是执行者的合并提交），再用 workflow_status 查看本运行 coda://workflow-runs/${env.GITHUB_RUN_ID} 的步骤「块」调用的块运行，读它的结局、错误和日志；确认没合进才重新派这一块。`);
     break;
   case 'paused': {
@@ -344,6 +369,11 @@ switch (action) {
     // 块的合入结果只认合入提交还在需求分支上（目标分支提交..head 之间）的：跟上目标分支的块（合并提交没有 trailer）也按提交认。
     const live = new Set(git('rev-list', `${base}..${state.head}`).split('\n').filter(Boolean));
     state.livePieces = Object.keys(state.pieceResults ?? {}).filter(run => live.has(state.pieceResults[run].commit));
+    // 没正常结束的跟上目标分支的块：需求分支从派它之前的 head 推进了，推进来的 first-parent 提交里没法归到别处的，就是它没回执的合入。
+    const receipted = new Set(Object.values(state.pieceResults ?? {}).map(p => p.commit)), flowPushed = new Set((state.pushed ?? []).map(p => p.commit));
+    state.syncUnreceipted = [...new Set((state.lostSyncs ?? []).filter(({ before }) => before && before !== state.head && ancestor(before, state.head))
+      .flatMap(({ before }) => git('log', '--first-parent', '--format=%H%x09%(trailers:key=Coda-Piece,valueonly)', `${before}..${state.head}`).split('\n').filter(Boolean)
+        .map(line => line.split('\t')).filter(([commit, run]) => !run && !flowPushed.has(commit) && !receipted.has(commit) && live.has(commit)).map(([commit]) => commit)))];
     const pushedSummary = state.pushed?.length ? `\n\n### 流程直接推到需求分支的提交\n${state.pushed.map(p => `- \`${p.commit.slice(0, 12)}\` ${p.subject}（${p.why}）`).join('\n')}` : '';
     // 汇报原样放最前面，不解析也不补标题：主 Agent 写没写「###」都照样拼。
     const summary = `${state.report}\n\n### 块\n${pieces(base, state.head)}${pushedSummary}\n\n${changes(base, state.head)}`;

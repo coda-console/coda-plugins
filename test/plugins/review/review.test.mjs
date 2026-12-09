@@ -296,9 +296,17 @@ test('pull request: every new version is reviewed, past three reworks the sessio
   assert.equal(evaluate(envs('release-check').PR.slice(1), { github: { event: {} }, inputs: { pr: 'https://github.com/o/r/pull/8' } }).value, 'https://github.com/o/r/pull/8');
   assert.ok(values('review').some(v => v.$type === 'coda:Output' && v.name === 'openList'));
   // 上次已带问题放行的提交（reviewing.head）交给评审：之后再推的提交（如合并前检查没过后修的）不算返工。
-  assert.equal(evaluate(envs('review').RELEASED.slice(1), { reviewing: { overridden: true, head: 'h4' } }).value, 'h4');
-  assert.equal(evaluate(envs('review').RELEASED.slice(1), { reviewing: { overridden: false, head: 'h4' } }).value, '');
-  assert.equal(evaluate(envs('review').RELEASED.slice(1), {}).value, '');
+  // 真实的 BPMN 表达式求值：H1 带问题放行后，用户在批准卡选「合并」（随后合并前检查没过推 H2）或还没答批准卡、卡上没答复：传 H1，H2 不算评审返工；
+  // 用户选「让 Agent 处理评审意见」退回（推 H2 是按评审意见修）：不传，H2 照算返工。没放行过的不传。
+  const released = context => evaluate(envs('review').RELEASED.slice(1), context).value;
+  const h1 = { reviewing: { overridden: true, head: 'h4' } };
+  assert.equal(released(h1), 'h4', '没进过批准卡（approve 为空）');
+  assert.equal(released({ ...h1, approve: null }), 'h4');
+  assert.equal(released({ ...h1, approve: { result: 'completed', choice: 'merge', chose: { merge: true } } }), 'h4', '选了合并：之后的提交是修合并前检查，不算返工');
+  assert.equal(released({ ...h1, approve: { result: 'completed', choice: 'merge', chose: { merge: true, send: false, close: false } } }), 'h4');
+  assert.equal(released({ ...h1, approve: { result: 'completed', choice: 'send', chose: { send: true } } }), '', '选了「让 Agent 处理评审意见」：H2 算返工');
+  assert.equal(released({ reviewing: { overridden: false, head: 'h4' }, approve: { chose: { merge: true } } }), '');
+  assert.equal(released({}), '');
   assert.equal(route('release-how', { 'release-check': { route: 'fix' } }), 'fix');
   assert.equal(route('release-how', { 'release-check': { route: 'released' } }), 'released');
   const ended = (id, context) => Object.fromEntries(values(id).filter(v => v.$type === 'coda:Output').map(v => [v.name, v.value.startsWith('=') ? evaluate(v.value.slice(1), context).value : v.value]));
@@ -389,7 +397,7 @@ test('review.mjs counts a rework when the last review asked for changes and this
   assert.deepEqual(review({ changes: 'true', head: other, base: 'main', reworks: '3', count: '4' }, { RELEASED: 'c'.repeat(40) }), ['4', '5', 'true'], '放行的是别的提交：照算');
 });
 
-test('release.mjs writes the release back to the pull request body between fixed markers: the author\'s text stays, a retry or a later release replaces the same block', t => {
+test('release.mjs writes the release back to the pull request body between this run\'s markers: the author\'s text (even a fenced example of the marker) stays, a retry or a later release replaces only this run\'s block', t => {
   const root = mkdtempSync(join(tmpdir(), 'review-release-pr-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, 'bin'), out = join(root, 'out'), bodyFile = join(root, 'body.md'), calls = join(root, 'calls');
@@ -410,7 +418,7 @@ else process.exit(3);
   const run = (note, extra = {}, code = 0) => {
     writeFileSync(out, ''); writeFileSync(calls, '');
     const done = spawnSync(process.execPath, [release], { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}`, FIXTURE: root, RUNNER_TEMP: root, GITHUB_OUTPUT: out,
-      ANSWER: JSON.stringify({ result: 'completed', choice: 'release', note }), TOKEN: 'h:3', PR: 'https://github.com/acme/app/pull/7', HEAD: 'a'.repeat(40), REWORKS: '4',
+      ANSWER: JSON.stringify({ result: 'completed', choice: 'release', note }), TOKEN: 'h:3', PR: 'https://github.com/acme/app/pull/7', HEAD: 'a'.repeat(40), REWORKS: '4', GITHUB_RUN_ID: 'run-77',
       OPEN_LIST: '- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', ...extra } });
     assert.equal(done.status, code, done.stderr);
     return { stderr: done.stderr, calls: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)),
@@ -418,15 +426,24 @@ else process.exit(3);
   };
   const author = '## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n';
   writeFileSync(bodyFile, author);
-  const block = reason => ['<!-- coda:review-override -->', '### ⚠ 评审要求修改 · 主 Agent 带问题放行', `- **被评提交**：\`${'a'.repeat(40)}\``, '- **已返工**：4 轮',
-    '- **未关闭的必须修**：\n- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', `- **主 Agent 的放行理由**：\n${reason}`, '<!-- /coda:review-override -->'].join('\n');
+  const block = reason => ['<!-- coda:review-override:run-77 -->', '### ⚠ 评审要求修改 · 主 Agent 带问题放行', `- **被评提交**：\`${'a'.repeat(40)}\``, '- **已返工**：4 轮',
+    '- **未关闭的必须修**：\n- abc-1 漏了空值（`a.js:3`）\n- abc-2 重试没有上限（`net.js:9`）', `- **主 Agent 的放行理由**：\n${reason}`, '<!-- /coda:review-override:run-77 -->'].join('\n');
   const first = run(' 只影响少见路径\n已记 issue #9 ');
   assert.equal(first.outputs.route, 'released');
   assert.equal(readFileSync(bodyFile, 'utf8'), `## 做了什么\n\n作者写的正文，<!-- 作者自己的注释 --> 原样保留。\n\n${block('> 只影响少见路径\n> 已记 issue #9')}`);
   assert.deepEqual(first.calls.map(c => c.slice(4, 6)), [['--jq', '.body // ""'], ['-X', 'PATCH']], '只用 gh api 读写这个 PR，不用 gh pr edit');
   // 重试（同一次放行再跑）：同一段原地替换，不叠第二段。
   run(' 只影响少见路径\n已记 issue #9 ');
-  assert.equal(readFileSync(bodyFile, 'utf8').split('<!-- coda:review-override -->').length, 2);
+  assert.equal(readFileSync(bodyFile, 'utf8').split('<!-- coda:review-override:run-77 -->').length, 2);
+  // 作者正文的代码围栏里引用了通用标记的写法（文档示例），还有别的运行留下的放行记录：都不是本运行的标记，原样保留；本运行的记录接在末尾，重试只换本运行那段。
+  const kept = readFileSync(bodyFile, 'utf8');
+  const example = '## 说明\n\n```html\n<!-- coda:review-override -->\n示例正文\n<!-- /coda:review-override -->\n```\n\n<!-- coda:review-override:run-1 -->\n别的运行的记录\n<!-- /coda:review-override:run-1 -->';
+  writeFileSync(bodyFile, example);
+  run('第一次');
+  assert.equal(readFileSync(bodyFile, 'utf8'), `${example}\n\n${block('> 第一次')}`);
+  run('重试');
+  assert.equal(readFileSync(bodyFile, 'utf8'), `${example}\n\n${block('> 重试')}`, '围栏示例与别的运行的记录原样，本运行那段幂等替换');
+  writeFileSync(bodyFile, kept);
   // 作者之后在放行记录后面又写了东西；再次放行（新理由）：只替换那一段，前后的原文都在。
   writeFileSync(bodyFile, `${readFileSync(bodyFile, 'utf8')}\n\n作者后来补的一段。`);
   run('换了理由');

@@ -110,7 +110,13 @@
     <sequenceFlow id="progress-route" sourceRef="progress-result" targetRef="after-progress" />
     <exclusiveGateway id="after-progress" name="派块、提交验收、暂停还是放弃" default="progress-submit" />
     <sequenceFlow id="progress-note" sourceRef="after-progress" targetRef="progress"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "progress"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="progress-piece" sourceRef="after-progress" targetRef="piece"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "piece"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="progress-piece" sourceRef="after-progress" targetRef="piece-dispatch"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "piece"</conditionExpression></sequenceFlow>
+    <!-- 派块之前记下需求分支当时的 head：跟上目标分支的块不带 Coda-Piece，没正常结束时据它认出推进来的、没收到回执的合入。 -->
+    <scriptTask id="piece-dispatch" name="记下派块前的需求分支" scriptFormat="bash" coda:timeout="5">
+      <extensionElements><coda:env name="TITLE" value="=progress-result.title" /><coda:env name="SYNC" value="=progress-result.sync" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" piece-dispatch</script>
+    </scriptTask>
+    <sequenceFlow id="piece-dispatched" sourceRef="piece-dispatch" targetRef="piece" />
     <sequenceFlow id="progress-pause" sourceRef="after-progress" targetRef="paused"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "pause"</conditionExpression></sequenceFlow>
     <sequenceFlow id="progress-abandon" sourceRef="after-progress" targetRef="abandoned-flows"><conditionExpression xsi:type="tFormalExpression">=progress-result.route = "abandon"</conditionExpression></sequenceFlow>
     <!-- 派块：调用块（piece），是本运行的子运行（取消需求运行时一起停，运行页「调用的流程」列出每一块），它的人工任务照旧交给发起需求运行的会话。

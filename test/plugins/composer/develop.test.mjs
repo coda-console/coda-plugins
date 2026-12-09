@@ -752,7 +752,10 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('resume'), 'progress');
   assert.equal(nodes.progress.assignee, undefined);
   assert.deepEqual(values(nodes.progress).map(v => [v.id, v.name, v.note]), [['submit', '提交验收', 'required'], ['piece', '派一块', 'required'], ['sync', '跟上目标分支', undefined], ['pause', '暂停', 'required'], ['abandon', '放弃', undefined]]);
-  for (const [value, target] of [['progress', 'progress'], ['piece', 'piece'], ['pause', 'paused'], ['abandon', 'abandoned-flows'], ['submit', 'sync']]) assert.equal(route('after-progress', { 'progress-result': { route: value } }), target);
+  for (const [value, target] of [['progress', 'progress'], ['piece', 'piece-dispatch'], ['pause', 'paused'], ['abandon', 'abandoned-flows'], ['submit', 'sync']]) assert.equal(route('after-progress', { 'progress-result': { route: value } }), target);
+  // 派块之前先记下需求分支的 head（有检出）：跟上目标分支的块没回执时据它认出推进来的提交。
+  assert.deepEqual([next('piece-dispatch'), nodes['piece-dispatch'].checkout], ['piece', undefined]);
+  assert.deepEqual(params('piece-dispatch'), { TITLE: '=progress-result.title', SYNC: '=progress-result.sync' });
   // 「提交验收」带勾选项「重新整体评审」：默认不勾，只在填了整体评审者时给出。
   const again = values(nodes.progress)[0].options[0];
   assert.deepEqual([again.id, again.name, again.default], ['again', '重新整体评审', 'false']);
@@ -2045,4 +2048,76 @@ test('H1 整体评审干净后又合进一块、却没收到它的合入回执�
   f.run('overall-plan', { REVIEWER: 'true' });
   f.run('overall-reviewed', reviewed([]));
   assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.auto, 'true', 'H2 上独立的整体评审干净：可以自动合并');
+});
+
+test('跟上目标分支的块（sync，不带 Coda-Piece）推进了需求分支却没收到回执（删临时分支失败走 piece-failed）：认出它推进来的提交，汇总注明、不按单块跳过整体评审、没评清不自动合并', t => {
+  const run = receiptSync => {
+    const f = fixture(t); f.run('branch');
+    const one = f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+    f.run('piece-landed', { TITLE: '块一', COMMIT: one, PIECE_RUN: 'piece-1', REVIEWED: 'true', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
+    // 派「跟上 main」：派之前记下需求分支的 head。
+    f.run('piece-dispatch', { TITLE: '跟上 main', SYNC: 'true' });
+    assert.deepEqual(f.state().dispatched, { title: '跟上 main', sync: true, before: one });
+    // 执行者把 main 合进来（它其实带着必须修），合并提交快进进需求分支：不带 Coda-Piece。
+    const main = f.advanceMain('m', 'main moved');
+    f.git('fetch', '-q', 'origin', 'req/run-1'); f.git('switch', '-q', '--detach', 'FETCH_HEAD'); f.git('merge', '-q', '--no-ff', '--no-edit', main);
+    f.git('push', '-q', 'origin', 'HEAD:refs/heads/req/run-1');
+    const synced = f.git('rev-parse', 'HEAD');
+    if (receiptSync) f.run('piece-landed', { TITLE: '跟上 main', COMMIT: synced, PIECE_RUN: 'piece-sync', REVIEWED: 'true', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
+    else f.run('piece-failed', { TITLE: '跟上 main' });
+    assert.equal(f.state().dispatched, undefined);
+    return { f, pr: submitTo(f), synced };
+  };
+  const { f, pr, synced } = run(false);
+  assert.deepEqual([f.state().landed, f.state().syncUnreceipted], [['piece-1'], [synced]], 'landed 只认 Coda-Piece，跟上目标分支的块按派块前的 head 认出来');
+  const line = pr.summary.split('\n').find(l => l.includes(synced.slice(0, 12)));
+  assert.ok(line.endsWith('（未收到正常合入回执，请核对块评审记录）'), line);
+  assert.ok(pr.summary.split('\n').find(l => l.includes('piece-1')).endsWith(' 块一'), '收到回执的块不注');
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true', '不按「只合进了一块且评成过」跳过整体评审');
+  f.run('overall-plan', { REVIEWER: 'false' });
+  assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.auto, 'false', '没评：不自动合并');
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([]));
+  assert.equal(f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs.auto, 'true', '当前 head 上独立的整体评审评清了才行');
+  // 对照：同样的跟上目标分支的块正常交回了回执：不注、照旧按单块跳过整体评审、可以自动合并。
+  const normal = run(true);
+  assert.deepEqual(normal.f.state().syncUnreceipted, []);
+  assert.doesNotMatch(normal.pr.summary, /未收到正常合入回执/);
+  assert.equal(normal.f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'false');
+  assert.equal(normal.f.run('overall', { SUMMARY: normal.pr.summary, AUTO: 'true' }).outputs.auto, 'true');
+});
+
+test('需求运行从头重跑（branch 重写 develop.json）：整体评审没关的必须修留作待复核；重跑后复评没评成，仍列出、要写理由、进 memberReady', t => {
+  const f = fixture(t), asMember = { DELIVERY: 'deliver-1' }; f.run('branch', asMember);
+  const one = f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  f.run('piece-landed', { TITLE: '块一', COMMIT: one, PIECE_RUN: 'piece-1', REVIEWED: 'true', BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0' });
+  let pr = submitTo(f, { again: true }, asMember);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }]));
+  const h1 = f.state().head;
+  // 从头重跑：branch 重写 develop.json，整体评审没了，没关的必须修留下来。
+  f.run('branch', asMember);
+  assert.equal(f.state().overall, undefined);
+  assert.deepEqual(f.state().pendingMust, { head: h1, must: [{ level: 'must', kind: 'correctness', title: '登录后停在空白页', location: 'app.mjs:3', detail: '跳转写错' }] });
+  // 再从头重跑一次（这次没有 overall）：沿用留下的。
+  f.run('branch', asMember);
+  assert.equal(f.state().pendingMust.head, h1);
+  pr = submitTo(f, {}, asMember);
+  assert.equal(f.run('overall-plan', { REVIEWER: 'true' }).outputs.review, 'true', '待复核的必须修：在当前 head 上重评');
+  f.run('overall-reviewed', reviewed([], { DECISION: 'INCOMPLETE', LINE: '评审没有完成：没有合格的 review 代码块', FINDINGS: '[]', REPORT: '' }));
+  const card = f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+  assert.equal(card.route, 'review');
+  assert.ok(card.review.endsWith(`上一次评完的整体评审（需求分支 head ${h1.slice(0, 12)}）还没关的必须修，这一轮没有重新核实，在当前 head 上待复核：\n- 登录后停在空白页（app.mjs:3）`), card.review);
+  assert.equal(f.answer('review', 'REVIEW', 'continue', '').route, 'review', '零备注不能继续');
+  assert.equal(f.answer('review', 'REVIEW', 'continue', '重跑后复评没评成，先放行').route, 'continue');
+  const released = f.run('overall', { SUMMARY: pr.summary, AUTO: 'true' }).outputs;
+  assert.deepEqual([released.overridden, released.auto], ['true', 'false']);
+  const member = JSON.parse(ready(f).outputs.memberReady);
+  assert.deepEqual(member.reviewOverride.openFindings.map(x => x.title), ['登录后停在空白页']);
+  assert.match(member.reviewOverride.reason, /重跑后复评没评成，先放行/);
+  // 评完给出新结论才清掉。
+  submitTo(f, { again: true }, asMember);
+  f.run('overall-plan', { REVIEWER: 'true' });
+  f.run('overall-reviewed', reviewed([]));
+  assert.equal(f.state().pendingMust, undefined);
 });

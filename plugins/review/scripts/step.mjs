@@ -51,13 +51,17 @@ export async function baseOf(url, targetBranch = '') {
   return { error: `读不到 PR 的 base：${error}` };
 }
 
-export const OVERRIDE_OPEN = '<!-- coda:review-override -->', OVERRIDE_CLOSE = '<!-- /coda:review-override -->';
-// PR 生命流程写回 PR 正文的放行记录（release.mjs）：那一段，以及把它放进正文——已有（同一对标记之间）就原地替换，没有就接在作者原文后面。
-export const overrideRecord = ({ head, reworks, openList, reason }) => [OVERRIDE_OPEN, '### ⚠ 评审要求修改 · 主 Agent 带问题放行',
-  `- **被评提交**：\`${head}\``, `- **已返工**：${reworks} 轮`, `- **未关闭的必须修**：\n${openList.trim() || '（没有列出）'}`,
-  `- **主 Agent 的放行理由**：\n${reason.split(/\r?\n/).map(line => `> ${line}`).join('\n')}`, OVERRIDE_CLOSE].join('\n');
-export const withOverrideRecord = (body, block) => {
-  const text = String(body ?? ''), start = text.indexOf(OVERRIDE_OPEN), end = text.indexOf(OVERRIDE_CLOSE, start);
-  if (start >= 0 && end >= 0) return `${text.slice(0, start)}${block}${text.slice(end + OVERRIDE_CLOSE.length)}`;
+// PR 生命流程写回 PR 正文的放行记录（release.mjs）。标记带本运行的 ID：作者正文里（比如代码围栏中的文档示例）出现的通用写法
+// `<!-- coda:review-override -->` 或别的运行的标记都不是它，绝不替换；本运行的标记已在就原地替换那一段（重试、再次放行），没有就接在作者原文后面。
+export const overrideMarkers = runId => [`<!-- coda:review-override:${runId} -->`, `<!-- /coda:review-override:${runId} -->`];
+export const overrideRecord = ({ runId, head, reworks, openList, reason }) => {
+  const [open, close] = overrideMarkers(runId);
+  return [open, '### ⚠ 评审要求修改 · 主 Agent 带问题放行',
+    `- **被评提交**：\`${head}\``, `- **已返工**：${reworks} 轮`, `- **未关闭的必须修**：\n${openList.trim() || '（没有列出）'}`,
+    `- **主 Agent 的放行理由**：\n${reason.split(/\r?\n/).map(line => `> ${line}`).join('\n')}`, close].join('\n');
+};
+export const withOverrideRecord = (body, block, runId) => {
+  const [open, close] = overrideMarkers(runId), text = String(body ?? ''), start = text.indexOf(open), end = start >= 0 ? text.indexOf(close, start) : -1;
+  if (start >= 0 && end >= 0) return `${text.slice(0, start)}${block}${text.slice(end + close.length)}`;
   return text.trim() ? `${text.replace(/\s+$/, '')}\n\n${block}` : block;
 };
