@@ -129,7 +129,7 @@ test('quotas count against each part\'s byte budget too; a body read only in par
   for (const part of parts) assert.ok(Buffer.byteLength(JSON.stringify(part)) <= PART_BYTES);
   assert.equal(parts.flatMap(part => part.quotas).length, 450);
   assert.equal(summarizeLending(parts, { from: 0, to: NOW + HOUR }).friends.get(LILY).out[0].quota.grant, 'out:g-0', '额度在别的份里也挂得上');
-  assert.deepEqual(lendingParts(lendingBody([], map, { now: NOW, complete: false })), [{ friends: [], grants: [], models: [], rows: [], quotas: [], incomplete: true }]);
+  assert.deepEqual(lendingParts(lendingBody([], map, { now: NOW, complete: false })), [{ friends: [], grants: [], models: [], rows: [], quotas: [], incomplete: true, normalized: true }]);
   assert.equal(summarizeLending(lendingParts(lendingBody([], map, { now: NOW, complete: false })), { from: 0, to: NOW }).incomplete, true);
 });
 
@@ -212,7 +212,7 @@ test('the sync record carries only hour, role, model and counts: UTC hours, fina
     fact({ providerId: MINE, authorizationId: 'g-1', usage: { asked: 'gpt-6-sol', input: 10, output: 1 } }), fact({ providerId: SPACE, authorizationId: null }), fact({ usage: null })];
   const bodies = buildLendingSyncBodies(facts, map, { now: NOW });
   assert.deepEqual(Object.keys(bodies), ['2026-12']);
-  assert.deepEqual(bodies['2026-12'], { v: 1, models: ['claude-opus-5-5', 'gpt-6-sol', 'unknown'], incomplete: false, rows: [
+  assert.deepEqual(bodies['2026-12'], { v: 1, models: ['claude-opus-5-5', 'gpt-6-sol', 'unknown'], incomplete: false, normalized: true, rows: [
     [HOURS[1], 0, 0, 100, 20, 300, 5, 1],
     [HOURS[0], 0, 0, 100, 20, 300, 5, 1],
     [HOURS[0], 0, 1, 7, 1, 0, 0, 1],
@@ -232,7 +232,7 @@ test('months are UTC chunks over the last 32 days; a readable host with no borro
   const bodies = buildLendingSyncBodies([fact({ startedAt: old, endedAt: old }), fact({ startedAt: nov, endedAt: nov }), fact()], map, { now: NOW });
   assert.deepEqual(Object.keys(bodies).sort(), ['2026-11', '2026-12']);
   assert.deepEqual(bodies['2026-11'].rows, [[Date.UTC(2026, 10, 20, 23), 0, 0, 100, 20, 300, 5, 1]], 'a 23:30 UTC run is in the 23:00 UTC hour whatever the local zone');
-  const none = { v: 1, models: [], rows: [], incomplete: false };
+  const none = { v: 1, models: [], rows: [], incomplete: false, normalized: true };
   assert.deepEqual(buildLendingSyncBodies([], map, { now: NOW }), { '2026-12': none });
   assert.deepEqual(buildLendingSyncBodies([fact({ providerId: SPACE, authorizationId: null }), fact({ startedAt: old, endedAt: old })], map, { now: NOW }), { '2026-12': none }, 'nothing borrowed in the window');
   assert.deepEqual(buildLendingSyncBodies([], map, { now: NOW, complete: false }), { '2026-12': { ...none, incomplete: true } });
@@ -301,4 +301,21 @@ test('summarizeLending marks a byModel cell partialBoundary when any hour in it 
   assert.equal(end.byModel.get('opus').find(cell => cell.dir === 'transit').partialBoundary, true, '跨过终点的整点');
   const whole = summarizeLending([body], { from: NOW - 6 * HOUR, to: NOW + HOUR });
   assert.ok(whole.byModel.get('opus').every(cell => cell.partialBoundary === undefined));
+});
+
+test('-free／:free 的型号：借用记录按基础型号记；回合仍记在请求型号上；缓存的旧记录读回时也按基础型号归并', () => {
+  const FLASH = 'deepseek-v4.1-flash';
+  const [models, turns] = byModel({ asked: `${FLASH}-free`, breakdown: [{ served: 'claude-haiku-5-5', input: 50 }, { model: `${FLASH}-free`, input: 7 }, { served: `${FLASH}:free`, input: 3 }] });
+  assert.deepEqual(models, { 'claude-haiku-5-5': [50, 0, 0, 0, 0], [FLASH]: [10, 0, 0, 0, 1] });
+  assert.equal(turns, 1);
+  assert.deepEqual(byModel({ asked: `opencode-zen/${FLASH}-free`, input: 4 })[0], { [`opencode-zen/${FLASH}`]: [4, 0, 0, 0, 1] });
+  // 升级前已写下的 lending 记录里还是带后缀的名字：页面按基础型号合起来，与消耗榜同一个键。
+  const old = { friends: [PAL], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: [`${FLASH}-free`, `${FLASH}:free`, FLASH], quotas: [], incomplete: false,
+    rows: [0, 1, 2].map(model => [NOW - HOUR, 0, 0, 0, model, 1, 0, 0, 0, 1]) };
+  const summary = summarizeLending([old], { ...window, prices: { [FLASH]: [10, 0, 0, 0] } });
+  assert.deepEqual([...summary.byModel.keys()], [FLASH]);
+  assert.deepEqual(summary.friends.get(PAL).in[0].models, [FLASH]);
+  assert.equal(summary.totals.in.totalTokens, 3);
+  assert.ok(Math.abs(summary.totals.in.cost - 30 / 1e6) < 1e-12, '三行都按基础型号的价计');
+  assert.equal(summary.totals.in.unpricedTokens, 0);
 });
