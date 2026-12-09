@@ -58,7 +58,8 @@ const message = e => String(e?.message ?? e);
  * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
  */
 /** `packets`：红包正本（lib/packet-store.mjs），没有状态目录时不给；红包授权当作 kind 为 packet 的授权行并进各处。 */
-export function createLending(coda, { store, packets = null, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, runtimeGateway = () => undefined } = {}) {
+/** `transit()`：转借（lib/transit-runtime.mjs），转发借入目标的红包授权（sourceKind 为 borrowed）的目录项与上游可用性由它答。 */
+export function createLending(coda, { store, packets = null, transit = () => null, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message), platform = process.platform, runtimeGateway = () => undefined } = {}) {
   const lendable = entry => (platform === 'darwin' || platform === 'linux') && isLocalAntigravity(entry);
   const lendsCodex = entry => platform === 'darwin' && isLocalCodex(entry);
   const native = entry => entry?.plugin === 'coda' && (isClaudeAgent(entry.spec) || isAntigravityAgent(entry.spec) || isCodexAgent(entry.spec));
@@ -149,7 +150,14 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
     const rows = (await grantRows()).filter(row => row.revokedAt === undefined && row.holder.machine === machine
       && subjectKey(agentSubject(row)) === subjectKey(subject)).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     const legacy = [], agents = [], gateway = runtimeGateway();
+    // 原生出借的 lineage 只有本机标记；转借的由 transit 接在上游后面。
+    const lineage = packets ? { lineage: [packets.nodeTag()] } : {};
     for (const row of rows) {
+      if (row.sourceKind === 'borrowed') {
+        const entry = await transit()?.catalogEntry(row);
+        if (entry) agents.push(entry);
+        continue;
+      }
       const record = await agentRecord(row.agent);
       if (!(row.friendMcp && localClaude(record) || lendable(record) || lendsCodex(record))) continue;
       const provider = await isolatedRuntime(record, { legacy: subject.kind === 'machine' });
@@ -166,7 +174,7 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
       if (row.subject) agents.push({ grant: row.id, agent: row.agent, label: row.label,
         spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer } : {}),
           ...(delegated ? { delegatedRuntime: true } : {}), ...(metered(row) || codex ? { isolatedOnly: true } : {}), ...(quotaShared(row) ? { shareQuota: true } : {}),
-          ...(row.kind === 'packet' ? { grantKind: 'packet', packetExpiresAt: row.packet.expiresAt } : {}) } });
+          ...(row.kind === 'packet' ? { grantKind: 'packet', packetExpiresAt: row.packet.expiresAt } : {}), ...lineage } });
     }
     if (subject.kind === 'rootAuthor' && roots.has(subject.key)) {
       for (const { offer, record, provider, bridge } of await spaceOffers()) {
@@ -174,7 +182,7 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
         agents.push({ grant: offer.grant, agent: offer.agent, label: offer.label,
           spec: { ...record.spec, friendMcp: true, isolatedOnly: true, delegatedRuntime: true, ...(offer.shareQuota ? { shareQuota: true } : {}),
             ...(offer.grantKind === 'packet' ? { grantKind: 'packet', packetExpiresAt: offer.expiresAt } : {}),
-            lender: { author: bridge.spec.author, name: await lenderName(bridge.owner) },
+            lender: { author: bridge.spec.author, name: await lenderName(bridge.owner) }, ...lineage,
             isolatedRuntime: { v: 1, target: provider.id, ...runtimeSpec(provider, record) } } });
       }
     }
@@ -207,6 +215,7 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
     for (const key of (await identity()).roots) syncCatalog({ kind: 'rootAuthor', key });
     for (const row of rows) if (unclean.has(row.id)) await forget(row);
     await drainPackets();
+    await transit()?.sync();
   }
 
   // 本机 Accord 变了：补没跟上的目录；好友表里原来有的机器不见了，授给它的每份授权按撤销撤掉（落盘、断流、forget、撤回目录）。
@@ -366,6 +375,8 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
   async function forgetParticipant(row, entry) {
     if (entry.delegated) {
       const provider = await coda.get({ kind: RUNTIME, id: entry.target });
+      // 本机发布的中转运行时：交给 Core 停流、叫上游 forget、清理映射。
+      if (provider?.local && provider.plugin === 'friends' && provider.spec.transit) return coda.isolated.stop({ runtime: entry.target, participant: entry.participant });
       const target = provider?.local && await runtime(provider.plugin);
       if (!target) throw fail('not_found', '隔离运行时尚不可用');
       const peers = entry.isolation ? [entry.isolation] : await legacyIsolationPeers(row);
@@ -518,15 +529,27 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
     const { machine: holder } = await identity({ strict: true });
     const policy = await store.agentExecutionGrant({ target, participant, authorizationId, agent: provider.spec.nativeAgent, holder, legacyMachine });
     if (!policy || caller.plugin === 'codex' && agentSubject(policy.row).kind !== 'rootAuthor') return null;
-    const { row, isolation } = policy;
+    return grantPolicy(policy);
+  }
+
+  // 一份授权此刻的执行授权（纯只读）。红包授权：只读正本此刻的状态，不能用（本层，或 `upstream()` 说上游已知不可用）就给结构化的拒绝且 limit 为 0，
+  // 能用就要求每轮结算、一次只跑一轮。
+  function grantPolicy({ row, isolation }, upstream = () => null) {
     const head = { subject: agentSubject(row), id: row.id, ...(isolation ? { isolation } : {}) };
-    // 红包授权：只读正本此刻的状态；不能用就给结构化的拒绝且 limit 为 0，能用就要求每轮结算、一次只跑一轮。
     if (row.kind === 'packet') {
-      const denied = packetDenial(row.packet, now());
+      const denied = packetDenial(row.packet, now()) ?? upstream();
       return { ...head, from: 0, to: row.packet.expiresAt, ...(denied ? { limit: 0, denied }
         : { limit: Number.MAX_SAFE_INTEGER, maxInflight: 1, settlementRevision: row.packet.settledRevision, requireSettlement: true }) };
     }
     return { ...head, ...(row.quota ?? { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER }) };
+  }
+
+  // 本机中转运行时 `target`（转借上游目标 `upstreamTarget`）上参与者的执行授权：只认绑在它上面、按好友根身份授出的转发红包授权。
+  async function transitGrant({ target, upstreamTarget, participant, authorizationId, upstream }) {
+    const { machine: holder } = await identity({ strict: true });
+    const policy = await store.agentExecutionGrant({ target, participant, authorizationId, agent: upstreamTarget, holder });
+    if (!policy || policy.row.sourceKind !== 'borrowed' || policy.row.transitRuntime !== target || agentSubject(policy.row).kind !== 'rootAuthor') return null;
+    return grantPolicy(policy, upstream);
   }
 
   async function register(name, handler) {
@@ -699,7 +722,11 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
     // 已领过的（上次的应答丢了来重试）先按正本给回原来那份：运行时离线、红包到期都不挡。
     const prior = packets.claimOf(packet.packetId, peer.rootAuthor);
     if (prior) return answer(prior, false);
-    const { provider } = await packetSource(packet.sourceId);
+    // 转发借入目标的：领到的授权绑在发包时落盘的中转运行时上；上游已知不可用就先不给领。
+    const relay = packet.sourceKind === 'borrowed' && transit();
+    const upstream = packet.sourceKind !== 'borrowed' ? null : relay ? relay.upstreamDenial(packet.sourceId) : { message: '转借暂不可用' };
+    if (upstream) return json({ ok: false, code: 'service_unavailable', message: `${upstream.message}，稍后再领` });
+    const provider = packet.sourceKind === 'borrowed' ? { id: packet.transitRuntimeId } : (await packetSource(packet.sourceId)).provider;
     if (!provider) return json({ ok: false, code: 'service_unavailable', message: '出借方的 Agent 暂时不可用，稍后再领' });
     let claimed;
     try { claimed = packets.claim({ packetId: packet.packetId, rootAuthor: peer.rootAuthor, granteeMachine: peer.machine, providerId: provider.id }); }
@@ -727,8 +754,10 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
     const { machine } = await identity({ strict: true });
     if (row.holder.machine !== machine || !matchesAgentSubject(row, ctx.caller)) throw refused();
     const grant = packets.grant(row.id);
+    // 转发的：本层能用但上游已知不可用时如实说上游不可用，不带上游的余额与身份。
+    const status = grant.status === 'active' && row.sourceKind === 'borrowed' && transit()?.upstreamDenial(row.agent) ? 'upstream_unavailable' : grant.status;
     return json({ kind: 'packet_budget', grant: grant.grantId, budgetMicroUsd: grant.budgetMicroUsd, spentMicroUsd: grant.spentMicroUsd,
-      remainingMicroUsd: grant.remainingMicroUsd, expiresAt: grant.expiresAt, status: grant.status, unpricedTokens: grant.unpricedTokens,
+      remainingMicroUsd: grant.remainingMicroUsd, expiresAt: grant.expiresAt, status, unpricedTokens: grant.unpricedTokens,
       pendingAudit: grant.unresolvedCount > 0 || grant.pendingRecheck > 0 });
   }
 
@@ -777,6 +806,10 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
   async function gatewayGrant(target, caller, machine) {
     for (const row of await grantRows()) {
       if (!row.subject || row.revokedAt !== undefined || row.holder.machine !== machine || !matchesAgentSubject(row, caller)) continue;
+      if (row.sourceKind === 'borrowed') {
+        if (target === targetId(machine, `${row.id}\0${row.transitRuntime}`)) return { target, grant: row.id, runtime: row.transitRuntime };
+        continue;
+      }
       const record = await agentRecord(row.agent);
       if (!(row.friendMcp && localClaude(record) || lendable(record) || lendsCodex(record))) continue;
       const provider = await isolatedRuntime(record);
@@ -832,6 +865,7 @@ export function createLending(coda, { store, packets = null, signRpc, retractRpc
   return {
     id: () => bridgeId,
     gatewayRoute,
+    transitGrant,
     packetSource,
     drainPackets,
     // `coda self` 的处理函数。

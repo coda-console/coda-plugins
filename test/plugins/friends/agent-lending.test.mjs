@@ -188,6 +188,7 @@ test('the bridge protocol is valid, exposes its friend streams and only reads co
   assert.deepEqual(definition.permissions['mcp-local'].streams, ['mcp-local']);
   assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] },
     { kind: 'coda/agent-runtime-gateway@1', streams: ['runtime-out', 'runtime-in', 'runtime-result'] },
+    { kind: 'coda/agent-runtime@1', streams: ['runtime-out', 'runtime-in', 'runtime-result'] },
     { kind: BRIDGE, streams: [...streams, 'runtime-out', 'runtime-in', 'session-v2', 'quota-summary', 'packet-claim', 'packet-budget'] }]);
   assert.deepEqual(definition.streams['quota-summary'].input.required, ['grant']);
   assert.equal(definition.streams['quota-summary'].shape, 'read');

@@ -5,7 +5,7 @@
 // 「共享」（授给好友的、好友授给本机的远程执行、最近的操作）经 postMessage(…, { machine }) 问各台的模块。
 // 「借给 TA 的 Agent」（出借端的 Agent 授权行：授出、撤销、状态）同样问详情所在那台的模块；状态都由模块的 agents.list 给，详情开着时每隔几秒重读一次。
 // 授出与修改只填展示名（历史授权的轮次额度只读显示，改名不动它），好友默认能读脱敏的剩余套餐额度；「借入的 Agent」读详情所在那台模块的 borrowed.list / borrowed.refresh（脱敏额度的缓存，与资源看板同一份），不碰隐私字段。
-// 红包：身份卡（几台时是各节）上的「发红包」在那台电脑上发本机原生 Agent 的红包（packets.*），出分享码与二维码、列出发过的并可收回；
+// 红包：身份卡（几台时是各节）上的「发红包」在那台电脑上发本机原生 Agent 或转发它借入的 Agent 的红包（packets.*），出分享码与二维码、列出发过的并可收回；
 // 领红包只由客户端带 args.claimPacket（初次打开的 coda.args 或之后的 context）打开确认弹层，页内没有手动领取的入口；确认前只做验签预览，
 // 几台电脑时须选定领到哪一台，确认领到后回 completePacketClaim('claimed')，取消或关闭回 'cancelled'。
 // 网络节点（friendNodes / removeFriendNode，试用）：分节标题行的入口打开抽屉，列出入了网却没完成互认的残留节点，删除由客户端弹确认框；
@@ -1175,9 +1175,11 @@ const usd = microUsd => `$${(microUsd / MICRO_USD).toFixed(2)}`;
 const daysLeft = expiresAt => (expiresAt <= Date.now() ? '已过期' : `剩 ${Math.ceil((expiresAt - Date.now()) / DAY_MS)} 天`);
 const PACKET_STATUS = { active: ['可领', 'bound'], exhausted: ['已领完', 'pending'], expired: ['已过期', 'pending'], revoking: ['收回未完成', 'conflict'], revoked: ['已收回', 'conflict'] };
 const PACKET_GRANT_STATUS = { active: ['可用', 'bound'], exhausted: ['已用完', 'pending'], expired: ['已过期', 'pending'], revoked: ['已收回', 'conflict'],
-  paused_audit: ['待核算，已暂停', 'conflict'] };
+  paused_audit: ['待核算，已暂停', 'conflict'], upstream_unavailable: ['上游不可用', 'conflict'] };
 
-// 发红包：在那台电脑上发它自己的原生 Agent。表单里的输入框不随重画重建（打字不丢焦点），输入只更新合计与按钮。
+// 发红包：在那台电脑上发它自己的原生 Agent，或转发它借入的 Agent（注明借自谁；不能转的列出原因、不可选）。表单里的输入框不随重画重建（打字不丢焦点），输入只更新合计与按钮。
+// 选项的值是「来源种类:ID」。
+const sourceOf = value => { const at = value.indexOf(':'); return at < 0 ? null : { kind: value.slice(0, at), id: value.slice(at + 1) }; };
 let pk = null;
 const packetsDialog = makeDialog({ title: '发红包', close: '完成', onClose: () => { pk = null; } });
 function openPackets(m) {
@@ -1198,7 +1200,7 @@ function openPackets(m) {
   showDialog(packetsDialog);
   drawPackets();
   const mine = pk;
-  ask(m, 'agents.targets').then(targets => { mine.agents = targets.filter(one => !one.holder); }, e => { mine.agentsProblem = `读不到这台电脑的 Agent：${e.message}`; })
+  ask(m, 'packets.sources').then(({ sources }) => { mine.agents = sources; }, e => { mine.agentsProblem = `读不到这台电脑的 Agent：${e.message}`; })
     .then(() => { if (pk === mine) drawPackets(); });
   readPackets(mine);
 }
@@ -1212,8 +1214,9 @@ async function choosePacketAgent(agent) {
   const mine = pk;
   Object.assign(mine, { agent: agent || null, estimate: null, problem: null });
   drawPackets();
-  if (!agent) return;
-  try { mine.estimate = await ask(mine.m, 'packets.estimate', { agent }, undefined, 30_000); }
+  const source = agent && sourceOf(agent);
+  if (!source) return;
+  try { mine.estimate = await ask(mine.m, 'packets.estimate', { agent: source.id, sourceKind: source.kind }, undefined, 30_000); }
   catch (e) { mine.estimate = { error: e.message }; }
   if (pk !== mine || mine.agent !== agent) return;
   const { form, estimate } = mine;
@@ -1252,7 +1255,8 @@ async function issuePacket() {
   Object.assign(mine, { busy: true, problem: null });
   drawPackets();
   try {
-    mine.made = await ask(mine.m, 'packets.issue', { agent: mine.agent, perShareMicroUsd: draft.perShareMicroUsd, shares: draft.shares, days: draft.days }, undefined, 60_000);
+    const source = sourceOf(mine.agent);
+    mine.made = await ask(mine.m, 'packets.issue', { agent: source.id, sourceKind: source.kind, perShareMicroUsd: draft.perShareMicroUsd, shares: draft.shares, days: draft.days }, undefined, 60_000);
     mine.copied = false;
   } catch (e) { mine.problem = e.message; }
   mine.busy = false;
@@ -1290,8 +1294,11 @@ function drawPackets() {
   const { form, made } = pk;
   form.agent.disabled = pk.busy;
   fill(form.agent, h('option', { value: '' }, '选择要发的 Agent'), (pk.agents ?? []).map(one => {
-    const option = h('option', { value: one.id }, one.title);
-    if (one.id === pk.agent) option.setAttribute('selected', '');
+    const value = `${one.kind}:${one.id}`;
+    const label = one.kind === 'borrowed' ? `${one.title} · 借自 ${one.friendName}${one.problem ? `（${one.problem}）` : ''}` : one.title;
+    const option = h('option', { value }, label);
+    if (one.problem) option.setAttribute('disabled', '');
+    if (value === pk.agent) option.setAttribute('selected', '');
     return option;
   }));
   form.agent.value = pk.agent ?? '';

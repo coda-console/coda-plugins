@@ -309,7 +309,10 @@
                     "required": ["from", "to", "limit"],
                     "additionalProperties": false
                   },
-                  "revokedAt": { "type": "integer", "minimum": 0 }
+                  "revokedAt": { "type": "integer", "minimum": 0 },
+                  "role": { "const": "transit" },
+                  "dir": { "const": 2 },
+                  "upstreamTarget": { "type": "string" }
                 },
                 "required": ["authorizationId", "friend", "subject", "agent", "agentId", "title"],
                 "additionalProperties": false
@@ -584,6 +587,7 @@
       "friends/session-share@1",
       "friends/agent-bridge@1",
       "coda/agent-runtime-gateway@1",
+      "coda/agent-runtime@1",
       "coda/resource@1"
     ],
     "records": [
@@ -598,6 +602,7 @@
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
       { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
+      { "kind": "coda/agent-runtime@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
       { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary", "packet-claim", "packet-budget"] }
     ],
     "reservedAccordKinds": [

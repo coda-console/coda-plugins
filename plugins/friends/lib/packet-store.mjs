@@ -6,9 +6,12 @@
 //   packet_grants        每份红包授权的正本：额度、已扣、Core 已结算版本 settled_revision、待核算笔数、状态；
 //   packet_charges       每轮冻结扣款，(grant_id, provider_id, execution_id) 唯一；
 //   pending_adjustments  迟到补账 / 人工核销 / 撤权待办，(grant_id, change_key) 唯一；先封 Core 旧版本再落账，落账后删除；
-//   packet_outbox        领取、撤权后要补的目录发布与清理，崩溃重启后接着做。
+//   packet_outbox        领取、撤权后要补的目录发布与清理，崩溃重启后接着做；
+//   node_tag             本机随机不透明的节点标记（lineage 防环用，不含机器名、公钥或上游拓扑），只有一行。
+// 转发借入目标的红包（source_kind 为 borrowed）：source_id 是本机借入的上游目标 UUID，transit_runtime_id 是本机发布的中转运行时，
+// upstream_lineage_json 是发包时上游目录带的 lineage，三者随红包落盘、此后不变。
 // 状态里的 expired 不落盘：按过期时刻现算，读的时候不写。
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -90,6 +93,10 @@ CREATE TABLE packet_outbox (
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT
 );
+`, `
+ALTER TABLE packets ADD COLUMN transit_runtime_id TEXT;
+ALTER TABLE packets ADD COLUMN upstream_lineage_json TEXT;
+CREATE TABLE node_tag (id INTEGER PRIMARY KEY CHECK (id = 1), tag TEXT NOT NULL);
 `];
 
 const refuse = (code, message) => Object.assign(new Error(message), { code, effects: 'none' });
@@ -130,6 +137,7 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
     agentName: row.agent_name, perShareMicroUsd: row.per_share_micro_usd, shares: row.shares, remainingShares: row.remaining_shares,
     issuedAt: row.issued_at, expiresAt: row.expires_at, status: packetStatus(row, now()), code: row.code,
     ...(row.revoked_at === null ? {} : { revokedAt: row.revoked_at }),
+    ...(row.source_kind === 'borrowed' ? { transitRuntimeId: row.transit_runtime_id, upstreamLineage: JSON.parse(row.upstream_lineage_json ?? '[]') } : {}),
   };
   // 授权的现时状态：撤权、待核算暂停、用尽落盘；过期按时刻现算（排在用尽、暂停之前也不改正本）。
   const grantStatus = (row, at) => (row.status === 'revoked' ? 'revoked' : at >= row.expires_at ? 'expired' : row.status);
@@ -155,21 +163,25 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
       type: 'agent', kind: 'packet', id: row.grant_id, holder: { machine: row.issuer_machine },
       subject: { kind: 'rootAuthor', key: row.grantee_root }, label: row.agent_name, agent: row.source_id, createdAt: row.created_at,
       ...(row.friend_mcp ? { friendMcp: true } : {}),
+      ...(row.source_kind === 'borrowed' ? { sourceKind: 'borrowed', transitRuntime: row.transit_runtime_id } : {}),
       ...(status === 'revoked' ? { revokedAt: row.revoked_at ?? row.expires_at } : status === 'expired' ? { revokedAt: row.expires_at } : {}),
       packet: { packetId: row.packet_id, providerId: row.provider_id, status, budgetMicroUsd: row.budget_micro_usd, spentMicroUsd: row.spent_micro_usd,
         settledRevision: row.settled_revision, unresolvedCount: row.unresolved_count, expiresAt: row.expires_at },
     };
   }
-  const AGENT_ROWS = `SELECT g.*, p.issuer_machine, p.source_id, p.agent_name, p.friend_mcp FROM packet_grants g JOIN packets p USING (packet_id)`;
+  const AGENT_ROWS = `SELECT g.*, p.issuer_machine, p.source_kind, p.source_id, p.transit_runtime_id, p.agent_name, p.friend_mcp FROM packet_grants g JOIN packets p USING (packet_id)`;
 
   // ---- 红包与领取 ----
 
-  function createPacket({ packetId, issuerRoot, issuerMachine, sourceKind = 'native', sourceId, agentName, friendMcp = false,
-    perShareMicroUsd, shares, issuedAt, expiresAt, code }) {
+  function createPacket({ packetId, issuerRoot, issuerMachine, sourceKind = 'native', sourceId, transitRuntimeId = null, upstreamLineage = [], agentName,
+    friendMcp = false, perShareMicroUsd, shares, issuedAt, expiresAt, code }) {
+    const borrowed = sourceKind === 'borrowed';
+    if (borrowed && !transitRuntimeId) throw refuse('invalid_input', '转发借入目标的红包须绑定本机中转运行时');
     return tx(() => {
-      run(`INSERT INTO packets (packet_id, issuer_root, issuer_machine, source_kind, source_id, agent_name, friend_mcp, per_share_micro_usd, shares,
-        remaining_shares, issued_at, expires_at, status, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
-      packetId, issuerRoot, issuerMachine, sourceKind, sourceId, agentName, friendMcp ? 1 : 0, perShareMicroUsd, shares, shares, issuedAt, expiresAt, code);
+      run(`INSERT INTO packets (packet_id, issuer_root, issuer_machine, source_kind, source_id, transit_runtime_id, upstream_lineage_json, agent_name, friend_mcp,
+        per_share_micro_usd, shares, remaining_shares, issued_at, expires_at, status, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+      packetId, issuerRoot, issuerMachine, sourceKind, sourceId, borrowed ? transitRuntimeId : null, borrowed ? JSON.stringify(upstreamLineage) : null,
+      agentName, friendMcp ? 1 : 0, perShareMicroUsd, shares, shares, issuedAt, expiresAt, code);
       return packetView(one('SELECT * FROM packets WHERE packet_id = ?', packetId));
     });
   }
@@ -335,8 +347,35 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
   const outbox = () => all('SELECT * FROM packet_outbox ORDER BY id').map(row => ({ id: row.id, kind: row.kind, grantId: row.grant_id,
     subjectRoot: row.subject_root, createdAt: row.created_at, attempts: row.attempts, ...(row.last_error === null ? {} : { lastError: row.last_error }) }));
 
+  // 本机节点标记：第一次读时随机生成 16 字节并落盘，之后不变。
+  function nodeTag() {
+    return one('SELECT tag FROM node_tag WHERE id = 1')?.tag ?? tx(() => {
+      run('INSERT OR IGNORE INTO node_tag (id, tag) VALUES (1, ?)', randomBytes(16).toString('hex'));
+      return one('SELECT tag FROM node_tag WHERE id = 1').tag;
+    });
+  }
+
+  /**
+   * 转发借入目标的各个来源 `{ sourceId, transitRuntimeId, live }`。`live`：还有没过期、没收回完的红包，或已领的授权还没撤、没过期，
+   * 或还有没确认的扣款、没落账的调整（中转运行时还要留着结算），或 outbox 里还有没做完的目录发布、撤权清理（清理要经它叫 Core 停流）；
+   * 都没有了才撤掉中转运行时记录。
+   */
+  function transitSources() {
+    const at = now();
+    return all(`SELECT p.source_id, p.transit_runtime_id, MAX(
+        (p.status IN ('active', 'revoking') AND p.expires_at > ?)
+        OR EXISTS (SELECT 1 FROM packet_grants g WHERE g.packet_id = p.packet_id AND g.status != 'revoked' AND g.expires_at > ?)
+        OR EXISTS (SELECT 1 FROM packet_grants g JOIN packet_charges c USING (grant_id) WHERE g.packet_id = p.packet_id AND c.confirmed = 0)
+        OR EXISTS (SELECT 1 FROM packet_grants g JOIN pending_adjustments a USING (grant_id) WHERE g.packet_id = p.packet_id)
+        OR EXISTS (SELECT 1 FROM packet_grants g JOIN packet_outbox o USING (grant_id) WHERE g.packet_id = p.packet_id)) AS live
+      FROM packets p WHERE p.source_kind = 'borrowed' GROUP BY p.source_id, p.transit_runtime_id ORDER BY p.source_id`, at, at)
+      .map(row => ({ sourceId: row.source_id, transitRuntimeId: row.transit_runtime_id, live: Boolean(row.live) }));
+  }
+
   return {
     db,
+    nodeTag,
+    transitSources,
     createPacket,
     packet: id => packetView(one('SELECT * FROM packets WHERE packet_id = ?', id)),
     packets: () => all('SELECT * FROM packets ORDER BY issued_at DESC, packet_id').map(packetView),

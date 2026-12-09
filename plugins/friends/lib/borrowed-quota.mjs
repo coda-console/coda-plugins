@@ -38,7 +38,7 @@ function sanitize(body) {
     ...(typeof observed === 'number' && Number.isFinite(observed) || timeOf(observed) ? { observedAt: observed } : {}) };
 }
 
-const PACKET_STATUS = { revoked: '已被收回', expired: '已过期', exhausted: '已用完', paused_audit: '有待核算的轮次，暂停使用' };
+const PACKET_STATUS = { revoked: '已被收回', expired: '已过期', exhausted: '已用完', paused_audit: '有待核算的轮次，暂停使用', upstream_unavailable: '上游不可用' };
 const isPacket = target => target?.grantKind === 'packet';
 const money = microUsd => `$${(microUsd / 1_000_000).toFixed(2)}`;
 const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0);

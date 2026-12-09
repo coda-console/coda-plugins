@@ -508,6 +508,11 @@ test('a packet target reads only its own packet-budget and shows the remaining d
   h.answers = [{ ...budget, remainingMicroUsd: 0, status: 'exhausted', pendingAudit: false }];
   await h.quota.refresh({ force: true });
   assert.deepEqual(valuesOf(h).map(value => value.value), ['$0.00', '剩 4 天', '已用完']);
+  // 转借的红包：本层还有余额但上游不可用，只写「上游不可用」，不带上游的任何读数。
+  h.answers = [{ ...budget, pendingAudit: false, status: 'upstream_unavailable' }];
+  const [relayed] = await h.quota.refresh({ force: true });
+  assert.equal(relayed.packet.status, 'upstream_unavailable');
+  assert.deepEqual(valuesOf(h).map(value => value.value), ['$1.25', '剩 4 天', '上游不可用']);
 });
 
 test('a packet offer in the directory becomes a packet target that never reads the plan quota, even if the lender wrote shareQuota', async t => {
@@ -527,4 +532,30 @@ test('a packet offer in the directory becomes a packet target that never reads t
     replace: async () => {} }, { targets: gateway.targets, timers: time.timers, now: time.now, log: () => {} });
   await quota.refresh({ force: true });
   assert.deepEqual(opened.map(suffix => suffix.split('/').at(-1)), ['packet-budget']);
+});
+
+// 转借防环：经网关委托的 v2 目标带上游 lineage（旧端不带当 []）与目录规格；lineage 不合规的这一项不认。网关给本机借入它的参与者绑定。
+test('a delegated directory target carries its lineage and catalog for relaying, an old end\'s lineage is [], and a malformed lineage drops the target', async t => {
+  const TAG = 'ab'.repeat(16);
+  const accord = { spec: { author: M }, status: { certificate: null, friends: [{ node: 'node:f', mode: 'node', scope: SCOPE, author: F, bound: true, machine: F, certified: false }] } };
+  const targetsOf = async (lineage, tiers) => {
+    const base = directory();
+    base.body = { ...base.body, agents: base.body.agents.map(one => ({ ...one, spec: { ...one.spec, delegatedRuntime: true, ...(lineage === undefined ? {} : { lineage }),
+      ...(tiers ? { isolatedRuntime: { ...one.spec.isolatedRuntime, tiers } } : {}) } })) };
+    const gateway = createAgentGateway({ get: async () => accord, put: async () => ({ id: 'gw', owner: 'o' }), handle: async () => ({ dispose() {} }),
+      protocols: { register: () => ({ dispose() {} }) }, error: (code, message) => Object.assign(new Error(message), { code }) },
+    { pages: async ({ kind }) => ({ records: kind === KIND_AGENT_TARGETS ? [{ ...base, local: false }] : [] }), log: () => {}, timers: { setInterval: () => 1, clearInterval() {} } });
+    t.after(() => gateway.stop());
+    await gateway.start();
+    return { targets: gateway.targets(), binding: gateway.binding };
+  };
+  const { targets: [one], binding } = await targetsOf([TAG]);
+  assert.deepEqual([one.lineage, one.catalog], [[TAG], { agent: 'antigravity', title: 'Antigravity', models: [], defaultModel: '', efforts: [] }]);
+  assert.equal(one.label, 'Antigravity · Studio', '没写展示名时本地 label 拼着出借方设备名（只在本机用），catalog.title 不带');
+  assert.deepEqual(binding(one.targetId), { provider: { kind: 'gateway', gateway: 'gw', machine: 'o' }, target: one.targetId, runtime: { id: RUNTIME, author: F } });
+  assert.equal(binding('00000000-0000-4000-8000-0000000000ff'), null);
+  assert.deepEqual((await targetsOf(undefined)).targets[0].lineage, []);
+  assert.deepEqual((await targetsOf(['mac-mini'])).targets, []);
+  const tiers = { manual: 'default', auto: null, full: null, safe: [], default: 'manual' };
+  assert.deepEqual((await targetsOf([TAG], tiers)).targets[0].catalog.tiers, tiers, '上游声明的档位原样保留');
 });

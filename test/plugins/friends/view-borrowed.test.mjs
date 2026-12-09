@@ -301,3 +301,10 @@ test('the first refresh finishing after the detail was closed and reopened on th
   assert.ok(borrowRows(page, again)[0].textContent.includes('剩余 64%'));
   assert.equal(sentOf(log, 'borrowed.refresh').length, 1, 'the re-read does not refresh again');
 });
+
+test('a relayed packet whose upstream is unavailable says so on the card, with this share\'s own remaining and nothing of the upstream', async t => {
+  const { page } = await open(t, borrowed([{ targetId: 'p', friend: FRIEND, label: '转来的 Claude', agent: 'claude-sdk', available: true, shareQuota: false, grantKind: 'packet', quota: null,
+    packet: { expiresAt: Date.now() + 3 * 86_400_000, budgetMicroUsd: 500_000, spentMicroUsd: 0, remainingMicroUsd: 500_000, status: 'upstream_unavailable', fetchedAt: 1 } }]));
+  const [row] = borrowRows(page, await openFriend(page, FRIEND));
+  assert.ok(row.textContent.includes('剩余 $0.50') && row.textContent.includes('上游不可用'), row.textContent);
+});

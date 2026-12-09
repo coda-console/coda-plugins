@@ -22,12 +22,12 @@ async function open(t, { shares = 2, clock = { at: 1_000 } } = {}) {
 }
 const claim = (store, root, device = DEVICES[0]) => store.claim({ packetId: PACKET, rootAuthor: root, granteeMachine: device, providerId: 'runtime-1' });
 
-test('the database is created with the six tables in WAL and a user_version, and reopening keeps the data', async t => {
+test('the database is created with the seven tables in WAL and a user_version, and reopening keeps the data', async t => {
   const { dir, store } = await open(t);
   const tables = store.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name);
-  assert.deepEqual(tables, ['claims', 'packet_charges', 'packet_grants', 'packet_outbox', 'packets', 'pending_adjustments']);
+  assert.deepEqual(tables, ['claims', 'node_tag', 'packet_charges', 'packet_grants', 'packet_outbox', 'packets', 'pending_adjustments']);
   assert.equal(store.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 1);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
   claim(store, ROOTS[0]);
   store.close();
   const again = openPacketStore(dir);
@@ -129,4 +129,43 @@ test('revoking a packet nobody claimed is final at once', async t => {
   const { store } = await open(t);
   assert.deepEqual(store.revokePacket(PACKET), []);
   assert.equal(store.packet(PACKET).status, 'revoked');
+});
+
+test('a packet forwarding a borrowed target keeps its upstream, transit runtime and lineage immutable; the node tag is random and stable', async t => {
+  const clock = { at: 1_000 };
+  const { dir, store } = await open(t, { clock });
+  const tag = store.nodeTag();
+  assert.match(tag, /^[0-9a-f]{32}$/);
+  assert.equal(store.nodeTag(), tag);
+  assert.throws(() => store.createPacket({ packetId: '00000000-0000-4000-8000-0000000000a2', issuerRoot: ISSUER, issuerMachine: MACHINE, sourceKind: 'borrowed',
+    sourceId: 'up-1', agentName: 'Claude', perShareMicroUsd: 10_000, shares: 1, issuedAt: 1_000, expiresAt: 2_000, code: 'c' }), { code: 'invalid_input' }, '没有中转运行时不落盘');
+  const forwarded = store.createPacket({ packetId: '00000000-0000-4000-8000-0000000000a2', issuerRoot: ISSUER, issuerMachine: MACHINE, sourceKind: 'borrowed',
+    sourceId: 'up-1', transitRuntimeId: 'transit-1', upstreamLineage: ['ab'.repeat(16)], agentName: 'Claude', perShareMicroUsd: 10_000, shares: 1,
+    issuedAt: 1_000, expiresAt: 2_000, code: 'c' });
+  assert.deepEqual([forwarded.sourceKind, forwarded.sourceId, forwarded.transitRuntimeId, forwarded.upstreamLineage], ['borrowed', 'up-1', 'transit-1', ['ab'.repeat(16)]]);
+  assert.equal(store.packet(PACKET).transitRuntimeId, undefined, '原生红包不带中转字段');
+  const { grant } = store.claim({ packetId: forwarded.packetId, rootAuthor: ROOTS[0], granteeMachine: DEVICES[0], providerId: 'transit-1' });
+  const row = store.agentRow(grant.grantId);
+  assert.deepEqual([row.agent, row.sourceKind, row.transitRuntime], ['up-1', 'borrowed', 'transit-1']);
+  assert.deepEqual(store.transitSources(), [{ sourceId: 'up-1', transitRuntimeId: 'transit-1', live: true }]);
+  store.recordCharge({ grantId: grant.grantId, providerId: 'transit-1', executionId: 'e1', state: 'settled', microUsd: 1 });
+  clock.at = 3_000;
+  assert.equal(store.transitSources()[0].live, true, '过期但还有没确认的扣款，留着结算');
+  store.confirmCharge({ grantId: grant.grantId, providerId: 'transit-1', executionId: 'e1', revision: 1 });
+  assert.equal(store.transitSources()[0].live, true, '领取后的目录发布还在 outbox 里');
+  for (const item of store.outbox()) store.outboxDone(item.id);
+  assert.equal(store.transitSources()[0].live, false);
+  // 撤权落账后排的清理待办没做完，中转运行时也要留着。
+  store.revokePacket(forwarded.packetId);
+  store.applyAdjustment({ grantId: grant.grantId, changeKey: `revoke:${forwarded.packetId}`, revision: 2 });
+  const [cleanup] = store.outbox();
+  assert.deepEqual([cleanup.kind, store.transitSources()[0].live], ['revoke', true]);
+  store.outboxFailed(cleanup.id, new Error('stopIsolated 失败'));
+  assert.equal(store.transitSources()[0].live, true);
+  store.outboxDone(cleanup.id);
+  assert.equal(store.transitSources()[0].live, false);
+  store.close();
+  const again = openPacketStore(dir);
+  t.after(() => again.close());
+  assert.equal(again.nodeTag(), tag, '重开不换标记');
 });

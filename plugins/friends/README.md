@@ -209,7 +209,19 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 - **领**。客户端识别到分享码后带 `args.claimPacket` 打开好友页，弹出确认层：先在本机验签，展示发放方、Agent、每份金额、份数与过期时间；几台电脑时须选定领到哪一台。确认后才经好友流向发放方正本机的 `packet-claim` 领取，按宿主核过的好友根身份限领一份（同一根身份换设备再领给回原来那份）。领到回 `completePacketClaim({ requestId, outcome: "claimed" })`，取消或关闭回 `"cancelled"`。页内没有手动领取的入口。
 - **正本与结算**。红包与每份授权存在插件状态目录的 `packets.sqlite`（`node:sqlite`，WAL，写事务 `BEGIN IMMEDIATE`），与普通授权的 `rpc/grants.json` 分开。红包授权的执行授权只读这份正本：能用时要求 Core 每轮结算、一次只跑一轮（`maxInflight: 1`、`requireSettlement: true`、`settlementRevision`）；撤权、过期、用尽或待核算暂停时答结构化的 `denied` 且 `limit: 0`。每轮由 Core 留一笔待结算（`coda/usage@1:pending-settlements`），本插件按自带价表冻结扣款后 `confirm-settlement`：Core 证明没开轮记零；缺用量先记待复查并带 `refresh` 复查，仍查不到的记「待核算」，累计 2 笔暂停开新轮。迟到补账、人工核销与收回先 `advance-grant-revision` 封掉 Core 的旧版本许可，再在一个事务里落账，按授权逐笔串行。
 - **隐私**。红包授权在定向目录与空间摘要里不带 `shareQuota`（带 `grantKind: "packet"` 与过期时刻），`quota-summary` 一律拒绝、不读出借方套餐。借入方经 `packet-budget` 只读到这份红包的额度、已扣、剩余、过期时刻、状态与待核算；「借入的 Agent」和资源看板只显示剩余美元（有待核算时注明）与剩余天数。
-- **命令**。`coda self packets.list|packets.issue|packets.revoke|packets.preview|packets.claim|packets.estimate`。
+- **命令**。`coda self packets.list|packets.issue|packets.revoke|packets.preview|packets.claim|packets.estimate|packets.sources`。
+
+#### 转发借入的 Agent（转借）
+
+借入的 Agent 也能再发成红包，可任意多跳（A→B→C→D）。发红包弹层的来源先列本机原生 Agent，再列本机借入且可用的目标（注明借自哪位好友）；`packets.sources` 给同一份列表，`packets.issue` / `packets.estimate` 传 `sourceKind: "borrowed"` 与借入目标 ID。
+
+- **门禁**。除 `capabilities.grantSettlement` 外，本机 `coda/usage@1` 还须声明 `capabilities.transitRuntime`，不满足时提示升级本机 Coda；上游持有机不必升级，也不必认识下游。
+- **中转运行时**。发包时本机按上游目标发布一条中转 `coda/agent-runtime@1`（`spec.transit.upstreamTarget`，继承上游的目录规格，不带 `nativeAgent`），由 Core 托管分段中转。本插件回答 Core 的 `transit-route`（本机经好友网关借入上游目标的参与者绑定）、`execution-grant`（同红包的纯只读准入；上游已撤权、目标消失或上游红包已用完、到期、暂停时答 `denied: { code: "upstream_unavailable" }` 且 `limit: 0`）与 `forget`（交给宿主 `stopIsolated`）。校验与签名都通过后才发布这条记录；没有在用的红包、授权、待结算与没做完的撤权清理时撤掉它，正本里没有红包引用的（发包中途失败留下的）也对账撤掉。红包落盘时不可变地绑定上游目标、中转运行时与上游 `lineage`。上游声明的档位（`tiers`）只随定向目录转给下游，不写进 Core 的运行时记录。
+- **公开名称**。分享码、红包正本、领取应答与定向目录里的名称只取上游目录的 Agent 标题（去掉控制字符，最长 120 个字符），不用本机拼着上游设备名的展示名；发红包弹层里照样显示借自谁。
+- **防环**。每台在状态目录里有一个随机的 `nodeTag`（16 字节，不含机器名、公钥或上游拓扑）。定向目录的 `lineage` 原生出借发 `[本机]`，转借发 `[...上游, 本机]`；上游旧端不带 `lineage` 当 `[]`。上游 `lineage` 已含本机（成环）或加上本机超过 16 层的，发包、发布中转目录与 `transit-route` 都拒绝。
+- **隐私与上游不可用**。转发的红包和别的红包一样不带 `shareQuota`、拒绝 `quota-summary`。上游红包按此刻的时钟已过已知的到期时刻，也算上游不可用。本层还有余额但上游已知不可用时，`packet-budget` 的状态是 `upstream_unavailable`，借入卡片与资源看板显示「上游不可用」，不透露上游的余额与身份。
+- **推算**。上游是没有待核算轮次的红包时，滑杆直接按它的剩余美元；上游是普通借入或红包有待核算的，不拿本机用量套上游比例，用默认上限并写明原因。
+- **用量统计**。经中转运行时出借的授权在 `friends/agent-lending@1` 里标 `role: "transit"`、`dir: 2` 与上游目标 ID，Token 消耗榜把这部分记作经手转借，不计入本机的借入或借出。
 
 ### 分享剩余额度
 

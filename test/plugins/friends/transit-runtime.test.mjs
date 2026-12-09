@@ -1,0 +1,387 @@
+// 转借（lib/transit-runtime.mjs 及其在 packets / agent-lending 里的接入）：借入的 Agent 再发红包。好友借给本机的网关与借用额度用替身
+// （目标、上游 lineage、上游红包读数由测试给），出借端与红包正本用真的；Core 的 transit-route、execution-grant、forget 按 Core 块 2 的契约对拍。
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
+import { BRIDGE, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { createLendingRecord, lentOf } from '../../../plugins/friends/lib/lending-record.mjs';
+import { decodePacketCode } from '../../../plugins/friends/lib/packet-code.mjs';
+import { openPacketStore } from '../../../plugins/friends/lib/packet-store.mjs';
+import { createPacketSettlement } from '../../../plugins/friends/lib/packet-settlement.mjs';
+import { createPackets } from '../../../plugins/friends/lib/packets.mjs';
+import { KIND_AGENT_TARGETS, agentLabelOk, agentTargetsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
+import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
+import { MAX_HOPS, RUNTIME, createTransitRuntimes, lineageDenial, lineageOf, transitKey } from '../../../plugins/friends/lib/transit-runtime.mjs';
+
+const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
+const ACCORD = 'coda/accord@1', USAGE = 'coda/usage@1';
+const key = c => `ed25519:${c.repeat(64)}`;
+const ROOT = key('a'), MK = key('c'), F1 = key('1'), F1M = key('4'), UPSTREAM_AUTHOR = key('e');
+const UPSTREAM = '00000000-0000-4000-8000-0000000000b1', UPSTREAM_RUNTIME = '00000000-0000-4000-8000-0000000000b2', GATEWAY = '00000000-0000-4000-8000-0000000000b3';
+const PARTICIPANT = '11111111-1111-4111-8111-111111111111';
+const TAG_A = 'aa'.repeat(16), TAG_X = 'ee'.repeat(16);
+const PRICES = { version: 'v', table: {} };
+const prices = { current: async () => PRICES, refresh: async () => PRICES };
+const caller = (machine, rootAuthor) => ({ delegatedFriend: { machine, rootAuthor } });
+
+// 好友借给本机的一个目标（agent-gateway 的 targets() 一项）：v2、经网关委托，带上游 lineage 与目录规格。
+const borrowedTarget = (over = {}) => ({ targetId: UPSTREAM, providerId: UPSTREAM_RUNTIME, grant: 'up-grant', friend: key('7'), friendName: '小王', label: '小王的 Claude',
+  agent: 'claude-sdk', location: '好友 · 小王', available: true, shareQuota: false, lineage: [TAG_A],
+  catalog: { agent: 'claude-sdk', title: 'Claude', models: [{ id: 'opus' }], defaultModel: 'opus', efforts: [] }, ...over });
+
+async function setup(t, { transitRuntime = true, targets = [borrowedTarget()], readings = [] } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'friends-transit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const clock = { at: 1_800_000_000_000 };
+  const usage = { kind: USAGE, id: 'local', owner: TEST_OWNER, plugin: 'coda', spec: { capabilities: { grantSettlement: true, ...(transitRuntime ? { transitRuntime } : {}) } }, status: {} };
+  const host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols }, records: [usage] });
+  t.after(() => host.close());
+  const accord = { kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: ROOT },
+    status: { certificate: { key: MK, root: ROOT, active: true }, friends: [{ node: 'n1', scope: 'tailnet/x', author: F1, bound: true, machine: F1M, certified: true }] } };
+  const signs = [], published = [], retracted = [], stopped = [], advances = [];
+  const h = { targets, readings };
+  const coda = { ...host.coda,
+    get: async ref => (ref.kind === ACCORD ? structuredClone(accord) : host.coda.get(ref)),
+    query: async (ref, operation, input) => {
+      if (ref.kind === ACCORD && operation === 'records') return { records: [], truncated: false };
+      return host.coda.query(ref, operation, input);
+    },
+    call: async (ref, operation, input) => {
+      if (ref.kind === ACCORD && operation === 'sign') {
+        signs.push(structuredClone(input));
+        return { record: { author: input.expectAuthor, kind: input.kind, id: input.id, version: input.version, body: input.body,
+          cert: { key: MK, root: ROOT, from: 0, until: 9e12, sig: 'ce'.repeat(64) }, sig: '5a'.repeat(64), audience: [] } };
+      }
+      if (ref.kind === USAGE && operation === 'advance-grant-revision') { advances.push(input); return { revision: 100 + advances.length, applied: true }; }
+      return host.coda.call(ref, operation, input);
+    },
+    // 测试可以把下一次列中转运行时挂住（h.holdList），看 sync 与发包交错。
+    list: async (kind, options) => {
+      const hold = kind === RUNTIME && h.holdList;
+      if (hold) { h.holdList = null; hold.entered.resolve(); await hold.release.promise; }
+      return host.coda.list(kind, options);
+    },
+    openStream: async (ref, name, { search }) => host.stream(ref, name, new Request(`http://stream${search}`), { caller: caller(F1M, F1) }),
+    // 宿主的 stopIsolated：Core 停流、叫上游 forget、清理映射。
+    isolated: { stop: async input => {
+      if (h.stopFails) throw Object.assign(new Error('Core 暂时停不了'), { code: 'peer_offline' });
+      stopped.push(input);
+      return {};
+    } },
+  };
+  const gateway = { targets: () => h.targets, binding: id => (h.targets.some(one => one.targetId === id)
+    ? { provider: { kind: 'gateway', gateway: GATEWAY, machine: TEST_OWNER }, target: id, runtime: { id: UPSTREAM_RUNTIME, author: UPSTREAM_AUTHOR } } : null) };
+  const quota = { list: () => h.readings };
+  const packetStore = openPacketStore(dir, { now: () => clock.at });
+  t.after(() => packetStore.close());
+  const store = createRpcStore(dir, { extraAgentGrant: id => packetStore.agentRow(id) });
+  let transit = null;
+  const lending = createLending(coda, { store, packets: packetStore, transit: () => transit, runtimeGateway: () => GATEWAY, now: () => clock.at, platform: 'darwin',
+    signRpc: async record => { published.push(structuredClone(record)); }, retractRpc: async record => { retracted.push(record); },
+    onError: () => {}, timers: { setInterval: () => 1, clearInterval: () => {} } });
+  t.after(() => lending.stop());
+  transit = createTransitRuntimes(coda, { store: packetStore, gateway, quota, lending, platform: 'darwin', now: () => clock.at, onError: () => {} });
+  t.after(() => transit.stop());
+  await lending.start();
+  await transit.start();
+  const settlement = createPacketSettlement(coda, { store: packetStore, prices, onAdjusted: () => lending.drainPackets() });
+  const packets = createPackets(coda, { store: packetStore, lending, settlement, prices, transit, now: () => clock.at });
+  const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
+  const open = (name, params, who = caller(F1M, F1)) => host.stream({ kind: BRIDGE, id: bridge.id }, name, new Request(`http://stream?${new URLSearchParams(params)}`), { caller: who });
+  const catalogFor = root => published.filter(record => record.kind === KIND_AGENT_TARGETS && record.id === agentTargetsId('rootAuthor', root)).at(-1);
+  const record = id => ({ kind: RUNTIME, id });
+  // Core 的两个 contribution：入参同 Core 块 2（principal 已解析成数组）。
+  const grantOf = (id, who = caller(F1M, F1)) => host.contribute(RUNTIME, 'execution-grant',
+    { record: record(id), caller: who, principal: ['friend', who.delegatedFriend.rootAuthor, 'x'], participant: PARTICIPANT, authorizationId: null });
+  const routeOf = id => host.contribute(RUNTIME, 'transit-route', { record: record(id), participant: PARTICIPANT });
+  return Object.assign(h, { host, coda, store, packetStore, lending, transit, packets, settlement, bridge, open, catalogFor, grantOf, routeOf, signs, published, retracted, stopped,
+    advances, clock, accord });
+}
+const forward = (h, more = {}) => h.packets.self['packets.issue']({ agent: UPSTREAM, sourceKind: 'borrowed', perShareMicroUsd: 500_000, shares: 2, days: 3, ...more });
+async function claimed(h) {
+  const packet = await forward(h);
+  const body = await (await h.open('packet-claim', { packet: packet.packetId })).json();
+  assert.equal(body.ok, true, JSON.stringify(body));
+  await h.lending.drainPackets();
+  return { packet, grant: body.grant };
+}
+
+test('lineage: an old end without one is [], a malformed one is not taken, and a loop or more than 16 hops is refused', () => {
+  assert.deepEqual(lineageOf(undefined), []);
+  assert.deepEqual(lineageOf([TAG_A]), [TAG_A]);
+  for (const bad of ['x', [1], ['mac-mini'], Array(MAX_HOPS + 1).fill(TAG_A)]) assert.equal(lineageOf(bad), null);
+  assert.equal(lineageDenial([TAG_A], TAG_X), null);
+  assert.equal(lineageDenial([TAG_A, TAG_X], TAG_X).code, 'lineage_loop');
+  assert.equal(lineageDenial(Array(MAX_HOPS - 1).fill(TAG_A), TAG_X), null, '加上本机正好 16 层');
+  assert.equal(lineageDenial(Array(MAX_HOPS).fill(TAG_A), TAG_X).code, 'lineage_too_deep');
+});
+
+test('borrowed targets are offered as packet sources after this machine\'s own, and a forwarded packet needs this Core\'s transitRuntime, not the upstream\'s', async t => {
+  const old = await setup(t, { transitRuntime: false });
+  assert.deepEqual((await old.packets.self['packets.sources']()).sources, [{ kind: 'borrowed', id: UPSTREAM, title: '小王的 Claude', friendName: '小王', agent: 'claude-sdk' }]);
+  await assert.rejects(forward(old), error => error.code === 'unsupported' && /升级本机 Coda/.test(error.message));
+  assert.deepEqual([old.signs, old.packetStore.packets(), await old.host.coda.list(RUNTIME, { scope: 'local' })], [[], [], []], '门禁不过不签、不落盘、不发布中转运行时');
+
+  // 上游是不带 lineage 的旧端：当 []，照样能转。
+  const h = await setup(t, { targets: [borrowedTarget({ lineage: [] })] });
+  const packet = await forward(h);
+  const [runtime] = await h.host.coda.list(RUNTIME, { scope: 'local' });
+  assert.deepEqual([runtime.plugin, runtime.key, runtime.spec], ['friends', transitKey(UPSTREAM), { agent: 'claude-sdk', title: 'Claude', models: [{ id: 'opus' }],
+    defaultModel: 'opus', efforts: [], isolated: true, platform: 'darwin', transit: { upstreamTarget: UPSTREAM } }]);
+  assert.ok(!('nativeAgent' in runtime.spec), '中转运行时不带 nativeAgent');
+  assert.deepEqual([packet.sourceKind, packet.sourceId, packet.transitRuntimeId, packet.upstreamLineage, packet.agentName], ['borrowed', UPSTREAM, runtime.id, [], 'Claude']);
+  // 借入列表后来换了：落盘的绑定不变。
+  h.targets = [borrowedTarget({ targetId: '00000000-0000-4000-8000-0000000000c9' })];
+  assert.deepEqual([h.packetStore.packet(packet.packetId).sourceId, h.packetStore.packet(packet.packetId).transitRuntimeId], [UPSTREAM, runtime.id]);
+});
+
+test('a loop back to this machine or a 17th hop is refused when issuing, listed with its reason, and never routed', async t => {
+  const h = await setup(t);
+  const tag = h.packetStore.nodeTag();
+  h.targets = [borrowedTarget({ lineage: [TAG_A, tag] })];
+  await assert.rejects(forward(h), { code: 'lineage_loop' });
+  assert.match((await h.packets.self['packets.sources']()).sources[0].problem, /成环/);
+  h.targets = [borrowedTarget({ lineage: Array(MAX_HOPS).fill(TAG_A) })];
+  await assert.rejects(forward(h), { code: 'lineage_too_deep' });
+  assert.deepEqual([h.signs, h.packetStore.packets()], [[], []]);
+  // 发了以后上游变成环：目录不再发这一项，transit-route 也不放行。
+  h.targets = [borrowedTarget()];
+  const { grant } = await claimed(h);
+  await h.store.checkAgentParticipant({ grant, target: h.packetStore.agentRow(grant).transitRuntime, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  h.targets = [borrowedTarget({ lineage: [TAG_A, tag] })];
+  await assert.rejects(h.routeOf(h.packetStore.agentRow(grant).transitRuntime), { code: 'lineage_loop' });
+  assert.equal(await h.transit.catalogEntry(h.packetStore.agentRow(grant)), null, '定向目录不再发这一项');
+});
+
+test('A→B→C→D: each hop appends its own tag to the lineage it borrowed, the catalog points at the hop\'s transit runtime, and never shares the quota', async t => {
+  // A：原生出借只发 [A]。
+  const a = await setup(t);
+  const tagA = a.packetStore.nodeTag();
+  // B 借到 A 的（lineage [A]）再转给 C；C 借到 B 的再转给 D。
+  let upstream = [tagA];
+  const lineages = [];
+  for (let hop = 0; hop < 2; hop++) {
+    const h = await setup(t, { targets: [borrowedTarget({ lineage: upstream })] });
+    const { packet, grant } = await claimed(h);
+    const offer = h.catalogFor(F1).body.agents.find(one => one.grant === grant);
+    const transitId = h.packetStore.packet(packet.packetId).transitRuntimeId;
+    assert.deepEqual(offer.spec.lineage, [...upstream, h.packetStore.nodeTag()]);
+    assert.deepEqual([offer.agent, offer.spec.plugin, offer.spec.agent, offer.spec.grantKind, offer.spec.delegatedRuntime, offer.spec.isolatedOnly, offer.spec.friendMcp],
+      [UPSTREAM, 'claude', 'claude-sdk', 'packet', true, true, true]);
+    assert.equal(offer.spec.shareQuota, undefined, '转发的红包绝不带 shareQuota');
+    assert.deepEqual(offer.spec.isolatedRuntime, { v: 1, target: transitId, agent: 'claude-sdk', title: 'Claude', models: [{ id: 'opus' }], defaultModel: 'opus', efforts: [], isolated: true });
+    // 下游经本机网关接入：目标 UUID 固定这份授权与本机的中转运行时，交给 Core 托管的中转运行时。
+    const target = targetId(MK, `${grant}\0${transitId}`);
+    const routed = await h.lending.gatewayRoute({ stream: 'runtime-out', caller: { friend: { machine: F1M, rootAuthor: F1 } },
+      input: { target, participant: PARTICIPANT, connection: '22222222-2222-4222-8222-222222222222' } });
+    assert.deepEqual([routed.runtime, routed.delegate], [{ id: transitId }, TEST_OWNER]);
+    lineages.push(offer.spec.lineage);
+    upstream = offer.spec.lineage;
+  }
+  assert.deepEqual(lineages.map(one => one.length), [2, 3]);
+  assert.equal(new Set(lineages[1]).size, 3, '各跳的标记互不相同');
+});
+
+test('Core\'s transit contract: transit-route answers the upstream binding, execution-grant reuses the packet admission, and both refuse once the upstream is gone', async t => {
+  const h = await setup(t);
+  const { packet, grant } = await claimed(h);
+  const transitId = h.packetStore.packet(packet.packetId).transitRuntimeId;
+  await assert.rejects(h.routeOf(transitId), { code: 'forbidden' }, '参与者还没绑在这份授权上');
+  assert.equal(await h.grantOf(transitId), null);
+  await h.store.checkAgentParticipant({ grant, target: transitId, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  const { route } = await h.routeOf(transitId);
+  // Core 的校验：target 是 held.spec.transit.upstreamTarget，provider.kind 是 runtime 或 gateway。
+  const [held] = await h.host.coda.list(RUNTIME, { scope: 'local' });
+  assert.ok(route && typeof route === 'object' && route.target === held.spec.transit.upstreamTarget && ['runtime', 'gateway'].includes(route.provider?.kind));
+  assert.deepEqual(route, { provider: { kind: 'gateway', gateway: GATEWAY, machine: TEST_OWNER }, target: UPSTREAM, runtime: { id: UPSTREAM_RUNTIME, author: UPSTREAM_AUTHOR } });
+  assert.deepEqual(await h.grantOf(transitId), { id: grant, from: 0, to: packet.expiresAt, limit: Number.MAX_SAFE_INTEGER, maxInflight: 1, settlementRevision: 0, requireSettlement: true });
+  assert.equal(await h.grantOf(transitId, caller(key('8'), key('9'))), null, '不是被授权的好友');
+  assert.equal(await h.grantOf(GATEWAY), null, '不是本机的中转运行时');
+
+  // 上游红包已用完（已知读数）：本层还有余额也答 upstream_unavailable 且 limit 为 0；路由也拒。
+  h.targets = [borrowedTarget({ grantKind: 'packet' })];
+  h.readings = [{ targetId: UPSTREAM, packet: { status: 'exhausted', remainingMicroUsd: 0 } }];
+  const denied = await h.grantOf(transitId);
+  assert.deepEqual([denied.limit, denied.denied, denied.requireSettlement], [0, { code: 'upstream_unavailable', message: '上游额度或授权当前不可用' }, undefined]);
+  await assert.rejects(h.routeOf(transitId), { code: 'upstream_unavailable' });
+  // 上游授权撤了、目标从网关目录里消失：同样。
+  h.readings = [];
+  h.targets = [];
+  assert.equal((await h.grantOf(transitId)).denied.code, 'upstream_unavailable');
+  await assert.rejects(h.routeOf(transitId), { code: 'upstream_unavailable' });
+  // 本层自己的拒绝优先。
+  h.clock.at = packet.expiresAt;
+  assert.equal((await h.grantOf(transitId)).denied.code, 'expired');
+});
+
+test('forget on the transit runtime and the revoke outbox both go to the host\'s stopIsolated, and the runtime record is dropped once nothing is left to settle', async t => {
+  const h = await setup(t);
+  const { packet, grant } = await claimed(h);
+  const transitId = h.packetStore.packet(packet.packetId).transitRuntimeId;
+  await h.store.checkAgentParticipant({ grant, target: transitId, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  assert.deepEqual(await h.host.call({ kind: RUNTIME, id: transitId }, 'forget', { participant: PARTICIPANT }, { caller: caller(F1M, F1) }), {});
+  assert.deepEqual(h.stopped, [{ runtime: transitId, participant: PARTICIPANT }]);
+  await assert.rejects(h.host.call({ kind: RUNTIME, id: transitId }, 'forget', { participant: PARTICIPANT }, { caller: caller(key('8'), key('9')) }), { code: 'forbidden' });
+  await assert.rejects(h.host.call({ kind: RUNTIME, id: transitId }, 'forget', { participant: PARTICIPANT }, { caller: { machine: TEST_OWNER, plugin: 'claude' } }), { code: 'forbidden' });
+
+  h.stopped.length = 0;
+  await h.packets.self['packets.revoke']({ packet: packet.packetId });
+  await h.lending.drainPackets();
+  assert.deepEqual(h.stopped, [{ runtime: transitId, participant: PARTICIPANT }], '撤权清理也覆盖中转运行时');
+  assert.deepEqual(h.packetStore.outbox(), []);
+  await h.transit.sync();
+  assert.deepEqual(await h.host.coda.list(RUNTIME, { scope: 'local' }), [], '没有在用的红包与待结算，撤掉中转运行时');
+});
+
+test('privacy cannot be widened downstream: quota-summary is refused, and packet-budget says upstream_unavailable without the upstream\'s balance or identity', async t => {
+  const h = await setup(t);
+  const { grant } = await claimed(h);
+  await assert.rejects(h.open('quota-summary', { grant }), { code: 'forbidden' });
+  const ok = await (await h.open('packet-budget', { grant })).json();
+  assert.equal(ok.status, 'active');
+  h.targets = [];
+  const body = await (await h.open('packet-budget', { grant })).json();
+  assert.deepEqual(body, { kind: 'packet_budget', grant, budgetMicroUsd: 500_000, spentMicroUsd: 0, remainingMicroUsd: 500_000, expiresAt: body.expiresAt,
+    status: 'upstream_unavailable', unpricedTokens: 0, pendingAudit: false });
+  assert.ok(!JSON.stringify(body).includes(UPSTREAM) && !JSON.stringify(body).includes('小王'), '不带上游的目标与身份');
+  // 上游已知不可用时新领也先不给。
+  h.accord.status.friends.push({ node: 'n2', scope: 'tailnet/x', author: key('2'), bound: true, machine: key('5'), certified: true });
+  const packet = h.packetStore.packets()[0];
+  const late = await (await h.open('packet-claim', { packet: packet.packetId }, caller(key('5'), key('2')))).json();
+  assert.deepEqual([late.ok, late.code], [false, 'service_unavailable']);
+});
+
+test('the slider reads an upstream packet\'s remaining directly, and falls back with a clear reason for an ordinary or pending upstream', async t => {
+  const h = await setup(t, { targets: [borrowedTarget({ grantKind: 'packet' })], readings: [{ targetId: UPSTREAM, packet: { status: 'active', remainingMicroUsd: 12_340_000, pendingAudit: false } }] });
+  const estimate = input => h.packets.self['packets.estimate']({ agent: UPSTREAM, sourceKind: 'borrowed', ...input });
+  const direct = await estimate();
+  assert.deepEqual([direct.basis, direct.estimatedRemainingMicroUsd, direct.ceilingUsd], ['upstream_packet', 12_340_000, 20]);
+  h.readings = [{ targetId: UPSTREAM, packet: { status: 'active', remainingMicroUsd: 12_340_000, pendingAudit: true } }];
+  const pending = await estimate();
+  assert.deepEqual([pending.basis, pending.reason], ['default', 'upstream_pending']);
+  assert.match(pending.hint, /待核算/);
+  h.targets = [borrowedTarget()];
+  const ordinary = await estimate();
+  assert.deepEqual([ordinary.basis, ordinary.reason], ['default', 'upstream_ordinary']);
+  assert.match(ordinary.hint, /普通借入/);
+});
+
+test('the lending projection marks grants lent through a transit runtime as role transit, dir 2, with only the upstream target to link them', async t => {
+  const h = await setup(t);
+  const { grant } = await claimed(h);
+  const [one] = lentOf([h.packetStore.agentRow(grant)], { agents: new Map(), roots: {} });
+  assert.deepEqual(one, { authorizationId: grant, friend: F1, subject: 'rootAuthor', agent: UPSTREAM, agentId: '', title: 'Claude', role: 'transit', dir: 2, upstreamTarget: UPSTREAM });
+  const written = [];
+  const record = createLendingRecord({ get: async () => null, replace: async (_kind, items) => { written.push(items); } },
+    { dir: null, grants: async () => h.packetStore.agentRows(), borrowed: () => [], timers: { setTimeout: () => 0, clearTimeout: () => {} } });
+  await record.refresh();
+  assert.deepEqual(written[0][0].status.lent.map(entry => [entry.role, entry.dir]), [['transit', 2]]);
+});
+
+
+const transits = h => h.host.coda.list(RUNTIME, { scope: 'local' });
+
+test('the public name of a relayed packet is the upstream agent title: never the local label with the lender\'s device or friend name, and within 120 plain characters', async t => {
+  // 上游授权没写展示名：本机网关的 label 拼着上游设备名（agent-gateway 的「Agent 名 · 设备名」）。
+  const h = await setup(t, { targets: [borrowedTarget({ label: 'Claude · 小王的 Studio' })] });
+  assert.equal((await h.packets.self['packets.sources']()).sources[0].title, 'Claude · 小王的 Studio', '本机弹层照样认得借自谁');
+  const packet = await forward(h);
+  const answer = await (await h.open('packet-claim', { packet: packet.packetId })).json();
+  await h.lending.drainPackets();
+  const offer = h.catalogFor(F1).body.agents.find(one => one.grant === answer.grant);
+  for (const [where, value] of [['分享码', decodePacketCode(packet.code).body], ['正本', h.packetStore.packet(packet.packetId)], ['领取应答', answer], ['目录', offer]]) {
+    const text = JSON.stringify(value);
+    assert.ok(!text.includes('Studio') && !text.includes('小王'), `${where}：${text}`);
+  }
+  assert.deepEqual([packet.agentName, answer.agentName, offer.label], ['Claude', 'Claude', 'Claude']);
+
+  // 上游给的标题 150 个字符、带控制与双向字符，本地 label 180 个字符：公开名称去掉那些字符、截到 120，目录照常发出。
+  const long = await setup(t, { targets: [borrowedTarget({ label: '长'.repeat(180), catalog: { ...borrowedTarget().catalog, title: `\u202e${'名'.repeat(150)}\n` } })] });
+  const longPacket = await forward(long);
+  assert.equal(longPacket.agentName, '名'.repeat(120));
+  const { grant } = await (await long.open('packet-claim', { packet: longPacket.packetId })).json();
+  await long.lending.drainPackets();
+  const longOffer = long.catalogFor(F1).body.agents.find(one => one.grant === grant);
+  assert.ok(agentLabelOk(longOffer.label) && [...longOffer.label].length === 120);
+  assert.deepEqual(long.packetStore.outbox(), [], '目录发布一次就成，不会因超长反复失败');
+});
+
+test('a relayed packet that fails a check leaves no transit runtime, and sync reclaims published transit runtimes no packet refers to', async t => {
+  const h = await setup(t);
+  await assert.rejects(forward(h, { perShareMicroUsd: 335_000 }), { code: 'invalid_input' });
+  await assert.rejects(forward(h, { days: 0 }), { code: 'invalid_input' });
+  h.accord.status.certificate = null;
+  await assert.rejects(forward(h), { code: 'invalid_state' }, '没有个人身份');
+  assert.deepEqual(await transits(h), [], '校验不过不发布中转运行时');
+  h.accord.status.certificate = { key: MK, root: ROOT, active: true };
+  const packet = await forward(h);
+  // 发包落盘没成、中途崩溃留下的：正本里没有红包引用它。
+  const ORPHAN = '00000000-0000-4000-8000-0000000000c1';
+  await h.host.coda.put({ kind: RUNTIME, key: transitKey(ORPHAN) }, { spec: { agent: 'claude-sdk', title: 'Claude', models: [], defaultModel: '', efforts: [], isolated: true,
+    platform: 'darwin', transit: { upstreamTarget: ORPHAN } } });
+  assert.equal((await transits(h)).length, 2);
+  await h.transit.sync();
+  assert.deepEqual((await transits(h)).map(one => one.id), [packet.transitRuntimeId]);
+});
+
+test('a revoke whose transit cleanup fails keeps the transit runtime until the retried cleanup succeeds', async t => {
+  const h = await setup(t);
+  const { packet, grant } = await claimed(h);
+  await h.store.checkAgentParticipant({ grant, target: packet.transitRuntimeId, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  h.stopFails = true;
+  await h.packets.self['packets.revoke']({ packet: packet.packetId });
+  await h.lending.drainPackets();
+  assert.equal(h.packetStore.outbox()[0].kind, 'revoke', '清理没做成，撤权待办留着');
+  await h.transit.sync();
+  assert.deepEqual((await transits(h)).map(one => one.id), [packet.transitRuntimeId], '重试还要经它叫 Core 停流');
+  h.stopFails = false;
+  await h.lending.drainPackets();
+  assert.deepEqual([h.stopped, h.packetStore.outbox()], [[{ runtime: packet.transitRuntimeId, participant: PARTICIPANT }], []]);
+  await h.transit.sync();
+  assert.deepEqual(await transits(h), [], '清理做完才回收');
+});
+
+test('an upstream packet past its known expiry is unavailable at once, even while its cached reading still says active', async t => {
+  const h = await setup(t);
+  const upstreamExpiresAt = h.clock.at + 3_600_000;
+  h.targets = [borrowedTarget({ grantKind: 'packet', expiresAt: upstreamExpiresAt })];
+  h.readings = [{ targetId: UPSTREAM, packet: { status: 'active', remainingMicroUsd: 9_000_000, expiresAt: upstreamExpiresAt } }];
+  const { packet, grant } = await claimed(h);
+  await h.store.checkAgentParticipant({ grant, target: packet.transitRuntimeId, participant: PARTICIPANT, caller: caller(F1M, F1), create: true });
+  assert.equal((await h.grantOf(packet.transitRuntimeId)).limit, Number.MAX_SAFE_INTEGER);
+  h.clock.at = upstreamExpiresAt;
+  assert.deepEqual((await h.grantOf(packet.transitRuntimeId)).denied, { code: 'upstream_unavailable', message: '上游额度或授权当前不可用' });
+  assert.equal((await (await h.open('packet-budget', { grant })).json()).status, 'upstream_unavailable');
+  await assert.rejects(forward(h), { code: 'upstream_unavailable' });
+  // 只有余额读数知道到期时刻（目录摘要没带）也一样。
+  h.targets = [borrowedTarget({ grantKind: 'packet' })];
+  assert.equal((await h.grantOf(packet.transitRuntimeId)).denied.code, 'upstream_unavailable');
+  h.readings = [];
+  assert.equal((await h.grantOf(packet.transitRuntimeId)).limit, Number.MAX_SAFE_INTEGER, '不知道到期时刻、也没有读数的不算不可用');
+});
+
+test('the downstream catalog keeps the upstream tiers in isolatedRuntime, while the Core runtime record stays within its schema', async t => {
+  const tiers = { manual: 'default', auto: 'acceptEdits', full: 'bypassPermissions', safe: ['default'], default: 'manual' };
+  const h = await setup(t, { targets: [borrowedTarget({ catalog: { ...borrowedTarget().catalog, tiers } })] });
+  const { grant } = await claimed(h);
+  assert.deepEqual(h.catalogFor(F1).body.agents.find(one => one.grant === grant).spec.isolatedRuntime.tiers, tiers);
+  const [runtime] = await transits(h);
+  assert.deepEqual(Object.keys(runtime.spec).sort(), ['agent', 'defaultModel', 'efforts', 'isolated', 'models', 'platform', 'title', 'transit']);
+});
+
+test('a first relayed packet published while sync is listing runtimes is kept: sync rereads the record store under the same queue before reclaiming', async t => {
+  const h = await setup(t);
+  assert.deepEqual([h.packetStore.transitSources(), await transits(h)], [[], []]);
+  const hold = h.holdList = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+  const syncing = h.transit.sync();
+  await hold.entered.promise;
+  // sync 读完正本快照（还没有这个来源）、列运行时挂着：这时首次转借发布并落盘。
+  const packet = await forward(h);
+  assert.deepEqual(h.packetStore.transitSources().map(one => one.transitRuntimeId), [packet.transitRuntimeId]);
+  hold.release.resolve();
+  await syncing;
+  assert.deepEqual((await transits(h)).map(one => one.id), [packet.transitRuntimeId], '刚发布的中转运行时没被当成孤儿删掉');
+});

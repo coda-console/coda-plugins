@@ -7,6 +7,7 @@ import { flush, openPage } from '../view-dom.mjs';
 const A = { id: 'a', name: 'Studio' }, B = { id: 'b', name: 'Laptop' };
 const ME = `ed25519:${'ab'.repeat(32)}`, ISSUER = `ed25519:${'12'.repeat(32)}`, ISSUER_M = `ed25519:${'4a'.repeat(32)}`;
 const CODE = 'coda-packet-v1:payload.signature', REQUEST = 'req-1', AGENT = '00000000-0000-4000-8000-010000000004';
+const BORROWED = '00000000-0000-4000-8000-0000000000b1', LOOPED = '00000000-0000-4000-8000-0000000000b2';
 const PREVIEW = { packetId: 'p1', issuerRoot: ISSUER, issuerMachine: ISSUER_M, agentName: 'Claude 主力', perShareMicroUsd: 330_000, shares: 3,
   issuedAt: Date.now(), expiresAt: Date.now() + 3 * 86_400_000, friend: true };
 
@@ -18,7 +19,9 @@ const sentOf = (log, type) => log.sent.filter(s => s.msg.type === type);
 
 async function open(t, { args, machines = [A], answers = {} } = {}) {
   const holder = {}, log = { sent: [], completed: [], context: null };
-  const replies = { 'packets.preview': () => PREVIEW, 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: true }), 'agents.targets': () => [{ id: AGENT, title: 'Claude' }, { id: 'remote', title: '别台', holder: 'b' }],
+  const replies = { 'packets.preview': () => PREVIEW, 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: true }), 'packets.sources': () => ({ sources: [{ kind: 'native', id: AGENT, title: 'Claude' },
+      { kind: 'borrowed', id: BORROWED, title: '小王的 Claude', friendName: '小王' },
+      { kind: 'borrowed', id: LOOPED, title: '绕回来的', friendName: '小李', problem: '会成环' }] }),
     'packets.list': () => ({ packets: [] }), 'packets.estimate': () => ({ estimatedRemainingMicroUsd: 42_000_000, ceilingUsd: 50, hint: '按近 2 周估算约 $42.00（仅供参考）' }),
     'packets.issue': msg => ({ packetId: 'p2', agentName: 'Claude', perShareMicroUsd: msg.perShareMicroUsd, shares: msg.shares, remainingShares: msg.shares, status: 'active',
       expiresAt: Date.now() + msg.days * 86_400_000, code: 'coda-packet-v1:issued.sig' }), ...answers };
@@ -117,17 +120,22 @@ test('with several machines the user must pick which one receives the packet: no
   assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
 });
 
-test('issuing a packet: only local agents are offered, the total snaps to whole cents per share, and the code is shown with a QR code', async t => {
+test('issuing a packet: this machine\'s own and borrowed agents are offered, the total snaps to whole cents per share, and the code is shown with a QR code', async t => {
   const { page, log } = await open(t);
   page.button('发红包').fire('click');
   await flush();
   const dialog = packetsDialog(page);
   assert.equal(dialog.hidden, false);
   const select = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === 'Agent', dialog)[0];
-  assert.deepEqual(page.all(n => n.tag === 'option', select).map(n => n.textContent), ['选择要发的 Agent', 'Claude'], '别台的 Agent 不在这里发');
-  select.fire('change', { target: { value: AGENT } });
+  const options = page.all(n => n.tag === 'option', select);
+  assert.deepEqual(options.map(n => n.textContent), ['选择要发的 Agent', 'Claude', '小王的 Claude · 借自 小王', '绕回来的 · 借自 小李（会成环）'],
+    '本机原生在前，借入的注明借自谁，不能转的写明原因');
+  assert.deepEqual(options.map(n => 'disabled' in n.attrs), [false, false, false, true]);
+  select.fire('change', { target: { value: `borrowed:${BORROWED}` } });
   await flush();
-  assert.deepEqual(sentOf(log, 'packets.estimate').map(s => s.msg.agent), [AGENT]);
+  select.fire('change', { target: { value: `native:${AGENT}` } });
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.estimate').map(s => [s.msg.agent, s.msg.sourceKind]), [[BORROWED, 'borrowed'], [AGENT, 'native']]);
   const input = label => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === label, dialog)[0];
   assert.equal(input('总额滑杆').attrs.max, '50');
   assert.equal(input('总额（美元）').value, '42.00');
@@ -142,7 +150,7 @@ test('issuing a packet: only local agents are offered, the total snaps to whole 
   assert.deepEqual(writes(log), []);
   issue.fire('click');
   await flush();
-  assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.msg).map(({ type, rid, ...rest }) => rest), [{ agent: AGENT, perShareMicroUsd: 330_000, shares: 3, days: 14 }]);
+  assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.msg).map(({ type, rid, ...rest }) => rest), [{ agent: AGENT, sourceKind: 'native', perShareMicroUsd: 330_000, shares: 3, days: 14 }]);
   assert.ok(dialog.textContent.includes('coda-packet-v1:issued.sig'));
   assert.equal(page.all(n => n.tag === 'svg' && n.attrs.role === 'img', dialog).length, 1, '二维码');
   buttonIn(page, dialog, '复制分享码').fire('click');

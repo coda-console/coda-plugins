@@ -139,6 +139,7 @@ test('a friend claims once per root over the bridge stream, strangers are refuse
   const offer = h.catalogFor(F1).body.agents.find(one => one.grant === first.grant);
   assert.equal(offer.spec.shareQuota, undefined, '红包授权在定向目录里不带 shareQuota');
   assert.deepEqual([offer.spec.grantKind, offer.spec.packetExpiresAt, offer.spec.isolatedOnly], ['packet', packet.expiresAt, true]);
+  assert.deepEqual(offer.spec.lineage, [h.packetStore.nodeTag()], '原生出借的 lineage 只有本机标记');
   assert.deepEqual(h.packetStore.outbox(), [], '目录发了就清掉 outbox');
   const [bridgeRecord] = await h.host.coda.list(BRIDGE, { scope: 'local' });
   assert.equal(bridgeRecord.status.offers.find(one => one.grant === first.grant).shareQuota, undefined);

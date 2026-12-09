@@ -6,6 +6,7 @@
 // 去重边界：dedupe() 只在这台的一次读取里按（providerId, executionId）去重（同一轮被重复报上来只算一次；没有执行号的旧记录各自独立），不跨机器去重；
 // 跨机靠唯一归属保证一轮只记一次：出借方只由持有这条出借授权的机器记 originOut（别台同步来的出借授权 `local: false` 不在本机匹配），借入方由会话所在的机器记 finalIn。
 // 方向：0 借入（finalIn，乞讨榜）、1 借出（originOut，慈善榜）、2 经手转借（transit，只作明细、不参与主榜排序）；
+// 本机当中转节点时同一轮的上下游两段只按经手转借记一次（sidesOf）；
 // 另有 `buildLendingSyncBodies` 把同样的汇总去掉好友、授权后按型号写成 `coda/token-lending` 记录，随好友网关发给好友（拼成三榜在 merge.mjs）。
 // 计数口径：Coda 的用量桶按会话所在机器记账，借来的轮次已算在借用方（用的人）名下、出借方的榜上不算；这里只是把其中借用的那部分标出来，
 // 不改任何人的合计。
@@ -109,6 +110,15 @@ function sideOf(fact, map) {
   return side && { dir: transitOf(fact, side.entry) ? 2 : side.dir, lent: side.dir === 1, friend: side.friend, grant: { ...side.grant, ...chainOf(side.entry) } };
 }
 
+// 去重后跑过的执行各自的归属（对不上好友的 side 为 null）。本机当中转节点时，同一轮在本机有两段：下游好友借本机中转运行时的那段（命中我借出的、
+// 标了 transit 的授权）和本机向上游借的那段（命中好友借给我的授权），两段执行号相同。这一轮只按经手转借记一次：上游那段不再算本机的借入。
+// 本机自己会话里直接用上游借来的额度，执行号不会撞上任何经手的轮次，照常记借入。
+function sidesOf(facts, map) {
+  const runs = dedupe(facts).filter(ran).map(fact => ({ fact, side: sideOf(fact, map) }));
+  const relayed = new Set(runs.filter(({ fact, side }) => side?.lent && side.dir === 2 && fact.executionId).map(({ fact }) => fact.executionId));
+  return runs.filter(({ fact, side }) => !(side && !side.lent && relayed.has(fact.executionId)));
+}
+
 /**
  * 这台的借用汇总：`facts` 是本机的借用执行记录，`map` 是 lendingMap 的结果，只算 `since` 之后结束（或开始）的；`complete` 为 false 表示执行记录没读全。
  * 按（整点、方向、好友、授权、型号）合成一行：`[整点, 方向 0 借入 / 1 借出, 好友序号, 授权序号, 型号序号, input, output, cacheRead, cacheWrite, 回合]`，
@@ -120,10 +130,8 @@ export function lendingBody(facts, map, { now, since = now - LENDING_DAYS * DAY_
   const friends = [], grants = [], models = [];
   const index = (list, value, key = v => v) => { let i = list.findIndex(one => key(one) === key(value)); if (i < 0) { i = list.length; list.push(value); } return i; };
   const rows = new Map(), started = new Map(), providers = new Map(), byProvider = new Map();
-  for (const fact of dedupe(facts)) {
-    if (!ran(fact)) continue;
+  for (const { fact, side } of sidesOf(facts, map)) {
     byProvider.set(fact.providerId, (byProvider.get(fact.providerId) ?? 0) + 1);
-    const side = sideOf(fact, map);
     if (!side) continue;
     if (side.lent) {
       started.set(fact.authorizationId, [...started.get(fact.authorizationId) ?? [], fact.startedAt]);
@@ -280,9 +288,8 @@ function syncBody(cells, keep, incomplete) {
  */
 export function buildLendingSyncBodies(facts, map, { now, since = now - LENDING_DAYS * DAY_MS, complete = true, maxBytes = MAX_BODY_BYTES }) {
   const cells = new Map();
-  for (const fact of dedupe(facts)) {
-    if (!ran(fact)) continue;
-    const side = sideOf(fact, map), at = Number.isFinite(fact.endedAt) ? fact.endedAt : fact.startedAt;
+  for (const { fact, side } of sidesOf(facts, map)) {
+    const at = Number.isFinite(fact.endedAt) ? fact.endedAt : fact.startedAt;
     if (!side || at < since) continue;
     const hour = Math.floor(at / HOUR_MS) * HOUR_MS;
     for (const item of turnItems(fact.usage)) {
