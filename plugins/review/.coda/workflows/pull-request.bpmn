@@ -179,6 +179,9 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
           <coda:output name="changesAt" />
           <coda:output name="reworks" />
           <coda:output name="openList" />
+          <coda:output name="openCount" />
+          <coda:output name="openDetails" />
+          <coda:output name="reportDetails" />
         </extensionElements>
         <script>node "${CODA_PLUGIN_PATH}/scripts/review.mjs"</script>
       </scriptTask>
@@ -201,7 +204,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 请照这些规则独立核实：没有可达的触发路径的、属于规则说不报的、按级别的定义其实不算必须修的，都不算成立。
 成立且值得现在修的就修改、验证并推送新版本（新版本会自动重新评审，这算一轮返工），然后选「已修改并推送」。
 不改的选「不改，带问题放行」，备注必填，写明放行理由和依据的规则（次要问题可按需自行记录 issue，把链接附在理由里，流程不强制建单）：
-这一版不再评审，接着请用户确认合并，批准卡写明「评审要求修改 · 主 Agent 带问题放行」、未关闭的必须修和你的理由；之后再推新提交会照常评审，这次放行随之作废。
+这一版不再评审，接着请用户确认合并，批准卡写明「评审要求修改 · 主 Agent 带问题放行」、未关闭的必须修和你的理由；之后再推新提交会照常评审，这次放行随之作废。放行理由会直接置顶展示给用户看卡拍板，请用简明人话先给结论，再说明不修的原因与风险边界。
 {{if release-check.route = "fix" and release-check.token = review.head + ":" + string(review.count) then "\n" + release-check.feedback else ""}}</documentation>
         <extensionElements>
           <coda:choice id="fixed" name="已修改并推送" primary="true" />
@@ -225,6 +228,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
           <coda:env name="HEAD" value="=review.head" />
           <coda:env name="REWORKS" value="=review.reworks" />
           <coda:env name="OPEN_LIST" value="=review.openList" />
+          <coda:env name="OPEN_COUNT" value="=review.openCount" />
           <coda:output name="route" /><coda:output name="reason" /><coda:output name="token" /><coda:output name="feedback" />
         </extensionElements>
         <script>node "${CODA_PLUGIN_PATH}/scripts/release.mjs"</script>
@@ -339,7 +343,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
         <sequenceFlow id="joiners-known" sourceRef="joiners" targetRef="approve" />
 
         <userTask id="approve" name="批准合并" coda:assignee="user" coda:status='=if reviewing.overridden = true then "评审要求修改（主 Agent 带问题放行）：等你确认合并" else "评审通过：等你批准合并"'>
-          <documentation>{{if reviewing.overridden = true then "**⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 " + string(reviewing.overrideReworks) + " 轮）**：评审没有通过，是开 PR 的会话决定不改、带着下面的必须修放行的，请你确认是否合并。\n\n**主 Agent 的放行理由**：\n" + reviewing.overrideReason + "\n\n**未关闭的必须修**：\n" + review.openList + "\n\n不同意就选「让 Agent 处理评审意见」或「关闭 PR」。" else "PR #" + string(github.event.number) + " 可以合并。"}}
+          <documentation>{{if reviewing.overridden = true then "### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 " + string(reviewing.overrideReworks) + " 轮）\n评审没有通过，是开 PR 的会话决定不改、带着 " + string(review.openCount) + " 条必须修放行的，不会自动合并，请你确认是否合并。\n\n**主 Agent 的意见**\n" + reviewing.overrideReason + "\n\n" + (if review.openDetails = null or review.openDetails = "" then "" else review.openDetails + "\n\n") + "不同意就选「让 Agent 处理评审意见」或「关闭 PR」。" else "PR #" + string(github.event.number) + " 可以合并。"}}
 
 - **评审**：{{review.line}}
 - **改动**：{{review.files}}
@@ -347,8 +351,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 - **检查**：{{if checks.lines = null or checks.lines = "" then "没有" else checks.lines}}
 - **PR**：{{github.event.pull_request.html_url}}
 
-最近一次评审（提交 {{review.head}}）：
-{{review.report}}</documentation>
+{{if review.reportDetails = null or review.reportDetails = "" then "" else review.reportDetails}}</documentation>
           <extensionElements>
             <coda:choice id="merge" name="合并" primary="true">
               <coda:option default='=list contains(vars.review.mergeOptions, "deleteBranch")' id="deleteBranch" name="合并后删除远程分支" detail="删除这个 PR 的远程源分支，本地分支和工作树保留" />

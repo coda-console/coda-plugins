@@ -7,6 +7,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { closeFences, detailsBlock } from './details.mjs';
 import { RELEASE_REASON_MISSING, json, output, overdue, parsePrUrl, releaseReason } from './step.mjs';
 
 const env = process.env, action = process.argv[2];
@@ -206,11 +207,13 @@ switch (action) {
     if (selfReview && !reflection) throw new Error('请写明自审与反思结论再交付。');
     // 带问题放行的是主 Agent（绝不写成用户）：放行的标签、未关闭的必须修与理由都写进 PR 正文和批准卡。
     const override = overrideOf(state);
-    const released = override && [`**⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 ${override.reworks} 轮）**`,
-      override.openFindings.length ? `**未关闭的必须修**：\n${findingsText(override.openFindings)}` : '', `**主 Agent 的放行理由**：\n${override.reason}`].filter(Boolean).join('\n\n');
-    const summary = [state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : '', released].filter(Boolean).join('\n\n');
+    // 先读主 Agent 的意见：整段放在汇总最前面（原样保留段落、换行与编号），冗长的未关闭必须修收进默认收起的顶层 <details>（details.mjs）。
+    const released = override && [`### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 ${override.reworks} 轮）\n还有 ${override.openFindings.length} 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你确认是否合并。`,
+      `**主 Agent 的意见**\n${closeFences(override.reason)}`,
+      override.openFindings.length ? detailsBlock(`未关闭的必须修（${override.openFindings.length} 条）`, findingsText(override.openFindings)) : ''].filter(Boolean).join('\n\n');
+    const summary = [released, state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : ''].filter(Boolean).join('\n\n');
     const path = join(env.RUNNER_TEMP, 'pr.md');
-    writeFileSync(path, [summary, state.review?.report ? `<details><summary>评审意见</summary>\n\n${state.review.report}\n\n</details>` : ''].filter(Boolean).join('\n\n'));
+    writeFileSync(path, [summary, state.review?.report ? detailsBlock('评审意见', state.review.report) : ''].filter(Boolean).join('\n\n'));
     // Self-review and a delivery own the entire PR lifecycle (ghOwn: no thread, so PR observation starts no other workflow).
     // One made by an earlier try of this step and not yet written down is the run's own: it is taken, not made twice.
     if (state.pr && offTarget(state.pr, viewPr(state.pr, 'baseRefName').baseRefName, state.base)) break;
@@ -295,7 +298,7 @@ switch (action) {
       checks: { checkRuns: json('CHECK_RUNS', []), premergeRuns: json('PREMERGE_RUNS', []), githubHead: now.headRefOid } };
     // 这一版是主 Agent 带着未关闭的必须修放行的：附上放行记录（可选字段，旧版交付不认也不影响 v1 的其余字段）。
     const override = overrideOf(state);
-    if (override) ready.reviewOverride = { by: 'agent', reworks: override.reworks, reason: override.reason, openFindings: override.openFindings };
+    if (override) ready.reviewOverride = { by: 'agent', reworks: override.reworks, reason: closeFences(override.reason), openFindings: override.openFindings };
     const { acknowledged: _acknowledged, ...current } = state;
     save({ ...current, attempt, ready });
     output('route', 'ready');
