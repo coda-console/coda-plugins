@@ -75,7 +75,7 @@ test('several services: their models a group each after Codex\'s own, in the ord
   const moves = [], state = { currentModelId: 'b/responses/fake/beta' };
   const server = { sessions: new Map([['s', state]]), codexAcpClient: { appServerClient: { threadRead: async () => ({ thread: {} }) } },
     setProvider: async p => moves.push([p.baseUrl, p.headers]), disableProvider: async () => moves.push(['Codex']) };
-  const turn = async model => { state.currentModelId = model; await services.move(server, { sessionId: 's', prompt: [] }); };
+  const turn = async model => { state.currentModelId = model; await services.route(server, { sessionId: 's', prompt: [] }); };
   await turn('b/responses/fake/beta'); await turn('a/responses/fake/alpha'); await turn('a/responses/fake/alpha'); await turn('fake');
   assert.deepEqual(moves, [['http://b/v1', {}], ['http://a/v1', { Authorization: 'Bearer sk-a' }], ['Codex']], 'another of the same service moves nothing');
 });
@@ -129,7 +129,7 @@ test('the patch applies to the locked codex-acp, and fails loudly once it change
   const served = servedCodexModels(bundle);
   assert.ok(served.startsWith('import { services as codaServices } from '), 'its own executable header gone');
   for (const added of ['return [...models, ...await codaServices.list()];', 'if (await codaServices.route(this, params)) return { stopReason: "cancelled" };',
-    'codaServices.cancel(params.sessionId);', 'model: codaServices.wire(modelId.model),',
+    'codaServices.cancel(params.sessionId);', 'model: codaServices.wire(modelId.model),', 'const modelId = ModelId.fromString(sessionState.codaModel);',
     'if (codaServices.quiet(notification.params)) return null;', 'options: codaServices.grouped(options),']) assert.equal(served.split(added).length, 2, added);
   assert.equal(served.split('codaServices.usage(sessionState, this.buildPromptUsage(sessionState.lastTokenUsage))').length, 5, 'every answer of a prompt');
   assert.equal(served.split('codaServices.bind(sessionState, modelId.model);').length, 2, 'the dispatch of a model request');
@@ -274,6 +274,30 @@ test('through the real entry: a turn stopped while the session moves to the serv
   assert.equal(turns().length, 0, 'the input of a stopped turn is not given');
   assert.equal((await prompt('again')).result?.stopReason, 'end_turn');
   assert.equal(turns().at(-1).model, 'fake/alpha', 'the next turn runs on the service');
+});
+
+test('through the real entry: a model chosen while the session moves for a turn is the next turn\'s; the turn is sent, and says its usage, on the model it moved for', async t => {
+  const id = '6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13';
+  // Each move is held where it reads the thread, and another model is chosen (and answered) meanwhile.
+  const { root, set, prompt, threads, turns } = await entryOnService(t, { FAKE_CODEX_HOLD: 'thread/read', FAKE_CODEX_TOKENS: '1' }, `/resources/openai-responses/${id}/v1`);
+  const told = { totalTokens: 30, inputTokens: 15, cachedReadTokens: 5, cachedWriteTokens: 0, outputTokens: 10, thoughtTokens: 2 };
+  const moving = async (text, chosen) => {
+    for (const name of ['held', 'release']) rmSync(join(root, name), { force: true });
+    const turn = prompt(text);
+    for (let i = 0; i < 400 && !existsSync(join(root, 'held')); i++) await delay(5);
+    assert.ok(existsSync(join(root, 'held')), 'the move was not held');
+    assert.ok((await set(chosen)).result, 'the model chosen while the session moves');
+    writeFileSync(join(root, 'release'), '');
+    return (await turn).result;
+  };
+  await set('magpie/responses/fake/alpha');
+  const onService = await moving('hello', 'fake');
+  assert.deepEqual([threads().at(-1).params.modelProvider, turns().at(-1).model], ['custom-gateway', 'fake/alpha'], 'Codex\'s own model sent to the service');
+  assert.deepEqual(onService.usage, { ...told, service: `coda://openai-responses/${id}`, asked: 'fake/alpha' });
+  // `fake`, chosen during that move, is the next turn's, which moves back; the service's, chosen during this one, is not its.
+  const own = await moving('native', 'magpie/responses/fake/alpha');
+  assert.deepEqual([threads().at(-1).params.modelProvider, turns().at(-1).model], ['openai', 'fake'], 'the service\'s model sent to Codex');
+  assert.deepEqual(own.usage, told);
 });
 
 test('through the real entry: a move whose resume fails fails its turn, and the next turn moves the session again', async t => {

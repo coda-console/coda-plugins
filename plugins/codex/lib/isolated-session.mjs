@@ -9,7 +9,10 @@ import { requireDarwin } from '../agent/isolated-config.mjs';
 
 const ENTRY = fileURLToPath(new URL('../agent/isolated-entry.mjs', import.meta.url));
 export const FRAME_BYTES = 2 * 1024 * 1024, MCP_BYTES = 1024 * 1024;
-const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+// A Codex session (thread) ID: a string that is a UUID, which also names its files, so nothing else is taken for one (nor
+// converted to one, as an array of one is).
+const SESSION_ID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+export const isSessionId = id => typeof id === 'string' && SESSION_ID.test(id);
 const sessionOpen = new Set(['session/new', 'session/load', 'session/resume']);
 const methods = new Set(['initialize', ...sessionOpen, 'session/prompt', 'session/cancel', 'session/set_mode',
   'session/set_config_option', 'session/set_model', 'session/close', 'session/list']);
@@ -116,7 +119,7 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
     const { method, id, params } = value;
     const invalid = (rpcCode, message) => Object.assign(new Error(message), { rpcCode });
     if (!methods.has(method)) throw invalid(-32601, '隔离 Codex 不支持该方法');
-    if (Object.hasOwn(params ?? {}, 'sessionId') && !uuid.test(params.sessionId))
+    if (Object.hasOwn(params ?? {}, 'sessionId') && !isSessionId(params.sessionId))
       throw invalid(-32602, 'Codex 会话标识无效');
     if (sessionOpen.has(method)) {
       names.clear();

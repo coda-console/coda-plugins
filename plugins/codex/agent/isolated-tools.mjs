@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { isSessionId } from '../lib/isolated-session.mjs';
 import { readLines } from './lines.mjs';
 
 // The project machine may grow the `workspace__` tools of its workspace service between a session and its resume: new tools, and
@@ -85,7 +86,7 @@ export function reverseTools(root, router) {
 const INHERITED = ['HOME', 'LOGNAME', 'PATH', 'SHELL', 'TERM', 'USER'];
 // A stdio MCP server the host gives a packaged session (ACP `McpServerStdio`), run outside Codex's sandbox as the host's own
 // tool, in the session's directory. Its requests of the client are not served (a ping is answered). Once it exits, fails, its
-// pipe breaks or it is closed, it is over for good: what waits on it and whatever is sent after fails at once with why.
+// pipe breaks, its output ends or it is closed, it is over for good: what waits on it and whatever is sent after fails at once with why.
 async function stdioServer({ name, command, args = [], env = [] }, cwd, signal) {
   const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], env: {
     ...Object.fromEntries(INHERITED.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])),
@@ -115,7 +116,7 @@ async function stdioServer({ name, command, args = [], env = [] }, cwd, signal) 
     pending.delete(message.id);
     if (message.error) waiter.reject(new Error(String(message.error.message)));
     else waiter.resolve({ value: message.result });
-  });
+  }).on('close', () => end(new Error(`MCP 服务 ${name} 的输出已关闭`)));
   function send(method, params, signal) {
     if (method.startsWith('notifications/')) return void write({ method, params });
     if (ended) return Promise.reject(ended);
@@ -227,6 +228,8 @@ export function dynamicTools(root, servers) {
 
   return {
     async thread(params, resume, request) {
+      // A thread's ID names its manifest: nothing else is read as one.
+      if (resume && !isSessionId(params.threadId)) throw new Error('Codex 会话标识无效');
       const { specs, calls } = await prepare();
       if (resume) {
         // The CLI restores the dynamic schemas from its transcript on resume. Require the same

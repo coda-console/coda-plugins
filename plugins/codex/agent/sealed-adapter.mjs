@@ -2,21 +2,23 @@
 // (packaged-entry.mjs): its app-server is the native CLI in Seatbelt (`launch`), its tools are the runtime's dynamic tools
 // (`tools`), its models those of the locked catalog (`models`); every thread opens in the empty workspace and every thread and turn
 // is read-only and never asks, whatever mode codex-acp is in; no slash command, generated title, Skills refresh or host file read
-// to show a change. A runtime gives what is its own with `sealRuntime`: `ready(connection)`, awaited before anything but
-// `initialize` is asked of an app-server, and `refresh()`, which answers the app-server's token renewals. Fails loudly once the
-// locked adapter changes.
+// to show a change. A runtime gives what is its own with `sealRuntime`: `ready(connection, request)`, awaited before anything but
+// `initialize` is asked of an app-server, `refresh(connection, params)`, which answers the app-server's token renewals, and
+// `opensSignedOut`, whether sessions open and are listed with no account signed in (codex-acp's own check skipped). Fails
+// loudly once the locked adapter changes.
 const runtime = {};
 export const sealRuntime = given => { Object.assign(runtime, given); };
 
 // What the patched adapter calls (the import its source is given).
 export const codaSealed = {
   get launch() { return runtime.launch; },
+  get opensSignedOut() { return runtime.opensSignedOut; },
   connected(connection) {
     connection.onRequest('item/tool/call', (params, token) => runtime.tools.call(params, token));
-    if (runtime.refresh) connection.onRequest('account/chatgptAuthTokens/refresh', () => runtime.refresh());
+    if (runtime.refresh) connection.onRequest('account/chatgptAuthTokens/refresh', params => runtime.refresh(connection, params));
   },
   async request(connection, request) {
-    if (request.method !== 'initialize') await runtime.ready?.(connection);
+    if (request.method !== 'initialize') await runtime.ready?.(connection, request);
     const { method, params } = request;
     if (method === 'thread/start' || method === 'thread/resume')
       return { method, params: { ...params, cwd: runtime.workspace, approvalPolicy: 'never', sandbox: 'read-only' } };
@@ -54,6 +56,7 @@ const patches = [
       reasoning_effort: modelId.effort,`, `      model: codaSealed.model(codaServices.wire(modelId.model)),
       reasoning_effort: modelId.effort,`],
   ['    const command = this.parseCommand(prompt);', '    const command = null;'],
+  ['  async checkAuthorization() {\n', '  async checkAuthorization() {\n    if (codaSealed.opensSignedOut) return;\n'],
   ['  async refreshSkills(cwd, additionalRoots) {\n', '  async refreshSkills(cwd, additionalRoots) {\n    return;\n'],
   [`      if (sessionState.titleGen) {
         const promptText = params.prompt.filter((b) => b.type === "text").map((b) => b.text).join(" ").trim();

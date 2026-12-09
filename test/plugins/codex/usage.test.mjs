@@ -109,8 +109,18 @@ test('a subagent\'s turn that begins before its parent tells of it is counted wh
   sessions.claim('early-root', 'early-child');
   sessions.notice('early-root', child.call('c1', response({ input: 50, output: 5 })));
   sessions.claim('early-root', 'early-child');
-  assert.deepEqual(four(sessions.take({ sessionId: 'early-root', currentModelId: 'gpt-5.5[high]', codaRequested: null })),
+  assert.deepEqual(four(sessions.take({ sessionId: 'early-root', codaModel: 'gpt-5.5[high]', codaRequested: null })),
     { inputTokens: 100 + 300 + 200 + 50, outputTokens: 10 + 40 + 60 + 5, cachedReadTokens: 500, cachedWriteTokens: 0 }, 'the stranger\'s 9900 is not counted, nor the child twice');
+});
+
+test('a prompt\'s usage names its own part by the model its turn was sent on (providers.mjs), not one chosen since', () => {
+  const root = thread('snapshot-root'), child = thread('snapshot-child');
+  const spawn = { method: 'item/completed', params: { threadId: 'snapshot-root', item: { type: 'collabAgentToolCall', tool: 'spawnAgent', id: 'a',
+    senderThreadId: 'snapshot-root', receiverThreadIds: ['snapshot-child'], model: 'gpt-5.4-mini', agentsStates: {} } } };
+  for (const event of [root.started('t1'), root.call('t1', response({ input: 100, output: 10 })), spawn, child.started('c1'), child.call('c1', response({ input: 40, output: 4 }))])
+    sessions.notice('snapshot-root', event);
+  const told = sessions.take({ sessionId: 'snapshot-root', codaModel: 'gpt-5.5[high]', currentModelId: 'gpt-5.4-mini[low]', codaRequested: null });
+  assert.deepEqual(told.breakdown?.map(part => part.model), ['gpt-5.5', 'gpt-5.4-mini']);
 });
 
 test('a subagent on another model than its parent\'s is told apart in the breakdown, on the parent\'s service when the parent has one', () => {

@@ -2,7 +2,7 @@
 // model requests carry only the tools of the stdio MCP services the host gives, whatever the mode, model, effort or resumption,
 // and nothing of the machine's or the project's Codex configuration.
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,10 +12,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { assertModelTools, captureEvidence, fakeResponses } from '../../helpers/codex-responses.mjs';
 import { stdioTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
+import { identity } from '../../../plugins/codex/scripts/manager.mjs';
 
 const entry = fileURLToPath(new URL('../../../plugins/codex/agent/entry.mjs', import.meta.url));
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-const MARKERS = ['skills_instructions', 'skill-creator', 'HOST-DEVELOPER-MARKER', 'HOST-MCP-MARKER', 'HOST-SKILL-MARKER', 'AGENTS-MD-MARKER', 'CODEX-MD-MARKER', 'PROJECT-CONFIG-MARKER'];
+const MARKERS = ['skills_instructions', 'skill-creator', 'HOST-DEVELOPER-MARKER', 'HOST-MCP-MARKER', 'HOST-SKILL-MARKER', 'AGENTS-MD-MARKER', 'CODEX-MD-MARKER', 'PROJECT-CONFIG-MARKER',
+  'FAILED-OPENING-INSTRUCTIONS'];
 const SEALED = ['namespace:coda_coda', 'coda_coda.lookup'];
 
 // The agent as the host starts it, with `loader` (a module source, or none) imported first.
@@ -56,18 +58,20 @@ for (const [why, env, loader, refusal] of [
 const effortOf = body => body.input.findLast(item => item.type === 'configuration_update' && item.reasoning)?.reasoning.effort ?? body.reasoning?.effort;
 const jwt = claims => ['{"alg":"none"}', JSON.stringify(claims), 'sig'].map(part => Buffer.from(part).toString('base64url')).join('.');
 const accessToken = (seconds, account = 'acct-packaged') => jwt({ exp: Math.floor(Date.now() / 1000) + seconds, 'https://api.openai.com/auth': { chatgpt_account_id: account, chatgpt_plan_type: 'pro', chatgpt_user_id: 'user-packaged' } });
+const chatgptLogin = access => ({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, last_refresh: new Date().toISOString(),
+  tokens: { access_token: access, id_token: jwt({ email: 'owner@example.com' }), refresh_token: 'host-refresh-token', account_id: 'acct-packaged' } });
 // What the machine and the project have that a packaged session must not see: Codex's own login (which it is signed in with,
 // through tokens), configuration with developer instructions and an MCP service, Skills, AGENTS.md and CODEX.md. An `expiring`
-// login has under a minute left, and the machine's config.toml is then no TOML at all: a Codex that read it would not start.
-async function hostFiles(dir, expiring) {
+// login has under a minute left; `login` is the auth.json there is, if any. With either the machine's config.toml is no TOML at
+// all: a Codex that read it would not start.
+async function hostFiles(dir, expiring, login) {
   const home = join(dir, 'home'), project = join(dir, 'project');
   const access = accessToken(expiring ? 30 : 3600);
   for (const path of ['.codex/skills/host-skill', '.agents/skills/agents-skill']) await mkdir(join(home, path), { recursive: true });
   for (const path of ['.codex', '.agents/skills/project-skill']) await mkdir(join(project, path), { recursive: true });
-  await writeFile(join(home, '.codex/auth.json'), JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, last_refresh: new Date().toISOString(),
-    tokens: { access_token: access, id_token: jwt({ email: 'owner@example.com' }), refresh_token: 'host-refresh-token', account_id: 'acct-packaged' } }));
+  if (login !== null) await writeFile(join(home, '.codex/auth.json'), JSON.stringify(login ?? chatgptLogin(access)));
   const config = marker => `developer_instructions = "${marker} HOST-DEVELOPER-MARKER"\n[features]\nshell_tool = true\n[mcp_servers.host]\ncommand = "/bin/echo"\nargs = ["HOST-MCP-MARKER"]\n`;
-  await writeFile(join(home, '.codex/config.toml'), config('home') + (expiring ? '[[[ not toml\n' : ''));
+  await writeFile(join(home, '.codex/config.toml'), config('home') + (expiring || login !== undefined ? '[[[ not toml\n' : ''));
   await writeFile(join(project, '.codex/config.toml'), config('PROJECT-CONFIG-MARKER'));
   for (const path of [join(home, '.codex/skills/host-skill'), join(home, '.agents/skills/agents-skill'), join(project, '.agents/skills/project-skill')])
     await writeFile(join(path, 'SKILL.md'), '---\nname: marker-skill\ndescription: HOST-SKILL-MARKER\n---\nHOST-SKILL-MARKER\n');
@@ -77,7 +81,8 @@ async function hostFiles(dir, expiring) {
 }
 
 // The host's `coda` service: a stdio MCP server with one tool, which writes down its process ID as it starts, and each call and
-// the token it was given. `mode`: `other` lists another tool, `exits` ends once it has listed its tools, `broken` ends at once.
+// the token it was given. `mode`: `other` lists another tool, `exits` ends once it has listed its tools, `broken` ends at once,
+// `mute` closes its output as it is called, and goes on running.
 const MCP_SERVER = `
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -91,6 +96,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (method === 'tools/list') {
     say({ id, result: { tools: [{ name: mode === 'other' ? 'other_lookup' : 'lookup', description: 'Look up an evaluation case', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }] } });
     if (mode === 'exits') process.stdout.end(() => process.exit(0));
+  }
+  else if (method === 'tools/call' && mode === 'mute') {
+    process.stdout.end();
+    setInterval(() => {}, 60_000);
   }
   else if (method === 'tools/call') {
     appendFileSync(calls, JSON.stringify({ arguments: params.arguments, token: process.env.CODA_TOKEN }) + '\\n');
@@ -118,16 +127,17 @@ async function mcpDir(t) {
 }
 
 // One packaged session's harness: the host's files, the `coda` service, Responses servers for Codex's own models (`own`, as
-// ChatGPT's backend and its sign-in) and two model services; `services` are those chosen in Coda. Started by default as a session
-// whose `CODA_SESSION_TMP` is `session-tmp`.
-async function packagedSession(t, services, { expiring = false } = {}) {
+// ChatGPT's backend and its sign-in) and two model services; `services` are those chosen in Coda, `settings` the plugin's others,
+// `login` the machine's auth.json (none: null), `security` a program in place of macOS's `security`, and `env` more of the host's.
+// Started by default as a session whose `CODA_SESSION_TMP` is `session-tmp`.
+async function packagedSession(t, services, { expiring = false, settings = {}, login, security, env: more = {} } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'coda-codex-packaged-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const { project, access } = await hostFiles(dir, expiring);
+  const { project, access } = await hostFiles(dir, expiring, login);
   const renewed = accessToken(3600);
   const calls = join(dir, 'calls.jsonl'), sessionTmp = join(dir, 'session-tmp');
   await writeFile(join(dir, 'mcp.mjs'), MCP_SERVER);
-  const h = { dir, calls, project, callTool: false };
+  const h = { dir, calls, project, access, callTool: false };
   const selectTool = body => h.callTool && !body.input.some(item => item.type === 'function_call_output')
     ? { name: 'lookup', namespace: 'coda_coda', arguments: { id: 'case-7' } } : undefined;
   const servers = {
@@ -151,6 +161,11 @@ async function packagedSession(t, services, { expiring = false } = {}) {
     import { registerHooks } from 'node:module';
     registerHooks({ load(url, context, nextLoad) {
       const loaded = nextLoad(url, context);
+      if (${JSON.stringify(!!security)} && url.endsWith('/packaged-entry.mjs')) {
+        const source = loaded.source.toString(), anchor = "const SECURITY = '/usr/bin/security';";
+        if (!source.includes(anchor)) throw new Error('missing security anchor');
+        return { ...loaded, source: source.replace(anchor, ${JSON.stringify(`const SECURITY = ${JSON.stringify(security ?? '')};`)}) };
+      }
       if (!url.endsWith('/isolated-config.mjs')) return loaded;
       const source = loaded.source.toString();
       if (!source.includes('project_doc_max_bytes: 0 }') || !source.includes("LANG: 'en_US.UTF-8' }")) throw new Error('missing config anchor');
@@ -160,8 +175,8 @@ async function packagedSession(t, services, { expiring = false } = {}) {
     } });`;
   const env = { PROJECT: project,
     CODEX_CONFIG: JSON.stringify({ features: { shell_tool: true }, web_search: 'live', developer_instructions: 'HOST-DEVELOPER-MARKER' }),
-    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': services }),
-    CODA_MODEL_PROVIDERS: JSON.stringify(providers) };
+    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': services, ...settings }),
+    CODA_MODEL_PROVIDERS: JSON.stringify(providers), ...more };
   const systemPrompt = { mode: 'append', content: [{ type: 'text', text: 'PACKAGED-SYSTEM-PROMPT' }] };
   const authorization = { own: `Bearer ${expiring ? renewed : access}`, first: 'Bearer key-first', second: 'Bearer key-second' };
   let agent;
@@ -234,6 +249,14 @@ test('a packaged session on a ChatGPT account keeps only the host MCP tools thro
     const h = await packagedSession(t, []);
     const initialized = await h.start();
     assert.deepEqual(initialized.agentCapabilities._meta.coda, { waits: {} });
+    // The handshake declares only what the entry takes: no sign-in or sign-out, providers, fork, delete, goal, or MCP but stdio.
+    const { agentCapabilities: declared } = initialized;
+    assert.deepEqual(initialized.authMethods, []);
+    assert.deepEqual(Object.keys(declared).sort(), ['_meta', 'loadSession', 'mcpCapabilities', 'promptCapabilities', 'sessionCapabilities']);
+    assert.deepEqual(declared.mcpCapabilities, { acp: false, http: false, sse: false });
+    assert.deepEqual(Object.keys(declared.sessionCapabilities).sort(), ['close', 'list', 'resume', 'systemPrompt']);
+    assert.deepEqual(Object.keys(declared._meta), ['coda']);
+    assert.deepEqual(initialized._meta, { steering: { supported: true } });
     const opened = await h.open();
     assert.equal(option(opened.configOptions, 'model').currentValue, 'gpt-6.2-sol');
     const efforts = option(opened.configOptions, 'reasoning_effort');
@@ -269,25 +292,29 @@ test('a packaged session on a ChatGPT account keeps only the host MCP tools thro
     await h.assertIsolated();
   });
 
-test('a packaged session on model services keeps only the host MCP tools across services, effort and load',
+// Each request goes where its model is served, with that one's credentials alone: Codex's own models to Codex's backend with
+// the Codex login, a service's to that service with its key.
+test('a packaged session on model services sends Codex\'s own models to Codex and each service\'s to it, with only the host MCP tools',
   { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first', 'second']);
     await h.start();
     await h.open();
-    await h.prompt('session/new', { on: 'first' });
+    await h.prompt('session/new', { on: 'own' });
     await h.set('reasoning_effort', 'high');
-    await h.prompt('thought_level: high', { on: 'first', effort: 'high' });
+    await h.prompt('thought_level: high', { on: 'own', effort: 'high' });
     await h.set('model', 'second/test-second');
     await h.prompt('model service: second', { on: 'second', model: 'test-second' });
     await h.set('model', 'first/test-first');
     await h.prompt('model service: first', { on: 'first', model: 'test-first' });
     await h.set('model', 'gpt-6.2-sol');
     await h.set('reasoning_effort', 'high');
-    await h.prompt('model: back to gpt-6.2-sol', { on: 'first', effort: 'high' });
+    await h.prompt('model: back to gpt-6.2-sol', { on: 'own', effort: 'high' });
     await h.start();
     await h.open('session/load');
     await h.set('reasoning_effort', 'high');
-    await h.prompt('session/load in another process', { on: 'first', effort: 'high' });
+    await h.prompt('session/load in another process', { on: 'own', effort: 'high' });
+    await h.set('model', 'second/test-second');
+    await h.prompt('model service: second in another process', { on: 'second', model: 'test-second' });
     await h.assertIsolated();
   });
 
@@ -321,6 +348,29 @@ test('a call on a stdio MCP service that exited after listing its tools fails at
   await assert.rejects(readFile(join(dir, 'calls.jsonl')), { code: 'ENOENT' });
 });
 
+test('a call in flight on a stdio MCP service that closes its output but goes on running fails at once, and so does every call after', { timeout: 10_000 }, async t => {
+  const { dir, tools, opened } = await stagedTools(t);
+  const threadId = await opened(tools.stage([codaService(dir, 'mute')], dir));
+  const call = { threadId, namespace: 'coda_coda', tool: 'lookup', arguments: { id: 'case-7' } };
+  for (let each = 0; each < 2; each++) {
+    const started = Date.now(), result = await tools.call(call, token);
+    assert.equal(result.success, false);
+    assert.ok(Date.now() - started < 1000, 'the call waited on a service whose output is closed');
+  }
+});
+
+test('a resume names its manifest by a thread ID that is a UUID, and nothing else is read as one', { timeout: 10_000 }, async t => {
+  const { dir, tools } = await stagedTools(t);
+  // What a path out of the manifests would reach, and what a UUID in an array of one would, each taken for a manifest with nothing to check.
+  const threadId = randomUUID();
+  await writeFile(join(dir, 'outside.json'), '[]');
+  await writeFile(join(dir, 'tool-manifests', `${threadId}.json`), '[]');
+  let asked = false;
+  for (const named of ['../outside', [threadId]])
+    await assert.rejects(tools.thread({ threadId: named }, true, async () => { asked = true; }), /会话标识无效/);
+  assert.equal(asked, false);
+});
+
 test('a session opening whose second stdio MCP service fails stops the first, and a closed session stops what it kept', { timeout: 10_000 }, async t => {
   const { dir, tools, opened } = await stagedTools(t);
   assert.throws(() => tools.stage([{ name: 'remote', type: 'http', url: 'http://127.0.0.1:1/mcp', headers: [] }], dir), /只接受宿主交来的 stdio MCP 服务/);
@@ -350,7 +400,7 @@ test('packaged sessions keep their histories apart: another session neither list
     const a = { CODA_THREAD_ID: 'thread-a' }, b = { CODA_THREAD_ID: 'thread-b' };
     await h.start(a);
     await h.open();
-    await h.prompt('session A', { on: 'first' });
+    await h.prompt('session A', { on: 'own' });
     const listed = async () => (await h.ask('session/list', { cwd: h.project })).sessions.map(session => session.sessionId);
     assert.deepEqual(await listed(), [h.sessionId]);
 
@@ -362,7 +412,7 @@ test('packaged sessions keep their histories apart: another session neither list
     await h.start(a);
     assert.deepEqual(await listed(), [h.sessionId]);
     await h.open('session/load');
-    await h.prompt('session A again', { on: 'first' });
+    await h.prompt('session A again', { on: 'own' });
     const state = join(h.dir, 'state', 'packaged', 'sessions');
     assert.equal((await readdir(state)).length, 2);
   });
@@ -385,8 +435,18 @@ test('a failed session/load stops only the MCP services it started, and session/
     assert.match(resumed.error?.message ?? '', /会话指令只支持 append 模式/);
     const args = await h.reply('session/load', { ...h.params(''), sessionId: h.sessionId, mcpServers: [{ ...codaService(h.dir), args: [join(h.dir, 'mcp.mjs'), 7] }] });
     assert.equal(args.error?.code, -32602);
+    // A session ID that is no UUID string, a path above all, or none where one is to be named, is refused before a service starts
+    // or a file is read by it: a UUID in an array of one, which would read as one, too.
+    for (const [method, sessionId] of [['session/load', `../../../${h.sessionId}`], ['session/resume', 'not-a-session'], ['session/close', '../x'],
+      ['session/load', undefined], ['session/resume', undefined], ['session/close', undefined],
+      ['session/load', [h.sessionId]], ['session/resume', [h.sessionId]], ['session/close', [h.sessionId]], ['session/load', 7]]) {
+      const named = sessionId === undefined ? {} : { sessionId };
+      const refusal = await h.reply(method, method === 'session/close' ? named : { ...h.params(''), ...named });
+      assert.equal(refusal.error?.code, -32602, `${method} ${JSON.stringify(sessionId)}`);
+      assert.match(refusal.error.message, /会话标识无效/);
+    }
     h.callTool = true;
-    const [, followUp] = await h.prompt('a tool call after the failed load', { on: 'first', count: 2 });
+    const [, followUp] = await h.prompt('a tool call after the failed load', { on: 'own', count: 2 });
     h.callTool = false;
     assert.match(JSON.stringify(followUp.body.input.find(item => item.type === 'function_call_output')), /case case-7 is ready/);
     assert.equal((await servicePids(h.dir)).length, 2, 'the opening refused here started a service');
@@ -394,6 +454,24 @@ test('a failed session/load stops only the MCP services it started, and session/
 
     await h.ask('session/close', { sessionId: h.sessionId });
     assert.equal(await running(kept), false);
+  });
+
+test('a session/load that fails leaves the session\'s own instructions to what it goes on with, on a move to a model service too',
+  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+    const h = await packagedSession(t, ['first']);
+    await h.start();
+    await h.open();
+    const other = { mode: 'append', content: [{ type: 'text', text: 'FAILED-OPENING-INSTRUCTIONS' }] };
+    const refused = await h.reply('session/load', h.params('other', { sessionId: h.sessionId, systemPrompt: other }));
+    assert.match(refused.error?.message ?? '', /工具列表已变更/);
+    // The move resumes the thread, which has had no turn yet, with the instructions it carries: those its first turn is told,
+    // the session's, never those of the opening that failed.
+    await h.set('model', 'first/test-first');
+    const [moved] = await h.prompt('moved to a model service after the failed load', { on: 'first', model: 'test-first' });
+    const developer = moved.body.input.filter(item => item.role === 'developer').map(item => JSON.stringify(item.content)).join('\n');
+    assert.match(developer, /PACKAGED-SYSTEM-PROMPT/);
+    await h.set('model', 'gpt-6.2-sol');
+    await h.prompt('back on Codex after the failed load', { on: 'own' });
   });
 
 test('openings asked at once are taken one at a time: a failing one stops only its services, the one after keeps its own',
@@ -414,7 +492,7 @@ test('openings asked at once are taken one at a time: a failing one stops only i
     assert.equal(await running(second), true);
     h.sessionId = opened.result.sessionId;
     h.callTool = true;
-    const [, followUp] = await h.prompt('a tool call on the session opened last', { on: 'first', count: 2 });
+    const [, followUp] = await h.prompt('a tool call on the session opened last', { on: 'own', count: 2 });
     assert.match(JSON.stringify(followUp.body.input.find(item => item.type === 'function_call_output')), /case case-7 is ready/);
   });
 
@@ -464,6 +542,105 @@ test('a close answered while the next session opens stops only the closed sessio
     assert.equal(await running(pids[1]), true);
     h.sessionId = opened.result.sessionId;
     h.callTool = true;
-    const [, followUp] = await h.prompt('a tool call on the session opened as the other closed', { on: 'first', count: 2 });
+    const [, followUp] = await h.prompt('a tool call on the session opened as the other closed', { on: 'own', count: 2 });
     assert.match(JSON.stringify(followUp.body.input.find(item => item.type === 'function_call_output')), /case case-7 is ready/);
+  });
+
+// The managed accounts of「多账号」below the session's plugin state in `dir`, each signed in there, the first chosen; `choose` chooses
+// another, as the resources page does.
+async function managedAccounts(dir, accounts) {
+  const state = join(dir, 'state', 'accounts'), access = {};
+  for (const account of accounts) {
+    const home = join(state, 'accounts', identity(account));
+    await mkdir(home, { recursive: true });
+    access[account] = accessToken(3600, account);
+    await writeFile(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: access[account],
+      id_token: jwt({ email: `${account}@example.com` }), refresh_token: `refresh-${account}`, account_id: account } }));
+  }
+  await writeFile(join(state, 'accounts.json'), JSON.stringify({ version: 1, accounts: accounts.map(account =>
+    ({ identity: identity(account), alias: `${account}@example.com`, chatgptAccountId: account, instanceId: randomUUID() })) }));
+  const choose = account => writeFile(join(state, 'selection.json'), JSON.stringify({ account: identity(account) }));
+  await choose(accounts[0]);
+  return { access, choose };
+}
+
+test('a packaged session on managed accounts sends each turn on the account chosen as it begins, switched between turns',
+  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+    const h = await packagedSession(t, [], { settings: { 'codex.multipleAccounts': true } });
+    const { access, choose } = await managedAccounts(h.dir, ['acct-packaged', 'acct-other']);
+    await h.start();
+    await h.open();
+    h.authorization.own = `Bearer ${access['acct-packaged']}`;
+    await h.prompt('on account A', { on: 'own' });
+    await choose('acct-other');
+    h.authorization.own = `Bearer ${access['acct-other']}`;
+    await h.prompt('on account B, chosen after the turn on A', { on: 'own' });
+    await h.assertIsolated();
+  });
+
+// A program in place of macOS's `security` (in a directory of its own): it writes down what it is asked, and finds `login` as
+// the item Codex keeps its login in, whatever account it is asked for, or nothing when there is none.
+async function fakeSecurity(t, login) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'coda-codex-security-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const program = join(dir, 'security'), asked = join(dir, 'asked.jsonl');
+  await writeFile(program, `#!${process.execPath}
+const args = process.argv.slice(2);
+require('node:fs').appendFileSync(${JSON.stringify(asked)}, JSON.stringify(args) + '\\n');
+if (${JSON.stringify(!!login)} && args[0] === 'find-generic-password' && args.includes('Codex Auth')) { process.stdout.write(${JSON.stringify(JSON.stringify(login ?? null))} + '\\n'); process.exit(0); }
+process.exit(44);
+`, { mode: 0o755 });
+  return { program, asked: async () => (await readFile(asked, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) };
+}
+// The keychain account the locked CLI keeps the login of the Codex home `home` under.
+const keychainAccount = async home => `cli|${createHash('sha256').update(await realpath(home)).digest('hex').slice(0, 16)}`;
+
+for (const [why, login, env] of [
+  ['its auth.json\'s API key', { auth_mode: 'apikey', OPENAI_API_KEY: 'sk-host-login', tokens: null, last_refresh: null }, {}],
+  ['the host\'s OPENAI_API_KEY, with no login', null, { OPENAI_API_KEY: 'sk-host-env' }],
+]) {
+  test(`a packaged session signs Codex in with ${why}, and reads nothing of the machine's Codex configuration`,
+    { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+      const security = await fakeSecurity(t, null);
+      const h = await packagedSession(t, [], { login, env, security: security.program });
+      h.authorization.own = `Bearer ${login?.OPENAI_API_KEY ?? env.OPENAI_API_KEY}`;
+      await h.start();
+      await h.open();
+      await h.prompt('on an API key', { on: 'own' });
+      await h.assertIsolated();
+    });
+}
+
+test('a packaged session signs Codex in with the login this machine keeps in the keychain, read by the host alone',
+  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+    const access = accessToken(3600), security = await fakeSecurity(t, chatgptLogin(access));
+    const h = await packagedSession(t, [], { login: null, security: security.program });
+    h.authorization.own = `Bearer ${access}`;
+    await h.start();
+    await h.open();
+    await h.prompt('on the keychain login', { on: 'own' });
+    await h.assertIsolated();
+    const account = await keychainAccount(join(h.dir, 'home', '.codex'));
+    assert.ok((await security.asked()).length);
+    for (const args of await security.asked()) assert.deepEqual(args, ['find-generic-password', '-s', 'Codex Auth', '-a', account, '-w']);
+  });
+
+test('with only model services and no Codex login a packaged session opens, loads and goes on their models; a turn on Codex\'s own asks for the login',
+  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+    const security = await fakeSecurity(t, null);
+    const h = await packagedSession(t, ['first'], { login: null, security: security.program });
+    await h.start();
+    const opened = await h.open();
+    assert.ok(option(opened.configOptions, 'model').options.some(group => group.options?.some(each => each.value === 'first/test-first')));
+    await h.set('model', 'first/test-first');
+    await h.prompt('on the model service, with no Codex login', { on: 'first', model: 'test-first' });
+    await h.set('model', 'gpt-6.2-sol');
+    const before = h.servers.own.requests.length;
+    const refused = await h.reply('session/prompt', { sessionId: h.sessionId, prompt: [{ type: 'text', text: 'on Codex\'s own' }] });
+    assert.match(refused.error?.message ?? '', /没能登录 Codex 账号：这台机器没有 Codex 登录/);
+    assert.equal(h.servers.own.requests.length, before, 'Codex\'s own endpoint was asked');
+    await h.start();
+    await h.open('session/load');
+    await h.set('model', 'first/test-first');
+    await h.prompt('on the model service after a load in another process', { on: 'first', model: 'test-first' });
   });
