@@ -327,6 +327,34 @@ test('a packaged session on model services sends Codex\'s own models to Codex an
     await h.assertIsolated();
   });
 
+// The speeds of this machine's Codex account (its models_cache.json, read outside the sandbox) reach a packaged session, an Ultrafast
+// tier the CLI's own snapshot lacks included, and travel to the request; nothing else of the cache does. A cache that is no JSON
+// is the CLI's own speeds.
+test('a packaged session offers the account\'s cached speeds, Ultrafast included, and sends the one chosen',
+  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+    const h = await packagedSession(t, []);
+    const tier = (id, name) => ({ id, name, description: `${name} tier` });
+    await writeFile(join(h.dir, 'home', '.codex', 'models_cache.json'), JSON.stringify({ client_version: '0.172.0', models: [{ slug: 'gpt-6.2-sol',
+      service_tiers: [tier('priority', 'Fast'), tier('ultrafast', 'Ultrafast')], additional_speed_tiers: ['fast', 'ultrafast'],
+      base_instructions: 'HOST-CACHE-MARKER', shell_type: 'shell', supports_search_tool: true, experimental_supported_tools: ['js_repl'] }] }));
+    await h.start();
+    const opened = await h.open();
+    assert.deepEqual(option(opened.configOptions, 'service-tier').options.map(each => each.value), ['default', 'priority', 'ultrafast']);
+    await h.set('service-tier', 'ultrafast');
+    const [sent] = await h.prompt('service-tier: ultrafast', { on: 'own' });
+    assert.equal(sent.body.service_tier, 'ultrafast');
+    assert.ok(!JSON.stringify(sent.body).includes('HOST-CACHE-MARKER'));
+    const [file] = (await readdir(join(h.dir, 'session-tmp', 'codex-packaged'))).filter(name => /^model-catalog-.*\.json$/.test(name));
+    const sol = JSON.parse(await readFile(join(h.dir, 'session-tmp', 'codex-packaged', file), 'utf8')).models.find(model => model.slug === 'gpt-6.2-sol');
+    assert.deepEqual(sol.additional_speed_tiers, ['fast', 'ultrafast']);
+    assert.deepEqual([sol.shell_type, sol.supports_search_tool, sol.experimental_supported_tools], ['disabled', false, []]);
+
+    await writeFile(join(h.dir, 'home', '.codex', 'models_cache.json'), '{ not json');
+    await h.start();
+    const reopened = await h.open('session/load');
+    assert.deepEqual(option(reopened.configOptions, 'service-tier').options.map(each => each.value), ['default', 'priority']);
+  });
+
 // The packaged session's stdio MCP services without Codex: a call on one that is gone fails at once, a set that does not
 // start in full stops what it started, and closing stops what was kept.
 async function stagedTools(t) {
