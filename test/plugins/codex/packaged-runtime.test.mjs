@@ -214,9 +214,9 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
     set: (configId, value) => ask('session/set_config_option', { sessionId: h.sessionId, configId, value }),
     // A prompt, whose model requests (ChatGPT's backend is also told of Codex's analytics) all go to `on`, on `model` at `effort`,
     // with the host's tools alone (`tools`), Coda's session instructions and nothing of the host's files.
-    async prompt(phase, { on, model = 'gpt-6.2-sol', effort, count = 1, tools = SEALED }) {
+    async prompt(phase, { on, model = 'gpt-6.2-sol', effort, count = 1, tools = SEALED, blocks = [{ type: 'text', text: phase }] }) {
       const starts = Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, server.requests.length]));
-      assert.equal((await ask('session/prompt', { sessionId: h.sessionId, prompt: [{ type: 'text', text: phase }] })).stopReason, 'end_turn');
+      assert.equal((await ask('session/prompt', { sessionId: h.sessionId, prompt: blocks })).stopReason, 'end_turn');
       let sent;
       for (const [name, server] of Object.entries(servers)) {
         const requests = server.requests.slice(starts[name]).filter(request => request.path === '/v1/responses');
@@ -303,6 +303,24 @@ test('a packaged session on a ChatGPT account keeps only the host MCP tools thro
 
 // Each request goes where its model is served, with that one's credentials alone: Codex's own models to Codex's backend with
 // the Codex login, a service's to that service with its key.
+test('a packaged session passes the image blocks of a prompt to the model as input images, with text or alone, and still no native tools',
+  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+    const h = await packagedSession(t, []);
+    const initialized = await h.start();
+    assert.equal(initialized.agentCapabilities.promptCapabilities.image, true);
+    await h.open();
+    // Codex decodes and re-encodes images itself, so this is a real 8x8 PNG.
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC';
+    const images = request => request.body.input.flatMap(item => item.content ?? []).filter(part => part.type === 'input_image').map(part => part.image_url);
+    const [withText] = await h.prompt('image with text', { on: 'own', blocks: [{ type: 'text', text: 'what is this?' }, { type: 'image', data: png, mimeType: 'image/png' }] });
+    assert.equal(images(withText).length, 1);
+    assert.match(images(withText)[0], /^data:image\/png;base64,/);
+    const [alone] = await h.prompt('image alone', { on: 'own', blocks: [{ type: 'image', data: png, mimeType: 'image/png' }] });
+    // The history of the first prompt goes with it.
+    assert.equal(images(alone).length, 2);
+    assert.match(images(alone).at(-1), /^data:image\/png;base64,/);
+  });
+
 test('a packaged session on model services sends Codex\'s own models to Codex and each service\'s to it, with only the host MCP tools',
   { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first', 'second']);

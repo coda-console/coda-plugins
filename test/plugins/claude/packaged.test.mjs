@@ -255,3 +255,37 @@ test('a packaged session offers no Ultracode and no compaction', async t => {
     { compacted: false, reason: '封装会话禁用了斜杠命令，无法使用 /compact' });
   assert.equal(c.query.received.some(m => m.message.content === '/compact'), false);
 });
+
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC';
+const image = (data = PNG, mimeType = 'image/png') => ({ type: 'image', data, mimeType });
+
+test('a packaged session declares image prompts and gives Claude the images of a prompt in order, with the text or alone', async t => {
+  const c = await setup(t, { env: PACKAGED });
+  assert.equal((await c.initialize()).result.agentCapabilities.promptCapabilities.image, true);
+  await c.open();
+  const titled = [];
+  const heard = c.session.heard.bind(c.session);
+  c.session.heard = content => { titled.push(content); return heard(content); };
+  const send = prompt => request(c, prompt);
+  const request = (c, prompt) => c.request('session/prompt', { sessionId: c.sessionId, prompt });
+  assert.equal((await send([{ type: 'text', text: '看图' }, image(), { type: 'text', text: '再看' }, image('QUJD', 'image/jpeg')])).result.stopReason, 'end_turn');
+  assert.deepEqual(c.query.received.at(-1).message.content, [
+    { type: 'text', text: '看图' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } },
+    { type: 'text', text: '再看' }, { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'QUJD' } }]);
+  // Only an image: no empty text. An image with no data is dropped (the protocol itself refuses one with no type); with no image left the input is text as before.
+  await send([image()]);
+  assert.deepEqual(c.query.received.at(-1).message.content, [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }]);
+  await send([{ type: 'text', text: '只有文字' }, image('')]);
+  assert.equal(c.query.received.at(-1).message.content, '只有文字');
+  // Only the types the API takes (any case) go in: a PDF sent as an image does not.
+  await send([image(), image('JVBERi0=', 'application/pdf'), image('QUJD', 'IMAGE/WebP')]);
+  assert.deepEqual(c.query.received.at(-1).message.content, [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } },
+    { type: 'image', source: { type: 'base64', media_type: 'image/webp', data: 'QUJD' } }]);
+  // A steering message is read as sent, so an image whose type is no string is dropped, not a failure.
+  await c.session.sendPrompt([{ type: 'text', text: '文字' }, { type: 'image', data: PNG, mimeType: 42 }, image()]);
+  assert.deepEqual(c.query.received.at(-1).message.content, [{ type: 'text', text: '文字' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }]);
+  // What the title is made of is the text alone, never an image's data.
+  assert.deepEqual(titled.slice(0, 2), ['看图\n再看', '']);
+  assert.equal(titled.join('').includes(PNG), false);
+  assertSealed(c.query);
+});

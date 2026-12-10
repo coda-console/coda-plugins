@@ -45,6 +45,18 @@ export function sessionInstructions(systemPrompt) {
   return content.map(block => block.text).join('\n\n');
 }
 const text = content => typeof content === 'string' ? content : Array.isArray(content) ? content.filter(b => b.type === 'text').map(b => b.text).join('\n') : '';
+// The image types the Messages API takes.
+const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+// An ACP prompt as Claude's message content: the text joined as before, or, where it has images, its blocks in order (an image
+// without data, or of a type the API does not take, is dropped); `said` is its text alone, which is all the title is made of.
+function promptInput(prompt) {
+  const said = prompt.filter(block => block.type === 'text').map(block => block.text).join('\n');
+  const image = block => block.type === 'image' && typeof block.data === 'string' && block.data && typeof block.mimeType === 'string' && IMAGE_TYPES.has(block.mimeType.toLowerCase());
+  if (!prompt.some(image)) return { content: said, said };
+  const content = prompt.flatMap(block => block.type === 'text' ? (block.text ? [{ type: 'text', text: block.text }] : [])
+    : image(block) ? [{ type: 'image', source: { type: 'base64', media_type: block.mimeType.toLowerCase(), data: block.data } }] : []);
+  return { content, said };
+}
 const interrupted = m => ['interrupt', 'cancelled'].includes(m.stop_reason) || ['aborted_streaming', 'aborted_tools'].includes(m.terminal_reason);
 const errorText = m => (m.errors?.length ? m.errors : [m.result || m.subtype]).join('\n');
 // The inputs a result names as taken in by its turn.
@@ -149,7 +161,7 @@ export class ClaudeSession {
       .onRequest('initialize', params => params ?? {}, ({ params }) => {
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
-          agentCapabilities: { loadSession: true, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {} } } },
+          agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {} } } },
           _meta: { steering: { supported: true } } };
       })
       // Read these requests as sent: the SDK's own parsers drop fields its schema does not name.
@@ -509,10 +521,10 @@ export class ClaudeSession {
     return this.sendPrompt(prompt);
   }
   sendPrompt(prompt) {
-    const id = randomUUID(), content = prompt.filter(block => block.type === 'text').map(block => block.text).join('\n');
+    const id = randomUUID(), { content, said } = promptInput(prompt);
     const answered = new Promise((resolve, reject) => this.prompts.set(id, { resolve, reject }));
     this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content } });
-    this.heard(content);
+    this.heard(said);
     return answered;
   }
   // A message into the turn going (docs/agent-protocol.md「插话」): Claude Code takes one sent with priority `next` into the
@@ -523,10 +535,10 @@ export class ClaudeSession {
   steer({ prompt }) {
     if (this.phase !== 'running' || !this.prompts.size || this.ending || this.compacting) return { outcome: 'promptRequired', reason: 'noRunningTurn' };
     if (this.steering.size >= STEERING_LIMIT) return { outcome: 'promptRequired', reason: 'tooManyPending' };
-    const id = randomUUID(), content = prompt.filter(block => block.type === 'text').map(block => block.text).join('\n');
+    const id = randomUUID(), { content, said } = promptInput(prompt);
     this.steering.add(id);
     this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, priority: 'next', message: { role: 'user', content } });
-    this.heard(content);
+    this.heard(said);
     return { outcome: 'injected' };
   }
   // Coda stops what the session runs (session/cancel).
