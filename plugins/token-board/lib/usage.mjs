@@ -9,7 +9,6 @@ export const BUCKET_MS = 600_000;           // 用量桶宽：UTC 十分钟
 export const DAY_MS = 86_400_000;
 export const MAX_USAGE_LIMIT = 500;          // coda/usage@1 一次最多给几个桶
 export const MAX_BODY_BYTES = 60 * 1024;     // Accord 记录体上限 64 KiB，留出余量
-export const USAGE_RECORD_KIND = 'coda/token-usage';   // 0.1.0 的每日记录：过渡期只读兼容与撤回
 export const DAY_ARCHIVE_KIND = 'coda/token-day';       // 月块日归档（UTC 日）
 export const TODAY_CURVE_KIND = 'coda/token-today';     // 48 小时滚动曲线（30 分钟槽位）
 export const LENDING_SYNC_KIND = 'coda/token-lending';  // 跨好友同步的借用汇总（按模型、不含好友身份与授权；id 同月块日归档）
@@ -111,50 +110,11 @@ export function settleTurns(rows) {
   return copies.filter(row => !isEmpty(row));
 }
 
-// ——— 每日汇总（要分享出去的） ———
-
 const isEmpty = b => FIELDS.every(field => !(b[field] > 0));
 export const utcDate = at => { const d = new Date(at); return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`; };
-const utcClock = at => { const d = new Date(at); return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; };
 const add = (to, from) => { for (const field of FIELDS) to[field] = (to[field] ?? 0) + (from[field] ?? 0); return to; };
 const zero = () => Object.fromEntries(FIELDS.map(field => [field, 0]));
-
-/**
- * 按 UTC 日期把桶打成 `{ 'YYYY-MM-DD': { blocks: { 'HH:MM': { [agent]: { [model]: counts } } } } }`，空桶不写。
- * 不含会话、目录、正文和费用。一天的记录体超过 60 KiB 时先合并成按小时、再合并成整天一块。
- */
-export function buildDailyUsageBodies(buckets) {
-  const days = new Map();
-  for (const bucket of buckets ?? []) {
-    if (!bucket || isEmpty(bucket) || !Number.isSafeInteger(bucket.start)) continue;
-    const date = utcDate(bucket.start);
-    if (!days.has(date)) days.set(date, []);
-    days.get(date).push(bucket);
-  }
-  const bodies = {};
-  for (const date of [...days.keys()].sort()) {
-    const list = days.get(date);
-    let body = blocksOf(list, utcClock);
-    if (size(body) > MAX_BODY_BYTES) body = blocksOf(list, at => `${pad(new Date(at).getUTCHours())}:00`);
-    if (size(body) > MAX_BODY_BYTES) body = blocksOf(list, () => '00:00');
-    bodies[date] = body;
-  }
-  return bodies;
-}
 const size = body => Buffer.byteLength(JSON.stringify(body), 'utf8');
-function blocksOf(list, clock) {
-  const blocks = new Map();
-  for (const bucket of list) {
-    const key = clock(bucket.start);
-    if (!blocks.has(key)) blocks.set(key, new Map());
-    const agents = blocks.get(key);
-    if (!agents.has(bucket.agent)) agents.set(bucket.agent, new Map());
-    const models = agents.get(bucket.agent);
-    models.set(bucket.model, add(models.get(bucket.model) ?? zero(), bucket));
-  }
-  const out = (map, inner) => Object.fromEntries([...map].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, value]) => [key, inner(value)]));
-  return { blocks: out(blocks, agents => out(agents, models => out(models, counts => counts))) };
-}
 
 // ——— 紧凑格式：月块日归档与 48 小时曲线（要分享出去的） ———
 
@@ -268,7 +228,6 @@ export function filterBucketsByPerson(buckets, person, { includeUntagged = true 
 
 // 撤回时重发的空记录体；和它一样的记录体就是上次撤回留下的。
 const WITHDRAWN = {
-  [USAGE_RECORD_KIND]: { blocks: {} },
   [DAY_ARCHIVE_KIND]: { v: 2, days: {} },
   [TODAY_CURVE_KIND]: { v: 2, slotMs: SLOT_MS, windowStart: 0, windowEnd: 0, slots: {} },
   [LENDING_SYNC_KIND]: {},
@@ -276,11 +235,10 @@ const WITHDRAWN = {
 export const withdrawnBody = kind => structuredClone(WITHDRAWN[kind]);
 export const isWithdrawn = (kind, body) => JSON.stringify(body) === JSON.stringify(WITHDRAWN[kind]);
 /** 这条记录（kind、id）是哪台机器（sourceId）发布的。 */
-export const sourceOf = (kind, id) => (kind === TODAY_CURVE_KIND ? id : id.split('/')[kind === USAGE_RECORD_KIND ? 1 : 0]);
+export const sourceOf = (kind, id) => (kind === TODAY_CURVE_KIND ? id : id.split('/')[0]);
 /** 这条记录（kind、id）是不是 sourceId 这台机器发布的。 */
 export function ownedBySource(kind, id, sourceId) {
   if (typeof id !== 'string') return false;
-  if (kind === USAGE_RECORD_KIND) return id.endsWith(`/${sourceId}`);
   if (kind === DAY_ARCHIVE_KIND || kind === LENDING_SYNC_KIND) return id.startsWith(`${sourceId}/`);
   return id === sourceId;
 }
@@ -297,36 +255,7 @@ export function cleanText(value, max) {
 
 // ——— 外来用量记录 ———
 
-const RECORD_ID = /^(\d{4})-(\d{2})-(\d{2})\/([^\s/]{1,100})$/;
-const CLOCK = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const counter = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
-
-/** 一条 `coda/token-usage` 记录里 [from, to) 内的块，摊平成 `[{ start, agent, model, ...counts }]`；格式不对的部分丢掉。 */
-export function readUsageRecord(record, { from, to }) {
-  const matched = RECORD_ID.exec(String(record?.id ?? ''));
-  if (!matched) return null;
-  const [, year, month, day, sourceId] = matched;
-  const base = Date.UTC(Number(year), Number(month) - 1, Number(day));
-  if (!Number.isFinite(base) || utcDate(base) !== `${year}-${month}-${day}`) return null;
-  const rows = [];
-  const blocks = record.body?.blocks;
-  if (blocks && typeof blocks === 'object') {
-    for (const [clock, agents] of Object.entries(blocks)) {
-      const at = CLOCK.exec(clock);
-      if (!at || !agents || typeof agents !== 'object') continue;
-      const start = base + Number(at[1]) * 3_600_000 + Number(at[2]) * 60_000;
-      if (start < from || start >= to) continue;
-      for (const [agent, models] of Object.entries(agents)) {
-        if (!models || typeof models !== 'object') continue;
-        for (const [model, counts] of Object.entries(models)) {
-          if (!counts || typeof counts !== 'object') continue;
-          rows.push({ start, agent: cleanText(agent, 100) ?? '?', model: cleanText(model, 200) ?? '?', ...Object.fromEntries(FIELDS.map(field => [field, counter(counts[field])])) });
-        }
-      }
-    }
-  }
-  return { sourceId, rows };
-}
 
 const ARCHIVE_ID = /^([^\s/]{1,100})\/(\d{4})-(\d{2})(?:-(1|2|w[1-5]))?$/;
 const SOURCE_ID = /^[^\s/]{1,100}$/;
@@ -561,7 +490,7 @@ function archiveSeries(target, rows, from, to, bucketOf) {
  * - `selfAuthor` 用最新的 `localBuckets`（可按 `person` 切片），再并上同一作者名下其他 `sourceId`（别的设备）的记录；
  *   本机的 `selfSourceId` 和换成机器 ID 之前留下的 `excludedSourceIds` 在同作者记录里一律跳过，不重复计。
  * - 好友（和自己的其他设备）按 `author` + `sourceId` 汇总：`dayRecords`（coda/token-day）与 `todayRecords`（coda/token-today）按窗口拼接，
- *   同一 (author, id) 只取版本最新的一条；某台机器有任何新版记录，就不再读它旧版的 `legacyUsageRecords`（coda/token-usage），只有旧版好友才回退读旧记录。
+ *   同一 (author, id) 只取版本最新的一条。
  * - `person` 只切本机桶：远端记录里没有人的标签。
  * - 只认 `selfAuthor` 和 `friends` 里出现过的作者。
  * 按总 Token 降序，平局按回合数降序、再按 author 升序。
@@ -569,7 +498,7 @@ function archiveSeries(target, rows, from, to, bucketOf) {
  * `localBuckets` 为 null 表示本机用量没读到：不交出本机来源。多台机器读到同一批记录时，页面按它去重（见 merge.mjs）。
  * 给了 `bucketOf`，每个来源和每个作者的结果多带按时间桶的 Token（Tally 的 `series`），作者的是它名下各来源的合计。
  */
-export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], legacyUsageRecords = [], dayRecords = [], todayRecords = [], friends = [], from, to, person, bucketOf }) {
+export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], dayRecords = [], todayRecords = [], friends = [], from, to, person, bucketOf }) {
   const known = new Set(friends.map(friend => friend?.author).filter(author => typeof author === 'string' && author));
   if (selfAuthor) known.add(selfAuthor);
   // 本机用量没读到（localBuckets 为 null）时，没有本机数据可以优先：自己发布过的副本照常算，也不交出本机来源。
@@ -584,7 +513,7 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
   const source = (author, sourceId) => {
     if (author === selfAuthor && excluded.has(sourceId)) return null;
     const key = JSON.stringify([author, sourceId]);
-    if (!sources.has(key)) sources.set(key, { author, sourceId, days: [], today: null, current: false, legacy: [], todayVersion: null });
+    if (!sources.has(key)) sources.set(key, { author, sourceId, days: [], today: null, todayVersion: null });
     return sources.get(key);
   };
   // 换拆法（整月 ↔ 半月 ↔ 周）时，新旧块可能同时被读到：同一 (author, sourceId, UTC 日) 只采用版本最大的那条记录里的。
@@ -592,7 +521,6 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
   for (const record of latestOf(dayRecords, DAY_ARCHIVE_KIND, known)) {
     const read = readArchiveRecord(record), target = read && source(record.author, read.sourceId);
     if (!target) continue;
-    target.current = true;
     for (const day of read.days) {
       const key = JSON.stringify([record.author, read.sourceId, day.date]);
       if (!dayOwner.has(key) || record.version > dayOwner.get(key).version) dayOwner.set(key, { version: record.version, target, day });
@@ -601,11 +529,7 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
   for (const { target, day } of dayOwner.values()) target.days.push(day);
   for (const record of latestOf(todayRecords, TODAY_CURVE_KIND, known)) {
     const read = readTodayRecord(record), target = read && source(record.author, read.sourceId);
-    if (target) { target.current = true; target.today = read; if (Number.isFinite(record.version)) target.todayVersion = record.version; }
-  }
-  for (const record of latestOf(legacyUsageRecords, USAGE_RECORD_KIND, known)) {
-    const read = readUsageRecord(record, { from, to }), target = read && source(record.author, read.sourceId);
-    if (target) target.legacy.push(...read.rows);
+    if (target) { target.today = read; if (Number.isFinite(record.version)) target.todayVersion = record.version; }
   }
   // 每个 (作者, 来源) 的合计也交出去：多台机器各自读到同一批记录，页面按它去重后再按作者汇总。
   // 回合在每个来源（设备）内部先结算，再并入作者合计：同一作者的多台设备不混在一起结算回合。
@@ -618,7 +542,7 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
   }
   for (const target of sources.values()) {
     shared.add(target.author);
-    const tally = new Tally(bucketOf), rows = target.current ? remoteRows(target, from, to) : target.legacy;
+    const tally = new Tally(bucketOf), rows = remoteRows(target, from, to);
     for (const row of rows) tally.add(row);
     if (bucketOf) tally.addSeries(archiveSeries(target, rows, from, to, bucketOf));
     const result = tally.result();
