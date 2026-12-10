@@ -62,7 +62,11 @@ const listed = spawnSync(probe.command, probe.args, { cwd: probe.cwd, env: probe
 let bundled;
 try { bundled = JSON.parse(listed.status === 0 ? listed.stdout : ''); }
 catch { refuse(`无法在 Seatbelt 沙箱里启动 Codex（${listed.error?.message ?? (listed.stderr?.trim().split('\n').at(-1) || `退出码 ${listed.status}`)}）`); }
-const text = JSON.stringify(packagedCatalog(bundled, (await services.list()).map(model => model.model)));
+// The speeds this machine's Codex account offers, as Codex last fetched them (`${CODEX_HOME:-~/.codex}/models_cache.json`, the home
+// of ownLogin's auth.json), read here and never by the sandboxed Codex; none when it is missing, unreadable or no JSON.
+let cached = null;
+try { cached = JSON.parse(readFileSync(join(host.CODEX_HOME || join(homedir(), '.codex'), 'models_cache.json'), 'utf8')); } catch {}
+const text = JSON.stringify(packagedCatalog(bundled, (await services.list()).map(model => model.model), cached));
 // Named for what it holds, so that a restart on another catalog never rewrites the one a running Codex reads.
 const catalog = join(root, `model-catalog-${sha(text).slice(0, 16)}.json`);
 if (!existsSync(catalog)) { writeFileSync(`${catalog}.${process.pid}`, text, { mode: 0o600 }); renameSync(`${catalog}.${process.pid}`, catalog); }
