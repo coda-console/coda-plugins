@@ -224,7 +224,8 @@ function page(backend, cursor) {
 }
 
 // The Core isolated entry (agent/isolated-entry.mjs) opens its run with `core: true` and forwards to Core's callback.
-async function coreBackend(t, backend, { platform = 'darwin', spawnAgent } = {}) {
+// `mcp(server, message, signal)` may answer a callback itself; what it leaves (undefined) is answered as the workspace's.
+async function coreBackend(t, backend, { platform = 'darwin', spawnAgent, mcp } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'agy-core-workspace-'));
   t.mock.property(process, 'platform', platform);
   const stop = new AbortController();
@@ -235,8 +236,10 @@ async function coreBackend(t, backend, { platform = 'darwin', spawnAgent } = {})
         spawnAgent?.(command, args, options);
         return spawn(process.execPath, [fileURLToPath(new URL('shim-agent.mjs', import.meta.url))], options);
       } }),
-    forward: async payload => {
-      const message = JSON.parse(JSON.parse(payload).body);
+    forward: async (payload, signal) => {
+      const envelope = JSON.parse(payload), message = JSON.parse(envelope.body);
+      const own = await mcp?.(envelope.server, message, signal);
+      if (own) return own;
       const result = message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } }
         : message.method === 'tools/list' ? page(backend, message.params?.cursor) : {};
       return { status: message.id === undefined ? 202 : 200, headers: { 'content-type': 'application/json' },
@@ -252,6 +255,7 @@ async function coreBackend(t, backend, { platform = 'darwin', spawnAgent } = {})
     }
   };
   call.dir = dir;
+  call.stop = stop;
   call.end = async () => { stop.abort(); await native.done; };
   call.shim = async () => {
     const file = join(dir, 'home', 'shim.json');
@@ -306,6 +310,78 @@ test('the Core isolated entry is never ready when the project machine lists no `
   const { tools, call: refused } = await call.shim();
   assert.deepEqual(tools, []);
   assert.equal(refused.error.code, -32602);
+});
+
+const mcpAnswer = (message, result) => ({ status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) });
+const codaOffered = { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } };
+const codaTools = { tools: [{ name: 'workflow_task', inputSchema: { type: 'object' } }] };
+
+test('a `coda` tool list that fails once is asked again, and the first turn calls `coda`', async t => {
+  let lists = 0;
+  const call = await coreBackend(t, toolNames, { mcp: (server, message) => {
+    if (server !== 'coda') return;
+    if (message.method === 'tools/list') return ++lists === 1 ? { status: 502, headers: {}, body: '' } : mcpAnswer(message, codaTools);
+    if (message.method === 'tools/call') return mcpAnswer(message, { content: [{ type: 'text', text: 'CODA_' + message.params.name }] });
+  } });
+  assert.equal((await call(1, 'initialize', codaOffered)).error, undefined);
+  assert.equal(lists, 2);
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.deepEqual(session.result._meta.coda.friendMcpNames, ['coda']);
+  const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+  assert.equal(prompt.error, undefined);
+  assert.deepEqual(prompt.result._meta.coda.result.content, [{ type: 'text', text: 'CODA_workflow_task' }]);
+});
+
+test('a `coda` tool list that keeps failing is a passing unavailability, with no agy started', { timeout: 20000 }, async t => {
+  let lists = 0;
+  const launched = [];
+  const call = await coreBackend(t, toolNames, { spawnAgent: () => launched.push(true), mcp: (server, message) => {
+    if (server === 'coda' && message.method === 'tools/list') { lists++; return { status: 502, headers: {}, body: '' }; }
+  } });
+  await assert.rejects(call(1, 'initialize', codaOffered),
+    error => error.rpcCode === -32602 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
+  assert.ok(lists > 1);
+  assert.deepEqual(launched, []);
+  await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), { message: 'Antigravity 尚未初始化' });
+});
+
+for (const [title, answer] of [
+  ['an empty `coda` tool list leaves the source out', message => message.method === 'tools/list' ? mcpAnswer(message, { tools: [] }) : undefined],
+  ['a `coda` source the project machine refuses is left out', message => message.id === undefined ? undefined
+    : { status: 200, headers: {}, body: JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: '工具没有授权' } }) }],
+]) test(title + ', asked once, and the session goes on without it', async t => {
+  let asked = 0;
+  const call = await coreBackend(t, toolNames, { mcp: (server, message) => {
+    if (server !== 'coda') return;
+    if (message.id !== undefined) asked++;
+    return answer(message);
+  } });
+  assert.equal((await call(1, 'initialize', codaOffered)).error, undefined);
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.deepEqual(session.result._meta.coda.friendMcpNames, []);
+  const config = JSON.parse(await readFile(join(call.dir, 'home', '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+  assert.deepEqual(Object.keys(config.mcpServers), ['workspace']);
+  const before = asked;
+  await delay(400);
+  assert.equal(asked, before);
+});
+
+test('a stop while `coda` is asked again ends the asking', async t => {
+  let lists = 0;
+  const failed = Promise.withResolvers();
+  const call = await coreBackend(t, toolNames, { mcp: (server, message) => {
+    if (server !== 'coda' || message.method !== 'tools/list') return;
+    lists++;
+    failed.resolve();
+    return { status: 502, headers: {}, body: '' };
+  } });
+  const initialized = call(1, 'initialize', codaOffered);
+  await failed.promise;
+  call.stop.abort();
+  await assert.rejects(initialized, { name: 'AbortError' });
+  const after = lists;
+  await delay(1200);
+  assert.equal(lists, after);
 });
 
 for (const platform of ['darwin', 'linux']) test(`on ${platform} agy is started directly, without an OS sandbox, in a private home, and its token is cleaned up`, async t => {

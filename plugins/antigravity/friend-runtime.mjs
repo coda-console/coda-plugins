@@ -115,8 +115,9 @@ export function deactivate() {
   return close?.();
 }
 
+// `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with.
 export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable,
-  fail = (_code, message) => new Error(message) }) {
+  fail = (code, message) => Object.assign(new Error(message), { failure: { code, effects: 'none' } }) }) {
   const run = { core, catalog, grant, directory, stop, signal: live, mcpNames: [], workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.turns = new Turns({ home: () => run.home });
@@ -132,7 +133,9 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   try {
     run.router = await loopback(run.mcpNames, run.workspaceTools, forward, () => run.toolListSent.resolve(), catalog);
     run.mcpTools = new Map();
-    run.discover = name => discoverTools(name, forward, live);
+    // Coda's own source, once offered, is looked for again after a passing failure: a session never goes on without it.
+    run.discover = name => discoverTools(name, forward, live, name === 'coda');
+    run.fail = fail;
     live.throwIfAborted();
     run.launch = () => run.launching ??= (async () => {
       try {
@@ -352,8 +355,10 @@ async function input(run, value) {
     const offered = mcpNames(params._meta?.coda?.friendMcpNames);
     for (let offset = 0; offset < offered.length; offset += 8) {
       const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {
-        try { return [name, await run.discover(name)]; } catch {
-          if (!run.signal.aborted) console.warn('好友会话 MCP 未能在出借端发现工具：' + name);
+        try { return [name, await run.discover(name)]; } catch (error) {
+          run.signal.throwIfAborted();
+          // Nothing has begun: the link is opened again later, as one whose agent did not start.
+          if (name === 'coda' && !error.refused) throw run.fail('service_unavailable', '出借端暂时未能发现主控的 coda 工具');
           return [name, []];
         }
       }));
@@ -420,15 +425,38 @@ async function send(run, message) {
   return new Promise((resolve, reject) => run.child.stdin.write(JSON.stringify(message) + '\n', error => error ? reject(error) : resolve()));
 }
 
-async function discoverTools(server, forward, deadline) {
-  const signal = AbortSignal.any([deadline, AbortSignal.timeout(10000)]), headers = {};
+// A named source's tools as the project machine lists them (none given: the workspace's), within one budget of 10 seconds. A
+// failure is logged with its stage and kind; with `again`, one that may pass (not a refusal of the source) is tried again
+// within the budget, waiting longer each time.
+async function discoverTools(server, forward, deadline, again = false) {
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(10000)]), began = Date.now();
+  for (let tries = 0; ; tries++) {
+    try { return await listTools(server, forward, signal); } catch (error) {
+      deadline.throwIfAborted();
+      const kind = signal.aborted ? '超时' : error.kind ?? '传输失败';
+      console.warn(`好友会话 MCP 未能在出借端发现工具：${server ?? 'workspace'}（${error.stage ?? '握手'}，${Date.now() - began} ms，${kind}）`);
+      if (!again || error.refused || signal.aborted) throw error;
+      try { await delay(150 * 2 ** tries, undefined, { signal }); } catch { deadline.throwIfAborted(); throw error; }
+    }
+  }
+}
+
+async function listTools(server, forward, signal) {
+  const headers = {};
   const send = async (method, params, id) => {
+    const stage = method === 'tools/list' ? '列表' : '握手';
+    const failed = (kind, extra) => Object.assign(new Error('主控 MCP 未就绪'), { stage, kind, ...extra });
     const body = JSON.stringify({ ...rpc, method, params, id });
-    const response = await forward(JSON.stringify({ server, method: 'POST', headers, body }), signal);
+    let response;
+    try { response = await forward(JSON.stringify({ server, method: 'POST', headers, body }), signal); }
+    catch (error) { throw failed(signal.aborted ? '超时' : '传输失败', { cause: error }); }
     if (response.status === 202 && id === undefined) return null;
-    if (response.status !== 200) throw new Error('主控 MCP 未就绪');
-    const answer = JSON.parse(response.body);
-    if (answer.id !== id || answer.error) throw new Error('主控 MCP 握手失败');
+    if (response.status !== 200) throw failed(`HTTP ${response.status}`);
+    let answer;
+    try { answer = JSON.parse(response.body); } catch { throw failed('回包无效', { stage: '回包' }); }
+    if (answer?.id !== id) throw failed('回包无效', { stage: '回包' });
+    // The project machine refuses a source it does not grant this session with -32601.
+    if (answer.error) throw failed(`JSON-RPC ${answer.error.code}`, { refused: answer.error.code === -32601 });
     return answer.result;
   };
   const initialized = await send('initialize', {
