@@ -705,13 +705,16 @@ test('待交付：退回修改把交付的话交回主 Agent 并清掉旧版本�
   assert.ok(f.calls().every(c => c.args[1] !== 'merge'), '只读，不合并');
   assert.equal(f.calls().filter(c => c.args[1] === 'view').at(-1).args[2], PR);
   const delivered = readFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), 'utf8'), restore = () => writeFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), delivered);
-  // 还开着且仍是交出的版本（目标分支、它的提交、head 都没变）：说明还没合并，回到待交付，成员状态不动。
+  // 还开着且仍是交出的版本（目标分支名、head 都没变）：说明还没合并，回到待交付，成员状态不动。
   const open = f.run('acknowledged', { ...env, GH_STATE: 'OPEN', GH_HEAD: again.head });
   assert.deepEqual(open, { route: 'retry', feedback: `PR ${PR} 还没合并（OPEN）：等交付统一合并后再选「确认已合并」。` });
   assert.equal(readFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), 'utf8'), delivered, '待交付的状态不动');
-  // 已关闭、开着但版本漂移、合并的不是交出的那个：作废这一版的门禁与评审，写明原因交回修改。
-  const revised = [[{ GH_STATE: 'CLOSED' }, /没有合并（CLOSED）/], [{ GH_STATE: 'OPEN', GH_HEAD: again.head, GH_BASE_OID: '1'.repeat(40) }, /还开着，但与交付的版本不符.*目标分支的提交 1{40}（交出时是 /],
-    [{ GH_STATE: 'OPEN', GH_HEAD: head }, new RegExp(`还开着.*提交 ${head}`)], [{ GH_STATE: 'OPEN', GH_HEAD: again.head, GH_BASE: 'release' }, /还开着.*目标分支 release/],
+  // 还开着、只是目标分支前进了（门禁后合入了别的 PR）：同样回到待交付，不作废门禁。
+  assert.deepEqual(f.run('acknowledged', { ...env, GH_STATE: 'OPEN', GH_HEAD: again.head, GH_BASE_OID: '1'.repeat(40) }), open);
+  assert.equal(readFileSync(join(f.env.CODA_ARTIFACTS, 'simple.json'), 'utf8'), delivered, '目标分支前进不作废门禁');
+  // 已关闭、开着但 head 或目标分支名变了、合并的不是交出的那个：作废这一版的门禁与评审，写明原因交回修改。
+  const revised = [[{ GH_STATE: 'CLOSED' }, /没有合并（CLOSED）/],
+    [{ GH_STATE: 'OPEN', GH_HEAD: head, GH_BASE_OID: '1'.repeat(40) }, new RegExp(`还开着.*提交 ${head}`)], [{ GH_STATE: 'OPEN', GH_HEAD: again.head, GH_BASE: 'release' }, /还开着.*目标分支 release/],
     [{ GH_HEAD: head }, new RegExp(`已合并，但与要合并的不符.*提交 ${head}`)],
     [{ GH_BASE: 'release' }, /目标分支 release/], [{ GH_URL: 'https://github.com/acme/other/pull/7' }, /仓库 https:\/\/github\.com\/acme\/other\/pull\/7/],
     [{ GH_URL: 'https://ghe.example.org/acme/app/pull/7' }, /仓库 https:\/\/ghe\.example\.org/], [{ GH_NUMBER: '8' }, /编号 8/], [{ GH_MERGE_OID: '' }, /没有合并提交/]];

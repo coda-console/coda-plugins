@@ -160,16 +160,17 @@ export function readyOf(found, { runId, deliveryId, allowed = null }) {
 }
 // 读实时 PR 的 GraphQL：gh pr view --json 不支持 mergeQueueEntry。字段与 gh pr view 的同名（mergeCommit 只取 oid），另加合并队列与自动合并。
 export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRefOid headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id state position } autoMergeRequest { enabledAt mergeMethod } } } }';
-// 实时 PR 与 memberReady 不符之处（开着的、仓库、编号、目标分支与其提交、head）。
+// 实时 PR 与 memberReady 不符之处（开着的、仓库、编号、目标分支名、head）。目标分支只是前进了（baseRefOid 不再是 checkedBase）不算不符：
+// 门禁后目标分支合入别的 PR 是常态，冲突另由 mergeable 判断。
 export function prDrift(now, ready) {
   const repo = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/\d+$/i.exec(now.url ?? '');
   return [now.state !== 'OPEN' && `状态 ${now.state}`, (!repo || `${repo[1]}/${repo[2]}/${repo[3]}`.toLowerCase() !== ready.repo.toLowerCase()) && `仓库 ${now.url}`,
     now.number !== ready.pr.number && `编号 ${now.number}`, now.baseRefName !== ready.base && `目标分支 ${now.baseRefName}`,
-    now.baseRefOid !== ready.checkedBase && `目标分支提交 ${now.baseRefOid}（核对时 ${ready.checkedBase}）`, now.headRefOid !== ready.head && `head ${now.headRefOid}（应为 ${ready.head}）`].filter(Boolean);
+    now.headRefOid !== ready.head && `head ${now.headRefOid}（应为 ${ready.head}）`].filter(Boolean);
 }
-// 已合并的 PR 能否对账补记：仓库、编号、目标分支、head 与非空合并提交都要对得上。返回不符之处。
+// 已合并的 PR 能否记账：仓库、编号、目标分支名、head 与非空合并提交都要对得上。返回不符之处。
 export const mergedDrift = (now, ready) => [now.state !== 'MERGED' && `状态 ${now.state}`,
-  ...prDrift({ ...now, state: 'OPEN', baseRefOid: ready.checkedBase }, ready), !now.mergeCommit?.oid && '没有合并提交'].filter(Boolean);
+  ...prDrift({ ...now, state: 'OPEN' }, ready), !now.mergeCommit?.oid && '没有合并提交'].filter(Boolean);
 
 // 登记的备注：每行一个成员运行 ID（一个阶段），或 JSON { stages: [{ members: [...], after: [{ kind, member, package, version }] }] }。返回 { stages } 或 { error }。
 export function parseRegistration(note) {

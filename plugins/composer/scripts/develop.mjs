@@ -684,14 +684,14 @@ switch (action) {
     break;
   }
   // 交付说 PR 已合并：只读核对，绝不 gh pr merge、不运行合并后的流程。PR 要确是已合并的那一个（仓库、编号、目标分支、memberReady 里的提交、合并提交都对得上）。
-  // 核对通过是 done；PR 还开着且仍是交出的版本是 retry（说明回到待交付，等合并后再确认）；已关闭、或仓库、编号、目标分支、提交、合并提交不符是 revise：
+  // 核对通过是 done；PR 还开着且仍是交出的版本（目标分支只是前进了也算）是 retry（说明回到待交付，等合并后再确认）；已关闭、或仓库、编号、目标分支、head、合并提交不符是 revise：
   // 作废这一版的检查与评审、落盘，带着原因回到进行中。别的运行跟着这个 PR 仍直接失败，不取消它。
   case 'acknowledged': {
     const { ready } = state, expect = { url: ready.pr.url, base: ready.base, head: ready.head };
     checkFollowers(ready.pr.url);
     const now = viewPr(ready.pr.url, 'state,number,url,baseRefName,baseRefOid,headRefOid,mergeCommit');
-    // 还开着时目标分支的提交也要还是交出时核对的那个（已合并的 PR 目标分支已含合并提交，不比）。
-    const off = now.state === 'OPEN' ? [...prProblems(now, expect), now.baseRefOid !== ready.checkedBase ? `目标分支的提交 ${now.baseRefOid}（交出时是 ${ready.checkedBase}）` : ''].filter(Boolean) : [];
+    // 还开着时不比目标分支的提交：门禁后目标分支合入别的 PR 只是前进，等交付合并即可。
+    const off = now.state === 'OPEN' ? prProblems(now, expect) : [];
     const wrong = now.state === 'OPEN' ? off.length && `PR ${expect.url} 还开着，但与交付的版本不符（${prExpected(expect)}）：${off.join('；')}` : mergedProblem(now, expect);
     if (!wrong && now.state === 'MERGED') {
       output('route', 'done');

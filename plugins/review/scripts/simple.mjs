@@ -311,15 +311,16 @@ switch (action) {
     break;
   // The delivery says the pull request is merged: it is only read, here, never merged, and the merged hook is not run.
   // Merged as handed in (repository, number, target branch, head, merge commit): done. Still open as handed in (target branch,
-  // its commit, head): not merged yet, back to waiting for the delivery (retry), the version still the delivery's. Open but moved,
-  // closed, or merged as something else: the version is void with its review and checks, back to the agent with why (revise).
+  // head; the target branch merely moving on does not count): not merged yet, back to waiting for the delivery (retry), the version
+  // still the delivery's. Open but moved, closed, or merged as something else: the version is void with its review and checks,
+  // back to the agent with why (revise).
   case 'acknowledged': {
     // Voided already (the version is gone with ready): a replay goes the same way.
     if (!state.ready && state.acknowledged === 'revise') { output('route', 'revise'); output('feedback', ''); break; }
     const { ready } = state, expect = { url: ready.pr.url, base: ready.base, head: ready.head };
     checkFollowers(state.pr);
     const now = viewPr(ready.pr.url, 'state,number,url,baseRefName,baseRefOid,headRefOid,mergeCommit');
-    const off = now.state === 'OPEN' ? [...mismatches(now, expect), now.baseRefOid !== ready.checkedBase ? `目标分支的提交 ${now.baseRefOid}（交出时是 ${ready.checkedBase}）` : ''].filter(Boolean) : [];
+    const off = now.state === 'OPEN' ? mismatches(now, expect) : [];
     const wrong = now.state === 'OPEN' ? off.length && `PR ${expect.url} 还开着，但与交付的版本不符（${expected(expect)}）：${off.join('；')}` : mergedProblem(now, expect);
     if (!wrong && now.state === 'MERGED') {
       output('route', 'done');

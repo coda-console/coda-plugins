@@ -98,8 +98,14 @@ test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提
   assert.equal(route('after-hook-stuck', { 'hook-stuck-result': { route: 'next' } }), 'hook-next');
   assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'merge' } }), 'merge');
   assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'collect' } }), 'context');
-  // 入队态选「交回收集」但 PR 仍在队列：留在对账，任务正文换成对账结论写明的原因。
+  // 入队态选「退回登记，重跑检查」但 PR 仍在队列：留在确认卡，任务正文换成处理结果写明的原因。
   assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'reconcile' } }), 'reconcile');
+  // 确认卡改用人话：节点、选项 ID 不变，名称与说明换掉，不再出现「人工对账」「交回收集」「重新核对」。
+  assert.deepEqual([nodes.reconcile.name, nodes.reconcile.noteLabel, nodes['reconcile-result'].name, nodes['after-reconcile'].name],
+    ['确认 PR 合并状态', '处理说明', '记录处理结果', '处理结果']);
+  assert.deepEqual(nodes.reconcile.extensionElements.values.map(v => [v.id, v.name]), [['retry', '再查一次'], ['collect', '退回登记，重跑检查']]);
+  assert.match(nodes.reconcile.documentation[0].text, /去 GitHub 看这条 PR 现在的真实状态.*「再查一次」.*「退回登记，重跑检查」.*移出队列或关闭自动合并/s);
+  assert.ok(!/人工对账|交回收集|重新核对/.test(xml));
   assert.ok(nodes.reconcile.documentation[0].text.startsWith('{{if reconcile-result.problem = null or reconcile-result.problem = "" then merge.problem else reconcile-result.problem}}'));
   // 发布回执按 release-ask 定位的阶段核验，重放认得出已落盘的回执。
   assert.equal(env('release-result').STAGE, '=release-ask.stage');

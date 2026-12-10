@@ -1709,7 +1709,11 @@ test('交付：确认已合并只读核对，三条出路：核对全过 done；
   const waiting = check();
   assert.deepEqual([waiting.route, waiting.feedback], ['retry', `PR ${PR} 还没合并（OPEN）：等交付合并后再选「确认已合并」。`]);
   assert.ok(f.state().checks && f.reason() === '', 'retry 不作废、不回到进行中');
-  // revise：已关闭、已合并但对不上、还开着但目标分支或提交偏离，都先作废并落盘再带着原因回到进行中。
+  // 还开着、只是目标分支前进了（门禁后合入了别的 PR）：仍是 retry，不作废门禁。
+  const moved = check({ PR_BASE: 'b'.repeat(40) });
+  assert.deepEqual([moved.route, moved.feedback], ['retry', `PR ${PR} 还没合并（OPEN）：等交付合并后再选「确认已合并」。`]);
+  assert.ok(f.state().checks && f.state().overall && f.reason() === '', '目标分支前进不作废门禁');
+  // revise：已关闭、已合并但对不上、还开着但目标分支名或提交偏离，都先作废并落盘再带着原因回到进行中。
   const revise = (extra, why) => {
     const gated = fixture(t); delivered(gated); ready(gated);
     assert.ok(gated.state().checks && gated.state().overall);
@@ -1724,8 +1728,8 @@ test('交付：确认已合并只读核对，三条出路：核对全过 done；
     [{ PR_URL: 'https://github.com/other/repo/pull/1' }, '仓库 https://github.com/other/repo/pull/1'], [{ PR_MERGE_OID: '' }, '没有合并提交']]) {
     revise({ ...merged, ...extra }, `已合并，但与要合并的不符[\\s\\S]*${wrong}`);
   }
-  for (const [extra, wrong] of [[{ PR_BASE_NAME: 'release' }, '目标分支 release'], [{ PR_HEAD: 'a'.repeat(40) }, `提交 ${'a'.repeat(40)}`],
-    [{ PR_BASE: 'b'.repeat(40) }, `目标分支的提交 ${'b'.repeat(40)}（交出时是 [0-9a-f]{40}）`]]) revise(extra, `还开着，但与交付的版本不符[\\s\\S]*${wrong}`);
+  for (const [extra, wrong] of [[{ PR_BASE_NAME: 'release', PR_BASE: 'b'.repeat(40) }, '目标分支 release'], [{ PR_HEAD: 'a'.repeat(40), PR_BASE: 'b'.repeat(40) }, `提交 ${'a'.repeat(40)}`],
+    [{ PR_NUMBER: '2' }, '编号 2']]) revise(extra, `还开着，但与交付的版本不符[\\s\\S]*${wrong}`);
   assert.equal(check({ ...merged, PR_BASE: 'b'.repeat(40) }).route, 'done', '已合并的目标分支已含合并提交，不比目标分支的提交');
   // 别的运行跟着这个 PR：照旧直接失败，不取消它。
   const followed = f.run('acknowledged', { ...merged, CODA_FOLLOWERS: JSON.stringify([{ id: 'pr-9', plugin: 'review', state: 'running' }]) }, 1);

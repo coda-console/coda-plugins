@@ -71,8 +71,8 @@ const viewPr = url => {
 };
 // 合并已受理但还没合：进了合并队列，或开了自动合并。
 const queued = pr => pr.state === 'OPEN' && Boolean(pr.mergeQueueEntry || pr.autoMergeRequest);
-// 停在人工对账：写明原因，等主 Agent 在对账卡上「重新核对」或「交回收集」。
-// 每次停下都是一张新的对账卡，带递增的序号（hold）：对账结论按它落盘，重放同一张卡的答复照原结论走。
+// 停在确认卡（reconcile）：写明原因，等主 Agent 在卡上选「再查一次」或「退回登记，重跑检查」。
+// 每次停下都是一张新的确认卡，带递增的序号（hold）：处理结果按它落盘，重放同一张卡的答复照原结论走。
 let held = '';
 const hold = (ledger, problem) => {
   ledger.state = 'reconcile';
@@ -106,8 +106,9 @@ function recheck(ledger, reason) {
   output('route', 'collect');
 }
 
-// 已合并却没收尾的成员：落点对账没解决，或合并后流程没做完。之后合并任何成员前都先回到它。
-const settleText = member => member.merge.hold ? `；⚠ 落点对账未解决：${member.merge.hold}。批准后会先停在它的人工对账，确认前不合并后续成员`
+// 已合并却没收尾的成员：还停在旧版确认卡（merge.hold），或合并后流程没做完。之后合并任何成员前都先回到它。
+// merge.hold 只有旧版运行写过（现在合并后不再因目标分支前进暂停）：仍先停在确认卡，点「再查一次」放行。
+const settleText = member => member.merge.hold ? `；⚠ 旧版流程把它停在确认卡上（${member.merge.hold}）：批准后先回到这张卡，点「再查一次」后才合并后续成员`
   : member.status !== 'done' ? '；合并后流程还没做完，合并后续成员前先做完它' : '';
 // 收集任务正文：环境发现（阻塞、无净改动、可交付及交接指引）、已登记成员、待处理反馈。
 function contextText(ledger) {
@@ -239,27 +240,31 @@ function landedOn(ready, oid) {
   for (let i = 0; i < steps && at; i++) at = parentOf(ready.repo, at);
   return at;
 }
-// 已合并的 PR：仓库、编号、目标分支、head 与非空合并提交都对得上才补记 merged；否则停在 reconcile 人工对账。
-// 补记后按合并方式核对落点：读不到、或不是签署时核对的 checkedBase，保留真实的合并提交，停在 reconcile，不跑本仓挂点、不合后续仓，等人工核实。
+// 已合并的 PR：仓库、编号、目标分支名、head 与非空合并提交都对得上才记 merged，进合并后流程；否则标记 mismatch，停在确认卡。
+// 落点（合并提交在目标分支上的父提交）只尽力记下：目标分支在核对后前进了（baseDrift）或读不到落点都照常继续，不暂停。
 function recordMerged(ledger, member, pr) {
   const drift = mergedDrift(pr, member.ready);
-  if (drift.length) { hold(ledger, `PR ${member.ready.pr.url} 已合并，但与签署的不符：${drift.join('；')}。请人工对账，流程不会重合或回滚。`); return; }
+  if (drift.length) {
+    if (member.intent) member.intent.mismatch = true;
+    hold(ledger, `${member.name} 的 PR ${member.ready.pr.url} 已在 GitHub 合并，但与批准时记录的不符：${drift.join('；')}。`
+      + '已暂停本仓的合并后流程和后续仓的合并；流程不会重新合并，也不会回滚。点「再查一次」会重新读取 PR（仍不符就再停在这里）；要中止本轮点「退回登记，重跑检查」，没合并的成员须重跑检查后重新登记。');
+    return;
+  }
   const merge = { oid: pr.mergeCommit.oid, prHead: pr.headRefOid, baseRef: pr.baseRefName, observedAt: now() };
   const first = landedOn(member.ready, merge.oid);
   if (first) Object.assign(merge, { firstParent: first, baseDrift: first !== member.ready.checkedBase });
-  const problem = !first ? `读不到合并提交 ${merge.oid} 落在目标分支的哪个提交上（${member.ready.method}）`
-    : merge.baseDrift ? `合并时目标分支已从核对的 ${member.ready.checkedBase} 前进到 ${first}` : '';
-  if (problem) merge.hold = problem;
   Object.assign(member, { merge, phase: 'merged', status: 'merged' });
   // 合并完成：发布约束到此解除。
   if (ledger.releaseGuards) delete ledger.releaseGuards[member.id];
-  if (problem) { hold(ledger, heldText(member)); return; }
   ledger.state = 'approved';
   save(ledger);
   output('route', 'hooks');
 }
-const heldText = member => `${member.name} 的 PR ${member.ready.pr.url} 已合并为 ${member.merge.oid}，但${member.merge.hold}：合进的不一定是签署时核对的版本。已暂停本仓合并后流程与后续仓的合并；人工核实可以继续后选「重新核对」，要中止选「交回收集」。流程不会重合或回滚。`;
-const queuedText = member => `${member.name} 的 PR ${member.ready.pr.url} 已进合并队列（或自动合并已受理），还没合并：保留 merging，GitHub 合并后选「重新核对」对账；不会重发合并。`;
+// 旧版运行台账里遗留的 merge.hold（因目标分支前进或读不到落点暂停）：点「再查一次」放行。
+const heldText = member => `${member.name} 的 PR ${member.ready.pr.url} 已合并为 ${member.merge.oid}，旧版流程因「${member.merge.hold}」把它停在这里，本仓的合并后流程和后续仓的合并都还没做。`
+  + '点「再查一次」继续运行本仓合并后流程与后续仓；要中止本轮点「退回登记，重跑检查」。流程不会重新合并，也不会回滚。';
+const queuedText = member => `${member.name} 的 PR ${member.ready.pr.url} 已进入合并队列（或已开启自动合并），GitHub 还没合并它。流程不会重复发起合并。`
+  + 'GitHub 合并后点「再查一次」重新读取 PR 并自动继续；要中止本轮，先在 GitHub 把它移出合并队列或关闭自动合并，再点「退回登记，重跑检查」。';
 
 // npm 发布走 OIDC 异步处理，registry 记录的发布时间可能晚于运行结束；下界仍严格，上界给这段宽限。
 const NPM_PUBLISH_GRACE_MS = 15 * 60_000;
@@ -583,7 +588,7 @@ switch (action) {
   }
   // 逐仓串行合并 cursor 指的成员：实时重验，写 intent 落盘，按签署的 head 合并，再核实 MERGED 与合并提交。
   case 'merge': {
-    // 先收尾更早的成员：已合并却还没解决落点对账、或合并后流程没做完的，把 cursor 钉回它，绝不越过它合并后面的成员。
+    // 先收尾更早的成员：已合并却还停在旧版确认卡（merge.hold）、或合并后流程没做完的，把 cursor 钉回它，绝不越过它合并后面的成员。
     const unsettled = ledger.members.findIndex(m => m.merge && m.status !== 'done');
     if (unsettled >= 0 && unsettled !== ledger.cursor) { ledger.cursor = unsettled; save(ledger); }
     const member = cursorMember();
@@ -649,22 +654,24 @@ switch (action) {
     // 停回对账的写明原因（problem），其余出口写空，对账任务就不会显示上次的原因。
     const { choice } = response(), member = cursorMember();
     if (choice === 'collect') {
-      // 已入队（或写了 merging）的成员先看实时 PR：期间合了就正常对账，还在队列里不交回收集（GitHub 随时可能合并它），确认出队才交回。
-      if (!member.merge && (member.intent?.queued || member.phase === 'merging')) {
+      // 已入队（或写了 merging）的成员先看实时 PR：期间合了就照常记账，还在队列里不退回（GitHub 随时可能合并它），确认出队才退回。
+      // 已因合并后与批准记录不符（mismatch）停在卡上的，直接退回，不再查一遍又停回来。
+      if (!member.merge && !member.intent?.mismatch && (member.intent?.queued || member.phase === 'merging')) {
         const pr = viewPr(member.ready.pr.url);
         if (pr.state === 'MERGED') { recordMerged(ledger, member, pr); if (ledger.state !== 'reconcile') output('problem', ''); break; }
         if (queued(pr)) {
           member.intent.queued = true;
-          hold(ledger, `${member.name} 的 PR ${member.ready.pr.url} 仍在合并队列里（或自动合并仍开着），不能交回收集：先在 GitHub 移出合并队列或关闭自动合并，再选「重新核对」或「交回收集」。保留 merging，不会重发合并。`);
+          hold(ledger, `${member.name} 的 PR ${member.ready.pr.url} 仍在合并队列里（或自动合并仍开着），现在退回 GitHub 仍可能合并它，所以没有退回。`
+            + '先在 GitHub 把它移出合并队列或关闭自动合并，再点「退回登记，重跑检查」；或等它合并后点「再查一次」继续。流程不会重复发起合并。');
           break;
         }
       }
       output('problem', '');
-      recheck(ledger, `${member.name} 对账没有通过，已交回收集。`);
+      recheck(ledger, `${member.name} 的 PR ${member.ready.pr.url} 在确认卡上选了「退回登记，重跑检查」，本轮合并已中止。`);
       break;
     }
     output('problem', '');
-    // 已合并、落点核对不过：人工核实后继续，记下确认了什么。
+    // 旧版运行遗留的 merge.hold：点「再查一次」即放行，记下确认了什么。
     const { merge } = member;
     if (merge?.hold) { merge.confirmed = { problem: merge.hold, at: now() }; delete merge.hold; }
     ledger.state = 'approved';
@@ -680,7 +687,7 @@ switch (action) {
     if (ledger.state === 'signing' && member && !member.merge) { output('route', env.DEVICES === 'true' ? 'acceptance' : 'sign'); break; }
     if (!member) { ledger.state = 'done'; save(ledger); output('route', 'done'); break; }
     if (!member.merge || member.merge.hold) { output('route', 'merge'); break; }
-    // 落点已核对（或人工对账放行）：先请宿主快进这个成员的本机托管克隆，每个成员一次。结果只记进台账与交付结果，跳过、失败都不影响合并与之后的步骤。
+    // 已合并（旧版遗留的 merge.hold 须先在确认卡放行）：先请宿主快进这个成员的本机托管克隆，每个成员一次。结果只记进台账与交付结果，跳过、失败都不影响合并与之后的步骤。
     // 非环境会话里宿主只许发起项目，别的项目不请求，记为跳过（同合并后流程）。
     if (!member.localSync && hooksSkipped(ledger, member)) { member.localSync = { result: 'skipped', reason: '非环境会话不同步非发起项目的本机托管克隆', at: now() }; save(ledger); }
     if (!member.localSync) {
@@ -869,7 +876,7 @@ switch (action) {
   }
   // 全部阶段完成：逐仓 PR、实际合并提交、挂点结果与跳过原因；主 Agent 在各成员「待交付」确认已合并，再做真实环境验证。
   case 'summary': {
-    const lines = ledger.members.filter(member => member.merge).map(member => [`- **${member.name}** ${member.ready.pr.url} → ${member.merge.oid}${member.merge.baseDrift ? `（合并时目标分支已从 ${member.ready.checkedBase} 前进到 ${member.merge.firstParent}）` : ''}`,
+    const lines = ledger.members.filter(member => member.merge).map(member => [`- **${member.name}** ${member.ready.pr.url} → ${member.merge.oid}${member.merge.baseDrift ? `（核对时 ${member.merge.baseRef} 为 ${member.ready.checkedBase}，实际合并基于 ${member.merge.firstParent}）` : ''}`,
       `  - 本机托管克隆：${member.localSync ? `${member.localSync.result}${member.localSync.reason ? `（${member.localSync.reason}）` : ''}` : '没有同步'}`,
       ...hooksSkipped(ledger, member) ? ['  - 合并后流程：非环境会话跳过非发起项目的挂点'] : [],
       ...member.selected.map(hook => `  - ${hook.workflow}：${{ succeeded: '已运行', skipped: `跳过（${hook.reason}）`, failed: '失败', pending: '未运行' }[hook.state]}`),
