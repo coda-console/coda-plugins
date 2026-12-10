@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 无宿主的静态校验：plugins/* 各插件的 package.json 对协议 schema，.coda/workflows 与 .coda/capabilities 的 BPMN 对 Coda 的方言。
 // 握手与一轮要 Coda 宿主，在那里用 `coda plugin check <dir>`。
+// 另核对各插件各带一份、须逐字相同的源码（插件各自发布，没有共享目录）。
 //   node scripts/check-plugins.mjs
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,6 +10,12 @@ import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/pro
 import { workflowProblem } from '@coda-console/protocol/workflow';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
+const COPIES = [['composer/scripts/details.mjs', 'review/scripts/details.mjs']];
+
+export function copyProblems(root = PLUGINS, copies = COPIES) {
+  return copies.filter(([a, b]) => !readFileSync(join(root, a)).equals(readFileSync(join(root, b))))
+    .map(([a, b]) => `plugins/${a} 与 plugins/${b} 须逐字相同，改一份要同步另一份`);
+}
 
 export async function pluginProblems(dir, id) {
   const problems = [];
@@ -41,6 +48,7 @@ export async function pluginProblems(dir, id) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const ids = readdirSync(PLUGINS).sort(), problems = [];
   for (const id of ids) problems.push(...await pluginProblems(join(PLUGINS, id), id));
+  problems.push(...copyProblems());
   for (const problem of problems) console.error(problem);
   if (problems.length) process.exit(1);
   console.log(`${ids.length} 个插件的清单与工作流都通过静态校验`);

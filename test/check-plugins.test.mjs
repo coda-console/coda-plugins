@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
-import { pluginProblems } from '../scripts/check-plugins.mjs';
+import { copyProblems, pluginProblems } from '../scripts/check-plugins.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
 
 const manifest = { name: '@coda-console/demo', id: 'demo', displayName: 'Demo', description: 'demo', version: '0.1.0', contributes: { protocolImplementations: ['coda/group@1'] } };
@@ -56,4 +56,11 @@ test('every Agent plugin declares the API Level 21 modes the protocol accepts', 
     assert.equal(manifest.engines.coda >= 21, true, id);
     assert.equal(contributionProblem(SCHEMAS['agents.json'], manifest, 'agents', dir), null, id);
   }
+});
+
+test('copies shared between plugins must stay identical', t => {
+  const dir = plugin(t, { 'a/x.mjs': 'same', 'b/x.mjs': 'same', 'c/x.mjs': 'other' });
+  assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'b/x.mjs']]), []);
+  assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'c/x.mjs']]), ['plugins/a/x.mjs 与 plugins/c/x.mjs 须逐字相同，改一份要同步另一份']);
+  assert.deepEqual(copyProblems(), []);
 });
