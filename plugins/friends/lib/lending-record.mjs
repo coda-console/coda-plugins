@@ -1,6 +1,8 @@
 // 借用对照 friends/agent-lending@1：这台和好友之间互相借用 Agent 的对照，给本机与同空间的插件（Token 消耗榜）
 // 把 Coda 的借用执行记录（coda/usage@1 的 executions）对到好友与授权。执行记录本身不带对方身份：
 // - lent：这台借给好友的 Agent 授权。执行记录的 authorizationId 就是授权号（execution-grant 交给 Coda 的 id）；撤销了的也留着，历史用量还要对得上；
+//   经本机中转运行时转借出去的（转发借入目标的红包）标 `role: 'transit'`、`dir: 2`，带本机借入的上游目标 ID（`upstreamTarget`），
+//   Token 消耗榜把它记作经手转借，不算本机的借出，同一轮的上游那段也不再算本机的借入；
 // - borrowed：好友借给这台的授权。执行记录的 providerId 是出借方的运行时记录 ID（网关目录项的 runtime.id），authorizationId 是出借方的授权号；
 //   见过的都记在状态目录里，从目录里消失（授权撤回）后仍保留、标 `available: false`。
 // 好友一律写成根身份：按机器授出的、只认得机器钥匙的，按好友表把机器钥匙归到它的根身份，见过的归属也存下来，撤回之后照样归得上。
@@ -42,6 +44,7 @@ export function lentOf(grants, { agents, roots }) {
       title: text(row.label) || agent?.name || '',
       ...(row.quota ? { quota: row.quota } : {}),
       ...(row.revokedAt !== undefined ? { revokedAt: row.revokedAt } : {}),
+      ...(row.sourceKind === 'borrowed' ? { role: 'transit', dir: 2, upstreamTarget: row.agent } : {}),
     };
   }).filter(one => typeof one.friend === 'string' && one.friend);
 }
