@@ -197,17 +197,39 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 需要 Coda API Level 57。好友详情的「共享」→「借给 TA 的 Agent」列出本机和同空间可出借的 Claude SDK 与 Antigravity，按原生资源记录 UUID 选择。每条记录须有提供插件发布的隔离运行时绑定。Antigravity 出借机须运行 macOS 或 Linux。模型登录凭据留在资源持有机。
 
-- **授出与管理**。Friends 0.30.0 起，新授权只授给已认证的好友根身份（`rootAuthor`），不再支持按单台好友机器新建；对方尚未完成身份认证时选择器提示暂无法借出。选择器每个可出借 Agent 只出现一次，先本机、再按出借机名与 Agent 名排序，副标题写「出借机：<机器名>」。可设置展示名、轮次时间窗和上限，或在行尾修改、撤销。资源持有机保存授权和参与者绑定，使用稳定的授权 UUID 和资源 UUID 定位。空间目录只同步发现用的摘要，详情与写入由持有机处理。
+- **授出与管理**。Friends 0.30.0 起，新授权只授给已认证的好友根身份（`rootAuthor`），不再支持按单台好友机器新建；对方尚未完成身份认证时选择器提示暂无法借出。选择器每个可出借 Agent 只出现一次，先本机、再按出借机名与 Agent 名排序，副标题写「出借机：<机器名>」。Friends 0.32.0 起普通授权只填展示名，不再设置轮次时间窗与上限；已有授权的轮次额度原样保留并在列表里只读显示，在行尾可改展示名或撤销（改名不发 `quota`、`shareQuota`，不会清掉历史额度）。资源持有机保存授权和参与者绑定，使用稳定的授权 UUID 和资源 UUID 定位。空间目录只同步发现用的摘要，详情与写入由持有机处理。
 - **命令**。用 `coda self agents.targets` 列资源，`coda self agents.list` 读授权。授出用 `coda self agents.grant '{"agent":"<资源 UUID>","subject":{"kind":"rootAuthor","key":"ed25519:…"},"label":"审阅"}'`。跨机修改和撤销用 `agents.edit` 和 `agents.revoke`，传列表项的 `agent`、`grant` 与 `holder`。传 `machine` 或 `subject.kind` 为 `machine` 会以 `invalid_input` 拒绝。升级前已存的单机授权保持原样（不会被改成根身份授权）：列表里标「旧版单机授权」，仍可修改、撤销，解绑该好友机器时自动撤销。
 - **来访与撤权**。好友可经已互认的入口机访问同空间资源。入口宿主认证好友并单跳委托给实际持有机。经不同入口到达的同一根身份共用该授权、轮次额度及已绑定的隔离会话。持有机落盘撤权后拒绝新连接、开轮和执行回查，关闭在用连接并清理对应的隔离状态。清理失败会列出原因并重试。
 
+### 红包
+
+限时限额地把本机原生 Agent（Claude、Antigravity、Codex）分给多位好友：发放方定总额、份数与有效期，好友凭单行分享码各领一份，每份按用量扣美元，用完、到期或被收回就停用。需要本机 Coda 的 `coda/usage@1` 声明 `capabilities.grantSettlement`，且这个 Agent 的提供插件发布隔离运行时时声明 `settlementOwner: "friends"`（Claude 1.25.0、Antigravity 1.10.0、Codex 2.7.0 起）；任一不满足都不签发，并提示升级 Coda 或对应插件。
+
+- **发**。身份卡（几台电脑时是各节）上的「发红包」：选本机 Agent，按本机套餐窗口与近 4 周用量推算的上限拖滑杆或手输总额（用量含本机这个 Agent 的用量桶，查询直接限定 Agent、截断就对半切窗口，以及本机借给好友跑完的执行；读不全时不套比例、不算中位数，用默认上限并写明原因），填份数，选 1/3/7/14/30 天或自定义天数。每份按整美分对齐（`$1.00` 分 3 份是每份 `$0.33`、合计 `$0.99`），对齐后的合计写在发出按钮上。发出时以本机个人根身份经 `coda/accord@1:sign` 签一条 `friends/quota-packet`（`version` 等于 `issuedAt`，过期时刻从发出起算固定），编成 `coda-packet-v1:<载荷>.<签名>` 的分享码，并给出二维码。`entryHint` 是本机好友桥记录的 ID，领取方据此找到领取入口。同一弹层列出发过的红包，可整包收回：收回后立即停止新领，已领的每份先推进 Core 版本再落账；有没推进完的，红包停在「收回未完成」（`revoking`）并保留原因，可「继续收回」直到全部落账才是 `revoked`。有待核算轮次的红包标「待核算」，可按轮「人工核销（按 $0 解除待核算）」（`coda self packets.unresolved|packets.writeOff`），同样先推进 Core 版本再落账，了结后不够暂停的恢复可用。
+- **领**。客户端识别到分享码后带 `args.claimPacket` 打开好友页，弹出确认层：先在本机验签，展示发放方、Agent、每份金额、份数与过期时间；几台电脑时须选定领到哪一台。确认后才经好友流向发放方正本机的 `packet-claim` 领取，按宿主核过的好友根身份限领一份（同一根身份换设备再领给回原来那份）。领到回 `completePacketClaim({ requestId, outcome: "claimed" })`，取消或关闭回 `"cancelled"`；客户端收下回执才算这张完成，没收下（含客户端没有这个接口）的提示并可「重试」（只重送同一回执，不再领）。几张领取请求先后到达时按到达顺序逐张弹出。领取请求一律带分享码的 SHA-256（`codeDigest`），正本在查重、扣份之前核对它与自己存的分享码一致。页内没有手动领取的入口。
+- **正本与结算**。红包与每份授权存在插件状态目录的 `packets.sqlite`（`node:sqlite`，WAL，写事务 `BEGIN IMMEDIATE`），与普通授权的 `rpc/grants.json` 分开。红包授权的执行授权只读这份正本：能用时要求 Core 每轮结算、一次只跑一轮（`maxInflight: 1`、`requireSettlement: true`、`settlementRevision`）；撤权（含还没落账的撤权待办）、过期、还有没落账的调整（`grant_adjusting`）、用尽或待核算暂停时答结构化的 `denied` 且 `limit: 0`。每轮由 Core 留一笔待结算（`coda/usage@1:pending-settlements`），本插件按自带价表冻结扣款后 `confirm-settlement`：Core 证明没开轮记零；缺用量先记待复查并带 `refresh` 复查，仍查不到的记「待核算」，累计 2 笔暂停开新轮。待核算的轮次之后查到用量排迟到补账，Core 证明没开轮的按零核销。迟到补账、人工核销与收回先 `advance-grant-revision` 封掉 Core 的旧版本许可，再在一个事务里落账，按授权逐笔串行。扫描、复查、确认或调整临时失败，或还有没确认、没落账的，按 2s、5s、15s、30s、60s 封顶单飞退避重扫，不等新的 `settlementSeq`。
+- **隐私**。红包授权在定向目录与空间摘要里不带 `shareQuota`（带 `grantKind: "packet"` 与过期时刻），`quota-summary` 一律拒绝、不读出借方套餐。借入方经 `packet-budget` 只读到这份红包的额度、已扣、剩余、过期时刻、状态与待核算；「借入的 Agent」和资源看板只显示剩余美元（有待核算时注明）与剩余天数。
+- **命令**。`coda self packets.list|packets.issue|packets.revoke|packets.preview|packets.claim|packets.estimate|packets.sources`。
+
+#### 转发借入的 Agent（转借）
+
+借入的 Agent 也能再发成红包，可任意多跳（A→B→C→D）。发红包弹层的来源先列本机原生 Agent，再列本机借入且可用的目标（注明借自哪位好友）；`packets.sources` 给同一份列表，`packets.issue` / `packets.estimate` 传 `sourceKind: "borrowed"` 与借入目标 ID。
+
+- **门禁**。除 `capabilities.grantSettlement` 外，本机 `coda/usage@1` 还须声明 `capabilities.transitRuntime`，不满足时提示升级本机 Coda；上游持有机不必升级，也不必认识下游。
+- **中转运行时**。发包时本机按上游目标发布一条中转 `coda/agent-runtime@1`（`spec.transit.upstreamTarget`，继承上游的目录规格，不带 `nativeAgent`），由 Core 托管分段中转。本插件回答 Core 的 `transit-route`（本机经好友网关借入上游目标的参与者绑定）、`execution-grant`（同红包的纯只读准入；上游已撤权、目标消失或上游红包已用完、到期、暂停时答 `denied: { code: "upstream_unavailable" }` 且 `limit: 0`）与 `forget`（交给宿主 `stopIsolated`）。校验与签名都通过后才发布这条记录；没有在用的红包、授权、待结算与没做完的撤权清理时撤掉它，正本里没有红包引用的（发包中途失败留下的）也对账撤掉。红包落盘时不可变地绑定上游目标、中转运行时与上游 `lineage`。上游声明的档位（`tiers`）只随定向目录转给下游，不写进 Core 的运行时记录。
+- **公开名称**。分享码、红包正本、领取应答与定向目录里的名称只取上游目录的 Agent 标题（去掉控制字符，最长 120 个字符），不用本机拼着上游设备名的展示名；发红包弹层里照样显示借自谁。
+- **防环**。每台在状态目录里有一个随机的 `nodeTag`（16 字节，不含机器名、公钥或上游拓扑）。定向目录的 `lineage` 原生出借发 `[本机]`，转借发 `[...上游, 本机]`；上游旧端不带 `lineage` 当 `[]`。上游 `lineage` 已含本机（成环）或加上本机超过 16 层的，发包、发布中转目录与 `transit-route` 都拒绝。
+- **隐私与上游不可用**。转发的红包和别的红包一样不带 `shareQuota`、拒绝 `quota-summary`。上游红包按此刻的时钟已过已知的到期时刻，也算上游不可用。本层还有余额但上游已知不可用时，`packet-budget` 的状态是 `upstream_unavailable`，借入卡片与资源看板显示「上游不可用」，不透露上游的余额与身份。
+- **推算**。上游是没有待核算轮次的红包时，滑杆直接按它的剩余美元；上游是普通借入或红包有待核算的，不拿本机用量套上游比例，改按本机近 4 周经这个借入目标跑完的执行（`coda/usage@1:executions`）的周中位数估，读不到执行记录提示未开启读取，没有历史用默认上限，并写明原因。
+- **用量统计**。经中转运行时出借的授权在 `friends/agent-lending@1` 里标 `role: "transit"`、`dir: 2` 与上游目标 ID，Token 消耗榜把这部分记作经手转借，不计入本机的借入或借出。
+
 ### 分享剩余额度
 
-出借授权可以向好友分享这个 Agent 的剩余套餐额度。
+普通出借授权默认向好友分享这个 Agent 的全部可用套餐额度窗口（Claude、Antigravity；Codex 答「不提供额度」）。
 
-- **开关**。授出或修改时勾选「向好友分享剩余额度」，对应 `shareQuota`，默认关闭，和轮次额度各管各的。命令行传 `agents.grant` / `agents.edit` 的 `shareQuota`（布尔值），修改时只传它也能保存。授权列表里开了的授权标「已分享剩余额度」。
+- **默认分享**。Friends 0.32.0 起表单没有分享勾选：普通授权（含没写 `shareQuota` 的历史授权）在定向目录与空间摘要里都带 `shareQuota: true`，未升级的借入端也能照常读。`shareQuota` 落盘三态：没有这个字段（历史普通授权，默认分享）、`true`（显式开启）、`false`（显式屏蔽，原样保存）。命令行与旧版页面仍可传 `agents.grant` / `agents.edit` 的 `shareQuota`（布尔值），传 `false` 即显式屏蔽；修改时省略它就保留原值。红包授权（`kind: "packet"`）与显式屏蔽的授权不发 `shareQuota`，也读不到总套餐。
 - **脱敏范围**。好友只拿到状态、观测时间，以及各窗口的名称、剩余比例和重置时间，不含 `accountId`、邮箱、外账号 `identity`、CLI 版本、按钮和上游错误文案。出借机只读本机已有的 `coda/agent-quota@1` 与 `coda/resource@1` 缓存，不会远程触发出借机上的 CLI 采样。过了重置点的窗口显示「未知」，不当满也不当空。Codex 隔离入口没有 ChatGPT 登录额度，当前不适用，答「不提供额度」。
-- **验权与委托**。授权须开启 `shareQuota`，由实际持有机复验好友身份。经同空间另一台入口机访问时，入口机单跳委托给持有机，身份与授权在持有机重新核对。已撤销、没开分享或不是被授权好友的请求一律拒绝。
+- **验权与委托**。由实际持有机复验授权与好友身份，红包授权与显式屏蔽的授权一律拒绝。经同空间另一台入口机访问时，入口机单跳委托给持有机，身份与授权在持有机重新核对。已撤销、屏蔽或不是被授权好友的请求一律拒绝。
 - **借用侧的两处入口**，读的是同一份缓存：
   - 好友详情的「借入的 Agent」：列出这位好友借给本机的目标，显示名称、底层 Agent 与可用状态。没开分享的写「未分享额度」，开了的显示各窗口的剩余百分比、进度条和本地时区的重置时间，以及上次观测时间。好友离线或超时时保留上次读数并提示刷新失败。「刷新」按钮不看冷却，立即向出借方重读；打开详情时，开了分享却还没读过的目标会在后台读一次。
   - 资源看板的「好友借用」资源组：每个开了分享的借入目标一项，随借用方的空间同步，不写 `identity`、登录入口和按钮。
@@ -245,7 +267,7 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 ## 权限与数据边界
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
-- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）与 `lend`（好友桥开六条流、撤权时 `forget`）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/usage@1` 的 `executions`（借用侧读本机的借用执行记录，决定何时刷新额度）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
+- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）与 `lend`（好友桥开六条流、撤权时 `forget`）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/usage@1` 的 `read`（发红包时读本机用量 buckets 推算可分享的剩余美元，见 `lib/packet-budget.mjs`）、`executions`（借用侧读本机的借用执行记录，决定何时刷新额度）与 `settlement`（红包授权每轮的结算，见「红包」）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
 - 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。

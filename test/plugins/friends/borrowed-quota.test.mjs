@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { resourceRecordsProblem } from '@coda-console/protocol/validate';
 import { createAgentGateway } from '../../../plugins/friends/lib/agent-gateway.mjs';
 import { BRIDGE } from '../../../plugins/friends/lib/agent-lending.mjs';
-import { COOLDOWN_MS, TIMEOUT_MS, createBorrowedQuota, projectResourceRecords } from '../../../plugins/friends/lib/borrowed-quota.mjs';
+import { COOLDOWN_MS, RECOVER_MS, TIMEOUT_MS, createBorrowedQuota, projectResourceRecords } from '../../../plugins/friends/lib/borrowed-quota.mjs';
+import { createTransitRuntimes } from '../../../plugins/friends/lib/transit-runtime.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentTargetsRecord, agentsRecord } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { runResourceCommand } from '../../helpers/resources.mjs';
 
@@ -386,6 +387,53 @@ test('what a friend answers is cleaned before it is kept: bad labels, fractions 
   assert.equal(resourceRecordsProblem(lastRecords(h)), null);
 });
 
+test('a relay that cached its upstream packet as paused re-reads it after the recovery cooldown, and lets downstream claims and rounds through once it is active again', async () => {
+  const expiresAt = START + 3 * 24 * HOUR;
+  const budget = status => ({ kind: 'packet_budget', budgetMicroUsd: 2_000_000, spentMicroUsd: 0, remainingMicroUsd: 2_000_000, expiresAt, status, unpricedTokens: 0, pendingAudit: status === 'paused_audit' });
+  const h = rig({ targets: [target({ shareQuota: false, grantKind: 'packet', expiresAt })], answers: [budget('paused_audit')] });
+  const transit = createTransitRuntimes({ error: (code, message) => Object.assign(new Error(message), { code }) },
+    { store: null, gateway: { targets: () => h.targets }, quota: h.quota, lending: { spaceTags: async () => new Set() }, now: h.time.now });
+  h.quota.sync();
+  await settle();
+  assert.equal(h.opened.length, 1);
+  assert.equal((await transit.relayDenial('target-1'))?.code, 'upstream_unavailable', '上游暂停时拦下游');
+  // 上游解除暂停：没有新的执行、目录也没变，冷却到期前不读，到期后自己再读一次并放行。
+  h.answers = [budget('active')];
+  await h.time.advance(RECOVER_MS - 1);
+  assert.equal(h.opened.length, 1);
+  await h.time.advance(1);
+  await settle();
+  assert.equal(h.opened.length, 2);
+  assert.equal(await transit.relayDenial('target-1'), null, '上游恢复后下游不用重启或手动刷新就放行');
+  assert.equal(h.time.pending.size, 0, '恢复了就不再约');
+  // 离线读不到也约一次再读；不可恢复的（用完）不再约。
+  h.answers = [Object.assign(new Error('好友离线'), { code: 'peer_offline' })];
+  await h.quota.refresh({ force: true });
+  assert.equal(h.time.pending.size, 1);
+  h.answers = [budget('exhausted')];
+  await h.time.advance(RECOVER_MS);
+  await settle();
+  assert.equal(h.quota.list()[0].packet.status, 'exhausted');
+  assert.equal(h.time.pending.size, 0);
+  h.quota.close();
+});
+
+test('an active packet with one round pending audit is re-read after the recovery cooldown until the lender settles it, then stops', async () => {
+  const expiresAt = START + 3 * 24 * HOUR;
+  const budget = pendingAudit => ({ kind: 'packet_budget', budgetMicroUsd: 2_000_000, spentMicroUsd: 100_000, remainingMicroUsd: 1_900_000, expiresAt, status: 'active', unpricedTokens: 0, pendingAudit });
+  const h = rig({ targets: [target({ shareQuota: false, grantKind: 'packet', expiresAt })], answers: [budget(true)] });
+  h.quota.sync();
+  await settle();
+  assert.deepEqual([h.opened.length, h.quota.list()[0].packet.pendingAudit, h.time.pending.size], [1, true, 1], '单笔待核算也约一次重读');
+  // 出借方结清了这一轮：冷却到期自己再读，读到清掉就不再约。
+  h.answers = [budget(false)];
+  await h.time.advance(RECOVER_MS);
+  await settle();
+  assert.deepEqual([h.opened.length, h.quota.list()[0].packet.pendingAudit], [2, false]);
+  assert.equal(h.time.pending.size, 0);
+  h.quota.close();
+});
+
 // ——— 网关层：目录里的 shareQuota 与 catalogRevision ———
 
 const M = `ed25519:${'a'.repeat(64)}`, F = `ed25519:${'b'.repeat(64)}`, SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
@@ -419,7 +467,8 @@ test('the directory carries shareQuota into the borrowed targets, and neither it
   const [one] = h.gateway.targets();
   assert.ok(typeof one.friendName === 'string' && one.friendName);
   assert.deepEqual(one, { targetId: one.targetId, providerId: RUNTIME, grant: GRANT, bridge: BRIDGE_ID, channel: 'node:f', scope: SCOPE, friend: F, friendName: one.friendName,
-    label: 'Antigravity · Studio', agent: 'antigravity', location: '好友 · Studio', available: true, shareQuota: true });
+    label: 'Antigravity · Studio', agent: 'antigravity', location: '好友 · Studio', available: true, shareQuota: true,
+    lineage: [], catalog: { agent: 'antigravity', title: 'Antigravity', models: [], defaultModel: '', efforts: [], isolated: true } });
   assert.equal(h.puts.length, 1);
   const revision = h.puts[0].status.catalogRevision;
 
@@ -457,14 +506,27 @@ test('an old v1 directory is never a shared target, even when its spec says shar
   assert.deepEqual(quota.records(), []);
 });
 
+test('an old v1 directory, or a v2 one without delegatedRuntime, still offers its checked isolated runtime for relaying: catalog, lineage [] and the direct route', async t => {
+  for (const legacy of [true, false]) {
+    const h = gatewayRig(undefined, { legacy });
+    t.after(() => h.gateway.stop());
+    await h.gateway.start();
+    const [one] = h.gateway.targets();
+    assert.deepEqual([one.lineage, one.catalog], [[], { agent: 'antigravity', title: 'Antigravity', models: [], defaultModel: '', efforts: [], isolated: true }], `legacy=${legacy}`);
+    assert.deepEqual(h.gateway.binding(one.targetId), { provider: { kind: 'gateway', gateway: 'gw', machine: 'o' }, target: one.targetId, runtime: { id: RUNTIME, author: F } });
+  }
+});
+
 // ——— 清单与记录命令 ———
 
 const pluginDir = fileURLToPath(new URL('../../../plugins/friends/', import.meta.url));
 
 test('the manifest declares the usage read, the resource implementation and the record command, and the command is executable', async () => {
   const manifest = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'));
-  assert.equal(manifest.engines.coda, 60);
-  assert.deepEqual(manifest.uses['coda/usage@1'], ['executions']);
+  // 结算权限是可选的：Level 61–68 的旧宿主照常装上跑普通借用，发红包由 grantSettlement 门禁提示升级。
+  assert.equal(manifest.engines.coda, 61);
+  assert.deepEqual(manifest.uses['coda/usage@1'], ['read', 'executions']);
+  assert.deepEqual(manifest.optionalUses['coda/usage@1'], ['settlement']);
   assert.ok(manifest.contributes.protocolImplementations.includes('coda/resource@1'));
   assert.deepEqual(manifest.contributes.records, [{ kind: 'coda/resource@1', command: 'scripts/resource.mjs' }]);
   assert.ok(manifest.files.includes('scripts'));
@@ -486,4 +548,76 @@ test('the record command prints what the module answers, and fails plainly when 
   assert.equal(resourceRecordsProblem(ok.result), null);
   const broken = await runResourceCommand(pluginDir, 'scripts/resource.mjs', { ...env, BROKEN: '1' });
   assert.equal(broken.error, '模块没有回答');
+});
+
+// 红包授权：目录带 grantKind: packet。只读 packet-budget，只投影剩余美元（含待核算提示）与到期，不读也不显示出借方套餐的百分比。
+test('a packet target reads only its own packet-budget and shows the remaining dollars and the expiry, never a lender plan percentage', async () => {
+  const expiresAt = START + 3 * 24 * HOUR + 1;
+  const budget = { kind: 'packet_budget', grant: GRANT, budgetMicroUsd: 2_000_000, spentMicroUsd: 750_000, remainingMicroUsd: 1_250_000, expiresAt,
+    status: 'active', unpricedTokens: 0, pendingAudit: true, windows: [five(iso(START + HOUR))], account: SECRET };
+  const h = rig({ targets: [target({ shareQuota: false, grantKind: 'packet', expiresAt })], answers: [budget] });
+  const [listed] = await h.quota.refresh({ force: true });
+  assert.equal(h.opened[0].suffix.endsWith('/streams/packet-budget'), true);
+  assert.equal(h.opened[0].search, `?grant=${GRANT}`);
+  assert.deepEqual(listed.packet, { expiresAt, budgetMicroUsd: 2_000_000, spentMicroUsd: 750_000, remainingMicroUsd: 1_250_000, status: 'active', unpricedTokens: 0,
+    pendingAudit: true, fetchedAt: START });
+  assert.deepEqual([listed.quota, listed.shareQuota, listed.grantKind], [null, false, 'packet']);
+  const values = valuesOf(h);
+  assert.deepEqual(values, [{ label: '剩余', value: '$1.25（有待核算）' }, { label: '到期', value: '剩 4 天', time: iso(expiresAt) }]);
+  assert.ok(!values.some(value => 'fraction' in value) && !JSON.stringify(lastRecords(h)).includes(SECRET) && !JSON.stringify(lastRecords(h)).includes('%'));
+  assert.equal(resourceRecordsProblem(lastRecords(h)), null);
+  // 用尽、收回之类的状态照实写出来。
+  h.answers = [{ ...budget, remainingMicroUsd: 0, status: 'exhausted', pendingAudit: false }];
+  await h.quota.refresh({ force: true });
+  assert.deepEqual(valuesOf(h).map(value => value.value), ['$0.00', '剩 4 天', '已用完']);
+  // 转借的红包：本层还有余额但上游不可用，只写「上游不可用」，不带上游的任何读数。
+  h.answers = [{ ...budget, pendingAudit: false, status: 'upstream_unavailable' }];
+  const [relayed] = await h.quota.refresh({ force: true });
+  assert.equal(relayed.packet.status, 'upstream_unavailable');
+  assert.deepEqual(valuesOf(h).map(value => value.value), ['$1.25', '剩 4 天', '上游不可用']);
+});
+
+test('a packet offer in the directory becomes a packet target that never reads the plan quota, even if the lender wrote shareQuota', async t => {
+  const time = clock(), expiresAt = START + 7 * 24 * HOUR;
+  const base = directory(true);
+  base.body = { ...base.body, agents: base.body.agents.map(one => ({ ...one, spec: { ...one.spec, grantKind: 'packet', packetExpiresAt: expiresAt } })) };
+  const accord = { spec: { author: M }, status: { certificate: null, friends: [{ node: 'node:f', mode: 'node', scope: SCOPE, author: F, bound: true, machine: F, certified: false }] } };
+  const gateway = createAgentGateway({ get: async () => accord, put: async () => ({ id: 'gw', owner: 'o' }), handle: async () => ({ dispose() {} }),
+    protocols: { register: () => ({ dispose() {} }) }, error: (code, message) => Object.assign(new Error(message), { code }) },
+  { pages: async ({ kind }) => ({ records: kind === KIND_AGENT_TARGETS ? [{ ...base, local: false }] : [] }), log: () => {}, timers: { setInterval: () => 1, clearInterval() {} } });
+  t.after(() => gateway.stop());
+  await gateway.start();
+  const [one] = gateway.targets();
+  assert.deepEqual([one.shareQuota, one.grantKind, one.expiresAt], [false, 'packet', expiresAt]);
+  const opened = [];
+  const quota = createBorrowedQuota({ openStream: async (ref, name, params) => { opened.push(params.suffix); return new Response(JSON.stringify({ kind: 'packet_budget', remainingMicroUsd: 1, expiresAt })); },
+    replace: async () => {} }, { targets: gateway.targets, timers: time.timers, now: time.now, log: () => {} });
+  await quota.refresh({ force: true });
+  assert.deepEqual(opened.map(suffix => suffix.split('/').at(-1)), ['packet-budget']);
+});
+
+// 转借防环：经网关委托的 v2 目标带上游 lineage（旧端不带当 []）与目录规格；lineage 不合规的这一项不认。网关给本机借入它的参与者绑定。
+test('a delegated directory target carries its lineage and catalog for relaying, an old end\'s lineage is [], and a malformed lineage drops the target', async t => {
+  const TAG = 'ab'.repeat(16);
+  const accord = { spec: { author: M }, status: { certificate: null, friends: [{ node: 'node:f', mode: 'node', scope: SCOPE, author: F, bound: true, machine: F, certified: false }] } };
+  const targetsOf = async (lineage, tiers) => {
+    const base = directory();
+    base.body = { ...base.body, agents: base.body.agents.map(one => ({ ...one, spec: { ...one.spec, delegatedRuntime: true, ...(lineage === undefined ? {} : { lineage }),
+      ...(tiers ? { isolatedRuntime: { ...one.spec.isolatedRuntime, tiers } } : {}) } })) };
+    const gateway = createAgentGateway({ get: async () => accord, put: async () => ({ id: 'gw', owner: 'o' }), handle: async () => ({ dispose() {} }),
+      protocols: { register: () => ({ dispose() {} }) }, error: (code, message) => Object.assign(new Error(message), { code }) },
+    { pages: async ({ kind }) => ({ records: kind === KIND_AGENT_TARGETS ? [{ ...base, local: false }] : [] }), log: () => {}, timers: { setInterval: () => 1, clearInterval() {} } });
+    t.after(() => gateway.stop());
+    await gateway.start();
+    return { targets: gateway.targets(), binding: gateway.binding };
+  };
+  const { targets: [one], binding } = await targetsOf([TAG]);
+  assert.deepEqual([one.lineage, one.catalog], [[TAG], { agent: 'antigravity', title: 'Antigravity', models: [], defaultModel: '', efforts: [], isolated: true }]);
+  assert.equal(one.label, 'Antigravity · Studio', '没写展示名时本地 label 拼着出借方设备名（只在本机用），catalog.title 不带');
+  assert.deepEqual(binding(one.targetId), { provider: { kind: 'gateway', gateway: 'gw', machine: 'o' }, target: one.targetId, runtime: { id: RUNTIME, author: F } });
+  assert.equal(binding('00000000-0000-4000-8000-0000000000ff'), null);
+  assert.deepEqual((await targetsOf(undefined)).targets[0].lineage, []);
+  assert.deepEqual((await targetsOf(['mac-mini'])).targets, []);
+  const tiers = { manual: 'default', auto: null, full: null, safe: [], default: 'manual' };
+  assert.deepEqual((await targetsOf([TAG], tiers)).targets[0].catalog.tiers, tiers, '上游声明的档位原样保留');
 });

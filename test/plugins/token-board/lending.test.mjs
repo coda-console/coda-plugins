@@ -303,6 +303,30 @@ test('summarizeLending marks a byModel cell partialBoundary when any hour in it 
   assert.ok(whole.byModel.get('opus').every(cell => cell.partialBoundary === undefined));
 });
 
+test('a relay node B that both uses A itself and relays A to C counts each relayed turn once as transit, never again as finalIn or originOut, and syncs no friend details', () => {
+  // B 上：A 借给 B 的授权（借入）、B 经中转运行时转借给 C 的红包授权（friends/agent-lending@1 标 role transit、dir 2）。
+  const A = `ed25519:${'5'.repeat(64)}`, C = `ed25519:${'6'.repeat(64)}`, UP = 'a0000000-0000-4000-8000-0000000000a1', TRANSIT = 'e0000000-0000-4000-8000-0000000000e1';
+  const UP_TARGET = 'f0000000-0000-4000-8000-0000000000f1';
+  const relay = lendingMap([{ local: true, status: {
+    lent: [{ authorizationId: 'pkt-c', friend: C, subject: 'rootAuthor', agent: UP_TARGET, agentId: '', title: '转给 C', role: 'transit', dir: 2, upstreamTarget: UP_TARGET }],
+    borrowed: [{ providerId: UP, authorizationId: 'a-to-b', friend: A, agent: 'claude-sdk', title: 'A 的 Claude', available: true }] } }]);
+  // 自用 A 的一轮；C 经 B 转借的一轮：B 的中转运行时那段（下游）与 B 向 A 借的那段（上游）执行号相同。
+  const own = fact({ providerId: UP, authorizationId: 'a-to-b' });
+  const down = fact({ providerId: TRANSIT, authorizationId: 'pkt-c', usage: { asked: 'claude-opus-5-5', input: 40, output: 4 } });
+  const up = { ...down, providerId: UP, authorizationId: 'a-to-b' };
+  const body = lendingBody([own, down, up], relay, { now: NOW });
+  assert.deepEqual(lineup(body), [
+    [0, A, `in:${UP}:a-to-b`, 'claude-opus-5-5', [100, 20, 300, 5, 1]],
+    [2, C, 'out:pkt-c', 'claude-opus-5-5', [40, 4, 0, 0, 1]],
+  ], '自用照常算借入；经手那轮只记一次 transit，上游那段不再算借入');
+  const sum = summarizeLending([body], { from: NOW - 10 * HOUR, to: NOW + HOUR });
+  assert.deepEqual([sum.totals.in.turns, sum.totals.out.turns, sum.totals.transit.turns], [1, 0, 1], '主榜的借入、借出都不被经手污染');
+  const bodies = buildLendingSyncBodies([own, down, up], relay, { now: NOW });
+  assert.deepEqual(bodies['2026-12'].rows, [[HOURS[0], 0, 0, 100, 20, 300, 5, 1], [HOURS[0], 2, 0, 40, 4, 0, 0, 1]]);
+  const text = JSON.stringify(bodies);
+  for (const secret of [A, C, UP, TRANSIT, UP_TARGET, 'pkt-c', 'a-to-b', down.executionId]) assert.ok(!text.includes(secret), secret);
+});
+
 test('-free／:free 的型号：借用记录按基础型号记；回合仍记在请求型号上；缓存的旧记录读回时也按基础型号归并', () => {
   const FLASH = 'deepseek-v4.1-flash';
   const [models, turns] = byModel({ asked: `${FLASH}-free`, breakdown: [{ served: 'claude-haiku-5-5', input: 50 }, { model: `${FLASH}-free`, input: 7 }, { served: `${FLASH}:free`, input: 3 }] });

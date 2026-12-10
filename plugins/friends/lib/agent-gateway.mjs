@@ -6,6 +6,7 @@ import { RUNTIME, isClaudeAgent, isAntigravityAgent, isCodexAgent } from './agen
 import { statusOf } from './friends.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, isAuthor, machineOf, signerOf, targetId, verifyAgents, verifyAgentTargets } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
+import { lineageOf } from './transit-runtime.mjs';
 export { targetId } from './rpc-format.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
@@ -107,6 +108,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
             continue;
           }
           const offer = spec.isolatedRuntime;
+          // 转借防环：v2 目录的 lineage（旧端不带是 []），不合规的不认。
+          const lineage = v2 ? lineageOf(spec.lineage) : [];
+          if (!lineage) continue;
           if (offer?.v !== 1 || pointProblem(offerSchema, offer, 'isolatedRuntime')
             || offer.agent !== spec.agent || runtimeTargets.length >= MAX_TARGETS) continue;
           // 目标 ID 同时固定授权和出借方运行时记录。
@@ -122,7 +126,13 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           // 借用额度只用这份：不进目录，额度读数变了也不动 catalogRevision。
           targets.push({ targetId: runtimeTarget, providerId: target, grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope,
             friend: nick(friend), friendName: name, label: display ?? catalogSpec.title, agent: catalogSpec.agent, location: where, available: true,
-            shareQuota: v2 && Boolean(spec?.shareQuota) });
+            // 转借用：校验过的隔离运行时目标（旧目录、没声明 delegatedRuntime 的直连目标也算）都能当转借来源，带上目录规格与上游 lineage（旧端是 []），
+            // 转借时沿用网关给它的直连或委托路由。
+            lineage, catalog: { agent: catalogSpec.agent, title: catalogSpec.title, models: catalogSpec.models, defaultModel: catalogSpec.defaultModel,
+              efforts: catalogSpec.efforts, isolated: catalogSpec.isolated, ...(catalogSpec.tiers ? { tiers: catalogSpec.tiers } : {}) },
+            // 红包授权只读这份红包自己的余额（packet-budget），出借方写了 shareQuota 也不读套餐。
+            ...(v2 && spec.grantKind === 'packet' ? { shareQuota: false, grantKind: 'packet',
+              ...(Number.isSafeInteger(spec.packetExpiresAt) ? { expiresAt: spec.packetExpiresAt } : {}) } : { shareQuota: v2 && Boolean(spec?.shareQuota) }) });
           const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
           runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
             ...(gateway ? { gateway } : {}),
@@ -174,8 +184,14 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     };
   }
 
+  // 本机借入某个目标的参与者绑定（中转运行时的 transit-route 答给 Core）：经本机网关、固定出借方的执行身份；目录里没有给 null。
+  function binding(target) {
+    const row = runtimeId && current.runtimeTargets.find(one => one.id === target);
+    return row ? { provider: { kind: 'gateway', gateway: runtimeId, machine: runtimeOwner }, target, runtime: row.runtime } : null;
+  }
+
   return {
-    refresh, runtimeId: () => runtimeId, borrowed: () => current.borrowed, targets: () => current.targets,
+    refresh, binding, runtimeId: () => runtimeId, borrowed: () => current.borrowed, targets: () => current.targets,
     async start() {
       handles.push(await coda.handle(RUNTIME_GATEWAY, 'catalog', (_input, { caller }) => {
         if (!(fromCoda.query(caller, RUNTIME_GATEWAY, runtimeId, runtimeOwner)
