@@ -27,7 +27,10 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 ## 好友借用隔离运行时（A1）
 
-A1 要求 Core 57，出借机须为支持 `sandbox-exec` 的 macOS。Codex 用锁定的 CLI 0.172.0 与 codex-acp 1.12.0 启动隔离会话。其他平台不发布这个隔离运行时，好友借用也不会回退到普通 Codex 会话。
+出借机须为支持 `sandbox-exec` 的 macOS。Codex 用锁定的 CLI 与 codex-acp（版本以 `package.json` 的 `dependencies` 为准）启动隔离会话。其他平台不发布这个隔离运行时，好友借用也不会回退到普通 Codex 会话。
+
+- **现行宿主下限与入口**：宿主下限以 `package.json` 的 `engines.coda` 为准（当前 61）。隔离运行时由 Core 托管：清单 `contributes.agents[].isolated.command` 指向 `agent/core-isolated-entry.mjs`，Core 拉起它、经 `CODA_ISOLATED_DIR` 与 `CODA_ISOLATED_MCP` 交来隔离目录与项目工具回调；`agent/isolated-entry.mjs` 是 `lib/isolated-session.mjs` 为每个隔离会话起的内层进程，不是清单入口。
+- **历史**：A1 隔离运行时首次随 #558 发布，当时要求 Core 57；#566 改由 Core 托管好友 Agent 运行时，宿主下限随之升到 61，隔离入口换成 `core-isolated-entry.mjs`。
 
 - **隔离（I2）**：每个获授权的好友身份和参与者有独立的 `HOME`、`CODEX_HOME`、临时目录和空工作区。macOS Seatbelt 限制原生 CLI 的文件、进程和网络访问。CLI 不能直接读写出借机的用户目录、`~/.ssh`、其他 Coda 状态或项目工作区。切模式、切模型、切模型服务和恢复会话都沿用隔离启动与锁定的模型目录。
 - **项目工具和审批**：模型只收到项目机协商并授权的反向 MCP 工具，例如项目文件读写。工具由项目机执行并按该项目的统一权限策略审批。恢复旧隔离会话时，项目机的工具清单要与会话保存的相容：已保存的工具不能消失，非 `workspace__` 的工具必须一字不变；`workspace__` 工具允许新增（如 `workspace__bash_output`、`workspace__bash_stop`），已有的允许新增可选参数（在 `properties` 里、不在 `required` 里）和改说明文字，其余字段与 `required` 不得变化，新增必填参数仍拒绝恢复。出借机 CLI 的 shell、`apply_patch` 和网页搜索等内置工具不会进入模型请求。
