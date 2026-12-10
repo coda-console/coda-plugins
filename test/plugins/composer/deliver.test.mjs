@@ -320,15 +320,21 @@ test('simple 与 develop 双入口登记：核对本机运行、delivery、停�
   rejected(simple.runId, /已被进行中的 pull-request 运行接管：coda:\/\/workflow-runs\/pr-run-1/);
   assert.ok(!f.calls().some(c => c[0] === 'gh' && c.includes('cancel')));
   delete f.files.followers[simple.pr.url];
-  // PR 实时版本与 memberReady 不符。
+  // PR 实时版本与 memberReady 不符：head、目标分支名变了拒收。目标分支只是前进了（baseRefOid 不再是 checkedBase）不算不符，保留到下面照常登记。
   f.files.prs[simple.pr.url].baseRefOid = sha('9');
-  rejected(simple.runId, /目标分支提交 9{40}/);
-  f.files.prs[simple.pr.url].baseRefOid = simple.checkedBase;
+  f.files.prs[simple.pr.url].headRefOid = sha('8');
+  rejected(simple.runId, /head 8{40}（应为 a{40}）/);
+  assert.doesNotMatch(f.run('context').outputs.text, /目标分支提交/);
+  f.files.prs[simple.pr.url].headRefOid = simple.head;
+  f.files.prs[simple.pr.url].baseRefName = 'dev';
+  rejected(simple.runId, /目标分支 dev/);
+  f.files.prs[simple.pr.url].baseRefName = simple.base;
   // 同阶段同项目两条 PR：第二条排进下一阶段。
   const second = f.add(ready('simple-2', { number: 2, head: sha('d') }));
   rejected(`${simple.runId}\n${second.runId}`, /同仓第二条请排入下一阶段/);
   assert.equal(f.register(JSON.stringify({ stages: [{ members: [simple.runId, develop.runId] }, { members: [second.runId] }] })).route, 'sign');
   assert.deepEqual(f.ledger().members.map(m => m.stage), [0, 0, 1]);
+  assert.equal(f.ledger().members[0].ready.checkedBase, sha('b'), '目标分支已前进也照收，checkedBase 仍记门禁时的提交');
 });
 
 // —— 3. 单卡短 ID、超 12 项与缺必填字 ——
@@ -485,6 +491,44 @@ test('逐仓串行合并：重验后写 merging intent，不带会话执行 --ma
   assert.deepEqual(f.ledger().members.map(m => m.status), ['done', 'needs-recheck']);
 });
 
+test('签署后目标分支前进（只是 baseRefOid 变了、没有冲突）直接合并不退回登记；落点不是 checkedBase 或读不到都照常同步、跑挂点并推进第二仓，汇总写明核对时与实际合并基于的提交', t => {
+  const merges = f => f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length;
+  const { f, a, b } = approvedTwo(t);
+  f.answerSync(null);
+  // gh 替身让合并提交落在 PR 当时的 baseRefOid 上：首仓合并时目标分支已前进到 e。
+  f.files.prs[a.pr.url].baseRefOid = sha('e');
+  const out = f.run('merge').outputs;
+  assert.deepEqual([out.route, out.hold], ['hooks', '']);
+  const first = f.ledger().members[0];
+  assert.deepEqual([f.ledger().state, f.ledger().reconcileSeq, first.status, first.merge.oid, first.merge.firstParent, first.merge.baseDrift, first.merge.hold, first.ready.checkedBase],
+    ['approved', undefined, 'merged', sha('m1'), sha('e'), true, undefined, sha('b')]);
+  assert.equal(merges(f), 1);
+  const sync = f.run('hook-next').outputs;
+  assert.deepEqual([sync.route, sync.member, sync.commit], ['sync', a.runId, sha('m1')]);
+  f.run('sync-done', { MEMBER: a.runId, RESULT: 'up-to-date' });
+  assert.equal(f.run('hook-next').outputs.route, 'run');
+  f.run('hook-done', { RUNS: JSON.stringify([{ workflow: 'deploy', runId: 'child-1', state: 'succeeded' }]) });
+  assert.equal(f.run('hook-next').outputs.route, 'merge');
+  // 第二仓：目标分支也前进了，合并后读不到落点（父提交）同样照常记账推进。
+  f.files.prs[b.pr.url].baseRefOid = sha('e');
+  f.files.parents[sha('m7')] = '';
+  assert.equal(f.run('merge').outputs.route, 'hooks');
+  const second = f.ledger().members[1];
+  assert.deepEqual([second.status, second.merge.oid, second.merge.firstParent, second.merge.baseDrift, second.merge.hold], ['merged', sha('m7'), undefined, undefined, undefined]);
+  assert.deepEqual([f.run('hook-next').outputs.route, merges(f)], ['sync', 2]);
+  const summary = f.run('summary').outputs.text;
+  assert.match(summary, /coda\*\* https:\/\/github\.com\/acme\/coda\/pull\/1 → (m1){20}（核对时 main 为 b{40}，实际合并基于 e{40}）\n/);
+  assert.match(summary, /ui\*\* https:\/\/github\.com\/acme\/ui\/pull\/7 → (m7){20}\n/);
+  assert.doesNotMatch(summary, /前进到/);
+  // 目标分支前进且与它冲突：仍退回登记重跑检查，不发合并。
+  const g = approvedTwo(t);
+  Object.assign(g.f.files.prs[g.a.pr.url], { baseRefOid: sha('e'), mergeable: 'CONFLICTING' });
+  assert.equal(g.f.run('merge').outputs.route, 'collect');
+  const text = g.f.run('context').outputs.text;
+  assert.match(text, /coda 的 PR https:\/\/github\.com\/acme\/coda\/pull\/1 与签署的不符：与目标分支冲突。/);
+  assert.deepEqual([merges(g.f), g.f.ledger().members.map(m => m.status)], [0, ['needs-recheck', 'needs-recheck']]);
+});
+
 test('组织名与仓库名是纯数字：读 PR 的 GraphQL 用 -f 原样传 owner、name（不被转成数字），number 用 -F，照常登记与合并', t => {
   const f = fixture(t);
   f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));
@@ -534,8 +578,8 @@ test('合并且落点核对通过后才请宿主同步本机托管克隆：按�
   assert.match(summary, /\n  - 本机托管克隆：failed（同步这一步出错：unknown action fast-forward-repo）/);
 });
 
-test('本机同步的触发边界：只入队还没合并、落点对账没解决都不同步；已合并重入与人工对账放行后才同步', t => {
-  // 进了合并队列：停在对账，hook-next 只会回到合并，不同步。
+test('本机同步的触发边界：只入队还没合并不同步；已合并重入、合并时目标分支已前进都照常同步', t => {
+  // 进了合并队列：停在确认卡，hook-next 只会回到合并，不同步。
   const q = approvedTwo(t); q.f.answerSync(null);
   assert.equal(q.f.run('merge', { GH_MERGE: 'queue' }).outputs.route, 'reconcile');
   assert.equal(q.f.run('hook-next').outputs.route, 'merge');
@@ -546,20 +590,16 @@ test('本机同步的触发边界：只入队还没合并、落点对账没解�
   q.f.answer('reconcile', { choice: 'retry' });
   assert.equal(q.f.run('merge').outputs.route, 'hooks');
   assert.deepEqual([q.f.run('hook-next').outputs.route, q.f.run('hook-next').outputs.commit], ['sync', sha('7')]);
-  // 落点漂移：保留合并提交停在对账，不同步；人工确认放行后才同步。
+  // 合并时目标分支已前进（落点不是 checkedBase）：不停下，直接同步。
   const d = approvedTwo(t); d.f.answerSync(null);
   d.f.files.parents[sha('m1')] = sha('e');
-  assert.equal(d.f.run('merge').outputs.route, 'reconcile');
-  assert.equal(d.f.run('hook-next').outputs.route, 'merge');
-  assert.equal(d.f.ledger().members[0].localSync, undefined);
-  d.f.answer('reconcile', { choice: 'retry' });
   assert.equal(d.f.run('merge').outputs.route, 'hooks');
   const released = d.f.run('hook-next').outputs;
   assert.deepEqual([released.route, released.project, released.branch, released.commit, released.repo], ['sync', 'p-coda', 'main', sha('m1'), 'github.com/acme/coda']);
 });
 
 // —— 5. 写 merging 后崩溃的对账 ——
-test('写 merging 后崩溃、GitHub 已合并：head、目标分支、合并提交都对得上就补记并推进挂点；异 head 停在人工对账', t => {
+test('写 merging 后崩溃、GitHub 已合并：head、目标分支、合并提交都对得上就补记并推进挂点；异 head 停在确认卡', t => {
   const { f, a } = approvedTwo(t);
   const crash = () => { const l = f.ledger(); l.members[0].phase = 'merging'; writeFileSync(join(f.artifacts, 'deliver.json'), JSON.stringify(l)); };
   crash();
@@ -580,18 +620,24 @@ test('写 merging 后崩溃、GitHub 已合并：head、目标分支、合并提
   assert.equal(g.f.ledger().members[0].merge, null);
   Object.assign(g.f.files.prs[g.a.pr.url], { headRefOid: sha('a'), mergeCommit: null });
   assert.equal(g.f.answer('reconcile', { choice: 'retry' }).route, 'merge');
-  assert.equal(g.f.run('merge').outputs.route, 'reconcile', '缺合并提交同样停在对账');
+  assert.equal(g.f.run('merge').outputs.route, 'reconcile', '缺合并提交同样停在确认卡');
+  // 目标分支名不符同样停下。
+  Object.assign(g.f.files.prs[g.a.pr.url], { baseRefName: 'dev', mergeCommit: { oid: sha('7') } });
+  assert.equal(g.f.answer('reconcile', { choice: 'retry' }).route, 'merge');
+  const renamed = g.f.run('merge').outputs;
+  assert.equal(renamed.route, 'reconcile');
+  assert.match(renamed.problem, /已在 GitHub 合并，但与批准时记录的不符：目标分支 dev。已暂停本仓的合并后流程和后续仓的合并；流程不会重新合并，也不会回滚。/);
 });
 
-test('合并进了 GitHub 合并队列：gh 退出 0 但 PR 仍开着，保留 merging 与凭据停在对账，不重发合并；随后已合并就严格对账推进挂点，出队则明确交回收集', t => {
+test('合并进了 GitHub 合并队列：gh 退出 0 但 PR 仍开着，保留 merging 与凭据停在确认卡，不重发合并；随后已合并就记账推进挂点，出队则明确退回登记', t => {
   const { f, a } = approvedTwo(t);
   const queued = f.run('merge', { GH_MERGE: 'queue' }).outputs;
   assert.equal(queued.route, 'reconcile');
-  assert.match(queued.problem, /已进合并队列（或自动合并已受理），还没合并：保留 merging/);
+  assert.match(queued.problem, /coda 的 PR https:\/\/github\.com\/acme\/coda\/pull\/1 已进入合并队列（或已开启自动合并），GitHub 还没合并它。流程不会重复发起合并。GitHub 合并后点「再查一次」.*再点「退回登记，重跑检查」/);
   let l = f.ledger();
   assert.deepEqual([l.state, l.members[0].phase, l.members[0].intent.queued, l.members[0].merge, l.members[0].status, l.members[0].invalidated], ['reconcile', 'merging', true, null, 'approved', undefined]);
   assert.ok(f.calls().some(c => c[0] === 'gh' && c[2] === 'graphql' && c[6].includes('mergeQueueEntry { id state position } autoMergeRequest { enabledAt mergeMethod }')), '重查 PR 带合并队列与自动合并');
-  // 还在队列里：重新核对仍停在对账，不重发合并。
+  // 还在队列里：「再查一次」仍停在确认卡，不重发合并。
   assert.equal(f.answer('reconcile', { choice: 'retry' }).route, 'merge');
   assert.equal(f.run('merge').outputs.route, 'reconcile');
   assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
@@ -604,14 +650,14 @@ test('合并进了 GitHub 合并队列：gh 退出 0 但 PR 仍开着，保留 m
   assert.deepEqual([l.state, l.members[0].merge.oid, l.members[0].merge.baseDrift, l.members[0].status], ['approved', sha('7'), false, 'merged']);
   assert.equal(f.run('hook-next').outputs.commit, sha('7'));
   assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
-  // 出队（队列检查失败或被移出）：不重发合并，交回收集重跑门禁。
+  // 出队（队列检查失败或被移出）：不重发合并，退回登记重跑门禁。
   const g = approvedTwo(t);
   g.f.run('merge', { GH_MERGE: 'queue' });
   delete g.f.files.prs[g.a.pr.url].mergeQueueEntry;
   g.f.answer('reconcile', { choice: 'retry' });
   assert.equal(g.f.run('merge').outputs.route, 'collect');
   assert.match(g.f.run('context').outputs.text, /已出合并队列（队列检查失败或被移出），没有合并/);
-  assert.deepEqual(g.f.ledger().members.map(m => [m.status, m.phase, m.intent]), [['needs-recheck', null, null], ['needs-recheck', null, null]], '交回收集清掉 merging 与 intent');
+  assert.deepEqual(g.f.ledger().members.map(m => [m.status, m.phase, m.intent]), [['needs-recheck', null, null], ['needs-recheck', null, null]], '退回登记清掉 merging 与 intent');
   assert.equal(g.f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
   // 入队后重查 PR 失败（断线、进程退出）：恢复时按落盘的 merging 与实时 PR 对账，记下入队、停在对账，绝不重发合并。
   const d = approvedTwo(t);
@@ -629,59 +675,29 @@ test('合并进了 GitHub 合并队列：gh 退出 0 但 PR 仍开着，保留 m
   assert.match(strict.stderr, /Unknown JSON field: "mergeQueueEntry"/);
 });
 
-test('合并后按合并方式核对目标分支落点：漂移或读不到父提交都保留真实合并提交停在对账，不跑本仓挂点、不合后续仓；人工确认才继续，交回收集中止', t => {
-  // squash 的首父不是 checkedBase：合并窗口里目标分支前进了。
-  const { f } = approvedTwo(t);
-  f.files.parents[sha('m1')] = sha('e');
-  const drift = f.run('merge').outputs;
-  assert.equal(drift.route, 'reconcile');
-  assert.match(drift.problem, /已合并为 (m1){20}，但合并时目标分支已从核对的 b{40} 前进到 e{40}/);
-  let first = f.ledger().members[0];
-  assert.deepEqual([f.ledger().state, first.merge.oid, first.merge.firstParent, first.merge.baseDrift, first.status], ['reconcile', sha('m1'), sha('e'), true, 'merged']);
-  assert.equal(f.run('hook-next').outputs.route, 'merge', '停着时不跑本仓挂点');
-  assert.equal(f.run('merge').outputs.route, 'reconcile', '也不合后续仓');
-  assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
-  // 人工核实后继续：记下确认了什么，接着跑挂点。
-  assert.equal(f.answer('reconcile', { choice: 'retry' }).route, 'merge');
-  assert.equal(f.run('merge').outputs.route, 'hooks');
-  first = f.ledger().members[0];
-  assert.equal(first.merge.hold, undefined);
-  assert.match(first.merge.confirmed.problem, /前进到 e{40}/);
-  assert.equal(f.run('hook-next').outputs.route, 'run');
-  // 读不到父提交：同样停在对账；交回收集中止，保留已合的合并、不跑它的挂点，剩余成员须重跑门禁。
-  const g = approvedTwo(t);
-  g.f.files.parents[sha('m1')] = '';
-  const unread = g.f.run('merge').outputs;
-  assert.equal(unread.route, 'reconcile');
-  assert.match(unread.problem, /读不到合并提交 (m1){20} 落在目标分支的哪个提交上（squash）/);
-  assert.equal(g.f.ledger().members[0].merge.oid, sha('m1'));
-  assert.equal(g.f.answer('reconcile', { choice: 'collect' }).route, 'collect');
-  const l = g.f.ledger();
-  assert.deepEqual(l.members.map(m => [m.status, Boolean(m.merge)]), [['merged', true], ['needs-recheck', false]]);
-  assert.equal(l.members[0].selected[0].state, 'pending');
-  assert.equal(g.f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
-  assert.match(g.f.run('context').outputs.text, /coda .*已合并 (m1){20}；⚠ 落点对账未解决：读不到合并提交/);
-  // 重新登记 B、批准 B：合并 B 之前钉回 A，停在 A 未解决的人工对账，B 不合并。
-  const renewed = g.f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c'), attempt: 2 }));
-  assert.equal(g.f.register(renewed.runId).route, 'sign');
-  g.f.sign({ [renewed.runId]: [] });
-  assert.equal(g.f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
-  assert.equal(g.f.ledger().cursor, 1);
-  const blocked = g.f.run('merge').outputs;
-  assert.equal(blocked.route, 'reconcile');
-  assert.match(blocked.problem, /coda 的 PR https:\/\/github\.com\/acme\/coda\/pull\/1 已合并为 (m1){20}，但读不到/);
-  assert.deepEqual([g.f.ledger().cursor, g.f.ledger().state, g.f.ledger().members[1].merge], [0, 'reconcile', null]);
-  assert.equal(g.f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, 'B 不合并');
-  // 人工确认 A：先跑完 A 的挂点，再合并 B。
-  g.f.answer('reconcile', { choice: 'retry' });
-  assert.equal(g.f.run('merge').outputs.route, 'hooks');
-  const hookA = g.f.run('hook-next').outputs;
-  assert.deepEqual([hookA.route, hookA.member, hookA.hook], ['run', 'simple-1', 'deploy']);
-  assert.equal(g.f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, '挂点做完前不合并 B');
-  g.f.run('hook-done', { RUNS: '[]' });
-  assert.equal(g.f.run('hook-next').outputs.route, 'merge');
-  assert.equal(g.f.run('merge').outputs.route, 'hooks');
-  assert.deepEqual(g.f.ledger().members.map(m => [m.status, m.merge?.oid]), [['done', sha('m1')], ['merged', sha('m7')]]);
+test('合并后落点只尽力记下：目标分支已前进或读不到父提交，首仓都照常同步、跑完挂点，再推进第二仓完成合并，不停在确认卡', t => {
+  for (const [parent, firstParent, baseDrift] of [[sha('e'), sha('e'), true], ['', undefined, undefined]]) {
+    const { f, a, b } = approvedTwo(t), why = JSON.stringify(parent);
+    f.answerSync(null);
+    f.files.parents[sha('m1')] = parent;
+    assert.deepEqual([f.run('merge').outputs.route, f.ledger().state, f.ledger().reconcileSeq], ['hooks', 'approved', undefined], why);
+    const first = f.ledger().members[0];
+    assert.deepEqual([first.merge.oid, first.merge.firstParent, first.merge.baseDrift, first.merge.hold, first.status], [sha('m1'), firstParent, baseDrift, undefined, 'merged'], why);
+    // 首仓：本机同步、挂点做完，cursor 才推进到第二仓。
+    const sync = f.run('hook-next').outputs;
+    assert.deepEqual([sync.route, sync.member, sync.commit], ['sync', a.runId, sha('m1')], why);
+    f.run('sync-done', { MEMBER: a.runId, RESULT: 'up-to-date' });
+    const hook = f.run('hook-next').outputs;
+    assert.deepEqual([hook.route, hook.member, hook.hook], ['run', a.runId, 'deploy'], why);
+    f.run('hook-done', { RUNS: JSON.stringify([{ workflow: 'deploy', runId: 'child-1', state: 'succeeded' }]) });
+    assert.equal(f.run('hook-next').outputs.route, 'merge', why);
+    assert.deepEqual([f.ledger().cursor, f.ledger().members[0].status, f.ledger().members[0].localSync.result], [1, 'done', 'up-to-date'], why);
+    // 第二仓实际合并。
+    assert.equal(f.run('merge').outputs.route, 'hooks', why);
+    assert.deepEqual(f.ledger().members.map(m => [m.status, m.merge?.oid]), [['done', sha('m1')], ['merged', sha('m7')]], why);
+    assert.deepEqual(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').map(c => c[4]), ['github.com/acme/coda', 'github.com/acme/ui'], why);
+    assert.equal(f.run('hook-next').outputs.member, b.runId, why);
+  }
   // rebase 两个提交：按重放链首个提交的父提交核对，不把最后一个提交的首父误报为漂移。
   const h = fixture(t);
   h.discover(snapshot());
@@ -694,6 +710,60 @@ test('合并后按合并方式核对目标分支落点：漂移或读不到父�
   assert.equal(h.run('merge').outputs.route, 'hooks');
   assert.deepEqual([h.ledger().members[0].merge.firstParent, h.ledger().members[0].merge.baseDrift], [sha('b'), false]);
   assert.ok(h.calls().some(c => c[0] === 'gh' && c[2] === 'merge' && c.includes('--rebase')));
+});
+
+test('兼容旧版运行：台账遗留 merge.hold 仍停在确认卡，「再查一次」记下 confirmed 放行；「退回登记，重跑检查」后重新签署，合并后续仓前先回到它', t => {
+  // 旧版在合并时目标分支前进后写下 merge.hold 并停在确认卡（升级后接着答这张卡）。
+  const legacy = () => {
+    const g = approvedTwo(t);
+    assert.equal(g.f.run('merge').outputs.route, 'hooks');
+    const l = g.f.ledger();
+    Object.assign(l.members[0].merge, { firstParent: sha('e'), baseDrift: true, hold: `合并时目标分支已从核对的 ${sha('b')} 前进到 ${sha('e')}` });
+    Object.assign(l, { state: 'reconcile', reconcileSeq: 1 });
+    writeFileSync(join(g.f.artifacts, 'deliver.json'), JSON.stringify(l));
+    return g;
+  };
+  const { f } = legacy();
+  assert.equal(f.run('hook-next').outputs.route, 'merge', '停着时不跑本仓挂点');
+  const held = f.run('merge').outputs;
+  assert.deepEqual([held.route, held.hold], ['reconcile', '2']);
+  assert.match(held.problem, /coda 的 PR https:\/\/github\.com\/acme\/coda\/pull\/1 已合并为 (m1){20}，旧版流程因「合并时目标分支已从核对的 b{40} 前进到 e{40}」把它停在这里.*点「再查一次」继续/);
+  assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
+  assert.equal(f.answer('reconcile', { choice: 'retry' }).route, 'merge');
+  assert.equal(f.run('merge').outputs.route, 'hooks');
+  const first = f.ledger().members[0];
+  assert.equal(first.merge.hold, undefined);
+  assert.match(first.merge.confirmed.problem, /前进到 e{40}/);
+  assert.equal(f.run('hook-next').outputs.route, 'run');
+  // 「退回登记，重跑检查」：保留已合的合并、不跑它的挂点，剩余成员须重跑门禁。
+  const g = legacy();
+  assert.equal(g.f.answer('reconcile', { choice: 'collect' }).route, 'collect');
+  const l = g.f.ledger();
+  assert.deepEqual(l.members.map(m => [m.status, Boolean(m.merge)]), [['merged', true], ['needs-recheck', false]]);
+  assert.equal(l.members[0].selected[0].state, 'pending');
+  assert.equal(g.f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
+  assert.match(g.f.run('context').outputs.text, /coda .*已合并 (m1){20}；⚠ 旧版流程把它停在确认卡上（合并时目标分支已从/);
+  // 重新登记 B、批准 B：合并 B 之前钉回 A，停在 A 的确认卡，B 不合并。
+  const renewed = g.f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c'), attempt: 2 }));
+  assert.equal(g.f.register(renewed.runId).route, 'sign');
+  g.f.sign({ [renewed.runId]: [] });
+  assert.equal(g.f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+  assert.equal(g.f.ledger().cursor, 1);
+  const blocked = g.f.run('merge').outputs;
+  assert.equal(blocked.route, 'reconcile');
+  assert.match(blocked.problem, /coda 的 PR https:\/\/github\.com\/acme\/coda\/pull\/1 已合并为 (m1){20}，旧版流程因/);
+  assert.deepEqual([g.f.ledger().cursor, g.f.ledger().state, g.f.ledger().members[1].merge], [0, 'reconcile', null]);
+  assert.equal(g.f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, 'B 不合并');
+  // 「再查一次」放行 A：先跑完 A 的挂点，再合并 B。
+  g.f.answer('reconcile', { choice: 'retry' });
+  assert.equal(g.f.run('merge').outputs.route, 'hooks');
+  const hookA = g.f.run('hook-next').outputs;
+  assert.deepEqual([hookA.route, hookA.member, hookA.hook], ['run', 'simple-1', 'deploy']);
+  assert.equal(g.f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, '挂点做完前不合并 B');
+  g.f.run('hook-done', { RUNS: '[]' });
+  assert.equal(g.f.run('hook-next').outputs.route, 'merge');
+  assert.equal(g.f.run('merge').outputs.route, 'hooks');
+  assert.deepEqual(g.f.ledger().members.map(m => [m.status, m.merge?.oid]), [['done', sha('m1')], ['merged', sha('m7')]]);
 });
 
 test('签署与挂点成功步重放幂等：同一输入的 sign-record 不串写到下一仓，同一输入的 hook-done 不跳过下一项挂点', t => {
@@ -1224,25 +1294,25 @@ test('节点历史读不到 executionId：失败记到正在运行的那一项�
 });
 
 // —— 二次整体评审：入队态不丢账、阶段收尾与发布回执重放、发布来源严格核验、交接带冻结基线 ——
-test('gh pr merge 退出非零但实时 PR 已入队：保留 merging 与 intent.queued 停在对账，不清凭据', t => {
+test('gh pr merge 退出非零但实时 PR 已入队：保留 merging 与 intent.queued 停在确认卡，不清凭据', t => {
   const { f } = approvedTwo(t);
   const out = f.run('merge', { GH_MERGE: 'queue-fail' }).outputs;
   assert.equal(out.route, 'reconcile');
-  assert.match(out.problem, /已进合并队列/);
+  assert.match(out.problem, /已进入合并队列/);
   const l = f.ledger();
   assert.deepEqual([l.state, l.members[0].phase, l.members[0].intent.queued, l.members[0].status, l.members[1].status], ['reconcile', 'merging', true, 'approved', 'approved']);
 });
 
-test('入队态选「交回收集」：仍在队列里留在对账不丢账；期间已合并转正常对账；确认出队才交回收集', t => {
+test('入队态选「退回登记，重跑检查」：仍在队列里留在确认卡不丢账；期间已合并转正常记账；确认出队才退回登记', t => {
   const queuedLedger = () => { const g = approvedTwo(t); assert.equal(g.f.run('merge', { GH_MERGE: 'queue' }).outputs.route, 'reconcile'); return g; };
-  // 仍在队列：留在对账，提示先移出合并队列或关闭自动合并。
+  // 仍在队列：留在确认卡，提示先移出合并队列或关闭自动合并。
   const { f, a } = queuedLedger();
   const held = f.answer('reconcile', { choice: 'collect' });
   assert.equal(held.route, 'reconcile');
-  assert.match(held.problem, /仍在合并队列里.*不能交回收集：先在 GitHub 移出合并队列或关闭自动合并/);
+  assert.match(held.problem, /仍在合并队列里（或自动合并仍开着），现在退回 GitHub 仍可能合并它，所以没有退回。先在 GitHub 把它移出合并队列或关闭自动合并，再点「退回登记，重跑检查」；或等它合并后点「再查一次」继续。/);
   let l = f.ledger();
   assert.deepEqual([l.state, l.members[0].phase, l.members[0].intent.queued, l.members[0].invalidated, l.members[1].status], ['reconcile', 'merging', true, undefined, 'approved']);
-  // 选「交回收集」前 GitHub 已合并：严格对账补记，不交回收集。
+  // 选「退回登记，重跑检查」前 GitHub 已合并：照常记账，不退回。
   Object.assign(f.files.prs[a.pr.url], { state: 'MERGED', mergeQueueEntry: null, mergeCommit: { oid: sha('7') } });
   f.files.parents[sha('7')] = sha('b');
   const merged = f.answer('reconcile', { choice: 'collect' });
@@ -1250,11 +1320,12 @@ test('入队态选「交回收集」：仍在队列里留在对账不丢账；�
   l = f.ledger();
   assert.deepEqual([l.state, l.members[0].merge.oid, l.members[0].status, l.members[1].status], ['approved', sha('7'), 'merged', 'approved']);
   assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, '不重发合并');
-  // 实时确认已出队：才交回收集。
+  // 实时确认已出队：才退回登记。
   const g = queuedLedger();
   delete g.f.files.prs[g.a.pr.url].mergeQueueEntry;
   assert.equal(g.f.answer('reconcile', { choice: 'collect' }).route, 'collect');
   assert.deepEqual(g.f.ledger().members.map(m => [m.status, m.phase, m.intent]), [['needs-recheck', null, null], ['needs-recheck', null, null]]);
+  assert.match(g.f.run('context').outputs.text, /coda 的 PR https:\/\/github\.com\/acme\/coda\/pull\/1 在确认卡上选了「退回登记，重跑检查」，本轮合并已中止。/);
 });
 
 const releaseStage = (t, plan) => {
@@ -1433,7 +1504,7 @@ test('同一成员的长同名动作：先给序号与区分标识留位置再�
   assert.deepEqual(options.map(o => o.detail), ids.map(id => `github.com/acme/app PR #1 · ${id}`));
 });
 
-test('对账结论按对账卡序号落盘：「交回收集」查到已合并（干净或落点异常）后重放同一张卡照原出口；下一张卡上的新选择照常生效', t => {
+test('处理结果按确认卡序号落盘：「退回登记，重跑检查」查到已合并（干净或与批准记录不符）后重放同一张卡照原出口；下一张卡上的新选择照常生效', t => {
   const queuedHold = () => {
     const g = approvedTwo(t), out = g.f.run('merge', { GH_MERGE: 'queue' }).outputs;
     assert.deepEqual([out.route, out.hold], ['reconcile', '1']);
@@ -1452,19 +1523,22 @@ test('对账结论按对账卡序号落盘：「交回收集」查到已合并�
   assert.deepEqual(answer(f, '1', 'collect'), first);
   assert.deepEqual(f.ledger(), merged, '重放不改台账');
   assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
-  // 落点异常：补记合并、停在新的对账卡（HOLD 2）；重放 HOLD 1 照原样停在这张卡。
-  const g = queuedHold().f;
-  g.files.parents[sha('7')] = sha('e');
+  // 期间合并但与批准记录不符（head 变了）：标记 mismatch、停在新的确认卡（HOLD 2）；重放 HOLD 1 照原样停在这张卡。
+  const q = queuedHold(), g = q.f;
+  g.files.prs[q.a.pr.url].headRefOid = sha('5');
   const held = answer(g, '1', 'collect');
   assert.deepEqual([held.route, held.hold], ['reconcile', '2']);
-  assert.match(held.problem, /已合并为 7{40}，但合并时目标分支已从核对的 b{40} 前进到 e{40}/);
+  assert.match(held.problem, /coda 的 PR https:\/\/github\.com\/acme\/coda\/pull\/1 已在 GitHub 合并，但与批准时记录的不符：head 5{40}（应为 a{40}）。.*「退回登记，重跑检查」/);
   const before = g.ledger();
-  assert.deepEqual([before.state, before.reconcileSeq, before.members[0].merge.oid, before.members[1].status], ['reconcile', 2, sha('7'), 'approved']);
+  assert.deepEqual([before.state, before.reconcileSeq, before.members[0].merge, before.members[0].intent.mismatch, before.members[1].status], ['reconcile', 2, null, true, 'approved']);
   assert.deepEqual(answer(g, '1', 'collect'), held);
   assert.deepEqual(g.ledger(), before);
-  // 下一张卡（HOLD 2）上选「交回收集」：按新选择中止，保留已合的，剩余成员须重跑门禁。
+  // 下一张卡（HOLD 2）上选「退回登记，重跑检查」：不再读 PR、不再停回卡上，干净退回，没合并的成员都须重跑门禁。
+  const reads = () => g.calls().filter(c => c[0] === 'gh' && c[2] === 'graphql').length, seen = reads();
   assert.deepEqual(answer(g, '2', 'collect'), { problem: '', route: 'collect', hold: '' });
-  assert.deepEqual(g.ledger().members.map(m => [m.status, Boolean(m.merge)]), [['merged', true], ['needs-recheck', false]]);
+  assert.equal(reads(), seen);
+  assert.deepEqual(g.ledger().members.map(m => [m.status, Boolean(m.merge)]), [['needs-recheck', false], ['needs-recheck', false]]);
+  assert.equal(g.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
 });
 
 test('写需求（brief）：备注第一行是需求名、其后是目标就去 init；缺一样回到 brief 说明怎么写（不因 output 未初始化而失败）', t => {
@@ -1502,7 +1576,7 @@ test('入队已落盘（state=reconcile、intent.queued）后直接重放 merge�
   assert.deepEqual([saved.state, saved.members[0].phase, saved.members[0].intent.queued], ['reconcile', 'merging', true]);
   const replay = f.run('merge').outputs;
   assert.deepEqual([replay.route, replay.hold], ['reconcile', first.hold], '沿用还没答复的对账卡序号');
-  assert.match(replay.problem, /已进合并队列/);
+  assert.match(replay.problem, /已进入合并队列/);
   const l = f.ledger();
   assert.deepEqual([l.state, l.reconcileSeq, l.members[0].phase, l.members[0].intent.queued, l.members[0].status, l.members[0].invalidated], ['reconcile', saved.reconcileSeq, 'merging', true, 'approved', undefined]);
   assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, '不重发合并');

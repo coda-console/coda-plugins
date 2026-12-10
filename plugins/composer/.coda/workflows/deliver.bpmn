@@ -258,8 +258,9 @@
     <sequenceFlow id="approval-list-collect" sourceRef="after-approval-list" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=approval-list.route = "collect"</conditionExpression></sequenceFlow>
     <sequenceFlow id="approval-list-merge" sourceRef="after-approval-list" targetRef="merge" />
 
-    <!-- 逐仓串行合并：实时重验后写 merging intent，按签署的 head 合并；漂移、冲突、失败保留已合并的仓，退回收集重签全部剩余成员。
-         进了合并队列（自动合并已受理）保留 merging 停在对账；合并后目标分支落点核对不过或读不到，保留合并提交停在对账，不跑挂点、不合后续仓。 -->
+    <!-- 逐仓串行合并：实时重验后写 merging intent，按签署的 head 合并；目标分支只是前进了照常合并。head、目标分支名变了、冲突、失败保留已合并的仓，退回登记重签全部剩余成员。
+         进了合并队列（自动合并已受理）保留 merging 停在「确认 PR 合并状态」；合并后与批准记录不符（head、目标分支名、缺合并提交）也停在这张卡，不跑挂点、不合后续仓。
+         合并时目标分支已前进或读不到落点只记进台账，照常进合并后流程。 -->
     <scriptTask id="merge" name="合并" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
       <extensionElements><coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" merge</script>
@@ -270,13 +271,13 @@
     <sequenceFlow id="merge-reconcile" sourceRef="after-merge" targetRef="reconcile"><conditionExpression xsi:type="tFormalExpression">=merge.route = "reconcile"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-release" sourceRef="after-merge" targetRef="release-ask"><conditionExpression xsi:type="tFormalExpression">=merge.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-hooks" sourceRef="after-merge" targetRef="hook-next" />
-    <userTask id="reconcile" name="人工对账" coda:noteLabel="对账说明">
+    <userTask id="reconcile" name="确认 PR 合并状态" coda:noteLabel="处理说明">
       <documentation>{{if reconcile-result.problem = null or reconcile-result.problem = "" then merge.problem else reconcile-result.problem}}
-主 Agent：在 GitHub 上核对这个 PR 实际合进了什么，交用户决定。没合并的（含还在合并队列里）选「重新核对」再读一次 PR；还在合并队列里时「交回收集」不生效，须先在 GitHub 移出合并队列或关闭自动合并；已合并但落点核对不过的，人工核实可以继续时选「重新核对」接着运行本仓合并后流程与后续仓。选「交回收集」中止：把还没合并的成员标为须重跑门禁。</documentation>
-      <extensionElements><coda:choice id="retry" name="重新核对" primary="true" /><coda:choice id="collect" name="交回收集" /></extensionElements>
+主 Agent：先去 GitHub 看这条 PR 现在的真实状态。还在合并队列里、或确认无误可以继续时，点「再查一次」：流程重新读取 PR，已合并就自动继续本仓合并后流程与后续仓。确认要中止本轮时，点「退回登记，重跑检查」：没合并的成员须重跑检查后重新登记；PR 仍在合并队列里时须先在 GitHub 移出队列或关闭自动合并，否则不会退回。流程不会重复合并，也不会回滚已合并的仓。</documentation>
+      <extensionElements><coda:choice id="retry" name="再查一次" primary="true" /><coda:choice id="collect" name="退回登记，重跑检查" /></extensionElements>
     </userTask>
     <sequenceFlow id="reconcile-result-flow" sourceRef="reconcile" targetRef="reconcile-result" />
-    <scriptTask id="reconcile-result" name="记下对账结论" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+    <scriptTask id="reconcile-result" name="记录处理结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="RESPONSE" value="=reconcile" />
         <coda:env name="HOLD" value='=if reconcile-result.hold = null or reconcile-result.hold = "" then merge.hold else reconcile-result.hold' />
@@ -285,7 +286,7 @@
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" reconcile</script>
     </scriptTask>
     <sequenceFlow id="reconcile-route" sourceRef="reconcile-result" targetRef="after-reconcile" />
-    <exclusiveGateway id="after-reconcile" name="对账结论" default="reconcile-merge" />
+    <exclusiveGateway id="after-reconcile" name="处理结果" default="reconcile-merge" />
     <sequenceFlow id="reconcile-collect" sourceRef="after-reconcile" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=reconcile-result.route = "collect"</conditionExpression></sequenceFlow>
     <sequenceFlow id="reconcile-again" sourceRef="after-reconcile" targetRef="reconcile"><conditionExpression xsi:type="tFormalExpression">=reconcile-result.route = "reconcile"</conditionExpression></sequenceFlow>
     <sequenceFlow id="reconcile-merge" sourceRef="after-reconcile" targetRef="merge" />
@@ -322,8 +323,8 @@
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" hook-done</script>
     </scriptTask>
     <sequenceFlow id="hook-done-next" sourceRef="hook-done" targetRef="hook-next" />
-    <!-- 成员已合并且落点核对通过（或人工对账放行）后、跑它的合并后流程之前，由宿主快进这个成员的本机 Coda 托管克隆（显式带成员的项目、目标分支、合并提交与仓库）。
-         只入队还没合并、落点对账没解决的成员到不了这里。跳过、失败乃至这一步出错都只记进台账与交付结果，回到 hook-next 照常往下走，不推翻合并。 -->
+    <!-- 成员已合并（旧版运行遗留的暂停须先在确认卡放行）后、跑它的合并后流程之前，由宿主快进这个成员的本机 Coda 托管克隆（显式带成员的项目、目标分支、合并提交与仓库）。
+         只入队还没合并、或合并后与批准记录不符的成员到不了这里。跳过、失败乃至这一步出错都只记进台账与交付结果，回到 hook-next 照常往下走，不推翻合并。 -->
     <serviceTask id="sync-local" name="同步本机托管克隆" coda:action="fast-forward-repo">
       <extensionElements>
         <coda:param name="project" value="=hook-next.project" /><coda:param name="branch" value="=hook-next.branch" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="repo" value="=hook-next.repo" />
