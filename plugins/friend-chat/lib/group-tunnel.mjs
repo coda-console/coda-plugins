@@ -63,7 +63,8 @@ export function createGroupTunnels(coda, { snapshot, attachments }) {
       // 至多留 1 KiB：超了只数字节、丢弃内容，等源端结束写半边再回 invalid_request；超过 8 KiB 视为滥用直接强拆。
       const chunks = [];
       let size = 0;
-      for await (const chunk of stream) {
+      // 读到 EOF 后还要往同一个流写回应：Node 24.23 起默认迭代器读完会销毁 Duplex（即使 allowHalfOpen），须关掉。
+      for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
         size += chunk.length;
         if (size > MAX_REQUEST_DRAIN) throw new Error('请求太长');
         if (size <= MAX_REQUEST) chunks.push(chunk);

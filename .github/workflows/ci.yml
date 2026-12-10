@@ -27,6 +27,7 @@ jobs:
       - name: 插件的 npm 依赖（照 Coda 装版本目录的样子，在各插件目录里 npm ci）
         run: node scripts/install-plugins.mjs
       - name: 检查包与插件的测试
+        timeout-minutes: 15
         run: npm test
       - name: 插件：静态校验清单与工作流（完整校验在 Coda 宿主用 coda plugin check；入口用假的对端跑过的在 npm test 里）
         run: node scripts/check-plugins.mjs
