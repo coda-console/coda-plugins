@@ -7,7 +7,8 @@ import { mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { fixture, command, gateway, host } from './helpers.mjs';
 import { GitProvider } from '../../../plugins/git/lib/provider.mjs';
-import { SOURCE } from '../../../plugins/git/lib/definitions.mjs';
+import { REGISTRY, SOURCE } from '../../../plugins/git/lib/definitions.mjs';
+import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { repository } from '../../../plugins/git/lib/git.mjs';
 import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol/protocol';
 import { manifestProblem, pointProblem } from '@coda-console/protocol/validate';
@@ -36,19 +37,21 @@ async function setup(t) {
   return { dir, h, provider, id };
 }
 
-test('清单只有 git/source@1，定义合乎格式与命名空间，spec 有登记名，拒绝多余字段，流 transport 归权限组 fetch，只给预览渠道', () => {
+test('清单有 git/source@1 与 git/registry@1，定义合乎格式与命名空间，登记处的操作归会话可用的权限组 manage，spec 有登记名，拒绝多余字段，流 transport 归权限组 fetch，只给预览渠道', () => {
   const dir = fileURLToPath(new URL('../../../plugins/git/', import.meta.url));
   assert.equal(manifestProblem(manifest, dir), null);
   assert.equal(ownedProtocolsProblem(manifest), null);
   for (const definition of manifest.contributes.protocols) assert.equal(definitionProblem(definition, { namespace: 'git', where: definition.name }), null);
-  assert.deepEqual(manifest.contributes.protocols.map(definition => definition.name), [SOURCE]);
-  assert.deepEqual(manifest.contributes.protocolImplementations, [SOURCE]);
+  assert.deepEqual(manifest.contributes.protocols.map(definition => definition.name), [SOURCE, REGISTRY]);
+  assert.deepEqual(manifest.contributes.protocolImplementations, [SOURCE, REGISTRY]);
   assert.deepEqual(manifest.coda, { channels: ['preview'] });
   const [{ streams, permissions }] = manifest.contributes.protocols;
   assert.deepEqual(Object.entries(streams).map(([name, { shape, subprotocol, input }]) => ({ name, shape, subprotocol, input })),
     [{ name: 'transport', shape: 'http', subprotocol: 'git-smart-http/2', input: { type: 'object', additionalProperties: false } }]);
   assert.deepEqual(permissions, { fetch: { title: '读取 Git 源和它的代码', read: true, streams: ['transport'] } });
-  assert.equal(manifest.engines.coda, 14);
+  assert.deepEqual(manifest.contributes.protocols[1].permissions,
+    { manage: { title: '让这台机器的会话登记、查看、撤下这台机器上的 Git 源', sessions: true, operations: ['register', 'get', 'delete'] } });
+  assert.equal(manifest.engines.coda, 66);
   const valid = spec => pointProblem(manifest.contributes.protocols[0].spec, spec, 'spec') === null;
   assert.equal(valid({ name: 'repo', path: '/tmp/repo' }), true);
   assert.equal(valid({ path: '/tmp/repo' }), false);
@@ -112,6 +115,32 @@ test('管理接口按名字、仅接受本机身份，更新整份 spec 并保�
   assert.deepEqual(await request(h, `/repos/${id}/info/refs?service=git-upload-pack`, {}, { method: 'GET' }), { code: 404, value: { error: { message: '未知管理路径' } } });
   assert.deepEqual(await request(h, '/sources/source', {}, { method: 'PUT' }), { code: 405, value: { error: { message: '需要 GET 或 POST' } } });
   assert.deepEqual(await request(h, '/sources/source', { spec: { path: 'x'.repeat(65536) } }), { code: 413, value: { error: { message: '请求体过大' } } });
+});
+
+test('本机的会话经登记处 git/registry@1 登记、读、撤下源；别台、访客、没有调用方的一律 forbidden，什么也不改', async t => {
+  const dir = await fixture(t), h = host(t, join(dir, '.git', 'coda-state'));
+  const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
+  const [registry] = await h.served.coda.list(REGISTRY, { scope: 'local' }), record = { kind: REGISTRY, id: registry.id };
+  assert.deepEqual([registry.owner, registry.spec], [TEST_OWNER, { name: 'Git 源' }]);
+  const session = { machine: TEST_OWNER, parent: { kind: 'coda/thread@1', id: 'thread' } };
+  const call = (operation, input, caller = session) => h.served.call(record, operation, input, { caller });
+  for (const caller of [{ ...session, machine: 'other' }, { ...session, principal: { subject: 'guest', owner: false, grant: 'g', project: 'p' } }, null])
+    for (const [operation, input] of [['register', { name: 'source', path: dir }], ['get', { name: 'source' }], ['delete', { name: 'source' }]])
+      await assert.rejects(call(operation, input, caller), { code: 'forbidden', effects: 'none' });
+  assert.equal(h.objects.size, 0);
+
+  const id = h.id('source');
+  assert.deepEqual(await call('register', { name: 'source', path: dir }, { ...session, principal: { subject: 'me', owner: true } }), { kind: SOURCE, id });
+  assert.deepEqual(get(h, id).spec, { path: dir, name: 'source' }); assert.equal(get(h, id).status.ready, true);
+  assert.deepEqual(await call('get', { name: 'source' }), { id, key: 'source', spec: { path: dir, name: 'source' }, status: get(h, id).status });
+  // The same logic as the service's: the HTTP entrance reads what the operation registered.
+  assert.equal((await request(h, '/sources/source', {}, { method: 'GET' })).value.id, id);
+  await assert.rejects(call('register', { name: 'source', path: join(dir, 'missing') }));
+  assert.equal(get(h, id).spec.path, dir);
+  assert.deepEqual(await call('delete', { name: 'source' }), { kind: SOURCE, id });
+  assert.equal(get(h, id), undefined); assert.equal(await provider.lookup(id), null);
+  await assert.rejects(call('get', { name: 'source' }), { code: 'not_found', effects: 'none' });
+  await assert.rejects(call('delete', { name: 'source' }), { code: 'not_found', effects: 'none' });
 });
 
 test('同名的两个首次登记同时到达，只有一条记录', async t => {
