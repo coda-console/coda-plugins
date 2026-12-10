@@ -8,6 +8,8 @@ const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback } = process.en
 if (!directory || !callback) throw new Error('缺少 Core 隔离运行时环境');
 const stop = new AbortController(), { signal } = stop;
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
+// What its own stop (a signal it was sent) cuts short, as it starts or later, ends it as asked; anything else is reported.
+const stopped = error => { if (!signal.aborted || error?.name !== 'AbortError') throw error; };
 const native = await openRun({
   directory, stop, signal, core: true, executable: () => agyTool(),
   async forward(payload, requestSignal) {
@@ -17,7 +19,7 @@ const native = await openRun({
     });
     return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() };
   },
-});
+}).catch(stopped);
 async function emit(message) {
   if (!process.stdout.write(JSON.stringify(message) + '\n')) await once(process.stdout, 'drain', { signal });
 }
@@ -27,12 +29,14 @@ const input = async () => {
     catch (error) {
       if (!error.rpcCode) throw error;
       if (Object.hasOwn(message, 'id'))
-        await emit({ jsonrpc: '2.0', id: message.id, error: { code: error.rpcCode, message: error.message } });
+        await emit({ jsonrpc: '2.0', id: message.id, error: { code: error.rpcCode, message: error.message, ...(error.failure ? { data: error.failure } : {}) } });
     }
   }
 };
-try {
+if (native) try {
   await Promise.race([input(), (async () => { for await (const message of native.output) await emit(message); })()]);
+} catch (error) {
+  stopped(error);
 } finally {
   stop.abort();
   process.stdin.destroy();
