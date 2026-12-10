@@ -543,3 +543,52 @@ test('legacy isolated holder bridge runs actual agy and returns the project work
     topology: 'real sandboxed agy and MCP shim; Core/Friends in one process; in-memory host and Accord',
     accordExchanges: b.opened.length, turn: metrics[0] }));
 });
+
+// 首份目录算好、网关记录写进去之前，合法的 catalog 查询答不上（service_unavailable），不把空表当成这一版的目录；
+// 非法调用仍先按认证拒绝。不依赖 Core 57：借用端 D 的好友 B 发来一份旧版定向目录，D 的网关读 Accord 时卡住首次 refresh。
+async function catalogRig(t, { offered = true } = {}) {
+  const net = network();
+  if (offered) {
+    const offer = { v: 1, target: PRIMARY, agent: 'antigravity', title: 'Antigravity', models: [], defaultModel: '', efforts: [], isolated: true };
+    const built = agentsRecord({ holder: B, grantee: D, bridge: AGY,
+      agents: [{ grant: PARTICIPANT, spec: { agent: 'antigravity', plugin: 'antigravity', title: 'Antigravity', friendMcp: true, isolatedRuntime: offer } }] });
+    net.records.push({ author: B, kind: built.kind, id: built.id, version: 1, body: built.body, audience: built.audience });
+  }
+  const accord = accordOf(net, D, [friendOf(B, { node: 'node:nb' })]);
+  const host = createMockCoda({ plugin: { id: 'friends', state: null, protocols: manifest.contributes.protocols } });
+  const coda = { ...host.coda, get: async ref => (ref.kind === ACCORD ? accord.get() : host.coda.get(ref)), query: accord.query, call: accord.call,
+    watch: async (kind, listener, options) => (kind === ACCORD ? accord.watch(kind, listener) : host.coda.watch(kind, listener, options)) };
+  const gw = createGateway(coda, null);
+  await gw.start();
+  let release;
+  const first = new Promise(resolve => { release = resolve; });
+  const gateway = createAgentGateway({ ...coda, get: async ref => { await first; return coda.get(ref); } },
+    { pages: gw.pages, log: () => {}, timers: { setInterval: () => 1, clearInterval() {} } });
+  t.after(async () => { gateway.stop(); gw.stop(); await host.close(); });
+  const started = gateway.start();
+  await new Promise(resolve => setImmediate(resolve));
+  const catalog = caller => host.call({ kind: RUNTIME_GATEWAY, id: NOWHERE }, 'catalog', {}, { caller });
+  return { release, started, catalog };
+}
+const remoteCore = { core: true, machine: 'core-machine' };
+
+test('catalog answers service_unavailable to an authenticated query until the first directory is published, then the targets', async t => {
+  const { release, started, catalog } = await catalogRig(t);
+  await assert.rejects(catalog(remoteCore), { code: 'service_unavailable', effects: 'none' }, '还没算好时不能答空表');
+  await assert.rejects(catalog({ ...remoteCore, parent: { kind: RUNTIME_GATEWAY, id: NOWHERE } }), { code: 'service_unavailable', effects: 'none' });
+  await assert.rejects(catalog({ machine: 'core-machine' }), { code: 'forbidden' }, '未就绪时非法调用仍是认证拒绝');
+  await assert.rejects(catalog({ ...remoteCore, extra: true }), { code: 'forbidden' });
+  release();
+  await started;
+  const { targets } = await catalog(remoteCore);
+  assert.deepEqual(targets.map(one => one.id), [targetId(B, `${PARTICIPANT}\0${PRIMARY}`)]);
+  await assert.rejects(catalog({ machine: 'core-machine' }), { code: 'forbidden' });
+});
+
+test('catalog answers an empty list once the directory is published and there really are no targets', async t => {
+  const { release, started, catalog } = await catalogRig(t, { offered: false });
+  await assert.rejects(catalog(remoteCore), { code: 'service_unavailable', effects: 'none' });
+  release();
+  await started;
+  assert.deepEqual(await catalog(remoteCore), { targets: [] });
+});
