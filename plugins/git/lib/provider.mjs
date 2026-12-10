@@ -1,7 +1,7 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { SOURCE } from './definitions.mjs';
+import { REGISTRY, SOURCE } from './definitions.mjs';
 import { repository } from './git.mjs';
 import { smartHTTP, pathOf, readBody, reply } from './http.mjs';
 
@@ -30,6 +30,26 @@ export class GitProvider {
     await Promise.all([...this.sources.keys()].map(name => this.reconcile(name)));
     this.served.push(await this.coda.stream(SOURCE, 'transport', this.http));
     this.served.push(await this.coda.serve('repository', (request, { caller }) => this.manage(request, caller)));
+    // The registry's operations are the sessions' tools; `owner` is this machine, as a call's `caller.machine` says it.
+    this.machine = (await this.coda.put({ kind: REGISTRY, key: 'local' }, { spec: { name: 'Git 源' } })).owner;
+    for (const [operation, action] of [['register', undefined], ['delete', 'delete']])
+      this.served.push(await this.coda.handle(REGISTRY, operation, ({ name, path }, { caller }) => {
+        this.local(caller);
+        return this.turn(name, action, { spec: { path } }).then(id => ({ kind: SOURCE, id }), error => {
+          throw error.status === 404 ? this.coda.error('not_found', error.message, { effects: 'none' }) : error;
+        });
+      }));
+    this.served.push(await this.coda.handle(REGISTRY, 'get', async ({ name }, { caller }) => {
+      this.local(caller);
+      const source = await this.read(name);
+      if (!source) throw this.coda.error('not_found', '对象不存在', { effects: 'none' });
+      return { id: source.id, key: name, spec: source.spec, status: source.status ?? {} };
+    }));
+  }
+  // As the service's `caller.local`: a session of this machine's, not a guest's, nor a plugin's.
+  local(caller) {
+    if (caller?.machine !== this.machine || caller.principal?.owner === false || caller.plugin)
+      throw this.coda.error('forbidden', '管理 Git 源仅限本机的会话', { effects: 'none' });
   }
   // Written in one step so that no other write of the file interleaves with it. What is saved is the next state: it is
   // `this.sources` only once the file has it.
@@ -80,16 +100,24 @@ export class GitProvider {
     const [, name, action] = match;
     try {
       if (request.method === 'GET' && !action) {
-        const source = this.sources.get(name);
+        const source = await this.read(name);
         return reply(source ? 200 : 404, source ? { id: source.id, key: name, spec: source.spec, status: source.status } : { error: '对象不存在' });
       }
       if (request.method !== 'POST') return reply(405, { error: '需要 GET 或 POST' });
       const data = JSON.parse((await readBody(request, 65536)).toString() || '{}');
-      // Registrations and deletions take turns, each reading the sources when its turn comes.
-      const turn = this.managing.then(() => this.change(name, action, data));
-      this.managing = turn.catch(() => {});
-      return reply(200, { kind: SOURCE, id: await turn });
+      return reply(200, { kind: SOURCE, id: await this.turn(name, action, data) });
     } catch (error) { return reply(error.status ?? 400, { error: error.message }); }
+  }
+  // What the registrations and deletions settled: read once none is under way, never a state a refused `replace` takes back.
+  async read(name) {
+    for (let settled; settled !== this.managing;) await (settled = this.managing);
+    return this.sources.get(name);
+  }
+  // Registrations and deletions take turns, each reading the sources when its turn comes.
+  turn(name, action, data) {
+    const turn = this.managing.then(() => this.change(name, action, data));
+    this.managing = turn.catch(() => {});
+    return turn;
   }
   // The file first, then the host's records. A `replace` the host refuses leaves nothing changed: the file and the sources are
   // back as they were. Once it is accepted the change stays, whatever a later `put` does.
@@ -111,7 +139,7 @@ export class GitProvider {
     }
     // The registration alone is checked, every time (the same spec included: a source that failed, its repository mended, is
     // ready again). No other source is: each one's own request or `start()` does that.
-    await this.reconcile(name);
+    try { await this.reconcile(name); } catch (error) { throw this.coda.error('partially_registered', error.message, { effects: 'some' }); }
     return this.sources.get(name).id;
   }
   async stop() {

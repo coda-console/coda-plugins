@@ -4,7 +4,7 @@
   "displayName": "Git 源",
   "description": "登记本机 Git 源，提供只读 smart HTTP",
   "icon": { "symbol": "arrow.triangle.branch", "color": "orange" },
-  "version": "0.9.1",
+  "version": "0.10.0",
   "coda": { "channels": ["preview"] },
   "categories": ["机器与资源"],
   "type": "module",
@@ -47,12 +47,66 @@
         "permissions": {
           "fetch": { "title": "读取 Git 源和它的代码", "read": true, "streams": ["transport"] }
         }
+      },
+      {
+        "name": "git/registry@1",
+        "title": "Git 源登记",
+        "description": "每台机器一条：会话经它在这台机器上登记、查看、撤下 Git 源，只限这台机器自己的会话。",
+        "spec": {
+          "type": "object",
+          "properties": { "name": { "type": "string", "minLength": 1, "title": "名称" } },
+          "required": ["name"],
+          "additionalProperties": false
+        },
+        "status": { "type": "object", "properties": {}, "additionalProperties": false },
+        "resource": { "columns": ["name"], "symbol": "arrow.triangle.branch" },
+        "operations": {
+          "register": {
+            "description": "登记或更新本机的 Git 源：path 是工作副本根目录或裸仓库的绝对路径。登记后核对一次，回 git/source@1 的记录 ID（同名再登记 ID 不变）；等那条记录的 status.ready 再用 status.url 取。路径改指另一仓库时须先 delete 再登记。",
+            "input": {
+              "type": "object",
+              "properties": { "name": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,100}$", "description": "源的登记名：字母、数字、_、-，1–100 个字符。" }, "path": { "type": "string", "minLength": 1, "description": "工作副本根目录或裸仓库的本机绝对路径。" } },
+              "required": ["name", "path"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": { "kind": { "const": "git/source@1" }, "id": { "type": "string" } },
+              "required": ["kind", "id"],
+              "additionalProperties": false
+            }
+          },
+          "get": {
+            "description": "读本机一个 Git 源：记录 ID、spec 与 status（ready、url，失败时 reason）。",
+            "safe": true,
+            "input": { "type": "object", "properties": { "name": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,100}$", "description": "源的登记名：字母、数字、_、-，1–100 个字符。" } }, "required": ["name"], "additionalProperties": false },
+            "result": {
+              "type": "object",
+              "properties": { "id": { "type": "string" }, "key": { "type": "string" }, "spec": { "type": "object" }, "status": { "type": "object" } },
+              "required": ["id", "key", "spec", "status"],
+              "additionalProperties": false
+            }
+          },
+          "delete": {
+            "description": "撤下本机的一个 Git 源，回它的记录 ID。",
+            "input": { "type": "object", "properties": { "name": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,100}$", "description": "源的登记名：字母、数字、_、-，1–100 个字符。" } }, "required": ["name"], "additionalProperties": false },
+            "result": {
+              "type": "object",
+              "properties": { "kind": { "const": "git/source@1" }, "id": { "type": "string" } },
+              "required": ["kind", "id"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "manage": { "title": "让这台机器的会话登记、查看、撤下这台机器上的 Git 源", "sessions": true, "operations": ["register", "get", "delete"] }
+        }
       }
     ],
-    "protocolImplementations": ["git/source@1"],
+    "protocolImplementations": ["git/source@1", "git/registry@1"],
     "skills": ["skills/git-source"]
   },
-  "engines": { "node": ">=24", "coda": 14 },
+  "engines": { "node": ">=24", "coda": 66 },
   "license": "MIT",
   "repository": {
     "type": "git",
