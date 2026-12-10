@@ -4,7 +4,7 @@
   "displayName": "Token 消耗榜",
   "description": "看本机的 Token 用量，并和好友比一比（默认向好友分享，可关闭）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.15.0",
+  "version": "0.16.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -52,7 +52,7 @@
           "additionalProperties": false,
           "properties": {
             "record": { "enum": ["usage", "state", "mirror", "prices", "lending"] },
-            "kind": { "enum": ["coda/token-day", "coda/token-today", "coda/token-usage", "coda/token-lending"] },
+            "kind": { "enum": ["coda/token-day", "coda/token-today", "coda/token-lending"] },
             "id": { "type": "string", "minLength": 1, "maxLength": 256 },
             "author": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
             "sourceId": { "type": "string", "pattern": "^[^\\s/]{1,100}$" },
@@ -153,7 +153,7 @@
             },
             {
               "title": "镜像的签名记录",
-              "description": "好友与自己别的设备经好友网关发布的签名记录（coda/token-day、coda/token-today、coda/token-lending、旧版 coda/token-usage）的镜像：author 是签名人，version 是网关给的版本，body 是原样的记录体。",
+              "description": "好友与自己别的设备经好友网关发布的签名记录（coda/token-day、coda/token-today、coda/token-lending）的镜像：author 是签名人，version 是网关给的版本，body 是原样的记录体。",
               "required": ["record", "author", "kind", "id", "version", "body"],
               "properties": {
                 "record": { "const": "mirror" },

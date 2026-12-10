@@ -66,17 +66,6 @@ test('旧来源（retired）一律不要：本机记录里的 legacy，在同一
   assert.equal(inputOf(summary, B), 5, '别人的同名来源 ID 不受影响');
 });
 
-test('某个来源有新版记录时，不读它的旧版 coda/token-usage；只有旧版的好友照旧读', () => {
-  const legacy = (author, source) => mirrorOf(Y, { author, kind: 'coda/token-usage', id: `2026-11-20/${source}`, body: { blocks: { '01:00': { claude: { opus: { input: 11, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1 } } } } } });
-  const summary = summarize([
-    stateOf(X, { author: A, friends: [B, C] }),
-    mirrorToday(Y, B, 'phone', [bucket(DAY + 1000, 50)]), legacy(B, 'phone'),
-    legacy(C, 'old-phone'),
-  ], WINDOW);
-  assert.equal(inputOf(summary, B), 50);
-  assert.equal(inputOf(summary, C), 11);
-});
-
 test('时间窗：今天取曲线，近 7 天曲线盖不到的日子取日归档，不双计', () => {
   const old = bucket(DAY - 3 * 86_400_000 + 36_000_000, 100), recent = bucket(DAY + 3_600_000, 40);
   const records = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [old, recent]), mirrorToday(Y, B, 'phone', [old, recent])];
@@ -642,4 +631,11 @@ test('消耗榜：本人行带 allLocal——有仅镜像的远端设备时为 f
   assert.deepEqual(local.board.entries.map(entry => [entry.self, entry.allLocal]).sort(), [[false, undefined], [true, true]]);
   const mirrored = summarize([stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }), mirrorToday(X, A, 'tablet', [bucket(DAY + 2000, 7)])], WINDOW);
   assert.equal(mirrored.board.entries.find(entry => entry.self).allLocal, false);
+});
+
+test('消耗榜：同作者另一台留下的 0.1.0 旧镜像（coda/token-usage）不再参与，allLocal 只按新版记录算', () => {
+  const legacy = mirrorOf(X, { author: A, kind: 'coda/token-usage', id: '2026-11-20/old-phone', body: { blocks: { '01:00': { claude: { opus: { input: 11, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1 } } } } } });
+  const summary = summarize([stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }), legacy], WINDOW);
+  const self = summary.board.entries.find(entry => entry.self);
+  assert.deepEqual([self.allLocal, self.input], [true, 10]);
 });

@@ -12,7 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { pointProblem } from '@coda-console/protocol/validate';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 import { recordId, validKey } from '../records.mjs';
-import { SOURCE } from '../../../plugins/git/lib/definitions.mjs';
+import { REGISTRY, SOURCE } from '../../../plugins/git/lib/definitions.mjs';
 const exec = promisify(execFile);
 const manifest = JSON.parse(readFileSync(new URL('../../../plugins/git/package.json', import.meta.url), 'utf8'));
 export const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
@@ -71,8 +71,8 @@ export async function gateway(t, host, { caller } = {}) {
 // The plugin's reconciliation runs against the synchronized host API and real Git. Storage/transport belong
 // to Coda's tests; this fixture keeps the records of the interface (`put`, `delete`, `replace` by the plugin's key, the ID
 // the host's, derived from it), whole as a plugin writes them. A `replace` without a status keeps the one held. `seed` puts a
-// record there as an earlier version left it, without a key. The stream and the service it registers are the
-// in-memory `coda`'s (`served`).
+// record there as an earlier version left it, without a key. The stream, the service and the operations it registers, and the
+// registry's record (owned by `TEST_OWNER`), are the in-memory `coda`'s (`served`).
 export function host(t, state) {
   const definitions = new Map(manifest.contributes.protocols.map(definition => [definition.name, definition])), objects = new Map(), plugin = 'git';
   let version = 0;
@@ -88,7 +88,11 @@ export function host(t, state) {
       objects.set(at, { kind, id, key, spec: value.spec, status, labels: null, version: String(++version) });
     return entry(objects.get(at));
   };
-  const put = async ({ kind, key, ...rest }, value) => { assert.deepEqual(rest, {}); check(kind, key, value); return write(kind, key, value); };
+  const put = async ({ kind, key, ...rest }, value) => {
+    assert.deepEqual(rest, {});
+    if (kind === REGISTRY) return served.coda.put({ kind, key }, value);
+    check(kind, key, value); return write(kind, key, value);
+  };
   const remove = async ({ kind, key, ...rest }) => {
     assert.deepEqual(rest, {}); assert.ok(validKey(key), `key ${key}`);
     objects.delete(`${kind}/${recordId(plugin, kind, key)}`);
@@ -101,6 +105,7 @@ export function host(t, state) {
   };
   const seed = (kind, id, value) => objects.set(`${kind}/${id}`, { kind, id, spec: value.spec, status: value.status ?? {}, labels: null, version: String(++version) });
   const served = testHost(t, state);
-  const coda = { plugin: { id: plugin, state }, put, delete: remove, replace, serve: served.coda.serve, stream: served.coda.stream };
+  const coda = { plugin: { id: plugin, state }, put, delete: remove, replace, serve: served.coda.serve, stream: served.coda.stream,
+    handle: served.coda.handle, error: served.coda.error };
   return { coda, served, objects, seed, id: name => recordId(plugin, SOURCE, name) };
 }

@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
-  DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
+  DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
 } from './lib/usage.mjs';
 import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
@@ -45,7 +45,7 @@ const ARCHIVE_DAYS = 32;   // 归档从 32 天前所在的月初起，盖住「�
 const MAX_PAGES = 50;
 const MAX_EXECUTION_PAGES = 4000;   // 借用执行记录一页 50 条，最多读二十万条；再多就标没读全
 const SOURCE_ID = /^[^\s/]{1,100}$/;
-const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, LENDING_SYNC_KIND, USAGE_RECORD_KIND];
+const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, LENDING_SYNC_KIND];
 const lendingKey = id => `${LENDING_SYNC_KIND}\0${id}`;
 const message = e => String(e?.message ?? e).slice(0, 200);
 // 找不到网关的几种错：没装、没权限、服务还没就绪。
@@ -55,12 +55,10 @@ const STATE_ORDER = ['error', 'no_identity', 'needs_cert', 'paused', 'queued', '
 const worst = states => STATE_ORDER.find(one => states.includes(one));
 // 本机已发记录的索引键带上作者：只用来知道要撤回哪些 ID，换了作者不会拿旧作者的 ID 去撤新作者的记录。
 const publishedKey = (author, kind, id) => `${author}:${kind}:${id}`;
-// 没有作者前缀的旧键：0.1.0 落盘的是 coda/token-usage 的记录 ID（`<UTC 日期>/<sourceId>`），也认 `<kind>:<id>`。
-const OLD_USAGE_KEY = /^\d{4}-\d{2}-\d{2}\/[^\s/]{1,100}$/;
+// 没有作者前缀的旧键：`<kind>:<id>`。
 function oldKey(key) {
   const kind = SHARED_KINDS.find(candidate => key.startsWith(`${candidate}:`));
-  if (kind) return { kind, id: key.slice(kind.length + 1) };
-  return OLD_USAGE_KEY.test(key) ? { kind: USAGE_RECORD_KIND, id: key } : null;
+  return kind ? { kind, id: key.slice(kind.length + 1) } : null;
 }
 // published.json 的键 key 若是 author 名下 kind 的记录（或没有作者前缀的旧键），它的记录 ID；否则 null。
 function recordIdOf(key, author, kind) {
@@ -271,7 +269,7 @@ class Board {
     try {
       for (const { spec } of await this.coda.list(KIND, { scope: 'local' })) {
         if (spec.record === 'usage') this.local.set(`${spec.kind}\0${spec.id}`, spec);
-        else if (spec.record === 'mirror') this.mirror.set(`${spec.author}\0${spec.kind}`, [...this.mirror.get(`${spec.author}\0${spec.kind}`) ?? [], spec]);
+        else if (spec.record === 'mirror' && SHARED_KINDS.includes(spec.kind)) this.mirror.set(`${spec.author}\0${spec.kind}`, [...this.mirror.get(`${spec.author}\0${spec.kind}`) ?? [], spec]);
         else if (spec.record === 'state') this.friends = spec.friends;
         else if (spec.record === 'lending') this.lending.push(spec.body);
       }
@@ -615,7 +613,7 @@ class Board {
         for (const record of read.records) if (owned(record.id) && !emptyBody(record.body)) ids.add(record.id);
       }
       for (const item of (await this.coda.query(gateway.ref, 'outbox', { kind })).items ?? []) if (item.desired === 'publish' && owned(item.id)) ids.add(item.id);
-      // 本机记着发过的，即使远端这次没查到（落在截断页外、还在网关队列里）也按记着的 ID 撤；键有带作者的，也有 0.1.0 没有作者前缀的。
+      // 本机记着发过的，即使远端这次没查到（落在截断页外、还在网关队列里）也按记着的 ID 撤；键有带作者的，也有没有作者前缀的旧键。
       const keysOf = new Map();
       for (const key of this.published.keys()) {
         const id = recordIdOf(key, author, kind);

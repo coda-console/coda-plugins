@@ -1,6 +1,8 @@
 # Git 源
 
-`@coda-console/git` 提供本机 Git 源登记和只读 Git smart HTTP。需要系统 Git（支持 protocol v2、`--path-format=absolute`）及 API Level 14 的 Coda。不接收机器 ID、机器列表或空间配置，不依赖 host，不改变执行／部署准入。
+`@coda-console/git` 提供本机 Git 源登记和只读 Git smart HTTP。需要系统 Git（支持 protocol v2、`--path-format=absolute`）及 API Level 66 的 Coda。不接收机器 ID、机器列表或空间配置，不依赖 host，不改变执行／部署准入。
+
+0.10.0：本机的源改由会话工具管理。新协议 `git/registry@1`（「Git 源登记」）每台一条记录，操作 `register`、`get`、`delete` 归会话可用的权限组 `manage`，会话里是工具 `git_registry_register`、`git_registry_get`、`git_registry_delete`；只接受这台机器自己的、不是访客的会话（`caller.machine` 是这台，`caller.principal.owner` 不是 `false`，不带 `caller.plugin`：本机插件也不行），与原管理入口的 `caller.local` 同一个意思。Skill 不再引导 Agent 直接请求服务 `repository`；服务本身与它的行为不变。`engines.coda` 升到 66（读 `caller.principal`）。
 
 0.9.0（接口破坏性变更）：取源码改走记录的流。`git/source@1` 加流 `transport`（`http` 形状，子协议 `git-smart-http/2`）和权限组 `fetch`（「读取 Git 源和它的代码」）；`status.url` 换成 `/v1/records/git%2Fsource%401/<记录 ID>/streams/transport`，在哪台都用本机 Coda 后端的这个相对地址，跨机由记录的流按目录找到持有端。服务 `repository` 只留本机的管理入口（地址不变），不再有 `/repos/<记录 ID>`。谁能读由 Coda 判，插件不再另判。已登记的源不用重新登记：启动时逐个重新核对，`status.url` 随之换新。需要 API Level 14 的 Coda（coda#2966）。
 
@@ -28,18 +30,17 @@
 
 源的名字使用 1–100 个字母、数字、`_`、`-`，管理入口按名字；名字就是记录的 key。插件只按 `sources.json` 里的名字认源；记录 ID 由宿主从名字派生，插件从 `replace` 的返回取回，只留在内存，不写进文件。源首次可用时会在 `sources.json` 里持久固定（随源记；源删除时一并撤销，同名再登记是新的源，ID 不变，重新固定）解析后的工作副本、Git 目录及公共目录。符号链接改指另一仓库时，源变为不可用，重启也不会自动接管新仓库；须删除源后重新登记。
 
-只有 provider 可创建源。本机调用方用 HTTP 调服务 `repository` 的管理入口（JSON，64 KiB 上限）；入口只接受可信 `caller.local === true`，设备和后端身份不能提交路径。不要直接用另一个插件的 `coda.put` 创建本插件对象。
+只有 provider 可创建源。会话经登记处 `git/registry@1` 的操作管理（会话工具，不写 `target` 就是本机这台的登记处）；只接受这台机器自己的、不是访客的会话，别台、访客、插件、设备和后端身份不能提交路径，一律 `forbidden`（`effects: none`）。不要直接用另一个插件的 `coda.put` 创建本插件对象。
 
-```http
-POST /v1/plugins/git/services/repository/sources/project
-Content-Type: application/json
+| 工具 | 输入 | 回答 |
+| --- | --- | --- |
+| `git_registry_register` | `name`、`path` | `{ kind, id }` |
+| `git_registry_get` | `name` | `{ id, key, spec, status }` |
+| `git_registry_delete` | `name` | `{ kind, id }` |
 
-{ "spec": { "path": "/absolute/repository" } }
-```
+登记成功回的是 `{ kind, id }`，`id` 是宿主给的记录 ID，此时已核对过一次，等 status.ready 再 fetch。`get` 读已落定的 `{ id, key, spec, status }`（`key` 即名字；有登记、撤下正在进行时等它定案再读，管理入口的 GET 同此），没有这个源是 `not_found`。修改用同名再 `register`，只取 `path`；每次登记都重新核对，状态失败后先修正原因再登记同一路径即可。登记只核对这一个源，别的源不顺带重核。核对出的 status 写进宿主时被拒（`put` 失败），登记报错（`effects: some`：源已登记）；首次登记的记录这时还没有 status，更新已有的源时宿主上留着旧的 status；重试同一个登记，或插件重启（启动时全部源重新核对）后补上。
 
-创建成功回的是 `{ kind, id }`，`id` 是宿主给的记录 ID，此时已核对过一次，等 status.ready 再 fetch。GET `…/sources/<名字>` 读 `{ id, key, spec, status }`（`key` 即名字）。修改用同一路径 POST `{ spec }`，spec 只取 `path`；每次登记都重新核对，状态失败后先修正原因再登记同一路径即可。登记只核对这一个源，别的源不顺带重核。核对出的 status 写进宿主时被拒（`put` 失败），登记报错；首次登记的记录这时还没有 status，更新已有的源时宿主上留着旧的 status；重试同一个登记，或插件重启（启动时全部源重新核对）后补上。
-
-POST `…/sources/<名字>/delete` 撤下源。源在空间里都看得到（记录不再有「只在本机」一说）；spec 里是本机路径。调用方不往本插件传机器参数。
+`delete` 撤下源，没有这个源是 `not_found`。源在空间里都看得到（记录不再有「只在本机」一说）；spec 里是本机路径。调用方不往本插件传机器参数。
 
 ## 只读 smart HTTP
 
@@ -68,4 +69,4 @@ coda plugin check plugins/git            # 默认只读静态校验：清单、�
 coda plugin check plugins/git --module   # 另试跑模块的 activate / deactivate
 ```
 
-真实 Coda 插件宿主与跨机取源码不能用脚本测试替代，装上后在真机验。新包首发依照仓库根 README「npm 发布」：维护者 `npm login` 后执行 bootstrap 配置信任，再由 main 的 `publish.yml` 发布 `0.2.0`。本步骤不修改 Coda 的版本钉选或默认安装。
+登记处的操作在测试里经测试宿主的 `call` 带 `caller` 调。真实 Coda 插件宿主、会话工具与跨机取源码不能用脚本测试替代，装上后在真机验。新包首发依照仓库根 README「npm 发布」：维护者 `npm login` 后执行 bootstrap 配置信任，再由 main 的 `publish.yml` 发布 `0.2.0`。本步骤不修改 Coda 的版本钉选或默认安装。

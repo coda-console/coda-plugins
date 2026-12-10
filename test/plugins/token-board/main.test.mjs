@@ -40,7 +40,7 @@ const mkdir = t => { const dir = mkdtempSync(join(tmpdir(), 'token-board-')); t.
 const sourceFile = state => JSON.parse(readFileSync(join(state, 'source.json'), 'utf8'));
 const sourceIdOf = state => sourceFile(state).sourceId;
 const monthOf = at => new Date(at).toISOString().slice(0, 7);
-const dayKind = 'coda/token-day', todayKind = 'coda/token-today', usageKind = 'coda/token-usage';
+const dayKind = 'coda/token-day', todayKind = 'coda/token-today';
 const kindsOf = list => list.map(p => p.kind);
 // 把时钟固定在 now：同一个用例里连续同步，曲线窗口不会因为真实时间跨过 :00 / :30 而滚动。
 const freeze = t => { mock.timers.enable({ apis: ['Date'], now }); t.after(() => mock.timers.reset()); };
@@ -313,7 +313,7 @@ test('sourceId 重启后不变；没有状态目录也能激活', async t => {
   deactivate();
 });
 
-test('分享开着：经网关发布月块日归档与 48 小时曲线（只给 kind、id、body），去重在网关，内容变了才有新写入，不再发旧版 coda/token-usage', async t => {
+test('分享开着：经网关发布月块日归档与 48 小时曲线（只给 kind、id、body），去重在网关，内容变了才有新写入', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
   const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(at)] });
@@ -350,7 +350,6 @@ test('分享没开：同步不发布；开启后发布，关闭后只撤回本�
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
   const others = [
-    { author: AUTHOR, kind: usageKind, id: '2026-01-01/other-machine', version: 1, local: false, body: { blocks: { '00:00': { claude: { opus: counts } } } } },
     { author: AUTHOR, kind: dayKind, id: 'other-machine/2026-01', version: 1, local: false, body: buildArchiveBodies([bucket(Date.UTC(2026, 0, 1))])['2026-01'] },
     { author: AUTHOR, kind: todayKind, id: 'other-machine', version: 1, local: false, body: buildTodayBody([bucket(at)], { now }) },
   ];
@@ -675,7 +674,6 @@ test('从随机 UUID 换成机器 ID：同一台机器的旧记录不被当成�
   writeFileSync(join(state, 'source.json'), JSON.stringify({ sourceId: old }));
   const mine = bucket(at), tablet = bucket(at, { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0, turns: 5, reportedTurns: 5 });
   const records = [
-    { author: AUTHOR, kind: usageKind, id: `${new Date(at).toISOString().slice(0, 10)}/${old}`, version: 1, local: false, body: { blocks: { [new Date(at).toISOString().slice(11, 16)]: { claude: { opus: counts } } } } },
     { author: AUTHOR, kind: dayKind, id: `${old}/${monthOf(at)}`, version: 1, local: false, body: buildArchiveBodies([mine])[monthOf(at)] },
     { author: AUTHOR, kind: todayKind, id: old, version: 1, local: false, body: buildTodayBody([mine], { now }) },
     { author: AUTHOR, kind: dayKind, id: `tablet/${monthOf(at)}`, version: 1, local: false, body: buildArchiveBodies([tablet])[monthOf(at)] },
@@ -686,13 +684,13 @@ test('从随机 UUID 换成机器 ID：同一台机器的旧记录不被当成�
   activate(host.coda);
   const page = await openAndSync(host);
   assert.deepEqual(sourceFile(state), { source: 'machine', sourceId: 'machine-1', legacy: [old] });
-  assert.deepEqual(host.mirrored().map(spec => [spec.kind, spec.id]).sort(), [[dayKind, `tablet/${monthOf(at)}`], [todayKind, 'tablet']].sort(), '镜像里没有本机的，也没有旧 UUID 的三种旧记录，只有兄弟机器的');
+  assert.deepEqual(host.mirrored().map(spec => [spec.kind, spec.id]).sort(), [[dayKind, `tablet/${monthOf(at)}`], [todayKind, 'tablet']].sort(), '镜像里没有本机的，也没有旧 UUID 的旧记录，只有兄弟机器的');
   const me = host.summary(startOfBucket(now) - 86_400_000, now + 1).board.entries.find(entry => entry.self);
-  assert.equal(me.totalTokens, 116 + 1000, '本机一次 + 兄弟机器，不含旧 UUID 的三种旧记录');
+  assert.equal(me.totalTokens, 116 + 1000, '本机一次 + 兄弟机器，不含旧 UUID 的旧记录');
   assert.deepEqual(host.usageRecords().map(spec => spec.sourceId), ['machine-1', 'machine-1']);
   assert.deepEqual(host.usageRecords()[0].legacy, [old], '本机用量记录带着弃用的旧来源 ID');
   assert.deepEqual(host.published.map(p => p.id), [`machine-1/${monthOf(at)}`, 'machine-1']);
-  assert.deepEqual(retracts(host).sort(), [[dayKind, `${old}/${monthOf(at)}`], [todayKind, old], [usageKind, records[0].id]].sort());
+  assert.deepEqual(retracts(host).sort(), [[dayKind, `${old}/${monthOf(at)}`], [todayKind, old]].sort());
   assert.ok(!retracts(host).some(([, id]) => id.includes('tablet')));
   assert.equal(page.last('status').syncState, 'synced');
   // 撤回过的不再撤。
@@ -760,43 +758,6 @@ test('旧 UUID 撤回：本机记着发过但远端没查到的也撤；查询�
   assert.ok(Object.keys(indexOf(state)).length > 0, '没查全：索引留着，不当作已撤回');
 });
 
-test('升级自 0.1.0：published.json 里没有作者前缀的旧键，也能在远端查询被截断时按本机记着的 ID 撤回', async t => {
-  freeze(t);
-  const state = mkdir(t), old = '11111111-2222-3333-4444-555555555555', day = new Date(now).toISOString().slice(0, 10);
-  mkdirSync(state, { recursive: true });
-  writeFileSync(join(state, 'source.json'), JSON.stringify({ sourceId: old }));
-  // 0.1.0 落盘的键就是记录 ID `<UTC 日期>/<uuid>`；再带一条别的机器的，不该被撤。
-  writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${day}/${old}`]: 'x', [`${day}/someone-else`]: 'x' }));
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
-  host.machine = 'machine-1';
-  host.truncate = true;
-  activate(host.coda);
-  const page = await openAndSync(host);
-  assert.deepEqual(retracts(host), [[usageKind, `${day}/${old}`]]);
-  const left = Object.keys(indexOf(state));
-  assert.ok(left.includes(`${day}/${old}`), '查询被截断，整轮没完成：索引原样留着');
-  assert.ok(left.includes(`${day}/someone-else`));
-  // 查全了，整轮完成：才移除。
-  host.truncate = false;
-  page.tell({ type: 'sync' });
-  await host.settle();
-  assert.ok(!Object.keys(indexOf(state)).includes(`${day}/${old}`), '整轮撤回确认后才移除');
-  assert.ok(Object.keys(indexOf(state)).includes(`${day}/someone-else`));
-  // 撤回失败时旧键留着，下次再撤。
-  writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${day}/${old}`]: 'x' }));
-  deactivate();
-  const again = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
-  again.truncate = true;
-  again.failWithdraw = true;
-  activate(again.coda);
-  const second = again.open();
-  second.tell({ type: 'hello' });
-  await second.waitFor('status');
-  second.tell({ type: 'withdraw' });
-  await again.settle();
-  assert.ok(Object.keys(indexOf(state)).includes(`${day}/${old}`));
-});
-
 test('兼容 0.2.0 的 published.json（键带作者、值是内容 hash）：只撤回当前作者、本机 sourceId 名下的 ID，别的作者与别的设备不动', async t => {
   freeze(t);
   const state = mkdir(t), other = `ed25519:${'c'.repeat(64)}`;
@@ -821,17 +782,15 @@ test('兼容 0.2.0 的 published.json（键带作者、值是内容 hash）：�
 
 test('多机隔离：同一作者名下本机、other-machine、legacy UUID 的记录并存，撤回只对本机 sourceId 与 legacy 带 id 逐条调用，绝不省略 id，绝不撤 other-machine', async t => {
   freeze(t);
-  const state = mkdir(t), at = startOfBucket(now), old = '11111111-2222-3333-4444-555555555555', month = monthOf(at), day = new Date(at).toISOString().slice(0, 10);
+  const state = mkdir(t), at = startOfBucket(now), old = '11111111-2222-3333-4444-555555555555', month = monthOf(at);
   mkdirSync(state, { recursive: true });
   writeFileSync(join(state, 'source.json'), JSON.stringify({ sourceId: old }));
   const body = buildArchiveBodies([bucket(at)])[month], curve = buildTodayBody([bucket(at)], { now });
   const records = [
     { author: AUTHOR, kind: dayKind, id: `${old}/${month}`, version: 1, local: true, body },
     { author: AUTHOR, kind: todayKind, id: old, version: 1, local: true, body: curve },
-    { author: AUTHOR, kind: usageKind, id: `${day}/${old}`, version: 1, local: true, body: { blocks: { '00:00': { claude: { opus: counts } } } } },
     { author: AUTHOR, kind: dayKind, id: `other-machine/${month}`, version: 1, local: false, body },
     { author: AUTHOR, kind: todayKind, id: 'other-machine', version: 1, local: false, body: curve },
-    { author: AUTHOR, kind: usageKind, id: `${day}/other-machine`, version: 1, local: false, body: { blocks: { '00:00': { claude: { opus: counts } } } } },
     { author: AUTHOR, kind: todayKind, id: 'machine-1x', version: 1, local: false, body: curve },     // 前缀像本机但不是
     { author: FRIEND, kind: todayKind, id: 'machine-1', version: 1, local: false, body: curve },        // 好友的同名 ID 也不是
   ];
@@ -840,13 +799,13 @@ test('多机隔离：同一作者名下本机、other-machine、legacy UUID 的�
   activate(host.coda);
   const page = await openAndSync(host);
   const sync = retracts(host).length;
-  assert.equal(sync, 3, 'legacy 三条在同步里撤了');
+  assert.equal(sync, 2, 'legacy 两条在同步里撤了');
   // 手动撤回：本机新发的两条也撤。
   page.tell({ type: 'withdraw' });
   await host.settle();
   const calls = host.retractCalls;
   assert.ok(calls.every(call => typeof call.id === 'string' && call.id && Object.keys(call).sort().join() === 'id,kind'), '每次都带 id，只有 kind 和 id');
-  assert.deepEqual(retracts(host).map(([, id]) => id).sort(), [`${day}/${old}`, `${old}/${month}`, `machine-1/${month}`, 'machine-1', old].sort());
+  assert.deepEqual(retracts(host).map(([, id]) => id).sort(), [`${old}/${month}`, `machine-1/${month}`, 'machine-1', old].sort());
   assert.ok(!retracts(host).some(([, id]) => id.includes('other-machine') || id === 'machine-1x'));
   const untouched = ['other-machine', 'machine-1x'];
   for (const record of host.records.filter(r => untouched.some(name => r.id.includes(name)) || r.author === FRIEND)) assert.ok(Object.keys(record.body).length > 0, `${record.author.slice(8, 12)} ${record.id} 被误撤`);
@@ -937,10 +896,10 @@ test('读不到身份（没装好友插件）：没有作者可归属，本机�
 
 test('镜像：好友与自己别的设备的记录经网关按作者、按种类翻页读（沿 cursor），不发名片查询；本机自己的不镜像', async t => {
   freeze(t);
-  const state = mkdir(t), at = startOfBucket(now), clock = new Date(at).toISOString().slice(11, 16), day = new Date(at).toISOString().slice(0, 10);
-  const block = { blocks: { [clock]: { codex: { gpt: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0, turns: 4, reportedTurns: 4 } } } } };
+  const state = mkdir(t), at = startOfBucket(now);
+  const curve = buildTodayBody([bucket(at, { agent: 'codex', model: 'gpt', input: 1000, output: 0, cacheRead: 0, cacheWrite: 0, turns: 4, reportedTurns: 4 })], { now });
   const host = fake({ state, usage: [bucket(at)], records: [
-    ...['dev1', 'dev2', 'dev3'].map((dev, i) => ({ author: FRIEND, kind: usageKind, id: `${day}/${dev}`, version: i + 1, local: false, body: block })),
+    ...['dev1', 'dev2', 'dev3'].map((dev, i) => ({ author: FRIEND, kind: todayKind, id: dev, version: i + 1, local: false, body: curve })),
     { author: AUTHOR, kind: dayKind, id: `tablet/${monthOf(at)}`, version: 1, local: false, body: buildArchiveBodies([bucket(at)])[monthOf(at)] },
   ] });
   host.friends = [{ node: 'n1', author: FRIEND, status: 'bound', note: '  备注 小明  ', profileName: '名片里的小明', title: '备注 小明' }];
@@ -949,7 +908,7 @@ test('镜像：好友与自己别的设备的记录经网关按作者、按种�
   await host.boot();
   const sourceId = sourceIdOf(state);
   assert.deepEqual(host.mirrored().map(spec => [spec.author === FRIEND ? 'friend' : 'me', spec.kind, spec.id, spec.version]).sort(),
-    [['friend', usageKind, `${day}/dev1`, 1], ['friend', usageKind, `${day}/dev2`, 2], ['friend', usageKind, `${day}/dev3`, 3], ['me', dayKind, `tablet/${monthOf(at)}`, 1]].sort());
+    [['friend', todayKind, 'dev1', 1], ['friend', todayKind, 'dev2', 2], ['friend', todayKind, 'dev3', 3], ['me', dayKind, `tablet/${monthOf(at)}`, 1]].sort());
   assert.ok(host.mirrored().every(spec => spec.record === 'mirror' && !spec.id.includes(sourceId)));
   const { mine, board } = host.summary(...win());
   assert.equal(mine.totalTokens, 116, '我：只有本机的用量记录');
@@ -961,7 +920,7 @@ test('镜像：好友与自己别的设备的记录经网关按作者、按种�
   const social = host.calls.filter(([kind]) => kind === SOCIAL);
   assert.deepEqual(social.find(([, op]) => op === 'friends')[2], { includePending: false });
   assert.ok(social.every(([, op, input]) => op !== 'records' || input.kind !== 'profile'), '不再查名片');
-  const pages = social.filter(([, op, input]) => op === 'records' && input.kind === usageKind && input.author === FRIEND).map(([, , input]) => input);
+  const pages = social.filter(([, op, input]) => op === 'records' && input.kind === todayKind && input.author === FRIEND).map(([, , input]) => input);
   assert.deepEqual(pages.map(input => input.cursor), [undefined, '1', '2'], '沿 nextCursor 翻页');
   assert.ok(social.every(([, op, input]) => op !== 'records' || input.limit === 200));
   for (const kind of [dayKind, todayKind]) assert.ok(social.some(([, , input]) => input.kind === kind && input.author === FRIEND), kind);

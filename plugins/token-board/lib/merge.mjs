@@ -7,13 +7,13 @@
 // - mirror：好友与自己别的设备的签名记录（kind、id、version、body），各台镜像来的可能是同一条的不同版本；
 // - lending：这台和好友之间的借用（lending.mjs），各台各算各的执行记录，页面合起来按时间窗取。
 // 「我」是各台 usage 的合计（不分作者）。好友榜每个（作者, sourceId）只算一次：有那台本机用量记录的用本机的，否则取各台镜像里
-// （作者, kind, id）版本最大的一条；同一作者下 retired 的旧来源一律不要；窗口的拼法、旧版 coda/token-usage 的取舍都在 aggregateLeaderboard 里。
+// （作者, kind, id）版本最大的一条；同一作者下 retired 的旧来源一律不要；窗口的拼法在 aggregateLeaderboard 里。
 // 已知边界：好友撤回记录后，还没同步到的那台会让旧数多显示一会儿，不处理。
 
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets, USAGE_RECORD_KIND } from './usage.mjs';
+import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, readLendingRecord, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
@@ -68,7 +68,6 @@ function aggregate(records, authors, from, to, bucketOf) {
   return aggregateLeaderboard({
     friends: authors.map(author => ({ author })), from, to, bucketOf,
     dayRecords: records.filter(record => record.kind === DAY_ARCHIVE_KIND), todayRecords: records.filter(record => record.kind === TODAY_CURVE_KIND),
-    legacyUsageRecords: records.filter(record => record.kind === USAGE_RECORD_KIND),
   });
 }
 
@@ -99,7 +98,8 @@ export function summarize(entries, { from, to, prices = {}, range }) {
     const record = entry.spec?.record;
     if (record === 'state') states.push(entry);
     else if (record === 'usage') (entry.spec.kind === LENDING_SYNC_KIND ? lendingUsage : usage).push(entry);
-    else if (record === 'mirror') (entry.spec.kind === LENDING_SYNC_KIND ? lendingMirrors : mirrors).push(entry.spec);
+    else if (record === 'mirror' && entry.spec.kind === LENDING_SYNC_KIND) lendingMirrors.push(entry.spec);
+    else if (record === 'mirror' && [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND].includes(entry.spec.kind)) mirrors.push(entry.spec);
     else if (record === 'lending') { lending.push(entry.spec.body); lendingEntries.push(entry); }
   }
 

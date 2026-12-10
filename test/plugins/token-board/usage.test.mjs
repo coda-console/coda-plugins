@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  BUCKET_MS, DAY_MS, aggregateLeaderboard, canonicalModelName, aggregateTodayCurve, buildArchiveBodies, buildDailyUsageBodies, buildTodayBody, fetchUsageBuckets, filterBucketsByPerson,
+  BUCKET_MS, DAY_MS, aggregateLeaderboard, canonicalModelName, aggregateTodayCurve, buildArchiveBodies, buildTodayBody, fetchUsageBuckets, filterBucketsByPerson,
   LENDING_SYNC_KIND, Tally, isWithdrawn, markSame, modelName, needsSame, ownBuckets, ownedBySource, rangeWindow, readArchiveRecord, readLendingRecord, readTodayRecord, sourceOf, serviceKind, settleTurns, summarizeBuckets, withdrawnBody,
 } from '../../../plugins/token-board/lib/usage.mjs';
 
@@ -73,53 +73,18 @@ test('服务给了重复的桶，按 (start, agent, model) 去重', async () => 
   assert.equal(buckets.length, 2);
 });
 
-test('每日汇总按 UTC 日期分块，跳过空桶，不含多余字段', () => {
-  const bodies = buildDailyUsageBodies([
-    bucket(DAY0 + 3_600_000 + 10 * 60_000),
-    bucket(DAY0 + 3_600_000 + 10 * 60_000, { model: 'sonnet', session: 'secret', cwd: '/home/x' }),
-    bucket(DAY0 + 3_600_000 + 10 * 60_000, { agent: 'codex' }),
-    bucket(DAY0 + 7_200_000, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 }),
-    bucket(DAY0 + DAY_MS + 23 * 3_600_000 + 50 * 60_000),
-  ]);
-  assert.deepEqual(Object.keys(bodies), ['2026-11-01', '2026-11-02']);
-  assert.deepEqual(Object.keys(bodies['2026-11-01'].blocks), ['01:10']);
-  const block = bodies['2026-11-01'].blocks['01:10'];
-  assert.deepEqual(Object.keys(block), ['claude', 'codex']);
-  assert.deepEqual(block.claude.opus, { input: 10, output: 5, cacheRead: 100, cacheWrite: 1, turns: 2, reportedTurns: 2 });
-  assert.deepEqual(Object.keys(block.claude.sonnet).sort(), ['cacheRead', 'cacheWrite', 'input', 'output', 'reportedTurns', 'turns']);
-  assert.deepEqual(Object.keys(bodies['2026-11-02'].blocks), ['23:50']);
-  assert.deepEqual(buildDailyUsageBodies([]), {});
-});
-
-test('同一块同一模型的多条桶相加；模型名 __proto__ 也只是普通键', () => {
-  const bodies = buildDailyUsageBodies([bucket(DAY0, { model: '__proto__' }), bucket(DAY0, { model: '__proto__' })]);
-  const models = bodies['2026-11-01'].blocks['00:00'].claude;
-  assert.equal(Object.getPrototypeOf(models), Object.prototype);
-  assert.equal(Object.hasOwn(models, '__proto__'), true);
-  assert.equal(Object.getOwnPropertyDescriptor(models, '__proto__').value.input, 20);
-});
-
-test('一天太大时合并成按小时，再不行合并成整天一块，且低于 64 KiB', () => {
-  const buckets = [];
-  for (let i = 0; i < 144; i++) for (let m = 0; m < 400; m++) buckets.push(bucket(DAY0 + i * BUCKET_MS, { model: `model-${m}-${'x'.repeat(30)}` }));
-  const body = buildDailyUsageBodies(buckets)['2026-11-01'];
-  assert.ok(Buffer.byteLength(JSON.stringify(body)) < 64 * 1024);
-  assert.ok(Object.keys(body.blocks).length <= 24);
-});
-
-const usageRecord = (author, id, blocks, version = 1) => ({ author, kind: 'coda/token-usage', id, version, body: { blocks }, local: false });
-const counts = (input, output = 0, extra = {}) => ({ input, output, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1, ...extra });
+const archived = (author, sourceId, buckets, month = '2026-11', version = 1) => ({ author, kind: 'coda/token-day', id: `${sourceId}/${month}`, version, body: buildArchiveBodies(buckets)[month], local: false });
+const used = (start, input, over = {}) => bucket(start, { input, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1, ...over });
 const FROM = DAY0, TO = DAY0 + 2 * DAY_MS;
 
 test('好友按作者汇总所有 sourceId 在 [from, to) 内的用量，并按总量排序', () => {
   const { entries } = aggregateLeaderboard({
     selfAuthor: A, selfSourceId: 'me', from: FROM, to: TO, friends: [{ author: B }, { author: C }],
     localBuckets: [bucket(DAY0 + 3_600_000, { input: 100, output: 0, cacheRead: 0, cacheWrite: 0 })],
-    legacyUsageRecords: [
-      usageRecord(B, '2026-11-01/dev1', { '00:00': { claude: { opus: counts(1000, 500) } } }),
-      usageRecord(B, '2026-11-01/dev2', { '12:30': { codex: { gpt: counts(200) } }, '23:59': { codex: { gpt: counts(1) } } }),
-      usageRecord(B, '2026-11-02/dev1', { '00:00': { claude: { opus: counts(50) } } }),
-      usageRecord(B, '2026-10-31/dev1', { '23:50': { claude: { opus: counts(99999) } } }),
+    dayRecords: [
+      archived(B, 'dev1', [used(DAY0, 1000, { output: 500 }), used(DAY0 + DAY_MS, 50)]),
+      archived(B, 'dev2', [used(DAY0 + 12 * 3_600_000 + 30 * 60_000, 200, { agent: 'codex', model: 'gpt' }), used(DAY0 + 23 * 3_600_000 + 50 * 60_000, 1, { agent: 'codex', model: 'gpt' })]),
+      archived(B, 'dev1', [used(DAY0 - BUCKET_MS, 99999)], '2026-10'),
     ],
   });
   assert.deepEqual(entries.map(e => [e.rank, e.author]), [[1, B], [2, A], [3, C]]);
@@ -133,70 +98,20 @@ test('好友按作者汇总所有 sourceId 在 [from, to) 内的用量，并按�
   assert.equal(entries[2].totalTokens, 0);
 });
 
-test('同一条记录只取最新版本', () => {
-  const { entries } = aggregateLeaderboard({
-    selfAuthor: A, selfSourceId: 'me', from: FROM, to: TO, friends: [{ author: B }],
-    legacyUsageRecords: [
-      usageRecord(B, '2026-11-01/d', { '00:00': { claude: { opus: counts(5) } } }, 1),
-      usageRecord(B, '2026-11-01/d', { '00:00': { claude: { opus: counts(7) } } }, 3),
-      usageRecord(B, '2026-11-01/d', { '00:00': { claude: { opus: counts(9) } } }, 2),
-    ],
-  });
-  assert.equal(entries.find(e => e.author === B).input, 7);
-});
-
-test('本机用最新桶，不重复计入自己发布过的记录，但并上同作者的其他 sourceId', () => {
-  const { entries } = aggregateLeaderboard({
-    selfAuthor: A, selfSourceId: 'me', from: FROM, to: TO, friends: [],
-    localBuckets: [bucket(DAY0, { input: 300, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1 })],
-    legacyUsageRecords: [
-      usageRecord(A, '2026-11-01/me', { '00:00': { claude: { opus: counts(250) } } }),   // 自己发布的旧快照：不再计
-      usageRecord(A, '2026-11-01/other-device', { '00:00': { claude: { opus: counts(40) } } }),
-    ],
-  });
-  assert.equal(entries.length, 1);
-  assert.equal(entries[0].self, true);
-  assert.equal(entries[0].input, 340);
-});
-
 test('不认识的作者、非用量记录、范围外的本机桶都不计', () => {
   const { entries } = aggregateLeaderboard({
     selfAuthor: A, selfSourceId: 'me', from: FROM, to: TO, friends: [{ author: B }],
     localBuckets: [bucket(FROM - 1), bucket(TO)],
-    legacyUsageRecords: [
-      usageRecord(C, '2026-11-01/x', { '00:00': { claude: { opus: counts(1e9) } } }),
-      { ...usageRecord(B, '2026-11-01/x', { '00:00': { claude: { opus: counts(1e9) } } }), kind: 'profile' },
-    ],
+    dayRecords: [archived(C, 'x', [used(DAY0, 1e9)]), { ...archived(B, 'x', [used(DAY0, 1e9)]), kind: 'profile' }],
   });
   assert.deepEqual(entries.map(e => e.author).sort(), [A, B]);
   assert.ok(entries.every(e => e.totalTokens === 0));
 });
 
-test('恶意记录体：坏键、负数、小数、超大数、非对象都被丢弃或归零', () => {
-  const evil = {
-    author: B, kind: 'coda/token-usage', id: '2026-11-01/x', version: 1, local: false,
-    body: { blocks: {
-      '25:00': { claude: { opus: counts(1e6) } },
-      'zz': { claude: { opus: counts(1e6) } },
-      '00:00': { claude: { opus: { input: -5, output: 1.5, cacheRead: Number.MAX_SAFE_INTEGER + 10, cacheWrite: '9', turns: 3, reportedTurns: null }, bad: 5, nested: null }, 'x\u0000y': 'nope', list: [1] },
-      '00:10': 'text',
-    } },
-  };
-  const { entries } = aggregateLeaderboard({ selfAuthor: A, selfSourceId: 'me', from: FROM, to: TO, friends: [{ author: B }],
-    legacyUsageRecords: [evil, { author: B, kind: 'coda/token-usage', id: 'bad-id', version: 1, body: null }, { author: B, kind: 'coda/token-usage', id: '2026-13-45/x', version: 1, body: { blocks: {} } }] });
-  const b = entries.find(e => e.author === B);
-  assert.equal(b.totalTokens, 0);
-  assert.equal(b.turns, 3);
-  assert.ok(b.models.every(m => typeof m.model === 'string' && !/[\u0000-\u001f]/.test(m.model)));
-});
-
 test('排序：总 Token 降序，平局按回合数降序，再按 author 升序', () => {
   const { entries } = aggregateLeaderboard({
     selfAuthor: A, selfSourceId: 'me', from: FROM, to: TO, friends: [{ author: B }, { author: C }],
-    legacyUsageRecords: [
-      usageRecord(B, '2026-11-01/x', { '00:00': { claude: { opus: counts(100, 0, { turns: 1 }) } } }),
-      usageRecord(C, '2026-11-01/x', { '00:00': { claude: { opus: counts(100, 0, { turns: 5 }) } } }),
-    ],
+    dayRecords: [archived(B, 'x', [used(DAY0, 100, { turns: 1 })]), archived(C, 'x', [used(DAY0, 100, { turns: 5 })])],
     localBuckets: [bucket(DAY0, { input: 100, output: 0, cacheRead: 0, cacheWrite: 0, turns: 5 })],
   });
   assert.deepEqual(entries.map(e => e.author), [A, C, B]);
@@ -342,15 +257,15 @@ test('readTodayRecord：窗口与槽位必须对齐，坏槽位和坏计数丢�
 });
 
 test('撤回用的空记录体与归属判断', () => {
-  for (const kind of ['coda/token-usage', 'coda/token-day', 'coda/token-today']) {
+  for (const kind of ['coda/token-day', 'coda/token-today']) {
     assert.equal(isWithdrawn(kind, withdrawnBody(kind)), true);
     assert.equal(isWithdrawn(kind, { v: 2, days: { x: 1 } }), false);
   }
   assert.equal(readTodayRecord({ id: 'dev', body: withdrawnBody('coda/token-today') }), null);
   assert.deepEqual(readArchiveRecord({ id: 'dev/2026-11', body: withdrawnBody('coda/token-day') }).days, []);
-  assert.deepEqual([ownedBySource('coda/token-usage', '2026-11-01/me', 'me'), ownedBySource('coda/token-usage', '2026-11-01/me2', 'me'), ownedBySource('coda/token-day', 'me/2026-11', 'me'),
+  assert.deepEqual([ownedBySource('coda/token-day', 'me/2026-11', 'me'),
     ownedBySource('coda/token-day', 'me2/2026-11', 'me'), ownedBySource('coda/token-today', 'me', 'me'), ownedBySource('coda/token-today', 'me/x', 'me'), ownedBySource('coda/token-today', 5, 'me')],
-  [true, false, true, false, true, false, false]);
+  [true, false, true, false, false]);
 });
 
 // ——— person 切片 ———
@@ -471,26 +386,9 @@ test('榜单：同根兄弟机器并入「我」，本机 sourceId 与 legacy �
     selfAuthor: A, selfSourceId: 'machine-1', excludedSourceIds: ['old-uuid'], friends: [], from: day, to: instant, localBuckets: mine,
     dayRecords: [dayRec(A, 'machine-1', mine), dayRec(A, 'old-uuid', mine), dayRec(A, 'tablet', [one(day + 1000, 7)])],
     todayRecords: [todayRec(A, 'machine-1', mine, instant), todayRec(A, 'old-uuid', mine, instant), todayRec(A, 'tablet', [one(day + 1000, 7)], instant)],
-    legacyUsageRecords: [usageRecord(A, '2026-11-20/old-uuid', { '01:00': { claude: { opus: counts(100) } } }), usageRecord(A, '2026-11-20/machine-1', { '01:00': { claude: { opus: counts(100) } } })],
   });
   assert.equal(entries[0].input, 107);
   assert.equal(entries[0].turns, 2);
-});
-
-test('榜单：旧版好友只发了 coda/token-usage 时回退读旧记录，新旧共存时只认新版，不双计', () => {
-  const day = Date.UTC(2026, 10, 20), instant = day + 4 * 3_600_000;
-  const legacy = id => usageRecord(B, `2026-11-20/${id}`, { '01:00': { claude: { opus: counts(1000) } } });
-  const args = { selfAuthor: A, selfSourceId: 'me', friends: [{ author: B }], from: day, to: instant };
-  const only = aggregateLeaderboard({ ...args, legacyUsageRecords: [legacy('old-dev')] }).entries.find(e => e.author === B);
-  assert.equal(only.input, 1000);
-  assert.equal(only.shared, true);
-  const buckets = [one(day + 3_600_000, 300)];
-  const both = aggregateLeaderboard({ ...args, legacyUsageRecords: [legacy('new-dev'), legacy('old-dev')], dayRecords: [dayRec(B, 'new-dev', buckets)], todayRecords: [] }).entries.find(e => e.author === B);
-  assert.equal(both.input, 1300, '新版好友的机器 new-dev 只算 300；另一台只发旧版的 old-dev 仍算 1000');
-  const withToday = aggregateLeaderboard({ ...args, legacyUsageRecords: [legacy('new-dev')], todayRecords: [todayRec(B, 'new-dev', buckets, instant)] }).entries.find(e => e.author === B);
-  assert.equal(withToday.input, 300);
-  const withdrawn = aggregateLeaderboard({ ...args, legacyUsageRecords: [legacy('new-dev')], dayRecords: [{ author: B, kind: 'coda/token-day', id: 'new-dev/2026-11', version: 2, body: withdrawnBody('coda/token-day') }] }).entries.find(e => e.author === B);
-  assert.equal(withdrawn.input, 0, '新版记录被撤回成空，旧版残留也不再算');
 });
 
 test('榜单：新版记录同一 (author, id) 只取最新版本；格式不对的记录被丢弃', () => {
@@ -693,15 +591,13 @@ test('新版签名记录：生成后读回得到同样的聚合；不带服务�
   assert.ok(expected.models.some(m => m.model === 'opus' && m.items[0].api === null), '旧标签行还是旧标签');
 });
 
-test('v2 与旧版 coda/token-usage 仍可读：旧记录按旧标签显示', () => {
+test('v2 仍可读：旧记录按旧标签显示', () => {
   const day = Date.UTC(2026, 10, 20), at = day + 3_600_000, args = { selfAuthor: A, selfSourceId: 'me', friends: [{ author: B }], from: day, to: day + DAY_MS };
   const v2 = { author: B, kind: 'coda/token-day', id: 'old-dev/2026-11', version: 1, body: { v: 2, days: { '2026-11-20': { claude: { opus: [10, 5, 100, 1, 2, 2], haiku: [1, 0, 0, 0, 1, 1] } } } } };
   const v2today = { author: B, kind: 'coda/token-today', id: 'old-dev', version: 1, body: { v: 2, slotMs: 1_800_000, windowStart: day, windowEnd: day + DAY_MS, slots: { [at]: { claude: { opus: [20, 0, 0, 0, 1, 1] } } } } };
-  const usage = { author: B, kind: 'coda/token-usage', id: '2026-11-20/legacy-dev', version: 1, body: { blocks: { '01:00': { claude: { sonnet: { input: 7, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1 } } } } } };
   const entry = records => aggregateLeaderboard({ ...args, ...records }).entries.find(e => e.author === B);
   assert.deepEqual(entry({ dayRecords: [v2] }).models.map(m => [m.model, m.input, m.items.map(item => [item.asked, item.api])]), [['opus', 10, [['opus', null]]], ['haiku', 1, [['haiku', null]]]]);
   assert.equal(entry({ todayRecords: [v2today] }).input, 20);
-  assert.deepEqual(entry({ legacyUsageRecords: [usage] }).models.map(m => [m.model, m.input]), [['sonnet', 7]]);
 });
 
 test('新版记录读取：坏行丢掉（旧标签与 asked/served 同用、没有任何名字、计数不合格、接口种类乱写、名字类型或长度不对）；只带服务的行保留', () => {
@@ -933,7 +829,7 @@ test('coda/token-lending：id 规则同月块日归档，撤回留下的 {} 才�
   assert.equal(isWithdrawn(LENDING_SYNC_KIND, withdrawnBody(LENDING_SYNC_KIND)), true);
   assert.deepEqual(withdrawnBody(LENDING_SYNC_KIND), {});
   assert.equal(isWithdrawn(LENDING_SYNC_KIND, { v: 1, models: [], rows: [], incomplete: false }), false);
-  assert.deepEqual([sourceOf(LENDING_SYNC_KIND, 'dev/2026-11-w2'), sourceOf('coda/token-day', 'dev/2026-11'), sourceOf('coda/token-today', 'dev'), sourceOf('coda/token-usage', '2026-11-01/dev')], ['dev', 'dev', 'dev', 'dev']);
+  assert.deepEqual([sourceOf(LENDING_SYNC_KIND, 'dev/2026-11-w2'), sourceOf('coda/token-day', 'dev/2026-11'), sourceOf('coda/token-today', 'dev')], ['dev', 'dev', 'dev']);
   assert.deepEqual([ownedBySource(LENDING_SYNC_KIND, 'me/2026-11', 'me'), ownedBySource(LENDING_SYNC_KIND, 'me2/2026-11', 'me'), ownedBySource(LENDING_SYNC_KIND, 'me', 'me'), ownedBySource(LENDING_SYNC_KIND, 5, 'me')], [true, false, false, false]);
 });
 
