@@ -44,7 +44,7 @@ const answerBinding = (answer, check) => {
   const text = String(answer.inputs?.laneBinding ?? '').trim();
   return { text, lane: text ? laneBindingOf(text, check) : { error: '勾了「登记受管泳道」却没有填绑定' } };
 };
-const pend = (ledger, stageId, check, reason, raw) => reconcileLane(ledger, { attemptId: check.attemptId, stageId, ownerRunId: check.owner, reason, raw });
+const pend = (ledger, stageId, check, reason, text) => reconcileLane(ledger, { attemptId: check.attemptId, stageId, ownerRunId: check.owner, reason, text });
 // 安装卡答复里的绑定：勾了「登记受管泳道」就按 check（laneBindingOf 的参数）核对后登记到 stageId（同一份已登记过的是重放，不再登记）。
 // 勾了却拒收（绑定缺失或不合法）时声明过开了泳道，在台账留一条本轮的待对账记录（reconcileLane）。调用方无论登记与否都要落盘。
 // 合法的绑定登记或重放后，同属主同一轮先前留下的待对账记录就此消解：每个 attemptId 只留这一条登记（别一轮的不动）。
@@ -71,14 +71,16 @@ export function pendAnswer(ledger, answer, stageId, check) {
 export const laneRefusal = problem => `受管泳道绑定没有登记：${problem}。改正后重新答复；不需要泳道就不勾「登记受管泳道」。`;
 
 // 未收完的泳道清单（需求交付与独立 develop 的各结束路径共用）：待对账（reconcile）、还没回收（reclaim-pending，含回收失败后「先保留待回收」、
-// 结果待读或待核对的；收尾时不该还有 active，有也算）、实例已回收但空间待删除（spaceDeletionPending）。每项 { attemptId（绑定缺失又没记下时为 null）, stageId, space?, run?, reason }。
+// 结果待读或待核对的；收尾时不该还有 active，有也算）、实例已回收但空间待删除（spaceDeletionPending）或空间删除未确认（spaceDeleted 不为真：后端找不到泳道空间时两项都报 false，
+// 而 v1 绑定一定带 space）。每项 { attemptId（绑定缺失又没记下时为 null）, stageId, space?（待对账记录取记下的已校验 space）, run?, reason }。
 export function unfinishedLanes(ledger) {
   return (ledger.lanes ?? []).flatMap(lane => {
     const { reclaim, binding } = lane;
     const reason = lane.state === 'reconcile' ? `待对账：绑定缺失或不合法${lane.reason ? `（${lane.reason}）` : ''}，流程不会按猜出来的 ID 回收，须人工核对删除`
-      : lane.state === 'reclaimed' ? reclaim.spaceDeletionPending && '实例已回收，空间待删除'
+      : lane.state === 'reclaimed' ? reclaim.spaceDeletionPending ? '实例已回收，空间待删除' : reclaim.spaceDeleted !== true && '实例已回收，空间删除未确认'
         : `未回收（${lane.state}；已失败 ${reclaim.attempts} 次${reclaim.lastError ? `，最近：${reclaim.lastError}` : ''}${lane.deferred ? `；先保留的理由：${lane.deferred.reason}` : ''}）`;
-    return reason ? [{ attemptId: binding?.attemptId ?? lane.attemptId ?? null, stageId: lane.stageId, ...binding?.space && { space: binding.space }, ...reclaim?.run && { run: reclaim.run }, reason }] : [];
+    const space = binding?.space ?? lane.space;
+    return reason ? [{ attemptId: binding?.attemptId ?? lane.attemptId ?? null, stageId: lane.stageId, ...space && { space }, ...reclaim?.run && { run: reclaim.run }, reason }] : [];
   });
 }
 // 清单的文字（每项一行，Markdown 列表）；没有未收完的是空串。

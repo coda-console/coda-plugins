@@ -706,7 +706,7 @@ switch (action) {
   case 'lane-rescan': {
     const { choice, note = '' } = JSON.parse(env.RESPONSE);
     if (choice === 'progress') {
-      reconcileLane(state, { attemptId: state.laneAttempt.id, stageId: LANE_STAGE, ownerRunId: env.GITHUB_RUN_ID, reason: '读取冻结环境失败，绑定没有核对', raw: String(JSON.parse(env.PREVIEW).inputs?.laneBinding ?? '') });
+      reconcileLane(state, { attemptId: state.laneAttempt.id, stageId: LANE_STAGE, ownerRunId: env.GITHUB_RUN_ID, reason: '读取冻结环境失败，绑定没有核对', text: String(JSON.parse(env.PREVIEW).inputs?.laneBinding ?? '') });
       back(`读取冻结环境失败，受管泳道绑定没有登记：\n${note}`);
     }
     output('route', choice === 'progress' ? 'progress' : 'rescan');

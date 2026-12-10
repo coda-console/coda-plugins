@@ -865,7 +865,7 @@ test('已签署的旧 selected 里有 preview-lane-reclaim、成员后来成了�
 });
 
 test('阶段里只有待对账记录（binding 为 null）：仍是 v1 记录，simple 与 develop 成员的 preview-lane-reclaim 一律不上卡、不进映射与签署、不注入、不执行，重签也剔除；交付结果列出待对账', t => {
-  const pending = l => [{ attemptId: UUID('2'), stageId: l.stages[0].id, ownerRunId: RUN, state: 'reconcile', binding: null, reason: 'LaneBinding 不是 JSON', raw: '{' }];
+  const pending = l => [{ attemptId: UUID('2'), stageId: l.stages[0].id, ownerRunId: RUN, state: 'reconcile', binding: null, reason: 'LaneBinding 不是 JSON' }];
   const hooks = { 'simple-1': [joiner('preview-lane-reclaim', '回收', RUN_INPUT), joiner('deploy', '部署')] };
   const { f } = approvedTwo(t, { lanes: pending, hooks, inputs: { i_0_0_0: 'typed' } });
   const l = f.ledger();
@@ -1019,8 +1019,8 @@ test('安装卡：每进一次签发新的 attemptId；「登记受管泳道」�
     refused(bound(attempt, { heads: [{ repo, commit: sha('e') }] }), new RegExp(`${repo.replace(/[./]/g, '\\$&')} 的 commit e{40} 不是成员的 head c{40}`));
   }
   refused(bound(attempt, { heads: [{ repo: 'acme/coda', commit: sha('a') }, { repo: 'acme/ui', commit: sha('e') }] }), /acme\/ui 的 commit e{40} 不是成员的 head c{40}/);
-  refused(bound(attempt, { extra: 1 }), /不认识的字段 extra/);
-  refused(bound(attempt, { fixtureCommit: sha('d') }), /不认识的字段 fixtureCommit/);
+  refused(bound(attempt, { extra: 1 }), /不认识的字段/);
+  refused(bound(attempt, { fixtureCommit: sha('d') }), /不认识的字段/);
   refused(bound(attempt, { backendProjectId: 'backend' }), /backendProjectId 须为小写 UUID/);
   // 后端 validateBinding 拒收的载荷这里一样拒收，不会进 active 台账与 space.join。
   for (const [over, pattern] of [[{ heads: [] }, /heads 须为 1\.\.64 项的数组/], [{ space: 'space-1' }, /space 须为 12 位小写十六进制/],
@@ -1035,9 +1035,9 @@ test('安装卡：每进一次签发新的 attemptId；「登记受管泳道」�
   }
   refused(bound(attempt, { backendProjectId: UUID('7') }), /backendProjectId 7{8}-7{4}-7{4}-7{4}-7{12} 不是本交付能运行回收的项目（只有发起项目或冻结环境里的成员项目能开受管泳道）/);
   refused('  ', /勾了「登记受管泳道」却没有填绑定/);
-  assert.equal(f.ledger().lanes[0].raw, '', '缺绑定时原文为空');
+  assert.deepEqual(Object.keys(f.ledger().lanes[0]), ['attemptId', 'stageId', 'ownerRunId', 'state', 'binding', 'reason', 'at'], '缺绑定时没有可定位的字段，不存原文');
   installed(f, `{"v":1,${'x'.repeat(2000)}`);
-  assert.equal([...f.ledger().lanes[0].raw].length, 1000, '原文截断后留存');
+  assert.equal('raw' in f.ledger().lanes[0], false, '原文不落盘');
   // 「仓库 提交」逐行解析与验签原样：先于绑定核对，绑定、机器链接都不算那份列表里的行。
   refused(bound(attempt, { extra: 1 }), /^「github\.com\/acme\/coda」不是当前阶段成员的仓库与 head：每行写「仓库 提交」/, 'github.com/acme/coda');
   refused(undefined, /^「\{"v":1,.*」不是当前阶段成员的仓库与 head/, `${NOTE}\n${JSON.stringify(bound(attempt))}`);
@@ -1089,17 +1089,17 @@ test('声明开过泳道却拿不到合法绑定：留本轮的待对账记录�
   const { f, attempt } = atPreview(t);
   assert.equal(installed(f, bound(attempt, { extra: 1 })).route, 'preview');
   const [record] = f.ledger().lanes;
-  assert.deepEqual([record.attemptId, record.stageId, record.ownerRunId, record.state, record.binding, record.reason, JSON.parse(record.raw).extra],
-    [attempt, '1.0', RUN, 'reconcile', null, 'LaneBinding 有不认识的字段 extra', 1]);
+  assert.deepEqual([record.attemptId, record.stageId, record.ownerRunId, record.state, record.binding, record.reason, record.space, record.machine, record.backendProjectId, 'raw' in record],
+    [attempt, '1.0', RUN, 'reconcile', null, 'LaneBinding 有不认识的字段', '0123456789ab', UUID('4'), UUID('3'), false]);
   // 改为不勾：照常进设备验收，台账里的待对账记录不丢；设备验收、换轮都不回收它。
   assert.deepEqual(['route', 'fields'].map(k => installed(f)[k]), ['device', '[]']);
   assert.equal(f.answer('device', { choice: 'yes' }).route, 'passed', '没有可回收的，照原路线');
   assert.equal(f.run('acceptance-heads').outputs.route, 'install');
   assert.equal(f.answer('register', { choice: 'stop' }).route, 'stop');
   assert.deepEqual(f.ledger().lanes.map(l => l.state), ['reconcile']);
-  assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\.0）：待对账：绑定缺失或不合法（LaneBinding 有不认识的字段 extra），流程不会按猜出来的 ID 回收，须人工核对删除$`));
+  assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\.0，空间 0123456789ab）：待对账：绑定缺失或不合法（LaneBinding 有不认识的字段），流程不会按猜出来的 ID 回收，须人工核对删除$`));
   // 带着待对账记录放弃：已放弃的结果同样列出它。
-  assert.equal(f.run('stopped').outputs.lanes, `未收完的受管泳道（须人工处理）：\n- 泳道 ${attempt}（阶段 1.0）：待对账：绑定缺失或不合法（LaneBinding 有不认识的字段 extra），流程不会按猜出来的 ID 回收，须人工核对删除`);
+  assert.equal(f.run('stopped').outputs.lanes, `未收完的受管泳道（须人工处理）：\n- 泳道 ${attempt}（阶段 1.0，空间 0123456789ab）：待对账：绑定缺失或不合法（LaneBinding 有不认识的字段），流程不会按猜出来的 ID 回收，须人工核对删除`);
   // 补交：同一 attemptId 的待对账记录原地升级为 active 登记。
   const { f: g, attempt: id } = atPreview(t);
   installed(g, '');
@@ -1149,6 +1149,31 @@ test('设备验收「通过」：本阶段泳道转待回收，出验收段进�
   assert.equal(f.run('lane-done', { ATTEMPT: attempt, RUNS: runs }).outputs.route, 'next', '重放不改已收的记录');
   assert.equal(f.run('lane-next').outputs.route, 'sign');
   assert.match(f.run('summary').outputs.text, new RegExp(`没有合并任何成员。\\n### 泳道没收完\\n- 泳道 ${attempt}（阶段 1\\.0，空间 0123456789ab，回收运行 coda://workflow-runs/reclaim-1）：实例已回收，空间待删除$`));
+});
+
+test('回收回执实例已回收、空间两项都是 false（找不到泳道空间）：照样转 reclaimed，交付结果列为「空间删除未确认」', t => {
+  const { f, attempt } = atPreview(t);
+  installed(f, bound(attempt));
+  assert.equal(f.answer('device', { choice: 'yes' }).route, 'lanes');
+  f.run('lane-next');
+  assert.equal(f.run('lane-done', { ATTEMPT: attempt, RUNS: reclaimRun(f, 'reclaim-1', { instanceReclaimed: 'true', spaceDeleted: 'false', spaceDeletionPending: 'false' }) }).outputs.route, 'next');
+  const { state, reclaim } = f.ledger().lanes[0];
+  assert.deepEqual([state, reclaim.instanceReclaimed, reclaim.spaceDeleted, reclaim.spaceDeletionPending], ['reclaimed', true, false, false]);
+  assert.equal(f.run('lane-next').outputs.route, 'sign', '不再重复回收实例');
+  assert.match(f.run('summary').outputs.text, new RegExp(`- 泳道 ${attempt}（阶段 1\\.0，空间 0123456789ab，回收运行 coda://workflow-runs/reclaim-1）：实例已回收，空间删除未确认$`));
+});
+
+test('绑定拒收：台账只记 attemptId、ownerRunId、stageId、原因与通过格式校验的 space、machine、backendProjectId，不落原文（凭据样式的值、不认识的键名都不进台账）', t => {
+  const { f, attempt } = atPreview(t);
+  assert.equal(installed(f, bound(attempt, { host: 'token=abcdef123456' })).route, 'preview');
+  const [record] = f.ledger().lanes, text = JSON.stringify(f.ledger());
+  assert.doesNotMatch(text, /token=/);
+  assert.equal('raw' in record, false);
+  assert.deepEqual(record, { attemptId: attempt, stageId: '1.0', ownerRunId: RUN, state: 'reconcile', binding: null, reason: 'host 不能含凭据样式的内容',
+    space: '0123456789ab', machine: UUID('4'), backendProjectId: UUID('3'), at: record.at });
+  installed(f, bound(attempt, { 'token=abcdef123456': 1, space: 'Space-1', machine: 'token=x' }));
+  assert.doesNotMatch(JSON.stringify(f.ledger()), /token=|Space-1/);
+  assert.deepEqual(f.ledger().lanes.map(l => [l.reason, l.space, l.machine, l.backendProjectId]), [['LaneBinding 有不认识的字段', undefined, undefined, UUID('3')]], '格式不合的不存');
 });
 
 test('设备验收「不行」与登记卡「放弃」也先回收：分别续接收集与已放弃；都收完后再放弃直接结束', t => {
@@ -1267,7 +1292,7 @@ test('安装卡早退（备注为空、「仓库 提交」不对）也留对账�
 
 test('早退时登记了合法绑定、同一轮又漏填绑定、再补回原绑定：重放消解同一轮的待对账记录，回收后台账只有一条 reclaimed、结束清单不列它；别一轮的待对账记录不动', t => {
   const { f, attempt } = atPreview(t);
-  f.setLedger(l => { l.lanes = [{ attemptId: UUID('5'), stageId: '1.0', ownerRunId: RUN, state: 'reconcile', binding: null, reason: '旧一轮', raw: '' }]; });
+  f.setLedger(l => { l.lanes = [{ attemptId: UUID('5'), stageId: '1.0', ownerRunId: RUN, state: 'reconcile', binding: null, reason: '旧一轮' }]; });
   const answer = (note, binding) => f.answer('preview', { choice: 'installed', note, options: { lane: true }, inputs: { laneBinding: binding ? JSON.stringify(binding) : '' } });
   assert.match(answer('', bound(attempt)).feedback, /已装好时备注每行写「仓库 提交」/, '备注不合格，绑定合法照样登记');
   assert.match(answer(NOTE).feedback, /勾了「登记受管泳道」却没有填绑定/);
@@ -1379,7 +1404,7 @@ test('泳道已开好再回到登记：回到登记仍要写原因；填了绑�
   const back = (binding, note = '后端接口要改') => f.answer('preview', { choice: 'collect', note,
     ...binding === undefined ? {} : { options: { lane: true }, inputs: { laneBinding: JSON.stringify(binding) } } });
   assert.deepEqual(['route', 'feedback'].map(k => back(undefined, ' ')[k]), ['preview', '回到登记必须在备注中写原因。']);
-  for (const [binding, pattern] of [[bound(attempt, { ownerRunId: UUID('9') }), /不是本交付/], [bound(attempt, { extra: 1 }), /不认识的字段 extra/],
+  for (const [binding, pattern] of [[bound(attempt, { ownerRunId: UUID('9') }), /不是本交付/], [bound(attempt, { extra: 1 }), /LaneBinding 有不认识的字段。/],
     [bound(UUID('8')), /不是本轮签发的/], [bound(attempt, { heads: [{ repo: 'acme/ui', commit: sha('e') }] }), /不是成员的 head/],
     [bound(attempt, { backendProjectId: UUID('7') }), /不是本交付能运行回收的项目/]]) {
     const out = back(binding);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { canonical, cardOptions, decodeAnswer, hookInputs, laneBindingProblem, laneManaged, newLedger, nextReclaim, recordReclaim, registerLane, releaseLanes }
   from '../../../plugins/composer/scripts/deliver-lib.mjs';
-import { laneBindingOf } from '../../../plugins/composer/scripts/lanes.mjs';
+import { laneBindingOf, unfinishedLanes } from '../../../plugins/composer/scripts/lanes.mjs';
 
 const sha = seed => seed.repeat(40).slice(0, 40);
 const uuid = seed => `${seed.repeat(8)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(4)}-${seed.repeat(12)}`;
@@ -167,7 +167,7 @@ test('父管理的 develop 成员：卡选项、答复解码都剔除 preview-la
 test('registerLane：同一 attemptId 的待对账记录原地升级为 active；同阶段转出的旧 active 作为 released 返回', () => {
   const ledger = ledgerWith();
   const old = registerLane(ledger, binding({ attemptId: uuid('5') }), '1.0').lane;
-  ledger.lanes.push({ attemptId: uuid('2'), stageId: '1.0', ownerRunId: OWNER, state: 'reconcile', binding: null, reason: 'x', raw: '' });
+  ledger.lanes.push({ attemptId: uuid('2'), stageId: '1.0', ownerRunId: OWNER, state: 'reconcile', binding: null, reason: 'x' });
   assert.equal(nextReclaim(ledger), null, '待对账记录不回收');
   const { lane, released } = registerLane(ledger, binding(), '1.0');
   assert.deepEqual([released, old.state, old.releaseReason], [[old], 'reclaim-pending', '同阶段登记了新泳道']);
@@ -176,7 +176,7 @@ test('registerLane：同一 attemptId 的待对账记录原地升级为 active�
 
 test('laneManaged：阶段里有任何 v1 泳道记录（含只有待对账记录、binding 为 null）就算，成员回收挂点不上卡、不注入；别的阶段与没有记录的阶段照旧', () => {
   const ledger = ledgerWith();
-  ledger.lanes = [{ attemptId: uuid('2'), stageId: '1.0', ownerRunId: OWNER, state: 'reconcile', binding: null, reason: 'x', raw: '' }];
+  ledger.lanes = [{ attemptId: uuid('2'), stageId: '1.0', ownerRunId: OWNER, state: 'reconcile', binding: null, reason: 'x' }];
   assert.deepEqual([laneManaged(ledger, { stage: 0 }), laneManaged(ledger, { stage: 1 })], [true, false]);
   const develop = { id: 'develop-1', name: 'ui', stage: 0, offered: [{ id: 'preview-lane-reclaim', name: '回收' }, { id: 'deploy', name: '部署' }], ready: { source: 'develop', repo: 'r', pr: { number: 7 }, runId: 'develop-1' } };
   ledger.members = [develop];
@@ -211,4 +211,26 @@ test('LaneBinding v1：规范 JSON（与 lane-binding-v1 字段同一序列化�
   assert.equal(laneBindingProblem(ok), null);
   assert.equal(laneBindingProblem(over), 'LaneBinding 规范 JSON 有 16385 个字符，超过 16384 字符（宿主单个输入与卡片字段文本的上限）');
   assert.deepEqual(registerLane(ledgerWith(), over, '1.0'), { error: laneBindingProblem(over) });
+});
+
+test('LaneBinding v1：heads 里的 coda-console/coda 与 backendCommit 一致（与后端 backendHead 相同，不论后端是否在本次验收）；可选 spaceName、network、host 全是空白拒收', () => {
+  const check = { who: '本交付', owner: OWNER, attemptId: uuid('2'), entry: false, heads: [], headName: '成员的 head', mayRun: () => true, scope: '' };
+  const own = commit => binding({ heads: [{ repo: 'acme/ui', commit: sha('c') }, { repo: 'coda-console/coda', commit }] });
+  assert.deepEqual(laneBindingOf(JSON.stringify(own(sha('e'))), check), { error: `heads 里 coda-console/coda 的提交 ${sha('e')} 须等于 backendCommit ${sha('d')}` }, '后端不在本次验收也要一致');
+  assert.deepEqual(laneBindingOf(JSON.stringify(own(sha('d'))), check), { binding: own(sha('d')) });
+  assert.equal(laneBindingProblem(binding({ heads: [{ repo: 'Coda-Console/coda', commit: sha('e') }] })), null, '与后端一样按原值严格比较 repo');
+  for (const key of ['network', 'spaceName', 'host']) assert.equal(laneBindingProblem(binding({ [key]: '   ' })), `${key} 须含非空白字符`, key);
+});
+
+test('结束清单：有绑定的泳道回收后 spaceDeleted 不为真（找不到空间时后端两项都报 false）列为「空间删除未确认」，带 attemptId 与 space；照样转 reclaimed、照记回执；spaceDeleted 为真不列', () => {
+  const ledger = ledgerWith();
+  registerLane(ledger, binding(), '1.0');
+  registerLane(ledger, binding({ attemptId: uuid('5') }), '1.1');
+  releaseLanes(ledger, { reason: '阶段结束' });
+  recordReclaim(ledger, uuid('2'), { ok: true, run: 'run-2', instanceReclaimed: true, spaceDeleted: false, spaceDeletionPending: false });
+  recordReclaim(ledger, uuid('5'), { ok: true, run: 'run-5', instanceReclaimed: true, spaceDeleted: true, spaceDeletionPending: false });
+  assert.deepEqual(ledger.lanes.map(l => [l.state, l.reclaim.instanceReclaimed, l.reclaim.spaceDeleted, l.reclaim.spaceDeletionPending]),
+    [['reclaimed', true, false, false], ['reclaimed', true, true, false]]);
+  assert.equal(nextReclaim(ledger), null, '不再重复回收实例');
+  assert.deepEqual(unfinishedLanes(ledger), [{ attemptId: uuid('2'), stageId: '1.0', space: '0123456789ab', run: 'run-2', reason: '实例已回收，空间删除未确认' }]);
 });

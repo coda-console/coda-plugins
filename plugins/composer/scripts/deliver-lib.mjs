@@ -138,12 +138,14 @@ export function currentApproval(ledger, stage) {
 }
 
 // —— 泳道台账（共享多仓泳道由交付自己登记、回收） ——
-// LaneBinding v1：与后端 coda 仓 scripts/lane-plugins/lane-walkthrough/plan.mjs 的 validateBinding（后端提交 3519191c3）逐条一致，后端拒收的这里都拒收：
+// LaneBinding v1：与后端 coda 仓 scripts/lane-plugins/lane-walkthrough/plan.mjs 的 validateBinding（后端提交 bd036c63a）逐条一致，后端拒收的这里都拒收：
 // 闭合字段集（其余键一律拒收）；四个小写 UUID；backendCommit 与 heads 的 commit 是 40 位、planDigest 是 64 位、space 是 12 位小写十六进制；
-// heads 1..64 项、每项只有 repo（严格的 owner/repo，按原值不重复）与 commit；repo 与可选的 spaceName、network、host 都要过后端的 plain 关。
+// heads 1..64 项、每项只有 repo（严格的 owner/repo，按原值不重复）与 commit；repo 与可选的 spaceName、network、host 都要过后端的 plain 关；
+// heads 里有后端仓（repo 严格等于 coda-console/coda，同后端 backendHead）时它的 commit 须等于 backendCommit，不论后端项目是否在本次验收中；
+// 可选的 spaceName、network、host 还要含非空白字符（客户端的要求）。原因里不写未经校验的原始值（会进台账）。
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const isSha = value => typeof value === 'string' && SHA.test(value);
-const DIGEST = /^[0-9a-f]{64}$/, SPACE_ID = /^[0-9a-f]{12}$/;
+const DIGEST = /^[0-9a-f]{64}$/, SPACE_ID = /^[0-9a-f]{12}$/, BACKEND_REPO = 'coda-console/coda';
 const OWNER_REPO = /^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const BINDING_REQUIRED = ['v', 'ownerRunId', 'attemptId', 'backendProjectId', 'backendCommit', 'heads', 'machine', 'space', 'planDigest'];
 const BINDING_KEYS = [...BINDING_REQUIRED, 'spaceName', 'network', 'host'];
@@ -161,7 +163,7 @@ const LANE_BINDING_MAX = 16384;
 export function laneBindingProblem(binding) {
   if (!isObject(binding)) return 'LaneBinding 须为对象';
   const extra = Object.keys(binding).find(key => !BINDING_KEYS.includes(key));
-  if (extra !== undefined) return `LaneBinding 有不认识的字段 ${extra}`;
+  if (extra !== undefined) return 'LaneBinding 有不认识的字段';
   const missing = BINDING_REQUIRED.find(key => binding[key] === undefined);
   if (missing) return `LaneBinding 缺必填字段 ${missing}`;
   if (binding.v !== 1) return 'LaneBinding.v 须为 1';
@@ -178,8 +180,10 @@ export function laneBindingProblem(binding) {
     if (problem) return `heads[${i}].repo ${problem}`;
   }
   if (!unique(binding.heads.map(head => head.repo))) return 'heads 的仓库不能重复';
+  const backend = binding.heads.find(head => head.repo === BACKEND_REPO);
+  if (backend && backend.commit !== binding.backendCommit) return `heads 里 ${BACKEND_REPO} 的提交 ${backend.commit} 须等于 backendCommit ${binding.backendCommit}`;
   for (const key of ['spaceName', 'network', 'host']) {
-    const problem = binding[key] === undefined ? null : plainProblem(binding[key]);
+    const problem = binding[key] === undefined ? null : plainProblem(binding[key]) ?? (isText(binding[key]) ? null : '须含非空白字符');
     if (problem) return `${key} ${problem}`;
   }
   const size = canonical(binding).length;
@@ -188,12 +192,19 @@ export function laneBindingProblem(binding) {
 }
 const lanesOf = ledger => ledger.lanes ??= [];
 // state：active | reclaim-pending | reclaimed | reconcile。以下函数原地改台账（调用方 save），登记与回收结果不通过不改动。
-// 待对账记录：安装卡上声明开过泳道（勾了「登记受管泳道」）却拿不到合法绑定时记下的 { attemptId, stageId, ownerRunId, state: 'reconcile', binding: null, reason, raw }，
-// raw 是截断后的原文；同一 attemptId 只留一条（再拒收就更新原因与原文），之后补交合法绑定时由 registerLane 原地升级为 active。绝不拿它去回收。
-export function reconcileLane(ledger, { attemptId, stageId, ownerRunId, reason, raw }) {
-  const found = lanesOf(ledger).find(lane => lane.state === 'reconcile' && lane.binding === null && lane.attemptId === attemptId);
-  const record = { attemptId, stageId, ownerRunId, state: 'reconcile', binding: null, reason, raw: clip(raw, 1000), at: new Date().toISOString() };
-  if (found) Object.assign(found, record); else ledger.lanes.push(record);
+// 待对账记录：安装卡上声明开过泳道（勾了「登记受管泳道」）却拿不到合法绑定时记下的 { attemptId, stageId, ownerRunId, state: 'reconcile', binding: null, reason, space?, machine?, backendProjectId? }。
+// 原文可能带凭据，不落盘：只从 text（绑定原文）里取通过各自格式校验的 space（12 位小写十六进制）、machine 与 backendProjectId（小写 UUID）供人工定位，不合格就不存。
+// 同一 attemptId 只留一条（再拒收就整条换成新的），之后补交合法绑定时由 registerLane 原地升级为 active。绝不拿它去回收。
+const LANE_CLUES = { space: SPACE_ID, machine: UUID, backendProjectId: UUID };
+function laneClues(text) {
+  let raw;
+  try { raw = JSON.parse(text); } catch { return {}; }
+  return isObject(raw) ? Object.fromEntries(Object.entries(LANE_CLUES).filter(([key, format]) => typeof raw[key] === 'string' && format.test(raw[key])).map(([key]) => [key, raw[key]])) : {};
+}
+export function reconcileLane(ledger, { attemptId, stageId, ownerRunId, reason, text }) {
+  const found = lanesOf(ledger).findIndex(lane => lane.state === 'reconcile' && lane.binding === null && lane.attemptId === attemptId);
+  const record = { attemptId, stageId, ownerRunId, state: 'reconcile', binding: null, reason, ...laneClues(text), at: new Date().toISOString() };
+  if (found < 0) ledger.lanes.push(record); else ledger.lanes[found] = record;
 }
 const newReclaim = () => ({ attempts: 0, lastError: null, at: null, run: null, instanceReclaimed: false, spaceDeleted: false, spaceDeletionPending: false });
 // 登记一条泳道：attemptId 不能重复（重验、换 head、退回修改都要换新 attemptId），ownerRunId 须是台账属主（独立监督开发的 develop.json 记 ownerRunId，

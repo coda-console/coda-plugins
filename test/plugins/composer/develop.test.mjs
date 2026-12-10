@@ -2337,14 +2337,17 @@ test('独立 develop 勾了「登记受管泳道」读冻结环境失败（读�
   const out = lane('preview', { PREVIEW });
   assert.deepEqual([out.route, f.state().lanes.map(l => [l.state, l.binding.attemptId])], ['device-lane', [['active', attempt]]]);
   // 「回到进行中」：带着原因回去，勾过的绑定没能核对，留本轮的待对账记录。
-  const other = atLanePreview(t), text = JSON.stringify(other.bound(other.attempt)), back = answer(text);
+  const other = atLanePreview(t), back = answer(JSON.stringify(other.bound(other.attempt, { host: 'token=abcdef123456' })));
   assert.equal(other.lane('preview', { PREVIEW: back }).route, 'scope');
   other.lane('lane-plain', { CODA_HISTORY: READ_FAILED });
   assert.equal(other.lane('lane-projects').route, 'failed');
   assert.equal(other.lane('lane-rescan', { RESPONSE: JSON.stringify({ choice: 'progress', note: '环境坏了，先修' }), PREVIEW: back }).route, 'progress');
   assert.equal(other.f.reason(), '读取冻结环境失败，受管泳道绑定没有登记：\n环境坏了，先修');
-  assert.deepEqual(other.f.state().lanes.map(l => [l.attemptId, l.stageId, l.ownerRunId, l.state, l.binding, l.reason, l.raw]),
-    [[other.attempt, 'acceptance', LANE_RUN, 'reconcile', null, '读取冻结环境失败，绑定没有核对', text]]);
+  // 原文可能带凭据，不落盘：只留通过格式校验的 space、machine、backendProjectId。
+  const [record] = other.f.state().lanes;
+  assert.deepEqual(record, { attemptId: other.attempt, stageId: 'acceptance', ownerRunId: LANE_RUN, state: 'reconcile', binding: null, reason: '读取冻结环境失败，绑定没有核对',
+    space: other.bound(other.attempt).space, machine: other.bound(other.attempt).machine, backendProjectId: other.bound(other.attempt).backendProjectId, at: record.at });
+  assert.doesNotMatch(JSON.stringify(other.f.state()), /token=/);
 });
 
 test('独立 develop 的安装卡：「登记受管泳道」的绑定逐条核对 JSON、契约、属主、本轮 attemptId、项目权限与 PR head，不合格回到安装卡不登记；合格的登记，重放不重复', t => {
@@ -2365,7 +2368,7 @@ test('独立 develop 的安装卡：「登记受管泳道」的绑定逐条核�
   for (const repo of ['Example/Fixture', 'example/fixture']) {
     refused('installed', bound(attempt, { heads: [{ repo, commit: hex('e') }] }), new RegExp(`${repo.replace(/[./]/g, '\\$&')} 的 commit e{40} 不是PR 的 head ${head}`));
   }
-  refused('installed', bound(attempt, { extra: 1 }), /不认识的字段 extra/);
+  refused('installed', bound(attempt, { extra: 1 }), /LaneBinding 有不认识的字段。/);
   refused('installed', bound(attempt, { backendProjectId: 'backend' }), /backendProjectId 须为小写 UUID/);
   refused('installed', bound(attempt, { heads: [{ repo: 'github.com/example/fixture', commit: head }] }), /heads\[0\]\.repo 须为 owner\/repo/);
   refused('installed', JSON.stringify(bound(attempt, { heads: [{ repo: { toString: null }, commit: 'bad' }] })), /heads\[0\]\.commit 须为 40 位小写十六进制/);
@@ -2525,8 +2528,8 @@ test('独立 develop 登记时还有 active 的旧泳道：登记成功后随即
 test('独立 develop 声明开过泳道却拿不到合法绑定：留待对账记录（绝不回收），改不勾照常推进；只把损坏记录改成 reconcile、没有可回收项时也落盘', t => {
   const { renew, f, attempt, preview, bound, device, lane } = atLanePreview(t);
   assert.equal(preview('progress', bound(attempt, { backendProjectId: UUID('7') })).route, 'preview');
-  assert.deepEqual(f.state().lanes.map(l => [l.attemptId, l.state, l.binding, /不是本运行能运行回收的项目/.test(l.reason), JSON.parse(l.raw).backendProjectId]),
-    [[attempt, 'reconcile', null, true, UUID('7')]]);
+  assert.deepEqual(f.state().lanes.map(l => [l.attemptId, l.state, l.binding, /不是本运行能运行回收的项目/.test(l.reason), l.backendProjectId, 'raw' in l]),
+    [[attempt, 'reconcile', null, true, UUID('7'), false]]);
   assert.equal(preview('progress').route, 'progress', '改为不勾照常回到进行中，没有可回收的');
   assert.equal(device('yes').route, 'passed');
   assert.equal(renew().route, 'install');
