@@ -197,6 +197,8 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
         if (!(fromCoda.query(caller, RUNTIME_GATEWAY, runtimeId, runtimeOwner)
           || fromRemoteCore(caller, 'core,machine') || fromRemoteCore(caller, 'core,machine,parent')))
           throw refuseRuntime();
+        // 与 route 同一就绪判断：首份目录没发布前答不上，免得 Core 把空表当成网关记录上旧 revision 的目录缓存。
+        if (runtimeId === null) throw fail('service_unavailable', '好友隔离网关尚未就绪');
         return { targets: current.runtimeTargets };
       }));
       handles.push(coda.protocols.register(RUNTIME_GATEWAY, 'route', route));

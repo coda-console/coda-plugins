@@ -46,11 +46,35 @@ export function isolatedCatalog(models) {
 export const packagedConfig = catalog => ({ ...isolatedConfig(catalog),
   skills: { bundled: { enabled: false }, include_instructions: false }, project_doc_max_bytes: 0 });
 
+// The speeds this machine's Codex account offers on a model, which the locked CLI's own snapshot may lag behind (an Ultrafast tier
+// it does not know of yet): from `${CODEX_HOME:-~/.codex}/models_cache.json` (`cached`, as Codex last fetched it for the account),
+// by slug, only `service_tiers` (ServiceTier: `id`, `name`, `description`, each a string) and `additional_speed_tiers` (strings),
+// each when it is a non-empty list of valid entries, and nothing else of the cached model. Anything else, or no cache, is no speeds.
+const isString = value => typeof value === 'string';
+function cachedSpeeds(cached) {
+  const speeds = new Map();
+  if (!Array.isArray(cached?.models)) return speeds;
+  for (const model of cached.models) {
+    if (!isString(model?.slug) || speeds.has(model.slug)) continue;
+    const seen = new Set(), speed = {};
+    const tiers = Array.isArray(model.service_tiers) ? model.service_tiers.filter(tier => tier !== null && typeof tier === 'object'
+      && isString(tier.id) && tier.id && isString(tier.name) && isString(tier.description) && !seen.has(tier.id) && seen.add(tier.id))
+      .map(({ id, name, description }) => ({ id, name, description })) : [];
+    if (tiers.length) speed.service_tiers = tiers;
+    const extra = model.additional_speed_tiers;
+    if (Array.isArray(extra) && extra.length && extra.every(tier => isString(tier) && tier)) speed.additional_speed_tiers = [...new Set(extra)];
+    speeds.set(model.slug, speed);
+  }
+  return speeds;
+}
+
 // The packaged catalog: each of the locked CLI's own models as it declares itself (`codex debug models --bundled`), its reasoning levels
-// and default included, with every native tool taken away and Codex's coding-agent prompt replaced; the model services' models, unknown
-// to the CLI, as the isolated catalog has them.
-export function packagedCatalog(bundled, served) {
-  const own = bundled.models.map(model => ({ ...model,
+// and default included, and its speeds as this machine's account has them (`cached`, models_cache.json, cachedSpeeds), with every
+// native tool taken away and Codex's coding-agent prompt replaced, last, so that nothing cached can give any back; the model services'
+// models, unknown to the CLI, as the isolated catalog has them.
+export function packagedCatalog(bundled, served, cached = null) {
+  const speeds = cachedSpeeds(cached);
+  const own = bundled.models.map(model => ({ ...model, ...speeds.get(model.slug),
     base_instructions: 'Use the available tools when needed to answer the user.', model_messages: null,
     shell_type: 'disabled', apply_patch_tool_type: null, tool_mode: 'direct', experimental_supported_tools: [],
     supports_search_tool: false, multi_agent_version: 'disabled', node_repl_disabled: true,
