@@ -64,6 +64,26 @@ function holdAt(net, at) {
   return hold;
 }
 
+/** 等下载 `fetching` 到达挂起点 `hold`：两者谁先有结论以谁为准；下载先结束就让测试失败，先失败就带着它的原错误失败。 */
+async function reach(hold, fetching) {
+  await Promise.race([hold.reached, fetching.then(() => assert.fail('下载在到达挂起点之前就结束了'))]);
+}
+
+const DEADLINE = 10_000;
+/** `node` 带 10 秒期限取附件；到期没结束就以 `what`（哪一次）加模拟隧道这次的收发与 FIN 轨迹失败。 */
+async function fetchWithin(net, node, what, options) {
+  const cancel = new AbortController(), from = net.tunnels.length;
+  const expired = new Promise((resolve, reject) => cancel.signal.addEventListener('abort', () => reject(cancel.signal.reason), { once: true }));
+  const timer = setTimeout(() => cancel.abort(), DEADLINE);
+  try {
+    return await Promise.race([node.engine.fetchGroupAttachment({ ...options, signal: cancel.signal }), expired]);
+  } catch (error) {
+    if (!cancel.signal.aborted) throw error;
+    const tunnels = net.tunnels.slice(from).map(({ route, result, trace, events }) => ({ route, result, trace, events }));
+    assert.fail(`${what}超过 ${DEADLINE / 1000} 秒没结束；模拟隧道轨迹：${JSON.stringify(tunnels)}`);
+  } finally { clearTimeout(timer); }
+}
+
 test('菱形多跳：A 经 B 取 C 的 256 KiB 以上随机附件，请求半关闭后 C 完整回传、摘要一致；中继只见开通票据不见明文；B 证书过期仍按绑定转发', async t => {
   const { net, a, b, c, d, group } = await diamond(t);
   // A 与 C 没有直连好友边。
@@ -74,7 +94,7 @@ test('菱形多跳：A 经 B 取 C 的 256 KiB 以上随机附件，请求半关
   const saved = await c.engine.registerGroupAttachment({ group, bytes, name: 'blob.bin', mime: 'application/octet-stream' });
   assert.deepEqual(saved, { sha256: sha(bytes), size: bytes.length, name: 'blob.bin', mime: 'application/octet-stream' });
 
-  const fetched = await a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256: saved.sha256 });
+  const fetched = await fetchWithin(net, a, '首次下载', { group, fromAuthor: c.root, sha256: saved.sha256 });
   assert.equal(fetched.size, bytes.length);
   assert.equal(sha(fetched.bytes), saved.sha256);
   assert.ok(fetched.bytes.equals(bytes));
@@ -111,7 +131,7 @@ test('菱形多跳：A 经 B 取 C 的 256 KiB 以上随机附件，请求半关
   await net.clock.advance(2 * HOUR);
   assert.equal(b.accord().status.certificate.active, false);
   assert.equal(a.accord().status.friends.find(f => f.author === b.root).bound, false);
-  const again = await a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256: saved.sha256 });
+  const again = await fetchWithin(net, a, '证书过期后下载', { group, fromAuthor: c.root, sha256: saved.sha256 });
   assert.ok(again.bytes.equals(bytes));
   assert.deepEqual(tunnelsOf(net, 1), [{ route: [b.name, c.name], result: 'ok' }]);
   assert.equal(b.tunnelSeen.relay.length, 2);
@@ -205,56 +225,58 @@ test('中继传输中退群：A 经 B 取 C 的大附件挂在半路，B 退群�
   const { net, a, b, c, group } = await diamond(t);
   const bytes = randomBytes(1024 * 1024);
   const { sha256 } = await c.engine.registerGroupAttachment({ group, bytes });
-  const hold = holdAt(net, 256 * 1024);
-  const fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 });
-  fetching.catch(() => {});
-  await hold.reached;
-  assert.equal(net.active.size, 1);
+  const hold = holdAt(net, 256 * 1024), cancel = new AbortController();
+  const fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256, signal: cancel.signal });
+  try {
+    await reach(hold, fetching);
+    assert.equal(net.active.size, 1);
 
-  // 退群一返回，转运流就已强拆（不等回传放行）。
-  await b.engine.leaveGroup(group);
-  assert.equal(net.active.size, 0);
-  hold.release();
-  await assert.rejects(fetching, { code: 'interrupted' });
-  assert.deepEqual(tunnelsOf(net), [{ route: [b.name, c.name], result: 'ok' }]);
-  // 没有正常结束：回传方向没有 FIN。
-  assert.equal(net.tunnels[0].trace.some(([from, what]) => from === 'target' && what === 'fin'), false);
+    // 退群一返回，转运流就已强拆（不等回传放行）。
+    await b.engine.leaveGroup(group);
+    assert.equal(net.active.size, 0);
+    hold.release();
+    await assert.rejects(fetching, { code: 'interrupted' });
+    assert.deepEqual(tunnelsOf(net), [{ route: [b.name, c.name], result: 'ok' }]);
+    // 没有正常结束：回传方向没有 FIN。
+    assert.equal(net.tunnels[0].trace.some(([from, what]) => from === 'target' && what === 'fin'), false);
+  } finally { hold.release(); cancel.abort(); net.wire = null; }
 });
 
 test('发起端退群：A 经 B 取 C 的大附件正文传到半路，A 退群即中断下载与隧道，取附件以中断错误失败、不返回数据', async t => {
   const { net, a, c, group } = await diamond(t);
   const bytes = randomBytes(1024 * 1024);
   const { sha256 } = await c.engine.registerGroupAttachment({ group, bytes });
-  const hold = holdAt(net, 256 * 1024);
+  const hold = holdAt(net, 256 * 1024), cancel = new AbortController();
   let result;
-  const fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 }).then(value => { result = value; });
-  fetching.catch(() => {});
-  await hold.reached;
-  assert.equal(net.active.size, 1);
+  const fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256, signal: cancel.signal }).then(value => { result = value; });
+  try {
+    await reach(hold, fetching);
+    assert.equal(net.active.size, 1);
 
-  // 退群一返回，隧道就已强拆；不等回传放行，下载就已失败。
-  await a.engine.leaveGroup(group);
-  assert.equal(net.active.size, 0);
-  await assert.rejects(fetching, { code: 'interrupted' });
-  hold.release();
-  assert.equal(result, undefined);
-  assert.equal(net.tunnels[0].trace.some(([from, what]) => from === 'target' && what === 'fin'), false);
+    // 退群一返回，隧道就已强拆；不等回传放行，下载就已失败。
+    await a.engine.leaveGroup(group);
+    assert.equal(net.active.size, 0);
+    await assert.rejects(fetching, { code: 'interrupted' });
+    hold.release();
+    assert.equal(result, undefined);
+    assert.equal(net.tunnels[0].trace.some(([from, what]) => from === 'target' && what === 'fin'), false);
+  } finally { hold.release(); cancel.abort(); net.wire = null; }
 });
 
 test('拉黑即断：A 经 B 取 C 的附件挂在半路，C 拉黑 A 即强拆存量流；A 再取被拒，不绕路', async t => {
   const { net, a, b, c, d, group } = await diamond(t);
   const bytes = randomBytes(1024 * 1024);
   const { sha256 } = await c.engine.registerGroupAttachment({ group, bytes });
-  const hold = holdAt(net, 256 * 1024);
-  const fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 });
-  fetching.catch(() => {});
-  await hold.reached;
+  const hold = holdAt(net, 256 * 1024), cancel = new AbortController();
+  const fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256, signal: cancel.signal });
+  try {
+    await reach(hold, fetching);
 
-  await c.engine.blockAuthor(a.root);
-  assert.equal(net.active.size, 0);
-  hold.release();
-  await assert.rejects(fetching, { code: 'interrupted' });
-  net.wire = null;
+    await c.engine.blockAuthor(a.root);
+    assert.equal(net.active.size, 0);
+    hold.release();
+    await assert.rejects(fetching, { code: 'interrupted' });
+  } finally { hold.release(); cancel.abort(); net.wire = null; }
 
   const authorized = c.tunnelSeen.authorize.length;
   await assert.rejects(a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 }), { code: 'denied', effects: 'none' });
@@ -337,32 +359,34 @@ test('拨号途中失效：C 的 authorize 挂起期间 C 拉黑 A 或 A 取消�
   }
 
   // 挂起期间 C 拉黑 A。
-  let hold = holdAuthorize();
-  const blocked = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 });
-  blocked.catch(() => {});
-  await hold.reached;
-  assert.equal(net.active.size, 1);
-  await c.engine.blockAuthor(a.root);
-  assert.equal(net.active.size, 0);
-  hold.release();
-  // 先等拨号有结论、断言 handle 没被调用，再看拨号报错（宿主若交出已强拆的流，取附件会一直挂着）。
-  await until(() => net.tunnels[0].result, '第一次拨号有结论');
-  assert.equal(c.tunnelSeen.handle.length, 0);
-  await assert.rejects(blocked, { code: 'denied', effects: 'none' });
+  let hold = holdAuthorize(), cancel = new AbortController();
+  const blocked = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256, signal: cancel.signal });
+  try {
+    await reach(hold, blocked);
+    assert.equal(net.active.size, 1);
+    await c.engine.blockAuthor(a.root);
+    assert.equal(net.active.size, 0);
+    hold.release();
+    // 先等拨号有结论、断言 handle 没被调用，再看拨号报错（宿主若交出已强拆的流，取附件会一直挂着）。
+    await until(() => net.tunnels[0].result, '第一次拨号有结论');
+    assert.equal(c.tunnelSeen.handle.length, 0);
+    await assert.rejects(blocked, { code: 'denied', effects: 'none' });
+  } finally { hold.release(); cancel.abort(); }
   await c.engine.unblockAuthor(a.root);
 
   // 挂起期间 A 取消拨号。
   hold = holdAuthorize();
-  const cancel = new AbortController();
+  cancel = new AbortController();
   const cancelled = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256, signal: cancel.signal });
-  cancelled.catch(() => {});
-  await hold.reached;
-  cancel.abort();
-  assert.equal(net.active.size, 0);
-  hold.release();
-  await until(() => net.tunnels[1].result, '第二次拨号有结论');
-  assert.equal(c.tunnelSeen.handle.length, 0);
-  await assert.rejects(cancelled, { code: 'aborted', effects: 'none' });
+  try {
+    await reach(hold, cancelled);
+    cancel.abort();
+    assert.equal(net.active.size, 0);
+    hold.release();
+    await until(() => net.tunnels[1].result, '第二次拨号有结论');
+    assert.equal(c.tunnelSeen.handle.length, 0);
+    await assert.rejects(cancelled, { code: 'aborted', effects: 'none' });
+  } finally { hold.release(); cancel.abort(); }
   assert.deepEqual(tunnelsOf(net), [{ route: [net.tunnels[0].route[0], c.name], result: 'denied' }, { route: [net.tunnels[1].route[0], c.name], result: 'aborted' }]);
 });
 
@@ -370,35 +394,37 @@ test('撤回 serveTunnel 登记：中继 B 撤回即强拆经它转运的隧道�
   const { net, a, b, c, group } = await diamond(t);
   const bytes = randomBytes(1024 * 1024);
   const { sha256 } = await c.engine.registerGroupAttachment({ group, bytes });
+  const cancel = new AbortController();
+  let hold, fetching;
   const fetchHeld = async () => {
-    const hold = holdAt(net, 256 * 1024);
-    const fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 });
-    fetching.catch(() => {});
-    await hold.reached;
+    hold = holdAt(net, 256 * 1024);
+    fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256, signal: cancel.signal });
+    await reach(hold, fetching);
     assert.equal(net.active.size, 1);
-    return { hold, fetching };
   };
 
   // 中继 B 撤回登记：经 B 的转运立即强拆，之后经 B 的拨号不放行。
   const relayHandlers = b.tunnel;
-  let { hold, fetching } = await fetchHeld();
-  await b.tunnelReg.dispose();
-  assert.equal(net.active.size, 0);
-  hold.release();
-  await assert.rejects(fetching, { code: 'interrupted' });
-  assert.equal(b.tunnel, null);
-  net.wire = null;
-  await assert.rejects(a.dial({ route: [pinned(b), pinned(c)], endpoint: ENDPOINT, policy: POLICY, context: group }), { code: 'denied', effects: 'none' });
+  let handled;
+  try {
+    await fetchHeld();
+    await b.tunnelReg.dispose();
+    assert.equal(net.active.size, 0);
+    hold.release();
+    await assert.rejects(fetching, { code: 'interrupted' });
+    assert.equal(b.tunnel, null);
+    net.wire = null;
+    await assert.rejects(a.dial({ route: [pinned(b), pinned(c)], endpoint: ENDPOINT, policy: POLICY, context: group }), { code: 'denied', effects: 'none' });
 
-  // B 重新登记；终点 C 撤回登记：它在服务的端点交换立即强拆，之后没有这个端点。
-  await b.coda.serveTunnel(relayHandlers);
-  ({ hold, fetching } = await fetchHeld());
-  const handled = c.tunnelSeen.handle.length;
-  await c.tunnelReg.dispose();
-  assert.equal(net.active.size, 0);
-  hold.release();
-  await assert.rejects(fetching, { code: 'interrupted' });
-  net.wire = null;
+    // B 重新登记；终点 C 撤回登记：它在服务的端点交换立即强拆，之后没有这个端点。
+    await b.coda.serveTunnel(relayHandlers);
+    await fetchHeld();
+    handled = c.tunnelSeen.handle.length;
+    await c.tunnelReg.dispose();
+    assert.equal(net.active.size, 0);
+    hold.release();
+    await assert.rejects(fetching, { code: 'interrupted' });
+  } finally { hold?.release(); cancel.abort(); net.wire = null; }
   await assert.rejects(a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 }), { code: 'endpoint_unavailable', effects: 'none' });
   assert.equal(c.tunnelSeen.handle.length, handled);
 });

@@ -20,6 +20,7 @@
 // 中继交回的任期信号、拉黑、断网、解除好友、停机、经过的中继或终点撤回 `serveTunnel` 登记都立即强拆经过的隧道（两端收到 interrupted 错误，
 // 不是正常 EOF）；这些在拨号途中（等中继、等 authorize）发生的，拨号直接失败、不调 handle。
 // `net.wire` 是传输钩子（延迟、篡改、提前结束或截断），`net.tunnels` 记每次拨号与结果，各端 `tunnelSeen` 记 relay / authorize / handle 的调用。
+// 每次拨号另有只供测试诊断的 `events`：两端各自的写入、结束写半边、读到 EOF、销毁与隧道强拆，按发生顺序记。
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -73,7 +74,9 @@ export async function until(check, what = '条件成立') {
 export function groupNetwork(t, { clock = manualClock() } = {}) {
   const nodes = new Map(), pipes = new Set(), log = [], cards = new Map(), tokens = new Map();
   // events：好友单聊的 friend-chat/event 记录（账本），本端看得到作者是它或在 audience 里的。
-  // tunnels：每次隧道拨号 `{ id, from, route（各跳名字）, result（'ok' 或错误码）, edge?, trace }`；active：还开着的隧道。
+  // tunnels：每次隧道拨号 `{ id, from, route（各跳名字）, result（'ok' 或错误码）, edge?, trace, events }`；active：还开着的隧道。
+  // trace 是经 `net.wire` 送达对端的数据与 FIN；events 是诊断用的两端动作：`[role, 'write', 字节]`、`[role, 'end']`（结束写半边）、
+  // `[role, 'eof']`（读到 EOF）、`[role, 'destroy', 错误码或 null]`、`['cut', 错误码]`。
   const net = { clock, nodes, log, cards, events: [], tunnels: [], active: new Set(), wire: null };
   // 注入了传输故障的边（两端名字排序后用 `\0` 连接）。
   const failedEdges = new Set(), pairKey = (a, b) => [a.name, b.name].sort().join('\0');
@@ -257,9 +260,10 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       sides[role] = new Duplex({
         allowHalfOpen: true,
         read() {},
-        write(chunk, encoding, callback) { carry(role, chunk).then(() => callback(), callback); },
-        final(callback) { carry(role, null).then(() => callback(), callback); },
+        write(chunk, encoding, callback) { tunnel.events.push([role, 'write', chunk.length]); carry(role, chunk).then(() => callback(), callback); },
+        final(callback) { tunnel.events.push([role, 'end']); carry(role, null).then(() => callback(), callback); },
         destroy(error, callback) {
+          tunnel.events.push([role, 'destroy', error ? error.code ?? error.message : null]);
           const side = sides[role];
           if (!error && side.readableEnded && side.writableFinished) {
             if (++clean === 2) net.active.delete(tunnel);
@@ -267,6 +271,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
           callback(error);
         },
       });
+      sides[role].once('end', () => tunnel.events.push([role, 'eof']));
     }
     tunnel.done = role => sides[role].readableEnded && ended[role];
     return sides;
@@ -282,7 +287,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
    * 每次等完中继、authorize 都复查，已失效就拒绝（取消给 aborted，其余给 denied），不调 handle、不交出流。
    */
   async function openTunnel(from, { route, endpoint, policy, context, signal } = {}, { skipRelays = false } = {}) {
-    const record = { id: `tun-${randomUUID()}`, from: from.name, route: (route ?? []).map(hop => nodeOf(hop)?.name ?? '?'), trace: [] };
+    const record = { id: `tun-${randomUUID()}`, from: from.name, route: (route ?? []).map(hop => nodeOf(hop)?.name ?? '?'), trace: [], events: [] };
     net.tunnels.push(record);
     const refuse = (code, message, extra = {}) => { Object.assign(record, { result: code }, extra); return Object.assign(fail(code, message), extra); };
     if (!Array.isArray(route) || !route.length || route.length > MAX_ROUTE_EDGES || (route.length > 1 && typeof policy !== 'string')
@@ -291,9 +296,10 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     if (!from.online || !from.engine) throw refuse('service_unavailable', '本机还没连上网络');
     const hopOf = hop => ({ author: hop?.author, machine: hop?.machine });
     const source = pinnedOf(from), target = hopOf(route.at(-1)), path = [from], ctrl = new AbortController();
-    const tunnel = { id: record.id, path, ctrl, trace: record.trace, regs: new Set(), sides: null };
+    const tunnel = { id: record.id, path, ctrl, trace: record.trace, events: record.events, regs: new Set(), sides: null };
     tunnel.cut = error => {
       if (ctrl.signal.aborted) return;
+      tunnel.events.push(['cut', error?.code ?? error?.message]);
       ctrl.abort(error);
       net.active.delete(tunnel);
       for (const [role, side] of Object.entries(tunnel.sides ?? {})) if (!side.destroyed) side.destroy(tunnel.done(role) ? undefined : error);
