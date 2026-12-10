@@ -669,8 +669,8 @@ test('the friends are split by machine, titled with the machine name; the same f
   const [a, b, c] = page.all(n => n.tag === 'section' && !cls(n).startsWith('hero'));
   assert.deepEqual([a, b, c].map(section => page.all(n => n.tag === 'button' && cls(n).startsWith('f-tile'), section).length), [1, 2, 0]);
   assert.equal(addButtons(page).length, 3, 'every machine, even one without friends, has its own add-friend');
-  assert.ok(!c.textContent.includes('还没有好友') && !c.textContent.includes('位已互认'), 'a machine with no friends has only its group-chat entry and add-friend');
-  assert.deepEqual(page.all(n => n.tag === 'button', c).map(n => n.textContent), ['群聊', '添加好友']);
+  assert.ok(!c.textContent.includes('还没有好友') && !c.textContent.includes('位已互认'), 'a machine with no friends has only its group-chat, red-packet and add-friend entries');
+  assert.deepEqual(page.all(n => n.tag === 'button', c).map(n => n.textContent), ['群聊', '发红包', '添加好友']);
   assert.ok(!a.textContent.includes('位已互认'), 'and nothing needs attention on A, so no status strip');
   assert.ok(b.textContent.includes('1 位已互认') && b.textContent.includes('1 待互认'), 'B has a pending friend, so its own strip shows');
 });
@@ -2757,11 +2757,14 @@ test('a stored machine grant stays listed marked as an old single-machine grant,
 test('the agents lent to the friend: each row says in use, catalog pending or cleanup unfinished from the module\'s list, with the reasons; in use goes as the list stops saying it; revoke from the menu, lend from the picker', async t => {
   const FM = `ed25519:${'4a'.repeat(32)}`, FM2 = `ed25519:${'4b'.repeat(32)}`, ELSE = `ed25519:${'4c'.repeat(32)}`, CLAUDE = 'agent-claude';
   const row = (grant, machine, over = {}) => ({ grant, machine, agent: CLAUDE, createdAt: 1, status: 'available', ...over });
-  let listed = [row('l1', FM, { inUse: true }), row('l2', FM2, { status: 'catalog_pending', catalogError: 'Accord 暂时不可用' }),
+  const HISTORIC = { from: Date.parse('2026-12-05T00:00:00.001Z'), to: Date.parse('2026-12-06T00:00Z'), limit: 2, totalLimit: 3 };
+  let listed = [row('l1', FM, { inUse: true }), row('l2', FM2, { status: 'catalog_pending', catalogError: 'Accord 暂时不可用', quota: HISTORIC }),
     row('l3', FM, { status: 'revoked', revokedAt: 2, cleanup: 'incomplete', cleanupError: '借出状态清理没完成（后端正在停止）' }), row('l4', ELSE), row('l5', FM, { status: 'revoked', revokedAt: 2 })];
   const { page, log } = await open(t, { share: { 'agents.list': () => ({ grants: listed }), 'agents.targets': () => [{ id: CLAUDE, title: 'Claude' }],
-    'agents.revoke': msg => row(msg.grant, FM, { status: 'revoked', revokedAt: 3 }), 'agents.grant': msg => row('l6', undefined, { subject: msg.subject, label: msg.label, quota: msg.quota }),
-    'agents.edit': msg => row(msg.grant, undefined, { subject: { kind: 'rootAuthor', key: FRIEND }, label: msg.label, quota: msg.quota }) } });
+    'agents.revoke': msg => row(msg.grant, FM, { status: 'revoked', revokedAt: 3 }), 'agents.grant': msg => row('l6', undefined, { subject: msg.subject, label: msg.label }),
+    // 同持有机：省略的 quota 原样留着。
+    'agents.edit': msg => ({ ...(listed.find(g => g.grant === msg.grant) ?? row(msg.grant, undefined, { subject: { kind: 'rootAuthor', key: FRIEND } })), label: msg.label,
+      ...('quota' in msg ? { quota: msg.quota } : {}) }) } });
   log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, machine: FM, peerNode: 'studio', certified: true }, { node: 'n2', author: FRIEND, bound: true, machine: FM2, peerNode: 'laptop', certified: true }] }));
   await flush();
   tiles(page)[0].fire('click');
@@ -2796,30 +2799,37 @@ test('the agents lent to the friend: each row says in use, catalog pending or cl
   const input = (name = '展示名') => page.all(n => n.tag === 'input' && n.attrs['aria-label'] === name, picker)[0];
   const submit = () => page.all(n => n.tag === 'form', picker)[0].fire('submit', { preventDefault() {} });
   assert.equal(input().attrs.placeholder, 'Claude · A');
+  // 表单只有展示名：没有轮次、UTC 时间窗与分享勾选。
+  for (const name of ['开始时间（UTC，含）', '结束时间（UTC，不含）', '时间窗轮次上限', '累计轮次上限']) assert.equal(input(name), undefined, name);
+  assert.equal(page.all(n => n.tag === 'input' && n.attrs.type === 'checkbox', picker).length, 0);
+  assert.ok(!picker.textContent.includes('轮次') && !picker.textContent.includes('UTC'));
   input().value = '写文档';
-  input('开始时间（UTC，含）').value = '2026-12-05T00:00:00.001';
-  input('结束时间（UTC，不含）').value = '2026-12-06T00:00';
-  input('时间窗轮次上限').value = '2';
-  input('累计轮次上限').value = '3';
   submit();
   await flush();
   assert.equal(isVisible(picker), false);
   assert.deepEqual(sentOf(log, 'agents.grant').map(s => [s.msg.subject, s.msg.agent, s.msg.label, s.machine]),
     [[{ kind: 'rootAuthor', key: FRIEND }, CLAUDE, '写文档', 'a']]);
-  assert.deepEqual(sentOf(log, 'agents.grant')[0].msg.quota,
-    { from: Date.parse('2026-12-05T00:00:00.001Z'), to: Date.parse('2026-12-06T00:00Z'), limit: 2, totalLimit: 3 });
-  assert.match(rows()[2].textContent, /最多 2 轮.*累计最多 3 轮/);
+  assert.ok(!('quota' in sentOf(log, 'agents.grant')[0].msg) && !('shareQuota' in sentOf(log, 'agents.grant')[0].msg));
   assert.deepEqual(rows().map(one => badgeOf(page, one)), ['目录待同步', '清理没完成', '可用']);
   kebabOf(page, rows()[2]).fire('click');
   page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('修改展示名'), detail)[0].fire('click');
+  assert.ok(picker.textContent.includes('修改展示名'));
   assert.equal(input().value, '写文档');
-  assert.equal(input('开始时间（UTC，含）').value, '2026-12-05T00:00:00.001');
   input().value = '';
-  for (const name of ['开始时间（UTC，含）', '结束时间（UTC，不含）', '时间窗轮次上限', '累计轮次上限']) input(name).value = '';
   submit();
   await flush();
   assert.deepEqual(sentOf(log, 'agents.edit').map(s => [s.msg.grant, s.msg.label, s.machine]), [['l6', '', 'a']]);
-  assert.equal(sentOf(log, 'agents.edit')[0].msg.quota, null);
   assert.match(rows()[2].textContent, /Claude · A.*出借机：A/);
+  // 历史授权改名：载荷不带 quota、shareQuota，卡片上的轮次额度照旧只读显示。
+  assert.match(rows()[0].textContent, /最多 2 轮.*累计最多 3 轮/);
+  kebabOf(page, rows()[0]).fire('click');
+  page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('修改展示名'), detail)[0].fire('click');
+  input().value = '旧授权';
+  submit();
+  await flush();
+  const renamed = sentOf(log, 'agents.edit')[1].msg;
+  assert.deepEqual([renamed.grant, renamed.label], ['l2', '旧授权']);
+  assert.ok(!('quota' in renamed) && !('shareQuota' in renamed));
+  assert.match(rows()[0].textContent, /旧授权.*最多 2 轮.*累计最多 3 轮/);
   assert.ok(!rows()[2].textContent.includes('旧版单机授权') && !rows()[2].textContent.includes('TA 名下的机器'));
 });

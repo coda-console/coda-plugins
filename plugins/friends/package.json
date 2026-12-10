@@ -4,13 +4,13 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.31.0",
+  "version": "0.32.0",
   "categories": [
     "Skills 与工具"
   ],
   "type": "module",
   "engines": {
-    "coda": 60
+    "coda": 61
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -37,9 +37,10 @@
     "coda/agent@1": ["read"],
     "coda/agent-quota@1": ["read"],
     "coda/resource@1": ["read"],
-    "coda/usage@1": ["executions"]
+    "coda/usage@1": ["read", "executions"]
   },
   "optionalUses": {
+    "coda/usage@1": ["settlement"],
     "claude/friend-runtime@1": ["session"],
     "antigravity/friend-runtime@1": ["session"],
     "codex/friend-runtime@1": ["session"],
@@ -309,7 +310,10 @@
                     "required": ["from", "to", "limit"],
                     "additionalProperties": false
                   },
-                  "revokedAt": { "type": "integer", "minimum": 0 }
+                  "revokedAt": { "type": "integer", "minimum": 0 },
+                  "role": { "const": "transit" },
+                  "dir": { "const": 2 },
+                  "upstreamTarget": { "type": "string" }
                 },
                 "required": ["authorizationId", "friend", "subject", "agent", "agentId", "title"],
                 "additionalProperties": false
@@ -343,7 +347,7 @@
       {
         "name": "friends/agent-bridge@1",
         "title": "借给好友的 Agent 的好友桥",
-        "description": "好友来访的兼容入口与同空间 Agent 授权管理。新建授权只按已认证的好友根身份授出；历史上的单机授权仍可列出与撤销。原生隔离运行时由持有机复查授权和额度。目录摘要仅供发现和管理。",
+        "description": "好友来访的兼容入口与同空间 Agent 授权管理。新建授权只按已认证的好友根身份授出；历史上的单机授权仍可列出与撤销。原生隔离运行时由持有机复查授权和额度。目录摘要（含转借红包经中转运行时的 offer，与本机不透明的节点标记 nodeTag，同空间按它合起来防环）仅供发现和管理。",
         "spec": { "type": "object", "properties": {"author": {"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}}, "additionalProperties": false },
         "status": { "type": "object", "properties": {
           "offers": { "type": "array", "items": { "type": "object", "properties": {
@@ -352,8 +356,14 @@
             "runtime": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
             "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor","machine"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
             "label": {"type":"string"},
-            "shareQuota": {"type":"boolean"}
-          }, "required": ["grant", "agent", "runtime", "subject", "label"], "additionalProperties": false } }
+            "shareQuota": {"type":"boolean"},
+            "grantKind": {"const":"packet"},
+            "expiresAt": {"type":"integer","minimum":0},
+            "transit": {"const":true},
+            "lineage": {"type":"array","maxItems":16,"items":{"type":"string","pattern":"^[0-9a-f]{32}$"}},
+            "tiers": {"type":"object"}
+          }, "required": ["grant", "agent", "runtime", "subject", "label"], "additionalProperties": false } },
+          "nodeTag": {"type":"string","pattern":"^[0-9a-f]{32}$"}
         }, "additionalProperties": false },
         "operations": {
           "list-grants": {
@@ -434,7 +444,16 @@
                 "to": { "type": "integer", "minimum": 0 },
                 "limit": { "type": "integer", "minimum": 0 },
                 "isolation": {"type":"object","properties":{"machine":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"},"rootAuthor":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["machine"],"additionalProperties":false},
-                "totalLimit": { "type": "integer", "minimum": 0 }
+                "totalLimit": { "type": "integer", "minimum": 0 },
+                "maxInflight": { "type": "integer", "minimum": 1 },
+                "settlementRevision": { "type": "integer", "minimum": 0 },
+                "requireSettlement": { "type": "boolean" },
+                "denied": {
+                  "type": "object",
+                  "properties": { "code": { "type": "string", "minLength": 1 }, "message": { "type": "string" } },
+                  "required": ["code", "message"],
+                  "additionalProperties": false
+                }
               },
               "required": ["subject", "id", "from", "to", "limit"],
               "additionalProperties": false
@@ -521,7 +540,32 @@
             }
           },
           "quota-summary": {
-            "description": "好友读本机借出 Agent 的脱敏剩余套餐额度，只含各窗口的名称、剩余比例与重置时间。授权须开启 shareQuota，由持有机复验；不启动 Agent、不占轮次。",
+            "description": "好友读本机借出 Agent 的脱敏剩余套餐额度，只含各窗口的名称、剩余比例与重置时间。普通授权默认可读，红包授权与显式屏蔽的不给，由持有机复验；不启动 Agent、不占轮次。",
+            "shape": "read",
+            "input": {
+              "type": "object",
+              "properties": { "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"} },
+              "required": ["grant"],
+              "additionalProperties": false
+            }
+          },
+          "packet-claim": {
+            "description": "已互认的好友领一份本机发出的红包（issuer 是签名体里的正本机：正本在同空间别台的，入口单跳交给它）：按宿主核过的好友根身份限领一次，同一根身份重复领给回原来那份；expectedRoot 是领取方确认时选定的根身份，与宿主认证的来访根身份不一致就不领（conflict）；codeDigest 是领取方确认的分享码的 SHA-256（小写十六进制），与正本存的分享码对不上也不领（conflict）；应答 JSON 的 ok 为 false 时带 code（expired、exhausted、revoked、not_found、service_unavailable、conflict）。",
+            "shape": "read",
+            "input": {
+              "type": "object",
+              "properties": {
+                "packet": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+                "issuer": {"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"},
+                "expectedRoot": {"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"},
+                "codeDigest": {"type":"string","pattern":"^[0-9a-f]{64}$"}
+              },
+              "required": ["packet"],
+              "additionalProperties": false
+            }
+          },
+          "packet-budget": {
+            "description": "好友读自己领到的那份红包的余额：额度、已扣、剩余、过期时刻、状态与待核算，不含出借方的套餐额度。",
             "shape": "read",
             "input": {
               "type": "object",
@@ -553,6 +597,7 @@
       "friends/session-share@1",
       "friends/agent-bridge@1",
       "coda/agent-runtime-gateway@1",
+      "coda/agent-runtime@1",
       "coda/resource@1"
     ],
     "records": [
@@ -567,7 +612,8 @@
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
       { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary"] }
+      { "kind": "coda/agent-runtime@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary", "packet-claim", "packet-budget"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",
@@ -575,7 +621,9 @@
       "friends/rpc-answer",
       "friends/rpc-agents",
       "friends/rpc-agent-targets",
-      "friends/session-read"
+      "friends/session-read",
+      "friends/quota-packet",
+      "friends/bridge-entry"
     ]
   },
   "license": "MIT",

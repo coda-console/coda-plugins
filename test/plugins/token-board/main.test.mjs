@@ -1896,6 +1896,22 @@ test('Models.dev 只补缺价，两路刷新各自保留上次成功的报价', 
   deactivate();
 });
 
+test('跨价源两阶段：LiteLLM 只有基础型号、Models.dev 有完整 -thinking 型号时，-thinking 记在 Models.dev 的价格记录里，不按 LiteLLM 剥尾缀的基础价', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const usage = [named(at, 'claude-opus-5-5-thinking'), named(at, 'claude-opus-5-5-high')];
+  const host = fake({ state, usage });
+  host.litellm = LITELLM;
+  host.modelsDev = { anthropic: { models: { 'claude-opus-5-5-thinking': { cost: { input: 9, output: 45, cache_read: 0.9 } } } } };
+  activate(host.coda);
+  await host.boot();
+  const supplement = host.written.find(item => item.key === 'prices/models-dev')?.spec;
+  assert.deepEqual(supplement.models, { 'claude-opus-5-5-thinking': [9, 45, 0.9, 0] });
+  // 两边都没有完整型号的才剥尾缀，按主价源的基础型号计价。
+  assert.deepEqual(pricesOf(host).models, { 'claude-opus-5-5-high': [4, 20, 0.2, 5] });
+  deactivate();
+});
+
 // ——— 和好友之间的借用 ———
 
 test('借用：本机执行记录对上好友插件的借用对照，写成这台的 lending 记录（只在本机目录，不经网关发布）；对不上、没有权限、没装好友插件都不写', async t => {

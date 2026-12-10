@@ -1,15 +1,18 @@
-// 借用侧的好友额度：好友借给本机、且出借方开了 shareQuota 的 Agent，经认证的好友流读它脱敏后的剩余额度，缓存在内存里，
+// 借用侧的好友额度：好友借给本机、目录里带 shareQuota 的 Agent（出借方对普通授权默认都带），经认证的好友流读它脱敏后的剩余额度，缓存在内存里，
 // 发布成本机的 `coda/resource@1`（资源看板）并供好友页读（borrowed.list / borrowed.refresh）。
 // - 只对 shareQuota 的借入目标发请求；同一目标进行中的请求共用一个 Promise；自动（目录出现、轮后）的有最短冷却，手动（force）没有；每次请求有时限。
 //   自动刷新撞上冷却时不丢弃：按目标预约一次冷却到期后的补刷（同一目标只留一个，force、目标没了、close 都会清掉）。
 // - 缓存与 coda/agent-runtime-gateway@1 无关：额度更新不动目录的 catalogRevision。
 // - 目标从目录消失、关了分享、出借方答 forbidden / not_found：马上清掉读数并重投影。离线、超时：留着上次的读数与时刻，只标失败。
 // - 过了重置点的窗口一律是「未知」，不给 fraction；缓存里最早的未来重置点到了就重投影。
+// - 红包授权（目录带 grantKind: packet）不读出借方套餐：读 packet-budget，只展示这份红包剩余的美元（含待核算提示）与到期时间。
+//   读到可恢复的状态（待核算暂停、还能用但有待核算、上游不可用）或没读到（离线、超时）时，过 RECOVER_MS 再自动读一次，直到恢复或不可恢复：
+//   中转机据此读数拦下游，上游解除暂停后不必等新的执行或重启就能放行。
 import { BRIDGE } from './agent-lending.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' }, USAGE = { kind: 'coda/usage@1', id: 'local' };
 export const RESOURCE = 'coda/resource@1';
-export const COOLDOWN_MS = 15_000, TIMEOUT_MS = 8_000;
+export const COOLDOWN_MS = 15_000, TIMEOUT_MS = 8_000, RECOVER_MS = 60_000;
 const MAX_PAGES = 4000, MAX_TIMER_MS = 2 ** 31 - 1, MAX_RESOURCES = 50, MAX_VALUES = 8;
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'unknown']);
 // coda/resource@1 的 time 取值格式。
@@ -37,6 +40,30 @@ function sanitize(body) {
     ...(typeof observed === 'number' && Number.isFinite(observed) || timeOf(observed) ? { observedAt: observed } : {}) };
 }
 
+const PACKET_STATUS = { revoked: '已被收回', expired: '已过期', exhausted: '已用完', paused_audit: '有待核算的轮次，暂停使用', upstream_unavailable: '上游不可用' };
+const isPacket = target => target?.grantKind === 'packet';
+// 红包读数里过一阵可能自己好的状态：再读一次才知道。还能用但有一笔待核算的（出借方结清或核销后清掉）也算。
+const RECOVERABLE = new Set(['paused_audit', 'upstream_unavailable']);
+const recoverable = entry => entry.status === 'failed' || Boolean(entry.error) || RECOVERABLE.has(entry.packetStatus)
+  || entry.packetStatus === 'active' && entry.pendingAudit === true;
+const money = microUsd => `$${(microUsd / 1_000_000).toFixed(2)}`;
+const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
+// 出借方答来的红包余额只认这几个字段。
+function sanitizePacket(body) {
+  if (body?.kind !== 'packet_budget') return { status: 'unavailable', reason: 'error', windows: [] };
+  return { status: 'ok', kind: 'packet', windows: [], budgetMicroUsd: count(body.budgetMicroUsd), spentMicroUsd: count(body.spentMicroUsd),
+    remainingMicroUsd: count(body.remainingMicroUsd), expiresAt: count(body.expiresAt), packetStatus: Object.hasOwn(PACKET_STATUS, body.status) ? body.status : 'active',
+    unpricedTokens: count(body.unpricedTokens), pendingAudit: body.pendingAudit === true };
+}
+const daysLeft = (expiresAt, now) => (expiresAt <= now ? '已过期' : `剩 ${Math.ceil((expiresAt - now) / 86_400_000)} 天`);
+function packetValues(entry, now) {
+  if (entry?.kind !== 'packet') return valuesOf(entry, now);
+  return [{ label: '剩余', value: `${money(entry.remainingMicroUsd)}${entry.pendingAudit ? '（有待核算）' : ''}` },
+    { label: '到期', value: daysLeft(entry.expiresAt, now), time: new Date(entry.expiresAt).toISOString() },
+    ...(entry.packetStatus !== 'active' ? [{ label: '状态', value: PACKET_STATUS[entry.packetStatus] }] : []),
+    ...(entry.error ? [{ label: '状态', value: '暂时读不到，显示上次读数' }] : [])];
+}
+
 // 展示用的窗口：过了重置点的是未知，没有读数的也是未知，都不带 remainingFraction 的数值。
 const windowsAt = (entry, now) => (entry?.windows ?? []).map(window => ({ ...window,
   remainingFraction: window.remainingFraction === null || expired(window, now) ? null : window.remainingFraction }));
@@ -59,12 +86,13 @@ function valuesOf(entry, now) {
  * 一条记录至多 50 个资源，多出来的按组拆成同名「好友借用」的记录（borrowed、borrowed-2……），不丢。不写 identity、signIn、按钮。
  */
 export function projectResourceRecords(targets, cache, now) {
-  const shown = (targets ?? []).filter(target => target.shareQuota === true && cache.get(target.targetId)?.windows?.length);
+  const shown = (targets ?? []).filter(target => (isPacket(target) ? cache.get(target.targetId)?.kind === 'packet'
+    : target.shareQuota === true && cache.get(target.targetId)?.windows?.length));
   const records = [];
   for (let from = 0; from < shown.length; from += MAX_RESOURCES) {
     const resources = shown.slice(from, from + MAX_RESOURCES).map(target => ({
       name: text([target.friendName, target.label].filter(Boolean).join(' · ')) || '好友借用的 Agent',
-      values: valuesOf(cache.get(target.targetId), now).slice(0, MAX_VALUES), buttons: [],
+      values: (isPacket(target) ? packetValues : valuesOf)(cache.get(target.targetId), now).slice(0, MAX_VALUES), buttons: [],
     }));
     const key = from ? `borrowed-${from / MAX_RESOURCES + 1}` : 'borrowed';
     records.push({ key, spec: { type: key, title: '好友借用', resources } });
@@ -73,13 +101,13 @@ export function projectResourceRecords(targets, cache, now) {
 }
 
 /**
- * `targets()`：网关此刻的借入目标；`timers`、`now`、`timeoutMs`、`cooldownMs` 供测试注入。
+ * `targets()`：网关此刻的借入目标；`timers`、`now`、`timeoutMs`、`cooldownMs`、`recoverMs` 供测试注入。
  */
-export function createBorrowedQuota(coda, { targets, timers = globalThis, now = Date.now, timeoutMs = TIMEOUT_MS, cooldownMs = COOLDOWN_MS,
+export function createBorrowedQuota(coda, { targets, timers = globalThis, now = Date.now, timeoutMs = TIMEOUT_MS, cooldownMs = COOLDOWN_MS, recoverMs = RECOVER_MS,
   log = message => console.error(message) }) {
   const cache = new Map(), inflight = new Map(), attempted = new Map(), later = new Map(), seen = new Set(), startedAt = now();
   let stopped = false, expiry = null, written = null, chain = Promise.resolve(), scanning = null, baselined = false;
-  const shared = () => (targets() ?? []).filter(target => target.shareQuota === true);
+  const shared = () => (targets() ?? []).filter(target => target.shareQuota === true || isPacket(target));
   const find = id => shared().find(target => target.targetId === id);
 
   function project() {
@@ -109,10 +137,11 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
   const changed = () => { schedule(); return project(); };
 
   async function query(target, signal) {
-    const suffix = `/${[target.channel, target.scope, BRIDGE, target.bridge].map(encodeURIComponent).join('/')}/streams/quota-summary`;
+    const stream = isPacket(target) ? 'packet-budget' : 'quota-summary';
+    const suffix = `/${[target.channel, target.scope, BRIDGE, target.bridge].map(encodeURIComponent).join('/')}/streams/${stream}`;
     const response = await coda.openStream(ACCORD, 'friend', { suffix, search: `?${new URLSearchParams({ grant: target.grant })}`, signal });
     if (!response.ok) throw Object.assign(new Error(`好友答 ${response.status}`), { code: response.status === 403 ? 'forbidden' : response.status === 404 ? 'not_found' : 'failed' });
-    return sanitize(await response.json());
+    return (isPacket(target) ? sanitizePacket : sanitize)(await response.json());
   }
 
   // 一笔进行中的请求：到时限、或被取消（abort）都让它立刻结束，不管好友那头有没有理会 signal。
@@ -131,6 +160,14 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
   function clearLater(id) {
     timers.clearTimeout(later.get(id));
     later.delete(id);
+  }
+
+  // 红包读数可恢复：过 recoverMs 再读一次（与冷却补刷共用一个预约，已有的先到先读，读完仍可恢复的再约）。
+  function recoverLater(id) {
+    if (stopped || later.has(id)) return;
+    const timer = timers.setTimeout(() => { later.delete(id); refreshTarget(id, false); }, recoverMs);
+    timer?.unref?.();
+    later.set(id, timer);
   }
 
   // 取消进行中的请求并从表里拿掉：它的结果不会再写缓存。
@@ -158,6 +195,7 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
     if (stopped || inflight.get(target.targetId) !== request) return null;
     if (entry.status === 'denied') clearLater(target.targetId);
     cache.set(target.targetId, entry);
+    if (isPacket(target) && recoverable(entry)) recoverLater(target.targetId);
     await changed();
     return entry;
   }
@@ -190,7 +228,14 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
 
   function list() {
     const at = now();
-    return (targets() ?? []).map(({ targetId, providerId, grant, friend, friendName, label, agent, location, available, shareQuota }) => {
+    return (targets() ?? []).map(({ targetId, providerId, grant, friend, friendName, label, agent, location, available, shareQuota, grantKind, expiresAt }) => {
+      if (grantKind === 'packet') {
+        const entry = cache.get(targetId), packet = entry?.kind === 'packet' ? entry : null;
+        return { targetId, providerId, grant, friend, friendName, label, agent, location, available, shareQuota: false, grantKind, quota: null,
+          packet: { expiresAt: packet?.expiresAt ?? expiresAt ?? null, ...(packet ? { budgetMicroUsd: packet.budgetMicroUsd, spentMicroUsd: packet.spentMicroUsd,
+            remainingMicroUsd: packet.remainingMicroUsd, status: packet.packetStatus, unpricedTokens: packet.unpricedTokens, pendingAudit: packet.pendingAudit,
+            fetchedAt: packet.fetchedAt, ...(packet.error ? { error: packet.error } : {}) } : {}), ...(entry?.status === 'denied' || entry?.status === 'failed' ? { state: entry.status } : {}) } };
+      }
       const entry = shareQuota === true ? cache.get(targetId) : undefined;
       return { targetId, providerId, grant, friend, friendName, label, agent, location, available, shareQuota,
         quota: entry ? { status: entry.status, ...(entry.reason ? { reason: entry.reason } : {}), ...(entry.observedAt !== undefined ? { observedAt: entry.observedAt } : {}),

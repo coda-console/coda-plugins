@@ -26,7 +26,7 @@ const until = async (check, what = '条件') => {
 // 本机的 Accord：身份与证书可换，记录按页吐（cursor 是下标），发布记下来；过期的证书发布会失败（invalid_state）。
 // `machine` 是本机的机器钥匙：绑了个人身份时在 `status.certificate.key`，没绑（certificate 为 null）时就是作者；`signer: "machine"` 用它签，不看证书。
 function accordFake({ author = A, certificate = ACTIVE, machine = MK, friends = [], pageSize = 2 } = {}) {
-  const fake = { author, certificate, machine, friends, pageSize, records: [], queries: [], calls: [], listeners: new Set(), failure: null, loop: false, withCertificateKey: true, gets: 0, getGate: null, callGate: null, onCall: null, queryGate: null, queryFailure: null };
+  const fake = { author, certificate, machine, friends, pageSize, records: [], queries: [], calls: [], entries: [], listeners: new Set(), failure: null, loop: false, withCertificateKey: true, gets: 0, getGate: null, callGate: null, onCall: null, queryGate: null, queryFailure: null };
   const certificateOf = () => fake.certificate === null ? null : { ...fake.certificate, key: fake.machine };
   const entry = () => ({ kind: 'coda/accord@1', id: 'local', local: true, spec: { author: fake.author },
     status: { friends: structuredClone(fake.friends), ...(fake.withCertificateKey ? { certificate: certificateOf() } : {}) } });
@@ -50,6 +50,8 @@ function accordFake({ author = A, certificate = ACTIVE, machine = MK, friends = 
     },
     call: async (ref, operation, input) => {
       assert.deepEqual([ref.kind, ref.id, operation], ['coda/accord@1', 'local', 'publish']);
+      // 好友桥启动时发的桥入口（lib/agent-lending.mjs）另记，不算网关的发布。
+      if (input.kind === 'friends/bridge-entry') return (fake.entries.push(structuredClone(input)), { author: input.expectAuthor, kind: input.kind, id: input.id, version: 1, audience: input.audience });
       fake.calls.push(structuredClone(input));
       await fake.onCall?.();
       await fake.callGate;
