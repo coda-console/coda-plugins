@@ -1300,6 +1300,9 @@ test('calling a proxy sends the friend\'s command alone: the caller refuses a re
 test('a grant record this side cannot verify (how an older version meets a directories grant) leaves an already registered proxy in place but unusable, with a channel status, and nothing is sent', async t => {
   const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world);
   const grant = await granted(h, c);
+  // 持有方先停下来再往目录里放替代正文：它刚启动后的第一次 Accord 变化会把授权记录全部过一遍，晚到时会看到目录里的正文与授权表不符，按 v1 重签回去。
+  h.node.deaf = true;
+  await h.holder.tick();
   // 旧版收到仅限目录的授权记录时的处境：记录在目录里、正文非空，却过不了它的校验（v 不是 1、多出一项）。这里用同样过不了校验的正文替代，走的是同一条路。
   world.inject({ author: HM, kind: GRANT, id: grant, body: { ...grantRecord({ holder: HM, grantee: ROOT, grant, spec: SPEC, available: true, grantedAt: START }).body, v: 3 }, audience: [ROOT] });
   await c.caller.tick();
@@ -1314,6 +1317,9 @@ test('after a restart a proxy that is only read back from its record (the grant 
   const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world);
   const grant = await granted(h, c);
   assert.equal((await c.caller.list())[0].ownerTitle, 'zzy#1948');
+  // 持有方先停下来（同上一条）：不然它晚到的授权记录同步会把替代正文按 v1 重签回去，重启后读到的就是有效的授权记录。
+  h.node.deaf = true;
+  await h.holder.tick();
   c.stop();
   world.inject({ author: HM, kind: GRANT, id: grant, body: { ...grantRecord({ holder: HM, grantee: ROOT, grant, spec: SPEC, available: true, grantedAt: START }).body, v: 3 }, audience: [ROOT] });
   const next = await restarted(t, world, c);
