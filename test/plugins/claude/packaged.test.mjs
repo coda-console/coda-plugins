@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -254,4 +254,105 @@ test('a packaged session offers no Ultracode and no compaction', async t => {
   assert.deepEqual((await c.request('_coda/session/compact', { sessionId: c.sessionId })).result,
     { compacted: false, reason: '封装会话禁用了斜杠命令，无法使用 /compact' });
   assert.equal(c.query.received.some(m => m.message.content === '/compact'), false);
+});
+
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC';
+const image = (data = PNG, mimeType = 'image/png') => ({ type: 'image', data, mimeType });
+
+test('a packaged session declares image prompts and gives Claude the images of a prompt in order, with the text or alone', async t => {
+  const c = await setup(t, { env: PACKAGED });
+  assert.equal((await c.initialize()).result.agentCapabilities.promptCapabilities.image, true);
+  await c.open();
+  const titled = [];
+  const heard = c.session.heard.bind(c.session);
+  c.session.heard = content => { titled.push(content); return heard(content); };
+  const send = prompt => request(c, prompt);
+  const request = (c, prompt) => c.request('session/prompt', { sessionId: c.sessionId, prompt });
+  assert.equal((await send([{ type: 'text', text: '看图' }, image(), { type: 'text', text: '再看' }, image('QUJD', 'image/jpeg')])).result.stopReason, 'end_turn');
+  assert.deepEqual(c.query.received.at(-1).message.content, [
+    { type: 'text', text: '看图' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } },
+    { type: 'text', text: '再看' }, { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'QUJD' } }]);
+  // Only an image: no empty text.
+  await send([image()]);
+  assert.deepEqual(c.query.received.at(-1).message.content, [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }]);
+  // The types the API takes go in whatever their case, named as the API names them.
+  await send([image(), image('QUJD', 'IMAGE/WebP')]);
+  assert.deepEqual(c.query.received.at(-1).message.content, [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } },
+    { type: 'image', source: { type: 'base64', media_type: 'image/webp', data: 'QUJD' } }]);
+  // What the title is made of is the text alone, never an image's data.
+  assert.deepEqual(titled, ['看图\n再看', '', '']);
+  assert.equal(titled.join('').includes(PNG), false);
+  assertSealed(c.query);
+});
+
+// Images Claude cannot be given: of a type the API does not take, with a type that is no string, with no data; each alone and
+// among text and an image it can be given.
+const unfit = [image('Qk0=', 'image/bmp'), image('JVBERi0=', 'application/pdf'), { type: 'image', data: PNG, mimeType: 42 }, image('')]
+  .flatMap(bad => [[bad], [{ type: 'text', text: '混合' }, image(), bad]]);
+const invalid = { code: -32602, message: /图片/ };
+
+test('a prompt or a steering message with an image Claude cannot be given is refused: nothing of it goes to Claude or into the title', async t => {
+  const c = await setup(t, { env: PACKAGED });
+  await c.open();
+  const titled = [];
+  const heard = c.session.heard.bind(c.session);
+  c.session.heard = content => { titled.push(content); return heard(content); };
+  // An invalid input, not a session ended: no recovery mark, and the session goes on running.
+  const { error } = await c.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text: '混合' }, image('Qk0=', 'image/bmp')] });
+  assert.equal(error.code, -32602);
+  assert.match(error.message, /不支持的图片格式：image\/bmp/);
+  assert.equal(error.data?._meta?.coda?.failure, undefined);
+  for (const prompt of unfit) {
+    await assert.rejects(c.session.prompt({ prompt }), error => invalid.message.test(error.message) && error.code === invalid.code
+      && error.data?._meta?.coda?.failure === undefined);
+  }
+  assert.equal(c.session.phase, 'running');
+  assert.equal((await c.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text: '看图' }, image()] })).result.stopReason, 'end_turn');
+  assert.deepEqual(c.query.received.at(-1).message.content,
+    [{ type: 'text', text: '看图' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }]);
+  // Steered with no turn going, into one, or with as many waiting as may be: refused all the same, neither handed back to be
+  // sent as a prompt nor injected.
+  const steer = prompt => c.request('_session/steering', { sessionId: c.sessionId, prompt });
+  const refusedSteering = async () => {
+    for (const prompt of unfit) {
+      const steered = await steer(prompt);
+      assert.equal(steered.error?.code, -32602, JSON.stringify(steered));
+      assert.match(steered.error.message, /图片/);
+    }
+  };
+  await refusedSteering();
+  const pending = c.prompt('tool-round'); await until(() => c.query.inputId);
+  await refusedSteering();
+  assert.equal(c.session.steering.size, 0);
+  const steered = Array.from({ length: 32 }, (_, i) => `插话 ${i + 1}`);
+  for (const text of steered) assert.deepEqual((await steer([{ type: 'text', text }])).result, { outcome: 'injected' });
+  await refusedSteering();
+  assert.equal(c.session.steering.size, 32);
+  await writeFile(join(c.cwd, '.finish-tool'), '');
+  assert.equal((await pending).result.stopReason, 'end_turn');
+  assert.deepEqual(c.query.received.slice(1).map(m => m.message.content), ['tool-round', ...steered]);
+  assert.deepEqual(titled, ['看图', 'tool-round', ...steered]);
+});
+
+test('a borrowed isolated session refuses an image Claude cannot be given before the prompt waits to run, and runs one it can as given', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'coda-claude-isolated-image-'));
+  let session;
+  t.after(async () => { await session?.close(); await rm(directory, { recursive: true, force: true }); });
+  const fixture = fixtureSdk(), started = [];
+  // Not the host's environment: a borrowed run takes no CODA_AGENT_POLICY.
+  session = new ClaudeSession({ sdk: { ...fixture, query(input) { const query = fixture.query(input); started.push(query); return query; } },
+    env: { CODA_PLUGIN_STATE: directory }, borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' },
+      isolated: { signal: new AbortController().signal, resume() {}, suspend() {}, settled: () => false } } });
+  await session.open({ cwd: directory });
+  for (const prompt of unfit) {
+    const refused = session.prompt({ prompt });
+    assert.equal(session.pendingInputs.length, 0);
+    await assert.rejects(refused, error => invalid.message.test(error.message) && error.code === invalid.code
+      && error.data?._meta?.coda?.failure === undefined);
+  }
+  assert.equal(started.at(-1).received.length, 0);
+  assert.equal((await session.prompt({ prompt: [{ type: 'text', text: '先说' }] })).stopReason, 'end_turn');
+  assert.equal((await session.prompt({ prompt: [{ type: 'text', text: '看图' }, image()] })).stopReason, 'end_turn');
+  assert.deepEqual(started.at(-1).received.map(m => m.message.content), ['先说',
+    [{ type: 'text', text: '看图' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }]]);
 });
