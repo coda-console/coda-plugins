@@ -20,22 +20,24 @@ const realLane = (over = {}) => ({ attemptId: uuid('a'), ownerRunId: RUN, host: 
 
 test('纯文本备注原样作为安装结果，默认单条「设备」验收项', () => {
   const text = '  github.com/acme/app 1111\nacme/web 2222  \n';
-  assert.deepEqual(parseInstallNote(text), { structured: false, installedText: text, installedLines: ['github.com/acme/app 1111', 'acme/web 2222'],
+  assert.deepEqual(parseInstallNote(text, { mode: 'plain' }), { structured: false, installedText: text, installedLines: ['github.com/acme/app 1111', 'acme/web 2222'],
     items: [{ target: '设备', guide: '', lane: false }], lane: null });
-  assert.deepEqual(parseInstallNote('').items, [{ target: '设备', guide: '', lane: false }]);
+  assert.deepEqual(parseInstallNote('', { mode: 'plain' }).items, [{ target: '设备', guide: '', lane: false }]);
 });
 
+const manifest = text => parseInstallNote(text, { mode: 'manifest' });
+
 test('结构化备注：installed 数组或文本、items 默认值、lane 时 item 默认用泳道', () => {
-  const parsed = parseInstallNote(note({ installed: ['acme/app 1111', ' ', 'acme/web 2222'], items: [{ target: 'Mac', guide: ' 打开设置页 ' }, { target: 'iPhone' }] }));
+  const parsed = manifest(note({ installed: ['acme/app 1111', ' ', 'acme/web 2222'], items: [{ target: 'Mac', guide: ' 打开设置页 ' }, { target: 'iPhone' }] }));
   assert.deepEqual(parsed, { structured: true, installedText: 'acme/app 1111\nacme/web 2222', installedLines: ['acme/app 1111', 'acme/web 2222'],
     items: [{ target: 'Mac', guide: '打开设置页', lane: false }, { target: 'iPhone', guide: '', lane: false }], lane: null });
-  assert.deepEqual(parseInstallNote(note({ installed: 'a 1\nb 2' })).installedLines, ['a 1', 'b 2']);
-  assert.deepEqual(parseInstallNote(note({})).items, [{ target: '设备', guide: '', lane: false }]);
-  const withLane = parseInstallNote(note({ lane: lane(), items: [{ target: '后端泳道' }, { target: 'Mac', lane: false }] }));
+  assert.deepEqual(manifest(note({ installed: 'a 1\nb 2' })).installedLines, ['a 1', 'b 2']);
+  assert.deepEqual(manifest(note({})).items, [{ target: '设备', guide: '', lane: false }]);
+  const withLane = manifest(note({ lane: lane(), items: [{ target: '后端泳道' }, { target: 'Mac', lane: false }] }));
   assert.deepEqual(withLane.items.map(i => i.lane), [true, false]);
   assert.deepEqual(withLane.lane, lane());
   // 给了 lane 又省略 items：默认单项用泳道，能出「进入泳道」。
-  const laneOnly = parseInstallNote(note({ lane: lane() }));
+  const laneOnly = manifest(note({ lane: lane() }));
   assert.deepEqual(laneOnly.items, [{ target: '设备', guide: '', lane: true }]);
   assert.equal(currentAcceptanceCard(initAcceptance({ heads: [], installedText: '', items: laneOnly.items, lane: laneOnly.lane })).useLane, true);
 });
@@ -61,8 +63,7 @@ test('结构化备注的非法输入都拒收', () => {
     [note({ lane: lane({ walkthrough: {} }) }), /不接受字段 walkthrough/],
     [note({ lane: lane({ v: 1 }) }), /不认识的字段 v/],
   ];
-  for (const [text, error] of cases) assert.match(parseInstallNote(text).error, error, text);
-  assert.ok(parseInstallNote('[1]').error === undefined, '不以 { 开头按纯文本');
+  for (const [text, error] of cases) assert.match(manifest(text).error, error, text);
 });
 
 test('lane 字段逐项校验', () => {
@@ -91,21 +92,24 @@ test('批次 2 真实 11 字段输出照收：可选字段出现时校验格式�
   const { environment, projectId, fixtureCommit, ...required } = realLane();
   assert.equal(laneProblem(required), null);
   assert.equal(laneProblem(realLane({ backendProjectId: 'coda-backend', openRunId: uuid('e') })), null);
-  const parsed = parseInstallNote(note({ installed: ['acme/app 1111'], lane: realLane() }), { mode: 'manifest' });
+  const parsed = manifest(note({ installed: ['acme/app 1111'], lane: realLane() }));
   assert.deepEqual(parsed.lane, { ...required, environment: 'preview', demoProjectId: 'demo-project', fixtureCommit: sha('f') });
   assert.ok(!('projectId' in parsed.lane) && !('backendProjectId' in parsed.lane));
   assert.deepEqual(parsed.items, [{ target: '设备', guide: '', lane: true }]);
   // 同时给了 projectId 与相同的 backendProjectId：说明 projectId 是 demo-repo，不是后端项目。
   assert.equal(laneProblem(realLane({ backendProjectId: 'demo-project' })), DEMO_PROJECT);
   assert.match(DEMO_PROJECT, /projectId 是泳道里 demo-repo 的项目，不是后端项目/);
-  assert.equal(parseInstallNote(note({ lane: realLane({ backendProjectId: 'demo-project' }) }), { mode: 'manifest' }).error, DEMO_PROJECT);
+  assert.equal(manifest(note({ lane: realLane({ backendProjectId: 'demo-project' }) })).error, DEMO_PROJECT);
+  // backendProjectId 可省略（调用方从可信来源补齐），填了就校验格式并原样带出，由调用方核对。
+  assert.equal(manifest(note({ lane: realLane({ backendProjectId: ' ' }) })).error, 'lane.backendProjectId 须为非空字符串');
+  assert.equal(manifest(note({ lane: realLane({ backendProjectId: 'coda-backend' }) })).lane.backendProjectId, 'coda-backend');
   // 未知字段、planDigest、walkthrough、lane-binding-v1 仍拒收。
   for (const [key, error] of [['planDigest', /不接受字段 planDigest/], ['walkthrough', /不接受字段 walkthrough/], ['lane-binding-v1', /不接受字段 lane-binding-v1/], ['demoProjectId', /不认识的字段 demoProjectId/], ['v', /不认识的字段 v/]]) {
     assert.match(laneProblem(realLane({ [key]: 'x' })), error, key);
   }
 });
 
-test('备注按所选答复显式解析：plain 一律纯文本（{ 开头也不当 JSON），manifest 严格 JSON，省略 mode 时保留原判定', () => {
+test('备注按所选答复显式解析：plain 一律纯文本（{ 开头也不当 JSON），manifest 严格 JSON', () => {
   const braces = '{"status":"installed"}\ngithub.com/acme/app 1111';
   const plain = parseInstallNote(braces, { mode: 'plain' });
   assert.deepEqual(plain, { structured: false, installedText: braces, installedLines: ['{"status":"installed"}', 'github.com/acme/app 1111'],
@@ -114,21 +118,10 @@ test('备注按所选答复显式解析：plain 一律纯文本（{ 开头也不
   // manifest：非 JSON、不是对象、未知键、类型错误、泳道不合法都明确报错。
   for (const [text, error] of [['github.com/acme/app 1111', /验收清单不是合法的 JSON/], ['{ 坏', /验收清单不是合法的 JSON/], ['[1]', /备注须为 JSON 对象/],
     [note({ status: 'installed' }), /不认识的字段 status/], [note({ installed: 3 }), /installed/], [note({ lane: realLane({ extra: 1 }) }), /不认识的字段 extra/]]) {
-    assert.match(parseInstallNote(text, { mode: 'manifest' }).error, error, text);
+    assert.match(manifest(text).error, error, text);
   }
-  assert.equal(parseInstallNote(note({ installed: ['acme/app 1111'] }), { mode: 'manifest' }).structured, true);
-  // 省略 mode（develop 过渡）：仍按整段是否以 { 开头判定。
-  assert.match(parseInstallNote('{"status":"installed"}').error, /不认识的字段 status/);
-  assert.match(parseInstallNote('{ 坏').error, /备注以 \{ 开头却不是合法的 JSON/);
-  assert.equal(parseInstallNote('acme/app 1111').structured, false);
-});
-
-test('省略 mode（develop 过渡）的泳道仍须带 backendProjectId；只有 manifest 允许省略，由调用方补齐', () => {
-  assert.equal(parseInstallNote(note({ lane: realLane() })).error, 'lane 缺字段 backendProjectId');
-  assert.equal(parseInstallNote(note({ lane: realLane({ backendProjectId: ' ' }) })).error, 'lane.backendProjectId 须为非空字符串');
-  assert.equal(parseInstallNote(note({ lane: realLane({ backendProjectId: 'coda-backend' }) })).lane.backendProjectId, 'coda-backend');
-  assert.equal(parseInstallNote(note({ lane: realLane() }), { mode: 'manifest' }).error, undefined);
-  assert.equal(laneProblem(realLane(), { needsBackendProject: true }), 'lane 缺字段 backendProjectId');
+  assert.equal(manifest(note({ installed: ['acme/app 1111'] })).structured, true);
+  assert.equal(manifest(note({ lane: realLane() })).error, undefined, 'lane 不带 backendProjectId 照收');
 });
 
 test('多仓 deliver：lane 的后端提交与属主核对', () => {
@@ -188,7 +181,7 @@ test('非法结论报错', () => {
 });
 
 test('泳道卡只带一个干净的进入泳道操作，不裸露绑定', () => {
-  const parsed = parseInstallNote(note({ lane: lane(), items: [{ target: '后端泳道', guide: '登录后台' }, { target: 'Mac', lane: false }] }));
+  const parsed = manifest(note({ lane: lane(), items: [{ target: '后端泳道', guide: '登录后台' }, { target: 'Mac', lane: false }] }));
   const state = initAcceptance({ heads, installedText: parsed.installedText, items: parsed.items, lane: parsed.lane });
   const card = currentAcceptanceCard(state);
   assert.equal(card.useLane, true);

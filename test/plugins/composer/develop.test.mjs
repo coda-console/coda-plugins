@@ -7,10 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { readWorkflow } from '@coda-console/protocol/workflow';
+import { optionsProblem, readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
 import { vendorOf } from '../../../plugins/composer/scripts/lead-review.mjs';
-import { UNVERIFIED_REFUSAL } from '../../../plugins/composer/scripts/acceptance.mjs';
 import { fakeCoda, instance } from '../../helpers/agent-instances.mjs';
 import { evaluateTyped, typedOutputs } from './feel.mjs';
 import { checkLocalSync } from '../../helpers/local-sync.mjs';
@@ -65,7 +64,7 @@ else if (args[1] === 'view') {
   const s = state(), env = process.env;
   console.log(JSON.stringify({ state: env.PR_STATE || 'OPEN', mergeable: env.PR_MERGEABLE || 'MERGEABLE', mergeCommit: { oid: env.PR_MERGE_OID ?? 'f'.repeat(40) },
     number: Number(env.PR_NUMBER || 1), url: env.PR_URL || '${PR}', baseRefName: env.PR_BASE_NAME || s.base, baseRefOid: env.PR_BASE || remote(s.base),
-    headRefOid: env.PR_HEAD || remote(s.branch), statusCheckRollup: [{}] }));
+    headRefOid: env.PR_HEAD || remote(s.branch), statusCheckRollup: [{}], body: calls.filter(c => c.body !== null).at(-1)?.body ?? '' }));
   process.exit(Number(env.CHECKS_QUERY_EXIT || 0));
 }
 else if (args[1] === 'checks') {
@@ -846,7 +845,8 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.ok(!elements.some(e => e.attachedToRef === nodes['abandoned-flows']), '失败就让运行失败');
   assert.equal(next('abandoned-flows'), 'abandoned');
   assert.equal(nodes.abandoned.$type, 'bpmn:EndEvent');
-  assert.equal(elements.filter(e => e.targetRef === nodes.abandoned).length, 1, '只有 abandoned-flows 能到结束');
+  assert.deepEqual(elements.filter(e => e.targetRef === nodes.abandoned).map(e => e.sourceRef.id).sort(), ['abandon-choice', 'abandoned-flows', 'abandoned-flows-only'],
+    '放弃后的流程跑完才到结束；只有受管放弃剔完一个不剩时直接结束');
   // 函数名写错 workflow_check 也能过，所以实际求值一次：得到 {run, branch}。
   assert.deepEqual(evaluate(params('abandoned-flows').inputs.slice(1), { run: { id: 'run-1' }, req: { branch: 'req/abc' } }).value, { run: 'run-1', branch: 'req/abc' });
 
@@ -922,7 +922,9 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('tell-device'), 'premerge');
   const passed = { 'github-checks': { route: 'pass' } };
   assert.equal(route('delivery-choice', { inputs: { delivery: '' }, ...passed }), 'auto-merge-choice');
-  assert.equal(route('auto-merge-choice', { inputs: { delivery: '' }, ...passed }), 'joiners');
+  assert.equal(route('auto-merge-choice', { inputs: { delivery: '' }, ...passed }), 'unverified-choice');
+  assert.equal(route('unverified-choice', { acceptance: { route: 'passed', unverified: false } }), 'joiners');
+  assert.equal(route('unverified-choice', { acceptance: null }), 'joiners', '没开设备验收');
   assert.equal(route('delivery-choice', { inputs: { delivery: 'deliver-1' }, ...passed }), 'ready');
   assert.equal(route('delivery-choice', { inputs: { delivery: 'deliver-1' }, 'github-checks': { route: 'progress' } }), 'resume', '版本变了：作废这一版');
   assert.equal(route('delivery-choice', { inputs: { delivery: '' }, overall: { auto: true }, 'github-checks': { route: 'progress' } }), 'resume');
@@ -950,12 +952,14 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('joiners'), 'approve-card');
   assert.equal(next('approve-card'), 'approve');
   assert.equal(nodes.approve.assignee, 'user');
-  assert.deepEqual(values(nodes.approve).map(v => [v.id, v.note]), [['merge', undefined], ['stop', undefined]]);
-  assert.deepEqual(values(nodes.approve)[0].options.map(o => [o.$type, o.value ?? o.id, o.default]), [['coda:OptionList', '=approve-card.options', undefined], ['coda:Option', 'notify', 'true']]);
+  // 批准卡带空的 coda:fields：卡上不多出字段，宿主据此只交用户本人答复，上层会话的 Agent 不能代答。
+  assert.deepEqual(values(nodes.approve).filter(v => v.$type === 'coda:Fields').map(v => v.value), ['="[]"']);
+  const approveChoices = values(nodes.approve).filter(v => v.$type === 'coda:Choice');
+  assert.deepEqual(approveChoices.map(v => [v.id, v.note]), [['merge', undefined], ['stop', undefined]]);
+  assert.deepEqual(approveChoices[0].options.map(o => [o.$type, o.value ?? o.id, o.default]), [['coda:OptionList', '=approve-card.joiners', undefined], ['coda:Option', 'notify', 'true']]);
   const face = nodes.approve.documentation[0].text;
-  // 汇总之后用分隔线隔开检查与 PR 两行，写法同 review 插件的批准卡。
-  // 卡首是设备验收的分端汇总（approve-card），0 端实测没勾确认项被打回时写明原因。
-  assert.ok(face.startsWith('{{approve-card.acceptance}}\n{{if approval-result.route = "approve" then approval-result.feedback else ""}}\n'), face);
+  // 汇总之后用分隔线隔开检查与 PR 两行，写法同 review 插件的批准卡。卡首是设备验收的分端汇总（approve-card）。
+  assert.ok(face.startsWith('{{approve-card.acceptance}}\n{{overall.summary}}'), face);
   assert.ok(face.includes('{{overall.summary}}\n\n---\n\n- **检查**：{{approve-card.checks}}{{overall.note}}\n- **PR**：{{pr.url}}'), face);
   // 汇总：「整理整体评审」每次都经过，用它的（评过有小问题、原有问题时带上）。
   for (const card of [face, nodes.delivery.documentation[0].text]) assert.deepEqual([...card.matchAll(/{{(.*?)}}/g)].map(m => m[1]).filter(e => e.includes('summary')), ['overall.summary']);
@@ -963,10 +967,11 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   const envs = id => Object.fromEntries(values(nodes[id]).filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]));
   const outputs = id => values(nodes[id]).filter(v => v.$type === 'coda:Output').map(v => v.name);
   assert.deepEqual(envs('approve-card'), { JOINERS: '=joiners.list' });
-  assert.deepEqual(outputs('approve-card'), ['joiners', 'options', 'acceptance', 'checks']);
+  assert.deepEqual(outputs('approve-card'), ['joiners', 'acceptance', 'checks']);
   assert.deepEqual(envs('approval-result'), { APPROVAL: '=approve', JOINERS: '=approve-card.joiners' });
   assert.deepEqual(outputs('approval-result'), ['route', 'feedback', 'only', 'picked', 'inputs', 'missing', 'asks', 'needs']);
-  for (const [value, target] of [['stop', 'resume'], ['approve', 'approve'], ['merge', 'merge']]) assert.equal(route('after-approval', { 'approval-result': { route: value } }), target);
+  // 0 端实测却没有仍对得上的本人确认：退回「确认 0 端实测合并」。
+  for (const [value, target] of [['stop', 'resume'], ['confirm', 'confirm-card'], ['merge', 'merge']]) assert.equal(route('after-approval', { 'approval-result': { route: value } }), target);
   assert.equal(route('after-merge', { merge: { route: 'conflict' } }), 'resume');
   assert.equal(route('after-merge', { merge: { route: 'merged' } }), 'sync-local');
   assert.ok(!elements.some(e => e.id === 'stopped'), '暂不合并不再结束运行');
@@ -994,7 +999,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.deepEqual(envs('merged-inputs'), { INPUTS: '=approval-result.inputs', MISSING: '=approval-result.missing', ASKS: '=approval-result.asks', FILLS: '=fill', NEEDS: '=approval-result.needs', ONLY: '=approval-result.only' });
   assert.equal(route('left', { 'merged-inputs': { only: '["deploy"]' } }), 'run-merged');
   assert.deepEqual(params('run-merged'), { hook: 'merged', only: '=merged-inputs.only', commit: '=merge.commit', inputs: '=merged-inputs.inputs' });
-  assert.deepEqual(elements.filter(e => e.action === 'run-workflows').map(e => e.id), ['abandoned-flows', 'prebuild', 'checks', 'premerge', 'lane-reclaim', 'run-merged', 'swap-reclaim']);
+  assert.deepEqual(elements.filter(e => e.action === 'run-workflows').map(e => e.id), ['abandoned-flows', 'prebuild', 'checks', 'premerge', 'lane-reclaim', 'abandoned-flows-only', 'run-merged', 'swap-reclaim']);
   for (const [auto, notify] of [[true, false], [false, false], [false, true]]) {
     assert.equal(evaluate(nodes.done.notify.slice(1), { overall: { auto }, approve: { options: { notify } } }).value, auto || notify);
   }
@@ -1205,8 +1210,9 @@ test('自动合并：开了且这次运行的整体评审没出过必须修（ov
   }
   // overall.auto 为真但设备验收全部跳过（0 端实测）：实际按人工批准走，批准卡上勾的合并后流程照跑、「全部完成后通知 Agent」照勾的算。
   const skipped = { overall: { route: 'accept', auto: true }, inputs: { devices: true, delivery: '' }, acceptance: { route: 'passed', unverified: true }, 'github-checks': { route: 'pass' } };
-  const manual = walk(flow, 'overall-route', skipped, stops);
-  assert.deepEqual([manual.at(-1), manual.includes('joiners'), manual.includes('approve-card')], ['approve', true, true]);
+  const manual = walk(flow, 'overall-route', { ...skipped, 'confirm-result': { route: 'joiners' } }, stops);
+  assert.deepEqual([manual.at(-1), manual.includes('confirm-unverified'), manual.includes('joiners'), manual.includes('approve-card')], ['approve', true, true, true]);
+  assert.ok(manual.indexOf('confirm-unverified') < manual.indexOf('joiners'), '先单独确认 0 端实测，再列合并后流程、出批准卡');
   const picked = { ...skipped, approve: { options: { notify: false, deploy: true } }, 'approval-result': { route: 'merge', only: '["deploy"]', missing: '' }, merge: { reclaim: false } };
   assert.deepEqual(walk(flow, 'merged-choice', picked, ['run-merged']).slice(-2), ['left', 'run-merged'], '勾了的合并后流程照跑');
   assert.equal(route('merged-choice', { ...picked, 'approval-result': { only: '[]', missing: '' } }), 'done-none');
@@ -1413,7 +1419,7 @@ test('直审人工批准：关闭自动合并、主动上交、答复身份和�
     assert.equal(outputs.auto, 'false');
     assert.match(outputs.summary, reason);
     const flow = await definition();
-    assert.equal(flow.route('auto-merge-choice', { inputs: { leadDirectReview: true }, overall: typedOutputs(outputs), 'github-checks': { route: 'pass' } }), 'joiners');
+    assert.equal(flow.route('auto-merge-choice', { inputs: { leadDirectReview: true }, overall: typedOutputs(outputs), 'github-checks': { route: 'pass' } }), 'unverified-choice');
   }
 });
 
@@ -2330,44 +2336,90 @@ test('返工轮数与放行标记：放行后从头重跑保留待复核与标�
   assert.equal(f.state().overallReworks, undefined);
 });
 
-// —— 设备验收：分端串行、三态结论、0 端实测守卫与受管泳道统一回收（acceptance.mjs，与需求交付共用） ——
+// —— 设备验收：分端串行、三态结论、0 端实测单独确认与受管泳道统一回收（acceptance.mjs，与需求交付共用） ——
 const uuid = digit => `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`;
-// 带泳道的安装答复由主 Agent 在本运行里答：运行 ID 是 UUID（lane.ownerRunId 要和它相同），coda self 能读到它的项目。
-const LANE_RUN = uuid('c');
-const laneEnv = (project = uuid('b')) => ({ GITHUB_RUN_ID: LANE_RUN, CODA_RUNS: JSON.stringify({ ...RUNS, ...project && { [LANE_RUN]: { local: true, project, plugin: 'composer', workflow: 'develop', state: 'running' } } }) });
-const laneOf = (over = {}) => ({ attemptId: uuid('a'), ownerRunId: LANE_RUN, backendProjectId: uuid('b'), backendCommit: 'a'.repeat(40), host: 'rig', space: 'space-a', spaceName: '泳道空间',
-  network: 'net-1', machine: uuid('d'), ...over });
+// 带泳道的安装答复由主 Agent 在本运行里答：运行 ID 是 UUID（lane.ownerRunId 要和它相同），coda self 能读到它的项目 OWN。
+// 外部 coda 后端的项目是 BACKEND；开泳道的运行（openRunId）是本机已成功的 preview-lane-open，输出就是 lane 里批次 2 的真实 11 个字段。
+const LANE_RUN = uuid('c'), OPEN_RUN = uuid('9'), OWN = 'fixture-project', BACKEND = uuid('b');
+const laneOf = (over = {}) => ({ attemptId: uuid('a'), ownerRunId: LANE_RUN, host: 'rig', space: 'space-a', spaceName: '泳道空间', network: 'net-1', machine: uuid('d'),
+  backendCommit: 'a'.repeat(40), environment: 'preview', projectId: 'demo-project', fixtureCommit: 'f'.repeat(40), openRunId: OPEN_RUN, ...over });
+const opened = ({ openRunId, ...outputs }) => ({ local: true, project: BACKEND, plugin: null, workflow: 'preview-lane-open', state: 'succeeded', status: { state: 'succeeded', outputs } });
+// coda self 能读到的运行：本运行（项目 own，null 为读不到）与各条泳道的开泳道运行，runs 按运行 ID 覆盖。
+const laneEnv = (lanes = [laneOf()], { own = OWN, runs = {} } = {}) => ({ GITHUB_RUN_ID: LANE_RUN, CODA_RUNS: JSON.stringify({ ...RUNS,
+  ...own && { [LANE_RUN]: { local: true, project: own, plugin: 'composer', workflow: 'develop', state: 'running' } },
+  ...Object.fromEntries(lanes.filter(lane => lane.openRunId).map(lane => [lane.openRunId, opened(lane)])), ...runs }) });
+// 台账里登记的泳道：projectId 改记为 demoProjectId，补上流程取到的后端项目。
+const tracked = ({ projectId, ...lane }, backend = BACKEND) => ({ ...lane, ...projectId === undefined ? {} : { demoProjectId: projectId }, backendProjectId: backend });
 const structured = (items, extra = {}) => JSON.stringify({ installed: ['Mac：mac-preview-install 已装好'], items, ...extra });
 const hooks = [{ id: 'deploy', name: '部署', default: false }, { id: 'preview-lane-reclaim', name: '回收泳道', default: true }];
+// PR 正文里的设备验收段。
+const SECTION = (head, ...lines) => ['<!-- coda-acceptance:start -->', '### 设备验收', `验收的需求分支 head：\`${head}\``, ...lines, '<!-- coda-acceptance:end -->'].join('\n');
 // 提交验收后到了安装卡（开着设备验收的独立交付）。
 function accepting(t) {
   const f = fixture(t); f.run('branch'); f.land('one', 'first'); f.progress('submit', '汇报'); f.run('pr');
-  const card = (joiners = []) => f.run('approve-card', { JOINERS: JSON.stringify(joiners) }).outputs;
-  const approve = (options, joiners = []) => f.run('approval', { APPROVAL: JSON.stringify({ choice: 'merge', options }), JOINERS: card(joiners).joiners }).outputs;
-  // 本仓库换成 coda-console/coda（后端仓），泳道要核对后端提交与项目。
+  const card = (joiners = [], extra = {}) => f.run('approve-card', { JOINERS: JSON.stringify(joiners), ...extra }).outputs;
+  const approve = (options, joiners = [], extra = {}) => f.run('approval', { APPROVAL: JSON.stringify({ choice: 'merge', options }), JOINERS: card(joiners, extra).joiners, ...extra }).outputs;
+  // 「提交验收清单」的答复（备注是 JSON）；一条泳道的清单默认带上能读到它开泳道运行的环境。
+  const list = (note, extra = {}) => f.answer('preview', 'PREVIEW', 'manifest', note, extra);
+  const put = (lane, extra = laneEnv([lane])) => list(structured([{ target: '后端泳道' }], { lane }), extra);
+  const confirm = (choice, note = '') => f.answer('confirm-unverified', 'CONFIRM', choice, note);
+  // PR 正文：最近一次写进去的。
+  const body = () => f.calls().filter(c => c.body !== null).at(-1).body;
+  // 本仓库换成 coda-console/coda（后端仓）：后端项目是本运行的项目，后端提交要是需求分支 head。
   const asBackend = () => writeFileSync(join(f.env.CODA_ARTIFACTS, 'develop.json'), JSON.stringify({ ...f.state(), pr: 'https://github.com/coda-console/coda/pull/1' }));
-  return { f, card, approve, asBackend };
+  const edit = change => { const state = f.state(); change(state); writeFileSync(join(f.env.CODA_ARTIFACTS, 'develop.json'), JSON.stringify(state)); };
+  return { f, card, approve, list, put, confirm, body, asBackend, edit };
 }
 const runsWith = (id, outputs) => ({ ...laneEnv(), CODA_RUNS: JSON.stringify({ ...RUNS, [id]: { local: true, state: 'succeeded', status: { state: 'succeeded', ...outputs ? { outputs } : {} } } }),
   RUNS: JSON.stringify([{ workflow: 'preview-lane-reclaim', runId: id, state: 'succeeded' }]) });
 
-test('设备验收纯文本备注（旧写法）照常：原文作为安装结果，只出一张「设备验收 · 设备」普通卡（无字段）；通过后批准卡顶部写分端汇总，没有确认项', t => {
-  const { f, card } = accepting(t);
-  assert.deepEqual(f.install('Mac 装好了\niPhone 装好了'), { feedback: '', route: 'device' });
+test('安装卡三个选项：「已装好」纯文本、「提交验收清单」JSON、「回到进行中」；普通设备卡、受管卡、确认 0 端实测与批准卡都只交用户本人；「不行」、回到进行中、换轮先在段内回收', async () => {
+  const { nodes, values, route } = await definition();
+  assert.deepEqual(values(nodes.preview).filter(v => v.$type === 'coda:Choice').map(v => [v.id, v.name, Boolean(v.primary), v.note ?? null]),
+    [['installed', '已装好', true, null], ['manifest', '提交验收清单', false, 'required'], ['progress', '回到进行中', false, 'required']]);
+  // 带卡片字段（普通卡、确认卡与批准卡是空的 coda:fields）：卡上不多出字段，宿主据此只交用户本人答复，上层会话的 Agent 不能代答。
+  for (const id of ['device', 'device-lane', 'confirm-unverified', 'approve']) assert.equal(nodes[id].assignee, 'user', id);
+  for (const id of ['device', 'confirm-unverified', 'approve']) assert.deepEqual(values(nodes[id]).filter(v => v.$type === 'coda:Fields').map(v => v.value), ['="[]"'], id);
+  assert.deepEqual(values(nodes['device-lane']).filter(v => v.$type === 'coda:Fields').map(v => v.value), ['=device-card.fields']);
+  for (const [value, target] of [['preview', 'preview'], ['progress', 'acceptance-return'], ['lanes', 'swap-next'], ['device', 'device-card']]) {
+    assert.equal(route('after-preview', { 'preview-result': { route: value } }), target, value);
+  }
+  for (const [value, target] of [['next', 'device-card'], ['progress', 'acceptance-return'], ['lanes', 'swap-next'], ['passed', 'acceptance-passed']]) {
+    assert.equal(route('after-device', { 'device-result': { route: value } }), target, value);
+  }
+  // 段内回收收完：换轮、改回不带泳道的一轮续接 device 出卡，「不行」、回到进行中续接 progress 回去。
+  for (const [value, target] of [['reclaim', 'swap-reclaim'], ['progress', 'acceptance-return'], ['device', 'device-card']]) {
+    assert.equal(route('swap-gate', { 'swap-next': { route: value } }), target, value);
+  }
+  const preview = nodes.preview.documentation[0].text;
+  for (const text of ['「已装好」：备注是纯文本的安装结果', '以 { 开头也不当 JSON', '「提交验收清单」：备注是整段 JSON', '"items"', '3 行以内短指引', 'lane 可选',
+    '必有 attemptId、ownerRunId、host、space、spaceName、network、machine、backendCommit', 'environment、projectId、fixtureCommit 也照填', '不是后端项目', 'ownerRunId 须是 {{run.id}}',
+    '不用填 backendProjectId', 'backendCommit 须是 {{pr.head}}', '另填 openRunId', '本机已成功的 preview-lane-open、输出与 lane 逐字段一致',
+    '改回不带 lane 的一轮、验收选「不行」或回到进行中时，先回收还没收的泳道']) assert.ok(preview.includes(text), text);
+  assert.ok(!/{{(?!run\.id}}|pr\.|if )/.test(preview), '示例 JSON 不被当成模板');
+  assert.doesNotMatch(workflow, /confirmUnverified/, '批准卡不再有确认项');
+  assert.doesNotMatch(nodes.device.documentation[0].text, /附上截图/, '带字段的答复不收附件');
+});
+
+test('「已装好」的备注一律是纯文本（以 { 开头也不当 JSON）：原文作为安装结果，只出一张「设备验收 · 设备」普通卡；通过后批准卡顶部写分端汇总，PR 正文追加设备验收段', t => {
+  const { f, card, body } = accepting(t);
+  assert.deepEqual(f.install('{"status":"installed"}\nMac 装好了'), { feedback: '', route: 'device' });
   const { card: shown, result } = f.verdict('yes', '正常');
-  assert.deepEqual([shown.route, shown.index, shown.heading, shown.installed, shown.guide, shown.fields], ['device', '1', '设备验收 · 设备', 'Mac 装好了\niPhone 装好了', '', '[]']);
+  assert.deepEqual([shown.route, shown.index, shown.heading, shown.installed, shown.guide, shown.fields], ['device', '1', '设备验收 · 设备', '{"status":"installed"}\nMac 装好了', '', '[]']);
   assert.deepEqual(result, { feedback: '', unverified: 'false', route: 'passed' });
-  assert.deepEqual(f.state().acceptance.heads, [f.state().head], '签署冻结当时的需求分支 head');
+  const head = f.state().head;
+  assert.deepEqual(f.state().acceptance.heads, [head], '签署冻结当时的需求分支 head');
+  assert.ok(body().startsWith('汇报\n\n### 块\n'), '正文其余部分不动');
+  assert.ok(body().endsWith(`\n\n${SECTION(head, '实测 1 端、跳过 0 端。', '- 设备：通过（正常）')}`), body());
   const face = card([hooks[0]]);
   assert.equal(face.acceptance, '**设备验收**：实测 1 端、跳过 0 端（设备：通过（正常））');
   assert.equal(face.checks, '设备验收、项目检查、合并前检查、GitHub 检查已通过');
-  assert.deepEqual(JSON.parse(face.options), [hooks[0]]);
   assert.equal(face.joiners, JSON.stringify([hooks[0]]));
 });
 
-test('结构化备注分端串行：一次只出当前一张卡（序号与端名、安装结果、3 行短指引），通过、跳过都前进；同一张卡的答复重放不串到下一张；有实测就没有确认项，批准留痕', t => {
-  const { f, card, approve } = accepting(t);
-  assert.equal(f.install(structured([{ target: 'Mac', guide: '打开设置\n切到账户页\n看头像' }, { target: 'iPhone', guide: '冷启动' }])).route, 'device');
+test('「提交验收清单」分端串行：一次只出当前一张卡（序号与端名、安装结果、3 行短指引），通过、跳过都前进；同一张卡的答复重放不串到下一张；PR 正文的验收段原地替换不重复追加；有实测就不用确认，批准留痕', t => {
+  const { f, card, approve, list, body } = accepting(t);
+  assert.equal(list(structured([{ target: 'Mac', guide: '打开设置\n切到账户页\n看头像' }, { target: 'iPhone', guide: '冷启动' }])).route, 'device');
   const first = f.verdict('yes');
   assert.deepEqual([first.card.route, first.card.index, first.card.heading, first.card.installed, first.card.guide, first.card.fields],
     ['device', '1', '设备验收（1/2 · Mac）', 'Mac：mac-preview-install 已装好', '打开设置\n切到账户页\n看头像', '[]']);
@@ -2378,64 +2430,136 @@ test('结构化备注分端串行：一次只出当前一张卡（序号与端�
   const second = f.verdict('skip', '没有测试机');
   assert.deepEqual([second.card.index, second.card.heading, second.card.guide], ['2', '设备验收（2/2 · iPhone）', '冷启动']);
   assert.deepEqual(second.result, { feedback: '', unverified: 'false', route: 'passed' });
+  const section = SECTION(f.state().head, '实测 1 端、跳过 1 端。', '- Mac：通过', '- iPhone：跳过（没有测试机）');
+  assert.ok(body().endsWith(section), body());
   assert.equal(f.answer('device', 'DEVICE', 'skip', '', { CARD: '2' }).route, 'passed', '最后一张的重放');
+  assert.ok(body().endsWith(section));
+  assert.equal(body().split('<!-- coda-acceptance:start -->').length, 2, '重放原地替换，不重复追加');
   const face = card();
   assert.equal(face.acceptance, '**设备验收**：实测 1 端、跳过 1 端（Mac：通过；iPhone：跳过（没有测试机））');
-  assert.deepEqual(JSON.parse(face.options), []);
+  assert.deepEqual(JSON.parse(face.joiners), []);
   assert.equal(approve({ notify: true }).route, 'merge');
   assert.deepEqual(f.state().approvedAcceptance, { head: f.state().head, text: 'Mac：通过；iPhone：跳过（没有测试机）', passedCount: 1, skippedCount: 1, allSkipped: false, confirmUnverified: false });
 });
 
-test('全部跳过（0 端实测）：批准卡顶部醒目警示、检查行不再写设备验收已通过，追加不默认勾选的确认项；没勾合并被打回批准卡，勾了才合并，确认项不当作合并后流程；不自动合并', async t => {
-  const { f, card, approve } = accepting(t);
-  f.install(structured([{ target: 'Mac' }, { target: 'iPhone' }]));
+test('「提交验收清单」严格按 JSON 解析：不是合法的 JSON、不认识的键、类型不对都带着明确原因退回安装卡，什么都不记', t => {
+  const { f, list } = accepting(t);
+  for (const [note, reason] of [['Mac 装好了', '验收清单不是合法的 JSON'], ['{"status":"installed"}', '备注有不认识的字段 status'],
+    [JSON.stringify({ installed: 3 }), 'installed 须为字符串数组或换行分隔的文本'], [structured([{ target: 'Mac', lane: 'yes' }]), 'items[0].lane 须为布尔'],
+    [structured([{ target: '后端泳道' }], { lane: { ...laneOf(), planDigest: 'sha256:x' } }), 'lane 不接受字段 planDigest']]) {
+    assert.deepEqual(list(note), { feedback: `备注没有通过：${reason}。「提交验收清单」的 JSON 写法见上面的说明；纯文本的安装结果请选「已装好」。`, route: 'preview' }, note);
+  }
+  assert.equal(f.state().acceptance, undefined, '退回的不开验收');
+});
+
+test('全部跳过（0 端实测）：批准之前先出只有本人能答的「确认 0 端实测合并」；确认记下绑定 head 与验收结论的凭证、PR 正文原地改写为已由本人确认，批准卡不加确认项；凭证对不上退回确认；返回补做清空本轮；回到进行中要写原因；不自动合并', async t => {
+  const { f, card, approve, list, confirm, body, edit } = accepting(t);
+  list(structured([{ target: 'Mac' }, { target: 'iPhone' }]));
   assert.equal(f.verdict('skip', '没装好').result.unverified, 'false', '还没签署');
   assert.deepEqual(f.verdict('skip').result, { feedback: '', unverified: 'true', route: 'passed' });
-  const face = card([hooks[0]]);
-  assert.equal(face.acceptance, '**⚠️ 本轮设备验收全部跳过（0 端实测）：没有任何一端实际验过。** 合并须勾选「确认按 0 端实测合并」。\n**设备验收**：实测 0 端、跳过 2 端（Mac：跳过（没装好）；iPhone：跳过）');
-  assert.equal(face.checks, '项目检查、合并前检查、GitHub 检查已通过（设备验收全部跳过，0 端实测）');
-  assert.deepEqual(JSON.parse(face.options), [hooks[0], { id: 'confirmUnverified', name: '确认按 0 端实测合并', detail: '本轮设备验收全部跳过，没有任何一端实测；勾上才能合并', default: false }]);
-  assert.deepEqual(JSON.parse(face.joiners), [hooks[0]], '确认项不是合并后流程');
-  for (const options of [{ deploy: true }, { deploy: true, confirmUnverified: false }]) {
-    assert.deepEqual(approve(options, [hooks[0]]), { route: 'approve', feedback: `${UNVERIFIED_REFUSAL}。本次没有合并。` });
-  }
+  const head = f.state().head;
+  assert.ok(body().endsWith(SECTION(head, '**⚠️ 本轮设备验收全部跳过（0 端实测）：没有任何一端实际验过。**', '- Mac：跳过（没装好）', '- iPhone：跳过')), body());
+  // 没确认就批准：退回确认，不合并、不留痕。
+  const refused = { route: 'confirm', feedback: '本轮设备验收全部跳过（0 端实测），还没有本人对当前需求分支 head 与这份验收结论的确认（没确认过，或确认之后 head、验收结论变了）：请先在这张卡上确认。本次没有合并。' };
+  assert.deepEqual(approve({ deploy: true, notify: true }, [hooks[0]]), refused);
   assert.equal(f.state().approvedAcceptance, undefined, '打回的不留痕');
-  const merged = approve({ deploy: true, confirmUnverified: true, notify: true }, [hooks[0]]);
+  assert.equal(card([hooks[0]]).acceptance, '**⚠️ 本轮设备验收全部跳过（0 端实测）：没有任何一端实际验过。**\n**设备验收**：实测 0 端、跳过 2 端（Mac：跳过（没装好）；iPhone：跳过）');
+  assert.deepEqual(f.run('confirm-card').outputs, { head, verdicts: '- Mac：跳过（没装好）\n- iPhone：跳过' });
+  assert.deepEqual(confirm('progress', ' '), { feedback: '回到进行中必须在备注中写原因。', route: 'confirm' });
+  assert.deepEqual(confirm('confirm'), { feedback: '', route: 'joiners' });
+  assert.equal(f.state().unverifiedConfirm.head, head);
+  assert.ok(body().endsWith(SECTION(head, '**0 端实测（已由本人确认）**：本轮设备验收全部跳过，没有任何一端实测。', '- Mac：跳过（没装好）', '- iPhone：跳过')), body());
+  assert.equal(body().split('<!-- coda-acceptance:start -->').length, 2, '原地改写，不重复追加');
+  const face = card([hooks[0]]);
+  assert.equal(face.acceptance, '**⚠️ 本轮设备验收全部跳过（0 端实测，已由本人单独确认）**\n**设备验收**：实测 0 端、跳过 2 端（Mac：跳过（没装好）；iPhone：跳过）');
+  assert.equal(face.checks, '项目检查、合并前检查、GitHub 检查已通过（设备验收全部跳过，0 端实测）');
+  assert.deepEqual(JSON.parse(face.joiners), [hooks[0]], '批准卡只有合并后流程，没有确认项');
+  const merged = approve({ deploy: true, notify: true }, [hooks[0]]);
   assert.deepEqual([merged.route, merged.only, merged.picked], ['merge', '["deploy"]', '部署']);
   assert.equal(f.state().approvedAcceptance.confirmUnverified, true);
   // 「暂不合并」不受守卫影响。
   assert.equal(f.run('approval', { APPROVAL: JSON.stringify({ choice: 'stop' }), JOINERS: '[]' }).outputs.route, 'stop');
-  // 自动合并：0 端实测（验收段交出 unverified）照常出批准卡；有实测或没开设备验收照旧自动合并。
-  const { route } = await definition();
+  // 凭证绑定验收结论：结论变了就失效，批准退回确认。
+  edit(state => { state.acceptance.verdicts[1].reason = '换了说法'; });
+  assert.deepEqual(approve({ notify: true }), refused);
+  // 「返回补做设备验收」：清空本轮验收与确认，重新进验收段。
+  assert.deepEqual(confirm('retest'), { feedback: '', route: 'acceptance' });
+  assert.deepEqual([f.state().acceptance, f.state().unverifiedConfirm], [undefined, undefined]);
+  assert.equal(card().acceptance, '');
+  // 「回到进行中」写了原因：带回需求进行中。
+  assert.deepEqual(confirm('progress', '先找台测试机'), { feedback: '', route: 'progress' });
+  assert.equal(f.reason(), '用户在「确认 0 端实测合并」选了回到进行中：\n先找台测试机');
+  // 流程：0 端实测（验收段交出 unverified）不自动合并，批准之前先过确认卡；确认之后才列合并后流程、出批准卡。
+  const { nodes, route, next, values } = await definition();
   const at = acceptance => route('auto-merge-choice', { inputs: { delivery: '' }, overall: { auto: true }, 'github-checks': { route: 'pass' }, acceptance });
-  assert.equal(at({ route: 'passed', unverified: true }), 'joiners');
+  assert.equal(at({ route: 'passed', unverified: true }), 'unverified-choice');
   assert.equal(at({ route: 'passed', unverified: false }), 'merge');
   assert.equal(at(null), 'merge');
+  assert.equal(route('unverified-choice', { acceptance: { route: 'passed', unverified: true } }), 'confirm-card');
+  assert.equal(next('confirm-card'), 'confirm-unverified');
+  assert.equal(next('confirm-unverified'), 'confirm-result');
+  assert.deepEqual(values(nodes['confirm-result']).filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]), [['CONFIRM', '=confirm-unverified']]);
+  assert.deepEqual(values(nodes['confirm-unverified']).filter(v => v.$type === 'coda:Choice').map(v => [v.id, v.name, Boolean(v.primary), v.note ?? null]),
+    [['confirm', '确认按 0 端实测继续', true, null], ['retest', '返回补做设备验收', false, null], ['progress', '回到进行中', false, 'required']]);
+  for (const [value, target] of [['confirm', 'confirm-unverified'], ['acceptance', 'acceptance'], ['progress', 'resume'], ['joiners', 'joiners']]) {
+    assert.equal(route('after-confirm', { 'confirm-result': { route: value } }), target, value);
+  }
+  assert.equal(route('after-approval', { 'approval-result': { route: 'confirm' } }), 'confirm-card', '批准时凭证对不上退回确认');
+  const doc = nodes['confirm-unverified'].documentation[0].text;
+  assert.ok(doc.startsWith('**⚠️ 本轮设备验收全部跳过（0 端实测）：没有任何一端实际验过。**'), doc);
+  for (const text of ['{{confirm-card.head}}', '{{confirm-card.verdicts}}']) assert.ok(doc.includes(text), text);
+  const said = [...doc.matchAll(/{{(if [^}]*)}}/g)].map(m => evaluate(m[1], { 'approval-result': { route: 'confirm', feedback: '凭证失效' }, 'confirm-result': { route: 'confirm', feedback: '写原因' } }).value);
+  assert.deepEqual(said, ['凭证失效', '写原因']);
 });
 
-test('「不行」立即停止后续出卡：写明哪一端与意见回到进行中，这轮验收不再算签署；重放照原结论；换 head 后旧的签署（含全部跳过的）失效，批准卡不再出现汇总与确认项', t => {
-  const { f, card, approve } = accepting(t);
-  f.install(structured([{ target: 'Mac' }, { target: 'iPhone' }, { target: 'iPad' }]));
+test('11 个有效合并后流程 + notify + 全部跳过：确认在独立的卡上，批准卡勾选项展开仍是 12 项（协议上限），确认后照常批准合并', async t => {
+  const { f, card, approve, list, confirm } = accepting(t);
+  const eleven = Array.from({ length: 11 }, (_, i) => ({ id: `hook-${i + 1}`, name: `合并后流程 ${i + 1}`, default: false }));
+  list(structured([{ target: 'Mac' }, { target: 'iPhone' }]));
+  f.verdict('skip', '不在手边');
+  assert.equal(f.verdict('skip', '不在手边').result.unverified, 'true');
+  assert.equal(approve({ notify: true }, eleven).route, 'confirm', '没确认不合并');
+  assert.deepEqual(confirm('confirm'), { feedback: '', route: 'joiners' });
+  const { nodes, values } = await definition();
+  const merge = values(nodes.approve).find(v => v.$type === 'coda:Choice' && v.id === 'merge');
+  const fixed = merge.options.filter(o => o.$type === 'coda:Option').map(o => ({ id: o.id, name: o.name, default: o.default === 'true' }));
+  const shown = [...JSON.parse(card(eleven).joiners), ...fixed];
+  assert.deepEqual(shown.map(o => o.id), [...eleven.map(h => h.id), 'notify']);
+  assert.equal(optionsProblem(shown), null, '12 项，不超协议上限');
+  assert.notEqual(optionsProblem([...shown, { id: 'confirmUnverified', name: '确认按 0 端实测合并' }]), null, '再多一项就超限');
+  const merged = approve(Object.fromEntries([...eleven.map(h => [h.id, true]), ['notify', true]]), eleven);
+  assert.equal(merged.route, 'merge');
+  assert.deepEqual(JSON.parse(merged.only), eleven.map(h => h.id));
+  assert.equal(f.state().approvedAcceptance.confirmUnverified, true);
+});
+
+test('「不行」立即停止后续出卡：写明哪一端与意见回到进行中，这轮验收不再算签署；重放照原结论；换 head 后旧的签署（含全部跳过的）失效，批准卡不再出现汇总，PR 正文的旧验收段不留', t => {
+  const { f, card, approve, list, body } = accepting(t);
+  list(structured([{ target: 'Mac' }, { target: 'iPhone' }, { target: 'iPad' }]));
   assert.equal(f.verdict('yes').result.route, 'next');
-  assert.equal(f.verdict('no', '登录后白屏').result.route, 'progress');
+  assert.equal(f.verdict('no', '登录后白屏').result.route, 'progress', '没有泳道直接回去');
   assert.equal(f.reason(), '设备验收不通过（iPhone）：\n登录后白屏');
   assert.equal(f.answer('device', 'DEVICE', 'yes', '', { CARD: '2' }).route, 'progress', '重放');
   assert.deepEqual([f.state().acceptance.outcome, f.state().acceptance.verdicts], ['returned', [{ target: 'iPhone', verdict: 'rejected', note: '登录后白屏' }]]);
   assert.deepEqual([card().acceptance, card().checks], ['', '项目检查、合并前检查、GitHub 检查已通过']);
+  assert.doesNotMatch(body(), /coda-acceptance/, '没签署不写验收段');
   // 全部跳过后需求分支换了 head：旧签署失效，不再要求确认。
   f.install('装好了');
   f.verdict('skip');
   assert.match(card().acceptance, /0 端实测/);
+  assert.match(body(), /coda-acceptance/);
   f.land('two', 'second'); f.progress('submit', '汇报'); f.run('pr');
+  assert.doesNotMatch(body(), /coda-acceptance/, '开 PR 或更新汇总整段重写正文，换 head 后旧验收段不会留下');
   const face = card([hooks[0]]);
-  assert.deepEqual([face.acceptance, JSON.parse(face.options)], ['', [hooks[0]]]);
+  assert.deepEqual([face.acceptance, JSON.parse(face.joiners)], ['', [hooks[0]]]);
   assert.equal(approve({ deploy: true }, [hooks[0]]).route, 'merge');
 });
 
-test('带受管泳道：核对后登记进泳道台账；用泳道的端走受管卡，只带唯一的「进入泳道」操作字段、不裸露泳道信息；不用泳道的端走普通卡', t => {
-  const { f } = accepting(t);
-  assert.equal(f.install(structured([{ target: '后端泳道', guide: '登录' }, { target: 'Mac', lane: false }], { lane: laneOf() }), laneEnv()).route, 'device');
-  assert.deepEqual(f.state().lanes, [{ lane: laneOf(), state: 'active', result: null }]);
+test('带受管泳道（非后端仓挂外部 coda 泳道）：按 openRunId 核对开泳道运行，后端项目取它的项目登记进台账（projectId 记为 demoProjectId）；用泳道的端走受管卡，只带唯一的「进入泳道」操作字段、不裸露泳道信息；不用泳道的端走普通卡', t => {
+  const { f, list } = accepting(t);
+  assert.equal(list(structured([{ target: '后端泳道', guide: '登录' }, { target: 'Mac', lane: false }], { lane: laneOf() }), laneEnv()).route, 'device');
+  assert.deepEqual(f.state().lanes, [{ lane: tracked(laneOf()), state: 'active', result: null }]);
+  assert.equal(f.state().lanes[0].lane.backendProjectId, BACKEND);
   const first = f.verdict('yes');
   assert.equal(first.card.route, 'device-lane');
   assert.deepEqual(JSON.parse(first.card.fields), [{ type: 'operations', id: 'lane-enter', label: '进入泳道', steps: [
@@ -2446,61 +2570,115 @@ test('带受管泳道：核对后登记进泳道台账；用泳道的端走受�
   assert.deepEqual([second.route, second.heading, second.fields], ['device', '设备验收（2/2 · Mac）', '[]']);
 });
 
-test('泳道核对失败带明确原因回到安装卡，已有的合法台账与验收都不动：属主不是本运行；后端仓的后端提交不是需求分支 head、后端项目不是本项目；字段不合法；读不到本运行的项目时不核对项目', t => {
-  const { f, asBackend } = accepting(t);
-  asBackend();
-  const head = f.state().head, lane = over => laneOf({ backendCommit: head, ...over });
-  assert.equal(f.install(structured([{ target: '后端泳道' }], { lane: lane() }), laneEnv()).route, 'device');
+test('泳道交接（非后端仓）：须给 openRunId，开泳道运行须是本机已成功的 preview-lane-open、有项目与输出、输出与 lane 逐字段一致，属主是本运行；后端项目取它的项目（填了 backendProjectId 须相同，demo-repo 的 projectId 不能是它）；失败带明确原因回到安装卡，台账与验收都不动', t => {
+  const { f, put } = accepting(t);
+  assert.equal(put(laneOf()).route, 'device');
   const before = f.state();
-  const refused = (note, pattern, extra = laneEnv()) => {
-    const out = f.install(note, extra);
-    assert.equal(out.route, 'preview');
-    assert.match(out.feedback, pattern);
+  const refused = (lane, reason, extra = laneEnv([lane])) => {
+    assert.deepEqual(put(lane, extra), { feedback: `lane 没有通过：${reason}。`, route: 'preview' }, reason);
     assert.deepEqual(f.state(), before);
   };
-  refused(structured([{ target: '后端泳道' }], { lane: lane({ ownerRunId: uuid('e') }) }), new RegExp(`^lane 没有通过：lane\\.ownerRunId ${uuid('e')} 不是当前运行 ${LANE_RUN}。$`));
-  refused(structured([{ target: '后端泳道' }], { lane: lane({ attemptId: uuid('e'), backendCommit: 'e'.repeat(40) }) }), new RegExp(`^lane 没有通过：lane\\.backendCommit e{40} 不是需求分支 head ${head}。$`));
-  refused(structured([{ target: '后端泳道' }], { lane: lane({ attemptId: uuid('e'), backendProjectId: uuid('f') }) }), new RegExp(`^lane 没有通过：lane\\.backendProjectId ${uuid('f')} 不是本运行的项目 ${uuid('b')}。$`));
-  refused(structured([{ target: '后端泳道' }], { lane: lane({ host: 'other' }) }), /lane 没有通过：泳道 a{8}-.* 已以不同内容登记，请用新的 attemptId 重开泳道/);
-  refused(structured([{ target: '后端泳道' }], { lane: lane({ planDigest: 'sha256:x' }) }), /^备注没有通过：lane 不接受字段 planDigest/);
-  refused('{"installed":', /^备注没有通过：备注以 \{ 开头却不是合法的 JSON/);
-  // 读不到本运行的项目：只核对属主与后端提交。
-  assert.equal(f.install(structured([{ target: '后端泳道' }], { lane: lane({ attemptId: uuid('e'), backendProjectId: uuid('f') }) }), laneEnv(null)).route, 'lanes');
+  const lane = laneOf({ attemptId: uuid('e'), space: 'space-e' }), open = over => laneEnv([], { runs: { [OPEN_RUN]: { ...opened(lane), ...over } } });
+  refused({ ...lane, ownerRunId: uuid('e') }, `lane.ownerRunId ${uuid('e')} 不是当前运行 ${LANE_RUN}`);
+  const { openRunId, ...bare } = lane;
+  refused(bare, '本仓库不是 coda-console/coda，须给 openRunId（开这条泳道的 preview-lane-open 运行），流程据它核对泳道、取后端项目');
+  refused(lane, `读不到开泳道的运行 ${OPEN_RUN}`, laneEnv([]));
+  refused(lane, `读不到开泳道的运行 ${OPEN_RUN}`, laneEnv([], { runs: { [OPEN_RUN]: { found: false } } }));
+  for (const [over, said] of [[{ local: false }, '不是本机，preview-lane-open，succeeded'], [{ workflow: 'preview-lane-reclaim' }, '本机，preview-lane-reclaim，succeeded'],
+    [{ state: 'failed' }, '本机，preview-lane-open，failed']]) refused(lane, `开泳道的运行 ${OPEN_RUN} 不是本机已成功的 preview-lane-open（${said}）`, open(over));
+  refused(lane, `开泳道的运行 ${OPEN_RUN} 没有项目`, open({ project: ' ' }));
+  refused(lane, `读不到开泳道的运行 ${OPEN_RUN} 的输出`, open({ status: { state: 'succeeded' } }));
+  const { status: { outputs } } = opened(lane);
+  for (const key of ['attemptId', 'ownerRunId', 'host', 'space', 'spaceName', 'network', 'machine', 'backendCommit', 'environment', 'projectId', 'fixtureCommit']) {
+    refused(lane, `lane.${key} 与开泳道的运行 ${OPEN_RUN} 的输出不一致`, open({ status: { state: 'succeeded', outputs: { ...outputs, [key]: `${outputs[key]}-x` } } }));
+  }
+  refused({ ...lane, backendProjectId: OWN }, `lane.backendProjectId ${OWN} 不是后端项目 ${BACKEND}`);
+  refused({ ...lane, projectId: BACKEND }, `lane.projectId ${BACKEND} 是后端项目；projectId 应是泳道里 demo-repo 的项目`);
+  refused(laneOf({ host: 'other' }), `泳道 ${uuid('a')} 已以不同内容登记，请用新的 attemptId 重开泳道`);
+  // lane 没给的可选字段不比；给了与后端项目相同的 backendProjectId 照收。
+  const { environment, projectId, fixtureCommit, ...required } = lane;
+  assert.equal(put({ ...required, backendProjectId: BACKEND }, laneEnv([lane])).route, 'lanes', '换了新泳道先回收上一条');
+  assert.deepEqual(f.state().lanes.at(-1), { lane: { ...required, backendProjectId: BACKEND }, state: 'active', result: null });
 });
 
-test('换轮：新泳道替换上一轮未收的，先经 run-workflows 在旧泳道的后端项目、提交上回收（run=attemptId、ownerRunId、host、strict）并记下结果再出新卡；重放同一安装答复仍先回收；已移出队列的回收结果重放不覆盖', t => {
-  const { f } = accepting(t);
-  const first = laneOf(), second = laneOf({ attemptId: uuid('e'), space: 'space-e' });
-  assert.equal(f.install(structured([{ target: '后端泳道' }], { lane: first }), laneEnv()).route, 'device');
-  assert.equal(f.verdict('no', '接口报错').result.route, 'progress');
-  f.progress('submit', '汇报');
-  assert.equal(f.install(structured([{ target: '后端泳道' }], { lane: first }), laneEnv()).route, 'device', '同一泳道（同 attemptId、同内容）复用，不回收');
-  const note = structured([{ target: '后端泳道' }], { lane: second });
-  assert.equal(f.install(note, laneEnv()).route, 'lanes');
-  assert.equal(f.install(note, laneEnv()).route, 'lanes', '落盘后重放仍先回收旧泳道');
-  assert.deepEqual(f.state().lanes.map(e => [e.lane.attemptId, e.state]), [[first.attemptId, 'reclaim-pending'], [second.attemptId, 'active']]);
+test('泳道交接（本仓库就是 coda-console/coda）：后端项目取本运行的项目（coda self run 读不到或没有项目就退回，绝不放行），后端提交须是需求分支 head，属主是本运行；填了 backendProjectId 须相同，demo-repo 的 projectId 不能是它', t => {
+  const { f, put, asBackend } = accepting(t);
+  asBackend();
+  const head = f.state().head, { openRunId, ...lane } = laneOf({ backendCommit: head }), own = laneEnv([], { own: BACKEND });
+  const before = f.state();
+  const refused = (given, reason, extra = own) => {
+    assert.deepEqual(put(given, extra), { feedback: `lane 没有通过：${reason}。`, route: 'preview' }, reason);
+    assert.deepEqual(f.state(), before);
+  };
+  const unread = `读不到本运行 ${LANE_RUN} 的项目（coda self run），定不了后端项目`;
+  refused(lane, unread, laneEnv([], { own: null }));
+  refused(lane, unread, laneEnv([], { own: null, runs: { [LANE_RUN]: { local: true, plugin: 'composer', workflow: 'develop', state: 'running' } } }));
+  refused({ ...lane, ownerRunId: uuid('e') }, `lane.ownerRunId ${uuid('e')} 不是当前运行 ${LANE_RUN}`);
+  refused({ ...lane, backendCommit: 'e'.repeat(40) }, `lane.backendCommit ${'e'.repeat(40)} 不是需求分支 head ${head}`);
+  refused({ ...lane, backendProjectId: uuid('f') }, `lane.backendProjectId ${uuid('f')} 不是后端项目 ${BACKEND}`);
+  refused({ ...lane, projectId: BACKEND }, `lane.projectId ${BACKEND} 是后端项目；projectId 应是泳道里 demo-repo 的项目`);
+  assert.equal(put(lane, own).route, 'device');
+  assert.deepEqual(f.state().lanes, [{ lane: tracked(lane), state: 'active', result: null }]);
+  assert.equal(f.state().projectId, BACKEND, '本运行的项目记下沿用');
+});
+
+test('退回与换轮即时回收：「不行」、安装卡「回到进行中」、改回不带泳道的一轮都先把还 active 的泳道转为待回收、在段内收完再回到进行中或出卡；换新泳道先回收上一条；重放同一答复继续已保存的回收路线；已移出队列的回收结果重放不覆盖', t => {
+  const { f, put } = accepting(t);
+  const first = laneOf(), second = laneOf({ attemptId: uuid('e'), space: 'space-e' }), third = laneOf({ attemptId: uuid('7'), space: 'space-7' });
+  // 「不行」：这一轮的泳道先回收（续接 progress），再回到进行中；重放同一张卡照样接着回收。
+  assert.equal(put(first).route, 'device');
+  assert.equal(f.verdict('no', '接口报错').result.route, 'lanes');
+  assert.equal(f.reason(), '设备验收不通过（后端泳道）：\n接口报错');
+  assert.deepEqual([f.state().lanes.map(e => e.state), f.state().laneLoop], [['reclaim-pending'], { resume: 'progress', queue: [first.attemptId] }]);
+  assert.equal(f.answer('device', 'DEVICE', 'yes', '', { CARD: '1' }).route, 'lanes', '重放「不行」继续已保存的回收路线');
   const next = f.run('lane-next').outputs;
   assert.deepEqual([next.route, next.attempt, next.project, next.commit, JSON.parse(next.inputs)],
-    ['reclaim', first.attemptId, first.backendProjectId, first.backendCommit, { host: 'rig', run: first.attemptId, ownerRunId: LANE_RUN, strict: true }]);
+    ['reclaim', first.attemptId, BACKEND, first.backendCommit, { host: 'rig', run: first.attemptId, ownerRunId: LANE_RUN, strict: true }]);
   f.run('lane-done', { ATTEMPT: first.attemptId, ...runsWith('reclaim-1', { instanceReclaimed: 'true', spaceDeleted: 'true', spaceDeletionPending: 'false', environment: 'rig' }) });
   assert.equal(f.state().lanes[0].state, 'reclaimed');
   f.run('lane-error', { ATTEMPT: first.attemptId, NODE: 'swap-reclaim' });
   assert.equal(f.state().lanes[0].state, 'reclaimed', '已移出队列的重放不覆盖已落盘的结果');
+  assert.equal(f.run('lane-next').outputs.route, 'progress', '收完再回到进行中');
+  f.progress('submit', '汇报');
+  assert.match(put(first).feedback, /已转为 reclaimed，请用新的 attemptId 重开泳道/, '收过的泳道不能再登记');
+  // 换轮：上一轮通过的泳道还 active；同一泳道复用不回收，换新泳道先回收它再出卡，落盘后重放同一答复仍先回收。
+  assert.equal(put(second).route, 'device');
+  f.verdict('yes');
+  assert.equal(put(second).route, 'device', '同一泳道（同 attemptId、同内容）复用，不回收');
+  assert.equal(put(third).route, 'lanes');
+  assert.equal(put(third).route, 'lanes', '落盘后重放仍先回收旧泳道');
+  assert.deepEqual(f.state().lanes.map(e => [e.lane.attemptId, e.state]), [[first.attemptId, 'reclaimed'], [second.attemptId, 'reclaim-pending'], [third.attemptId, 'active']]);
+  assert.deepEqual(f.state().laneLoop, { resume: 'device', queue: [second.attemptId] });
+  f.run('lane-done', { ATTEMPT: second.attemptId, ...runsWith('reclaim-2', { instanceReclaimed: true, spaceDeleted: true, spaceDeletionPending: false }) });
   assert.equal(f.run('lane-next').outputs.route, 'device', '收完再出卡');
   const shown = f.run('device-card').outputs;
-  assert.deepEqual([shown.route, JSON.parse(shown.fields)[0].steps[0].args.id], ['device-lane', 'space-e']);
+  assert.deepEqual([shown.route, JSON.parse(shown.fields)[0].steps[0].args.id], ['device-lane', 'space-7']);
+  // 改回不带泳道的一轮（「已装好」）：还 active 的不再用，先回收再出普通卡。
+  assert.equal(f.install('Mac 装好了').route, 'lanes');
+  assert.deepEqual(f.state().laneLoop, { resume: 'device', queue: [third.attemptId] });
+  f.run('lane-done', { ATTEMPT: third.attemptId, ...runsWith('reclaim-3', { instanceReclaimed: true, spaceDeleted: true, spaceDeletionPending: false }) });
+  assert.equal(f.run('lane-next').outputs.route, 'device');
+  assert.equal(f.run('device-card').outputs.route, 'device');
+  // 安装卡「回到进行中」：没写意见回到安装卡、什么都不动；写了就先回收还 active 的再回去。
+  const fourth = laneOf({ attemptId: uuid('6'), space: 'space-6' });
+  assert.equal(put(fourth).route, 'device');
+  assert.deepEqual(f.answer('preview', 'PREVIEW', 'progress', ' '), { feedback: '回到进行中必须在备注中写具体意见。', route: 'preview' });
+  assert.equal(f.state().lanes.at(-1).state, 'active');
+  assert.deepEqual(f.answer('preview', 'PREVIEW', 'progress', '先修接口'), { feedback: '', route: 'lanes' });
+  assert.deepEqual(f.state().laneLoop, { resume: 'progress', queue: [fourth.attemptId] });
+  assert.equal(f.reason(), '安装预览版需处理：\n先修接口');
 });
 
 test('从头重跑（branch 重写 develop.json）保留受管泳道台账：之后换新泳道照台账先回收旧的，放弃时照台账回收', t => {
-  const { f } = accepting(t);
+  const { f, put } = accepting(t);
   const first = laneOf(), second = laneOf({ attemptId: uuid('e'), space: 'space-e' });
-  f.install(structured([{ target: '后端泳道' }], { lane: first }), laneEnv());
-  f.verdict('no', '接口报错');
+  put(first);
+  f.verdict('yes');
   f.run('branch');
-  assert.deepEqual(f.state().lanes, [{ lane: first, state: 'active', result: null }]);
+  assert.deepEqual(f.state().lanes, [{ lane: tracked(first), state: 'active', result: null }]);
   assert.equal(f.state().acceptance, undefined, '验收轮次不留');
   f.land('two', 'second'); f.progress('submit', '汇报'); f.run('pr');
-  assert.equal(f.install(structured([{ target: '后端泳道' }], { lane: second }), laneEnv()).route, 'lanes');
+  assert.equal(put(second).route, 'lanes');
   assert.equal(f.run('lane-next').outputs.attempt, first.attemptId);
   f.run('lane-done', { ATTEMPT: first.attemptId, ...runsWith('reclaim-1', { instanceReclaimed: true, spaceDeleted: true, spaceDeletionPending: false }) });
   assert.equal(f.run('lane-next').outputs.route, 'device');
@@ -2508,20 +2686,26 @@ test('从头重跑（branch 重写 develop.json）保留受管泳道台账：之
   assert.deepEqual(f.state().laneLoop, { resume: 'abandon', queue: [second.attemptId] });
 });
 
-test('合并完成统一回收：管着泳道时批准卡剔除自带的 preview-lane-reclaim（没登记泳道时照原样列出），合并后进回收循环，结束输出如实写明实例已回收、空间待删除并提示须人工处理', async t => {
-  const plain = accepting(t);
-  assert.deepEqual(JSON.parse(plain.card(hooks).options), hooks, '没登记受管泳道：挂点不动');
-  const { f, card, approve } = accepting(t);
-  f.install(structured([{ target: '后端泳道' }], { lane: laneOf() }), laneEnv());
+test('合并完成统一回收：后端仓的泳道（后端项目就是本项目）由本运行回收，批准卡剔除本项目自带的 preview-lane-reclaim；只挂外部 coda 泳道、没登记泳道时照原样列出；合并后进回收循环，结束输出如实写明实例已回收、空间待删除并提示须人工处理', async t => {
+  assert.deepEqual(JSON.parse(accepting(t).card(hooks).joiners), hooks, '没登记受管泳道：挂点不动');
+  const backend = accepting(t);
+  backend.asBackend();
+  const { openRunId, ...own } = laneOf({ backendCommit: backend.f.state().head }), env = laneEnv([], { own: BACKEND });
+  backend.put(own, env);
+  assert.equal(backend.f.verdict('yes').result.route, 'passed');
+  assert.deepEqual(JSON.parse(backend.card(hooks, env).joiners), [hooks[0]]);
+  assert.deepEqual(JSON.parse(backend.approve({ deploy: true, 'preview-lane-reclaim': true }, hooks, env).only), ['deploy'], '剔除后的挂点勾了也不跑');
+  // 只挂外部 coda 泳道：台账管的是后端项目的泳道，本项目自带的同名挂点照常列出；有泳道却读不到本运行的项目就让步骤失败，不猜。
+  const { f, card, put } = accepting(t);
+  put(laneOf());
   assert.equal(f.verdict('yes').result.route, 'passed');
-  assert.deepEqual(JSON.parse(card(hooks).options), [hooks[0]]);
-  assert.deepEqual(JSON.parse(card(hooks).joiners), [hooks[0]]);
-  assert.deepEqual(JSON.parse(approve({ deploy: true, 'preview-lane-reclaim': true }, hooks).only), ['deploy'], '剔除后的挂点勾了也不跑');
+  assert.deepEqual(JSON.parse(card(hooks, laneEnv()).joiners), hooks);
+  assert.match(f.run('approve-card', { JOINERS: JSON.stringify(hooks), ...laneEnv([], { own: null }) }, 1).stderr, /读不到本运行 .* 的项目/);
   f.git('switch', '--detach');
   assert.deepEqual([f.run('merge').outputs.route, f.run('merge', { PR_STATE: 'MERGED' }).outputs.reclaim], ['merged', 'true']);
   assert.equal(f.state().lanes[0].state, 'reclaim-pending');
   const next = f.run('lane-next').outputs;
-  assert.deepEqual([next.route, next.project, next.commit], ['reclaim', uuid('b'), 'a'.repeat(40)]);
+  assert.deepEqual([next.route, next.project, next.commit], ['reclaim', BACKEND, 'a'.repeat(40)]);
   f.run('lane-done', { ATTEMPT: uuid('a'), ...runsWith('reclaim-1', { instanceReclaimed: true, spaceDeleted: false, spaceDeletionPending: true }) });
   const done = f.run('lane-next').outputs;
   assert.equal(done.route, 'merged');
@@ -2531,7 +2715,7 @@ test('合并完成统一回收：管着泳道时批准卡剔除自带的 preview
   const { nodes, route, values, params } = await definition();
   assert.equal(route('merged-lanes-choice', { merge: { reclaim: true } }), 'lane-next');
   assert.equal(route('merged-lanes-choice', { merge: { reclaim: false } }), 'merged-choice');
-  for (const [value, target] of [['reclaim', 'lane-reclaim'], ['merged', 'merged-choice'], ['abandon', 'abandoned-flows']]) assert.equal(route('lane-gate', { 'lane-next': { route: value } }), target);
+  for (const [value, target] of [['reclaim', 'lane-reclaim'], ['merged', 'merged-choice'], ['abandon', 'abandon-joiners']]) assert.equal(route('lane-gate', { 'lane-next': { route: value } }), target);
   assert.deepEqual(params('lane-reclaim'), { project: '=lane-next.project', commit: '=lane-next.commit', hook: 'merged', only: '["preview-lane-reclaim"]', inputs: '=lane-next.inputs' });
   for (const end of ['done', 'done-none', 'abandoned']) {
     const lanes = values(nodes[end]).find(v => v.name === 'lanes').value.slice(1);
@@ -2540,10 +2724,10 @@ test('合并完成统一回收：管着泳道时批准卡剔除自带的 preview
   }
 });
 
-test('放弃统一回收：进行中或暂停时放弃，管着泳道先进回收循环，回收出错照实记下（读不到原因也写明），排空后续接放弃，结束输出逐条写明并提示须人工处理；没有泳道照旧直接放弃', t => {
-  const { f } = accepting(t);
-  f.install(structured([{ target: '后端泳道' }], { lane: laneOf() }), laneEnv());
-  f.verdict('no', '先不做了');
+test('放弃统一回收：进行中或暂停时放弃，管着泳道先进回收循环，回收出错照实记下（读不到原因也写明），排空后列出放弃后的流程；接管了当前项目的泳道回收时剔除它自带的 preview-lane-reclaim、只跑其余，剔完不剩就直接结束，只挂外部泳道照旧全跑；没有泳道照旧直接放弃', async t => {
+  const { f, put } = accepting(t);
+  put(laneOf());
+  f.verdict('yes');
   assert.equal(f.answer('paused', 'PAUSED', 'abandon').route, 'lanes');
   assert.equal(f.progress('abandon').route, 'lanes', '重放同样先回收');
   assert.equal(f.state().lanes[0].state, 'reclaim-pending');
@@ -2554,6 +2738,25 @@ test('放弃统一回收：进行中或暂停时放弃，管着泳道先进回�
   assert.equal(done.route, 'abandon');
   assert.equal(done.summary, [`- 泳道 ${uuid('a')}（空间 space-a）：回收失败：读不到失败原因`,
     `⚠️ 还有 1 条泳道没有收完（回收失败或空间未删除），须人工处理：${uuid('a')}（回收失败：读不到失败原因）`].join('\n'));
+  // 放弃后的流程：只挂外部 coda 泳道时本项目的照旧全跑；有泳道却读不到本运行的项目就让步骤失败，不猜。
+  const abandoned = [{ id: 'cleanup', name: '清理需求环境' }, { id: 'preview-lane-reclaim', name: '回收泳道' }];
+  assert.deepEqual(f.run('abandon-plan', { JOINERS: JSON.stringify(abandoned), ...laneEnv() }).outputs, { route: 'all', only: '' });
+  assert.match(f.run('abandon-plan', { JOINERS: JSON.stringify(abandoned), ...laneEnv([], { own: null }) }, 1).stderr, /读不到本运行 .* 的项目/);
+  // 后端仓：泳道的后端项目就是本项目，已按 attemptId 收过，剔除自带的回收、其余用 only 照跑；剔完不剩就不跑。
+  const backend = accepting(t);
+  backend.asBackend();
+  const { openRunId, ...own } = laneOf({ backendCommit: backend.f.state().head }), env = laneEnv([], { own: BACKEND });
+  backend.put(own, env);
+  assert.deepEqual(backend.f.run('abandon-plan', { JOINERS: JSON.stringify(abandoned), ...env }).outputs, { route: 'only', only: '["cleanup"]' });
+  assert.deepEqual(backend.f.run('abandon-plan', { JOINERS: JSON.stringify([abandoned[1]]), ...env }).outputs, { route: 'none', only: '[]' });
+  const { nodes, route, next, params } = await definition();
+  assert.equal(nodes['abandon-joiners'].action, 'hook-joiners');
+  assert.deepEqual(params('abandon-joiners'), { hook: 'abandoned' }, '同 abandoned-flows：不写 commit，用本次运行的提交');
+  assert.equal(next('abandon-joiners'), 'abandon-plan');
+  assert.deepEqual(params('abandon-plan'), { JOINERS: '=abandon-joiners.list', route: undefined, only: undefined });
+  for (const [value, target] of [['all', 'abandoned-flows'], ['only', 'abandoned-flows-only'], ['none', 'abandoned']]) assert.equal(route('abandon-choice', { 'abandon-plan': { route: value } }), target);
+  assert.deepEqual(params('abandoned-flows-only'), { hook: 'abandoned', only: '=abandon-plan.only', inputs: params('abandoned-flows').inputs });
+  assert.equal(next('abandoned-flows-only'), 'abandoned');
   const plain = accepting(t).f;
   assert.equal(plain.progress('abandon').route, 'abandon');
   assert.equal(plain.answer('paused', 'PAUSED', 'abandon').route, 'abandon');
