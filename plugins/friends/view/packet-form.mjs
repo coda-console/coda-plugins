@@ -224,7 +224,8 @@ export function createPacketForm(env) {
       update();
       const source = sourceOf(mine.agent);
       mine.issuing ??= uuidV4();
-      const entry = await writes.submit({ operation: 'packets.issue', member: mine.m, type: 'packet', wait: 60_000, meta: namesOf(mine),
+      // 红包按本次表单定下的 packetId 幂等（正本已有同号同参的给回原来那个），重发不会多签一个：照旧自动重发。
+      const entry = await writes.submit({ operation: 'packets.issue', member: mine.m, type: 'packet', wait: 60_000, meta: namesOf(mine), autoRetry: true,
         input: { agent: source.id, sourceKind: source.kind, perShareMicroUsd: d.perShareMicroUsd, shares: d.shares, days: d.days, packetId: mine.issuing } });
       settle(mine, entry);
     } catch (e) { mine.problem = e?.message ?? String(e); }

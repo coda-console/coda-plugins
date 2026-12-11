@@ -261,7 +261,7 @@ test('Agent grants go only to a certified friend root: the machine forms are ref
   const granted = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
   assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', subject: ROOT, label: '', target: targetId(MK, granted.grant), agent: PRIMARY, createdAt: 0, shareQuota: true, holder: TEST_OWNER, status: 'available' });
   assert.equal((await h.store.listAgentGrants()).length, 1);
-  assert.deepEqual(await h.self['agents.list'](), { grants: [granted] });
+  assert.deepEqual(await h.self['agents.list'](), { grants: [{ ...granted, idempotentRequests: true }] }, 'a grant held here is listed as requestId-idempotent');
   // exec 的授权列表看不见它。
   assert.deepEqual(await h.store.listGrants(), []);
 });
@@ -269,7 +269,8 @@ test('Agent grants go only to a certified friend root: the machine forms are ref
 test('a stored machine grant is listed and revoked as before and is never widened to the root identity', async t => {
   const h = await setup(t);
   const old = await legacyGrant(h, F1M, PRIMARY);
-  assert.deepEqual({ ...old, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, subject: { kind: 'machine', key: F1M }, label: '', target: targetId(MK, old.grant), agent: PRIMARY, createdAt: 0, shareQuota: true, holder: TEST_OWNER, status: 'available' });
+  assert.deepEqual({ ...old, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, subject: { kind: 'machine', key: F1M }, label: '', target: targetId(MK, old.grant), agent: PRIMARY, createdAt: 0, shareQuota: true, holder: TEST_OWNER, status: 'available',
+    idempotentRequests: true });
   // 同一位好友再新建一条根身份授权是另一条，旧行不被改写成根身份。
   const root = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
   assert.notEqual(root.grant, old.grant);
@@ -1731,4 +1732,29 @@ test('agents.targets marks a target idempotent only where its grant is recorded 
   assert.deepEqual(marks, { [AGY]: [null, true], [OLD_AGENT]: ['old-holder', false], [NEW_AGENT]: ['new-holder', true] });
   const [own] = await h.host.coda.list(BRIDGE, { scope: 'local' });
   assert.equal(own.status.idempotentRequests, true, 'this holder declares it on its own bridge record');
+});
+
+test('agents.list marks each grant idempotent only where its copy is recorded by requestId: this machine\'s own, and another holder\'s that declares it on its bridge; an old holder\'s is not', async t => {
+  const records = [
+    { kind: BRIDGE, id: 'old-bridge', owner: 'old-holder', plugin: 'friends', spec: { author: key('7') }, status: { offers: [] } },
+    { kind: BRIDGE, id: 'new-bridge', owner: 'new-holder', plugin: 'friends', spec: { author: key('8') }, status: { offers: [], idempotentRequests: true } }];
+  const h = await setup(t, { records });
+  const mine = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
+  const query = h.coda.query;
+  h.coda.query = async (ref, operation, input) => (ref.kind !== BRIDGE ? query(ref, operation, input)
+    : { grants: [{ grant: `on-${ref.id}`, agent: PRIMARY, subject: ROOT, holder: ref.id === 'old-bridge' ? 'old-holder' : 'new-holder', status: 'available' }] });
+  const marks = Object.fromEntries((await h.self['agents.list']()).grants.map(one => [one.grant, one.idempotentRequests]));
+  assert.deepEqual(marks, { [mine.grant]: true, 'on-old-bridge': false, 'on-new-bridge': true });
+});
+
+test('an Agent write the entrance cannot route — no bridge of the holder it names — is refused before it reaches any holder and says so with routed: false (grant, edit and lookup alike); a refusal the holder itself gives carries no such mark', async t => {
+  const h = await setup(t, { records: [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: { offers: [], idempotentRequests: true } }] });
+  const unrouted = { code: 'not_found', effects: 'none', routed: false };
+  await assert.rejects(h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, holder: 'gone', requestId: 'req-1' }), unrouted);
+  await assert.rejects(h.self['agents.edit']({ agent: PRIMARY, grant: '00000000-0000-4000-8000-0100000000e1', holder: 'gone', label: '改名', requestId: 'req-2' }), unrouted);
+  await assert.rejects(h.self['agents.lookup']({ requestId: 'req-1', holder: 'gone' }), unrouted);
+  const call = h.coda.call;
+  h.coda.call = async (ref, operation, input) => { if (ref.kind !== BRIDGE) return call(ref, operation, input); throw fail('forbidden', '来访身份没有这份 Agent 授权'); };
+  const refused = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, holder: 'mac-a', requestId: 'req-3' }).then(() => null, error => error);
+  assert.deepEqual([refused?.code, refused?.routed], ['forbidden', undefined], 'the holder answered it: not marked');
 });

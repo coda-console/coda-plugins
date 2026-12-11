@@ -653,6 +653,6 @@
     "THIRD-PARTY.md"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.42.0"
+    "@coda-console/protocol": "6.55.0"
   }
 }

@@ -25,11 +25,11 @@ const disabled = node => node.disabled === true || node.getAttribute?.('disabled
 export const focusable = node => (node && node.isConnected !== false && !disabled(node) ? node : null);
 /** 此刻文档里带这个稳定标识、能聚焦的控件。 */
 export const byFocusId = id => (id ? focusable(document.querySelector(`[data-focus-id=${JSON.stringify(id)}]`)) : null);
-/** 重画：`redraw()` 换掉了此刻有焦点、带稳定标识的控件时，画完把焦点放回同一标识的新控件。 */
+/** 重画：`redraw()` 换掉了此刻有焦点、带稳定标识的控件时，画完把焦点放回同一标识的新控件；它不在了就回到它的 data-focus-return（如菜单项回到菜单按钮）。 */
 export function keepFocus(redraw) {
   const active = document.activeElement, id = active?.getAttribute?.('data-focus-id');
   redraw();
-  if (id && active.isConnected === false) byFocusId(id)?.focus();
+  if (id && active.isConnected === false) (byFocusId(id) ?? byFocusId(active.getAttribute('data-focus-return')))?.focus();
 }
 
 /** 5×5 几何纹（identiconPattern 的格子）画成矢量 SVG，颜色随 currentColor。 */

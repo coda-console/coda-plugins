@@ -8,7 +8,10 @@
 // 同号重试：完成的给回原回答；还是意图的先按原签发者的正本（find(id, issuer)）对账——已生效就补记完成；没生效的授予重新校验此刻的好友、目标与签发身份，
 // 用意图里同一个 ID 再发，不会多出第二份授权。账本只在写入路径上更新。
 // 授予、撤销（首次与续做）都把意图里的签发者作为 expectAuthor 交给网关：机器钥匙换了，网关不发，账也不记成已授出或已撤。
-// 请求账只有不存在才当空账；坏了（不是 JSON、形状不对）报 corrupt，查回与带号的写都停下，不覆盖原文件。
+// 请求账只有不存在才当空账；坏了（不是 JSON、形状不对，或哪一条记录形状不对）报 corrupt，查回与带号的写都停下，不覆盖原文件。
+// 每一条按（操作, 状态）核对：键与 requestId 一致、操作是会话的写；意图要有授权 ID、签发者（读不出机器钥匙时记的 null）与目标，
+// 授予的意图另要受众；完成的授予回答要有授权 ID、active、受众（`to`）与目标，撤销回答要有授权 ID 与 revoked / absent。缺一样就是 corrupt。
+// `list`、`targets` 带 `idempotentRequests: true`：本机能记请求账（有状态目录），带号的授予、撤销同号重试只生效一次（旧版不声明，页面据此才自动重发）。
 // lookup 纯只读：完成的给回答；意图按原签发者的正本对账——已生效给 found，这次写还在进行给 pending，正本明确没有给 not-found；
 // 盘上还没有记录、而这次写已受理还在进行（意图都还没记下）的也给 pending；
 // 意图没记下签发者（读不出机器钥匙）就确认不了，报错而不是当成查无。
@@ -16,7 +19,7 @@
 import { randomUUID } from 'node:crypto';
 import { statusOf } from './friends.mjs';
 import { readJson, writeJson } from './json-file.mjs';
-import { LOOKUP_PENDING, createInFlight, lookupId, lookupOf, pruneRecords, recordFor, recordIn, replayOf, requestOf, requestTable } from './request-log.mjs';
+import { LOOKUP_PENDING, createInFlight, lookupId, lookupOf, pruneRecords, recordFor, recordIn, recordOk, replayOf, requestOf, requestTable } from './request-log.mjs';
 import { isAuthor, machineOf } from './rpc-format.mjs';
 
 export const KIND_SESSION_READ = 'friends/session-read';
@@ -30,6 +33,24 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const invalid = message => Object.assign(new Error(message), { code: 'invalid_input', effects: 'none' });
 const targetOk = target => Boolean(target) && typeof target === 'object' && SESSION_TARGET_KINDS.includes(target.kind)
   && typeof target.id === 'string' && target.id.length > 0 && Buffer.byteLength(target.id) <= 256;
+const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+// 请求账的一条（`key` 是它在表里的键）按（操作, 状态）核对，见文件头。意图的签发者可以是 null（当时读不出机器钥匙，查回据此报确认不了）。
+const issuerOk = issuer => issuer === null || isAuthor(issuer);
+// 先认字符串：数组（['<uuid>']）会被正则隐式转成字符串放行，无原型对象转字符串直接抛错。
+const uuidOk = id => typeof id === 'string' && UUID.test(id);
+const ENTRY = {
+  'sessions.grant': {
+    intent: ({ id, issuer, body, audience }) => uuidOk(id) && issuerOk(issuer) && isPlain(body) && targetOk(body.target)
+      && Array.isArray(audience) && audience.length === 1 && isAuthor(audience[0]),
+    outcome: ({ id, state, to, target }) => uuidOk(id) && state === 'active' && isAuthor(to) && targetOk(target),
+  },
+  'sessions.revoke': {
+    intent: ({ id, issuer, target }) => uuidOk(id) && issuerOk(issuer) && targetOk(target),
+    outcome: ({ id, state }) => uuidOk(id) && ['revoked', 'absent'].includes(state),
+  },
+};
+const entryOk = (key, record) => recordOk(record) && record.requestId === key && OPERATIONS.has(record.operation)
+  && (record.status === 'pending' ? isPlain(record.intent) && ENTRY[record.operation].intent(record.intent) : ENTRY[record.operation].outcome(record.outcome));
 
 /**
  * `signSessionRead`、`retractSessionRead`、`pages`：网关的专用签名、撤回入口与翻页读取（见 gateway.mjs）。`dir`：插件状态目录（请求号记在这里，没有就不收 requestId）。
@@ -43,7 +64,7 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
   };
   async function readRequests() {
     const value = dir ? await readJson(dir, REQUESTS, { strict: true }) : null;
-    if (value !== null && (value.v !== 1 || value.requests === null || typeof value.requests !== 'object' || Array.isArray(value.requests)))
+    if (value !== null && (value.v !== 1 || !isPlain(value.requests) || Object.entries(value.requests).some(([key, record]) => !entryOk(key, record))))
       throw Object.assign(new Error(`${REQUESTS} 形状不对，已停止使用`), { code: 'corrupt', effects: 'none' });
     return requestTable(value?.requests);
   }
@@ -176,13 +197,13 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
       const channel = friends.find(friend => statusOf(friend) === 'bound' && friend.machine === record.author);
       return channel ? [{ id: record.id, from: record.author, target: record.body.target, channel: { node: channel.node, peerNode: channel.peerNode ?? null } }] : [];
     });
-    return { granted, received, truncated: own.truncated || theirs.truncated };
+    return { granted, received, truncated: own.truncated || theirs.truncated, ...(dir ? { idempotentRequests: true } : {}) };
   }
 
   async function targets() {
     const records = await Promise.all(SESSION_TARGET_KINDS.map(kind => coda.list(kind, { scope: 'local' })));
     return records.flatMap((entries, index) => entries.filter(row => row.local === true).map(row => ({
-      kind: SESSION_TARGET_KINDS[index], id: row.id, title: row.spec?.title || row.status?.title || row.id,
+      kind: SESSION_TARGET_KINDS[index], id: row.id, title: row.spec?.title || row.status?.title || row.id, ...(dir ? { idempotentRequests: true } : {}),
     })));
   }
 

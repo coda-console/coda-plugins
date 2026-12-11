@@ -2126,7 +2126,7 @@ test('coda self grants.list, grants.grant, grants.revoke and ledger.list go thro
   t.after(async () => { deactivate(); host.close(); await rm(dir, { recursive: true, force: true }); });
   await activate(routed(host, { accord, exec, targets }));
   const self = (name, input) => host.self(name, input);
-  assert.deepEqual(await self('grants.list'), { certState: 'active', admitting: true, corrupt: null, grants: [] });
+  assert.deepEqual(await self('grants.list'), { certState: 'active', admitting: true, corrupt: null, grants: [], idempotentRequests: true });
   const granted = await self('grants.grant', { friend: F1, target: { kind: MACHINE, id: 'rx-1' } });
   assert.deepEqual(granted, { grant: granted.grant, friend: F1, granteePerson: true, target: { kind: MACHINE, id: 'rx-1', name: 'box', owner: granted.target.owner }, createdAt: granted.createdAt, status: 'available' });
   assert.equal(typeof granted.target.owner, 'string');

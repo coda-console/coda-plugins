@@ -2,7 +2,7 @@
 // - 写管线（createWrites）：每次提交先生成唯一 requestId、锁定原路径（发往哪台、哪个操作）与正本持有机，按 resource-model 的恢复状态机推进：
 //   结果不明的写只在保留窗口内按原路径、原 requestId 自动重写，超窗不再写、只读查回；查回命中转终态，正本明确查无转「结果无法确认」并停止重发，
 //   传输或离线错误保持「结果待确认」。随时可以点「查回」凭原 requestId 只读查一次。
-// - 资源选择器（createPicker）：关键词实时搜索、按持有机分组，同名的带上可辨认的信息，不能选的在条目里写明原因；搜索框不随列表重画重建。
+// - 资源选择器（createPicker）：关键词实时搜索、按持有机 ID 分组（同名的持有机带 ID 短尾号），同名的条目带上可辨认的信息，不能选的在条目里写明原因；搜索框不随列表重画重建。
 // - 表单：上面是授予对象（预填、可核对、可改）、资源与资源专属配置，底部固定一条确认摘要（对象、资源、持有机、实际权限与提交按钮）。
 //   输入框只在结构变化（换对象、换资源、换范围）时重建，打字只更新摘要与校验。
 import { selectGatewayChannel } from '../lib/view-members.mjs';
@@ -72,7 +72,7 @@ export function createWrites({ ask, members, onChange, now = () => Date.now() })
     // 仍待确认（保留原 requestId，可查回）；只有正本机亲自答的业务错误才终结为失败。
     if (entry.uncertain && event.error?.refused && (!event.error.remote || isTransport(event.error))) event = { kind, error: { message: event.error.message, refused: false } };
     entry.pending = reconcilePendingRequest(entry.pending, event);
-    // 入口没声明按 requestId 幂等恢复（旧版成员）：重发会多出一份，首发结果不明就停在「结果无法确认」，不自动重发。
+    // 实际写入端没声明按 requestId 幂等恢复（旧版成员）：重发会多出一份、恢复已撤的或盖掉别处的新改动，首发结果不明就停在「结果无法确认」，不自动重发。
     if (kind === 'write' && entry.pending.state === 'pending') {
       if (entry.autoRetry) entry.uncertain = true; else entry.pending = { ...entry.pending, state: 'unconfirmed', unrecoverable: true };
     }
@@ -83,9 +83,10 @@ export function createWrites({ ask, members, onChange, now = () => Date.now() })
   return {
     /**
      * 提交一笔写：`send(input)` 与 `look(pending)` 可省（默认发 `operation` 给 `member`、问它的 *.lookup）。给回这笔写（首次写有结果后）。
-     * `autoRetry: false`：入口不保证同号重试只生效一次，首发结果不明时不自动重发。
+     * `autoRetry`：这次写的实际写入端明确声明过按 requestId 幂等恢复（同号重试只生效一次）才给 true，首发结果不明时才自动重发；
+     * 默认不重发，结果不明就停在「结果无法确认」，留给人核对。
      */
-    async submit({ operation, member, input, type, friendKey, holderMachine, send, look, wait, meta = {}, autoRetry = true }) {
+    async submit({ operation, member, input, type, friendKey, holderMachine, send, look, wait, meta = {}, autoRetry = false }) {
       const requestId = uuidV4();
       const pending = startPendingRequest({ requestId, operation, member: member.id, input, type, friendKey, holderMachine }, now());
       const entry = { pending, path: { member: member.id, operation, requestId, holderMachine: pending.holderMachine ?? null },
@@ -105,7 +106,8 @@ export function createWrites({ ask, members, onChange, now = () => Date.now() })
 /** 一笔还没落到终态的写的说明：结果待确认（在途 / 自动重试或查回中）或结果无法确认。 */
 export function writeNote(entry) {
   const { state } = entry.pending;
-  if (state === 'unconfirmed' && entry.pending.unrecoverable) return `${REQUEST_LABELS.unconfirmed}：没有收到回应；接收这次授予的电脑是旧版好友插件，不能按请求号恢复，没有自动重发。请先刷新列表核对是否已经授出，再决定要不要重新提交`;
+  if (state === 'unconfirmed' && entry.pending.unrecoverable) return `${REQUEST_LABELS.unconfirmed}：没有收到回应；接收这次写入的电脑是旧版好友插件，不能按请求号恢复，没有自动重发。`
+    + `请先刷新列表核对${entry.pending.operation.endsWith('.grant') ? '是否已经授出' : '这次改动是否已经生效'}，再决定要不要重新提交`;
   if (state === 'unconfirmed') return `${REQUEST_LABELS.unconfirmed}：正本机上查不到这次请求，已停止自动重发；请核对后再决定要不要重新提交`;
   if (entry.busy) return '正在提交或查回…';
   return `${REQUEST_LABELS.pending}：没有收到回应${entry.error ? `（${entry.error.message}）` : ''}。在保留窗口内按原请求号自动重试，超出后只查回、不再重发`;
@@ -114,7 +116,8 @@ export function writeNote(entry) {
 // ---- 资源选择器 ----
 
 /**
- * 一个资源项：`{ key, type, id, name, sub, holder, holderName, why, raw }`；`why` 是不能选的原因。
+ * 一个资源项：`{ key, type, id, name, sub, holder, holderName, holderHint, why, raw }`；`why` 是不能选的原因。按 `holder`（持有机 ID）分组、`holderName` 作组名，
+ * 没有持有机 ID 的（红包的来源）按 `holderName` 分组；`holderHint`（可省）是条目上另外写明的持有机（同名持有机时带 ID 短尾号，见 holderLabel）。
  * `onPick(item)`；`types` 给了就出类型筛选（全部 / 会话 / Agent / 远程执行机器）。
  */
 export function createPicker({ label, onPick, types = null }) {
@@ -139,15 +142,17 @@ export function createPicker({ label, onPick, types = null }) {
     const shown = items.filter(item => (type === 'all' || item.type === type) && (!q || `${item.name} ${item.sub ?? ''} ${item.holderName}`.toLowerCase().includes(q)));
     if (!shown.length) return fill(list, h('p', { class: 'empty' }, items.length ? '没有符合的资源' : failures.length ? '读到的来源里没有可选的资源' : '没有可选的资源'));
     const groups = new Map();
-    for (const item of shown) { if (!groups.has(item.holderName)) groups.set(item.holderName, []); groups.get(item.holderName).push(item); }
-    fill(list, [...groups].map(([holderName, group]) => {
+    for (const item of shown) { const key = item.holder ?? item.holderName; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(item); }
+    fill(list, [...groups.values()].map(group => {
       const counts = new Map();
       for (const item of group) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
-      return h('section', { class: 'pick-group' }, h('h5', { class: 'pick-head' }, holderName, h('span', { class: 'count' }, String(group.length))),
+      return h('section', { class: 'pick-group' }, h('h5', { class: 'pick-head' }, group[0].holderName, h('span', { class: 'count' }, String(group.length))),
         h('ul', { class: 'glist' }, group.map(item => h('li', {}, h('button', { class: 'pick', type: 'button', role: 'option', 'aria-selected': String(selected === item.key), 'data-focus-id': `pick:${item.key}`,
           disabled: frozen || Boolean(item.why), onclick: () => { if (!item.why && !frozen) onPick(item); } },
           h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, counts.get(item.name) > 1 ? `${item.name} · ${item.tag ?? item.id.slice(0, 8)}` : item.name),
-            item.sub ? h('span', { class: 'g-sub truncate' }, item.sub) : null),
+            item.sub ? h('span', { class: 'g-sub truncate' }, item.sub) : null,
+            // 同名持有机的短尾号单独一行、不截断（不跟着说明行在窄屏被省略号裁掉）。
+            item.holderHint ? h('span', { class: 'g-sub holder' }, item.holderHint) : null),
           types ? h('span', { class: 'tag' }, TYPE_TEXT[item.type]) : null,
           item.why ? h('span', { class: 'why' }, item.why) : null)))));
     }));
@@ -168,6 +173,15 @@ export function createPicker({ label, onPick, types = null }) {
 
 // ---- 统一表单 ----
 
+/**
+ * 持有机的显示名：别的持有机（`members` 里的成员，或 `others` 里的 [ID, 名字]）同名时带上 ID 的短尾号（`Mac Studio · a1b2c3`），
+ * 两台同名的电脑在分组标题、资源条目、预填的资源与确认栏都分得清。
+ */
+export function holderLabel(members, id, name, others = []) {
+  const clash = [...members.map(m => [m.id, m.name]), ...others].some(([other, n]) => n === name && other !== id);
+  return clash ? `${name} · ${String(id).slice(-6)}` : name;
+}
+
 const bound = friend => friend.connections.some(c => c.status === 'bound');
 const authorOf = friend => friend.rootAuthor ?? friend.author ?? null;
 const certifiedRoot = friend => (friend.identityKind === 'person' ? friend.rootAuthor : null);
@@ -187,6 +201,9 @@ export function createShareForm(env) {
   let f = null;
   const memberById = id => members.find(m => m.id === id);
   const nameOf = id => memberById(id)?.name ?? (id ? String(id).slice(0, 8) : '本机');
+  const labelOf = (id, name = nameOf(id), others = []) => holderLabel(members, id, name, others);
+  // 提交中、或这笔写还没落到终态：表单里的可改控件一律冻结，确认栏停在提交那一刻的快照。
+  const locked = () => f.busy || Boolean(f.entry);
 
   // 可经哪几台成员机授出：个人好友是 selectGatewayChannel 排好的在线已认证通道所在的各台，单机条目就是它那台；一台都没有的给原因。
   function gatewayIds(friend) {
@@ -273,14 +290,19 @@ export function createShareForm(env) {
     const { member: gateway, why: noGateway } = gatewayOf(friend), { member: execGateway, why: noExec } = gatewayOf(friend, 'exec');
     const exec = (f.catalog.exec ?? []).map(t => ({ key: `exec:${t.id}`, type: 'exec', id: t.id, name: t.name, sub: [t.os, t.user].filter(Boolean).join(' · '), tag: t.user || undefined,
       holder: t.owner ?? t.gateway, holderName: nameOf(t.owner ?? t.gateway), why: !execGateway ? noExec : !t.available ? '远程执行没打开' : taken.has(t.id) ? '已授给 TA' : '', raw: t }));
-    const agent = (f.catalog.agent ?? []).map(t => ({ key: `agent:${t.id}`, type: 'agent', id: t.id, name: t.title, sub: `出借机：${t.machineName ?? nameOf(t.gateway)}`,
+    const agent = (f.catalog.agent ?? []).map(t => ({ key: `agent:${t.id}`, type: 'agent', id: t.id, name: t.title,
       holder: t.holder ?? t.gateway, holderName: t.machineName ?? nameOf(t.holder ?? t.gateway), why: !gateway ? noGateway : friend && !certifiedRoot(friend) ? '对方尚未完成身份认证，暂无法借出 Agent' : '', raw: t }));
     const session = (f.catalog.session ?? []).map(t => {
       const member = memberById(t.memberId);
       return { key: `session:${t.memberId}:${t.id}`, type: 'session', id: t.id, name: t.title || t.id, sub: t.kind, holder: t.memberId, holderName: nameOf(t.memberId),
         why: friend && member && !sessions.friendAuthorOn(member, friend) ? '这位好友在这台电脑上还没有已互认的通道' : '', raw: t };
     });
-    return [...session, ...agent, ...exec];
+    const all = [...session, ...agent, ...exec], holders = all.map(item => [item.holder, item.holderName]);
+    // 同名持有机：条目上也写明带短尾号的持有机（Agent 的说明行本来就写出借机）。
+    return all.map(item => {
+      const holderName = labelOf(item.holder, item.holderName, holders);
+      return { ...item, holderName, ...(item.type === 'agent' ? { sub: `出借机：${holderName}` } : holderName !== item.holderName ? { holderHint: `持有机 ${holderName}` } : {}) };
+    });
   }
   function drawPicker() {
     if (!f || f.resource) return;
@@ -303,10 +325,10 @@ export function createShareForm(env) {
     const choices = env.friends().filter(bound);
     const chip = friend ? h('div', { class: 'chip-line' }, h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, env.titleOf(friend)),
       h('span', { class: 'g-sub truncate' }, friend.identityKind === 'person' ? '个人好友（全空间）' : `单机好友 · 仅在 ${nameOf(friend.memberId)}`)),
-    fixed ? null : h('button', { class: 'btn quiet small', type: 'button', 'data-focus-id': 'who-toggle', disabled: f.busy || Boolean(f.entry), onclick: () => { f.choosingFriend = !f.choosingFriend; drawWho(); } }, f.choosingFriend ? '收起' : '更换')) : null;
+    fixed ? null : h('button', { class: 'btn quiet small', type: 'button', 'data-focus-id': 'who-toggle', disabled: locked(), onclick: () => { f.choosingFriend = !f.choosingFriend; drawWho(); } }, f.choosingFriend ? '收起' : '更换')) : null;
     keepFocus(() => fill(f.parts.who, h('h4', { class: 'sub-head' }, '授予对象'), chip ?? h('p', { class: 'hint' }, '先选一位好友'),
       f.choosingFriend && !fixed ? h('ul', { class: 'glist', role: 'radiogroup', 'aria-label': '授予对象' }, choices.length ? choices.map(one => h('li', {},
-        h('button', { class: 'pick', type: 'button', role: 'radio', 'aria-checked': String(one.key === f.friendKey), 'data-focus-id': `who:${one.key}`, disabled: f.busy,
+        h('button', { class: 'pick', type: 'button', role: 'radio', 'aria-checked': String(one.key === f.friendKey), 'data-focus-id': `who:${one.key}`, disabled: locked(),
           onclick: () => { f.friendKey = one.key; f.choosingFriend = false; if (f.resource && f.resource.type !== 'session') f.resource = null; build(); load(); } },
         h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, env.titleOf(one)), h('span', { class: 'g-sub truncate' }, one.identityKind === 'person' ? '个人好友' : `仅在 ${nameOf(one.memberId)}`)))))
         : h('p', { class: 'empty' }, '还没有已互认的好友')) : null));
@@ -316,12 +338,12 @@ export function createShareForm(env) {
     if (f.mode !== 'grant') {
       const row = f.row;
       return fill(f.parts.res, h('h4', { class: 'sub-head' }, '资源'), h('div', { class: 'chip-line' }, h('span', { class: 'g-info' },
-        h('span', { class: 'g-name truncate' }, row.resource.name ?? row.resource.id), h('span', { class: 'g-sub truncate' }, `${TYPE_TEXT[row.type]} · 持有机 ${nameOf(row.resource.holder)}`))));
+        h('span', { class: 'g-name truncate' }, row.resource.name ?? row.resource.id), h('span', { class: 'g-sub truncate' }, `${TYPE_TEXT[row.type]} · 持有机 ${labelOf(row.resource.holder)}`))));
     }
     if (!r) { fill(f.parts.res, h('h4', { class: 'sub-head' }, '选择资源'), f.picker.node); drawPicker(); return; }
     fill(f.parts.res, h('h4', { class: 'sub-head' }, '资源'), h('div', { class: 'chip-line' },
       h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, r.name), h('span', { class: 'g-sub truncate' }, `${TYPE_TEXT[r.type]} · 持有机 ${r.holderName}${r.sub ? ` · ${r.sub}` : ''}`)),
-      h('button', { class: 'btn quiet small', type: 'button', disabled: f.busy || Boolean(f.entry), onclick: () => { f.resource = null; f.problem = null; f.picker.select(null); build(); } }, '更换')));
+      h('button', { class: 'btn quiet small', type: 'button', disabled: locked(), onclick: () => { f.resource = null; f.problem = null; f.picker.select(null); build(); } }, '更换')));
   }
   function drawConfig() {
     const type = f.mode === 'grant' ? f.resource?.type : f.row.type;
@@ -341,7 +363,7 @@ export function createShareForm(env) {
     const target = f.resource?.raw ?? f.targetInfo ?? f.row?.raw?.target ?? {}, user = target.user;
     const canDirs = target.restrictHint === true || f.exec.mode === 'dirs';
     const option = (mode, label, note, off) => h('label', { class: `opt${f.exec.mode === mode ? ' on' : ''}${off ? ' off' : ''}` },
-      h('input', { type: 'radio', name: 'scope', checked: f.exec.mode === mode, disabled: off || f.busy || Boolean(f.entry), onchange: () => { f.exec.mode = mode; f.problem = null; drawConfig(); update(); } }),
+      h('input', { type: 'radio', name: 'scope', checked: f.exec.mode === mode, disabled: off || locked(), onchange: () => { f.exec.mode = mode; f.problem = null; drawConfig(); update(); } }),
       h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, label), h('span', { class: 'g-sub' }, note)));
     f.dirEditor = f.exec.mode === 'dirs' ? createDirEditor(f.exec.dirs, () => { f.problem = null; update(); }) : null;
     fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '范围'),
@@ -366,14 +388,18 @@ export function createShareForm(env) {
       if (!check.ok) return { problem: check.form ?? '目录有要改的地方，见各行的提示' };
       restrict = { dirs: f.exec.dirs.map(({ path, access }) => ({ path, access })) };
     }
+    // 自动重发只给实际写入端明确声明过按 requestId 幂等恢复的（见 createWrites 的 autoRetry）：远程执行的正本在网关机，看它自己的 grants.list
+    // （页面共用的授权表 env.grantTable，经它授出、改范围的那台一定读过）；改名经列出这一行的那台转给持有机，看它的 agents.list 给这一行标的。
     if (f.mode === 'restrict') {
       const member = memberById(f.row.revokeTargetMachine);
-      return member ? { type, member, operation: 'grants.restrict', input: { grant: f.row.grantId, restrict }, scope: scopeSummary(restrict), wait: restrict ? PROBE_WAIT_MS : undefined }
+      return member ? { type, member, operation: 'grants.restrict', input: { grant: f.row.grantId, restrict }, scope: scopeSummary(restrict), wait: restrict ? PROBE_WAIT_MS : undefined,
+        autoRetry: env.grantTable(member.id)?.idempotentRequests === true }
         : { problem: '签发这条授权的电脑不在这个视图里' };
     }
     if (f.mode === 'rename') {
-      const member = memberById(f.row.gatewayMachine) ?? memberById(f.row.revokeTargetMachine);
-      return { type, member, operation: 'agents.edit', input: { agent: f.row.resource.id, holder: f.row.resource.holder, grant: f.row.grantId, label: f.label }, scope: `展示名：${f.label.trim() || '（默认）'}` };
+      const gateway = memberById(f.row.gatewayMachine), member = gateway ?? memberById(f.row.revokeTargetMachine);
+      return { type, member, operation: 'agents.edit', input: { agent: f.row.resource.id, holder: f.row.resource.holder, grant: f.row.grantId, label: f.label }, scope: `展示名：${f.label.trim() || '（默认）'}`,
+        autoRetry: Boolean(gateway) && f.row.raw.idempotentRequests === true };
     }
     const r = f.resource;
     if (r.why) return { problem: r.why };
@@ -382,7 +408,9 @@ export function createShareForm(env) {
       if (!member) return { problem: '找不到这个会话所在的电脑' };
       if (!sessions.friendAuthorOn(member, friend)) return { problem: '这位好友在这台电脑上还没有已互认的通道' };
       const target = { kind: r.raw.kind, id: r.id };
-      return { type, member, operation: 'sessions.grant', input: { friend: authorOf(friend), target }, scope: '只读',
+      // 会话授权的正本就是持有这个会话的那台：看这张表单读到的它的 sessions.targets 给这个会话标的（从会话入口预填的也按它核对，还没读回就不重发）。
+      const listed = (f.catalog.session ?? []).find(t => t.memberId === member.id && t.kind === target.kind && t.id === target.id);
+      return { type, member, operation: 'sessions.grant', input: { friend: authorOf(friend), target }, scope: '只读', autoRetry: listed?.idempotentRequests === true,
         send: body => sessions.grant({ member, friend, target, requestId: body.requestId }, ask),
         look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
     }
@@ -396,13 +424,21 @@ export function createShareForm(env) {
       return { type, member, operation: 'agents.grant', input: { subject: { kind: 'rootAuthor', key: root }, agent: r.id, holder: r.holder, label: f.label }, scope: `借用${f.label.trim() ? ` · 展示名 ${f.label.trim()}` : ''}`,
         autoRetry: r.raw.gateway === member.id && r.raw.idempotentRequests === true };
     }
-    return { type, member, operation: 'grants.grant', input: { friend: authorOf(friend), target: { kind: MACHINE_KIND, id: r.id }, ...(restrict ? { restrict } : {}) }, scope: scopeSummary(restrict), wait: restrict ? PROBE_WAIT_MS : undefined };
+    // 远程执行的目录可能读自别台（第一台授权表没确认健康时改经下一台授出），以实际经它授出的那台自己的 grants.list 为准。
+    return { type, member, operation: 'grants.grant', input: { friend: authorOf(friend), target: { kind: MACHINE_KIND, id: r.id }, ...(restrict ? { restrict } : {}) }, scope: scopeSummary(restrict), wait: restrict ? PROBE_WAIT_MS : undefined,
+      autoRetry: env.grantTable(member.id)?.idempotentRequests === true };
+  }
+  // 确认栏此刻的内容（对象、资源、持有机、权限）。
+  function confirmOf(d) {
+    const friend = friendNow();
+    const resource = f.mode === 'grant' ? f.resource : f.row && { name: f.row.resource.name ?? f.row.resource.id, type: f.row.type, holderName: labelOf(f.row.resource.holder) };
+    return { audience: friend ? env.titleOf(friend) : '未选', resource: resource ? `${TYPE_TEXT[resource.type]} · ${resource.name}` : '未选', holder: resource?.holderName, scope: d.scope };
   }
 
   // 打字、切换后的轻量更新：摘要、内联错误、提交按钮与结果状态；不动任何输入框。
   function update() {
     if (!f) return;
-    const d = draft(), friend = friendNow(), frozen = f.busy || Boolean(f.entry);
+    const d = draft(), frozen = locked();
     if (f.labelError) {
       const bad = labelProblem(f.label);
       f.labelError.textContent = bad ?? ''; f.labelError.hidden = !bad;
@@ -411,10 +447,8 @@ export function createShareForm(env) {
     f.dirEditor?.setFrozen(frozen);
     f.dirEditor?.setServerRows(f.problem?.rows ?? []);
     if (f.frozen !== frozen) { f.frozen = frozen; f.picker.setFrozen(frozen); }
-    const resource = f.mode === 'grant' ? f.resource : f.row && { name: f.row.resource.name ?? f.row.resource.id, type: f.row.type, holderName: nameOf(f.row.resource.holder) };
-    fillConfirm(f.parts.summary, { audience: friend ? env.titleOf(friend) : '未选', resource: resource ? `${TYPE_TEXT[resource.type]} · ${resource.name}` : '未选',
-      holder: resource?.holderName, scope: d.scope });
-    const label = { session: '授权只读', agent: '借出', exec: '授予' }[d.type ?? resource?.type] ?? '授予';
+    fillConfirm(f.parts.summary, frozen ? f.sent : confirmOf(d));
+    const label = { session: '授权只读', agent: '借出', exec: '授予' }[d.type ?? (f.mode === 'grant' ? f.resource : f.row)?.type] ?? '授予';
     f.parts.submit.disabled = frozen || Boolean(d.problem);
     f.parts.submit.textContent = f.busy ? '正在提交…' : f.mode === 'restrict' ? '保存范围' : f.mode === 'rename' ? '保存' : label;
     fill(f.parts.notice, f.notice ? h('p', { class: 'hint' }, f.notice) : null,
@@ -429,8 +463,9 @@ export function createShareForm(env) {
   async function submit() {
     const d = draft(), mine = f;
     if (!mine || mine.busy || mine.entry || d.problem) return;
-    mine.busy = true; mine.problem = null;
-    update();
+    // 进入提交态：先锁下确认栏的快照，再整段重画，让「更换」、范围、好友选项等此刻画着的可改控件一起冻结（输入框与目录编辑由 update 冻结）。
+    mine.busy = true; mine.problem = null; mine.sent = confirmOf(d);
+    build();
     // 改范围、改名带上这一行的键：表单关了以后后台重试失败，页面把原因写在这一行上。
     const entry = await writes.submit({ operation: d.operation, member: d.member, input: d.input, type: d.type, friendKey: mine.friendKey ?? mine.row?.friendKey,
       send: d.send, look: d.look, wait: d.wait, autoRetry: d.autoRetry, meta: { scope: d.scope, ...(mine.row ? { rowKey: mine.row.key } : {}) } });

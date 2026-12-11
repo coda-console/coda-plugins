@@ -25,7 +25,7 @@ import { byFocusId, fill, focusable, h, identiconSvg, keepFocus, qrSvg, svg } fr
 import { createPacketForm, daysLeft, usd } from './packet-form.mjs';
 import { UNSYNCED_SCOPE, projectResources } from './resource-model.mjs';
 import * as sessions from './session-adapter.mjs';
-import { TYPE_TEXT, createShareForm, createWrites, writeNote } from './share-form.mjs';
+import { TYPE_TEXT, createShareForm, createWrites, holderLabel, writeNote } from './share-form.mjs';
 
 const ACCORD = 'coda/accord@1', LOCAL = { kind: ACCORD, id: 'local' };
 const MACHINE_RECORD = 'friends/machine@1', MACHINE = 'coda/machine@1';
@@ -68,12 +68,13 @@ function ask(m, type, input = {}, late, wait = 10_000) {
   });
 }
 addEventListener('message', event => {
-  const { type, rid, ok, value, error, effects, code } = event.data ?? {};
+  const { type, rid, ok, value, error, effects, code, routed } = event.data ?? {};
   const wait = type === 'reply' ? pendingReplies.get(rid) : null;
   if (!wait || (event.machine?.id && event.machine.id !== wait.machine)) return;
   // refused：确认什么也没写——模块明确回了错误且 effects 为 none，或消息根本没发出去（postMessage 抛错）；别的错误、超时都是结果不明。
-  // remote：正本机（那台模块）亲自答的；没有它的错误（发不出去、发之前就在本页拒了）都不是正本机的业务答复。
-  const failure = Object.assign(new Error(error), { refused: effects === 'none', code, remote: true });
+  // remote：正本机（那台模块）亲自答的；没有它的错误（发不出去、发之前就在本页拒了），以及入口机还没转到正本就拒了的（`routed: false`，
+  // 如找不到持有机的好友桥）都不是正本机的业务答复。
+  const failure = Object.assign(new Error(error), { refused: effects === 'none', code, remote: routed !== false });
   if (wait.late) { pendingReplies.delete(rid); wait.late(ok ? { value } : { failure }); } else if (ok) wait.resolve(value); else wait.reject(failure);
 });
 
@@ -129,14 +130,15 @@ function makeDialog({ title, close: closeLabel, onClose, cancel, foot = false })
   return dialog;
 }
 // `over`：叠在当前弹层上面（表单开在好友详情上）；否则先收掉所有开着的。`trigger`：关掉后回焦的元素，默认是此刻有焦点的。
-// 回焦：除了触发元素本身，还记着它的稳定标识（data-focus-id）；关掉时它已被重画替换（不在文档里了），按标识在当前文档里找回同一个控件，
+// 回焦：除了触发元素本身，还记着它的稳定标识（data-focus-return，没有就是 data-focus-id；行尾菜单项回到它的菜单按钮）；
+// 关掉时它已被重画替换（不在文档里了），按标识在当前文档里找回同一个控件，
 // 原行也没了、或那个控件此刻禁用（如网络节点读取在途），就回到所在分节（详情上叠的弹层回到资源分段，别的回到好友分节标题）。
 function showDialog(dialog, { over = false, trigger } = {}) {
   // 已经开着：收掉叠在它上面的，留着它。
   if (layers.includes(dialog)) { while (topDialog() !== dialog) closeDialog(topDialog(), { refocus: false }); return; }
   if (!over) while (layers.length) closeDialog(topDialog(), { refocus: false });
   dialog.trigger = trigger ?? document.activeElement ?? null;
-  dialog.focusId = dialog.trigger?.getAttribute?.('data-focus-id') ?? null;
+  dialog.focusId = dialog.trigger?.getAttribute?.('data-focus-return') ?? dialog.trigger?.getAttribute?.('data-focus-id') ?? null;
   dialog.fallbackFocus = over ? 'dir:out' : 'friends';
   dialog.scrim.hidden = false;
   layers.push(dialog);
@@ -486,7 +488,8 @@ async function copyFriendKey(author) {
 }
 
 // 各台远程执行授权表（grants.list）的健康，按成员 ID 只记一份，详情与授予表单共用：loading（在读）、healthy、corrupt（`file` 是损坏的文件）、
-// unreadable（读不到，同样未确认）。详情读 grants.list 与表单补读都走 readGrantTable：每台只认最后发出的那次读（在途的记在 grantTableReads），
+// unreadable（读不到，同样未确认）；健康的另记那台是否声明了按 requestId 幂等恢复（`idempotentRequests`，旧版不声明），表单据此才自动重发经它的写。
+// 详情读 grants.list 与表单补读都走 readGrantTable：每台只认最后发出的那次读（在途的记在 grantTableReads），
 // 读回来（成败都算）就记下、有变化才重画，所以不会停在 loading 却没有读在途；重读核验期间留着上次的结果。ensureGrantTables 给还没读过的补读一次，
 // `recheck` 时已结案的（健康、损坏、读不到）也重读一次核验；有读在途的都不重发。
 const grantTables = new Map(), grantTableReads = new Map();
@@ -502,7 +505,7 @@ function readGrantTable(m) {
     grantTables.set(m.id, table);
     if (changed) draw();
   };
-  return ask(m, 'grants.list').then(value => { note(value.corrupt ? { state: 'corrupt', file: value.corrupt } : { state: 'healthy' }); return value; },
+  return ask(m, 'grants.list').then(value => { note(value.corrupt ? { state: 'corrupt', file: value.corrupt } : { state: 'healthy', idempotentRequests: value.idempotentRequests === true }); return value; },
     error => { note({ state: 'unreadable', message: error.message }); throw error; });
 }
 function ensureGrantTables(ids, { recheck = false } = {}) {
@@ -660,8 +663,8 @@ async function revokeRow(d, f, row) {
     : row.type === 'agent' ? { operation: 'agents.revoke', input: { agent: row.resource.id, holder: row.resource.holder, grant: row.grantId } }
       : { operation: 'sessions.revoke', input: { id: raw.id }, send: body => sessions.revoke({ member, id: raw.id, requestId: body.requestId }, ask),
         look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
-  // 明确没撤成（首发或之后的后台重试）由写管线的 onChange 写在这一行上。
-  await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key } });
+  // 明确没撤成（首发或之后的后台重试）由写管线的 onChange 写在这一行上。撤销按授权号收回，重发只会再收回同一份，不会恢复或盖掉什么：照旧自动重发。
+  await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key }, autoRetry: true });
   draw();
 }
 async function openSession(d, row) {
@@ -809,6 +812,7 @@ async function readOps(d) {
 }
 
 // 一行：名称与类型、说明、状态、行尾只有一个菜单按钮（没有菜单的行也留着这个槽，列对得齐）；`body` 是行下的正文（借入额度）。
+// 菜单按钮与各菜单项各有自己的稳定标识，重画后焦点回到原来那一个；菜单项不在了（菜单收起、从它打开的弹层关掉）回到菜单按钮（data-focus-return）。
 const dots = () => svg('svg', { viewBox: '0 0 24 24', width: 18, height: 18, fill: 'currentColor', 'aria-hidden': 'true' },
   svg('circle', { cx: 5, cy: 12, r: 2 }), svg('circle', { cx: 12, cy: 12, r: 2 }), svg('circle', { cx: 19, cy: 12, r: 2 }));
 const emptyRow = text => h('li', { class: 'empty g-empty' }, text);
@@ -820,7 +824,8 @@ function shareRow({ key, name, tag, sub, subKind, scope, badge, busy, menu, body
     h('span', { class: `badge ${badge[1]}` }, badge[0]),
     menu ? h('button', { class: 'kebab', type: 'button', 'data-focus-id': `menu:${key}`, 'aria-label': `更多操作：${label}`, 'aria-haspopup': 'menu', 'aria-expanded': String(open), disabled: busy,
       onclick: e => { e.stopPropagation?.(); state.menu = open ? null : key; draw(); } }, dots()) : h('span', { class: 'kebab-slot', 'aria-hidden': 'true' }),
-    open && menu ? h('div', { class: 'menu', role: 'menu' }, menu.map(item => h('button', { type: 'button', role: 'menuitem', class: item.danger ? 'danger' : '', 'data-focus-id': `menu:${key}`,
+    open && menu ? h('div', { class: 'menu', role: 'menu' }, menu.map(item => h('button', { type: 'button', role: 'menuitem', class: item.danger ? 'danger' : '',
+      'data-focus-id': `menuitem:${key}:${item.label}`, 'data-focus-return': `menu:${key}`,
       onclick: e => { e.stopPropagation?.(); item.run(e); } }, item.label, item.note ? h('span', { class: 'menu-note' }, item.note) : null))) : null,
     body ?? null);
 }
@@ -1304,7 +1309,7 @@ function flushShare() {
   if (!pendingShare || !firstRead) return;
   const { member, target } = sessions.locate(members.filter(m => m.loaded), pendingShare);
   pendingShare = null;
-  const resource = member ? { key: `session:${member.id}:${target.id}`, type: 'session', id: target.id, name: target.title ?? target.id, sub: target.kind, holder: member.id, holderName: member.name,
+  const resource = member ? { key: `session:${member.id}:${target.id}`, type: 'session', id: target.id, name: target.title ?? target.id, sub: target.kind, holder: member.id, holderName: holderLabel(members, member.id, member.name),
     why: '', raw: { ...target, memberId: member.id } } : null;
   shareForm.open({ resource, type: 'session', notice: member ? null : '找不到这个会话所在的电脑：请在下面选一个会话' });
 }

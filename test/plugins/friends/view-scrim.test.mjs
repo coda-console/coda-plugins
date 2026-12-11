@@ -40,6 +40,14 @@ test('表单底部的确认区固定在弹层底部（不随正文滚走），�
   assert.equal(declared(narrow, '.page', 'overflow-x'), 'hidden', '窄屏不横向溢出');
 });
 
+test('窄屏：资源选项里同名持有机的「持有机 名字 · 短尾号」单独一行，不收缩、可换行，不被单行省略裁掉', () => {
+  const narrow = bare.slice(0, bare.indexOf('@media (min-width: 680px)'));
+  assert.equal(declared(narrow, '.pick .holder', 'flex'), 'none');
+  assert.equal(declared(narrow, '.pick .holder', 'white-space'), 'normal');
+  assert.equal(declared(narrow, '.pick .holder', 'overflow-wrap'), 'anywhere');
+  assert.equal(declared(bare, '.pick .holder', 'text-overflow'), undefined, 'never ellipsized');
+});
+
 test('窄屏触控：按钮、分段、选择项与行尾菜单的热区不小于 44px', () => {
   const narrow = bare.slice(0, bare.indexOf('@media (min-width: 680px)'));
   const rule = rules(narrow).find(r => r.selector.startsWith('.btn, .pill, .segs button, .pick, .kebab'));

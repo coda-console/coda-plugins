@@ -444,6 +444,88 @@ test('请求号：旧钥匙的授予意图没发出去，换了钥匙后另行�
   } finally { await t.cleanup(); }
 });
 
+test('请求账里哪一条记录坏了（空对象 {}、null、键与 requestId 不符、不是会话写的操作、缺回答或回答不对、意图是空的）：整本账报 corrupt，lookup 既不给 found 也不给 not-found，带号的授予与撤销都拒绝、什么也不签，原文件一字不改', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-ok' });
+    const file = join(t.dir, 'session-requests.json'), good = (await intentOf(t.dir, 'req-ok'));
+    // 除了 renamed（故意键不符），各条都以 req-1 为 requestId，只坏在各自说的那一处。
+    const calls = t.coda.calls.length, mine = { ...good, requestId: 'req-1' }, { outcome, ...noOutcome } = mine;
+    const broken = { empty: {}, null: null, renamed: { ...good, requestId: 'req-other' }, foreign: { ...mine, operation: 'grants.grant' }, noOutcome,
+      badOutcome: { ...mine, outcome: {} }, emptyIntent: { ...noOutcome, status: 'pending', intent: {} } };
+    for (const [name, record] of Object.entries(broken)) {
+      const text = JSON.stringify({ v: 1, requests: { 'req-ok': good, 'req-1': record } });
+      await writeFile(file, text);
+      const sessions = t.again();
+      await rejects(sessions.lookup({ requestId: 'req-1' }), 'corrupt');
+      await rejects(sessions.lookup({ requestId: 'req-ok' }), 'corrupt');
+      await rejects(sessions.grant({ friend: F2, target: THREAD, requestId: 'req-2' }), 'corrupt');
+      await rejects(sessions.revoke({ id: granted.id, requestId: 'req-3' }), 'corrupt');
+      assert.equal(await readFile(file, 'utf8'), text, `${name} is left as it was`);
+    }
+    assert.equal(t.coda.calls.length, calls, 'nothing signed or retracted');
+    await writeFile(file, JSON.stringify({ v: 1, requests: { 'req-ok': good } }));
+    assert.deepEqual(await t.again().lookup({ requestId: 'req-ok' }), { status: 'found', operation: 'sessions.grant', outcome: granted }, 'the sound ledger reads as before');
+  } finally { await t.cleanup(); }
+});
+
+test('请求账的键与 requestId 对得上、却缺字段的一条（缺 target 的撤销意图、只有 id 与 state: active 的授予回答）同样报 corrupt：lookup 既不给 found 也不给 not-found，不签、不撤回，原文件一字不改；补齐的原样照常读写', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-g' });
+    const failing = hooked(t, { before: () => { throw Object.assign(new Error('断了'), { code: 'peer_offline' }); } });
+    await assert.rejects(failing.revoke({ id: granted.id, requestId: 'req-r' }), { code: 'peer_offline' });
+    const file = join(t.dir, 'session-requests.json'), saved = JSON.parse(await readFile(file, 'utf8'));
+    const revoking = saved.requests['req-r'], { target, ...noTarget } = revoking.intent;
+    assert.deepEqual([revoking.status, target.id], ['pending', THREAD.id], 'a real revoke intent carries its target');
+    const calls = t.coda.calls.length;
+    const cases = { 'revoke intent without target': { 'req-r': { ...revoking, intent: noTarget } },
+      'grant outcome with only id and state': { 'req-g': { ...saved.requests['req-g'], outcome: { id: granted.id, state: 'active' } } } };
+    for (const [name, broken] of Object.entries(cases)) {
+      const text = JSON.stringify({ v: 1, requests: { ...saved.requests, ...broken } });
+      await writeFile(file, text);
+      const sessions = t.again();
+      for (const requestId of ['req-r', 'req-g']) await rejects(sessions.lookup({ requestId }), 'corrupt');
+      await rejects(sessions.revoke({ id: granted.id, requestId: 'req-r' }), 'corrupt');
+      await rejects(sessions.grant({ friend: F1, target: THREAD, requestId: 'req-g' }), 'corrupt');
+      assert.equal(await readFile(file, 'utf8'), text, `${name}: left as it was`);
+    }
+    assert.equal(t.coda.calls.length, calls, 'nothing signed or retracted');
+    await writeFile(file, JSON.stringify(saved));
+    assert.deepEqual(await t.again().lookup({ requestId: 'req-g' }), { status: 'found', operation: 'sessions.grant', outcome: granted });
+    assert.equal((await t.again().revoke({ id: granted.id, requestId: 'req-r' })).state, 'revoked', 'the sound pending revoke is carried on');
+  } finally { await t.cleanup(); }
+});
+
+test('请求账里授权 ID 写成数组（[\'<uuid>\']）的一条报 corrupt，不会被正则隐式转成字符串放行：lookup 不给 found，带号的写拒绝，原文件一字不改', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-g' });
+    const file = join(t.dir, 'session-requests.json'), record = (await intentOf(t.dir, 'req-g'));
+    const text = JSON.stringify({ v: 1, requests: { 'req-g': { ...record, outcome: { ...record.outcome, id: [granted.id] } } } });
+    await writeFile(file, text);
+    await rejects(t.again().lookup({ requestId: 'req-g' }), 'corrupt');
+    await rejects(t.again().grant({ friend: F1, target: THREAD, requestId: 'req-g' }), 'corrupt');
+    assert.equal(await readFile(file, 'utf8'), text, 'left as it was');
+  } finally { await t.cleanup(); }
+});
+
+test('请求号：有状态目录（记得下请求账）的 list 与 targets 声明按 requestId 幂等恢复（idempotentRequests），没有状态目录的不声明', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    t.coda.list = async kind => [...t.coda.locals.values()].filter(row => row.kind === kind);
+    assert.equal((await t.sessions.list()).idempotentRequests, true);
+    assert.deepEqual((await t.sessions.targets()).map(one => [one.id, one.idempotentRequests]), [[THREAD.id, true]]);
+    const bare = createSessionRead(t.coda, { signSessionRead: t.gateway.signSessionRead, retractSessionRead: t.gateway.retractSessionRead, pages: t.gateway.pages });
+    assert.equal('idempotentRequests' in await bare.list(), false);
+    assert.deepEqual((await bare.targets()).map(one => 'idempotentRequests' in one), [false]);
+  } finally { await t.cleanup(); }
+});
+
 test('请求账坏了（截断的 JSON、顶层是数组或 null、requests 是数组或 null）：lookup 报 corrupt 不当查无，带号的授予与撤销都拒绝、什么也不签，磁盘上的原文件一字不改', async () => {
   const t = await withRequests();
   try {

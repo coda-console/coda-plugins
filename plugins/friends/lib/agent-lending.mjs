@@ -505,14 +505,16 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   }
 
   // 同空间别的持有机此刻离线的：它的授权读不到，记进 `memberErrors`（`{ holder, code }`，有才带），页面据此不把读不到当成没有授权。
+  // 每一行的 `idempotentRequests`：经本机改这一行（agents.edit、agents.revoke）落盘的那份正本按 requestId 记账、同号重试只生效一次——
+  // 本机持有的是 true；别台持有的只有那台在自己的好友桥记录上声明过才是 true（同 targets）。
   const list = async () => {
     const local = await localList(), memberErrors = [];
     const others = await Promise.all((await bridges()).filter(bridge => !bridge.local)
-      .map(async ({ id, owner: holder }) => {
-        try { return (await coda.query({ kind: BRIDGE, id }, 'list-grants', {})).grants; }
+      .map(async ({ id, owner: holder, status }) => {
+        try { return (await coda.query({ kind: BRIDGE, id }, 'list-grants', {})).grants.map(grant => ({ ...grant, idempotentRequests: status?.idempotentRequests === true })); }
         catch (error) { if (error.code !== 'peer_offline') throw error; memberErrors.push({ holder, code: error.code }); return []; }
       }));
-    return { grants: [...local.grants, ...others.flat()], ...(memberErrors.length ? { memberErrors } : {}) };
+    return { grants: [...local.grants.map(grant => ({ ...grant, idempotentRequests: true })), ...others.flat()], ...(memberErrors.length ? { memberErrors } : {}) };
   };
 
   // 本机正本里的查回：残留的意图（不在本进程进行中）按意图里的快照只读给 found。请求表与远程执行授权共用，grants.* 记下的按查无给。
@@ -530,7 +532,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     if (holder && holder !== owner) {
       const toHolder = request => request.holder === holder;
       const running = forwards.has(requestId, AGENT_OPERATIONS, toHolder), bridge = (await bridges()).find(one => one.owner === holder);
-      if (!bridge) throw fail('not_found', '持有机没有 Agent 授权管理入口');
+      if (!bridge) throw noBridge();
       const found = await coda.query({ kind: BRIDGE, id: bridge.id }, 'lookup-request', { requestId });
       return found?.status === 'not-found' && (running || forwards.has(requestId, AGENT_OPERATIONS, toHolder)) ? LOOKUP_PENDING : found;
     }
@@ -555,9 +557,11 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     return (await MANAGED[operation](input)).value;
   }
 
+  // 本机（入口）找不到持有机的好友桥：还没转到正本就拒了，标 `routed: false`——不是正本的业务答复，页面不据此把结果不明的写结案为失败。
+  const noBridge = () => Object.assign(fail('not_found', '持有机没有 Agent 授权管理入口'), { routed: false });
   async function forward(operation, holder, input) {
     const bridge = (await bridges()).find(one => one.owner === holder);
-    if (!bridge) throw fail('not_found', '持有机没有 Agent 授权管理入口');
+    if (!bridge) throw noBridge();
     const { holder: _holder, ...args } = input;
     if (operation === 'grant') args.grant ??= randomUUID();
     const { requestReplayed, ...result } = await coda.call({ kind: BRIDGE, id: bridge.id }, operation, args);

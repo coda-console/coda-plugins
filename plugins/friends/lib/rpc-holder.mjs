@@ -897,7 +897,8 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
       const check = await targetCheck(row, me, { live: row.revokedAt === undefined }).catch(() => ({ entry: null, problem: 'target_unreachable' }));
       rows.push(describe(row, me, check, revoking));
     }
-    return { certState: me.certState, admitting: admissionOpen(), corrupt, grants: rows };
+    // idempotentRequests：本机这份正本的 grants.grant、grants.restrict、grants.revoke 按 requestId 记账、同号重试只生效一次（旧版不声明，页面据此才自动重发）。
+    return { certState: me.certState, admitting: admissionOpen(), corrupt, grants: rows, idempotentRequests: true };
   }
 
   // 别台的机器此刻离线（它的机器记录的 status.offline，读的时候算）。读不出按不离线：调用另有「命令时限 + 余量」兜底。

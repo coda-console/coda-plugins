@@ -196,6 +196,8 @@ details[open] > summary { margin-bottom: 10px; }
 .dur { color: var(--fg2); font-variant-numeric: tabular-nums; min-width: 4.2em; text-align: right; }
 .pick { width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); text-align: left; }
 .pick .why { font-size: .85em; color: var(--orange); }
+/* 同名持有机的「持有机 名字 · 短尾号」：不收缩、可换行，窄屏下尾号也不被省略号裁掉 */
+.pick .holder { flex: none; white-space: normal; overflow-wrap: anywhere; }
 
 /* 借入的 Agent：各窗口的剩余额度与进度条 */
 .g-row.borrow { flex-wrap: wrap; align-items: flex-start; }

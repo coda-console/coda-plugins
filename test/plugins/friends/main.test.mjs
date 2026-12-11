@@ -91,11 +91,12 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
     await replied(page, rid);
   }
   assert.deepEqual(page.got.map(m => [m.rid, m.ok]), [['a', true], ['b', true], ['c', true], ['d', true], ['e', false]]);
-  assert.deepEqual(page.got[0].value, { certState: 'no_identity', admitting: true, corrupt: null, grants: [] });
+  assert.deepEqual(page.got[0].value, { certState: 'no_identity', admitting: true, corrupt: null, grants: [], idempotentRequests: true });
   assert.deepEqual(page.got[1].value, []);
   assert.deepEqual(page.got[2].value, []);
-  assert.deepEqual(page.got[3].value, [{ id: 'rx-1', name: '书房的 Mac mini', os: 'macOS 15.2', user: 'leavan', available: true, local: true, owner: null, restrictHint: false },
-    { id: 'rx-2', name: '关着的', os: '', user: '', available: false, local: true, owner: null, restrictHint: false }, { id: 'rx-3', name: '别的电脑', os: '', user: '', available: true, local: false, owner: null, restrictHint: false }]);
+  assert.deepEqual(page.got[3].value, [{ id: 'rx-1', name: '书房的 Mac mini', os: 'macOS 15.2', user: 'leavan', available: true, local: true, owner: null, restrictHint: false, idempotentRequests: true },
+    { id: 'rx-2', name: '关着的', os: '', user: '', available: false, local: true, owner: null, restrictHint: false, idempotentRequests: true },
+    { id: 'rx-3', name: '别的电脑', os: '', user: '', available: true, local: false, owner: null, restrictHint: false, idempotentRequests: true }]);
   // 系统以 Darwin 开头才提示能选「仅限目录」（只是提示，权威是授予时的探测）。
   rows.push({ id: 'rx-4', local: true, plugin: 'remote-exec', spec: { name: '笔记本', os: 'Darwin 25.1.0', user: 'me' }, status: { available: true } });
   page.tell({ type: 'grants.targets', rid: 'z' });
@@ -108,6 +109,21 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
   for (const message of [{ type: 'notes.list', rid: 'f' }, { type: 'notes.set', rid: 'g', node: 'n1', note: 'x' }, { type: 'other', rid: 'h' }, { type: 'grants.list' }, null]) page.tell(message);
   await settled();
   assert.equal(page.got.length, 5, 'unknown or id-less messages are ignored');
+});
+
+test('a refusal the entrance gives before it reaches the holder (no bridge to it) reaches the page as routed: false; other refusals carry no such mark', async t => {
+  const h = await host(t);
+  t.after(deactivate);
+  h.coda.error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
+  await activate(h.coda);
+  const page = h.open();
+  page.tell({ type: 'agents.grant', rid: 'g', subject: { kind: 'rootAuthor', key: `ed25519:${'1'.repeat(64)}` }, agent: '00000000-0000-4000-8000-010000000002', holder: 'other-machine', requestId: 'req-1' });
+  await replied(page, 'g');
+  page.tell({ type: 'grants.revoke', rid: 'r', grant: 'nope' });
+  await replied(page, 'r');
+  const reply = rid => page.got.find(m => m.rid === rid);
+  assert.deepEqual([reply('g').ok, reply('g').code, reply('g').effects, reply('g').routed], [false, 'not_found', 'none', false]);
+  assert.deepEqual([reply('r').ok, reply('r').effects, 'routed' in reply('r')], [false, 'none', false]);
 });
 
 test('a page can look up a write by requestId on every writing end: read-only, and an id nobody recorded is not-found', async t => {

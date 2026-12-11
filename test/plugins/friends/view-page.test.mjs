@@ -17,7 +17,7 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 严格多机的 window.coda：写操作与给模块的消息不指明 machine 就直接拒绝；记下每次发往哪台。读只有一个不带 machine 的目录 watch（friends/machine@1）与一次 coda/machine@1 的 list（谁离线）；
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
-const SHARE = { 'grants.list': () => ({ grants: [] }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [], 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [],
+const SHARE = { 'grants.list': () => ({ grants: [], idempotentRequests: true }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [], 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [],
   'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [] };
 function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, openView, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode } = {}) {
   const log = { opens: [], sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 };
@@ -38,7 +38,7 @@ function strictCoda(page, { silent, sendFail, watch, call, machines = [A], recor
       const answer = { ...SHARE, ...share }[msg.type];
       if (answer && options.machine !== silent) setImmediate(async () => {
         let reply;
-        try { reply = { ok: true, value: await answer(msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, effects: e.effects, code: e.code }; }
+        try { reply = { ok: true, value: await answer(msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, effects: e.effects, code: e.code, routed: e.routed }; }
         page.reply({ type: 'reply', rid: msg.rid, ...reply }, { id: options.machine });
       });
     },
@@ -2040,12 +2040,14 @@ test('after a redraw replaced the control that opened a dialog, closing it puts 
 test('a session grant left 结果待确认 stays so when its retry is refused on this page before sending (the channel is no longer bound): same requestId, 查回 still asks', async t => {
   const timers = stubTimers(t);
   const { page, log } = await open(t, { machines: [A, B], args: { sessionShare: { kind: 'coda/thread@1', id: 'tb', title: '在 B 上的会话', memberId: 'b' } },
-    share: { 'sessions.grant': () => deferred().promise, 'sessions.lookup': () => ({ status: 'pending' }) } });
+    share: { 'sessions.grant': () => deferred().promise, 'sessions.lookup': () => ({ status: 'pending' }),
+      'sessions.targets': byMachine({ b: [{ kind: 'coda/thread@1', id: 'tb', title: '在 B 上的会话', idempotentRequests: true }], default: [] }) } });
   feed(log, 'a', { friends: [PERSON('n1')] });
   feed(log, 'b', { friends: [PERSON('n2')] });
   await flush();
   const form = formOf(page);
   pickIn(page, form, identityTitle(FRIEND)).fire('click');
+  await flush();
   buttonIn(page, footOf(page, form), '授权只读').fire('click');
   await flush();
   timers.fire(10_000);
@@ -2529,4 +2531,192 @@ test('reopening the grant form or 重新读取 checks a settled grants table aga
   buttonIn(page, footOf(page, form), '授予').fire('click');
   await flush();
   assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.machine), ['a']);
+});
+
+// ---- 第一波整体评审二（overall-review-2）六项的回归 ----
+// #1 四种写各起一张表单提交、首发没有回应。`declared`：实际写入端读到的答复声明了按 requestId 幂等恢复（新版），否则是旧版。
+const flagIf = declared => (declared ? { idempotentRequests: true } : {});
+async function editFrom(page, detail, name, action) {
+  kebabOf(page, listRows(page, detail).find(row => row.textContent.includes(name))).fire('click');
+  menuItem(page, detail, action).fire('click');
+  await flush();
+  return formOf(page);
+}
+async function grantFrom(page, detail, pick, label) {
+  buttonIn(page, detail, '授予…').fire('click');
+  await flush();
+  const form = formOf(page);
+  pickIn(page, form, pick).fire('click');
+  buttonIn(page, footOf(page, form), label).fire('click');
+}
+const UNANSWERED = {
+  // 正本在网关机：看它自己的 grants.list。
+  'grants.grant': declared => ({ share: { 'grants.targets': () => TARGETS, 'grants.list': () => ({ grants: [], ...flagIf(declared) }) },
+    submit: (page, detail) => grantFrom(page, detail, '书房的 Mac mini', '授予') }),
+  // 正本是持有会话的那台：看它的 sessions.targets。
+  'sessions.grant': declared => ({ share: { 'sessions.targets': byMachine({ a: [{ kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', ...flagIf(declared) }], default: [] }) },
+    submit: (page, detail) => grantFrom(page, detail, 'A 上的会话', '授权只读') }),
+  'grants.restrict': declared => ({ share: { 'grants.list': byMachine({ a: { grants: [execOut('g1')], ...flagIf(declared) }, default: { grants: [], ...flagIf(declared) } }) },
+    submit: async (page, detail) => buttonIn(page, footOf(page, await editFrom(page, detail, '书房的 Mac mini', '修改范围…')), '保存范围').fire('click') }),
+  // 经列出这一行的那台转给持有机：看它的 agents.list 给这一行标的。
+  'agents.edit': declared => ({ share: { 'agents.list': byMachine({ a: { grants: [lentRow(flagIf(declared))] }, default: { grants: [] } }) },
+    submit: async (page, detail) => {
+      const form = await editFrom(page, detail, 'Claude 主力', '修改展示名…');
+      type(inputIn(page, form, '展示名'), '写文档');
+      buttonIn(page, footOf(page, form), '保存').fire('click');
+    } }),
+};
+async function unanswered(t, send, declared) {
+  const timers = stubTimers(t);
+  const { share, submit } = UNANSWERED[send](declared);
+  const { page, log, detail } = await openPerson(t, { share: { ...share, [send]: () => deferred().promise } });
+  await submit(page, detail);
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  return { page, log, timers, foot: () => footOf(page, formOf(page)) };
+}
+
+test('an unanswered write whose writing end is an older member that does not declare requestId-idempotent recovery is never resent — sessions.grant, grants.grant, grants.restrict, agents.edit: it says to check the list first', async t => {
+  for (const send of Object.keys(UNANSWERED)) await t.test(send, async t => {
+    const { page, log, timers, foot } = await unanswered(t, send, false);
+    const text = foot().textContent;
+    assert.ok(text.includes('结果无法确认') && text.includes('旧版好友插件') && text.includes('没有自动重发') && text.includes('请先刷新列表核对'), text);
+    assert.ok(buttonIn(page, foot(), '知道了'), 'left for a person to check');
+    assert.equal(timers.has(3000), false, 'no recovery round is scheduled');
+    assert.equal(sentOf(log, send).length, 1, 'sent once, never again');
+  });
+});
+
+test('the same unanswered writes whose writing end declares requestId-idempotent recovery are still resent on their original path with the same requestId', async t => {
+  for (const send of Object.keys(UNANSWERED)) await t.test(send, async t => {
+    const { log, timers, foot } = await unanswered(t, send, true);
+    assert.ok(foot().textContent.includes('结果待确认'), foot().textContent);
+    timers.fire(3000);
+    await flush();
+    const sent = sentOf(log, send);
+    assert.equal(sent.length, 2, 'resent when the recovery round came');
+    assert.deepEqual([sent[1].machine, sent[1].msg.requestId], [sent[0].machine, sent[0].msg.requestId], 'same path, same requestId');
+  });
+});
+
+// #2 入口机找不到持有机的好友桥（没转到正本就拒了，routed: false）不是正本的业务拒绝。
+test('a forwarded Agent grant left 结果待确认 stays so when on a retry the entrance cannot find the holder\'s bridge (a refusal that never reached the holder): same requestId, its row and 查回 stay; only the holder\'s own refusal ends it', async t => {
+  const timers = stubTimers(t);
+  const HELD = '00000000-0000-4000-8000-010000000007';
+  const unrouted = Object.assign(new Error('持有机没有 Agent 授权管理入口'), { code: 'not_found', effects: 'none', routed: false });
+  const answers = [() => deferred().promise, () => { throw unrouted; }, () => { throw refusedWith('forbidden', '好友已不在这台持有机上'); }];
+  const { page, log, detail, form } = await openForm(t, { share: {
+    'agents.targets': () => [{ id: HELD, title: 'B 上的 Agent', holder: 'b', machineName: 'B', idempotentRequests: true }],
+    'agents.grant': () => answers.shift()(), 'agents.lookup': () => ({ status: 'pending' }) } });
+  pickIn(page, form, 'B 上的 Agent').fire('click');
+  buttonIn(page, footOf(page, form), '借出').fire('click');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  timers.fire(3000);
+  await flush();
+  const sent = sentOf(log, 'agents.grant'), [{ msg: { requestId } }] = sent;
+  assert.deepEqual(sent.map(s => [s.machine, s.msg.holder, s.msg.requestId]), [['a', 'b', requestId], ['a', 'b', requestId]], 'the retry went through the entrance A and was refused there');
+  const foot = footOf(page, form).textContent;
+  assert.ok(foot.includes('结果待确认') && foot.includes('持有机没有 Agent 授权管理入口') && !form.textContent.includes('没有成功'), foot);
+  assert.ok(listRows(page, detail).some(row => badgeOf(page, row) === '结果待确认'), 'the pending row stays');
+  assert.ok(timers.has(3000), 'still recovering');
+  buttonIn(page, footOf(page, form), '查回').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'agents.lookup').map(s => [s.machine, s.msg.requestId, s.msg.holder]), [['a', requestId, 'b']]);
+  timers.fire(3000);
+  await flush();
+  assert.ok(form.textContent.includes('好友已不在这台持有机上') && !footOf(page, form).textContent.includes('结果待确认'), form.textContent);
+});
+
+// #4 提交态冻结全部可改控件、确认栏停在提交时的快照。
+test('while a whole-machine grant is in flight every control that could change it is frozen — both 更换, the friend choices and the scope radios — and the footer keeps the whole machine that was sent, also once it is left 结果待确认', async t => {
+  const timers = stubTimers(t);
+  const { page, log, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => deferred().promise } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  buttonIn(page, form, '更换').fire('click');
+  const radios = () => page.all(n => n.tag === 'input' && n.attrs.type === 'radio', form);
+  const controls = () => [...page.all(n => n.tag === 'button' && ['更换', '收起'].includes(n.textContent), form),
+    ...page.all(n => n.tag === 'button' && n.attrs.role === 'radio' && cls(n) === 'pick', form), ...radios()];
+  assert.equal(controls().length, 5, 'the friend toggle, the resource 更换, one friend choice and two scope radios');
+  assert.ok(controls().every(n => !('disabled' in n.attrs)), 'all of them can be used before submitting');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  const whole = () => { const foot = footOf(page, form).textContent; return foot.includes('权限整台机器') && !foot.includes('仅限目录'); };
+  assert.deepEqual(controls().filter(n => !('disabled' in n.attrs)).map(n => n.textContent || n.attrs.type), [], 'all frozen while it is being submitted');
+  assert.ok(whole(), footOf(page, form).textContent);
+  // 假 DOM 不拦禁用控件上的事件：硬发一次「仅限目录」也只动了草稿，确认栏仍是提交那一刻的快照。
+  radios()[1].fire('change');
+  assert.ok(whole(), 'the footer keeps what was sent');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  assert.ok(footOf(page, form).textContent.includes('结果待确认'));
+  assert.deepEqual(controls().filter(n => !('disabled' in n.attrs)).map(n => n.textContent || n.attrs.type), [], 'still frozen while 结果待确认');
+  assert.ok(whole(), footOf(page, form).textContent);
+  timers.fire(3000);
+  await flush();
+  assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.msg.restrict), [undefined, undefined], 'what goes out is the whole machine, the first time and on the retry');
+});
+
+// #5 同名持有机按机器 ID 分组，带 ID 短尾号消歧。
+test('two machines both named Mac Studio, each with a 书房的 Mac of the same user: the picker keeps two groups by machine ID with the ID tail, and the chosen one\'s machine is spelled out the same way on the chosen resource and in the footer', async t => {
+  const M1 = { id: 'mac-1-a1b2c3', name: 'Mac Studio' }, M2 = { id: 'mac-2-d4e5f6', name: 'Mac Studio' };
+  const target = (id, owner) => ({ id, name: '书房的 Mac', os: 'Darwin 24.2.0', user: 'leavan', available: true, restrictHint: true, owner });
+  const { page, log } = await open(t, { machines: [M1, M2], share: { 'grants.targets': () => [target('rx-1', M1.id), target('rx-2', M2.id)], 'grants.grant': () => execOut('g9') } });
+  feed(log, M1.id, { friends: [PERSON('n1')] });
+  feed(log, M2.id, { friends: [PERSON('n2')] });
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  buttonIn(page, scrims(page)[0], '授予…').fire('click');
+  await flush();
+  const form = formOf(page), groups = page.all(n => cls(n) === 'pick-group', form);
+  assert.deepEqual(groups.map(group => page.all(n => cls(n) === 'pick-head', group)[0].children[0]), ['Mac Studio · a1b2c3', 'Mac Studio · d4e5f6']);
+  assert.deepEqual(groups.map(group => page.all(n => n.tag === 'button' && cls(n) === 'pick', group).length), [1, 1], 'never mixed into one group');
+  const options = groups.map(group => page.all(n => n.tag === 'button' && cls(n) === 'pick', group)[0].textContent);
+  assert.ok(options[0].includes('持有机 Mac Studio · a1b2c3') && options[1].includes('持有机 Mac Studio · d4e5f6'), `each option names its machine with the tail: ${options.join(' | ')}`);
+  // 窄屏：尾号单独一行（.holder，样式见 view-scrim 的用例），不在会被单行省略号裁掉的 .truncate 里。
+  assert.deepEqual(groups.map(group => page.all(n => cls(n).split(' ').includes('holder'), group).map(n => [n.textContent, cls(n).includes('truncate')])),
+    [[['持有机 Mac Studio · a1b2c3', false]], [['持有机 Mac Studio · d4e5f6', false]]]);
+  assert.deepEqual(groups.flatMap(group => page.all(n => cls(n).includes('truncate') && /a1b2c3|d4e5f6/.test(n.textContent), group)), [], 'no ellipsized line carries the tail');
+  page.all(n => n.tag === 'button' && cls(n) === 'pick', groups[1])[0].fire('click');
+  assert.ok(page.all(n => cls(n) === 'chip-line', form)[1].textContent.includes('持有机 Mac Studio · d4e5f6'), 'the chosen resource names its machine with the tail');
+  assert.ok(footOf(page, form).textContent.includes('持有机Mac Studio · d4e5f6'), footOf(page, form).textContent);
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.msg.target.id), ['rx-2']);
+});
+
+test('opened from a session entry on the second of two machines both named Mac Studio, the prefilled session names its machine with the ID tail on the chosen resource and in the footer', async t => {
+  const M1 = { id: 'mac-1-a1b2c3', name: 'Mac Studio' }, M2 = { id: 'mac-2-d4e5f6', name: 'Mac Studio' };
+  const { page, log } = await open(t, { machines: [M1, M2], args: { sessionShare: { kind: 'coda/thread@1', id: 'tb', title: '第二台上的会话', memberId: M2.id } } });
+  feed(log, M1.id, { friends: [PERSON('n1')] });
+  feed(log, M2.id, { friends: [PERSON('n2')] });
+  await flush();
+  const form = formOf(page);
+  assert.equal(form.hidden, false);
+  assert.ok(page.all(n => cls(n) === 'chip-line', form).some(n => n.textContent.includes('第二台上的会话') && n.textContent.includes('持有机 Mac Studio · d4e5f6')), form.textContent);
+  assert.ok(footOf(page, form).textContent.includes('持有机Mac Studio · d4e5f6'), footOf(page, form).textContent);
+});
+
+// #6 「更多操作」按钮与每个菜单项各有自己的 data-focus-id。
+test('the row menu button and each of its items have their own focus id: with focus on the second item (撤销) a poll redraw keeps it there, and Escape closing the menu gives focus back to the menu button', async t => {
+  const { page, detail } = await openPerson(t, { share: { ...THREE_WAYS, 'grants.targets': () => TARGETS } });
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('书房的 Mac mini'));
+  const focused = () => document.activeElement;
+  kebabOf(page, row()).fire('click');
+  const items = page.all(n => n.attrs.role === 'menuitem', detail);
+  assert.deepEqual(items.map(n => n.children[0]), ['修改范围…', '撤销']);
+  const ids = [kebabOf(page, row()), ...items].map(n => n.getAttribute('data-focus-id'));
+  assert.equal(new Set(ids).size, 3, `three different focus ids: ${ids.join(', ')}`);
+  const before = menuItem(page, detail, '撤销');
+  before.focus();
+  page.intervals[1]();
+  await flush();
+  assert.equal(before.isConnected, false, 'the poll redrew the menu');
+  assert.deepEqual([focused() === menuItem(page, detail, '撤销'), focused().isConnected], [true, true], 'focus stays on 撤销, not on the menu button');
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.equal(menuItem(page, detail, '撤销'), undefined, 'the menu is closed');
+  assert.deepEqual([focused() === kebabOf(page, row()), focused().isConnected], [true, true], 'back on the menu button');
 });

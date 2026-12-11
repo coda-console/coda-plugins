@@ -81,10 +81,11 @@ export async function activate(coda) {
       return caller.list(input);
     },
     // 本机的在前，然后是同一空间里别的机器自己的；只列 remote-exec 提供的（好友分享来的代理记录 provider 是 friends，不列）。
+    // `idempotentRequests`：经本机授出这一项（grants.grant，正本记在本机）按 requestId 记账、同号重试只生效一次；本机存不下授权（没有持有方）的不标。
     'grants.targets': async () => (await coda.list(TARGET_KIND)).filter(entry => entry.plugin === 'remote-exec')
       .map(entry => ({ id: entry.id, name: entry.spec?.name ?? entry.id, os: entry.spec?.os ?? '', user: entry.spec?.user ?? '', available: entry.status?.available === true, local: entry.local === true,
         owner: entry.owner ?? null,
-        restrictHint: sandboxHint(entry.spec?.os) })),
+        restrictHint: sandboxHint(entry.spec?.os), ...(holder ? { idempotentRequests: true } : {}) })),
   };
   coda.views.register('friends', {
     open(view) {
@@ -92,7 +93,8 @@ export async function activate(coda) {
         const { type: name, rid, ...input } = message ?? {};
         if (!Object.hasOwn(shared, name) || typeof rid !== 'string') return;
         try { view.postMessage({ type: 'reply', rid, ok: true, value: await shared[name](input) }); }
-        catch (e) { view.postMessage({ type: 'reply', rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}) }); }
+        // `routed: false`：入口还没转到正本就拒了（如找不到持有机的好友桥），不是正本的业务答复。
+        catch (e) { view.postMessage({ type: 'reply', rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}), ...(e?.routed === false ? { routed: false } : {}) }); }
       });
     },
   });
