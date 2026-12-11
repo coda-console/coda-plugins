@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { networkEnv } from '../agent/isolated-config.mjs';
 
 const ENTRY = fileURLToPath(new URL('../agent/isolated-entry.mjs', import.meta.url));
 export const FRAME_BYTES = 2 * 1024 * 1024, MCP_BYTES = 1024 * 1024;
@@ -12,9 +13,11 @@ export const FRAME_BYTES = 2 * 1024 * 1024, MCP_BYTES = 1024 * 1024;
 // converted to one, as an array of one is).
 const SESSION_ID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 export const isSessionId = id => typeof id === 'string' && SESSION_ID.test(id);
-const sessionOpen = new Set(['session/new', 'session/load', 'session/resume']);
-const methods = new Set(['initialize', ...sessionOpen, 'session/prompt', 'session/cancel', 'session/set_mode',
-  'session/set_config_option', 'session/set_model', 'session/close', 'session/list']);
+export const SESSION_OPEN = new Set(['session/new', 'session/load', 'session/resume']);
+export const SEALED_METHODS = new Set(['initialize', ...SESSION_OPEN, 'session/prompt', 'session/cancel', 'session/set_mode',
+  'session/set_config_option', 'session/set_model', 'session/close', 'session/list', '_coda/wait/stop', '_session/steering']);
+const adapterEnv = ['HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'CODEX_HOME', 'OPENAI_API_KEY', 'CODA_PLUGIN_STATE',
+  'CODA_PLUGIN_SETTINGS', 'CODA_MODEL_PROVIDERS', 'NODE_USE_ENV_PROXY', ...networkEnv];
 
 function negotiate(names) {
   // Core's workspace server runs on the project machine, outside the isolated CLI.
@@ -93,7 +96,9 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
   let child;
   try {
     signal.throwIfAborted();
-    child = await coda.spawn(process.execPath, [ENTRY, root, bridge.url], { cwd });
+    // Only the Node adapter reads the host login, account bridge and model-service settings.
+    const env = Object.fromEntries(adapterEnv.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]));
+    child = await coda.spawn(process.execPath, [ENTRY, root, bridge.url], { cwd, env });
   } catch (error) {
     bridge.close();
     throw error;
@@ -122,18 +127,21 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
     signal.throwIfAborted();
     const { method, id, params } = value;
     const invalid = (rpcCode, message) => Object.assign(new Error(message), { rpcCode });
-    if (!methods.has(method)) throw invalid(-32601, '隔离 Codex 不支持该方法');
+    if (!SEALED_METHODS.has(method)) throw invalid(-32601, '隔离 Codex 不支持该方法');
     if (Object.hasOwn(params ?? {}, 'sessionId') && !isSessionId(params.sessionId))
       throw invalid(-32602, 'Codex 会话标识无效');
-    if (sessionOpen.has(method)) {
+    if (SESSION_OPEN.has(method)) {
       names.clear();
       for (const name of negotiate(params?._meta?.coda?.friendMcpNames)) names.add(name);
-      value = { jsonrpc: '2.0', id, method, params: { cwd, mcpServers: [], sessionId: params?.sessionId,
+      value = { jsonrpc: '2.0', id, method, params: { cwd, mcpServers: [], sessionId: params?.sessionId, systemPrompt: params?.systemPrompt,
         _meta: params?._meta?.['coda/sessionInstructions'] ? { 'coda/sessionInstructions': params._meta['coda/sessionInstructions'] } : undefined } };
     } else if (method === 'initialize') {
       value = { jsonrpc: '2.0', id, method, params: { protocolVersion: params?.protocolVersion, clientInfo: params?.clientInfo } };
     } else if (method === 'session/list') {
       value = { jsonrpc: '2.0', id, method, params: { cwd, cursor: params?.cursor } };
+    } else if (method === '_session/steering') {
+      // Only session/prompt can open a new metered turn in Core.
+      value = { ...value, params: { ...params, _meta: { steering: { idleBehavior: 'promptRequired' } } } };
     }
     await write(value);
   } };

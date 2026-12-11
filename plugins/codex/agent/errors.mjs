@@ -24,8 +24,8 @@ const loginLost = /^Your access token could not be refreshed\b[^\n]*\bsign in ag
 
 // Failures while handing a login to the app-server happen before it receives the turn.
 export class CodexLoginError extends Error {
-  constructor(error) {
-    super(`封装 Codex 没能登录 Codex 账号：${error.message}`);
+  constructor(error, label = '封装 Codex') {
+    super(`${label} 没能登录 Codex 账号：${error.message}`);
     const fault = faultOf(error), code = fault?.code ?? error.code;
     let failure;
     if (code === 'sign_in_again' || code === 'no_selection' || loginLost.test(error.message))

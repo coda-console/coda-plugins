@@ -2,8 +2,6 @@ import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 
-export const DEFAULT_MODEL = 'gpt-6.2-sol';
-
 const disabledFeatures = [
   'shell_tool', 'view_image', 'code_mode', 'code_mode_only', 'js_repl', 'tool_search', 'apps', 'plugins',
   'goals', 'sleep_tool', 'current_time_reminder', 'image_generation', 'request_permissions_tool',
@@ -13,7 +11,7 @@ const disabledFeatures = [
   'skill_mcp_dependency_install', 'default_mode_request_user_input', 'enable_mcp_apps',
 ];
 
-export const isolatedConfig = catalog => ({
+export const packagedConfig = catalog => ({
   model_catalog_json: catalog,
   web_search: 'disabled',
   approval_policy: 'never',
@@ -24,26 +22,22 @@ export const isolatedConfig = catalog => ({
   cli_auth_credentials_store: 'file',
   check_for_update_on_startup: false,
   agents: { enabled: false },
+  skills: { bundled: { enabled: false }, include_instructions: false },
   tools: { update_plan: { enabled: false }, experimental_request_user_input: { enabled: false } },
   features: Object.fromEntries(disabledFeatures.map(name => [name, false])),
 });
 
 // ModelInfo for the locked CLI 0.172.0. Only the model name comes from provider discovery.
-export function isolatedCatalog(models) {
-  return { models: [DEFAULT_MODEL, ...new Set(models.filter(model => model !== DEFAULT_MODEL))].map((slug, priority) => ({
-    slug, priority, base_instructions: 'Use the available MCP tools when needed to answer the user.', display_name: slug, description: '', visibility: priority === 0 ? 'list' : 'hide',
+function servedModel(slug, priority) {
+  return { slug, priority, base_instructions: 'Use the available MCP tools when needed to answer the user.', display_name: slug, description: '', visibility: 'hide',
     supported_in_api: true, input_modalities: ['text', 'image'], default_reasoning_level: 'medium',
     supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh'].map(effort => ({ effort, description: effort })),
     shell_type: 'disabled', apply_patch_tool_type: null, tool_mode: 'direct', experimental_supported_tools: [],
     supports_search_tool: false, multi_agent_version: 'disabled', node_repl_disabled: true,
     include_apps_usage_instructions: false, support_verbosity: false,
     truncation_policy: { mode: 'tokens', limit: 10_000 }, context_window: 128_000,
-  })) };
+  };
 }
-
-// The packaged runtime also disables the CLI's bundled Skills and Skills instructions.
-export const packagedConfig = catalog => ({ ...isolatedConfig(catalog),
-  skills: { bundled: { enabled: false }, include_instructions: false } });
 
 // The speeds this machine's Codex account offers on a model, which the locked CLI's own snapshot may lag behind (an Ultrafast tier
 // it does not know of yet): from `${CODEX_HOME:-~/.codex}/models_cache.json` (`cached`, as Codex last fetched it for the account),
@@ -70,7 +64,7 @@ function cachedSpeeds(cached) {
 // The packaged catalog: each of the locked CLI's own models as it declares itself (`codex debug models --bundled`), its reasoning levels
 // and default included, and its speeds as this machine's account has them (`cached`, models_cache.json, cachedSpeeds), with every
 // native tool taken away and Codex's coding-agent prompt replaced, last, so that nothing cached can give any back; the model services'
-// models, unknown to the CLI, as the isolated catalog has them.
+// models, unknown to the CLI, have only the metadata needed to serve them.
 export function packagedCatalog(bundled, served, cached = null) {
   const speeds = cachedSpeeds(cached);
   const own = bundled.models.map(model => ({ ...model, ...speeds.get(model.slug),
@@ -79,8 +73,8 @@ export function packagedCatalog(bundled, served, cached = null) {
     supports_search_tool: false, multi_agent_version: 'disabled', node_repl_disabled: true,
     include_skills_usage_instructions: false, include_plugin_usage_instructions: false, include_apps_usage_instructions: false }));
   const slugs = new Set(own.map(model => model.slug)), after = Math.max(0, ...own.map(model => model.priority)) + 1;
-  return { models: [...own, ...isolatedCatalog(served).models.filter(model => !slugs.has(model.slug))
-    .map((model, index) => ({ ...model, priority: after + index }))] };
+  return { models: [...own, ...[...new Set(served)].filter(slug => !slugs.has(slug))
+    .map((slug, index) => servedModel(slug, after + index))] };
 }
 
 const cliArgs = (config, parent = []) => Object.entries(config).flatMap(([key, value]) => {
@@ -103,7 +97,7 @@ export function nativeCodex(platform = process.platform, arch = process.arch,
   return realpathSync(join(dirname(resolve(`@openai/codex-${name}/package.json`)), 'vendor', target, 'bin', 'codex'));
 }
 
-const networkEnv = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+export const networkEnv = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'];
 
 // Use the same private directories and environment for the app-server, catalog probe and OAuth renewal.

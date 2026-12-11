@@ -23,7 +23,7 @@ export async function carriedInstructions(work) {
   carrying = true;
   try { return await work(); } finally { carrying = false; }
 }
-// An entry that sees each opening answered (packaged-entry.mjs) keeps an opening's instructions aside while it is under way
+// An entry that sees each opening answered (sealed-entry.mjs) keeps an opening's instructions aside while it is under way
 // (`stageInstructions`) and makes them the session's only once it opened (`settleInstructions(true)`): one that failed leaves
 // those of the session open as they were.
 let staging = false, staged;

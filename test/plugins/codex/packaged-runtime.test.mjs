@@ -194,12 +194,12 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
         return { ...loaded, source: source.replace('if (resume && runtime.tools.hasManifest(params.threadId)) return runtime.tools.thread(params, true, send, restored);',
           'if (!resume || runtime.tools.hasManifest(params.threadId)) return runtime.tools.thread(params, resume, send, restored);') };
       }
-      if (process.env.FIXTURE_LEGACY_START && url.endsWith('/agent/packaged-entry.mjs')) {
+      if (process.env.FIXTURE_LEGACY_START && url.endsWith('/agent/sealed-entry.mjs')) {
         return { ...loaded, source: loaded.source.toString().replace("legacy = message.method !== 'session/new' && tools.hasManifest(params.sessionId);", 'legacy = true;') };
       }
       if (!url.endsWith('/isolated-config.mjs')) return loaded;
       const source = loaded.source.toString();
-      const config = 'export const packagedConfig = catalog => ({ ...isolatedConfig(catalog),', env = "LANG: 'en_US.UTF-8',";
+      const config = 'export const packagedConfig = catalog => ({', env = "LANG: 'en_US.UTF-8',";
       if (!source.includes(config) || !source.includes(env)) throw new Error('missing config anchor');
       return { ...loaded, source: source.replace(config, config +
         ' openai_base_url: ${JSON.stringify(own)}, chatgpt_base_url: ${JSON.stringify(chatgpt)},')
@@ -867,13 +867,13 @@ test('a close answered while the next session opens stops only the closed sessio
 
 // The managed accounts of「多账号」below the session's plugin state in `dir`, each signed in there, the first chosen; `choose` chooses
 // another, as the resources page does.
-async function managedAccounts(dir, accounts) {
+async function managedAccounts(dir, accounts, firstExpiresIn) {
   const state = join(dir, 'state', 'accounts'), access = {};
   for (const account of accounts) {
     const home = join(state, 'accounts', identity(account));
     await mkdir(home, { recursive: true });
-    access[account] = accessToken(3600, account);
-    await writeFile(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: access[account],
+    access[account] = accessToken(account === accounts[0] ? firstExpiresIn : 3600, account);
+    await writeFile(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(), tokens: { access_token: access[account],
       id_token: jwt({ email: `${account}@example.com` }), refresh_token: `refresh-${account}`, account_id: account } }));
   }
   await writeFile(join(state, 'accounts.json'), JSON.stringify({ version: 1, accounts: accounts.map(account =>
@@ -883,14 +883,19 @@ async function managedAccounts(dir, accounts) {
   return { access, choose };
 }
 
-test('a packaged session on managed accounts sends each turn on the account chosen as it begins, switched between turns',
+test('a packaged session renews the chosen managed account in isolation, then switches accounts between turns',
   { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, [], { settings: { 'codex.multipleAccounts': true } });
-    const { access, choose } = await managedAccounts(h.dir, ['acct-packaged', 'acct-other']);
+    const { access, choose } = await managedAccounts(h.dir, ['acct-packaged', 'acct-other'], 30);
+    const managedHome = join(h.dir, 'state', 'accounts', 'accounts', identity('acct-packaged'));
+    await writeFile(join(managedHome, 'config.toml'), '[[[ not toml');
     await h.start();
     await h.open();
-    h.authorization.own = `Bearer ${access['acct-packaged']}`;
-    await h.prompt('on account A', { on: 'own' });
+    h.authorization.own = `Bearer ${h.renewed}`;
+    await h.prompt('on renewed account A', { on: 'own' });
+    const renewal = h.servers.own.requests.find(request => request.path === '/oauth/token');
+    assert.match(renewal?.text ?? '', /refresh-acct-packaged/);
+    assert.equal(JSON.parse(await readFile(join(managedHome, 'auth.json'), 'utf8')).tokens.access_token, h.renewed);
     await choose('acct-other');
     h.authorization.own = `Bearer ${access['acct-other']}`;
     await h.prompt('on account B, chosen after the turn on A', { on: 'own' });
