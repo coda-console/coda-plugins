@@ -1,18 +1,40 @@
 import { createHash } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
+import { fileURLToPath } from 'node:url';
 
 export const KIND = 'coda/agent-runtime@1';
 const REVOCATION = 'codex/friend-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
+const PROBE = fileURLToPath(new URL('../agent/catalog-probe.mjs', import.meta.url));
 const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER };
 
-export async function registerIsolated(coda, { platform = process.platform } = {}) {
-  if (platform !== 'darwin') {
-    await coda.replace(KIND, []);
-    await coda.replace(REVOCATION, []);
-    return;
+export async function discoverIsolatedCatalog(coda, signal) {
+  const directory = await mkdtemp(join(tmpdir(), 'coda-codex-catalog-'));
+  try {
+    signal.throwIfAborted();
+    const child = await coda.spawn(process.execPath, [PROBE, directory], { cwd: directory });
+    const abort = () => child.kill();
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    child.stdin.end();
+    child.stderr.resume();
+    try {
+      const [output, { code }] = await Promise.all([text(child.stdout), child.exited]);
+      signal.throwIfAborted();
+      if (code !== 0) throw new Error(`目录探测进程退出（${code}）`);
+      return JSON.parse(output);
+    } finally {
+      signal.removeEventListener('abort', abort);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
+}
+
+export async function registerIsolated(coda, { platform = process.platform, discoverCatalog } = {}) {
   const native = (await coda.list('coda/agent@1', { scope: 'local' }))
     .find(entry => entry.local && entry.plugin === 'coda' && entry.spec.plugin === 'codex' && entry.spec.agent === 'codex');
   if (!native) {
@@ -29,10 +51,11 @@ export async function registerIsolated(coda, { platform = process.platform } = {
   const spec = { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts };
   // settlementOwner：红包授权每轮的结算归好友插件；执行授权的其余字段原样交给 Core。
   // Level 69 前的宿主 schema 不认这个字段，整条拒收，退回不带它发布，普通借用照常。
-  const { id, owner } = await coda.put(resource, { spec: { ...spec, settlementOwner: 'friends' } }).catch(error => {
+  const publish = spec => coda.put(resource, { spec: { ...spec, settlementOwner: 'friends' } }).catch(error => {
     if (error?.code !== 'invalid_input') throw error;
     return coda.put(resource, { spec });
   });
+  const { id, owner } = await publish(spec);
   const revocation = await coda.put({ kind: REVOCATION, key: 'local' }, { spec: {} });
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const denied = () => fail('forbidden', '隔离 Codex 调用方无权接入');
@@ -112,8 +135,16 @@ export async function registerIsolated(coda, { platform = process.platform } = {
     revoked.add(directory);
     return clear(friendKey(peer), participant);
   });
+  const catalogStop = new AbortController();
+  const discovery = discoverCatalog && Promise.resolve().then(() => discoverCatalog(catalogStop.signal)).then(async catalog => {
+    if (!closed && catalog.models.length) await publish({ ...spec, ...catalog });
+  }).catch(error => {
+    if (!closed) console.error(`Codex 借用模型目录探测失败：${error.message}`);
+  });
   return async () => {
     closed = true;
+    catalogStop.abort();
     for (const handle of [forget, revoke, admission]) handle.dispose();
+    await discovery;
   };
 }

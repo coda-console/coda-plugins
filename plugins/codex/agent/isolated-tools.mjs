@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isSessionId } from '../lib/isolated-session.mjs';
 import { readLines } from './lines.mjs';
@@ -31,16 +31,24 @@ function resumable(saved, specs) {
 }
 
 // How long a tool call may take: Coda's own tools run remote commands of up to 10 minutes.
-const CALL_TIMEOUT = 15 * 60_000;
+const CALL_TIMEOUT_SEC = 900;
+const nativeServer = transport => ({ ...transport, default_tools_approval_mode: 'approve', tool_timeout_sec: CALL_TIMEOUT_SEC, required: true });
+const rpcError = (server, method, { code, message }) => new Error(`MCP 服务 ${server} 的 ${method} 返回 JSON-RPC 错误 ${code}：${message}`);
 
 // The tools a server lists, each with the `send` that calls it.
-async function listTools(send, signal) {
+async function listTools(server, send, signal) {
   const tools = [];
+  const seen = new Set();
   let cursor;
   for (let page = 0; page < 8; page++) {
     const { value } = await send('tools/list', cursor ? { cursor } : {}, signal);
     for (const { name, description, inputSchema } of value.tools) {
-      if (typeof name !== 'string' || !/^[0-9A-Za-z_-]{1,128}$/.test(name)) continue;
+      const label = `MCP 服务 ${server} 的动态工具 ${JSON.stringify(name)}`;
+      if (typeof name !== 'string' || !/^[0-9A-Za-z_-]{1,128}$/.test(name))
+        throw new Error(`${label} 名称无效（须为 1–128 个 ASCII 字母、数字、下划线或连字符）`);
+      if (name === 'mcp' || name.startsWith('mcp__')) throw new Error(`${label} 使用了 Codex 保留名称或前缀`);
+      if (seen.has(name)) throw new Error(`${label} 重名`);
+      seen.add(name);
       tools.push({ spec: { type: 'function', name, description: description ?? '', inputSchema }, send });
     }
     cursor = value.nextCursor;
@@ -49,19 +57,37 @@ async function listTools(send, signal) {
   throw new Error('反向 MCP 工具列表分页超过限制');
 }
 
-// Native MCP registration in 0.172.0 also exposes resource tools. Register the negotiated
-// tool schemas through app-server's dynamic tool API and leave its MCP registry empty.
+async function routerFetch(url, operation, options) {
+  let response;
+  try { response = await fetch(url, options); }
+  catch (error) {
+    options.signal.throwIfAborted();
+    throw new Error(`反向 MCP HTTP 传输失败（${operation}）：${error.cause?.code ?? error.message}`);
+  }
+  if (!response.ok) throw new Error(`反向 MCP HTTP ${response.status}（${operation}）`);
+  return response;
+}
+
+async function routerJson(response, operation, signal) {
+  try { return await response.json(); }
+  catch (error) {
+    signal.throwIfAborted();
+    throw new Error(`反向 MCP HTTP 响应无法解析（${operation}）：${error.message}`);
+  }
+}
+
 export function reverseTools(root, router) {
   async function discover(server, signal) {
     const url = router + server, headers = { 'content-type': 'application/json' };
     async function send(method, params, signal) {
       const id = method === 'notifications/initialized' ? undefined : randomUUID();
-      const response = await fetch(url, { method: 'POST', headers, signal,
+      const operation = `${server} ${method}`;
+      const response = await routerFetch(url, operation, { method: 'POST', headers, signal,
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) });
       if (response.status === 202 && id === undefined) return;
-      if (!response.ok) throw new Error('反向 MCP 请求失败');
-      const message = await response.json();
-      if (message.id !== id || !message.result) throw new Error('反向 MCP 请求没有结果');
+      const message = await routerJson(response, operation, signal);
+      if (message.id === id && message.error) throw rpcError(server, method, message.error);
+      if (message.id !== id || !message.result) throw new Error(`反向 MCP 响应缺少对应结果（${operation}）`);
       return { value: message.result, session: response.headers.get('mcp-session-id') };
     }
     const { value, session } = await send('initialize', { protocolVersion: '2025-03-26', capabilities: {},
@@ -69,31 +95,42 @@ export function reverseTools(root, router) {
     if (session) headers['mcp-session-id'] = session;
     headers['mcp-protocol-version'] = value.protocolVersion;
     await send('notifications/initialized', {}, signal);
-    return listTools(send, signal);
+    return listTools(server, send, signal);
   }
-  return dynamicTools(root, async signal => {
-    const names = await (await fetch(router, { signal })).json();
-    names.sort();
+  async function names(signal) {
+    const operation = '发现可用服务';
+    const list = await routerJson(await routerFetch(router, operation, { signal }), operation, signal);
+    checkServerNames(list);
+    return list.sort();
+  }
+  const legacy = dynamicTools(root, async signal => {
+    const listed = await names(signal);
     const servers = [];
-    for (let i = 0; i < names.length; i += 8) {
-      servers.push(...await Promise.all(names.slice(i, i + 8).map(async server => ({ server, tools: await discover(server, signal) }))));
+    for (let i = 0; i < listed.length; i += 8) {
+      servers.push(...await Promise.all(listed.slice(i, i + 8).map(async server => ({ server, tools: await discover(server, signal) }))));
     }
     return servers;
   });
+  return { ...legacy, async nativeConfig() {
+    const listed = await names(AbortSignal.timeout(10_000));
+    return Object.fromEntries(listed.map(server => [server, nativeServer({ url: router + server })]));
+  } };
 }
 
 // How long a stdio MCP server that is stopped has to end, once its input is closed and it is asked to, before it is killed.
 const STOP_GRACE = 2_000;
 // What a host's stdio MCP server inherits of this process's environment, as the MCP SDK has it; its own `env` adds to it.
 const INHERITED = ['HOME', 'LOGNAME', 'PATH', 'SHELL', 'TERM', 'USER'];
+const stdioEnv = env => Object.fromEntries([
+  ...INHERITED.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]),
+  ...env.map(({ name, value }) => [name, value]),
+]);
 // A stdio MCP server the host gives a packaged session (ACP `McpServerStdio`), run outside Codex's sandbox as the host's own
 // tool, in the session's directory. Its requests of the client are not served (a ping is answered). Once it exits, fails, its
 // pipe breaks, its output ends or it is closed, it is over for good: what waits on it and whatever is sent after fails at once with why,
 // and the process, if it still runs, is stopped: its input closed and SIGTERM, then SIGKILL once it outlives a grace period.
 async function stdioServer({ name, command, args = [], env = [] }, cwd, signal) {
-  const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], env: {
-    ...Object.fromEntries(INHERITED.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])),
-    ...Object.fromEntries(env.map(variable => [variable.name, variable.value])) } });
+  const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], env: stdioEnv(env) });
   const pending = new Map();
   let next = 0, ended = null, stopping = false;
   const stop = () => {
@@ -125,7 +162,7 @@ async function stdioServer({ name, command, args = [], env = [] }, cwd, signal) 
     const waiter = pending.get(message?.id);
     if (!waiter) return;
     pending.delete(message.id);
-    if (message.error) waiter.reject(new Error(String(message.error.message)));
+    if (message.error) waiter.reject(rpcError(name, waiter.method, message.error));
     else waiter.resolve({ value: message.result });
   }).on('close', () => end(new Error(`MCP 服务 ${name} 的输出已关闭`)));
   function send(method, params, signal) {
@@ -141,7 +178,7 @@ async function stdioServer({ name, command, args = [], env = [] }, cwd, signal) 
       if (signal?.aborted) return abort();
       signal?.addEventListener('abort', abort, { once: true });
       const settle = then => value => { signal?.removeEventListener('abort', abort); then(value); };
-      pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+      pending.set(id, { method, resolve: settle(resolve), reject: settle(reject) });
       write({ id, method, params });
     });
   }
@@ -155,15 +192,22 @@ async function stdioServer({ name, command, args = [], env = [] }, cwd, signal) 
   return { name, send, close: () => end(new Error(`MCP 服务 ${name} 已关闭`)) };
 }
 
-// What a packaged session takes of the host's MCP services: stdio servers only, each named once; throws on anything else.
-export function checkServers(list) {
-  if (!Array.isArray(list) || list.some(server => typeof server?.command !== 'string' || server.type && server.type !== 'stdio'))
+function checkServerNames(names) {
+  if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(name))
+    || new Set(names).size !== names.length) throw new Error('MCP 服务名无效或重复');
+}
+
+// What a packaged session takes of the host's MCP services: stdio servers only, each named once.
+export function checkServers(list, cwd) {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0')) throw new Error('MCP 服务工作目录无效');
+  if (!Array.isArray(list) || list.some(server => typeof server?.command !== 'string' || !server.command || server.command.includes('\0')
+    || server.type !== undefined && server.type !== 'stdio'))
     throw new Error('封装 Codex 只接受宿主交来的 stdio MCP 服务');
-  if (list.some(server => !/^[a-zA-Z0-9_-]{1,64}$/.test(server.name)) || new Set(list.map(server => server.name)).size !== list.length)
-    throw new Error('MCP 服务名无效或重复');
+  checkServerNames(list.map(server => server.name));
   // As `stdioServer` takes them: arguments are strings, the environment ACP's `{ name, value }` strings.
-  if (list.some(({ args = [], env = [] }) => !Array.isArray(args) || args.some(arg => typeof arg !== 'string')
-    || !Array.isArray(env) || env.some(variable => typeof variable?.name !== 'string' || typeof variable.value !== 'string')))
+  if (list.some(({ args = [], env = [] }) => !Array.isArray(args) || args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
+    || !Array.isArray(env) || env.some(variable => typeof variable?.name !== 'string' || !/^[^=\0]+$/.test(variable.name)
+      || typeof variable.value !== 'string' || variable.value.includes('\0'))))
     throw new Error('MCP 服务的 args 或 env 无效');
 }
 
@@ -179,10 +223,9 @@ export function stdioTools(root) {
   let staged = null, kept = null;
   const setOf = restored => restored ? kept : staged ?? kept;
   const tools = dynamicTools(root, async (signal, restored) => Promise.all((await setOf(restored)?.servers ?? [])
-    .map(async server => ({ server: server.name, tools: await listTools(server.send, signal) }))),
+    .map(async server => ({ server: server.name, tools: await listTools(server.name, server.send, signal) }))),
   (commit, restored) => !restored && !!staged?.commits.push(commit));
   function start(list, cwd) {
-    checkServers(list);
     const started = [];
     let stopped = false;
     const servers = (async () => {
@@ -203,7 +246,15 @@ export function stdioTools(root) {
     return { servers, commits: [], close() { stopped = true; for (const server of started) server.close(); } };
   }
   return { ...tools,
-    stage(list, cwd) { return staged = start(list, cwd); },
+    stage(list, cwd, legacy) {
+      checkServers(list, cwd);
+      return staged = legacy ? start(list, cwd) : {
+        config: Object.fromEntries(list.map(({ name, command, args = [], env = [] }) =>
+          [name, nativeServer({ command, args, env: stdioEnv(env), cwd })])),
+        commits: [], close() {},
+      };
+    },
+    nativeConfig(restored) { return setOf(restored)?.config ?? {}; },
     settle(set, opened) {
       if (staged === set) staged = null;
       if (!opened) return set.close();
@@ -229,7 +280,7 @@ export function stdioTools(root) {
 export function dynamicTools(root, servers, defer = () => false) {
   const registered = new Map();
   const manifests = join(root, 'tool-manifests');
-  mkdirSync(manifests, { recursive: true, mode: 0o700 });
+  const manifest = id => join(manifests, id + '.json');
 
   async function prepare(restored) {
     const signal = AbortSignal.timeout(10_000);
@@ -245,6 +296,11 @@ export function dynamicTools(root, servers, defer = () => false) {
   }
 
   return {
+    hasManifest(id) {
+      if (!isSessionId(id)) throw new Error('Codex 会话标识无效');
+      try { statSync(manifest(id)); return true; }
+      catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    },
     async thread(params, resume, request, restored = false) {
       // A thread's ID names its manifest: nothing else is read as one.
       if (resume && !isSessionId(params.threadId)) throw new Error('Codex 会话标识无效');
@@ -252,11 +308,14 @@ export function dynamicTools(root, servers, defer = () => false) {
       if (resume) {
         // The CLI restores the dynamic schemas from its transcript on resume. Require the same
         // negotiated contract before reopening so revoked tools cannot reappear from that transcript.
-        const saved = JSON.parse(readFileSync(join(manifests, params.threadId + '.json'), 'utf8'));
+        const saved = JSON.parse(readFileSync(manifest(params.threadId), 'utf8'));
         if (!resumable(saved, specs)) throw new Error('反向 MCP 工具列表已变更，无法恢复隔离会话');
       }
       const result = await request(resume ? params : { ...params, dynamicTools: specs });
-      if (!resume) writeFileSync(join(manifests, result.thread.id + '.json'), JSON.stringify(specs), { mode: 0o600 });
+      if (!resume) {
+        mkdirSync(manifests, { recursive: true, mode: 0o700 });
+        writeFileSync(manifest(result.thread.id), JSON.stringify(specs), { mode: 0o600 });
+      }
       const commit = () => registered.set(result.thread.id, calls);
       if (!defer(commit, restored)) commit();
       return result;
@@ -265,11 +324,13 @@ export function dynamicTools(root, servers, defer = () => false) {
     async call({ threadId, namespace, tool, arguments: args }, token) {
       const send = registered.get(threadId)?.get(JSON.stringify([namespace, tool]));
       if (!send) return { success: false, contentItems: [{ type: 'inputText', text: '工具未协商' }] };
-      const abort = new AbortController();
+      const abort = new AbortController(), timeout = AbortSignal.timeout(CALL_TIMEOUT_SEC * 1000);
+      const signal = AbortSignal.any([abort.signal, timeout]);
       const subscription = token.onCancellationRequested(() => abort.abort());
       try {
         if (token.isCancellationRequested) abort.abort();
-        const { value } = await send('tools/call', { name: tool, arguments: args }, AbortSignal.any([abort.signal, AbortSignal.timeout(CALL_TIMEOUT)]));
+        signal.throwIfAborted();
+        const { value } = await send('tools/call', { name: tool, arguments: args }, signal);
         const contentItems = (value.content ?? []).map(item => {
           if (item.type === 'image') return { type: 'inputImage', imageUrl: `data:${item.mimeType};base64,${item.data}` };
           if (item.type === 'audio') return { type: 'inputAudio', audioUrl: `data:${item.mimeType};base64,${item.data}` };
@@ -277,8 +338,10 @@ export function dynamicTools(root, servers, defer = () => false) {
         });
         if (value.structuredContent !== undefined) contentItems.push({ type: 'inputText', text: JSON.stringify(value.structuredContent) });
         return { success: !value.isError, contentItems };
-      } catch {
-        return { success: false, contentItems: [{ type: 'inputText', text: '反向 MCP 请求失败或已取消' }] };
+      } catch (error) {
+        const text = error === timeout.reason ? '反向 MCP 工具调用超时'
+          : error === abort.signal.reason ? '反向 MCP 工具调用已取消' : error.message;
+        return { success: false, contentItems: [{ type: 'inputText', text }] };
       } finally { subscription.dispose(); }
     },
   };

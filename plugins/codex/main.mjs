@@ -8,7 +8,7 @@ import { CodexHub, serveAccountPool } from './lib/hub.mjs';
 import { AccountIpcServer } from './lib/ipc.mjs';
 import { CodexRemote } from './lib/remote.mjs';
 import { KIND } from './lib/wire.mjs';
-import { registerIsolated } from './lib/isolated-runtime.mjs';
+import { discoverIsolatedCatalog, registerIsolated } from './lib/isolated-runtime.mjs';
 
 let running = null;
 // `options.hub`, `options.remote`: what the centre and the consumer are given beyond the host's (for the tests).
@@ -59,14 +59,14 @@ export async function activate(coda, options = {}) {
     await queue.catch(() => {});
     // The handlers are withdrawn whatever the centre or the consumer did; the first failure is thrown after both.
     const failed = [];
-    try { await current?.stop(); } catch (error) { failed.push(error); }
     try { await isolated?.(); } catch (error) { failed.push(error); }
+    try { await current?.stop(); } catch (error) { failed.push(error); }
     try { await served.dispose(); } catch (error) { failed.push(error); }
     if (failed.length) throw failed[0];
   } };
   try {
     await enqueue(await coda.settings.get());
-    isolated = await registerIsolated(coda);
+    isolated = await registerIsolated(coda, { discoverCatalog: signal => discoverIsolatedCatalog(coda, signal) });
   } catch (error) { await deactivate(); throw error; }
 }
 export async function deactivate() {

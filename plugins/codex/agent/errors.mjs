@@ -1,4 +1,4 @@
-import { providerQuota, quotaReset, resetText, suggestedWait } from '../lib/errors.mjs';
+import { faultOf, providerQuota, quotaReset, resetText, suggestedWait } from '../lib/errors.mjs';
 
 // codex-acp puts model-service errors in data.message, SDK-wrapped exceptions in data.details, and some configuration
 // errors in a string data payload. Explain them in ACP's standard message so clients need not know those private shapes.
@@ -21,6 +21,24 @@ export function explainCodexError(message) {
 // (its refresh token expired, was already used or revoked, or the account was logged out or switched). Its `unauthorized` kind and a
 // bare 401 or 403 also cover a wrong API key or a missing permission, which logging in again does not mend, so they stay unmarked.
 const loginLost = /^Your access token could not be refreshed\b[^\n]*\bsign in again\b/;
+
+// Failures while handing a login to the app-server happen before it receives the turn.
+export class CodexLoginError extends Error {
+  constructor(error, label = '封装 Codex') {
+    super(`${label} 没能登录 Codex 账号：${error.message}`);
+    const fault = faultOf(error), code = fault?.code ?? error.code;
+    let failure;
+    if (code === 'sign_in_again' || code === 'no_selection' || loginLost.test(error.message))
+      failure = { kind: 'auth_required', login: 'Codex 账号' };
+    else if (code === 'quota_exhausted')
+      failure = { kind: code, ...(fault?.resetAt && { resetAt: fault.resetAt }) };
+    else if (['transient', 'service_down', 'rate_limited'].includes(code) ||
+      /workspace routing discovery failed|\b(?:proxy|certificate|DNS|TLS)\b|connection (?:refused|reset)|error sending request/i.test(error.message))
+      failure = { kind: 'service_unavailable', input: 'not_accepted', ...(fault?.retryAfterMs && { retryAfterMs: fault.retryAfterMs }) };
+    this.code = failure?.kind === 'auth_required' ? -32000 : -32603;
+    this.data = failure ? { _meta: { coda: { failure } } } : undefined;
+  }
+}
 
 // Native service facts, not a retry policy: Coda decides when/how often to try again. Explicit permanent kinds win over
 // generic messages (in particular, quota failures also arrive as JSON-RPC Internal error).
@@ -62,6 +80,10 @@ export function codexFailureData(error, input) {
 // Keep native failure data at the ACP boundary, even when the terminal notification has no preceding error event.
 export function reportedCodexFailures(source) {
   const replacements = [
+    ['function errorToResult(error51) {', `function errorToResult(error51) {
+  if (error51 instanceof CodexLoginError) return new RequestError(error51.code, error51.message, error51.data).toResult();`],
+    // The packaged runtime owns the credentials and must report its sign-in error directly.
+    ['  async handleError(e) {', '  async handleError(e) {\n    if (e instanceof CodexLoginError) return;'],
     ['  async handleFailedTurn(turn) {\n    const activeFailure', `  async handleFailedTurn(turn) {
     if (!this.supportsTypedSessionFailures && turn.status === "failed" && this.failure === null) {
       this.failure = RequestError.internalError(this.createTurnErrorData(turn.error ?? {
@@ -85,5 +107,5 @@ export function reportedCodexFailures(source) {
     if (source.split(before).length !== 2) throw new Error('codex-acp error reporting patch no longer matches the locked adapter');
     source = source.replace(before, after);
   }
-  return `import { codexFailureData } from ${JSON.stringify(import.meta.url)};\n${source.replace(/^#![^\n]*\n/, '')}`;
+  return `import { CodexLoginError, codexFailureData } from ${JSON.stringify(import.meta.url)};\n${source.replace(/^#![^\n]*\n/, '')}`;
 }
