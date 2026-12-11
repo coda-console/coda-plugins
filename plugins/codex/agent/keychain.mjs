@@ -52,9 +52,10 @@ function ask(asked, failure) {
 }
 
 // The item of `service` and `account`: its text, null when there is none, and how to write another over it (or add it).
-export function keychainItem(service, account, { keychain } = {}) {
+export function keychainItem(service, account, { keychain, platform = process.platform } = {}) {
   return {
     read() {
+      if (platform !== 'darwin') return null;
       const { status, data } = ask({ op: 'read', service, account, keychain }, '读不了钥匙串里的 Codex 登录');
       if (status === NOT_FOUND) return null;
       // A keychain locked, denied or not to be asked is said as it is.
