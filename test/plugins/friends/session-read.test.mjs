@@ -1,7 +1,7 @@
 // 好友读会话的授权（lib/session-read.mjs）：签发、撤销、列表与查找，经网关的专用入口签名。本机 Accord 与本机会话记录是替身：
 // 记下每次发布（须是机器钥匙直签、expectAuthor 锁它），好友表里有已互认、待互认、冲突的通道与一位陌生人。
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -238,13 +238,15 @@ function hooked(t, { before = async () => {}, after = async () => {} } = {}) {
     retractSessionRead: async record => { await before(record); await t.gateway.retractSessionRead(record); await after(record); },
     pages: t.gateway.pages }, { dir: t.dir, now: () => t.clock.now });
 }
+// 签发成功、记完成之前中断（受控地抛错，不靠改目录权限）：意图留在 pending。
+const crash = () => { throw Object.assign(new Error('记完成前中断'), { code: 'crashed' }); };
 const intentOf = async (dir, requestId) => JSON.parse(await readFile(join(dir, 'session-requests.json'), 'utf8')).requests[requestId];
 
-test('请求号：签发前先记意图（带签发机器钥匙）；发出去了、记完成时中断的，lookup 纯只读地按正本给 found（只读目录也行、不改请求文件），同号重试补记完成、不再签', async () => {
+test('请求号：签发前先记意图（带签发机器钥匙）；发出去了、记完成时中断的，lookup 纯只读地按正本给 found（不改请求文件），同号重试补记完成、不再签', async () => {
   const t = await withRequests();
   try {
     seedLocal(t.coda, THREAD);
-    const crashing = hooked(t, { after: () => chmod(t.dir, 0o500) });
+    const crashing = hooked(t, { after: crash });
     await assert.rejects(crashing.grant({ friend: F1, target: THREAD, requestId: 'req-1' }));
     const intent = await intentOf(t.dir, 'req-1');
     assert.deepEqual([intent.status, intent.intent.issuer], ['pending', MK], 'the intent, with its issuer, was written before the signature');
@@ -254,11 +256,10 @@ test('请求号：签发前先记意图（带签发机器钥匙）；发出去�
     const found = await restarted.lookup({ requestId: 'req-1' });
     assert.deepEqual([found.status, found.outcome.id, found.outcome.state], ['found', intent.intent.id, 'active']);
     assert.equal(await readFile(join(t.dir, 'session-requests.json'), 'utf8'), before, 'lookup writes nothing');
-    await chmod(t.dir, 0o700);
     assert.deepEqual(await restarted.grant({ friend: F1, target: THREAD, requestId: 'req-1' }), found.outcome);
     assert.equal(t.coda.calls.length, 1, 'no second grant');
     assert.equal((await intentOf(t.dir, 'req-1')).status, undefined, 'the write path completed it');
-  } finally { await chmod(t.dir, 0o700); await t.cleanup(); }
+  } finally { await t.cleanup(); }
 });
 
 test('请求号：签发前中断的，同号重试用意图里同一个 ID 再发；lookup 遇到正本明确没有的给 not-found 但不清意图，之后同号异参仍报 conflict；这次写还在进行时给 pending', async () => {
@@ -320,6 +321,21 @@ test('请求号：意图没记下签发机器钥匙（当时读不出）的，lo
   } finally { await t.cleanup(); }
 });
 
+test('请求号：授予时 Accord 暂时读不出本机机器钥匙：记意图之前就报 invalid_state，不落 issuer 为空的意图、什么也不签；钥匙恢复后同号重试照常授出', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    Object.assign(t.coda, { certificate: {}, machine: null });
+    await rejects(t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-nokey' }), 'invalid_state');
+    assert.equal(t.coda.calls.length, 0, 'nothing signed');
+    await assert.rejects(readFile(join(t.dir, 'session-requests.json')), { code: 'ENOENT' }, 'no intent recorded');
+    Object.assign(t.coda, { certificate: null, machine: MK });
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-nokey' });
+    assert.deepEqual([granted.state, granted.to, t.coda.calls.length], ['active', F1, 1]);
+    assert.deepEqual(await t.sessions.lookup({ requestId: 'req-nokey' }), { status: 'found', operation: 'sessions.grant', outcome: granted });
+  } finally { await t.cleanup(); }
+});
+
 test('请求号：同号同时到达的只签一次、给同一份回答，异参同时到达报 conflict；撤销中断后 lookup 按正本给 found，同号重试给回同一份', async () => {
   const t = await withRequests();
   try {
@@ -331,13 +347,12 @@ test('请求号：同号同时到达的只签一次、给同一份回答，异�
     const both = await Promise.allSettled([t.sessions.grant({ friend: F2, target: SESSION, requestId: 'req-d' }), t.sessions.grant({ friend: F1, target: SESSION, requestId: 'req-d' })]);
     assert.deepEqual(both.map(r => r.status), ['fulfilled', 'rejected']);
     assert.equal(both[1].reason.code, 'conflict');
-    const crashing = hooked(t, { after: () => chmod(t.dir, 0o500) });
+    const crashing = hooked(t, { after: crash });
     await assert.rejects(crashing.revoke({ id: one.id, requestId: 'rev-1' }));
-    await chmod(t.dir, 0o700);
     const found = await t.again().lookup({ requestId: 'rev-1' });
     assert.deepEqual([found.status, found.outcome.state], ['found', 'revoked']);
     assert.deepEqual(await t.again().revoke({ id: one.id, requestId: 'rev-1' }), found.outcome);
-  } finally { await chmod(t.dir, 0o700); await t.cleanup(); }
+  } finally { await t.cleanup(); }
 });
 
 test('请求号：constructor、toString、__proto__ 与别的请求号一样：空表查无，首次写不报冲突，写下的查得回', async () => {
@@ -362,12 +377,12 @@ test('请求号：补发时目标已改名、发出去后记完成前中断的�
     const failing = hooked(t, { before: () => { throw Object.assign(new Error('断了'), { code: 'peer_offline' }); } });
     await assert.rejects(failing.grant({ friend: F1, target: THREAD, requestId: 'req-n' }));
     seedLocal(t.coda, THREAD, { spec: { title: '改过的名字' } });
-    const crashing = hooked(t, { after: () => chmod(t.dir, 0o500) });
+    const crashing = hooked(t, { after: crash });
     await assert.rejects(crashing.grant({ friend: F1, target: THREAD, requestId: 'req-n' }));
     assert.equal((await intentOf(t.dir, 'req-n')).intent.body.target.title, `标题 ${THREAD.id}`, 'the intent keeps the old title');
     const found = await t.again().lookup({ requestId: 'req-n' });
     assert.deepEqual([found.status, found.outcome.target.title], ['found', '改过的名字']);
-  } finally { await chmod(t.dir, 0o700); await t.cleanup(); }
+  } finally { await t.cleanup(); }
 });
 
 test('请求号：受理后挂在首次落盘前的第一步（读本机身份）时，同号 lookup 给 pending，别的入口（grants.lookup）查无，同号异操作仍报 conflict；放开后授出，lookup 给 found', async () => {

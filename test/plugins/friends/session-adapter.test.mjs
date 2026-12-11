@@ -15,16 +15,23 @@ const member = (id, friends, more = {}) => ({ id, name: id.toUpperCase(), offlin
 const offlineMember = m => ({ ...m, offline: true });
 
 // 页面的 window.coda 替身：resource-grant 的调用与查询按（持有机, 操作）答（函数收到 input；抛错是拒绝），目录按种类给条目。
+// 没单独给 get 的，按授权号从那台的 list 里找，找不到就给那台调用（issue、revoke）最近答出的那一份。
 function pageCoda({ calls = {}, queries = {}, directory = {} } = {}) {
-  const log = { calls: [], queries: [], lists: [] };
+  const log = { calls: [], queries: [], lists: [] }, answered = [];
   const answer = async (table, ref, op, input) => {
     const reply = table[`${ref.id} ${op}`] ?? table[op];
     if (reply instanceof Error) throw reply;
     return typeof reply === 'function' ? reply(input) : reply;
   };
+  const got = async (ref, { grantId }) => (await answer(queries, ref, 'list', {}))?.grants?.find(one => one.grantId === grantId)
+    ?? answered.findLast(([id, one]) => id === ref.id && one?.grantId === grantId)?.[1];
   return { log,
-    call: async (ref, op, input, options) => { log.calls.push([ref, op, input, options]); return answer(calls, ref, op, input); },
-    query: async (ref, op, input) => { log.queries.push([ref, op, input]); return (await answer(queries, ref, op, input)) ?? (op === 'list' ? { grants: [] } : undefined); },
+    call: async (ref, op, input, options) => { log.calls.push([ref, op, input, options]); const reply = await answer(calls, ref, op, input); answered.push([ref.id, reply]); return reply; },
+    query: async (ref, op, input) => {
+      log.queries.push([ref, op, input]);
+      if (op === 'get' && !(queries[`${ref.id} get`] ?? queries.get)) return got(ref, input);
+      return (await answer(queries, ref, op, input)) ?? (op === 'list' ? { grants: [] } : undefined);
+    },
     list: async kind => { log.lists.push(kind); if (directory[kind] instanceof Error) throw directory[kind]; return directory[kind] ?? []; } };
 }
 
@@ -388,6 +395,36 @@ test('v2 grant whose issue is answered by A with an existing grantId (another pa
   assert.deepEqual(f.asked.filter(([, type]) => type === 'sessions.announce').map(([id, , input]) => [id, input.grantId]), [['mac-b', 'g-old']]);
   const rows = projectResources({ members: f.members, friends: f.friends, reads: { 'mac-a': { resourceGrants: { grants: [existing] } } } }).friends.find(one => one.key === `person:${PAL}`).out.session;
   assert.deepEqual(rows.map(r => r.grantId), ['g-old']);
+});
+
+// ---- 回执丢了、其间被撤：重试不补发通知（#1） ----
+test('v2 grant whose first issue landed on A but lost its receipt, then revoked from another page, is retried with the original requestId: A replays the first grant, it is checked to be revoked now, and no notice is sent', async () => {
+  const book = bookOf(HOLDER);
+  let first;
+  const issue = input => {
+    if (first) return { ...first };
+    first = book.calls[`${HOLDER} issue`](input);
+    throw Object.assign(new Error('模块没有回应'), { code: 'timeout' });
+  };
+  const f = four({ calls: { ...book.calls, [`${HOLDER} issue`]: issue }, queries: book.queries, replies: { ...lists([]), 'mac-b sessions.announce': { state: 'announced' } } });
+  const grant = () => sessions.grant({ member: 'mac-a', members: f.members, friend: f.pal, target: { kind: THREAD, id: 't-a' }, requestId: 'req-lost' }, f.ask, f.coda);
+  await assert.rejects(grant(), { code: 'timeout' });
+  await sessions.revoke({ member: 'mac-a', members: f.members, grant: { ...first, v: 2 }, requestId: 'req-other' }, f.ask, f.coda);
+  const again = await grant();
+  assert.deepEqual([again.grantId, again.state, again.announcedBy], ['g-new-1', 'revoked', null]);
+  assert.equal(book.issued(), 1, 'one grant on A');
+  assert.deepEqual(f.coda.log.calls.map(([, op, , options]) => [op, options.id]), [['issue', 'req-lost'], ['revoke', 'req-other'], ['issue', 'req-lost']]);
+  assert.deepEqual(f.asked.filter(([, type]) => type === 'sessions.announce'), [], 'no notice for a revoked grant');
+});
+
+test('v2 grant whose state cannot be read back from A after issuing (get times out or fails) sends no notice and leaves discovery unconfirmed', async () => {
+  for (const reply of [Object.assign(new Error('模块没有回应'), { code: 'timeout' }), refused('peer_offline', 'A 离线')]) {
+    const f = four({ calls: { 'mac-a issue': () => grantOf() }, queries: { 'mac-a get': reply }, replies: { 'mac-b sessions.announce': { grantId: GRANT, state: 'announced' } } });
+    const made = await sessions.grant({ member: 'mac-a', members: f.members, friend: f.pal, target: { kind: THREAD, id: 't-a' }, requestId: 'req-g' }, f.ask, f.coda);
+    assert.deepEqual([made.grantId, made.state, 'announcedBy' in made, made.announcedBy], [GRANT, 'active', true, undefined], reply.code);
+    assert.deepEqual(f.coda.log.queries.filter(([, op]) => op === 'get').map(([ref, , input]) => [ref.id, input]), [['mac-a', { grantId: GRANT }]], reply.code);
+    assert.deepEqual(f.asked.filter(([, type]) => type === 'sessions.announce'), [], reply.code);
+  }
 });
 
 // ---- 尾号撞了就加长 ----

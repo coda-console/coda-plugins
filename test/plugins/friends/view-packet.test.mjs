@@ -741,6 +741,34 @@ test('the actual total is told as raised or lowered against the typed amount: $2
   assert.ok(dialog.textContent.includes('每份 $1.00 × 3 份 = 实际总额 $3.00') && !dialog.textContent.includes('调了'));
 });
 
+test('a total finer than a cent ($1.004) is refused inline before issuing, not told as lowered by $0.00', async t => {
+  const { page, log, dialog, choose, shares, set } = await packetForm(t);
+  choose(`native:${AGENT}`);
+  await flush();
+  shares(1);
+  set('总额（美元）', '1.004');
+  assert.ok(dialog.textContent.includes('总额最多精确到美分（两位小数）'), '内联说明精度');
+  assert.ok(!dialog.textContent.includes('调了'), '不出现「下调了 $0.00」');
+  assert.equal(issueButton(page, dialog).disabled, true, '发不出去');
+  issueButton(page, dialog).fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.issue'), []);
+});
+
+test('the total is read as a decimal string in whole cents: $1.000000001 is refused, $150000000.02 is taken to the exact cent', async t => {
+  const { page, dialog, choose, shares, set } = await packetForm(t);
+  choose(`native:${AGENT}`);
+  await flush();
+  shares(1);
+  set('总额（美元）', '1.000000001');
+  assert.ok(dialog.textContent.includes('总额最多精确到美分（两位小数）'));
+  assert.equal(issueButton(page, dialog).disabled, true);
+  set('总额（美元）', '150000000.02');
+  assert.ok(!dialog.textContent.includes('总额最多精确到美分'));
+  assert.ok(dialog.textContent.includes('每份 $150000000.02 × 1 份 = 实际总额 $150000000.02') && !dialog.textContent.includes('调了'));
+  assert.equal(issueButton(page, dialog).disabled, false);
+});
+
 test('a copy that fails says why inside the result area', async t => {
   const { page, dialog, choose, issue } = await packetForm(t, {}, { copyFail: '剪贴板不可用' });
   choose(`native:${AGENT}`);

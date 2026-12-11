@@ -19,6 +19,13 @@ const PACKET_STATUS = { active: ['可领', 'bound'], exhausted: ['已领完', 'p
 const centsUsd = cents => (cents / 100).toFixed(2);
 const CENT = 10_000;
 
+// 按输入的十进制原文换算成整数美分（不经浮点）：两位小数以后只许是 0，否则给 null。
+function centsOf(text) {
+  const m = /^(\d*)(?:\.(\d*))?$/.exec(text.trim());
+  if (!m || !(m[1] || m[2]) || /[1-9]/.test(m[2]?.slice(2) ?? '')) return null;
+  return Number(m[1] || 0) * 100 + Number((m[2] ?? '').slice(0, 2).padEnd(2, '0'));
+}
+
 /** 实际总额与输入总额不同时的说明：上调还是下调、差多少。 */
 function alignNote(draft) {
   if (!draft.adjusted) return null;
@@ -177,8 +184,11 @@ export function createPacketForm(env) {
     if (shares === null) return { problem: '先选份数，或填写自定义份数' };
     if (!Number.isSafeInteger(shares) || shares < 1) return { problem: '份数须是正整数' };
     if (!(total > 0)) return { problem: '总额须大于 0' };
+    const cents = centsOf(form.total.value);
+    if (cents === null) return { problem: '总额最多精确到美分（两位小数）' };
+    if (!Number.isSafeInteger(cents * CENT)) return { problem: '总额超出可表示的范围' };
     if (!Number.isSafeInteger(days) || days < 1 || days > 365) return { problem: '有效天数须是 1 到 365 的整数' };
-    try { return { ...alignPacketBudget({ totalMicroUsd: Math.round(total * MICRO_USD), shares }), days, totalMicroUsd: Math.round(total * MICRO_USD) }; }
+    try { return { ...alignPacketBudget({ totalMicroUsd: cents * CENT, shares }), days, totalMicroUsd: cents * CENT }; }
     catch (e) { return { problem: e.message }; }
   }
   // 轻量更新：金额换算、对齐说明、确认区、按钮与冻结；不重建任何输入框。

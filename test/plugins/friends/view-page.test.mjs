@@ -22,11 +22,14 @@ const SHARE = { 'grants.list': () => ({ grants: [], idempotentRequests: true }),
   'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [],
   'sessions.announce': msg => ({ grantId: msg.grantId, state: 'announced' }), 'sessions.unannounce': msg => ({ grantId: msg.grantId, state: 'absent' }) };
 // 跨机会话授权的正本：各台的 coda/resource-grant@1（记录 ID 是那台的机器 ID）。页面按记录寻址，写要带调用 id（就是 requestId）；
-// `grants(target, op, input)` 换成自己的答复，默认 list 答空、lookup-request 查无。`directory` 是空间目录里各种会话记录的条目（按种类）。
+// `grants(target, op, input)` 换成自己的答复，默认 list 答空、lookup-request 查无；按授权号的 get 从那台的 list 里找，找不到就给那台调用最近答出的那一份。
+// `directory` 是空间目录里各种会话记录的条目（按种类）。
 const RG = 'coda/resource-grant@1';
 function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, openView, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode,
   grants = (target, op) => (op === 'list' ? { grants: [] } : { status: 'not-found' }), directory = {} } = {}) {
-  const log = { opens: [], sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 };
+  const log = { opens: [], sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 }, answered = [];
+  const got = async (target, { grantId }) => (await grants(target, 'list', {}))?.grants?.find(one => one.grantId === grantId)
+    ?? answered.findLast(([id, one]) => id === target.id && one?.grantId === grantId)?.[1];
   const coda = {
     machine: A, machines, args, getState: () => ({}), setState(state) { log.states.push(state); }, on(type, fn) { log.handlers.push([type, fn]); },
     copy: async text => { if (copy) await copy(text); log.copied.push(text); },
@@ -56,12 +59,14 @@ function strictCoda(page, { silent, sendFail, watch, call, machines = [A], recor
       return watch ? watch(kind) : Promise.resolve({ dispose() {} });
     },
     async list(kind) { log.lists.push(kind); return kind === 'coda/machine@1' ? [...offline.map(id => ({ id, status: { offline: true } })), ...directory[kind] ?? []] : directory[kind] ?? []; },
-    async query(target, op, params) { log.queries.push({ target, op, params }); return target.kind === RG ? grants(target, op, params) : { records: [] }; },
+    async query(target, op, params) { log.queries.push({ target, op, params }); return target.kind !== RG ? { records: [] } : op === 'get' ? got(target, params) : grants(target, op, params); },
     async call(target, op, input, options) {
       if (target.kind === RG) {
         if (!options?.id) throw new Error('机主经页面写资源授权须给调用 id：它是这次写的 requestId');
         log.calls.push({ op, input, machine: target.id, id: options.id });
-        return grants(target, op, input, options);
+        const reply = await grants(target, op, input, options);
+        answered.push([target.id, reply]);
+        return reply;
       }
       if (!options?.machine) throw new Error('这一页有几台机器，call 须指明 machine');
       log.calls.push({ op, input, machine: options.machine });

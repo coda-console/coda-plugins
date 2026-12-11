@@ -160,23 +160,22 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     return { id, state: 'active', to: row.audience[0], target };
   }
 
-  // 授予：`friend` 是已互认好友的作者公钥，`target` 是本机持有的会话记录的 {kind, id}。签不了（无机器钥匙）时抛出，什么也不发。
+  // 授予：`friend` 是已互认好友的作者公钥，`target` 是本机持有的会话记录的 {kind, id}。读不出本机机器钥匙时记意图之前就拒绝（invalid_state），什么也不记、不发。
   const grant = async (input = {}) => requested('sessions.grant', input, { prepare: prepareGrant, publish: publishGrant, resume: resumeGrant,
     direct: async one => { const prepared = await prepareGrant(one); return prepared.outcome ?? publishGrant(prepared.intent); } });
   async function prepareGrant({ friend, target }) {
     if (!isAuthor(friend)) throw invalid('friend 须是好友的公钥');
     if (!targetOk(target)) throw invalid(`target 须是本机的 ${SESSION_TARGET_KINDS.join('、')} 记录（{ kind, id }）`);
     const { friends, machine } = await me();
+    if (!machine) throw coda.error('invalid_state', '读不出本机的机器钥匙，签不了这份授权', { effects: 'none' });
     if (!boundAs(friends, friend)) throw invalid('这不是已互认的好友');
     const record = await localTarget(target);
     if (!record) throw invalid('目标不是本机持有的会话记录');
     const title = record.spec?.title || record.status?.title || target.id;
-    if (machine) {
-      const own = await pages({ kind: KIND_SESSION_READ, author: machine, includeAudience: true }, Infinity);
-      const existing = own.records.find(row => row.local === true && row.author === machine && row.audience?.length === 1 && row.body?.v !== 2
-        && row.audience[0] === friend && row.body?.target?.kind === target.kind && row.body.target.id === target.id);
-      if (existing) return { issuer: machine, outcome: { id: existing.id, state: 'active', to: friend, target: existing.body.target } };
-    }
+    const own = await pages({ kind: KIND_SESSION_READ, author: machine, includeAudience: true }, Infinity);
+    const existing = own.records.find(row => row.local === true && row.author === machine && row.audience?.length === 1 && row.body?.v !== 2
+      && row.audience[0] === friend && row.body?.target?.kind === target.kind && row.body.target.id === target.id);
+    if (existing) return { issuer: machine, outcome: { id: existing.id, state: 'active', to: friend, target: existing.body.target } };
     return { intent: { id: randomUUID(), issuer: machine, body: { target: { kind: target.kind, id: target.id, operation: 'read', title } }, audience: [friend] } };
   }
   const grantOutcome = ({ id, body, audience }) => ({ id, state: 'active', to: audience[0], target: body.target });

@@ -168,6 +168,8 @@ export async function announce({ members, friend, grant, title }, ask) {
  * 授出（v2）：在持有机 `member`（或其 ID，此时给 `members`）的 coda/resource-grant@1 上 issue，再发现通知；`friend` 须是全空间个人好友。
  * 同一（持有机, 会话, 好友根身份）串行：A 上已有这份有效授权就复用它（`reused: true`，在线网关都没发过通知才补发），不再签第二份。
  * 给回持有机的授权，另带发通知的网关 `announcedBy`（确实没发出去为 null，结果未知为 undefined，见 announce）。读不到 A 上的现状时什么也没写，按拒绝给出。
+ * 签发后按授权号读 A 上它此刻的状态（get）：已撤或已过期（重试拿回的是早先签发、之后被撤的那份）给回此刻的状态、不发通知（`announcedBy` 为 null）；
+ * 读不到就不发通知，`announcedBy` 为 undefined（发现状态未确认）。
  */
 export async function grant({ member, members = [], friend, target, requestId }, ask, coda) {
   const at = memberOf(members, member);
@@ -178,6 +180,10 @@ export async function grant({ member, members = [], friend, target, requestId },
     const held = await liveGrant(coda, at.id, target, root).catch(error => { throw failure(error, { refused: true }); });
     if (held) return { ...held, reused: true, announcedBy: await announcedOn(members, ask, held) ?? await announce({ members, friend, grant: held, title: target.title }, ask) };
     const issued = await write(coda, at.id, 'issue', { resource: { kind: target.kind, id: target.id, holder: at.id }, subject: { kind: 'rootAuthor', key: root }, capability: CAPABILITY }, requestId);
+    // 回执丢了、凭原 requestId 重试拿回的是首次签发的结果，其间可能已在 A 上被撤：发通知前按授权号向 A 核对它此刻的状态，
+    // 确认仍有效才发；已撤、已过期的不发（null），核对不了的也不发、发现状态记为未确认（undefined）。
+    const now = await coda.query(book(at.id), 'get', { grantId: issued.grantId }).catch(() => null);
+    if (now?.state !== 'active') return now ? { ...now, announcedBy: null } : { ...issued, announcedBy: undefined };
     return { ...issued, announcedBy: await announce({ members, friend, grant: issued, title: target.title }, ask) };
   });
 }
