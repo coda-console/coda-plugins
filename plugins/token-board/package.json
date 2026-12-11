@@ -118,7 +118,7 @@
             },
             {
               "title": "借用汇总",
-              "description": "这台机器的借用汇总（coda/token-lending v1），默认经好友网关发给好友：按 UTC 整点、角色（0 借入 finalIn、1 借出 originOut、2 经手转借 transit）和型号汇总的 Token 数与回合数（8 列 rows，旧版读端照常解析）；不含授权号、执行号与额度。可选的对端扩展：peers 是直接对端好友的 Accord 公钥（字典序、去重），peerRows 是按（rowIndex, peerIndex）排序的 [rowIndex, peerIndex, input, output, cacheRead, cacheWrite, turns]，每个 rowIndex 下各对端的五项计数之和等于 rows 里对应行；对端归属无法确定时省略并写 peerDetailOmitted: unresolved，60 KiB 预算放不下时省略并写 peerDetailOmitted: budget。没有借用时是一条空汇总（rows、peers、peerRows 都为空，是真实的零，不同于撤回留下的空记录）；incomplete 为真表示执行记录没读全，数字可能偏少。",
+              "description": "这台机器的借用汇总（coda/token-lending v1），默认经好友网关发给好友：按 UTC 整点、角色（0 借入 finalIn、1 借出 originOut、2 经手转借 transit）和型号汇总的 Token 数与回合数（8 列 rows，旧版读端照常解析）；不含授权号、执行号与额度。可选的对端扩展：peers 是直接对端好友的 Accord 公钥（字典序、去重），peerRows 是按（rowIndex, peerIndex）排序的 [rowIndex, peerIndex, input, output, cacheRead, cacheWrite, turns]；对端归属无法确定的借用不阻断整块，已确认的对端照常列出，这部分没归属的计数逐行记在可选的 unresolvedRows（按 rowIndex 升序的 [rowIndex, input, output, cacheRead, cacheWrite, turns]，没有就省略，只能和 peers、peerRows 一起出现），每个 rowIndex 下各对端的五项计数之和加上 unresolvedRows 里这一行的五项计数恒等于 rows 里对应行；60 KiB 预算放不下时省略 peers、peerRows 与 unresolvedRows 并写 peerDetailOmitted: budget（unresolved 是旧版整块省略对端时写的，读端继续认）。没有借用时是一条空汇总（rows、peers、peerRows 都为空，是真实的零，不同于撤回留下的空记录）；incomplete 为真表示执行记录没读全，数字可能偏少。",
               "required": ["record", "kind", "id", "author", "sourceId", "legacy", "body"],
               "properties": {
                 "record": { "const": "usage" },
@@ -133,6 +133,7 @@
                     "normalized": { "type": "boolean" },
                     "peers": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" } },
                     "peerRows": { "type": "array", "items": { "type": "array", "minItems": 7, "maxItems": 7, "items": { "type": "integer", "minimum": 0 } } },
+                    "unresolvedRows": { "type": "array", "items": { "type": "array", "minItems": 6, "maxItems": 6, "items": { "type": "integer", "minimum": 0 } } },
                     "peerDetailOmitted": { "enum": ["budget", "unresolved"] }
                   }
                 }

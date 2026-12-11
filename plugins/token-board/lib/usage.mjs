@@ -327,17 +327,19 @@ export const PEER_KEY = /^ed25519:[0-9a-f]{64}$/;   // 借用汇总里的直接�
 const wholeCount = value => Number.isSafeInteger(value) && value >= 0;
 const PEER_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns'];
 /**
- * 借用记录的直接对端扩展（`peers`、`peerRows`、`peerDetailOmitted`）按这一块合格的基础行 `kept`（原 `rows` 下标 → 行）读回，返回这一块的明细状态与每行的对端：
- * 三项都没有是旧版的记录（`legacy`）；`peerDetailOmitted` 是 `budget`（60 KiB 放不下）或 `unresolved`（有借用对不出唯一的对端）且不带 peers、peerRows，就是对应的降级状态；
- * 否则 `peers` 须是去重的合法公钥，`peerRows` 每项 7 个非负安全整数、行序号指向合格的基础行、对端序号不越界、（行序号, 对端序号）唯一，
- * 每个合格基础行下各对端的五项之和与基础行逐项相等（空 `rows` 时 `peerRows` 也得是空的），才是 `full`；任何一条不合格整块降级为 `invalid`，基础汇总不受影响。
+ * 借用记录的直接对端扩展（`peers`、`peerRows`、`unresolvedRows`、`peerDetailOmitted`）按这一块合格的基础行 `kept`（原 `rows` 下标 → 行）读回，返回这一块的明细状态与每行的对端、未归属：
+ * 四项都没有是旧版的记录（`legacy`）；`peerDetailOmitted` 是 `budget`（60 KiB 放不下）或 `unresolved`（旧版：有借用对不出唯一的对端、整块省略）且不带 peers、peerRows、unresolvedRows，就是对应的降级状态；
+ * 否则 `peers` 须是去重的合法公钥，`peerRows` 每项 7 个非负安全整数、行序号指向合格的基础行、对端序号不越界、（行序号, 对端序号）唯一；
+ * 可选的 `unresolvedRows` 每项 6 个非负安全整数 `[行序号, input, output, cacheRead, cacheWrite, 回合]`、行序号指向合格的基础行且不重复（它记这一行里没确认出对端的计数，不能脱离 peers 与 peerRows 单独出现）；
+ * 每个合格基础行下各对端的五项之和加上这一行的未归属项，与基础行逐项相等（空 `rows` 时 `peerRows` 也得是空的），才是 `full`；任何一条不合格整块降级为 `invalid`，基础汇总不受影响。
+ * 返回的 `unresolved` 是行序号 → 这一行的未归属计数。
  */
 function readPeerDetail(body, kept) {
-  const { peers, peerRows, peerDetailOmitted } = body, invalid = { detail: 'invalid' };
-  if (peers === undefined && peerRows === undefined && peerDetailOmitted === undefined) return { detail: 'legacy' };
-  if (peerDetailOmitted !== undefined) return ['budget', 'unresolved'].includes(peerDetailOmitted) && peers === undefined && peerRows === undefined ? { detail: peerDetailOmitted } : invalid;
+  const { peers, peerRows, unresolvedRows, peerDetailOmitted } = body, invalid = { detail: 'invalid' };
+  if (peers === undefined && peerRows === undefined && unresolvedRows === undefined && peerDetailOmitted === undefined) return { detail: 'legacy' };
+  if (peerDetailOmitted !== undefined) return ['budget', 'unresolved'].includes(peerDetailOmitted) && peers === undefined && peerRows === undefined && unresolvedRows === undefined ? { detail: peerDetailOmitted } : invalid;
   if (!Array.isArray(peers) || !Array.isArray(peerRows) || !peers.every(peer => typeof peer === 'string' && PEER_KEY.test(peer)) || new Set(peers).size !== peers.length) return invalid;
-  const byRow = new Map(), seen = new Set();
+  const byRow = new Map(), seen = new Set(), unresolved = new Map();
   for (const item of peerRows) {
     if (!Array.isArray(item) || item.length !== 7 || !item.every(wholeCount)) return invalid;
     const [at, peer, ...counts] = item, key = `${at}\0${peer}`;
@@ -345,15 +347,25 @@ function readPeerDetail(body, kept) {
     seen.add(key);
     byRow.set(at, [...byRow.get(at) ?? [], { peer: peers[peer], ...Object.fromEntries(PEER_FIELDS.map((field, i) => [field, counts[i]])) }]);
   }
-  for (const [at, row] of kept) if (PEER_FIELDS.some(field => (byRow.get(at) ?? []).reduce((total, one) => total + one[field], 0) !== row[field])) return invalid;
-  return { detail: 'full', peers: byRow };
+  if (unresolvedRows !== undefined) {
+    if (!Array.isArray(unresolvedRows)) return invalid;
+    for (const item of unresolvedRows) {
+      if (!Array.isArray(item) || item.length !== 6 || !item.every(wholeCount)) return invalid;
+      const [at, ...counts] = item;
+      if (!kept.has(at) || unresolved.has(at)) return invalid;
+      unresolved.set(at, Object.fromEntries(PEER_FIELDS.map((field, i) => [field, counts[i]])));
+    }
+  }
+  for (const [at, row] of kept) if (PEER_FIELDS.some(field => (byRow.get(at) ?? []).reduce((total, one) => total + one[field], 0) + (unresolved.get(at)?.[field] ?? 0) !== row[field])) return invalid;
+  return { detail: 'full', peers: byRow, unresolved };
 }
 
 /**
  * 一条 `coda/token-lending` 记录（v1）：`{ sourceId, month, first, last, models, rows: [{ start, role, model, input, output, cacheRead, cacheWrite, turns, detail, peers? }], detail, incomplete }`，
  * role 0 是 finalIn、1 是 originOut、2 是 transit；`month`、`first`、`last` 是这一块覆盖的 UTC 月与起止日（整月、半月或一周）。
  * 直接对端明细（见 readPeerDetail）挂在行上：`detail` 是 `full`（`peers` 是这一行的 `[{ peer, input, output, cacheRead, cacheWrite, turns }]`）、`legacy`（旧版没有）、
- * `budget`、`unresolved`（发布方说明省略的原因）或 `invalid`（扩展字段不合格，只丢明细、不丢基础汇总）；行与它的对端同出自这一块，按时间窗或按块择新时跟着走，不跨块拼。
+ * `budget`、`unresolved`（发布方说明省略的原因，或新版逐行记了没确认出对端的计数：这一行仍带已确认的 `peers`，另带 `unresolved` `{ input, output, cacheRead, cacheWrite, turns }`）
+ * 或 `invalid`（扩展字段不合格，只丢明细、不丢基础汇总）；块的 `detail` 有未归属行时也是 `unresolved`；行与它的对端同出自这一块，按时间窗或按块择新时跟着走，不跨块拼。
  * id 不对、v 不是 1、`models`、`rows` 不是数组、`incomplete` 不是布尔，返回 null；
  * 整点不在月份与分块里的、型号序号越界的、角色或计数不合格的行丢掉，`rows` 非空却一行都不合格的整条丢掉（损坏或未知的新格式不当作空汇总）；只有合格的空汇总才是真实的零。
  */
@@ -371,9 +383,9 @@ export function readLendingRecord(record) {
     kept.set(at, { start, role, model: models[model], input, output, cacheRead, cacheWrite, turns });
   });
   if (body.rows.length && !kept.size) return null;
-  const { detail, peers } = readPeerDetail(body, kept);
-  const rows = [...kept].map(([at, row]) => ({ ...row, detail, ...(peers && { peers: peers.get(at) ?? [] }) }));
-  return { sourceId, month: `${year}-${month}`, first, last, rows, detail, incomplete: body.incomplete };
+  const { detail, peers, unresolved } = readPeerDetail(body, kept);
+  const rows = [...kept].map(([at, row]) => ({ ...row, detail: unresolved?.has(at) ? 'unresolved' : detail, ...(peers && { peers: peers.get(at) ?? [] }), ...(unresolved?.has(at) && { unresolved: unresolved.get(at) }) }));
+  return { sourceId, month: `${year}-${month}`, first, last, rows, detail: unresolved?.size ? 'unresolved' : detail, incomplete: body.incomplete };
 }
 
 /** 一条 `coda/token-today` 记录（v2、v3）：`{ sourceId, slotMs, windowStart, windowEnd, slots: [{ start, rows }] }`；窗口、槽位对不齐或不在窗口内的丢掉。 */

@@ -927,6 +927,54 @@ test('readLendingRecord 对端扩展：任何一条不合格，整块明细降�
   assert.equal(readPeers({ ...dropped, peerRows: [[1, 0, 10, 2, 3, 1, 1], [1, 1, 20, 4, 6, 2, 3], [2, 1, 5, 0, 0, 0, 1]] }).detail, 'full', '合格行的序号是它在原 rows 里的下标');
 });
 
+// 逐行没确认出对端的计数：第 0 行里 A 占 10、没确认的是 20（合起来是基础行的 30），第 1 行全是 A。
+const peerOpen = { ...peerBase, peers: [PEER_A], peerRows: [[0, 0, 10, 2, 3, 1, 1], [1, 0, 5, 0, 0, 0, 1]], unresolvedRows: [[0, 20, 4, 6, 2, 3]] };
+
+test('readLendingRecord 未归属扩展：unresolvedRows 逐行补上没确认出对端的计数，这一行状态 unresolved 且保留已确认的 peers，同块别的行仍是 full；基础行不变', () => {
+  const read = readPeers(peerOpen);
+  assert.equal(read.detail, 'unresolved');
+  assert.deepEqual(read.rows.map(({ peers, detail, unresolved, ...row }) => [detail, peers, unresolved, row]), [
+    ['unresolved', [peerCounts(PEER_A, 10, 2, 3, 1, 1)], { input: 20, output: 4, cacheRead: 6, cacheWrite: 2, turns: 3 }, { start: peerAt, role: 0, model: 'opus', input: 30, output: 6, cacheRead: 9, cacheWrite: 3, turns: 4 }],
+    ['full', [peerCounts(PEER_A, 5, 0, 0, 0, 1)], undefined, { start: peerAt, role: 1, model: 'gpt', input: 5, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1 }],
+  ]);
+  assert.ok(!('unresolved' in read.rows[1]), '完全确认的行不带 unresolved');
+  assert.deepEqual(read.rows.map(({ peers, detail, unresolved, ...row }) => row), readPeers(peerBase).rows.map(({ detail, ...row }) => row), '扩展字段不改基础汇总');
+  // 一笔确认的都没有：peers 与 peerRows 为空、整行都是未归属，也合格。
+  const all = readPeers({ ...peerBase, peers: [], peerRows: [], unresolvedRows: [[0, 30, 6, 9, 3, 4], [1, 5, 0, 0, 0, 1]] });
+  assert.deepEqual(all.rows.map(row => [row.detail, row.peers, row.unresolved.input]), [['unresolved', [], 30], ['unresolved', [], 5]]);
+  assert.equal(readPeers({ ...peerFull, unresolvedRows: [] }).detail, 'full', '空的 unresolvedRows 也合格，没有未归属行');
+});
+
+test('readLendingRecord 未归属扩展：不合格的 unresolvedRows（不守恒、越界、重复行序号、坏项、脱离 peers 与 peerRows 单独出现）只把明细降级为 invalid，基础汇总一行不丢', () => {
+  const baseRows = readPeers(peerBase).rows.map(({ detail, ...row }) => row);
+  const bad = {
+    'unresolvedRows 不是数组': { ...peerOpen, unresolvedRows: {} },
+    '项不是 6 个': { ...peerOpen, unresolvedRows: [[0, 20, 4, 6, 2]] },
+    '项不是数组': { ...peerOpen, unresolvedRows: ['x'] },
+    '有负数': { ...peerOpen, unresolvedRows: [[0, -20, 4, 6, 2, 3]] },
+    '有小数': { ...peerOpen, unresolvedRows: [[0, 20.5, 4, 6, 2, 3]] },
+    '不守恒（多了）': { ...peerOpen, unresolvedRows: [[0, 21, 4, 6, 2, 3]] },
+    '不守恒（少了）': { ...peerOpen, unresolvedRows: [[0, 19, 4, 6, 2, 3]] },
+    '不守恒（回合差一）': { ...peerOpen, unresolvedRows: [[0, 20, 4, 6, 2, 4]] },
+    '行序号越界': { ...peerOpen, unresolvedRows: [...peerOpen.unresolvedRows, [2, 0, 0, 0, 0, 0]] },
+    '行序号重复（后一项覆盖前一项恰好守恒也不行）': { ...peerOpen, unresolvedRows: [[0, 20, 4, 6, 2, 3], [0, 20, 4, 6, 2, 3]] },
+    '没有 peers 与 peerRows 单独出现': { ...peerBase, unresolvedRows: [[0, 30, 6, 9, 3, 4], [1, 5, 0, 0, 0, 1]] },
+    '缺 peerRows': { ...peerBase, peers: [], unresolvedRows: [[0, 30, 6, 9, 3, 4], [1, 5, 0, 0, 0, 1]] },
+    '和 peerDetailOmitted 并存': { ...peerBase, peerDetailOmitted: 'budget', unresolvedRows: [] },
+    '该行本来守恒，多出的未归属让它不守恒': { ...peerFull, unresolvedRows: [[1, 1, 0, 0, 0, 0]] },
+  };
+  for (const [label, body] of Object.entries(bad)) {
+    const read = readPeers(body);
+    assert.equal(read.detail, 'invalid', label);
+    assert.deepEqual(read.rows.map(({ detail, ...row }) => [detail, row]), baseRows.map(row => ['invalid', row]), label);
+    assert.ok(read.rows.every(row => !('peers' in row) && !('unresolved' in row)), label);
+  }
+  // 行序号指向被丢掉的坏行（原下标 0）也不合格；合格行的序号按原 rows 的下标。
+  const dropped = { ...peerBase, rows: [[peerAt, 3, 0, 1, 0, 0, 0, 1], ...peerBase.rows], peers: [PEER_A], peerRows: [[1, 0, 10, 2, 3, 1, 1], [2, 0, 5, 0, 0, 0, 1]] };
+  assert.equal(readPeers({ ...dropped, unresolvedRows: [[1, 20, 4, 6, 2, 3]] }).detail, 'unresolved');
+  assert.equal(readPeers({ ...dropped, unresolvedRows: [[0, 1, 0, 0, 0, 1], [1, 20, 4, 6, 2, 3]] }).detail, 'invalid');
+});
+
 test('canonicalModelName：精确别名最先；只剥一次白名单后缀 -free／:free（大小写不敏感），剥完再查别名；别的后缀、边界与非字符串不动', () => {
   const same = {
     'deepseek-v4.1-flash-free': 'deepseek-v4.1-flash', 'opencode-zen/deepseek-v4.1-flash-free': 'opencode-zen/deepseek-v4.1-flash', 'deepseek-v4.1-flash:free': 'deepseek-v4.1-flash',

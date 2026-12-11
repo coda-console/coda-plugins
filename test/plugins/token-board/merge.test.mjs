@@ -707,6 +707,34 @@ test('三榜·直接对端覆盖状态：只看窗口里命中的行；新旧块
   assert.deepEqual(status(tablet(lendingBodyOf([early]))), ['full', [[A, 100, 1]], 100]);
 });
 
+test('三榜·同一型号既有已确认对端又有未归属部分：已确认的对端照列、未归属计数另记（unresolved），同块别的型号与别的方向仍是 full；旧版整块省略不带未归属计数', () => {
+  // 同一整点：opus 借入 500（A 200 + 没确认 300，共 2 回合），gpt 借入 7（全部确认），opus 借出 40（全部确认）。
+  const rows = [row(1, 0, 500, 2, 0), row(1, 0, 7, 1, 1), row(1, 1, 40, 1, 0)];
+  const peerRows = [[0, 0, 200, 0, 0, 0, 1], [1, 0, 7, 0, 0, 0, 1], [2, 1, 40, 0, 0, 0, 1]];
+  const body = { ...peerBody(rows, [A, C], peerRows, { models: ['opus', 'gpt'] }), unresolvedRows: [[0, 300, 0, 0, 0, 1]] };
+  const summary = summarize([stateOf(X, { author: A, friends: [B] }), mirrorLending(Y, B, 'phone', [], { body })], { ...WINDOW, prices: { opus: [2, 8, 0, 0] } });
+  const opus = modelOf(begging(summary, B));
+  assert.deepEqual([opus.totalTokens, opus.turns, opus.peerDetail], [500, 2, 'unresolved'], '基础总量不丢');
+  assert.deepEqual(peerLines(opus), [[A, 200, 1]], '已确认的 A 照列，不被未归属波及');
+  assert.deepEqual([opus.unresolved.input, opus.unresolved.totalTokens, opus.unresolved.turns, opus.unresolved.cost, opus.unresolved.unpricedTokens], [300, 300, 1, 0.0006, 0]);
+  assert.deepEqual([modelOf(begging(summary, B), 'gpt').peerDetail, peerLines(modelOf(begging(summary, B), 'gpt')), 'unresolved' in modelOf(begging(summary, B), 'gpt')], ['full', [[A, 7, 1]], false], '同块完全确认的型号保持 full');
+  assert.deepEqual([modelOf(charity(summary, B)).peerDetail, peerLines(modelOf(charity(summary, B))), 'unresolved' in modelOf(charity(summary, B))], ['full', [[C, 40, 1]], false], '别的方向也不受波及');
+  // 同一型号窗口里的另一块是旧版整块省略（unresolved 无明细）：状态仍是 unresolved，计数只来自逐行记下的那一部分。
+  const omitted = summarize([stateOf(X, { author: A, friends: [B] }), mirrorLending(Y, B, 'phone', [], { body }), mirrorLending(Y, B, 'tablet', [], { body: { ...lendingBodyOf([row(2, 0, 9, 1)]), peerDetailOmitted: 'unresolved' } })], WINDOW);
+  const merged = modelOf(begging(omitted, B));
+  assert.deepEqual([merged.totalTokens, merged.peerDetail, peerLines(merged), merged.unresolved.totalTokens], [509, 'unresolved', [[A, 200, 1]], 300]);
+});
+
+test('三榜·有效块的未归属计数与另一个块的降级状态并存：状态按降级原因（invalid、budget、legacy→partial）给出，未归属计数与已确认对端照留，不被降级状态盖住', () => {
+  // phone 块有效：opus 借入 140（A 100 + 没确认 40）；tablet 块是另一个来源的同型号借入 30，各种降级。
+  const valid = { ...peerBody([row(1, 0, 140, 2)], [A], [[0, 0, 100, 0, 0, 0, 1]]), unresolvedRows: [[0, 40, 0, 0, 0, 1]] }, slow = [row(2, 0, 30, 1)];
+  const read = body => { const model = modelOf(begging(summarize([stateOf(X, { author: A, friends: [B] }), mirrorLending(Y, B, 'phone', [], { body: valid }), mirrorLending(Y, B, 'tablet', [], { body })], WINDOW), B)); return [model.peerDetail, peerLines(model), model.totalTokens, model.unresolved?.totalTokens]; };
+  assert.deepEqual(read(lendingBodyOf(slow)), ['partial', [[A, 100, 1]], 170, 40], '旧版块：新旧混用，已知对端与未归属都在');
+  assert.deepEqual(read({ ...lendingBodyOf(slow), peerDetailOmitted: 'budget' }), ['budget', [[A, 100, 1]], 170, 40]);
+  assert.deepEqual(read({ ...lendingBodyOf(slow), peers: 'x', peerRows: [] }), ['invalid', [[A, 100, 1]], 170, 40], '坏块：状态是 invalid，另一块已校验的未归属计数仍在');
+  assert.deepEqual(read(peerBody(slow, [C], [[0, 0, 30, 0, 0, 0, 1]])), ['unresolved', [[A, 100, 1], [C, 30, 1]], 170, 40], '另一块是完整的：只剩未归属这一个原因');
+});
+
 test('三榜·展示名统一消歧一次：榜上的作者、本机借用里的好友与三榜（含经手）的直接对端一起算；第三方对端有名字但不上榜；selves 是这台各机身份，对端命中它就是「我」', () => {
   const rows = [row(1, 1, 30, 1), row(1, 0, 20, 1), row(2, 2, 10, 1)];
   // XS_A 是好友，XS_B 是它的第三方对端（与 XS_A 昵称相同、末 4 位尾号相同）；SAKURA 是我自己。
@@ -735,10 +763,11 @@ test('三榜·本机 lending 明细里没确认出是哪位好友的行（好友
   const model = modelOf(summary.begging.mine);
   assert.deepEqual([summary.begging.mine.totalTokens, model.totalTokens, model.turns], [87, 87, 3], '基础总量不丢');
   assert.deepEqual([model.peerDetail, peerLines(model)], ['unresolved', [[B, 30, 1]]], '只有认出的 B 是对端，另外两行没确认');
+  assert.deepEqual([model.unresolved.totalTokens, model.unresolved.turns], [57, 2], '没确认的两行记为未归属，和已确认的 B 合起来是总量');
   assert.deepEqual([begging(summary, A).totalTokens, modelOf(begging(summary, A)).peerDetail], [87, 'unresolved']);
   assert.deepEqual([...summary.lending.friends.keys()], [B], '没确认的不成为一位好友');
   assert.deepEqual([summary.lending.totals.in.totalTokens, summary.lending.totals.in.friends], [87, 1], '页面的借用合计也保留总量');
-  assert.deepEqual(summary.lending.byModel.get('opus').map(cell => cell.friend), [B], '借用格子里只有认出的好友');
+  assert.deepEqual(summary.lending.byModel.get('opus').map(cell => cell.friend), ['', B], '借用格子里是认出的好友，加上方向已确认、对端没确认的那一笔（好友为空串）；不是公钥的坏项不进格子');
   assert.deepEqual([...summary.titles.keys()].sort(), [A, B].sort());
   // 全是认得出的好友：仍是 full。
   assert.equal(modelOf(summarize([stateOf(X, { author: A, friends: [B] }), lendingOf(X, lending([mine(2, 1, 30)]))], WINDOW).begging.mine).peerDetail, 'full');

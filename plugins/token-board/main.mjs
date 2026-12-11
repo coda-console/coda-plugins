@@ -492,7 +492,7 @@ class Board {
     return { records, truncated: true };
   }
 
-  // 借用：本机的借用执行记录翻页读全，对着各台好友插件写的借用对照汇总两样：这台的 `lending` 记录（只在本机目录），和要发给好友的 `coda/token-lending`（按型号、不含好友与授权）。
+  // 借用：本机的借用执行记录翻页读全，对着各台好友插件写的借用对照汇总两样：这台的 `lending` 记录（只在本机目录），和要发给好友的 `coda/token-lending`（按型号汇总、不含授权号，另带直接对端好友的公钥明细）。
   // 没有 executions 权限组、好友插件没装（协议不在、读不到）时没有借用，不生成记录；别的读失败留着上一份（含 this.local 里上次的借用汇总）。
   // 对不上好友的一条也没有时不写 lending 记录，页面就和没有借用时一样；发给好友的汇总照样有，读全了没有借用是真实的 0。
   // 返回并记下（lendingState）这次的结果：读完是 'fresh'；明确没有借用能力（not_found、forbidden）是 'unavailable'，sync 据此撤回此前发布的借用汇总；

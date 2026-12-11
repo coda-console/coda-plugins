@@ -4,8 +4,9 @@
 // 「我」卡片与好友榜之间的趋势图是 summarize 给的累计 Token（`trend`），用 SVG 画；拖动时只改浮层和竖线，不重画页面。
 // 页面顶上有三榜切换「消耗｜慈善｜乞讨」，默认消耗，三榜共用时间窗：消耗榜是上面这套（带趋势图）；慈善榜（借给别人多少，summarize 的 `charity`）与乞讨榜（从别人那里借了多少，`begging`）
 // 只有「我」卡片与好友榜，来自 coda/token-lending v1 的按型号汇总。借用不再有外层的块：人物展开直接是型号列表，点开型号后借用是型号下的子项（来自 summarize 的 `lending`，
-// 只有本机的明细；好友那边只有型号汇总）。借用的格子与 Agent 行对不齐时，不硬扣、不丢，单列「其中已确认借入」。合计不变：借来的轮次本来就记在用的人名下。
-// 好友发来的借用汇总带直接对端（借自谁、借给谁、经手谁）：好友行展开型号后列出，对端是我的写「借自我」，第三方按统一的展示名；版本较旧、预算省略等没有对端明细的，写明原因，不猜。
+// 本机有按好友、授权拆开的明细；好友发来的是按型号的汇总，另带直接对端）。借用的格子与 Agent 行对不齐时，不硬扣、不丢，单列「其中已确认借入」。合计不变：借来的轮次本来就记在用的人名下。
+// 好友发来的借用汇总带直接对端（借自谁、借给谁、经手谁）：好友行展开型号后列出，对端是我的写「借自我」，第三方按统一的展示名；已确认的对端照列，没确认出对端的那部分另写「另有 N 对端未确认」，
+// 不伪造对端；版本较旧、预算省略等没有对端明细的，写明原因，不猜。本机已确认方向、对端没确认的借用（格子的好友为空串）写「借入（对端未确认）」，不当作自用，也不记到任何好友名下。
 // 页面没有分享开关（用量默认向好友公开），最下面只写要人处理的提示；金额由各台的价格记录经 mergePrices 合成价格表后交给 summarize 折算。模型名等外来文字只经 textContent / 文本节点渲染，从不拼进 innerHTML。
 import { summarize } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
@@ -317,6 +318,9 @@ function chainNote(cell, key) {
     h('button', { class: 'chain-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } }, '经 ', hopName(hops[0], cell.dir), ` 等 ${hops.length} 人`, h('span', { class: 'chev', 'aria-hidden': 'true' })),
     open ? h('ul', { class: 'chain-list' }, hops.map(hop => h('li', {}, hopName(hop, cell.dir)))) : null);
 }
+// 借用格子的标签「verb 谁」：对端没确认出来（好友为空串）的写「借入（对端未确认）」，不显示成某位好友。
+const UNCONFIRMED = { in: '借入', out: '借出', transit: '经手' };
+const cellLabel = (cell, verb) => (cell.friend ? h('span', {}, `${verb} `, friendName(cell.friend)) : `${UNCONFIRMED[cell.dir]}（对端未确认）`);
 // 一个借用格子一行：授权名、方向标签、总量金额回合；下面可跟链路、额度。
 const chainKey = (scope, model, cell) => ['chain', board, scope, model, cell.dir, cell.friend, cell.key].join('|');
 function borrowRow(cell, { priced, label, tone, scope, model, quota = false, sub = false }) {
@@ -335,7 +339,7 @@ function borrowParts(m, agents, scope, priced) {
   const { groups, rest } = splitAgents(agents, cells);
   // 余量只有掌握了这个范围全部借入时才算「自用」：「我」卡片看本机全部；单身份本人行还要消耗全部来自本机；借用明细没读全一律「未分解」。
   const whole = !lending?.incomplete && (scope === 'local' || (local && allLocal.has(scope)));
-  const label = cell => (local ? h('span', {}, '借自 ', friendName(cell.friend)) : '借自我');
+  const label = cell => (local ? cellLabel(cell, '借自') : '借自我');
   const row = (cell, sub) => borrowRow(cell, { priced, label: label(cell), tone: 'in', scope, model: m.model, sub });
   const remote = friend ? begging?.entries.find(e => e.author === scope)?.models.find(x => x.model === m.model) : null;
   const lines = groups.flatMap(({ row: a, borrowed }) => {
@@ -364,11 +368,14 @@ const DETAIL_NOTES = { legacy: '版本较旧，未含对端明细', budget: '明
 const peerLabel = (verb, peer) => (selves.has(peer) ? `${verb}我` : h('span', {}, `${verb} `, friendName(peer)));
 // 好友分享的某个型号的借用汇总 `remote`（merge 的型号行，带 peers 与 peerDetail）按直接对端逐位列出「verb 谁」，合计之外不另加数：
 // `fromMe` 是本机确认的、和这位好友之间的借用合计，与汇总里对端是我的那一行核对、不重计：本地不超过远端只写远端的一行，同步时差让本地更大（或远端还没写出这一行）就在那一行注明「本地确认 N」。
-// 没有已知对端（旧版没有、预算省略、没确认出来、扩展坏了）时不列，在小计里写原因，并保留本机确认的「含借自我 / 本地确认借自我 N」。`lead` 是小计开头（消耗榜写「其中借入 N」，别的榜型号行已有合计就不写）。
+// 没有已知对端（旧版没有、预算省略、没确认出来、扩展坏了）时不列，在小计里写原因，并保留本机确认的「含借自我 / 本地确认借自我 N」；
+// 校验通过的未归属计数（`remote.unresolved`）与降级原因各写各的：另一个块坏了、旧版或超预算时，「另有 N 对端未确认」照写，不被降级原因盖住。`lead` 是小计开头（消耗榜写「其中借入 N」，别的榜型号行已有合计就不写）。
 function peerBreakdown(remote, fromMe, { verb, lead, priced, title }) {
   const known = remote.peers.length > 0, mine = remote.peers.filter(one => selves.has(one.peer)), mineTotal = { totalTokens: sumOf(mine), turns: mine.reduce((sum, one) => sum + one.turns, 0) };
   const local = known && hasBorrow(fromMe) && !(mine.length && within(fromMe, mineTotal)) ? `本地确认 ${amountOf(fromMe)}` : null;
-  const note = [lead, remote.peerDetail === 'full' ? null : DETAIL_NOTES[remote.peerDetail], !known && hasBorrow(fromMe) ? `${within(fromMe, remote) ? '含' : '本地确认'}${verb}我 ${amountOf(fromMe)}` : null].filter(Boolean);
+  const open = remote.unresolved && hasBorrow(remote.unresolved) ? `另有 ${amountOf(remote.unresolved)} 对端未确认` : null;
+  const reason = remote.peerDetail === 'full' || (remote.peerDetail === 'unresolved' && open) ? null : DETAIL_NOTES[remote.peerDetail];
+  const note = [lead, open, reason, !known && hasBorrow(fromMe) ? `${within(fromMe, remote) ? '含' : '本地确认'}${verb}我 ${amountOf(fromMe)}` : null].filter(Boolean);
   const line = (label, c, extra) => h('li', { class: 'borrow' }, h('div', { class: 'bar-line wrap' }, h('span', { class: 'truncate' }, label), h('span', { class: 'spacer' }), c ? h('span', { class: 'num secondary' }, usedBy(c, priced)) : null), extra ? h('div', { class: 'note secondary' }, extra) : null);
   const rows = remote.peers.map(one => line(peerLabel(verb, one.peer), one, local && one === mine[0] ? local : null));
   if (local && !mine.length) rows.push(line(`${verb}我`, null, local));
@@ -385,7 +392,7 @@ function lendModelDetail(m, total, scope) {
     fullModel(m.model),
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
     local && DETAIL_NOTES[m.peerDetail] ? h('div', { class: 'lend-sum secondary num' }, DETAIL_NOTES[m.peerDetail]) : null,   // 有借用没确认出是哪位好友：不列在下面的格子里，写明原因
-    local ? borrowSection(out ? '借给谁' : '借自谁', cellsOf(m.model, cell => cell.dir === (out ? 'out' : 'in')).map(cell => borrowRow(cell, { priced, label: h('span', {}, out ? '借给 ' : '借自 ', friendName(cell.friend)), tone: out ? 'out' : 'in', scope, model: m.model, quota: out }))) : null,
+    local ? borrowSection(out ? '借给谁' : '借自谁', cellsOf(m.model, cell => cell.dir === (out ? 'out' : 'in')).map(cell => borrowRow(cell, { priced, label: cellLabel(cell, out ? '借给' : '借自'), tone: out ? 'out' : 'in', scope, model: m.model, quota: out }))) : null,
     mixed ? peerBreakdown(m, mixed, { verb: out ? '借给' : '借自', lead: null, priced, title: out ? '借给谁' : '借自谁' }) : null);
 }
 // 慈善榜里的经手转借（「我」卡片与好友行同款）：不计入名次与合计，单独一块，点开按型号（和链路、好友）看；原始出借为 0 也看得到。
@@ -399,7 +406,7 @@ function transitBlock(transit, scope) {
     open ? (!models.length ? h('p', { class: 'empty' }, '没有模型明细') : h('ul', { class: 'items transit-list' }, models.map(m => h('li', {},
       h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(m, hasPrice(m.model)))),
       scope === 'local'
-        ? h('ul', { class: 'items' }, cellsOf(m.model, cell => cell.dir === 'transit').map(cell => borrowRow(cell, { priced: hasPrice(m.model), label: h('span', {}, '经手 ', friendName(cell.friend)), tone: 'out', scope, model: m.model })))
+        ? h('ul', { class: 'items' }, cellsOf(m.model, cell => cell.dir === 'transit').map(cell => borrowRow(cell, { priced: hasPrice(m.model), label: cellLabel(cell, '经手'), tone: 'out', scope, model: m.model })))
         : peerBreakdown(m, { totalTokens: 0, turns: 0 }, { verb: '经手', lead: null, priced: hasPrice(m.model), title: null }))))) : null);
 }
 // 慈善榜、乞讨榜的「我」卡片：借出（借入）的总量、金额、回合、四项分布与型号列表；经手转借（慈善榜）另起一块；没读全写一句。

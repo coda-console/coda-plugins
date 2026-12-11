@@ -332,8 +332,13 @@ test('a relay node B that both uses A itself and relays A to C counts each relay
 
 const friendKey = i => `ed25519:${String(i).padStart(64, '0')}`;
 const NOEL = `ed25519:${'7'.repeat(64)}`, KAI = `ed25519:${'8'.repeat(64)}`, TIM = `ed25519:${'9'.repeat(64)}`;
-// 每一行下各对端的五项之和：必须等于基础行。
-const peerSums = body => { const sums = body.rows.map(() => [0, 0, 0, 0, 0]); for (const [at, , ...counts] of body.peerRows) counts.forEach((value, j) => { sums[at][j] += value; }); return sums; };
+// 每一行下各对端的五项之和加上这一行的未归属项（unresolvedRows，没有就是 0）：必须等于基础行。
+const peerSums = body => {
+  const sums = body.rows.map(() => [0, 0, 0, 0, 0]);
+  for (const [at, , ...counts] of body.peerRows) counts.forEach((value, j) => { sums[at][j] += value; });
+  for (const [at, ...counts] of body.unresolvedRows ?? []) counts.forEach((value, j) => { sums[at][j] += value; });
+  return sums;
+};
 const conserved = (body, label) => assert.deepEqual(peerSums(body), body.rows.map(row => row.slice(3)), label);
 const sizeOf = body => Buffer.byteLength(JSON.stringify(body));
 
@@ -412,29 +417,80 @@ test('a block whose peers cannot fit even as one other-only week falls back to t
   assert.throws(() => buildLendingSyncBodies(facts, crowd, { now: NOW, maxBytes: sizeOf(plain) - 1 }), /预算/);
 });
 
-test('a block with a borrowed run whose direct peer cannot be pinned down (several providers\' links disagreeing, or an invalid key) keeps its full rows but drops peers and says unresolved; one friend behind several links, or a lone link, is confirmed', () => {
+test('a borrowed run whose direct peer cannot be pinned down (several providers\' links disagreeing, or an invalid key) no longer drops the block\'s peers: it goes to unresolvedRows on its own row and every row still conserves; one friend behind several links, or a lone link, is confirmed', () => {
   const link = (authorizationId, friend) => ({ providerId: BORROWED, authorizationId, friend, agent: 'claude-sdk', title: authorizationId });
   const mapOf = (...borrowed) => lendingMap([{ status: { lent: [], borrowed } }]);
   const build = (facts, linked, over = {}) => buildLendingSyncBodies(facts, linked, { now: NOW, ...over });
   const stray = fact({ authorizationId: 'zzz' });   // 授权号对不上对照里的任何一条：只认到出借方运行时
   const conflict = build([stray, fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', LILY)))['2026-12'];
-  assert.deepEqual([conflict.peers, conflict.peerRows, conflict.peerDetailOmitted], [undefined, undefined, 'unresolved']);
   assert.deepEqual(conflict.rows, [[HOURS[0], 0, 0, 200, 40, 600, 10, 2]], '基础汇总完整：好友认得 candidates[0] 的那条，行照旧');
+  assert.deepEqual([conflict.peers, conflict.peerRows, conflict.unresolvedRows, conflict.peerDetailOmitted], [[PAL], [[0, 0, 100, 20, 300, 5, 1]], [[0, 100, 20, 300, 5, 1]], undefined], '确认的 PAL 照带，没确认的那一笔记在这一行的 unresolvedRows');
+  conserved(conflict);
+  assert.deepEqual(Object.keys(conflict), ['v', 'models', 'rows', 'incomplete', 'normalized', 'peers', 'peerRows', 'unresolvedRows']);
+  const none = build([stray], mapOf(link('a', PAL), link('b', LILY)))['2026-12'];
+  assert.deepEqual([none.peers, none.peerRows, none.unresolvedRows, none.peerDetailOmitted], [[], [], [[0, 100, 20, 300, 5, 1]], undefined], '一笔确认的都没有：peers 与 peerRows 是空的，整行都是未归属');
+  conserved(none);
   const same = build([stray, fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', PAL)))['2026-12'];
-  assert.deepEqual([same.peers, same.peerRows, same.peerDetailOmitted], [[PAL], [[0, 0, 200, 40, 600, 10, 2]], undefined], '几条授权指向同一位好友：确认');
+  assert.deepEqual([same.peers, same.peerRows, same.unresolvedRows, same.peerDetailOmitted], [[PAL], [[0, 0, 200, 40, 600, 10, 2]], undefined, undefined], '几条授权指向同一位好友：确认，没有 unresolvedRows');
   const lone = build([stray], mapOf(link('a', PAL)))['2026-12'];
-  assert.deepEqual([lone.peers, lone.peerRows], [[PAL], [[0, 0, 100, 20, 300, 5, 1]]], '只有一条候选也算确认');
+  assert.deepEqual([lone.peers, lone.peerRows, lone.unresolvedRows], [[PAL], [[0, 0, 100, 20, 300, 5, 1]], undefined], '只有一条候选也算确认');
   for (const friend of ['not-a-key', `ed25519:${'A'.repeat(64)}`, `ed25519:${'1'.repeat(63)}`]) {
     const bad = build([fact()], mapOf(link('a', friend)))['2026-12'];
-    assert.deepEqual([bad.peers, bad.peerDetailOmitted, bad.rows.length], [undefined, 'unresolved', 1], friend);
+    assert.deepEqual([bad.peers, bad.peerRows, bad.unresolvedRows, bad.peerDetailOmitted, bad.rows.length], [[], [], [[0, 100, 20, 300, 5, 1]], undefined, 1], friend);
   }
-  // 「同一块」：十一月那块里有对不出对端的，十二月的块照常带对端。
+  // 逐行：同一块里没有未归属的行不带 unresolvedRows 项，行序号对的是 rows 的下标。
+  const later = fact({ authorizationId: 'a', startedAt: NOW - 2 * HOUR, endedAt: NOW - 2 * HOUR + 1 });
+  const rowwise = build([stray, fact({ authorizationId: 'a' }), later], mapOf(link('a', PAL), link('b', LILY)))['2026-12'];
+  assert.deepEqual([rowwise.rows.map(row => row[0]), rowwise.unresolvedRows], [[HOURS[1], HOURS[0]], [[1, 100, 20, 300, 5, 1]]], '只有第二行（整点 HOURS[0]）含未归属');
+  conserved(rowwise);
+  // 「同一块」：十一月那块里有对不出对端的，十二月的块照常带对端、没有 unresolvedRows。
   const nov = Date.UTC(2026, 10, 20, 23, 30);
   const split = build([fact({ authorizationId: 'zzz', startedAt: nov, endedAt: nov }), fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', LILY)));
-  assert.deepEqual([split['2026-11'].peerDetailOmitted, split['2026-11'].peers, split['2026-12'].peers, split['2026-12'].peerDetailOmitted], ['unresolved', undefined, [PAL], undefined]);
-  // 标记只在容纳得下时写。
-  const { peerDetailOmitted, ...plain } = conflict;
-  assert.deepEqual(build([stray, fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', LILY)), { maxBytes: sizeOf(plain) })['2026-12'], plain);
+  assert.deepEqual([split['2026-11'].peers, split['2026-11'].unresolvedRows, split['2026-12'].peers, split['2026-12'].unresolvedRows], [[], [[0, 100, 20, 300, 5, 1]], [PAL], undefined]);
+  // 预算：未归属明细算进字节预算；带明细放不下退回基础汇总，容纳得下才写 budget，不再写 unresolved。
+  const { peers, peerRows, unresolvedRows, ...plain } = conflict;
+  const tight = { maxBytes: sizeOf(plain) };
+  assert.deepEqual(build([stray, fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', LILY)), tight)['2026-12-w1'], plain, '标记放不下就不写，也不报错');
+  const marked = build([stray, fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', LILY)), { maxBytes: sizeOf(plain) + 40 })['2026-12-w1'];
+  assert.deepEqual([marked.peers, marked.peerRows, marked.unresolvedRows, marked.peerDetailOmitted, marked.rows], [undefined, undefined, undefined, 'budget', plain.rows]);
+});
+
+test('a block mixing confirmed and unconfirmed peers: 200 from friend A and 300 unconfirmed on one model keeps A and records the 300 on that row only, the fully confirmed model next to it carries no unresolved part, the old 8-column rows total 500', () => {
+  const link = (authorizationId, friend) => ({ providerId: BORROWED, authorizationId, friend, agent: 'claude-sdk', title: authorizationId });
+  const linked = lendingMap([{ status: { lent: [], borrowed: [link('a', PAL), link('b', LILY)] } }]);
+  const facts = [fact({ authorizationId: 'a', usage: { asked: 'claude-opus-5-5', input: 200 } }), fact({ authorizationId: null, usage: { asked: 'claude-opus-5-5', input: 300 } }),
+    fact({ authorizationId: 'a', usage: { asked: 'gpt-6-sol', input: 7, output: 1 } })];
+  const body = buildLendingSyncBodies(facts, linked, { now: NOW })['2026-12'];
+  assert.deepEqual(body.models, ['claude-opus-5-5', 'gpt-6-sol']);
+  assert.deepEqual(body.rows, [[HOURS[0], 0, 0, 500, 0, 0, 0, 2], [HOURS[0], 0, 1, 7, 1, 0, 0, 1]], '旧版读端看到的基础行：同型号 500');
+  assert.deepEqual([body.peers, body.peerRows, body.unresolvedRows], [[PAL], [[0, 0, 200, 0, 0, 0, 1], [1, 0, 7, 1, 0, 0, 1]], [[0, 300, 0, 0, 0, 1]]]);
+  conserved(body);
+  assert.equal(body.peerDetailOmitted, undefined);
+  assert.deepEqual(buildLendingSyncBodies([...facts].reverse(), linked, { now: NOW })['2026-12'], body, '事实顺序不影响内容');
+});
+
+test('folding small models into other folds their unresolved part with them: every row still equals its confirmed peers plus its unresolved row, at every budget; only a budget too small for any detail falls back to the plain summary marked budget', () => {
+  const trio = lendingMap([{ status: { lent: [], borrowed: [['a', PAL], ['b', LILY], ['c', NOEL]].map(([authorizationId, friend]) => ({ providerId: BORROWED, authorizationId, friend, agent: 'claude-sdk', title: authorizationId })) } }]);
+  const at = Date.UTC(2026, 11, 3);
+  // 第四个出借授权号认不出（没有授权号、同一运行时三位不同好友的候选）：每四轮有一轮没确认出对端。
+  const facts = Array.from({ length: 24 * 30 }, (_, i) => fact({ authorizationId: i % 4 === 3 ? null : 'abc'[i % 4], startedAt: at + Math.floor(i / 30) * HOUR + 60_000, endedAt: at + Math.floor(i / 30) * HOUR + 61_000,
+    usage: { asked: `model-${String(i % 30).padStart(2, '0')}`, input: 1000 - (i % 30) * 10, output: 3, cacheRead: i % 30, cacheWrite: 1 } }));
+  const whole = buildLendingSyncBodies(facts, trio, { now: NOW });
+  assert.ok(whole['2026-12'].unresolvedRows.length > 0);
+  conserved(whole['2026-12']);
+  const seen = new Set();
+  for (const limit of [sizeOf(whole['2026-12']), 30_000, 20_000, 12_000, 8_000, 6_000, 4_000, 3_000, 2_500, 2_000, 1_700]) {
+    const parts = buildLendingSyncBodies(facts, trio, { now: NOW, maxBytes: limit });
+    assert.deepEqual(byHour(parts), byHour(whole), `${limit}：每个整点、角色的数不变`);
+    for (const [part, body] of Object.entries(parts)) {
+      assert.ok(sizeOf(body) <= limit, `${limit} ${part}`);
+      if (body.peers) { conserved(body, `${limit} ${part}`); seen.add(body.models.includes('other') ? 'other+unresolved' : 'unresolved'); assert.ok(body.unresolvedRows.length > 0); assert.equal(body.peerDetailOmitted, undefined); } else {
+        assert.deepEqual([body.peerRows, body.unresolvedRows, body.peerDetailOmitted], [undefined, undefined, 'budget'], `${limit} ${part}`);
+        seen.add('budget');
+      }
+    }
+  }
+  assert.deepEqual([...seen].sort(), ['budget', 'other+unresolved', 'unresolved']);
 });
 
 test('a run whose provider has candidate links pointing at different friends is not pinned to the first candidate: the body keeps the numbers under an empty friend, the page summary keeps it out of every friend and borrow cell but in the totals', () => {
@@ -448,13 +504,18 @@ test('a run whose provider has candidate links pointing at different friends is 
   const summary = summarizeLending(lendingParts(body), window);
   assert.deepEqual([...summary.friends.keys()], [PAL], '没确认的不成为一位好友');
   assert.deepEqual([summary.totals.in.totalTokens, summary.totals.in.turns, summary.totals.in.friends], [57, 2, 1], '合计里数不丢，好友数只算确认出的');
-  assert.deepEqual(summary.byModel.get('claude-opus-5-5').map(cell => [cell.friend, cell.key]), [[PAL, `in:${BORROWED}:a`]], '借用格子里没有没确认的');
+  assert.deepEqual(summary.byModel.get('claude-opus-5-5').map(cell => [cell.dir, cell.friend, cell.key, cell.totalTokens]), [['in', '', `in:${BORROWED}:?`, 50], ['in', PAL, `in:${BORROWED}:a`, 7]], '没确认的借入格子也留在型号下（好友是空串），消耗榜才不会当成自用');
+  assert.ok(![...summary.friends.values()].some(sides => sides.in.some(line => line.key === `in:${BORROWED}:?`)), '它不进任何好友的行');
   // 候选都指向同一位好友（几条授权）、只有一个候选，仍认得是那位；对照里的好友不是合法公钥的，也不当作好友。
   const same = lendingBody([stray], mapOf(link('a', PAL), link('b', PAL)), { now: NOW });
   assert.deepEqual(lineup(same).map(row => row[1]), [PAL]);
   assert.deepEqual(lineup(lendingBody([stray], mapOf(link('a', PAL)), { now: NOW })).map(row => row[1]), [PAL]);
   assert.deepEqual(lineup(lendingBody([clear], mapOf(link('a', 'not-a-key')), { now: NOW })).map(row => row[1]), ['']);
   assert.deepEqual(summarizeLending(lendingParts(lendingBody([clear], mapOf(link('a', 'not-a-key')), { now: NOW })), window).friends.size, 0);
+  // 好友项既不是公钥也不是空串（手写的坏记录）：只进合计，不进型号下的格子。
+  const junk = { friends: ['junk'], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: ['m'], quotas: [], incomplete: false, rows: [[NOW - HOUR, 0, 0, 0, 0, 9, 0, 0, 0, 1]] };
+  const read = summarizeLending([junk], window);
+  assert.deepEqual([read.totals.in.totalTokens, read.totals.in.friends, read.byModel.size, read.friends.size], [9, 0, 0, 0]);
 });
 
 test('-free／:free 的型号：借用记录按基础型号记；回合仍记在请求型号上；缓存的旧记录读回时也按基础型号归并', () => {

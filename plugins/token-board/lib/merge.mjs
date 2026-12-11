@@ -36,12 +36,14 @@ function withTotals(entry, prices) {
 
 // 借用三榜：一组来源（一条 coda/token-lending 记录，或这台自己的 lending 记录折成的同样的行）里某个角色的汇总，只算 [from, to) 里的整点；
 // 一行 `{ start, role, model, input, output, cacheRead, cacheWrite, turns, detail, peers? }`，角色 0 finalIn（乞讨榜）、1 originOut（慈善榜）、2 transit（经手转借）；
-// `detail` 是这一行所在块的直接对端明细状态（full、legacy、budget、unresolved、invalid），`peers` 是 full 时这一行按直接对端拆开的计数。
+// `detail` 是这一行的直接对端明细状态（full、legacy、budget、unresolved、invalid），`peers` 是有明细时这一行按已确认的直接对端拆开的计数；
+// 新版发布方逐行记了没确认出对端的计数时，这一行是 unresolved：已确认的 `peers` 照留，另带 `unresolved`（这一行里没归属的计数），同块别的行不受波及。
 const HOUR_MS = 3_600_000;
 const COUNTS = ['input', 'output', 'cacheRead', 'cacheWrite'];
-// 一个型号窗口内命中的各行明细状态合成一个：都是 full 才是 full；有不是 full 的，取最要紧的降级原因（invalid > unresolved > budget > legacy），
+// 一个型号窗口内命中的各行明细状态合成一个：都是 full 才是 full；有不是 full 的，取最要紧的降级原因（invalid > budget > legacy > unresolved），
 // 只有 legacy 降级、又有 full 的行时叫 partial（新旧块混用：保留已知对端，其余版本较旧）。
-const DETAIL_RANK = { legacy: 1, budget: 2, unresolved: 3, invalid: 4 };
+// unresolved 排在最后：它只说有一部分没确认出对端（逐行记下的计数另走 `unresolved`），不能盖住别的块的降级原因；带着已确认对端的 unresolved 行也算已知对端（同 full）。
+const DETAIL_RANK = { unresolved: 1, legacy: 2, budget: 3, invalid: 4 };
 function peerDetailOf(details) {
   const worst = [...details].filter(detail => detail !== 'full').sort((a, b) => DETAIL_RANK[b] - DETAIL_RANK[a])[0];
   return !worst ? 'full' : worst === 'legacy' && details.has('full') ? 'partial' : worst;
@@ -49,14 +51,16 @@ function peerDetailOf(details) {
 const zeroCounts = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0 });
 // 金额与总 Token：查不到价的型号金额记 0，Token 记在 unpricedTokens 上。
 const priced = (cell, price) => { const totalTokens = cell.input + cell.output + cell.cacheRead + cell.cacheWrite; return { totalTokens, cost: price ? costOf(cell, price) : 0, unpricedTokens: price ? 0 : totalTokens }; };
-// 每个型号另带 `peers`（按总 Token、回合、公钥排序的直接对端分项 `{ peer, ...计数, totalTokens, cost, unpricedTokens }`）与 `peerDetail`（窗口内命中的行的明细覆盖状态）。
+// 每个型号另带 `peers`（按总 Token、回合、公钥排序的直接对端分项 `{ peer, ...计数, totalTokens, cost, unpricedTokens }`）与 `peerDetail`（窗口内命中的行的明细覆盖状态）；
+// 窗口内命中的行里有逐行记下的未归属计数时，再带 `unresolved`（`{ ...计数, totalTokens, cost, unpricedTokens }`，已确认的 `peers` 照列）。
 function roleTotals(sources, role, { from, to, prices }) {
   const cells = new Map();
   for (const row of sources.flatMap(source => source.rows)) {
     if (row.role !== role || row.start + HOUR_MS <= from || row.start >= to) continue;
-    const cell = cells.get(row.model) ?? { model: row.model, ...zeroCounts(), peers: new Map(), details: new Set() };
-    for (const field of [...COUNTS, 'turns']) cell[field] += row[field];
+    const cell = cells.get(row.model) ?? { model: row.model, ...zeroCounts(), peers: new Map(), unresolved: zeroCounts(), details: new Set() };
+    for (const field of [...COUNTS, 'turns']) { cell[field] += row[field]; cell.unresolved[field] += row.unresolved?.[field] ?? 0; }
     cell.details.add(row.detail);
+    if (row.detail === 'unresolved' && row.peers?.length) cell.details.add('full');
     for (const one of row.peers ?? []) {
       const target = cell.peers.get(one.peer) ?? zeroCounts();
       for (const field of [...COUNTS, 'turns']) target[field] += one[field];
@@ -64,16 +68,16 @@ function roleTotals(sources, role, { from, to, prices }) {
     }
     cells.set(row.model, cell);
   }
-  const models = [...cells.values()].map(({ peers, details, ...cell }) => {
+  const models = [...cells.values()].map(({ peers, unresolved, details, ...cell }) => {
     const price = Object.hasOwn(prices, cell.model) ? prices[cell.model] : null;
-    return { ...cell, ...priced(cell, price), peerDetail: peerDetailOf(details),
+    return { ...cell, ...priced(cell, price), peerDetail: peerDetailOf(details), ...([...COUNTS, 'turns'].some(field => unresolved[field] > 0) && { unresolved: { ...unresolved, ...priced(unresolved, price) } }),
       peers: [...peers].map(([peer, one]) => ({ peer, ...one, ...priced(one, price) })).sort((a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns || (a.peer < b.peer ? -1 : 1)) };
   }).sort((a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns || (a.model < b.model ? -1 : 1));
   const total = field => models.reduce((sum, model) => sum + model[field], 0);
   return { ...Object.fromEntries([...COUNTS, 'turns', 'totalTokens', 'cost', 'unpricedTokens'].map(field => [field, total(field)])), models, incomplete: sources.some(source => source.incomplete) };
 }
 // 这台自己的 `lending` 记录（含好友与授权的行 `[整点, 方向, 好友, 授权, 型号, input, output, cacheRead, cacheWrite, 回合]`）折成同样的行：一行就是一位好友，直接对端明细是完整的（full）；
-// 好友项不是合法公钥（空串：同一出借方运行时的几个候选指向不同好友，没确认出是谁）的行照样留着，数不丢，明细状态是 unresolved、没有对端。
+// 好友项不是合法公钥（空串：同一出借方运行时的几个候选指向不同好友，没确认出是谁）的行照样留着，数不丢，明细状态是 unresolved、没有对端，整行记为未归属（`unresolved`）。
 // 型号表读不懂（`models` 不是数组、`normalized` 不是布尔）的整条丢弃，同 lendingModels 的其他读取处。
 function rowsOfLending(body, models = lendingModels(body)) {
   if (!models) return { incomplete: false, rows: [] };
@@ -82,7 +86,7 @@ function rowsOfLending(body, models = lendingModels(body)) {
     rows: (body.rows ?? []).filter(row => Array.isArray(row) && [0, 1, 2].includes(row[1])).map(row => {
       const counts = { input: row[5], output: row[6], cacheRead: row[7], cacheWrite: row[8], turns: row[9] }, friend = body.friends?.[row[2]];
       const known = typeof friend === 'string' && PEER_KEY.test(friend);
-      return { start: row[0], role: row[1], model: models[row[4]] ?? 'unknown', ...counts, detail: known ? 'full' : 'unresolved', peers: known ? [{ peer: friend, ...counts }] : [] };
+      return { start: row[0], role: row[1], model: models[row[4]] ?? 'unknown', ...counts, detail: known ? 'full' : 'unresolved', peers: known ? [{ peer: friend, ...counts }] : [], ...(!known && { unresolved: counts }) };
     }),
   };
 }
@@ -117,6 +121,7 @@ function aggregate(records, authors, from, to, bucketOf, receipts = []) {
  * - `charity`（慈善榜，按 originOut 借出）与 `begging`（乞讨榜，按 finalIn 借入）：`{ friends, entries, unshared, legacy, mine }`，数据来自 `coda/token-lending` v1（同消耗榜的取舍；本机没有它的机器退而用自己的 lending 记录，不双计）。
  *   `entries` 是有借用汇总的人（含「我」，0 也是真实的 0），按 Token、回合、作者排名，每项带 `rank`、`author`、`displayId`、`self`、合计（含 `cost`、`unpricedTokens`、`models`、`incomplete`）与独立的 `transit`（经手转借的明细，同结构，不影响名次与合计）；
  *   每个型号行另带 `peers`（直接对端分项 `{ peer, ...计数, totalTokens, cost, unpricedTokens }`，按 Token、回合、公钥排序）与 `peerDetail`（窗口内命中的行的对端明细覆盖：full、partial、legacy、budget、unresolved、invalid）；
+ *   有逐行记下的没确认出对端的计数时再带 `unresolved`（`{ ...计数, totalTokens, cost, unpricedTokens }`），已确认的 `peers` 照列、不被它波及；
  *   基础行与它的对端明细出自同一块：换拆法时按（作者, 来源, UTC 日）择新块只取胜出的那块的行，绝不跨块拼接。
  *   本人一个借用来源都没有时不进 `entries`（不是 0）；`legacy` 是只分享了消耗、没有借用汇总的好友数，`unshared` 是什么都没分享的好友数；
  *   `mine` 是各台本机的合计（同结构，也带 `transit`），`available` 表示本机至少有一个借用来源（可读到的空汇总或 lending 记录），为 false 时合计的 0 不是真实的 0。借用汇总不进上面的消耗榜与「我」。

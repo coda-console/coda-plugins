@@ -7,7 +7,7 @@
 // 跨机靠唯一归属保证一轮只记一次：出借方只由持有这条出借授权的机器记 originOut（别台同步来的出借授权 `local: false` 不在本机匹配），借入方由会话所在的机器记 finalIn。
 // 方向：0 借入（finalIn，乞讨榜）、1 借出（originOut，慈善榜）、2 经手转借（transit，只作明细、不参与主榜排序）；
 // 本机当中转节点时同一轮的上下游两段只按经手转借记一次（sidesOf）；
-// 另有 `buildLendingSyncBodies` 把同样的汇总去掉授权后按型号写成 `coda/token-lending` 记录（基础行之外附直接对端好友的明细），随好友网关发给好友（拼成三榜在 merge.mjs）。
+// 另有 `buildLendingSyncBodies` 把同样的汇总去掉授权后按型号写成 `coda/token-lending` 记录（基础行之外附直接对端好友的明细，没确认出对端的部分逐行另记），随好友网关发给好友（拼成三榜在 merge.mjs）。
 // 计数口径：Coda 的用量桶按会话所在机器记账，借来的轮次已算在借用方（用的人）名下、出借方的榜上不算；这里只是把其中借用的那部分标出来，
 // 不改任何人的合计。
 import { costOf } from './prices.mjs';
@@ -248,6 +248,7 @@ function add(target, row, price) {
  *   `quota` 是这条出借授权的额度读数，见 lendingBody）；
  * - `totals`：`{ in, out, transit }` 合计（含好友数 `friends`）；
  * - `byModel`：型号名 → 这个型号下借用的格子 `{ dir（'in' | 'out' | 'transit'）, friend, key, title, agent, chain?, partialBoundary?, ...计数 }`，给型号明细的 Agent 一节用；
+ *   对端没确认出来的借用（`friend` 为空串）也在里面：方向已确认，只是不属于任何一位好友，不进 `friends` 与合计里的好友数；
  *   汇入格子的任一整点跨过 `[from, to)` 的边界（如半小时时区的午夜）时带 `partialBoundary: true`：这一格的数一部分在窗外，不能当整数从消耗里扣；
  * - `incomplete`：有哪台的执行记录没读全，数字可能偏少。
  * 没有任何借用时 `friends` 为空、合计为 0。
@@ -266,16 +267,20 @@ export function summarizeLending(bodies, { from, to, prices = {} }) {
       const dir = row[1] === 0 ? 'in' : row[1] === 2 ? 'transit' : 'out', friend = body.friends?.[row[2]], grant = body.grants?.[row[3]], model = models[row[4]] ?? 'unknown';
       if (typeof friend !== 'string' || typeof grant?.key !== 'string') continue;
       const price = Object.hasOwn(prices, model) ? prices[model] : null;
-      // 好友项不是合法公钥（lendingBody 给没确认的好友记空串）：只进合计，不当成一位好友，也不进型号下的借用格子。
-      if (!PEER_KEY.test(friend)) { add(totals[dir], row, price); continue; }
-      if (!friends.has(friend)) friends.set(friend, Object.fromEntries(SIDES.map(side => [side, new Map()])));
-      const side = friends.get(friend)[dir], chain = chainOf(grant);
-      if (!side.has(grant.key)) side.set(grant.key, { key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', ...chain, modelTokens: new Map(), ...zero() });
-      const line = side.get(grant.key);
-      add(line, row, price);
-      line.modelTokens.set(model, (line.modelTokens.get(model) ?? 0) + row[5] + row[6] + row[7] + row[8]);
+      // 好友项不是合法公钥：只进合计，不当成一位好友。lendingBody 给没确认的好友记空串：方向已确认、对端没确认，这样的借用不进好友表与好友数，
+      // 但留在型号下的借用格子里（`friend: ''`），消耗榜才不会把它当作自用；别的不合法的好友项只进合计。
+      const known = PEER_KEY.test(friend), chain = chainOf(grant);
+      if (!known && friend !== '') { add(totals[dir], row, price); continue; }
+      if (known) {
+        if (!friends.has(friend)) friends.set(friend, Object.fromEntries(SIDES.map(side => [side, new Map()])));
+        const side = friends.get(friend)[dir];
+        if (!side.has(grant.key)) side.set(grant.key, { key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', ...chain, modelTokens: new Map(), ...zero() });
+        const line = side.get(grant.key);
+        add(line, row, price);
+        line.modelTokens.set(model, (line.modelTokens.get(model) ?? 0) + row[5] + row[6] + row[7] + row[8]);
+        totals[dir].friends.add(friend);
+      }
       add(totals[dir], row, price);
-      totals[dir].friends.add(friend);
       if (!byModel.has(model)) byModel.set(model, new Map());
       const cells = byModel.get(model), cell = `${dir}\0${friend}\0${grant.key}`;
       if (!cells.has(cell)) cells.set(cell, { dir, friend, key: grant.key, title: grant.title ?? '', agent: grant.agent ?? '', ...chain, ...zero() });
@@ -301,18 +306,20 @@ const KEEPS = [Infinity, 32, 8, 2, 1, 0];
 const byteSize = body => Buffer.byteLength(JSON.stringify(body), 'utf8');
 const utcMonth = at => new Date(at).toISOString().slice(0, 7);
 
-const addCounts = (target, source) => { for (const field of [...COUNTS, 'turns']) target[field] += source[field]; };
+const FIELDS = [...COUNTS, 'turns'];
+const addCounts = (target, source) => { for (const field of FIELDS) target[field] += source[field]; };
 const zeroCounts = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0 });
 
 // 一块的记录体：型号只留总量最大的 keep 个，其余并进 'other'（同一整点同一角色的各项相加，Token 与回合总量不变）。型号表与行都排好序，内容一样记录就一样。
 // `detail` 为 'peers' 时再带上直接对端：`peers` 是字典序去重的对端公钥，`peerRows` 是 `[行序号, 对端序号, input, output, cacheRead, cacheWrite, 回合]`（按行序号、对端序号排序）；
-// 型号并进 'other' 时对端明细同样并进去，每行下各对端的五项之和恒等于这一行（空块给空的 peers 与 peerRows）。
-// `detail` 是 'unresolved' 或 'budget' 时不带对端，只写 `peerDetailOmitted` 说明为什么没有。
+// 没确认出对端的借用（`cell.unresolved`）逐行记在可选的 `unresolvedRows`（`[行序号, input, output, cacheRead, cacheWrite, 回合]`，按行序号排序，没有就不写这个字段）；
+// 型号并进 'other' 时对端明细与未归属明细同样并进去，每行下各对端的五项之和加上这一行的未归属项恒等于这一行（空块给空的 peers 与 peerRows）。
+// `detail` 是别的值（如 'budget'）时不带对端，只写 `peerDetailOmitted` 说明为什么没有。
 function syncBody(cells, keep, incomplete, detail) {
   const totals = new Map();
   for (const cell of cells) totals.set(cell.model, (totals.get(cell.model) ?? 0) + sum(cell));
   const kept = new Set([...totals].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, keep).map(([model]) => model));
-  const merged = new Map(), byPeer = new Map();
+  const merged = new Map(), byPeer = new Map(), byUnresolved = new Map();
   for (const cell of cells) {
     const model = kept.has(cell.model) ? cell.model : 'other', key = [cell.hour, cell.role, model].join('\0');
     const target = merged.get(key) ?? { hour: cell.hour, role: cell.role, model, ...zeroCounts() };
@@ -324,6 +331,11 @@ function syncBody(cells, keep, incomplete, detail) {
       addCounts(one, counts);
       byPeer.set(`${key}\0${peer}`, one);
     }
+    if (FIELDS.some(field => cell.unresolved[field] > 0)) {
+      const one = byUnresolved.get(key) ?? { row: target, ...zeroCounts() };
+      addCounts(one, cell.unresolved);
+      byUnresolved.set(key, one);
+    }
   }
   const models = [...new Set([...merged.values()].map(cell => cell.model))].sort();
   const list = [...merged.values()].sort((a, b) => a.hour - b.hour || a.role - b.role || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
@@ -332,19 +344,21 @@ function syncBody(cells, keep, incomplete, detail) {
     const at = new Map(list.map((cell, i) => [cell, i])), peers = [...new Set([...byPeer.values()].map(one => one.peer))].sort();
     body.peers = peers;
     body.peerRows = [...byPeer.values()].map(one => [at.get(one.row), peers.indexOf(one.peer), ...COUNTS.map(field => one[field]), one.turns]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    if (byUnresolved.size) body.unresolvedRows = [...byUnresolved.values()].map(one => [at.get(one.row), ...COUNTS.map(field => one[field]), one.turns]).sort((a, b) => a[0] - b[0]);
   } else if (detail) body.peerDetailOmitted = detail;
   return body;
 }
 
 /**
- * 这台要发给好友的借用汇总：`{ 'YYYY-MM[-1|-2|-wN]': { v: 1, models, rows, incomplete, normalized: true, peers?, peerRows?, peerDetailOmitted? } }`，记录 id 是 `<sourceId>/<键>`。
+ * 这台要发给好友的借用汇总：`{ 'YYYY-MM[-1|-2|-wN]': { v: 1, models, rows, incomplete, normalized: true, peers?, peerRows?, unresolvedRows?, peerDetailOmitted? } }`，记录 id 是 `<sourceId>/<键>`。
  * v1 的基础结构与 8 列行不变，旧版读端照常解析、不丢任何汇总（`normalized` 可选：`models` 已按 modelName 归并过一次，读回不再剥 -free／:free）；多出的字段旧版读端忽略。
  * 一行 `[整点（UTC 毫秒）, 角色 0 finalIn / 1 originOut / 2 transit, 型号序号, input, output, cacheRead, cacheWrite, 回合]`；
  * 不含授权、执行号与额度，只有按型号的数，外加直接对端：`peers` 是直接对端好友（0 借自谁、1 借给谁、2 本机直接经手给谁，不含多跳上游）的 Accord 公钥，
  * `peerRows` 是按对端拆开的同一份数（`[行序号, 对端序号, input, output, cacheRead, cacheWrite, 回合]`，行序号是 `rows` 的下标）。
- * 对端从同一次 sidesOf 与 turnItems 聚合出来：这一块里有借用对不出唯一合法的对端（byProvider 多候选指向不同好友、公钥不合法）时，整块不带对端，写 `peerDetailOmitted: 'unresolved'`（容纳得下时）。
- * 去重与型号、回合的归属同 lendingBody。每块序列化后不超过 maxBytes：先拆半月、再拆周，仍超就把小型号并成 'other'（对端明细跟着并）；
- * 拆到周、只留 'other' 带着对端明细仍超预算，这一块退回不带对端的基础汇总（型号照旧按预算留），写 `peerDetailOmitted: 'budget'`（容纳得下时）；基础汇总自己也超预算才报错。
+ * 对端从同一次 sidesOf 与 turnItems 聚合出来：对不出唯一合法对端的借用（byProvider 多候选指向不同好友、公钥不合法）不阻断整块，已确认的直接对端照常进 `peers` 与 `peerRows`，
+ * 这部分没确认的计数逐行记在可选的 `unresolvedRows`（`[行序号, input, output, cacheRead, cacheWrite, 回合]`，没有就不写）：每个行序号下各对端的五项之和加上这一行的未归属项恒等于 `rows` 里这一行。
+ * 去重与型号、回合的归属同 lendingBody。每块序列化后不超过 maxBytes：先拆半月、再拆周，仍超就把小型号并成 'other'（对端与未归属明细跟着并）；
+ * 拆到周、只留 'other' 带着对端与未归属明细仍超预算，这一块退回不带对端的基础汇总（型号照旧按预算留），写 `peerDetailOmitted: 'budget'`（容纳得下时）；基础汇总自己也超预算才报错。
  * 本机执行记录读到了（`facts` 是读到的全部）、近 32 天却没有借用时，当前 UTC 月照样给一条空记录 `rows: []`（带空的 peers 与 peerRows）：和撤回留下的 `{}`（没分享）区分开，是真实的零。
  */
 export function buildLendingSyncBodies(facts, map, { now, since = now - LENDING_DAYS * DAY_MS, complete = true, maxBytes = MAX_BODY_BYTES }) {
@@ -354,31 +368,30 @@ export function buildLendingSyncBodies(facts, map, { now, since = now - LENDING_
     if (!side || at < since) continue;
     const hour = Math.floor(at / HOUR_MS) * HOUR_MS;
     for (const item of turnItems(fact.usage)) {
-      const key = [hour, side.dir, item.model].join('\0'), target = cells.get(key) ?? { hour, role: side.dir, model: item.model, ...zeroCounts(), peers: new Map(), unresolved: false };
+      const key = [hour, side.dir, item.model].join('\0'), target = cells.get(key) ?? { hour, role: side.dir, model: item.model, ...zeroCounts(), peers: new Map(), unresolved: zeroCounts() };
       addCounts(target, item);
       if (side.peer) {
         const one = target.peers.get(side.peer) ?? zeroCounts();
         addCounts(one, item);
         target.peers.set(side.peer, one);
-      } else target.unresolved = true;
+      } else addCounts(target.unresolved, item);
       cells.set(key, target);
     }
   }
-  const unresolved = chunk => chunk.some(cell => cell.unresolved);
   // 一块定稿：能带对端明细就带，放不下（拆到周、型号并到只剩 other 也超）退回基础汇总，基础汇总自己也超预算才报错。
   const fit = chunk => {
-    if (!unresolved(chunk)) for (const keep of KEEPS) { const body = syncBody(chunk, keep, !complete, 'peers'); if (byteSize(body) <= maxBytes) return body; }
+    for (const keep of KEEPS) { const body = syncBody(chunk, keep, !complete, 'peers'); if (byteSize(body) <= maxBytes) return body; }
     let body;
     for (const keep of KEEPS) { body = syncBody(chunk, keep, !complete); if (byteSize(body) <= maxBytes) break; }
     if (byteSize(body) > maxBytes) throw new Error(`借用记录体即使合成 other 也有 ${byteSize(body)} 字节，超过 ${maxBytes} 字节的预算`);
-    const marked = { ...body, peerDetailOmitted: unresolved(chunk) ? 'unresolved' : 'budget' };
+    const marked = { ...body, peerDetailOmitted: 'budget' };
     return byteSize(marked) <= maxBytes ? marked : body;
   };
   const months = Map.groupBy(cells.values(), cell => utcMonth(cell.hour)), bodies = {};
   for (const [month, monthCells] of months) {
     for (let level = 0; level < MONTH_PARTS.length; level++) {
       const chunks = Map.groupBy(monthCells, cell => MONTH_PARTS[level](new Date(cell.hour).getUTCDate()));
-      if (level < MONTH_PARTS.length - 1 && [...chunks.values()].some(chunk => byteSize(syncBody(chunk, Infinity, !complete, unresolved(chunk) ? undefined : 'peers')) > maxBytes)) continue;
+      if (level < MONTH_PARTS.length - 1 && [...chunks.values()].some(chunk => byteSize(syncBody(chunk, Infinity, !complete, 'peers')) > maxBytes)) continue;
       for (const [suffix, chunk] of chunks) bodies[`${month}${suffix}`] = fit(chunk);
       break;
     }

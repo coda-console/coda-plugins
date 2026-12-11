@@ -570,7 +570,7 @@ test('昵称节点只认字符串形式的合法公钥：合法公钥套样式�
 
 
 // ——— 三榜与借用 ———
-const { lendingBody, lendingMap, lendingParts } = await import('../../../plugins/token-board/lib/lending.mjs');
+const { buildLendingSyncBodies, lendingBody, lendingMap, lendingParts } = await import('../../../plugins/token-board/lib/lending.mjs');
 const RUNTIME = 'b0000000-0000-4000-8000-000000000001', MINE = 'c0000000-0000-4000-8000-000000000002';
 const E = `ed25519:${'e'.repeat(64)}`, UNKNOWN = `ed25519:${'9'.repeat(64)}`;
 let lendingCount = 0;
@@ -1345,21 +1345,25 @@ test('页面上不再有「来源未分享」，也不再有对「分享开关�
   }
 });
 
-test('同一运行时有两位不同好友的候选、借用轮次又没有授权号：不把排第一的候选当成借自谁；「我」卡片不列这笔、也不扣 Agent，好友行的本地确认不含它；总量与「部分归属未确认」写明', async t => {
+test('同一运行时有两位不同好友的候选、借用轮次又没有授权号：不把排第一的候选当成借自谁；「我」卡片把这笔标「借入（对端未确认）」、从 Agent 里扣掉不当自用，好友行的本地确认不含它；总量与「部分归属未确认」写明', async t => {
   // 我借的 Claude：同一个运行时上 B 的两条授权（a）与 C 的授权（b）；这一轮执行记录还没拿到授权号，认不出是 B 还是 C。
   const lending = lendingEntry({ lent: [grantG1()], borrowed: [borrowA(), borrowA({ authorizationId: 'b', friend: C, title: 'Second' })] },
     [fact(RUNTIME, null, { asked: 'opus', input: 300 }), fact(MINE, 'g-1', { asked: 'opus', input: 30 })]);
   const { page } = await open(t, lendFriends(lending, mirrorLending(X, B, 'phone', [lrow(0, 80, 2), lrow(1, 150)])));
-  // 消耗榜「我」卡片：Agent 一节原样（没有拆出「借自 X」），也没有单列的「其中已确认借入」。
+  // 消耗榜「我」卡片：这笔已知是借入，只是对端没确认：从 Agent 行扣出来，余量是「自用」；借入行写「借入（对端未确认）」，不显示成任何好友。
   headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
-  assert.ok(!page.all(n => n.attrs.class === 'models')[0].textContent.includes('借自'), '没有借自谁');
-  assert.deepEqual(sectOf(page, page.root, 'Agent').map(line => line.split(' · ')[0]), ['claude1.00K']);
-  assert.equal(sectOf(page, page.root, '其中已确认借入'), undefined);
-  // 乞讨榜「我」卡片：借入总量 300 照旧，型号下不列借自谁，写明原因。
+  const mine = sectOf(page, page.root, 'Agent');
+  assert.equal(mine.length, 2, mine.join('|'));
+  assert.ok(mine[0].startsWith('claude自用700 · '), mine[0]);
+  assert.ok(mine[1].includes('借入（对端未确认）') && mine[1].includes('300 · ') && !mine[1].includes('借自'), mine[1]);
+  assert.equal(sectOf(page, page.root, '其中已确认借入'), undefined, '对得齐就没有单列的一节');
+  // 乞讨榜「我」卡片：借入总量 300 照旧；这笔单列成「借入（对端未确认）」，不写成某位好友，也写明原因。
   switchTo(page, '乞讨');
   assert.equal(page.all(n => n.attrs?.class === 'card')[0].children[0].textContent, '300Token');
   headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
-  assert.equal(sectOf(page, page.root, '借自谁'), undefined);
+  const begged = sectOf(page, page.root, '借自谁');
+  assert.equal(begged.length, 1);
+  assert.ok(begged[0].includes('借入（对端未确认）') && begged[0].includes('300 · ') && !begged[0].includes('好友'), begged[0]);
   assert.deepEqual(texts(page, 'lend-sum secondary num'), ['部分归属未确认']);
   // 慈善榜 B 那一行：本机确认的「借自 B」只有认得出的，没有这一笔（它不被算成 B 借给我的）；旧版好友没有对端明细，只写原因。
   const friend = await open(t, lendFriends(lending, mirrorLending(X, B, 'phone', [lrow(1, 150)])));
@@ -1370,6 +1374,113 @@ test('同一运行时有两位不同好友的候选、借用轮次又没有授�
   const confirmed = await open(t, lendFriends(known, mirrorLending(X, B, 'phone', [lrow(1, 150)])));
   openFriend(confirmed.page, '慈善');
   assert.deepEqual(texts(confirmed.page, 'lend-sum secondary num'), ['版本较旧，未含对端明细 · 本地确认借给我 300']);
+});
+
+test('好友发来的真实发布体里同一型号既有已确认对端又有未归属部分：好友行照常列出已确认的借自 C、另写「另有 300 对端未确认」，不丢已确认对端也不伪造对端；同块完全确认的型号保持完整', async t => {
+  // B 这天借入：opus 200 借自 C（确认）+ 300 候选指向 C、D 两位好友认不出（未确认），gpt-5 7 借自 C（确认）。
+  const link = (authorizationId, friend) => ({ providerId: RUNTIME, authorizationId, friend, agent: 'claude', title: authorizationId });
+  const linked = lendingMap([{ status: { lent: [], borrowed: [link('a', C), link('b', D)] } }]);
+  const run = (authorizationId, usage) => ({ ...fact(RUNTIME, authorizationId, usage), startedAt: DAY + HOUR, endedAt: DAY + HOUR + 1 });
+  const body = buildLendingSyncBodies([run('a', { asked: 'opus', input: 200 }), run(null, { asked: 'opus', input: 300 }), run('a', { asked: 'gpt-5', input: 7 })], linked, { now: NOW })['2026-11'];
+  assert.deepEqual([body.models, body.rows.map(row => row[3]), body.peers, body.unresolvedRows], [['gpt-5', 'opus'], [7, 500], [C], [[1, 300, 0, 0, 0, 1]]], '旧 8 列 rows 里 opus 是 500；opus 那一行另记未归属 300');
+  const sections = page => page.all(n => n.attrs?.class === 'sect' && n.children[0].textContent === '借自谁').map(n => n.children[1].children.map(li => li.textContent));
+  // 消耗榜好友行：其中借入 500，已确认的借自 C 200 照列，另有 300 对端未确认。
+  const usage = await open(t, friendsOf(sharedBy(body)));
+  openFriend(usage.page);
+  assert.deepEqual(texts(usage.page, 'lend-sum secondary num'), ['其中借入 500 · 另有 300 对端未确认']);
+  assert.deepEqual(sections(usage.page), [[`借自 ${titleOf(C)}200 · ≈ $0.20 · 1 回合`]]);
+  assert.ok(!usage.page.text().includes('部分归属未确认') && !usage.page.text().includes('版本较旧'), '不套用整块的笼统提示');
+  // 乞讨榜好友行：opus 同样；同块完全确认的 gpt-5 展开后没有任何提示，对端完整。
+  const begging = await open(t, friendsOf(sharedBy(body)));
+  const opened = openFriend(begging.page, '乞讨');
+  assert.deepEqual(texts(begging.page, 'lend-sum secondary num'), ['另有 300 对端未确认']);
+  headOf(begging.page, 'gpt-5', opened).fire('click');
+  assert.deepEqual(sections(begging.page), [[`借自 ${titleOf(C)}200 · ≈ $0.20 · 1 回合`], [`借自 ${titleOf(C)}7 · ≈ <$0.01 · 1 回合`]]);
+  assert.deepEqual(texts(begging.page, 'lend-sum secondary num'), ['另有 300 对端未确认'], 'gpt-5 保持完整确认：没有提示');
+});
+
+test('好友的有效未归属块和另一个来源的降级块并存：「另有 N 对端未确认」与降级原因各写各的，已确认对端照列，坏块、旧版、超预算都不盖住已校验的未归属数量', async t => {
+  // phone 块有效：opus 借入 500（C 200 + 300 没确认）；tablet 块是同一位好友另一个来源的 opus 借入 40。
+  const link = (authorizationId, friend) => ({ providerId: RUNTIME, authorizationId, friend, agent: 'claude', title: authorizationId });
+  const linked = lendingMap([{ status: { lent: [], borrowed: [link('a', C), link('b', D)] } }]);
+  const run = (authorizationId, usage) => ({ ...fact(RUNTIME, authorizationId, usage), startedAt: DAY + HOUR, endedAt: DAY + HOUR + 1 });
+  const valid = buildLendingSyncBodies([run('a', { asked: 'opus', input: 200 }), run(null, { asked: 'opus', input: 300 })], linked, { now: NOW })['2026-11'];
+  assert.deepEqual([valid.peers, valid.unresolvedRows], [[C], [[0, 300, 0, 0, 0, 1]]]);
+  const slow = [lrow(0, 40, 1)], line = `借自 ${titleOf(C)}200 · ≈ $0.20 · 1 回合`;
+  const cases = [
+    ['坏块', { ...lendingBodyOf(slow), peers: 'x', peerRows: [] }, '另有 300 对端未确认 · 对端明细无法识别，已忽略'],
+    ['旧版块', lendingBodyOf(slow), '另有 300 对端未确认 · 部分记录版本较旧，仅展示已知对端'],
+    ['超预算块', { ...lendingBodyOf(slow), peerDetailOmitted: 'budget' }, '另有 300 对端未确认 · 明细超预算已省略'],
+  ];
+  for (const [label, body, note] of cases) {
+    const usage = await open(t, friendsOf(sharedBy(valid), sharedBy(body, B, 'tablet')));
+    openFriend(usage.page);
+    assert.deepEqual(texts(usage.page, 'lend-sum secondary num'), [`其中借入 540 · ${note}`], label);
+    assert.deepEqual(lines(usage.page, detailOf(usage.page), '借自谁'), [line], `${label}：已确认的借自 C 照列`);
+    const begging = await open(t, friendsOf(sharedBy(valid), sharedBy(body, B, 'tablet')));
+    openFriend(begging.page, '乞讨');
+    assert.deepEqual(texts(begging.page, 'lend-sum secondary num'), [note], label);
+  }
+});
+
+test('消耗榜·「我」卡片的混合借入：同一 Agent、型号消耗 1000 里 200 确认借自 B、300 已知借入但对端没确认——对得齐时写 500「自用」、「借自 B」200、「借入（对端未确认）」300；对不齐时余量标「未分解」、绝不标「自用」，未确认的 300 不计入任何好友的本地确认', async t => {
+  const status = { lent: [], borrowed: [borrowA(), borrowA({ authorizationId: 'b', friend: C, title: 'Second' })] };
+  const lending = lendingEntry(status, [fact(RUNTIME, 'a', { asked: 'opus', input: 200 }), fact(RUNTIME, null, { asked: 'opus', input: 300 })]);
+  const used = (input, ...rest) => [stateOf(X, { author: A, friends: [B, C, D, E], lastSyncAt: DAY + HOUR }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [{ ...bucket(DAY + 1000, input), turns: 2, reportedTurns: 2 }] }),
+    mirrorToday(X, B, 'phone', [bucket(DAY + 3000, 50)]), mirrorToday(X, C, 'tab', [bucket(DAY + 3000, 10)]), ...rest];   // 这个 Agent 的 opus 记两个回合：两笔借入各占一个
+  // 对得齐：两笔都从 Agent 行里扣掉，余量才是真正的自用。
+  const { page } = await open(t, used(1000, lending, mirrorLending(X, B, 'phone', [lrow(1, 150)])));
+  headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  const agent = sectOf(page, page.root, 'Agent');
+  assert.equal(agent.length, 3, agent.join('|'));
+  assert.ok(agent[0].startsWith('claude自用500 · '), agent[0]);
+  assert.ok(agent[1].includes('借入（对端未确认）') && agent[1].includes('300 · ') && !agent[1].includes('借自'), agent[1]);   // 同一 Agent 下按 Token 从大到小
+  assert.ok(agent[2].includes(`借自 ${titleOf(B)}`) && agent[2].includes('200 · ') && !agent[2].includes('对端未确认'), agent[2]);
+  assert.equal(sectOf(page, page.root, '其中已确认借入'), undefined);
+  // 好友 B 的慈善榜行：本地确认借给我的只有确认的 200，未确认的 300 不在里面。
+  const friend = await open(t, used(1000, lending, mirrorLending(X, B, 'phone', [lrow(1, 150)])));
+  openFriend(friend.page, '慈善');
+  assert.deepEqual(texts(friend.page, 'lend-sum secondary num'), ['版本较旧，未含对端明细 · 本地确认借给我 200']);
+  // 对不齐：Agent 只有 400，先扣掉较大的未确认 300，剩 100 不够扣确认的 200：余量「未分解」，确认的 200 单列；任何一处都没有「自用」。
+  const small = await open(t, used(400, lending));
+  headOf(small.page, 'opus', small.page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  const rest = sectOf(small.page, small.page.root, 'Agent');
+  assert.equal(rest.length, 2, rest.join('|'));
+  assert.ok(rest[0].startsWith('claude未分解100 · '), rest[0]);
+  assert.ok(rest[1].includes('借入（对端未确认）') && rest[1].includes('300 · '), rest[1]);
+  const extra = sectOf(small.page, small.page.root, '其中已确认借入');
+  assert.equal(extra.length, 1);
+  assert.ok(extra[0].includes(`借自 ${titleOf(B)}`) && extra[0].includes('200 · '), extra[0]);
+  assert.ok(!small.page.text().includes('自用'), '对不齐时没有「自用」');
+  // 未确认的借入对不上任何 Agent 行（Agent 一节里没有它）：落进「其中已确认借入」写「借入（对端未确认）」，Agent 余量不称「自用」。
+  const stray = lendingEntry({ lent: [], borrowed: [borrowA({ agent: 'gemini' }), borrowA({ authorizationId: 'b', friend: C, agent: 'gemini' })] }, [fact(RUNTIME, null, { asked: 'opus', input: 300 })]);
+  const loose = await open(t, lendFriends(stray));
+  headOf(loose.page, 'opus', loose.page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  assert.deepEqual(sectOf(loose.page, loose.page.root, 'Agent').map(line => line.split(' · ')[0]), ['claude1.00K']);
+  const looseRest = sectOf(loose.page, loose.page.root, '其中已确认借入');
+  assert.equal(looseRest.length, 1);
+  assert.ok(looseRest[0].includes('借入（对端未确认）') && looseRest[0].includes('300 · '), looseRest[0]);
+});
+
+test('慈善榜、乞讨榜、经手转借的「我」卡片：对端没确认的格子写「借出（对端未确认）」「借入（对端未确认）」「经手（对端未确认）」，不显示成「好友」也不露空的名字', async t => {
+  // 授权里的好友不是合法公钥：方向已确认（借出、经手、借入），对端认不出。
+  const odd = lendingEntry({ lent: [grantG1({ friend: 'not-a-key' }), grantG1({ authorizationId: 'pkt', friend: 'not-a-key', title: '中转', role: 'transit', quota: undefined })], borrowed: [borrowA({ friend: 'not-a-key' })] },
+    [fact(MINE, 'g-1', { asked: 'opus', input: 30 }), fact(MINE, 'pkt', { asked: 'opus', input: 9 }), fact(RUNTIME, 'a', { asked: 'opus', input: 20 })]);
+  const { page } = await open(t, lendFriends(odd, mirrorLending(X, B, 'phone', [lrow(1, 5)])));
+  switchTo(page, '慈善');
+  headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  const gave = sectOf(page, page.root, '借给谁');
+  assert.equal(gave.length, 1);
+  assert.ok(gave[0].includes('借出（对端未确认）') && gave[0].includes('30 · ') && !gave[0].includes('借给'), gave[0]);
+  page.all(n => n.attrs?.class === 'transit-head')[0].fire('click');
+  const list = page.all(n => n.attrs?.class === 'items transit-list')[0];
+  assert.ok(list.textContent.includes('经手（对端未确认）') && list.textContent.includes('9 · '), list.textContent);
+  switchTo(page, '乞讨');
+  headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  const begged = sectOf(page, page.root, '借自谁');
+  assert.equal(begged.length, 1);
+  assert.ok(begged[0].includes('借入（对端未确认）') && begged[0].includes('20 · ') && !begged[0].includes('借自'), begged[0]);
+  assert.ok(!page.text().includes('好友 ') && !page.text().includes('undefined'));
 });
 
 test('消耗榜·接口名放宽后：请求来源的接口名清掉控制符与双向控制符；型号行与应用行的展开键不因名字里的分隔符碰撞', async t => {

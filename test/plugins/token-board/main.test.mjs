@@ -2145,10 +2145,14 @@ test('协议：coda/token-lending 的记录体 v1 与消耗记录互斥；lendin
   assert.equal(problem(extended({ peers: [], peerRows: [] })), null);
   assert.equal(problem(extended({ peerDetailOmitted: 'budget' })), null);
   assert.equal(problem(extended({ peerDetailOmitted: 'unresolved' })), null);
-  for (const bad of [{ peers: ['x'] }, { peers: [PEER, PEER] }, { peerRows: [[0, 0, 1, 2, 3, 4]] }, { peerRows: [[0, 0, 1, 2, 3, 4, -5]] }, { peerDetailOmitted: 'other' }]) assert.notEqual(problem(extended(bad)), null, JSON.stringify(bad));
+  // 逐行未归属：unresolvedRows 每项 6 个非负整数 [行序号, input, output, cacheRead, cacheWrite, 回合]。
+  assert.equal(problem(extended({ normalized: true, peers: [PEER], peerRows: [[0, 0, 1, 2, 3, 4, 5]], unresolvedRows: [[0, 1, 2, 3, 4, 5]] })), null);
+  assert.equal(problem(extended({ peers: [], peerRows: [], unresolvedRows: [] })), null);
+  for (const bad of [{ peers: ['x'] }, { peers: [PEER, PEER] }, { peerRows: [[0, 0, 1, 2, 3, 4]] }, { peerRows: [[0, 0, 1, 2, 3, 4, -5]] }, { peerDetailOmitted: 'other' },
+    { unresolvedRows: [[0, 1, 2, 3, 4]] }, { unresolvedRows: [[0, 1, 2, 3, 4, 5, 6]] }, { unresolvedRows: [[0, 1, 2, 3, 4, -5]] }, { unresolvedRows: [[0, 1, 2, 3, 4, 5.5]] }, { unresolvedRows: 'x' }]) assert.notEqual(problem(extended(bad)), null, JSON.stringify(bad));
   const description = PROTOCOL.spec.oneOf.find(one => one.title === '借用汇总').description;
   assert.match(description, /不含授权号、执行号与额度/);
-  assert.match(description, /peers.*peerRows.*peerDetailOmitted: budget/);
+  assert.match(description, /peers.*peerRows.*unresolvedRows.*peerDetailOmitted: budget/);
 });
 
 // ——— 借用读取的两份本地投影 ———
