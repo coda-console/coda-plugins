@@ -12,11 +12,11 @@ process.on('exit', () => { for (const pid of groups) try { process.kill(-pid, 'S
 
 export class AgentProcess {
   // `onMessage(message)`：Agent 发来的每条请求和通知，按序。`onNoise(line, why)`：Coda 会丢掉的行。
-  constructor({ command, cwd, env, onMessage = () => {}, onNoise = () => {} }) {
+  constructor({ command, cwd, env, onMessage = () => {}, onNoise = () => {}, start = spawn }) {
     this.generation = randomBytes(3).toString('hex'); this.next = 0; this.pending = new Map(); this.stderr = '';
-    this.child = spawn('/bin/sh', ['-c', command], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    this.child = start('/bin/sh', ['-c', command], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const pid = this.child.pid;
-    if (pid) groups.add(pid);
+    if (pid && start === spawn) groups.add(pid);
     this.child.stdin.on('error', () => {});
     this.child.stderr.on('data', chunk => { this.stderr = (this.stderr + chunk).slice(-STDERR_TAIL); });
     this.exit = null;

@@ -38,7 +38,7 @@ echo '== 既有静态门禁'
 node scripts/check-plugins.mjs
 node scripts/check-versions.mjs origin/main
 coda plugin check plugins/memory
-coda plugin check plugins/memory --module
+node scripts/check-plugin-runtime.mjs plugins/memory --module
 
 echo '== 并发用例连续 25 次'
 for i in $(seq 25); do
