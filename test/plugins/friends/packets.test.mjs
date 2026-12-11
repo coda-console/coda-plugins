@@ -1000,3 +1000,20 @@ test('a requestId with an explicit packetId that was already issued is recorded 
   assert.equal(h.signs.length, 1);
   assert.deepEqual((await h.packets.self['packets.lookup']({ requestId: 'req-q' })).outcome, recorded);
 });
+
+test('an issue with a requestId, accepted and held at its gate before anything is signed or stored, is pending in packets.lookup and not-found in agents.lookup; released, it lands and lookup finds it', async t => {
+  const h = await setup(t);
+  let release, held = false;
+  const gate = new Promise(resolve => { release = resolve; }), get = h.coda.get;
+  h.coda.get = async ref => { if (ref.kind === USAGE) { held = true; await gate; } return get(ref); };
+  const issuing = issue(h, { requestId: 'req-early' });
+  for (let i = 0; !held && i < 400; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(held, 'the issue is held at the settlement gate');
+  assert.equal(h.packetStore.requestRecord('req-early'), null, 'nothing is stored yet');
+  assert.deepEqual(await h.packets.self['packets.lookup']({ requestId: 'req-early' }), { status: 'pending' });
+  assert.deepEqual(await h.lending.self['agents.lookup']({ requestId: 'req-early' }), { status: 'not-found' }, 'agents.lookup does not claim a packets.issue write');
+  assert.deepEqual(h.signs, []);
+  release();
+  const issued = await issuing;
+  assert.deepEqual(await h.packets.self['packets.lookup']({ requestId: 'req-early' }), { status: 'found', operation: 'packets.issue', outcome: issued });
+});

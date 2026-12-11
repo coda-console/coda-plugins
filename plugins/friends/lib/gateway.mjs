@@ -367,23 +367,26 @@ export function createGateway(coda, dir) {
   }
 
   // ---- 好友读会话的授权（friends/session-read，见 session-read.mjs）----
-  // 只给好友插件自己的会话授权模块用：机器钥匙直签（signer: "machine"，作者即本机机器钥匙，expectAuthor 锁它），不看证书、不进待发队列。
+  // 只给好友插件自己的会话授权模块用：机器钥匙直签（signer: "machine"，作者即本机机器钥匙），不看证书、不进待发队列。
+  // `expectAuthor` 是调用方记在意图里的签发机器钥匙：发布前先与本机此刻的机器钥匙核对，不符当场失败（invalid_state），不用新钥匙发；
+  // 符合再作为 expectAuthor 传给 coda/accord@1.publish。
   // 受众：签发时恰是一位好友的公钥；撤销时为空。签不了（读不出机器钥匙）当场失败（invalid_state），什么也不发。
-  async function signSessionRead({ id, body, audience } = {}) {
+  async function signSessionRead({ id, body, audience, expectAuthor } = {}) {
     if (!Array.isArray(audience) || audience.length !== 1 || !isAuthor(audience[0])) throw invalid('audience 须恰好是一位好友的公钥');
-    return publishSessionRead({ id, body, audience });
+    return publishSessionRead({ id, body, audience, expectAuthor });
   }
-  async function retractSessionRead({ id, body } = {}) {
-    return publishSessionRead({ id, body, audience: [] });
+  async function retractSessionRead({ id, body, expectAuthor } = {}) {
+    return publishSessionRead({ id, body, audience: [], expectAuthor });
   }
-  async function publishSessionRead({ id, body, audience }) {
+  async function publishSessionRead({ id, body, audience, expectAuthor }) {
     live();
     checkId(id);
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('body 须是对象');
     if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw invalid(`body 最多 ${MAX_BODY_BYTES} 字节`);
     const { author, canSign, signer } = await signingAs(KIND_SESSION_READ);
     if (!canSign) throw coda.error('invalid_state', '读不出本机的机器钥匙，好友读的授权没有发出', { effects: 'none' });
-    return coda.call(ACCORD, 'publish', { kind: KIND_SESSION_READ, id, body, audience, signer, expectAuthor: author });
+    if (author !== expectAuthor) throw coda.error('invalid_state', '本机的机器钥匙不是这份授权的签发钥匙，好友读的授权没有发出', { effects: 'none' });
+    return coda.call(ACCORD, 'publish', { kind: KIND_SESSION_READ, id, body, audience, signer, expectAuthor });
   }
 
   const protocolHandlers = { friends, records, publish, retract, outbox };

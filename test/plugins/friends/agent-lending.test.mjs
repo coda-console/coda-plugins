@@ -13,6 +13,7 @@ import { test } from 'node:test';
 import { readFrames } from '@coda-console/protocol/frames';
 import { AGENT, BRIDGE, BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
+import { createHolder } from '../../../plugins/friends/lib/rpc-holder.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 import { requestOf } from '../../../plugins/friends/lib/request-log.mjs';
@@ -1675,4 +1676,43 @@ test('agents.list keeps the grants it could read and names the holder that was o
   assert.deepEqual(listed.memberErrors, [{ holder: 'remote-owner', code: 'peer_offline' }]);
   assert.deepEqual(await h.self['agents.lookup']({ requestId: 'r', holder: 'remote-owner' }), { status: 'not-found' });
   assert.deepEqual(asked.at(-1), ['remote-bridge', 'lookup-request', { requestId: 'r' }]);
+});
+
+test('an agent grant with a requestId, accepted and held in its checks before anything is on disk, is pending in agents.lookup and not-found in grants.lookup of the shared request table; released, it lands and lookup finds it', async t => {
+  const h = await setup(t);
+  const holder = createHolder(h.coda, { store: h.store });
+  let release, held = false;
+  const gate = new Promise(resolve => { release = resolve; }), get = h.coda.get;
+  h.coda.get = async ref => { if (ref.kind === AGENT) { held = true; await gate; } return get(ref); };
+  const granting = h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, requestId: 'req-early', ...HOLD });
+  await until(() => held, '授出挂在落盘前读 Agent 记录的校验里');
+  assert.equal(await h.store.lookupRequest('req-early'), null, 'nothing is on disk yet');
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-early' }), { status: 'pending' });
+  assert.deepEqual(await holder.self['grants.lookup']({ requestId: 'req-early' }), { status: 'not-found' }, 'grants.lookup does not claim an agents.* write');
+  release();
+  const granted = await granting;
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-early' }), { status: 'found', operation: 'agents.grant', outcome: granted });
+});
+
+test('through gateway B, a write forwarded to holder A and not answered yet is pending in agents.lookup for A while A still says not-found, but not for holder C under the same requestId; the same requestId to C is still a conflict; answered, lookup gives A\'s answer', async t => {
+  const h = await setup(t, { records: [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: {} },
+    { kind: BRIDGE, id: 'bridge-c', owner: 'mac-c', plugin: 'friends', spec: { author: key('8') }, status: {} }] });
+  let release, onA = null;
+  const gate = new Promise(resolve => { release = resolve; }), call = h.coda.call, query = h.coda.query;
+  h.coda.call = async (ref, operation, input) => {
+    if (ref.kind !== BRIDGE) return call(ref, operation, input);
+    await gate;
+    onA = { grant: input.grant, subject: input.subject, agent: input.agent, holder: 'mac-a', status: 'available' };
+    return onA;
+  };
+  h.coda.query = async (ref, operation, input) => (ref.kind !== BRIDGE ? query(ref, operation, input)
+    : ref.id === 'bridge-a' && onA ? { status: 'found', operation: 'agents.grant', outcome: onA } : { status: 'not-found' });
+  const granting = h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, holder: 'mac-a', requestId: 'req-f' });
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-f', holder: 'mac-c' }), { status: 'not-found' }, 'C has not got it and nothing was sent to C');
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-f', holder: 'mac-a' }), { status: 'pending' });
+  await assert.rejects(h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, holder: 'mac-c', requestId: 'req-f' }), { code: 'conflict' });
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-g', holder: 'mac-a' }), { status: 'not-found' });
+  release();
+  const granted = await granting;
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-f', holder: 'mac-a' }), { status: 'found', operation: 'agents.grant', outcome: granted });
 });

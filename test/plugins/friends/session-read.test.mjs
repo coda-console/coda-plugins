@@ -8,6 +8,8 @@ import { test } from 'node:test';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_SESSION_READ, createSessionRead } from '../../../plugins/friends/lib/session-read.mjs';
 import { checkKind } from '../../../plugins/friends/lib/outbox.mjs';
+import { createHolder } from '../../../plugins/friends/lib/rpc-holder.mjs';
+import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const ACCORD = 'coda/accord@1';
@@ -26,8 +28,9 @@ const ID = '11111111-1111-4111-8111-111111111111';
 const viaGateway = (coda, name, input) => Promise.resolve().then(() => coda.handlers[name](input));
 const fail = (code, message, effects = 'none') => Object.assign(new Error(message), { code, effects });
 
-// 替身 Accord：`records` 按 kind/author/id 过滤，受众只在 includeAudience 时给；`publish` 只许机器钥匙直签（signer "machine"、expectAuthor MK），
+// 替身 Accord：`records` 按 kind/author/id 过滤，受众只在 includeAudience 时给；`publish` 只许机器钥匙直签（signer "machine"、expectAuthor 是此刻的机器钥匙），
 // 受众为空是撤回，记录保留一条空受众的墓碑（查找要看得见）。`local` 记录只替身本机会话，`plain` 是别人的会话。
+// 换机器钥匙：`certificate` 给成对象、`machine` 给新钥匙（绑了个人身份时机器钥匙在 certificate.key），之后以新钥匙署名。
 function fakeCoda({ friends = FRIENDS, certificate = null, machine = MK } = {}) {
   const fake = { friends, certificate, machine, records: [], calls: [], locals: new Map(), handlers: {} };
   const accord = () => ({ kind: ACCORD, id: 'local', local: true, spec: { author: MK }, status: { friends: structuredClone(fake.friends), certificate: fake.certificate === null ? null : { ...fake.certificate, key: fake.machine } } });
@@ -47,13 +50,13 @@ function fakeCoda({ friends = FRIENDS, certificate = null, machine = MK } = {}) 
       assert.deepEqual([ref.kind, operation], [ACCORD, 'publish']);
       assert.equal(input.kind, KIND_SESSION_READ, '只许发 friends/session-read');
       assert.equal(input.signer, 'machine');
-      assert.equal(input.expectAuthor, machine);
+      assert.equal(input.expectAuthor, fake.machine);
       fake.calls.push(structuredClone(input));
-      const at = fake.records.findIndex(r => r.author === machine && r.kind === input.kind && r.id === input.id);
+      const at = fake.records.findIndex(r => r.author === fake.machine && r.kind === input.kind && r.id === input.id);
       const version = at < 0 ? 1 : fake.records[at].version + 1;
       if (at >= 0) fake.records.splice(at, 1);
-      fake.records.push({ author: machine, kind: input.kind, id: input.id, version, body: structuredClone(input.body), audience: [...input.audience], local: true });
-      return { author: machine, kind: input.kind, id: input.id, version };
+      fake.records.push({ author: fake.machine, kind: input.kind, id: input.id, version, body: structuredClone(input.body), audience: [...input.audience], local: true });
+      return { author: fake.machine, kind: input.kind, id: input.id, version };
     },
     put: async () => ({}),
     watch: async () => ({ dispose() {} }),
@@ -359,4 +362,102 @@ test('请求号：补发时目标已改名、发出去后记完成前中断的�
     const found = await t.again().lookup({ requestId: 'req-n' });
     assert.deepEqual([found.status, found.outcome.target.title], ['found', '改过的名字']);
   } finally { await chmod(t.dir, 0o700); await t.cleanup(); }
+});
+
+test('请求号：受理后挂在首次落盘前的第一步（读本机身份）时，同号 lookup 给 pending，别的入口（grants.lookup）查无，同号异操作仍报 conflict；放开后授出，lookup 给 found', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    let release, held = false;
+    const gate = new Promise(resolve => { release = resolve; }), get = t.coda.get;
+    t.coda.get = async ref => { if (ref.kind === ACCORD) { held = true; await gate; } return get(ref); };
+    const granting = t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-early' });
+    for (let i = 0; !held && i < 400; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.ok(held, 'the grant is held reading this machine\'s identity');
+    await assert.rejects(readFile(join(t.dir, 'session-requests.json')), { code: 'ENOENT' }, 'nothing is on disk yet');
+    assert.deepEqual(await t.sessions.lookup({ requestId: 'req-early' }), { status: 'pending' });
+    const holder = createHolder(t.coda, { store: createRpcStore(t.dir) });
+    assert.deepEqual(await holder.self['grants.lookup']({ requestId: 'req-early' }), { status: 'not-found' }, 'another entry does not claim it');
+    await rejects(t.sessions.revoke({ id: ID, requestId: 'req-early' }), 'conflict');
+    release();
+    const granted = await granting;
+    assert.deepEqual(await t.sessions.lookup({ requestId: 'req-early' }), { status: 'found', operation: 'sessions.grant', outcome: granted });
+    assert.equal(t.coda.calls.length, 1);
+  } finally { await t.cleanup(); }
+});
+
+const NEW_MK = key('f');
+const rotate = coda => Object.assign(coda, { certificate: {}, machine: NEW_MK });
+
+test('请求号：撤销意图落盘后机器钥匙换了，发布窗口里与同号重试时网关都按意图里的签发者拒发（invalid_state），不拿新钥匙发撤回，账仍是意图、不记成已撤', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD });
+    const calls = t.coda.calls.length;
+    await rejects(hooked(t, { before: async () => { rotate(t.coda); } }).revoke({ id: granted.id, requestId: 'rev-k' }), 'invalid_state');
+    const intent = await intentOf(t.dir, 'rev-k');
+    assert.deepEqual([intent.status, intent.intent.issuer], ['pending', MK]);
+    await rejects(t.again().revoke({ id: granted.id, requestId: 'rev-k' }), 'invalid_state');
+    assert.equal(t.coda.calls.length, calls, 'nothing published');
+    assert.equal(t.coda.records.some(record => record.author === NEW_MK), false, 'no record under the new key');
+    assert.equal((await intentOf(t.dir, 'rev-k')).status, 'pending', 'not recorded as revoked');
+    assert.notEqual((await t.again().lookup({ requestId: 'rev-k' })).status, 'found');
+    assert.equal((await t.again().find(granted.id, MK)).state, 'active', 'the grant under the old key still stands');
+  } finally { await t.cleanup(); }
+});
+
+test('请求号：授予意图记下后机器钥匙换了，首次发布与续发（重新校验过了、发布前换的）都被网关按意图里的签发者拒发，什么也不签；换回原钥匙后用同一个 ID 授出', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const input = { friend: F1, target: THREAD, requestId: 'req-k' };
+    await rejects(hooked(t, { before: async () => { rotate(t.coda); } }).grant(input), 'invalid_state');
+    const intent = await intentOf(t.dir, 'req-k');
+    assert.deepEqual([intent.status, intent.intent.issuer], ['pending', MK]);
+    Object.assign(t.coda, { certificate: null, machine: MK });
+    await rejects(hooked(t, { before: async () => { rotate(t.coda); } }).grant(input), 'invalid_state');
+    assert.deepEqual(t.coda.calls, [], 'nothing signed');
+    assert.equal((await intentOf(t.dir, 'req-k')).status, 'pending', 'not recorded as granted');
+    Object.assign(t.coda, { certificate: null, machine: MK });
+    assert.equal((await t.again().grant(input)).id, intent.intent.id);
+    assert.equal(t.coda.calls.length, 1);
+  } finally { await t.cleanup(); }
+});
+
+test('请求号：旧钥匙的授予意图没发出去，换了钥匙后另行把同一会话授给同一好友，旧请求号重试不拿新钥匙下的那份结案：invalid_state，意图原样留着，账不记成已授出', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const input = { friend: F1, target: THREAD, requestId: 'req-o' };
+    const failing = hooked(t, { before: () => { throw Object.assign(new Error('断了'), { code: 'peer_offline' }); } });
+    await assert.rejects(failing.grant(input), { code: 'peer_offline' });
+    const intent = await intentOf(t.dir, 'req-o');
+    assert.deepEqual([intent.status, intent.intent.issuer], ['pending', MK]);
+    rotate(t.coda);
+    const other = await t.sessions.grant({ friend: F1, target: THREAD });
+    assert.notEqual(other.id, intent.intent.id);
+    await rejects(t.again().grant(input), 'invalid_state');
+    assert.deepEqual(await intentOf(t.dir, 'req-o'), intent, 'the intent is left as it was, not closed with the new key\'s grant');
+    assert.notEqual((await t.again().lookup({ requestId: 'req-o' })).status, 'found');
+    assert.equal(t.coda.calls.length, 1, 'only the separate grant under the new key was signed');
+  } finally { await t.cleanup(); }
+});
+
+test('请求账坏了（截断的 JSON、顶层是数组或 null、requests 是数组或 null）：lookup 报 corrupt 不当查无，带号的授予与撤销都拒绝、什么也不签，磁盘上的原文件一字不改', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD });
+    const calls = t.coda.calls.length, file = join(t.dir, 'session-requests.json');
+    for (const text of ['{"v":1,"requests":{"req-1":{"requestId":"req-1","oper', '[]', 'null', '{"requests":[]}', '{"v":1,"requests":[]}', '{"v":1,"requests":null}']) {
+      await writeFile(file, text);
+      const sessions = t.again();
+      await rejects(sessions.lookup({ requestId: 'req-1' }), 'corrupt');
+      await rejects(sessions.grant({ friend: F2, target: THREAD, requestId: 'req-2' }), 'corrupt');
+      await rejects(sessions.revoke({ id: granted.id, requestId: 'req-3' }), 'corrupt');
+      assert.equal(await readFile(file, 'utf8'), text, `${text} is left as it was`);
+    }
+    assert.equal(t.coda.calls.length, calls, 'nothing signed or retracted');
+  } finally { await t.cleanup(); }
 });

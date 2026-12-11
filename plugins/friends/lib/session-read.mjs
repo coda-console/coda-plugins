@@ -7,7 +7,10 @@
 // 先定下授权 ID（撤销就是要撤的那个 ID）、要发的内容与签发机器钥匙（`issuer`），原子记一条 `status: 'pending'` 的意图，再签发（撤回），成功后改成带不可变回答的完成记录。
 // 同号重试：完成的给回原回答；还是意图的先按原签发者的正本（find(id, issuer)）对账——已生效就补记完成；没生效的授予重新校验此刻的好友、目标与签发身份，
 // 用意图里同一个 ID 再发，不会多出第二份授权。账本只在写入路径上更新。
+// 授予、撤销（首次与续做）都把意图里的签发者作为 expectAuthor 交给网关：机器钥匙换了，网关不发，账也不记成已授出或已撤。
+// 请求账只有不存在才当空账；坏了（不是 JSON、形状不对）报 corrupt，查回与带号的写都停下，不覆盖原文件。
 // lookup 纯只读：完成的给回答；意图按原签发者的正本对账——已生效给 found，这次写还在进行给 pending，正本明确没有给 not-found；
+// 盘上还没有记录、而这次写已受理还在进行（意图都还没记下）的也给 pending；
 // 意图没记下签发者（读不出机器钥匙）就确认不了，报错而不是当成查无。
 // 边界：目标须是本机持有的（coda.get 读得到且 local）；好友须是此刻已互认、作者对得上的那一位；kind 只许 SESSION_TARGET_KINDS 里的两种。
 import { randomUUID } from 'node:crypto';
@@ -21,6 +24,7 @@ export const SESSION_TARGET_KINDS = Object.freeze(['coda/thread@1', 'coda/sessio
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const SHARE = 'friends/session-share@1';
 const REQUESTS = 'session-requests.json';
+const OPERATIONS = new Set(['sessions.grant', 'sessions.revoke']);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const invalid = message => Object.assign(new Error(message), { code: 'invalid_input', effects: 'none' });
@@ -38,8 +42,8 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     return run;
   };
   async function readRequests() {
-    const value = dir ? await readJson(dir, REQUESTS) : null;
-    if (value !== null && (value?.v !== 1 || !value.requests || typeof value.requests !== 'object'))
+    const value = dir ? await readJson(dir, REQUESTS, { strict: true }) : null;
+    if (value !== null && (value.v !== 1 || value.requests === null || typeof value.requests !== 'object' || Array.isArray(value.requests)))
       throw Object.assign(new Error(`${REQUESTS} 形状不对，已停止使用`), { code: 'corrupt', effects: 'none' });
     return requestTable(value?.requests);
   }
@@ -116,23 +120,24 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
       const own = await pages({ kind: KIND_SESSION_READ, author: machine, includeAudience: true }, Infinity);
       const existing = own.records.find(row => row.local === true && row.author === machine && row.audience?.length === 1
         && row.audience[0] === friend && row.body?.target?.kind === target.kind && row.body.target.id === target.id);
-      if (existing) return { outcome: { id: existing.id, state: 'active', to: friend, target: existing.body.target } };
+      if (existing) return { issuer: machine, outcome: { id: existing.id, state: 'active', to: friend, target: existing.body.target } };
     }
     return { intent: { id: randomUUID(), issuer: machine, body: { target: { kind: target.kind, id: target.id, operation: 'read', title } }, audience: [friend] } };
   }
   const grantOutcome = ({ id, body, audience }) => ({ id, state: 'active', to: audience[0], target: body.target });
   async function publishGrant(intent) {
-    await signSessionRead({ id: intent.id, body: intent.body, audience: intent.audience });
+    await signSessionRead({ id: intent.id, body: intent.body, audience: intent.audience, expectAuthor: intent.issuer });
     return grantOutcome(intent);
   }
   // 续没记完的授予意图：原签发者的正本里已有就补记；确需补发，按此刻重新校验好友、目标与签发身份，沿用意图里的授权 ID。
+  // 此刻已有同一好友、同一目标的授权也只在它是原签发者署的时才拿来结案：钥匙换了，新钥匙下的那份不顶原请求，意图留着。
   async function resumeGrant(intent, input) {
     const settled = await settledOutcome({ operation: 'sessions.grant', intent });
     if (settled) return settled;
     const prepared = await prepareGrant(input);
-    if (prepared.outcome) return prepared.outcome;
-    if (prepared.intent.issuer !== intent.issuer) throw coda.error('invalid_state', '本机的机器钥匙变了，原来的授权意图不能再用这把钥匙补发', { effects: 'none' });
-    return publishGrant({ ...prepared.intent, id: intent.id });
+    if ((prepared.intent?.issuer ?? prepared.issuer) !== intent.issuer)
+      throw coda.error('invalid_state', '本机的机器钥匙变了，原来的授权意图不能再用这把钥匙补发或结案', { effects: 'none' });
+    return prepared.outcome ?? publishGrant({ ...prepared.intent, id: intent.id });
   }
 
   // 撤销：同一 ID、保留原 target，受众为空。已撤或没有的不再发，给对应状态。
@@ -143,8 +148,8 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     const { machine } = await me(), row = await find(id, machine);
     return row.state === 'active' ? { intent: { id, issuer: machine, target: row.target } } : { outcome: row };
   }
-  async function publishRevoke({ id, target }) {
-    await retractSessionRead({ id, body: { target } });
+  async function publishRevoke({ id, issuer, target }) {
+    await retractSessionRead({ id, body: { target }, expectAuthor: issuer });
     return { id, state: 'revoked', target };
   }
   async function resumeRevoke(intent) {
@@ -222,10 +227,12 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
   }
 
   // 查回写操作的请求号：不看重试窗口，纯只读（不改请求文件）。完成的直接给；还是意图的按原签发者的正本对账（见文件头）。
+  // 盘上没有记录时，这次写在读盘前或读盘后在途（已受理、意图还没落盘，或读盘期间刚落完）都给 pending。
   async function lookup(input) {
-    const requestId = lookupId(input), record = recordIn(await readRequests(), requestId);
-    if (record?.status !== 'pending') return lookupOf(record);
-    if (flights.has(requestId)) return LOOKUP_PENDING;
+    const requestId = lookupId(input), running = flights.has(requestId, OPERATIONS), record = recordIn(await readRequests(), requestId);
+    if (!record) return running || flights.has(requestId, OPERATIONS) ? LOOKUP_PENDING : lookupOf(record);
+    if (record.status !== 'pending') return lookupOf(record);
+    if (flights.has(requestId, OPERATIONS)) return LOOKUP_PENDING;
     const outcome = await settledOutcome(record);
     return outcome ? { status: 'found', operation: record.operation, outcome } : { status: 'not-found' };
   }

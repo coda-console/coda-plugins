@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { mock, test } from 'node:test';
 import { activate, deactivate } from '../../../plugins/friends/main.mjs';
+import { createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { ANSWER_KEEP_MS, POLL_MS, createHolder } from '../../../plugins/friends/lib/rpc-holder.mjs';
 import { answerId, callRecord, cancelRecord, grantRecord, idempotencyKey, requestId } from '../../../plugins/friends/lib/rpc-format.mjs';
@@ -3059,4 +3060,18 @@ test('the same requestId with other parameters is a conflict and grants nothing;
   h.clock.now = START + 24 * 60 * MINUTE;
   await assert.rejects(h.holder.self['grants.revoke']({ grant: granted.grant, requestId: 'req-2' }), { code: 'request_expired' });
   assert.equal((await h.holder.self['grants.lookup']({ requestId: 'req-2' })).status, 'found');
+});
+
+test('a grant with a requestId, accepted and held in its target probe before anything is on disk, is pending in grants.lookup and not-found in agents.lookup of the shared request table; released, it lands and lookup finds it', async t => {
+  const h = await holderOf(t);
+  const lending = createLending(h.host.coda, { store: h.store });
+  const release = h.exec.holdRouting();
+  const granting = h.holder.self['grants.grant']({ friend: F1, target: { kind: MACHINE, id: 'rx-1' }, restrict: DIRS, requestId: 'req-early' });
+  await until(() => probesOf(h).length === 1, '授出挂在目标探测上');
+  assert.equal(await h.store.lookupRequest('req-early'), null, 'nothing is on disk yet');
+  assert.deepEqual(await h.holder.self['grants.lookup']({ requestId: 'req-early' }), { status: 'pending' });
+  assert.deepEqual(await lending.self['agents.lookup']({ requestId: 'req-early' }), { status: 'not-found' }, 'agents.lookup does not claim a grants.* write');
+  release();
+  const granted = await granting;
+  assert.deepEqual(await h.holder.self['grants.lookup']({ requestId: 'req-early' }), { status: 'found', operation: 'grants.grant', outcome: granted });
 });

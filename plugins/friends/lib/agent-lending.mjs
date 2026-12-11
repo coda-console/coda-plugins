@@ -9,7 +9,7 @@ import { MAX_BODY_BYTES } from './outbox.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentLabelOk, agentSubject, agentSubjectOk, agentTargetsId, agentTargetsRecord,
   agentsId, agentsRecord, isAuthor, isUuid, machineNameOk, machineOf, matchesAgentSubject, targetId } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
-import { createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
+import { LOOKUP_PENDING, createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
 import { agentQuotaOk } from './rpc-store.mjs';
 import { createSessionV2 } from './session-v2.mjs';
 import { isNodeTag, transitSpec } from './transit-runtime.mjs';
@@ -516,19 +516,23 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   };
 
   // 本机正本里的查回：残留的意图（不在本进程进行中）按意图里的快照只读给 found。请求表与远程执行授权共用，grants.* 记下的按查无给。
+  // 盘上还没有记录、而 agents.* 的这次写在读盘前后在本进程进行中（已受理、还在落盘前的校验里）给 pending；grants.* 的在途不算。
   async function localLookup(requestId) {
-    const record = await store.lookupRequest(requestId);
-    if (record && !Object.values(OPERATIONS).includes(record.operation)) return { status: 'not-found' };
-    return record?.status === 'pending' && !flights.has(requestId) ? { status: 'found', operation: record.operation, outcome: describe(record.grantSnapshot) } : lookupOf(record);
+    const running = flights.has(requestId, AGENT_OPERATIONS), record = await store.lookupRequest(requestId);
+    if (record && !AGENT_OPERATIONS.has(record.operation)) return { status: 'not-found' };
+    if (!record && (running || flights.has(requestId, AGENT_OPERATIONS))) return LOOKUP_PENDING;
+    return record?.status === 'pending' && !flights.has(requestId, AGENT_OPERATIONS) ? { status: 'found', operation: record.operation, outcome: describe(record.grantSnapshot) } : lookupOf(record);
   }
 
-  // 只读查回写操作的请求号（不看重试窗口）：`holder` 是别的持有机就经它的好友桥问它的正本。
+  // 只读查回写操作的请求号（不看重试窗口）：`holder` 是别的持有机就经它的好友桥问它的正本；正本还查无、而本机转给这台（不是别台）的这次写还在途，给 pending。
   async function lookup(input = {}) {
     const requestId = lookupId(input), { holder } = input;
     if (holder && holder !== owner) {
-      const bridge = (await bridges()).find(one => one.owner === holder);
+      const toHolder = request => request.holder === holder;
+      const running = forwards.has(requestId, AGENT_OPERATIONS, toHolder), bridge = (await bridges()).find(one => one.owner === holder);
       if (!bridge) throw fail('not_found', '持有机没有 Agent 授权管理入口');
-      return coda.query({ kind: BRIDGE, id: bridge.id }, 'lookup-request', { requestId });
+      const found = await coda.query({ kind: BRIDGE, id: bridge.id }, 'lookup-request', { requestId });
+      return found?.status === 'not-found' && (running || forwards.has(requestId, AGENT_OPERATIONS, toHolder)) ? LOOKUP_PENDING : found;
     }
     return localLookup(requestId);
   }
@@ -537,6 +541,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   // 重试照它投，不因记录的 owner 变了改投别台）。转给别台的：同号同时到达的在这里合流成一次，正本说是重放的（`requestReplayed`）不再同步本机入口目录。
   const MANAGED = { grant, 'edit-grant': edit, 'revoke-grant': revoke };
   const OPERATIONS = { grant: 'agents.grant', 'edit-grant': 'agents.edit', 'revoke-grant': 'agents.revoke' };
+  const AGENT_OPERATIONS = new Set(Object.values(OPERATIONS));
   const forwards = createInFlight();
   async function manage(operation, input = {}) {
     if (operation !== 'revoke-grant') rejectShareQuota(input);
@@ -546,7 +551,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       if (error.code !== 'not_found') throw error;
     });
     const holder = input.holder ?? record?.owner;
-    if (holder && holder !== owner) return forwards.run(request, () => forward(operation, holder, input));
+    if (holder && holder !== owner) return forwards.run(request && { ...request, holder }, () => forward(operation, holder, input));
     return (await MANAGED[operation](input)).value;
   }
 

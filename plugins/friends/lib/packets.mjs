@@ -11,7 +11,7 @@ import { budgetCeilingUsd, estimateShareableBudget } from './packet-budget.mjs';
 import { FIELD_BYTES, NAME_MAX, PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, packetCodeDigest, verifyPacketRecord } from './packet-code.mjs';
 import { priceUsage } from './packet-settlement.mjs';
 import { estimateTurnMicroUsd } from './prices.mjs';
-import { createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
+import { LOOKUP_PENDING, createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
 import { BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
 import { KIND_AGENT_TARGETS, isAuthor, isUuid, machineOf, signerOf } from './rpc-format.mjs';
@@ -78,10 +78,16 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
   // 不一致报 conflict。不给就新起一个。
   // `requestId`（可省）：同时到达的同号请求合流成一次；同号重试在签名之前给回首次记下的完整回答（分享码、每份、份数、实际总额、正式到期），
   // 同号不同参数报 conflict；首次发出与红包同一事务记下回答，`packets.lookup` 查回。只有首次真正落盘的才做之后的副作用。
-  const flights = createInFlight();
+  // 正本里还没有记录、而这次发出已受理还在落盘前（门禁、签名）的，`packets.lookup` 给 pending。
+  const flights = createInFlight(), OPERATIONS = new Set(['packets.issue']);
   async function issue(input = {}) {
     const request = requestOf('packets.issue', input);
     return flights.run(request, () => issueNow(input, request));
+  }
+
+  async function lookup(input) {
+    const requestId = lookupId(input), record = store.requestRecord(requestId);
+    return !record && flights.has(requestId, OPERATIONS) ? LOOKUP_PENDING : lookupOf(record);
   }
 
   async function issueNow(input, request) {
@@ -338,6 +344,6 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     return { ...result, ceilingUsd: budgetCeilingUsd(result) };
   }
 
-  return { self: { 'packets.list': list, 'packets.issue': issue, 'packets.revoke': revoke, 'packets.lookup': async input => lookupOf(store.requestRecord(lookupId(input))), 'packets.preview': preview, 'packets.claim': claim,
+  return { self: { 'packets.list': list, 'packets.issue': issue, 'packets.revoke': revoke, 'packets.lookup': lookup, 'packets.preview': preview, 'packets.claim': claim,
     'packets.estimate': estimate, 'packets.sources': sources, 'packets.unresolved': ({ packet } = {}) => ({ rounds: unresolvedOf(packet) }), 'packets.writeOff': writeOff }, gate };
 }

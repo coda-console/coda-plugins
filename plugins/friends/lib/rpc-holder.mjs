@@ -32,7 +32,7 @@ import { certStateOf, statusOf } from './friends.mjs';
 import { KIND_ANSWER, KIND_CALL, KIND_GRANT, PROTOCOL, answerId, answerRecord, cleanRestrict, clockWentBack, firstRw, grantRecord, idempotencyKey, isAuthor, rebuildExecInput,
   machineNameOk, machineOf, replayWindow, requestDigest, verifyCall } from './rpc-format.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
-import { createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
+import { LOOKUP_PENDING, createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
 import { answerDueAt, commandInfo, inflightKey, isCorrupt } from './rpc-store.mjs';
 export { ANSWER_KEEP_MS } from './rpc-store.mjs';
 
@@ -917,9 +917,11 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
       // 只读查回写操作的请求号：不看重试窗口。
       // 撤权的回答没记完（意图）的：撤权已落盘，按意图里的那一行给已撤、取消进度不明。
       // 请求表与 Agent 授权共用：别的入口（agents.*）记下的不归这里解释，按查无给。
+      // 盘上还没有记录、而 grants.* 的这次写在读盘前后在本进程进行中（已受理、还在落盘前的检查与探测里）给 pending；agents.* 的在途不算。
       'grants.lookup': async input => {
-        const record = await store.lookupRequest(lookupId(input));
+        const requestId = lookupId(input), running = flights.has(requestId, EXEC_OPERATIONS), record = await store.lookupRequest(requestId);
         if (record && !EXEC_OPERATIONS.has(record.operation)) return { status: 'not-found' };
+        if (!record && (running || flights.has(requestId, EXEC_OPERATIONS))) return LOOKUP_PENDING;
         return record?.status === 'pending' ? { status: 'found', operation: record.operation, outcome: { ...describe(record.grantSnapshot, null, null), cancel: 'unknown' } }
           : lookupOf(record);
       } },

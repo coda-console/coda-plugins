@@ -38,7 +38,8 @@ export const recordIn = (records, requestId) => (Object.hasOwn(records, requestI
 
 /**
  * 同号在途合流：同一 requestId 同时到达的写复用同一个在途 Promise（指纹不同直接 conflict），只有第一个真正去做；做完（成败）就从表里拿掉。
- * 没有 requestId 的写直接做。
+ * 没有 requestId 的写直接做。`run` 在受理时同步登记（早于写里的第一个 await），`has(requestId, operations)` 只认操作在 `operations`（Set）里的在途写：
+ * 查回据此把还没落盘的写答成 pending，共用请求号空间的别的入口在途的不算；`match`（可省）再按登记时的请求筛（如转发的目标持有机）。
  */
 export function createInFlight() {
   const running = new Map();
@@ -54,7 +55,11 @@ export function createInFlight() {
     running.set(request.requestId, { request, promise });
     return promise;
   };
-  return { run, has: requestId => running.has(requestId) };
+  const has = (requestId, operations, match = () => true) => {
+    const request = running.get(requestId)?.request;
+    return operations.has(request?.operation) && match(request);
+  };
+  return { run, has };
 }
 
 /** 已有记录对这次写：没有是 null；同操作同指纹、在窗口内给回记录；否则抛 conflict / request_expired。 */
