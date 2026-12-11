@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { requireDarwin } from '../agent/isolated-config.mjs';
 
 const ENTRY = fileURLToPath(new URL('../agent/isolated-entry.mjs', import.meta.url));
 export const FRAME_BYTES = 2 * 1024 * 1024, MCP_BYTES = 1024 * 1024;
@@ -81,7 +80,6 @@ async function stopGroup(child) {
 }
 
 export async function openIsolated(coda, { directory, signal, stop, forward }) {
-  requireDarwin();
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const root = await realpath(directory), cwd = join(root, 'workspace');
   await mkdir(cwd, { recursive: true, mode: 0o700 });

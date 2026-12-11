@@ -1,5 +1,5 @@
 // The locked codex-acp as both sealed runtimes run it, the friends' isolated one (isolated-entry.mjs) and the packaged one
-// (packaged-entry.mjs): its app-server is the native CLI in Seatbelt (`launch`), its tools are the runtime's dynamic tools
+// (packaged-entry.mjs): its app-server is the native CLI with a private launch environment (`launch`), its tools are the runtime's dynamic tools
 // (`tools`), its models those of the locked catalog (`models`); every thread opens in the empty workspace and every thread and turn
 // is read-only and never asks, whatever mode codex-acp is in; no slash command, generated title, Skills refresh or host file read
 // to show a change. A runtime gives what is its own with `sealRuntime`: `ready(connection, request)`, awaited before anything but

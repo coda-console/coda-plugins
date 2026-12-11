@@ -8,11 +8,6 @@ const BRIDGE = 'friends/agent-bridge@1';
 const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER };
 
 export async function registerIsolated(coda, { platform = process.platform } = {}) {
-  if (platform !== 'darwin') {
-    await coda.replace(KIND, []);
-    await coda.replace(REVOCATION, []);
-    return;
-  }
   const native = (await coda.list('coda/agent@1', { scope: 'local' }))
     .find(entry => entry.local && entry.plugin === 'coda' && entry.spec.plugin === 'codex' && entry.spec.agent === 'codex');
   if (!native) {

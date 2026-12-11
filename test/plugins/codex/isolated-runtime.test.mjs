@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -15,7 +15,7 @@ import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runtime.mjs';
 import { FRAME_BYTES, openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
 import { reverseTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
-import { isolatedCatalog, isolatedConfig, nativeCodex, requireDarwin, sandboxCommand } from '../../../plugins/codex/agent/isolated-config.mjs';
+import { isolatedCommand, isolatedConfig, nativeCodex } from '../../../plugins/codex/agent/isolated-config.mjs';
 
 const nativeId = randomUUID(), bridgeId = randomUUID();
 const native = { kind: 'coda/agent@1', id: nativeId, owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'codex', agent: 'codex' } };
@@ -56,17 +56,14 @@ async function fixture(t, { records = [native, bridge], ...options } = {}) {
   return { coda, mock, ref, record, participant, connection, admit, revoke };
 }
 
-test('Darwin publication binds the native record; Linux withdraws it and the launch guard forbids other OSes', async t => {
-  const f = await fixture(t);
-  assert.equal(f.record.spec.isolated, true);
-  assert.equal(f.record.spec.nativeAgent, nativeId);
-  assert.equal(f.record.spec.platform, 'darwin');
-  const linux = await fixture(t, { platform: 'linux' });
-  await linux.coda.put({ kind: KIND, key: 'local' }, { spec: f.record.spec });
-  await registerIsolated(linux.coda, { platform: 'linux' });
-  assert.deepEqual(await linux.coda.list(KIND), []);
-  assert.deepEqual(await linux.coda.list(revocation), []);
-  assert.throws(() => requireDarwin('linux'), { code: 'forbidden' });
+test('Darwin and Linux publish the native runtime and revocation record', async t => {
+  for (const platform of ['darwin', 'linux']) {
+    const f = await fixture(t, { platform });
+    assert.equal(f.record.spec.isolated, true);
+    assert.equal(f.record.spec.nativeAgent, nativeId);
+    assert.equal(f.record.spec.platform, platform);
+    assert.equal((await f.coda.list(revocation)).length, 1);
+  }
   assert.equal((await fixture(t, { records: [{ ...native, owner: 'another-machine' }] })).ref, undefined);
 });
 
@@ -95,7 +92,7 @@ test('execution grants bind authenticated Core identities, Friends subjects and 
 });
 
 test('the Core adapter rejects ACP frames larger than the runtime limit',
-  { skip: process.platform !== 'darwin', timeout: 5000 }, async t => {
+  { timeout: 5000 }, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'coda-codex-isolated-frame-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
     const entry = new URL('../../../plugins/codex/agent/core-isolated-entry.mjs', import.meta.url);
@@ -111,34 +108,39 @@ test('the Core adapter rejects ACP frames larger than the runtime limit',
     assert.match(stderr, /too_large/);
   });
 
-test('Seatbelt denies host HOME, .ssh, Coda state and project reads and writes including the APFS Data alias', { skip: process.platform !== 'darwin' }, async t => {
-  const outside = await realpath(await mkdtemp(join(tmpdir(), 'coda-host-files-')));
-  t.after(() => rm(outside, { recursive: true, force: true }));
-  const root = join(outside, 'state', 'sessions', 'participant');
-  const catalog = join(root, 'model-catalog.json');
-  for (const name of ['home', 'tmp', 'workspace']) await mkdir(join(root, name), { recursive: true });
-  for (const name of ['home/.ssh', 'project', 'state/other']) await mkdir(join(outside, name), { recursive: true });
-  await writeFile(catalog, JSON.stringify(isolatedCatalog([])));
-  const paths = ['home/private', 'home/.ssh/private', 'project/private', 'state/other/private'].map(p => join(outside, p));
-  for (const file of paths) await writeFile(file, 'host secret');
-  const link = join(root, 'home', 'host-link');
-  await symlink(paths[0], link);
-  const plan = sandboxCommand({ executable: '/bin/bash', root, config: isolatedConfig(catalog), endpoints: [] });
-  const opts = plan.args.slice(0, plan.args.indexOf('app-server'));
-  const script = [
-    'printf %s isolated > "$HOME/allowed" || exit 1',
-    'printf %s isolated > "$TMPDIR/allowed" || exit 2',
-    'IFS= read -r -d "" contents < "$1" || test -n "$contents" || exit 3',
-    'if printf %s corrupt > "$1"; then exit 4; fi',
-    'shift',
-    'for file in "$@"; do',
-    '  if { : < "$file"; } || { : > "$file"; }; then exit 5; fi',
-    'done',
-  ].join('\n');
-  const result = spawnSync(plan.command, [...opts, '-c', script, 'probe', catalog, ...paths,
-    ...paths.map(path => '/System/Volumes/Data' + path), link], { cwd: plan.cwd, env: plan.env, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
-  for (const file of paths) assert.equal(await readFile(file, 'utf8'), 'host secret');
+test('the native CLI launches directly with private directories and only the network settings from the host', () => {
+  const network = Object.fromEntries(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy',
+    'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'].map(name => [name, 'host-' + name]));
+  const host = { ...network, HOME: '/host', CODEX_HOME: '/host/.codex', TMPDIR: '/host/tmp', PATH: '/host/bin',
+    OPENAI_API_KEY: 'host-key', CODEX_CONFIG: 'host-config', CODEX_REFRESH_TOKEN_URL_OVERRIDE: 'host-url', CODA_TOKEN: 'host-token' };
+  const plan = isolatedCommand({ executable: '/native/codex', root: '/private-session',
+    config: isolatedConfig('/private-session/catalog.json'), host });
+  assert.equal(plan.command, '/native/codex');
+  assert.equal(plan.cwd, '/private-session/workspace');
+  assert.equal(plan.args[0], 'app-server');
+  for (const value of ['include_permissions_instructions=false', 'project_doc_max_bytes=0',
+    'approval_policy="never"', 'sandbox_mode="read-only"']) assert.ok(plan.args.includes(value), value);
+  assert.deepEqual(plan.env, { ...network, HOME: '/private-session/home', CODEX_HOME: '/private-session/home',
+    TMPDIR: '/private-session/tmp', PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' });
+});
+
+test('nativeCodex resolves the locked macOS and Linux packages to their native executables', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'coda-native-codex-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const [platform, arch, target] of [
+    ['darwin', 'arm64', 'aarch64-apple-darwin'], ['darwin', 'x64', 'x86_64-apple-darwin'],
+    ['linux', 'arm64', 'aarch64-unknown-linux-musl'], ['linux', 'x64', 'x86_64-unknown-linux-musl'],
+  ]) {
+    const dir = join(root, platform + '-' + arch);
+    await mkdir(join(dir, 'vendor', target, 'bin'), { recursive: true });
+    const bin = join(dir, 'vendor', target, 'bin', 'codex');
+    await writeFile(bin, '');
+    assert.equal(nativeCodex(platform, arch, name => {
+      assert.equal(name, `@openai/codex-${platform}-${arch}/package.json`);
+      return join(dir, 'package.json');
+    }), bin);
+  }
+  assert.throws(() => nativeCodex('linux', 'ia32'), /不支持此平台：linux-ia32/);
 });
 
 async function nativeSession(t, catalogOverride) {
@@ -225,7 +227,7 @@ async function nativeSession(t, catalogOverride) {
 }
 
 test('native CLI keeps reverse MCP only through new, mode, model, provider restart, resume and load, then forget leaves no process group',
-  { skip: process.platform !== 'darwin', timeout: 15_000 }, async t => {
+  { timeout: 15_000 }, async t => {
     const version = spawnSync(nativeCodex(), ['--version'], { encoding: 'utf8' });
     assert.equal(version.status, 0, version.stderr);
     assert.equal(version.stdout.trim(), 'codex-cli 0.172.0');
@@ -242,6 +244,7 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
         captureEvidence(t, phase, requests);
         assertModelTools(requests, ['namespace:coda_notes', 'coda_notes.echo']);
         assert.equal(requests[0].body.model, model);
+        assert.ok(!JSON.stringify(requests[0].body).includes('<permissions instructions>'), phase);
         assert.equal(requests[0].authorization, 'Bearer key-' + kind);
       }
     };
@@ -281,7 +284,7 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
   });
 
 test('native CLI hands ACP image blocks to the model as ordered input_image data URLs',
-  { skip: process.platform !== 'darwin', timeout: 15_000 }, async t => {
+  { timeout: 15_000 }, async t => {
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
     const jpeg = '/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A7iiiiv8AQA+XP//Z';
     const { sessionId, send, first } = await nativeSession(t);
@@ -302,7 +305,7 @@ for (const [layout, override, leakage] of [
   ['nested', "apply_patch_tool_type: 'freeform', use_responses_lite: true", /unexpected custom:apply_patch at input\[\d+\]\.tools\[/],
 ]) {
   test(`native CLI leakage control catches apply_patch in ${layout} declarations`,
-    { skip: process.platform !== 'darwin', timeout: 15_000 }, async t => {
+    { timeout: 15_000 }, async t => {
       const { sessionId, send, first } = await nativeSession(t, override);
       const result = await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Leakage control' }] });
       assert.equal(result.stopReason, 'end_turn');

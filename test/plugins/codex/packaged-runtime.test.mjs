@@ -1,4 +1,4 @@
-// A packaged Codex session (`CODA_AGENT_POLICY=packaged`, plugins/codex/README.md「封装会话」): the locked native CLI in Seatbelt, whose
+// A packaged Codex session (`CODA_AGENT_POLICY=packaged`, plugins/codex/README.md「封装会话」): the locked native CLI whose
 // model requests carry only the tools of the stdio MCP services the host gives, whatever the mode, model, effort or resumption,
 // and nothing of the machine's or the project's Codex configuration.
 import assert from 'node:assert/strict';
@@ -36,14 +36,14 @@ async function start(t, dir, env, loader) {
 
 for (const [why, env, loader, refusal] of [
   ['an unknown policy', { CODA_AGENT_POLICY: 'sealed' }, null, /CODA_AGENT_POLICY 的值「sealed」无法识别/],
-  ['another OS', {}, "Object.defineProperty(process, 'platform', { value: 'linux' });", /封装 Codex 拒绝启动：隔离 Codex 仅支持 macOS/],
-  ...process.platform === 'darwin' ? [['a Seatbelt that cannot start', {}, `
+  ['an unsupported OS', {}, "Object.defineProperty(process, 'platform', { value: 'freebsd' });", /封装 Codex 拒绝启动：隔离 Codex 不支持此平台：freebsd-/],
+  ['a binary that cannot start', {}, `
     import { registerHooks } from 'node:module';
     registerHooks({ load(url, context, nextLoad) {
       const loaded = nextLoad(url, context);
       if (!url.endsWith('/isolated-config.mjs')) return loaded;
-      return { ...loaded, source: loaded.source.toString().replace("'/usr/bin/sandbox-exec'", "'/nonexistent/sandbox-exec'") };
-    } });`, /封装 Codex 拒绝启动：无法在 Seatbelt 沙箱里启动 Codex/]] : [],
+      return { ...loaded, source: loaded.source.toString().replace('command: executable', 'command: "/nonexistent/codex"') };
+    } });`, /封装 Codex 拒绝启动：无法启动 Codex/],
 ]) {
   test(`a packaged session refuses to start on ${why}`, { timeout: 15_000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'coda-codex-packaged-refused-'));
@@ -134,7 +134,7 @@ async function mcpDir(t) {
 // `login` the machine's auth.json (none: null), `osascript` a program in place of macOS's `osascript` (fakeKeychain), `adapter` a
 // `[before, after]` replacement in the locked codex-acp's source, and `env` more of the host's. A model request on Codex's own
 // models that `h.refuse` says yes to is answered 401. Started by default as a session whose `CODA_SESSION_TMP` is `session-tmp`.
-async function packagedSession(t, services, { expiring = false, settings = {}, login, osascript, adapter, env: more = {} } = {}) {
+async function packagedSession(t, services, { expiring = false, settings = {}, login, osascript, adapter, routingProxy = false, env: more = {} } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'coda-codex-packaged-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const { project, access } = await hostFiles(dir, expiring, login);
@@ -144,8 +144,10 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
   const h = { dir, calls, project, access, callTool: false };
   const selectTool = body => h.callTool && !body.input.some(item => item.type === 'function_call_output')
     ? { name: 'lookup', namespace: 'coda_coda', arguments: { id: 'case-7' } } : undefined;
+  const proxyOrigin = 'http://codex-routing.invalid';
+  const routingPath = (routingProxy ? proxyOrigin : '') + '/backend-api/wham/accounts/check';
   const servers = {
-    own: await fakeResponses(t, [], selectTool, { '/backend-api/wham/accounts/check': { account_ordering: ['acct-packaged', 'acct-other'],
+    own: await fakeResponses(t, [], selectTool, { [routingPath]: () => h.routing ?? { account_ordering: ['acct-packaged', 'acct-other'],
       accounts: ['acct-packaged', 'acct-other'].map(id => ({ id, plan_type: 'pro', workspace_backend_origin: 'https://chatgpt.com', account_routing_override: 'NO_CONSTRAINT' })) },
       '/oauth/token': () => {
         h.renewing?.();
@@ -161,6 +163,7 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
   }
   // Codex's own models are served, and its login renewed, by `own` here instead of ChatGPT's backend and sign-in service.
   const own = servers.own.url;
+  const chatgpt = (routingProxy ? proxyOrigin : new URL(own).origin) + '/backend-api';
   const loader = `
     import { registerHooks } from 'node:module';
     registerHooks({ load(url, context, nextLoad) {
@@ -177,15 +180,17 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
       }
       if (!url.endsWith('/isolated-config.mjs')) return loaded;
       const source = loaded.source.toString();
-      if (!source.includes('project_doc_max_bytes: 0 }') || !source.includes("LANG: 'en_US.UTF-8' }")) throw new Error('missing config anchor');
-      return { ...loaded, source: source.replace('project_doc_max_bytes: 0 }',
-        'project_doc_max_bytes: 0, openai_base_url: ${JSON.stringify(own)}, chatgpt_base_url: ${JSON.stringify(own.replace(/\/v1$/, '/backend-api'))} }')
-        .replace("LANG: 'en_US.UTF-8' }", ${JSON.stringify(`LANG: 'en_US.UTF-8', CODEX_REFRESH_TOKEN_URL_OVERRIDE: ${JSON.stringify(own.replace(/\/v1$/, '/oauth/token'))} }`)}) };
+      const config = 'export const packagedConfig = catalog => ({ ...isolatedConfig(catalog),', env = "LANG: 'en_US.UTF-8',";
+      if (!source.includes(config) || !source.includes(env)) throw new Error('missing config anchor');
+      return { ...loaded, source: source.replace(config, config +
+        ' openai_base_url: ${JSON.stringify(own)}, chatgpt_base_url: ${JSON.stringify(chatgpt)},')
+        .replace(env, env + ${JSON.stringify(` CODEX_REFRESH_TOKEN_URL_OVERRIDE: ${JSON.stringify(own.replace(/\/v1$/, '/oauth/token'))},`)}) };
     } });`;
   const env = { PROJECT: project,
     CODEX_CONFIG: JSON.stringify({ features: { shell_tool: true }, web_search: 'live', developer_instructions: 'HOST-DEVELOPER-MARKER' }),
     CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': services, ...settings }),
-    CODA_MODEL_PROVIDERS: JSON.stringify(providers), ...more };
+    CODA_MODEL_PROVIDERS: JSON.stringify(providers),
+    ...routingProxy && { HTTP_PROXY: new URL(own).origin, NO_PROXY: '127.0.0.1' }, ...more };
   const systemPrompt = { mode: 'append', content: [{ type: 'text', text: 'PACKAGED-SYSTEM-PROMPT' }] };
   const authorization = { own: `Bearer ${expiring ? renewed : access}`, first: 'Bearer key-first', second: 'Bearer key-second' };
   let agent;
@@ -196,7 +201,7 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
     return answer.result;
   };
   Object.assign(h, {
-    ask, reply, servers, renewed, authorization,
+    ask, reply, servers, renewed, authorization, routingPath,
     notify: (method, params) => agent.notify(method, params),
     // The agent of the session `identity` (its CODA_SESSION_TMP or CODA_THREAD_ID), after the one before ends with its input.
     async start(identity = { CODA_SESSION_TMP: sessionTmp }) {
@@ -231,17 +236,13 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
           const body = JSON.stringify(request.body);
           for (const marker of MARKERS) assert.ok(!body.includes(marker), `${phase}: ${marker} reached the model`);
           assert.ok(body.includes('PACKAGED-SYSTEM-PROMPT'), `${phase}: the session instructions are missing`);
-          // Whatever the mode, the turn is read-only and never asks, as Codex last told the model.
-          const permissions = request.body.input.flatMap(item => item.content ?? []).map(part => part.text ?? '')
-            .filter(text => text.startsWith('<permissions instructions>')).at(-1);
-          assert.match(permissions, /`sandbox_mode` is `read-only`/, phase);
-          assert.match(permissions, /Approval policy is currently never/, phase);
+          assert.ok(!body.includes('<permissions instructions>'), `${phase}: permissions instructions reached the model`);
         }
         sent = requests;
       }
       return sent;
     },
-    // Nothing of the login or configuration was written where the sandboxed Codex lives, and its workspace stays empty.
+    // The login stays in memory and the session writes its history to its private home.
     async assertIsolated() {
       const home = join(sessionTmp, 'codex-packaged', 'home');
       assert.ok((await readdir(join(home, 'sessions'))).length, 'the session was not kept in its own home');
@@ -253,8 +254,39 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
 }
 const option = (options, id) => options.find(each => each.id === id);
 
+test('a packaged session with no MCP sends developer instructions and no tools or permissions instructions',
+  { timeout: 60_000 }, async t => {
+    const h = await packagedSession(t, []);
+    await h.start();
+    h.sessionId = (await h.ask('session/new', { ...h.params(''), mcpServers: [] })).sessionId;
+    await h.prompt('a clean first turn', { on: 'own', tools: [] });
+    await h.assertIsolated();
+  });
+
+test('a workspace routing discovery failure reaches Coda as a temporary error before input is accepted',
+  { timeout: 60_000 }, async t => {
+    const h = await packagedSession(t, ['first']);
+    h.routing = 'invalid workspace routing response';
+    await h.start();
+    await h.open();
+    const answer = await h.reply('session/prompt', { sessionId: h.sessionId, prompt: [{ type: 'text', text: 'first turn' }] });
+    assert.ok(h.servers.own.seen.some(request => request.path === h.routingPath));
+    assert.equal(h.servers.own.requests.filter(request => request.path === '/v1/responses').length, 0);
+    assert.match(answer.error?.message ?? '', /^封装 Codex 没能登录 Codex 账号：workspace routing discovery failed/);
+    assert.deepEqual(answer.error.data?._meta?.coda?.failure, { kind: 'service_unavailable', input: 'not_accepted' });
+  });
+
+test('a packaged session discovers workspace routing through the host HTTP proxy',
+  { timeout: 60_000 }, async t => {
+    const h = await packagedSession(t, [], { routingProxy: true });
+    await h.start();
+    await h.open();
+    assert.ok(h.servers.own.seen.some(request => request.path === h.routingPath));
+    await h.prompt('after proxied workspace discovery', { on: 'own' });
+  });
+
 test('a packaged session on a ChatGPT account keeps only the host MCP tools through new, a tool call, effort, mode, close, load and another process',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, []);
     const initialized = await h.start();
     assert.deepEqual(initialized.agentCapabilities._meta.coda, { waits: {} });
@@ -304,7 +336,7 @@ test('a packaged session on a ChatGPT account keeps only the host MCP tools thro
 // Each request goes where its model is served, with that one's credentials alone: Codex's own models to Codex's backend with
 // the Codex login, a service's to that service with its key.
 test('a packaged session passes the image blocks of a prompt to the model as input images, with text or alone, and still no native tools',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, []);
     const initialized = await h.start();
     assert.equal(initialized.agentCapabilities.promptCapabilities.image, true);
@@ -322,7 +354,7 @@ test('a packaged session passes the image blocks of a prompt to the model as inp
   });
 
 test('a packaged session on model services sends Codex\'s own models to Codex and each service\'s to it, with only the host MCP tools',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first', 'second']);
     await h.start();
     await h.open();
@@ -349,7 +381,7 @@ test('a packaged session on model services sends Codex\'s own models to Codex an
 // tier the CLI's own snapshot lacks included, and travel to the request; nothing else of the cache does. A cache that is no JSON
 // is the CLI's own speeds.
 test('a packaged session offers the account\'s cached speeds, Ultrafast included, and sends the one chosen',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, []);
     const tier = (id, name) => ({ id, name, description: `${name} tier` });
     await writeFile(join(h.dir, 'home', '.codex', 'models_cache.json'), JSON.stringify({ client_version: '0.172.0', models: [{ slug: 'gpt-6.2-sol',
@@ -533,7 +565,7 @@ test('a session opening whose second stdio MCP service fails stops the first, an
 });
 
 test('packaged sessions keep their histories apart: another session neither lists nor loads one, the same session does in another process',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
     const a = { CODA_THREAD_ID: 'thread-a' }, b = { CODA_THREAD_ID: 'thread-b' };
     await h.start(a);
@@ -556,7 +588,7 @@ test('packaged sessions keep their histories apart: another session neither list
   });
 
 test('a failed session/load stops only the MCP services it started, and session/close stops the session\'s at once',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
     await h.start();
     await h.open();
@@ -595,7 +627,7 @@ test('a failed session/load stops only the MCP services it started, and session/
   });
 
 test('a session/load that fails leaves the session\'s own instructions to what it goes on with, on a move to a model service too',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
     await h.start();
     await h.open();
@@ -613,7 +645,7 @@ test('a session/load that fails leaves the session\'s own instructions to what i
   });
 
 test('openings asked at once are taken one at a time: a failing one stops only its services, the one after keeps its own',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
     await h.start();
     await h.open();
@@ -635,7 +667,7 @@ test('openings asked at once are taken one at a time: a failing one stops only i
   });
 
 test('a session opened in place of another closes it: what names the one replaced is refused, and the new one moves to a model service on its own tools',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
     await h.start();
     await h.open();
@@ -651,7 +683,7 @@ test('a session opened in place of another closes it: what names the one replace
   });
 
 test('a session/close that codex-acp answers with an error still stops the session\'s services, and what names the session after is refused',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     // As the locked codex-acp does, the session is forgotten whatever its close met.
     const h = await packagedSession(t, ['first'], { adapter: ['      await this.codexClient.threadUnsubscribe({ threadId: sessionId });', '      throw new Error("CLOSE-FAILED");'] });
     await h.start();
@@ -664,8 +696,8 @@ test('a session/close that codex-acp answers with an error still stops the sessi
     assert.equal(refused.error?.code, -32002, JSON.stringify(refused));
   });
 
-test('a packaged session renews an expiring ChatGPT login in Seatbelt, with nothing of the machine\'s Codex but its auth.json',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+test('a packaged session renews an expiring ChatGPT login in a temporary home, with nothing of the machine\'s Codex but its auth.json',
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, [], { expiring: true });
     await h.start();
     await h.open();
@@ -680,7 +712,7 @@ test('a packaged session renews an expiring ChatGPT login in Seatbelt, with noth
   });
 
 test('a renewal does not write back over a login replaced while it was under way, and the session goes on with the new one',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, [], { expiring: true });
     const file = join(h.dir, 'home', '.codex', 'auth.json'), access = accessToken(3600, 'acct-other');
     const other = JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, last_refresh: new Date().toISOString(),
@@ -695,7 +727,7 @@ test('a renewal does not write back over a login replaced while it was under way
   });
 
 test('a close answered while the next session opens stops only the closed session\'s services, and an opening without an ID holds nothing up',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
     await h.start();
     await h.open();
@@ -733,7 +765,7 @@ async function managedAccounts(dir, accounts) {
 }
 
 test('a packaged session on managed accounts sends each turn on the account chosen as it begins, switched between turns',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, [], { settings: { 'codex.multipleAccounts': true } });
     const { access, choose } = await managedAccounts(h.dir, ['acct-packaged', 'acct-other']);
     await h.start();
@@ -775,7 +807,7 @@ for (const [why, login, env] of [
   ['the host\'s OPENAI_API_KEY, with no login', null, { OPENAI_API_KEY: 'sk-host-env' }],
 ]) {
   test(`a packaged session signs Codex in with ${why}, and reads nothing of the machine's Codex configuration`,
-    { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+    { timeout: 60_000 }, async t => {
       const keychain = await fakeKeychain(t, null);
       const h = await packagedSession(t, [], { login, env, osascript: keychain.program });
       h.authorization.own = `Bearer ${login?.OPENAI_API_KEY ?? env.OPENAI_API_KEY}`;
@@ -804,7 +836,7 @@ test('a packaged session signs Codex in with the login this machine keeps in the
   });
 
 test('with only model services and no Codex login a packaged session opens, loads and goes on their models; a turn on Codex\'s own asks for the login',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const keychain = await fakeKeychain(t, null);
     const h = await packagedSession(t, ['first'], { login: null, osascript: keychain.program });
     await h.start();
@@ -816,6 +848,8 @@ test('with only model services and no Codex login a packaged session opens, load
     const before = h.servers.own.requests.length;
     const refused = await h.reply('session/prompt', { sessionId: h.sessionId, prompt: [{ type: 'text', text: 'on Codex\'s own' }] });
     assert.match(refused.error?.message ?? '', /没能登录 Codex 账号：这台机器没有 Codex 登录/);
+    assert.equal(refused.error.code, -32000);
+    assert.deepEqual(refused.error.data?._meta?.coda?.failure, { kind: 'auth_required', login: 'Codex 账号' });
     assert.equal(h.servers.own.requests.length, before, 'Codex\'s own endpoint was asked');
     await h.start();
     await h.open('session/load');
@@ -824,7 +858,7 @@ test('with only model services and no Codex login a packaged session opens, load
   });
 
 test('a machine login changed between turns is signed in again for the next, and one removed fails the next turn on Codex\'s own',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const keychain = await fakeKeychain(t, null);
     const apiKeyLogin = key => ({ auth_mode: 'apikey', OPENAI_API_KEY: key, tokens: null, last_refresh: null });
     const h = await packagedSession(t, ['first'], { login: apiKeyLogin('sk-host-login'), osascript: keychain.program });
@@ -853,7 +887,7 @@ const userLogin = (access, user) => ({ ...chatgptLogin(access),
   tokens: { ...chatgptLogin(access).tokens, id_token: jwt({ email: `${user}@example.com` }), refresh_token: `${user}-refresh-token` } });
 
 test('a machine ChatGPT login replaced by another user\'s of the same workspace between turns is signed in again, the next turn on the new user\'s tokens',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const [userA, userB] = [userToken('user-a'), userToken('user-b')];
     const h = await packagedSession(t, [], { login: chatgptLogin(userA) });
     h.authorization.own = `Bearer ${userA}`;
@@ -868,7 +902,7 @@ test('a machine ChatGPT login replaced by another user\'s of the same workspace 
 // Users told apart by their user IDs, or, with none in their tokens, by their emails alone.
 for (const [why, named] of [['by user ID', true], ['by email, with no user ID', false]]) {
 test(`a renewal Codex asks mid-turn once another user of the same workspace (${why}) took the machine login is refused, the new user's tokens left to the next turn`,
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const [userA, userB] = [userToken('user-a', named), userToken('user-b', named)];
     const h = await packagedSession(t, [], { login: userLogin(userA, 'user-a') });
     h.authorization.own = `Bearer ${userA}`;
@@ -898,7 +932,7 @@ test(`a renewal Codex asks mid-turn once another user of the same workspace (${w
 }
 
 test('a turn signed in to a login that says no user, though user A was chosen, has no renewal mid-turn, not even once A is back',
-  { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const token =(nonce, seconds = 3600, user = 'user-a') => jwt({ exp: Math.floor(Date.now() / 1000) + seconds, nonce,
       'https://api.openai.com/auth': { chatgpt_account_id: 'acct-packaged', chatgpt_plan_type: 'pro', ...user && { chatgpt_user_id: user } } });
     const [first, expiring, unknown, back] = [token('first'), token('expiring', 30), token('unknown', 3600, null), token('back')];
@@ -941,7 +975,7 @@ test('a keychain that cannot be read is said by its exit code alone, not taken f
 // A login of more than 6 KiB and of more than one line, as Codex may keep it in the keychain.
 const keychainLogin = access => ({ ...chatgptLogin(access), padding: `${'é'.repeat(1000)}\n${'x'.repeat(5000)}` });
 
-test('a keychain login of more than 6 KiB renewed in Seatbelt is written back whole on osascript\'s input, never on its command line',
+test('a keychain login of more than 6 KiB renewed in a temporary home is written back whole on osascript\'s input, never on its command line',
   { skip: process.platform !== 'darwin', timeout: 60_000 }, async t => {
     const login = keychainLogin(accessToken(30)), keychain = await fakeKeychain(t, login);
     const h = await packagedSession(t, [], { expiring: true, login: null, osascript: keychain.program });

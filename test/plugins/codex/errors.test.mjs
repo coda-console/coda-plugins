@@ -7,10 +7,33 @@ import { fileURLToPath } from 'node:url';
 import { agentValueProblem } from '@coda-console/protocol/agent';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { pluginDir, resolveFrom } from '../plugin.mjs';
-import { explainCodexError, codexFailureData, reportedCodexFailures } from '../../../plugins/codex/agent/errors.mjs';
+import { CodexLoginError, explainCodexError, codexFailureData, reportedCodexFailures } from '../../../plugins/codex/agent/errors.mjs';
+import { SignInAgain } from '../../../plugins/codex/lib/errors.mjs';
 
 const fixture = fileURLToPath(new URL('./app-server-fixture.mjs', import.meta.url));
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+
+test('packaged login errors keep the message and classify failed routing, transport and authentication', () => {
+  const temporary = { kind: 'service_unavailable', input: 'not_accepted' };
+  const auth = { kind: 'auth_required', login: 'Codex 账号' };
+  for (const [cause, failure, code] of [
+    [new Error('workspace routing discovery failed'), temporary, -32603],
+    [new Error('error sending request: proxy connect failed'), temporary, -32603],
+    [new Error('invalid peer certificate: UnknownIssuer'), temporary, -32603],
+    [new Error('DNS error: failed to lookup address information'), temporary, -32603],
+    [new SignInAgain('这台机器没有 Codex 登录'), auth, -32000],
+    [new Error('Your access token could not be refreshed. Please log out and sign in again.'), auth, -32000],
+    [new Error('unexpected status 401 Unauthorized'), auth, -32000],
+    [new Error('读不了钥匙串里的 Codex 登录'), undefined, -32603],
+  ]) {
+    const error = new CodexLoginError(cause);
+    assert.equal(error.message, `封装 Codex 没能登录 Codex 账号：${cause.message}`);
+    assert.equal(error.code, code);
+    const classified = codexFailureData(error, 'not_accepted')._meta?.coda?.failure;
+    assert.deepEqual(classified, failure);
+    if (classified) assert.equal(agentValueProblem('failure.json', classified), null);
+  }
+});
 
 test('native service failures expose facts; quota, authentication and bad requests never inherit Internal error retryability', () => {
   const classify = (info, message = 'Internal error') => codexFailureData({ code: -32603, message: 'Internal error',

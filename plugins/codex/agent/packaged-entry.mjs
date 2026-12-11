@@ -1,6 +1,6 @@
 // A packaged Codex session (entry.mjs with `CODA_AGENT_POLICY=packaged`, README「封装会话」): the locked codex-acp in this process,
-// as in an ordinary session, speaking Coda's protocol (waits.mjs), but its Codex is the locked native CLI in the isolated runtime's
-// Seatbelt profile (isolated-config.mjs, sealed-adapter.mjs), in a home, temporary directory and empty workspace of this session's
+// as in an ordinary session, speaking Coda's protocol (waits.mjs), with the locked native CLI (isolated-config.mjs, sealed-adapter.mjs)
+// running in a home, temporary directory and empty workspace of this session's
 // own: under its `CODA_SESSION_TMP`, else under the plugin's state by its `CODA_THREAD_ID`, else a temporary one this process
 // removes as it ends. No other session's threads can be listed or loaded there, and nothing of this machine's or the project's
 // Codex configuration, MCP services, Skills or AGENTS.md reaches it. Every native tool is
@@ -10,8 +10,7 @@
 // Codex's own models are served by Codex's own endpoint, signed in by a login handed to the app-server (the account bridge's way,
 // accounts.mjs) as a turn on it begins: the managed account chosen when the accounts are managed, else this machine's own login.
 // A model service's model chosen in Coda is served by that service with its key alone: the session moves to it, and back, as an
-// ordinary one does (providers.mjs), each app-server in the same Seatbelt profile. Anything but macOS, or a Seatbelt that cannot
-// start Codex, refuses to start.
+// ordinary one does (providers.mjs), each app-server with the same private directories and configuration.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,12 +18,13 @@ import { createRequire, registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { usesAccountBridge } from '../lib/config.mjs';
+import { SignInAgain } from '../lib/errors.mjs';
 import { authOf, readAuth, rpcTokens } from '../scripts/manager.mjs';
 import { withAppServer } from '../scripts/app-server.mjs';
 import { TURNS, leased, renewedTokens, same, signInTokens, sourceOf } from './accounts.mjs';
-import { explainCodexError, reportedCodexFailures } from './errors.mjs';
+import { CodexLoginError, explainCodexError, reportedCodexFailures } from './errors.mjs';
 import { INSTRUCTIONS, codaDeveloperInstructions, instructedCodexThreads, sessionInstructions, settleInstructions, stageInstructions } from './instructions.mjs';
-import { nativeCodex, packagedCatalog, packagedConfig, requireDarwin, sandboxCommand } from './isolated-config.mjs';
+import { isolatedCommand, nativeCodex, packagedCatalog, packagedConfig } from './isolated-config.mjs';
 import { checkServers, stdioTools } from './isolated-tools.mjs';
 import { keychainItem } from './keychain.mjs';
 import { isSessionId } from '../lib/isolated-session.mjs';
@@ -41,7 +41,8 @@ import { CodexWaits } from './waits.mjs';
 
 const env = process.env, host = { ...env };
 const refuse = message => { process.stderr.write(`封装 Codex 拒绝启动：${message}\n`); process.exit(1); };
-try { requireDarwin(); } catch (error) { refuse(error.message); }
+let executable;
+try { executable = nativeCodex(); } catch (error) { refuse(error.message); }
 const sha = text => createHash('sha256').update(text).digest('hex');
 let base;
 if (env.CODA_SESSION_TMP && isAbsolute(env.CODA_SESSION_TMP)) base = join(env.CODA_SESSION_TMP, 'codex-packaged');
@@ -53,17 +54,15 @@ else if (env.CODA_THREAD_ID) {
   process.on('exit', () => rmSync(base, { recursive: true, force: true }));
 }
 for (const name of ['home', 'tmp', 'workspace']) mkdirSync(join(base, name), { recursive: true, mode: 0o700 });
-const root = realpathSync(base), workspace = join(root, 'workspace'), executable = nativeCodex();
+const root = realpathSync(base), workspace = join(root, 'workspace');
 
-// The CLI's own catalog, read in the same profile: a Seatbelt that cannot run it cannot run the app-server either.
-const probe = sandboxCommand({ executable, root, config: { model_catalog_json: join(root, 'model-catalog.json') }, endpoints: [],
-  args: ['debug', 'models', '--bundled'] });
+const probe = isolatedCommand({ executable, root, args: ['debug', 'models', '--bundled'] });
 const listed = spawnSync(probe.command, probe.args, { cwd: probe.cwd, env: probe.env, encoding: 'utf8', maxBuffer: 64 << 20 });
 let bundled;
 try { bundled = JSON.parse(listed.status === 0 ? listed.stdout : ''); }
-catch { refuse(`无法在 Seatbelt 沙箱里启动 Codex（${listed.error?.message ?? (listed.stderr?.trim().split('\n').at(-1) || `退出码 ${listed.status}`)}）`); }
+catch { refuse(`无法启动 Codex（${listed.error?.message ?? (listed.stderr?.trim().split('\n').at(-1) || `退出码 ${listed.status}`)}）`); }
 // The speeds this machine's Codex account offers, as Codex last fetched them (`${CODEX_HOME:-~/.codex}/models_cache.json`, the home
-// of ownLogin's auth.json), read here and never by the sandboxed Codex; none when it is missing, unreadable or no JSON.
+// of ownLogin's auth.json), read here and never by the app-server; none when it is missing, unreadable or no JSON.
 let cached = null;
 try { cached = JSON.parse(readFileSync(join(host.CODEX_HOME || join(homedir(), '.codex'), 'models_cache.json'), 'utf8')); } catch {}
 const text = JSON.stringify(packagedCatalog(bundled, (await services.list()).map(model => model.model), cached));
@@ -75,24 +74,21 @@ const config = packagedConfig(catalog);
 // and refuses to resume it on another. The slot is Codex's own endpoint to begin with, as Codex's own provider is, signed in
 // with Codex's login (`requires_openai_auth`); a turn on a model service's model moves the session to the slot as that service
 // (`providers/set`, its key in the thread's configuration on codex-acp's pipe, never on the CLI's command line), and one on Codex's
-// own back (`providers/disable`), each time restarting the app-server in the same Seatbelt profile (providers.mjs).
+// own back (`providers/disable`), each time restarting the app-server with the same launch plan (providers.mjs).
 const slot = 'custom-gateway';
 const own = { name: 'OpenAI', wire_api: 'responses', requires_openai_auth: true, ...config.openai_base_url && { base_url: config.openai_base_url } };
 const providing = { ...config, model_provider: slot, model_providers: { [slot]: own } };
-// ChatGPT's backend and its sign-in service, and OpenAI's API for a login by API key (or where a configuration points them).
-const ownEndpoints = [config.chatgpt_base_url ?? 'https://chatgpt.com', config.openai_base_url ?? 'https://api.openai.com', 'https://auth.openai.com'];
 // A login handed over is kept in memory, not in the home.
-const launch = sandboxCommand({ executable, root, config: { ...providing, cli_auth_credentials_store: 'ephemeral' },
-  endpoints: [...ownEndpoints, ...services.services.map(service => service.url)] });
+const launch = isolatedCommand({ executable, root, config: { ...providing, cli_auth_credentials_store: 'ephemeral' } });
 for (const name of ['CODEX_PATH', 'DEFAULT_AUTH_REQUEST', 'ACP_DEBUG', 'APP_SERVER_LOGS']) delete env[name];
 env.INITIAL_AGENT_MODE = 'read-only';
 env.CODEX_CONFIG = JSON.stringify(providing);
 env.MODEL_PROVIDER = slot;
 
-// This machine's own Codex login, read here and never by the sandboxed Codex: `${CODEX_HOME:-~/.codex}/auth.json`, else the one
+// This machine's own Codex login, read here: `${CODEX_HOME:-~/.codex}/auth.json`, else the one
 // Codex keeps for that home in the macOS keychain (service `Codex Auth`, account `cli|` and the first 16 hex digits of the sha256
 // of the home's real path, as the locked CLI names it), else this host's `OPENAI_API_KEY`. A login by API key is handed over as
-// one. A ChatGPT login is renewed the way Codex renews it, but by the locked CLI in the same Seatbelt profile, in a home of its own
+// one. A ChatGPT login is renewed by the locked CLI in a temporary home
 // that holds a copy of it and nothing else of this machine's Codex. One renewal at a time renews it, across this machine's
 // packaged sessions (a lock in the plugin's state) and within this one (a renewal under way is joined); and what it renewed is
 // written back where it is kept, its tokens alone, only over the very login it was renewed from: a login replaced meanwhile, by
@@ -136,7 +132,7 @@ function ownLogin() {
     if (!due(current)) return;
     for (const name of ['home', 'tmp', 'workspace']) mkdirSync(join(scratch, name), { mode: 0o700 });
     writeFileSync(join(copy, 'auth.json'), source.text, { mode: 0o600 });
-    const plan = sandboxCommand({ executable, root: scratch, config, endpoints: ownEndpoints });
+    const plan = isolatedCommand({ executable, root: scratch, config });
     await withAppServer(async server => {
       const before = readAuth(copy).tokens.accessToken;
       await server.request('account/read', { refreshToken: false });
@@ -172,7 +168,7 @@ function ownLogin() {
   return { selected, missing: '这台机器没有 Codex 登录', async tokens(_, { refresh = false, rejectedGeneration } = {}) {
     let source = kept();
     if (!source && host.OPENAI_API_KEY) return { tokens: { apiKey: host.OPENAI_API_KEY }, instanceId: `env:${sha(host.OPENAI_API_KEY)}` };
-    if (!source) throw new Error('这台机器没有 Codex 登录');
+    if (!source) throw new SignInAgain('这台机器没有 Codex 登录');
     const given = JSON.parse(source.text), apiKey = apiKeyOf(given);
     if (apiKey) return { tokens: { apiKey }, instanceId: `${source.from}:apiKey:${sha(apiKey)}` };
     const due = current => stale(current) || refresh && (!rejectedGeneration || rejectedGeneration === generationOf(current));
@@ -201,7 +197,7 @@ function signIn(connection, { method, params }) {
   const next = state.queue.then(async () => {
     try {
       const selected = await accounts.selected();
-      if (!selected) throw new Error(accounts.missing ?? '还没有选定账号，请在「资源」选择或登录一个');
+      if (!selected) throw new SignInAgain(accounts.missing ?? '还没有选定账号，请在「资源」选择或登录一个');
       if (same(selected, state.applied) && (!selected.generation || selected.generation === state.generation)) return;
       const lease = leased(await accounts.tokens(selected.id)), request = (name, given) => connection.sendRequest(name, given);
       state.applied = null;
@@ -210,7 +206,7 @@ function signIn(connection, { method, params }) {
       // Whose they are, should the login have been replaced since it was chosen (null when that cannot be told).
       Object.assign(state, { applied: 'instanceId' in lease ? { ...selected, instanceId: lease.instanceId } : selected, accountId: lease.tokens.chatgptAccountId ?? null, generation: lease.generation ?? null });
     } catch (error) {
-      throw new Error(`封装 Codex 没能登录 Codex 账号：${error.message}`);
+      throw new CodexLoginError(error);
     }
   });
   state.queue = next.catch(() => {});
