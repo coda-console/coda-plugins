@@ -489,7 +489,7 @@ composer 只读也只校验 `required`、`allowed`、`hooks` 三个键；别的�
 
 ### 契约交给项目检查
 
-「项目检查」（挂点 `check` 的 `run-workflows`）在这次提交没勾「交用户批准」时，经 `inputs` 把整份契约原文作为 `contract` 传下去（`{ contract: <原文> }`；引擎只交给声明了输入 `contract` 的加入者）；勾了不带。块、合并前检查的 `inputs` 里没有契约，提交验收的项目检查才有。带不带只由「开 PR 或更新汇总」判定一次（输出 `withContract`），「项目检查」的 `inputs`、检查结果的复用与记录都用它。
+契约开发里，块（`piece`）的「项目检查」（挂点 `check` 的 `run-workflows`）始终收到锁定的契约原文（`{ contract: <原文> }`，由 `develop-contract` 派块时传给块的 `contract` 输入），块级检查因此能读到 `approved.skeleton` 预批额度。提交验收的「项目检查」在这次提交没勾「交用户批准」时，同样经 `inputs` 传整份契约原文作为 `contract`；勾了不带。合并前检查（`premerge`）不带契约。引擎只把 `inputs` 交给声明了输入 `contract` 的加入者。提交验收的项目检查带不带只由「开 PR 或更新汇总」判定一次（输出 `withContract`），「项目检查」的 `inputs`、检查结果的复用与记录都用它。监督开发（`develop`）默认不带契约；填了可选输入 `checkContract` 时，块级检查与提交验收的检查都带它。
 
 检查结果复用也看这个：需求分支 head 是这次运行已通过检查的同一提交，且上次通过时带不带契约与这次一致，才跳过项目检查。同一个 head，不带契约（勾了「交用户批准」）通过的结果不能当作带契约通过来复用，反过来也不行。通过的检查记在 `develop.json` 的 `checks`，`contract` 字段是当时带没带契约。
 
