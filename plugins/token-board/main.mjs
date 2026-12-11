@@ -15,7 +15,8 @@
 // - 价格：每天分别刷新 LiteLLM 和 Models.dev（失败各自留上次成功结果），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // - 消费方根签的通用资源消耗记录（`coda/resource-usage`）：提供机（coda/usage@1 的 `receipts`，老后端没有就当空）的本地回执与好友网关镜像的同类记录一起放进目录（只读，不进 SHARED_KINDS，不发布、不撤回），
 //   页面按 (作者, kind, id) 去重后并进消耗榜；应用名（回执里的 app）经可选的 coda/plugin@1 读本机插件的显示名；
-// - 没有好友网关时本机根身份确认不了：带 person 的桶（访客与他人的未签用量）不算机主自用。
+// - 机主身份（哪些带 person 的桶算机主自用）：有好友网关就用它给的本机作者；没有（没装、停用）就退到本机核心资源 `coda/accord@1` 的 `spec.author`（可选、只读，监听它的变化），
+//   两者都没有就没有机主身份，只留无 person 的匿名桶；不管哪种，别的 person 的桶（访客与他人的未签用量）都不算机主自用。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -23,7 +24,7 @@ import { join } from 'node:path';
 import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, RESOURCE_USAGE_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
-  fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource, unsignedBuckets,
+  fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource,
 } from './lib/usage.mjs';
 import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
@@ -32,6 +33,7 @@ const USAGE = { kind: 'coda/usage@1', id: 'local' };
 const SOCIAL = 'friends/social@1';
 const SAME = ['magpie/models@1', 'model-router/models@1'];   // 排前面的先套：同一个服务（不该发生）出现在两路里时先到者生效
 const MACHINE = 'coda/machine@1';
+const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const PLUGIN = 'coda/plugin@1';
 export const SYNC_INTERVAL_MS = 10 * 60_000;
 export const FIRST_SYNC_DELAY_MS = 5_000;
@@ -47,7 +49,7 @@ const MAX_RECORD_BYTES = 62 * 1024;
 const MAX_RESOURCE_RECORD_BYTES = 63 * 1024;   // coda/resource-usage 带 audience，给它多留 1 KiB；仍在目录 64 KiB 之内
 const SAME_TIMEOUT_MS = 10_000;   // 每一路各自的期限；Magpie 插件自己 8 秒读不完就交空映射
 const ARCHIVE_DAYS = 32;   // 归档从 32 天前所在的月初起，盖住「近 30 天」
-const MAX_PAGES = 50;
+const MAX_PAGES = 10_000;   // 翻页读回执与网关记录的熔断：只防后端一直给新游标把内存吃光；游标重复就早停，正常的几十页以上数据集不受它限制
 const MAX_EXECUTION_PAGES = 4000;   // 借用执行记录一页 50 条，最多读二十万条；再多就标没读全
 const SOURCE_ID = /^[^\s/]{1,100}$/;
 const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, LENDING_SYNC_KIND];
@@ -140,6 +142,7 @@ class Board {
     this.gatewayUnready = false;  // 没找到网关是因为好友插件还没就绪（service_unavailable），不是没装：读不到，不当作它没有
     this.withdrawal = null;       // 关了分享后撤回没做完：{ state: 'error' | 'queued' | 'needs_cert' | 'no_identity' | 'paused', error }；做完是 null
     this.currentAuthor = null;   // 最近一次读到的本机好友作者
+    this.owner = null;           // 最近一次读到的本机 coda/accord@1 的 spec.author（没有好友网关时的机主身份）
     this.lastSync = null;        // { state: 'synced' | 'needs_cert' | 'paused' | 'queued' | 'error', author }：哪个作者上次同步成了什么
     this.lastSyncAt = null;
     this.lastError = null;
@@ -323,11 +326,21 @@ class Board {
     this.writes = next.catch(e => console.error('Token 消耗榜写不进记录：', message(e)));
     return this.writes;
   }
-  // 本机桶里算作当前作者的：有好友网关就按它的身份（没有身份只含无身份的行）；没装好友插件时确认不了本机根身份，带 person 的访客与他人的未签桶一律不算机主自用，只留无 person 的行。
+  // 本机桶里算作机主的：匿名桶（无 person）与机主本人的桶（person 是机主身份）；别的 person 的访客与他人的未签桶一律不算机主自用。
+  // 机主身份：有好友网关就是它给的本机作者（没有身份就没有机主身份）；没有网关就退到本机 coda/accord@1 的 spec.author，读不到也是没有。
   async ownRows(gateway, from, to, loadSame = this.sameLoader()) {
+    const owner = gateway ? gateway.status.author ?? null : await this.accordOwner();
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
     const buckets = (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
-    return gateway ? ownBuckets(buckets, gateway.status.author ?? null) : unsignedBuckets(buckets);
+    return ownBuckets(buckets, owner);
+  }
+  // 本机核心资源 coda/accord@1 的 spec.author（机主本人的根身份，与好友网关签名用的是同一个）；没装、没权限、没绑定都是 null，不抛错。
+  async accordOwner() {
+    try {
+      const author = (await this.coda.get(ACCORD))?.spec?.author;
+      this.owner = typeof author === 'string' && author ? author : null;
+    } catch { this.owner = null; }
+    return this.owner;
   }
   usageSpec(kind, id, body, author) { return { record: 'usage', kind, id, author, sourceId: this.sourceId, legacy: this.source.legacy, body }; }
   // 本机曲线约每分钟重算一次，只查最近 48 小时的桶。
@@ -360,6 +373,12 @@ class Board {
         if (primed && status && status.receiptSeq !== this.receiptSeq) { this.receiptSeq = status.receiptSeq; this.later('receiptDebounce', () => this.receiptTick()); }
       }, { scope: 'local' }));
     } catch {}   // 老后端没有可订阅的提供机状态：同步时照读
+    // 没有好友网关时机主身份取自本机 Accord：它的作者变了（绑了身份、换了身份），带 person 的自用桶归属跟着变，重算本机用量；有网关时用网关的，不理它。
+    try {
+      this.disposables.push(await this.coda.watch(ACCORD.kind, ({ entry } = {}) => {
+        if (primed && !this.gatewayAvailable && (entry?.spec?.author ?? null) !== this.owner) this.later('ownerDebounce', () => this.sync());
+      }, { id: ACCORD.id }));
+    } catch {}   // 没有 Accord：机主身份读不到，只留匿名桶
     primed = true;
   }
   later(slot = 'debounce', run = () => this.mirrorTick()) {
@@ -427,7 +446,7 @@ class Board {
     } catch (e) { if (NO_CAPABILITY.has(e?.code)) this.pluginNames = {}; }
   }
   // 好友网关里的好友（includePending: false）、好友与自己别的设备发布的三种记录，镜像成目录里的记录。本机自己发布的不镜像（本机用量记录就是它们的正本）。
-  // 某个作者的某一种读失败，留着上一份，不让它从目录里消失；没有好友网关就清空。
+  // 某个作者的某一种读失败或没读全，留着上一份，不让它从目录里消失；没有好友网关就清空。
   async refreshMirror(gateway) {
     if (!gateway) {
       if (!this.gatewayUnready) { this.friends = []; this.mirror.clear(); this.mirrorCut.clear(); }
@@ -444,10 +463,8 @@ class Board {
     for (const author of authors) {
       for (const kind of MIRROR_KINDS) {
         let read;
-        try { read = await this.fetchAllRecords(gateway.ref, { kind, author, ...(kind === RESOURCE_USAGE_KIND && { includeAudience: true }) }); } catch { if (kind === RESOURCE_USAGE_KIND) this.mirrorCut.add(author); continue; }   // 读失败：留着上一份，标成没读全
-        if (kind === RESOURCE_USAGE_KIND) {
-          if (read.truncated) { this.mirrorCut.add(author); continue; }   // 没读全：留着这个作者上一份完整的
-        }
+        try { read = await this.fetchAllRecords(gateway.ref, { kind, author, ...(kind === RESOURCE_USAGE_KIND && { includeAudience: true }) }); } catch { if (kind === RESOURCE_USAGE_KIND) this.mirrorCut.add(author); continue; }   // 读失败：留着上一份，回执另标成没读全
+        if (read.truncated) { if (kind === RESOURCE_USAGE_KIND) this.mirrorCut.add(author); continue; }   // 没读全（游标重复或缺失、翻到上限）：四种记录一样留着这个作者这一种上一份完整的，不拿截断的前缀覆盖
         const sized = read.records
           .filter(record => typeof record?.id === 'string' && record.id.length <= 256 && Number.isFinite(record.version) && record.body && typeof record.body === 'object' && !Array.isArray(record.body)
             && !(author === self && mine.some(sourceId => ownedBySource(kind, record.id, sourceId))) && !(kind === RESOURCE_USAGE_KIND && ('cert' in record || !isPublicAudience(record.audience))))

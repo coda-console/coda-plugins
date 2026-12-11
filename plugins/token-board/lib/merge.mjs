@@ -82,9 +82,11 @@ function aggregate(records, authors, from, to, bucketOf, receipts = []) {
  *   每项带 `author`、`displayId`（`昵称 #4位尾号`，同昵称且尾号相撞时向左加位）、`self`、`rank`、合计与分模型；`self` 项另带 `allLocal`（参与榜单的记录里没有仅镜像的远端设备时为 true）；`unshared` 是没分享的好友个数；
  * - `trend`：给了 `range`（today、7d、30d，见 usage.mjs 的 trendBuckets）才有，累计 Token 的走势 `{ starts, lines }`：`starts` 是各时间桶的起点，
  *   `lines` 每个榜单行一条 `{ author, self, cumulative }`（按榜单顺序，取这一行作者的 series，所以「我」那行含经镜像收到的同作者别的设备，两个本机身份各有一条）；
- *   榜单没有行时只有一条「我」`{ author: null, self: true, cumulative }`（各台本机用量的合计，和 `mine` 一致）；
+ *   榜单没有行时只有一条「我」`{ author: null, self: true, cumulative }`（各台本机用量的合计，和 `mine` 一致）；没有好友网关、榜上没有本人的行（只有签认访客）而 `mine` 有用量时，
+ *   这条「我」排在最前、再叠上榜单各行的线，访客上榜不会让机主自己的曲线消失；
  *   `cumulative` 与 `starts` 等长，没有用量的桶沿用上一个值，终点就是对应行的 `totalTokens`（行进榜单的聚合时顺手按桶记的，不另挑记录）；
- * - 消费方根签的通用资源消耗记录（`coda/resource-usage`，来自提供机本地回执与好友镜像，按 (作者, kind, id) 去重）：签名人进消耗榜候选（不在好友里也上榜，不改 `board.friends` 与 `board.unshared`），
+ * - 消费方根签的通用资源消耗记录（`coda/resource-usage`，来自提供机本地回执与好友镜像，按 (作者, kind, id) 去重）：签名人进消耗榜候选（不在好友里也上榜，不改 `board.friends` 与 `board.unshared`；
+ *   持有回执只让人上榜（`hasReceipts`），不算开了设备用量分享（`shared`）：关了分享、只签了访客回执的好友照样计在 `unshared` 与借用榜的「什么都没分享」里），
  *   槽位并入时间窗合计、金额与趋势；榜单每项另带 `apps`（有应用标签或回执时才有）：按 `app` 汇总 `{ app, name, ...合计与分模型 }`，`name` 取插件记录里的显示名、没有就是 `app` 本身，空串 `app` 是普通会话；
  * - `states`：各台的状态记录 `{ id, owner, machine, ...spec }`，页面拿它画分享开关与页脚；
  * - `lending`：时间窗里和好友之间的借用（lending.mjs 的 summarizeLending），不改上面任何合计。
@@ -158,7 +160,7 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   const mirrored = new Set(remote.map(spec => spec.author));
   const people = aggregate(records, [...authors, ...receiptAuthors], from, to, trend?.indexOf, receipts).entries
     .map(({ apps, ...person }) => ({ ...withTotals(person, prices), ...(apps && { apps: apps.map(({ series, ...app }) => ({ ...withTotals(app, prices), name: pluginNames.get(app.app) ?? app.app })) }), self: selves.has(person.author), ...(selves.has(person.author) && { allLocal: !mirrored.has(person.author) }), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
-  const ranked = people.filter(person => person.shared).map((person, index) => ({ ...person, rank: index + 1 }));
+  const ranked = people.filter(person => person.shared || person.hasReceipts).map((person, index) => ({ ...person, rank: index + 1 }));
   const board = { friends: people.filter(person => !person.self && friendSet.has(person.author)).length, entries: ranked, unshared: people.filter(person => !person.shared && friendSet.has(person.author)).length };
 
   // 借用的慈善榜（originOut）与乞讨榜（finalIn）：来源的取舍同上，同一（作者, sourceId）有本机的借用记录就不用镜像、退休来源不要、撤回的不要；
@@ -225,7 +227,11 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   };
 
   const cumulative = series => { let sum = 0; return trend.starts.map((_, bucket) => (sum += series.get(bucket) ?? 0)); };
-  const lines = trend && (ranked.length ? ranked.map(person => ({ author: person.author, self: person.self, cumulative: cumulative(person.series) })) : [{ author: null, self: true, cumulative: cumulative(mine.series) }]);
+  const mineLine = trend && { author: null, self: true, cumulative: cumulative(mine.series) };
+  // 没有本人的行（没有好友网关、只有签认的访客上榜）时，本机合计的线仍在：有用量才叠上，访客上榜不让机主自己的曲线消失。
+  const lines = trend && (ranked.length
+    ? [...(!ranked.some(person => person.self) && mineLine.cumulative.at(-1) > 0 ? [mineLine] : []), ...ranked.map(person => ({ author: person.author, self: person.self, cumulative: cumulative(person.series) }))]
+    : [mineLine]);
 
   return { mine, board, charity: lendingBoard(1), begging: lendingBoard(0), lending: summarizeLending(lending, { from, to, prices }), ...(trend && { trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
 }

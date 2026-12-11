@@ -1147,3 +1147,64 @@ test('零好友（没有好友网关）但已有签认访客上榜：照常画�
   const empty = (await open(t, [stateOf(X, { author: A, friends: [] })])).page;
   assert.ok(empty.text().includes('还没有好友'), '没有访客时仍是空状态');
 });
+
+test('没有好友网关的宿主收到访客回执：趋势图保留机主自己的本机合计线并叠上访客的线；访客回执落在昨天、机主今天有消耗时今日图仍画机主的线', async t => {
+  const SLOT = DAY + 3_600_000;
+  const guest = (day, slot) => resourceUsageOf(X, { author: C, kind: 'coda/resource-usage', id: `prov/${day}`, version: 1, sig: 'aa', body: { v: 1, provider: 'prov', day, unit: 'token', items: [
+    { app: 'eggclaw-label', model: { a: 'gpt-5', i: 'openai-responses' }, slots: [[slot, 1000, 0, 0, 0]] }] } });
+  const owner = [stateOf(X, { author: null, friends: [] }), ...usageOf(X, { author: null, sourceId: 'x', buckets: [bucket(DAY + 1000, 400)] })];
+  let { page } = await open(t, [...owner, guest('2026-11-20', SLOT)]);
+  assert.equal(rowsOf(page).length, 1, '榜上只有访客');
+  assert.equal(groups(page).length, 2, '访客的线叠在机主自己的线上');
+  assert.deepEqual(strokes(page).map(stroke => stroke.startsWith('var(--coda-accent')), [false, true], '机主的线用强调色、在最上层');
+  assert.equal(texts(page, 'ylabel').at(-1), '1.00K', '纵轴按两条线里高的那条（访客 1.00K，机主自己累计 400）');
+  ({ page } = await open(t, [...owner, guest('2026-11-19', SLOT - 86_400_000)]));
+  assert.ok(svgOf(page), '访客回执在昨天、今天没有用量：机主今天有消耗，今日图照样画');
+  assert.equal(groups(page).length, 2);
+  assert.ok(strokes(page).at(-1).startsWith('var(--coda-accent'), '机主的线在');
+  assert.equal(page.all(n => n.tag === 'svg').length, 1);
+  ({ page } = await open(t, [stateOf(X, { author: null, friends: [] }), guest('2026-11-19', SLOT - 86_400_000)]));
+  assert.equal(svgOf(page), undefined, '谁今天都没有用量：不画空图');
+});
+
+test('零好友、榜上只有本人且带着已签回执的应用明细：本人的行留在榜上，展开仍能看到应用标签、型号与估算金额，不退成「还没有好友」', async t => {
+  const SLOT = DAY + 3_600_000;
+  const receipt = resourceUsageOf(X, { author: A, kind: 'coda/resource-usage', id: 'prov/2026-11-20', version: 1, sig: 'aa', body: { v: 1, provider: 'prov', day: '2026-11-20', unit: 'token', items: [
+    { app: 'eggclaw-label', model: { a: 'gpt-5', i: 'openai-responses' }, slots: [[SLOT, 1000, 0, 0, 0]] }] } });
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [] }), receipt, pluginsOf(X, { 'eggclaw-label': '小蛋标注' })]);
+  assert.ok(!page.text().includes('还没有好友'));
+  const rows = rowsOf(page);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].attrs.class, 'row me', '本人的行');
+  page.all(n => n.tag === 'button', rows[0])[0].fire('click');
+  await flush();
+  const head = page.all(n => n.tag === 'button' && n.textContent.includes('小蛋标注'))[0];
+  assert.ok(head && head.textContent.includes('1.00K') && head.textContent.includes('$1.00'), '应用标签、Token 与估算金额');
+  head.fire('click');
+  await flush();
+  assert.ok(page.all(n => n.attrs?.class === 'items app-models')[0].textContent.includes('gpt-5'), '展开后分型号');
+  // 零好友、本人的回执只有普通会话（没有应用标签）：行照样留着，展开看得到型号与金额，只是没有「应用」一节。
+  const plain = resourceUsageOf(X, { author: A, kind: 'coda/resource-usage', id: 'prov/2026-11-20', version: 1, sig: 'aa', body: { v: 1, provider: 'prov', day: '2026-11-20', unit: 'token', items: [
+    { app: '', model: { a: 'gpt-5', i: 'openai-responses' }, slots: [[SLOT, 1000, 0, 0, 0]] }] } });
+  const bare = (await open(t, [stateOf(X, { author: A, friends: [] }), plain])).page;
+  assert.equal(rowsOf(bare).length, 1);
+  bare.all(n => n.tag === 'button', rowsOf(bare)[0])[0].fire('click');
+  await flush();
+  assert.ok(bare.text().includes('gpt-5') && !bare.text().includes('还没有好友') && !bare.text().includes('应用'));
+});
+
+test('WebView 没有 Node 的 Buffer：带签认回执的榜单照常渲染，本人与访客的应用明细可展开', async t => {
+  const SLOT = DAY + 3_600_000;
+  const receipt = author => resourceUsageOf(X, { author, kind: 'coda/resource-usage', id: 'prov/2026-11-20', version: 1, sig: 'aa', body: { v: 1, provider: 'prov', day: '2026-11-20', unit: 'token', items: [
+    { app: 'eggclaw-label', model: { a: 'gpt-5', i: 'openai-responses' }, slots: [[SLOT, 1000, 0, 0, 0]] }] } });
+  const buffer = Object.getOwnPropertyDescriptor(globalThis, 'Buffer');
+  t.after(() => Object.defineProperty(globalThis, 'Buffer', buffer));
+  delete globalThis.Buffer;
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [B] }), receipt(C), pluginsOf(X, { 'eggclaw-label': '小蛋标注' })]);
+  assert.equal(typeof globalThis.Buffer, 'undefined');
+  const row = rowsOf(page)[0];
+  assert.ok(row, '签认访客上榜');
+  page.all(n => n.tag === 'button', row)[0].fire('click');
+  await flush();
+  assert.ok(page.all(n => n.tag === 'button' && n.textContent.includes('小蛋标注') && n.textContent.includes('1.00K')).length === 1);
+});

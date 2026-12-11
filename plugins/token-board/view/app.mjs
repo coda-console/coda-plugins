@@ -418,7 +418,7 @@ const addButton = () => h('button', { class: 'act', onclick: addFriend }, '添�
 const NO_FRIENDS = '还没有好友。加了好友、对方也开着分享，就能在这里比一比。';
 const noFriends = title => h('section', {}, h('h2', {}, title), h('p', { class: 'empty' }, NO_FRIENDS), h('div', { class: 'empty-act' }, addButton()));
 function leaderboard({ friends, entries, unshared }, colors) {
-  if (!friends && !entries.some(one => !one.self)) return noFriends('好友榜');   // 零好友但已有签认访客上榜时照常画榜
+  if (!friends && !entries.some(one => !one.self || one.apps?.length)) return noFriends('好友榜');   // 零好友但已有签认访客上榜、或本人行带着已签回执的应用明细（零好友访客自己看自己）时照常画榜，留着展开入口
   return h('section', {},
     h('h2', {}, '好友榜', addButton()),
     h('div', { class: 'list' }, entries.map(e => entry(e, colors.get(e.author)))),

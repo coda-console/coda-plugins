@@ -24,6 +24,7 @@
   "optionalUses": {
     "friends/social@1": ["read", "publish"],
     "friends/agent-lending@1": ["read"],
+    "coda/accord@1": ["read"],
     "coda/usage@1": ["executions"],
     "coda/plugin@1": ["read"],
     "magpie/models@1": ["read"],
