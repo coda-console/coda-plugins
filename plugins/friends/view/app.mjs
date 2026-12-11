@@ -1288,24 +1288,34 @@ function drawPacketDays() {
   fill(pk.form.days, PACKET_DAYS.map(days => h('button', { type: 'button', role: 'radio', class: pk.days === days ? 'on' : '', 'aria-checked': String(pk.days === days),
     onclick: () => { if (pk.days !== days || pk.form.custom.value !== '') pk.issuing = null; pk.days = days; pk.form.custom.value = ''; drawPacketDays(); drawPacketSummary(); } }, `${days} 天`)));
 }
+// 页面在 sandbox iframe（coda-view://）里，iOS WKWebView 下不算安全上下文，crypto.randomUUID 是 undefined；
+// 用不受此限的 getRandomValues 拼一个 RFC 4122 v4 UUID（小写 8-4-4-4-12，正本按 UUID 校验 packetId）。
+function uuidV4() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const hex = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 // 发包的幂等号（pk.issuing）：没动过表单的超时或失败重试沿用同一个 packetId，正本据此给回已发的那个，不会发出第二个；
 // 任一表单项一编辑就清掉（改了又改回原值也算新的一份），弹层关了（pk 作废）或发成功了同样换新号。
 async function issuePacket() {
   const mine = pk, draft = packetDraft();
   if (!mine || mine.busy || draft.problem) return;
   Object.assign(mine, { busy: true, problem: null });
-  drawPackets();
-  const source = sourceOf(mine.agent), input = { agent: source.id, sourceKind: source.kind, perShareMicroUsd: draft.perShareMicroUsd, shares: draft.shares, days: draft.days };
-  mine.issuing ??= crypto.randomUUID();
+  // 置忙之后的每一步（含取幂等号、发出请求）都在 try 里：哪一步抛错都要解除忙碌、写出原因，按钮不能停在「正在签发…」。
   try {
+    drawPackets();
+    const source = sourceOf(mine.agent), input = { agent: source.id, sourceKind: source.kind, perShareMicroUsd: draft.perShareMicroUsd, shares: draft.shares, days: draft.days };
+    mine.issuing ??= uuidV4();
     mine.made = await ask(mine.m, 'packets.issue', { ...input, packetId: mine.issuing }, undefined, 60_000);
     mine.copied = false;
     mine.issuing = null;
-  } catch (e) { mine.problem = e.message; }
-  mine.busy = false;
-  if (pk !== mine) return;
-  drawPackets();
-  readPackets(mine);
+  } catch (e) { mine.problem = e?.message ?? String(e); }
+  finally {
+    mine.busy = false;
+    if (pk === mine) { drawPackets(); readPackets(mine); }
+  }
 }
 async function copyPacket() {
   const mine = pk;
@@ -1361,6 +1371,8 @@ function packetRow(packet) {
 }
 function drawPackets() {
   if (!pk) return;
+  // 按钮的禁用态与文案先画：后面哪块渲染出错，也不会让按钮停在上一次的忙碌态。
+  drawPacketSummary();
   const { form, made } = pk;
   form.agent.disabled = pk.busy;
   fill(form.agent, h('option', { value: '' }, '选择要发的 Agent'), (pk.agents ?? []).map(one => {
@@ -1378,7 +1390,7 @@ function drawPackets() {
   fill(form.notice, pk.problem ? h('p', { class: 'error', role: 'alert' }, pk.problem) : null);
   const result = made ? h('div', { class: 'stack' },
     h('p', { class: 'ok' }, `已发出：${made.agentName} · 每份 ${usd(made.perShareMicroUsd)} × ${made.shares} 份`),
-    h('div', { class: 'qr' }, qrSvg(made.code)),
+    packetQr(made.code),
     h('div', { class: 'code-line mono selectable', 'aria-label': '红包分享码' }, h('span', { class: 'truncate' }, made.code)),
     h('div', { class: 'line' }, h('button', { class: 'btn', type: 'button', onclick: copyPacket }, pk.copied ? '已复制' : '复制分享码'),
       h('button', { class: 'btn quiet', type: 'button', onclick: () => { pk.made = null; drawPackets(); } }, '再发一个')),
@@ -1390,7 +1402,11 @@ function drawPackets() {
         h('div', { class: 'stack' }, '有效期', form.days, form.custom), form.summary, form.notice, h('div', { class: 'actions' }, form.issue));
   fill(packetsDialog.body, h('div', { class: 'stack' }, issueForm, result, h('h4', { class: 'sub-head' }, '发过的红包'), pk.form.list));
   drawPacketList();
-  drawPacketSummary();
+}
+// 二维码画不出（编码库抛错）时照样给出分享码与复制按钮，只在二维码处写明原因。
+function packetQr(code) {
+  try { return h('div', { class: 'qr' }, qrSvg(code)); }
+  catch (e) { return h('p', { class: 'error', role: 'alert' }, `二维码画不出来：${e?.message ?? String(e)}，请复制分享码发给好友`); }
 }
 // 发过的红包单独重画（行尾菜单经整页 draw 开合），不动上面的输入框。
 function drawPacketList() {
