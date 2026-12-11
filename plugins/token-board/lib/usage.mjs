@@ -267,12 +267,12 @@ const countsOf = row => Object.fromEntries(FIELDS.map((field, i) => [field, row[
 // asked、served、旧标签是身份：记录两端原样保存、按字符串完全相等比较，边界上只验类型与长度（同后端：1–200 字、不含 NUL）；清洗留给渲染层。
 const validName = value => typeof value === 'string' && value.length > 0 && Array.from(value).length <= 200 && !value.includes('\0');
 // v3 的一行 `{ a, s, u, i, m, n }`：旧标签 m 单独成立，否则 a、s、i 至少有一个（只带服务的行也合法），`u` 是可选的归并名；任何一项不合格整行丢弃，返回 null。
-// `any`（消费方签的资源消耗回执里的 model，协议允许 i、a、s、u、m 的任意非空子集，只带 `u` 的也合法）：五项里有一项就成立，不要求 m 单独。
+// `any`（消费方签的资源消耗回执里的 model，接口名 i 按协议是任意 1–200 字非 NUL 字符串，设备归档的 i 仍须是 API_KIND；协议允许 i、a、s、u、m 的任意非空子集，只带 `u` 的也合法）：五项里有一项就成立，不要求 m 单独。
 // `normalized`（记录体的 `normalized: true`）：`u` 已是最终名字，原样保留；没有的旧记录里的 `u` 若是旧版 Magpie 自动推导、没按 -free／:free 归并过的名字（legacyAutoSame），补做一次原始名的归并；显式命名的保留原样。
 function wireRead(item, normalized, { any = false } = {}) {
   if (!item || typeof item !== 'object' || !validRow(item.n)) return null;
   const [asked, served, same, model] = [item.a, item.s, item.u, item.m].map(value => value ?? null), api = item.i ?? null;
-  if ([asked, served, same, model].some(value => value !== null && !validName(value)) || (api !== null && !(typeof api === 'string' && API_KIND.test(api)))) return null;
+  if ([asked, served, same, model].some(value => value !== null && !validName(value)) || (api !== null && !(any ? validName(api) : typeof api === 'string' && API_KIND.test(api)))) return null;
   if (any ? [asked, served, same, model, api].every(value => value === null) : model !== null ? asked !== null || served !== null || same !== null || api !== null : asked === null && served === null && api === null) return null;
   return { api, asked, served, same: normalized || same === null || !legacyAutoSame(asked, same) ? same : canonicalModelName(same), model, ...countsOf(item.n) };
 }
