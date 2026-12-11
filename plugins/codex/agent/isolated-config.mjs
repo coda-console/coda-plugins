@@ -8,6 +8,8 @@ const disabledFeatures = [
   'shell_tool', 'view_image', 'code_mode', 'code_mode_only', 'js_repl', 'tool_search', 'apps', 'plugins',
   'goals', 'sleep_tool', 'current_time_reminder', 'image_generation', 'request_permissions_tool',
   'web_search_request', 'multi_agent', 'multi_agent_v2', 'shell_snapshot', 'memories',
+  // Send the current tool table each turn, including on Responses Lite, without retaining stale MCP declarations in history.
+  'incremental_tools', 'incremental_tools_legacy', 'incremental_tools_legacy_gcp',
   'skill_mcp_dependency_install', 'default_mode_request_user_input', 'enable_mcp_apps',
 ];
 

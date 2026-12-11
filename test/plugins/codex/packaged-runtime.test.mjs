@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { assertModelTools, captureEvidence, fakeResponses } from '../../helpers/codex-responses.mjs';
+import { assertNativeMcpTools, png } from './mcp-fixture.mjs';
 import { stdioTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
 import { identity } from '../../../plugins/codex/scripts/manager.mjs';
 
@@ -18,17 +19,18 @@ const entry = fileURLToPath(new URL('../../../plugins/codex/agent/entry.mjs', im
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const MARKERS = ['skills_instructions', 'skill-creator', 'HOST-DEVELOPER-MARKER', 'HOST-MCP-MARKER', 'HOST-SKILL-MARKER', 'AGENTS-MD-MARKER', 'CODEX-MD-MARKER', 'PROJECT-CONFIG-MARKER',
   'FAILED-OPENING-INSTRUCTIONS'];
-const SEALED = ['namespace:coda_coda', 'coda_coda.lookup'];
+const SEALED = ['namespace:mcp__coda', 'mcp__coda.lookup'];
+const LEGACY = ['namespace:coda_coda', 'coda_coda.lookup'];
 
 // The agent as the host starts it, with `loader` (a module source, or none) imported first.
-async function start(t, dir, env, loader) {
+async function start(t, dir, env, loader, onMessage) {
   const imports = [];
   if (loader) {
     const file = join(dir, `loader-${Math.random().toString(36).slice(2)}.mjs`);
     await writeFile(file, loader);
     imports.push('--import', pathToFileURL(file).href);
   }
-  const agent = new AgentProcess({ command: `exec ${[process.execPath, ...imports, entry].map(quote).join(' ')}`, cwd: env.PROJECT ?? dir,
+  const agent = new AgentProcess({ onMessage, command: `exec ${[process.execPath, ...imports, entry].map(quote).join(' ')}`, cwd: env.PROJECT ?? dir,
     env: { PATH: process.env.PATH, HOME: join(dir, 'home'), CODA_AGENT_POLICY: 'packaged', CODA_PLUGIN_STATE: join(dir, 'state'), ...env } });
   t.after(() => agent.kill());
   return agent;
@@ -85,9 +87,11 @@ async function hostFiles(dir, expiring, login) {
 // `mute` closes its output as it is called, and goes on running; `stubborn` ignores SIGTERM and ends only as its input does, and
 // `deaf` ignores SIGTERM and the end of its input alike.
 const MCP_SERVER = `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 const [calls, pids, mode] = process.argv.slice(2);
+const contract = join(dirname(pids), 'contract.json');
 appendFileSync(pids, process.pid + '\\n');
 if (mode === 'broken') process.exit(1);
 if (mode === 'stubborn' || mode === 'deaf') process.on('SIGTERM', () => {});
@@ -97,7 +101,7 @@ createInterface({ input: process.stdin }).on('close', () => { if (mode === 'stub
   const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') say({ id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'coda', version: '1' } } });
   else if (method === 'tools/list') {
-    say({ id, result: { tools: [{ name: mode === 'other' ? 'other_lookup' : 'lookup', description: 'Look up an evaluation case', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }] } });
+    say({ id, result: { tools: existsSync(contract) ? JSON.parse(readFileSync(contract)) : [{ name: mode === 'other' ? 'other_lookup' : 'lookup', description: 'Look up an evaluation case', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }] } });
     if (mode === 'exits') process.stdout.end(() => process.exit(0));
   }
   else if (method === 'tools/call' && mode === 'mute') {
@@ -105,9 +109,12 @@ createInterface({ input: process.stdin }).on('close', () => { if (mode === 'stub
     setInterval(() => {}, 60_000);
   }
   else if (method === 'tools/call') {
-    appendFileSync(calls, JSON.stringify({ arguments: params.arguments, token: process.env.CODA_TOKEN }) + '\\n');
-    say({ id, result: { content: [{ type: 'text', text: 'case ' + params.arguments.id + ' is ready' }] } });
-  }
+    appendFileSync(calls, JSON.stringify({ arguments: params.arguments, token: process.env.CODA_TOKEN, cwd: process.cwd() }) + '\\n');
+    const key = params.arguments.id;
+    if (key === 'failure') say({ id, result: { isError: true, content: [{ type: 'text', text: 'case unavailable' }] } });
+    else say({ id, result: { content: [{ type: 'text', text: 'case ' + key + ' is ready' },
+      ...(key === 'image' ? [{ type: 'image', mimeType: 'image/png', data: ${JSON.stringify(png)} }] : [])] } });
+  } else if (id !== undefined) say({ id, error: { code: -32601, message: 'Method not found' } });
 });`;
 
 // A `coda` stdio MCP service as the host gives it, from `dir`, in `mode`.
@@ -141,9 +148,13 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
   const renewed = accessToken(3600);
   const calls = join(dir, 'calls.jsonl'), sessionTmp = join(dir, 'session-tmp');
   await writeFile(join(dir, 'mcp.mjs'), MCP_SERVER);
-  const h = { dir, calls, project, access, callTool: false };
-  const selectTool = body => h.callTool && !body.input.some(item => item.type === 'function_call_output')
-    ? { name: 'lookup', namespace: 'coda_coda', arguments: { id: 'case-7' } } : undefined;
+  const updates = [];
+  const h = { dir, calls, project, access, callTool: false, updates };
+  const selectTool = body => h.callTool && body.input.findLastIndex(item => item.type === 'function_call_output')
+    < body.input.findLastIndex(item => item.role === 'user')
+    ? typeof h.callTool === 'object' ? h.callTool
+      : { name: 'lookup', namespace: h.legacy ? 'coda_coda' : 'mcp__coda', arguments: { id: h.callTool === true ? 'case-7' : h.callTool } }
+    : undefined;
   const proxyOrigin = 'http://codex-routing.invalid';
   const routingPath = (routingProxy ? proxyOrigin : '') + '/backend-api/wham/accounts/check';
   const servers = {
@@ -178,6 +189,14 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
         if (source.split(before).length !== 2) throw new Error('missing adapter anchor');
         return { ...loaded, source: source.replace(before, () => after) };
       }
+      if (process.env.FIXTURE_LEGACY_START && url.endsWith('/agent/sealed-adapter.mjs')) {
+        const source = loaded.source.toString();
+        return { ...loaded, source: source.replace('if (resume && runtime.tools.hasManifest(params.threadId)) return runtime.tools.thread(params, true, send, restored);',
+          'if (!resume || runtime.tools.hasManifest(params.threadId)) return runtime.tools.thread(params, resume, send, restored);') };
+      }
+      if (process.env.FIXTURE_LEGACY_START && url.endsWith('/agent/packaged-entry.mjs')) {
+        return { ...loaded, source: loaded.source.toString().replace("legacy = message.method !== 'session/new' && tools.hasManifest(params.sessionId);", 'legacy = true;') };
+      }
       if (!url.endsWith('/isolated-config.mjs')) return loaded;
       const source = loaded.source.toString();
       const config = 'export const packagedConfig = catalog => ({ ...isolatedConfig(catalog),', env = "LANG: 'en_US.UTF-8',";
@@ -204,9 +223,11 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
     ask, reply, servers, renewed, authorization, routingPath,
     notify: (method, params) => agent.notify(method, params),
     // The agent of the session `identity` (its CODA_SESSION_TMP or CODA_THREAD_ID), after the one before ends with its input.
-    async start(identity = { CODA_SESSION_TMP: sessionTmp }) {
+    async start(identity = { CODA_SESSION_TMP: sessionTmp }, legacyStart = false) {
       if (agent) assert.notEqual(await agent.closeInput(5000), null, 'the agent did not end with its input');
-      agent = await start(t, dir, { ...env, ...identity }, loader);
+      agent = await start(t, dir, { ...env, ...identity, ...legacyStart && { FIXTURE_LEGACY_START: '1' } }, loader, message => {
+        if (message.method === 'session/update') updates.push(message.params.update);
+      });
       return ask('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true } })
         .catch(error => { throw new Error(`${error.message}\n${agent.stderr}`); });
     },
@@ -219,7 +240,7 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
     set: (configId, value) => ask('session/set_config_option', { sessionId: h.sessionId, configId, value }),
     // A prompt, whose model requests (ChatGPT's backend is also told of Codex's analytics) all go to `on`, on `model` at `effort`,
     // with the host's tools alone (`tools`), Coda's session instructions and nothing of the host's files.
-    async prompt(phase, { on, model = 'gpt-6.2-sol', effort, count = 1, tools = SEALED, blocks = [{ type: 'text', text: phase }] }) {
+    async prompt(phase, { on, model = 'gpt-6.2-sol', effort, count = 1, tools = h.legacy ? LEGACY : SEALED, blocks = [{ type: 'text', text: phase }] }) {
       const starts = Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, server.requests.length]));
       assert.equal((await ask('session/prompt', { sessionId: h.sessionId, prompt: blocks })).stopReason, 'end_turn');
       let sent;
@@ -228,7 +249,7 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
         assert.equal(requests.length, name === on ? count : 0, `${phase} on ${name}`);
         if (name !== on) continue;
         captureEvidence(t, phase, requests);
-        assertModelTools(requests, tools);
+        (h.legacy ? assertModelTools : assertNativeMcpTools)(requests, tools);
         for (const request of requests) {
           assert.equal(request.body.model, model);
           if (effort) assert.equal(effortOf(request.body), effort, phase);
@@ -306,10 +327,10 @@ test('a packaged session on a ChatGPT account keeps only the host MCP tools thro
     await h.prompt('session/new', { on: 'own', effort: 'low' });
 
     h.callTool = true;
-    const [, followUp] = await h.prompt('dynamicTools → item/tool/call → stdio MCP', { on: 'own', count: 2 });
+    const [, followUp] = await h.prompt('native MCP → stdio tool call', { on: 'own', count: 2 });
     h.callTool = false;
     assert.match(JSON.stringify(followUp.body.input.find(item => item.type === 'function_call_output')), /case case-7 is ready/);
-    assert.deepEqual((await readFile(h.calls, 'utf8')).trim().split('\n').map(line => JSON.parse(line)), [{ arguments: { id: 'case-7' }, token: 'coda-token' }]);
+    assert.deepEqual((await readFile(h.calls, 'utf8')).trim().split('\n').map(line => JSON.parse(line)), [{ arguments: { id: 'case-7' }, token: 'coda-token', cwd: h.project }]);
 
     await h.set('reasoning_effort', 'high');
     await h.prompt('thought_level: high', { on: 'own', effort: 'high' });
@@ -332,6 +353,94 @@ test('a packaged session on a ChatGPT account keeps only the host MCP tools thro
     await h.prompt('session/load in another process', { on: 'own', effort: 'high' });
     await h.assertIsolated();
   });
+
+test('native stdio MCP refreshes a changed contract on hot resume and cold load', { timeout: 15_000 }, async t => {
+  const h = await packagedSession(t, []);
+  const schema = name => ({ type: 'object', properties: { [name]: { type: 'string' } }, required: [name] });
+  const tool = (name, description, parameter) => ({ name, description, inputSchema: schema(parameter) });
+  const set = tools => writeFile(join(h.dir, 'contract.json'), JSON.stringify(tools));
+  await set([tool('lookup', 'Initial contract', 'id'), tool('obsolete', 'Initial only', 'id')]);
+  await h.start();
+  await h.open();
+  await h.prompt('before changes', { on: 'own', tools: [...SEALED, 'mcp__coda.obsolete'] });
+  await assert.rejects(readdir(join(h.dir, 'session-tmp', 'codex-packaged', 'tool-manifests')), { code: 'ENOENT' });
+
+  for (const [open, version, retired] of [['session/resume', 'hot', 'obsolete'], ['session/load', 'cold', 'extra_hot']]) {
+    const current = [tool('lookup', 'Changed contract ' + version, 'key_' + version), tool('extra_' + version, 'New tool', 'id')];
+    await set(current);
+    if (version === 'cold') await h.start();
+    await h.open(open);
+    const [request] = await h.prompt(version, { on: 'own', tools: [...SEALED, 'mcp__coda.extra_' + version] });
+    const body = JSON.stringify(request.body);
+    assert.match(body, new RegExp('Changed contract ' + version));
+    assert.match(body, new RegExp('key_' + version));
+    assert.ok(!body.includes('mcp__coda.' + retired));
+    assert.ok(!body.includes('"name":"' + retired + '"'));
+  }
+});
+
+test('native stdio MCP forwards PNG output and preserves successful and failed ACP tool details', { timeout: 15_000 }, async t => {
+  const h = await packagedSession(t, ['first']);
+  await h.start();
+  await h.open();
+  await h.set('model', 'first/test-first');
+  for (const key of ['image', 'failure']) {
+    h.callTool = key;
+    const from = h.updates.length;
+    const [, followUp] = await h.prompt('tool result ' + key, { on: 'first', model: 'test-first', count: 2 });
+    const updates = h.updates.slice(from);
+    const terminal = updates.find(update => update.sessionUpdate === 'tool_call_update' && update.rawOutput);
+    assert.deepEqual(terminal?.rawInput, { server: 'coda', tool: 'lookup', arguments: { id: key } });
+    const { result, error } = terminal.rawOutput;
+    assert.equal(error, null);
+    if (key === 'image') {
+      assert.equal(terminal.status, 'completed');
+      assert.deepEqual(result.content[1], { type: 'image', mimeType: 'image/png', data: png });
+      assert.ok(followUp.body.input.some(item => item.type === 'function_call_output'
+        && item.output.some(part => part.type === 'input_image' && part.image_url === 'data:image/png;base64,' + png)));
+    } else {
+      assert.equal(terminal.status, 'failed');
+      assert.deepEqual(result.content, [{ type: 'text', text: 'case unavailable' }]);
+    }
+  }
+});
+
+test('the tool-only stdio service leaves native resources empty and unreadable', { timeout: 15_000 }, async t => {
+  const h = await packagedSession(t, ['first']);
+  await h.start();
+  await h.open();
+  await h.set('model', 'first/test-first');
+  for (const [name, argumentsValue, expected] of [
+    ['list_mcp_resources', {}, /"resources":\s*\[\]/],
+    ['list_mcp_resource_templates', {}, /"resourceTemplates":\s*\[\]/],
+    ['read_mcp_resource', { server: 'coda', uri: 'coda://private' }, /Method not found/],
+  ]) {
+    h.callTool = { name, arguments: argumentsValue };
+    const [, followUp] = await h.prompt(name, { on: 'first', model: 'test-first', count: 2 });
+    const { output } = followUp.body.input.findLast(item => item.type === 'function_call_output');
+    assert.match(output, expected);
+  }
+});
+
+test('a historical dynamicTools session resumes in the normal packaged runtime and reports rawOutput', { timeout: 15_000 }, async t => {
+  const h = await packagedSession(t, []);
+  h.legacy = true;
+  await h.start(undefined, true);
+  await h.open();
+  await h.prompt('persist old session', { on: 'own' });
+  const [manifest] = JSON.parse(await readFile(join(h.dir, 'session-tmp', 'codex-packaged', 'tool-manifests', h.sessionId + '.json')));
+  assert.equal(manifest.name, 'coda_coda');
+  await h.start();
+  await h.open('session/load');
+  h.callTool = true;
+  const from = h.updates.length;
+  await h.prompt('call the historical tool', { on: 'own', count: 2 });
+  const terminal = h.updates.slice(from).find(update => update.sessionUpdate === 'tool_call_update' && update.rawOutput);
+  assert.equal(terminal?.status, 'completed');
+  assert.deepEqual(terminal.rawOutput.contentItems, [{ type: 'inputText', text: 'case case-7 is ready' }]);
+  assert.equal(terminal.rawOutput.success, true);
+  assert.equal(typeof terminal.rawOutput.durationMs, 'number');
+});
 
 // Each request goes where its model is served, with that one's credentials alone: Codex's own models to Codex's backend with
 // the Codex login, a service's to that service with its key.
@@ -409,6 +518,8 @@ test('a packaged session offers the account\'s cached speeds, Ultrafast included
 // start in full stops what it started, and closing stops what was kept.
 async function stagedTools(t) {
   const dir = await mcpDir(t), tools = stdioTools(dir);
+  const stage = tools.stage;
+  tools.stage = (list, cwd) => stage(list, cwd, true);
   t.after(() => tools.close());
   const opened = async set => {
     await set.servers;
@@ -442,6 +553,7 @@ test('a call in flight on a stdio MCP service that closes its output but goes on
   for (let each = 0; each < 2; each++) {
     const started = Date.now(), result = await tools.call(call, token);
     assert.equal(result.success, false);
+    assert.match(result.contentItems[0].text, /MCP 服务 coda 的输出已关闭/);
     assert.ok(Date.now() - started < 1000, 'the call waited on a service whose output is closed');
   }
 });
@@ -495,11 +607,13 @@ for (const [why, mode] of [['other services', 'other'], ['services that fail to 
 test('a thread is restored only when codex-acp resumes it for a model provider, however long that takes, never for an opening', async () => {
   const { codaSealed, sealRuntime } = await import('../../../plugins/codex/agent/sealed-adapter.mjs');
   const asked = [];
-  sealRuntime({ tools: { thread: (params, resume, send, restored) => asked.push([resume, restored]) } });
-  await codaSealed.restoring(async () => { await new Promise(resolve => setTimeout(resolve, 10)); codaSealed.thread({ method: 'thread/resume', params: {} }, null); });
-  codaSealed.thread({ method: 'thread/resume', params: {} }, null);
-  codaSealed.thread({ method: 'thread/start', params: {} }, null);
-  assert.deepEqual(asked, [[true, true], [true, false], [false, false]]);
+  sealRuntime({ tools: { hasManifest: () => false, nativeConfig: restored => { asked.push(restored); return {}; } } });
+  const connection = { sendRequest: async method => method === 'thread/loaded/list' ? { data: [] } : {} };
+  const resume = () => codaSealed.thread(connection, { method: 'thread/resume', params: {} });
+  await codaSealed.restoring(async () => { await new Promise(resolve => setTimeout(resolve, 10)); await resume(); });
+  await resume();
+  await codaSealed.thread(connection, { method: 'thread/start', params: {} });
+  assert.deepEqual(asked, [true, false, false]);
 });
 
 // However the services of a session are stopped, one that ignores SIGTERM ends as its input does, and one that ignores both
@@ -534,6 +648,7 @@ test('a resume names its manifest by a thread ID that is a UUID, and nothing els
   // What a path out of the manifests would reach, and what a UUID in an array of one would, each taken for a manifest with nothing to check.
   const threadId = randomUUID();
   await writeFile(join(dir, 'outside.json'), '[]');
+  await mkdir(join(dir, 'tool-manifests'));
   await writeFile(join(dir, 'tool-manifests', `${threadId}.json`), '[]');
   let asked = false;
   for (const named of ['../outside', [threadId]])
@@ -590,7 +705,8 @@ test('packaged sessions keep their histories apart: another session neither list
 test('a failed session/load stops only the MCP services it started, and session/close stops the session\'s at once',
   { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
-    await h.start();
+    h.legacy = true;
+    await h.start(undefined, true);
     await h.open();
     const [kept] = await servicePids(h.dir);
     const refused = await h.reply('session/load', h.params('other', { sessionId: h.sessionId }));
@@ -629,7 +745,8 @@ test('a failed session/load stops only the MCP services it started, and session/
 test('a session/load that fails leaves the session\'s own instructions to what it goes on with, on a move to a model service too',
   { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
-    await h.start();
+    h.legacy = true;
+    await h.start(undefined, true);
     await h.open();
     const other = { mode: 'append', content: [{ type: 'text', text: 'FAILED-OPENING-INSTRUCTIONS' }] };
     const refused = await h.reply('session/load', h.params('other', { sessionId: h.sessionId, systemPrompt: other }));
@@ -647,7 +764,8 @@ test('a session/load that fails leaves the session\'s own instructions to what i
 test('openings asked at once are taken one at a time: a failing one stops only its services, the one after keeps its own',
   { timeout: 60_000 }, async t => {
     const h = await packagedSession(t, ['first']);
-    await h.start();
+    h.legacy = true;
+    await h.start(undefined, true);
     await h.open();
     const [first] = await servicePids(h.dir);
     const [refused, opened] = await Promise.all([
@@ -679,14 +797,15 @@ test('a session opened in place of another closes it: what names the one replace
       assert.equal(refused.error?.code, -32002, `${method}: ${JSON.stringify(refused)}`);
     }
     await h.set('model', 'first/test-first');
-    await h.prompt('moved to a model service on the session opened last', { on: 'first', model: 'test-first', tools: ['namespace:coda_coda', 'coda_coda.other_lookup'] });
+    await h.prompt('moved to a model service on the session opened last', { on: 'first', model: 'test-first', tools: ['namespace:mcp__coda', 'mcp__coda.other_lookup'] });
   });
 
 test('a session/close that codex-acp answers with an error still stops the session\'s services, and what names the session after is refused',
   { timeout: 60_000 }, async t => {
     // As the locked codex-acp does, the session is forgotten whatever its close met.
     const h = await packagedSession(t, ['first'], { adapter: ['      await this.codexClient.threadUnsubscribe({ threadId: sessionId });', '      throw new Error("CLOSE-FAILED");'] });
-    await h.start();
+    h.legacy = true;
+    await h.start(undefined, true);
     await h.open();
     const [kept] = await servicePids(h.dir);
     const closed = await h.reply('session/close', { sessionId: h.sessionId });

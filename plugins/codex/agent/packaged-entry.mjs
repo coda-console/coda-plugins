@@ -3,10 +3,9 @@
 // running in a home, temporary directory and empty workspace of this session's
 // own: under its `CODA_SESSION_TMP`, else under the plugin's state by its `CODA_THREAD_ID`, else a temporary one this process
 // removes as it ends. No other session's threads can be listed or loaded there, and nothing of this machine's or the project's
-// Codex configuration, MCP services, Skills or AGENTS.md reaches it. Every native tool is
-// off, in the catalog of each model and on the command line; its only tools are those of the stdio MCP services the host gives
-// in `session/new` and `session/load`, run here while the session is open and handed to Codex as dynamic tools (isolated-tools.mjs). Every thread and turn
-// is read-only and never asks; the developer instructions are Coda's session instructions and a line of this runtime's.
+// Codex configuration, MCP services, Skills or AGENTS.md reaches it. The host's stdio MCP servers are registered with Codex
+// when a session opens (isolated-tools.mjs). The model sees their tools and Codex's MCP resource helpers. Every thread and
+// turn is read-only and never asks; the developer instructions are Coda's session instructions and a line of this runtime's.
 // Codex's own models are served by Codex's own endpoint, signed in by a login handed to the app-server (the account bridge's way,
 // accounts.mjs) as a turn on it begins: the managed account chosen when the accounts are managed, else this machine's own login.
 // A model service's model chosen in Coda is served by that service with its key alone: the session moves to it, and back, as an
@@ -316,8 +315,13 @@ function fromCoda(line) {
   // opening that cannot be answered is not one.
   if (OPENS.has(message.method)) {
     if (message.id == null) return;
-    let instructions;
-    try { checkServers(params.mcpServers); instructions = sessionInstructions(params.systemPrompt); }
+    let instructions, legacy;
+    const cwd = params.cwd ?? workspace;
+    try {
+      checkServers(params.mcpServers, cwd);
+      instructions = sessionInstructions(params.systemPrompt);
+      legacy = message.method !== 'session/new' && tools.hasManifest(params.sessionId);
+    }
     catch (error) { return say({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: error.message } }); }
     const given = instructions || params._meta?.[INSTRUCTIONS];
     message = { ...message, params: { cwd: workspace, mcpServers: [], sessionId: params.sessionId,
@@ -325,7 +329,7 @@ function fromCoda(line) {
     const { agent, coda } = waits.fromCoda(message);
     for (const each of coda) say(each);
     if (!agent.length) return;
-    opening = { id: message.id, sessionId: params.sessionId, set: tools.stage(params.mcpServers, typeof params.cwd === 'string' ? params.cwd : workspace) };
+    opening = { id: message.id, sessionId: params.sessionId, set: tools.stage(params.mcpServers, cwd, legacy) };
     stageInstructions();
     for (const each of agent) input.write(`${JSON.stringify(each)}\n`);
     return;

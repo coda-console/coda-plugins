@@ -1,16 +1,33 @@
 // The locked codex-acp as both sealed runtimes run it, the friends' isolated one (isolated-entry.mjs) and the packaged one
-// (packaged-entry.mjs): its app-server is the native CLI with a private launch environment (`launch`), its tools are the runtime's dynamic tools
+// (packaged-entry.mjs): its app-server is the native CLI with a private launch environment (`launch`), its MCP servers are supplied by the runtime
 // (`tools`), its models those of the locked catalog (`models`); every thread opens in the empty workspace and every thread and turn
 // is read-only and never asks, whatever mode codex-acp is in; no slash command, generated title, Skills refresh or host file read
 // to show a change. A runtime gives what is its own with `sealRuntime`: `ready(connection, request)`, awaited before anything but
 // `initialize` is asked of an app-server, `refresh(connection, params)`, which answers the app-server's token renewals, and
 // `opensSignedOut`, whether sessions open and are listed with no account signed in (codex-acp's own check skipped). A thread is
-// opened with `tools.thread(params, resume, send, restored)`, `restored` when codex-acp resumes a session it has open on the
-// app-server it restarted for a model provider, not for an opening of the host's. Fails loudly once the locked adapter changes.
+// opened with native MCP unless its history has a dynamic tool manifest. `restored` marks a resume on a replacement app-server
+// after a provider switch. Fails loudly once the locked adapter changes.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const runtime = {}, restoring = new AsyncLocalStorage();
 export const sealRuntime = given => { Object.assign(runtime, given); };
+
+// Unsubscribe schedules idle unload in 0.172.0. Wait for the runtime to leave memory before passing config overrides.
+async function unloadThread(connection, threadId, deadline) {
+  const loaded = async () => (await connection.sendRequest('thread/loaded/list', {})).data.includes(threadId);
+  if (!await loaded()) return;
+  await connection.sendRequest('thread/unsubscribe', { threadId });
+  while (await loaded()) {
+    if (Date.now() >= deadline) throw new Error('Codex 线程未能及时卸载，无法刷新 MCP 工具');
+    await delay(20);
+  }
+}
+
+function dynamicRawOutput({ contentItems, success, durationMs }) {
+  if (success == null) return undefined;
+  return { contentItems, success, durationMs };
+}
 
 // What the patched adapter calls (the import its source is given).
 export const codaSealed = {
@@ -29,7 +46,27 @@ export const codaSealed = {
       return { method, params: { ...params, approvalPolicy: 'never', approvalsReviewer: 'user', sandboxPolicy: { type: 'readOnly' } } };
     return request;
   },
-  thread({ method, params }, send) { return runtime.tools.thread(params, method === 'thread/resume', send, restoring.getStore() === true); },
+  async thread(connection, { method, params }) {
+    const resume = method === 'thread/resume', restored = restoring.getStore() === true;
+    const send = params => connection.sendRequest(method, params);
+    if (resume && runtime.tools.hasManifest(params.threadId)) return runtime.tools.thread(params, true, send, restored);
+    const mcp_servers = await runtime.tools.nativeConfig(restored);
+    const configured = { ...params, config: { ...params.config, mcp_servers, thread_unload_delay_secs: 0 } };
+    if (!resume || restored) return send(configured);
+
+    // A server at the same address can change its tool list without changing the configuration.
+    const deadline = Date.now() + 10_000;
+    await unloadThread(connection, params.threadId, deadline);
+    for (;;) {
+      try { return await send(configured); }
+      catch (error) {
+        // Codex removes the loaded thread just before it clears the pending-unload marker.
+        if (Date.now() >= deadline || error.message !== `thread ${params.threadId} is closing; retry thread/resume after the thread is closed`) throw error;
+        await delay(20);
+      }
+    }
+  },
+  dynamicRawOutput,
   restoring(work) { return restoring.run(true, work); },
   model(model) {
     if (!runtime.models.has(model)) throw new Error('模型不在锁定的 Codex 模型目录中');
@@ -52,8 +89,16 @@ const patches = [
   ['  async sendRequest(request) {', `  async sendRequest(request) {
     request = await codaSealed.request(this.connection, request);
     if (request.method === "thread/start" || request.method === "thread/resume") {
-      return codaSealed.thread(request, params => this.connection.sendRequest(request.method, params));
+      return codaSealed.thread(this.connection, request);
     }`],
+  ['    ...await createExecuteToolCallUpdate(item, item.tool, { arguments: item.arguments }),',
+    '    ...await createExecuteToolCallUpdate(item, item.tool, { arguments: item.arguments }, codaSealed.dynamicRawOutput(item)),'],
+  [`          name: functionToolName(event.item.tool, event.item.namespace),
+          status: event.item.status === "completed" ? "completed" : "failed"
+`, `          name: functionToolName(event.item.tool, event.item.namespace),
+          status: event.item.status === "completed" ? "completed" : "failed",
+          rawOutput: codaSealed.dynamicRawOutput(event.item)
+`],
   // Model services' models are named as their service names them (providers.mjs, applied before).
   ['      model: codaServices.wire(modelId.model),', '      model: codaSealed.model(codaServices.wire(modelId.model)),'],
   [`      model: modelId.model,

@@ -22,6 +22,8 @@ function negotiate(names) {
     .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && name !== 'controller').slice(0, 32);
 }
 
+const mcpMethods = new Set(['initialize', 'ping', 'notifications/initialized', 'notifications/cancelled', 'tools/list', 'tools/call']);
+
 async function router(names, forward) {
   const path = '/' + randomUUID() + '/';
   const server = createServer(async (request, response) => {
@@ -39,9 +41,13 @@ async function router(names, forward) {
         if (bytes > MCP_BYTES) return response.writeHead(413).end();
         parts.push(part);
       }
+      const body = Buffer.concat(parts).toString('utf8');
+      const { id, method } = JSON.parse(body);
+      if (!mcpMethods.has(method)) return response.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: '隔离 MCP 只提供工具' } }));
       const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version', 'last-event-id']
         .filter(key => typeof request.headers[key] === 'string').map(key => [key, request.headers[key]]));
-      const result = await forward({ method: 'POST', server: name, headers, body: Buffer.concat(parts).toString('utf8') }, stop.signal);
+      const result = await forward({ method: 'POST', server: name, headers, body }, stop.signal);
       stop.signal.throwIfAborted();
       const safe = Object.fromEntries(['content-type', 'mcp-session-id', 'mcp-protocol-version', 'allow']
         .filter(key => typeof result.headers?.[key] === 'string').map(key => [key, result.headers[key]]));

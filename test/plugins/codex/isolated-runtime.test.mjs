@@ -16,6 +16,9 @@ import { registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runt
 import { FRAME_BYTES, openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
 import { reverseTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
 import { isolatedCommand, isolatedConfig, nativeCodex } from '../../../plugins/codex/agent/isolated-config.mjs';
+import { assertNativeMcpTools, png } from './mcp-fixture.mjs';
+
+const NOTES = ['namespace:mcp__notes', 'mcp__notes.echo'];
 
 const nativeId = randomUUID(), bridgeId = randomUUID();
 const native = { kind: 'coda/agent@1', id: nativeId, owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'codex', agent: 'codex' } };
@@ -144,8 +147,12 @@ test('nativeCodex resolves the locked macOS and Linux packages to their native e
 });
 
 async function nativeSession(t, catalogOverride) {
-  const first = await fakeResponses(t, ['test-first', 'test-other']);
-  const second = await fakeResponses(t, ['test-second']);
+  const updates = [], callbacks = [];
+  const mcp = { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }] };
+  const select = body => body.input.findLastIndex(item => item.type === 'function_call_output') < body.input.findLastIndex(item => item.role === 'user')
+    ? mcp.call : undefined;
+  const first = await fakeResponses(t, ['test-first', 'test-other'], select);
+  const second = await fakeResponses(t, ['test-second'], select);
   const providers = Object.fromEntries(Object.entries({ first, second }).map(([name, { url }]) =>
     [name, { api: 'openai-responses', url }]));
   const serviceState = await mkdtemp(join(tmpdir(), 'coda-isolated-codex-services-'));
@@ -170,60 +177,74 @@ async function nativeSession(t, catalogOverride) {
   const grantScope = (await f.admit(backend, ['backend', TEST_OWNER])).scope;
   const hash = createHash('sha256').update(grantScope).digest('hex');
   const directory = join(f.coda.plugin.state, 'isolated-sessions', hash, f.participant);
-  const stop = new AbortController();
-  const callbacks = [], pending = new Map();
-  const nativeRuntime = await openIsolated({
-    frames: { read: readFrames },
-    async spawn(command, args, options) {
-      const child = spawn(command, catalogOverride ? ['--import', pathToFileURL(loader).href, ...args] : args,
-        { ...options, detached: true, env: {
-          PATH: process.env.PATH,
-          CODEX_CONFIG: JSON.stringify({ features: { shell_tool: true }, web_search: 'live' }),
-          CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['first', 'second'] }),
-          CODA_MODEL_PROVIDERS: JSON.stringify(providers),
-        } });
-      child.exited = new Promise(resolve => child.once('close', resolve));
-      children.push(child);
-      return child;
-    },
-  }, { directory, stop, signal: stop.signal,
-    async forward({ server, body }) {
-      const { id, method } = JSON.parse(body);
-      callbacks.push([server, method]);
-      const result = method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'notes', version: '1' } }
-        : { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }] };
-      return id === undefined ? { status: 202, body: '' }
-        : { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id, result }) };
-    },
-  });
+  async function start() {
+    const stop = new AbortController();
+    const pending = new Map();
+    const nativeRuntime = await openIsolated({
+      frames: { read: readFrames },
+      async spawn(command, args, options) {
+        const child = spawn(command, catalogOverride ? ['--import', pathToFileURL(loader).href, ...args] : args,
+          { ...options, detached: true, env: {
+            PATH: process.env.PATH,
+            CODEX_CONFIG: JSON.stringify({ features: { shell_tool: true }, web_search: 'live' }),
+            CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['first', 'second'] }),
+            CODA_MODEL_PROVIDERS: JSON.stringify(providers),
+          } });
+        child.exited = new Promise(resolve => child.once('close', resolve));
+        children.push(child);
+        return child;
+      },
+    }, { directory, stop, signal: stop.signal,
+      async forward({ server, body }) {
+        const { id, method, params } = JSON.parse(body);
+        callbacks.push([server, method]);
+        if (id === undefined) return { status: 202, body: '' };
+        let result, error;
+        if (method === 'initialize')
+          result = { protocolVersion: '2025-03-26', capabilities: { tools: {}, resources: {} }, serverInfo: { name: server, version: '1' } };
+        else if (method === 'tools/list') result = { tools: mcp.tools };
+        else if (method === 'tools/call' && params.arguments.key === 'image')
+          result = { content: [{ type: 'image', mimeType: 'image/png', data: png }] };
+        else if (method === 'tools/call') error = { code: -32001, message: 'note unavailable' };
+        else assert.fail('unexpected forwarded method ' + method);
+        return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id, result, error }) };
+      },
+    });
+    const reading = (async () => {
+      for await (const message of nativeRuntime.output) {
+        if (message.method === 'session/update') updates.push(message.params.update);
+        else pending.get(message.id)?.resolve(message);
+      }
+    })().catch(error => {
+      if (stop.signal.aborted) return;
+      for (const waiter of pending.values()) waiter.reject(error);
+    });
+    let next = 0;
+    const send = async (method, params) => {
+      const id = ++next, waiter = Promise.withResolvers();
+      pending.set(id, waiter);
+      try {
+        await nativeRuntime.send(rpc(id, method, params));
+        const answer = await waiter.promise;
+        assert.ok(answer.result, JSON.stringify(answer));
+        return answer.result;
+      } finally { pending.delete(id); }
+    };
+    await send('initialize', { protocolVersion: 1 });
+    return { send, reading, async stop() { stop.abort(); await nativeRuntime.done; } };
+  }
+  let active = await start();
   f.coda.isolated = { async stop(input) {
     assert.deepEqual(input, { runtime: f.ref.id, scope: grantScope, participant: f.participant });
-    stop.abort();
-    await nativeRuntime.done;
+    await active.stop();
   } };
-  t.after(() => f.coda.isolated.stop({ runtime: f.ref.id, scope: grantScope, participant: f.participant }));
-  const reading = (async () => {
-    for await (const message of nativeRuntime.output) pending.get(message.id)?.resolve(message);
-  })().catch(error => {
-    if (stop.signal.aborted) return;
-    for (const waiter of pending.values()) waiter.reject(error);
-  });
-  let next = 0;
-  const send = async (method, params) => {
-    const id = ++next, waiter = Promise.withResolvers();
-    pending.set(id, waiter);
-    try {
-      await nativeRuntime.send(rpc(id, method, params));
-      const answer = await waiter.promise;
-      assert.ok(answer.result, JSON.stringify(answer));
-      return answer.result;
-    } finally { pending.delete(id); }
-  };
+  t.after(() => active.stop());
+  const send = (method, params) => active.send(method, params);
+  const restart = async () => { await active.stop(); active = await start(); };
   const session = { cwd: '/project', mcpServers: [{ name: 'injected', type: 'http', url: providers.second.url, headers: [] }],
     _meta: { coda: { friendMcpNames: ['notes', 'controller'] } } };
-  await send('initialize', { protocolVersion: 1 });
   const { sessionId } = await send('session/new', session);
-  return { f, children, callbacks, reading, session, sessionId, send, first, second };
+  return { f, children, callbacks, reading: active.reading, session, sessionId, send, restart, first, second, mcp, updates };
 }
 
 test('native CLI keeps reverse MCP only through new, mode, model, provider restart, resume and load, then forget leaves no process group',
@@ -242,7 +263,7 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
         assert.equal(requests.length, name === kind ? 1 : 0, phase + ' on ' + name);
         if (name !== kind) continue;
         captureEvidence(t, phase, requests);
-        assertModelTools(requests, ['namespace:coda_notes', 'coda_notes.echo']);
+        assertNativeMcpTools(requests, NOTES);
         assert.equal(requests[0].body.model, model);
         assert.ok(!JSON.stringify(requests[0].body).includes('<permissions instructions>'), phase);
         assert.equal(requests[0].authorization, 'Bearer key-' + kind);
@@ -283,9 +304,73 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
     await assert.rejects(readFile(join(root, 'model-catalog.json')), { code: 'ENOENT' });
   });
 
+test('native HTTP MCP refreshes changed tools and granted services on hot and cold recovery', { timeout: 15_000 }, async t => {
+  const { send, session, sessionId, first, mcp, children, restart } = await nativeSession(t);
+  const prompt = async text => {
+    await send('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+    return first.requests.at(-1);
+  };
+  assertNativeMcpTools([await prompt('before changes')], NOTES);
+  await assert.rejects(readFile(join(children[0].spawnargs.at(-2), 'tool-manifests', sessionId + '.json')), { code: 'ENOENT' });
+
+  for (const [open, version, server] of [['session/load', 'hot', 'notes'], ['session/resume', 'cold', 'reports']]) {
+    const inputSchema = { type: 'object', properties: { [version]: { type: 'string' } }, required: [version] };
+    mcp.tools = [{ name: 'echo', description: 'Echo revised ' + version, inputSchema }, { name: version, description: 'New tool', inputSchema }];
+    if (version === 'cold') await restart();
+    await send(open, { ...session, sessionId, _meta: { coda: { friendMcpNames: [server, 'controller'] } } });
+    const request = await prompt(version);
+    assertNativeMcpTools([request], ['namespace:mcp__' + server, 'mcp__' + server + '.echo', 'mcp__' + server + '.' + version]);
+    const tool = request.body.tools.find(each => each.name === 'mcp__' + server).tools.find(each => each.name === 'echo');
+    assert.equal(tool.description, 'Echo revised ' + version);
+    assert.deepEqual(tool.parameters.required, [version]);
+  }
+
+  await send('session/resume', { ...session, sessionId });
+  const request = await prompt('change grant while loaded');
+  assertNativeMcpTools([request], [...NOTES, 'mcp__notes.cold']);
+});
+
+test('native HTTP MCP preserves ACP tool details and forwards PNG output after provider replacement', { timeout: 15_000 }, async t => {
+  const { send, sessionId, second, mcp, updates } = await nativeSession(t);
+  await send('session/set_config_option', { sessionId, configId: 'model', value: 'second/test-second' });
+  for (const key of ['image', 'failure']) {
+    mcp.call = { name: 'echo', namespace: 'mcp__notes', arguments: { key } };
+    const from = updates.length, start = second.requests.length;
+    await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'call ' + key }] });
+    const requests = second.requests.slice(start);
+    assert.equal(requests.length, 2);
+    assertNativeMcpTools(requests, NOTES);
+    const terminal = updates.slice(from).find(update => update.sessionUpdate === 'tool_call_update' && update.rawOutput);
+    assert.deepEqual(terminal?.rawInput, { server: 'notes', tool: 'echo', arguments: { key } });
+    if (key === 'image') {
+      assert.equal(terminal.status, 'completed');
+      assert.deepEqual(terminal.rawOutput.result.content, [{ type: 'image', mimeType: 'image/png', data: png }]);
+      assert.ok(requests[1].body.input.some(item => item.type === 'function_call_output'
+        && item.output.some(part => part.type === 'input_image' && part.image_url === 'data:image/png;base64,' + png)));
+    } else {
+      assert.equal(terminal.status, 'failed');
+      assert.match(terminal.rawOutput.error.message, /note unavailable/);
+    }
+  }
+});
+
+test('the borrowed MCP router keeps native resource calls from reaching the named service', { timeout: 15_000 }, async t => {
+  const { send, sessionId, first, mcp, callbacks } = await nativeSession(t);
+  for (const [name, argumentsValue, expected] of [
+    ['list_mcp_resources', {}, /"resources":\s*\[\]/],
+    ['list_mcp_resource_templates', {}, /"resourceTemplates":\s*\[\]/],
+    ['read_mcp_resource', { server: 'notes', uri: 'notes://private' }, /隔离 MCP 只提供工具/],
+  ]) {
+    mcp.call = { name, arguments: argumentsValue };
+    await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: name }] });
+    const output = first.requests.at(-1).body.input.findLast(item => item.type === 'function_call_output');
+    assert.match(output.output, expected);
+  }
+  assert.ok(callbacks.every(([, method]) => !method.startsWith('resources/')));
+});
+
 test('native CLI hands ACP image blocks to the model as ordered input_image data URLs',
   { timeout: 15_000 }, async t => {
-    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
     const jpeg = '/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A7iiiiv8AQA+XP//Z';
     const { sessionId, send, first } = await nativeSession(t);
     const result = await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Describe the images' },
@@ -293,7 +378,7 @@ test('native CLI hands ACP image blocks to the model as ordered input_image data
     assert.equal(result.stopReason, 'end_turn');
     assert.equal(first.requests.length, 1);
     captureEvidence(t, 'image prompt', first.requests);
-    assertModelTools(first.requests, ['namespace:coda_notes', 'coda_notes.echo']);
+    assertNativeMcpTools(first.requests, NOTES);
     const user = first.requests[0].body.input.filter(item => item.role === 'user' && item.content.some(part => part.text === 'Describe the images'));
     assert.equal(user.length, 1);
     assert.deepEqual(user[0].content.filter(part => part.type === 'input_image').map(part => part.image_url),
@@ -311,17 +396,17 @@ for (const [layout, override, leakage] of [
       assert.equal(result.stopReason, 'end_turn');
       assert.equal(first.requests.length, 1);
       captureEvidence(t, 'apply_patch enabled: ' + layout, first.requests);
-      const expected = ['namespace:coda_notes', 'coda_notes.echo'];
-      assert.throws(() => assertModelTools(first.requests, expected), { name: 'AssertionError', message: leakage });
+      const expected = NOTES;
+      assert.throws(() => assertNativeMcpTools(first.requests, expected), { name: 'AssertionError', message: leakage });
       if (layout === 'nested') {
         // A nonempty top-level list must not mask either nested declaration field.
         const [{ path, body }] = first.requests;
         const { tools } = body.input.find(item => item.type === 'additional_tools');
-        const notes = tools.find(tool => tool.name === 'coda_notes');
+        const notes = tools.find(tool => tool.name === 'mcp__notes');
         const functions = tools.find(tool => tool.name === 'functions');
         for (const key of ['tools', 'additional_tools']) {
           const mixed = { ...body, tools: [notes], input: [{ type: 'additional_tools', [key]: [functions] }] };
-          assert.throws(() => assertModelTools([{ path, body: mixed }], expected),
+          assert.throws(() => assertModelTools([{ path, body: mixed }], [...expected, 'namespace:functions']),
             new RegExp('unexpected custom:apply_patch at input\\[0\\]\\.' + key + '\\['));
         }
       }
@@ -414,17 +499,25 @@ test('Core 57 signs quota denials and lookups, deduplicates by provider and exec
 test('dynamic tool dispatch only forwards negotiated calls and rejects stale resumed schemas', async t => {
   const root = await mkdtemp(join(tmpdir(), 'coda-isolated-tool-manifest-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  let advertised = 'echo';
+  let advertised = ['echo'], nextPage, failure;
+  let arrived;
   const invoked = [];
   const server = createServer(async (req, res) => {
     if (req.method === 'GET') return res.end('["notes"]');
     assert.equal(req.url, '/notes');
     const { id, method, params } = JSON.parse(await new Response(req).text());
     if (method === 'notifications/initialized') return res.writeHead(202).end();
+    if (method === 'tools/call') {
+      invoked.push(params.name);
+      if (failure === 'http') return res.writeHead(502).end();
+      if (failure === 'disconnect') return res.destroy();
+      if (failure === 'rpc') return res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32001, message: 'note unavailable' } }));
+      if (failure === 'wait') { arrived.resolve(); return; }
+    }
     const result = method === 'initialize' ? { protocolVersion: '2025-03-26' } : method === 'tools/list'
-      ? { tools: [{ name: advertised, inputSchema: { type: 'object' } }] }
+      ? { tools: (params.cursor ? nextPage : advertised).map(name => ({ name, inputSchema: { type: 'object' } })),
+        nextCursor: !params.cursor && nextPage ? 'next' : undefined }
       : { content: [{ type: 'text', text: params.arguments.text }] };
-    if (method === 'tools/call') invoked.push(params.name);
     res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -440,8 +533,41 @@ test('dynamic tool dispatch only forwards negotiated calls and rejects stale res
   assert.deepEqual(await tools.call(call, token), { success: true, contentItems: [{ type: 'inputText', text: 'hello' }] });
   assert.equal((await tools.call({ ...call, tool: 'shell' }, token)).success, false);
   assert.deepEqual(invoked, ['echo']);
-  advertised = 'new-tool';
-  await assert.rejects(tools.thread({ threadId }, true, () => assert.fail('stale transcript reopened')), /工具列表已变更/);
+  const resume = () => tools.thread({ threadId }, true, () => assert.fail('invalid transcript reopened'));
+  for (const [name, message] of [
+    ['mcp', /"mcp".*保留/], ['mcp__private', /"mcp__private".*保留/],
+    ['bad.name', /"bad.name".*名称无效/], ['x'.repeat(129), /名称无效/],
+  ]) {
+    advertised = [name];
+    await assert.rejects(resume(), message);
+  }
+  advertised = ['echo'];
+  nextPage = ['echo'];
+  await assert.rejects(resume(), /"echo".*重名/);
+  nextPage = undefined;
+  advertised = ['new-tool'];
+  await assert.rejects(resume(), /工具列表已变更/);
+
+  const failed = async (kind, message, cancellation = token) => {
+    failure = kind;
+    const result = await tools.call(call, cancellation);
+    assert.equal(result.success, false);
+    assert.match(result.contentItems[0].text, message);
+  };
+  await failed('disconnect', /HTTP 传输失败.*notes tools\/call/);
+  await failed('http', /HTTP 502.*notes tools\/call/);
+  await failed('rpc', /JSON-RPC 错误 -32001：note unavailable/);
+  let cancel;
+  arrived = Promise.withResolvers();
+  const cancelled = failed('wait', /工具调用已取消/, { onCancellationRequested(fn) { cancel = fn; return { dispose() {} }; } });
+  await arrived.promise;
+  cancel();
+  await cancelled;
+
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 900_000 ? 20 : ms));
+  arrived = Promise.withResolvers();
+  await failed('wait', /工具调用超时/);
 });
 
 test('a resumed isolated session accepts new workspace tools and optional parameters but nothing revoked or narrowed', async t => {
