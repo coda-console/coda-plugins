@@ -54,9 +54,11 @@ for (const name of ['develop', 'deliver']) {
     assert.equal(route('device-result'), 'after-device');
     const back = name === 'develop' ? 'progress' : 'collect';
     for (const [gateway, result, outcomes] of [
-      // 两个流程安装后都先到「下一张验收卡」逐端出卡，给了结论有下一端回到它；换了新泳道先回收旧的（lanes）。
+      // 两个流程安装后都先到「下一张验收卡」逐端出卡，给了结论有下一端回到它；换了新泳道、退回时还有没收的泳道先在段内回收（lanes），
+      // 收完出卡（device）或退回（progress / collect）。
       ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device-card', lanes: 'swap-next' }],
-      ['after-device', 'device-result', { next: 'device-card', [back]: 'acceptance-return', passed: 'acceptance-passed' }],
+      ['after-device', 'device-result', { next: 'device-card', [back]: 'acceptance-return', lanes: 'swap-next', passed: 'acceptance-passed' }],
+      ['swap-gate', 'swap-next', { reclaim: 'swap-reclaim', [back]: 'acceptance-return', device: 'device-card' }],
     ]) for (const [value, expected] of Object.entries(outcomes)) {
       assert.equal(route(gateway, { [result]: { route: value } }), expected);
     }

@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
-import { applyAcceptanceVerdict, BACKEND_REPO, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote, pendingReclaims,
-  reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, summarizeAcceptance, trackLane, validateApprovalWithAcceptance } from './acceptance.mjs';
+import { applyAcceptanceVerdict, BACKEND_REPO, currentAcceptanceCard, initAcceptance, managesProject, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote, pendingReclaims,
+  reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, summarizeAcceptance, trackLane, UNVERIFIED_WARNING } from './acceptance.mjs';
+import { digestOf } from './deliver-lib.mjs';
 import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
@@ -99,28 +100,105 @@ const voidGates = () => {
   if (pending) state.pendingMust = pending;
   for (const key of ['checks', 'overall', 'outcome', 'settled', 'reviewedPieces', 'signoff', 'leadSnapshot', 'leadEscalation', 'overallOverride']) delete state[key];
 };
+// 本轮的设备验收、批准留痕与 0 端实测确认作废；PR 正文验收段待清理的标记 acceptanceSection 留着，由随后的清理（失败可重试）处理。
+const voidAcceptance = () => { for (const key of ['acceptance', 'approvedAcceptance', 'unverifiedConfirm']) delete state[key]; };
 // PR 现在还是记下的这一版：目标分支名、目标分支的提交、PR 的提交都没变。变了先作废（只改内存，调用方随后落盘），返回原因；没变返回空串。
 // 目标分支被改成别的时要先在 GitHub 上改回去，改回后同样要重跑检查与评审。
 const revisionDrift = (now = prRevision()) => {
   const { baseRefName, baseRefOid, headRefOid } = now;
   if (baseRefName === state.base && baseRefOid === state.baseCommit && headRefOid === state.head) return '';
   voidGates();
+  voidAcceptance();
   return baseRefName !== state.base
     ? `PR 的目标分支现在是 ${baseRefName}，应是 ${state.base}：先在 GitHub 上把它改回 ${state.base}（gh pr edit ${state.pr} --base ${state.base}），合入 ${state.base} 解决不了。已作废这次检查与评审，改回后请重新提交验收。\n${state.pr}`
     : `PR 的 base 或 head 已变化。已作废这次检查和评审，请重新提交验收。\n预期：${state.base} ${state.baseCommit}…${state.head}\n当前：${baseRefName} ${baseRefOid}…${headRefOid}\n${state.pr}`;
 };
-// 变了就落盘并带着原因回到进行中，返回 false。
+// 变了就落盘并带着原因回到进行中，再移除写过的验收段（读到的正文直接用），返回 false。
 const currentRevision = now => {
   const drift = revisionDrift(now);
-  if (drift) back(drift);
+  if (drift) { back(drift); clearPrAcceptance(now?.body); }
   return !drift;
 };
 // 设备验收（README.md「设备验收」，acceptance.mjs，与需求交付共用）：state.acceptance 是本轮验收，冻结安装时的需求分支 head；
 // 每端都给了结论（passed）且需求分支 head 没变才是有效签署，换 head 自动失效。
 const signedAcceptance = () => state.acceptance?.outcome === 'passed' && matchesAcceptanceHeads(state.acceptance, [state.head]) ? state.acceptance : null;
 const acceptanceSummary = () => { const signed = signedAcceptance(); return signed ? summarizeAcceptance(signed) : null; };
-// 全部跳过（0 端实测）时批准卡多一个不默认勾选的确认项：它只是批准时的确认，不是合并后流程。
-const CONFIRM = 'confirmUnverified';
+// 全部跳过（0 端实测）先由用户本人在独立的「确认 0 端实测合并」卡上确认（批准卡的勾选项不变，至多 11 个合并后流程加「全部完成后通知 Agent」）：
+// 确认凭证 state.unverifiedConfirm { head, digest } 绑定当时的需求分支 head 与验收结论（verdicts）的摘要，任一变了就失效，批准时再核对一次。
+const acceptanceDigest = signed => digestOf({ heads: signed.heads, verdicts: signed.verdicts });
+const confirmedUnverified = () => {
+  const signed = signedAcceptance(), confirm = state.unverifiedConfirm;
+  return Boolean(signed && confirm?.head === state.head && confirm.digest === acceptanceDigest(signed));
+};
+const UNVERIFIED_CONFIRMED = '⚠️ 本轮设备验收全部跳过（0 端实测，已由本人单独确认）';
+// PR 正文的设备验收段：固定的 HTML 注释边界，只认围栏代码块（``` 或 ~~~）之外独立成行的起止标记；验收完成、确认 0 端实测后原地替换，没有就追加到末尾（文末有没闭合的围栏就插在它之前），正文其余部分不动。
+// 逐端文本里的注释边界转义掉，伪造不了段尾。开 PR 或更新汇总（pr、overall）整段重写正文，所以换 head 后旧的验收段不会留下。
+const SECTION = ['<!-- coda-acceptance:start -->', '<!-- coda-acceptance:end -->'];
+const escapeComment = text => text.replaceAll('<!--', '&lt;!--').replaceAll('-->', '--&gt;');
+const verdictLine = v => `- ${v.target}：${v.verdict === 'passed' ? '通过' : '跳过'}${v.note || v.reason ? `（${flat(v.note || v.reason)}）` : ''}`;
+// 按行扫描正文（兼容 CRLF，行尾的 \r 不参与匹配）：range 是围栏代码块之外验收段的位置 [起, 止)，没有完整的一段为 null；
+// open 是文末没闭合的围栏的起点（没有为 -1），首次写入插在它之前，免得验收段被吞进围栏。围栏按 CommonMark：反引号围栏的 info string 不能含反引号。
+function scanBody(body) {
+  let fence = '', from = -1, start = -1, at = 0;
+  for (const raw of body.split('\n')) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    const [, mark, info] = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line) ?? [];
+    if (fence) { if (mark?.[0] === fence[0] && mark.length >= fence.length && !info.trim()) fence = ''; }
+    else if (mark && !(mark[0] === '`' && info.includes('`'))) { fence = mark; from = at; }
+    else if (start < 0 && line === SECTION[0]) start = at;
+    else if (start >= 0 && line === SECTION[1]) return { range: [start, at + line.length], open: -1 };
+    at += raw.length + 1;
+  }
+  return { range: null, open: fence ? from : -1 };
+}
+// 验收段换成 section（空串即移除）之后的正文，换行沿用正文原来的（CRLF 或 LF）。
+function withAcceptanceSection(body, section) {
+  const eol = body.includes('\r\n') ? '\r\n' : '\n', gap = eol + eol, text = section.replaceAll('\n', eol), { range, open } = scanBody(body);
+  if (range) {
+    const before = body.slice(0, range[0]), after = body.slice(range[1]);
+    if (text) return `${before}${text}${after}`;
+    return after.trim() ? `${before}${after.startsWith(gap) ? after.slice(gap.length) : after}` : before.trimEnd();
+  }
+  if (!text) return body;
+  if (open >= 0) return [body.slice(0, open).trimEnd(), text, body.slice(open)].filter(Boolean).join(gap);
+  return [body.trimEnd(), text].filter(Boolean).join(gap);
+}
+// 把改好的正文写回 PR；正文没变就不改。run 是执行 gh 的方式。
+function putAcceptanceSection(body, section, run = ghOwn) {
+  const next = withAcceptanceSection(body, section);
+  if (next === body) return;
+  const path = join(env.RUNNER_TEMP, 'pr.md');
+  writeFileSync(path, next);
+  run('pr', 'edit', state.pr, '--body-file', path);
+}
+// 失败时抛错、不退出进程的 gh：清理验收段读写 GitHub 用。
+const tryGh = (...args) => {
+  const done = spawnSync('gh', args, { encoding: 'utf8', env: ownEnv() });
+  if (done.status !== 0) throw new Error(done.stderr?.trim() || `gh 退出码 ${done.status}`);
+  return done.stdout;
+};
+// 验收结论作废（补做、回到进行中、版本变了）时移除写过的验收段：state.acceptanceSection 记着写过（归属需求交付的成员从不写，也就从不改 PR 正文）。
+// 调用方先落盘作废与退回原因再调它；GitHub 暂时读写失败只告警、不阻断退回，标记留着，下次清理或写入新验收段时再处理；清掉了才去掉标记。
+function clearPrAcceptance(body) {
+  if (!state.acceptanceSection) return;
+  try { putAcceptanceSection(body ?? JSON.parse(tryGh('pr', 'view', state.pr, '--json', 'body')).body ?? '', '', tryGh); }
+  catch (error) { console.error(`⚠️ 没能从 PR 正文移除作废的设备验收段，下次清理或写入新验收段时再处理：${error.message}`); return; }
+  delete state.acceptanceSection;
+  save();
+}
+// 写入前同一次读正文与这一版：PR 的提交已不是记下的 head 就不写旧提交的结论（旧段一并移除），按版本变化作废、回到进行中，返回 false。
+function writeAcceptanceSection(signed) {
+  const now = viewPr(state.pr, 'body,baseRefName,baseRefOid,headRefOid');
+  if (now.headRefOid !== state.head) return currentRevision(now);
+  const { passedCount, skippedCount, allSkipped } = summarizeAcceptance(signed);
+  const section = [SECTION[0], '### 设备验收', `验收的需求分支 head：\`${signed.heads[0]}\``,
+    allSkipped ? (confirmedUnverified() ? '**0 端实测（已由本人确认）**：本轮设备验收全部跳过，没有任何一端实测。' : `**${UNVERIFIED_WARNING}**`) : `实测 ${passedCount} 端、跳过 ${skippedCount} 端。`,
+    ...signed.verdicts.map(v => escapeComment(verdictLine(v))), SECTION[1]].join('\n');
+  state.acceptanceSection = true;
+  save();
+  putAcceptanceSection(now.body ?? '', section);
+  return true;
+}
 // 受管泳道：state.lanes 是台账，由本运行统一回收（换轮替换、合并完成、放弃）。回收点：release 为真时先放开全部 active 泳道，
 // 待回收与先前失败的排进回收循环 state.laneLoop { resume, queue }，返回 true。换轮（release 为假）没有要收的不进循环；收尾（合并、放弃）有泳道就进，
 // 好在结束汇总里写出各条泳道的结果。没有泳道什么也不碰。调用方落盘。
@@ -140,14 +218,48 @@ const lanesText = () => {
 };
 // 放弃：登记过受管泳道就先进回收循环收掉全部（lanes），收完续接放弃（abandon）；没有泳道照旧直接放弃。
 const abandoning = () => { const reclaim = enterReclaim('abandon', true); if (reclaim) save(); return reclaim ? 'lanes' : 'abandon'; };
-// 独立交付带了 lane：属主须是本运行；本仓库是 coda-console/coda 时，后端提交须是需求分支 head，能读到本运行的项目时后端项目也须是它。合法返回 null。
-const laneOwnProblem = lane => {
-  if (lane.ownerRunId !== env.GITHUB_RUN_ID) return `lane.ownerRunId ${lane.ownerRunId} 不是当前运行 ${env.GITHUB_RUN_ID}`;
-  if (repoKey(parsePrUrl(state.pr).repo) !== BACKEND_REPO) return null;
-  if (lane.backendCommit !== state.head) return `lane.backendCommit ${lane.backendCommit} 不是需求分支 head ${state.head}`;
-  const project = trySelf('run', { run: env.GITHUB_RUN_ID })?.project;
-  return project && lane.backendProjectId !== project ? `lane.backendProjectId ${lane.backendProjectId} 不是本运行的项目 ${project}` : null;
+// 验收段退回进行中（「不行」或安装卡选「回到进行中」）：这一轮还 active 的泳道不再用，先在段内回收（续接点 progress）再回到进行中。落盘，返回去向。
+const backToProgress = () => { const reclaim = enterReclaim('progress', true); save(); return reclaim ? 'lanes' : 'progress'; };
+// 本运行所在的项目（coda self run 的 project），读到就记进 state.projectId 沿用；读不到为 undefined。
+const ownProject = () => state.projectId ??= trySelf('run', { run: env.GITHUB_RUN_ID })?.project || undefined;
+// 本运行接管了当前项目自带的 preview-lane-reclaim：台账里有以当前项目为后端项目的泳道（只管着外部后端项目的泳道时不接管）。
+// 有泳道却读不到本运行的项目时让步骤失败（可重跑），不猜。
+const managesOwnProject = () => {
+  if (!state.lanes?.length) return false;
+  const project = ownProject();
+  if (!project) stop(`读不到本运行 ${env.GITHUB_RUN_ID} 的项目（coda self run），判定不了要不要剔除项目自带的 preview-lane-reclaim`);
+  return managesProject(state.lanes, project);
 };
+// 独立交付的泳道交接：lane 是后端 preview-lane-open（managed=true）的真实输出，后端项目由流程从可信来源取，不信 lane 里填的。属主都须是本运行。
+// 本仓库是 coda-console/coda：后端项目是本运行的项目（coda self run，读不到就退回），后端提交须是需求分支 head。
+// 别的仓库挂外部 coda 泳道：须给 openRunId，它须是本机已成功的 preview-lane-open，输出与 lane 逐字段一致，后端项目取它的项目。
+// lane 带了 backendProjectId 须与取到的相同，demo-repo 的 projectId 不能是后端项目。返回 { lane }（补上 backendProjectId）或 { error }。
+const OPENED = ['attemptId', 'ownerRunId', 'host', 'space', 'spaceName', 'network', 'machine', 'backendCommit'];
+function laneHandoff(lane) {
+  if (lane.ownerRunId !== env.GITHUB_RUN_ID) return { error: `lane.ownerRunId ${lane.ownerRunId} 不是当前运行 ${env.GITHUB_RUN_ID}` };
+  let project;
+  if (repoKey(parsePrUrl(state.pr).repo) === BACKEND_REPO) {
+    project = ownProject();
+    if (!project) return { error: `读不到本运行 ${env.GITHUB_RUN_ID} 的项目（coda self run），定不了后端项目` };
+    if (lane.backendCommit !== state.head) return { error: `lane.backendCommit ${lane.backendCommit} 不是需求分支 head ${state.head}` };
+  } else {
+    if (!lane.openRunId) return { error: `本仓库不是 ${BACKEND_REPO}，须给 openRunId（开这条泳道的 preview-lane-open 运行），流程据它核对泳道、取后端项目` };
+    const open = trySelf('run', { run: lane.openRunId }), outputs = open?.status?.outputs;
+    if (!open || open.found === false) return { error: `读不到开泳道的运行 ${lane.openRunId}` };
+    if (open.local !== true || open.workflow !== 'preview-lane-open' || open.state !== 'succeeded') {
+      return { error: `开泳道的运行 ${lane.openRunId} 不是本机已成功的 preview-lane-open（${open.local === true ? '本机' : '不是本机'}，${open.workflow}，${open.state}）` };
+    }
+    if (typeof open.project !== 'string' || !open.project.trim()) return { error: `开泳道的运行 ${lane.openRunId} 没有项目` };
+    if (!outputs) return { error: `读不到开泳道的运行 ${lane.openRunId} 的输出` };
+    const given = { ...lane, projectId: lane.demoProjectId };
+    const off = [...OPENED, ...['environment', 'projectId', 'fixtureCommit'].filter(key => given[key] !== undefined)].find(key => outputs[key] !== given[key]);
+    if (off) return { error: `lane.${off} 与开泳道的运行 ${lane.openRunId} 的输出不一致` };
+    project = open.project;
+  }
+  if ((lane.backendProjectId ?? project) !== project) return { error: `lane.backendProjectId ${lane.backendProjectId} 不是后端项目 ${project}` };
+  if (lane.demoProjectId === project) return { error: `lane.projectId ${project} 是后端项目；projectId 应是泳道里 demo-repo 的项目` };
+  return { lane: { ...lane, backendProjectId: project } };
+}
 
 // 所属需求交付的 PR 要独占：项目里（不限会话）还有别的进行中的 pull-request 运行跟着它时，写明是哪条，不取消它。
 const checkFollowers = url => {
@@ -481,8 +593,9 @@ switch (action) {
   case 'check-failed': {
     // GitHub 暂时读不到 PR 也要能回到进行中：核实不了就当版本变了，作废旧门禁与评审。
     const read = tracked && state.pr ? spawnSync('gh', ['pr', 'view', state.pr, '--json', 'baseRefName,baseRefOid,headRefOid'], { encoding: 'utf8', env: ownEnv() }) : null;
-    const drift = !read ? '' : read.status === 0 ? revisionDrift(JSON.parse(read.stdout)) : (voidGates(), '版本暂无法核实，已作废旧门禁与评审，请重新提交验收。');
+    const drift = !read ? '' : read.status === 0 ? revisionDrift(JSON.parse(read.stdout)) : (voidGates(), voidAcceptance(), '版本暂无法核实，已作废旧门禁与评审，请重新提交验收。');
     back(`${env.STEP}未通过，需求分支 head ${state.head}。\n运行：coda://workflow-runs/${env.GITHUB_RUN_ID}\n请用 workflow_status 查看本运行「${env.STEP}」及其调用的失败流程，读取错误和日志；派一块修好后再提交验收。${drift ? `\n同时：${drift}` : ''}`);
+    if (drift) clearPrAcceptance();
     break;
   }
   // 项目检查有了结论，定这次评不评：填了整体评审者，且这次勾了「重新整体评审」，或——契约模式——需求分支 head 与最近一次评完的整体评审的 head 不同，
@@ -676,30 +789,35 @@ switch (action) {
     output('route', choice);
     break;
   }
-  // 安装预览：备注是纯文本（安装结果，旧写法）或结构化 JSON（installed、items、lane，见 acceptance.mjs）。给了 lane 先核对（laneOwnProblem）再登记进泳道台账；
-  // 解析或核对失败带原因回到本卡，台账不动。新泳道替换了上一轮还没收的：先进回收循环收掉旧的（续接点 device），再出验收卡。
+  // 安装预览：「已装好」的备注是纯文本的安装结果（以 { 开头也不当 JSON），「提交验收清单」的备注是 JSON（installed、items、lane，见 acceptance.mjs）。
+  // 给了 lane 先交接核对（laneHandoff，补上可信的后端项目）再登记进泳道台账；解析或核对失败带原因回到本卡，台账不动。
+  // 新泳道替换了上一轮还没收的、或这一轮不带泳道而还有 active 的：先进回收循环收掉旧的（续接点 device），再出验收卡。
+  // 「回到进行中」：还 active 的泳道同样先回收（续接点 progress）再回去。
   case 'preview': {
     const { choice, note = '' } = JSON.parse(env.PREVIEW);
     if (choice === 'progress') {
       const missing = !note.trim();
       if (!missing) back(`安装预览版需处理：\n${note}`);
       output('feedback', missing ? '回到进行中必须在备注中写具体意见。' : '');
-      output('route', missing ? 'preview' : 'progress');
+      output('route', missing ? 'preview' : backToProgress());
       break;
     }
     const again = text => { output('feedback', text); output('route', 'preview'); process.exit(0); };
-    const parsed = parseInstallNote(note), { lane } = parsed;
-    if (parsed.error) again(`备注没有通过：${parsed.error}。纯文本照常写安装结果；结构化 JSON 的写法见上面的说明。`);
+    const parsed = parseInstallNote(note, { mode: choice === 'manifest' ? 'manifest' : 'plain' });
+    if (parsed.error) again(`备注没有通过：${parsed.error}。「提交验收清单」的 JSON 写法见上面的说明；纯文本的安装结果请选「已装好」。`);
+    let { lane } = parsed;
     if (lane) {
-      const problem = laneOwnProblem(lane);
-      if (problem) again(`lane 没有通过：${problem}。`);
+      const handed = laneHandoff(lane);
+      if (handed.error) again(`lane 没有通过：${handed.error}。`);
+      lane = handed.lane;
       let tracked;
       try { tracked = trackLane(state, lane); } catch (error) { again(`lane 没有通过：${error.message}。`); }
       state.lanes = tracked.ledger.lanes;
     }
     state.acceptance = initAcceptance({ heads: [state.head], installedText: parsed.installedText, items: parsed.items, lane });
-    // 看台账里还没排空的待回收，不只看这次换下的：落盘后中断重放同一答复时 trackLane 复用不再换下，旧泳道仍须先回收。
-    const reclaim = enterReclaim('device', false);
+    delete state.unverifiedConfirm;
+    // 看台账里还没排空的待回收，不只看这次换下的：落盘后中断重放同一答复时 trackLane 复用不再换下，旧泳道仍须先回收。这一轮不带泳道时还 active 的也不再用，一并回收。
+    const reclaim = enterReclaim('device', !lane);
     save();
     output('feedback', '');
     output('route', reclaim ? 'lanes' : 'device');
@@ -716,11 +834,13 @@ switch (action) {
     output('route', card.useLane ? 'device-lane' : 'device');
     break;
   }
-  // 这一张卡的结论（yes 通过 / skip 跳过 / no 不行）：有下一端回到出卡（next）；不行立即停止后续出卡，这轮验收不再算签署，带着意见回到进行中（progress）；
-  // 每端都给了结论就是签署（passed，绑定冻结的需求分支 head）。CARD 是答的那张卡的序号：已记过（落盘后中断的重放）就照记下的结论走。
-  // 用户侧的卡：选「不行」不要求附言；写了意见或附了截图就带回主 Agent（截图路径随意见交回，它能直接看），都没有就只说不通过。
+  // 这一张卡的结论（yes 通过 / skip 跳过 / no 不行）：有下一端回到出卡（next）；不行立即停止后续出卡，这轮验收不再算签署，先回收这一轮的泳道（lanes）再带着意见回到进行中（progress）；
+  // 每端都给了结论就是签署（passed，绑定冻结的需求分支 head），并写进 PR 正文的设备验收段。CARD 是答的那张卡的序号：已记过（落盘后中断的重放）就照记下的结论走，不行的照样先接着回收。
+  // 用户侧的卡：选「不行」不要求附言；写了意见就带回主 Agent，没写就只说不通过。
   case 'device': {
     const { choice, note = '', attachments = [] } = JSON.parse(env.DEVICE), current = state.acceptance;
+    // 落盘后中断的重放：这一轮已因版本变化作废（acceptance 已清空），照原路线回到进行中。
+    if (!current) { output('feedback', ''); output('unverified', 'false'); output('route', backToProgress()); break; }
     // 已记过这张卡（CARD 不是游标上的这一张）就照记下的结论走；否则记下这张卡的结论。
     const { state: next, route } = Number(env.CARD) !== current.index + 1
       ? { state: current, route: { passed: 'passed', returned: 'return' }[current.outcome] ?? 'next' } : applyAcceptanceVerdict(current, { choice, note });
@@ -732,10 +852,13 @@ switch (action) {
         back(`设备验收不通过（${next.verdicts[0].target}）${body ? `：\n${body}` : '。'}`);
       } else save();
     }
+    // 只有独立运行写 PR 正文的验收段；归属需求交付的成员不改 PR 正文。PR 的提交变了：作废、回到进行中（先回收泳道）。
+    const signed = route === 'passed' && !env.DELIVERY && signedAcceptance();
+    if (signed && !writeAcceptanceSection(signed)) { output('feedback', ''); output('unverified', 'false'); output('route', backToProgress()); break; }
     output('feedback', '');
-    // unverified：签署了但每端都跳过（0 端实测），不自动合并。
+    // unverified：签署了但每端都跳过（0 端实测），不自动合并，先交用户本人单独确认。
     output('unverified', String(route === 'passed' && summarizeAcceptance(next).allSkipped));
-    output('route', { next: 'next', passed: 'passed', return: 'progress' }[route]);
+    output('route', route === 'return' ? backToProgress() : route);
     break;
   }
   // 交付：门禁都过了，版本（目标分支、PR 的提交）没变、也没有别的运行跟着这个 PR 才交出 memberReady；变了作废这一版、回到进行中。
@@ -797,33 +920,80 @@ switch (action) {
   // 批准卡：「暂不合并」带着原因回到进行中；「合并」记下勾了哪些合并后的流程（shared.mjs outputPicked）。
   // 契约模式的自动合并（env.AUTO 即 overall.auto，只按它判，不读批准卡的答复：早先的批准卡可能留着旧答复）不出卡，由 shared.mjs autoApproval 合成答复：
   // 只勾白名单（契约的 hooks）里的加入者；非契约模式一律读批准卡的答复；白名单里有不是当前 head 上挂点 merged 加入者的名字就不合并，带着原因回到进行中。
-  // 批准卡（独立交付）：卡首是设备验收的分端汇总（全部跳过时醒目警示）；勾选项是挂点 merged 的加入者，登记了受管泳道时剔除自带的 preview-lane-reclaim
-  // （泳道由本运行按 attemptId 统一回收），全部跳过时再追加不默认勾选的确认项。
+  // 批准卡（独立交付）：卡首是设备验收的分端汇总（全部跳过时醒目写明 0 端实测、已由本人单独确认）；勾选项是挂点 merged 的加入者，
+  // 本运行接管了当前项目的泳道回收时剔除它自带的 preview-lane-reclaim（泳道由本运行按 attemptId 统一回收）。
   case 'approve-card': {
-    const summary = acceptanceSummary(), joiners = memberMergedHooks(JSON.parse(env.JOINERS || '[]'), { laneManaged: Boolean(state.lanes?.length) });
+    const summary = acceptanceSummary(), joiners = memberMergedHooks(JSON.parse(env.JOINERS || '[]'), { laneManaged: managesOwnProject() });
     output('joiners', JSON.stringify(joiners));
-    output('options', JSON.stringify([...joiners, ...summary?.requiresUnverifiedConfirm
-      ? [{ id: CONFIRM, name: '确认按 0 端实测合并', detail: '本轮设备验收全部跳过，没有任何一端实测；勾上才能合并', default: false }] : []]));
-    output('acceptance', !summary ? '' : [...summary.allSkipped ? [`**${summary.warning}** 合并须勾选「确认按 0 端实测合并」。`] : [],
+    output('acceptance', !summary ? '' : [...summary.allSkipped ? [`**${confirmedUnverified() ? UNVERIFIED_CONFIRMED : summary.warning}**`] : [],
       `**设备验收**：实测 ${summary.passedCount} 端、跳过 ${summary.skippedCount} 端（${summary.text}）`].join('\n'));
     output('checks', `${summary && !summary.allSkipped ? '设备验收、' : ''}项目检查、合并前检查、GitHub 检查已通过${summary?.allSkipped ? '（设备验收全部跳过，0 端实测）' : ''}`);
     break;
   }
   case 'approval': {
     const auto = contracted && env.AUTO === 'true' && autoApproval(contractOf().hooks, env.JOINERS);
-    // 确认项不是合并后流程：读勾选前先剔除。
-    const card = auto ? null : JSON.parse(env.APPROVAL), { [CONFIRM]: confirmed = false, ...ticked } = card?.options ?? {};
-    const answer = card ? { ...card, options: ticked } : auto.unknown.length ? { choice: 'stop' } : auto.answer;
-    // 「合并」时本轮设备验收全部跳过（0 端实测）须勾上确认项，否则不合并、打回批准卡。
+    const card = auto ? null : JSON.parse(env.APPROVAL);
+    const answer = card ?? (auto.unknown.length ? { choice: 'stop' } : auto.answer);
+    // 「合并」时本轮设备验收全部跳过（0 端实测）：须有本人在「确认 0 端实测合并」上留下、仍对得上当前需求分支 head 与验收结论的确认，否则不合并、退回确认。
     const acceptance = card && answer.choice === 'merge' ? acceptanceSummary() : null;
-    const refusal = acceptance && validateApprovalWithAcceptance({ acceptanceSummary: acceptance, choice: 'merge', options: { [CONFIRM]: confirmed } });
-    if (refusal) { output('route', 'approve'); output('feedback', `${refusal}。本次没有合并。`); break; }
-    // 留痕：批准时的设备验收汇总与是否确认按 0 端实测合并。
-    if (acceptance) { state.approvedAcceptance = { head: state.head, text: acceptance.text, passedCount: acceptance.passedCount, skippedCount: acceptance.skippedCount, allSkipped: acceptance.allSkipped, confirmUnverified: confirmed === true }; save(); }
+    if (acceptance?.allSkipped && !confirmedUnverified()) {
+      output('route', 'confirm');
+      output('feedback', '本轮设备验收全部跳过（0 端实测），还没有本人对当前需求分支 head 与这份验收结论的确认（没确认过，或确认之后 head、验收结论变了）：请先在这张卡上确认。本次没有合并。');
+      break;
+    }
+    // 留痕：批准时的设备验收汇总与是否已确认按 0 端实测合并。
+    if (acceptance) { state.approvedAcceptance = { head: state.head, text: acceptance.text, passedCount: acceptance.passedCount, skippedCount: acceptance.skippedCount, allSkipped: acceptance.allSkipped, confirmUnverified: acceptance.allSkipped }; save(); }
     if (auto && answer.choice === 'stop') back(`自动合并没有合并：契约的 hooks 里有名字不是需求分支 head 上挂点 merged 的加入者：${auto.unknown.join('、')}。\n当前 head 上挂点 merged 的加入者：${auto.known.join('、') || '没有'}。\n处理：让需求分支上有这些加入者（项目的流程加入挂点 merged）后再提交验收；契约开工时已锁定，写错了的名字只能由用户重新开工，或提交验收时勾「交用户批准」，由用户在批准卡上决定。`);
     else if (answer.choice === 'stop') back(String(answer.note ?? '').trim() ? `用户选了暂不合并：\n${answer.note}` : '用户选了暂不合并。');
     output('route', answer.choice === 'stop' ? 'stop' : 'merge');
     outputPicked(answer, env.JOINERS);
+    break;
+  }
+  // 「确认 0 端实测合并」卡的内容：验收的需求分支 head、逐端结论与原因（同 PR 正文的验收段）。
+  case 'confirm-card': {
+    const signed = signedAcceptance();
+    output('head', signed.heads[0]);
+    output('verdicts', signed.verdicts.map(verdictLine).join('\n'));
+    break;
+  }
+  // 「确认 0 端实测合并」的答复（只有用户本人能答）：确认就记下绑定当前 head 与验收结论的凭证、把 PR 正文的验收段改写为已确认，再去批准；
+  // 「返回补做设备验收」清空本轮验收与确认，重新进安装与设备验收段；「回到进行中」备注必填，带着原因回到需求进行中。
+  // 补做、回到进行中、确认时版本变了都移除 PR 正文里的旧验收段；回到进行中（含版本变了）还 active 的受管泳道先回收（lanes，续接 progress）再回去。
+  case 'confirm-unverified': {
+    const { choice, note = '' } = JSON.parse(env.CONFIRM);
+    if (choice === 'progress') {
+      const missing = !note.trim();
+      if (!missing) { voidAcceptance(); back(`用户在「确认 0 端实测合并」选了回到进行中：\n${note}`); clearPrAcceptance(); }
+      output('feedback', missing ? '回到进行中必须在备注中写原因。' : '');
+      output('route', missing ? 'confirm' : backToProgress());
+      break;
+    }
+    if (choice === 'retest') {
+      delete state.acceptance;
+      delete state.unverifiedConfirm;
+      save();
+      clearPrAcceptance();
+      output('feedback', '');
+      output('route', 'acceptance');
+      break;
+    }
+    const signed = signedAcceptance();
+    // 落盘后中断的重放：确认时版本已变、本轮验收已作废，照原路线回到进行中。
+    if (!signed) { output('feedback', ''); output('route', backToProgress()); break; }
+    state.unverifiedConfirm = { head: state.head, digest: acceptanceDigest(signed) };
+    if (!writeAcceptanceSection(signed)) { output('feedback', ''); output('route', backToProgress()); break; }
+    save();
+    output('feedback', '');
+    output('route', 'joiners');
+    break;
+  }
+  // 受管放弃按 attemptId 收完台账里的泳道之后、放弃后的流程之前：本运行接管了当前项目的泳道回收时剔除项目自带的 preview-lane-reclaim（已经收过），
+  // 其余照跑（only），剔完一个不剩就不跑（none）；没接管（只管着外部后端项目的泳道）照旧全跑（all）。
+  case 'abandon-plan': {
+    if (!managesOwnProject()) { output('route', 'all'); output('only', ''); break; }
+    const only = memberMergedHooks(JSON.parse(env.JOINERS || '[]'), { laneManaged: true }).map(joiner => joiner.id);
+    output('route', only.length ? 'only' : 'none');
+    output('only', JSON.stringify(only));
     break;
   }
   case 'inputs':

@@ -16,19 +16,19 @@ const TARGET_MAX = 40, GUIDE_MAX = 500;
 // —— 1. 「安装预览版」备注 ——
 
 // preview-lane-open(managed=true) 的真实输出：必有 8 个字段，可能还有 environment、projectId（泳道里 demo-repo 的项目，不是后端项目）、fixtureCommit；
-// 另可选 backendProjectId（后端项目，deliver 由冻结的 coda-console/coda 成员补齐）与 openRunId（开泳道的运行）。
+// 另可选 backendProjectId（后端项目，由调用方从可信来源取：deliver 取冻结的 coda-console/coda 成员的项目，develop 取本运行或开泳道运行的项目，填了须相同）
+// 与 openRunId（开泳道的运行，不是后端仓的 develop 要它核对泳道）。
 const LANE_REQUIRED = ['attemptId', 'ownerRunId', 'host', 'space', 'spaceName', 'network', 'machine', 'backendCommit'];
 const LANE_KEYS = [...LANE_REQUIRED, 'environment', 'projectId', 'fixtureCommit', 'backendProjectId', 'openRunId'];
 const LANE_UUIDS = ['attemptId', 'ownerRunId', 'machine', 'openRunId'], LANE_SHAS = ['backendCommit', 'fixtureCommit'];
 const LANE_TEXTS = ['host', 'space', 'spaceName', 'network', 'environment', 'projectId', 'backendProjectId'];
 // 受管泳道信息：闭合字段集（多出的、planDigest、walkthrough、lane-binding-v1 都拒收），出现的字段逐个校验格式。合法返回 null，否则一句原因。
-// needsBackendProject 为真时 backendProjectId 也是必有字段（调用方没有可信来源补齐它）。
-export function laneProblem(lane, { needsBackendProject = false } = {}) {
+export function laneProblem(lane) {
   if (!isObject(lane)) return 'lane 须为对象';
   for (const key of ['planDigest', 'walkthrough', 'lane-binding-v1']) if (key in lane) return `lane 不接受字段 ${key}`;
   const extra = Object.keys(lane).find(key => !LANE_KEYS.includes(key));
   if (extra !== undefined) return `lane 有不认识的字段 ${extra}`;
-  const missing = [...LANE_REQUIRED, ...needsBackendProject ? ['backendProjectId'] : []].find(key => !(key in lane));
+  const missing = LANE_REQUIRED.find(key => !(key in lane));
   if (missing !== undefined) return `lane 缺字段 ${missing}`;
   const badId = LANE_UUIDS.find(key => key in lane && (typeof lane[key] !== 'string' || !UUID.test(lane[key])));
   if (badId !== undefined) return `lane.${badId} 须为小写 UUID`;
@@ -60,17 +60,16 @@ function itemOf(raw, i, laneGiven) {
 
 const NOTE_KEYS = ['installed', 'items', 'lane'];
 const DEFAULT_ITEMS = lane => [{ target: '设备', guide: '', lane }];
-// 解析备注：返回 { structured, installedText, installedLines, items, lane } 或 { error }。mode 由所选答复决定：
+// 解析备注：返回 { structured, installedText, installedLines, items, lane } 或 { error }。mode 由所选答复决定（deliver、develop 都显式传）：
 // plain 一律是纯文本（以 { 开头也不当 JSON）：原文（不裁剪）作为安装结果，单条验收项「设备」；manifest 严格按 JSON 对象解析，不合法、字段不认识、类型不对、lane 不合法都报错。
-// 结构化备注给了 lane 又省略 items 时，默认项用泳道。mode 省略时（develop 改用显式答复前的过渡）仍按整段是否以 { 开头判定，lane 仍须带 backendProjectId；
-// 只有 manifest 允许省略它，由调用方按可信来源补齐并核对。
-export function parseInstallNote(text, { mode } = {}) {
+// 结构化备注给了 lane 又省略 items 时，默认项用泳道。lane 的 backendProjectId 可省略，由调用方按可信来源补齐并核对。
+export function parseInstallNote(text, { mode }) {
   const original = String(text ?? ''), raw = original.trim();
-  if (mode === 'plain' || (mode === undefined && !raw.startsWith('{'))) {
+  if (mode === 'plain') {
     return { structured: false, installedText: original, installedLines: raw.split('\n').map(line => line.trim()).filter(Boolean), items: DEFAULT_ITEMS(false), lane: null };
   }
   let note;
-  try { note = JSON.parse(raw); } catch { return { error: mode === 'manifest' ? '验收清单不是合法的 JSON' : '备注以 { 开头却不是合法的 JSON' }; }
+  try { note = JSON.parse(raw); } catch { return { error: '验收清单不是合法的 JSON' }; }
   if (!isObject(note)) return { error: '备注须为 JSON 对象' };
   const extra = Object.keys(note).find(key => !NOTE_KEYS.includes(key));
   if (extra !== undefined) return { error: `备注有不认识的字段 ${extra}` };
@@ -81,7 +80,7 @@ export function parseInstallNote(text, { mode } = {}) {
   else return { error: 'installed 须为字符串数组或换行分隔的文本' };
   installedLines = installedLines.map(line => line.trim()).filter(Boolean);
   if (note.lane !== undefined) {
-    const problem = laneProblem(note.lane, { needsBackendProject: mode === undefined });
+    const problem = laneProblem(note.lane);
     if (problem) return { error: problem };
   }
   const laneGiven = note.lane !== undefined;
