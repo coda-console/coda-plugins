@@ -225,9 +225,9 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ### 分享剩余额度
 
-普通出借授权默认向好友分享这个 Agent 的全部可用套餐额度窗口（Claude、Antigravity；Codex 答「不提供额度」）。
+普通出借授权一律向好友分享这个 Agent 的全部可用套餐额度窗口（Claude、Antigravity；Codex 答「不提供额度」）。
 
-- **一律分享**。Friends 0.33.0 起没有屏蔽开关：普通授权（含历史落盘写过 `shareQuota: false` 的旧授权）一律公开出借方的剩余套餐，在定向目录、空间摘要与授权列表里都带 `shareQuota: true`，未升级的借入端也能照常读。`agents.grant` / `agents.edit` 的 `shareQuota` 仅作兼容参数保留（布尔值，非布尔仍报错），取值被忽略、不再落盘；只传它的 `agents.edit` 不改任何字段，真实编辑时顺手清掉历史残留的字段。红包授权（`kind: "packet"`）与转借红包不发 `shareQuota`，只显示所领红包自身的余量与到期时间，读不到总套餐。
+- **一律分享**。Friends 0.33.0 起没有屏蔽开关：普通授权（含历史落盘写过 `shareQuota: false` 的旧授权）一律公开出借方的剩余套餐，在定向目录、空间摘要与授权列表里都带 `shareQuota: true`，未升级的借入端也能照常读。`agents.grant` / `agents.edit`（含跨机转发）不再接受 `shareQuota` 参数，传了直接报 `invalid_input`、不转发给持有机；历史普通授权（含旧 `shareQuota: false`）升级后自动开放，真实编辑时顺手清掉历史残留的字段，旧借入端继续靠 `shareQuota: true` 兼容。红包授权（`kind: "packet"`）与转借红包不发 `shareQuota`，只显示所领红包自身的余量与到期时间，读不到总套餐。
 - **脱敏范围**。好友只拿到状态、观测时间，以及各窗口的名称、剩余比例和重置时间，不含 `accountId`、邮箱、外账号 `identity`、CLI 版本、按钮和上游错误文案。出借机只读本机已有的 `coda/agent-quota@1` 与 `coda/resource@1` 缓存，不会远程触发出借机上的 CLI 采样。过了重置点的窗口显示「未知」，不当满也不当空。Codex 隔离入口没有 ChatGPT 登录额度，当前不适用，答「不提供额度」。
 - **验权与委托**。由实际持有机复验授权与好友身份，红包授权一律拒绝。经同空间另一台入口机访问时，入口机单跳委托给持有机，身份与授权在持有机重新核对。已撤销或不是被授权好友的请求一律拒绝。
 - **借用侧的两处入口**，读的是同一份缓存：

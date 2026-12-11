@@ -385,8 +385,7 @@
               "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
               "label": {"type":"string"},
-              "quota": {"type":["object","null"]},
-              "shareQuota": {"type":"boolean","description":"已废弃的兼容参数，新版持有机忽略其取值。"}
+              "quota": {"type":["object","null"]}
             }, "required": ["agent","subject","grant"], "additionalProperties": false },
             "result": {"type":"object"}
           },
@@ -395,8 +394,7 @@
               "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "label": {"type":"string"},
-              "quota": {"type":["object","null"]},
-              "shareQuota": {"type":"boolean","description":"已废弃的兼容参数，新版持有机忽略其取值。"}
+              "quota": {"type":["object","null"]}
             }, "required": ["agent","grant"], "additionalProperties": false },
             "result": {"type":"object"}
           },

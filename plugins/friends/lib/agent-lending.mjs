@@ -301,9 +301,8 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       throw fail('invalid_input', '请填写有效的开始和结束时间（开始早于结束），轮次上限须为非负整数');
   }
 
-  // shareQuota 是已废弃的兼容参数：新版持有机只校验类型、忽略取值。
-  function validateShareQuota(shareQuota) {
-    if (shareQuota !== undefined && typeof shareQuota !== 'boolean') throw fail('invalid_input', 'shareQuota 须是布尔值');
+  function rejectShareQuota(input) {
+    if (input?.shareQuota !== undefined) throw fail('invalid_input', '普通授权一律公开剩余套餐，不再支持 shareQuota 参数');
   }
 
   async function requireQuotaRuntime(record) {
@@ -311,7 +310,12 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       throw fail('service_unavailable', '设置轮次额度需要本机 Agent 提供支持宿主委托的隔离运行时');
   }
 
-  async function grant({ machine, subject, agent, label = '', quota, shareQuota, grant: id } = {}, entrance) {
+  async function grant(input = {}, entrance) {
+    rejectShareQuota(input);
+    return createGrant(input, entrance);
+  }
+
+  async function createGrant({ machine, subject, agent, label = '', quota, grant: id } = {}, entrance) {
     if (stopped) throw fail('interrupted', '好友网关已停止');
     if (!ready) throw fail('service_unavailable', down ? `好友桥没能启动（${message(down)}），现在不能授出` : '好友桥还在启动，稍后再授');
     if (machine !== undefined || subject === undefined || subject?.kind === 'machine')
@@ -320,7 +324,6 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       throw fail('invalid_input', 'subject 须是 { kind: "rootAuthor", key } 形式的好友根身份');
     if (!agentLabelOk(label)) throw fail('invalid_input', '展示名最多 120 个字符，且不能包含换行或控制字符');
     validateQuota(quota);
-    validateShareQuota(shareQuota);
     if (!isUuid(agent)) throw fail('invalid_input', `agent 须是本机一条 ${AGENT} 记录的 UUID`);
     const record = await agentRecord(agent);
     if (!record) throw fail('not_found', `本机没有 Agent 记录 ${agent}`);
@@ -349,16 +352,15 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     return describe(entry);
   }
 
-  async function edit({ grant: id, agent, label, quota, shareQuota } = {}) {
-    if (!isUuid(id) || label === undefined && quota === undefined && shareQuota === undefined || label !== undefined && !agentLabelOk(label))
-      throw fail('invalid_input', '请提供授权号及要修改的展示名、额度或额度分享开关，展示名最多 120 个字符且不能含换行或控制字符');
+  async function edit(input = {}) {
+    rejectShareQuota(input);
+    const { grant: id, agent, label, quota } = input;
+    if (!isUuid(id) || label === undefined && quota === undefined || label !== undefined && !agentLabelOk(label))
+      throw fail('invalid_input', '请提供授权号及要修改的展示名或额度，展示名最多 120 个字符且不能含换行或控制字符');
     validateQuota(quota);
-    validateShareQuota(shareQuota);
     const previous = await store.getAgentGrant(id);
     if (!previous || previous.revokedAt !== undefined || agent !== undefined && agent !== previous.agent)
       throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
-    // shareQuota 已废弃，只校验类型；只传它时不改任何字段。
-    if (label === undefined && quota === undefined) return describe(previous);
     if (quota && !previous.quota) await requireQuotaRuntime(await agentRecord(previous.agent));
     const row = await store.editAgentGrant(id, { label: label?.trim(), quota });
     if (!row) throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
@@ -462,6 +464,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   };
 
   async function manage(operation, input = {}) {
+    if (operation !== 'revoke-grant') rejectShareQuota(input);
     const record = input.agent && await coda.get({ kind: AGENT, id: input.agent }).catch(error => {
       if (error.code !== 'not_found') throw error;
     });
