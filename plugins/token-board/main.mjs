@@ -1,16 +1,16 @@
 // Token 消耗榜的模块（Coda 的 docs/plugins.md「插件宿主」）。随后端启动（onStartupFinished）：
 // - 读本机用量（coda/usage@1 的 buckets，只读、不推送，所以按需拉取）；本机用量与当天曲线只靠本机用量，不依赖签名发布；
-// - 好友能力只经可选的 friends/social@1 网关：分享开着时，每 10 分钟把月块日归档（`coda/token-day`）和 48 小时曲线（`coda/token-today`）交给网关发布，
-//   规范哈希去重、证书过期与暂停的排队、恢复后自动补发都由网关负责；没装或停用好友插件时，本机统计与曲线照常，分享状态报 no_gateway；
+// - 好友能力只经可选的 friends/social@1 网关：用量默认向好友公开，没有分享开关；有网关、有本机身份就每 10 分钟把月块日归档（`coda/token-day`）和 48 小时曲线（`coda/token-today`）交给网关发布，
+//   规范哈希去重、证书过期与暂停的排队、恢复后自动补发都由网关负责；没装或停用好友插件时，本机统计与曲线照常，同步状态报 no_gateway；
 // - 同型号映射只来自可选的 magpie/models@1（本机 Magpie 插件）与 model-router/models@1（本机模型路由插件）：取数时各读一次，各自的映射只套在各自提供的服务的行上，且只套本机自己的行；发布的记录各行带上归并名（`u`），别台读到后直接用，不拿本机映射去套别人的行；
 //   两个都没装或读不到时没有映射；
 // - 来源 ID 优先用 coda/machine@1 里本机的稳定 ID，读不到就沿用上次的，不会因为一时读不到换成新的随机 UUID；
-// - 关掉分享或手动撤回，就按本机 sourceId 筛出自己的记录，逐条（带 id）经网关撤回，好友不再看得到；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
+// - 维护性清理：换了月块拆法的旧块、过期或明确失权的借用块、换成机器 ID 之前的旧随机 UUID 留下的记录，按本机 sourceId 逐条（带 id）经网关撤回；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
-//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作：分享只在插件设置里开关。每种记录都是一份全集，用 `coda.replace` 整份交出；
+//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作。每种记录都是一份全集，用 `coda.replace` 整份交出；
 // - 借用：本机的借用执行记录（可选的 coda/usage@1 `executions`）对着好友插件的借用对照（可选的 friends/agent-lending@1）汇总成两样（lib/lending.mjs）：
-//   这台的 `lending` 记录（和好友之间的、近 32 天的，按大小切成几条，含好友与授权，只在本机目录里）；和按型号汇总、不含好友身份与授权的 `coda/token-lending` v1 月块，
-//   与用量一起放进本机记录，分享开着时经好友网关发布给好友（慈善榜与乞讨榜的数据）；读不到（没有这组权限、没装好友插件）就不写、不发假的 0，也不影响用量与榜单；
+//   这台的 `lending` 记录（和好友之间的、近 32 天的，按大小切成几条，含好友与授权，只在本机目录里）；和按型号汇总、不含授权号的 `coda/token-lending` v1 月块（基础行之外只带直接对端公钥的扩展字段，见 lib/lending.mjs），
+//   与用量一起放进本机记录，经好友网关发布给好友（慈善榜与乞讨榜的数据）；读不到（没有这组权限、没装好友插件）就不写、不发假的 0，也不影响用量与榜单；
 //   借用的 `lending` 记录写不进去时去掉它们再写一次，不挡住用量与榜单；
 // - 价格：每天分别刷新 LiteLLM 和 Models.dev（失败各自留上次成功结果），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // - 消费方根签的通用资源消耗记录（`coda/resource-usage`）：提供机（coda/usage@1 的 `receipts`，老后端没有就当空）的本地回执与好友网关镜像的同类记录一起放进目录（只读，不进 SHARED_KINDS，不发布、不撤回），
@@ -129,8 +129,6 @@ class Board {
     this.writes = Promise.resolve();   // 写目录记录排成一个序列
     this.stopped = false;
     this.ready = false;                // 第一轮同步做完之前不写记录：写出去的是全集，不能拿半份换掉上次的
-    this.settings = { share: null };
-    this.prefs = this.dir ? readJson(join(this.dir, 'prefs.json'), {}) : {};
     this.published = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'published.json'), {}) : {}).filter(([key]) => key.includes(`:${DAY_ARCHIVE_KIND}:`) || key.includes(`:${TODAY_CURVE_KIND}:`) || key.includes(`:${LENDING_SYNC_KIND}:`) || oldKey(key)));
     this.source = this.loadSource();
     this.prices = this.loadPrices();
@@ -140,7 +138,6 @@ class Board {
     this.retired = new Set();
     this.gatewayAvailable = null; // 好友网关在不在：还没找过是 null
     this.gatewayUnready = false;  // 没找到网关是因为好友插件还没就绪（service_unavailable），不是没装：读不到，不当作它没有
-    this.withdrawal = null;       // 关了分享后撤回没做完：{ state: 'error' | 'queued' | 'needs_cert' | 'no_identity' | 'paused', error }；做完是 null
     this.currentAuthor = null;   // 最近一次读到的本机好友作者
     this.owner = null;           // 最近一次读到的本机 coda/accord@1 的 spec.author（没有好友网关时的机主身份）
     this.lastSync = null;        // { state: 'synced' | 'needs_cert' | 'paused' | 'queued' | 'error', author }：哪个作者上次同步成了什么
@@ -224,24 +221,12 @@ class Board {
   start() {
     const { coda } = this;
     this.disposables.push(coda.views.register('board', { open: () => {} }));
-    try {
-      this.disposables.push(coda.settings.onChange(settings => {
-        const before = this.share;
-        this.applySettings(settings);
-        if (this.share === before) return;
-        // 开了就从头同步、清掉没撤完的记号；关了就撤回已发布的记录。
-        this.lastSync = null;
-        if (this.share) this.withdrawal = null;
-        this.reconcile().catch(() => {});
-      }));
-    } catch (e) { console.error('Token 消耗榜听不到设置变化：', message(e)); }
-    // 设置在首跳里读，不阻塞 activate；首跳之后每 10 分钟同步一次、每分钟重算曲线。
+    // 首跳不阻塞 activate；首跳之后每 10 分钟同步一次、每分钟重算曲线。
     const first = setTimeout(() => { this.timers.delete(first); this.begin().catch(() => {}); }, FIRST_SYNC_DELAY_MS);
     first.unref?.();
     this.timers.add(first);
   }
   async begin() {
-    await this.readSettings();
     await this.loadRecords();
     if (this.stopped) return;
     for (const [work, every] of [[() => this.tick(), SYNC_INTERVAL_MS], [() => this.curveTick(), CURVE_INTERVAL_MS]]) {
@@ -259,22 +244,9 @@ class Board {
     for (const disposable of this.disposables.splice(0)) { try { disposable.dispose(); } catch {} }
   }
 
-  // ——— 设置与开关 ———
-
-  async readSettings() {
-    try { this.applySettings(await this.coda.settings.get()); } catch (e) { console.error('Token 消耗榜读不到设置：', message(e)); }
-  }
-  applySettings(settings) {
-    const share = ((settings?.['token-board.share'] ?? settings?.share) ?? true) === true;
-    // 分享只在插件设置里开关。0.11.0 之前页面开关存下的选择（prefs.json）在设置下次改动之前仍然算数，不让谁的分享在升级时悄悄变了。
-    if (this.settings.share !== null && share !== this.settings.share && this.prefs.share !== undefined) { delete this.prefs.share; this.save('prefs.json', this.prefs); }
-    this.settings = { share };
-  }
-  get share() { return typeof this.prefs.share === 'boolean' ? this.prefs.share : this.settings.share === true; }
-  // 同步状态：没开分享 disabled；没有好友网关 no_gateway；没有身份 no_identity；上次同步的是当前作者才沿用它的结果，否则 pending
-  // （还没发布过、刚切了作者、刚从没身份恢复、关了再开后还没发布完）。
+  // 同步状态：没有好友网关 no_gateway；没有身份 no_identity；上次同步的是当前作者才沿用它的结果，否则 pending
+  // （还没发布过、刚切了作者、刚从没身份恢复）。
   syncStateFor(author) {
-    if (!this.share) return 'disabled';
     if (this.gatewayAvailable === false) return 'no_gateway';
     if (!author) return 'no_identity';
     return this.lastSync?.author === author ? this.lastSync.state : 'pending';
@@ -298,8 +270,9 @@ class Board {
   // 四种记录各是一份全集，合起来整份交给 `coda.replace`：内容没变的记录宿主不重写。
   // 这台的状态；本机用量（月块日归档与曲线，只含当前作者与无身份的行）；镜像来的签名记录（好友与自己别的设备）；这台的价格记录（榜单上出现过的型号，型号名集合变了随之重算）。
   items() {
-    const state = { record: 'state', share: this.share, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
-      error: this.share ? this.lastError : null, withdrawal: this.share ? null : this.withdrawal, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
+    // share、withdrawal 是兼容空间里还没升级的旧机（页面按它们画页脚）：本机固定默认公开、没有撤回。
+    const state = { record: 'state', share: true, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
+      error: this.lastError, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
     const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.lending.map(body => ({ record: 'lending', body }))]);
     // 两个价源一起两阶段查（resolveAcross）：型号记在命中的那张表的价格记录里，副表的完整型号价优先于主表剥档位尾缀的价。
     const sources = [{ table: this.prices.table }, ...(this.modelsDevPrices ? [{ table: this.modelsDevPrices.table, providers: MODELS_DEV_PROVIDERS }] : [])];
@@ -583,27 +556,16 @@ class Board {
   }
   async tick() {
     if (this.stopped) return;
-    await this.readSettings();
-    // 关着分享、索引里还有发布过的记录：上次没撤完，再撤一次（排了队的等续签之后能确认）。
-    if (!this.share && this.published.size) await this.withdraw();
     await this.sync();
     this.refreshPrices();   // 两路独立刷新，不等网络、不拖住后面的订阅
     this.refreshModelsDevPrices();
   }
-  // 开关变了：开就同步一次，关就撤回；做完把状态写进目录。
-  async reconcile() {
-    if (this.stopped) return;
-    this.lastSync = null;
-    if (this.share) await this.sync(); else await this.withdraw();
-    await this.project();
-  }
-
-  // 每轮同步：重算本机的月块日归档与曲线、镜像好友的记录，把全集写进目录；分享开着时再把归档与曲线交给好友网关发布：
+  // 每轮同步：重算本机的月块日归档与曲线、镜像好友的记录，把全集写进目录，再把归档、曲线与借用汇总交给好友网关发布（历史上关过分享的设备升级后也一样：直接对当前 ID 正常发布覆盖）：
   // 规范哈希去重、证书过期与暂停时的排队、恢复后自动补发都在网关里；没有网关就不发布，不碰上次同步的结果。
   sync() {
     return this.serial(async () => {
       if (this.stopped) return;
-      if (this.share) this.lastError = null;
+      this.lastError = null;
       let author = null;
       try {
         await this.refreshSource();
@@ -624,7 +586,7 @@ class Board {
         this.local = new Map([...kept, ...jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)])]);
         await this.refreshMirror(gateway);
         await this.refreshReceipts();
-        if (!this.share || !gateway) return;
+        if (!gateway) return;
         const { certState, pausedKinds = [] } = gateway.status;
         const sent = [];
         let switched = false;
@@ -644,8 +606,9 @@ class Board {
         let state = worst(sent)
           ?? (!author ? 'no_identity' : certState === 'needs_cert' ? 'needs_cert' : pausedKinds.some(kind => jobs.some(job => job[0] === kind)) ? 'paused' : 'synced');
         // 月块拆法变了（整月 ↔ 半月 ↔ 周），同一个月里不再用的旧块逐条（带 id）撤回，免得和新块重复；撤回没确认完成，整体就不是 synced。
-        // 借用汇总读全了的这一轮，本机名下已发布却不在这份快照里的借用块也一并撤（轮次改记到别的月以后，旧月的最后一块不会残留）；
-        // 明确失去借用能力（收回了 executions 权限、卸了好友插件）的这一轮，本机名下发布过的借用块全部撤回，且不等用量发布成功（某类用量暂停也照撤）；瞬时没读成、没读全就不动。
+        // 借用块只在借用汇总读全了的这一轮清理：本机名下已发布却不在这份快照里的借用块一并撤（轮次改记到别的月以后，旧月的最后一块不会残留）；
+        // 明确失去借用能力（收回了 executions 权限、卸了好友插件）的这一轮，本机名下发布过的借用块全部撤回，且不等用量发布成功（某类用量暂停也照撤）；
+        // 瞬时没读成、没读全（含新快照拆成了别的块、旧块还在同一个月里）就一块也不撤，等读全了再清。
         const unavailable = this.lendingState === 'unavailable' && author;
         const wholeLending = unavailable || (this.lendingFresh && Object.values(this.lendingFresh).every(body => !body.incomplete));
         const kinds = state === 'synced' ? [DAY_ARCHIVE_KIND, LENDING_SYNC_KIND] : unavailable ? [LENDING_SYNC_KIND] : [];
@@ -653,8 +616,10 @@ class Board {
           const current = new Set(jobs.map(([kind, id]) => publishedKey(author, kind, id)));
           const stale = [];
           for (const kind of kinds) {
+            const sweep = kind === LENDING_SYNC_KIND;
+            if (sweep && !wholeLending) continue;
             const months = new Set(jobs.filter(job => job[0] === kind).map(([, id]) => id.split('/')[1].slice(0, 7)));
-            const prefix = publishedKey(author, kind, ''), sweep = kind === LENDING_SYNC_KIND && wholeLending;
+            const prefix = publishedKey(author, kind, '');
             for (const key of [...this.published.keys()]) {
               const id = key.slice(prefix.length);
               if (!key.startsWith(prefix) || current.has(key) || !ownedBySource(kind, id, sourceId) || !(sweep || months.has(id.split('/')[1].slice(0, 7)))) continue;
@@ -741,28 +706,5 @@ class Board {
     } catch (e) { this.lastError = message(e); }
     this.save('published.json', Object.fromEntries(this.published));
     return state;
-  }
-
-  withdraw() {
-    return this.serial(async () => {
-      this.lastError = null;
-      try {
-        // 读网关抛错要当失败（保留已发布索引等重试）；没有网关没法撤，也保留索引。有网关就一定逐条撤：没有身份时网关里可能还排着本机的待发项，要取消掉。
-        const gateway = await this.gateway();
-        if (!gateway) {
-          this.lastError = '未安装或未启用好友插件，无法撤回好友可见记录';
-          this.withdrawal = this.published.size ? { state: 'error', error: this.lastError } : null;   // 没发布过什么，就没有要撤的
-          return;
-        }
-        // 本机的和 legacy 的都撤。没查全或没撤回成的，不当作已撤回。
-        const done = await this.retire(gateway, gateway.status.author ?? null, [this.sourceId, ...this.source.legacy]);
-        if (done.complete) this.published.clear();
-        this.withdrawal = done.complete ? null : { state: done.state, error: done.state === 'error' ? this.lastError : null };
-        this.save('published.json', Object.fromEntries(this.published));
-      } catch (e) {
-        this.lastError = message(e);
-        this.withdrawal = { state: 'error', error: this.lastError };
-      }
-    });
   }
 }

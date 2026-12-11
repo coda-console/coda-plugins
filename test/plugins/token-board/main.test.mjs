@@ -1,6 +1,6 @@
 // Token 消耗榜的模块，用假 coda 和假好友网关（friends/social@1）跑：activate 不读任何记录也不抛错；每轮同步把本机用量、这台的状态、镜像来的好友记录整份写进目录
-// （coda.replace，写出去的 spec 都按清单里的协议校验）；开启分享经网关发布月块日归档与 48 小时曲线（去重在网关）；
-// 关闭分享按本机 sourceId 筛出自己的记录、逐条带 id 撤回，绝不按 kind 批量撤回、不动别的设备；没有好友插件时本机统计照常、状态 no_gateway；
+// （coda.replace，写出去的 spec 都按清单里的协议校验）；经网关发布月块日归档、48 小时曲线与借用汇总（去重在网关）；
+// 用量默认向好友公开，没有分享开关（设置里没有这一项，模块不读也不听设置）；维护性清理（旧块、旧随机 UUID、失权的借用块）按本机 sourceId 逐条带 id 撤回，绝不按 kind 批量撤回、不动别的设备；没有好友插件时本机统计照常、状态 no_gateway；
 // 网关状态（needs_cert、paused、no_identity、queued）如实透传；来源 ID 优先取机器 ID、读不到不抖动、换了以后不双计；对 coda/accord@1 只读 spec.author（没有好友网关时的机主身份）；deactivate 清理干净。
 // 模块自己的定时器（首跳、每 10 分钟同步、每分钟曲线、好友变动的去抖）被截下来，由测试直接触发。
 import assert from 'node:assert/strict';
@@ -48,14 +48,15 @@ const LENDING = 'friends/agent-lending@1', SOCIAL = 'friends/social@1', SAME = '
 const gone = code => Object.assign(new Error(`没有好友网关：${code}`), { code });
 const retracts = host => host.retractCalls.map(call => [call.kind, call.id]);
 
-function fake({ settings = {}, usage = [], records = [], friends, state, previous = [] } = {}) {
-  const calls = [], published = [], attempts = [], retractCalls = [], queued = [], touched = new Set(), views = new Map(), listeners = [], own = new Map(), handlers = new Map();
-  let current = { ...settings }, version = 0, booted = false;
+function fake({ usage = [], records = [], friends, state, previous = [] } = {}) {
+  const calls = [], published = [], attempts = [], retractCalls = [], queued = [], touched = new Set(), views = new Map(), own = new Map(), handlers = new Map();
+  let version = 0, booted = false;
   for (const key of Object.keys(held)) delete held[key];
   const host = {
     calls, published, attempts, retractCalls, queued, touched, views, records,
     usage,
     written: structuredClone(previous),   // 目录里本插件的记录：上次 coda.replace 交出的全集 [{ key, spec }]（重启后留在目录里）
+    settingsReads: 0,          // 模块碰了几次设置（读或听）：用量默认公开，没有设置项，应当一直是 0
     replaces: 0,               // replace 调了几次
     replaceError: null,        // 非空就让 replace 抛它
     watches: [],               // 模块对好友网关的订阅回调
@@ -103,7 +104,7 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     coda: {
       plugin: { id: 'token-board', path: '/plugin', state },
       views: { register: (id, provider) => { views.set(id, provider); return { dispose() { views.delete(id); } }; } },
-      settings: { get: async () => structuredClone(current), onChange: fn => { listeners.push(fn); return { dispose() { listeners.splice(listeners.indexOf(fn), 1); } }; } },
+      settings: { get: async () => { host.settingsReads += 1; return {}; }, onChange: () => { host.settingsReads += 1; return { dispose() {} }; } },
       get: async ref => {
         touched.add(ref.kind);
         if (ref.kind !== 'coda/accord@1') throw new Error(`token-board 不该直接 get ${ref.kind}`);
@@ -276,28 +277,23 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     async curve() { held[CURVE_INTERVAL_MS]?.(); await host.settle(); },
     async friendsChanged() { for (const fn of [...host.watches]) fn({ type: 'MODIFIED', id: 'local', entry: {} }); },
     async debounced() { held[MIRROR_DEBOUNCE_MS]?.(); await host.settle(); },
-    // 分享只在插件设置里开关：改设置，再让模块跑一轮（还没启动就启动），等它做完。
-    async setShare(on) { await host.change({ 'token-board.share': on === true }); if (booted) await host.sync(); else await host.boot(); return { share: host.state()?.share }; },
     state: () => host.written.find(item => item.key === 'state')?.spec,
     usageRecords: () => host.written.filter(item => item.spec.record === 'usage').map(item => item.spec),
     mirrored: () => host.written.filter(item => item.spec.record === 'mirror').map(item => item.spec),
     // 把写出去的记录当成目录里的条目交给页面的合并函数。
     summary: (from, to) => summarize(host.written.map(({ key, spec }) => ({ owner: 'me', location: 'Mac', local: true, id: key, version: '1', spec })), { from, to }),
-    // 旧页面消息的替身：只留这几个，让下面的发布、撤回用例照旧读状态、触发同步。
+    // 旧页面消息的替身：只留这几个，让下面的发布用例照旧读状态、触发同步。
     open() {
       const page = { got: [] };
       page.tell = async message => {
         if (message?.type === 'hello' && !booted) await host.boot();
         else if (message?.type === 'sync') await host.sync();
-        else if (message?.type === 'set-share') await host.setShare(message.on === true);
-        else if (message?.type === 'withdraw') await host.setShare(false);
       };
       page.last = type => (type === 'status' ? host.status() : undefined);
       page.waitFor = async () => { for (let i = 0; i < 200 && !host.state(); i++) await new Promise(r => setTimeout(r, 5)); return host.status(); };
       return page;
     },
     status() { const state = host.state(); return state && { share: state.share, syncState: state.syncState, lastSyncAt: state.lastSyncAt, lastError: state.error }; },
-    async change(next) { current = { ...current, ...next }; for (const fn of [...listeners]) await fn(structuredClone(current)); },
     // 等模块做完：它发出的异步调用（coda 的各个方法与 fetch）都结束，再连着几轮事件循环都没有新的，最多等 5 秒。
     // 不按固定时长等：真网关要读写磁盘，机器忙时比几十毫秒慢，没写完就断言会偶发失败。
     async settle() {
@@ -358,10 +354,10 @@ test('sourceId 重启后不变；没有状态目录也能激活', async t => {
   deactivate();
 });
 
-test('分享开着：经网关发布月块日归档与 48 小时曲线（只给 kind、id、body），去重在网关，内容变了才有新写入', async t => {
+test('默认公开：经网关发布月块日归档与 48 小时曲线（只给 kind、id、body），去重在网关，内容变了才有新写入', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(at)] });
+  const host = fake({ state, usage: [bucket(at)] });
   activate(host.coda);
   const page = await openAndSync(host);
   const sourceId = sourceIdOf(state);
@@ -391,83 +387,13 @@ test('分享开着：经网关发布月块日归档与 48 小时曲线（只给 
   assert.deepEqual(Object.keys(indexOf(state)).map(key => key.slice(AUTHOR.length + 1)).sort(), [`${dayKind}:${sourceId}/${monthOf(at)}`, `${todayKind}:${sourceId}`]);
 });
 
-test('分享没开：同步不发布；开启后发布，关闭后只撤回本机 sourceId 名下的记录（逐条带 id），别台设备和好友的不动', async t => {
-  freeze(t);
-  const state = mkdir(t), at = startOfBucket(now);
-  const others = [
-    { author: AUTHOR, kind: dayKind, id: 'other-machine/2026-01', version: 1, local: false, body: buildArchiveBodies([bucket(Date.UTC(2026, 0, 1))])['2026-01'] },
-    { author: AUTHOR, kind: todayKind, id: 'other-machine', version: 1, local: false, body: buildTodayBody([bucket(at)], { now }) },
-  ];
-  const host = fake({ state, settings: { 'token-board.share': false }, usage: [bucket(at)], records: others });
-  activate(host.coda);
-  const page = await openAndSync(host);
-  assert.equal(host.published.length, 0);
-  assert.equal(page.last('status').syncState, 'disabled');
-  assert.equal(host.usageRecords().length, 2, '没分享也照常写本机用量记录');
-
-  page.tell({ type: 'set-share', on: true });
-  await host.settle();
-  assert.equal(host.published.length, 2);
-  assert.equal(page.last('status').share, true);
-
-  page.tell({ type: 'set-share', on: false });
-  await host.settle();
-  assert.deepEqual(retracts(host).sort(), host.published.map(p => [p.kind, p.id]).sort());
-  assert.ok(retracts(host).every(([, id]) => !id.includes('other-machine')));
-  assert.equal(page.last('status').share, false);
-  assert.deepEqual(indexOf(state), {});
-  for (const record of others) assert.ok(Object.keys(host.records.find(r => r.kind === record.kind && r.id === record.id).body).length > 0, `${record.id} 没被撤`);
-  // 手动再撤回一次：已经撤过的不再调，别台设备的记录也不动。
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.equal(host.retractCalls.length, 2);
-});
-
-test('设置里把分享打开 / 关掉，模块跟着发布 / 撤回；别的设置变了不动记录', async t => {
-  freeze(t);
-  const state = mkdir(t);
-  const host = fake({ state, settings: { 'token-board.share': false }, usage: [bucket(startOfBucket(now))] });
-  activate(host.coda);
-  const page = host.open();
-  page.tell({ type: 'hello' });
-  await page.waitFor('status');
-  assert.equal(page.last('status').share, false);
-  await host.change({ 'token-board.share': true });
-  await host.settle();
-  assert.equal(host.published.length, 2);
-  await host.change({ 'token-board.share': false });
-  await host.settle();
-  assert.equal(host.retractCalls.length, 2);
-  await host.change({ 'token-board.other': 1 });
-  await host.settle();
-  assert.equal(host.published.length, 2);
-  assert.equal(host.retractCalls.length, 2);
-  assert.equal(host.state().share, false);
-});
-
-test('0.11.0 之前页面开关存下的选择（prefs.json）在设置下次改动之前仍然算数；设置一改就以设置为准，模块不再写这个选择', async t => {
-  const state = mkdir(t);
-  writeFileSync(join(state, 'prefs.json'), JSON.stringify({ share: true }));
-  const host = fake({ state, settings: { 'token-board.share': false }, usage: [bucket(startOfBucket(now))] });
-  activate(host.coda);
-  await host.boot();
-  assert.equal(host.state().share, true, '升级后照旧开着，不悄悄变');
-  await host.change({ 'token-board.share': true });
-  await host.settle();
-  assert.equal(host.state().share, true);
-  assert.equal('share' in JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')), false, '设置改了，旧的选择作废');
-  await host.change({ 'token-board.share': false });
-  await host.settle();
-  assert.equal(host.state().share, false);
-  assert.equal('share' in JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')), false, '之后只听设置，不再写 prefs');
-});
-
 test('协议没有操作：页面不能开关分享，模块也不注册 set-share', async t => {
   const manifest = JSON.parse(readFileSync(new URL('../../../plugins/token-board/package.json', import.meta.url), 'utf8'));
   const protocol = manifest.contributes.protocols[0];
   assert.deepEqual(protocol.operations, {});
   assert.deepEqual(Object.keys(protocol.permissions), ['read']);
   assert.deepEqual(manifest.uses['token-board/usage@1'], ['read']);
+  assert.equal(manifest.contributes.configuration, undefined, '没有 token-board.share 或别的设置项');
   const host = fake({ state: mkdir(t) }), registered = [], handle = host.coda.handle;
   host.coda.handle = (kind, operation, fn) => { registered.push(operation); return handle(kind, operation, fn); };
   activate(host.coda);
@@ -475,17 +401,98 @@ test('协议没有操作：页面不能开关分享，模块也不注册 set-sha
   assert.deepEqual(registered, []);
 });
 
-test('默认开启后，重启仍尊重页面保存的关闭选择；别的设置变了不恢复分享', async t => {
-  const state = mkdir(t);
-  writeFileSync(join(state, 'prefs.json'), JSON.stringify({ share: false }));
-  const host = fake({ state });
+// ——— 默认公开：没有分享开关 ———
+
+test('没有设置项：清单不贡献 token-board.share，模块不读也不听设置；本机状态记录固定写 share: true、withdrawal: null，并如实反映同步状态', async t => {
+  freeze(t);
+  const manifest = JSON.parse(readFileSync(new URL('../../../plugins/token-board/package.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.contributes.configuration, undefined);
+  assert.ok(!JSON.stringify(manifest).includes('token-board.share'));
+  assert.match(manifest.description, /默认向好友公开/);
+  assert.ok(manifest.contributes.protocols[0].spec.properties.share && manifest.contributes.protocols[0].spec.properties.withdrawal && manifest.contributes.protocols[0].spec.properties.syncState.enum.includes('disabled'), '状态记录的 schema 留着旧机写出的字段');
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
   await host.boot();
-  assert.equal(host.state().share, false);
-  await host.change({ 'token-board.other': 1 });
   await host.sync();
-  assert.equal(host.state().share, false);
-  assert.equal(host.attempts.length, 0);
+  assert.equal(host.settingsReads, 0, '不读设置、不听设置');
+  assert.deepEqual([host.state().share, host.state().withdrawal, host.state().syncState], [true, null, 'synced']);
+  // 同步状态照实：没有网关、没有身份、证书过期、暂停、排队、出错，share 与 withdrawal 都不变。
+  for (const [setup, expected] of [[h => { h.gateway = false; }, 'no_gateway'], [h => { h.gateway = true; h.author = null; }, 'no_identity'], [h => { h.author = AUTHOR; h.certState = 'needs_cert'; }, 'needs_cert'],
+    [h => { h.certState = 'active'; h.pausedKinds = [dayKind, todayKind]; }, 'paused'], [h => { h.pausedKinds = []; h.publishStates = { [dayKind]: 'queued' }; }, 'queued'], [h => { h.publishStates = { [dayKind]: 'error' }; }, 'error']]) {
+    setup(host);
+    host.usage = [bucket(startOfBucket(now), { input: 1000 + (host.attempts.length) })];
+    await host.sync();
+    assert.deepEqual([host.state().syncState, host.state().share, host.state().withdrawal], [expected, true, null], expected);
+  }
+});
+
+test('旧版升级：目录里留着关了分享的旧状态记录与关分享时写下的 prefs.json（share: false），升级后照样自动发布，状态记录被新的固定值取代，prefs.json 不再读也不再写', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  writeFileSync(join(state, 'prefs.json'), JSON.stringify({ share: false }));
+  const before = readFileSync(join(state, 'prefs.json'), 'utf8');
+  const old = { record: 'state', share: false, syncState: 'disabled', lastSyncAt: null, error: null, withdrawal: { state: 'queued', error: null }, author: AUTHOR, friends: [] };
+  const host = fake({ state, usage: [bucket(at)], previous: [{ key: 'state', spec: old }] });
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(kindsOf(host.published), [dayKind, todayKind], 'prefs.json 里的 share: false 不再算数：照样发布');
+  assert.deepEqual(host.state(), { record: 'state', share: true, syncState: 'synced', lastSyncAt: now, error: null, withdrawal: null, author: AUTHOR, friends: [FRIEND], receiptsIncomplete: false });
+  assert.equal(readFileSync(join(state, 'prefs.json'), 'utf8'), before, 'prefs.json 原样留着，模块不再碰它');
+  assert.deepEqual(host.retractCalls, [], '不撤回任何东西');
+});
+
+test('旧版关分享后留下的待撤：本机索引里还记着当前 ID、网关里是撤回过的空记录，升级后首次同步直接对当前 ID 正常发布覆盖，不再撤回', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), month = monthOf(at);
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'machine-1', legacy: [] }));
+  writeFileSync(join(state, 'prefs.json'), JSON.stringify({ share: false }));
+  const keys = [`${AUTHOR}:${dayKind}:machine-1/${month}`, `${AUTHOR}:${todayKind}:machine-1`];
+  writeFileSync(join(state, 'published.json'), JSON.stringify(Object.fromEntries(keys.map(key => [key, true]))));
+  const records = [{ author: AUTHOR, kind: dayKind, id: `machine-1/${month}`, version: 7, local: true, body: {} }, { author: AUTHOR, kind: todayKind, id: 'machine-1', version: 7, local: true, body: {} }];
+  const host = fake({ state, usage: [bucket(at)], records });
+  host.machine = 'machine-1';
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(host.published.map(one => [one.kind, one.id]), [[dayKind, `machine-1/${month}`], [todayKind, 'machine-1']], '对当前 ID 正常 publish 覆盖');
+  assert.ok(host.published.every(one => Object.keys(one.body).length > 0), '发的是真数据，不是撤回的空记录');
+  assert.deepEqual(host.retractCalls, []);
+  assert.deepEqual(Object.keys(indexOf(state)).sort(), keys.sort());
+  assert.deepEqual([host.state().syncState, host.state().withdrawal], ['synced', null]);
+});
+
+test('借用块的清理只在快照完整或明确失权时做：直接对端因预算被省略不触发任何撤回，同步稳定后不再有撤回；读不成留着上次的块', async t => {
+  freeze(t);
+  // 一周里 40 位好友借来的借用，在小预算下对端放不下：块回退成基础汇总并标 budget。
+  const friends = Array.from({ length: 40 }, (_, i) => `ed25519:${String(i + 1).padStart(64, '0')}`), RUNTIME = RUNTIME_ID;
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+  host.lendingEntries = [{ local: false, status: { lent: [], borrowed: friends.map((friend, i) => ({ providerId: RUNTIME, authorizationId: `g${i}`, friend, agent: 'claude-sdk', title: `授权 ${i}`, available: true })) } }];
+  const start = Date.UTC(2026, 2, 1);
+  host.executions = friends.flatMap((_, i) => Array.from({ length: 48 }, (_, h) => ({ providerId: RUNTIME, executionId: `e-${i}-${h}`, authorizationId: `g${i}`, startedAt: start + h * 3_600_000 + 60_000, endedAt: start + h * 3_600_000 + 61_000, state: 'completed',
+    usage: { asked: 'm', input: 1 + i, output: 1 } })));
+  activate(host.coda);
+  await host.boot();
+  const sourceId = sourceIdOf(host.coda.plugin.state), sent = () => host.published.filter(item => item.kind === lendingKind);
+  assert.ok(sent().every(item => item.body.peers?.length === 40 && !item.body.peerDetailOmitted), '数据不大时默认预算里放得下完整对端');
+  // 把数据放大到放不下：这一块省略对端。
+  host.executions = friends.flatMap((_, i) => Array.from({ length: 24 * 7 }, (_, h) => ({ providerId: RUNTIME, executionId: `e-${i}-${h}`, authorizationId: `g${i}`, startedAt: start + h * 3_600_000 + 60_000, endedAt: start + h * 3_600_000 + 61_000, state: 'completed',
+    usage: { asked: `m-${h % 3}`, input: 1 + i, output: 1 } })));
+  await host.sync();
+  const omitted = sent().filter(item => item.body.peerDetailOmitted === 'budget');
+  assert.ok(omitted.length > 0, '放不下：块回退成基础汇总，标 budget');
+  assert.ok(omitted.every(item => !('peers' in item.body) && !('peerRows' in item.body) && item.body.rows.length > 0 && Buffer.byteLength(JSON.stringify(item.body)) <= 60 * 1024));
+  const afterOmit = host.retractCalls.length;
+  // 稳定之后再同步：不再有任何撤回（省略对端本身不是撤回的理由）。
+  await host.sync();
+  await host.sync();
+  assert.equal(host.retractCalls.length, afterOmit);
+  assert.ok(retracts(host).every(([kind, id]) => kind === lendingKind && id.startsWith(`${sourceId}/2026-03`)), '撤回只会是同月不再用的旧块（拆法变了），不会是现用的块');
+  const current = new Set(sent().slice(-omitted.length).map(item => item.id));
+  assert.ok(retracts(host).every(([, id]) => !current.has(id)), '现用的块一块也没被撤');
+  // 瞬时读不成：留着上次的块，不撤。
+  host.executions = Object.assign(new Error('boom'), { code: 'internal' });
+  await host.sync();
+  assert.equal(host.retractCalls.length, afterOmit);
 });
 
 // ——— 没有好友插件 ———
@@ -496,9 +503,9 @@ for (const [name, setup] of [
   ['list 报 service_unavailable', host => { host.listError = gone('service_unavailable'); }],
   ['list 返回 []', host => { host.gateway = false; }],
 ]) {
-  test(`没有好友插件（${name}）：本机统计与 48 小时曲线照常、零报错；分享开着报 no_gateway，关着报 disabled，不伪造 synced`, async t => {
+  test(`没有好友插件（${name}）：本机统计与 48 小时曲线照常、零报错；同步状态报 no_gateway，不伪造 synced`, async t => {
     freeze(t);
-    const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+    const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(now))] });
     setup(host);
     activate(host.coda);
     await host.boot();
@@ -515,11 +522,6 @@ for (const [name, setup] of [
     assert.deepEqual(board.entries, []);
     assert.deepEqual(host.usageRecords().map(spec => [spec.kind, spec.author]), [[dayKind, null], [todayKind, null]], '没有身份：本机用量照写，作者为 null');
     assert.deepEqual(host.calls.filter(([kind]) => kind === SOCIAL), []);
-    // 关着分享：disabled。
-    await host.change({ 'token-board.share': false });
-    await host.settle();
-    assert.equal(host.state().syncState, 'disabled');
-    assert.equal(host.state().error, null, '关着分享不报同步错');
   });
 }
 
@@ -534,56 +536,15 @@ test('本机用量记录盖住最近 32 天：页面按自己的窗口取，当�
   assert.equal(host.summary(midnight - 6 * 86_400_000, now + 1).mine.totalTokens, 116);
 });
 
-test('没有好友插件：手动撤回不假装成功，保留本机已知发布 ID 索引，提示清晰；装回来之后能撤', async t => {
-  freeze(t);
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
-  activate(host.coda);
-  const page = await openAndSync(host);
-  assert.equal(host.published.length, 2);
-  const keys = Object.keys(indexOf(state));
-  host.gateway = false;
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.equal(host.retractCalls.length, 0);
-  assert.deepEqual(Object.keys(indexOf(state)), keys);
-  host.gateway = true;
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.equal(host.retractCalls.length, 2);
-  assert.deepEqual(indexOf(state), {});
-});
-
-test('读网关抛了不是「没有网关」的错：不清索引、不撤回，页面报失败；恢复后重试能撤回', async t => {
-  freeze(t);
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
-  activate(host.coda);
-  const page = await openAndSync(host);
-  const keys = Object.keys(indexOf(state));
-  assert.equal(keys.length, 2);
-  host.listError = Object.assign(new Error('网关读不出'), { code: 'internal' });
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.equal(host.retractCalls.length, 0, '没有发出撤回');
-  assert.deepEqual(Object.keys(indexOf(state)), keys);
-  assert.equal(page.last('status').share, false);
-  host.listError = null;
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.equal(host.retractCalls.length, 2);
-  assert.deepEqual(indexOf(state), {});
-});
-
 // ——— 网关状态透传 ———
 
-test('没有身份：发布得到 no_identity，同步不报错；榜单没有好友但本机统计与曲线照常；撤回也要取消网关里排着的本机待发项，再清空索引', async t => {
+test('没有身份：发布得到 no_identity，同步不报错；榜单没有好友但本机统计与曲线照常；网关替没有身份的本机排着待发项', async t => {
   freeze(t);
   const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(now))] });
   host.author = null;
   host.friends = [];
   activate(host.coda);
-  const page = host.open();
-  page.tell({ type: 'set-share', on: true });
-  await host.settle();
+  const page = await openAndSync(host);
   assert.equal(page.last('status').lastError, null);
   assert.equal(page.last('status').syncState, 'no_identity');
   assert.equal(host.published.length, 0);
@@ -591,13 +552,6 @@ test('没有身份：发布得到 no_identity，同步不报错；榜单没有�
   assert.equal(host.state().author, null);
   assert.equal(host.summary(startOfBucket(now) - 86_400_000, now + 1).mine.totalTokens, 116);
   assert.deepEqual(host.usageRecords().map(spec => spec.author), [null, null], '没有身份：只含无身份的行，作者为 null');
-  writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${AUTHOR}:${dayKind}:x/2026-11`]: true }));
-  const sourceId = sourceIdOf(state);
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.deepEqual(retracts(host).map(([, id]) => id).sort(), [`${sourceId}/${monthOf(now)}`, sourceId].sort(), '按网关待发队列里本机的项逐条撤，带 id');
-  assert.equal(host.queued.length, 0, '待发项取消了，恢复身份后不会泄露');
-  assert.deepEqual(indexOf(state), {});
 });
 
 test('证书过期：统计与曲线照常，网关排队，同步状态 needs_cert、不记同步时间；续签后下一次同步报 synced', async t => {
@@ -605,7 +559,7 @@ test('证书过期：统计与曲线照常，网关排队，同步状态 needs_c
   mock.timers.enable({ apis: ['Date'], now: at });
   t.after(() => mock.timers.reset());
   // 上个月与本月各有用量：两个月块 + 一条曲线。
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(Date.UTC(2026, 9, 25, 3, 0)), bucket(Date.UTC(2026, 10, 20, 10, 0))] });
+  const host = fake({ state, usage: [bucket(Date.UTC(2026, 9, 25, 3, 0)), bucket(Date.UTC(2026, 10, 20, 10, 0))] });
   host.certState = 'needs_cert';
   activate(host.coda);
   const page = await openAndSync(host);
@@ -629,7 +583,7 @@ test('证书过期：统计与曲线照常，网关排队，同步状态 needs_c
 
 test('网关状态透传：error > no_identity > needs_cert > paused > queued > synced；paused 来自网关的 pausedKinds', async t => {
   freeze(t);
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
   let first = true;
   const sync = async () => { if (first) { first = false; await host.boot(); } else await host.sync(); return host.status(); };
@@ -724,7 +678,7 @@ test('从随机 UUID 换成机器 ID：同一台机器的旧记录不被当成�
     { author: AUTHOR, kind: dayKind, id: `tablet/${monthOf(at)}`, version: 1, local: false, body: buildArchiveBodies([tablet])[monthOf(at)] },
     { author: AUTHOR, kind: todayKind, id: 'tablet', version: 1, local: false, body: buildTodayBody([tablet], { now }) },
   ];
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [mine], records });
+  const host = fake({ state, usage: [mine], records });
   host.machine = 'machine-1';
   activate(host.coda);
   const page = await openAndSync(host);
@@ -751,7 +705,7 @@ test('分享时月块拆法变了，同月不再用的旧块被逐条撤回', as
   t.after(() => mock.timers.reset());
   const big = [];
   for (let d = 1; d <= 20; d++) for (let m = 0; m < 50; m++) big.push(bucket(Date.UTC(2026, 10, d, 1), { model: `model-${m}-${'x'.repeat(30)}` }));
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
+  const host = fake({ state, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
   activate(host.coda);
   const page = await openAndSync(host);
   const sourceId = sourceIdOf(state);
@@ -771,7 +725,7 @@ test('旧 UUID 撤回：本机记着发过但远端没查到的也撤；查询�
   writeFileSync(join(state, 'source.json'), JSON.stringify({ sourceId: old }));
   writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${AUTHOR}:${dayKind}:${old}/${month}`]: 'x', [`${AUTHOR}:${todayKind}:${old}`]: 'x' }));
   const records = [];
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))], records });
+  const host = fake({ state, usage: [bucket(startOfBucket(now))], records });
   host.machine = 'machine-1';
   host.truncate = true;
   activate(host.coda);
@@ -795,20 +749,14 @@ test('旧 UUID 撤回：本机记着发过但远端没查到的也撤；查询�
   assert.equal(page.last('status').lastError, null);
   assert.equal(page.last('status').syncState, 'synced');
   assert.ok(retracts(host).some(([kind]) => kind === dayKind));
-  // 手动撤回遇到截断：报错，不说已撤回。
-  host.truncate = true;
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.equal(page.last('status').share, false);
-  assert.ok(Object.keys(indexOf(state)).length > 0, '没查全：索引留着，不当作已撤回');
 });
 
-test('兼容 0.2.0 的 published.json（键带作者、值是内容 hash）：只撤回当前作者、本机 sourceId 名下的 ID，别的作者与别的设备不动', async t => {
+test('兼容 0.2.0 的 published.json（键带作者、值是内容 hash）：换成机器 ID 后只撤回当前作者、旧来源 ID 名下的记录，别的作者与别的设备不动', async t => {
   freeze(t);
   const state = mkdir(t), other = `ed25519:${'c'.repeat(64)}`;
   mkdirSync(state, { recursive: true });
   const id = 'machine-1';
-  writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: id, legacy: [] }));
+  writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'machine-2', legacy: [id] }));
   writeFileSync(join(state, 'published.json'), JSON.stringify({
     [`${AUTHOR}:${dayKind}:${id}/2026-11`]: 'a'.repeat(64), [`${AUTHOR}:${todayKind}:${id}`]: 'b'.repeat(64),
     [`${other}:${todayKind}:${id}`]: 'c'.repeat(64), [`${AUTHOR}:${todayKind}:other-machine`]: 'd'.repeat(64),
@@ -816,16 +764,14 @@ test('兼容 0.2.0 的 published.json（键带作者、值是内容 hash）：�
   const host = fake({ state, usage: [bucket(startOfBucket(now))] });
   host.truncate = true;
   activate(host.coda);
-  const page = host.open();
-  page.tell({ type: 'withdraw' });
-  await host.settle();
+  await host.boot();
   assert.deepEqual(retracts(host).sort(), [[dayKind, `${id}/2026-11`], [todayKind, id]].sort());
   assert.equal(host.retractCalls.every(call => Object.keys(call).sort().join() === 'id,kind'), true);
 });
 
 // ——— 多机隔离撤回 ———
 
-test('多机隔离：同一作者名下本机、other-machine、legacy UUID 的记录并存，撤回只对本机 sourceId 与 legacy 带 id 逐条调用，绝不省略 id，绝不撤 other-machine', async t => {
+test('多机隔离：同一作者名下本机、other-machine、legacy UUID 的记录并存，旧来源清理只对 legacy 带 id 逐条调用，绝不省略 id，绝不撤本机新发的、other-machine 与好友的', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now), old = '11111111-2222-3333-4444-555555555555', month = monthOf(at);
   mkdirSync(state, { recursive: true });
@@ -839,48 +785,17 @@ test('多机隔离：同一作者名下本机、other-machine、legacy UUID 的�
     { author: AUTHOR, kind: todayKind, id: 'machine-1x', version: 1, local: false, body: curve },     // 前缀像本机但不是
     { author: FRIEND, kind: todayKind, id: 'machine-1', version: 1, local: false, body: curve },        // 好友的同名 ID 也不是
   ];
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(at)], records });
+  const host = fake({ state, usage: [bucket(at)], records });
   host.machine = 'machine-1';
   activate(host.coda);
   const page = await openAndSync(host);
-  const sync = retracts(host).length;
-  assert.equal(sync, 2, 'legacy 两条在同步里撤了');
-  // 手动撤回：本机新发的两条也撤。
-  page.tell({ type: 'withdraw' });
-  await host.settle();
   const calls = host.retractCalls;
   assert.ok(calls.every(call => typeof call.id === 'string' && call.id && Object.keys(call).sort().join() === 'id,kind'), '每次都带 id，只有 kind 和 id');
-  assert.deepEqual(retracts(host).map(([, id]) => id).sort(), [`${old}/${month}`, `machine-1/${month}`, 'machine-1', old].sort());
-  assert.ok(!retracts(host).some(([, id]) => id.includes('other-machine') || id === 'machine-1x'));
-  const untouched = ['other-machine', 'machine-1x'];
-  for (const record of host.records.filter(r => untouched.some(name => r.id.includes(name)) || r.author === FRIEND)) assert.ok(Object.keys(record.body).length > 0, `${record.author.slice(8, 12)} ${record.id} 被误撤`);
-  assert.deepEqual(indexOf(state), {});
+  assert.deepEqual(retracts(host).map(([, id]) => id).sort(), [`${old}/${month}`, old].sort(), '只撤旧来源（legacy）的两条');
+  assert.ok(!retracts(host).some(([, id]) => id.includes('other-machine') || id === 'machine-1x' || id.startsWith('machine-1')));
+  for (const record of host.records.filter(r => ['other-machine', 'machine-1x'].some(name => r.id.includes(name)) || r.author === FRIEND)) assert.ok(Object.keys(record.body).length > 0, `${record.author.slice(8, 12)} ${record.id} 被误撤`);
+  assert.deepEqual(Object.keys(indexOf(state)).map(key => key.slice(AUTHOR.length + 1)).sort(), [`${dayKind}:machine-1/${month}`, `${todayKind}:machine-1`].sort(), '索引里只剩本机新发的，旧来源的已撤清');
   assert.equal(page.last('status').lastError, null);
-});
-
-test('撤回没完成（排队、证书过期、出错）：保留本机索引，如实提示；之后能撤成', async t => {
-  freeze(t);
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
-  activate(host.coda);
-  const page = await openAndSync(host);
-  const keys = Object.keys(indexOf(state));
-  assert.equal(keys.length, 2);
-  host.retractState = 'needs_cert';
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.deepEqual(Object.keys(indexOf(state)), keys);
-  host.retractState = 'queued';
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.deepEqual(Object.keys(indexOf(state)), keys);
-  host.retractState = 'error';
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.deepEqual(Object.keys(indexOf(state)), keys);
-  host.retractState = null;
-  page.tell({ type: 'withdraw' });
-  await host.settle();
-  assert.deepEqual(indexOf(state), {});
 });
 
 // ——— 榜单 ———
@@ -1103,25 +1018,10 @@ test('本机曲线每分钟重算一次，只查最近 48 小时的桶；日归�
   assert.equal(host.usageRecords().find(spec => spec.kind === dayKind).body.days[new Date(at).toISOString().slice(0, 10)].claude.reduce((n, row) => n + row.n[0], 0), 50);
 });
 
-test('插件设置里开关分享：开就同步，关就撤回；写进这台的状态', async t => {
-  freeze(t);
-  const state = mkdir(t), at = startOfBucket(now);
-  const host = fake({ state, settings: { 'token-board.share': false }, usage: [bucket(at)] });
-  activate(host.coda);
-  await host.boot();
-  assert.deepEqual([host.state().share, host.state().syncState, host.published.length], [false, 'disabled', 0]);
-  assert.deepEqual(await host.setShare(true), { share: true });
-  assert.deepEqual([host.state().share, host.state().syncState, host.published.length], [true, 'synced', 2]);
-  assert.ok(host.state().lastSyncAt > 0);
-  assert.deepEqual(await host.setShare(false), { share: false });
-  assert.deepEqual([host.state().share, host.state().syncState, host.retractCalls.length], [false, 'disabled', 2]);
-  assert.equal(host.usageRecords().length, 2, '关了分享本机用量记录还在');
-});
-
 test('分享：以当前作者签名发布的记录只含它自己与无身份的行，别的 person 的行不进，记录里也没有服务引用', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [tagged(at, AUTHOR), tagged(at, ''), tagged(at, OTHER, { asked: 'secret-model', input: 50_000 })] });
+  const host = fake({ state, usage: [tagged(at, AUTHOR), tagged(at, ''), tagged(at, OTHER, { asked: 'secret-model', input: 50_000 })] });
   activate(host.coda);
   await openAndSync(host);
   const [day, today] = host.published;
@@ -1154,7 +1054,7 @@ test('同型号映射：命中的本机行并入目标型号行，展开得到�
 test('同型号映射：服务不是本机 Magpie 插件提供的（别台的 Magpie、别的插件），asked 命中也不套，也不进发布的记录', async t => {
   freeze(t);
   const at = startOfBucket(now), foreign = 'coda://openai-responses/99999999-8888-7777-6666-555555555555';
-  const host = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [viaMagpie(at, 'group/ds-flash'), viaMagpie(at, 'group/ds-flash', { service: foreign, input: 30 })] });
+  const host = fake({ state: mkdir(t), usage: [viaMagpie(at, 'group/ds-flash'), viaMagpie(at, 'group/ds-flash', { service: foreign, input: 30 })] });
   host.sameNames = NAMES;
   activate(host.coda);
   await openAndSync(host);
@@ -1212,7 +1112,7 @@ test('同型号映射：只装模型路由插件，它的组名行归并，Magpi
 test('同型号映射：两个都装、asked 名相同但服务不同时各套各的，两路的 names 不串', async t => {
   freeze(t);
   const at = startOfBucket(now);
-  const host = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [viaMagpie(at, 'shared'), viaRouter(at, 'shared', { input: 30 }), viaMagpie(at, 'only-magpie', { input: 5 }), viaRouter(at, 'only-router', { input: 4 })] });
+  const host = fake({ state: mkdir(t), usage: [viaMagpie(at, 'shared'), viaRouter(at, 'shared', { input: 30 }), viaMagpie(at, 'only-magpie', { input: 5 }), viaRouter(at, 'only-router', { input: 4 })] });
   host.sameNames = { shared: 'magpie-model', 'only-magpie': 'm-only' };
   host.routerNames = { shared: 'router-model', 'only-router': 'r-only' };
   activate(host.coda);
@@ -1256,7 +1156,7 @@ test('同型号映射：一路读失败不影响另一路；两路都没装就�
 test('同型号映射：发布的记录各行带归并名 u，asked 与接口种类照旧；没有归并的行不带；别台读到后直接用', async t => {
   freeze(t);
   const at = startOfBucket(now), state = mkdir(t);
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [viaMagpie(at, 'group/ds-flash'), viaMagpie(at, 'opencode-go/deepseek-v4.1-flash', { input: 30 }), viaMagpie(at, 'group/ds-flash', { served: 'real', input: 7 }), viaMagpie(at, 'plain', { input: 1 })] });
+  const host = fake({ state, usage: [viaMagpie(at, 'group/ds-flash'), viaMagpie(at, 'opencode-go/deepseek-v4.1-flash', { input: 30 }), viaMagpie(at, 'group/ds-flash', { served: 'real', input: 7 }), viaMagpie(at, 'plain', { input: 1 })] });
   host.sameNames = NAMES;
   activate(host.coda);
   await openAndSync(host);
@@ -1292,7 +1192,7 @@ test('同型号映射：好友记录里的行用好友自己的归并名，不�
 
 test('deactivate 后首跳和定时器不再运行', async t => {
   const state = mkdir(t);
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const host = fake({ state, usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
   deactivate();
   await new Promise(r => setTimeout(r, 50));
@@ -1335,7 +1235,7 @@ test('默认开启分享：首跳 5 秒后发布，之后每 10 分钟查一次�
 
 test('定时同步让状态变了（证书过期、续签），状态记录跟着变，不用等页面来问', async t => {
   const state = mkdir(t), { drain } = timed(t);
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(Date.UTC(2026, 10, 20, 10, 0))] });
+  const host = fake({ state, usage: [bucket(Date.UTC(2026, 10, 20, 10, 0))] });
   activate(host.coda);
   mock.timers.tick(5_000);
   await drain();
@@ -1355,7 +1255,7 @@ test('定时同步让状态变了（证书过期、续签），状态记录跟�
 test('已发布索引的键带作者：24 小时证书换了根作者，新作者的记录会全量重发', async t => {
   freeze(t);
   const state = mkdir(t), other = `ed25519:${'c'.repeat(64)}`;
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const host = fake({ state, usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
   const page = await openAndSync(host);
   assert.equal(host.published.length, 2);
@@ -1370,10 +1270,10 @@ test('已发布索引的键带作者：24 小时证书换了根作者，新作�
   assert.deepEqual(keys.map(key => key.slice(0, AUTHOR.length)).sort(), [AUTHOR, AUTHOR, other, other]);
 });
 
-test('状态记录的 syncState：已同步后网关消失、切换作者、关闭再开启分享，都如实跟着变；换了作者要重新同步一次才算 synced', async t => {
+test('状态记录的 syncState：已同步后网关消失、切换作者、证书过期，都如实跟着变；换了作者要重新同步一次才算 synced', async t => {
   freeze(t);
   const state = mkdir(t), other = `ed25519:${'c'.repeat(64)}`;
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const host = fake({ state, usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
   const seen = () => [host.state().syncState, host.state().author];
   const reread = async () => { await host.friendsChanged(); await host.debounced(); };
@@ -1392,11 +1292,10 @@ test('状态记录的 syncState：已同步后网关消失、切换作者、关�
   assert.deepEqual(seen(), ['pending', other], '切了作者：不沿用旧作者的 synced');
   await host.sync();
   assert.deepEqual(seen(), ['synced', other]);
-  // 关掉再开：旧的 synced 作废，开启后这次没发布成功就不是 synced。
-  await host.setShare(false);
-  assert.equal(host.state().syncState, 'disabled');
+  // 证书过期：这一轮没发布成功就不是 synced，续签后才回来。
   host.certState = 'needs_cert';
-  await host.setShare(true);
+  host.usage = [bucket(startOfBucket(now), { input: 99 })];
+  await host.sync();
   assert.equal(host.state().syncState, 'needs_cert');
   host.certState = 'active';
   await host.sync();
@@ -1406,7 +1305,7 @@ test('状态记录的 syncState：已同步后网关消失、切换作者、关�
 test('作者 A → B → A：中间没同步过就不恢复旧的 synced', async t => {
   freeze(t);
   const state = mkdir(t), other = `ed25519:${'c'.repeat(64)}`;
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const host = fake({ state, usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
   const reread = async () => { await host.friendsChanged(); await host.debounced(); return host.state().syncState; };
   await host.boot();
@@ -1421,16 +1320,15 @@ test('作者 A → B → A：中间没同步过就不恢复旧的 synced', async
 
 // ——— 对 coda/accord@1 只读 spec.author ———
 
-test('对 coda/accord@1 只读它的 spec.author（get 与 watch）：整套发布、榜单、撤回流程不 query、不 call、不 list 它；清单只在 optionalUses 里要 read', async t => {
+test('对 coda/accord@1 只读它的 spec.author（get 与 watch）：整套发布、榜单流程不 query、不 call、不 list 它；清单只在 optionalUses 里要 read', async t => {
   freeze(t);
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(now))] });
   host.machine = 'machine-1';
   host.executions = [];
   activate(host.coda);
   await openAndSync(host);
   await host.friendsChanged();
   await host.debounced();
-  await host.setShare(false);
   assert.deepEqual([...host.touched].sort(), ['coda/accord@1', 'coda/machine@1', 'coda/plugin@1', 'coda/usage@1', LENDING, SOCIAL]);
   assert.ok(host.calls.every(([kind]) => kind !== 'coda/accord@1'), '没有 query 过 Accord');
   assert.equal(host.accordWatches.length, 1, '启动后听着本机 Accord 的变化');
@@ -1456,7 +1354,7 @@ test('统一汇总：旧块 / legacy 的撤回返回 queued、needs_cert 时整�
   writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${AUTHOR}:${dayKind}:machine-1/2026-11`]: true }));
   const big = [];
   for (let d = 1; d <= 20; d++) for (let m = 0; m < 50; m++) big.push(bucket(Date.UTC(2026, 10, d, 1), { model: `model-${m}-${'x'.repeat(30)}` }));
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: big });
+  const host = fake({ state, usage: big });
   activate(host.coda);
   let first = true;
   const sync = async () => { mock.timers.tick(60_000); if (first) { first = false; await host.boot(); } else await host.sync(); return host.status(); };
@@ -1475,7 +1373,7 @@ test('统一汇总：旧块 / legacy 的撤回返回 queued、needs_cert 时整�
   // legacy 旧 UUID 的撤回没确认完成：同样不报 synced，不刷新 lastSyncAt。
   writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'machine-1', legacy: [old] }));
   deactivate();
-  const second = fake({ state, settings: { 'token-board.share': true }, usage: big, records: [{ author: AUTHOR, kind: todayKind, id: old, version: 1, local: true, body: buildTodayBody(big, { now: at }) }] });
+  const second = fake({ state, usage: big, records: [{ author: AUTHOR, kind: todayKind, id: old, version: 1, local: true, body: buildTodayBody(big, { now: at }) }] });
   second.retractState = 'queued';
   activate(second.coda);
   mock.timers.tick(60_000);
@@ -1491,7 +1389,7 @@ test('统一汇总：旧块 / legacy 的撤回返回 queued、needs_cert 时整�
 
 test('统一汇总：发布返回 queued 时 lastSyncAt 不被刷新', async t => {
   freeze(t);
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
   const page = await openAndSync(host);
   const first = page.last('status').lastSyncAt;
@@ -1505,26 +1403,23 @@ test('统一汇总：发布返回 queued 时 lastSyncAt 不被刷新', async t =
   assert.equal(page.last('status').lastSyncAt, first);
 });
 
-test('部分撤回：两条目标，一条 retracted、另一条 needs_cert / error，本机索引两条键都保留；全部完成后才清', async t => {
+test('部分撤回（旧来源清理）：两条目标，一条 retracted、另一条 needs_cert / error，本机索引两条键都保留；全部完成后才清', async t => {
   freeze(t);
   for (const bad of ['needs_cert', 'error']) {
     const state = mkdir(t), month = monthOf(now);
     mkdirSync(state, { recursive: true });
-    writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'machine-1', legacy: [] }));
+    writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'machine-2', legacy: ['machine-1'] }));
     const keys = [`${AUTHOR}:${dayKind}:machine-1/${month}`, `${AUTHOR}:${todayKind}:machine-1`];
     writeFileSync(join(state, 'published.json'), JSON.stringify(Object.fromEntries(keys.map(key => [key, true]))));
-    const host = fake({ state });
+    const host = fake({ state, usage: [bucket(startOfBucket(now))] });
     host.retractStates = { 'machine-1': bad };
     activate(host.coda);
-    const page = host.open();
-    page.tell({ type: 'withdraw' });
-    await host.settle();
+    await host.boot();
     assert.deepEqual(retracts(host).sort(), [[dayKind, `machine-1/${month}`], [todayKind, 'machine-1']].sort());
-    assert.deepEqual(Object.keys(indexOf(state)).sort(), keys.sort(), `${bad}：已撤成的那条也不提前从索引删`);
+    assert.ok(keys.every(key => key in indexOf(state)), `${bad}：已撤成的那条也不提前从索引删`);
     host.retractStates = {};
-    page.tell({ type: 'withdraw' });
-    await host.settle();
-    assert.deepEqual(indexOf(state), {});
+    await host.sync();
+    assert.ok(keys.every(key => !(key in indexOf(state))), '全部完成后才清');
     deactivate();
   }
 });
@@ -1535,7 +1430,7 @@ test('作者切换：列表读到 A、发布时网关以 B 签名：记录登记
   mkdirSync(state, { recursive: true });
   writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'machine-1', legacy: [old] }));
   writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${AUTHOR}:${dayKind}:machine-1/${month}-1`]: true, [`${AUTHOR}:${todayKind}:${old}`]: true }));
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const host = fake({ state, usage: [bucket(startOfBucket(now))] });
   host.signedAs = other;
   activate(host.coda);
   const page = await openAndSync(host);
@@ -1552,7 +1447,7 @@ test('作者切换：列表读到 A、发布时网关以 B 签名：记录登记
   assert.equal(page.last('status').syncState, 'pending', '新作者要重新同步一次才算 synced');
 });
 
-test('集成（真 gateway.mjs）：无身份开启分享同步 → 手动撤回 → 恢复身份并冲洗：网关待发为 0，Accord 收到 0 次发布', async t => {
+test('集成（真 gateway.mjs）：无身份同步 → 网关替本机排着待发项 → 恢复身份并冲洗：待发清空，Accord 收到这两次发布', async t => {
   freeze(t);
   const state = mkdir(t), gwDir = mkdtempSync(join(tmpdir(), 'token-board-gw-'));
   t.after(() => rmSync(gwDir, { recursive: true, force: true }));
@@ -1572,7 +1467,7 @@ test('集成（真 gateway.mjs）：无身份开启分享同步 → 手动撤回
   const gateway = createGateway(gatewayCoda, gwDir);
   t.after(() => gateway.stop());
   await gateway.start();
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const host = fake({ state, usage: [bucket(startOfBucket(now))] });
   const base = { list: host.coda.list, query: host.coda.query };
   host.coda.list = (kind, filter) => (kind === SOCIAL ? Promise.resolve([{ id: 'local', status }]) : base.list(kind, filter));
   host.coda.query = (ref, operation, input) => (ref.kind === SOCIAL ? handlers[operation](input) : base.query(ref, operation, input));
@@ -1583,70 +1478,13 @@ test('集成（真 gateway.mjs）：无身份开启分享同步 → 手动撤回
   assert.equal((await handlers.outbox({})).pendingCount, 2, '无身份：两条交给网关排队');
   assert.equal(accord.publishes.length, 0);
 
-  page.tell({ type: 'withdraw' });
-  await host.settle();
   assert.equal(page.last('status').lastError, null);
-  assert.equal((await handlers.outbox({})).pendingCount, 0, '撤回取消了网关里本机的待发项');
-  assert.deepEqual(indexOf(state), {});
 
   accord.author = AUTHOR;
   onChange({ type: 'MODIFIED', entry: accordEntry() });
-  await host.settle();
-  await host.settle();
-  assert.equal((await handlers.outbox({})).pendingCount, 0);
-  assert.equal(accord.publishes.length, 0, '恢复身份冲洗后，已撤回的用量没有泄露出去');
-});
-
-// ——— 关分享后撤回没完成：写进状态记录，分享关着也留着 ———
-
-test('关分享时撤回没完成：状态记录写明原因（网关不可用、撤回出错、等续签），分享关着也留着；撤完了才清；再开分享也清', async t => {
-  freeze(t);
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
-  activate(host.coda);
-  await host.boot();
-  assert.equal(host.state().withdrawal, null);
-  // 网关不可用：撤不了，索引留着。
-  host.gateway = false;
-  await host.setShare(false);
-  assert.deepEqual([host.state().share, host.state().error], [false, null]);
-  assert.deepEqual(host.state().withdrawal, { state: 'error', error: '未安装或未启用好友插件，无法撤回好友可见记录' });
-  await host.sync();
-  assert.equal(host.state().withdrawal.state, 'error', '定时同步再撤一次，还是撤不了，仍写着');
-  // 网关回来，但撤回出错。
-  host.gateway = true;
-  host.retractState = 'error';
-  await host.sync();
-  assert.equal(host.state().withdrawal.state, 'error');
-  assert.match(host.state().withdrawal.error, /撤回 .* 失败：网关拒绝了撤回/);
-  // 代签证书过期：网关把撤回排了队。
-  host.retractState = 'needs_cert';
-  await host.sync();
-  assert.deepEqual(host.state().withdrawal, { state: 'needs_cert', error: null });
-  assert.equal(host.state().syncState, 'disabled');
-  // 续签后下一次同步撤完，清掉。
-  host.retractState = null;
-  await host.sync();
-  assert.equal(host.state().withdrawal, null);
-  assert.deepEqual(indexOf(state), {});
-  // 撤没完成时又打开分享：不再是「没撤完」。
-  host.retractState = 'queued';
-  await host.setShare(true);
-  host.publishStates = {};
-  await host.setShare(false);
-  assert.deepEqual(host.state().withdrawal, { state: 'queued', error: null });
-  host.retractState = null;
-  await host.setShare(true);
-  assert.equal(host.state().withdrawal, null);
-});
-
-test('关分享时没有发布过什么、又没有好友网关：没有要撤的，不写撤回没完成', async t => {
-  freeze(t);
-  const host = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
-  host.gateway = false;
-  activate(host.coda);
-  await host.boot();
-  await host.setShare(false);
-  assert.equal(host.state().withdrawal, null);
+  for (let i = 0; i < 400 && (await handlers.outbox({})).pendingCount > 0; i++) await new Promise(resolve => realSetTimeout(resolve, 5));   // 网关自己的冲洗不在假宿主的计数里：轮询到它做完
+  assert.equal((await handlers.outbox({})).pendingCount, 0, '恢复身份后冲洗完');
+  assert.deepEqual(accord.publishes.map(one => one.kind).sort(), [dayKind, todayKind], 'Accord 收到月块日归档与曲线各一次');
 });
 
 // ——— 读失败不拿空集合覆盖目录里的上一份 ———
@@ -1981,7 +1819,7 @@ test('借用：本机执行记录对上好友插件的借用对照，写成这�
   const PAL = `ed25519:${'1'.repeat(64)}`, RUNTIME = 'b0000000-0000-4000-8000-000000000001';
   const fact = over => ({ providerId: RUNTIME, executionId: `e-${over.i}`, authorizationId: null, targetId: RUNTIME, participantId: 'p', turnId: 't',
     startedAt: now - 3_600_000, endedAt: now - 3_590_000, state: 'completed', usage: { asked: 'claude-opus-5-5', input: 10, output: 2 } });
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(now))] });
   // 分页读全：60 条跨两页。
   host.executions = Array.from({ length: 60 }, (_, i) => fact({ i }));
   host.lendingEntries = [{ owner: 'other', local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: PAL, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
@@ -2053,7 +1891,7 @@ test('借用：执行记录太多没读全时照样汇总，记录标 incomplete
 // 本机有一条借自好友的授权；executions 里的借用轮次与读 executions 的次数都从这里看。
 function borrowing(t) {
   const PAL = `ed25519:${'1'.repeat(64)}`, RUNTIME = 'b0000000-0000-4000-8000-000000000001';
-  const host = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
   const run = i => ({ providerId: RUNTIME, executionId: `e-${i}`, authorizationId: 'a', startedAt: now - 3_600_000, endedAt: now - 3_590_000, state: 'completed', usage: { asked: 'claude-opus-5-5', input: 10 } });
   host.executions = [run(1)];
   host.lendingEntries = [{ local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: PAL, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
@@ -2137,7 +1975,7 @@ const lendingKind = 'coda/token-lending';
 const PAL_AUTHOR = `ed25519:${'1'.repeat(64)}`, RUNTIME_ID = 'b0000000-0000-4000-8000-000000000001';
 const lendingSpecs = host => host.usageRecords().filter(spec => spec.kind === lendingKind);
 
-test('借用同步：读得到执行记录就随用量发布 coda/token-lending 月块（只有按型号的数，没有好友、授权、执行号），本机目录里是同一份；只出现在借用里的型号也有价格', async t => {
+test('借用同步：读得到执行记录就随用量发布 coda/token-lending 月块（按型号的数加直接对端，没有授权、执行号），本机目录里是同一份；只出现在借用里的型号也有价格', async t => {
   freeze(t);
   const rig = borrowing(t), { host } = rig;
   activate(host.coda);
@@ -2145,10 +1983,12 @@ test('借用同步：读得到执行记录就随用量发布 coda/token-lending 
   const [spec] = lendingSpecs(host), sourceId = spec.sourceId, month = monthOf(now);
   assert.equal(spec.id, `${sourceId}/${month}`);
   assert.equal(spec.author, AUTHOR);
-  assert.deepEqual(spec.body, { v: 1, models: ['claude-opus-5-5'], rows: [[Math.floor((now - 3_600_000) / 3_600_000) * 3_600_000, 0, 0, 10, 0, 0, 0, 1]], incomplete: false, normalized: true });
+  assert.deepEqual(spec.body, { v: 1, models: ['claude-opus-5-5'], rows: [[Math.floor((now - 3_600_000) / 3_600_000) * 3_600_000, 0, 0, 10, 0, 0, 0, 1]], incomplete: false, normalized: true,
+    peers: [PAL_AUTHOR], peerRows: [[0, 0, 10, 0, 0, 0, 1]] });
   const sent = host.published.filter(item => item.kind === lendingKind);
   assert.deepEqual(sent, [{ kind: lendingKind, id: spec.id, body: spec.body }]);
-  assert.ok(!JSON.stringify(host.published).includes(PAL_AUTHOR) && !JSON.stringify(host.published).includes(RUNTIME_ID) && !JSON.stringify(host.published).includes('e-1'));
+  assert.ok(!JSON.stringify(host.published).includes(RUNTIME_ID) && !JSON.stringify(host.published).includes('e-1') && !JSON.stringify(host.published).includes('"a"'), '没有出借方运行时、执行号与授权号');
+  assert.deepEqual(JSON.stringify(host.published).split(PAL_AUTHOR).length - 1, 1, '好友的公钥只在借用块的 peers 里出现一次');
   assert.equal(host.state().syncState, 'synced');
   assert.ok(Object.keys(indexOf(host.coda.plugin.state)).some(key => key.endsWith(`:${lendingKind}:${spec.id}`)));
   assert.ok(host.written.find(item => item.key === 'prices').spec.models['claude-opus-5-5'], '借用独有的型号也能对上价');
@@ -2158,17 +1998,17 @@ test('借用同步：读得到执行记录就随用量发布 coda/token-lending 
 
 test('借用同步：本机执行记录读得到、近 32 天没有借用时，当前月照样发一条空汇总（真实的 0）；读不到（没权限、没装好友插件、瞬时错误）不生成记录，也不发假的 0', async t => {
   freeze(t);
-  const empty = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+  const empty = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
   empty.executions = [];
   empty.lendingEntries = [{ local: false, status: { lent: [], borrowed: [] } }];   // 好友插件算完了、没有任何授权：至少一条空对照
   activate(empty.coda);
   await empty.boot();
-  assert.deepEqual(lendingSpecs(empty).map(spec => [spec.id.slice(-7), spec.body]), [[monthOf(now), { v: 1, models: [], rows: [], incomplete: false, normalized: true }]]);
+  assert.deepEqual(lendingSpecs(empty).map(spec => [spec.id.slice(-7), spec.body]), [[monthOf(now), { v: 1, models: [], rows: [], incomplete: false, normalized: true, peers: [], peerRows: [] }]]);
   assert.deepEqual(empty.published.filter(item => item.kind === lendingKind).map(item => item.body.rows), [[]]);
   deactivate();
   for (const [what, set] of [['没有 executions 权限', h => { h.executions = gone('forbidden'); }], ['没装好友插件', h => { h.executions = []; h.lendingEntries = gone('not_found'); }],
     ['读取抛错', h => { h.executions = Object.assign(new Error('boom'), { code: 'internal' }); }]]) {
-    const host = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
+    const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
     set(host);
     activate(host.coda);
     await host.boot();
@@ -2216,7 +2056,7 @@ test('借用同步：之后一次读失败，留着上次读到的汇总、不�
   assert.equal(host.published.filter(item => item.kind === lendingKind).at(-1).body.rows[0][7], 2);
 });
 
-test('借用同步：好友与自己别的设备的借用汇总照样镜像（本机自己的不镜像）；关分享只撤本机 sourceId 名下的，带 id，不动好友和别的设备', async t => {
+test('借用同步：好友与自己别的设备的借用汇总照样镜像（本机自己的不镜像），同步也不撤好友和别的设备的', async t => {
   freeze(t);
   const month = monthOf(now), body = { v: 1, models: ['opus'], rows: [[Math.floor(now / 3_600_000) * 3_600_000 - 3_600_000, 1, 0, 5, 0, 0, 0, 1]], incomplete: false };
   const records = [
@@ -2234,17 +2074,15 @@ test('借用同步：好友与自己别的设备的借用汇总照样镜像（�
     [['friend', `phone/${month}`, 2], ['me', `tablet/${month}`, 1]]);
   const { charity } = host.summary(startOfBucket(now) - 86_400_000, now + 1);
   assert.deepEqual(charity.entries.map(entry => [entry.self, entry.totalTokens]).sort(), [[false, 5], [true, 5]], '好友一份、自己别的设备一份');
-  await host.setShare(false);
-  assert.deepEqual(retracts(host).filter(([kind]) => kind === lendingKind), [[lendingKind, `${sourceId}/${month}`]]);
-  assert.ok(host.retractCalls.every(call => typeof call.id === 'string' && !call.id.startsWith('phone/') && !call.id.startsWith('tablet/')));
-  assert.deepEqual(Object.keys(indexOf(host.coda.plugin.state)), []);
+  assert.deepEqual(retracts(host), [], '没有要清理的：好友与别的设备的记录一条也没撤');
+  assert.ok(Object.keys(indexOf(host.coda.plugin.state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/${month}`)), '本机发过的借用块留在索引里');
 });
 
 test('借用同步：月块拆法变了，同月不再用的旧借用块被逐条撤回；换成机器 ID 后，旧随机 UUID 的借用块也撤', async t => {
   const state = mkdir(t), at = Date.UTC(2026, 10, 20, 10, 5), RUNTIME = RUNTIME_ID;
   mock.timers.enable({ apis: ['Date'], now: at });
   t.after(() => mock.timers.reset());
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
+  const host = fake({ state, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
   const run = (day, hour, model) => ({ providerId: RUNTIME, executionId: `e-${day}-${hour}-${model}`, authorizationId: 'a', startedAt: Date.UTC(2026, 10, day, hour, 1), endedAt: Date.UTC(2026, 10, day, hour, 2), state: 'completed', usage: { asked: `model-${model}`, input: 123_456, output: 1 } });
   host.executions = [run(2, 1, 0)];
   host.lendingEntries = [{ local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: PAL_AUTHOR, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
@@ -2254,7 +2092,7 @@ test('借用同步：月块拆法变了，同月不再用的旧借用块被逐�
   assert.deepEqual(host.published.filter(item => item.kind === lendingKind).map(item => item.id), [`${sourceId}/2026-11`]);
   host.executions = Array.from({ length: 20 * 24 * 4 }, (_, i) => run(1 + Math.floor(i / 96), Math.floor(i / 4) % 24, i % 4));
   await host.sync();
-  assert.deepEqual(host.published.filter(item => item.kind === lendingKind).slice(1).map(item => item.id), [`${sourceId}/2026-11-1`, `${sourceId}/2026-11-2`]);
+  assert.deepEqual(host.published.filter(item => item.kind === lendingKind).slice(1).map(item => item.id), [`${sourceId}/2026-11-w1`, `${sourceId}/2026-11-w2`, `${sourceId}/2026-11-w3`], '带着直接对端放不进半月块，拆到周');
   assert.deepEqual(retracts(host).filter(([kind]) => kind === lendingKind), [[lendingKind, `${sourceId}/2026-11`]]);
   assert.ok(host.published.filter(item => item.kind === lendingKind).every(item => Buffer.byteLength(JSON.stringify(item.body)) <= 60 * 1024));
   assert.ok(!Object.keys(indexOf(state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/2026-11`)));
@@ -2264,7 +2102,7 @@ test('借用同步：月块拆法变了，同月不再用的旧借用块被逐�
   mkdirSync(other, { recursive: true });
   writeFileSync(join(other, 'source.json'), JSON.stringify({ sourceId: old }));
   writeFileSync(join(other, 'published.json'), JSON.stringify({ [`${AUTHOR}:${lendingKind}:${old}/2026-11`]: 'x', [`${AUTHOR}:${lendingKind}:someone-else/2026-11`]: 'x' }));
-  const moved = fake({ state: other, settings: { 'token-board.share': true }, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
+  const moved = fake({ state: other, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
   moved.machine = 'machine-1';
   moved.truncate = true;
   activate(moved.coda);
@@ -2278,7 +2116,7 @@ test('借用同步：换了 sourceId 后借用对照返回 [] （好友插件未
   mkdirSync(state, { recursive: true });
   writeFileSync(join(state, 'source.json'), JSON.stringify({ sourceId: old }));
   writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${AUTHOR}:${dayKind}:${old}/2026-11`]: 'x', [`${AUTHOR}:${lendingKind}:${old}/2026-11`]: 'x' }));
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
+  const host = fake({ state, usage: [bucket(Date.UTC(2026, 10, 1, 1))] });
   host.machine = 'machine-1';
   host.executions = [];
   host.lendingEntries = [];
@@ -2290,7 +2128,7 @@ test('借用同步：换了 sourceId 后借用对照返回 [] （好友插件未
   assert.deepEqual(retracts(host).filter(([kind]) => kind === lendingKind), [[lendingKind, `${old}/2026-11`]], '对照就绪后再撤旧借用块');
 });
 
-test('协议：coda/token-lending 的记录体 v1 与消耗记录互斥；lending 记录的授权可带 chain 字符串数组；分享设置的说明写明借用汇总不含好友身份、授权号与额度', () => {
+test('协议：coda/token-lending 的记录体 v1 与消耗记录互斥；lending 记录的授权可带 chain 字符串数组；借用汇总的说明写明只带直接对端公钥，不含授权号与额度', () => {
   const usage = { record: 'usage', kind: lendingKind, id: 'dev/2026-11', author: null, sourceId: 'dev', legacy: [], body: { v: 1, models: ['opus'], rows: [[3_600_000, 1, 0, 1, 2, 3, 4, 5]], incomplete: false } };
   const problem = spec => pointProblem(PROTOCOL.spec, spec, 'spec');
   assert.equal(problem(usage), null);
@@ -2301,7 +2139,16 @@ test('协议：coda/token-lending 的记录体 v1 与消耗记录互斥；lendin
   const lending = chain => ({ record: 'lending', body: { friends: [FRIEND], grants: [{ key: 'in:p:a', title: 't', agent: 'x', ...(chain === undefined ? {} : { chain }) }], models: ['opus'], rows: [[0, 2, 0, 0, 0, 1, 1, 1, 1, 1]], quotas: [], incomplete: false } });
   for (const chain of [undefined, ['hop-1', 'hop-2']]) assert.equal(problem(lending(chain)), null);
   for (const chain of ['hop', [], [1]]) assert.notEqual(problem(lending(chain)), null);
-  assert.match(JSON.parse(readFileSync(new URL('../../../plugins/token-board/package.json', import.meta.url), 'utf8')).contributes.configuration.properties['token-board.share'].description, /借用汇总.*不含好友身份、授权号与额度细节/);
+  // 直接对端扩展：peers 是去重的公钥、peerRows 每项 7 个非负整数、peerDetailOmitted 只有 budget 与 unresolved；旧版的记录体照样合协议。
+  const PEER = `ed25519:${'a'.repeat(64)}`, extended = extra => ({ ...usage, body: { ...usage.body, ...extra } });
+  assert.equal(problem(extended({ normalized: true, peers: [PEER], peerRows: [[0, 0, 1, 2, 3, 4, 5]] })), null);
+  assert.equal(problem(extended({ peers: [], peerRows: [] })), null);
+  assert.equal(problem(extended({ peerDetailOmitted: 'budget' })), null);
+  assert.equal(problem(extended({ peerDetailOmitted: 'unresolved' })), null);
+  for (const bad of [{ peers: ['x'] }, { peers: [PEER, PEER] }, { peerRows: [[0, 0, 1, 2, 3, 4]] }, { peerRows: [[0, 0, 1, 2, 3, 4, -5]] }, { peerDetailOmitted: 'other' }]) assert.notEqual(problem(extended(bad)), null, JSON.stringify(bad));
+  const description = PROTOCOL.spec.oneOf.find(one => one.title === '借用汇总').description;
+  assert.match(description, /不含授权号、执行号与额度/);
+  assert.match(description, /peers.*peerRows.*peerDetailOmitted: budget/);
 });
 
 // ——— 借用读取的两份本地投影 ———
@@ -2337,7 +2184,7 @@ test('借用同步：读全了的这一轮，本机名下已发布却不在这�
   const at = Date.UTC(2026, 2, 5, 10), feb = Date.UTC(2026, 1, 20, 10);
   mock.timers.enable({ apis: ['Date'], now: at });
   t.after(() => mock.timers.reset());
-  const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(at))] });
+  const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(at))] });
   const run = (i, when) => ({ providerId: RUNTIME_ID, executionId: `e-${i}`, authorizationId: 'a', startedAt: when, endedAt: when + 1000, state: 'completed', usage: { asked: 'claude-opus-5-5', input: 10 } });
   host.executions = [run(1, feb), run(2, at - 3_600_000)];
   host.lendingEntries = [{ local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME_ID, authorizationId: 'a', friend: PAL_AUTHOR, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
@@ -2355,6 +2202,47 @@ test('借用同步：读全了的这一轮，本机名下已发布却不在这�
   assert.deepEqual(retracts(host), [[lendingKind, `${sourceId}/2026-02`]]);
   assert.ok(!Object.keys(indexOf(state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/2026-02`)));
   assert.ok(Object.keys(indexOf(state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/2026-03`)));
+  assert.equal(host.state().syncState, 'synced');
+});
+
+test('借用块的清理只在借用快照读全时做：新快照没读全、又因对端拆成了周块时，同月的旧整月块一块不撤；之后读全了才撤', async t => {
+  freeze(t);
+  const state = mkdir(t), month = monthOf(now), RUNTIME = RUNTIME_ID;
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'machine-1', legacy: [] }));
+  // 上一轮发过整月块（旧版或小快照的拆法）：本机索引里记着它。
+  const old = `machine-1/${month}`;
+  writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${AUTHOR}:${lendingKind}:${old}`]: true }));
+  const host = fake({ state, usage: [bucket(startOfBucket(now))] });
+  host.machine = 'machine-1';
+  host.lendingEntries = [{ local: false, status: { lent: [], borrowed: [{ providerId: RUNTIME, authorizationId: 'a', friend: PAL_AUTHOR, agent: 'claude-sdk', title: 'Claude', available: true }] } }];
+  // 4000 条借用轮次（一周里每个整点 24 个型号）：整月、半月都放不下，拆成周块。
+  const start = Date.UTC(2026, 2, 1);
+  const facts = Array.from({ length: 4000 }, (_, i) => ({ providerId: RUNTIME, executionId: `e-${String(i).padStart(5, '0')}`, authorizationId: 'a', startedAt: start + (i % 168) * 3_600_000 + 60_000, endedAt: start + (i % 168) * 3_600_000 + 61_000,
+    state: 'completed', usage: { asked: `model-${Math.floor(i / 168)}`, input: 10 + i, output: 1 } }));
+  // 先是每页都说还有更多：读到 4000 页的上限就停，快照没读全。
+  const query = host.coda.query;
+  let tooMany = true, pages = 0;
+  host.coda.query = async (ref, operation, input, options) => {
+    if (tooMany && ref.kind === 'coda/usage@1' && operation === 'executions') return { facts: [facts[pages++]], more: true };
+    return query(ref, operation, input, options);
+  };
+  activate(host.coda);
+  await host.boot();
+  const sent = () => host.published.filter(item => item.kind === lendingKind);
+  assert.equal(pages, 4000);
+  assert.ok(sent().length > 0 && sent().every(item => /\/2026-03-w[1-5]$/.test(item.id) && item.body.incomplete === true), '新快照没读全，拆成了周块');
+  assert.ok(sent().every(item => item.id !== `machine-1/${month}`));
+  assert.deepEqual(retracts(host), [], '同一个月里的旧整月块不撤：快照没读全，不知道旧块里的数是不是还在');
+  assert.ok(`${AUTHOR}:${lendingKind}:${old}` in indexOf(state), '旧块的键留着');
+  assert.equal(host.state().syncState, 'synced');
+  // 读全了（同样的数据、同样的周块）：旧整月块这才撤，现用的周块一块不撤。
+  tooMany = false;
+  host.executions = facts;
+  await host.sync();
+  assert.ok(sent().some(item => item.body.incomplete === false), '读全后重发');
+  assert.deepEqual(retracts(host), [[lendingKind, old]]);
+  assert.ok(!(`${AUTHOR}:${lendingKind}:${old}` in indexOf(state)));
   assert.equal(host.state().syncState, 'synced');
 });
 
@@ -2526,16 +2414,18 @@ test('回执翻页读全（沿 nextCursor）；本地回执与好友镜像的同
   assert.ok(host.mirrored().some(spec => spec.kind === RU), '好友的资源消耗记录镜像进了目录');
 });
 
-test('coda/resource-usage 不进 SHARED_KINDS：关闭分享只撤自己发布的三种 kind，不撤好友或访客签的回执；回执随目录留着', async t => {
+test('coda/resource-usage 不进 SHARED_KINDS：不发布，清理旧来源也只撤自己发布的三种 kind，不撤好友或访客签的回执；回执随目录留着', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
-  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(at)], records: [{ ...receiptOf(AUTHOR, { input: 900 }), local: false }] });
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'machine-2', legacy: ['machine-1'] }));
+  writeFileSync(join(state, 'published.json'), JSON.stringify({ [`${AUTHOR}:${todayKind}:machine-1`]: true }));
+  const host = fake({ state, usage: [bucket(at)], records: [{ ...receiptOf(AUTHOR, { input: 900 }), local: false }] });
   host.receipts = [receiptOf(GUEST, { input: 5 })];
   activate(host.coda);
   await host.boot();
   assert.ok(host.published.every(one => one.kind !== RU));
-  await host.setShare(false);
-  assert.ok(host.retractCalls.length > 0);
+  assert.ok(host.retractCalls.length > 0, '旧来源的清理照常跑');
   assert.ok(host.retractCalls.every(call => call.kind !== RU), '没有撤回资源消耗记录');
   assert.ok(host.records.some(one => one.kind === RU && one.body.items), '网关里的回执原样');
   assert.ok(host.written.some(({ spec }) => spec.record === 'resource-usage'), '本地回执留在目录里');

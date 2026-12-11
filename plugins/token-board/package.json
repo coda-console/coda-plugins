@@ -2,9 +2,9 @@
   "name": "@coda-console/token-board",
   "id": "token-board",
   "displayName": "Token 消耗榜",
-  "description": "看本机的 Token 用量，并和好友比一比（默认向好友分享，可关闭）",
+  "description": "看本机的 Token 用量，并和好友比一比（默认向好友公开）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.17.0",
+  "version": "0.18.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -31,18 +31,6 @@
     "model-router/models@1": ["read"]
   },
   "contributes": {
-    "configuration": {
-      "title": "Token 消耗榜",
-      "properties": {
-        "token-board.share": {
-          "title": "向好友分享用量",
-          "type": "boolean",
-          "order": 0,
-          "default": true,
-          "description": "开启后每 10 分钟向好友发布按月归档的每日汇总和最近 48 小时的 30 分钟曲线：只有按 Agent 和模型的 Token 数与回合数，不含会话、目录、正文和费用；同时同步你按模型的借用汇总（借入、借出与经手的 Token 数与回合数），不含好友身份、授权号与额度细节。关闭后会撤回已发布的记录。"
-        }
-      }
-    },
     "protocols": [
       {
         "name": "token-board/usage@1",
@@ -130,7 +118,7 @@
             },
             {
               "title": "借用汇总",
-              "description": "这台机器的借用汇总（coda/token-lending v1），随分享经好友网关发给好友：按 UTC 整点、角色（0 借入 finalIn、1 借出 originOut、2 经手转借 transit）和型号汇总的 Token 数与回合数；不含好友身份、授权号、执行号与额度。没有借用时是一条空汇总（rows 为空，是真实的零，不同于撤回留下的空记录）；incomplete 为真表示执行记录没读全，数字可能偏少。",
+              "description": "这台机器的借用汇总（coda/token-lending v1），默认经好友网关发给好友：按 UTC 整点、角色（0 借入 finalIn、1 借出 originOut、2 经手转借 transit）和型号汇总的 Token 数与回合数（8 列 rows，旧版读端照常解析）；不含授权号、执行号与额度。可选的对端扩展：peers 是直接对端好友的 Accord 公钥（字典序、去重），peerRows 是按（rowIndex, peerIndex）排序的 [rowIndex, peerIndex, input, output, cacheRead, cacheWrite, turns]，每个 rowIndex 下各对端的五项计数之和等于 rows 里对应行；对端归属无法确定时省略并写 peerDetailOmitted: unresolved，60 KiB 预算放不下时省略并写 peerDetailOmitted: budget。没有借用时是一条空汇总（rows、peers、peerRows 都为空，是真实的零，不同于撤回留下的空记录）；incomplete 为真表示执行记录没读全，数字可能偏少。",
               "required": ["record", "kind", "id", "author", "sourceId", "legacy", "body"],
               "properties": {
                 "record": { "const": "usage" },
@@ -142,7 +130,10 @@
                     "models": { "type": "array", "items": { "type": "string" } },
                     "rows": { "type": "array", "items": { "type": "array", "minItems": 8, "maxItems": 8, "items": { "type": "integer", "minimum": 0 } } },
                     "incomplete": { "type": "boolean" },
-                    "normalized": { "type": "boolean" }
+                    "normalized": { "type": "boolean" },
+                    "peers": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" } },
+                    "peerRows": { "type": "array", "items": { "type": "array", "minItems": 7, "maxItems": 7, "items": { "type": "integer", "minimum": 0 } } },
+                    "peerDetailOmitted": { "enum": ["budget", "unresolved"] }
                   }
                 }
               },
@@ -150,7 +141,7 @@
             },
             {
               "title": "这台的状态",
-              "description": "这台机器的分享状态：分享开没开、同步状态、上次同步成功的时刻（毫秒，没有为 null）、要人处理的同步错误（没有为 null）、关了分享后还没撤回完的情况（撤回完是 null）、本机的好友身份，以及好友网关里的好友身份。",
+              "description": "这台机器的同步状态：默认公开（0.18.0 起 share 固定为 true、withdrawal 固定为 null，两个字段留着是为了读空间里还没升级的旧机写出的状态：它们可能是关着分享、还有没撤回完的记录）、同步状态、上次同步成功的时刻（毫秒，没有为 null）、要人处理的同步错误（没有为 null）、本机的好友身份，以及好友网关里的好友身份。",
               "required": ["record", "share", "syncState", "lastSyncAt", "error", "withdrawal", "author", "friends"],
               "properties": {
                 "record": { "const": "state" }

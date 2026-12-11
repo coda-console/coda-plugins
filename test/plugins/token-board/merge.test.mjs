@@ -639,3 +639,107 @@ test('消耗榜：同作者另一台留下的 0.1.0 旧镜像（coda/token-usage
   const self = summary.board.entries.find(entry => entry.self);
   assert.deepEqual([self.allLocal, self.input], [true, 10]);
 });
+
+// ——— 直接对端 ———
+
+// 带直接对端扩展的借用汇总记录体：`peerRows` 是 `[行序号, 对端序号, input, output, cacheRead, cacheWrite, 回合]`。
+const peerBody = (rows, peers, peerRows, over = {}) => ({ ...lendingBodyOf(rows, over), peers, peerRows });
+const modelOf = (entry, name = 'opus') => entry.models.find(model => model.model === name);
+const peerLines = model => model.peers.map(one => [one.peer, one.totalTokens, one.turns]);
+const wide = { from: DAY - 30 * 86_400_000, to: NOW + 1 };
+
+test('三榜·直接对端：型号下按对端聚合（Token、回合、金额），慈善榜是借给谁、乞讨榜是借自谁、经手转借是经手谁；窗口外的整点不算', () => {
+  const rows = [row(1, 1, 150, 3), row(2, 1, 50, 1), row(3, 0, 40, 2), row(1, 2, 90, 1), row(9, 1, 7, 1)];   // 最后一行在窗口之后
+  const peerRows = [[0, 0, 100, 0, 0, 0, 2], [0, 1, 50, 0, 0, 0, 1], [1, 0, 50, 0, 0, 0, 1], [2, 1, 40, 0, 0, 0, 2], [3, 0, 90, 0, 0, 0, 1], [4, 0, 7, 0, 0, 0, 1]];
+  const summary = summarize([stateOf(X, { author: A, friends: [B] }), mirrorLending(Y, B, 'phone', rows, { body: peerBody(rows, [A, C], peerRows) })], { ...WINDOW, prices: { opus: [2, 8, 0, 0] } });
+  const gave = modelOf(charity(summary, B));
+  assert.deepEqual([gave.totalTokens, gave.turns, gave.peerDetail], [200, 4, 'full']);
+  assert.deepEqual(peerLines(gave), [[A, 150, 3], [C, 50, 1]], '按 Token、回合排序');
+  assert.deepEqual(gave.peers.map(one => [one.input, one.output, one.cacheRead, one.cacheWrite, one.cost, one.unpricedTokens]), [[150, 0, 0, 0, 0.0003, 0], [50, 0, 0, 0, 0.0001, 0]]);
+  assert.deepEqual(peerLines(modelOf(begging(summary, B))), [[C, 40, 2]], '乞讨榜：借自 C');
+  assert.deepEqual(peerLines(modelOf(charity(summary, B).transit)), [[A, 90, 1]], '经手转借：经手给 A，不改名次与合计');
+  assert.equal(charity(summary, B).totalTokens, 200);
+  // 没有价格的型号：对端分项的金额记 0、Token 记未计价。
+  const noPrice = summarize([stateOf(X, { author: A, friends: [B] }), mirrorLending(Y, B, 'phone', rows, { body: peerBody(rows, [A, C], peerRows) })], WINDOW);
+  assert.deepEqual(modelOf(charity(noPrice, B)).peers.map(one => [one.cost, one.unpricedTokens]), [[0, 150], [0, 50]]);
+});
+
+test('三榜·直接对端：这台自己的 lending 明细折成的来源，每一行就是一位好友，明细状态是 full', () => {
+  const lending = rows => ({ friends: [B, C], grants: [{ key: 'in:p:a', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false, rows });
+  const mine = (hour, dir, friend, input, turns = 1) => [DAY + hour * HOUR, dir, friend, 0, 0, input, 0, 0, 0, turns];
+  const summary = summarize([stateOf(X, { author: A, friends: [B, C] }), lendingOf(X, lending([mine(1, 1, 0, 100, 2), mine(2, 1, 0, 20), mine(1, 1, 1, 30), mine(1, 0, 1, 5), mine(2, 2, 0, 9)]))], WINDOW);
+  const gave = modelOf(summary.charity.mine);
+  assert.deepEqual([gave.peerDetail, peerLines(gave)], ['full', [[B, 120, 3], [C, 30, 1]]]);
+  assert.deepEqual(peerLines(modelOf(summary.begging.mine)), [[C, 5, 1]]);
+  assert.deepEqual(peerLines(modelOf(summary.charity.mine.transit)), [[B, 9, 1]]);
+  assert.equal(charity(summary, A).models[0].peerDetail, 'full');
+});
+
+test('三榜·直接对端跟着它所在的块：换拆法时同一天只取胜出的那块，基础行与对端同出一块，绝不跨块拼接', () => {
+  const old = [row(1, 1, 100, 1)], fresh = [row(1, 1, 30, 1)];
+  const oldFull = peerBody(old, [A], [[0, 0, 100, 0, 0, 0, 1]]), freshFull = peerBody(fresh, [C], [[0, 0, 30, 0, 0, 0, 1]]);
+  const read = (whole, half) => modelOf(charity(summarize([stateOf(X, { author: A, friends: [B] }), mirrorLending(X, B, 'phone', [], { version: 1, body: whole }), mirrorLending(X, B, 'phone', [], { version: 2, part: '-2', body: half })], wide), B));
+  const newerLegacy = read(oldFull, lendingBodyOf(fresh));
+  assert.deepEqual([newerLegacy.totalTokens, newerLegacy.peers, newerLegacy.peerDetail], [30, [], 'legacy'], '新的半月块（旧版没有对端）胜出：旧整月块里同一天的对端不借过来');
+  const newerFull = read(lendingBodyOf(old), freshFull);
+  assert.deepEqual([newerFull.totalTokens, peerLines(newerFull), newerFull.peerDetail], [30, [[C, 30, 1]], 'full'], '新的半月块带对端：数和对端都是它的');
+  const olderWins = summarize([stateOf(X, { author: A, friends: [B] }), mirrorLending(X, B, 'phone', [], { version: 3, body: oldFull }), mirrorLending(X, B, 'phone', [], { version: 2, part: '-2', body: freshFull })], wide);
+  assert.deepEqual([modelOf(charity(olderWins, B)).totalTokens, peerLines(modelOf(charity(olderWins, B)))], [100, [[A, 100, 1]]], '整月块版本更大：半月块的数与对端都不要');
+});
+
+test('三榜·直接对端覆盖状态：只看窗口里命中的行；新旧块混用保留已知对端标 partial；预算、未确认、无效按原因标出；别的角色与窗口外的块不影响', () => {
+  const rows = [row(1, 1, 100, 1)], full = peerBody(rows, [A], [[0, 0, 100, 0, 0, 0, 1]]);
+  const tablet = body => [stateOf(X, { author: A, friends: [B] }), mirrorLending(Y, B, 'phone', [], { body: full }), mirrorLending(Y, B, 'tablet', [], { body })];
+  const slow = [row(1, 1, 40, 1)], status = (entries, role = charity) => { const model = modelOf(role(summarize(entries, WINDOW), B)); return [model.peerDetail, peerLines(model), model.totalTokens]; };
+  assert.deepEqual(status(tablet(lendingBodyOf(slow))), ['partial', [[A, 100, 1]], 140], '新旧混用：保留已知对端，其余版本较旧');
+  assert.deepEqual(status(tablet({ ...lendingBodyOf(slow), peerDetailOmitted: 'budget' })), ['budget', [[A, 100, 1]], 140]);
+  assert.deepEqual(status(tablet({ ...lendingBodyOf(slow), peerDetailOmitted: 'unresolved' })), ['unresolved', [[A, 100, 1]], 140]);
+  assert.deepEqual(status(tablet({ ...lendingBodyOf(slow), peers: 'x', peerRows: [] })), ['invalid', [[A, 100, 1]], 140], '坏扩展只降级，基础汇总照算');
+  for (const [body, expected] of [[lendingBodyOf(slow), 'legacy'], [{ ...lendingBodyOf(slow), peerDetailOmitted: 'budget' }, 'budget'], [{ ...lendingBodyOf(slow), peerDetailOmitted: 'unresolved' }, 'unresolved'], [{ ...lendingBodyOf(slow), peerRows: [] }, 'invalid']]) {
+    assert.deepEqual(status([stateOf(X, { author: A, friends: [B] }), mirrorLending(Y, B, 'tablet', [], { body })]), [expected, [], 40]);
+  }
+  // 别的角色的旧块不影响这个角色：旧块只有借入（角色 0），慈善榜（角色 1）仍是 full，乞讨榜是 legacy。
+  const other = tablet(lendingBodyOf([row(2, 0, 7, 1)]));
+  assert.equal(status(other)[0], 'full');
+  assert.equal(status(other, begging)[0], 'legacy');
+  // 窗口外的旧块不影响：旧块的行在窗口之前。
+  const early = [Date.UTC(2026, 10, 5), 1, 0, 7, 0, 0, 0, 1];
+  assert.deepEqual(status(tablet(lendingBodyOf([early]))), ['full', [[A, 100, 1]], 100]);
+});
+
+test('三榜·展示名统一消歧一次：榜上的作者、本机借用里的好友与三榜（含经手）的直接对端一起算；第三方对端有名字但不上榜；selves 是这台各机身份，对端命中它就是「我」', () => {
+  const rows = [row(1, 1, 30, 1), row(1, 0, 20, 1), row(2, 2, 10, 1)];
+  // XS_A 是好友，XS_B 是它的第三方对端（与 XS_A 昵称相同、末 4 位尾号相同）；SAKURA 是我自己。
+  const body = peerBody(rows, [SAKURA, XS_B], [[0, 1, 30, 0, 0, 0, 1], [1, 0, 20, 0, 0, 0, 1], [2, 1, 10, 0, 0, 0, 1]]);
+  const summary = summarize([stateOf(X, { author: SAKURA, friends: [XS_A] }), mirrorLending(Y, XS_A, 'phone', rows, { body })], WINDOW);
+  assert.deepEqual(Object.fromEntries(summary.titles), { [SAKURA]: 'sakura #8283', [XS_A]: 'xs #04084', [XS_B]: 'xs #14084' }, '第三方对端撞了好友的昵称与尾号，两个都向左加位');
+  assert.equal(charity(summary, XS_A).displayId, 'xs #04084');
+  assert.deepEqual(new Set(summary.charity.entries.map(entry => entry.author)), new Set([XS_A]));
+  assert.ok([summary.board, summary.charity, summary.begging].every(board => board.entries.every(entry => entry.author !== XS_B)), '第三方对端不进任何榜');
+  assert.deepEqual([summary.board.friends, summary.charity.friends], [1, 1], '也不算好友');
+  assert.deepEqual(summary.selves, new Set([SAKURA]));
+  assert.deepEqual(peerLines(modelOf(begging(summary, XS_A))).map(([peer]) => summary.selves.has(peer)), [true], '借自我：对端命中 selves');
+  assert.deepEqual(peerLines(modelOf(charity(summary, XS_A).transit)).map(([peer]) => peer), [XS_B], '经手转借的对端也进统一的展示名');
+  // 本机 lending.friends（非好友）也一起消歧；没带对端的旧记录不加名字。
+  const lending = { friends: [XS_B], grants: [{ key: 'in:p:a', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false, rows: [[DAY + HOUR, 0, 0, 0, 0, 5, 0, 0, 0, 1]] };
+  const local = summarize([stateOf(X, { author: SAKURA, friends: [XS_A] }), lendingOf(X, lending), mirrorLending(Y, XS_A, 'phone', [], { body: lendingBodyOf([row(1, 1, 3)]) })], WINDOW);
+  assert.deepEqual(Object.fromEntries(local.titles), { [SAKURA]: 'sakura #8283', [XS_A]: 'xs #04084', [XS_B]: 'xs #14084' });
+  assert.deepEqual([...summarize([], WINDOW).titles], []);
+});
+
+test('三榜·本机 lending 明细里没确认出是哪位好友的行（好友项是空串或不是合法公钥）：基础行与总量留着，明细状态 unresolved、没有对端；不成为好友，也不进展示名', () => {
+  const lending = rows => ({ friends: ['', B, 'friend-1'], grants: [{ key: 'in:p:?', title: '日常', agent: 'claude-sdk' }], models: ['opus'], quotas: [], incomplete: false, rows });
+  // [整点, 方向, 好友序号, 授权, 型号, input, output, cacheRead, cacheWrite, 回合]：空串、B、不是公钥的 friend-1 各一行（都是借入）。
+  const mine = (hour, friend, input) => [DAY + hour * HOUR, 0, friend, 0, 0, input, 0, 0, 0, 1];
+  const summary = summarize([stateOf(X, { author: A, friends: [B] }), lendingOf(X, lending([mine(1, 0, 50), mine(2, 1, 30), mine(3, 2, 7)]))], WINDOW);
+  const model = modelOf(summary.begging.mine);
+  assert.deepEqual([summary.begging.mine.totalTokens, model.totalTokens, model.turns], [87, 87, 3], '基础总量不丢');
+  assert.deepEqual([model.peerDetail, peerLines(model)], ['unresolved', [[B, 30, 1]]], '只有认出的 B 是对端，另外两行没确认');
+  assert.deepEqual([begging(summary, A).totalTokens, modelOf(begging(summary, A)).peerDetail], [87, 'unresolved']);
+  assert.deepEqual([...summary.lending.friends.keys()], [B], '没确认的不成为一位好友');
+  assert.deepEqual([summary.lending.totals.in.totalTokens, summary.lending.totals.in.friends], [87, 1], '页面的借用合计也保留总量');
+  assert.deepEqual(summary.lending.byModel.get('opus').map(cell => cell.friend), [B], '借用格子里只有认出的好友');
+  assert.deepEqual([...summary.titles.keys()].sort(), [A, B].sort());
+  // 全是认得出的好友：仍是 full。
+  assert.equal(modelOf(summarize([stateOf(X, { author: A, friends: [B] }), lendingOf(X, lending([mine(2, 1, 30)]))], WINDOW).begging.mine).peerDetail, 'full');
+});

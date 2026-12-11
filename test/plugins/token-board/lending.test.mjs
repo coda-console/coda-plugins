@@ -207,7 +207,7 @@ test('transit runs (by run role, link role or dir 2) are their own side and neve
 const HOURS = [NOW - HOUR, NOW - 2 * HOUR];
 const DAYMS = 86_400_000;
 
-test('the sync record carries only hour, role, model and counts: UTC hours, finalIn 0 / originOut 1 / transit 2, sorted, and none of the friends, grants, runs or quotas', () => {
+test('the sync record keeps the v1 rows (hour, role, model, counts: UTC hours, finalIn 0 / originOut 1 / transit 2, sorted) and adds only the direct peers, never grants, runs or quotas', () => {
   const facts = [fact(), fact({ startedAt: NOW - 2 * HOUR, endedAt: NOW - 2 * HOUR + 5 }), fact({ authorizationId: 'b', usage: { asked: 'gpt-6-sol', input: 7, output: 1 } }),
     fact({ providerId: MINE, authorizationId: 'g-1', usage: { asked: 'gpt-6-sol', input: 10, output: 1 } }), fact({ providerId: SPACE, authorizationId: null }), fact({ usage: null })];
   const bodies = buildLendingSyncBodies(facts, map, { now: NOW });
@@ -218,9 +218,9 @@ test('the sync record carries only hour, role, model and counts: UTC hours, fina
     [HOURS[0], 0, 1, 7, 1, 0, 0, 1],
     [HOURS[0], 0, 2, 0, 0, 0, 0, 1],
     [HOURS[0], 1, 1, 10, 1, 0, 0, 1],
-  ] });
+  ], peers: [PAL, LILY], peerRows: [[0, 0, 100, 20, 300, 5, 1], [1, 0, 100, 20, 300, 5, 1], [2, 0, 7, 1, 0, 0, 1], [3, 0, 0, 0, 0, 0, 1], [4, 1, 10, 1, 0, 0, 1]] });
   const text = JSON.stringify(bodies);
-  for (const secret of [PAL, LILY, BORROWED, MINE, SPACE, 'g-1', 'quota', 'limit', '日常', 'Codex', 'authorization']) assert.ok(!text.includes(secret), secret);
+  for (const secret of [BORROWED, MINE, SPACE, 'g-1', 'quota', 'limit', '日常', 'Codex', 'authorization']) assert.ok(!text.includes(secret), secret);
   assert.ok(!/\be-\d/.test(text), '执行号');
   const whole = lendingBody(facts, map, { now: NOW });
   assert.equal(bodies['2026-12'].rows.reduce((n, row) => n + row[7], 0), turnsOf(whole));
@@ -232,8 +232,8 @@ test('months are UTC chunks over the last 32 days; a readable host with no borro
   const bodies = buildLendingSyncBodies([fact({ startedAt: old, endedAt: old }), fact({ startedAt: nov, endedAt: nov }), fact()], map, { now: NOW });
   assert.deepEqual(Object.keys(bodies).sort(), ['2026-11', '2026-12']);
   assert.deepEqual(bodies['2026-11'].rows, [[Date.UTC(2026, 10, 20, 23), 0, 0, 100, 20, 300, 5, 1]], 'a 23:30 UTC run is in the 23:00 UTC hour whatever the local zone');
-  const none = { v: 1, models: [], rows: [], incomplete: false, normalized: true };
-  assert.deepEqual(buildLendingSyncBodies([], map, { now: NOW }), { '2026-12': none });
+  const none = { v: 1, models: [], rows: [], incomplete: false, normalized: true, peers: [], peerRows: [] };
+  assert.deepEqual(buildLendingSyncBodies([], map, { now: NOW }), { '2026-12': none }, '真实的零：rows 为空，也明确带着空的 peers 与 peerRows');
   assert.deepEqual(buildLendingSyncBodies([fact({ providerId: SPACE, authorizationId: null }), fact({ startedAt: old, endedAt: old })], map, { now: NOW }), { '2026-12': none }, 'nothing borrowed in the window');
   assert.deepEqual(buildLendingSyncBodies([], map, { now: NOW, complete: false }), { '2026-12': { ...none, incomplete: true } });
   assert.deepEqual(Object.keys(buildLendingSyncBodies([nov, nov + 1].map(at => fact({ startedAt: at, endedAt: at })), map, { now: NOW })).sort(), ['2026-11', '2026-12'], 'the current month is empty but there');
@@ -303,7 +303,7 @@ test('summarizeLending marks a byModel cell partialBoundary when any hour in it 
   assert.ok(whole.byModel.get('opus').every(cell => cell.partialBoundary === undefined));
 });
 
-test('a relay node B that both uses A itself and relays A to C counts each relayed turn once as transit, never again as finalIn or originOut, and syncs no friend details', () => {
+test('a relay node B that both uses A itself and relays A to C counts each relayed turn once as transit, never again as finalIn or originOut, and syncs only its direct peers', () => {
   // B 上：A 借给 B 的授权（借入）、B 经中转运行时转借给 C 的红包授权（friends/agent-lending@1 标 role transit、dir 2）。
   const A = `ed25519:${'5'.repeat(64)}`, C = `ed25519:${'6'.repeat(64)}`, UP = 'a0000000-0000-4000-8000-0000000000a1', TRANSIT = 'e0000000-0000-4000-8000-0000000000e1';
   const UP_TARGET = 'f0000000-0000-4000-8000-0000000000f1';
@@ -323,8 +323,138 @@ test('a relay node B that both uses A itself and relays A to C counts each relay
   assert.deepEqual([sum.totals.in.turns, sum.totals.out.turns, sum.totals.transit.turns], [1, 0, 1], '主榜的借入、借出都不被经手污染');
   const bodies = buildLendingSyncBodies([own, down, up], relay, { now: NOW });
   assert.deepEqual(bodies['2026-12'].rows, [[HOURS[0], 0, 0, 100, 20, 300, 5, 1], [HOURS[0], 2, 0, 40, 4, 0, 0, 1]]);
+  assert.deepEqual([bodies['2026-12'].peers, bodies['2026-12'].peerRows], [[A, C], [[0, 0, 100, 20, 300, 5, 1], [1, 1, 40, 4, 0, 0, 1]]], '经手那行的对端是直接下游 C，不是上游 A');
   const text = JSON.stringify(bodies);
-  for (const secret of [A, C, UP, TRANSIT, UP_TARGET, 'pkt-c', 'a-to-b', down.executionId]) assert.ok(!text.includes(secret), secret);
+  for (const secret of [UP, TRANSIT, UP_TARGET, 'pkt-c', 'a-to-b', down.executionId]) assert.ok(!text.includes(secret), secret);
+});
+
+// ——— coda/token-lending 的直接对端扩展 ———
+
+const friendKey = i => `ed25519:${String(i).padStart(64, '0')}`;
+const NOEL = `ed25519:${'7'.repeat(64)}`, KAI = `ed25519:${'8'.repeat(64)}`, TIM = `ed25519:${'9'.repeat(64)}`;
+// 每一行下各对端的五项之和：必须等于基础行。
+const peerSums = body => { const sums = body.rows.map(() => [0, 0, 0, 0, 0]); for (const [at, , ...counts] of body.peerRows) counts.forEach((value, j) => { sums[at][j] += value; }); return sums; };
+const conserved = (body, label) => assert.deepEqual(peerSums(body), body.rows.map(row => row.slice(3)), label);
+const sizeOf = body => Buffer.byteLength(JSON.stringify(body));
+
+test('peers cover all three direct roles (borrowed from, lent to, handled for); several friends in one hour and model stay apart and add up to each row; a relay lists only its direct downstream, with no chain', () => {
+  const many = lendingMap([{ local: true, status: {
+    lent: [{ authorizationId: 'g-1', friend: LILY, agentId: 'codex', title: 'Codex' }, { authorizationId: 'g-3', friend: NOEL, agentId: 'codex', title: 'Codex' },
+      { authorizationId: 'pkt', friend: TIM, agentId: '', title: '转', role: 'transit', dir: 2, chain: ['up-1', 'up-2'] }],
+    borrowed: [{ providerId: BORROWED, authorizationId: 'a', friend: PAL, agent: 'claude-sdk', title: '日常' }, { providerId: SPACE, authorizationId: 'k', friend: KAI, agent: 'claude-sdk', title: 'K' }] } }]);
+  const at = { startedAt: NOW - HOUR, endedAt: NOW - HOUR + 1 };
+  const facts = [
+    fact({ ...at, usage: { asked: 'm', input: 100, output: 1 } }), fact({ ...at, providerId: SPACE, authorizationId: 'k', usage: { asked: 'm', input: 10, output: 2, cacheRead: 3 } }),
+    fact({ ...at, providerId: MINE, authorizationId: 'g-1', usage: { asked: 'm', input: 7 } }), fact({ ...at, providerId: MINE, authorizationId: 'g-3', usage: { asked: 'm', input: 3, cacheWrite: 1 } }),
+    fact({ ...at, providerId: MINE, authorizationId: 'g-3', usage: { asked: 'm', input: 4 } }), fact({ ...at, providerId: MINE, authorizationId: 'pkt', usage: { asked: 'm', input: 9, output: 9 } }),
+  ];
+  const body = buildLendingSyncBodies(facts, many, { now: NOW })['2026-12'];
+  assert.deepEqual(body.rows, [[HOURS[0], 0, 0, 110, 3, 3, 0, 2], [HOURS[0], 1, 0, 14, 0, 0, 1, 3], [HOURS[0], 2, 0, 9, 9, 0, 0, 1]], '一个角色一行，几位好友合在这一行里');
+  assert.deepEqual(body.peers, [PAL, LILY, NOEL, KAI, TIM], '字典序、去重');
+  assert.deepEqual(body.peerRows, [[0, 0, 100, 1, 0, 0, 1], [0, 3, 10, 2, 3, 0, 1], [1, 1, 7, 0, 0, 0, 1], [1, 2, 7, 0, 0, 1, 2], [2, 4, 9, 9, 0, 0, 1]]);
+  conserved(body);
+  assert.deepEqual(Object.keys(body), ['v', 'models', 'rows', 'incomplete', 'normalized', 'peers', 'peerRows'], 'v1 基础结构在前，旧版读端忽略后面的扩展');
+  assert.ok(!JSON.stringify(body).includes('up-1'), '多跳上游不进对端');
+  assert.deepEqual(buildLendingSyncBodies([...facts].reverse(), many, { now: NOW })['2026-12'], body, '事实顺序不影响内容：内容一样记录就一样');
+});
+
+test('the peer detail follows the same dedupe as the rows: a run reported twice, and a relayed run seen from both sides, count once for the one direct peer', () => {
+  const A = `ed25519:${'5'.repeat(64)}`, C = `ed25519:${'6'.repeat(64)}`, UP = 'a0000000-0000-4000-8000-0000000000a1', TRANSIT = 'e0000000-0000-4000-8000-0000000000e1';
+  const relay = lendingMap([{ local: true, status: {
+    lent: [{ authorizationId: 'pkt-c', friend: C, agentId: '', title: '转给 C', role: 'transit', dir: 2 }],
+    borrowed: [{ providerId: UP, authorizationId: 'a-to-b', friend: A, agent: 'claude-sdk', title: 'A 的 Claude' }] } }]);
+  const down = fact({ providerId: TRANSIT, authorizationId: 'pkt-c', usage: { asked: 'm', input: 40, output: 4 } }), up = { ...down, providerId: UP, authorizationId: 'a-to-b' };
+  const body = buildLendingSyncBodies([down, up, down], relay, { now: NOW })['2026-12'];
+  assert.deepEqual([body.peers, body.peerRows], [[C], [[0, 0, 40, 4, 0, 0, 1]]], '上游那段不再算借自 A，下游只算一次');
+  conserved(body);
+});
+
+test('folding small models into other folds their peer detail with them: every row still equals the sum of its peers, down to a budget that holds nothing but other; below that the block is the plain summary marked budget', () => {
+  const trio = lendingMap([{ status: { lent: [], borrowed: [['a', PAL], ['b', LILY], ['c', NOEL]].map(([authorizationId, friend]) => ({ providerId: BORROWED, authorizationId, friend, agent: 'claude-sdk', title: authorizationId })) } }]);
+  const at = Date.UTC(2026, 11, 3);
+  const facts = Array.from({ length: 24 * 30 }, (_, i) => fact({ authorizationId: 'abc'[i % 3], startedAt: at + Math.floor(i / 30) * HOUR + 60_000, endedAt: at + Math.floor(i / 30) * HOUR + 61_000,
+    usage: { asked: `model-${String(i % 30).padStart(2, '0')}`, input: 1000 - (i % 30) * 10, output: 3, cacheRead: i % 30, cacheWrite: 1 } }));
+  const whole = buildLendingSyncBodies(facts, trio, { now: NOW });
+  assert.deepEqual(whole['2026-12'].peers, [PAL, LILY, NOEL]);
+  conserved(whole['2026-12']);
+  const seen = new Set();
+  for (const limit of [sizeOf(whole['2026-12']), 30_000, 20_000, 12_000, 8_000, 6_000, 4_000, 3_000, 2_500, 2_000, 1_700]) {
+    const parts = buildLendingSyncBodies(facts, trio, { now: NOW, maxBytes: limit });
+    assert.deepEqual(byHour(parts), byHour(whole), `${limit}：每个整点、角色的数不变`);
+    for (const [part, body] of Object.entries(parts)) {
+      assert.ok(sizeOf(body) <= limit, `${limit} ${part}`);
+      if (body.peers) { conserved(body, `${limit} ${part}`); seen.add(body.models.includes('other') ? 'other+peers' : 'peers'); assert.equal(body.peerDetailOmitted, undefined); } else {
+        assert.deepEqual([body.peerRows, body.peerDetailOmitted], [undefined, 'budget'], `${limit} ${part}`);
+        seen.add('budget');
+      }
+    }
+  }
+  assert.deepEqual([...seen].sort(), ['budget', 'other+peers', 'peers']);
+});
+
+test('a block whose peers cannot fit even as one other-only week falls back to the plain v1 rows marked budget (when the marker fits), without throwing; only a plain summary over budget still throws', () => {
+  const friends = Array.from({ length: 40 }, (_, i) => friendKey(i + 1));
+  const crowd = lendingMap([{ status: { lent: [], borrowed: friends.map((friend, i) => ({ providerId: BORROWED, authorizationId: `g${i}`, friend, agent: 'claude-sdk', title: `授权 ${i}` })) } }]);
+  const start = Date.UTC(2026, 11, 1);
+  const facts = friends.flatMap((_, i) => Array.from({ length: 48 }, (_, h) => fact({ authorizationId: `g${i}`, startedAt: start + h * HOUR + 60_000, endedAt: start + h * HOUR + 61_000, usage: { asked: 'm', input: 1 + i, output: 1 } })));
+  const whole = buildLendingSyncBodies(facts, crowd, { now: NOW })['2026-12'];
+  assert.equal(whole.peers.length, 40);
+  conserved(whole);
+  const limit = 12_000, parts = buildLendingSyncBodies(facts, crowd, { now: NOW, maxBytes: limit });
+  assert.deepEqual(Object.keys(parts), ['2026-12-w1'], '先拆月、半月，拆到周仍放不下');
+  const body = parts['2026-12-w1'];
+  assert.deepEqual([body.peers, body.peerRows, body.peerDetailOmitted], [undefined, undefined, 'budget']);
+  assert.deepEqual([body.v, body.models, body.rows, body.incomplete, body.normalized], [1, whole.models, whole.rows, false, true], '基础 v1 汇总一行不少');
+  assert.ok(sizeOf(body) <= limit);
+  // 基础汇总刚好放得下、再写一个标记就超：不写标记，也不报错。
+  const { peerDetailOmitted, ...plain } = body;
+  assert.deepEqual(buildLendingSyncBodies(facts, crowd, { now: NOW, maxBytes: sizeOf(plain) })['2026-12-w1'], plain);
+  assert.throws(() => buildLendingSyncBodies(facts, crowd, { now: NOW, maxBytes: sizeOf(plain) - 1 }), /预算/);
+});
+
+test('a block with a borrowed run whose direct peer cannot be pinned down (several providers\' links disagreeing, or an invalid key) keeps its full rows but drops peers and says unresolved; one friend behind several links, or a lone link, is confirmed', () => {
+  const link = (authorizationId, friend) => ({ providerId: BORROWED, authorizationId, friend, agent: 'claude-sdk', title: authorizationId });
+  const mapOf = (...borrowed) => lendingMap([{ status: { lent: [], borrowed } }]);
+  const build = (facts, linked, over = {}) => buildLendingSyncBodies(facts, linked, { now: NOW, ...over });
+  const stray = fact({ authorizationId: 'zzz' });   // 授权号对不上对照里的任何一条：只认到出借方运行时
+  const conflict = build([stray, fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', LILY)))['2026-12'];
+  assert.deepEqual([conflict.peers, conflict.peerRows, conflict.peerDetailOmitted], [undefined, undefined, 'unresolved']);
+  assert.deepEqual(conflict.rows, [[HOURS[0], 0, 0, 200, 40, 600, 10, 2]], '基础汇总完整：好友认得 candidates[0] 的那条，行照旧');
+  const same = build([stray, fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', PAL)))['2026-12'];
+  assert.deepEqual([same.peers, same.peerRows, same.peerDetailOmitted], [[PAL], [[0, 0, 200, 40, 600, 10, 2]], undefined], '几条授权指向同一位好友：确认');
+  const lone = build([stray], mapOf(link('a', PAL)))['2026-12'];
+  assert.deepEqual([lone.peers, lone.peerRows], [[PAL], [[0, 0, 100, 20, 300, 5, 1]]], '只有一条候选也算确认');
+  for (const friend of ['not-a-key', `ed25519:${'A'.repeat(64)}`, `ed25519:${'1'.repeat(63)}`]) {
+    const bad = build([fact()], mapOf(link('a', friend)))['2026-12'];
+    assert.deepEqual([bad.peers, bad.peerDetailOmitted, bad.rows.length], [undefined, 'unresolved', 1], friend);
+  }
+  // 「同一块」：十一月那块里有对不出对端的，十二月的块照常带对端。
+  const nov = Date.UTC(2026, 10, 20, 23, 30);
+  const split = build([fact({ authorizationId: 'zzz', startedAt: nov, endedAt: nov }), fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', LILY)));
+  assert.deepEqual([split['2026-11'].peerDetailOmitted, split['2026-11'].peers, split['2026-12'].peers, split['2026-12'].peerDetailOmitted], ['unresolved', undefined, [PAL], undefined]);
+  // 标记只在容纳得下时写。
+  const { peerDetailOmitted, ...plain } = conflict;
+  assert.deepEqual(build([stray, fact({ authorizationId: 'a' })], mapOf(link('a', PAL), link('b', LILY)), { maxBytes: sizeOf(plain) })['2026-12'], plain);
+});
+
+test('a run whose provider has candidate links pointing at different friends is not pinned to the first candidate: the body keeps the numbers under an empty friend, the page summary keeps it out of every friend and borrow cell but in the totals', () => {
+  const link = (authorizationId, friend) => ({ providerId: BORROWED, authorizationId, friend, agent: 'claude-sdk', title: authorizationId });
+  const mapOf = (...borrowed) => lendingMap([{ local: true, status: { lent: [], borrowed } }]);
+  const stray = fact({ authorizationId: null, usage: { asked: 'claude-opus-5-5', input: 50 } });   // 没有授权号、同一运行时两位不同好友的候选：认不出是 PAL 还是 LILY
+  const clear = fact({ authorizationId: 'a', usage: { asked: 'claude-opus-5-5', input: 7 } });
+  const body = lendingBody([stray, clear], mapOf(link('a', PAL), link('b', LILY)), { now: NOW });
+  assert.deepEqual(lineup(body).map(row => [row[0], row[1], row[2], row[4][0], row[4][4]]), [[0, '', `in:${BORROWED}:?`, 50, 1], [0, PAL, `in:${BORROWED}:a`, 7, 1]], '没确认的好友项是空串，不是候选里排第一的 PAL；数照留');
+  assert.ok(!JSON.stringify(body.friends).includes(LILY));
+  const summary = summarizeLending(lendingParts(body), window);
+  assert.deepEqual([...summary.friends.keys()], [PAL], '没确认的不成为一位好友');
+  assert.deepEqual([summary.totals.in.totalTokens, summary.totals.in.turns, summary.totals.in.friends], [57, 2, 1], '合计里数不丢，好友数只算确认出的');
+  assert.deepEqual(summary.byModel.get('claude-opus-5-5').map(cell => [cell.friend, cell.key]), [[PAL, `in:${BORROWED}:a`]], '借用格子里没有没确认的');
+  // 候选都指向同一位好友（几条授权）、只有一个候选，仍认得是那位；对照里的好友不是合法公钥的，也不当作好友。
+  const same = lendingBody([stray], mapOf(link('a', PAL), link('b', PAL)), { now: NOW });
+  assert.deepEqual(lineup(same).map(row => row[1]), [PAL]);
+  assert.deepEqual(lineup(lendingBody([stray], mapOf(link('a', PAL)), { now: NOW })).map(row => row[1]), [PAL]);
+  assert.deepEqual(lineup(lendingBody([clear], mapOf(link('a', 'not-a-key')), { now: NOW })).map(row => row[1]), ['']);
+  assert.deepEqual(summarizeLending(lendingParts(lendingBody([clear], mapOf(link('a', 'not-a-key')), { now: NOW })), window).friends.size, 0);
 });
 
 test('-free／:free 的型号：借用记录按基础型号记；回合仍记在请求型号上；缓存的旧记录读回时也按基础型号归并', () => {

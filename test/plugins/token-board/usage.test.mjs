@@ -835,15 +835,15 @@ test('coda/token-lending：id 规则同月块日归档，撤回留下的 {} 才�
 
 test('readLendingRecord：只认 v1、合 id 的月块；整点不在月份与分块里、型号序号越界、计数不合格的行丢掉，空汇总读成零行', () => {
   const body = { v: 1, models: ['opus', 'gpt'], incomplete: true, rows: [lendingRow(0), [Date.UTC(2026, 10, 20, 5), 2, 1, 1, 0, 0, 0, 1]] };
-  assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body }), { sourceId: 'dev', month: '2026-11', first: 1, last: 31, incomplete: true, rows: [
-    { start: Date.UTC(2026, 10, 20), role: 1, model: 'opus', input: 1, output: 2, cacheRead: 3, cacheWrite: 4, turns: 5 },
-    { start: Date.UTC(2026, 10, 20, 5), role: 2, model: 'gpt', input: 1, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1 }] });
+  assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body }), { sourceId: 'dev', month: '2026-11', first: 1, last: 31, incomplete: true, detail: 'legacy', rows: [
+    { start: Date.UTC(2026, 10, 20), role: 1, model: 'opus', input: 1, output: 2, cacheRead: 3, cacheWrite: 4, turns: 5, detail: 'legacy' },
+    { start: Date.UTC(2026, 10, 20, 5), role: 2, model: 'gpt', input: 1, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, detail: 'legacy' }] });
   const bad = { ...body, rows: [lendingRow(0.5), [Date.UTC(2026, 10, 20), 3, 0, 0, 0, 0, 0, 0], [Date.UTC(2026, 10, 20), 1, 2, 0, 0, 0, 0, 0], [Date.UTC(2026, 10, 20), 1, 0, 0, 0, 0, -1, 0], [Date.UTC(2026, 10, 20), 1, 0, 0, 0], [Date.UTC(2026, 9, 31, 23), 1, 0, 0, 0, 0, 0, 1], lendingRow(0)] };
   assert.equal(readLendingRecord({ id: 'dev/2026-11', body: bad }).rows.length, 1);
   assert.equal(readLendingRecord({ id: 'dev/2026-11-2', body: { ...body, rows: [lendingRow(0)] } }).rows.length, 1, '20 日在 16–31 日的后半月里');
   assert.equal(readLendingRecord({ id: 'dev/2026-11-1', body: { ...body, rows: [lendingRow(0)] } }), null, '前半月里没有这一行：一行都不合格，整条丢掉');
   assert.equal(readLendingRecord({ id: 'dev/2026-11-w3', body: { ...body, rows: [lendingRow(0)] } }).rows.length, 1);
-  assert.deepEqual(readLendingRecord({ id: 'dev/2026-12', body: { v: 1, models: [], rows: [], incomplete: false } }), { sourceId: 'dev', month: '2026-12', first: 1, last: 31, rows: [], incomplete: false });
+  assert.deepEqual(readLendingRecord({ id: 'dev/2026-12', body: { v: 1, models: [], rows: [], incomplete: false } }), { sourceId: 'dev', month: '2026-12', first: 1, last: 31, rows: [], detail: 'legacy', incomplete: false });
   for (const record of [{ id: 'dev/2026-11', body: {} }, { id: 'dev/2026-11', body: { ...body, v: 2 } }, { id: 'dev', body }, { id: 'dev/2026-11', body: { ...body, models: [1] } }, { id: 'dev/2026-11', body: { ...body, rows: 1 } }, null]) {
     assert.equal(readLendingRecord(record), null);
   }
@@ -859,6 +859,72 @@ test('readLendingRecord：缺必需字段（incomplete 不是布尔）、rows �
   for (const rows of [[[at, 3, 0, 1, 0, 0, 0, 1]], [[at, 1, 0, 1]], [[at, 1, 5, 1, 0, 0, 0, 1]], [[at, 1, 0, 1, 0, 0, 0, -1]], ['x']]) assert.equal(readLendingRecord({ id: 'dev/2026-11', body: { ...valid, rows } }), null, JSON.stringify(rows));
   assert.equal(readLendingRecord({ id: 'dev/2026-11', body: { ...valid, rows: [[at, 3, 0, 1, 0, 0, 0, 1], ...valid.rows] } }).rows.length, 1, '还有合格的行：只丢坏的那行');
   assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body: { v: 1, models: [], rows: [], incomplete: true } }).rows, []);
+});
+
+// ——— coda/token-lending 的直接对端扩展 ———
+
+const PEER_A = `ed25519:${'a'.repeat(64)}`, PEER_B = `ed25519:${'b'.repeat(64)}`;
+const peerAt = Date.UTC(2026, 10, 20, 3);
+const peerBase = { v: 1, models: ['opus', 'gpt'], incomplete: false, normalized: true, rows: [[peerAt, 0, 0, 30, 6, 9, 3, 4], [peerAt, 1, 1, 5, 0, 0, 0, 1]] };
+const peerFull = { ...peerBase, peers: [PEER_A, PEER_B], peerRows: [[0, 0, 10, 2, 3, 1, 1], [0, 1, 20, 4, 6, 2, 3], [1, 1, 5, 0, 0, 0, 1]] };
+const readPeers = body => readLendingRecord({ id: 'dev/2026-11', body });
+const peerCounts = (peer, input, output, cacheRead, cacheWrite, turns) => ({ peer, input, output, cacheRead, cacheWrite, turns });
+
+test('readLendingRecord 对端扩展：合格的 peers 与 peerRows 挂在各自的基础行上，状态 full；基础行与旧版读到的一模一样', () => {
+  const read = readPeers(peerFull);
+  assert.equal(read.detail, 'full');
+  assert.deepEqual(read.rows.map(({ peers, detail, ...row }) => [detail, peers, row]), [
+    ['full', [peerCounts(PEER_A, 10, 2, 3, 1, 1), peerCounts(PEER_B, 20, 4, 6, 2, 3)], { start: peerAt, role: 0, model: 'opus', input: 30, output: 6, cacheRead: 9, cacheWrite: 3, turns: 4 }],
+    ['full', [peerCounts(PEER_B, 5, 0, 0, 0, 1)], { start: peerAt, role: 1, model: 'gpt', input: 5, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1 }],
+  ]);
+  assert.deepEqual(read.rows.map(({ peers, detail, ...row }) => row), readPeers(peerBase).rows.map(({ detail, ...row }) => row), '扩展字段不改基础汇总');
+  assert.equal(readPeers({ ...peerBase, rows: [[peerAt, 0, 0, 0, 0, 0, 0, 0]], peers: [], peerRows: [] }).rows[0].detail, 'full', '全 0 的行没有对端分项也守恒');
+  assert.deepEqual(readPeers({ ...peerBase, rows: [], peers: [], peerRows: [] }), { sourceId: 'dev', month: '2026-11', first: 1, last: 31, rows: [], detail: 'full', incomplete: false }, '真实的零：新版明确说了没有对端');
+});
+
+test('readLendingRecord 对端扩展：没有这三项是旧版（legacy）；peerDetailOmitted 只认 budget 与 unresolved，且不能和 peers、peerRows 并存', () => {
+  assert.equal(readPeers(peerBase).detail, 'legacy');
+  assert.ok(readPeers(peerBase).rows.every(row => row.detail === 'legacy' && !('peers' in row)));
+  for (const omitted of ['budget', 'unresolved']) {
+    const read = readPeers({ ...peerBase, peerDetailOmitted: omitted });
+    assert.deepEqual([read.detail, read.rows.map(row => row.detail), read.rows.length], [omitted, [omitted, omitted], 2]);
+  }
+  for (const body of [{ ...peerBase, peerDetailOmitted: 'other' }, { ...peerBase, peerDetailOmitted: true }, { ...peerFull, peerDetailOmitted: 'budget' }, { ...peerBase, peers: [PEER_A], peerDetailOmitted: 'budget' }]) {
+    assert.equal(readPeers(body).detail, 'invalid', JSON.stringify(body).slice(0, 80));
+  }
+});
+
+test('readLendingRecord 对端扩展：任何一条不合格，整块明细降级为 invalid，基础汇总一行不丢', () => {
+  const baseRows = readPeers(peerBase).rows.map(({ detail, ...row }) => row);
+  const bad = {
+    'peers 不是数组': { ...peerFull, peers: 'x' },
+    'peers 里有重复': { ...peerFull, peers: [PEER_A, PEER_A] },
+    'peers 不是公钥': { ...peerFull, peers: [PEER_A, 'ed25519:xyz'] },
+    'peers 的公钥有大写': { ...peerFull, peers: [PEER_A, `ed25519:${'B'.repeat(64)}`] },
+    '只有 peers': { ...peerBase, peers: [PEER_A] },
+    '只有 peerRows': { ...peerBase, peerRows: [] },
+    'peerRows 不是数组': { ...peerFull, peerRows: {} },
+    'peerRows 项不是 7 个': { ...peerFull, peerRows: [[0, 0, 10, 2, 3, 1], ...peerFull.peerRows.slice(1)] },
+    'peerRows 有负数': { ...peerFull, peerRows: [[0, 0, -10, 2, 3, 1, 1], ...peerFull.peerRows.slice(1)] },
+    'peerRows 有小数': { ...peerFull, peerRows: [[0, 0, 10.5, 2, 3, 1, 1], ...peerFull.peerRows.slice(1)] },
+    'peerRows 不是数组项': { ...peerFull, peerRows: ['x'] },
+    '行序号越界': { ...peerFull, peerRows: [...peerFull.peerRows, [2, 0, 0, 0, 0, 0, 0]] },
+    '对端序号越界': { ...peerFull, peerRows: [...peerFull.peerRows.slice(0, 2), [1, 2, 5, 0, 0, 0, 1]] },
+    '（行序号, 对端序号）重复': { ...peerFull, peerRows: [[0, 0, 10, 2, 3, 1, 1], [0, 0, 20, 4, 6, 2, 3], peerFull.peerRows[2]] },
+    '某行的和对不上基础行（少了一项）': { ...peerFull, peerRows: peerFull.peerRows.slice(0, 2) },
+    '某行的和对不上基础行（回合差一）': { ...peerFull, peerRows: [[0, 0, 10, 2, 3, 1, 1], [0, 1, 20, 4, 6, 2, 4], peerFull.peerRows[2]] },
+    '基础行有计数而没有任何对端分项': { ...peerBase, peers: [], peerRows: [] },
+    '空 rows 却带着 peerRows': { ...peerBase, rows: [], peers: [PEER_A], peerRows: [[0, 0, 1, 0, 0, 0, 1]] },
+  };
+  for (const [label, body] of Object.entries(bad)) {
+    const read = readPeers(body);
+    assert.equal(read.detail, 'invalid', label);
+    assert.deepEqual(read.rows.map(({ detail, ...row }) => [detail, row]), baseRows.map(row => ['invalid', row]).slice(0, body.rows ? body.rows.length : 2), label);
+  }
+  // 行序号指向的是被丢掉的坏行（原下标 0），也算不合格；合格行的下标按原 rows 数。
+  const dropped = { ...peerBase, rows: [[peerAt, 3, 0, 1, 0, 0, 0, 1], ...peerBase.rows], peers: [PEER_A, PEER_B], peerRows: [[0, 0, 1, 0, 0, 0, 1], [1, 0, 30, 6, 9, 3, 4], [2, 1, 5, 0, 0, 0, 1]] };
+  assert.equal(readPeers(dropped).detail, 'invalid');
+  assert.equal(readPeers({ ...dropped, peerRows: [[1, 0, 10, 2, 3, 1, 1], [1, 1, 20, 4, 6, 2, 3], [2, 1, 5, 0, 0, 0, 1]] }).detail, 'full', '合格行的序号是它在原 rows 里的下标');
 });
 
 test('canonicalModelName：精确别名最先；只剥一次白名单后缀 -free／:free（大小写不敏感），剥完再查别名；别的后缀、边界与非字符串不动', () => {
