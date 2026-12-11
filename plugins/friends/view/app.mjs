@@ -452,25 +452,31 @@ let friends = [], titles = new Map();
 // 某台回到在线、会话授出或撤销的写结案时（详情开没开都一样）重读那台，详情读会话时顺带读到的也记进来。和 TA 已没有好友连接（如在网关上移除了最后一条）
 // 而授权还在的，好友列表据此留一条「无好友连接」的身份，点进详情照样能看、能直撤持有机上的正本，撤清了才从列表消失。
 // 每台只认最后发出的那次读（单独读的与详情顺带读的共用一个代次），晚到的旧读数不覆盖新的。
-const liveGrants = new Map(), liveReads = new Map();
+// 读失败的（单独读的与详情顺带读的一样）记在 liveErrors（成员 ID → 原因）：首页写明哪台没查清、给「重读」，读成了才拿掉，不把读不到当成那台没有授权。
+const liveGrants = new Map(), liveReads = new Map(), liveErrors = new Map();
 const liveOf = grants => grants.filter(g => g.state === 'active' && g.subject?.kind === 'rootAuthor');
-// 发起一次读：给回收这次读数的函数（不是最新那次就不收），收下后给回有没有变。
+// 发起一次读：给回收这次结果的函数（读到的授权，或读失败的错误；不是最新那次就不收），收下后给回有没有变。
 function liveRead(id) {
   const gen = (liveReads.get(id) ?? 0) + 1;
   liveReads.set(id, gen);
-  return grants => {
+  return (grants, error) => {
     if (liveReads.get(id) !== gen) return false;
-    const changed = JSON.stringify(liveGrants.get(id) ?? []) !== JSON.stringify(grants);
-    liveGrants.set(id, grants);
-    return changed;
+    if (error) { const changed = liveErrors.get(id) !== error.message; liveErrors.set(id, error.message); return changed; }
+    const live = liveOf(grants), changed = JSON.stringify(liveGrants.get(id) ?? []) !== JSON.stringify(live), cleared = liveErrors.delete(id);
+    liveGrants.set(id, live);
+    return changed || cleared;
   };
 }
 function readLiveGrants(ids = members.filter(m => !m.offline).map(m => m.id)) {
   for (const id of ids) {
     const take = liveRead(id);
-    sessions.activeGrants(coda, id).then(grants => { if (take(liveOf(grants))) draw(); }, () => {});
+    sessions.activeGrants(coda, id).then(grants => { if (take(grants)) draw(); }, error => { if (take(null, error)) draw(); });
   }
 }
+// 首页：有效会话授权没读到的各台，写明哪台没查清（只剩授权、没有好友连接的身份可能没列出），原地重读。
+const liveNotes = () => [...liveErrors].map(([id, message]) => h('div', { class: 'warn-box', role: 'alert' },
+  h('p', {}, `没查清 ${machineName(id)} 上的会话授权（${message}）：授给已没有好友连接的人、仍可撤销的会话可能没列出`),
+  h('div', { class: 'actions' }, h('button', { class: 'btn quiet small', type: 'button', 'data-focus-id': `live-retry:${id}`, onclick: () => readLiveGrants([id]) }, '重读'))));
 const heldOnly = root => ({ key: `person:${root}`, identityKind: 'person', rootAuthor: root, memberId: null, title: shortAuthor(root), connections: [], online: false, removal: [], heldOnly: true });
 function readFriends() {
   titles = memberTitles(members);
@@ -588,8 +594,8 @@ function readResources(names = [...Object.keys(READS), 'sessions'], { poll = fal
   // 已确认发过通知的网关只按这次读回、仍是当前详情且代次没过期的那几台更新：已关的旧详情或过期的读晚到，不拿它（或旧详情存着的旧列表）抹掉新确认的。
   if (names.includes('sessions')) {
     const gens = new Map(members.map(m => [m.id, nextGen(d, m.id, 'sessions')])), takes = new Map(members.map(m => [m.id, liveRead(m.id)]));
-    // 首页的有效授权：每台授权簿一读到就收（按代次）、有变化就重画，不等别台网关的 sessions.list；详情照旧等这一轮读齐。
-    sessions.list(members, ask, coda, (id, grants) => { if (takes.get(id)(liveOf(grants))) draw(); }).then(reads => {
+    // 首页的有效授权：每台授权簿一读到（或读失败）就收（按代次，与首页单独读同一份处理）、有变化就重画，不等别台网关的 sessions.list；详情照旧等这一轮读齐。
+    sessions.list(members, ask, coda, (id, grants, error) => { if (takes.get(id)(grants, error)) draw(); }).then(reads => {
       const fresh = Object.fromEntries(Object.entries(reads).filter(([id]) => current(d, id, 'sessions', gens.get(id))));
       for (const [id, value] of Object.entries(fresh)) Object.assign(d.reads[id] ??= {}, value);
       trackNotices(noticeGateways, members, fresh);
@@ -608,7 +614,8 @@ function refreshShared(m, targets) {
 // 借入目标是不是这位好友的：按接入的通道（或好友公钥、机器钥匙）对到条目。
 const ownsBorrowed = (f, m, t) => f.connections.some(c => c.memberId === m.id && (c.node === t.channel || (friendAuthor(f) && t.friend === friendAuthor(f)) || (c.peerMachine && c.peerMachine === t.friend)));
 
-// 这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`）：只记授出落盘时网关都离线或都没发出去的，补发成了就拿掉；
+// 这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`）：只记授出落盘时没有可用网关或各台都明确拒发的（announcedBy 为 null），
+// 回执超时、网络出错（结果未知，undefined）的不记，补发成了或补发结果未知就拿掉；
 // 投影据此标「发现同步待补」，网关离线、列表读不全时也不当成已同步。补发没成不往里记：原来确认不了的仍是「发现同步未确认」，错误另写在那一行上。
 const unannounced = new Set();
 const noticeKey = grant => `${grant.resource.holder}\u0000${grant.grantId}`;
@@ -743,8 +750,9 @@ async function revokeRow(d, f, row) {
 async function announceRow(d, f, row) {
   state.menu = null;
   d.rowErrors.delete(row.key);
-  if (await sessions.announce({ members, friend: f, grant: row.raw, title: row.resource.name }, ask)) unannounced.delete(noticeKey(row.raw));
-  else d.rowErrors.set(row.key, '没有补发出去：TA 所在的网关此刻都连不上或都没发出去');
+  const by = await sessions.announce({ members, friend: f, grant: row.raw, title: row.resource.name }, ask);
+  if (by !== null) unannounced.delete(noticeKey(row.raw));
+  if (!by) d.rowErrors.set(row.key, by === null ? '没有补发出去：TA 所在的网关此刻都连不上或都没发出去' : '补发没有收到回执：确认不了是否已发出');
   readResources(['sessions']);
   draw();
 }
@@ -928,9 +936,12 @@ function drawResources(d, f) {
     const rows = rowsByType.filter(one => one.type === type).map(one => resourceRow(d, f, one.row));
     if (!rows.length && d.filter === 'all') return null;
     return h('div', { class: 'res-group' }, h('h4', { class: 'sub-head' }, GROUP_TITLE[dir][type], h('span', { class: 'count' }, String(rows.length))),
-      h('ul', { class: 'glist' }, rows.length ? rows : emptyRow(dir === 'out' ? `还没有授给 TA 的${TYPE_TEXT[type]}` : `TA 还没有授给你${TYPE_TEXT[type]}`)));
+      h('ul', { class: 'glist' }, rows.length ? rows : emptyRow(type === 'session' && truncated ? '部分会话授权未读全，列不出来不等于没有'
+        : dir === 'out' ? `还没有授给 TA 的${TYPE_TEXT[type]}` : `TA 还没有授给你${TYPE_TEXT[type]}`)));
   });
-  const mineRows = rowsOf(mine), loading = !Object.keys(d.reads).length;
+  const mineRows = rowsOf(mine), loading = !Object.keys(d.reads).length, empty = !mineRows.length && !legacy.some(g => rowsOf(g).length) && d.filter === 'all';
+  // 会话授权没读全（有电脑的列表被截断，或读不出它的机器钥匙）：不说成确实没有；整页没有可列的就在列表处说明，否则在列表下面说明。
+  const unread = truncated ? h('p', { class: 'hint' }, '部分会话授权未读全（有电脑的会话授权列表被截断，或读不出它的机器钥匙），列出的可能不全，不等于没有。') : null;
   const canGrant = f.connections.some(c => c.status === 'bound');
   fill(detail.res,
     h('div', { class: 'segs', role: 'tablist', 'aria-label': '方向' }, DIRS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: dir === id ? 'on' : '', 'aria-selected': String(dir === id), 'data-focus-id': `dir:${id}`,
@@ -940,11 +951,11 @@ function drawResources(d, f) {
     dir === 'out' ? h('div', { class: 'line' }, h('span', { class: 'spacer' }), h('button', { class: 'btn small', type: 'button', disabled: !canGrant, 'aria-label': '授予资源', 'data-focus-id': 'grant',
       onclick: e => shareForm.open({ friend: f, type: d.filter === 'all' ? null : d.filter, trigger: e?.currentTarget }) }, '授予…')) : null,
     problems.length ? h('div', { class: 'note-box' }, problems.map(p => h('p', { class: 'g-sub error' }, `${machineName(p.holder ?? p.memberId)}：读不到${SOURCE_TEXT[p.source] ?? ''}：${p.message || p.code}；那台上的此刻显示不出来，不等于没有`))) : null,
-    loading ? h('p', { class: 'empty' }, '正在读取…') : !mineRows.length && !legacy.some(g => rowsOf(g).length) && d.filter === 'all'
-      ? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : 'TA 还没有授给你东西')) : block(mineRows),
+    loading ? h('p', { class: 'empty' }, '正在读取…') : empty
+      ? unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : 'TA 还没有授给你东西')) : block(mineRows),
     legacy.map(group => (rowsOf(group).length ? h('div', { class: 'legacy' }, h('h4', { class: 'sub-head' }, `单机旧授权 · 在 ${machineName(group.key.split(':a:')[0])} 上`),
       h('p', { class: 'g-sub' }, '这些按单台机器签发，没有经过个人证书，不并入个人好友。'), block(rowsOf(group))) : null)),
-    truncated ? h('p', { class: 'hint' }, '会话授权太多，只列出了一部分（truncated）。') : null,
+    empty ? null : unread,
     h('details', { class: 'ops', open: d.opsOpen, ontoggle: e => {
       if (e.target.open === d.opsOpen) return;
       d.opsOpen = e.target.open;
@@ -1368,7 +1379,7 @@ function removalBlock(m) {
 // 原因按（好友键, 行键）记进 writeErrors，不让待确认标记悄悄消失；这一行再有新的写在途就先拿掉旧原因。
 const writes = createWrites({ ask, members, onChange: entry => {
   const { rowKey } = entry.meta, { state: phase, operation, error, friendKey, outcome } = entry.pending;
-  // 跨机会话授权落盘了、发现通知没发出去（announcedBy 为 null）：记下，投影据此标待补。
+  // 跨机会话授权落盘了、发现通知确实没发出去（announcedBy 为 null）：记下，投影据此标待补；结果未知（undefined）的不记，读全各台通知列表才定。
   if (phase === 'done' && operation === 'sessions.grant' && outcome?.announcedBy === null) unannounced.add(noticeKey(outcome));
   // 跨机会话撤销确认生效（持有机直接答了，或查回确认）：同一处收尾，请发过通知、此刻在线的网关尽力撤回。哪些网关发过按（持有机, 授权号）取此刻
   // 最新确认的（noticeGateways，含撤销待确认期间才上线、读到的），并上提交时那一行记着的。
@@ -1431,7 +1442,7 @@ function friendsSection(loaded) {
   return h('section', {},
     h('h2', { class: 'sec', tabindex: '-1', 'data-focus-id': 'friends' }, '好友', h('span', { class: 'count', hidden: !friends.length }, String(friends.length)), single ? netButton(single) : null),
     friends.length ? h('ul', { class: 'friends' }, friends.map(friendTile)) : h('p', { class: 'empty' }, '还没有好友。点上方「添加好友」，粘贴对方发来的邀请即可。'),
-    single ? removalBlock(single) : null);
+    liveNotes(), single ? removalBlock(single) : null);
 }
 // 一台电脑上的好友按条目合起来（身份卡的好友数、待互认、冲突按人数算）。
 const mergeRows = m => friends.filter(f => f.connections.some(c => c.memberId === m.id))

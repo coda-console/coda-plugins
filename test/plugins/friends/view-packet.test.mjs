@@ -706,6 +706,28 @@ test('focus stays on the same option across the redraw of 份数, the tabs and �
   trigger('发新红包');
 });
 
+test('focus stays on the Agent source chosen from the keyboard: after the pick redraws the list, update runs and the estimate lands, the focused button is in the document and is that same source option', async t => {
+  const pending = [];
+  const { page, dialog } = await packetForm(t, { 'packets.estimate': () => new Promise(resolve => pending.push(resolve)) });
+  const option = pickOf(page, dialog, `native:${AGENT}`);
+  option.focus();
+  option.fire('click');
+  const same = () => {
+    const now = document.activeElement;
+    assert.ok(now.isConnected, 'focus is in the document');
+    assert.equal(now, pickOf(page, dialog, `native:${AGENT}`), 'on the option as drawn now');
+    assert.deepEqual([now.attrs['data-focus-id'], now.attrs['aria-selected']], [`pick:native:${AGENT}`, 'true']);
+  };
+  same();
+  await flush();
+  const drawn = document.activeElement;
+  pending[0]({ estimatedRemainingMicroUsd: 20_000_000, ceilingUsd: 30, hint: '按近 2 周估算约 $20.00（仅供参考）' });
+  await flush();
+  assert.ok(dialog.textContent.includes('按近 2 周估算约 $20.00'), 'the estimate landed');
+  same();
+  assert.equal(document.activeElement, drawn, 'the list is not rebuilt when the frozen state did not change');
+});
+
 test('the actual total is told as raised or lowered against the typed amount: $2.00 for 3 is $2.01 (raised), $1.00 for 3 is $0.99 (lowered), an even split says nothing', async t => {
   const { dialog, choose, shares, set } = await packetForm(t);
   choose(`native:${AGENT}`);

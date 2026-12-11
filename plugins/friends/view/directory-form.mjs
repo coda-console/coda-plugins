@@ -27,12 +27,13 @@ export function dirProblems(dirs) {
     else if (!path.startsWith('/')) rows.set(i, '要填目标机上的绝对路径，以 / 开头');
     else if (new TextEncoder().encode(path).length > MAX_PATH_BYTES) rows.set(i, `路径太长（至多 ${MAX_PATH_BYTES} 字节）`);
   });
-  const flat = dirs.map(dir => normalPath(dir.path));
+  // 重叠两两比较：只跳过路径本身写不对的行；参与重叠的每一行都标出（已标过的留着先标的那条）。
+  const flat = dirs.map(dir => normalPath(dir.path)), malformed = new Set(rows.keys());
   for (let i = 0; i < dirs.length; i++) {
     for (let j = i + 1; j < dirs.length; j++) {
-      if (rows.has(i) || rows.has(j) || !(within(flat[i], flat[j]) || within(flat[j], flat[i]))) continue;
-      rows.set(i, `与第 ${j + 1} 行（${dirs[j].path}）重叠：${OVERLAP}`);
-      rows.set(j, `与第 ${i + 1} 行（${dirs[i].path}）重叠：${OVERLAP}`);
+      if (malformed.has(i) || malformed.has(j) || !(within(flat[i], flat[j]) || within(flat[j], flat[i]))) continue;
+      if (!rows.has(i)) rows.set(i, `与第 ${j + 1} 行（${dirs[j].path}）重叠：${OVERLAP}`);
+      if (!rows.has(j)) rows.set(j, `与第 ${i + 1} 行（${dirs[i].path}）重叠：${OVERLAP}`);
     }
   }
   if (!form && dirs.length && !dirs.some(dir => dir.access === 'rw')) form = '至少要有一个「读写」的目录';

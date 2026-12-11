@@ -2,8 +2,8 @@
 // - v2（新授出的一律走它）：授权正本在持有会话的那台 A 的 coda/resource-grant@1（记录 ID 就是 A 的机器 ID，A 不必装好友插件）。
 //   机主在页面里直接对 A 调 issue、revoke（调用 id 就是 requestId），查 list、lookup-request；只授给经个人证书认证的好友（rootAuthor），
 //   裸机器绑定的一律拒绝。同一（持有机, 会话, 好友根身份）的授出排成一条队，先查 A 上现有的有效授权，有就复用它（缺通知才补发），不签第二份。
-//   A 落盘后再经一台己方在线的好友网关 B 发发现通知（sessions.announce）：B 离线或没发出去不影响 A 上已生效的授权（`announcedBy` 为 null），
-//   列表按各台的 `announced` 标出发现同步待补。撤销只发给 A，A 确认就生效（网关全离线也行），之后尽力让发过通知的各台在线网关逐台撤回它。
+//   A 落盘后再经一台己方在线的好友网关 B 发发现通知（sessions.announce）：B 离线或没发出去不影响 A 上已生效的授权（确实没发 `announcedBy` 为 null，
+//   回执超时、网络出错而发没发出去不知道为 undefined），列表按各台的 `announced` 标出发现同步待补或未确认。撤销只发给 A，A 确认就生效（网关全离线也行），之后尽力让发过通知的各台在线网关逐台撤回它。
 //   A 上的授权簿是每份授权各一条（A 对同一会话、同一好友原子地复用已有的有效授权时，issue 给回的就是那份的授权号），这里不按会话折叠。
 //   收到的 v2 按（签发人根身份, 授权号）聚合，经在线的接收网关打开 `coda://shared-sessions/<授权号>?author=<签发人根身份>&holder=<A>&kind=<种类>&session=<会话>`。
 // - v1（历史单机共享）：持有会话的那台单机签发、撤销与查回（sessions.*），收到的由接收它的那台打开 `coda://shared-sessions/<id>?author=<签发机>`。
@@ -58,12 +58,13 @@ async function sessionGrants(coda, holder, filter = {}) {
  * 各台的授出与收到，直接作 resource-model 的 `reads`：装了好友插件的问 sessions.list（原样，含 `truncated`、`announced`），
  * 每台在线的（含没装好友插件的持有机）读它 coda/resource-grant@1 上的会话授权（`resourceGrants: { grants, titles }`），离线的标持有机离线。
  * 有授权没带会话标题（`display.resourceTitle`）的，从空间目录里那台自己的会话记录补标题（`titles`，键 `种类\u0000会话 ID`）；目录读不到就不补。
- * 每台的授权簿一读到就 `onHolderGrants(持有机 ID, 它的会话授权)`，不等别台的 sessions.list 与标题。
+ * 每台的授权簿一读到（或读失败）就 `onHolderGrants(持有机 ID, 它的会话授权, 读失败的错误)`（读到时没有错误，读失败时授权为 null），不等别台的 sessions.list 与标题；离线没读的不回调。
  */
 export async function list(members, ask, coda, onHolderGrants = () => {}) {
   const [reads, books] = await Promise.all([each(members, ask, 'sessions.list', 'sessions'), Promise.all(members.map(async member => {
     if (member.offline) return [member.id, { error: Object.assign(new Error('持有机离线'), { code: 'holder_offline' }) }];
-    try { const grants = await sessionGrants(coda, member.id); onHolderGrants(member.id, grants); return [member.id, { grants }]; } catch (error) { return [member.id, { error }]; }
+    try { const grants = await sessionGrants(coda, member.id); onHolderGrants(member.id, grants); return [member.id, { grants }]; }
+    catch (error) { onHolderGrants(member.id, null, error); return [member.id, { error }]; }
   }))]);
   const kinds = [...new Set(books.flatMap(([, book]) => (book.grants ?? []).filter(grant => !grant.display?.resourceTitle).map(grant => grant.resource.kind)))];
   const entries = (await Promise.all(kinds.map(kind => coda.list(kind).then(list => list.map(entry => ({ ...entry, kind })), () => [])))).flat();
@@ -145,26 +146,28 @@ async function announcedOn(members, ask, grant) {
 }
 
 /**
- * 经己方一台在线网关发 v2 发现通知：按 selectGatewayChannel 排好的（在线、个人证书）通道所在的各台依次试，
- * 发出去的那台给回它的 ID，一台都没发出去给 null（授权照样已在持有机生效）。`grant` 是持有机给的授权。
+ * 经己方一台在线网关发 v2 发现通知：按 selectGatewayChannel 排好的（在线、个人证书）通道所在的各台依次试，发出去的那台给回它的 ID。
+ * 一台都没发出去（授权照样已在持有机生效）：没有可用网关、或试过的各台都明确拒发（`refused`，effects none）给 null（确实没发）；
+ * 有一台没收到回执（超时、网络错误，发没发出去不知道）给 undefined（结果未知）。`grant` 是持有机给的授权。
  */
 export async function announce({ members, friend, grant, title }, ask) {
   const { channel, fallbacks } = selectGatewayChannel(friend);
+  let unknown = false;
   for (const one of channel ? [channel, ...fallbacks] : []) {
     const gateway = memberById(members, one.memberId);
     try {
       await ask(gateway, 'sessions.announce', { grantId: grant.grantId, holder: grant.resource.holder, friend: grant.subject.key,
         target: { kind: grant.resource.kind, id: grant.resource.id, title: title || grant.resource.id } });
       return gateway.id;
-    } catch { /* 下一台 */ }
+    } catch (error) { if (!error.refused) unknown = true; }
   }
-  return null;
+  return unknown ? undefined : null;
 }
 
 /**
  * 授出（v2）：在持有机 `member`（或其 ID，此时给 `members`）的 coda/resource-grant@1 上 issue，再发现通知；`friend` 须是全空间个人好友。
  * 同一（持有机, 会话, 好友根身份）串行：A 上已有这份有效授权就复用它（`reused: true`，在线网关都没发过通知才补发），不再签第二份。
- * 给回持有机的授权，另带发通知的网关 `announcedBy`（没发出去为 null）。读不到 A 上的现状时什么也没写，按拒绝给出。
+ * 给回持有机的授权，另带发通知的网关 `announcedBy`（确实没发出去为 null，结果未知为 undefined，见 announce）。读不到 A 上的现状时什么也没写，按拒绝给出。
  */
 export async function grant({ member, members = [], friend, target, requestId }, ask, coda) {
   const at = memberOf(members, member);

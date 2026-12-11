@@ -149,6 +149,18 @@ test('recovery: inside the window only the same path and requestId may be rewrit
   assert.deepEqual(rowsOf(model, `person:${PAL}`).out.exec.map(r => [r.status, r.originNote, r.actions]), [['pending', '结果待确认', ['lookup']], ['unconfirmed', '结果无法确认', []]]);
 });
 
+test('recovery: a retry the writing end answers request_expired (effects none) is not a refusal — the first send may have landed: it stays pending with its requestId, stops rewriting even inside the window, and only looks up', () => {
+  const start = 1_000_000;
+  const pending = startPendingRequest({ requestId: 'r-1', operation: 'grants.grant', member: 'mac-b', input: { friend: PAL }, type: 'exec', friendKey: `person:${PAL}` }, start);
+  const expired = reconcilePendingRequest(pending, { kind: 'write', error: Object.assign(new Error('请求号 r-1 已超出重试窗口'), { code: 'request_expired', effects: 'none', refused: true }) });
+  assert.deepEqual([expired.state, expired.requestId, expired.expired], ['pending', 'r-1', true]);
+  assert.equal(nextRecoveryStep(expired, start + 1), 'lookup', 'no more rewrites, even inside the window');
+  const found = reconcilePendingRequest(expired, { kind: 'lookup', result: { status: 'found', operation: 'grants.grant', outcome: { grant: 'g-9' } } });
+  assert.deepEqual([found.state, found.outcome], ['done', { grant: 'g-9' }]);
+  assert.equal(reconcilePendingRequest(expired, { kind: 'lookup', result: { status: 'not-found' } }).state, 'unconfirmed');
+  assert.equal(reconcilePendingRequest(expired, { kind: 'lookup', error: new Error('离线') }).state, 'pending');
+});
+
 test('a remote exec grant that lapsed because this machine\'s key or the friend\'s identity changed is not shown as active and cannot be re-scoped; an expired packet grant is expired, not revoked, even with a revokedAt', () => {
   const { members, friends } = space();
   const model = projectResources({ members, friends, reads: { 'mac-b': {

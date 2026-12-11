@@ -5,6 +5,7 @@
 // （lib/view-members.mjs 的 spaceFriends）：按接入那条授权的成员机与通道归入对应好友，归不进去的按那台机器单独成条，绝不跨机并入个人好友。
 // 另有带 requestId 的写的恢复状态机：结果不明的写在重试窗口内只许按原路径、原 requestId 自动重写；查回（*.lookup）不看窗口，
 // found → 终态，not-found → unconfirmed（结果无法确认，停止自动重发），传输或离线错误 → 仍是 pending（结果待确认，留着原 requestId 再查）。
+// 重写到正本时已超窗（request_expired）不是拒绝：首发可能早已落盘，停止重写、留着原 requestId 只读查回。
 import { shortAuthor } from 'coda-view://lib/v1/accord.js';
 import { REQUEST_WINDOW_MS } from '../lib/request-log.mjs';
 
@@ -193,7 +194,7 @@ function sessionIn(member, grant, friends) {
  * 各项是那台对应读操作的原样回答（`resourceGrants` 是它 coda/resource-grant@1 上的会话授权 `{ grants, titles }`，`titles` 是它自己的会话记录标题，
  * 键 `种类\u0000会话 ID`），读失败的给 Error 或 `{ error }`，没读的省略。`requests`：startPendingRequest 起的、还没落到终态的写（显示为占位行）。
  * `unsettled`：撤销还没结案的那几行（页面提交撤销时记下的行）：这次没投出同键的行（持有机离线、读不到）就照原样补上，「撤销待确认」与查回不随读取失败消失。
- * `unannounced`：这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`），网关离线、列表读不全时也按确实没发标出。
+ * `unannounced`：这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`，回执丢了、结果未知的不在内），网关离线、列表读不全时也按确实没发标出。
  * `noticeGateways`：已确认发过各份发现通知的网关（见 trackNotices，页面跨刷新留着的），不给就按这次的 `reads` 算。
  * 返回 `{ friends: [{ key, friend, out: { session, agent, exec }, in: { session, agent, exec } }], issuances, problems, truncated }`：
  * Agent 行按 `{ holder, grant }` 跨机去重；红包已领的授权与 Agent 行按 grantId 去重，红包本身（发放记录）在 `issuances`；
@@ -368,15 +369,16 @@ export function canAutoRetryWrite(pending, attempt, now, windowMs = REQUEST_WIND
 export const lookupRequestOf = pending => ({ member: pending.member, operation: lookupOperation(pending.operation),
   input: { requestId: pending.requestId, ...(pending.holderMachine ? { holder: pending.holderMachine } : {}) } });
 
-/** 下一步：窗口内的 pending 可原路重写（'retry-write'），窗口外的只能查回（'lookup'）；其余（终态、unconfirmed）什么也不做（'none'）。 */
+/** 下一步：窗口内的 pending 可原路重写（'retry-write'），窗口外的、正本已答超窗（`expired`）的只能查回（'lookup'）；其余（终态、unconfirmed）什么也不做（'none'）。 */
 export function nextRecoveryStep(pending, now, windowMs = REQUEST_WINDOW_MS) {
   if (pending.state !== 'pending') return 'none';
-  return now - pending.startedAt < windowMs ? 'retry-write' : 'lookup';
+  return !pending.expired && now - pending.startedAt < windowMs ? 'retry-write' : 'lookup';
 }
 
 /**
  * 按一次写或查回的结果推进（纯函数，返回新对象）：
  * - `{ kind: 'write', value }` 或查回 `found` → 'done'（带 `outcome`；查回命中的是正本记下的拒绝 `error` → 'failed'）；`{ kind: 'write', error }` 且 `refused`（明确什么也没写）→ 'failed'，别的写错误仍 pending；
+ * - 写错误是 request_expired（正本说这个请求号已超出重试窗口，这次重写没做，首发做没做不知道）→ 仍 pending、记 `expired`，之后只查回；
  * - `{ kind: 'lookup', result: { status: 'not-found' } }` → 'unconfirmed'（结果无法确认），停止自动重发；
  * - `{ kind: 'lookup', error }`（传输或离线）→ 仍 'pending'（结果待确认），原 requestId 不变，恢复后再查。
  */
@@ -384,6 +386,7 @@ export function reconcilePendingRequest(pending, event) {
   if (pending.state !== 'pending') return pending;
   if (event.kind === 'write') {
     if (!event.error) return { ...pending, state: 'done', outcome: event.value };
+    if (event.error.code === 'request_expired') return { ...pending, expired: true, lastError: event.error.message ?? String(event.error) };
     return event.error.refused ? { ...pending, state: 'failed', error: event.error.message ?? String(event.error) } : { ...pending, lastError: event.error.message ?? String(event.error) };
   }
   if (event.error) return { ...pending, lastError: event.error.message ?? String(event.error) };

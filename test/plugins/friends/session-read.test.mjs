@@ -10,6 +10,7 @@ import { KIND_SESSION_READ, KIND_SESSION_READ_NOTICE, createSessionRead } from '
 import { checkKind } from '../../../plugins/friends/lib/outbox.mjs';
 import { createHolder } from '../../../plugins/friends/lib/rpc-holder.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
+import { retract } from '../../../plugins/friends/view/session-adapter.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const ACCORD = 'coda/accord@1';
@@ -391,6 +392,26 @@ test('请求号：受理后挂在首次落盘前的第一步（读本机身份�
   } finally { await t.cleanup(); }
 });
 
+test('请求号：撤销时 Accord 暂时读不出本机机器钥匙：报 invalid_state，不撤、不记账（不落 absent）；钥匙恢复后同号重试照常撤掉，lookup 给 revoked', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD });
+    const calls = t.coda.calls.length;
+    Object.assign(t.coda, { certificate: {}, machine: null });
+    await rejects(t.sessions.revoke({ id: granted.id, requestId: 'rev-nokey' }), 'invalid_state');
+    await rejects(t.sessions.revoke({ id: granted.id }), 'invalid_state');
+    assert.equal(t.coda.calls.length, calls, 'nothing retracted');
+    await assert.rejects(readFile(join(t.dir, 'session-requests.json')), { code: 'ENOENT' }, 'no request recorded, absent least of all');
+    assert.deepEqual(await t.sessions.lookup({ requestId: 'rev-nokey' }), { status: 'not-found' });
+    assert.equal((await t.again().find(granted.id, MK)).state, 'active', 'the grant still stands');
+    Object.assign(t.coda, { certificate: null, machine: MK });
+    assert.deepEqual(await t.sessions.revoke({ id: granted.id, requestId: 'rev-nokey' }), { id: granted.id, state: 'revoked', target: granted.target });
+    assert.equal(t.coda.calls.length, calls + 1);
+    assert.equal((await t.again().lookup({ requestId: 'rev-nokey' })).outcome.state, 'revoked');
+  } finally { await t.cleanup(); }
+});
+
 const NEW_MK = key('f');
 const rotate = coda => Object.assign(coda, { certificate: {}, machine: NEW_MK });
 
@@ -596,6 +617,41 @@ test('v2 发现通知：没有个人证书（只有机器身份）的网关发�
   try {
     await rejects(t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: THREAD }), 'invalid_state');
     assert.equal(t.coda.calls.length, 0);
+  } finally { await t.cleanup(); }
+});
+
+test('v2 撤回发现通知：读不出本机机器钥匙时报 invalid_state，不当成 absent，通知照旧在；页面的 retract 因此不清掉这台网关的通知跟踪；钥匙恢复后撤回成了才清', async () => {
+  const t = await personal();
+  try {
+    await t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: { kind: THREAD.kind, id: 't-a', title: 'A 上的会话' } });
+    Object.assign(t.coda, { machine: null });
+    await rejects(t.sessions.unannounce({ grantId: GRANT }), 'invalid_state');
+    assert.equal(t.coda.calls.length, 1, 'nothing retracted');
+    assert.deepEqual(t.coda.records.find(r => r.id === GRANT).audience, [F1], 'the notice still stands');
+    const gateway = { id: 'mac-b', name: 'B', offline: false }, ask = (m, type, input) => t.sessions[type.split('.')[1]](input);
+    const retracted = [], settled = () => new Promise(resolve => setImmediate(resolve));
+    retract({ members: [gateway], grant: { grantId: GRANT, noticeGateways: ['mac-b'] }, onRetracted: id => retracted.push(id) }, ask);
+    await settled();
+    assert.deepEqual(retracted, [], 'the gateway stays tracked');
+    Object.assign(t.coda, { machine: BM });
+    retract({ members: [gateway], grant: { grantId: GRANT, noticeGateways: ['mac-b'] }, onRetracted: id => retracted.push(id) }, ask);
+    await settled();
+    assert.deepEqual(retracted, ['mac-b']);
+    assert.deepEqual(t.coda.records.find(r => r.id === GRANT).audience, []);
+  } finally { await t.cleanup(); }
+});
+
+test('列表：读不出本机机器钥匙时，本机署的授出与发现通知按没读全（truncated: true）给出，不是一张看似完整的空表；收到的照常列', async () => {
+  const t = await personal();
+  try {
+    await t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: { kind: THREAD.kind, id: 't-a', title: 'A 上的会话' } });
+    t.coda.records.push({ author: F1M, kind: KIND_SESSION_READ, id: ID, version: 1, body: { target: { kind: THREAD.kind, id: 'their-thread', operation: 'read', title: '对方' } }, audience: [MK], local: false });
+    Object.assign(t.coda, { machine: null });
+    const listed = await t.sessions.list();
+    assert.deepEqual([listed.granted, listed.announced, listed.truncated], [[], [], true]);
+    assert.deepEqual(listed.received.map(one => one.id), [ID]);
+    Object.assign(t.coda, { machine: BM });
+    assert.deepEqual([(await t.sessions.list()).announced.map(one => one.grantId), (await t.sessions.list()).truncated], [[GRANT], false]);
   } finally { await t.cleanup(); }
 });
 

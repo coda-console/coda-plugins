@@ -1,6 +1,6 @@
 // 统一填单：授予会话只读、借出 Agent、授予远程执行（指定好友），改范围、改展示名都走这一张表单；发红包另见 packet-form.mjs，共用这里的写管线与资源选择器。
 // - 写管线（createWrites）：每次提交先生成唯一 requestId、锁定原路径（发往哪台、哪个操作）与正本持有机，按 resource-model 的恢复状态机推进：
-//   结果不明的写只在保留窗口内按原路径、原 requestId 自动重写，超窗不再写、只读查回；查回命中转终态，正本明确查无转「结果无法确认」并停止重发，
+//   结果不明的写只在保留窗口内按原路径、原 requestId 自动重写，超窗（含重写到正本时答 request_expired）不再写、只读查回；查回命中转终态，正本明确查无转「结果无法确认」并停止重发，
 //   传输或离线错误保持「结果待确认」。随时可以点「查回」凭原 requestId 只读查一次。
 // - 资源选择器（createPicker）：关键词实时搜索、按持有机 ID 分组（同名的持有机带 ID 短尾号），同名的条目带上可辨认的信息，不能选的在条目里写明原因；搜索框不随列表重画重建。
 // - 表单：上面是授予对象（预填、可核对、可改）、资源与资源专属配置，底部固定一条确认摘要（对象、资源、持有机、实际权限与提交按钮）。
@@ -78,6 +78,8 @@ export function createWrites({ ask, members, onChange, now = () => Date.now() })
     }
     if (entry.pending.state === 'done' || entry.pending.state === 'failed') entries.delete(entry.pending.requestId);
     onChange(entry);
+    // 重写时正本答已超窗（request_expired，见 reconcilePendingRequest）：不再重写，立即凭原 requestId 只读查回，按查回结案。
+    if (kind === 'write' && entry.pending.state === 'pending' && entry.pending.expired) return attempt(entry, 'lookup');
     schedule();
   }
   return {
@@ -137,7 +139,9 @@ export function createPicker({ label, onPick, types = null }) {
     keepFocus(() => fill(segs, ['all', ...types].map(one => h('button', { type: 'button', role: 'tab', class: type === one ? 'on' : '', 'aria-selected': String(type === one), disabled: frozen,
       'data-focus-id': `pick-type:${one}`, onclick: () => { type = one; drawSegs(); drawList(); } }, one === 'all' ? '全部' : TYPE_TEXT[one]))));
   }
-  function drawList() {
+  // 条目各带稳定标识（data-focus-id）：选中、换数据重画后，键盘焦点回到重画出的同一个条目。
+  function drawList() { keepFocus(paintList); }
+  function paintList() {
     if (problem) return fill(list, h('p', { class: 'error' }, problem));
     if (items === null) return fill(list, h('p', { class: 'empty' }, '正在读取…'));
     const q = search.value.trim().toLowerCase();
@@ -168,7 +172,7 @@ export function createPicker({ label, onPick, types = null }) {
     select(key) { selected = key; drawList(); },
     /** 读不到的来源（每条一句，含类型与机器）与重新读取。 */
     setFailures(next, onRetry = null) { failures = next; retry = onRetry; drawNotes(); },
-    setFrozen(value) { frozen = value; search.disabled = value; drawSegs(); drawNotes(); drawList(); },
+    setFrozen(value) { if (frozen === value) return; frozen = value; search.disabled = value; drawSegs(); drawNotes(); drawList(); },
     focus() { search.focus(); },
   };
 }

@@ -1,6 +1,7 @@
 // 好友读会话的授权（保留种类 friends/session-read）：本机把一条本机持有的 coda/thread@1 或 coda/session@1 授给一位已互认的好友，许它读。
 // 授权由本机机器钥匙直签（清单 reservedAccordKinds 声明它）：作者是本机机器钥匙，受众恰是那位好友的作者公钥，记录 ID 是随机 UUID，
 // body 为 `{ target: { kind, id, operation: "read", title } }`。撤销是同一 ID、保留原 target、受众为空的发布（撤回）。
+// 撤销、撤回发现通知都要先按本机机器钥匙查过正本才给 absent；读不出机器钥匙报 invalid_state（effects none），不记账、不当成没有。
 // 签名与撤回只经网关的专用入口（signSessionRead、retractSessionRead），不进通用的待发队列；这里只做校验、查找与列表。
 // 授出只看本机署的（local 且作者是本机机器钥匙、受众非空）；收到只看别人署的（非 local）、受众含本机作者、来源通道是好友表里那台机器的已互认通道。
 // 请求号：grant、revoke 带了 `requestId` 的，记在插件状态目录的 session-requests.json（lib/request-log.mjs），带号的写排成一条队、同号同时到达的合流成一次：
@@ -147,9 +148,10 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     return record?.local === true ? record : null;
   }
   // 本机此刻署的这一条（不论是否已撤）：有且受众非空是 active，受众空是已撤，没有是 absent。`issuer` 给了就按它署的找（意图对账用原签发者）。
+  // 读不出本机机器钥匙就查不了正本：报 invalid_state，不当成 absent（撤销据此不记成已结案）。
   async function find(id, issuer = null) {
     const machine = issuer ?? (await me()).machine;
-    if (!machine) return { id, state: 'absent' };
+    if (!machine) throw coda.error('invalid_state', '读不出本机的机器钥匙，查不了这份授权的正本', { effects: 'none' });
     const { records } = await pages({ kind: KIND_SESSION_READ, author: machine, id, includeAudience: true });
     const row = records.find(record => record?.local === true && record.author === machine && record.id === id);
     if (!row) return { id, state: 'absent' };
@@ -219,12 +221,13 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
 
   // 列表：授出（本机署的 v1、受众非空）、本机发的 v2 发现通知（announced）与收到（别人署的、受众含本机：v1 来源通道是好友表里那台机器的已互认通道；
   // v2 的签名机器须是本机连到签发人根身份的个人证书通道那一头，按（签发人根身份, 授权号）只列一次）。`truncated` 说有一边没读全。
+  // 读不出本机机器钥匙时本机署的授出与通知查不了：按没读全（truncated）报，不当成确实没有（页面据此不清网关的通知跟踪、不判发现同步待补）。
   async function list() {
     const { author, machine, friends } = await me();
-    const none = { records: [], truncated: false };
+    const unread = { records: [], truncated: true };
     const [own, ownNotices, theirs, theirNotices] = await Promise.all([
-      machine ? pages({ kind: KIND_SESSION_READ, author: machine, includeAudience: true }) : none,
-      machine ? pages({ kind: KIND_SESSION_READ_NOTICE, author: machine, includeAudience: true }) : none,
+      machine ? pages({ kind: KIND_SESSION_READ, author: machine, includeAudience: true }) : unread,
+      machine ? pages({ kind: KIND_SESSION_READ_NOTICE, author: machine, includeAudience: true }) : unread,
       pages({ kind: KIND_SESSION_READ, includeAudience: true }),
       pages({ kind: KIND_SESSION_READ_NOTICE, includeAudience: true }),
     ]);
@@ -264,11 +267,12 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
       audience: [friend], expectAuthor: machineOf(accord) });
     return { grantId, state: 'announced' };
   }
-  // 撤回本机发的那条 v2 发现通知（保留原内容、受众为空）；没有或已撤的给 absent。
+  // 撤回本机发的那条 v2 发现通知（保留原内容、受众为空）；查过本机机器钥匙署的、没有或已撤的给 absent，读不出机器钥匙报 invalid_state。
   async function unannounce({ grantId } = {}) {
     if (!textOk(grantId)) throw invalid('需要授权号');
     const { machine } = await me();
-    const { records } = machine ? await pages({ kind: KIND_SESSION_READ_NOTICE, author: machine, id: grantId, includeAudience: true }) : { records: [] };
+    if (!machine) throw coda.error('invalid_state', '读不出本机的机器钥匙，查不了这条发现通知，没有撤回', { effects: 'none' });
+    const { records } = await pages({ kind: KIND_SESSION_READ_NOTICE, author: machine, id: grantId, includeAudience: true });
     const row = records.find(record => record?.local === true && record.author === machine && noticeOk(record) && record.audience?.length > 0);
     if (!row) return { grantId, state: 'absent' };
     await retractSessionRead({ kind: KIND_SESSION_READ_NOTICE, id: grantId, body: row.body, expectAuthor: machine });
