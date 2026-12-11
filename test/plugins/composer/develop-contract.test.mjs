@@ -18,6 +18,10 @@ const script = fileURLToPath(new URL('../../../plugins/composer/scripts/develop.
 const workflowUrl = name => new URL(`../../../plugins/composer/.coda/workflows/${name}.bpmn`, import.meta.url);
 const workflow = readFileSync(workflowUrl('develop-contract'), 'utf8');
 const PR = 'https://github.com/example/fixture/pull/1';
+// 系统的 git：夹具里的包装直接 exec 它，测试自己调也不经包装。
+const realGit = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
+if (!realGit) throw new Error('找不到系统的 git');
+const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
 
 
 function fixture(t) {
@@ -31,7 +35,7 @@ function fixture(t) {
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
     FIXTURE: root };
   const git = (...args) => {
-    const result = spawnSync('git', args, { cwd: work, env, encoding: 'utf8' });
+    const result = spawnSync(realGit, args, { cwd: work, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
@@ -69,11 +73,9 @@ else if (args[1] === 'checks') {
   chmodSync(gh, 0o755);
   writeFileSync(join(root, 'gh-calls'), '[]');
   // git：系统的，只有 origin 的地址是 GitHub 上的仓库（推送照样去临时的那个）。
-  writeFileSync(join(bin, 'git'), `#!${process.execPath}\n` + String.raw`
-const { existsSync } = require('node:fs'), args = process.argv.slice(2);
-if (args.join(' ') === 'remote get-url origin') { console.log('https://github.com/example/fixture.git'); process.exit(0); }
-const real = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
-process.exit(require('node:child_process').spawnSync(real, args, { stdio: 'inherit' }).status ?? 1);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+if [ $# -eq 3 ] && [ "$1" = remote ] && [ "$2" = get-url ] && [ "$3" = origin ]; then printf '%s\\n' https://github.com/example/fixture.git; exit 0; fi
+exec ${quote(realGit)} "$@"
 `);
   chmodSync(join(bin, 'git'), 0o755);
   const state = () => JSON.parse(readFileSync(join(artifacts, 'develop.json'), 'utf8'));

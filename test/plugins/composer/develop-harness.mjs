@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,10 @@ export const RUNS = { 'run-1': { local: true, project: 'p1', plugin: 'composer',
   'deliver-1': { local: true, project: 'p1', plugin: 'composer', workflow: 'deliver', state: 'waiting' } };
 // 目标分支 main 上的 PR 已在 example/fixture 开着，head 是需求分支。
 export const owned = { url: PR, number: 1, headRefName: 'req/run-1', baseRefName: 'main', isCrossRepository: false, headRepositoryOwner: { login: 'example' }, headRepository: { name: 'fixture' } };
+// 系统的 git：夹具里的包装直接 exec 它，测试自己调也不经包装。
+const realGit = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
+if (!realGit) throw new Error('找不到系统的 git');
+const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
 
 export function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'composer-develop-'));
@@ -31,7 +35,7 @@ export function fixture(t) {
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
     FIXTURE: root, CODA_RUNS: JSON.stringify(RUNS), GH_CONFIG_DIR: join(root, 'gh-config') };
   const git = (...args) => {
-    const result = spawnSync('git', args, { cwd: work, env, encoding: 'utf8' });
+    const result = spawnSync(realGit, args, { cwd: work, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
@@ -75,11 +79,9 @@ else if (args[1] === 'checks') {
   writeFileSync(join(root, 'gh-calls'), '[]');
   writeFileSync(join(root, 'coda-calls'), '');
   // git：系统的，只有 origin 的地址是 ORIGIN_URL（GitHub 上的仓库；推送照样去临时的那个）。
-  writeFileSync(join(bin, 'git'), `#!${process.execPath}\n` + String.raw`
-const { existsSync } = require('node:fs'), args = process.argv.slice(2);
-if (args.join(' ') === 'remote get-url origin') { console.log(process.env.ORIGIN_URL || 'https://github.com/example/fixture.git'); process.exit(0); }
-const real = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
-process.exit(require('node:child_process').spawnSync(real, args, { stdio: 'inherit' }).status ?? 1);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+if [ $# -eq 3 ] && [ "$1" = remote ] && [ "$2" = get-url ] && [ "$3" = origin ]; then printf '%s\\n' "\${ORIGIN_URL:-https://github.com/example/fixture.git}"; exit 0; fi
+exec ${quote(realGit)} "$@"
 `);
   chmodSync(join(bin, 'git'), 0o755);
   // 执行者：开新会话时从 --commit 建工作树；advance 是别人先推进需求分支的提交，merge 是要合并进来的远端分支（留着冲突，由 file 写好解决），
