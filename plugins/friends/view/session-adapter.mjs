@@ -1,16 +1,30 @@
-// 会话共享的薄适配层（页面只经它读写会话授权）：现阶段对接各台单机的 `sessions.*`（lib/session-read.mjs）——持有会话的那台签发、撤销与查回，
-// 收到的由接收它的那台打开。持有机、签发与写入端、接收端与 `coda://shared-sessions/<id>?author=<签发机>` 定位符都收在这里；
-// 以后换成跨机 coda/resource-grant@1 时只换这里的传输，返回结构不变（列表即 resource-model 的 `reads[成员].sessions`）。
-// `ask(member, type, input)` 是页面发给那台模块的视图消息（app.mjs 的 ask）；`openUrl(url, memberId)` 在那台上打开地址。
-import { statusOf } from '../lib/friends.mjs';
+// 会话共享的薄适配层（页面只经它读写会话授权），返回结构即 resource-model 的 `reads[成员]`。两代并存：
+// - v2（新授出的一律走它）：授权正本在持有会话的那台 A 的 coda/resource-grant@1（记录 ID 就是 A 的机器 ID，A 不必装好友插件）。
+//   机主在页面里直接对 A 调 issue、revoke（调用 id 就是 requestId），查 list、lookup-request；只授给经个人证书认证的好友（rootAuthor），
+//   裸机器绑定的一律拒绝。同一（持有机, 会话, 好友根身份）的授出排成一条队，先查 A 上现有的有效授权，有就复用它（缺通知才补发），不签第二份。
+//   A 落盘后再经一台己方在线的好友网关 B 发发现通知（sessions.announce）：B 离线或没发出去不影响 A 上已生效的授权（`announcedBy` 为 null），
+//   列表按各台的 `announced` 标出发现同步待补。撤销只发给 A，A 确认就生效（网关全离线也行），之后尽力让发过通知的网关撤回它。
+//   收到的 v2 按（签发人根身份, 授权号）聚合，经在线的接收网关打开 `coda://shared-sessions/<授权号>?author=<签发人根身份>&holder=<A>&kind=<种类>&session=<会话>`。
+// - v1（历史单机共享）：持有会话的那台单机签发、撤销与查回（sessions.*），收到的由接收它的那台打开 `coda://shared-sessions/<id>?author=<签发机>`。
+// `ask(member, type, input)` 是页面发给那台模块的视图消息（app.mjs 的 ask）；`coda` 是页面的 window.coda；`openUrl(url, memberId)` 在那台上打开地址。
+import { isAuthor } from 'coda-view://lib/v1/accord.js';
+import { selectGatewayChannel } from '../lib/view-members.mjs';
 
+export const RESOURCE_GRANT = 'coda/resource-grant@1';
+const CAPABILITY = 'session-read', SESSION_KINDS = ['coda/thread@1', 'coda/session@1'], PAGE = 100;
+const book = holder => ({ kind: RESOURCE_GRANT, id: holder });
 const memberById = (members, id) => (typeof id === 'string' ? members.find(m => m.id.toLowerCase() === id.toLowerCase()) : undefined);
 const offlineError = member => Object.assign(new Error(`${member.name} 离线`), { code: 'peer_offline' });
+const refusal = (message, code) => Object.assign(new Error(message), { code, refused: true });
+export const PERSON_REQUIRED = '会话只读授权只授给经个人证书认证的好友：TA 在这里只是单机绑定，请先让 TA 完成个人证书';
 
-/** 分享会话的定位符：授权号与签发机的机器公钥。 */
+/** 分享会话的定位符（v1）：授权号与签发机的机器公钥。 */
 export const sessionLocator = (id, issuer) => `coda://shared-sessions/${encodeURIComponent(id)}?author=${encodeURIComponent(issuer)}`;
+/** 分享会话的定位符（v2）：授权号、签发人根身份、持有机与会话记录。 */
+export const grantLocator = ({ grantId, issuerRoot, holder, kind, session }) => `coda://shared-sessions/${encodeURIComponent(grantId)}?author=${encodeURIComponent(issuerRoot)}`
+  + `&holder=${encodeURIComponent(holder)}&kind=${encodeURIComponent(kind)}&session=${encodeURIComponent(session)}`;
 
-// 逐台问，离线的不问；回 `{ [成员 ID]: { [name]: 回答或 { error } } }`。
+// 逐台问（装了好友插件的才问），离线的不问；回 `{ [成员 ID]: { [name]: 回答或 { error } } }`。
 async function each(members, ask, type, name) {
   const pairs = await Promise.all(members.filter(m => m.loaded !== false).map(async member => {
     if (member.offline) return [member.id, { [name]: { error: offlineError(member) } }];
@@ -19,14 +33,60 @@ async function each(members, ask, type, name) {
   return Object.fromEntries(pairs);
 }
 
-/** 各台的授出与收到（原样，含 `truncated`），直接作 resource-model 的 `reads`。 */
-export const list = (members, ask) => each(members, ask, 'sessions.list', 'sessions');
+const failure = (error, more) => Object.assign(error instanceof Error ? error : new Error(String(error?.message ?? error)), more);
+// 页面直调持有机的写：持有机亲自答的，明确什么也没写（effects none）是拒绝。
+async function write(coda, holder, operation, input, requestId) {
+  try { return await coda.call(book(holder), operation, input, { id: requestId }); }
+  catch (error) { throw failure(error, { refused: error?.effects === 'none', remote: true }); }
+}
 
-/** 各台可授出的本机会话，每条带上它的持有机 `memberId`。 */
-export async function targets(members, ask) {
-  const reads = await each(members, ask, 'sessions.targets', 'targets');
-  return { targets: members.flatMap(m => (Array.isArray(reads[m.id]?.targets) ? reads[m.id].targets.map(t => ({ ...t, memberId: m.id })) : [])),
-    problems: Object.entries(reads).filter(([, v]) => v.targets?.error).map(([memberId, v]) => ({ memberId, message: v.targets.error.message })) };
+// 一台持有机上的会话只读授权（`filter` 是 list 的筛选：资源、被授权人、状态；不给就是全部，含已撤、已过期的），翻页读全。
+async function sessionGrants(coda, holder, filter = {}) {
+  const grants = [];
+  let cursor;
+  do {
+    const page = await coda.query(book(holder), 'list', { ...filter, limit: PAGE, ...(cursor ? { cursor } : {}) });
+    grants.push(...page.grants.filter(grant => grant.capability === CAPABILITY && SESSION_KINDS.includes(grant.resource?.kind)));
+    cursor = page.nextCursor;
+  } while (cursor);
+  return grants;
+}
+
+/**
+ * 各台的授出与收到，直接作 resource-model 的 `reads`：装了好友插件的问 sessions.list（原样，含 `truncated`、`announced`），
+ * 每台在线的（含没装好友插件的持有机）读它 coda/resource-grant@1 上的会话授权（`resourceGrants: { grants }`），离线的标持有机离线。
+ */
+export async function list(members, ask, coda) {
+  const [reads, books] = await Promise.all([each(members, ask, 'sessions.list', 'sessions'), Promise.all(members.map(async member => {
+    if (member.offline) return [member.id, { error: Object.assign(new Error('持有机离线'), { code: 'holder_offline' }) }];
+    try { return [member.id, { grants: await sessionGrants(coda, member.id) }]; } catch (error) { return [member.id, { error }]; }
+  }))]);
+  for (const [id, resourceGrants] of books) (reads[id] ??= {}).resourceGrants = resourceGrants;
+  return reads;
+}
+
+/**
+ * 全空间可授出的会话，每条带上它的持有机 `memberId`：装了好友插件的问 sessions.targets，在线却没装的从空间目录读它的会话记录；
+ * 只列此刻能经 coda/resource-grant@1 授出的持有机（读不了它的授权簿的写进 problems）。
+ */
+export async function targets(members, ask, coda) {
+  const online = members.filter(m => !m.offline), bare = online.filter(m => m.loaded === false);
+  const [reads, probes, directory] = await Promise.all([
+    each(members, ask, 'sessions.targets', 'targets'),
+    Promise.all(online.map(m => coda.query(book(m.id), 'list', { limit: 1 }).then(() => null, error => error))),
+    bare.length ? Promise.all(SESSION_KINDS.map(kind => coda.list(kind).then(entries => entries.map(entry => ({ ...entry, kind }))))).then(lists => lists.flat(), error => ({ error }))
+      : [],
+  ]);
+  const unable = new Map(online.map((m, i) => [m.id, probes[i]]).filter(([, error]) => error));
+  const found = [
+    ...members.flatMap(m => (Array.isArray(reads[m.id]?.targets) ? reads[m.id].targets.map(t => ({ ...t, memberId: m.id })) : [])),
+    ...(Array.isArray(directory) ? bare.flatMap(m => directory.filter(entry => entry.owner?.toLowerCase() === m.id.toLowerCase())
+      .map(entry => ({ kind: entry.kind, id: entry.id, title: entry.spec?.title || entry.status?.title || entry.id, memberId: m.id }))) : []),
+  ];
+  return { targets: found.filter(t => !unable.has(t.memberId)),
+    problems: [...Object.entries(reads).filter(([, v]) => v.targets?.error).map(([memberId, v]) => ({ memberId, message: v.targets.error.message })),
+      ...(directory.error ? bare.filter(m => !unable.has(m.id)).map(m => ({ memberId: m.id, message: directory.error.message })) : []),
+      ...[...unable].map(([memberId, error]) => ({ memberId, message: `不能经它授出跨机会话：${error.message}` }))] };
 }
 
 /**
@@ -39,47 +99,99 @@ export function locate(members, target) {
   return { member: member ?? null, target: target ? { kind: target.kind, id: target.id, ...(target.title ? { title: target.title } : {}) } : null };
 }
 
-/**
- * 这位好友在这台持有机上可用来签发的身份（作者公钥）：`friend` 可以是公钥，或全空间好友（spaceFriends 的一条）；
- * 只认这台上已互认的通道，没有给 null。
- */
-export function friendAuthorOn(member, friend) {
-  const author = typeof friend === 'string' ? friend : friend?.rootAuthor ?? friend?.author;
-  if (typeof friend === 'object' && friend && !friend.connections?.some(c => c.memberId === member.id && c.status === 'bound')) return null;
-  return member.friends?.some(f => f.author === author && statusOf(f) === 'bound') ? author : null;
-}
+/** 可授 v2 会话只读的好友根身份：只认全空间个人好友（经个人证书认证）的 rootAuthor，裸机器绑定、待互认的给 null。 */
+export const personRoot = friend => (friend?.identityKind === 'person' && isAuthor(friend.rootAuthor) ? friend.rootAuthor : null);
 
 const memberOf = (members, member) => (typeof member === 'string' ? memberById(members, member) : member);
-
-/** 在持有机上签发只读授权；`member` 是持有会话的成员（或其 ID，此时给 `members`）。 */
-export async function grant({ member, members = [], friend, target, requestId }, ask) {
-  const at = memberOf(members, member);
-  if (!at) throw Object.assign(new Error('找不到会话所在的电脑'), { code: 'not_found', refused: true });
-  const author = friendAuthorOn(at, friend);
-  if (!author) throw Object.assign(new Error('这位好友在这台电脑上还没有已互认的通道'), { code: 'invalid_input', refused: true });
-  return ask(at, 'sessions.grant', { friend: author, target: { kind: target.kind, id: target.id }, ...(requestId ? { requestId } : {}) });
+// 同一（持有机, 会话, 好友根身份）的授出排成一条队：后到的等前一笔落定，再按持有机上的现状复用或签发。
+const granting = new Map();
+function serialized(key, work) {
+  const run = (granting.get(key) ?? Promise.resolve()).then(work);
+  const tail = run.then(() => {}, () => {});
+  granting.set(key, tail);
+  tail.then(() => { if (granting.get(key) === tail) granting.delete(key); });
+  return run;
+}
+/** 根身份 `root` 此刻在持有机 `holder` 上对这个会话（`{ kind, id }`）的有效只读授权，没有给 null；读不到照常抛错。 */
+export async function liveGrant(coda, holder, { kind, id }, root) {
+  const [held] = await sessionGrants(coda, holder, { resource: { kind, id }, subject: { kind: 'rootAuthor', key: root }, state: 'active' });
+  return held ?? null;
+}
+// 在线的哪台网关发过这份授权的发现通知（各台 sessions.list 的 announced），没有给 null。
+async function announcedOn(members, ask, grant) {
+  const reads = await each(members.filter(m => !m.offline), ask, 'sessions.list', 'sessions');
+  return Object.entries(reads).find(([, read]) => read.sessions?.announced?.some(one => one.holder === grant.resource.holder && one.grantId === grant.grantId))?.[0] ?? null;
 }
 
-/** 撤销：交给签发它的那台（统一资源行的 revokeTargetMachine）。 */
-export async function revoke({ member, members = [], id, requestId }, ask) {
-  const at = memberOf(members, member);
-  if (!at) throw Object.assign(new Error('找不到签发这份授权的电脑'), { code: 'not_found', refused: true });
-  return ask(at, 'sessions.revoke', { id, ...(requestId ? { requestId } : {}) });
+/**
+ * 经己方一台在线网关发 v2 发现通知：按 selectGatewayChannel 排好的（在线、个人证书）通道所在的各台依次试，
+ * 发出去的那台给回它的 ID，一台都没发出去给 null（授权照样已在持有机生效）。`grant` 是持有机给的授权。
+ */
+export async function announce({ members, friend, grant, title }, ask) {
+  const { channel, fallbacks } = selectGatewayChannel(friend);
+  for (const one of channel ? [channel, ...fallbacks] : []) {
+    const gateway = memberById(members, one.memberId);
+    try {
+      await ask(gateway, 'sessions.announce', { grantId: grant.grantId, holder: grant.resource.holder, friend: grant.subject.key,
+        target: { kind: grant.resource.kind, id: grant.resource.id, title: title || grant.resource.id } });
+      return gateway.id;
+    } catch { /* 下一台 */ }
+  }
+  return null;
 }
 
-/** 查回带 requestId 的写：问原来写的那台。 */
-export async function lookup({ member, members = [], requestId }, ask) {
+/**
+ * 授出（v2）：在持有机 `member`（或其 ID，此时给 `members`）的 coda/resource-grant@1 上 issue，再发现通知；`friend` 须是全空间个人好友。
+ * 同一（持有机, 会话, 好友根身份）串行：A 上已有这份有效授权就复用它（`reused: true`，在线网关都没发过通知才补发），不再签第二份。
+ * 给回持有机的授权，另带发通知的网关 `announcedBy`（没发出去为 null）。读不到 A 上的现状时什么也没写，按拒绝给出。
+ */
+export async function grant({ member, members = [], friend, target, requestId }, ask, coda) {
+  const at = memberOf(members, member);
+  if (!at) throw refusal('找不到会话所在的电脑', 'not_found');
+  const root = personRoot(friend);
+  if (!root) throw refusal(PERSON_REQUIRED, 'invalid_input');
+  return serialized([at.id, target.kind, target.id, root].join('\u0000'), async () => {
+    const held = await liveGrant(coda, at.id, target, root).catch(error => { throw failure(error, { refused: true }); });
+    if (held) return { ...held, reused: true, announcedBy: await announcedOn(members, ask, held) ?? await announce({ members, friend, grant: held, title: target.title }, ask) };
+    const issued = await write(coda, at.id, 'issue', { resource: { kind: target.kind, id: target.id, holder: at.id }, subject: { kind: 'rootAuthor', key: root }, capability: CAPABILITY }, requestId);
+    return { ...issued, announcedBy: await announce({ members, friend, grant: issued, title: target.title }, ask) };
+  });
+}
+
+/**
+ * 撤销：交给统一资源行的 revokeTargetMachine。v2（给了 `grant`，即那一行的 raw）只发给持有机 A，A 答已撤即生效；
+ * 之后让发过通知的网关（在线的话）尽力撤回，不等它、失败也不影响 A 上的结果。v1 交给签发它的那台。
+ */
+export async function revoke({ member, members = [], id, grant: held, requestId }, ask, coda) {
+  const at = memberOf(members, member);
+  if (!at) throw refusal('找不到签发这份授权的电脑', 'not_found');
+  if (!held) return ask(at, 'sessions.revoke', { id, ...(requestId ? { requestId } : {}) });
+  const revoked = await write(coda, at.id, 'revoke', { grantId: held.grantId }, requestId);
+  const gateway = memberById(members, held.announcedBy);
+  if (gateway && !gateway.offline) ask(gateway, 'sessions.unannounce', { grantId: held.grantId }).catch(() => {});
+  return revoked;
+}
+
+/**
+ * 查回带 requestId 的写：问原来写的那台。v2 凭原 requestId 只读查持有机的 lookup-request（不看保留窗口）：
+ * 命中给 `{ status: 'found', operation, outcome }`（持有机记的是拒绝时给 `error`），查无给 not-found，持有机不可达照常抛错（仍待确认）。
+ */
+export async function lookup({ member, members = [], requestId, v2 = false }, ask, coda) {
   const at = memberOf(members, member);
   if (!at) throw Object.assign(new Error('找不到原来写入的电脑'), { code: 'not_found' });
-  return ask(at, 'sessions.lookup', { requestId });
+  if (!v2) return ask(at, 'sessions.lookup', { requestId });
+  const found = await coda.query(book(at.id), 'lookup-request', { requestId });
+  if (found?.status !== 'found') return found;
+  return found.outcome.error ? { status: 'found', operation: found.operation, error: found.outcome.error } : { status: 'found', operation: found.operation, outcome: found.outcome.result };
 }
 
 /**
  * 打开收到的会话：在接收它的那台上打开。`entry` 是统一资源行（type session、direction in；几台都收到的，选一条在线的接入路由）
- * 或 sessions.list 的 received 一条加 `memberId`。
+ * 或 sessions.list 的 received 一条加 `memberId`；v2 的发 v2 定位符。
  */
 export function open(entry, openUrl) {
   const route = entry.receiveRoutes?.find(one => !one.offline) ?? entry.receiveRoutes?.[0];
   const raw = route?.raw ?? entry.raw ?? entry, memberId = route?.memberId ?? entry.memberId;
-  return openUrl(sessionLocator(raw.id, raw.from), memberId);
+  return openUrl(raw.v === 2 ? grantLocator({ grantId: raw.id, issuerRoot: raw.from, holder: raw.holder, kind: raw.target.kind, session: raw.target.id })
+    : sessionLocator(raw.id, raw.from), memberId);
 }

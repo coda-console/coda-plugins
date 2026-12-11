@@ -525,7 +525,7 @@ const pluginDir = fileURLToPath(new URL('../../../plugins/friends/', import.meta
 test('the manifest declares the usage read, the resource implementation and the record command, and the command is executable', async () => {
   const manifest = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'));
   // 结算权限是可选的：Level 61–68 的旧宿主照常装上跑普通借用，发红包由 grantSettlement 门禁提示升级。
-  assert.equal(manifest.engines.coda, 61);
+  assert.equal(manifest.engines.coda, 72);
   assert.deepEqual(manifest.uses['coda/usage@1'], ['read', 'executions']);
   assert.deepEqual(manifest.optionalUses['coda/usage@1'], ['settlement']);
   assert.ok(manifest.contributes.protocolImplementations.includes('coda/resource@1'));

@@ -18,8 +18,13 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
 const SHARE = { 'grants.list': () => ({ grants: [], idempotentRequests: true }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [], 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [],
-  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [] };
-function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, openView, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode } = {}) {
+  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [],
+  'sessions.announce': msg => ({ grantId: msg.grantId, state: 'announced' }), 'sessions.unannounce': msg => ({ grantId: msg.grantId, state: 'absent' }) };
+// 跨机会话授权的正本：各台的 coda/resource-grant@1（记录 ID 是那台的机器 ID）。页面按记录寻址，写要带调用 id（就是 requestId）；
+// `grants(target, op, input)` 换成自己的答复，默认 list 答空、lookup-request 查无。`directory` 是空间目录里各种会话记录的条目（按种类）。
+const RG = 'coda/resource-grant@1';
+function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, openView, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode,
+  grants = (target, op) => (op === 'list' ? { grants: [] } : { status: 'not-found' }), directory = {} } = {}) {
   const log = { opens: [], sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 };
   const coda = {
     machine: A, machines, args, getState: () => ({}), setState(state) { log.states.push(state); }, on(type, fn) { log.handlers.push([type, fn]); },
@@ -49,9 +54,14 @@ function strictCoda(page, { silent, sendFail, watch, call, machines = [A], recor
       for (const owner of records) cb({ type: 'ADDED', entry: { owner, spec: { author: AUTHOR }, status: { friends: [] } } });
       return watch ? watch(kind) : Promise.resolve({ dispose() {} });
     },
-    async list(kind) { log.lists.push(kind); return offline.map(id => ({ id, status: { offline: true } })); },
-    async query(target, op, params) { log.queries.push({ target, op, params }); return { records: [] }; },
+    async list(kind) { log.lists.push(kind); return kind === 'coda/machine@1' ? offline.map(id => ({ id, status: { offline: true } })) : directory[kind] ?? []; },
+    async query(target, op, params) { log.queries.push({ target, op, params }); return target.kind === RG ? grants(target, op, params) : { records: [] }; },
     async call(target, op, input, options) {
+      if (target.kind === RG) {
+        if (!options?.id) throw new Error('机主经页面写资源授权须给调用 id：它是这次写的 requestId');
+        log.calls.push({ op, input, machine: target.id, id: options.id });
+        return grants(target, op, input, options);
+      }
       if (!options?.machine) throw new Error('这一页有几台机器，call 须指明 machine');
       log.calls.push({ op, input, machine: options.machine });
       return call ? call(input, options) : {};
@@ -1718,9 +1728,12 @@ test('the unified form is prefilled with the friend (changeable), its resource p
   assert.ok(form.textContent.includes('以目标机后端所在的系统用户（leavan）身份执行'), 'the whole machine warns it runs as that user');
 });
 
-test('opened with args.sessionShare the form prefills the session on the machine its target names (not the first one), the friend is picked, and the grant goes to that holder with a requestId', async t => {
+// 跨机会话授权（v2）：持有机 coda/resource-grant@1 上的一份授权。
+const v2Grant = (grantId, over = {}) => ({ grantId, resource: { kind: 'coda/thread@1', id: 'tb', holder: 'b' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'session-read',
+  state: 'active', createdAt: 1, updatedAt: 1, ...over });
+test('opened with args.sessionShare the form prefills the session on the machine its target names (not the first one), the friend is picked, and the grant is issued on that holder\'s coda/resource-grant@1 with the requestId as the call id, then announced through a gateway', async t => {
   const { page, log } = await open(t, { machines: [A, B], args: { sessionShare: { kind: 'coda/thread@1', id: 'tb', title: '在 B 上的会话', memberId: 'b' } },
-    share: { 'sessions.grant': () => ({ id: 's9' }) } });
+    grants: (target, op, input) => (op === 'issue' ? v2Grant('g9', { resource: input.resource }) : { grants: [] }) });
   feed(log, 'a', { friends: [PERSON('n1')] });
   feed(log, 'b', { friends: [PERSON('n2')] });
   await flush();
@@ -1729,11 +1742,20 @@ test('opened with args.sessionShare the form prefills the session on the machine
   assert.ok(form.textContent.includes('在 B 上的会话') && form.textContent.includes('持有机 B'));
   assert.ok(form.textContent.includes('只读'));
   pickIn(page, form, identityTitle(FRIEND)).fire('click');
+  // TA 的详情没开：表单先向持有机 B 核对 TA 对这个会话有没有有效授权，核对完才放提交。
+  assert.equal(buttonIn(page, footOf(page, form), '授权只读').disabled, true);
+  assert.ok(footOf(page, form).textContent.includes('正在核对 TA 是否已有这个会话的授权'), footOf(page, form).textContent);
+  await flush();
+  assert.deepEqual(log.queries.filter(q => q.target.kind === RG && q.target.id === 'b' && q.params.subject).map(q => [q.op, q.params]),
+    [['list', { resource: { kind: 'coda/thread@1', id: 'tb' }, subject: { kind: 'rootAuthor', key: FRIEND }, state: 'active', limit: 100 }]]);
   buttonIn(page, footOf(page, form), '授权只读').fire('click');
   await flush();
-  const [sent] = sentOf(log, 'sessions.grant');
-  assert.deepEqual([sent.machine, sent.msg.friend, sent.msg.target], ['b', FRIEND, { kind: 'coda/thread@1', id: 'tb' }]);
-  assert.ok(sent.msg.requestId);
+  const issued = log.calls.filter(c => c.op === 'issue');
+  assert.deepEqual(issued.map(c => [c.machine, c.input]), [['b', { resource: { kind: 'coda/thread@1', id: 'tb', holder: 'b' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'session-read' }]]);
+  assert.ok(issued[0].id, 'the call id is the requestId');
+  assert.deepEqual(sentOf(log, 'sessions.grant'), [], 'no single-machine grant any more');
+  assert.deepEqual(sentOf(log, 'sessions.announce').map(s => [s.machine, s.msg.grantId, s.msg.holder, s.msg.friend, s.msg.target]),
+    [['a', 'g9', 'b', FRIEND, { kind: 'coda/thread@1', id: 'tb', title: '在 B 上的会话' }]]);
   assert.equal(form.hidden, true);
 });
 
@@ -2037,11 +2059,11 @@ test('after a redraw replaced the control that opened a dialog, closing it puts 
 });
 
 // ---- 第二轮评审修正的回归 ----
-test('a session grant left 结果待确认 stays so when its retry is refused on this page before sending (the channel is no longer bound): same requestId, 查回 still asks', async t => {
+test('a session grant left 结果待确认 (holder B never said) is resent inside the window on its path — B\'s grant book, the same call id; B unreachable on the retry keeps it 待确认; 查回 asks B\'s lookup-request by the original requestId and found ends it', async t => {
   const timers = stubTimers(t);
+  const answers = [() => { throw Object.assign(new Error('等不到回应'), { code: 'timeout', effects: 'unknown' }); }, () => { throw refusedWith('peer_offline', 'B 离线'); }];
   const { page, log } = await open(t, { machines: [A, B], args: { sessionShare: { kind: 'coda/thread@1', id: 'tb', title: '在 B 上的会话', memberId: 'b' } },
-    share: { 'sessions.grant': () => deferred().promise, 'sessions.lookup': () => ({ status: 'pending' }),
-      'sessions.targets': byMachine({ b: [{ kind: 'coda/thread@1', id: 'tb', title: '在 B 上的会话', idempotentRequests: true }], default: [] }) } });
+    grants: (target, op) => (op === 'issue' ? answers.shift()() : op === 'lookup-request' ? { status: 'found', operation: 'issue', outcome: { result: v2Grant('g9') } } : { grants: [] }) });
   feed(log, 'a', { friends: [PERSON('n1')] });
   feed(log, 'b', { friends: [PERSON('n2')] });
   await flush();
@@ -2050,21 +2072,19 @@ test('a session grant left 结果待确认 stays so when its retry is refused on
   await flush();
   buttonIn(page, footOf(page, form), '授权只读').fire('click');
   await flush();
-  timers.fire(10_000);
-  await flush();
-  const [first] = sentOf(log, 'sessions.grant');
-  // 目录变了：B 上和 TA 的通道不再互认，重试在本页重检时就被拒，根本没发出去。
-  feed(log, 'b', { friends: [{ ...PERSON('n2'), bound: false }] });
-  await flush();
+  assert.ok(footOf(page, form).textContent.includes('结果待确认'), footOf(page, form).textContent);
   timers.fire(3000);
   await flush();
-  assert.equal(sentOf(log, 'sessions.grant').length, 1, 'the retry never left this page');
+  const issued = log.calls.filter(c => c.op === 'issue');
+  assert.deepEqual(issued.map(c => [c.machine, c.id]), [['b', issued[0].id], ['b', issued[0].id]], 'same holder, same requestId');
   const foot = footOf(page, form).textContent;
   assert.ok(foot.includes('结果待确认') && !form.textContent.includes('没有成功'), foot);
   assert.ok(timers.has(3000), 'still recovering');
   buttonIn(page, footOf(page, form), '查回').fire('click');
   await flush();
-  assert.deepEqual(sentOf(log, 'sessions.lookup').map(s => [s.msg.requestId, s.machine]), [[first.msg.requestId, 'b']]);
+  assert.deepEqual(log.queries.filter(q => q.op === 'lookup-request').map(q => [q.target, q.params]), [[{ kind: RG, id: 'b' }, { requestId: issued[0].id }]]);
+  assert.equal(form.hidden, true, 'found on the holder: done');
+  assert.equal(log.calls.filter(c => c.op === 'issue').length, 2, 'the lookup wrote nothing');
 });
 
 test('a friend tile clicked on its avatar opens the detail with the tile itself as the focus source: closing gives focus back to the tile, also after a redraw replaced it', async t => {
@@ -2553,9 +2573,6 @@ const UNANSWERED = {
   // 正本在网关机：看它自己的 grants.list。
   'grants.grant': declared => ({ share: { 'grants.targets': () => TARGETS, 'grants.list': () => ({ grants: [], ...flagIf(declared) }) },
     submit: (page, detail) => grantFrom(page, detail, '书房的 Mac mini', '授予') }),
-  // 正本是持有会话的那台：看它的 sessions.targets。
-  'sessions.grant': declared => ({ share: { 'sessions.targets': byMachine({ a: [{ kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', ...flagIf(declared) }], default: [] }) },
-    submit: (page, detail) => grantFrom(page, detail, 'A 上的会话', '授权只读') }),
   'grants.restrict': declared => ({ share: { 'grants.list': byMachine({ a: { grants: [execOut('g1')], ...flagIf(declared) }, default: { grants: [], ...flagIf(declared) } }) },
     submit: async (page, detail) => buttonIn(page, footOf(page, await editFrom(page, detail, '书房的 Mac mini', '修改范围…')), '保存范围').fire('click') }),
   // 经列出这一行的那台转给持有机：看它的 agents.list 给这一行标的。
@@ -2577,7 +2594,7 @@ async function unanswered(t, send, declared) {
   return { page, log, timers, foot: () => footOf(page, formOf(page)) };
 }
 
-test('an unanswered write whose writing end is an older member that does not declare requestId-idempotent recovery is never resent — sessions.grant, grants.grant, grants.restrict, agents.edit: it says to check the list first', async t => {
+test('an unanswered write whose writing end is an older member that does not declare requestId-idempotent recovery is never resent — grants.grant, grants.restrict, agents.edit: it says to check the list first', async t => {
   for (const send of Object.keys(UNANSWERED)) await t.test(send, async t => {
     const { page, log, timers, foot } = await unanswered(t, send, false);
     const text = foot().textContent;
@@ -2719,4 +2736,307 @@ test('the row menu button and each of its items have their own focus id: with fo
   page.dispatch('keydown', { key: 'Escape' });
   assert.equal(menuItem(page, detail, '撤销'), undefined, 'the menu is closed');
   assert.deepEqual([focused() === kebabOf(page, row()), focused().isConnected], [true, true], 'back on the menu button');
+});
+
+// ---- 跨机会话授权（v2）：持有机 C 没装好友插件，A、B 是己方的好友网关 ----
+const BARE_C = { ...C, unreachable: true };
+const onC = (over = {}) => ({ grantId: 'gc', resource: { kind: 'coda/thread@1', id: 'tc', holder: 'c' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'session-read',
+  state: 'active', createdAt: 1, updatedAt: 1, ...over });
+// C 的授权簿：issue、revoke 改它，list 列它（只在 C 上）。
+function bookOnC(start = null) {
+  const book = { grant: start, calls: [] };
+  book.grants = (target, op) => {
+    if (op === 'issue') return (book.grant = onC());
+    if (op === 'revoke') return (book.grant = onC({ state: 'revoked', revokedAt: 5, updatedAt: 5 }));
+    if (op === 'list') return { grants: target.id === 'c' && book.grant ? [book.grant] : [] };
+    return { status: 'not-found' };
+  };
+  return book;
+}
+// 发过的发现通知按网关记着，sessions.list 的 announced 据此列出。
+function gateways() {
+  const sent = new Map();
+  return { share: {
+    'sessions.announce': (msg, machine) => { sent.set(machine, [{ grantId: msg.grantId, holder: msg.holder, to: msg.friend, target: { ...msg.target, operation: 'read' } }]); return { grantId: msg.grantId, state: 'announced' }; },
+    'sessions.list': (msg, machine) => ({ granted: [], received: [], announced: sent.get(machine) ?? [] }) } };
+}
+
+test('a session held by C, a machine without the friends plugin, is offered from the space directory under C; the grant is issued on C\'s grant book to the person\'s rootAuthor and announced through a gateway; the row says the original is on C', async t => {
+  const book = bookOnC(), { share } = gateways();
+  const { page, log, form, detail } = await openForm(t, { machines: [A, B, BARE_C], share, grants: book.grants,
+    directory: { 'coda/thread@1': [{ id: 'tc', owner: 'c', spec: { title: 'C 上的会话' } }] } });
+  assert.ok(page.all(n => cls(n) === 'pick-head', form).some(n => n.children[0] === 'C'), 'grouped under its holder C');
+  pickIn(page, form, 'C 上的会话').fire('click');
+  assert.ok(footOf(page, form).textContent.includes('持有机C'), footOf(page, form).textContent);
+  buttonIn(page, footOf(page, form), '授权只读').fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue').map(c => [c.machine, c.input]),
+    [['c', { resource: { kind: 'coda/thread@1', id: 'tc', holder: 'c' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'session-read' }]]);
+  assert.deepEqual(sentOf(log, 'sessions.announce').map(s => [s.machine, s.msg.grantId, s.msg.holder]), [['a', 'gc', 'c']]);
+  assert.equal(form.hidden, true);
+  await flush();
+  const row = listRows(page, detail).find(one => one.textContent.includes('C 上的会话'));
+  assert.ok(row, detail.textContent);
+  assert.equal(badgeOf(page, row), '可用');
+  assert.ok(row.textContent.includes('持有机 C') && row.textContent.includes('正本在持有机 C，经 A 通知 TA') && row.textContent.includes('只读'), row.textContent);
+});
+
+test('with both gateways offline a cross-machine session grant is not passed off as synced (发现同步未确认) and is still revoked on its holder C alone: no gateway is asked, C says revoked and the row turns 已撤销', async t => {
+  const book = bookOnC(onC());
+  const { page, log, detail } = await openPerson(t, { machines: [A, B, BARE_C], offline: ['a', 'b'], grants: book.grants });
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('持有机 C'));
+  assert.equal(badgeOf(page, row()), '发现同步未确认');
+  assert.ok(row().textContent.includes('确认不了 TA 是否已收到发现通知'), row().textContent);
+  kebabOf(page, row()).fire('click');
+  assert.ok(menuItem(page, detail, '补发发现通知'), 'the notice can still be sent again');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  const revokes = log.calls.filter(c => c.op === 'revoke');
+  assert.deepEqual(revokes.map(c => [c.machine, c.input]), [['c', { grantId: 'gc' }]]);
+  assert.ok(revokes[0].id, 'with the requestId as the call id');
+  assert.deepEqual(log.sent.filter(s => s.msg.type.startsWith('sessions.') && s.msg.type !== 'sessions.list'), [], 'no gateway was asked for anything');
+  assert.equal(badgeOf(page, row()), '已撤销');
+});
+
+test('a cross-machine grant no gateway announced says 发现同步待补 and can still be revoked; 补发发现通知 sends it through an online gateway and the row becomes usable', async t => {
+  const book = bookOnC(onC()), { share } = gateways();
+  const { page, log, detail } = await openPerson(t, { machines: [A, B, BARE_C], share, grants: book.grants });
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('持有机 C'));
+  assert.equal(badgeOf(page, row()), '发现同步待补');
+  assert.ok(row().textContent.includes('授权已在持有机生效，TA 那边还看不到入口'), row().textContent);
+  kebabOf(page, row()).fire('click');
+  assert.ok(menuItem(page, detail, '撤销'), 'still revocable');
+  menuItem(page, detail, '补发发现通知').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'sessions.announce').map(s => [s.machine, s.msg.grantId, s.msg.holder, s.msg.friend]), [['a', 'gc', 'c', FRIEND]]);
+  assert.equal(badgeOf(page, row()), '可用');
+});
+
+test('a machine-only friend (no personal certificate) cannot be granted a session: the picker says why, and nothing is issued', async t => {
+  const { page, log } = await open(t, { machines: [A, B], share: { 'sessions.targets': byMachine({ b: [{ kind: 'coda/thread@1', id: 'tb', title: 'B 上的会话' }], default: [] }) } });
+  feed(log, 'b', { friends: [{ node: 'n2', author: FRIEND, bound: true }] });
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  buttonIn(page, scrims(page)[0], '授予…').fire('click');
+  await flush();
+  const item = pickIn(page, formOf(page), 'B 上的会话');
+  assert.ok('disabled' in item.attrs && item.textContent.includes('对方尚未完成个人证书认证，暂无法授权会话'), item.textContent);
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue'), []);
+});
+
+test('a cross-machine session TA shared, received on both of my gateways, is one row; it opens the v2 locator on an online one', async t => {
+  const HOLDER = '9f0c0a9e-6d0b-4a4c-9a36-0c4b8ae7e0d1';
+  const got = node => ({ v: 2, id: 'g7', from: FRIEND, holder: HOLDER, target: { kind: 'coda/session@1', id: 's-7', operation: 'read', title: 'TA 的外部会话' }, channel: { node } });
+  const url = `coda://shared-sessions/g7?author=${encodeURIComponent(FRIEND)}&holder=${HOLDER}&kind=${encodeURIComponent('coda/session@1')}&session=s-7`;
+  const share = { 'sessions.list': byMachine({ a: { granted: [], received: [got('n1')] }, b: { granted: [], received: [got('n2')] } }) };
+  for (const [offline, machine] of [[[], 'a'], [['a'], 'b']]) {
+    const { page, log, detail } = await openPerson(t, { offline, openView: () => {}, share });
+    tabIn(page, detail, 'TA 授给我').fire('click');
+    await flush();
+    const rows = listRows(page, detail).filter(one => one.textContent.includes('TA 的外部会话'));
+    assert.equal(rows.length, 1, 'one row whichever gateways received it');
+    assert.ok(rows[0].textContent.includes(`来自 ${identityTitle(FRIEND)}`) && rows[0].textContent.includes('正本在 TA 的持有机上'), rows[0].textContent);
+    kebabOf(page, rows[0]).fire('click');
+    menuItem(page, detail, '打开只读会话').fire('click');
+    await flush();
+    assert.deepEqual(log.opens, [[url, { machine }]], `opened through ${machine}`);
+  }
+});
+
+// 持有机 C 的授权簿：issue 新签一份，revoke 撤掉那份，list 按资源、被授权人与状态筛（同协议的 list 筛选）。
+function pageBook() {
+  const grants = [];
+  return { grants, handle: (target, op, input) => {
+    if (op === 'issue') { const one = onC({ grantId: `g${grants.length + 1}`, resource: input.resource, subject: input.subject }); grants.push(one); return { ...one }; }
+    if (op === 'revoke') { const one = grants.find(g => g.grantId === input.grantId); Object.assign(one, { state: 'revoked', revokedAt: 5 }); return { ...one }; }
+    if (op === 'list') return { grants: grants.filter(g => g.resource.holder === target.id && (!input.resource || (g.resource.kind === input.resource.kind && g.resource.id === input.resource.id))
+      && (!input.subject || g.subject.key === input.subject.key) && (!input.state || g.state === input.state)).map(g => ({ ...g })) };
+    return { status: 'not-found' };
+  } };
+}
+const ON_C = { 'coda/thread@1': [{ id: 'tc', owner: 'c', spec: { title: 'C 上的会话' } }] };
+
+test('a cross-machine grant made while both gateways are offline is saved on C and, with them still offline, shows 发现同步待补 (not 可用) with 补发 and revoke at C; 补发 fails while they are away, and once a gateway is back it is sent and the row turns 可用', async t => {
+  const book = pageBook(), { share } = gateways(), offline = ['a', 'b'];
+  const { page, log, form, detail } = await openForm(t, { machines: [A, B, BARE_C], offline, share, grants: book.handle, directory: ON_C });
+  pickIn(page, form, 'C 上的会话').fire('click');
+  buttonIn(page, footOf(page, form), '授权只读').fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue').map(c => c.machine), ['c']);
+  assert.deepEqual(sentOf(log, 'sessions.announce'), [], 'no gateway online to announce it');
+  assert.equal(form.hidden, true, 'the grant stands on C');
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('持有机 C'));
+  assert.equal(badgeOf(page, row()), '发现同步待补', 'right now, with both gateways still offline');
+  assert.ok(row().textContent.includes('发现通知待补发') && row().textContent.includes('TA 那边还看不到入口'), row().textContent);
+  kebabOf(page, row()).fire('click');
+  assert.ok(menuItem(page, detail, '撤销'), 'revocable at C');
+  menuItem(page, detail, '补发发现通知').fire('click');
+  await flush();
+  assert.equal(badgeOf(page, row()), '发现同步待补');
+  assert.ok(row().textContent.includes('没有补发出去'), row().textContent);
+  // A 回来了（B 仍离线）：补发经 A 发出，行转为可用。
+  offline.splice(0, 1);
+  page.intervals[0]();
+  await flush();
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '补发发现通知').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'sessions.announce').map(s => [s.machine, s.msg.grantId, s.msg.holder, s.msg.friend]), [['a', 'g1', 'c', FRIEND]]);
+  assert.equal(badgeOf(page, row()), '可用');
+  assert.ok(row().textContent.includes('经 A 通知 TA'), row().textContent);
+});
+
+test('a session already granted to TA is marked 已授给 TA in the picker and cannot be picked again; once revoked it is pickable again and a new grant is issued, the revoked one staying revoked', async t => {
+  const book = pageBook(), { share } = gateways();
+  const { page, log, form, detail } = await openForm(t, { machines: [A, B, BARE_C], share, grants: book.handle, directory: ON_C });
+  pickIn(page, form, 'C 上的会话').fire('click');
+  buttonIn(page, footOf(page, form), '授权只读').fire('click');
+  await flush();
+  const regrant = async () => { buttonIn(page, detail, '授予…').fire('click'); await flush(); return pickIn(page, formOf(page), 'C 上的会话'); };
+  let item = await regrant();
+  assert.ok('disabled' in item.attrs && item.textContent.includes('已授给 TA'), item.textContent);
+  item.fire('click');
+  assert.equal(buttonIn(page, footOf(page, formOf(page)), '授予').disabled, true, 'nothing picked, nothing to submit');
+  buttonIn(page, formOf(page), '取消').fire('click');
+  kebabOf(page, listRows(page, detail).find(one => one.textContent.includes('持有机 C'))).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  item = await regrant();
+  assert.ok(!('disabled' in item.attrs), item.textContent);
+  item.fire('click');
+  buttonIn(page, footOf(page, formOf(page)), '授权只读').fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue').map(c => c.machine), ['c', 'c']);
+  assert.deepEqual(book.grants.map(g => [g.grantId, g.state]), [['g1', 'revoked'], ['g2', 'active']]);
+});
+
+test('opened again from the session entry for a session TA already holds, with TA\'s detail closed: the form checks the holder by itself, says 已授给 TA and lets nothing be submitted; with the detail open it says the same', async t => {
+  const book = pageBook(), { share } = gateways(), args = { sessionShare: { kind: 'coda/thread@1', id: 'tc', title: 'C 上的会话', memberId: 'c' } };
+  const { page, log } = await open(t, { machines: [A, B, BARE_C], args, share, grants: book.handle });
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  feed(log, 'b', { friends: [PERSON('n2')] });
+  await flush();
+  const [, onContext] = log.handlers.find(([type]) => type === 'context');
+  const pick = async () => { const form = formOf(page); pickIn(page, form, identityTitle(FRIEND)).fire('click'); await flush(); return form; };
+  const first = await pick();
+  buttonIn(page, footOf(page, first), '授权只读').fire('click');
+  await flush();
+  assert.equal(first.hidden, true);
+  assert.deepEqual([book.grants.map(g => [g.grantId, g.state]), scrims(page)[0].hidden], [[['g1', 'active']], true], 'granted, and TA\'s detail is not open');
+  onContext({ args });
+  await flush();
+  const again = await pick();
+  assert.equal(again.hidden, false, 'prefilled again');
+  const submit = buttonIn(page, footOf(page, again), '授权只读');
+  assert.equal(submit.disabled, true);
+  assert.ok(footOf(page, again).textContent.includes('已授给 TA'), footOf(page, again).textContent);
+  submit.fire('click');
+  await flush();
+  assert.deepEqual([log.calls.filter(c => c.op === 'issue').length, book.grants.length, sentOf(log, 'sessions.announce').length], [1, 1, 1], 'nothing issued or announced again');
+  buttonIn(page, again, '取消').fire('click');
+  tiles(page)[0].fire('click');
+  await flush();
+  onContext({ args });
+  await flush();
+  const withDetail = await pick();
+  assert.equal(buttonIn(page, footOf(page, withDetail), '授权只读').disabled, true);
+  assert.ok(footOf(page, withDetail).textContent.includes('已授给 TA'), footOf(page, withDetail).textContent);
+  assert.equal(log.calls.filter(c => c.op === 'issue').length, 1);
+});
+
+test('a grant whose notice cannot be confirmed (the gateway that sent it went offline) stays 发现同步未确认 when a 补发 fails, never turned into 发现同步待补, and the row says the 补发 failed; a later 补发 that goes through makes it 可用', async t => {
+  const book = bookOnC(onC()), sent = new Map();
+  let failing = true;
+  const share = {
+    'sessions.announce': (msg, machine) => {
+      if (failing) throw refusedWith('invalid_state', '这台电脑没有个人证书，发不了跨机会话的发现通知');
+      sent.set(machine, [{ grantId: msg.grantId, holder: msg.holder, to: msg.friend, target: { ...msg.target, operation: 'read' } }]);
+      return { grantId: msg.grantId, state: 'announced' };
+    },
+    'sessions.list': (msg, machine) => ({ granted: [], received: [], announced: sent.get(machine) ?? [] }) };
+  // B 发过通知后离线了：读不到它的列表，确认不了。
+  const { page, log, detail } = await openPerson(t, { machines: [A, B, BARE_C], offline: ['b'], share, grants: book.grants });
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('持有机 C'));
+  assert.equal(badgeOf(page, row()), '发现同步未确认');
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '补发发现通知').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'sessions.announce').map(s => s.machine), ['a'], 'tried through the online gateway A');
+  assert.equal(badgeOf(page, row()), '发现同步未确认', 'a failed 补发 proves nothing about the notice B sent');
+  const text = row().textContent;
+  assert.ok(text.includes('没有补发出去') && text.includes('确认不了 TA 是否已收到发现通知'), text);
+  assert.ok(!text.includes('发现同步待补') && !text.includes('TA 那边还看不到入口') && !text.includes('发现通知待补发'), text);
+  failing = false;
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '补发发现通知').fire('click');
+  await flush();
+  assert.equal(badgeOf(page, row()), '可用');
+  assert.ok(!row().textContent.includes('没有补发出去'), row().textContent);
+});
+
+const ENTRY_C = { sessionShare: { kind: 'coda/thread@1', id: 'tc', title: 'C 上的会话', memberId: 'c' } };
+
+test('with TA\'s detail closed, a holder check that fails is not taken for "not granted": the form says it cannot check, keeps 授权只读 disabled and offers 重新核对; once the recheck answers none the grant goes through', async t => {
+  const book = pageBook();
+  let down = true;
+  const grants = (target, op, input) => {
+    if (op === 'list' && input.subject && down) throw refusedWith('peer_offline', 'C 暂时连不上');
+    return book.handle(target, op, input);
+  };
+  const { page, log } = await open(t, { machines: [A, B, BARE_C], args: ENTRY_C, grants, share: gateways().share });
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  feed(log, 'b', { friends: [PERSON('n2')] });
+  await flush();
+  const form = formOf(page), foot = () => footOf(page, form), submit = () => buttonIn(page, foot(), '授权只读');
+  pickIn(page, form, identityTitle(FRIEND)).fire('click');
+  await flush();
+  assert.equal(submit().disabled, true);
+  assert.ok(foot().textContent.includes('核对不了 TA 是否已有这个会话的授权') && foot().textContent.includes('C 暂时连不上'), foot().textContent);
+  submit().fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue'), [], 'nothing issued while it cannot be checked');
+  down = false;
+  buttonIn(page, foot(), '重新核对').fire('click');
+  assert.ok(foot().textContent.includes('正在核对 TA 是否已有这个会话的授权'), foot().textContent);
+  await flush();
+  assert.equal(submit().disabled, false);
+  assert.ok(!foot().textContent.includes('核对不了'), foot().textContent);
+  submit().fire('click');
+  await flush();
+  assert.equal(form.hidden, true);
+  assert.deepEqual(book.grants.map(g => [g.grantId, g.state]), [['g1', 'active']]);
+});
+
+test('with TA\'s detail closed, every reselection asks the holder again: after TA\'s grant is revoked elsewhere while the form is open, switching to another friend and back clears 已授给 TA; a late answer for the friend switched away from is dropped', async t => {
+  const book = pageBook(), slow = deferred();
+  book.grants.push(onC({ grantId: 'g0' }));
+  const grants = (target, op, input) => (op === 'list' && input.subject?.key === OTHER ? slow.promise : book.handle(target, op, input));
+  const { page, log } = await open(t, { machines: [A, B, BARE_C], args: ENTRY_C, grants, share: gateways().share });
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  feed(log, 'b', { friends: [{ node: 'n3', author: OTHER, bound: true, certified: true, machine: MACHINE_2, peerNode: 'other-mac' }] });
+  await flush();
+  const form = formOf(page), foot = () => footOf(page, form), submit = () => buttonIn(page, foot(), '授权只读');
+  const choose = async title => { if (!pickIn(page, form, title)) buttonIn(page, form, '更换').fire('click'); pickIn(page, form, title).fire('click'); await flush(); };
+  const checks = key => log.queries.filter(q => q.target.kind === RG && q.params.subject?.key === key).length;
+  await choose(identityTitle(FRIEND));
+  assert.equal(submit().disabled, true);
+  assert.ok(foot().textContent.includes('已授给 TA'), foot().textContent);
+  // 别处把它撤了：表单开着。
+  book.grants[0].state = 'revoked';
+  await choose(identityTitle(OTHER));
+  assert.ok(foot().textContent.includes('正在核对') && submit().disabled, foot().textContent);
+  await choose(identityTitle(FRIEND));
+  assert.equal(checks(FRIEND), 2, 'asked again on reselecting TA');
+  assert.equal(submit().disabled, false);
+  assert.ok(!foot().textContent.includes('已授给 TA'), foot().textContent);
+  // 换走的那位晚到的回答（说已授过）丢掉，不盖掉此刻的结果。
+  slow.resolve({ grants: [onC({ grantId: 'gx', subject: { kind: 'rootAuthor', key: OTHER } })] });
+  await flush();
+  assert.equal(submit().disabled, false);
+  assert.ok(!foot().textContent.includes('已授给 TA'), foot().textContent);
+  submit().fire('click');
+  await flush();
+  assert.equal(form.hidden, true);
+  assert.deepEqual(book.grants.map(g => [g.grantId, g.state]), [['g0', 'revoked'], ['g2', 'active']]);
 });

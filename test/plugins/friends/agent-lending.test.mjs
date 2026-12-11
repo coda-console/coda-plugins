@@ -202,7 +202,7 @@ test('the bridge protocol is valid, exposes its friend streams and only reads co
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read']);
   assert.equal(manifest.contributes.agentWorkspaceDriver, undefined);
-  assert.equal(manifest.engines.coda, 61);
+  assert.equal(manifest.engines.coda, 72);
 });
 
 // 好友桥入口：不论有没有 Agent 授权，启动就以机器钥匙公开发 { v: 1, holder, bridge }，互认好友据此找到本机的桥（领红包）；

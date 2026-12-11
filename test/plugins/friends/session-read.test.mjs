@@ -543,3 +543,222 @@ test('请求账坏了（截断的 JSON、顶层是数组或 null、requests 是�
     assert.equal(t.coda.calls.length, calls, 'nothing signed or retracted');
   } finally { await t.cleanup(); }
 });
+
+// ---- 跨机 v2：发现通知（网关 B）、接收网关 C 的选路与签发网关 B 的单跳委托 ----
+// 四台的角色：A 是持有会话的那台（不必装好友插件），B 是己方发通知、转读的网关，C 是好友那边接收、选路的网关，D 是好友读会话的客户端。
+const HOLDER = '9f0c0a9e-6d0b-4a4c-9a36-0c4b8ae7e0d1', GRANT = 'grant-7';
+const BM = key('f');
+// 绑着个人证书的 B：作者（签发人根身份）是 MK，机器钥匙是 BM。
+const personal = () => setup({ certificate: { root: MK, active: true }, machine: BM });
+const notice = (author, id, issuerRoot, more = {}) => ({ author, kind: KIND_SESSION_READ, id, version: 1, local: false, audience: [MK],
+  body: { v: 2, grantId: id, holder: HOLDER, issuerRoot, target: { kind: THREAD.kind, id: 'their-thread', operation: 'read', title: '对方的会话' } }, ...more });
+const get = (path, headers = {}) => new Request(`http://friends.local${path}`, { headers });
+// 替身 openStream：按顺序答（函数抛错是拒绝，返回值是应答），记下每次打开的记录、流名与参数。
+function streams(coda, ...answers) {
+  const opened = [];
+  coda.openStream = async (ref, name, options) => { opened.push({ ref, name, options }); const answer = answers.shift(); return typeof answer === 'function' ? answer() : answer; };
+  return opened;
+}
+const v2Query = more => `share=${GRANT}&author=${encodeURIComponent(F1)}&holder=${HOLDER}&kind=${encodeURIComponent(THREAD.kind)}&session=t-a${more ?? ''}`;
+const client = { caller: { role: 'client', local: true }, signal: AbortSignal.timeout(5000) };
+const friendOf = (more = {}) => ({ caller: { friend: { author: F1, channel: 'node:p1', scope: 'tailnet/x', machine: F1M, bindingAuthor: F1, rootAuthor: F1, ...more } }, signal: AbortSignal.timeout(5000) });
+
+test('v2 发现通知：绑着个人证书的网关 B 以机器钥匙直签 { v: 2, grantId, holder, issuerRoot, target }，受众是好友的根身份；列在 announced，不混进 v1 的 granted；撤回保留原内容、受众为空', async () => {
+  const t = await personal();
+  try {
+    const announced = await t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: { kind: THREAD.kind, id: 't-a', title: 'A 上的会话' } });
+    assert.deepEqual(announced, { grantId: GRANT, state: 'announced' });
+    const body = { v: 2, grantId: GRANT, holder: HOLDER, issuerRoot: MK, target: { kind: THREAD.kind, id: 't-a', operation: 'read', title: 'A 上的会话' } };
+    assert.deepEqual(t.coda.calls, [{ kind: KIND_SESSION_READ, id: GRANT, body, audience: [F1], signer: 'machine', expectAuthor: BM }]);
+    const listed = await t.sessions.list();
+    assert.deepEqual([listed.granted, listed.announced], [[], [{ grantId: GRANT, holder: HOLDER, to: F1, target: body.target }]]);
+    // 同一授权号再发（补发）是同一条。
+    await t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: { kind: THREAD.kind, id: 't-a', title: 'A 上的会话' } });
+    assert.equal(t.coda.records.filter(r => r.id === GRANT).length, 1);
+    assert.deepEqual(await t.sessions.unannounce({ grantId: GRANT }), { grantId: GRANT, state: 'retracted' });
+    assert.deepEqual(t.coda.calls.at(-1), { kind: KIND_SESSION_READ, id: GRANT, body, audience: [], signer: 'machine', expectAuthor: BM });
+    assert.deepEqual((await t.sessions.list()).announced, []);
+    assert.deepEqual(await t.sessions.unannounce({ grantId: GRANT }), { grantId: GRANT, state: 'absent' }, 'already taken back: nothing sent');
+    assert.equal(t.coda.calls.length, 3);
+    await rejects(t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: { kind: 'coda/agent@1', id: 'x' } }), 'invalid_input');
+    await rejects(t.sessions.announce({ grantId: GRANT, holder: '', friend: F1, target: THREAD }), 'invalid_input');
+  } finally { await t.cleanup(); }
+});
+
+test('v2 发现通知：没有个人证书（只有机器身份）的网关发不了，什么也不发', async () => {
+  const t = await setup();
+  try {
+    await rejects(t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: THREAD }), 'invalid_state');
+    assert.equal(t.coda.calls.length, 0);
+  } finally { await t.cleanup(); }
+});
+
+test('v2 收到（接收网关 C）：认签发人根身份上带个人证书的已互认通道，不看发通知那台的机器钥匙；裸机器绑定、冲突、陌生的根身份与坏通知都不列，同一授权号只列一次', async () => {
+  const t = await setup();
+  try {
+    const someGateway = key('5'), otherGateway = key('6');
+    t.coda.records.push(notice(someGateway, GRANT, F1), notice(otherGateway, GRANT, F1),
+      notice(someGateway, 'grant-bare', F2), notice(someGateway, 'grant-conflict', F4), notice(someGateway, 'grant-stranger', STRANGER),
+      notice(someGateway, 'grant-bad', F1, { body: { ...notice(someGateway, 'x', F1).body, grantId: 'not-the-id' } }),
+      notice(someGateway, 'grant-gone', F1, { audience: [] }));
+    const { received } = await t.sessions.list();
+    assert.deepEqual(received, [{ v: 2, id: GRANT, from: F1, holder: HOLDER, target: { kind: THREAD.kind, id: 'their-thread', operation: 'read', title: '对方的会话' }, channel: { node: 'n1', peerNode: 'p1' } }]);
+  } finally { await t.cleanup(); }
+});
+
+// C 上连到签发人 F1 的通道：c2 较新、c1 较旧，c3 冲突、c4 是裸机器绑定（都不走）。
+const ROUTES = [
+  { node: 'c1', scope: 's1', author: F1, bound: true, machine: F1M, certified: true, updatedAt: 1 },
+  { node: 'c2', scope: 's2', author: F1, bound: true, machine: key('7'), certified: true, updatedAt: 3 },
+  { node: 'c3', scope: 's3', author: F1, bound: true, machine: key('8'), certified: true, conflict: { reason: 'x' }, updatedAt: 9 },
+  { node: 'c4', scope: 's4', author: F1, bound: true, machine: key('6'), certified: false, updatedAt: 8 },
+];
+const viaChannel = (node, scope, path) => `/${node}/${scope}/${encodeURIComponent('friends/session-share@1')}/local/streams/share${path}`;
+
+test('v2 读（接收网关 C）：只收本机客户端；按签发人根身份选个人证书通道，较新的在前，跳过冲突与裸机器绑定；透传授权号、持有机、会话、分页与 Range，不带签发人', async () => {
+  const t = await setup({ friends: ROUTES });
+  try {
+    const answer = new Response('page', { status: 206, headers: { 'content-range': 'bytes 0-3/9' } });
+    const opened = streams(t.coda, answer);
+    const response = await t.sessions.outgoing('me', get(`/history?${v2Query('&limit=20&before=41')}`, { range: 'bytes=0-3', 'if-range': '"e1"', cookie: 'x' }), client);
+    assert.equal(response, answer, 'the answer B gave, as it is');
+    assert.equal(opened.length, 1);
+    const [{ ref, name, options }] = opened, search = new URLSearchParams(options.search);
+    assert.deepEqual([ref, name, options.suffix], [{ kind: ACCORD, id: 'local' }, 'friend', viaChannel('c2', 's2', '/history')]);
+    assert.deepEqual(Object.fromEntries(search), { limit: '20', before: '41', share: GRANT, holder: HOLDER, kind: THREAD.kind, session: 't-a' });
+    assert.deepEqual(options.headers, { range: 'bytes=0-3', 'if-range': '"e1"' });
+    for (const caller of [{ friend: { author: F1, channel: 'node:x', scope: 's' } }, { plugin: 'other' }, { machine: 'elsewhere', role: 'client' }, {}]) {
+      await rejects(t.sessions.outgoing('me', get(`/history?${v2Query()}`), { caller, signal: client.signal }), 'forbidden');
+    }
+    assert.equal(opened.length, 1, 'nothing opened for a friend, a plugin or another machine');
+    await rejects(t.sessions.outgoing('me', get(`/history?${v2Query().replace('coda%2Fthread%401', 'coda%2Fagent%401')}`), client), 'invalid_input');
+    await rejects(t.sessions.outgoing('me', get(`/history?${v2Query().replace(encodeURIComponent(F1), encodeURIComponent(STRANGER))}`), client), 'not_found');
+    await rejects(t.sessions.outgoing('me', new Request(`http://friends.local/history?${v2Query()}`, { method: 'POST', body: 'x' }), client), 'method_not_allowed');
+    await rejects(t.sessions.outgoing('me', get(`/secrets?${v2Query()}`), client), 'not_found');
+    assert.equal(opened.length, 1);
+  } finally { await t.cleanup(); }
+});
+
+test('v2 读（接收网关 C）：首选的网关 B 连不上就换下一条在线通道；都连不上答 gateway_unreachable；B 答的持有机离线、已撤销原样带回，不再换路；本机没收到通知或收到已撤的通知都照样去问', async () => {
+  const t = await setup({ friends: ROUTES });
+  try {
+    // 本机这份通知已撤（受众为空）：C 不据此拒绝，正本在持有机。
+    t.coda.records.push(notice(key('5'), GRANT, F1, { audience: [] }));
+    const ok = new Response('{}');
+    let opened = streams(t.coda, () => { throw fail('peer_offline', '好友现在连不上'); }, ok);
+    assert.equal(await t.sessions.outgoing('me', get(`/status?${v2Query()}`), client), ok);
+    assert.deepEqual(opened.map(o => o.options.suffix), [viaChannel('c2', 's2', '/status'), viaChannel('c1', 's1', '/status')], 'B1 unreachable, B2 asked');
+    opened = streams(t.coda, () => { throw fail('peer_offline', '好友现在连不上'); }, () => { throw fail('service_unavailable', '连不上'); });
+    await rejects(t.sessions.outgoing('me', get(`/status?${v2Query()}`), client), 'gateway_unreachable');
+    assert.equal(opened.length, 2, 'every gateway was tried');
+    for (const code of ['holder_offline', 'revoked', 'forbidden']) {
+      opened = streams(t.coda, () => { throw fail(code, code); }, ok);
+      await rejects(t.sessions.outgoing('me', get(`/status?${v2Query()}`), client), code);
+      assert.equal(opened.length, 1, `${code} is B's answer: no other gateway is asked`);
+    }
+  } finally { await t.cleanup(); }
+});
+
+test('v2 读（签发网关 B）：只认带个人证书（rootAuthor）的好友；经 delegateFriend: holder 单跳委托打开持有机 A 上那条会话的 friend-read 流，只读路径、分页与 Range 原样，206 与 Content-Range 原样带回', async () => {
+  const t = await setup();
+  try {
+    const answer = new Response('bytes', { status: 206, headers: { 'content-range': 'bytes 0-4/10' } });
+    const opened = streams(t.coda, answer);
+    for (const friend of [{ rootAuthor: undefined }, { rootAuthor: 'not-a-key' }]) {
+      await rejects(t.sessions.incoming(get(`/history?${v2Query()}`), friendOf(friend)), 'forbidden');
+    }
+    await rejects(t.sessions.incoming(get(`/history?${v2Query()}`), { caller: { role: 'client', local: true }, signal: client.signal }), 'forbidden');
+    assert.equal(opened.length, 0, 'a bare machine friend reaches nothing');
+    const response = await t.sessions.incoming(get(`/media/m1/0?${v2Query('&limit=5')}`, { range: 'bytes=0-4' }), friendOf());
+    assert.equal(response, answer);
+    assert.equal(response.headers.get('content-range'), 'bytes 0-4/10');
+    const [{ ref, name, options }] = opened;
+    assert.deepEqual([ref, name, options.suffix, options.search, options.headers, options.delegateFriend],
+      [{ kind: THREAD.kind, id: 't-a' }, 'friend-read', '/media/m1/0', '?limit=5', { range: 'bytes=0-4' }, HOLDER]);
+    assert.ok(options.signal instanceof AbortSignal);
+    await rejects(t.sessions.incoming(get(`/history?${v2Query().replace('coda%2Fthread%401', 'coda%2Fagent%401')}`), friendOf()), 'invalid_input');
+    await rejects(t.sessions.incoming(get(`/history?${v2Query().replace(`holder=${HOLDER}`, 'holder=')}`), friendOf()), 'invalid_input');
+    assert.equal(opened.length, 1);
+  } finally { await t.cleanup(); }
+});
+
+test('v2 读（签发网关 B）：持有机 A 连不上（peer_offline、service_unavailable，或它不在了、离线时的 not_found）答 holder_offline；A 自己答的 revoked、forbidden 原样带回，越界的 not_found 作 HTTP 404 应答带回', async () => {
+  const t = await setup();
+  try {
+    const read = () => t.sessions.incoming(get(`/media/m1/9?${v2Query()}`), friendOf());
+    for (const code of ['peer_offline', 'service_unavailable']) {
+      streams(t.coda, () => { throw fail(code, '连不上'); });
+      await rejects(read(), 'holder_offline');
+    }
+    // A 不在目录里：not_found 是因为它不在。
+    streams(t.coda, () => { throw fail('not_found', '没有这条记录'); });
+    await rejects(read(), 'holder_offline');
+    t.coda.locals.set(`coda/machine@1\0${HOLDER}`, { kind: 'coda/machine@1', id: HOLDER, status: { offline: true } });
+    streams(t.coda, () => { throw fail('not_found', '没有这条记录'); });
+    await rejects(read(), 'holder_offline');
+    // A 在线：not_found 是它答的（附件越界），作 B 自己的 HTTP 404 应答带回，C 不会把它当成没打通的路。
+    t.coda.locals.set(`coda/machine@1\0${HOLDER}`, { kind: 'coda/machine@1', id: HOLDER, status: { offline: false } });
+    streams(t.coda, () => { throw fail('not_found', '没有第 9 个附件'); });
+    const answered = await read();
+    assert.deepEqual([answered.status, answered.headers.get('cache-control'), await answered.json()], [404, 'no-store', { error: { code: 'not_found', message: '没有第 9 个附件' } }]);
+    for (const code of ['revoked', 'forbidden']) {
+      streams(t.coda, () => { throw fail(code, code); });
+      await rejects(read(), code);
+    }
+  } finally { await t.cleanup(); }
+});
+
+test('v1 零回归：不带 holder、kind、session 的读照旧——B 转给 Accord 的 share 并带上好友通道；C 按签发机器公钥找通道，签发机已撤的答 revoked，不是给本机的答 forbidden', async () => {
+  const t = await setup({ friends: FRIENDS.map(friend => ({ ...friend, scope: 'tailnet/x' })) });
+  try {
+    const ok = new Response('{}');
+    let opened = streams(t.coda, ok);
+    assert.equal(await t.sessions.incoming(get(`/history?share=${ID}&limit=3`, { range: 'bytes=0-1' }), friendOf({ rootAuthor: undefined })), ok, 'v1 never asked for a personal certificate');
+    assert.deepEqual([opened[0].ref, opened[0].name, opened[0].options.suffix, opened[0].options.search, opened[0].options.headers],
+      [{ kind: ACCORD, id: 'local' }, 'share', '/history', '?limit=3&share=11111111-1111-4111-8111-111111111111&channel=node%3Ap1&scope=tailnet%2Fx', { range: 'bytes=0-1' }]);
+    await rejects(t.sessions.incoming(get('/history?share=not-a-uuid'), friendOf()), 'forbidden');
+    opened = streams(t.coda, ok);
+    assert.equal(await t.sessions.outgoing('me', get(`/status?share=${ID}&author=${encodeURIComponent(F1M)}`), client), ok);
+    assert.deepEqual([opened[0].ref, opened[0].name, opened[0].options.suffix, opened[0].options.search],
+      [{ kind: ACCORD, id: 'local' }, 'friend', viaChannel('n1', 'tailnet%2Fx', '/status'), `?share=${ID}`]);
+    t.coda.records.push({ author: F1M, kind: KIND_SESSION_READ, id: ID, version: 2, body: { target: THREAD }, audience: [], local: false });
+    await rejects(t.sessions.outgoing('me', get(`/status?share=${ID}&author=${encodeURIComponent(F1M)}`), client), 'revoked');
+    t.coda.records.splice(-1, 1, { author: F1M, kind: KIND_SESSION_READ, id: ID, version: 3, body: { target: THREAD }, audience: [F2], local: false });
+    await rejects(t.sessions.outgoing('me', get(`/status?share=${ID}&author=${encodeURIComponent(F1M)}`), client), 'forbidden');
+    // 待互认的通道不是路。
+    await rejects(t.sessions.outgoing('me', get(`/status?share=${ID}&author=${encodeURIComponent(F3M)}`), client), 'not_found');
+  } finally { await t.cleanup(); }
+});
+
+test('v2 读（接收网关 C）：首选通道在拨号前就失效（开流抛 not_found，如此刻已解绑、端点不符）时换到备用网关 B2 读成', async () => {
+  const t = await setup({ friends: ROUTES });
+  try {
+    const ok = new Response('{"messages":[]}');
+    const opened = streams(t.coda, () => { throw fail('not_found', '没有此刻绑定着的这位好友'); }, ok);
+    assert.equal(await t.sessions.outgoing('me', get(`/history?${v2Query()}`), client), ok);
+    assert.deepEqual(opened.map(o => o.options.suffix), [viaChannel('c2', 's2', '/history'), viaChannel('c1', 's1', '/history')], 'B1 was not reached, B2 answered');
+    const all = streams(t.coda, () => { throw fail('not_found', '没有此刻绑定着的这位好友'); }, () => { throw fail('not_found', '插件没有登记这个流式服务'); });
+    await rejects(t.sessions.outgoing('me', get(`/history?${v2Query()}`), client), 'gateway_unreachable');
+    assert.equal(all.length, 2);
+  } finally { await t.cleanup(); }
+});
+
+test('v2 读（接收网关 C）：B1 连通了、持有机 A 答的业务 not_found（经 B 作 HTTP 404 应答）原样带回，不换到 B2', async () => {
+  const c = await setup({ friends: ROUTES }), b = await setup();
+  try {
+    // B 上：持有机在线，它答这条会话的附件不存在。
+    b.coda.locals.set(`coda/machine@1\0${HOLDER}`, { kind: 'coda/machine@1', id: HOLDER, status: { offline: false } });
+    const atHolder = streams(b.coda, () => { throw fail('not_found', '没有第 9 个附件'); });
+    // C 开到对方网关的流就是 B 的 share 流（incoming），来访的是带根身份的好友。
+    const opened = [];
+    c.coda.openStream = async (ref, name, options) => {
+      opened.push(options.suffix);
+      const [, path] = options.suffix.split('/streams/share');
+      return b.sessions.incoming(new Request(`http://friends.local${path}${options.search}`, { headers: options.headers }), friendOf());
+    };
+    const answer = await c.sessions.outgoing('me', get(`/media/m1/9?${v2Query()}`), client);
+    assert.deepEqual([answer.status, await answer.json()], [404, { error: { code: 'not_found', message: '没有第 9 个附件' } }]);
+    assert.deepEqual(opened, [viaChannel('c2', 's2', '/media/m1/9')], 'only B1 was asked');
+    assert.deepEqual([atHolder.length, atHolder[0].options.delegateFriend], [1, HOLDER]);
+  } finally { await c.cleanup(); await b.cleanup(); }
+});

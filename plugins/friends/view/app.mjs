@@ -542,9 +542,10 @@ function readResources(names = [...Object.keys(READS), 'sessions'], { poll = fal
       }, error => { if (!current(d, m.id, name, gen)) return; if (name !== 'titles') d.reads[m.id][name] = { error }; draw(); });
     }
   }
+  // 会话：装了好友插件的各台的 sessions.list，另读每台在线持有机（含没装好友插件的）coda/resource-grant@1 上的会话授权。
   if (names.includes('sessions')) {
-    const gens = new Map(online.map(m => [m.id, nextGen(d, m.id, 'sessions')]));
-    sessions.list(online, ask).then(reads => {
+    const gens = new Map(members.map(m => [m.id, nextGen(d, m.id, 'sessions')]));
+    sessions.list(members, ask, coda).then(reads => {
       for (const [id, value] of Object.entries(reads)) if (current(d, id, 'sessions', gens.get(id))) Object.assign(d.reads[id] ??= {}, value);
       draw();
     });
@@ -560,10 +561,14 @@ function refreshShared(m, targets) {
 // 借入目标是不是这位好友的：按接入的通道（或好友公钥、机器钥匙）对到条目。
 const ownsBorrowed = (f, m, t) => f.connections.some(c => c.memberId === m.id && (c.node === t.channel || (friendAuthor(f) && t.friend === friendAuthor(f)) || (c.peerMachine && c.peerMachine === t.friend)));
 
+// 这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`）：只记授出落盘时网关都离线或都没发出去的，补发成了就拿掉；
+// 投影据此标「发现同步待补」，网关离线、列表读不全时也不当成已同步。补发没成不往里记：原来确认不了的仍是「发现同步未确认」，错误另写在那一行上。
+const unannounced = new Set();
+const noticeKey = grant => `${grant.resource.holder}\u0000${grant.grantId}`;
 // 投影：这位好友（与同作者按单机归属的旧授权）的授出、收到；带上写管线里结果不明的授出。
 function projection(d) {
   const requests = writes.all().filter(e => ['grants.grant', 'agents.grant', 'sessions.grant'].includes(e.pending.operation)).map(e => e.pending);
-  return projectResources({ members, friends, reads: d.reads, requests });
+  return projectResources({ members, friends, reads: d.reads, requests, unannounced });
 }
 function friendGroups(d, f) {
   const all = projection(d), author = friendAuthor(f);
@@ -572,10 +577,10 @@ function friendGroups(d, f) {
   const legacy = f.identityKind === 'person' && author ? all.friends.filter(g => g.key !== f.key && g.key.endsWith(`:a:${author}`) && !friends.some(one => one.key === g.key)) : [];
   return { mine, legacy, problems: all.problems, truncated: all.truncated };
 }
-// 这位好友此刻的授出行（统一表单据此判断「已授给 TA」）。
+// 这位好友此刻的授出行（统一表单据此判断「已授给 TA」）；TA 的详情没开着时给 null（这一页不知道，表单自己向持有机核对）。
 function outRowsOf(f) {
   const d = state.detail;
-  if (!d || !f || d.key !== f.key) return [];
+  if (!d || !f || d.key !== f.key) return null;
   const { mine } = friendGroups(d, f);
   return mine ? [...mine.out.session, ...mine.out.agent, ...mine.out.exec] : [];
 }
@@ -583,7 +588,7 @@ function outRowsOf(f) {
 const STATUS_LABEL = { active: ['可用', 'bound'], holder_offline: ['持有机离线', 'pending'], gateway_unreachable: ['网关不可达', 'pending'], unavailable: ['不可用', 'pending'],
   catalog_pending: ['目录待同步', 'pending'], exhausted: ['已用完', 'pending'], paused_audit: ['待核算，已暂停', 'conflict'], pending: ['待确认', 'busy'],
   unconfirmed: ['结果无法确认', 'conflict'], revoked: ['已撤销', 'conflict'], expired: ['已过期', 'pending'] };
-const SOURCE_TEXT = { grants: '授出的远程执行', proxies: 'TA 授给我的远程执行', agents: '借出的 Agent', borrowed: '借入的 Agent', sessions: '会话共享' };
+const SOURCE_TEXT = { grants: '授出的远程执行', proxies: 'TA 授给我的远程执行', agents: '借出的 Agent', borrowed: '借入的 Agent', sessions: '会话共享', resourceGrants: '持有机上的会话授权' };
 // 远程执行行的细分状态（投影只分大类）。
 const EXEC_NOTE = { target_off: '目标已关闭', target_missing: '目标不在了', target_offline: '目标离线', target_unreachable: '读不到目标', no_identity: '读不出本机身份', revoking: '撤销中，正在取消对方的调用',
   machine_changed: '本机的机器钥匙变了，授权已停用', grantee_changed: 'TA 换了签名身份，授权已停用' };
@@ -628,6 +633,11 @@ function resourceRow(d, f, row) {
     const subject = raw.subject ?? (raw.machine ? { kind: 'machine', key: raw.machine } : null);
     if (subject?.kind === 'machine') notes.push(`旧版单机授权（机器 @${shortAuthor(subject.key)}）`);
   }
+  // 跨机会话授权已在持有机生效、看不到好友的发现通知：确实没发的写「待补」，有网关读不到、确认不了的写「未确认」；都照样能撤、能补发。
+  if (row.type === 'session' && row.status === 'catalog_pending') {
+    if (raw.discovery === 'unknown') { badge = ['发现同步未确认', 'pending']; notes.push('授权已在持有机生效；有网关此刻读不到，确认不了 TA 是否已收到发现通知：可补发，或随时撤销'); }
+    else { badge = ['发现同步待补', 'pending']; notes.push('授权已在持有机生效，TA 那边还看不到入口：补发发现通知，或随时撤销'); }
+  }
   if (write) {
     const revoking = write.pending.operation.endsWith('.revoke');
     badge = write.pending.state === 'unconfirmed' ? STATUS_LABEL.unconfirmed : [revoking ? '撤销待确认' : request ? '结果待确认' : '改动待确认', 'busy'];
@@ -642,6 +652,7 @@ function resourceRow(d, f, row) {
       ...(row.actions.includes('restrict') && EDITABLE.has(raw.status ?? 'available') ? [{ label: '修改范围…', run: e => { state.menu = null; shareForm.open({ mode: 'restrict', friend: f, row, trigger: e?.currentTarget }); draw(); } }] : []),
       ...(row.actions.includes('edit') ? [{ label: '修改展示名…', run: e => { state.menu = null; shareForm.open({ mode: 'rename', friend: f, row, trigger: e?.currentTarget }); draw(); } }] : []),
       ...(row.actions.includes('open') ? [{ label: '打开只读会话', run: () => openSession(d, row) }] : []),
+      ...(row.actions.includes('announce') ? [{ label: '补发发现通知', run: () => announceRow(d, f, row) }] : []),
       ...(row.actions.includes('details') ? [{ label: '详情', run: e => { state.menu = null; openExecDetail(f, row, e?.currentTarget); draw(); } }] : []),
       ...(row.actions.includes('revoke') ? [{ label: '撤销', note: REVOKE_NOTE[row.type], danger: true, run: () => revokeRow(d, f, row) }] : []),
     ];
@@ -659,12 +670,24 @@ async function revokeRow(d, f, row) {
   d.rowErrors.delete(row.key);
   if (!member) { d.rowErrors.set(row.key, '签发这份授权的电脑不在这个视图里，没有撤销'); return draw(); }
   const { raw } = row;
+  // 会话：跨机的（v2）只发给持有机，网关都离线也照样撤；历史单机的交给签发它的那台。
   const call = row.type === 'exec' ? { operation: 'grants.revoke', input: { grant: row.grantId } }
     : row.type === 'agent' ? { operation: 'agents.revoke', input: { agent: row.resource.id, holder: row.resource.holder, grant: row.grantId } }
-      : { operation: 'sessions.revoke', input: { id: raw.id }, send: body => sessions.revoke({ member, id: raw.id, requestId: body.requestId }, ask),
-        look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
+      : raw.v === 2 ? { operation: 'sessions.revoke', input: { grant: row.grantId }, send: body => sessions.revoke({ member, members, grant: raw, requestId: body.requestId }, ask, coda),
+        look: pending => sessions.lookup({ member, requestId: pending.requestId, v2: true }, ask, coda) }
+        : { operation: 'sessions.revoke', input: { id: raw.id }, send: body => sessions.revoke({ member, id: raw.id, requestId: body.requestId }, ask),
+          look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
   // 明确没撤成（首发或之后的后台重试）由写管线的 onChange 写在这一行上。撤销按授权号收回，重发只会再收回同一份，不会恢复或盖掉什么：照旧自动重发。
   await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key }, autoRetry: true });
+  draw();
+}
+// 补发跨机会话授权的发现通知：经此刻在线的个人证书通道所在的网关逐台试。
+async function announceRow(d, f, row) {
+  state.menu = null;
+  d.rowErrors.delete(row.key);
+  if (await sessions.announce({ members, friend: f, grant: row.raw, title: row.resource.name }, ask)) unannounced.delete(noticeKey(row.raw));
+  else d.rowErrors.set(row.key, '没有补发出去：TA 所在的网关此刻都连不上或都没发出去');
+  readResources(['sessions']);
   draw();
 }
 async function openSession(d, row) {
@@ -1283,7 +1306,9 @@ function removalBlock(m) {
 // 写有变化：开着的表单跟着更新；落到终态的重读详情的资源。一行上的写（撤销、改范围、改名，meta.rowKey）明确没成（首发或后台重试被正本机拒绝），
 // 原因按（好友键, 行键）记进 writeErrors，不让待确认标记悄悄消失；这一行再有新的写在途就先拿掉旧原因。
 const writes = createWrites({ ask, members, onChange: entry => {
-  const { rowKey } = entry.meta, { state: phase, operation, error, friendKey } = entry.pending;
+  const { rowKey } = entry.meta, { state: phase, operation, error, friendKey, outcome } = entry.pending;
+  // 跨机会话授权落盘了、发现通知没发出去（announcedBy 为 null）：记下，投影据此标待补。
+  if (phase === 'done' && operation === 'sessions.grant' && outcome?.announcedBy === null) unannounced.add(noticeKey(outcome));
   if (rowKey && phase === 'failed') writeErrors.set(writeKey(friendKey, rowKey), `${operation.endsWith('.revoke') ? '没有撤销' : '没有改成'}：${error}`);
   else if (rowKey && phase === 'pending') writeErrors.delete(writeKey(friendKey, rowKey));
   shareForm.onWrite(entry);
@@ -1292,12 +1317,12 @@ const writes = createWrites({ ask, members, onChange: entry => {
   draw();
 } });
 const dialogs = { make: makeDialog, show: showDialog, close: closeDialog };
-const shareForm = createShareForm({ ask, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
+const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
   grantTable: id => grantTables.get(id), ensureGrantTables });
 const packetForm = createPacketForm({ ask, writes, dialogs, coda, multi, formatTime, shareRow, closeMenu: () => { state.menu = null; }, draw: () => draw() });
 const openPackets = (m, trigger) => packetForm.open(m, trigger);
 
-// 从会话入口带 args.sessionShare 打开：按会话目标上写明的持有机预填会话资源（session-adapter 的 locate，不默认取第一台），授予对象由人选。
+// 从会话入口带 args.sessionShare 打开：按会话目标上写明的持有机预填会话资源（session-adapter 的 locate，不默认取第一台；持有机可以没装好友插件），授予对象由人选。
 let pendingShare = null;
 function requestSessionShare(args) {
   const target = args?.sessionShare;
@@ -1307,7 +1332,7 @@ function requestSessionShare(args) {
 }
 function flushShare() {
   if (!pendingShare || !firstRead) return;
-  const { member, target } = sessions.locate(members.filter(m => m.loaded), pendingShare);
+  const { member, target } = sessions.locate(members, pendingShare);
   pendingShare = null;
   const resource = member ? { key: `session:${member.id}:${target.id}`, type: 'session', id: target.id, name: target.title ?? target.id, sub: target.kind, holder: member.id, holderName: holderLabel(members, member.id, member.name),
     why: '', raw: { ...target, memberId: member.id } } : null;

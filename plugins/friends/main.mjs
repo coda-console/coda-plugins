@@ -59,6 +59,9 @@ export async function activate(coda) {
     'sessions.grant': sessionShares.grant,
     'sessions.revoke': sessionShares.revoke,
     'sessions.lookup': sessionShares.lookup,
+    // 跨机 v2 会话授权（正本在持有机的 coda/resource-grant@1）的发现通知：本机作网关发出、撤回。
+    'sessions.announce': sessionShares.announce,
+    'sessions.unannounce': sessionShares.unannounce,
     ...Object.fromEntries(HOLDER_ACTIONS.map(name => [name, input => {
       if (!holder) throw new Error('这台机器没有插件状态目录，好友授权存不下');
       return holder.self[name](input);

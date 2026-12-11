@@ -262,3 +262,38 @@ test('a corrupt grants table is that machine\'s read problem with the file, not 
   const [pending] = rowsOf(model, `person:${PAL}`).out.exec;
   assert.deepEqual([pending.status, pending.scopeSummary], ['pending', '仅限目录：/srv']);
 });
+
+test('v2 session grants: read from holder A\'s grant book (A need not have the friends plugin), revoked only at A; a v1 row of the same key yields to it; without a seen notice it is never usable: missing while every gateway\'s list was read or the page knows it went unannounced, unknown otherwise; a cached read of an offline A is holder offline', () => {
+  const { members, friends } = space();
+  const holderA = { id: 'mac-h', name: 'H', offline: false, entry: null, author: null, friends: [], loaded: false };
+  const grant = (grantId, more = {}) => ({ grantId, resource: { kind: THREAD, id: 't-h', holder: 'mac-h' }, subject: { kind: 'rootAuthor', key: PAL }, capability: 'session-read',
+    state: 'active', createdAt: 1, updatedAt: 1, display: { resourceTitle: '持有机上的会话' }, ...more });
+  const STRANGER_ROOT = KEY('8');
+  const lists = { 'mac-a': { sessions: { granted: [], announced: [{ grantId: 'g-1', holder: 'mac-h', to: PAL, target: { kind: THREAD, id: 't-h', title: '通知里的标题' } }], received: [] } },
+    'mac-b': { sessions: { granted: [], announced: [], received: [] } }, 'mac-c': { sessions: { granted: [], announced: [], received: [] } } };
+  const all = [...members, holderA];
+  const model = projectResources({ members: all, friends, reads: { ...lists,
+    'mac-h': { resourceGrants: { grants: [grant('g-1'), grant('g-2'), grant('g-3', { subject: { kind: 'rootAuthor', key: STRANGER_ROOT } })] } } } });
+  const pal = rowsOf(model, `person:${PAL}`);
+  assert.deepEqual(pal.out.session.map(r => [r.grantId, r.status, r.revokeTargetMachine, r.gatewayMachine, r.resource.name]),
+    [['g-1', 'active', 'mac-h', 'mac-a', '持有机上的会话'], ['g-2', 'catalog_pending', 'mac-h', 'mac-h', '持有机上的会话']]);
+  assert.deepEqual(pal.out.session[1].actions, ['revoke', 'announce'], 'still revocable, and the notice can be sent again');
+  assert.deepEqual(pal.out.session.map(r => r.raw.discovery), [undefined, 'missing']);
+  const stranger = rowsOf(model, `person:${STRANGER_ROOT}`);
+  assert.deepEqual([stranger.friend, stranger.out.session.map(r => [r.grantId, r.identityKind])], [null, [['g-3', 'person']]], 'a root not among the friends still gets its person row');
+  // 有一台装了好友插件的读不到：看不到通知的照样不算可用，标「确认不了」（unknown）；这一页明确没发出去的（unannounced）仍是确实没发（missing），补发、撤销都在。
+  const down = { ...lists, 'mac-c': { sessions: { error: Object.assign(new Error('没回'), { code: 'timeout' }) } }, 'mac-h': { resourceGrants: { grants: [grant('g-1'), grant('g-2'), grant('g-4')] } } };
+  const unsure = projectResources({ members: all, friends, reads: down, unannounced: new Set(['mac-h\u0000g-4']) });
+  assert.deepEqual(rowsOf(unsure, `person:${PAL}`).out.session.map(r => [r.grantId, r.status, r.raw.discovery, r.actions, r.revokeTargetMachine]),
+    [['g-1', 'active', undefined, ['revoke'], 'mac-h'], ['g-2', 'catalog_pending', 'unknown', ['revoke', 'announce'], 'mac-h'], ['g-4', 'catalog_pending', 'missing', ['revoke', 'announce'], 'mac-h']]);
+  assert.match(rowsOf(unsure, `person:${PAL}`).out.session[1].originNote, /发现通知是否已发出未确认/);
+  // 持有机就是装了好友插件的 mac-a，v1 的旧列表里混着同号的一条：只留 v2。
+  const same = projectResources({ members, friends, reads: { ...lists,
+    'mac-a': { sessions: { ...lists['mac-a'].sessions, granted: [{ id: 'g-9', to: PAL, target: { kind: THREAD, id: 't-a', title: '旧' }, state: 'active' }] },
+      resourceGrants: { grants: [{ ...grant('g-9'), resource: { kind: THREAD, id: 't-a', holder: 'mac-a' } }] } } } });
+  assert.deepEqual(rowsOf(same, `person:${PAL}`).out.session.map(r => [r.grantId, r.raw.v, r.originNote.startsWith('正本在持有机')]), [['g-9', 2, true]]);
+  // 读到之后持有机离线了：持有机离线，撤权仍只发给它。
+  const away = projectResources({ members: [...members, { ...holderA, offline: true }], friends, reads: { ...lists, 'mac-h': { resourceGrants: { grants: [grant('g-1')] } } } });
+  assert.deepEqual(rowsOf(away, `person:${PAL}`).out.session.map(r => [r.status, r.revokeTargetMachine, r.actions]), [['holder_offline', 'mac-h', ['revoke']]]);
+  assert.deepEqual(model.problems, []);
+});

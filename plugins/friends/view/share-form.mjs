@@ -183,6 +183,8 @@ export function holderLabel(members, id, name, others = []) {
 }
 
 const bound = friend => friend.connections.some(c => c.status === 'bound');
+// 还算授着的会话授出行：可用、持有机离线、发现同步待补，以及正在授出的。
+const SESSION_LIVE = ['active', 'holder_offline', 'catalog_pending', 'pending'];
 const authorOf = friend => friend.rootAuthor ?? friend.author ?? null;
 const certifiedRoot = friend => (friend.identityKind === 'person' ? friend.rootAuthor : null);
 const LABEL_BAD = /[\u0000-\u001f\u007f]/;
@@ -190,13 +192,13 @@ const labelProblem = label => (label.length > LABEL_MAX ? `展示名至多 ${LAB
 const utc = ms => new Date(ms).toISOString();
 
 /**
- * `env`：`ask`、`members`、`writes`（createWrites）、`dialogs`（`make`、`show`、`close`）、`friends()`（此刻的全空间好友）、
- * `titleOf(friend)`、`outRows(friend)`（这位好友此刻投影出的授出行）、`onDone(entry)`（写落到终态后，页面据此重读）、
+ * `env`：`ask`、`coda`（页面的 window.coda，会话授权直调持有机）、`members`、`writes`（createWrites）、`dialogs`（`make`、`show`、`close`）、`friends()`（此刻的全空间好友）、
+ * `titleOf(friend)`、`outRows(friend)`（这位好友此刻投影出的授出行；TA 的详情没开着时为 null）、`onDone(entry)`（写落到终态后，页面据此重读）、
  * `grantTable(memberId)`（页面与详情共用的那台远程执行授权表健康：`{ state: 'loading' | 'healthy' | 'corrupt' | 'unreadable' }`，没读过是 undefined）、
  * `ensureGrantTables(memberIds, { recheck })`（给还没读过的补读一次 grants.list，`recheck` 时已结案的也重读核验；在读的不重发，读回来页面会重画）。
  */
 export function createShareForm(env) {
-  const { ask, members, writes, dialogs } = env;
+  const { ask, coda, members, writes, dialogs } = env;
   const dialog = dialogs.make({ title: '授予', close: '取消', foot: true, cancel: () => close(), onClose: () => { f = null; } });
   let f = null;
   const memberById = id => members.find(m => m.id === id);
@@ -236,7 +238,7 @@ export function createShareForm(env) {
   function open({ mode = 'grant', friend = null, type = null, resource = null, row = null, notice = null, trigger }) {
     f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
       dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, problems: [] }, catalogGen: 0, problem: null, notice,
-      entry: null, busy: false };
+      entry: null, busy: false, held: null };
     dialog.heading.textContent = mode === 'restrict' ? '修改范围' : mode === 'rename' ? '修改展示名' : '授予';
     f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec'], onPick: item => { f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
     if (type) f.picker.setType(type);
@@ -262,8 +264,30 @@ export function createShareForm(env) {
     }, () => {});
   }
   const friendNow = () => (f?.friendKey ? env.friends().find(one => one.key === f.friendKey) ?? null : null);
+  // 这个会话此刻已授给（或正在授给）这位好友：选择器与会话入口预填共用这一条，已授出的不再签第二份（写入层另按持有机现状复用）。
+  // TA 的详情开着时看它投影出的授出行；没开（如从会话入口预填）时看这张表单此刻向持有机核对的结果（checkHeld 的 `f.held`）。
+  const heldKey = (holder, kind, id, friend) => [holder, kind, id, sessions.personRoot(friend)].join('\u0000');
+  const heldOf = (holder, kind, id, friend) => (f.held?.key === heldKey(holder, kind, id, friend) ? f.held : null);
+  const sessionTaken = (friend, holder, kind, id) => {
+    const rows = env.outRows(friend);
+    return rows ? rows.some(r => r.type === 'session' && SESSION_LIVE.includes(r.status) && r.resource.holder === holder && r.resource.kind === kind && r.resource.id === id)
+      : heldOf(holder, kind, id, friend)?.state === 'held';
+  };
+  // TA 的详情没开时，每次选定（或重选）个人好友与会话都向持有机重新核对 TA 此刻对它的有效授权：只记此刻选定的这一份
+  // `{ key, seq, state: checking | held | none | failed, message }`，按递增的 seq 丢掉已换掉的那次核对晚到的回答。
+  // 只有持有机明确答没有（none）才放提交；核对不了（failed）不当成没有，可「重新核对」或重选。提交中与结果待确认时不重查。
+  let heldSeq = 0;
+  function checkHeld() {
+    const mine = f, friend = friendNow(), r = mine.mode === 'grant' ? mine.resource : null, root = sessions.personRoot(friend);
+    if (locked()) return;
+    if (r?.type !== 'session' || !root || env.outRows(friend)) { mine.held = null; return; }
+    const seq = ++heldSeq;
+    mine.held = { key: heldKey(r.holder, r.raw.kind, r.id, friend), seq, state: 'checking' };
+    sessions.liveGrant(coda, r.holder, { kind: r.raw.kind, id: r.id }, root).then(grant => ({ state: grant ? 'held' : 'none' }), error => ({ state: 'failed', message: error.message }))
+      .then(result => { if (f !== mine || mine.held?.seq !== seq) return; mine.held = { ...mine.held, ...result }; update(); });
+  }
 
-  // 资源清单：远程执行与 Agent 读网关那台的（grants.targets 列整个空间的远程执行记录），会话逐台读本机会话；可能经它授出的各台里
+  // 资源清单：远程执行与 Agent 读网关那台的（grants.targets 列整个空间的远程执行记录），会话读全空间能经 coda/resource-grant@1 授出的持有机（见 session-adapter）；可能经它授出的各台里
   // 远程执行授权表交给页面重读核验（env.ensureGrantTables，在读的不重发；读回来页面重画，refresh 跟着重算选择器与提交）：临时读不到、损坏后恢复的，
   // 重开表单、换好友或点「重新读取」就能用回来。
   // 每轮读（打开、换好友、「重新读取」）推进代次 catalogGen，在自己的结果对象里收条目与错误；回来时这张表单已换好友、已重读或已关的，
@@ -273,7 +297,7 @@ export function createShareForm(env) {
     const catalog = mine.catalog = { exec: null, agent: null, session: null, problems: [] };
     const take = fn => value => { if (f !== mine || mine.catalogGen !== gen) return; fn(value); drawPicker(); };
     const fail = (type, machine, message) => catalog.problems.push(`读不到${machine ? ` ${machine} 上的` : ''}${TYPE_TEXT[type]}：${message}`);
-    sessions.targets(members.filter(m => m.loaded), ask).then(take(({ targets, problems }) => {
+    sessions.targets(members, ask, coda).then(take(({ targets, problems }) => {
       catalog.session = targets;
       for (const one of problems) fail('session', nameOf(one.memberId), one.message);
     }), take(e => { catalog.session = []; fail('session', null, e.message); }));
@@ -286,7 +310,7 @@ export function createShareForm(env) {
   }
 
   function items() {
-    const friend = friendNow(), taken = new Set(env.outRows(friend).filter(r => r.type === 'exec' && ['active', 'holder_offline', 'unavailable', 'pending'].includes(r.status)).map(r => r.resource.id));
+    const friend = friendNow(), taken = new Set((env.outRows(friend) ?? []).filter(r => r.type === 'exec' && ['active', 'holder_offline', 'unavailable', 'pending'].includes(r.status)).map(r => r.resource.id));
     const { member: gateway, why: noGateway } = gatewayOf(friend), { member: execGateway, why: noExec } = gatewayOf(friend, 'exec');
     const exec = (f.catalog.exec ?? []).map(t => ({ key: `exec:${t.id}`, type: 'exec', id: t.id, name: t.name, sub: [t.os, t.user].filter(Boolean).join(' · '), tag: t.user || undefined,
       holder: t.owner ?? t.gateway, holderName: nameOf(t.owner ?? t.gateway), why: !execGateway ? noExec : !t.available ? '远程执行没打开' : taken.has(t.id) ? '已授给 TA' : '', raw: t }));
@@ -295,7 +319,7 @@ export function createShareForm(env) {
     const session = (f.catalog.session ?? []).map(t => {
       const member = memberById(t.memberId);
       return { key: `session:${t.memberId}:${t.id}`, type: 'session', id: t.id, name: t.title || t.id, sub: t.kind, holder: t.memberId, holderName: nameOf(t.memberId),
-        why: friend && member && !sessions.friendAuthorOn(member, friend) ? '这位好友在这台电脑上还没有已互认的通道' : '', raw: t };
+        why: !friend || !member ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法授权会话' : sessionTaken(friend, t.memberId, t.kind, t.id) ? '已授给 TA' : '', raw: t };
     });
     const all = [...session, ...agent, ...exec], holders = all.map(item => [item.holder, item.holderName]);
     // 同名持有机：条目上也写明带短尾号的持有机（Agent 的说明行本来就写出借机）。
@@ -317,6 +341,7 @@ export function createShareForm(env) {
     drawWho();
     drawResource();
     drawConfig();
+    checkHeld();
     update();
   }
   // 重画换掉了有焦点的「更换」或某位好友的选项时，焦点回到重画后的同一个控件。
@@ -403,16 +428,22 @@ export function createShareForm(env) {
     }
     const r = f.resource;
     if (r.why) return { problem: r.why };
+    // 会话授权的正本在持有这个会话的那台的 coda/resource-grant@1（可以没装好友插件）：只授给个人好友的根身份；它在保留窗口内按 requestId 去重，
+    // 结果不明的按原 requestId 自动重发，超窗只查回。
     if (type === 'session') {
-      const member = memberById(r.holder);
+      const member = memberById(r.holder), root = sessions.personRoot(friend);
       if (!member) return { problem: '找不到这个会话所在的电脑' };
-      if (!sessions.friendAuthorOn(member, friend)) return { problem: '这位好友在这台电脑上还没有已互认的通道' };
+      if (!root) return { problem: sessions.PERSON_REQUIRED };
       const target = { kind: r.raw.kind, id: r.id };
-      // 会话授权的正本就是持有这个会话的那台：看这张表单读到的它的 sessions.targets 给这个会话标的（从会话入口预填的也按它核对，还没读回就不重发）。
-      const listed = (f.catalog.session ?? []).find(t => t.memberId === member.id && t.kind === target.kind && t.id === target.id);
-      return { type, member, operation: 'sessions.grant', input: { friend: authorOf(friend), target }, scope: '只读', autoRetry: listed?.idempotentRequests === true,
-        send: body => sessions.grant({ member, friend, target, requestId: body.requestId }, ask),
-        look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
+      if (sessionTaken(friend, member.id, target.kind, target.id)) return { problem: '已授给 TA' };
+      if (!env.outRows(friend)) {
+        const held = heldOf(member.id, target.kind, target.id, friend);
+        if (held?.state === 'failed') return { problem: `核对不了 TA 是否已有这个会话的授权（${held.message}），核对清楚之前不授出`, recheck: true };
+        if (held?.state !== 'none') return { problem: '正在核对 TA 是否已有这个会话的授权…' };
+      }
+      return { type, member, operation: 'sessions.grant', input: { subject: { kind: 'rootAuthor', key: root }, target }, scope: '只读', autoRetry: true,
+        send: body => sessions.grant({ member, members, friend, target: { ...target, title: r.name }, requestId: body.requestId }, ask, coda),
+        look: pending => sessions.lookup({ member, requestId: pending.requestId, v2: true }, ask, coda) };
     }
     const { member, why } = gatewayOf(friend, type);
     if (!member) return { problem: why };
@@ -457,7 +488,9 @@ export function createShareForm(env) {
     const entry = f.entry;
     fill(f.parts.status, entry && !f.busy ? h('div', { class: 'note-box', role: 'status' }, h('p', {}, writeNote(entry)),
       h('div', { class: 'actions' }, entry.pending.state === 'pending' ? h('button', { class: 'btn quiet small', type: 'button', disabled: entry.busy, onclick: () => writes.lookup(entry.pending.requestId) }, '查回')
-        : h('button', { class: 'btn quiet small', type: 'button', onclick: () => { writes.dismiss(entry.pending.requestId); close(); } }, '知道了'))) : d.problem && !f.problem && (f.resource || f.mode !== 'grant') && !d.label ? h('p', { class: 'hint' }, d.problem) : null);
+        : h('button', { class: 'btn quiet small', type: 'button', onclick: () => { writes.dismiss(entry.pending.requestId); close(); } }, '知道了')))
+      : d.problem && !f.problem && (f.resource || f.mode !== 'grant') && !d.label ? (d.recheck ? h('div', { class: 'warn-box', role: 'alert' }, h('p', {}, d.problem),
+        h('div', { class: 'actions' }, h('button', { class: 'btn quiet small', type: 'button', onclick: () => { checkHeld(); update(); } }, '重新核对'))) : h('p', { class: 'hint' }, d.problem)) : null);
   }
 
   async function submit() {

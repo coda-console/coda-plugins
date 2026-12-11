@@ -10,7 +10,7 @@
   ],
   "type": "module",
   "engines": {
-    "coda": 61
+    "coda": 72
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -37,6 +37,7 @@
     "coda/agent@1": ["read"],
     "coda/agent-quota@1": ["read"],
     "coda/resource@1": ["read"],
+    "coda/resource-grant@1": ["inspect"],
     "coda/usage@1": ["read", "executions"]
   },
   "optionalUses": {

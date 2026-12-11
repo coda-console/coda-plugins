@@ -1,5 +1,6 @@
 // 好友页的统一资源授权投影（纯函数，不碰页面与 Coda API；页面与单测都加载它）。
-// 把各成员机读到的 grants.list / proxies.list（远程执行）、agents.list / borrowed.list / packets.list（Agent，含红包）、sessions.list（会话）
+// 把各成员机读到的 grants.list / proxies.list（远程执行）、agents.list / borrowed.list / packets.list（Agent，含红包）、sessions.list 与持有机上
+// coda/resource-grant@1 的会话授权（会话，见 session-adapter.mjs）
 // 投成「好友 → 方向（out 我授给 TA / in TA 授给我）→ 资源类型（session / agent / exec）→ 统一资源行」。好友取 Piece 1 的全空间好友读模型
 // （lib/view-members.mjs 的 spaceFriends）：按接入那条授权的成员机与通道归入对应好友，归不进去的按那台机器单独成条，绝不跨机并入个人好友。
 // 另有带 requestId 的写的恢复状态机：结果不明的写在重试窗口内只许按原路径、原 requestId 自动重写；查回（*.lookup）不看窗口，
@@ -40,8 +41,9 @@ const identityOf = friend => (friend.identityKind === 'person' ? { identityKind:
 
 // 收到的行另带接入路由：`receiveRoutes` 是收到它的各台成员机（`memberId`、`offline`、`status`、`actions`、`originNote`、那台读到的原样 `raw`），
 // `gatewayMachines` 是它们的 ID；几台收到同一份授权的合成一行（见 mergeReceived），行的状态、动作、`gatewayMachine` 与说明取自选出的主路由。
-function row({ type, direction, grantId, resource, gatewayMachine, revokeTargetMachine, friend, scopeSummary, status, originNote, actions, raw, member }) {
-  return { key: `${type}:${direction}:${resource.holder ?? gatewayMachine}:${grantId}`, type, direction, grantId, resource, gatewayMachine, revokeTargetMachine,
+// `key` 默认按（类型, 方向, 持有机或网关, 授权号）。
+function row({ type, direction, grantId, resource, gatewayMachine, revokeTargetMachine, friend, scopeSummary, status, originNote, actions, raw, member, key }) {
+  return { key: key ?? `${type}:${direction}:${resource.holder ?? gatewayMachine}:${grantId}`, type, direction, grantId, resource, gatewayMachine, revokeTargetMachine,
     ...identityOf(friend), friendKey: friend.key, scopeSummary, status, originNote, actions, raw,
     ...(direction === 'in' ? { gatewayMachines: [member.id], receiveRoutes: [{ memberId: member.id, offline: member.offline === true, status, actions, originNote, scopeSummary, raw }] } : {}) };
 }
@@ -140,7 +142,24 @@ function agentIn(member, target, friends) {
     originNote: `好友借给 ${member.name}`, actions: [], raw: target, member });
 }
 
-// 会话授出：现阶段由持有会话的那台单机签发，正本、撤权都在它。
+// 会话授出（v2）：正本在持有机 `member`（读到 coda/resource-grant@1 的就是它自己，可以没装好友插件），撤权只发给它，网关全离线也能撤。
+// `notice` 是发过发现通知的那台（`{ memberId, target }`）。看不到通知的从不算可用（同步已确认），一律是发现同步待补（catalog_pending，照样能撤、能补发）：
+// `missing` 为真（此刻各台的通知读得全却没有，或这一页明确没发出去）是确实没发（raw.discovery 'missing'），否则是有网关读不到、确认不了（'unknown'）。
+function sessionGrantOut(member, grant, friends, members, notice, missing) {
+  const key = grant.subject.key;
+  const friend = friends.find(f => f.identityKind === 'person' && f.rootAuthor === key)
+    ?? { key: `person:${key}`, identityKind: 'person', rootAuthor: key, title: shortAuthor(key), connections: [], online: false, removal: [] };
+  const status = grant.state === 'revoked' ? 'revoked' : grant.state === 'expired' ? 'expired' : member.offline ? 'holder_offline' : notice ? 'active' : 'catalog_pending';
+  const via = notice ? `，经 ${memberById(members, notice.memberId)?.name ?? notice.memberId} 通知 TA`
+    : status === 'catalog_pending' ? (missing ? '，发现通知待补发' : '，发现通知是否已发出未确认（有网关读不到）') : '';
+  return row({ type: 'session', direction: 'out', grantId: grant.grantId, friend, status,
+    resource: { kind: grant.resource.kind, id: grant.resource.id, name: grant.display?.resourceTitle ?? notice?.target?.title ?? null, holder: member.id },
+    gatewayMachine: notice?.memberId ?? member.id, revokeTargetMachine: member.id, scopeSummary: '只读', originNote: `正本在持有机 ${member.name}${via}`,
+    actions: liveActions(status, status === 'catalog_pending' ? ['announce'] : []),
+    raw: { ...grant, v: 2, ...(notice ? { announcedBy: notice.memberId } : { discovery: missing ? 'missing' : 'unknown' }) } });
+}
+
+// 会话授出（v1）：历史上由持有会话的那台单机签发，正本、撤权都在它。
 function sessionOut(member, grant, friends) {
   const found = friendOnMember(friends, member, { author: grant.to });
   const friend = found ?? machineFriend(friends, member.id, grant.to);
@@ -152,24 +171,27 @@ function sessionOut(member, grant, friends) {
 }
 
 // 会话收到：按接收机上那条已互认通道认人；通道归得进个人好友的才归入，否则按接收机单机归属。
+// v2（`v: 2`，`from` 是签发人根身份、`holder` 是持有机）按（签发人根身份, 授权号）成行，几台接收网关收到同一份并成一行。
 function sessionIn(member, grant, friends) {
-  const friend = friendByChannel(friends, member.id, grant.channel?.node) ?? machineFriend(friends, member.id, grant.from);
+  const friend = friendByChannel(friends, member.id, grant.channel?.node) ?? machineFriend(friends, member.id, grant.from), v2 = grant.v === 2;
   return row({ type: 'session', direction: 'in', grantId: grant.id, friend, status: member.offline ? 'gateway_unreachable' : 'active',
-    resource: { kind: grant.target?.kind ?? null, id: grant.target?.id ?? null, name: grant.target?.title ?? null, holder: grant.from },
-    gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: '只读', originNote: `好友分享给 ${member.name}（签发机 ${shortAuthor(grant.from)}）`,
-    actions: member.offline ? [] : ['open'], raw: grant, member });
+    resource: { kind: grant.target?.kind ?? null, id: grant.target?.id ?? null, name: grant.target?.title ?? null, holder: v2 ? grant.holder : grant.from },
+    gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: '只读',
+    originNote: v2 ? `好友分享给 ${member.name}（签发人 ${shortAuthor(grant.from)}，正本在 TA 的持有机上）` : `好友分享给 ${member.name}（签发机 ${shortAuthor(grant.from)}）`,
+    actions: member.offline ? [] : ['open'], raw: grant, member, ...(v2 ? { key: `session:in:${grant.from}:${grant.id}` } : {}) });
 }
 
 // ---- 投影 ----
 
 /**
- * `members`：页面的成员（view-members）；`friends`：spaceFriends(members)；`reads`：成员 ID → `{ grants, proxies, agents, borrowed, sessions, packets }`，
- * 各项是那台对应读操作的原样回答，读失败的给 Error 或 `{ error }`，没读的省略。`requests`：startPendingRequest 起的、还没落到终态的写（显示为占位行）。
+ * `members`：页面的成员（view-members）；`friends`：spaceFriends(members)；`reads`：成员 ID → `{ grants, proxies, agents, borrowed, sessions, packets, resourceGrants }`，
+ * 各项是那台对应读操作的原样回答（`resourceGrants` 是它 coda/resource-grant@1 上的会话授权 `{ grants }`），读失败的给 Error 或 `{ error }`，没读的省略。`requests`：startPendingRequest 起的、还没落到终态的写（显示为占位行）。
+ * `unannounced`：这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`），网关离线、列表读不全时也按确实没发标出。
  * 返回 `{ friends: [{ key, friend, out: { session, agent, exec }, in: { session, agent, exec } }], issuances, problems, truncated }`：
  * Agent 行按 `{ holder, grant }` 跨机去重；红包已领的授权与 Agent 行按 grantId 去重，红包本身（发放记录）在 `issuances`；
  * 读失败或持有机离线读不到的（agents.list 的 memberErrors）在 `problems`。
  */
-export function projectResources({ members, friends, reads = {}, requests = [] }) {
+export function projectResources({ members, friends, reads = {}, requests = [], unannounced = new Set() }) {
   const rows = [], problems = [], issuances = [], agentKeys = new Set(), agentGrants = new Set();
   let truncated = false;
   const read = (member, name) => {
@@ -189,6 +211,22 @@ export function projectResources({ members, friends, reads = {}, requests = [] }
     received.set(one.key, one);
     rows.push(one);
   };
+  // v2 会话授出先收（与 v1 同键的只留 v2）：发现通知取各台 sessions.list 报的 announced；装了好友插件的有一台没读到，就说不准哪份还没通知。
+  const notices = new Map(), sessionKeys = new Set();
+  let noticesKnown = true;
+  for (const member of members.filter(m => m.loaded !== false)) {
+    const value = reads[member.id]?.sessions;
+    if (value === undefined || failed(value)) noticesKnown = false;
+    else for (const one of value.announced ?? []) notices.set(`${one.holder}\u0000${one.grantId}`, { memberId: member.id, target: one.target });
+  }
+  for (const member of members) {
+    for (const grant of read(member, 'resourceGrants')?.grants ?? []) {
+      const key = `${grant.resource.holder}\u0000${grant.grantId}`;
+      const one = sessionGrantOut(member, grant, friends, members, notices.get(key), noticesKnown || unannounced.has(key));
+      sessionKeys.add(one.key);
+      rows.push(one);
+    }
+  }
   const addAgent = (member, grant) => {
     const key = `${grant.holder ?? member.id}/${grant.grant}`;
     if (agentKeys.has(key)) return;
@@ -203,7 +241,7 @@ export function projectResources({ members, friends, reads = {}, requests = [] }
     for (const proxy of read(member, 'proxies') ?? []) receive(execIn(member, proxy, friends));
     const sessions = read(member, 'sessions');
     if (sessions?.truncated) truncated = true;
-    for (const grant of sessions?.granted ?? []) rows.push(sessionOut(member, grant, friends));
+    for (const grant of sessions?.granted ?? []) { const one = sessionOut(member, grant, friends); if (!sessionKeys.has(one.key)) rows.push(one); }
     for (const grant of sessions?.received ?? []) receive(sessionIn(member, grant, friends));
     for (const target of read(member, 'borrowed')?.targets ?? []) receive(agentIn(member, target, friends));
   }
@@ -284,7 +322,7 @@ export function nextRecoveryStep(pending, now, windowMs = REQUEST_WINDOW_MS) {
 
 /**
  * 按一次写或查回的结果推进（纯函数，返回新对象）：
- * - `{ kind: 'write', value }` 或查回 `found` → 'done'（带 `outcome`）；`{ kind: 'write', error }` 且 `refused`（明确什么也没写）→ 'failed'，别的写错误仍 pending；
+ * - `{ kind: 'write', value }` 或查回 `found` → 'done'（带 `outcome`；查回命中的是正本记下的拒绝 `error` → 'failed'）；`{ kind: 'write', error }` 且 `refused`（明确什么也没写）→ 'failed'，别的写错误仍 pending；
  * - `{ kind: 'lookup', result: { status: 'not-found' } }` → 'unconfirmed'（结果无法确认），停止自动重发；
  * - `{ kind: 'lookup', error }`（传输或离线）→ 仍 'pending'（结果待确认），原 requestId 不变，恢复后再查。
  */
@@ -295,7 +333,9 @@ export function reconcilePendingRequest(pending, event) {
     return event.error.refused ? { ...pending, state: 'failed', error: event.error.message ?? String(event.error) } : { ...pending, lastError: event.error.message ?? String(event.error) };
   }
   if (event.error) return { ...pending, lastError: event.error.message ?? String(event.error) };
-  if (event.result?.status === 'found') return { ...pending, state: 'done', outcome: event.result.outcome };
+  // 正本记下的是那次写被拒绝（coda/resource-grant@1 的 lookup-request 给 error）：明确没成。
+  if (event.result?.status === 'found') return event.result.error ? { ...pending, state: 'failed', error: event.result.error.message ?? event.result.error.code }
+    : { ...pending, state: 'done', outcome: event.result.outcome };
   // 写入端记了意图、正本还没生效（sessions.lookup 的 pending）：仍待确认。
   if (event.result?.status === 'pending') return pending;
   if (event.result?.status === 'not-found') return { ...pending, state: 'unconfirmed' };
