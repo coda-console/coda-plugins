@@ -801,6 +801,33 @@ test('the slider moves on a grid of N whole cents: with 3 shares it steps by $0.
   assert.equal(input('总额（美元）').value, '9.99', '改份数不动输入框');
 });
 
+test('typing custom shares 8 and then clearing the box leaves no shares: the draft is invalid, 发出 is disabled with an inline hint, the footer restates nothing, and nothing is issued with the cleared 8; a preset or a valid number brings it back', async t => {
+  const { page, log, dialog, input, set, choose, shares, issue } = await packetForm(t);
+  choose(`native:${AGENT}`);
+  await flush();
+  set('总额（美元）', '8');
+  set('自定义份数', '8');
+  const foot = () => page.all(n => cls(n) === 'dlg-foot', dialog)[0];
+  assert.ok(foot().textContent.includes('8 × $1.00 = $8.00'), foot().textContent);
+  set('自定义份数', '');
+  assert.equal(issueButton(page, dialog).disabled, true, 'nothing to issue without shares');
+  assert.ok(foot().textContent.includes('先选份数，或填写自定义份数'), foot().textContent);
+  assert.ok(!foot().textContent.includes('8 × $1.00') && !dialog.textContent.includes('× 8 份'), 'the footer and the amount line no longer say 8');
+  await issue();
+  assert.deepEqual(sentOf(log, 'packets.issue'), [], 'not issued with the cleared 8');
+  shares(2);
+  assert.equal(issueButton(page, dialog).disabled, false);
+  assert.ok(foot().textContent.includes('2 × $4.00 = $8.00'), foot().textContent);
+  set('自定义份数', '8');
+  set('自定义份数', '');
+  assert.equal(issueButton(page, dialog).disabled, true);
+  set('自定义份数', '4');
+  assert.equal(issueButton(page, dialog).disabled, false);
+  await issue();
+  assert.equal(sentOf(log, 'packets.issue')[0].msg.shares, 4);
+  assert.equal(input('自定义份数').value, '4');
+});
+
 test('the slider is disabled while the estimate is pending and when the ceiling fits no whole-cent step for the shares, and its events never rewrite the total', async t => {
   const pending = [];
   const { input, set, choose } = await packetForm(t, { 'packets.estimate': () => new Promise(resolve => pending.push(resolve)) });

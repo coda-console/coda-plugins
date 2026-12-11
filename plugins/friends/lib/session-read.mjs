@@ -17,15 +17,19 @@
 // 意图没记下签发者（读不出机器钥匙）就确认不了，报错而不是当成查无。
 // 边界：目标须是本机持有的（coda.get 读得到且 local）；好友须是此刻已互认、作者对得上的那一位；kind 只许 SESSION_TARGET_KINDS 里的两种。
 // 跨机 v2（API Level 72）：授权正本在持有会话的那台 A 的 coda/resource-grant@1（页面直调，A 不必装好友插件），这里只管两样：
-// - 发现通知：同一保留种类、`body.v === 2` 的 `{ v, grantId, holder, issuerRoot, target }`，ID 即授权号，受众是好友的根身份，
-//   由己方任一台网关 B 机器钥匙直签（announce）、撤回（unannounce）。它只是让好友那边看得见入口，放不放行只看 A 上的正本。
-//   列表里本机发的 v2 通知在 `announced`（不混进 v1 的 `granted`）；收到的 v2 通知要求本机有一条连到 `issuerRoot` 的、带个人证书的已互认通道，不看发通知那台的机器钥匙。
+// - 发现通知：独立的保留种类 friends/session-read-notice（KIND_SESSION_READ_NOTICE），`body.v === 2` 的 `{ v, grantId, holder, issuerRoot, target }`，ID 即授权号，
+//   受众是好友的根身份，由己方任一台网关 B 机器钥匙直签（announce）、撤回（unannounce）。它只是让好友那边看得见入口，放不放行只看 A 上的正本；
+//   不与 v1 授权同种类，A 同时当网关、撤权后通知没撤回时，v1 的读取入口也认不出它（v1 的读另外显式只认 friends/session-read、`body.v` 不是 2 的记录）。
+//   列表里本机发的 v2 通知在 `announced`（不混进 v1 的 `granted`）；收到的 v2 通知要求签它的机器钥匙正是本机连到 `issuerRoot` 的、带个人证书的已互认、无冲突通道那一头
+//   （签名机器属于所声明的根身份），对不上的一律不列；按（签发人根身份, 授权号）去重。
 // - 读：接收网关 C 的 `read` 流（outgoing）带 `holder`、`kind`、`session` 的是 v2，按签发人根身份依次试本机连到它的个人证书通道（对方的网关 B1、B2…），
-//   开流时抛出的 not_found、peer_offline、service_unavailable 是这条路没打通（通道此刻解绑、端点不符、对方没在线或没开这条流），换下一条，
+//   按（本机, 签发人）记着上次读成（HTTP 2xx）的那条通道，它此刻仍是这样的通道就先走它，其余按新鲜度；
+//   开流时抛出的 not_found、peer_offline、service_unavailable 是这条路没打通（通道此刻解绑、端点不符、对方没在线或没开这条流），换下一条（记着的那条没打通就忘掉它），
 //   都不通答 gateway_unreachable；对方应答了的（HTTP 应答，含业务 404）与它答的别的错误原样带回；从不因本机没收到（或收到已撤的）通知就拒绝。
 //   签发网关 B 的 `share` 流（incoming）收到 v2 的，只认带 rootAuthor 的好友，经单跳委托（`delegateFriend: holder`）打开持有机 A 上那条会话记录的
 //   `friend-read` 流，A 连不上答 holder_offline；A 自己的回答（206、revoked、forbidden）原样带回，A 答的 not_found 作 HTTP 404 应答带回
-//   （`{ error: { code, message } }`），C 由此分得清它和没打通的路。不带这三个参数的照旧是 v1。
+//   （`{ error: { code, message } }`），C 由此分得清它和没打通的路。不带这三个参数的照旧是 v1：B 先看本机署的这条记录确是 v1 授权（种类 friends/session-read、
+//   `body.v` 不是 2）才交给 Accord 的 share，不是的答 forbidden；C 读回的那条不是 v1 授权的同样答 forbidden。
 import { randomUUID } from 'node:crypto';
 import { statusOf } from './friends.mjs';
 import { readJson, writeJson } from './json-file.mjs';
@@ -33,6 +37,7 @@ import { LOOKUP_PENDING, createInFlight, lookupId, lookupOf, pruneRecords, recor
 import { isAuthor, machineOf } from './rpc-format.mjs';
 
 export const KIND_SESSION_READ = 'friends/session-read';
+export const KIND_SESSION_READ_NOTICE = 'friends/session-read-notice';
 export const SESSION_TARGET_KINDS = Object.freeze(['coda/thread@1', 'coda/session@1']);
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const SHARE = 'friends/session-share@1';
@@ -59,6 +64,8 @@ const noticeOk = record => record?.body?.v === 2 && textOk(record.body.grantId) 
 // 本机连到这个根身份的、带个人证书的已互认通道（裸机器绑定、待互认、冲突的都不算），更新新的在前。
 const rootChannels = (friends, root) => friends.filter(friend => statusOf(friend) === 'bound' && friend.certified === true && friend.author === root)
   .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+// v1 的读只认 v1 授权：friends/session-read 种类、`body.v` 不是 2（历史上混在这个种类里的发现通知也不认）。
+const legacyGrant = record => record.kind === KIND_SESSION_READ && record.body?.v !== 2;
 // 请求账的一条（`key` 是它在表里的键）按（操作, 状态）核对，见文件头。意图的签发者可以是 null（当时读不出机器钥匙，查回据此报确认不了）。
 const issuerOk = issuer => issuer === null || isAuthor(issuer);
 // 先认字符串：数组（['<uuid>']）会被正则隐式转成字符串放行，无原型对象转字符串直接抛错。
@@ -210,29 +217,38 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     return row.state === 'revoked' ? { id: intent.id, state: 'revoked', target: intent.target } : null;
   }
 
-  // 列表：授出（本机署的 v1、受众非空）、本机发的 v2 发现通知（announced）与收到（别人署的、受众含本机：v1 来源通道是好友表里那台机器的已互认通道，
-  // v2 要本机有连到签发人根身份的个人证书通道，同一授权号只列一次）。`truncated` 说有一边没读全。
+  // 列表：授出（本机署的 v1、受众非空）、本机发的 v2 发现通知（announced）与收到（别人署的、受众含本机：v1 来源通道是好友表里那台机器的已互认通道；
+  // v2 的签名机器须是本机连到签发人根身份的个人证书通道那一头，按（签发人根身份, 授权号）只列一次）。`truncated` 说有一边没读全。
   async function list() {
     const { author, machine, friends } = await me();
-    const own = machine ? await pages({ kind: KIND_SESSION_READ, author: machine, includeAudience: true }) : { records: [], truncated: false };
-    const theirs = await pages({ kind: KIND_SESSION_READ, includeAudience: true });
-    const mine = own.records.filter(record => record?.local === true && record.author === machine && Array.isArray(record.audience) && record.audience.length > 0);
-    const granted = mine.filter(record => record.body?.v !== 2).map(record => ({ id: record.id, to: record.audience[0], target: record.body?.target ?? null, state: 'active' }));
-    const announced = mine.filter(noticeOk).map(record => ({ grantId: record.id, holder: record.body.holder, to: record.audience[0], target: record.body.target }));
-    const seen = new Set();
-    const received = theirs.records.flatMap(record => {
-      if (record?.local === true || !Array.isArray(record?.audience) || record.audience.length !== 1 || record.audience[0] !== author) return [];
-      if (record.body?.v === 2) {
-        const [channel] = noticeOk(record) && !seen.has(record.id) ? rootChannels(friends, record.body.issuerRoot) : [];
-        if (!channel) return [];
-        seen.add(record.id);
-        return [{ v: 2, id: record.id, from: record.body.issuerRoot, holder: record.body.holder, target: record.body.target, channel: { node: channel.node, peerNode: channel.peerNode ?? null } }];
-      }
-      if (!targetOk(record.body?.target) || record.body.target.operation !== 'read') return [];
+    const none = { records: [], truncated: false };
+    const [own, ownNotices, theirs, theirNotices] = await Promise.all([
+      machine ? pages({ kind: KIND_SESSION_READ, author: machine, includeAudience: true }) : none,
+      machine ? pages({ kind: KIND_SESSION_READ_NOTICE, author: machine, includeAudience: true }) : none,
+      pages({ kind: KIND_SESSION_READ, includeAudience: true }),
+      pages({ kind: KIND_SESSION_READ_NOTICE, includeAudience: true }),
+    ]);
+    const mine = record => record?.local === true && record.author === machine && Array.isArray(record.audience) && record.audience.length > 0;
+    const toMe = record => record?.local !== true && Array.isArray(record?.audience) && record.audience.length === 1 && record.audience[0] === author;
+    const granted = own.records.filter(record => mine(record) && record.body?.v !== 2).map(record => ({ id: record.id, to: record.audience[0], target: record.body?.target ?? null, state: 'active' }));
+    const announced = ownNotices.records.filter(record => mine(record) && noticeOk(record))
+      .map(record => ({ grantId: record.id, holder: record.body.holder, to: record.audience[0], target: record.body.target }));
+    const legacy = theirs.records.flatMap(record => {
+      if (!toMe(record) || record.body?.v === 2 || !targetOk(record.body?.target) || record.body.target.operation !== 'read') return [];
       const channel = friends.find(friend => statusOf(friend) === 'bound' && friend.machine === record.author);
       return channel ? [{ id: record.id, from: record.author, target: record.body.target, channel: { node: channel.node, peerNode: channel.peerNode ?? null } }] : [];
     });
-    return { granted, announced, received, truncated: own.truncated || theirs.truncated, ...(dir ? { idempotentRequests: true } : {}) };
+    const seen = new Set();
+    const notices = theirNotices.records.flatMap(record => {
+      if (!toMe(record) || !noticeOk(record)) return [];
+      const { issuerRoot } = record.body, key = `${issuerRoot}\u0000${record.id}`;
+      const channel = rootChannels(friends, issuerRoot).find(friend => friend.machine === record.author);
+      if (!channel || seen.has(key)) return [];
+      seen.add(key);
+      return [{ v: 2, id: record.id, from: issuerRoot, holder: record.body.holder, target: record.body.target, channel: { node: channel.node, peerNode: channel.peerNode ?? null } }];
+    });
+    return { granted, announced, received: [...legacy, ...notices], truncated: [own, ownNotices, theirs, theirNotices].some(read => read.truncated),
+      ...(dir ? { idempotentRequests: true } : {}) };
   }
 
   // v2 发现通知：本机（网关 B）把持有机 A 上已生效的授权 `grantId` 告诉好友 `friend`（根身份）。签发人根身份是本机的作者，要本机绑着个人证书；
@@ -244,7 +260,7 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     if (!isPlain(accord?.status?.certificate) || !isAuthor(issuerRoot))
       throw coda.error('invalid_state', '这台电脑没有个人证书，发不了跨机会话的发现通知', { effects: 'none' });
     const title = typeof target.title === 'string' && target.title ? target.title : target.id;
-    await signSessionRead({ id: grantId, body: { v: 2, grantId, holder, issuerRoot, target: { kind: target.kind, id: target.id, operation: 'read', title } },
+    await signSessionRead({ kind: KIND_SESSION_READ_NOTICE, id: grantId, body: { v: 2, grantId, holder, issuerRoot, target: { kind: target.kind, id: target.id, operation: 'read', title } },
       audience: [friend], expectAuthor: machineOf(accord) });
     return { grantId, state: 'announced' };
   }
@@ -252,10 +268,10 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
   async function unannounce({ grantId } = {}) {
     if (!textOk(grantId)) throw invalid('需要授权号');
     const { machine } = await me();
-    const { records } = machine ? await pages({ kind: KIND_SESSION_READ, author: machine, id: grantId, includeAudience: true }) : { records: [] };
+    const { records } = machine ? await pages({ kind: KIND_SESSION_READ_NOTICE, author: machine, id: grantId, includeAudience: true }) : { records: [] };
     const row = records.find(record => record?.local === true && record.author === machine && noticeOk(record) && record.audience?.length > 0);
     if (!row) return { grantId, state: 'absent' };
-    await retractSessionRead({ id: grantId, body: row.body, expectAuthor: machine });
+    await retractSessionRead({ kind: KIND_SESSION_READ_NOTICE, id: grantId, body: row.body, expectAuthor: machine });
     return { grantId, state: 'retracted' };
   }
 
@@ -294,6 +310,10 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     const id = searchParams.get('share');
     if (!caller?.friend || !UUID.test(id ?? ''))
       throw coda.error('forbidden', '好友共享入口需要已验证的好友与授权 ID', { effects: 'none' });
+    const { machine } = await me();
+    const { records } = machine ? await pages({ kind: KIND_SESSION_READ, author: machine, id, includeAudience: true }) : { records: [] };
+    const row = records.find(record => record?.local === true && record.author === machine && record.id === id);
+    if (!row || !legacyGrant(row)) throw coda.error('forbidden', '没有这份单机会话授权', { effects: 'none' });
     const { channel, scope } = caller.friend;
     return coda.openStream(ACCORD, 'share', route({ share: id, channel, scope }));
   }
@@ -323,6 +343,7 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     if (!friend) throw coda.error('not_found', '没有这份好友会话授权', { effects: 'none' });
     const result = await pages({ kind: KIND_SESSION_READ, author: issuer, id, includeAudience: true });
     const known = result.records.find(record => record.local === false && record.author === issuer && record.id === id);
+    if (known && !legacyGrant(known)) throw coda.error('forbidden', '这不是一份单机会话授权', { effects: 'none' });
     if (known && Array.isArray(known.audience) && known.audience.length === 0)
       throw coda.error('revoked', '共享已撤销', { effects: 'none' });
     if (known && (known.audience?.length !== 1 || known.audience[0] !== self.author))
@@ -333,16 +354,27 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     return coda.openStream(ACCORD, 'friend', { ...options, suffix: prefix + '/streams/share' + suffix });
   }
   // 接收网关 C：依次试本机连到签发人根身份的个人证书通道（对方的网关 B1、B2…），没打通的换下一条；对方答了什么（HTTP 应答、holder_offline、revoked 等）原样带回。
+  // 按（本机作者, 签发人根身份）记着上次读成的通道（节点与对方机器钥匙）：它此刻还在这些通道里（已互认、无冲突、个人证书认到签发人）就先走它，
+  // 不先等更新却不通的那条失败；它没打通就忘掉，换下一条。只有 HTTP 2xx 才算读成：对方答的 404、403 等业务应答照样原样带回、不换路，但不记。
+  const lastRoutes = new Map();
   async function outgoingV2(route, searchParams) {
     const { share, holder, kind, session } = v2Of(searchParams), issuer = searchParams.get('author');
     if (!isAuthor(issuer)) throw invalid('需要有效的签发人根身份');
-    const channels = rootChannels((await me()).friends, issuer);
+    const self = await me(), memo = `${self.author}\u0000${issuer}`, last = lastRoutes.get(memo);
+    const channels = rootChannels(self.friends, issuer);
     if (!channels.length) throw coda.error('not_found', '和签发人没有带个人证书的已互认通道', { effects: 'none' });
+    const first = channels.find(friend => friend.node === last?.node && friend.machine === last?.machine);
     const { suffix, ...options } = route({ share, holder, kind, session });
-    for (const friend of channels) {
+    for (const friend of first ? [first, ...channels.filter(one => one !== first)] : channels) {
       const prefix = '/' + [friend.node, friend.scope, SHARE, 'local'].map(encodeURIComponent).join('/');
-      try { return await coda.openStream(ACCORD, 'friend', { ...options, suffix: prefix + '/streams/share' + suffix }); }
-      catch (error) { if (!UNROUTED.has(error?.code)) throw error; }
+      try {
+        const response = await coda.openStream(ACCORD, 'friend', { ...options, suffix: prefix + '/streams/share' + suffix });
+        if (response.ok) lastRoutes.set(memo, { node: friend.node, machine: friend.machine });
+        return response;
+      } catch (error) {
+        if (!UNROUTED.has(error?.code)) throw error;
+        if (friend === first) lastRoutes.delete(memo);
+      }
     }
     throw coda.error('gateway_unreachable', '签发人的各台网关此刻都连不上', { effects: 'none' });
   }

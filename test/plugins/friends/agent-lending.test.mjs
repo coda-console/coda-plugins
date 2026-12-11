@@ -1614,8 +1614,8 @@ test('the same agent requestId arriving twice at once grants once and revokes on
 
 test('a write through gateway B for an agent on holder A stays on A even when the agent record now names another owner; a replay A reports does not sync B\'s catalog again, nor do two at once; lookup through B asks A, and A offline is an error, not not-found', async t => {
   const otherAgent = { kind: AGENT, id: REMOTE_AGENT, owner: 'mac-c', location: 'mac-c', plugin: 'coda', local: false, spec: antigravitySpec(), status: {}, version: '1' };
-  const records = [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: {} },
-    { kind: BRIDGE, id: 'bridge-c', owner: 'mac-c', plugin: 'friends', spec: { author: key('8') }, status: {} }];
+  const records = [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: { idempotentRequests: true } },
+    { kind: BRIDGE, id: 'bridge-c', owner: 'mac-c', plugin: 'friends', spec: { author: key('8') }, status: { idempotentRequests: true } }];
   const h = await setup(t, { records, remoteAgents: [otherAgent] });
   // 持有机 A 的替身：按请求号记下首次的回答，重放的带 requestReplayed。
   const onA = new Map(), sent = [];
@@ -1650,6 +1650,40 @@ test('a write through gateway B for an agent on holder A stays on A even when th
   assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-b', holder: 'mac-a' }), { status: 'found', operation: 'agents.grant', outcome: first });
   offline = true;
   await assert.rejects(h.self['agents.lookup']({ requestId: 'req-b', holder: 'mac-a' }), { code: 'peer_offline' });
+});
+
+// 旧版持有机的好友桥：grant、edit-grant、revoke-grant 的入参 additionalProperties: false、没有 requestId（也不在桥记录上声明 idempotentRequests）。
+const OLD_BRIDGE_INPUT = { grant: ['grant', 'agent', 'subject', 'label', 'quota'], 'edit-grant': ['agent', 'grant', 'label', 'quota'], 'revoke-grant': ['agent', 'grant'] };
+test('through gateway B, grant, edit-grant and revoke-grant to an old holder bridge that strictly refuses unknown fields go through without the requestId; a failed one is not sent again; a holder that declares idempotentRequests gets the requestId', async t => {
+  const records = [{ kind: BRIDGE, id: 'bridge-old', owner: 'mac-old', plugin: 'friends', spec: { author: key('7') }, status: { offers: [] } },
+    { kind: BRIDGE, id: 'bridge-new', owner: 'mac-new', plugin: 'friends', spec: { author: key('8') }, status: { offers: [], idempotentRequests: true } }];
+  const h = await setup(t, { records });
+  const sent = [], call = h.coda.call;
+  let down = false;
+  h.coda.call = async (ref, operation, input) => {
+    if (ref.kind !== BRIDGE) return call(ref, operation, input);
+    sent.push([ref.id, operation, structuredClone(input)]);
+    const extra = ref.id === 'bridge-old' ? Object.keys(input).filter(name => !OLD_BRIDGE_INPUT[operation].includes(name)) : [];
+    if (extra.length) throw fail('invalid_input', `${operation} 的入参不认 ${extra.join('、')}`);
+    if (down) throw fail('service_unavailable', '持有机没有回应');
+    return { grant: input.grant, subject: ROOT, agent: PRIMARY, holder: ref.id, label: input.label ?? '', status: 'available' };
+  };
+  const old = { holder: 'mac-old', requestId: 'req-old' }, grant = '00000000-0000-4000-8000-0000000000b1';
+  const made = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, grant, ...old });
+  assert.equal(made.grant, grant);
+  await h.self['agents.edit']({ agent: PRIMARY, grant, label: '改名', ...old, requestId: 'req-old-e' });
+  await h.self['agents.revoke']({ agent: PRIMARY, grant, ...old, requestId: 'req-old-r' });
+  assert.deepEqual(sent.map(([id, operation, input]) => [id, operation, 'requestId' in input]),
+    [['bridge-old', 'grant', false], ['bridge-old', 'edit-grant', false], ['bridge-old', 'revoke-grant', false]]);
+  down = true;
+  for (const [name, input] of [['agents.grant', { subject: ROOT, agent: PRIMARY, grant }], ['agents.edit', { agent: PRIMARY, grant, label: 'x' }], ['agents.revoke', { agent: PRIMARY, grant }]]) {
+    const before = sent.length;
+    await assert.rejects(h.self[name]({ ...input, holder: 'mac-old', requestId: `req-down-${name}` }), { code: 'service_unavailable' });
+    assert.equal(sent.length - before, 1, `${name}: sent once, not again`);
+  }
+  down = false;
+  await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, grant, holder: 'mac-new', requestId: 'req-new' });
+  assert.deepEqual(sent.at(-1).slice(0, 2).concat(sent.at(-1)[2].requestId), ['bridge-new', 'grant', 'req-new']);
 });
 
 test('on the holder, a write that came through the bridge is answered with requestReplayed on a replay only', async t => {

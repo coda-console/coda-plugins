@@ -143,20 +143,23 @@ function agentIn(member, target, friends) {
 }
 
 // 会话授出（v2）：正本在持有机 `member`（读到 coda/resource-grant@1 的就是它自己，可以没装好友插件），撤权只发给它，网关全离线也能撤。
-// `notice` 是发过发现通知的那台（`{ memberId, target }`）。看不到通知的从不算可用（同步已确认），一律是发现同步待补（catalog_pending，照样能撤、能补发）：
-// `missing` 为真（此刻各台的通知读得全却没有，或这一页明确没发出去）是确实没发（raw.discovery 'missing'），否则是有网关读不到、确认不了（'unknown'）。
-function sessionGrantOut(member, grant, friends, members, notice, missing) {
+// `notice` 是这次读到发过发现通知的各台（`{ memberIds, target }`）；`gateways` 是已确认发过它的各台网关（trackNotices 跨刷新留着的，
+// 含这次超时、截断没读到的），记在 raw.noticeGateways，撤权时逐台撤回。
+// 这次看不到通知的从不算可用（同步已确认），一律是发现同步待补（catalog_pending，照样能撤、能补发）：
+// `missing` 为真（此刻各台的通知读得全却没有，或这一页明确没发出去）是确实没发（raw.discovery 'missing'），否则是有网关读不到或只读到截断的一页、确认不了（'unknown'）。
+// 会话名依次取授权上带的标题、通知里的标题、持有机上那条会话记录的标题（`title`，网关离线、还没有通知标题时也有名字）。
+function sessionGrantOut(member, grant, friends, members, notice, missing, title, gateways) {
   const key = grant.subject.key;
   const friend = friends.find(f => f.identityKind === 'person' && f.rootAuthor === key)
     ?? { key: `person:${key}`, identityKind: 'person', rootAuthor: key, title: shortAuthor(key), connections: [], online: false, removal: [] };
   const status = grant.state === 'revoked' ? 'revoked' : grant.state === 'expired' ? 'expired' : member.offline ? 'holder_offline' : notice ? 'active' : 'catalog_pending';
-  const via = notice ? `，经 ${memberById(members, notice.memberId)?.name ?? notice.memberId} 通知 TA`
+  const via = notice ? `，经 ${notice.memberIds.map(id => memberById(members, id)?.name ?? id).join('、')} 通知 TA`
     : status === 'catalog_pending' ? (missing ? '，发现通知待补发' : '，发现通知是否已发出未确认（有网关读不到）') : '';
   return row({ type: 'session', direction: 'out', grantId: grant.grantId, friend, status,
-    resource: { kind: grant.resource.kind, id: grant.resource.id, name: grant.display?.resourceTitle ?? notice?.target?.title ?? null, holder: member.id },
-    gatewayMachine: notice?.memberId ?? member.id, revokeTargetMachine: member.id, scopeSummary: '只读', originNote: `正本在持有机 ${member.name}${via}`,
+    resource: { kind: grant.resource.kind, id: grant.resource.id, name: grant.display?.resourceTitle ?? notice?.target?.title ?? title ?? null, holder: member.id },
+    gatewayMachine: notice?.memberIds[0] ?? member.id, revokeTargetMachine: member.id, scopeSummary: '只读', originNote: `正本在持有机 ${member.name}${via}`,
     actions: liveActions(status, status === 'catalog_pending' ? ['announce'] : []),
-    raw: { ...grant, v: 2, ...(notice ? { announcedBy: notice.memberId } : { discovery: missing ? 'missing' : 'unknown' }) } });
+    raw: { ...grant, v: 2, ...(gateways.length ? { noticeGateways: gateways } : {}), ...(notice ? {} : { discovery: missing ? 'missing' : 'unknown' }) } });
 }
 
 // 会话授出（v1）：历史上由持有会话的那台单机签发，正本、撤权都在它。
@@ -185,13 +188,15 @@ function sessionIn(member, grant, friends) {
 
 /**
  * `members`：页面的成员（view-members）；`friends`：spaceFriends(members)；`reads`：成员 ID → `{ grants, proxies, agents, borrowed, sessions, packets, resourceGrants }`，
- * 各项是那台对应读操作的原样回答（`resourceGrants` 是它 coda/resource-grant@1 上的会话授权 `{ grants }`），读失败的给 Error 或 `{ error }`，没读的省略。`requests`：startPendingRequest 起的、还没落到终态的写（显示为占位行）。
+ * 各项是那台对应读操作的原样回答（`resourceGrants` 是它 coda/resource-grant@1 上的会话授权 `{ grants, titles }`，`titles` 是它自己的会话记录标题，
+ * 键 `种类\u0000会话 ID`），读失败的给 Error 或 `{ error }`，没读的省略。`requests`：startPendingRequest 起的、还没落到终态的写（显示为占位行）。
  * `unannounced`：这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`），网关离线、列表读不全时也按确实没发标出。
+ * `noticeGateways`：已确认发过各份发现通知的网关（见 trackNotices，页面跨刷新留着的），不给就按这次的 `reads` 算。
  * 返回 `{ friends: [{ key, friend, out: { session, agent, exec }, in: { session, agent, exec } }], issuances, problems, truncated }`：
  * Agent 行按 `{ holder, grant }` 跨机去重；红包已领的授权与 Agent 行按 grantId 去重，红包本身（发放记录）在 `issuances`；
  * 读失败或持有机离线读不到的（agents.list 的 memberErrors）在 `problems`。
  */
-export function projectResources({ members, friends, reads = {}, requests = [], unannounced = new Set() }) {
+export function projectResources({ members, friends, reads = {}, requests = [], unannounced = new Set(), noticeGateways = trackNotices(new Map(), members, reads) }) {
   const rows = [], problems = [], issuances = [], agentKeys = new Set(), agentGrants = new Set();
   let truncated = false;
   const read = (member, name) => {
@@ -211,18 +216,26 @@ export function projectResources({ members, friends, reads = {}, requests = [], 
     received.set(one.key, one);
     rows.push(one);
   };
-  // v2 会话授出先收（与 v1 同键的只留 v2）：发现通知取各台 sessions.list 报的 announced；装了好友插件的有一台没读到，就说不准哪份还没通知。
+  // v2 会话授出先收（与 v1 同键的只留 v2）：发现通知取各台 sessions.list 报的 announced，同一份授权几台网关都发过的全记下；
+  // 装了好友插件的有一台没读到、或读到的是截断的（truncated）一页，就说不准哪份还没通知。每份独立的授权号各成一行，同一会话授给同一位好友的几份也各列各的。
   const notices = new Map(), sessionKeys = new Set();
   let noticesKnown = true;
   for (const member of members.filter(m => m.loaded !== false)) {
     const value = reads[member.id]?.sessions;
-    if (value === undefined || failed(value)) noticesKnown = false;
-    else for (const one of value.announced ?? []) notices.set(`${one.holder}\u0000${one.grantId}`, { memberId: member.id, target: one.target });
+    if (value === undefined || failed(value)) { noticesKnown = false; continue; }
+    if (value.truncated) noticesKnown = false;
+    for (const one of value.announced ?? []) {
+      const key = `${one.holder}\u0000${one.grantId}`, notice = notices.get(key) ?? { memberIds: [], target: one.target };
+      notice.memberIds.push(member.id);
+      notices.set(key, notice);
+    }
   }
   for (const member of members) {
-    for (const grant of read(member, 'resourceGrants')?.grants ?? []) {
+    const book = read(member, 'resourceGrants');
+    for (const grant of book?.grants ?? []) {
       const key = `${grant.resource.holder}\u0000${grant.grantId}`;
-      const one = sessionGrantOut(member, grant, friends, members, notices.get(key), noticesKnown || unannounced.has(key));
+      const one = sessionGrantOut(member, grant, friends, members, notices.get(key), noticesKnown || unannounced.has(key), book.titles?.[`${grant.resource.kind}\u0000${grant.resource.id}`],
+        [...noticeGateways.get(key) ?? []]);
       sessionKeys.add(one.key);
       rows.push(one);
     }
@@ -267,6 +280,21 @@ export function projectResources({ members, friends, reads = {}, requests = [], 
   return { friends: group(rows, friends), issuances, problems, truncated };
 }
 
+/**
+ * 已确认发过发现通知的网关：`known`（`持有机\u0000授权号` → 网关 ID 的 Set）按这次读到的各台 sessions.list 更新并给回。
+ * 列出的加上；读全（没截断）却没列出的拿掉；只读到截断的一页、或这次读不到（超时、离线、出错）的那台，此前确认过的照旧留着，撤权时照样请它撤回。
+ */
+export function trackNotices(known, members, reads) {
+  for (const member of members.filter(m => m.loaded !== false)) {
+    const value = reads[member.id]?.sessions;
+    if (value === undefined || failed(value)) continue;
+    const listed = new Set((value.announced ?? []).map(one => `${one.holder}\u0000${one.grantId}`));
+    if (!value.truncated) for (const [key, ids] of known) if (!listed.has(key)) ids.delete(member.id);
+    for (const key of listed) known.set(key, (known.get(key) ?? new Set()).add(member.id));
+  }
+  return known;
+}
+
 // 结果不明的写（授出）在它的好友下占一行，状态是 pending / unconfirmed。
 function requestRow(request, friends, members) {
   const member = memberById(members, request.member) ?? { id: request.member, name: request.member };
@@ -285,7 +313,28 @@ function group(rows, friends) {
     if (!groups.has(one.friendKey)) groups.set(one.friendKey, { key: one.friendKey, friend: null, out: empty(), in: empty() });
     groups.get(one.friendKey)[one.direction][one.type].push(one);
   }
+  for (const one of groups.values()) for (const direction of ['out', 'in']) tagSessions(one[direction].session.filter(r => !r.raw.requestId));
   return [...groups.values()];
+}
+
+// 同一好友、同一方向下的会话行：没有标题或与别的行重名的，`tag` 带上会话 ID 的尾号；同一会话有几份授权的再带授权号的尾号。
+// 尾号至少 6 位，撞了就加长到各不相同（必要时是整个 ID，这时不带省略号）：行的副标题与撤销据此分得清，网关离线直撤也不会撤错。
+const tailLength = ids => {
+  const distinct = [...new Set(ids.map(String))], longest = Math.max(...distinct.map(id => id.length));
+  let n = 6;
+  while (n < longest && new Set(distinct.map(id => id.slice(-n))).size < distinct.length) n++;
+  return n;
+};
+const tailOf = (id, n) => (String(id).length > n ? `…${String(id).slice(-n)}` : String(id));
+function tagSessions(rows) {
+  const resourceOf = r => `${r.resource.holder}\u0000${r.resource.kind}\u0000${r.resource.id}`;
+  const twinsOf = r => rows.filter(one => resourceOf(one) === resourceOf(r));
+  const tagged = rows.filter(r => !r.resource.name || rows.filter(one => one.resource.name === r.resource.name).length > 1 || twinsOf(r).length > 1);
+  const idLength = tailLength(tagged.map(r => r.resource.id));
+  for (const r of tagged) {
+    const twins = twinsOf(r);
+    r.tag = `会话 ${tailOf(r.resource.id, idLength)}${twins.length > 1 ? ` · 授权 ${tailOf(r.grantId, tailLength(twins.map(one => one.grantId)))}` : ''}`;
+  }
 }
 
 // ---- 写的恢复状态机 ----

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spaceFriends } from '../../../plugins/friends/lib/view-members.mjs';
-import { projectResources, reconcilePendingRequest, startPendingRequest } from '../../../plugins/friends/view/resource-model.mjs';
+import { projectResources, reconcilePendingRequest, startPendingRequest, trackNotices } from '../../../plugins/friends/view/resource-model.mjs';
 import * as sessions from '../../../plugins/friends/view/session-adapter.mjs';
 
 const KEY = c => `ed25519:${c.repeat(64)}`;
@@ -67,13 +67,13 @@ test('targets come from every machine, each tagged with its holder; a machine th
   assert.deepEqual(problems, [{ memberId: 'mac-a', message: '没回' }]);
 });
 
-test('prefill locates the session on the machine it names, not the first member; a single member is the holder', () => {
+test('prefill locates the session on the machine it names, not the first member; a single member is the holder', async () => {
   const f = fixture();
-  const located = sessions.locate(f.members, { kind: THREAD, id: 't-b', title: 'B 上的会话', owner: 'MAC-B' });
+  const located = await sessions.locate(f.members, { kind: THREAD, id: 't-b', title: 'B 上的会话', owner: 'MAC-B' });
   assert.equal(located.member.id, 'mac-b');
   assert.deepEqual(located.target, { kind: THREAD, id: 't-b', title: 'B 上的会话' });
-  assert.equal(sessions.locate(f.members, { kind: THREAD, id: 't-x' }).member, null, 'several members and no holder named: nobody is guessed');
-  assert.equal(sessions.locate([f.members[1]], { kind: THREAD, id: 't-x' }).member.id, 'mac-b', 'a single member is the holder');
+  assert.equal((await sessions.locate(f.members, { kind: THREAD, id: 't-x' })).member, null, 'several members and no holder named: nobody is guessed');
+  assert.equal((await sessions.locate([f.members[1]], { kind: THREAD, id: 't-x' })).member.id, 'mac-b', 'a single member is the holder');
 });
 
 test('v1 revoke and lookup go to the machine that wrote the share', async () => {
@@ -171,14 +171,14 @@ test('v2 list: every online member\'s grant book is read (A without friends too)
   const rows = model.friends.find(one => one.key === `person:${PAL}`).out.session;
   assert.deepEqual(rows.map(r => [r.grantId, r.status, r.revokeTargetMachine, r.gatewayMachine, r.resource.holder, r.actions]),
     [[GRANT, 'active', 'mac-a', 'mac-b', 'mac-a', ['revoke']], ['g-2', 'revoked', 'mac-a', 'mac-a', 'mac-a', []], ['g-3', 'expired', 'mac-a', 'mac-a', 'mac-a', []]]);
-  assert.deepEqual([rows[0].resource.name, rows[0].identityKind, rows[0].raw.announcedBy], ['A 上的会话', 'person', 'mac-b']);
+  assert.deepEqual([rows[0].resource.name, rows[0].identityKind, rows[0].raw.noticeGateways], ['A 上的会话', 'person', ['mac-b']]);
   assert.match(rows[0].originNote, /正本在持有机 A，经 MAC-B 通知 TA/);
 });
 
 test('v2 revoke goes straight to holder A with the requestId and stands once A says revoked, even with every gateway offline; the gateway that announced it is asked to take the notice back only when online, and its failure changes nothing', async () => {
   const revoked = grantOf({ state: 'revoked', revokedAt: 9 });
   const f = four({ offline: ['mac-b', 'mac-b2'], calls: { 'mac-a revoke': () => revoked } });
-  const raw = { ...grantOf(), v: 2, announcedBy: 'mac-b' };
+  const raw = { ...grantOf(), v: 2, noticeGateways: ['mac-b'] };
   assert.deepEqual(await sessions.revoke({ member: 'mac-a', members: f.members, grant: raw, requestId: 'req-3' }, f.ask, f.coda), revoked);
   assert.deepEqual(f.coda.log.calls, [[{ kind: RG, id: 'mac-a' }, 'revoke', { grantId: GRANT }, { id: 'req-3' }]]);
   assert.deepEqual(f.asked, [], 'no gateway online: nothing else is asked, the revoke stands');
@@ -298,4 +298,135 @@ test('v2 a revoked grant is never reused: after a revoke the next grant of the s
   await assert.rejects(sessions.grant({ member: 'mac-a', members: away.members, friend: away.pal, target: { kind: THREAD, id: 't-a' }, requestId: 'req-4' }, away.ask, away.coda),
     error => error.code === 'peer_offline' && error.refused === true);
   assert.deepEqual(away.coda.log.calls, []);
+});
+
+// ---- 单网关页面：成员只有 B，持有机 A 没装好友插件、不在成员里 ----
+test('prefill with only gateway B as a member and holder A named outside it: A is found in the space machine directory holding that session and given as a member without the friends plugin; a holder the directory does not have, or that does not hold the session, is not guessed', async () => {
+  const b = member('mac-b', [channel('b1', PAL, PAL_A)]);
+  const coda = pageCoda({ directory: { 'coda/machine@1': [{ id: 'MAC-A', spec: { name: '书房 A' }, status: { offline: false } }], [THREAD]: [{ id: 't-a', owner: 'mac-a', spec: { title: 'A 上的会话' } }] } });
+  const located = await sessions.locate([b], { kind: THREAD, id: 't-a', title: 'A 上的会话', owner: 'mac-a' }, coda);
+  assert.deepEqual(located, { member: { id: 'MAC-A', name: '书房 A', offline: false, loaded: false }, target: { kind: THREAD, id: 't-a', title: 'A 上的会话' } });
+  for (const share of [{ kind: THREAD, id: 't-a', owner: 'mac-z' }, { kind: THREAD, id: 't-none', owner: 'mac-a' }, { kind: 'coda/agent@1', id: 't-a', owner: 'mac-a' }])
+    assert.equal((await sessions.locate([b], share, coda)).member, null, JSON.stringify(share));
+  // 页面照成员的样子补进来后：选择器列出 A 上的会话，授出直写 A、经 B 发通知，列表读 A 的授权簿。
+  const book = bookOf('MAC-A'), a = { ...located.member, entry: null, author: null, friends: [] }, members = [b, a];
+  const asked = [], ask = async (m, type, input) => { asked.push([m.id, type]); return type === 'sessions.targets' ? [] : type === 'sessions.list' ? { granted: [], received: [], announced: [] } : { state: 'announced' }; };
+  const page = pageCoda({ calls: book.calls, queries: book.queries, directory: { [THREAD]: [{ id: 't-a', owner: 'mac-a', spec: { title: 'A 上的会话' } }] } });
+  assert.deepEqual((await sessions.targets(members, ask, page)).targets, [{ kind: THREAD, id: 't-a', title: 'A 上的会话', memberId: 'MAC-A' }]);
+  const pal = spaceFriends(members).find(one => one.key === `person:${PAL}`);
+  const made = await sessions.grant({ member: a, members, friend: pal, target: { kind: THREAD, id: 't-a', title: 'A 上的会话' }, requestId: 'req-p' }, ask, page);
+  assert.deepEqual([made.grantId, made.announcedBy, page.log.calls.map(([ref, op]) => [ref.id, op])], ['g-new-1', 'mac-b', [['MAC-A', 'issue']]]);
+  assert.deepEqual((await sessions.list(members, ask, page))['MAC-A'].resourceGrants.grants.map(g => g.grantId), ['g-new-1']);
+  assert.ok(!asked.some(([id]) => id === 'MAC-A'), 'A is never asked: it has no friends plugin');
+});
+
+// ---- 多网关发布的通知、截断的通知列表 ----
+const noticeOf = (grantId = GRANT) => ({ grantId, holder: HOLDER, to: PAL, target: { kind: THREAD, id: 't-a', operation: 'read', title: 'A 上的会话' } });
+test('v2 a grant announced on both B1 and B2 keeps both gateways; revoking it asks each online one to take its notice back', async () => {
+  const f = four({ calls: { 'mac-a revoke': () => grantOf({ state: 'revoked', revokedAt: 9 }) }, replies: {
+    'mac-b sessions.list': { granted: [], received: [], announced: [noticeOf()] }, 'mac-b2 sessions.list': { granted: [], received: [], announced: [noticeOf()] } } });
+  f.coda.list = async () => [];
+  const model = projectResources({ members: f.members, friends: f.friends, reads: { ...await sessions.list(f.members, f.ask, f.coda), 'mac-a': { resourceGrants: { grants: [grantOf()] } } } });
+  const [row] = model.friends.find(one => one.key === `person:${PAL}`).out.session;
+  assert.deepEqual([row.status, row.raw.noticeGateways, row.gatewayMachine], ['active', ['mac-b', 'mac-b2'], 'mac-b']);
+  assert.match(row.originNote, /经 MAC-B、MAC-B2 通知 TA/);
+  await sessions.revoke({ member: 'mac-a', members: f.members, grant: row.raw, requestId: 'req-r' }, f.ask, f.coda);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.asked.filter(([, type]) => type === 'sessions.unannounce'), [['mac-b', 'sessions.unannounce', { grantId: GRANT }], ['mac-b2', 'sessions.unannounce', { grantId: GRANT }]]);
+  // B2 此刻离线：只撤在线的那台。
+  const g = four({ offline: ['mac-b2'], calls: { 'mac-a revoke': () => grantOf({ state: 'revoked' }) } });
+  await sessions.revoke({ member: 'mac-a', members: g.members, grant: row.raw, requestId: 'req-s' }, g.ask, g.coda);
+  assert.deepEqual(g.asked.map(([id, type]) => [id, type]), [['mac-b', 'sessions.unannounce']]);
+});
+
+test('v2 an online gateway whose sessions.list comes back truncated leaves the notices unknown: a grant not on that page is 发现同步未确认 (discovery unknown), never 发现同步待补', async () => {
+  const f = four();
+  const reads = { 'mac-a': { resourceGrants: { grants: [grantOf(), grantOf({ grantId: 'g-2', resource: { kind: THREAD, id: 't-a2', holder: HOLDER } })] } },
+    'mac-b': { sessions: { granted: [], received: [], announced: [noticeOf()], truncated: true } }, 'mac-b2': { sessions: { granted: [], received: [], announced: [] } } };
+  const rows = projectResources({ members: f.members, friends: f.friends, reads }).friends.find(one => one.key === `person:${PAL}`).out.session;
+  assert.deepEqual(rows.map(r => [r.grantId, r.status, r.raw.discovery]), [[GRANT, 'active', undefined], ['g-2', 'catalog_pending', 'unknown']]);
+  assert.match(rows[1].originNote, /发现通知是否已发出未确认/);
+  reads['mac-b'].sessions.truncated = false;
+  assert.equal(projectResources({ members: f.members, friends: f.friends, reads }).friends.find(one => one.key === `person:${PAL}`).out.session[1].raw.discovery, 'missing', 'read in full: really missing');
+});
+
+// ---- 网关离线时的会话标题与可区分标识 ----
+test('v2 list fills the title of a grant without display.resourceTitle from holder A\'s own session record; with the gateways offline, two untitled grants of one friend on A are told apart by the session id tail, and two grants of the same session by the grant id tail too', async () => {
+  const f = four({ offline: ['mac-b', 'mac-b2'], queries: { 'mac-a list': { grants: [grantOf(), grantOf({ grantId: 'g-2', resource: { kind: THREAD, id: 't-a2', holder: HOLDER } })] } },
+    directory: { [THREAD]: [{ id: 't-a', owner: 'MAC-A', spec: { title: 'A 上的会话' } }, { id: 't-a', owner: 'elsewhere', spec: { title: '别处的同 ID 会话' } }] } });
+  const reads = await sessions.list(f.members, f.ask, f.coda);
+  assert.deepEqual(reads['mac-a'].resourceGrants.titles, { [`${THREAD}\u0000t-a`]: 'A 上的会话' });
+  const rows = projectResources({ members: f.members, friends: f.friends, reads }).friends.find(one => one.key === `person:${PAL}`).out.session;
+  assert.deepEqual(rows.map(r => [r.grantId, r.resource.name, r.tag, r.revokeTargetMachine, r.actions.includes('revoke')]),
+    [[GRANT, 'A 上的会话', undefined, 'mac-a', true], ['g-2', null, '会话 t-a2', 'mac-a', true]], 'an ID shorter than the tail is shown whole');
+  // 两份都没有标题：各带会话 ID 尾号；同一会话的两份独立授权（#3 并发多页）各自成行、各带授权号尾号，都能各自撤销。
+  const bare = projectResources({ members: f.members, friends: f.friends, reads: { 'mac-a': { resourceGrants: { grants: [
+    grantOf({ grantId: 'grant-000001', resource: { kind: THREAD, id: 'thread-aaaaaa', holder: HOLDER } }), grantOf({ grantId: 'grant-000002', resource: { kind: THREAD, id: 'thread-bbbbbb', holder: HOLDER } }),
+    grantOf({ grantId: 'grant-000003', resource: { kind: THREAD, id: 'thread-bbbbbb', holder: HOLDER } })] } } } }).friends.find(one => one.key === `person:${PAL}`).out.session;
+  assert.deepEqual(bare.map(r => [r.grantId, r.tag, r.actions]), [['grant-000001', '会话 …aaaaaa', ['revoke', 'announce']],
+    ['grant-000002', '会话 …bbbbbb · 授权 …000002', ['revoke', 'announce']], ['grant-000003', '会话 …bbbbbb · 授权 …000003', ['revoke', 'announce']]]);
+  // 重名的也带尾号；有名、不重名的不带。
+  const named = projectResources({ members: f.members, friends: f.friends, reads: { 'mac-a': { resourceGrants: { grants: [
+    grantOf({ grantId: 'x1', display: { resourceTitle: '同名' }, resource: { kind: THREAD, id: 'one-111111', holder: HOLDER } }),
+    grantOf({ grantId: 'x2', display: { resourceTitle: '同名' }, resource: { kind: THREAD, id: 'two-222222', holder: HOLDER } }),
+    grantOf({ grantId: 'x3', display: { resourceTitle: '独一个' }, resource: { kind: THREAD, id: 'three-333333', holder: HOLDER } })] } } } }).friends.find(one => one.key === `person:${PAL}`).out.session;
+  assert.deepEqual(named.map(r => r.tag), ['会话 …111111', '会话 …222222', undefined]);
+});
+
+// ---- 持有机原子复用已有授权（#3） ----
+test('v2 grant whose issue is answered by A with an existing grantId (another page raced it past the pre-check) takes that grant as it is: one grant on A, the notice is sent for that same grantId, and the projection shows it once', async () => {
+  const existing = grantOf({ grantId: 'g-old' });
+  const f = four({ calls: { 'mac-a issue': () => ({ ...existing }) }, queries: { 'mac-a list': input => (input.subject ? { grants: [] } : { grants: [existing] }) },
+    replies: { 'mac-b sessions.announce': input => ({ grantId: input.grantId, state: 'announced' }) } });
+  const made = await sessions.grant({ member: 'mac-a', members: f.members, friend: f.pal, target: { kind: THREAD, id: 't-a', title: 'A 上的会话' }, requestId: 'req-race' }, f.ask, f.coda);
+  assert.deepEqual([made.grantId, made.announcedBy], ['g-old', 'mac-b']);
+  assert.deepEqual(f.asked.filter(([, type]) => type === 'sessions.announce').map(([id, , input]) => [id, input.grantId]), [['mac-b', 'g-old']]);
+  const rows = projectResources({ members: f.members, friends: f.friends, reads: { 'mac-a': { resourceGrants: { grants: [existing] } } } }).friends.find(one => one.key === `person:${PAL}`).out.session;
+  assert.deepEqual(rows.map(r => r.grantId), ['g-old']);
+});
+
+// ---- 尾号撞了就加长 ----
+const outRows = grants => projectResources({ members: four().members, friends: four().friends, reads: { 'mac-a': { resourceGrants: { grants } } } })
+  .friends.find(one => one.key === `person:${PAL}`).out.session;
+const untitled = (grantId, id) => grantOf({ grantId, resource: { kind: THREAD, id, holder: HOLDER } });
+test('v2 untitled sessions whose 6-character tails collide (first-123456, second-123456) get a longer tail until they differ; grants of one session whose grant id tails collide likewise; where needed the whole ID is shown', () => {
+  assert.deepEqual(outRows([untitled('g-1', 'first-123456'), untitled('g-2', 'second-123456')]).map(r => r.tag), ['会话 …t-123456', '会话 …d-123456']);
+  const twins = outRows([untitled('grant-a-000001', 'thread-777777'), untitled('grant-b-000001', 'thread-777777'), untitled('grant-c-999999', 'thread-777777')]);
+  assert.deepEqual(twins.map(r => r.tag), ['会话 …777777 · 授权 …a-000001', '会话 …777777 · 授权 …b-000001', '会话 …777777 · 授权 …c-999999']);
+  assert.equal(new Set(twins.map(r => r.tag)).size, 3);
+  assert.deepEqual(outRows([untitled('g-1', '123456'), untitled('g-2', 'x123456')]).map(r => r.tag), ['会话 123456', '会话 x123456'], 'one ID is the other\'s tail: both are shown whole');
+  // 重名的两行尾号撞了也加长；没撞的照旧 6 位。
+  const named = (grantId, id) => grantOf({ grantId, display: { resourceTitle: '同名' }, resource: { kind: THREAD, id, holder: HOLDER } });
+  assert.deepEqual(outRows([named('x1', 'aa-123456'), named('x2', 'bb-123456')]).map(r => r.tag), ['会话 …a-123456', '会话 …b-123456']);
+  assert.deepEqual(outRows([named('x1', 'one-111111'), named('x2', 'two-222222')]).map(r => r.tag), ['会话 …111111', '会话 …222222']);
+});
+
+// ---- 已确认发过通知的网关跨刷新留着 ----
+test('trackNotices keeps a gateway that once listed a notice while its later sessions.list times out, fails or comes back truncated; a full list without it, and only that, drops it; a member without the friends plugin is ignored', () => {
+  const f = four(), key = `${HOLDER}\u0000${GRANT}`, known = new Map();
+  const read = (b, b2) => ({ 'mac-a': { resourceGrants: { grants: [] } }, 'mac-b': { sessions: b }, 'mac-b2': { sessions: b2 } });
+  const listing = (more = {}) => ({ granted: [], received: [], announced: [noticeOf()], ...more }), none = (more = {}) => ({ granted: [], received: [], announced: [], ...more });
+  assert.equal(trackNotices(known, f.members, read(listing(), listing())), known);
+  assert.deepEqual([...known.get(key)], ['mac-b', 'mac-b2']);
+  trackNotices(known, f.members, read(listing(), none({ truncated: true })));
+  assert.deepEqual([...known.get(key)], ['mac-b', 'mac-b2'], 'truncated: kept');
+  trackNotices(known, f.members, read(listing(), { error: refused('peer_offline', '模块没有回应') }));
+  assert.deepEqual([...known.get(key)], ['mac-b', 'mac-b2'], 'timed out or failed: kept');
+  trackNotices(known, f.members, read(listing(), undefined));
+  assert.deepEqual([...known.get(key)], ['mac-b', 'mac-b2'], 'not read: kept');
+  trackNotices(known, f.members, read(listing(), none()));
+  assert.deepEqual([...known.get(key)], ['mac-b'], 'read in full without it: dropped');
+  // 投影把留着的网关都交给撤权，哪怕 B2 这次没读全。
+  const [row] = projectResources({ members: f.members, friends: f.friends, reads: { ...read(listing(), none({ truncated: true })), 'mac-a': { resourceGrants: { grants: [grantOf()] } } },
+    noticeGateways: new Map([[key, new Set(['mac-b', 'mac-b2'])]]) }).friends.find(one => one.key === `person:${PAL}`).out.session;
+  assert.deepEqual([row.status, row.raw.noticeGateways], ['active', ['mac-b', 'mac-b2']]);
+});
+
+test('v2 revoke reports each gateway whose notice was taken back (onRetracted), not one that failed', async () => {
+  const f = four({ calls: { 'mac-a revoke': () => grantOf({ state: 'revoked' }) }, replies: { 'mac-b sessions.unannounce': { grantId: GRANT, state: 'retracted' },
+    'mac-b2 sessions.unannounce': refused('service_unavailable', '发不出去') } });
+  const retracted = [];
+  await sessions.revoke({ member: 'mac-a', members: f.members, grant: { ...grantOf(), v: 2, noticeGateways: ['mac-b', 'mac-b2'] }, requestId: 'req-o', onRetracted: id => retracted.push(id) }, f.ask, f.coda);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([f.asked.filter(([, type]) => type === 'sessions.unannounce').map(([id]) => id), retracted], [['mac-b', 'mac-b2'], ['mac-b']]);
 });

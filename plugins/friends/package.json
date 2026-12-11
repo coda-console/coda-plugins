@@ -633,6 +633,7 @@
       "friends/rpc-agents",
       "friends/rpc-agent-targets",
       "friends/session-read",
+      "friends/session-read-notice",
       "friends/quota-packet",
       "friends/bridge-entry"
     ]

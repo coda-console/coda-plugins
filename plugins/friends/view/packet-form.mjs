@@ -40,7 +40,7 @@ export function createPacketForm(env) {
       newPane: h('section', { class: 'pane', role: 'tabpanel' }), sentPane: h('section', { class: 'pane', role: 'tabpanel' }),
       shares: h('div', { class: 'segs', role: 'radiogroup', 'aria-label': '份数' }),
       customShares: h('input', { type: 'number', min: '1', step: '1', inputmode: 'numeric', 'aria-label': '自定义份数', placeholder: '自定义份数',
-        oninput: e => { edit(); pk.shares = e.target.value === '' ? pk.shares : Number(e.target.value); pk.customShares = e.target.value !== ''; drawShares(); syncSlider(); update(); } }),
+        oninput: e => { edit(); pk.shares = e.target.value === '' ? null : Number(e.target.value); pk.customShares = e.target.value !== ''; drawShares(); syncSlider(); update(); } }),
       slider: h('input', { type: 'range', min: '0.01', step: '0.01', 'aria-label': '总额滑杆', oninput: () => {
         if (pk.form.slider.disabled) return;
         edit(); pk.edited = true;
@@ -173,6 +173,7 @@ export function createPacketForm(env) {
   function draft() {
     const { form } = pk, total = Number(form.total.value), { shares } = pk, days = pk.days ?? Number(form.customDays.value);
     if (!pk.agent) return { problem: '先选一个 Agent' };
+    if (shares === null) return { problem: '先选份数，或填写自定义份数' };
     if (!Number.isSafeInteger(shares) || shares < 1) return { problem: '份数须是正整数' };
     if (!(total > 0)) return { problem: '总额须大于 0' };
     if (!Number.isSafeInteger(days) || days < 1 || days > 365) return { problem: '有效天数须是 1 到 365 的整数' };

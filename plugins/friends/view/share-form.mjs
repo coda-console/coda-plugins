@@ -84,13 +84,14 @@ export function createWrites({ ask, members, onChange, now = () => Date.now() })
     /**
      * 提交一笔写：`send(input)` 与 `look(pending)` 可省（默认发 `operation` 给 `member`、问它的 *.lookup）。给回这笔写（首次写有结果后）。
      * `autoRetry`：这次写的实际写入端明确声明过按 requestId 幂等恢复（同号重试只生效一次）才给 true，首发结果不明时才自动重发；
-     * 默认不重发，结果不明就停在「结果无法确认」，留给人核对。
+     * 默认不重发，结果不明就停在「结果无法确认」，留给人核对，默认的发送也不带 requestId（旧版入口会把它原样转给只收旧字段的持有机桥）。
      */
     async submit({ operation, member, input, type, friendKey, holderMachine, send, look, wait, meta = {}, autoRetry = false }) {
       const requestId = uuidV4();
       const pending = startPendingRequest({ requestId, operation, member: member.id, input, type, friendKey, holderMachine }, now());
+      const deliver = autoRetry ? body => body : ({ requestId: _requestId, ...body }) => body;
       const entry = { pending, path: { member: member.id, operation, requestId, holderMachine: pending.holderMachine ?? null },
-        send: send ?? (body => ask(member, operation, body, undefined, wait)), look: look ?? defaultLook, meta, busy: false, error: null, uncertain: false, autoRetry };
+        send: send ?? (body => ask(member, operation, deliver(body), undefined, wait)), look: look ?? defaultLook, meta, busy: false, error: null, uncertain: false, autoRetry };
       entries.set(requestId, entry);
       await attempt(entry, 'write');
       return entry;
@@ -195,11 +196,12 @@ const utc = ms => new Date(ms).toISOString();
  * `env`：`ask`、`coda`（页面的 window.coda，会话授权直调持有机）、`members`、`writes`（createWrites）、`dialogs`（`make`、`show`、`close`）、`friends()`（此刻的全空间好友）、
  * `titleOf(friend)`、`outRows(friend)`（这位好友此刻投影出的授出行；TA 的详情没开着时为 null）、`onDone(entry)`（写落到终态后，页面据此重读）、
  * `grantTable(memberId)`（页面与详情共用的那台远程执行授权表健康：`{ state: 'loading' | 'healthy' | 'corrupt' | 'unreadable' }`，没读过是 undefined）、
- * `ensureGrantTables(memberIds, { recheck })`（给还没读过的补读一次 grants.list，`recheck` 时已结案的也重读核验；在读的不重发，读回来页面会重画）。
+ * `ensureGrantTables(memberIds, { recheck })`（给还没读过的补读一次 grants.list，`recheck` 时已结案的也重读核验；在读的不重发，读回来页面会重画）、
+ * `onClose()`（表单关了：页面据此作废还在定位的会话入口）。
  */
 export function createShareForm(env) {
   const { ask, coda, members, writes, dialogs } = env;
-  const dialog = dialogs.make({ title: '授予', close: '取消', foot: true, cancel: () => close(), onClose: () => { f = null; } });
+  const dialog = dialogs.make({ title: '授予', close: '取消', foot: true, cancel: () => close(), onClose: () => { f = null; env.onClose(); } });
   let f = null;
   const memberById = id => members.find(m => m.id === id);
   const nameOf = id => memberById(id)?.name ?? (id ? String(id).slice(0, 8) : '本机');

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
-import { KIND_SESSION_READ, createSessionRead } from '../../../plugins/friends/lib/session-read.mjs';
+import { KIND_SESSION_READ, KIND_SESSION_READ_NOTICE, createSessionRead } from '../../../plugins/friends/lib/session-read.mjs';
 import { checkKind } from '../../../plugins/friends/lib/outbox.mjs';
 import { createHolder } from '../../../plugins/friends/lib/rpc-holder.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
@@ -48,7 +48,7 @@ function fakeCoda({ friends = FRIENDS, certificate = null, machine = MK } = {}) 
     },
     call: async (ref, operation, input) => {
       assert.deepEqual([ref.kind, operation], [ACCORD, 'publish']);
-      assert.equal(input.kind, KIND_SESSION_READ, '只许发 friends/session-read');
+      assert.ok([KIND_SESSION_READ, KIND_SESSION_READ_NOTICE].includes(input.kind), '只许发 friends/session-read 与 friends/session-read-notice');
       assert.equal(input.signer, 'machine');
       assert.equal(input.expectAuthor, fake.machine);
       fake.calls.push(structuredClone(input));
@@ -76,8 +76,9 @@ async function setup(options) {
 const seedLocal = (coda, ref, extra = {}) => coda.locals.set(`${ref.kind}\0${ref.id}`, { kind: ref.kind, id: ref.id, local: true, spec: { title: `标题 ${ref.id}` }, ...extra });
 const rejects = (promise, code) => assert.rejects(promise, error => error.code === code);
 
-test('清单把 friends/session-read 声明为保留种类', () => {
-  assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_SESSION_READ));
+test('清单把 friends/session-read 与发现通知的 friends/session-read-notice 都声明为保留种类', () => {
+  assert.equal(KIND_SESSION_READ_NOTICE, 'friends/session-read-notice');
+  for (const kind of [KIND_SESSION_READ, KIND_SESSION_READ_NOTICE]) assert.ok(manifest.contributes.reservedAccordKinds.includes(kind), kind);
 });
 
 test('签发：已互认好友 + 本机会话，机器钥匙直签随机 UUID，受众恰是好友作者，body 只有 target', async () => {
@@ -153,10 +154,14 @@ test('通用网关绕行：发布、撤回、读取保留种类都拒绝；通�
   const t = await setup();
   try {
     const body = { target: THREAD };
-    await rejects(viaGateway(t.coda, 'publish', { kind: KIND_SESSION_READ, id: ID, body, audience: [F1] }), 'invalid_input');
-    await rejects(viaGateway(t.coda, 'retract', { kind: KIND_SESSION_READ, id: ID }), 'invalid_input');
-    await rejects(viaGateway(t.coda, 'records', { kind: KIND_SESSION_READ }), 'invalid_input');
-    assert.throws(() => checkKind(KIND_SESSION_READ), error => error.code === 'invalid_input');
+    for (const kind of [KIND_SESSION_READ, KIND_SESSION_READ_NOTICE]) {
+      await rejects(viaGateway(t.coda, 'publish', { kind, id: ID, body, audience: [F1] }), 'invalid_input');
+      await rejects(viaGateway(t.coda, 'retract', { kind, id: ID }), 'invalid_input');
+      await rejects(viaGateway(t.coda, 'records', { kind }), 'invalid_input');
+      assert.throws(() => checkKind(kind), error => error.code === 'invalid_input');
+    }
+    // 专用入口只签这两种。
+    await rejects(t.gateway.signSessionRead({ kind: 'friends/rpc-grant', id: ID, body, audience: [F1], expectAuthor: MK }), 'invalid_input');
     // 专用入口也守住：受众须恰是一位好友，撤回不接受别的受众。
     await rejects(t.gateway.signSessionRead({ id: ID, body, audience: [F1, F2] }), 'invalid_input');
     await rejects(t.gateway.signSessionRead({ id: ID, body, audience: ['public'] }), 'invalid_input');
@@ -550,7 +555,7 @@ const HOLDER = '9f0c0a9e-6d0b-4a4c-9a36-0c4b8ae7e0d1', GRANT = 'grant-7';
 const BM = key('f');
 // 绑着个人证书的 B：作者（签发人根身份）是 MK，机器钥匙是 BM。
 const personal = () => setup({ certificate: { root: MK, active: true }, machine: BM });
-const notice = (author, id, issuerRoot, more = {}) => ({ author, kind: KIND_SESSION_READ, id, version: 1, local: false, audience: [MK],
+const notice = (author, id, issuerRoot, more = {}) => ({ author, kind: KIND_SESSION_READ_NOTICE, id, version: 1, local: false, audience: [MK],
   body: { v: 2, grantId: id, holder: HOLDER, issuerRoot, target: { kind: THREAD.kind, id: 'their-thread', operation: 'read', title: '对方的会话' } }, ...more });
 const get = (path, headers = {}) => new Request(`http://friends.local${path}`, { headers });
 // 替身 openStream：按顺序答（函数抛错是拒绝，返回值是应答），记下每次打开的记录、流名与参数。
@@ -569,14 +574,15 @@ test('v2 发现通知：绑着个人证书的网关 B 以机器钥匙直签 { v:
     const announced = await t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: { kind: THREAD.kind, id: 't-a', title: 'A 上的会话' } });
     assert.deepEqual(announced, { grantId: GRANT, state: 'announced' });
     const body = { v: 2, grantId: GRANT, holder: HOLDER, issuerRoot: MK, target: { kind: THREAD.kind, id: 't-a', operation: 'read', title: 'A 上的会话' } };
-    assert.deepEqual(t.coda.calls, [{ kind: KIND_SESSION_READ, id: GRANT, body, audience: [F1], signer: 'machine', expectAuthor: BM }]);
+    assert.deepEqual(t.coda.calls, [{ kind: KIND_SESSION_READ_NOTICE, id: GRANT, body, audience: [F1], signer: 'machine', expectAuthor: BM }]);
+    assert.deepEqual(t.coda.records.filter(r => r.kind === KIND_SESSION_READ), [], 'nothing of the v1 kind');
     const listed = await t.sessions.list();
     assert.deepEqual([listed.granted, listed.announced], [[], [{ grantId: GRANT, holder: HOLDER, to: F1, target: body.target }]]);
     // 同一授权号再发（补发）是同一条。
     await t.sessions.announce({ grantId: GRANT, holder: HOLDER, friend: F1, target: { kind: THREAD.kind, id: 't-a', title: 'A 上的会话' } });
     assert.equal(t.coda.records.filter(r => r.id === GRANT).length, 1);
     assert.deepEqual(await t.sessions.unannounce({ grantId: GRANT }), { grantId: GRANT, state: 'retracted' });
-    assert.deepEqual(t.coda.calls.at(-1), { kind: KIND_SESSION_READ, id: GRANT, body, audience: [], signer: 'machine', expectAuthor: BM });
+    assert.deepEqual(t.coda.calls.at(-1), { kind: KIND_SESSION_READ_NOTICE, id: GRANT, body, audience: [], signer: 'machine', expectAuthor: BM });
     assert.deepEqual((await t.sessions.list()).announced, []);
     assert.deepEqual(await t.sessions.unannounce({ grantId: GRANT }), { grantId: GRANT, state: 'absent' }, 'already taken back: nothing sent');
     assert.equal(t.coda.calls.length, 3);
@@ -593,16 +599,37 @@ test('v2 发现通知：没有个人证书（只有机器身份）的网关发�
   } finally { await t.cleanup(); }
 });
 
-test('v2 收到（接收网关 C）：认签发人根身份上带个人证书的已互认通道，不看发通知那台的机器钥匙；裸机器绑定、冲突、陌生的根身份与坏通知都不列，同一授权号只列一次', async () => {
-  const t = await setup();
+// C 的好友表另有一位经个人证书认证的好友 F5（机器钥匙 F5M）：它的机器不属于 F1。F1 的第二台网关 F1M2 也连着 C（较旧的通道）。
+const F5 = key('5'), F5M = key('6'), F1M2 = key('7');
+const WITH_F5 = [...FRIENDS, { node: 'n5', author: F5, bound: true, machine: F5M, certified: true, updatedAt: 1 }, { node: 'n6', author: F1, bound: true, machine: F1M2, certified: true, updatedAt: 0 }];
+const shown = { kind: THREAD.kind, id: 'their-thread', operation: 'read', title: '对方的会话' };
+
+test('v2 收到（接收网关 C）：签通知的机器须是本机连到 issuerRoot 的个人证书通道那一头；未绑定的机器、别的好友的机器、裸机器绑定、冲突、陌生的根身份与坏通知都不列，同一（根身份, 授权号）只列一次', async () => {
+  const t = await setup({ friends: WITH_F5 });
   try {
-    const someGateway = key('5'), otherGateway = key('6');
-    t.coda.records.push(notice(someGateway, GRANT, F1), notice(otherGateway, GRANT, F1),
-      notice(someGateway, 'grant-bare', F2), notice(someGateway, 'grant-conflict', F4), notice(someGateway, 'grant-stranger', STRANGER),
-      notice(someGateway, 'grant-bad', F1, { body: { ...notice(someGateway, 'x', F1).body, grantId: 'not-the-id' } }),
-      notice(someGateway, 'grant-gone', F1, { audience: [] }));
+    const unbound = key('8');
+    t.coda.records.push(notice(unbound, GRANT, F1, { body: { ...notice(unbound, GRANT, F1).body, holder: 'forged-holder' } }), notice(unbound, 'grant-unbound', F1),
+      notice(F1M, GRANT, F1), notice(F1M2, GRANT, F1),
+      notice(F2M, 'grant-bare', F2), notice(F4M, 'grant-conflict', F4), notice(unbound, 'grant-stranger', STRANGER),
+      notice(F1M, 'grant-bad', F1, { body: { ...notice(F1M, 'x', F1).body, grantId: 'not-the-id' } }),
+      notice(F1M, 'grant-gone', F1, { audience: [] }),
+      // 旧种类里的 v2 通知不再当发现通知。
+      notice(F1M, 'grant-old-kind', F1, { kind: KIND_SESSION_READ }));
     const { received } = await t.sessions.list();
-    assert.deepEqual(received, [{ v: 2, id: GRANT, from: F1, holder: HOLDER, target: { kind: THREAD.kind, id: 'their-thread', operation: 'read', title: '对方的会话' }, channel: { node: 'n1', peerNode: 'p1' } }]);
+    assert.deepEqual(received, [{ v: 2, id: GRANT, from: F1, holder: HOLDER, target: shown, channel: { node: 'n1', peerNode: 'p1' } }],
+      'only the notice signed by a machine of F1, once; the unbound signer is not taken for F1');
+  } finally { await t.cleanup(); }
+});
+
+test('v2 收到（接收网关 C）：别的好友的机器冒充 issuerRoot 签的通知被拒，不列在 TA 名下；同一授权号的伪造或他人的通知不遮挡合法的那条，按（已认证根身份, 授权号）各列各的', async () => {
+  const t = await setup({ friends: WITH_F5 });
+  try {
+    // 先到的：F5 的机器冒充 F1 签了同一授权号；F5 自己的同号通知（合法、属于 F5）；最后才是 F1 的机器签的那条。
+    t.coda.records.push(notice(F5M, GRANT, F1, { body: { ...notice(F5M, GRANT, F1).body, holder: 'forged-holder' } }), notice(F5M, GRANT, F5), notice(F1M, GRANT, F1));
+    const { received } = await t.sessions.list();
+    assert.deepEqual(received.map(one => [one.from, one.id, one.holder, one.channel.node]), [[F5, GRANT, HOLDER, 'n5'], [F1, GRANT, HOLDER, 'n1']]);
+    t.coda.records.splice(-1, 1);
+    assert.deepEqual((await t.sessions.list()).received.map(one => [one.from, one.id]), [[F5, GRANT]], 'with F1\'s own notice gone, nothing is listed under F1');
   } finally { await t.cleanup(); }
 });
 
@@ -712,6 +739,7 @@ test('v1 零回归：不带 holder、kind、session 的读照旧——B 转给 A
   const t = await setup({ friends: FRIENDS.map(friend => ({ ...friend, scope: 'tailnet/x' })) });
   try {
     const ok = new Response('{}');
+    t.coda.records.push({ author: MK, kind: KIND_SESSION_READ, id: ID, version: 1, body: { target: { ...THREAD, operation: 'read' } }, audience: [F1], local: true });
     let opened = streams(t.coda, ok);
     assert.equal(await t.sessions.incoming(get(`/history?share=${ID}&limit=3`, { range: 'bytes=0-1' }), friendOf({ rootAuthor: undefined })), ok, 'v1 never asked for a personal certificate');
     assert.deepEqual([opened[0].ref, opened[0].name, opened[0].options.suffix, opened[0].options.search, opened[0].options.headers],
@@ -727,6 +755,11 @@ test('v1 零回归：不带 holder、kind、session 的读照旧——B 转给 A
     await rejects(t.sessions.outgoing('me', get(`/status?share=${ID}&author=${encodeURIComponent(F1M)}`), client), 'forbidden');
     // 待互认的通道不是路。
     await rejects(t.sessions.outgoing('me', get(`/status?share=${ID}&author=${encodeURIComponent(F3M)}`), client), 'not_found');
+    // 签发机那份是混在旧种类里的 v2 发现通知（历史残留）：C 不当它是 v1 授权。
+    t.coda.records.splice(-1, 1, { author: F1M, kind: KIND_SESSION_READ, id: ID, version: 4, body: { v: 2, grantId: ID, holder: HOLDER, issuerRoot: F1, target: { ...THREAD, operation: 'read' } }, audience: [MK], local: false });
+    opened = streams(t.coda, ok);
+    await rejects(t.sessions.outgoing('me', get(`/status?share=${ID}&author=${encodeURIComponent(F1M)}`), client), 'forbidden');
+    assert.equal(opened.length, 0);
   } finally { await t.cleanup(); }
 });
 
@@ -761,4 +794,72 @@ test('v2 读（接收网关 C）：B1 连通了、持有机 A 答的业务 not_f
     assert.deepEqual(opened, [viaChannel('c2', 's2', '/media/m1/9')], 'only B1 was asked');
     assert.deepEqual([atHolder.length, atHolder[0].options.delegateFriend], [1, HOLDER]);
   } finally { await c.cleanup(); await b.cleanup(); }
+});
+
+test('持有机 A 同时当网关 B：撤权后发现通知没撤回成，v2 的读由 A 的正本答已撤；v1 的读认不出这条通知（种类不同），历史上混在 v1 种类里的 v2 通知也拒读，都不交给 Accord 的 share', async () => {
+  const a = await personal(), c = await setup({ friends: [{ node: 'ca', scope: 'sa', author: MK, bound: true, machine: BM, certified: true, updatedAt: 1 }] });
+  try {
+    const grantId = '22222222-2222-4222-8222-222222222222', target = { kind: THREAD.kind, id: 't-a', title: 'A 上的会话' };
+    await a.sessions.announce({ grantId, holder: HOLDER, friend: F1, target });
+    // A 上撤了权（正本在 coda/resource-grant@1），撤回通知时发不出去：通知还挂着。
+    const publish = a.coda.call;
+    a.coda.call = async () => { throw fail('service_unavailable', '发不出去'); };
+    await rejects(a.sessions.unannounce({ grantId }), 'service_unavailable');
+    a.coda.call = publish;
+    assert.deepEqual(a.coda.records.map(r => [r.kind, r.id, r.audience]), [[KIND_SESSION_READ_NOTICE, grantId, [F1]]], 'the notice is still live');
+    // A 上的会话流：v2 委托读由正本答已撤；v1 的 Accord share 流一次也不该开。
+    const atA = [];
+    a.coda.openStream = async (ref, name, options) => { atA.push(name); if (name === 'friend-read') throw fail('revoked', '授权已撤销'); return new Response('leaked'); };
+    // C 开到 A 的流就是 A 的 share 流（incoming），来访的是带根身份的好友。
+    c.coda.openStream = async (ref, name, options) => {
+      const [, path] = options.suffix.split('/streams/share');
+      return a.sessions.incoming(new Request(`http://friends.local${path}${options.search}`, { headers: options.headers }), friendOf());
+    };
+    const v2 = `share=${grantId}&author=${encodeURIComponent(MK)}&holder=${HOLDER}&kind=${encodeURIComponent(THREAD.kind)}&session=t-a`;
+    await rejects(c.sessions.outgoing('me', get(`/history?${v2}`), client), 'revoked');
+    await rejects(c.sessions.outgoing('me', get(`/history?share=${grantId}&author=${encodeURIComponent(BM)}`), client), 'forbidden');
+    await rejects(a.sessions.incoming(get(`/history?share=${grantId}`), friendOf()), 'forbidden');
+    // 历史残留：同一授权号的 v2 通知混在 v1 种类里，v1 的读同样拒绝。
+    a.coda.records.push({ author: BM, kind: KIND_SESSION_READ, id: grantId, version: 1, local: true, audience: [F1],
+      body: { v: 2, grantId, holder: HOLDER, issuerRoot: MK, target: { ...target, operation: 'read' } } });
+    await rejects(a.sessions.incoming(get(`/history?share=${grantId}`), friendOf()), 'forbidden');
+    await rejects(c.sessions.outgoing('me', get(`/history?share=${grantId}&author=${encodeURIComponent(BM)}`), client), 'forbidden');
+    assert.deepEqual(atA, ['friend-read'], 'only the v2 read reached a stream at A; v1 never got to Accord share');
+  } finally { await a.cleanup(); await c.cleanup(); }
+});
+
+test('v2 读（接收网关 C）：较新的 B1 连不上、B2 读成后，下一次分页 / 附件直接先走 B2；B2 随后连不上就回退 B1 并改记 B1；记着的通道冲突了就不再先走它', async () => {
+  const t = await setup({ friends: structuredClone(ROUTES) });
+  try {
+    const ok = () => new Response('{}'), down = () => { throw fail('peer_offline', '好友现在连不上'); };
+    const read = async (path, ...answers) => {
+      const opened = streams(t.coda, ...answers);
+      await t.sessions.outgoing('me', get(`${path}?${v2Query()}`), client);
+      return opened.map(o => o.options.suffix.split('/')[1]);
+    };
+    assert.deepEqual(await read('/history', down, ok), ['c2', 'c1'], 'B1 (c2, newer) unreachable, B2 (c1) answered');
+    assert.deepEqual(await read('/history', ok), ['c1'], 'the next page goes to B2 first');
+    assert.deepEqual(await read('/media/m1/0', ok), ['c1'], 'an attachment too');
+    assert.deepEqual(await read('/history', down, ok), ['c1', 'c2'], 'B2 lost: back to B1');
+    assert.deepEqual(await read('/history', ok), ['c2'], 'B1 is remembered now');
+    t.coda.friends = t.coda.friends.map(friend => (friend.node === 'c2' ? { ...friend, conflict: { reason: 'x' } } : friend));
+    assert.deepEqual(await read('/history', ok), ['c1'], 'a remembered channel in conflict is not taken');
+  } finally { await t.cleanup(); }
+});
+
+test('v2 读（接收网关 C）：B1 开流失败、B2 答业务 HTTP 404 时，404 原样带回，但 B2 不记成读成的通道；下一页仍按新鲜度先试较新的 B1；B2 答 2xx 才记', async () => {
+  const t = await setup({ friends: structuredClone(ROUTES) });
+  try {
+    const down = () => { throw fail('peer_offline', '好友现在连不上'); };
+    const read = async (...answers) => {
+      const opened = streams(t.coda, ...answers);
+      const response = await t.sessions.outgoing('me', get(`/history?${v2Query()}`), client);
+      return { response, order: opened.map(o => o.options.suffix.split('/')[1]) };
+    };
+    const notFound = Response.json({ error: { code: 'not_found', message: '没有第 9 个附件' } }, { status: 404 });
+    const first = await read(down, notFound);
+    assert.deepEqual([first.response, first.order], [notFound, ['c2', 'c1']], 'the 404 comes back as it is, from B2, after B1 failed');
+    assert.deepEqual((await read(down, new Response('{}'))).order, ['c2', 'c1'], 'B1 is still tried first: the 404 did not make B2 the remembered channel');
+    assert.deepEqual((await read(new Response('{}'))).order, ['c1'], 'a 2xx from B2 is remembered');
+  } finally { await t.cleanup(); }
 });

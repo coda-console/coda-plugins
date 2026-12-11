@@ -86,7 +86,7 @@ test('the lend form only asks for the display name: no round limit, UTC window o
   const [made] = sentOf(log, 'agents.grant');
   assert.deepEqual([made.msg.label, made.msg.holder, made.machine], ['Claude 主力', 'a', 'a']);
   assert.ok(!('shareQuota' in made.msg) && !('quota' in made.msg));
-  assert.ok(made.msg.requestId, 'the write carries a requestId');
+  assert.ok(!('requestId' in made.msg), 'the entrance did not declare requestId-idempotent grants: no requestId to pass on to an old holder bridge');
   assert.equal(form.hidden, true);
   const row = () => listRows(page, detail).find(one => one.textContent.includes('Claude 主力'));
   assert.ok(row() && !row().textContent.includes('已分享剩余额度'));

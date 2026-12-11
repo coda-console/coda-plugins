@@ -23,7 +23,7 @@ import { accordName, loadAccordName } from './accord-name.mjs';
 import { ACCESS } from './directory-form.mjs';
 import { byFocusId, fill, focusable, h, identiconSvg, keepFocus, qrSvg, svg } from './dom.mjs';
 import { createPacketForm, daysLeft, usd } from './packet-form.mjs';
-import { UNSYNCED_SCOPE, projectResources } from './resource-model.mjs';
+import { UNSYNCED_SCOPE, projectResources, trackNotices } from './resource-model.mjs';
 import * as sessions from './session-adapter.mjs';
 import { TYPE_TEXT, createShareForm, createWrites, holderLabel, writeNote } from './share-form.mjs';
 
@@ -37,9 +37,11 @@ const OFFLINE_POLL_MS = 30_000;
 // 详情开着时重读 Agent 借出与借入的间隔：「使用中」跟着桥上的连接出现、消失。
 const LEND_POLL_MS = 5000;
 
-// 视图里的每台电脑（成员在页面生命周期内不变）各存一份数据；没有 friends/machine@1 记录的 `loaded` 为 false。
+// 视图里的每台电脑各存一份数据；没有 friends/machine@1 记录的 `loaded` 为 false。成员在页面生命周期内只增不减：会话入口写明的持有机不在视图里时
+// （如单网关页面），核对过后补进来，当作一台没装好友插件的成员（见 flushShare）。
 // 节点的名字、忙碌、错误、已收回按（电脑, 控制服务器节点 ID）记在 m.fn 里，不与好友通道的 state.busy / state.notice 混用（那两个按 Accord 的 node 记）。
-const members = listMembers(coda).map(m => ({ ...m, entry: null, author: null, friends: [], loaded: false, fn: { names: new Map(), done: new Set(), busy: new Set(), errors: new Map(), readErrors: new Map(), blocks: new Map(), noCreds: false } }));
+const pageMember = m => ({ ...m, entry: null, author: null, friends: [], loaded: false, fn: { names: new Map(), done: new Set(), busy: new Set(), errors: new Map(), readErrors: new Map(), blocks: new Map(), noCreds: false } });
+const members = listMembers(coda).map(pageMember);
 const multi = members.length > 1;
 let firstRead = false, loadError = null;   // firstRead：第一次读完（成功或失败）才画，之后记录变了才重画
 const state = { busy: new Set(), notice: new Map(), heroNotice: new Map(), groupNotice: new Map(), detail: null, removing: null, menu: null };
@@ -543,10 +545,13 @@ function readResources(names = [...Object.keys(READS), 'sessions'], { poll = fal
     }
   }
   // 会话：装了好友插件的各台的 sessions.list，另读每台在线持有机（含没装好友插件的）coda/resource-grant@1 上的会话授权。
+  // 已确认发过通知的网关只按这次读回、仍是当前详情且代次没过期的那几台更新：已关的旧详情或过期的读晚到，不拿它（或旧详情存着的旧列表）抹掉新确认的。
   if (names.includes('sessions')) {
     const gens = new Map(members.map(m => [m.id, nextGen(d, m.id, 'sessions')]));
     sessions.list(members, ask, coda).then(reads => {
-      for (const [id, value] of Object.entries(reads)) if (current(d, id, 'sessions', gens.get(id))) Object.assign(d.reads[id] ??= {}, value);
+      const fresh = Object.fromEntries(Object.entries(reads).filter(([id]) => current(d, id, 'sessions', gens.get(id))));
+      for (const [id, value] of Object.entries(fresh)) Object.assign(d.reads[id] ??= {}, value);
+      trackNotices(noticeGateways, members, fresh);
       draw();
     });
   }
@@ -565,10 +570,13 @@ const ownsBorrowed = (f, m, t) => f.connections.some(c => c.memberId === m.id &&
 // 投影据此标「发现同步待补」，网关离线、列表读不全时也不当成已同步。补发没成不往里记：原来确认不了的仍是「发现同步未确认」，错误另写在那一行上。
 const unannounced = new Set();
 const noticeKey = grant => `${grant.resource.holder}\u0000${grant.grantId}`;
+// 已确认发过各份发现通知的网关（resource-model 的 trackNotices），跨刷新留着：某台这次超时、出错或只读到截断的一页，不丢它此前确认过的，
+// 撤权时照样请它撤回；它读全了却不再列出、或撤回成了，才拿掉。
+const noticeGateways = new Map();
 // 投影：这位好友（与同作者按单机归属的旧授权）的授出、收到；带上写管线里结果不明的授出。
 function projection(d) {
   const requests = writes.all().filter(e => ['grants.grant', 'agents.grant', 'sessions.grant'].includes(e.pending.operation)).map(e => e.pending);
-  return projectResources({ members, friends, reads: d.reads, requests, unannounced });
+  return projectResources({ members, friends, reads: d.reads, requests, unannounced, noticeGateways });
 }
 function friendGroups(d, f) {
   const all = projection(d), author = friendAuthor(f);
@@ -645,7 +653,7 @@ function resourceRow(d, f, row) {
   }
   if (error) notes.push(error);
   const who = row.type === 'session' ? (row.direction === 'out' ? `授给 ${friendTitle(f)}` : `来自 ${friendTitle(f)}`) : null;
-  const sub = [row.type === 'agent' && row.direction === 'in' ? raw.agent : null, `持有机 ${machineName(row.resource.holder)}`, row.scopeSummary, who].filter(Boolean).join(' · ');
+  const sub = [row.type === 'agent' && row.direction === 'in' ? raw.agent : null, `持有机 ${machineName(row.resource.holder)}`, row.tag, row.scopeSummary, who].filter(Boolean).join(' · ');
   const menu = write ? [write.pending.state === 'pending' ? { label: '查回', note: '凭原请求号只读查一次', run: () => { state.menu = null; writes.lookup(write.pending.requestId); } }
     : { label: '知道了', run: () => { state.menu = null; writes.dismiss(write.pending.requestId); draw(); } }]
     : [
@@ -654,7 +662,8 @@ function resourceRow(d, f, row) {
       ...(row.actions.includes('open') ? [{ label: '打开只读会话', run: () => openSession(d, row) }] : []),
       ...(row.actions.includes('announce') ? [{ label: '补发发现通知', run: () => announceRow(d, f, row) }] : []),
       ...(row.actions.includes('details') ? [{ label: '详情', run: e => { state.menu = null; openExecDetail(f, row, e?.currentTarget); draw(); } }] : []),
-      ...(row.actions.includes('revoke') ? [{ label: '撤销', note: REVOKE_NOTE[row.type], danger: true, run: () => revokeRow(d, f, row) }] : []),
+      // 没有会话名或重名的会话行（row.tag）：撤销说明里写明撤的是哪一份。
+      ...(row.actions.includes('revoke') ? [{ label: '撤销', note: row.tag ? `${name} · ${row.tag}：${REVOKE_NOTE[row.type]}` : REVOKE_NOTE[row.type], danger: true, run: () => revokeRow(d, f, row) }] : []),
     ];
   const borrowed = row.type === 'agent' && row.direction === 'in' && !raw.requestId ? borrowBody(d, row) : null;
   return shareRow({ key: row.key, name, tag: TYPE_TEXT[row.type], sub, busy: Boolean(write?.busy), kind: borrowed ? 'borrow' : null,
@@ -673,12 +682,14 @@ async function revokeRow(d, f, row) {
   // 会话：跨机的（v2）只发给持有机，网关都离线也照样撤；历史单机的交给签发它的那台。
   const call = row.type === 'exec' ? { operation: 'grants.revoke', input: { grant: row.grantId } }
     : row.type === 'agent' ? { operation: 'agents.revoke', input: { agent: row.resource.id, holder: row.resource.holder, grant: row.grantId } }
-      : raw.v === 2 ? { operation: 'sessions.revoke', input: { grant: row.grantId }, send: body => sessions.revoke({ member, members, grant: raw, requestId: body.requestId }, ask, coda),
+      : raw.v === 2 ? { operation: 'sessions.revoke', input: { grant: row.grantId },
+        send: body => sessions.revoke({ member, members, grant: raw, requestId: body.requestId, onRetracted: id => noticeGateways.get(noticeKey(raw)).delete(id) }, ask, coda),
         look: pending => sessions.lookup({ member, requestId: pending.requestId, v2: true }, ask, coda) }
         : { operation: 'sessions.revoke', input: { id: raw.id }, send: body => sessions.revoke({ member, id: raw.id, requestId: body.requestId }, ask),
           look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
-  // 明确没撤成（首发或之后的后台重试）由写管线的 onChange 写在这一行上。撤销按授权号收回，重发只会再收回同一份，不会恢复或盖掉什么：照旧自动重发。
-  await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key }, autoRetry: true });
+  // 明确没撤成（首发或之后的后台重试）由写管线的 onChange 写在这一行上。撤销按授权号收回，重发只会再收回同一份，不会恢复或盖掉什么：照旧自动重发；
+  // 只有 Agent 的正本在没声明按 requestId 幂等的旧版持有机上时（列出这一行的入口没标 idempotentRequests）不重发、也不带 requestId（它的桥不收）。
+  await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key }, autoRetry: row.type !== 'agent' || raw.idempotentRequests === true });
   draw();
 }
 // 补发跨机会话授权的发现通知：经此刻在线的个人证书通道所在的网关逐台试。
@@ -1318,22 +1329,27 @@ const writes = createWrites({ ask, members, onChange: entry => {
 } });
 const dialogs = { make: makeDialog, show: showDialog, close: closeDialog };
 const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
-  grantTable: id => grantTables.get(id), ensureGrantTables });
+  grantTable: id => grantTables.get(id), ensureGrantTables, onClose: () => { shareSeq++; } });
 const packetForm = createPacketForm({ ask, writes, dialogs, coda, multi, formatTime, shareRow, closeMenu: () => { state.menu = null; }, draw: () => draw() });
 const openPackets = (m, trigger) => packetForm.open(m, trigger);
 
 // 从会话入口带 args.sessionShare 打开：按会话目标上写明的持有机预填会话资源（session-adapter 的 locate，不默认取第一台；持有机可以没装好友插件），授予对象由人选。
-let pendingShare = null;
+// 写明的持有机不在这一页的成员里（单网关页面），locate 经空间目录核对过就补进成员，之后选择器、核对、授出、列出与撤销都直接对它。
+// 定位可能要查目录、晚到：每个入口一个递增代次，新入口到了或表单关了都推进它；晚到的旧定位结果代次已过期就整个丢掉，不补成员、不重开表单。
+let pendingShare = null, shareSeq = 0;
 function requestSessionShare(args) {
   const target = args?.sessionShare;
   if (!target?.id || !target.kind) return;
   pendingShare = target;
   flushShare();
 }
-function flushShare() {
+async function flushShare() {
   if (!pendingShare || !firstRead) return;
-  const { member, target } = sessions.locate(members, pendingShare);
+  const share = pendingShare, seq = ++shareSeq;
   pendingShare = null;
+  const { member, target } = await sessions.locate(members, share, coda).catch(() => ({ member: null }));
+  if (seq !== shareSeq) return;
+  if (member && !memberById(member.id)) members.push(pageMember(member));
   const resource = member ? { key: `session:${member.id}:${target.id}`, type: 'session', id: target.id, name: target.title ?? target.id, sub: target.kind, holder: member.id, holderName: holderLabel(members, member.id, member.name),
     why: '', raw: { ...target, memberId: member.id } } : null;
   shareForm.open({ resource, type: 'session', notice: member ? null : '找不到这个会话所在的电脑：请在下面选一个会话' });

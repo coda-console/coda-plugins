@@ -559,11 +559,13 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   }
 
   // 本机（入口）找不到持有机的好友桥：还没转到正本就拒了，标 `routed: false`——不是正本的业务答复，页面不据此把结果不明的写结案为失败。
+  // 持有机的桥没声明 `idempotentRequests`（旧版的 grant、edit-grant、revoke-grant 入参不收 requestId、且不许多余字段）：转过去时不带 requestId。
   const noBridge = () => Object.assign(fail('not_found', '持有机没有 Agent 授权管理入口'), { routed: false });
   async function forward(operation, holder, input) {
     const bridge = (await bridges()).find(one => one.owner === holder);
     if (!bridge) throw noBridge();
-    const { holder: _holder, ...args } = input;
+    const { holder: _holder, requestId, ...args } = input;
+    if (requestId !== undefined && bridge.status?.idempotentRequests === true) args.requestId = requestId;
     if (operation === 'grant') args.grant ??= randomUUID();
     const { requestReplayed, ...result } = await coda.call({ kind: BRIDGE, id: bridge.id }, operation, args);
     if (!requestReplayed) await syncCatalog(agentSubject(result));
