@@ -42,6 +42,14 @@ export function fixtureSdk(argv = []) {
         permissionMode: this.mode, effort: this.effort, terminal_slash_commands: ['terminal-only'] });
     }
     async initializationResult() { return { models, commands }; }
+    // Every MCP server of its configuration connected, unless a test says what is listed (`mcpStatus`, asked each time); the
+    // reconnections asked, in `reconnects`.
+    async mcpServerStatus() {
+      if (this.mcpStatus) return this.mcpStatus();
+      const file = this.options.extraArgs?.['mcp-config'];
+      return Object.keys(file ? JSON.parse(readFileSync(file, 'utf8')).mcpServers : {}).map(name => ({ name, status: 'connected', tools: [] }));
+    }
+    async reconnectMcpServer(name) { (this.reconnects ??= []).push(name); }
     // A hook runs where it comes among the messages, as the CLI's control requests do.
     async *[Symbol.asyncIterator]() {
       while (!this.closed) {

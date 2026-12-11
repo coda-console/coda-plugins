@@ -4,7 +4,8 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import { ClaudeSession } from './agent/session.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 
 const KIND = 'claude/friend-runtime@1';
@@ -12,6 +13,19 @@ const BRIDGE = 'friends/agent-bridge@1';
 const ENTRY = fileURLToPath(new URL('./agent/entry.mjs', import.meta.url));
 const id = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const MAX_MCP_BYTES = 1024 * 1024;
+// Claude Code gives a server up once its start or its tool list fails. These requests change nothing on the controller, so one
+// that meets a failure that may pass (the link, a gateway not up yet) is tried again for a while; a tool call never is, it may have run.
+const STARTUP = new Set(['initialize', 'notifications/initialized', 'tools/list']);
+const PASSING = new Set([502, 503, 504]);
+const rpcMethod = body => { try { return JSON.parse(body).method; } catch { return undefined; } };
+// Whether the controller's answer (JSON, or the events of a stream) is a JSON-RPC refusal of the method (-32601).
+const refusal = body => {
+  const messages = [];
+  try { messages.push(JSON.parse(body)); } catch {
+    for (const line of body.split('\n')) if (line.startsWith('data:')) try { messages.push(JSON.parse(line.slice(5))); } catch {}
+  }
+  return messages.some(message => message?.error?.code === -32601);
+};
 const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 
@@ -81,7 +95,10 @@ export async function activate(coda) {
     }).catch(() => {});
     // ACP output goes through the existing authenticated read stream.
     const output = coda.frames.read(Readable.toWeb(run.child.stdout));
-    async function* messages() { yield { ready: true }; yield* output; }
+    async function* messages() {
+      yield { ready: true };
+      for await (const value of output) yield refusedAsSuch(value, run.router.trouble);
+    }
     return new Response(coda.frames.write(messages(), { heartbeatMs: 15_000 }), { headers: { 'content-type': 'application/x-ndjson' } });
   });
   const cleanup = await coda.handle(KIND, 'forget', async ({ grant }, { caller }) => {
@@ -155,7 +172,7 @@ export async function openIsolated({ directory, signal, stop, forward, idle }, s
     Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)),
   () => session.advanceIsolated());
   const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
-    borrowed: { directory, server: { type: 'http', url: router.url }, isolated: {
+    borrowed: { directory, server: { type: 'http', url: router.url }, trouble: router.trouble, isolated: {
       signal,
       settled: () => idle() && pending.size === 0 && router.idle(),
       suspend: router.suspend, resume: router.resume,
@@ -194,6 +211,15 @@ export async function openIsolated({ directory, signal, stop, forward, idle }, s
   };
 }
 
+// The entry's servers not up in time are the controller's refusal where the loopback has met one: it may have met it after the
+// entry was last told.
+function refusedAsSuch(value, trouble) {
+  const { error } = value;
+  if (!error?.message?.startsWith(UNREADY) || (error.data?.code ?? error.data?._meta?.coda?.failure?.kind) !== 'service_unavailable') return value;
+  const name = [...trouble].find(([, state]) => state === 'refused')?.[0];
+  return name ? { ...value, error: { code: error.code, message: `主控拒绝了 MCP 服务 ${name}` } } : value;
+}
+
 function negotiate(value) {
   const meta = value.params?._meta;
   const names = mcpNames(meta?.coda?.friendMcpNames);
@@ -215,8 +241,22 @@ async function launch(coda, run, directory, forward) {
 async function loopback(hasServer, forward, settled) {
   const path = '/' + randomUUID();
   let lease = new AbortController();
+  // What the last startup request of each server (`controller` at the root) met: the controller's refusal (`refused`), or a
+  // passing failure still there once its tries were spent (`unavailable`); nothing once one went through.
+  const trouble = new Map();
+  // The entry of a Friends stream's session runs in a process of its own: it is told at `?trouble` (which no server's route is)
+  // what was met so far, as one `{ snapshot }` line however little, then each change as it comes, one `{ name, state }` line
+  // each (`state` null: nothing).
+  const watchers = new Set();
+  const tell = (name, state) => { for (const watcher of watchers) watcher.write(JSON.stringify({ name, state }) + '\n'); };
   const busy = new Set();
   const server = createServer(async (request, response) => {
+    if (request.method === 'GET' && request.url === path + '?trouble') {
+      response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      response.write(JSON.stringify({ snapshot: Object.fromEntries(trouble) }) + '\n');
+      watchers.add(response);
+      return response.once('close', () => watchers.delete(response));
+    }
     const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
     if (!(request.url === path || hasServer(name)) || !['POST', 'GET', 'DELETE'].includes(request.method)) return response.writeHead(404).end();
     if (lease.signal.aborted) return response.writeHead(503).end();
@@ -235,12 +275,36 @@ async function loopback(hasServer, forward, settled) {
       const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version', 'last-event-id']
         .filter(name => typeof request.headers[name] === 'string').map(name => [name, request.headers[name]]));
       signal.throwIfAborted();
-      const upstream = await forward({ method: request.method, headers, body: Buffer.concat(parts).toString('utf8'), server: name }, signal);
-      if (!upstream.ok) throw new Error('好友流拒绝了 MCP 请求');
-      const result = await upstream.json();
+      const body = Buffer.concat(parts).toString('utf8');
+      const startup = request.method === 'POST' && STARTUP.has(rpcMethod(body));
+      // One deadline holds all the tries: a try in flight and the waits between them end with it.
+      const deadline = startup ? AbortSignal.any([signal, AbortSignal.timeout(retryBudget(process.env, 5000))]) : signal;
+      let result;
+      for (let wait = 100; ; wait *= 2) {
+        try {
+          const upstream = await forward({ method: request.method, headers, body, server: name }, deadline);
+          if (!upstream.ok) throw new Error('好友流拒绝了 MCP 请求');
+          result = await upstream.json();
+          if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599 || typeof result.body !== 'string')
+            throw new Error('无效的主控 MCP 回应');
+          if (!startup || !PASSING.has(result.status)) break;
+        } catch (error) {
+          if (!startup || signal.aborted) throw error;
+          result = error;
+        }
+        await delay(wait, undefined, { signal: deadline }).catch(() => {});
+        if (deadline.aborted) break;
+      }
       signal.throwIfAborted();
-      if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599 || typeof result.body !== 'string')
-        throw new Error('无效的主控 MCP 回应');
+      if (startup) {
+        const passing = result instanceof Error || PASSING.has(result.status);
+        const state = passing ? 'unavailable' : result.status === 200 && refusal(result.body) ? 'refused' : null;
+        if (state) trouble.set(name ?? 'controller', state); else trouble.delete(name ?? 'controller');
+        tell(name ?? 'controller', state);
+        if (result instanceof Error) throw result;
+        // The last failure's status alone: Claude Code puts what it is told into its own error.
+        if (passing) return response.writeHead(result.status).end();
+      }
       const incoming = Object.fromEntries(['content-type', 'mcp-session-id', 'mcp-protocol-version', 'allow'].filter(name =>
         typeof result.headers?.[name] === 'string').map(name => [name, result.headers[name]]));
       response.writeHead(result.status, incoming).end(result.body);
@@ -252,7 +316,7 @@ async function loopback(hasServer, forward, settled) {
   server.requestTimeout = 0;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   function suspend() { lease.abort(); server.closeAllConnections(); }
-  return { url: 'http://127.0.0.1:' + server.address().port + path,
+  return { url: 'http://127.0.0.1:' + server.address().port + path, trouble,
     idle: () => busy.size === 0, suspend, resume() { lease = new AbortController(); },
     close() { suspend(); server.close(); } };
 }

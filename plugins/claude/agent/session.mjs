@@ -12,6 +12,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
 import { accountHash, localQuotaId, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
@@ -125,6 +126,14 @@ function seal(launch) {
 }
 // Claude Code ends a tool call on an HTTP MCP server after 60 seconds unless the server says otherwise; remote-exec may run 600.
 const MCP_TOOL_TIMEOUT_MS = 660_000;
+// How long a restricted session's MCP servers, or the loopback's startup requests to the controller, are waited for and tried
+// again: `CODA_MCP_RETRY_BUDGET_MS` (ms) where set.
+// What a restricted session says when its servers are not up in time (friend-runtime.mjs knows it by this).
+export const UNREADY = 'Claude 的 MCP 服务未能就绪';
+export const retryBudget = (env, fallback) => {
+  const ms = Number.parseInt(env.CODA_MCP_RETRY_BUDGET_MS ?? '', 10);
+  return ms >= 0 ? ms : fallback;
+};
 
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
@@ -233,6 +242,9 @@ export class ClaudeSession {
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
       // The tool names Claude Code gives these servers' tools (its names for the servers keep letters, digits, `_` and `-`).
       if (this.packaged) this.prefixes = Object.keys(servers).map(name => `mcp__${name.replace(/[^a-zA-Z0-9_-]/g, '_')}__`);
+      // A restricted session has only the servers it is given to work with: it never goes on without one of them (mcpReady). A
+      // probe for the catalog never runs a turn, and an ordinary session keeps whatever the user's own configuration has.
+      this.required = (this.borrowed || this.packaged) && _meta?.coda?.probe !== true ? Object.keys(servers) : [];
       // What every query of the session starts with; a model of a chosen service runs in a query of its own (`reroute`).
       this.launch = {
         // Skipping every approval is a mode the user may switch to later; the SDK refuses it unless allowed at start.
@@ -286,6 +298,7 @@ export class ClaudeSession {
           && (!account.apiKeySource || account.apiKeySource === 'none')) {
         throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
       }
+      await this.mcpReady(this.borrowed?.isolated?.signal, true);
       this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
       // An email lets Coda merge the account's windows across backends.
       const email = initialization.account?.email;
@@ -352,6 +365,64 @@ export class ClaudeSession {
       new Promise((_, reject) => { timer = setTimeout(() => reject(failure('Claude 初始化超时', -32001)), this.initializationTimeoutMs); })])
       .finally(() => clearTimeout(timer));
   }
+  // Claude Code starts a session whatever its MCP servers do: one can still be connecting, or have failed for a moment. A
+  // restricted session's (`required`) are waited for, a failed one connected again, until they are all connected, within one
+  // deadline that also holds the requests to the SDK under way, or until `signal` or the query ends. All connected is enough,
+  // whatever else is known. A server that asks for a sign-in or is disabled fails at once, as itself, and so does one the controller
+  // refused (what the loopback met, `borrowed.trouble`), as soon as it is known and whether or not it was connected before: a
+  // request to the SDK cut off by the deadline is no passing failure then either. One not up in time is a passing
+  // unavailability, nothing having run: at opening (`opening`) one the host opens again, at a turn an input not accepted.
+  async mcpReady(signal, opening = false) {
+    if (!this.required.length) return;
+    const deadline = AbortSignal.any([AbortSignal.timeout(retryBudget(this.env, 10_000)), ...signal ? [signal] : []]);
+    // What the loopback of another process meets comes in as it meets it, for as long as the servers are waited for (entry.mjs);
+    // that it cannot be told is no failure of the session's. What it had met first (`synced`) is waited for before a server
+    // is connected again, which one the controller refused never is.
+    const watching = new AbortController();
+    const synced = this.borrowed?.watchTrouble?.(AbortSignal.any([deadline, watching.signal])).catch(() => {});
+    const cut = Promise.withResolvers(), abort = () => cut.reject(deadline.reason);
+    cut.promise.catch(() => {});
+    deadline.addEventListener('abort', abort, { once: true });
+    if (deadline.aborted) abort();
+    const ended = this.pump.then(() => { throw failure('Claude 会话在初始化时结束', -32001); });
+    ended.catch(() => {});
+    const within = promise => Promise.race([promise, cut.promise, ended]);
+    let waiting = this.required.map(name => ({ name, status: 'pending' }));
+    try {
+      for (let wait = 100; ; wait = Math.min(wait * 2, 1000)) {
+        const statuses = new Map((await within(this.query.mcpServerStatus())).map(server => [server.name, server]));
+        waiting = [];
+        for (const name of this.required) {
+          const status = statuses.get(name)?.status ?? 'pending';
+          if (status === 'connected') continue;
+          if (status === 'needs-auth') throw failure(`MCP 服务 ${name} 需要登录授权`);
+          if (status === 'disabled') throw failure(`MCP 服务 ${name} 已被停用`);
+          waiting.push({ name, status });
+        }
+        if (!waiting.length) return;
+        if (waiting.some(({ status }) => status === 'failed')) await within(synced);
+        this.refusal();
+        // What a reconnection says of itself is not waited on: the status asked next does.
+        for (const { name, status } of waiting) if (status === 'failed') await within(this.query.reconnectMcpServer(name).catch(() => {}));
+        await within(delay(wait, undefined, { signal: deadline }).catch(() => {}));
+      }
+    } catch (error) {
+      if (error !== deadline.reason || signal?.aborted) throw error;
+      this.refusal();
+      const message = `${UNREADY}：${waiting.map(({ name, status }) =>
+        `${name}（${this.borrowed?.trouble?.get(name) === 'unavailable' ? '主控暂不可用' : status}）`).join('、')}`;
+      throw new RequestError(-32603, message, opening ? { code: 'service_unavailable', effects: 'none' }
+        : { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } });
+    } finally {
+      deadline.removeEventListener('abort', abort);
+      watching.abort();
+    }
+  }
+  // Fails as the controller's refusal of any server the session requires, as the loopback has met it so far (friend-runtime.mjs).
+  refusal() {
+    const name = this.required.find(name => this.borrowed?.trouble?.get(name) === 'refused');
+    if (name) throw failure(`主控拒绝了 MCP 服务 ${name}`);
+  }
   // Whether the query's model can run Ultracode (sdk Settings.ultracode), and whether it does; null where it cannot.
   async ultracode() {
     if (this.packaged) return null;
@@ -390,6 +461,7 @@ export class ClaudeSession {
         signal.throwIfAborted();
         await this.startIsolated(resume ? { resume: this.sessionId } : { sessionId: this.sessionId }, signal);
         await this.initialized();
+        await this.mcpReady(signal);
         // Configuration can arrive while the CLI initializes or applies its settings.
         let setting;
         do {
@@ -415,7 +487,8 @@ export class ClaudeSession {
     } catch (error) {
       if (!this.wake?.signal.aborted && this.phase !== 'closing') {
         for (const input of this.pendingInputs.splice(0)) input.reject(refused(error));
-        if (this.query) this.end(this.query, error);
+        // Servers not up in time leave the session asleep (finally), to be woken again for the input sent again.
+        if (this.query && error.data?._meta?.coda?.failure?.kind !== 'service_unavailable') this.end(this.query, error);
       }
     } finally {
       if (this.phase === 'waking') await this.parkIsolated();
@@ -454,6 +527,7 @@ export class ClaudeSession {
       this.start(said ? { resume: this.sessionId } : { sessionId: this.sessionId }, this.current.model);
       if (this.title) this.title.query = this.query;
       await this.initialized();
+      await this.mcpReady();
       const ultracode = await this.ultracode();
       if (ultracode !== this.current.ultracode) {
         this.current.ultracode = ultracode;
@@ -520,12 +594,14 @@ export class ClaudeSession {
       });
     }
     if (this.phase !== 'running') throw refused(notRunning(this.endReason));
-    if (this.rerouted()) {
+    // One that comes while the session moves waits for the move as well: the query is started (`rerouted` no longer says so)
+    // before its servers are up.
+    if (this.rerouting || this.rerouted()) {
       if (!this.rerouting) { this.cancelling = false; this.rerouting = this.reroute().finally(() => { this.rerouting = null; }); }
       // A query that cannot be moved to fails here, before the input is pushed.
       try { await this.rerouting; } catch (error) { throw refused(error); }
-      // Stopped while it moved: the input is not given to the new query.
-      if (this.cancelling) { this.cancelling = false; return { stopReason: 'cancelled' }; }
+      // Stopped while it moved: no input that waited is given to the new query.
+      if (this.cancelling) return { stopReason: 'cancelled' };
     }
     return this.sendPrompt(input);
   }
