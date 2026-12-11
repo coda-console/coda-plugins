@@ -1650,3 +1650,39 @@ test('the v1 catalog of a pre-upgrade machine grant keeps the same isolated targ
   await both.start();
   assert.deepEqual(both.targets().map(one => [one.targetId, one.shareQuota]), [[beforeIds[0], true]], 'v2 优先、按目标去重');
 });
+
+test('a migrated v3 grant A and an explicit v4 machine grant B for the same machine and agent never cross: only A shows the isolated target in the v1 catalog, direct first turns bill A even when B is stored first, and the v2 gateway bills each its own', async t => {
+  const h = await lentQuota(t);
+  const mine = { holder: { machine: MK }, agent: AGY, createdAt: 0 };
+  const B = (await h.store.addAgentGrant({ ...mine, subject: { kind: 'machine', key: F1M }, label: 'B' })).entry;
+  const A = (await h.store.addAgentGrant({ ...mine, grantee: F1M })).entry;
+  assert.deepEqual((await h.store.listAgentGrants()).map(one => one.id), [B.id, A.id], 'B 先于 A 落盘');
+  h.lending.stop();
+  const r = await lentQuota(t, { dir: h.dir });
+  assert.deepEqual([(await r.store.getAgentGrant(A.id)).legacyDirect, (await r.store.getAgentGrant(B.id)).legacyDirect], [true, undefined]);
+  const v1Of = accord => accord.records.find(record => record.kind === KIND_AGENTS && record.audience[0] === F1M);
+  await until(() => v1Of(r.accord)?.body.agents.some(one => one.grant === A.id) && targetsOf(r.accord, F1M).length === 2, 'v1 与 v2 目录');
+  const v1 = new Map(v1Of(r.accord).body.agents.map(one => [one.grant, one.spec]));
+  assert.equal(v1.get(A.id).isolatedRuntime.target, FORGED);
+  assert.equal(v1.get(B.id)?.isolatedRuntime, undefined, 'B 不在 v1 暴露直连隔离目标');
+  // 旧借入端只读 v1：只解析到 A。
+  const old = borrowerOf(t, r.accord.records, [KIND_AGENTS]);
+  await old.start();
+  assert.deepEqual(old.targets().map(one => one.targetId), [targetId(MK, `${A.id}\0${FORGED}`)]);
+  // 新借入端：A 与 B 两个目标，都带 shareQuota。
+  const fresh = borrowerOf(t, r.accord.records, [KIND_AGENT_TARGETS, KIND_AGENTS]);
+  await fresh.start();
+  assert.deepEqual(fresh.targets().map(one => [one.grant, one.shareQuota]).sort(), [[A.id, true], [B.id, true]].sort());
+  // 直连首次开轮（无授权号）命中 A。
+  const exec = more => r.host.call({ kind: BRIDGE, id: r.bridge.id }, 'execution-grant', { target: FORGED, participant: PARTICIPANT, authorizationId: null, ...more },
+    { caller: { machine: TEST_OWNER, plugin: 'antigravity' } });
+  assert.equal((await exec({ legacyMachine: F1M, participant: '55555555-5555-4555-8555-555555555555' }))?.id, A.id);
+  // 经 v2 网关各自开流后，各自的执行授权不串账。
+  const PB = '66666666-6666-4666-8666-666666666666', PA = '77777777-7777-4777-8777-777777777777';
+  const open = (grant, participant) => r.lending.gatewayRoute({ stream: 'runtime-out', caller: { friend: { machine: F1M } },
+    input: { target: targetId(MK, `${grant}\0${FORGED}`), participant, connection: CONNECTION } });
+  assert.notEqual(await open(B.id, PB), null);
+  assert.notEqual(await open(A.id, PA), null);
+  assert.equal((await exec({ participant: PB }))?.id, B.id);
+  assert.equal((await exec({ participant: PA }))?.id, A.id);
+});

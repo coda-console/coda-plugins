@@ -177,8 +177,10 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       const delegated = provider?.spec.nativeAgent === record.id;
       const offer = provider && { v: 1, target: provider.id, ...runtimeSpec(provider, record) };
       if (!codex && subject.kind === 'machine' && !row.quota) {
-        // 旧单机授权的 v1 目录始终带原隔离目标，只读 v1 的旧借入端升级前后解析出同一目标；支持 v2 的借入端以 v2 为准。
-        legacy.push({ grant: row.id, spec: { ...spec, ...(offer ? { isolatedRuntime: offer } : {}) } });
+        // 无原生绑定的旧运行时与由 v3 升级来的单机授权在 v1 目录保留原隔离目标，只读 v1 的旧借入端升级前后解析出同一目标；
+        // 显式 v4 单机授权对原生绑定运行时只经 v2 网关，不在 v1 目录暴露第二个直连隔离目标。
+        const isolatedRuntime = offer && (!delegated || !row.subject || row.legacyDirect === true) ? offer : undefined;
+        legacy.push({ grant: row.id, spec: { ...spec, ...(isolatedRuntime ? { isolatedRuntime } : {}) } });
       }
       if (row.subject) agents.push({ grant: row.id, agent: row.agent, label: row.label,
         spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer } : {}),

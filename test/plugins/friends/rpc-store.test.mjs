@@ -1080,22 +1080,25 @@ test('migrateLegacyAgentGrants upgrades v3 grantee agent rows to v4 single-machi
   const old = { id: 'old', type: 'agent', holder: { machine: A }, grantee: C, agent: 'agent-claude', createdAt: START, shareQuota: false };
   const oldPlain = { id: 'oldp', type: 'agent', holder: { machine: A }, grantee: B, agent: 'agent-claude', createdAt: START };
   const v4 = { id: 'v4', type: 'agent', holder: { machine: A }, subject: { kind: 'rootAuthor', key: C }, label: 'x', agent: UUID_B, createdAt: START, shareQuota: false };
+  const v4m = { id: 'v4m', type: 'agent', holder: { machine: A }, subject: { kind: 'machine', key: C }, label: '', agent: UUID_A, createdAt: START };
   await mkdir(rpc, { recursive: true });
-  const rows = { live, gone: revoked, flag: flagged, old, oldp: oldPlain, v4 };
+  const rows = { live, gone: revoked, flag: flagged, old, oldp: oldPlain, v4, v4m };
   await writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 4, grants: rows }));
   const store = createRpcStore(dir);
-  assert.equal((await store.listAgentGrants()).length, 6, 'v3 file reads fine before migration');
+  assert.equal((await store.listAgentGrants()).length, 7, 'v3 file reads fine before migration');
   assert.equal(await store.migrateLegacyAgentGrants(), 5);
+  const legacyOnly = row => ({ ...row, legacyDirect: true });
   const file = await grantsFile(dir), at = id => file.grants[id];
   assert.equal(file.v, 4);
   const { grantee: g1, ...liveRest } = live, { grantee: g2, shareQuota: s2, ...goneRest } = revoked, { grantee: g3, shareQuota: s3, ...flagRest } = flagged;
-  assert.deepEqual(at('live'), { ...liveRest, subject: { kind: 'machine', key: C }, label: '' });
-  assert.deepEqual(at('gone'), { ...goneRest, subject: { kind: 'machine', key: B }, label: '' });
-  assert.deepEqual(at('flag'), { ...flagRest, subject: { kind: 'machine', key: B }, label: '' });
+  assert.deepEqual(at('live'), legacyOnly({ ...liveRest, subject: { kind: 'machine', key: C }, label: '' }));
+  assert.deepEqual(at('gone'), legacyOnly({ ...goneRest, subject: { kind: 'machine', key: B }, label: '' }));
+  assert.deepEqual(at('flag'), legacyOnly({ ...flagRest, subject: { kind: 'machine', key: B }, label: '' }));
   assert.deepEqual(at('old'), { id: 'old', type: 'agent', holder: { machine: A }, grantee: C, agent: 'agent-claude', createdAt: START }, '非 UUID 行不改写结构，只清旗标');
   assert.deepEqual(at('oldp'), oldPlain);
   assert.equal(at('v4').shareQuota, undefined);
   assert.equal(at('v4').subject.kind, 'rootAuthor');
+  assert.deepEqual([at('v4').legacyDirect, at('v4m').legacyDirect, at('old').legacyDirect], [undefined, undefined, undefined], '只有 v3 升级来的行带 legacyDirect');
   assert.ok(Object.values(file.grants).every(row => row.subject?.kind !== 'rootAuthor' || row.id === 'v4'), '绝不扩大为 rootAuthor');
   // 幂等：再来一次不改动、不写盘。
   const written = await readRaw(dir, 'grants.json');
@@ -1126,4 +1129,18 @@ test('a pure v3 grants file is upgraded to v4 by the migration, then left alone:
   const written = await readRaw(dir, 'grants.json');
   assert.equal(await store.migrateLegacyAgentGrants(), 0);
   assert.equal(await readRaw(dir, 'grants.json'), written);
+});
+
+test('legacyDirect is only valid as true on a machine subject row: false, or on a rootAuthor row, makes the table corrupt', async t => {
+  const { dir, rpc } = await setup(t);
+  const agent = '00000000-0000-4000-8000-0000000000a1';
+  const row = more => ({ id: 'r', type: 'agent', holder: { machine: A }, subject: { kind: 'machine', key: C }, label: '', agent, createdAt: START, ...more });
+  await mkdir(rpc, { recursive: true });
+  const put = entry => writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 4, grants: { r: entry } }));
+  await put(row({ legacyDirect: true }));
+  assert.equal((await createRpcStore(dir).listAgentGrants())[0].legacyDirect, true);
+  for (const bad of [row({ legacyDirect: false }), row({ subject: { kind: 'rootAuthor', key: C }, legacyDirect: true })]) {
+    await put(bad);
+    await assert.rejects(createRpcStore(dir).listAgentGrants(), isCorrupt, JSON.stringify(bad));
+  }
 });

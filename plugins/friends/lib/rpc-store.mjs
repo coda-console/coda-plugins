@@ -2,7 +2,7 @@
 //   grants.json    授权表（持有方）：本机授权行是权威，撤权先落盘。授权行的 `restrict` 是授权的范围（仅限目录），没有就是整台机器。
 //                  表里有任何一行带 `restrict` 时文件的 `v` 是 2，否则是 1：旧版读到 v2 的表按「损坏」停止准入，不会把仅限目录的授权当整台机器放行。
 //                  Agent 类旧行用 `grantee` 表示受授机器（v3），新行用 `subject` 与 `label`（v4）。同一张 v4 表可保留旧行。
-//                  启动时 migrateLegacyAgentGrants 把带 UUID `agent` 的 v3 单机行升级为 v4（`subject: { kind: 'machine', key: grantee }`、`label: ''`，保持单机范围，绝不扩大为 rootAuthor），
+//                  启动时 migrateLegacyAgentGrants 把带 UUID `agent` 的 v3 单机行升级为 v4（`subject: { kind: 'machine', key: grantee }`、`label: ''`，保持单机范围，绝不扩大为 rootAuthor），并记 `legacyDirect: true` 保留原 v1 直连身份（直连开新轮与 v1 目录的隔离目标都认它；显式 v4 单机行与 rootAuthor 行不带）；
 //                  并清掉所有 Agent 行里历史残留的 `shareQuota`；非 UUID `agent` 的极旧行保持原样（v4 行要求 UUID），只清残留的 `shareQuota`。无变化不写盘，幂等。
 //                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
 //   agent-participants.json  隔离会话的参与者映射。v2 增加经委托的参与者与授权的绑定，保留至撤权后供续接和回查时核对。
@@ -63,8 +63,9 @@ export const agentQuotaOk = quota => hasKeys(quota, ['from', 'to', 'limit'], ['t
 const agentFieldsOk = entry => {
   const base = ['type', 'holder', 'agent', 'createdAt'], optionalKeys = ['id', 'revokedAt', 'friendMcp', 'shareQuota'];
   return (hasKeys(entry, [...base, 'grantee'], optionalKeys) && isAuthor(entry.grantee) && isText(entry.agent)
-    || hasKeys(entry, [...base, 'subject', 'label'], [...optionalKeys, 'quota']) && agentSubjectOk(entry.subject)
-      && agentLabelOk(entry.label) && isUuid(entry.agent) && optional(entry.quota, agentQuotaOk))
+    || hasKeys(entry, [...base, 'subject', 'label'], [...optionalKeys, 'quota', 'legacyDirect']) && agentSubjectOk(entry.subject)
+      && agentLabelOk(entry.label) && isUuid(entry.agent) && optional(entry.quota, agentQuotaOk)
+      && optional(entry.legacyDirect, value => value === true && entry.subject.kind === 'machine'))
     && optional(entry.friendMcp, value => value === true) && optional(entry.shareQuota, isFlag) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine)
     && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
 };
@@ -303,7 +304,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       if (!isAgentRow(row)) continue;
       const { grantee, shareQuota: legacyShare, ...rest } = row;
       if (row.subject === undefined && isAuthor(grantee) && isUuid(row.agent)) {
-        grants[id] = { ...rest, subject: { kind: 'machine', key: grantee }, label: '' };
+        grants[id] = { ...rest, subject: { kind: 'machine', key: grantee }, label: '', legacyDirect: true };
         changed++;
       } else if (legacyShare !== undefined) {
         grants[id] = row.subject === undefined ? { ...rest, grantee } : rest;
@@ -379,7 +380,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     const candidates = (authorizationId === null ? Object.values(grants) : [grants[authorizationId]])
       .filter(row => valid(row) && (authorizationId !== null || !row.quota)
         && agentSubject(row).kind === 'machine' && agentSubject(row).key === legacyMachine);
-    const row = candidates.find(row => !row.subject) ?? candidates[0];
+    const row = candidates.find(row => !row.subject || row.legacyDirect === true) ?? candidates[0];
     return row ? { row } : null;
   });
   const listAgentParticipants = grant => serial(async () => Object.values(await load('participants')).filter(entry => entry.grant === grant));
