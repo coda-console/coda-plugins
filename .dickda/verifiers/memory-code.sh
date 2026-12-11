@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# L3 Code Verifier：memory 0.3.0 的确定性验收（记忆按项目存放在插件状态目录，旧仓内记忆首次导入），即 PLAN_5L.md L3 的命令列表。实现合齐之前是红灯。
+# L3 Code Verifier：memory 1.0.0 的确定性验收（具名记忆本存放在持有机插件状态目录，按工作区声明注入，私有流跨机读写，旧库一次性认领）。
 #
 #   bash .dickda/verifiers/memory-code.sh
 #
@@ -19,8 +19,8 @@ echo '== L2：架构规则与规则自检'
 node .dickda/lints/memory-architecture.mjs
 node .dickda/lints/memory-architecture.mjs --self-test
 
-echo '== L3：memory 的全部测试（六个测试文件都在，不许留占位 todo 或 skip）'
-for name in optmem store service main instructions architecture; do
+echo '== L3：memory 的全部测试（九个测试文件都在，不许留占位 todo 或 skip）'
+for name in optmem queue store service declarations claim main instructions architecture; do
   test -f "test/plugins/memory/$name.test.mjs" || { echo "缺少 test/plugins/memory/$name.test.mjs"; exit 1; }
 done
 node --import ./test/coda-view-loader.mjs --test --test-reporter=tap 'test/plugins/memory/*.test.mjs' > "$report" 2>&1 || { tail -n 120 "$report"; exit 1; }
