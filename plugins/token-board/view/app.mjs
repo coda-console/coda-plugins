@@ -253,7 +253,7 @@ function modelDetail(m, total, scope) {
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
     ...borrowParts(m, agents, scope, priced),
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
-    hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [name === UNKNOWN_MODEL ? UNKNOWN_LABEL : shown(name), item.api ? (item.api !== name ? item.api : null) : direct ? '直连' : null, item]; }), priced) : null);
+    hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [name === UNKNOWN_MODEL ? UNKNOWN_LABEL : shown(name), item.api ? (item.api !== name ? shown(item.api) : null) : direct ? '直连' : null, item]; }), priced) : null);
 }
 // 消耗榜上，这个时间窗里有已确认借入、却不在消耗型号列表里的型号（借用与消耗跨时段错位）：「我」与单身份本人行看本机借入，好友行看本机借给 TA 的与 TA 分享的借入。
 function borrowedOnly(models, scope) {
@@ -267,7 +267,7 @@ function borrowedOnly(models, scope) {
 }
 // 只有借用记录的型号：列表末尾一行紧凑的入口，消耗写 0 并标「仅借用记录」，点开是「其中已确认借入」与来源；不改人物与「我」的合计、金额、回合与排名。
 function borrowedOnlyRow(name, scope) {
-  const key = `${board}|${scope}|${name}|borrowed`, open = expanded.has(key);
+  const key = JSON.stringify([board, scope, 'borrowed', name]), open = expanded.has(key);
   return h('li', {},
     h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
       h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, modelLabel(name)), h('span', { class: 'btag self' }, '仅借用记录'), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, '0'), h('span', { class: 'chev', 'aria-hidden': 'true' }))),
@@ -277,7 +277,7 @@ function modelList(all, total, scope, limit) {
   const models = board === 'usage' ? (all ?? []) : visibleModels(all), extra = borrowedOnly(models, scope);
   if (!models.length && !extra.length) return null;
   const rows = models.slice(0, limit).map(m => {
-    const fill = h('span', {}), key = `${board}|${scope}|${m.model}`, open = expanded.has(key);
+    const fill = h('span', {}), key = JSON.stringify([board, scope, 'model', m.model]), open = expanded.has(key);
     fill.style.width = `${total ? Math.max(1, Math.round((m.totalTokens / total) * 100)) : 0}%`;
     return h('li', {},
       h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
@@ -444,7 +444,7 @@ function appSection(apps, author) {
   const named = (apps ?? []).filter(app => app.app !== '');
   if (!named.length) return null;
   return h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, '应用'), h('ul', { class: 'items apps' }, named.map(app => {
-    const key = `${board}|${author}|app|${app.app}`, open = expanded.has(key);
+    const key = JSON.stringify([board, author, 'app', app.app]), open = expanded.has(key);
     return h('li', {},
       h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
         h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(app.name)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(app.totalTokens)} · ${worthOf(app)}`), h('span', { class: 'chev', 'aria-hidden': 'true' }))),
