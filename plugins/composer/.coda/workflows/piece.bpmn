@@ -17,6 +17,7 @@
       <coda:input name="executor2" label="备用执行者" type="agent" description="主 Agent 在审查卡上选「换备用执行者重做」时接手；不填不能换" />
       <coda:input name="reviewer" label="评审者" type="agent" description="项目检查通过后评每一次交付；主 Agent 退回修改后只复评之后的变动。不填不评" />
       <coda:input name="leadDirectReview" label="主 Agent 直审" type="boolean" default="false" description="由主 Agent 核对块的固定提交；开启后评审者配置不生效" />
+      <coda:input name="contract" label="骨架契约" default="" description="可选：父流程传下的整份契约 JSON，传给 check 挂点的骨架检查；日常留空" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-execute" sourceRef="start" targetRef="execute" />
@@ -42,7 +43,7 @@
     <sequenceFlow id="gate-checks" sourceRef="has-new" targetRef="checks" />
     <sequenceFlow id="gate-empty" sourceRef="has-new" targetRef="check-feedback"><conditionExpression xsi:type="tFormalExpression">=gate.empty = true</conditionExpression></sequenceFlow>
     <serviceTask id="checks" name="项目检查" coda:action="run-workflows">
-      <extensionElements><coda:param name="hook" value="check" /><coda:param name="commit" value="=gate.head" /></extensionElements>
+      <extensionElements><coda:param name="hook" value="check" /><coda:param name="commit" value="=gate.head" /><coda:param name="inputs" value='=if inputs.contract != null and inputs.contract != "" then { contract: inputs.contract } else {}' /></extensionElements>
     </serviceTask>
     <boundaryEvent id="checks-failed" attachedToRef="checks"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="checks-feedback" sourceRef="checks-failed" targetRef="check-feedback" />

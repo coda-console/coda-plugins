@@ -26,6 +26,7 @@
       <coda:input name="delivery" label="交付" default="" description="本机进行中的 composer/deliver 运行 ID；留空是独立的简易开发。给了：门禁通过后不批准、不合并，交出 memberReady 等交付合并" />
       <coda:input name="handoffRef" label="交付的引用" default="" description="交付推送改动的引用 refs/heads/delivery/&lt;交付&gt;/&lt;handoffHead&gt;；与 handoffHead 同时给或同时留空；给了就从它的提交开 simple/&lt;运行 ID&gt;，不用会话所在的分支" />
       <coda:input name="handoffHead" label="交付的提交" default="" description="40 位小写十六进制，须是 handoffRef 指向的提交" />
+      <coda:input name="contract" label="骨架契约" default="" description="可选：整份契约 JSON（含 approved.skeleton 预批额度），传给 check 挂点的骨架检查；日常开发留空" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-lane" sourceRef="start" targetRef="lane" />
@@ -73,7 +74,7 @@
     <sequenceFlow id="push-checks" sourceRef="pushed" targetRef="checks" />
 
     <serviceTask id="checks" name="项目检查" coda:action="run-workflows" coda:status="跑项目的检查">
-      <extensionElements><coda:param name="hook" value="check" /><coda:param name="commit" value="=push.head" /></extensionElements>
+      <extensionElements><coda:param name="hook" value="check" /><coda:param name="commit" value="=push.head" /><coda:param name="inputs" value='=if inputs.contract != null and inputs.contract != "" then { contract: inputs.contract } else {}' /></extensionElements>
     </serviceTask>
     <boundaryEvent id="checks-failed" name="没通过" attachedToRef="checks"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="checks-problem" sourceRef="checks-failed" targetRef="checks-feedback" />

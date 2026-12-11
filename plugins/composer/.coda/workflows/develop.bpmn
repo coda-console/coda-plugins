@@ -24,6 +24,7 @@
       <coda:input name="leadDirectReview" label="主 Agent 直审" type="boolean" default="false" description="由主 Agent 审查各块和整条 PR，无需评审插件。开启后评审者、整体评审者配置不生效；是否自动合并由 autoMerge 单独控制" />
       <coda:input name="autoMerge" label="检查和评审通过后自动合并" type="boolean" default="false" description="合并前检查和 GitHub 检查通过（开了设备验收的也已通过）就直接合并，不出批准卡，合并后的流程不自动跑；这次运行一次都没评成过（整体评审没评成、合进的块也没都评成）、整体评审出过必须修，或有带问题放行（块或整体评审带着未关闭的必须修放行）时照常出批准卡，需求交付的成员照常进待交付" />
       <coda:input name="base" label="目标分支" default="" description="留空用仓库默认分支" />
+      <coda:input name="checkContract" label="骨架契约" default="" description="可选：整份契约 JSON（含 approved.skeleton 预批额度），传给各块与最终验收 check 挂点的骨架检查；日常开发留空" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-brief" sourceRef="start" targetRef="brief-choice" />
@@ -143,6 +144,7 @@
           <coda:param name="executor2" value='=if progress-result.executor2 = "" then inputs.executor2 else if progress-result.executor2 = "无" then null else context merge([{agent: progress-result.executor2}, if progress-result.executor2Model = "" then {} else {model: progress-result.executor2Model}, if progress-result.executor2Effort = "" then {} else {effort: progress-result.executor2Effort}, if progress-result.executor2Mode = "" then {} else {mode: progress-result.executor2Mode}])' />
           <coda:param name="reviewer" value='=if inputs.leadDirectReview then null else if progress-result.reviewer = "" then inputs.reviewer else if progress-result.reviewer = "无" then null else context merge([{agent: progress-result.reviewer}, if progress-result.reviewerModel = "" then {} else {model: progress-result.reviewerModel}, if progress-result.reviewerEffort = "" then {} else {effort: progress-result.reviewerEffort}, if progress-result.reviewerMode = "" then {} else {mode: progress-result.reviewerMode}])' />
         <coda:param name="leadDirectReview" value="=inputs.leadDirectReview" />
+        <coda:param name="contract" value='=if inputs.checkContract != null then inputs.checkContract else ""' />
       </extensionElements>
     </callActivity>
     <boundaryEvent id="piece-failed" attachedToRef="piece"><errorEventDefinition /></boundaryEvent>
@@ -251,7 +253,7 @@
     <sequenceFlow id="reuse-passed" sourceRef="reuse-checks" targetRef="overall-plan"><conditionExpression xsi:type="tFormalExpression">=pr.checked = true</conditionExpression></sequenceFlow>
     <sequenceFlow id="reuse-missing" sourceRef="reuse-checks" targetRef="checks" />
     <serviceTask id="checks" name="项目检查" coda:action="run-workflows">
-      <extensionElements><coda:param name="hook" value="check" /><coda:param name="commit" value="=pr.head" /></extensionElements>
+      <extensionElements><coda:param name="hook" value="check" /><coda:param name="commit" value="=pr.head" /><coda:param name="inputs" value='=if inputs.checkContract != null and inputs.checkContract != "" then { contract: inputs.checkContract } else {}' /></extensionElements>
     </serviceTask>
     <boundaryEvent id="checks-failed" attachedToRef="checks"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="checks-feedback-flow" sourceRef="checks-failed" targetRef="checks-feedback" />

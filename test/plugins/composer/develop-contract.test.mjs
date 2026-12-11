@@ -428,7 +428,7 @@ test('契约只交给提交验收的项目检查：没勾「交用户批准」�
   assert.deepEqual(inputs('true'), { contract: CONTRACT }, '原文原样，不重新序列化');
   assert.deepEqual(inputs('false'), {}, '勾了交用户批准：不带');
   assert.deepEqual(Object.keys(params('premerge')), ['hook', 'commit']);
-  assert.ok(!JSON.stringify(params('piece')).includes('contract'), '块不传契约');
+  assert.equal(params('piece').contract, '=inputs.contract', '块在检查时拿到锁定的契约（含 approved.skeleton 预批额度）');
 });
 
 test('「交用户批准」：选项总是显示，说明写明范围门禁、项目检查、自动合并的变化；整体评审按 head、自动合并的说明按 autoMerge 写', async () => {
