@@ -1,7 +1,7 @@
 // Token 消耗榜的模块，用假 coda 和假好友网关（friends/social@1）跑：activate 不读任何记录也不抛错；每轮同步把本机用量、这台的状态、镜像来的好友记录整份写进目录
 // （coda.replace，写出去的 spec 都按清单里的协议校验）；开启分享经网关发布月块日归档与 48 小时曲线（去重在网关）；
 // 关闭分享按本机 sourceId 筛出自己的记录、逐条带 id 撤回，绝不按 kind 批量撤回、不动别的设备；没有好友插件时本机统计照常、状态 no_gateway；
-// 网关状态（needs_cert、paused、no_identity、queued）如实透传；来源 ID 优先取机器 ID、读不到不抖动、换了以后不双计；全程不直接访问 coda/accord@1；deactivate 清理干净。
+// 网关状态（needs_cert、paused、no_identity、queued）如实透传；来源 ID 优先取机器 ID、读不到不抖动、换了以后不双计；对 coda/accord@1 只读 spec.author（没有好友网关时的机主身份）；deactivate 清理干净。
 // 模块自己的定时器（首跳、每 10 分钟同步、每分钟曲线、好友变动的去抖）被截下来，由测试直接触发。
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -66,6 +66,16 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     routerNames: undefined,    // 本机模型路由插件给的映射（同上）；undefined 是没装，Error 是 names 查询失败
     routerServices: ['coda://openai-completions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'],   // 本机模型路由插件提供的服务
     routerReads: 0,
+    accord: undefined,         // 本机 coda/accord@1 的记录 { spec: { author } }；undefined 是没有 Accord（not_found），Error 是读它抛这个错
+    accordWatches: [],         // 模块对本机 Accord 的订阅回调
+    receipts: undefined,       // 本机提供机的 coda/resource-usage 回执（coda/usage@1 的 receipts）；undefined 是老后端（not_found），Error 是读它抛这个错
+    receiptPageSize: undefined,   // 回执一页最多给几条（不给就按查询的 limit）
+    plugins: undefined,        // 本机已安装的插件 [{ id, spec: { name } }]；undefined 是读不到（not_found）
+    usageCapabilities: undefined,   // 提供机记录的 spec.capabilities；undefined 时有回执的用例给 { resourceUsage: true }，没有就是读不到提供机记录
+    receiptsLoop: false,       // receipts 查询的游标 A→B→A 绕圈
+    receiptsBroken: false,     // receipts 查询永远说还有更多、又不给游标（读不全）
+    receiptReads: [],          // receipts 查询收到的入参
+    usageWatches: [],          // 模块对提供机状态（coda/usage@1）的订阅回调
     machine: undefined,        // 本机的机器 ID；Error 表示读不到
     executions: gone('forbidden'),   // 本机的借用执行记录（coda/usage@1 的 executions）；Error 是读它抛这个错；默认没有这组权限，借用的用例自己给
     lendingEntries: [],        // 各台好友插件写的借用对照（friends/agent-lending@1）；Error 是列它抛这个错
@@ -81,6 +91,7 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     signedAs: null,            // 非空就让 publish 以这个作者签名（模拟列出之后身份换了）
     failWithdraw: false,       // retract 返回 error
     truncate: false,           // 网关的记录查询都报 truncated，且没有 nextCursor
+    recordsLoop: false,        // 网关的记录查询每页一条、游标 A→B→A 绕圈
     pageSize: 200,             // 网关一页最多给几条
     author: AUTHOR,            // 网关当前的作者；null 就是没有身份
     certState: 'active',       // 有身份时的证书状态
@@ -93,11 +104,27 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
       plugin: { id: 'token-board', path: '/plugin', state },
       views: { register: (id, provider) => { views.set(id, provider); return { dispose() { views.delete(id); } }; } },
       settings: { get: async () => structuredClone(current), onChange: fn => { listeners.push(fn); return { dispose() { listeners.splice(listeners.indexOf(fn), 1); } }; } },
-      get: async ref => { touched.add(ref.kind); throw new Error(`token-board 不该直接 get ${ref.kind}`); },
+      get: async ref => {
+        touched.add(ref.kind);
+        if (ref.kind !== 'coda/accord@1') throw new Error(`token-board 不该直接 get ${ref.kind}`);
+        assert.deepEqual(ref, { kind: 'coda/accord@1', id: 'local' });
+        if (host.accord === undefined) throw gone('not_found');
+        if (host.accord instanceof Error) throw host.accord;
+        return structuredClone(host.accord);
+      },
       watch: async (kind, fn, filter) => {
         touched.add(kind);
-        assert.equal(kind, SOCIAL, '模块只订阅好友网关');
+        assert.ok([SOCIAL, 'coda/usage@1', 'coda/accord@1'].includes(kind), '模块只订阅好友网关、提供机状态与本机 Accord');
+        if (kind === 'coda/accord@1') {
+          assert.deepEqual(filter, { id: 'local' });
+          host.accordWatches.push(fn);
+          return { dispose() { host.accordWatches.splice(host.accordWatches.indexOf(fn), 1); } };
+        }
         assert.deepEqual(filter, { scope: 'local' });
+        if (kind === 'coda/usage@1') {
+          host.usageWatches.push(fn);
+          return { dispose() { host.usageWatches.splice(host.usageWatches.indexOf(fn), 1); } };
+        }
         host.watches.push(fn);
         fn({ type: 'ADDED', id: 'local', entry: {} });   // 现有的先给完，之后才是变化
         return { dispose() { host.watches.splice(host.watches.indexOf(fn), 1); } };
@@ -137,6 +164,14 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
           if (host.routerNames === undefined) throw gone('not_found');
           return [{ id: 'router-1' }];
         }
+        if (kind === 'coda/usage@1') {
+          if (host.usageCapabilities === undefined && host.receipts === undefined) throw gone('not_found');
+          return [{ id: 'local', spec: { capabilities: host.usageCapabilities ?? { resourceUsage: true } } }];
+        }
+        if (kind === 'coda/plugin@1') {
+          if (host.plugins === undefined) throw gone('not_found');
+          return structuredClone(host.plugins);
+        }
         if (kind === 'coda/machine@1') {
           if (host.machine instanceof Error) throw host.machine;
           return host.machine ? [{ id: 'other-machine', local: false }, { id: host.machine, local: true }] : [];
@@ -169,6 +204,15 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
           const start = input.after ? sorted.findIndex(f => f.providerId === input.after.providerId && f.executionId === input.after.executionId) + 1 : 0;
           return { facts: structuredClone(sorted.slice(start, start + input.limit)), more: start + input.limit < sorted.length };
         }
+        if (ref.kind === 'coda/usage@1' && operation === 'receipts') {
+          host.receiptReads.push(structuredClone(input));
+          if (host.receipts === undefined) throw gone('not_found');
+          if (host.receipts instanceof Error) throw host.receipts;
+          if (host.receiptsLoop) return { receipts: [], more: true, nextCursor: input.after === 'A' ? 'B' : 'A' };
+          if (host.receiptsBroken) return { receipts: structuredClone(host.receipts.slice(0, 1)), more: true, nextCursor: null };
+          const start = input.after ? Number(input.after) : 0, end = start + Math.min(input.limit, host.receiptPageSize ?? input.limit);
+          return { receipts: structuredClone(host.receipts.slice(start, end)), more: end < host.receipts.length, nextCursor: end < host.receipts.length ? String(end) : null };
+        }
         if (ref.kind === 'coda/usage@1') return { buckets: host.usage.filter(b => b.start >= input.from && b.start < input.to), truncated: false };
         assert.deepEqual(ref, { kind: SOCIAL, id: 'local' });
         if (operation === 'friends') {
@@ -181,6 +225,7 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
         // 自己经网关发布的记录，每个 (kind, id) 取最新的。
         const all = [...host.records, ...own.values()].filter(r => r.kind === input.kind && (!input.author || r.author === input.author) && (input.id === undefined || r.id === input.id));
         if (host.truncate) return { records: all.slice(0, host.pageSize), truncated: true };
+        if (host.recordsLoop) return { records: all.slice(0, 1), truncated: true, nextCursor: input.cursor === 'A' ? 'B' : 'A' };
         const from = input.cursor ? Number(input.cursor) : 0, size = Math.min(input.limit ?? 200, host.pageSize), end = from + size;
         return { records: all.slice(from, end), truncated: end < all.length, ...(end < all.length ? { nextCursor: String(end) } : {}) };
       },
@@ -857,7 +902,7 @@ test('目录里的记录：状态、本机用量（月块日归档与 48 小时�
   const sourceId = sourceIdOf(state);
   assert.equal(host.replaces >= 1, true);
   assert.deepEqual(host.written.map(item => item.key).filter(key => !key.startsWith('mirror/')).sort(), ['prices', 'state', `usage/${dayKind}/${sourceId}/2026-02`, `usage/${dayKind}/${sourceId}/2026-03`, `usage/${todayKind}/${sourceId}`].sort());
-  assert.deepEqual(host.state(), { record: 'state', share: true, syncState: 'synced', lastSyncAt: now, error: null, withdrawal: null, author: AUTHOR, friends: [FRIEND] });
+  assert.deepEqual(host.state(), { record: 'state', share: true, syncState: 'synced', lastSyncAt: now, error: null, withdrawal: null, author: AUTHOR, friends: [FRIEND], receiptsIncomplete: false });
   const [archive] = host.usageRecords().filter(spec => spec.id === `${sourceId}/${monthOf(at)}`);
   assert.deepEqual(archive, { record: 'usage', kind: dayKind, id: `${sourceId}/${monthOf(at)}`, author: AUTHOR, sourceId, legacy: [], body: buildArchiveBodies([bucket(at)])[monthOf(at)] });
   assert.deepEqual(host.usageRecords().find(spec => spec.kind === todayKind).body, buildTodayBody([bucket(at)], { now }));
@@ -886,12 +931,66 @@ test('只写当前作者与无身份的行：别的 person 的行不进本机用
 test('读不到身份（没装好友插件）：没有作者可归属，本机用量不按身份切，作者为 null', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
-  const host = fake({ state, usage: [tagged(at, AUTHOR), tagged(at, OTHER)] });
+  const host = fake({ state, usage: [bucket(at), tagged(at, AUTHOR), tagged(at, OTHER)] });
   host.gateway = false;
   activate(host.coda);
   await host.boot();
-  assert.equal(host.summary(...win()).mine.input, 2000);
+  assert.equal(host.summary(...win()).mine.input, 10, '带 person 的未签桶（访客或他人）不算机主自用，只留没有 person 的行');
   assert.deepEqual(host.usageRecords().map(spec => spec.author), [null, null]);
+});
+
+test('停用好友网关：机主身份取本机 coda/accord@1 的 spec.author——机主带 person 的桶与匿名桶保留，访客的未签桶剔除；Accord 读不到或没绑定时只留匿名桶；有网关时以网关为准', async t => {
+  freeze(t);
+  const at = startOfBucket(now);
+  const usage = [bucket(at), tagged(at, AUTHOR, { input: 100 }), tagged(at, OTHER, { input: 50_000 })];
+  const read = async (accord, { gateway = false } = {}) => {
+    const host = fake({ state: mkdir(t), usage });
+    host.gateway = gateway;
+    host.accord = accord;
+    activate(host.coda);
+    await host.boot();
+    const result = { input: host.summary(...win()).mine.input, curve: slotsTotal(host.usageRecords().find(spec => spec.kind === todayKind)), authors: [...new Set(host.usageRecords().map(spec => spec.author))] };
+    deactivate();
+    return result;
+  };
+  assert.deepEqual(await read({ spec: { author: AUTHOR } }), { input: 110, curve: 216, authors: [null] }, '机主 100 与匿名 10 都在，访客 OTHER 的 50000 不在；曲线同样；记录仍没有作者（没有好友网关）');
+  assert.deepEqual(await read(undefined), { input: 10, curve: 116, authors: [null] }, '没有 Accord（not_found）：只留匿名桶');
+  assert.deepEqual(await read(gone('forbidden')), { input: 10, curve: 116, authors: [null] }, 'Accord 读不到（forbidden）：只留匿名桶');
+  assert.deepEqual(await read({ spec: { author: null } }), { input: 10, curve: 116, authors: [null] }, 'Accord 没绑定身份：只留匿名桶');
+  assert.deepEqual(await read({ spec: { author: AUTHOR } }, { gateway: true }), { input: 110, curve: 216, authors: [AUTHOR] }, '有网关：网关的作者 AUTHOR，同样不含访客');
+  assert.deepEqual(await read({ spec: { author: OTHER } }, { gateway: true }), { input: 110, curve: 216, authors: [AUTHOR] }, '有网关时以网关为准，不看 Accord 的作者');
+});
+
+test('没有好友网关：本机 Accord 的作者变了，去抖后重算本机用量，机主带 person 的桶随之算进来；作者没变、或有好友网关时不重算', async t => {
+  freeze(t);
+  const at = startOfBucket(now), usage = [bucket(at), tagged(at, AUTHOR, { input: 100 })];
+  const host = fake({ state: mkdir(t), usage });
+  host.gateway = false;
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.accordWatches.length, 1);
+  assert.equal(host.summary(...win()).mine.input, 10, '还没有机主身份：只有匿名桶');
+  host.accord = { spec: { author: AUTHOR } };
+  host.accordWatches[0]({ type: 'MODIFIED', id: 'local', entry: structuredClone(host.accord) });
+  await host.debounced();
+  assert.equal(host.summary(...win()).mine.input, 110, 'Accord 绑了身份：机主的桶算进来');
+  delete held[MIRROR_DEBOUNCE_MS];
+  const replaces = host.replaces;
+  host.accordWatches[0]({ type: 'MODIFIED', id: 'local', entry: { spec: { author: AUTHOR }, status: { friends: [] } } });
+  await host.debounced();
+  assert.equal(host.replaces, replaces, '作者没变（好友或证书的变化）：不重算');
+  host.accord = { spec: { author: null } };
+  host.accordWatches[0]({ type: 'DELETED', id: 'local' });
+  await host.debounced();
+  assert.equal(host.summary(...win()).mine.input, 10, 'Accord 没了：回到只留匿名桶');
+  deactivate();
+  const withGateway = fake({ state: mkdir(t), usage });
+  activate(withGateway.coda);
+  await withGateway.boot();
+  const before = withGateway.replaces;
+  withGateway.accordWatches[0]({ type: 'MODIFIED', id: 'local', entry: { spec: { author: OTHER } } });
+  await withGateway.debounced();
+  assert.equal(withGateway.replaces, before, '有网关时用网关的作者，Accord 的变化不触发重算');
 });
 
 test('镜像：好友与自己别的设备的记录经网关按作者、按种类翻页读（沿 cursor），不发名片查询；本机自己的不镜像', async t => {
@@ -1320,9 +1419,9 @@ test('作者 A → B → A：中间没同步过就不恢复旧的 synced', async
   assert.equal(host.state().syncState, 'synced');
 });
 
-// ——— 不直接访问 coda/accord@1 ———
+// ——— 对 coda/accord@1 只读 spec.author ———
 
-test('零直接访问 coda/accord@1：整套发布、榜单、撤回流程只碰 coda/usage@1、coda/machine@1 与 friends/social@1；源码里也没有', async t => {
+test('对 coda/accord@1 只读它的 spec.author（get 与 watch）：整套发布、榜单、撤回流程不 query、不 call、不 list 它；清单只在 optionalUses 里要 read', async t => {
   freeze(t);
   const state = mkdir(t), host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(startOfBucket(now))] });
   host.machine = 'machine-1';
@@ -1332,13 +1431,17 @@ test('零直接访问 coda/accord@1：整套发布、榜单、撤回流程只碰
   await host.friendsChanged();
   await host.debounced();
   await host.setShare(false);
-  assert.deepEqual([...host.touched].sort(), ['coda/machine@1', 'coda/usage@1', LENDING, SOCIAL]);
+  assert.deepEqual([...host.touched].sort(), ['coda/accord@1', 'coda/machine@1', 'coda/plugin@1', 'coda/usage@1', LENDING, SOCIAL]);
+  assert.ok(host.calls.every(([kind]) => kind !== 'coda/accord@1'), '没有 query 过 Accord');
+  assert.equal(host.accordWatches.length, 1, '启动后听着本机 Accord 的变化');
+  deactivate();
+  assert.equal(host.accordWatches.length, 0, 'deactivate 后订阅撤掉');
   const dir = new URL('../../../plugins/token-board/', import.meta.url);
-  for (const file of ['main.mjs', 'lib/usage.mjs', 'view/app.mjs', 'package.json']) assert.ok(!readFileSync(new URL(file, dir), 'utf8').includes('coda/accord@1'), file);
   const manifest = JSON.parse(readFileSync(new URL('package.json', dir), 'utf8'));
   assert.deepEqual(manifest.uses, { 'coda/usage@1': ['read'], 'coda/machine@1': ['read'], [USAGE_PROTOCOL]: ['read'] });
-  assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [LENDING]: ['read'], 'coda/usage@1': ['executions'], [SAME]: ['read'], [ROUTER]: ['read'] });
+  assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [LENDING]: ['read'], 'coda/accord@1': ['read'], 'coda/usage@1': ['executions'], 'coda/plugin@1': ['read'], [SAME]: ['read'], [ROUTER]: ['read'] });
   assert.equal(manifest.extensionDependencies, undefined);
+  assert.ok(!readFileSync(new URL('view/app.mjs', dir), 'utf8').includes('coda/accord@1'), '页面不碰 Accord');
 });
 
 // ——— 统一汇总、部分撤回、作者切换、真网关集成 ———
@@ -2359,4 +2462,305 @@ test('同一轮同步与曲线重算里，消耗与借用共用一次映射查�
   reads = 0;
   await host.curve();
   assert.equal(reads, 0);
+});
+
+// ——— 消费方签的 coda/resource-usage ———
+
+const RU = 'coda/resource-usage';
+const GUEST = `ed25519:${'d'.repeat(64)}`;
+const dayOf = at => new Date(at).toISOString().slice(0, 10);
+const slotAt = Math.floor(startOfBucket(now) / 1_800_000) * 1_800_000 - 1_800_000;
+const receiptOf = (author, { id = `prov/${dayOf(slotAt)}`, version = 1, sig = 'aa', input = 1000, app = 'eggclaw-label' } = {}) => ({ author, kind: RU, id, version, audience: ['public'], sig,
+  body: { v: 1, provider: id.slice(0, id.lastIndexOf('/')), day: dayOf(slotAt), unit: 'token', items: [{ app, model: { a: 'gpt-5', i: 'openai-responses' }, slots: [[slotAt, input, 0, 0, 0]] }] } });
+const rankedBy = (host, prices = { 'gpt-5': [1.25, 10, 0.125, 0] }) => summarize(host.written.map(({ key, spec }) => ({ owner: 'me', location: 'Mac', local: true, id: key, version: '1', spec })), { from: win()[0], to: win()[1], prices });
+
+test('没有好友网关：访客的未签桶不算机主自用；访客签认的资源消耗回执直接上榜并折算金额（带应用名），旧后端读 receipts 报 not_found 时降级为空', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [bucket(at), tagged(at, GUEST)] });
+  host.gateway = false;
+  host.receipts = [receiptOf(GUEST)];
+  host.plugins = [{ id: 'eggclaw-label', spec: { name: '小蛋标注' } }];
+  activate(host.coda);
+  await host.boot();
+  const summary = rankedBy(host);
+  assert.equal(summary.mine.input, 10, '访客的 1000 不记到机主头上');
+  assert.ok(host.usageRecords().every(spec => spec.body.v === 3 && !JSON.stringify(spec.body).includes('"i":"openai-responses"')), '写进本机记录与发布的用量也不含访客的桶');
+  const guest = summary.board.entries.find(entry => entry.author === GUEST);
+  assert.equal(guest.totalTokens, 1000);
+  assert.ok(Math.abs(guest.cost - 0.00125) < 1e-9);
+  assert.deepEqual(guest.apps.map(app => [app.app, app.name]), [['eggclaw-label', '小蛋标注']]);
+  assert.deepEqual(summary.board.friends, 0, '访客不是好友');
+  const archiveStart = Math.floor((now - 32 * 86_400_000) / 86_400_000) * 86_400_000;
+  assert.deepEqual(host.receiptReads[0], { from: archiveStart, limit: 100 }, '带上和归档窗口一致的时间下界');
+  // 老后端：读 receipts 报 not_found，榜单照常、没有回执记录。
+  const old = fake({ state: mkdir(t), usage: [bucket(at)] });
+  old.gateway = false;
+  activate(old.coda);
+  await old.boot();
+  assert.deepEqual(old.written.filter(({ spec }) => spec.record === 'resource-usage' || spec.record === 'plugins'), []);
+  assert.equal(old.summary(...win()).mine.input, 10);
+});
+
+test('回执翻页读全（沿 nextCursor）；本地回执与好友镜像的同一 (作者, kind, id) 只计一次：version 大的，同 version 取 sig 字典序大的', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [bucket(at)], records: [
+    { ...receiptOf(FRIEND, { input: 222, version: 2, sig: '20' }), local: false },
+    { ...receiptOf(FRIEND, { id: `prov2/${dayOf(slotAt)}`, input: 333, version: 5, sig: 'aa' }), local: false },
+    { ...receiptOf(FRIEND, { id: `prov3/${dayOf(slotAt)}`, input: 777, version: 1, sig: 'ff' }), cert: { x: 1 }, local: false },
+  ] });
+  host.receipts = [receiptOf(FRIEND, { input: 1, version: 1, sig: 'ff' }), receiptOf(FRIEND, { id: `prov2/${dayOf(slotAt)}`, input: 444, version: 5, sig: 'bb' }), receiptOf(GUEST, { input: 5 })];
+  activate(host.coda);
+  await host.boot();
+  host.receipts.push(...Array.from({ length: 150 }, (_, i) => receiptOf(GUEST, { id: `extra${i}/${dayOf(slotAt)}`, input: 1 })));
+  await host.sync();
+  assert.deepEqual(host.receiptReads.slice(-2).map(input => input.after), [undefined, '100'], '翻了两页');
+  assert.ok(host.calls.some(([, op, input]) => op === 'records' && input.kind === RU && input.includeAudience === true), '拉镜像时带 includeAudience');
+  const summary = rankedBy(host);
+  const friend = summary.board.entries.find(entry => entry.author === FRIEND);
+  // prov/day：version 2（镜像）胜过 version 1（本地）；prov2/day：同 version 5，sig bb > aa 取本地的 444；带 cert 的镜像记录整条不要。
+  assert.equal(friend.totalTokens, 222 + 444);
+  assert.equal(summary.board.entries.find(entry => entry.author === GUEST).totalTokens, 5 + 150);
+  assert.ok(host.mirrored().every(spec => spec.kind !== RU || (typeof spec.sig === 'string' && !('cert' in spec))));
+  assert.ok(host.mirrored().some(spec => spec.kind === RU), '好友的资源消耗记录镜像进了目录');
+});
+
+test('coda/resource-usage 不进 SHARED_KINDS：关闭分享只撤自己发布的三种 kind，不撤好友或访客签的回执；回执随目录留着', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, settings: { 'token-board.share': true }, usage: [bucket(at)], records: [{ ...receiptOf(AUTHOR, { input: 900 }), local: false }] });
+  host.receipts = [receiptOf(GUEST, { input: 5 })];
+  activate(host.coda);
+  await host.boot();
+  assert.ok(host.published.every(one => one.kind !== RU));
+  await host.setShare(false);
+  assert.ok(host.retractCalls.length > 0);
+  assert.ok(host.retractCalls.every(call => call.kind !== RU), '没有撤回资源消耗记录');
+  assert.ok(host.records.some(one => one.kind === RU && one.body.items), '网关里的回执原样');
+  assert.ok(host.written.some(({ spec }) => spec.record === 'resource-usage'), '本地回执留在目录里');
+  assert.ok(host.written.some(({ spec }) => spec.record === 'mirror' && spec.kind === RU), '好友镜像的回执留在目录里');
+  const source = readFileSync(new URL('../../../plugins/token-board/main.mjs', import.meta.url), 'utf8');
+  assert.match(source, /const SHARED_KINDS = \[DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, LENDING_SYNC_KIND\];/);
+});
+
+test('提供机状态里的 receiptSeq 变了才重读回执（去抖）；没变不读', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [bucket(at)] });
+  host.receipts = [];
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.usageWatches.length, 1);
+  const reads = () => host.receiptReads.length, before = reads();
+  host.usageWatches[0]({ type: 'MODIFIED', id: 'local', entry: { status: { receiptSeq: 7 } } });
+  host.receipts = [receiptOf(GUEST, { input: 9 })];
+  await host.debounced();
+  assert.equal(reads(), before + 1);
+  assert.equal(rankedBy(host).board.entries.find(entry => entry.author === GUEST)?.totalTokens, 9, '新回执写进了目录');
+  delete held[MIRROR_DEBOUNCE_MS];
+  host.usageWatches[0]({ type: 'MODIFIED', id: 'local', entry: { status: { receiptSeq: 7 } } });
+  await host.debounced();
+  assert.equal(reads(), before + 1, 'receiptSeq 没变不重读');
+});
+
+test('回执的受众：本地 receipts 与好友镜像都只接 audience 恰为 ["public"] 的，定向、多受众、缺省的一律不接入', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const odd = (author, id, audience) => ({ ...receiptOf(author, { id: `${id}/${dayOf(slotAt)}` }), ...(audience === undefined ? { audience: undefined } : { audience }) });
+  const host = fake({ state, usage: [bucket(at)], records: [
+    { ...odd(FRIEND, 'm-public', ['public']), local: false }, { ...odd(FRIEND, 'm-friends', ['friends']), local: false },
+    { ...odd(FRIEND, 'm-both', ['public', 'friends']), local: false }, { ...odd(FRIEND, 'm-none'), local: false }] });
+  host.receipts = [odd(GUEST, 'l-public', ['public']), odd(GUEST, 'l-direct', [AUTHOR]), odd(GUEST, 'l-empty', []), odd(GUEST, 'l-public-twice', ['public', 'public']), odd(GUEST, 'l-none')];
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(host.written.filter(({ spec }) => spec.record === 'resource-usage').map(({ spec }) => spec.id.split('/')[0]), ['l-public']);
+  assert.deepEqual(host.mirrored().filter(spec => spec.kind === RU).map(spec => spec.id.split('/')[0]), ['m-public']);
+});
+
+test('回执跨页同版本：较大的 sig 在后一页也胜出，不被先到的丢掉', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [bucket(at)] });
+  host.receipts = [receiptOf(GUEST, { input: 1, sig: '10' }), ...Array.from({ length: 120 }, (_, i) => receiptOf(GUEST, { id: `f${i}/${dayOf(slotAt)}`, input: 1 })), receiptOf(GUEST, { input: 2, sig: 'f0' })];
+  activate(host.coda);
+  await host.boot();
+  const kept = host.written.filter(({ spec }) => spec.record === 'resource-usage' && spec.id === `prov/${dayOf(slotAt)}`);
+  assert.deepEqual(kept.map(({ spec }) => spec.sig), ['f0']);
+});
+
+test('回执没读全（有更多却没有游标）或好友镜像被截断：留着上一份完整快照，不拿半份覆盖', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [bucket(at)], records: [{ ...receiptOf(FRIEND, { input: 50 }), local: false }] });
+  host.receipts = [receiptOf(GUEST, { input: 5 }), receiptOf(GUEST, { id: `other/${dayOf(slotAt)}`, input: 6 })];
+  activate(host.coda);
+  await host.boot();
+  const ids = () => host.written.filter(({ spec }) => spec.record === 'resource-usage').map(({ spec }) => spec.id).sort();
+  assert.equal(ids().length, 2);
+  host.receipts = [receiptOf(GUEST, { input: 99 })];
+  host.receiptsBroken = true;
+  host.records[0] = { ...receiptOf(FRIEND, { input: 77 }), local: false };
+  host.truncate = true;
+  await host.sync();
+  assert.equal(ids().length, 2, '本地回执没读全：旧快照原样');
+  assert.equal(host.state().receiptsIncomplete, true, '状态里标出回执没读全');
+  assert.equal(host.written.find(({ spec }) => spec.record === 'resource-usage' && spec.id === `prov/${dayOf(slotAt)}`).spec.body.items[0].slots[0][1], 5);
+  assert.equal(host.mirrored().find(spec => spec.kind === RU).body.items[0].slots[0][1], 50, '镜像被截断：旧的一份还在');
+  host.receiptsBroken = false;
+  host.truncate = false;
+  await host.sync();
+  assert.equal(ids().length, 1, '读全后换成新快照');
+  assert.equal(host.state().receiptsIncomplete, false, '读全后清除');
+  assert.equal(host.mirrored().find(spec => spec.kind === RU).body.items[0].slots[0][1], 77);
+});
+
+test('提供机记录明确可读却没声明 capabilities.resourceUsage：不查 receipts，清空已有的回执；能力回来再读', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [bucket(at)] });
+  host.receipts = [receiptOf(GUEST, { input: 5 })];
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.written.filter(({ spec }) => spec.record === 'resource-usage').length, 1);
+  const reads = host.receiptReads.length;
+  host.usageCapabilities = {};
+  await host.sync();
+  assert.equal(host.receiptReads.length, reads, '没声明能力就不查');
+  assert.equal(host.written.filter(({ spec }) => spec.record === 'resource-usage').length, 0, '旧回执清空');
+  host.usageCapabilities = { resourceUsage: true };
+  await host.sync();
+  assert.equal(host.written.filter(({ spec }) => spec.record === 'resource-usage').length, 1);
+});
+
+test('好友镜像的四种记录翻页没读全（游标重复）时一样留着上一份完整快照：已有的设备记录不被截断的前缀顶掉，读全后才换新', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), feb = Date.UTC(2026, 1, 3, 4);
+  const archive = buildArchiveBodies([bucket(feb), bucket(at)]), curve = buildTodayBody([bucket(at)], { now }), lendingBody = { v: 1, models: [], rows: [], incomplete: false };
+  const record = (kind, id, body, version = 1) => ({ author: FRIEND, kind, id, version, local: false, body });
+  const host = fake({ state, usage: [bucket(at)], records: [
+    record(todayKind, 'dev1', curve), record(todayKind, 'dev2', curve),
+    record(dayKind, 'dev1/2026-02', { v: 3, days: {} }), record(dayKind, `dev1/${monthOf(at)}`, archive[monthOf(at)]),
+    record(lendingKind, 'dev1/2026-02', lendingBody), record(lendingKind, `dev1/${monthOf(at)}`, lendingBody),
+    { ...receiptOf(FRIEND, { id: `prov1/${dayOf(slotAt)}`, input: 11 }), local: false }, { ...receiptOf(FRIEND, { id: `prov2/${dayOf(slotAt)}`, input: 22 }), local: false }] });
+  activate(host.coda);
+  await host.boot();
+  const ids = () => host.mirrored().map(spec => `${spec.kind}:${spec.id}:${spec.version}`).sort();
+  const full = ids();
+  assert.equal(full.length, 8, '八条记录都镜像了');
+  // 绕圈（游标 A→B→A）：每一种都只读到第一页、没读全；这时好友那边变了（dev2 与第一个月块、借用块、回执都撤了，dev1 升了版本），也不拿前缀覆盖旧快照。
+  host.recordsLoop = true;
+  host.records.splice(0, host.records.length, record(todayKind, 'dev1', curve, 2));
+  await host.sync();
+  assert.deepEqual(ids(), full, '截断的读取：四种记录的旧快照原样留着');
+  assert.equal(host.state().receiptsIncomplete, true, '回执没读全照旧标出');
+  // 读全后换成新快照。
+  host.recordsLoop = false;
+  await host.sync();
+  assert.deepEqual(ids(), [`${todayKind}:dev1:2`]);
+  assert.equal(host.state().receiptsIncomplete, false);
+});
+
+test('回执游标绕圈（A→B→A）：见过的游标就停，按没读全处理、留着旧快照并标出', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [bucket(at)] });
+  host.receipts = [receiptOf(GUEST, { input: 5 })];
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.state().receiptsIncomplete, false);
+  host.receiptsLoop = true;
+  const reads = host.receiptReads.length;
+  await host.sync();
+  assert.deepEqual(host.receiptReads.slice(reads).map(input => input.after), [undefined, 'A', 'B'], '第三页给回 A 就停');
+  assert.equal(host.state().receiptsIncomplete, true);
+  assert.equal(host.written.filter(({ spec }) => spec.record === 'resource-usage').length, 1, '旧快照还在');
+});
+
+test('回执与好友镜像的翻页没有 50 页的硬上限：55 页、游标正常推进的数据集完整读完并换上新快照，receiptsIncomplete 保持 false', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), pages = 55;
+  const host = fake({ state, usage: [bucket(at)], records: Array.from({ length: pages }, (_, i) => ({ ...receiptOf(FRIEND, { id: `m${i}/${dayOf(slotAt)}`, input: 1 }), local: false })) });
+  host.receiptPageSize = 1;   // 一页一条：55 条就是 55 页
+  host.pageSize = 1;
+  host.receipts = Array.from({ length: pages }, (_, i) => receiptOf(GUEST, { id: `l${i}/${dayOf(slotAt)}`, input: 2 }));
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.receiptReads.length, pages, '本地回执读了 55 页');
+  assert.equal(host.calls.filter(([, op, input]) => op === 'records' && input.kind === RU && input.author === FRIEND).length, pages, '好友镜像的回执也读了 55 页');
+  assert.equal(host.state().receiptsIncomplete, false);
+  assert.equal(host.written.filter(({ spec }) => spec.record === 'resource-usage').length, pages, '本地快照完整');
+  assert.equal(host.mirrored().filter(spec => spec.kind === RU).length, pages, '镜像快照完整');
+  const summary = rankedBy(host);
+  assert.deepEqual([summary.board.entries.find(entry => entry.author === GUEST).totalTokens, summary.board.entries.find(entry => entry.author === FRIEND).totalTokens], [2 * pages, pages]);
+  // 数据集又长了一页：照样读到末页、换上新快照。
+  host.receipts.push(receiptOf(GUEST, { id: `l${pages}/${dayOf(slotAt)}`, input: 2 }));
+  await host.sync();
+  assert.equal(host.written.filter(({ spec }) => spec.record === 'resource-usage').length, pages + 1);
+  assert.equal(host.state().receiptsIncomplete, false);
+});
+
+test('启动恢复：目录里没有 audience 的旧回执（含镜像）恢复时丢掉，首次刷新失败也不上榜；带 ["public"] 的照旧恢复', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), { audience, ...bare } = receiptOf(GUEST, { input: 5 });
+  const mirrorSpec = (author, extra) => ({ record: 'mirror', author, kind: RU, id: `m/${dayOf(slotAt)}`, version: 1, sig: 'aa', body: bare.body, ...extra });
+  const previous = [
+    { key: 'receipt/old', spec: { record: 'resource-usage', ...bare } },
+    { key: 'receipt/new', spec: { record: 'resource-usage', ...bare, id: `new/${dayOf(slotAt)}`, audience: ['public'] } },
+    { key: 'receipt/targeted', spec: { record: 'resource-usage', ...bare, id: `t/${dayOf(slotAt)}`, audience: [AUTHOR] } },
+    { key: 'mirror/old', spec: mirrorSpec(FRIEND) }, { key: 'mirror/new', spec: mirrorSpec(FRIEND, { id: `n/${dayOf(slotAt)}`, audience: ['public'] }) }];
+  const host = fake({ state, usage: [bucket(at)], previous });
+  host.receipts = Object.assign(new Error('瞬时失败'), { code: 'internal' });
+  host.recordsError = new Error('网关读不到');
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(host.written.filter(({ spec }) => spec.record === 'resource-usage').map(({ spec }) => spec.id.split('/')[0]), ['new']);
+  assert.deepEqual(host.mirrored().filter(spec => spec.kind === RU).map(spec => spec.id.split('/')[0]), ['n']);
+});
+
+test('读取抛错沿用旧快照时（本地 receipts、好友镜像各自）receiptsIncomplete 为 true，下一次完整读完清除', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [bucket(at)], records: [{ ...receiptOf(FRIEND, { input: 50 }), local: false }] });
+  host.receipts = [receiptOf(GUEST, { input: 5 })];
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.state().receiptsIncomplete, false);
+  const good = host.receipts;
+  host.receipts = Object.assign(new Error('瞬时失败'), { code: 'internal' });
+  await host.sync();
+  assert.equal(host.state().receiptsIncomplete, true, '本地读抛错');
+  assert.equal(host.written.filter(({ spec }) => spec.record === 'resource-usage').length, 1, '旧快照留着');
+  host.receipts = good;
+  await host.sync();
+  assert.equal(host.state().receiptsIncomplete, false);
+  host.recordsError = new Error('网关读不到');
+  await host.sync();
+  assert.equal(host.state().receiptsIncomplete, true, '镜像读抛错');
+  assert.equal(host.mirrored().filter(spec => spec.kind === RU).length, 1, '旧镜像留着');
+  host.recordsError = null;
+  await host.sync();
+  assert.equal(host.state().receiptsIncomplete, false);
+});
+
+test('回执的字节上限：带 audience 的 coda/resource-usage 放宽到 63 KiB（62～63 KiB 的合法回执照常入榜），再大的滤掉并标成没读全；本地与镜像两条路径一致', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const sized = (author, target) => {
+    for (let n = 1; ; n++) {
+      const base = receiptOf(author), body = { ...base.body, items: Array.from({ length: n }, (_, i) => ({ ...base.body.items[0], app: `a${i}`.padEnd(200, 'x') })) };
+      const rec = { ...base, body };
+      if (Buffer.byteLength(JSON.stringify({ record: 'resource-usage', ...rec })) >= target) return rec;
+    }
+  };
+  const run = async target => {
+    const host = fake({ state: mkdir(t), usage: [bucket(at)], records: [{ ...sized(FRIEND, target), local: false }] });
+    host.receipts = [sized(GUEST, target)];
+    activate(host.coda);
+    await host.boot();
+    return { local: host.written.filter(({ spec }) => spec.record === 'resource-usage').length, mirror: host.mirrored().filter(spec => spec.kind === RU).length, incomplete: host.state().receiptsIncomplete };
+  };
+  assert.deepEqual(await run(62.5 * 1024), { local: 1, mirror: 1, incomplete: false }, '比旧的 62 KiB 大、不到 63 KiB：入榜');
+  deactivate();
+  assert.deepEqual(await run(63.6 * 1024), { local: 0, mirror: 0, incomplete: true }, '超过 63 KiB：滤掉，并标成没读全');
 });

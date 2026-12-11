@@ -4,7 +4,7 @@
 // 价格记录（协议 token-board/usage@1 的 record: 'prices'）是各台按榜单上出现过的型号名查出来的一小份：`models` 的键是型号名（lib/usage.mjs 的 modelName）。
 
 import { aliasModelName, canonicalModelName, modelName, resolvePrice } from './price-core.mjs';
-import { DAY_ARCHIVE_KIND, LENDING_SYNC_KIND, MAX_BODY_BYTES, TODAY_CURVE_KIND, readArchiveRecord, readLendingRecord, readTodayRecord, lendingModels } from './usage.mjs';
+import { DAY_ARCHIVE_KIND, LENDING_SYNC_KIND, MAX_BODY_BYTES, RESOURCE_USAGE_KIND, TODAY_CURVE_KIND, readArchiveRecord, readResourceUsageRecord, readLendingRecord, readTodayRecord, lendingModels } from './usage.mjs';
 
 export { MODELS_DEV_PROVIDERS, OFFICIAL_PROVIDERS, modelsDevTable, officialTable, priceTable, resaleTable, resolveAcross, resolveModelsDevPrice, resolvePrice } from './price-core.mjs';
 
@@ -27,6 +27,10 @@ export function usedModels(records) {
     }
     if (record.kind === LENDING_SYNC_KIND) {
       for (const row of readLendingRecord(record)?.rows ?? []) note(row.model, row.input + row.output + row.cacheRead + row.cacheWrite);
+      continue;
+    }
+    if (record.kind === RESOURCE_USAGE_KIND) {
+      for (const row of (readResourceUsageRecord(record)?.items ?? []).flatMap(item => item.rows)) note(modelName(row), row.input + row.output + row.cacheRead + row.cacheWrite);
       continue;
     }
     const rows = record.kind === DAY_ARCHIVE_KIND ? (readArchiveRecord(record)?.days ?? []).flatMap(day => day.rows)

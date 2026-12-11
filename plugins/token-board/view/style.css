@@ -64,6 +64,9 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 .sect { display: flex; flex-direction: column; gap: 4px; }
 .sect-title { font-size: .8em; color: var(--coda-secondary, #6e6e73); }
 .items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: .9em; }
+.detail > .sect { margin-top: 12px; }
+.apps { gap: 8px; }
+.app-models { margin: 6px 0 2px 10px; }
 .bar { height: 4px; margin-top: 4px; border-radius: 2px; background: var(--coda-fill, rgba(120, 120, 128, .12)); overflow: hidden; }
 .bar > span { display: block; height: 100%; border-radius: 2px; background: var(--coda-accent, #0a84ff); }
 .more { color: var(--coda-accent, #0a84ff); }
