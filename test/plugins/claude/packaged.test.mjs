@@ -297,12 +297,19 @@ test('a prompt or a steering message with an image Claude cannot be given is ref
   const titled = [];
   const heard = c.session.heard.bind(c.session);
   c.session.heard = content => { titled.push(content); return heard(content); };
-  // Refused before it went in, so Coda may send it again.
+  // An invalid input, not a session ended: no recovery mark, and the session goes on running.
   const { error } = await c.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text: '混合' }, image('Qk0=', 'image/bmp')] });
   assert.equal(error.code, -32602);
   assert.match(error.message, /不支持的图片格式：image\/bmp/);
-  assert.equal(error.data._meta.coda.failure.input, 'not_accepted');
-  for (const prompt of unfit) await assert.rejects(c.session.prompt({ prompt }), invalid);
+  assert.equal(error.data?._meta?.coda?.failure, undefined);
+  for (const prompt of unfit) {
+    await assert.rejects(c.session.prompt({ prompt }), error => invalid.message.test(error.message) && error.code === invalid.code
+      && error.data?._meta?.coda?.failure === undefined);
+  }
+  assert.equal(c.session.phase, 'running');
+  assert.equal((await c.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text: '看图' }, image()] })).result.stopReason, 'end_turn');
+  assert.deepEqual(c.query.received.at(-1).message.content,
+    [{ type: 'text', text: '看图' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }]);
   // Steered with no turn going, into one, or with as many waiting as may be: refused all the same, neither handed back to be
   // sent as a prompt nor injected.
   const steer = prompt => c.request('_session/steering', { sessionId: c.sessionId, prompt });
@@ -323,8 +330,8 @@ test('a prompt or a steering message with an image Claude cannot be given is ref
   assert.equal(c.session.steering.size, 32);
   await writeFile(join(c.cwd, '.finish-tool'), '');
   assert.equal((await pending).result.stopReason, 'end_turn');
-  assert.deepEqual(c.query.received.map(m => m.message.content), ['tool-round', ...steered]);
-  assert.deepEqual(titled, ['tool-round', ...steered]);
+  assert.deepEqual(c.query.received.slice(1).map(m => m.message.content), ['tool-round', ...steered]);
+  assert.deepEqual(titled, ['看图', 'tool-round', ...steered]);
 });
 
 test('a borrowed isolated session refuses an image Claude cannot be given before the prompt waits to run, and runs one it can as given', async t => {
@@ -341,10 +348,11 @@ test('a borrowed isolated session refuses an image Claude cannot be given before
     const refused = session.prompt({ prompt });
     assert.equal(session.pendingInputs.length, 0);
     await assert.rejects(refused, error => invalid.message.test(error.message) && error.code === invalid.code
-      && error.data._meta.coda.failure.input === 'not_accepted');
+      && error.data?._meta?.coda?.failure === undefined);
   }
   assert.equal(started.at(-1).received.length, 0);
+  assert.equal((await session.prompt({ prompt: [{ type: 'text', text: '先说' }] })).stopReason, 'end_turn');
   assert.equal((await session.prompt({ prompt: [{ type: 'text', text: '看图' }, image()] })).stopReason, 'end_turn');
-  assert.deepEqual(started.at(-1).received.map(m => m.message.content), [
+  assert.deepEqual(started.at(-1).received.map(m => m.message.content), ['先说',
     [{ type: 'text', text: '看图' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }]]);
 });

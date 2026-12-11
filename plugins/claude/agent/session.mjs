@@ -509,9 +509,8 @@ export class ClaudeSession {
   }
   // Answered when the native result that names this input arrives; accepting it into the input says nothing yet.
   async prompt({ prompt }) {
-    // An input Claude cannot be given is refused before it is queued, moved with the session or sent.
-    let input;
-    try { input = promptInput(prompt); } catch (error) { throw refused(error); }
+    // An input Claude cannot be given is refused before it is queued, moved with the session or sent; the session goes on.
+    const input = promptInput(prompt);
     if (this.pendingInputs) {
       if (!['running', 'parking', 'sleeping', 'waking'].includes(this.phase)) throw refused(notRunning(this.endReason));
       if (this.pendingInputs.length >= 64) throw refused(failure('等待执行的 Claude 输入过多', -32602));
