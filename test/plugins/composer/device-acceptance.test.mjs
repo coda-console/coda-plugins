@@ -54,8 +54,9 @@ for (const name of ['develop', 'deliver']) {
     assert.equal(route('device-result'), 'after-device');
     const back = name === 'develop' ? 'progress' : 'collect';
     for (const [gateway, result, outcomes] of [
-      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device' }],
-      ['after-device', 'device-result', { device: 'device', [back]: 'acceptance-return', passed: 'acceptance-passed' }],
+      // 需求交付安装后先到「下一张验收卡」逐端出卡，给了结论有下一端回到它。
+      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: name === 'develop' ? 'device' : 'device-card' }],
+      ['after-device', 'device-result', { ...name === 'develop' ? { device: 'device' } : { next: 'device-card' }, [back]: 'acceptance-return', passed: 'acceptance-passed' }],
     ]) for (const [value, expected] of Object.entries(outcomes)) {
       assert.equal(route(gateway, { [result]: { route: value } }), expected);
     }

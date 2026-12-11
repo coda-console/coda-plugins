@@ -31,7 +31,7 @@ test('需求交付流程通过方言校验；发现读环境改动，失败经�
   assert.equal(route('discover'), 'environment');
   assert.equal(route('environment'), 'context');
   assert.equal(route('plain'), 'context');
-  for (const [value, target] of [['collect', 'context'], ['discover', 'discover'], ['none', 'nothing'], ['stop', 'stopped'], ['acceptance', 'acceptance-heads'], ['sign', 'sign-next']]) {
+  for (const [value, target] of [['collect', 'context'], ['discover', 'discover'], ['none', 'nothing'], ['stop', 'stopped-lanes'], ['lanes', 'lane-next'], ['acceptance', 'acceptance-heads'], ['sign', 'sign-next']]) {
     assert.equal(route('after-register', { register: { route: value } }), target, value);
   }
   assert.deepEqual(nodes.collect.extensionElements.values.map(v => v.id), ['register', 'rescan', 'none', 'stop']);
@@ -66,7 +66,7 @@ test('签署按成员逐个调用 hook-joiners（项目、head、merged），不
 test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提交、only、expectedOptions、inputs；失败经重列选项判断 binding_conflict', async () => {
   const { nodes, params, route, boundary } = await load();
   for (const [value, target] of [['hooks', 'hook-next'], ['collect', 'context'], ['reconcile', 'reconcile'], ['release', 'release-ask']]) assert.equal(route('after-merge', { merge: { route: value } }), target);
-  for (const [value, target] of [['run', 'run-hook'], ['merge', 'merge'], ['release', 'release-ask'], ['sign', 'sign-next'], ['acceptance', 'acceptance-heads'], ['done', 'summary']]) assert.equal(route('hook-gate', { 'hook-next': { route: value } }), target);
+  for (const [value, target] of [['run', 'run-hook'], ['merge', 'merge'], ['release', 'release-ask'], ['sign', 'sign-next'], ['acceptance', 'acceptance-heads'], ['done', 'summary'], ['lanes', 'lane-next']]) assert.equal(route('hook-gate', { 'hook-next': { route: value } }), target);
   assert.equal(nodes['run-hook'].action, 'run-workflows');
   assert.deepEqual(params('run-hook'), { project: '=hook-next.project', commit: '=hook-next.commit', hook: 'merged', only: '=hook-next.only', expectedOptions: '=hook-next.expected', inputs: '=hook-next.inputs' });
   assert.equal(route('run-hook'), 'hook-done');
@@ -116,7 +116,7 @@ test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提
   assert.equal(hold({ merge: { hold: '1' }, 'reconcile-result': null }), '1');
   assert.equal(hold({ merge: { hold: '1' }, 'reconcile-result': { hold: '2' } }), '2');
   assert.equal(hold({ merge: { hold: '3' }, 'reconcile-result': { hold: '' } }), '3');
-  for (const [value, target] of [['release', 'release'], ['done', 'summary'], ['collect', 'context']]) assert.equal(route('after-release', { 'release-result': { route: value } }), target);
+  for (const [value, target] of [['release', 'release'], ['done', 'summary'], ['collect', 'context'], ['lanes', 'lane-next']]) assert.equal(route('after-release', { 'release-result': { route: value } }), target);
   assert.ok(!boundary('merge'), '合并失败不走错误边界，脚本自己判定并保留台账');
   assert.ok(!xml.includes('--auto'));
   for (const old of ['integrate', 'release-merged', '放行合并', '最后一个合并提交']) assert.ok(!xml.includes(old), old);
@@ -139,4 +139,83 @@ test('合并后按成员同步本机托管克隆：hook-next 给出 sync 才走 
     assert.match(nodes[id].script, /deliver\.mjs" sync-done$/);
     assert.equal(route(id), 'hook-next');
   }
+});
+
+const values = (nodes, id) => nodes[id].extensionElements?.values ?? [];
+const envOf = (nodes, id) => Object.fromEntries(values(nodes, id).filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]));
+
+test('设备验收段：安装后分端逐张出卡，普通卡没有字段、受管卡只带 device-card 给的字段，三个本人选项；换新泳道先在段内回收旧的再出卡；不裸露泳道绑定', async () => {
+  const { nodes, params, route, boundary } = await load();
+  for (const [value, target] of [['preview', 'preview'], ['collect', 'acceptance-return'], ['lanes', 'swap-next'], ['device', 'device-card']]) {
+    assert.equal(route('after-preview', { 'preview-result': { route: value } }), target, value);
+  }
+  // 换了新泳道：段内逐条回收旧泳道，结果或出错都记下后接着收，收完出卡。
+  assert.equal(route('swap-next'), 'swap-gate');
+  assert.equal(route('swap-gate', { 'swap-next': { route: 'reclaim' } }), 'swap-reclaim');
+  assert.equal(route('swap-gate', { 'swap-next': { route: 'device' } }), 'device-card');
+  assert.equal(nodes['swap-reclaim'].action, 'run-workflows');
+  assert.deepEqual(params('swap-reclaim'), { project: '=swap-next.project', commit: '=swap-next.commit', hook: 'merged', only: '["preview-lane-reclaim"]', inputs: '=swap-next.inputs' });
+  assert.equal(route('swap-reclaim'), 'swap-done');
+  assert.equal(route(boundary('swap-reclaim').id), 'swap-error');
+  assert.deepEqual(envOf(nodes, 'swap-done'), { ATTEMPT: '=swap-next.attempt', RUNS: '=swap-reclaim.runs' });
+  assert.deepEqual(envOf(nodes, 'swap-error'), { ATTEMPT: '=swap-next.attempt', NODE: 'swap-reclaim' });
+  for (const id of ['swap-done', 'swap-error']) assert.equal(route(id), 'swap-next');
+  for (const [id, step] of [['swap-next', 'lane-next'], ['swap-done', 'lane-done'], ['swap-error', 'lane-error'], ['device-card', 'device-card'], ['device-result', 'device']]) {
+    assert.match(nodes[id].script, new RegExp(`deliver\\.mjs" ${step}$`), id);
+  }
+  // 出卡：当前这一端用泳道走受管卡，其余走普通卡；三态结论，有下一端回到出卡。
+  assert.equal(route('device-card'), 'device-card-gate');
+  assert.equal(route('device-card-gate', { 'device-card': { route: 'device-lane' } }), 'device-lane');
+  assert.equal(route('device-card-gate', { 'device-card': { route: 'device' } }), 'device');
+  for (const id of ['device', 'device-lane']) {
+    assert.equal(nodes[id].assignee, 'user');
+    assert.deepEqual(values(nodes, id).filter(v => v.$type === 'coda:Choice').map(v => [v.id, v.name, Boolean(v.primary)]), [['yes', '通过', true], ['skip', '跳过', false], ['no', '不行', false]]);
+    assert.equal(route(id), 'device-result');
+    const doc = nodes[id].documentation[0].text;
+    assert.ok(doc.startsWith('**{{device-card.heading}}**\n'), id);
+    assert.ok(doc.includes('{{device-card.installed}}\n{{device-card.guide}}'), id);
+    assert.ok(!doc.includes('{{preview.note}}'), '不把安装备注原文（可能是 JSON）搬上卡');
+  }
+  assert.deepEqual(values(nodes, 'device').filter(v => v.$type === 'coda:Fields'), []);
+  assert.deepEqual(values(nodes, 'device-lane').filter(v => v.$type === 'coda:Fields').map(v => v.value), ['=device-card.fields']);
+  const env = envOf(nodes, 'device-result');
+  assert.equal(env.CARD, '=device-card.index');
+  for (const card of ['device', 'device-lane']) {
+    const answered = evaluateTyped(env.RESPONSE.slice(1), { 'device-card': { route: card }, device: { choice: 'skip', note: '普通卡' }, 'device-lane': { choice: 'yes', note: '受管卡' } });
+    assert.equal(answered.note, card === 'device' ? '普通卡' : '受管卡');
+  }
+  for (const [value, target] of [['next', 'device-card'], ['collect', 'acceptance-return'], ['passed', 'acceptance-passed']]) {
+    assert.equal(route('after-device', { 'device-result': { route: value } }), target, value);
+  }
+  // 安装卡写明两种备注写法；不出现被禁止的泳道绑定契约。
+  const preview = nodes.preview.documentation[0].text;
+  for (const text of ['纯文本（旧写法照常可用）：每行「仓库 提交」', '"items"', '3 行以内短指引', 'lane 可选', 'ownerRunId 须是 {{run.id}}', 'coda-console/coda 成员的 head']) assert.ok(preview.includes(text), text);
+  assert.ok(!/{{(?!run\.id}}|init\.|acceptance-heads\.|if )/.test(preview), '示例 JSON 不被当成模板');
+  const script = readFileSync(new URL('../../../plugins/composer/scripts/deliver.mjs', import.meta.url), 'utf8');
+  for (const banned of ['lane-binding-v1', 'planDigest', 'lane-walkthrough', 'LaneBinding']) {
+    assert.ok(!xml.includes(banned), banned);
+    assert.ok(!script.includes(banned), banned);
+  }
+});
+
+test('受管泳道统一回收：合并完成、放弃时进回收循环，逐条 run-workflows 跑 preview-lane-reclaim，结果或出错都记下后接着收，排空后续接交付结果或放弃（结束输出写回收结果）', async () => {
+  const { nodes, params, route, boundary, elements } = await load();
+  assert.deepEqual(elements.filter(e => e.targetRef === nodes['lane-next']).map(e => e.sourceRef.id).sort(),
+    ['after-register', 'after-release', 'hook-gate', 'lane-done', 'lane-error']);
+  for (const [value, target] of [['reclaim', 'lane-reclaim'], ['stop', 'stopped-lanes'], ['done', 'summary']]) {
+    assert.equal(route('lane-gate', { 'lane-next': { route: value } }), target, value);
+  }
+  assert.equal(nodes['lane-reclaim'].action, 'run-workflows');
+  assert.deepEqual(params('lane-reclaim'), { project: '=lane-next.project', commit: '=lane-next.commit', hook: 'merged', only: '["preview-lane-reclaim"]', inputs: '=lane-next.inputs' });
+  assert.equal(route('lane-reclaim'), 'lane-done');
+  assert.equal(route(boundary('lane-reclaim').id), 'lane-error');
+  assert.deepEqual(envOf(nodes, 'lane-done'), { ATTEMPT: '=lane-next.attempt', RUNS: '=lane-reclaim.runs' });
+  assert.deepEqual(envOf(nodes, 'lane-error'), { ATTEMPT: '=lane-next.attempt', NODE: 'lane-reclaim' });
+  for (const id of ['lane-done', 'lane-error']) assert.equal(route(id), 'lane-next');
+  assert.equal(route('stopped-lanes'), 'stopped');
+  assert.match(nodes['stopped-lanes'].script, /deliver\.mjs" stopped$/);
+  assert.deepEqual(values(nodes, 'stopped').map(v => [v.name, v.value]), [['lanes', '=stopped-lanes.lanes']]);
+  // 批准清单卡同样带 0 端实测确认项与打回提示。
+  assert.match(xml, /<coda:choice id="approve" name="批准此清单" primary="true"><coda:optionList value="=configure-next\.options" \/><\/coda:choice>/);
+  assert.ok(nodes['approve-list'].documentation[0].text.endsWith('{{if approval-list.route = "configure" then approval-list.feedback else ""}}'));
 });
