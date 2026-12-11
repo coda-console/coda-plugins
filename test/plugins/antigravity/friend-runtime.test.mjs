@@ -242,7 +242,7 @@ async function coreBackend(t, backend, { platform = 'darwin', spawnAgent, mcp, r
       } }),
     forward: async (payload, signal) => {
       const envelope = JSON.parse(payload), message = JSON.parse(envelope.body);
-      const own = await mcp?.(envelope.server, message, signal);
+      const own = await mcp?.(envelope.server, message, signal, envelope.headers);
       if (own) return own;
       const result = message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } }
         : message.method === 'tools/list' ? page(backend, message.params?.cursor) : {};
@@ -587,6 +587,76 @@ test('a named source whose tool list agy never gets leaves the v1 friend session
     } });
   await call(1, 'initialize', codaOffered);
   await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), { code: 'service_unavailable' });
+});
+
+// The budget the controller's tools are asked and waited for within (CODA_MCP_RETRY_BUDGET_MS), for this test.
+const budget = (t, ms) => {
+  process.env.CODA_MCP_RETRY_BUDGET_MS = String(ms);
+  t.after(() => { delete process.env.CODA_MCP_RETRY_BUDGET_MS; });
+};
+const tool = name => ({ name, inputSchema: { type: 'object' } });
+
+for (const [title, list] of [
+  ['answers its list with no `tools`', message => mcpAnswer(message, {})],
+  ['lists more than 512 tools', message => mcpAnswer(message, { tools: Array.from({ length: 513 }, (_, n) => tool('tool_' + n)) })],
+  ['still has a next page after the eighth', message => {
+    const page = Number(message.params?.cursor ?? 0);
+    return mcpAnswer(message, { tools: [tool('tool_' + page)], nextCursor: String(page + 1) });
+  }],
+  ['ends its list with a cursor of 0', message => mcpAnswer(message, { tools: [tool('tool_0')], nextCursor: 0 })],
+  ['ends its list with a cursor of false', message => mcpAnswer(message, { tools: [tool('tool_0')], nextCursor: false })],
+]) test(`a named source that ${title} is not taken as listed, nor cut short: initialize is refused as a passing unavailability`, async t => {
+  budget(t, 1000);
+  const launched = [];
+  const call = await coreBackend(t, toolNames, { spawnAgent: () => launched.push(true),
+    mcp: (server, message) => server === 'coda' && message.method === 'tools/list' ? list(message) : undefined });
+  await assert.rejects(call(1, 'initialize', codaOffered),
+    error => error.rpcCode === -32602 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
+  assert.deepEqual(launched, []);
+});
+
+test('a named source that starts a session of its own and answers as events is discovered, listed to agy and called in its sessions', async t => {
+  budget(t, 3000);
+  const live = new Set(), ready = new Set(), asked = {};
+  const strict = (server, message, _signal, headers) => {
+    if (server !== 'coda') return;
+    // The lender's discovery is asked first: its answers name their headers as some servers do, not in lower case.
+    const first = (asked[message.method] = (asked[message.method] ?? 0) + 1) === 1 && message.method !== 'tools/call';
+    if (message.method === 'initialize') {
+      const session = 'coda-' + (live.size + 1);
+      live.add(session);
+      return { status: 200, headers: { [first ? 'Content-Type' : 'content-type']: 'application/json', [first ? 'Mcp-Session-Id' : 'mcp-session-id']: session },
+        body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }) };
+    }
+    const session = headers?.['mcp-session-id'];
+    if (!live.has(session)) return unavailable(400);
+    if (message.method === 'notifications/initialized') { ready.add(session); return { status: 202, headers: {}, body: '' }; }
+    if (!ready.has(session)) return unavailable(400);
+    const result = message.method === 'tools/list' ? codaTools : { content: [{ type: 'text', text: 'CODA_' + message.params.name }] };
+    return { status: 200, headers: { [first ? 'Content-Type' : 'content-type']: 'text/event-stream' },
+      body: `event: message\ndata:${JSON.stringify({ jsonrpc: '2.0', id: message.id, result })}\n\n` };
+  };
+  const call = await coreBackend(t, toolNames, { mcp: strict });
+  assert.equal((await call(1, 'initialize', codaOffered)).error, undefined);
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.equal(session.error, undefined);
+  assert.deepEqual(session.result._meta.coda.friendMcpNames, ['coda']);
+  const prompt = await prompted(call, session);
+  assert.equal(prompt.error, undefined);
+  assert.equal(prompt.result._meta.early.coda, true);
+  assert.deepEqual(prompt.result._meta.coda.result.content, [{ type: 'text', text: 'CODA_workflow_task' }]);
+  assert.deepEqual([...live], ['coda-1', 'coda-2']);
+});
+
+test('a budget set in CODA_MCP_RETRY_BUDGET_MS is passed to agy and, in its MCP configuration, to every shim it starts', async t => {
+  budget(t, 3000);
+  const launched = [];
+  const call = await coreBackend(t, toolNames, { mcp: source('coda', ['workflow_task']), spawnAgent: (_command, _args, options) => launched.push(options.env) });
+  assert.equal((await call(1, 'initialize', codaOffered)).error, undefined);
+  const config = JSON.parse(await readFile(join(call.dir, 'home', '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+  assert.deepEqual(Object.keys(config.mcpServers), ['workspace', 'coda']);
+  for (const server of Object.values(config.mcpServers)) assert.deepEqual(server.env, { CODA_MCP_RETRY_BUDGET_MS: '3000' });
+  assert.equal(launched[0].CODA_MCP_RETRY_BUDGET_MS, '3000');
 });
 
 // The guard before the first prompt, for a session whose tools are not (any more) known to be listed: `run` is reset to that state.

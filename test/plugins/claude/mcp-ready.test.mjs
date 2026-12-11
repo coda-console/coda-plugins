@@ -135,6 +135,25 @@ test('an ordinary session, a catalog probe and a borrowed catalog session are no
   assert.equal(asked, 0);
 });
 
+test('a probe of a borrowed or packaged session, its servers never checked, is given no input: a prompt and a steer are refused', async t => {
+  const stdio = [{ name: 'coda', command: '/node', args: [] }];
+  const prompt = [{ type: 'text', text: 'hi' }];
+  for (const [options, params] of [
+    [{ borrowed: borrowed(await scratch(t)) }, { _meta: { coda: { probe: true, friendMcpNames: ['coda'] } } }],
+    [{ env: { ...env(100), CODA_AGENT_POLICY: 'packaged' }, environment: value => ({ ...value }) }, { mcpServers: stdio, _meta: { coda: { probe: true } } }],
+  ]) {
+    const { sdk, launches } = planned([query => listed(query, { coda: 'failed', controller: 'failed' })]);
+    const opened = session(t, { sdk, env: env(100), ...options });
+    await opened.open({ cwd: await scratch(t), ...params });
+    assert.ok(opened.sessionId);
+    const refused = error => error.code === -32600 && error.data?._meta?.coda?.failure?.kind !== 'service_unavailable';
+    await assert.rejects(opened.prompt({ sessionId: opened.sessionId, prompt }), refused);
+    assert.throws(() => opened.steer({ sessionId: opened.sessionId, prompt }), refused);
+    await delay(50);
+    assert.deepEqual(launches[0].received, []);
+  }
+});
+
 test('waking an isolated session connects its servers first, and one not up in time refuses the input and sleeps again', async t => {
   const directory = await scratch(t);
   const plans = [undefined,

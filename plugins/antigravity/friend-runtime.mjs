@@ -10,7 +10,7 @@ import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
-import { cleanFiles, eagerTools, killSealed, launchSealed, prepare, readLogin as readCredential, rpc,
+import { cleanFiles, eagerTools, killSealed, launchSealed, prepare, readLogin as readCredential, retryBudget, rpc,
   sealedCapabilities, sealedMessages, sendFrame, sendPrompt, supported, turnState } from './agent/sealed-runtime.mjs';
 export { readLogin, signIn } from './agent/sealed-runtime.mjs';
 
@@ -101,7 +101,7 @@ export function deactivate() {
 
 // `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with.
 // Every service of the session is listed to agy within `readyMs` of its opening, or the opening fails as a passing unavailability.
-export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = 10_000,
+export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
   fail = (code, message) => Object.assign(new Error(message), { failure: { code, effects: 'none' } }) }) {
   const run = { core, catalog, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
@@ -260,10 +260,12 @@ export async function start(run, { executable, login = readCredential, spawnAgen
   run.signal.throwIfAborted();
   const node = await realpath(process.execPath);
   const shim = await realpath(MCP);
+  // The shims try the controller again within the budget set here, if one is.
+  const budget = retryBudget(0), env = budget ? { env: { CODA_MCP_RETRY_BUDGET_MS: String(budget) } } : {};
   await prepare(run, { kind: 'friend', token, mcpServers: {
-    workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eagerTools(run.workspaceTools) },
+    workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eagerTools(run.workspaceTools), ...env },
     ...Object.fromEntries([...run.mcpTools].map(([name, names]) => [name, {
-      command: node, args: [shim, run.router.url + '/' + name, ...names], tools: eagerTools(names),
+      command: node, args: [shim, run.router.url + '/' + name, ...names], tools: eagerTools(names), ...env,
     }])),
   } });
   await launchSealed(run, agy, { spawnAgent }).catch(() => { throw new Error('出借机无法在隔离环境启动 Antigravity'); });
@@ -373,11 +375,11 @@ async function toolsListed(run) {
   }
 }
 
-// A named source's tools as the project machine lists them (none given: the workspace's), within one budget of 10 seconds. A
+// A named source's tools as the project machine lists them (none given: the workspace's), within one budget (retryBudget). A
 // failure is logged with its stage and kind; with `again`, one that may pass (not a refusal of the source) is tried again
 // within the budget, waiting longer each time.
 async function discoverTools(server, forward, deadline, again = false) {
-  const signal = AbortSignal.any([deadline, AbortSignal.timeout(10000)]), began = Date.now();
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(retryBudget(10_000))]), began = Date.now();
   for (let tries = 0; ; tries++) {
     try { return await listTools(server, forward, signal); } catch (error) {
       deadline.throwIfAborted();
@@ -389,41 +391,57 @@ async function discoverTools(server, forward, deadline, again = false) {
   }
 }
 
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const failed = (kind, extra) => Object.assign(new Error('主控 MCP 未就绪'), { kind, ...extra });
+
+// The source's whole list or a failure: one that is not an answer, or that goes on past 8 pages or 512 tools, lists nothing.
 async function listTools(server, forward, signal) {
   const headers = {};
   const send = async (method, params, id) => {
     const stage = method === 'tools/list' ? '列表' : '握手';
-    const failed = (kind, extra) => Object.assign(new Error('主控 MCP 未就绪'), { stage, kind, ...extra });
     const body = JSON.stringify({ ...rpc, method, params, id });
     let response;
     try { response = await forward(JSON.stringify({ server, method: 'POST', headers, body }), signal); }
-    catch (error) { throw failed(signal.aborted ? '超时' : '传输失败', { cause: error }); }
+    catch (error) { throw failed(signal.aborted ? '超时' : '传输失败', { stage, cause: error }); }
     if (response.status === 202 && id === undefined) return null;
-    if (response.status !== 200) throw failed(`HTTP ${response.status}`);
+    if (response.status !== 200) throw failed(`HTTP ${response.status}`, { stage });
+    // A session the source starts is carried by every request after it; its answers may come as events.
+    const header = name => Object.entries(response.headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1];
+    const session = header('mcp-session-id');
+    if (typeof session === 'string' && session) headers['mcp-session-id'] = session;
     let answer;
-    try { answer = JSON.parse(response.body); } catch { throw failed('回包无效', { stage: '回包' }); }
+    try {
+      answer = /text\/event-stream/.test(header('content-type'))
+        ? response.body.split('\n').filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5))).find(value => value?.id === id)
+        : JSON.parse(response.body);
+    } catch { throw failed('回包无效', { stage: '回包' }); }
     if (answer?.id !== id) throw failed('回包无效', { stage: '回包' });
     // The project machine refuses a source it does not grant this session with -32601.
-    if (answer.error) throw failed(`JSON-RPC ${answer.error.code}`, { refused: answer.error.code === -32601 });
+    if (answer.error) throw failed(`JSON-RPC ${answer.error.code}`, { stage, refused: answer.error.code === -32601 });
     return answer.result;
   };
   const initialized = await send('initialize', {
     protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'coda-friend', version: '1' },
   }, 1);
+  if (!isObject(initialized) || typeof initialized.protocolVersion !== 'string' || !initialized.protocolVersion)
+    throw failed('回包无效', { stage: '回包' });
   headers['mcp-protocol-version'] = initialized.protocolVersion;
   await send('notifications/initialized', {});
   const names = new Set();
   let cursor;
-  for (let page = 0; page < 8 && names.size < 512; page++) {
+  for (let page = 0; ; page++) {
     const list = await send('tools/list', cursor ? { cursor } : {}, 2 + page);
-    for (const { name } of list.tools ?? []) {
-      if (typeof name === 'string' && /^[a-zA-Z0-9_.-]{1,128}$/.test(name)) names.add(name);
-      if (names.size === 512) break;
+    if (!isObject(list) || !Array.isArray(list.tools)) throw failed('回包无效', { stage: '列表' });
+    for (const { name } of list.tools) {
+      if (typeof name !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(name) || names.has(name)) continue;
+      if (names.size === 512) throw failed('列表超出上限', { stage: '列表' });
+      names.add(name);
     }
     cursor = list.nextCursor;
-    if (!cursor) break;
+    if (cursor === undefined || cursor === null || cursor === '') return [...names];
+    if (typeof cursor !== 'string') throw failed('回包无效', { stage: '列表' });
+    if (page === 7 || names.size === 512) throw failed('列表超出上限', { stage: '列表' });
   }
-  return [...names];
 }
 
 // Serves agy's stdio shims of the workspace (at the root) and of each named source (under its name): a POST is a request of agy to the

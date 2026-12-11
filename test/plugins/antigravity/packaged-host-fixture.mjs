@@ -18,6 +18,7 @@ export function host(testDir) {
     const tool = name => ({ name, description: 'fake ' + name, inputSchema: { type: 'object' } });
     if (method === 'initialize') send(id, { result: { protocolVersion: '2025-03-26', serverInfo: { name: 'coda', version: '1' }, capabilities: { tools: {} } } });
     if (method === 'tools/list') {
+      if (scenario.mcpHang) return;
       if (!params.cursor && ++initialLists <= scenario.coldLists) {
         if (initialLists === 1) await delay(1500);
         send(id, { result: { tools: builtins.map(tool) } });

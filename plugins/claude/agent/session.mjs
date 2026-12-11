@@ -244,7 +244,9 @@ export class ClaudeSession {
       if (this.packaged) this.prefixes = Object.keys(servers).map(name => `mcp__${name.replace(/[^a-zA-Z0-9_-]/g, '_')}__`);
       // A restricted session has only the servers it is given to work with: it never goes on without one of them (mcpReady). A
       // probe for the catalog never runs a turn, and an ordinary session keeps whatever the user's own configuration has.
-      this.required = (this.borrowed || this.packaged) && _meta?.coda?.probe !== true ? Object.keys(servers) : [];
+      // A probe is never given an input, since its servers were never checked.
+      this.probe = Boolean((this.borrowed || this.packaged) && _meta?.coda?.probe === true);
+      this.required = (this.borrowed || this.packaged) && !this.probe ? Object.keys(servers) : [];
       // What every query of the session starts with; a model of a chosen service runs in a query of its own (`reroute`).
       this.launch = {
         // Skipping every approval is a mode the user may switch to later; the SDK refuses it unless allowed at start.
@@ -585,6 +587,7 @@ export class ClaudeSession {
   async prompt({ prompt }) {
     // An input Claude cannot be given is refused before it is queued, moved with the session or sent; the session goes on.
     const input = promptInput(prompt);
+    if (this.probe) throw refused(failure('模型目录探测会话不接受输入', -32600));
     if (this.pendingInputs) {
       if (!['running', 'parking', 'sleeping', 'waking'].includes(this.phase)) throw refused(notRunning(this.endReason));
       if (this.pendingInputs.length >= 64) throw refused(failure('等待执行的 Claude 输入过多', -32602));
@@ -620,6 +623,7 @@ export class ClaudeSession {
   steer({ prompt }) {
     // An input Claude cannot be given is refused whatever the session is doing, not handed back to be sent as a prompt.
     const { content, said } = promptInput(prompt);
+    if (this.probe) throw refused(failure('模型目录探测会话不接受输入', -32600));
     if (this.phase !== 'running' || !this.prompts.size || this.ending || this.compacting) return { outcome: 'promptRequired', reason: 'noRunningTurn' };
     if (this.steering.size >= STEERING_LIMIT) return { outcome: 'promptRequired', reason: 'tooManyPending' };
     const id = randomUUID();
