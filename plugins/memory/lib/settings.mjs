@@ -1,64 +1,19 @@
-// 插件设置（contributes.configuration 里的三项 memory.*）、记忆目录写法的校验，以及机器层设置的落盘。
-// 只碰状态目录（<stateDir>/machine-settings.json），不碰研究仓。
-import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
-import { join, posix } from 'node:path';
-import { DEFAULT_MEMORY_DIR, KNOBS, WAKE_LINES_MAX, WAKE_LINES_MIN, fail } from './definitions.mjs';
+// 插件设置（contributes.configuration 里的两项 memory.*）。只解析宿主给的值，不碰文件系统。
+import { KNOBS, WAKE_LINES_MAX, WAKE_LINES_MIN, isName } from './definitions.mjs';
 
-/** @typedef {{enabled: boolean, wakeLines: number, memoryDir: string}} Settings  只由 readSettings 构造 */
-
-// 用原路径检查 .. 段，用归一后的路径检查盘符，以免 ./ 掩盖盘符。
-export function normalizeMemoryDir(memoryDir) {
-  const path = typeof memoryDir === 'string' ? memoryDir.trim() : '';
-  const dir = posix.normalize(path).replace(/\/$/, '');
-  if (dir === '.' || posix.isAbsolute(path) || /^[a-z]:/i.test(dir) ||
-      /[\\\0]/.test(path) || path.split('/').includes('..')) {
-    throw fail('memory_dir_invalid', `memoryDir 必须是仓库内的相对目录：${JSON.stringify(memoryDir)}`);
-  }
-  return dir;
-}
+/** @typedef {{wakeLines: number, disabledNames: string[]}} Settings  只由 readSettings 构造 */
 
 /**
  * raw 是宿主给的扁平设置（键为 memory.xxx）。
- * wakeLines 不是 WAKE_LINES_MIN–WAKE_LINES_MAX 的整数时取 KNOBS.WAKE_LINES。memoryDir 缺省才取默认值，
- * 显式给出的值原样交给 normalizeMemoryDir，让开场指令和工具看到同一写法。
+ * wakeLines 不是 WAKE_LINES_MIN–WAKE_LINES_MAX 的整数时取 KNOBS.WAKE_LINES。
+ * disabledNames 是一行一个 { name } 的表：只留规范名（isName），去重；不是数组时为空。
  * @param {Record<string, unknown>} [raw]
  * @returns {Settings}
  */
 export function readSettings(raw = {}) {
-  const lines = raw['memory.wakeLines'];
-  const { 'memory.memoryDir': memoryDir = DEFAULT_MEMORY_DIR } = raw;
+  const lines = raw['memory.wakeLines'], names = raw['memory.disabledNames'];
   return {
-    enabled: raw['memory.enabled'] === true,
     wakeLines: Number.isInteger(lines) && lines >= WAKE_LINES_MIN && lines <= WAKE_LINES_MAX ? lines : KNOBS.WAKE_LINES,
-    memoryDir,
+    disabledNames: Array.isArray(names) ? [...new Set(names.map(row => row?.name).filter(isName))] : [],
   };
-}
-
-// 机器层设置落在 <stateDir>/machine-settings.json：会话工具（main.mjs）与开场指令（scripts/instructions.mjs）读同一份，
-// 不会因为某个目录覆盖了 memory.memoryDir 而一个写这个目录、一个报那个目录。
-// memory.enabled 与 memory.wakeLines 不在其中：前者按目录生效，后者由 main.mjs 直接从本机插件层的设置里读。
-export const MACHINE_KEYS = ['memoryDir'];
-const MACHINE_FILE = 'machine-settings.json';
-
-// 先写临时文件再改名：读的一方要么看到旧的整份，要么看到新的整份。写失败时抛出，临时文件不留。
-export async function writeMachineSettings(stateDir, settings) {
-  const file = join(stateDir, MACHINE_FILE), temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await mkdir(stateDir, { recursive: true });
-  try {
-    await writeFile(temp, JSON.stringify(Object.fromEntries(MACHINE_KEYS.map(key => [key, settings[key]]))), 'utf8');
-    await rename(temp, file);
-  } catch (error) {
-    await unlink(temp).catch(() => {});
-    throw error;
-  }
-}
-
-// 返回扁平的 memory.xxx 设置，可直接叠在目录级设置上；文件不存在或损坏时返回空对象。
-export function readMachineSettings(stateDir) {
-  try {
-    const saved = JSON.parse(readFileSync(join(stateDir, MACHINE_FILE), 'utf8'));
-    return Object.fromEntries(MACHINE_KEYS.filter(key => saved?.[key] !== undefined).map(key => [`memory.${key}`, saved[key]]));
-  } catch { return {}; }
 }
