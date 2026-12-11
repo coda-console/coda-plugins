@@ -275,11 +275,26 @@ test('opens queue, an unsuccessful first open leaves the next one usable, and a 
   const second = ask('session/new', f.params());
   assert.equal((await first).error.code, -32002);
   assert.equal((await second).result.sessionId, sessionId);
-  const nativeOpens = () => f.cli().filter(item => ['session/new', 'session/resume'].includes(item.method));
-  assert.deepEqual(nativeOpens().map(item => item.method), ['session/resume', 'session/new']);
+  const nativeOpens = () => f.cli().filter(item => ['session/new', 'session/load', 'session/resume'].includes(item.method));
+  assert.deepEqual(nativeOpens().map(item => item.method), ['session/load', 'session/new']);
   assert.equal((await ask('session/load', { ...f.params(), sessionId: 'other' })).error.code, -32602);
   assert.equal((await prompt('still active')).result.stopReason, 'end_turn');
   assert.equal(nativeOpens().length, 2);
+});
+
+test('repeat load returns current configuration without reopening or appending instructions again', async t => {
+  const f = fixture(t);
+  const { ask } = await initialized(f);
+  const params = { ...f.params(), sessionId, systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'host directions' }] } };
+  assert.equal((await ask('session/new', { ...params, sessionId: undefined })).result.sessionId, sessionId);
+  assert.deepEqual((await ask('session/close', { sessionId })).result, {});
+  assert.equal((await ask('session/load', params)).result.sessionId, sessionId);
+  const updated = await ask('session/set_config_option', { sessionId, configId: 'model', value: 'pro' });
+  for (let n = 0; n < 2; n++)
+    assert.deepEqual((await ask('session/load', params)).result.configOptions, updated.result.configOptions);
+  assert.equal((await ask('session/load', { ...params, systemPrompt: undefined })).error.code, -32602);
+  assert.deepEqual(f.cli().filter(frame => frame.method === 'session/load').map(frame => frame.params._meta),
+    [{ antigravity: { systemPrompt: { append: 'host directions' } } }]);
 });
 
 test('cancel stops a prompt waiting for MCP and a prompt already sent to agy', async t => {
@@ -348,11 +363,11 @@ test('certificate, startup, and transient load failures never masquerade as miss
   const home = installations(f).at(-1).home;
   assert.equal(existsSync(tokenFile(home)), false);
   assert.equal(existsSync(configFile(home)), false);
-  f.change({ resumeError: { code: -32002, message: 'network connection refused' } });
+  f.change({ restoreError: { code: -32002, message: 'network connection refused' } });
   const network = await load();
   assert.equal(network.error.code, -32603);
   assert.match(network.error.message, /网络/);
-  f.change({ resumeError: { code: -32000, message: 'not logged in' } });
+  f.change({ restoreError: { code: -32000, message: 'not logged in' } });
   assert.equal((await load()).error.code, -32000);
   f.change({});
   assert.equal((await ask('session/new', f.params())).result.sessionId, sessionId);

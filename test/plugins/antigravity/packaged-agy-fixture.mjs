@@ -46,11 +46,11 @@ export function agy(testDir) {
       loadSession: false, promptCapabilities: { image: true },
       sessionCapabilities: { additionalDirectories: {} }, _meta: { antigravity: { systemPrompt: { append: true } } },
     } });
-    if (method === 'session/new' || method === 'session/resume') {
+    if (['session/new', 'session/load', 'session/resume'].includes(method)) {
       if (scenario.openDelay) await delay(scenario.openDelay);
-      if (method === 'session/resume' && scenario.resumeError) { send({ id, error: scenario.resumeError }); return; }
-      if (method === 'session/resume' && (!existsSync(sessionFile(home)) || params.sessionId !== SESSION)) {
-        send({ id, error: { code: -32002, message: 'session does not exist' } });
+      if (method !== 'session/new' && scenario.restoreError) { send({ id, error: scenario.restoreError }); return; }
+      if (method !== 'session/new' && (!existsSync(sessionFile(home)) || params.sessionId !== SESSION)) {
+        send({ id, error: { code: -32002, message: 'Session not found: ' + params.sessionId } });
         return;
       }
       writeFileSync(sessionFile(home), SESSION);

@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { addAbortListener } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { agyTool } from '../scripts/agy.mjs';
 import { LIMITS, readCatalog, values } from './catalog.mjs';
@@ -80,7 +81,7 @@ function nativeFailure(method, { code, message = '' } = {}) {
   if (/network|connection|timed? ?out|ENOTFOUND|ECONN|no such host|unavailable|proxy/i.test(message)) return error('Antigravity 网络或服务暂不可用');
   if (method !== 'session/prompt' && (code === -32000 || /not (logged|signed) in|login required|no (oauth token|credentials)/i.test(message)))
     return error('Antigravity 尚未登录，请在运行机登录', -32000);
-  if (method === 'session/resume' && (code === -32002 || /(?:conversation|session) .*not found/i.test(message)))
+  if ((method === 'session/load' || method === 'session/resume') && (code === -32002 || /(?:conversation|session) .*not found/i.test(message)))
     return error('Antigravity 会话不存在', -32002);
   return error('Antigravity ' + method + ' 执行失败');
 }
@@ -219,13 +220,19 @@ async function open(method, params) {
     if (!probe || method !== 'session/new') throw invalid('无效的 Antigravity 配置探测');
     return configurationProbe();
   }
-  if (active) throw invalid('当前封装入口已有会话');
   if (method !== 'session/new') {
     if (!sessionKey(params.sessionId)) throw invalid('无效的 Antigravity 会话 ID');
     args.sessionId = params.sessionId;
   }
   const descriptor = codaMcpDescriptor(params, { packaged: true });
   if (!descriptor) throw invalid('封装会话只接受当前宿主的 coda stdio MCP');
+  if (active) {
+    // A repeated load of the same session must not replay history or append instructions again.
+    if (method === 'session/load' && active.id === args.sessionId &&
+        isDeepStrictEqual(active.descriptor, descriptor) && isDeepStrictEqual(active.instructions, args._meta))
+      return { ...active.opened, configOptions: active.options };
+    throw invalid('当前封装入口已有会话');
+  }
   const lifecycle = new AbortController();
   const signal = AbortSignal.any([stop.signal, lifecycle.signal]);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(LIMITS.collect)]);
@@ -243,11 +250,12 @@ async function open(method, params) {
       else update(session, frame);
     });
     await proc.call('initialize', hello, deadline);
-    const result = await proc.call(method === 'session/new' ? method : 'session/resume', { ...args, cwd: proc.cwd }, deadline);
+    const result = await proc.call(method, { ...args, cwd: proc.cwd }, deadline);
     const id = args.sessionId ?? result?.sessionId;
     if (!sessionKey(id) || result?.sessionId !== undefined && result.sessionId !== id) throw error('Antigravity 返回了无效的会话 ID');
     project(result);
-    active = session = { id, proc, mcp, signal, close, options: result.configOptions, toolReady: false, turn: null };
+    active = session = { id, proc, mcp, signal, close, descriptor, instructions: args._meta, opened: result,
+      options: result.configOptions, toolReady: false, turn: null };
     for (const frame of updates.splice(0)) update(session, frame);
     void proc.ended.then(() => enqueue(async () => {
       if (active !== session) return;
