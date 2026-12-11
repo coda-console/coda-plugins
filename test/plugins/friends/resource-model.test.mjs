@@ -221,7 +221,7 @@ test('merged receive rows pick the most usable route whatever the order: active 
     const [row] = rowsOf(model, `person:${PAL}`).in.exec;
     const main = a === 'available' ? 'mac-a' : 'mac-b';
     assert.deepEqual([row.status, row.gatewayMachine, row.originNote, row.raw.status], ['active', main, `好友授给 ${main.toUpperCase()}`, 'available'], `${a} then ${b}`);
-    assert.deepEqual(row.receiveRoutes.map(r => r.status).sort(), ['active', 'holder_offline']);
+    assert.deepEqual(row.receiveRoutes.map(r => r.status).sort(), ['active', 'unavailable'], 'TA 那边没开远程执行是停用，不是持有机离线');
   }
   const ranked = projectResources({ members, friends, reads: { 'mac-a': { proxies: proxy('missing') }, 'mac-b': { proxies: proxy('channel') } } });
   assert.equal(rowsOf(ranked, `person:${PAL}`).in.exec[0].status, 'gateway_unreachable', 'unreachable still beats revoked');
@@ -235,4 +235,30 @@ test('a proxy received on two machines, one only read back from its record (scop
     const [row] = rowsOf(projectResources({ members, friends: spaceFriends(members), reads }), `person:${PAL}`).in.exec;
     assert.deepEqual([row.gatewayMachine, row.scopeSummary, proxyScope(row.raw)], ['mac-b', '整台机器', '整台机器'], order.join(','));
   }
+});
+
+test('stopped is not usable: remote exec whose target is off, gone or has no identity, and a received one TA turned off, are unavailable (keeping their revoke); used-up and audit-paused packet grants say so; an Agent grant waiting for its catalog keeps revoke and edit', () => {
+  const { members, friends } = space();
+  const packet = status => ({ grant: `pk-${status}`, subject: { kind: 'rootAuthor', key: PAL }, agent: 'agent-b', holder: 'mac-b', kind: 'packet', packet: { packetId: 'P', status }, status: 'available', createdAt: 2 });
+  const model = projectResources({ members, friends, reads: {
+    'mac-b': { grants: { grants: ['target_off', 'target_missing', 'no_identity'].map(status => execGrant(`g-${status}`, { status })) },
+      agents: { grants: [{ grant: 'cp', subject: { kind: 'rootAuthor', key: PAL }, agent: 'agent-a', holder: 'mac-b', status: 'catalog_pending', catalogError: '发布失败', createdAt: 1 },
+        packet('exhausted'), packet('paused_audit')] } },
+    'mac-a': { proxies: [{ key: 'px', grant: 'p-1', holder: PAL_A, name: 'box', status: 'off' }] } } });
+  const pal = rowsOf(model, `person:${PAL}`);
+  assert.deepEqual(pal.out.exec.map(r => [r.grantId, r.status, r.actions]),
+    [['g-target_off', 'unavailable', ['revoke', 'restrict']], ['g-target_missing', 'unavailable', ['revoke', 'restrict']], ['g-no_identity', 'unavailable', ['revoke', 'restrict']]]);
+  assert.deepEqual(pal.in.exec.map(r => r.status), ['unavailable']);
+  assert.deepEqual(pal.out.agent.map(r => [r.grantId, r.status, r.actions]), [['cp', 'catalog_pending', ['revoke', 'edit']], ['pk-exhausted', 'exhausted', []], ['pk-paused_audit', 'paused_audit', []]]);
+});
+
+test('a corrupt grants table is that machine\'s read problem with the file, not an empty list; a pending directories-only grant keeps the scope of its locked input', () => {
+  const { members, friends } = space();
+  const request = startPendingRequest({ requestId: 'r-d', operation: 'grants.grant', member: 'mac-b', type: 'exec', friendKey: `person:${PAL}`,
+    input: { friend: PAL, target: { kind: MACHINE, id: 'rx-a' }, restrict: { dirs: [{ path: '/srv', access: 'rw' }] } } }, 0);
+  const model = projectResources({ members, friends, reads: { 'mac-a': { grants: { corrupt: 'grants.json', grants: [] } } }, requests: [request] });
+  assert.deepEqual(model.problems.map(p => [p.memberId, p.source, p.code, p.file]), [['mac-a', 'grants', 'corrupt', 'grants.json']]);
+  assert.match(model.problems[0].message, /grants\.json 损坏/);
+  const [pending] = rowsOf(model, `person:${PAL}`).out.exec;
+  assert.deepEqual([pending.status, pending.scopeSummary], ['pending', '仅限目录：/srv']);
 });

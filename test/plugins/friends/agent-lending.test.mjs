@@ -547,7 +547,7 @@ test('on a Linux lending end Antigravity is lendable once its isolated runtime i
     spec: { nativeAgent: AGY, agent: 'antigravity', title: 'Isolated', models: [], defaultModel: '', efforts: [], isolated: true } };
   const h = await setup(t, { platform: 'linux', isolated });
   h.changeAgent(PRIMARY, null);
-  assert.deepEqual((await h.self['agents.targets']()).map(target => target.id), [AGY]);
+  assert.deepEqual((await h.self['agents.targets']()).map(target => [target.id, target.idempotentRequests]), [[AGY, true]], 'the entrance declares requestId-idempotent grants');
   await assert.rejects(h.self['agents.grant']({ subject: ROOT, agent: CODEX }),
     error => error.code === 'invalid_input' && error.effects === 'none' && /Codex 只能在 macOS 的出借端借出/.test(error.message));
   const loan = await h.self['agents.grant']({ subject: ROOT, agent: AGY });
@@ -1715,4 +1715,20 @@ test('through gateway B, a write forwarded to holder A and not answered yet is p
   release();
   const granted = await granting;
   assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-f', holder: 'mac-a' }), { status: 'found', operation: 'agents.grant', outcome: granted });
+});
+
+test('agents.targets marks a target idempotent only where its grant is recorded by requestId: this machine\'s own, and another holder\'s that declares it on its bridge; an old holder\'s is not', async t => {
+  const OLD_AGENT = '00000000-0000-4000-8000-0100000000b1', NEW_AGENT = '00000000-0000-4000-8000-0100000000b2';
+  const remoteAgent = (id, owner) => ({ kind: AGENT, id, owner, location: owner, plugin: 'coda', local: false, spec: antigravitySpec(), status: {}, version: '1' });
+  const runtime = (id, owner, nativeAgent) => ({ kind: RUNTIME, id, owner, plugin: 'antigravity',
+    spec: { nativeAgent, agent: 'antigravity', title: 'Isolated', models: [], defaultModel: '', efforts: [], isolated: true } });
+  const records = [
+    { kind: BRIDGE, id: 'old-bridge', owner: 'old-holder', plugin: 'friends', spec: { author: key('7') }, status: { offers: [] } },
+    { kind: BRIDGE, id: 'new-bridge', owner: 'new-holder', plugin: 'friends', spec: { author: key('8') }, status: { offers: [], idempotentRequests: true } },
+    runtime('00000000-0000-4000-8000-0100000000c1', 'old-holder', OLD_AGENT), runtime('00000000-0000-4000-8000-0100000000c2', 'new-holder', NEW_AGENT)];
+  const h = await lentQuota(t, { records: [agyResource, ...records], remoteAgents: [remoteAgent(OLD_AGENT, 'old-holder'), remoteAgent(NEW_AGENT, 'new-holder')] });
+  const marks = Object.fromEntries((await h.self['agents.targets']()).map(one => [one.id, [one.holder ?? null, one.idempotentRequests]]));
+  assert.deepEqual(marks, { [AGY]: [null, true], [OLD_AGENT]: ['old-holder', false], [NEW_AGENT]: ['new-holder', true] });
+  const [own] = await h.host.coda.list(BRIDGE, { scope: 'local' });
+  assert.equal(own.status.idempotentRequests, true, 'this holder declares it on its own bridge record');
 });

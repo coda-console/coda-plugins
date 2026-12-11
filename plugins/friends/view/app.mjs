@@ -21,7 +21,7 @@ import { encodeInvite, parseInvite } from '../lib/friends.mjs';
 import { applyEntry, applyOffline, identities, listMembers, memberOf, memberTitles, spaceFriends } from '../lib/view-members.mjs';
 import { accordName, loadAccordName } from './accord-name.mjs';
 import { ACCESS } from './directory-form.mjs';
-import { fill, h, identiconSvg, qrSvg, svg } from './dom.mjs';
+import { byFocusId, fill, focusable, h, identiconSvg, keepFocus, qrSvg, svg } from './dom.mjs';
 import { createPacketForm, daysLeft, usd } from './packet-form.mjs';
 import { UNSYNCED_SCOPE, projectResources } from './resource-model.mjs';
 import * as sessions from './session-adapter.mjs';
@@ -101,7 +101,7 @@ async function start() {
   firstRead = true;
   draw();
   setInterval(async () => { if (await readOffline()) draw(); }, OFFLINE_POLL_MS);
-  setInterval(() => { if (state.detail) readResources(['agents', 'borrowed']); }, LEND_POLL_MS);
+  setInterval(() => { if (state.detail) readResources(['agents', 'borrowed'], { poll: true }); }, LEND_POLL_MS);
 }
 
 // ---- 头像 ----
@@ -130,15 +130,14 @@ function makeDialog({ title, close: closeLabel, onClose, cancel, foot = false })
 }
 // `over`：叠在当前弹层上面（表单开在好友详情上）；否则先收掉所有开着的。`trigger`：关掉后回焦的元素，默认是此刻有焦点的。
 // 回焦：除了触发元素本身，还记着它的稳定标识（data-focus-id）；关掉时它已被重画替换（不在文档里了），按标识在当前文档里找回同一个控件，
-// 原行也没了就回到所在分节（详情上叠的弹层回到资源分段，别的回到好友分节标题）。
-const focusTarget = id => (id ? document.querySelector(`[data-focus-id=${JSON.stringify(id)}]`) : null);
+// 原行也没了、或那个控件此刻禁用（如网络节点读取在途），就回到所在分节（详情上叠的弹层回到资源分段，别的回到好友分节标题）。
 function showDialog(dialog, { over = false, trigger } = {}) {
   // 已经开着：收掉叠在它上面的，留着它。
   if (layers.includes(dialog)) { while (topDialog() !== dialog) closeDialog(topDialog(), { refocus: false }); return; }
   if (!over) while (layers.length) closeDialog(topDialog(), { refocus: false });
   dialog.trigger = trigger ?? document.activeElement ?? null;
   dialog.focusId = dialog.trigger?.getAttribute?.('data-focus-id') ?? null;
-  dialog.fallbackFocus = over ? 'res-head' : 'friends';
+  dialog.fallbackFocus = over ? 'dir:out' : 'friends';
   dialog.scrim.hidden = false;
   layers.push(dialog);
   dialog.panel.focus?.();
@@ -152,7 +151,7 @@ function closeDialog(dialog = topDialog(), { refocus = true } = {}) {
   layers.pop();
   dialog.scrim.hidden = true;
   dialog.onClose?.();
-  if (refocus) (dialog.trigger?.isConnected === false ? focusTarget(dialog.focusId) ?? focusTarget(dialog.fallbackFocus) : dialog.trigger)?.focus?.();
+  if (refocus && dialog.trigger) (focusable(dialog.trigger) ?? byFocusId(dialog.focusId) ?? byFocusId(dialog.fallbackFocus))?.focus?.();
   // 排着的领红包等这一轮关弹层（含被别的弹层顶掉）走完再看：那时没有别的弹层开着才弹。
   queueMicrotask(flushClaim);
   if (!layers.length) coda.scroll?.(true)?.catch(() => {});
@@ -472,7 +471,7 @@ const detail = {
 detail.dialog.body.append(h('div', { class: 'stack' }, detail.card, detail.info, detail.res, detail.conns));
 function openDetail(f, trigger) {
   state.detail = { key: f.key, author: friendAuthor(f), nodes: f.connections.map(c => ({ memberId: c.memberId, node: c.node })), dir: 'out', dirChosen: false, filter: 'all',
-    reads: {}, gens: new Map(), agentTitles: new Map(), ops: null, opsOpen: false, connsOpen: false, borrowErrors: new Map(), rowErrors: new Map(), removeAll: null };
+    reads: {}, gens: new Map(), inflight: new Map(), agentTitles: new Map(), ops: null, opsOpen: false, connsOpen: false, borrowErrors: new Map(), rowErrors: new Map(), removeAll: null };
   state.removing = null; state.menu = null;
   drawDetail();
   showDialog(detail.dialog, { trigger });
@@ -486,25 +485,53 @@ async function copyFriendKey(author) {
   draw();
 }
 
+// 各台远程执行授权表（grants.list）的健康，按成员 ID 只记一份，详情与授予表单共用：loading（在读）、healthy、corrupt（`file` 是损坏的文件）、
+// unreadable（读不到，同样未确认）。详情读 grants.list 与表单补读都走 readGrantTable：每台只认最后发出的那次读（在途的记在 grantTableReads），
+// 读回来（成败都算）就记下、有变化才重画，所以不会停在 loading 却没有读在途；重读核验期间留着上次的结果。ensureGrantTables 给还没读过的补读一次，
+// `recheck` 时已结案的（健康、损坏、读不到）也重读一次核验；有读在途的都不重发。
+const grantTables = new Map(), grantTableReads = new Map();
+let grantTableSeq = 0;
+function readGrantTable(m) {
+  const seq = ++grantTableSeq;
+  grantTableReads.set(m.id, seq);
+  if (!grantTables.has(m.id)) grantTables.set(m.id, { state: 'loading' });
+  const note = table => {
+    if (grantTableReads.get(m.id) !== seq) return;
+    grantTableReads.delete(m.id);
+    const changed = JSON.stringify(grantTables.get(m.id)) !== JSON.stringify(table);
+    grantTables.set(m.id, table);
+    if (changed) draw();
+  };
+  return ask(m, 'grants.list').then(value => { note(value.corrupt ? { state: 'corrupt', file: value.corrupt } : { state: 'healthy' }); return value; },
+    error => { note({ state: 'unreadable', message: error.message }); throw error; });
+}
+function ensureGrantTables(ids, { recheck = false } = {}) {
+  for (const id of ids) if (recheck ? !grantTableReads.has(id) : !grantTables.has(id)) readGrantTable(memberById(id)).catch(() => {});
+}
+
 // 详情的资源读数：各台在线成员的授出、收到与借入（原样），按 resource-model 投影。`names` 给了只重读这几项（轮询借出、借入）。
 const READS = {
-  grants: m => ask(m, 'grants.list'), proxies: m => ask(m, 'proxies.list'), agents: m => ask(m, 'agents.list'), borrowed: m => ask(m, 'borrowed.list'),
+  grants: readGrantTable, proxies: m => ask(m, 'proxies.list'), agents: m => ask(m, 'agents.list'), borrowed: m => ask(m, 'borrowed.list'),
   titles: m => ask(m, 'agents.targets'),
 };
 // 读取代次：每个（成员, 数据源）各自递增，发起读取时记下；回来时（成败都一样）不是最新那次就丢掉。写结案后的重读、借入刷新都会推进代次，
-// 写之前发出、晚到的旧列表因此盖不掉写之后的状态。
+// 写之前发出、晚到的旧列表因此盖不掉写之后的状态。周期轮询（`poll`）不作废任何读：这个（成员, 数据源）还有读在途就跳过，不另发、不推进代次，
+// 比轮询间隔还慢的读因此照样收得到。
 const nextGen = (d, memberId, name) => { const key = `${memberId}:${name}`, gen = (d.gens.get(key) ?? 0) + 1; d.gens.set(key, gen); return gen; };
 const current = (d, memberId, name, gen) => state.detail === d && d.gens.get(`${memberId}:${name}`) === gen;
-function readResources(names = [...Object.keys(READS), 'sessions']) {
+function readResources(names = [...Object.keys(READS), 'sessions'], { poll = false } = {}) {
   const d = state.detail;
   if (!d || !d.author) return;
   const online = members.filter(m => m.loaded);
   for (const m of online) {
     d.reads[m.id] ??= {};
     for (const name of names.filter(one => one !== 'sessions')) {
+      const key = `${m.id}:${name}`;
+      if (poll && d.inflight.has(key)) continue;
       const gen = nextGen(d, m.id, name);
       if (m.offline) { if (name !== 'titles') d.reads[m.id][name] = { error: Object.assign(new Error(`${m.name} 离线`), { code: 'peer_offline' }) }; continue; }
-      READS[name](m).then(value => {
+      d.inflight.set(key, gen);
+      READS[name](m).finally(() => { if (d.inflight.get(key) === gen) d.inflight.delete(key); }).then(value => {
         if (!current(d, m.id, name, gen)) return;
         if (name === 'titles') for (const one of value) d.agentTitles.set(one.id, one); else d.reads[m.id][name] = value;
         if (name === 'borrowed' && names.length > 2) refreshShared(m, value.targets ?? []);
@@ -550,7 +577,8 @@ function outRowsOf(f) {
   return mine ? [...mine.out.session, ...mine.out.agent, ...mine.out.exec] : [];
 }
 
-const STATUS_LABEL = { active: ['可用', 'bound'], holder_offline: ['持有机离线', 'pending'], gateway_unreachable: ['网关不可达', 'pending'], pending: ['待确认', 'busy'],
+const STATUS_LABEL = { active: ['可用', 'bound'], holder_offline: ['持有机离线', 'pending'], gateway_unreachable: ['网关不可达', 'pending'], unavailable: ['不可用', 'pending'],
+  catalog_pending: ['目录待同步', 'pending'], exhausted: ['已用完', 'pending'], paused_audit: ['待核算，已暂停', 'conflict'], pending: ['待确认', 'busy'],
   unconfirmed: ['结果无法确认', 'conflict'], revoked: ['已撤销', 'conflict'], expired: ['已过期', 'pending'] };
 const SOURCE_TEXT = { grants: '授出的远程执行', proxies: 'TA 授给我的远程执行', agents: '借出的 Agent', borrowed: '借入的 Agent', sessions: '会话共享' };
 // 远程执行行的细分状态（投影只分大类）。
@@ -573,19 +601,24 @@ function rowName(d, row) {
   if (row.type === 'agent') return row.resource.name || d.agentTitles.get(row.resource.id)?.title || raw.title || 'Agent';
   return row.resource.name ?? '会话';
 }
+// 一行上的写（撤销、改范围、改名）明确没成的原因，按（好友键, 资源行键）记在详情之外：后台重试被拒时详情已关或换了好友也不丢、不串到别的好友，
+// 重开原好友的详情照样写在那一行上；这一行再有新的写在途就拿掉（见写管线的 onChange）。
+const writeErrors = new Map();
+const writeKey = (friendKey, rowKey) => `${friendKey}\u0000${rowKey}`;
 // 这一行上结果还不明或在途的写（撤销、改范围、改名）。
 const writeOn = row => writes.all().find(e => !CREATES.includes(e.pending.operation) && (e.pending.input.grant ?? e.pending.input.id) === row.grantId);
 
 function resourceRow(d, f, row) {
   const { raw } = row, request = raw.requestId ? writes.all().find(e => e.pending.requestId === raw.requestId) : null, write = request ?? writeOn(row);
-  const name = rowName(d, row), error = d.rowErrors.get(row.key);
+  const name = rowName(d, row), error = d.rowErrors.get(row.key) ?? writeErrors.get(writeKey(f.key, row.key));
   let badge = STATUS_LABEL[row.status] ?? STATUS_LABEL.pending;
   const notes = [];
   if (row.type === 'exec' && row.direction === 'out' && EXEC_NOTE[raw.status]) notes.push(EXEC_NOTE[raw.status]);
   if (row.type === 'exec' && row.direction === 'in' && PROXY_NOTE[raw.status]) notes.push(PROXY_NOTE[raw.status]);
   if (row.type === 'agent' && row.direction === 'in') badge = borrowedBadge(row) ?? badge;
   if (row.type === 'agent' && row.direction === 'out') {
-    if (raw.inUse) badge = ['使用中', 'bound'];
+    // 使用中只换掉可用态的徽章；目录待同步、已用完、暂停等真实状态留着，使用中另写一条补充。
+    if (raw.inUse) { if (row.status === 'active') badge = ['使用中', 'bound']; else notes.push('使用中'); }
     if (raw.catalogError) notes.push(`目录待同步：${raw.catalogError}`);
     if (raw.cleanup) { badge = ['清理没完成', 'conflict']; notes.push(raw.cleanupError ?? ''); }
     if (raw.kind === 'packet') notes.push('红包授权：在「发红包 › 已发记录」里收回');
@@ -611,7 +644,7 @@ function resourceRow(d, f, row) {
     ];
   const borrowed = row.type === 'agent' && row.direction === 'in' && !raw.requestId ? borrowBody(d, row) : null;
   return shareRow({ key: row.key, name, tag: TYPE_TEXT[row.type], sub, busy: Boolean(write?.busy), kind: borrowed ? 'borrow' : null,
-    scope: [row.type === 'exec' && !(row.direction === 'in' && raw.scope === 'unsynced') ? scopeView(`r:${row.key}`, raw.restrict) : null, h('span', { class: 'g-sub origin' }, row.originNote),
+    scope: [row.type === 'exec' && !(row.direction === 'in' && raw.scope === 'unsynced') ? scopeView(`r:${row.key}`, raw.input?.restrict ?? raw.restrict) : null, h('span', { class: 'g-sub origin' }, row.originNote),
       ...notes.filter(Boolean).map(text => h('span', { class: `g-sub${text === error ? ' error' : ''}` }, text)),
       raw.quota && row.direction === 'out' ? h('span', { class: 'g-sub' }, `[${formatUtc(raw.quota.from)}, ${formatUtc(raw.quota.to)}) · 最多 ${raw.quota.limit} 轮`) : null],
     badge, menu: menu.length ? menu : null, body: borrowed });
@@ -627,8 +660,8 @@ async function revokeRow(d, f, row) {
     : row.type === 'agent' ? { operation: 'agents.revoke', input: { agent: row.resource.id, holder: row.resource.holder, grant: row.grantId } }
       : { operation: 'sessions.revoke', input: { id: raw.id }, send: body => sessions.revoke({ member, id: raw.id, requestId: body.requestId }, ask),
         look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
-  const entry = await writes.submit({ ...call, member, type: row.type, friendKey: f.key });
-  if (entry.pending.state === 'failed' && state.detail === d) d.rowErrors.set(row.key, `没有撤销：${entry.pending.error}`);
+  // 明确没撤成（首发或之后的后台重试）由写管线的 onChange 写在这一行上。
+  await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key } });
   draw();
 }
 async function openSession(d, row) {
@@ -762,9 +795,12 @@ function opRow(row) {
     h('div', { class: 'op-cmd truncate selectable' }, rejected ? `${row.code}${row.count > 1 ? ` × ${row.count}` : ''}` : row.command.summary),
     scopeView(`o:${row.request}`, row.restrict, true));
 }
-// 最近的操作：各台在线成员上 TA 发来的远程执行调用，合在一起按时间倒序。
+// 最近的操作：这条好友归属范围内（单机条目只它那台，个人好友是 TA 的通道所在的各台）的在线成员上 TA 发来的远程执行调用，合在一起按时间倒序。
 async function readOps(d) {
-  const online = members.filter(m => m.loaded && !m.offline);
+  const f = friends.find(one => one.key === d.key);
+  if (!f) return;
+  const scope = new Set(f.identityKind === 'person' ? f.connections.map(c => c.memberId) : [f.memberId]);
+  const online = members.filter(m => scope.has(m.id) && m.loaded && !m.offline);
   const got = await Promise.all(online.map(m => ask(m, 'ledger.list', { friend: d.author, limit: 20 }).then(rows => ({ rows }), error => ({ error, m }))));
   if (state.detail !== d) return;
   const failed = got.filter(one => one.error);
@@ -811,9 +847,9 @@ function drawResources(d, f) {
   const mineRows = rowsOf(mine), loading = !Object.keys(d.reads).length;
   const canGrant = f.connections.some(c => c.status === 'bound');
   fill(detail.res,
-    h('div', { class: 'segs', role: 'tablist', 'aria-label': '方向' }, DIRS.map(([id, label], i) => h('button', { type: 'button', role: 'tab', class: dir === id ? 'on' : '', 'aria-selected': String(dir === id), 'data-focus-id': i ? null : 'res-head',
+    h('div', { class: 'segs', role: 'tablist', 'aria-label': '方向' }, DIRS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: dir === id ? 'on' : '', 'aria-selected': String(dir === id), 'data-focus-id': `dir:${id}`,
       onclick: () => { d.dir = id; d.dirChosen = true; draw(); } }, label, h('span', { class: 'count' }, String(total(id)))))),
-    h('div', { class: 'segs filter', role: 'tablist', 'aria-label': '资源类型' }, FILTERS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: d.filter === id ? 'on' : '', 'aria-selected': String(d.filter === id),
+    h('div', { class: 'segs filter', role: 'tablist', 'aria-label': '资源类型' }, FILTERS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: d.filter === id ? 'on' : '', 'aria-selected': String(d.filter === id), 'data-focus-id': `filter:${id}`,
       onclick: () => { d.filter = id; draw(); } }, label))),
     dir === 'out' ? h('div', { class: 'line' }, h('span', { class: 'spacer' }), h('button', { class: 'btn small', type: 'button', disabled: !canGrant, 'aria-label': '授予资源', 'data-focus-id': 'grant',
       onclick: e => shareForm.open({ friend: f, type: d.filter === 'all' ? null : d.filter, trigger: e?.currentTarget }) }, '授予…')) : null,
@@ -1239,15 +1275,20 @@ function removalBlock(m) {
 
 
 // ---- 写管线与表单 ----
-// 写有变化：开着的表单跟着更新；落到终态的重读详情的资源。
+// 写有变化：开着的表单跟着更新；落到终态的重读详情的资源。一行上的写（撤销、改范围、改名，meta.rowKey）明确没成（首发或后台重试被正本机拒绝），
+// 原因按（好友键, 行键）记进 writeErrors，不让待确认标记悄悄消失；这一行再有新的写在途就先拿掉旧原因。
 const writes = createWrites({ ask, members, onChange: entry => {
+  const { rowKey } = entry.meta, { state: phase, operation, error, friendKey } = entry.pending;
+  if (rowKey && phase === 'failed') writeErrors.set(writeKey(friendKey, rowKey), `${operation.endsWith('.revoke') ? '没有撤销' : '没有改成'}：${error}`);
+  else if (rowKey && phase === 'pending') writeErrors.delete(writeKey(friendKey, rowKey));
   shareForm.onWrite(entry);
   packetForm.onWrite(entry);
   if (['done', 'failed', 'unconfirmed'].includes(entry.pending.state) && !entry.busy && state.detail) readResources();
   draw();
 } });
 const dialogs = { make: makeDialog, show: showDialog, close: closeDialog };
-const shareForm = createShareForm({ ask, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf });
+const shareForm = createShareForm({ ask, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
+  grantTable: id => grantTables.get(id), ensureGrantTables });
 const packetForm = createPacketForm({ ask, writes, dialogs, coda, multi, formatTime, shareRow, closeMenu: () => { state.menu = null; }, draw: () => draw() });
 const openPackets = (m, trigger) => packetForm.open(m, trigger);
 
@@ -1304,8 +1345,11 @@ function machineSection(m) {
 }
 
 const page = h('div', { class: 'page' });
+// 整页重画换掉有焦点的控件（方向、类型筛选、行尾菜单、好友卡等带 data-focus-id 的）时，焦点回到重画后的同一个控件。
 function draw() {
-  if (!firstRead) return;
+  if (firstRead) keepFocus(drawPage);
+}
+function drawPage() {
   readFriends();
   const loaded = members.filter(m => m.loaded);
   const ids = identities(members);

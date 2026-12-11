@@ -587,7 +587,8 @@ export function createLending(coda, { store, packets = null, transit = () => nul
         if (provider) offers.push({ agent: row.agent, grant: row.id, runtime: provider.id, subject: row.subject, label: row.label, ...(quotaShared(row) ? { shareQuota: true } : {}),
           ...(row.kind === 'packet' ? { grantKind: 'packet', expiresAt: row.packet.expiresAt } : {}) });
       }
-      const next = { spec: { author: machine }, status: { offers, ...(packets ? { nodeTag: packets.nodeTag() } : {}) } };
+      // idempotentRequests：本机这份正本按 requestId 记账（同号重试只生效一次），同空间的入口据此才给经它转来的授予标可自动重发。
+      const next = { spec: { author: machine }, status: { offers, idempotentRequests: true, ...(packets ? { nodeTag: packets.nodeTag() } : {}) } };
       if (isDeepStrictEqual(next, published)) return;
       await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, next);
       published = next;
@@ -626,13 +627,17 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     return tags;
   }
 
+  // `idempotentRequests`：这个 Agent 的 agents.grant 经本机入口落盘的那份正本按 requestId 记账、同号重试只生效一次。本机持有的落在本机这份正本，是 true；
+  // 别台持有的转给那台落盘，只有那台在自己的好友桥记录上声明过才是 true（旧版持有机不声明，重发会在那边多出一份授权）。
+  // 旧版入口整个不带这个字段；页面只对标了 true 的自动重发结果不明的授予。
   const targets = async () => {
     if (!ready) return [];
     const [{ agents, providers }, entries] = await Promise.all([resources(), bridges()]);
     const available = agents.filter(record => providers.some(provider => matchesRuntime(provider, record))
       && (record.local ? localClaude(record) || lendable(record) || lendsCodex(record) : entries.some(bridge => bridge.owner === record.owner)));
     return Promise.all(available.map(async entry => ({ id: entry.id, title: entry.spec.title || entry.spec.agent,
-      ...(!entry.local ? { holder: entry.owner, machineName: await lenderName(entry.owner) } : {}) })));
+      ...(!entry.local ? { holder: entry.owner, machineName: await lenderName(entry.owner) } : {}),
+      idempotentRequests: entry.local || entries.find(bridge => bridge.owner === entry.owner)?.status?.idempotentRequests === true })));
   };
 
   // ---- 好友桥 ----

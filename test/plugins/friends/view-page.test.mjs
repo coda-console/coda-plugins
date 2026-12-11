@@ -2144,3 +2144,389 @@ test('添加好友 and 网络节点 opened from their buttons give focus back to
     assert.deepEqual([document.activeElement === button(id), document.activeElement.isConnected], [true, true], id);
   }
 });
+
+// ---- 第一波整体评审（视图与资源投影层）修正的回归 ----
+const CLAUDE_TARGET = more => [{ id: AG, title: 'Claude', ...more }];
+const lentRow = (over = {}) => ({ grant: 'l1', agent: AG, subject: { kind: 'rootAuthor', key: FRIEND }, label: 'Claude 主力', holder: 'a', status: 'available', createdAt: 1, ...over });
+async function lendClaude(page, form) {
+  pickIn(page, form, 'Claude').fire('click');
+  buttonIn(page, footOf(page, form), '借出').fire('click');
+  await flush();
+}
+
+test('an Agent grant whose entrance declares idempotent requests is resent after an unanswered first send, on its original path with the same requestId, until it lands', async t => {
+  const timers = stubTimers(t);
+  let answer = () => deferred().promise;
+  const { page, log, form } = await openForm(t, { share: { 'agents.targets': () => CLAUDE_TARGET({ idempotentRequests: true }), 'agents.grant': msg => answer(msg) } });
+  await lendClaude(page, form);
+  timers.fire(10_000);
+  await flush();
+  answer = msg => lentRow({ grant: 'l9', subject: msg.subject });
+  timers.fire(3000);
+  await flush();
+  const sent = sentOf(log, 'agents.grant');
+  assert.equal(sent.length, 2);
+  assert.deepEqual([sent[1].machine, sent[1].msg.requestId, sent[1].msg.holder], [sent[0].machine, sent[0].msg.requestId, sent[0].msg.holder], 'same path, same requestId');
+  assert.equal(form.hidden, true, 'it landed: the form closes');
+});
+
+test('an Agent grant whose entrance does not declare idempotent requests (an older member) is never resent after an unanswered first send: it says to check the list first', async t => {
+  const timers = stubTimers(t);
+  const { page, log, detail, form } = await openForm(t, { share: { 'agents.targets': () => CLAUDE_TARGET(), 'agents.grant': () => deferred().promise } });
+  await lendClaude(page, form);
+  timers.fire(10_000);
+  await flush();
+  const foot = footOf(page, form).textContent;
+  assert.ok(foot.includes('结果无法确认') && foot.includes('没有自动重发') && foot.includes('请先刷新列表核对是否已经授出'), foot);
+  assert.ok(buttonIn(page, footOf(page, form), '知道了') && !buttonIn(page, footOf(page, form), '查回'));
+  assert.ok(listRows(page, detail).some(row => badgeOf(page, row) === '结果无法确认'));
+  assert.equal(timers.has(3000), false, 'no recovery round is scheduled');
+  assert.equal(sentOf(log, 'agents.grant').length, 1, 'never sent a second time');
+  assert.equal(sentOf(log, 'agents.lookup').length, 0);
+});
+
+test('a periodic poll never voids an Agent list slower than its interval: two polls meanwhile send nothing more, the late answer lands; a list asked before a write still loses to the re-read after it', async t => {
+  stubTimers(t);
+  const slow = [deferred(), deferred()];
+  let calls = 0, revoked = false;
+  const listA = () => ({ grants: [lentRow(revoked ? { status: 'revoked', revokedAt: 5 } : {})] });
+  const { page, log, detail } = await openPerson(t, { share: {
+    'agents.list': byMachine({ a: () => { calls++; const late = slow[calls - 1]; return late ? late.promise.then(() => listA()) : listA(); }, default: { grants: [] } }),
+    'agents.revoke': () => { revoked = true; return lentRow({ status: 'revoked', revokedAt: 5 }); } } });
+  const poll = page.intervals[1];
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('Claude 主力'));
+  const listsToA = () => sentOf(log, 'agents.list').filter(s => s.machine === 'a').length;
+  assert.equal(row(), undefined, 'the first list is still on its way');
+  poll(); await flush();
+  poll(); await flush();
+  assert.equal(listsToA(), 1, 'the polls merge into the read in flight');
+  slow[0].resolve();
+  await flush();
+  assert.equal(badgeOf(page, row()), '可用', 'the slow answer is not voided by the polls');
+  poll(); await flush();
+  assert.equal(listsToA(), 2, 'a poll reads again once nothing is in flight');
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  assert.equal(listsToA(), 3, 'the settled write reads again');
+  assert.equal(badgeOf(page, row()), '已撤销');
+  slow[1].resolve();
+  await flush();
+  assert.equal(badgeOf(page, row()), '已撤销', 'the list asked before the write is dropped');
+});
+
+const CORRUPT = { 'grants.list': byMachine({ a: { corrupt: 'grants.json', grants: [] }, default: { grants: [] } }) };
+test('a grants.list whose table is corrupt is that machine\'s read failure, not an empty list; remote exec is granted through the healthy machine instead', async t => {
+  const { page, log, detail, form } = await openForm(t, { share: { ...CORRUPT, 'grants.targets': () => TARGETS, 'grants.grant': () => execOut('g5') } });
+  assert.ok(detail.textContent.includes('A：读不到授出的远程执行：状态文件 grants.json 损坏，已停止准入'), detail.textContent);
+  const pick = pickIn(page, form, '书房的 Mac mini');
+  assert.ok(!('disabled' in pick.attrs), 'B is healthy: the machine can still be granted');
+  pick.fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.machine), ['b'], 'never through the corrupt A');
+});
+
+test('with only the corrupt machine to go through, remote exec cannot be picked and says why, while the other kinds stay pickable', async t => {
+  const { page, form } = await openForm(t, { offline: ['b'], share: { ...CORRUPT, 'grants.targets': () => TARGETS, 'agents.targets': () => CLAUDE_TARGET() } });
+  const pick = pickIn(page, form, '书房的 Mac mini');
+  assert.ok('disabled' in pick.attrs && pick.textContent.includes('A 上的远程执行授权表 grants.json 损坏'), pick.textContent);
+  assert.ok(!('disabled' in pickIn(page, form, 'Claude').attrs), 'the Agent through A is not affected');
+});
+
+test('stopped and paused states are never 可用: a remote exec whose target is off, gone or has no identity, one TA turned off (not 持有机离线), a used-up or audit-paused packet; an Agent grant waiting for its catalog keeps 撤销 and 修改展示名', async t => {
+  const { page, detail } = await openPerson(t, { share: {
+    'grants.list': byMachine({ a: { grants: ['target_off', 'target_missing', 'no_identity'].map(status => execOut(`g-${status}`, { status, target: { kind: GRANT_KIND, id: `rx-${status}`, name: `机器 ${status}`, owner: 'a' } })) }, default: { grants: [] } }),
+    'agents.list': byMachine({ a: { grants: [lentRow({ grant: 'cp', label: '待同步的', status: 'catalog_pending', catalogError: '目录发布失败' }),
+      ...['exhausted', 'paused_audit'].map(status => lentRow({ grant: `pk-${status}`, label: `红包 ${status}`, kind: 'packet', packet: { packetId: 'P', status } }))] }, default: { grants: [] } }),
+    'proxies.list': byMachine({ b: [{ key: 'k1', grant: 'pg', holder: FM, name: 'studio@xs', status: 'off' }], default: [] }) } });
+  const row = name => listRows(page, detail).find(one => one.textContent.includes(name));
+  for (const [status, note] of [['target_off', '目标已关闭'], ['target_missing', '目标不在了'], ['no_identity', '读不出本机身份']]) {
+    assert.deepEqual([badgeOf(page, row(`机器 ${status}`)), row(`机器 ${status}`).textContent.includes(note)], ['不可用', true], status);
+  }
+  assert.deepEqual([badgeOf(page, row('红包 exhausted')), badgeOf(page, row('红包 paused_audit'))], ['已用完', '待核算，已暂停']);
+  assert.equal(badgeOf(page, row('待同步的')), '目录待同步');
+  assert.ok(row('待同步的').textContent.includes('目录发布失败'));
+  kebabOf(page, row('待同步的')).fire('click');
+  assert.ok(menuItem(page, detail, '撤销') && menuItem(page, detail, '修改展示名'), 'the grant on disk can still be taken back or renamed');
+  page.dispatch('keydown', { key: 'Escape' });
+  tabIn(page, detail, 'TA 授给我').fire('click');
+  await flush();
+  const off = row('studio@xs');
+  assert.ok(badgeOf(page, off) === '不可用' && off.textContent.includes('TA 那边没开远程执行') && !off.textContent.includes('持有机离线'), off.textContent);
+});
+
+test('a grant form whose write was left 结果待确认 and then refused by the holder on a background retry is unlocked and shows the reason', async t => {
+  const timers = stubTimers(t);
+  const answers = [() => deferred().promise, () => { throw refusedWith('forbidden', '好友已不在这台网关上'); }];
+  const { page, log, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => answers.shift()() } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  assert.equal(buttonIn(page, footOf(page, form), '授予').disabled, true, 'locked while 结果待确认');
+  timers.fire(3000);
+  await flush();
+  assert.equal(sentOf(log, 'grants.grant').length, 2);
+  assert.ok(form.textContent.includes('好友已不在这台网关上') && !footOf(page, form).textContent.includes('结果待确认'), form.textContent);
+  assert.equal(buttonIn(page, footOf(page, form), '授予').disabled, false, 'unlocked: it can be changed and sent again');
+});
+
+test('a row revoke left 撤销待确认 and then refused by the holder on a background retry shows the refusal on the row', async t => {
+  const timers = stubTimers(t);
+  const answers = [() => deferred().promise, () => { throw refusedWith('invalid_state', '这份授权正被别的请求改动'); }];
+  const { page, detail } = await openPerson(t, { share: { 'grants.list': byMachine({ a: { grants: [execOut('g1')] }, default: { grants: [] } }), 'grants.revoke': () => answers.shift()() } });
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('书房的 Mac mini'));
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  assert.equal(badgeOf(page, row()), '撤销待确认');
+  timers.fire(3000);
+  await flush();
+  assert.ok(row().textContent.includes('没有撤销：这份授权正被别的请求改动'), row().textContent);
+  assert.equal(badgeOf(page, row()), '可用');
+});
+
+test('recent operations of a bare machine key bound on A and on B ask only that entry\'s machine; a person asks only the machines TA has channels on', async t => {
+  const op = summary => [{ at: 1000, request: summary, exitCode: 0, ms: 1200, command: { summary } }];
+  const ledger = byMachine({ a: op('A 上的记录'), b: op('B 上的记录'), c: op('C 上的记录') });
+  const opsOf = page => page.all(n => n.tag === 'details' && cls(n) === 'ops', scrims(page)[0])[0];
+  const openOps = async page => { const ops = opsOf(page); ops.open = true; ops.fire('toggle'); await flush(); return opsOf(page); };
+  const bare = await open(t, { machines: [A, B], share: { 'ledger.list': ledger } });
+  feed(bare.log, 'a', { friends: [{ node: 'n1', author: FRIEND, bound: true }] });
+  feed(bare.log, 'b', { friends: [{ node: 'n2', author: FRIEND, bound: true }] });
+  await flush();
+  tiles(bare.page).find(tile => tile.textContent.includes('仅 A')).fire('click');
+  await flush();
+  const ops = await openOps(bare.page);
+  assert.deepEqual(sentOf(bare.log, 'ledger.list').map(s => s.machine), ['a']);
+  assert.ok(ops.textContent.includes('A 上的记录') && !ops.textContent.includes('B 上的记录'), ops.textContent);
+  const person = await open(t, { machines: [A, B, C], share: { 'ledger.list': ledger } });
+  feed(person.log, 'a', { friends: [PERSON('n1')] });
+  feed(person.log, 'b', { friends: [PERSON('n2')] });
+  feed(person.log, 'c', { friends: [] });
+  await flush();
+  tiles(person.page)[0].fire('click');
+  await flush();
+  await openOps(person.page);
+  assert.deepEqual(sentOf(person.log, 'ledger.list').map(s => s.machine).sort(), ['a', 'b'], 'not C, where TA has no channel');
+});
+
+test('a directories-only remote exec grant left 结果待确认 shows the directories it was submitted with on its placeholder row, never 整台机器', async t => {
+  const timers = stubTimers(t);
+  const { page, detail, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => deferred().promise } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  page.all(n => n.tag === 'input' && n.attrs.type === 'radio', form)[1].fire('change');
+  type(inputIn(page, form, '第 1 行的路径'), '/Users/me/work');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  const row = listRows(page, detail).find(one => one.textContent.includes('rx-1'));
+  assert.equal(badgeOf(page, row), '结果待确认');
+  const text = row.textContent;
+  assert.ok(text.includes('仅限目录：/Users/me/work') && text.includes('仅限目录 · /Users/me/work') && !text.includes('整台机器'), text);
+});
+
+test('redraws keep focus: a resource filter clicked and redrawn, a row menu redrawn by a poll, and the friend choice and its toggle in the grant form', async t => {
+  const { page, log, detail } = await openPerson(t, { share: { ...THREE_WAYS, 'grants.targets': () => TARGETS } });
+  const focused = () => document.activeElement;
+  const poll = async () => { page.intervals[1](); await flush(); };
+  tabIn(page, detail, 'Agent').focus();
+  tabIn(page, detail, 'Agent').fire('click');
+  await flush();
+  assert.deepEqual([focused() === tabIn(page, detail, 'Agent'), focused().isConnected, focused().getAttribute('data-focus-id')], [true, true, 'filter:agent']);
+  await poll();
+  assert.deepEqual([focused() === tabIn(page, detail, 'Agent'), focused().isConnected], [true, true], 'still there after the poll redrew it');
+  kebabOf(page, listRows(page, detail)[0]).focus();
+  await poll();
+  assert.deepEqual([focused() === kebabOf(page, listRows(page, detail)[0]), focused().isConnected], [true, true], 'the row menu button');
+  buttonIn(page, detail, '授予…').fire('click');
+  await flush();
+  const form = formOf(page);
+  buttonIn(page, form, '更换').fire('click');
+  pickIn(page, form, identityTitle(FRIEND)).focus();
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  assert.deepEqual([focused() === pickIn(page, form, identityTitle(FRIEND)), focused().isConnected, focused().getAttribute('data-focus-id')], [true, true, `who:person:${FRIEND}`]);
+  buttonIn(page, form, '收起').focus();
+  buttonIn(page, form, '收起').fire('click');
+  assert.deepEqual([focused() === buttonIn(page, form, '更换'), focused().isConnected], [true, true], 'the toggle redrawn by drawWho itself');
+});
+
+test('a dialog whose opener is disabled when it closes (网络节点 while its read is in flight) gives focus to the section heading, not to the disabled button', async t => {
+  const { page } = await openNetPage(t, { machines: [A, B], friendNodes: () => deferred().promise });
+  const button = page.all(n => n.tag === 'button' && n.getAttribute('data-focus-id') === 'net:a')[0];
+  button.fire('click');
+  await flush();
+  const now = page.all(n => n.tag === 'button' && n.getAttribute('data-focus-id') === 'net:a')[0];
+  assert.ok('disabled' in now.attrs, 'the read is in flight: the entry is disabled');
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.equal(scrims(page)[3].hidden, true);
+  assert.deepEqual([document.activeElement.getAttribute('data-focus-id'), document.activeElement.isConnected], ['friends', true]);
+});
+
+// ---- 第一波整体评审复审（必须修 #1–#4）的回归 ----
+test('through a new entrance, an Agent held by an old holder that has not declared idempotent requests is not resent after an unanswered first send, while the entrance\'s own Agent still is', async t => {
+  const timers = stubTimers(t);
+  const OLD = '00000000-0000-4000-8000-010000000009';
+  let answer = () => deferred().promise;
+  const { page, log, detail, form } = await openForm(t, { share: {
+    'agents.targets': () => [{ id: AG, title: '本机的 Claude', idempotentRequests: true }, { id: OLD, title: '旧持有机的 Agent', holder: 'b', machineName: 'B', idempotentRequests: false }],
+    'agents.grant': msg => answer(msg) } });
+  const lend = async title => { pickIn(page, form, title).fire('click'); buttonIn(page, footOf(page, form), '借出').fire('click'); await flush(); timers.fire(10_000); await flush(); };
+  await lend('旧持有机的 Agent');
+  assert.ok(footOf(page, form).textContent.includes('结果无法确认'), footOf(page, form).textContent);
+  assert.equal(timers.has(3000), false, 'no recovery round for the old holder');
+  assert.deepEqual(sentOf(log, 'agents.grant').map(s => [s.machine, s.msg.agent, s.msg.holder]), [['a', OLD, 'b']], 'sent once through A, never again');
+  buttonIn(page, footOf(page, form), '知道了').fire('click');
+  buttonIn(page, detail, '授予…').fire('click');
+  await flush();
+  await lend('本机的 Claude');
+  answer = msg => lentRow({ grant: 'l9', subject: msg.subject });
+  timers.fire(3000);
+  await flush();
+  const own = sentOf(log, 'agents.grant').filter(s => s.msg.agent === AG);
+  assert.equal(own.length, 2, 'the entrance\'s own Agent is resent');
+  assert.equal(own[1].msg.requestId, own[0].msg.requestId);
+  assert.equal(formOf(page).hidden, true, 'and it landed');
+});
+
+test('remote exec is not granted through a machine whose grants table is not confirmed yet: while grants.list is still on its way the machine cannot be picked, and when it comes back corrupt the picker turns to that reason at once', async t => {
+  const table = deferred();
+  const { page, log, form } = await openForm(t, { offline: ['b'], share: { 'grants.targets': () => TARGETS, 'grants.list': byMachine({ a: () => table.promise, default: { grants: [] } }) } });
+  const pick = () => pickIn(page, form, '书房的 Mac mini');
+  assert.ok('disabled' in pick().attrs && pick().textContent.includes('正在读取 A 的远程执行授权表'), pick().textContent);
+  pick().fire('click');
+  assert.ok(!footOf(page, form).textContent.includes('书房的 Mac mini'), 'it was not picked');
+  table.resolve({ corrupt: 'grants.json', grants: [] });
+  await flush();
+  assert.ok('disabled' in pick().attrs && pick().textContent.includes('A 上的远程执行授权表 grants.json 损坏'), pick().textContent);
+  pick().fire('click');
+  assert.equal(buttonIn(page, footOf(page, form), '授予').disabled, true);
+  assert.equal(sentOf(log, 'grants.grant').length, 0, 'nothing was submitted');
+});
+
+test('a row revoke refused on a background retry after its detail was closed is kept for that friend and that row: another friend\'s same-keyed row shows nothing, and reopening the friend shows the refusal', async t => {
+  const timers = stubTimers(t);
+  const answers = [() => deferred().promise, () => { throw refusedWith('invalid_state', '这份授权正被别的请求改动'); }];
+  const { page, log } = await open(t, { machines: [A, B], share: {
+    'grants.list': byMachine({ a: { grants: [execOut('g1'), execOut('g1', { friend: OTHER })] }, default: { grants: [] } }), 'grants.revoke': () => answers.shift()() } });
+  feed(log, 'a', { friends: [PERSON('n1'), { node: 'n3', author: OTHER, bound: true, certified: true }] });
+  feed(log, 'b', { friends: [PERSON('n2')] });
+  await flush();
+  const detail = scrims(page)[0];
+  const openFriend = async author => { tiles(page).find(tile => tile.textContent.includes(identityTitle(author))).fire('click'); await flush(); };
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('书房的 Mac mini'));
+  await openFriend(FRIEND);
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  assert.equal(badgeOf(page, row()), '撤销待确认');
+  page.dispatch('keydown', { key: 'Escape' });
+  await openFriend(OTHER);
+  timers.fire(3000);
+  await flush();
+  assert.equal(sentOf(log, 'grants.revoke').length, 2, 'the retry was refused while another friend was open');
+  assert.ok(row() && !row().textContent.includes('没有撤销'), 'not shown on the other friend\'s row of the same key');
+  page.dispatch('keydown', { key: 'Escape' });
+  await openFriend(FRIEND);
+  assert.ok(row().textContent.includes('没有撤销：这份授权正被别的请求改动'), row().textContent);
+});
+
+test('使用中 never covers a real state: with inUse it replaces only 可用, while 目录待同步, 已用完 and 待核算，已暂停 keep their badge and say 使用中 beside it', async t => {
+  const packet = (status, label) => lentRow({ grant: `pk-${status}`, label, kind: 'packet', packet: { packetId: 'P', status }, inUse: true });
+  const { page, detail } = await openPerson(t, { share: { 'agents.list': byMachine({ a: { grants: [lentRow({ grant: 'u1', label: '在用的可用', inUse: true }),
+    lentRow({ grant: 'u2', label: '在用的待同步', status: 'catalog_pending', catalogError: '目录发布失败', inUse: true }),
+    packet('exhausted', '在用的已用完'), packet('paused_audit', '在用的暂停')] }, default: { grants: [] } }) } });
+  const row = name => listRows(page, detail).find(one => one.textContent.includes(name));
+  assert.equal(badgeOf(page, row('在用的可用')), '使用中');
+  for (const [name, badge] of [['在用的待同步', '目录待同步'], ['在用的已用完', '已用完'], ['在用的暂停', '待核算，已暂停']]) {
+    assert.deepEqual([badgeOf(page, row(name)), row(name).textContent.includes('使用中')], [badge, true], name);
+  }
+});
+
+// ---- 复审 #5：详情与表单共用按成员的授权表健康 ----
+test('a gateway that comes online after the grant form opened has its grants table read once on the next redraw, and once that lands the grant goes through it: never stuck on 正在读取', async t => {
+  const offline = ['b'], tableB = deferred();
+  const { page, log, form } = await openForm(t, { offline, share: { 'grants.targets': () => TARGETS, 'grants.grant': () => execOut('g6'),
+    'grants.list': byMachine({ b: () => tableB.promise, default: { grants: [] } }) } });
+  const pick = () => pickIn(page, form, '书房的 Mac mini');
+  const readsOfB = () => sentOf(log, 'grants.list').filter(s => s.machine === 'b').length;
+  assert.ok(!('disabled' in pick().attrs), 'A is online and its table healthy');
+  assert.equal(readsOfB(), 0, 'B is offline: not read');
+  offline.splice(0, 1, 'a');
+  await page.intervals[0]();
+  await flush();
+  assert.equal(readsOfB(), 1, 'B came online and A went offline: B\'s table is read');
+  assert.ok('disabled' in pick().attrs && pick().textContent.includes('正在读取 B 的远程执行授权表'), pick().textContent);
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  assert.equal(readsOfB(), 1, 'a redraw while it is on its way does not read it again');
+  tableB.resolve({ grants: [] });
+  await flush();
+  assert.ok(!('disabled' in pick().attrs), 'B is healthy: pickable again');
+  pick().focus();
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  assert.deepEqual([document.activeElement === pick(), document.activeElement.isConnected], [true, true], 'the picker redrawn by refresh keeps focus on the same option');
+  pick().fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.machine), ['b']);
+});
+
+test('the grant form follows the grants table health the detail reads later: once the detail finds A corrupt and B healthy, a grant picked while A looked healthy goes through B, never A', async t => {
+  let corrupt = false;
+  const { page, log, detail, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => execOut('g7'),
+    'grants.list': byMachine({ a: () => (corrupt ? { corrupt: 'grants.json', grants: [] } : { grants: [execOut('g1')] }), default: { grants: [] } }),
+    'grants.revoke': () => { corrupt = true; return execOut('g1', { revokedAt: 5 }); } } });
+  pickIn(page, form, '车库的 Linux').fire('click');
+  // 详情里的一次写结案后重读：这回读到 A 的授权表损坏。
+  kebabOf(page, listRows(page, detail).find(row => row.textContent.includes('书房的 Mac mini'))).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  assert.ok(detail.textContent.includes('A：读不到授出的远程执行：状态文件 grants.json 损坏'), 'the detail found A corrupt');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.machine), ['b']);
+});
+
+// ---- 复审 #6：显式 load 重读核验已结案的授权表 ----
+test('reopening the grant form or 重新读取 checks a settled grants table again: the only gateway, unreadable once, is pickable and grants once it reads healthy', async t => {
+  let broken = true, targetsDown = false;
+  const { page, log, detail } = await openPerson(t, { offline: ['b'], share: {
+    'grants.targets': () => { if (targetsDown) throw new Error('目录暂时读不到'); return TARGETS; },
+    'grants.list': byMachine({ a: () => { if (broken) throw new Error('暂时读不到'); return { grants: [] }; }, default: { grants: [] } }),
+    'grants.grant': () => execOut('g8') } });
+  const form = formOf(page), pick = () => pickIn(page, form, '书房的 Mac mini');
+  const readsOfA = () => sentOf(log, 'grants.list').filter(s => s.machine === 'a').length;
+  const reopen = async () => { buttonIn(page, form, '取消').fire('click'); buttonIn(page, detail, '授予…').fire('click'); await flush(); };
+  buttonIn(page, detail, '授予…').fire('click');
+  await flush();
+  assert.ok('disabled' in pick().attrs && pick().textContent.includes('读不到 A 的远程执行授权表（暂时读不到）'), pick().textContent);
+  broken = false;
+  let before = readsOfA();
+  await reopen();
+  assert.equal(readsOfA(), before + 1, 'reopening reads the settled table again');
+  assert.ok(!('disabled' in pick().attrs), 'healthy now: pickable');
+  broken = true; targetsDown = true;
+  await reopen();
+  assert.ok(buttonIn(page, form, '重新读取'), 'the catalog failed too: 重新读取 is offered');
+  broken = false; targetsDown = false;
+  before = readsOfA();
+  const retry = buttonIn(page, form, '重新读取');
+  retry.fire('click');
+  retry.fire('click');
+  await flush();
+  assert.equal(readsOfA(), before + 1, '重新读取 reads the table again, once: the second finds it in flight');
+  pick().fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.machine), ['a']);
+});

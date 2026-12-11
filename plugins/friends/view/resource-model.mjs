@@ -9,7 +9,9 @@ import { REQUEST_WINDOW_MS } from '../lib/request-log.mjs';
 
 export { REQUEST_WINDOW_MS };
 export const TYPES = Object.freeze(['session', 'agent', 'exec']);
-export const STATUSES = Object.freeze(['active', 'holder_offline', 'gateway_unreachable', 'pending', 'unconfirmed', 'revoked', 'expired']);
+// unavailable：远程执行停用（目标关了、不在了、读不出本机身份，收到的那边没开）；catalog_pending：Agent 授权已落盘、目录还没发布出去（照样能撤、能改名）；
+// exhausted / paused_audit：授出的红包份额已用完、因待核算暂停。
+export const STATUSES = Object.freeze(['active', 'holder_offline', 'gateway_unreachable', 'unavailable', 'catalog_pending', 'exhausted', 'paused_audit', 'pending', 'unconfirmed', 'revoked', 'expired']);
 export const REQUEST_LABELS = Object.freeze({ pending: '结果待确认', unconfirmed: '结果无法确认' });
 
 const failed = value => value instanceof Error || (value !== null && typeof value === 'object' && value.error !== undefined);
@@ -45,7 +47,7 @@ function row({ type, direction, grantId, resource, gatewayMachine, revokeTargetM
 }
 
 // 主路由的优先级：越能用越靠前；同级保留先来的那条。
-const ROUTE_RANK = { active: 0, pending: 1, unconfirmed: 1, holder_offline: 2, gateway_unreachable: 3, revoked: 4, expired: 4 };
+const ROUTE_RANK = { active: 0, pending: 1, unconfirmed: 1, holder_offline: 2, unavailable: 2, gateway_unreachable: 3, revoked: 4, expired: 4 };
 const rankOf = route => ROUTE_RANK[route.status] ?? 4;
 
 // 同一份收到的授权（行键相同）并成一行：路由收齐，按 ROUTE_RANK 选主路由，行的状态、动作、gatewayMachine、说明、范围摘要与 raw 都取自它
@@ -61,10 +63,14 @@ function mergeReceived(into, one) {
 }
 const liveActions = (status, more = []) => (['revoked', 'expired', 'pending', 'unconfirmed'].includes(status) ? [] : ['revoke', ...more]);
 const offline = (members, id) => memberById(members, id)?.offline === true;
+const execScope = restrict => (restrict ? `仅限目录：${(restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器');
 
 // 本机的机器钥匙变了、好友换了签名身份：授权已失效（不可用、不能改范围），与撤了的一样处理。
-const EXEC_STATUS = { target_offline: 'holder_offline', target_unreachable: 'holder_offline', revoking: 'pending', machine_changed: 'revoked', grantee_changed: 'revoked' };
-const PROXY_STATUS = { available: 'active', missing: 'revoked', author: 'revoked', off: 'holder_offline', channel: 'gateway_unreachable', sign: 'gateway_unreachable' };
+// 目标关了、不在了、读不出本机身份：停用（不是可用）。
+const EXEC_STATUS = { target_offline: 'holder_offline', target_unreachable: 'holder_offline', target_off: 'unavailable', target_missing: 'unavailable', no_identity: 'unavailable',
+  revoking: 'pending', machine_changed: 'revoked', grantee_changed: 'revoked' };
+// 收到的：TA 那边没开远程执行是停用，不是持有机离线。
+const PROXY_STATUS = { available: 'active', missing: 'revoked', author: 'revoked', off: 'unavailable', channel: 'gateway_unreachable', sign: 'gateway_unreachable' };
 
 // 远程执行授出：正本在网关机（读到它的成员机 B），撤权只能交给 B；目标实际所在的持有机是 target.owner。
 // 个人好友（granteePerson 为 true）才归入全空间个人好友；false 或证实不了的 null 一律按 B 单机归属。
@@ -76,14 +82,14 @@ function execOut(member, grant, friends, members) {
   return row({ type: 'exec', direction: 'out', grantId: grant.grant, friend, status,
     resource: { kind: grant.target.kind, id: grant.target.id, name: grant.target.name ?? null, holder },
     gatewayMachine: member.id, revokeTargetMachine: member.id,
-    scopeSummary: grant.restrict ? `仅限目录：${(grant.restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器',
+    scopeSummary: execScope(grant.restrict),
     originNote: holder === member.id ? `单机签发：授权正本在 ${member.name}` : `网关正本：经 ${member.name} 授出 ${memberById(members, holder)?.name ?? holder} 上的远程执行，撤权由 ${member.name} 办理`,
     actions: liveActions(status, ['restrict']), raw: grant });
 }
 
 export const UNSYNCED_SCOPE = '权限范围尚未同步（待连接同步后确认）';
 /** 收到的远程执行的范围摘要：读回了授权记录才知道是整台机器还是仅限目录；只从本机代理记录读回的（`scope: 'unsynced'`）范围未知。 */
-export const proxyScope = proxy => (proxy.scope === 'unsynced' ? UNSYNCED_SCOPE : proxy.restrict ? `仅限目录：${(proxy.restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器');
+export const proxyScope = proxy => (proxy.scope === 'unsynced' ? UNSYNCED_SCOPE : execScope(proxy.restrict));
 
 function execIn(member, proxy, friends) {
   const friend = friendOnMember(friends, member, { machine: proxy.holder }) ?? machineFriend(friends, member.id, proxy.ownerAuthor ?? proxy.holder);
@@ -103,10 +109,10 @@ function agentOut(member, grant, friends, members) {
   const friend = found ?? (subject?.kind === 'rootAuthor' ? { key: `person:${subject.key}`, identityKind: 'person', rootAuthor: subject.key, title: shortAuthor(subject.key), connections: [], online: false, removal: [] }
     : machineFriend(friends, holderMember.id, subject?.key ?? ''));
   const packet = grant.kind === 'packet' ? grant.packet : null;
-  // 红包先看它自己的状态：过期的红包授权正本也补了 revokedAt，那不是撤权。
+  // 红包先看它自己的状态：过期的红包授权正本也补了 revokedAt，那不是撤权；用完、待核算暂停的不说可用。
   const status = packet?.status === 'expired' ? 'expired' : grant.revokedAt !== undefined || grant.status === 'revoked' || packet?.status === 'revoked' ? 'revoked'
     : offline(members, grant.holder) ? 'holder_offline' : member.offline ? 'gateway_unreachable'
-      : grant.status === 'catalog_pending' ? 'pending' : 'active';
+      : ['exhausted', 'paused_audit'].includes(packet?.status) ? packet.status : grant.status === 'catalog_pending' ? 'catalog_pending' : 'active';
   return row({ type: 'agent', direction: 'out', grantId: grant.grant, friend, status,
     resource: { kind: 'coda/agent@1', id: grant.agent, name: grant.label || null, holder: grant.holder ?? member.id },
     gatewayMachine: member.id, revokeTargetMachine: grant.holder ?? member.id,
@@ -190,7 +196,10 @@ export function projectResources({ members, friends, reads = {}, requests = [] }
     rows.push(agentOut(member, grant, friends, members));
   };
   for (const member of members) {
-    for (const grant of read(member, 'grants')?.grants ?? []) rows.push(execOut(member, grant, friends, members));
+    const execGrants = read(member, 'grants');
+    // 授权表损坏（corrupt 是文件名）：那台已停止准入，读到的不全，按那台的读取故障报，不当成空列表。
+    if (execGrants?.corrupt) problems.push({ memberId: member.id, source: 'grants', code: 'corrupt', file: execGrants.corrupt, message: `状态文件 ${execGrants.corrupt} 损坏，已停止准入` });
+    for (const grant of execGrants?.grants ?? []) rows.push(execOut(member, grant, friends, members));
     for (const proxy of read(member, 'proxies') ?? []) receive(execIn(member, proxy, friends));
     const sessions = read(member, 'sessions');
     if (sessions?.truncated) truncated = true;
@@ -226,7 +235,7 @@ function requestRow(request, friends, members) {
   const friend = friends.find(f => f.key === request.friendKey) ?? machineFriend(friends, member.id, request.friendKey ?? '');
   return row({ type: request.type, direction: 'out', grantId: request.outcome?.grant ?? request.outcome?.id ?? request.outcome?.packetId ?? `request:${request.requestId}`, friend,
     resource: { kind: request.input?.target?.kind ?? null, id: request.input?.target?.id ?? request.input?.agent ?? null, name: null, holder: request.holderMachine ?? member.id },
-    gatewayMachine: member.id, revokeTargetMachine: request.holderMachine ?? member.id, scopeSummary: '', status: request.state,
+    gatewayMachine: member.id, revokeTargetMachine: request.holderMachine ?? member.id, scopeSummary: request.type === 'exec' ? execScope(request.input?.restrict) : '', status: request.state,
     originNote: REQUEST_LABELS[request.state], actions: request.state === 'pending' ? ['lookup'] : [], raw: request });
 }
 

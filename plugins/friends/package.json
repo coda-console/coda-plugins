@@ -363,7 +363,8 @@
             "lineage": {"type":"array","maxItems":16,"items":{"type":"string","pattern":"^[0-9a-f]{32}$"}},
             "tiers": {"type":"object"}
           }, "required": ["grant", "agent", "runtime", "subject", "label"], "additionalProperties": false } },
-          "nodeTag": {"type":"string","pattern":"^[0-9a-f]{32}$"}
+          "nodeTag": {"type":"string","pattern":"^[0-9a-f]{32}$"},
+          "idempotentRequests": {"const":true}
         }, "additionalProperties": false },
         "operations": {
           "list-grants": {

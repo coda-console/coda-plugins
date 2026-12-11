@@ -19,6 +19,19 @@ export const fill = (node, ...children) => node.replaceChildren(...present(child
 export const h = (tag, attrs = {}, ...children) => build(document.createElement(tag), attrs, children);
 export const svg = (tag, attrs = {}, ...children) => build(document.createElementNS(SVG_NS, tag), attrs, children);
 
+// 焦点：重画会换掉控件，带稳定标识（data-focus-id）的控件按标识在此刻的文档里找回同一个；不在了或已禁用的不聚焦。
+const disabled = node => node.disabled === true || node.getAttribute?.('disabled') != null;
+/** 能把焦点放上去的控件（还在文档里、没禁用），否则 null。 */
+export const focusable = node => (node && node.isConnected !== false && !disabled(node) ? node : null);
+/** 此刻文档里带这个稳定标识、能聚焦的控件。 */
+export const byFocusId = id => (id ? focusable(document.querySelector(`[data-focus-id=${JSON.stringify(id)}]`)) : null);
+/** 重画：`redraw()` 换掉了此刻有焦点、带稳定标识的控件时，画完把焦点放回同一标识的新控件。 */
+export function keepFocus(redraw) {
+  const active = document.activeElement, id = active?.getAttribute?.('data-focus-id');
+  redraw();
+  if (id && active.isConnected === false) byFocusId(id)?.focus();
+}
+
 /** 5×5 几何纹（identiconPattern 的格子）画成矢量 SVG，颜色随 currentColor。 */
 export const identiconSvg = grid => svg('svg', { viewBox: '-1 -1 7 7', 'shape-rendering': 'crispEdges', 'aria-hidden': 'true' },
   grid.flatMap((row, r) => row.map((on, c) => (on ? svg('rect', { x: c, y: r, width: 1, height: 1, fill: 'currentColor' }) : null))));
