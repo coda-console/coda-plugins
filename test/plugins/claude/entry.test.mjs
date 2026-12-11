@@ -1909,6 +1909,10 @@ const unregisteredTurn = c => [
   system('hook_started', { hook_id: 'h' }), { type: 'tool_progress', tool_use_id: 't' }, system('post_turn_summary'),
   system('dev_intent', { kind: 'ios_app', trigger: 'xcode_project' }), { type: 'command_lifecycle', command_uuid: 'c', state: 'queued' },
   system('permission_check_status', { tool_use_id: 't', status: 'checking' }), system('permission_check_status', { tool_use_id: 't', status: 'done' }),
+  system('session_title_changed', { title: '内部标题' }), system('vcs_state_changed', { kind: 'commit', cwd: '/tmp/x', branch: 'main' }),
+  system('code_change_published', { provider: 'github', url: 'https://example.com/pr/1', repo: 'o/r', identifier: '1', action: 'opened' }),
+  system('per_turn_effort_changed', { per_turn_effort_active: false }), system('peer_message_hold', { state: 'held', preview: '同伴消息预览' }),
+  system('feedback_draft_queued', { draft_id: 'd', title: '反馈标题', details_preview: '反馈细节预览' }),
   { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: '说话' }, { type: 'novel', text: '新块里的话' }, { type: 'opaque' }, { type: 'redacted_thinking', data: 'x' }] } },
   { type: 'user', message: { content: [{ type: 'mystery', content: [{ type: 'text', text: '用户块的字' }] }, { type: 'image', source: {} }] } },
   { type: 'result', subtype: 'error_new_kind', is_error: true, errors: ['新的失败'], user_message_uuid: c.query.inputId }];
