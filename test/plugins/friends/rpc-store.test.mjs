@@ -1167,3 +1167,120 @@ test('a grants.json whose request records are malformed is corrupt, not an empty
   await writeFile(join(dir, 'rpc', 'grants.json'), JSON.stringify(saved));
   await assert.rejects(store.listGrants(), isCorrupt);
 });
+
+test('migrateLegacyAgentGrants upgrades v3 grantee agent rows to v4 single-machine rows, drops stale shareQuota, protects non-UUID agents, is idempotent and never widens the scope', async t => {
+  const { dir, rpc } = await setup(t);
+  const UUID_A = '00000000-0000-4000-8000-0000000000a1', UUID_B = '00000000-0000-4000-8000-0000000000a2';
+  const live = { id: 'live', type: 'agent', holder: { machine: A }, grantee: C, agent: UUID_A, createdAt: START, friendMcp: true };
+  const revoked = { id: 'gone', type: 'agent', holder: { machine: A }, grantee: B, agent: UUID_A, createdAt: START, revokedAt: START + 5, shareQuota: false };
+  const flagged = { id: 'flag', type: 'agent', holder: { machine: A }, grantee: B, agent: UUID_B, createdAt: START, shareQuota: true };
+  const old = { id: 'old', type: 'agent', holder: { machine: A }, grantee: C, agent: 'agent-claude', createdAt: START, shareQuota: false };
+  const oldPlain = { id: 'oldp', type: 'agent', holder: { machine: A }, grantee: B, agent: 'agent-claude', createdAt: START };
+  const v4 = { id: 'v4', type: 'agent', holder: { machine: A }, subject: { kind: 'rootAuthor', key: C }, label: 'x', agent: UUID_B, createdAt: START, shareQuota: false };
+  const v4m = { id: 'v4m', type: 'agent', holder: { machine: A }, subject: { kind: 'machine', key: C }, label: '', agent: UUID_A, createdAt: START };
+  await mkdir(rpc, { recursive: true });
+  const rows = { live, gone: revoked, flag: flagged, old, oldp: oldPlain, v4, v4m };
+  await writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 4, grants: rows }));
+  const store = createRpcStore(dir);
+  assert.equal((await store.listAgentGrants()).length, 7, 'v3 file reads fine before migration');
+  assert.equal(await store.migrateLegacyAgentGrants(), 5);
+  const legacyOnly = row => ({ ...row, legacyDirect: true });
+  const file = await grantsFile(dir), at = id => file.grants[id];
+  assert.equal(file.v, 5, '含 legacyDirect 的表是 v5');
+  const { grantee: g1, ...liveRest } = live, { grantee: g2, shareQuota: s2, ...goneRest } = revoked, { grantee: g3, shareQuota: s3, ...flagRest } = flagged;
+  assert.deepEqual(at('live'), legacyOnly({ ...liveRest, subject: { kind: 'machine', key: C }, label: '' }));
+  assert.deepEqual(at('gone'), { ...goneRest, subject: { kind: 'machine', key: B }, label: '' }, '已撤销的升成标准 v4 行，不带 legacyDirect');
+  assert.deepEqual(at('flag'), legacyOnly({ ...flagRest, subject: { kind: 'machine', key: B }, label: '' }));
+  assert.deepEqual(at('old'), { id: 'old', type: 'agent', holder: { machine: A }, grantee: C, agent: 'agent-claude', createdAt: START }, '非 UUID 行不改写结构，只清旗标');
+  assert.deepEqual(at('oldp'), oldPlain);
+  assert.equal(at('v4').shareQuota, undefined);
+  assert.equal(at('v4').subject.kind, 'rootAuthor');
+  assert.deepEqual([at('v4').legacyDirect, at('v4m').legacyDirect, at('old').legacyDirect], [undefined, undefined, undefined], '只有 v3 升级来的行带 legacyDirect');
+  assert.ok(Object.values(file.grants).every(row => row.subject?.kind !== 'rootAuthor' || row.id === 'v4'), '绝不扩大为 rootAuthor');
+  // 幂等：再来一次不改动、不写盘。
+  const written = await readRaw(dir, 'grants.json');
+  assert.equal(await createRpcStore(dir).migrateLegacyAgentGrants(), 0);
+  assert.equal(await readRaw(dir, 'grants.json'), written);
+});
+
+test('migrateLegacyAgentGrants writes nothing for an empty or exec-only table', async t => {
+  const { dir, store } = await setup(t);
+  assert.equal(await store.migrateLegacyAgentGrants(), 0);
+  await assert.rejects(readRaw(dir, 'grants.json'), { code: 'ENOENT' });
+});
+
+test('a pure v3 grants file is upgraded to v4 by the migration, then left alone: second call returns 0 and the file is unchanged', async t => {
+  const { dir, rpc } = await setup(t);
+  const agent = '00000000-0000-4000-8000-0000000000a1';
+  const grants = { one: { id: 'one', type: 'agent', holder: { machine: A }, grantee: C, agent, createdAt: START },
+    two: { id: 'two', type: 'agent', holder: { machine: A }, grantee: B, agent, createdAt: START, revokedAt: START + 1, shareQuota: false } };
+  await mkdir(rpc, { recursive: true });
+  await writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 3, grants }));
+  assert.equal((await grantsFile(dir)).v, 3);
+  const store = createRpcStore(dir);
+  assert.equal(await store.migrateLegacyAgentGrants(), 2);
+  const after = await grantsFile(dir);
+  assert.equal(after.v, 5);
+  assert.deepEqual(after.grants.one.subject, { kind: 'machine', key: C });
+  assert.equal(after.grants.one.legacyDirect, true);
+  assert.equal(after.grants.two.revokedAt, START + 1);
+  assert.equal(after.grants.two.legacyDirect, undefined);
+  const written = await readRaw(dir, 'grants.json');
+  assert.equal(await store.migrateLegacyAgentGrants(), 0);
+  assert.equal(await readRaw(dir, 'grants.json'), written);
+  // 撤销后 legacyDirect 被删，表自动回落到 v4。
+  const revoked = await store.revokeAgentGrant('one', START + 9);
+  assert.equal(revoked.legacyDirect, undefined);
+  assert.equal(revoked.revokedAt, START + 9);
+  assert.equal((await grantsFile(dir)).v, 4);
+});
+
+test('a table with only revoked v3 rows and a v4 row with stale shareQuota migrates to plain v4: no legacyDirect, no v5', async t => {
+  const { dir, rpc } = await setup(t);
+  const agent = '00000000-0000-4000-8000-0000000000a1';
+  const grants = { gone: { id: 'gone', type: 'agent', holder: { machine: A }, grantee: B, agent, createdAt: START, revokedAt: START + 1 },
+    v4: { id: 'v4', type: 'agent', holder: { machine: A }, subject: { kind: 'machine', key: C }, label: '', agent, createdAt: START, shareQuota: false } };
+  await mkdir(rpc, { recursive: true });
+  await writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 4, grants }));
+  assert.equal(await createRpcStore(dir).migrateLegacyAgentGrants(), 2);
+  const after = await grantsFile(dir);
+  assert.equal(after.v, 4);
+  assert.ok(Object.values(after.grants).every(row => row.legacyDirect === undefined && row.shareQuota === undefined));
+  assert.deepEqual(after.grants.gone.subject, { kind: 'machine', key: B });
+});
+
+test('the table version follows legacyDirect: v5 exactly when a row carries it; a mismatch either way is corrupt; legacyDirect false or on a rootAuthor row is corrupt', async t => {
+  const { dir, rpc } = await setup(t);
+  const agent = '00000000-0000-4000-8000-0000000000a1';
+  const row = more => ({ id: 'r', type: 'agent', holder: { machine: A }, subject: { kind: 'machine', key: C }, label: '', agent, createdAt: START, ...more });
+  await mkdir(rpc, { recursive: true });
+  const put = (v, entry) => writeFile(join(rpc, 'grants.json'), JSON.stringify({ v, grants: { r: entry } }));
+  await put(5, row({ legacyDirect: true }));
+  assert.equal((await createRpcStore(dir).listAgentGrants())[0].legacyDirect, true);
+  await put(4, row());
+  assert.equal((await createRpcStore(dir).listAgentGrants()).length, 1);
+  for (const [v, bad] of [[4, row({ legacyDirect: true })], [5, row()], [5, row({ legacyDirect: false })],
+    [5, row({ subject: { kind: 'rootAuthor', key: C }, legacyDirect: true })], [4, row({ legacyDirect: false })]]) {
+    await put(v, bad);
+    await assert.rejects(createRpcStore(dir).listAgentGrants(), isCorrupt, `${v} ${JSON.stringify(bad)}`);
+  }
+});
+
+test('rolling back by the documented steps works: dropping legacyDirect and setting v to 4 leaves a valid v4 table with the exec grants and the agent rows still readable', async t => {
+  const { dir, rpc } = await setup(t);
+  const agent = '00000000-0000-4000-8000-0000000000a1';
+  const exec = { id: GRANT, holder: { machine: A }, grantee: B, granteePerson: null, target: TARGET, ops: ['exec'], createdAt: START };
+  const migrated = { id: 'm', type: 'agent', holder: { machine: A }, subject: { kind: 'machine', key: C }, label: '', agent, createdAt: START, legacyDirect: true };
+  await mkdir(rpc, { recursive: true });
+  await writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 5, grants: { [GRANT]: exec, m: migrated } }));
+  const file = join(rpc, 'grants.json'), db = JSON.parse(await readFile(file, 'utf8'));
+  for (const entry of Object.values(db.grants)) if (entry.type === 'agent') delete entry.legacyDirect;
+  db.v = 4;
+  await writeFile(file, JSON.stringify(db));
+  const restored = await grantsFile(dir);
+  assert.equal(restored.v, 4);
+  assert.ok(Object.values(restored.grants).every(entry => !('legacyDirect' in entry)), '0.33.0 不认 legacyDirect');
+  const store = createRpcStore(dir);
+  assert.deepEqual((await store.listGrants()).map(entry => entry.id), [GRANT]);
+  assert.deepEqual((await store.listAgentGrants()).map(entry => entry.id), ['m']);
+});

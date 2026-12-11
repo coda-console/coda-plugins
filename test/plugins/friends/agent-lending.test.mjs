@@ -12,9 +12,10 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { readFrames } from '@coda-console/protocol/frames';
 import { AGENT, BRIDGE, BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
+import { createAgentGateway } from '../../../plugins/friends/lib/agent-gateway.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { createHolder } from '../../../plugins/friends/lib/rpc-holder.mjs';
-import { KIND_AGENTS, KIND_AGENT_TARGETS, agentsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
+import { KIND_AGENTS, KIND_AGENT_TARGETS, agentsId, targetId, verifyAgentTargets } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 import { requestOf } from '../../../plugins/friends/lib/request-log.mjs';
 
@@ -691,7 +692,8 @@ test('execution quotas are validated, edited by UUID and persisted beside legacy
   assert.deepEqual(rows.get(metered.grant).quota, next);
   assert.equal(rows.get(metered.grant).label, '改名');
   assert.equal(rows.get(old.grant).quota, undefined);
-  assert.equal((await restarted.store.getAgentGrant(old.grant)).grantee, F1M);
+  const upgraded = await restarted.store.getAgentGrant(old.grant);
+  assert.deepEqual([upgraded.grantee, upgraded.subject, upgraded.label], [undefined, { kind: 'machine', key: F1M }, ''], '重启时历史 v3 单机授权升级为 v4 单机授权');
 });
 
 function sessionClock() {
@@ -1360,23 +1362,23 @@ test('ordinary grants always share the quota: any shareQuota is rejected on gran
   unmark();
 });
 
-test('a historic grant stored with shareQuota false is shared like any ordinary grant, and a real edit drops the stale flag but keeps the quota', async t => {
+test('a historic grant stored with shareQuota false is shared like any ordinary grant, the startup migration drops the stale flag, and an edit keeps the quota', async t => {
   const h = await lentQuota(t);
   const root = { kind: 'rootAuthor', key: F1 };
   const quota = { from: 0, to: 4_102_444_800_000, limit: 0, totalLimit: 4 };
   const plain = await h.self['agents.grant']({ subject: root, agent: AGY }), limited = await h.self['agents.grant']({ subject: root, agent: AGY, quota });
   const ids = [plain.grant, limited.grant];
   const r = await withHistoricFlag(t, h, ids, false);
-  assert.equal((await r.store.getAgentGrant(plain.grant)).shareQuota, false, '库里的历史旗标照读，不报错');
+  assert.equal((await r.store.getAgentGrant(plain.grant)).shareQuota, undefined, '启动迁移清掉库里的历史旗标');
   const offers = new Map((await r.host.coda.list(BRIDGE, { scope: 'local' }))[0].status.offers.map(offer => [offer.grant, offer]));
   assert.equal(offers.get(plain.grant).shareQuota, true);
   assert.equal(targetsOf(r.accord, F1).find(one => one.grant === plain.grant).spec.shareQuota, true);
   const row = (await r.self['agents.list']()).grants.find(one => one.grant === plain.grant);
   assert.equal(row.shareQuota, true);
   assert.equal((await summaryOf(await r.open('quota-summary', { grant: plain.grant }, { caller: { delegatedFriend: { machine: F1M, rootAuthor: F1 } } }))).status, 'ok');
-  // 带 shareQuota 的编辑被拒、不动落盘行；真实编辑才清掉旧字段。
+  // 带 shareQuota 的编辑被拒、不动落盘行（旧旗标已在启动迁移时清掉）；真实编辑后行里仍没有该字段。
   await assert.rejects(r.self['agents.edit']({ grant: plain.grant, shareQuota: true }), { code: 'invalid_input' });
-  assert.equal((await r.store.getAgentGrant(plain.grant)).shareQuota, false);
+  assert.equal((await r.store.getAgentGrant(plain.grant)).shareQuota, undefined);
   await r.self['agents.edit']({ grant: plain.grant, label: '改名' });
   const edited = await r.store.getAgentGrant(plain.grant);
   assert.equal(edited.shareQuota, undefined);
@@ -1757,4 +1759,192 @@ test('an Agent write the entrance cannot route — no bridge of the holder it na
   h.coda.call = async (ref, operation, input) => { if (ref.kind !== BRIDGE) return call(ref, operation, input); throw fail('forbidden', '来访身份没有这份 Agent 授权'); };
   const refused = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, holder: 'mac-a', requestId: 'req-3' }).then(() => null, error => error);
   assert.deepEqual([refused?.code, refused?.routed], ['forbidden', undefined], 'the holder answered it: not marked');
+});
+
+test('a historic v3 grantee-only grant is upgraded at start to a v4 machine grant: joins the v2 catalog with shareQuota, answers quota-summary and gatewayGrant, keeps participants, edit, revoke and machine unbinding working, never widening to the root identity', async t => {
+  const h = await lentQuota(t);
+  const mine = { holder: { machine: MK }, agent: AGY, createdAt: 0 };
+  const v3 = (await h.store.addAgentGrant({ ...mine, grantee: F1M })).entry, v3Other = (await h.store.addAgentGrant({ ...mine, grantee: F2M })).entry;
+  const v3Gone = (await h.store.addAgentGrant({ ...mine, grantee: F3M })).entry;
+  await h.store.revokeAgentGrant(v3Gone.id, 5);
+  assert.equal(v3.subject, undefined);
+  const file = join(h.dir, 'rpc', 'grants.json'), db = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(db.v, 3, '落盘的是纯 v3 文件');
+  db.grants[v3.id].shareQuota = false;
+  await writeFile(file, JSON.stringify(db));
+  h.lending.stop();
+
+  const r = await lentQuota(t, { dir: h.dir });
+  const row = await r.store.getAgentGrant(v3.id);
+  assert.deepEqual([row.grantee, row.shareQuota, row.subject, row.label], [undefined, undefined, { kind: 'machine', key: F1M }, '']);
+  assert.equal((await r.store.getAgentGrant(v3Gone.id)).revokedAt, 5, '已撤的保持已撤');
+  assert.deepEqual((await r.store.getAgentGrant(v3Gone.id)).subject, { kind: 'machine', key: F3M });
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).v, 5, '含活跃 legacyDirect 行的表是 v5');
+  assert.equal((await r.store.getAgentGrant(v3Gone.id)).legacyDirect, undefined, '已撤行不带 legacyDirect');
+  assert.equal((await r.store.getAgentGrant(v3.id)).legacyDirect, true);
+  assert.ok((await r.store.listAgentGrants()).every(one => one.subject.kind === 'machine'), '没有扩大为根身份');
+
+  // v2 目录带 shareQuota 与隔离运行时。
+  await until(() => targetsOf(r.accord, F1M).some(one => one.grant === v3.id), '升级后的 v2 目录');
+  const spec = targetsOf(r.accord, F1M).find(one => one.grant === v3.id).spec;
+  assert.equal(spec.shareQuota, true);
+  assert.ok(spec.isolatedRuntime);
+  assert.equal(targetsOf(r.accord, F1M).find(one => one.grant === v3.id).label, '');
+  assert.equal(targetsOf(r.accord, F3M).length, 0, '已撤的不进目录');
+  // quota-summary 与 gatewayGrant。
+  assert.equal((await summaryOf(await r.open('quota-summary', { grant: v3.id }, { machine: F1M }))).status, 'ok');
+  await assert.rejects(r.open('quota-summary', { grant: v3.id }, { machine: F2M }), forbidden);
+  const route = (machine = F1M) => r.lending.gatewayRoute({ stream: 'runtime-out', caller: { friend: { machine } },
+    input: { target: targetId(MK, `${v3.id}\0${FORGED}`), participant: PARTICIPANT, connection: CONNECTION } });
+  assert.equal((await route()).runtime.id, FORGED, 'gatewayGrant 鉴权通过');
+  assert.equal(await route(F2M), null);
+  // 参与者绑定续接：目标是原生运行时 UUID（与 gatewayRoute 一致），上面的 route 已绑定，再核对仍续接。
+  const caller = { friend: { machine: F1M } }, participant = PARTICIPANT;
+  assert.equal(await r.store.checkAgentParticipant({ grant: v3.id, target: FORGED, participant, caller, create: false }), true);
+  assert.equal(await r.store.checkAgentParticipant({ grant: v3.id, target: FORGED, participant, caller: { friend: { machine: F2M } }, create: false }), false);
+  // execution-grant：已绑定参与者与 legacyMachine 路径对升级后的单机授权都放行。
+  const exec = more => r.host.call({ kind: BRIDGE, id: r.bridge.id }, 'execution-grant', { target: FORGED, participant, authorizationId: null, ...more },
+    { caller: { machine: TEST_OWNER, plugin: 'antigravity' } });
+  const bound = await exec();
+  assert.equal(bound?.id, v3.id);
+  assert.deepEqual(bound.subject, { kind: 'machine', key: F1M });
+  const fresh = await exec({ participant: '55555555-5555-4555-8555-555555555555', legacyMachine: F1M });
+  assert.equal(fresh?.id, v3.id, 'legacyMachine 路径');
+  assert.equal((await exec({ participant: '66666666-6666-4666-8666-666666666666', legacyMachine: F2M }))?.id, v3Other.id, '别的机器只拿到它自己的授权');
+  assert.equal(await exec({ participant: '77777777-7777-4777-8777-777777777777', legacyMachine: F3M }), null, '已撤的授权不放行');
+  // 借入侧：lender 发出的 v2 目录经借入网关验证，目标带 shareQuota: true。
+  const published = r.accord.records.find(record => record.kind === KIND_AGENT_TARGETS && record.audience[0] === F1M);
+  const SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
+  assert.equal(verifyAgentTargets({ ...published, local: false }, { self: F1M, peer: MK }).ok, true);
+  const borrower = createAgentGateway({ get: async () => ({ spec: { author: F1M }, status: { certificate: null,
+      friends: [{ node: 'node:f', mode: 'node', scope: SCOPE, author: MK, bound: true, machine: MK, certified: false }] } }),
+    put: async () => ({ id: 'gw', owner: 'o' }), handle: async () => ({ dispose() {} }), protocols: { register: () => ({ dispose() {} }) },
+    error: (code, message) => Object.assign(new Error(message), { code }) },
+  { pages: async ({ kind }) => ({ records: kind === KIND_AGENT_TARGETS ? [{ ...published, local: false }] : [] }), pollMs: 1000, log: () => {},
+    timers: { setInterval: () => 1, clearInterval() {} } });
+  t.after(() => borrower.stop());
+  await borrower.start();
+  assert.deepEqual(borrower.targets().filter(one => one.grant === v3.id).map(one => one.shareQuota), [true], '借入侧拿到 shareQuota: true');
+  // 编辑、撤销。
+  assert.equal((await r.self['agents.edit']({ grant: v3.id, label: '旧机器' })).target, targetId(MK, v3.id));
+  assert.deepEqual((await r.store.getAgentGrant(v3.id)).subject, { kind: 'machine', key: F1M });
+  await r.self['agents.revoke']({ grant: v3Other.id });
+  assert.notEqual((await r.store.getAgentGrant(v3Other.id)).revokedAt, undefined);
+  // 解绑好友机器：已迁移的 v3 单机授权自动撤销，目录撤回。
+  await r.accord.setFriends(FRIENDS.filter(friend => friend.node !== 'n1'));
+  await until(async () => (await r.store.getAgentGrant(v3.id)).revokedAt !== undefined && targetsOf(r.accord, F1M).length === 0, '解绑机器后自动撤销并撤回目录');
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).v, 4, '旧单机授权都撤完后表回落到 v4');
+  // 二次启动不再重写（撤销已落盘，迁移不会改它）。
+  r.lending.stop();
+  const before = await readFile(file, 'utf8');
+  const again = await lentQuota(t, { dir: h.dir });
+  assert.equal(await readFile(file, 'utf8'), before);
+  assert.equal((await again.store.getAgentGrant(v3.id)).label, '旧机器');
+  assert.notEqual((await again.store.getAgentGrant(v3.id)).revokedAt, undefined);
+});
+
+// 借入侧网关：只看 `kinds` 里那几种目录（只读 v1 的旧端、或 v2 + v1 的新端）。
+function borrowerOf(t, records, kinds) {
+  const SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
+  const gateway = createAgentGateway({ get: async () => ({ spec: { author: F1M }, status: { certificate: null,
+      friends: [{ node: 'node:f', mode: 'node', scope: SCOPE, author: MK, bound: true, machine: MK, certified: false }] } }),
+    put: async () => ({ id: 'gw', owner: 'o' }), handle: async () => ({ dispose() {} }), protocols: { register: () => ({ dispose() {} }) },
+    error: (code, message) => Object.assign(new Error(message), { code }) },
+  { pages: async ({ kind }) => ({ records: kinds.includes(kind) ? records.filter(one => one.kind === kind && one.audience[0] === F1M).map(one => ({ ...one, local: false })) : [] }),
+    pollMs: 1000, log: () => {}, timers: { setInterval: () => 1, clearInterval() {} } });
+  t.after(() => gateway.stop());
+  return gateway;
+}
+
+test('after the upgrade a runtime-result recheck of a pre-upgrade direct execution passes without writing a binding, and execution-grant honours its authorization id; every unbound or foreign case stays refused', async t => {
+  const h = await lentQuota(t);
+  const mine = { holder: { machine: MK }, agent: AGY, createdAt: 0 };
+  const v3 = (await h.store.addAgentGrant({ ...mine, grantee: F1M })).entry, v3Gone = (await h.store.addAgentGrant({ ...mine, grantee: F3M })).entry;
+  await h.store.revokeAgentGrant(v3Gone.id, 5);
+  h.lending.stop();
+  const r = await lentQuota(t, { dir: h.dir });
+  const PRE = '88888888-8888-4888-8888-888888888888', OTHER = '99999999-9999-4999-8999-999999999999';
+  const route = (grant, { machine = F1M, rootAuthor, participant = PRE, stream = 'runtime-result' } = {}) => r.lending.gatewayRoute({ stream,
+    caller: { friend: { machine, ...(rootAuthor ? { rootAuthor } : {}) } }, input: { target: targetId(MK, `${grant}\0${FORGED}`), participant, executionId: 'e1' } });
+  const participantsFile = join(r.dir, 'rpc', 'agent-participants.json');
+  const bindings = async () => Object.keys(JSON.parse(await readFile(participantsFile, 'utf8').catch(() => '{"entries":{}}')).entries);
+  const exec = more => r.host.call({ kind: BRIDGE, id: r.bridge.id }, 'execution-grant', { target: FORGED, participant: PRE, authorizationId: null, ...more },
+    { caller: { machine: TEST_OWNER, plugin: 'antigravity' } });
+
+  assert.equal((await route(v3.id))?.runtime.id, FORGED, '无绑定的 runtime-result 回查通过');
+  assert.deepEqual(await bindings(), [], '只读回查不写绑定');
+  assert.equal((await exec({ authorizationId: v3.id }))?.id, v3.id, '带原授权号的执行授权放行');
+  assert.equal(await exec({ authorizationId: null }), null, '新开轮（无授权号、无 legacyMachine）不放行');
+  assert.equal(await exec({ authorizationId: v3Gone.id }), null, '已撤单机授权不放行');
+  assert.equal(await route(v3.id, { machine: F2M }), null, '错机器');
+  assert.equal(await route(v3.id, { stream: 'runtime-out' }) !== null, true, '开流照常绑定');
+  assert.equal((await bindings()).length, 1);
+  // 未绑定的根身份授权：既不过回查，也不过执行授权。
+  const root = await r.self['agents.grant']({ subject: { kind: 'rootAuthor', key: F1 }, agent: AGY });
+  assert.equal(await route(root.grant, { rootAuthor: F1, participant: OTHER }), null);
+  assert.equal(await exec({ participant: OTHER, authorizationId: root.grant }), null);
+  // 绑在另一份授权上的参与者，不能回查别的授权。
+  const second = (await r.store.addAgentGrant({ ...mine, subject: { kind: 'machine', key: F1M }, label: '' })).entry;
+  assert.notEqual(await route(second.id, { participant: OTHER, stream: 'runtime-out' }), null);
+  assert.equal(await route(v3.id, { participant: OTHER }), null);
+});
+
+test('the v1 catalog of a pre-upgrade machine grant keeps the same isolated target before and after the upgrade, so a v1-only borrower resolves the same target and a v2+v1 borrower lists it once with shareQuota', async t => {
+  const h = await lentQuota(t);
+  const { entry: v3 } = await h.store.addAgentGrant({ holder: { machine: MK }, agent: AGY, createdAt: 0, grantee: F1M });
+  h.tick();
+  const v1Of = accord => accord.records.find(record => record.kind === KIND_AGENTS && record.audience[0] === F1M);
+  await until(() => v1Of(h.accord)?.body.agents.some(one => one.grant === v3.id), '升级前的 v1 目录');
+  assert.equal(v1Of(h.accord).body.agents[0].spec.isolatedRuntime.target, FORGED);
+  const before = borrowerOf(t, h.accord.records, [KIND_AGENTS]);
+  await before.start();
+  const beforeIds = before.targets().map(one => one.targetId);
+  assert.deepEqual(beforeIds, [targetId(MK, `${v3.id}\0${FORGED}`)]);
+  h.lending.stop();
+
+  const r = await lentQuota(t, { dir: h.dir });
+  await until(() => targetsOf(r.accord, F1M).some(one => one.grant === v3.id) && v1Of(r.accord)?.body.agents.some(one => one.grant === v3.id), '升级后的 v1 与 v2 目录');
+  assert.equal(v1Of(r.accord).body.agents.find(one => one.grant === v3.id).spec.isolatedRuntime.target, FORGED, '升级后 v1 仍带原隔离目标');
+  const after = borrowerOf(t, r.accord.records, [KIND_AGENTS]);
+  await after.start();
+  assert.deepEqual(after.targets().map(one => one.targetId), beforeIds, '只读 v1 的旧端解析出同一目标');
+  const both = borrowerOf(t, r.accord.records, [KIND_AGENT_TARGETS, KIND_AGENTS]);
+  await both.start();
+  assert.deepEqual(both.targets().map(one => [one.targetId, one.shareQuota]), [[beforeIds[0], true]], 'v2 优先、按目标去重');
+});
+
+test('a migrated v3 grant A and an explicit v4 machine grant B for the same machine and agent never cross: only A shows the isolated target in the v1 catalog, direct first turns bill A even when B is stored first, and the v2 gateway bills each its own', async t => {
+  const h = await lentQuota(t);
+  const mine = { holder: { machine: MK }, agent: AGY, createdAt: 0 };
+  const B = (await h.store.addAgentGrant({ ...mine, subject: { kind: 'machine', key: F1M }, label: 'B' })).entry;
+  const A = (await h.store.addAgentGrant({ ...mine, grantee: F1M })).entry;
+  assert.deepEqual((await h.store.listAgentGrants()).map(one => one.id), [B.id, A.id], 'B 先于 A 落盘');
+  h.lending.stop();
+  const r = await lentQuota(t, { dir: h.dir });
+  assert.deepEqual([(await r.store.getAgentGrant(A.id)).legacyDirect, (await r.store.getAgentGrant(B.id)).legacyDirect], [true, undefined]);
+  const v1Of = accord => accord.records.find(record => record.kind === KIND_AGENTS && record.audience[0] === F1M);
+  await until(() => v1Of(r.accord)?.body.agents.some(one => one.grant === A.id) && targetsOf(r.accord, F1M).length === 2, 'v1 与 v2 目录');
+  const v1 = new Map(v1Of(r.accord).body.agents.map(one => [one.grant, one.spec]));
+  assert.equal(v1.get(A.id).isolatedRuntime.target, FORGED);
+  assert.equal(v1.get(B.id)?.isolatedRuntime, undefined, 'B 不在 v1 暴露直连隔离目标');
+  // 旧借入端只读 v1：只解析到 A。
+  const old = borrowerOf(t, r.accord.records, [KIND_AGENTS]);
+  await old.start();
+  assert.deepEqual(old.targets().map(one => one.targetId), [targetId(MK, `${A.id}\0${FORGED}`)]);
+  // 新借入端：A 与 B 两个目标，都带 shareQuota。
+  const fresh = borrowerOf(t, r.accord.records, [KIND_AGENT_TARGETS, KIND_AGENTS]);
+  await fresh.start();
+  assert.deepEqual(fresh.targets().map(one => [one.grant, one.shareQuota]).sort(), [[A.id, true], [B.id, true]].sort());
+  // 直连首次开轮（无授权号）命中 A。
+  const exec = more => r.host.call({ kind: BRIDGE, id: r.bridge.id }, 'execution-grant', { target: FORGED, participant: PARTICIPANT, authorizationId: null, ...more },
+    { caller: { machine: TEST_OWNER, plugin: 'antigravity' } });
+  assert.equal((await exec({ legacyMachine: F1M, participant: '55555555-5555-4555-8555-555555555555' }))?.id, A.id);
+  // 经 v2 网关各自开流后，各自的执行授权不串账。
+  const PB = '66666666-6666-4666-8666-666666666666', PA = '77777777-7777-4777-8777-777777777777';
+  const open = (grant, participant) => r.lending.gatewayRoute({ stream: 'runtime-out', caller: { friend: { machine: F1M } },
+    input: { target: targetId(MK, `${grant}\0${FORGED}`), participant, connection: CONNECTION } });
+  assert.notEqual(await open(B.id, PB), null);
+  assert.notEqual(await open(A.id, PA), null);
+  assert.equal((await exec({ participant: PB }))?.id, B.id);
+  assert.equal((await exec({ participant: PA }))?.id, A.id);
 });

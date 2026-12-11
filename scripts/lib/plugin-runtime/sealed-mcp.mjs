@@ -1,0 +1,66 @@
+import { randomBytes } from 'node:crypto';
+import { crc32, deflateSync } from 'node:zlib';
+import { json, loopback, readJson } from './sealed-http.mjs';
+
+const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
+function chunk(name, data = Buffer.alloc(0)) {
+  const body = Buffer.concat([Buffer.from(name), data]), header = Buffer.alloc(4), footer = Buffer.alloc(4);
+  header.writeUInt32BE(data.length);
+  footer.writeUInt32BE(crc32(body));
+  return Buffer.concat([header, body, footer]);
+}
+
+function png(size) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size);
+  header.writeUInt32BE(size, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const width = size * 3 + 1, pixels = randomBytes(width * size);
+  for (let row = 0; row < size; row++) pixels[row * width] = 0;
+  return Buffer.concat([PNG_SIGNATURE, chunk('IHDR', header), chunk('IDAT', deflateSync(pixels)), chunk('IEND')]).toString('base64');
+}
+
+export const textBlock = text => ({ type: 'text', text });
+export const imageBlock = data => ({ type: 'image', mimeType: 'image/png', data });
+
+const spec = (name, description, key) => ({
+  name, description, inputSchema: { type: 'object', properties: { [key]: { type: 'string' } }, required: [key] },
+});
+export const original = [spec('tool_a', 'Return fixture images', 'key'), spec('tool_b', 'Return a fixture error', 'key')];
+export const revised = [spec('tool_b', 'Revised fixture error', 'changed'), spec('tool_c', 'New fixture tool', 'key')];
+export const named = spec('named_probe', 'Named fixture service', 'key');
+export const services = ['workspace', 'coda-fixture'];
+
+export async function mcpFixture({ packaged }) {
+  const calls = [], forbidden = [];
+  const images = { prompt: png(96), small: png(1), large: png(96) };
+  const success = { content: [textBlock('sealed fixture success'), imageBlock(images.small), imageBlock(images.large)] };
+  const failure = { isError: true, content: [textBlock('sealed fixture error')] };
+  let tools = original;
+  const toolName = (server, name) => server === 'workspace' && !packaged ? 'workspace__' + name : name;
+  const server = await loopback(async (req, res, path) => {
+    const route = path.replace(/\/$/, '');
+    if (route === '/mcp' && req.method === 'GET') return json(res, services);
+    const name = route === '/mcp' ? 'workspace' : /^\/mcp\/([\w-]+)$/.exec(route)?.[1].replaceAll('_', '-');
+    if (!services.includes(name) || req.method !== 'POST') return res.writeHead(405).end();
+    const { id, method, params } = await readJson(req);
+    const reply = result => json(res, { jsonrpc: '2.0', id, result });
+    if (/^(resources|prompts)\//.test(method)) forbidden.push(`${name} ${method}`);
+    if (id === undefined) return res.writeHead(202).end();
+    if (method === 'initialize') return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} },
+      serverInfo: { name, version: '1' } });
+    if (method === 'ping') return reply({});
+    if (method === 'tools/list') return reply({ tools: (name === 'workspace' ? tools : [named])
+      .map(tool => ({ ...tool, name: toolName(name, tool.name) })) });
+    if (method === 'tools/call') {
+      const tool = params.name.replace(/^workspace__/, '');
+      calls.push({ server: name, tool, args: params.arguments });
+      if (name === 'workspace' && tools.some(spec => spec.name === tool)) return reply(tool === 'tool_a' ? success : failure);
+      if (name === 'coda-fixture' && tool === named.name) return reply({ content: [textBlock('named fixture')] });
+      return reply({ isError: true, content: [textBlock('Tool is no longer available')] });
+    }
+    return json(res, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Only MCP tools are available' } });
+  });
+  return { ...server, images, success, failure, calls, forbidden, url: server.url + '/mcp', revise() { tools = revised; } };
+}

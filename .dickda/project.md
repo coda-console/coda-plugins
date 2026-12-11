@@ -10,7 +10,7 @@ npm ci && node scripts/install-plugins.mjs      # 根依赖与各插件自己的
 node scripts/check-plugins.mjs                  # 全部插件的清单与工作流静态校验
 node scripts/check-versions.mjs origin/main     # 改动过的插件都升了版本
 coda plugin check plugins/memory                # Coda 宿主收不收这个插件（清单、来源）
-coda plugin check plugins/memory --module       # 再加载模块，核对它登记的操作与清单一致
+node scripts/check-plugin-runtime.mjs plugins/memory --module # 再加载模块，核对它登记的操作与清单一致
 dickda lint                                     # L2：.dickda/lints/*.mjs，毫秒级
 node .dickda/lints/memory-architecture.mjs --self-test [--verbose]   # 规则自检：种入违规，逐条确认被对应的规则抓到
 ```
@@ -27,7 +27,7 @@ node --import ./test/coda-view-loader.mjs --test 'test/plugins/memory/*.test.mjs
 npm test
 node scripts/check-plugins.mjs
 node scripts/check-versions.mjs origin/main
-coda plugin check plugins/memory && coda plugin check plugins/memory --module
+coda plugin check plugins/memory && node scripts/check-plugin-runtime.mjs plugins/memory --module
 for i in $(seq 25); do node --test test/plugins/memory/service.test.mjs || exit 1; done   # 并发用例连续 25 次
 ```
 

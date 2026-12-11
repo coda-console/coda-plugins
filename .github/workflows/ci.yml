@@ -26,8 +26,10 @@ jobs:
       - run: npm ci
       - name: 插件的 npm 依赖（照 Coda 装版本目录的样子，在各插件目录里 npm ci）
         run: node scripts/install-plugins.mjs
-      - name: 检查包与插件的测试
+      # 开发期试跑用 node scripts/check-plugin-runtime.mjs <插件目录> [--module] [--resources] [--agent] [--live] [--sealed]。
+      # --sealed 的假对端与真实 Codex 双入口随 npm test 运行，--live 手动运行。
+      - name: 检查包与插件的测试（含 Agent 净室门禁）
         timeout-minutes: 15
         run: npm test
-      - name: 插件：静态校验清单与工作流（完整校验在 Coda 宿主用 coda plugin check；入口用假的对端跑过的在 npm test 里）
+      - name: 插件：静态校验清单与工作流（宿主只读预检用 coda plugin check）
         run: node scripts/check-plugins.mjs

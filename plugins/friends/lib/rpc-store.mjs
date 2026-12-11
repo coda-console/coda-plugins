@@ -1,7 +1,11 @@
 // 好友签名网关的本机状态在插件状态目录的 `rpc/` 下。
 //   grants.json    授权表（持有方）：本机授权行是权威，撤权先落盘。授权行的 `restrict` 是授权的范围（仅限目录），没有就是整台机器。
 //                  表里有任何一行带 `restrict` 时文件的 `v` 是 2，否则是 1：旧版读到 v2 的表按「损坏」停止准入，不会把仅限目录的授权当整台机器放行。
-//                  Agent 类旧行用 `grantee` 表示受授机器（v3），新行用 `subject` 与 `label`（v4）。同一张 v4 表可保留旧行。
+//                  版本：v1 无 restrict；v2 有 restrict；v3 含 Agent 行（旧行用 `grantee` 表示受授机器）；v4 含带 `subject` 与 `label` 的 Agent 行（同一张 v4 表可保留旧行）；
+//                  v5 表示有行带 `legacyDirect: true`。旧版读到更高版本按「损坏」停止准入，所以只在确有这种行时才升到 v5，撤完后自动回落到 v4。
+//                  启动时 migrateLegacyAgentGrants 把带 UUID `agent` 的 v3 单机行升级为 v4（`subject: { kind: 'machine', key: grantee }`、`label: ''`，保持单机范围，绝不扩大为 rootAuthor）；
+//                  其中未撤销的记 `legacyDirect: true` 保留原 v1 直连身份（直连开新轮与 v1 目录的隔离目标都认它；显式 v4 单机行、rootAuthor 行与已撤销的行不带，撤销时也会删掉它）。
+//                  同时清掉所有 Agent 行里历史残留的 `shareQuota`；非 UUID `agent` 的极老行保持原样（v4 行要求 UUID），只清残留的 `shareQuota`。无变化不写盘，幂等。
 //                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
 //                  写操作带了请求号（requestId）的，`requests` 一项记下请求号、操作、参数指纹与结果（lib/request-log.mjs），与授权行同一次原子写入；旧版读到它不认，写回时丢掉。
 //   agent-participants.json  隔离会话的参与者映射。v2 增加经委托的参与者与授权的绑定，保留至撤权后供续接和回查时核对。
@@ -63,8 +67,9 @@ export const agentQuotaOk = quota => hasKeys(quota, ['from', 'to', 'limit'], ['t
 const agentFieldsOk = entry => {
   const base = ['type', 'holder', 'agent', 'createdAt'], optionalKeys = ['id', 'revokedAt', 'friendMcp', 'shareQuota'];
   return (hasKeys(entry, [...base, 'grantee'], optionalKeys) && isAuthor(entry.grantee) && isText(entry.agent)
-    || hasKeys(entry, [...base, 'subject', 'label'], [...optionalKeys, 'quota']) && agentSubjectOk(entry.subject)
-      && agentLabelOk(entry.label) && isUuid(entry.agent) && optional(entry.quota, agentQuotaOk))
+    || hasKeys(entry, [...base, 'subject', 'label'], [...optionalKeys, 'quota', 'legacyDirect']) && agentSubjectOk(entry.subject)
+      && agentLabelOk(entry.label) && isUuid(entry.agent) && optional(entry.quota, agentQuotaOk)
+      && optional(entry.legacyDirect, value => value === true && entry.subject.kind === 'machine'))
     && optional(entry.friendMcp, value => value === true) && optional(entry.shareQuota, isFlag) && hasKeys(entry.holder, ['machine']) && isAuthor(entry.holder.machine)
     && isTime(entry.createdAt) && optional(entry.revokedAt, isTime);
 };
@@ -106,7 +111,8 @@ const TABLES = {
   grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id, requests: true,
     version: entries => {
       const rows = Object.values(entries);
-      return rows.some(entry => isAgentRow(entry) && Object.hasOwn(entry, 'subject')) ? 4
+      return rows.some(entry => isAgentRow(entry) && entry.legacyDirect === true) ? 5
+        : rows.some(entry => isAgentRow(entry) && Object.hasOwn(entry, 'subject')) ? 4
         : rows.some(isAgentRow) ? 3 : rows.some(entry => entry?.restrict !== undefined) ? 2 : 1;
     } },
   inflight: { file: 'inflight.json', field: 'entries', ok: inflightOk, keyOf: entry => inflightKey(entry.caller, entry.request) },
@@ -388,6 +394,25 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     if (grants[entry.id]) throw invalid(`授权号 ${entry.id} 已存在`);
     return answer(true, entry);
   };
+  // 历史 v3 单机行升级为 v4 并清残留的 shareQuota；只在确有变化时写盘。给升级了的行数。
+  const migrateLegacyAgentGrants = () => serial(async () => {
+    const grants = await load('grants');
+    let changed = 0;
+    for (const [id, row] of Object.entries(grants)) {
+      if (!isAgentRow(row)) continue;
+      const { grantee, shareQuota: legacyShare, ...rest } = row;
+      if (row.subject === undefined && isAuthor(grantee) && isUuid(row.agent)) {
+        // 已撤销的不再进目录也不参与准入，只升成标准 v4 行，免得没有活跃旧授权的机器被迫升到 v5。
+        grants[id] = { ...rest, subject: { kind: 'machine', key: grantee }, label: '', ...(row.revokedAt === undefined ? { legacyDirect: true } : {}) };
+        changed++;
+      } else if (legacyShare !== undefined) {
+        grants[id] = row.subject === undefined ? { ...rest, grantee } : rest;
+        changed++;
+      }
+    }
+    if (changed) await save('grants', grants);
+    return changed;
+  });
   // 改、撤一条 Agent 授权：给了 `options`（`{ request, respond, pending }`，处理函数这样调）就给 `{ replayed, entry, outcome, record }`，否则给那一行；没有这条（改的是已撤的）给 null。
   // 同号已有记录（完成的或意图）的是 `replayed: true`，`record` 是那条记录。
   const editAgentGrant = (id, { label, quota }, options) => serial(async () => {
@@ -414,7 +439,11 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     if (!isAgentRow(entry)) return null;
     let outcome;
     if (entry.revokedAt === undefined || request) {
-      if (entry.revokedAt === undefined) grants[id] = { ...entry, revokedAt: at };
+      if (entry.revokedAt === undefined) {
+        // 已撤行不再需要 legacyDirect；旧单机授权全撤完后表自动回落到 v4，可直接回退 0.33.0。
+        const { legacyDirect, ...rest } = entry;
+        grants[id] = { ...rest, revokedAt: at };
+      }
       if (request) outcome = memo(request, grants[id], respond, pending);
       await save('grants', grants);
     }
@@ -434,7 +463,8 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   });
   // Core 校验的凭证固定原 participant UUID。保留它的授权归属，以免经另一份授予续接或回查。
   // 首次连接选定隔离目录的身份，后续同根连接复用，包含升级前以好友机器钥匙定位的目录。
-  const checkAgentParticipant = ({ grant, target, participant, caller, create }) => serial(async () => {
+  // `allowUnbound`：只读回查（runtime-result）时，单机授权的参与者还没有委托绑定（升级前直连执行）也算续接，不写映射。
+  const checkAgentParticipant = ({ grant, target, participant, caller, create, allowUnbound = false }) => serial(async () => {
     const row = (await load('grants'))[grant] ?? extraAgentGrant(grant);
     if (!isAgentRow(row) || row.revokedAt !== undefined || !matchesAgentSubject(row, caller)) return false;
     const entries = await load('participants'), entry = { grant, target, participant, delegated: true }, key = participantKey(entry);
@@ -443,6 +473,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       entries[key] = { ...entry, isolation: { machine, ...(rootAuthor ? { rootAuthor } : {}) } };
       await save('participants', entries);
     }
+    if (!entries[key] && allowUnbound && agentSubject(row).kind === 'machine') return true;
     return entries[key]?.grant === grant;
   });
   const agentExecutionGrant = ({ target, participant, authorizationId, agent, holder, legacyMachine }) => serial(async () => {
@@ -455,11 +486,15 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       return valid(row) && (authorizationId === null || authorizationId === row.id) ? { row, isolation: bound.isolation } : null;
     }
     // 旧定向目录直达运行时，没有参与者映射。只用未设额度的机器授权开新轮；已有执行复查原授权。
-    if (!legacyMachine) return null;
+    if (!legacyMachine) {
+      // 升级前直连执行的回查：Core 带着原执行的授权号，只放行仍有效的单机授权；authorizationId 为空（新开轮）绝不放行。
+      const row = authorizationId === null ? null : grants[authorizationId];
+      return valid(row) && row.kind !== 'packet' && agentSubject(row).kind === 'machine' ? { row } : null;
+    }
     const candidates = (authorizationId === null ? Object.values(grants) : [grants[authorizationId]])
       .filter(row => valid(row) && (authorizationId !== null || !row.quota)
         && agentSubject(row).kind === 'machine' && agentSubject(row).key === legacyMachine);
-    const row = candidates.find(row => !row.subject) ?? candidates[0];
+    const row = candidates.find(row => !row.subject || row.legacyDirect === true) ?? candidates[0];
     return row ? { row } : null;
   });
   const listAgentParticipants = grant => serial(async () => Object.values(await load('participants')).filter(entry => entry.grant === grant));
@@ -806,7 +841,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     bindAgentParticipant, checkAgentParticipant, listAgentParticipants, removeAgentParticipant,
     listAgentGrants: () => serial(async () => Object.values(await load('grants')).filter(isAgentRow)),
     getAgentGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return isAgentRow(entry) ? entry : null; }),
-    addAgentGrant, revokeAgentGrant, editAgentGrant, agentExecutionGrant,
+    addAgentGrant, revokeAgentGrant, editAgentGrant, migrateLegacyAgentGrants, agentExecutionGrant,
     admit, get, cancel, markSubmitted, finish, markLogged, markSigned, markRetracted, purge, quota, readClock, writeClock,
     listInflight: () => serial(async () => Object.values(await load('inflight'))),
     listOutgoing: () => serial(async () => Object.values(await load('outgoing'))),
