@@ -38,3 +38,7 @@ export const lendingUsageOf = (machine, { author, sourceId, rows, legacy = [], m
 export const mirrorLending = (machine, author, sourceId, rows, { version = 1, month = '2026-11', part = '', body = lendingBodyOf(rows, {}) } = {}) =>
   mirrorOf(machine, { author, kind: LENDING_KIND, id: `${sourceId}/${month}${part}`, version, body });
 export const lendingOf = (machine, body) => entry(machine, { record: 'lending', body });
+
+// 提供机本地的 coda/resource-usage 回执（消费方根签，目录里去掉了 audience）与本机插件的显示名。
+export const resourceUsageOf = (machine, record) => entry(machine, { record: 'resource-usage', ...record });
+export const pluginsOf = (machine, names) => entry(machine, { record: 'plugins', names });

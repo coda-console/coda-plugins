@@ -13,14 +13,17 @@
 //   与用量一起放进本机记录，分享开着时经好友网关发布给好友（慈善榜与乞讨榜的数据）；读不到（没有这组权限、没装好友插件）就不写、不发假的 0，也不影响用量与榜单；
 //   借用的 `lending` 记录写不进去时去掉它们再写一次，不挡住用量与榜单；
 // - 价格：每天分别刷新 LiteLLM 和 Models.dev（失败各自留上次成功结果），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
+// - 消费方根签的通用资源消耗记录（`coda/resource-usage`）：提供机（coda/usage@1 的 `receipts`，老后端没有就当空）的本地回执与好友网关镜像的同类记录一起放进目录（只读，不进 SHARED_KINDS，不发布、不撤回），
+//   页面按 (作者, kind, id) 去重后并进消耗榜；应用名（回执里的 app）经可选的 coda/plugin@1 读本机插件的显示名；
+// - 没有好友网关时本机根身份确认不了：带 person 的桶（访客与他人的未签用量）不算机主自用。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
-  DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
-  fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
+  DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, RESOURCE_USAGE_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
+  fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource, unsignedBuckets,
 } from './lib/usage.mjs';
 import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
@@ -29,6 +32,7 @@ const USAGE = { kind: 'coda/usage@1', id: 'local' };
 const SOCIAL = 'friends/social@1';
 const SAME = ['magpie/models@1', 'model-router/models@1'];   // 排前面的先套：同一个服务（不该发生）出现在两路里时先到者生效
 const MACHINE = 'coda/machine@1';
+const PLUGIN = 'coda/plugin@1';
 export const SYNC_INTERVAL_MS = 10 * 60_000;
 export const FIRST_SYNC_DELAY_MS = 5_000;
 export const CURVE_INTERVAL_MS = 60_000;
@@ -40,12 +44,18 @@ export const PRICE_RULES = 3;
 const CURVE_HOURS = 48;
 // 目录里一条记录不超过 64 KiB（含持有方、ID 等外壳）；replace 一条超限整份都写不进去，所以镜像来的记录按 spec 的序列化大小留足余量。
 const MAX_RECORD_BYTES = 62 * 1024;
+const MAX_RESOURCE_RECORD_BYTES = 63 * 1024;   // coda/resource-usage 带 audience，给它多留 1 KiB；仍在目录 64 KiB 之内
 const SAME_TIMEOUT_MS = 10_000;   // 每一路各自的期限；Magpie 插件自己 8 秒读不完就交空映射
 const ARCHIVE_DAYS = 32;   // 归档从 32 天前所在的月初起，盖住「近 30 天」
 const MAX_PAGES = 50;
 const MAX_EXECUTION_PAGES = 4000;   // 借用执行记录一页 50 条，最多读二十万条；再多就标没读全
 const SOURCE_ID = /^[^\s/]{1,100}$/;
 const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, LENDING_SYNC_KIND];
+// 从好友网关只读镜像的 kind：多出消费方签的 `coda/resource-usage`。它绝不进 SHARED_KINDS：那份清单决定本机发布与撤回什么，关掉分享不能撤别人（含访客）签的记录。
+const MIRROR_KINDS = [...SHARED_KINDS, RESOURCE_USAGE_KIND];
+const RECEIPT_PAGE = 100;
+const NO_CAPABILITY = new Set(['not_found', 'forbidden']);   // 老后端、没权限：当作没有
+const receiptKey = receipt => createHash('sha256').update(JSON.stringify([receipt.author, receipt.kind, receipt.id])).digest('hex');
 const lendingKey = id => `${LENDING_SYNC_KIND}\0${id}`;
 const message = e => String(e?.message ?? e).slice(0, 200);
 // 找不到网关的几种错：没装、没权限、服务还没就绪。
@@ -141,6 +151,11 @@ class Board {
     this.lendingState = null;      // 最近一次 refreshLending 的结果：'fresh' 读到了、'unavailable' 明确没有这组能力、'stale' 瞬时没读到
     this.lending = [];           // 这台的借用记录体（lib/lending.mjs 的 lendingParts）；没有借用或读不到是空的
     this.lendingFresh = null;    // 最近一次 refreshLending 读到的、要发给好友的借用汇总 `{ 月块键: 记录体 }`；没读成是 null
+    this.receipts = [];          // 本机提供机投影来的已签 coda/resource-usage 回执（coda/usage@1 的 receipts），去掉 audience 后的 `{ author, kind, id, version, sig, body }`
+    this.receiptsIncomplete = false;   // 本机回执上次没读全、沿用着旧快照
+    this.mirrorCut = new Set();        // 镜像里 coda/resource-usage 被截断、沿用着旧快照的作者
+    this.receiptSeq = null;      // 最近一次看到的提供机状态里的 receiptSeq：变了才重读回执
+    this.pluginNames = {};       // 本机已安装插件的 `{ [插件 ID]: 显示名 }`，给页面把回执里的 app 换成名字
   }
 
   // 本机的来源 ID：记录 ID 里带它，同一作者的多台设备靠它分开。`source.json` 是 `{ source: 'machine' | 'random', sourceId, legacy }`，
@@ -269,7 +284,9 @@ class Board {
     try {
       for (const { spec } of await this.coda.list(KIND, { scope: 'local' })) {
         if (spec.record === 'usage') this.local.set(`${spec.kind}\0${spec.id}`, spec);
-        else if (spec.record === 'mirror' && SHARED_KINDS.includes(spec.kind)) this.mirror.set(`${spec.author}\0${spec.kind}`, [...this.mirror.get(`${spec.author}\0${spec.kind}`) ?? [], spec]);
+        else if (spec.record === 'resource-usage') { if (isPublicAudience(spec.audience)) this.receipts.push(spec); }   // 没有受众（旧缓存）或不是公开的，恢复时就丢掉
+        else if (spec.record === 'plugins') this.pluginNames = spec.names;
+        else if (spec.record === 'mirror' && MIRROR_KINDS.includes(spec.kind) && (spec.kind !== RESOURCE_USAGE_KIND || isPublicAudience(spec.audience))) this.mirror.set(`${spec.author}\0${spec.kind}`, [...this.mirror.get(`${spec.author}\0${spec.kind}`) ?? [], spec]);
         else if (spec.record === 'state') this.friends = spec.friends;
         else if (spec.record === 'lending') this.lending.push(spec.body);
       }
@@ -279,8 +296,8 @@ class Board {
   // 这台的状态；本机用量（月块日归档与曲线，只含当前作者与无身份的行）；镜像来的签名记录（好友与自己别的设备）；这台的价格记录（榜单上出现过的型号，型号名集合变了随之重算）。
   items() {
     const state = { record: 'state', share: this.share, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
-      error: this.share ? this.lastError : null, withdrawal: this.share ? null : this.withdrawal, author: this.currentAuthor, friends: this.friends };
-    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.lending.map(body => ({ record: 'lending', body }))]);
+      error: this.share ? this.lastError : null, withdrawal: this.share ? null : this.withdrawal, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
+    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.lending.map(body => ({ record: 'lending', body }))]);
     // 两个价源一起两阶段查（resolveAcross）：型号记在命中的那张表的价格记录里，副表的完整型号价优先于主表剥档位尾缀的价。
     const sources = [{ table: this.prices.table }, ...(this.modelsDevPrices ? [{ table: this.modelsDevPrices.table, providers: MODELS_DEV_PROVIDERS }] : [])];
     const from = at => name => { const hit = resolveAcross(name, sources); return hit?.at === at ? hit.price : null; };
@@ -289,6 +306,8 @@ class Board {
     return [{ key: 'state', spec: state },
       ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
       ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),
+      ...this.receipts.map(spec => ({ key: `receipt/${receiptKey(spec)}`, spec: { record: 'resource-usage', ...spec } })),
+      ...(Object.keys(this.pluginNames).length ? [{ key: 'plugins', spec: { record: 'plugins', names: this.pluginNames } }] : []),
       { key: 'prices', spec: prices },
       ...(supplement && Object.keys(supplement.models).length ? [{ key: 'prices/models-dev', spec: supplement }] : []),
       ...this.lending.map((body, i) => ({ key: `lending/${i}`, spec: { record: 'lending', body } }))];
@@ -304,11 +323,11 @@ class Board {
     this.writes = next.catch(e => console.error('Token 消耗榜写不进记录：', message(e)));
     return this.writes;
   }
-  // 本机桶里算作当前作者的：有好友网关就按它的身份（没有身份只含无身份的行）；没装好友插件时没有作者可归属，不按身份切。
+  // 本机桶里算作当前作者的：有好友网关就按它的身份（没有身份只含无身份的行）；没装好友插件时确认不了本机根身份，带 person 的访客与他人的未签桶一律不算机主自用，只留无 person 的行。
   async ownRows(gateway, from, to, loadSame = this.sameLoader()) {
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
     const buckets = (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
-    return gateway ? ownBuckets(buckets, gateway.status.author ?? null) : buckets;
+    return gateway ? ownBuckets(buckets, gateway.status.author ?? null) : unsignedBuckets(buckets);
   }
   usageSpec(kind, id, body, author) { return { record: 'usage', kind, id, author, sourceId: this.sourceId, legacy: this.source.legacy, body }; }
   // 本机曲线约每分钟重算一次，只查最近 48 小时的桶。
@@ -335,14 +354,27 @@ class Board {
     try {
       this.disposables.push(await this.coda.watch(SOCIAL, () => { if (primed) this.later(); }, { scope: 'local' }));
     } catch {}   // 没装或没启用好友插件：没有可订阅的，同步时再看
+    try {
+      this.disposables.push(await this.coda.watch(USAGE.kind, arg => {
+        const status = arg?.entry?.status;
+        if (primed && status && status.receiptSeq !== this.receiptSeq) { this.receiptSeq = status.receiptSeq; this.later('receiptDebounce', () => this.receiptTick()); }
+      }, { scope: 'local' }));
+    } catch {}   // 老后端没有可订阅的提供机状态：同步时照读
     primed = true;
   }
-  later() {
-    clearTimeout(this.debounce);
-    this.timers.delete(this.debounce);
-    this.debounce = setTimeout(() => { this.timers.delete(this.debounce); this.mirrorTick().catch(() => {}); }, MIRROR_DEBOUNCE_MS);
-    this.debounce.unref?.();
-    this.timers.add(this.debounce);
+  later(slot = 'debounce', run = () => this.mirrorTick()) {
+    clearTimeout(this[slot]);
+    this.timers.delete(this[slot]);
+    this[slot] = setTimeout(() => { this.timers.delete(this[slot]); run().catch(() => {}); }, MIRROR_DEBOUNCE_MS);
+    this[slot].unref?.();
+    this.timers.add(this[slot]);
+  }
+  receiptTick() {
+    return this.serial(async () => {
+      if (this.stopped) return;
+      await this.refreshReceipts();
+      await this.project();
+    });
   }
   mirrorTick() {
     return this.serial(async () => {
@@ -351,11 +383,54 @@ class Board {
       await this.project();
     });
   }
+  // 本机提供机投影（coda/usage@1）里消费方签好的 `coda/resource-usage` 回执，从榜单归档窗口的起点起翻页读全（`receipts`，只读，只收受众恰为公开的），连同本机已安装插件的显示名（coda/plugin@1 的 spec.name）一起放进目录。
+  // 提供机的记录明确可读、却没声明 `capabilities.resourceUsage`（老后端）就不查；老后端、没权限（not_found、forbidden）当作没有，清空；
+  // 没读全（翻页到上限仍有更多、游标缺失或重复）与别的错一样是瞬时的，留着上一份完整快照，不拿半份覆盖。
+  async refreshReceipts() {
+    let supported = true;
+    try {
+      const entry = (await this.coda.list(USAGE.kind, { scope: 'local' }))?.[0];
+      if (entry && entry.spec?.capabilities?.resourceUsage !== true) { supported = false; this.receipts = []; this.receiptsIncomplete = false; }
+    } catch {}
+    if (supported) try {
+      const found = [], from = Math.floor((Date.now() - ARCHIVE_DAYS * DAY_MS) / DAY_MS) * DAY_MS;
+      const seen = new Set();
+      let after, complete = false;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const read = await this.coda.query(USAGE, 'receipts', { from, limit: RECEIPT_PAGE, ...(after ? { after } : {}) });
+        found.push(...(Array.isArray(read?.receipts) ? read.receipts : []));
+        if (!read?.more) { complete = true; break; }
+        if (typeof read.nextCursor !== 'string' || seen.has(read.nextCursor)) break;
+        seen.add(read.nextCursor);
+        after = read.nextCursor;
+      }
+      this.receiptsIncomplete = !complete;
+      if (!complete) console.error('Token 消耗榜没读全提供机的资源消耗回执，先留着上一份完整的');
+      else {
+        const newest = new Map();   // 目录里一个 (作者, kind, id) 一条：提供机万一给了几个版本，按 (version, sig) 留胜出的
+        for (const receipt of found) if (receipt && (!newest.has(receiptKey(receipt)) || outranksReceipt(receipt, newest.get(receiptKey(receipt))))) newest.set(receiptKey(receipt), receipt);
+        const specs = [...newest.values()].filter(receipt => receipt?.kind === RESOURCE_USAGE_KIND && typeof receipt.author === 'string' && typeof receipt.id === 'string' && receipt.id.length <= 256 && Number.isFinite(receipt.version)
+          && typeof receipt.sig === 'string' && isPublicAudience(receipt.audience) && !('cert' in receipt) && receipt.body && typeof receipt.body === 'object' && !Array.isArray(receipt.body))
+          .map(({ author, kind, id, version, sig, body }) => ({ author, kind, id, version, sig, audience: ['public'], body }));
+        this.receipts = specs.filter(spec => Buffer.byteLength(JSON.stringify({ record: 'resource-usage', ...spec })) <= MAX_RESOURCE_RECORD_BYTES);
+        this.receiptsIncomplete = this.receipts.length < specs.length;   // 极端超限被滤掉的，不报完整
+      }
+    } catch (e) {
+      if (NO_CAPABILITY.has(e?.code)) { this.receipts = []; this.receiptsIncomplete = false; }
+      else { this.receiptsIncomplete = true; console.error('Token 消耗榜读不到提供机的资源消耗回执：', message(e)); }
+    }
+    try {
+      this.pluginNames = Object.fromEntries((await this.coda.list(PLUGIN, { scope: 'local' })).flatMap(entry => {
+        const id = entry?.id ?? entry?.spec?.id, name = entry?.spec?.name;
+        return typeof id === 'string' && typeof name === 'string' && name ? [[id, name]] : [];
+      }));
+    } catch (e) { if (NO_CAPABILITY.has(e?.code)) this.pluginNames = {}; }
+  }
   // 好友网关里的好友（includePending: false）、好友与自己别的设备发布的三种记录，镜像成目录里的记录。本机自己发布的不镜像（本机用量记录就是它们的正本）。
   // 某个作者的某一种读失败，留着上一份，不让它从目录里消失；没有好友网关就清空。
   async refreshMirror(gateway) {
     if (!gateway) {
-      if (!this.gatewayUnready) { this.friends = []; this.mirror.clear(); }
+      if (!this.gatewayUnready) { this.friends = []; this.mirror.clear(); this.mirrorCut.clear(); }
       return;
     }
     const self = gateway.status.author ?? null, mine = [this.sourceId, ...this.source.legacy];
@@ -365,15 +440,20 @@ class Board {
     } catch {}
     const authors = [...new Set([self, ...this.friends].filter(Boolean))];
     for (const key of [...this.mirror.keys()]) if (!authors.includes(key.split('\0')[0])) this.mirror.delete(key);
+    for (const author of this.mirrorCut) if (!authors.includes(author)) this.mirrorCut.delete(author);
     for (const author of authors) {
-      for (const kind of SHARED_KINDS) {
+      for (const kind of MIRROR_KINDS) {
         let read;
-        try { read = await this.fetchAllRecords(gateway.ref, { kind, author }); } catch { continue; }
-        const specs = read.records
+        try { read = await this.fetchAllRecords(gateway.ref, { kind, author, ...(kind === RESOURCE_USAGE_KIND && { includeAudience: true }) }); } catch { if (kind === RESOURCE_USAGE_KIND) this.mirrorCut.add(author); continue; }   // 读失败：留着上一份，标成没读全
+        if (kind === RESOURCE_USAGE_KIND) {
+          if (read.truncated) { this.mirrorCut.add(author); continue; }   // 没读全：留着这个作者上一份完整的
+        }
+        const sized = read.records
           .filter(record => typeof record?.id === 'string' && record.id.length <= 256 && Number.isFinite(record.version) && record.body && typeof record.body === 'object' && !Array.isArray(record.body)
-            && !(author === self && mine.some(sourceId => ownedBySource(kind, record.id, sourceId))))
-          .map(record => ({ record: 'mirror', author, kind, id: record.id, version: record.version, body: record.body }))
-          .filter(spec => Buffer.byteLength(JSON.stringify(spec)) <= MAX_RECORD_BYTES);
+            && !(author === self && mine.some(sourceId => ownedBySource(kind, record.id, sourceId))) && !(kind === RESOURCE_USAGE_KIND && ('cert' in record || !isPublicAudience(record.audience))))
+          .map(record => ({ record: 'mirror', author, kind, id: record.id, version: record.version, body: record.body, ...(kind === RESOURCE_USAGE_KIND && { audience: ['public'], ...(typeof record.sig === 'string' && { sig: record.sig }) }) }))
+        const limit = kind === RESOURCE_USAGE_KIND ? MAX_RESOURCE_RECORD_BYTES : MAX_RECORD_BYTES, specs = sized.filter(spec => Buffer.byteLength(JSON.stringify(spec)) <= limit);
+        if (kind === RESOURCE_USAGE_KIND) { if (specs.length < sized.length) this.mirrorCut.add(author); else this.mirrorCut.delete(author); }
         this.mirror.set(`${author}\0${kind}`, specs);
       }
     }
@@ -526,6 +606,7 @@ class Board {
         const kept = [...this.local].filter(([key]) => key.startsWith(lendingKey('')));
         this.local = new Map([...kept, ...jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)])]);
         await this.refreshMirror(gateway);
+        await this.refreshReceipts();
         if (!this.share || !gateway) return;
         const { certState, pausedKinds = [] } = gateway.status;
         const sent = [];

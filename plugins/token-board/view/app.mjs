@@ -418,7 +418,7 @@ const addButton = () => h('button', { class: 'act', onclick: addFriend }, '添�
 const NO_FRIENDS = '还没有好友。加了好友、对方也开着分享，就能在这里比一比。';
 const noFriends = title => h('section', {}, h('h2', {}, title), h('p', { class: 'empty' }, NO_FRIENDS), h('div', { class: 'empty-act' }, addButton()));
 function leaderboard({ friends, entries, unshared }, colors) {
-  if (!friends) return noFriends('好友榜');
+  if (!friends && !entries.some(one => !one.self)) return noFriends('好友榜');   // 零好友但已有签认访客上榜时照常画榜
   return h('section', {},
     h('h2', {}, '好友榜', addButton()),
     h('div', { class: 'list' }, entries.map(e => entry(e, colors.get(e.author)))),
@@ -438,6 +438,21 @@ function lendBoard({ friends, entries, unshared, legacy }) {
 // 榜单行的副行：有查不到价的 Token 时写明；全部查不到价，金额位置写「未计价」。
 const rowNote = e => [worthOf(e), `${count(e.turns)} 回合`].join(' · ');
 
+// 消耗榜展开人物后，型号列表下面按应用列出带应用标签的消耗（回执里的 `app`，名字取本机插件的显示名、没有就是原应用 ID），点开是分型号的 Token 与金额；
+// 没有应用标签的普通消耗（空 `app`）不列，别的展示不变。名字与型号名都经文本节点渲染。
+function appSection(apps, author) {
+  const named = (apps ?? []).filter(app => app.app !== '');
+  if (!named.length) return null;
+  return h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, '应用'), h('ul', { class: 'items apps' }, named.map(app => {
+    const key = `${board}|${author}|app|${app.app}`, open = expanded.has(key);
+    return h('li', {},
+      h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
+        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(app.name)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(app.totalTokens)} · ${worthOf(app)}`), h('span', { class: 'chev', 'aria-hidden': 'true' }))),
+      open ? h('ul', { class: 'items app-models' }, visibleModels(app.models).map(m => h('li', { class: 'bar-line' },
+        h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · ${worth(m, hasPrice(m.model))}`)))) : null);
+  })));
+}
+
 // 点一行：展开或收起明细（直接是型号列表，借用是型号下的子项）。消耗榜同时突出这个人的线（再点一次取消）；颜色是图上这条线的颜色，不在图上的没有。
 // 慈善、乞讨榜的好友有 incomplete（TA 的借用记录没读全）时，展开后写一句。
 // 消耗榜的好友行：TA 分享的借入汇总或本机的借用明细没读全时，展开后也写一句简短的提示（「我」卡片同理）。
@@ -450,6 +465,7 @@ function entry(e, color) {
       h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, accordName({ author: e.author, title: e.displayId })), e.self ? h('span', { class: 'tag' }, '我') : null), h('span', { class: 's num' }, rowNote(e))),
       h('span', { class: 'amt num' }, tokens(e.totalTokens))),
     open ? h('div', { class: 'detail' }, modelList(e.models, e.totalTokens, e.author, Infinity) ?? h('p', { class: 'empty' }, '没有模型明细'),
+      board === 'usage' ? appSection(e.apps, e.author) : null,
       board !== 'usage' && e.incomplete ? h('p', { class: 'hint warn' }, '这位好友的借用记录没读全，数字可能偏少。') : null,
       board === 'usage' && !e.self && (begging?.entries.find(one => one.author === e.author)?.incomplete || lending?.incomplete) ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null) : null);
 }
@@ -460,6 +476,7 @@ function bottom() {
   if (loadError) lines.push(`读不到记录：${loadError}`);
   if (openError) lines.push(`打不开好友页：${openError}`);
   if (states.some(state => state.share && state.syncState === 'needs_cert')) lines.push('代签证书已过期，打开 Coda 续签后自动补发');
+  if (states.some(state => state.receiptsIncomplete)) lines.push('资源消耗回执没读全，数字可能偏少');
   for (const state of states) if (state.error) lines.push(`${state.machine} 同步出错：${state.error}`);
   // 关了分享，撤回没完成的写原因，出错的写是哪台。
   lines.push(...new Set(states.filter(state => state.withdrawal).map(state => `${state.withdrawal.state === 'error' ? `${state.machine} ` : ''}已关闭分享，已发布的记录还没撤回完：${UNFINISHED[state.withdrawal.state] ?? state.withdrawal.error}`)));

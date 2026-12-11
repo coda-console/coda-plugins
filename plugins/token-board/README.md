@@ -12,6 +12,8 @@
 - `friends/social@1` `publish`（**可选**）：只在开启分享后，经网关发布本机的 `coda/token-day`、`coda/token-today` 与 `coda/token-lending` 记录，撤回时逐条（带记录 ID）撤回。
 - `coda/usage@1` `executions`（**可选**，写在 `optionalUses`）：读本机的借用执行记录（借了谁的 Agent、谁借了我的 Agent 的每一轮：起止、状态、用量），只用来标出和好友之间的借用，见「三榜与和好友之间的借用」。后端没有这组权限时没有借用这一块，其余照常。
 - `friends/agent-lending@1` `read`（**可选**）：读好友插件的借用对照，把借用执行记录对到好友（授权号、出借方运行时 → 好友）。
+- `coda/plugin@1` `read`（**可选**）：读本机插件列表里每个插件的显示名（`spec.name`），只用来把资源消耗记录里的应用 ID（如 `eggclaw-label`）换成名字（「小蛋标注」）；没有这组权限或插件已卸载时页面显示原应用 ID。
+- `coda/usage@1` 的 `receipts`（`read` 权限组里的安全查询，不另申请）：读本机提供机已签好的通用资源消耗记录，见「消费方签的资源消耗记录」。老后端没有它（报 `not_found`、`forbidden`，或状态的 `capabilities.resourceUsage` 缺省）时当作没有，榜单照常。
 - `token-board/usage@1` `read`（本插件自己的协议，页面用）：读各台机器的用量、分享状态、价格记录与镜像的好友记录。协议没有操作，页面只读。
 - `magpie/models@1` `read` 与 `model-router/models@1` `read`（**可选**，都写在 `optionalUses`）：分别读本机 Magpie 插件、本机模型路由插件的同型号映射（两者同形，都是只读的安全查询 `names`），见下面「型号与请求项」。两路并行、各自 10 秒超时；哪一路没装、读不到或超时，就只当那一路没有映射，不影响另一路；两路都没有时行为与不映射完全相同。
 - **联网**：模块每天分别拉一次公开的 Models.dev 价目表（`https://models.dev/api.json`）和 LiteLLM 价目表 `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`（各自超时 60 秒；只读、不带任何你的数据），用来折算金额，见「金额怎么算」。不联网也能用：用内置价格快照。
@@ -67,7 +69,16 @@
 
 ## 谁的用量
 
-后端的用量按人（`person`，这台后端的根身份）分开记，同桶不同身份的行不相加。只有 `person` 是当前身份（好友网关给出的本机作者）或空字符串（没有身份的行）的本机行，才算作当前作者的用量：页面概览、榜单、当天曲线和经网关发布的记录都是这样，别的身份的行不计入也不发布。读不到身份（没装好友插件）时没有作者可归属，本机统计不按身份切、照常显示；有网关但还没有身份时，交给网关排队的记录只含无身份的行。
+后端的用量按人（`person`，这台后端的根身份）分开记，同桶不同身份的行不相加。只有 `person` 是当前身份（好友网关给出的本机作者）或空字符串（没有身份的行）的本机行，才算作当前作者的用量：页面概览、榜单、当天曲线和经网关发布的记录都是这样，别的身份的行不计入也不发布。没装或停用好友插件时确认不了本机根身份，这时只留 `person` 为空的行：带 `person` 的是访客或他人的未签用量，**不会先算到机主头上**（它们要等消费方签了 `coda/resource-usage` 才作为那个人的用量上榜）；有网关但还没有身份时，交给网关排队的记录只含无身份的行。
+
+## 消费方签的资源消耗记录
+
+访客或别的应用经本机提供机用了资源，消费方用自己的根身份签一条通用的 `coda/resource-usage`（root-only，不带 `cert`，`audience: ["public"]`），记录 `{ author, kind, id: "<提供机来源 ID>/<YYYY-MM-DD>", version, body, sig }`，记录体 `{ v: 1, provider, day, unit: "token", items: [{ app, model: { i, a, s, u, m }, slots: [[槽起点, input, output, cacheRead, cacheWrite], ...] }] }`：`app` 是应用标签（空串是普通会话），`model` 的写法同上面的一行，`slots` 是 UTC 日内 30 分钟槽的用量。`v` 不是 1、`unit` 不是 `token`、带 `cert`、`day` 与 id 不符的整条不要；`app` 不合格、型号没有身份、槽位不是五个非负整数或没对齐 30 分钟、不在这一天里的那一行丢掉。
+
+- **来源**：本机提供机（`coda/usage@1` 的安全查询 `receipts`，入参 `{ from?, to?, author?, after?, limit? }`，翻页读全）存成目录里的 `resource-usage` 记录；好友网关上本人与已绑定好友的同类记录镜像成 `mirror`（另带原样的 `sig`，带 `cert` 的不要）。状态的 `receiptSeq` 变了才重读（去抖）。应用显示名另存成 `plugins` 记录 `{ 插件 ID: 名字 }`。
+- **只读，不发布也不撤回**：`coda/resource-usage` 绝不在 `SHARED_KINDS`（本机发布与撤回的三种 kind）里，关闭分享不会撤回别人（含访客）签的记录。
+- **去重**：提供机本地回执与好友镜像按 `(author, kind, id)` 合并，取 `version` 大的，同 `version` 按 AIP-01 取 `sig` 十六进制字典序大的，只计一次。
+- **合入消耗榜**：签名人进榜（不在好友列表里也上榜，不改好友数与「没分享」好友数）；槽位按槽起点并入今天、近 7 天、近 30 天的合计、金额与趋势曲线，和作者自己设备的日归档、曲线叠加（来源不同，不双计）。人物展开后，型号列表下面按应用列出带应用标签的消耗（插件名或原应用 ID、Token、估算金额、分型号），没有应用标签的普通消耗不多出一节。
 
 ## 金额怎么算
 
