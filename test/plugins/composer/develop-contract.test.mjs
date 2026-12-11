@@ -18,6 +18,10 @@ const script = fileURLToPath(new URL('../../../plugins/composer/scripts/develop.
 const workflowUrl = name => new URL(`../../../plugins/composer/.coda/workflows/${name}.bpmn`, import.meta.url);
 const workflow = readFileSync(workflowUrl('develop-contract'), 'utf8');
 const PR = 'https://github.com/example/fixture/pull/1';
+// 系统的 git：夹具里的包装直接 exec 它，测试自己调也不经包装。
+const realGit = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
+if (!realGit) throw new Error('找不到系统的 git');
+const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
 
 
 function fixture(t) {
@@ -31,7 +35,7 @@ function fixture(t) {
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
     FIXTURE: root };
   const git = (...args) => {
-    const result = spawnSync('git', args, { cwd: work, env, encoding: 'utf8' });
+    const result = spawnSync(realGit, args, { cwd: work, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
@@ -69,11 +73,9 @@ else if (args[1] === 'checks') {
   chmodSync(gh, 0o755);
   writeFileSync(join(root, 'gh-calls'), '[]');
   // git：系统的，只有 origin 的地址是 GitHub 上的仓库（推送照样去临时的那个）。
-  writeFileSync(join(bin, 'git'), `#!${process.execPath}\n` + String.raw`
-const { existsSync } = require('node:fs'), args = process.argv.slice(2);
-if (args.join(' ') === 'remote get-url origin') { console.log('https://github.com/example/fixture.git'); process.exit(0); }
-const real = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
-process.exit(require('node:child_process').spawnSync(real, args, { stdio: 'inherit' }).status ?? 1);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+if [ $# -eq 3 ] && [ "$1" = remote ] && [ "$2" = get-url ] && [ "$3" = origin ]; then printf '%s\\n' https://github.com/example/fixture.git; exit 0; fi
+exec ${quote(realGit)} "$@"
 `);
   chmodSync(join(bin, 'git'), 0o755);
   const state = () => JSON.parse(readFileSync(join(artifacts, 'develop.json'), 'utf8'));
@@ -210,12 +212,27 @@ const DIFFERENT = {
   'overall-accept': '整体评审往下走直接到合并前检查，没有设备验收',
   review: '说明里的「再提交验收」按 head 重评，写明「#编号 不改」关掉必须修、取舍自己定',
   'github-checks': '监督开发可在直审 PR 发生漂移时返回进行中',
+  // 监督开发设备验收通过后的退回统一回收受管泳道：检查失败的出口多一个 route，经网关先进回收循环；契约开发没有泳道，直接回到进行中。
+  'checks-feedback': '监督开发多声明输出 route：还在用的受管泳道先回收',
+  'premerge-feedback': '监督开发多声明输出 route：还在用的受管泳道先回收',
+  'github-feedback': '监督开发多声明输出 route：还在用的受管泳道先回收',
+  'checks-progress': '监督开发从「先回收泳道吗」网关回到进行中',
+  'premerge-progress': '监督开发从「先回收泳道吗」网关回到进行中',
+  'github-progress': '监督开发从「先回收泳道吗」网关回到进行中',
   'auto-merge-needed': '自动合并走到读取批准，由脚本合成答复，不直接合并',
   'auto-merge-skip': '不自动合并走批准卡（加入者已在前面列出）',
-  approve: '说明里没有设备验收',
+  approve: '说明里没有设备验收；监督开发的勾选项取「整理批准卡」（放不下时分页选过，全部跳过时多一个确认项），卡首有打回提示与分页选好的清单',
   'approval-result': '多传 AUTO、CONTRACT：自动合并合成答复、核对 hooks 白名单',
   'merged-only': '条件里没有需求交付的特例，只看 only 是否为空',
   fill: '说明按自动合并与人工批准分两种写法',
+  // 契约开发没有设备验收，也就没有受管泳道：监督开发合并、放弃时统一回收泳道，批准卡挂点经「整理批准卡」去重。
+  abandoned: '监督开发的放弃结束输出泳道回收结果 lanes',
+  merge: '监督开发多声明输出 reclaim：合并后要不要回收受管泳道',
+  'sync-local-done': '监督开发同步之后先到「是否回收受管泳道」',
+  'sync-local-error': '监督开发同步出错之后同样先到「是否回收受管泳道」',
+  'after-run': '监督开发的 JOINERS 取「整理批准卡」去重后的加入者',
+  'done-none': '监督开发的结束输出多一个泳道回收结果 lanes',
+  done: '监督开发的结束输出多一个泳道回收结果 lanes',
 };
 const elementsOf = async name => {
   const { elements } = await definition(readFileSync(workflowUrl(name), 'utf8'), name);

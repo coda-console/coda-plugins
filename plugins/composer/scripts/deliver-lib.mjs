@@ -101,9 +101,16 @@ export const hookInputs = (member, hook) => ({ ...hook.inputs, ...reclaims(membe
 export const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : isObject(value) ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
 export const digestOf = value => `sha256:${createHash('sha256').update(canonical(value)).digest('hex')}`;
-// 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，以及本阶段的依赖发布前置与后续阶段。
+// 签署时的设备验收（acceptanceSign 为 { acceptance: 本阶段每端都给了结论的验收状态, confirmUnverified }）规范化成签署内容：
+// 逐端结论（没有的 reason、note 记空串）、实际安装的「仓库 提交」、是否全部跳过，以及这次答复是否确认按 0 端实测合并。
+export function acceptanceSnapshot({ acceptance, confirmUnverified }) {
+  const items = acceptance.verdicts.map(v => ({ target: v.target, verdict: v.verdict, reason: v.reason ?? '', note: v.note ?? '' }));
+  return { items, installed: acceptance.installed.map(({ repo, commit }) => ({ repo, commit })), allSkipped: items.length > 0 && items.every(item => item.verdict === 'skipped'),
+    confirmUnverified: confirmUnverified === true };
+}
+// 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，本阶段的设备验收（acceptanceSign，没开验收为 null），以及本阶段的依赖发布前置与后续阶段。
 // 签署内容也含成员的带问题放行记录（memberReady 的可选字段 reviewOverride，没有为 null）：放行内容变了，旧签署不再有效。
-export function approvalPayload(ledger, stage, picked) {
+export function approvalPayload(ledger, stage, picked, acceptanceSign = null) {
   const members = ledger.members.filter(member => member.stage === stage && !member.merge).map(member => ({
     run: member.id, source: member.ready.source, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
     base: member.ready.base, checkedBase: member.ready.checkedBase, expectedHead: member.ready.head, method: member.ready.method, optionsDigest: member.optionsDigest,
@@ -111,12 +118,15 @@ export function approvalPayload(ledger, stage, picked) {
     reviewOverride: member.ready.reviewOverride ?? null,
   }));
   return { deliveryId: ledger.deliveryId, revision: ledger.revision, stage, stageId: ledger.stages[stage].id, members, after: ledger.stages[stage].after,
-    later: ledger.stages.slice(stage + 1).map(later => later.members) };
+    later: ledger.stages.slice(stage + 1).map(later => later.members), acceptance: acceptanceSign && acceptanceSnapshot(acceptanceSign) };
 }
-// 本阶段的有效签署：同一 revision 与阶段，摘要对得上内容，且内容里的版本仍是台账里的。
+// 本阶段的有效签署：同一 revision 与阶段，摘要对得上落盘的内容，内容里的版本仍是台账里剩余未合并成员的，签了设备验收的台账里本阶段的验收仍是签的那一轮。
+// 只核对落盘的签署内容，不按合并途中已缩小的待合并成员重建整阶段的内容。
 export function currentApproval(ledger, stage) {
   const approval = ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage);
   if (!approval || digestOf(approval.payload) !== approval.payloadDigest) return null;
+  const signed = approval.payload.acceptance, now = ledger.acceptance;
+  if (signed && !(now?.stage === approval.payload.stageId && canonical(acceptanceSnapshot({ acceptance: now, confirmUnverified: signed.confirmUnverified })) === canonical(signed))) return null;
   const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
   return pending.every(member => approval.payload.members.some(signed => signed.run === member.id && signed.expectedHead === member.ready.head
     && signed.checkedBase === member.ready.checkedBase && canonical(signed.reviewOverride ?? null) === canonical(member.ready.reviewOverride ?? null))) ? approval : null;

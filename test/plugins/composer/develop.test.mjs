@@ -1,164 +1,19 @@
 // 需求运行（plugins/composer/.coda/workflows/develop.bpmn、scripts/develop.mjs）：临时 Git 仓库、假的 gh，
 // 网关条件用与引擎同版本的 FEEL 求值；脚本输出先照引擎把 "true"/"false" 变成布尔值。
+
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
 import { vendorOf } from '../../../plugins/composer/scripts/lead-review.mjs';
-import { fakeCoda, instance } from '../../helpers/agent-instances.mjs';
+import { instance } from '../../helpers/agent-instances.mjs';
 import { evaluateTyped, typedOutputs } from './feel.mjs';
 import { checkLocalSync } from '../../helpers/local-sync.mjs';
+import { workflow, PR, owned, fixture, definition } from './develop-harness.mjs';
 
-const script = fileURLToPath(new URL('../../../plugins/composer/scripts/develop.mjs', import.meta.url));
-const workflow = readFileSync(new URL('../../../plugins/composer/.coda/workflows/develop.bpmn', import.meta.url), 'utf8');
 const manifest = JSON.parse(readFileSync(new URL('../../../plugins/composer/package.json', import.meta.url), 'utf8'));
-const PR = 'https://github.com/example/fixture/pull/1';
-// coda self 回答的运行记录：这条需求运行本身，和本机进行中的需求交付。
-const RUNS = { 'run-1': { local: true, project: 'p1', plugin: 'composer', workflow: 'develop', state: 'running' },
-  'deliver-1': { local: true, project: 'p1', plugin: 'composer', workflow: 'deliver', state: 'waiting' } };
-// 目标分支 main 上的 PR 已在 example/fixture 开着，head 是需求分支。
-const owned = { url: PR, number: 1, headRefName: 'req/run-1', baseRefName: 'main', isCrossRepository: false, headRepositoryOwner: { login: 'example' }, headRepository: { name: 'fixture' } };
-
-function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'composer-develop-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const work = join(root, 'work'), origin = join(root, 'origin.git'), bin = join(root, 'bin'), artifacts = join(root, 'artifacts');
-  for (const path of [work, bin, artifacts]) mkdirSync(path);
-  fakeCoda(bin);
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, CODA_ARTIFACTS: artifacts, RUNNER_TEMP: root,
-    GITHUB_RUN_ID: 'run-1', GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '输入框', GOAL: '输入框可以输入', BASE: '',
-    GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
-    GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
-    FIXTURE: root, CODA_RUNS: JSON.stringify(RUNS), GH_CONFIG_DIR: join(root, 'gh-config') };
-  const git = (...args) => {
-    const result = spawnSync('git', args, { cwd: work, env, encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim();
-  };
-  git('init', '-q', '-b', 'main');
-  writeFileSync(join(work, 'base'), 'base');
-  git('add', 'base'); git('commit', '-qm', 'base');
-  git('init', '--bare', '-q', origin); git('remote', 'add', 'origin', origin); git('push', '-q', 'origin', 'main');
-  const gh = join(bin, 'gh');
-  writeFileSync(gh, `#!${process.execPath}\n` + String.raw`
-const { readFileSync, writeFileSync } = require('node:fs');
-const { join } = require('node:path');
-const args = process.argv.slice(2), root = process.env.FIXTURE;
-const calls = JSON.parse(readFileSync(join(root, 'gh-calls'), 'utf8'));
-const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--body-file') + 1], 'utf8') : null;
-calls.push({ args, body, thread: process.env.CODA_THREAD_ID ?? null, config: process.env.GH_CONFIG_DIR ?? null }); writeFileSync(join(root, 'gh-calls'), JSON.stringify(calls));
-const state = () => JSON.parse(readFileSync(join(process.env.CODA_ARTIFACTS, 'develop.json'), 'utf8'));
-if (process.env.GH_VIEW_FAIL && args[1] === 'view') { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
-if (args[0] === 'repo') console.log('main');
-else if (args[1] === 'list') console.log(process.env.GH_LIST || (process.env.OPEN_PR ? JSON.stringify([${JSON.stringify(owned)}]) : '[]'));
-else if (args[1] === 'create') console.log('${PR}');
-else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { process.stderr.write(process.env.MERGE_STDERR || ''); process.exit(Number(process.env.MERGE_EXIT)); } }
-else if (args[1] === 'view' && args.includes('--jq')) console.log('f'.repeat(40));
-else if (args[1] === 'view') {
-  const remote = ref => require('node:child_process').execFileSync('git', ['ls-remote', 'origin', ref], { encoding: 'utf8' }).split('\t')[0];
-  const s = state(), env = process.env;
-  console.log(JSON.stringify({ state: env.PR_STATE || 'OPEN', mergeable: env.PR_MERGEABLE || 'MERGEABLE', mergeCommit: { oid: env.PR_MERGE_OID ?? 'f'.repeat(40) },
-    number: Number(env.PR_NUMBER || 1), url: env.PR_URL || '${PR}', baseRefName: env.PR_BASE_NAME || s.base, baseRefOid: env.PR_BASE || remote(s.base),
-    headRefOid: env.PR_HEAD || remote(s.branch), statusCheckRollup: [{}] }));
-  process.exit(Number(env.CHECKS_QUERY_EXIT || 0));
-}
-else if (args[1] === 'checks') {
-  // 检查等待期间 PR 的提交被推走（CHECKS_PUSH 是要推到需求分支的提交）。
-  if (process.env.CHECKS_PUSH) require('node:child_process').execFileSync('git', ['push', '-q', 'origin', process.env.CHECKS_PUSH + ':refs/heads/' + state().branch]);
-  process.stdout.write(process.env.CHECKS_STDOUT || 'checks passed\n');
-  process.stderr.write(process.env.CHECKS_STDERR || '');
-  process.exit(Number(process.env.CHECKS_EXIT || 0));
-}
-`);
-  chmodSync(gh, 0o755);
-  writeFileSync(join(root, 'gh-calls'), '[]');
-  writeFileSync(join(root, 'coda-calls'), '');
-  // git：系统的，只有 origin 的地址是 ORIGIN_URL（GitHub 上的仓库；推送照样去临时的那个）。
-  writeFileSync(join(bin, 'git'), `#!${process.execPath}\n` + String.raw`
-const { existsSync } = require('node:fs'), args = process.argv.slice(2);
-if (args.join(' ') === 'remote get-url origin') { console.log(process.env.ORIGIN_URL || 'https://github.com/example/fixture.git'); process.exit(0); }
-const real = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
-process.exit(require('node:child_process').spawnSync(real, args, { stdio: 'inherit' }).status ?? 1);
-`);
-  chmodSync(join(bin, 'git'), 0o755);
-  // 执行者：开新会话时从 --commit 建工作树；advance 是别人先推进需求分支的提交，merge 是要合并进来的远端分支（留着冲突，由 file 写好解决），
-  // noCommit 时不提交。回答就是 answer。exit 是做完、给出回复后的退出码（失败但会话还在）；lost 时接回会话（--continue）直接失败、不给回复。
-  const agent = join(bin, 'coda-agent');
-  writeFileSync(agent, `#!${process.execPath}\n` + String.raw`
-const { readFileSync, writeFileSync } = require('node:fs');
-const { join } = require('node:path');
-const { execFileSync, spawnSync } = require('node:child_process');
-const args = process.argv.slice(2), root = process.env.FIXTURE;
-const value = key => args[args.indexOf(key) + 1];
-const task = JSON.parse(readFileSync(join(root, 'agent-task'), 'utf8'));
-const calls = JSON.parse(readFileSync(join(root, 'agent-calls'), 'utf8'));
-calls.push({ args, prompt: readFileSync(value('--prompt-file'), 'utf8') }); writeFileSync(join(root, 'agent-calls'), JSON.stringify(calls));
-const continued = args.includes('--continue');
-if (continued && task.lost) process.exit(1);
-const session = continued ? value('--continue') : 'worker-' + calls.length, cwd = join(root, session);
-const git = (...params) => execFileSync('git', params, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-if (!continued) execFileSync('git', ['worktree', 'add', '-q', '--detach', cwd, value('--commit')], { stdio: 'pipe' });
-if (task.advance) git('push', '-q', 'origin', task.advance + ':refs/heads/req/run-1');
-if (task.merge) { git('fetch', '-q', 'origin', task.merge); spawnSync('git', ['merge', '--no-commit', 'FETCH_HEAD'], { cwd }); }
-if (!task.noCommit) { writeFileSync(join(cwd, task.file), task.text ?? task.answer); git('add', '-A'); git('commit', '-qm', task.subject ?? 'fix'); }
-console.log(JSON.stringify({ session, branch: null, head: git('rev-parse', 'HEAD'), answer: task.answer }));
-process.exit(task.exit ?? 0);
-`);
-  chmodSync(agent, 0o755);
-  writeFileSync(join(root, 'agent-calls'), '[]');
-  const state = () => JSON.parse(readFileSync(join(artifacts, 'develop.json'), 'utf8'));
-  const calls = () => JSON.parse(readFileSync(join(root, 'gh-calls'), 'utf8'));
-  const asked = () => readFileSync(join(root, 'coda-calls'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  const run = (action, extra = {}, expected = 0) => {
-    writeFileSync(env.GITHUB_OUTPUT, '');
-    const result = spawnSync(process.execPath, [script, action], { cwd: work, env: { ...env, ...extra }, encoding: 'utf8' });
-    assert.equal(result.status, expected, result.stderr);
-    const outputs = Object.fromEntries([...readFileSync(env.GITHUB_OUTPUT, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
-    return { ...result, outputs };
-  };
-  const remote = ref => git('ls-remote', 'origin', ref).split('\t')[0];
-  // 一个块合进了需求分支：在需求分支上另提交一个；message 照块（piece）合入的提交写，带 Coda-Piece: <运行 ID>。
-  const land = (file, text, message = `块 ${file}`) => {
-    git('fetch', '-q', 'origin', state().branch); git('switch', '-q', '--detach', 'FETCH_HEAD');
-    writeFileSync(join(work, file), text); git('add', file); git('commit', '-qm', message); git('push', '-q', 'origin', `HEAD:refs/heads/${state().branch}`);
-    return git('rev-parse', 'HEAD');
-  };
-  const answer = (action, name, choice, note, extra = {}) => run(action, { [name]: JSON.stringify({ choice, note }), ...extra }).outputs;
-  const progress = (choice, note) => { const { feedback, route } = answer('progress', 'PROGRESS', choice, note); return { feedback, route }; };
-  // 「派一块」「跟上目标分支」的答复：全部输出（派块的标量）。fixer 是开工填没填执行者。
-  const dispatch = (choice, note, fixer = true) => answer('progress', 'PROGRESS', choice, note, { FIXER: String(fixer) });
-  const reason = () => run('resume').outputs.reason;
-  // 目标分支前进：在 main 上另提交一个。
-  const advanceMain = (file, text) => {
-    git('fetch', '-q', 'origin', 'main'); git('switch', '-q', '--detach', 'FETCH_HEAD');
-    writeFileSync(join(work, file), text); git('add', file); git('commit', '-qm', `main ${file}`); git('push', '-q', 'origin', 'HEAD:refs/heads/main');
-    return git('rev-parse', 'HEAD');
-  };
-  const task = value => writeFileSync(join(root, 'agent-task'), JSON.stringify(value));
-  const agentCalls = () => JSON.parse(readFileSync(join(root, 'agent-calls'), 'utf8'));
-  return { root, work, origin, env, git, run, state, calls, asked, remote, land, answer, progress, dispatch, reason, advanceMain, task, agentCalls };
-}
-
-async function definition(source = workflow) {
-  const { root, problem } = await readWorkflow(source, 'develop'); assert.ok(!problem, problem);
-  const process = root.rootElements.find(e => e.$type === 'bpmn:Process');
-  const subs = process.flowElements.filter(e => e.$type === 'bpmn:SubProcess');
-  const elements = [...process.flowElements, ...subs.flatMap(s => s.flowElements)];
-  const nodes = Object.fromEntries(elements.map(e => [e.id, e]));
-  const values = node => node.extensionElements?.values ?? [];
-  const params = id => Object.fromEntries(values(nodes[id]).map(v => [v.name, v.value]));
-  const route = (id, context) => {
-    const node = nodes[id], flows = elements.filter(e => e.sourceRef === node);
-    return (flows.find(e => e.conditionExpression && evaluateTyped(e.conditionExpression.body.trim().slice(1), context)) ?? node.default).targetRef.id;
-  };
-  const next = id => elements.find(e => e.$type === 'bpmn:SequenceFlow' && e.sourceRef === nodes[id]).targetRef.id;
-  return { process, elements, nodes, values, params, route, next };
-}
 
 test('建需求分支：从目标分支最新提交建 req/<运行 ID> 并推送；远端已有同名需求分支时沿用，从头重跑不失败', t => {
   const f = fixture(t);
@@ -403,28 +258,32 @@ test('收尾的失败与「暂不合并」都带着原因回到需求进行中',
   }
   for (const [action, name, choice, note, route, expected] of [
     ['preview', 'PREVIEW', 'progress', '先合入最新 main', 'progress', '安装预览版需处理：\n先合入最新 main'],
-    ['device', 'DEVICE', 'no', '按钮没有响应', 'progress', '设备验收不通过：\n按钮没有响应'],
+    ['device', 'DEVICE', 'no', '按钮没有响应', 'progress', '设备验收不通过（设备）：\n按钮没有响应'],
     ['delivery', 'DELIVERY_RESULT', 'revise', '需求验收：按钮没有响应', 'progress', '所属需求退回修改：\n需求验收：按钮没有响应'],
     ['approval', 'APPROVAL', 'stop', '这周先不上', 'stop', '用户选了暂不合并：\n这周先不上'],
   ]) {
     f.progress('submit', '汇报');
-    assert.equal(f.answer(action, name, choice, note).route, route, action);
+    if (action === 'device') f.install();
+    assert.equal(f.answer(action, name, choice, note, { CARD: '1' }).route, route, action);
     assert.equal(f.reason(), expected, action);
   }
   f.progress('submit', '汇报');
-  assert.equal(f.run('device', { DEVICE: JSON.stringify({ choice: 'no', note: '', attachments: ['/uploads/a/shot.png'] }) }).outputs.route, 'progress', '只附截图也算附言');
-  assert.equal(f.reason(), '设备验收不通过：\n附件：\n- /uploads/a/shot.png');
+  f.install();
+  assert.equal(f.verdict('no', '', { attachments: ['/uploads/a/shot.png'] }).result.route, 'progress', '只附截图也算附言');
+  assert.equal(f.reason(), '设备验收不通过（设备）：\n附件：\n- /uploads/a/shot.png');
   // 用户的卡不要求附言：没写备注、也没附截图照样流转，反馈干净（没有空行，没有悬空的冒号）。
   for (const note of [undefined, '', '  \n ']) {
     f.progress('submit', '汇报');
-    const device = f.run('device', { DEVICE: JSON.stringify({ choice: 'no', note }) }).outputs;
+    f.install();
+    const device = f.verdict('no', note).result;
     assert.deepEqual([device.route, device.feedback], ['progress', ''], '设备验收不行');
-    assert.equal(f.reason(), '设备验收不通过。');
+    assert.equal(f.reason(), '设备验收不通过（设备）。');
     f.progress('submit', '汇报');
     assert.equal(f.answer('approval', 'APPROVAL', 'stop', note).route, 'stop');
     assert.equal(f.reason(), '用户选了暂不合并。');
   }
-  assert.equal(f.answer('device', 'DEVICE', 'yes').route, 'passed');
+  f.install();
+  assert.equal(f.verdict('yes').result.route, 'passed');
   f.progress('submit', '汇报');
   f.run('overall-reviewed', reviewed([{ level: 'must', title: '登录后停在空白页', location: 'app.mjs:3' }]));
   assert.deepEqual(f.answer('review', 'REVIEW', 'progress', '先修登录'), { feedback: '', route: 'progress' });
@@ -440,18 +299,18 @@ test('收尾的失败与「暂不合并」都带着原因回到需求进行中',
     assert.equal(result.route, route); assert.match(result.feedback, text);
     assert.equal(f.reason(), '');
   }
-  for (const [action, name, choice, route] of [['preview', 'PREVIEW', 'installed', 'device'], ['device', 'DEVICE', 'yes', 'passed'], ['delivery', 'DELIVERY_RESULT', 'acknowledge-merged', 'acknowledge']]) {
-    assert.deepEqual(f.answer(action, name, choice), { feedback: '', route }, action);
-  }
+  assert.deepEqual(f.answer('preview', 'PREVIEW', 'installed'), { feedback: '', route: 'device' });
+  assert.deepEqual(f.answer('device', 'DEVICE', 'yes', undefined, { CARD: '1' }), { feedback: '', unverified: 'false', route: 'passed' });
+  assert.deepEqual(f.answer('delivery', 'DELIVERY_RESULT', 'acknowledge-merged'), { feedback: '', route: 'acknowledge' });
 });
 
 test('合并：用合并提交进目标分支（--merge），冲突带着原因回到进行中，重跑不再合并', t => {
   const f = fixture(t); f.run('branch'); f.land('one', 'first'); f.progress('submit', '汇报'); f.run('pr');
   f.git('switch', '--detach');
-  assert.deepEqual(f.run('merge').outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture' });
+  assert.deepEqual(f.run('merge').outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture', reclaim: 'false' });
   assert.deepEqual(f.calls().find(c => c.args[1] === 'merge').args,
     ['pr', 'merge', PR, '--repo', 'github.com/example/fixture', '--merge', '--match-head-commit', f.state().head, '--delete-branch']);
-  assert.deepEqual(f.run('merge', { PR_STATE: 'MERGED' }).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture' });
+  assert.deepEqual(f.run('merge', { PR_STATE: 'MERGED' }).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture', reclaim: 'false' });
   assert.equal(f.calls().filter(c => c.args[1] === 'merge').length, 1, '重跑不再合并');
   assert.match(f.run('merge', { PR_STATE: 'MERGED', PR_HEAD: 'a'.repeat(40) }, 1).stderr, /已合并，但与要合并的不符[\s\S]*提交 a{40}/);
   assert.match(f.run('merge', { PR_STATE: 'CLOSED' }, 1).stderr, /已关闭但未合并/);
@@ -634,6 +493,7 @@ test('GitHub 检查等待全部完成，检查失败和查询错误保持失败�
   assert.deepEqual(f.calls().at(-1).args, ['pr', 'view', PR, '--json', 'baseRefName,baseRefOid,headRefOid'], '检查之后再核对一次这一版');
   f.run('github-checks', { CHECKS_QUERY_EXIT: '1' }, 1);
   assert.deepEqual(f.run('github-checks', { PR_HEAD: 'stale' }).outputs, { route: 'progress' }, 'PR 的提交不是记下的这一版：作废、不等检查（等检查期间变的由 github-checks.test 覆盖）');
+  assert.match(f.reason(), /PR 的 base 或 head 已变化/, '回到进行中，下一次提交验收重新跑');
   const failed = f.run('github-checks', { CHECKS_EXIT: '1', CHECKS_STDOUT: 'build\tfail\n' }, 1);
   assert.ok(failed.stdout.includes('build\tfail'));
   assert.deepEqual(failed.outputs, {});
@@ -753,7 +613,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('resume'), 'progress');
   assert.equal(nodes.progress.assignee, undefined);
   assert.deepEqual(values(nodes.progress).map(v => [v.id, v.name, v.note]), [['submit', '提交验收', 'required'], ['piece', '派一块', 'required'], ['sync', '跟上目标分支', undefined], ['pause', '暂停', 'required'], ['abandon', '放弃', undefined]]);
-  for (const [value, target] of [['progress', 'progress'], ['piece', 'piece-dispatch'], ['pause', 'paused'], ['abandon', 'abandoned-flows'], ['submit', 'sync']]) assert.equal(route('after-progress', { 'progress-result': { route: value } }), target);
+  for (const [value, target] of [['progress', 'progress'], ['piece', 'piece-dispatch'], ['pause', 'paused'], ['abandon', 'abandoned-flows'], ['lanes', 'lane-next'], ['submit', 'sync']]) assert.equal(route('after-progress', { 'progress-result': { route: value } }), target);
   // 派块之前先记下需求分支的 head（有检出）：跟上目标分支的块没回执时据它认出推进来的提交。
   assert.deepEqual([next('piece-dispatch'), nodes['piece-dispatch'].checkout], ['piece', undefined]);
   assert.deepEqual(params('piece-dispatch'), { TITLE: '=progress-result.title', SYNC: '=progress-result.sync' });
@@ -828,13 +688,15 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(route('after-paused', { 'paused-result': { route: 'continue' } }), 'resume');
   // 两条放弃路径都先运行加入挂点 abandoned 的流程，再到结束：不写 only、commit，不挂出错边界；只传 run 和 branch。
   assert.equal(route('after-paused', { 'paused-result': { route: 'abandon' } }), 'abandoned-flows');
+  assert.equal(route('after-paused', { 'paused-result': { route: 'lanes' } }), 'lane-next', '登记过受管泳道的放弃先统一回收');
   assert.equal(nodes['abandoned-flows'].action, 'run-workflows');
   assert.deepEqual(Object.keys(params('abandoned-flows')).sort(), ['hook', 'inputs']);
   assert.equal(params('abandoned-flows').hook, 'abandoned');
   assert.ok(!elements.some(e => e.attachedToRef === nodes['abandoned-flows']), '失败就让运行失败');
   assert.equal(next('abandoned-flows'), 'abandoned');
   assert.equal(nodes.abandoned.$type, 'bpmn:EndEvent');
-  assert.equal(elements.filter(e => e.targetRef === nodes.abandoned).length, 1, '只有 abandoned-flows 能到结束');
+  assert.deepEqual(elements.filter(e => e.targetRef === nodes.abandoned).map(e => e.sourceRef.id).sort(), ['abandon-choice', 'abandoned-flows', 'abandoned-flows-only'],
+    '放弃后的流程跑完才到结束；只有受管放弃剔完一个不剩时直接结束');
   // 函数名写错 workflow_check 也能过，所以实际求值一次：得到 {run, branch}。
   assert.deepEqual(evaluate(params('abandoned-flows').inputs.slice(1), { run: { id: 'run-1' }, req: { branch: 'req/abc' } }).value, { run: 'run-1', branch: 'req/abc' });
 
@@ -860,8 +722,11 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   for (const [boundary, task, step] of [['checks-failed', 'checks-feedback', '项目检查'], ['premerge-failed', 'premerge-feedback', '合并前检查'], ['github-checks-failed', 'github-feedback', 'GitHub 检查']]) {
     assert.equal(nodes[boundary].eventDefinitions[0].$type, 'bpmn:ErrorEventDefinition');
     assert.equal(next(boundary), task);
-    assert.deepEqual(params(task), { STEP: step });
-    assert.equal(next(task), 'resume', `${step}失败回到进行中`);
+    assert.deepEqual(params(task), { STEP: step, route: undefined });
+    assert.equal(next(task), `after-${task}`);
+    assert.equal(route(`after-${task}`, { [task]: { route: 'progress' } }), 'resume', `${step}失败回到进行中`);
+    assert.equal(route(`after-${task}`, {}), 'resume', `${step}失败：契约开发、交付成员不出 route，照旧回到进行中`);
+    assert.equal(route(`after-${task}`, { [task]: { route: 'lanes' } }), 'lane-next', `${step}失败：还在用的泳道先回收`);
   }
   // 整体评审：「定整体评审」说评才调一次 review-commit（一位整体评审者，评整条需求分支，不增量复评）；评不评、评没评成都经过「整理整体评审」。
   assert.deepEqual(params('overall-plan'), { REVIEWER: '=inputs.overallReviewer != null', route: undefined, review: undefined, evidence: undefined });
@@ -903,14 +768,19 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(tell('text', { overall: { auto: false } }), '需求「输入框」：用户设备验收通过，接下来跑合并前检查与 GitHub 检查，通过后等用户批准合并。');
   assert.equal(tell('text', { overall: { auto: true } }), '需求「输入框」：用户设备验收通过，接下来跑合并前检查与 GitHub 检查，通过后流程自动合并。');
   assert.equal(tell('text', { inputs: { delivery: 'deliver-1' }, overall: { auto: true } }), '需求「输入框」：用户设备验收通过，接下来跑合并前检查与 GitHub 检查，通过后进入需求交付验收。');
+  // 全部跳过（0 端实测）：不误报验收通过，也不说自动合并，按人工批准说。
+  assert.equal(tell('text', { overall: { auto: true }, acceptance: { route: 'passed', unverified: true } }), '需求「输入框」：用户设备验收全部跳过（0 端实测），接下来跑合并前检查与 GitHub 检查，通过后等用户批准合并。');
+  assert.equal(tell('text', { overall: { auto: true }, acceptance: { route: 'passed', unverified: false } }), '需求「输入框」：用户设备验收通过，接下来跑合并前检查与 GitHub 检查，通过后流程自动合并。');
   assert.equal(tell('key'), 'run-1:device:head-1');
   assert.equal(next('tell-device'), 'premerge');
   const passed = { 'github-checks': { route: 'pass' } };
   assert.equal(route('delivery-choice', { inputs: { delivery: '' }, ...passed }), 'auto-merge-choice');
   assert.equal(route('auto-merge-choice', { inputs: { delivery: '' }, ...passed }), 'joiners');
+  for (const id of ['unverified-choice', 'confirm-card', 'confirm-unverified', 'confirm-result', 'after-confirm']) assert.ok(!nodes[id], `${id} 已删：确认项在批准卡上`);
   assert.equal(route('delivery-choice', { inputs: { delivery: 'deliver-1' }, ...passed }), 'ready');
   assert.equal(route('delivery-choice', { inputs: { delivery: 'deliver-1' }, 'github-checks': { route: 'progress' } }), 'resume', '版本变了：作废这一版');
   assert.equal(route('delivery-choice', { inputs: { delivery: '' }, overall: { auto: true }, 'github-checks': { route: 'progress' } }), 'resume');
+  assert.equal(route('delivery-choice', { inputs: { delivery: '' }, overall: { auto: true }, 'github-checks': { route: 'lanes' } }), 'lane-next', '版本变了：还在用的泳道先回收');
   assert.equal(route('auto-merge-choice', { inputs: { delivery: '' }, overall: { auto: true }, ...passed }), 'merge');
   assert.equal(route('ready-route', { ready: { route: 'progress' } }), 'resume');
   assert.equal(route('ready-route', { ready: { route: 'ready' } }), 'delivery');
@@ -932,22 +802,37 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   // 批准卡：勾选项是项目在需求分支 head 上加入挂点 merged 的流程，卡上只有数据，不写引导。
   assert.equal(nodes.joiners.action, 'hook-joiners');
   assert.deepEqual(params('joiners'), { hook: 'merged', commit: '=pr.head' });
-  assert.equal(next('joiners'), 'approve');
+  assert.equal(next('joiners'), 'approve-card');
+  assert.equal(next('approve-card'), 'approve-card-gate');
+  for (const [value, target] of [['approve', 'approve'], ['list', 'approve-list-next']]) assert.equal(route('approve-card-gate', { 'approve-card': { route: value } }), target);
   assert.equal(nodes.approve.assignee, 'user');
-  assert.deepEqual(values(nodes.approve).map(v => [v.id, v.note]), [['merge', undefined], ['stop', undefined]]);
-  assert.deepEqual(values(nodes.approve)[0].options.map(o => [o.$type, o.value ?? o.id, o.default]), [['coda:OptionList', '=joiners.list', undefined], ['coda:Option', 'notify', 'true']]);
+  // 批准卡带空的 coda:fields：卡上不多出字段，宿主据此只交用户本人答复，上层会话的 Agent 不能代答。
+  assert.deepEqual(values(nodes.approve).filter(v => v.$type === 'coda:Fields').map(v => v.value), ['="[]"']);
+  const approveChoices = values(nodes.approve).filter(v => v.$type === 'coda:Choice');
+  assert.deepEqual(approveChoices.map(v => [v.id, v.note]), [['merge', undefined], ['stop', undefined]]);
+  assert.deepEqual(approveChoices[0].options.map(o => [o.$type, o.value ?? o.id, o.default]),
+    [['coda:OptionList', '=approve-card.options', undefined], ['coda:Option', 'notify', 'true'], ['coda:OptionList', '=approve-card.confirm', undefined]]);
   const face = nodes.approve.documentation[0].text;
-  // 汇总之后用分隔线隔开检查与 PR 两行，写法同 review 插件的批准卡。
-  assert.ok(face.includes('{{overall.summary}}\n\n---\n\n- **检查**：{{if inputs.devices then "设备验收、" else ""}}项目检查、合并前检查、GitHub 检查已通过{{overall.note}}\n- **PR**：{{pr.url}}'), face);
+  // 汇总之后用分隔线隔开检查与 PR 两行，写法同 review 插件的批准卡。卡首是设备验收的分端汇总（approve-card），打回时提示在最上面；分页选过的合并后流程列在 PR 之后。
+  assert.ok(face.includes('{{approve-card.acceptance}}\n{{overall.summary}}'), face);
+  assert.ok(face.includes('{{overall.summary}}\n\n---\n\n- **检查**：{{approve-card.checks}}{{overall.note}}\n- **PR**：{{pr.url}}'), face);
+  const faceIfs = [...face.matchAll(/{{(if [^}]*)}}/g)].map(m => m[1]);
+  assert.deepEqual(faceIfs.map(e => evaluate(e, {}).value), ['', ''], '第一次出卡：没有提示、没有分页清单');
+  assert.deepEqual(faceIfs.map(e => evaluate(e, { 'approval-result': { route: 'approve', feedback: '请勾确认' }, 'approve-card': { route: 'list' }, 'approve-list-next': { body: '已选的合并后流程（批准合并后运行）：部署' } }).value),
+    ['**请勾确认**\n', '\n- 已选的合并后流程（批准合并后运行）：部署']);
   // 汇总：「整理整体评审」每次都经过，用它的（评过有小问题、原有问题时带上）。
   for (const card of [face, nodes.delivery.documentation[0].text]) assert.deepEqual([...card.matchAll(/{{(.*?)}}/g)].map(m => m[1]).filter(e => e.includes('summary')), ['overall.summary']);
   assert.doesNotMatch(face, /勾选|默认|发布说明|暂不合并|部署/);
   const envs = id => Object.fromEntries(values(nodes[id]).filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]));
   const outputs = id => values(nodes[id]).filter(v => v.$type === 'coda:Output').map(v => v.name);
-  assert.deepEqual(envs('approval-result'), { APPROVAL: '=approve', JOINERS: '=joiners.list' });
-  assert.deepEqual(outputs('approval-result'), ['route', 'only', 'picked', 'inputs', 'missing', 'asks', 'needs']);
-  for (const [value, target] of [['stop', 'resume'], ['merge', 'merge']]) assert.equal(route('after-approval', { 'approval-result': { route: value } }), target);
+  assert.deepEqual(envs('approve-card'), { JOINERS: '=joiners.list' });
+  assert.deepEqual(outputs('approve-card'), ['joiners', 'options', 'confirm', 'route', 'acceptance', 'checks']);
+  assert.deepEqual(envs('approval-result'), { APPROVAL: '=approve', JOINERS: '=approve-card.joiners' });
+  assert.deepEqual(outputs('approval-result'), ['route', 'feedback', 'only', 'picked', 'inputs', 'missing', 'asks', 'needs']);
+  // 0 端实测却没勾确认项：打回批准卡；「暂不合并」或确认时版本变了还在用的泳道先回收。
+  for (const [value, target] of [['stop', 'resume'], ['lanes', 'lane-next'], ['approve', 'approve'], ['merge', 'merge']]) assert.equal(route('after-approval', { 'approval-result': { route: value } }), target);
   assert.equal(route('after-merge', { merge: { route: 'conflict' } }), 'resume');
+  assert.equal(route('after-merge', { merge: { route: 'lanes' } }), 'lane-next', '合并冲突或版本变了：还在用的泳道先回收');
   assert.equal(route('after-merge', { merge: { route: 'merged' } }), 'sync-local');
   assert.ok(!elements.some(e => e.id === 'stopped'), '暂不合并不再结束运行');
   for (const id of ['kinds', 'write-notes', 'notes-result', 'deploy', 'publish-preview', 'publish-release']) assert.ok(!nodes[id], id);
@@ -974,16 +859,16 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.deepEqual(envs('merged-inputs'), { INPUTS: '=approval-result.inputs', MISSING: '=approval-result.missing', ASKS: '=approval-result.asks', FILLS: '=fill', NEEDS: '=approval-result.needs', ONLY: '=approval-result.only' });
   assert.equal(route('left', { 'merged-inputs': { only: '["deploy"]' } }), 'run-merged');
   assert.deepEqual(params('run-merged'), { hook: 'merged', only: '=merged-inputs.only', commit: '=merge.commit', inputs: '=merged-inputs.inputs' });
-  assert.deepEqual(elements.filter(e => e.action === 'run-workflows').map(e => e.id), ['abandoned-flows', 'prebuild', 'checks', 'premerge', 'run-merged']);
+  assert.deepEqual(elements.filter(e => e.action === 'run-workflows').map(e => e.id), ['abandoned-flows', 'prebuild', 'checks', 'premerge', 'lane-reclaim', 'abandoned-flows-only', 'run-merged', 'swap-reclaim']);
   for (const [auto, notify] of [[true, false], [false, false], [false, true]]) {
     assert.equal(evaluate(nodes.done.notify.slice(1), { overall: { auto }, approve: { options: { notify } } }).value, auto || notify);
   }
   // 结束时交给发起会话的 afterMerge 写明合并后流程的结果：跑了的是 after-run 写的一句，没跑的各条路都到 done-none；两个结束输出的名字一样（同上一块的简易开发）。
-  assert.deepEqual(values(nodes.done).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'localSync']);
-  assert.deepEqual(values(nodes['done-none']).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'localSync']);
+  assert.deepEqual(values(nodes.done).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'lanes', 'localSync']);
+  assert.deepEqual(values(nodes['done-none']).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'lanes', 'localSync']);
   assert.equal(values(nodes.done).find(v => v.name === 'afterMerge').value, '=after-run.line');
   assert.equal(values(nodes['done-none']).find(v => v.name === 'afterMerge').value, '没有运行合并后的流程，没有什么要再等的');
-  assert.deepEqual(params('after-run'), { RUNS: '=run-merged.runs', JOINERS: '=joiners.list', line: undefined });
+  assert.deepEqual(params('after-run'), { RUNS: '=run-merged.runs', JOINERS: '=approve-card.joiners', line: undefined });
   assert.deepEqual(elements.filter(e => e.targetRef === nodes.done).map(e => e.sourceRef.id), ['after-run'], '只有跑了合并后的流程才到 done');
   // 流程只定位置，不写 Ultra 或模型的知识。
   assert.doesNotMatch(workflow, /ultra|codex|claude|kimi|grok|opencode|cursor|gpt|sonnet|opus|haiku|gemini/i);
@@ -1182,6 +1067,18 @@ test('自动合并：开了且这次运行的整体评审没出过必须修（ov
   for (const expression of ['done', 'done-none'].flatMap(id => [nodes[id].notify, values(nodes[id]).find(v => v.name === 'notify').value])) {
     assert.equal(evaluate(expression.slice(1), { ...stale, overall: { auto: true } }).value, true);
     assert.equal(evaluate(expression.slice(1), { ...stale, overall: { auto: false } }).value, false, '批准卡上没勾通知');
+  }
+  // overall.auto 为真但设备验收全部跳过（0 端实测）：实际按人工批准走，批准卡上勾的合并后流程照跑、「全部完成后通知 Agent」照勾的算。
+  const skipped = { overall: { route: 'accept', auto: true }, inputs: { devices: true, delivery: '' }, acceptance: { route: 'passed', unverified: true }, 'github-checks': { route: 'pass' } };
+  const manual = walk(flow, 'overall-route', { ...skipped, 'approve-card': { route: 'approve' } }, stops);
+  assert.deepEqual([manual.at(-1), manual.includes('joiners'), manual.includes('approve-card')], ['approve', true, true]);
+  assert.ok(!manual.some(id => id.startsWith('confirm')), '不再单独确认：确认项在批准卡上');
+  const picked = { ...skipped, approve: { options: { notify: false, deploy: true } }, 'approval-result': { route: 'merge', only: '["deploy"]', missing: '' }, merge: { reclaim: false } };
+  assert.deepEqual(walk(flow, 'merged-choice', picked, ['run-merged']).slice(-2), ['left', 'run-merged'], '勾了的合并后流程照跑');
+  assert.equal(route('merged-choice', { ...picked, 'approval-result': { only: '[]', missing: '' } }), 'done-none');
+  for (const expression of ['done', 'done-none'].flatMap(id => [nodes[id].notify, values(nodes[id]).find(v => v.name === 'notify').value])) {
+    assert.equal(evaluate(expression.slice(1), picked).value, false, '没勾通知就不通知');
+    assert.equal(evaluate(expression.slice(1), { ...picked, approve: { options: { notify: true } } }).value, true);
   }
 });
 
@@ -1591,7 +1488,8 @@ test('开 PR 只认 origin 这个仓库里同名分支进目标分支的那个�
 test('监督开发与契约开发：确认合并后接 fast-forward-repo（协议 6.53.0 校验通过），参数取合并步骤交出的目标分支、合并提交与仓库，同步结果不挡合并后的流程', async () => {
   for (const name of ['develop', 'develop-contract']) {
     const xml = readFileSync(new URL(`../../../plugins/composer/.coda/workflows/${name}.bpmn`, import.meta.url), 'utf8');
-    await checkLocalSync(xml, name, { from: 'after-merge', next: 'merged-choice' });
+    // 监督开发同步之后先看要不要回收受管泳道（merged-lanes-choice），再到原来的合并后流程。
+    await checkLocalSync(xml, name, { from: 'after-merge', next: name === 'develop' ? 'merged-lanes-choice' : 'merged-choice' });
   }
   // 归属需求交付的成员不在这里合并（交付合并后由需求交付按成员同步），「确认已合并」的结束不经过 sync-local。
   const { nodes, route } = await definition();
@@ -1606,7 +1504,7 @@ test('合并交给 fast-forward-repo 的目标分支是 PR 真实的 base（不�
   f.git('switch', '--detach');
   const url = 'https://ghe.corp.example/acme/app/pull/1';
   writeFileSync(join(f.root, 'artifacts', 'develop.json'), JSON.stringify({ ...f.state(), pr: url }));
-  assert.deepEqual(f.run('merge', { PR_STATE: 'MERGED', PR_URL: url }).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'release', repo: 'ghe.corp.example/acme/app' });
+  assert.deepEqual(f.run('merge', { PR_STATE: 'MERGED', PR_URL: url }).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'release', repo: 'ghe.corp.example/acme/app', reclaim: 'false' });
 });
 
 test('合并写入 GitHub 之前先读 PR：开着但目标分支或提交变了作废这一版、回到进行中、不写；已合并的只读核对，不符就拒绝', t => {
@@ -1622,7 +1520,7 @@ test('合并写入 GitHub 之前先读 PR：开着但目标分支或提交变了
   assert.equal(merges(), 0, '以上都没有写');
   // 已合并：只读核对，不再写。
   const merged = { PR_STATE: 'MERGED' };
-  assert.deepEqual(f.run('merge', merged).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture' });
+  assert.deepEqual(f.run('merge', merged).outputs, { route: 'merged', commit: 'f'.repeat(40), branch: 'main', repo: 'github.com/example/fixture', reclaim: 'false' });
   for (const [extra, wrong] of [[{ PR_BASE_NAME: 'release' }, '目标分支 release'], [{ PR_HEAD: 'a'.repeat(40) }, `提交 ${'a'.repeat(40)}`], [{ PR_NUMBER: '2' }, '编号 2'],
     [{ PR_URL: 'https://github.com/other/repo/pull/1' }, '仓库 https://github.com/other/repo/pull/1'], [{ PR_MERGE_OID: '' }, '没有合并提交']]) {
     assert.match(f.run('merge', { ...merged, ...extra }, 1).stderr, new RegExp(`已合并，但与要合并的不符[\\s\\S]*${wrong}`), wrong);
