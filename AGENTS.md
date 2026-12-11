@@ -13,5 +13,5 @@
 - 开工五问：① 哪个提供方实现？② 走哪个协议的记录或操作？③ 谁是持有机？④ 当前走哪个已上线搭桥入口？⑤ 将来在哪个里程碑替换哪层薄接缝？
 - 日常功能 PR 五项纪律：`base-business-words`、业务 `http-routes`、无预算主库 `storage-columns`、`api-surface` 下业务专用 `window.coda.*` 条目均零新增；`cross-owner-refs`、`cross-owner-writes` 零上升，`cross-owner-methods`、`cross-owner-schema` 保持 0。
 - 插件侧落地：不建私有持久事件总线（事件用协议 `events` 与流程 `publish-event` 或会话命令 `coda event`，订阅用 `coda.on`）；不加业务专用 `window.coda.*` 桥，页面走既有 `window.coda` 授权桥与 `coda-view://record/…`；必须本人批准的走产生 `userOnly` 卡的批准链或原控制面待签链，不让 Agent 代批。
-- 确需预批骨架额度的里程碑 PR，经 `develop-contract` 锁定契约，或经 `develop` 的 `checkContract`、`simple` / `develop-reflect` / `pull-request` 的 `contract` 可选输入，将含 `approved.skeleton` 的契约原文透传给项目 `check` 挂点。
+- 确需预批骨架额度的里程碑 PR，在开工时经 `develop-contract` 锁定契约，或填写 `develop` 的 `checkContract`、`simple` / `develop-reflect` 的 `contract` 可选输入，将含 `approved.skeleton` 的契约原文透传给项目 `check` 挂点。
 - 多仓环境开发时先查 `self/.coda/construction-rules.md` 的单点状态牌与五类需求合法搭桥入口；单仓独立开发按本段执行，正本见 [coda-env 施工活路牌](https://github.com/coda-console/coda-env/blob/main/.coda/construction-rules.md)。

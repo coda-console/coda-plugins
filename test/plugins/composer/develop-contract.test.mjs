@@ -422,7 +422,7 @@ test('派块换人：progress-result 的实例引用与设置拼成 agent 对象
   assert.ok(!doc.includes('「目标 …」') && !doc.includes('agentTarget'));
 });
 
-test('契约只交给提交验收的项目检查：没勾「交用户批准」时 inputs 是 { contract: 原文 }，勾了为空；块级检查带锁定契约，合并前检查不带', async () => {
+test('契约开发向检查透传契约：块级检查始终带锁定契约；提交验收没勾「交用户批准」时 inputs 是 { contract: 原文 }、勾了为空；合并前检查不带', async () => {
   const { params } = await definition();
   const inputs = withContract => evaluateTyped(params('checks').inputs.slice(1), { inputs: { contract: CONTRACT }, pr: typedOutputs({ withContract }) });
   assert.deepEqual(inputs('true'), { contract: CONTRACT }, '原文原样，不重新序列化');
