@@ -146,7 +146,7 @@ test('Claude Code\'s temp root follows CODA_SESSION_TMP, and is left alone when 
 test('session/new lists the concrete models the SDK resolves its rows to, and settings go to the SDK as chosen', async t => {
   const c = await setup(t);
   const init = (await c.request('initialize', { protocolVersion: 1, clientCapabilities: {} })).result;
-  assert.deepEqual(init.agentCapabilities, { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {}, sessionState: {} } } });
+  assert.deepEqual(init.agentCapabilities, { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {}, sessionState: {} } } });
   assert.equal(agentCapabilitiesProblem(init.agentCapabilities._meta), null);
   // It takes a message into the turn going (docs/agent-protocol.md「插话」).
   assert.deepEqual(init._meta, { steering: { supported: true } });
