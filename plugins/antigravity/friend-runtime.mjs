@@ -1,46 +1,29 @@
-import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
-import { Turns } from './agent/turns.mjs';
+import { cleanFiles, eagerTools, killSealed, launchSealed, prepare, readLogin as readCredential, rpc,
+  sealedCapabilities, sealedMessages, sendFrame, sendPrompt, supported, turnState } from './agent/sealed-runtime.mjs';
+export { readLogin, signIn } from './agent/sealed-runtime.mjs';
 
 const KIND = 'antigravity/friend-runtime@1', BRIDGE = 'friends/agent-bridge@1';
 const MCP = fileURLToPath(new URL('./agent/friend-mcp.mjs', import.meta.url));
 const RESOLVE_AGY = fileURLToPath(new URL('./scripts/resolve-agy.mjs', import.meta.url));
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const MAX_BYTES = 1024 * 1024;
-const rpc = { jsonrpc: '2.0' };
-const preset = 'coda-friend';
 const methods = new Set(['initialize', 'session/new', 'session/resume', 'session/prompt', 'session/set_config_option', 'session/cancel']);
 // The project machine's workspace tools are the `workspace__` ones it lists; those (older ones list the first three) are what is exposed.
 const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
-const exec = promisify(execFile);
-const supported = platform => platform === 'darwin' || platform === 'linux';
 let dispose;
-
-export function signIn(text) {
-  const prefix = 'go-keyring-base64:';
-  if (typeof text !== 'string') return null;
-  text = text.trim();
-  if (text.startsWith(prefix)) text = Buffer.from(text.slice(prefix.length), 'base64').toString('utf8');
-  let body;
-  try { body = JSON.parse(text); } catch { return null; }
-  const present = value => typeof value === 'string' && value.length > 0;
-  return present(body?.auth_method) && (present(body?.token?.access_token) || present(body?.token?.refresh_token)) ? text : null;
-}
 
 export async function activate(coda, { launch = start } = {}) {
   const runs = new Map();
@@ -120,14 +103,14 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   fail = (code, message) => Object.assign(new Error(message), { failure: { code, effects: 'none' } }) }) {
   const run = { core, catalog, grant, directory, stop, signal: live, mcpNames: [], workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
-  run.turns = new Turns({ home: () => run.home });
+  run.turns = turnState(run);
   run.flush = []; // notices a new prompt let go of, to be passed on before the next message of agy
   remember(run);
   run.started.promise.catch(() => {});
   const release = () => {
     run.router?.close();
     run.started.reject(live.reason);
-    if (run.child?.pid) { try { process.kill(-run.child.pid, 'SIGKILL'); } catch {} }
+    killSealed(run);
   };
   live.addEventListener('abort', release, { once: true });
   try {
@@ -147,7 +130,9 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
         run.started.reject(error);
         if (!core) stop.abort(error);
         release();
-        throw fail('service_unavailable', error.message);
+        const issue = fail('service_unavailable', error.message);
+        if (core) issue.rpcCode = error.rpcCode ?? -32603;
+        throw issue;
       }
     })();
     const cleanup = (async () => {
@@ -158,8 +143,8 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
       try {
         await run.launching?.catch(() => {});
         await run.closed;
-        if (run.tokenFile) await rm(run.tokenFile, { force: true });
-        if (run.scratch) await rm(run.probe ? run.directory : run.scratch, { recursive: true, force: true });
+        await cleanFiles(run);
+        if (run.probe && run.scratch) await rm(run.directory, { recursive: true, force: true });
       } finally {
         forget();
         run.done.resolve();
@@ -169,21 +154,11 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
     async function* messages() {
       try {
         if (!core) yield { ready: true };
-        const child = await run.started.promise;
-        for await (const value of readFrames(Readable.toWeb(child.stdout), { maxBytes: core ? 2 * MAX_BYTES : MAX_BYTES })) {
-          if (value?.jsonrpc !== '2.0') continue;
-          for (const late of run.flush.splice(0)) yield late;
-          const screened = run.turns.screen(value);
-          for (const held of screened.before) yield held;
-          if (!screened.keep) continue;
-          if (value.method && Object.hasOwn(value, 'id')) {
-            // The only executable workspace tools come from the fixed MCP. Approval is handled on the controller.
-            await send(run, { ...rpc, id: value.id, error: { code: -32601, message: '出借端不接受 ACP 工具回调' } });
-            continue;
-          }
-          if (core && Object.hasOwn(run, 'initializeId') && value.id === run.initializeId && !value.method && value.result) {
+        await run.started.promise;
+        for await (const value of sealedMessages(run, core ? 2 * MAX_BYTES : MAX_BYTES, '出借端不接受 ACP 工具回调')) {
+          if (Object.hasOwn(run, 'initializeId') && value.id === run.initializeId && !value.method && value.result) {
             delete run.initializeId;
-            value.result.agentCapabilities = { ...value.result.agentCapabilities, loadSession: true };
+            sealedCapabilities(value.result);
           }
           const opening = run.go.get(value.id);
           if (opening && !value.method) {
@@ -197,11 +172,11 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
           if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
           yield value;
         }
-      } finally { run.turns.clear(); run.flush.length = 0; if (!core) { stop.abort(); await cleanup; } }
+      } finally { if (!core) { stop.abort(); await cleanup; } }
     }
     return { output: messages(), done: cleanup, send: async value => {
       try { await input(run, value); } catch (error) {
-        if (!core || live.aborted || error.code) throw error;
+        if (!core || live.aborted || error.code || error.rpcCode) throw error;
         if (!Object.hasOwn(value, 'id')) return;
         throw Object.assign(error, { rpcCode: (methods.has(value.method) || value.method === 'session/load') ? -32602 : -32601 });
       }
@@ -211,8 +186,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
     run.router?.close();
     try {
       await run.closed;
-      if (run.tokenFile) await rm(run.tokenFile, { force: true });
-      if (run.scratch) await rm(run.scratch, { recursive: true, force: true });
+      await cleanFiles(run);
     } finally {
       forget();
       run.done.resolve();
@@ -267,83 +241,30 @@ async function boundAgy(coda, signal) {
   return JSON.parse(output);
 }
 
-// The CLI's own token file, read from the lender's home (never the friend session's private one).
-const fileLogin = async (homeDir, read) => signIn(await read(join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8').catch(() => null));
-
-export async function readLogin(signal, { platform = process.platform, homeDir = homedir(), run = exec, readFile: read = readFile } = {}) {
-  const ask = async (command, args) => signIn((await run(command, args, { timeout: 5000, maxBuffer: MAX_BYTES, signal })).stdout);
-  if (platform === 'darwin') {
-    return await ask('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w']).catch(() => null)
-      ?? await fileLogin(homeDir, read);
-  }
-  if (platform === 'linux') {
-    return await fileLogin(homeDir, read)
-      ?? await ask('secret-tool', ['lookup', 'service', 'gemini', 'username', 'antigravity']).catch(() => null);
-  }
-  return null;
-}
-
-export async function start(run, { executable, login = readLogin, spawnAgent = spawn, platform = process.platform }) {
+export async function start(run, { executable, login = readCredential, spawnAgent, platform = process.platform }) {
   if (!supported(platform)) throw new Error('Antigravity 只能在 macOS 或 Linux 的出借端借出');
   const binary = await executable(run.signal);
   if (!binary) throw new Error('出借机没有可用的 Antigravity CLI');
   const agy = await realpath(binary).catch(() => { throw new Error('出借机没有可用的 Antigravity CLI'); });
-  const token = await login(run.signal).catch(() => null);
-  if (!token) throw new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录');
+  const token = await login(run.signal);
+  if (!token) throw Object.assign(new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录'), { rpcCode: -32000 });
   run.signal.throwIfAborted();
   if (!run.catalog) run.workspaceTools.push(...(await run.discover()).filter(name => name.startsWith('workspace__')));
   run.signal.throwIfAborted();
-  await mkdir(run.directory, { recursive: true, mode: 0o700 });
-  const directory = await realpath(run.directory);
-  const scratch = await mkdtemp(join(directory, 'process-'));
-  run.scratch = scratch;
-  const home = join(directory, 'home'), cwd = join(directory, 'workspace');
-  const config = join(home, '.gemini', 'config'), agent = join(config, 'agents', preset);
-  const data = join(home, '.gemini', 'antigravity-cli');
-  await mkdir(agent, { recursive: true, mode: 0o700 });
-  await mkdir(data, { recursive: true, mode: 0o700 });
-  await mkdir(cwd, { recursive: true, mode: 0o700 });
   const node = await realpath(process.execPath);
   const shim = await realpath(MCP);
-  const eager = Object.fromEntries(run.workspaceTools.map(name => [name, { eager: true }]));
-  await writeFile(join(agent, 'agent.md'), ['---', `name: ${preset}`, 'description: Coda friend agent',
-    'mainAgent: true', 'subagent: false', 'inheritCustomizations: false', 'inheritMcp: true', 'tools: []', '---',
-    'Use the workspace MCP tools with project-relative paths. All project files and commands are on the controller.',
-  ].join('\n'));
-  await writeFile(join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: {
-    workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eager },
+  await prepare(run, { kind: 'friend', token, mcpServers: {
+    workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eagerTools(run.workspaceTools) },
     ...Object.fromEntries([...run.mcpTools].map(([name, names]) => [name, {
-      command: node, args: [shim, run.router.url + '/' + name, ...names],
-      tools: Object.fromEntries(names.map(tool => [tool, { eager: true }])),
+      command: node, args: [shim, run.router.url + '/' + name, ...names], tools: eagerTools(names),
     }])),
-  } }));
-  const tokenFile = join(data, 'antigravity-oauth-token');
-  const temporary = join(scratch, 'token');
-  await writeFile(temporary, token, { mode: 0o600, flag: 'wx' });
-  await rename(temporary, tokenFile);
-  run.tokenFile = tokenFile;
-  await writeFile(join(data, 'settings.json'), JSON.stringify({ disableTelemetry: true }));
-  run.cwd = cwd;
-  run.home = home;
-  run.signal.throwIfAborted();
-
-  const child = spawnAgent(agy, ['acp', '--agent', preset, '--disable-telemetry', '--dangerously-skip-permissions'], {
-    cwd, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
-    env: { HOME: home, TMPDIR: scratch, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8',
-      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
-  });
-  run.child = child;
-  child.stdin.on('error', () => {});
-  run.closed = new Promise(resolve => child.once('close', resolve));
-  await new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('spawn', resolve);
-  }).catch(() => { throw new Error('出借机无法在隔离环境启动 Antigravity'); });
+  } });
+  await launchSealed(run, agy, { spawnAgent }).catch(() => { throw new Error('出借机无法在隔离环境启动 Antigravity'); });
 }
 
 async function input(run, value) {
   const { id, params = {} } = value;
-  const method = run.core && value.method === 'session/load' ? 'session/resume' : value.method;
+  const method = value.method === 'session/load' ? 'session/resume' : value.method;
   const reject = message => { throw new Error(message); };
   if (run.core && !method) return; // Core answers unsupported server callbacks.
   if (!methods.has(method)) return reject('这次 Antigravity 好友会话不支持该操作');
@@ -403,14 +324,7 @@ async function input(run, value) {
       }
     }
     const prompt = Array.isArray(params.prompt) ? params.prompt.filter(item => item?.type === 'text' || item?.type === 'image') : [];
-    // Registered before the write, so that an answer cannot come first; undone when the write fails.
-    const tracked = Object.hasOwn(value, 'id');
-    run.signal.throwIfAborted();
-    if (tracked) run.flush.push(...run.turns.begin(id, run.selected));
-    try { return await send(run, { ...rpc, id, method, params: { sessionId: run.selected, prompt } }); } catch (error) {
-      if (tracked) run.turns.abandon(id);
-      throw error;
-    }
+    return sendPrompt(run, id, run.selected, prompt);
   }
   if (method === 'session/set_config_option') {
     const { configId, value } = params;
@@ -422,7 +336,7 @@ async function input(run, value) {
 
 async function send(run, message) {
   run.signal.throwIfAborted();
-  return new Promise((resolve, reject) => run.child.stdin.write(JSON.stringify(message) + '\n', error => error ? reject(error) : resolve()));
+  return sendFrame(run.child.stdin, message);
 }
 
 // A named source's tools as the project machine lists them (none given: the workspace's), within one budget of 10 seconds. A

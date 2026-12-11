@@ -47,7 +47,7 @@ const coda = config.mcpServers.coda && new Promise(resolve => {
 const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
 createInterface({ input: process.stdin }).on('line', async line => {
   const { id, method, params } = JSON.parse(line);
-  if (method === 'initialize') reply(id, { protocolVersion: 1, agentCapabilities: {} });
+  if (method === 'initialize') reply(id, { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } });
   if (method === 'session/new') reply(id, { sessionId: '11111111-1111-4111-8111-111111111111' });
   if (method === 'session/prompt') reply(id, { stopReason: 'end_turn', _meta: { prompt: params.prompt, tools: await listed.promise, eager: Object.keys(config.mcpServers.workspace.tools), coda: await coda } });
 });
