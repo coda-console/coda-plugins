@@ -51,7 +51,7 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
   const peers = new Map(), holders = new Map(), listSeq = new Map();
   let observations = 0;
   let machineId = null, machineName = null, watching = false, stopped = false;
-  let pending = true, publishing = null, timer = null, delay = RETRY_FIRST;
+  let pending = true, publishing = null, timer = null, delay = RETRY_FIRST, rewatching = null;
   disposables.push({ dispose() {
     stopped = true;
     if (timer !== null) cancel(timer);
@@ -97,7 +97,14 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
   const forbidden = () => error('forbidden', '研究记忆的工具只接受本机机主会话的调用');
   async function localId() {
     if (machineId) return machineId;
-    try { return (await coda.list(MACHINE, { scope: 'local' })).find(entry => entry?.local)?.id ?? null; } catch { return null; }
+    let entry;
+    try { entry = (await coda.list(MACHINE, { scope: 'local' })).find(one => one?.local); } catch { return null; }
+    // 核实到的本机 ID 记下来：分页 digest 与返回的 machineId 都绑定它，watch 之后送达同一 ID 时续页不失效。
+    if (entry?.id) {
+      machineId = entry.id;
+      machineName ??= entry.spec?.name ?? null;
+    }
+    return entry?.id ?? null;
   }
   async function gate(ctx) {
     const caller = ctx?.caller, parent = caller?.parent;
@@ -134,15 +141,18 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       return { status: response.status, value };
     } catch { return { status: 0 }; }
   }
-  // 问遍别的机器（并发）：answers 是回答合规的，missed 是问不到的（离线提示、连不上、超时、拒绝、回包不对）。
+  // 问遍别的机器（并发）：answers 是回答合规的，errors 是在线却报了业务错误的（存储或配置坏了等），
+  // missed 是问不到的（离线提示、连不上、超时、拒绝、回包不对）。
   async function survey(payload, accept) {
-    const answers = [], missed = [];
+    const answers = [], errors = [], missed = [];
     await Promise.all([...peers.values()].map(async peer => {
       const { status, value } = peer.offline ? { status: 0 } : await send(peer, payload);
-      if (status === 200 && accept(value?.result)) answers.push({ peer, result: value.result }); else missed.push(peer);
+      if (status === 200 && accept(value?.result)) answers.push({ peer, result: value.result });
+      else if (status === 200 && /^[a-z_]+$/.test(value?.error?.code ?? '')) errors.push({ peer, code: value.error.code, message: String(value.error.message ?? '').slice(0, 2000) });
+      else missed.push(peer);
     }));
     if (!watching) missed.push({ name: '空间里的其他机器（还没读到它们的节点记录）' });
-    return { answers, missed };
+    return { answers, errors, missed };
   }
   const where = holder => holder.local ? `本机（${holder.name}）` : holder.name;
   const observe = (seq, name, machine, held) => {
@@ -160,9 +170,10 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
   // → discovery_incomplete，不把问不到当成没有、不另建。节点记录按设计不公布名单，长期合盖的笔记本会一直问不到：
   // 与这本无关的机器离线不阻断唯一在线持有机的读写；它上线后若也持有同名本，下一次即报 name_conflict 停写。
   async function locate(name, settings, complete) {
+    await ensureWatch();
     const seq = ++observations;
     const mine = settings.disabledNames.includes(name) ? null : await service.count(contextOf(name, settings)).catch(failure => { throw rethrow(failure); });
-    const { answers, missed } = await survey({ action: 'probe', name }, result => isObject(result) && (result.total === null || (Number.isSafeInteger(result.total) && result.total >= 0)));
+    const { answers, errors, missed } = await survey({ action: 'probe', name }, result => isObject(result) && (result.total === null || (Number.isSafeInteger(result.total) && result.total >= 0)));
     const found = [...mine === null ? [] : [{ ...self(), total: mine }],
       ...answers.filter(answer => answer.result.total !== null).map(({ peer, result }) => ({ ...peer, total: result.total }))];
     observe(seq, name, machineId, mine !== null);
@@ -170,6 +181,11 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     if (found.length > 1) {
       throw error('name_conflict', `记忆本 ${name} 在空间里有 ${found.length} 台机器启用（${found.map(where).join('、')}）：为免混写，这次没有读写，各份原样保留。`
         + `在要放弃的那几台把 ${name} 加进研究记忆设置 memory.disabledNames（文件不删），之后重试即收敛到剩下的一份`);
+    }
+    // 在线的机器报存储或配置错误：它那份可能就是这本，不当作问不到、也不转去别台。
+    if (errors.length) {
+      const [{ peer, code, message }] = errors;
+      throw error(code, `${peer.name} 上的记忆本 ${name} 报错（${code}：${message}），无法确认它在空间里的唯一归属：这次没有读写；先在那台修好再试`);
     }
     const incomplete = () => error('discovery_incomplete', `还不能确认记忆本 ${name} 在空间里有没有、在哪台（${missed.map(peer => peer.name).join('、')} 现在问不到）：`
       + '为免另建副本或混写，这次没有读写；稍后重试');
@@ -202,10 +218,12 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     const { cursor, limit = 50 } = input;
     if (cursor !== undefined && !isName(cursor)) throw invalid('cursor 须为上一页给出的 next');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_LIMIT_MAX) throw invalid(`limit 必须是 1 至 ${LIST_LIMIT_MAX} 的整数`);
+    await ensureWatch();
     const seq = ++observations;
     const mine = await service.books({ stateDir, settings }, settings.disabledNames).catch(failure => { throw rethrow(failure); });
-    const { answers, missed } = await survey({ action: 'list' }, result => isObject(result) && Array.isArray(result.books)
+    const { answers, errors, missed: unreached } = await survey({ action: 'list' }, result => isObject(result) && Array.isArray(result.books)
       && result.books.every(book => isName(book?.name) && Number.isSafeInteger(book.total) && book.total >= 0));
+    const missed = [...unreached, ...errors.map(({ peer }) => peer)];
     const byName = new Map();
     const add = (books, { machine, name }) => {
       for (const book of books) byName.set(book.name, [...byName.get(book.name) ?? [], { machine: name, machineId: machine, total: book.total }]);
@@ -282,6 +300,9 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       if (settings.disabledNames.includes(name)) throw disabledHere(name);
       const known = (await declaredNames()).includes(name);
       if (known && operation === 'wake') {
+        if (rest.part > 1 || rest.snapshot !== undefined || rest.digest !== undefined) {
+          throw error('book_not_found', `记忆本 ${name} 在续页期间已不可用：请不带 part、snapshot、digest 重新 wake`);
+        }
         return tagged({ awake: true, name, total: 0, text: `记忆本 ${name} 已在工作区声明，空间里还没有：用 memory_engine_note 记下第一条即在本机建出它。` });
       }
       if (!known || operation !== 'note') {
@@ -297,6 +318,25 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     return tagged(operation === 'wake' ? { ...result, machine: at.name, machineId: at.machine } : result);
   };
   for (const operation of OPERATIONS) disposables.push(coda.handle(ENGINE, operation, handle(operation)));
+
+  // 别台节点记录的监听：启动时建不起来就在之后每次 locate、list 前重试，宿主恢复后不用重启插件；同一时刻只建一次。
+  async function ensureWatch() {
+    if (!watching && !stopped) await (rewatching ??= watchPeers().finally(() => { rewatching = null; }));
+  }
+  async function watchPeers() {
+    try {
+      const disposable = await coda.watch(ENGINE, ({ type, entry }) => {
+        if (stopped || entry?.local !== false || entry.plugin !== SELF || typeof entry.owner !== 'string') return;
+        if (type === 'DELETED') peers.delete(entry.owner);
+        else peers.set(entry.owner, { machine: entry.owner, name: entry.spec?.machine || entry.location || entry.owner, record: { kind: ENGINE, id: entry.id }, offline: entry.offline === true });
+      }, { scope: 'available' });
+      if (stopped) await disposable.dispose();
+      else {
+        disposables.push(disposable);
+        watching = true;
+      }
+    } catch (failure) { report('读不到别台的研究记忆记录，按名操作会报 discovery_incomplete')(failure); }
+  }
 
   // ---- 持有端：私有流 ----
 
@@ -320,7 +360,11 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       if (body.action === 'list') return reply(200, { result: { books: await service.books({ stateDir, settings }, settings.disabledNames) } });
       if (body.action === 'probe') return reply(200, { result: { total: disabled ? null : await service.count(contextOf(body.name, settings)) } });
       if (disabled) return refuse(200, 'book_not_found', `没有名为 ${body.name} 的记忆本`);
-      return reply(200, { result: await service[body.action]({ ...contextOf(body.name, settings), remote: true, regexMs, clock, signal: ctx.signal }, body.input ?? {}) });
+      // wake 的分页 digest 绑定本机 ID：核实不到就不签发（holder 为 null 的续页之后会失效），让对方稍后重试；
+      // 显式传入核实到的 ID，期间机器记录的 DELETED 事件把 machineId 清空也不影响这一次。
+      const holder = body.action === 'wake' ? await localId() : machineId;
+      if (body.action === 'wake' && !holder) return refuse(200, 'service_unavailable', '持有机暂时无法核实本机身份，请稍后重试');
+      return reply(200, { result: await service[body.action]({ ...contextOf(body.name, settings), holder, remote: true, regexMs, clock, signal: ctx.signal }, body.input ?? {}) });
     } catch (failure) {
       if (/^[a-z_]+$/.test(failure?.code ?? '')) return reply(200, { error: { code: failure.code, message: failure.message, effects: failure.written ? 'some' : 'none' } });
       report(`持有端处理 ${body.action} 失败`)(failure);
@@ -341,14 +385,7 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       if (timer === null) flush();
     }, { scope: 'local' }));
   } catch (failure) { report('读不到本机的机器名，用主机名')(failure); }
-  try {
-    disposables.push(await coda.watch(ENGINE, ({ type, entry }) => {
-      if (stopped || entry?.local !== false || entry.plugin !== SELF || typeof entry.owner !== 'string') return;
-      if (type === 'DELETED') peers.delete(entry.owner);
-      else peers.set(entry.owner, { machine: entry.owner, name: entry.spec?.machine || entry.location || entry.owner, record: { kind: ENGINE, id: entry.id }, offline: entry.offline === true });
-    }, { scope: 'available' }));
-    watching = true;
-  } catch (failure) { report('读不到别台的研究记忆记录，按名操作会报 discovery_incomplete')(failure); }
+  await ensureWatch();
   if (stopped) return;
   await flush();
 }

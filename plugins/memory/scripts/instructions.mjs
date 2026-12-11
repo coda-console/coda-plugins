@@ -10,7 +10,7 @@ export function formatInstructions(names, problems = []) {
   if (!names.length) return '';
   const several = names.length > 1;
   return [
-    `当前工作区声明了研究记忆：${names.join('、')}。开工前调 memory_engine_wake（省略 name）${several ? '，按返回的 books 逐本调 wake（带上 name 与 wakeLines），' : '，'}按 next 续调到 awake 为 true；返回 blocked 时先按 nap 提示压缩再重调。`,
+    `当前工作区声明了研究记忆：${names.join('、')}。开工前调 memory_engine_wake（省略 name）${several ? '，对返回的 books 里 state 为 pending 的每本依次调 wake（带上它的 name 与 wakeLines），跳过 deferred 的，' : '，'}按 next 续调到 awake 为 true；返回 blocked 时先按 nap 提示压缩再重调。`,
     `任何结果带 nap 时立刻调 memory_engine_nap（带上提示里的 name）完成压缩，再做别的。${several ? '声明了多本，note、nap、recall、zoom、forget 都要带 name。' : ''}`,
     '只记已在默认分支或本次改动确定会合入的长期结论，用 memory_engine_note 记成一行并附仓内出处。',
     `子 Agent 不得写记忆（不调 note、nap、forget）。详见 Skill research-memory。${problems.length ? `没有生效的声明：${problems.join('；')}。` : ''}`,

@@ -82,6 +82,7 @@ test('复合环境只读成员根的声明：多本列出全部名字并要求�
   assert.equal(text, formatInstructions(['alpha-notes', 'zeta-notes']));
   assert.match(text, /alpha-notes、zeta-notes/);
   assert.match(text, /books/);
+  assert.match(text, /state 为 pending 的每本依次调 wake[^\n]*跳过 deferred/);
   assert.match(text, /都要带 name/);
   assert.doesNotMatch(text, /container-root|deep-notes/);
   assert.ok(lines(text).length <= 5);

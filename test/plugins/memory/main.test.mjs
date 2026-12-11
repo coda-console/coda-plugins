@@ -114,20 +114,21 @@ test('机主门禁：访客、无人证、插件代调、别台直接调用、�
   assert.deepEqual(snapshot(a.state), before);
 });
 
-test('机器监听还没给出本机 ID 时现查本机记录；查不到或查询失败就拒绝，且不查工作区', async t => {
+test('机器监听还没给出本机 ID 时现查本机记录；查不到或查询失败就拒绝，且不查工作区；查到后记下', async t => {
   const [a] = await space(t, ['甲'], { prepare: node => {
     const watch = node.host.coda.watch.bind(node.host.coda);
     node.host.coda.watch = async (kind, ...rest) => kind === MACHINE ? { dispose() {} } : watch(kind, ...rest);
   } });
   const list = t.mock.method(a.host.coda, 'list');
-  assert.deepEqual(await a.call('wake'), { awake: true, declared: false, books: [], text: '' });
-  assert.deepEqual(list.mock.calls[0].arguments, [MACHINE, { scope: 'local' }]);
-  const queried = a.host.coda.query.mock.callCount();
   list.mock.mockImplementationOnce(async () => []);
   await assert.rejects(a.call('wake'), { code: 'forbidden' });
   list.mock.mockImplementationOnce(async () => { throw new Error('宿主读取失败'); });
   await assert.rejects(a.call('wake'), { code: 'forbidden' });
-  assert.equal(a.host.coda.query.mock.callCount(), queried);
+  assert.equal(a.host.coda.query.mock.callCount(), 0);
+  assert.deepEqual(await a.call('wake'), { awake: true, declared: false, books: [], text: '' });
+  assert.deepEqual(list.mock.calls[2].arguments, [MACHINE, { scope: 'local' }]);
+  assert.deepEqual(await a.call('wake'), { awake: true, declared: false, books: [], text: '' });
+  assert.equal(list.mock.callCount(), 3);
 });
 
 test('本机按名走通八个工具：create 不覆盖，list 汇总持有机，结果都带 name，wake 带持有机', async t => {
@@ -549,4 +550,137 @@ test('较新的完整 list 已确认某台没有的名字（缓存里原本没�
   b.down = true;
   assert.equal((await c.call('note', { name: 'dup', text: '写到甲' })).id, 0);
   assert.equal((await c.call('wake', { name: 'dup' })).machine, '甲机');
+});
+
+test('在线持有机报存储或配置错误时阻断选路：不当作问不到、不转写进另一台同名本', async t => {
+  const [a, b, c] = await space(t, ['甲', '乙', '丙']);
+  for (const node of [a, b]) await service.note({ name: 'dup', stateDir: node.state, settings: { wakeLines: 96 }, create: true }, { text: `${node.name}的历史` });
+  writeFileSync(join(a.book('dup'), 'config'), 'NOT_A_KNOB=1\n');
+  declare(c.repo, 'dup');
+  c.workspace(c.repo);
+  const before = readFileSync(join(b.book('dup'), 'LOG.txt'));
+  await assert.rejects(c.call('note', { name: 'dup', text: '不能转写进乙' }), { code: 'config_invalid', effects: 'none', message: /甲机.*dup.*唯一归属/ });
+  await assert.rejects(c.call('wake', { name: 'dup' }), { code: 'config_invalid', effects: 'none' });
+  assert.deepEqual(readFileSync(join(b.book('dup'), 'LOG.txt')), before);
+  assert.deepEqual(readdirSync(c.state), []);
+  // list 不被单台损坏打断：那台列为 unavailable。
+  const listed = await c.call('list');
+  assert.equal(listed.complete, false);
+  assert.deepEqual(listed.unavailable, [{ machine: '甲机', machineId: 'm1' }]);
+});
+
+test('已声明的本在续页期间消失：带续页状态的旧 wake 报 book_not_found，不当成空本', async t => {
+  const [a, , c] = await space(t, ['甲', '乙', '丙']);
+  await a.call('create', { name: 'paged' });
+  for (const text of ['第一条', '第二条', '第三条']) await a.call('note', { name: 'paged', text });
+  writeFileSync(join(a.book('paged'), 'config'), 'PART_LINES=1\n');
+  declare(c.repo, 'paged');
+  c.workspace(c.repo);
+  const first = await c.call('wake', { name: 'paged' });
+  assert.ok(first.next);
+  await a.settings({ 'memory.disabledNames': [{ name: 'paged' }] });
+  await assert.rejects(c.call('wake', first.next), { code: 'book_not_found', effects: 'none', message: /续页期间/ });
+  assert.equal((await c.call('wake', { name: 'paged' })).total, 0);
+});
+
+test('机器 watch 未送达时回退核实的本机 ID 绑定到 digest：watch 稍后送达同一 ID 续页照常，不同持有机的 digest 不同', async t => {
+  const deliver = new Map();
+  const [a, b, c] = await space(t, ['甲', '乙', '丙'], { prepare: node => {
+    if (node.id === 'm3') return;
+    const watch = node.host.coda.watch.bind(node.host.coda);
+    node.host.coda.watch = async (kind, ...rest) => {
+      if (kind !== MACHINE) return watch(kind, ...rest);
+      deliver.set(node.id, () => watch(kind, ...rest));
+      return { dispose() {} };
+    };
+  } });
+  const now = new Date('2026-01-02T03:04:05Z');
+  for (const node of [a, b]) {
+    for (const text of ['第一条', '第二条', '第三条']) await service.note({ name: 'paged', stateDir: node.state, settings: { wakeLines: 96 }, create: true, now }, { text });
+    writeFileSync(join(node.book('paged'), 'config'), 'PART_LINES=1\n');
+  }
+  await b.settings({ 'memory.disabledNames': [{ name: 'paged' }] });
+  // 先经私有流（甲还没被公开入口调过），再经甲的公开入口。
+  const forwarded = await c.call('wake', { name: 'paged' });
+  assert.equal(forwarded.machineId, 'm1');
+  const local = await a.call('wake', { name: 'paged' });
+  assert.equal(local.machineId, 'm1');
+  assert.equal(local.next.digest, forwarded.next.digest);
+  await deliver.get('m1')();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await c.call('wake', forwarded.next)).part, 2);
+  assert.equal((await a.call('wake', local.next)).part, 2);
+  await a.settings({ 'memory.disabledNames': [{ name: 'paged' }] });
+  await b.settings({ 'memory.disabledNames': [] });
+  const other = await b.call('wake', { name: 'paged' });
+  assert.equal(other.machineId, 'm2');
+  assert.equal(other.text, local.text);
+  assert.notEqual(other.next.digest, local.next.digest);
+});
+
+test('节点监听首次建立失败后，下次按名操作自动重试，宿主恢复即发现远端持有机', async t => {
+  const errors = t.mock.method(console, 'error', () => {});
+  let broken = true;
+  const [a, b] = await space(t, ['甲', '乙'], { prepare: node => {
+    if (node.id !== 'm1') return;
+    const watch = node.host.coda.watch.bind(node.host.coda);
+    node.host.coda.watch = async (kind, ...rest) => {
+      if (kind === ENGINE && broken) throw new Error('宿主拒绝监听');
+      return watch(kind, ...rest);
+    };
+  } });
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /读不到别台的研究记忆记录/);
+  await service.create({ name: 'remote-book', stateDir: b.state, settings: { wakeLines: 96 } });
+  await assert.rejects(a.call('wake', { name: 'remote-book' }), { code: 'discovery_incomplete', effects: 'none' });
+  broken = false;
+  assert.equal((await a.call('wake', { name: 'remote-book' })).machine, '乙机');
+  assert.equal((await a.call('list')).complete, true);
+});
+
+test('持有机核实不到本机 ID 时远程 wake 报 service_unavailable、不签发 next；恢复后签发的 next 续到第 2 页', async t => {
+  let deliver;
+  const [a, , c] = await space(t, ['甲', '乙', '丙'], { prepare: node => {
+    if (node.id !== 'm1') return;
+    const watch = node.host.coda.watch.bind(node.host.coda);
+    node.host.coda.watch = async (kind, ...rest) => {
+      if (kind !== MACHINE) return watch(kind, ...rest);
+      deliver = () => watch(kind, ...rest);
+      return { dispose() {} };
+    };
+  } });
+  for (const text of ['第一条', '第二条', '第三条']) await service.note({ name: 'paged', stateDir: a.state, settings: { wakeLines: 96 }, create: true }, { text });
+  writeFileSync(join(a.book('paged'), 'config'), 'PART_LINES=1\n');
+  const list = a.host.coda.list.bind(a.host.coda);
+  let failing = true;
+  a.host.coda.list = async (kind, ...rest) => {
+    if (kind === MACHINE && failing) throw new Error('宿主读取失败');
+    return list(kind, ...rest);
+  };
+  await assert.rejects(c.call('wake', { name: 'paged' }), { code: 'service_unavailable', effects: 'none', message: /无法核实本机身份/ });
+  failing = false;
+  const first = await c.call('wake', { name: 'paged' });
+  assert.ok(first.next);
+  await deliver();
+  await new Promise(resolve => setImmediate(resolve));
+  const second = await c.call('wake', first.next);
+  assert.equal(second.part, 2);
+  assert.equal(second.machineId, 'm1');
+});
+
+test('持有机核实不到本机 ID 时，经私有流 wake 已停用的本仍报 book_not_found', async t => {
+  const [a, b] = await space(t, ['甲', '乙'], { prepare: node => {
+    if (node.id !== 'm1') return;
+    const watch = node.host.coda.watch.bind(node.host.coda);
+    node.host.coda.watch = async (kind, ...rest) => kind === MACHINE ? { dispose() {} } : watch(kind, ...rest);
+  } });
+  await service.create({ name: 'hidden', stateDir: a.state, settings: { wakeLines: 96 } });
+  await a.settings({ 'memory.disabledNames': [{ name: 'hidden' }] });
+  const list = a.host.coda.list.bind(a.host.coda);
+  a.host.coda.list = async (kind, ...rest) => {
+    if (kind === MACHINE) throw new Error('宿主读取失败');
+    return list(kind, ...rest);
+  };
+  const response = await a.peer({ action: 'wake', name: 'hidden', input: {} }, { machine: b.id, plugin: 'memory', role: 'backend' });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).error.code, 'book_not_found');
 });
