@@ -386,7 +386,8 @@
               "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
               "label": {"type":"string"},
               "quota": {"type":["object","null"]},
-              "shareQuota": {"type":"boolean"}
+              "shareQuota": {"type":"boolean"},
+              "requestId": {"type":"string","minLength":1,"maxLength":256}
             }, "required": ["agent","subject","grant"], "additionalProperties": false },
             "result": {"type":"object"}
           },
@@ -396,15 +397,25 @@
               "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "label": {"type":"string"},
               "quota": {"type":["object","null"]},
-              "shareQuota": {"type":"boolean"}
+              "shareQuota": {"type":"boolean"},
+              "requestId": {"type":"string","minLength":1,"maxLength":256}
             }, "required": ["agent","grant"], "additionalProperties": false },
             "result": {"type":"object"}
           },
           "revoke-grant": {
             "input": { "type": "object", "properties": {
               "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
-              "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
+              "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+              "requestId": {"type":"string","minLength":1,"maxLength":256}
             }, "required": ["agent","grant"], "additionalProperties": false },
+            "result": {"type":"object"}
+          },
+          "lookup-request": {
+            "description": "只读查回带 requestId 的 grant、edit-grant、revoke-grant 在本机正本里的结果：found、not-found，或副作用没做完的 pending。",
+            "safe": true,
+            "input": { "type": "object", "properties": {
+              "requestId": {"type":"string","minLength":1,"maxLength":256}
+            }, "required": ["requestId"], "additionalProperties": false },
             "result": {"type":"object"}
           },
           "bind-participant": {
@@ -461,7 +472,7 @@
           }
         },
         "permissions": {
-          "manage": { "title": "管理本空间 Agent 授权", "read": true, "operations": ["list-grants","bound-root","grant","edit-grant","revoke-grant","bind-participant"] },
+          "manage": { "title": "管理本空间 Agent 授权", "read": true, "operations": ["list-grants","lookup-request","bound-root","grant","edit-grant","revoke-grant","bind-participant"] },
           "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"] },
           "execution-grant": { "title": "读取本机隔离运行时的好友授权", "read": true, "operations": ["execution-grant"] }
         },

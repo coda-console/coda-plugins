@@ -38,9 +38,10 @@ import { createHolder } from './lib/rpc-holder.mjs';
 import { createRpcStore } from './lib/rpc-store.mjs';
 import { createTransitRuntimes } from './lib/transit-runtime.mjs';
 
-const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'ledger.list'];
-const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.targets'];
-const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.preview', 'packets.claim', 'packets.estimate', 'packets.sources',
+// `*.lookup`：只读查回带 requestId 的写操作结果（lib/request-log.mjs），不看重试窗口。
+const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'grants.lookup', 'ledger.list'];
+const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.lookup', 'agents.targets'];
+const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.lookup', 'packets.preview', 'packets.claim', 'packets.estimate', 'packets.sources',
   'packets.unresolved', 'packets.writeOff'];
 const TARGET_KIND = 'remote-exec/machine@1';
 let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
@@ -50,13 +51,14 @@ const handles = [];
 export async function activate(coda) {
   const dir = coda.plugin.state;
   gateway = createGateway(coda, dir);
-  const sessionShares = createSessionRead(coda, gateway);
+  const sessionShares = createSessionRead(coda, gateway, { dir });
   // 好友页的「共享」一节用的：持有方的五个操作、调用方的代理记录、可授出的 remote-exec 记录。
   const shared = {
     'sessions.list': sessionShares.list,
     'sessions.targets': sessionShares.targets,
     'sessions.grant': sessionShares.grant,
     'sessions.revoke': sessionShares.revoke,
+    'sessions.lookup': sessionShares.lookup,
     ...Object.fromEntries(HOLDER_ACTIONS.map(name => [name, input => {
       if (!holder) throw new Error('这台机器没有插件状态目录，好友授权存不下');
       return holder.self[name](input);
@@ -81,6 +83,7 @@ export async function activate(coda) {
     // 本机的在前，然后是同一空间里别的机器自己的；只列 remote-exec 提供的（好友分享来的代理记录 provider 是 friends，不列）。
     'grants.targets': async () => (await coda.list(TARGET_KIND)).filter(entry => entry.plugin === 'remote-exec')
       .map(entry => ({ id: entry.id, name: entry.spec?.name ?? entry.id, os: entry.spec?.os ?? '', user: entry.spec?.user ?? '', available: entry.status?.available === true, local: entry.local === true,
+        owner: entry.owner ?? null,
         restrictHint: sandboxHint(entry.spec?.os) })),
   };
   coda.views.register('friends', {

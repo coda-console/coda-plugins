@@ -32,6 +32,7 @@ import { certStateOf, statusOf } from './friends.mjs';
 import { KIND_ANSWER, KIND_CALL, KIND_GRANT, PROTOCOL, answerId, answerRecord, cleanRestrict, clockWentBack, firstRw, grantRecord, idempotencyKey, isAuthor, rebuildExecInput,
   machineNameOk, machineOf, replayWindow, requestDigest, verifyCall } from './rpc-format.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
+import { createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
 import { answerDueAt, commandInfo, inflightKey, isCorrupt } from './rpc-store.mjs';
 export { ANSWER_KEEP_MS } from './rpc-store.mjs';
 
@@ -762,8 +763,20 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     if (result?.exitCode !== 0) throw fail('sandbox_failed', `没有授出仅限目录的范围，目标机探测没通过（${PROBE_CAUSES.sandbox_failed}）：true 退出码 ${result?.exitCode}，${String(result?.stderr ?? '').trim()}`);
   }
 
-  async function grant({ friend, target, restrict } = {}) {
+  // 带 `requestId` 的写：同时到达的同号请求合流成一次（异参直接 conflict）；同号重试在任何检查与探测之前给回首次记下的完整回答（同号不同参数报 conflict）。
+  // 回答在写授权行的同一个串行操作里拼好、与授权行一同落盘；只有真正首次落盘的（replayed 为 false）才发授权记录、取消在途。
+  const flights = createInFlight();
+  const alreadyGranted = row => fail('already_granted', `已经授给这位好友一条（授权号 ${row.id}），范围不同：改范围请用 grants.restrict，不要再授一条`);
+
+  async function grant(input = {}) {
     if (stopped) throw fail('interrupted', '好友网关已停止');
+    const request = requestOf('grants.grant', input);
+    return flights.run(request, () => grantNow(input, request));
+  }
+
+  async function grantNow({ friend, target, restrict }, request) {
+    const prior = request && await store.findRequest(request);
+    if (prior) return prior.outcome;
     const scope = scopeOf(restrict);
     if (!isAuthor(friend)) throw invalid('friend 须是好友的公钥（ed25519:…）');
     if (!target || typeof target !== 'object' || target.kind !== PROTOCOL || typeof target.id !== 'string' || !target.id) throw invalid(`target 须是一条 ${PROTOCOL} 记录的 { kind, id }`);
@@ -777,35 +790,42 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     if (!me.bound.has(friend)) throw invalid('这位不是已绑定好友通道的好友');
     if (!isAuthor(me.machine)) throw fail('invalid_state', '读不出本机的机器钥匙，不能授权');
     const at = { owner: entry.owner, provider: entry.plugin, kind: target.kind, id: target.id };
-    // 先看有没有已有的有效授权（同一好友、同一目标）：范围相同原样给回（页面重试授予拿到的还是它），不同报已存在，改范围走 grants.restrict；都不探测，目标离线也一样。
-    const live = await store.findLiveGrant({ holder: { machine: me.machine }, grantee: friend, target: at }, pendingEnd);
-    if (live) {
-      if (!isDeepStrictEqual(live.restrict ?? null, scope)) throw fail('already_granted', `已经授给这位好友一条（授权号 ${live.id}），范围不同：改范围请用 grants.restrict，不要再授一条`);
-      // 状态与 grants.list 一样按目标此刻的实况（离线就是 target_offline），只是不做 exec 探测。
-      return describe(live, me, await targetCheck(live, me, { live: true }).catch(() => ({ entry: null, problem: 'target_unreachable' })));
-    }
+    const fields = { holder: { machine: me.machine }, grantee: friend, granteePerson: me.bound.get(friend), target: at, createdAt: now(), ...(scope ? { restrict: scope } : {}) };
+    // 给回已有的有效授权时，状态与 grants.list 一样按目标此刻的实况（离线就是 target_offline），只是不做 exec 探测。
+    const liveCheck = await targetCheck({ target: at }, me, { live: true }).catch(() => ({ entry: null, problem: 'target_unreachable' }));
+    // 新授出的：不归此前的失效管（与写入同一个串行操作里标上）。
+    const respond = (row, created) => {
+      if (created) for (const one of pendingEnds.values()) one.after.add(row.id);
+      return describe(row, me, created ? { entry, problem: null } : liveCheck);
+    };
+    // 先只复用（同一好友、同一目标已有有效授权：范围相同原样给回，不同报已存在，改范围走 grants.restrict；都不探测，目标离线也一样）。
+    const reused = await store.addGrant(fields, pendingEnd, { request, respond, reuseOnly: true });
+    if (reused.mismatch) throw alreadyGranted(reused.entry);
+    if (reused.entry || reused.replayed) return reused.outcome;
     if (scope) {
       checkFits(me.machine, friend, entry, scope);
       if (entry.local !== true && await machineOffline(entry.owner)) throw fail('target_offline', `没有授出仅限目录的范围，目标机探测没通过（${REASONS.target_offline}）`);
       await probe(target, scope);
     }
-    // 探测期间别处又授出了同一条：store 的写入里仍原子去重，给回那一条，范围不同照样报已存在。
-    const added = await store.addGrant({ holder: { machine: me.machine }, grantee: friend, granteePerson: me.bound.get(friend),
-      target: at, createdAt: now(), ...(scope ? { restrict: scope } : {}) }, pendingEnd), row = added.entry;
-    if (!added.created && !isDeepStrictEqual(row.restrict ?? null, scope)) throw fail('already_granted', `已经授给这位好友一条（授权号 ${row.id}），范围不同：改范围请用 grants.restrict，不要再授一条`);
-    // 新授出的：不归此前的失效管，并发出授权记录。
-    if (added.created) {
-      for (const one of pendingEnds.values()) one.after.add(row.id);
-      await settle(row.id);
-    }
-    return describe(row, me, { entry, problem: null });
+    // 探测期间别处又授出了同一条：复用还是新建在 store 的同一个串行操作里定，给回的是实际生效的那一行，范围不同照样报已存在。
+    const added = await store.addGrant(fields, pendingEnd, { request, respond });
+    if (added.mismatch) throw alreadyGranted(added.entry);
+    if (added.created && !added.replayed) await settle(added.entry.id);
+    return added.outcome;
   }
 
   // 改一条有效授权的范围：整台机器 ↔ 仅限目录，或换目录（`restrict` 不给是整台机器）。改成仅限目录先探测，目标机拒绝就不改。
   // 落盘之后立即对之后的准入与提交生效，已经提交的调用不动；随后重新签发授权记录（同一授权号、更高版本），好友那边看到新范围。
-  async function restrictGrant({ grant: id, restrict } = {}) {
+  async function restrictGrant(input = {}) {
     if (stopped) throw fail('interrupted', '好友网关已停止');
-    if (typeof id !== 'string' || !id) throw invalid('grant 须是授权号');
+    if (typeof input.grant !== 'string' || !input.grant) throw invalid('grant 须是授权号');
+    const request = requestOf('grants.restrict', input);
+    return flights.run(request, () => restrictNow(input, request));
+  }
+
+  async function restrictNow({ grant: id, restrict }, request) {
+    const prior = request && await store.findRequest(request);
+    if (prior) return prior.outcome;
     const scope = scopeOf(restrict), row = await store.getGrant(id);
     if (!row) throw fail('not_found', `没有授权 ${id}`);
     const gone = () => fail('invalid_state', '这条授权已撤销或已失效，不能改范围');
@@ -816,22 +836,31 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
       checkFits(row.holder.machine, row.grantee, check.entry, scope);
       await probe(row.target, scope);
     }
-    const set = await store.setRestrict(id, scope, pendingEnd);
+    const set = await store.setRestrict(id, scope, pendingEnd, { request, respond: one => describe(one, me, check) });
     if (!set.ok) throw set.code === 'not_found' ? fail('not_found', `没有授权 ${id}`) : gone();
-    await settle(id);
-    return describe(set.entry, me, check);
+    if (!set.replayed) await settle(id);
+    return set.outcome;
   }
 
-  async function revoke({ grant: id } = {}) {
+  async function revoke(input = {}) {
+    const { grant: id } = input;
     if (typeof id !== 'string' || !id) throw invalid('grant 须是授权号');
-    // 撤权先落盘：之后排队中、恢复中尚未提交的都不再启动（提交前在同一个串行操作里再读授权行）。
-    const row = await store.revokeGrant(id);
-    if (!row) throw fail('not_found', `没有授权 ${id}`);
-    // 取消与授权记录的撤回各自另行进行，都不等：撤销落盘后立即返回。
-    cancelNow();
-    settle(id).then(kick);
-    // 返回值只用本地状态，不等读身份与目标。
-    return describe(row, null, null, await submittedGrants());
+    const request = requestOf('grants.revoke', input);
+    return flights.run(request, async () => {
+      // 撤权先落盘（与请求号记录同一次）：之后排队中、恢复中尚未提交的都不再启动（提交前在同一个串行操作里再读授权行）。同号重试给回首次的回答，取消与撤回不再做一遍。
+      // 返回值只用本地状态，不等读身份与目标。
+      // 撤权与请求意图先落盘，同一个串行操作里再尽力读在途表看名下还有没有已提交的调用（revoking）；读不出（表损坏、读失败）不影响撤权，回答里说取消进度不明（`cancel: 'unknown'`）。
+      // 回答记不进请求号（第二次落盘失败）也照样去取消：记录留作意图，查回按撤权本身给已撤、取消进度不明。
+      const done = await store.revokeGrant(id, undefined, undefined, { request,
+        respond: (row, submitted) => (submitted ? describe(row, null, null, submitted) : { ...describe(row, null, null), cancel: 'unknown' }) });
+      if (!done) throw fail('not_found', `没有授权 ${id}`);
+      if (done.replayed) return done.outcome;
+      if (done.inflightError) note(done.inflightError);
+      // 取消与授权记录的撤回各自另行进行，都不等：撤销落盘后立即返回。
+      cancelNow();
+      settle(id).then(kick);
+      return done.outcome;
+    });
   }
 
   // 还有已提交、没落到终态的调用的授权号。
@@ -850,7 +879,9 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
       ?? (isAuthor(me.machine) && row.holder.machine !== me.machine ? 'machine_changed' : granteeGone(row, me) ? 'grantee_changed'
         : ['target_unreachable', 'target_offline'].includes(problem) ? problem : problem ? 'target_missing' : !isAuthor(me.machine) ? 'no_identity'
           : target.status?.available === true ? 'available' : 'target_off');
-    return { grant: row.id, friend: row.grantee, target: { kind: row.target.kind, id: row.target.id, name: target?.spec?.name ?? null },
+    // `granteePerson`：授予时这位好友是不是个人作者（null 是当时宿主还不写）；`target.owner`：目标实际所在的持有机（本机作网关授出别台的就是那台）。
+    return { grant: row.id, friend: row.grantee, granteePerson: row.granteePerson ?? null,
+      target: { kind: row.target.kind, id: row.target.id, name: target?.spec?.name ?? null, owner: row.target.owner },
       createdAt: row.createdAt, ...(row.restrict ? { restrict: row.restrict } : {}), ...(row.revokedAt === undefined ? {} : { revokedAt: row.revokedAt }), status };
   }
 
@@ -879,7 +910,14 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
 
   return {
     // `coda self` 的处理函数。
-    self: { 'grants.list': list, 'grants.grant': grant, 'grants.restrict': restrictGrant, 'grants.revoke': revoke, 'ledger.list': ledger },
+    self: { 'grants.list': list, 'grants.grant': grant, 'grants.restrict': restrictGrant, 'grants.revoke': revoke, 'ledger.list': ledger,
+      // 只读查回写操作的请求号：不看重试窗口。
+      // 撤权的回答没记完（意图）的：撤权已落盘，按意图里的那一行给已撤、取消进度不明。
+      'grants.lookup': async input => {
+        const record = await store.lookupRequest(lookupId(input));
+        return record?.status === 'pending' ? { status: 'found', operation: record.operation, outcome: { ...describe(record.grantSnapshot, null, null), cancel: 'unknown' } }
+          : lookupOf(record);
+      } },
     tick: () => tick(),
     // 测试与诊断用：此刻还在推进的在途项数。
     busy: () => drives.size,

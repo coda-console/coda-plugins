@@ -1454,3 +1454,169 @@ test('quota-summary for a grant another machine of the space holds is passed one
   await assert.rejects(h.open('quota-summary', { grant: '00000000-0000-4000-8000-0100000000ff' }, { machine: F1M }), forbidden);
   assert.equal(h.lend.opened.length, 1);
 });
+
+// ---- 写操作的请求号（requestId）、只读查回与持有机离线 ----
+
+const HOLD = { holder: TEST_OWNER };
+
+test('an agent grant with a requestId is written once and answered with its first answer: a retry, even after a revoke, gives back that same answer before any check; another input with that id is a conflict; lookup reads it', async t => {
+  const h = await setup(t);
+  const first = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, requestId: 'req-a', ...HOLD });
+  assert.deepEqual([first.holder, first.target, first.status], [TEST_OWNER, targetId(MK, first.grant), 'available']);
+  await h.self['agents.revoke']({ grant: first.grant });
+  const calls = h.accord.calls.length;
+  // 入口机替转发生成的授权号不算参数：重试给回同一份回答。
+  assert.deepEqual(await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, requestId: 'req-a', grant: '00000000-0000-4000-8000-0000000000aa', ...HOLD }), first);
+  assert.equal(h.accord.calls.length, calls, 'nothing published again');
+  assert.equal((await h.store.listAgentGrants()).length, 1);
+  await assert.rejects(h.self['agents.grant']({ subject: ROOT, agent: AGY, requestId: 'req-a', ...HOLD }), { code: 'conflict' });
+  assert.equal((await h.store.listAgentGrants()).length, 1);
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-a' }), { status: 'found', operation: 'agents.grant', outcome: first });
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-none' }), { status: 'not-found' });
+  await assert.rejects(h.self['agents.lookup']({ requestId: '' }), { code: 'invalid_input' });
+});
+
+test('an agent write with a requestId must name its holder: without one it is refused as invalid input and nothing is written', async t => {
+  const h = await setup(t);
+  for (const [name, input] of [['agents.grant', { subject: ROOT, agent: PRIMARY }], ['agents.edit', { grant: '00000000-0000-4000-8000-0000000000ab', label: 'x' }],
+    ['agents.revoke', { grant: '00000000-0000-4000-8000-0000000000ab', agent: PRIMARY }]])
+    await assert.rejects(h.self[name]({ ...input, requestId: 'req-h' }), { code: 'invalid_input' }, name);
+  assert.deepEqual(await h.store.listAgentGrants(), []);
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-h' }), { status: 'not-found' });
+});
+
+test('an agent edit and revoke with a requestId happen once; retries, also after a restart, give back the first answers and lookup still finds them', async t => {
+  const h = await setup(t);
+  const { grant } = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
+  const edited = await h.self['agents.edit']({ grant, label: '一', requestId: 'req-e', ...HOLD });
+  await h.self['agents.edit']({ grant, label: '二' });
+  assert.deepEqual(await h.self['agents.edit']({ grant, label: '一', requestId: 'req-e', ...HOLD }), edited, 'the first answer');
+  assert.equal((await h.store.getAgentGrant(grant)).label, '二', 'the retry does not write the old label back');
+  const revoked = await h.self['agents.revoke']({ grant, requestId: 'req-r', ...HOLD });
+  const forgets = h.lend.forgets.length;
+  assert.deepEqual(await h.self['agents.revoke']({ grant, requestId: 'req-r', ...HOLD }), revoked);
+  assert.equal(h.lend.forgets.length, forgets, 'no second forget');
+  h.lending.stop();
+  const again = await setup(t, { dir: h.dir });
+  assert.deepEqual(await again.self['agents.revoke']({ grant, requestId: 'req-r', ...HOLD }), revoked);
+  assert.deepEqual((await again.self['agents.lookup']({ requestId: 'req-e' })).outcome, edited);
+  assert.deepEqual((await again.self['agents.lookup']({ requestId: 'req-r' })).outcome, revoked);
+});
+
+test('the answer is fixed only after the side effects: a catalog that could not be published stays catalog_pending and an incomplete cleanup stays cleanup incomplete, in the first answer and in lookup; meanwhile lookup says pending', async t => {
+  const h = await setup(t);
+  h.accord.publishError = Object.assign(new Error('Accord 暂时不在'), { code: 'service_unavailable' });
+  const granted = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, requestId: 'req-p', ...HOLD });
+  assert.equal(granted.status, 'catalog_pending');
+  assert.ok(granted.catalogError);
+  assert.deepEqual((await h.self['agents.lookup']({ requestId: 'req-p' })).outcome, granted);
+  delete h.accord.publishError;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; }), forget = h.lend.forget;
+  h.lend.forget = async (...args) => { await gate; await forget(...args); throw Object.assign(new Error('清理没完成'), { code: 'peer_offline' }); };
+  const revoking = h.self['agents.revoke']({ grant: granted.grant, requestId: 'req-q', ...HOLD });
+  await until(async () => (await h.store.getAgentGrant(granted.grant)).revokedAt !== undefined, '撤权先落盘');
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-q' }), { status: 'pending' }, 'not a success before the cleanup ran');
+  release();
+  const revoked = await revoking;
+  assert.deepEqual([revoked.status, revoked.cleanup], ['revoked', 'incomplete']);
+  assert.deepEqual((await h.self['agents.lookup']({ requestId: 'req-q' })).outcome, revoked);
+});
+
+test('a pending request left behind (the answer never recorded before the process stopped) is looked up read-only from the grant as it was written, not as later renamed or revoked, in this process and after a restart', async t => {
+  const h = await setup(t);
+  const complete = h.store.completeRequest;
+  h.store.completeRequest = async () => { throw Object.assign(new Error('写不进去'), { code: 'EIO' }); };
+  await assert.rejects(h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, label: '原名', requestId: 'req-s', ...HOLD }));
+  h.store.completeRequest = complete;
+  const [row] = await h.store.listAgentGrants();
+  await h.self['agents.edit']({ grant: row.id, label: '后来的名字' });
+  await h.self['agents.revoke']({ grant: row.id });
+  const here = await h.self['agents.lookup']({ requestId: 'req-s' });
+  assert.deepEqual([here.status, here.operation, here.outcome.grant, here.outcome.label, here.outcome.status, here.outcome.revokedAt], ['found', 'agents.grant', row.id, '原名', 'available', undefined]);
+  const before = await readFile(join(h.dir, 'rpc', 'grants.json'), 'utf8');
+  h.lending.stop();
+  const again = await setup(t, { dir: h.dir });
+  assert.deepEqual(await again.self['agents.lookup']({ requestId: 'req-s' }), here);
+  assert.equal(await readFile(join(h.dir, 'rpc', 'grants.json'), 'utf8'), before, 'lookup writes nothing');
+});
+
+test('the same agent requestId arriving twice at once grants once and revokes once: one row, one forget, the same answer', async t => {
+  const h = await setup(t);
+  const [one, two] = await Promise.all([0, 1].map(() => h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, requestId: 'req-c', ...HOLD })));
+  assert.deepEqual(two, one);
+  assert.equal((await h.store.listAgentGrants()).length, 1);
+  const before = h.lend.forgets.length;
+  const [a, b] = await Promise.all([0, 1].map(() => h.self['agents.revoke']({ grant: one.grant, requestId: 'req-d', ...HOLD })));
+  assert.deepEqual(b, a);
+  assert.equal(h.lend.forgets.length - before, 1, 'the side effects ran for one of them only');
+});
+
+test('a write through gateway B for an agent on holder A stays on A even when the agent record now names another owner; a replay A reports does not sync B\'s catalog again, nor do two at once; lookup through B asks A, and A offline is an error, not not-found', async t => {
+  const otherAgent = { kind: AGENT, id: REMOTE_AGENT, owner: 'mac-c', location: 'mac-c', plugin: 'coda', local: false, spec: antigravitySpec(), status: {}, version: '1' };
+  const records = [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: {} },
+    { kind: BRIDGE, id: 'bridge-c', owner: 'mac-c', plugin: 'friends', spec: { author: key('8') }, status: {} }];
+  const h = await setup(t, { records, remoteAgents: [otherAgent] });
+  // 持有机 A 的替身：按请求号记下首次的回答，重放的带 requestReplayed。
+  const onA = new Map(), sent = [];
+  const call = h.coda.call, query = h.coda.query, get = h.coda.get;
+  h.coda.call = async (ref, operation, input) => {
+    if (ref.kind !== BRIDGE) return call(ref, operation, input);
+    sent.push([ref.id, operation]);
+    if (onA.has(input.requestId)) return { ...onA.get(input.requestId), requestReplayed: true };
+    onA.set(input.requestId, { grant: input.grant, subject: input.subject, agent: input.agent, holder: 'mac-a', status: 'available' });
+    return onA.get(input.requestId);
+  };
+  // 本机入口目录同步先读本机身份：数它被读了几次。
+  let syncs = 0;
+  h.coda.get = async ref => { if (ref.kind === ACCORD) syncs++; return get(ref); };
+  let offline = false;
+  h.coda.query = async (ref, operation, input) => {
+    if (ref.kind !== BRIDGE) return query(ref, operation, input);
+    if (offline) throw fail('peer_offline', 'A 离线');
+    assert.deepEqual([ref.id, operation], ['bridge-a', 'lookup-request']);
+    return onA.has(input.requestId) ? { status: 'found', operation: 'agents.grant', outcome: onA.get(input.requestId) } : { status: 'not-found' };
+  };
+  const input = { subject: ROOT, agent: REMOTE_AGENT, holder: 'mac-a', requestId: 'req-b' };
+  const first = await h.self['agents.grant'](input);
+  const synced = syncs;
+  assert.ok(synced > 0, 'the first write syncs the entrance catalog');
+  const retried = await h.self['agents.grant'](input);
+  assert.deepEqual(retried, first, 'requestReplayed is not passed on');
+  assert.equal(syncs, synced, 'a replay does not sync again');
+  const [x, y] = await Promise.all([0, 1].map(() => h.self['agents.grant']({ ...input, requestId: 'req-z' })));
+  assert.deepEqual(y, x);
+  assert.deepEqual(sent, [['bridge-a', 'grant'], ['bridge-a', 'grant'], ['bridge-a', 'grant']], 'never to C, and the two at once went once');
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'req-b', holder: 'mac-a' }), { status: 'found', operation: 'agents.grant', outcome: first });
+  offline = true;
+  await assert.rejects(h.self['agents.lookup']({ requestId: 'req-b', holder: 'mac-a' }), { code: 'peer_offline' });
+});
+
+test('on the holder, a write that came through the bridge is answered with requestReplayed on a replay only', async t => {
+  const h = await setup(t, { records: [{ kind: BRIDGE, id: 'bridge-b', owner: 'mac-b', plugin: 'friends', spec: { author: key('7') }, status: {} }] });
+  const { grant } = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
+  const ctx = { caller: { machine: 'mac-b', plugin: 'friends' } };
+  const first = await h.host.call({ kind: BRIDGE, id: h.bridge.id }, 'revoke-grant', { grant, agent: PRIMARY, requestId: 'req-x' }, ctx);
+  const again = await h.host.call({ kind: BRIDGE, id: h.bridge.id }, 'revoke-grant', { grant, agent: PRIMARY, requestId: 'req-x' }, ctx);
+  assert.equal(first.requestReplayed, undefined);
+  assert.deepEqual(again, { ...first, requestReplayed: true });
+  assert.deepEqual(await h.host.call({ kind: BRIDGE, id: h.bridge.id }, 'lookup-request', { requestId: 'req-x' }, ctx), { status: 'found', operation: 'agents.revoke', outcome: first });
+});
+
+test('agents.list keeps the grants it could read and names the holder that was offline instead of quietly listing nothing for it; lookup for another holder goes to its bridge', async t => {
+  const records = [{ kind: BRIDGE, id: 'remote-bridge', owner: 'remote-owner', plugin: 'friends', spec: { author: key('7') }, status: {} }];
+  const h = await setup(t, { records });
+  const mine = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
+  const asked = [];
+  h.coda.query = async (ref, operation, input) => {
+    if (ref.kind !== BRIDGE) return h.accord.query(ref, operation, input);
+    asked.push([ref.id, operation, input]);
+    if (operation === 'lookup-request') return { status: 'not-found' };
+    throw fail('peer_offline', '对方离线');
+  };
+  const listed = await h.self['agents.list']();
+  assert.deepEqual(listed.grants.map(one => one.grant), [mine.grant]);
+  assert.deepEqual(listed.memberErrors, [{ holder: 'remote-owner', code: 'peer_offline' }]);
+  assert.deepEqual(await h.self['agents.lookup']({ requestId: 'r', holder: 'remote-owner' }), { status: 'not-found' });
+  assert.deepEqual(asked.at(-1), ['remote-bridge', 'lookup-request', { requestId: 'r' }]);
+});

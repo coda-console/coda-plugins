@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { createAgentGateway } from '../../../plugins/friends/lib/agent-gateway.mjs';
@@ -955,4 +955,48 @@ test('after an entry with an unknown outcome, a later identity change, identity 
   const unread = await claim();
   assert.deepEqual([unread.code, unread.effects], ['service_unavailable', 'unknown']);
   assert.deepEqual(issuer.packetStore.claims(packet.packetId), []);
+});
+
+test('issuing with a requestId signs once and keeps its full first answer: a retry, even after a revoke, gives back that answer, another input is a conflict, and lookup reads it even past the window and after reopening', async t => {
+  const h = await setup(t);
+  const first = await issue(h, { requestId: 'req-p' });
+  assert.deepEqual([first.shares, first.perShareMicroUsd, first.totalMicroUsd, first.status, typeof first.code], [2, 500_000, 1_000_000, 'active', 'string']);
+  assert.equal(first.expiresAt, first.issuedAt + 3 * DAY);
+  await h.packets.self['packets.revoke']({ packet: first.packetId });
+  h.clock.at += 60_000;
+  assert.deepEqual(await issue(h, { requestId: 'req-p' }), first, '同号重试：首次的回答，不是此刻已收回的红包');
+  assert.deepEqual([h.signs.length, h.packetStore.packets().length], [1, 1], '没有再签、没有多扣一份');
+  await assert.rejects(issue(h, { requestId: 'req-p', shares: 3 }), { code: 'conflict', effects: 'none' });
+  assert.equal(h.signs.length, 1);
+  assert.deepEqual(await h.packets.self['packets.lookup']({ requestId: 'req-p' }), { status: 'found', operation: 'packets.issue', outcome: first });
+  assert.deepEqual(await h.packets.self['packets.lookup']({ requestId: 'req-none' }), { status: 'not-found' });
+  await assert.rejects(h.packets.self['packets.lookup']({ requestId: 7 }), { code: 'invalid_input' });
+  // 超出重试窗口：同号写拒收，不会再签；查回不看窗口。
+  h.clock.at += DAY;
+  await assert.rejects(issue(h, { requestId: 'req-p' }), { code: 'request_expired' });
+  assert.equal(h.signs.length, 1);
+  assert.equal((await h.packets.self['packets.lookup']({ requestId: 'req-p' })).status, 'found');
+  // 重启（重开正本库）后照样查得到。
+  const reopened = openPacketStore(dirname(h.packetStore.db.location()), { now: () => h.clock.at });
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.requestRecord('req-p').outcome, first);
+});
+
+test('the same requestId arriving twice at once signs and takes one packet, and both get the same answer', async t => {
+  const h = await setup(t);
+  const [one, two] = await Promise.all([issue(h, { requestId: 'req-c' }), issue(h, { requestId: 'req-c' })]);
+  assert.deepEqual(two, one);
+  assert.deepEqual([h.signs.length, h.packetStore.packets().length], [1, 1]);
+  await assert.rejects(Promise.all([issue(h, { requestId: 'req-d' }), issue(h, { requestId: 'req-d', shares: 3 })]), { code: 'conflict' });
+});
+
+test('a requestId with an explicit packetId that was already issued is recorded against that packet; the old packetId-only retry keeps working', async t => {
+  const h = await setup(t);
+  const packetId = '00000000-0000-4000-8000-0000000000b1';
+  const first = await issue(h, { packetId });
+  const recorded = await issue(h, { packetId, requestId: 'req-q' });
+  assert.deepEqual(recorded, { ...first, totalMicroUsd: 1_000_000 });
+  assert.deepEqual(await issue(h, { packetId }), first);
+  assert.equal(h.signs.length, 1);
+  assert.deepEqual((await h.packets.self['packets.lookup']({ requestId: 'req-q' })).outcome, recorded);
 });

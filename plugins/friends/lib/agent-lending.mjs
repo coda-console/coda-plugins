@@ -9,6 +9,7 @@ import { MAX_BODY_BYTES } from './outbox.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentLabelOk, agentSubject, agentSubjectOk, agentTargetsId, agentTargetsRecord,
   agentsId, agentsRecord, isAuthor, isUuid, machineNameOk, machineOf, matchesAgentSubject, targetId } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
+import { createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
 import { agentQuotaOk } from './rpc-store.mjs';
 import { createSessionV2 } from './session-v2.mjs';
 import { isNodeTag, transitSpec } from './transit-runtime.mjs';
@@ -310,8 +311,59 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       throw fail('service_unavailable', '设置轮次额度需要本机 Agent 提供支持宿主委托的隔离运行时');
   }
 
-  async function grant({ machine, subject, agent, label = '', quota, shareQuota, grant: id } = {}, entrance) {
+  // 带 `requestId` 的写（经入口机转来的也带着，记在本机这个正本里）：同时到达的同号请求合流成一次（异参直接 conflict）；
+  // 入口机替转发生成的授权号（`grant`）与 `holder` 不算参数。授权变更与一条 `pending` 意图同一次落盘，目录同步、断流、清理做完之后
+  // 才 describe 定下回答（目录没发出去的 catalog_pending、清理没完成的 cleanup: incomplete 都照实留在回答里），换成完成记录；
+  // 这期间（本进程还在做）的查回给 pending。意图里存着刚落盘的那一行（`grantSnapshot`）：同号重试遇到上次中途退出的意图，按它补做副作用再定回答；
+  // 查回遇到不在本进程进行中的残留意图，按它只读地给 found，都不读此刻已被后来改名、撤权改过的授权。完成的同号重试给回首次的回答（`replayed: true`）。
+  // 内部各写给 `{ value, replayed }`：好友桥据此告诉入口机这次是不是重放。
+  const AGENT_REQUEST_IGNORE = ['grant', 'holder'];
+  const flights = createInFlight();
+  const AFTER = {
+    'agents.grant': async row => { await syncCatalog(agentSubject(row)); await syncSpace(); },
+    // 启用额度时断开旧 ACP 流，后续连接只能经宿主预占。
+    'agents.edit': async (row, { quotaEnabled }) => {
+      if (quotaEnabled) {
+        authorizationRevision++;
+        sessions.revoke(row.id);
+        for (const controller of active.get(row.id) ?? []) if (controller.legacy) controller.abort(refused());
+      }
+      await syncCatalog(agentSubject(row));
+      await syncSpace();
+    },
+    'agents.revoke': async row => {
+      authorizationRevision++;
+      sessions.revoke(row.id);
+      for (const controller of active.get(row.id) ?? []) controller.abort(fail('revoked', '授权已撤销'));
+      await forget(row);
+      await syncCatalog(agentSubject(row));
+      await syncSpace();
+    },
+  };
+  // 副作用做完再定回答；带请求号的把回答记成完成记录。
+  async function finish(operation, request, effects, row) {
+    await AFTER[operation](row, effects);
+    const value = describe(row);
+    if (request) await store.completeRequest(request.requestId, value);
+    return { value, replayed: false };
+  }
+  const fromRecord = async (request, record) => (record.status === 'pending'
+    ? finish(request.operation, request, record, record.grantSnapshot) : { value: record.outcome, replayed: true });
+  const recorded = async request => {
+    const record = request && await store.findRequest(request);
+    return record ? fromRecord(request, record) : null;
+  };
+
+  async function grant(input = {}, entrance) {
     if (stopped) throw fail('interrupted', '好友网关已停止');
+    const request = requestOf('agents.grant', input, AGENT_REQUEST_IGNORE);
+    return flights.run(request, () => grantNow(input, entrance, request));
+  }
+
+  async function grantNow(input, entrance, request) {
+    const { machine, subject, agent, label = '', quota, shareQuota, grant: id } = input;
+    const prior = await recorded(request);
+    if (prior) return prior;
     if (!ready) throw fail('service_unavailable', down ? `好友桥没能启动（${message(down)}），现在不能授出` : '好友桥还在启动，稍后再授');
     if (machine !== undefined || subject === undefined || subject?.kind === 'machine')
       throw fail('invalid_input', 'Agent 授权只能授给已认证的好友身份，不支持按单台机器授出');
@@ -341,14 +393,21 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       : me.roots.has(subject.key);
     if (!bound)
       throw fail('invalid_input', '授权对象须是已互认的好友身份');
-    const { entry } = await store.addAgentGrant({ id, holder: { machine: me.machine },
-      subject, label: label.trim(), agent, createdAt: now(), friendMcp, quota: quota ?? undefined, shareQuota });
-    await syncCatalog(subject);
-    await syncSpace();
-    return describe(entry);
+    const added = await store.addAgentGrant({ id, holder: { machine: me.machine },
+      subject, label: label.trim(), agent, createdAt: now(), friendMcp, quota: quota ?? undefined, shareQuota }, { request, pending: {} });
+    if (added.replayed) return fromRecord(request, added.record);
+    return finish('agents.grant', request, {}, added.entry);
   }
 
-  async function edit({ grant: id, agent, label, quota, shareQuota } = {}) {
+  async function edit(input = {}) {
+    const request = requestOf('agents.edit', input, ['holder']);
+    return flights.run(request, () => editNow(input, request));
+  }
+
+  async function editNow(input, request) {
+    const { grant: id, agent, label, quota, shareQuota } = input;
+    const prior = await recorded(request);
+    if (prior) return prior;
     if (!isUuid(id) || label === undefined && quota === undefined && shareQuota === undefined || label !== undefined && !agentLabelOk(label))
       throw fail('invalid_input', '请提供授权号及要修改的展示名、额度或额度分享开关，展示名最多 120 个字符且不能含换行或控制字符');
     validateQuota(quota);
@@ -357,33 +416,30 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     if (!previous || previous.revokedAt !== undefined || agent !== undefined && agent !== previous.agent)
       throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
     if (quota && !previous.quota) await requireQuotaRuntime(await agentRecord(previous.agent));
-    const row = await store.editAgentGrant(id, { label: label?.trim(), quota, shareQuota });
-    if (!row) throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
-    // 启用额度时断开旧 ACP 流，后续连接只能经宿主预占。
-    if (row.quota && !previous.quota) {
-      authorizationRevision++;
-      sessions.revoke(id);
-      for (const controller of active.get(id) ?? []) if (controller.legacy) controller.abort(refused());
-    }
-    await syncCatalog(agentSubject(row));
-    await syncSpace();
-    return describe(row);
+    const effects = { quotaEnabled: Boolean(quota && !previous.quota) };
+    const done = await store.editAgentGrant(id, { label: label?.trim(), quota, shareQuota }, { request, pending: effects });
+    if (!done) throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
+    if (done.replayed) return fromRecord(request, done.record);
+    return finish('agents.edit', request, effects, done.entry);
   }
 
-  async function revoke({ grant: id, agent } = {}) {
+  async function revoke(input = {}) {
+    const request = requestOf('agents.revoke', input, ['holder']);
+    return flights.run(request, () => revokeNow(input, request));
+  }
+
+  async function revokeNow(input, request) {
+    const { grant: id, agent } = input;
+    const prior = await recorded(request);
+    if (prior) return prior;
     if (!isUuid(id)) throw fail('invalid_input', 'grant 须是授权号');
     if (agent !== undefined && (await store.getAgentGrant(id))?.agent !== agent)
       throw fail('not_found', `没有 Agent 授权 ${id}`);
     // 先落盘：之后来的连接读到已撤就拒。
-    const row = await store.revokeAgentGrant(id);
-    if (!row) throw fail('not_found', `没有 Agent 授权 ${id}`);
-    authorizationRevision++;
-    sessions.revoke(id);
-    for (const controller of active.get(id) ?? []) controller.abort(fail('revoked', '授权已撤销'));
-    await forget(row);
-    await syncCatalog(agentSubject(row));
-    await syncSpace();
-    return describe(row);
+    const done = await store.revokeAgentGrant(id, undefined, { request, pending: {} });
+    if (!done) throw fail('not_found', `没有 Agent 授权 ${id}`);
+    if (done.replayed) return fromRecord(request, done.record);
+    return finish('agents.revoke', request, {}, done.entry);
   }
 
   async function forgetLegacy(row) {
@@ -448,32 +504,61 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     return (await coda.list(BRIDGE)).filter(bridge => bridge.plugin === 'friends' && isAuthor(bridge.spec.author));
   }
 
+  // 同空间别的持有机此刻离线的：它的授权读不到，记进 `memberErrors`（`{ holder, code }`，有才带），页面据此不把读不到当成没有授权。
   const list = async () => {
-    const local = await localList();
+    const local = await localList(), memberErrors = [];
     const others = await Promise.all((await bridges()).filter(bridge => !bridge.local)
-      .map(async ({ id }) => {
+      .map(async ({ id, owner: holder }) => {
         try { return (await coda.query({ kind: BRIDGE, id }, 'list-grants', {})).grants; }
-        catch (error) { if (error.code !== 'peer_offline') throw error; return []; }
+        catch (error) { if (error.code !== 'peer_offline') throw error; memberErrors.push({ holder, code: error.code }); return []; }
       }));
-    return { grants: [...local.grants, ...others.flat()] };
+    return { grants: [...local.grants, ...others.flat()], ...(memberErrors.length ? { memberErrors } : {}) };
   };
 
-  async function manage(operation, input = {}) {
-    const record = input.agent && await coda.get({ kind: AGENT, id: input.agent }).catch(error => {
-      if (error.code !== 'not_found') throw error;
-    });
-    const holder = record?.owner ?? input.holder;
+  // 本机正本里的查回：残留的意图（不在本进程进行中）按意图里的快照只读给 found。
+  async function localLookup(requestId) {
+    const record = await store.lookupRequest(requestId);
+    return record?.status === 'pending' && !flights.has(requestId) ? { status: 'found', operation: record.operation, outcome: describe(record.grantSnapshot) } : lookupOf(record);
+  }
+
+  // 只读查回写操作的请求号（不看重试窗口）：`holder` 是别的持有机就经它的好友桥问它的正本。
+  async function lookup(input = {}) {
+    const requestId = lookupId(input), { holder } = input;
     if (holder && holder !== owner) {
       const bridge = (await bridges()).find(one => one.owner === holder);
       if (!bridge) throw fail('not_found', '持有机没有 Agent 授权管理入口');
-      const { holder: _holder, ...args } = input;
-      if (operation === 'grant') args.grant ??= randomUUID();
-      const result = await coda.call({ kind: BRIDGE, id: bridge.id }, operation, args);
-      await syncCatalog(agentSubject(result));
-      return result;
+      return coda.query({ kind: BRIDGE, id: bridge.id }, 'lookup-request', { requestId });
     }
-    return { grant, 'edit-grant': edit, 'revoke-grant': revoke }[operation](input);
+    return localLookup(requestId);
   }
+
+  // 正本持有机：调用方给的 `holder` 优先，没给才按 Agent 记录此刻的 owner。带 `requestId` 的写必须给 `holder`（页面首次写时固定下来，
+  // 重试照它投，不因记录的 owner 变了改投别台）。转给别台的：同号同时到达的在这里合流成一次，正本说是重放的（`requestReplayed`）不再同步本机入口目录。
+  const MANAGED = { grant, 'edit-grant': edit, 'revoke-grant': revoke };
+  const OPERATIONS = { grant: 'agents.grant', 'edit-grant': 'agents.edit', 'revoke-grant': 'agents.revoke' };
+  const forwards = createInFlight();
+  async function manage(operation, input = {}) {
+    const request = requestOf(OPERATIONS[operation], input, operation === 'grant' ? ['grant'] : []);
+    if (request && !input.holder) throw fail('invalid_input', '带 requestId 的 Agent 授权写须给出正本持有机 holder');
+    const record = !input.holder && input.agent && await coda.get({ kind: AGENT, id: input.agent }).catch(error => {
+      if (error.code !== 'not_found') throw error;
+    });
+    const holder = input.holder ?? record?.owner;
+    if (holder && holder !== owner) return forwards.run(request, () => forward(operation, holder, input));
+    return (await MANAGED[operation](input)).value;
+  }
+
+  async function forward(operation, holder, input) {
+    const bridge = (await bridges()).find(one => one.owner === holder);
+    if (!bridge) throw fail('not_found', '持有机没有 Agent 授权管理入口');
+    const { holder: _holder, ...args } = input;
+    if (operation === 'grant') args.grant ??= randomUUID();
+    const { requestReplayed, ...result } = await coda.call({ kind: BRIDGE, id: bridge.id }, operation, args);
+    if (!requestReplayed) await syncCatalog(agentSubject(result));
+    return result;
+  }
+  // 好友桥上入口机转来的写：重放的回答带上 `requestReplayed: true`（入口机去掉它再给页面）。
+  const bridged = ({ value, replayed }) => (replayed ? { ...value, requestReplayed: true } : value);
 
   function syncSpace() {
     const pass = projection.then(async () => {
@@ -953,7 +1038,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     syncSpace: () => (ready ? syncSpace() : Promise.resolve()),
     // `coda self` 的处理函数。
     self: { 'agents.list': list, 'agents.targets': targets, 'agents.grant': input => manage('grant', input),
-      'agents.edit': input => manage('edit-grant', input), 'agents.revoke': input => manage('revoke-grant', input) },
+      'agents.edit': input => manage('edit-grant', input), 'agents.revoke': input => manage('revoke-grant', input), 'agents.lookup': lookup },
     // 测试与诊断用：此刻正在转的流有几条。
     streams: () => [...active.values()].reduce((sum, one) => sum + one.size, sessions.size()),
     async start() {
@@ -965,6 +1050,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
         ({ id: bridgeId, owner } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: isAuthor(author) ? { author } : {} }));
         handles.push(await coda.handle(BRIDGE, 'execution-grant', executionGrant));
         handles.push(await coda.handle(BRIDGE, 'list-grants', (_, ctx) => { manageFrom(ctx); return localList(); }));
+        handles.push(await coda.handle(BRIDGE, 'lookup-request', async (input, ctx) => { manageFrom(ctx); return localLookup(lookupId(input)); }));
         handles.push(await coda.handle(BRIDGE, 'bound-root', async ({ rootAuthor }, ctx) => {
           manageFrom(ctx);
           return { bound: (await identity()).roots.has(rootAuthor) };
@@ -972,10 +1058,10 @@ export function createLending(coda, { store, packets = null, transit = () => nul
         handles.push(await coda.handle(BRIDGE, 'grant', async (input, ctx) => {
           const entrance = (await bridges()).find(bridge => bridge.owner === manageFrom(ctx));
           if (!entrance) throw refused();
-          return grant(input, entrance);
+          return bridged(await grant(input, entrance));
         }));
         for (const [name, handler] of [['edit-grant', edit], ['revoke-grant', revoke]]) {
-          handles.push(await coda.handle(BRIDGE, name, (input, ctx) => { manageFrom(ctx); return handler(input); }));
+          handles.push(await coda.handle(BRIDGE, name, async (input, ctx) => { manageFrom(ctx); return bridged(await handler(input)); }));
         }
         handles.push(await coda.handle(BRIDGE, 'bind-participant', bindParticipant));
         for (const name of [...BRIDGE_STREAMS, ...RUNTIME_STREAMS]) await register(name, (request, ctx) => bridge(name, request, ctx));

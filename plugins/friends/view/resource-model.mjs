@@ -1,0 +1,289 @@
+// 好友页的统一资源授权投影（纯函数，不碰页面与 Coda API；页面与单测都加载它）。
+// 把各成员机读到的 grants.list / proxies.list（远程执行）、agents.list / borrowed.list / packets.list（Agent，含红包）、sessions.list（会话）
+// 投成「好友 → 方向（out 我授给 TA / in TA 授给我）→ 资源类型（session / agent / exec）→ 统一资源行」。好友取 Piece 1 的全空间好友读模型
+// （lib/view-members.mjs 的 spaceFriends）：按接入那条授权的成员机与通道归入对应好友，归不进去的按那台机器单独成条，绝不跨机并入个人好友。
+// 另有带 requestId 的写的恢复状态机：结果不明的写在重试窗口内只许按原路径、原 requestId 自动重写；查回（*.lookup）不看窗口，
+// found → 终态，not-found → unconfirmed（结果无法确认，停止自动重发），传输或离线错误 → 仍是 pending（结果待确认，留着原 requestId 再查）。
+import { shortAuthor } from 'coda-view://lib/v1/accord.js';
+import { REQUEST_WINDOW_MS } from '../lib/request-log.mjs';
+
+export { REQUEST_WINDOW_MS };
+export const TYPES = Object.freeze(['session', 'agent', 'exec']);
+export const STATUSES = Object.freeze(['active', 'holder_offline', 'gateway_unreachable', 'pending', 'unconfirmed', 'revoked', 'expired']);
+export const REQUEST_LABELS = Object.freeze({ pending: '结果待确认', unconfirmed: '结果无法确认' });
+
+const failed = value => value instanceof Error || (value !== null && typeof value === 'object' && value.error !== undefined);
+const memberById = (members, id) => (typeof id === 'string' ? members.find(m => m.id.toLowerCase() === id.toLowerCase()) : undefined);
+
+// ---- 好友归属 ----
+
+/** 这台成员机上这个通道节点所属的全空间好友（spaceFriends 的一条）；没有是 null。 */
+export const friendByChannel = (friends, memberId, node) => friends.find(f => f.connections.some(c => c.memberId === memberId && c.node === node)) ?? null;
+
+// 成员机上按作者（或机器钥匙）找通道，再归入好友。
+function friendOnMember(friends, member, { author, machine }) {
+  const channel = member?.friends?.find(f => (author && f.author === author) || (machine && f.machine === machine));
+  return channel ? friendByChannel(friends, member.id, channel.node) : null;
+}
+
+// 只能按单机归属的（裸机器旧授权、找不到通道的）：沿用 spaceFriends 里同一台、同一作者的那条，没有就合成一条。
+function machineFriend(friends, memberId, author) {
+  const key = `${memberId}:a:${author}`;
+  return friends.find(f => f.key === key) ?? { key, identityKind: 'machine', rootAuthor: null, author, memberId, title: shortAuthor(author), connections: [], online: false, removal: [] };
+}
+
+const identityOf = friend => (friend.identityKind === 'person' ? { identityKind: 'person', subjectKey: friend.rootAuthor } : { identityKind: 'machine', subjectKey: friend.key });
+
+// ---- 行 ----
+
+// 收到的行另带接入路由：`receiveRoutes` 是收到它的各台成员机（`memberId`、`offline`、`status`、`actions`、`originNote`、那台读到的原样 `raw`），
+// `gatewayMachines` 是它们的 ID；几台收到同一份授权的合成一行（见 mergeReceived），行的状态、动作、`gatewayMachine` 与说明取自选出的主路由。
+function row({ type, direction, grantId, resource, gatewayMachine, revokeTargetMachine, friend, scopeSummary, status, originNote, actions, raw, member }) {
+  return { key: `${type}:${direction}:${resource.holder ?? gatewayMachine}:${grantId}`, type, direction, grantId, resource, gatewayMachine, revokeTargetMachine,
+    ...identityOf(friend), friendKey: friend.key, scopeSummary, status, originNote, actions, raw,
+    ...(direction === 'in' ? { gatewayMachines: [member.id], receiveRoutes: [{ memberId: member.id, offline: member.offline === true, status, actions, originNote, raw }] } : {}) };
+}
+
+// 主路由的优先级：越能用越靠前；同级保留先来的那条。
+const ROUTE_RANK = { active: 0, pending: 1, unconfirmed: 1, holder_offline: 2, gateway_unreachable: 3, revoked: 4, expired: 4 };
+const rankOf = route => ROUTE_RANK[route.status] ?? 4;
+
+// 同一份收到的授权（行键相同）并成一行：路由收齐，按 ROUTE_RANK 选主路由，行的状态、动作、gatewayMachine、说明与 raw 都取自它；
+// 有一台认得出是个人好友就归个人好友。
+function mergeReceived(into, one) {
+  into.receiveRoutes.push(...one.receiveRoutes);
+  into.gatewayMachines.push(...one.gatewayMachines);
+  const main = into.receiveRoutes.reduce((best, route) => (rankOf(route) < rankOf(best) ? route : best));
+  Object.assign(into, { status: main.status, actions: main.actions, gatewayMachine: main.memberId, originNote: main.originNote, raw: main.raw });
+  if (into.identityKind !== 'person' && one.identityKind === 'person')
+    Object.assign(into, { identityKind: one.identityKind, subjectKey: one.subjectKey, friendKey: one.friendKey });
+}
+const liveActions = (status, more = []) => (['revoked', 'expired', 'pending', 'unconfirmed'].includes(status) ? [] : ['revoke', ...more]);
+const offline = (members, id) => memberById(members, id)?.offline === true;
+
+// 本机的机器钥匙变了、好友换了签名身份：授权已失效（不可用、不能改范围），与撤了的一样处理。
+const EXEC_STATUS = { target_offline: 'holder_offline', target_unreachable: 'holder_offline', revoking: 'pending', machine_changed: 'revoked', grantee_changed: 'revoked' };
+const PROXY_STATUS = { available: 'active', missing: 'revoked', author: 'revoked', off: 'holder_offline', channel: 'gateway_unreachable', sign: 'gateway_unreachable' };
+
+// 远程执行授出：正本在网关机（读到它的成员机 B），撤权只能交给 B；目标实际所在的持有机是 target.owner。
+// 个人好友（granteePerson 为 true）才归入全空间个人好友；false 或证实不了的 null 一律按 B 单机归属。
+function execOut(member, grant, friends, members) {
+  const person = grant.granteePerson === true ? friendOnMember(friends, member, { author: grant.friend }) : null;
+  const friend = person?.identityKind === 'person' ? person : machineFriend(friends, member.id, grant.friend);
+  const status = grant.revokedAt !== undefined && grant.status !== 'revoking' ? 'revoked' : member.offline ? 'gateway_unreachable' : EXEC_STATUS[grant.status] ?? 'active';
+  const holder = grant.target.owner ?? member.id;
+  return row({ type: 'exec', direction: 'out', grantId: grant.grant, friend, status,
+    resource: { kind: grant.target.kind, id: grant.target.id, name: grant.target.name ?? null, holder },
+    gatewayMachine: member.id, revokeTargetMachine: member.id,
+    scopeSummary: grant.restrict ? `仅限目录：${(grant.restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器',
+    originNote: holder === member.id ? `单机签发：授权正本在 ${member.name}` : `网关正本：经 ${member.name} 授出 ${memberById(members, holder)?.name ?? holder} 上的远程执行，撤权由 ${member.name} 办理`,
+    actions: liveActions(status, ['restrict']), raw: grant });
+}
+
+function execIn(member, proxy, friends) {
+  const friend = friendOnMember(friends, member, { machine: proxy.holder }) ?? machineFriend(friends, member.id, proxy.ownerAuthor ?? proxy.holder);
+  const status = member.offline ? 'gateway_unreachable' : PROXY_STATUS[proxy.status] ?? 'pending';
+  return row({ type: 'exec', direction: 'in', grantId: proxy.grant, friend, status,
+    resource: { kind: 'remote-exec/machine@1', id: proxy.key, name: proxy.name ?? null, holder: proxy.holder },
+    gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: proxy.restrict ? `仅限目录：${(proxy.restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器',
+    originNote: `好友授给 ${member.name}`, actions: [], raw: proxy, member });
+}
+
+// Agent 授出：正本在持有机（行的 holder），任一成员机读到的都交给持有机撤；读到它的成员机是网关。
+function agentOut(member, grant, friends, members) {
+  const holderMember = memberById(members, grant.holder) ?? member;
+  const subject = grant.subject ?? (grant.machine ? { kind: 'machine', key: grant.machine } : null);
+  const found = subject?.kind === 'rootAuthor' ? friends.find(f => f.identityKind === 'person' && f.rootAuthor === subject.key)
+    : friendOnMember(friends, holderMember, { machine: subject?.key });
+  const friend = found ?? (subject?.kind === 'rootAuthor' ? { key: `person:${subject.key}`, identityKind: 'person', rootAuthor: subject.key, title: shortAuthor(subject.key), connections: [], online: false, removal: [] }
+    : machineFriend(friends, holderMember.id, subject?.key ?? ''));
+  const packet = grant.kind === 'packet' ? grant.packet : null;
+  // 红包先看它自己的状态：过期的红包授权正本也补了 revokedAt，那不是撤权。
+  const status = packet?.status === 'expired' ? 'expired' : grant.revokedAt !== undefined || grant.status === 'revoked' || packet?.status === 'revoked' ? 'revoked'
+    : offline(members, grant.holder) ? 'holder_offline' : member.offline ? 'gateway_unreachable'
+      : grant.status === 'catalog_pending' ? 'pending' : 'active';
+  return row({ type: 'agent', direction: 'out', grantId: grant.grant, friend, status,
+    resource: { kind: 'coda/agent@1', id: grant.agent, name: grant.label || null, holder: grant.holder ?? member.id },
+    gatewayMachine: member.id, revokeTargetMachine: grant.holder ?? member.id,
+    scopeSummary: packet ? '红包' : grant.quota ? `限额 ${grant.quota.limit} 轮` : '不限额',
+    originNote: `正本在持有机 ${holderMember.name}`, actions: packet ? [] : liveActions(status, ['edit']), raw: grant });
+}
+
+// 红包里已领的一份（agents.list 没列出时补上）：正本在发包的成员机。
+function packetGrant(member, packet, grant, friends, members) {
+  return agentOut(member, { grant: grant.grantId, agent: packet.sourceId, label: packet.agentName, holder: member.id, kind: 'packet',
+    subject: { kind: 'rootAuthor', key: grant.granteeRoot }, packet: { packetId: packet.packetId, status: grant.status }, status: grant.status }, friends, members);
+}
+
+function agentIn(member, target, friends) {
+  const channelFriend = target.channel ? friendByChannel(friends, member.id, target.channel) : null;
+  const friend = channelFriend ?? friendOnMember(friends, member, { author: target.friend }) ?? friendOnMember(friends, member, { machine: target.friend })
+    ?? machineFriend(friends, member.id, target.friend);
+  const status = target.packet?.status === 'expired' ? 'expired' : target.state === 'denied' ? 'revoked' : member.offline ? 'gateway_unreachable'
+    : target.available === false ? 'holder_offline' : 'active';
+  // 持有机是实际出借机（托管出借时不是接入的那位好友的机器）；旧目录没带的退回接入通道对面那台。
+  const holder = target.lender?.machine ?? target.gateway?.machine ?? null;
+  return row({ type: 'agent', direction: 'in', grantId: target.grant, friend, status,
+    resource: { kind: 'coda/agent@1', id: target.targetId, name: target.label ?? null, holder, ...(target.gateway ? { via: target.gateway.machine } : {}) },
+    gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: target.grantKind === 'packet' ? '红包' : '借用',
+    originNote: `好友借给 ${member.name}`, actions: [], raw: target, member });
+}
+
+// 会话授出：现阶段由持有会话的那台单机签发，正本、撤权都在它。
+function sessionOut(member, grant, friends) {
+  const found = friendOnMember(friends, member, { author: grant.to });
+  const friend = found ?? machineFriend(friends, member.id, grant.to);
+  const status = member.offline ? 'holder_offline' : grant.state === 'revoked' ? 'revoked' : 'active';
+  return row({ type: 'session', direction: 'out', grantId: grant.id, friend, status,
+    resource: { kind: grant.target?.kind ?? null, id: grant.target?.id ?? null, name: grant.target?.title ?? null, holder: member.id },
+    gatewayMachine: member.id, revokeTargetMachine: member.id, scopeSummary: '只读', originNote: `单机签发：由 ${member.name} 签发`,
+    actions: liveActions(status), raw: grant });
+}
+
+// 会话收到：按接收机上那条已互认通道认人；通道归得进个人好友的才归入，否则按接收机单机归属。
+function sessionIn(member, grant, friends) {
+  const friend = friendByChannel(friends, member.id, grant.channel?.node) ?? machineFriend(friends, member.id, grant.from);
+  return row({ type: 'session', direction: 'in', grantId: grant.id, friend, status: member.offline ? 'gateway_unreachable' : 'active',
+    resource: { kind: grant.target?.kind ?? null, id: grant.target?.id ?? null, name: grant.target?.title ?? null, holder: grant.from },
+    gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: '只读', originNote: `好友分享给 ${member.name}（签发机 ${shortAuthor(grant.from)}）`,
+    actions: member.offline ? [] : ['open'], raw: grant, member });
+}
+
+// ---- 投影 ----
+
+/**
+ * `members`：页面的成员（view-members）；`friends`：spaceFriends(members)；`reads`：成员 ID → `{ grants, proxies, agents, borrowed, sessions, packets }`，
+ * 各项是那台对应读操作的原样回答，读失败的给 Error 或 `{ error }`，没读的省略。`requests`：startPendingRequest 起的、还没落到终态的写（显示为占位行）。
+ * 返回 `{ friends: [{ key, friend, out: { session, agent, exec }, in: { session, agent, exec } }], issuances, problems, truncated }`：
+ * Agent 行按 `{ holder, grant }` 跨机去重；红包已领的授权与 Agent 行按 grantId 去重，红包本身（发放记录）在 `issuances`；
+ * 读失败或持有机离线读不到的（agents.list 的 memberErrors）在 `problems`。
+ */
+export function projectResources({ members, friends, reads = {}, requests = [] }) {
+  const rows = [], problems = [], issuances = [], agentKeys = new Set(), agentGrants = new Set();
+  let truncated = false;
+  const read = (member, name) => {
+    const value = reads[member.id]?.[name];
+    if (value === undefined) return null;
+    if (failed(value)) {
+      const error = value instanceof Error ? value : value.error;
+      problems.push({ memberId: member.id, source: name, code: error?.code ?? value.code ?? (member.offline ? 'peer_offline' : 'read_failed'), message: error?.message ?? String(error) });
+      return null;
+    }
+    return value;
+  };
+  // 收到的行按行键合并：几台收到同一份授权只出一行，路由收齐。
+  const received = new Map();
+  const receive = one => {
+    if (received.has(one.key)) return mergeReceived(received.get(one.key), one);
+    received.set(one.key, one);
+    rows.push(one);
+  };
+  const addAgent = (member, grant) => {
+    const key = `${grant.holder ?? member.id}/${grant.grant}`;
+    if (agentKeys.has(key)) return;
+    agentKeys.add(key); agentGrants.add(grant.grant);
+    rows.push(agentOut(member, grant, friends, members));
+  };
+  for (const member of members) {
+    for (const grant of read(member, 'grants')?.grants ?? []) rows.push(execOut(member, grant, friends, members));
+    for (const proxy of read(member, 'proxies') ?? []) receive(execIn(member, proxy, friends));
+    const sessions = read(member, 'sessions');
+    if (sessions?.truncated) truncated = true;
+    for (const grant of sessions?.granted ?? []) rows.push(sessionOut(member, grant, friends));
+    for (const grant of sessions?.received ?? []) receive(sessionIn(member, grant, friends));
+    for (const target of read(member, 'borrowed')?.targets ?? []) receive(agentIn(member, target, friends));
+  }
+  // 持有机自己读到的 Agent 授权优先当这一行（网关即持有机），再收别的成员机经好友桥读到的。
+  const agentReads = members.map(member => [member, read(member, 'agents')]);
+  for (const [member, value] of agentReads) for (const grant of value?.grants ?? []) if ((grant.holder ?? member.id) === member.id) addAgent(member, grant);
+  for (const [member, value] of agentReads) {
+    for (const grant of value?.grants ?? []) addAgent(member, grant);
+    for (const error of value?.memberErrors ?? []) problems.push({ memberId: member.id, source: 'agents', holder: error.holder, code: error.code, message: '' });
+  }
+  for (const member of members) {
+    for (const packet of read(member, 'packets')?.packets ?? []) {
+      issuances.push({ memberId: member.id, packetId: packet.packetId, agentName: packet.agentName, shares: packet.shares, remainingShares: packet.remainingShares,
+        claimed: (packet.grants ?? []).length, status: packet.status, expiresAt: packet.expiresAt, raw: packet });
+      for (const grant of packet.grants ?? []) {
+        if (agentGrants.has(grant.grantId)) continue;
+        agentGrants.add(grant.grantId); agentKeys.add(`${member.id}/${grant.grantId}`);
+        rows.push(packetGrant(member, packet, grant, friends, members));
+      }
+    }
+  }
+  for (const request of requests) if (request.state === 'pending' || request.state === 'unconfirmed') rows.push(requestRow(request, friends, members));
+  return { friends: group(rows, friends), issuances, problems, truncated };
+}
+
+// 结果不明的写（授出）在它的好友下占一行，状态是 pending / unconfirmed。
+function requestRow(request, friends, members) {
+  const member = memberById(members, request.member) ?? { id: request.member, name: request.member };
+  const friend = friends.find(f => f.key === request.friendKey) ?? machineFriend(friends, member.id, request.friendKey ?? '');
+  return row({ type: request.type, direction: 'out', grantId: request.outcome?.grant ?? request.outcome?.id ?? request.outcome?.packetId ?? `request:${request.requestId}`, friend,
+    resource: { kind: request.input?.target?.kind ?? null, id: request.input?.target?.id ?? request.input?.agent ?? null, name: null, holder: request.holderMachine ?? member.id },
+    gatewayMachine: member.id, revokeTargetMachine: request.holderMachine ?? member.id, scopeSummary: '', status: request.state,
+    originNote: REQUEST_LABELS[request.state], actions: request.state === 'pending' ? ['lookup'] : [], raw: request });
+}
+
+function group(rows, friends) {
+  const groups = new Map();
+  const empty = () => ({ session: [], agent: [], exec: [] });
+  for (const f of friends) groups.set(f.key, { key: f.key, friend: f, out: empty(), in: empty() });
+  for (const one of rows) {
+    if (!groups.has(one.friendKey)) groups.set(one.friendKey, { key: one.friendKey, friend: null, out: empty(), in: empty() });
+    groups.get(one.friendKey)[one.direction][one.type].push(one);
+  }
+  return [...groups.values()];
+}
+
+// ---- 写的恢复状态机 ----
+
+const LOOKUPS = { grants: 'grants.lookup', agents: 'agents.lookup', sessions: 'sessions.lookup', packets: 'packets.lookup' };
+/** 写操作对应的只读查回操作（`grants.grant` → `grants.lookup`）。 */
+export const lookupOperation = operation => LOOKUPS[String(operation).split('.')[0]] ?? null;
+
+/**
+ * 起一笔带 requestId 的写：原路径（`member` 与 `operation`）、原 requestId 与正本持有机 `holderMachine`（Agent 写经网关投到的那台，
+ * 写进 `input.holder`）固定下来，之后的自动重写与查回只认它们，不因 Agent 记录此刻的 owner 变了改投别台。
+ */
+// 没单独给 `holderMachine` 的，从 `input.holder` 取。
+export function startPendingRequest({ requestId, operation, member, input = {}, type, friendKey, holderMachine = input.holder }, now) {
+  return { requestId, operation, member, input: { ...input, requestId, ...(holderMachine ? { holder: holderMachine } : {}) }, type, friendKey,
+    ...(holderMachine ? { holderMachine } : {}), startedAt: now, state: 'pending' };
+}
+
+/** 这次自动重写可不可以：只在 pending、窗口内、同一路径、同一 requestId、同一正本持有机。 */
+export function canAutoRetryWrite(pending, attempt, now, windowMs = REQUEST_WINDOW_MS) {
+  return pending.state === 'pending' && now - pending.startedAt < windowMs && attempt.member === pending.member
+    && attempt.operation === pending.operation && attempt.requestId === pending.requestId && (attempt.holderMachine ?? null) === (pending.holderMachine ?? null);
+}
+
+/** 查回：问原来那台（`member`）的 `lookupOperation`，Agent 写带上正本持有机让网关转去问它。正本不可达的错误按 reconcilePendingRequest 仍是 pending。 */
+export const lookupRequestOf = pending => ({ member: pending.member, operation: lookupOperation(pending.operation),
+  input: { requestId: pending.requestId, ...(pending.holderMachine ? { holder: pending.holderMachine } : {}) } });
+
+/** 下一步：窗口内的 pending 可原路重写（'retry-write'），窗口外的只能查回（'lookup'）；其余（终态、unconfirmed）什么也不做（'none'）。 */
+export function nextRecoveryStep(pending, now, windowMs = REQUEST_WINDOW_MS) {
+  if (pending.state !== 'pending') return 'none';
+  return now - pending.startedAt < windowMs ? 'retry-write' : 'lookup';
+}
+
+/**
+ * 按一次写或查回的结果推进（纯函数，返回新对象）：
+ * - `{ kind: 'write', value }` 或查回 `found` → 'done'（带 `outcome`）；`{ kind: 'write', error }` 且 `refused`（明确什么也没写）→ 'failed'，别的写错误仍 pending；
+ * - `{ kind: 'lookup', result: { status: 'not-found' } }` → 'unconfirmed'（结果无法确认），停止自动重发；
+ * - `{ kind: 'lookup', error }`（传输或离线）→ 仍 'pending'（结果待确认），原 requestId 不变，恢复后再查。
+ */
+export function reconcilePendingRequest(pending, event) {
+  if (pending.state !== 'pending') return pending;
+  if (event.kind === 'write') {
+    if (!event.error) return { ...pending, state: 'done', outcome: event.value };
+    return event.error.refused ? { ...pending, state: 'failed', error: event.error.message ?? String(event.error) } : { ...pending, lastError: event.error.message ?? String(event.error) };
+  }
+  if (event.error) return { ...pending, lastError: event.error.message ?? String(event.error) };
+  if (event.result?.status === 'found') return { ...pending, state: 'done', outcome: event.result.outcome };
+  // 写入端记了意图、正本还没生效（sessions.lookup 的 pending）：仍待确认。
+  if (event.result?.status === 'pending') return pending;
+  if (event.result?.status === 'not-found') return { ...pending, state: 'unconfirmed' };
+  return pending;
+}

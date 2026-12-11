@@ -1,7 +1,7 @@
 // 好友读会话的授权（lib/session-read.mjs）：签发、撤销、列表与查找，经网关的专用入口签名。本机 Accord 与本机会话记录是替身：
 // 记下每次发布（须是机器钥匙直签、expectAuthor 锁它），好友表里有已互认、待互认、冲突的通道与一位陌生人。
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -170,4 +170,193 @@ test('没有机器钥匙：签发与撤销都以 invalid_state 失败，什么�
     await rejects(t.sessions.grant({ friend: F1, target: THREAD }), 'invalid_state');
     assert.equal(t.coda.calls.length, 0);
   } finally { await t.cleanup(); }
+});
+
+// ---- 请求号（requestId）与只读查回 ----
+
+async function withRequests(clock = { now: 1_000 }) {
+  const t = await setup();
+  const again = () => createSessionRead(t.coda, { signSessionRead: t.gateway.signSessionRead, retractSessionRead: t.gateway.retractSessionRead, pages: t.gateway.pages },
+    { dir: t.dir, now: () => clock.now });
+  return { ...t, sessions: again(), again, clock };
+}
+
+test('请求号：同号重试给回原授权、不再签；同号不同参数报 conflict；重启后照样给回，lookup 查得到，没记过的 not-found', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    seedLocal(t.coda, SESSION);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-1' });
+    // 撤掉之后同号重试：给回原结果，不会再签一份。
+    await t.sessions.revoke({ id: granted.id });
+    const calls = t.coda.calls.length;
+    assert.deepEqual(await t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-1' }), granted);
+    assert.equal(t.coda.calls.length, calls);
+    await rejects(t.sessions.grant({ friend: F1, target: SESSION, requestId: 'req-1' }), 'conflict');
+    await rejects(t.sessions.revoke({ id: granted.id, requestId: 'req-1' }), 'conflict');
+    assert.equal(t.coda.calls.length, calls);
+    const restarted = t.again();
+    assert.deepEqual(await restarted.grant({ friend: F1, target: THREAD, requestId: 'req-1' }), granted);
+    assert.deepEqual(await restarted.lookup({ requestId: 'req-1' }), { status: 'found', operation: 'sessions.grant', outcome: granted });
+    assert.deepEqual(await restarted.lookup({ requestId: 'req-2' }), { status: 'not-found' });
+    await rejects(restarted.lookup({}), 'invalid_input');
+  } finally { await t.cleanup(); }
+});
+
+test('请求号：撤销同号重试只撤一次；超出重试窗口同号写报 request_expired，lookup 不看窗口；没有状态目录时带号的写拒收、什么也不签', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD });
+    const revoked = await t.sessions.revoke({ id: granted.id, requestId: 'rev-1' });
+    const calls = t.coda.calls.length;
+    assert.deepEqual(await t.sessions.revoke({ id: granted.id, requestId: 'rev-1' }), revoked);
+    assert.equal(t.coda.calls.length, calls);
+    t.clock.now += 24 * 60 * 60 * 1000;
+    await rejects(t.sessions.revoke({ id: granted.id, requestId: 'rev-1' }), 'request_expired');
+    assert.equal((await t.sessions.lookup({ requestId: 'rev-1' })).status, 'found');
+    const bare = createSessionRead(t.coda, { signSessionRead: t.gateway.signSessionRead, retractSessionRead: t.gateway.retractSessionRead, pages: t.gateway.pages });
+    await rejects(bare.grant({ friend: F2, target: THREAD, requestId: 'x' }), 'invalid_input');
+    assert.equal(t.coda.calls.length, calls);
+    assert.deepEqual(await bare.lookup({ requestId: 'x' }), { status: 'not-found' });
+  } finally { await t.cleanup(); }
+});
+
+// 签发（撤回）可换：`before` 在调用网关之前跑（抛错就当签发失败），`after` 在签发成功之后跑。
+function hooked(t, { before = async () => {}, after = async () => {} } = {}) {
+  return createSessionRead(t.coda, {
+    signSessionRead: async record => { await before(record); await t.gateway.signSessionRead(record); await after(record); },
+    retractSessionRead: async record => { await before(record); await t.gateway.retractSessionRead(record); await after(record); },
+    pages: t.gateway.pages }, { dir: t.dir, now: () => t.clock.now });
+}
+const intentOf = async (dir, requestId) => JSON.parse(await readFile(join(dir, 'session-requests.json'), 'utf8')).requests[requestId];
+
+test('请求号：签发前先记意图（带签发机器钥匙）；发出去了、记完成时中断的，lookup 纯只读地按正本给 found（只读目录也行、不改请求文件），同号重试补记完成、不再签', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const crashing = hooked(t, { after: () => chmod(t.dir, 0o500) });
+    await assert.rejects(crashing.grant({ friend: F1, target: THREAD, requestId: 'req-1' }));
+    const intent = await intentOf(t.dir, 'req-1');
+    assert.deepEqual([intent.status, intent.intent.issuer], ['pending', MK], 'the intent, with its issuer, was written before the signature');
+    assert.equal(t.coda.calls.length, 1, 'it was published');
+    const before = await readFile(join(t.dir, 'session-requests.json'), 'utf8');
+    const restarted = t.again();
+    const found = await restarted.lookup({ requestId: 'req-1' });
+    assert.deepEqual([found.status, found.outcome.id, found.outcome.state], ['found', intent.intent.id, 'active']);
+    assert.equal(await readFile(join(t.dir, 'session-requests.json'), 'utf8'), before, 'lookup writes nothing');
+    await chmod(t.dir, 0o700);
+    assert.deepEqual(await restarted.grant({ friend: F1, target: THREAD, requestId: 'req-1' }), found.outcome);
+    assert.equal(t.coda.calls.length, 1, 'no second grant');
+    assert.equal((await intentOf(t.dir, 'req-1')).status, undefined, 'the write path completed it');
+  } finally { await chmod(t.dir, 0o700); await t.cleanup(); }
+});
+
+test('请求号：签发前中断的，同号重试用意图里同一个 ID 再发；lookup 遇到正本明确没有的给 not-found 但不清意图，之后同号异参仍报 conflict；这次写还在进行时给 pending', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    seedLocal(t.coda, SESSION);
+    const failing = hooked(t, { before: () => { throw Object.assign(new Error('断了'), { code: 'peer_offline' }); } });
+    await assert.rejects(failing.grant({ friend: F1, target: THREAD, requestId: 'req-1' }), { code: 'peer_offline' });
+    const intent = await intentOf(t.dir, 'req-1');
+    const retried = await t.again().grant({ friend: F1, target: THREAD, requestId: 'req-1' });
+    assert.equal(retried.id, intent.intent.id, 'the same id, not a second grant');
+    assert.equal(t.coda.calls.length, 1);
+    await assert.rejects(failing.grant({ friend: F1, target: SESSION, requestId: 'req-2' }));
+    assert.deepEqual(await t.again().lookup({ requestId: 'req-2' }), { status: 'not-found' });
+    assert.equal((await intentOf(t.dir, 'req-2')).status, 'pending', 'lookup leaves the intent alone');
+    await rejects(t.again().grant({ friend: F2, target: SESSION, requestId: 'req-2' }), 'conflict');
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const slow = hooked(t, { before: () => gate });
+    const running = slow.grant({ friend: F2, target: SESSION, requestId: 'req-3' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(await slow.lookup({ requestId: 'req-3' }), { status: 'pending' });
+    release();
+    assert.equal((await running).state, 'active');
+    assert.equal((await slow.lookup({ requestId: 'req-3' })).status, 'found');
+  } finally { await t.cleanup(); }
+});
+
+test('请求号：补发没发出去的授予意图前按此刻重新校验：好友解绑了、目标不再归本机了都拒绝，什么也不签；校验过了沿用意图里的 ID', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    seedLocal(t.coda, SESSION);
+    const failing = hooked(t, { before: () => { throw Object.assign(new Error('断了'), { code: 'peer_offline' }); } });
+    await assert.rejects(failing.grant({ friend: F1, target: THREAD, requestId: 'req-u' }));
+    await assert.rejects(failing.grant({ friend: F2, target: SESSION, requestId: 'req-t' }));
+    t.coda.friends = FRIENDS.map(one => (one.author === F1 ? { ...one, bound: false } : one));
+    await rejects(t.again().grant({ friend: F1, target: THREAD, requestId: 'req-u' }), 'invalid_input');
+    t.coda.locals.delete(`${SESSION.kind}\0${SESSION.id}`);
+    await rejects(t.again().grant({ friend: F2, target: SESSION, requestId: 'req-t' }), 'invalid_input');
+    assert.equal(t.coda.calls.length, 0, 'nothing signed');
+    t.coda.friends = FRIENDS;
+    const intent = await intentOf(t.dir, 'req-u');
+    assert.equal((await t.again().grant({ friend: F1, target: THREAD, requestId: 'req-u' })).id, intent.intent.id);
+  } finally { await t.cleanup(); }
+});
+
+test('请求号：意图没记下签发机器钥匙（当时读不出）的，lookup 报确认不了，不当成查无', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const failing = hooked(t, { before: () => { throw Object.assign(new Error('断了'), { code: 'peer_offline' }); } });
+    await assert.rejects(failing.grant({ friend: F1, target: THREAD, requestId: 'req-n' }));
+    const saved = JSON.parse(await readFile(join(t.dir, 'session-requests.json'), 'utf8'));
+    saved.requests['req-n'].intent.issuer = null;
+    await writeFile(join(t.dir, 'session-requests.json'), JSON.stringify(saved));
+    await rejects(t.again().lookup({ requestId: 'req-n' }), 'invalid_state');
+  } finally { await t.cleanup(); }
+});
+
+test('请求号：同号同时到达的只签一次、给同一份回答，异参同时到达报 conflict；撤销中断后 lookup 按正本给 found，同号重试给回同一份', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    seedLocal(t.coda, SESSION);
+    const [one, two] = await Promise.all([0, 1].map(() => t.sessions.grant({ friend: F1, target: THREAD, requestId: 'req-c' })));
+    assert.deepEqual(two, one);
+    assert.equal(t.coda.calls.length, 1);
+    const both = await Promise.allSettled([t.sessions.grant({ friend: F2, target: SESSION, requestId: 'req-d' }), t.sessions.grant({ friend: F1, target: SESSION, requestId: 'req-d' })]);
+    assert.deepEqual(both.map(r => r.status), ['fulfilled', 'rejected']);
+    assert.equal(both[1].reason.code, 'conflict');
+    const crashing = hooked(t, { after: () => chmod(t.dir, 0o500) });
+    await assert.rejects(crashing.revoke({ id: one.id, requestId: 'rev-1' }));
+    await chmod(t.dir, 0o700);
+    const found = await t.again().lookup({ requestId: 'rev-1' });
+    assert.deepEqual([found.status, found.outcome.state], ['found', 'revoked']);
+    assert.deepEqual(await t.again().revoke({ id: one.id, requestId: 'rev-1' }), found.outcome);
+  } finally { await chmod(t.dir, 0o700); await t.cleanup(); }
+});
+
+test('请求号：constructor、toString、__proto__ 与别的请求号一样：空表查无，首次写不报冲突，写下的查得回', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const names = ['constructor', 'toString', '__proto__'];
+    for (const name of names) assert.deepEqual(await t.sessions.lookup({ requestId: name }), { status: 'not-found' }, name);
+    const granted = await t.sessions.grant({ friend: F1, target: THREAD, requestId: '__proto__' });
+    await t.sessions.revoke({ id: granted.id, requestId: 'constructor' });
+    await t.sessions.grant({ friend: F1, target: THREAD, requestId: 'toString' });
+    const restarted = t.again();
+    assert.deepEqual(await Promise.all(names.map(async name => (await restarted.lookup({ requestId: name })).operation)), ['sessions.revoke', 'sessions.grant', 'sessions.grant']);
+    assert.deepEqual((await restarted.lookup({ requestId: '__proto__' })).outcome, granted);
+  } finally { await t.cleanup(); }
+});
+
+test('请求号：补发时目标已改名、发出去后记完成前中断的，lookup 给正本里实际发布的新标题，不是意图里的旧标题', async () => {
+  const t = await withRequests();
+  try {
+    seedLocal(t.coda, THREAD);
+    const failing = hooked(t, { before: () => { throw Object.assign(new Error('断了'), { code: 'peer_offline' }); } });
+    await assert.rejects(failing.grant({ friend: F1, target: THREAD, requestId: 'req-n' }));
+    seedLocal(t.coda, THREAD, { spec: { title: '改过的名字' } });
+    const crashing = hooked(t, { after: () => chmod(t.dir, 0o500) });
+    await assert.rejects(crashing.grant({ friend: F1, target: THREAD, requestId: 'req-n' }));
+    assert.equal((await intentOf(t.dir, 'req-n')).intent.body.target.title, `标题 ${THREAD.id}`, 'the intent keeps the old title');
+    const found = await t.again().lookup({ requestId: 'req-n' });
+    assert.deepEqual([found.status, found.outcome.target.title], ['found', '改过的名字']);
+  } finally { await chmod(t.dir, 0o700); await t.cleanup(); }
 });

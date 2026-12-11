@@ -1070,3 +1070,100 @@ test('grants.json goes to v3 once it holds an agent row, so older versions read 
     await assert.rejects(createRpcStore(dir).listGrants(), error => isCorrupt(error), why);
   }
 });
+
+// ---- 写操作的请求号（requestId）----
+
+const request = (requestId, operation = 'grants.grant', fingerprint = '{"a":1}') => ({ requestId, operation, fingerprint });
+const fields = (more = {}) => ({ holder: { machine: A }, grantee: B, granteePerson: true, target: TARGET, createdAt: START, ...more });
+
+test('a grant written with a requestId keeps the first answer in grants.json in the same write; the same requestId gives back that answer unchanged, even after a revoke and a restart', async t => {
+  const { dir, store, ids, clock } = await setup(t);
+  const respond = (row, created) => ({ grant: row.id, created, status: 'available' });
+  const first = await store.addGrant(fields(), undefined, { request: request('r-1'), respond });
+  assert.deepEqual([first.created, first.replayed, first.outcome, ids.length], [true, false, { grant: GRANT, created: true, status: 'available' }, 1]);
+  const saved = JSON.parse(await readRaw(dir, 'grants.json'));
+  assert.deepEqual(saved.requests['r-1'], { requestId: 'r-1', operation: 'grants.grant', fingerprint: '{"a":1}', createdAt: START, outcome: first.outcome });
+  await store.revokeGrant(GRANT);
+  clock.now += 1000;
+  const again = createRpcStore(dir, { now: () => clock.now, newId: () => assert.fail('no new grant on a replay') });
+  const replay = await again.addGrant(fields({ createdAt: clock.now }), undefined, { request: request('r-1'), respond: () => assert.fail('no new answer on a replay') });
+  assert.deepEqual([replay.created, replay.replayed, replay.outcome, replay.entry.revokedAt], [false, true, first.outcome, START]);
+  assert.deepEqual((await again.lookupRequest('r-1')).outcome, first.outcome);
+  assert.equal(await again.lookupRequest('nope'), null);
+});
+
+test('reuse or create is decided in one serial step and the row that took effect is given back: reuseOnly never creates, and once the live grant is revoked a create is a new grant', async t => {
+  const { dir } = await setup(t);
+  const ids = ['g-old', 'g-new'];
+  const fresh = createRpcStore(dir, { newId: () => ids.shift() });
+  assert.deepEqual(await fresh.addGrant(fields(), undefined, { reuseOnly: true }), { created: false, replayed: false, entry: null });
+  const made = await fresh.addGrant(fields(), undefined, {});
+  const reused = await fresh.addGrant(fields(), undefined, { reuseOnly: true });
+  assert.deepEqual([made.created, reused.created, reused.entry.id], [true, false, 'g-old']);
+  assert.equal((await fresh.addGrant(fields({ restrict: { dirs: [{ path: '/srv', access: 'rw' }] } }), undefined, {})).mismatch, true);
+  await fresh.revokeGrant('g-old');
+  const next = await fresh.addGrant(fields(), undefined, {});
+  assert.deepEqual([next.created, next.entry.id, next.outcome.grant], [true, 'g-new', 'g-new']);
+});
+
+test('the same requestId with another operation or other parameters is a conflict and leaves the record alone; past the window a write is refused but the lookup still finds it', async t => {
+  const { dir, store, clock } = await setup(t);
+  await store.addGrant(fields({ granteePerson: null }), undefined, { request: request('r-1') });
+  const before = await readRaw(dir, 'grants.json');
+  await assert.rejects(store.addGrant(fields({ grantee: C }), undefined, { request: request('r-1', 'grants.grant', '{"a":2}') }), { code: 'conflict' });
+  await assert.rejects(store.revokeGrant(GRANT, START, undefined, { request: request('r-1', 'grants.revoke') }), { code: 'conflict' });
+  assert.equal(await readRaw(dir, 'grants.json'), before);
+  assert.equal((await store.getGrant(GRANT)).revokedAt, undefined, 'a conflicting revoke revokes nothing');
+  clock.now = START + DAY;
+  await assert.rejects(store.findRequest(request('r-1')), { code: 'request_expired' });
+  assert.equal((await store.lookupRequest('r-1')).operation, 'grants.grant');
+  await assert.rejects(store.lookupRequest(''), { code: 'invalid_input' });
+});
+
+test('revoke and restrict with a requestId are recorded once and say whether they replayed; agent grants, edits and revokes share the same record table', async t => {
+  const { store } = await setup(t);
+  await store.addGrant(fields());
+  const scope = { dirs: [{ path: '/srv', access: 'rw' }] };
+  const restricted = await store.setRestrict(GRANT, scope, undefined, { request: request('r-2', 'grants.restrict') });
+  assert.deepEqual([restricted.ok, restricted.replayed], [true, false]);
+  assert.equal((await store.setRestrict(GRANT, scope, undefined, { request: request('r-2', 'grants.restrict') })).replayed, true);
+  const revoked = await store.revokeGrant(GRANT, START + 5, undefined, { request: request('r-3', 'grants.revoke') });
+  const replay = await store.revokeGrant(GRANT, START + 99, undefined, { request: request('r-3', 'grants.revoke') });
+  assert.deepEqual([revoked.replayed, replay.replayed, replay.outcome], [false, true, revoked.outcome]);
+  assert.equal(revoked.outcome.revokedAt, START + 5);
+  assert.equal((await store.revokeGrant(GRANT)).revokedAt, START + 5, 'without options it still gives the row');
+  const subject = { kind: 'rootAuthor', key: C }, agent = '3f2b8c1e-4d5a-4e6f-8a7b-000000000001';
+  const made = await store.addAgentGrant({ holder: { machine: A }, subject, label: 'x', agent, createdAt: START, id: '3f2b8c1e-4d5a-4e6f-8a7b-000000000002' }, { request: request('a-1', 'agents.grant') });
+  const twice = await store.addAgentGrant({ holder: { machine: A }, subject, label: 'x', agent, createdAt: START, id: '3f2b8c1e-4d5a-4e6f-8a7b-000000000003' }, { request: request('a-1', 'agents.grant') });
+  assert.deepEqual([made.replayed, twice.replayed, twice.outcome], [false, true, made.outcome]);
+  assert.equal((await store.listAgentGrants()).length, 1, 'no second agent grant');
+  const edited = await store.editAgentGrant(made.entry.id, { label: 'y' }, { request: request('a-2', 'agents.edit') });
+  assert.deepEqual([edited.replayed, (await store.editAgentGrant(made.entry.id, { label: 'y' }, { request: request('a-2', 'agents.edit') })).replayed], [false, true]);
+  const gone = await store.revokeAgentGrant(made.entry.id, START + 1, { request: request('a-3', 'agents.revoke') });
+  assert.deepEqual([gone.replayed, (await store.revokeAgentGrant(made.entry.id, START + 9, { request: request('a-3', 'agents.revoke') })).outcome], [false, gone.outcome]);
+  assert.deepEqual(await Promise.all(['a-1', 'a-2', 'a-3'].map(async id => (await store.lookupRequest(id)).operation)), ['agents.grant', 'agents.edit', 'agents.revoke']);
+});
+
+test('request ids named like Object.prototype members are ordinary ids: not found on an empty table, no conflict on the first write, found after a restart', async t => {
+  const { dir, store, clock } = await setup(t);
+  const names = ['constructor', 'toString', '__proto__'];
+  for (const name of names) assert.equal(await store.lookupRequest(name), null, name);
+  for (const [i, name] of names.entries()) {
+    const id = `3f2b8c1e-4d5a-4e6f-8a7b-00000000001${i}`;
+    const made = await store.addAgentGrant({ holder: { machine: A }, subject: { kind: 'rootAuthor', key: C }, label: '', agent: '3f2b8c1e-4d5a-4e6f-8a7b-000000000001', createdAt: START, id },
+      { request: request(name, 'agents.grant', name) });
+    assert.deepEqual([made.created, made.replayed], [true, false], name);
+  }
+  const again = createRpcStore(dir, { now: () => clock.now });
+  for (const name of names) assert.equal((await again.lookupRequest(name))?.requestId, name, name);
+  assert.equal(Object.getPrototypeOf(JSON.parse(await readRaw(dir, 'grants.json')).requests), Object.prototype, 'the file is plain JSON');
+});
+
+test('a grants.json whose request records are malformed is corrupt, not an empty table', async t => {
+  const { dir, store } = await setup(t);
+  await store.addGrant(fields({ granteePerson: null }), undefined, { request: request('r-1') });
+  const saved = JSON.parse(await readRaw(dir, 'grants.json'));
+  saved.requests['r-1'].requestId = 'other';
+  await writeFile(join(dir, 'rpc', 'grants.json'), JSON.stringify(saved));
+  await assert.rejects(store.listGrants(), isCorrupt);
+});

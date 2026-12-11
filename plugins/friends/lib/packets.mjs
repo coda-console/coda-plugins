@@ -11,6 +11,7 @@ import { budgetCeilingUsd, estimateShareableBudget } from './packet-budget.mjs';
 import { FIELD_BYTES, NAME_MAX, PACKET_KIND, decodePacketCode, encodePacketCode, packetBodyProblem, packetCodeDigest, verifyPacketRecord } from './packet-code.mjs';
 import { priceUsage } from './packet-settlement.mjs';
 import { estimateTurnMicroUsd } from './prices.mjs';
+import { createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
 import { BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
 import { KIND_AGENT_TARGETS, isAuthor, isUuid, machineOf, signerOf } from './rpc-format.mjs';
@@ -75,12 +76,23 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
 
   // `packetId`：调用方给的幂等号（同一次表单提交的重试用同一个）。正本里已有这个号、核心参数一致就原样给回那个红包与分享码，不再签第二个；
   // 不一致报 conflict。不给就新起一个。
-  async function issue({ agent, sourceKind = 'native', perShareMicroUsd, shares, days, packetId = randomUUID() } = {}) {
+  // `requestId`（可省）：同时到达的同号请求合流成一次；同号重试在签名之前给回首次记下的完整回答（分享码、每份、份数、实际总额、正式到期），
+  // 同号不同参数报 conflict；首次发出与红包同一事务记下回答，`packets.lookup` 查回。只有首次真正落盘的才做之后的副作用。
+  const flights = createInFlight();
+  async function issue(input = {}) {
+    const request = requestOf('packets.issue', input);
+    return flights.run(request, () => issueNow(input, request));
+  }
+
+  async function issueNow(input, request) {
+    const { agent, sourceKind = 'native', perShareMicroUsd, shares, days, packetId = randomUUID() } = input;
+    const replayed = request && store.findRequest(request);
+    if (replayed) return replayed.outcome;
     if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) throw fail('invalid_input', `有效天数须是 1 到 ${MAX_DAYS} 的整数`);
     if (!['native', 'borrowed'].includes(sourceKind)) throw fail('invalid_input', 'sourceKind 须是 native 或 borrowed');
     if (!isUuid(packetId)) throw fail('invalid_input', 'packetId 须是 UUID');
     const prior = store.issued({ packetId, sourceKind, sourceId: agent, perShareMicroUsd, shares, durationMs: days * DAY });
-    if (prior) return prior;
+    if (prior) return request ? store.remember(request, prior).outcome : prior;
     const { record, friendMcp, source } = sourceKind === 'borrowed' ? await transitGate(agent) : await gate(agent);
     const accord = await coda.get(ACCORD), signer = signerOf(accord), machine = machineOf(accord), bridge = lending.id();
     if (!signer.person || !signer.canSign) throw fail('invalid_state', '发红包要用个人身份签名：前往客户端「设置 › 身份」绑定或续期证书');
@@ -96,12 +108,16 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     const { author, kind, id, version, sig, cert } = signed;
     const code = encodePacketCode({ author, kind, id, version, body: signed.body, sig, ...(cert === undefined ? {} : { cert }) });
     const save = borrowed => store.createPacket({ packetId, issuerRoot: author, issuerMachine: machine, sourceId: record.id, ...borrowed, agentName: body.agentName, friendMcp,
-      perShareMicroUsd, shares, issuedAt, expiresAt: body.expiresAt, code });
+      perShareMicroUsd, shares, issuedAt, expiresAt: body.expiresAt, code, request });
     // 校验与签名都过了才发布中转运行时，发布与落盘同在这个上游的队列里（transit.sync 回收时不会插进来）；落盘没成的由 transit.sync 对账回收。
     const made = source ? await transit.publish(source, transitRuntimeId => save({ sourceKind: 'borrowed', transitRuntimeId, upstreamLineage: source.lineage })) : save();
-    // 结算订阅启动时没建起来、还在退避的，借发包马上再试一次。
-    settlement.recover();
-    return made;
+    if (!request) {
+      // 结算订阅启动时没建起来、还在退避的，借发包马上再试一次。
+      settlement.recover();
+      return made;
+    }
+    if (!made.replayed) settlement.recover();
+    return made.outcome;
   }
 
   // 待核算的轮次（`packet` 给了只看这个红包的）：发放方据此人工核销。
@@ -322,6 +338,6 @@ export function createPackets(coda, { store, lending, settlement, prices, transi
     return { ...result, ceilingUsd: budgetCeilingUsd(result) };
   }
 
-  return { self: { 'packets.list': list, 'packets.issue': issue, 'packets.revoke': revoke, 'packets.preview': preview, 'packets.claim': claim,
+  return { self: { 'packets.list': list, 'packets.issue': issue, 'packets.revoke': revoke, 'packets.lookup': async input => lookupOf(store.requestRecord(lookupId(input))), 'packets.preview': preview, 'packets.claim': claim,
     'packets.estimate': estimate, 'packets.sources': sources, 'packets.unresolved': ({ packet } = {}) => ({ rounds: unresolvedOf(packet) }), 'packets.writeOff': writeOff }, gate };
 }
