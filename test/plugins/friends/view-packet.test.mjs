@@ -910,3 +910,90 @@ test('a submitted claim whose outcome is unknown keeps the identity lock even th
   assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '身份 B 的那台不能选');
   assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a']);
 });
+
+// iOS WKWebView 里沙盒 iframe 不是安全上下文：crypto.randomUUID 是 undefined，getRandomValues 照常可用。
+// 换掉页面看到的全局 crypto，测完还原。
+function stubCrypto(t, value) {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', { value, configurable: true, enumerable: true, writable: true });
+  t.after(() => Object.defineProperty(globalThis, 'crypto', saved));
+}
+const V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const issueButton = (page, dialog) => page.all(n => n.tag === 'button' && /发出|正在签发/.test(n.textContent), dialog)[0];
+
+test('without crypto.randomUUID (iOS sandbox frame) issuing still sends a v4 packetId the holder accepts; a failed retry reuses it and a success clears it', async t => {
+  const { isUuid } = await import('../../../plugins/friends/lib/rpc-format.mjs');
+  const real = globalThis.crypto;
+  stubCrypto(t, { randomUUID: undefined, getRandomValues: array => real.getRandomValues(array) });
+  let fail = true;
+  const { page, log, dialog, choose } = await packetForm(t, { 'packets.issue': msg => {
+    if (fail) throw new Error('模块没有回应');
+    return { packetId: msg.packetId, agentName: 'Claude', perShareMicroUsd: msg.perShareMicroUsd, shares: msg.shares, remainingShares: msg.shares, status: 'active',
+      expiresAt: Date.now() + msg.days * 86_400_000, code: 'coda-packet-v1:issued.sig' };
+  } });
+  choose(`native:${AGENT}`);
+  await flush();
+  const issue = async () => { issueButton(page, dialog).fire('click'); await flush(); };
+  const ids = () => sentOf(log, 'packets.issue').map(s => s.msg.packetId);
+  await issue();
+  assert.equal(ids().length, 1, '发出了 packets.issue');
+  assert.match(ids()[0], V4, '标准 v4 UUID（小写 8-4-4-4-12）');
+  assert.ok(isUuid(ids()[0]), '符合正本对 packetId 的校验');
+  assert.ok(dialog.textContent.includes('模块没有回应'));
+  assert.equal(issueButton(page, dialog).textContent, '发出红包', '失败后不停在「正在签发…」');
+  assert.equal(issueButton(page, dialog).disabled, false);
+  await issue();
+  assert.equal(ids()[1], ids()[0], '同一份表单重试沿用同一个 packetId');
+  fail = false;
+  await issue();
+  assert.equal(ids()[2], ids()[0]);
+  assert.ok(dialog.textContent.includes('coda-packet-v1:issued.sig'));
+  buttonIn(page, dialog, '再发一个').fire('click');
+  await flush();
+  await issue();
+  assert.match(ids()[3], V4);
+  assert.notEqual(ids()[3], ids()[0], '发成功之后清掉幂等号，再发是新号');
+});
+
+test('an error after the button turns busy but before the request goes out releases the button and shows the reason; the next try goes through', async t => {
+  const real = globalThis.crypto;
+  let broken = true;
+  stubCrypto(t, { getRandomValues: array => { if (broken) throw new TypeError('getRandomValues is not available'); return real.getRandomValues(array); } });
+  const { page, log, dialog, choose } = await packetForm(t, {});
+  choose(`native:${AGENT}`);
+  await flush();
+  issueButton(page, dialog).fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.issue'), [], '没取到号就不发');
+  assert.ok(page.all(n => n.attrs.role === 'alert' && n.textContent.includes('getRandomValues is not available'), dialog).length, '原因写在表单下');
+  assert.equal(issueButton(page, dialog).textContent, '发出红包', '不停在「正在签发…」');
+  assert.equal(issueButton(page, dialog).disabled, false, '解除忙碌，还能再点');
+  assert.equal(page.all(n => n.tag === 'select' && n.attrs['aria-label'] === 'Agent', dialog)[0].disabled, false);
+  broken = false;
+  issueButton(page, dialog).fire('click');
+  await flush();
+  assert.equal(sentOf(log, 'packets.issue').length, 1);
+  assert.match(sentOf(log, 'packets.issue')[0].msg.packetId, V4);
+  assert.ok(dialog.textContent.includes('coda-packet-v1:issued.sig'));
+});
+
+test('a share code the QR encoder cannot draw still shows the code and copy button, and the form comes back usable', async t => {
+  const LONG = `coda-packet-v1:${'x'.repeat(4000)}`;
+  const { page, log, dialog, choose } = await packetForm(t, { 'packets.issue': msg => ({ packetId: msg.packetId, agentName: 'Claude', perShareMicroUsd: msg.perShareMicroUsd,
+    shares: msg.shares, remainingShares: msg.shares, status: 'active', expiresAt: Date.now() + msg.days * 86_400_000, code: LONG }) });
+  choose(`native:${AGENT}`);
+  await flush();
+  issueButton(page, dialog).fire('click');
+  await flush();
+  assert.equal(sentOf(log, 'packets.issue').length, 1);
+  assert.ok(dialog.textContent.includes('二维码画不出来'), '二维码处写明原因');
+  assert.equal(page.all(n => n.tag === 'svg' && n.attrs.role === 'img', dialog).length, 0);
+  assert.ok(dialog.textContent.includes(LONG), '分享码照常给出');
+  buttonIn(page, dialog, '复制分享码').fire('click');
+  await flush();
+  assert.equal(log.copied, LONG);
+  buttonIn(page, dialog, '再发一个').fire('click');
+  await flush();
+  assert.equal(issueButton(page, dialog).textContent, '发出红包');
+  assert.equal(issueButton(page, dialog).disabled, false);
+});
