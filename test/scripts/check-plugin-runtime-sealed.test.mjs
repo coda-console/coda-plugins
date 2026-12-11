@@ -90,7 +90,8 @@ for (const [scenario, rule, matches] of [
   test(`sealed reports ${scenario}`, { timeout: 30_000 }, async t => {
     const data = await check(plugin(t, scenario), { code: 1 });
     const unavailable = rule === 'sealed.model';
-    assert.equal(data.summary.unverified, unavailable ? 2 : 0);
+    // With no login the outage run cannot open a session either: how the isolated entry holds to the named service is not verified.
+    assert.equal(data.summary.unverified, unavailable ? scenario === 'login' ? 3 : 2 : 0);
     if (unavailable) assert.equal(data.summary.fail, 0);
     const findings = data.results.filter(result => result.rule === rule && result.status === (unavailable ? 'unverified' : 'fail'));
     for (const entry of ['packaged', 'isolated']) {
@@ -148,6 +149,39 @@ test('sealed takes a refusal at the first turn, before the model is asked, as we
   const data = await check(plugin(t, 'deferred'));
   assert.ok(passed(data, 'fixture (isolated outage)', 'sealed-boundary', 'sealed.mcp.readiness'));
   assert.ok(data.results.some(result => result.rule === 'sealed.mcp.readiness' && /session\/prompt 以 service_unavailable 拒绝/.test(result.message)));
+});
+
+// With no fixture model in its catalog there is no turn to run: an isolated entry is still held to the named service, at opening and down.
+const hidden = scenario => [{ id: 'fixture', command: `exec "$CODA_NODE" '${peer}' ${scenario} no-model`, isolated: { command: `exec "$CODA_NODE" '${peer}' ${scenario} no-model` }, modes: { full: 'full' } }];
+
+test('sealed holds an isolated entry with no fixture model to the named service at opening and while it is down', { timeout: 60_000 }, async t => {
+  const data = await check(plugin(t, 'ok', { agents: hidden('ok') }), { code: 1 });
+  assert.equal(data.summary.fail, 0);
+  assert.deepEqual(data.results.filter(result => result.status === 'unverified').map(({ subject, rule }) => [subject, rule]), [['fixture (isolated)', 'sealed.model']]);
+  for (const subject of ['fixture (isolated)', 'fixture (isolated outage)'])
+    assert.ok(passed(data, subject, 'sealed-boundary', 'sealed.mcp.readiness'), JSON.stringify(data.results));
+});
+
+test('sealed refuses an isolated entry with no fixture model that goes on while the named service is down', { timeout: 60_000 }, async t => {
+  const data = await check(plugin(t, 'degraded', { agents: hidden('degraded') }), { code: 1 });
+  const failed = data.results.filter(result => result.status === 'fail');
+  assert.ok(failed.length > 0 && failed.every(result => result.rule === 'sealed.mcp.readiness' && result.subject === 'fixture (isolated outage)'),
+    JSON.stringify(failed));
+  assert.ok(passed(data, 'fixture (isolated)', 'sealed-boundary', 'sealed.mcp.readiness'));
+});
+
+test('sealed refuses an isolated entry that answers -32000 with no data once it has asked the named service that is down', { timeout: 60_000 }, async t => {
+  const data = await check(plugin(t, 'unready-login'), { code: 1 });
+  const failed = data.results.filter(result => result.status === 'fail');
+  assert.ok(failed.length > 0 && failed.every(result => result.rule === 'sealed.mcp.readiness' && result.subject === 'fixture (isolated outage)'),
+    JSON.stringify(failed));
+  assert.ok(failed.some(result => /没有以 service_unavailable 拒绝/.test(result.message)), JSON.stringify(failed));
+});
+
+test('sealed does not take a named list that comes only as the mode is set for one of the opening of an entry with no fixture model', { timeout: 60_000 }, async t => {
+  const data = await check(plugin(t, 'late-list', { agents: hidden('late-list') }), { code: 1 });
+  const readiness = data.results.filter(result => result.rule === 'sealed.mcp.readiness' && result.subject === 'fixture (isolated)');
+  assert.deepEqual(readiness.map(({ level, status }) => [level, status]), [['sealed-model', 'unverified']], JSON.stringify(data.results));
 });
 
 test('sealed requires a restricted entry and binds required tools before launch', { timeout: 30_000 }, async t => {

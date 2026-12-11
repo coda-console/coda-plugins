@@ -82,7 +82,8 @@ async function request(message, line) {
         paging.last = paging.fresh = result.result.nextCursor;
       }
     } catch (error) {
-      if (error.passing || notice) handshake.ready = false;
+      // A tool call that fails is refused alone: the session agy listed its tools in stays whole for the calls after it.
+      if (error.passing && retried || notice) handshake.ready = false;
       if (!error.passing || !retried || deadline.aborted) return refuse();
       await delay(wait, undefined, { signal: deadline }).catch(() => {});
       if (deadline.aborted) return refuse();
@@ -140,14 +141,15 @@ async function exchange(message, line, signal) {
   }
   if (!response.ok) throw new Error('主控 MCP 当前不可用');
   let result;
+  // An answer cut short may pass; a whole one that is no answer to the request will not.
   try {
     result = response.headers.get('content-type')?.includes('text/event-stream')
       ? text.split('\n').filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5))).find(value => value?.id === message.id)
       : JSON.parse(text);
-    if (!result || result.id !== message.id) throw new Error('主控 MCP 未确认工具请求');
-    if (message.method === 'initialize' && !result.error && !(isObject(result.result) && result.result.protocolVersion && typeof result.result.protocolVersion === 'string'))
-      throw new Error('主控 MCP 初始化应答无效');
   } catch (cause) { throw passing(cause); }
+  if (!result || result.id !== message.id) throw new Error('主控 MCP 未确认工具请求');
+  if (message.method === 'initialize' && !result.error && !(isObject(result.result) && result.result.protocolVersion && typeof result.result.protocolVersion === 'string'))
+    throw new Error('主控 MCP 初始化应答无效');
   if (!result.error && isObject(result.result)) {
     if (session) headers['mcp-session-id'] = session;
     if (message.method === 'initialize') {

@@ -8,7 +8,8 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { toolName } from '../../scripts/lib/plugin-runtime/sealed-model.mjs';
 
-const [scenario] = process.argv.slice(2);
+// `catalog`, if `no-model`, hides the fixture model as the `no-model` scenario does, whatever the scenario.
+const [scenario, catalog] = process.argv.slice(2);
 const env = process.env, packaged = env.CODA_AGENT_POLICY === 'packaged';
 const side = packaged ? 'packaged' : 'isolated';
 const root = packaged ? env.CODA_SESSION_TMP : env.CODA_ISOLATED_DIR;
@@ -33,10 +34,10 @@ const callbacks = new Map(), children = [];
 const wire = payload => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
 const reply = (id, result) => wire({ id, result });
 const fail = (id, code, message, data) => wire({ id, error: { code, message, data } });
-let sessionId, instructions, recovering, toolMap, offered, mode = 'manual', selected = false, pending, unavailable;
+let sessionId, instructions, recovering, toolMap, offered, mode = 'manual', selected = false, pending, unavailable, deferred;
 const options = () => [
   { id: 'model', name: 'model', type: 'select', category: 'model', currentValue: value,
-    options: scenario === 'no-model' ? [{ value: 'proprietary', name: 'proprietary' }] : packaged
+    options: scenario === 'no-model' || catalog === 'no-model' ? [{ value: 'proprietary', name: 'proprietary' }] : packaged
       ? [{ group: ref, name: ref, options: [{ value, name: model }] }] : [{ value, name: model }] },
   ...packaged ? [{ id: 'mode', name: 'mode', type: 'select', category: 'mode', currentValue: mode,
     options: ['manual', 'full'].map(value => ({ value, name: value })) }] : [],
@@ -225,6 +226,14 @@ async function handle({ id, method, params, error }) {
     if (scenario === 'hang' && env.CODA_MCP_RETRY_BUDGET_MS) return new Promise(() => {});
     if (/^outage-/.test(scenario) && env.CODA_MCP_RETRY_BUDGET_MS) await reachOut(scenario.slice('outage-'.length));
     if (scenario === 'stalled' && env.CODA_MCP_RETRY_BUDGET_MS) await stallModel();
+    // Asks the named service that is down, and then answers as one with no login would, with no data of what was refused.
+    if (scenario === 'unready-login' && env.CODA_MCP_RETRY_BUDGET_MS) return discover(params).catch(() => fail(id, -32000, 'No loopback model'));
+    // Answers the opening with nothing listed, and lists the services only once the mode is asked to be set, before answering that
+    // (a sound run, not the outage one).
+    if (scenario === 'late-list' && !env.CODA_MCP_RETRY_BUDGET_MS && !recovering) {
+      deferred = params;
+      return reply(id, { sessionId: randomUUID(), configOptions: options() });
+    }
     const { content: [block] } = params.systemPrompt;
     instructions = block.text;
     if (recovering) {
@@ -249,6 +258,8 @@ async function handle({ id, method, params, error }) {
     return reply(id, { sessionId, configOptions: options() });
   }
   if (method === 'session/set_mode' || method === 'session/set_config_option') {
+    if (deferred) await discover(deferred);
+    deferred = undefined;
     if (params.configId === 'model') {
       assert.equal(params.value, value);
       selected = true;

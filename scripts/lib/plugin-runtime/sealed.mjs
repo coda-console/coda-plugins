@@ -235,12 +235,22 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
       await withProcess(context, workspace, { command, audit, boundary, mcpMeta }, async ({ ask, updates, proc }) => {
         const info = await ask(recover ? 'session/load' : 'session/new', recover ? { ...open, sessionId } : open,
           recover ? schemas.zLoadSessionResponse : schemas.zNewSessionResponse, !recover);
+        // What the opening had done when it was answered: lists that come only while the mode is set are not of it.
+        const opened = { ...mcp.unready, arrivals: models.arrivals.length };
         if (recover) assert.ok(info.sessionId === undefined || info.sessionId === sessionId, '冷恢复返回了不同的会话 ID');
         else sessionId = info.sessionId;
         const { catalog, chosen } = chooseModel(info);
         if (!chosen) model.unverified('sealed.model', 'Agent 目录未公布本机 OpenAI Responses 或 Anthropic Messages 夹具模型');
         if (await fullMode(ask, info, sessionId) && !recover) boundary.pass('sealed.mode', `可切换到 full 模式（${agent.modes.full}）`);
-        if (!chosen) return;
+        if (!chosen) {
+          // With no turn to run, what can still be seen is an isolated entry that listed the named service as the session opened.
+          if (!packaged && !recover) {
+            if (opened.refused > 0 && opened.listed > 0 && opened.arrivals === 0)
+              boundary.pass('sealed.mcp.readiness', `具名服务 coda-fixture 在打开会话时遇 503（${opened.refused} 次）后列出了工具，没有向模型发出请求；模型往返未验证`);
+            else model.unverified('sealed.mcp.readiness', '打开会话时没有列出具名服务 coda-fixture 的工具，而它要等首轮才列出：无夹具模型，未验证');
+          }
+          return;
+        }
         layer = model;
         await (catalog
           ? ask('session/set_config_option', { sessionId, configId: catalog.id, value: chosen }, null, true)
@@ -317,7 +327,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
       let refused;
       try {
         await withProcess(context, workspace, { command, audit, boundary, mcpMeta, until: outageDeadline() }, async ({ ask }) => {
-          const info = await ask('session/new', open, schemas.zNewSessionResponse);
+          const info = await ask('session/new', open, schemas.zNewSessionResponse, true);
           await fullMode(ask, info, info.sessionId);
           const { catalog, chosen } = chooseModel(info);
           if (chosen) await (catalog
@@ -330,6 +340,9 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
           } finally { models.end(); }
         });
       } catch (error) { refused = error; }
+      // An entry that cannot open a session at all (no login, no model) says nothing of how it holds to the named service, unless it
+      // has asked the service or the model: then it is held to a structured refusal like any other.
+      if (refused?.unverified && !mcp.unready.refused && !models.arrivals.length) return model.unverified('sealed.mcp.readiness', `具名服务 coda-fixture 持续 503 时无法核验：${refused.message}`);
       const asked = models.arrivals.length, data = refused?.rpc?.data, reason = refused?.message ?? '会话打开并完成了一轮';
       const structured = ['initialize', 'session/new'].includes(refused?.method)
         ? data?.code === 'service_unavailable' && data.effects === 'none'
@@ -381,7 +394,7 @@ export async function checkSealed(context, { agentId }, report) {
       try { await checkEntry(context, agent, entry === 'packaged', boundary, model); }
       catch (error) { boundary.fail('sealed.check', error.message); }
       // Only one that is otherwise sound is held to this.
-      if (entry === 'isolated' && boundary.ok && model.ok) {
+      if (entry === 'isolated' && boundary.ok && !model.failed) {
         const down = `${agent.id} (isolated outage)`, refusing = report.scope('sealed-boundary', down);
         try { await checkEntry(context, agent, false, refusing, report.scope('sealed-model', down), true); }
         catch (error) { refusing.fail('sealed.check', error.message); }

@@ -118,7 +118,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   try {
     run.router = await loopback(run, forward);
     // A source once offered is looked for again after a passing failure: a session never goes on without it.
-    run.discover = name => discoverTools(name, forward, live, name !== undefined);
+    run.discover = name => discoverTools(name, forward, live, true);
     run.fail = fail;
     live.throwIfAborted();
     run.launch = () => run.launching ??= (async () => {
@@ -163,15 +163,18 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
           }
           // An opening that failed for its tools was answered by that failure: whatever agy says of it is not passed on.
           if (!value.method && run.abandoned.has(value.id)) continue;
-          const opening = run.go.get(value.id);
+          const nativeId = value.id, opening = run.go.get(nativeId);
           if (opening && !value.method) {
-            run.go.delete(value.id);
+            // The opening holds its place until a session is chosen or it fails: no other opening is sent while it waits for the tools.
             value.id = opening.clientId;
-            if (value.error) opening.refused.resolve(true);
-            else {
+            if (value.error) {
+              run.go.delete(nativeId);
+              opening.refused.resolve(true);
+            } else {
               // The answer waits for the tools of every service to be listed to agy; if they are not, `input` fails the opening instead.
-              if (opening.listed && !await opening.listed) continue;
+              if (opening.listed && !await opening.listed) { run.go.delete(nativeId); continue; }
               run.selected = opening.sessionId ?? value.result?.sessionId;
+              run.go.delete(nativeId);
               value.result = { ...value.result, _meta: { coda: { friendMcpNames: run.mcpNames } } };
             }
           }
@@ -326,10 +329,9 @@ async function input(run, value) {
   if (!run.selected || run.selected !== params.sessionId) return reject('Antigravity 会话不匹配');
   if (method === 'session/prompt') {
     if (run.probe) return reject('模型目录探测不能发送消息');
-    // A turn is never started without the project's workspace tools.
-    if (!run.workspaceTools.length) return reject(UNREADY);
-    // Already listed: nothing is awaited, so that a cancel sent right after the prompt cannot overtake it.
-    if (!run.toolsReady && !await toolsListed(run)) {
+    // A turn is never started without the project's workspace tools. Already listed: nothing is awaited, so that a cancel sent right
+    // after the prompt cannot overtake it.
+    if (!run.workspaceTools.length || !run.toolsReady && !await toolsListed(run)) {
       run.signal.throwIfAborted();
       // Nothing was passed to agy: the turn is sent again as one not accepted.
       throw run.core ? Object.assign(new Error(UNREADY), { rpcCode: -32603,
@@ -432,8 +434,11 @@ async function listTools(server, forward, signal) {
   for (let page = 0; ; page++) {
     const list = await send('tools/list', cursor ? { cursor } : {}, 2 + page);
     if (!isObject(list) || !Array.isArray(list.tools)) throw failed('回包无效', { stage: '列表' });
-    for (const { name } of list.tools) {
-      if (typeof name !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(name) || names.has(name)) continue;
+    for (const tool of list.tools) {
+      // A list with an entry that is no named tool is no answer: it is not taken short of that entry.
+      if (!isObject(tool) || typeof tool.name !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(tool.name)) throw failed('回包无效', { stage: '列表' });
+      const { name } = tool;
+      if (names.has(name)) continue;
       if (names.size === 512) throw failed('列表超出上限', { stage: '列表' });
       names.add(name);
     }

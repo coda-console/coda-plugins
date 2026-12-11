@@ -217,7 +217,34 @@ test('a project machine that lists no `workspace__` tool is never ready', async 
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
   await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),
-    { message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
+    { code: 'service_unavailable', message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
+});
+
+test('an opening on the v1 link holds its place while its tools are being listed: a second opening then is refused, and the first goes on', async t => {
+  const listing = Promise.withResolvers(), held = Promise.withResolvers();
+  t.after(() => held.resolve());
+  // The second list is the one agy asks as the session opens: it waits until the test lets it go.
+  const coda = source('coda', ['workflow_task'], async (method, count) => {
+    if (method === 'tools/list' && count === 2) { listing.resolve(); await held.promise; }
+  });
+  const call = await workspaceBackend(t, toolNames, { readyMs: 5000,
+    mcp: async (server, message, signal) => {
+      const answer = await coda(server, message, signal);
+      return answer && { status: answer.status, headers: answer.headers, body: answer.body };
+    } });
+  await call(1, 'initialize', codaOffered);
+  const first = call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  // agy has answered the opening (it does at once) and asked for the list that is held.
+  await listing.promise;
+  await delay(300);
+  await assert.rejects(call(4, 'session/new', { cwd: '/no-project', mcpServers: [] }), { code: 'invalid_input', message: 'Antigravity 会话不匹配' });
+  held.resolve();
+  const session = await first;
+  assert.equal(session.error, undefined);
+  assert.deepEqual(session.result._meta.coda.friendMcpNames, ['coda']);
+  const prompt = await prompted(call, session);
+  assert.equal(prompt.error, undefined);
+  assert.equal(prompt.result._meta.early.coda, true);
 });
 
 // A backend of name arrays is paged: each array is one `tools/list` page and `nextCursor` is the next page's index.
@@ -345,6 +372,18 @@ test('a `coda` tool list that fails once is asked again, and the first turn call
   const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
   assert.equal(prompt.error, undefined);
   assert.deepEqual(prompt.result._meta.coda.result.content, [{ type: 'text', text: 'CODA_workflow_task' }]);
+});
+
+test('a workspace tool list that fails once as the run starts is asked again, and the session has the workspace tools', async t => {
+  let lists = 0;
+  const call = await coreBackend(t, toolNames, { mcp: (server, message) => {
+    if (server === undefined && message.method === 'tools/list' && ++lists === 1) return { status: 503, headers: {}, body: '' };
+  } });
+  assert.equal((await call(1, 'initialize', { protocolVersion: 1 })).error, undefined);
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  const prompt = await prompted(call, session);
+  assert.equal(prompt.error, undefined);
+  assert.deepEqual(prompt.result._meta.tools, toolNames);
 });
 
 test('a `coda` tool list that keeps failing is a passing unavailability, with no agy started', { timeout: 20000 }, async t => {
@@ -569,13 +608,16 @@ test('a client that uses the request id of a failed opening again has it answere
   assert.equal((await prompted(call, session)).error, undefined);
 });
 
-test('a session whose services have no tool to list is opened without waiting for agy to list anything, and a turn still needs the workspace tools', async t => {
+for (const core of [true, false]) test(`a session whose services have no tool to list is opened without waiting for agy to list anything, and a turn still needs the workspace tools: ${core ? 'a not_accepted unavailability in the Core entry' : 'a service_unavailable error on the v1 link'}`, async t => {
   // The stand-in of the terminal error tests starts no MCP shim: nothing is ever listed.
-  const call = await coreBackend(t, ['remote_exec', 'other__read_file'], { agent: 'friend-turn-agent.mjs', readyMs: 300 });
+  const call = await coreBackend(t, ['remote_exec', 'other__read_file'], { core, agent: 'friend-turn-agent.mjs', readyMs: 300 });
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
   assert.equal(session.error, undefined);
-  await assert.rejects(prompted(call, session), { message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
+  await assert.rejects(prompted(call, session), core
+    ? error => error.rpcCode === -32603 && error.message === '出借端 Antigravity 的主控 MCP 工具未就绪'
+      && JSON.stringify(error.failure) === JSON.stringify({ _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } })
+    : error => error.failure.code === 'service_unavailable' && error.failure.effects === 'none' && error.message === '出借端 Antigravity 的主控 MCP 工具未就绪');
 });
 
 test('a named source whose tool list agy never gets leaves the v1 friend session refused with a service_unavailable error', async t => {
@@ -605,6 +647,9 @@ for (const [title, list] of [
   }],
   ['ends its list with a cursor of 0', message => mcpAnswer(message, { tools: [tool('tool_0')], nextCursor: 0 })],
   ['ends its list with a cursor of false', message => mcpAnswer(message, { tools: [tool('tool_0')], nextCursor: false })],
+  ['lists an entry with no name', message => mcpAnswer(message, { tools: [{}] })],
+  ['lists a null entry', message => mcpAnswer(message, { tools: [null] })],
+  ['lists an entry with no name among its tools', message => mcpAnswer(message, { tools: [tool('ok'), {}] })],
 ]) test(`a named source that ${title} is not taken as listed, nor cut short: initialize is refused as a passing unavailability`, async t => {
   budget(t, 1000);
   const launched = [];

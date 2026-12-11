@@ -100,7 +100,7 @@ test('a tool call is never made again: one that fails with 503 or at the link is
   await next();
   send({ id: 2, method: 'tools/call', params: { name: 'allowed_tool' } });
   assert.deepEqual(await next(), { jsonrpc: '2.0', id: 2, error: { code: -32603, message: '主控 MCP 当前不可用' } });
-  // The 503 left the session not whole: a list makes it whole again before the next call.
+  // The 503 left the session whole: a list after it is sent as it is, and the next call too.
   send({ id: 3, method: 'tools/list' });
   await next();
   send({ id: 4, method: 'tools/call', params: { name: 'allowed_tool' } });
@@ -229,22 +229,26 @@ test('the shim tells the loopback nothing of a tool list that was not an answer 
 
 for (const [title, result] of [['an array', []], ['an object with no protocolVersion', { capabilities: {} }], ['an empty protocolVersion', { protocolVersion: '' }],
   ['a protocolVersion that is no string', { protocolVersion: 3 }], ['null', null]])
-  test(`an \`initialize\` answered with ${title} as its result is no answer: nothing of it is kept, and it is made again`, async t => {
-    const { send, next, seen } = await shim(t, (message, _headers, count) => {
+  test(`an \`initialize\` answered whole with ${title} as its result is no answer: it is refused at once, nothing of it is kept, and it is not made again`, async t => {
+    const { send, next, seen, counts } = await shim(t, (message, _headers, count) => {
       if (message.method === 'initialize') return { status: 200, headers: { ...json, 'mcp-session-id': count === 1 ? 'bad' : 'good' },
         body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result: count === 1 ? result : { protocolVersion: '2025-06-18', capabilities: {} } }) };
-      return toolList(message);
+      return message.id === undefined ? down(202) : toolList(message);
     });
     send({ id: 1, method: 'initialize', params: start });
+    assert.deepEqual(await next(), { jsonrpc: '2.0', id: 1, error: { code: -32603, message: '主控 MCP 当前不可用' } });
+    await delay(400);
+    assert.equal(counts.initialize, 1);
+    send({ id: 2, method: 'initialize', params: start });
     assert.deepEqual((await next()).result, { protocolVersion: '2025-06-18', capabilities: {} });
     send({ method: 'notifications/initialized' });
-    send({ id: 2, method: 'tools/list' });
+    send({ id: 3, method: 'tools/list' });
     await next();
     const initializes = seen.filter(({ method }) => method === 'initialize');
     assert.equal(initializes.length, 2);
-    assert.deepEqual(initializes.map(({ headers }) => headers['mcp-session-id']), [undefined, undefined]);
-    const [list] = seen.filter(({ method }) => method === 'tools/list');
-    assert.deepEqual([list.headers['mcp-session-id'], list.headers['mcp-protocol-version']], ['good', '2025-06-18']);
+    assert.deepEqual(initializes.map(({ headers }) => [headers['mcp-session-id'], headers['mcp-protocol-version']]), [[undefined, undefined], [undefined, undefined]]);
+    for (const { headers } of seen.filter(({ method }) => method !== 'initialize'))
+      assert.deepEqual([headers['mcp-session-id'], headers['mcp-protocol-version']], ['good', '2025-06-18']);
   });
 
 // A controller that holds to the handshake: a session is started by each `initialize` (`s1`, `s2`, …), a tool list or call is answered only
@@ -310,6 +314,27 @@ test('a tool call of a whole handshake that fails with 503 is made once, and no 
   await delay(400);
   assert.equal(link.counts['tools/call'], 1);
   assert.equal(link.counts.initialize, 1);
+});
+
+test('a tool call that fails with 503 once leaves the handshake whole: the next call, with no tool list between, reaches the controller', async t => {
+  const { send, next, counts } = await shim(t, (message, _headers, count) => {
+    if (message.method === 'tools/call') return count === 1 ? down(503) : answer(message, { content: [{ type: 'text', text: 'called' }] });
+    if (message.method === 'tools/list') return toolList(message);
+    return message.id === undefined ? down(202) : answer(message, { protocolVersion: '2025-03-26', capabilities: {} });
+  });
+  send({ id: 1, method: 'initialize', params: start });
+  send({ method: 'notifications/initialized' });
+  send({ id: 2, method: 'tools/list' });
+  await next();
+  await next();
+  send({ id: 3, method: 'tools/call', params: { name: 'allowed_tool' } });
+  assert.deepEqual(await next(), { jsonrpc: '2.0', id: 3, error: { code: -32603, message: '主控 MCP 当前不可用' } });
+  assert.equal(counts['tools/call'], 1);
+  send({ id: 4, method: 'tools/call', params: { name: 'allowed_tool' } });
+  assert.deepEqual(await next(), { jsonrpc: '2.0', id: 4, result: { content: [{ type: 'text', text: 'called' }] } });
+  assert.equal(counts['tools/call'], 2);
+  assert.equal(counts.initialize, 1);
+  assert.equal(counts['tools/list'], 1);
 });
 
 test('a budget set in CODA_MCP_RETRY_BUDGET_MS is the one a tool list that keeps failing is given up on within', { timeout: 15000 }, async t => {
