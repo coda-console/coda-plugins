@@ -41,20 +41,21 @@ const identityOf = friend => (friend.identityKind === 'person' ? { identityKind:
 function row({ type, direction, grantId, resource, gatewayMachine, revokeTargetMachine, friend, scopeSummary, status, originNote, actions, raw, member }) {
   return { key: `${type}:${direction}:${resource.holder ?? gatewayMachine}:${grantId}`, type, direction, grantId, resource, gatewayMachine, revokeTargetMachine,
     ...identityOf(friend), friendKey: friend.key, scopeSummary, status, originNote, actions, raw,
-    ...(direction === 'in' ? { gatewayMachines: [member.id], receiveRoutes: [{ memberId: member.id, offline: member.offline === true, status, actions, originNote, raw }] } : {}) };
+    ...(direction === 'in' ? { gatewayMachines: [member.id], receiveRoutes: [{ memberId: member.id, offline: member.offline === true, status, actions, originNote, scopeSummary, raw }] } : {}) };
 }
 
 // 主路由的优先级：越能用越靠前；同级保留先来的那条。
 const ROUTE_RANK = { active: 0, pending: 1, unconfirmed: 1, holder_offline: 2, gateway_unreachable: 3, revoked: 4, expired: 4 };
 const rankOf = route => ROUTE_RANK[route.status] ?? 4;
 
-// 同一份收到的授权（行键相同）并成一行：路由收齐，按 ROUTE_RANK 选主路由，行的状态、动作、gatewayMachine、说明与 raw 都取自它；
+// 同一份收到的授权（行键相同）并成一行：路由收齐，按 ROUTE_RANK 选主路由，行的状态、动作、gatewayMachine、说明、范围摘要与 raw 都取自它
+// （摘要与 raw 同出一条路由，成员遍历顺序不同，行与详情的范围也一样）；
 // 有一台认得出是个人好友就归个人好友。
 function mergeReceived(into, one) {
   into.receiveRoutes.push(...one.receiveRoutes);
   into.gatewayMachines.push(...one.gatewayMachines);
   const main = into.receiveRoutes.reduce((best, route) => (rankOf(route) < rankOf(best) ? route : best));
-  Object.assign(into, { status: main.status, actions: main.actions, gatewayMachine: main.memberId, originNote: main.originNote, raw: main.raw });
+  Object.assign(into, { status: main.status, actions: main.actions, gatewayMachine: main.memberId, originNote: main.originNote, scopeSummary: main.scopeSummary, raw: main.raw });
   if (into.identityKind !== 'person' && one.identityKind === 'person')
     Object.assign(into, { identityKind: one.identityKind, subjectKey: one.subjectKey, friendKey: one.friendKey });
 }
@@ -80,13 +81,17 @@ function execOut(member, grant, friends, members) {
     actions: liveActions(status, ['restrict']), raw: grant });
 }
 
+export const UNSYNCED_SCOPE = '权限范围尚未同步（待连接同步后确认）';
+/** 收到的远程执行的范围摘要：读回了授权记录才知道是整台机器还是仅限目录；只从本机代理记录读回的（`scope: 'unsynced'`）范围未知。 */
+export const proxyScope = proxy => (proxy.scope === 'unsynced' ? UNSYNCED_SCOPE : proxy.restrict ? `仅限目录：${(proxy.restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器');
+
 function execIn(member, proxy, friends) {
   const friend = friendOnMember(friends, member, { machine: proxy.holder }) ?? machineFriend(friends, member.id, proxy.ownerAuthor ?? proxy.holder);
   const status = member.offline ? 'gateway_unreachable' : PROXY_STATUS[proxy.status] ?? 'pending';
   return row({ type: 'exec', direction: 'in', grantId: proxy.grant, friend, status,
     resource: { kind: 'remote-exec/machine@1', id: proxy.key, name: proxy.name ?? null, holder: proxy.holder },
-    gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: proxy.restrict ? `仅限目录：${(proxy.restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器',
-    originNote: `好友授给 ${member.name}`, actions: [], raw: proxy, member });
+    gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: proxyScope(proxy),
+    originNote: `好友授给 ${member.name}`, actions: ['details'], raw: proxy, member });
 }
 
 // Agent 授出：正本在持有机（行的 holder），任一成员机读到的都交给持有机撤；读到它的成员机是网关。

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spaceFriends } from '../../../plugins/friends/lib/view-members.mjs';
 import { open as openSession } from '../../../plugins/friends/view/session-adapter.mjs';
-import { REQUEST_WINDOW_MS, canAutoRetryWrite, lookupOperation, lookupRequestOf, nextRecoveryStep, projectResources, reconcilePendingRequest, startPendingRequest }
+import { REQUEST_WINDOW_MS, canAutoRetryWrite, lookupOperation, lookupRequestOf, nextRecoveryStep, projectResources, proxyScope, reconcilePendingRequest, startPendingRequest }
   from '../../../plugins/friends/view/resource-model.mjs';
 
 const KEY = c => `ed25519:${c.repeat(64)}`;
@@ -225,4 +225,14 @@ test('merged receive rows pick the most usable route whatever the order: active 
   }
   const ranked = projectResources({ members, friends, reads: { 'mac-a': { proxies: proxy('missing') }, 'mac-b': { proxies: proxy('channel') } } });
   assert.equal(rowsOf(ranked, `person:${PAL}`).in.exec[0].status, 'gateway_unreachable', 'unreachable still beats revoked');
+});
+
+test('a proxy received on two machines, one only read back from its record (scope unsynced) and one with the grant synced as the whole machine, shows the whole machine in the row and the details whatever the member order', () => {
+  const proxy = more => ({ key: 'px', grant: 'p-1', holder: PAL_A, name: 'box', ...more });
+  const reads = { 'mac-a': { proxies: [proxy({ status: 'channel', scope: 'unsynced' })] }, 'mac-b': { proxies: [proxy({ status: 'available' })] } };
+  for (const order of [['mac-a', 'mac-b'], ['mac-b', 'mac-a']]) {
+    const base = space(), members = order.map(id => base.members.find(m => m.id === id));
+    const [row] = rowsOf(projectResources({ members, friends: spaceFriends(members), reads }), `person:${PAL}`).in.exec;
+    assert.deepEqual([row.gatewayMachine, row.scopeSummary, proxyScope(row.raw)], ['mac-b', '整台机器', '整台机器'], order.join(','));
+  }
 });

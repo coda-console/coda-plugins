@@ -17,6 +17,7 @@ import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { ANSWER_KEEP_MS, POLL_MS, createHolder } from '../../../plugins/friends/lib/rpc-holder.mjs';
 import { answerId, callRecord, cancelRecord, grantRecord, idempotencyKey, requestId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { LIMITS, commandInfo, createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
+import { requestOf } from '../../../plugins/friends/lib/request-log.mjs';
 import { createAuditLog } from '../../../plugins/remote-exec/lib/audit.mjs';
 import { exec as runRemoteExec } from '../../../plugins/remote-exec/lib/exec.mjs';
 import { outputRoot } from '../../../plugins/remote-exec/lib/output.mjs';
@@ -2966,6 +2967,18 @@ test('a grant with a requestId is signed once and its first answer is kept: a re
   assert.deepEqual(await again.holder.self['grants.lookup']({ requestId: 'req-1' }), { status: 'found', operation: 'grants.grant', outcome: first });
   assert.deepEqual(await again.holder.self['grants.lookup']({ requestId: 'req-x' }), { status: 'not-found' });
   await assert.rejects(again.holder.self['grants.lookup']({}), { code: 'invalid_input' });
+});
+
+test('grants.lookup only reads remote-exec requests: an Agent grant request in the shared request table, pending or done, is not-found and never described as a remote-exec grant', async t => {
+  const h = await holderOf(t);
+  const agentRow = id => ({ id, holder: { machine: MK }, subject: { kind: 'rootAuthor', key: F1 }, label: 'Claude', agent: '00000000-0000-4000-8000-010000000002', createdAt: h.clock.now });
+  const pending = requestOf('agents.grant', { agent: 'a', requestId: 'req-agent-pending' });
+  await h.store.addAgentGrant(agentRow('00000000-0000-4000-8000-0000000000e1'), { request: pending, pending: {} });
+  const done = requestOf('agents.revoke', { grant: 'g', requestId: 'req-agent-done' });
+  await h.store.addAgentGrant(agentRow('00000000-0000-4000-8000-0000000000e2'), { request: done });
+  assert.equal((await h.store.lookupRequest('req-agent-pending')).status, 'pending');
+  for (const requestId of ['req-agent-pending', 'req-agent-done'])
+    assert.deepEqual(await h.holder.self['grants.lookup']({ requestId }), { status: 'not-found' }, requestId);
 });
 
 test('the same requestId arriving twice at once is one grant, one signature, one answer; at once with other parameters it is a conflict', async t => {

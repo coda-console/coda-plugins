@@ -1313,7 +1313,7 @@ test('a grant record this side cannot verify (how an older version meets a direc
   assert.deepEqual(c.requests(), []);
 });
 
-test('after a restart a proxy that is only read back from its record (the grant record no longer verifies) lists with its name alone: the split fields are left out', async t => {
+test('after a restart a proxy that is only read back from its record (the grant record no longer verifies) lists with its name alone: the split fields are left out, and its scope is marked unsynced rather than passed off as the whole machine', async t => {
   const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world);
   const grant = await granted(h, c);
   assert.equal((await c.caller.list())[0].ownerTitle, 'zzy#1948');
@@ -1323,5 +1323,5 @@ test('after a restart a proxy that is only read back from its record (the grant 
   c.stop();
   world.inject({ author: HM, kind: GRANT, id: grant, body: { ...grantRecord({ holder: HM, grantee: ROOT, grant, spec: SPEC, available: true, grantedAt: START }).body, v: 3 }, audience: [ROOT] });
   const next = await restarted(t, world, c);
-  assert.deepEqual(await next.caller.list(), [{ key: proxyKey(HM, grant), grant, holder: HM, name: 'box@zzy#1948', os: 'linux', user: 'u', status: 'channel' }]);
+  assert.deepEqual(await next.caller.list(), [{ key: proxyKey(HM, grant), grant, holder: HM, name: 'box@zzy#1948', os: 'linux', user: 'u', status: 'channel', scope: 'unsynced' }]);
 });

@@ -515,9 +515,10 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     return { grants: [...local.grants, ...others.flat()], ...(memberErrors.length ? { memberErrors } : {}) };
   };
 
-  // 本机正本里的查回：残留的意图（不在本进程进行中）按意图里的快照只读给 found。
+  // 本机正本里的查回：残留的意图（不在本进程进行中）按意图里的快照只读给 found。请求表与远程执行授权共用，grants.* 记下的按查无给。
   async function localLookup(requestId) {
     const record = await store.lookupRequest(requestId);
+    if (record && !Object.values(OPERATIONS).includes(record.operation)) return { status: 'not-found' };
     return record?.status === 'pending' && !flights.has(requestId) ? { status: 'found', operation: record.operation, outcome: describe(record.grantSnapshot) } : lookupOf(record);
   }
 

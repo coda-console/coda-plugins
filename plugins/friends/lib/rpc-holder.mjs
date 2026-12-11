@@ -36,6 +36,9 @@ import { createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs
 import { answerDueAt, commandInfo, inflightKey, isCorrupt } from './rpc-store.mjs';
 export { ANSWER_KEEP_MS } from './rpc-store.mjs';
 
+// 远程执行授权在共用请求表里记下的操作；grants.lookup 只解释这些。
+const EXEC_OPERATIONS = new Set(['grants.grant', 'grants.restrict', 'grants.revoke']);
+
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const PROVIDER = 'remote-exec', MACHINE_KIND = 'coda/machine@1';
 export const POLL_MS = 15_000;
@@ -913,8 +916,10 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     self: { 'grants.list': list, 'grants.grant': grant, 'grants.restrict': restrictGrant, 'grants.revoke': revoke, 'ledger.list': ledger,
       // 只读查回写操作的请求号：不看重试窗口。
       // 撤权的回答没记完（意图）的：撤权已落盘，按意图里的那一行给已撤、取消进度不明。
+      // 请求表与 Agent 授权共用：别的入口（agents.*）记下的不归这里解释，按查无给。
       'grants.lookup': async input => {
         const record = await store.lookupRequest(lookupId(input));
+        if (record && !EXEC_OPERATIONS.has(record.operation)) return { status: 'not-found' };
         return record?.status === 'pending' ? { status: 'found', operation: record.operation, outcome: { ...describe(record.grantSnapshot, null, null), cancel: 'unknown' } }
           : lookupOf(record);
       } },

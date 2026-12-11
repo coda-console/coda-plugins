@@ -15,6 +15,7 @@ import { AGENT, BRIDGE, BRIDGE_ENTRY_ID, KIND_BRIDGE_ENTRY, RUNTIME, createLendi
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, agentsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
+import { requestOf } from '../../../plugins/friends/lib/request-log.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const ACCORD = 'coda/accord@1';
@@ -1539,6 +1540,16 @@ test('a pending request left behind (the answer never recorded before the proces
   const again = await setup(t, { dir: h.dir });
   assert.deepEqual(await again.self['agents.lookup']({ requestId: 'req-s' }), here);
   assert.equal(await readFile(join(h.dir, 'rpc', 'grants.json'), 'utf8'), before, 'lookup writes nothing');
+});
+
+test('agents.lookup only reads Agent requests: a remote-exec request (grants.*) in the shared request table, pending or done, is not-found and its snapshot is never described as an Agent grant', async t => {
+  const h = await setup(t);
+  const row = id => ({ id, holder: { machine: MK }, subject: ROOT, label: 'x', agent: PRIMARY, createdAt: 1 });
+  await h.store.addAgentGrant(row('00000000-0000-4000-8000-0000000000f1'), { request: requestOf('grants.revoke', { grant: 'g', requestId: 'req-exec-pending' }), pending: {} });
+  await h.store.addAgentGrant(row('00000000-0000-4000-8000-0000000000f2'), { request: requestOf('grants.grant', { friend: F1, requestId: 'req-exec-done' }) });
+  assert.equal((await h.store.lookupRequest('req-exec-pending')).status, 'pending');
+  for (const requestId of ['req-exec-pending', 'req-exec-done'])
+    assert.deepEqual(await h.self['agents.lookup']({ requestId }), { status: 'not-found' }, requestId);
 });
 
 test('the same agent requestId arriving twice at once grants once and revokes once: one row, one forget, the same answer', async t => {
