@@ -109,12 +109,26 @@ test('批次 2 真实 11 字段输出照收：可选字段出现时校验格式�
   }
 });
 
-test('备注按所选答复显式解析：plain 一律纯文本（{ 开头也不当 JSON），manifest 严格 JSON', () => {
+test('备注按所选答复解析：plain 是合法验收清单（非空对象、顶层键都在 installed、items、lane 内）时照清单完整校验，其余一律纯文本；manifest 严格 JSON', () => {
   const braces = '{"status":"installed"}\ngithub.com/acme/app 1111';
   const plain = parseInstallNote(braces, { mode: 'plain' });
   assert.deepEqual(plain, { structured: false, installedText: braces, installedLines: ['{"status":"installed"}', 'github.com/acme/app 1111'],
     items: [{ target: '设备', guide: '', lane: false }], lane: null });
-  assert.equal(parseInstallNote(note({ lane: realLane() }), { mode: 'plain' }).lane, null, 'plain 绝不解析出泳道');
+  // 非 JSON、不是对象、空对象、有清单以外的键：原样按纯文本读。
+  for (const text of ['{"status":"installed"}', ' {} ', '[1]', '"acme/app 1111"', '{ 坏', note({ installed: ['acme/app 1111'], status: 'installed' })]) {
+    const parsed = parseInstallNote(text, { mode: 'plain' });
+    assert.deepEqual([parsed.structured, parsed.installedText, parsed.lane, parsed.items], [false, text, null, [{ target: '设备', guide: '', lane: false }]], text);
+  }
+  // 合法的双端清单（含 installed、items、lane）：与 manifest 同样解析出分端验收项与泳道。
+  const both = note({ installed: ['acme/app 1111'], items: [{ target: '后端泳道', guide: '登录' }, { target: 'Mac', lane: false }], lane: realLane() });
+  assert.deepEqual(parseInstallNote(`  ${both}\n`, { mode: 'plain' }), manifest(both));
+  assert.equal(manifest(both).structured, true);
+  assert.deepEqual(manifest(both).items.map(i => [i.target, i.lane]), [['后端泳道', true], ['Mac', false]]);
+  // 是清单就照清单校验：泳道、验收项写错都报错，不把清单原文裸露成安装结果。
+  for (const [value, error] of [[{ lane: realLane({ planDigest: 'sha256:x' }) }, /不接受字段 planDigest/], [{ items: [] }, /非空数组/],
+    [{ installed: ['acme/app 1111'], items: [{ target: 'Mac', guide: '1\n2\n3\n4' }] }, /items\[0\]\.guide 超过 3 行上限/]]) {
+    assert.match(parseInstallNote(note(value), { mode: 'plain' }).error, error, note(value));
+  }
   // manifest：非 JSON、不是对象、未知键、类型错误、泳道不合法都明确报错。
   for (const [text, error] of [['github.com/acme/app 1111', /验收清单不是合法的 JSON/], ['{ 坏', /验收清单不是合法的 JSON/], ['[1]', /备注须为 JSON 对象/],
     [note({ status: 'installed' }), /不认识的字段 status/], [note({ installed: 3 }), /installed/], [note({ lane: realLane({ extra: 1 }) }), /不认识的字段 extra/]]) {
@@ -122,6 +136,19 @@ test('备注按所选答复显式解析：plain 一律纯文本（{ 开头也不
   }
   assert.equal(manifest(note({ installed: ['acme/app 1111'] })).structured, true);
   assert.equal(manifest(note({ lane: realLane() })).error, undefined, 'lane 不带 backendProjectId 照收');
+  assert.equal(manifest(note({ item: [] })).error, '备注有不认识的字段 item');
+});
+
+test('guide 至多 3 行：换行统一成 \\n、去掉首尾空白后计数（中间空行也算一行），超出时指明是哪一项；CRLF 与 LF 同样计数', () => {
+  const guides = guide => manifest(note({ items: [{ target: 'Mac' }, { target: 'iPhone', guide }] }));
+  assert.equal(guides('打开设置\n切到账户页\n看头像').items[1].guide, '打开设置\n切到账户页\n看头像', '恰好 3 行');
+  assert.equal(guides('\n\n 打开设置\n切到账户页\n看头像 \n\n').items[1].guide, '打开设置\n切到账户页\n看头像', '首尾空行不计');
+  assert.equal(guides('打开设置\r\n切到账户页\r\n看头像').items[1].guide, '打开设置\n切到账户页\n看头像', 'CRLF 3 行');
+  assert.equal(guides('打开设置\r切到账户页\r看头像').items[1].guide, '打开设置\n切到账户页\n看头像', 'CR 3 行');
+  for (const text of ['打开设置\n切到账户页\n看头像\n退出', '打开设置\r\n切到账户页\r\n看头像\r\n退出', '打开设置\n\n切到账户页\n看头像', '1\r2\n3\r\n4']) {
+    assert.equal(guides(text).error, 'items[1].guide 超过 3 行上限', JSON.stringify(text));
+  }
+  assert.equal(manifest(note({ items: [{ target: 'Mac', guide: 'a\nb\nc\nd' }] })).error, 'items[0].guide 超过 3 行上限');
 });
 
 test('多仓 deliver：lane 的后端提交与属主核对', () => {

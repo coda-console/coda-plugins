@@ -125,16 +125,15 @@ const owed = ledger => ledger.stages.findIndex(stage => stage.members.every(id =
 const invalidate = (member, reason, receiptAt) => ({ runId: member.id, attempt: member.ready.attempt, head: member.ready.head, checkedBase: member.ready.checkedBase, reason,
   ...receiptAt ? { receiptAt } : {} });
 
-// 当前及之后未合并的成员都要重跑门禁、重签，记下作废的代次；已合并成员的合并与挂点回执保留，绝不回滚或重合。
+// 当前及之后未合并的成员都要重跑门禁、重签，记下作废的代次；已合并成员的合并与挂点回执保留，绝不回滚或重合。本轮验收与签署作废、泳道先回收（abandonRound）。
 function recheck(ledger, reason) {
   for (const member of ledger.members.slice(ledger.cursor)) {
     if (!member.merge) Object.assign(member, { status: 'needs-recheck', phase: null, intent: null, recheck: reason, invalidated: invalidate(member, 'recheck') });
   }
   ledger.state = 'collecting';
-  save(ledger);
   const merged = ledger.members.filter(member => member.merge).map(member => `${member.name} ${member.ready.pr.url} → ${member.merge.oid}`);
   tell(`${reason}\n已停止后续写入。${merged.length ? `已合并并保留：\n${merged.join('\n')}\n` : ''}剩余成员须重跑门禁（在成员运行的「待交付」选「退回修改」或等它交出新的 memberReady），再重新登记并签署全部剩余成员。`);
-  output('route', 'collect');
+  output('route', abandonRound());
 }
 
 // 已合并却没收尾的成员：还停在旧版确认卡（merge.hold），或合并后流程没做完。之后合并任何成员前都先回到它。
@@ -370,6 +369,16 @@ function enterReclaim(resume, release) {
 const finish = route => { const reclaim = enterReclaim(route, true); save(ledger); output('route', reclaim ? 'lanes' : route); };
 // 验收段回到登记（「不行」或安装卡选「回到登记」）：这一轮还 active 的泳道不再用，先在段内回收（续接点 collect）再交回登记。落盘，返回去向。
 const backToCollect = () => { const reclaim = enterReclaim('collect', true); save(ledger); return reclaim ? 'lanes' : 'collect'; };
+// 验收通过后退回登记（批准卡「暂不合并」、recheck、合并前没有有效签署、依赖发布后重新登记）：作废本轮还没合并的验收与签署
+// （已合并成员所依据的签署留在 approvals 里，交付结果照它写各阶段的设备验收），还 active 的泳道转为待回收，先走回收循环（续接 collect）再回到登记。
+// 重放时待回收的仍在台账里，照样先回收。落盘，返回去向（lanes 或 collect）。
+const abandonRound = () => {
+  const merged = new Set(ledger.members.filter(member => member.merge).map(member => member.approvalDigest));
+  ledger.approvals = ledger.approvals.filter(approval => approval.kind !== 'stage' || merged.has(approval.payloadDigest));
+  for (const member of ledger.members) if (!member.merge) member.acceptance = null;
+  delete ledger.acceptance;
+  return backToCollect();
+};
 const cursorMember = () => ledger.members[ledger.cursor];
 const firstPending = member => member.selected?.find(hook => hook.state === 'pending');
 const failedHook = member => member.selected.find(hook => hook.state === 'failed');
@@ -497,8 +506,9 @@ switch (action) {
   case 'acceptance-heads':
     output('text', pendingIn(ledger, stageOf(ledger)).map(([m]) => `${m.ready.repo} ${m.ready.head}`).join('\n'));
     break;
-  // 安装预览：「已装好」的备注是纯文本（每行「仓库 提交」，以 { 开头也不当 JSON），「提交验收清单」的备注是 JSON（installed、items、lane，见 acceptance.mjs）。安装行须是当前阶段某个成员的 (仓库, head)；
-  // 给了 lane 还要核对属主是本运行、后端提交是冻结的 coda-console/coda 成员的 head，后端项目取这个成员的项目（lane 带了 backendProjectId 须与它相同），再登记进泳道台账。
+  // 安装预览：「已装好」的备注是纯文本（每行「仓库 提交」），合法的验收清单（顶层键只有 installed、items、lane）照清单读；「提交验收清单」的备注严格是 JSON（见 acceptance.mjs）。安装行须是当前阶段某个成员的 (仓库, head)；
+  // 给了 lane 还要核对属主是本运行、后端提交是冻结的 coda-console/coda 成员的 head，后端项目取这个成员的项目（lane 带了 backendProjectId 须与它相同），
+  // 且是宿主允许本交付 run-workflows 调用的项目（环境模式是冻结环境里 entry、unique 的成员项目，非环境是发起项目），再登记进泳道台账；不在其中的不接管，列出 attemptId 交还调用方自己回收。
   // 解析或核对失败带原因回到本卡，台账不动。新泳道替换了上一轮还没收的、或这一轮不带泳道而还有 active 的：先进回收循环收掉旧的（续接点 device），再出验收卡。
   case 'preview': {
     const { choice, note = '' } = response(), current = pendingIn(ledger, stageOf(ledger)).map(([m]) => m);
@@ -529,6 +539,13 @@ switch (action) {
       const backend = current.find(m => repoKey(m.ready.repo) === BACKEND_REPO), project = backend.ready.projectId;
       if ((lane.backendProjectId ?? project) !== project) again(`lane 没有通过：lane.backendProjectId ${lane.backendProjectId} 不是成员 ${backend.ready.repo} 的项目 ${project}。`);
       if (lane.demoProjectId === project) again(`lane 没有通过：lane.projectId ${project} 是成员 ${backend.ready.repo} 的项目；projectId 应是泳道里 demo-repo 的项目。`);
+      // 宿主的 run-workflows(project=…) 只许本运行的项目或冻结环境里本机唯一登记的成员项目：接管了别的项目的泳道，回收时必定失败。
+      const found = environment(), callable = found.mode === 'environment' ? allowedProjects(found) : [ledger.entryProjectId ??= self('run', { run: runId }).project];
+      if (!callable.includes(project)) {
+        again(`lane 没有通过：非环境交付无法经宿主回收外部后端项目的泳道。宿主只许本交付调用项目 ${callable.join('、')}，后端项目 ${project} 不在其中，这条泳道没有登记，本交付不会回收它。`
+          + `请在后端项目直接运行 preview-lane-reclaim 收回：attemptId ${lane.attemptId}、backendProjectId ${project}、host ${lane.host}（inputs：run=${lane.attemptId}、ownerRunId=${lane.ownerRunId}、host=${lane.host}、strict=true）。`
+          + '之后本轮改用不带 lane 的清单，或从冻结了后端仓的多仓环境会话发起交付。');
+      }
       lane = { ...lane, backendProjectId: project };
       let tracked;
       try { tracked = trackLane(ledger, lane); } catch (error) { again(`lane 没有通过：${error.message}。`); }
@@ -657,7 +674,7 @@ switch (action) {
     if (ledger.state !== 'signing') { tell('台账不在签署阶段：请重新登记成员并签署。'); output('route', 'collect'); break; }
     if (answer.choice === 'stop') {
       tell(String(answer.note ?? '').trim() ? `用户选了暂不合并：\n${answer.note}` : '用户选了暂不合并。');
-      output('route', 'collect');
+      output('route', abandonRound());
       break;
     }
     const members = pendingIn(ledger, stage).map(([member]) => member);
@@ -711,9 +728,8 @@ switch (action) {
     }
     if (!member || ledger.state !== 'approved' || !currentApproval(ledger, member.stage)) {
       ledger.state = 'collecting';
-      save(ledger);
       tell('没有本阶段有效的签署：请重新登记成员并签署。');
-      output('route', 'collect');
+      output('route', abandonRound());
       break;
     }
     if (owed(ledger) >= 0 && owed(ledger) < member.stage) { output('route', 'release'); break; }
@@ -942,7 +958,7 @@ switch (action) {
   case 'release': {
     const { note = '' } = response(), stage = env.STAGE ? ledger.stages.find(s => s.id === env.STAGE) : ledger.stages[owed(ledger)], receipts = [];
     // 回执已落盘、在记下出口前中断后重放：照原出口走，不重复作废后续成员。
-    if (receiptsDone(stage)) { output('feedback', ''); if (ledger.members.some(m => !m.merge)) output('route', 'collect'); else finish('done'); break; }
+    if (receiptsDone(stage)) { output('feedback', ''); if (ledger.members.some(m => !m.merge)) output('route', abandonRound()); else finish('done'); break; }
     const ask = text => { output('feedback', text); output('route', 'release'); process.exit(0); };
     let given;
     try { given = note.trim().split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line)); } catch { ask('每行一个 JSON 回执：{"member","package","version","integrity","sourceRun"}。'); }
@@ -971,7 +987,7 @@ switch (action) {
     save(ledger);
     if (later.length) tell(`依赖发布已核验：${receipts.map(r => `${r.package}@${r.version}`).join('、')}。之前的签署不再覆盖后续阶段：后续阶段的成员须更新 pin、重跑门禁，交出新的 memberReady 后重新登记并签署全部剩余成员。`);
     output('feedback', '');
-    if (later.length) output('route', 'collect');
+    if (later.length) output('route', abandonRound());
     else finish('done');
     break;
   }

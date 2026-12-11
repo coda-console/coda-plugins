@@ -105,7 +105,7 @@
     <endEvent id="stopped" name="已放弃"><extensionElements><coda:output name="lanes" value="=stopped-lanes.lanes" /></extensionElements></endEvent>
 
     <!-- 设备验收按当前阶段：登记后、以及开了设备验收时进入下一阶段签署前，都先验收这一阶段的各仓 head。
-         「已装好」的备注一律是纯文本；「提交验收清单」的 JSON 可分端（items）逐张出卡，三态结论 通过 / 跳过 / 不行，可带受管泳道（lane），由本交付统一回收（scripts/acceptance.mjs）。
+         「已装好」的备注是纯文本（是合法的验收清单时照清单读）；「提交验收清单」的 JSON 可分端（items）逐张出卡，三态结论 通过 / 跳过 / 不行，可带受管泳道（lane），由本交付统一回收（scripts/acceptance.mjs）。
          普通设备卡与批准卡带空的 coda:fields：卡上不多出字段，但只有用户本人能答，上层会话的 Agent 不能代答（带字段的答复不收附件，所以设备卡不提示附截图）。 -->
     <scriptTask id="acceptance-heads" name="整理要验收的版本" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements><coda:output name="text" /></extensionElements>
@@ -134,10 +134,11 @@
 当前阶段要验收的成员 head（仓库 提交）：
 {{acceptance-heads.text}}
 主 Agent：只装改到的那一端，用各仓成员的 head 发起安装（改了 Mac 用 workflow_run 发起 mac-preview-install，改了 iPhone 发起 ios-preview-install，在各自项目里传 commit）。等发起的安装都成功后再答复，流程按（仓库，提交）核对装的是当前阶段成员的 head，记进签署内容；不能把发起当作装好。按备注的写法选：
-- 「已装好」：备注是纯文本，每行「仓库 提交」，只出一张「设备」验收卡；整段都按纯文本读，以 { 开头也不当 JSON。
+- 「已装好」：备注是纯文本，每行「仓库 提交」，只出一张「设备」验收卡。整段是下面的验收清单（顶层键只有 installed、items、lane 的 JSON 对象）时照清单读、同样校验，其余以 { 开头的也按纯文本读。
 - 「提交验收清单」：备注是整段 JSON：{"installed":["仓库 提交"],"items":[{"target":"Mac","guide":"三行以内的验收指引"},{"target":"iPhone","guide":"…"}],"lane":{ … } }。不是合法的 JSON、有不认识的字段或类型不对都会退回本卡。installed 是上面的「仓库 提交」各行；items 按顺序每端出一张验收卡，用户逐张答「通过 / 跳过 / 不行」（target 是端名，至多 40 字；guide 是给用户的 3 行以内短指引），省略时只出一张「设备」卡。
   lane 可选，原样填后端 preview-lane-open（managed=true）的输出：必有 attemptId、ownerRunId、host、space、spaceName、network、machine、backendCommit；输出里有 environment、projectId、fixtureCommit 也照填（projectId 是泳道里 demo-repo 的项目，不是后端项目）。ownerRunId 须是 {{run.id}}，backendCommit 须是本阶段 coda-console/coda 成员的 head；后端项目由流程取这个成员的项目，不用另填 backendProjectId（填了须与它相同）。给了 lane 时各端默认在泳道里验收（某端不用就在那一项写 "lane": false），卡上只有「进入泳道」。
-泳道由本交付统一回收：换了新泳道、改回不带 lane 的一轮、验收选「不行」或回到登记时，先回收还没收的泳道；合并完成或放弃时回收全部。
+  宿主只许本交付回收它能调用的项目里的泳道：非环境交付只能接管发起项目的泳道，后端成员在别的项目时不要带 lane（会退回本卡、不登记，并列出 attemptId、backendProjectId、host，须自己在后端项目运行 preview-lane-reclaim 收回），改从冻结了后端仓的多仓环境会话发起交付。
+泳道由本交付统一回收：换了新泳道、改回不带 lane 的一轮、验收选「不行」或回到登记时，先回收还没收的泳道；验收通过后批准卡选「暂不合并」、合并前核对不符或没有有效签署退回登记、依赖发布后重新登记时，本轮验收与签署作废，也先回收；合并完成或放弃时回收全部。
 
 {{if inputs.device = "" then "" else "发起 ios-preview-install 时还要传 device=\"" + inputs.device + "\"。安装运行会借本段占着的设备，不另排队。"}}
 需要处理问题时选「回到登记」，备注必填。
@@ -324,6 +325,7 @@
     <exclusiveGateway id="after-approval" name="签署结论" default="approval-merge" />
     <sequenceFlow id="approval-again" sourceRef="after-approval" targetRef="approve"><conditionExpression xsi:type="tFormalExpression">=approval.route = "approve"</conditionExpression></sequenceFlow>
     <sequenceFlow id="approval-collect" sourceRef="after-approval" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=approval.route = "collect"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="approval-lanes" sourceRef="after-approval" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=approval.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="approval-merge" sourceRef="after-approval" targetRef="merge" />
     <userTask id="approve-list" name="批准交付" coda:assignee="user" coda:noteLabel="备注">
       <documentation>{{configure-next.body}}
@@ -344,11 +346,12 @@
     <exclusiveGateway id="after-approval-list" name="签署结论" default="approval-list-merge" />
     <sequenceFlow id="approval-list-configure" sourceRef="after-approval-list" targetRef="configure-next"><conditionExpression xsi:type="tFormalExpression">=approval-list.route = "configure"</conditionExpression></sequenceFlow>
     <sequenceFlow id="approval-list-collect" sourceRef="after-approval-list" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=approval-list.route = "collect"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="approval-list-lanes" sourceRef="after-approval-list" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=approval-list.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="approval-list-merge" sourceRef="after-approval-list" targetRef="merge" />
 
     <!-- 逐仓串行合并：实时重验后写 merging intent，按签署的 head 合并；目标分支只是前进了照常合并。head、目标分支名变了、冲突、失败保留已合并的仓，退回登记重签全部剩余成员。
          进了合并队列（自动合并已受理）保留 merging 停在「确认 PR 合并状态」；合并后与批准记录不符（head、目标分支名、缺合并提交）也停在这张卡，不跑挂点、不合后续仓。
-         合并时目标分支已前进或读不到落点只记进台账，照常进合并后流程。 -->
+         合并时目标分支已前进或读不到落点只记进台账，照常进合并后流程。退回登记时本轮验收与签署作废，还在用的泳道先进回收循环（lanes）收掉再回到登记。 -->
     <scriptTask id="merge" name="合并" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
       <extensionElements><coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" merge</script>
@@ -356,6 +359,7 @@
     <sequenceFlow id="merge-route" sourceRef="merge" targetRef="after-merge" />
     <exclusiveGateway id="after-merge" name="合并结论" default="merge-hooks" />
     <sequenceFlow id="merge-collect" sourceRef="after-merge" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=merge.route = "collect"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="merge-lanes" sourceRef="after-merge" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=merge.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-reconcile" sourceRef="after-merge" targetRef="reconcile"><conditionExpression xsi:type="tFormalExpression">=merge.route = "reconcile"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-release" sourceRef="after-merge" targetRef="release-ask"><conditionExpression xsi:type="tFormalExpression">=merge.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-hooks" sourceRef="after-merge" targetRef="hook-next" />
@@ -376,6 +380,7 @@
     <sequenceFlow id="reconcile-route" sourceRef="reconcile-result" targetRef="after-reconcile" />
     <exclusiveGateway id="after-reconcile" name="处理结果" default="reconcile-merge" />
     <sequenceFlow id="reconcile-collect" sourceRef="after-reconcile" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=reconcile-result.route = "collect"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="reconcile-lanes" sourceRef="after-reconcile" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=reconcile-result.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="reconcile-again" sourceRef="after-reconcile" targetRef="reconcile"><conditionExpression xsi:type="tFormalExpression">=reconcile-result.route = "reconcile"</conditionExpression></sequenceFlow>
     <sequenceFlow id="reconcile-merge" sourceRef="after-reconcile" targetRef="merge" />
 
@@ -552,8 +557,9 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
     <sequenceFlow id="release-lanes" sourceRef="after-release" targetRef="lane-next"><conditionExpression xsi:type="tFormalExpression">=release-result.route = "lanes"</conditionExpression></sequenceFlow>
     <sequenceFlow id="release-collect" sourceRef="after-release" targetRef="context" />
 
-    <!-- 受管泳道统一回收：合并完成、放弃时脚本放开全部泳道、记下续接点再进来。逐条在泳道的后端项目、提交上跑 preview-lane-reclaim
-         （run=attemptId、ownerRunId、host、strict=true），照实记下实例与空间的回收结果；失败只记进台账，结束汇总里列出须人工处理。排空后续接交付结果（done）或放弃（stop）。 -->
+    <!-- 受管泳道统一回收：合并完成、放弃，以及验收通过后退回登记（暂不合并、合并前核对不符或没有有效签署、依赖发布后重新登记）时脚本放开全部泳道、记下续接点再进来。
+         逐条在泳道的后端项目、提交上跑 preview-lane-reclaim（run=attemptId、ownerRunId、host、strict=true），照实记下实例与空间的回收结果；失败只记进台账，结束汇总里列出须人工处理。
+         排空后续接交付结果（done）、放弃（stop）或回到登记（collect）。 -->
     <scriptTask id="lane-next" name="下一条要回收的泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:output name="route" /><coda:output name="attempt" /><coda:output name="project" /><coda:output name="commit" /><coda:output name="inputs" />
@@ -564,6 +570,7 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
     <exclusiveGateway id="lane-gate" name="还有要回收的泳道吗" default="lane-summary" />
     <sequenceFlow id="lane-reclaim-flow" sourceRef="lane-gate" targetRef="lane-reclaim"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "reclaim"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-stop" sourceRef="lane-gate" targetRef="stopped-lanes"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "stop"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="lane-collect" sourceRef="lane-gate" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=lane-next.route = "collect"</conditionExpression></sequenceFlow>
     <sequenceFlow id="lane-summary" sourceRef="lane-gate" targetRef="summary" />
     <serviceTask id="lane-reclaim" name="回收泳道" coda:action="run-workflows">
       <extensionElements>

@@ -63,14 +63,15 @@ test('签署按成员逐个调用 hook-joiners（项目、head、merged），不
   assert.deepEqual(choices('approve').map(([id, name]) => [id, name]), [['approve', '批准合并'], ['stop', '暂不合并']]);
   assert.match(xml, /<coda:choice id="approve" name="批准合并" primary="true"><coda:optionList value="=sign-card.options" \/><\/coda:choice>/);
   assert.deepEqual(choices('approve-list').map(([id, name]) => [id, name]), [['approve', '批准此清单'], ['revise', '返回修改'], ['stop', '暂不合并']]);
-  for (const [value, target] of [['approve', 'approve'], ['collect', 'context'], ['merge', 'merge']]) assert.equal(route('after-approval', { approval: { route: value } }), target);
-  for (const [value, target] of [['configure', 'configure-next'], ['collect', 'context'], ['merge', 'merge']]) assert.equal(route('after-approval-list', { 'approval-list': { route: value } }), target);
+  // 「暂不合并」退回登记：还有泳道要收时先进顶层回收循环（lanes），收完回到登记。
+  for (const [value, target] of [['approve', 'approve'], ['collect', 'context'], ['lanes', 'lane-next'], ['merge', 'merge']]) assert.equal(route('after-approval', { approval: { route: value } }), target);
+  for (const [value, target] of [['configure', 'configure-next'], ['collect', 'context'], ['lanes', 'lane-next'], ['merge', 'merge']]) assert.equal(route('after-approval-list', { 'approval-list': { route: value } }), target);
   assert.ok(!xml.includes('fill'), '没有批准后补字');
 });
 
 test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提交、only、expectedOptions、inputs；失败经重列选项判断 binding_conflict', async () => {
   const { nodes, params, route, boundary } = await load();
-  for (const [value, target] of [['hooks', 'hook-next'], ['collect', 'context'], ['reconcile', 'reconcile'], ['release', 'release-ask']]) assert.equal(route('after-merge', { merge: { route: value } }), target);
+  for (const [value, target] of [['hooks', 'hook-next'], ['collect', 'context'], ['lanes', 'lane-next'], ['reconcile', 'reconcile'], ['release', 'release-ask']]) assert.equal(route('after-merge', { merge: { route: value } }), target);
   for (const [value, target] of [['run', 'run-hook'], ['merge', 'merge'], ['release', 'release-ask'], ['sign', 'sign-next'], ['acceptance', 'acceptance-heads'], ['done', 'summary'], ['lanes', 'lane-next']]) assert.equal(route('hook-gate', { 'hook-next': { route: value } }), target);
   assert.equal(nodes['run-hook'].action, 'run-workflows');
   assert.deepEqual(params('run-hook'), { project: '=hook-next.project', commit: '=hook-next.commit', hook: 'merged', only: '=hook-next.only', expectedOptions: '=hook-next.expected', inputs: '=hook-next.inputs' });
@@ -103,6 +104,7 @@ test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提
   assert.equal(route('after-hook-stuck', { 'hook-stuck-result': { route: 'next' } }), 'hook-next');
   assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'merge' } }), 'merge');
   assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'collect' } }), 'context');
+  assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'lanes' } }), 'lane-next', '退回登记前先回收泳道');
   // 入队态选「退回登记，重跑检查」但 PR 仍在队列：留在确认卡，任务正文换成处理结果写明的原因。
   assert.equal(route('after-reconcile', { 'reconcile-result': { route: 'reconcile' } }), 'reconcile');
   // 确认卡改用人话：节点、选项 ID 不变，名称与说明换掉，不再出现「人工对账」「交回收集」「重新核对」。
@@ -200,9 +202,12 @@ test('设备验收段：安装卡三个选项；安装后分端逐张出卡，�
   }
   // 安装卡写明两种备注写法；不出现被禁止的泳道绑定契约。
   const preview = nodes.preview.documentation[0].text;
-  for (const text of ['「已装好」：备注是纯文本，每行「仓库 提交」', '以 { 开头也不当 JSON', '「提交验收清单」：备注是整段 JSON', '"items"', '3 行以内短指引', 'lane 可选',
+  for (const text of ['「已装好」：备注是纯文本，每行「仓库 提交」', '整段是下面的验收清单（顶层键只有 installed、items、lane 的 JSON 对象）时照清单读、同样校验', '其余以 { 开头的也按纯文本读', '「提交验收清单」：备注是整段 JSON', '"items"', '3 行以内短指引', 'lane 可选',
     '必有 attemptId、ownerRunId、host、space、spaceName、network、machine、backendCommit', 'environment、projectId、fixtureCommit 也照填', '不是后端项目',
-    'ownerRunId 须是 {{run.id}}', 'coda-console/coda 成员的 head', '不用另填 backendProjectId', '验收选「不行」或回到登记时，先回收还没收的泳道']) assert.ok(preview.includes(text), text);
+    'ownerRunId 须是 {{run.id}}', 'coda-console/coda 成员的 head', '不用另填 backendProjectId', '验收选「不行」或回到登记时，先回收还没收的泳道',
+    '非环境交付只能接管发起项目的泳道', '列出 attemptId、backendProjectId、host，须自己在后端项目运行 preview-lane-reclaim 收回',
+    '验收通过后批准卡选「暂不合并」、合并前核对不符或没有有效签署退回登记、依赖发布后重新登记时，本轮验收与签署作废，也先回收']) assert.ok(preview.includes(text), text);
+  assert.ok(!preview.includes('以 { 开头也不当 JSON'), '「已装好」识别合法的验收清单');
   assert.ok(!/{{(?!run\.id}}|init\.|acceptance-heads\.|if )/.test(preview), '示例 JSON 不被当成模板');
   const script = readFileSync(new URL('../../../plugins/composer/scripts/deliver.mjs', import.meta.url), 'utf8');
   for (const banned of ['lane-binding-v1', 'planDigest', 'lane-walkthrough', 'LaneBinding']) {
@@ -211,11 +216,11 @@ test('设备验收段：安装卡三个选项；安装后分端逐张出卡，�
   }
 });
 
-test('受管泳道统一回收：合并完成、放弃时进回收循环，逐条 run-workflows 跑 preview-lane-reclaim，结果或出错都记下后接着收，排空后续接交付结果或放弃（结束输出写回收结果）', async () => {
+test('受管泳道统一回收：合并完成、放弃以及验收通过后退回登记（暂不合并、合并前退回、依赖发布后）时进回收循环，逐条 run-workflows 跑 preview-lane-reclaim，结果或出错都记下后接着收，排空后续接交付结果、放弃（结束输出写回收结果）或回到登记', async () => {
   const { nodes, params, route, boundary, elements } = await load();
   assert.deepEqual(elements.filter(e => e.targetRef === nodes['lane-next']).map(e => e.sourceRef.id).sort(),
-    ['after-register', 'after-release', 'hook-gate', 'lane-done', 'lane-error']);
-  for (const [value, target] of [['reclaim', 'lane-reclaim'], ['stop', 'stopped-lanes'], ['done', 'summary']]) {
+    ['after-approval', 'after-approval-list', 'after-merge', 'after-reconcile', 'after-register', 'after-release', 'hook-gate', 'lane-done', 'lane-error']);
+  for (const [value, target] of [['reclaim', 'lane-reclaim'], ['stop', 'stopped-lanes'], ['collect', 'context'], ['done', 'summary']]) {
     assert.equal(route('lane-gate', { 'lane-next': { route: value } }), target, value);
   }
   assert.equal(nodes['lane-reclaim'].action, 'run-workflows');

@@ -1,5 +1,5 @@
 // 设备验收的纯逻辑：需求交付（deliver）与监督开发（develop）共用。不碰 gh、coda，测试直接引入；状态对象可原样 JSON 序列化存进流程状态文件。
-// 1. 「安装预览版」备注：按所选答复显式分为纯文本（plain，单条验收项「设备」）与验收清单（manifest，JSON 对象 installed、items、lane）。
+// 1. 「安装预览版」备注：按所选答复分为「已装好」（plain：合法的验收清单按清单读，其余纯文本，单条验收项「设备」）与验收清单（manifest，严格 JSON 对象 installed、items、lane）。
 // 2. 验收游标：一次只出当前一张卡，三态结论 yes / skip / no，no 立即终止；换 head 后旧签署失效。
 // 3. 批准卡的验收汇总与「0 端实测」守卫。
 // 4. 受管泳道台账：同一 attemptId 复用，换轮、退回或改回不带泳道的一轮时把还 active 的排入待回收；preview-lane-reclaim 的调用参数、按项目的多仓挂点去重与三态回收结果记账。
@@ -11,7 +11,7 @@ const isText = value => typeof value === 'string' && /\S/u.test(value);
 const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isTrue = value => value === true || value === 'true';
 const length = value => [...value].length;
-const TARGET_MAX = 40, GUIDE_MAX = 500;
+const TARGET_MAX = 40, GUIDE_MAX = 500, GUIDE_LINES = 3;
 
 // —— 1. 「安装预览版」备注 ——
 
@@ -52,27 +52,41 @@ function itemOf(raw, i, laneGiven) {
   if (length(raw.target.trim()) > TARGET_MAX) return { error: `${where}.target 超过 ${TARGET_MAX} 字` };
   if (raw.guide !== undefined && typeof raw.guide !== 'string') return { error: `${where}.guide 须为字符串` };
   if (length(raw.guide ?? '') > GUIDE_MAX) return { error: `${where}.guide 超过 ${GUIDE_MAX} 字` };
+  // 换行统一成 \n、去掉首尾空白后按行计数（中间的空行也算一行）。
+  const guide = (raw.guide ?? '').replace(/\r\n?/g, '\n').trim();
+  if (guide.split('\n').length > GUIDE_LINES) return { error: `${where}.guide 超过 ${GUIDE_LINES} 行上限` };
   if (raw.lane !== undefined && typeof raw.lane !== 'boolean') return { error: `${where}.lane 须为布尔` };
   const lane = raw.lane ?? laneGiven;
   if (lane && !laneGiven) return { error: `${where} 要用泳道，但备注没有给出合法的 lane` };
-  return { item: { target: raw.target.trim(), guide: (raw.guide ?? '').trim(), lane } };
+  return { item: { target: raw.target.trim(), guide, lane } };
 }
 
 const NOTE_KEYS = ['installed', 'items', 'lane'];
 const DEFAULT_ITEMS = lane => [{ target: '设备', guide: '', lane }];
+// 「已装好」的备注像验收清单：以 { 开头、是非空的 JSON 对象、顶层键都在 installed、items、lane 之内，返回这个对象；否则 null（按纯文本读）。
+function manifestIn(raw) {
+  if (!raw.startsWith('{')) return null;
+  let note;
+  try { note = JSON.parse(raw); } catch { return null; }
+  const keys = isObject(note) ? Object.keys(note) : [];
+  return keys.length && keys.every(key => NOTE_KEYS.includes(key)) ? note : null;
+}
 // 解析备注：返回 { structured, installedText, installedLines, items, lane } 或 { error }。mode 由所选答复决定（deliver、develop 都显式传）：
-// plain 一律是纯文本（以 { 开头也不当 JSON）：原文（不裁剪）作为安装结果，单条验收项「设备」；manifest 严格按 JSON 对象解析，不合法、字段不认识、类型不对、lane 不合法都报错。
+// plain 是合法验收清单（见 manifestIn）时按清单完整校验（lane 等不合法照样报错，不把清单原文当安装结果），其余（非 JSON、非对象、空对象、有清单以外的键）一律纯文本：
+// 原文（不裁剪）作为安装结果，单条验收项「设备」；manifest 严格按 JSON 对象解析，不合法、字段不认识、类型不对、lane 不合法都报错。
 // 结构化备注给了 lane 又省略 items 时，默认项用泳道。lane 的 backendProjectId 可省略，由调用方按可信来源补齐并核对。
 export function parseInstallNote(text, { mode }) {
   const original = String(text ?? ''), raw = original.trim();
-  if (mode === 'plain') {
-    return { structured: false, installedText: original, installedLines: raw.split('\n').map(line => line.trim()).filter(Boolean), items: DEFAULT_ITEMS(false), lane: null };
-  }
   let note;
-  try { note = JSON.parse(raw); } catch { return { error: '验收清单不是合法的 JSON' }; }
-  if (!isObject(note)) return { error: '备注须为 JSON 对象' };
-  const extra = Object.keys(note).find(key => !NOTE_KEYS.includes(key));
-  if (extra !== undefined) return { error: `备注有不认识的字段 ${extra}` };
+  if (mode === 'plain') {
+    note = manifestIn(raw);
+    if (!note) return { structured: false, installedText: original, installedLines: raw.split('\n').map(line => line.trim()).filter(Boolean), items: DEFAULT_ITEMS(false), lane: null };
+  } else {
+    try { note = JSON.parse(raw); } catch { return { error: '验收清单不是合法的 JSON' }; }
+    if (!isObject(note)) return { error: '备注须为 JSON 对象' };
+    const extra = Object.keys(note).find(key => !NOTE_KEYS.includes(key));
+    if (extra !== undefined) return { error: `备注有不认识的字段 ${extra}` };
+  }
   let installedLines;
   if (note.installed === undefined) installedLines = [];
   else if (typeof note.installed === 'string') installedLines = note.installed.split('\n');
