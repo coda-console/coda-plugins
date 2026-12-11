@@ -1,9 +1,11 @@
 // 好友签名网关的本机状态在插件状态目录的 `rpc/` 下。
 //   grants.json    授权表（持有方）：本机授权行是权威，撤权先落盘。授权行的 `restrict` 是授权的范围（仅限目录），没有就是整台机器。
 //                  表里有任何一行带 `restrict` 时文件的 `v` 是 2，否则是 1：旧版读到 v2 的表按「损坏」停止准入，不会把仅限目录的授权当整台机器放行。
-//                  Agent 类旧行用 `grantee` 表示受授机器（v3），新行用 `subject` 与 `label`（v4）。同一张 v4 表可保留旧行。
-//                  启动时 migrateLegacyAgentGrants 把带 UUID `agent` 的 v3 单机行升级为 v4（`subject: { kind: 'machine', key: grantee }`、`label: ''`，保持单机范围，绝不扩大为 rootAuthor），并记 `legacyDirect: true` 保留原 v1 直连身份（直连开新轮与 v1 目录的隔离目标都认它；显式 v4 单机行与 rootAuthor 行不带）；
-//                  并清掉所有 Agent 行里历史残留的 `shareQuota`；非 UUID `agent` 的极旧行保持原样（v4 行要求 UUID），只清残留的 `shareQuota`。无变化不写盘，幂等。
+//                  版本：v1 无 restrict；v2 有 restrict；v3 含 Agent 行（旧行用 `grantee` 表示受授机器）；v4 含带 `subject` 与 `label` 的 Agent 行（同一张 v4 表可保留旧行）；
+//                  v5 表示有行带 `legacyDirect: true`。旧版读到更高版本按「损坏」停止准入，所以只在确有这种行时才升到 v5，撤完后自动回落到 v4。
+//                  启动时 migrateLegacyAgentGrants 把带 UUID `agent` 的 v3 单机行升级为 v4（`subject: { kind: 'machine', key: grantee }`、`label: ''`，保持单机范围，绝不扩大为 rootAuthor）；
+//                  其中未撤销的记 `legacyDirect: true` 保留原 v1 直连身份（直连开新轮与 v1 目录的隔离目标都认它；显式 v4 单机行、rootAuthor 行与已撤销的行不带，撤销时也会删掉它）。
+//                  同时清掉所有 Agent 行里历史残留的 `shareQuota`；非 UUID `agent` 的极老行保持原样（v4 行要求 UUID），只清残留的 `shareQuota`。无变化不写盘，幂等。
 //                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
 //   agent-participants.json  隔离会话的参与者映射。v2 增加经委托的参与者与授权的绑定，保留至撤权后供续接和回查时核对。
 //   inflight.json  在途与去重表（持有方）：键是 (调用方作者, 请求号)，状态只进不退，终态先落盘。
@@ -107,7 +109,8 @@ const TABLES = {
   grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id,
     version: entries => {
       const rows = Object.values(entries);
-      return rows.some(entry => isAgentRow(entry) && Object.hasOwn(entry, 'subject')) ? 4
+      return rows.some(entry => isAgentRow(entry) && entry.legacyDirect === true) ? 5
+        : rows.some(entry => isAgentRow(entry) && Object.hasOwn(entry, 'subject')) ? 4
         : rows.some(isAgentRow) ? 3 : rows.some(entry => entry?.restrict !== undefined) ? 2 : 1;
     } },
   inflight: { file: 'inflight.json', field: 'entries', ok: inflightOk, keyOf: entry => inflightKey(entry.caller, entry.request) },
@@ -304,7 +307,8 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       if (!isAgentRow(row)) continue;
       const { grantee, shareQuota: legacyShare, ...rest } = row;
       if (row.subject === undefined && isAuthor(grantee) && isUuid(row.agent)) {
-        grants[id] = { ...rest, subject: { kind: 'machine', key: grantee }, label: '', legacyDirect: true };
+        // 已撤销的不再进目录也不参与准入，只升成标准 v4 行，免得没有活跃旧授权的机器被迫升到 v5。
+        grants[id] = { ...rest, subject: { kind: 'machine', key: grantee }, label: '', ...(row.revokedAt === undefined ? { legacyDirect: true } : {}) };
         changed++;
       } else if (legacyShare !== undefined) {
         grants[id] = row.subject === undefined ? { ...rest, grantee } : rest;
@@ -330,7 +334,9 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     const grants = await load('grants'), entry = grants[id];
     if (!isAgentRow(entry)) return null;
     if (entry.revokedAt === undefined) {
-      grants[id] = { ...entry, revokedAt: at };
+      // 已撤行不再需要 legacyDirect；旧单机授权全撤完后表自动回落到 v4，可直接回退 0.33.0。
+      const { legacyDirect, ...rest } = entry;
+      grants[id] = { ...rest, revokedAt: at };
       await save('grants', grants);
     }
     return grants[id];

@@ -1520,7 +1520,9 @@ test('a historic v3 grantee-only grant is upgraded at start to a v4 machine gran
   assert.deepEqual([row.grantee, row.shareQuota, row.subject, row.label], [undefined, undefined, { kind: 'machine', key: F1M }, '']);
   assert.equal((await r.store.getAgentGrant(v3Gone.id)).revokedAt, 5, '已撤的保持已撤');
   assert.deepEqual((await r.store.getAgentGrant(v3Gone.id)).subject, { kind: 'machine', key: F3M });
-  assert.equal(JSON.parse(await readFile(file, 'utf8')).v, 4);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).v, 5, '含活跃 legacyDirect 行的表是 v5');
+  assert.equal((await r.store.getAgentGrant(v3Gone.id)).legacyDirect, undefined, '已撤行不带 legacyDirect');
+  assert.equal((await r.store.getAgentGrant(v3.id)).legacyDirect, true);
   assert.ok((await r.store.listAgentGrants()).every(one => one.subject.kind === 'machine'), '没有扩大为根身份');
 
   // v2 目录带 shareQuota 与隔离运行时。
@@ -1572,6 +1574,7 @@ test('a historic v3 grantee-only grant is upgraded at start to a v4 machine gran
   // 解绑好友机器：已迁移的 v3 单机授权自动撤销，目录撤回。
   await r.accord.setFriends(FRIENDS.filter(friend => friend.node !== 'n1'));
   await until(async () => (await r.store.getAgentGrant(v3.id)).revokedAt !== undefined && targetsOf(r.accord, F1M).length === 0, '解绑机器后自动撤销并撤回目录');
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).v, 4, '旧单机授权都撤完后表回落到 v4');
   // 二次启动不再重写（撤销已落盘，迁移不会改它）。
   r.lending.stop();
   const before = await readFile(file, 'utf8');
