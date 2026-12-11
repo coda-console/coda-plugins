@@ -12,6 +12,7 @@ export const MAX_BODY_BYTES = 60 * 1024;     // Accord 记录体上限 64 KiB，
 export const DAY_ARCHIVE_KIND = 'coda/token-day';       // 月块日归档（UTC 日）
 export const TODAY_CURVE_KIND = 'coda/token-today';     // 48 小时滚动曲线（30 分钟槽位）
 export const LENDING_SYNC_KIND = 'coda/token-lending';  // 跨好友同步的借用汇总（按模型、不含好友身份与授权；id 同月块日归档）
+export const RESOURCE_USAGE_KIND = 'coda/resource-usage';  // 消费方根签的通用资源消耗记录（只读：不进 SHARED_KINDS，不由本插件发布或撤回）
 export const SLOT_MS = 1_800_000;
 export const FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'reportedTurns'];
 
@@ -78,10 +79,11 @@ const rowOf = bucket => ({ start: bucket.start, agent: bucket.agent, api: servic
   ...Object.fromEntries(FIELDS.map(field => [field, counter(bucket[field])])) });
 const identityKey = row => JSON.stringify([row.api ?? null, row.asked ?? null, row.served ?? null, row.same ?? null, row.model ?? null]);
 /**
- * 本机桶里算作 identity（这台后端当前的根身份）名下的：`person` 是它，或是空字符串的无身份行；别的身份的行不算。
+ * 本机桶里算作 identity（机主身份：好友网关给的本机作者，没有网关时取本机 `coda/accord@1` 的 `spec.author`；都没有是 null）名下的：
+ * `person` 是它，或是空字符串的匿名行；别的身份的行（访客与他人的未签桶）不算。
  * 同桶不同身份的行本来就不相加，这里只决定谁的行算进当前作者的用量。
  */
-export const ownBuckets = (buckets, identity) => buckets.filter(bucket => !bucket.person || bucket.person === identity);
+export const ownBuckets = (buckets, identity) => buckets.filter(bucket => !bucket.person || (identity && bucket.person === identity));
 /**
  * 轮数记在请求行（`served` 为空）上，Token 可能在带 `served` 的行上。请求行只有轮数没有 Token 时，轮数记到同一请求项
  * （Agent、接口种类、`asked`）下 Token 最多的型号行上（并列取型号名靠前的），请求行随之清空；请求项下没有带 Token 的型号行，
@@ -265,12 +267,13 @@ const countsOf = row => Object.fromEntries(FIELDS.map((field, i) => [field, row[
 // asked、served、旧标签是身份：记录两端原样保存、按字符串完全相等比较，边界上只验类型与长度（同后端：1–200 字、不含 NUL）；清洗留给渲染层。
 const validName = value => typeof value === 'string' && value.length > 0 && Array.from(value).length <= 200 && !value.includes('\0');
 // v3 的一行 `{ a, s, u, i, m, n }`：旧标签 m 单独成立，否则 a、s、i 至少有一个（只带服务的行也合法），`u` 是可选的归并名；任何一项不合格整行丢弃，返回 null。
+// `any`（消费方签的资源消耗回执里的 model，协议允许 i、a、s、u、m 的任意非空子集，只带 `u` 的也合法）：五项里有一项就成立，不要求 m 单独。
 // `normalized`（记录体的 `normalized: true`）：`u` 已是最终名字，原样保留；没有的旧记录里的 `u` 若是旧版 Magpie 自动推导、没按 -free／:free 归并过的名字（legacyAutoSame），补做一次原始名的归并；显式命名的保留原样。
-function wireRead(item, normalized) {
+function wireRead(item, normalized, { any = false } = {}) {
   if (!item || typeof item !== 'object' || !validRow(item.n)) return null;
   const [asked, served, same, model] = [item.a, item.s, item.u, item.m].map(value => value ?? null), api = item.i ?? null;
   if ([asked, served, same, model].some(value => value !== null && !validName(value)) || (api !== null && !(typeof api === 'string' && API_KIND.test(api)))) return null;
-  if (model !== null ? asked !== null || served !== null || same !== null || api !== null : asked === null && served === null && api === null) return null;
+  if (any ? [asked, served, same, model, api].every(value => value === null) : model !== null ? asked !== null || served !== null || same !== null || api !== null : asked === null && served === null && api === null) return null;
   return { api, asked, served, same: normalized || same === null || !legacyAutoSame(asked, same) ? same : canonicalModelName(same), model, ...countsOf(item.n) };
 }
 // 一格里的 Agent → 行摊平成行；不合格的丢掉。v2 是 { [agent]: { [model]: [6 个数] } }（旧标签），v3 是 { [agent]: [{ a, s, i, m, n }] }。
@@ -357,6 +360,57 @@ export function readTodayRecord(record) {
     slots.push({ start, rows: rowsOf(agents, body.v, body.normalized === true) });
   }
   return { sourceId: id, slotMs, windowStart, windowEnd, slots };
+}
+
+// 回执的 provider（提供机的 providerSourceId）：1～128 个字符，不含 `/` 与 NUL；完整的 id `<provider>/<day>` 另按 UTF-8 至多 256 字节算（字符数只是粗筛）。
+const RECEIPT_PROVIDER = /^[^/\0]+$/, RECEIPT_DAY = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_RECEIPT_PROVIDER_CHARS = 128, MAX_RECEIPT_ID_BYTES = 256;
+const UTF8 = new TextEncoder();   // 本文件也在 WebView 里跑，没有 Node 的 Buffer
+
+/**
+ * 一条 `coda/resource-usage` 记录（root-only 签名，v1）：`{ sourceId, day, provider, items: [{ app, rows }] }`，`rows` 是统一的一行（槽起点记在 `start`，没有 Agent 与回合）。
+ * 带 `cert`、`v` 不是 1、`unit` 不是 token、`provider` 不合格（1～128 字、不含 `/` 与 NUL）、`day` 不是合法的 UTC 日历日期、id 不是 `<provider>/<day>` 或超过 256 字节、
+ * 或一个合格的 item 也没有（每一项都被丢掉了），返回 null；
+ * 一个 item 的 `app` 不是字符串（空串是普通会话）、型号没有身份（`model` 的 i、a、s、u、m 都没有或有不合格的）或 `slots` 不合格（空、同一槽起点出现两次、
+ * 不是 [start, input, output, cacheRead, cacheWrite]、计数不是非负安全整数、槽起点不对齐 30 分钟或不在这一天里）的整条丢掉。
+ */
+export function readResourceUsageRecord(record) {
+  const body = record?.body, provider = body?.provider, day = body?.day;
+  if (!record || 'cert' in record || body?.v !== 1 || body.unit !== 'token' || !Array.isArray(body.items)) return null;
+  if (typeof provider !== 'string' || !RECEIPT_PROVIDER.test(provider) || Array.from(provider).length > MAX_RECEIPT_PROVIDER_CHARS) return null;
+  if (typeof day !== 'string' || !RECEIPT_DAY.test(day) || record.id !== `${provider}/${day}` || UTF8.encode(record.id).length > MAX_RECEIPT_ID_BYTES) return null;
+  const dayStart = Date.parse(`${day}T00:00:00Z`);
+  if (!Number.isSafeInteger(dayStart) || utcDate(dayStart) !== day) return null;
+  const items = [];
+  for (const item of body.items) {
+    if (!validName(item?.app) && item?.app !== '') continue;
+    const identity = item.model && typeof item.model === 'object' ? wireRead({ ...item.model, n: [0, 0, 0, 0, 0, 0] }, true, { any: true }) : null;
+    const slots = item.slots;
+    if (!identity || !Array.isArray(slots) || !slots.length) continue;
+    if (!slots.every(slot => Array.isArray(slot) && slot.length === 5 && slot.every(value => Number.isSafeInteger(value) && value >= 0) && slot[0] % SLOT_MS === 0 && slot[0] >= dayStart && slot[0] < dayStart + DAY_MS)
+      || new Set(slots.map(slot => slot[0])).size !== slots.length) continue;
+    const { api, asked, served, same, model } = identity;
+    items.push({ app: item.app, rows: slots.map(([start, input, output, cacheRead, cacheWrite]) => ({ start, agent: null, api, asked, served, same, model, input, output, cacheRead, cacheWrite, turns: 0, reportedTurns: 0 })) });
+  }
+  return items.length ? { sourceId: provider, day, provider: cleanText(provider, MAX_RECEIPT_PROVIDER_CHARS), items } : null;
+}
+
+/**
+ * 同一 (author, kind, id) 的 `coda/resource-usage` 只留一条：`version` 大的；同 version 按 AIP-01 取 `sig` 十六进制字典序大的；
+ * 再读成 `[{ author, read }]`，不合格的记录丢掉。提供机本地回执与好友镜像（可能是同一条，也可能是不同版本）合在一起交进来。
+ */
+// AIP-01 的先后：version 大的胜；同 version 取 sig 十六进制字典序大的。提供机本地预去重、镜像合并与榜单读取共用这一处。
+export const outranksReceipt = (a, b) => a.version > b.version || (a.version === b.version && String(a.sig ?? '') > String(b.sig ?? ''));
+/** 消费方签的资源消耗记录只接公开受众：`audience` 恰为 `["public"]`。 */
+export const isPublicAudience = audience => Array.isArray(audience) && audience.length === 1 && audience[0] === 'public';
+export function liveReceipts(records) {
+  const newest = new Map();
+  for (const record of records) {
+    if (record?.kind !== RESOURCE_USAGE_KIND || typeof record.author !== 'string' || !record.author || !Number.isFinite(record.version)) continue;
+    const key = JSON.stringify([record.author, record.kind, record.id]), seen = newest.get(key);
+    if (!seen || outranksReceipt(record, seen)) newest.set(key, record);
+  }
+  return [...newest.values()].flatMap(record => { const read = readResourceUsageRecord(record); return read ? [{ author: record.author, read }] : []; });
 }
 
 // ——— 排行榜 ———
@@ -497,15 +551,16 @@ function archiveSeries(target, rows, from, to, bucketOf) {
  * `sources` 是每个 (author, sourceId) 的合计 `{ author, sourceId, local, ...合计与分模型 }`：`local` 是这台自己的本机数据；`todayVersion` 是这个来源当天曲线记录（coda/token-today）的版本，没有这条记录就没有这个字段。
  * `localBuckets` 为 null 表示本机用量没读到：不交出本机来源。多台机器读到同一批记录时，页面按它去重（见 merge.mjs）。
  * 给了 `bucketOf`，每个来源和每个作者的结果多带按时间桶的 Token（Tally 的 `series`），作者的是它名下各来源的合计。
+ * 每个作者带 `shared`（本人，或有设备记录：开了设备用量分享）与 `hasReceipts`（持有消费方签的 `coda/resource-usage` 回执）：回执只让人上榜，不算「分享了设备用量」，两者分开记。
  */
-export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], dayRecords = [], todayRecords = [], friends = [], from, to, person, bucketOf }) {
+export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], dayRecords = [], todayRecords = [], receipts = [], friends = [], from, to, person, bucketOf }) {
   const known = new Set(friends.map(friend => friend?.author).filter(author => typeof author === 'string' && author));
   if (selfAuthor) known.add(selfAuthor);
   // 本机用量没读到（localBuckets 为 null）时，没有本机数据可以优先：自己发布过的副本照常算，也不交出本机来源。
   const excluded = new Set(localBuckets ? [selfSourceId, ...excludedSourceIds] : excludedSourceIds);
 
   const tallies = new Map([...known].map(author => [author, new Tally(bucketOf)]));
-  const shared = new Set();
+  const shared = new Set(), receiptAuthors = new Set();   // shared：开了设备用量分享（有设备记录）的作者；receiptAuthors：持有已签回执的作者，只管上榜，不算分享
   const localTally = new Tally(bucketOf);
   if (selfAuthor && localBuckets) for (const row of localRows(filterBucketsByPerson(localBuckets, person), from, to)) localTally.add(row);
 
@@ -551,7 +606,24 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
     breakdown.push({ author: target.author, sourceId: target.sourceId, local: false, ...(target.todayVersion === null ? {} : { todayVersion: target.todayVersion }), ...result });
   }
 
-  const entries = [...tallies].map(([author, tally]) => ({ author, self: author === selfAuthor, shared: author === selfAuthor || shared.has(author), ...tally.result() })).sort(compareEntries);
+  // 消费方签的资源消耗记录（liveReceipts 的结果）：槽位按槽起点并入时间窗，和作者自己设备的用量叠加（来源不同，不双计）；同时按应用（`app`，空串是普通会话）分开汇总。
+  const apps = new Map();
+  for (const [author, group] of Map.groupBy(receipts.filter(receipt => known.has(receipt.author)), receipt => receipt.author)) {
+    const tally = new Tally(bucketOf), byApp = new Map();
+    for (const { read } of group) for (const item of read.items) for (const row of item.rows) {
+      if (row.start < from || row.start >= to) continue;
+      tally.add(row);
+      if (!byApp.has(item.app)) byApp.set(item.app, new Tally());
+      byApp.get(item.app).add(row);
+    }
+    receiptAuthors.add(author);
+    const result = tally.result();
+    for (const model of result.models) tallies.get(author).addModel(model);
+    tallies.get(author).addSeries(tally.series);
+    apps.set(author, [...byApp].map(([app, one]) => ({ app, ...one.result() })).sort((a, b) => b.totalTokens - a.totalTokens || (a.app < b.app ? -1 : a.app > b.app ? 1 : 0)));
+  }
+
+  const entries = [...tallies].map(([author, tally]) => ({ author, self: author === selfAuthor, shared: author === selfAuthor || shared.has(author), hasReceipts: receiptAuthors.has(author), ...tally.result(), ...(apps.get(author)?.length && { apps: apps.get(author) }) })).sort(compareEntries);
   entries.forEach((entry, index) => { entry.rank = index + 1; });
   return { from, to, entries, sources: breakdown };
 }

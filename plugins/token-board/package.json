@@ -4,7 +4,7 @@
   "displayName": "Token 消耗榜",
   "description": "看本机的 Token 用量，并和好友比一比（默认向好友分享，可关闭）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.16.0",
+  "version": "0.17.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -24,7 +24,9 @@
   "optionalUses": {
     "friends/social@1": ["read", "publish"],
     "friends/agent-lending@1": ["read"],
+    "coda/accord@1": ["read"],
     "coda/usage@1": ["executions"],
+    "coda/plugin@1": ["read"],
     "magpie/models@1": ["read"],
     "model-router/models@1": ["read"]
   },
@@ -51,8 +53,8 @@
           "required": ["record"],
           "additionalProperties": false,
           "properties": {
-            "record": { "enum": ["usage", "state", "mirror", "prices", "lending"] },
-            "kind": { "enum": ["coda/token-day", "coda/token-today", "coda/token-lending"] },
+            "record": { "enum": ["usage", "state", "mirror", "prices", "lending", "resource-usage", "plugins"] },
+            "kind": { "enum": ["coda/token-day", "coda/token-today", "coda/token-lending", "coda/resource-usage"] },
             "id": { "type": "string", "minLength": 1, "maxLength": 256 },
             "author": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
             "sourceId": { "type": "string", "pattern": "^[^\\s/]{1,100}$" },
@@ -62,6 +64,10 @@
             },
             "body": { "type": "object" },
             "version": { "type": "number" },
+            "sig": { "type": "string", "pattern": "^[0-9a-f]+$" },
+            "audience": { "type": "array", "items": { "type": "string" } },
+            "receiptsIncomplete": { "type": "boolean" },
+            "names": { "type": "object", "additionalProperties": { "type": "string" } },
             "share": { "type": "boolean" },
             "syncState": {
               "enum": [
@@ -149,17 +155,37 @@
               "properties": {
                 "record": { "const": "state" }
               },
-              "propertyNames": { "enum": ["record", "share", "syncState", "lastSyncAt", "error", "withdrawal", "author", "friends"] }
+              "propertyNames": { "enum": ["record", "share", "syncState", "lastSyncAt", "error", "withdrawal", "author", "friends", "receiptsIncomplete"] }
             },
             {
               "title": "镜像的签名记录",
-              "description": "好友与自己别的设备经好友网关发布的签名记录（coda/token-day、coda/token-today、coda/token-lending）的镜像：author 是签名人，version 是网关给的版本，body 是原样的记录体。",
+              "description": "好友与自己别的设备经好友网关发布的签名记录（coda/token-day、coda/token-today、coda/token-lending）和好友签的通用资源消耗记录（coda/resource-usage，只读）的镜像：author 是签名人，version 是网关给的版本，body 是原样的记录体；资源消耗记录另带原样的签名 sig。",
               "required": ["record", "author", "kind", "id", "version", "body"],
               "properties": {
                 "record": { "const": "mirror" },
                 "author": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" }
               },
-              "propertyNames": { "enum": ["record", "author", "kind", "id", "version", "body"] }
+              "propertyNames": { "enum": ["record", "author", "kind", "id", "version", "sig", "audience", "body"] }
+            },
+            {
+              "title": "提供机的资源消耗回执",
+              "description": "本机提供机（coda/usage@1 的 receipts）里消费方根签的通用资源消耗记录（coda/resource-usage v1，一天一条，按应用与型号给出 30 分钟槽位的 Token 数）：author 是签名人，version 与 sig 用来和好友镜像的同一条去重，body 是原样的记录体；不含 cert。只在本机目录里给 Token 消耗榜页面读，不发给好友。",
+              "required": ["record", "author", "kind", "id", "version", "sig", "body"],
+              "properties": {
+                "record": { "const": "resource-usage" },
+                "author": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
+                "kind": { "const": "coda/resource-usage" }
+              },
+              "propertyNames": { "enum": ["record", "author", "kind", "id", "version", "sig", "audience", "body"] }
+            },
+            {
+              "title": "插件显示名",
+              "description": "本机已安装插件的显示名 `{ 插件 ID: 名字 }`（coda/plugin@1），页面把回执里的应用 ID 换成名字；读不到时没有这条记录，页面显示原应用 ID。",
+              "required": ["record", "names"],
+              "properties": {
+                "record": { "const": "plugins" }
+              },
+              "propertyNames": { "enum": ["record", "names"] }
             },
             {
               "title": "型号价格",

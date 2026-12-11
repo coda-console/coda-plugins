@@ -207,7 +207,9 @@ const tierBase = name => (TIER_PROVIDERS.has(fold(name.slice(0, Math.max(name.in
 function listed(name, table, providers = OFFICIAL_PROVIDERS) {
   // K3.1 Pro 的归并名也是 Moonshot 的报价键，缺价时不借用其他厂商的同名报价。
   if (name === KIMI_K31_PRO) return Object.hasOwn(table, name) ? { key: name, via: 'exact' } : null;
-  const key = lookupKey(name, table, providers) ?? (DATE_SUFFIX.test(name) ? lookupKey(name.replace(DATE_SUFFIX, ''), table, providers) : null);
+  // 带日期后缀的型号（`typesafe/jev-1.14-20261014`）剥掉后缀再查；价目表常把它记成补丁版本键（`typesafe/jev-1.14.0`），所以再试一次加 `.0` 的。
+  const dated = () => { const base = name.replace(DATE_SUFFIX, ''); return lookupKey(base, table, providers) ?? lookupKey(`${base}.0`, table, providers); };
+  const key = lookupKey(name, table, providers) ?? (DATE_SUFFIX.test(name) ? dated() : null);
   if (key !== null) return { key, via: 'exact' };
   return Object.hasOwn(MODEL_ALIASES, name) && Object.hasOwn(table, MODEL_ALIASES[name]) ? { key: MODEL_ALIASES[name], via: 'alias' } : null;
 }
@@ -231,7 +233,7 @@ export function resolveAcross(name, sources) {
 /**
  * 型号名 → `[input, output, cacheRead, cacheWrite]`（每百万 Token 美元）；查不到是 null，不猜。依次试，命中就停：
  * ① 精确匹配表里的键，大小写不同的同一条完整键也算命中；② 取最后一个 `/` 之后的型号名，对上各家键里已经写下的同一段（大小写不同算同一个；
- *    多家都写了时按 OFFICIAL_PROVIDERS 的顺序，没有前缀的官方键次之）；③ 去掉日期后缀后再来一遍 ①～②；
+ *    多家都写了时按 OFFICIAL_PROVIDERS 的顺序，没有前缀的官方键次之）；③ 去掉日期后缀后再来一遍 ①～②（再试一次加 `.0` 的补丁版本键，如 `jev-1.14-20261014` 对 `jev-1.14.0`）；
  * ④ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～②）；
  * ⑤ 以上都没命中时，已知用档位命名的供应方与模型族（tierBase）剥掉推理档位尾缀（TIER_SUFFIX）再来一遍 ①～④，别家型号不剥。表里写了带尾缀的完整型号（如独立定价的 `-thinking`）就在 ①～④ 命中，不会降成基础型号。
  * 榜上展示的名字不变，仍是用量里的型号名，不改写成哪一家的键。
