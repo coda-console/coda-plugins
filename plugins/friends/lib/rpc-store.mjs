@@ -267,9 +267,9 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
 
   // ---- Agent 类授权 ----
 
-  const addAgentGrant = ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota, shareQuota }) => serial(async () => {
+  const addAgentGrant = ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota }) => serial(async () => {
     const fields = { type: 'agent', holder, agent, createdAt, ...(subject === undefined ? { grantee } : { subject, label }),
-      ...(friendMcp ? { friendMcp: true } : {}), ...(shareQuota === undefined ? {} : { shareQuota }), ...(quota === undefined ? {} : { quota }) };
+      ...(friendMcp ? { friendMcp: true } : {}), ...(quota === undefined ? {} : { quota }) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
     const grants = await load('grants');
     if (id !== undefined) {
@@ -284,8 +284,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     // 旧 machine 调用重复提交时仍返回旧式授权。显式 subject 的每次授出都创建新授权。
     if (subject === undefined) {
       const prior = Object.values(grants).find(row => isAgentRow(row) && row.revokedAt === undefined
-        && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp
-        && (shareQuota === undefined || (row.shareQuota === true) === (shareQuota === true)));
+        && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp);
       if (prior) return { created: false, entry: prior };
     }
     const entry = { id: id ?? newId(), ...fields };
@@ -294,13 +293,14 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     await save('grants', grants);
     return { created: true, entry };
   });
-  const editAgentGrant = (id, { label, quota, shareQuota }) => serial(async () => {
+  const editAgentGrant = (id, { label, quota }) => serial(async () => {
     const grants = await load('grants'), row = grants[id];
     if (!isAgentRow(row) || row.revokedAt !== undefined) return null;
-    const { grantee, quota: previousQuota, shareQuota: previousShare, ...entry } = row;
-    const nextQuota = quota === undefined ? previousQuota : quota, nextShare = shareQuota === undefined ? previousShare : shareQuota;
+    // 顺手清掉历史残留的 shareQuota。
+    const { grantee, quota: previousQuota, shareQuota: legacyShare, ...entry } = row;
+    const nextQuota = quota === undefined ? previousQuota : quota;
     grants[id] = { ...entry, subject: entry.subject ?? { kind: 'machine', key: grantee }, label: label ?? entry.label ?? '',
-      ...(nextQuota ? { quota: nextQuota } : {}), ...(nextShare === undefined ? {} : { shareQuota: nextShare }) };
+      ...(nextQuota ? { quota: nextQuota } : {}) };
     await save('grants', grants);
     return grants[id];
   });

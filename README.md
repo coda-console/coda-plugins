@@ -26,7 +26,7 @@ plugins/friends/         好友：Accord 身份与好友关系管理、接受好
 plugins/friend-chat/      好友对话（原型）：与已绑定个人身份的好友收发 coda/accord@1 签名的对话消息，实现 coda/session@1
 plugins/review/          PR 生命流程：会话开的 PR 先跑项目的检查、再交叉评审，你批准后合并、部署与发布，别人的 PR 只评审；也是写 PR 流程的样例
 plugins/desktop-pet/     桌面宠物：Coda 娘待在 Mac 桌面上，Agent 在跑时打字，有事等你时举卡片叫你（Coda 的浮窗）
-plugins/token-board/     Token 消耗榜：看本机的 Token 用量，默认向好友分享用量，可关闭；熟人消耗榜按 Accord 身份合并多台机器的用量（coda/usage@1 与 coda/machine@1 只读，friends/social@1 可选读与发布）
+plugins/token-board/     Token 消耗榜：看本机的 Token 用量，默认向好友公开用量（含按型号的借用汇总与直接借用对端归属）；熟人消耗榜按 Accord 身份合并多台机器的用量（coda/usage@1 与 coda/machine@1 只读，friends/social@1 可选读与发布）
 plugins/space-butler/    空间管家：悬浮在屏幕上的 Q 版管家，在本机带 `space-butler` 与 `coda-admin` 标签的空目录里发起管家会话，显示本机控制面待签数与近期管家会话（Coda 的浮窗）
 plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 use-testbed 使用，排到后装 App、交给会话操作、用完切黑屏；依赖宿主资源
 plugins/remote-exec/     远程执行：默认关闭，打开后空间里别的机器上的 Agent 能以这台后端所在用户的身份在这台上执行命令、拉取和推送文件，每次操作记在状态目录里；两侧都要装
