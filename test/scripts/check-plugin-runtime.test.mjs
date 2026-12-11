@@ -57,7 +57,7 @@ test('CLI forms, default directory, reports and exit codes', async t => {
   assert.equal(result.dir, realpathSync(dir));
   assert.equal(result.pluginId, 'fixture');
   assert.equal(result.ok, false);
-  assert.equal(result.results[0].rule, 'sealed.pending');
+  assert.equal(result.results[0].rule, 'sealed.entry');
   assert.deepEqual(result.summary, { pass: 0, fail: 1, unverified: 0 });
   assert.match((await cli([join(dir, 'missing'), '--module', '--json'], 1)).results[0].message, /package.json/);
 });

@@ -70,7 +70,10 @@ async function run(options) {
       const { checkAgents } = await import('./lib/plugin-runtime/agent.mjs');
       await checkAgents(context, options, out);
     });
-    if (options.sealed) out.scope('sealed').fail('sealed.pending', '--sealed 检查待接入');
+    if (options.sealed) await check('sealed-boundary', async () => {
+      const { checkSealed } = await import('./lib/plugin-runtime/sealed.mjs');
+      await checkSealed(context, options, out);
+    });
   } finally {
     await check('cleanup', () => context.close());
   }

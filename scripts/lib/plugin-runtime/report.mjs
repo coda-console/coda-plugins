@@ -1,5 +1,5 @@
 const STATUS = { pass: '✓', fail: '✗', unverified: '?' };
-const LABELS = { manifest: '清单', module: '模块', resources: '资源', agent: 'Agent 握手', live: 'Agent 会话', sealed: '受限运行', cleanup: '清理' };
+const LABELS = { manifest: '清单', module: '模块', resources: '资源', agent: 'Agent 握手', live: 'Agent 会话', 'sealed-boundary': 'ACP/MCP 边界', 'sealed-model': '模型请求', cleanup: '清理' };
 
 export function report(dir) {
   const results = [];
