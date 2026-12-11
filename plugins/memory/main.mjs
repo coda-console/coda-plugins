@@ -45,8 +45,11 @@ async function readBody(request) {
 // `schedule`、`cancel` 只为测试里不真等发布重试；`timeoutMs` 是问别台的时限。
 export async function activate(coda, { schedule = setTimeout, cancel = clearTimeout, regexMs, clock, timeoutMs = 15_000 } = {}) {
   const stateDir = coda.plugin.state;
-  // 别台的节点记录（机器 ID → { machine, name, record, offline }）、上次发现的持有机（名字 → 机器 ID，只用来把问不到说成 holder_offline）。
-  const peers = new Map(), holders = new Map();
+  // 别台的节点记录（机器 ID → { machine, name, record, offline }）、观测到的持有状态（名字 → 机器 ID → { seq, held }，只用来把问不到说成 holder_offline）。
+  // seq 是发起探查时分配的观测序号：先发起、后返回的旧观测不覆盖较新的。listSeq 是每台机器（含本机）已应用的最新完整 list 的序号：
+  // 那一刻它没列出的名字都不持有，所以更早的观测对它一律作废（含缓存里当时还没有的名字）。
+  const peers = new Map(), holders = new Map(), listSeq = new Map();
+  let observations = 0;
   let machineId = null, machineName = null, watching = false, stopped = false;
   let pending = true, publishing = null, timer = null, delay = RETRY_FIRST;
   disposables.push({ dispose() {
@@ -142,19 +145,28 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     return { answers, missed };
   }
   const where = holder => holder.local ? `本机（${holder.name}）` : holder.name;
+  const observe = (seq, name, machine, held) => {
+    const seen = holders.get(name) ?? new Map();
+    holders.set(name, seen);
+    if (seq >= Math.max(seen.get(machine)?.seq ?? 0, listSeq.get(machine) ?? 0)) seen.set(machine, { seq, held });
+  };
+  const holds = (name, machine) => holders.get(name)?.get(machine)?.held === true;
   const offline = (name, holder, effects) => error('holder_offline', `记忆本 ${name} 在 ${holder.name}，那台现在连不上：`
     + `${effects === 'none' ? '这次没有读写' : '这次写入是否生效未知，等它上线后先 wake 或 recall 核对再决定，不要直接重记'}，也没有在本机另建副本；等它上线再试`, effects);
   // 名字在空间里的唯一持有机：本机的 { local, machine, name, total }、别台的 { machine, name, record, total }，没有为 null。
   // 选路顺序固定：多台持有 → name_conflict；还没建立别台节点记录的监听（看不到空间里有哪些机器）→ discovery_incomplete，
   // 本机有同名本也不放行；上次记下的持有机这次问不到 → holder_offline，哪怕别台也应答持有（不转去别台混写，也不改记下的持有机）；
-  // 恰好一台持有、且不要求问遍（complete 为 false，读写）或问遍了 → 用它并记下；其余（没找到而有机器问不到、新建前没问遍）
+  // 恰好一台持有、且不要求问遍（complete 为 false，读写）或问遍了 → 用它；每次探查（拒绝之前）都记下应答持有与否认持有的机器，记下持有的任一台问不到都报 holder_offline；其余（没找到而有机器问不到、新建前没问遍）
   // → discovery_incomplete，不把问不到当成没有、不另建。节点记录按设计不公布名单，长期合盖的笔记本会一直问不到：
   // 与这本无关的机器离线不阻断唯一在线持有机的读写；它上线后若也持有同名本，下一次即报 name_conflict 停写。
   async function locate(name, settings, complete) {
+    const seq = ++observations;
     const mine = settings.disabledNames.includes(name) ? null : await service.count(contextOf(name, settings)).catch(failure => { throw rethrow(failure); });
     const { answers, missed } = await survey({ action: 'probe', name }, result => isObject(result) && (result.total === null || (Number.isSafeInteger(result.total) && result.total >= 0)));
     const found = [...mine === null ? [] : [{ ...self(), total: mine }],
       ...answers.filter(answer => answer.result.total !== null).map(({ peer, result }) => ({ ...peer, total: result.total }))];
+    observe(seq, name, machineId, mine !== null);
+    for (const { peer, result } of answers) observe(seq, name, peer.machine, result.total !== null);
     if (found.length > 1) {
       throw error('name_conflict', `记忆本 ${name} 在空间里有 ${found.length} 台机器启用（${found.map(where).join('、')}）：为免混写，这次没有读写，各份原样保留。`
         + `在要放弃的那几台把 ${name} 加进研究记忆设置 memory.disabledNames（文件不删），之后重试即收敛到剩下的一份`);
@@ -162,11 +174,10 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     const incomplete = () => error('discovery_incomplete', `还不能确认记忆本 ${name} 在空间里有没有、在哪台（${missed.map(peer => peer.name).join('、')} 现在问不到）：`
       + '为免另建副本或混写，这次没有读写；稍后重试');
     if (!watching) throw incomplete();
-    const away = missed.find(peer => peer.machine && peer.machine === holders.get(name));
+    const away = missed.find(peer => peer.machine && holds(name, peer.machine));
     if (away) throw offline(name, away, 'none');
-    if (found.length === 1 && (!complete || !missed.length)) { holders.set(name, found[0].machine); return found[0]; }
+    if (found.length === 1 && (!complete || !missed.length)) return found[0];
     if (missed.length) throw incomplete();
-    holders.delete(name);
     return null;
   }
   async function forward(holder, operation, name, input) {
@@ -191,6 +202,7 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     const { cursor, limit = 50 } = input;
     if (cursor !== undefined && !isName(cursor)) throw invalid('cursor 须为上一页给出的 next');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_LIMIT_MAX) throw invalid(`limit 必须是 1 至 ${LIST_LIMIT_MAX} 的整数`);
+    const seq = ++observations;
     const mine = await service.books({ stateDir, settings }, settings.disabledNames).catch(failure => { throw rethrow(failure); });
     const { answers, missed } = await survey({ action: 'list' }, result => isObject(result) && Array.isArray(result.books)
       && result.books.every(book => isName(book?.name) && Number.isSafeInteger(book.total) && book.total >= 0));
@@ -200,6 +212,12 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     };
     add(mine, self());
     for (const { peer, result } of answers) add(result.books, peer);
+    // 应答了的机器（含本机）按它这次列出的书名记下持有与否；问不到的机器保留已有记录。
+    for (const [machine, books] of [[machineId, mine], ...answers.map(({ peer, result }) => [peer.machine, result.books])]) {
+      const listed = new Set(books.map(book => book.name));
+      for (const name of new Set([...holders.keys(), ...listed])) observe(seq, name, machine, listed.has(name));
+      listSeq.set(machine, Math.max(listSeq.get(machine) ?? 0, seq));
+    }
     const all = [...byName.keys()].sort().filter(name => cursor === undefined || name > cursor), page = all.slice(0, limit);
     return {
       books: page.map(name => ({ name, state: byName.get(name).length > 1 ? 'conflict' : 'ready', holders: byName.get(name) })),

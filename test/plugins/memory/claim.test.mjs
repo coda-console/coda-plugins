@@ -80,6 +80,11 @@ test('源不是本引擎写出的整条记录就拒绝认领，目标不出现�
     ['日志是符号链接', w => { const log = join(w.source, 'LOG.txt'); writeFileSync(`${log}.real`, readFileSync(log)); rmSync(log); symlinkSync(`${log}.real`, log); }, 'store_corrupt'],
     ['摘要层不是整条记录', w => writeFileSync(join(w.source, 'TREE', '4'), '短'), 'store_corrupt'],
     ['摘要层名字不对', w => writeFileSync(join(w.source, 'TREE', '3'), encodeTree('三')), 'store_corrupt'],
+    ['摘要层超出日志末尾', w => {
+      writeFileSync(join(w.source, 'LOG.txt'), encodeLog(0, date, '只有一条'));
+      writeFileSync(join(w.source, 'TREE', '2'), encodeTree('覆盖到 #1 的摘要'));
+      rmSync(join(w.source, 'TREE', '4'));
+    }, 'store_corrupt'],
     ['摘要记录坏了', w => writeFileSync(join(w.source, 'TREE', '4'), Buffer.alloc(568, 0xff)), 'summary_corrupt'],
     ['config 写错', w => writeFileSync(join(w.source, 'config'), 'ENTRY_CHARS=999\n'), 'config_invalid'],
   ];

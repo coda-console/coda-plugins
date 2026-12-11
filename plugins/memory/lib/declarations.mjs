@@ -23,11 +23,13 @@ const inside = (root, path) => {
 const validMembers = members => Array.isArray(members) && members.length > 0
   && members.every(mount => typeof mount === 'string' && MOUNT.test(mount)) && new Set(members).size === members.length;
 
-// 一个必须是真实目录的条目：不存在为 false（静默跳过），是目录为 true，别的（符号链接、文件）给出原因。
+const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
+
+// 一个必须是真实目录的条目：不存在为 false（静默跳过），是目录为它的 lstat，别的（符号链接、文件）给出原因。
 async function directory(path) {
   try {
     const info = await lstat(path);
-    return info.isDirectory() || (info.isSymbolicLink() ? '是符号链接' : '不是目录');
+    return info.isDirectory() ? info : info.isSymbolicLink() ? '是符号链接' : '不是目录';
   } catch (error) {
     if (error.code === 'ENOENT') return false;
     return `读不了（${error.code ?? '未知错误'}）`;
@@ -36,11 +38,12 @@ async function directory(path) {
 
 // 读一个仓的声明：没有声明为 null，有就是 { name }，坏了是 { problem }。
 async function readOne(root, mount) {
-  const base = mount ? join(root, mount) : root;
-  for (const [path, what] of [...mount ? [[base, '成员目录']] : [], [join(base, '.coda'), '.coda']]) {
+  const base = mount ? join(root, mount) : root, dirs = [...mount ? [[base, '成员目录']] : [], [join(base, '.coda'), '.coda']], seen = [];
+  for (const [path, what] of dirs) {
     const state = await directory(path);
     if (state === false) return null;
-    if (state !== true) return { problem: `${what}${state}` };
+    if (typeof state === 'string') return { problem: `${what}${state}` };
+    seen.push(state);
   }
   const file = join(base, '.coda', 'memory.json');
   let handle;
@@ -50,13 +53,26 @@ async function readOne(root, mount) {
     if (!info.isFile()) return { problem: '不是普通文件' };
     if (info.size > DECLARATION_MAX) return { problem: `超过 ${DECLARATION_MAX / 1024} KiB` };
     if (!inside(root, await realpath(file))) return { problem: '真实路径在工作区之外' };
+    // 没有 openat2，就在打开前后夹逼：句柄须是打开前 lstat 的那个文件，打开后成员目录与 .coda 仍是打开前的那两个真目录、
+    // 真实路径仍在根内、路径上仍是这个文件（防止核查后并发替换父目录或文件本身）。至多读入上限加一字节，读满即拒绝。
     handle = await open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    const opened = await handle.stat();
-    if (!opened.isFile() || opened.size > DECLARATION_MAX) return { problem: '不是不超过 16 KiB 的普通文件' };
-    const bytes = await handle.readFile();
-    if (bytes.length > DECLARATION_MAX) return { problem: `超过 ${DECLARATION_MAX / 1024} KiB` };
+    const opened = await handle.stat(), replaced = { problem: '打开时已不是边界核查过的那个普通文件' };
+    if (!opened.isFile() || !same(opened, info)) return replaced;
+    for (const [i, [path]] of dirs.entries()) {
+      const now = await lstat(path);
+      if (!now.isDirectory() || !same(now, seen[i])) return replaced;
+    }
+    if (!inside(root, await realpath(file)) || !same(await lstat(file), opened)) return replaced;
+    const bytes = Buffer.alloc(DECLARATION_MAX + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    if (length > DECLARATION_MAX) return { problem: `超过 ${DECLARATION_MAX / 1024} KiB` };
     let value;
-    try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { return { problem: '不是合法的 UTF-8 JSON' }; }
+    try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length))); } catch { return { problem: '不是合法的 UTF-8 JSON' }; }
     if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).join() !== 'name') {
       return { problem: '格式应为 {"name":"<名字>"}' };
     }

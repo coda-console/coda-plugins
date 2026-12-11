@@ -508,7 +508,7 @@ const isLayer = name => /^[1-9]\d*$/.test(name) && Number(name) >= 2 && 2 ** Mat
  * @param {Store} store
  * @returns {Promise<{total: number, layers: number, config: boolean}>}  记忆条数、摘要层数、有没有 config
  * @throws source_missing  没有 LOG.txt
- * @throws store_corrupt、summary_corrupt  条目类型不对、不是整条记录或解码失败
+ * @throws store_corrupt、summary_corrupt  条目类型不对、不是整条记录、摘要层超出记忆条数或解码失败
  */
 export async function checkStore(store) {
   const { total, files } = await sourceFiles(store);
@@ -526,6 +526,8 @@ async function sourceFiles(store) {
     if (!isLayer(name)) throw fail('store_corrupt', `${join(tree.rel, name)} 不是摘要层`);
     const file = await layerFile(tree, Number(name));
     if (file.info.size % TREE_REC) throw fail('store_corrupt', `${file.rel} 不是整条记录`);
+    const entries = file.info.size / TREE_REC, max = Math.floor(total / Number(name));
+    if (entries > max) throw fail('store_corrupt', `${file.rel} 有 ${entries} 条摘要，${total} 条记忆至多容下 ${max} 条`);
     await using handle = await openExisting(file);
     await validateTreePrefix(handle, Number(name), file.info.size);
     files.push({ ...file, layer: true });

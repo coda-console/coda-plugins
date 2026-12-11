@@ -2,10 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readDeclarations } from '../../../plugins/memory/lib/declarations.mjs';
 
+import { interceptFs } from './fs-fixture.mjs';
 import { snapshot, temporary } from './helpers.mjs';
 
 const declare = (dir, value) => {
@@ -105,4 +106,67 @@ test('memory.json 须是不超过 16 KiB 的普通文件，内容恰为 {"name":
   });
   assert.deepEqual(found.problems.slice(-2), ['directory/.coda/memory.json：不是普通文件', 'fifo/.coda/memory.json：不是普通文件']);
   assert.doesNotMatch(found.problems.join('\n'), new RegExp(secret));
+});
+
+test('memory.json 正好 16 KiB 可读、多一字节拒绝；打开前被替换的文件不读；打开后并发增长也至多读入上限加一字节', async t => {
+  const root = temporary(t), MAX = 16 * 1024;
+  const padded = (name, size) => { const text = JSON.stringify({ name }); return text + ' '.repeat(size - text.length); };
+  declare(join(root, 'exact'), padded('exact-limit', MAX));
+  declare(join(root, 'over'), padded('over-limit', MAX + 1));
+  assert.deepEqual(await readDeclarations(root, ['exact', 'over']), { names: ['exact-limit'], problems: ['over/.coda/memory.json：超过 16 KiB'] });
+
+  const file = mount => join(root, mount, '.coda', 'memory.json');
+  declare(join(root, 'swapped'), { name: 'checked' });
+  writeFileSync(join(root, 'replacement'), JSON.stringify({ name: 'replaced' }));
+  const restore = interceptFs(t, 'open', path => path === file('swapped'), async (open, path, ...args) => {
+    renameSync(join(root, 'replacement'), path);
+    return open(path, ...args);
+  });
+  assert.deepEqual(await readDeclarations(root, ['swapped']), { names: [], problems: ['swapped/.coda/memory.json：打开时已不是边界核查过的那个普通文件'] });
+  restore();
+
+  declare(join(root, 'growing'), { name: 'growing' });
+  let read = 0;
+  interceptFs(t, 'open', path => path === file('growing'), async (open, ...args) => {
+    const handle = await open(...args), stat = handle.stat.bind(handle), readInto = handle.read.bind(handle);
+    handle.stat = async (...input) => {
+      const info = await stat(...input);
+      appendFileSync(file('growing'), ' '.repeat(MAX * 4));
+      return info;
+    };
+    handle.read = async (...input) => {
+      const result = await readInto(...input);
+      read += result.bytesRead;
+      return result;
+    };
+    handle.readFile = () => assert.fail('不得无界读入');
+    return handle;
+  });
+  assert.deepEqual(await readDeclarations(root, ['growing']), { names: [], problems: ['growing/.coda/memory.json：超过 16 KiB'] });
+  assert.equal(read, MAX + 1);
+});
+
+test('真实路径核查通过后、打开之前把 .coda 或成员目录换成指向工作区外的链接：拒绝，不采纳外部声明', async t => {
+  const base = temporary(t), root = join(base, 'workspace'), outside = join(base, 'outside');
+  mkdirSync(root);
+  declare(outside, { name: 'outside-notes' });
+  declare(join(root, 'coda-swap'), { name: 'inside-coda' });
+  declare(join(root, 'member-swap'), { name: 'inside-member' });
+  const swaps = new Map([
+    [join(root, 'coda-swap', '.coda', 'memory.json'), [join(root, 'coda-swap', '.coda'), join(outside, '.coda')]],
+    [join(root, 'member-swap', '.coda', 'memory.json'), [join(root, 'member-swap'), outside]],
+  ]);
+  interceptFs(t, 'realpath', path => swaps.has(path), async (realpath, path, ...args) => {
+    const real = await realpath(path, ...args), swap = swaps.get(path);
+    if (swap) {
+      swaps.delete(path);
+      renameSync(swap[0], `${swap[0]}-moved`);
+      symlinkSync(swap[1], swap[0], 'dir');
+    }
+    return real;
+  });
+  assert.deepEqual(await readDeclarations(root, ['coda-swap', 'member-swap']), { names: [], problems: [
+    'coda-swap/.coda/memory.json：打开时已不是边界核查过的那个普通文件',
+    'member-swap/.coda/memory.json：打开时已不是边界核查过的那个普通文件',
+  ] });
 });

@@ -159,6 +159,21 @@ test('本机按名走通八个工具：create 不覆盖，list 汇总持有机�
   assert.equal((await a.call('list', { cursor: 'alpha' })).books[0].name, 'company-knowledge');
 });
 
+test('旧库 config 的 WAKE_LINES 小于 8：经公开 schema 把首片的 next 原样传回即可续读到最后一片', async t => {
+  const [a] = await space(t);
+  await a.call('create', { name: 'tiny' });
+  for (const text of ['第一条', '第二条', '第三条']) await a.call('note', { name: 'tiny', text });
+  assert.equal((await a.call('nap', { name: 'tiny', block: '0-1', summary: '前两条的摘要' })).status, 'saved');
+  writeFileSync(join(a.book('tiny'), 'config'), 'WAKE_LINES=1\nPART_LINES=1\n');
+  const first = await a.call('wake', { name: 'tiny' });
+  assert.equal(first.text, '#0-1 前两条的摘要');
+  assert.equal(first.next.wakeLines, 1);
+  const rest = await a.call('wake', first.next);
+  assert.equal(rest.awake, true);
+  assert.equal(rest.part, 2);
+  assert.match(rest.text, /^#2 .* 第三条$/);
+});
+
 test('名字与参数不合规一律 invalid_argument；自由名不存在报 book_not_found，提示先 list 或 create，什么都不建', async t => {
   const [a] = await space(t);
   for (const name of ['Upper', 'con', 'a_b', '-a', 'a'.repeat(65)]) {
@@ -386,7 +401,7 @@ test('create 先查全空间：本机停用了同名本而别台唯一持有时�
   assert.equal(readFileSync(join(b.book('dup'), 'LOG.txt')).length, 0);
 });
 
-test('已知持有机离线时报 holder_offline：别台冒出的同名副本不接手读写，也不改记下的持有机', async t => {
+test('已知持有机离线时报 holder_offline：别台冒出的同名副本不接手读写，但这次探到的它也记下', async t => {
   const [a, b, c] = await space(t, ['甲', '乙', '丙']);
   await a.call('create', { name: 'kept' });
   await a.call('note', { name: 'kept', text: '甲的历史' });
@@ -397,12 +412,57 @@ test('已知持有机离线时报 holder_offline：别台冒出的同名副本�
   await assert.rejects(c.call('note', { name: 'kept', text: '不能写到乙' }), { code: 'holder_offline', effects: 'none', message: /记忆本 kept 在 甲机/ });
   await assert.rejects(c.call('wake', { name: 'kept' }), { code: 'holder_offline', effects: 'none' });
   assert.deepEqual(readFileSync(join(b.book('kept'), 'LOG.txt')), copy);
-  // 记下的持有机仍是甲：甲回来、乙断开时照常读甲那一本。
+  // 甲乙都记下了：甲回来、乙断开时也不读甲那一本；都在线即是冲突。
   a.down = false;
   b.down = true;
-  const woken = await c.call('wake', { name: 'kept' });
-  assert.equal(woken.machine, '甲机');
-  assert.match(woken.text, /甲的历史/);
+  await assert.rejects(c.call('wake', { name: 'kept' }), { code: 'holder_offline', message: /记忆本 kept 在 乙机/ });
+  b.down = false;
+  await assert.rejects(c.call('wake', { name: 'kept' }), { code: 'name_conflict' });
+});
+
+test('因已知持有机离线被拒的那次探查也记下新冒出的持有机：两台交替离线都报 holder_offline，不写剩下那台', async t => {
+  const [a, b, c] = await space(t, ['甲', '乙', '丙']);
+  await b.call('create', { name: 'kept' });
+  await b.call('note', { name: 'kept', text: '乙的历史' });
+  assert.equal((await c.call('wake', { name: 'kept' })).machine, '乙机');
+  b.down = true;
+  await service.create({ name: 'kept', stateDir: a.state, settings: { wakeLines: 96 } });
+  await assert.rejects(c.call('wake', { name: 'kept' }), { code: 'holder_offline', message: /记忆本 kept 在 乙机/ });
+  const copy = readFileSync(join(b.book('kept'), 'LOG.txt'));
+  a.down = true;
+  b.down = false;
+  await assert.rejects(c.call('note', { name: 'kept', text: '不能写到乙' }), { code: 'holder_offline', effects: 'none', message: /记忆本 kept 在 甲机/ });
+  await assert.rejects(c.call('wake', { name: 'kept' }), { code: 'holder_offline', effects: 'none' });
+  assert.deepEqual(readFileSync(join(b.book('kept'), 'LOG.txt')), copy);
+});
+
+test('先发起、后返回的旧 list 不抹掉较新探查记下的持有机', async t => {
+  const [a, b, c] = await space(t, ['甲', '乙', '丙', '丁']);
+  await a.call('create', { name: 'dup' });
+  await service.create({ name: 'dup', stateDir: b.state, settings: { wakeLines: 96 } });
+  await b.settings({ 'memory.disabledNames': [{ name: 'dup' }] });
+  // 丙的 list：乙停用时答了空清单，丁那一路卡住不返回。
+  let answered, release;
+  const fromB = new Promise(resolve => { answered = resolve; }), stuck = new Promise(resolve => { release = resolve; });
+  const open = c.host.coda.openStream;
+  c.host.coda.openStream = async (ref, name, options) => {
+    const listing = JSON.parse(options.body).action === 'list';
+    if (listing && ref.id === 'engine-m4') await stuck;
+    const response = await open(ref, name, options);
+    if (listing && ref.id === 'engine-m2') answered();
+    return response;
+  };
+  const listing = c.call('list');
+  await fromB;
+  await b.settings({ 'memory.disabledNames': [] });
+  await assert.rejects(c.call('wake', { name: 'dup' }), { code: 'name_conflict' });
+  release();
+  await listing;
+  const before = readFileSync(join(a.book('dup'), 'LOG.txt'));
+  b.down = true;
+  await assert.rejects(c.call('note', { name: 'dup', text: '不能只写到甲' }), { code: 'holder_offline', effects: 'none', message: /记忆本 dup 在 乙机/ });
+  await assert.rejects(c.call('wake', { name: 'dup' }), { code: 'holder_offline', effects: 'none' });
+  assert.deepEqual(readFileSync(join(a.book('dup'), 'LOG.txt')), before);
 });
 
 test('还没建立别台节点记录的监听时一律阻断：本机有同名本也报 discovery_incomplete', async t => {
@@ -435,4 +495,58 @@ test('无关机器离线不阻断唯一在线持有机；它上线后也持有�
   c.down = false;
   for (const node of [a, b]) await assert.rejects(node.call('note', { name: 'solo', text: '停写' }), { code: 'name_conflict' });
   assert.equal(readFileSync(join(a.book('solo'), 'LOG.txt')).length, 2 * LOG_REC);
+});
+
+for (const via of ['wake', 'list']) {
+  test(`经 ${via} 观测到的同名冲突在其中一台离线后仍阻断（holder_offline）；那台上线并停用后收敛到剩下的一份`, async t => {
+    const [a, b, c] = await space(t, ['甲', '乙', '丙']);
+    await a.call('create', { name: 'dup' });
+    await a.call('note', { name: 'dup', text: '甲的历史' });
+    await service.note({ name: 'dup', stateDir: b.state, settings: { wakeLines: 96 }, create: true }, { text: '乙的历史' });
+    if (via === 'wake') await assert.rejects(c.call('wake', { name: 'dup' }), { code: 'name_conflict' });
+    else assert.equal((await c.call('list')).books[0].state, 'conflict');
+    const logs = () => [a, b].map(node => readFileSync(join(node.book('dup'), 'LOG.txt')));
+    const before = logs();
+    b.down = true;
+    await assert.rejects(c.call('note', { name: 'dup', text: '不能只写到甲' }), { code: 'holder_offline', effects: 'none', message: /记忆本 dup 在 乙机/ });
+    await assert.rejects(c.call('wake', { name: 'dup' }), { code: 'holder_offline', effects: 'none' });
+    assert.deepEqual(logs(), before);
+    b.down = false;
+    await b.settings({ 'memory.disabledNames': [{ name: 'dup' }] });
+    assert.equal((await c.call('note', { name: 'dup', text: '收敛后写甲' })).id, 1);
+    const woken = await c.call('wake', { name: 'dup' });
+    assert.equal(woken.machine, '甲机');
+    assert.match(woken.text, /收敛后写甲/);
+    assert.deepEqual(readFileSync(join(b.book('dup'), 'LOG.txt')), before[1]);
+  });
+}
+
+test('较新的完整 list 已确认某台没有的名字（缓存里原本没有），先发起、后返回的旧 list 不把它加回来', async t => {
+  const [a, b, c] = await space(t, ['甲', '乙', '丙', '丁']);
+  await a.call('create', { name: 'dup' });
+  await service.create({ name: 'dup', stateDir: b.state, settings: { wakeLines: 96 } });
+  // 丙的第 1 次 list：乙答了含 dup 的清单，丁那一路卡住不返回；第 2 次 list 里甲在乙之后才应答。
+  const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+  const fromB = [null, deferred(), deferred()], stuck = deferred(), open = c.host.coda.openStream;
+  let round = 0;
+  c.host.coda.openStream = async (ref, name, options) => {
+    const at = JSON.parse(options.body).action === 'list' ? round : 0;
+    if (at === 1 && ref.id === 'engine-m4') await stuck.promise;
+    if (at === 2 && ref.id === 'engine-m1') await fromB[2].promise;
+    const response = await open(ref, name, options);
+    if (at && ref.id === 'engine-m2') fromB[at].resolve();
+    return response;
+  };
+  round = 1;
+  const older = c.call('list');
+  await fromB[1].promise;
+  await b.settings({ 'memory.disabledNames': [{ name: 'dup' }] });
+  round = 2;
+  const newer = c.call('list');
+  assert.deepEqual((await newer).books.map(book => book.holders.map(holder => holder.machine)), [['甲机']]);
+  stuck.resolve();
+  await older;
+  b.down = true;
+  assert.equal((await c.call('note', { name: 'dup', text: '写到甲' })).id, 0);
+  assert.equal((await c.call('wake', { name: 'dup' })).machine, '甲机');
 });

@@ -337,7 +337,7 @@ export function checkMemoryPlugin(root) {
   if (pattern && pattern.maxLength !== PATTERN_MAX) r5(`recall 的 pattern.maxLength 须为 ${PATTERN_MAX}（definitions.mjs 的 PATTERN_MAX）`);
   if (page && (page.minimum !== 1 || page.maximum !== LIST_LIMIT_MAX)) r5(`list 的 limit 须为 1–${LIST_LIMIT_MAX}（definitions.mjs 的 LIST_LIMIT_MAX）`);
   const wakeLines = operations.wake?.input?.properties?.wakeLines;
-  if (wakeLines && (wakeLines.minimum !== WAKE_LINES_MIN || wakeLines.maximum !== WAKE_LINES_MAX)) r5(`wake 的 wakeLines 须为 ${WAKE_LINES_MIN}–${WAKE_LINES_MAX}`);
+  if (wakeLines && (wakeLines.minimum !== 1 || wakeLines.maximum !== WAKE_LINES_MAX)) r5(`wake 的 wakeLines 须为 1–${WAKE_LINES_MAX}（旧库 config 的 WAKE_LINES 可小于 ${WAKE_LINES_MIN}，续页照抄 next）`);
   // 清单的说明文字里给人看的数字，也要等于 definitions.mjs 里的值。
   for (const [what, text, phrase] of [
     ['note 的 description', operations.note?.description, `${KNOBS.ENTRY_CHARS} 字节`],
@@ -447,7 +447,7 @@ const SEEDS = [
   ['R5', 'disabledNames 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.disabledNames'].default = [{ name: 'x' }]; })],
   ['R5', 'disabledNames 的行多存项目', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.disabledNames'].items.properties.project = { type: 'string' }; })],
   ['R5', 'list 的 limit 上限', manifestEdit((manifest, protocol) => { protocol.operations.list.input.properties.limit.maximum = 1000; })],
-  ['R5', 'wake 的 wakeLines 下限', manifestEdit((manifest, protocol) => { protocol.operations.wake.input.properties.wakeLines.minimum = 1; })],
+  ['R5', 'wake 的 wakeLines 下限', manifestEdit((manifest, protocol) => { protocol.operations.wake.input.properties.wakeLines.minimum = 8; })],
   ['R5', 'limit 的上限', manifestEdit((manifest, protocol) => { protocol.operations.recall.input.properties.limit.maximum = 50; })],
   ['R5', 'pattern 的长度', manifestEdit((manifest, protocol) => { protocol.operations.recall.input.properties.pattern.maxLength = 1024; })],
   ['R5', '文字里的字节数', manifestEdit((manifest, protocol) => { protocol.operations.note.description = protocol.operations.note.description.replace('560 字节', '280 字节'); })],

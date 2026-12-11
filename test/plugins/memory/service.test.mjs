@@ -112,9 +112,20 @@ test('wake 分页以 snapshot 渲染，total 跟随追加，最后一片带当�
   assert.equal(last.nap.text, [raw(0), raw(1)].join('\n'));
   assert.deepEqual(await wake(w.ctx, { snapshot: 1 }), { awake: true, name, total: 6, snapshot: 1, part: 1, parts: 1, wakeLines: 96, text: raw(0), nap: added.nap });
   for (const input of [{ part: 4 }, { snapshot: 7 }, { part: 0 }, { part: 1.5 }, { snapshot: null }, { snapshot: 0 }, { part: '2' },
-    { wakeLines: 7 }, { wakeLines: 1001 }, { wakeLines: 8.5 }, { wakeLines: '96' }, { name }]) {
+    { wakeLines: 0 }, { wakeLines: 1001 }, { wakeLines: 8.5 }, { wakeLines: '96' }, { name }]) {
     await assert.rejects(wake(w.ctx, input), invalid);
   }
+});
+
+test('旧库 config 的 WAKE_LINES 小于 8 时，首片给出的 next 原样传回即可续读到最后一片', async t => {
+  const w = workspace(t);
+  seed(w, 3);
+  seedLayer(w, 2, 1);
+  writeFileSync(w.config, 'WAKE_LINES=1\nPART_LINES=1\n');
+  const first = await wake(w.ctx);
+  assert.equal(first.text, summaryLine('0-1'));
+  assert.equal(first.next.wakeLines, 1);
+  assert.deepEqual(await wake(w.ctx, resume(first.next)), { awake: true, name, total: 3, snapshot: 3, part: 2, parts: 2, wakeLines: 1, text: raw(2) });
 });
 
 test('wake 拒绝翻页期间变化的预算或正文，从新首片可以读回 #1', async t => {

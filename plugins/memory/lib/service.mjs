@@ -238,7 +238,7 @@ function wakeDigest({ name, holder = null }, total, { partChars, partLines }, wa
  * @param {Context} ctx
  * @param {{part?: number, snapshot?: number, digest?: string, wakeLines?: number}} input  part 从 1 起，缺省 1；续页照抄 next
  * @returns {Promise<object>}
- * @throws invalid_argument  part 不是正整数或超过片数；snapshot 不是正整数或大于当前条数；wakeLines 不在 8–1000
+ * @throws invalid_argument  part 不是正整数或超过片数；snapshot 不是正整数或大于当前条数；wakeLines 不在 1–1000
  * @throws book_not_found    没有这本记忆
  * @throws summary_corrupt   覆盖里某一块的摘要坏了
  */
@@ -251,8 +251,8 @@ export async function wake(ctx, { part = 1, snapshot } = {}) {
   if (digest !== undefined && (typeof digest !== 'string' || !/^[0-9a-f]{16}$/.test(digest))) {
     throw fail('invalid_argument', 'digest 必须是 16 位小写十六进制字符串');
   }
-  if (wakeLines !== undefined && (!Number.isSafeInteger(wakeLines) || wakeLines < WAKE_LINES_MIN || wakeLines > WAKE_LINES_MAX)) {
-    throw fail('invalid_argument', `wakeLines 必须是 ${WAKE_LINES_MIN} 至 ${WAKE_LINES_MAX} 的整数`);
+  if (wakeLines !== undefined && (!Number.isSafeInteger(wakeLines) || wakeLines < 1 || wakeLines > WAKE_LINES_MAX)) {
+    throw fail('invalid_argument', `wakeLines 必须是 1 至 ${WAKE_LINES_MAX} 的整数`);
   }
   const { name } = ctx, store = await storeOf(ctx);
   const total = await logCount(store), budget = wakeLines ?? store.sizes.wakeLines;

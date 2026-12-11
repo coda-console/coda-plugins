@@ -305,9 +305,9 @@
                 },
                 "wakeLines": {
                   "type": "integer",
-                  "minimum": 8,
+                  "minimum": 1,
                   "maximum": 1000,
-                  "description": "行数预算；多本时照抄 books 的。"
+                  "description": "行数预算；多本时照抄 books 的（多本省略 name 时总预算至少 8）。"
                 }
               },
               "required": [],
