@@ -29,8 +29,8 @@ export function isCodexAgent(spec) {
 }
 const isLocalCodex = entry => entry?.local === true && entry.plugin === 'coda' && isCodexAgent(entry.spec);
 const isLocalAntigravity = entry => entry?.local === true && entry.plugin === 'coda' && isAntigravityAgent(entry.spec);
-// 普通授权（含没写 shareQuota 的历史授权）默认让好友读出借方的全部套餐额度；红包授权与显式屏蔽（shareQuota: false）的不给。
-const quotaShared = row => row.kind !== 'packet' && row.shareQuota !== false;
+// 普通授权一律让好友读出借方的全部套餐额度（历史落盘的 shareQuota: false 也不再屏蔽）；红包授权只看自己的余量，不给。
+const quotaShared = row => row.kind !== 'packet';
 // 设了轮次额度的与红包授权只走经 Core 预占（红包还要结算）的隔离运行时，不给旧的 ACP 直连。
 const metered = row => Boolean(row?.quota) || row?.kind === 'packet';
 // 红包授权此刻为什么不能开新轮：撤权（含没落账的撤权待办）、过期、还有没落账的调整、待核算暂停（答 usage_unavailable）、用尽；能用给 null。
@@ -269,7 +269,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     const pending = live && dirty.get(subjectKey(subject))?.error, cleanup = unclean.get(row.id);
     return { grant: row.id, subject, label: row.label ?? '', target: targetId(row.holder.machine, row.id),
       ...(subject.kind === 'machine' ? { machine: subject.key } : {}), agent: row.agent, createdAt: row.createdAt, ...(live ? {} : { revokedAt: row.revokedAt }),
-      ...(row.quota ? { quota: row.quota } : {}), ...(row.shareQuota === undefined ? {} : { shareQuota: row.shareQuota }), holder: owner,
+      ...(row.quota ? { quota: row.quota } : {}), ...(quotaShared(row) ? { shareQuota: true } : {}), holder: owner,
       ...(row.kind === 'packet' ? { kind: 'packet', packet: row.packet } : {}),
       status: !live ? 'revoked' : pending ? 'catalog_pending' : 'available', ...(pending ? { catalogError: message(pending) } : {}),
       ...(live && (connected.get(row.id) || sessions.inUse(row.id)) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
@@ -301,6 +301,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       throw fail('invalid_input', '请填写有效的开始和结束时间（开始早于结束），轮次上限须为非负整数');
   }
 
+  // shareQuota 是已废弃的兼容参数：新版持有机只校验类型、忽略取值。
   function validateShareQuota(shareQuota) {
     if (shareQuota !== undefined && typeof shareQuota !== 'boolean') throw fail('invalid_input', 'shareQuota 须是布尔值');
   }
@@ -342,7 +343,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     if (!bound)
       throw fail('invalid_input', '授权对象须是已互认的好友身份');
     const { entry } = await store.addAgentGrant({ id, holder: { machine: me.machine },
-      subject, label: label.trim(), agent, createdAt: now(), friendMcp, quota: quota ?? undefined, shareQuota });
+      subject, label: label.trim(), agent, createdAt: now(), friendMcp, quota: quota ?? undefined });
     await syncCatalog(subject);
     await syncSpace();
     return describe(entry);
@@ -356,8 +357,10 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     const previous = await store.getAgentGrant(id);
     if (!previous || previous.revokedAt !== undefined || agent !== undefined && agent !== previous.agent)
       throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
+    // shareQuota 已废弃，只校验类型；只传它时不改任何字段。
+    if (label === undefined && quota === undefined) return describe(previous);
     if (quota && !previous.quota) await requireQuotaRuntime(await agentRecord(previous.agent));
-    const row = await store.editAgentGrant(id, { label: label?.trim(), quota, shareQuota });
+    const row = await store.editAgentGrant(id, { label: label?.trim(), quota });
     if (!row) throw fail('not_found', `没有有效的 Agent 授权 ${id}`);
     // 启用额度时断开旧 ACP 流，后续连接只能经宿主预占。
     if (row.quota && !previous.quota) {
