@@ -189,7 +189,9 @@ async function workspaceBackend(t, backend) {
 
 test('the friend workspace tools are the `workspace__` ones the project machine lists, any new one included, and the old three make it ready', async t => {
   const call = await workspaceBackend(t, [...toolNames, 'remote_exec', 'workspace__other']);
-  await call(1, 'initialize', { protocolVersion: 1 });
+  const { result: { agentCapabilities } } = await call(1, 'initialize', { protocolVersion: 1 });
+  assert.equal(agentCapabilities.loadSession, true);
+  assert.deepEqual(agentCapabilities.sessionCapabilities.systemPrompt, {});
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
   const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
   assert.equal(prompt.error, undefined);
@@ -282,7 +284,9 @@ for (const [title, backend, exposed] of [
 
 test('the Core isolated entry hands the text and image blocks of a prompt to agy unchanged and drops other blocks', async t => {
   const call = await coreBackend(t, toolNames);
-  await call(1, 'initialize', { protocolVersion: 1 });
+  const { result: { agentCapabilities } } = await call(1, 'initialize', { protocolVersion: 1 });
+  assert.equal(agentCapabilities.loadSession, true);
+  assert.deepEqual(agentCapabilities.sessionCapabilities.systemPrompt, {});
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
   const blocks = [{ type: 'text', text: 'look' }, { type: 'image', mimeType: 'image/png', data: png },
     { type: 'audio', mimeType: 'audio/wav', data: 'AAAA' }, { type: 'image', mimeType: 'image/jpeg', data: jpeg }];
@@ -397,8 +401,11 @@ for (const platform of ['darwin', 'linux']) test(`on ${platform} agy is started 
   assert.equal(options.detached, true);
   assert.deepEqual(options.stdio, ['pipe', 'pipe', 'ignore']);
   assert.match(options.env.TMPDIR, new RegExp(`^${directory}/process-`));
+  const network = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'];
   assert.deepEqual({ ...options.env, TMPDIR: undefined }, { HOME: join(directory, 'home'), TMPDIR: undefined, PATH: '/usr/bin:/bin',
-    LANG: 'en_US.UTF-8', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+    LANG: 'en_US.UTF-8', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+    ...Object.fromEntries(network.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]])) });
   assert.deepEqual(await readdir(options.cwd), []);
   const config = join(options.env.HOME, '.gemini', 'config');
   const preset = await readFile(join(config, 'agents', 'coda-friend', 'agent.md'), 'utf8');
@@ -434,7 +441,7 @@ async function loginHome(t, token) {
 const keychainToken = JSON.stringify({ token: { refresh_token: 'keychain-only' }, auth_method: 'oauth-personal' });
 const answer = (calls, stdout) => async (command, args) => {
   calls.push([command, ...args]);
-  if (stdout === undefined) throw new Error('not found');
+  if (stdout === undefined) throw Object.assign(new Error('not found'), { code: command === '/usr/bin/security' ? 44 : 1 });
   return { stdout };
 };
 
