@@ -216,6 +216,14 @@ const DIFFERENT = {
   'approval-result': '多传 AUTO、CONTRACT：自动合并合成答复、核对 hooks 白名单',
   'merged-only': '条件里没有需求交付的特例，只看 only 是否为空',
   fill: '说明按自动合并与人工批准分两种写法',
+  // 契约开发没有设备验收，也就没有受管泳道：监督开发合并、放弃时统一回收泳道，批准卡挂点经「整理批准卡」去重。
+  abandoned: '监督开发的放弃结束输出泳道回收结果 lanes',
+  merge: '监督开发多声明输出 reclaim：合并后要不要回收受管泳道',
+  'sync-local-done': '监督开发同步之后先到「是否回收受管泳道」',
+  'sync-local-error': '监督开发同步出错之后同样先到「是否回收受管泳道」',
+  'after-run': '监督开发的 JOINERS 取「整理批准卡」去重后的加入者',
+  'done-none': '监督开发的结束输出多一个泳道回收结果 lanes',
+  done: '监督开发的结束输出多一个泳道回收结果 lanes',
 };
 const elementsOf = async name => {
   const { elements } = await definition(readFileSync(workflowUrl(name), 'utf8'), name);

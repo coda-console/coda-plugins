@@ -7,8 +7,8 @@ import { closeFences, detailsBlock } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem,
   parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
-import { applyAcceptanceVerdict, currentAcceptanceCard, initAcceptance, laneBackendProblem, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote, pendingReclaims,
-  reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, summarizeAcceptance, trackLane, validateApprovalWithAcceptance } from './acceptance.mjs';
+import { applyAcceptanceVerdict, BACKEND_REPO, currentAcceptanceCard, initAcceptance, laneBackendProblem, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote, pendingReclaims,
+  reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, summarizeAcceptance, trackLane, validateApprovalWithAcceptance } from './acceptance.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID;
 const ledgerPath = join(env.CODA_ARTIFACTS, 'deliver.json'), environmentPath = join(env.CODA_ARTIFACTS, 'environment.json');
@@ -510,8 +510,8 @@ switch (action) {
     if (lane) {
       const problem = laneBackendProblem(lane, { members: frozen, runId });
       if (problem) again(`lane 没有通过：${problem}。`);
-      // laneBackendProblem 已确认 backendCommit 就是 coda-console/coda 成员的 head：泳道的后端项目也须是这个成员的项目。
-      const backend = current.find(m => m.ready.head === lane.backendCommit);
+      // laneBackendProblem 已确认本阶段有唯一的 coda-console/coda 成员、backendCommit 就是它的 head：按同一口径的仓库名找到它，泳道的后端项目也须是它的项目。
+      const backend = current.find(m => repoKey(m.ready.repo) === BACKEND_REPO);
       if (lane.backendProjectId !== backend.ready.projectId) again(`lane 没有通过：lane.backendProjectId ${lane.backendProjectId} 不是成员 ${backend.ready.repo} 的项目 ${backend.ready.projectId}。`);
       let tracked;
       try { tracked = trackLane(ledger, lane); } catch (error) { again(`lane 没有通过：${error.message}。`); }

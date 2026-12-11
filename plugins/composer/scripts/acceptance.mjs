@@ -87,7 +87,7 @@ export function parseInstallNote(text) {
 }
 
 // 仓库标识统一成小写 owner/repo（去 https://、.git 与主机名），只用于比对。
-const repoKey = repo => repo.trim().toLowerCase().replace(/^https:\/\//, '').replace(/\.git$/, '').split('/').slice(-2).join('/');
+export const repoKey = repo => repo.trim().toLowerCase().replace(/^https:\/\//, '').replace(/\.git$/, '').split('/').slice(-2).join('/');
 export const BACKEND_REPO = 'coda-console/coda';
 // 多仓 deliver：lane 的后端提交须是冻结成员（[{ repo, commit }]）里 coda-console/coda 的提交，属主须是当前运行。合法返回 null，否则一句原因。
 export function laneBackendProblem(lane, { members, runId }) {
