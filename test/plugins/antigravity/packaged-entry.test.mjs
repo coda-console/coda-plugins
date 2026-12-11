@@ -324,6 +324,8 @@ test('an undiscovered or undelivered MCP cannot reach the first native prompt', 
   const first = await p.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'blocked' }] }, { timeout: 7000 });
   assert.equal(first.error.code, -32603);
   assert.match(first.error.message, /MCP/);
+  // Nothing reached agy, so the turn is sent again as one not accepted.
+  assert.deepEqual(first.error.data, { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } });
   assert.ok(!f.cli().some(item => item.method === 'session/prompt'));
 });
 

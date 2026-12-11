@@ -290,7 +290,9 @@ async function prompt(session, params) {
         await delay(150, undefined, { signal: readiness });
       } catch {
         if (cancel.signal.aborted) return { stopReason: 'cancelled' };
-        throw error('封装会话的 Coda MCP 工具未就绪');
+        // Nothing was passed to agy: the turn is sent again as one not accepted.
+        throw Object.assign(error('封装会话的 Coda MCP 工具未就绪'),
+          { data: { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } } });
       }
       session.toolReady = true;
     }

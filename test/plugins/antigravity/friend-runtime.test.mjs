@@ -154,12 +154,14 @@ test('the friend runtime reads the CLI binding from the plugin process', async t
   assert.equal(loginReads, 1);
 });
 
-async function workspaceBackend(t, backend) {
+async function workspaceBackend(t, backend, { mcp, readyMs } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-workspace-'));
   t.mock.property(process, 'platform', 'darwin');
   const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols },
-    openStream: async (_ref, _name, { body }) => {
-      const message = JSON.parse(JSON.parse(body).body);
+    openStream: async (_ref, _name, { body, signal }) => {
+      const envelope = JSON.parse(body), message = JSON.parse(envelope.body);
+      const own = await mcp?.(envelope.server, message, signal);
+      if (own) return Response.json(own);
       const result = message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } }
         : message.method === 'tools/list' ? { tools: backend.map(name => ({ name, inputSchema: { type: 'object' } })) } : {};
       return Response.json({ status: message.id === undefined ? 202 : 200, headers: { 'content-type': 'application/json' },
@@ -169,7 +171,7 @@ async function workspaceBackend(t, backend) {
   const id = await activate(host.coda, { launch: run => start(run, {
     executable: () => process.execPath, login: async () => fixtureToken,
     spawnAgent: (_command, _args, options) => spawn(process.execPath, [fileURLToPath(new URL('shim-agent.mjs', import.meta.url))], options),
-  }) });
+  }), readyMs });
   const identity = { caller: { plugin: 'friends' } };
   const url = 'http://stream/?' + new URLSearchParams({ grant: randomUUID(), participant: randomUUID(), connection: randomUUID(), bridge: randomUUID() });
   const out = await host.stream({ kind, id }, 'session', new Request(url), identity);
@@ -227,16 +229,16 @@ function page(backend, cursor) {
 
 // The Core isolated entry (agent/isolated-entry.mjs) opens its run with `core: true` and forwards to Core's callback.
 // `mcp(server, message, signal)` may answer a callback itself; what it leaves (undefined) is answered as the workspace's.
-async function coreBackend(t, backend, { platform = 'darwin', spawnAgent, mcp } = {}) {
+async function coreBackend(t, backend, { platform = 'darwin', spawnAgent, mcp, readyMs, remember, core = true, agent = 'shim-agent.mjs', agentEnv } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'agy-core-workspace-'));
   t.mock.property(process, 'platform', platform);
   const stop = new AbortController();
-  const native = await openRun({ directory: dir, stop, signal: stop.signal, core: true,
+  const native = await openRun({ directory: dir, stop, signal: stop.signal, core, readyMs, remember,
     executable: () => process.execPath,
     launch: run => start(run, { executable: () => process.execPath, login: async () => fixtureToken,
       spawnAgent: (command, args, options) => {
         spawnAgent?.(command, args, options);
-        return spawn(process.execPath, [fileURLToPath(new URL('shim-agent.mjs', import.meta.url))], options);
+        return spawn(process.execPath, [fileURLToPath(new URL(agent, import.meta.url))], { ...options, env: { ...options.env, ...agentEnv } });
       } }),
     forward: async (payload, signal) => {
       const envelope = JSON.parse(payload), message = JSON.parse(envelope.body);
@@ -259,6 +261,15 @@ async function coreBackend(t, backend, { platform = 'darwin', spawnAgent, mcp } 
   call.dir = dir;
   call.stop = stop;
   call.end = async () => { stop.abort(); await native.done; };
+  // What the link gives out for `ms` from now on.
+  call.silence = async ms => {
+    const frames = [];
+    void (async () => { for (;;) { const { value, done } = await native.output.next(); if (done) return; frames.push(value); } })().catch(() => {});
+    await delay(ms);
+    return frames;
+  };
+  // The ACP methods the stand-in agy was sent.
+  call.methods = async () => (await readFile(join(dir, 'home', 'acp.ndjson'), 'utf8')).trim().split('\n').map(line => JSON.parse(line).method);
   call.shim = async () => {
     const file = join(dir, 'home', 'shim.json');
     for (let n = 0; n < 100 && !existsSync(file); n++) await delay(20);
@@ -388,6 +399,211 @@ test('a stop while `coda` is asked again ends the asking', async t => {
   assert.equal(lists, after);
 });
 
+// A named source of the project machine: it lists `tools` and answers each call with `<NAME>_<tool>`. `fault(method, count)` is asked first on
+// each request to it (`count`: how many times that method has been asked of it, discovery included, and the message); what it returns is the answer.
+function source(name, tools, fault = () => {}) {
+  const asked = {};
+  const handler = async (server, message, signal) => {
+    if (server !== name) return;
+    const count = asked[message.method] = (asked[message.method] ?? 0) + 1;
+    const faulty = await fault(message.method, count, signal, message);
+    if (faulty) return faulty;
+    if (message.method === 'tools/list') return mcpAnswer(message, { tools: tools.map(tool => ({ name: tool, inputSchema: { type: 'object' } })) });
+    if (message.method === 'tools/call') return mcpAnswer(message, { content: [{ type: 'text', text: `${name.toUpperCase()}_${message.params.name}` }] });
+  };
+  return Object.assign(handler, { asked });
+}
+const sources = (...handlers) => async (...args) => { for (const handler of handlers) { const answer = await handler(...args); if (answer) return answer; } };
+const unavailable = status => ({ status, headers: {}, body: '' });
+const hang = signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+const prompted = (call, session) => call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+const offered = ['coda', 'docs'];
+const named = { protocolVersion: 1, _meta: { coda: { friendMcpNames: offered } } };
+
+for (const slow of offered) test(`the first turn waits for the \`${slow}\` tool list agy asks later than the others, and never overtakes it`, async t => {
+  const faults = (name, tools) => source(name, tools, async (method, count) => {
+    // The first list is the lender's discovery, the second is the one agy asks for as the session opens.
+    if (name === slow && method === 'tools/list' && count === 2) await delay(300);
+  });
+  const call = await coreBackend(t, toolNames, { mcp: sources(faults('coda', ['workflow_task']), faults('docs', ['search_docs'])) });
+  assert.equal((await call(1, 'initialize', named)).error, undefined);
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.deepEqual(session.result._meta.coda.friendMcpNames, offered);
+  const prompt = await prompted(call, session);
+  assert.equal(prompt.error, undefined);
+  // What agy had listed by the time the prompt reached it: all of the services, not just the workspace's and the quick ones.
+  assert.deepEqual(prompt.result._meta.early, { workspace: true, coda: true, docs: true });
+  assert.deepEqual(prompt.result._meta.coda.result.content, [{ type: 'text', text: 'CODA_workflow_task' }]);
+});
+
+for (const [title, method, answer] of [
+  ['its start answered 503', 'initialize', unavailable(503)],
+  ['its start answered 502', 'initialize', unavailable(502)],
+  ['its `initialized` notice answered 504', 'notifications/initialized', unavailable(504)],
+  ['its tool list answered 502', 'tools/list', unavailable(502)],
+  ['its tool list answered 503', 'tools/list', unavailable(503)],
+]) test(`a \`coda\` source whose first start by agy fails — ${title} — is started again by the shim, and the session has its tools`, async t => {
+  // The second request of a method is agy's own (the first is the lender's discovery).
+  const coda = source('coda', ['workflow_task'], (asked, count) => asked === method && count === 2 ? answer : undefined);
+  const call = await coreBackend(t, toolNames, { mcp: coda });
+  assert.equal((await call(1, 'initialize', codaOffered)).error, undefined);
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.equal(session.error, undefined);
+  const prompt = await prompted(call, session);
+  assert.equal(prompt.error, undefined);
+  assert.equal(prompt.result._meta.early.coda, true);
+  assert.deepEqual(prompt.result._meta.coda.result.content, [{ type: 'text', text: 'CODA_workflow_task' }]);
+  assert.equal(coda.asked[method], 3);
+});
+
+test('a resumed session waits for every service to be listed to agy before it is answered', async t => {
+  const coda = source('coda', ['workflow_task'], async (method, count) => { if (method === 'tools/list' && count === 2) await delay(300); });
+  const call = await coreBackend(t, toolNames, { mcp: coda });
+  await call(1, 'initialize', codaOffered);
+  const before = Date.now();
+  const resumed = await call(2, 'session/resume', { sessionId: '22222222-2222-4222-8222-222222222222', cwd: '/no-project', mcpServers: [] });
+  assert.equal(resumed.error, undefined);
+  assert.ok(Date.now() - before >= 250);
+  assert.deepEqual(resumed.result._meta.coda.friendMcpNames, ['coda']);
+  const prompt = await prompted(call, { result: { sessionId: '22222222-2222-4222-8222-222222222222' } });
+  assert.deepEqual(prompt.result._meta.early, { workspace: true, coda: true });
+});
+
+for (const [title, fault] of [
+  ['keeps answering 503', () => unavailable(503)],
+  ['is never answered', (_method, _count, signal) => hang(signal)],
+]) test(`a named source whose tool list agy asks ${title} within the budget: the session is refused as a passing unavailability and no prompt reaches agy`, async t => {
+  const coda = source('coda', ['workflow_task'], (method, count, signal) => method === 'tools/list' && count > 1 ? fault(method, count, signal) : undefined);
+  const call = await coreBackend(t, toolNames, { readyMs: 700, mcp: coda });
+  await call(1, 'initialize', codaOffered);
+  await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }),
+    error => error.rpcCode === -32602 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none' && /未就绪/.test(error.message));
+  // No answer of the opening came out, and the link takes no more: agy was never given a prompt.
+  await assert.rejects(prompted(call, { result: { sessionId: '11111111-1111-4111-8111-111111111111' } }), { message: 'Antigravity 会话不匹配' });
+  assert.deepEqual(await call.methods(), ['initialize', 'session/new']);
+});
+
+const json = { 'content-type': 'application/json' };
+const stream = (id, body) => ({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id, ...body })}\n\n` });
+
+test('a tool list agy is given as event-stream data, answering its request, is listed', async t => {
+  const coda = source('coda', ['workflow_task'], (method, count, _signal, message) => method === 'tools/list' && count > 1 ? stream(message.id, { result: codaTools }) : undefined);
+  const call = await coreBackend(t, toolNames, { readyMs: 700, mcp: coda });
+  await call(1, 'initialize', codaOffered);
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.equal(session.error, undefined);
+  assert.equal((await prompted(call, session)).result._meta.early.coda, true);
+});
+
+for (const [title, wrong] of [
+  ['an answer to another request', message => ({ status: 200, headers: json, body: JSON.stringify({ jsonrpc: '2.0', id: message.id + 100, result: codaTools }) })],
+  ['event-stream events that answer other requests', message => stream(message.id + 100, { result: codaTools })],
+  ['an error answer', message => ({ status: 200, headers: json, body: JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'no' }, result: codaTools }) })],
+]) test(`${title} to the tool list agy asks is not a list it was given: the session is refused and no prompt reaches agy`, async t => {
+  const coda = source('coda', ['workflow_task'], (method, count, _signal, message) => method === 'tools/list' && count > 1 ? wrong(message) : undefined);
+  const call = await coreBackend(t, toolNames, { readyMs: 700, mcp: coda });
+  await call(1, 'initialize', codaOffered);
+  await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }),
+    error => error.rpcCode === -32602 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
+  assert.deepEqual(await call.methods(), ['initialize', 'session/new']);
+});
+
+for (const [title, late] of [
+  ['an error', { delay: 900, error: { code: -32000, message: 'late' } }],
+  ['a result', { delay: 900 }],
+]) test(`an opening that failed for its tools is answered once: agy answering it later with ${title} is not passed on`, async t => {
+  const coda = source('coda', ['workflow_task'], (method, count) => method === 'tools/list' && count > 1 ? unavailable(503) : undefined);
+  const call = await coreBackend(t, toolNames, { readyMs: 400, mcp: coda, agentEnv: { SHIM_OPEN_LATE: JSON.stringify(late) } });
+  await call(1, 'initialize', codaOffered);
+  await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), error => error.failure.code === 'service_unavailable');
+  assert.deepEqual((await call.silence(1500)).filter(frame => frame.id === 2), []);
+});
+
+test('what the controller answers the shim is not what is listed to agy: only the tool names the shim says it wrote to agy count', async t => {
+  let run;
+  // The stand-in of the terminal error tests starts no MCP shim: the loopback is spoken to by hand.
+  const call = await coreBackend(t, toolNames, { agent: 'friend-turn-agent.mjs', readyMs: 5000, remember: value => { run = value; } });
+  await call(1, 'initialize', { protocolVersion: 1 });
+  let answered = false;
+  const opening = call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }).then(value => { answered = true; return value; });
+  const send = (method, body) => fetch(run.router.url, { method, headers: json, body: JSON.stringify(body) });
+  const listed = await send('POST', { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal((await listed.json()).result.tools.length, toolNames.length);
+  await delay(400);
+  assert.equal(answered, false, 'the controller answered a list, but the shim has written none');
+  assert.equal((await send('PUT', { delivered: toolNames.slice(0, 2) })).status, 204);
+  await delay(400);
+  assert.equal(answered, false, 'not all the tools');
+  await send('PUT', { delivered: toolNames.slice(2) });
+  assert.equal((await opening).error, undefined);
+});
+
+test('an opening that failed for its tools is let go: the next opening of the link is not held off by it, and what agy says of the first is dropped', async t => {
+  const coda = source('coda', ['workflow_task'], (method, count) => method === 'tools/list' && count > 1 ? unavailable(503) : undefined);
+  const call = await coreBackend(t, toolNames, { readyMs: 300, mcp: coda, agentEnv: { SHIM_OPEN_LATE: JSON.stringify({ delay: 1200, error: { code: -32000, message: 'late' } }) } });
+  await call(1, 'initialize', codaOffered);
+  const unready = error => error.rpcCode === -32602 && error.failure?.code === 'service_unavailable';
+  await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), unready);
+  // The first has no answer of agy yet, but it is no longer open: this is refused for its tools too, not as a second opening at once.
+  await assert.rejects(call(3, 'session/new', { cwd: '/no-project', mcpServers: [] }), unready);
+  assert.deepEqual((await call.silence(1800)).filter(frame => frame.id === 2 || frame.id === 3), []);
+});
+
+test('a client that uses the request id of a failed opening again has it answered: agy is asked under an id of its own', { timeout: 15000 }, async t => {
+  // The first list agy asks of `coda` stalls and fails after the opening has given up; the shim asks again and it comes through.
+  const coda = source('coda', ['workflow_task'], async (method, count) => {
+    if (method === 'tools/list' && count === 2) { await delay(1300); return unavailable(503); }
+  });
+  const call = await coreBackend(t, toolNames, { readyMs: 1000, mcp: coda });
+  await call(1, 'initialize', codaOffered);
+  await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), error => error.failure?.code === 'service_unavailable');
+  // The same id 2 again: it is answered once, and it is the answer of this opening, not of the one given up.
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.equal(session.error, undefined);
+  assert.equal(session.id, 2);
+  assert.deepEqual(session.result._meta.coda.friendMcpNames, ['coda']);
+  assert.equal((await prompted(call, session)).error, undefined);
+});
+
+test('a session whose services have no tool to list is opened without waiting for agy to list anything, and a turn still needs the workspace tools', async t => {
+  // The stand-in of the terminal error tests starts no MCP shim: nothing is ever listed.
+  const call = await coreBackend(t, ['remote_exec', 'other__read_file'], { agent: 'friend-turn-agent.mjs', readyMs: 300 });
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.equal(session.error, undefined);
+  await assert.rejects(prompted(call, session), { message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
+});
+
+test('a named source whose tool list agy never gets leaves the v1 friend session refused with a service_unavailable error', async t => {
+  const coda = source('coda', ['workflow_task'], (method, count) => method === 'tools/list' && count > 1 ? unavailable(503) : undefined);
+  const call = await workspaceBackend(t, toolNames, { readyMs: 700,
+    mcp: async (server, message, signal) => {
+      const answer = await coda(server, message, signal);
+      return answer && { status: answer.status, headers: answer.headers, body: answer.body };
+    } });
+  await call(1, 'initialize', codaOffered);
+  await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), { code: 'service_unavailable' });
+});
+
+// The guard before the first prompt, for a session whose tools are not (any more) known to be listed: `run` is reset to that state.
+for (const core of [true, false]) test(`a prompt on a session not known to have its tools listed is not passed to agy: ${core ? 'a not_accepted unavailability in the Core entry' : 'a service_unavailable error on the v1 link'}`, async t => {
+  let run;
+  const call = await coreBackend(t, toolNames, { core, readyMs: 300, remember: value => { run = value; } });
+  await call(1, 'initialize', { protocolVersion: 1 });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  assert.equal(run.toolsReady, true);
+  run.toolsReady = false;
+  run.toolListSent = Promise.withResolvers();
+  await assert.rejects(prompted(call, session), core
+    ? error => error.rpcCode === -32603 && error.message === '出借端 Antigravity 的主控 MCP 工具未就绪'
+      && JSON.stringify(error.failure) === JSON.stringify({ _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } })
+    : error => error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
+  assert.deepEqual(await call.methods(), ['initialize', 'session/new']);
+  // Once the lists have come, the same prompt goes through.
+  run.toolListSent.resolve();
+  assert.equal((await prompted(call, session)).error, undefined);
+});
+
 for (const platform of ['darwin', 'linux']) test(`on ${platform} agy is started directly, without an OS sandbox, in a private home, and its token is cleaned up`, async t => {
   const launched = [];
   const call = await coreBackend(t, toolNames, { platform, spawnAgent: (command, args, options) => launched.push({ command, args, options }) });
@@ -505,13 +721,14 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
   await once(mock, 'listening');
   t.after(() => { mock.closeAllConnections(); mock.close(); });
 
-  let listed;
+  let listed, services;
   const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols },
     openStream: async (_ref, _name, { body }) => {
       const envelope = JSON.parse(body), message = JSON.parse(envelope.body);
       let result = {};
       if (message.method === 'initialize') result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: envelope.server ?? 'workspace', version: '1' } };
       if (message.method === 'tools/list') {
+        services.add(envelope.server ?? 'workspace');
         result = { tools: (envelope.server === 'coda' ? ['workflow_run'] : toolNames).map(name => ({ name, description: 'Controller tool',
           inputSchema: { type: 'object', properties: { path: { type: 'string' } } } })) };
         listed.resolve();
@@ -543,14 +760,18 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
   assert.ok(catalog.models.some(model => model.id === catalog.defaultModel));
   assert.ok(catalog.models.every(model => Array.isArray(model.efforts)));
   const grant = randomUUID(), participant = randomUUID(), bridge = randomUUID();
+  // The signal of a request follows the one it was made with only while it is alive: the link's requests are kept to the end of the test.
+  const requests = [];
   async function connect(resume) {
     listed = Promise.withResolvers();
+    services = new Set();
     const stop = new AbortController(), connection = randomUUID();
     t.after(() => stop.abort());
     const identity = { caller: { plugin: 'friends' } };
     const ref = { kind, id };
     const url = 'http://stream/?' + new URLSearchParams({ grant, participant, connection, bridge });
-    const out = await host.stream(ref, 'session', new Request(url, { signal: stop.signal }), identity);
+    requests.push(new Request(url, { signal: stop.signal }));
+    const out = await host.stream(ref, 'session', requests.at(-1), identity);
     const read = readFrames(out.body);
     assert.deepEqual((await read.next()).value, { ready: true });
     async function call(id, method, params) {
@@ -571,6 +792,8 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
     const sessionId = resume ?? config.sessionId;
     assert.ok(sessionId);
     assert.deepEqual(config._meta.coda.friendMcpNames, ['coda']);
+    // The real agy lists every configured service as it opens (or resumes) the session, and the answer came only once it had.
+    assert.deepEqual([...services].sort(), ['coda', 'workspace']);
     await Promise.race([listed.promise, delay(5000, null, { ref: false }).then(() => { throw new Error('MCP discovery timed out'); })]);
     phase = resume ? 'fixture-reopen' : 'fixture-first';
     requested = false;

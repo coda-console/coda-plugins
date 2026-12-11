@@ -68,19 +68,36 @@ test('a frame the entry cannot read is still reported', async t => {
   assert.match(stderr, /不是合法的 JSON/);
 });
 
-test('a `coda` source that stays undiscovered answers initialize with a passing unavailability, then stops cleanly', { timeout: 20000 }, async t => {
+// Offered `names`, with the tool list of `failing` never answering (502), the one of `coda` and `empty` listing as given: initialize is answered
+// with the error of the unavailability, and the entry stops cleanly after it.
+async function undiscovered(t, names, failing) {
   const { child, exited, next } = await entry(t, (server, message) => {
     if (message.method === 'initialize') return { result: { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } } };
-    if (server === 'coda' && message.method === 'tools/list') return null;
+    if (server === failing && message.method === 'tools/list') return null;
+    if (message.method === 'tools/list') return { result: { tools: server === 'empty' ? [] : [{ name: 'workflow_task', inputSchema: { type: 'object' } }] } };
     return { result: {} };
   });
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } } }) + '\n');
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda: { friendMcpNames: names } } } }) + '\n');
   const answer = await next();
-  assert.equal(answer.id, 1);
-  assert.deepEqual(answer.error.data, { code: 'service_unavailable', effects: 'none' });
   child.kill('SIGTERM');
   const { code, stderr } = await exited;
   assert.equal(code, 0);
-  assert.match(stderr, /好友会话 MCP 未能在出借端发现工具：coda（列表，\d+ ms，(HTTP 502|超时)）/);
   assert.doesNotMatch(stderr, /AbortError/);
+  return { answer, stderr };
+}
+
+test('a source that stays undiscovered, `coda` or any other one offered, answers initialize with a passing unavailability, then stops cleanly', { timeout: 30000 }, async t => {
+  const [coda, other] = await Promise.all([
+    undiscovered(t, ['coda'], 'coda'),
+    // The others offered go well (or list nothing) but `docs` does not: the session does not go on without it.
+    undiscovered(t, ['coda', 'empty', 'docs'], 'docs'),
+  ]);
+  assert.equal(coda.answer.id, 1);
+  assert.deepEqual(coda.answer.error.data, { code: 'service_unavailable', effects: 'none' });
+  assert.match(coda.answer.error.message, /coda/);
+  assert.match(coda.stderr, /好友会话 MCP 未能在出借端发现工具：coda（列表，\d+ ms，(HTTP 502|超时)）/);
+  assert.equal(other.answer.id, 1);
+  assert.deepEqual(other.answer.error.data, { code: 'service_unavailable', effects: 'none' });
+  assert.equal(other.answer.error.message, '出借端暂时未能发现主控的 docs 工具');
+  assert.match(other.stderr, /好友会话 MCP 未能在出借端发现工具：docs（列表，\d+ ms，(HTTP 502|超时)）/);
 });
