@@ -716,7 +716,7 @@ function borrowBody(d, row) {
   const key = `${m.id}:${t.targetId}`, busy = borrowing.has(key), failure = d.borrowErrors.get(key), { quota } = t, isPacket = t.grantKind === 'packet';
   let body;
   if (isPacket) body = packetBody(t, busy);
-  else if (!t.shareQuota) body = [h('p', { class: 'g-sub' }, '未分享额度')];
+  else if (!t.shareQuota) body = [h('p', { class: 'g-sub' }, '对端未提供套餐额度')];
   else if (!quota) body = [h('p', { class: 'g-sub' }, busy ? '正在读取…' : '尚未读取')];
   else if (quota.status === 'denied') body = [h('p', { class: 'g-sub' }, '出借方没有开放额度')];
   else if (quota.status === 'failed') body = [h('p', { class: 'g-sub' }, '暂时读不到：好友离线或超时')];

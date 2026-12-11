@@ -195,7 +195,7 @@ export const rpcTokens = ({ accessToken, chatgptAccountId, chatgptPlanType }) =>
 // is given the newer one when another has already renewed, and does not renew again. The full auth document never leaves this module.
 // Returns the tokens with their generation and expiry (ms), which say nothing of the secrets. auth.json is only ever replaced whole
 // (a rename), so tokens that need no renewal are read without the lock: a slow quota reading holding it does not hold them up.
-export async function leaseTokens(account, at = paths(), { refresh = false, rejectedGeneration = null, ...options } = {}) {
+export async function leaseTokens(account, at = paths(), { refresh = false, rejectedGeneration = null, renewHome = withAccountHome, ...options } = {}) {
   const entry = await entryOf(account, at);
   const stale = current => current.expires <= Date.now() + 60_000 || (refresh && (!rejectedGeneration || rejectedGeneration === tokenGeneration(current.tokens.accessToken)));
   const leaseOf = current => ({ tokens: rpcTokens(current.tokens), generation: tokenGeneration(current.tokens.accessToken), expiresAt: current.expires });
@@ -205,7 +205,7 @@ export async function leaseTokens(account, at = paths(), { refresh = false, reje
     let current = readAuth(home, entry);
     if (stale(current)) {
       try {
-        await withAccountHome(home, server => checked(server, { ...entry, chatgptAccountId: current.tokens.chatgptAccountId }, true), { env: at.env, ...options });
+        await renewHome(home, server => checked(server, { ...entry, chatgptAccountId: current.tokens.chatgptAccountId }, true), { env: at.env, ...options });
         current = readAuth(home, entry);
       } catch (error) { throw renewalFailure(error); }
     }

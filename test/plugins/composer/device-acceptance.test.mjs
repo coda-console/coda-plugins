@@ -54,15 +54,19 @@ for (const name of ['develop', 'deliver']) {
     assert.equal(route('device-result'), 'after-device');
     const back = name === 'develop' ? 'progress' : 'collect';
     for (const [gateway, result, outcomes] of [
-      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device' }],
-      ['after-device', 'device-result', { device: 'device', [back]: 'acceptance-return', passed: 'acceptance-passed' }],
+      // 两个流程安装后都先到「下一张验收卡」逐端出卡，给了结论有下一端回到它；换了新泳道、退回时还有没收的泳道先在段内回收（lanes），
+      // 收完出卡（device）或退回（progress / collect）。
+      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device-card', lanes: 'swap-next' }],
+      ['after-device', 'device-result', { next: 'device-card', [back]: 'acceptance-return', lanes: 'swap-next', passed: 'acceptance-passed' }],
+      ['swap-gate', 'swap-next', { reclaim: 'swap-reclaim', [back]: 'acceptance-return', device: 'device-card' }],
     ]) for (const [value, expected] of Object.entries(outcomes)) {
       assert.equal(route(gateway, { [result]: { route: value } }), expected);
     }
     for (const outcome of ['return', 'passed']) {
       const end = nodes[`acceptance-${outcome}`];
       assert.equal(end.$type, 'bpmn:EndEvent');
-      assert.deepEqual(values(end).map(v => [v.name, v.value]), [['route', outcome]]);
+      // 监督开发的验收段通过时还交出 unverified（0 端实测），自动合并据它改出批准卡。
+      assert.deepEqual(values(end).map(v => [v.name, v.value]), [['route', outcome], ...name === 'develop' && outcome === 'passed' ? [['unverified', '=device-result.unverified']] : []]);
       assert.equal(route('acceptance-route', { acceptance: { route: outcome } }),
         outcome === 'return' ? (name === 'develop' ? 'resume' : 'context') : (name === 'develop' ? 'tell-device' : 'sign-next'));
     }

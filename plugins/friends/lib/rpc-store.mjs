@@ -358,9 +358,9 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     const result = await addAgentGrantNow(grant, options ?? {});
     return options ? result : { created: result.created, entry: result.entry };
   });
-  const addAgentGrantNow = async ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota, shareQuota }, { request = null, respond = agentOutcome, pending }) => {
+  const addAgentGrantNow = async ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota }, { request = null, respond = agentOutcome, pending }) => {
     const fields = { type: 'agent', holder, agent, createdAt, ...(subject === undefined ? { grantee } : { subject, label }),
-      ...(friendMcp ? { friendMcp: true } : {}), ...(shareQuota === undefined ? {} : { shareQuota }), ...(quota === undefined ? {} : { quota }) };
+      ...(friendMcp ? { friendMcp: true } : {}), ...(quota === undefined ? {} : { quota }) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
     const grants = await load('grants'), replayed = replay(request);
     if (replayed) return { created: false, replayed: true, entry: grants[replayed.grant ?? replayed.outcome.grant] ?? null, outcome: replayed.outcome, record: replayed };
@@ -381,8 +381,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     // 旧 machine 调用重复提交时仍返回旧式授权。显式 subject 的每次授出都创建新授权。
     if (subject === undefined) {
       const prior = Object.values(grants).find(row => isAgentRow(row) && row.revokedAt === undefined
-        && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp
-        && (shareQuota === undefined || (row.shareQuota === true) === (shareQuota === true)));
+        && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp);
       if (prior) return answer(false, prior);
     }
     const entry = { id: id ?? newId(), ...fields };
@@ -391,16 +390,17 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   };
   // 改、撤一条 Agent 授权：给了 `options`（`{ request, respond, pending }`，处理函数这样调）就给 `{ replayed, entry, outcome, record }`，否则给那一行；没有这条（改的是已撤的）给 null。
   // 同号已有记录（完成的或意图）的是 `replayed: true`，`record` 是那条记录。
-  const editAgentGrant = (id, { label, quota, shareQuota }, options) => serial(async () => {
+  const editAgentGrant = (id, { label, quota }, options) => serial(async () => {
     const { request = null, respond = agentOutcome, pending } = options ?? {};
     const grants = await load('grants'), replayed = replay(request);
     if (replayed) return { replayed: true, entry: grants[replayed.grant ?? replayed.outcome.grant] ?? null, outcome: replayed.outcome, record: replayed };
     const row = grants[id];
     if (!isAgentRow(row) || row.revokedAt !== undefined) return null;
-    const { grantee, quota: previousQuota, shareQuota: previousShare, ...entry } = row;
-    const nextQuota = quota === undefined ? previousQuota : quota, nextShare = shareQuota === undefined ? previousShare : shareQuota;
+    // 顺手清掉历史残留的 shareQuota。
+    const { grantee, quota: previousQuota, shareQuota: legacyShare, ...entry } = row;
+    const nextQuota = quota === undefined ? previousQuota : quota;
     grants[id] = { ...entry, subject: entry.subject ?? { kind: 'machine', key: grantee }, label: label ?? entry.label ?? '',
-      ...(nextQuota ? { quota: nextQuota } : {}), ...(nextShare === undefined ? {} : { shareQuota: nextShare }) };
+      ...(nextQuota ? { quota: nextQuota } : {}) };
     const outcome = memo(request, grants[id], respond, pending);
     await save('grants', grants);
     return options ? { replayed: false, entry: grants[id], outcome } : grants[id];

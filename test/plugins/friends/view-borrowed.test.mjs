@@ -122,7 +122,7 @@ test('the borrowed block lists only this friend\'s targets: unshared ones say so
   const [plain, shared, ...rest] = borrowRows(page, detail);
   assert.equal(rest.length, 0);
   assert.ok(!detail.textContent.includes('别人的'));
-  assert.ok(plain.textContent.includes('Claude 备用') && plain.textContent.includes('claude-sdk') && plain.textContent.includes('可用') && plain.textContent.includes('未分享额度'));
+  assert.ok(plain.textContent.includes('Claude 备用') && plain.textContent.includes('claude-sdk') && plain.textContent.includes('可用') && plain.textContent.includes('对端未提供套餐额度'));
   assert.equal(bars(page, plain).length, 0);
   assert.equal(buttonIn(page, plain, '刷新'), undefined);
   for (const part of ['Claude 主力', 'claude-sdk', '5 小时', '剩余 42%', `重置于 ${stamp(reset)}`, '每周', '未知', `上次观测 ${stamp(Date.UTC(2026, 11, 6, 3, 4))}`]) assert.ok(shared.textContent.includes(part), part);

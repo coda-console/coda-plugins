@@ -5,7 +5,7 @@ import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import assert from 'node:assert/strict';
 import { AGENT_PROTOCOL, definitionProblem } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -160,8 +160,8 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
 const catalogs = accord => accord.records.filter(r => r.kind === KIND_AGENTS);
 const ROOT = { kind: 'rootAuthor', key: F1 };
 // 新授权只授给根身份；升级前已落盘的单机授权由预置的 grants.json 行代表（兼容读、撤销、目录与好友桥准入）。
-async function legacyGrant(h, machine, agent, { catalog = true, label, shareQuota } = {}) {
-  const { entry } = await h.store.addAgentGrant({ holder: { machine: MK }, agent, createdAt: 0, friendMcp: agent === CLAUDE, shareQuota,
+async function legacyGrant(h, machine, agent, { catalog = true, label } = {}) {
+  const { entry } = await h.store.addAgentGrant({ holder: { machine: MK }, agent, createdAt: 0, friendMcp: agent === CLAUDE,
     ...(label === undefined ? { grantee: machine } : { subject: { kind: 'machine', key: machine }, label }) });
   if (catalog) {
     h.tick();
@@ -258,7 +258,7 @@ test('Agent grants go only to a certified friend root: the machine forms are ref
   assert.deepEqual(await h.store.listAgentGrants(), []);
   assert.deepEqual(h.accord.calls, []);
   const granted = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
-  assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', subject: ROOT, label: '', target: targetId(MK, granted.grant), agent: PRIMARY, createdAt: 0, holder: TEST_OWNER, status: 'available' });
+  assert.deepEqual({ ...granted, grant: 'G', createdAt: 0 }, { grant: 'G', subject: ROOT, label: '', target: targetId(MK, granted.grant), agent: PRIMARY, createdAt: 0, shareQuota: true, holder: TEST_OWNER, status: 'available' });
   assert.equal((await h.store.listAgentGrants()).length, 1);
   assert.deepEqual(await h.self['agents.list'](), { grants: [granted] });
   // exec 的授权列表看不见它。
@@ -268,7 +268,7 @@ test('Agent grants go only to a certified friend root: the machine forms are ref
 test('a stored machine grant is listed and revoked as before and is never widened to the root identity', async t => {
   const h = await setup(t);
   const old = await legacyGrant(h, F1M, PRIMARY);
-  assert.deepEqual({ ...old, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, subject: { kind: 'machine', key: F1M }, label: '', target: targetId(MK, old.grant), agent: PRIMARY, createdAt: 0, holder: TEST_OWNER, status: 'available' });
+  assert.deepEqual({ ...old, grant: 'G', createdAt: 0 }, { grant: 'G', machine: F1M, subject: { kind: 'machine', key: F1M }, label: '', target: targetId(MK, old.grant), agent: PRIMARY, createdAt: 0, shareQuota: true, holder: TEST_OWNER, status: 'available' });
   // 同一位好友再新建一条根身份授权是另一条，旧行不被改写成根身份。
   const root = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
   assert.notEqual(root.grant, old.grant);
@@ -1307,77 +1307,127 @@ function markRows(h, mark) {
   return () => Object.assign(h.store, { getAgentGrant: get, listAgentGrants: list });
 }
 
-test('ordinary grants share the quota by default: shareQuota is published in the offers and the targets spec for new and historic grants alike, a rename keeps it, and an explicit block or a packet grant is never published as shared', async t => {
+// 历史落盘的 shareQuota 旗标：写进 grants.json 再重启读回（store 不再写它）。
+async function withHistoricFlag(t, h, grants, flag) {
+  const file = join(h.dir, 'rpc', 'grants.json'), db = JSON.parse(await readFile(file, 'utf8'));
+  for (const id of grants) db.grants[id].shareQuota = flag;
+  await writeFile(file, JSON.stringify(db));
+  h.lending.stop();
+  return lentQuota(t, { dir: h.dir });
+}
+
+test('ordinary grants always share the quota: any shareQuota is rejected on grant and edit, never written, and the offers, targets spec and list say true; packet rows never do', async t => {
   const h = await lentQuota(t);
   const root = { kind: 'rootAuthor', key: F1 }, create = input => h.self['agents.grant']({ subject: root, agent: AGY, ...input });
   const offers = async () => new Map((await h.host.coda.list(BRIDGE, { scope: 'local' }))[0].status.offers.map(offer => [offer.grant, offer]));
   const spec = grant => targetsOf(h.accord, F1).find(row => row.grant === grant).spec;
-  for (const shareQuota of [1, 'true', null]) await assert.rejects(create({ shareQuota }), { code: 'invalid_input' });
+  for (const shareQuota of [1, 'true', null, true, false]) await assert.rejects(create({ shareQuota }), { code: 'invalid_input' });
   assert.deepEqual(await h.store.listAgentGrants(), []);
-  const plain = await create({}), shared = await create({ shareQuota: true });
-  assert.equal((await h.store.getAgentGrant(plain.grant)).shareQuota, undefined, '不新写旗标，历史授权与新授权一样');
-  for (const { grant } of [plain, shared]) {
-    assert.equal((await offers()).get(grant).shareQuota, true);
-    assert.equal(spec(grant).shareQuota, true);
+  const plain = await create({}), on = await create({}), off = await create({}); for (const made of [plain, on, off]) {
+    assert.equal(made.shareQuota, true);
+    assert.equal((await h.store.getAgentGrant(made.grant)).shareQuota, undefined, '不写旗标');
+    assert.equal((await offers()).get(made.grant).shareQuota, true);
+    assert.equal(spec(made.grant).shareQuota, true);
   }
   // 目录仍是 { grant, agent, label, spec } 四键，旗标只在 spec 里。
   for (const row of targetsOf(h.accord, F1)) assert.deepEqual(Object.keys(row).sort(), ['agent', 'grant', 'label', 'spec']);
+  const ask = grant => h.open('quota-summary', { grant }, { caller: { delegatedFriend: { machine: F1M, rootAuthor: F1 } } });
+  const view = async grant => (await h.self['agents.list']()).grants.find(row => row.grant === grant);
 
+  // 任何 shareQuota 的编辑一律拒绝、无副作用；空编辑仍拒绝。
   const edit = input => h.self['agents.edit']({ grant: plain.grant, ...input });
   await assert.rejects(edit({}), { code: 'invalid_input' });
-  await assert.rejects(edit({ shareQuota: 'yes' }), { code: 'invalid_input' });
-  await edit({ label: '改名' });
-  assert.equal(spec(plain.grant).shareQuota, true, '改名后仍分享');
-  // 显式关闭：false 原样落盘，改名（省略 shareQuota）保持它；目录与空间 offers 都不带 shareQuota。
-  assert.equal((await edit({ shareQuota: false })).shareQuota, false);
-  assert.equal((await h.store.getAgentGrant(plain.grant)).shareQuota, false);
-  assert.equal(spec(plain.grant).shareQuota, undefined);
-  assert.equal((await offers()).get(plain.grant).shareQuota, undefined);
-  await edit({ label: '再改名' });
-  assert.equal((await h.store.getAgentGrant(plain.grant)).shareQuota, false, '省略时保留显式关闭');
-  assert.equal(spec(plain.grant).shareQuota, undefined);
-  const closed = await create({ shareQuota: false });
-  assert.equal((await h.store.getAgentGrant(closed.grant)).shareQuota, false, '新授权也能显式关闭');
-  assert.equal(spec(closed.grant).shareQuota, undefined);
-  assert.equal((await offers()).get(closed.grant).shareQuota, undefined);
+  const before = JSON.stringify(await h.store.getAgentGrant(plain.grant));
+  for (const shareQuota of ['yes', true, false]) {
+    await assert.rejects(edit({ shareQuota }), { code: 'invalid_input' });
+    await assert.rejects(edit({ label: '改名', shareQuota }), { code: 'invalid_input' });
+  }
+  assert.equal(JSON.stringify(await h.store.getAgentGrant(plain.grant)), before);
+  assert.equal(spec(plain.grant).shareQuota, true);
+  assert.equal((await summaryOf(await ask(plain.grant))).status, 'ok');assert.equal((await edit({ label: '改名' })).shareQuota, true);
+  assert.equal((await h.store.getAgentGrant(plain.grant)).shareQuota, undefined);
+  assert.equal(spec(plain.grant).shareQuota, true);
 
-  // 重启后重读磁盘：三态照旧，目录与 offers 跟着它。
-  h.lending.stop();
-  const restarted = await lentQuota(t, { dir: h.dir });
-  await restarted.self['agents.edit']({ grant: shared.grant, label: '重启后' });
-  const rows = new Map((await restarted.self['agents.list']()).grants.map(row => [row.grant, row]));
-  assert.deepEqual([plain, shared, closed].map(({ grant }) => rows.get(grant).shareQuota), [false, true, false]);
-  const reread = new Map((await restarted.host.coda.list(BRIDGE, { scope: 'local' }))[0].status.offers.map(offer => [offer.grant, offer]));
-  assert.deepEqual([plain, shared, closed].map(({ grant }) => reread.get(grant).shareQuota), [undefined, true, undefined]);
-  const respec = grant => targetsOf(restarted.accord, F1).find(row => row.grant === grant).spec.shareQuota;
-  assert.deepEqual([plain, shared, closed].map(({ grant }) => respec(grant)), [undefined, true, undefined]);
-
-  // 标成红包授权的行：同样不发 shareQuota。
-  markRows(restarted, row => (row.id === shared.grant ? { kind: 'packet', packet: { expiresAt: 8_000_000_000_000 } } : {}));
-  await restarted.self['agents.edit']({ grant: shared.grant, label: '红包' });
-  assert.equal(respec(shared.grant), undefined);
-  assert.equal(new Map((await restarted.host.coda.list(BRIDGE, { scope: 'local' }))[0].status.offers.map(offer => [offer.grant, offer])).get(shared.grant).shareQuota, undefined);
+  // 标成红包授权的行：不发 shareQuota，列表也不带。
+  const unmark = markRows(h, row => (row.id === on.grant ? { kind: 'packet', packet: { expiresAt: 8_000_000_000_000 } } : {}));
+  await h.self['agents.edit']({ grant: on.grant, label: '红包' });
+  assert.equal(spec(on.grant).shareQuota, undefined);
+  assert.equal((await offers()).get(on.grant).shareQuota, undefined);
+  assert.equal((await view(on.grant)).shareQuota, undefined);
+  await assert.rejects(ask(on.grant), forbidden);
+  unmark();
 });
 
-test('an old-style grant row keeps its own shareQuota: switching it on is not answered with the row that has it off', async t => {
+test('a historic grant stored with shareQuota false is shared like any ordinary grant, and a real edit drops the stale flag but keeps the quota', async t => {
+  const h = await lentQuota(t);
+  const root = { kind: 'rootAuthor', key: F1 };
+  const quota = { from: 0, to: 4_102_444_800_000, limit: 0, totalLimit: 4 };
+  const plain = await h.self['agents.grant']({ subject: root, agent: AGY }), limited = await h.self['agents.grant']({ subject: root, agent: AGY, quota });
+  const ids = [plain.grant, limited.grant];
+  const r = await withHistoricFlag(t, h, ids, false);
+  assert.equal((await r.store.getAgentGrant(plain.grant)).shareQuota, false, '库里的历史旗标照读，不报错');
+  const offers = new Map((await r.host.coda.list(BRIDGE, { scope: 'local' }))[0].status.offers.map(offer => [offer.grant, offer]));
+  assert.equal(offers.get(plain.grant).shareQuota, true);
+  assert.equal(targetsOf(r.accord, F1).find(one => one.grant === plain.grant).spec.shareQuota, true);
+  const row = (await r.self['agents.list']()).grants.find(one => one.grant === plain.grant);
+  assert.equal(row.shareQuota, true);
+  assert.equal((await summaryOf(await r.open('quota-summary', { grant: plain.grant }, { caller: { delegatedFriend: { machine: F1M, rootAuthor: F1 } } }))).status, 'ok');
+  // 带 shareQuota 的编辑被拒、不动落盘行；真实编辑才清掉旧字段。
+  await assert.rejects(r.self['agents.edit']({ grant: plain.grant, shareQuota: true }), { code: 'invalid_input' });
+  assert.equal((await r.store.getAgentGrant(plain.grant)).shareQuota, false);
+  await r.self['agents.edit']({ grant: plain.grant, label: '改名' });
+  const edited = await r.store.getAgentGrant(plain.grant);
+  assert.equal(edited.shareQuota, undefined);
+  assert.equal(edited.label, '改名');
+  {
+    const kept = (await r.store.getAgentGrant(limited.grant)).quota;
+    assert.ok(kept);
+    await r.self['agents.edit']({ grant: limited.grant, label: '带额度' });
+    const after = await r.store.getAgentGrant(limited.grant);
+    assert.deepEqual([after.shareQuota, after.quota], [undefined, kept]);
+  }
+});
+
+test('a cross-machine agents.grant / agents.edit is forwarded without shareQuota, and rejected at the entrance with it, leaving the holder bridge untouched', async t => {
+  const remoteAgent = { kind: AGENT, id: REMOTE_AGENT, owner: REMOTE_OWNER, location: REMOTE_OWNER, plugin: 'coda', local: false, spec: antigravitySpec(), status: {}, version: '1' };
+  const records = [{ kind: BRIDGE, id: 'remote-bridge', owner: REMOTE_OWNER, plugin: 'friends', spec: { author: key('7') }, status: { offers: [] } }];
+  const h = await lentQuota(t, { records: [agyResource, ...records], remoteAgents: [remoteAgent] });
+  const calls = [], call = h.coda.call, root = { kind: 'rootAuthor', key: F1 };
+  h.coda.call = async (ref, operation, input) => {
+    if (ref.kind !== BRIDGE) return call(ref, operation, input);
+    calls.push([ref.id, operation, structuredClone(input)]);
+    return { grant: input.grant, subject: root, agent: REMOTE_AGENT, label: input.label ?? '' };
+  };
+  await h.self['agents.grant']({ subject: root, agent: REMOTE_AGENT, grant: REMOTE_GRANT });
+  await h.self['agents.edit']({ agent: REMOTE_AGENT, grant: REMOTE_GRANT, label: '改名' });
+  assert.deepEqual(calls, [
+    ['remote-bridge', 'grant', { subject: root, agent: REMOTE_AGENT, grant: REMOTE_GRANT }],
+    ['remote-bridge', 'edit-grant', { agent: REMOTE_AGENT, grant: REMOTE_GRANT, label: '改名' }],
+  ]);
+  for (const shareQuota of [false, true]) {
+    await assert.rejects(h.self['agents.grant']({ subject: root, agent: REMOTE_AGENT, shareQuota }), { code: 'invalid_input' });
+    await assert.rejects(h.self['agents.edit']({ agent: REMOTE_AGENT, grant: REMOTE_GRANT, label: 'x', shareQuota }), { code: 'invalid_input' });
+  }
+  assert.equal(calls.length, 2);
+});
+
+test('an old-style grant row is reused regardless of any shareQuota the caller passes', async t => {
   const h = await setup(t);
   const base = { holder: { machine: MK }, grantee: F1M, agent: PRIMARY, createdAt: 1 };
   const old = await h.store.addAgentGrant(base);
   assert.equal(old.entry.shareQuota, undefined);
-  assert.equal((await h.store.addAgentGrant({ ...base, shareQuota: false })).entry.id, old.entry.id);
-  const on = await h.store.addAgentGrant({ ...base, shareQuota: true });
-  assert.equal(on.created, true);
-  assert.notEqual(on.entry.id, old.entry.id);
-  assert.equal(on.entry.shareQuota, true);
-  assert.equal((await h.store.addAgentGrant({ ...base, shareQuota: true })).entry.id, on.entry.id);
-  assert.equal((await h.store.addAgentGrant(base)).entry.id, old.entry.id);
-  const converted = await h.store.editAgentGrant(old.entry.id, { shareQuota: true });
-  assert.deepEqual([converted.subject, converted.shareQuota, converted.grantee], [{ kind: 'machine', key: F1M }, true, undefined]);
+  for (const shareQuota of [false, true]) {
+    const again = await h.store.addAgentGrant({ ...base, shareQuota });
+    assert.equal(again.created, false);
+    assert.equal(again.entry.id, old.entry.id);
+  }
+  const edited = await h.store.editAgentGrant(old.entry.id, { shareQuota: true });
+  assert.deepEqual([edited.subject, edited.shareQuota, edited.grantee], [{ kind: 'machine', key: F1M }, undefined, undefined]);
 });
 
 test('quota-summary answers a friend machine its own grant with the redacted windows, while the lender shares them and nothing is started', async t => {
   const h = await lentQuota(t);
-  const { grant } = await legacyGrant(h, F1M, AGY, { catalog: false, label: '', shareQuota: true });
+  const { grant } = await legacyGrant(h, F1M, AGY, { catalog: false, label: '' });
   const ask = (id, machine = F1M) => h.open('quota-summary', { grant: id }, { machine });
   const response = await ask(grant), body = await summaryOf(response);
   assert.equal(response.status, 200);
@@ -1388,14 +1438,9 @@ test('quota-summary answers a friend machine its own grant with the redacted win
   await assert.rejects(h.open('quota-summary', { grant }, { caller: {} }), forbidden, '来访的不是好友');
   await assert.rejects(ask('00000000-0000-4000-8000-0100000000ff'), forbidden, '没有这份授权');
   const historic = await legacyGrant(h, F1M, AGY, { catalog: false, label: '' });
-  assert.equal((await summaryOf(await ask(historic.grant))).status, 'ok', '没写 shareQuota 的历史普通授权默认可读');
-  await h.self['agents.edit']({ grant, shareQuota: false });
-  assert.equal((await h.store.getAgentGrant(grant)).shareQuota, false);
-  await assert.rejects(ask(grant), forbidden, '显式关闭落盘后拒绝');
-  await h.self['agents.edit']({ grant, label: '改名' });
-  await assert.rejects(ask(grant), forbidden, '改名保留显式关闭');
-  await h.self['agents.edit']({ grant, shareQuota: true });
-  assert.equal((await summaryOf(await ask(grant))).status, 'ok');
+  assert.equal((await summaryOf(await ask(historic.grant))).status, 'ok', '普通授权可读');
+  await assert.rejects(h.self['agents.edit']({ grant, shareQuota: false }), { code: 'invalid_input' });
+  assert.equal((await summaryOf(await ask(grant))).status, 'ok', 'shareQuota false 被拒绝且不生效');
   const unmark = markRows(h, row => (row.id === historic.grant ? { kind: 'packet' } : {}));
   await assert.rejects(ask(historic.grant), forbidden, '红包授权不给总套餐');
   unmark();
@@ -1406,7 +1451,7 @@ test('quota-summary answers a friend machine its own grant with the redacted win
 
 test('quota-summary on an Accord the holder cannot read answers a transient error, not forbidden, so the borrower keeps its last reading', async t => {
   const h = await lentQuota(t);
-  const { grant } = await legacyGrant(h, F1M, AGY, { catalog: false, label: '', shareQuota: true });
+  const { grant } = await legacyGrant(h, F1M, AGY, { catalog: false, label: '' });
   const read = h.accord.get;
   h.accord.get = async () => { throw fail('service_unavailable', 'Accord 读失败'); };
   await assert.rejects(h.open('quota-summary', { grant }, { machine: F1M }), { code: 'service_unavailable' });
@@ -1417,7 +1462,7 @@ test('quota-summary on an Accord the holder cannot read answers a transient erro
 test('quota-summary for a root identity: a plain friend call is re-delegated on this machine, and the delegated call is checked again here', async t => {
   const h = await lentQuota(t);
   const root = { kind: 'rootAuthor', key: F1 };
-  const { grant } = await h.self['agents.grant']({ subject: root, agent: AGY, shareQuota: true });
+  const { grant } = await h.self['agents.grant']({ subject: root, agent: AGY });
   const plain = (await h.self['agents.grant']({ subject: root, agent: AGY })).grant;
   const delegated = (id, rootAuthor = F1) => h.open('quota-summary', { grant: id }, { caller: { delegatedFriend: { machine: F1M, rootAuthor } } });
 
