@@ -991,6 +991,8 @@ export function createLending(coda, { store, packets = null, transit = () => nul
         await register('mcp-local', mcpLocal);
         if (!stopped && onAccord) handles.push(onAccord(onAccordChange));
         await register('session-v2', sessions.incoming);
+        // 历史 v3 纯 grantee 单机授权升级为 v4 单机授权（范围不变）；在 ready、目录同步与额度查询之前完成。
+        await store.migrateLegacyAgentGrants();
       } catch (e) { down = e; throw e; }
       if (stopped) return;
       ready = true;

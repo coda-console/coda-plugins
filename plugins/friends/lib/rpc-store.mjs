@@ -2,6 +2,8 @@
 //   grants.json    授权表（持有方）：本机授权行是权威，撤权先落盘。授权行的 `restrict` 是授权的范围（仅限目录），没有就是整台机器。
 //                  表里有任何一行带 `restrict` 时文件的 `v` 是 2，否则是 1：旧版读到 v2 的表按「损坏」停止准入，不会把仅限目录的授权当整台机器放行。
 //                  Agent 类旧行用 `grantee` 表示受授机器（v3），新行用 `subject` 与 `label`（v4）。同一张 v4 表可保留旧行。
+//                  启动时 migrateLegacyAgentGrants 把带 UUID `agent` 的 v3 单机行升级为 v4（`subject: { kind: 'machine', key: grantee }`、`label: ''`，保持单机范围，绝不扩大为 rootAuthor），
+//                  并清掉所有 Agent 行里历史残留的 `shareQuota`；非 UUID `agent` 的极旧行保持原样（v4 行要求 UUID），只清残留的 `shareQuota`。无变化不写盘，幂等。
 //                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
 //   agent-participants.json  隔离会话的参与者映射。v2 增加经委托的参与者与授权的绑定，保留至撤权后供续接和回查时核对。
 //   inflight.json  在途与去重表（持有方）：键是 (调用方作者, 请求号)，状态只进不退，终态先落盘。
@@ -292,6 +294,24 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     grants[entry.id] = entry;
     await save('grants', grants);
     return { created: true, entry };
+  });
+  // 历史 v3 单机行升级为 v4 并清残留的 shareQuota；只在确有变化时写盘。给升级了的行数。
+  const migrateLegacyAgentGrants = () => serial(async () => {
+    const grants = await load('grants');
+    let changed = 0;
+    for (const [id, row] of Object.entries(grants)) {
+      if (!isAgentRow(row)) continue;
+      const { grantee, shareQuota: legacyShare, ...rest } = row;
+      if (row.subject === undefined && isAuthor(grantee) && isUuid(row.agent)) {
+        grants[id] = { ...rest, subject: { kind: 'machine', key: grantee }, label: '' };
+        changed++;
+      } else if (legacyShare !== undefined) {
+        grants[id] = row.subject === undefined ? { ...rest, grantee } : rest;
+        changed++;
+      }
+    }
+    if (changed) await save('grants', grants);
+    return changed;
   });
   const editAgentGrant = (id, { label, quota }) => serial(async () => {
     const grants = await load('grants'), row = grants[id];
@@ -699,7 +719,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     bindAgentParticipant, checkAgentParticipant, listAgentParticipants, removeAgentParticipant,
     listAgentGrants: () => serial(async () => Object.values(await load('grants')).filter(isAgentRow)),
     getAgentGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return isAgentRow(entry) ? entry : null; }),
-    addAgentGrant, revokeAgentGrant, editAgentGrant, agentExecutionGrant,
+    addAgentGrant, revokeAgentGrant, editAgentGrant, migrateLegacyAgentGrants, agentExecutionGrant,
     admit, get, cancel, markSubmitted, finish, markLogged, markSigned, markRetracted, purge, quota, readClock, writeClock,
     listInflight: () => serial(async () => Object.values(await load('inflight'))),
     listOutgoing: () => serial(async () => Object.values(await load('outgoing'))),

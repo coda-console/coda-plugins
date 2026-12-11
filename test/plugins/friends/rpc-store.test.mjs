@@ -1070,3 +1070,60 @@ test('grants.json goes to v3 once it holds an agent row, so older versions read 
     await assert.rejects(createRpcStore(dir).listGrants(), error => isCorrupt(error), why);
   }
 });
+
+test('migrateLegacyAgentGrants upgrades v3 grantee agent rows to v4 single-machine rows, drops stale shareQuota, protects non-UUID agents, is idempotent and never widens the scope', async t => {
+  const { dir, rpc } = await setup(t);
+  const UUID_A = '00000000-0000-4000-8000-0000000000a1', UUID_B = '00000000-0000-4000-8000-0000000000a2';
+  const live = { id: 'live', type: 'agent', holder: { machine: A }, grantee: C, agent: UUID_A, createdAt: START, friendMcp: true };
+  const revoked = { id: 'gone', type: 'agent', holder: { machine: A }, grantee: B, agent: UUID_A, createdAt: START, revokedAt: START + 5, shareQuota: false };
+  const flagged = { id: 'flag', type: 'agent', holder: { machine: A }, grantee: B, agent: UUID_B, createdAt: START, shareQuota: true };
+  const old = { id: 'old', type: 'agent', holder: { machine: A }, grantee: C, agent: 'agent-claude', createdAt: START, shareQuota: false };
+  const oldPlain = { id: 'oldp', type: 'agent', holder: { machine: A }, grantee: B, agent: 'agent-claude', createdAt: START };
+  const v4 = { id: 'v4', type: 'agent', holder: { machine: A }, subject: { kind: 'rootAuthor', key: C }, label: 'x', agent: UUID_B, createdAt: START, shareQuota: false };
+  await mkdir(rpc, { recursive: true });
+  const rows = { live, gone: revoked, flag: flagged, old, oldp: oldPlain, v4 };
+  await writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 4, grants: rows }));
+  const store = createRpcStore(dir);
+  assert.equal((await store.listAgentGrants()).length, 6, 'v3 file reads fine before migration');
+  assert.equal(await store.migrateLegacyAgentGrants(), 5);
+  const file = await grantsFile(dir), at = id => file.grants[id];
+  assert.equal(file.v, 4);
+  const { grantee: g1, ...liveRest } = live, { grantee: g2, shareQuota: s2, ...goneRest } = revoked, { grantee: g3, shareQuota: s3, ...flagRest } = flagged;
+  assert.deepEqual(at('live'), { ...liveRest, subject: { kind: 'machine', key: C }, label: '' });
+  assert.deepEqual(at('gone'), { ...goneRest, subject: { kind: 'machine', key: B }, label: '' });
+  assert.deepEqual(at('flag'), { ...flagRest, subject: { kind: 'machine', key: B }, label: '' });
+  assert.deepEqual(at('old'), { id: 'old', type: 'agent', holder: { machine: A }, grantee: C, agent: 'agent-claude', createdAt: START }, '非 UUID 行不改写结构，只清旗标');
+  assert.deepEqual(at('oldp'), oldPlain);
+  assert.equal(at('v4').shareQuota, undefined);
+  assert.equal(at('v4').subject.kind, 'rootAuthor');
+  assert.ok(Object.values(file.grants).every(row => row.subject?.kind !== 'rootAuthor' || row.id === 'v4'), '绝不扩大为 rootAuthor');
+  // 幂等：再来一次不改动、不写盘。
+  const written = await readRaw(dir, 'grants.json');
+  assert.equal(await createRpcStore(dir).migrateLegacyAgentGrants(), 0);
+  assert.equal(await readRaw(dir, 'grants.json'), written);
+});
+
+test('migrateLegacyAgentGrants writes nothing for an empty or exec-only table', async t => {
+  const { dir, store } = await setup(t);
+  assert.equal(await store.migrateLegacyAgentGrants(), 0);
+  await assert.rejects(readRaw(dir, 'grants.json'), { code: 'ENOENT' });
+});
+
+test('a pure v3 grants file is upgraded to v4 by the migration, then left alone: second call returns 0 and the file is unchanged', async t => {
+  const { dir, rpc } = await setup(t);
+  const agent = '00000000-0000-4000-8000-0000000000a1';
+  const grants = { one: { id: 'one', type: 'agent', holder: { machine: A }, grantee: C, agent, createdAt: START },
+    two: { id: 'two', type: 'agent', holder: { machine: A }, grantee: B, agent, createdAt: START, revokedAt: START + 1, shareQuota: false } };
+  await mkdir(rpc, { recursive: true });
+  await writeFile(join(rpc, 'grants.json'), JSON.stringify({ v: 3, grants }));
+  assert.equal((await grantsFile(dir)).v, 3);
+  const store = createRpcStore(dir);
+  assert.equal(await store.migrateLegacyAgentGrants(), 2);
+  const after = await grantsFile(dir);
+  assert.equal(after.v, 4);
+  assert.deepEqual(after.grants.one.subject, { kind: 'machine', key: C });
+  assert.equal(after.grants.two.revokedAt, START + 1);
+  const written = await readRaw(dir, 'grants.json');
+  assert.equal(await store.migrateLegacyAgentGrants(), 0);
+  assert.equal(await readRaw(dir, 'grants.json'), written);
+});
