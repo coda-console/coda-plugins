@@ -1580,3 +1580,73 @@ test('a historic v3 grantee-only grant is upgraded at start to a v4 machine gran
   assert.equal((await again.store.getAgentGrant(v3.id)).label, '旧机器');
   assert.notEqual((await again.store.getAgentGrant(v3.id)).revokedAt, undefined);
 });
+
+// 借入侧网关：只看 `kinds` 里那几种目录（只读 v1 的旧端、或 v2 + v1 的新端）。
+function borrowerOf(t, records, kinds) {
+  const SCOPE = 'coda-tailnet/https://controlplane.tailscale.com';
+  const gateway = createAgentGateway({ get: async () => ({ spec: { author: F1M }, status: { certificate: null,
+      friends: [{ node: 'node:f', mode: 'node', scope: SCOPE, author: MK, bound: true, machine: MK, certified: false }] } }),
+    put: async () => ({ id: 'gw', owner: 'o' }), handle: async () => ({ dispose() {} }), protocols: { register: () => ({ dispose() {} }) },
+    error: (code, message) => Object.assign(new Error(message), { code }) },
+  { pages: async ({ kind }) => ({ records: kinds.includes(kind) ? records.filter(one => one.kind === kind && one.audience[0] === F1M).map(one => ({ ...one, local: false })) : [] }),
+    pollMs: 1000, log: () => {}, timers: { setInterval: () => 1, clearInterval() {} } });
+  t.after(() => gateway.stop());
+  return gateway;
+}
+
+test('after the upgrade a runtime-result recheck of a pre-upgrade direct execution passes without writing a binding, and execution-grant honours its authorization id; every unbound or foreign case stays refused', async t => {
+  const h = await lentQuota(t);
+  const mine = { holder: { machine: MK }, agent: AGY, createdAt: 0 };
+  const v3 = (await h.store.addAgentGrant({ ...mine, grantee: F1M })).entry, v3Gone = (await h.store.addAgentGrant({ ...mine, grantee: F3M })).entry;
+  await h.store.revokeAgentGrant(v3Gone.id, 5);
+  h.lending.stop();
+  const r = await lentQuota(t, { dir: h.dir });
+  const PRE = '88888888-8888-4888-8888-888888888888', OTHER = '99999999-9999-4999-8999-999999999999';
+  const route = (grant, { machine = F1M, rootAuthor, participant = PRE, stream = 'runtime-result' } = {}) => r.lending.gatewayRoute({ stream,
+    caller: { friend: { machine, ...(rootAuthor ? { rootAuthor } : {}) } }, input: { target: targetId(MK, `${grant}\0${FORGED}`), participant, executionId: 'e1' } });
+  const participantsFile = join(r.dir, 'rpc', 'agent-participants.json');
+  const bindings = async () => Object.keys(JSON.parse(await readFile(participantsFile, 'utf8').catch(() => '{"entries":{}}')).entries);
+  const exec = more => r.host.call({ kind: BRIDGE, id: r.bridge.id }, 'execution-grant', { target: FORGED, participant: PRE, authorizationId: null, ...more },
+    { caller: { machine: TEST_OWNER, plugin: 'antigravity' } });
+
+  assert.equal((await route(v3.id))?.runtime.id, FORGED, '无绑定的 runtime-result 回查通过');
+  assert.deepEqual(await bindings(), [], '只读回查不写绑定');
+  assert.equal((await exec({ authorizationId: v3.id }))?.id, v3.id, '带原授权号的执行授权放行');
+  assert.equal(await exec({ authorizationId: null }), null, '新开轮（无授权号、无 legacyMachine）不放行');
+  assert.equal(await exec({ authorizationId: v3Gone.id }), null, '已撤单机授权不放行');
+  assert.equal(await route(v3.id, { machine: F2M }), null, '错机器');
+  assert.equal(await route(v3.id, { stream: 'runtime-out' }) !== null, true, '开流照常绑定');
+  assert.equal((await bindings()).length, 1);
+  // 未绑定的根身份授权：既不过回查，也不过执行授权。
+  const root = await r.self['agents.grant']({ subject: { kind: 'rootAuthor', key: F1 }, agent: AGY });
+  assert.equal(await route(root.grant, { rootAuthor: F1, participant: OTHER }), null);
+  assert.equal(await exec({ participant: OTHER, authorizationId: root.grant }), null);
+  // 绑在另一份授权上的参与者，不能回查别的授权。
+  const second = (await r.store.addAgentGrant({ ...mine, subject: { kind: 'machine', key: F1M }, label: '' })).entry;
+  assert.notEqual(await route(second.id, { participant: OTHER, stream: 'runtime-out' }), null);
+  assert.equal(await route(v3.id, { participant: OTHER }), null);
+});
+
+test('the v1 catalog of a pre-upgrade machine grant keeps the same isolated target before and after the upgrade, so a v1-only borrower resolves the same target and a v2+v1 borrower lists it once with shareQuota', async t => {
+  const h = await lentQuota(t);
+  const { entry: v3 } = await h.store.addAgentGrant({ holder: { machine: MK }, agent: AGY, createdAt: 0, grantee: F1M });
+  h.tick();
+  const v1Of = accord => accord.records.find(record => record.kind === KIND_AGENTS && record.audience[0] === F1M);
+  await until(() => v1Of(h.accord)?.body.agents.some(one => one.grant === v3.id), '升级前的 v1 目录');
+  assert.equal(v1Of(h.accord).body.agents[0].spec.isolatedRuntime.target, FORGED);
+  const before = borrowerOf(t, h.accord.records, [KIND_AGENTS]);
+  await before.start();
+  const beforeIds = before.targets().map(one => one.targetId);
+  assert.deepEqual(beforeIds, [targetId(MK, `${v3.id}\0${FORGED}`)]);
+  h.lending.stop();
+
+  const r = await lentQuota(t, { dir: h.dir });
+  await until(() => targetsOf(r.accord, F1M).some(one => one.grant === v3.id) && v1Of(r.accord)?.body.agents.some(one => one.grant === v3.id), '升级后的 v1 与 v2 目录');
+  assert.equal(v1Of(r.accord).body.agents.find(one => one.grant === v3.id).spec.isolatedRuntime.target, FORGED, '升级后 v1 仍带原隔离目标');
+  const after = borrowerOf(t, r.accord.records, [KIND_AGENTS]);
+  await after.start();
+  assert.deepEqual(after.targets().map(one => one.targetId), beforeIds, '只读 v1 的旧端解析出同一目标');
+  const both = borrowerOf(t, r.accord.records, [KIND_AGENT_TARGETS, KIND_AGENTS]);
+  await both.start();
+  assert.deepEqual(both.targets().map(one => [one.targetId, one.shareQuota]), [[beforeIds[0], true]], 'v2 优先、按目标去重');
+});

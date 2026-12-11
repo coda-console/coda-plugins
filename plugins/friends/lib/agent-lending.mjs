@@ -177,9 +177,8 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       const delegated = provider?.spec.nativeAgent === record.id;
       const offer = provider && { v: 1, target: provider.id, ...runtimeSpec(provider, record) };
       if (!codex && subject.kind === 'machine' && !row.quota) {
-        // 无原生绑定的旧运行时保留原有转发；新原生目标仅经已授权的 v2 网关入口。
-        const isolatedRuntime = offer && (!delegated || !row.subject) ? offer : undefined;
-        legacy.push({ grant: row.id, spec: { ...spec, ...(isolatedRuntime ? { isolatedRuntime } : {}) } });
+        // 旧单机授权的 v1 目录始终带原隔离目标，只读 v1 的旧借入端升级前后解析出同一目标；支持 v2 的借入端以 v2 为准。
+        legacy.push({ grant: row.id, spec: { ...spec, ...(offer ? { isolatedRuntime: offer } : {}) } });
       }
       if (row.subject) agents.push({ grant: row.id, agent: row.agent, label: row.label,
         spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer } : {}),
@@ -913,7 +912,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     if (local) {
       if (search.participant && !await store.checkAgentParticipant({
         grant: local.grant, target: local.runtime, participant: search.participant, caller,
-        create: stream === 'runtime-out' && !renew,
+        create: stream === 'runtime-out' && !renew, allowUnbound: stream === 'runtime-result',
       })) return null;
       return { runtime: { id: local.runtime }, delegate: owner, search };
     }

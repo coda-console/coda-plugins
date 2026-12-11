@@ -348,7 +348,8 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   });
   // Core 校验的凭证固定原 participant UUID。保留它的授权归属，以免经另一份授予续接或回查。
   // 首次连接选定隔离目录的身份，后续同根连接复用，包含升级前以好友机器钥匙定位的目录。
-  const checkAgentParticipant = ({ grant, target, participant, caller, create }) => serial(async () => {
+  // `allowUnbound`：只读回查（runtime-result）时，单机授权的参与者还没有委托绑定（升级前直连执行）也算续接，不写映射。
+  const checkAgentParticipant = ({ grant, target, participant, caller, create, allowUnbound = false }) => serial(async () => {
     const row = (await load('grants'))[grant] ?? extraAgentGrant(grant);
     if (!isAgentRow(row) || row.revokedAt !== undefined || !matchesAgentSubject(row, caller)) return false;
     const entries = await load('participants'), entry = { grant, target, participant, delegated: true }, key = participantKey(entry);
@@ -357,6 +358,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       entries[key] = { ...entry, isolation: { machine, ...(rootAuthor ? { rootAuthor } : {}) } };
       await save('participants', entries);
     }
+    if (!entries[key] && allowUnbound && agentSubject(row).kind === 'machine') return true;
     return entries[key]?.grant === grant;
   });
   const agentExecutionGrant = ({ target, participant, authorizationId, agent, holder, legacyMachine }) => serial(async () => {
@@ -369,7 +371,11 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       return valid(row) && (authorizationId === null || authorizationId === row.id) ? { row, isolation: bound.isolation } : null;
     }
     // 旧定向目录直达运行时，没有参与者映射。只用未设额度的机器授权开新轮；已有执行复查原授权。
-    if (!legacyMachine) return null;
+    if (!legacyMachine) {
+      // 升级前直连执行的回查：Core 带着原执行的授权号，只放行仍有效的单机授权；authorizationId 为空（新开轮）绝不放行。
+      const row = authorizationId === null ? null : grants[authorizationId];
+      return valid(row) && row.kind !== 'packet' && agentSubject(row).kind === 'machine' ? { row } : null;
+    }
     const candidates = (authorizationId === null ? Object.values(grants) : [grants[authorizationId]])
       .filter(row => valid(row) && (authorizationId !== null || !row.quota)
         && agentSubject(row).kind === 'machine' && agentSubject(row).key === legacyMachine);
