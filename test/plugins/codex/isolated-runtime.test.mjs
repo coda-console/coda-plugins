@@ -134,7 +134,7 @@ test('the borrow launcher preserves the Node adapter environment allowlist', asy
   const directory = await mkdtemp(join(tmpdir(), 'coda-codex-borrow-launch-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const host = Object.fromEntries(['HOME', 'CODEX_HOME', 'OPENAI_API_KEY', 'CODA_PLUGIN_STATE', 'CODA_PLUGIN_SETTINGS',
-    'CODA_MODEL_PROVIDERS', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']
+    'CODA_MODEL_PROVIDERS', 'CODA_MCP_DISCOVERY_TIMEOUT_MS', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']
     .map(name => [name, 'test-' + name]));
   const unrelated = { CODA_TOKEN: 'test-token', CODEX_API_KEY: 'test-codex-key', NODE_OPTIONS: 'test-node-options' };
   const original = Object.fromEntries(Object.keys({ ...host, ...unrelated }).map(name => [name, process.env[name]]));
@@ -264,6 +264,8 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
             CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['first', 'second'],
               ...login === 'managed' && { 'codex.accountHosting': 'remote' } }),
             CODA_MODEL_PROVIDERS: JSON.stringify(providers),
+            // What the launcher passes on of the host's environment (adapterEnv).
+            ...options.env.CODA_MCP_DISCOVERY_TIMEOUT_MS && { CODA_MCP_DISCOVERY_TIMEOUT_MS: options.env.CODA_MCP_DISCOVERY_TIMEOUT_MS },
           } });
         child.exited = new Promise(resolve => child.once('close', resolve));
         children.push(child);
@@ -1148,5 +1150,39 @@ test('a thread the native CLI resumes is refused as service_unavailable, as one 
   down = true;
   const { error, result } = await reply('session/resume', { ...session, sessionId });
   assert.equal(result, undefined);
+  assert.deepEqual(error.data, unavailableData);
+});
+
+test('a historical session load whose discovery deadline cuts a page short while the router tries it again is still refused as service_unavailable', { timeout: 20_000 }, async t => {
+  // The router would try the page for far longer than the discovery's whole deadline, which the adapter is given from the host's environment.
+  retryBudget(t, 30_000);
+  const before = process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS;
+  process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS = '2500';
+  t.after(() => {
+    if (before === undefined) delete process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS;
+    else process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS = before;
+  });
+  // The page tried again is held until the test ends: only the discovery's deadline ends its tries.
+  const held = Promise.withResolvers();
+  t.after(() => held.resolve(unavailable(503)));
+  let down = false, pages = 0, latched = false;
+  const { send, reply, session, sessionId, restart, mcp } = await nativeSession(t, { legacy: true,
+    fault: (_server, method, _count, id) => {
+      if (!down || method !== 'tools/list') return;
+      // The first list (the first page) comes at once with a next page; the second (that page) fails for a moment; the third (the router
+      // trying that page again) is held.
+      pages++;
+      if (pages === 1) return { status: 200, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, result: { tools: mcp.tools, nextCursor: 'tail' } }) };
+      if (pages === 2) return unavailable(503);
+      latched = true;
+      return held.promise;
+    } });
+  await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Write a historical transcript' }] });
+  await restart();
+  down = true;
+  const { error, result } = await reply('session/load', { ...session, sessionId });
+  assert.equal(result, undefined);
+  assert.equal(latched, true);
   assert.deepEqual(error.data, unavailableData);
 });

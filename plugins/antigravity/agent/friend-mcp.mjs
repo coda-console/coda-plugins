@@ -167,14 +167,16 @@ async function deliver(message, result) {
   // changes nothing of what was written.
   if (await emit(result) && message.method === 'tools/list' && !result.error && Array.isArray(result.result?.tools)) {
     for (const tool of result.result.tools) paging.given.add(tool.name);
-    await tell(result.result.tools);
+    // The list is whole only on a page with no next cursor: one before it is not its end, however many tools it has.
+    const cursor = result.result.nextCursor;
+    await tell(result.result.tools, !(typeof cursor === 'string' && cursor.length > 0));
   }
 }
 
-async function tell(tools) {
+async function tell(tools, done) {
   try {
     const reply = await fetch(url, { method: 'PUT', headers: { 'content-type': 'application/json' }, redirect: 'error',
-      body: JSON.stringify({ delivered: tools.map(tool => tool.name) }), signal: AbortSignal.timeout(BUDGET) });
+      body: JSON.stringify({ delivered: tools.map(tool => tool.name), done }), signal: AbortSignal.timeout(BUDGET) });
     await reply.body?.cancel();
   } catch { /* not told */ }
 }

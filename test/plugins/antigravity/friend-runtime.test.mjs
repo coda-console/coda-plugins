@@ -393,7 +393,7 @@ test('a `coda` tool list that keeps failing is a passing unavailability, with no
     if (server === 'coda' && message.method === 'tools/list') { lists++; return { status: 502, headers: {}, body: '' }; }
   } });
   await assert.rejects(call(1, 'initialize', codaOffered),
-    error => error.rpcCode === -32602 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
+    error => error.rpcCode === -32603 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
   assert.ok(lists > 1);
   assert.deepEqual(launched, []);
   await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), { message: 'Antigravity 尚未初始化' });
@@ -516,7 +516,7 @@ for (const [title, fault] of [
   const call = await coreBackend(t, toolNames, { readyMs: 700, mcp: coda });
   await call(1, 'initialize', codaOffered);
   await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }),
-    error => error.rpcCode === -32602 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none' && /未就绪/.test(error.message));
+    error => error.rpcCode === -32603 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none' && /未就绪/.test(error.message));
   // No answer of the opening came out, and the link takes no more: agy was never given a prompt.
   await assert.rejects(prompted(call, { result: { sessionId: '11111111-1111-4111-8111-111111111111' } }), { message: 'Antigravity 会话不匹配' });
   assert.deepEqual(await call.methods(), ['initialize', 'session/new']);
@@ -543,7 +543,7 @@ for (const [title, wrong] of [
   const call = await coreBackend(t, toolNames, { readyMs: 700, mcp: coda });
   await call(1, 'initialize', codaOffered);
   await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }),
-    error => error.rpcCode === -32602 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
+    error => error.rpcCode === -32603 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
   assert.deepEqual(await call.methods(), ['initialize', 'session/new']);
 });
 
@@ -570,18 +570,64 @@ test('what the controller answers the shim is not what is listed to agy: only th
   assert.equal((await listed.json()).result.tools.length, toolNames.length);
   await delay(400);
   assert.equal(answered, false, 'the controller answered a list, but the shim has written none');
-  assert.equal((await send('PUT', { delivered: toolNames.slice(0, 2) })).status, 204);
+  assert.equal((await send('PUT', { delivered: toolNames.slice(0, 2), done: false })).status, 204);
   await delay(400);
   assert.equal(answered, false, 'not all the tools');
-  await send('PUT', { delivered: toolNames.slice(2) });
+  await send('PUT', { delivered: toolNames.slice(2), done: false });
+  await delay(400);
+  assert.equal(answered, false, 'all the tools, but the list has a page still to come');
+  await send('PUT', { delivered: [], done: true });
   assert.equal((await opening).error, undefined);
+});
+
+// A `coda` list whose first page has all its tools and a next cursor, and whose last page, empty, agy asks for and waits on: the opening
+// waits for that page to be written to agy, and fails as a passing unavailability if it never is within the budget.
+function tailed(held) {
+  return source('coda', ['workflow_task'], async (method, count, signal, message) => {
+    if (method !== 'tools/list') return;
+    if (message.params?.cursor !== 'tail') return mcpAnswer(message, { ...codaTools, nextCursor: 'tail' });
+    // The lender's discovery asks the two pages first; agy's last page is the second time the tail is asked.
+    if (count > 2) await Promise.race([held.promise, hang(signal)]);
+    return mcpAnswer(message, { tools: [] });
+  });
+}
+
+test('an opening is not answered while the last page of a named source, with no tool of its own, is still to be written to agy', async t => {
+  const held = Promise.withResolvers();
+  t.after(() => held.resolve());
+  const coda = tailed(held);
+  const call = await coreBackend(t, toolNames, { readyMs: 5000, mcp: coda });
+  assert.equal((await call(1, 'initialize', codaOffered)).error, undefined);
+  let answered = false;
+  const opening = call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }).then(value => { answered = true; return value; });
+  for (let n = 0; n < 100 && coda.asked['tools/list'] < 4; n++) await delay(20);
+  assert.equal(coda.asked['tools/list'], 4, 'agy asked for the last page');
+  await delay(500);
+  assert.equal(answered, false, 'the first page had every tool, but the list was not over');
+  held.resolve();
+  const session = await opening;
+  assert.equal(session.error, undefined);
+  assert.deepEqual(session.result._meta.coda.friendMcpNames, ['coda']);
+  const prompt = await prompted(call, session);
+  assert.equal(prompt.error, undefined);
+  assert.equal(prompt.result._meta.early.coda, true);
+});
+
+test('an opening whose named source never has its last page written to agy is refused as a passing unavailability', async t => {
+  const held = Promise.withResolvers();
+  t.after(() => held.resolve());
+  const call = await coreBackend(t, toolNames, { readyMs: 700, mcp: tailed(held) });
+  await call(1, 'initialize', codaOffered);
+  await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }),
+    error => error.rpcCode === -32603 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none' && /未就绪/.test(error.message));
+  assert.deepEqual(await call.methods(), ['initialize', 'session/new']);
 });
 
 test('an opening that failed for its tools is let go: the next opening of the link is not held off by it, and what agy says of the first is dropped', async t => {
   const coda = source('coda', ['workflow_task'], (method, count) => method === 'tools/list' && count > 1 ? unavailable(503) : undefined);
   const call = await coreBackend(t, toolNames, { readyMs: 300, mcp: coda, agentEnv: { SHIM_OPEN_LATE: JSON.stringify({ delay: 1200, error: { code: -32000, message: 'late' } }) } });
   await call(1, 'initialize', codaOffered);
-  const unready = error => error.rpcCode === -32602 && error.failure?.code === 'service_unavailable';
+  const unready = error => error.rpcCode === -32603 && error.failure?.code === 'service_unavailable';
   await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), unready);
   // The first has no answer of agy yet, but it is no longer open: this is refused for its tools too, not as a second opening at once.
   await assert.rejects(call(3, 'session/new', { cwd: '/no-project', mcpServers: [] }), unready);
@@ -656,7 +702,7 @@ for (const [title, list] of [
   const call = await coreBackend(t, toolNames, { spawnAgent: () => launched.push(true),
     mcp: (server, message) => server === 'coda' && message.method === 'tools/list' ? list(message) : undefined });
   await assert.rejects(call(1, 'initialize', codaOffered),
-    error => error.rpcCode === -32602 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
+    error => error.rpcCode === -32603 && error.failure.code === 'service_unavailable' && error.failure.effects === 'none');
   assert.deepEqual(launched, []);
 });
 

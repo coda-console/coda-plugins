@@ -99,10 +99,11 @@ export function deactivate() {
   return close?.();
 }
 
-// `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with.
+// `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with, as an internal error (-32603):
+// a service not available is no invalid parameter.
 // Every service of the session is listed to agy within `readyMs` of its opening, or the opening fails as a passing unavailability.
 export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
-  fail = (code, message) => Object.assign(new Error(message), { failure: { code, effects: 'none' } }) }) {
+  fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
   const run = { core, catalog, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.turns = turnState(run);
@@ -450,11 +451,13 @@ async function listTools(server, forward, signal) {
 }
 
 // Serves agy's stdio shims of the workspace (at the root) and of each named source (under its name): a POST is a request of agy to the
-// controller; a PUT is the shim telling the tool names it has written to agy of a `tools/list` (friend-mcp.mjs). Those, and not what the
-// controller answered, are the tools listed to agy: the run's tools are listed once every service has had all its tools so delivered.
+// controller; a PUT is the shim telling the tool names it has written to agy of a `tools/list` page, and whether that page ended the list
+// (friend-mcp.mjs). Those, and not what the controller answered, are the tools listed to agy: the run's tools are listed once every
+// service has had all its tools so delivered and its list so written to its last page.
 async function loopback(run, forward) {
   const path = '/' + randomUUID();
-  const delivered = new Map();
+  // The tool names each service's shim has written to agy, and the services whose last page so written was the end of their list.
+  const delivered = new Map(), finished = new Set();
   const server = createServer(async (request, response) => {
     const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
     if (!['POST', 'PUT'].includes(request.method) || !(request.url === path || run.mcpNames.includes(name))) return response.writeHead(404).end();
@@ -470,10 +473,14 @@ async function loopback(run, forward) {
       }
       const body = Buffer.concat(parts).toString('utf8');
       if (request.method === 'PUT') {
-        const seen = delivered.get(name ?? 'workspace') ?? new Set();
-        delivered.set(name ?? 'workspace', seen);
-        for (const tool of JSON.parse(body).delivered) seen.add(tool);
-        if (required(run).every(([service, tools]) => tools.every(tool => delivered.get(service)?.has(tool)))) run.toolListSent.resolve();
+        const service = name ?? 'workspace', told = JSON.parse(body);
+        const seen = delivered.get(service) ?? new Set();
+        delivered.set(service, seen);
+        for (const tool of told.delivered) seen.add(tool);
+        if (told.done === true) finished.add(service);
+        else if (told.done === false) finished.delete(service);
+        if (required(run).every(([service, tools]) => finished.has(service) && tools.every(tool => delivered.get(service)?.has(tool))))
+          run.toolListSent.resolve();
         return response.writeHead(204).end();
       }
       const command = JSON.parse(body);

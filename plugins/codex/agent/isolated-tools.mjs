@@ -59,11 +59,14 @@ async function listTools(server, send, signal) {
 
 // A request to a server's route that fails for a while (the link, or an HTTP status the router answers while the server is not up) says
 // which server it was for in `unavailable`: that, and only that, is what the adapter takes the opening to have failed for
-// (sealed-adapter.mjs). What the server itself answers, as a JSON-RPC error in a 200, is not it (`rpcError`).
-async function routerFetch(url, operation, options, server) {
+// (sealed-adapter.mjs). What the server itself answers, as a JSON-RPC error in a 200, is not it (`rpcError`); nor is a cancellation, but
+// the discovery's deadline (a `TimeoutError`) cutting a request of the `discovery` to a server's route off is that server not up in time.
+async function routerFetch(url, operation, options, server, discovery = false) {
   let response;
   try { response = await fetch(url, options); }
   catch (error) {
+    if (discovery && server && options.signal.aborted && options.signal.reason?.name === 'TimeoutError')
+      throw Object.assign(new Error(`反向 MCP 发现超时（${operation}）`, { cause: options.signal.reason }), { unavailable: { server } });
     options.signal.throwIfAborted();
     throw Object.assign(new Error(`反向 MCP HTTP 传输失败（${operation}）：${error.cause?.code ?? error.message}`), server && { unavailable: { server } });
   }
@@ -86,7 +89,7 @@ export function reverseTools(root, router) {
       const id = method === 'notifications/initialized' ? undefined : randomUUID();
       const operation = `${server} ${method}`;
       const response = await routerFetch(url, operation, { method: 'POST', headers, signal,
-        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) }, server);
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) }, server, method !== 'tools/call');
       if (response.status === 202 && id === undefined) return;
       const message = await routerJson(response, operation, signal);
       if (message.id === id && message.error) throw rpcError(server, method, message.error);
@@ -277,6 +280,10 @@ export function stdioTools(root) {
   };
 }
 
+// One deadline holds the discovery of every server and page: `CODA_MCP_DISCOVERY_TIMEOUT_MS` (ms), where set, instead of 10 seconds.
+const discoveryMs = Number.parseInt(process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS ?? '', 10);
+const DISCOVERY_TIMEOUT = discoveryMs > 0 ? discoveryMs : 10_000;
+
 // The schemas of `servers` (`signal`, and whether the thread is `restored` → [{ server, tools }]) as one namespace a server, given
 // on a thread's start and checked against what was given on its resume; and the calls Codex makes of them, sent on to their
 // server. A thread's calls take effect as it opens, unless `defer` (told whether it is `restored` too) takes their commit to make later.
@@ -286,7 +293,7 @@ export function dynamicTools(root, servers, defer = () => false) {
   const manifest = id => join(manifests, id + '.json');
 
   async function prepare(restored) {
-    const signal = AbortSignal.timeout(10_000);
+    const signal = AbortSignal.timeout(DISCOVERY_TIMEOUT);
     const calls = new Map(), specs = [];
     for (const { server, tools } of await servers(signal, restored)) {
       if (!tools.length) continue;

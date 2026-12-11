@@ -16,12 +16,13 @@ const down = status => ({ status, headers: {}, body: '' });
 // stops in the middle of the body): `count` is how many times that method has come. `seen` lists what the loopback was sent, as `{ method, headers }`;
 // `told` the tool names the shim says it has written out (a PUT of the shim, which the loopback answers by itself, or never once `hold`).
 async function shim(t, handle, env = {}, allowed = ['allowed_tool']) {
-  const seen = [], counts = {}, told = [];
+  const seen = [], counts = {}, told = [], done = [];
   let held = false;
   const loopback = createServer(async (request, response) => {
     const message = JSON.parse(await new Response(request).text());
     if (request.method === 'PUT') {
       told.push(message.delivered);
+      done.push(message.done);
       if (!held) response.writeHead(204).end();
       return;
     }
@@ -40,7 +41,7 @@ async function shim(t, handle, env = {}, allowed = ['allowed_tool']) {
   t.after(() => { child.kill('SIGKILL'); loopback.closeAllConnections(); loopback.close(); });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
-  return { seen, send, next: async () => JSON.parse((await lines.next()).value), counts, told, child, hold: () => { held = true; } };
+  return { seen, send, next: async () => JSON.parse((await lines.next()).value), counts, told, done, child, hold: () => { held = true; } };
 }
 const start = { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'agy', version: '1' } };
 const toolList = message => answer(message, { tools: [{ name: 'allowed_tool' }, { name: 'other_tool' }] });
@@ -424,4 +425,25 @@ test('a later page asked again in a new session is answered within its budget, h
   link.hold();
   link.send({ id: 3, method: 'tools/list', params: { cursor: 's1:2' } });
   assert.deepEqual(await link.next(), { jsonrpc: '2.0', id: 3, result: { tools: [{ name: 'second_tool' }] } });
+});
+
+test('the shim tells the loopback whether each page it wrote ended the list: not one with a next cursor, though it has every tool', async t => {
+  const paged = message => message.params?.cursor === undefined
+    ? answer(message, { tools: [{ name: 'allowed_tool' }], nextCursor: 'tail' })
+    : answer(message, { tools: [] });
+  const link = await shim(t, strict(() => undefined, paged));
+  handshaken(link);
+  await link.next();
+  assert.deepEqual(await link.next(), { jsonrpc: '2.0', id: 2, result: { tools: [{ name: 'allowed_tool' }], nextCursor: 'tail' } });
+  for (let n = 0; n < 50 && !link.told.length; n++) await delay(20);
+  assert.deepEqual([link.told, link.done], [[['allowed_tool']], [false]]);
+  link.send({ id: 3, method: 'tools/list', params: { cursor: 'tail' } });
+  assert.deepEqual(await link.next(), { jsonrpc: '2.0', id: 3, result: { tools: [] } });
+  for (let n = 0; n < 50 && link.told.length < 2; n++) await delay(20);
+  assert.deepEqual([link.told, link.done], [[['allowed_tool'], []], [false, true]]);
+  // A list agy asks again from its first page is not over until its last page again.
+  link.send({ id: 4, method: 'tools/list' });
+  assert.equal((await link.next()).result.nextCursor, 'tail');
+  for (let n = 0; n < 50 && link.told.length < 3; n++) await delay(20);
+  assert.deepEqual(link.done, [false, true, false]);
 });

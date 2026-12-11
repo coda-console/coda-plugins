@@ -168,6 +168,14 @@ export async function openIsolated({ directory, signal, stop, forward, idle }, s
   const input = new TransformStream(), output = new TransformStream();
   const writer = input.writable.getWriter(), reader = output.readable.getReader(), pending = new Set();
   const done = Promise.withResolvers();
+  // The session ended by itself (`ending`, its error) while requests were in flight: the link is stopped once their answers (a
+  // refusal, as the session says why it ended) have been given out, or after a second if they never are.
+  let ending, grace;
+  const ended = error => {
+    if (!pending.size || signal.aborted) return stop.abort(error);
+    ending = { error };
+    grace = setTimeout(() => stop.abort(error), 1000).unref();
+  };
   const router = await loopback(name => session.borrowed.names?.includes(name), async ({ server, ...request }, callSignal) =>
     Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)),
   () => session.advanceIsolated());
@@ -176,9 +184,10 @@ export async function openIsolated({ directory, signal, stop, forward, idle }, s
       signal,
       settled: () => idle() && pending.size === 0 && router.idle(),
       suspend: router.suspend, resume: router.resume,
-    } }, onEnded: error => stop.abort(error) });
+    } }, onEnded: ended });
   const connection = session.connect({ readable: input.readable, writable: output.writable });
   const release = () => {
+    clearTimeout(grace);
     router.close();
     void writer.abort().catch(() => {});
     void reader.cancel().catch(() => {});
@@ -196,7 +205,9 @@ export async function openIsolated({ directory, signal, stop, forward, idle }, s
   }
   return { output: messages(), done: done.promise,
     emitted(value) {
-      if (!value.method && pending.delete(value.id)) session.advanceIsolated();
+      if (value.method || !pending.delete(value.id)) return;
+      if (ending && !pending.size) stop.abort(ending.error);
+      else session.advanceIsolated();
     },
     async send(value) {
       if (value.method === 'session/load' && !id.test(value.params?.sessionId))

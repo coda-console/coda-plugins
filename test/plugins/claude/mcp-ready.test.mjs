@@ -409,3 +409,47 @@ test('a Friends stream\'s launcher answers as the refusal it met what its entry,
   assert.match(unavailable.error.message, /^Claude 的 MCP 服务未能就绪：coda/);
   assert.deepEqual(unavailable.error.data, unavailableAtOpening);
 });
+
+test('a woken isolated session whose servers need a sign-in, are disabled or are refused by the controller answers the prompt with why before its link ends', async t => {
+  for (const [title, plan, message] of [
+    ['needs-auth', query => listed(query, { coda: 'needs-auth' }), 'MCP 服务 coda 需要登录授权'],
+    ['disabled', query => listed(query, { coda: 'disabled' }), 'MCP 服务 coda 已被停用'],
+    // The controller refuses the server's start (-32601) as Claude Code makes it: the loopback has met the refusal.
+    ['refused', async query => {
+      await post(JSON.parse(readFileSync(query.options.extraArgs['mcp-config'], 'utf8')).mcpServers.coda.url,
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+      return listed(query, { coda: 'failed' });
+    }, '主控拒绝了 MCP 服务 coda'],
+  ]) {
+    const directory = await scratch(t);
+    const stop = new AbortController();
+    const { sdk, launches } = planned([undefined, plan]);
+    globalThis.claudeSdk = sdk;
+    const native = await openIsolated({ directory, signal: stop.signal, stop, idle: () => true,
+      forward: async () => ({ status: 200, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32601, message: '无权使用' } }) }) }, directory);
+    t.after(async () => { stop.abort(); await native.done; });
+    // Each answer is given out as the Core entry does: read, then told as emitted.
+    const request = async (id, method, params) => {
+      await native.send({ jsonrpc: '2.0', id, method, params });
+      for (;;) {
+        const { value, done } = await native.output.next();
+        assert.equal(done, false, `${title}: the link ended before ${id} was answered`);
+        native.emitted(value);
+        if (value.id === id && !value.method) return value;
+      }
+    };
+    const { result: { sessionId } } = await request('open', 'session/new', { cwd: '/project', ...friendMcp });
+    assert.equal((await request('first', 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'first' }] })).result.stopReason, 'end_turn');
+    // Asleep: its query is closed.
+    await until(() => launches[0].closed);
+    const { error } = await request('wake', 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'second' }] });
+    assert.equal(error.message, message, title);
+    assert.notEqual(error.data?._meta?.coda?.failure?.kind, 'service_unavailable', title);
+    assert.equal(launches[1].received.length, 0);
+    // The link then ends of itself.
+    for (;;) if ((await native.output.next()).done) break;
+    assert.equal(stop.signal.aborted, true);
+    await native.done;
+  }
+});

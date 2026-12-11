@@ -18,7 +18,7 @@ export const SESSION_OPEN = new Set(['session/new', 'session/load', 'session/res
 export const SEALED_METHODS = new Set(['initialize', ...SESSION_OPEN, 'session/prompt', 'session/cancel', 'session/set_mode',
   'session/set_config_option', 'session/set_model', 'session/close', 'session/list', '_coda/wait/stop', '_session/steering']);
 const adapterEnv = ['HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'CODEX_HOME', 'OPENAI_API_KEY', 'CODA_PLUGIN_STATE',
-  'CODA_PLUGIN_SETTINGS', 'CODA_MODEL_PROVIDERS', 'NODE_USE_ENV_PROXY', ...networkEnv];
+  'CODA_PLUGIN_SETTINGS', 'CODA_MODEL_PROVIDERS', 'NODE_USE_ENV_PROXY', 'CODA_MCP_DISCOVERY_TIMEOUT_MS', ...networkEnv];
 
 function negotiate(names) {
   // Core's workspace server runs on the project machine, outside the isolated CLI.
@@ -41,23 +41,32 @@ const retryBudget = () => {
 // One deadline holds all the tries: a try in flight and the waits between them end with it, with the caller's connection, or with the
 // session open (`owner`) the request came in under. The last failure's status is the answer once the budget is spent, without its body
 // (the native CLI puts what it is told into its own error, and a server's words are not for it); and it is that open's (not whichever
-// is under way by then) that the service it was for is recorded as given up on.
+// is under way by then) that the service it was for is recorded as given up on. So it is too once a try has met a failure that may pass
+// (`passing`) and the caller goes before the budget is spent: the caller's own deadline has cut the tries short. Until it has an answer
+// that is no such failure, it counts in the open's `retrying` for its service, which the open's answer may come before it gives up.
 async function forwarded(forward, request, method, stop, owner) {
   if (!STARTUP.has(method)) return forward(request, stop.signal);
   const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(retryBudget()), ...owner ? [owner.ended.signal] : []]);
-  let last;
+  const retrying = owner?.retrying, count = by => retrying?.set(request.server, (retrying.get(request.server) ?? 0) + by);
+  let last, passing = false;
+  const passed = () => { if (!passing) count(1); passing = true; };
   for (let wait = 100; !signal.aborted; wait *= 2) {
     try {
       last = await forward(request, signal);
-      if (!PASSING.has(last.status)) return last;
+      if (!PASSING.has(last.status)) {
+        if (passing) count(-1);
+        return last;
+      }
+      passed();
     } catch (error) {
-      stop.signal.throwIfAborted();
+      if (stop.signal.aborted) break;
+      if (!signal.aborted) passed();
       last = error;
     }
     await delay(wait, undefined, { signal }).catch(() => {});
   }
+  if ((passing || !stop.signal.aborted) && !owner?.ended.signal.aborted) owner?.exhausted.add(request.server);
   stop.signal.throwIfAborted();
-  if (!owner?.ended.signal.aborted) owner?.exhausted.add(request.server);
   if (last instanceof Error) throw last;
   return { status: last.status, body: '' };
 }
@@ -129,7 +138,7 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
   const root = await realpath(directory), cwd = join(root, 'workspace');
   await mkdir(cwd, { recursive: true, mode: 0o700 });
   // The session open under way: its request ID, the services the router gave up on during it (a startup request of theirs went
-  // unanswered), and its end, which also ends the startup requests still being tried for it. Opens go one at a time, so the services
+  // unanswered), how many startup requests of each are still being tried after a failure that may pass (`retrying`), and its end, which also ends the startup requests still being tried for it. Opens go one at a time, so the services
   // negotiated and the failures seen are those of that open alone; a request is its open's from the moment it comes in.
   let opening = null;
   const finish = () => {
@@ -171,8 +180,9 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
         // what the native CLI or the historical discovery says of them). A sign-in, a refusal, bad parameters, or an error that says
         // what it is by its own data is not this, whatever the router saw.
         const marked = value.error?.data?._meta?.coda?.mcpUnavailable;
-        const services = answered && answered.exhausted.size > 0 && value.error?.code === -32603 && Array.isArray(marked?.servers)
-          && marked.servers.every(name => answered.exhausted.has(name));
+        const failed = name => answered.exhausted.has(name) || answered.retrying.get(name) > 0;
+        const services = answered && (answered.exhausted.size > 0 || [...answered.retrying.keys()].some(failed))
+          && value.error?.code === -32603 && Array.isArray(marked?.servers) && marked.servers.every(failed);
         yield services ? { ...value, error: { ...value.error, data: { code: 'service_unavailable', effects: 'none' } } } : value;
       }
     }
@@ -191,7 +201,7 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
       if (typeof id !== 'string' && typeof id !== 'number') return;
       while (opening) await once(opening.ended.signal, 'abort');
       signal.throwIfAborted();
-      opening = { id, exhausted: new Set(), ended: new AbortController() };
+      opening = { id, exhausted: new Set(), retrying: new Map(), ended: new AbortController() };
       names.clear();
       for (const name of negotiate(params?._meta?.coda?.friendMcpNames)) names.add(name);
       value = { jsonrpc: '2.0', id, method, params: { cwd, mcpServers: [], sessionId: params?.sessionId, systemPrompt: params?.systemPrompt,
