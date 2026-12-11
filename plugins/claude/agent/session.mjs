@@ -47,14 +47,21 @@ export function sessionInstructions(systemPrompt) {
 const text = content => typeof content === 'string' ? content : Array.isArray(content) ? content.filter(b => b.type === 'text').map(b => b.text).join('\n') : '';
 // The image types the Messages API takes.
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
-// An ACP prompt as Claude's message content: the text joined as before, or, where it has images, its blocks in order (an image
-// without data, or of a type the API does not take, is dropped); `said` is its text alone, which is all the title is made of.
+// An ACP prompt as Claude's message content: the text joined as before, or, where it has images, its blocks in order; `said`
+// is its text alone, which is all the title is made of. An image without data, or of a type the API does not take, is refused
+// (invalid params), never sent without it.
 function promptInput(prompt) {
+  for (const block of prompt) {
+    if (block?.type !== 'image') continue;
+    if (typeof block.data !== 'string' || !block.data) throw new RequestError(-32602, '图片缺少数据');
+    if (typeof block.mimeType !== 'string' || !IMAGE_TYPES.has(block.mimeType.toLowerCase())) {
+      throw new RequestError(-32602, `不支持的图片格式${typeof block.mimeType === 'string' ? `：${block.mimeType}` : ''}，只支持 JPEG、PNG、GIF、WebP`);
+    }
+  }
   const said = prompt.filter(block => block.type === 'text').map(block => block.text).join('\n');
-  const image = block => block.type === 'image' && typeof block.data === 'string' && block.data && typeof block.mimeType === 'string' && IMAGE_TYPES.has(block.mimeType.toLowerCase());
-  if (!prompt.some(image)) return { content: said, said };
+  if (!prompt.some(block => block.type === 'image')) return { content: said, said };
   const content = prompt.flatMap(block => block.type === 'text' ? (block.text ? [{ type: 'text', text: block.text }] : [])
-    : image(block) ? [{ type: 'image', source: { type: 'base64', media_type: block.mimeType.toLowerCase(), data: block.data } }] : []);
+    : block.type === 'image' ? [{ type: 'image', source: { type: 'base64', media_type: block.mimeType.toLowerCase(), data: block.data } }] : []);
   return { content, said };
 }
 const interrupted = m => ['interrupt', 'cancelled'].includes(m.stop_reason) || ['aborted_streaming', 'aborted_tools'].includes(m.terminal_reason);
@@ -400,10 +407,10 @@ export class ClaudeSession {
         do { setting = this.setting; await setting; } while (setting !== this.setting);
       }
       if (this.phase === 'running' && this.pendingInputs.length) {
-        const { prompt, resolve, reject } = this.pendingInputs.shift();
+        const { input, resolve, reject } = this.pendingInputs.shift();
         this.matchedResult = false;
         this.execution = 'running';
-        this.sendPrompt(prompt).then(resolve, reject);
+        this.sendPrompt(input).then(resolve, reject);
       }
     } catch (error) {
       if (!this.wake?.signal.aborted && this.phase !== 'closing') {
@@ -502,11 +509,14 @@ export class ClaudeSession {
   }
   // Answered when the native result that names this input arrives; accepting it into the input says nothing yet.
   async prompt({ prompt }) {
+    // An input Claude cannot be given is refused before it is queued, moved with the session or sent.
+    let input;
+    try { input = promptInput(prompt); } catch (error) { throw refused(error); }
     if (this.pendingInputs) {
       if (!['running', 'parking', 'sleeping', 'waking'].includes(this.phase)) throw refused(notRunning(this.endReason));
       if (this.pendingInputs.length >= 64) throw refused(failure('等待执行的 Claude 输入过多', -32602));
       return new Promise((resolve, reject) => {
-        this.pendingInputs.push({ prompt, resolve, reject });
+        this.pendingInputs.push({ input, resolve, reject });
         this.advanceIsolated();
       });
     }
@@ -518,10 +528,10 @@ export class ClaudeSession {
       // Stopped while it moved: the input is not given to the new query.
       if (this.cancelling) { this.cancelling = false; return { stopReason: 'cancelled' }; }
     }
-    return this.sendPrompt(prompt);
+    return this.sendPrompt(input);
   }
-  sendPrompt(prompt) {
-    const id = randomUUID(), { content, said } = promptInput(prompt);
+  sendPrompt({ content, said }) {
+    const id = randomUUID();
     const answered = new Promise((resolve, reject) => this.prompts.set(id, { resolve, reject }));
     this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content } });
     this.heard(said);
@@ -533,9 +543,11 @@ export class ClaudeSession {
   // A result names at most 64 of the messages it took in (the SDK's user_message_uuids): few enough go in at a time that each is
   // named; one more is Coda's to send as the next turn, as it is with no turn going.
   steer({ prompt }) {
+    // An input Claude cannot be given is refused whatever the session is doing, not handed back to be sent as a prompt.
+    const { content, said } = promptInput(prompt);
     if (this.phase !== 'running' || !this.prompts.size || this.ending || this.compacting) return { outcome: 'promptRequired', reason: 'noRunningTurn' };
     if (this.steering.size >= STEERING_LIMIT) return { outcome: 'promptRequired', reason: 'tooManyPending' };
-    const id = randomUUID(), { content, said } = promptInput(prompt);
+    const id = randomUUID();
     this.steering.add(id);
     this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, priority: 'next', message: { role: 'user', content } });
     this.heard(said);

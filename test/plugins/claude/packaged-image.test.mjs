@@ -7,13 +7,34 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { crc32, deflateSync } from 'node:zlib';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
 const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC';
+const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+// A large photo-sized PNG, the same every run: 8-bit RGB, its rows unfiltered, in one IDAT chunk.
+function largePng(width, height) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]), framed = Buffer.alloc(body.length + 8);
+    framed.writeUInt32BE(data.length, 0); body.copy(framed, 4); framed.writeUInt32BE(crc32(body), body.length + 4);
+    return framed;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header.set([8, 2, 0, 0, 0], 8);
+  const row = 1 + width * 3, pixels = Buffer.alloc(row * height);
+  for (let y = 0; y < height; y++) for (let x = 0, at = y * row + 1; x < width; x++, at += 3) {
+    pixels[at] = x * 255 / width; pixels[at + 1] = y * 255 / height; pixels[at + 2] = (x ^ y) & 255;
+  }
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', header), chunk('IDAT', deflateSync(pixels)),
+    chunk('IEND', Buffer.alloc(0))]).toString('base64');
+}
+// What the CLI needs of the host to run, and nothing that would send it elsewhere or into the host's state (ANTHROPIC_*,
+// CLAUDE_CODE_*, CODA_*, ...).
+const host = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(PATH|LANG|LC_\w+|USER|LOGNAME|SHELL|SYSTEMROOT|TZ)$/i.test(name)));
 
-test('the real Claude Code sends the image of a packaged session\'s prompt as an image block, with no native tools', { timeout: 120_000 }, async t => {
+test('the real Claude Code sends the images of a packaged session\'s prompts, small or large, as image blocks, with no native tools', { timeout: 120_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'coda-claude-image-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const config = join(root, 'config'), cwd = join(root, 'cwd');
@@ -38,19 +59,34 @@ test('the real Claude Code sends the image of a packaged session\'s prompt as an
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const session = new ClaudeSession({ sdk, environment: value => ({ ...value }),
-    env: { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1',
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`, ANTHROPIC_API_KEY: 'sk-ant-api03-fake', CODA_AGENT_POLICY: 'packaged' } });
+    env: { ...host, HOME: root, TMPDIR: root, CLAUDE_CONFIG_DIR: config, CODA_PLUGIN_STATE: root, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      DISABLE_AUTOUPDATER: '1', ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`, ANTHROPIC_API_KEY: 'sk-ant-api03-fake',
+      CODA_AGENT_POLICY: 'packaged' } });
   t.after(() => session.close());
   await session.open({ cwd, mcpServers: [] });
+  // The requests made for the prompt that says `said`: its last user message is that prompt.
+  const asked = said => messages.map(payload => ({ payload, content: payload.messages?.findLast(message => message.role === 'user')?.content }))
+    .filter(({ content }) => Array.isArray(content) && content.some(block => block.type === 'text' && block.text === said));
   const ended = await session.prompt({ prompt: [{ type: 'text', text: '这是什么？' }, { type: 'image', data: PNG, mimeType: 'image/png' }] });
   assert.equal(ended.stopReason, 'end_turn');
-  const sent = messages.filter(payload => payload.messages?.some(message => JSON.stringify(message.content).includes('这是什么？')));
+  const sent = asked('这是什么？');
   assert.ok(sent.length, JSON.stringify(messages).slice(0, 2000));
-  for (const payload of sent) {
-    const content = payload.messages.findLast(message => message.role === 'user').content;
+  for (const { payload, content } of sent) {
     const image = content.find(block => block.type === 'image');
     assert.equal(image.source.type, 'base64');
     assert.equal(image.source.media_type, 'image/png');
+    assert.ok(image.source.data.length > 0);
+    assert.deepEqual(payload.tools ?? [], []);
+  }
+  // A large image goes in as an image too, whatever Claude Code makes of its size.
+  const large = largePng(2400, 1800);
+  assert.equal((await session.prompt({ prompt: [{ type: 'text', text: '这张大图呢？' }, { type: 'image', data: large, mimeType: 'image/png' }] })).stopReason, 'end_turn');
+  const sentLarge = asked('这张大图呢？');
+  assert.ok(sentLarge.length, JSON.stringify(messages.at(-1)).slice(0, 2000));
+  for (const { payload, content } of sentLarge) {
+    const image = content.find(block => block.type === 'image');
+    assert.equal(image?.source.type, 'base64', JSON.stringify(content).slice(0, 2000));
+    assert.ok(IMAGE_TYPES.has(image.source.media_type), image.source.media_type);
     assert.ok(image.source.data.length > 0);
     assert.deepEqual(payload.tools ?? [], []);
   }
