@@ -162,7 +162,7 @@ node --import ./test/coda-view-loader.mjs --test 'test/plugins/memory/*.test.mjs
 npm test
 node scripts/check-plugins.mjs
 node scripts/check-versions.mjs origin/main
-coda plugin check plugins/memory && coda plugin check plugins/memory --module
+coda plugin check plugins/memory && node scripts/check-plugin-runtime.mjs plugins/memory --module
 for i in $(seq 25); do node --test test/plugins/memory/service.test.mjs || exit 1; done   # 并发用例连续 25 次
 ```
 

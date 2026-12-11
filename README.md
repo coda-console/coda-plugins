@@ -520,16 +520,23 @@ npm 包设置里的 Publishing access 保持 npm 的默认设置，不另行收�
 
 ## 校验
 
-完整校验用 Coda 宿主：`coda plugin check <插件目录>`；在 Coda 会话里也可直接用 MCP 工具 `plugin_check`。规则只在 Coda 里，这个仓库不再带一份副本。
+在 Coda 宿主用 `coda plugin check <插件目录>` 做只读静态预检，在 Coda 会话里也可调用 MCP 工具 `plugin_check`。预检覆盖清单、贡献点、来源与锁文件、BPMN、本机冲突和最低 `engines.coda` API Level。
 
-默认只做只读静态校验：清单、贡献点、来源与锁文件、`.coda/workflows/` 与 `.coda/capabilities/` 的 BPMN、本机冲突与最低 `engines.coda` API Level；不执行插件代码，也不跑对话轮次。要更多就显式加选项：
+开发期动态试跑用仓库脚本：
 
-| 选项 | 多做什么 |
+```sh
+node scripts/check-plugin-runtime.mjs <插件目录> [--module] [--resources] [--agent] [--live] [--sealed]
+```
+
+| 选项 | 检查内容 |
 | --- | --- |
 | `--module` | 试跑模块的 `activate` / `deactivate` |
 | `--resources` | 执行资源记录命令，输出照协议校验 |
-| `--agent` | Agent 握手与退出探针（要各家的 CLI；可用 `--agent-id` 只查一个 Agent） |
-| `--live` | 跑完整对话轮次（要登录；可配 `--agent-id`、`--prompt`） |
+| `--agent` | 试跑 Agent 握手和退出，所需 CLI 由插件清单指定 |
+| `--live` | 手动运行真实模型轮次，需要登录，可用 `--prompt` 指定提示词 |
+| `--sealed` | 在净室检查封装和隔离入口，用回环模型与 MCP 夹具核验权限边界、工具、图片、取消和冷恢复，无需登录或配额 |
+
+`--agent-id` 可筛选 Agent，`--json` 输出分项报告。`--live` 含 `--agent`，与 `--sealed` 互斥。无法用夹具驱动的模型层记为「未验证」，动态检查有失败或未验证项时退出 1。
 
 插件自己的测试用协议包 `@coda-console/protocol` 的出口，不必另装检查包：
 
@@ -539,7 +546,7 @@ npm 包设置里的 Publishing access 保持 npm 的默认设置，不另行收�
 
 记录命令读不到数据时的规则：Coda 在命令失败（非零退出）时保留上一份记录、资源页显示「更新失败：原因」，所以只有「重新登录才能恢复」的错才打印带 `error` 和 `signIn` 的记录（凭据缺失、过期、无效，认证文件读不了或内容坏了；有登录却没有 CLI 也算，登录入口会装它）；没登录、没账号不是错，照常打印有效记录、带 `signIn`；其余读失败（网络、超时、5xx、响应读不懂、本地登记损坏、查询失败）一律以非零退出，原因写在标准错误的最后一行，不要打印一条只有错误的记录去顶掉上一份好读数。
 
-本仓库的 CI 不起 Coda 宿主，只做静态校验：
+CI 另用仓库脚本做清单和工作流的静态校验：
 
 ```sh
 node scripts/check-plugins.mjs   # plugins/* 的 package.json 对协议 schema，.coda/workflows、.coda/capabilities 的 BPMN 对 Coda 的流程方言
@@ -558,7 +565,7 @@ node scripts/check-plugins.mjs            # 静态校验清单与工作流
 
 仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`）。
 `test/plugins/` 的测试从插件目录自己的 `node_modules` 找依赖，没装就报错提示先跑 `install-plugins.mjs`。
-CI 先装各插件的依赖再跑全部测试与静态校验：真实的握手与一轮要各家的 CLI 与登录，在 Coda 宿主里用 `coda plugin check <插件目录> --agent --live` 跑，不在 CI 跑。
+CI 安装各插件的依赖后跑测试与静态校验。`npm test` 包含 `--sealed` 的假对端回归和真实 Codex 封装、隔离入口。联网的 `--live` 由开发者手动运行。
 
 ## 许可
 
