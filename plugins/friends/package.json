@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.32.3",
+  "version": "0.33.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -385,8 +385,7 @@
               "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "subject": {"type":"object","properties":{"kind":{"enum":["rootAuthor"]},"key":{"type":"string","pattern":"^ed25519:[0-9a-f]{64}$"}},"required":["kind","key"],"additionalProperties":false},
               "label": {"type":"string"},
-              "quota": {"type":["object","null"]},
-              "shareQuota": {"type":"boolean"}
+              "quota": {"type":["object","null"]}
             }, "required": ["agent","subject","grant"], "additionalProperties": false },
             "result": {"type":"object"}
           },
@@ -395,8 +394,7 @@
               "agent": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "grant": {"type":"string","pattern":"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
               "label": {"type":"string"},
-              "quota": {"type":["object","null"]},
-              "shareQuota": {"type":"boolean"}
+              "quota": {"type":["object","null"]}
             }, "required": ["agent","grant"], "additionalProperties": false },
             "result": {"type":"object"}
           },

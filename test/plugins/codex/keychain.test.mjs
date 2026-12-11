@@ -8,6 +8,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { keychainItem } from '../../../plugins/codex/agent/keychain.mjs';
 
+test('a non-macOS host skips reading the macOS keychain', () => {
+  assert.equal(keychainItem('Codex Auth', 'cli|coda-test', { platform: 'linux', keychain: '/nonexistent/test.keychain-db' }).read(), null);
+});
+
 test('a login of more than 6 KiB, of more than one line and not ASCII alone, is written to the keychain and read back byte for byte',
   { skip: process.platform !== 'darwin', timeout: 30_000 }, async t => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), 'coda-codex-keychain-')));

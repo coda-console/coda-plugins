@@ -23,15 +23,20 @@ import { readLines } from './lines.mjs';
 // The managed accounts, read anew each time they are asked, so a switch on the resources page reaches the session at its
 // next boundary. `refresh: true` asks for a rejected access token to be renewed, even before its expiry; `rejectedGeneration` names
 // the one that was rejected, so that a renewal already made is not made again.
-const managed = { selected: () => chosen(), tokens: (account, { refresh = false, rejectedGeneration } = {}) => leaseTokens(account, undefined, { refresh, rejectedGeneration }), close() {} };
+const managedSource = renewHome => ({ selected: () => chosen(), tokens: (account, { refresh = false, rejectedGeneration } = {}) =>
+  leaseTokens(account, undefined, { refresh, rejectedGeneration, renewHome }), close() {} });
 // The centre's own machine: its account service, and where that is not running (no module yet), the managed accounts as in local mode.
-function hosted(env) {
+function hosted(env, managed) {
   const service = createIpcAccountSource(env.CODA_PLUGIN_STATE);
   const asked = async (ask, fallback) => { try { return await ask(); } catch (error) { if (isDown(error)) return fallback(); throw error; } };
   return { selected: () => asked(() => service.selected(), () => managed.selected()), tokens: (account, options) => asked(() => service.tokens(account, options), () => managed.tokens(account, options)),
     reportFault: info => service.reportFault(info), close() {} };
 }
-export const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
+export function sourceOf(env, renewHome) {
+  if (isRemoteMode(env)) return createIpcAccountSource(env.CODA_PLUGIN_STATE);
+  const managed = managedSource(renewHome);
+  return isHostMode(env) ? hosted(env, managed) : managed;
+}
 // What a source gives for tokens: a lease (`{ tokens, generation, expiresAt }`, and `instanceId`, whose login they are, null when
 // that cannot be told, from a source whose account may be taken over by another login, as this machine's own may), or the tokens alone.
 export const leased = value => value?.tokens && typeof value.tokens === 'object' ? value : { tokens: value };
