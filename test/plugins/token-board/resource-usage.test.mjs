@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { priceTable, resolvePrice } from '../../../plugins/token-board/lib/price-core.mjs';
-import { buildTodayBody, liveReceipts, outranksReceipt, readResourceUsageRecord, RESOURCE_USAGE_KIND } from '../../../plugins/token-board/lib/usage.mjs';
+import { buildTodayBody, liveReceipts, outranksReceipt, readArchiveRecord, readResourceUsageRecord, RESOURCE_USAGE_KIND } from '../../../plugins/token-board/lib/usage.mjs';
 
 process.env.TZ = 'UTC';
 const RU = 'coda/resource-usage';
@@ -38,7 +38,10 @@ test('解析：合法记录读成按应用的行；cert、v、unit、day、槽�
     item({ slots: [[SLOT, 1, 1.5, 0, 0]] }),                 // 不是整数
     item({ slots: [[SLOT, 1, 1, 0]] }),                      // 少一项
     item({ model: {} }),                                     // 没有型号身份
-    item({ model: { i: 'Bad Api' } }),
+    item({ model: { i: '' } }),                              // i 不满足协议：空、非字符串、超 200 字、含 NUL
+    item({ model: { i: 7 } }),
+    item({ model: { i: 'x'.repeat(201) } }),
+    item({ model: { i: 'a\0b' } }),
     item({ app: 3 }),
     item({ slots: [[SLOT, 1, 1, 0, 0], [SLOT + 1, 1, 1, 0, 0]] }),   // 一个坏槽整行丢掉
   ];
@@ -84,10 +87,10 @@ test('WebView 里没有 Node 的 Buffer：回执的 id 字节数用 TextEncoder 
 
 test('解析：model 是 i、a、s、u、m 的任意非空子集，只带 u 的也计入总量与明细；slots 为空、同一槽起点出现两次的整项丢掉', () => {
   const only = model => readResourceUsageRecord(receipt(GUEST, { body: { ...receipt(GUEST).body, items: [item({ model, slots: [[SLOT, 1000, 500, 0, 0]] })] } }));
-  for (const model of [{ u: 'gpt-5' }, { i: 'openai-responses' }, { a: 'gpt-5' }, { s: 'gpt-5-2026' }, { m: 'gpt-5' }, { m: 'gpt-5', a: 'x' }, { i: 'openai-responses', u: 'gpt-5' }, { i: 'a', a: 'b', s: 'c', u: 'd', m: 'e' }]) {
+  for (const model of [{ u: 'gpt-5' }, { i: 'openai-responses' }, { a: 'gpt-5' }, { s: 'gpt-5-2026' }, { m: 'gpt-5' }, { m: 'gpt-5', a: 'x' }, { i: 'openai-responses', u: 'gpt-5' }, { i: 'CustomAPI', a: 'x' }, { i: 'CustomAPI' }, { i: 'Bad Api', a: 'x' }, { i: 'a', a: 'b', s: 'c', u: 'd', m: 'e' }]) {
     assert.equal(only(model)?.items.length, 1, JSON.stringify(model));
   }
-  for (const model of [{}, { u: '' }, { u: 7 }, { u: 'x'.repeat(201) }, { i: 'Bad Api' }, { x: 'gpt-5' }]) assert.equal(only(model)?.items.length ?? 0, 0, JSON.stringify(model));
+  for (const model of [{}, { u: '' }, { u: 7 }, { u: 'x'.repeat(201) }, { i: 'x'.repeat(201) }, { i: 7 }, { i: 'a\0b' }, { x: 'gpt-5' }]) assert.equal(only(model)?.items.length ?? 0, 0, JSON.stringify(model));
   const row = only({ u: 'gpt-5' }).items[0].rows[0];
   assert.deepEqual([row.same, row.asked, row.served, row.api, row.model], ['gpt-5', null, null, null, null]);
   // 只有 u 的模型行经榜单：合进总量与按应用的明细，按 u 的名字计价。
@@ -222,4 +225,23 @@ test('JEV 日期后缀查价：typesafe/jev-1.14-20261014 命中 jev-1.14.0 的�
   assert.equal(resolvePrice('typesafe/jev-1.14', table), null, '没有日期后缀不加 .0');
   const exact = { 'typesafe/jev-1.14': [1, 1, 0, 0], 'typesafe/jev-1.14.0': [2, 2, 0, 0] };
   assert.deepEqual(resolvePrice('typesafe/jev-1.14-20261014', exact), [1, 1, 0, 0], '同前缀键先于 .0 补丁键');
+});
+
+test('线上 JEV 回执项（i 是模型路由来源地址、不合 API_KIND）通过解析，进总量、型号明细、按应用明细，并按 jev-1.14.0 折算；设备归档的 i 仍须是 API_KIND', () => {
+  const model = { i: 'model-router/source@1/bec3d897-271d-4c59-a613-cbdf196cccc3', a: 'typesafe/jev-1.14', s: 'typesafe/jev-1.14-20261014' };
+  const body = { ...receipt(GUEST).body, items: [item({ model, slots: [[SLOT, 49330, 1200, 0, 0]] })] };
+  const read = readResourceUsageRecord(receipt(GUEST, { body }));
+  assert.deepEqual(read.items[0].rows.map(row => [row.api, row.asked, row.served, row.input, row.output]), [[model.i, model.a, model.s, 49330, 1200]]);
+  const table = priceTable({ 'typesafe/jev-1.14.0': { litellm_provider: 'typesafe', input_cost_per_token: 4.2e-8, output_cost_per_token: 0 } });
+  const prices = { [model.s]: resolvePrice(model.s, table) };
+  const guest = person(summarize([local(receipt(GUEST, { body }))], { ...WINDOW, prices }), GUEST);
+  assert.equal(guest.totalTokens, 50530);
+  assert.deepEqual(guest.models.map(one => [one.model, one.totalTokens]), [['typesafe/jev-1.14-20261014', 50530]]);
+  assert.deepEqual(guest.apps.map(app => [app.app, app.totalTokens, app.models.map(one => one.model)]), [['eggclaw-label', 50530, ['typesafe/jev-1.14-20261014']]]);
+  assert.ok(Math.abs(guest.cost - 49330 * 0.042 / 1e6) < 1e-9, `折算金额 ${guest.cost}`);
+  // 设备归档（coda/token-day）的 i 不放松。
+  const archive = i => readArchiveRecord({ id: 'dev/2026-11', body: { v: 3, days: { '2026-11-03': { claude: [{ i, a: 'x', n: [1, 1, 0, 0, 1, 1] }] } } } });
+  const kept = i => archive(i).days.flatMap(day => day.rows).length;
+  assert.equal(kept('openai-responses'), 1);
+  for (const i of ['CustomAPI', 'model-router/source@1/abc']) assert.equal(kept(i), 0, i);
 });

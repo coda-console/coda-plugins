@@ -1208,3 +1208,22 @@ test('WebView 没有 Node 的 Buffer：带签认回执的榜单照常渲染，�
   await flush();
   assert.ok(page.all(n => n.tag === 'button' && n.textContent.includes('小蛋标注') && n.textContent.includes('1.00K')).length === 1);
 });
+
+test('消耗榜·接口名放宽后：请求来源的接口名清掉控制符与双向控制符；型号行与应用行的展开键不因名字里的分隔符碰撞', async t => {
+  const SLOT = DAY + 3_600_000;
+  const receipt = resourceUsageOf(X, { author: C, kind: 'coda/resource-usage', id: 'prov/2026-11-20', version: 1, sig: 'aa', body: { v: 1, provider: 'prov', day: '2026-11-20', unit: 'token', items: [
+    { app: 'foo', model: { a: 'app|foo', i: 'evil‮api\u0007' }, slots: [[SLOT, 1000, 0, 0, 0]] },
+    { app: 'foo', model: { a: 'app|foo' }, slots: [[SLOT, 500, 0, 0, 0]] }] } });
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [B] }), receipt]);
+  page.all(n => n.tag === 'button', page.all(n => n.attrs?.class?.startsWith('row'))[0])[0].fire('click');
+  await flush();
+  const appHead = () => page.all(n => n.tag === 'button' && n.attrs.class === 'bar-head' && n.textContent.startsWith('foo'))[0];
+  const modelHead = () => page.all(n => n.tag === 'button' && n.attrs.class === 'bar-head' && n.textContent.startsWith('app|foo'))[0];
+  modelHead().fire('click');
+  await flush();
+  assert.equal(modelHead().attrs['aria-expanded'], 'true');
+  assert.equal(appHead().attrs['aria-expanded'], 'false', '型号「app|foo」展开不连带应用「foo」');
+  const text = page.text();
+  assert.ok(text.includes('evil api'), '接口名清洗后显示');
+  assert.ok(!text.includes('‮') && !text.includes('\u0007'));
+});
