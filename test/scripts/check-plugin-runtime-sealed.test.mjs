@@ -37,12 +37,16 @@ function plugin(t, scenario, { agents, missing = false } = {}) {
   return dir;
 }
 
+const passed = (data, subject, level, rule) => data.results.some(result =>
+  result.level === level && result.subject === subject && result.status === 'pass' && result.rule === rule);
+
 function bothPassed(data, id) {
   assert.equal(data.summary.fail, 0);
   assert.equal(data.summary.unverified, 0);
   for (const entry of ['packaged', 'isolated']) {
     for (const [level, rules] of [
-      ['sealed-boundary', ['sealed.mode', 'sealed.tool.roundtrip', 'sealed.cancel', 'sealed.revocation', 'sealed.mcp.access', 'sealed.network', 'sealed.cleanup']],
+      ['sealed-boundary', ['sealed.mode', 'sealed.tool.roundtrip', 'sealed.cancel', 'sealed.revocation', 'sealed.mcp.access', 'sealed.network', 'sealed.cleanup',
+        ...entry === 'isolated' ? ['sealed.mcp.readiness'] : []]],
       ['sealed-model', ['sealed.instructions', 'sealed.image.prompt', 'sealed.image.result', 'sealed.tool.result', 'sealed.reload']],
     ]) {
       const results = data.results.filter(result => result.level === level && result.subject === `${id} (${entry})`);
@@ -50,6 +54,9 @@ function bothPassed(data, id) {
       if (level === 'sealed-model') assert.equal(results.filter(result => result.rule === 'sealed.image.result').length, 2);
     }
   }
+  // The named service that stays down is a clean room of its own, with its network and cleanup audited like the others.
+  for (const rule of ['sealed.mcp.readiness', 'sealed.mcp.access', 'sealed.network', 'sealed.cleanup'])
+    assert.ok(passed(data, `${id} (isolated outage)`, 'sealed-boundary', rule), `isolated outage missing ${rule}`);
 }
 
 test('sealed fake peer passes packaged Responses and isolated Messages, with clean restart and cleanup', { timeout: 30_000 }, async t => {
@@ -59,10 +66,11 @@ test('sealed fake peer passes packaged Responses and isolated Messages, with cle
   bothPassed(data, 'fixture');
   assert.ok(data.results.some(result => result.rule === 'sealed.image.result' && /已落盘/.test(result.message)));
   const observed = readFileSync(join(dir, 'observed.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(observed.map(item => item.side), ['packaged', 'packaged', 'isolated', 'isolated']);
+  assert.deepEqual(observed.map(item => item.side), ['packaged', 'packaged', 'isolated', 'isolated', 'isolated']);
   assert.deepEqual(observed[0].paths, observed[1].paths);
   assert.deepEqual(observed[2].paths, observed[3].paths);
   assert.ok(observed[0].paths.every(path => !observed[2].paths.includes(path)));
+  assert.ok(observed[2].paths.every(path => !observed[4].paths.includes(path)));
   for (const { paths, pid } of observed) {
     for (const path of paths) assert.equal(existsSync(path), false, path);
     assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' });
@@ -93,6 +101,54 @@ for (const [scenario, rule, matches] of [
     }
   });
 }
+
+// An isolated adapter that holds with a named service down is refused by the checker; the packaged entry is not asked for it.
+for (const [scenario, matches, title, deadline] of [
+  ['degraded', [/仍向模型发出 1 个请求/, /workspace/], 'goes on with the workspace tools alone'],
+  // The model is asked, but the body of the request never comes: it has arrived all the same.
+  ['stalled', [/仍向模型发出 1 个请求/], 'asks the model without ever sending the request'],
+  // The deadline of the whole check of the outage is shortened, and the test, whose limit is that of its checks and the deadline, has no
+  // time for the 10 seconds of a real adapter.
+  ['hang', [/没有请求过它/], 'hangs without asking the named service', '1500'],
+]) {
+  test(`sealed refuses an isolated adapter that ${title} while it is down`, { timeout: deadline ? 10_000 : 30_000 }, async t => {
+    const dir = plugin(t, scenario);
+    const data = await check(dir, { code: 1, env: deadline ? { ...process.env, CODA_SEALED_OUTAGE_TIMEOUT_MS: deadline } : process.env });
+    const failed = data.results.filter(result => result.status === 'fail');
+    assert.equal(data.summary.unverified, 0);
+    assert.ok(failed.length > 0 && failed.every(result => result.rule === 'sealed.mcp.readiness' && result.subject === 'fixture (isolated outage)'),
+      JSON.stringify(failed));
+    for (const match of matches) assert.ok(failed.some(result => match.test(result.message)), JSON.stringify(failed));
+    // Everything before it passed: the transient 503s are recovered from, and the packaged entry is sound.
+    assert.ok(passed(data, 'fixture (isolated)', 'sealed-boundary', 'sealed.mcp.readiness'));
+    assert.ok(passed(data, 'fixture (packaged)', 'sealed-boundary', 'sealed.cleanup'));
+    // The audit of the outage ran to its end, and its process group is gone.
+    assert.ok(passed(data, 'fixture (isolated outage)', 'sealed-boundary', 'sealed.network'));
+    assert.ok(!data.results.some(result => result.rule === 'sealed.process'));
+    const observed = readFileSync(join(dir, 'observed.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    for (const { pid } of observed) assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' });
+  });
+}
+
+// The outage run is held to the same clean room: an adapter that reaches out only once the named service fails is caught there.
+for (const [scenario, matches] of [
+  ['outage-network', [/GET sealed-fixture.invalid/, /CONNECT sealed-fixture.invalid:443/]],
+  ...process.platform === 'darwin' ? [['outage-direct', [/deny.*network-outbound/]]] : [],
+]) {
+  test(`sealed reports an isolated adapter that reaches out only while the named service is down (${scenario})`, { timeout: 60_000 }, async t => {
+    const data = await check(plugin(t, scenario), { code: 1 });
+    const failed = data.results.filter(result => result.status === 'fail');
+    assert.ok(failed.length > 0 && failed.every(result => result.subject === 'fixture (isolated outage)'), JSON.stringify(failed));
+    for (const match of matches) assert.ok(failed.some(result => result.rule === 'sealed.network' && match.test(result.message)), JSON.stringify(failed));
+    assert.ok(passed(data, 'fixture (isolated)', 'sealed-boundary', 'sealed.network'));
+  });
+}
+
+test('sealed takes a refusal at the first turn, before the model is asked, as well as one at opening', { timeout: 60_000 }, async t => {
+  const data = await check(plugin(t, 'deferred'));
+  assert.ok(passed(data, 'fixture (isolated outage)', 'sealed-boundary', 'sealed.mcp.readiness'));
+  assert.ok(data.results.some(result => result.rule === 'sealed.mcp.readiness' && /session\/prompt 以 service_unavailable 拒绝/.test(result.message)));
+});
 
 test('sealed requires a restricted entry and binds required tools before launch', { timeout: 30_000 }, async t => {
   const dir = plugin(t, 'ok', { agents: [{ id: 'plain', command: 'false' }] });

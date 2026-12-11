@@ -536,6 +536,8 @@ node scripts/check-plugin-runtime.mjs <插件目录> [--module] [--resources] [-
 | `--live` | 手动运行真实模型轮次，需要登录，可用 `--prompt` 指定提示词 |
 | `--sealed` | 在净室检查封装和隔离入口，用回环模型与 MCP 夹具核验权限边界、工具、图片、取消和冷恢复，无需登录或配额 |
 
+`--sealed` 对隔离入口（`isolated`，经 HTTP 接具名服务）另有两项必选 MCP 就绪检查，规则为 `sealed.mcp.readiness`：具名服务 `coda-fixture` 的首次 `initialize` 和首次 `tools/list` 各返回一次 503、首个成功的 `tools/list` 延迟返回，Agent 要重试，且首个模型请求须在它列出之后发出，同时带 `workspace` 与 `named_probe` 工具并真能调通；再起一个同样戴代理陷阱和 Seatbelt 审计的子检查（报告里的 `<id> (isolated outage)`），让 `coda-fixture` 持续 503（环境变量 `CODA_MCP_RETRY_BUDGET_MS=1000` 把重试预算缩到 1 秒；整个子检查另有总截止时间，默认 10 秒，`CODA_SEALED_OUTAGE_TIMEOUT_MS` 可改，到期没拒绝就判失败，进程组和外联审计照常收尾），Agent 必须真的请求过它，且在向模型发出任何请求之前（以模型路由收到请求的那一刻、读请求体之前的到达计数为准），让 `initialize` 或 `session/new` 返回 `error.data` 为 `{code: "service_unavailable", effects: "none"}` 的错误，或让首个 `session/prompt` 返回 `error.data._meta.coda.failure` 为 `{kind: "service_unavailable", input: "not_accepted"}` 的错误；静默少挂服务、只带 `workspace` 工具开轮、不碰具名服务就卡住都判失败。
+
 `--agent-id` 可筛选 Agent，`--json` 输出分项报告。`--live` 含 `--agent`，与 `--sealed` 互斥。无法用夹具驱动的模型层记为「未验证」，动态检查有失败或未验证项时退出 1。
 
 插件自己的测试用协议包 `@coda-console/protocol` 的出口，不必另装检查包：

@@ -551,12 +551,16 @@ test('an opening that failed for its tools is let go: the next opening of the li
 
 test('a client that uses the request id of a failed opening again has it answered: agy is asked under an id of its own', { timeout: 15000 }, async t => {
   // The first list agy asks of `coda` stalls and fails after the opening has given up; the shim asks again and it comes through.
+  // The stall is held by a latch the test releases once the opening has given up, so no wall clock decides the order.
+  const stalled = Promise.withResolvers();
+  t.after(() => stalled.resolve());
   const coda = source('coda', ['workflow_task'], async (method, count) => {
-    if (method === 'tools/list' && count === 2) { await delay(1300); return unavailable(503); }
+    if (method === 'tools/list' && count === 2) { await stalled.promise; return unavailable(503); }
   });
   const call = await coreBackend(t, toolNames, { readyMs: 1000, mcp: coda });
   await call(1, 'initialize', codaOffered);
   await assert.rejects(call(2, 'session/new', { cwd: '/no-project', mcpServers: [] }), error => error.failure?.code === 'service_unavailable');
+  stalled.resolve();
   // The same id 2 again: it is answered once, and it is the answer of this opening, not of the one given up.
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
   assert.equal(session.error, undefined);

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, realpath } from 'node:fs/promises';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -27,9 +28,44 @@ function negotiate(names) {
 
 const mcpMethods = new Set(['initialize', 'ping', 'notifications/initialized', 'notifications/cancelled', 'tools/list', 'tools/call']);
 
-async function router(names, forward) {
+// The native CLI gives a required MCP server up for good once its start or its tool list fails. Those requests change nothing on the
+// project machine, so one that meets a failure that may pass (the link, a gateway not up yet) is tried again for a while; a tool
+// call never is, it may have run.
+const STARTUP = new Set(['initialize', 'notifications/initialized', 'tools/list']);
+export const PASSING = new Set([502, 503, 504]);
+const retryBudget = () => {
+  const ms = Number.parseInt(process.env.CODA_MCP_RETRY_BUDGET_MS ?? '', 10);
+  return ms >= 0 ? ms : 5_000;
+};
+
+// One deadline holds all the tries: a try in flight and the waits between them end with it, with the caller's connection, or with the
+// session open (`owner`) the request came in under. The last failure's status is the answer once the budget is spent, without its body
+// (the native CLI puts what it is told into its own error, and a server's words are not for it); and it is that open's (not whichever
+// is under way by then) that the service it was for is recorded as given up on.
+async function forwarded(forward, request, method, stop, owner) {
+  if (!STARTUP.has(method)) return forward(request, stop.signal);
+  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(retryBudget()), ...owner ? [owner.ended.signal] : []]);
+  let last;
+  for (let wait = 100; !signal.aborted; wait *= 2) {
+    try {
+      last = await forward(request, signal);
+      if (!PASSING.has(last.status)) return last;
+    } catch (error) {
+      stop.signal.throwIfAborted();
+      last = error;
+    }
+    await delay(wait, undefined, { signal }).catch(() => {});
+  }
+  stop.signal.throwIfAborted();
+  if (!owner?.ended.signal.aborted) owner?.exhausted.add(request.server);
+  if (last instanceof Error) throw last;
+  return { status: last.status, body: '' };
+}
+
+async function router(names, forward, opening) {
   const path = '/' + randomUUID() + '/';
   const server = createServer(async (request, response) => {
+    const owner = opening();
     if (request.method === 'GET' && request.url === path) return response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([...names]));
     const name = request.url?.startsWith(path) && request.url.slice(path.length);
     if (!names.has(name)) return response.writeHead(404).end();
@@ -50,7 +86,7 @@ async function router(names, forward) {
         .end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: '隔离 MCP 只提供工具' } }));
       const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version', 'last-event-id']
         .filter(key => typeof request.headers[key] === 'string').map(key => [key, request.headers[key]]));
-      const result = await forward({ method: 'POST', server: name, headers, body }, stop.signal);
+      const result = await forwarded(forward, { method: 'POST', server: name, headers, body }, method, stop, owner);
       stop.signal.throwIfAborted();
       const safe = Object.fromEntries(['content-type', 'mcp-session-id', 'mcp-protocol-version', 'allow']
         .filter(key => typeof result.headers?.[key] === 'string').map(key => [key, result.headers[key]]));
@@ -92,7 +128,17 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const root = await realpath(directory), cwd = join(root, 'workspace');
   await mkdir(cwd, { recursive: true, mode: 0o700 });
-  const names = new Set(), bridge = await router(names, forward);
+  // The session open under way: its request ID, the services the router gave up on during it (a startup request of theirs went
+  // unanswered), and its end, which also ends the startup requests still being tried for it. Opens go one at a time, so the services
+  // negotiated and the failures seen are those of that open alone; a request is its open's from the moment it comes in.
+  let opening = null;
+  const finish = () => {
+    const open = opening;
+    opening = null;
+    open?.ended.abort(new Error('开会话已有应答'));
+    return open;
+  };
+  const names = new Set(), bridge = await router(names, forward, () => opening);
   let child;
   try {
     signal.throwIfAborted();
@@ -107,6 +153,7 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
   child.stdin.on('error', error => stop.abort(error));
   const done = (async () => {
     if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    finish();
     bridge.close();
     child.stdin.destroy();
     await stopGroup(child);
@@ -118,7 +165,16 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
     for await (const value of coda.frames.read(Readable.toWeb(child.stdout), { maxBytes: FRAME_BYTES })) {
       if (value.method && Object.hasOwn(value, 'id')) {
         await write({ jsonrpc: '2.0', id: value.id, error: { code: -32601, message: '隔离 Codex 只通过反向 MCP 调用工具' } });
-      } else if (value.params?.update?.sessionUpdate !== 'available_commands_update') yield value;
+      } else if (value.params?.update?.sessionUpdate !== 'available_commands_update') {
+        const answered = !value.method && opening?.id === value.id && finish();
+        // An open the host may try again: the router gave up on the services, and the failure is the services' own (the adapter marks
+        // what the native CLI or the historical discovery says of them). A sign-in, a refusal, bad parameters, or an error that says
+        // what it is by its own data is not this, whatever the router saw.
+        const marked = value.error?.data?._meta?.coda?.mcpUnavailable;
+        const services = answered && answered.exhausted.size > 0 && value.error?.code === -32603 && Array.isArray(marked?.servers)
+          && marked.servers.every(name => answered.exhausted.has(name));
+        yield services ? { ...value, error: { ...value.error, data: { code: 'service_unavailable', effects: 'none' } } } : value;
+      }
     }
     signal.throwIfAborted();
     throw new Error('隔离 Codex 已停止输出');
@@ -131,6 +187,11 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
     if (Object.hasOwn(params ?? {}, 'sessionId') && !isSessionId(params.sessionId))
       throw invalid(-32602, 'Codex 会话标识无效');
     if (SESSION_OPEN.has(method)) {
+      // Without a request ID it is no request: nothing answers it, and nothing waits on it.
+      if (typeof id !== 'string' && typeof id !== 'number') return;
+      while (opening) await once(opening.ended.signal, 'abort');
+      signal.throwIfAborted();
+      opening = { id, exhausted: new Set(), ended: new AbortController() };
       names.clear();
       for (const name of negotiate(params?._meta?.coda?.friendMcpNames)) names.add(name);
       value = { jsonrpc: '2.0', id, method, params: { cwd, mcpServers: [], sessionId: params?.sessionId, systemPrompt: params?.systemPrompt,

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { isSessionId } from '../lib/isolated-session.mjs';
+import { isSessionId, PASSING } from '../lib/isolated-session.mjs';
 import { readLines } from './lines.mjs';
 
 // The project machine may grow the `workspace__` tools of its workspace service between a session and its resume: new tools, and
@@ -57,14 +57,17 @@ async function listTools(server, send, signal) {
   throw new Error('反向 MCP 工具列表分页超过限制');
 }
 
-async function routerFetch(url, operation, options) {
+// A request to a server's route that fails for a while (the link, or an HTTP status the router answers while the server is not up) says
+// which server it was for in `unavailable`: that, and only that, is what the adapter takes the opening to have failed for
+// (sealed-adapter.mjs). What the server itself answers, as a JSON-RPC error in a 200, is not it (`rpcError`).
+async function routerFetch(url, operation, options, server) {
   let response;
   try { response = await fetch(url, options); }
   catch (error) {
     options.signal.throwIfAborted();
-    throw new Error(`反向 MCP HTTP 传输失败（${operation}）：${error.cause?.code ?? error.message}`);
+    throw Object.assign(new Error(`反向 MCP HTTP 传输失败（${operation}）：${error.cause?.code ?? error.message}`), server && { unavailable: { server } });
   }
-  if (!response.ok) throw new Error(`反向 MCP HTTP ${response.status}（${operation}）`);
+  if (!response.ok) throw Object.assign(new Error(`反向 MCP HTTP ${response.status}（${operation}）`), PASSING.has(response.status) && server && { unavailable: { server } });
   return response;
 }
 
@@ -83,7 +86,7 @@ export function reverseTools(root, router) {
       const id = method === 'notifications/initialized' ? undefined : randomUUID();
       const operation = `${server} ${method}`;
       const response = await routerFetch(url, operation, { method: 'POST', headers, signal,
-        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) });
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) }, server);
       if (response.status === 202 && id === undefined) return;
       const message = await routerJson(response, operation, signal);
       if (message.id === id && message.error) throw rpcError(server, method, message.error);
