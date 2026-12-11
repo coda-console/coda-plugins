@@ -2,90 +2,135 @@
   "name": "@coda-console/memory",
   "id": "memory",
   "displayName": "研究记忆",
-  "description": "研究仓的长期记忆：零依赖的 OptMem 引擎，记忆是存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，落在行数预算内（预算极小时可能超出几行）；同一 Git 仓库（按宿主给出的 origin 认）在空间里各机器、各检出的会话默认自动接上同一份，读写由持有那份的机器执行；另可把具体的研究仓按项目 ID 显式对空间开放",
-  "icon": { "symbol": "brain", "color": "purple" },
-  "version": "0.5.0",
-  "coda": { "channels": ["stable", "preview"] },
-  "categories": ["Skills 与工具"],
+  "description": "具名的长期研究记忆：零依赖的 OptMem 引擎，每本记忆按名字存在持有它的那台机器的插件状态目录里（只追加的定宽日志加摘要树），唤醒时近处原文、远处摘要，落在行数预算内；装上即全空间生效，仓内 .coda/memory.json 声明了名字的工作区开场才带上记忆说明，空间里任意机器的机主会话都能按名读写，访客一律拒绝",
+  "icon": {
+    "symbol": "brain",
+    "color": "purple"
+  },
+  "version": "1.0.0",
+  "coda": {
+    "channels": [
+      "stable",
+      "preview"
+    ]
+  },
+  "categories": [
+    "Skills 与工具"
+  ],
   "type": "module",
   "main": "main.mjs",
-  "activationEvents": ["onStartupFinished"],
-  "uses": { "coda/thread@1": ["workspace"], "coda/machine@1": ["read"], "coda/project@1": ["read", "repository-identity"], "coda/plugin@1": ["read"] },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "uses": {
+    "coda/thread@1": [
+      "workspace"
+    ],
+    "coda/machine@1": [
+      "read"
+    ],
+    "memory/engine@2": [
+      "peer"
+    ]
+  },
   "contributes": {
     "configuration": {
       "title": "研究记忆",
       "properties": {
-        "memory.enabled": { "title": "启用研究记忆", "type": "boolean", "order": 0, "default": false, "description": "默认关闭，防止安装后打扰代码仓；在需要长期记忆的研究仓开启，或配合插件 Tag（如 research）只对研究仓生效。可按目录覆盖：控制该目录的会话开场是否带上记忆指令。它不拦工具：工具在任何目录都能调，第一次记录就会写进该项目的记忆。" },
-        "memory.wakeLines": { "title": "唤醒行数", "type": "integer", "order": 1, "default": 96, "minimum": 8, "maximum": 1000, "description": "每次唤醒（wake）输出的记忆行数预算，默认 96 行，约 8k tokens。记忆条数的二进制写法里 1 的个数多于预算时会超出几行（如预算 8、511 条记忆时输出 9 行）。项目记忆目录里的 config 文件写了 WAKE_LINES 时以它为准。以本机插件设置层为准，目录覆盖对它不生效。" },
-        "memory.memoryDir": { "title": "记忆目录", "type": "string", "order": 2, "default": ".memory", "description": "旧版仓内记忆目录，只用于首次导入：0.2.x 把记忆写在研究仓里的这个相对目录（日志在其下的 LOG.txt，摘要在 TREE/），现在记忆按项目存在本机插件状态目录里；项目还没有记忆而这里有旧记忆时，导入一次，之后不再读写它。以本机插件设置层为准，目录覆盖对它不生效。" },
-        "memory.shared": {
-          "title": "对空间开放的研究仓",
-          "type": "array",
-          "order": 3,
-          "default": [],
-          "items": {
-            "type": "object",
-            "properties": {
-              "project": { "type": "string", "title": "项目 ID", "description": "这台机器上该研究仓的 Coda 项目 ID：在这台的会话里调 memory_engine_wake，结果里有 localProject 就填 localProject，没有就填 project。同一台机器上同一仓库的另一个检出是另一个项目 ID，别用错检出。" },
-              "name": { "type": "string", "title": "仓名", "description": "给人和 Agent 认的名字，如 company-knowledge；只用于展示，授权只认项目 ID。" }
-            },
-            "required": ["project", "name"]
-          },
-          "description": "默认为空，表示未授予按项目 ID 的显式访问；同一 Git 仓仍按默认规则共用记忆。这里列出的研究仓对空间里别的机器上的会话开放读写（wake、recall、zoom、note，以及配套的 nap 压缩；forget 不开放）：它们指向这台的记忆引擎记录并带上项目 ID 就能接着查和记，落在这台正在使用的同一份日志上。开放时持有机会确认项目身份、检查并导入旧仓内记忆、建出空日志作准备（那个会话不在时，下一次在该仓的本机调用补做），没准备好的仓别的机器调用报 not_ready。删掉一行即撤销，下一次调用起立即被拒；清空整张表撤销的也只是按项目 ID 的显式访问，同一 Git 仓库的默认共用不受影响。只对这台机器上的这些项目生效，不影响别的项目。以本机插件设置层为准，目录覆盖对它不生效。"
+        "memory.wakeLines": {
+          "title": "唤醒行数",
+          "type": "integer",
+          "order": 0,
+          "default": 96,
+          "minimum": 8,
+          "maximum": 1000,
+          "description": "每次唤醒（wake）输出的记忆行数预算，默认 96 行，约 8k tokens；工作区声明了多本时是各本合计的预算，按本均分（每本至少 8 行，放不下的延后）。记忆条数的二进制写法里 1 的个数多于预算时会超出几行。单独唤醒一本而那本目录里的 config 写了 WAKE_LINES 时以 config 为准。以本机插件设置层为准。"
         },
-        "memory.retired": {
-          "title": "停用的本机记忆",
+        "memory.disabledNames": {
+          "title": "停用的记忆本",
           "type": "array",
-          "order": 4,
+          "order": 1,
           "default": [],
           "items": {
             "type": "object",
             "properties": {
-              "project": { "type": "string", "title": "项目 ID", "description": "这台机器上要停用的那份记忆的项目 ID：repo_conflict 的消息里列出了每份所在的机器与项目 ID。" }
+              "name": {
+                "type": "string",
+                "title": "名字",
+                "description": "要在本机停用的记忆本的规范名（小写 slug）：name_conflict 的消息里列出了它与各台机器。"
+              }
             },
-            "required": ["project"]
+            "required": [
+              "name"
+            ]
           },
-          "description": "默认空。同一 Git 仓库在空间里有多份非空记忆时，默认读写会停下（repo_conflict）并列出每份所在的机器与项目 ID，各份原样保留。选定继续用的一份，在其余每份所在的这台机器上把它的项目 ID 加一行写进这里：那份记忆留在本机不删不改，只是不再公布、不再参与同仓选路，之后各端默认都用选定的那份；删掉一项即恢复。只对这台机器上的项目生效，以本机插件设置层为准，目录覆盖对它不生效。"
+          "description": "默认空。同一个名字在空间里有多台机器各有一本时，按名读写会停下（name_conflict）并列出各台。选定继续用的那台，在其余每台把这个名字加一行写进这里：那一本的文件留在本机不删不改，只是对空间不再可见、不再参与按名读写；删掉一行即恢复。每行只存规范名（小写 slug），不合规的行不生效；以本机插件设置层为准。"
         }
       }
     },
     "protocols": [
       {
-        "name": "memory/engine@1",
-        "title": "研究记忆引擎",
-        "description": "一台机器上的研究记忆引擎：记忆是按项目存在持有机插件状态目录里、只追加的定宽文本日志，外加一棵按 2 的幂分层的摘要树；会话通过它唤醒、记录、压缩、检索、下钻与重建摘要。会话省略 target 与 project：本机引擎按会话目录的 Git 来源找到这个研究仓在空间里唯一的那份非空记忆（本机、本机别的检出或别的机器），读写由持有它的机器执行；还没有记忆的仓第一次 note 就地建出。同仓默认共用要求参与的每台机器都装上本插件，宿主支持 coda/project@1 的 repository-identity。只有用户明确要用别台按项目 ID 显式开放的研究仓（设置 memory.shared）时，才让 target 指向持有机的这条记录、再用 project 指明项目。",
+        "name": "memory/engine@2",
+        "title": "研究记忆节点",
+        "description": "一台机器上的研究记忆引擎节点。记录只公布机器名与就绪状态，不含任何记忆本的名字、日志或摘要；会话按名读写（省略 target），由本机引擎经私有流 peer 找到持有那本的机器。",
         "spec": {
           "type": "object",
           "properties": {
-            "name": { "type": "string", "minLength": 1, "title": "机器", "description": "引擎所在机器的名字。" },
-            "status": { "type": "string", "title": "状态", "description": "引擎当前状态的简述。" },
-            "projects": { "type": "integer", "minimum": 0, "title": "项目", "description": "这次运行以来用过记忆工具的项目数。" },
-            "repos": { "type": "string", "title": "已开放的研究仓", "description": "持有方对空间开放的研究仓，由设置 memory.shared 派生，没有开放时不写。内容是 JSON 数组字符串：[{\"name\":\"仓名\",\"project\":\"项目 ID\"}]，用 JSON 解析后取 project 填进工具的 project；名称可以含任何字符，同名的仓以所在机器和 project 区分。" },
-            "held": { "type": "string", "title": "持有的同仓记忆", "description": "这台机器持有的非空记忆，供各机引擎同仓选路，Agent 不用读它。JSON 数组字符串：[{\"repo\":\"仓库来源的摘要\",\"project\":\"项目 ID\"}]，行可带 \"state\"：\"off\"（插件在该目录不生效）或 \"mismatch\"（目录现在的 origin 已不同于归属）；没有时不写。" },
-            "uncertain": { "type": "string", "title": "还没认出的非空记忆", "description": "这台机器上有非空记忆、但还认不出属于哪个仓（或生效范围还没确认），供各机选路不把零命中当成没有历史，Agent 不用读它。JSON 数组字符串，每项是仓库来源的摘要，\"*\" 表示可能属于任何仓；没有时不写。" }
+            "machine": {
+              "type": "string",
+              "minLength": 1,
+              "title": "机器",
+              "description": "引擎所在机器的名字。"
+            },
+            "status": {
+              "type": "string",
+              "title": "状态",
+              "description": "引擎当前状态的简述。"
+            }
           },
-          "required": ["name", "status", "projects"],
+          "required": [
+            "machine",
+            "status"
+          ],
           "additionalProperties": false
         },
         "status": {
           "type": "object",
           "properties": {
-            "ready": { "type": "boolean" }
+            "ready": {
+              "type": "boolean"
+            }
           },
-          "required": [],
+          "required": [
+            "ready"
+          ],
           "additionalProperties": false
         },
-        "resource": { "columns": ["name", "status", "projects", "repos"], "symbol": "brain" },
+        "resource": {
+          "columns": [
+            "machine",
+            "status"
+          ],
+          "symbol": "brain"
+        },
         "operations": {
-          "wake": {
-            "description": "读出当前研究仓的全景记忆：近处逐条原文，远处折叠成摘要（以 #a-b 开头的行是记忆 a 到 b 的一行摘要），总行数落在预算内（预算极小时可能超出几行）。每个会话开工前先调用，省略 target 与 project：同一 Git 仓库在别的机器或别的检出上已有的记忆会自动接上。awake 为 false 且带 next 时，把结果里的 next 对象原样传回（含 part、snapshot、digest），直到 awake 为 true。awake 为 false 且带 blocked 时，要显示的某一块还没压缩：按 nap 的提示用 memory_engine_nap 逐个压完，再重新调用。最后一片可能带 nap（压缩提示），收到就立刻压缩。还没有记忆时返回初始提示，不在仓库里建文件；项目第一次使用时可能先导入旧版留在仓库里的记忆。报 repo_conflict 时同仓有多份非空记忆，按消息让用户选定一份；holder_offline 是持有那份的机器连不上，等它上线；discovery_incomplete 是还没确认完各机公布，稍后重试；repo_mismatch、holder_disabled 说明那份的来源或生效范围变了，按消息恢复。这些都不返回空、不在本机另记另建。只读。",
+          "list": {
+            "description": "列出空间里的具名记忆本：名字、状态（ready；conflict 是多台各有一本）与持有机（machine、machineId、条数）。complete 为 false 时有机器没问到，见 unavailable。有下一页时带 next，作 cursor 传回。只读。",
             "input": {
               "type": "object",
               "properties": {
-                "part": { "type": "integer", "minimum": 1, "description": "读第几片，从 1 起，默认 1。只在上一次结果带 next 时照抄。" },
-                "snapshot": { "type": "integer", "minimum": 1, "description": "上一片结果里 next.snapshot 的值：之后各片都按这个时刻的记忆条数渲染。第一次调用不给。" },
-                "digest": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "续页时须与 part、snapshot 一起原样传回 next.digest，用于校验预算与正文。" },
-                "project": { "type": "string", "minLength": 1, "maxLength": 200, "description": "只在显式使用别台开放的共享仓时填：持有机上被开放仓的项目 ID（见记录的 repos 列）；同仓默认路径不填；续页把 next 原样传回（已含 project），target 照旧。" }
+                "cursor": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64,
+                  "description": "上一页的 next。"
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 200,
+                  "description": "每页至多几本，默认 50。"
+                }
               },
               "required": [],
               "additionalProperties": false
@@ -93,103 +138,493 @@
             "result": {
               "type": "object",
               "properties": {
-                "awake": { "type": "boolean", "description": "是否已读完：只有最后一片（或还没有记忆时）为 true。" },
-                "project": { "type": "string", "description": "这份记忆所属项目的 ID（在持有它的机器上）：持有方把它填进设置 memory.shared 即可显式开放这个仓。" },
-                "localProject": { "type": "string", "description": "记忆不在发起会话的目录上时另给（记忆就在本目录时不带）：发起会话自己目录在本机的项目 ID。要把本机这个目录的研究记忆按项目 ID 显式开放（memory.shared）时填它，不要填 project（那是持有它的机器上的 ID）。" },
-                "machine": { "type": "string", "description": "记忆在别的机器上时给出：持有它的机器名。" },
-                "total": { "type": "integer", "minimum": 0, "description": "此刻记忆的总条数。" },
-                "text": { "type": "string", "description": "这一片的记忆，每行一条，旧的在前；还没有记忆时是初始提示。" },
-                "part": { "type": "integer", "minimum": 1, "description": "这是第几片。" },
-                "parts": { "type": "integer", "minimum": 1, "description": "一共几片。" },
-                "snapshot": { "type": "integer", "minimum": 1, "description": "渲染所按的记忆条数。" },
+                "books": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "state": {
+                        "type": "string",
+                        "enum": [
+                          "ready",
+                          "conflict"
+                        ]
+                      },
+                      "holders": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "machine": {
+                              "type": "string"
+                            },
+                            "machineId": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "total": {
+                              "type": "integer",
+                              "minimum": 0
+                            }
+                          },
+                          "required": [
+                            "machine",
+                            "machineId",
+                            "total"
+                          ],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "state",
+                      "holders"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "complete": {
+                  "type": "boolean",
+                  "description": "是否问遍了空间里的每台机器。"
+                },
+                "unavailable": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "machine": {
+                        "type": "string"
+                      },
+                      "machineId": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "machine",
+                      "machineId"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "next": {
+                  "type": "string",
+                  "description": "下一页的 cursor。"
+                }
+              },
+              "required": [
+                "books",
+                "complete",
+                "unavailable"
+              ],
+              "additionalProperties": false
+            },
+            "safe": true
+          },
+          "create": {
+            "description": "在本机建一本空的具名记忆。先问遍空间：已有同名本返回它的持有机（created 为 false，不覆盖）；有机器问不到报 discovery_incomplete，多台持有报 name_conflict。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64,
+                  "description": "记忆本名：1–64 字节的小写 slug，如 company-knowledge。"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "created": {
+                  "type": "boolean"
+                },
+                "machine": {
+                  "type": "string",
+                  "description": "持有它的机器名。"
+                },
+                "machineId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "name",
+                "created",
+                "machine",
+                "machineId",
+                "total"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "wake": {
+            "description": "读出记忆：近处逐条原文，远处折叠成摘要（#a-b 行是记忆 a 到 b 的摘要），总行数在预算内。省略 name 按工作区的 .coda/memory.json：没声明返回 declared 为 false；声明一本直接唤醒；声明多本返回 books，对 pending 的逐本带 name 与 wakeLines 再调。带 next 就原样传回续读到 awake 为 true；带 blocked 先按 nap 压缩再重调；带 nap 立刻压缩。只读。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64,
+                  "description": "记忆本名；省略按工作区声明。"
+                },
+                "part": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "第几片，只在照抄 next 时给。"
+                },
+                "snapshot": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "照抄 next。"
+                },
+                "digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{16}$",
+                  "description": "照抄 next。"
+                },
+                "wakeLines": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000,
+                  "description": "行数预算；多本时照抄 books 的（多本省略 name 时总预算至少 8）。"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "awake": {
+                  "type": "boolean",
+                  "description": "是否已读完。"
+                },
+                "declared": {
+                  "type": "boolean",
+                  "description": "省略 name 时给出：工作区是否声明了记忆本。"
+                },
+                "books": {
+                  "type": "array",
+                  "description": "工作区声明了多本时给出：各本的预算分配。",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "wakeLines": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "state": {
+                        "type": "string",
+                        "enum": [
+                          "pending",
+                          "deferred"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "wakeLines",
+                      "state"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "problems": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "没有生效的声明文件与原因。"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "machine": {
+                  "type": "string",
+                  "description": "持有它的机器名。"
+                },
+                "machineId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "text": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "parts": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "snapshot": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "wakeLines": {
+                  "type": "integer",
+                  "minimum": 1
+                },
                 "next": {
                   "type": "object",
                   "description": "还没读完时给出：原样传回再调一次。",
                   "properties": {
-                    "part": { "type": "integer", "minimum": 1, "description": "下一片的序号。" },
-                    "snapshot": { "type": "integer", "minimum": 1, "description": "渲染所按的记忆条数。" },
-                    "digest": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "本次分页的校验值，续页时原样传回。" },
-                    "project": { "type": "string", "description": "共享仓才有：续页时一起传回。" }
+                    "name": {
+                      "type": "string"
+                    },
+                    "part": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "snapshot": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "digest": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{16}$"
+                    },
+                    "wakeLines": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
                   },
-                  "required": ["part", "snapshot", "digest"],
+                  "required": [
+                    "name",
+                    "part",
+                    "snapshot",
+                    "digest",
+                    "wakeLines"
+                  ],
                   "additionalProperties": false
                 },
                 "blocked": {
                   "type": "object",
-                  "description": "要显示的某一块还没有摘要，读不出来：先完成压缩。",
+                  "description": "要显示的某一块还没有摘要：先完成压缩。",
                   "properties": {
-                    "block": { "type": "string", "description": "缺摘要的那一块，如 0-31。" },
-                    "pending": { "type": "integer", "minimum": 1, "description": "此刻待压缩的总块数。" }
+                    "name": {
+                      "type": "string"
+                    },
+                    "block": {
+                      "type": "string"
+                    },
+                    "pending": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
                   },
-                  "required": ["block", "pending"],
+                  "required": [
+                    "name",
+                    "block",
+                    "pending"
+                  ],
                   "additionalProperties": false
                 },
                 "nap": {
                   "type": "object",
-                  "description": "一条压缩提示：把 block 这一块压成一行摘要，再调 memory_engine_nap 交回来。",
+                  "description": "压缩提示：把 block 压成一行摘要，用 memory_engine_nap 交回 name、block、summary。",
                   "properties": {
-                    "block": { "type": "string", "description": "要压缩的块，如 0-1、16-31；交回时原样填进 nap 的 block。" },
-                    "limit": { "type": "integer", "minimum": 1, "description": "摘要的 UTF-8 字节数上限。" },
-                    "source": { "type": "string", "enum": ["raw", "summaries"], "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。" },
-                    "text": { "type": "string", "description": "要压缩的内容。" },
-                    "remaining": { "type": "integer", "minimum": 0, "description": "压完这一块之后还剩几块待压缩。" },
-                    "instruction": { "type": "string", "description": "怎么压缩、怎么交回的说明。" },
-                    "project": { "type": "string", "description": "共享仓才有：交摘要时填进 project。" }
+                    "name": {
+                      "type": "string"
+                    },
+                    "block": {
+                      "type": "string",
+                      "description": "要压缩的块，如 0-1、16-31。"
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "摘要的 UTF-8 字节数上限。"
+                    },
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "raw",
+                        "summaries"
+                      ],
+                      "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。"
+                    },
+                    "text": {
+                      "type": "string",
+                      "description": "要压缩的内容。"
+                    },
+                    "remaining": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "压完这一块后还剩几块。"
+                    },
+                    "instruction": {
+                      "type": "string"
+                    }
                   },
-                  "required": ["block", "limit", "source", "text", "remaining", "instruction"],
+                  "required": [
+                    "name",
+                    "block",
+                    "limit",
+                    "source",
+                    "text",
+                    "remaining",
+                    "instruction"
+                  ],
                   "additionalProperties": false
                 }
               },
-              "required": ["awake"],
+              "required": [
+                "awake"
+              ],
               "additionalProperties": false
             },
             "safe": true
           },
           "note": {
-            "description": "追加一条记忆，返回它的编号 id。text 是一行精炼的文本，不能含换行，UTF-8 默认不超过 560 字节（约 186 个汉字）；写有长期价值的新发现或决定，末尾附仓内出处，如 [docs/x.md]。记忆只追加，不能改也不能删。结果里带 nap 时，下一步立刻用 memory_engine_nap 完成压缩。",
+            "description": "向记忆本追加一条，返回编号 id。text 一行，UTF-8 默认不超过 560 字节（约 186 个汉字），写有长期价值的发现或决定，末尾附仓内出处如 [docs/x.md]；只追加，不能改删。工作区只声明一本时可省略 name；已声明而空间里还没有的名字，第一次 note 在本机建出，别的名字须已存在。带 nap 时立刻压缩。",
             "input": {
               "type": "object",
               "properties": {
-                "text": { "type": "string", "minLength": 1, "description": "一行记忆的正文，首尾空白会被去掉。" },
-                "project": { "type": "string", "minLength": 1, "maxLength": 200, "description": "只在显式使用别台开放的共享仓时填：持有机上被开放仓的项目 ID（见记录的 repos 列）；同仓默认路径不填。" }
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "一行记忆的正文。"
+                }
               },
-              "required": ["text"],
+              "required": [
+                "text"
+              ],
               "additionalProperties": false
             },
             "result": {
               "type": "object",
               "properties": {
-                "id": { "type": "integer", "minimum": 0, "description": "这条记忆的编号，从 0 起。" },
-                "date": { "type": "string", "description": "记下的日期，YYYY-MM-DD（本机日期）。" },
-                "total": { "type": "integer", "minimum": 1, "description": "记下之后记忆的总条数。" },
+                "name": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "date": {
+                  "type": "string",
+                  "description": "YYYY-MM-DD，持有机的本地日期。"
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 1
+                },
                 "nap": {
                   "type": "object",
-                  "description": "一条压缩提示：把 block 这一块压成一行摘要，再调 memory_engine_nap 交回来。",
+                  "description": "压缩提示：把 block 压成一行摘要，用 memory_engine_nap 交回 name、block、summary。",
                   "properties": {
-                    "block": { "type": "string", "description": "要压缩的块，如 0-1、16-31；交回时原样填进 nap 的 block。" },
-                    "limit": { "type": "integer", "minimum": 1, "description": "摘要的 UTF-8 字节数上限。" },
-                    "source": { "type": "string", "enum": ["raw", "summaries"], "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。" },
-                    "text": { "type": "string", "description": "要压缩的内容。" },
-                    "remaining": { "type": "integer", "minimum": 0, "description": "压完这一块之后还剩几块待压缩。" },
-                    "instruction": { "type": "string", "description": "怎么压缩、怎么交回的说明。" },
-                    "project": { "type": "string", "description": "共享仓才有：交摘要时填进 project。" }
+                    "name": {
+                      "type": "string"
+                    },
+                    "block": {
+                      "type": "string",
+                      "description": "要压缩的块，如 0-1、16-31。"
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "摘要的 UTF-8 字节数上限。"
+                    },
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "raw",
+                        "summaries"
+                      ],
+                      "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。"
+                    },
+                    "text": {
+                      "type": "string",
+                      "description": "要压缩的内容。"
+                    },
+                    "remaining": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "压完这一块后还剩几块。"
+                    },
+                    "instruction": {
+                      "type": "string"
+                    }
                   },
-                  "required": ["block", "limit", "source", "text", "remaining", "instruction"],
+                  "required": [
+                    "name",
+                    "block",
+                    "limit",
+                    "source",
+                    "text",
+                    "remaining",
+                    "instruction"
+                  ],
                   "additionalProperties": false
                 }
               },
-              "required": ["id", "date", "total"],
+              "required": [
+                "name",
+                "id",
+                "date",
+                "total"
+              ],
               "additionalProperties": false
             }
           },
           "nap": {
-            "description": "完成或查询压缩。记忆每凑满一块（2 条、4 条、8 条……）就要由你把它压成一行摘要。不带参数时返回下一个待压缩的块（nap，含要压缩的原文或两半摘要），没有待压缩的块时 done 为 true。带 block 与 summary 时写下这一块的摘要，并返回下一个待压缩的块。block 照抄提示里的写法（如 0-1、16-31）；summary 是一行文本，不超过提示里 limit 给的字节数，只保留有长期价值的内容，不要编造。块必须按提示的顺序压缩，压错块会被拒绝并告知正确的块。block 与 summary 要么都给，要么都不给。",
+            "description": "完成或查询压缩：记忆每凑满一块（2、4、8……条）要压成一行摘要。不带 block 与 summary 返回下一个待压缩的块，done 为 true 表示没有了；带上就写下这一块的摘要并返回下一个。name、block 照抄提示，summary 一行、不超过提示的 limit 字节，只留长期有价值的内容，不编造，按提示顺序压。",
             "input": {
               "type": "object",
               "properties": {
-                "block": { "type": "string", "pattern": "^\\d+-\\d+$", "description": "要压缩的块，照抄压缩提示里的 block，如 16-31（两端都含）。" },
-                "summary": { "type": "string", "minLength": 1, "description": "这一块的一行摘要。" },
-                "project": { "type": "string", "minLength": 1, "maxLength": 200, "description": "只在显式使用别台开放的共享仓时填：持有机上被开放仓的项目 ID（见记录的 repos 列）；同仓默认路径不填；交摘要只传 target、project、block、summary，不传整个提示。" }
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64,
+                  "description": "照抄提示。"
+                },
+                "block": {
+                  "type": "string",
+                  "pattern": "^\\d+-\\d+$",
+                  "description": "照抄提示的 block，如 16-31。"
+                },
+                "summary": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "这一块的一行摘要。"
+                }
               },
               "required": [],
               "additionalProperties": false
@@ -197,142 +632,338 @@
             "result": {
               "type": "object",
               "properties": {
-                "done": { "type": "boolean", "description": "是否已没有待压缩的块。" },
+                "name": {
+                  "type": "string"
+                },
+                "done": {
+                  "type": "boolean"
+                },
                 "nap": {
                   "type": "object",
-                  "description": "一条压缩提示：把 block 这一块压成一行摘要，再调 memory_engine_nap 交回来。",
+                  "description": "压缩提示：把 block 压成一行摘要，用 memory_engine_nap 交回 name、block、summary。",
                   "properties": {
-                    "block": { "type": "string", "description": "要压缩的块，如 0-1、16-31；交回时原样填进 nap 的 block。" },
-                    "limit": { "type": "integer", "minimum": 1, "description": "摘要的 UTF-8 字节数上限。" },
-                    "source": { "type": "string", "enum": ["raw", "summaries"], "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。" },
-                    "text": { "type": "string", "description": "要压缩的内容。" },
-                    "remaining": { "type": "integer", "minimum": 0, "description": "压完这一块之后还剩几块待压缩。" },
-                    "instruction": { "type": "string", "description": "怎么压缩、怎么交回的说明。" },
-                    "project": { "type": "string", "description": "共享仓才有：交摘要时填进 project。" }
+                    "name": {
+                      "type": "string"
+                    },
+                    "block": {
+                      "type": "string",
+                      "description": "要压缩的块，如 0-1、16-31。"
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "摘要的 UTF-8 字节数上限。"
+                    },
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "raw",
+                        "summaries"
+                      ],
+                      "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。"
+                    },
+                    "text": {
+                      "type": "string",
+                      "description": "要压缩的内容。"
+                    },
+                    "remaining": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "压完这一块后还剩几块。"
+                    },
+                    "instruction": {
+                      "type": "string"
+                    }
                   },
-                  "required": ["block", "limit", "source", "text", "remaining", "instruction"],
+                  "required": [
+                    "name",
+                    "block",
+                    "limit",
+                    "source",
+                    "text",
+                    "remaining",
+                    "instruction"
+                  ],
                   "additionalProperties": false
                 },
-                "status": { "type": "string", "enum": ["saved", "already_settled", "raced"], "description": "带参数时给出。saved：已写下；already_settled：这一块早已压好，什么都没改；raced：写的时候被别的会话抢先，什么都没改。" },
-                "block": { "type": "string", "description": "带参数时回显这次提交的块。" }
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "saved",
+                    "already_settled",
+                    "raced"
+                  ],
+                  "description": "saved：已写下；already_settled：早已压好；raced：被别的会话抢先。后两种什么都没改。"
+                },
+                "block": {
+                  "type": "string"
+                }
               },
-              "required": ["done"],
+              "required": [
+                "name",
+                "done"
+              ],
               "additionalProperties": false
             }
           },
           "recall": {
-            "description": "用正则表达式搜索全部记忆的原文（JavaScript 正则语法，不区分大小写），对整行「#编号 日期 正文」匹配，返回最新的若干条，按从旧到新排列。命中太多时只给最新的一部分，并把 truncated 置为 true：把正则收窄再查。只读。",
+            "description": "用正则（JavaScript 语法，不区分大小写）搜记忆本的全部原文，对整行「#编号 日期 正文」匹配，返回最新的若干条，旧的在前；truncated 为 true 时收窄正则再查。只读。",
             "input": {
               "type": "object",
               "properties": {
-                "pattern": { "type": "string", "minLength": 1, "maxLength": 512, "description": "正则表达式，如 缓存|LRU。" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "最多返回几条，默认 200。" },
-                "project": { "type": "string", "minLength": 1, "maxLength": 200, "description": "只在显式使用别台开放的共享仓时填：持有机上被开放仓的项目 ID（见记录的 repos 列）；同仓默认路径不填。" }
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64
+                },
+                "pattern": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "description": "正则，如 缓存|LRU。"
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 200,
+                  "description": "最多返回几条，默认 200。"
+                }
               },
-              "required": ["pattern"],
+              "required": [
+                "pattern"
+              ],
               "additionalProperties": false
             },
             "result": {
               "type": "object",
               "properties": {
-                "matches": { "type": "integer", "minimum": 0, "description": "命中的总条数。" },
-                "shown": { "type": "integer", "minimum": 0, "description": "这次给出的条数。" },
-                "truncated": { "type": "boolean", "description": "是否只给出了最新的一部分。" },
-                "text": { "type": "string", "description": "命中的记忆，每行一条，旧的在前；没有命中时为空。" }
+                "name": {
+                  "type": "string"
+                },
+                "matches": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "shown": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "text": {
+                  "type": "string"
+                }
               },
-              "required": ["matches", "shown", "truncated", "text"],
+              "required": [
+                "name",
+                "matches",
+                "shown",
+                "truncated",
+                "text"
+              ],
               "additionalProperties": false
             },
             "safe": true
           },
           "zoom": {
-            "description": "把一个块展开成左右两半，逐层下钻直到原文：只有一条记忆的半边给原文，更大的半边给它的摘要（还没压缩的写「尚未压缩」）。block 写 wake 里摘要行开头的范围，如 16-31。只读。",
+            "description": "把块展开成左右两半逐层下钻：一条记忆的半边给原文，更大的给摘要（没压缩的写「尚未压缩」）。block 写 wake 摘要行开头的范围，如 16-31。只读。",
             "input": {
               "type": "object",
               "properties": {
-                "block": { "type": "string", "pattern": "^\\d+-\\d+$", "description": "要展开的块，如 16-31（两端都含）。" },
-                "project": { "type": "string", "minLength": 1, "maxLength": 200, "description": "只在显式使用别台开放的共享仓时填：持有机上被开放仓的项目 ID（见记录的 repos 列）；同仓默认路径不填。" }
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64
+                },
+                "block": {
+                  "type": "string",
+                  "pattern": "^\\d+-\\d+$",
+                  "description": "要展开的块，如 16-31。"
+                }
               },
-              "required": ["block"],
+              "required": [
+                "block"
+              ],
               "additionalProperties": false
             },
             "result": {
               "type": "object",
               "properties": {
-                "block": { "type": "string", "description": "回显展开的块。" },
-                "text": { "type": "string", "description": "左右两半，每半一行；还没有记忆的半边不出现。" }
+                "name": {
+                  "type": "string"
+                },
+                "block": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
               },
-              "required": ["block", "text"],
+              "required": [
+                "name",
+                "block",
+                "text"
+              ],
               "additionalProperties": false
             },
             "safe": true
           },
           "forget": {
-            "description": "丢掉一个块的摘要，以及由它建出来的所有上层摘要（摘要写错或压坏时用），之后按返回的 nap 提示重新压缩。只动摘要，原始记忆一条不少。",
+            "description": "丢掉一个块及由它建出的上层摘要（压坏时用），再按返回的 nap 重新压缩；原始记忆一条不少。只能在持有机本机用。",
             "input": {
               "type": "object",
               "properties": {
-                "block": { "type": "string", "pattern": "^\\d+-\\d+$", "description": "要丢掉摘要的块，如 16-31（两端都含）。" }
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64
+                },
+                "block": {
+                  "type": "string",
+                  "pattern": "^\\d+-\\d+$",
+                  "description": "要丢掉摘要的块，如 16-31。"
+                }
               },
-              "required": ["block"],
+              "required": [
+                "block"
+              ],
               "additionalProperties": false
             },
             "result": {
               "type": "object",
               "properties": {
-                "forgotten": { "type": "integer", "minimum": 1, "description": "丢掉的摘要条数。" },
-                "from": { "type": "string", "description": "被丢掉的摘要里最小、最靠前的那一块。" },
+                "name": {
+                  "type": "string"
+                },
+                "forgotten": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "from": {
+                  "type": "string"
+                },
                 "nap": {
                   "type": "object",
-                  "description": "一条压缩提示：把 block 这一块压成一行摘要，再调 memory_engine_nap 交回来。",
+                  "description": "压缩提示：把 block 压成一行摘要，用 memory_engine_nap 交回 name、block、summary。",
                   "properties": {
-                    "block": { "type": "string", "description": "要压缩的块，如 0-1、16-31；交回时原样填进 nap 的 block。" },
-                    "limit": { "type": "integer", "minimum": 1, "description": "摘要的 UTF-8 字节数上限。" },
-                    "source": { "type": "string", "enum": ["raw", "summaries"], "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。" },
-                    "text": { "type": "string", "description": "要压缩的内容。" },
-                    "remaining": { "type": "integer", "minimum": 0, "description": "压完这一块之后还剩几块待压缩。" },
-                    "instruction": { "type": "string", "description": "怎么压缩、怎么交回的说明。" },
-                    "project": { "type": "string", "description": "共享仓才有：交摘要时填进 project。" }
+                    "name": {
+                      "type": "string"
+                    },
+                    "block": {
+                      "type": "string",
+                      "description": "要压缩的块，如 0-1、16-31。"
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "摘要的 UTF-8 字节数上限。"
+                    },
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "raw",
+                        "summaries"
+                      ],
+                      "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。"
+                    },
+                    "text": {
+                      "type": "string",
+                      "description": "要压缩的内容。"
+                    },
+                    "remaining": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "压完这一块后还剩几块。"
+                    },
+                    "instruction": {
+                      "type": "string"
+                    }
                   },
-                  "required": ["block", "limit", "source", "text", "remaining", "instruction"],
+                  "required": [
+                    "name",
+                    "block",
+                    "limit",
+                    "source",
+                    "text",
+                    "remaining",
+                    "instruction"
+                  ],
                   "additionalProperties": false
                 }
               },
-              "required": ["forgotten", "from"],
+              "required": [
+                "name",
+                "forgotten",
+                "from"
+              ],
               "additionalProperties": false
             }
-          },
-          "where": {
-            "description": "确认记忆的位置，不读任何笔记原文。省略 target 与 project：本机调用返回发起会话所在目录在本机的项目 ID（把本机这个目录显式开放时填它）；别的机器不带 project 调用（同仓位置探测）时，持有端按发起会话的目录现查回答这个仓非空记忆所在的项目，判空与读写走同一套持有端判定，自己不返回笔记、不绑定归属、不迁移。没有时报 not_holder，目录停用或插件 Tag 不符报 holder_disabled。只读。",
+          }
+        },
+        "streams": {
+          "peer": {
+            "description": "各机研究记忆插件之间的私有通道，不开放给会话与好友：POST 一个 JSON 请求 { action, name?, input? }，按名查询（probe）、列本（list）与转发读写（wake、note、nap、recall、zoom），请求体上限 64 KiB，响应 no-store。",
+            "shape": "write",
             "input": {
               "type": "object",
               "properties": {},
-              "required": [],
               "additionalProperties": false
-            },
-            "result": {
-              "type": "object",
-              "properties": {
-                "project": { "type": "string", "description": "记忆所在的项目 ID：本机调用是本机目录的项目 ID；别的机器探测时是持有端确认的那份非空记忆的项目 ID。" }
-              },
-              "required": ["project"],
-              "additionalProperties": false
-            },
-            "safe": true
+            }
           }
         },
         "permissions": {
-          "use": { "title": "读写当前研究仓的记忆", "sessions": true, "operations": ["wake", "note", "nap", "recall", "zoom", "forget", "where"] }
+          "use": {
+            "title": "按名读写空间里的具名研究记忆",
+            "sessions": true,
+            "operations": [
+              "list",
+              "create",
+              "wake",
+              "note",
+              "nap",
+              "recall",
+              "zoom",
+              "forget"
+            ]
+          },
+          "peer": {
+            "title": "研究记忆插件在各机之间按名查询与转发读写（只给本插件自己）",
+            "streams": [
+              "peer"
+            ]
+          }
         }
       }
     ],
-    "protocolImplementations": ["memory/engine@1"],
-    "skills": ["skills/research-memory"],
-    "instructions": { "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/instructions.mjs\"" }
+    "protocolImplementations": [
+      "memory/engine@2"
+    ],
+    "skills": [
+      "skills/research-memory"
+    ],
+    "instructions": {
+      "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/instructions.mjs\""
+    }
   },
-  "engines": { "node": ">=24", "coda": 47 },
+  "engines": {
+    "node": ">=24",
+    "coda": 71
+  },
   "license": "MIT",
-  "repository": { "type": "git", "url": "git+https://github.com/coda-console/coda-plugins.git", "directory": "plugins/memory" },
-  "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "lib", "scripts", "skills", "README.md"]
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/memory"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "main.mjs",
+    "lib",
+    "scripts",
+    "skills",
+    "README.md"
+  ]
 }

@@ -1,4 +1,4 @@
-// memory 插件的架构规则：PLAN_5L.md L2 的 R1–R6，加上 R7（L1 §1.2–§1.5 的导出签名锁定）。唯一规则源。
+// memory 插件（1.0 具名记忆本，协议 memory/engine@2，Level 71）的架构规则：R1–R6，加上 R7（各模块的导出签名锁定）。唯一规则源。
 //
 //   node .dickda/lints/memory-architecture.mjs              有问题逐行打印，退出码 1（dickda lint 就是这么跑的）
 //   node .dickda/lints/memory-architecture.mjs --self-test  规则自检：往插件的临时副本里逐条种入违规，每条都必须被对应的规则抓到
@@ -27,36 +27,44 @@ const FORBIDDEN_TEXT = [[/\bfetch\s*\(/, 'fetch('], [/WebSocket/, 'WebSocket']];
 const DELETED = [`${PLUGIN}/scripts/setup.mjs`, `${PLUGIN}/scripts/sync-project.mjs`, `${PLUGIN}/lib/mnemon.mjs`, `${PLUGIN}/lib/card.mjs`,
   `${PLUGIN}/lib/repo-cards.mjs`, `${PLUGIN}/lib/sync.mjs`, `${PLUGIN}/.coda`, `${TESTS}/card.test.mjs`, `${TESTS}/mnemon.test.mjs`,
   `${TESTS}/repo-cards.test.mjs`, `${TESTS}/sync.test.mjs`, `${TESTS}/fake-mnemon.mjs`, `${TESTS}/lock-child.mjs`];
-const RESIDUE = /mnemon|embedding|sqlite|autoSync|syncSchedule|lazySync|pull_request|appendToId|supersedes|memory_engine_(?:search|get|remember|link|archive)(?![\w])/gi;
+// 0.4/0.5 的兼容路径（按项目与 Git 来源定位、显式开放、仓内旧目录导入、归属文件）也算残留：1.0 只按名字。
+const RESIDUE = /mnemon|embedding|sqlite|autoSync|syncSchedule|lazySync|pull_request|appendToId|supersedes|memory_engine_(?:search|get|remember|link|archive|where)(?![\w])|memory\.(?:enabled|shared|memoryDir|retired)\b|repository-identity|repo_conflict|importLegacy|legacyPending|repoBind|repoGet/gi;
 // R4：L1 §1.1 的依赖方向。数字是层，只能 import 层数更小的模块（下层不认识上层，同层互不认识）。
-const LAYER = { 'lib/definitions.mjs': 0, 'lib/optmem.mjs': 1, 'lib/settings.mjs': 1, 'lib/queue.mjs': 1, 'lib/store.mjs': 2, 'lib/service.mjs': 3,
-  'main.mjs': 4, 'scripts/instructions.mjs': 4 };
-const FS_ALLOWED = new Set(['lib/store.mjs', 'lib/settings.mjs', 'lib/queue.mjs', 'scripts/instructions.mjs']);
+const LAYER = { 'lib/definitions.mjs': 0, 'lib/optmem.mjs': 1, 'lib/settings.mjs': 1, 'lib/queue.mjs': 1, 'lib/declarations.mjs': 1, 'lib/store.mjs': 2,
+  'lib/service.mjs': 3, 'main.mjs': 4, 'scripts/instructions.mjs': 4, 'scripts/claim.mjs': 4 };
+// 两个脚本只用 node:fs 认出自己是被直接运行的（realpathSync），读写都经 lib。
+const FS_ALLOWED = new Set(['lib/store.mjs', 'lib/queue.mjs', 'lib/declarations.mjs', 'scripts/instructions.mjs', 'scripts/claim.mjs']);
+// 脚本只许 import 这些插件模块：开场脚本不加载引擎，认领脚本只经 service.mjs 的 claim 写。
+const SCRIPT_IMPORTS = { 'scripts/instructions.mjs': ['lib/declarations.mjs'], 'scripts/claim.mjs': ['lib/service.mjs', 'lib/definitions.mjs'] };
 // R5：清单里写死的部分（其余数字与 definitions.mjs 比）。
-const USES = { 'coda/thread@1': ['workspace'], 'coda/machine@1': ['read'], 'coda/project@1': ['read', 'repository-identity'], 'coda/plugin@1': ['read'] };
+const PROTOCOL = 'memory/engine@2', STREAM = 'peer', LEVEL = 71, MIN_VERSION = [1, 0, 0], TOOL_BYTES_MAX = 12288;
+const USES = { 'coda/thread@1': ['workspace'], 'coda/machine@1': ['read'], [PROTOCOL]: [STREAM] };
 const FILES = ['main.mjs', 'lib', 'scripts', 'skills', 'README.md'];
-const SETTINGS = ['memory.enabled', 'memory.wakeLines', 'memory.memoryDir', 'memory.shared', 'memory.retired'];
-const REQUIRED = { wake: [], note: ['text'], nap: [], recall: ['pattern'], zoom: ['block'], forget: ['block'], where: [] };
-const BLOCK_PATTERN = '^\\d+-\\d+$', PROTOCOL = 'memory/engine@1', MIN_VERSION = [0, 3, 0];
+const SETTINGS = ['memory.wakeLines', 'memory.disabledNames'];
+const REQUIRED = { list: [], create: ['name'], wake: [], note: ['text'], nap: [], recall: ['pattern'], zoom: ['block'], forget: ['block'] };
+const BLOCK_PATTERN = '^\\d+-\\d+$', NAME_PATTERN = '^[a-z0-9]+(?:-[a-z0-9]+)*$';
+// 公开的节点记录只许这些字段：机器名与就绪状态，不含任何记忆本的名字、项目、日志或摘要。
+const RECORD_SPEC = ['machine', 'status'], RECORD_STATUS = ['ready'];
 // R6：写路径收口。
-const WRITERS = /\b(?:logAppend|logPrepare|treePut|treeDrop|importLegacy|repoBind)\b/, WRITER_FILES = new Set(['lib/store.mjs', 'lib/service.mjs']);
-const LOCK = /\bwithProjectLock\b/, LOCK_FILES = new Set(['lib/queue.mjs', 'lib/service.mjs']);
+const WRITERS = /\b(?:logAppend|logPrepare|treePut|treeDrop|copyStore)\b/, WRITER_FILES = new Set(['lib/store.mjs', 'lib/service.mjs']);
+const LOCK = /\bwithBookLock\b/, LOCK_FILES = new Set(['lib/queue.mjs', 'lib/service.mjs']);
 // R7：锁定的导出。三个引擎模块只许用 `export [async] function` 导出下面这些，参数表逐字相同（不计空白）。
 const SIGNATURES = {
   'lib/optmem.mjs': ['function cover(T, budget)', 'function parseBlock(text)', 'function blockLabel(block)', 'function pendingBlocks(T, countAt, limit)',
     'function pendingCount(T, countAt)', 'function checkText(text, entryChars)', 'function encodeLog(id, date, text)', 'function decodeLog(buf, index)',
     'function encodeTree(text)', 'function decodeTree(buf)', 'function paginate(lines, { partChars, partLines })', 'function parseConfig(text, where)'],
-  'lib/store.mjs': ['async function openStore(root, memoryDir, { wakeLines })', 'async function legacyPending(store, repoDir, memoryDir)',
-    'async function importLegacy(store, lock, repoDir, memoryDir, repo = null)', 'async function logCount(store)', 'async function logExists(store)', 'async function logPrepare(store, lock)', 'async function logSlice(store, lo, hi)',
-    'async function* logScan(store, T)', 'async function treeCount(store, size)', 'async function treeGet(store, block)',
-    'async function logAppend(store, lock, date, text)', 'async function treePut(store, lock, block, text)', 'async function treeDrop(store, lock, block, T)',
-    'async function repoGet(store)', 'async function repoBind(store, lock, repo)'],
-  'lib/service.mjs': ['async function wake(ctx, { part = 1, snapshot } = {})', 'async function note(ctx, { text } = {})', 'async function nap(ctx, { block, summary } = {})',
-    'async function recall(ctx, { pattern, limit } = {})', 'async function zoom(ctx, { block } = {})', 'async function forget(ctx, { block } = {})',
-    'async function owner(ctx, repo)'],
+  'lib/store.mjs': ['async function openStore(root, memoryDir, { wakeLines })', 'async function logCount(store)', 'async function logExists(store)',
+    'async function logPrepare(store, lock)', 'async function logSlice(store, lo, hi)', 'async function* logScan(store, T)', 'async function treeCount(store, size)',
+    'async function treeGet(store, block)', 'async function logAppend(store, lock, date, text)', 'async function treePut(store, lock, block, text)',
+    'async function treeDrop(store, lock, block, T)', 'async function storeNames(root, rel)', 'async function checkStore(store)', 'async function copyStore(source, target, lock)'],
+  'lib/service.mjs': ['async function count(ctx)', 'async function books(ctx, skip = [])', 'async function create(ctx)',
+    'async function claim({ stateDir, project, name, apply = false })', 'async function wake(ctx, { part = 1, snapshot } = {})', 'async function note(ctx, { text } = {})',
+    'async function nap(ctx, { block, summary } = {})', 'async function recall(ctx, { pattern, limit } = {})', 'async function zoom(ctx, { block } = {})',
+    'async function forget(ctx, { block } = {})'],
+  'lib/declarations.mjs': ['async function readDeclarations(root, members)'],
 };
-const DEFINITIONS = ['CONFIG_FILE', 'DEFAULT_MEMORY_DIR', 'ENTRY_MAX', 'KNOBS', 'LOG_FILE', 'LOG_REC', 'OPERATIONS', 'PART_CHARS_MAX', 'PART_LINES_MAX',
-  'PATTERN_MAX', 'RAW_MAX', 'READ_ONLY', 'RECALL_LIMIT_MAX', 'RESULT_BYTES_MAX', 'TREE_DIR', 'TREE_REC', 'WAKE_LINES_MAX', 'WAKE_LINES_MIN', 'fail'];
+const DEFINITIONS = ['CONFIG_FILE', 'ENTRY_MAX', 'KNOBS', 'LIST_LIMIT_MAX', 'LOG_FILE', 'LOG_REC', 'NAME_MAX', 'OPERATIONS', 'PART_CHARS_MAX', 'PART_LINES_MAX',
+  'PATTERN_MAX', 'RAW_MAX', 'READ_ONLY', 'RECALL_LIMIT_MAX', 'RESULT_BYTES_MAX', 'TREE_DIR', 'TREE_REC', 'WAKE_LINES_MAX', 'WAKE_LINES_MIN', 'fail', 'isName'];
 
 // ---- 源码扫描 ----
 
@@ -216,8 +224,8 @@ export function checkMemoryPlugin(root) {
       if (match) add('R2 禁用能力', `${where}:${lineNumber(source, match.index)} 不得出现 ${text}（注释里也不行）`);
     }
     const writer = WRITERS.exec(source), locker = LOCK.exec(source);
-    if (writer && !WRITER_FILES.has(rel)) add('R6 写路径收口', `${where}:${lineNumber(source, writer.index)} 出现 ${writer[0]}：四个写函数（logAppend、treePut、treeDrop、importLegacy）的名字只许出现在 lib/store.mjs（定义）与 lib/service.mjs（调用），注释里也不行`);
-    if (locker && !LOCK_FILES.has(rel)) add('R6 写路径收口', `${where}:${lineNumber(source, locker.index)} 出现 withProjectLock：它只许在 lib/queue.mjs 定义、在 lib/service.mjs 调用，注释里也不行`);
+    if (writer && !WRITER_FILES.has(rel)) add('R6 写路径收口', `${where}:${lineNumber(source, writer.index)} 出现 ${writer[0]}：五个写函数（logAppend、logPrepare、treePut、treeDrop、copyStore）的名字只许出现在 lib/store.mjs（定义）与 lib/service.mjs（调用），注释里也不行`);
+    if (locker && !LOCK_FILES.has(rel)) add('R6 写路径收口', `${where}:${lineNumber(source, locker.index)} 出现 withBookLock：它只许在 lib/queue.mjs 定义、在 lib/service.mjs 调用，注释里也不行`);
 
     let scanned;
     try { scanned = importsOf(source); } catch (error) { add('R1 零依赖', `${where} 解析不了（${error.message}），无法核对它的 import`); continue; }
@@ -237,7 +245,7 @@ export function checkMemoryPlugin(root) {
       if (!existsSync(join(pluginDir, target)) || !statSync(join(pluginDir, target)).isFile()) { add('R1 零依赖', `${at} 的 ${specifier} 不存在`); continue; }
       if (rel.startsWith('lib/') && (target === 'main.mjs' || target.startsWith('scripts/'))) add('R4 分层', `${at}：lib/ 不得 import ${target}`);
       if (rel === 'lib/store.mjs' && (target === 'lib/service.mjs' || target === 'lib/queue.mjs')) add('R4 分层', `${at}：store.mjs 不得 import ${target}`);
-      if (rel === 'scripts/instructions.mjs' && target !== 'lib/settings.mjs' && target !== 'lib/definitions.mjs') add('R4 分层', `${at}：instructions.mjs 只许 import lib/settings.mjs 与 lib/definitions.mjs（不加载引擎）`);
+      if (SCRIPT_IMPORTS[rel] && !SCRIPT_IMPORTS[rel].includes(target)) add('R4 分层', `${at}：${rel} 只许 import ${SCRIPT_IMPORTS[rel].join('、')}`);
       if (layer !== undefined && LAYER[target] !== undefined && LAYER[target] >= layer) add('R4 分层', `${at}：${rel} 不得 import ${target}（依赖只能指向更下层）`);
     }
 
@@ -261,10 +269,11 @@ export function checkMemoryPlugin(root) {
   let definitions;
   try { definitions = createRequire(import.meta.url)(join(pluginDir, 'lib/definitions.mjs')); } catch (error) { add('R5 清单契约', `加载不了 lib/definitions.mjs：${error.message}`); return problems; }
   if (!isDeepStrictEqual(Object.keys(definitions).sort(), DEFINITIONS)) add('R7 签名锁定', `lib/definitions.mjs 的导出应恰为 ${DEFINITIONS.join('、')}`);
-  const { KNOBS, OPERATIONS, READ_ONLY, WAKE_LINES_MIN, WAKE_LINES_MAX, DEFAULT_MEMORY_DIR, RECALL_LIMIT_MAX, PATTERN_MAX } = definitions;
+  const { KNOBS, OPERATIONS, READ_ONLY, WAKE_LINES_MIN, WAKE_LINES_MAX, RECALL_LIMIT_MAX, PATTERN_MAX, LIST_LIMIT_MAX, NAME_MAX } = definitions;
   const r5 = message => add('R5 清单契约', message), same = isDeepStrictEqual;
   const version = /^(\d+)\.(\d+)\.(\d+)$/.exec(manifest.version ?? '')?.slice(1).map(Number);
   if (!version || [0, 1, 2].map(k => Math.sign(version[k] - MIN_VERSION[k])).find(Boolean) === -1) r5(`version 须是不低于 ${MIN_VERSION.join('.')} 的 x.y.z，现在是 ${manifest.version}`);
+  if (manifest.engines?.coda !== LEVEL) r5(`engines.coda 须为 ${LEVEL}（工作区成员 members 与 CODA_WORKSPACE_MEMBERS 的 Level）`);
   if (!same(manifest.uses, USES)) r5(`uses 须恰为 ${JSON.stringify(USES)}`);
   if (!same(manifest.files, FILES)) r5(`files 须恰为 ${JSON.stringify(FILES)}`);
   if (manifest.optionalUses !== undefined) r5('不得有 optionalUses');
@@ -276,46 +285,64 @@ export function checkMemoryPlugin(root) {
   const expectSetting = (key, expected) => {
     for (const [field, value] of Object.entries(expected)) if (settings[key] && !same(settings[key][field], value)) r5(`${key} 的 ${field} 须为 ${JSON.stringify(value)}（definitions.mjs），现在是 ${JSON.stringify(settings[key][field])}`);
   };
-  expectSetting('memory.enabled', { type: 'boolean', default: false });
   expectSetting('memory.wakeLines', { type: 'integer', default: KNOBS.WAKE_LINES, minimum: WAKE_LINES_MIN, maximum: WAKE_LINES_MAX });
-  expectSetting('memory.memoryDir', { type: 'string', default: DEFAULT_MEMORY_DIR });
-  expectSetting('memory.shared', { type: 'array', default: [] });
-  expectSetting('memory.retired', { type: 'array', default: [] });
+  expectSetting('memory.disabledNames', { type: 'array', default: [] });
+  if (settings['memory.disabledNames'] && !same(Object.keys(settings['memory.disabledNames'].items?.properties ?? {}), ['name'])) r5('memory.disabledNames 的每行只存规范名：items.properties 须恰为 name');
 
   const protocols = manifest.contributes?.protocols ?? [];
   if (protocols.length !== 1 || protocols[0]?.name !== PROTOCOL) r5(`须恰好声明一个协议 ${PROTOCOL}`);
   if (!same(manifest.contributes?.protocolImplementations, [PROTOCOL])) r5(`protocolImplementations 须恰为 ["${PROTOCOL}"]`);
   const protocol = protocols.find(item => item?.name === PROTOCOL) ?? {}, operations = protocol.operations ?? {};
+  // 公开的节点记录：封闭 schema，只有机器名与就绪状态。
+  for (const [what, schema, keys] of [['spec', protocol.spec, RECORD_SPEC], ['status', protocol.status, RECORD_STATUS]]) {
+    if (schema?.additionalProperties !== false || !same(Object.keys(schema?.properties ?? {}), keys)) r5(`记录的 ${what} 须是封闭 schema，字段恰为 ${keys.join('、')}（不公布任何记忆本的名字、项目、日志或摘要）`);
+  }
   if (!same(Object.keys(operations), OPERATIONS)) r5(`操作须恰为 ${OPERATIONS.join('、')}（按这个顺序），现在是 ${Object.keys(operations).join('、')}`);
-  if (!same(Object.keys(protocol.permissions ?? {}), ['use'])) r5('permissions 须恰有 use 一组');
+  // 权限：公开工具一组开放给会话；私有流单独一组，不开放给会话，也不夹带操作。
+  if (!same(Object.keys(protocol.permissions ?? {}), ['use', STREAM])) r5(`permissions 须恰有 use 与 ${STREAM} 两组`);
   if (!same(protocol.permissions?.use?.operations, OPERATIONS)) r5(`permissions.use.operations 须恰为 ${OPERATIONS.join('、')}`);
   if (protocol.permissions?.use?.sessions !== true) r5('permissions.use.sessions 须为 true');
+  if (protocol.permissions?.use?.streams !== undefined) r5('permissions.use 不得含流：私有流不对会话开放');
+  const peer = protocol.permissions?.[STREAM] ?? {};
+  if (peer.sessions !== undefined || peer.operations !== undefined || peer.read !== undefined || !same(peer.streams, [STREAM])) r5(`permissions.${STREAM} 须只含流 ${STREAM}，不写 sessions、operations、read（私有流只给本插件自己）`);
+  if (!same(Object.keys(protocol.streams ?? {}), [STREAM])) r5(`streams 须恰有 ${STREAM}`);
+  if (manifest.contributes?.friendStreams !== undefined) r5('不得有 contributes.friendStreams：私有流不对好友开放');
   const keysDeep = (node, visit, path = '') => {
     if (node === null || typeof node !== 'object') return;
     for (const [key, value] of Object.entries(node)) { visit(key, value, path); keysDeep(value, visit, `${path}/${key}`); }
   };
+  let toolBytes = 0;
   for (const name of OPERATIONS) {
     const operation = operations[name];
     if (!operation) continue;
+    toolBytes += Buffer.byteLength(JSON.stringify({ name: `memory_engine_${name}`, description: operation.description, inputSchema: operation.input }));
+    if (/每个会话|开工前先调|开场先调/.test(operation.description ?? '')) r5(`${name} 的 description 不得要求每个会话无条件先调用`);
     if ((operation.safe === true) !== READ_ONLY.includes(name)) r5(`${name} 的 safe：只读操作（${READ_ONLY.join('、')}）恰好标 safe: true，其余不标`);
     const input = operation.input ?? {};
     if (input.type !== 'object' || input.additionalProperties !== false) r5(`${name} 的 input 根须为 type: object 且 additionalProperties: false`);
     if (!same(input.required ?? [], REQUIRED[name])) r5(`${name} 的 input.required 须为 ${JSON.stringify(REQUIRED[name])}`);
+    if (name !== 'list' && (input.properties?.name?.pattern !== NAME_PATTERN || input.properties?.name?.maxLength !== NAME_MAX)) r5(`${name} 的 input 须有 name（pattern ${JSON.stringify(NAME_PATTERN)}、maxLength ${NAME_MAX}）`);
+    if (operation.result?.additionalProperties !== false) r5(`${name} 的 result 根须为 additionalProperties: false`);
     keysDeep(input, (key, value, path) => {
       if (['oneOf', 'anyOf', 'allOf', '$ref'].includes(key)) r5(`${name} 的 input 不得用 ${key}`);
       if (path.endsWith('/properties') && key === 'target') r5(`${name} 的 input 不得有 target（会话调用时由宿主路由到本机）`);
+      if (path.endsWith('/properties') && key === 'project') r5(`${name} 的 input 不得有 project：1.0 只按名字定位`);
       if (path.endsWith('/properties') && key === 'block' && (value?.type !== 'string' || value?.pattern !== BLOCK_PATTERN)) r5(`${name} 的 block 须为 type: string、pattern: ${JSON.stringify(BLOCK_PATTERN)}`);
     });
   }
-  const limit = operations.recall?.input?.properties?.limit, pattern = operations.recall?.input?.properties?.pattern;
+  // 宿主列给会话时另加自己的字段（coda plugin check 给出精确字节）；这里按名字、说明与入参 schema 的 JSON 计，同样不得超过上限。
+  if (toolBytes > TOOL_BYTES_MAX) r5(`公开工具的说明与入参合计 ${toolBytes} B，超过 ${TOOL_BYTES_MAX} B`);
+  const limit = operations.recall?.input?.properties?.limit, pattern = operations.recall?.input?.properties?.pattern, page = operations.list?.input?.properties?.limit;
   if (limit && (limit.minimum !== 1 || limit.maximum !== RECALL_LIMIT_MAX)) r5(`recall 的 limit 须为 1–${RECALL_LIMIT_MAX}（definitions.mjs 的 RECALL_LIMIT_MAX）`);
   if (pattern && pattern.maxLength !== PATTERN_MAX) r5(`recall 的 pattern.maxLength 须为 ${PATTERN_MAX}（definitions.mjs 的 PATTERN_MAX）`);
+  if (page && (page.minimum !== 1 || page.maximum !== LIST_LIMIT_MAX)) r5(`list 的 limit 须为 1–${LIST_LIMIT_MAX}（definitions.mjs 的 LIST_LIMIT_MAX）`);
+  const wakeLines = operations.wake?.input?.properties?.wakeLines;
+  if (wakeLines && (wakeLines.minimum !== 1 || wakeLines.maximum !== WAKE_LINES_MAX)) r5(`wake 的 wakeLines 须为 1–${WAKE_LINES_MAX}（旧库 config 的 WAKE_LINES 可小于 ${WAKE_LINES_MIN}，续页照抄 next）`);
   // 清单的说明文字里给人看的数字，也要等于 definitions.mjs 里的值。
   for (const [what, text, phrase] of [
     ['note 的 description', operations.note?.description, `${KNOBS.ENTRY_CHARS} 字节`],
     ['memory.wakeLines 的 description', settings['memory.wakeLines']?.description, `${KNOBS.WAKE_LINES} 行`],
     ['recall 的 limit 的 description', limit?.description, `${RECALL_LIMIT_MAX}`],
-    ['memory.memoryDir 的 description', settings['memory.memoryDir']?.description, '只用于首次导入'],
   ]) if (typeof text === 'string' && !text.includes(phrase)) r5(`${what} 须写明「${phrase}」（definitions.mjs 里的值）`);
   return problems;
 }
@@ -365,7 +392,10 @@ const SEEDS = [
   ['R3', '删除清单里的测试文件名', create(`${TESTS}/lock-child.mjs`, '')],
   ['R3', 'SKILL.md 里的旧工具名', append('skills/research-memory/SKILL.md', '先用 memory_engine_search 查。')],
   ['R3', '代码注释里的旧字样', append('lib/queue.mjs', '// 避免 SQLITE_BUSY')],
-  ['R3', '清单里的旧设置', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.memoryDir'].description += ' autoSync'; })],
+  ['R3', '清单里的旧设置', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.wakeLines'].description += ' autoSync'; })],
+  ['R3', '代码里的 0.5 设置名', append('main.mjs', "const shared = raw => raw['memory.shared'];")],
+  ['R3', 'SKILL.md 里的旧状态', append('skills/research-memory/SKILL.md', '报 repo_conflict 时按 memory.retired 停用。')],
+  ['R3', 'service 里的旧归属函数', append('lib/service.mjs', '// 首写后 repoBind')],
   ['R3', 'README 正文里提旧引擎', prepend('README.md', '索引由 mnemon 派生。')],
   ['R4', 'optmem 碰文件系统', prepend('lib/optmem.mjs', "import { readFileSync } from 'node:fs';")],
   ['R4', 'service 碰文件系统', prepend('lib/service.mjs', "import { readFile } from 'node:fs/promises';")],
@@ -375,13 +405,32 @@ const SEEDS = [
   ['R4', 'store import queue', prepend('lib/store.mjs', "import { projectDir } from './queue.mjs';")],
   ['R4', 'store import service', prepend('lib/store.mjs', "import { wake } from './service.mjs';")],
   ['R4', 'instructions 加载引擎', prepend('scripts/instructions.mjs', "import { openStore } from '../lib/store.mjs';")],
+  ['R4', 'instructions 读设置', prepend('scripts/instructions.mjs', "import { readSettings } from '../lib/settings.mjs';")],
+  ['R4', 'claim 绕过 service 直接写', prepend('scripts/claim.mjs', "import { openStore } from '../lib/store.mjs';")],
+  ['R4', 'declarations 加载引擎（同层以上）', prepend('lib/declarations.mjs', "import { openStore } from './store.mjs';")],
+  ['R4', 'settings 碰文件系统', prepend('lib/settings.mjs', "import { readFileSync } from 'node:fs';")],
   ['R4', 'optmem import store（向上）', prepend('lib/optmem.mjs', "import { logCount } from './store.mjs';")],
   ['R4', 'settings import queue（同层）', prepend('lib/settings.mjs', "import { projectDir } from './queue.mjs';")],
   ['R4', '模块表里的文件没了', dir => rmSync(join(dir, PLUGIN, 'scripts/instructions.mjs'))],
   ['R5', '操作顺序', manifestEdit((manifest, protocol) => { const { wake, note, ...rest } = protocol.operations; protocol.operations = { note, wake, ...rest }; })],
-  ['R5', '多一个操作', manifestEdit((manifest, protocol) => { protocol.operations.search = protocol.operations.recall; })],
+  ['R5', '多一个操作', manifestEdit((manifest, protocol) => { protocol.operations.where = protocol.operations.recall; })],
   ['R5', 'permissions 的操作', manifestEdit((manifest, protocol) => { protocol.permissions.use.operations.pop(); })],
   ['R5', 'sessions', manifestEdit((manifest, protocol) => { protocol.permissions.use.sessions = false; })],
+  ['R5', '私有流开放给会话', manifestEdit((manifest, protocol) => { protocol.permissions.peer.sessions = true; })],
+  ['R5', '私有流进了 use 组', manifestEdit((manifest, protocol) => { protocol.permissions.use.streams = ['peer']; delete protocol.permissions.peer; })],
+  ['R5', '私有流组夹带操作', manifestEdit((manifest, protocol) => { protocol.permissions.peer.operations = ['forget']; protocol.permissions.use.operations = protocol.permissions.use.operations.filter(op => op !== 'forget'); })],
+  ['R5', '私有流开放给好友', manifestEdit(manifest => { manifest.contributes.friendStreams = ['memory/engine@2/peer']; })],
+  ['R5', '多一条流', manifestEdit((manifest, protocol) => { protocol.streams.dump = protocol.streams.peer; })],
+  ['R5', '公开记录列出记忆本名单', manifestEdit((manifest, protocol) => { protocol.spec.properties.books = { type: 'string' }; })],
+  ['R5', '公开记录的 spec 不封闭', manifestEdit((manifest, protocol) => { delete protocol.spec.additionalProperties; })],
+  ['R5', '公开记录的 status 带上条数', manifestEdit((manifest, protocol) => { protocol.status.properties.total = { type: 'integer' }; })],
+  ['R5', '协议退回 @1', manifestEdit((manifest, protocol) => { protocol.name = 'memory/engine@1'; manifest.contributes.protocolImplementations = ['memory/engine@1']; })],
+  ['R5', 'engines.coda 不是 71', manifestEdit(manifest => { manifest.engines.coda = 70; })],
+  ['R5', 'input 里的旧 project 参数', manifestEdit((manifest, protocol) => { protocol.operations.wake.input.properties.project = { type: 'string' }; })],
+  ['R5', 'name 没有规范名的 pattern', manifestEdit((manifest, protocol) => { delete protocol.operations.note.input.properties.name.pattern; })],
+  ['R5', 'result 不封闭', manifestEdit((manifest, protocol) => { protocol.operations.list.result.additionalProperties = true; })],
+  ['R5', '工具描述要求每个会话先调用', manifestEdit((manifest, protocol) => { protocol.operations.wake.description += '每个会话开工前先调用。'; })],
+  ['R5', '工具描述超过 12288 B', manifestEdit((manifest, protocol) => { protocol.operations.zoom.description += '展'.repeat(4000); })],
   ['R5', '只读操作没标 safe', manifestEdit((manifest, protocol) => { delete protocol.operations.wake.safe; })],
   ['R5', '写操作标了 safe', manifestEdit((manifest, protocol) => { protocol.operations.note.safe = true; })],
   ['R5', 'additionalProperties', manifestEdit((manifest, protocol) => { protocol.operations.zoom.input.additionalProperties = true; })],
@@ -391,16 +440,16 @@ const SEEDS = [
   ['R5', 'block 的 pattern', manifestEdit((manifest, protocol) => { protocol.operations.forget.input.properties.block.pattern = '^\\d+-\\d+'; })],
   ['R5', 'required', manifestEdit((manifest, protocol) => { protocol.operations.nap.input.required = ['block']; })],
   ['R5', '缺 required', manifestEdit((manifest, protocol) => { delete protocol.operations.recall.input.required; })],
-  ['R5', '第四项设置', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.extra'] = { type: 'string', order: 3 }; })],
-  ['R5', '设置的顺序', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.wakeLines'].order = 2; })],
+  ['R5', '第三项设置', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.extra'] = { type: 'string', order: 2 }; })],
+  ['R5', '设置的顺序', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.wakeLines'].order = 1; })],
   ['R5', 'wakeLines 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.wakeLines'].default = 100; })],
   ['R5', 'wakeLines 的下限', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.wakeLines'].minimum = 1; })],
-  ['R5', 'enabled 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.enabled'].default = true; })],
-  ['R5', 'shared 的默认值（初始私有）', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.shared'].default = [{ project: 'x', name: 'x' }]; })],
-  ['R5', 'memoryDir 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.memoryDir'].default = 'memory'; })],
+  ['R5', 'disabledNames 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.disabledNames'].default = [{ name: 'x' }]; })],
+  ['R5', 'disabledNames 的行多存项目', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.disabledNames'].items.properties.project = { type: 'string' }; })],
+  ['R5', 'list 的 limit 上限', manifestEdit((manifest, protocol) => { protocol.operations.list.input.properties.limit.maximum = 1000; })],
+  ['R5', 'wake 的 wakeLines 下限', manifestEdit((manifest, protocol) => { protocol.operations.wake.input.properties.wakeLines.minimum = 8; })],
   ['R5', 'limit 的上限', manifestEdit((manifest, protocol) => { protocol.operations.recall.input.properties.limit.maximum = 50; })],
   ['R5', 'pattern 的长度', manifestEdit((manifest, protocol) => { protocol.operations.recall.input.properties.pattern.maxLength = 1024; })],
-  ['R5', 'memoryDir 的说明还说是存放记忆的目录', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.memoryDir'].description = '研究仓内存放记忆文件的相对目录'; })],
   ['R5', '文字里的字节数', manifestEdit((manifest, protocol) => { protocol.operations.note.description = protocol.operations.note.description.replace('560 字节', '280 字节'); })],
   ['R5', '文字里的行数', manifestEdit(manifest => { const setting = manifest.contributes.configuration.properties['memory.wakeLines']; setting.description = setting.description.replace('96 行', '100 行'); })],
   ['R5', 'uses', manifestEdit(manifest => { manifest.uses['coda/machine@1'].push('write'); })],
@@ -408,21 +457,27 @@ const SEEDS = [
   ['R5', 'optionalUses', manifestEdit(manifest => { manifest.optionalUses = {}; })],
   ['R5', 'contributes.setup', manifestEdit(manifest => { manifest.contributes.setup = { command: 'true' }; })],
   ['R5', 'version', manifestEdit(manifest => { manifest.version = '0.1.9'; })],
-  ['R5', 'version 退回 0.2.x', manifestEdit(manifest => { manifest.version = '0.2.9'; })],
+  ['R5', 'version 退回 0.5.x', manifestEdit(manifest => { manifest.version = '0.5.9'; })],
   ['R6', 'main 里出现写函数', append('main.mjs', '// 直接调 treePut 更快')],
-  ['R6', 'main 里出现导入函数', append('main.mjs', '// 启动时先 importLegacy')],
+  ['R6', 'main 里出现认领的写函数', append('main.mjs', '// 启动时先 copyStore')],
+  ['R6', 'claim 脚本里出现写函数', append('scripts/claim.mjs', '// 直接 logPrepare 更快')],
+  ['R6', 'claim 脚本里用锁', append('scripts/claim.mjs', '// 自己 withBookLock')],
   ['R6', 'optmem 里出现写函数', append('lib/optmem.mjs', 'const logAppend = null;')],
-  ['R6', 'store 里出现项目锁', append('lib/store.mjs', '// 凭证来自 withProjectLock')],
-  ['R6', 'main 里用项目锁', append('main.mjs', "const run = (lock, ...rest) => lock.withProjectLock(...rest);")],
+  ['R6', 'store 里出现记忆本锁', append('lib/store.mjs', '// 凭证来自 withBookLock')],
+  ['R6', 'main 里用记忆本锁', append('main.mjs', "const run = (lock, ...rest) => lock.withBookLock(...rest);")],
   ['R7', '参数表被改', edit('lib/optmem.mjs', source => source.replace(/export\s+function\s+cover\s*\(/, 'export function cover(alpha, '))],
   ['R7', 'openStore 退回按仓库定位的参数表', edit('lib/store.mjs', source => source.replace(/export\s+async\s+function\s+openStore\s*\(\s*root\b/, 'export async function openStore(repoDir'))],
-  ['R7', '导入函数丢了锁凭证参数', edit('lib/store.mjs', source => source.replace(/(export\s+async\s+function\s+importLegacy\s*\(\s*store,)\s*lock,/, '$1'))],
+  ['R7', '认领的写函数丢了锁凭证参数', edit('lib/store.mjs', source => source.replace(/(export\s+async\s+function\s+copyStore\s*\(\s*source,\s*target),\s*lock\)/, '$1)'))],
+  ['R7', 'claim 的演练默认被改成写入', edit('lib/service.mjs', source => source.replace(/apply\s*=\s*false/, 'apply = true'))],
+  ['R7', 'declarations 多了导出', append('lib/declarations.mjs', 'export async function readAll(root) {}')],
+  ['R7', 'service 退回旧的归属导出', append('lib/service.mjs', 'export async function owner(ctx, project) {}')],
   ['R7', 'async 被去掉', edit('lib/store.mjs', source => source.replace(/export\s+async\s+function\s+logCount\b/, 'export function logCount'))],
   ['R7', '默认值被改', edit('lib/service.mjs', source => source.replace(/(export\s+async\s+function\s+wake\s*\([^)]*?)part\s*=\s*1/, '$1part = 2'))],
   ['R7', '导出被删', edit('lib/service.mjs', source => source.replace(/export\s+(async\s+function\s+zoom\b)/, '$1'))],
   ['R7', '多了导出', append('lib/store.mjs', 'export async function logRepair(store, lock) {}')],
   ['R7', '换了导出形式', append('lib/optmem.mjs', 'export const sizeOf = block => block.hi - block.lo;')],
   ['R7', 'definitions 多了导出', append('lib/definitions.mjs', 'export const EXTRA = 1;')],
+  ['R7', 'definitions 丢了规范名校验器', edit('lib/definitions.mjs', source => source.replace(/export const isName =/, 'const isName ='))],
 ];
 
 function selfTest(root, verbose) {

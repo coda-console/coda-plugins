@@ -3,7 +3,7 @@
 把 [Google Antigravity](https://antigravity.google/cli) 的 Agent 接进 Coda。清单经一个薄转发入口（`agent/entry.mjs`）启动运行机上的 `agy acp`（Antigravity CLI 的 ACP 服务），
 用的是 Coda 经 `CODA_TOOLS` 交来的 `agy` 路径（见「安装」）。每个会话一个进程。
 
-入口改下面几处，其余消息原样双向转发（附加目录也原样透传）。第一处：会话指令。agy 在 `initialize` 声明 `_meta.antigravity.systemPrompt.append: true` 时，
+普通会话的入口改下面几处，其余消息原样双向转发（附加目录也原样透传）。第一处：会话指令。agy 在 `initialize` 声明 `_meta.antigravity.systemPrompt.append: true` 时，
 入口在 `sessionCapabilities`（有 `session_capabilities` 也同样）里补声明标准的 `systemPrompt: {}`；`session/new`、`session/load`、`session/resume` 带 `systemPrompt` 时，
 入口把它转译成 `_meta.antigravity.systemPrompt.append`（多个文本块用空行连起来；`_meta.antigravity.systemPrompt.append` 里已有的非空文本放在前面、与它用空行相连，`_meta` 里已有的其他字段保留；带 `_meta.coda.probe: true` 的 `session/new` 也先按同样规则校验，不合法回 -32602、不返回虚拟会话也不触发采集），不转发 `systemPrompt` 本身。
 只认 `mode: "append"` 加文本块：别的形式入口直接回 -32602（「会话指令只支持 append 模式」或「会话指令只接受文本块」），不转给 agy；指令为空就什么都不注入；上游没声明该能力时不补声明。
@@ -80,6 +80,17 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 | 上下文占用、标题 | Antigravity 报 `usage_update` 与会话标题更新 |
 | 模型列表何时重读 | `~/.gemini/antigravity-cli/settings.json` 变了时 |
 | 资源页 | 登录后显示一条「Antigravity」，读数是各模型组的每周、每 5 小时剩余比例与重置时间（如「Gemini 每周」「Claude and GPT 5 小时」，组与周期按报告动态给出），最后是 CLI 版本。额度来自官方的只读报告 `agy -p /usage --output-format json`（CLI 1.1.11 起支持，插件要求 1.5.20 及以上）：由 CLI 自己回答，不开会话、不花额度、不留对话，插件不读 token；这一次运行只设 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，在系统临时目录里跑。整次读取给自己 25 秒（宿主只给 30 秒）：版本和额度都只用剩下的时间并留 1 秒输出，剩下不到 3 秒就不再查额度，命令失败，原因是「暂时无法获取额度：读取超时」。读数最多 8 条：额度最多 7 条，CLI 版本始终在最后。读不到额度（退出非 0、超时、报告不是成功、没有可显示的桶）时命令以非零退出，标准错误的最后一行是「暂时无法获取额度：原因」（原因是 CLI stderr 的首行，没有才写退出码），Coda 保留上一份记录，资源页显示「更新失败：原因」；缺比例、不在 0–1 内或标了 `disabled` 的桶不显示。登录状态只查钥匙串条目在不在（macOS 用 `security find-generic-password -s gemini -a antigravity`，只查条目，不读内容），也不读邮箱；钥匙串问不出来时命令同样以非零退出并写明原因，不当作登出（Linux 的细节见下）。记录命令是 `scripts/resource.mjs`，不定时（没有 `every`），资源页打开、点「刷新」和每个操作之后运行；登录了却找不到 CLI（Coda 没有交来）时，记录照写：一行说明，登录与安装入口照常在；CLI 读不出版本则命令以非零退出。登录是操作 `sign-in`（`scripts/sign-in.mjs`）：运行 `agy acp --login`，把它打印的授权链接用 `coda progress` 报给 Coda（只认完整的行，两路输出各自成行；报完才算登录结束，报失败登录就失败；20 秒内没有链接就失败，原因是那时 CLI 说的最后一行），再用 `coda ask` 要授权码、写进 CLI 的标准输入；CLI 已退出就不再问，码交出后 CLI 说的话不传出 |
+
+## 封装会话
+
+从 1.11.0 起，清单声明 `packaged: true`。Coda 启动封装会话时设置 `CODA_AGENT_POLICY=packaged`，入口转到 `agent/packaged-entry.mjs`。普通会话沿用原入口行为。
+
+- **运行环境**。封装会话支持 macOS 和 Linux，与好友借用共用 `sealed-runtime.mjs`。它用 `tools: []` 的 `coda-packaged` 预设，在私有 `HOME`、`TMPDIR` 和空工作区启动 `agy acp`。凭据桥只带入运行机当前的一份 Antigravity 登录，查找顺序与好友借用相同。网络环境只继承白名单内的代理变量（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及小写形式）和 CA 变量（`SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`）。
+- **工具**。只接收当前宿主的一个 `coda` stdio MCP 描述符，校验 Node 命令、当前线程、令牌、`mcp.sock` 和封装参数。支持源码的 `src/adapters/mcp-shim.mjs` 和正式包的 `dist/role.mjs mcp-shim`。中继冷启动时复查插件工具，按实际工具列表以 `eager` 方式装配，首轮等工具就绪才发送。中继只处理初始化、探活、工具列表、名单内工具调用和在途工具取消。冷恢复重新发现工具，新增、修改和删除在下一轮生效。
+- **模式**。对外固定显示 `full`。入口拒绝越界的 `fs/*`、`terminal/*` 和原生权限请求，宿主仍负责 MCP 调用的权限。
+- **恢复与清理**。私有目录依次选用 `$CODA_SESSION_TMP/antigravity-packaged`、`$CODA_PLUGIN_STATE/antigravity-packaged/<线程 ID 的 SHA-256>` 和进程临时目录。退出时清理临时令牌、MCP 配置、工作区和进程临时文件。前两种目录保留私有会话记录供恢复，使用进程临时目录时退出即删除整个目录。
+- **实测工具边界**。agy 1.5.20 发给模型的工具声明只有宿主授权的 Coda MCP 工具，以及三个精确名称的残留元工具 `list_resources`、`read_resource`、`manage_task`。原生文件、终端、编辑、搜索、网络和子 Agent 工具均未出现。测试宿主声明资源能力时，中继拒绝 `resources/list` 和 `resources/read`。正式宿主未声明该能力，两条路径均无资源请求抵达宿主。`manage_task` 的 `list` 返回无运行中的后台任务。
+- **实测图片边界**。agy 1.5.20 把 24,713 字节的 ACP 提示 PNG 和小尺寸 MCP 结果 PNG 内联到模型请求。大尺寸 MCP 结果 PNG 会落盘，本次样本为 24,713 字节（超过 16 KiB），模型只收到文件路径引用。用 `read_resource` 尝试读取该引用也失败，封装会话没有原生读盘工具。
 
 ## 借给好友
 

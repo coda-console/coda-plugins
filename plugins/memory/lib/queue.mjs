@@ -1,15 +1,15 @@
-// 按项目串行：进程内严格 FIFO 的 Promise 队列，加进程间的目录锁。
-// 同一台机器上的多个会话、多个插件进程因此不会同时改同一个研究仓的记忆文件：日志的编号在锁内分配，不撞号、不错位。
-// 锁目录在插件状态目录里（<stateDir>/projects/<项目>/.lock），不在研究仓里；这个文件只碰锁目录。
-// 项目的记忆也在同一个项目目录下（<stateDir>/projects/<项目>/memory/），读写它的是 store.mjs，这里只给出它相对状态目录的写法。
+// 按记忆本串行：进程内严格 FIFO 的 Promise 队列，加进程间的目录锁。
+// 同一台机器上的多个会话、多个插件进程因此不会同时改同一本记忆的文件：日志的编号在锁内分配，不撞号、不错位。
+// 锁目录在插件状态目录里（<stateDir>/locks/<名字>/.lock），与记忆目录（<stateDir>/memories/<名字>/）分开：
+// 取锁不会提前建出记忆目录，认领旧库时可以把暂存目录整个改名发布过去。这个文件只碰锁目录。
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fail } from './definitions.mjs';
+import { fail, isName } from './definitions.mjs';
 
-// 项目 id 编码成单层目录名：字母、数字、下划线、连字符原样保留，其余字符转 %XX（%XX 的 % 不在保留集里，所以不会撞名）；
-// 「.」也被转码，路径穿越进不来。
+// 0.5 及更早的项目 ID 编成的单层目录名（只给认领旧库找源目录用）：字母、数字、下划线、连字符原样保留，其余字符转 %XX
+// （%XX 的 % 不在保留集里，所以不会撞名）；「.」也被转码，路径穿越进不来。
 export function safeProjectId(projectId) {
   if (typeof projectId !== 'string' || !projectId) throw new Error(`projectId 必须是非空字符串：${JSON.stringify(projectId)}`);
   const safe = [...Buffer.from(projectId, 'utf8')].map(byte => {
@@ -20,9 +20,14 @@ export function safeProjectId(projectId) {
   return safe;
 }
 
-// 项目的状态目录：锁在这里，记忆在其下的 memory/（memoryRel 是它相对状态目录的写法，供 openStore 用）。
-export const projectDir = (stateDir, projectId) => join(stateDir, 'projects', safeProjectId(projectId));
-export const memoryRel = projectId => `projects/${safeProjectId(projectId)}/memory`;
+const checked = name => {
+  if (!isName(name)) throw fail('invalid_argument', `记忆本的名字须为 1–64 字节的小写 slug（如 company-knowledge），不是 ${JSON.stringify(name)}`);
+  return name;
+};
+// 记忆本相对状态目录的写法（供 openStore 用）、锁所在的目录，以及旧版项目记忆的位置（认领用）。
+export const memoryRel = name => `memories/${checked(name)}`;
+export const lockDir = (stateDir, name) => join(stateDir, 'locks', checked(name));
+export const legacyRel = projectId => `projects/${safeProjectId(projectId)}/memory`;
 
 const alive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
@@ -64,7 +69,7 @@ async function acquire(dir, { staleMs, timeoutMs }) {
       if (error.code !== 'EEXIST') throw error;
     }
     await reap(lockDir, staleMs);
-    if (Date.now() > deadline) throw fail('lock_timeout', `等待项目锁超时：${lockDir}`);
+    if (Date.now() > deadline) throw fail('lock_timeout', `等待记忆本的锁超时：${lockDir}`);
     await delay(wait);
   }
 }
@@ -77,24 +82,24 @@ async function release({ lockDir, token }) {
 const tails = new Map();
 
 /**
- * 锁凭证：证明调用方此刻持有这个项目的锁。held 只读，持锁期间为 true，回调结束（成功或抛错）后、目录锁释放之前变成 false。
- * 存储层的写函数第一行断言 lock?.held（不变式 I7），所以写路径只能从 withProjectLock 的回调里走。
+ * 锁凭证：证明调用方此刻持有这本记忆的锁。held 只读，持锁期间为 true，回调结束（成功或抛错）后、目录锁释放之前变成 false。
+ * 存储层的写函数第一行断言 lock?.held（不变式 I7），所以写路径只能从 withBookLock 的回调里走。
  * 凭证只在回调运行期间有效：不要存起来留到回调之后用，也不要自己造一个。
- * @typedef {{readonly held: boolean}} ProjectLock
+ * @typedef {{readonly held: boolean}} BookLock
  */
 
 /**
- * 同一项目的 fn 一个接一个跑（FIFO，成功或抛错都放行下一个），并持有跨进程的目录锁；fn 收到锁凭证。
- * 返回 fn 的结果；fn 抛什么这里就抛什么。等锁超过 timeoutMs 抛 lock_timeout（fn 没有运行）。
+ * 同一本记忆的 fn 一个接一个跑（FIFO，成功或抛错都放行下一个），并持有跨进程的目录锁；fn 收到锁凭证。
+ * 返回 fn 的结果；fn 抛什么这里就抛什么。等锁超过 timeoutMs 抛 lock_timeout（fn 没有运行）。名字不合规抛 invalid_argument。
  * @template R
- * @param {string} stateDir   插件状态目录
- * @param {string} projectId  项目 ID
- * @param {(lock: ProjectLock) => R | Promise<R>} fn
+ * @param {string} stateDir  插件状态目录
+ * @param {string} name      记忆本的规范名
+ * @param {(lock: BookLock) => R | Promise<R>} fn
  * @param {{staleMs?: number, timeoutMs?: number}} [options]  staleMs：没有可用 pid 的锁多久算过期；timeoutMs：最多等多久
  * @returns {Promise<R>}
  */
-export async function withProjectLock(stateDir, projectId, fn, { staleMs = 10_000, timeoutMs = 10 * 60_000 } = {}) {
-  const dir = projectDir(stateDir, projectId), key = resolve(dir);
+export async function withBookLock(stateDir, name, fn, { staleMs = 10_000, timeoutMs = 10 * 60_000 } = {}) {
+  const dir = lockDir(stateDir, name), key = resolve(dir);
   const run = (tails.get(key) ?? Promise.resolve()).then(async () => {
     const owned = await acquire(dir, { staleMs, timeoutMs });
     let held = true;

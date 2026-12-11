@@ -1,93 +1,73 @@
-// 研究记忆：在本机登记一条 memory/engine@1 记录，处理六个工具；按会话工作区的项目 ID 定位记忆（存在插件状态目录里，同一项目的会话共用）。
-// 本机的会话省略 target 与 project 即用自己的工作区。空间里别的机器上的会话经 target 指到这条记录、再用 project 指明持有机上的项目时，
-// 只有持有方在设置 memory.shared 里开放的研究仓放行：每次调用都读当时的设置，调用方给的 project、记录里公布的列表都不算授权，撤销立即生效。
-// 开放的仓由持有端的本机调用准备（检查并导入旧仓内记忆、建空日志，见 lib/service.mjs）：开放当下按已生效的那份设置对已知会话补做一次，之后本机每次调用都会补；共享调用只按项目 ID 读写。
+// 研究记忆：具名记忆本。每台机器登记一条 memory/engine@2 节点记录（只有机器名与就绪状态，不含任何记忆本的名字、项目、日志或摘要），
+// 处理八个公开工具，并在私有流 peer 上替别台的本插件按名查询、列本与读写。这里只做宿主适配：门禁、工作区声明、发现、选路与转发，
+// 业务都在 lib/service.mjs（只管本机持有的记忆本），不碰文件系统。
 //
-// 同仓默认路径（0.5）：本机会话照旧省略 target 与 project。宿主按目录给出规范化的 Git origin（coda/project@1 的 repository-identity，
-// 含主机与完整仓库路径，不含机器名和本地路径）；同一 origin 就是同一个研究仓，不看路径、分支和显示名，origin 为 null 的目录只用自己的记忆。
-//   · 公布：每台在后台按已登记的目录查出哪些项目有非空日志、各属哪个仓，把 { repo: origin 的摘要, project } 写进记录的 held，
-//     不等会话开口；空日志、memory.retired 里停用的不公布。首写、转发写、导入与写后失败都经 touched 收口：从空变非空的写会等到重算
-//     与发布完成才返回（发布失败只记日志重试，不推翻已生效的写入）。
-//   · 选路：本机会话的每次调用，在本机（含同机别的检出）与别台的 held 里找这个仓的非空日志：恰好一份就用它（别台的经 ctx.query/ctx.call
-//     转给持有机，parent 仍是发起会话）；判空（一份都没有）先实时问每台已知引擎——记录与本机 flush 都是滞后的副本，等它们证明不了
-//     别台此刻没有（对每台做一次 where 只读查询，持有端按发起会话现查回答，不返回笔记、不绑定、不迁移）；拿不准就重扫重查并报
-//     discovery_incomplete，不读写不另建；多于一份就停下报 repo_conflict，各份原样保留。已知持有机连不上报 holder_offline，
-//     不返回空、不在本机另建。别台公布的行带 off/mismatch 只供发现，读写由持有端现查定夺。引擎记录尚未跟随到达的冷启动窗口，
-//     插件拿不到可判的宿主信号（目录跟随的进度对插件 API 不可见）：已知范围内没有就是没有，普通会话照常本地首写；真有别台历史时
-//     记录到达后的下一次调用如实报冲突，按 memory.retired 选定即接回，要确定接回用显式开放（memory.shared）。
-//   · 持有端：别台来的调用不带 project 就是同仓转发（where 不带 project 即同仓位置探测，走同一套判定）：不信任何参数，按真实发起会话的
-//     工作区查出它的目录、再向宿主问那个目录的 origin；交出前先做同一份本地判定——本机还有没认出的非空目录（未决项）时保全原件
-//     报无法确认，已识别的快照行走快路径，快照没有时现查本机已登记的项目（纯读，不绑定不导入不迁移，未绑定的旧库在内存中比较，
-//     无可识别来源的不串仓），先识别同仓非空历史、再判当前目录生效状态：停用、Tag 不符报 holder_disabled，与「没有」（not_holder）
-//     分开；memory.retired 只表达用户选型，不参与识别。交出前用已声明的读取权限现查停用/Tag，核实不到就如实拒绝。
-//     带 project 的仍是 0.4 的显式共享，只认 memory.shared，不带发起仓的来源。
-// 这里只做宿主适配：发布记录、来源与授权校验、工作区解析、选路与转发，把七个工具路由到 lib/service.mjs（where 不进 service，只做判定）。不碰文件系统，不订阅任何事件。
-import { createHash } from 'node:crypto';
+// 门禁：公开工具的第一步（在任何读盘、发现、转发之前）要求调用来自本机（caller.machine 是本机）、直接父是会话（coda/thread@1）、
+//   没有代调的插件、且宿主验签的调用人是本机机主（caller.principal.owner === true）。访客、没有人证、插件页面、别台直接调这条记录，
+//   一律 forbidden（effects: none），不透露任何名字存不存在。
+// 发现：别台的本插件各有一条节点记录；按名操作时问遍每台（私有流 peer 的 probe），加上本机，恰好一台持有就用它：本机的直接读写，
+//   别台的经私有流转给它。多台持有报 name_conflict（在要放弃的机器把名字加进 memory.disabledNames 即收敛）；有机器问不到时，
+//   没找到持有机就报 discovery_incomplete（上次知道的持有机问不到则报 holder_offline），不在本机另建；写请求发出后断线，
+//   holder_offline 的 effects 是 unknown。新建只在本机：create 显式建空本；工作区 .coda/memory.json 声明过的名字，
+//   全空间确认没有持有机后，第一次 note 就地建出。forget 只在持有机本机用。
+//   空间没有中心，插件不做跨机锁或选主：同机并发由记忆本锁串行，跨机新建前问遍每台；两台恰在同一窗口各建一本时，
+//   之后按 name_conflict 停写、由机主用 memory.disabledNames 收敛，不丢数据。
+// 持有端：私有流只收空间里装了本插件的机器（它们的节点记录本机看得到）上本插件后端的请求，不收好友、客户端与别的插件，
+//   只开在本插件 key 为 local 的记录上；请求体里自称的任何身份都不信。本机 memory.disabledNames 里的名字对别台一律不存在。
 import { hostname } from 'node:os';
 import { isAbsolute } from 'node:path';
-import { OPERATIONS, READ_ONLY } from './lib/definitions.mjs';
-import { safeProjectId } from './lib/queue.mjs';
+import { LIST_LIMIT_MAX, OPERATIONS, WAKE_LINES_MAX, WAKE_LINES_MIN, isName } from './lib/definitions.mjs';
+import { readDeclarations } from './lib/declarations.mjs';
 import * as service from './lib/service.mjs';
-import { readMachineSettings, readSettings, writeMachineSettings } from './lib/settings.mjs';
+import { readSettings } from './lib/settings.mjs';
 
-const ENGINE = 'memory/engine@1', MACHINE = 'coda/machine@1', THREAD = 'coda/thread@1', PROJECT = 'coda/project@1', PLUGIN = 'coda/plugin@1', KEY = 'local';
-// 转给持有机时，这几种失败说明那台此刻够不着（不是业务上的拒绝）。
-const UNREACHABLE = new Set(['peer_offline', 'timeout', 'service_unavailable', 'interrupted']);
-const RETRY_FIRST = 5_000, RETRY_MAX = 300_000;
-
-// memory.shared：一行一个 { project: 持有机上的项目 ID, name: 仓名 }。ID 编不成状态目录名的行丢掉，同 ID 取第一行，仓名留空用 ID。
-function readShared(raw = {}) {
-  const rows = Array.isArray(raw['memory.shared']) ? raw['memory.shared'] : [], seen = new Set(), shared = [];
-  for (const row of rows) {
-    const project = typeof row?.project === 'string' ? row.project.trim() : '', name = typeof row?.name === 'string' ? row.name.trim() : '';
-    try { safeProjectId(project); } catch { continue; }
-    if (!seen.has(project)) shared.push({ project, name: name || project });
-    seen.add(project);
-  }
-  return shared;
-}
-// memory.retired：这台机器上停用的本机记忆，一行一个 { project }，不公布、不参与选路，文件原样留着。
-const readRetired = (raw = {}) => Array.isArray(raw['memory.retired'])
-  ? raw['memory.retired'].map(row => typeof row?.project === 'string' ? row.project.trim() : '').filter(Boolean) : [];
-// 记录里只放 origin 的摘要：同仓比对够用，不把仓库地址写进空间里的记录。
-const repoKey = identity => createHash('sha256').update(identity).digest('hex').slice(0, 32);
-// 别台记录的 held 与 uncertain（JSON 数组字符串）：解析不了或形状不对的行丢掉。
-function readList(text) {
-  try { const rows = JSON.parse(text ?? '[]'); return Array.isArray(rows) ? rows : []; } catch { return []; }
-}
-const readHeld = text => readList(text).filter(row => typeof row?.repo === 'string' && typeof row?.project === 'string' && row.project)
-  .map(({ repo, project, state }) => ({ repo, project, ...['off', 'mismatch'].includes(state) && { state } }));
-// 结果带回项目 ID：wake 总带（持有方由此知道要填进 memory.shared 的 ID）；显式共享的调用另把它写进续调用的 next 与压缩提示的 nap，
-// 调用方照抄它们就不会丢项目（target 由调用方照旧给）。同仓转发的不带：发起会话照旧省略 project，每次由它那台重新选路。
-const tag = (operation, result, project, explicit) => ({
-  ...result,
-  ...operation === 'wake' && { project },
-  ...explicit && result.next && { next: { ...result.next, project } },
-  ...explicit && result.nap && { nap: { ...result.nap, project, instruction: `${result.nap.instruction} 这是共享的远程记忆：提交时只传 target（与本次调用相同）、project=${project}、block、summary 四项，不要把整个 nap 对象传回。` } },
-});
-
+const ENGINE = 'memory/engine@2', MACHINE = 'coda/machine@1', THREAD = 'coda/thread@1', KEY = 'local', STREAM = 'peer', SELF = 'memory';
+const FORWARDED = ['wake', 'note', 'nap', 'recall', 'zoom'], BODY_MAX = 64 * 1024, RETRY_FIRST = 5_000, RETRY_MAX = 300_000;
+const EFFECTS = ['none', 'some', 'unknown'];
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const reply = (status, value) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
+const refuse = (status, code, message) => reply(status, { error: { code, message, effects: 'none' } });
 const report = what => error => console.error(`研究记忆：${what}：${error?.message ?? error}`);
 const disposables = [];
 
-// `schedule`、`cancel` 只为测试里不真等：重试的计时器可以换掉。
-export async function activate(coda, { schedule = setTimeout, cancel = clearTimeout, regexMs, clock } = {}) {
-  const stateDir = coda.plugin.state, knownProjects = new Set(), sessions = new Map();
-  // 同仓选路的现状：本机登记的目录（ID → 记录的 spec）、本插件生效的 Tag（null 是还不知道）、三路观察是否建立、
-  // 本机公布的非空日志与拿不准的仓（doubt：仓库来源摘要，'*' 是说不出属于哪个仓）、没有来源的非空日志、别台记录公布的这两样。
-  const projects = new Map(), peers = new Map(), watching = { project: false, plugin: false, engine: false };
-  let held = [], doubt = [], bare = new Set(), pluginTags = null, refreshing = null, dirty = false, scanTimer = null, scanDelay = RETRY_FIRST;
-  let settings = readSettings(readMachineSettings(stateDir)), shared = [], offered = [], deferred = false, machineId = null, machineName = null;
-  let started = false, stopped = false, pending = false, publishing = null, timer = null, delay = RETRY_FIRST, notified = false;
-  let saving = Promise.resolve();
+// 请求体至多 BODY_MAX 字节：超了立即放下读取，返回 null。
+async function readBody(request) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request.body ?? []) {
+    size += chunk.length;
+    if (size > BODY_MAX) return null;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// `schedule`、`cancel` 只为测试里不真等发布重试；`timeoutMs` 是问别台的时限。
+export async function activate(coda, { schedule = setTimeout, cancel = clearTimeout, regexMs, clock, timeoutMs = 15_000 } = {}) {
+  const stateDir = coda.plugin.state;
+  // 别台的节点记录（机器 ID → { machine, name, record, offline }）、观测到的持有状态（名字 → 机器 ID → { seq, held }，只用来把问不到说成 holder_offline）。
+  // seq 是发起探查时分配的观测序号：先发起、后返回的旧观测不覆盖较新的。listSeq 是每台机器（含本机）已应用的最新完整 list 的序号：
+  // 那一刻它没列出的名字都不持有，所以更早的观测对它一律作废（含缓存里当时还没有的名字）。
+  const peers = new Map(), holders = new Map(), listSeq = new Map();
+  let observations = 0;
+  let machineId = null, machineName = null, watching = false, stopped = false;
+  let pending = true, publishing = null, timer = null, delay = RETRY_FIRST, rewatching = null;
   disposables.push({ dispose() {
     stopped = true;
     if (timer !== null) cancel(timer);
-    if (scanTimer !== null) cancel(scanTimer);
-    timer = scanTimer = null;
-    return Promise.all([saving, publishing, refreshing]);
+    timer = null;
+    return publishing;
   } });
 
-  // 只有一个待发布状态：发布时读的是当时最新的机器名和项目数；失败按退避重试。引擎没有外部依赖，登记了就是就绪。
+  const error = (code, message, effects = 'none') => coda.error(code, message, { effects });
+  const invalid = message => error('invalid_argument', message);
+  const self = () => ({ local: true, machine: machineId, name: machineName || hostname() });
+  const contextOf = (name, settings) => ({ name, stateDir, settings, holder: machineId });
+  // 业务层的错误码（definitions.mjs 的 fail）原样交给调用方：改动生效前失败是 none，已写下一部分（消息里说明了）是 some。
+  const rethrow = failure => /^[a-z_]+$/.test(failure?.code ?? '') && !failure.effects
+    ? error(failure.code, failure.message, failure.written ? 'some' : 'none') : failure;
+
+  // 只有一个待发布状态：发布时读的是当时最新的机器名；失败按退避重试。引擎没有外部依赖，登记了就是就绪。
   const flush = () => {
     if (!publishing) publishing = Promise.resolve().then(publish);
     return publishing;
@@ -97,11 +77,11 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       while (pending && !stopped) {
         pending = false;
         try {
-          await coda.replace(ENGINE, [{ key: KEY, spec: { name: machineName || hostname(), status: '就绪', projects: knownProjects.size, ...shared.length && { repos: JSON.stringify(shared.map(({ name, project }) => ({ name, project }))) }, ...held.length && { held: JSON.stringify(held) }, ...doubt.length && { uncertain: JSON.stringify(doubt) } }, status: { ready: true } }]);
+          await coda.replace(ENGINE, [{ key: KEY, spec: { machine: machineName || hostname(), status: '就绪' }, status: { ready: true } }]);
           delay = RETRY_FIRST;
-        } catch (error) {
+        } catch (failure) {
           pending = true;
-          report('登记记录失败')(error);
+          report('登记记录失败')(failure);
           if (!stopped && timer === null) {
             timer = schedule(() => { timer = null; return flush(); }, delay);
             delay = Math.min(delay * 2, RETRY_MAX);
@@ -111,448 +91,303 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       }
     } finally { publishing = null; }
   }
-  // 每份设置串行处理：先落盘机器层设置，写成功才换内存里的设置（内存与落盘始终是同一版本），再按宿主这份 memory.shared 发布开放列表、准备新开放的仓。
-  // 落盘失败不影响发布（发现与放行都以宿主的 memory.shared 为准），但 memoryDir 与生效的不同时推迟一切准备（deferred）：
-  // 不拿旧目录为还没准备的仓建空日志遮住旧记忆；宿主再存一次同样的设置、落盘成功后，补做推迟的准备。
-  const save = raw => {
-    const next = readSettings(raw);
-    saving = saving.then(async () => {
-      if (stopped) return;
-      try {
-        await writeMachineSettings(stateDir, next);
-        settings = next;
-      } catch (error) { report('保存机器层设置失败，沿用上一份设置')(error); }
-      deferred = next.memoryDir !== settings.memoryDir;
-      if (started) refresh(); // memory.retired 可能变了
-      await share(raw);
-    });
-    return saving;
-  };
-  const publishLater = () => { pending = true; if (started && timer === null) flush(); };
 
-  // 调用方的机器号和本机号都必须已知；任何一个缺失都拒绝，且发生在查工作区、读写文件之前。返回调用是否来自别的机器。
-  const isRemote = async ctx => {
-    const caller = ctx?.caller?.machine;
-    const forbidden = () => coda.error('forbidden', '记忆引擎只允许本机的会话调用', { effects: 'none' });
-    if (typeof caller !== 'string' || !caller) throw forbidden();
-    let id = machineId;
-    if (!id) {
-      try { id = (await coda.list(MACHINE, { scope: 'local' })).find(entry => entry?.local)?.id; }
-      catch { throw forbidden(); }
+  // ---- 门禁与工作区 ----
+
+  const forbidden = () => error('forbidden', '研究记忆的工具只接受本机机主会话的调用');
+  async function localId() {
+    if (machineId) return machineId;
+    let entry;
+    try { entry = (await coda.list(MACHINE, { scope: 'local' })).find(one => one?.local); } catch { return null; }
+    // 核实到的本机 ID 记下来：分页 digest 与返回的 machineId 都绑定它，watch 之后送达同一 ID 时续页不失效。
+    if (entry?.id) {
+      machineId = entry.id;
+      machineName ??= entry.spec?.name ?? null;
     }
-    if (!id) throw forbidden();
-    return id !== caller;
-  };
-  // 别的机器的调用：project 必须是此刻设置里开放着的；forget 只在持有机本机用。未开放、已撤销、没给 project 都是同一个拒绝。
-  const requireShared = async (operation, project) => {
-    const forbidden = () => coda.error('forbidden', '这个研究仓没有对空间开放，或开放已撤销', { effects: 'none' });
-    if (typeof project !== 'string' || !readShared(await coda.settings.get()).some(row => row.project === project)) throw forbidden();
-    if (operation === 'forget') throw coda.error('forbidden', 'forget 只能在持有机本机使用', { effects: 'none' });
-  };
-  const sessionOf = (ctx, what) => {
-    const parent = ctx?.caller?.parent;
-    if (parent?.kind !== THREAD || typeof parent.id !== 'string' || !parent.id) {
-      throw coda.error('no_session', `记忆工具需要会话${what}`, { effects: 'none' });
-    }
+    return entry?.id ?? null;
+  }
+  async function gate(ctx) {
+    const caller = ctx?.caller, parent = caller?.parent;
+    if (!caller || caller.plugin || caller.principal?.owner !== true || parent?.kind !== THREAD || typeof parent.id !== 'string' || !parent.id
+      || typeof caller.machine !== 'string' || !caller.machine) throw forbidden();
+    const id = await localId();
+    if (!id || caller.machine !== id) throw forbidden();
     return parent;
-  };
-  const workspaceOf = async parent => {
+  }
+  // 会话工作区里声明的记忆本：宿主说工作区没就绪或没有路径就是没有声明。
+  async function declarations(parent) {
     let workspace;
-    try { workspace = await coda.query(parent, 'workspace'); }
-    catch (error) {
-      if (error?.code === 'not_found' || error?.code === 'no_session') {
-        throw coda.error('no_session', '找不到调用记忆工具的会话', { effects: 'none' });
-      }
-      throw coda.error('workspace_unavailable', `无法取得会话的工作区（${error?.message ?? error}）`, { effects: 'none' });
+    try { workspace = await coda.query(parent, 'workspace'); } catch (failure) {
+      if (failure?.code === 'not_found' || failure?.code === 'no_session') throw error('no_session', '找不到调用记忆工具的会话');
+      throw error('workspace_unavailable', `无法取得会话的工作区（${failure?.message ?? failure}）`);
     }
-    const { path, project, state } = workspace ?? {};
-    if (state !== 'ready' || typeof path !== 'string' || !isAbsolute(path) || typeof project?.id !== 'string' || !project.id) {
-      throw coda.error('workspace_unavailable', `会话的工作区缺少就绪的检出目录或项目（${state ?? '未知'}）`, { effects: 'none' });
-    }
-    return { path, projectId: project.id };
-  };
-  // 一个目录的仓库身份：宿主给的规范化 origin，没有可靠来源时为 null。查不到就抛，由调用处说清状态。
-  const identityOf = async id => {
-    const identity = (await coda.query({ kind: PROJECT, id }, 'repository-identity', {}))?.identity;
-    if (identity !== null && (typeof identity !== 'string' || !identity)) throw new Error('宿主给出的仓库身份不合规');
-    return identity;
-  };
-  const unconfirmed = error => coda.error('identity_unavailable',
-    `无法确认这个目录属于哪个 Git 仓库（${error?.message ?? error}）：同仓的记忆可能在别处，为免另建副本，这次没有读写；稍后重试`, { effects: 'none' });
-  const where = hit => hit.peer ? `${hit.peer.name} 的项目 ${hit.project}` : `本机的项目 ${hit.project}`;
-  const conflict = hits => coda.error('repo_conflict',
-    `这个研究仓在空间里有 ${hits.length} 份非空记忆（${hits.map(where).join('、')}），为免混写，这次没有读写，各份原样保留。`
-    + '选定继续用的一份，在其余每份所在的机器上把它的项目 ID 加进研究记忆设置 memory.retired（那份留在原处，不删不改），之后各端默认都用选定的那份；从设置里删掉即恢复。',
-    { effects: 'none' });
-  const mismatch = hit => coda.error('repo_mismatch', `${where(hit)}的记忆原属另一个 Git 仓库来源，那个目录现在的 origin 已经不同：为免两个仓混读混写，这次没有读写，原件保留，不自动改归属。`
-    + '把那个目录的 origin 改回原来的即恢复，或在它所在机器的 memory.retired 停用这份', { effects: 'none' });
-  const disabled = hit => coda.error('holder_disabled', `这个研究仓的记忆在${where(hit)}，研究记忆插件在那个目录没有生效（目录里停用、插件 Tag 与目录的不匹配，或此刻核实不到生效状态）：`
-    + '恢复生效后再用；这次没有读写，也没有另建副本', { effects: 'none' });
-  const incomplete = reasons => coda.error('discovery_incomplete', `还不能确认这个研究仓在空间里有没有已有的记忆（${reasons.join('；')}）：为免另建副本，这次没有读写；稍后重试`, { effects: 'none' });
-  const notHolder = () => coda.error('not_holder', '这台机器上已没有这个研究仓可用的非空记忆（可能已停用）：稍后重试即按最新公布的位置选路', { effects: 'none' });
-  const owner = (projectId, repo, extra = {}) => service.owner({ projectId, repoDir: null, stateDir, settings, ...extra }, repo);
-  // 宿主的生效规则：目录里没停用本插件，且插件没写 Tag 或目录带其中之一。
-  const effective = id => {
-    const spec = projects.get(id);
-    return !!spec && pluginTags !== null && !(spec.disabledPlugins ?? []).includes(coda.plugin.id)
-      && (!pluginTags.length || (spec.tags ?? []).some(tag => pluginTags.includes(tag)));
-  };
-
-  // 后台扫描：按已登记的目录重算本机公布的非空日志。每份非空日志第一次确认来源时写下归属（之后不改），
-  // 现在的 origin 与归属不同的标 mismatch，插件在那个目录不生效的标 off：照样公布，别台据此说出状态而不另建。
-  // 一个目录这次查不清时保留它上次确认的那行；从没确认过的记进 doubt。进行中再要一次就在结束后接着算。
-  const refresh = () => {
-    dirty = true;
-    refreshing ??= (async () => {
-      try { while (dirty && !stopped) { dirty = false; await computeHeld(); } } finally { refreshing = null; }
-    })();
-    return refreshing;
-  };
-  async function computeHeld() {
-    const retired = readRetired(await coda.settings.get()), next = [], unsure = new Set(), plain = new Set();
-    if (!watching.project || pluginTags === null) unsure.add('*');
-    for (const project of projects.keys()) {
-      if (retired.includes(project)) continue;
-      const before = held.filter(row => row.project === project);
-      try {
-        const found = await owner(project);
-        if (!found.total) continue;
-        let identity;
-        try { identity = await identityOf(project); } catch (error) {
-          if (!found.repo) throw error;
-          if (!stopped) report(`查不到项目 ${project} 的来源，沿用上次确认的归属`)(error);
-          next.push(...before.length ? before : [{ repo: found.repo, project }]);
-          continue;
-        }
-        const current = identity && repoKey(identity), repo = found.repo ?? (current && (await owner(project, current)).repo);
-        if (!repo) { plain.add(project); continue; }
-        next.push({ repo, project, ...current !== repo ? { state: 'mismatch' } : !effective(project) && { state: 'off' } });
-      } catch (error) {
-        if (!stopped) report(`查不到项目 ${project} 的记忆或来源，保留上次确认的归属`)(error);
-        if (before.length) next.push(...before); else unsure.add('*');
-      }
-    }
-    const changed = JSON.stringify([next, [...unsure]]) !== JSON.stringify([held, doubt]);
-    held = next; doubt = [...unsure]; bare = plain;
-    if (changed) publishLater();
-    if (started) retryScan();
+    const root = workspace?.state === 'ready' && typeof workspace.path === 'string' && isAbsolute(workspace.path) ? workspace.path : undefined;
+    const found = await readDeclarations(root, root ? workspace.members : undefined);
+    if (found.invalid) throw error('workspace_invalid', `${found.problems.join('；')}：没有读取任何声明`);
+    return found;
   }
-  // 观察没建立或扫描有拿不准的，按退避重来，恢复后别台随即看到。
-  const retryScan = () => {
-    if (!doubt.length && Object.values(watching).every(Boolean)) { scanDelay = RETRY_FIRST; return; }
-    if (stopped || scanTimer !== null) return;
-    scanTimer = schedule(() => { scanTimer = null; return rescan(); }, scanDelay);
-    scanDelay = Math.min(scanDelay * 2, RETRY_MAX);
-  };
-  const rescan = async () => { await observe(); return refresh(); };
-  // 公布的唯一入口：一次调用碰过的项目还没公布、又已有非空日志，就重算并等到发布完成再返回（写操作；发布失败
-  // 只记日志按退避重试，不推翻已生效的写入）。本机首写、同仓转发的写、显式共享的远程首写、开放时的导入、
-  // 条目已写下而后续步骤失败，都经这里；首写的归属已由写入路径在同一把锁内写下，这里只补扫未及的场合。
-  // 在 finally 里运行：自己的失败只记日志，绝不上抛。
-  const touched = async (projectId, repo, wait) => {
-    if (stopped) return;
-    if (held.some(row => row.project === projectId) || bare.has(projectId)) return;
-    const { total } = await owner(projectId, repo)
-      .catch(error => { if (!stopped) report(`查不到项目 ${projectId} 的记忆`)(error); return {}; });
-    if (!total || stopped) return;
+
+  // ---- 发现与转发 ----
+
+  // 向一台别的机器的私有流发一次请求：{ status, value }；连不上、超时、中断是 status 0。
+  async function send(peer, payload) {
     try {
-      await refresh();
-      if (wait && !stopped) await flush();
-    } catch (error) { if (!stopped) report(`查项目 ${projectId} 的记忆或来源失败`)(error); }
+      const response = await coda.openStream(peer.record, STREAM, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(timeoutMs),
+      });
+      const text = await response.text();
+      let value;
+      try { value = JSON.parse(text); } catch {}
+      return { status: response.status, value };
+    } catch { return { status: 0 }; }
+  }
+  // 问遍别的机器（并发）：answers 是回答合规的，errors 是在线却报了业务错误的（存储或配置坏了等），
+  // missed 是问不到的（离线提示、连不上、超时、拒绝、回包不对）。
+  async function survey(payload, accept) {
+    const answers = [], errors = [], missed = [];
+    await Promise.all([...peers.values()].map(async peer => {
+      const { status, value } = peer.offline ? { status: 0 } : await send(peer, payload);
+      if (status === 200 && accept(value?.result)) answers.push({ peer, result: value.result });
+      else if (status === 200 && /^[a-z_]+$/.test(value?.error?.code ?? '')) errors.push({ peer, code: value.error.code, message: String(value.error.message ?? '').slice(0, 2000) });
+      else missed.push(peer);
+    }));
+    if (!watching) missed.push({ name: '空间里的其他机器（还没读到它们的节点记录）' });
+    return { answers, errors, missed };
+  }
+  const where = holder => holder.local ? `本机（${holder.name}）` : holder.name;
+  const observe = (seq, name, machine, held) => {
+    const seen = holders.get(name) ?? new Map();
+    holders.set(name, seen);
+    if (seq >= Math.max(seen.get(machine)?.seq ?? 0, listSeq.get(machine) ?? 0)) seen.set(machine, { seq, held });
   };
-
-  // 这一轮还拿不准有没有这个仓的历史的原因：别台记录没读到、本机或别台有查不清的目录（只算说不出仓或正是这个仓的）。
-  // denied 是已实时否认过的台（探测里回答了 not_holder），它们公布的 uncertain 已过时，不再算数。
-  const unsure = (repo, denied = new Set()) => [
-    ...watching.engine ? [] : ['还没读到别台的研究记忆记录'],
-    ...doubt.some(key => key === '*' || key === repo) ? ['本机有目录还查不清记忆归属'] : [],
-    ...[...peers.values()].filter(peer => !denied.has(peer.id) && peer.uncertain.some(key => key === '*' || key === repo)).map(peer => `${peer.name} 有目录还查不清记忆归属`),
-  ];
-  const find = (projectId, repo, mine, retired) => [
-    ...!retired.includes(projectId) && mine.total ? [{ project: projectId }] : [],
-    ...held.filter(row => row.repo === repo && row.project !== projectId),
-    ...[...peers.values()].flatMap(peer => peer.held.filter(row => row.repo === repo).map(row => ({ ...row, peer }))),
-  ];
-  // 持有端交出一份前现查（授权不依赖观察缓存，观察事件只供发现）：设置里的停用、宿主里该目录记录此刻的停用、
-  // 本插件记录此刻的生效 Tag，都问宿主；核实不到就如实拒绝，不猜。设置一变，旧记录随即不再放行。
-  async function verify(project, repo) {
-    if (readRetired(await coda.settings.get()).includes(project)) throw notHolder();
-    let spec;
-    try { spec = (await coda.get({ kind: PROJECT, id: project }))?.spec ?? {}; } catch { throw notHolder(); }
-    let tags;
-    try { tags = (await coda.get({ kind: PLUGIN, id: coda.plugin.id }))?.status?.tags ?? []; } catch { throw disabled({ project }); }
-    const active = !(spec.disabledPlugins ?? []).includes(coda.plugin.id)
-      && (!Array.isArray(tags) || !tags.length || (spec.tags ?? []).some(tag => tags.includes(tag)));
-    if (!active) throw disabled({ project });
-    let identity;
-    try { identity = await identityOf(project); } catch (error) { throw unconfirmed(error); }
-    const bound = (await owner(project)).repo; // 未绑定的 0.4 旧库为 null：以目录当前 origin 为准，不凭「还没写归属」判错
-    if (bound !== null && bound !== repo || !identity || repoKey(identity) !== repo) throw mismatch({ project });
+  const holds = (name, machine) => holders.get(name)?.get(machine)?.held === true;
+  const offline = (name, holder, effects) => error('holder_offline', `记忆本 ${name} 在 ${holder.name}，那台现在连不上：`
+    + `${effects === 'none' ? '这次没有读写' : '这次写入是否生效未知，等它上线后先 wake 或 recall 核对再决定，不要直接重记'}，也没有在本机另建副本；等它上线再试`, effects);
+  // 名字在空间里的唯一持有机：本机的 { local, machine, name, total }、别台的 { machine, name, record, total }，没有为 null。
+  // 选路顺序固定：多台持有 → name_conflict；还没建立别台节点记录的监听（看不到空间里有哪些机器）→ discovery_incomplete，
+  // 本机有同名本也不放行；上次记下的持有机这次问不到 → holder_offline，哪怕别台也应答持有（不转去别台混写，也不改记下的持有机）；
+  // 恰好一台持有、且不要求问遍（complete 为 false，读写）或问遍了 → 用它；每次探查（拒绝之前）都记下应答持有与否认持有的机器，记下持有的任一台问不到都报 holder_offline；其余（没找到而有机器问不到、新建前没问遍）
+  // → discovery_incomplete，不把问不到当成没有、不另建。节点记录按设计不公布名单，长期合盖的笔记本会一直问不到：
+  // 与这本无关的机器离线不阻断唯一在线持有机的读写；它上线后若也持有同名本，下一次即报 name_conflict 停写。
+  async function locate(name, settings, complete) {
+    await ensureWatch();
+    const seq = ++observations;
+    const mine = settings.disabledNames.includes(name) ? null : await service.count(contextOf(name, settings)).catch(failure => { throw rethrow(failure); });
+    const { answers, errors, missed } = await survey({ action: 'probe', name }, result => isObject(result) && (result.total === null || (Number.isSafeInteger(result.total) && result.total >= 0)));
+    const found = [...mine === null ? [] : [{ ...self(), total: mine }],
+      ...answers.filter(answer => answer.result.total !== null).map(({ peer, result }) => ({ ...peer, total: result.total }))];
+    observe(seq, name, machineId, mine !== null);
+    for (const { peer, result } of answers) observe(seq, name, peer.machine, result.total !== null);
+    if (found.length > 1) {
+      throw error('name_conflict', `记忆本 ${name} 在空间里有 ${found.length} 台机器启用（${found.map(where).join('、')}）：为免混写，这次没有读写，各份原样保留。`
+        + `在要放弃的那几台把 ${name} 加进研究记忆设置 memory.disabledNames（文件不删），之后重试即收敛到剩下的一份`);
+    }
+    // 在线的机器报存储或配置错误：它那份可能就是这本，不当作问不到、也不转去别台。
+    if (errors.length) {
+      const [{ peer, code, message }] = errors;
+      throw error(code, `${peer.name} 上的记忆本 ${name} 报错（${code}：${message}），无法确认它在空间里的唯一归属：这次没有读写；先在那台修好再试`);
+    }
+    const incomplete = () => error('discovery_incomplete', `还不能确认记忆本 ${name} 在空间里有没有、在哪台（${missed.map(peer => peer.name).join('、')} 现在问不到）：`
+      + '为免另建副本或混写，这次没有读写；稍后重试');
+    if (!watching) throw incomplete();
+    const away = missed.find(peer => peer.machine && holds(name, peer.machine));
+    if (away) throw offline(name, away, 'none');
+    if (found.length === 1 && (!complete || !missed.length)) return found[0];
+    if (missed.length) throw incomplete();
+    return null;
+  }
+  async function forward(holder, operation, name, input) {
+    const write = operation === 'note' || (operation === 'nap' && input.block !== undefined);
+    const { status, value } = await send(holder, { action: operation, name, input });
+    if (status === 200 && isObject(value?.result)) return value.result;
+    const failure = value?.error;
+    if (status !== 0 && typeof failure?.code === 'string' && /^[a-z_]+$/.test(failure.code)) {
+      throw error(failure.code, String(failure.message ?? '').slice(0, 2000), EFFECTS.includes(failure.effects) ? failure.effects : 'unknown');
+    }
+    throw offline(name, holder, write ? 'unknown' : 'none');
   }
 
-  // 判空的实时确认：记录与本机 flush 都是滞后的副本，等它们或查本机空间目录都证明不了别台此刻没有。
-  // 对每台已知引擎做一次 where 查询（只读，与读写共用持有端判定，自己不返回笔记、不绑定、不迁移）：
-  // 持有端按发起目录现查回答，not_holder 即实时没有；探测连不上不能凭陈旧公布放行首写，如实报未决。
-  // 返回实时命中与已实时否认的台。不确定与真空仓分开：查不到不是没有。
-  const probe = async (repo, ctx) => {
-    const hits = [], denied = new Set();
-    for (const peer of peers.values()) {
-      let result;
-      try { result = await ctx.query({ kind: ENGINE, id: peer.id }, 'where', {}); }
-      catch (error) {
-        if (error?.code === 'not_holder') { denied.add(peer.id); continue; } // 实时回答：没有
-        if (UNREACHABLE.has(error?.code)) {
-          throw incomplete([`${peer.name} 现在连不上（${error.code}）：可能有这个仓的记忆，不能确认，这次没有另建`]);
-        }
-        throw error; // 拿不准、冲突、停用、来源不符等如实透传，不落成本机首写
-      }
-      hits.push({ peer, project: result.project });
-      denied.add(peer.id); // 已实时核实：它公布的过时 uncertain 不再算数
-    }
-    return { hits, denied };
+  // ---- 公开工具 ----
+
+  const checkFields = (input, ...allowed) => {
+    const stray = Object.keys(input).find(key => !allowed.includes(key));
+    if (stray !== undefined) throw invalid(`无法识别参数 ${stray}`);
   };
-
-  // 本机会话的选路：返回本机要读写的 { projectId, repoDir, prepare, repo }，或别台的 { peer, project }。
-  // 别台公布的 mismatch/off 只是提示，不据以定夺：读写的最终结果由持有端按当前来源与生效范围现查。
-  // 判空（一份都没有）前先实时问每台已知引擎：副本滞后、推送未达都问得出实况；引擎记录还没到而空间里
-  // 确有别台机器时，peers 暂空只算发现未完成，不当作没有。
-  async function route(projectId, path, ctx) {
-    const prepare = !deferred && shared.some(row => row.project === projectId), own = { projectId, repoDir: path, prepare, repo: null };
-    let identity;
-    try { identity = await identityOf(projectId); } catch (error) { throw unconfirmed(error); }
-    const repo = identity && repoKey(identity);
-    // 0.4 显式开放的本机项目先补准备（导入旧仓内记忆或建空日志），再按结果选路。
-    const mine = await owner(projectId, repo, prepare ? { repoDir: path, prepare } : {});
-    if (mine.repo && mine.repo !== repo) throw mismatch({ project: projectId });
-    if (!repo) return own; // 没有可靠来源：不据名称串仓，只用自己的
-    own.repo = repo;
-    const retired = readRetired(await coda.settings.get());
-    await refreshing;
-    let hits = find(projectId, repo, mine, retired), denied = new Set();
-    if (!hits.length && peers.size) {
-      // 引擎记录尚未到达的冷启动窗口，插件拿不到任何可判的宿主信号（目录跟随的进度对插件 API 不可见，
-      // 机器列表与引擎镜像同样滞后）：已知范围内没有就是没有，普通会话照常本地首写；真有别台历史时，
-      // 记录到达后的下一次调用会如实报 repo_conflict，按 memory.retired 选定即可接回；要确定接回，用显式开放。
-      const probed = await probe(repo, ctx);
-      hits = probed.hits;
-      denied = probed.denied;
+  async function list(input, settings) {
+    checkFields(input, 'cursor', 'limit');
+    const { cursor, limit = 50 } = input;
+    if (cursor !== undefined && !isName(cursor)) throw invalid('cursor 须为上一页给出的 next');
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_LIMIT_MAX) throw invalid(`limit 必须是 1 至 ${LIST_LIMIT_MAX} 的整数`);
+    await ensureWatch();
+    const seq = ++observations;
+    const mine = await service.books({ stateDir, settings }, settings.disabledNames).catch(failure => { throw rethrow(failure); });
+    const { answers, errors, missed: unreached } = await survey({ action: 'list' }, result => isObject(result) && Array.isArray(result.books)
+      && result.books.every(book => isName(book?.name) && Number.isSafeInteger(book.total) && book.total >= 0));
+    const missed = [...unreached, ...errors.map(({ peer }) => peer)];
+    const byName = new Map();
+    const add = (books, { machine, name }) => {
+      for (const book of books) byName.set(book.name, [...byName.get(book.name) ?? [], { machine: name, machineId: machine, total: book.total }]);
+    };
+    add(mine, self());
+    for (const { peer, result } of answers) add(result.books, peer);
+    // 应答了的机器（含本机）按它这次列出的书名记下持有与否；问不到的机器保留已有记录。
+    for (const [machine, books] of [[machineId, mine], ...answers.map(({ peer, result }) => [peer.machine, result.books])]) {
+      const listed = new Set(books.map(book => book.name));
+      for (const name of new Set([...holders.keys(), ...listed])) observe(seq, name, machine, listed.has(name));
+      listSeq.set(machine, Math.max(listSeq.get(machine) ?? 0, seq));
     }
-    // 拿不准就先重扫重查再下结论：命中一份也一样——别台可能另有一份还没认出的非空历史，此刻不能确认唯一。
-    // 重查的去重合并保留探测的实时命中：副本滞后不应把刚问到的持有抹掉。
-    if (unsure(repo, denied).length) {
-      await rescan();
-      await flush();
-      const keyOf = hit => hit.peer ? `${hit.peer.id}/${hit.project}` : hit.project;
-      const seen = new Map(hits.map(hit => [keyOf(hit), hit]));
-      for (const hit of find(projectId, repo, mine, retired)) seen.set(keyOf(hit), hit);
-      hits = [...seen.values()];
-      if (unsure(repo, denied).length) throw incomplete(unsure(repo, denied));
-    }
-    if (hits.length > 1) throw conflict(hits);
-    const [hit] = hits;
-    if (!hit) {
-      if (retired.includes(projectId)) {
-        throw coda.error('retired', `本机这个目录的记忆（项目 ${projectId}）已在设置 memory.retired 里停用，空间里也没有这个仓别的记忆：从设置里删掉它即恢复使用`, { effects: 'none' });
-      }
-      return own;
-    }
-    if (hit.peer) return hit;
-    if (hit.project === projectId) return own;
-    await verify(hit.project, repo);
-    return { projectId: hit.project, repoDir: null, prepare: false, repo };
+    const all = [...byName.keys()].sort().filter(name => cursor === undefined || name > cursor), page = all.slice(0, limit);
+    return {
+      books: page.map(name => ({ name, state: byName.get(name).length > 1 ? 'conflict' : 'ready', holders: byName.get(name) })),
+      complete: !missed.length, unavailable: missed.filter(peer => peer.machine).map(peer => ({ machine: peer.name, machineId: peer.machine })),
+      ...all.length > page.length && { next: page.at(-1) },
+    };
   }
-
-  // 持有端：别台转来的同仓调用（含判空的 where 探测）。不信任何参数，按真实发起会话的工作区查出它的目录、
-  // 再向宿主问那个目录的 origin。没有旧疑点时已识别的快照行走快路径；快照没有、或旧 doubt 提示本机还有
-  // 没认出的非空目录时，按当前来源只读现查一遍可能影响唯一性的非空库（纯读：owner 不带 repo、repoDir、
-  // prepare，不绑定、不导入、不建任何东西；未绑定的 0.4 旧库用持有端自己查到的 origin 在内存中比较，
-  // 无可识别来源的不串仓）：仍未确认的目录是同仓疑点，保全原件报无法确认；已恢复的当次就允许继续——
-  // 同仓多于一份报冲突。先识别非空历史、再判当前目录生效状态：停用、Tag 不符报 holder_disabled，与
-  // 「没有这份日志」（not_holder）分开；memory.retired 只表达用户选型，不参与识别。
-  async function holding(ctx) {
-    const parent = sessionOf(ctx, '来源');
-    let project;
-    try { project = (await coda.query(parent, 'workspace'))?.project?.id; }
-    catch (error) { throw coda.error('workspace_unavailable', `无法确认发起会话所在的目录（${error?.message ?? error}）`, { effects: 'none' }); }
-    if (typeof project !== 'string' || !project) throw coda.error('workspace_unavailable', '发起会话没有所在目录', { effects: 'none' });
-    let identity;
-    try { identity = await identityOf(project); } catch (error) { throw unconfirmed(error); }
-    if (identity === null) throw coda.error('forbidden', '发起会话的目录没有可确认的仓库来源，不能读写这台的同仓记忆', { effects: 'none' });
-    const repo = repoKey(identity);
-    await refreshing;
-    const retired = readRetired(await coda.settings.get());
-    const rows = held.filter(row => row.repo === repo);
-    if (!doubt.some(key => key === '*' || key === repo)) {
-      if (rows.length > 1) throw conflict(rows);
-      if (rows.length === 1) {
-        await verify(rows[0].project, repo);
-        return { project: rows[0].project, repo };
-      }
-    }
-    // 现查：快照没有（后台还没扫到），或旧 doubt 提示本机有没认出的非空目录（它可能正是这个仓）。
-    const found = [], unresolved = [];
-    for (const candidate of projects.keys()) {
-      if (retired.includes(candidate)) continue; // 用户停用的不参与选型，其余都要识别
-      const { total, repo: bound } = await owner(candidate); // 纯读：本地条数与已知归属
-      if (!total) continue;
-      let at = bound;
-      if (at === null) {
-        let candidateIdentity;
-        try { candidateIdentity = await identityOf(candidate); } catch { unresolved.push(candidate); continue; } // 仍未确认：同仓疑点，先保全
-        if (candidateIdentity === null) continue; // 宿主说没有可识别来源：不是身份错误，不串仓也不挡别的仓
-        at = repoKey(candidateIdentity);
-      }
-      if (at === repo) found.push(candidate);
-    }
-    if (unresolved.length) throw incomplete(['本机有目录还查不清记忆归属，此刻不能确认这个仓的唯一一份，先保全原件']);
-    if (found.length > 1) throw conflict(found.map(project => ({ project })));
-    if (!found.length) throw notHolder();
-    await verify(found[0], repo); // 再判生效：停用/Tag 不符报 holder_disabled，不与 not_holder 混同
-    return { project: found[0], repo };
+  const disabledHere = name => error('name_disabled', `本机已在研究记忆设置 memory.disabledNames 停用 ${name}，空间里也没有别的机器持有它：从设置里删掉即恢复`);
+  // 先问遍空间（locate 不算本机停用的那本）：别台唯一持有就返回它的归属；确认空间里没有持有机、要在本机新建时，本机停用了这个名字才拒绝。
+  async function create(input, settings) {
+    checkFields(input, 'name');
+    const holder = await locate(input.name, settings, true);
+    if (holder) return { name: input.name, created: false, machine: holder.name, machineId: holder.machine, total: holder.total };
+    if (settings.disabledNames.includes(input.name)) throw disabledHere(input.name);
+    const created = await service.create(contextOf(input.name, settings)).catch(failure => { throw rethrow(failure); });
+    return { ...created, machine: self().name, machineId };
   }
-
-  // 转给持有机：parent 仍是发起会话（ctx.query、ctx.call），持有端据此核对来源。
-  async function forward(operation, input, ctx, { peer, project }) {
-    const readOnly = READ_ONLY.includes(operation);
-    try {
-      const result = await (readOnly ? ctx.query : ctx.call)({ kind: ENGINE, id: peer.id }, operation, input);
-      return operation === 'wake' ? { ...result, machine: peer.name } : result;
-    } catch (error) {
-      if (!UNREACHABLE.has(error?.code)) throw error;
-      const effects = readOnly ? 'none' : error.effects ?? 'unknown';
-      throw coda.error('holder_offline', `这个研究仓的记忆在 ${peer.name}（项目 ${project}），那台现在连不上（${error.code}）：`
-        + `${effects === 'none' ? '这次没有读写' : '这次写入是否生效未知，等它上线后先 wake 或 recall 核对再决定，不要直接重记'}，也没有在本机另建副本；等它上线再试`, { effects });
-    }
+  // 省略 name 而工作区声明了多本：按总预算稳定均分（每本至少 WAKE_LINES_MIN 行、合计不超过总预算），放不下的列为 deferred。
+  function several(names, input, settings) {
+    checkFields(input, 'wakeLines');
+    const budget = input.wakeLines ?? settings.wakeLines;
+    if (!Number.isSafeInteger(budget) || budget < WAKE_LINES_MIN || budget > WAKE_LINES_MAX) throw invalid(`wakeLines 必须是 ${WAKE_LINES_MIN} 至 ${WAKE_LINES_MAX} 的整数`);
+    const capacity = Math.min(names.length, Math.floor(budget / WAKE_LINES_MIN)), base = Math.floor(budget / capacity), extra = budget % capacity;
+    const books = names.map((name, i) => i < capacity ? { name, wakeLines: base + (i < extra ? 1 : 0), state: 'pending' } : { name, wakeLines: 0, state: 'deferred' });
+    const deferred = books.filter(book => book.state === 'deferred').map(book => book.name);
+    return {
+      awake: false, declared: true, books,
+      text: `当前工作区声明了 ${names.length} 本记忆，共 ${budget} 行预算：依次对 books 里 state 为 pending 的每本调 memory_engine_wake，`
+        + `传它的 name 与 wakeLines，各自按 next 续调到 awake 为 true。${deferred.length ? `预算放不下 ${deferred.join('、')}，这次延后，需要时再单独唤醒。` : ''}`,
+    };
   }
 
   const handle = operation => async (input, ctx) => {
-    const remote = await isRemote(ctx), explicit = remote && input?.project !== undefined, wait = !READ_ONLY.includes(operation);
-    // where：确认记忆位置，只读、不返回笔记、不绑定、不迁移。别台不带 project 即同仓位置探测，与读写
-    // 共用持有端判定（holding），交出前同样的未决与生效检查；本机调用只报本机目录的项目 ID（填显式开放用）。
-    if (operation === 'where') {
-      if (!remote || explicit) {
-        if (explicit) throw coda.error('invalid_argument', 'where 不带 project：它确认发起会话所在目录的记忆位置', { effects: 'none' });
-        const parent = sessionOf(ctx, '的工作区来定位研究仓');
-        const { projectId } = await workspaceOf(parent);
-        return { project: projectId };
+    const parent = await gate(ctx);
+    if (!isObject(input)) throw invalid('参数必须是对象');
+    const settings = readSettings(await coda.settings.get());
+    if (input.name !== undefined && !isName(input.name)) throw invalid('name 须为 1–64 字节的小写 slug（如 company-knowledge）');
+    if (operation === 'list') return list(input, settings);
+    if (operation === 'create') {
+      if (input.name === undefined) throw invalid('create 须给 name');
+      return create(input, settings);
+    }
+    const { name: given, ...rest } = input;
+    let declared;
+    const declaredNames = async () => (declared ??= await declarations(parent)).names;
+    let name = given;
+    if (name === undefined) {
+      const { names, problems } = declared = await declarations(parent);
+      const diagnosed = result => problems.length ? { ...result, problems } : result;
+      if (operation === 'wake' && !names.length) return diagnosed({ awake: true, declared: false, books: [], text: '' });
+      if (operation === 'wake' && names.length > 1) return diagnosed(several(names, rest, settings));
+      if (names.length !== 1) {
+        throw error('name_required', names.length ? `当前工作区声明了 ${names.length} 本记忆（${names.join('、')}），请带上 name` : '当前工作区没有声明记忆本（.coda/memory.json），请带上 name');
       }
-      const located = await holding(ctx);
-      return { project: located.project };
+      name = names[0];
     }
-    let target, sessionProject;
-    if (explicit) {
-      await requireShared(operation, input.project);
-      sessionOf(ctx, '来源');
-      target = { projectId: input.project, repoDir: null }; // 不带 repo：不把来访仓的来源绑成持有仓的
-    } else if (remote) {
-      const held = await holding(ctx);
-      target = { projectId: held.project, repo: held.repo, repoDir: null };
-    } else {
-      if (input?.project !== undefined) throw coda.error('invalid_argument', '本机的会话省略 target 与 project，作用于当前研究仓', { effects: 'none' });
-      const parent = sessionOf(ctx, '的工作区来定位研究仓');
-      const { path, projectId } = await workspaceOf(parent);
-      sessions.set(sessionProject = projectId, parent);
-      try { target = await route(projectId, path, ctx); } finally { await touched(projectId, target?.repo, wait); }
+    // 省略 name 的 wake 另说明它来自工作区声明（连同没生效的声明文件）。
+    const tagged = result => operation !== 'wake' || given !== undefined ? result
+      : { ...result, declared: true, ...declared.problems.length && { problems: declared.problems } };
+    const holder = await locate(name, settings, false);
+    if (!holder) {
+      if (settings.disabledNames.includes(name)) throw disabledHere(name);
+      const known = (await declaredNames()).includes(name);
+      if (known && operation === 'wake') {
+        if (rest.part > 1 || rest.snapshot !== undefined || rest.digest !== undefined) {
+          throw error('book_not_found', `记忆本 ${name} 在续页期间已不可用：请不带 part、snapshot、digest 重新 wake`);
+        }
+        return tagged({ awake: true, name, total: 0, text: `记忆本 ${name} 已在工作区声明，空间里还没有：用 memory_engine_note 记下第一条即在本机建出它。` });
+      }
+      if (!known || operation !== 'note') {
+        throw error('book_not_found', `没有名为 ${name} 的记忆本：先用 memory_engine_list 查已有的名字，或用 memory_engine_create 新建`);
+      }
+    } else if (!holder.local && operation === 'forget') {
+      throw error('forbidden', `forget 只能在持有机本机使用：记忆本 ${name} 在 ${holder.name}`);
     }
-    const projectId = target.peer ? target.project : target.projectId;
-    if (!knownProjects.has(projectId)) {
-      knownProjects.add(projectId);
-      publishLater();
-    }
-    if (input === null) throw coda.error('invalid_argument', '参数必须是对象', { effects: 'none' });
-    // wake 另给会话自己目录的本机项目 ID（只在记忆不在本目录时）：按项目 ID 显式开放本机目录时填的是它，不是 project（持有机上的 ID）。
-    const here = result => operation === 'wake' && sessionProject && sessionProject !== result.project ? { ...result, localProject: sessionProject } : result;
-    if (target.peer) return here(await forward(operation, input, ctx, target));
-    const { project, ...rest } = input;
-    try {
-      return here(tag(operation, await service[operation]({ projectId, repoDir: target.repoDir, stateDir, settings, ...remote ? { remote, regexMs, clock, signal: ctx.signal } : { prepare: target.prepare }, ...target.repo !== null && target.repo !== undefined && { repo: target.repo } }, rest), projectId, explicit));
-    } catch (error) {
-      // 业务层的错误码（definitions.mjs 的 fail）原样透传给调用方；别的错误照常抛出。
-      throw /^[a-z_]+$/.test(error?.code ?? '') && !error.effects ? coda.error(error.code, error.message) : error;
-    } finally { await touched(projectId, target.repo, wait); }
+    const result = holder && !holder.local
+      ? await forward(holder, operation, name, rest)
+      : await service[operation]({ ...contextOf(name, settings), create: !holder }, rest).catch(failure => { throw rethrow(failure); });
+    const at = holder ?? self();
+    return tagged(operation === 'wake' ? { ...result, machine: at.name, machineId: at.machine } : result);
   };
   for (const operation of OPERATIONS) disposables.push(coda.handle(ENGINE, operation, handle(operation)));
 
-  // 公布的开放列表随设置变；它只供发现，放行不看它。
-  // 新开放的仓：用记得的本机会话现查它此刻的工作区，项目身份对得上才补做准备（会话没了、工作区换了项目就不做，等本机下一次调用）。
-  // 需要仓库来源时查持有机自己的登记项目，不拿来访者自报的值；随导入原子发布。
-  const prepare = async project => {
-    const parent = sessions.get(project);
-    if (!parent) return;
+  // 别台节点记录的监听：启动时建不起来就在之后每次 locate、list 前重试，宿主恢复后不用重启插件；同一时刻只建一次。
+  async function ensureWatch() {
+    if (!watching && !stopped) await (rewatching ??= watchPeers().finally(() => { rewatching = null; }));
+  }
+  async function watchPeers() {
     try {
-      const { path, projectId } = await workspaceOf(parent);
-      if (projectId === project) {
-        const identity = await identityOf(projectId);
-        await owner(projectId, identity && repoKey(identity), { repoDir: path, prepare: true });
+      const disposable = await coda.watch(ENGINE, ({ type, entry }) => {
+        if (stopped || entry?.local !== false || entry.plugin !== SELF || typeof entry.owner !== 'string') return;
+        if (type === 'DELETED') peers.delete(entry.owner);
+        else peers.set(entry.owner, { machine: entry.owner, name: entry.spec?.machine || entry.location || entry.owner, record: { kind: ENGINE, id: entry.id }, offline: entry.offline === true });
+      }, { scope: 'available' });
+      if (stopped) await disposable.dispose();
+      else {
+        disposables.push(disposable);
+        watching = true;
       }
-    } catch (error) { report(`准备开放的研究仓 ${project} 失败，等本机的下一次调用`)(error); }
-    await touched(project, null, true);
-  };
-  // offered 是上一次按生效设置准备过的开放列表：推迟期间不前进，恢复后新开放的仓仍算「新」。
-  const share = raw => {
-    const next = readShared(raw);
-    if (JSON.stringify(next) !== JSON.stringify(shared)) {
-      shared = next;
-      publishLater();
+    } catch (failure) { report('读不到别台的研究记忆记录，按名操作会报 discovery_incomplete')(failure); }
+  }
+
+  // ---- 持有端：私有流 ----
+
+  async function serve(request, ctx) {
+    const caller = ctx?.caller;
+    if (caller?.plugin !== SELF || caller.friend || caller.local || caller.role === 'client' || typeof caller.machine !== 'string'
+      || !peers.has(caller.machine) || ctx?.record?.key !== KEY) {
+      return refuse(403, 'forbidden', '这条流只收空间里别台研究记忆插件对节点记录的请求');
     }
-    if (deferred) return;
-    const added = next.filter(row => !offered.some(old => old.project === row.project));
-    offered = next;
-    return Promise.all(added.map(row => prepare(row.project)));
-  };
-  disposables.push(coda.settings.onChange(next => {
-    notified = true;
-    return save(next);
-  }));
-  const snapshot = await coda.settings.get();
-  if (!notified) save(snapshot);
-  await saving;
+    const text = await readBody(request);
+    if (text === null) return refuse(413, 'too_large', `请求体超过 ${BODY_MAX} 字节`);
+    let body;
+    try { body = JSON.parse(text); } catch { return refuse(400, 'invalid_input', '请求体不是合法的 JSON'); }
+    const fields = { list: ['action'], probe: ['action', 'name'] }[body?.action] ?? (FORWARDED.includes(body?.action) ? ['action', 'name', 'input'] : null);
+    if (!isObject(body) || !fields || Object.keys(body).some(key => !fields.includes(key)) || (body.action !== 'list' && !isName(body.name))) {
+      return refuse(400, 'invalid_input', '请求体须为 { action, name?, input? }');
+    }
+    const write = body.action === 'note' || (body.action === 'nap' && body.input?.block !== undefined);
+    try {
+      const settings = readSettings(await coda.settings.get()), disabled = settings.disabledNames.includes(body.name);
+      if (body.action === 'list') return reply(200, { result: { books: await service.books({ stateDir, settings }, settings.disabledNames) } });
+      if (body.action === 'probe') return reply(200, { result: { total: disabled ? null : await service.count(contextOf(body.name, settings)) } });
+      if (disabled) return refuse(200, 'book_not_found', `没有名为 ${body.name} 的记忆本`);
+      // wake 的分页 digest 绑定本机 ID：核实不到就不签发（holder 为 null 的续页之后会失效），让对方稍后重试；
+      // 显式传入核实到的 ID，期间机器记录的 DELETED 事件把 machineId 清空也不影响这一次。
+      const holder = body.action === 'wake' ? await localId() : machineId;
+      if (body.action === 'wake' && !holder) return refuse(200, 'service_unavailable', '持有机暂时无法核实本机身份，请稍后重试');
+      return reply(200, { result: await service[body.action]({ ...contextOf(body.name, settings), holder, remote: true, regexMs, clock, signal: ctx.signal }, body.input ?? {}) });
+    } catch (failure) {
+      if (/^[a-z_]+$/.test(failure?.code ?? '')) return reply(200, { error: { code: failure.code, message: failure.message, effects: failure.written ? 'some' : 'none' } });
+      report(`持有端处理 ${body.action} 失败`)(failure);
+      return reply(500, { error: { code: 'internal', message: '持有机处理失败', effects: write ? 'unknown' : 'none' } });
+    }
+  }
+  disposables.push(await coda.stream(ENGINE, STREAM, serve));
   if (stopped) return;
+
+  // ---- 本机名与别台的节点记录 ----
+
   try {
-    const watcher = await coda.watch(MACHINE, ({ type, entry }) => {
+    disposables.push(await coda.watch(MACHINE, ({ type, entry }) => {
       if (stopped || entry?.local === false) return;
       machineId = type === 'DELETED' ? null : entry?.id ?? null;
       machineName = type === 'DELETED' ? null : entry?.spec?.name ?? null;
-      publishLater();
-    }, { scope: 'local' });
-    if (stopped) { watcher.dispose(); return; }
-    disposables.push(watcher);
-  } catch (error) { report('读不到本机的机器名，用主机名')(error); }
-  await observe();
+      pending = true;
+      if (timer === null) flush();
+    }, { scope: 'local' }));
+  } catch (failure) { report('读不到本机的机器名，用主机名')(failure); }
+  await ensureWatch();
   if (stopped) return;
-  await refresh();
-  started = true;
-  retryScan();
-  pending = true;
   await flush();
-
-  // 三路观察：本机登记的目录（后台据此公布，不等会话开口）、本插件的生效 Tag、别台的引擎记录（断线期间保留最后一份）。
-  // 没建立的在重扫时再试；建立前选路与公布都把它当作拿不准。
-  async function observe() {
-    if (!watching.project) watching.project = await watchOne(PROJECT, ({ type, entry }) => {
-      if (entry?.local === false || typeof entry?.id !== 'string') return;
-      if (type === 'DELETED') projects.delete(entry.id); else projects.set(entry.id, entry.spec ?? {});
-      refresh();
-    }, { scope: 'local' }, '读不到本机登记的目录');
-    if (!watching.plugin) watching.plugin = await watchOne(PLUGIN, ({ type, entry }) => {
-      if (entry?.id !== coda.plugin.id) return;
-      pluginTags = type === 'DELETED' ? null : Array.isArray(entry.status?.tags) ? entry.status.tags : [];
-      refresh();
-    }, { scope: 'local', id: coda.plugin.id }, '读不到本插件生效的 Tag');
-    if (!watching.engine) watching.engine = await watchOne(ENGINE, ({ type, entry }) => {
-      if (entry?.local !== false || typeof entry?.id !== 'string') return;
-      if (type === 'DELETED') peers.delete(entry.id);
-      else peers.set(entry.id, { id: entry.id, name: entry.spec?.name || entry.id, held: readHeld(entry.spec?.held), uncertain: readList(entry.spec?.uncertain) });
-    }, { scope: 'available' }, '读不到别台的研究记忆记录');
-  }
-  async function watchOne(kind, listener, filter, what) {
-    try {
-      const watcher = await coda.watch(kind, event => { if (!stopped) listener(event); }, filter);
-      if (stopped) { watcher.dispose(); return false; }
-      disposables.push(watcher);
-      return true;
-    } catch (error) { report(`${what}，稍后重试`)(error); return false; }
-  }
 }
 
 export async function deactivate() {
