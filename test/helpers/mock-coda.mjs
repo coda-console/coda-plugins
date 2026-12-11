@@ -34,6 +34,7 @@ function registry() {
       return { dispose() { if (entries.get(key) === entry) entries.delete(key); ended.abort(); } };
     },
     get: key => entries.get(key),
+    keys: () => [...entries.keys()],
     clear() { for (const { ended } of entries.values()) ended.abort(); entries.clear(); },
   };
 }
@@ -167,6 +168,7 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
 
   return {
     coda,
+    registered: () => ({ operations: handlers.keys(), streams: streams.keys() }),
     contribute: (kind, name, input) => contributions.get(`${kind}/${name}`).fn(input),
     // 调用方调本插件登记的操作（`coda.handle`）：输入、结果按协议定义校验，失败带 `code`；`caller` 给了就是处理函数的 `ctx.caller`。
     async call(record, operation, input = {}, { caller } = {}) {

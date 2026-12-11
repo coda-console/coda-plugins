@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // 无宿主的静态校验：plugins/* 各插件的 package.json 对协议 schema，.coda/workflows 与 .coda/capabilities 的 BPMN 对 Coda 的方言。
-// 握手与一轮要 Coda 宿主，在那里用 `coda plugin check <dir>`。
+// Coda 宿主的静态只读预检用 `coda plugin check <dir>`。
+// 开发期试跑用 `node scripts/check-plugin-runtime.mjs <dir> [--module] [--resources] [--agent] [--live] [--sealed]`。
+// npm test 覆盖净室门禁，--live 手动运行。
 // 另核对各插件各带一份、须逐字相同的源码（插件各自发布，没有共享目录）。
 //   node scripts/check-plugins.mjs
 import { readdirSync, readFileSync } from 'node:fs';
