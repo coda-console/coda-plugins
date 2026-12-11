@@ -7,8 +7,8 @@ import { closeFences, detailsBlock } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem,
   parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
-import { applyAcceptanceVerdict, BACKEND_REPO, currentAcceptanceCard, initAcceptance, laneBackendProblem, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote, pendingReclaims,
-  reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, summarizeAcceptance, trackLane, validateApprovalWithAcceptance } from './acceptance.mjs';
+import { applyAcceptanceVerdict, BACKEND_REPO, currentAcceptanceCard, initAcceptance, laneBackendProblem, managesProject, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote,
+  pendingReclaims, reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, summarizeAcceptance, trackLane, validateApprovalWithAcceptance } from './acceptance.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID;
 const ledgerPath = join(env.CODA_ARTIFACTS, 'deliver.json'), environmentPath = join(env.CODA_ARTIFACTS, 'environment.json');
@@ -94,10 +94,22 @@ const signedAcceptance = ledger => {
   return state?.outcome === 'passed' && state.stage === ledger.stages[stageOf(ledger)]?.id && matchesAcceptanceHeads(state, stageHeads(ledger)) ? state : null;
 };
 const acceptanceSummary = ledger => { const state = signedAcceptance(ledger); return state ? summarizeAcceptance(state) : null; };
+// 本阶段的签署内容：设备验收有有效签署时带上它与这次答复是否勾了确认项（首次签署与重放共用）。
+const stagePayload = (ledger, stage, picked, confirmed) => {
+  const acceptance = signedAcceptance(ledger);
+  return approvalPayload(ledger, stage, picked, acceptance && { acceptance, confirmUnverified: confirmed === true });
+};
 // 全部跳过（0 端实测）时批准卡多一个不默认勾选的确认项：它只是签署时的确认，不是合并后流程。
 const CONFIRM = 'confirmUnverified';
 const confirmOptions = ledger => acceptanceSummary(ledger)?.requiresUnverifiedConfirm
   ? [{ id: CONFIRM, name: '确认按 0 端实测合并', detail: '本轮设备验收全部跳过，没有任何一端实测；勾上才能合并', default: false }] : [];
+// 各阶段合并所依据的设备验收（成员批准时记下的签署 approvalDigest）：每次签署一行，写验收的 head、逐端结论与跳过原因，全部跳过写明 0 端实测（已确认）。没有设备验收是空串。
+const acceptanceText = ledger => [...new Set(ledger.members.filter(member => member.merge).map(member => member.approvalDigest))]
+  .map(digest => ledger.approvals.findLast(a => a.payloadDigest === digest)).filter(approval => approval?.payload.acceptance).map(({ payload }) => {
+    const { items, installed, allSkipped, confirmUnverified } = payload.acceptance, summary = summarizeAcceptance({ verdicts: items });
+    return `- 第 ${payload.stage + 1} 阶段（验收 ${installed.map(i => `${i.repo} ${i.commit}`).join('、')}）：`
+      + `${allSkipped ? `0 端实测${confirmUnverified ? '（已确认）' : ''}` : `实测 ${summary.passedCount} 端、跳过 ${summary.skippedCount} 端`}：${summary.text}`;
+  }).join('\n');
 // 受管泳道的结束汇总：每条泳道一行，回收失败或空间未删的另起一行醒目提示；没有泳道是空串。
 const lanesText = ledger => {
   const { lines, pending } = reclaimSummary(ledger);
@@ -344,8 +356,8 @@ function settleRebind(member, picked) {
 }
 
 const ledger = load();
-// 本交付管着受管泳道（台账里登记过）：成员自带的 preview-lane-reclaim 不再列出，由本交付统一回收。
-const laneManaged = () => Boolean(ledger.lanes?.length);
+// 本交付接管了这个成员项目的泳道回收（台账里有以它为后端项目的泳道）：它自带的 preview-lane-reclaim 不再列出，由本交付统一回收；别的成员项目的照常列出。
+const laneManaged = member => managesProject(ledger.lanes, member.ready.projectId);
 // 回收点：release 为真时先放开全部 active 泳道；待回收与先前失败的排进这一轮回收循环，有要收的记下续接点 resume，返回 true。没有泳道什么也不碰。调用方落盘。
 function enterReclaim(resume, release) {
   if (!ledger.lanes?.length) return false;
@@ -356,6 +368,8 @@ function enterReclaim(resume, release) {
 }
 // 合并完成或放弃：先进回收循环收掉全部泳道，收完续接 route；没有要收的直接走 route。
 const finish = route => { const reclaim = enterReclaim(route, true); save(ledger); output('route', reclaim ? 'lanes' : route); };
+// 验收段回到登记（「不行」或安装卡选「回到登记」）：这一轮还 active 的泳道不再用，先在段内回收（续接点 collect）再交回登记。落盘，返回去向。
+const backToCollect = () => { const reclaim = enterReclaim('collect', true); save(ledger); return reclaim ? 'lanes' : 'collect'; };
 const cursorMember = () => ledger.members[ledger.cursor];
 const firstPending = member => member.selected?.find(hook => hook.state === 'pending');
 const failedHook = member => member.selected.find(hook => hook.state === 'failed');
@@ -483,21 +497,21 @@ switch (action) {
   case 'acceptance-heads':
     output('text', pendingIn(ledger, stageOf(ledger)).map(([m]) => `${m.ready.repo} ${m.ready.head}`).join('\n'));
     break;
-  // 安装预览：备注是纯文本（每行「仓库 提交」）或结构化 JSON（installed、items、lane，见 acceptance.mjs）。安装行须是当前阶段某个成员的 (仓库, head)；
-  // 给了 lane 还要核对属主是本运行、后端提交是冻结的 coda-console/coda 成员的 head，再登记进泳道台账。解析或核对失败带原因回到本卡，台账不动。
-  // 新泳道替换了上一轮还没收的：先进回收循环收掉旧的（续接点 device），再出验收卡。
+  // 安装预览：「已装好」的备注是纯文本（每行「仓库 提交」，以 { 开头也不当 JSON），「提交验收清单」的备注是 JSON（installed、items、lane，见 acceptance.mjs）。安装行须是当前阶段某个成员的 (仓库, head)；
+  // 给了 lane 还要核对属主是本运行、后端提交是冻结的 coda-console/coda 成员的 head，后端项目取这个成员的项目（lane 带了 backendProjectId 须与它相同），再登记进泳道台账。
+  // 解析或核对失败带原因回到本卡，台账不动。新泳道替换了上一轮还没收的、或这一轮不带泳道而还有 active 的：先进回收循环收掉旧的（续接点 device），再出验收卡。
   case 'preview': {
     const { choice, note = '' } = response(), current = pendingIn(ledger, stageOf(ledger)).map(([m]) => m);
-    if (choice === 'collect') {
+    if (choice === 'back') {
       if (!note.trim()) { output('feedback', '回到登记必须在备注中写原因。'); output('route', 'preview'); break; }
       tell(`安装预览版需处理：\n${note}`);
       output('feedback', '');
-      output('route', 'collect');
+      output('route', backToCollect());
       break;
     }
     const again = text => { output('feedback', text); output('route', 'preview'); process.exit(0); };
-    const parsed = parseInstallNote(note);
-    if (parsed.error) again(`备注没有通过：${parsed.error}。纯文本每行写「仓库 提交」；结构化 JSON 的写法见上面的说明。`);
+    const parsed = parseInstallNote(note, { mode: choice === 'manifest' ? 'manifest' : 'plain' });
+    if (parsed.error) again(`备注没有通过：${parsed.error}。「提交验收清单」的 JSON 写法见上面的说明；纯文本的「仓库 提交」请选「已装好」。`);
     const heads = [];
     for (const line of parsed.installedLines) {
       const [repo, head] = line.split(/\s+/);
@@ -505,23 +519,26 @@ switch (action) {
       if (!member) again(`「${line}」不是当前阶段成员的仓库与 head：每行写「仓库 提交」，如 ${current[0]?.ready.repo ?? 'github.com/owner/repo'} <40 位 head>。`);
       heads.push([member, head]);
     }
-    if (!heads.length) again('已装好时备注每行写「仓库 提交」（结构化 JSON 写在 installed 里），列出这次验收装的各仓 head。');
-    const frozen = stageHeads(ledger), { lane } = parsed;
+    if (!heads.length) again('「已装好」备注每行写「仓库 提交」（验收清单写在 installed 里），列出这次验收装的各仓 head。');
+    const frozen = stageHeads(ledger);
+    let { lane } = parsed;
     if (lane) {
       const problem = laneBackendProblem(lane, { members: frozen, runId });
       if (problem) again(`lane 没有通过：${problem}。`);
-      // laneBackendProblem 已确认本阶段有唯一的 coda-console/coda 成员、backendCommit 就是它的 head：按同一口径的仓库名找到它，泳道的后端项目也须是它的项目。
-      const backend = current.find(m => repoKey(m.ready.repo) === BACKEND_REPO);
-      if (lane.backendProjectId !== backend.ready.projectId) again(`lane 没有通过：lane.backendProjectId ${lane.backendProjectId} 不是成员 ${backend.ready.repo} 的项目 ${backend.ready.projectId}。`);
+      // laneBackendProblem 已确认本阶段有唯一的 coda-console/coda 成员、backendCommit 就是它的 head：按同一口径的仓库名找到它，它的项目就是泳道的后端项目（回收在那里跑）。
+      const backend = current.find(m => repoKey(m.ready.repo) === BACKEND_REPO), project = backend.ready.projectId;
+      if ((lane.backendProjectId ?? project) !== project) again(`lane 没有通过：lane.backendProjectId ${lane.backendProjectId} 不是成员 ${backend.ready.repo} 的项目 ${project}。`);
+      if (lane.demoProjectId === project) again(`lane 没有通过：lane.projectId ${project} 是成员 ${backend.ready.repo} 的项目；projectId 应是泳道里 demo-repo 的项目。`);
+      lane = { ...lane, backendProjectId: project };
       let tracked;
       try { tracked = trackLane(ledger, lane); } catch (error) { again(`lane 没有通过：${error.message}。`); }
       ledger.lanes = tracked.ledger.lanes;
     }
     for (const member of current) member.acceptance = null;
     ledger.acceptance = { ...initAcceptance({ heads: frozen, installedText: parsed.installedText, items: parsed.items, lane }), stage: stageEntry(ledger).id,
-      installed: heads.map(([member, head]) => [member.id, head]) };
-    // 看台账里还没排空的待回收，不只看这次换下的：落盘后中断重放同一答复时 trackLane 复用不再换下，旧泳道仍须先回收。
-    const reclaim = enterReclaim('device', false);
+      installed: heads.map(([member, head]) => ({ run: member.id, repo: member.ready.repo, commit: head })) };
+    // 看台账里还没排空的待回收，不只看这次换下的：落盘后中断重放同一答复时 trackLane 复用不再换下，旧泳道仍须先回收。这一轮不带泳道时还 active 的也不再用，一并回收。
+    const reclaim = enterReclaim('device', !lane);
     save(ledger);
     output('feedback', '');
     output('route', reclaim ? 'lanes' : 'device');
@@ -538,11 +555,11 @@ switch (action) {
     output('route', card.useLane ? 'device-lane' : 'device');
     break;
   }
-  // 这一张卡的结论（yes 通过 / skip 跳过 / no 不行）：有下一端回到出卡（next）；不行立即停止后续出卡、清空本阶段的验收签署，交回登记（collect）；
-  // 每端都给了结论就记下签署：各成员验收的 head 与冻结的 heads（passed）。CARD 是答的那张卡的序号：已记过（落盘后中断的重放）就照记下的结论走。
+  // 这一张卡的结论（yes 通过 / skip 跳过 / no 不行）：有下一端回到出卡（next）；不行立即停止后续出卡、清空本阶段的验收签署，先回收这一轮的泳道（lanes）再交回登记（collect）；
+  // 每端都给了结论就记下签署：各成员验收的 head 与冻结的 heads（passed）。CARD 是答的那张卡的序号：已记过（落盘后中断的重放）就照记下的结论走，不行的照样先接着回收。
   case 'device': {
     const { choice, note = '', attachments = [] } = response(), state = ledger.acceptance;
-    if (Number(env.CARD) !== state.index + 1) { output('feedback', ''); output('route', { passed: 'passed', returned: 'collect' }[state.outcome] ?? 'next'); break; }
+    if (Number(env.CARD) !== state.index + 1) { output('feedback', ''); output('route', state.outcome === 'returned' ? backToCollect() : state.outcome ?? 'next'); break; }
     const { state: next, route } = applyAcceptanceVerdict(state, { choice, note });
     ledger.acceptance = next;
     if (route === 'return') {
@@ -553,11 +570,11 @@ switch (action) {
     }
     if (route === 'passed') {
       next.signedAt = now();
-      for (const [id, head] of next.installed) byId(ledger, id).acceptance = { head, stage: next.stage, at: next.signedAt };
+      for (const { run, commit } of next.installed) byId(ledger, run).acceptance = { head: commit, stage: next.stage, at: next.signedAt };
     }
     save(ledger);
     output('feedback', '');
-    output('route', { next: 'next', passed: 'passed', return: 'collect' }[route]);
+    output('route', route === 'return' ? backToCollect() : route);
     break;
   }
   // 签署：本阶段每个待签成员按顺序交给 hook-joiners（项目、head、挂点 merged），记下 optionsDigest 与候选项。
@@ -579,7 +596,7 @@ switch (action) {
     if (!member) stop(`${env.MEMBER} 不是本阶段待签的成员`);
     const offered = JSON.parse(env.LIST || '[]');
     if (!Array.isArray(offered) || !/^sha256:[0-9a-f]{64}$/.test(env.DIGEST ?? '')) stop(`hook-joiners 没有给出合法的 list 与 optionsDigest：${env.DIGEST}`);
-    Object.assign(member, { offered: memberMergedHooks(offered, { laneManaged: laneManaged() }), optionsDigest: env.DIGEST, signed: ledger.revision, draft: null });
+    Object.assign(member, { offered: memberMergedHooks(offered, { laneManaged: laneManaged(member) }), optionsDigest: env.DIGEST, signed: ledger.revision, draft: null });
     save(ledger);
     break;
   }
@@ -634,7 +651,8 @@ switch (action) {
     if (answer.choice === 'approve' && ledger.state === 'approved' && stage !== null) {
       const last = ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage);
       const picked = list ? fromPages(ledger.stages[stage].pages) : decodeAnswer(ledger, hooksAnswer, ledger.optionMap, ledger.inputMap).picked;
-      if (last && last.payloadDigest === digestOf(approvalPayload(ledger, stage, picked))) { output('route', 'merge'); break; }
+      // 用这次答复的确认项重建：全部跳过却没勾确认的答复对不上已确认的签署，不放行。
+      if (last && last.payloadDigest === digestOf(stagePayload(ledger, stage, picked, confirmed))) { output('route', 'merge'); break; }
     }
     if (ledger.state !== 'signing') { tell('台账不在签署阶段：请重新登记成员并签署。'); output('route', 'collect'); break; }
     if (answer.choice === 'stop') {
@@ -657,11 +675,11 @@ switch (action) {
       if (decoded.missing.length) { output('feedback', `勾选的合并后动作缺少文字：${decoded.missing.join('；')}。本次没有批准，请补上或取消勾选后重新签署。`); output('route', 'approve'); break; }
       picked = decoded.picked;
     }
-    const payload = approvalPayload(ledger, stage, picked);
-    // 留痕：签署时的设备验收汇总与是否确认按 0 端实测合并。
-    ledger.approvals.push({ kind: 'stage', revision: ledger.revision, stage, payload, payloadDigest: digestOf(payload), at: now(),
+    const payload = stagePayload(ledger, stage, picked, confirmed), payloadDigest = digestOf(payload);
+    // 留痕：签署时的设备验收汇总与是否确认按 0 端实测合并。成员记下批准它的签署，交付结果按它写各阶段的设备验收。
+    ledger.approvals.push({ kind: 'stage', revision: ledger.revision, stage, payload, payloadDigest, at: now(),
       acceptance: acceptance && { text: acceptance.text, passedCount: acceptance.passedCount, skippedCount: acceptance.skippedCount, allSkipped: acceptance.allSkipped, confirmUnverified: confirmed === true } });
-    for (const member of members) Object.assign(member, { selected: (picked[member.id] ?? []).map(hook => ({ ...hook, state: 'pending' })), draft: null, status: 'approved' });
+    for (const member of members) Object.assign(member, { selected: (picked[member.id] ?? []).map(hook => ({ ...hook, state: 'pending' })), draft: null, status: 'approved', approvalDigest: payloadDigest });
     Object.assign(ledger, { state: 'approved', cursor: ledger.members.indexOf(members[0]) });
     save(ledger);
     output('route', 'merge');
@@ -850,7 +868,7 @@ switch (action) {
   case 'hook-failed': {
     const member = cursorMember(), index = ledger.cursor;
     if (env.DIGEST === member.optionsDigest) { output('route', 'failed'); break; }
-    const offered = memberMergedHooks(JSON.parse(env.LIST || '[]'), { laneManaged: laneManaged() });
+    const offered = memberMergedHooks(JSON.parse(env.LIST || '[]'), { laneManaged: laneManaged(member) });
     member.rebind = { offered, optionsDigest: env.DIGEST, pages: {} };
     const { optionMap, inputMap } = cardOptions(ledger, [index], () => offered);
     Object.assign(ledger, { state: 'hooks-approval', optionMap, inputMap });
@@ -964,8 +982,8 @@ switch (action) {
       ...hooksSkipped(ledger, member) ? ['  - 合并后流程：非环境会话跳过非发起项目的挂点'] : [],
       ...member.selected.map(hook => `  - ${hook.workflow}：${{ succeeded: '已运行', skipped: `跳过（${hook.reason}）`, failed: '失败', pending: '未运行' }[hook.state]}`),
       `  成员运行 coda://workflow-runs/${member.id}：在它的「待交付」选「确认已合并」（acknowledge-merged）收尾`].join('\n'));
-    const lanes = lanesText(ledger);
-    output('text', [lines.join('\n') || '没有合并任何成员。', ...lanes ? ['### 受管泳道回收', lanes] : []].join('\n'));
+    const devices = acceptanceText(ledger), lanes = lanesText(ledger);
+    output('text', [lines.join('\n') || '没有合并任何成员。', ...devices ? ['### 设备验收', devices] : [], ...lanes ? ['### 受管泳道回收', lanes] : []].join('\n'));
     break;
   }
   // 已放弃：结束前写出各条泳道的回收结果（回收循环已跑过）；没有泳道是空串。

@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fieldsProblem } from '@coda-console/protocol/workflow';
-import { applyAcceptanceVerdict, currentAcceptanceCard, initAcceptance, laneBackendProblem, laneProblem, matchesAcceptanceHeads, memberMergedHooks,
-  parseInstallNote, pendingReclaims, reclaimOutputs, reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, summarizeAcceptance, trackLane,
+import { applyAcceptanceVerdict, currentAcceptanceCard, DEMO_PROJECT, initAcceptance, laneBackendProblem, laneProblem, managesProject, matchesAcceptanceHeads, memberMergedHooks,
+  parseInstallNote, pendingReclaims, reclaimOutputs, reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, retireActiveLanes, summarizeAcceptance, trackLane,
   UNVERIFIED_REFUSAL, validateApprovalWithAcceptance } from '../../../plugins/composer/scripts/acceptance.mjs';
 
 const sha = seed => seed.repeat(40).slice(0, 40);
@@ -12,6 +12,9 @@ const RUN = uuid('1');
 const lane = (over = {}) => ({ attemptId: uuid('a'), ownerRunId: RUN, backendProjectId: uuid('b'), backendCommit: sha('c'), host: 'rig',
   space: 'space-1', spaceName: '泳道空间', network: 'net-1', machine: uuid('d'), ...over });
 const note = value => JSON.stringify(value);
+// 批次 2（coda@be590f44）preview-lane-open（managed=true）的真实输出：8 个必有字段加 environment、projectId（demo-repo 的项目）、fixtureCommit，没有 backendProjectId。
+const realLane = (over = {}) => ({ attemptId: uuid('a'), ownerRunId: RUN, host: 'rig', space: 'space-1', spaceName: '泳道空间', network: 'net-1', machine: uuid('d'),
+  backendCommit: sha('c'), environment: 'preview', projectId: 'demo-project', fixtureCommit: sha('f'), ...over });
 
 // —— 1. 备注解析 ——
 
@@ -65,14 +68,67 @@ test('结构化备注的非法输入都拒收', () => {
 test('lane 字段逐项校验', () => {
   assert.equal(laneProblem(lane()), null);
   assert.match(laneProblem([]), /须为对象/);
-  const { machine, ...missing } = lane();
-  assert.match(laneProblem(missing), /缺字段 machine/);
-  for (const key of ['attemptId', 'ownerRunId', 'backendProjectId', 'machine']) {
+  for (const key of ['attemptId', 'ownerRunId', 'host', 'space', 'spaceName', 'network', 'machine', 'backendCommit']) {
+    const { [key]: dropped, ...missing } = realLane();
+    assert.match(laneProblem(missing), new RegExp(`缺字段 ${key}`), key);
+  }
+  for (const key of ['attemptId', 'ownerRunId', 'machine', 'openRunId']) {
     assert.match(laneProblem(lane({ [key]: uuid('a').toUpperCase() })), new RegExp(`${key} 须为小写 UUID`));
   }
-  assert.match(laneProblem(lane({ backendCommit: sha('C') })), /backendCommit/);
-  assert.match(laneProblem(lane({ backendCommit: 'abc' })), /backendCommit/);
-  for (const key of ['host', 'space', 'spaceName', 'network']) assert.match(laneProblem(lane({ [key]: ' ' })), new RegExp(`${key} 须为非空字符串`));
+  for (const key of ['backendCommit', 'fixtureCommit']) {
+    assert.match(laneProblem(realLane({ [key]: sha('C') })), new RegExp(`${key} 须为 40 位小写十六进制提交`));
+    assert.match(laneProblem(realLane({ [key]: 'abc' })), new RegExp(`${key} 须为 40 位`));
+  }
+  for (const key of ['host', 'space', 'spaceName', 'network', 'environment', 'projectId', 'backendProjectId']) {
+    assert.match(laneProblem(realLane({ [key]: ' ' })), new RegExp(`${key} 须为非空字符串`), key);
+    assert.match(laneProblem(realLane({ [key]: 3 })), new RegExp(`${key} 须为非空字符串`), key);
+  }
+});
+
+test('批次 2 真实 11 字段输出照收：可选字段出现时校验格式，projectId 投影为 demoProjectId，绝不当作 backendProjectId', () => {
+  assert.equal(laneProblem(realLane()), null);
+  // 可选字段都不出现、或只出现一部分都照收；backendProjectId 是非空串（不必是 UUID），openRunId 是 UUID。
+  const { environment, projectId, fixtureCommit, ...required } = realLane();
+  assert.equal(laneProblem(required), null);
+  assert.equal(laneProblem(realLane({ backendProjectId: 'coda-backend', openRunId: uuid('e') })), null);
+  const parsed = parseInstallNote(note({ installed: ['acme/app 1111'], lane: realLane() }), { mode: 'manifest' });
+  assert.deepEqual(parsed.lane, { ...required, environment: 'preview', demoProjectId: 'demo-project', fixtureCommit: sha('f') });
+  assert.ok(!('projectId' in parsed.lane) && !('backendProjectId' in parsed.lane));
+  assert.deepEqual(parsed.items, [{ target: '设备', guide: '', lane: true }]);
+  // 同时给了 projectId 与相同的 backendProjectId：说明 projectId 是 demo-repo，不是后端项目。
+  assert.equal(laneProblem(realLane({ backendProjectId: 'demo-project' })), DEMO_PROJECT);
+  assert.match(DEMO_PROJECT, /projectId 是泳道里 demo-repo 的项目，不是后端项目/);
+  assert.equal(parseInstallNote(note({ lane: realLane({ backendProjectId: 'demo-project' }) }), { mode: 'manifest' }).error, DEMO_PROJECT);
+  // 未知字段、planDigest、walkthrough、lane-binding-v1 仍拒收。
+  for (const [key, error] of [['planDigest', /不接受字段 planDigest/], ['walkthrough', /不接受字段 walkthrough/], ['lane-binding-v1', /不接受字段 lane-binding-v1/], ['demoProjectId', /不认识的字段 demoProjectId/], ['v', /不认识的字段 v/]]) {
+    assert.match(laneProblem(realLane({ [key]: 'x' })), error, key);
+  }
+});
+
+test('备注按所选答复显式解析：plain 一律纯文本（{ 开头也不当 JSON），manifest 严格 JSON，省略 mode 时保留原判定', () => {
+  const braces = '{"status":"installed"}\ngithub.com/acme/app 1111';
+  const plain = parseInstallNote(braces, { mode: 'plain' });
+  assert.deepEqual(plain, { structured: false, installedText: braces, installedLines: ['{"status":"installed"}', 'github.com/acme/app 1111'],
+    items: [{ target: '设备', guide: '', lane: false }], lane: null });
+  assert.equal(parseInstallNote(note({ lane: realLane() }), { mode: 'plain' }).lane, null, 'plain 绝不解析出泳道');
+  // manifest：非 JSON、不是对象、未知键、类型错误、泳道不合法都明确报错。
+  for (const [text, error] of [['github.com/acme/app 1111', /验收清单不是合法的 JSON/], ['{ 坏', /验收清单不是合法的 JSON/], ['[1]', /备注须为 JSON 对象/],
+    [note({ status: 'installed' }), /不认识的字段 status/], [note({ installed: 3 }), /installed/], [note({ lane: realLane({ extra: 1 }) }), /不认识的字段 extra/]]) {
+    assert.match(parseInstallNote(text, { mode: 'manifest' }).error, error, text);
+  }
+  assert.equal(parseInstallNote(note({ installed: ['acme/app 1111'] }), { mode: 'manifest' }).structured, true);
+  // 省略 mode（develop 过渡）：仍按整段是否以 { 开头判定。
+  assert.match(parseInstallNote('{"status":"installed"}').error, /不认识的字段 status/);
+  assert.match(parseInstallNote('{ 坏').error, /备注以 \{ 开头却不是合法的 JSON/);
+  assert.equal(parseInstallNote('acme/app 1111').structured, false);
+});
+
+test('省略 mode（develop 过渡）的泳道仍须带 backendProjectId；只有 manifest 允许省略，由调用方补齐', () => {
+  assert.equal(parseInstallNote(note({ lane: realLane() })).error, 'lane 缺字段 backendProjectId');
+  assert.equal(parseInstallNote(note({ lane: realLane({ backendProjectId: ' ' }) })).error, 'lane.backendProjectId 须为非空字符串');
+  assert.equal(parseInstallNote(note({ lane: realLane({ backendProjectId: 'coda-backend' }) })).lane.backendProjectId, 'coda-backend');
+  assert.equal(parseInstallNote(note({ lane: realLane() }), { mode: 'manifest' }).error, undefined);
+  assert.equal(laneProblem(realLane(), { needsBackendProject: true }), 'lane 缺字段 backendProjectId');
 });
 
 test('多仓 deliver：lane 的后端提交与属主核对', () => {
@@ -211,6 +267,22 @@ test('同 attemptId 复用，换新一轮把上一轮排入待回收', () => {
   assert.throws(() => trackLane(reclaimed, first), /转为 reclaimed.*新的 attemptId/);
   assert.throws(() => trackLane(ledger, { ...second, host: 'other' }), /不同内容.*新的 attemptId/);
   assert.deepEqual(trackLane(ledger, { ...second }).released, []);
+});
+
+test('还 active 的泳道全部转为待回收，其余状态不动', () => {
+  const entries = ['active', 'reclaim-pending', 'reclaimed', 'space-pending', 'failed', 'active'].map((state, i) => ({ lane: lane({ attemptId: uuid(String(i)) }), state, result: null }));
+  assert.deepEqual(retireActiveLanes(entries).map(e => e.state), ['reclaim-pending', 'reclaim-pending', 'reclaimed', 'space-pending', 'failed', 'reclaim-pending']);
+  assert.deepEqual(entries.map(e => e.state)[0], 'active', '原台账不被改动');
+  assert.deepEqual(releaseAllLanes({ lanes: entries }).lanes, retireActiveLanes(entries));
+});
+
+test('按项目判断父流程是否接管回收：只认台账里泳道的 backendProjectId', () => {
+  const lanes = [{ lane: lane({ backendProjectId: 'p-coda', demoProjectId: 'p-demo' }), state: 'reclaimed', result: null }];
+  assert.equal(managesProject(lanes, 'p-coda'), true);
+  assert.equal(managesProject(lanes, 'p-demo'), false, 'demo-repo 的项目不算');
+  assert.equal(managesProject(lanes, 'p-ui'), false);
+  assert.equal(managesProject(undefined, 'p-coda'), false);
+  assert.equal(managesProject([], 'p-coda'), false);
 });
 
 test('多仓挂点：父流程管理泳道时精确剔除 preview-lane-reclaim', () => {

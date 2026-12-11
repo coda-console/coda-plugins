@@ -54,7 +54,12 @@ test('签署按成员逐个调用 hook-joiners（项目、head、merged），不
   assert.equal(route('configure-gate', { 'configure-next': { route: 'card' } }), 'approve-list');
   assert.equal(route('configure-result-gate', { 'configure-result': { route: 'configure' } }), 'configure');
   assert.equal(route('configure-result-gate', { 'configure-result': { route: 'next' } }), 'configure-next');
-  const choices = id => nodes[id].extensionElements.values.map(v => [v.id, v.name, v.optionList?.[0]?.value ?? v.optionList?.value ?? null]);
+  const choices = id => nodes[id].extensionElements.values.filter(v => v.$type === 'coda:Choice').map(v => [v.id, v.name, v.optionList?.[0]?.value ?? v.optionList?.value ?? null]);
+  // 批准卡带空的 coda:fields：卡上不多出字段，宿主据此只交用户本人答复（上层会话的 Agent 不能代答、代勾确认项）。
+  for (const id of ['approve', 'approve-list']) {
+    assert.equal(nodes[id].assignee, 'user');
+    assert.deepEqual(nodes[id].extensionElements.values.filter(v => v.$type === 'coda:Fields').map(v => v.value), ['="[]"'], id);
+  }
   assert.deepEqual(choices('approve').map(([id, name]) => [id, name]), [['approve', '批准合并'], ['stop', '暂不合并']]);
   assert.match(xml, /<coda:choice id="approve" name="批准合并" primary="true"><coda:optionList value="=sign-card.options" \/><\/coda:choice>/);
   assert.deepEqual(choices('approve-list').map(([id, name]) => [id, name]), [['approve', '批准此清单'], ['revise', '返回修改'], ['stop', '暂不合并']]);
@@ -144,15 +149,20 @@ test('合并后按成员同步本机托管克隆：hook-next 给出 sync 才走 
 const values = (nodes, id) => nodes[id].extensionElements?.values ?? [];
 const envOf = (nodes, id) => Object.fromEntries(values(nodes, id).filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]));
 
-test('设备验收段：安装后分端逐张出卡，普通卡没有字段、受管卡只带 device-card 给的字段，三个本人选项；换新泳道先在段内回收旧的再出卡；不裸露泳道绑定', async () => {
+test('设备验收段：安装卡三个选项；安装后分端逐张出卡，普通卡只带空字段（不多出字段、只交本人）、受管卡只带 device-card 给的字段，三个本人选项；换新泳道、「不行」先在段内回收再出卡或回到登记；不裸露泳道绑定', async () => {
   const { nodes, params, route, boundary } = await load();
   for (const [value, target] of [['preview', 'preview'], ['collect', 'acceptance-return'], ['lanes', 'swap-next'], ['device', 'device-card']]) {
     assert.equal(route('after-preview', { 'preview-result': { route: value } }), target, value);
   }
+  // 安装卡三个选项：「已装好」（纯文本）、「提交验收清单」（JSON）、「回到登记」；脚本按所选答复决定怎么解析备注。
+  assert.deepEqual(values(nodes, 'preview').filter(v => v.$type === 'coda:Choice').map(v => [v.id, v.name, Boolean(v.primary), v.note ?? null]),
+    [['installed', '已装好', true, 'required'], ['manifest', '提交验收清单', false, 'required'], ['back', '回到登记', false, null]]);
   // 换了新泳道：段内逐条回收旧泳道，结果或出错都记下后接着收，收完出卡。
   assert.equal(route('swap-next'), 'swap-gate');
   assert.equal(route('swap-gate', { 'swap-next': { route: 'reclaim' } }), 'swap-reclaim');
   assert.equal(route('swap-gate', { 'swap-next': { route: 'device' } }), 'device-card');
+  // 「不行」、回到登记先在段内收完泳道（续接 collect），再交回登记。
+  assert.equal(route('swap-gate', { 'swap-next': { route: 'collect' } }), 'acceptance-return');
   assert.equal(nodes['swap-reclaim'].action, 'run-workflows');
   assert.deepEqual(params('swap-reclaim'), { project: '=swap-next.project', commit: '=swap-next.commit', hook: 'merged', only: '["preview-lane-reclaim"]', inputs: '=swap-next.inputs' });
   assert.equal(route('swap-reclaim'), 'swap-done');
@@ -176,7 +186,8 @@ test('设备验收段：安装后分端逐张出卡，普通卡没有字段、�
     assert.ok(doc.includes('{{device-card.installed}}\n{{device-card.guide}}'), id);
     assert.ok(!doc.includes('{{preview.note}}'), '不把安装备注原文（可能是 JSON）搬上卡');
   }
-  assert.deepEqual(values(nodes, 'device').filter(v => v.$type === 'coda:Fields'), []);
+  // 普通卡带空的 coda:fields：不多出字段，但只交用户本人答复。
+  assert.deepEqual(values(nodes, 'device').filter(v => v.$type === 'coda:Fields').map(v => v.value), ['="[]"']);
   assert.deepEqual(values(nodes, 'device-lane').filter(v => v.$type === 'coda:Fields').map(v => v.value), ['=device-card.fields']);
   const env = envOf(nodes, 'device-result');
   assert.equal(env.CARD, '=device-card.index');
@@ -184,12 +195,14 @@ test('设备验收段：安装后分端逐张出卡，普通卡没有字段、�
     const answered = evaluateTyped(env.RESPONSE.slice(1), { 'device-card': { route: card }, device: { choice: 'skip', note: '普通卡' }, 'device-lane': { choice: 'yes', note: '受管卡' } });
     assert.equal(answered.note, card === 'device' ? '普通卡' : '受管卡');
   }
-  for (const [value, target] of [['next', 'device-card'], ['collect', 'acceptance-return'], ['passed', 'acceptance-passed']]) {
+  for (const [value, target] of [['next', 'device-card'], ['collect', 'acceptance-return'], ['lanes', 'swap-next'], ['passed', 'acceptance-passed']]) {
     assert.equal(route('after-device', { 'device-result': { route: value } }), target, value);
   }
   // 安装卡写明两种备注写法；不出现被禁止的泳道绑定契约。
   const preview = nodes.preview.documentation[0].text;
-  for (const text of ['纯文本（旧写法照常可用）：每行「仓库 提交」', '"items"', '3 行以内短指引', 'lane 可选', 'ownerRunId 须是 {{run.id}}', 'coda-console/coda 成员的 head']) assert.ok(preview.includes(text), text);
+  for (const text of ['「已装好」：备注是纯文本，每行「仓库 提交」', '以 { 开头也不当 JSON', '「提交验收清单」：备注是整段 JSON', '"items"', '3 行以内短指引', 'lane 可选',
+    '必有 attemptId、ownerRunId、host、space、spaceName、network、machine、backendCommit', 'environment、projectId、fixtureCommit 也照填', '不是后端项目',
+    'ownerRunId 须是 {{run.id}}', 'coda-console/coda 成员的 head', '不用另填 backendProjectId', '验收选「不行」或回到登记时，先回收还没收的泳道']) assert.ok(preview.includes(text), text);
   assert.ok(!/{{(?!run\.id}}|init\.|acceptance-heads\.|if )/.test(preview), '示例 JSON 不被当成模板');
   const script = readFileSync(new URL('../../../plugins/composer/scripts/deliver.mjs', import.meta.url), 'utf8');
   for (const banned of ['lane-binding-v1', 'planDigest', 'lane-walkthrough', 'LaneBinding']) {

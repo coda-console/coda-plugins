@@ -1,8 +1,8 @@
 // 设备验收的纯逻辑：需求交付（deliver）与监督开发（develop）共用。不碰 gh、coda，测试直接引入；状态对象可原样 JSON 序列化存进流程状态文件。
-// 1. 「安装预览版」备注：整段 JSON 对象（installed、items、lane）或纯文本（旧写法，单条验收项「设备」）。
+// 1. 「安装预览版」备注：按所选答复显式分为纯文本（plain，单条验收项「设备」）与验收清单（manifest，JSON 对象 installed、items、lane）。
 // 2. 验收游标：一次只出当前一张卡，三态结论 yes / skip / no，no 立即终止；换 head 后旧签署失效。
 // 3. 批准卡的验收汇总与「0 端实测」守卫。
-// 4. 受管泳道台账：同一 attemptId 复用，换轮把上一轮未收的排入待回收；preview-lane-reclaim 的调用参数、多仓挂点去重与三态回收结果记账。
+// 4. 受管泳道台账：同一 attemptId 复用，换轮、退回或改回不带泳道的一轮时把还 active 的排入待回收；preview-lane-reclaim 的调用参数、按项目的多仓挂点去重与三态回收结果记账。
 import { canonical } from './deliver-lib.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -15,22 +15,32 @@ const TARGET_MAX = 40, GUIDE_MAX = 500;
 
 // —— 1. 「安装预览版」备注 ——
 
-const LANE_KEYS = ['attemptId', 'ownerRunId', 'backendProjectId', 'backendCommit', 'host', 'space', 'spaceName', 'network', 'machine'];
-const LANE_UUIDS = ['attemptId', 'ownerRunId', 'backendProjectId', 'machine'];
-// preview-lane-open(managed=true) 输出的受管泳道信息：闭合字段集，合法返回 null，否则一句原因。
-export function laneProblem(lane) {
+// preview-lane-open(managed=true) 的真实输出：必有 8 个字段，可能还有 environment、projectId（泳道里 demo-repo 的项目，不是后端项目）、fixtureCommit；
+// 另可选 backendProjectId（后端项目，deliver 由冻结的 coda-console/coda 成员补齐）与 openRunId（开泳道的运行）。
+const LANE_REQUIRED = ['attemptId', 'ownerRunId', 'host', 'space', 'spaceName', 'network', 'machine', 'backendCommit'];
+const LANE_KEYS = [...LANE_REQUIRED, 'environment', 'projectId', 'fixtureCommit', 'backendProjectId', 'openRunId'];
+const LANE_UUIDS = ['attemptId', 'ownerRunId', 'machine', 'openRunId'], LANE_SHAS = ['backendCommit', 'fixtureCommit'];
+const LANE_TEXTS = ['host', 'space', 'spaceName', 'network', 'environment', 'projectId', 'backendProjectId'];
+// 受管泳道信息：闭合字段集（多出的、planDigest、walkthrough、lane-binding-v1 都拒收），出现的字段逐个校验格式。合法返回 null，否则一句原因。
+// needsBackendProject 为真时 backendProjectId 也是必有字段（调用方没有可信来源补齐它）。
+export function laneProblem(lane, { needsBackendProject = false } = {}) {
   if (!isObject(lane)) return 'lane 须为对象';
-  for (const key of ['planDigest', 'walkthrough']) if (key in lane) return `lane 不接受字段 ${key}`;
+  for (const key of ['planDigest', 'walkthrough', 'lane-binding-v1']) if (key in lane) return `lane 不接受字段 ${key}`;
   const extra = Object.keys(lane).find(key => !LANE_KEYS.includes(key));
   if (extra !== undefined) return `lane 有不认识的字段 ${extra}`;
-  const missing = LANE_KEYS.find(key => !(key in lane));
+  const missing = [...LANE_REQUIRED, ...needsBackendProject ? ['backendProjectId'] : []].find(key => !(key in lane));
   if (missing !== undefined) return `lane 缺字段 ${missing}`;
-  const badId = LANE_UUIDS.find(key => typeof lane[key] !== 'string' || !UUID.test(lane[key]));
+  const badId = LANE_UUIDS.find(key => key in lane && (typeof lane[key] !== 'string' || !UUID.test(lane[key])));
   if (badId !== undefined) return `lane.${badId} 须为小写 UUID`;
-  if (typeof lane.backendCommit !== 'string' || !SHA.test(lane.backendCommit)) return 'lane.backendCommit 须为 40 位小写十六进制提交';
-  const blank = ['host', 'space', 'spaceName', 'network'].find(key => !isText(lane[key]));
-  return blank === undefined ? null : `lane.${blank} 须为非空字符串`;
+  const badSha = LANE_SHAS.find(key => key in lane && (typeof lane[key] !== 'string' || !SHA.test(lane[key])));
+  if (badSha !== undefined) return `lane.${badSha} 须为 40 位小写十六进制提交`;
+  const blank = LANE_TEXTS.find(key => key in lane && !isText(lane[key]));
+  if (blank !== undefined) return `lane.${blank} 须为非空字符串`;
+  return 'projectId' in lane && lane.backendProjectId === lane.projectId ? DEMO_PROJECT : null;
 }
+export const DEMO_PROJECT = 'lane.projectId 是泳道里 demo-repo 的项目，不是后端项目：backendProjectId 不能与它相同';
+// 合法的泳道信息投影进台账：projectId 改记为 demoProjectId，绝不当作 backendProjectId。
+const laneOf = ({ projectId, ...lane }) => projectId === undefined ? lane : { ...lane, demoProjectId: projectId };
 
 const ITEM_KEYS = ['target', 'guide', 'lane'];
 function itemOf(raw, i, laneGiven) {
@@ -50,15 +60,17 @@ function itemOf(raw, i, laneGiven) {
 
 const NOTE_KEYS = ['installed', 'items', 'lane'];
 const DEFAULT_ITEMS = lane => [{ target: '设备', guide: '', lane }];
-// 解析备注：返回 { structured, installedText, installedLines, items, lane } 或 { error }。
-// 整段（去首尾空白后）以 { 开头按 JSON 对象解析；否则是纯文本：原文（不裁剪）作为安装结果，单条验收项「设备」。结构化备注给了 lane 又省略 items 时，默认项用泳道。
-export function parseInstallNote(text) {
+// 解析备注：返回 { structured, installedText, installedLines, items, lane } 或 { error }。mode 由所选答复决定：
+// plain 一律是纯文本（以 { 开头也不当 JSON）：原文（不裁剪）作为安装结果，单条验收项「设备」；manifest 严格按 JSON 对象解析，不合法、字段不认识、类型不对、lane 不合法都报错。
+// 结构化备注给了 lane 又省略 items 时，默认项用泳道。mode 省略时（develop 改用显式答复前的过渡）仍按整段是否以 { 开头判定，lane 仍须带 backendProjectId；
+// 只有 manifest 允许省略它，由调用方按可信来源补齐并核对。
+export function parseInstallNote(text, { mode } = {}) {
   const original = String(text ?? ''), raw = original.trim();
-  if (!raw.startsWith('{')) {
+  if (mode === 'plain' || (mode === undefined && !raw.startsWith('{'))) {
     return { structured: false, installedText: original, installedLines: raw.split('\n').map(line => line.trim()).filter(Boolean), items: DEFAULT_ITEMS(false), lane: null };
   }
   let note;
-  try { note = JSON.parse(raw); } catch { return { error: '备注以 { 开头却不是合法的 JSON' }; }
+  try { note = JSON.parse(raw); } catch { return { error: mode === 'manifest' ? '验收清单不是合法的 JSON' : '备注以 { 开头却不是合法的 JSON' }; }
   if (!isObject(note)) return { error: '备注须为 JSON 对象' };
   const extra = Object.keys(note).find(key => !NOTE_KEYS.includes(key));
   if (extra !== undefined) return { error: `备注有不认识的字段 ${extra}` };
@@ -69,7 +81,7 @@ export function parseInstallNote(text) {
   else return { error: 'installed 须为字符串数组或换行分隔的文本' };
   installedLines = installedLines.map(line => line.trim()).filter(Boolean);
   if (note.lane !== undefined) {
-    const problem = laneProblem(note.lane);
+    const problem = laneProblem(note.lane, { needsBackendProject: mode === undefined });
     if (problem) return { error: problem };
   }
   const laneGiven = note.lane !== undefined;
@@ -83,7 +95,7 @@ export function parseInstallNote(text) {
       items.push(item);
     }
   }
-  return { structured: true, installedText: installedLines.join('\n'), installedLines, items, lane: note.lane ?? null };
+  return { structured: true, installedText: installedLines.join('\n'), installedLines, items, lane: laneGiven ? laneOf(note.lane) : null };
 }
 
 // 仓库标识统一成小写 owner/repo（去 https://、.git 与主机名），只用于比对。
@@ -155,6 +167,8 @@ export const validateApprovalWithAcceptance = ({ acceptanceSummary, choice, opti
 // —— 4. 受管泳道台账 ——
 
 // 台账 { lanes: [{ lane, state, result }] }，state：active | reclaim-pending | reclaimed | space-pending | failed。
+// 还 active 的泳道全部转为 reclaim-pending（不再用，等流程逐条回收）。
+export const retireActiveLanes = lanes => lanes.map(entry => entry.state === 'active' ? { ...entry, state: 'reclaim-pending' } : entry);
 // 登记本轮泳道：同 attemptId 仍 active 且内容相同就复用不动，已转待回收、已回收或内容不同的重放报错（须换新 attemptId）；换了 attemptId 时把上一轮 active 的转为 reclaim-pending（released，流程切换前先回收）。
 export function trackLane(ledger, lane) {
   const lanes = ledger.lanes ?? [];
@@ -164,11 +178,10 @@ export function trackLane(ledger, lane) {
     return { ledger: { ...ledger, lanes }, released: [] };
   }
   const released = lanes.filter(entry => entry.state === 'active').map(entry => entry.lane.attemptId);
-  return { released, ledger: { ...ledger, lanes: [...lanes.map(entry => entry.state === 'active' ? { ...entry, state: 'reclaim-pending' } : entry),
-    { lane, state: 'active', result: null }] } };
+  return { released, ledger: { ...ledger, lanes: [...retireActiveLanes(lanes), { lane, state: 'active', result: null }] } };
 }
-// 收尾时放开全部 active，供流程逐条回收。
-export const releaseAllLanes = ledger => ({ ...ledger, lanes: (ledger.lanes ?? []).map(entry => entry.state === 'active' ? { ...entry, state: 'reclaim-pending' } : entry) });
+// 放开全部 active，供流程逐条回收。
+export const releaseAllLanes = ledger => ({ ...ledger, lanes: retireActiveLanes(ledger.lanes ?? []) });
 
 export const reclaimRequest = lane => ({ project: lane.backendProjectId, workflow: 'preview-lane-reclaim', commit: lane.backendCommit,
   inputs: { host: lane.host, run: lane.attemptId, ownerRunId: lane.ownerRunId, strict: true } });
@@ -177,6 +190,8 @@ export const pendingReclaims = ledger => (ledger.lanes ?? []).filter(entry => en
 
 // 多仓 deliver 由父流程管理泳道时，从成员 merged 挂点列表（hook-joiners 的 [{ id, … }]）剔除 preview-lane-reclaim；不管理时原样返回。
 export const memberMergedHooks = (hooks, { laneManaged }) => laneManaged ? hooks.filter(hook => hook.id !== 'preview-lane-reclaim') : hooks;
+// 父流程接管了这个项目的泳道回收：台账里有泳道的后端项目就是它。只有这时才剔除该项目成员的 preview-lane-reclaim。
+export const managesProject = (lanes, projectId) => (lanes ?? []).some(entry => entry.lane?.backendProjectId === projectId);
 
 // preview-lane-reclaim 的输出（布尔或 "true"/"false" 文字）。
 export const reclaimOutputs = outputs => ({ instanceReclaimed: isTrue(outputs.instanceReclaimed), spaceDeleted: isTrue(outputs.spaceDeleted),
