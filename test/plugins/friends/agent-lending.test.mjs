@@ -1654,7 +1654,7 @@ test('a write through gateway B for an agent on holder A stays on A even when th
 
 // 旧版持有机的好友桥：grant、edit-grant、revoke-grant 的入参 additionalProperties: false、没有 requestId（也不在桥记录上声明 idempotentRequests）。
 const OLD_BRIDGE_INPUT = { grant: ['grant', 'agent', 'subject', 'label', 'quota'], 'edit-grant': ['agent', 'grant', 'label', 'quota'], 'revoke-grant': ['agent', 'grant'] };
-test('through gateway B, grant, edit-grant and revoke-grant to an old holder bridge that strictly refuses unknown fields go through without the requestId; a failed one is not sent again; a holder that declares idempotentRequests gets the requestId', async t => {
+test('through gateway B, grant, edit-grant and revoke-grant without a requestId to an old holder bridge that strictly refuses unknown fields still go through; a failed one is not sent again; a holder that declares idempotentRequests gets the requestId', async t => {
   const records = [{ kind: BRIDGE, id: 'bridge-old', owner: 'mac-old', plugin: 'friends', spec: { author: key('7') }, status: { offers: [] } },
     { kind: BRIDGE, id: 'bridge-new', owner: 'mac-new', plugin: 'friends', spec: { author: key('8') }, status: { offers: [], idempotentRequests: true } }];
   const h = await setup(t, { records });
@@ -1668,22 +1668,41 @@ test('through gateway B, grant, edit-grant and revoke-grant to an old holder bri
     if (down) throw fail('service_unavailable', '持有机没有回应');
     return { grant: input.grant, subject: ROOT, agent: PRIMARY, holder: ref.id, label: input.label ?? '', status: 'available' };
   };
-  const old = { holder: 'mac-old', requestId: 'req-old' }, grant = '00000000-0000-4000-8000-0000000000b1';
+  const old = { holder: 'mac-old' }, grant = '00000000-0000-4000-8000-0000000000b1';
   const made = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, grant, ...old });
   assert.equal(made.grant, grant);
-  await h.self['agents.edit']({ agent: PRIMARY, grant, label: '改名', ...old, requestId: 'req-old-e' });
-  await h.self['agents.revoke']({ agent: PRIMARY, grant, ...old, requestId: 'req-old-r' });
+  await h.self['agents.edit']({ agent: PRIMARY, grant, label: '改名', ...old });
+  await h.self['agents.revoke']({ agent: PRIMARY, grant, ...old });
   assert.deepEqual(sent.map(([id, operation, input]) => [id, operation, 'requestId' in input]),
     [['bridge-old', 'grant', false], ['bridge-old', 'edit-grant', false], ['bridge-old', 'revoke-grant', false]]);
   down = true;
   for (const [name, input] of [['agents.grant', { subject: ROOT, agent: PRIMARY, grant }], ['agents.edit', { agent: PRIMARY, grant, label: 'x' }], ['agents.revoke', { agent: PRIMARY, grant }]]) {
     const before = sent.length;
-    await assert.rejects(h.self[name]({ ...input, holder: 'mac-old', requestId: `req-down-${name}` }), { code: 'service_unavailable' });
+    await assert.rejects(h.self[name]({ ...input, ...old }), { code: 'service_unavailable' });
     assert.equal(sent.length - before, 1, `${name}: sent once, not again`);
   }
   down = false;
   await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, grant, holder: 'mac-new', requestId: 'req-new' });
   assert.deepEqual(sent.at(-1).slice(0, 2).concat(sent.at(-1)[2].requestId), ['bridge-new', 'grant', 'req-new']);
+});
+
+// 持有机的桥此刻不再声明 idempotentRequests（换回了旧版）：带 requestId 的写不能去掉请求号再转（重试会变成又一次授予），不转、明确拒绝。
+test('through gateway B, a grant, edit-grant or revoke-grant carrying a requestId is not forwarded to a holder bridge that no longer declares idempotentRequests: refused with effects none and routed false, the bridge never called', async t => {
+  const records = [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: { offers: [] } }];
+  const h = await setup(t, { records });
+  const sent = [], call = h.coda.call;
+  h.coda.call = async (ref, operation, input) => {
+    if (ref.kind !== BRIDGE) return call(ref, operation, input);
+    sent.push([ref.id, operation]);
+    return { grant: input.grant, subject: ROOT, agent: PRIMARY, holder: 'mac-a', label: '', status: 'available' };
+  };
+  const grant = '00000000-0000-4000-8000-0000000000b2';
+  for (const [name, input] of [['agents.grant', { subject: ROOT, agent: PRIMARY, grant }], ['agents.edit', { agent: PRIMARY, grant, label: 'x' }], ['agents.revoke', { agent: PRIMARY, grant }]]) {
+    await assert.rejects(h.self[name]({ ...input, holder: 'mac-a', requestId: `req-${name}` }), error => error.code === 'unsupported' && error.effects === 'none' && error.routed === false, name);
+  }
+  assert.deepEqual(sent, [], 'the holder bridge was never called');
+  await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY, grant, holder: 'mac-a' });
+  assert.deepEqual(sent, [['bridge-a', 'grant']], 'without a requestId the old path still forwards');
 });
 
 test('on the holder, a write that came through the bridge is answered with requestReplayed on a replay only', async t => {
@@ -1732,8 +1751,8 @@ test('an agent grant with a requestId, accepted and held in its checks before an
 });
 
 test('through gateway B, a write forwarded to holder A and not answered yet is pending in agents.lookup for A while A still says not-found, but not for holder C under the same requestId; the same requestId to C is still a conflict; answered, lookup gives A\'s answer', async t => {
-  const h = await setup(t, { records: [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: {} },
-    { kind: BRIDGE, id: 'bridge-c', owner: 'mac-c', plugin: 'friends', spec: { author: key('8') }, status: {} }] });
+  const h = await setup(t, { records: [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: { idempotentRequests: true } },
+    { kind: BRIDGE, id: 'bridge-c', owner: 'mac-c', plugin: 'friends', spec: { author: key('8') }, status: { idempotentRequests: true } }] });
   let release, onA = null;
   const gate = new Promise(resolve => { release = resolve; }), call = h.coda.call, query = h.coda.query;
   h.coda.call = async (ref, operation, input) => {

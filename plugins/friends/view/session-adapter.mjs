@@ -58,11 +58,12 @@ async function sessionGrants(coda, holder, filter = {}) {
  * 各台的授出与收到，直接作 resource-model 的 `reads`：装了好友插件的问 sessions.list（原样，含 `truncated`、`announced`），
  * 每台在线的（含没装好友插件的持有机）读它 coda/resource-grant@1 上的会话授权（`resourceGrants: { grants, titles }`），离线的标持有机离线。
  * 有授权没带会话标题（`display.resourceTitle`）的，从空间目录里那台自己的会话记录补标题（`titles`，键 `种类\u0000会话 ID`）；目录读不到就不补。
+ * 每台的授权簿一读到就 `onHolderGrants(持有机 ID, 它的会话授权)`，不等别台的 sessions.list 与标题。
  */
-export async function list(members, ask, coda) {
+export async function list(members, ask, coda, onHolderGrants = () => {}) {
   const [reads, books] = await Promise.all([each(members, ask, 'sessions.list', 'sessions'), Promise.all(members.map(async member => {
     if (member.offline) return [member.id, { error: Object.assign(new Error('持有机离线'), { code: 'holder_offline' }) }];
-    try { return [member.id, { grants: await sessionGrants(coda, member.id) }]; } catch (error) { return [member.id, { error }]; }
+    try { const grants = await sessionGrants(coda, member.id); onHolderGrants(member.id, grants); return [member.id, { grants }]; } catch (error) { return [member.id, { error }]; }
   }))]);
   const kinds = [...new Set(books.flatMap(([, book]) => (book.grants ?? []).filter(grant => !grant.display?.resourceTitle).map(grant => grant.resource.kind)))];
   const entries = (await Promise.all(kinds.map(kind => coda.list(kind).then(list => list.map(entry => ({ ...entry, kind })), () => [])))).flat();
@@ -130,6 +131,8 @@ function serialized(key, work) {
   tail.then(() => { if (granting.get(key) === tail) granting.delete(key); });
   return run;
 }
+/** 持有机 `holder` 上此刻有效的会话只读授权（翻页读全）；读不到照常抛错。 */
+export const activeGrants = (coda, holder) => sessionGrants(coda, holder, { state: 'active' });
 /** 根身份 `root` 此刻在持有机 `holder` 上对这个会话（`{ kind, id }`）的有效只读授权，没有给 null；读不到照常抛错。 */
 export async function liveGrant(coda, holder, { kind, id }, root) {
   const [held] = await sessionGrants(coda, holder, { resource: { kind, id }, subject: { kind: 'rootAuthor', key: root }, state: 'active' });
@@ -177,18 +180,23 @@ export async function grant({ member, members = [], friend, target, requestId },
 }
 
 /**
- * 撤销：交给统一资源行的 revokeTargetMachine。v2（给了 `grant`，即那一行的 raw）只发给持有机 A，A 答已撤即生效；
- * 之后让发过通知的各台网关（`noticeGateways` 里此刻在线的）逐台尽力撤回，不等它们、失败也不影响 A 上的结果；哪台撤回成了就 `onRetracted(它的 ID)`。
- * v1 交给签发它的那台。
+ * 撤销：交给统一资源行的 revokeTargetMachine。v2（给了 `grant`，即那一行的 raw）只发给持有机 A，A 答已撤即生效
+ * （发现通知的撤回不在这里：撤销确认生效后由页面统一调 retract，直接答了与查回确认走同一处）。v1 交给签发它的那台。
  */
-export async function revoke({ member, members = [], id, grant: held, requestId, onRetracted = () => {} }, ask, coda) {
+export async function revoke({ member, members = [], id, grant: held, requestId }, ask, coda) {
   const at = memberOf(members, member);
   if (!at) throw refusal('找不到签发这份授权的电脑', 'not_found');
   if (!held) return ask(at, 'sessions.revoke', { id, ...(requestId ? { requestId } : {}) });
-  const revoked = await write(coda, at.id, 'revoke', { grantId: held.grantId }, requestId);
-  for (const gateway of (held.noticeGateways ?? []).map(gatewayId => memberById(members, gatewayId)))
-    if (gateway && !gateway.offline) ask(gateway, 'sessions.unannounce', { grantId: held.grantId }).then(() => onRetracted(gateway.id), () => {});
-  return revoked;
+  return write(coda, at.id, 'revoke', { grantId: held.grantId }, requestId);
+}
+
+/**
+ * v2 撤销确认生效之后（A 直接答已撤，或凭原 requestId 查回确认）：让发过通知的各台网关（`grant.noticeGateways` 里此刻在线的）逐台尽力撤回，
+ * 不等它们、失败也不影响 A 上的结果；哪台撤回成了就 `onRetracted(它的 ID)`。
+ */
+export function retract({ members, grant, onRetracted = () => {} }, ask) {
+  for (const gateway of (grant.noticeGateways ?? []).map(gatewayId => memberById(members, gatewayId)))
+    if (gateway && !gateway.offline) ask(gateway, 'sessions.unannounce', { grantId: grant.grantId }).then(() => onRetracted(gateway.id), () => {});
 }
 
 /**

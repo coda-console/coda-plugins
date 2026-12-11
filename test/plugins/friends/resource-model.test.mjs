@@ -64,9 +64,19 @@ test('holder offline and gateway unreachable are told apart', () => {
     'mac-a': { grants: new Error('离线') },
     'mac-c': { sessions: { error: Object.assign(new Error('没回'), { code: 'timeout' }) } } } });
   const pal = rowsOf(model, `person:${PAL}`);
-  assert.deepEqual(pal.out.exec.map(r => r.status), ['holder_offline', 'holder_offline', 'revoked']);
+  assert.deepEqual(pal.out.exec.map(r => r.status), ['holder_offline', 'target_unreachable', 'revoked']);
   assert.deepEqual(pal.out.agent.map(r => [r.status, r.revokeTargetMachine, r.gatewayMachine]), [['holder_offline', 'mac-a', 'mac-b']]);
   assert.deepEqual(model.problems.map(p => [p.memberId, p.source, p.code]), [['mac-a', 'grants', 'peer_offline'], ['mac-c', 'sessions', 'timeout']]);
+});
+
+test('remote exec: a target offline is 持有机离线, a target the gateway cannot read is its own target_unreachable, and a received grant this machine cannot sign for is sign_unavailable, never 网关不可达', () => {
+  const { members, friends } = space();
+  const model = projectResources({ members, friends, reads: {
+    'mac-b': { grants: { grants: [execGrant('g-off', { status: 'target_offline' }), execGrant('g-unread', { status: 'target_unreachable' })] } },
+    'mac-a': { proxies: [{ key: 'px-sign', grant: 'p-sign', holder: PAL_A, name: 'sign box', status: 'sign' }, { key: 'px-ch', grant: 'p-ch', holder: PAL_A, name: 'channel box', status: 'channel' }] } } });
+  const pal = rowsOf(model, `person:${PAL}`);
+  assert.deepEqual(pal.out.exec.map(r => [r.grantId, r.status]), [['g-off', 'holder_offline'], ['g-unread', 'target_unreachable']]);
+  assert.deepEqual(pal.in.exec.map(r => [r.grantId, r.status]), [['p-sign', 'sign_unavailable'], ['p-ch', 'gateway_unreachable']]);
 });
 
 test('agent grants are deduplicated across members by { holder, grant }, the holder\'s own read wins, packet grants dedupe with them by grantId, and packets stay in their own issuance list', () => {

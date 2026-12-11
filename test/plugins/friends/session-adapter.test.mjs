@@ -175,15 +175,18 @@ test('v2 list: every online member\'s grant book is read (A without friends too)
   assert.match(rows[0].originNote, /正本在持有机 A，经 MAC-B 通知 TA/);
 });
 
-test('v2 revoke goes straight to holder A with the requestId and stands once A says revoked, even with every gateway offline; the gateway that announced it is asked to take the notice back only when online, and its failure changes nothing', async () => {
+test('v2 revoke goes straight to holder A with the requestId and stands once A says revoked, even with every gateway offline, asking no gateway itself; retract then asks the gateway that announced it to take the notice back only when online, and its failure changes nothing', async () => {
   const revoked = grantOf({ state: 'revoked', revokedAt: 9 });
   const f = four({ offline: ['mac-b', 'mac-b2'], calls: { 'mac-a revoke': () => revoked } });
   const raw = { ...grantOf(), v: 2, noticeGateways: ['mac-b'] };
   assert.deepEqual(await sessions.revoke({ member: 'mac-a', members: f.members, grant: raw, requestId: 'req-3' }, f.ask, f.coda), revoked);
   assert.deepEqual(f.coda.log.calls, [[{ kind: RG, id: 'mac-a' }, 'revoke', { grantId: GRANT }, { id: 'req-3' }]]);
+  sessions.retract({ members: f.members, grant: raw }, f.ask);
   assert.deepEqual(f.asked, [], 'no gateway online: nothing else is asked, the revoke stands');
   const g = four({ calls: { 'mac-a revoke': () => revoked }, replies: { 'mac-b sessions.unannounce': refused('invalid_state', '读不出机器钥匙') } });
   assert.deepEqual(await sessions.revoke({ member: 'mac-a', members: g.members, grant: raw, requestId: 'req-3' }, g.ask, g.coda), revoked);
+  assert.deepEqual(g.asked, [], 'the revoke itself asks no gateway');
+  sessions.retract({ members: g.members, grant: raw }, g.ask);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(g.asked, [['mac-b', 'sessions.unannounce', { grantId: GRANT }]]);
   // A 离线：调用本身失败，什么也没撤成。
@@ -322,7 +325,7 @@ test('prefill with only gateway B as a member and holder A named outside it: A i
 
 // ---- 多网关发布的通知、截断的通知列表 ----
 const noticeOf = (grantId = GRANT) => ({ grantId, holder: HOLDER, to: PAL, target: { kind: THREAD, id: 't-a', operation: 'read', title: 'A 上的会话' } });
-test('v2 a grant announced on both B1 and B2 keeps both gateways; revoking it asks each online one to take its notice back', async () => {
+test('v2 a grant announced on both B1 and B2 keeps both gateways; retracting it after the revoke asks each online one to take its notice back', async () => {
   const f = four({ calls: { 'mac-a revoke': () => grantOf({ state: 'revoked', revokedAt: 9 }) }, replies: {
     'mac-b sessions.list': { granted: [], received: [], announced: [noticeOf()] }, 'mac-b2 sessions.list': { granted: [], received: [], announced: [noticeOf()] } } });
   f.coda.list = async () => [];
@@ -331,11 +334,13 @@ test('v2 a grant announced on both B1 and B2 keeps both gateways; revoking it as
   assert.deepEqual([row.status, row.raw.noticeGateways, row.gatewayMachine], ['active', ['mac-b', 'mac-b2'], 'mac-b']);
   assert.match(row.originNote, /经 MAC-B、MAC-B2 通知 TA/);
   await sessions.revoke({ member: 'mac-a', members: f.members, grant: row.raw, requestId: 'req-r' }, f.ask, f.coda);
+  sessions.retract({ members: f.members, grant: row.raw }, f.ask);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(f.asked.filter(([, type]) => type === 'sessions.unannounce'), [['mac-b', 'sessions.unannounce', { grantId: GRANT }], ['mac-b2', 'sessions.unannounce', { grantId: GRANT }]]);
   // B2 此刻离线：只撤在线的那台。
   const g = four({ offline: ['mac-b2'], calls: { 'mac-a revoke': () => grantOf({ state: 'revoked' }) } });
   await sessions.revoke({ member: 'mac-a', members: g.members, grant: row.raw, requestId: 'req-s' }, g.ask, g.coda);
+  sessions.retract({ members: g.members, grant: row.raw }, g.ask);
   assert.deepEqual(g.asked.map(([id, type]) => [id, type]), [['mac-b', 'sessions.unannounce']]);
 });
 
@@ -422,11 +427,10 @@ test('trackNotices keeps a gateway that once listed a notice while its later ses
   assert.deepEqual([row.status, row.raw.noticeGateways], ['active', ['mac-b', 'mac-b2']]);
 });
 
-test('v2 revoke reports each gateway whose notice was taken back (onRetracted), not one that failed', async () => {
-  const f = four({ calls: { 'mac-a revoke': () => grantOf({ state: 'revoked' }) }, replies: { 'mac-b sessions.unannounce': { grantId: GRANT, state: 'retracted' },
-    'mac-b2 sessions.unannounce': refused('service_unavailable', '发不出去') } });
+test('v2 retract reports each gateway whose notice was taken back (onRetracted), not one that failed', async () => {
+  const f = four({ replies: { 'mac-b sessions.unannounce': { grantId: GRANT, state: 'retracted' }, 'mac-b2 sessions.unannounce': refused('service_unavailable', '发不出去') } });
   const retracted = [];
-  await sessions.revoke({ member: 'mac-a', members: f.members, grant: { ...grantOf(), v: 2, noticeGateways: ['mac-b', 'mac-b2'] }, requestId: 'req-o', onRetracted: id => retracted.push(id) }, f.ask, f.coda);
+  sessions.retract({ members: f.members, grant: { ...grantOf(), v: 2, noticeGateways: ['mac-b', 'mac-b2'] }, onRetracted: id => retracted.push(id) }, f.ask);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual([f.asked.filter(([, type]) => type === 'sessions.unannounce').map(([id]) => id), retracted], [['mac-b', 'mac-b2'], ['mac-b']]);
 });

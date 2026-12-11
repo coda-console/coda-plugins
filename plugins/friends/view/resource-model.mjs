@@ -11,8 +11,10 @@ import { REQUEST_WINDOW_MS } from '../lib/request-log.mjs';
 export { REQUEST_WINDOW_MS };
 export const TYPES = Object.freeze(['session', 'agent', 'exec']);
 // unavailable：远程执行停用（目标关了、不在了、读不出本机身份，收到的那边没开）；catalog_pending：Agent 授权已落盘、目录还没发布出去（照样能撤、能改名）；
-// exhausted / paused_audit：授出的红包份额已用完、因待核算暂停。
-export const STATUSES = Object.freeze(['active', 'holder_offline', 'gateway_unreachable', 'unavailable', 'catalog_pending', 'exhausted', 'paused_audit', 'pending', 'unconfirmed', 'revoked', 'expired']);
+// exhausted / paused_audit：授出的红包份额已用完、因待核算暂停；target_unreachable：网关读不到远程执行目标（持有机可能在线，不是持有机离线）；
+// sign_unavailable：收到的远程执行在本机没有可用的签名证书（本机的问题，不是网关不可达）。
+export const STATUSES = Object.freeze(['active', 'holder_offline', 'gateway_unreachable', 'target_unreachable', 'sign_unavailable', 'unavailable', 'catalog_pending', 'exhausted', 'paused_audit',
+  'pending', 'unconfirmed', 'revoked', 'expired']);
 export const REQUEST_LABELS = Object.freeze({ pending: '结果待确认', unconfirmed: '结果无法确认' });
 
 const failed = value => value instanceof Error || (value !== null && typeof value === 'object' && value.error !== undefined);
@@ -49,7 +51,7 @@ function row({ type, direction, grantId, resource, gatewayMachine, revokeTargetM
 }
 
 // 主路由的优先级：越能用越靠前；同级保留先来的那条。
-const ROUTE_RANK = { active: 0, pending: 1, unconfirmed: 1, holder_offline: 2, unavailable: 2, gateway_unreachable: 3, revoked: 4, expired: 4 };
+const ROUTE_RANK = { active: 0, pending: 1, unconfirmed: 1, holder_offline: 2, unavailable: 2, gateway_unreachable: 3, sign_unavailable: 3, revoked: 4, expired: 4 };
 const rankOf = route => ROUTE_RANK[route.status] ?? 4;
 
 // 同一份收到的授权（行键相同）并成一行：路由收齐，按 ROUTE_RANK 选主路由，行的状态、动作、gatewayMachine、说明、范围摘要与 raw 都取自它
@@ -68,11 +70,11 @@ const offline = (members, id) => memberById(members, id)?.offline === true;
 const execScope = restrict => (restrict ? `仅限目录：${(restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器');
 
 // 本机的机器钥匙变了、好友换了签名身份：授权已失效（不可用、不能改范围），与撤了的一样处理。
-// 目标关了、不在了、读不出本机身份：停用（不是可用）。
-const EXEC_STATUS = { target_offline: 'holder_offline', target_unreachable: 'holder_offline', target_off: 'unavailable', target_missing: 'unavailable', no_identity: 'unavailable',
+// 目标关了、不在了、读不出本机身份：停用（不是可用）。目标离线是持有机离线；网关读不到目标（如网关缺远程执行协议）另成一态，不说成持有机离线。
+const EXEC_STATUS = { target_offline: 'holder_offline', target_unreachable: 'target_unreachable', target_off: 'unavailable', target_missing: 'unavailable', no_identity: 'unavailable',
   revoking: 'pending', machine_changed: 'revoked', grantee_changed: 'revoked' };
-// 收到的：TA 那边没开远程执行是停用，不是持有机离线。
-const PROXY_STATUS = { available: 'active', missing: 'revoked', author: 'revoked', off: 'unavailable', channel: 'gateway_unreachable', sign: 'gateway_unreachable' };
+// 收到的：TA 那边没开远程执行是停用，不是持有机离线；本机没有可用的签名证书是本机签名不可用，不是网关不可达。
+const PROXY_STATUS = { available: 'active', missing: 'revoked', author: 'revoked', off: 'unavailable', channel: 'gateway_unreachable', sign: 'sign_unavailable' };
 
 // 远程执行授出：正本在网关机（读到它的成员机 B），撤权只能交给 B；目标实际所在的持有机是 target.owner。
 // 个人好友（granteePerson 为 true）才归入全空间个人好友；false 或证实不了的 null 一律按 B 单机归属。
@@ -190,13 +192,14 @@ function sessionIn(member, grant, friends) {
  * `members`：页面的成员（view-members）；`friends`：spaceFriends(members)；`reads`：成员 ID → `{ grants, proxies, agents, borrowed, sessions, packets, resourceGrants }`，
  * 各项是那台对应读操作的原样回答（`resourceGrants` 是它 coda/resource-grant@1 上的会话授权 `{ grants, titles }`，`titles` 是它自己的会话记录标题，
  * 键 `种类\u0000会话 ID`），读失败的给 Error 或 `{ error }`，没读的省略。`requests`：startPendingRequest 起的、还没落到终态的写（显示为占位行）。
+ * `unsettled`：撤销还没结案的那几行（页面提交撤销时记下的行）：这次没投出同键的行（持有机离线、读不到）就照原样补上，「撤销待确认」与查回不随读取失败消失。
  * `unannounced`：这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`），网关离线、列表读不全时也按确实没发标出。
  * `noticeGateways`：已确认发过各份发现通知的网关（见 trackNotices，页面跨刷新留着的），不给就按这次的 `reads` 算。
  * 返回 `{ friends: [{ key, friend, out: { session, agent, exec }, in: { session, agent, exec } }], issuances, problems, truncated }`：
  * Agent 行按 `{ holder, grant }` 跨机去重；红包已领的授权与 Agent 行按 grantId 去重，红包本身（发放记录）在 `issuances`；
  * 读失败或持有机离线读不到的（agents.list 的 memberErrors）在 `problems`。
  */
-export function projectResources({ members, friends, reads = {}, requests = [], unannounced = new Set(), noticeGateways = trackNotices(new Map(), members, reads) }) {
+export function projectResources({ members, friends, reads = {}, requests = [], unsettled = [], unannounced = new Set(), noticeGateways = trackNotices(new Map(), members, reads) }) {
   const rows = [], problems = [], issuances = [], agentKeys = new Set(), agentGrants = new Set();
   let truncated = false;
   const read = (member, name) => {
@@ -277,6 +280,8 @@ export function projectResources({ members, friends, reads = {}, requests = [], 
     }
   }
   for (const request of requests) if (request.state === 'pending' || request.state === 'unconfirmed') rows.push(requestRow(request, friends, members));
+  const shown = new Set(rows.map(one => one.key));
+  for (const one of unsettled) if (!shown.has(one.key)) rows.push({ ...one });
   return { friends: group(rows, friends), issuances, problems, truncated };
 }
 

@@ -686,6 +686,26 @@ test('issuing a packet: the source picker groups this machine\'s own and borrowe
   assert.ok(page.all(n => cls(n) === 'stack result', dialog)[0].textContent.includes('分享码已复制'), '复制结果原地可见');
 });
 
+// 分段选项点了（或键盘触发）就整组重画：焦点不能留在已脱离文档的旧按钮上，回到重画出的同一个选项。
+test('focus stays on the same option across the redraw of 份数, the tabs and 有效期: after triggering 2 份, 已发记录, 发新红包 and 14 天 the focused button is in the document and is that option', async t => {
+  const { page, dialog, choose } = await packetForm(t);
+  choose(`native:${AGENT}`);
+  await flush();
+  const trigger = label => {
+    const button = buttonIn(page, dialog, label);
+    button.focus();
+    button.fire('click');
+    const now = document.activeElement;
+    assert.ok(now.isConnected && now !== button && now.tag === 'button' && now.textContent === label, `${label}: focus is on the redrawn ${label}`);
+  };
+  trigger('2 份');
+  assert.equal(buttonIn(page, dialog, '2 份').attrs['aria-checked'], 'true');
+  trigger('14 天');
+  trigger('已发记录');
+  await flush();
+  trigger('发新红包');
+});
+
 test('the actual total is told as raised or lowered against the typed amount: $2.00 for 3 is $2.01 (raised), $1.00 for 3 is $0.99 (lowered), an even split says nothing', async t => {
   const { dialog, choose, shares, set } = await packetForm(t);
   choose(`native:${AGENT}`);

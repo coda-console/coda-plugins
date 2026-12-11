@@ -6,7 +6,7 @@
 // 签发成功进入结果交付区：正式到期、每份 / 份数 / 实际总额、二维码（「红包分享二维码」）、分享码、复制与原地的复制结果。
 // 已发记录：列出发过的红包，可再拿出分享码与二维码、收回、人工核销待核算的轮次。
 import { MICRO_USD, alignPacketBudget } from '../lib/packet-budget.mjs';
-import { fill, h, qrSvg } from './dom.mjs';
+import { fill, h, keepFocus, qrSvg } from './dom.mjs';
 import { fillConfirm } from './form-shell.mjs';
 import { createPicker, uuidV4, writeNote } from './share-form.mjs';
 
@@ -103,9 +103,10 @@ export function createPacketForm(env) {
   function edit() { pk.issuing = null; pk.problem = null; }
   const frozen = () => pk.busy || Boolean(pk.entry);
 
+  // 分栏、份数、有效期的选项各带稳定标识：点了（或键盘触发）重画后，焦点回到重画出的同一个选项。
   function drawTabs() {
-    fill(pk.form.tabs, [['new', '发新红包'], ['sent', '已发记录']].map(([id, label]) => h('button', { type: 'button', role: 'tab', class: pk.tab === id ? 'on' : '', 'aria-selected': String(pk.tab === id),
-      onclick: () => { pk.tab = id; drawTabs(); update(); if (id === 'sent') readList(pk); } }, label)));
+    keepFocus(() => fill(pk.form.tabs, [['new', '发新红包'], ['sent', '已发记录']].map(([id, label]) => h('button', { type: 'button', role: 'tab', class: pk.tab === id ? 'on' : '', 'aria-selected': String(pk.tab === id),
+      'data-focus-id': `packet-tab:${id}`, onclick: () => { pk.tab = id; drawTabs(); update(); if (id === 'sent') readList(pk); } }, label))));
     pk.form.newPane.hidden = pk.tab !== 'new';
     pk.form.sentPane.hidden = pk.tab !== 'sent';
   }
@@ -118,13 +119,13 @@ export function createPacketForm(env) {
   }
   function drawShares() {
     const { form } = pk;
-    fill(form.shares, SHARE_PRESETS.map(n => h('button', { type: 'button', role: 'radio', class: !pk.customShares && pk.shares === n ? 'on' : '', 'aria-checked': String(!pk.customShares && pk.shares === n), disabled: frozen(),
-      onclick: () => { if (pk.shares !== n || pk.customShares) edit(); pk.shares = n; pk.customShares = false; form.customShares.value = ''; drawShares(); syncSlider(); update(); } }, `${n} 份`)));
+    keepFocus(() => fill(form.shares, SHARE_PRESETS.map(n => h('button', { type: 'button', role: 'radio', class: !pk.customShares && pk.shares === n ? 'on' : '', 'aria-checked': String(!pk.customShares && pk.shares === n), disabled: frozen(),
+      'data-focus-id': `packet-shares:${n}`, onclick: () => { if (pk.shares !== n || pk.customShares) edit(); pk.shares = n; pk.customShares = false; form.customShares.value = ''; drawShares(); syncSlider(); update(); } }, `${n} 份`))));
   }
   function drawDays() {
     const { form } = pk;
-    fill(form.days, PACKET_DAYS.map(days => h('button', { type: 'button', role: 'radio', class: pk.days === days ? 'on' : '', 'aria-checked': String(pk.days === days), disabled: frozen(),
-      onclick: () => { if (pk.days !== days || form.customDays.value !== '') edit(); pk.days = days; form.customDays.value = ''; drawDays(); update(); } }, `${days} 天`)));
+    keepFocus(() => fill(form.days, PACKET_DAYS.map(days => h('button', { type: 'button', role: 'radio', class: pk.days === days ? 'on' : '', 'aria-checked': String(pk.days === days), disabled: frozen(),
+      'data-focus-id': `packet-days:${days}`, onclick: () => { if (pk.days !== days || form.customDays.value !== '') edit(); pk.days = days; form.customDays.value = ''; drawDays(); update(); } }, `${days} 天`))));
   }
 
   // 每次选 Agent 一个递增序号，只认最新那次的推算：快速换 Agent（含 A→B→A）时先发的晚到不算。

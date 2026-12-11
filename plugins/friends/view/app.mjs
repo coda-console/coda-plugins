@@ -31,7 +31,7 @@ const ACCORD = 'coda/accord@1', LOCAL = { kind: ACCORD, id: 'local' };
 const MACHINE_RECORD = 'friends/machine@1', MACHINE = 'coda/machine@1';
 const coda = window.coda;
 const root = document.getElementById('root');
-const STATUS_TEXT = { bound: '已互认', pending: '待互认', conflict: '密钥冲突' };
+const STATUS_TEXT = { bound: '已互认', pending: '待互认', conflict: '密钥冲突', held: '无好友连接' };
 const OFFLINE_HINT = '这台电脑离线，显示的是它最后一次写下的身份与好友；添加、互认、移除等操作要等它回来才能做。';
 const OFFLINE_POLL_MS = 30_000;
 // 详情开着时重读 Agent 借出与借入的间隔：「使用中」跟着桥上的连接出现、消失。
@@ -103,7 +103,16 @@ async function start() {
   ]);
   firstRead = true;
   draw();
-  setInterval(async () => { if (await readOffline()) draw(); }, OFFLINE_POLL_MS);
+  readLiveGrants();
+  // 上下线变了：开着的详情重读变了的那几台的数据源（读取代次丢掉此前发出、晚到的旧读数），不停在旧的离线结果上；
+  // 回到在线的那几台不论详情开没开，都重读它们的有效会话授权（首页据此出现只剩授权的身份）：详情这一轮读会话时已读各台的授权簿，首页就用它那一份，不另读。
+  setInterval(async () => {
+    const before = new Map(members.map(m => [m.id, m.offline]));
+    if (!await readOffline()) return;
+    if (!readResources(undefined, { only: new Set(members.filter(m => before.get(m.id) !== m.offline).map(m => m.id)) }))
+      readLiveGrants(members.filter(m => before.get(m.id) === true && !m.offline).map(m => m.id));
+    draw();
+  }, OFFLINE_POLL_MS);
   setInterval(() => { if (state.detail) readResources(['agents', 'borrowed'], { poll: true }); }, LEND_POLL_MS);
 }
 
@@ -434,14 +443,43 @@ function flushAdd() {
 
 // ---- 全空间好友 ----
 // 列表与详情都按 spaceFriends 的条目；条目的状态由通道合出：有冲突的是冲突，有已互认的是已互认，否则待互认。
-const RANK = { conflict: 0, pending: 1, bound: 2 };
-const friendStatus = f => (f.connections.some(c => c.status === 'conflict') ? 'conflict' : f.connections.some(c => c.status === 'bound') ? 'bound' : 'pending');
+const RANK = { conflict: 0, pending: 1, bound: 2, held: 3 };
+const friendStatus = f => (f.heldOnly ? 'held' : f.connections.some(c => c.status === 'conflict') ? 'conflict' : f.connections.some(c => c.status === 'bound') ? 'bound' : 'pending');
 const friendAuthor = f => f.rootAuthor ?? f.author ?? null;
 const friendUpdated = f => Math.max(0, ...f.connections.map(c => c.updatedAt));
 let friends = [], titles = new Map();
+// 持有机上尚有效、授给个人根身份的跨机会话授权（成员 ID → 那台 coda/resource-grant@1 上的这些授权），首页与详情共用：打开页面时读一次各台在线成员的，
+// 某台回到在线、会话授出或撤销的写结案时（详情开没开都一样）重读那台，详情读会话时顺带读到的也记进来。和 TA 已没有好友连接（如在网关上移除了最后一条）
+// 而授权还在的，好友列表据此留一条「无好友连接」的身份，点进详情照样能看、能直撤持有机上的正本，撤清了才从列表消失。
+// 每台只认最后发出的那次读（单独读的与详情顺带读的共用一个代次），晚到的旧读数不覆盖新的。
+const liveGrants = new Map(), liveReads = new Map();
+const liveOf = grants => grants.filter(g => g.state === 'active' && g.subject?.kind === 'rootAuthor');
+// 发起一次读：给回收这次读数的函数（不是最新那次就不收），收下后给回有没有变。
+function liveRead(id) {
+  const gen = (liveReads.get(id) ?? 0) + 1;
+  liveReads.set(id, gen);
+  return grants => {
+    if (liveReads.get(id) !== gen) return false;
+    const changed = JSON.stringify(liveGrants.get(id) ?? []) !== JSON.stringify(grants);
+    liveGrants.set(id, grants);
+    return changed;
+  };
+}
+function readLiveGrants(ids = members.filter(m => !m.offline).map(m => m.id)) {
+  for (const id of ids) {
+    const take = liveRead(id);
+    sessions.activeGrants(coda, id).then(grants => { if (take(liveOf(grants))) draw(); }, () => {});
+  }
+}
+const heldOnly = root => ({ key: `person:${root}`, identityKind: 'person', rootAuthor: root, memberId: null, title: shortAuthor(root), connections: [], online: false, removal: [], heldOnly: true });
 function readFriends() {
   titles = memberTitles(members);
-  friends = spaceFriends(members, titles).sort((a, b) => RANK[friendStatus(a)] - RANK[friendStatus(b)] || friendUpdated(b) - friendUpdated(a)
+  const found = spaceFriends(members, titles), people = new Set(found.map(f => f.rootAuthor));
+  // 撤销还没结案（结果待确认、无法确认）的身份：持有机上那份读到已撤也留着，等这笔写结案（查回、知道了）才随授权清空拿掉，详情与「查回」不被收走。
+  const unsettled = writes.all().filter(e => e.pending.operation.endsWith('.revoke') && e.pending.friendKey?.startsWith('person:')).map(e => e.pending.friendKey.slice('person:'.length));
+  const held = [...new Set([...[...liveGrants.values()].flat().map(g => g.subject.key), ...unsettled])].filter(root => !people.has(root));
+  if (held.length) titles = identityTitles([...titles.keys(), ...held]);
+  friends = [...found, ...held.map(heldOnly)].sort((a, b) => RANK[friendStatus(a)] - RANK[friendStatus(b)] || friendUpdated(b) - friendUpdated(a)
     || (friendAuthor(a) ?? '').localeCompare(friendAuthor(b) ?? '') || a.key.localeCompare(b.key));
   return friends;
 }
@@ -449,6 +487,7 @@ const friendTitle = f => (friendAuthor(f) ? titles.get(friendAuthor(f)) ?? short
 const friendAvatar = f => resolveAvatar({ author: friendAuthor(f), name: friendTitle(f) });
 // 个人好友写全空间几台电脑能联系上 TA；单机条目写它在哪台。
 function reachText(f) {
+  if (f.heldOnly) return '没有好友连接，只剩待撤销的授权';
   if (f.identityKind !== 'person') return `仅 ${machineName(f.memberId)}`;
   const on = new Set(f.connections.map(c => c.memberId)), up = new Set(f.connections.filter(c => !c.offline && c.status === 'bound' && !c.conflict).map(c => c.memberId));
   return up.size ? `全空间 ${up.size}/${on.size} 台可达` : '全空间：所在电脑都离线';
@@ -524,10 +563,11 @@ const READS = {
 // 比轮询间隔还慢的读因此照样收得到。
 const nextGen = (d, memberId, name) => { const key = `${memberId}:${name}`, gen = (d.gens.get(key) ?? 0) + 1; d.gens.set(key, gen); return gen; };
 const current = (d, memberId, name, gen) => state.detail === d && d.gens.get(`${memberId}:${name}`) === gen;
-function readResources(names = [...Object.keys(READS), 'sessions'], { poll = false } = {}) {
+// `only` 给了只重读这几台（成员上下线变了）；会话一项照旧整个重读（sessions.list 一次读各台）。给回这一轮读没读会话（即各台在线持有机的授权簿）。
+function readResources(names = [...Object.keys(READS), 'sessions'], { poll = false, only = null } = {}) {
   const d = state.detail;
   if (!d || !d.author) return;
-  const online = members.filter(m => m.loaded);
+  const online = members.filter(m => m.loaded && (!only || only.has(m.id)));
   for (const m of online) {
     d.reads[m.id] ??= {};
     for (const name of names.filter(one => one !== 'sessions')) {
@@ -547,8 +587,9 @@ function readResources(names = [...Object.keys(READS), 'sessions'], { poll = fal
   // 会话：装了好友插件的各台的 sessions.list，另读每台在线持有机（含没装好友插件的）coda/resource-grant@1 上的会话授权。
   // 已确认发过通知的网关只按这次读回、仍是当前详情且代次没过期的那几台更新：已关的旧详情或过期的读晚到，不拿它（或旧详情存着的旧列表）抹掉新确认的。
   if (names.includes('sessions')) {
-    const gens = new Map(members.map(m => [m.id, nextGen(d, m.id, 'sessions')]));
-    sessions.list(members, ask, coda).then(reads => {
+    const gens = new Map(members.map(m => [m.id, nextGen(d, m.id, 'sessions')])), takes = new Map(members.map(m => [m.id, liveRead(m.id)]));
+    // 首页的有效授权：每台授权簿一读到就收（按代次）、有变化就重画，不等别台网关的 sessions.list；详情照旧等这一轮读齐。
+    sessions.list(members, ask, coda, (id, grants) => { if (takes.get(id)(liveOf(grants))) draw(); }).then(reads => {
       const fresh = Object.fromEntries(Object.entries(reads).filter(([id]) => current(d, id, 'sessions', gens.get(id))));
       for (const [id, value] of Object.entries(fresh)) Object.assign(d.reads[id] ??= {}, value);
       trackNotices(noticeGateways, members, fresh);
@@ -556,6 +597,7 @@ function readResources(names = [...Object.keys(READS), 'sessions'], { poll = fal
     });
   }
   if (d.opsOpen) readOps(d);
+  return names.includes('sessions');
 }
 // 打开详情时，这位好友开了额度分享（或红包）的借入目标顺带后台读一次（冷却与并发去重由模块管），不挡详情首屏。
 function refreshShared(m, targets) {
@@ -574,9 +616,11 @@ const noticeKey = grant => `${grant.resource.holder}\u0000${grant.grantId}`;
 // 撤权时照样请它撤回；它读全了却不再列出、或撤回成了，才拿掉。
 const noticeGateways = new Map();
 // 投影：这位好友（与同作者按单机归属的旧授权）的授出、收到；带上写管线里结果不明的授出。
+// 撤销还没结案的（结果待确认、无法确认）带着提交时的那一行（meta.row）：持有机此刻读不到时照它补出这一行与查回。
 function projection(d) {
   const requests = writes.all().filter(e => ['grants.grant', 'agents.grant', 'sessions.grant'].includes(e.pending.operation)).map(e => e.pending);
-  return projectResources({ members, friends, reads: d.reads, requests, unannounced, noticeGateways });
+  const unsettled = writes.all().filter(e => e.meta.row).map(e => e.meta.row);
+  return projectResources({ members, friends, reads: d.reads, requests, unsettled, unannounced, noticeGateways });
 }
 function friendGroups(d, f) {
   const all = projection(d), author = friendAuthor(f);
@@ -594,11 +638,12 @@ function outRowsOf(f) {
 }
 
 const STATUS_LABEL = { active: ['可用', 'bound'], holder_offline: ['持有机离线', 'pending'], gateway_unreachable: ['网关不可达', 'pending'], unavailable: ['不可用', 'pending'],
+  target_unreachable: ['目标读取失败', 'pending'], sign_unavailable: ['本机签名不可用', 'pending'],
   catalog_pending: ['目录待同步', 'pending'], exhausted: ['已用完', 'pending'], paused_audit: ['待核算，已暂停', 'conflict'], pending: ['待确认', 'busy'],
   unconfirmed: ['结果无法确认', 'conflict'], revoked: ['已撤销', 'conflict'], expired: ['已过期', 'pending'] };
 const SOURCE_TEXT = { grants: '授出的远程执行', proxies: 'TA 授给我的远程执行', agents: '借出的 Agent', borrowed: '借入的 Agent', sessions: '会话共享', resourceGrants: '持有机上的会话授权' };
 // 远程执行行的细分状态（投影只分大类）。
-const EXEC_NOTE = { target_off: '目标已关闭', target_missing: '目标不在了', target_offline: '目标离线', target_unreachable: '读不到目标', no_identity: '读不出本机身份', revoking: '撤销中，正在取消对方的调用',
+const EXEC_NOTE = { target_off: '目标已关闭', target_missing: '目标不在了', target_offline: '目标离线', target_unreachable: '网关读不到这台目标，持有机可能仍在线', no_identity: '读不出本机身份', revoking: '撤销中，正在取消对方的调用',
   machine_changed: '本机的机器钥匙变了，授权已停用', grantee_changed: 'TA 换了签名身份，授权已停用' };
 const PROXY_NOTE = { off: 'TA 那边没开远程执行', channel: '和 TA 的通道断了', author: '本机身份变了，请 TA 重新授予', sign: '本机没有可用的签名证书' };
 const EDITABLE = new Set(['available', 'target_off', 'target_offline', 'target_unreachable']);
@@ -675,21 +720,23 @@ function resourceRow(d, f, row) {
 
 async function revokeRow(d, f, row) {
   state.menu = null;
-  const member = memberById(row.revokeTargetMachine);
+  // Agent 的正本持有机不在这一页（单网关页面）：经列出这一行的网关发，持有机照旧写在 holder 上（转发与查回都对它）。
+  const member = memberById(row.revokeTargetMachine) ?? (row.type === 'agent' ? memberById(row.gatewayMachine) : undefined);
   d.rowErrors.delete(row.key);
   if (!member) { d.rowErrors.set(row.key, '签发这份授权的电脑不在这个视图里，没有撤销'); return draw(); }
   const { raw } = row;
-  // 会话：跨机的（v2）只发给持有机，网关都离线也照样撤；历史单机的交给签发它的那台。
+  // 会话：跨机的（v2）只发给持有机，网关都离线也照样撤；撤销确认生效（直接答了或查回确认）后由写管线统一请发过通知的网关撤回（meta.retract）。
+  // 历史单机的交给签发它的那台。
   const call = row.type === 'exec' ? { operation: 'grants.revoke', input: { grant: row.grantId } }
     : row.type === 'agent' ? { operation: 'agents.revoke', input: { agent: row.resource.id, holder: row.resource.holder, grant: row.grantId } }
-      : raw.v === 2 ? { operation: 'sessions.revoke', input: { grant: row.grantId },
-        send: body => sessions.revoke({ member, members, grant: raw, requestId: body.requestId, onRetracted: id => noticeGateways.get(noticeKey(raw)).delete(id) }, ask, coda),
+      : raw.v === 2 ? { operation: 'sessions.revoke', input: { grant: row.grantId }, meta: { retract: raw },
+        send: body => sessions.revoke({ member, members, grant: raw, requestId: body.requestId }, ask, coda),
         look: pending => sessions.lookup({ member, requestId: pending.requestId, v2: true }, ask, coda) }
         : { operation: 'sessions.revoke', input: { id: raw.id }, send: body => sessions.revoke({ member, id: raw.id, requestId: body.requestId }, ask),
           look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
   // 明确没撤成（首发或之后的后台重试）由写管线的 onChange 写在这一行上。撤销按授权号收回，重发只会再收回同一份，不会恢复或盖掉什么：照旧自动重发；
   // 只有 Agent 的正本在没声明按 requestId 幂等的旧版持有机上时（列出这一行的入口没标 idempotentRequests）不重发、也不带 requestId（它的桥不收）。
-  await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key }, autoRetry: row.type !== 'agent' || raw.idempotentRequests === true });
+  await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key, row, ...call.meta }, autoRetry: row.type !== 'agent' || raw.idempotentRequests === true });
   draw();
 }
 // 补发跨机会话授权的发现通知：经此刻在线的个人证书通道所在的网关逐台试。
@@ -987,6 +1034,9 @@ function connRow(f, ch) {
       notice ? h('p', { class: notice.kind }, notice.text) : null));
 }
 function drawConnections(d, f) {
+  // 只剩授权、没有好友连接的身份：没有连接可列。
+  detail.conns.hidden = !f.connections.length;
+  if (detail.conns.hidden) return;
   const many = f.connections.length > 1, [ch] = f.connections, m = memberById(ch.memberId), key = rowKey(m, ch.node);
   const busy = state.busy.has(key), notice = state.notice.get(key), machinesOf = new Set(f.connections.map(c => c.memberId));
   const conflicts = f.identityKind === 'person' ? f.connections.filter(c => c.conflict) : [];
@@ -1320,11 +1370,21 @@ const writes = createWrites({ ask, members, onChange: entry => {
   const { rowKey } = entry.meta, { state: phase, operation, error, friendKey, outcome } = entry.pending;
   // 跨机会话授权落盘了、发现通知没发出去（announcedBy 为 null）：记下，投影据此标待补。
   if (phase === 'done' && operation === 'sessions.grant' && outcome?.announcedBy === null) unannounced.add(noticeKey(outcome));
+  // 跨机会话撤销确认生效（持有机直接答了，或查回确认）：同一处收尾，请发过通知、此刻在线的网关尽力撤回。哪些网关发过按（持有机, 授权号）取此刻
+  // 最新确认的（noticeGateways，含撤销待确认期间才上线、读到的），并上提交时那一行记着的。
+  const { retract } = entry.meta;
+  if (phase === 'done' && retract) {
+    const key = noticeKey(retract), gateways = [...new Set([...retract.noticeGateways ?? [], ...noticeGateways.get(key) ?? []])];
+    sessions.retract({ members, grant: { ...retract, noticeGateways: gateways }, onRetracted: id => noticeGateways.get(key).delete(id) }, ask);
+  }
   if (rowKey && phase === 'failed') writeErrors.set(writeKey(friendKey, rowKey), `${operation.endsWith('.revoke') ? '没有撤销' : '没有改成'}：${error}`);
   else if (rowKey && phase === 'pending') writeErrors.delete(writeKey(friendKey, rowKey));
   shareForm.onWrite(entry);
   packetForm.onWrite(entry);
-  if (['done', 'failed', 'unconfirmed'].includes(entry.pending.state) && !entry.busy && state.detail) readResources();
+  if (['done', 'failed', 'unconfirmed'].includes(entry.pending.state) && !entry.busy) {
+    // 会话授出、撤销结案：重读那台持有机的有效会话授权（这一笔写发往的就是它），好友的详情没开也让首页跟上；开着的详情这一轮已读各台授权簿的，首页用它那一份，不另读。
+    if (!readResources() && operation.startsWith('sessions.')) readLiveGrants([entry.pending.member]);
+  }
   draw();
 } });
 const dialogs = { make: makeDialog, show: showDialog, close: closeDialog };
@@ -1358,7 +1418,7 @@ async function flushShare() {
 // ---- 好友列表与各台电脑 ----
 function friendTile(f) {
   const count = f.connections.length, pending = f.connections.filter(c => c.status === 'pending').length, status = friendStatus(f), author = friendAuthor(f), title = friendTitle(f);
-  const meta = [author ? `@${shortAuthor(author)}` : '密钥未互认', count > 1 ? `${count} 条连接${status === 'bound' && pending ? `（${pending} 待互认）` : ''}` : null, multi ? reachText(f) : null].filter(Boolean).join(' · ');
+  const meta = [author ? `@${shortAuthor(author)}` : '密钥未互认', count > 1 ? `${count} 条连接${status === 'bound' && pending ? `（${pending} 待互认）` : ''}` : null, multi || f.heldOnly ? reachText(f) : null].filter(Boolean).join(' · ');
   return h('li', {}, h('button', { class: 'f-tile', type: 'button', 'data-focus-id': `friend:${f.key}`, 'aria-label': `${title}，${STATUS_TEXT[status]}${count > 1 ? `，${count} 条连接` : ''}${multi ? `，${reachText(f)}` : ''}`, onclick: e => openDetail(f, e?.currentTarget) },
     avatar(friendAvatar(f), 'sm'),
     h('span', { class: 'f-info' }, h('span', { class: 'f-name truncate' }, accordName({ author, title })), h('span', { class: 'f-meta truncate' }, meta)),

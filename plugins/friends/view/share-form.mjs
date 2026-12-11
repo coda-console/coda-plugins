@@ -131,10 +131,11 @@ export function createPicker({ label, onPick, types = null }) {
     fill(notes, failures.length ? h('div', { class: 'warn-box', role: 'alert' }, failures.map(one => h('p', {}, one)),
       retry ? h('div', { class: 'actions' }, h('button', { class: 'btn quiet small', type: 'button', disabled: frozen, onclick: () => retry() }, '重新读取')) : null) : null);
   }
+  // 类型筛选的选项各带稳定标识：点了（或键盘触发）重画后，焦点回到重画出的同一个选项。
   function drawSegs() {
     if (!segs) return;
-    fill(segs, ['all', ...types].map(one => h('button', { type: 'button', role: 'tab', class: type === one ? 'on' : '', 'aria-selected': String(type === one), disabled: frozen,
-      onclick: () => { type = one; drawSegs(); drawList(); } }, one === 'all' ? '全部' : TYPE_TEXT[one])));
+    keepFocus(() => fill(segs, ['all', ...types].map(one => h('button', { type: 'button', role: 'tab', class: type === one ? 'on' : '', 'aria-selected': String(type === one), disabled: frozen,
+      'data-focus-id': `pick-type:${one}`, onclick: () => { type = one; drawSegs(); drawList(); } }, one === 'all' ? '全部' : TYPE_TEXT[one]))));
   }
   function drawList() {
     if (problem) return fill(list, h('p', { class: 'error' }, problem));
@@ -312,7 +313,7 @@ export function createShareForm(env) {
   }
 
   function items() {
-    const friend = friendNow(), taken = new Set((env.outRows(friend) ?? []).filter(r => r.type === 'exec' && ['active', 'holder_offline', 'unavailable', 'pending'].includes(r.status)).map(r => r.resource.id));
+    const friend = friendNow(), taken = new Set((env.outRows(friend) ?? []).filter(r => r.type === 'exec' && ['active', 'holder_offline', 'target_unreachable', 'unavailable', 'pending'].includes(r.status)).map(r => r.resource.id));
     const { member: gateway, why: noGateway } = gatewayOf(friend), { member: execGateway, why: noExec } = gatewayOf(friend, 'exec');
     const exec = (f.catalog.exec ?? []).map(t => ({ key: `exec:${t.id}`, type: 'exec', id: t.id, name: t.name, sub: [t.os, t.user].filter(Boolean).join(' · '), tag: t.user || undefined,
       holder: t.owner ?? t.gateway, holderName: nameOf(t.owner ?? t.gateway), why: !execGateway ? noExec : !t.available ? '远程执行没打开' : taken.has(t.id) ? '已授给 TA' : '', raw: t }));
@@ -374,7 +375,7 @@ export function createShareForm(env) {
   }
   function drawConfig() {
     const type = f.mode === 'grant' ? f.resource?.type : f.row.type;
-    f.labelInput = null; f.dirEditor = null;
+    f.labelInput = null; f.labelError = null; f.dirEditor = null;
     if (!type) return fill(f.parts.cfg);
     if (type === 'session') return fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' }, '只读：TA 只能查看这个会话的消息与进度，不能发消息、不能操作；随时可以撤销。'));
     if (type === 'agent') {
