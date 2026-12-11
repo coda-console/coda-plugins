@@ -1,157 +1,20 @@
 // 需求交付（plugins/composer/scripts/deliver.mjs）：脚本真跑，对着假的 coda（self run、pull-request-runs）、gh（pr view、pr merge、api）与 npm。
 // 环境改动清单与勾选项直接用协议包的 environmentChangesProblem、optionsProblem（插件的运行时依赖）。
+
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { environmentChangesProblem, optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
-import { approvalPayload, cardOptions, currentApproval, digestOf, PR_QUERY, environmentChangesProblem as libEnvironmentChangesProblem, hookInputs, optionsProblem, readyOf, saveAtomic } from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { approvalPayload, cardOptions, currentApproval, digestOf, environmentChangesProblem as libEnvironmentChangesProblem, hookInputs, optionsProblem, readyOf, saveAtomic } from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING } from './deliver-harness.mjs';
 
-const script = fileURLToPath(new URL('../../../plugins/composer/scripts/deliver.mjs', import.meta.url));
-const RUN = 'deliver-1';
-const sha = seed => seed.repeat(40).slice(0, 40);
-const DIGEST = seed => `sha256:${seed.repeat(64).slice(0, 64)}`;
-
-// —— 环境改动清单的成员 ——
-const member = (mount, over = {}) => ({ mount, repo: `github.com/acme/${mount}`, baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work', mapping: 'unique',
-  projectId: `p-${mount}`, candidates: [{ id: `p-${mount}`, name: mount }], worktree: 'present', branch: 'work', head: sha('1'), dirty: false, descendsFromFrozen: true,
-  treeChanged: true, disposition: 'ready', reasons: [], ...over });
+// —— 环境改动清单的成员（member、snapshot 在 deliver-harness.mjs） ——
 const unchanged = (mount, over = {}) => member(mount, { head: sha('f'), treeChanged: false, disposition: 'unchanged', ...over });
-const snapshot = (...members) => ({ version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-coda', members: [member('coda', { mapping: 'entry', head: sha('a') }), ...members] });
-
-// —— 成员运行与它的 PR ——
-function ready(id, { source = 'simple', project = 'p-coda', repo = 'github.com/acme/coda', number = 1, head = sha('a'), checkedBase = sha('b'), v = 1, attempt = 1 } = {}) {
-  return { v, delivery: RUN, source, runId: id, attempt, projectId: project, repo, pr: { number, url: `https://${repo}/pull/${number}` }, base: 'main', checkedBase, head,
-    lane: `lane/${id}`, method: source === 'develop' ? 'merge' : 'squash', checks: { checkRuns: [{ workflow: 'check' }], premergeRuns: [], githubHead: head } };
-}
-// 宿主开着人工任务时运行是 running：等答复的是 status.tasks 里开着的「待交付」（simple 是 deliver，develop 是 delivery），status.current 里也是它。
-const record = (memberReady, finishedAt = '2026-01-01T00:00:00.000Z') => ({ id: memberReady.runId, local: true, project: memberReady.projectId, plugin: memberReady.source === 'simple' ? 'review' : 'composer',
-  workflow: memberReady.source === 'simple' ? 'simple' : 'develop', state: 'running', spec: { inputs: { delivery: RUN } },
-  status: { state: 'running', current: [{ node: memberReady.source === 'simple' ? 'deliver' : 'delivery' }], tasks: [{ step: memberReady.source === 'simple' ? 'deliver' : 'delivery', state: 'open' }], jobs: [{ job: 'ready', state: 'succeeded', finishedAt, outputs: { memberReady: JSON.stringify(memberReady) } }] } });
-const prOf = r => ({ state: 'OPEN', number: r.pr.number, url: r.pr.url, baseRefName: r.base, baseRefOid: r.checkedBase, headRefOid: r.head, mergeCommit: null, mergeable: 'MERGEABLE' });
-const joiner = (id, name, inputs) => ({ id, name, default: false, ...inputs ? { inputs } : {} });
-const many = n => Array.from({ length: n }, (_, i) => joiner(`flow-${i}`, `流程 ${i}`, i === 0 ? [{ id: 'note', label: '说明' }] : undefined));
-
-function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'composer-deliver-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const bin = join(root, 'bin'), artifacts = join(root, 'artifacts');
-  for (const path of [bin, artifacts]) mkdirSync(path);
-  const files = { runs: {}, followers: {}, prs: {}, parents: {}, npm: {}, history: {}, actions: {} };
-  const write = () => { for (const [name, value] of Object.entries(files)) writeFileSync(join(root, `${name}.json`), JSON.stringify(value)); };
-  const read = name => JSON.parse(readFileSync(join(root, `${name}.json`), 'utf8'));
-  const tool = (name, body) => { writeFileSync(join(bin, name), `#!${process.execPath}\nconst { readFileSync, writeFileSync, appendFileSync } = require('node:fs');\nconst { join } = require('node:path');\nconst root = process.env.FIXTURE, args = process.argv.slice(2);\nconst load = n => JSON.parse(readFileSync(join(root, n + '.json'), 'utf8'));\nappendFileSync(join(root, 'calls'), JSON.stringify([${JSON.stringify(name)}, ...args, process.env.CODA_THREAD_ID ? 'with-thread' : 'no-thread']) + '\\n');\n${body}\n`); chmodSync(join(bin, name), 0o755); };
-  tool('coda', String.raw`
-const input = JSON.parse(args[2]);
-if (args[1] === 'node-history') { if (input.run !== process.env.GITHUB_RUN_ID) process.exit(1); console.log(JSON.stringify({ instances: load('history')[input.node] ?? [] })); }
-else if (args[1] === 'run') {
-  if (input.run === 'unavailable') { console.error('宿主暂不可用（service_unavailable）'); process.exit(1); }
-  console.log(JSON.stringify(load('runs')[input.run] ?? { found: false }));
-}
-else console.log(JSON.stringify({ runs: load('followers')[input.url] ?? [] }));`);
-  // gh 替身严格核对调用：读 PR 只认那条 GraphQL 查询（参数逐个对上：owner、name 走 -f 原样字符串，number 走 -F 整数；GH_REPO 是这个仓库），pr view --json 只认真 gh 支持的字段，未知的报错。
-  tool('gh', String.raw`
-const prs = load('prs'), wrong = () => { console.error('gh 替身不认这个调用：' + JSON.stringify(args)); process.exit(2); };
-const pick = (pr, keys) => Object.fromEntries(keys.map(key => [key, pr[key] ?? null]));
-const FIELDS = 'additions assignees author autoMergeRequest baseRefName baseRefOid body changedFiles closed closedAt closingIssuesReferences comments commits createdAt deletions files fullDatabaseId headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url'.split(' ');
-if (args[0] === 'api' && args[1] === 'graphql') {
-  const [host, owner, name, number] = [args[3], args[7]?.slice(6), args[9]?.slice(5), args[11]?.slice(7)];
-  const expected = ['api', 'graphql', '--hostname', host, '-f', 'query=' + process.env.PR_QUERY, '-f', 'owner=' + owner, '-f', 'name=' + name, '-F', 'number=' + number, '--jq', '.data.repository.pullRequest'];
-  if (JSON.stringify(args) !== JSON.stringify(expected) || process.env.GH_REPO !== host + '/' + owner + '/' + name) wrong();
-  if (require('node:fs').existsSync(join(root, 'view-down'))) { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
-  const pr = prs['https://' + host + '/' + owner + '/' + name + '/pull/' + number];
-  if (!pr) { console.error('Could not resolve to a PullRequest'); process.exit(1); }
-  console.log(JSON.stringify(pick(pr, ['state', 'number', 'url', 'baseRefName', 'baseRefOid', 'headRefOid', 'mergeCommit', 'mergeable', 'mergeQueueEntry', 'autoMergeRequest'])));
-  process.exit(0);
-}
-if (args[0] === 'pr' && args[1] === 'view') {
-  if (args.length !== 5 || args[3] !== '--json') wrong();
-  const unknown = args[4].split(',').find(field => !FIELDS.includes(field));
-  if (unknown) { console.error('Unknown JSON field: "' + unknown + '"'); process.exit(1); }
-  console.log(JSON.stringify(pick(prs[args[2]], args[4].split(','))));
-  process.exit(0);
-}
-if (args[0] === 'pr' && args[1] === 'merge') {
-  const url = 'https://' + args[3] + '/pull/' + args[4], head = args[args.indexOf('--match-head-commit') + 1], pr = prs[url];
-  if (process.env.GH_MERGE === 'fail' || pr.headRefOid !== head) { console.error('merge failed'); process.exit(1); }
-  // queue：进了合并队列，PR 仍开着；queue-down 入队后 GitHub 暂时读不到。否则合并：合并提交落在 PR 核对时的目标分支提交上（squash、merge 的首父），测试另给的落点不覆盖。
-  if (process.env.GH_MERGE?.startsWith('queue')) Object.assign(pr, { mergeQueueEntry: { id: 'mqe-1', state: 'QUEUED', position: 1 } });
-  if (process.env.GH_MERGE === 'queue-down') writeFileSync(join(root, 'view-down'), '');
-  if (!process.env.GH_MERGE?.startsWith('queue')) {
-    const oid = ('m' + args[4]).repeat(40).slice(0, 40), parents = load('parents');
-    Object.assign(pr, { state: 'MERGED', mergeCommit: { oid } });
-    parents[oid] ??= pr.baseRefOid;
-    writeFileSync(join(root, 'parents.json'), JSON.stringify(parents));
-  }
-  writeFileSync(join(root, 'prs.json'), JSON.stringify(prs));
-  // queue-fail：入队已受理，但 gh 自己退出非零（如等待合并状态超时）。
-  process.exit(process.env.GH_MERGE === 'queue-fail' ? 1 : 0);
-}
-// gh run view --json 只认真 gh 支持的字段（gh run view --help 的 JSON FIELDS），按请求的字段返回。
-const RUN_FIELDS = 'attempt conclusion createdAt databaseId displayTitle event headBranch headSha jobs name number startedAt status updatedAt url workflowDatabaseId workflowName'.split(' ');
-if (args[0] === 'run' && args[1] === 'view') {
-  if (args.length !== 7 || args[3] !== '-R' || args[5] !== '--json') wrong();
-  const unknown = args[6].split(',').find(field => !RUN_FIELDS.includes(field));
-  if (unknown) { console.error('Unknown JSON field: "' + unknown + '"'); process.exit(1); }
-  const found = load('actions')[args[2] + '@' + args[4]]; if (!found) process.exit(1); console.log(JSON.stringify(pick(found, args[6].split(',')))); process.exit(0);
-}
-if (args[0] === 'api') {
-  if (args.length !== 6 || args[1] !== '--hostname' || !/^repos\/[^/]+\/[^/]+\/commits\/[0-9a-z]+$/.test(args[3]) || args[4] !== '--jq' || args[5] !== '.parents[0].sha') wrong();
-  const parent = load('parents')[args[3].split('/').at(-1)]; if (!parent) process.exit(1); console.log(parent); process.exit(0);
-}
-process.exit(2);`);
-  tool('npm', String.raw`
-const found = load('npm')[args.slice(1).join(' ')];
-if (!found) process.exit(1);
-console.log(found);`);
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE: root, CODA_ARTIFACTS: artifacts, RUNNER_TEMP: root, GITHUB_RUN_ID: RUN,
-    GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '跨仓需求', PR_QUERY };
-  writeFileSync(join(root, 'calls'), '');
-  // 照流程定义接线：sign-record 的 MEMBER 来自 sign-next，hook-done 的 MEMBER、HOOK 来自 hook-next 最近一次的输出。
-  const carried = {};
-  const wired = action => ({ 'sign-record': { MEMBER: carried['sign-next']?.member }, 'hook-done': { MEMBER: carried['hook-next']?.member, HOOK: carried['hook-next']?.hook } })[action] ?? {};
-  const run = (action, extra = {}, expected = 0) => {
-    write();
-    writeFileSync(env.GITHUB_OUTPUT, '');
-    const result = spawnSync(process.execPath, [script, action], { cwd: root, env: { ...env, ...wired(action), ...extra }, encoding: 'utf8' });
-    assert.equal(result.status, expected, `${action}: ${result.stderr}`);
-    Object.assign(files, { prs: read('prs'), parents: read('parents') });
-    const outputs = Object.fromEntries([...readFileSync(env.GITHUB_OUTPUT, 'utf8').matchAll(/(\w+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , value]) => [key, value]));
-    carried[action] = outputs;
-    // 照流程定义接线：hook-next 要同步本机托管克隆（sync）时，fast-forward-repo 答 localSync（默认 up-to-date）、sync-done 记下后再回到 hook-next；
-    // localSync 设为 null 时不代答，原样交给用例自己走 sync-local。
-    if (action === 'hook-next' && outputs.route === 'sync' && localSync) {
-      run('sync-done', { MEMBER: outputs.member, ...localSync });
-      return run('hook-next', extra, expected);
-    }
-    return { ...result, outputs };
-  };
-  let localSync = { RESULT: 'up-to-date' };
-  const answerSync = value => { localSync = value; };
-  const answer = (action, value, extra = {}) => run(action, { RESPONSE: JSON.stringify(value), ...extra }).outputs;
-  const ledger = () => JSON.parse(readFileSync(join(artifacts, 'deliver.json'), 'utf8'));
-  const calls = () => readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  // 一个成员：运行记录与开着的 PR。
-  const add = (memberReady, finishedAt) => { files.runs[memberReady.runId] = record(memberReady, finishedAt); files.prs[memberReady.pr.url] = prOf(memberReady); return memberReady; };
-  const discover = value => run('environment', { SNAPSHOT: JSON.stringify(value) });
-  const register = note => answer('register', { choice: 'register', note });
-  // 签署：按顺序给每个待签成员的 hook-joiners 结果（lists 按成员 ID），直到整理批准卡。
-  const sign = lists => {
-    for (;;) {
-      const next = run('sign-next').outputs;
-      if (next.route !== 'joiners') { assert.equal(next.route, 'card'); break; }
-      const id = ledger().members.find(m => m.ready.projectId === next.project && m.ready.head === next.commit).id;
-      run('sign-record', { LIST: JSON.stringify(lists[id] ?? []), DIGEST: DIGEST('1') });
-    }
-    return run('sign-card').outputs;
-  };
-  run('init', { TITLE: '跨仓需求', GOAL: '目标' });
-  return { root, artifacts, files, env, run, answer, ledger, calls, add, discover, register, sign, answerSync };
-}
 
 // —— 1. 环境发现与非环境降级 ——
 const VALID = [
@@ -242,14 +105,6 @@ test('环境发现：收集任务逐仓列出阻塞（含候选项目）、无�
   // 换了冻结环境不沿用台账。
   f.run('environment', { SNAPSHOT: JSON.stringify({ ...snapshot(), checkoutId: 'checkout-2' }) }, 1);
 });
-
-const NO_ENVIRONMENT = [{ executionId: 'e1', state: 'failed', error: '「读取环境改动」失败：运行所属的会话没有冻结的环境', called: [] }];
-const plainFixture = t => {
-  const f = fixture(t);
-  f.files.runs[RUN] = { id: RUN, local: true, project: 'p-coda', plugin: 'composer', workflow: 'deliver', state: 'running', spec: {}, status: {} };
-  f.files.history.discover = NO_ENVIRONMENT;
-  return f;
-};
 
 test('非环境会话降级为多仓收集：宿主明确说没有冻结环境才降级，仍只收 memberReady v1；没有成员时可结束为无待交付成员', t => {
   const f = plainFixture(t);
@@ -854,9 +709,6 @@ test('run-workflows 在真实 merge.oid 上带 expectedOptions；只给 develop 
   assert.match(summary, /preview-lane-reclaim：已运行/);
   assert.match(summary, /acknowledge-merged/);
 });
-
-// —— 7. 挂点失败：先落盘原始错误与子运行，再判 binding_conflict ——
-const BINDING = [{ executionId: 'e2', state: 'failed', error: '「合并后的流程」失败：项目 p-coda 在挂点 merged 的加入者已经变了（binding_conflict）', called: [] }];
 const CHILD_FAILED = [{ executionId: 'e2', state: 'failed', error: '「合并后的流程」失败：调用的流程没有成功：通知（失败：「部署」失败：项目 p-ops 在挂点 merged 的加入者已经变了（binding_conflict））', called: [{ run: 'child-9', workflow: 'notify', state: 'failed' }] }];
 const atNotify = t => {
   const { f } = approvedTwo(t, { hooks: { 'simple-1': [joiner('deploy', '部署'), joiner('notify', '通知')] } });
@@ -1206,8 +1058,10 @@ test('同仓两条 PR 分处两个阶段且开了设备验收：按当前阶段�
   const install = head => f.answer('preview', { choice: 'installed', note: `github.com/acme/coda ${head}` });
   assert.equal(install(sha('d')).route, 'preview', '下一阶段的 head 不是当前阶段的验收对象');
   assert.equal(install(sha('a')).route, 'device');
-  assert.deepEqual(f.ledger().members.map(m => m.acceptance?.head ?? null), [sha('a'), null]);
+  assert.deepEqual(f.ledger().members.map(m => m.acceptance?.head ?? null), [null, null], '给出结论前不算验收');
+  f.run('device-card');
   assert.equal(f.answer('device', { choice: 'yes' }).route, 'passed');
+  assert.deepEqual(f.ledger().members.map(m => m.acceptance?.head ?? null), [sha('a'), null]);
   assert.match(f.sign({}).body, new RegExp(`设备验收：验收了 ${sha('a')}`));
   f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' });
   f.run('merge');
@@ -1215,6 +1069,7 @@ test('同仓两条 PR 分处两个阶段且开了设备验收：按当前阶段�
   assert.equal(f.run('acceptance-heads').outputs.text, `github.com/acme/coda ${sha('d')}`);
   assert.equal(install(sha('a')).route, 'preview', '已合并的上一阶段 head 不算');
   assert.equal(install(sha('d')).route, 'device');
+  f.run('device-card');
   f.answer('device', { choice: 'yes' });
   assert.equal(f.ledger().members[1].acceptance.stage, f.ledger().stages[1].id);
   assert.match(f.sign({}).body, new RegExp(`第 2/2 阶段[\\s\\S]*设备验收：验收了 ${sha('d')}`));
@@ -1664,7 +1519,10 @@ test('依赖发布的约束跟着下游成员直到它合并：首次重新登�
   // 用 head2 再登记、设备验收退回收集：约束仍在，旧 head 照样不收。
   f.add(ready(down.runId, { head: sha('9'), attempt: 2 }), '2999-01-01T00:00:00.000Z');
   coda(sha('9'));
-  assert.equal(f.register(down.runId).route, 'sign');
+  assert.equal(f.answer('register', { choice: 'register', note: down.runId }, { DEVICES: 'true' }).route, 'acceptance');
+  f.run('acceptance-heads');
+  assert.equal(f.answer('preview', { choice: 'installed', note: `github.com/acme/coda ${sha('9')}` }).route, 'device');
+  f.run('device-card');
   assert.equal(f.answer('device', { choice: 'no', note: '闪退' }).route, 'collect');
   guarded();
   f.add(ready(down.runId, { head: sha('a'), attempt: 7 }), '2999-01-01T00:00:00.000Z');
