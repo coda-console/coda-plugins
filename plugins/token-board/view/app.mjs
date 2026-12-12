@@ -8,21 +8,22 @@
 import { DIMENSIONS, DRILL_ORDER, dimensionLabel, queryCube, removeFilter, sliceFacts, totals } from '../lib/cube.mjs';
 import { summarize } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
-import { cleanText, rangeWindow } from '../lib/usage.mjs';
+import { cleanText } from '../lib/usage.mjs';
+import { RANGES, canShiftForward, midnight, relative, resolveWindow, shiftWindow } from '../lib/time-window.mjs';
 import { accordName, loadAccordName } from './accord-name.mjs';
 import { shortModel } from './model-name.mjs';
 
 const coda = window.coda;
 const root = document.getElementById('root');
 const KIND = 'token-board/usage@1';
-const RANGES = [{ id: 'today', label: '今天' }, { id: '7d', label: '近 7 天' }, { id: '30d', label: '近 30 天' }];
+const labels = { '6h': '近 6 小时', '24h': '近 24 小时', today: '今天', yesterday: '昨天', '7d': '近 7 天', week: '本周', '30d': '近 30 天', month: '本月' };
 const BOARDS = [{ id: 'usage', label: '消耗' }, { id: 'charity', label: '慈善' }, { id: 'begging', label: '乞讨' }];
 const PARTS = [['input', '输入'], ['output', '输出'], ['cacheRead', '缓存读'], ['cacheWrite', '缓存写']];
 const TOP_MODELS = 5;
 // 空间里还没升级的旧机关了分享、撤回没做完又不是出错时，等的是什么（页脚继续兼容显示）。
 const UNFINISHED = { needs_cert: '等代签证书续签', queued: '已排队，等好友网关处理', no_identity: '这台还没有好友身份', paused: '好友插件暂停了发布' };
 
-let range = 'today';
+let selection = relative('today'), picker, now, from, to;
 let ready = false, queued = false, loadError = null;
 let states = [], showAll = false, openError = null, prices = {}, highlight = null;
 let board = 'usage', lending = null, begging = null, friendTitles = new Map();   // 当前榜单；这个时间窗的借用（lib/lending.mjs 的 summarizeLending）、乞讨榜与好友的展示名
@@ -49,7 +50,6 @@ function tokens(n) {
   return String(n);
 }
 const count = n => Number(n).toLocaleString('zh-CN');
-const rangeLabel = () => RANGES.find(r => r.id === range).label;
 const pad = n => String(n).padStart(2, '0');
 // 金额：≥ $1000 整数加千分位，≥ $100 整数，≥ $0.01 两位小数，大于 0 不足 $0.01 写 <$0.01。
 function money(n) {
@@ -79,22 +79,115 @@ Promise.resolve(coda.watch(KIND, ({ type, entry }) => {
 // 昵称的统一样式（曜金、铂银、寒霜尾号）异步接入，到了就重画一次；旧版客户端没有这个模块时照旧显示普通文字。
 loadAccordName(changed);
 // 跨过午夜后「今天」要跟着变：按当前时刻重算窗口，不读任何东西。
-setInterval(changed, 60_000);
+setInterval(() => { if (selection.kind === 'relative') changed(); }, 60_000);
 
-// ——— 顶栏与工具栏 ———
-try { coda.header({ text: null, segments: { items: RANGES, selected: range } })?.catch?.(() => {}); } catch {}
-coda.on?.('header', ({ id }) => {
-  if (!RANGES.some(r => r.id === id)) return;
-  range = id; showAll = false;
-  if (ready) refresh();
-});
+// ——— 时间条与选择弹层 ———
+const dateValue = at => {
+  const d = new Date(at);
+  return `${String(d.getFullYear()).padStart(4, '0')}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+const monthDay = (at, year = false) => {
+  const d = new Date(at);
+  return `${year ? d.getFullYear() + '/' : ''}${d.getMonth() + 1}/${d.getDate()}`;
+};
+function rangeLabel() {
+  if (selection.kind === 'relative') return labels[selection.range];
+  const precise = from !== midnight(from) || to !== midnight(to);
+  const end = precise ? to : to - 1;
+  const year = new Date(from).getFullYear() !== new Date(end).getFullYear();
+  const same = midnight(from) === midnight(end);
+  const start = monthDay(from, year);
+  if (!precise) return same ? start : `${start} – ${monthDay(end, year)}`;
+  return `${start} ${clock(from)} – ${same ? '' : monthDay(end, year) + ' '}${clock(end)}`;
+}
+
+function syncHeader() {
+  try { coda.header({ text: rangeLabel() })?.catch?.(() => {}); } catch {}
+}
+syncHeader();
+function select(next) {
+  selection = next;
+  showAll = false;
+  refresh();
+  syncHeader();
+}
+function timeBar() {
+  const shift = dir => select(shiftWindow(selection, dir, Date.now()));
+  return h('div', { class: 'time-bar num' },
+    h('button', { 'aria-label': '上一时间段', onclick: () => shift(-1) }, '‹'),
+    h('button', { class: 'range-label truncate', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: openPicker }, rangeLabel(), ' ▾'),
+    h('button', { 'aria-label': '下一时间段', disabled: !canShiftForward(selection, now), onclick: () => shift(1) }, '›'));
+}
+
+function coverageText() {
+  const { earliestDayStart, earliestCurveStart } = summary.coverage;
+  const start = Math.min(earliestDayStart ?? Infinity, earliestCurveStart ?? Infinity);
+  if (!Number.isFinite(start)) return '当前目录暂无用量记录';
+  const precision = earliestCurveStart === null ? '仅有 UTC 日汇总' : '近 48 小时按 30 分钟，更早按 UTC 日汇总';
+  return `当前目录最早从 ${monthDay(start)} 开始 · ${precision}`;
+}
+function closePicker(next) {
+  picker = null;
+  coda.scroll?.(true);
+  if (next) select(next);
+  else render();
+  document.querySelector('[aria-haspopup="dialog"]').focus();
+}
+addEventListener('keydown', event => { if (picker && event.key === 'Escape') closePicker(); });
+
+function openPicker({ currentTarget }) {
+  currentTarget.setAttribute('aria-expanded', 'true');
+  document.querySelector('[class="page"]').inert = true;
+  coda.scroll?.(false);
+  const error = h('div', { class: 'warn', role: 'alert' });
+  const fields = h('div', { class: 'range-fields' });
+  const modes = h('div', { class: 'choices' });
+  let precise, start, end;
+  function edit(timed) {
+    if (timed === precise) return;
+    precise = timed;
+    const input = at => {
+      const node = h('input', { type: timed ? 'datetime-local' : 'date', oninput: () => { error.textContent = ''; } });
+      node.value = dateValue(at) + (timed ? 'T' + clock(at) : '');
+      return node;
+    };
+    start = input(from);
+    end = input(timed ? to : to - 1);
+    modes.replaceChildren(choice('按日期', !timed, () => edit(false)), choice('精确到时分', timed, () => edit(true)));
+    fields.replaceChildren(h('label', {}, '开始', start), h('label', {}, timed ? '结束' : '结束（含当天）', end));
+    error.textContent = '';
+  }
+  edit(false);
+  function apply() {
+    const parse = value => new Date(precise ? value : value + 'T00:00').getTime();
+    const a = parse(start.value), b = precise ? parse(end.value) : midnight(parse(end.value), 1);
+    const current = Date.now();
+    if (!Number.isFinite(a) || !Number.isFinite(b)) error.textContent = '请填写开始和结束时间';
+    else if (a > current) error.textContent = '开始时间不能晚于当前时刻';
+    else if (a >= b) error.textContent = '开始时间必须早于结束时间';
+    else if (b > current + 1) error.textContent = precise ? '结束时间不能晚于当前时刻' : '结束日尚未过完，请选择已结束的日期或精确到时分';
+    else closePicker({ kind: 'absolute', unit: 'custom', from: a, to: b });
+  }
+  const cancel = h('button', { onclick: () => closePicker() }, '取消');
+  const presets = RANGES.map(key => choice(labels[key], selection.range === key, () => closePicker(relative(key))));
+  picker = h('div', { class: 'scrim', onclick: event => { if (event.target === picker) closePicker(); } },
+    h('div', { class: 'range-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': '选择时间范围' },
+      h('strong', {}, '快捷范围'), h('div', { class: 'presets' }, presets),
+      h('div', { class: 'tools' }, h('strong', {}, '自定义范围'), modes), fields, error,
+      h('div', { class: 'secondary' }, coverageText()),
+      h('div', { class: 'range-actions' }, cancel, h('button', { class: 'apply', onclick: apply }, '应用'))));
+  root.append(picker);
+  presets[Math.max(0, RANGES.indexOf(selection.range))].focus();
+}
+
 // 仅在目录、时钟或时间窗变化时重新聚合。切换维度和高亮复用本次快照。
 let summary;
 function refresh() {
-  const { from, to } = rangeWindow(range, Date.now());
+  now = Date.now();
+  ({ from, to } = resolveWindow(selection, now));
   const all = [...records.values()];
   prices = mergePrices(all.filter(entry => entry.spec?.record === 'prices').map(entry => entry.spec));
-  summary = summarize(all, { from, to, prices, range });
+  summary = summarize(all, { from, to, prices, now, range: selection.range ?? selection.unit });
   states = summary.states;
   lending = summary.lending;
   begging = summary.begging;
@@ -106,9 +199,10 @@ function refresh() {
 }
 
 function render() {
+  if (picker) return;   // 目录刷新时保留正在编辑的表单，关闭后展示最新快照。
   const machines = summary.mine.machines;
   const sections = board === 'usage' ? exploration(summary) : [lendMine(summary[board].mine, machines), lendBoard(summary[board])];
-  root.replaceChildren(h('div', { class: 'page' }, [boardSwitch(), ...sections, bottom()]));
+  root.replaceChildren(h('div', { class: 'page' }, [h('div', { class: 'toolbar' }, timeBar(), boardSwitch()), ...sections, bottom()]));
 }
 
 // 三榜切换：和顶栏的时间窗是两件事，放在页面最上面，三段平分一行，窄屏也不折；切榜清掉展开的「展开全部」与突出的线。
@@ -160,18 +254,15 @@ function exploration({ cube, board: ranking, mine }) {
   const personData = person === 'me' ? mine : ranking.entries.find(e => e.author === person);
   const total = q.summary, empty = !total.totalTokens && !total.turns;
   const title = ({ dim, value }) => dim === 'person' && member.self && own.length === 1 ? '我' : labelOf(dim, value, dimensionLabel(cube, dim, value));
+  const myKey = states.find(state => state.owner === coda.machine?.id)?.author ?? own[0]?.[0];
+  const action = filters.length ? h('button', { class: 'act', onclick: () => navigate([], 'person') }, '重置')
+    : myKey ? h('button', { class: 'act', onclick: () => navigate([{ dim: 'person', value: myKey }], 'model') }, '我的模型 ›') : null;
   const crumbs = h('div', { class: 'crumbs' }, '全部', filters.map(f => h('button', { class: 'crumb', onclick: () => {
     const next = removeFilter(cube, filters, f.dim, groupBy);
     navigate(next.filters, next.groupBy);
-  } }, `› ${DIMENSIONS[f.dim].label}: ${title(f)} ×`)), h('span', { class: 'spacer' }), h('button', { class: 'act', onclick: () => navigate([], 'person') }, '重置'));
-  const myKey = states.find(state => state.owner === coda.machine?.id)?.author ?? own[0]?.[0];
-  const shortcut = !filters.length && myKey ? h('button', { class: 'act', onclick: () => navigate([{ dim: 'person', value: myKey }], 'model') }, '我的模型 ›') : null;
-  const sub = [metric !== 'tokens' && `${tokens(total.totalTokens)} Token`, metric !== 'cost' && `${approx(total.cost)} 按 API 价`, metric !== 'turns' && `${count(total.turns)} 个回合`].filter(Boolean);
-  const card = h('section', {}, crumbs, empty ? h('p', { class: 'empty' }, `${rangeLabel()}没有用量`) : h('div', { class: 'card' },
-    h('h2', {}, filters.map(title).join(' › ') || '全部', shortcut),
-    h('div', { class: 'big num' }, metric === 'cost' ? worthOf(total) : format(metric === 'tokens' ? total.totalTokens : total.turns),
-      h('small', {}, metric === 'cost' ? 'API 估价' : metrics[metric])),
-    h('div', { class: 'sub' }, sub.join(' · ')), stack(total), legend(total), unpriced(total)),
+  } }, `› ${DIMENSIONS[f.dim].label}: ${title(f)} ×`)), h('span', { class: 'spacer' }), action);
+  const header = h('section', {}, crumbs,
+    empty ? h('p', { class: 'empty' }, `${rangeLabel()}没有用量`) : null,
     lending.incomplete ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
   const dimensions = h('div', { class: 'choices dims' }, DRILL_ORDER.filter(dim => q.availableDims[dim]).map(dim =>
     choice('按' + DIMENSIONS[dim].label, dim === groupBy, () => navigate(filters, dim))));
@@ -186,15 +277,17 @@ function exploration({ cube, board: ranking, mine }) {
   });
   const plot = empty ? null : h('section', {}, h('h2', {}, rangeLabel() + modes[mode]), h('div', { class: 'card trend' }, dimensions,
     h('div', { class: 'tools' }, controls(modes, mode, key => mode = key), controls(metrics, metric, key => metric = key)),
-    q.metricUnsupported ? h('p', { class: 'empty' }, '回合不支持按 Token 构成拆分') : trendPlot(q.starts, lines),
-    !q.metricUnsupported && h('div', { class: 'chips' }, lines.map(line => choice([dot(line.color), line.name], highlight === line.key, () => light(line.key))))));
+    summary.dayOnly && h('div', { class: 'secondary' }, '超过 48 小时仅保留按 UTC 日汇总'),
+    q.metricUnsupported ? h('p', { class: 'empty' }, `回合不支持按 Token 构成拆分，共 ${count(total.turns)} 个回合`) : trendPlot(q.starts, lines),
+    !q.metricUnsupported && h('div', { class: 'chips' }, lines.map(line => choice([dot(line.color), line.name], highlight === line.key, () => light(line.key)))),
+    unpriced(total)));
 
   const detail = usageDetail(cube, mine, personData, person, model);
   const local = !filters.length && groupBy === 'person' && (mine.models.length || borrowedOnly(mine.models, 'local').length)
     ? h('section', {}, mineTitle(mine.machines.map(shown), '本机明细'), modelList(mine.models, mine.totalTokens, 'local', showAll ? Infinity : TOP_MODELS)) : null;
   const noPeers = !ranking.friends && !ranking.entries.some(e => !e.self || e.apps?.length);
   const list = q.rows.length || ranking.unshared ? usageList(q, lines, ranking, noPeers) : null;
-  return [card, plot, list, detail, local, noPeers ? noFriends('好友榜') : null];
+  return [header, plot, list, detail, local, noPeers ? noFriends('好友榜') : null];
 }
 
 function usageList(q, lines, ranking, noPeers) {
@@ -262,17 +355,23 @@ function niceTicks(max) {
   const raw = limit / 4, pow = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 2.5, 5, 10].map(k => k * pow).find(v => v >= raw);
   return Array.from({ length: Math.ceil(limit / step) + 1 }, (_, i) => i * step);
 }
-const monthDay = at => { const d = new Date(at); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const W = 360, H = 200, LEFT = 40, RIGHT = 14, TOP = 10, BOTTOM = 24;
 function trendPlot(starts, lines) {
-  const today = range === 'today', last = starts.length - 1;
+  const today = selection.range === 'today', last = starts.length - 1;
   // 今天的横轴是当地零点到当地次日零点（夏令时切换日是 23 或 25 小时）；折线、游标、钟点刻度都按它算位置。
   const first = new Date(starts[0]), clockAt = hour => new Date(first.getFullYear(), first.getMonth(), first.getDate(), hour).getTime(), span = clockAt(24) - starts[0];
-  const frac = starts.map((start, i) => (today ? (start - starts[0]) / span : i / last));   // 每个桶在横轴上的位置（0～1）
+  const frac = starts.map((start, i) => (last === 0 ? 0.5 : today ? (start - starts[0]) / span : i / last));   // 每个桶在横轴上的位置（0～1）
   const bases = starts.map(() => 0);
   const ticks = niceTicks(Math.max(...(mode === 'cum' ? lines.map(line => line.cum.at(-1)) : starts.map((_, i) => lines.reduce((sum, l) => sum + l.inc[i], 0)))));
   const x = f => LEFT + f * (W - LEFT - RIGHT), y = v => TOP + (1 - v / ticks.at(-1)) * (H - TOP - BOTTOM);
-  const labels = today ? [0, 6, 12, 18, 24].map(hour => [(clockAt(hour) - starts[0]) / span, String(hour)]) : [[0, monthDay(starts[0])], [frac[last >> 1], monthDay(starts[last >> 1])], [1, '今天']];
+  const crossDay = midnight(from) !== midnight(to - 1);
+  const crossYear = first.getFullYear() !== new Date(to - 1).getFullYear();
+  const time = at => {
+    if (summary.granularity === 'slot') return (crossDay ? monthDay(at) + ' ' : '') + clock(at);
+    return !crossYear && midnight(at) === midnight(now) ? '今天' : monthDay(at, crossYear);
+  };
+  const labels = today ? [0, 6, 12, 18, 24].map(hour => [(clockAt(hour) - starts[0]) / span, String(hour)])
+    : [...new Set([0, last >> 1, last])].map(i => [frac[i], time(starts[i])]);
   const order = mode === 'cum' ? [...lines.filter(l => !l.self), ...lines.filter(l => l.self)]
     : [...lines.filter(l => l.key === highlight), ...lines.filter(l => l.key !== highlight)];
   const drawn = order.map(line => {
@@ -301,15 +400,15 @@ function trendPlot(starts, lines) {
     const box = svg.getBoundingClientRect(), at = (((event.clientX - box.left) / box.width) * W - LEFT) / (W - LEFT - RIGHT);
     const i = frac.reduce((best, f, j) => (Math.abs(f - at) < Math.abs(frac[best] - at) ? j : best), 0);
     cursor.setAttribute('x1', x(frac[i]).toFixed(1)); cursor.setAttribute('x2', x(frac[i]).toFixed(1)); cursor.style.display = '';
-    tip.replaceChildren(h('div', { class: 'tip-time secondary num' }, today ? clock(starts[i]) : monthDay(starts[i])),
+    tip.replaceChildren(h('div', { class: 'tip-time secondary num' }, time(starts[i])),
       ...lines.map(line => [line, line[mode][i]]).sort((a, b) => b[1] - a[1]).map(([line, v]) => h('div', { class: 'tip-row' }, dot(line.color), h('span', { class: 'truncate' }, accordName({ author: line.author, title: line.name })), h('b', { class: 'num' }, format(v)))),
       h('div', { class: 'tip-sum num' }, '小计 ', format(lines.reduce((sum, l) => sum + l[mode][i], 0))));
     tip.style.left = `${(x(frac[i]) / W) * 100}%`; tip.style.transform = at > 0.5 ? 'translateX(calc(-100% - 8px))' : 'translateX(8px)'; tip.style.display = '';
   };
   const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', role: 'img', 'aria-label': `${rangeLabel()}${modes[mode]} ${metrics[metric]}`, onpointerdown: show, onpointermove: show, onpointerup: hide, onpointercancel: hide, onpointerleave: hide },
     ticks.map(v => s('line', { class: 'grid', x1: LEFT, x2: W - RIGHT, y1: y(v).toFixed(1), y2: y(v).toFixed(1) })),
-    ticks.map(v => s('text', { class: 'ylabel', x: LEFT - 6, y: (y(v) + 3.5).toFixed(1), 'text-anchor': 'end' }, metric === 'cost' ? Number(v.toPrecision(3)).toString() : tokens(v))),
-    labels.map(([f, text], i) => s('text', { class: 'xlabel', x: x(f).toFixed(1), y: H - 6, 'text-anchor': i === 0 ? 'start' : i === labels.length - 1 ? 'end' : 'middle' }, text)),
+    ticks.map(v => s('text', { class: 'ylabel', x: LEFT - 6, y: (y(v) + 3.5).toFixed(1), 'text-anchor': 'end' }, metric === 'cost' ? '$' + Number(v.toPrecision(3)) : tokens(v))),
+    labels.map(([f, text], i) => s('text', { class: 'xlabel', x: x(f).toFixed(1), y: H - 6, 'text-anchor': labels.length === 1 ? 'middle' : i === 0 ? 'start' : i === labels.length - 1 ? 'end' : 'middle' }, text)),
     drawn, cursor);
   svg.style.touchAction = 'pan-y';   // 竖着滑仍然滚动页面，横着拖才是看数
   return h('div', { class: 'plot' }, svg, tip);

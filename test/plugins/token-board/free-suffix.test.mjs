@@ -68,7 +68,7 @@ const PRICED = { 'x-free': [3, 0, 0, 0], x: [9, 0, 0, 0] }, ONLY_X = { x: [9, 0,
 
 test('双后缀 x-free-free：直连与经 Magpie 的消耗榜、本机借用与同步记录、用到的型号、价格记录、合并后的价格键与计价全部一致为 x-free', () => {
   // 消耗榜：直连与经 Magpie（p/x-free-free 的映射是剥一次的 x-free）。
-  const mapped = markSame([row('p/x-free-free')], sameNames({ ids: ['p/x-free-free'] }), [SERVICE]);
+  const mapped = markSame([row('p/x-free-free', { start: DAY + 3 * HOUR })], sameNames({ ids: ['p/x-free-free'] }), [SERVICE]);
   assert.equal(mapped[0].same, 'x-free');
   assert.deepEqual(keys(tallyOf([{ ...row('x-free-free'), service: null, api: null, same: null }])), ['x-free']);
   assert.deepEqual(finalKeys({ ids: ['p/x-free-free'], asked: 'p/x-free-free' }), ['x-free']);

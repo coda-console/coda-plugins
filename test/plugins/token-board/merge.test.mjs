@@ -360,6 +360,25 @@ const ramp = (size, points) => { const at = new Map(points); let sum = 0; return
 const LATE = DAY + 10 * HOUR + 35 * 60_000, CURVE_AT = DAY + 10 * HOUR + 29 * 60_000;   // 现在 10:35；曲线是 10:29 生成的，到 10:30 为止
 const nightly = bucket(DAY + 2 * HOUR, 100), morning = bucket(DAY + 10 * HOUR + 5 * 60_000, 50), unsynced = bucket(DAY + 10 * HOUR + 32 * 60_000, 7);
 
+test('趋势·近 6 小时跨整点时本人和好友都沿用曲线，不带入窗口前的日归档用量', () => {
+  const end = DAY + 15 * HOUR;
+  const rows = input => [bucket(DAY + HOUR, 100_000), bucket(end - HOUR, input)];
+  const [day, curve] = usageOf(X, { author: A, sourceId: 'x', buckets: rows(30), now: end - 1 });
+  const entries = [stateOf(X, { author: A, friends: [B] }), day, curve,
+    mirrorDay(Y, B, 'phone', rows(70)), mirrorToday(Y, B, 'phone', rows(70), 1, end - 1)];
+  for (const now of [end - 60_000, end + 60_000]) {
+    const summary = trendIn('UTC', '6h', now, entries);
+    assert.equal(summary.mine.totalTokens, 30);
+    for (const [author, total] of [[A, 30], [B, 70]]) {
+      assert.equal(summary.board.entries.find(entry => entry.author === author).totalTokens, total);
+      assert.equal(lineOf(summary, author).at(-1), total);
+    }
+  }
+  const now = end + 60_000;
+  assert.equal(trendIn('UTC', '6h', now, [day]).mine.totalTokens, 0, '仅有当日归档，短窗跨过 UTC 正午也不足半日');
+  assert.equal(summarize([day, curve], { from: DAY + 2 * HOUR, to: now + 1 }).mine.totalTokens, 30, '超过半日但曲线已覆盖起点，仍只取槽位');
+});
+
 test('趋势·曲线没盖到现在：曲线里的槽照槽起点记，归档多出的部分补在曲线结束（10:30）那一桶，终点等于合计', () => {
   const entries = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [nightly, morning, unsynced]), mirrorToday(Y, B, 'phone', [nightly, morning], 1, CURVE_AT)];
   const summary = trendIn('UTC', 'today', LATE, entries);
@@ -771,4 +790,35 @@ test('三榜·本机 lending 明细里没确认出是哪位好友的行（好友
   assert.deepEqual([...summary.titles.keys()].sort(), [A, B].sort());
   // 全是认得出的好友：仍是 full。
   assert.equal(modelOf(summarize([stateOf(X, { author: A, friends: [B] }), lendingOf(X, lending([mine(2, 1, 30)]))], WINDOW).begging.mine).peerDetail, 'full');
+});
+
+test('覆盖边界跨来源、跨窗口，撤回和已退休来源不计，48 小时以内与曲线相交才保留细桶', () => {
+  const early = DAY - 10 * DAYS;
+  const entries = [stateOf(X, { author: A, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY, 5)], legacy: ['retired'] }),
+    mirrorToday(X, A, 'retired', [], 1, early), mirrorDay(X, B, 'b', [bucket(early, 2)]),
+    mirrorToday(X, B, 'b', [], 1, NOW - HOUR), mirrorToday(Y, B, 'gone', [], 1, early),
+    mirrorOf(X, { author: B, kind: 'coda/token-today', id: 'gone', version: 2, body: {} })];
+  const first = NOW - HOUR + SLOT_MS - 2 * DAYS;
+  const read = (to, span, data = entries) => summarize(data, { from: to - span, to, range: 'custom', now: NOW });
+  assert.deepEqual(read(NOW, HOUR).coverage, { earliestDayStart: early, earliestCurveStart: first, latestCurveEnd: NOW + SLOT_MS });
+  assert.equal(read(first, HOUR).dayOnly, true);
+  assert.equal(read(first + 1, HOUR).granularity, 'slot');
+  assert.equal(read(NOW, 48 * HOUR).trend.starts.length, 96);
+  assert.equal(read(NOW, 48 * HOUR + 1).granularity, 'day');
+  assert.equal(read(NOW, 48 * HOUR + 1).dayOnly, false);
+  const empty = read(first, HOUR, []);
+  assert.deepEqual(empty.coverage, { earliestDayStart: null, earliestCurveStart: null, latestCurveEnd: null });
+  assert.equal(empty.granularity, 'slot');
+});
+
+test('进行中的 UTC 日早晨仍计入当天归档，结束后右界未过中点则排除', () => {
+  const entries = [stateOf(X, { author: A }), usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY, 99)] })[0]];
+  for (const range of ['today', '6h', '24h']) {
+    const result = summarize(entries, { ...WINDOW, range, now: NOW });
+    assert.equal(result.mine.input, 99);
+    assert.equal(result.granularity, 'slot');
+  }
+  assert.equal(summarize(entries, WINDOW).mine.input, 99);
+  assert.equal(summarize(entries, { ...WINDOW, now: DAY + DAYS }).mine.input, 0);
 });
