@@ -1,3 +1,4 @@
+import { runtimeMetadata } from './runtime-metadata.mjs';
 // 转借（借入的 Agent 再发红包给好友，任意多跳 A→B→C→D）：本机把借入的上游目标发布成一条中转 coda/agent-runtime@1
 // （spec.transit.upstreamTarget，没有 nativeAgent），由 Core 托管分段中转；好友插件只回答这三样：
 // - transit-route：Core 首次为下游参与者建上游链时问，答本机借入上游目标的参与者绑定 `{ route }`（经本机好友网关）；
@@ -37,7 +38,7 @@ export function lineageDenial(lineage, tags) {
  */
 export function transitSpec(runtime, { expiresAt, lineage, tiers }) {
   const { agent, title, models, defaultModel, efforts, isolated } = runtime.spec;
-  return { plugin: PLUGINS[agent], agent, title, friendMcp: true, isolatedOnly: true, delegatedRuntime: true, grantKind: 'packet', packetExpiresAt: expiresAt, lineage,
+  return { ...runtimeMetadata(runtime.spec), plugin: PLUGINS[agent], agent, title, friendMcp: true, isolatedOnly: true, delegatedRuntime: true, grantKind: 'packet', packetExpiresAt: expiresAt, lineage,
     isolatedRuntime: { v: 1, target: runtime.id, agent, title, models, defaultModel, efforts, isolated, ...(tiers ? { tiers } : {}) } };
 }
 
@@ -81,8 +82,19 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
 
   const specOf = target => {
     const { agent, title, models, defaultModel, efforts } = target.catalog;
-    return { agent, title, models, defaultModel, efforts, isolated: true, platform, transit: { upstreamTarget: target.targetId } };
+    return { ...runtimeMetadata(target.catalog), settlementOwner: 'friends', agent, title, models, defaultModel, efforts, isolated: true, platform, transit: { upstreamTarget: target.targetId } };
   };
+
+  async function putRuntime(target) {
+    const resource = { kind: RUNTIME, key: transitKey(target.targetId) };
+    const complete = specOf(target);
+    const { capabilities, readiness, ...settled } = complete;
+    const { settlementOwner, ...base } = settled;
+    for (const spec of [complete, settled, base]) {
+      try { return await coda.put(resource, { spec }); }
+      catch (error) { if (error?.code !== 'invalid_input' || spec === base) throw error; }
+    }
+  }
 
   /** 发转发红包前：核对上游目标、防环与上游可用，不写任何东西。给借入目标（网关 targets() 的一项）。 */
   async function check(id) {
@@ -105,7 +117,7 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
 
   /** 发包的校验与签名都过了：在这个上游的队列里发布（或刷新）它的中转运行时，再交给 `persist(记录 ID)` 落盘，给回它的结果。 */
   function publish(target, persist) {
-    return serial(target.targetId, async () => persist((await coda.put({ kind: RUNTIME, key: transitKey(target.targetId) }, { spec: specOf(target) })).id));
+    return serial(target.targetId, async () => persist((await putRuntime(target)).id));
   }
 
   // 在队列里按最新的正本删：`keep(rows)` 说还有引用就不删。
@@ -161,7 +173,7 @@ export function createTransitRuntimes(coda, { store, gateway, quota, lending, pl
         const target = upstreamOf(sourceId);
         if (!live) await reclaim(sourceId, rows => rows.some(one => one.sourceId === sourceId && one.live));
         else if (target?.catalog && !(target.lineage && lineageDenial(target.lineage, tags ??= await lending.spaceTags()))
-          && !isDeepStrictEqual((await held(transitRuntimeId))?.spec, specOf(target))) await coda.put({ kind: RUNTIME, key: transitKey(sourceId) }, { spec: specOf(target) });
+          && !isDeepStrictEqual((await held(transitRuntimeId))?.spec, specOf(target))) await putRuntime(target);
       } catch (error) { onError(error); }
     }
     try {

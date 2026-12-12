@@ -16,6 +16,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
 import { accountHash, localQuotaId, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
+import { privateLayout, refreshTools } from './private.mjs';
+import { workspaceOffered } from './workspace.mjs';
 import { sdkEnvironment } from './auth.mjs';
 import { sessionShell } from './session-shell.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
@@ -120,6 +122,8 @@ function seal(launch) {
   for (const name of Object.keys(launch.env)) {
     if (name.startsWith('CODA_') || name === 'CLAUDE_CODE_SHELL') delete launch.env[name];
   }
+  // A saved prompt snapshot can replay a stale schema for a still-present tool.
+  launch.env.CLAUDE_CODE_HOST_PROMPT_SUPERSEDES_RECORD = '1';
   launch.env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
   Object.assign(launch, { tools: [], settingSources: [], extraArgs: { ...launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null } });
   delete launch.additionalDirectories;
@@ -138,7 +142,7 @@ export const retryBudget = (env, fallback) => {
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
   // told of the main thread's cache, and of its wakeups' times, is read by.
-  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed }) {
+  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed, layout }) {
     Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded });
     this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Map();
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
@@ -149,6 +153,7 @@ export class ClaudeSession {
     // The models the turn's main thread said it ran on (its init, its own messages; never a subagent's), for that usage.
     this.turnModels = new Set();
     // The model services chosen in Coda (providers.mjs), and the service's model the query runs on: null on Claude's own.
+    this.layout = layout;
     this.borrowed = borrowed;
     // Packaged by the host (`CODA_AGENT_POLICY`, policy.mjs): its tools are only the MCP servers it gives at open.
     this.packaged = agentPolicy(env, !!borrowed) === 'packaged';
@@ -175,6 +180,7 @@ export class ClaudeSession {
   connect(stream) {
     this.connection = agent({ name: 'coda-claude' })
       .onRequest('initialize', params => params ?? {}, ({ params }) => {
+        this.offered = params._meta?.coda?.friendMcpNames;
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
           agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {} } } },
@@ -220,7 +226,7 @@ export class ClaudeSession {
   mcpServersForBorrowing() {
     const { server, names } = this.borrowed;
     if (!server) return {};
-    return { controller: { ...server, timeout: MCP_TOOL_TIMEOUT_MS },
+    return { ...(this.borrowed.root ? { controller: { ...server, timeout: MCP_TOOL_TIMEOUT_MS } } : {}),
       ...Object.fromEntries(names.map(name => [name, { type: 'http', url: server.url + '/' + name, timeout: MCP_TOOL_TIMEOUT_MS }])) };
   }
 
@@ -229,15 +235,28 @@ export class ClaudeSession {
     const instructions = sessionInstructions(systemPrompt);
     this.phase = 'starting';
     try {
-      const dir = await realpath(this.borrowed?.directory ?? cwd);
+      if (this.borrowed || this.packaged) this.layout ??= await privateLayout(this.env, this.borrowed?.directory);
+      const dir = this.layout?.cwd ?? await realpath(cwd);
       if (!(await stat(dir)).isDirectory()) throw failure('cwd 不是目录', -32602);
+      if (resume && this.layout) await refreshTools(this.layout, resume);
       if (resume && !await this.sdk.getSessionInfo(resume, { dir })) throw failure('原生 Claude 会话不存在', -32002);
-      const environment = this.borrowed ? { ...this.env } : await this.environment(this.env);
+      const environment = await this.environment(this.env);
       if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       this.sessionId = resume ?? randomUUID(); this.cwd = dir;
       const shell = this.borrowed || this.packaged ? null : sessionShell(this.env, dir);
       // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
-      if (this.borrowed) this.borrowed.names = _meta?.coda?.friendMcpNames ?? [];
+      if (this.borrowed) {
+        const offered = _meta?.coda?.friendMcpNames ?? this.offered;
+        this.borrowed.names = Array.isArray(offered) ? offered.filter(name => typeof name === 'string'
+          && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['controller', 'workspace'].includes(name)).slice(0, 32) : [];
+        this.borrowed.root = !!this.borrowed.server && (!Array.isArray(offered) || offered.includes('workspace'));
+        if (this.borrowed.probeRoot && !Array.isArray(offered) && !_meta?.coda?.probe) {
+          const timeout = AbortSignal.timeout(retryBudget(this.env, 10_000));
+          const signal = this.borrowed.isolated?.signal;
+          try { this.borrowed.root = await workspaceOffered(this.borrowed.server.url, signal ? AbortSignal.any([signal, timeout]) : timeout); }
+          catch { throw new RequestError(-32603, UNREADY, { code: 'service_unavailable', effects: 'none' }); }
+        }
+      }
       const servers = this.borrowed ? this.mcpServersForBorrowing() : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
       // The tool names Claude Code gives these servers' tools (its names for the servers keep letters, digits, `_` and `-`).
@@ -258,13 +277,13 @@ export class ClaudeSession {
         settings: { crossSessionInbound: 'refuse' },
         includePartialMessages: true, forwardSubagentText: true, cwd: dir,
         // A packaged session always has its own list, empty or not, so that Claude Code never looks for another.
-        ...(Object.keys(servers).length || this.packaged ? { extraArgs: { 'mcp-config': this.mcpConfig({ mcpServers: servers }) } } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
+        ...(Object.keys(servers).length || this.packaged || this.borrowed ? { extraArgs: { 'mcp-config': this.mcpConfig({ mcpServers: servers }) } } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
         // Identify Coda even when a parent supplied an SDK label (anthropics/claude-code#97074).
         // Claude Code reports running and idle only when asked: idle is what ends a task's wait.
         // Claude Code's own temp root (scratchpad, tasks) goes under the directory Coda reclaims with the session; older backends give none.
         env: { ...environment, CLAUDE_CODE_ENTRYPOINT: 'coda', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
           ...(shell ? { CLAUDE_CODE_SHELL: shell } : {}),
-          ...(this.env.CODA_SESSION_TMP ? { CLAUDE_CODE_TMPDIR: this.env.CODA_SESSION_TMP } : {}) },
+          ...(this.env.CODA_SESSION_TMP ? { CLAUDE_CODE_TMPDIR: this.env.CODA_SESSION_TMP } : {}), ...this.layout?.env },
         // Stop supplies the complete list of scheduled wakeups. A CronCreate result alone cannot tell whether one was later
         // deleted or fired.
         hooks: { Stop: [{ hooks: [async input => {
@@ -284,7 +303,8 @@ export class ClaudeSession {
         Object.assign(this.launch, {
           allowDangerouslySkipPermissions: false,
           ...(!this.borrowed.server && { persistSession: false }),
-          allowedTools: [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`, ...(this.borrowed.names ?? []).map(name => `mcp__${name}__*`)], permissionMode: 'dontAsk',
+          allowedTools: Object.keys(servers).flatMap(name => name === 'controller'
+            ? [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`] : [`mcp__${name}__*`]), permissionMode: 'dontAsk',
         });
         this.current.mode = 'dontAsk';
       }
@@ -296,6 +316,9 @@ export class ClaudeSession {
       const initialization = await this.initialized(), served = await listed;
       if (this.phase !== 'starting') throw failure('Claude 会话在初始化时结束', -32001);
       const account = initialization.account;
+      this.credentials = account?.email || account?.tokenSource && account.tokenSource !== 'none'
+        || account?.apiKeySource && account.apiKeySource !== 'none'
+        || environment.ANTHROPIC_API_KEY || environment.ANTHROPIC_AUTH_TOKEN || environment.CLAUDE_CODE_OAUTH_TOKEN ? 'ready' : 'missing';
       if (this.borrowed && account?.apiProvider === 'firstParty' && account.tokenSource === 'none'
           && (!account.apiKeySource || account.apiKeySource === 'none')) {
         throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
@@ -318,7 +341,7 @@ export class ClaudeSession {
   // The SDK would put `mcpServers` in Claude's command line, where the servers' environment (Coda's token) shows to every user of
   // the machine. They go in a file only this user reads, by path, which stays until the session ends (`dropMcpConfig`).
   mcpConfig(config) {
-    this.mcpDir = mkdtempSync(join(tmpdir(), 'coda-claude-mcp-'));
+    this.mcpDir = mkdtempSync(join(this.layout?.env.TMPDIR ?? tmpdir(), 'coda-claude-mcp-'));
     const file = join(this.mcpDir, 'mcp.json');
     writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
     return file;
@@ -749,7 +772,7 @@ export class ClaudeSession {
   permission(toolName, input, { signal, ...context }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve(denied);
     if (this.borrowed) {
-      const allowed = toolName.startsWith(CONTROLLER_PREFIX) || this.borrowed.names?.some(name => toolName.startsWith(`mcp__${name}__`));
+      const allowed = this.borrowed.root && toolName.startsWith(CONTROLLER_PREFIX) || this.borrowed.names?.some(name => toolName.startsWith(`mcp__${name}__`));
       return Promise.resolve(allowed ? { behavior: 'allow', updatedInput: input } : denied);
     }
     if (this.packaged) {
@@ -1145,6 +1168,7 @@ export class ClaudeSession {
     try { this.query?.close(); } catch {}
     if (this.pump) await this.pump; else this.phase = 'ended';
     this.dropMcpConfig();
+    await this.layout?.cleanup?.();
   }
   async closeIsolated() {
     this.phase = 'closing';
@@ -1155,5 +1179,6 @@ export class ClaudeSession {
     await Promise.all([this.transition, this.retireIsolatedQuery()]);
     this.end(null);
     this.dropMcpConfig();
+    await this.layout?.cleanup?.();
   }
 }

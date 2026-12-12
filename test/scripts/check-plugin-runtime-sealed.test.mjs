@@ -196,6 +196,15 @@ test('sealed requires a restricted entry and binds required tools before launch'
   assert.equal(existsSync(join(missing, 'observed.jsonl')), false);
 });
 
-test('real Codex packaged and isolated entries pass sealed without login or quota', { timeout: 90_000 }, async () => {
-  bothPassed(await check('plugins/codex'), 'codex');
+for (const [plugin, id] of [['codex', 'codex'], ['claude', 'claude-sdk'], ['antigravity', 'antigravity']])
+test(`real ${plugin} packaged and isolated entries pass sealed without login or quota`, { timeout: 180_000 }, async () => {
+  const data = await check('plugins/' + plugin);
+  bothPassed(data, id);
+  assert.ok(passed(data, `${id} (isolated business outage)`, 'sealed-boundary', 'sealed.mcp.readiness'));
+  for (const entry of ['packaged', 'isolated']) {
+    const subject = `${id} (${entry} business)`;
+    for (const rule of ['sealed.image.prompt', 'sealed.image.result', 'sealed.reload', 'sealed.tool.result'])
+      assert.ok(passed(data, subject, 'sealed-model', rule), subject + ' missing ' + rule);
+    assert.ok(passed(data, subject, 'sealed-boundary', 'sealed.revocation'));
+  }
 });

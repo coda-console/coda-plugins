@@ -14,6 +14,8 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 ## 封装会话与好友借用的净室运行时
 
+2.8.3 在隔离运行时记录上区分登录凭据和模型目录状态。凭据来自已选账户、本机登录、API Key 或能列出模型的 Responses 服务。内置模型可见不代表已登录。旧宿主拒收新字段时先保留结算归属，仍拒收才去掉归属。封装和借用都能只用业务 MCP，支持系统提示、图片输入和图片工具结果，冷恢复重新发现工具。
+
 封装和隔离借用共用 `agent/sealed-entry.mjs`，运行锁定版本的 codex-acp 和原生 Codex CLI。支持 macOS（`darwin-arm64`、`darwin-x64`）和 Linux（`linux-arm64`、`linux-x64`，两者均为 musl 构建）。所需原生包不可用或内置模型目录加载失败时，会话启动失败。
 
 - **隔离边界**：这是应用和配置层的净室隔离，无 macOS Seatbelt 或额外的操作系统级文件、进程、网络隔离。CLI 使用会话私有的 `HOME`、`CODEX_HOME`、`TMPDIR` 和空工作区，线程只能从这份私有目录列出和恢复。线程和每轮强制只读、从不询问审批。关闭 shell、`apply_patch`、网页搜索、多 Agent、Skills 和项目指令文件（如 `AGENTS.md`）等内置能力。CLI 不加载宿主或项目的 Codex 配置，适配器也拒绝 ACP 的文件、终端和权限请求。

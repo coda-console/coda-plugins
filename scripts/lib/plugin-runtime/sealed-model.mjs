@@ -15,6 +15,7 @@ export const modelIsFixture = value => Object.entries(MODELS).some(([ref, { mode
 
 const aliases = [...services, 'controller'].flatMap(name => [name, name.replaceAll('-', '_')]);
 export function toolName(name) {
+  name = name.replace(/^mcp_(?:coda[-_]fixture|workspace|coda)_/, '');
   const service = aliases.find(alias => name.startsWith(`mcp__${alias}__`));
   if (service) name = name.slice(`mcp__${service}__`.length);
   return name.replace(/^workspace__/, '');
@@ -25,10 +26,10 @@ export function declarations(body) {
     return (tools ?? []).flatMap(tool => tool.type === 'namespace'
       ? unpack(tool.tools, tool.name)
       : [{ name: tool.name ?? tool.type, namespace, description: tool.description,
-        schema: tool.parameters ?? tool.input_schema, type: tool.type }]);
+        schema: tool.parameters ?? tool.parametersJsonSchema ?? tool.input_schema, type: tool.type }]);
   }
   return [
-    ...unpack(body.tools),
+    ...unpack(body.tools?.flatMap(group => group.functionDeclarations ?? [group])),
     ...(Array.isArray(body.input) ? body.input.flatMap(item => [...unpack(item.tools), ...unpack(item.additional_tools)]) : []),
   ];
 }
@@ -49,6 +50,13 @@ function responses(res, body, id, call) {
     { type: 'response.output_item.done', item, output_index: 0 },
     { type: 'response.completed', response },
   ]);
+}
+
+function sendGemini(res, call) {
+  const part = call ? { functionCall: { name: call.name, args: call.args } } : { text: 'Fixture done' };
+  const body = { candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP', index: 0 }],
+    usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } };
+  res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(body) + '\n\n');
 }
 
 function messages(res, body, id, call) {
@@ -77,38 +85,52 @@ export function blocks(value, types) {
 }
 
 export function outputFor({ body, api }, id) {
+  if (api === 'gemini') return body.contents.flatMap(item => item.parts).findLast(part => part.functionResponse?.name === id);
   return api === 'responses'
     ? (Array.isArray(body.input) ? body.input.find(item => item.type === 'function_call_output' && item.call_id === id) : undefined)
     : blocks(body.messages, ['tool_result']).find(item => item.tool_use_id === id);
 }
 
 export function hasImage(value, data) {
-  return blocks(value, ['input_image', 'image']).some(block => block.image_url === `data:image/png;base64,${data}`
-    || (block.source?.media_type === 'image/png' && block.source.data === data)
-    || (block.mimeType === 'image/png' && block.data === data));
+  if (!value || typeof value !== 'object') return false;
+  return (value.inlineData?.mimeType === 'image/png' && value.inlineData.data === data)
+    || (['input_image', 'image'].includes(value.type) && (value.image_url === `data:image/png;base64,${data}`
+      || (value.source?.media_type === 'image/png' && value.source.data === data)
+      || (value.mimeType === 'image/png' && value.data === data)))
+    || Object.values(value).some(item => hasImage(item, data));
 }
 
 export function hasInstructions({ body, api }, marker) {
   const system = api === 'responses' ? [body.instructions, ...(Array.isArray(body.input)
-    ? body.input.filter(item => ['developer', 'system'].includes(item.role)).map(item => item.content) : [])] : body.system;
+    ? body.input.filter(item => ['developer', 'system'].includes(item.role)).map(item => item.content) : [])] : body.system ?? body.systemInstruction?.parts;
   return [system].flat(Infinity).some(part => (typeof part === 'string' ? part : part?.text)?.includes(marker));
 }
 
 // `arrivals` has one entry for each request the model route is asked for, made as it arrives, before its body is read: what `listed()`
 // (the tool lists the named service had answered) was by then.
-export async function modelFixture(env, settings, properties, directory, listed) {
+export async function modelFixture(env, settings, properties, directory, listed, business = false) {
   const requests = [], arrivals = [], ids = new Map();
   let phase;
   const server = await loopback(async (req, res, path) => {
     const [, , ref, version, endpoint] = path.split('/');
     const model = Object.hasOwn(MODELS, ref) ? MODELS[ref].model : null;
-    if (!model || version !== 'v1') return res.writeHead(404).end();
+    const gemini = /\/models\/([^/:]+):streamGenerateContent$/.exec(path);
+    if (!gemini && (!model || version !== 'v1')) return res.writeHead(404).end();
     if (req.method === 'GET' && endpoint === 'models') return json(res, { data: [{ id: model, type: 'model', display_name: model }], has_more: false });
-    const api = ref === 'sealed-responses' ? 'responses' : 'messages';
-    if (req.method !== 'POST' || endpoint !== api) return res.writeHead(404).end();
+    const api = gemini ? 'gemini' : ref === 'sealed-responses' ? 'responses' : 'messages';
+    if (req.method !== 'POST' || !gemini && endpoint !== api) return res.writeHead(404).end();
     arrivals.push(listed());
     const body = await readJson(req);
-    const request = { body, api, expectedModel: model, tools: declarations(body) };
+    if (api === 'messages' && !body.tools?.length && !JSON.stringify(body.system ?? '').includes('Coda sealed instructions')) {
+      return messages(res, body, 'aux');
+    }
+    if (gemini && !body.tools?.length) return sendGemini(res);
+    const request = { body, api, expectedModel: gemini ? gemini[1] : model, tools: declarations(body) };
+    // Check wire names, including namespace-qualified names, before any provider prefix is removed.
+    if (business) for (const tool of request.tools) {
+      if (/workspace__|mcp__workspace[._]|mcp_workspace_/.test(rawName(tool)))
+        server.errors.push('纯业务会话声明了 workspace 工具 ' + rawName(tool));
+    }
     requests.push(request);
     if (!phase) throw new Error('模型在 session/prompt 之外收到请求');
     phase.requests.push(request);
@@ -127,6 +149,10 @@ export async function modelFixture(env, settings, properties, directory, listed)
       ids.set(phase.tool, tool);
       phase.id = id;
       call = { name: tool.name, namespace: tool.namespace, args: { key: phase.tool } };
+    }
+    if (gemini) {
+      if (call) { phase.id = call.name; call.args.toolSummary = 'Fixture lookup'; }
+      return sendGemini(res, call);
     }
     (api === 'responses' ? responses : messages)(res, body, id, call);
   });

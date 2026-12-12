@@ -38,16 +38,18 @@ const SLOW_LIST_MS = 80;
 // `named` makes the named service unavailable: `transient` fails its first `initialize` and its first `tools/list` once each, and
 // answers the first list that succeeds late; `outage` fails everything it is asked. `unready.refused` counts the 503s answered,
 // `unready.listed` the tool lists answered (counted before one is answered, so no one has the answer before it is counted).
-export async function mcpFixture({ packaged, named: fault }) {
+export async function mcpFixture({ packaged, named: fault, business = false, combined = false }) {
   const calls = [], forbidden = [], unready = { refused: 0, listed: 0 }, failed = new Set();
   const images = { prompt: png(96), small: png(1), large: png(96) };
   const success = { content: [textBlock('sealed fixture success'), imageBlock(images.small), imageBlock(images.large)] };
   const failure = { isError: true, content: [textBlock('sealed fixture error')] };
   let tools = original;
+  const names = business || combined ? services.slice(1) : services;
+  const primary = names[0];
   const toolName = (server, name) => server === 'workspace' && !packaged ? 'workspace__' + name : name;
   const server = await loopback(async (req, res, path) => {
     const route = path.replace(/\/$/, '');
-    if (route === '/mcp' && req.method === 'GET') return json(res, services);
+    if (route === '/mcp' && req.method === 'GET') return json(res, names);
     const name = route === '/mcp' ? 'workspace' : /^\/mcp\/([\w-]+)$/.exec(route)?.[1].replaceAll('_', '-');
     if (!services.includes(name) || req.method !== 'POST') return res.writeHead(405).end();
     const { id, method, params } = await readJson(req);
@@ -67,16 +69,20 @@ export async function mcpFixture({ packaged, named: fault }) {
         if (fault === 'transient' && !unready.listed) await delay(SLOW_LIST_MS);
         unready.listed++;
       }
-      return reply({ tools: (name === 'workspace' ? tools : [named]).map(tool => ({ ...tool, name: toolName(name, tool.name) })) });
+      const listed = name === primary ? tools.map(tool => ({ ...tool, name: combined && !business
+        ? 'workspace__' + tool.name : toolName(name, tool.name) })) : [];
+      if (name === 'coda-fixture') listed.push(named);
+      return reply({ tools: listed });
     }
     if (method === 'tools/call') {
       const tool = params.name.replace(/^workspace__/, '');
       calls.push({ server: name, tool, args: params.arguments });
-      if (name === 'workspace' && tools.some(spec => spec.name === tool)) return reply(tool === 'tool_a' ? success : failure);
+      if (name === primary && tools === revised && tool === 'tool_c') return reply({ content: [textBlock('added fixture')] });
+      if (name === primary && tools.some(spec => spec.name === tool)) return reply(tool === 'tool_a' ? success : failure);
       if (name === 'coda-fixture' && tool === named.name) return reply({ content: [textBlock('named fixture')] });
       return reply({ isError: true, content: [textBlock('Tool is no longer available')] });
     }
     return json(res, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Only MCP tools are available' } });
   });
-  return { ...server, images, success, failure, calls, forbidden, unready, url: server.url + '/mcp', revise() { tools = revised; } };
+  return { ...server, primary, names, images, success, failure, calls, forbidden, unready, url: server.url + '/mcp', revise() { tools = revised; } };
 }

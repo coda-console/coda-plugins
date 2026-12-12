@@ -49,12 +49,36 @@ export async function registerIsolated(coda, { platform = process.platform, disc
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
   const resource = { kind: KIND, key: 'local' };
   const spec = { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts };
-  // settlementOwner：红包授权每轮的结算归好友插件；执行授权的其余字段原样交给 Core。
-  // Level 69 前的宿主 schema 不认这个字段，整条拒收，退回不带它发布，普通借用照常。
-  const publish = spec => coda.put(resource, { spec: { ...spec, settlementOwner: 'friends' } }).catch(error => {
-    if (error?.code !== 'invalid_input') throw error;
-    return coda.put(resource, { spec });
-  });
+  const capabilities = {
+    isolation: 'app-sealed', mcpReload: 'cold-reload', systemPrompt: true,
+    modalities: { imageInput: true, imageToolResult: true }, residualMetaTools: ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'],
+  };
+  const readiness = { installed: Boolean(native), published: true,
+    credentials: { state: 'error', reason: '凭据尚未核实' }, catalog: { state: 'probing' } };
+
+  // Independent packages. API 69 understands settlementOwner, older hosts only the base spec.
+  let schema = 0;
+  async function publish(base, status = readiness) {
+    const settled = { ...base, settlementOwner: 'friends' };
+    const variants = [{ ...settled, capabilities, readiness: status }, settled, base];
+    for (;;) {
+      const spec = variants[schema];
+      try { return await coda.put(resource, { spec }); }
+      catch (error) {
+        if (error?.code !== 'invalid_input' || spec === base) throw error;
+        schema++;
+      }
+    }
+  }
+
+  async function refresh(result, failed = false) {
+    const fresh = !!result?.models?.length;
+    const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
+    if (!fresh && models.length) catalog.reason = '沿用上次发布的模型目录';
+    const credentials = { state: result?.credentials ?? 'error' };
+    const next = fresh ? { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] } : spec;
+    await publish(next, { ...readiness, credentials, catalog });
+  }
   const { id, owner } = await publish(spec);
   const revocation = await coda.put({ kind: REVOCATION, key: 'local' }, { spec: {} });
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -136,11 +160,14 @@ export async function registerIsolated(coda, { platform = process.platform, disc
     return clear(friendKey(peer), participant);
   });
   const catalogStop = new AbortController();
-  const discovery = discoverCatalog && Promise.resolve().then(() => discoverCatalog(catalogStop.signal)).then(async catalog => {
-    if (!closed && catalog.models.length) await publish({ ...spec, ...catalog });
-  }).catch(error => {
-    if (!closed) console.error(`Codex 借用模型目录探测失败：${error.message}`);
-  });
+  const discovery = discoverCatalog && Promise.resolve().then(() => discoverCatalog(catalogStop.signal)).then(
+    result => !closed && refresh(result, result.failed),
+    error => {
+      if (closed) return;
+      console.error(`Codex 借用模型目录探测失败：${error.message}`);
+      return refresh(null, true);
+    });
+  discovery?.catch(() => console.error('Codex 隔离运行时发布失败'));
   return async () => {
     closed = true;
     catalogStop.abort();

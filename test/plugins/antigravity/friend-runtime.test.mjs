@@ -212,12 +212,11 @@ test('a project machine that also lists the background command tools has them ex
   assert.deepEqual(prompt.result._meta.eager, names);
 });
 
-test('a project machine that lists no `workspace__` tool is never ready', async t => {
+test('non-workspace root tools are not registered', async t => {
   const call = await workspaceBackend(t, ['remote_exec', 'other__read_file']);
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
-  await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),
-    { code: 'service_unavailable', message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
+  assert.deepEqual((await prompted(call, session)).result._meta.tools, []);
 });
 
 test('an opening on the v1 link holds its place while its tools are being listed: a second opening then is refused, and the first goes on', async t => {
@@ -343,15 +342,12 @@ test('the Core isolated entry is ready once the `workspace__` tools of every pag
   assert.deepEqual(prompt.result._meta.eager, [...toolNames, 'workspace__bash_output', 'workspace__bash_stop']);
 });
 
-test('the Core isolated entry is never ready when the project machine lists no `workspace__` tool', async t => {
-  const call = await coreBackend(t, ['remote_exec', 'other__read_file']);
-  await call(1, 'initialize', { protocolVersion: 1 });
-  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
-  await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),
-    { message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
-  const { tools, call: refused } = await call.shim();
-  assert.deepEqual(tools, []);
-  assert.equal(refused.error.code, -32602);
+test('a failed workspace discovery refuses initialization before any turn', async t => {
+  const before = process.env.CODA_MCP_RETRY_BUDGET_MS;
+  process.env.CODA_MCP_RETRY_BUDGET_MS = '200';
+  t.after(() => { if (before === undefined) delete process.env.CODA_MCP_RETRY_BUDGET_MS; else process.env.CODA_MCP_RETRY_BUDGET_MS = before; });
+  const call = await coreBackend(t, [], { mcp: () => unavailable(503) });
+  await assert.rejects(call(1, 'initialize', { protocolVersion: 1 }), error => error.failure?.code === 'service_unavailable');
 });
 
 const mcpAnswer = (message, result) => ({ status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) });
@@ -654,16 +650,11 @@ test('a client that uses the request id of a failed opening again has it answere
   assert.equal((await prompted(call, session)).error, undefined);
 });
 
-for (const core of [true, false]) test(`a session whose services have no tool to list is opened without waiting for agy to list anything, and a turn still needs the workspace tools: ${core ? 'a not_accepted unavailability in the Core entry' : 'a service_unavailable error on the v1 link'}`, async t => {
-  // The stand-in of the terminal error tests starts no MCP shim: nothing is ever listed.
-  const call = await coreBackend(t, ['remote_exec', 'other__read_file'], { core, agent: 'friend-turn-agent.mjs', readyMs: 300 });
+for (const core of [true, false]) test(`an explicitly empty tool set permits a turn (core=${core})`, async t => {
+  const call = await coreBackend(t, [], { core, agent: 'friend-turn-agent.mjs', readyMs: 300 });
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
-  assert.equal(session.error, undefined);
-  await assert.rejects(prompted(call, session), core
-    ? error => error.rpcCode === -32603 && error.message === '出借端 Antigravity 的主控 MCP 工具未就绪'
-      && JSON.stringify(error.failure) === JSON.stringify({ _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } })
-    : error => error.failure.code === 'service_unavailable' && error.failure.effects === 'none' && error.message === '出借端 Antigravity 的主控 MCP 工具未就绪');
+  assert.equal((await prompted(call, session)).result.stopReason, 'end_turn');
 });
 
 test('a named source whose tool list agy never gets leaves the v1 friend session refused with a service_unavailable error', async t => {

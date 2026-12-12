@@ -17,7 +17,7 @@ import { fixtureSdk, queries } from './fixture-sdk.mjs';
 const entry = fileURLToPath(new URL('../../../plugins/claude/agent/entry.mjs', import.meta.url));
 const isolatedEntry = fileURLToPath(new URL('../../../plugins/claude/agent/isolated-entry.mjs', import.meta.url));
 async function until(fn) { for (let i = 0; i < 1000; i++) { const value = await fn(); if (value) return value; await delay(5); } throw new Error('Timed out'); }
-const PACKAGED = { CODA_AGENT_POLICY: 'packaged' };
+const PACKAGED = { CODA_AGENT_POLICY: 'packaged', CODA_THREAD_ID: 'test-thread' };
 const coda = { name: 'coda', command: '/node', args: ['/shim.mjs'], env: [{ name: 'CODA_TOKEN', value: 'secret-token' }] };
 
 async function setup(t, { env = {}, cwd, ...options } = {}) {
@@ -61,10 +61,10 @@ function assertSealed(query, servers = ['coda']) {
 }
 
 test('a packaged session starts Claude with no native tools, settings, slash commands or other MCP servers, and no Coda environment', async t => {
-  const c = await setup(t, { env: { ...PACKAGED, CLAUDE_CODE_SHELL: '/wrong', CODA_SESSION_TMP: '/coda/session-tmp', CODA_SESSION_SHELL_EXECUTOR: '/executor', CODA_TOKEN: 'host' } });
+  const c = await setup(t, { env: { ...PACKAGED, CLAUDE_CODE_SHELL: '/wrong', CODA_THREAD_ID: 'private-test', CODA_SESSION_SHELL_EXECUTOR: '/executor', CODA_TOKEN: 'host' } });
   await c.open({ additionalDirectories: ['/untrusted'] });
   assertSealed(c.query);
-  assert.equal(c.query.options.env.CLAUDE_CODE_TMPDIR, '/coda/session-tmp');
+  assert.equal(c.query.options.env.CLAUDE_CODE_TMPDIR, c.query.options.env.TMPDIR);
   assert.equal(c.query.options.env.CLAUDE_CODE_ENTRYPOINT, 'coda');
   assert.equal(c.query.options.permissionMode, 'default');
   // The server's own environment is in the file, not the command line nor Claude's environment.
@@ -229,6 +229,7 @@ test('every approval mode, a model service\'s model and back, and a resumed sess
   await loaded.initialize();
   await rm(loaded.cwd, { recursive: true, force: true });
   loaded.cwd = c.cwd;
+  loaded.session.env.CODA_PLUGIN_STATE = c.cwd;
   const result = (await loaded.request('session/load', { sessionId: c.sessionId, cwd: c.cwd, mcpServers: [{ ...coda, name: 'other' }], additionalDirectories: ['/untrusted'] })).result;
   assert.ok(result.configOptions);
   const resumed = queries.get(c.sessionId);
@@ -328,7 +329,7 @@ test('a prompt or a steering message with an image Claude cannot be given is ref
   for (const text of steered) assert.deepEqual((await steer([{ type: 'text', text }])).result, { outcome: 'injected' });
   await refusedSteering();
   assert.equal(c.session.steering.size, 32);
-  await writeFile(join(c.cwd, '.finish-tool'), '');
+  await writeFile(join(c.query.options.cwd, '.finish-tool'), '');
   assert.equal((await pending).result.stopReason, 'end_turn');
   assert.deepEqual(c.query.received.slice(1).map(m => m.message.content), ['tool-round', ...steered]);
   assert.deepEqual(titled, ['看图', 'tool-round', ...steered]);
