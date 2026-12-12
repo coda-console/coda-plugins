@@ -484,12 +484,14 @@ function requestAdd(args) {
   flushAdd();
 }
 // 请求只在真正弹出（或添加好友已开着）时才算用掉。接受邀请在途、别的弹层有写在途（如领红包）都排着，接受结束或弹层关掉时再试；
-// 领红包在途时排上的，等领红包这一层关了才弹，不盖掉领取的结果。
+// 领红包在途时排上的，等领红包这一层关了才弹，不盖掉领取的结果。授予、发红包的表单本次打开以来有过写在途（见 wrote）也等它关了才弹：
+// 写结案不再忙，不等于可以收掉——被拒回到的草稿与原因、待确认的状态与查回、签发好的分享码都还在上面。
 const acceptShown = () => invite.tab === 'accept' && (accept.state !== 'empty' || Boolean(invite.message.textContent));
 function flushAdd() {
   const first = members.find(m => m.loaded);
   if (!pendingAdd || !firstRead || !first) return;
   if (acceptBusy() || !canShow(invite.dialog)) { if (claim?.phase === 'busy') pendingAdd.afterClaim = true; return; }
+  if ([shareForm.dialog, packetForm.dialog].some(wrote)) return;
   if (pendingAdd.afterClaim && layers.includes(claimDialog)) return;
   const { tab } = pendingAdd;
   pendingAdd = null;
@@ -1486,7 +1488,7 @@ const writes = createWrites({ ask, members, onChange: entry => {
 } });
 const dialogs = { make: makeDialog, show: showDialog, close: closeDialog, sync: syncDialogs, canShow };
 const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
-  grantTable: id => grantTables.get(id), ensureGrantTables, onClose: () => { shareSeq++; } });
+  grantTable: id => grantTables.get(id), ensureGrantTables, onClose: () => { shareSeq++; if (state.detail && !detailFriend()) queueMicrotask(draw); } });
 const packetForm = createPacketForm({ ask, writes, dialogs, coda, multi, formatTime, shareRow, closeMenu: () => { state.menu = null; }, draw: () => draw() });
 const openPackets = (m, trigger) => packetForm.open(m, trigger);
 
@@ -1563,8 +1565,9 @@ function drawPage() {
   const ids = identities(members);
   if (!ids.length) ids.push({ author: null, signer: null, members: [] });
   fill(page, ids.map(id => drawHero(id, loaded, titles)), friendsSection(loaded), multi ? loaded.map(machineSection) : null);
-  // 好友记录没了（如先于移除回执消失）：详情或叠在上面的表单有写在途就留着抽屉与上下文，写结案后的重画再按最新记录处理。
-  if (state.detail) { if (detailFriend()) drawDetail(); else if (!holding(detail.dialog)) closeDialog(detail.dialog); }
+  // 好友记录没了（如先于移除回执消失）：详情或叠在上面的表单有写在途就留着抽屉与上下文，写结案后的重画再按最新记录处理；
+  // 叠在上面的授予表单本次打开以来有过写在途（被拒回到的草稿与原因、待确认与查回）也留着，人关了它或授予成功收起时再按最新记录收起详情。
+  if (state.detail) { if (detailFriend()) drawDetail(); else if (!holding(detail.dialog) && !wrote(shareForm.dialog)) closeDialog(detail.dialog); }
   shareForm.refresh();
   if (netView) drawNet();
   packetForm.drawList();

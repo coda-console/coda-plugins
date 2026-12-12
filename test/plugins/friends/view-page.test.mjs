@@ -3864,6 +3864,167 @@ test('the grant form footer has 取消 on the left and the concrete action on th
   assert.equal(scrims(page)[1].hidden, false, 'the add-friend request waited and opens now');
 });
 
+// 写结案不再忙不等于可以收掉表单：被拒回到的草稿与原因、待确认的状态与查回都还在上面，排着的添加好友等人关了表单才弹，只弹一次。
+for (const [label, settle, check, leave] of [
+  ['refused', ({ gate }) => gate.reject(refusedWith('forbidden', '好友已不在这台网关上')), ({ page, form }) => {
+    assert.ok(form.textContent.includes('好友已不在这台网关上'), 'the reason stays');
+    assert.ok(footOf(page, form).textContent.includes('书房的 Mac mini'), 'the picked resource stays');
+    assert.equal(buttonIn(page, footOf(page, form), '授予').disabled, false, 'it can be sent again');
+    const swaps = page.all(n => n.tag === 'button' && n.textContent === '更换', form);
+    assert.ok(swaps.length && swaps.every(n => !n.disabled && !('disabled' in n.attrs)), 'and changed');
+  }, '取消'],
+  ['unknown', ({ timers }) => timers.fire(10_000), ({ page, form }) => {
+    assert.ok(footOf(page, form).textContent.includes('结果待确认'), footOf(page, form).textContent);
+    buttonIn(page, footOf(page, form), '查回').fire('click');
+  }, '关闭']]) {
+  test(`an add-friend request arriving while a grant is in flight waits (${label}): after the write settles a redraw does not close or replace the form, and closing it opens the add-friend dialog once`, async t => {
+    const gate = deferred(), timers = label === 'unknown' ? stubTimers(t) : null;
+    const { page, log, form, detail } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise, 'grants.lookup': () => ({ status: 'pending' }) } });
+    const invite = scrims(page)[1], context = log.handlers.find(([type]) => type === 'context')[1];
+    pickIn(page, form, '书房的 Mac mini').fire('click');
+    buttonIn(page, footOf(page, form), '授予').fire('click');
+    await flush();
+    context({ args: { add: true } });
+    await flush();
+    settle({ gate, timers });
+    await flush();
+    feed(log, 'b', { friends: [PERSON('n2')] });
+    feed(log, 'a', { friends: [PERSON('n1')] });
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [detail, form], 'the form stays on the friend\'s detail');
+    check({ page, form });
+    await flush();
+    const [sent] = sentOf(log, 'grants.grant');
+    assert.deepEqual(sentOf(log, 'grants.grant').map(s => [s.machine, s.msg.target]), [[sent.machine, sent.msg.target]], 'one write, to its own target');
+    if (label === 'unknown') assert.deepEqual(sentOf(log, 'grants.lookup').map(s => s.msg.requestId), [sent.msg.requestId], '查回 asks for the original request');
+    buttonIn(page, footOf(page, form), leave).fire('click');
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [invite], 'opened once the form is closed, not stuck on the detail');
+    headCloseOf(page, invite).fire('click');
+    feed(log, 'b', { friends: [PERSON('n2')] });
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [], 'and not again');
+    assert.equal(sentOf(log, 'grants.grant').length, 1);
+  });
+}
+
+// 好友在各台的连接都没了（目录刷新）：自动收起详情不连带收掉上面那张被拒或待确认的授予表单；人关了表单才按最新记录收起详情，排着的添加好友只弹一次。
+// 「授予对象」一节仍写着原来那位、只说原选定的对象当前不可用（不断言 TA 在各台都没了）：不凭旧信息提交、不自动换人；被拒的可经对象选择器改选，待确认的锁着。
+const whoOf = (page, form) => page.all(n => cls(n) === 'form-sec', form)[0];
+const off = n => n.disabled === true || 'disabled' in n.attrs;
+const staleWho = (page, form) => {
+  const who = whoOf(page, form);
+  assert.ok(who.textContent.includes('授予对象') && who.textContent.includes(identityTitle(FRIEND)) && who.textContent.includes('原选定的授权对象当前不可用'), who.textContent);
+  assert.ok(!who.textContent.includes('不在任何一台'), 'no claim that TA is gone everywhere');
+  assert.equal(buttonIn(page, footOf(page, form), '授予').disabled, true, 'the gone friend cannot be granted to');
+  return who;
+};
+for (const [label, settle, check, leave] of [
+  ['refused', ({ gate }) => gate.reject(refusedWith('forbidden', '好友已不在这台网关上')), ({ page, form }) => {
+    assert.ok(form.textContent.includes('好友已不在这台网关上'), 'the reason stays');
+    assert.ok(footOf(page, form).textContent.includes('书房的 Mac mini'), 'the picked resource stays');
+    const swap = buttonIn(page, staleWho(page, form), '更换');
+    assert.ok(swap && !off(swap) && !off(buttonIn(page, footOf(page, form), '取消')), 'the draft can still be changed or cancelled');
+    swap.fire('click');
+    assert.ok(whoOf(page, form).textContent.includes('还没有已互认的好友'), 'nobody else to pick');
+  }, '取消'],
+  ['unknown', ({ timers }) => timers.fire(10_000), ({ page, form }) => {
+    assert.ok(footOf(page, form).textContent.includes('结果待确认'), footOf(page, form).textContent);
+    assert.ok(off(buttonIn(page, staleWho(page, form), '更换')), 'locked while the result is unknown');
+    buttonIn(page, footOf(page, form), '查回').fire('click');
+  }, '关闭']]) {
+  test(`a grant form left ${label} keeps its place when the friend's connections on every machine are gone: the stale detail closes only after the form, then the queued add-friend opens once`, async t => {
+    const gate = deferred(), timers = label === 'unknown' ? stubTimers(t) : null;
+    const { page, log, form, detail } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise, 'grants.lookup': () => ({ status: 'pending' }) } });
+    const invite = scrims(page)[1];
+    pickIn(page, form, '书房的 Mac mini').fire('click');
+    buttonIn(page, footOf(page, form), '授予').fire('click');
+    await flush();
+    log.handlers.find(([type]) => type === 'context')[1]({ args: { add: true } });
+    await flush();
+    settle({ gate, timers });
+    await flush();
+    feed(log, 'a', { friends: [] });
+    feed(log, 'b', { friends: [] });
+    await flush();
+    assert.deepEqual(tiles(page), [], 'the friend is gone from the list');
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [detail, form], 'neither the form nor the detail under it is closed');
+    check({ page, form });
+    await flush();
+    const [sent] = sentOf(log, 'grants.grant');
+    assert.equal(sentOf(log, 'grants.grant').length, 1, 'nothing more is written');
+    if (label === 'unknown') assert.deepEqual(sentOf(log, 'grants.lookup').map(s => s.msg.requestId), [sent.msg.requestId], '查回 asks for the original request');
+    buttonIn(page, footOf(page, form), leave).fire('click');
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [invite], 'the stale detail closed with the form; the add-friend opens');
+    headCloseOf(page, invite).fire('click');
+    feed(log, 'a', { friends: [] });
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [], 'and not again');
+    assert.equal(sentOf(log, 'grants.grant').length, 1);
+  });
+}
+
+test('a refused grant whose friend is gone everywhere names that friend as unavailable while another bound friend remains: no grant to either until the user explicitly picks the other one, and neither the refresh nor the pick writes', async t => {
+  const { page, log, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => { throw refusedWith('forbidden', '好友已不在这台网关上'); } } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  feed(log, 'a', { friends: [] });
+  feed(log, 'b', { friends: [OTHER_PERSON] });
+  await flush();
+  assert.equal(form.hidden, false);
+  assert.ok(!whoOf(page, form).textContent.includes(identityTitle(OTHER)), 'not swapped for the remaining friend');
+  buttonIn(page, staleWho(page, form), '更换').fire('click');
+  const choice = page.all(n => n.tag === 'button' && n.attrs.role === 'radio' && n.textContent.includes(identityTitle(OTHER)), whoOf(page, form))[0];
+  assert.ok(choice && !off(choice), 'the remaining friend can be picked');
+  choice.fire('click');
+  await flush();
+  const who = whoOf(page, form);
+  assert.ok(who.textContent.includes(identityTitle(OTHER)) && !who.textContent.includes(identityTitle(FRIEND)) && !who.textContent.includes('当前不可用'), who.textContent);
+  feed(log, 'b', { friends: [OTHER_PERSON] });
+  await flush();
+  assert.equal(sentOf(log, 'grants.grant').length, 1, 'neither the refresh nor the pick sends a grant');
+});
+
+test('a refused grant whose person entry is gone while B keeps a bound machine-only connection of the same author: the old choice is unavailable but not called gone everywhere, cannot be sent, and B\'s entry is only taken when picked explicitly', async t => {
+  const { page, log, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => { throw refusedWith('forbidden', '好友已不在这台网关上'); } } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  feed(log, 'a', { friends: [] });
+  feed(log, 'b', { friends: [{ node: 'n2', author: FRIEND, bound: true }] });
+  await flush();
+  assert.ok(tiles(page).some(tile => tile.textContent.includes('仅 B')), 'B still has a machine-only friend of the same author');
+  assert.ok(!whoOf(page, form).textContent.includes('仅在 B'), 'not matched to B\'s entry by itself');
+  buttonIn(page, staleWho(page, form), '更换').fire('click');
+  const choices = page.all(n => n.tag === 'button' && n.attrs.role === 'radio', whoOf(page, form));
+  assert.deepEqual(choices.map(n => n.attrs['aria-checked']), ['false'], 'B\'s entry is offered, not preselected');
+  assert.ok(choices[0].textContent.includes('仅在 B') && !off(choices[0]));
+  feed(log, 'b', { friends: [{ node: 'n2', author: FRIEND, bound: true }] });
+  await flush();
+  assert.equal(sentOf(log, 'grants.grant').length, 1, 'the refresh sends nothing');
+  page.all(n => n.tag === 'button' && n.attrs.role === 'radio', whoOf(page, form))[0].fire('click');
+  await flush();
+  const who = whoOf(page, form);
+  assert.ok(who.textContent.includes('单机好友 · 仅在 B') && !who.textContent.includes('当前不可用'), who.textContent);
+  assert.equal(sentOf(log, 'grants.grant').length, 1, 'the pick sends nothing');
+});
+
+test('with nothing queued, cancelling a refused grant form whose friend is gone everywhere closes the stale detail under it too', async t => {
+  const { page, log, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => { throw refusedWith('forbidden', '好友已不在这台网关上'); } } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  feed(log, 'a', { friends: [] });
+  feed(log, 'b', { friends: [] });
+  await flush();
+  assert.equal(form.hidden, false);
+  buttonIn(page, footOf(page, form), '取消').fire('click');
+  await flush();
+  assert.deepEqual(scrims(page).filter(n => !n.hidden), [], 'the detail follows the latest records once the form is gone');
+});
+
 test('a grant form whose result is unknown calls its way out 关闭, not 取消', async t => {
   const timers = stubTimers(t);
   const { page, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => deferred().promise, 'grants.lookup': () => ({ status: 'pending' }) } });

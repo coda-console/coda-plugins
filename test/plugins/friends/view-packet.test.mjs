@@ -2030,3 +2030,55 @@ test('while a packet is being issued, 发红包 on another machine or again on t
   assert.ok(dialog.textContent.includes('coda-packet-v1:issued.sig'), 'the result lands in the same form');
   assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.machine), ['a']);
 });
+
+// ---- add:true 遇上发红包写入：写结案后不再忙，被拒的草稿、待确认的请求与签发好的分享码仍留着；关了发红包才弹添加好友一次 ----
+for (const [label, settle, check] of [
+  ['refused', ({ gate }) => gate.reject(refused('好友桥还在启动，稍后再发')), ({ page, dialog, input }) => {
+    assert.ok(dialog.textContent.includes('好友桥还在启动，稍后再发'), 'the reason stays');
+    assert.equal(input('总额（美元）').value, '1', 'the draft stays');
+    assert.equal(input('总额（美元）').disabled, false, 'and can be changed');
+    assert.equal(issueButton(page, dialog).disabled, false, 'and sent again');
+  }],
+  ['unknown', ({ timers }) => timers.fire(60_000), ({ page, log, dialog }) => {
+    const [first] = sentOf(log, 'packets.issue'), foot = page.all(n => cls(n) === 'dlg-foot', dialog)[0];
+    assert.ok(foot.textContent.includes('结果待确认') && foot.textContent.includes(`请求号 ${first.msg.requestId}`), foot.textContent);
+    buttonIn(page, dialog, '查回').fire('click');
+  }],
+  ['issued', ({ gate }) => gate.resolve(), ({ page, dialog }) => {
+    const result = page.all(n => cls(n) === 'stack result', dialog)[0];
+    assert.ok(result.textContent.includes('已发出') && result.textContent.includes('coda-packet-v1:issued.sig'), 'the delivered code stays');
+    assert.ok(buttonIn(page, result, '复制分享码'), 'and can still be copied');
+  }]]) {
+  test(`{ add: true } arriving while issuing a packet waits (${label}): after the write settles a redraw does not cover the form, and closing it opens the add-friend dialog once`, async t => {
+    const gate = deferred(), timers = label === 'unknown' ? stubTimers(t) : null;
+    const { page, log, dialog, choose, set, input, issue } = await packetForm(t, {
+      'packets.issue': msg => gate.promise.then(() => ({ packetId: msg.packetId, agentName: 'Claude', perShareMicroUsd: msg.perShareMicroUsd, shares: msg.shares,
+        remainingShares: msg.shares, status: 'active', expiresAt: Date.now() + msg.days * 86_400_000, code: 'coda-packet-v1:issued.sig' })),
+      'packets.lookup': () => ({ status: 'pending' }) });
+    const invite = scrims(page)[1];
+    choose(`native:${AGENT}`);
+    await flush();
+    set('总额（美元）', '1');
+    await issue();
+    log.context({ args: { add: true } });
+    await flush();
+    assert.equal(invite.hidden, true, 'queued while issuing');
+    settle({ gate, timers });
+    await flush();
+    log.watch({ type: 'MODIFIED', entry: { owner: 'a', spec: { author: ME }, status: { friends: [{ node: 'n1', author: ISSUER, bound: true }] } } });
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [dialog], 'the packet form is still the only layer');
+    check({ page, log, dialog, input });
+    await flush();
+    if (label === 'unknown') assert.deepEqual(sentOf(log, 'packets.lookup').map(s => s.msg.requestId), [sentOf(log, 'packets.issue')[0].msg.requestId], '查回 asks for the original request');
+    assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.machine), ['a'], 'the queued add sent nothing more');
+    headClose(page, dialog).fire('click');
+    await flush();
+    assert.equal(dialog.hidden, true);
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [invite], 'opened once the packet form is closed');
+    headClose(page, invite).fire('click');
+    log.watch({ type: 'MODIFIED', entry: { owner: 'a', spec: { author: ME }, status: { friends: [] } } });
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), [], 'and not again');
+  });
+}

@@ -357,11 +357,15 @@ export function createShareForm(env) {
     update();
   }
   // 重画换掉了有焦点的「更换」或某位好友的选项时，焦点回到重画后的同一个控件。
+  // 选定的那一条好友从此刻的记录里没了（如目录刷新去掉了它的连接；同一人可能还以别的条目留在某台上）：照旧写出它上次的名字，只说原选定的对象当前不可用；
+  // 能不能提交只看此刻的记录（draft），不凭这份旧显示，也不自动对上别的条目。
   function drawWho() {
     const friend = friendNow(), fixed = f.mode !== 'grant';
     const choices = env.friends().filter(bound);
-    const chip = friend ? h('div', { class: 'chip-line' }, h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, env.titleOf(friend)),
-      h('span', { class: 'g-sub truncate' }, friend.identityKind === 'person' ? '个人好友（全空间）' : `单机好友 · 仅在 ${nameOf(friend.memberId)}`)),
+    if (friend) f.whoSeen = { key: friend.key, title: env.titleOf(friend) };
+    const seen = !friend && f.friendKey && f.whoSeen?.key === f.friendKey ? f.whoSeen : null;
+    const chip = friend || seen ? h('div', { class: 'chip-line' }, h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, seen ? seen.title : env.titleOf(friend)),
+      h('span', { class: 'g-sub truncate' }, seen ? '原选定的授权对象当前不可用' : friend.identityKind === 'person' ? '个人好友（全空间）' : `单机好友 · 仅在 ${nameOf(friend.memberId)}`)),
     fixed ? null : h('button', { class: 'btn quiet small', type: 'button', 'data-focus-id': 'who-toggle', disabled: locked(), onclick: () => { f.choosingFriend = !f.choosingFriend; drawWho(); } }, f.choosingFriend ? '收起' : '更换')) : null;
     keepFocus(() => fill(f.parts.who, h('h4', { class: 'sub-head' }, '授予对象'), chip ?? h('p', { class: 'hint' }, '先选一位好友'),
       f.choosingFriend && !fixed ? h('ul', { class: 'glist', role: 'radiogroup', 'aria-label': '授予对象' }, choices.length ? choices.map(one => h('li', {},
