@@ -17,6 +17,11 @@ const presets = {
 };
 export const rpc = { jsonrpc: '2.0' };
 export const supported = platform => platform === 'darwin' || platform === 'linux';
+// How long the controller's MCP tools are waited for: `CODA_MCP_RETRY_BUDGET_MS` (ms) where set, else `fallback`.
+export const retryBudget = fallback => {
+  const ms = Number.parseInt(process.env.CODA_MCP_RETRY_BUDGET_MS ?? '', 10);
+  return ms > 0 ? ms : fallback;
+};
 
 export function signIn(text) {
   const prefix = 'go-keyring-base64:';
@@ -104,6 +109,7 @@ export async function prepare(run, { kind, token, mcpServers = {} }) {
   await install(join(data, 'settings.json'), JSON.stringify({ disableTelemetry: true }));
   run.env = { HOME: home, TMPDIR: scratch, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8',
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+    ...(retryBudget(0) && { CODA_MCP_RETRY_BUDGET_MS: String(retryBudget(0)) }),
     ...Object.fromEntries(network.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) };
 }
 

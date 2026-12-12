@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { crc32, deflateSync } from 'node:zlib';
 import { json, loopback, readJson } from './sealed-http.mjs';
 
@@ -32,8 +33,13 @@ export const revised = [spec('tool_b', 'Revised fixture error', 'changed'), spec
 export const named = spec('named_probe', 'Named fixture service', 'key');
 export const services = ['workspace', 'coda-fixture'];
 
-export async function mcpFixture({ packaged }) {
-  const calls = [], forbidden = [];
+const SLOW_LIST_MS = 80;
+
+// `named` makes the named service unavailable: `transient` fails its first `initialize` and its first `tools/list` once each, and
+// answers the first list that succeeds late; `outage` fails everything it is asked. `unready.refused` counts the 503s answered,
+// `unready.listed` the tool lists answered (counted before one is answered, so no one has the answer before it is counted).
+export async function mcpFixture({ packaged, named: fault }) {
+  const calls = [], forbidden = [], unready = { refused: 0, listed: 0 }, failed = new Set();
   const images = { prompt: png(96), small: png(1), large: png(96) };
   const success = { content: [textBlock('sealed fixture success'), imageBlock(images.small), imageBlock(images.large)] };
   const failure = { isError: true, content: [textBlock('sealed fixture error')] };
@@ -47,12 +53,22 @@ export async function mcpFixture({ packaged }) {
     const { id, method, params } = await readJson(req);
     const reply = result => json(res, { jsonrpc: '2.0', id, result });
     if (/^(resources|prompts)\//.test(method)) forbidden.push(`${name} ${method}`);
+    if (name === 'coda-fixture' && (fault === 'outage' || fault === 'transient' && ['initialize', 'tools/list'].includes(method) && !failed.has(method))) {
+      failed.add(method);
+      unready.refused++;
+      return res.writeHead(503).end();
+    }
     if (id === undefined) return res.writeHead(202).end();
     if (method === 'initialize') return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} },
       serverInfo: { name, version: '1' } });
     if (method === 'ping') return reply({});
-    if (method === 'tools/list') return reply({ tools: (name === 'workspace' ? tools : [named])
-      .map(tool => ({ ...tool, name: toolName(name, tool.name) })) });
+    if (method === 'tools/list') {
+      if (name === 'coda-fixture') {
+        if (fault === 'transient' && !unready.listed) await delay(SLOW_LIST_MS);
+        unready.listed++;
+      }
+      return reply({ tools: (name === 'workspace' ? tools : [named]).map(tool => ({ ...tool, name: toolName(name, tool.name) })) });
+    }
     if (method === 'tools/call') {
       const tool = params.name.replace(/^workspace__/, '');
       calls.push({ server: name, tool, args: params.arguments });
@@ -62,5 +78,5 @@ export async function mcpFixture({ packaged }) {
     }
     return json(res, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Only MCP tools are available' } });
   });
-  return { ...server, images, success, failure, calls, forbidden, url: server.url + '/mcp', revise() { tools = revised; } };
+  return { ...server, images, success, failure, calls, forbidden, unready, url: server.url + '/mcp', revise() { tools = revised; } };
 }

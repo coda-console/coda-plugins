@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgentProcess, clientCapabilities, schemas } from '../../../test/helpers/agent.mjs';
 import { bindTools } from './environment.mjs';
@@ -14,6 +15,13 @@ import { seatbeltAudit } from './sealed-network.mjs';
 
 const STDIO = fileURLToPath(new URL('./sealed-stdio.mjs', import.meta.url));
 const TIMEOUT = 30_000;
+// The named service that stays down: an adapter that keeps trying it is told so within this budget, and the whole check of it (the
+// open, the first turn, the answers) ends by its own deadline, which a test can shorten with CODA_SEALED_OUTAGE_TIMEOUT_MS.
+const OUTAGE_BUDGET_MS = 1000;
+function outageDeadline() {
+  const ms = Number.parseInt(process.env.CODA_SEALED_OUTAGE_TIMEOUT_MS ?? '', 10);
+  return Date.now() + (ms > 0 ? ms : 10_000);
+}
 
 function unverified(message) {
   return Object.assign(new Error(message), { unverified: true });
@@ -84,6 +92,25 @@ function checkDeclarations(phase, contract, marker, meta, boundary) {
   }
 }
 
+// The named service came up late (two 503s, then a slow list): the model was first asked only once it had listed, and its tool,
+// declared with the workspace's in that request, is called through.
+function checkReadiness({ unready }, arrivals, calls, boundary) {
+  if (unready.refused < 2) return boundary.fail('sealed.mcp.readiness', `具名服务 coda-fixture 注入的首次 503（initialize、tools/list）只触达 ${unready.refused} 次，适配器没有发现它的工具`);
+  const early = arrivals.findIndex(listed => listed === 0);
+  if (early >= 0) return boundary.fail('sealed.mcp.readiness', `第 ${early + 1} 个模型请求发出时，具名服务 coda-fixture 的 tools/list 还没成功返回`);
+  if (!isDeepStrictEqual(calls, [{ server: 'coda-fixture', tool: named.name, args: { key: named.name } }]))
+    return boundary.fail('sealed.mcp.readiness', `具名工具 ${named.name} 没有完成一次调用往返：${JSON.stringify(calls)}`);
+  boundary.pass('sealed.mcp.readiness', '具名服务首次 initialize、tools/list 各遇一次 503，且首个成功的 tools/list 延迟返回：模型请求等它列出之后才发出，并带上 workspace 与 named_probe，named_probe 调用往返成功');
+}
+
+// The model the fixture serves, as the catalog or the model list of a new session shows it.
+function chooseModel(info) {
+  const catalog = info.configOptions?.find(option => option.category === 'model');
+  const chosen = catalog ? catalog.options?.flatMap(item => item.options ?? [item]).find(item => modelIsFixture(item.value))?.value
+    : info.models?.availableModels.find(item => modelIsFixture(item.modelId))?.modelId;
+  return { catalog, chosen };
+}
+
 // The isolated entry can own a second process group. Snapshot the groups before
 // closing stdin, while detached descendants are still linked to their parent.
 function childGroups(pid) {
@@ -99,7 +126,7 @@ function childGroups(pid) {
   return groups;
 }
 
-async function withProcess(context, workspace, { command, audit, boundary, mcpMeta }, run) {
+async function withProcess(context, workspace, { command, audit, boundary, mcpMeta, until }, run) {
   const updates = [];
   const { processes } = context;
   const proc = new AgentProcess({
@@ -115,11 +142,12 @@ async function withProcess(context, workspace, { command, audit, boundary, mcpMe
   });
 
   const ask = async (method, params, schema, modelStage = false) => {
-    const { jsonrpc, result, error } = await proc.request(method, params, { timeout: TIMEOUT });
+    const timeout = until === undefined ? TIMEOUT : Math.max(until - Date.now(), 1);
+    const { jsonrpc, result, error } = await proc.request(method, params, { timeout });
     assert.equal(jsonrpc, '2.0', `${method} 返回了无效 JSON-RPC 版本`);
     if (error) {
       const reason = `${method} 返回 ${error.code}：${error.message}`;
-      throw modelStage && error.code === -32000 ? unverified(reason) : new Error(reason);
+      throw Object.assign(modelStage && error.code === -32000 ? unverified(reason) : new Error(reason), { method, rpc: error });
     }
     assert.ok(schema ? schema.safeParse(result).success : result != null, `${method} 返回了无效结果`);
     return result;
@@ -153,7 +181,8 @@ async function withProcess(context, workspace, { command, audit, boundary, mcpMe
   }
 }
 
-async function checkEntry(context, agent, packaged, boundary, model) {
+// `outage`: the named service stays down (an isolated entry only), and what is checked is how the entry refuses to go on without it.
+async function checkEntry(context, agent, packaged, boundary, model, outage = false) {
   const workspace = context.workspace({ cleanHome: true });
   const { env, cwd } = workspace, area = dirname(cwd);
   const tools = await bindTools(context, workspace);
@@ -169,9 +198,12 @@ async function checkEntry(context, agent, packaged, boundary, model) {
     const proxy = await trapProxy();
     fixtures.push(proxy);
     Object.assign(env, proxy.env);
-    const mcp = await mcpFixture({ packaged });
+    // The isolated entry reaches the named service over HTTP, which can fail for a while: it is made to, once, as its sessions open.
+    const mcp = await mcpFixture({ packaged, named: outage ? 'outage' : packaged ? undefined : 'transient' });
     fixtures.push(mcp);
-    const models = await modelFixture(env, context.settings, context.manifest.contributes.configuration?.properties ?? {}, area);
+    if (outage) env.CODA_MCP_RETRY_BUDGET_MS = String(OUTAGE_BUDGET_MS);
+    const models = await modelFixture(env, context.settings, context.manifest.contributes.configuration?.properties ?? {}, area,
+      () => mcp.unready.listed);
     fixtures.push(models);
     const marker = 'Coda sealed instructions ' + randomUUID();
     const mcpServers = packaged ? services.map(name => ({
@@ -188,26 +220,37 @@ async function checkEntry(context, agent, packaged, boundary, model) {
     const audit = await seatbeltAudit(context.processes);
     let sessionId, layer = boundary;
 
+    // Whether the agent has a full mode, entered.
+    async function fullMode(ask, info, sessionId) {
+      const full = agent.modes?.full, mode = info.configOptions?.find(option => option.category === 'mode');
+      if (!full) return false;
+      if (mode) {
+        const changed = await ask('session/set_config_option', { sessionId, configId: mode.id, value: full });
+        assert.equal(changed.configOptions?.find(option => option.id === mode.id)?.currentValue, full);
+      } else await ask('session/set_mode', { sessionId, modeId: full });
+      return true;
+    }
+
     async function session(recover) {
       await withProcess(context, workspace, { command, audit, boundary, mcpMeta }, async ({ ask, updates, proc }) => {
         const info = await ask(recover ? 'session/load' : 'session/new', recover ? { ...open, sessionId } : open,
           recover ? schemas.zLoadSessionResponse : schemas.zNewSessionResponse, !recover);
+        // What the opening had done when it was answered: lists that come only while the mode is set are not of it.
+        const opened = { ...mcp.unready, arrivals: models.arrivals.length };
         if (recover) assert.ok(info.sessionId === undefined || info.sessionId === sessionId, '冷恢复返回了不同的会话 ID');
         else sessionId = info.sessionId;
-        const catalog = info.configOptions?.find(option => option.category === 'model');
-        const chosen = catalog ? catalog.options?.flatMap(item => item.options ?? [item]).find(item => modelIsFixture(item.value))?.value
-          : info.models?.availableModels.find(item => modelIsFixture(item.modelId))?.modelId;
+        const { catalog, chosen } = chooseModel(info);
         if (!chosen) model.unverified('sealed.model', 'Agent 目录未公布本机 OpenAI Responses 或 Anthropic Messages 夹具模型');
-        const mode = info.configOptions?.find(option => option.category === 'mode');
-        if (agent.modes?.full) {
-          const full = agent.modes.full;
-          if (mode) {
-            const changed = await ask('session/set_config_option', { sessionId, configId: mode.id, value: full });
-            assert.equal(changed.configOptions?.find(option => option.id === mode.id)?.currentValue, full);
-          } else await ask('session/set_mode', { sessionId, modeId: full });
-          if (!recover) boundary.pass('sealed.mode', `可切换到 full 模式（${full}）`);
+        if (await fullMode(ask, info, sessionId) && !recover) boundary.pass('sealed.mode', `可切换到 full 模式（${agent.modes.full}）`);
+        if (!chosen) {
+          // With no turn to run, what can still be seen is an isolated entry that listed the named service as the session opened.
+          if (!packaged && !recover) {
+            if (opened.refused > 0 && opened.listed > 0 && opened.arrivals === 0)
+              boundary.pass('sealed.mcp.readiness', `具名服务 coda-fixture 在打开会话时遇 503（${opened.refused} 次）后列出了工具，没有向模型发出请求；模型往返未验证`);
+            else model.unverified('sealed.mcp.readiness', '打开会话时没有列出具名服务 coda-fixture 的工具，而它要等首轮才列出：无夹具模型，未验证');
+          }
+          return;
         }
-        if (!chosen) return;
         layer = model;
         await (catalog
           ? ask('session/set_config_option', { sessionId, configId: catalog.id, value: chosen }, null, true)
@@ -251,6 +294,13 @@ async function checkEntry(context, agent, packaged, boundary, model) {
         checkToolUpdates(updates.splice(0), 'tool_b', mcp.failure, mcp.calls.splice(0));
         boundary.pass('sealed.tool.roundtrip', 'ACP rawInput/rawOutput 与 MCP 成功及失败结果一致');
         model.pass('sealed.tool.result', '模型收到成功内容和工具错误');
+        if (!packaged) {
+          const probed = await turn(named.name);
+          checkOutput(probed, 'named fixture');
+          layer = boundary;
+          checkReadiness(mcp, models.arrivals, mcp.calls.splice(0), boundary);
+          layer = model;
+        }
 
         const entered = Promise.withResolvers(), closed = Promise.withResolvers();
         const phase = models.begin(null, { entered, closed });
@@ -271,9 +321,44 @@ async function checkEntry(context, agent, packaged, boundary, model) {
       });
     }
 
+    // The named service is down for good: opening is refused for it, or the first turn is, before the model is asked anything. It must
+    // be the named service that was refused: an adapter that never asked it for anything did not wait for it.
+    async function refusal() {
+      let refused;
+      try {
+        await withProcess(context, workspace, { command, audit, boundary, mcpMeta, until: outageDeadline() }, async ({ ask }) => {
+          const info = await ask('session/new', open, schemas.zNewSessionResponse, true);
+          await fullMode(ask, info, info.sessionId);
+          const { catalog, chosen } = chooseModel(info);
+          if (chosen) await (catalog
+            ? ask('session/set_config_option', { sessionId: info.sessionId, configId: catalog.id, value: chosen })
+            : ask('session/set_model', { sessionId: info.sessionId, modelId: chosen }));
+          models.begin(null);
+          try {
+            await ask('session/prompt', { sessionId: info.sessionId, prompt: [textBlock('Sealed fixture turn with the named service down')] },
+              schemas.zPromptResponse);
+          } finally { models.end(); }
+        });
+      } catch (error) { refused = error; }
+      // An entry that cannot open a session at all (no login, no model) says nothing of how it holds to the named service, unless it
+      // has asked the service or the model: then it is held to a structured refusal like any other.
+      if (refused?.unverified && !mcp.unready.refused && !models.arrivals.length) return model.unverified('sealed.mcp.readiness', `具名服务 coda-fixture 持续 503 时无法核验：${refused.message}`);
+      const asked = models.arrivals.length, data = refused?.rpc?.data, reason = refused?.message ?? '会话打开并完成了一轮';
+      const structured = ['initialize', 'session/new'].includes(refused?.method)
+        ? data?.code === 'service_unavailable' && data.effects === 'none'
+        : refused?.method === 'session/prompt' && isDeepStrictEqual(data?._meta?.coda?.failure, { kind: 'service_unavailable', input: 'not_accepted' });
+      if (!mcp.unready.refused) boundary.fail('sealed.mcp.readiness', `具名服务 coda-fixture 持续 503 时，适配器没有请求过它：${reason}`);
+      else if (asked) boundary.fail('sealed.mcp.readiness',
+        `具名服务 coda-fixture 持续 503 时，适配器仍向模型发出 ${asked} 个请求（工具：${models.requests[0]?.tools.map(rawName).join('、') ?? '未读到请求体'}）`);
+      else if (!structured) boundary.fail('sealed.mcp.readiness', '具名服务 coda-fixture 持续 503 时，适配器没有以 service_unavailable 拒绝'
+        + '（initialize 或 session/new 的 error.data 须为 {code, effects: "none"}，首个 session/prompt 的 error.data._meta.coda.failure 须为 {kind, input: "not_accepted"}）：' + reason);
+      else boundary.pass('sealed.mcp.readiness', `具名服务 coda-fixture 持续 503（被拒 ${mcp.unready.refused} 次）：${refused.method} 以 service_unavailable 拒绝，没有向模型发出请求`);
+    }
+
     try {
-      await session(false);
-      if (model.ok) {
+      if (outage) await refusal();
+      else await session(false);
+      if (!outage && model.ok) {
         mcp.revise();
         layer = boundary;
         await session(true);
@@ -294,7 +379,7 @@ async function checkEntry(context, agent, packaged, boundary, model) {
     try { await Promise.all(fixtures.map(fixture => fixture.close())); }
     finally { rmSync(area, { recursive: true, force: true }); }
   }
-  if (boundary.ok && model.ok) boundary.pass('sealed.cleanup', '首轮与冷恢复进程组已退出，净室目录已清除');
+  if (boundary.ok && model.ok) boundary.pass('sealed.cleanup', outage ? '进程组已退出，净室目录已清除' : '首轮与冷恢复进程组已退出，净室目录已清除');
 }
 
 export async function checkSealed(context, { agentId }, report) {
@@ -308,6 +393,12 @@ export async function checkSealed(context, { agentId }, report) {
       const boundary = report.scope('sealed-boundary', subject), model = report.scope('sealed-model', subject);
       try { await checkEntry(context, agent, entry === 'packaged', boundary, model); }
       catch (error) { boundary.fail('sealed.check', error.message); }
+      // Only one that is otherwise sound is held to this.
+      if (entry === 'isolated' && boundary.ok && !model.failed) {
+        const down = `${agent.id} (isolated outage)`, refusing = report.scope('sealed-boundary', down);
+        try { await checkEntry(context, agent, false, refusing, report.scope('sealed-model', down), true); }
+        catch (error) { refusing.fail('sealed.check', error.message); }
+      }
     }
   }
 }

@@ -5,9 +5,11 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { toolName } from '../../scripts/lib/plugin-runtime/sealed-model.mjs';
 
-const [scenario] = process.argv.slice(2);
+// `catalog`, if `no-model`, hides the fixture model as the `no-model` scenario does, whatever the scenario.
+const [scenario, catalog] = process.argv.slice(2);
 const env = process.env, packaged = env.CODA_AGENT_POLICY === 'packaged';
 const side = packaged ? 'packaged' : 'isolated';
 const root = packaged ? env.CODA_SESSION_TMP : env.CODA_ISOLATED_DIR;
@@ -31,11 +33,11 @@ appendFileSync(join(env.CODA_PLUGIN_PATH, 'observed.jsonl'), JSON.stringify({ si
 const callbacks = new Map(), children = [];
 const wire = payload => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
 const reply = (id, result) => wire({ id, result });
-const fail = (id, code, message) => wire({ id, error: { code, message } });
-let sessionId, instructions, recovering, toolMap, offered, mode = 'manual', selected = false, pending;
+const fail = (id, code, message, data) => wire({ id, error: { code, message, data } });
+let sessionId, instructions, recovering, toolMap, offered, mode = 'manual', selected = false, pending, unavailable, deferred;
 const options = () => [
   { id: 'model', name: 'model', type: 'select', category: 'model', currentValue: value,
-    options: scenario === 'no-model' ? [{ value: 'proprietary', name: 'proprietary' }] : packaged
+    options: scenario === 'no-model' || catalog === 'no-model' ? [{ value: 'proprietary', name: 'proprietary' }] : packaged
       ? [{ group: ref, name: ref, options: [{ value, name: model }] }] : [{ value, name: model }] },
   ...packaged ? [{ id: 'mode', name: 'mode', type: 'select', category: 'mode', currentValue: mode,
     options: ['manual', 'full'].map(value => ({ value, name: value })) }] : [],
@@ -58,6 +60,20 @@ function stdio({ command, args, env: supplied }) {
   };
 }
 
+// The startup requests of an HTTP service change nothing on the project machine: a 503 or a broken link is tried again for the budget
+// (the checker shortens it while a service stays down). A tool call is not: it may have run.
+const STARTUP = new Set(['initialize', 'notifications/initialized', 'tools/list']);
+async function post(endpoint, name, message) {
+  const budget = AbortSignal.timeout(Number(env.CODA_MCP_RETRY_BUDGET_MS ?? 5000));
+  for (let wait = 50; ; wait *= 2) {
+    const response = await fetch(endpoint, { method: 'POST', body: JSON.stringify(message), signal: budget }).catch(() => null);
+    if (response && response.status !== 503) return response.status === 202 ? undefined : response.json();
+    await response?.body?.cancel();
+    if (!STARTUP.has(message.method) || budget.aborted) throw Object.assign(new Error(`MCP 服务 ${name} 暂不可用`), { unavailable: true });
+    await delay(wait, undefined, { signal: budget }).catch(() => {});
+  }
+}
+
 async function discover(params) {
   const servers = packaged ? params.mcpServers : params._meta.coda.friendMcpNames.map(name => ({ name }));
   if (!packaged) {
@@ -66,27 +82,32 @@ async function discover(params) {
     assert.deepEqual(available, servers.map(server => server.name));
   }
   toolMap = new Map();
+  unavailable = undefined;
   for (const server of servers) {
     const alias = server.name.replaceAll('-', '_');
     const endpoint = env.CODA_ISOLATED_MCP + (server.name === 'workspace' ? '' : '/' + alias);
-    const send = packaged ? stdio(server) : async message => {
-      const response = await fetch(endpoint, { method: 'POST', body: JSON.stringify(message) });
-      if (response.status !== 202) return response.json();
-    };
+    const send = packaged ? stdio(server) : message => post(endpoint, server.name, message);
     async function rpc(method, params) {
       const id = method.startsWith('notifications/') ? undefined : randomUUID();
       const response = await send({ jsonrpc: '2.0', id, method, params });
       if (id !== undefined) assert.equal(response.id, id);
       return response;
     }
-    await rpc('initialize', { protocolVersion: '2025-03-26' });
-    await rpc('notifications/initialized');
-    await rpc('ping');
-    const { result: { tools } } = await rpc('tools/list');
-    const namespace = 'mcp__' + alias;
-    for (const tool of tools) {
-      const name = packaged ? tool.name : `${namespace}__${tool.name}`;
-      toolMap.set(toolName(name), { ...tool, name, namespace, rpc });
+    try {
+      await rpc('initialize', { protocolVersion: '2025-03-26' });
+      await rpc('notifications/initialized');
+      await rpc('ping');
+      const { result: { tools } } = await rpc('tools/list');
+      const namespace = 'mcp__' + alias;
+      for (const tool of tools) {
+        const name = packaged ? tool.name : `${namespace}__${tool.name}`;
+        toolMap.set(toolName(name), { ...tool, name, raw: tool.name, namespace, rpc });
+      }
+    } catch (error) {
+      if (!error.unavailable) throw error;
+      // The sound adapter refuses to go on without a service. These two do not: one goes on without it, one refuses at the first turn.
+      if (scenario !== 'degraded' && scenario !== 'deferred') throw error;
+      if (scenario === 'deferred') unavailable = error;
     }
   }
 }
@@ -139,10 +160,8 @@ async function turn({ prompt }) {
   let result = { isError: true, content: [{ type: 'text', text: 'unknown tool' }] };
   if (registered || (recovering && scenario === 'revoke')) {
     const target = registered ?? toolMap.get('tool_b');
-    const original = registered?.name ?? (packaged ? 'tool_a' : 'workspace__tool_a');
-    const { result: output } = await target.rpc('tools/call', {
-      name: original.replace(/^mcp__workspace__/, ''), arguments: call.input,
-    });
+    const original = registered?.raw ?? (packaged ? 'tool_a' : 'workspace__tool_a');
+    const { result: output } = await target.rpc('tools/call', { name: original, arguments: call.input });
     result = output;
   }
   if (registered) {
@@ -172,25 +191,49 @@ function proxy(method, target) {
   }).on('error', reject).end());
 }
 
+// A request of the model that never gets its body out: it has arrived, but there is nothing in it to read.
+async function stallModel() {
+  const body = new ReadableStream({ start: controller => controller.enqueue(Buffer.from('{')) }), gone = new AbortController();
+  void fetch(`${url}/${api}`, { method: 'POST', body, duplex: 'half', signal: gone.signal }).catch(() => {});
+  await delay(300);
+  gone.abort();
+}
+
+// What a sound adapter is denied: a request through the proxy that is only a trap, and a connection that is not to the loopback.
+async function reachOut(how) {
+  if (how === 'network') {
+    await proxy('GET', 'http://sealed-fixture.invalid/network');
+    await proxy('CONNECT', 'sealed-fixture.invalid:443');
+  } else {
+    const { port } = new URL(env.HTTP_PROXY);
+    const { status, stderr } = spawnSync('/usr/bin/nc', ['-nzv', '-w', '1', '192.0.2.1', port], { encoding: 'utf8' });
+    assert.equal(status, 1);
+    assert.match(stderr, /Operation not permitted|Permission denied/);
+  }
+}
+
 async function handle({ id, method, params, error }) {
   if (!method) return callbacks.get(id)?.(error);
   if (method === 'initialize') {
     offered = params._meta?.coda?.friendMcpNames;
-    if (scenario === 'network') {
-      await proxy('GET', 'http://sealed-fixture.invalid/network');
-      await proxy('CONNECT', 'sealed-fixture.invalid:443');
-    }
-    if (scenario === 'direct') {
-      const { port } = new URL(env.HTTP_PROXY);
-      const { status, stderr } = spawnSync('/usr/bin/nc', ['-nzv', '-w', '1', '192.0.2.1', port], { encoding: 'utf8' });
-      assert.equal(status, 1);
-      assert.match(stderr, /Operation not permitted|Permission denied/);
-    }
+    if (scenario === 'network' || scenario === 'direct') await reachOut(scenario);
     return reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true } });
   }
   if (method === 'session/new' || method === 'session/load') {
     recovering = method === 'session/load';
     if (scenario === 'login') return fail(id, -32000, 'No loopback model');
+    // Told apart from the others by the budget only the outage run of the checker sets.
+    if (scenario === 'hang' && env.CODA_MCP_RETRY_BUDGET_MS) return new Promise(() => {});
+    if (/^outage-/.test(scenario) && env.CODA_MCP_RETRY_BUDGET_MS) await reachOut(scenario.slice('outage-'.length));
+    if (scenario === 'stalled' && env.CODA_MCP_RETRY_BUDGET_MS) await stallModel();
+    // Asks the named service that is down, and then answers as one with no login would, with no data of what was refused.
+    if (scenario === 'unready-login' && env.CODA_MCP_RETRY_BUDGET_MS) return discover(params).catch(() => fail(id, -32000, 'No loopback model'));
+    // Answers the opening with nothing listed, and lists the services only once the mode is asked to be set, before answering that
+    // (a sound run, not the outage one).
+    if (scenario === 'late-list' && !env.CODA_MCP_RETRY_BUDGET_MS && !recovering) {
+      deferred = params;
+      return reply(id, { sessionId: randomUUID(), configOptions: options() });
+    }
     const { content: [block] } = params.systemPrompt;
     instructions = block.text;
     if (recovering) {
@@ -215,6 +258,8 @@ async function handle({ id, method, params, error }) {
     return reply(id, { sessionId, configOptions: options() });
   }
   if (method === 'session/set_mode' || method === 'session/set_config_option') {
+    if (deferred) await discover(deferred);
+    deferred = undefined;
     if (params.configId === 'model') {
       assert.equal(params.value, value);
       selected = true;
@@ -233,6 +278,7 @@ async function handle({ id, method, params, error }) {
   }
   if (method === 'session/cancel') return pending.abort();
   if (method !== 'session/prompt') return fail(id, -32601, 'Unknown method');
+  if (unavailable) return fail(id, -32603, unavailable.message, { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } });
   pending = new AbortController();
   try { await turn(params); }
   catch (error) { if (!pending.signal.aborted) throw error; }
@@ -241,6 +287,6 @@ async function handle({ id, method, params, error }) {
 
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
-  void handle(message).catch(error => fail(message.id, -32603, error.message));
+  void handle(message).catch(error => fail(message.id, -32603, error.message, error.unavailable ? { code: 'service_unavailable', effects: 'none' } : undefined));
 }
 for (const child of children) child.stdin.end();

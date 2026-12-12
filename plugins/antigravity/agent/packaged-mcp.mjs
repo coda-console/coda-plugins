@@ -6,12 +6,14 @@ import { createServer } from 'node:net';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readFrames } from '@coda-console/protocol/frames';
-import { eagerTools, rpc, sendFrame } from './sealed-runtime.mjs';
+import { eagerTools, retryBudget, rpc, sendFrame } from './sealed-runtime.mjs';
 import { fileURLToPath } from 'node:url';
 
 const relayFile = fileURLToPath(new URL('./packaged-mcp-stdio.mjs', import.meta.url));
 const frames = stream => readFrames(Readable.toWeb(stream), { maxBytes: 16 * 1024 * 1024 });
-const unavailable = () => Object.assign(new Error('封装会话的 Coda MCP 工具暂不可用'), { rpcCode: -32603 });
+// What fails the opening is a passing unavailability: nothing was done, the opening may be made again.
+const unavailable = () => Object.assign(new Error('封装会话的 Coda MCP 工具暂不可用'),
+  { rpcCode: -32603, data: { code: 'service_unavailable', effects: 'none' } });
 
 export async function connectCodaMcp({ server: descriptor, grants }, signal) {
   const child = spawn(descriptor.command, descriptor.args, { stdio: ['pipe', 'pipe', 'ignore'],
@@ -54,7 +56,7 @@ export async function connectCodaMcp({ server: descriptor, grants }, signal) {
   const reading = readHost();
   const abort = () => { void close(); };
   signal.addEventListener('abort', abort, { once: true });
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(9000)]);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(retryBudget(9000))]);
   const request = async (method, params) => {
     deadline.throwIfAborted();
     const id = ++next, got = Promise.withResolvers();

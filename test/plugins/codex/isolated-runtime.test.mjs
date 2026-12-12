@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readFrames, writeFrames } from '@coda-console/protocol/frames';
@@ -16,6 +17,7 @@ import { AccountIpcServer } from '../../../plugins/codex/lib/ipc.mjs';
 import { registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runtime.mjs';
 import { FRAME_BYTES, openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
 import { reverseTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
+import { codaSealed, sealRuntime } from '../../../plugins/codex/agent/sealed-adapter.mjs';
 import { isolatedCommand, packagedConfig, nativeCodex } from '../../../plugins/codex/agent/isolated-config.mjs';
 import { assertNativeMcpTools, png } from './mcp-fixture.mjs';
 
@@ -132,7 +134,7 @@ test('the borrow launcher preserves the Node adapter environment allowlist', asy
   const directory = await mkdtemp(join(tmpdir(), 'coda-codex-borrow-launch-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const host = Object.fromEntries(['HOME', 'CODEX_HOME', 'OPENAI_API_KEY', 'CODA_PLUGIN_STATE', 'CODA_PLUGIN_SETTINGS',
-    'CODA_MODEL_PROVIDERS', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']
+    'CODA_MODEL_PROVIDERS', 'CODA_MCP_DISCOVERY_TIMEOUT_MS', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']
     .map(name => [name, 'test-' + name]));
   const unrelated = { CODA_TOKEN: 'test-token', CODEX_API_KEY: 'test-codex-key', NODE_OPTIONS: 'test-node-options' };
   const original = Object.fromEntries(Object.keys({ ...host, ...unrelated }).map(name => [name, process.env[name]]));
@@ -176,7 +178,9 @@ test('nativeCodex resolves the locked macOS and Linux packages to their native e
   assert.throws(() => nativeCodex('linux', 'ia32'), /不支持此平台：linux-ia32/);
 });
 
-async function nativeSession(t, { catalogOverride, initialModel = 'first/test-first', notes = true, login = 'apiKey', legacy = false } = {}) {
+// `fault(server, method, count, id)`: a response to give instead of the project machine's (`count`: how many times that method has been
+// asked of that server). `open: false` leaves the session for the test to open.
+async function nativeSession(t, { catalogOverride, initialModel = 'first/test-first', notes = true, login = 'apiKey', legacy = false, fault, open = true } = {}) {
   const updates = [], callbacks = [];
   const mcp = { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }] };
   const select = body => body.input.findLastIndex(item => item.type === 'function_call_output') < body.input.findLastIndex(item => item.role === 'user')
@@ -260,6 +264,8 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
             CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['first', 'second'],
               ...login === 'managed' && { 'codex.accountHosting': 'remote' } }),
             CODA_MODEL_PROVIDERS: JSON.stringify(providers),
+            // What the launcher passes on of the host's environment (adapterEnv).
+            ...options.env.CODA_MCP_DISCOVERY_TIMEOUT_MS && { CODA_MCP_DISCOVERY_TIMEOUT_MS: options.env.CODA_MCP_DISCOVERY_TIMEOUT_MS },
           } });
         child.exited = new Promise(resolve => child.once('close', resolve));
         children.push(child);
@@ -269,6 +275,8 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
       async forward({ server, body }) {
         const { id, method, params } = JSON.parse(body);
         callbacks.push([server, method]);
+        const faulty = fault?.(server, method, callbacks.filter(call => call[0] === server && call[1] === method).length, id);
+        if (faulty) return faulty;
         if (id === undefined) return { status: 202, body: '' };
         let result, error;
         if (method === 'initialize')
@@ -323,8 +331,8 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
   const session = { cwd: '/project', mcpServers: [{ name: 'injected', type: 'http', url: providers.second.url, headers: [] }],
     _meta: { coda: { friendMcpNames: notes ? ['notes', 'controller'] : [] } },
     systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'BORROWED-SYSTEM-PROMPT' }] } };
-  const opened = await send('session/new', session);
-  return { f, children, callbacks, reading: active.reading, session, sessionId: opened.sessionId, opened,
+  const opened = open ? await send('session/new', session) : undefined;
+  return { f, children, callbacks, reading: active.reading, session, sessionId: opened?.sessionId, opened,
     send, reply: (method, params) => active.reply(method, params), initialized: active.initialized, restart, first, second, own, access, mcp, updates };
 }
 
@@ -815,4 +823,366 @@ test('a resumed isolated session holds a named MCP service to what was saved, ev
   await refused({ workspace: [read], reports: [{ ...report, inputSchema: schema({ id: { type: 'string' }, note: { type: 'string' } }, ['id']) }] });
   await refused({ workspace: [read], reports: [report, { ...report, name: 'workspace__other' }] });
   await refused({ workspace: [read], reports: [report], audit: [{ ...report, name: 'workspace__audit' }] });
+});
+
+// How long the router tries a startup request again, for the tests that keep a service down.
+function retryBudget(t, ms) {
+  const before = process.env.CODA_MCP_RETRY_BUDGET_MS;
+  process.env.CODA_MCP_RETRY_BUDGET_MS = String(ms);
+  t.after(() => {
+    if (before === undefined) delete process.env.CODA_MCP_RETRY_BUDGET_MS;
+    else process.env.CODA_MCP_RETRY_BUDGET_MS = before;
+  });
+}
+const unavailable = status => ({ status, headers: {}, body: '' });
+
+// A router with a stand-in for the native CLI: it says `test/seen` of each open it is given, and answers the latest one (with `reply`) once
+// it is asked to cancel. `post` is a request of the CLI to the router, `open` the host's session open, `next` the next thing it said.
+async function routerSession(t, forward, reply = { code: -32603, message: 'required MCP server failed to start' }) {
+  const directory = await mkdtemp(join(tmpdir(), 'coda-codex-router-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = `
+    const { createInterface } = require('node:readline');
+    let open;
+    createInterface({ input: process.stdin }).on('line', line => {
+      const message = JSON.parse(line);
+      if (message.method === 'session/new') {
+        open = message.id;
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'test/seen', params: { id: open } }));
+      }
+      if (message.method === 'session/cancel') console.log(JSON.stringify({ jsonrpc: '2.0', id: open, error: JSON.parse(process.argv[1]) }));
+    });`;
+  let url;
+  const stop = new AbortController();
+  const runtime = await openIsolated({
+    frames: { read: readFrames },
+    async spawn(command, args, options) {
+      url = args.at(-1);
+      const child = spawn(command, ['-e', script, JSON.stringify(reply)], { ...options, detached: true });
+      child.exited = new Promise(resolve => child.once('close', resolve));
+      return child;
+    },
+  }, { directory, stop, signal: stop.signal, forward });
+  t.after(async () => { stop.abort(); await runtime.done; });
+  const output = runtime.output[Symbol.asyncIterator]();
+  const router = {
+    post: (method, signal) => fetch(url + 'notes', { method: 'POST', signal,
+      body: JSON.stringify({ jsonrpc: '2.0', id: method === 'notifications/initialized' ? undefined : 1, method, params: {} }) }),
+    names: async () => (await fetch(url)).json(),
+    open: (id = 7, names = ['notes']) => runtime.send(rpc(id, 'session/new', { cwd: '/project', _meta: { coda: { friendMcpNames: names } } })),
+    notify: names => runtime.send({ jsonrpc: '2.0', method: 'session/new', params: { cwd: '/project', _meta: { coda: { friendMcpNames: names } } } }),
+    next: async () => (await output.next()).value,
+    cancel: () => runtime.send({ jsonrpc: '2.0', method: 'session/cancel', params: {} }),
+    async answered() {
+      await router.cancel();
+      let frame;
+      do frame = await router.next(); while (frame.method);
+      return frame;
+    },
+  };
+  return router;
+}
+
+test('the router tries a startup request again while the project machine fails it for a moment, and never a tool call', { timeout: 15_000 }, async t => {
+  const asked = [];
+  const router = await routerSession(t, async ({ server, body }) => {
+    const { method } = JSON.parse(body), count = asked.filter(each => each === method).length;
+    asked.push(method);
+    if (method === 'initialize' && count < 1) return unavailable(503);
+    if (method === 'tools/list' && count < 1) throw new Error('fetch failed');
+    if (method === 'tools/list' && count < 2) return unavailable(504);
+    if (method === 'tools/call') return unavailable(503);
+    return { status: method.startsWith('notifications/') ? 202 : 200, headers: { 'content-type': 'application/json' }, body: '{}' };
+  });
+  await router.open();
+  for (const [method, status] of [['initialize', 200], ['notifications/initialized', 202], ['tools/list', 200], ['tools/call', 503]]) {
+    assert.equal((await router.post(method)).status, status, method);
+  }
+  assert.deepEqual(asked, ['initialize', 'initialize', 'notifications/initialized', 'tools/list', 'tools/list', 'tools/list', 'tools/call']);
+});
+
+test('a startup request that keeps failing is answered with the status of the last failure, without its words, once the budget is spent, and is not tried again after', { timeout: 15_000 }, async t => {
+  retryBudget(t, 400);
+  let asked = 0;
+  const router = await routerSession(t, async () => { asked++; return { status: 503, headers: { 'content-type': 'text/plain' }, body: 'maintenance; retry: later' }; });
+  await router.open();
+  const answer = await router.post('tools/list');
+  assert.equal(answer.status, 503);
+  assert.equal(await answer.text(), '');
+  const tries = asked;
+  assert.ok(tries > 1);
+  await delay(600);
+  assert.equal(asked, tries);
+});
+
+test('a try in flight ends with the budget, and with the connection of the caller, and neither is tried again', { timeout: 15_000 }, async t => {
+  retryBudget(t, 300);
+  let asked = 0;
+  const entered = [Promise.withResolvers(), Promise.withResolvers()];
+  const router = await routerSession(t, (_, signal) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason));
+    entered[asked++].resolve();
+  }));
+  await router.open();
+  // The budget: the request hangs, the deadline cuts it, and the router says so.
+  assert.equal((await router.post('initialize')).status, 502);
+  assert.equal(asked, 1);
+  // The caller: it goes while the try is in flight, and no other is made.
+  const caller = new AbortController(), gone = router.post('tools/list', caller.signal).catch(error => error);
+  await entered[1].promise;
+  caller.abort();
+  assert.equal((await gone).name, 'AbortError');
+  await delay(500);
+  assert.equal(asked, 2);
+});
+
+// What the adapter marks of an open the native CLI failed for its services: what the router, which gave up on them, takes to be theirs.
+const servicesOf = servers => ({ code: -32603, message: 'Internal error',
+  data: { message: 'Failed to initialize session: required MCP servers failed to initialize: ' + servers.join('; '), _meta: { coda: { mcpUnavailable: { servers } } } } });
+const services = servicesOf(['notes']);
+const unavailableData = { code: 'service_unavailable', effects: 'none' };
+for (const [title, method, forward, failure, rewritten] of [
+  ['its services, after the router gave up on them', 'tools/list', () => unavailable(503), services, true],
+  ['its services, after the router tried again and they came through', 'tools/list', (() => { let asked = 0; return () => asked++ ? undefined : unavailable(503); })(), services, false],
+  ['its services, after a tool call that failed', 'tools/call', ({ body }) => JSON.parse(body).method === 'tools/call' ? unavailable(503) : undefined, services, false],
+  ['its services, which the router never failed', 'tools/list', () => undefined, services, false],
+  ['a sign-in, although the router gave up on the services', 'tools/list', () => unavailable(503), { code: -32000, message: 'Authentication required' }, false],
+  ['a sign-in that is marked for the services as well', 'tools/list', () => unavailable(503), { ...services, code: -32000 }, false],
+  ['a service the router did not give up on', 'tools/list', () => unavailable(503), servicesOf(['other']), false],
+  ['several services, one of which the router did not give up on', 'tools/list', () => unavailable(503), servicesOf(['notes', 'other']), false],
+  ['its services, which the error does not name', 'tools/list', () => unavailable(503), servicesOf([]), true],
+  ['a refusal, although the router gave up on the services', 'tools/list', () => unavailable(503), { code: -32601, message: 'Method not found' }, false],
+  ['its parameters, although the router gave up on the services', 'tools/list', () => unavailable(503), { code: -32602, message: 'Invalid params' }, false],
+  ['something else, although the router gave up on the services', 'tools/list', () => unavailable(503), { code: -32603, message: 'Internal error', data: { details: 'sign in again' } }, false],
+  ['an error that says what it is, although the router gave up on the services', 'tools/list', () => unavailable(503),
+    { code: -32603, message: 'Internal error', data: { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } } }, false],
+]) test(`an open that failed for ${title} is answered ${rewritten ? 'as service_unavailable that changed nothing' : 'as it was'}`, { timeout: 15_000 }, async t => {
+  retryBudget(t, 200);
+  const router = await routerSession(t, async request => await forward(request) ?? { status: 200, headers: {}, body: '{}' }, failure);
+  await router.open();
+  await router.post(method);
+  const { id, error } = await router.answered();
+  assert.equal(id, 7);
+  assert.deepEqual(error, rewritten ? { ...failure, data: unavailableData } : failure);
+});
+
+test('opens that overlap go one at a time: the second takes its services, and the failures seen, only once the first is answered', { timeout: 15_000 }, async t => {
+  retryBudget(t, 200);
+  const router = await routerSession(t, () => unavailable(503), services);
+  const first = router.open(7, ['notes']), second = router.open(8, ['other']);
+  await first;
+  assert.deepEqual(await router.names(), ['notes']);
+  assert.deepEqual((await router.next()).params, { id: 7 });
+  // The router gives up on the services while the first is open: the failure is the first's.
+  assert.equal((await router.post('tools/list')).status, 503);
+  await router.cancel();
+  const answer = await router.next();
+  assert.equal(answer.id, 7);
+  assert.deepEqual(answer.error, { ...services, data: unavailableData });
+  // Only now is the second let through, with its own services, and the child sees it after the answer to the first.
+  await second;
+  assert.deepEqual(await router.names(), ['other']);
+  assert.deepEqual((await router.next()).params, { id: 8 });
+  await router.cancel();
+  const last = await router.next();
+  assert.equal(last.id, 8);
+  assert.deepEqual(last.error, services);
+});
+
+test('a session open without a request ID is none: it is not waited for, does not hold the next, and does not touch the services', { timeout: 15_000 }, async t => {
+  const router = await routerSession(t, () => unavailable(503), services);
+  await router.open(7, ['notes']);
+  // Nobody answers these, so none may hold the slot: each returns at once, with the first open still unanswered.
+  await router.notify(['other']);
+  await router.open(null, ['other']);
+  await router.open(true, ['other']);
+  assert.deepEqual(await router.names(), ['notes']);
+  // The child saw the open, and nothing of the others before it answered.
+  assert.deepEqual((await router.next()).params, { id: 7 });
+  await router.cancel();
+  assert.equal((await router.next()).id, 7);
+});
+
+test('a startup request still in flight when its open is answered is let go with it, and what it gives up on later is not the next open\'s', { timeout: 15_000 }, async t => {
+  // The budget is far longer than the test: nothing but the end of the open can end the tries in it.
+  retryBudget(t, 10_000);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let tries;
+  // The request does not end by itself until it is let go, as one to a slow project machine does not.
+  const router = await routerSession(t, (_, signal) => { tries = signal; entered.resolve(); return release.promise; }, services);
+  await router.open(7, ['notes']);
+  const late = router.post('tools/list');
+  await entered.promise;
+  assert.equal(tries.aborted, false);
+  assert.equal((await router.answered()).id, 7);
+  assert.ok(tries.aborted);
+  assert.match(tries.reason.message, /开会话已有应答/);
+  await router.open(8, ['notes']);
+  release.resolve(unavailable(503));
+  assert.equal((await late).status, 503);
+  const { id, error } = await router.answered();
+  assert.equal(id, 8);
+  assert.deepEqual(error, services);
+});
+
+test('the historical discovery names the server it could not reach for a failure that passes, and for nothing a server answers', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'coda-isolated-discovery-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let answer;
+  const server = createServer(async (req, res) => {
+    const { id } = req.method === 'POST' ? JSON.parse(await new Response(req).text()) : {};
+    answer(req.method, res, id);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const tools = reverseTools(root, 'http://127.0.0.1:' + server.address().port + '/');
+  const refusal = id => JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601,
+    message: 'Failed to initialize session: required MCP servers failed to initialize: notes: x' } });
+  for (const [title, respond, unavailable] of [
+    ['a status the router answers while a server is not up', (_, res) => res.writeHead(503).end(), { server: 'notes' }],
+    ['a broken link', (_, res) => res.destroy(), { server: 'notes' }],
+    ['another status', (_, res) => res.writeHead(404).end(), undefined],
+    ['a refusal in a JSON-RPC error, whatever its words', (method, res, id) => res.end(method === 'GET' ? '["notes"]' : refusal(id)), undefined],
+    ['the list of services, which no server answers', (method, res) => method === 'GET' ? res.writeHead(503).end() : res.end('{}'), undefined],
+  ]) {
+    answer = (method, res, id) => method === 'GET' && !title.startsWith('the list') ? res.end('["notes"]') : respond(method, res, id);
+    const error = await tools.thread({}, false, async () => assert.fail('the thread was started')).then(() => assert.fail(title), error => error);
+    assert.deepEqual(error.unavailable, unavailable, title);
+  }
+});
+
+test('the adapter marks an open that failed for its services, and no other', async () => {
+  const threadId = randomUUID();
+  // `appServer` is what the app-server answers the thread's start or resume with, `discovery` what the historical tool discovery fails with.
+  const failure = async (method, { appServer, discovery }) => {
+    const configured = Object.fromEntries(['notes', 'coda-fixture', 'other_one', 'a'].map(name => [name, {}]));
+    sealRuntime({ tools: { hasManifest: () => !!discovery, nativeConfig: async () => configured, thread: async () => { throw discovery; } } });
+    try {
+      await codaSealed.thread({ sendRequest: async name => {
+        if (name === 'thread/loaded/list') return { data: [] };
+        throw appServer;
+      } }, { method, params: { threadId } });
+    } catch (error) { return error; }
+    assert.fail('the open succeeded');
+  };
+  const marked = error => JSON.parse(error.message);
+  const required = names => new Error(`error creating thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: ${names}`);
+  const down = Object.assign(new Error('反向 MCP HTTP 503（notes initialize）'), { unavailable: { server: 'notes' } });
+  const mark = servers => ({ message: undefined, _meta: { coda: { mcpUnavailable: { servers } } } });
+  for (const [method, fails, servers] of [
+    ['thread/start', { appServer: required('notes: handshaking failed') }, ['notes']],
+    ['thread/resume', { appServer: required('coda-fixture: x; other_one: y, when send initialize request: z') }, ['coda-fixture', 'other_one']],
+    ['thread/resume', { appServer: required('a: x'), discovery: undefined }, ['a']],
+    // What a server or a link said, which is of the same shape, names no service the call did not configure.
+    ['thread/start', { appServer: required('notes: HTTP 503: maintenance; retry: later, when send initialize request: x; code: 7') }, ['notes']],
+    ['thread/start', { appServer: required('maintenance; retry: later') }, []],
+    ['thread/resume', { discovery: down }, ['notes']],
+  ]) {
+    const error = await failure(method, fails);
+    assert.deepEqual(marked(error), { ...mark(servers), message: (fails.appServer ?? down).message });
+  }
+  // A sign-in, a refusal, an answer of a server that merely says the words, and what is not the app-server's answer to the thread: untouched.
+  const says = 'Failed to initialize session: required MCP servers failed to initialize: notes: x';
+  for (const [method, fails] of [
+    ['thread/start', { appServer: new Error('Your access token could not be refreshed. Please sign in again.') }],
+    ['thread/start', { appServer: new Error('required MCP servers failed to initialize: notes: x') }],
+    ['thread/resume', { appServer: new Error('thread is closing') }],
+    ['thread/resume', { discovery: new Error(`MCP 服务 notes 的 initialize 返回 JSON-RPC 错误 -32601：${says}`) }],
+    ['thread/resume', { discovery: Object.assign(new Error('反向 MCP HTTP 404（notes initialize）'), { unavailable: undefined }) }],
+    ['thread/resume', { discovery: new Error('反向 MCP 工具列表已变更，无法恢复隔离会话') }],
+  ]) assert.equal(await failure(method, fails), fails.appServer ?? fails.discovery, JSON.stringify([method, fails.appServer?.message ?? fails.discovery.message]));
+});
+
+test('native CLI starts its required MCP services once the project machine stops failing them for a moment', { timeout: 20_000 }, async t => {
+  const { send, sessionId, first, callbacks, mcp } = await nativeSession(t, {
+    fault: (server, method, count) => (method === 'initialize' || method === 'tools/list') && count === 1 ? unavailable(503) : undefined,
+  });
+  assert.equal(callbacks.filter(([, method]) => method === 'initialize').length, 2);
+  assert.equal(callbacks.filter(([, method]) => method === 'tools/list').length, 2);
+  mcp.call = { name: 'echo', arguments: { text: 'hi' } };
+  await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'use notes' }] });
+  assertNativeMcpTools(first.requests.slice(-1), NOTES);
+});
+
+for (const legacy of [false, true]) test(`an open ${legacy ? 'on the historical dynamic tools path' : 'on native MCP'} whose services keep failing is refused as service_unavailable`, { timeout: 20_000 }, async t => {
+  retryBudget(t, 600);
+  const { reply, session, callbacks, first } = await nativeSession(t, { legacy, open: false, fault: () => unavailable(503) });
+  const { error, result } = await reply('session/new', session);
+  assert.equal(result, undefined);
+  assert.deepEqual(error.data, { code: 'service_unavailable', effects: 'none' });
+  assert.ok(callbacks.length > 1);
+  assert.ok(callbacks.every(([, method]) => method === 'initialize'), JSON.stringify(callbacks));
+  assert.equal(first.requests.length, 0);
+});
+
+test('an open the native CLI fails for several services, one of which refused it in so many words, is not made unavailable by the other', { timeout: 20_000 }, async t => {
+  retryBudget(t, 400);
+  const refusal = id => ({ status: 200, headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } }) });
+  const { reply, session } = await nativeSession(t, { open: false, fault: (server, method, count, id) => server === 'notes' ? unavailable(503) : refusal(id) });
+  session._meta.coda.friendMcpNames = ['notes', 'other'];
+  const { error } = await reply('session/new', session);
+  assert.equal(error.code, -32603);
+  assert.match(error.message, /required MCP servers failed to initialize/);
+  assert.equal(error.data.code, undefined);
+  assert.deepEqual(error.data._meta.coda.mcpUnavailable.servers.toSorted(), ['notes', 'other']);
+});
+
+test('an open the native CLI fails for services whose gateway says "maintenance; retry: later" is refused as service_unavailable, the words not taken for a service', { timeout: 20_000 }, async t => {
+  retryBudget(t, 400);
+  const { reply, session, callbacks } = await nativeSession(t, {
+    open: false, fault: () => ({ status: 503, headers: { 'content-type': 'text/plain' }, body: 'maintenance; retry: later' }),
+  });
+  const { error, result } = await reply('session/new', session);
+  assert.equal(result, undefined);
+  assert.deepEqual(error.data, unavailableData);
+  assert.doesNotMatch(error.message, /maintenance|retry: later/);
+  assert.ok(callbacks.length > 1);
+});
+
+test('a thread the native CLI resumes is refused as service_unavailable, as one it starts is, once its services keep failing', { timeout: 20_000 }, async t => {
+  retryBudget(t, 500);
+  let down = false;
+  const { send, reply, session, sessionId } = await nativeSession(t, { fault: () => down ? unavailable(503) : undefined });
+  // A thread has something to resume once it has had a turn.
+  await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello' }] });
+  await send('session/close', { sessionId });
+  down = true;
+  const { error, result } = await reply('session/resume', { ...session, sessionId });
+  assert.equal(result, undefined);
+  assert.deepEqual(error.data, unavailableData);
+});
+
+test('a historical session load whose discovery deadline cuts a page short while the router tries it again is still refused as service_unavailable', { timeout: 20_000 }, async t => {
+  // The router would try the page for far longer than the discovery's whole deadline, which the adapter is given from the host's environment.
+  retryBudget(t, 30_000);
+  const before = process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS;
+  process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS = '2500';
+  t.after(() => {
+    if (before === undefined) delete process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS;
+    else process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS = before;
+  });
+  // The page tried again is held until the test ends: only the discovery's deadline ends its tries.
+  const held = Promise.withResolvers();
+  t.after(() => held.resolve(unavailable(503)));
+  let down = false, pages = 0, latched = false;
+  const { send, reply, session, sessionId, restart, mcp } = await nativeSession(t, { legacy: true,
+    fault: (_server, method, _count, id) => {
+      if (!down || method !== 'tools/list') return;
+      // The first list (the first page) comes at once with a next page; the second (that page) fails for a moment; the third (the router
+      // trying that page again) is held.
+      pages++;
+      if (pages === 1) return { status: 200, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, result: { tools: mcp.tools, nextCursor: 'tail' } }) };
+      if (pages === 2) return unavailable(503);
+      latched = true;
+      return held.promise;
+    } });
+  await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Write a historical transcript' }] });
+  await restart();
+  down = true;
+  const { error, result } = await reply('session/load', { ...session, sessionId });
+  assert.equal(result, undefined);
+  assert.equal(latched, true);
+  assert.deepEqual(error.data, unavailableData);
 });
