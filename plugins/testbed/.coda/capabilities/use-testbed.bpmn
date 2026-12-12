@@ -113,13 +113,13 @@
           <coda:env name="ADB" value="=find.adb" />
           <coda:env name="APP" value="=inputs.app" />
         </extensionElements>
-        <script>if [ "$PLATFORM" = android ]; then adb -s "$ADB" install -r "$APP"; else xcrun devicectl device install app --device "$UDID" "$APP"; fi</script>
+        <script>if [ "$PLATFORM" = mac ]; then echo "Mac 不支持用 use-testbed 安装 App" >&amp;2; exit 1; elif [ "$PLATFORM" = android ]; then adb -s "$ADB" install -r "$APP"; else xcrun devicectl device install app --device "$UDID" "$APP"; fi</script>
       </scriptTask>
       <sequenceFlow id="installed" sourceRef="install" targetRef="task" />
       <userTask id="task" name="=inputs.task" coda:status="{{find.name}} 交给会话使用">
         <documentation>{{inputs.instructions}}
 
-{{if find.platform = "android" then "安卓测试机 " + find.name + "（设备名 " + find.id + "，adb 地址 " + find.adb + "）由这个任务占着，直到答复：本会话（含子 Agent）用 testbed-sim run --kind " + find.id + " -- adb shell …（或别的用 adb 的命令，如 frida、scrcpy）操作它，命令里的 ANDROID_SERIAL 已是这台，命令结束不会交出设备。答复之后还在执行的命令随之停下，由保管方归还复原并熄屏；settings 以外的改动在答复里说明。" else "测试机 " + find.name + "（设备名 " + find.id + "，UDID " + find.udid + "）由这个任务占着，直到答复：本会话（含子 Agent）用 testbed-sim run --kind " + find.id + " -- &lt;命令&gt; 操作它，命令结束不会交出设备。答复之后还在执行的命令随之停下，" + (if find.personal then "个人设备直接交给下一位。" else "测试机切黑屏，再交给下一位。")}}
+{{if find.platform = "mac" then "Mac " + find.name + " 由本任务占用至答复。testbed-sim run --kind " + find.id + " -- &lt;命令&gt; 在发起机执行，不自动登录 Mac。" else if find.platform = "android" then "安卓测试机 " + find.name + "（设备名 " + find.id + "，adb 地址 " + find.adb + "）由这个任务占着，直到答复：本会话（含子 Agent）用 testbed-sim run --kind " + find.id + " -- adb shell …（或别的用 adb 的命令，如 frida、scrcpy）操作它，命令里的 ANDROID_SERIAL 已是这台，命令结束不会交出设备。答复之后还在执行的命令随之停下，由保管方归还复原并熄屏；settings 以外的改动在答复里说明。" else "测试机 " + find.name + "（设备名 " + find.id + "，UDID " + find.udid + "）由这个任务占着，直到答复：本会话（含子 Agent）用 testbed-sim run --kind " + find.id + " -- &lt;命令&gt; 操作它，命令结束不会交出设备。答复之后还在执行的命令随之停下，" + (if find.personal then "个人设备直接交给下一位。" else "测试机切黑屏，再交给下一位。")}}
 
 {{find.note}}</documentation>
       </userTask>
@@ -145,7 +145,7 @@
 
       <exclusiveGateway id="return-device" default="return-device-resident" />
       <sequenceFlow id="return-device-personal" sourceRef="return-device" targetRef="done">
-        <conditionExpression xsi:type="tFormalExpression">=find.personal or find.platform = "android"</conditionExpression>
+        <conditionExpression xsi:type="tFormalExpression">=find.personal or find.platform != "ios"</conditionExpression>
       </sequenceFlow>
       <sequenceFlow id="return-device-resident" sourceRef="return-device" targetRef="black" />
 
@@ -188,7 +188,7 @@
 
       <exclusiveGateway id="return-stopped" default="return-stopped-resident" />
       <sequenceFlow id="return-stopped-personal" sourceRef="return-stopped" targetRef="stopped">
-        <conditionExpression xsi:type="tFormalExpression">=find.personal or find.platform = "android"</conditionExpression>
+        <conditionExpression xsi:type="tFormalExpression">=find.personal or find.platform != "ios"</conditionExpression>
       </sequenceFlow>
       <sequenceFlow id="return-stopped-resident" sourceRef="return-stopped" targetRef="black-stop" />
 
