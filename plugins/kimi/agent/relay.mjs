@@ -57,7 +57,11 @@ export class KimiRelay {
         this.taken = record(message.params?.clientCapabilities?._meta?.coda?.unrecognized);
       } else if (['session/new', 'session/load'].includes(message.method)) this.asked.set(message.id, { cwd: message.params?.cwd, sessionId: message.params?.sessionId });
       else if (message.method === 'session/prompt') {
-        this.asked.set(message.id, { prompt: true }); this.prompts.add(message.id); this.sent.set(message.id, { at: Date.now(), quiet: true }); this.prompted++;
+        const at = Date.now(), sessionId = message.params?.sessionId;
+        const turns = this.turns?.sessionId === sessionId ? this.turns : null;
+        this.asked.set(message.id, { prompt: true }); this.prompts.add(message.id);
+        this.sent.set(message.id, { at, turns, quiet: true }); this.prompted++;
+        this.session?.prompt?.(sessionId, at);
       }
     }
     this.tell(message);
@@ -91,7 +95,8 @@ export class KimiRelay {
     const sole = !sent || (!this.sent.size && !this.prompts.size), prompted = this.prompted;
     const waiting = asked?.prompt || (!answer && !this.prompts.size && this.waits && !this.waits.handling && Date.now() >= this.lookedAt + this.every);
     this.queue = this.queue.then(async () => {
-      if (waiting) await this.look({ fresh: !!asked?.prompt });
+      if (waiting) await this.look({ fresh: !!asked?.prompt,
+        retryAt: sent && sole && message.result?.stopReason === 'end_turn' && !('usage' in message.result) ? sent.at : null });
       if (sent?.quiet && message.result?.stopReason === 'end_turn' && this.turns?.hold(sent.at, message)) { this.prompts.add(message.id); return; }
       // Kimi's ACP also rejects a prompt whose turn ended on a lost login with -32000 (the handshake's "not signed in"), no code in it; the
       // turn's own end says which it was, and mid-run it is an execution failure (-32603).
@@ -102,7 +107,8 @@ export class KimiRelay {
       // other prompt in the sets, and the count not moved while its look ran, which says one whose answer has arrived
       // as well: a failed answer, one that already carries usage of its own, or one whose turn does not pair with it
       // says none (usage.mjs) — an answer that cannot pair under-reports, never misreports.
-      if (sent) message = withUsage(message, sole && !this.sent.size && !this.prompts.size && prompted === this.prompted ? this.turns?.take(sent.at) ?? null : null);
+      if (sent?.turns && sent.turns === this.turns && sole && !this.sent.size && !this.prompts.size && prompted === this.prompted)
+        message = withUsage(message, sent.turns.take(sent.at));
       this.say(message);
       const sessionId = asked && !('error' in message) ? message.result?.sessionId ?? asked.sessionId : undefined;
       if (typeof sessionId === 'string') this.begin(sessionId, asked.cwd);
@@ -125,11 +131,23 @@ export class KimiRelay {
       detail: UNREAD[name](this.version) } });
   }
   // Waits, at most `hold`, for a look at the files: one begun after this, when `fresh`.
-  look({ fresh = false } = {}) {
+  look({ fresh = false, retryAt = null } = {}) {
     if (!this.session) return;
-    const looked = fresh && this.looking ? this.looking.then(() => this.observe()) : this.observe();
-    let timer;
-    return Promise.race([looked, new Promise(resolve => { timer = setTimeout(resolve, this.hold); })]).finally(() => clearTimeout(timer));
+    const session = this.session;
+    let timer, retry, expired = false;
+    const looked = async () => {
+      if (fresh && this.looking) await this.looking;
+      if (expired || this.session !== session) return;
+      await this.observe();
+      // ACP can beat the final wire append. Allow one more read within the
+      // original deadline, without resending the prompt or delaying a paired reply.
+      if (expired || retryAt === null || this.version !== SUPPORTED || this.session !== session ||
+          this.turns?.finished(retryAt) || this.sent.size || this.prompts.size) return;
+      await new Promise(resolve => { retry = setTimeout(resolve, 40); });
+      if (!expired && this.session === session && !this.sent.size && !this.prompts.size) await this.observe();
+    };
+    return Promise.race([looked(), new Promise(resolve => { timer = setTimeout(resolve, this.hold); })])
+      .finally(() => { expired = true; clearTimeout(timer); clearTimeout(retry); });
   }
   // The look going, or a new one. What it finds is told as soon as it is found.
   observe() {

@@ -24,7 +24,7 @@ import { join } from 'node:path';
 import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, RESOURCE_USAGE_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
-  fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource,
+  fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource, recoverBuckets,
 } from './lib/usage.mjs';
 import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
@@ -131,6 +131,7 @@ class Board {
     this.ready = false;                // 第一轮同步做完之前不写记录：写出去的是全集，不能拿半份换掉上次的
     this.published = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'published.json'), {}) : {}).filter(([key]) => key.includes(`:${DAY_ARCHIVE_KIND}:`) || key.includes(`:${TODAY_CURVE_KIND}:`) || key.includes(`:${LENDING_SYNC_KIND}:`) || oldKey(key)));
     this.source = this.loadSource();
+    this.builtin = { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
     this.prices = this.loadPrices();
     const supplement = this.dir ? readJson(join(this.dir, 'models-dev-prices.json'), {}) : {};
     this.modelsDevAttemptAt = supplement?.attemptedAt ?? null;
@@ -191,7 +192,7 @@ class Board {
     const upgrading = cached && this.priceRules !== PRICE_RULES && saved.attemptedRules !== PRICE_RULES;
     this.priceAttemptAt = upgrading ? null : Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
     if (cached) return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
-    return { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
+    return this.builtin;
   }
   // 距上次尝试不满一天不请求，成功失败都算一次尝试；拉不到不报错，继续用已有缓存，没有缓存就用内置快照。
   async refreshPrices() {
@@ -274,18 +275,23 @@ class Board {
     const state = { record: 'state', share: true, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
       error: this.lastError, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
     const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.lending.map(body => ({ record: 'lending', body }))]);
-    // 两个价源一起两阶段查（resolveAcross）：型号记在命中的那张表的价格记录里，副表的完整型号价优先于主表剥档位尾缀的价。
-    const sources = [{ table: this.prices.table }, ...(this.modelsDevPrices ? [{ table: this.modelsDevPrices.table, providers: MODELS_DEV_PROVIDERS }] : [])];
-    const from = at => name => { const hit = resolveAcross(name, sources); return hit?.at === at ? hit.price : null; };
-    const prices = buildPriceRecord({ used, ...this.prices, resolve: from(0) });
-    const supplement = this.modelsDevPrices && buildPriceRecord({ used, ...this.modelsDevPrices, resolve: from(1) });
+    // 缓存里缺的型号也查内置表。按来源分别投影，不把快照报价写成新拉到的在线价。
+    const sources = [{ ...this.prices, key: 'prices' }];
+    if (this.prices !== this.builtin) sources.push({ ...this.builtin, key: 'prices/builtin' });
+    if (this.modelsDevPrices) sources.push({ ...this.modelsDevPrices, providers: MODELS_DEV_PROVIDERS, key: 'prices/models-dev' });
+    const hits = new Map([...used.keys()].map(name => [name, resolveAcross(name, sources)]));
+    const prices = sources.map(({ key, ...source }, at) => ({
+      key, spec: buildPriceRecord({ used, ...source, resolve: name => {
+        const hit = hits.get(name);
+        return hit?.at === at ? hit.price : null;
+      } }),
+    })).filter(({ spec }, i) => !i || Object.keys(spec.models).length);
     return [{ key: 'state', spec: state },
       ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
       ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),
       ...this.receipts.map(spec => ({ key: `receipt/${receiptKey(spec)}`, spec: { record: 'resource-usage', ...spec } })),
       ...(Object.keys(this.pluginNames).length ? [{ key: 'plugins', spec: { record: 'plugins', names: this.pluginNames } }] : []),
-      { key: 'prices', spec: prices },
-      ...(supplement && Object.keys(supplement.models).length ? [{ key: 'prices/models-dev', spec: supplement }] : []),
+      ...prices,
       ...this.lending.map((body, i) => ({ key: `lending/${i}`, spec: { record: 'lending', body } }))];
   }
   project() {
@@ -305,7 +311,8 @@ class Board {
     const owner = gateway ? gateway.status.author ?? null : await this.accordOwner();
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
     const buckets = (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
-    return ownBuckets(buckets, owner);
+    const own = ownBuckets(buckets, owner);
+    return recoverBuckets(own, this.sourceId, this.dir && readJson(join(this.dir, 'recovered.json'), null));
   }
   // 本机核心资源 coda/accord@1 的 spec.author（机主本人的根身份，与好友网关签名用的是同一个）；没装、没权限、没绑定都是 null，不抛错。
   async accordOwner() {

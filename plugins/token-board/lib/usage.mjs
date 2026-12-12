@@ -721,3 +721,28 @@ export function trendBuckets(range, from, to) {
   const indexOf = start => { let low = 0, high = starts.length - 1; while (low < high) { const middle = (low + high + 1) >> 1; if (starts[middle] <= start) low = middle; else high = middle - 1; } return low; };
   return { starts, indexOf };
 }
+
+// Only apply a verified correction to the exact local snapshot it was made for.
+// If even one native report arrives later, discard the correction for that bucket.
+export function recoverBuckets(buckets, sourceId, recovery) {
+  if (!sourceId || recovery?.sourceId !== sourceId || !Array.isArray(recovery.buckets)) return buckets;
+  const byKey = new Map();
+  for (const row of recovery.buckets) {
+    if (!row || typeof row !== 'object') continue;
+    const key = BUCKET_KEY(row);
+    byKey.set(key, byKey.has(key) ? null : row);
+  }
+  return buckets.map(bucket => {
+    const row = byKey.get(BUCKET_KEY(bucket));
+    if (!row || !FIELDS.every(field => row.before?.[field] === bucket[field])) return bucket;
+    if (!Number.isSafeInteger(row.recovered) || row.recovered <= 0 ||
+        bucket.reportedTurns + row.recovered > bucket.turns) return bucket;
+    const { input, output, cacheRead, cacheWrite } = row;
+    if (![input, output, cacheRead, cacheWrite].every(n => Number.isSafeInteger(n) && n >= 0)) return bucket;
+    const total = input + output + cacheRead + cacheWrite;
+    if (!total || !Number.isSafeInteger(total + bucket.input + bucket.output + bucket.cacheRead + bucket.cacheWrite)) return bucket;
+    return { ...bucket, input: bucket.input + input, output: bucket.output + output,
+      cacheRead: bucket.cacheRead + cacheRead, cacheWrite: bucket.cacheWrite + cacheWrite,
+      reportedTurns: bucket.reportedTurns + row.recovered };
+  });
+}

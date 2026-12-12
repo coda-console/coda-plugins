@@ -3,7 +3,7 @@
   "id": "kimi",
   "displayName": "Kimi Code",
   "description": "用 Kimi Code 跑会话",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "engines": {
     "coda": 38
   },

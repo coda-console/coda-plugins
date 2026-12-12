@@ -48,10 +48,13 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
   const home = env.KIMI_CODE_HOME || join(env.HOME || homedir(), '.kimi-code');
   let directory;
   let subagents;
-  // Lines of the main wire whose goal and turns were already given (`main`). The first look gives what it finds as of
-  // its end: the wire before it is another process's, or this one's from before it looked.
-  let given = null;
+  // The first readable wire can arrive after a prompt has already run. Remember the
+  // request before it reaches Kimi, even while the initial read is in progress.
+  let given = null, promptAt = Infinity;
   return {
+  prompt(id, at) {
+    if (given === null && id === sessionId) promptAt = at;
+  },
   // Calls `changed` whenever the session's files may have changed, and once its watches are in place; `lost` if one
   // breaks. Its directory is watched whole; its main agent's wire is a file appended to, whose watch (that of a file) is
   // in place once the event loop has polled after it was asked for, so the main turn's end is heard even before the
@@ -153,11 +156,17 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
       if (goal) main.push({ type: 'goal', id: goal.id, title: goal.title, active: goal.active });
       for (const [turnId, turn] of going) if (turn.kind) main.push({ type: 'turn', turnId, ...turn });
     };
-    const from = given ?? lines.length;
+    let from = given ?? lines.length;
     for (let i = 0; i < lines.length; i++) {
       signal.throwIfAborted();
+      const event = JSON.parse(lines[i]);
+      // Start the incremental stream at this session's new user turn, never at
+      // the beginning of a loaded conversation or at a cron/goal continuation.
+      if (given === null && from === lines.length && event.type === 'turn.prompt' &&
+          event.agentId === 'main' && event.origin?.kind === 'user' &&
+          Number.isSafeInteger(event.time) && event.time >= promptAt) from = i;
       if (i === from) since();
-      const fresh = i >= from, event = JSON.parse(lines[i]);
+      const fresh = i >= from;
       if (event.type === 'cron.add') noteCron(crons, event);
       else if (event.type === 'cron.delete') dropCron(crons, event, span.turn);
       else if (event.type === 'cron.cursor') noteCursor(crons, event);
@@ -180,8 +189,7 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
         if (fresh) main.push({ type: 'ended', turnId: event.turnId, reason: event.reason, ...(object(event.error) ? { error: event.error } : {}) });
       } else if (event.type === 'usage.record') {
         // A step's usage as the wire records it, written in the turn it is used in (it names no turn; `usageScope` 'turn'),
-        // and counted only as a look reads it happening: what the first look replays of what already ran belongs to no
-        // answer. The `step.end` beside it says the same and is not read (subagents.mjs), so nothing is counted twice. A
+        // counted once from the active prompt onward. The `step.end` beside it says the same and is not read (subagents.mjs), so nothing is counted twice. A
         // goal's or cron's turn belongs to no prompt of Coda's, a subagent's usage is in its own wire, and a record that
         // says no readable count is no record.
         const turn = fresh && event.agentId === 'main' && event.usageScope === 'turn' ? going.get(span.turn?.turnId) : undefined;

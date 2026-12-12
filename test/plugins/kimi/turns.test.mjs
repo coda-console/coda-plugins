@@ -2,7 +2,7 @@
 // turns are handled with what they say, and a Coda prompt Kimi queued behind one is answered once the turn that runs it ends.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { kimiSession } from '../../../plugins/kimi/agent/observe.mjs';
@@ -85,14 +85,15 @@ test('a goal paused and resumed is waited on afresh; one cleared or replaced end
 });
 
 // The relay over real files, with Kimi's ACP stood in for.
-async function relay(t, f) {
+async function relay(t, f, load = false) {
   const out = [], told = [];
   const r = new KimiRelay({ say: m => out.push(m), tell: m => told.push(m), env: { KIMI_CODE_HOME: f.home }, startedAt: 0, every: 20, hold: 200 });
   t.after(() => r.close());
   r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
   r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
-  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
-  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: load ? 'session/load' : 'session/new',
+    params: { cwd: f.cwd, mcpServers: [], ...(load && { sessionId: SESSION }) } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: load ? {} : { sessionId: SESSION } });
   await r.drained(); await r.look();
   const looked = async () => { await r.look({ fresh: true }); await r.drained(); };
   const prompt = id => r.fromCoda({ jsonrpc: '2.0', id, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '审查' }] } });
@@ -422,4 +423,74 @@ test('a turn from before the relay (a restart, a resume) counts for no answer: t
   await r.drained();
   assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn',
     usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+});
+
+for (const load of [false, true]) test(`late first wire read counts a completed prompt once (${load ? 'load' : 'new'})`, async t => {
+  const f = await layout(t);
+  const index = join(f.home, 'session_index.jsonl');
+  await rename(index, index + '.pending');
+  if (load) await f.write(...begin(1, 10, { kind: 'user' }), ...used(11, { output: 999 }), ended(1, 12));
+  const { r, out, prompt, looked } = await relay(t, f, load);
+  prompt(2);
+  const ran = Date.now(), id = load ? 2 : 0;
+  await f.write(...begin(id, ran, { kind: 'user' }), ...used(ran, { inputOther: 10, inputCacheRead: 70 }),
+    ...used(ran, { output: 5 }), ended(id, ran + 1));
+  await rename(index + '.pending', index);
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result.usage, { inputTokens: 10, outputTokens: 5, cachedReadTokens: 70,
+    cachedWriteTokens: 0, totalTokens: 85 });
+  await looked();
+  assert.equal(r.turns.take(ran), null);
+  assert.equal(out.filter(m => m.id === 2).length, 1);
+});
+
+test('first observation during the prompt counts both sides of the cursor without replaying earlier turns', async t => {
+  const f = await layout(t);
+  const session = kimiSession({ env: { KIMI_CODE_HOME: f.home }, cwd: f.cwd, sessionId: SESSION, version: '2.1.1' });
+  const turns = new KimiTurns({ sessionId: SESSION });
+  const look = async () => turns.read((await session.observe({ signal: new AbortController().signal })).main);
+  await f.write(...begin(0, 5, { kind: 'user' }), ...used(6, { output: 999 }), ended(0, 7));
+  session.prompt(SESSION, 10);
+  await f.write(...begin(1, 10, { kind: 'user' }), ...used(11, { output: 20 }));
+  await look();
+  assert.equal(turns.take(10), null);
+  await f.write(...used(12, { output: 4 }), ended(1, 13));
+  await look();
+  assert.equal(turns.take(10).outputTokens, 24);
+  await look();
+  assert.equal(turns.take(10), null);
+});
+
+test('when ACP wins the race with the final wire append, one extra look fills usage without a second prompt', async t => {
+  const f = await layout(t);
+  const { r, out, told, prompt } = await relay(t, f);
+  r.unfollow();
+  r.follow = () => {};
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(0, ran, { kind: 'user' }), ...used(ran, { output: 42 }));
+  const observe = r.session.observe.bind(r.session);
+  let reads = 0;
+  r.session.observe = async options => {
+    const facts = await observe(options);
+    if (++reads === 1) await f.write(ended(0, ran + 1));
+    return facts;
+  };
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.at(-1).result.usage.outputTokens, 42);
+  assert.equal(told.filter(m => m.method === 'session/prompt').length, 1);
+  assert.equal(reads, 2);
+});
+
+test('a prompt for another session cannot take the observed session’s usage', async t => {
+  const f = await layout(t);
+  const { r, out } = await relay(t, f);
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'other', prompt: [] } });
+  const ran = Date.now();
+  await f.write(...begin(0, ran, { kind: 'user' }), ...used(ran, { output: 5 }), ended(0, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn' });
 });

@@ -13,7 +13,7 @@ import { buildArchiveBodies, buildTodayBody, modelName, readTodayRecord } from '
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_RULES, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
-import { MODELS_DEV_URL, PRICE_URL, officialTable, priceTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
+import { MODELS_DEV_URL, PRICE_URL, mergePrices, officialTable, priceTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
 import { LITELLM } from './litellm.mjs';
 
 // 价目表的 fetch 由测试注入（绝不访问真实网络）：每个假宿主一个，默认是离线。
@@ -2657,4 +2657,71 @@ test('回执的字节上限：带 audience 的 coda/resource-usage 放宽到 63 
   assert.deepEqual(await run(62.5 * 1024), { local: 1, mirror: 1, incomplete: false }, '比旧的 62 KiB 大、不到 63 KiB：入榜');
   deactivate();
   assert.deepEqual(await run(63.6 * 1024), { local: 0, mirror: 0, incomplete: true }, '超过 63 KiB：滤掉，并标成没读全');
+});
+
+test('离线补算只作用于与快照匹配的本机桶，重建月块和曲线不会重复增加', async t => {
+  freeze(t);
+  const state = mkdir(t), sourceId = 'machine-1', start = startOfBucket(now) - 3600000;
+  const row = { start, agent: 'kimi', asked: 'kimi-code/k3.1-pro', served: null, service: null,
+    person: AUTHOR, turns: 2, reportedTurns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId, legacy: [] }));
+  const recovered = { ...row, before: { ...row }, recovered: 2, input: 10, output: 5, cacheRead: 100, cacheWrite: 1 };
+  const save = (buckets, id = sourceId) => writeFileSync(join(state, 'recovered.json'), JSON.stringify({ sourceId: id, buckets }));
+  save([recovered]);
+  const host = fake({ state, usage: [row] });
+  activate(host.coda);
+  await host.boot();
+  const total = () => host.summary(start - 86400000, now + 1).mine.totalTokens;
+  assert.equal(total(), 116);
+  await host.curve();
+  await host.sync();
+  assert.equal(total(), 116);
+  assert.equal(row.input, 0);
+  for (const mismatch of [{ before: { ...row, turns: 1 } }, { recovered: 3 }, { person: FRIEND }, { service: 'other' }, { served: 'other' }, { agent: 'other' },
+    { model: 'old' }, { asked: 'other' }, { start: start + 600000 }, { input: -1 }, { output: Number.MAX_SAFE_INTEGER }]) {
+    save([{ ...recovered, ...mismatch }]);
+    await host.sync();
+    assert.equal(total(), 0);
+  }
+  save([recovered], 'other');
+  await host.sync();
+  assert.equal(total(), 0);
+  save([recovered, recovered]);
+  await host.sync();
+  assert.equal(total(), 0);
+  save([recovered]);
+  row.reportedTurns = 1;
+  await host.sync();
+  assert.equal(total(), 0);
+  row.input = 32;
+  await host.sync();
+  assert.equal(total(), 32);
+});
+
+test('GPT‑6.3 Astra：旧缓存按型号补内置价，在线更新后同一批历史用量重新计价', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now) - 3600000, model = 'gpt-6.3-astra';
+  const old = { 'gpt-6.2-astra': [1, 2, 3, 4] };
+  cacheAt(state, now, old);
+  const host = fake({ state, usage: [named(at, model), named(at, 'gpt-6.2-astra')] });
+  const records = () => host.written.map(item => item.spec).filter(spec => spec.record === 'prices');
+  const cost = () => summarize(host.written.map(({ spec }) => ({ owner: 'me', location: 'Mac', local: true, spec })),
+    { from: at - 3600000, to: Date.now() + 1, prices: mergePrices(records()) }).mine;
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.fetches.length, 0);
+  assert.deepEqual(pricesOf(host).models, old);
+  assert.deepEqual(records().find(r => r.source === 'builtin')?.models, { [model]: [8, 40, 0.4, 10] });
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'))).table, old);
+  assert.equal(cost().unpricedTokens, 0);
+  assert.equal(cost().cost.toFixed(6), '0.000654');
+  host.litellm = { [model]: { litellm_provider: 'openai', mode: 'chat', input_cost_per_token: 7e-6, output_cost_per_token: 35e-6 },
+    'gpt-6.2-astra': { litellm_provider: 'openai', mode: 'chat', input_cost_per_token: 1e-6, output_cost_per_token: 2e-6,
+      cache_read_input_token_cost: 3e-6, cache_creation_input_token_cost: 4e-6 } };
+  mock.timers.tick(86400000);
+  await host.sync();
+  assert.deepEqual(pricesOf(host).models[model], [7, 35, 0, 0]);
+  assert.equal(records().some(r => r.source === 'builtin'), false);
+  assert.equal(cost().totalTokens, 232);
+  assert.equal(cost().cost.toFixed(6), '0.000569');
 });
