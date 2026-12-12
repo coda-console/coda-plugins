@@ -1,6 +1,7 @@
 // 需求交付的设备验收（plugins/composer/scripts/deliver.mjs 与 acceptance.mjs）：分端串行、三态结论、0 端实测守卫、签署摘要、退回回收与受管泳道统一回收。
 // 从 deliver.test.mjs 拆出，好让 node --test 按文件并行跑；夹具在 deliver-harness.mjs。
 
+import { acceptanceHost } from './acceptance-host.mjs';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -680,4 +681,137 @@ test('环境模式：后端成员是冻结环境里唯一登记的成员项目�
   assert.equal(submit(f, installed([{ target: '后端泳道' }], { lane: lane() })).route, 'device');
   assert.deepEqual(f.ledger().lanes, [{ lane: lane(), state: 'active', result: null }]);
   assert.equal(f.run('device-card').outputs.route, 'device-lane');
+});
+
+function approveConstructed(f) {
+  const { card, result } = verdict(f, 'yes');
+  assert.deepEqual([card.route, card.fields, result.route], ['device', '[]', 'passed']);
+  f.sign({});
+  assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+}
+
+test('构造式交付：错 SHA 回滚，换计划先回收，签署绑定实际回执、计划和答复，部分合并后作废只退未合并成员', t => {
+  const { f, coda } = accepting(t, { withUi: true });
+  const { start, calls, ledgers } = acceptanceHost(t, f);
+  const bad = start({ bad: true });
+  f.run('acceptance-failed');
+  const first = start(), old = f.run('device-card').outputs;
+  const id = start({ action: '切换项目' });
+  assert.deepEqual(calls(), ['up ' + bad, 'down ' + bad, 'up ' + first, 'down ' + first, 'up ' + id]);
+  assert.equal(f.answer('device', { choice: 'yes' }, { CARD: old.index }).route, 'next');
+  approveConstructed(f);
+  const ledger = f.ledger(), signed = ledger.approvals[0].payload.acceptance;
+  assert.equal(signed.planDigest, ledgers()[0].planDigest);
+  assert.equal(signed.receipts[0].attemptId, id);
+  assert.equal(signed.receipts[0].commits.backendSha, coda.head);
+  assert.equal(signed.items[0].itemId, 'app');
+  assert.deepEqual(signed.installed, [{ repo: BACKEND, commit: coda.head }]);
+  assert.equal(ledger.members[1].acceptance, null);
+  for (const change of [a => { a.planDigest = ''; }, a => { a.receipts[0].bundleId = 'other'; }, a => { a.verdicts[0].note = '改'; }]) {
+    const copy = structuredClone(ledger);
+    change(copy.acceptance);
+    assert.equal(currentApproval(copy, 0), null);
+  }
+  assert.equal(f.run('merge').outputs.route, 'hooks');
+  assert.equal(f.run('hook-next').outputs.route, 'merge');
+  assert.equal(ledgers().length, 1);
+  const changed = f.ledger();
+  changed.acceptance.planDigest = 'changed';
+  saveAtomic(join(f.artifacts, 'deliver.json'), changed);
+  assert.equal(f.run('merge').outputs.route, 'lanes');
+  assert.equal(f.run('lane-next').outputs.route, 'collect');
+  assert.equal(calls().at(-1), 'down ' + id);
+  assert.deepEqual(f.ledger().members[0].merge, changed.members[0].merge);
+  assert.deepEqual(f.ledger().approvals, changed.approvals);
+  assert.equal(f.ledger().acceptance, undefined);
+});
+
+test('构造式交付：拒绝、安装卡退回、批准退回、核对漂移、对账退回及取消', t => {
+  for (const reason of ['no', 'back', 'stop', 'drift', 'reconcile', 'cancel']) {
+    const { f, coda } = accepting(t);
+    const { start, calls } = acceptanceHost(t, f);
+    const id = start();
+    let out;
+    if (reason === 'cancel') f.run('acceptance-cancel');
+    else if (reason === 'back') out = f.answer('preview', { choice: 'back', note: '重装' });
+    else if (reason === 'no') out = verdict(f, 'no').result;
+    else if (reason === 'stop') {
+      verdict(f, 'yes');
+      f.sign({});
+      out = f.answer('approval', { choice: 'stop' });
+    } else {
+      approveConstructed(f);
+      if (reason === 'drift') {
+        f.files.prs[coda.pr.url].headRefOid = sha('e');
+        out = f.run('merge').outputs;
+      } else {
+        assert.equal(f.run('merge', { GH_MERGE: 'queue' }).outputs.route, 'reconcile');
+        f.files.prs[coda.pr.url].mergeQueueEntry = null;
+        out = f.answer('reconcile', { choice: 'collect' });
+      }
+    }
+    if (reason !== 'cancel') {
+      assert.equal(out.route, 'lanes', reason);
+      assert.equal(f.run('lane-next').outputs.route, 'collect');
+    }
+    assert.deepEqual(calls(), ['up ' + id, 'down ' + id], reason);
+  }
+});
+
+test('构造式交付：阶段末立即回收，待卸载不挡下一阶段，放弃收齐所有未结阶段', t => {
+  const { f, coda } = accepting(t);
+  const two = f.add(ready('simple-2', { repo: BACKEND, project: uuid('b'), number: 2, head: sha('d') }));
+  const note = JSON.stringify({ stages: [{ members: [coda.runId] }, { members: [two.runId] }] });
+  assert.equal(f.answer('register', { choice: 'register', note }, { DEVICES: 'true' }).route, 'acceptance');
+  const { start, calls, ledgers } = acceptanceHost(t, f);
+  f.run('acceptance-heads');
+  const first = start({ platform: 'ios' });
+  approveConstructed(f);
+  assert.equal(f.run('merge').outputs.route, 'hooks');
+  assert.equal(f.run('hook-next', { DEVICES: 'true', DOWN: 'pending_uninstall' }).outputs.route, 'acceptance');
+  assert.equal(calls().at(-1), 'down ' + first);
+  assert.match(f.run('summary').outputs.text, /pending_uninstall/);
+  assert.equal(f.run('acceptance-heads').outputs.text, SECOND);
+  const second = start();
+  assert.equal(f.ledger().acceptance.installed[0].commit, two.head);
+  assert.equal(ledgers().length, 2);
+  assert.equal(f.answer('register', { choice: 'stop' }).route, 'lanes');
+  assert.equal(f.run('lane-next').outputs.route, 'stop');
+  assert.deepEqual(calls().slice(-2), ['down ' + first, 'down ' + second]);
+  assert.deepEqual(ledgers(), []);
+});
+
+test('关闭设备验收的交付直接签署、合并，不创建构造式台账或调用 CLI', t => {
+  const { f, coda } = accepting(t);
+  const host = acceptanceHost(t, f);
+  assert.equal(f.answer('register', { choice: 'register', note: coda.runId }, { DEVICES: 'false' }).route, 'sign');
+  f.sign({});
+  assert.equal(f.answer('approval', { choice: 'approve', options: {} }).route, 'merge');
+  assert.equal(deliverAll(f), 'done');
+  assert.deepEqual(host.calls(), []);
+  assert.deepEqual(host.ledgers(), []);
+});
+
+test('构造式交付：等依赖发布前已回收，回执后重新登记保留已合并签署且不重复卸载', t => {
+  const { f, coda, ui } = accepting(t, { withUi: true });
+  const { start, calls, ledgers } = acceptanceHost(t, f);
+  const release = { member: coda.runId, package: '@acme/api', version: '2.0.0' };
+  const note = JSON.stringify({ stages: [{ members: [coda.runId], after: [{ kind: 'npm-published', ...release }] }, { members: [ui.runId] }] });
+  assert.equal(f.answer('register', { choice: 'register', note }, { DEVICES: 'true' }).route, 'acceptance');
+  f.run('acceptance-heads');
+  const id = start();
+  approveConstructed(f);
+  assert.equal(f.run('merge').outputs.route, 'hooks');
+  assert.equal(f.run('hook-next', { DEVICES: 'true' }).outputs.route, 'release');
+  assert.deepEqual(ledgers(), []);
+  const merged = f.ledger();
+  f.files.actions['501@' + BACKEND] = { headSha: merged.members[0].merge.oid, status: 'completed', conclusion: 'success',
+    workflowName: 'Publish', startedAt: '2026-07-01T00:00:00Z', updatedAt: '2026-07-01T00:03:00Z' };
+  f.files.npm['@acme/api@2.0.0 dist.integrity'] = 'sha512-real';
+  f.files.npm['@acme/api@2.0.0 time --json'] = JSON.stringify({ '2.0.0': '2026-07-01T00:02:00Z' });
+  const receipt = JSON.stringify({ ...release, integrity: 'sha512-real', sourceRun: '501' });
+  assert.equal(f.answer('release', { choice: 'published', note: receipt }).route, 'collect');
+  assert.equal(f.ledger().acceptance, undefined);
+  assert.deepEqual(f.ledger().approvals, merged.approvals);
+  assert.deepEqual(calls(), ['up ' + id, 'down ' + id]);
 });

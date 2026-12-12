@@ -2,9 +2,9 @@
   "name": "@coda-console/testbed",
   "id": "testbed",
   "displayName": "测试机",
-  "description": "排队使用 iPhone、iPad 与安卓测试机",
+  "description": "排队使用 iPhone、iPad、安卓测试机与登记的 Mac",
   "icon": { "symbol": "iphone", "color": "gray" },
-  "version": "5.0.0",
+  "version": "5.1.0",
   "engines": {
     "coda": 17
   },

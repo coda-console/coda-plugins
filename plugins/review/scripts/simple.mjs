@@ -7,6 +7,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { down, prepare, projectCard, up } from './constructed-acceptance.mjs';
 import { closeFences, detailsBlock } from './details.mjs';
 import { RELEASE_REASON_MISSING, json, output, overdue, parsePrUrl, releaseReason } from './step.mjs';
 
@@ -106,6 +107,52 @@ function ownPr({ owner, name, repo }, { lane, base }) {
 }
 
 const target = () => env.BASE || gh('repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name');
+
+// 轮次只属于本运行。计划不能指定归属、冻结提交或绕过解析另选设备。
+const round = roundId => ({ ownerRunId: env.GITHUB_RUN_ID, roundId });
+function unsupportedRepo(repo) {
+  return ['coda-console/coda', 'coda-console/coda-client'].includes(repo) ? ''
+    : `该仓库（${repo}）暂不支持构造式验收，仅支持 coda-console/coda 与 coda-console/coda-client。`;
+}
+
+function frozenHead() {
+  const repo = parsePrUrl(state.pr).repo.toLowerCase();
+  const error = unsupportedRepo(repo);
+  if (error) throw new Error(error);
+  if (env.HEAD !== state.head || !/^[a-f0-9]{40}$/.test(env.HEAD))
+    throw new Error('构造式验收需要与 PR 一致的 40 位小写十六进制提交');
+  return { repo, sha: env.HEAD };
+}
+
+function acceptanceTarget(t) {
+  const device = json('RESOLVED');
+  if (!env.DEVICE_ID) {
+    if (t.platform !== 'mac' || t.sshHost) throw new Error('远端 Mac 和 iOS 须填写登记的设备名');
+    return { ...t, deviceGroup: null };
+  }
+  if (!device?.group || device.platform !== t.platform || (t.platform === 'mac' ? !device.sshHost : !device.udid)
+    || (t.sshHost && t.sshHost !== device.sshHost) || (t.udid && t.udid !== device.udid))
+    throw new Error('计划目标与登记设备不一致');
+  return { ...t, targetLabel: device.name, deviceGroup: device.group, udid: device.udid || null, sshHost: device.sshHost || null };
+}
+
+async function reclaim() {
+  let message = '';
+  if (state.roundId) {
+    const result = await down(round(state.roundId), { ifPresent: true });
+    if (result.complete) delete state.roundId;
+    else {
+      const pending = result.targets.filter(t => t.state === 'pending_uninstall').map(t => t.targetLabel);
+      message = pending.length ? pending.join('、') + ' 待卸载（pending_uninstall），重连后自动重试' : '验收环境回收未完成，等待自动重试';
+    }
+  }
+  if (env.MERGED !== 'true') {
+    delete state.acceptance;
+    delete state.answer;
+    state.deviceHead = '';
+  }
+  return message;
+}
 
 switch (action) {
   case 'lane': {
@@ -224,14 +271,75 @@ switch (action) {
     output('url', pr);
     output('head', state.head);
     output('review', String(!selfReview && !state.reviewed));
-    output('device', String(env.DEVICES === 'true' && state.deviceHead !== state.head));
+    output('device', String(env.DEVICES === 'true' && !delivery && state.deviceHead !== state.head));
     output('summary', summary);
     output('overridden', String(Boolean(override)));
     break;
   }
+  case 'acceptance-prepare': {
+    const { note } = json('PREVIEW', {});
+    let manifest;
+    try { manifest = JSON.parse(note); } catch {
+      if (/^\s*\{[\s\S]*"constructed"\s*:/.test(note)) throw new Error('构造式计划须是合法 JSON');
+    }
+    if (!Object.hasOwn(manifest ?? {}, 'constructed')) {
+      if (state.roundId) { await reclaim(); save(state); }
+      output('roundId', '');
+      break;
+    }
+    const plan = manifest.constructed;
+    if (Object.keys(manifest).length !== 1 || Object.keys(plan).some(k => !['targets', 'network', 'egress'].includes(k)))
+      throw new Error('constructed 须单独提交，不能同时使用 lane');
+    const input = { ownerRunId: env.GITHUB_RUN_ID, runAttempt: Number(env.GITHUB_RUN_ATTEMPT ?? 1),
+      heads: [frozenHead()], targets: plan.targets.map(acceptanceTarget), egress: plan.egress, network: plan.network };
+    let ledger = await prepare(input);
+    if (ledger.needsReclaim) {
+      state.roundId = ledger.previous.roundId;
+      save(state);
+      if (!(await down(round(state.roundId), { ifPresent: true })).complete) throw new Error('旧轮次尚未回收');
+      ledger = await prepare(input);
+      if (ledger.needsReclaim) throw new Error('验收轮次已变');
+    }
+    save({ ...state, roundId: ledger.roundId, deviceHead: '', acceptance: undefined, answer: undefined });
+    output('roundId', ledger.roundId);
+    break;
+  }
+  case 'acceptance-up': {
+    const { repo, sha } = frozenHead();
+    if (state.roundId !== env.ROUND_ID) throw new Error('验收轮次已变');
+    const ref = round(state.roundId);
+    await up(ref);
+    const card = await projectCard(ref);
+    if (!card.installed.some(h => h.repo === repo && h.sha === sha)) throw new Error('回执未证明安装了待验提交');
+    save({ ...state, acceptance: card });
+    output('markdown', card.markdown);
+    break;
+  }
+  case 'acceptance-down':
+  case 'acceptance-failed': {
+    if (action === 'acceptance-down' && !state?.roundId && !state?.deviceHead) { output('cleanup', ''); break; }
+    const message = await reclaim();
+    if (action === 'acceptance-failed') state.feedback = (unsupportedRepo(parsePrUrl(state.pr).repo.toLowerCase())
+      || '构造式验收未完成，请核对计划、冻结提交与安装回执。') + message;
+    save(state);
+    output('cleanup', message);
+    break;
+  }
   case 'accepted': {
+    let answer;
+    if (env.ROUTE !== 'changed' && (env.ROUND_ID || state.acceptance)) {
+      if (state.answer && state.answer.roundId === env.ROUND_ID) {
+        output('route', state.answer.route);
+        break;
+      }
+      if (!env.ROUND_ID || env.ROUND_ID !== state.acceptance?.roundId || !state.acceptance.installed.some(h => h.sha === state.head))
+        throw new Error('设备答复不属于当前验收轮次');
+      answer = { roundId: env.ROUND_ID, route: env.ROUTE === 'passed' ? 'premerge' : 'fix' };
+    }
+    if (env.ROUTE !== 'passed') await reclaim();
+    if (answer) state.answer = answer;
     // 「已修改」 while installing: what changed is pushed again; 「不行」 on the device: the note and the files go back to the agent.
-    if (env.ROUTE === 'changed') { output('route', 'push'); break; }
+    if (env.ROUTE === 'changed') { save(state); output('route', 'push'); break; }
     if (env.ROUTE === 'failed') {
       const { note = '', attachments = [] } = json('DEVICE', {});
       const files = attachments.length ? `附件：\n${attachments.map(path => `- ${path}`).join('\n')}` : '';

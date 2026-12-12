@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
-import { applyAcceptanceVerdict, BACKEND_REPO, currentAcceptanceCard, initAcceptance, managesProject, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote, pendingReclaims,
+import { saveAtomic } from './deliver-lib.mjs';
+import { cleanupText, closeRound, installRound, needsCleanup, prepareRound } from './acceptance-run.mjs';
+import { applyAcceptanceVerdict, BACKEND_REPO, cardKey, currentAcceptanceCard, initAcceptance, managesProject, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote, pendingReclaims,
   reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, retireActiveLanes, summarizeAcceptance, trackLane, UNVERIFIED_WARNING,
   validateApprovalWithAcceptance } from './acceptance.mjs';
 import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
@@ -75,18 +77,20 @@ if (action === 'branch') {
   const pendingMust = pendingMustOf(old);
   writeFileSync(statePath, JSON.stringify({ title: env.TITLE, goal: env.GOAL, base, branch, feedback: '', report: '', ...pushed && { pushed }, ...pieceResults && { pieceResults },
     ...pendingMust && { pendingMust }, ...old.overallReworks && { overallReworks: old.overallReworks }, ...lostSyncs && { lostSyncs }, ...old.lanes && { lanes: old.lanes },
+    ...old.constructed && { constructed: old.constructed }, ...old.rounds && { rounds: old.rounds },
     ...configuredLead && { lead: lead ?? { threadId: env.CODA_THREAD_ID, selection: JSON.parse(env.LEAD_SESSION || 'null'), impl: env.LEAD_AGENT_IMPL || null },
       sources: sources ?? {}, leadChangesRequested } }));
   for (const [name, value] of Object.entries({ title: env.TITLE, goal: env.GOAL, base, branch })) output(name, value);
   process.exit(0);
 }
 
+if (action === 'acceptance-cancel' && !existsSync(statePath)) process.exit(0);
 const state = JSON.parse(readFileSync(statePath, 'utf8'));
 const direct = !contracted && Boolean(state.lead);
 // 监督开发（非契约）的每个版本都记目标分支与提交：门禁前后、交付、合并前核对，变了就作废这一轮的检查与评审。
 // 契约流程的有些步骤没传 CONTRACT，所以开 PR 之后以状态里有没有记下目标分支的提交为准（契约模式的 pr 不记）。
 const tracked = !contracted && (action === 'pr' || state.baseCommit !== undefined);
-const save = () => writeFileSync(statePath, JSON.stringify(state));
+const save = () => saveAtomic(statePath, state);
 // 回到「需求进行中」的原因，主 Agent 答复后清掉。
 const back = reason => { state.feedback = reason; save(); };
 
@@ -203,10 +207,11 @@ function writeAcceptanceSection(signed, confirmed = false, onDrift = currentRevi
 // 待回收与先前失败的排进回收循环 state.laneLoop { resume, queue }，返回 true。换轮（release 为假）没有要收的不进循环；收尾（合并、放弃）有泳道就进，
 // 好在结束汇总里写出各条泳道的结果。没有泳道什么也不碰。调用方落盘。
 function enterReclaim(resume, release) {
-  if (!state.lanes?.length) return false;
-  if (release) state.lanes = releaseAllLanes(state).lanes;
+  const close = needsCleanup(state, resume);
+  if (!state.lanes?.length && !close) return false;
+  if (release && state.lanes) state.lanes = releaseAllLanes(state).lanes;
   const queue = pendingReclaims(state).map(request => request.inputs.run);
-  if (!queue.length && !release) return false;
+  if (!queue.length && !release && !close) return false;
   state.laneLoop = { resume, queue };
   return true;
 }
@@ -824,6 +829,24 @@ switch (action) {
     output('route', choice);
     break;
   }
+  case 'acceptance-prepare':
+  case 'acceptance-up': {
+    const members = [{ repo: parsePrUrl(state.pr).repo, commit: state.head }];
+    if (env.HEAD !== state.head) throw new Error('冻结的 PR 提交已变');
+    if (action === 'acceptance-prepare') await prepareRound(state, members);
+    else await installRound(state, members);
+    save();
+    break;
+  }
+  case 'acceptance-cancel':
+  case 'acceptance-failed':
+    if (action === 'acceptance-cancel' && !needsCleanup(state, 'stop')) break;
+    await closeRound(state, action === 'acceptance-cancel');
+    voidAcceptance();
+    if (action === 'acceptance-failed') state.feedback = '构造式安装失败，请核对计划、冻结提交与 CLI 回执。' + cleanupText(state);
+    save();
+    break;
+
   // 安装预览：「已装好」的备注一般是纯文本的安装结果（原文保留，非清单的 JSON 如 {"status":"installed"} 也是），整段是合法验收清单时按清单读；
   // 「提交验收清单」的备注严格按 JSON（installed、items、lane，不认识的键拒收）。两者都见 acceptance.mjs parseInstallNote。
   // 给了 lane 先交接核对（laneHandoff，补上可信的后端项目）再登记进泳道台账；解析或核对失败带原因回到本卡，台账不动。
@@ -841,6 +864,14 @@ switch (action) {
     const again = text => { output('feedback', text); output('route', 'preview'); process.exit(0); };
     const parsed = parseInstallNote(note, { mode: choice === 'manifest' ? 'manifest' : 'plain' });
     if (parsed.error) again(`备注没有通过：${parsed.error}。「提交验收清单」的 JSON 写法见上面的说明；纯文本的安装结果请选「已装好」。`);
+    if (parsed.constructed) {
+      voidAcceptance();
+      const reclaim = enterReclaim('prepare', true);
+      save();
+      output('feedback', '');
+      output('route', reclaim ? 'lanes' : 'prepare');
+      break;
+    }
     let { lane } = parsed;
     if (lane) {
       const handed = laneHandoff(lane);
@@ -861,7 +892,7 @@ switch (action) {
   // 验收游标的当前这一张卡：标题、安装结果、短指引；用泳道的走受管卡 device-lane（只带「进入泳道」操作字段），其余走普通卡 device。
   case 'device-card': {
     const card = currentAcceptanceCard(state.acceptance);
-    output('index', String(card.index));
+    output('index', cardKey(state.acceptance));
     output('heading', card.heading);
     output('installed', state.acceptance.installedText.trim());
     output('guide', card.guide);
@@ -877,7 +908,7 @@ switch (action) {
     // 落盘后中断的重放：这一轮已因版本变化作废（acceptance 已清空），照原路线回到进行中。
     if (!current) { output('feedback', ''); output('unverified', 'false'); output('route', backToProgress()); break; }
     // 已记过这张卡（CARD 不是游标上的这一张）就照记下的结论走；否则记下这张卡的结论。
-    const { state: next, route } = Number(env.CARD) !== current.index + 1
+    const { state: next, route } = env.CARD !== cardKey(current)
       ? { state: current, route: { passed: 'passed', returned: 'return' }[current.outcome] ?? 'next' } : applyAcceptanceVerdict(current, { choice, note });
     if (next !== current) {
       state.acceptance = next;
@@ -1160,11 +1191,16 @@ switch (action) {
     output('route', route);
     break;
   }
-  // 回收循环：排着的下一条泳道交给 run-workflows 在它的后端项目、提交上跑 preview-lane-reclaim（run=attemptId、ownerRunId、host、strict）；
+  // 回收循环：先按轮次回收构造式验收环境，再把排着的下一条泳道交给 run-workflows 在它的后端项目、提交上跑 preview-lane-reclaim（run=attemptId、ownerRunId、host、strict）；
   // 排空了续接 resume（换轮是 device，收尾是 merged、abandon，退回进行中是 progress），并写出各条泳道的回收结果给结束输出。
   case 'lane-next': {
-    const { resume, queue } = state.laneLoop, entry = state.lanes.find(e => e.lane.attemptId === queue[0]);
-    if (!entry) { output('route', resume); output('summary', lanesText()); break; }
+    const { resume, queue } = state.laneLoop;
+    if (needsCleanup(state, resume)) {
+      await closeRound(state, resume === 'abandon');
+      save();
+    }
+    const entry = state.lanes?.find(e => e.lane.attemptId === queue[0]);
+    if (!entry) { output('route', resume); output('summary', [lanesText(), cleanupText(state)].filter(Boolean).join('\n')); break; }
     const { project, commit, inputs } = reclaimRequest(entry.lane);
     output('route', 'reclaim');
     output('attempt', entry.lane.attemptId);

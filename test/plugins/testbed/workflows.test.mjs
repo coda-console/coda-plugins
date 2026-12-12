@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { activate, deactivate } from '../../../plugins/testbed/main.mjs';
+import { resolveDevice } from '../../../plugins/testbed/scripts/resolve-device.mjs';
 import { test } from 'node:test';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
@@ -108,19 +113,58 @@ test('hold-group takes group or select, exactly one', async () => {
   assert.match((await hold(param('select', 'platform'))).problem, /键=值/);
 });
 
-test('the capabilities hold the resolved group; resolution exposes group, platform and adb', async () => {
+test('the capabilities hold the resolved group; resolution exposes registered targets', async () => {
   for (const name of ['use-testbed', 'run-on-device', 'resolve-testbed']) {
     const { root, problem } = await readWorkflow(readFileSync(new URL(`../../../plugins/testbed/.coda/capabilities/${name}.bpmn`, import.meta.url), 'utf8'), name);
     assert.ok(!problem, problem);
     const process = root.rootElements.find(element => element.$type === 'bpmn:Process');
     if (name === 'resolve-testbed') {
       const end = process.flowElements.find(element => element.id === 'end');
-      assert.deepEqual(end.extensionElements.values.map(v => v.name), ['group', 'platform', 'adb']);
+      assert.deepEqual(end.extensionElements.values.map(v => v.name), ['group', 'platform', 'adb', 'udid', 'name', 'sshHost']);
+      const find = process.flowElements.find(e => e.id === 'find');
+      for (const v of end.extensionElements.values) {
+        assert.equal(v.value, '=find.' + v.name);
+        assert.ok(find.extensionElements.values.some(out => out.name === v.name));
+      }
     } else {
       const scope = name === 'use-testbed' ? process.flowElements.find(e => e.id === 'testbed') : process;
       const hold = scope.flowElements.find(e => e.id === 'hold' || e.id === 'borrow');
       assert.equal(hold.action, 'hold-group');
+      const params = Object.fromEntries(hold.extensionElements.values.map(v => [v.name, v.value]));
+      assert.equal(params.capacity, '1');
+      assert.equal(params.borrow, name === 'use-testbed' ? 'no' : 'only');
+      if (name === 'run-on-device') assert.equal(scope.flowElements.find(e => e.id === 'find').calledElement, 'resolve-testbed');
       assert.equal(hold.extensionElements.values.find(v => v.name === 'group').value, '=find.group');
     }
   }
+});
+
+test('registered iOS and Mac resolve through the same capacity-one groups, never an inline SSH address', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'targets-'));
+  t.after(() => { deactivate(); rmSync(state, { recursive: true, force: true }); });
+  const mac = { platform: 'mac', id: 'mba', name: 'MacBook Air', sshHost: 'tester@mba.local' };
+  const phone = { id: 'phone', name: 'iPhone', udid: 'PHONE-ID' };
+  writeFileSync(join(state, 'devices.json'), JSON.stringify([phone, mac]));
+  let groups;
+  await activate({ plugin: { state }, replace(kind, records) { assert.equal(kind, 'coda/group@1'); groups = records.map(r => r.spec); } });
+  assert.deepEqual(groups.map(g => [g.name, g.capacity]), [['device:phone', 1], ['device:mba', 1]]);
+  assert.deepEqual(groups[1].unique, ['sshHost']);
+  const remote = { list: [], groupOwner: group => groups.find(g => g.name === group) };
+  assert.deepEqual(resolveDevice('mba', remote), { ...mac, group: 'device:mba', udid: '', adb: '' });
+  assert.throws(() => resolveDevice('unknown', remote), /没有这台/);
+  assert.throws(() => resolveDevice(mac.sshHost, { list: [], groupOwner: () => assert.fail('不能查临时组') }), /SSH/);
+  assert.throws(() => resolveDevice('mba', { list: [{ ...mac, sshHost: '' }] }), /sshHost/);
+  for (const device of [phone, mac]) {
+    const path = join(state, device.id);
+    const done = spawnSync(process.execPath, [resolve('plugins/testbed/scripts/device.mjs')], {
+      env: { ...process.env, CODA_PLUGIN_STATE: state, DEVICE: device.id, GITHUB_OUTPUT: path }, encoding: 'utf8' });
+    assert.equal(done.status, 0, done.stderr);
+    const fields = Object.fromEntries(readFileSync(path, 'utf8').split('\n').map(line => line.split('=')));
+    assert.deepEqual([fields.group, fields.platform, fields.name, fields.udid, fields.sshHost, fields.adb],
+      ['device:' + device.id, device.platform ?? 'ios', device.name, device.udid ?? '', device.sshHost ?? '', '']);
+  }
+  const { next } = await heldScope();
+  assert.equal(next('found', false, 'mac'), 'hold');
+  assert.equal(next('return-device', false, 'mac'), 'done');
+  assert.equal(next('return-stopped', false, 'mac'), 'stopped');
 });
