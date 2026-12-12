@@ -1,6 +1,6 @@
 // 群管理页：待处理群邀请、收到的好友申请、我的群聊（新建、改名、成员与群内加好友、邀请、退群）与全局拉黑名单。目录聚合视图（清单 directoryViews）：
 // 页面只显示一台机器的数据，顶部可切到空间里别的机器；读写都发给那台机器上的好友对话模块（postMessage 带 { machine }，
-// 动作见 lib/group-view-bridge.mjs，回复 `{ type: 'reply', rid, ok, value | error }`）。
+// 动作见 lib/group-view-bridge.mjs，回复 `{ type: 'reply', rid, ok, value | error, effects, code }`）。
 // 群名、成员名、公钥、错误信息等外来文字一律用 DOM API / textContent 渲染，从不拼 HTML。
 import { isAuthor, shortAuthor } from 'coda-view://lib/v1/accord.js';
 import { fill, h } from './dom.mjs';
@@ -16,30 +16,54 @@ const TIMEOUT = '请求已发出但响应超时，结果待确认，请刷新核
 const NO_SEAL = '当前客户端版本不支持群内免扫码同意好友申请，请升级 Coda 客户端后再试。';
 const NO_CREDENTIAL = '请在保存该网络管理凭据的 Mac 或 iPhone 上打开同一申请并同意。';
 const BLOCK_HINT = '拉黑将拦截该公钥的全部好友入口、隐藏其发言并不再转发，不代替移除好友。';
+const PENDING = '请求已发出但没等到回复，结果待确认：晚到的回复仍会结案；在此之前不能重复提交。';
+const WAITING = '结束等待只是不再等这次的结果，不写任何东西；如果那次其实已生效，再提交会重复。看过上面的现状再决定。';
+const CLOSED = '已结束等待（没有写任何东西），这次结果仍不确定，草稿留着；如果那次其实已生效，再提交会重复，确需时请手动重新提交。';
 
 const machines = (Array.isArray(coda.machines) && coda.machines.length ? coda.machines : [coda.machine]).filter(m => typeof m?.id === 'string' && m.id);
 // 从好友页带目标机器打开时 coda.machine 就是它。
 let current = machines.find(m => m.id === coda.machine?.id)?.id ?? machines[0]?.id;
-const ui = { data: null, error: null, notice: null, busy: false, loaded: false, open: null, renaming: null, leaving: null, choice: new Map() };
-let seen = '', generation = 0, reading = 0;
+// 范围（scope）是「机器|个人身份」：身份取这台最新快照的 root。草稿、提示、退群确认、行锁与写结算都按它分开，
+// 同一台换了身份时，同一个群 ID、同值的输入也互不相干。
+// notes：新建、改名、邀请、按公钥拉黑、退群这几项写在原处的结果与错误，按「范围|操作|行」记，换机器、换身份再回来仍在。
+// leaving：开着退群确认的那个「范围|群」。
+const ui = { data: null, error: null, notice: null, busy: false, writing: null, loaded: false, open: null, leaving: null, choice: new Map(), notes: new Map() };
+// fresh：最近一次读成的代次（数据没变也算），用来分辨快照是否晚于改名回执。bound：新建、按公钥拉黑两个输入框眼下属于哪个范围。
+let seen = '', generation = 0, reading = 0, stamp = 0, fresh = 0, bound = null;
+// 结果未决的那几项（没等到回复，或失败却没标明 effects: 'none'）：按「范围|操作|行」锁住这一项、草稿留着。只有这次请求自己的回复
+// （晚到的也算）能结案；这台最新一次、同一个人身份的读成功落下时只写出现状（observed），不当成这次成功，
+// 有了现状才给「结束等待」（零写入）。失败的读、按代次作废的旧读、别台的读、换了身份的读都不算。
+const pending = new Map();
+// 换机器或身份时暂存的输入（`create|范围`、`block|范围`，{ value, rev }）与收起了的改名草稿（`rename|范围|群`）。
+// rev 是编辑代次：人每打一次字就换一个，写结案时只动还是提交时那一版的草稿。
+const drafts = new Map();
+const scope = () => `${current}|${ui.data?.root}`;
+const slotOf = (who, op, row = '') => `${who}|${op}|${row}`;
+const locked = (op, row) => ui.busy || pending.has(slotOf(scope(), op, row));
 
 // ---- 与模块的往来 ----
 const replies = new Map();
 let counter = 0;
-function ask(type, input = {}, machine = current) {
+// late：超时只结束等待，这条请求的回复晚到时（仍按 rid 与机器对上）交给它 (value, error)。
+function ask(type, input = {}, machine = current, late) {
   const rid = `g${++counter}`;
   return new Promise((resolve, reject) => {
     const settle = fn => v => { clearTimeout(timer); replies.delete(rid); fn(v); };
-    const timer = setTimeout(() => { replies.delete(rid); reject(Object.assign(new Error('模块没有回应'), { timeout: true })); }, WAIT_MS);
+    const timer = setTimeout(() => {
+      if (late) replies.set(rid, { machine, resolve: v => { replies.delete(rid); late(v, null); }, reject: e => { replies.delete(rid); late(null, e); } });
+      else replies.delete(rid);
+      reject(Object.assign(new Error('模块没有回应'), { timeout: true, rid }));
+    }, WAIT_MS);
     replies.set(rid, { machine, resolve: settle(resolve), reject: settle(reject) });
-    Promise.resolve().then(() => coda.postMessage({ type, rid, ...input }, { machine })).catch(e => replies.get(rid)?.reject(new Error(`发送失败：${e?.message ?? e}`)));
+    Promise.resolve().then(() => coda.postMessage({ type, rid, ...input }, { machine }))
+      .catch(e => replies.get(rid)?.reject(Object.assign(new Error(`发送失败：${e?.message ?? e}`), { effects: e?.effects })));
   });
 }
 addEventListener('message', event => {
-  const { type, rid, ok, value, error } = event.data ?? {};
+  const { type, rid, ok, value, error, effects, code } = event.data ?? {};
   const wait = type === 'reply' ? replies.get(rid) : null;
   if (!wait || (event.machine?.id && event.machine.id !== wait.machine)) return;
-  if (ok) wait.resolve(value); else wait.reject(new Error(error));
+  if (ok) wait.resolve(value); else wait.reject(Object.assign(new Error(error), { effects, code }));
 });
 
 // ---- 读与写 ----
@@ -50,11 +74,13 @@ async function load() {
   reading++;
   try { data = await ask('groupSnapshot', {}, machine); } catch (e) { error = `读取失败：${e?.message ?? e}`; } finally { reading--; }
   if (mine !== generation) return;
+  if (data) fresh = mine;
+  const observed = observe(machine, data);
   const next = JSON.stringify([data, error]);
   ui.loaded = true;
-  if (next === seen) return;
+  if (next === seen && !observed) return;
   seen = next;
-  if (data) ui.data = data;
+  if (data) { ui.data = data; rebind(); }
   ui.error = error;
   draw();
 }
@@ -76,6 +102,90 @@ async function act(type, input, done) {
   draw();
   return ok;
 }
+// 新建、改名、邀请、按公钥拉黑、退群的一次写（进行中全页按钮停用、不能切机器）。回复一到、解锁之前就按发起机器结案（done 收
+// 'ok' | 'rejected' | 'closed'，只动发起那台、提交时那一版的草稿），之后另起一次刷新，不等它。
+async function write(op, row, type, input, { ok, done = () => {} }) {
+  const machine = current, who = scope(), slot = slotOf(who, op, row);
+  if (ui.busy || pending.has(slot)) return;
+  Object.assign(ui, { busy: true, writing: slot, notice: null });
+  ui.notes.delete(slot);
+  draw();
+  const job = { slot, who, machine, op, row, input, ok, done, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
+  try {
+    await ask(type, input, machine, (_, error) => {
+      if (pending.get(slot) !== job) return;
+      finish(job, error);
+      draw();
+      if (machine === current) load();
+    });
+    finish(job, null);
+  } catch (e) {
+    job.rid = e.rid;
+    finish(job, e);
+  }
+  Object.assign(ui, { busy: false, writing: null });
+  seen = '';
+  draw();
+  load();
+}
+// 成功即结案；失败只有明确 effects: 'none' 才算拒绝（原因写在原处、草稿不动）；没回复或可能有副作用的记为未决。
+function finish(job, error) {
+  pending.delete(job.slot);
+  if (!error) {
+    if (job.who === scope()) ui.notice = { kind: 'ok', text: job.ok };
+    else ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
+    job.done('ok');
+  } else if (error.effects === 'none') {
+    ui.notes.set(job.slot, { kind: 'error', text: `${error.message}` });
+    job.done('rejected');
+  } else {
+    job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
+    pending.set(job.slot, job);
+  }
+}
+// 未决时的现状：只描述快照里看到的，不认领同名新群、已不在籍等为这次的结果。
+const OBSERVE = {
+  create: (job, data) => {
+    const count = data.groups.filter(info => info.title === job.input.title).length;
+    return count ? `列表里现有 ${count} 个名为「${job.input.title}」的群，看不出是不是这次建的。` : `列表里现在没有名为「${job.input.title}」的群。`;
+  },
+  rename: (job, data) => {
+    const info = data.groups.find(one => one.group === job.row);
+    return info ? `这个群现在叫「${info.title}」。` : '列表里现在没有这个群。';
+  },
+  invite: (job, data) => {
+    const info = data.groups.find(one => one.group === job.row);
+    if (!info) return '列表里现在没有这个群。';
+    return info.members.some(one => one.author === job.input.author) ? '对方现在在群成员里。' : '对方现在不在群成员里（邀请签发后要等对方同意才入群）。';
+  },
+  block: (job, data) => (data.blocked.some(one => one.author === job.input.author) ? '拉黑名单里现在有这把公钥。' : '拉黑名单里现在没有这把公钥。'),
+  leave: (job, data) => (data.groups.some(one => one.group === job.row && one.active) ? '你现在仍在这个群里。' : '你现在不在这个群里。'),
+};
+// 只在 load 里、且是最新一次读时调用：更早发出的读已按代次丢掉（写结案后总会另起一次读）。
+function observe(machine, data) {
+  let any = false;
+  for (const job of pending.values()) {
+    if (job.machine !== machine) continue;
+    job.observed = data && data.root === job.root ? OBSERVE[job.op](job, data) : null;
+    any = true;
+  }
+  return any;
+}
+// 人工核对后结束等待：零写入，丢掉这次请求的晚到回复，草稿留着（改名稿失焦不再自动重交）。
+function closeWait(job) {
+  if (pending.get(job.slot) !== job || !job.observed) return;
+  pending.delete(job.slot);
+  replies.delete(job.rid);
+  ui.notes.set(job.slot, { kind: 'error', text: CLOSED });
+  job.done('closed');
+  draw();
+}
+// 新建 / 按公钥拉黑写成后清掉发起那个范围、还是提交时那一版的输入（输入框眼下属于它就是输入框，否则在 drafts 里）。
+function clearIf(op, who, rev) {
+  const draft = who === bound ? (op === 'create' ? createInput : blockInput) : drafts.get(`${op}|${who}`);
+  if (draft?.rev === rev) Object.assign(draft, { value: '', rev: ++stamp });
+}
+
 // 同意好友申请：向当前这台取最新核验的申请原件，交客户端原生 sealFriendInvite 验签并封邀请（凭据不出客户端），
 // 再把封套回交给同一台后端；中途切了机器也只提交给原机器，不动别台的页面状态。无凭据或取消都不丢申请。
 async function approveFriend(group, requestId) {
@@ -108,8 +218,9 @@ async function approveFriend(group, requestId) {
   draw();
 }
 function switchMachine(id) {
-  if (!machines.some(m => m.id === id) || id === current) return;
-  Object.assign(ui, { data: null, error: null, notice: null, loaded: false, open: null, renaming: null, leaving: null });
+  // 新建、改名等写在途时不切（同意好友申请照旧：它只认发起时那台）。
+  if (ui.writing || !machines.some(m => m.id === id) || id === current) return;
+  Object.assign(ui, { data: null, error: null, notice: null, loaded: false, open: null, leaving: null });
   ui.choice.clear();
   current = id;
   seen = '';
@@ -117,16 +228,148 @@ function switchMachine(id) {
   draw();
   load();
 }
+// 读到的范围换了（换机器后的第一读，或同一台换了身份）：两个输入框按旧范围暂存、换上新范围的；同一台换身份时
+// 展开的群、退群确认、邀请选择与顶部提示也清掉（换机器时已清）。
+function rebind() {
+  const who = scope();
+  if (who === bound) return;
+  if (bound) {
+    drafts.set(`create|${bound}`, { value: createInput.value, rev: createInput.rev });
+    drafts.set(`block|${bound}`, { value: blockInput.value, rev: blockInput.rev });
+    Object.assign(ui, { notice: null, open: null, leaving: null });
+    ui.choice.clear();
+  }
+  bound = who;
+  Object.assign(createInput, drafts.get(`create|${who}`) ?? { value: '', rev: 0 });
+  Object.assign(blockInput, drafts.get(`block|${who}`) ?? { value: '', rev: 0 });
+}
 
 // ---- 输入框：只建一次，重画时原样放回，不丢正在输入的字；输入不触发重画（重画会让输入框失去焦点），校验在点按钮时做 ----
 const createInput = h('input', { type: 'text', placeholder: '群名', autocomplete: 'off', maxlength: '128' });
-const renameInput = h('input', { type: 'text', placeholder: '新群名', autocomplete: 'off', maxlength: '128' });
 const blockInput = h('input', { type: 'text', placeholder: 'ed25519:… 公钥', autocomplete: 'off', spellcheck: 'false' });
+for (const input of [createInput, blockInput]) {
+  input.rev = 0;
+  input.addEventListener('input', () => { input.rev = ++stamp; });
+}
+const flag = (node, name, on) => (on ? node.setAttribute(name, '') : node.removeAttribute(name));
+
+// ---- 群名就地编辑：输入框与 ×/✓ 只建一次，绑在当前范围里展开的那个群（rename.key = 范围|群）----
+// 改脏了右侧才露出 ×（取消，同 Esc）与 ✓（保存，同回车）；真正失焦（焦点离开输入框和这两个按钮）时有效脏稿提交一次。
+// 不误存：按住 ×/✓ 时不让输入框先失焦（鼠标按下 preventDefault，触屏按住期间不算失焦），重画途中与重画后焦点放回的失焦不算，
+// 输入法组字中的回车 / Esc 不算，焦点在 ×/✓ 上按 Esc 同样取消；在写、未决、被拒或结束等待后没再改过的稿失焦都不重交。
+// 未改、只差首尾空白的不写，空的就地报错。草稿 { value, base, rev, synced, rejected }：base 是基线群名，rev 是编辑代次，
+// synced 是程序最后一次写输入框时的代次（rev === synced 即人没再动过，才跟着最新群名走），rejected 是被拒或结束等待时那一版的代次，
+// held 是成功回执推进基线时的读代次：晚于它的读落下前，旧快照的群名不覆盖基线，脏态与去重都只看基线；这期间人没再改的稿
+// 收起、重开时也照样暂存，不丢已确认的群名。
+const renameInput = h('input', { type: 'text', placeholder: '新群名', 'aria-label': '群名', autocomplete: 'off', maxlength: '128' });
+const renameNo = h('button', { class: 'btn small quiet icon', type: 'button', 'aria-label': '取消改名', title: '取消改名（Esc）' }, '×');
+const renameOk = h('button', { class: 'btn small icon', type: 'button', 'aria-label': '保存群名', title: '保存群名（回车）' }, '✓');
+const editing = [renameInput, renameNo, renameOk];
+let rename = null, drawing = false, pressing = false;
+
+// 对一份改名草稿做改动：绑着的就是输入框，收起了的在 drafts 里（改完人没动过、已有晚于回执的读的就删掉）。
+function renameDraft(key, change) {
+  if (rename?.key === key) {
+    const d = { ...rename, value: renameInput.value };
+    change(d);
+    renameInput.value = d.value;
+    Object.assign(rename, { base: d.base, rev: d.rev, synced: d.synced, rejected: d.rejected, held: d.held });
+    return;
+  }
+  const d = drafts.get(`rename|${key}`);
+  if (!d) return;
+  change(d);
+  if (d.rev === d.synced && fresh > d.held) drafts.delete(`rename|${key}`);
+}
+// 每次重画前：展开的群换了（含换机器、收起）就把旧群人动过的稿暂存起来、换上新群的；人没动过的跟着最新群名走。
+function bindRename() {
+  const info = ui.open ? ui.data?.groups.find(one => one.group === ui.open && one.active) : null;
+  const key = info ? `${scope()}|${info.group}` : null;
+  if (rename?.key !== key) {
+    if (rename && (rename.rev !== rename.synced || fresh <= rename.held)) drafts.set(`rename|${rename.key}`, { value: renameInput.value, base: rename.base, rev: rename.rev, synced: rename.synced, rejected: rename.rejected, held: rename.held });
+    const saved = key ? drafts.get(`rename|${key}`) : null;
+    drafts.delete(`rename|${key}`);
+    rename = info ? { key, who: scope(), group: info.group, base: saved?.base ?? info.title, rev: saved?.rev ?? 0, synced: saved?.synced ?? 0, rejected: saved?.rejected ?? null, held: saved?.held ?? 0 } : null;
+    renameInput.value = saved?.value ?? info?.title ?? '';
+  }
+  if (rename && rename.rev === rename.synced && fresh > rename.held) renameInput.value = rename.base = info.title;
+  syncRename();
+}
+function syncRename() {
+  const slot = rename && slotOf(rename.who, 'rename', rename.group);
+  renameNo.hidden = renameOk.hidden = !rename || renameInput.value === rename.base;
+  flag(renameNo, 'disabled', !!rename && (ui.writing === slot || pending.has(slot)));
+  flag(renameOk, 'disabled', !rename || !ui.data?.certActive || locked('rename', rename.group));
+}
+async function saveTitle(how) {
+  const r = rename;
+  if (!r) return;
+  const slot = slotOf(r.who, 'rename', r.group), info = ui.data?.groups.find(one => one.group === r.group), raw = renameInput.value, title = raw.trim(), rev = r.rev;
+  if (raw === r.base || ui.busy || pending.has(slot) || !info?.active || !ui.data.certActive) return;
+  if (how === 'blur' && rev === r.rejected) return;
+  if (!title) { ui.notes.set(slot, { kind: 'error', text: '群名不能为空' }); return draw(); }
+  ui.notes.delete(slot);
+  if (title === r.base) { renameInput.value = r.base; r.synced = r.rev; return draw(); }
+  // 成功只把基线推进到新群名；人在途中又改过（哪怕改回旧名）就留着那份新稿，没改过才把输入框换成规范后的新名。
+  await write('rename', r.group, 'groupRename', { group: r.group, title }, { ok: '群名已更新', done: result => renameDraft(r.key, d => {
+    if (result === 'ok') {
+      Object.assign(d, { base: title, held: generation });
+      if (d.rev === rev) Object.assign(d, { value: title, synced: d.rev });
+    // 被拒只护住提交的那一版；结束等待护住此刻的稿（未决期间又改过的也算），之后失焦不交，要人显式保存。
+    } else if (result === 'closed' || d.rev === rev) d.rejected = d.rev;
+  }) });
+}
+function cancelTitle() {
+  const r = rename;
+  if (!r) return;
+  const slot = slotOf(r.who, 'rename', r.group);
+  if (ui.writing === slot || pending.has(slot)) return;
+  renameInput.value = r.base;
+  Object.assign(r, { synced: r.rev, rejected: null });
+  ui.notes.delete(slot);
+  // 从 ×/✓ 上取消时它们随即隐藏：焦点放回输入框，不让隐藏引起的离场被当成失焦。
+  if (document.activeElement === renameNo || document.activeElement === renameOk) renameInput.focus();
+  draw();
+}
+const leaveEdit = event => {
+  if (drawing || pressing || editing.includes(event.relatedTarget) || editing.includes(document.activeElement)) return;
+  saveTitle('blur');
+};
+for (const node of editing) {
+  node.addEventListener('blur', leaveEdit);
+  // 回车只在输入框里拦（按钮上的回车 / 空格留给原生激活）；Esc 在输入框和 ×/✓ 上都是取消。
+  node.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Enter' && node === renameInput) { event.preventDefault(); saveTitle('enter'); }
+    if (event.key === 'Escape') { event.preventDefault(); cancelTitle(); }
+  });
+}
+for (const node of [renameNo, renameOk]) {
+  node.addEventListener('mousedown', event => event.preventDefault());
+  node.addEventListener('pointerdown', event => { if (event.pointerType !== 'mouse') pressing = true; });
+  node.addEventListener('pointercancel', () => { pressing = false; if (!editing.includes(document.activeElement)) saveTitle('blur'); });
+}
+renameNo.addEventListener('click', () => { pressing = false; cancelTitle(); });
+renameOk.addEventListener('click', () => { pressing = false; saveTitle('ok'); });
+renameInput.addEventListener('input', () => { if (rename) rename.rev = ++stamp; syncRename(); });
+renameInput.addEventListener('focus', () => { pressing = false; });
+
 const names = (list, fallback) => list.map(one => one.name || shortAuthor(one.author) || fallback).join('、');
 const tail = key => (typeof key === 'string' ? key.slice(-4) : '');
 const when = ms => (Number.isFinite(ms) ? new Date(ms).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
-const button = (label, onclick, { kind = '', disabled = false } = {}) =>
-  h('button', { class: `btn small ${kind}`.trim(), type: 'button', disabled, onclick }, label);
+const button = (label, onclick, { kind = '', disabled = false, aria } = {}) =>
+  h('button', { class: `btn small ${kind}`.trim(), type: 'button', disabled, 'aria-label': aria, onclick }, label);
+const OPS = { create: '新建群聊', rename: '改群名', invite: '邀请入群', block: '按公钥拉黑', leave: '退群' };
+// 这一项在原处的说明：未决时是待确认、现状与「结束等待」（有同机同身份的新现状才可点），否则是上次的结果或错误。
+function noteOf(op, row) {
+  const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
+  if (job) {
+    return h('div', { class: 'warn stack', role: 'status' }, h('span', {}, job.note),
+      job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, WAITING)] : h('span', {}, '等这台读到新的列表后可看现状；读不到时请点「刷新」。'),
+      h('div', { class: 'line' }, button('结束等待', () => closeWait(job), { kind: 'quiet', aria: `结束等待：${OPS[op]}`, disabled: !job.observed })));
+  }
+  return note ? h('p', { class: note.kind, role: note.kind === 'error' ? 'alert' : 'status' }, note.text) : null;
+}
 
 // ---- 各节 ----
 function status(data) {
@@ -214,54 +457,81 @@ function inviting(data, info) {
   const key = one => `${one.author}|${one.machine}|${one.channel}`;
   // 点按钮时再按下拉框当前的选择找人，不用上次画页面时的。
   const picked = () => options.find(one => key(one) === ui.choice.get(info.group)) ?? options[0];
+  const off = locked('invite', info.group);
   return h('div', { class: 'line' },
-    h('select', { 'aria-label': '邀请的好友', disabled: ui.busy, onchange: e => ui.choice.set(info.group, e.target.value) },
+    h('select', { 'aria-label': '邀请的好友', disabled: off, onchange: e => ui.choice.set(info.group, e.target.value) },
       options.map(one => h('option', { value: key(one), selected: one === picked() }, `${one.name || shortAuthor(one.author)} · 机器 …${tail(one.machine)}`))),
+    button('取消', () => { ui.choice.delete(info.group); ui.notes.delete(slotOf(scope(), 'invite', info.group)); draw(); }, { kind: 'quiet', aria: '取消邀请', disabled: off }),
     button('邀请入群', () => {
       const { author, machine, channel, scope } = picked();
-      return act('groupInvite', { group: info.group, author, machine, channel, scope }, '邀请已签发，正在投递给对方；对方暂时不可达时会自动补投');
-    }, { disabled: ui.busy || !data.certActive }));
+      write('invite', info.group, 'groupInvite', { group: info.group, author, machine, channel, scope }, { ok: '邀请已签发，正在投递给对方；对方暂时不可达时会自动补投' });
+    }, { disabled: off || !data.certActive }));
 }
 
+function leave(group) {
+  const key = `${scope()}|${group}`;
+  write('leave', group, 'groupLeave', { group }, { ok: '已退出群聊', done: result => { if (result === 'ok' && ui.leaving === key) ui.leaving = null; } });
+}
 function detail(data, info) {
-  const editable = info.active && data.certActive;
+  const editable = info.active && data.certActive, off = locked('leave', info.group), here = `${scope()}|${info.group}`;
   return h('div', { class: 'stack' },
     info.active ? null : h('p', { class: 'hint' }, '你已不在这个群里，只能查看历史消息。'),
-    ui.renaming === info.group
-      ? h('div', { class: 'line' }, renameInput,
-        button('保存', async () => { if (await act('groupRename', { group: info.group, title: renameInput.value }, '群名已更新')) ui.renaming = null; draw(); }, { disabled: ui.busy || !editable }),
-        button('取消', () => { ui.renaming = null; draw(); }, { kind: 'quiet', disabled: ui.busy }))
-      : button('改名', () => { renameInput.value = info.title; ui.renaming = info.group; draw(); }, { kind: 'quiet', disabled: ui.busy || !editable }),
+    info.active ? [h('div', { class: 'line' }, renameInput, renameNo, renameOk), noteOf('rename', info.group)] : null,
     h('h3', { class: 'sec' }, '成员', h('span', { class: 'count' }, String(info.members.length))),
     members(data, info),
-    info.active ? [h('h3', { class: 'sec' }, '邀请好友入群'), inviting(data, info)] : null,
-    ui.leaving === info.group
+    info.active ? [h('h3', { class: 'sec' }, '邀请好友入群'), inviting(data, info), noteOf('invite', info.group)] : null,
+    ui.leaving === here
       ? h('div', { class: 'confirm' }, h('span', {}, LEAVE_HINT),
         h('div', { class: 'line' },
-          button('确认退群', async () => { if (await act('groupLeave', { group: info.group }, '已退出群聊')) ui.leaving = null; draw(); }, { kind: 'danger', disabled: ui.busy || !editable }),
-          button('取消', () => { ui.leaving = null; draw(); }, { kind: 'quiet', disabled: ui.busy })))
-      : info.active ? button('退出群聊', () => { ui.leaving = info.group; draw(); }, { kind: 'danger', disabled: ui.busy || !data.certActive }) : null);
+          button('取消', () => { ui.leaving = null; draw(); }, { kind: 'quiet', aria: '取消退群', disabled: ui.busy }),
+          button('确认退群', () => leave(info.group), { kind: 'danger', disabled: off || !editable })))
+      : info.active ? button('退出群聊', () => { ui.leaving = here; draw(); }, { kind: 'danger', disabled: off || !data.certActive }) : null,
+    noteOf('leave', info.group));
 }
 
 function complain(text) { ui.notice = { kind: 'error', text }; draw(); }
+// 新建、按公钥拉黑的就地错误；取消清掉这一项的输入与错误（待核对时不清）。
+const problem = (op, text) => { ui.notes.set(slotOf(scope(), op), { kind: 'error', text }); draw(); };
+const clearDraft = (op, input) => { Object.assign(input, { value: '', rev: ++stamp }); ui.notes.delete(slotOf(scope(), op)); draw(); };
+function create() {
+  const title = createInput.value.trim(), who = scope(), rev = createInput.rev;
+  if (!title) return problem('create', '请输入群名');
+  write('create', '', 'groupCreate', { title }, { ok: '群聊已创建', done: result => { if (result === 'ok') clearIf('create', who, rev); } });
+}
+function blockKey() {
+  const author = blockInput.value.trim(), who = scope(), rev = blockInput.rev;
+  if (!isAuthor(author)) return problem('block', '公钥须形如 ed25519:… 加 64 位十六进制');
+  write('block', '', 'groupBlock', { author }, { ok: '已拉黑', done: result => { if (result === 'ok') clearIf('block', who, rev); } });
+}
 function groups(data) {
   return h('section', {},
     h('h2', { class: 'sec' }, '我的群聊', h('span', { class: 'count' }, String(data.groups.length))),
     h('div', { class: 'line' }, createInput,
-      button('新建群聊', async () => {
-        const title = createInput.value.trim();
-        if (!title) return complain('请输入群名');
-        if (await act('groupCreate', { title }, '群聊已创建')) createInput.value = '';
-        draw();
-      }, { disabled: ui.busy || !data.certActive })),
+      button('取消', () => clearDraft('create', createInput), { kind: 'quiet', aria: '取消新建群聊', disabled: locked('create') }),
+      button('新建群聊', create, { disabled: locked('create') || !data.certActive })),
+    noteOf('create'),
+    elsewhere(data),
     data.groups.length
       ? h('ul', { class: 'cards' }, data.groups.map(info => h('li', { class: 'card' },
-        h('button', { class: 'head', type: 'button', 'aria-expanded': String(ui.open === info.group),
-          onclick: () => { ui.open = ui.open === info.group ? null : info.group; ui.renaming = ui.leaving = null; draw(); } },
+        // 写在途时不收起、不换展开的群：在途那一项的确认与草稿留在原处。
+        h('button', { class: 'head', type: 'button', disabled: ui.busy, 'aria-expanded': String(ui.open === info.group),
+          onclick: () => { if (ui.busy) return; ui.open = ui.open === info.group ? null : info.group; ui.leaving = null; draw(); } },
         h('span', { class: 'name' }, info.title), info.active ? null : h('span', { class: 'badge' }, '已退群（只读历史）'),
         h('span', { class: 'spacer' }), h('span', { class: 'badge' }, `${info.members.length} 人`)),
         ui.open === info.group ? detail(data, info) : null)))
       : h('p', { class: 'empty' }, '还没有群聊。'));
+}
+
+// 未决项的原处已不在（群从列表消失、已不在籍、卡片收起）时，在「我的群聊」下集中显示，复用同一份未决渲染；
+// 只列当前范围（这台、同一个人身份）的，原处能显示的不在这里重复。
+function elsewhere(data) {
+  const inline = job => {
+    const info = data.groups.find(one => one.group === job.row);
+    return !job.row || (ui.open === job.row && !!info && (job.op === 'leave' || info.active));
+  };
+  const jobs = [...pending.values()].filter(job => job.who === scope() && !inline(job));
+  return jobs.length ? h('ul', { class: 'cards' }, jobs.map(job => h('li', { class: 'card' },
+    h('div', { class: 'name' }, `${OPS[job.op]}${job.title ? `「${job.title}」` : ''}`), noteOf(job.op, job.row)))) : null;
 }
 
 function blocklist(data) {
@@ -269,12 +539,9 @@ function blocklist(data) {
     h('h2', { class: 'sec' }, '拉黑名单', h('span', { class: 'count' }, String(data.blocked.length))),
     h('p', { class: 'hint' }, BLOCK_HINT),
     h('div', { class: 'line' }, blockInput,
-      button('按公钥拉黑', async () => {
-        const author = blockInput.value.trim();
-        if (!isAuthor(author)) return complain('公钥须形如 ed25519:… 加 64 位十六进制');
-        if (await act('groupBlock', { author }, '已拉黑')) blockInput.value = '';
-        draw();
-      }, { disabled: ui.busy })),
+      button('取消', () => clearDraft('block', blockInput), { kind: 'quiet', aria: '取消按公钥拉黑', disabled: locked('block') }),
+      button('按公钥拉黑', blockKey, { disabled: locked('block') })),
+    noteOf('block'),
     data.blocked.length
       ? h('ul', { class: 'cards' }, data.blocked.map(one => h('li', { class: 'card' },
         h('div', { class: 'line' }, h('span', { class: 'name' }, one.name || shortAuthor(one.author)), h('span', { class: 'spacer' }),
@@ -285,9 +552,13 @@ function blocklist(data) {
 
 const page = h('div', { class: 'page' });
 function draw() {
-  const data = ui.data, focused = [createInput, renameInput, blockInput].find(node => node === document.activeElement);
-  fill(page, status(data), data ? [invites(data), requests(data), groups(data), blocklist(data)] : ui.loaded ? null : h('p', { class: 'hint' }, '正在读取…'));
-  focused?.focus();
+  const data = ui.data, focused = [createInput, blockInput, ...editing].find(node => node === document.activeElement);
+  drawing = true;
+  try {
+    bindRename();
+    fill(page, status(data), data ? [invites(data), requests(data), groups(data), blocklist(data)] : ui.loaded ? null : h('p', { class: 'hint' }, '正在读取…'));
+    focused?.focus();
+  } finally { drawing = false; }
 }
 root.replaceChildren(page);
 draw();

@@ -54,4 +54,5 @@ input:focus, select:focus { border-color: var(--accent); }
 .btn.quiet { background: var(--fill); color: var(--fg); }
 .btn.danger { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); }
 .btn.small { padding: 4px 11px; font-weight: 550; font-size: .92em; }
+.btn.icon { min-width: 32px; padding-inline: 8px; }
 .confirm { padding: 10px; border-radius: 11px; background: color-mix(in srgb, var(--red) 11%, transparent); display: flex; flex-direction: column; gap: 8px; }

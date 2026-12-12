@@ -1,5 +1,6 @@
 // 群管理页（plugins/friend-chat/view/app.mjs）在假 DOM 里跑：分区与提示、按目标机器打开与切换、各写动作发出的消息、退群二次确认、
-// 证书过期时的停用与提示、外来文字只当文字渲染（假 DOM 的 innerHTML 一律抛错）。
+// 证书过期时的停用与提示、外来文字只当文字渲染（假 DOM 的 innerHTML 一律抛错）；群名就地编辑（×/✓、键盘、失焦、组字、重画）、
+// 新建 / 邀请 / 按公钥拉黑 / 退群的「左取消右动作」、写在途的保护，以及明确拒绝与超时未决分开、未决按机与行核对后才放开。
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
@@ -27,7 +28,8 @@ const snapshot = (extra = {}) => ({
   ...extra,
 });
 
-// 严格多机的 window.coda：postMessage 必须指明 machine；`answer[type]` 给每台的回复（抛错是明确拒绝，永不返回是没有回应）。
+// 严格多机的 window.coda：postMessage 必须指明 machine；`answer[type]` 给每台的回复（抛错是失败，带 effects 就原样转给页面，
+// 没带当作宿主标了 effects: 'none' 的明确拒绝；永不返回是没有回应，过了页面的等待时限才返回是晚到的回复）。
 async function open(t, { machines = [A], machine = machines[0], answer = {}, data = snapshot(), seal } = {}) {
   const log = { sent: [] };
   const holder = {};
@@ -41,7 +43,7 @@ async function open(t, { machines = [A], machine = machines[0], answer = {}, dat
       const handler = handlers[msg.type];
       setImmediate(async () => {
         let reply;
-        try { reply = { ok: true, value: await handler(msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message }; }
+        try { reply = { ok: true, value: await handler(msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, effects: 'effects' in e ? e.effects : 'none' }; }
         holder.page.reply({ type: 'reply', rid: msg.rid, ...reply }, { id: options.machine });
       });
     },
@@ -56,6 +58,14 @@ const disabled = node => 'disabled' in node.attrs;
 const inputOf = (page, placeholder) => page.all(n => n.tag === 'input' && n.attrs.placeholder === placeholder)[0];
 const click = async (page, label, index = 0) => { buttons(page, label)[index].click(); await flush(); };
 const openGroup = async (page, title) => { page.all(n => n.tag === 'button' && n.children.some(c => c.textContent === title))[0].click(); await flush(); };
+const labeled = (page, label) => page.all(n => n.attrs['aria-label'] === label && n.isConnected)[0];
+const titleInput = page => labeled(page, '群名');
+// 像人在框里打字：先聚焦，改值，发 input 事件（页面不因输入重画）。
+const type = (node, value) => { node.focus(); node.value = value; node.fire('input'); };
+const press = async (node, key, extra = {}) => { const event = { key, prevented: false, preventDefault() { event.prevented = true; }, ...extra }; node.fire('keydown', event); await flush(); return event; };
+// 焦点离开到 to（null 为页面别处）：浏览器发 blur 时 activeElement 是 body、去处只在 relatedTarget 里，之后才落到 to。
+const blur = async (node, to = null) => { globalThis.document.activeElement = null; node.fire('blur', { relatedTarget: to }); globalThis.document.activeElement = to; await flush(); };
+const order = (node, labels) => node.parentNode.children.filter(c => typeof c !== 'string' && c.tag === 'button').map(c => c.attrs['aria-label'] ?? c.textContent).filter(l => labels.includes(l));
 
 test('分区：待处理邀请带「可见历史」提示与同意 / 拒绝，群列表标已退群只读，拉黑名单含非好友公钥与提示', async t => {
   const { page, log } = await open(t);
@@ -99,9 +109,9 @@ test('写动作发往当前机器：新建群、同意 / 拒绝邀请、邀请�
   assert.deepEqual(page.all(n => n.tag === 'option', invitee).map(o => o.textContent), [`Carol · 机器 …${key('f3').slice(-4)}`]);
   await click(page, '邀请入群');
   assert.ok(page.text().includes('邀请已签发，正在投递给对方'));
-  await click(page, '改名');
-  inputOf(page, '新群名').value = '新名字';
-  await click(page, '保存');
+  type(titleInput(page), '新名字');
+  labeled(page, '保存群名').click();
+  await flush();
   await click(page, '拉黑', 0);
   inputOf(page, 'ed25519:… 公钥').value = ` ${CAROL} `;
   await click(page, '按公钥拉黑');
@@ -132,14 +142,16 @@ test('退群要二次确认：先说明后果，取消不发消息，确认才�
   await click(page, '退出群聊');
   assert.ok(page.text().includes('退群不解散群、不影响已拉入的人；重新加入需要再被邀请一次。'));
   assert.deepEqual(sentOf(log, 'groupLeave'), []);
-  await click(page, '取消');
+  labeled(page, '取消退群').click();
+  await flush();
   assert.equal(buttons(page, '确认退群').length, 0);
   await click(page, '退出群聊');
   await click(page, '确认退群');
   assert.deepEqual(sentOf(log, 'groupLeave'), [[{ group: GROUP }, 'a']]);
   assert.ok(page.text().includes('已退出群聊'));
   await openGroup(page, '旧群');
-  assert.equal(buttons(page, '退出群聊').length + buttons(page, '改名').filter(b => !disabled(b)).length, 0);
+  assert.equal(buttons(page, '退出群聊').length, 0);
+  assert.equal(titleInput(page), undefined, '已退群的群没有群名编辑框');
   assert.ok(page.text().includes('你已不在这个群里，只能查看历史消息。'));
 });
 
@@ -147,7 +159,9 @@ test('个人证书未生效或已过期：顶部提示，新建 / 同意 / 改�
   const { page } = await open(t, { data: snapshot({ certActive: false }) });
   assert.ok(page.text().includes('个人证书未生效或已过期，暂不可新建/邀请/改名/退群，同步搬运与查看历史不受影响'));
   await openGroup(page, '小组');
-  for (const label of ['新建群聊', '同意加入（签 join）', '改名', '邀请入群', '退出群聊']) assert.ok(disabled(buttons(page, label)[0]), `${label} 应停用`);
+  for (const label of ['新建群聊', '同意加入（签 join）', '邀请入群', '退出群聊']) assert.ok(disabled(buttons(page, label)[0]), `${label} 应停用`);
+  type(titleInput(page), '改不了');
+  assert.ok(disabled(labeled(page, '保存群名')) && !disabled(labeled(page, '取消改名')), '改名 ✓ 停用、× 仍可取消');
   for (const label of ['拒绝', '解除拉黑', '按公钥拉黑']) assert.ok(!disabled(buttons(page, label)[0]), `${label} 应可用`);
 });
 
@@ -217,29 +231,19 @@ test('旧快照晚到不覆盖新状态：先发出的读取在写后刷新之�
 
 test('证书在改名或退群确认期间过期：刷新后保存、确认退群随之停用，编辑中的内容不丢', async t => {
   let data = snapshot();
-  const { page } = await open(t, { answer: { groupSnapshot: () => data } });
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => data } });
   await openGroup(page, '小组');
-  await click(page, '改名');
-  inputOf(page, '新群名').value = '改到一半';
+  type(titleInput(page), '改到一半');
   await click(page, '退出群聊');
-  assert.ok(!disabled(buttons(page, '保存')[0]) && !disabled(buttons(page, '确认退群')[0]));
+  assert.ok(!disabled(labeled(page, '保存群名')) && !disabled(buttons(page, '确认退群')[0]));
   data = snapshot({ certActive: false });
   await click(page, '刷新');
-  assert.ok(disabled(buttons(page, '保存')[0]) && disabled(buttons(page, '确认退群')[0]));
+  assert.ok(disabled(labeled(page, '保存群名')) && disabled(buttons(page, '确认退群')[0]));
   assert.ok(page.text().includes('个人证书未生效或已过期'));
-  assert.equal(inputOf(page, '新群名').value, '改到一半');
-});
-
-test('写操作等不到回复：写明请求已发出、结果待确认，而不是普通失败，之后仍会重读核对', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { page, log } = await open(t, { answer: { groupCreate: () => new Promise(() => {}) } });
-  inputOf(page, '群名').value = '甲';
-  await click(page, '新建群聊');
-  t.mock.timers.tick(30_000);
-  await flush();
-  assert.ok(page.text().includes('请求已发出但响应超时，结果待确认，请刷新核对'));
-  assert.equal(sentOf(log, 'groupSnapshot').length, 2, '超时后立刻重读核对');
-  assert.ok(!disabled(buttons(page, '新建群聊')[0]));
+  assert.equal(titleInput(page).value, '改到一半');
+  await press(titleInput(page), 'Enter');
+  await blur(titleInput(page));
+  assert.deepEqual(sentOf(log, 'groupRename'), [], '证书失效时回车、失焦都不写');
 });
 
 test('慢响应不被自动轮询作废：读取耗时超过 10 秒（未到 30 秒超时）时，轮询跳过在途请求，回包照常应用', async t => {
@@ -483,4 +487,766 @@ test('写入已成功但回包的快照读失败（snapshotError）：页面照�
   await click(page, '忽略');
   assert.ok(page.text().includes('已忽略该好友申请'));
   assert.equal(reads(), before + 1);
+});
+
+// ---- 群名就地编辑（模式 B）----
+const OTHER = `grp:${'4'.repeat(32)}`;
+// 两个在籍的群；titles 给各群当前群名（可在测试里改，模拟改名落地或远端改名）。
+const titled = (titles = {}) => {
+  const data = snapshot();
+  data.groups[0].title = titles[GROUP] ?? '小组';
+  data.groups.push({ group: OTHER, title: titles[OTHER] ?? '另一组', active: true, members: [], neighbors: {}, incoming: [] });
+  return data;
+};
+
+test('群名就地编辑：改脏才在输入框右侧露出 ×、✓（有读屏名），回车同 ✓；在途时再回车、失焦、点 ✓ 都不重复提交', async t => {
+  const titles = {}, reply = deferred();
+  const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
+    groupSnapshot: () => titled(titles),
+    groupRename: async msg => { await reply.promise; titles[msg.group] = msg.title; return {}; },
+  } });
+  await openGroup(page, '小组');
+  const input = titleInput(page), no = labeled(page, '取消改名'), ok = labeled(page, '保存群名');
+  assert.equal(input.value, '小组');
+  assert.ok(no.hidden && ok.hidden, '没改时不露 ×/✓');
+  type(input, '新组名');
+  assert.ok(!no.hidden && !ok.hidden, '改脏后露出');
+  assert.deepEqual(input.parentNode.children.map(n => n.attrs['aria-label']), ['群名', '取消改名', '保存群名'], '输入框右侧依次是 ×、✓');
+  assert.deepEqual([no.textContent, ok.textContent], ['×', '✓']);
+  assert.ok((await press(input, 'Enter')).prevented);
+  assert.ok(disabled(ok) && disabled(no), '在途时 ×/✓ 停用');
+  await press(input, 'Enter');
+  ok.click();
+  await blur(input);
+  reply.resolve();
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '新组名' }, 'b']], '只发一次，发给打开这个群的那台');
+  assert.ok(page.text().includes('群名已更新'));
+  assert.equal(input.value, '新组名');
+  assert.ok(ok.hidden && no.hidden, '保存后不再是脏稿');
+  await blur(input);
+  assert.equal(sentOf(log, 'groupRename').length, 1, '回车保存后的失焦不重交');
+});
+
+test('群名就地编辑：Esc、点 ×（鼠标、触屏、键盘）都还原且绝不保存，按住 × 时不让输入框先失焦提交', async t => {
+  const { page, log } = await open(t);
+  await openGroup(page, '小组');
+  const input = titleInput(page), no = labeled(page, '取消改名');
+  type(input, '不要了');
+  assert.ok((await press(input, 'Escape')).prevented);
+  assert.equal(input.value, '小组');
+  assert.ok(no.hidden);
+  await blur(input);
+  // 鼠标：按下 × 时阻止默认（浏览器因此不让输入框失焦），然后才是 click。
+  type(input, '鼠标取消');
+  const down = { prevented: false, preventDefault() { down.prevented = true; } };
+  no.fire('mousedown', down);
+  assert.ok(down.prevented, '按下 × 不夺焦');
+  no.click();
+  await flush();
+  assert.equal(input.value, '小组');
+  // 触屏：有的浏览器按住 × 时输入框仍先失焦（去处为空），之后才 click。
+  type(input, '触屏取消');
+  no.fire('pointerdown', { pointerType: 'touch' });
+  await blur(input);
+  no.click();
+  await flush();
+  assert.equal(input.value, '小组');
+  // 键盘：Tab 到 ×（失焦的去处是 ×）不算离开，在 × 上回车（浏览器转成 click）取消，之后焦点离开 × 也不写。
+  type(input, '键盘取消');
+  await blur(input, no);
+  no.click();
+  await flush();
+  await blur(no);
+  assert.equal(input.value, '小组');
+  assert.deepEqual(sentOf(log, 'groupRename'), [], '取消、还原从不写');
+});
+
+test('群名就地编辑：真正失焦时有效脏稿提交一次；Tab 经过 ✓ 不算离开；未改、只差首尾空白不写，空名就地报错不写', async t => {
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => titled() } });
+  await openGroup(page, '小组');
+  const input = titleInput(page), ok = labeled(page, '保存群名');
+  await blur(input);
+  type(input, '  小组  ');
+  await blur(input);
+  assert.equal(input.value, '小组', '只差首尾空白：不写，还原');
+  assert.ok(ok.hidden);
+  type(input, '   ');
+  await blur(input);
+  assert.ok(page.text().includes('群名不能为空'));
+  const error = page.all(n => n.tag === 'p' && n.textContent === '群名不能为空')[0];
+  const siblings = error.parentNode.children;
+  assert.equal(siblings[siblings.indexOf(error) - 1], input.parentNode, '错误紧跟在群名这一行下面');
+  assert.equal(input.value, '   ', '非法输入原样留着可改');
+  type(input, '经过勾');
+  await blur(input, ok);
+  assert.deepEqual(sentOf(log, 'groupRename'), [], 'Tab 到 ✓ 不算离开');
+  await blur(ok);
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '经过勾' }, 'a']], '离开 ×/✓ 这一组才提交，一次');
+  assert.ok(!page.text().includes('群名不能为空'), '提交时清掉旧的就地错误');
+});
+
+test('群名就地编辑：输入法组字中的回车、Esc 不提交也不还原', async t => {
+  const { page, log } = await open(t);
+  await openGroup(page, '小组');
+  const input = titleInput(page);
+  type(input, '组字中');
+  await press(input, 'Enter', { isComposing: true });
+  await press(input, 'Escape', { isComposing: true });
+  await press(input, 'Enter', { keyCode: 229 });
+  assert.equal(input.value, '组字中');
+  assert.deepEqual(sentOf(log, 'groupRename'), []);
+  await press(input, 'Enter');
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '组字中' }, 'a']]);
+});
+
+test('群名就地编辑：轮询重画时（含重画途中、焦点放回后浏览器补发的失焦）不提交、不丢稿、不丢焦点；没改时跟着远端新群名走', async t => {
+  const titles = {};
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => titled(titles) } });
+  await openGroup(page, '小组');
+  const input = titleInput(page), body = page.root.children[0], replace = body.replaceChildren.bind(body);
+  // 模拟把聚焦的输入框暂时摘下时就发 blur 的浏览器。
+  body.replaceChildren = (...nodes) => { if (globalThis.document.activeElement === input) { globalThis.document.activeElement = null; input.fire('blur', { relatedTarget: null }); } replace(...nodes); };
+  type(input, '我的草稿');
+  titles[GROUP] = '远端改名';
+  page.intervals[0]();
+  await flush();
+  assert.equal(input.value, '我的草稿');
+  assert.equal(globalThis.document.activeElement, input, '重画后焦点放回');
+  assert.ok(!labeled(page, '保存群名').hidden);
+  input.fire('blur', { relatedTarget: null });
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupRename'), [], '重画引起的失焦不算');
+  await press(input, 'Escape');
+  assert.equal(input.value, '远端改名', '取消后跟着最新群名');
+  titles[GROUP] = '又改了';
+  page.intervals[0]();
+  await flush();
+  assert.equal(input.value, '又改了');
+  assert.deepEqual(sentOf(log, 'groupRename'), []);
+});
+
+test('群名就地编辑：明确拒绝就地写原因、保留原稿；没改过的原稿失焦不重交，回车 / ✓ 才重试', async t => {
+  let calls = 0;
+  const { page, log } = await open(t, { answer: { groupRename: () => { if (++calls === 1) throw new Error('群名含不允许的字符'); return {}; } } });
+  await openGroup(page, '小组');
+  const input = titleInput(page);
+  type(input, '坏名字');
+  await press(input, 'Enter');
+  assert.ok(page.text().includes('群名含不允许的字符'));
+  const error = page.all(n => n.tag === 'p' && n.textContent === '群名含不允许的字符')[0];
+  assert.equal(error.parentNode.children[error.parentNode.children.indexOf(error) - 1], input.parentNode, '错误就地显示');
+  assert.equal(input.value, '坏名字');
+  assert.ok(!labeled(page, '保存群名').hidden && !disabled(labeled(page, '保存群名')), '可修可重试');
+  await blur(input);
+  assert.equal(sentOf(log, 'groupRename').length, 1, '被拒原稿失焦不自动重交');
+  labeled(page, '保存群名').click();
+  await flush();
+  assert.equal(sentOf(log, 'groupRename').length, 2, '点 ✓ 显式重试');
+  assert.ok(page.text().includes('群名已更新') && !page.text().includes('群名含不允许的字符'));
+});
+
+test('群名就地编辑按机器与群对准：失焦提交发给原机器原群，在途时切机器、收起都不生效；草稿按机器与群暂存，换回来还在', async t => {
+  const reply = deferred();
+  const { page, log } = await open(t, { machines: [A, B], machine: B, answer: { groupSnapshot: () => titled(), groupRename: () => reply.promise } });
+  await openGroup(page, '另一组');
+  const input = titleInput(page), select = page.all(n => n.tag === 'select')[0];
+  type(input, '只改另一组');
+  await blur(input);
+  select.value = 'a';
+  select.fire('change');
+  await openGroup(page, '另一组');
+  await flush();
+  assert.equal(titleInput(page), input, '在途时没收起');
+  assert.ok(!log.sent.some(one => one.machine === 'a'), '在途时没切机器');
+  reply.resolve({});
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: OTHER, title: '只改另一组' }, 'b']]);
+  // 没提交的脏稿（假 DOM 不发失焦）：换机器时暂存，另一台同一个群不带过去，换回来原样还在。
+  await openGroup(page, '小组');
+  type(titleInput(page), 'b 上小组的稿');
+  const now = page.all(n => n.tag === 'select')[0];
+  now.value = 'a';
+  now.fire('change');
+  await flush();
+  await openGroup(page, '小组');
+  assert.equal(titleInput(page).value, '小组', 'a 上的同一个群不带 b 的稿');
+  const back = page.all(n => n.tag === 'select')[0];
+  back.value = 'b';
+  back.fire('change');
+  await flush();
+  await openGroup(page, '小组');
+  assert.equal(titleInput(page).value, 'b 上小组的稿');
+  assert.ok(!labeled(page, '保存群名').hidden);
+  await press(titleInput(page), 'Enter');
+  assert.deepEqual(sentOf(log, 'groupRename').at(-1), [{ group: GROUP, title: 'b 上小组的稿' }, 'b']);
+});
+
+// ---- 新建 / 邀请 / 按公钥拉黑 / 退群（模式 C）----
+test('左取消右动作：新建、邀请、按公钥拉黑、退群确认的按钮顺序；取消清对应草稿与选择；文本框回车不触发', async t => {
+  const friends = [{ author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's', name: 'Carol' },
+    { author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2', name: 'Dave' }];
+  const { page, log } = await open(t, { data: snapshot({ friends }) });
+  assert.deepEqual(order(buttons(page, '新建群聊')[0], ['取消新建群聊', '新建群聊']), ['取消新建群聊', '新建群聊']);
+  assert.deepEqual(order(buttons(page, '按公钥拉黑')[0], ['取消按公钥拉黑', '按公钥拉黑']), ['取消按公钥拉黑', '按公钥拉黑']);
+  const create = inputOf(page, '群名'), block = inputOf(page, 'ed25519:… 公钥');
+  type(create, '草稿群');
+  await press(create, 'Enter');
+  type(block, CAROL);
+  await press(block, 'Enter');
+  assert.deepEqual(writesOf(log), [], '回车不发');
+  labeled(page, '取消新建群聊').click();
+  labeled(page, '取消按公钥拉黑').click();
+  await flush();
+  assert.deepEqual([create.value, block.value], ['', '']);
+  await openGroup(page, '小组');
+  assert.deepEqual(order(buttons(page, '邀请入群')[0], ['取消邀请', '邀请入群']), ['取消邀请', '邀请入群']);
+  const pick = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
+  pick.value = page.all(n => n.tag === 'option', pick)[1].attrs.value;
+  pick.fire('change');
+  labeled(page, '取消邀请').click();
+  await flush();
+  const again = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
+  assert.deepEqual(page.all(n => n.tag === 'option', again).map(o => 'selected' in o.attrs), [true, false], '取消回到默认选择');
+  await click(page, '退出群聊');
+  assert.deepEqual(order(buttons(page, '确认退群')[0], ['取消退群', '确认退群']), ['取消退群', '确认退群']);
+  assert.deepEqual(writesOf(log), []);
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [[{ group: GROUP, author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's' }, 'a']]);
+});
+
+test('写在途：重复点只发一次、取消停用、不能收起群或切机器；回来后只清提交时那份输入，在途期间新打的字留着', async t => {
+  const created = deferred(), left = deferred();
+  const { page, log } = await open(t, { machines: [A, B], answer: { groupCreate: () => created.promise, groupLeave: () => left.promise } });
+  const create = inputOf(page, '群名');
+  type(create, '甲');
+  await click(page, '新建群聊');
+  await click(page, '新建群聊');
+  assert.ok(disabled(labeled(page, '取消新建群聊')));
+  type(create, '乙');
+  const select = page.all(n => n.tag === 'select')[0];
+  select.value = 'b';
+  select.fire('change');
+  created.resolve({ group: `grp:${'9'.repeat(32)}` });
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupCreate'), [[{ title: '甲' }, 'a']]);
+  assert.equal(create.value, '乙', '较新输入不被清');
+  assert.ok(!log.sent.some(one => one.machine === 'b'), '在途时没切机器');
+  await openGroup(page, '小组');
+  await click(page, '退出群聊');
+  await click(page, '确认退群');
+  await click(page, '确认退群');
+  await openGroup(page, '小组');
+  assert.ok(buttons(page, '确认退群').length === 1 && page.text().includes('退群不解散群'), '在途时确认留在原处，没收起');
+  left.resolve({});
+  await flush();
+  assert.equal(sentOf(log, 'groupLeave').length, 1);
+  assert.ok(page.text().includes('已退出群聊') && buttons(page, '确认退群').length === 0);
+});
+
+const swapTo = async (page, id) => { const select = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '选择机器')[0]; select.value = id; select.fire('change'); await flush(); };
+const timeout = async t => { t.mock.timers.tick(30_000); await flush(); };
+
+test('写成功当场按发起机器与草稿版本结案，随后的刷新独立：刷新没回来就切到别台，别台同值的输入、同一群 ID 的退群确认都不受影响', async t => {
+  let slow = null;
+  const { page } = await open(t, { machines: [A, B], answer: { groupSnapshot: (_, machine) => (machine === 'a' && slow ? slow.promise : snapshot()) } });
+  const create = inputOf(page, '群名'), release = () => { const d = slow; slow = null; d.resolve(snapshot()); };
+  await swapTo(page, 'b');
+  type(create, '甲');
+  await swapTo(page, 'a');
+  type(create, '甲');
+  slow = deferred();
+  await click(page, '新建群聊');
+  assert.equal(create.value, '', '回复一到就清掉 a 上提交的那一版');
+  assert.ok(page.text().includes('群聊已创建'));
+  assert.ok(!disabled(page.all(n => n.attrs['aria-label'] === '选择机器')[0]), '解锁后立即可切，不等刷新');
+  await swapTo(page, 'b');
+  release();
+  await flush();
+  assert.equal(create.value, '甲', 'b 上同值的输入不被 a 的结案清掉');
+  await swapTo(page, 'a');
+  assert.equal(create.value, '');
+  await openGroup(page, '小组');
+  await click(page, '退出群聊');
+  slow = deferred();
+  await click(page, '确认退群');
+  assert.equal(buttons(page, '确认退群').length, 0, 'a 的确认当场收起');
+  await swapTo(page, 'b');
+  await openGroup(page, '小组');
+  await click(page, '退出群聊');
+  release();
+  await flush();
+  assert.equal(buttons(page, '确认退群').length, 1, 'b 上同一群 ID 的退群确认留着');
+});
+
+test('超时只结束等待：晚到的成功照样结案并解锁，晚到的明确拒绝（effects: none）解锁保稿，可能有副作用的失败仍未决、不能重交', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const replies = [deferred(), deferred(), deferred()], NEW = `grp:${'9'.repeat(32)}`;
+  const { page, log } = await open(t, { answer: { groupCreate: () => replies[sentOf(log, 'groupCreate').length - 1].promise } });
+  const create = inputOf(page, '群名');
+  type(create, '甲');
+  await click(page, '新建群聊');
+  await timeout(t);
+  assert.ok(page.text().includes('没等到回复，结果待确认') && disabled(buttons(page, '新建群聊')[0]));
+  replies[0].resolve({ group: NEW });
+  await flush();
+  assert.ok(page.text().includes('群聊已创建') && !page.text().includes('结果待确认'));
+  assert.equal(create.value, '');
+  assert.ok(!disabled(buttons(page, '新建群聊')[0]));
+  type(create, '乙');
+  await click(page, '新建群聊');
+  await timeout(t);
+  replies[1].reject(Object.assign(new Error('群名太长'), { effects: 'none' }));
+  await flush();
+  assert.ok(page.text().includes('群名太长') && !page.text().includes('结果待确认'));
+  assert.equal(create.value, '乙');
+  assert.ok(!disabled(buttons(page, '新建群聊')[0]));
+  await click(page, '新建群聊');
+  await timeout(t);
+  replies[2].reject(Object.assign(new Error('写盘失败'), { effects: 'some' }));
+  await flush();
+  assert.ok(page.text().includes('写盘失败（没有标明无副作用，结果待确认'));
+  assert.ok(disabled(buttons(page, '新建群聊')[0]), '可能有副作用：仍锁着');
+  assert.equal(create.value, '乙');
+  assert.equal(sentOf(log, 'groupCreate').length, 3);
+});
+
+test('未决时成功的读只写现状：不认领同名新群、不解锁；读失败与换了身份的读不给结束等待；结束等待零写入、保稿，重交须再点', async t => {
+  let reads = 'ok', root = ME, created = false;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => {
+      if (reads === 'fail') throw new Error('这台电脑离线');
+      const d = snapshot({ root });
+      if (created) d.groups.push({ group: `grp:${'9'.repeat(32)}`, title: '甲', active: true, members: [], neighbors: {}, incoming: [] });
+      return d;
+    },
+    groupCreate: () => { throw Object.assign(new Error('签名后落盘失败'), { effects: undefined }); },
+  } });
+  const create = inputOf(page, '群名'), done = () => labeled(page, '结束等待：新建群聊');
+  type(create, '甲');
+  reads = 'fail';
+  await click(page, '新建群聊');
+  assert.ok(page.text().includes('签名后落盘失败（没有标明无副作用'), '没标 effects 的失败不当明确拒绝');
+  assert.ok(disabled(buttons(page, '新建群聊')[0]) && disabled(done()), '读失败：没有现状，不能结束等待');
+  created = true;
+  reads = 'ok';
+  root = STRANGER;
+  await click(page, '刷新');
+  assert.ok(done() === undefined && !page.text().includes('现状：') && !page.text().includes('签名后落盘失败'), '换了身份：旧身份的未决不显示');
+  assert.ok(!disabled(buttons(page, '新建群聊')[0]) && create.value === '', '也不锁新身份，输入按身份分开');
+  root = ME;
+  await click(page, '刷新');
+  assert.equal(create.value, '甲', '切回原身份，草稿还在');
+  assert.ok(page.text().includes('现状：列表里现有 1 个名为「甲」的群，看不出是不是这次建的。'));
+  assert.ok(page.text().includes('如果那次其实已生效，再提交会重复'));
+  assert.ok(disabled(buttons(page, '新建群聊')[0]) && !page.text().includes('群聊已创建'), '出现同名新群也不认领、不解锁');
+  done().click();
+  await flush();
+  assert.equal(sentOf(log, 'groupCreate').length, 1, '结束等待零写入');
+  assert.ok(page.text().includes('已结束等待（没有写任何东西）'));
+  assert.equal(create.value, '甲', '草稿留着');
+  page.intervals[0]();
+  await flush();
+  assert.equal(sentOf(log, 'groupCreate').length, 1, '不自动重发');
+  await click(page, '新建群聊');
+  assert.equal(sentOf(log, 'groupCreate').length, 2, '显式再点才重交');
+});
+
+test('未决按机器与请求隔离：别台的读、过时的读不给结束等待；结束等待后旧请求晚到的回复不影响新提交', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [deferred(), deferred()];
+  let bReads = 'ok', late = null;
+  const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
+    groupSnapshot: (_, machine) => {
+      if (machine === 'a') return snapshot();
+      if (bReads === 'fail') throw new Error('这台电脑离线');
+      return bReads === 'late' ? late.promise : snapshot();
+    },
+    groupCreate: () => calls[sentOf(log, 'groupCreate').length - 1].promise,
+  } });
+  const create = inputOf(page, '群名'), done = () => labeled(page, '结束等待：新建群聊');
+  type(create, '甲');
+  bReads = 'fail';
+  await click(page, '新建群聊');
+  await timeout(t);
+  assert.ok(disabled(done()));
+  await swapTo(page, 'a');
+  assert.equal(done(), undefined, 'a 没有 b 的未决');
+  assert.ok(!disabled(buttons(page, '新建群聊')[0]));
+  bReads = 'late';
+  late = deferred();
+  await swapTo(page, 'b');
+  await swapTo(page, 'a');
+  late.resolve(snapshot());
+  await flush();
+  bReads = 'fail';
+  await swapTo(page, 'b');
+  assert.ok(page.text().includes('读取失败'));
+  bReads = 'ok';
+  await click(page, '刷新');
+  assert.equal(create.value, '甲', '读到 b 的身份后换上 b 的草稿');
+  assert.ok(!disabled(done()), 'b 自己的新读才给结束等待');
+  done().click();
+  await flush();
+  await click(page, '新建群聊');
+  calls[0].resolve({ group: `grp:${'9'.repeat(32)}` });
+  await flush();
+  assert.ok(!page.text().includes('群聊已创建') && create.value === '甲', '已结案请求的晚到成功不动新提交与草稿');
+  assert.ok(disabled(buttons(page, '新建群聊')[0]), '新提交仍在途');
+  calls[1].resolve({ group: `grp:${'8'.repeat(32)}` });
+  await flush();
+  assert.ok(page.text().includes('群聊已创建'));
+  assert.equal(create.value, '');
+});
+
+test('改名未决：锁住 ×/✓、回车、失焦与 Esc，读到的群名只当现状；结束等待后失焦不重交，回车才重交；晚到的成功照样结案', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const titles = {}, calls = [deferred(), deferred()];
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => titled(titles),
+    groupRename: async msg => { await calls[sentOf(log, 'groupRename').length - 1].promise; titles[msg.group] = msg.title; return {}; },
+  } });
+  await openGroup(page, '小组');
+  const input = titleInput(page);
+  type(input, '未决名');
+  await press(input, 'Enter');
+  await timeout(t);
+  assert.ok(page.text().includes('结果待确认') && page.text().includes('现状：这个群现在叫「小组」。'));
+  assert.ok(disabled(labeled(page, '保存群名')) && disabled(labeled(page, '取消改名')));
+  await press(input, 'Enter');
+  await press(input, 'Escape');
+  await blur(input);
+  assert.equal(input.value, '未决名');
+  assert.equal(sentOf(log, 'groupRename').length, 1);
+  labeled(page, '结束等待：改群名').click();
+  await flush();
+  assert.equal(input.value, '未决名');
+  input.focus();
+  await blur(input);
+  assert.equal(sentOf(log, 'groupRename').length, 1, '结束等待后失焦不重交');
+  await press(input, 'Enter');
+  assert.equal(sentOf(log, 'groupRename').length, 2, '回车显式重交');
+  await timeout(t);
+  calls[1].resolve();
+  await flush();
+  assert.ok(page.text().includes('群名已更新'));
+  assert.equal(input.value, '未决名');
+  assert.ok(labeled(page, '保存群名').hidden, '晚到的成功推进基线');
+});
+
+test('改名在途或未决时人又改回旧名：成功只推进基线、留着新稿，轮询读到新群名也不覆盖', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const titles = {}, calls = [deferred(), deferred()];
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => titled(titles),
+    groupRename: async msg => { await calls[sentOf(log, 'groupRename').length - 1].promise; titles[msg.group] = msg.title; return {}; },
+  } });
+  await openGroup(page, '小组');
+  const input = titleInput(page);
+  type(input, '新名');
+  await press(input, 'Enter');
+  type(input, '小组');
+  calls[0].resolve();
+  await flush();
+  assert.ok(page.text().includes('群名已更新'));
+  assert.equal(input.value, '小组', '在途改回的旧名留着');
+  assert.ok(!labeled(page, '保存群名').hidden, '相对新基线是脏稿');
+  page.intervals[0]();
+  await flush();
+  assert.equal(input.value, '小组', '轮询不覆盖');
+  // 未决时改回旧名：对方其实已改成功（列表里是新名），轮询也不覆盖人的稿。
+  await press(input, 'Escape');
+  assert.equal(input.value, '新名');
+  type(input, '第三名');
+  await press(input, 'Enter');
+  await timeout(t);
+  type(input, '新名');
+  titles[GROUP] = '第三名';
+  page.intervals[0]();
+  await flush();
+  assert.equal(input.value, '新名');
+});
+
+test('焦点在 ✓ 或 × 上时 Esc 同取消，焦点回到输入框，之后离开不误交；按钮上的回车留给原生激活，组字中的 Esc 不算', async t => {
+  const { page, log } = await open(t);
+  await openGroup(page, '小组');
+  const input = titleInput(page), ok = labeled(page, '保存群名'), no = labeled(page, '取消改名');
+  for (const button of [ok, no]) {
+    type(input, '按钮上取消');
+    await blur(input, button);
+    assert.equal((await press(button, 'Escape', { isComposing: true })).prevented, false);
+    assert.equal(input.value, '按钮上取消');
+    assert.ok((await press(button, 'Escape')).prevented);
+    assert.equal(input.value, '小组');
+    assert.equal(globalThis.document.activeElement, input, '焦点回到输入框');
+    await blur(input);
+  }
+  type(input, '回车');
+  await blur(input, ok);
+  assert.equal((await press(ok, 'Enter')).prevented, false, '不拦按钮上的回车');
+  assert.deepEqual(sentOf(log, 'groupRename'), []);
+  ok.click();
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '回车' }, 'a']]);
+});
+
+test('邀请、按公钥拉黑、退群的未决各按行锁、只写各自现状；别的操作不受牵连，结束等待后可显式再试', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => titled(),
+    groupInvite: () => new Promise(() => {}), groupBlock: () => new Promise(() => {}), groupLeave: () => new Promise(() => {}) } });
+  await openGroup(page, '小组');
+  await click(page, '邀请入群');
+  await timeout(t);
+  assert.ok(page.text().includes('现状：对方现在不在群成员里'));
+  assert.ok(disabled(buttons(page, '邀请入群')[0]) && !disabled(buttons(page, '新建群聊')[0]));
+  type(inputOf(page, 'ed25519:… 公钥'), CAROL);
+  await click(page, '按公钥拉黑');
+  await timeout(t);
+  assert.ok(page.text().includes('现状：拉黑名单里现在没有这把公钥。') && disabled(buttons(page, '按公钥拉黑')[0]));
+  await click(page, '退出群聊');
+  await click(page, '确认退群');
+  await timeout(t);
+  assert.ok(page.text().includes('现状：你现在仍在这个群里。') && disabled(buttons(page, '确认退群')[0]));
+  assert.ok(!disabled(buttons(page, '新建群聊')[0]), '别的操作照常');
+  for (const op of ['邀请入群', '按公钥拉黑', '退群']) labeled(page, `结束等待：${op}`).click();
+  await flush();
+  assert.ok(!disabled(buttons(page, '邀请入群')[0]) && !disabled(buttons(page, '按公钥拉黑')[0]) && !disabled(buttons(page, '确认退群')[0]));
+  assert.equal(inputOf(page, 'ed25519:… 公钥').value, CAROL);
+  assert.equal(sentOf(log, 'groupInvite').length + sentOf(log, 'groupBlock').length + sentOf(log, 'groupLeave').length, 3, '没有自动重发');
+});
+
+test('退群超时后切到别台：发起那台晚到的成功只收它自己的确认，不收别台同一群 ID 的退群确认', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const left = deferred();
+  const { page } = await open(t, { machines: [A, B], answer: { groupLeave: () => left.promise } });
+  await openGroup(page, '小组');
+  await click(page, '退出群聊');
+  await click(page, '确认退群');
+  await timeout(t);
+  await swapTo(page, 'b');
+  await openGroup(page, '小组');
+  await click(page, '退出群聊');
+  left.resolve({});
+  await flush();
+  assert.equal(buttons(page, '确认退群').length, 1, 'b 的确认留着');
+  assert.ok(!page.text().includes('结果待确认'));
+  await swapTo(page, 'a');
+  await openGroup(page, '小组');
+  assert.ok(page.text().includes('已退出群聊') && !page.text().includes('结果待确认'), 'a 的未决由晚到的回复结案');
+});
+
+test('改名 A→B 在途又输入 A：B 成功、读回未到时点 ✓ 或回车都发出保存 A 的第二笔；旧快照重画不把基线拉回 A、不吞稿', async t => {
+  const titles = {}, calls = [];
+  let slow = null;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => (slow ? slow.promise : titled(titles)),
+    groupRename: msg => { const d = deferred(); calls.push(d); return d.promise.then(() => { titles[msg.group] = msg.title; return {}; }); },
+  } });
+  await openGroup(page, '小组');
+  const input = titleInput(page), save = () => labeled(page, '保存群名');
+  type(input, '乙');
+  await press(input, 'Enter');
+  type(input, '小组');
+  slow = deferred();
+  calls[0].resolve();
+  await flush();
+  assert.ok(page.text().includes('群名已更新') && !save().hidden, '相对回执推进的基线「乙」是脏稿');
+  save().click();
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupRename').map(([input]) => input.title), ['乙', '小组'], '点 ✓ 发出第二笔');
+  calls[1].resolve();
+  await flush();
+  // 回车：再来一轮 A→B，在途改回 A，读回未到时回车。
+  slow.resolve(titled(titles));
+  slow = null;
+  await click(page, '刷新');
+  type(input, '丙');
+  await press(input, 'Enter');
+  type(input, '小组');
+  slow = deferred();
+  calls[2].resolve();
+  await flush();
+  await press(input, 'Enter');
+  assert.deepEqual(sentOf(log, 'groupRename').map(([input]) => input.title), ['乙', '小组', '丙', '小组'], '回车发出第二笔');
+  calls[3].resolve();
+  await flush();
+  // 没在途改稿：成功后读回未到，期间的重画（如点别处的取消）不把输入框和基线拉回旧快照的群名。
+  slow.resolve(titled(titles));
+  slow = null;
+  await click(page, '刷新');
+  type(input, '丁');
+  await press(input, 'Enter');
+  slow = deferred();
+  calls[4].resolve();
+  await flush();
+  labeled(page, '取消新建群聊').click();
+  await flush();
+  assert.equal(input.value, '丁');
+  assert.ok(save().hidden, '基线是回执的「丁」');
+  slow.resolve(titled(titles));
+  await flush();
+  assert.equal(input.value, '丁');
+});
+
+test('改名未决期间又改了稿：结束等待护住此刻的稿，结案与随后失焦都零写，回车显式保存才重交；Esc 照常还原', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => titled(), groupRename: msg => (msg.title === '未决名' ? new Promise(() => {}) : {}) } });
+  await openGroup(page, '小组');
+  const input = titleInput(page);
+  type(input, '未决名');
+  await press(input, 'Enter');
+  await timeout(t);
+  type(input, '又改了');
+  labeled(page, '结束等待：改群名').click();
+  await flush();
+  assert.equal(input.value, '又改了');
+  input.focus();
+  await blur(input);
+  assert.equal(sentOf(log, 'groupRename').length, 1, '结案与随后失焦零写');
+  await press(input, 'Escape');
+  assert.equal(input.value, '小组', 'Esc 照常还原');
+  type(input, '又改了');
+  await press(input, 'Enter');
+  assert.deepEqual(sentOf(log, 'groupRename').map(([input]) => input.title), ['未决名', '又改了'], '显式保存才重交');
+});
+
+test('同机同身份的快照里群消失或已不在籍：该群的未决操作、现状与结束等待仍在且只显示一处；不因缺行判成功，别台、换身份都不显示', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let state = 'before', root = ME;
+  const { page, log } = await open(t, { machines: [A, B], answer: {
+    groupSnapshot: (_, machine) => {
+      const d = titled();
+      d.root = root;
+      if (machine === 'a' && state === 'gone') { d.groups = d.groups.filter(one => one.group !== OTHER); d.groups[0].active = false; }
+      return d;
+    },
+    groupRename: () => new Promise(() => {}), groupLeave: () => new Promise(() => {}),
+  } });
+  await openGroup(page, '另一组');
+  type(titleInput(page), '新另一组');
+  await press(titleInput(page), 'Enter');
+  await timeout(t);
+  await openGroup(page, '小组');
+  await click(page, '退出群聊');
+  await click(page, '确认退群');
+  await timeout(t);
+  state = 'gone';
+  await click(page, '刷新');
+  const count = label => page.all(n => n.attrs['aria-label'] === label).length;
+  assert.ok(page.text().includes('改群名「另一组」'), '消失的群的未决仍标着群名');
+  assert.ok(page.text().includes('现状：列表里现在没有这个群。') && page.text().includes('现状：你现在不在这个群里。'));
+  assert.deepEqual([count('结束等待：改群名'), count('结束等待：退群')], [1, 1], '各只一处');
+  assert.ok(!page.text().includes('群名已更新') && !page.text().includes('已退出群聊'), '缺行、已不在籍都不判成功');
+  await openGroup(page, '小组');
+  assert.deepEqual([count('结束等待：改群名'), count('结束等待：退群')], [1, 1], '收起后仍只一处');
+  await swapTo(page, 'b');
+  assert.deepEqual([count('结束等待：改群名'), count('结束等待：退群')], [0, 0], '别台不显示');
+  assert.ok(!page.text().includes('改群名「另一组」') && !page.text().includes('退群「小组」'), '别台连标题都不列');
+  await swapTo(page, 'a');
+  root = STRANGER;
+  await click(page, '刷新');
+  assert.deepEqual([count('结束等待：改群名'), count('结束等待：退群')], [0, 0], '换了身份不显示');
+  root = ME;
+  await click(page, '刷新');
+  labeled(page, '结束等待：改群名').click();
+  labeled(page, '结束等待：退群').click();
+  await flush();
+  assert.deepEqual([count('结束等待：改群名'), count('结束等待：退群')], [0, 0]);
+  assert.equal(sentOf(log, 'groupRename').length + sentOf(log, 'groupLeave').length, 2, '结束等待零写入');
+});
+
+test('改名 A→B 成功后读回未到：收起再重开（含收起时才晚到的成功）仍显示 B，再输入 A 点 ✓ 发出第二笔；回执前发出的旧读不干扰', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const titles = {}, reads = [], renames = [];
+  let hold = false;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => { if (!hold) return titled(titles); const d = deferred(); reads.push(d); return d.promise; },
+    groupRename: msg => { const d = deferred(); renames.push(d); return d.promise.then(() => { titles[msg.group] = msg.title; return {}; }); },
+  } });
+  const sent = () => sentOf(log, 'groupRename').map(([input]) => input.title);
+  await openGroup(page, '小组');
+  hold = true;
+  await click(page, '刷新');
+  type(titleInput(page), '乙');
+  await press(titleInput(page), 'Enter');
+  renames[0].resolve();
+  await flush();
+  reads[0].resolve(titled());
+  await flush();
+  await openGroup(page, '小组');
+  await openGroup(page, '小组');
+  assert.equal(titleInput(page).value, '乙', '收起重开仍是回执的新名');
+  assert.ok(labeled(page, '保存群名').hidden);
+  type(titleInput(page), '小组');
+  labeled(page, '保存群名').click();
+  await flush();
+  assert.deepEqual(sent(), ['乙', '小组'], '改回 A 发出第二笔');
+  renames[1].resolve();
+  await flush();
+  // 收起时才晚到的成功：超时未决，收起后成功回来，读回未到时重开。
+  hold = false;
+  await click(page, '刷新');
+  type(titleInput(page), '丙');
+  await press(titleInput(page), 'Enter');
+  await timeout(t);
+  await openGroup(page, '小组');
+  hold = true;
+  renames[2].resolve();
+  await flush();
+  await openGroup(page, '小组');
+  assert.equal(titleInput(page).value, '丙', '收起期间结案的成功不丢');
+  assert.ok(labeled(page, '保存群名').hidden);
+  type(titleInput(page), '小组');
+  await press(titleInput(page), 'Enter');
+  assert.deepEqual(sent(), ['乙', '小组', '丙', '小组']);
+  renames[3].resolve();
+  await flush();
+  for (const d of reads.slice(1)) d.resolve(titled(titles));
+  await flush();
+  assert.equal(titleInput(page).value, '小组', '回执后的读落下才接管');
+});
+
+test('同一台换了个人身份：草稿、提示、退群确认、行锁与晚到结算都按机器+身份分开；离开原身份不因失焦提交，切回仍能核对', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let root = ME;
+  const leaving = deferred();
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => ({ ...titled(), root }),
+    groupLeave: () => leaving.promise, groupBlock: () => new Promise(() => {}),
+  } });
+  const create = inputOf(page, '群名'), block = inputOf(page, 'ed25519:… 公钥');
+  const done = label => labeled(page, `结束等待：${label}`);
+  await openGroup(page, '小组');
+  await click(page, '退出群聊');
+  await click(page, '确认退群');
+  await timeout(t);
+  type(block, BOB);
+  await click(page, '按公钥拉黑');
+  await timeout(t);
+  type(create, '甲');
+  await openGroup(page, '另一组');
+  const input = titleInput(page);
+  type(input, '乙');
+  root = STRANGER;
+  await click(page, '刷新');
+  await blur(input);
+  assert.equal(sentOf(log, 'groupRename').length, 0, '离开原身份，失焦不提交');
+  assert.ok(done('退群') === undefined && done('按公钥拉黑') === undefined && !page.text().includes('结果待确认'), '旧身份的未决不显示');
+  assert.ok(!disabled(buttons(page, '按公钥拉黑')[0]) && create.value === '' && block.value === '', '不锁新身份，输入按身份分开');
+  await openGroup(page, '小组');
+  assert.ok(!disabled(buttons(page, '退出群聊')[0]), '同一群 ID 不被旧身份的未决锁住');
+  await click(page, '退出群聊');
+  leaving.resolve({});
+  await flush();
+  assert.equal(buttons(page, '确认退群').length, 1, '旧身份晚到的成功不收新身份同一群 ID 的确认');
+  assert.ok(!page.text().includes('已退出群聊'), '也不在新身份下提示');
+  root = ME;
+  await click(page, '刷新');
+  assert.equal(create.value, '甲');
+  assert.ok(done('按公钥拉黑') && !disabled(done('按公钥拉黑')) && page.text().includes('现状：拉黑名单里现在没有这把公钥。'), '切回仍能核对');
+  await openGroup(page, '小组');
+  assert.ok(page.text().includes('已退出群聊') && buttons(page, '确认退群').length === 0, '晚到的成功结在原身份');
+  await openGroup(page, '另一组');
+  assert.equal(titleInput(page).value, '乙', '原身份的改名稿还在');
+  assert.deepEqual([sentOf(log, 'groupLeave').length, sentOf(log, 'groupBlock').length, sentOf(log, 'groupRename').length], [1, 1, 0]);
 });
