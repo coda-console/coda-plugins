@@ -49,6 +49,10 @@ export async function mcpFixture({ packaged, named: fault, business = false, com
   const toolName = (server, name) => server === 'workspace' && !packaged ? 'workspace__' + name : name;
   const server = await loopback(async (req, res, path) => {
     const route = path.replace(/\/$/, '');
+    if (business && route === '/mcp') {
+      forbidden.push(`workspace ${req.method}`);
+      return res.writeHead(404).end();
+    }
     if (route === '/mcp' && req.method === 'GET') return json(res, names);
     const name = route === '/mcp' ? 'workspace' : /^\/mcp\/([\w-]+)$/.exec(route)?.[1].replaceAll('_', '-');
     if (!services.includes(name) || req.method !== 'POST') return res.writeHead(405).end();

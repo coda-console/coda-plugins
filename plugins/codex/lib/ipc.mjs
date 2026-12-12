@@ -76,6 +76,7 @@ export class AccountIpcServer {
     const { target } = this, need = method => { if (typeof target[method] !== 'function') throw said('这台机器的账号托管模式不支持这个操作', 'unsupported'); };
     const plain = value => { if (typeof value !== 'string' || !value) throw bad(); return value; };
     switch (op) {
+      case 'credentialState': need('credentialState'); return target.credentialState();
       case 'selected': need('selected'); return target.selected();
       case 'lease': need('lease'); return target.lease(plain(account), { refresh: Boolean(refresh), rejectedGeneration });
       case 'reportFault': need('reportFault'); return target.reportFault(info);
@@ -120,6 +121,7 @@ export async function tell(stateDir, payload) {
 export function createIpcAccountSource(stateDir, options) {
   const ask = payload => ipcRequest(stateDir, payload, options);
   return {
+    credentialState: () => ask({ op: 'credentialState' }),
     selected: () => ask({ op: 'selected' }),
     tokens: (account, { refresh = false, rejectedGeneration } = {}) => ask({ op: 'lease', account, refresh, rejectedGeneration }),
     reportFault: info => ask({ op: 'reportFault', ...info }),

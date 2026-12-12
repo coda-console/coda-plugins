@@ -351,7 +351,7 @@ test('a failed workspace discovery refuses initialization before any turn', asyn
 });
 
 const mcpAnswer = (message, result) => ({ status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) });
-const codaOffered = { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } };
+const codaOffered = { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['workspace', 'coda'] } } };
 const codaTools = { tools: [{ name: 'workflow_task', inputSchema: { type: 'object' } }] };
 
 test('a `coda` tool list that fails once is asked again, and the first turn calls `coda`', async t => {
@@ -453,7 +453,22 @@ const unavailable = status => ({ status, headers: {}, body: '' });
 const hang = signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
 const prompted = (call, session) => call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
 const offered = ['coda', 'docs'];
-const named = { protocolVersion: 1, _meta: { coda: { friendMcpNames: offered } } };
+const named = { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['workspace', ...offered] } } };
+
+test('business-only initialize and the first tool call never contact the workspace root', async t => {
+  const coda = source('coda', ['workflow_task']);
+  let roots = 0;
+  const call = await coreBackend(t, toolNames, { mcp: (...args) => {
+    if (args[0] === 'coda') return coda(...args);
+    roots++;
+    return unavailable(404);
+  } });
+  await call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  const prompt = await prompted(call, session);
+  assert.deepEqual(prompt.result._meta.coda.result.content, [{ type: 'text', text: 'CODA_workflow_task' }]);
+  assert.equal(roots, 0);
+});
 
 for (const slow of offered) test(`the first turn waits for the \`${slow}\` tool list agy asks later than the others, and never overtakes it`, async t => {
   const faults = (name, tools) => source(name, tools, async (method, count) => {
@@ -943,7 +958,7 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
       }
       assert.fail(`agy closed during ${method}`);
     }
-    await call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } });
+    await call(1, 'initialize', codaOffered);
     const config = await call(2, resume ? 'session/resume' : 'session/new', { sessionId: resume, cwd: '/no-project', mcpServers: [] });
     const sessionId = resume ?? config.sessionId;
     assert.ok(sessionId);

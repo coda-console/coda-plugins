@@ -27,6 +27,8 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 本地的 `claude.modelProviders`（如 DeepSeek 的 `anthropic-messages` 服务）和本机 Claude 登录照常可用。换模型（含在 Claude 自己的模型与服务的模型间重启查询）、换审批档和推理强度、`session/load` 续接，用的都是同一份封口后的启动参数。
 
+旧版封装会话首次通过 `session/load` 恢复时，入口按宿主给出的原工作目录和会话 ID，从原 Claude 配置中只复制该会话的 JSONL 历史到线程私有目录。已有私有历史时直接续接，原文件保留。
+
 封装会话不支持：`/compact`（`initialize` 不宣告 `compact`，直接请求回 `compacted: false`）、`ultracode`（不暴露，设置被拒）、借用运行。
 
 ## 受限会话的必选 MCP 服务

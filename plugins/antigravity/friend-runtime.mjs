@@ -266,7 +266,7 @@ export async function start(run, { executable, login = readCredential, spawnAgen
   run.probeStatus.credentials = token ? 'ready' : 'missing';
   if (!token) throw Object.assign(new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录'), { rpcCode: -32000 });
   run.signal.throwIfAborted();
-  if (!run.catalog) {
+  if (!run.catalog && run.probeWorkspace) {
     try {
       run.workspaceTools.push(...(await run.discover()).filter(name => name.startsWith('workspace__')));
     } catch (error) {
@@ -298,7 +298,9 @@ async function input(run, value) {
     run.initializing = true;
     run.initializeId = id;
     // Eager MCP tools avoid exposing the CLI's native file reader for lazy tool schemas.
-    const offered = mcpNames(params._meta?.coda?.friendMcpNames);
+    const names = params._meta?.coda?.friendMcpNames;
+    run.probeWorkspace = !Array.isArray(names) || names.includes('workspace');
+    const offered = mcpNames(names);
     for (let offset = 0; offset < offered.length; offset += 8) {
       const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {
         try { return [name, await run.discover(name)]; } catch (error) {

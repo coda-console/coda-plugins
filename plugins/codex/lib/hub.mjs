@@ -29,6 +29,7 @@ export class CodexHub {
     this.running = true; this.recorded = true;
     await this.syncStatus();
   }
+  credentialState() { return manager.credentialState(this.at); }
   // No account chosen (or the chosen one gone) is `NoAccount`; a store that cannot be read is not that, and says nothing of itself.
   async selected() {
     try { return await this.chosen(this.at); }
@@ -100,6 +101,7 @@ export class CodexHub {
     let input;
     try { input = JSON.parse(text); } catch { return refuse(400, 'invalid_input', '请求不是 JSON'); }
     try {
+      if (input?.op === 'credentialState') return reply(200, { state: this.credentialState() });
       if (input?.op === 'selected') return reply(200, { selected: await this.selected() });
       const { account, refresh, rejectedGeneration } = input ?? {};
       if (input?.op !== 'tokens' || typeof account !== 'string' || !account || account.length > 256

@@ -60,6 +60,10 @@ export class CodexRemote {
     if (response.status >= 500) throw this.unreachable(target, { code: `HTTP ${response.status}` });
     throw said(`Codex 托管机拒绝了请求（${value?.error?.code ?? `HTTP ${response.status}`}）：两台机器的 Codex 插件版本可能对不上`);
   }
+  async credentialState() {
+    const { state } = await this.#ask({ op: 'credentialState' });
+    return state === 'ready' || state === 'missing' ? state : 'error';
+  }
   async selected() {
     const value = await this.#ask({ op: 'selected' });
     if (!isSelected(value)) throw said('Codex 托管机的回答不对：两台机器的 Codex 插件版本可能对不上');

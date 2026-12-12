@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, open, rename, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { constants, copyFile, cp, open, rename, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 // The pinned SDK indexes JSONL transcripts by canonical cwd (including its long-path suffix).
 function project(dir) {
@@ -29,8 +29,9 @@ export async function privateLayout(env, borrowed) {
   const TMPDIR = await directory(join(borrowed ?? env.CODA_SESSION_TMP ?? base, 'claude-tmp'));
   const cwd = await directory(join(base, 'workspace'));
   // Only the native credential store is shared. Settings, history and scratch space stay private.
-  const storage = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? (env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude'));
-  return { cwd, env: { HOME, PWD: cwd, CLAUDE_CONFIG_DIR, TMPDIR, CLAUDE_CODE_TMPDIR: TMPDIR, CLAUDE_SECURESTORAGE_CONFIG_DIR: storage },
+  const legacyConfig = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude');
+  const storage = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? legacyConfig;
+  return { cwd, legacyConfig, env: { HOME, PWD: cwd, CLAUDE_CONFIG_DIR, TMPDIR, CLAUDE_CODE_TMPDIR: TMPDIR, CLAUDE_SECURESTORAGE_CONFIG_DIR: storage },
     cleanup: managed ? undefined : () => rm(root, { recursive: true, force: true }) };
 }
 
@@ -38,8 +39,7 @@ export async function privateLayout(env, borrowed) {
 export async function prepareEntry(borrowed) {
   const layout = await privateLayout(process.env, borrowed);
   if (borrowed) {
-    const config = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
-    const old = join(config, 'projects', project(await realpath(borrowed)));
+    const old = join(layout.legacyConfig, 'projects', project(await realpath(borrowed)));
     const target = join(layout.env.CLAUDE_CONFIG_DIR, 'projects', project(layout.cwd));
     const info = await lstat(old).catch(error => { if (error.code !== 'ENOENT') throw error; });
     if (info?.isDirectory()) await cp(old, target, { recursive: true, force: false,
@@ -47,6 +47,21 @@ export async function prepareEntry(borrowed) {
   }
   Object.assign(process.env, layout.env);
   return layout;
+}
+
+// A legacy packaged project also holds unrelated sessions. Only the host's load request names a transcript to import.
+export async function migratePackaged(layout, cwd, id) {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return;
+  const target = join(layout.env.CLAUDE_CONFIG_DIR, 'projects', project(layout.cwd), id + '.jsonl');
+  const info = path => lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (await info(target)) return;
+  const original = await realpath(cwd).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (!original) return;
+  const old = join(layout.legacyConfig, 'projects', project(original));
+  const source = join(old, id + '.jsonl');
+  if (!(await info(old))?.isDirectory() || !(await info(source))?.isFile()) return;
+  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+  await copyFile(source, target, constants.COPYFILE_EXCL);
 }
 
 // CLI 2.1.333 reuses declarations from prompt_snapshot by name even if tools/list

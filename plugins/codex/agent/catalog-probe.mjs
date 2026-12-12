@@ -2,8 +2,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { isRemoteMode, usesManagedStore } from '../lib/config.mjs';
-import { authOf, paths, peekAccounts, selection } from '../scripts/manager.mjs';
+import { usesAccountBridge } from '../lib/config.mjs';
+import { authOf } from '../scripts/manager.mjs';
 import { sourceOf } from './accounts.mjs';
 import { keychainItem } from './keychain.mjs';
 import { chosenServices, ServiceModels } from './providers.mjs';
@@ -22,12 +22,7 @@ async function credentials() {
   // ServiceModels here has no cache. Only an answer from a selected Responses service counts.
   if (services.models.length) return 'ready';
   try {
-    if (isRemoteMode()) return await sourceOf(process.env).selected() ? 'ready' : 'missing';
-    if (usesManagedStore()) {
-      // chosen() can import a login on first use. Discovery must remain read-only.
-      const at = paths(), selected = selection(at);
-      return selected && peekAccounts(at).some(account => account.identity === selected) ? 'ready' : 'missing';
-    }
+    if (usesAccountBridge()) return await sourceOf(process.env).credentialState();
     const home = hostCodexHome(process.env);
     let text;
     try { text = readFileSync(join(home, 'auth.json'), 'utf8'); }

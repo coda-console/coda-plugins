@@ -16,7 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
 import { accountHash, localQuotaId, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
-import { privateLayout, refreshTools } from './private.mjs';
+import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
 import { workspaceOffered } from './workspace.mjs';
 import { sdkEnvironment } from './auth.mjs';
 import { sessionShell } from './session-shell.mjs';
@@ -238,6 +238,7 @@ export class ClaudeSession {
       if (this.borrowed || this.packaged) this.layout ??= await privateLayout(this.env, this.borrowed?.directory);
       const dir = this.layout?.cwd ?? await realpath(cwd);
       if (!(await stat(dir)).isDirectory()) throw failure('cwd 不是目录', -32602);
+      if (resume && this.packaged) await migratePackaged(this.layout, cwd, resume);
       if (resume && this.layout) await refreshTools(this.layout, resume);
       if (resume && !await this.sdk.getSessionInfo(resume, { dir })) throw failure('原生 Claude 会话不存在', -32002);
       const environment = await this.environment(this.env);

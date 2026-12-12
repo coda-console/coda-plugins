@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,6 +60,43 @@ function assertSealed(query, servers = ['coda']) {
   assert.deepEqual(Object.keys(options.env).filter(name => name.startsWith('CODA_')), []);
   assert.equal(options.persistSession, undefined);
 }
+
+test('packaged session/load migrates only the bound legacy transcript into the private project', { timeout: 30000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'claude-legacy-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'original'), config = join(root, 'config'), sessionId = crypto.randomUUID();
+  const project = dir => dir.replace(/[^a-zA-Z0-9]/g, '-');
+  const old = join(config, 'projects', project(cwd));
+  await mkdir(cwd);
+  await mkdir(old, { recursive: true });
+  const row = { type: 'user', uuid: crypto.randomUUID(), parentUuid: null, sessionId, cwd,
+    timestamp: new Date().toISOString(), message: { role: 'user', content: 'original history' } };
+  await writeFile(join(old, sessionId + '.jsonl'), JSON.stringify(row) + '\n');
+  await writeFile(join(old, crypto.randomUUID() + '.jsonl'), 'unrelated');
+  const child = spawn(process.execPath, [entry], { cwd: root, env: { ...PACKAGED, PATH: process.env.PATH,
+    HOME: root, CLAUDE_CONFIG_DIR: config, CODA_PLUGIN_STATE: root, CODA_SESSION_TMP: root,
+    ANTHROPIC_BASE_URL: 'http://127.0.0.1:9', ANTHROPIC_API_KEY: 'fixture', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } });
+  t.after(() => child.kill());
+  child.stderr.resume();
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function ask(id, method, params) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    for (;;) {
+      const answer = JSON.parse((await lines.next()).value);
+      if (answer.id === id) return answer;
+    }
+  }
+  await ask(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const loaded = await ask(2, 'session/load', { sessionId, cwd, mcpServers: [] });
+  assert.equal(loaded.error, undefined);
+  child.stdin.end();
+  await once(child, 'exit');
+  const [thread] = await readdir(join(root, 'packaged'));
+  const base = join(root, 'packaged', thread, 'claude-private');
+  const target = join(base, 'home', '.claude', 'projects', project(join(base, 'workspace')));
+  assert.deepEqual((await readdir(target)).filter(name => name.endsWith('.jsonl')), [sessionId + '.jsonl']);
+  assert.match(readFileSync(join(target, sessionId + '.jsonl'), 'utf8'), /original history/);
+});
 
 test('a packaged session starts Claude with no native tools, settings, slash commands or other MCP servers, and no Coda environment', async t => {
   const c = await setup(t, { env: { ...PACKAGED, CLAUDE_CODE_SHELL: '/wrong', CODA_THREAD_ID: 'private-test', CODA_SESSION_SHELL_EXECUTOR: '/executor', CODA_TOKEN: 'host' } });
