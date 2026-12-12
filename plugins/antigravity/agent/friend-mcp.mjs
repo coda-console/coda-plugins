@@ -1,6 +1,7 @@
 // Only the lending runtime starts this stdio server and supplies its loopback address.
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { emit } from './mcp-stdio.mjs';
 
 const [url, ...allowed] = process.argv.slice(2);
 const headers = { 'content-type': 'application/json' };
@@ -22,8 +23,6 @@ const NOTICE = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initializ
 const paging = { pages: 0, last: undefined, fresh: undefined, missed: [], given: new Set() };
 // The handshake and the tool lists go one at a time, and anything later waits for them.
 let serial = Promise.resolve();
-// Whether the line has been written out to agy.
-const emit = value => new Promise(resolve => process.stdout.write(JSON.stringify(value) + '\n', error => resolve(!error)));
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 createInterface({ input: process.stdin }).on('line', line => {
   if (!line.trim()) return;

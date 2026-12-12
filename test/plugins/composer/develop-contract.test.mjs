@@ -212,27 +212,27 @@ const DIFFERENT = {
   'overall-accept': '整体评审往下走直接到合并前检查，没有设备验收',
   review: '说明里的「再提交验收」按 head 重评，写明「#编号 不改」关掉必须修、取舍自己定',
   'github-checks': '监督开发可在直审 PR 发生漂移时返回进行中',
-  // 监督开发设备验收通过后的退回统一回收受管泳道：检查失败的出口多一个 route，经网关先进回收循环；契约开发没有泳道，直接回到进行中。
-  'checks-feedback': '监督开发多声明输出 route：还在用的受管泳道先回收',
-  'premerge-feedback': '监督开发多声明输出 route：还在用的受管泳道先回收',
-  'github-feedback': '监督开发多声明输出 route：还在用的受管泳道先回收',
-  'checks-progress': '监督开发从「先回收泳道吗」网关回到进行中',
-  'premerge-progress': '监督开发从「先回收泳道吗」网关回到进行中',
-  'github-progress': '监督开发从「先回收泳道吗」网关回到进行中',
+  // 监督开发检查失败有设备验收清理出口，契约开发直接回到进行中。
+  'checks-feedback': '监督开发多声明输出 route：还在用的验收环境先回收',
+  'premerge-feedback': '监督开发多声明输出 route：还在用的验收环境先回收',
+  'github-feedback': '监督开发多声明输出 route：还在用的验收环境先回收',
+  'checks-progress': '监督开发从「是否回收验收环境」网关回到进行中',
+  'premerge-progress': '监督开发从「是否回收验收环境」网关回到进行中',
+  'github-progress': '监督开发从「是否回收验收环境」网关回到进行中',
   'auto-merge-needed': '自动合并走到读取批准，由脚本合成答复，不直接合并',
   'auto-merge-skip': '不自动合并走批准卡（加入者已在前面列出）',
   approve: '说明里没有设备验收；监督开发的勾选项取「整理批准卡」（放不下时分页选过，全部跳过时多一个确认项），卡首有打回提示与分页选好的清单',
   'approval-result': '多传 AUTO、CONTRACT：自动合并合成答复、核对 hooks 白名单',
   'merged-only': '条件里没有需求交付的特例，只看 only 是否为空',
   fill: '说明按自动合并与人工批准分两种写法',
-  // 契约开发没有设备验收，也就没有受管泳道：监督开发合并、放弃时统一回收泳道，批准卡挂点经「整理批准卡」去重。
-  abandoned: '监督开发的放弃结束输出泳道回收结果 lanes',
-  merge: '监督开发多声明输出 reclaim：合并后要不要回收受管泳道',
-  'sync-local-done': '监督开发同步之后先到「是否回收受管泳道」',
-  'sync-local-error': '监督开发同步出错之后同样先到「是否回收受管泳道」',
-  'after-run': '监督开发的 JOINERS 取「整理批准卡」去重后的加入者',
-  'done-none': '监督开发的结束输出多一个泳道回收结果 lanes',
-  done: '监督开发的结束输出多一个泳道回收结果 lanes',
+  // 契约开发没有设备验收，监督开发合并或放弃时统一回收。
+  abandoned: '监督开发的放弃结束输出验收回收结果 cleanup',
+  merge: '监督开发多声明输出 reclaim：合并后要不要回收验收环境',
+  'sync-local-done': '监督开发同步之后先到「是否回收验收环境」',
+  'sync-local-error': '监督开发同步出错之后同样先到「是否回收验收环境」',
+  'after-run': '监督开发的 JOINERS 取「整理批准卡」的加入者',
+  'done-none': '监督开发的结束输出多一个验收回收结果 cleanup',
+  done: '监督开发的结束输出多一个验收回收结果 cleanup',
 };
 const elementsOf = async name => {
   const { elements } = await definition(readFileSync(workflowUrl(name), 'utf8'), name);

@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { environmentChangesProblem, optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
-import { approvalPayload, cardOptions, currentApproval, digestOf, hookInputs, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { approvalPayload, cardOptions, currentApproval, digestOf, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
 import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING } from './deliver-harness.mjs';
 
 const { environmentChangesProblem: libEnvironmentChangesProblem, optionsProblem } = await workflowValidators();
@@ -201,18 +201,18 @@ test('单卡跨仓同名 deploy 用确定性短 ID（o_0_0、o_1_0）并通过�
   const a = f.add(ready('simple-1')), b = f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') }));
   f.register(`${a.runId}\n${b.runId}`);
   const deploy = joiner('deploy', '部署', [{ id: 'note', label: '发布说明' }]);
-  const card = f.sign({ [a.runId]: [deploy], [b.runId]: [deploy, joiner('preview-lane-reclaim', '回收泳道', [{ id: 'run', label: '运行' }])] });
+  const card = f.sign({ [a.runId]: [deploy], [b.runId]: [deploy, joiner('publish', '发布', [{ id: 'run', label: '运行' }])] });
   assert.equal(card.route, 'approve');
   const options = JSON.parse(card.options);
   assert.equal(protocolOptionsProblem(options), null);
   assert.deepEqual(options, [
     { id: 'o_0_0', name: '[1] coda: 部署', detail: 'github.com/acme/coda PR #1 · deploy', default: false, inputs: [{ id: 'i_0_0_0', label: '发布说明' }] },
     { id: 'o_1_0', name: '[2] ui: 部署', detail: 'github.com/acme/ui PR #7 · deploy', default: false, inputs: [{ id: 'i_1_0_0', label: '发布说明' }] },
-    { id: 'o_1_1', name: '[2] ui: 回收泳道', detail: 'github.com/acme/ui PR #7 · preview-lane-reclaim', default: false },
-  ], 'develop 成员的 run 由系统注入，不出现在卡上');
+    { id: 'o_1_1', name: '[2] ui: 发布', detail: 'github.com/acme/ui PR #7 · publish', default: false, inputs: [{ id: 'i_1_1_0', label: '运行' }] },
+  ]);
   const l = f.ledger();
-  assert.deepEqual(l.optionMap, { o_0_0: ['simple-1', 'deploy'], o_1_0: ['develop-1', 'deploy'], o_1_1: ['develop-1', 'preview-lane-reclaim'] });
-  assert.deepEqual(l.inputMap, { i_0_0_0: ['simple-1', 'deploy', 'note'], i_1_0_0: ['develop-1', 'deploy', 'note'] });
+  assert.deepEqual(l.optionMap, { o_0_0: ['simple-1', 'deploy'], o_1_0: ['develop-1', 'deploy'], o_1_1: ['develop-1', 'publish'] });
+  assert.deepEqual(l.inputMap, { i_0_0_0: ['simple-1', 'deploy', 'note'], i_1_0_0: ['develop-1', 'deploy', 'note'], i_1_1_0: ['develop-1', 'publish', 'run'] });
   for (const text of ['第 1/1 阶段：按顺序逐仓合并', '项目 p-coda，coda', 'https://github.com/acme/coda/pull/1', `base main @ ${sha('b')}`, `expectedHead ${sha('a')}`, '合并方式 squash', '合并方式 merge', '检查：项目检查 1 项']) {
     assert.ok(card.body.includes(text), text);
   }
@@ -221,10 +221,10 @@ test('单卡跨仓同名 deploy 用确定性短 ID（o_0_0、o_1_0）并通过�
   assert.equal(missing.route, 'approve');
   assert.match(missing.feedback, /coda: deploy 的 note/);
   assert.equal(f.ledger().approvals.length, 0);
-  const approved = f.answer('approval', { choice: 'approve', options: { o_0_0: true, o_1_0: false, o_1_1: true }, inputs: { i_0_0_0: '新版', i_1_0_0: '不用' } }, { MODE: 'options' });
+  const approved = f.answer('approval', { choice: 'approve', options: { o_0_0: true, o_1_0: false, o_1_1: true }, inputs: { i_0_0_0: '新版', i_1_0_0: '不用', i_1_1_0: 'run-2' } }, { MODE: 'options' });
   assert.equal(approved.route, 'merge');
   const signed = f.ledger();
-  assert.deepEqual(signed.members.map(m => m.selected), [[{ workflow: 'deploy', inputs: { note: '新版' }, state: 'pending' }], [{ workflow: 'preview-lane-reclaim', inputs: {}, state: 'pending' }]]);
+  assert.deepEqual(signed.members.map(m => m.selected), [[{ workflow: 'deploy', inputs: { note: '新版' }, state: 'pending' }], [{ workflow: 'publish', inputs: { run: 'run-2' }, state: 'pending' }]]);
   const [approval] = signed.approvals;
   assert.equal(approval.payloadDigest, digestOf(approval.payload));
   assert.deepEqual(approval.payload.members.map(m => [m.run, m.expectedHead, m.checkedBase, m.optionsDigest]), [['simple-1', sha('a'), sha('b'), DIGEST('1')], ['develop-1', sha('c'), sha('b'), DIGEST('1')]]);
@@ -289,7 +289,7 @@ function approvedTwo(t, { hooks = {}, inputs = {} } = {}) {
   f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));
   const a = f.add(ready('simple-1')), b = f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') }));
   f.register(`${a.runId}\n${b.runId}`);
-  f.sign({ [a.runId]: hooks[a.runId] ?? [joiner('deploy', '部署')], [b.runId]: hooks[b.runId] ?? [joiner('deploy', '部署'), joiner('preview-lane-reclaim', '回收', [{ id: 'run', label: '运行' }])] });
+  f.sign({ [a.runId]: hooks[a.runId] ?? [joiner('deploy', '部署')], [b.runId]: hooks[b.runId] ?? [joiner('deploy', '部署'), joiner('publish', '发布')] });
   const options = Object.fromEntries(Object.keys(f.ledger().optionMap).map(id => [id, true]));
   assert.equal(f.answer('approval', { choice: 'approve', options, inputs }, { MODE: 'options' }).route, 'merge');
   return { f, a, b };
@@ -682,12 +682,13 @@ test('登记输错不存在的运行 ID：回到收集卡给出反馈供更正�
 });
 
 // —— 6. 跨项目合并后流程 ——
-test('run-workflows 在真实 merge.oid 上带 expectedOptions；只给 develop 成员的 preview-lane-reclaim 注入不可覆盖的 run，自己声明了 run 的 deploy 保留用户签署的值，simple 不注入', t => {
+test('run-workflows 用真实合并提交和 expectedOptions，所有挂点的 run 原样取自签署，按名称无例外', t => {
   const run = [{ id: 'run', label: '运行' }];
-  const { f } = approvedTwo(t, { hooks: { 'develop-1': [joiner('deploy', '部署', run), joiner('preview-lane-reclaim', '回收', run)] }, inputs: { i_1_0_0: 'prod-42' } });
-  // 卡上：deploy 的 run 照常是输入框，preview-lane-reclaim 的 run 不上卡。
-  assert.deepEqual(cardOptions(f.ledger(), [1]).options, [{ id: 'o_1_0', name: '[1] ui: 部署', detail: 'github.com/acme/ui PR #7 · deploy', default: false, inputs: [{ id: 'i_1_0_0', label: '运行' }] }, { id: 'o_1_1', name: '[1] ui: 回收', detail: 'github.com/acme/ui PR #7 · preview-lane-reclaim', default: false }]);
-  assert.deepEqual(f.ledger().members[1].selected.map(h => [h.workflow, h.inputs]), [['deploy', { run: 'prod-42' }], ['preview-lane-reclaim', {}]]);
+  const { f } = approvedTwo(t, { hooks: { 'develop-1': [joiner('deploy', '部署', run), joiner('preview-lane-reclaim', '收尾', run)] },
+    inputs: { i_1_0_0: 'prod-42', i_1_1_0: 'signed-2' } });
+  assert.deepEqual(cardOptions(f.ledger(), [1]).options.map(o => o.inputs),
+    [[{ id: 'i_1_0_0', label: '运行' }], [{ id: 'i_1_1_0', label: '运行' }]]);
+  assert.deepEqual(f.ledger().members[1].selected.map(h => [h.workflow, h.inputs]), [['deploy', { run: 'prod-42' }], ['preview-lane-reclaim', { run: 'signed-2' }]]);
   f.run('merge');
   const simple = f.run('hook-next').outputs;
   assert.deepEqual({ ...simple }, { route: 'run', member: 'simple-1', hook: 'deploy', project: 'p-coda', commit: sha('m1'), only: '["deploy"]', expected: DIGEST('1'), inputs: '{}' });
@@ -699,11 +700,7 @@ test('run-workflows 在真实 merge.oid 上带 expectedOptions；只给 develop 
   assert.deepEqual(JSON.parse(develop.inputs), { run: 'prod-42' }, 'deploy 用用户签署的 run');
   f.run('hook-done', { RUNS: '[]' });
   const reclaim = f.run('hook-next').outputs;
-  assert.deepEqual([reclaim.only, JSON.parse(reclaim.inputs)], ['["preview-lane-reclaim"]', { run: 'develop-1' }]);
-  const member = f.ledger().members[1];
-  assert.deepEqual(hookInputs(member, { workflow: 'preview-lane-reclaim', inputs: { run: 'typed-on-card', note: 'x' } }), { run: 'develop-1', note: 'x' }, '不可覆盖');
-  assert.deepEqual(hookInputs(member, { workflow: 'deploy', inputs: { run: 'typed-on-card' } }), { run: 'typed-on-card' });
-  assert.deepEqual(hookInputs(f.ledger().members[0], { workflow: 'preview-lane-reclaim', inputs: { note: 'x' } }), { note: 'x' });
+  assert.deepEqual([reclaim.only, JSON.parse(reclaim.inputs)], ['["preview-lane-reclaim"]', { run: 'signed-2' }]);
   f.run('hook-done', { RUNS: '[]' });
   assert.equal(f.run('hook-next').outputs.route, 'done');
   const summary = f.run('summary').outputs.text;
@@ -1078,7 +1075,7 @@ test('同仓两条 PR 分处两个阶段且开了设备验收：按当前阶段�
 });
 
 // —— 收尾：#3 simple 凭据精确核对 head、#9 发布时间查不成、#11 认不出失败项 ——
-test('快照出现新 head 时，停在旧 head 的未合并凭据（simple 与 develop）都不覆盖它；换成新 head 的凭据才通过；冻结工作树没有改动时独立泳道 develop 照常登记', t => {
+test('快照出现新 head 时，停在旧 head 的未合并凭据（simple 与 develop）都不覆盖它；换成新 head 的凭据才通过；冻结工作树没有改动时独立分支 develop 照常登记', t => {
   const f = fixture(t);
   const ui = head => member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head });
   f.discover(snapshot(ui(sha('2'))));
@@ -1093,14 +1090,14 @@ test('快照出现新 head 时，停在旧 head 的未合并凭据（simple 与 
   assert.equal(f.register(`${a.runId}\n${lane.runId}`).route, 'collect');
   const text = f.run('context').outputs.text;
   assert.match(text, /ui 有冻结工作树提交 2{40}，登记的 develop 成员 develop-1 的 head 是 c{40}/);
-  assert.match(text, /按 simple 交接.*改走独立 develop 泳道，请确认这些改动已进入那条 PR，清理或同步工作树后选「重新扫描」/);
+  assert.match(text, /按 simple 交接.*改走独立 develop 分支，请确认这些改动已进入那条 PR，清理或同步工作树后选「重新扫描」/);
   // 同项目另有 simple 覆盖了提交 2 也不行：develop 换了 head 的 PR 同样会顶掉它。
   assert.equal(f.register(JSON.stringify({ stages: [{ members: [a.runId, fresh.runId] }, { members: [lane.runId] }] })).route, 'collect');
   assert.match(f.run('context').outputs.text, /登记的 develop 成员 develop-1 的 head 是 c{40}/);
   // develop 的 PR head 就是冻结工作树的提交：覆盖。
   const same = f.add(ready('develop-2', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 10, head: sha('2') }));
   assert.equal(f.register(`${a.runId}\n${same.runId}`).route, 'sign');
-  // 冻结工作树没有改动（unchanged）：独立泳道 develop 照常登记。
+  // 冻结工作树没有改动（unchanged）：独立分支 develop 照常登记。
   f.answer('register', { choice: 'rescan' });
   f.discover(snapshot(unchanged('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }] })));
   assert.equal(f.register(`${a.runId}\n${lane.runId}`).route, 'sign');

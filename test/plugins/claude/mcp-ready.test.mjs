@@ -51,7 +51,7 @@ function planned(plans) {
 const unavailableAtOpening = { code: 'service_unavailable', effects: 'none' };
 const unavailableAtTurn = { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } };
 const borrowed = (directory, extra = {}) => ({ directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' }, ...extra });
-const friendMcp = { _meta: { coda: { friendMcpNames: ['coda'] } } };
+const friendMcp = { _meta: { coda: { friendMcpNames: ['workspace', 'coda'] } } };
 
 async function scratch(t) {
   const directory = await mkdtemp(join(tmpdir(), 'claude-mcp-ready-'));
@@ -452,4 +452,29 @@ test('a woken isolated session whose servers need a sign-in, are disabled or are
     assert.equal(stop.signal.aborted, true);
     await native.done;
   }
+});
+
+test('an explicit empty negotiation neither probes nor grants the root', async t => {
+  const { launches, request } = await isolated(t, () => assert.fail('unexpected root probe'));
+  assert.equal((await request('session/new', { cwd: '/project', _meta: { coda: { friendMcpNames: [] } } })).error, undefined);
+  assert.deepEqual(servers(launches[0]), []);
+  const { tools, allowedTools, canUseTool } = launches[0].options;
+  assert.deepEqual([tools, allowedTools], [[], []]);
+  assert.equal((await canUseTool('mcp__controller__workspace__bash', {}, {})).behavior, 'deny');
+});
+
+for (const status of ['empty', 'refused', 'malformed', 'paged']) test(`legacy workspace discovery: ${status}`, async t => {
+  const { launches, request } = await isolated(t, ({ body }) => {
+    const { id, method, params } = JSON.parse(body);
+    if (method === 'initialize') return ok(id, { protocolVersion: '2025-03-26' });
+    if (!id) return { status: 202, body: '' };
+    if (status === 'refused') return { status: 200, body: JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601 } }) };
+    if (status === 'malformed') return ok(id, {});
+    if (status === 'paged') return ok(id, params.cursor ? { tools: [{ name: 'workspace__bash' }] } : { tools: [], nextCursor: 'more' });
+    return ok(id, { tools: [] });
+  });
+  const { error } = await request('session/new', { cwd: '/project' });
+  if (status === 'malformed') return assert.deepEqual(error.data, unavailableAtOpening);
+  assert.equal(error, undefined);
+  assert.deepEqual(servers(launches[0]), status === 'paged' ? ['controller'] : []);
 });

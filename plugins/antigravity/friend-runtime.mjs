@@ -26,7 +26,7 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 let dispose;
 
-export async function activate(coda, { launch = start, readyMs } = {}) {
+export async function activate(coda, { launch = start, readyMs, recheckLogin = readCredential } = {}) {
   const runs = new Map();
   const executable = signal => boundAgy(coda, signal);
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -81,7 +81,14 @@ export async function activate(coda, { launch = start, readyMs } = {}) {
   });
   const runtime = supported(process.platform) && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
-    discoverCatalog: signal => discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal),
+    async discoverCatalog(signal, previous) {
+      // Once ACP supplied a catalog, recheck login without opening another agy session.
+      if (previous) {
+        const credentials = await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error');
+        return { ...previous, credentials };
+      }
+      return discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal);
+    },
   });
   dispose = () => {
     const discovery = runtime && runtime();
@@ -106,6 +113,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
   const run = { core, catalog, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
+  run.probeStatus = { credentials: 'error', installed: false };
   run.turns = turnState(run);
   run.flush = []; // notices a new prompt let go of, to be passed on before the next message of agy
   remember(run);
@@ -185,7 +193,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
         }
       } finally { if (!core) { stop.abort(); await cleanup; } }
     }
-    return { output: messages(), done: cleanup, send: async value => {
+    return { probeStatus: run.probeStatus, output: messages(), done: cleanup, send: async value => {
       try { await input(run, value); } catch (error) {
         if (!core || live.aborted || error.code || error.rpcCode) throw error;
         if (!Object.hasOwn(value, 'id')) return;
@@ -210,7 +218,7 @@ async function discoverCatalog(root, open, cancellation) {
   const stop = new AbortController();
   const signal = AbortSignal.any([cancellation, stop.signal, AbortSignal.timeout(LIMITS.collect)]);
   const directory = await mkdtemp(join(root, 'catalog-probe-'));
-  let native, callId = 0;
+  let native, agentCapabilities, callId = 0;
   try {
     native = await open({ directory, stop, signal, core: true, catalog: true, forward: () => ({ status: 403, body: '' }) });
     async function call(method, params) {
@@ -222,6 +230,7 @@ async function discoverCatalog(root, open, cancellation) {
         if (frame.done) throw new Error('Antigravity 目录探测提前结束');
         if (frame.value.id !== id || frame.value.method) continue;
         if (frame.value.error) throw new Error(frame.value.error.message);
+        if (method === 'initialize') agentCapabilities = frame.value.result.agentCapabilities;
         return frame.value.result;
       }
     }
@@ -232,7 +241,9 @@ async function discoverCatalog(root, open, cancellation) {
       const effort = byModel[choice.value].find(option => option?.category === 'thought_level' && option.type === 'select');
       return { ...named(choice), efforts: choices(effort).map(named) };
     });
-    return { models, defaultModel: model.currentValue };
+    return { models, defaultModel: model.currentValue, agentCapabilities, credentials: 'ready', installed: true };
+  } catch {
+    return { models: [], failed: true, agentCapabilities, ...native?.probeStatus };
   } finally {
     stop.abort();
     await native?.done;
@@ -257,17 +268,27 @@ export async function start(run, { executable, login = readCredential, spawnAgen
   const binary = await executable(run.signal);
   if (!binary) throw new Error('出借机没有可用的 Antigravity CLI');
   const agy = await realpath(binary).catch(() => { throw new Error('出借机没有可用的 Antigravity CLI'); });
+  run.probeStatus.installed = true;
   const token = await login(run.signal);
+  run.probeStatus.credentials = token ? 'ready' : 'missing';
   if (!token) throw Object.assign(new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录'), { rpcCode: -32000 });
   run.signal.throwIfAborted();
-  if (!run.catalog) run.workspaceTools.push(...(await run.discover()).filter(name => name.startsWith('workspace__')));
+  if (!run.catalog && run.workspaceMode !== 'off') {
+    try {
+      run.workspaceTools.push(...(await run.discover()).filter(name => name.startsWith('workspace__')));
+    } catch (error) {
+      if (!error.refused) throw new Error('出借端暂时未能发现主控的 workspace 工具', { cause: error });
+    }
+    if (run.workspaceMode === 'required' && !run.workspaceTools.length)
+      throw new Error('主控未提供会话所需的 workspace 工具');
+  }
   run.signal.throwIfAborted();
   const node = await realpath(process.execPath);
   const shim = await realpath(MCP);
   // The shims try the controller again within the budget set here, if one is.
   const budget = retryBudget(0), env = budget ? { env: { CODA_MCP_RETRY_BUDGET_MS: String(budget) } } : {};
   await prepare(run, { kind: 'friend', token, mcpServers: {
-    workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eagerTools(run.workspaceTools), ...env },
+    ...(run.workspaceTools.length ? { workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eagerTools(run.workspaceTools), ...env } } : {}),
     ...Object.fromEntries([...run.mcpTools].map(([name, names]) => [name, {
       command: node, args: [shim, run.router.url + '/' + name, ...names], tools: eagerTools(names), ...env,
     }])),
@@ -286,7 +307,9 @@ async function input(run, value) {
     run.initializing = true;
     run.initializeId = id;
     // Eager MCP tools avoid exposing the CLI's native file reader for lazy tool schemas.
-    const offered = mcpNames(params._meta?.coda?.friendMcpNames);
+    const names = params._meta?.coda?.friendMcpNames;
+    run.workspaceMode = !Array.isArray(names) ? 'legacy' : names.includes('workspace') ? 'required' : 'off';
+    const offered = mcpNames(names);
     for (let offset = 0; offset < offered.length; offset += 8) {
       const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {
         try { return [name, await run.discover(name)]; } catch (error) {
@@ -330,9 +353,9 @@ async function input(run, value) {
   if (!run.selected || run.selected !== params.sessionId) return reject('Antigravity 会话不匹配');
   if (method === 'session/prompt') {
     if (run.probe) return reject('模型目录探测不能发送消息');
-    // A turn is never started without the project's workspace tools. Already listed: nothing is awaited, so that a cancel sent right
+    // Wait for every nonempty service. Already listed: nothing is awaited, so that a cancel sent right
     // after the prompt cannot overtake it.
-    if (!run.workspaceTools.length || !run.toolsReady && !await toolsListed(run)) {
+    if (!run.toolsReady && !await toolsListed(run)) {
       run.signal.throwIfAborted();
       // Nothing was passed to agy: the turn is sent again as one not accepted.
       throw run.core ? Object.assign(new Error(UNREADY), { rpcCode: -32603,

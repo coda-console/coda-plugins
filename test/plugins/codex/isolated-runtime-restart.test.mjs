@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { activate, deactivate } from '../../../plugins/codex/main.mjs';
+import { identity } from '../../../plugins/codex/scripts/manager.mjs';
+import { AccountIpcServer } from '../../../plugins/codex/lib/ipc.mjs';
+import { CodexHub } from '../../../plugins/codex/lib/hub.mjs';
+import { CodexRemote } from '../../../plugins/codex/lib/remote.mjs';
 import { fakeResponses } from '../../helpers/codex-responses.mjs';
 import { discoverIsolatedCatalog, registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runtime.mjs';
 
@@ -36,11 +40,11 @@ async function catalogHost(t, settlement = true) {
   return host.coda;
 }
 
-async function withService(coda, url) {
+async function withService(coda, url, settings = {}) {
   const keyFile = join(coda.plugin.state, 'test-service-key');
   await writeFile(keyFile, 'test-service-key');
   const env = { HOME: coda.plugin.state, CODEX_HOME: coda.plugin.state,
-    CODA_PLUGIN_STATE: coda.plugin.state, CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['test/responses'] }),
+    CODA_PLUGIN_STATE: coda.plugin.state, CODA_PLUGIN_SETTINGS: JSON.stringify({ ...settings, 'codex.modelProviders': url ? ['test/responses'] : [] }),
     CODA_MODEL_PROVIDERS: JSON.stringify({ 'test/responses': { api: 'openai-responses', url, keyFile } }) };
   coda.spawn = async (command, args, options) => {
     const child = spawn(command, args, { ...options, env });
@@ -162,4 +166,83 @@ test('temporary bridge errors propagate; only an explicit null or another subjec
   assert.equal(await f.admit(), null);
   answer = { ...grant, subject: { kind: 'rootAuthor', key: rootAuthor } };
   assert.ok(await f.admit());
+});
+
+test('Codex rechecks a new managed selection on a resource change without relisting bundled models', { timeout: 10_000 }, async t => {
+  const state = await mkdtemp(join(tmpdir(), 'codex-selection-'));
+  const host = createMockCoda({ plugin: { id: 'codex', state }, records: [native] });
+  t.after(async () => { await deactivate(); await host.close(); await rm(state, { recursive: true, force: true }); });
+  await withService(host.coda, null, { 'codex.multipleAccounts': true });
+  const missing = Promise.withResolvers(), ready = Promise.withResolvers(), probes = [];
+  await activate({ ...host.coda, spawn(command, args, options) {
+    probes.push(args);
+    return host.coda.spawn(command, args, options);
+  }, async put(ref, body) {
+    const result = await host.coda.put(ref, body);
+    if (ref.kind === KIND) {
+      const { credentials } = result.spec.readiness;
+      if (credentials.state === 'missing') missing.resolve(result.spec);
+      if (credentials.state === 'ready') ready.resolve(result.spec);
+    }
+    return result;
+  } });
+  const initial = await missing.promise;
+  assert.ok(initial.models.length);
+  const root = join(state, 'accounts'), account = identity('fixture'), home = join(root, 'accounts', account);
+  await mkdir(home, { recursive: true });
+  const payload = { exp: Date.now() / 1000 + 3600, 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' } };
+  const access_token = 'x.' + Buffer.from(JSON.stringify(payload)).toString('base64url') + '.x';
+  await writeFile(join(home, 'auth.json'), JSON.stringify({ tokens: { access_token } }));
+  await writeFile(join(root, 'accounts.json'), JSON.stringify({ version: 1, accounts: [{ identity: account, alias: 'fixture' }] }));
+  await writeFile(join(root, 'selection.json'), JSON.stringify({ account }));
+  await host.coda.put({ kind: 'coda/resource@1', key: 'accounts' }, { spec: { type: 'accounts', resources: [{}] } });
+  assert.deepEqual((await ready.promise).models, initial.models);
+  assert.deepEqual(probes.map(args => args.includes('--credentials-only')), [false, true]);
+  await assert.rejects(access(join(root, 'locks')), { code: 'ENOENT' });
+});
+
+test('bundled Codex models do not establish login and only a live Responses catalog counts', async t => {
+  const coda = await catalogHost(t);
+  const signal = new AbortController().signal;
+  for (const models of [[], ['served-model']]) {
+    const served = await fakeResponses(t, models);
+    await withService(coda, served.url, { 'codex.multipleAccounts': true });
+    const result = await discoverIsolatedCatalog(coda, signal);
+    assert.ok(result.models.length);
+    assert.equal(result.credentials, models.length ? 'ready' : 'missing');
+    await assert.rejects(access(join(coda.plugin.state, 'accounts')), { code: 'ENOENT' });
+  }
+});
+
+for (const mode of ['local', 'host', 'remote']) test(`the ${mode} catalog verifies the selected login without leasing or renewing it`, async t => {
+  const coda = await catalogHost(t), served = await fakeResponses(t, []);
+  await withService(coda, served.url, { 'codex.multipleAccounts': true, 'codex.accountHosting': mode });
+  const holder = mode === 'remote' ? await catalogHost(t) : coda;
+  const state = join(holder.plugin.state, 'accounts'), account = identity('fixture');
+  const home = join(state, 'accounts', account);
+  await mkdir(home, { recursive: true });
+  await writeFile(join(state, 'accounts.json'), JSON.stringify({ version: 1, accounts: [{ identity: account, alias: 'fixture' }] }));
+  await writeFile(join(state, 'selection.json'), JSON.stringify({ account }));
+  if (mode !== 'local') {
+    const hub = new CodexHub(holder);
+    await hub.start();
+    const remote = new CodexRemote({ openStream: (_, name, options) => hub.tokens(new Request('http://fixture/', options)) });
+    remote.entries.set('holder', { id: 'pool', owner: 'holder' });
+    const ipc = new AccountIpcServer(coda.plugin.state, mode === 'remote' ? remote : hub);
+    await ipc.start();
+    t.after(async () => { await ipc.stop(); await hub.stop(); });
+  }
+  const probe = async () => (await discoverIsolatedCatalog(coda, new AbortController().signal)).credentials;
+  assert.ok(['missing', 'error'].includes(await probe()), 'the selected account has no auth.json');
+  const login = async (id, exp) => {
+    const payload = { exp, 'https://api.openai.com/auth': { chatgpt_account_id: id } };
+    const access_token = 'x.' + Buffer.from(JSON.stringify(payload)).toString('base64url') + '.x';
+    await writeFile(join(home, 'auth.json'), JSON.stringify({ tokens: { access_token } }));
+    return probe();
+  };
+  const later = Date.now() / 1000 + 3600;
+  assert.notEqual(await login('other', later), 'ready');
+  assert.notEqual(await login('fixture', 1), 'ready');
+  assert.equal(await login('fixture', later), 'ready');
+  await assert.rejects(access(join(state, 'locks')), { code: 'ENOENT' });
 });

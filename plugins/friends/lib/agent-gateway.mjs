@@ -1,3 +1,4 @@
+import { runtimeMetadata } from './runtime-metadata.mjs';
 // 从好友定向目录发现隔离 Agent，经认证的网关把流交给出借机。
 import { createHash } from 'node:crypto';
 import { identityTitles } from '@coda-console/protocol/accord';
@@ -115,12 +116,13 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
             || offer.agent !== spec.agent || runtimeTargets.length >= MAX_TARGETS) continue;
           // 目标 ID 同时固定授权和出借方运行时记录。
           const { v, target, ...catalogSpec } = offer;
+          const metadata = v2 ? runtimeMetadata(spec) : {};
           const author = lender ? lender.author : friend.machine;
           const runtimeTarget = targetId(author, `${grant}\0${target}`);
           if (runtimeRoutes.has(runtimeTarget)) continue;
           if (v2) versionedIds.add(runtimeTarget);
           const where = v2 ? location : locationOf(name, catalogSpec.title);
-          runtimeTargets.push({ ...catalogSpec, id: runtimeTarget, location: where,
+          runtimeTargets.push({ ...catalogSpec, ...metadata, id: runtimeTarget, location: where,
             ...(v2 ? { title: display } : {}), runtime: { id: target, author } });
           borrowed.push({ providerId: target, authorizationId: grant, friend: nick(friend), agent: catalogSpec.agent, title: display ?? catalogSpec.title });
           // 借用额度只用这份：不进目录，额度读数变了也不动 catalogRevision。
@@ -130,7 +132,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
             friend: nick(friend), friendName: name, label: display ?? catalogSpec.title, agent: catalogSpec.agent, location: where, available: true,
             // 转借用：校验过的隔离运行时目标（旧目录、没声明 delegatedRuntime 的直连目标也算）都能当转借来源，带上目录规格与上游 lineage（旧端是 []），
             // 转借时沿用网关给它的直连或委托路由。
-            lineage, catalog: { agent: catalogSpec.agent, title: catalogSpec.title, models: catalogSpec.models, defaultModel: catalogSpec.defaultModel,
+            lineage, catalog: { ...metadata, agent: catalogSpec.agent, title: catalogSpec.title, models: catalogSpec.models, defaultModel: catalogSpec.defaultModel,
               efforts: catalogSpec.efforts, isolated: catalogSpec.isolated, ...(catalogSpec.tiers ? { tiers: catalogSpec.tiers } : {}) },
             // 红包授权只读这份红包自己的余额（packet-budget），出借方写了 shareQuota 也不读套餐。
             ...(v2 && spec.grantKind === 'packet' ? { shareQuota: false, grantKind: 'packet',

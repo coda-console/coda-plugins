@@ -18,10 +18,6 @@ export const clip = (value, max) => length(value) <= max ? value : `${[...value]
 // 确定性短编号：成员在台账 members 里的序号、它的候选项在 hook-joiners 列表里的序号、输入在候选项 inputs 里的序号。不从流程名、输入名派生。
 export const optionId = (member, option) => `o_${member}_${option}`;
 export const inputId = (member, option, input) => `i_${member}_${option}_${input}`;
-// 系统派生的输入：只有 develop 成员的 preview-lane-reclaim（回收它的泳道）的 run 由系统注入成员运行 ID，不出现在卡上，也不许卡片文字覆盖；
-// 其他挂点（含自己声明了 run 输入的 deploy 等）的输入都照常上卡，用用户签署的值。
-const reclaims = (member, workflow) => member.ready.source === 'develop' && workflow === 'preview-lane-reclaim';
-export const systemInput = (member, workflow, id) => reclaims(member, workflow) && id === 'run';
 
 // 展示名（≤ 40 字）：先给序号 [i] 与同名动作的区分标识 tag 留够位置，余下的给「项目名: 动作名」；放不下时先缩短项目名，
 // 再放不下就不带项目名、只截动作名，绝不截掉 tag。
@@ -62,7 +58,6 @@ export function cardOptions(ledger, indexes, offeredOf = member => member.offere
       const id = optionId(m, k), inputs = [];
       optionMap[id] = [member.id, offer.id];
       (offer.inputs ?? []).forEach((input, j) => {
-        if (systemInput(member, offer.id, input.id)) return;
         const at = inputId(m, k, j);
         inputMap[at] = [member.id, offer.id, input.id];
         inputs.push({ id: at, label: clip(input.label || input.id, 40) });
@@ -94,8 +89,6 @@ export function decodeAnswer(ledger, answer, optionMap, inputMap) {
   }
   return { picked, missing };
 }
-// run-workflows 的 inputs：批准的文字；develop 成员的 preview-lane-reclaim 再注入系统派生的 run（覆盖任何同名文字），其他挂点与 simple 成员不注入。
-export const hookInputs = (member, hook) => ({ ...hook.inputs, ...reclaims(member, hook.workflow) ? { run: member.ready.runId } : {} });
 
 // —— 规范化与摘要 ——
 export const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
@@ -104,8 +97,9 @@ export const digestOf = value => `sha256:${createHash('sha256').update(canonical
 // 签署时的设备验收（acceptanceSign 为 { acceptance: 本阶段每端都给了结论的验收状态, confirmUnverified }）规范化成签署内容：
 // 逐端结论（没有的 reason、note 记空串）、实际安装的「仓库 提交」、是否全部跳过，以及这次答复是否确认按 0 端实测合并。
 export function acceptanceSnapshot({ acceptance, confirmUnverified }) {
-  const items = acceptance.verdicts.map(v => ({ target: v.target, verdict: v.verdict, reason: v.reason ?? '', note: v.note ?? '' }));
-  return { items, installed: acceptance.installed.map(({ repo, commit }) => ({ repo, commit })), allSkipped: items.length > 0 && items.every(item => item.verdict === 'skipped'),
+  const items = acceptance.verdicts.map(v => ({ ...v.itemId && { itemId: v.itemId }, target: v.target, verdict: v.verdict, reason: v.reason ?? '', note: v.note ?? '' }));
+  const { roundId, planDigest, receipts } = acceptance;
+  return { ...roundId && { roundId, planDigest, receipts }, items, installed: acceptance.installed.map(({ repo, commit }) => ({ repo, commit })), allSkipped: items.length > 0 && items.every(item => item.verdict === 'skipped'),
     confirmUnverified: confirmUnverified === true };
 }
 // 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，本阶段的设备验收（acceptanceSign，没开验收为 null），以及本阶段的依赖发布前置与后续阶段。
@@ -126,7 +120,7 @@ export function currentApproval(ledger, stage) {
   const approval = ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage);
   if (!approval || digestOf(approval.payload) !== approval.payloadDigest) return null;
   const signed = approval.payload.acceptance, now = ledger.acceptance;
-  if (signed && !(now?.stage === approval.payload.stageId && canonical(acceptanceSnapshot({ acceptance: now, confirmUnverified: signed.confirmUnverified })) === canonical(signed))) return null;
+  if (signed && !(ledger.stages[stage].id === approval.payload.stageId && now?.stage === approval.payload.stageId && canonical(acceptanceSnapshot({ acceptance: now, confirmUnverified: signed.confirmUnverified })) === canonical(signed))) return null;
   const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
   return pending.every(member => approval.payload.members.some(signed => signed.run === member.id && signed.expectedHead === member.ready.head
     && signed.checkedBase === member.ready.checkedBase && canonical(signed.reviewOverride ?? null) === canonical(member.ready.reviewOverride ?? null))) ? approval : null;

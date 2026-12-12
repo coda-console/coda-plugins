@@ -108,7 +108,7 @@ test('isolated queries wait for their result, idle and settlements, then resume 
   await until(t, () => session.phase === 'sleeping');
   assert.throws(() => process.kill(launches[2].child.pid, 0), { code: 'ESRCH' });
 
-  await rm(join(directory, `.sdk-${sessionId}.json`));
+  await rm(join(session.cwd, `.sdk-${sessionId}.json`));
   const interrupted = turn('manual');
   await until(t, () => launches[3]?.query.inputId);
   assert.equal(launches[3].query.options.sessionId, sessionId);

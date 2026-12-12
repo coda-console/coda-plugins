@@ -3,6 +3,7 @@ import { Readable, Writable } from 'node:stream';
 import { ndJsonStream } from '@agentclientprotocol/sdk';
 import { openIsolated } from '../friend-runtime.mjs';
 import { forwardRequest } from './forward.mjs';
+import { prepareEntry } from './private.mjs';
 import { agentPolicy } from './policy.mjs';
 
 try { agentPolicy(process.env, true); }
@@ -16,8 +17,10 @@ const abortInput = () => process.stdin.destroy();
 signal.addEventListener('abort', abortInput, { once: true });
 
 let callbacks = 0;
+const layout = await prepareEntry(directory);
+process.chdir(layout.cwd);
 const native = await openIsolated({
-  directory, signal, stop, idle: () => callbacks === 0,
+  directory, layout, signal, stop, idle: () => callbacks === 0,
   async forward({ server, method, headers, body }, requestSignal) {
     callbacks++;
     try {

@@ -164,6 +164,14 @@ export function authOf(auth, expected) {
       ...(typeof info.chatgpt_plan_type === 'string' ? { chatgptPlanType: info.chatgpt_plan_type } : {}) } };
   } catch { throw new SignInAgain(unavailable); }
 }
+// Check the same entry as a lease, without importing a native login, locking or renewing it.
+const needsRenewal = current => current.expires <= Date.now() + 60_000;
+export function credentialState(at = paths()) {
+  const id = selection(at), entry = peekAccounts(at).find(account => account.identity === id);
+  if (!entry) return 'missing';
+  try { return needsRenewal(readAuth(homeFor(id, at), entry)) ? 'error' : 'ready'; }
+  catch (error) { if (error instanceof SignInAgain) return 'error'; throw error; }
+}
 // Whether Codex's account is the expected one: the workspace it routes to and, where it says, the email.
 async function checked(server, expected, refreshToken = false) {
   const result = await server.request('account/read', { refreshToken });
@@ -197,7 +205,7 @@ export const rpcTokens = ({ accessToken, chatgptAccountId, chatgptPlanType }) =>
 // (a rename), so tokens that need no renewal are read without the lock: a slow quota reading holding it does not hold them up.
 export async function leaseTokens(account, at = paths(), { refresh = false, rejectedGeneration = null, renewHome = withAccountHome, ...options } = {}) {
   const entry = await entryOf(account, at);
-  const stale = current => current.expires <= Date.now() + 60_000 || (refresh && (!rejectedGeneration || rejectedGeneration === tokenGeneration(current.tokens.accessToken)));
+  const stale = current => needsRenewal(current) || (refresh && (!rejectedGeneration || rejectedGeneration === tokenGeneration(current.tokens.accessToken)));
   const leaseOf = current => ({ tokens: rpcTokens(current.tokens), generation: tokenGeneration(current.tokens.accessToken), expiresAt: current.expires });
   try { const current = readAuth(homeFor(account, at), entry); if (!stale(current)) return leaseOf(current); } catch {}
   return locked(account, at, async () => {

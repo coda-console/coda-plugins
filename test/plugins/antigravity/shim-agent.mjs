@@ -60,7 +60,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
   }
   if (method === 'session/prompt') {
     const early = { ...finished }, running = open();
-    reply(id, { stopReason: 'end_turn', _meta: { prompt: params.prompt, tools: await running.workspace.listed,
-      eager: Object.keys(config.mcpServers.workspace.tools), coda: await running.coda?.called, early } });
+    reply(id, { stopReason: 'end_turn', _meta: { prompt: params.prompt, tools: await running.workspace?.listed ?? [],
+      eager: Object.keys(config.mcpServers.workspace?.tools ?? {}), coda: await running.coda?.called, early } });
   }
 });

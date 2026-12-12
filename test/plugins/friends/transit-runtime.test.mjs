@@ -139,7 +139,7 @@ test('borrowed targets are offered as packet sources after this machine\'s own, 
   const packet = await forward(h);
   const [runtime] = await h.host.coda.list(RUNTIME, { scope: 'local' });
   assert.deepEqual([runtime.plugin, runtime.key, runtime.spec], ['friends', transitKey(UPSTREAM), { agent: 'claude-sdk', title: 'Claude', models: [{ id: 'opus' }],
-    defaultModel: 'opus', efforts: [], isolated: true, platform: 'darwin', transit: { upstreamTarget: UPSTREAM } }]);
+    defaultModel: 'opus', efforts: [], isolated: true, settlementOwner: 'friends', platform: 'darwin', transit: { upstreamTarget: UPSTREAM } }]);
   assert.ok(!('nativeAgent' in runtime.spec), '中转运行时不带 nativeAgent');
   assert.deepEqual([packet.sourceKind, packet.sourceId, packet.transitRuntimeId, packet.upstreamLineage, packet.agentName], ['borrowed', UPSTREAM, runtime.id, [], 'Claude']);
   // 借入列表后来换了：落盘的绑定不变。
@@ -393,7 +393,7 @@ test('the downstream catalog keeps the upstream tiers in isolatedRuntime, while 
   const { grant } = await claimed(h);
   assert.deepEqual(h.catalogFor(F1).body.agents.find(one => one.grant === grant).spec.isolatedRuntime.tiers, tiers);
   const [runtime] = await transits(h);
-  assert.deepEqual(Object.keys(runtime.spec).sort(), ['agent', 'defaultModel', 'efforts', 'isolated', 'models', 'platform', 'title', 'transit']);
+  assert.deepEqual(Object.keys(runtime.spec).sort(), ['agent', 'defaultModel', 'efforts', 'isolated', 'models', 'platform', 'settlementOwner', 'title', 'transit']);
 });
 
 test('a first relayed packet published while sync is listing runtimes is kept: sync rereads the record store under the same queue before reclaiming', async t => {
@@ -603,4 +603,24 @@ test('a borrowed source falling back to the default limit offers a $200 slider c
   const result = await h.packets.self['packets.estimate']({ agent: UPSTREAM, sourceKind: 'borrowed' });
   assert.deepEqual([result.basis, result.estimatedRemainingMicroUsd, result.ceilingUsd], ['default', 200_000_000, 200]);
   assert.match(result.hint, /默认上限 \$200\.00/);
+});
+
+test('transit mirrors upstream metadata into the local runtime and downstream signed directory', async t => {
+  const capabilities = { isolation: 'app-sealed', mcpReload: 'cold-reload', systemPrompt: true,
+    modalities: { imageInput: true, imageToolResult: true }, residualMetaTools: [] };
+  const readiness = { installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'ready' } };
+  const target = borrowedTarget();
+  Object.assign(target.catalog, { capabilities, readiness });
+  const h = await setup(t, { targets: [target] });
+  const { grant } = await claimed(h);
+  const [{ spec }] = await transits(h);
+  const downstream = h.catalogFor(F1).body.agents.find(row => row.grant === grant).spec;
+  for (const record of [spec, downstream]) {
+    assert.deepEqual(record.capabilities, capabilities);
+    assert.deepEqual(record.readiness, readiness);
+  }
+  assert.equal(downstream.isolatedRuntime.capabilities, undefined);
+  target.catalog.readiness = { ...readiness, credentials: { state: 'missing' } };
+  await h.transit.sync();
+  assert.deepEqual((await transits(h))[0].spec.readiness, target.catalog.readiness);
 });

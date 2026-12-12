@@ -10,6 +10,7 @@ import { evaluate } from 'feelin';
 import { vendorOf } from '../../../plugins/composer/scripts/lead-review.mjs';
 import { instance } from '../../helpers/agent-instances.mjs';
 import { evaluateTyped, typedOutputs } from './feel.mjs';
+import { acceptanceHost } from './acceptance-host.mjs';
 import { checkLocalSync } from '../../helpers/local-sync.mjs';
 import { workflow, PR, owned, fixture, definition } from './develop-harness.mjs';
 
@@ -613,7 +614,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('resume'), 'progress');
   assert.equal(nodes.progress.assignee, undefined);
   assert.deepEqual(values(nodes.progress).map(v => [v.id, v.name, v.note]), [['submit', '提交验收', 'required'], ['piece', '派一块', 'required'], ['sync', '跟上目标分支', undefined], ['pause', '暂停', 'required'], ['abandon', '放弃', undefined]]);
-  for (const [value, target] of [['progress', 'progress'], ['piece', 'piece-dispatch'], ['pause', 'paused'], ['abandon', 'abandoned-flows'], ['lanes', 'lane-next'], ['submit', 'sync']]) assert.equal(route('after-progress', { 'progress-result': { route: value } }), target);
+  for (const [value, target] of [['progress', 'progress'], ['piece', 'piece-dispatch'], ['pause', 'paused'], ['abandon', 'abandoned-flows'], ['cleanup', 'acceptance-cleanup'], ['submit', 'sync']]) assert.equal(route('after-progress', { 'progress-result': { route: value } }), target);
   // 派块之前先记下需求分支的 head（有检出）：跟上目标分支的块没回执时据它认出推进来的提交。
   assert.deepEqual([next('piece-dispatch'), nodes['piece-dispatch'].checkout], ['piece', undefined]);
   assert.deepEqual(params('piece-dispatch'), { TITLE: '=progress-result.title', SYNC: '=progress-result.sync' });
@@ -688,15 +689,15 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(route('after-paused', { 'paused-result': { route: 'continue' } }), 'resume');
   // 两条放弃路径都先运行加入挂点 abandoned 的流程，再到结束：不写 only、commit，不挂出错边界；只传 run 和 branch。
   assert.equal(route('after-paused', { 'paused-result': { route: 'abandon' } }), 'abandoned-flows');
-  assert.equal(route('after-paused', { 'paused-result': { route: 'lanes' } }), 'lane-next', '登记过受管泳道的放弃先统一回收');
+  assert.equal(route('after-paused', { 'paused-result': { route: 'cleanup' } }), 'acceptance-cleanup', '放弃时先统一回收');
   assert.equal(nodes['abandoned-flows'].action, 'run-workflows');
   assert.deepEqual(Object.keys(params('abandoned-flows')).sort(), ['hook', 'inputs']);
   assert.equal(params('abandoned-flows').hook, 'abandoned');
   assert.ok(!elements.some(e => e.attachedToRef === nodes['abandoned-flows']), '失败就让运行失败');
   assert.equal(next('abandoned-flows'), 'abandoned');
   assert.equal(nodes.abandoned.$type, 'bpmn:EndEvent');
-  assert.deepEqual(elements.filter(e => e.targetRef === nodes.abandoned).map(e => e.sourceRef.id).sort(), ['abandon-choice', 'abandoned-flows', 'abandoned-flows-only'],
-    '放弃后的流程跑完才到结束；只有受管放弃剔完一个不剩时直接结束');
+  assert.deepEqual(elements.filter(e => e.targetRef === nodes.abandoned).map(e => e.sourceRef.id).sort(), ['abandoned-flows'],
+    '回收后的放弃也运行完整的 abandoned 挂点');
   // 函数名写错 workflow_check 也能过，所以实际求值一次：得到 {run, branch}。
   assert.deepEqual(evaluate(params('abandoned-flows').inputs.slice(1), { run: { id: 'run-1' }, req: { branch: 'req/abc' } }).value, { run: 'run-1', branch: 'req/abc' });
 
@@ -734,7 +735,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
     assert.equal(next(task), `after-${task}`);
     assert.equal(route(`after-${task}`, { [task]: { route: 'progress' } }), 'resume', `${step}失败回到进行中`);
     assert.equal(route(`after-${task}`, {}), 'resume', `${step}失败：契约开发、交付成员不出 route，照旧回到进行中`);
-    assert.equal(route(`after-${task}`, { [task]: { route: 'lanes' } }), 'lane-next', `${step}失败：还在用的泳道先回收`);
+    assert.equal(route(`after-${task}`, { [task]: { route: 'cleanup' } }), 'acceptance-cleanup', `${step}失败：还在用的验收环境先回收`);
   }
   // 整体评审：「定整体评审」说评才调一次 review-commit（一位整体评审者，评整条需求分支，不增量复评）；评不评、评没评成都经过「整理整体评审」。
   assert.deepEqual(params('overall-plan'), { REVIEWER: '=inputs.overallReviewer != null', route: undefined, review: undefined, evidence: undefined });
@@ -788,7 +789,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(route('delivery-choice', { inputs: { delivery: 'deliver-1' }, ...passed }), 'ready');
   assert.equal(route('delivery-choice', { inputs: { delivery: 'deliver-1' }, 'github-checks': { route: 'progress' } }), 'resume', '版本变了：作废这一版');
   assert.equal(route('delivery-choice', { inputs: { delivery: '' }, overall: { auto: true }, 'github-checks': { route: 'progress' } }), 'resume');
-  assert.equal(route('delivery-choice', { inputs: { delivery: '' }, overall: { auto: true }, 'github-checks': { route: 'lanes' } }), 'lane-next', '版本变了：还在用的泳道先回收');
+  assert.equal(route('delivery-choice', { inputs: { delivery: '' }, overall: { auto: true }, 'github-checks': { route: 'cleanup' } }), 'acceptance-cleanup', '版本变了：还在用的验收环境先回收');
   assert.equal(route('auto-merge-choice', { inputs: { delivery: '' }, overall: { auto: true }, ...passed }), 'merge');
   assert.equal(route('ready-route', { ready: { route: 'progress' } }), 'resume');
   assert.equal(route('ready-route', { ready: { route: 'ready' } }), 'delivery');
@@ -837,10 +838,10 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.deepEqual(outputs('approve-card'), ['joiners', 'options', 'confirm', 'route', 'acceptance', 'checks']);
   assert.deepEqual(envs('approval-result'), { APPROVAL: '=approve', JOINERS: '=approve-card.joiners' });
   assert.deepEqual(outputs('approval-result'), ['route', 'feedback', 'only', 'picked', 'inputs', 'missing', 'asks', 'needs']);
-  // 0 端实测却没勾确认项：打回批准卡；「暂不合并」或确认时版本变了还在用的泳道先回收。
-  for (const [value, target] of [['stop', 'resume'], ['lanes', 'lane-next'], ['approve', 'approve'], ['merge', 'merge']]) assert.equal(route('after-approval', { 'approval-result': { route: value } }), target);
+  // 0 端实测却没勾确认项：打回批准卡；「暂不合并」或确认时版本变了还在用的验收环境先回收。
+  for (const [value, target] of [['stop', 'resume'], ['cleanup', 'acceptance-cleanup'], ['approve', 'approve'], ['merge', 'merge']]) assert.equal(route('after-approval', { 'approval-result': { route: value } }), target);
   assert.equal(route('after-merge', { merge: { route: 'conflict' } }), 'resume');
-  assert.equal(route('after-merge', { merge: { route: 'lanes' } }), 'lane-next', '合并冲突或版本变了：还在用的泳道先回收');
+  assert.equal(route('after-merge', { merge: { route: 'cleanup' } }), 'acceptance-cleanup', '合并冲突或版本变了：还在用的验收环境先回收');
   assert.equal(route('after-merge', { merge: { route: 'merged' } }), 'sync-local');
   assert.ok(!elements.some(e => e.id === 'stopped'), '暂不合并不再结束运行');
   for (const id of ['kinds', 'write-notes', 'notes-result', 'deploy', 'publish-preview', 'publish-release']) assert.ok(!nodes[id], id);
@@ -867,13 +868,13 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.deepEqual(envs('merged-inputs'), { INPUTS: '=approval-result.inputs', MISSING: '=approval-result.missing', ASKS: '=approval-result.asks', FILLS: '=fill', NEEDS: '=approval-result.needs', ONLY: '=approval-result.only' });
   assert.equal(route('left', { 'merged-inputs': { only: '["deploy"]' } }), 'run-merged');
   assert.deepEqual(params('run-merged'), { hook: 'merged', only: '=merged-inputs.only', commit: '=merge.commit', inputs: '=merged-inputs.inputs' });
-  assert.deepEqual(elements.filter(e => e.action === 'run-workflows').map(e => e.id), ['abandoned-flows', 'prebuild', 'checks', 'premerge', 'lane-reclaim', 'abandoned-flows-only', 'run-merged', 'swap-reclaim']);
+  assert.deepEqual(elements.filter(e => e.action === 'run-workflows').map(e => e.id), ['abandoned-flows', 'prebuild', 'checks', 'premerge', 'run-merged']);
   for (const [auto, notify] of [[true, false], [false, false], [false, true]]) {
     assert.equal(evaluate(nodes.done.notify.slice(1), { overall: { auto }, approve: { options: { notify } } }).value, auto || notify);
   }
   // 结束时交给发起会话的 afterMerge 写明合并后流程的结果：跑了的是 after-run 写的一句，没跑的各条路都到 done-none；两个结束输出的名字一样（同上一块的简易开发）。
-  assert.deepEqual(values(nodes.done).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'lanes', 'localSync']);
-  assert.deepEqual(values(nodes['done-none']).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'lanes', 'localSync']);
+  assert.deepEqual(values(nodes.done).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'cleanup', 'localSync']);
+  assert.deepEqual(values(nodes['done-none']).map(v => v.name), ['pr', 'commit', 'notify', 'afterMerge', 'cleanup', 'localSync']);
   assert.equal(values(nodes.done).find(v => v.name === 'afterMerge').value, '=after-run.line');
   assert.equal(values(nodes['done-none']).find(v => v.name === 'afterMerge').value, '没有运行合并后的流程，没有什么要再等的');
   assert.deepEqual(params('after-run'), { RUNS: '=run-merged.runs', JOINERS: '=approve-card.joiners', line: undefined });
@@ -1118,6 +1119,7 @@ async function host(f, inputs, message, answers, session, sessionAgentImpl) {
 
 test('假宿主走一遍：两块的需求提交验收，整体评审有必须修回到进行中，派块修好再提交验收在新 head 上重评，没有必须修了，合并前检查后出批准卡', async t => {
   const f = fixture(t);
+  const devices = acceptanceHost(t, f);
   const pieces = [['块一', 'one'], ['块二', 'two'], ['修登录跳转', 'fix']];
   const progress = [
     { choice: 'piece', note: '块一\n做第一块' }, { choice: 'piece', note: '块二\n做第二块' }, { choice: 'submit', note: '做了什么\n- 输入框能输入\n需要你知道：无', options: { again: false } },
@@ -1139,6 +1141,9 @@ test('假宿主走一遍：两块的需求提交验收，整体评审有必须�
     approve: () => ({ choice: 'merge', options: { notify: true }, inputs: {} }),
   });
   const { visited, cards } = run;
+  assert.deepEqual(devices.calls(), []);
+  assert.deepEqual(devices.ledgers(), []);
+  assert.ok(!visited.includes('acceptance'));
   assert.equal(visited.filter(id => id === 'overall-call').length, 2, '第一次有必须修，改了代码（head 变了）在新 head 上重评');
   assert.deepEqual(visited.filter(id => ['overall-call', 'review', 'premerge', 'github-checks', 'approve', 'merge'].includes(id)), ['overall-call', 'review', 'overall-call', 'premerge', 'github-checks', 'approve', 'merge']);
   assert.ok(!visited.slice(0, visited.indexOf('review')).includes('premerge'), '有必须修回到进行中之前没跑合并前检查');
@@ -1496,8 +1501,8 @@ test('开 PR 只认 origin 这个仓库里同名分支进目标分支的那个�
 test('监督开发与契约开发：确认合并后接 fast-forward-repo（协议 6.53.0 校验通过），参数取合并步骤交出的目标分支、合并提交与仓库，同步结果不挡合并后的流程', async () => {
   for (const name of ['develop', 'develop-contract']) {
     const xml = readFileSync(new URL(`../../../plugins/composer/.coda/workflows/${name}.bpmn`, import.meta.url), 'utf8');
-    // 监督开发同步之后先看要不要回收受管泳道（merged-lanes-choice），再到原来的合并后流程。
-    await checkLocalSync(xml, name, { from: 'after-merge', next: name === 'develop' ? 'merged-lanes-choice' : 'merged-choice' });
+    // 监督开发同步之后先看要不要回收验收环境（merged-cleanup-choice），再到原来的合并后流程。
+    await checkLocalSync(xml, name, { from: 'after-merge', next: name === 'develop' ? 'merged-cleanup-choice' : 'merged-choice' });
   }
   // 归属需求交付的成员不在这里合并（交付合并后由需求交付按成员同步），「确认已合并」的结束不经过 sync-local。
   const { nodes, route } = await definition();

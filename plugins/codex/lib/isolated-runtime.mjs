@@ -10,12 +10,16 @@ const REVOCATION = 'codex/friend-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
 const PROBE = fileURLToPath(new URL('../agent/catalog-probe.mjs', import.meta.url));
 const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER };
+const CATALOG_RETRY_MS = 30_000;
+const MAX_CATALOG_RETRY_MS = 10 * 60_000;
 
-export async function discoverIsolatedCatalog(coda, signal) {
+export async function discoverIsolatedCatalog(coda, signal, previous) {
   const directory = await mkdtemp(join(tmpdir(), 'coda-codex-catalog-'));
   try {
     signal.throwIfAborted();
-    const child = await coda.spawn(process.execPath, [PROBE, directory], { cwd: directory });
+    const args = [PROBE, directory];
+    if (previous?.bundledOnly) args.push('--credentials-only');
+    const child = await coda.spawn(process.execPath, args, { cwd: directory });
     const abort = () => child.kill();
     signal.addEventListener('abort', abort, { once: true });
     if (signal.aborted) abort();
@@ -25,7 +29,8 @@ export async function discoverIsolatedCatalog(coda, signal) {
       const [output, { code }] = await Promise.all([text(child.stdout), child.exited]);
       signal.throwIfAborted();
       if (code !== 0) throw new Error(`目录探测进程退出（${code}）`);
-      return JSON.parse(output);
+      const result = JSON.parse(output);
+      return result.models ? result : { ...previous, credentials: result.credentials };
     } finally {
       signal.removeEventListener('abort', abort);
     }
@@ -48,13 +53,48 @@ export async function registerIsolated(coda, { platform = process.platform, disc
   })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === 'codex')?.spec;
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
   const resource = { kind: KIND, key: 'local' };
-  const spec = { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts };
-  // settlementOwner：红包授权每轮的结算归好友插件；执行授权的其余字段原样交给 Core。
-  // Level 69 前的宿主 schema 不认这个字段，整条拒收，退回不带它发布，普通借用照常。
-  const publish = spec => coda.put(resource, { spec: { ...spec, settlementOwner: 'friends' } }).catch(error => {
-    if (error?.code !== 'invalid_input') throw error;
-    return coda.put(resource, { spec });
-  });
+  let spec = { agent: 'codex', title: 'Codex', platform, nativeAgent: native.id, isolated: true, models, defaultModel, efforts };
+  const capabilities = {
+    isolation: 'app-sealed', mcpReload: 'cold-reload', systemPrompt: true,
+    modalities: { imageInput: true, imageToolResult: true }, residualMetaTools: ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'],
+  };
+  const readiness = { installed: Boolean(native), published: true,
+    credentials: { state: 'error', reason: '凭据尚未核实' }, catalog: { state: 'probing' } };
+
+  // Independent packages. API 69 understands settlementOwner, older hosts only the base spec.
+  let schema = 0, lastPublished;
+  async function publish(base, status = readiness) {
+    const settled = { ...base, settlementOwner: 'friends' };
+    const variants = [{ ...settled, capabilities, readiness: status }, settled, base];
+    for (;;) {
+      const spec = variants[schema];
+      const snapshot = JSON.stringify(spec);
+      if (snapshot === lastPublished) return;
+      try {
+        const record = await coda.put(resource, { spec });
+        lastPublished = snapshot;
+        return record;
+      } catch (error) {
+        if (error?.code !== 'invalid_input' || spec === base) throw error;
+        schema++;
+      }
+    }
+  }
+
+  let retryMs = CATALOG_RETRY_MS, lastReadiness;
+  async function refresh(result, failed = false) {
+    const fresh = !!result?.models?.length;
+    const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
+    if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
+    const credentials = { state: result?.credentials ?? 'error' };
+    if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
+    const status = { ...readiness, credentials, catalog };
+    const snapshot = JSON.stringify(status);
+    if (snapshot !== lastReadiness) retryMs = CATALOG_RETRY_MS;
+    lastReadiness = snapshot;
+    await publish(spec, status);
+    return credentials.state === 'ready' && catalog.state === 'ready';
+  }
   const { id, owner } = await publish(spec);
   const revocation = await coda.put({ kind: REVOCATION, key: 'local' }, { spec: {} });
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -136,15 +176,57 @@ export async function registerIsolated(coda, { platform = process.platform, disc
     return clear(friendKey(peer), participant);
   });
   const catalogStop = new AbortController();
-  const discovery = discoverCatalog && Promise.resolve().then(() => discoverCatalog(catalogStop.signal)).then(async catalog => {
-    if (!closed && catalog.models.length) await publish({ ...spec, ...catalog });
-  }).catch(error => {
-    if (!closed) console.error(`Codex 借用模型目录探测失败：${error.message}`);
-  });
-  return async () => {
+  const { signal } = catalogStop;
+  let discovery, timer, previous, pending = false;
+  function changed() {
+    if (signal.aborted || schema !== 0) return;
+    retryMs = CATALOG_RETRY_MS;
+    if (discovery) pending = true;
+    else probeCatalog();
+  }
+  function probeCatalog() {
+    if (!discoverCatalog || signal.aborted || discovery) return;
+    clearTimeout(timer);
+    let ready = false;
+    discovery = Promise.resolve().then(() => discoverCatalog(signal, previous)).then(
+      async result => {
+        if (signal.aborted) return;
+        ready = await refresh(result, result.failed);
+        previous = !result.failed && result.models.length ? result : null;
+      },
+      error => {
+        if (signal.aborted) return;
+        previous = null;
+        console.error(`Codex 借用模型目录探测失败：${error.message}`);
+        return refresh(null, true);
+      },
+    ).finally(() => {
+      discovery = null;
+      if (signal.aborted || schema !== 0) return;
+      if (pending) {
+        pending = false;
+        probeCatalog();
+      } else if (!ready) {
+        timer = setTimeout(probeCatalog, retryMs);
+        retryMs = Math.min(2 * retryMs, MAX_CATALOG_RETRY_MS);
+        timer.unref?.();
+      }
+    });
+    discovery.catch(() => console.error('Codex 隔离运行时发布失败'));
+  }
+  // A resource change is a hint to recheck the login, including after polling has stopped.
+  const watcher = discoverCatalog && schema === 0 ? await coda.watch('coda/resource@1', ({ entry, type }) => {
+    if (type === 'ADDED' && previous === undefined) return; // Initial snapshot.
+    if (entry.plugin === coda.plugin.id) changed();
+  }, { scope: 'local' }) : null;
+  probeCatalog();
+  async function stop() {
     closed = true;
+    watcher?.dispose();
     catalogStop.abort();
+    clearTimeout(timer);
     for (const handle of [forget, revoke, admission]) handle.dispose();
     await discovery;
-  };
+  }
+  return Object.assign(stop, { refresh: changed });
 }

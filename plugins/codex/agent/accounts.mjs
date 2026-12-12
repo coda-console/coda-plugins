@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppServer } from '../scripts/app-server.mjs';
 import { accountEnv, fileCredentials } from '../scripts/codex.mjs';
-import { chosen, leaseTokens, rpcTokens } from '../scripts/manager.mjs';
+import { chosen, credentialState, leaseTokens, rpcTokens } from '../scripts/manager.mjs';
 import { isHostMode, isRemoteMode } from '../lib/config.mjs';
 import { faultOf } from '../lib/errors.mjs';
 import { createIpcAccountSource, isDown } from '../lib/ipc.mjs';
@@ -23,13 +23,14 @@ import { readLines } from './lines.mjs';
 // The managed accounts, read anew each time they are asked, so a switch on the resources page reaches the session at its
 // next boundary. `refresh: true` asks for a rejected access token to be renewed, even before its expiry; `rejectedGeneration` names
 // the one that was rejected, so that a renewal already made is not made again.
-const managedSource = renewHome => ({ selected: () => chosen(), tokens: (account, { refresh = false, rejectedGeneration } = {}) =>
+const managedSource = renewHome => ({ credentialState, selected: () => chosen(), tokens: (account, { refresh = false, rejectedGeneration } = {}) =>
   leaseTokens(account, undefined, { refresh, rejectedGeneration, renewHome }), close() {} });
 // The centre's own machine: its account service, and where that is not running (no module yet), the managed accounts as in local mode.
 function hosted(env, managed) {
   const service = createIpcAccountSource(env.CODA_PLUGIN_STATE);
   const asked = async (ask, fallback) => { try { return await ask(); } catch (error) { if (isDown(error)) return fallback(); throw error; } };
-  return { selected: () => asked(() => service.selected(), () => managed.selected()), tokens: (account, options) => asked(() => service.tokens(account, options), () => managed.tokens(account, options)),
+  return { credentialState: () => asked(() => service.credentialState(), () => managed.credentialState()),
+    selected: () => asked(() => service.selected(), () => managed.selected()), tokens: (account, options) => asked(() => service.tokens(account, options), () => managed.tokens(account, options)),
     reportFault: info => service.reportFault(info), close() {} };
 }
 export function sourceOf(env, renewHome) {

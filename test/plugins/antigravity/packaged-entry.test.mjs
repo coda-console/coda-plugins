@@ -312,6 +312,38 @@ test('cancel stops a prompt waiting for MCP and a prompt already sent to agy', a
   assert.equal((await prompt('next')).result.stopReason, 'end_turn');
 });
 
+test('the packaged first prompt waits for the last MCP page to reach agy stdout', async t => {
+  const f = fixture(t, {}, { env: { CODA_MCP_RETRY_BUDGET_MS: '1000' } });
+  const relayPreload = join(f.dir, 'hold-last-page.mjs'), held = join(f.dir, 'held'), release = join(f.dir, 'release');
+  // Hold the real relay's last write (and its callback) until the test releases it.
+  put(relayPreload, `
+    import { writeFileSync, watchFile, unwatchFile } from 'node:fs';
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk, ...args) => {
+      if (String(chunk).includes('"name":"second"')) {
+        process.stdout.cork();
+        const release = ${JSON.stringify(release)};
+        watchFile(release, { interval: 10 }, stat => {
+          if (stat.nlink) { unwatchFile(release); process.stdout.uncork(); }
+        });
+        writeFileSync(${JSON.stringify(held)}, '');
+      }
+      return write(chunk, ...args);
+    };
+  `);
+  f.change({ relayPreload });
+  const { prompt } = await opened(f);
+  const signal = AbortSignal.timeout(5000);
+  while (!existsSync(held)) await delay(10, undefined, { signal });
+  const first = await prompt('callbacks');
+  assert.ok(!f.cli().some(frame => frame.method === 'session/prompt'), 'prompt reached agy before the last stdio write');
+  assert.deepEqual(first.error.data._meta.coda.failure, { kind: 'service_unavailable', input: 'not_accepted' });
+  put(release, '');
+  assert.deepEqual((await prompt('retry after delivery')).result.tools.names, ['first', 'second']);
+  const wire = f.cli(), listed = wire.findIndex(frame => frame.delivered);
+  assert.ok(listed >= 0 && listed < wire.findIndex(frame => frame.method === 'session/prompt'));
+});
+
 test('an undiscovered or undelivered MCP cannot reach the first native prompt', async t => {
   const f = fixture(t, { mcpExit: true });
   const { ask, p } = await initialized(f);

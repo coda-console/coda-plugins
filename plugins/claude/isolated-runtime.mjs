@@ -8,6 +8,7 @@ const BRIDGE = 'friends/agent-bridge@1';
 const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER };
 // Core also asks for the grant while a connection is active.
 const CATALOG_RETRY_MS = 30_000;
+const MAX_CATALOG_RETRY_MS = 10 * 60_000;
 
 export async function registerRuntime(coda, { agent, title, discoverCatalog, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -21,35 +22,77 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     throw error;
   })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === agent)?.spec;
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
-  const spec = { agent, title, platform: process.platform, isolated: true, models, defaultModel, efforts,
+  let spec = { agent, title, platform: process.platform, isolated: true, models, defaultModel, efforts,
     ...(native ? { nativeAgent: native.id } : {}) };
   const resource = { kind: KIND, key: 'local' };
-  // settlementOwner：红包授权每轮的结算归好友插件（Core 据此核验归属，好友插件据此放行发红包）；执行授权的其余字段原样交给 Core。
-  // Level 69 前的宿主 schema 不认这个字段，整条拒收，退回不带它发布，普通借用照常。
-  let settles = true;
-  async function publish(spec) {
-    if (settles) try {
-      return await coda.put(resource, { spec: { ...spec, settlementOwner: 'friends' } });
-    } catch (error) {
-      if (error?.code !== 'invalid_input') throw error;
-      settles = false;
+  const capabilities = {
+    isolation: 'app-sealed', mcpReload: 'cold-reload', systemPrompt: true,
+    modalities: { imageInput: true, imageToolResult: true }, residualMetaTools: [],
+  };
+  const readiness = { installed: Boolean(native), published: true,
+    credentials: { state: 'error', reason: '凭据尚未核实' }, catalog: { state: 'probing' } };
+
+  // Independent packages. API 69 understands settlementOwner, older hosts only the base spec.
+  let schema = 0, lastPublished;
+  async function publish(base, status = readiness) {
+    const settled = { ...base, settlementOwner: 'friends' };
+    const variants = [{ ...settled, capabilities, readiness: status }, settled, base];
+    for (;;) {
+      const spec = variants[schema];
+      const snapshot = JSON.stringify(spec);
+      if (snapshot === lastPublished) return;
+      try {
+        const record = await coda.put(resource, { spec });
+        lastPublished = snapshot;
+        return record;
+      } catch (error) {
+        if (error?.code !== 'invalid_input' || spec === base) throw error;
+        schema++;
+      }
     }
-    return coda.put(resource, { spec });
+  }
+
+  let retryMs = CATALOG_RETRY_MS, lastReadiness;
+  async function refresh(result, failed = false) {
+    const fresh = !!result?.models?.length;
+    const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
+    if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
+    const credentials = { state: result?.credentials ?? 'error' };
+    if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
+    const status = { ...readiness, credentials, catalog };
+    const snapshot = JSON.stringify(status);
+    if (snapshot !== lastReadiness) retryMs = CATALOG_RETRY_MS;
+    lastReadiness = snapshot;
+    await publish(spec, status);
+    return credentials.state === 'ready' && catalog.state === 'ready';
   }
   const { id, owner } = await publish(spec);
   const catalogStop = new AbortController();
-  let discovery = null, nextProbeAt = 0;
-  function probeCatalog(retry = true) {
-    const { signal } = catalogStop;
-    if (!native || !discoverCatalog || signal.aborted || discovery || Date.now() < nextProbeAt) return;
-    if (retry) nextProbeAt = Date.now() + CATALOG_RETRY_MS;
-    discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(async catalog => {
-      if (signal.aborted || !catalog.models.length) return;
-      await publish({ ...spec, ...catalog });
-      nextProbeAt = Infinity;
-    }).catch(() => {
-      if (!signal.aborted) console.error('Claude 隔离运行时暂时无法更新模型目录');
-    }).finally(() => { discovery = null; });
+  const { signal } = catalogStop;
+  let discovery, timer, nextGrantProbeAt = 0;
+  function probeCatalog(fromGrant = false) {
+    if (!native || !discoverCatalog || signal.aborted || discovery) return;
+    if (fromGrant && Date.now() < nextGrantProbeAt) return;
+    clearTimeout(timer);
+    let ready = false;
+    // A failed startup still gets an immediate retry on the first grant.
+    if (fromGrant) {
+      retryMs = CATALOG_RETRY_MS;
+      nextGrantProbeAt = Date.now() + CATALOG_RETRY_MS;
+    }
+    discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(async result => {
+      // A successful catalog ends grant-driven retries even if login is still missing.
+      if (result.models.length) nextGrantProbeAt = Infinity;
+      if (!signal.aborted) ready = await refresh(result, result.failed);
+    }, () => !signal.aborted && refresh(null, true)).finally(() => {
+      discovery = null;
+      if (!signal.aborted && schema === 0 && !ready) {
+        timer = setTimeout(probeCatalog, retryMs);
+        retryMs = Math.min(2 * retryMs, MAX_CATALOG_RETRY_MS);
+        timer.unref?.();
+      }
+    });
+    discovery.catch(() => console.error('Claude 隔离运行时发布失败'));
   }
 
   async function friendGrant(peer, participant, authorizationId, legacyMachine) {
@@ -76,13 +119,13 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
       if (principal[0] !== 'friend' || principal[1] !== (peer.rootAuthor ?? null)) return null;
       const policy = await friendGrant(peer, participant, authorizationId, caller.delegatedFriend ? undefined : peer.machine);
       if (!policy) return null;
-      probeCatalog();
+      probeCatalog(true);
       const { subject, isolation, ...grant } = policy;
       return { ...grant, scope: friendIdentity(isolation ?? peer) };
     }
     if (principal[0] === 'backend' && principal[1] === caller.machine && caller.machine && !caller.plugin
       && !caller.local && caller.role !== 'client' && (authorizationId === null || authorizationId === id)) {
-      probeCatalog();
+      probeCatalog(true);
       return { id, ...unlimited };
     }
     return null;
@@ -127,9 +170,10 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
       return clear(friendIdentity(peer), participant);
     });
 
-  probeCatalog(false);
+  probeCatalog();
   return () => {
     catalogStop.abort();
+    clearTimeout(timer);
     forget.dispose();
     revoke.dispose();
     admission.dispose();

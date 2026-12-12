@@ -42,6 +42,63 @@ for (const name of ['develop', 'deliver']) {
       assert.ok(segment.flowElements.includes(nodes[id]));
       assert.equal(elements.filter(e => e.id === id).length, 1);
     }
+    if (name === 'develop') {
+      for (const [devices, delivery] of [[false, ''], [true, 'owner']]) {
+        assert.equal(route('acceptance-choice', { inputs: { devices, delivery } }), 'premerge');
+      }
+      assert.equal(route('acceptance-choice', { inputs: { devices: true, delivery: '' } }), 'acceptance');
+    } else {
+      for (const [gate, id] of [['after-register', 'register'], ['hook-gate', 'hook-next']]) {
+        assert.equal(route(gate, { [id]: { route: 'sign' } }), 'sign-next');
+        assert.equal(route(gate, { [id]: { route: 'acceptance' } }), 'acceptance-heads');
+      }
+    }
+    assert.equal(route('after-preview', { 'preview-result': { route: 'prepare' } }), 'acceptance-prepare');
+    assert.doesNotMatch(xml, /preview-lane-|lane-enter|device-lane|space\.join|machine\.open|lane-(?:next|done|error|reclaim)/);
+    assert.match(nodes.preview.documentation[0].text, /不再支持 lane 字段.*退回本卡/);
+    assert.equal(route('device-card'), 'device');
+    assert.equal(nodes.device.assignee, 'user');
+    assert.deepEqual(values(nodes.device).filter(v => v.$type === 'coda:Fields').map(v => v.value), ['="[]"']);
+    assert.equal(route('acceptance-reset'), 'after-reset');
+    assert.equal(route('acceptance-cleanup'), 'after-cleanup');
+    for (const id of ['acceptance-reset', 'acceptance-cleanup']) {
+      assert.match(nodes[id].script, /acceptance-cleanup$/);
+      assert.equal(nodes[id].checkout, 'false');
+    }
+    const exits = name === 'develop' ? { abandon: 'abandoned-flows', progress: 'resume', merged: 'merged-choice' }
+      : { stop: 'stopped', collect: 'context', done: 'summary' };
+    for (const [action, next] of Object.entries(exits)) {
+      assert.equal(route('after-cleanup', { 'acceptance-cleanup': { route: action } }), next);
+    }
+    if (name === 'develop') {
+      for (const [id, resume] of [['done', 'merged'], ['done-none', 'merged'], ['abandoned', 'abandon']]) {
+        const expression = values(nodes[id]).find(v => v.name === 'cleanup').value.slice(1);
+        const summary = context => evaluate(expression, context).value;
+        assert.equal(summary({}), '', '没有执行过回收');
+        assert.equal(summary({ 'acceptance-cleanup': { route: 'progress', summary: '上一轮' } }), '', '不沿用此前退回的提示');
+        assert.equal(summary({ 'acceptance-cleanup': { route: resume, summary: '待卸载' } }), '待卸载');
+      }
+    }
+    assert.equal(route('acceptance-prepare'), 'acceptance-up');
+    assert.equal(route('acceptance-up'), 'device-card');
+    for (const id of ['acceptance-prepare', 'acceptance-up', 'acceptance-failed', 'acceptance-reset']) {
+      assert.ok(segment.flowElements.includes(nodes[id]), id);
+      assert.equal(nodes[id].checkout, 'false');
+      assert.match(nodes[id].script, /CODA_PLUGIN_PATH/);
+    }
+    for (const id of ['acceptance-prepare', 'acceptance-up']) {
+      const boundary = elements.find(e => e.attachedToRef === nodes[id]);
+      assert.equal(boundary.eventDefinitions[0].$type, 'bpmn:ErrorEventDefinition');
+      assert.equal(route(boundary.id), 'acceptance-failed');
+    }
+    assert.equal(route('acceptance-failed'), 'acceptance-return');
+    const cancel = nodes['cancel-cleanup'];
+    assert.equal(cancel.triggeredByEvent, true);
+    const start = cancel.flowElements.find(e => e.$type === 'bpmn:StartEvent');
+    assert.equal(start.eventDefinitions[0].messageRef.name, 'workflow.cancel');
+    const cleanup = cancel.flowElements.find(e => e.sourceRef === start).targetRef;
+    assert.equal(cleanup.checkout, 'false');
+    assert.match(cleanup.script, /acceptance-cancel$/);
     // 所有跨段出口均先到段内结束事件；由引擎在段结束、取消收尾后释放 hold-group。
     for (const flow of segment.flowElements.filter(e => e.$type === 'bpmn:SequenceFlow')) {
       assert.ok(segment.flowElements.includes(flow.sourceRef));
@@ -54,11 +111,9 @@ for (const name of ['develop', 'deliver']) {
     assert.equal(route('device-result'), 'after-device');
     const back = name === 'develop' ? 'progress' : 'collect';
     for (const [gateway, result, outcomes] of [
-      // 两个流程安装后都先到「下一张验收卡」逐端出卡，给了结论有下一端回到它；换了新泳道、退回时还有没收的泳道先在段内回收（lanes），
-      // 收完出卡（device）或退回（progress / collect）。
-      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device-card', lanes: 'swap-next' }],
-      ['after-device', 'device-result', { next: 'device-card', [back]: 'acceptance-return', lanes: 'swap-next', passed: 'acceptance-passed' }],
-      ['swap-gate', 'swap-next', { reclaim: 'swap-reclaim', [back]: 'acceptance-return', device: 'device-card' }],
+      ['after-preview', 'preview-result', { preview: 'preview', [back]: 'acceptance-return', device: 'device-card', cleanup: 'acceptance-reset' }],
+      ['after-device', 'device-result', { next: 'device-card', [back]: 'acceptance-return', cleanup: 'acceptance-reset', passed: 'acceptance-passed' }],
+      ['after-reset', 'acceptance-reset', { [back]: 'acceptance-return', device: 'device-card' }],
     ]) for (const [value, expected] of Object.entries(outcomes)) {
       assert.equal(route(gateway, { [result]: { route: value } }), expected);
     }
