@@ -267,7 +267,8 @@ function touch() {
 
 function drawEditor() {
   drawTabs();
-  if (!anchor && !draft.length) {
+  // 只在从未载入过草稿时让位给连接提示；已载入的（哪怕删空了）照常画，保存结果与核对入口在底栏上。
+  if (!anchor && !loaded) {
     fill(parts.editor, h('h2', {}, '逻辑模型组'), empty(unreachable ? '连不上任何节点，暂时不能编辑。' : nodes().length ? '正在连接锚点…' : '没有节点可连，暂时不能编辑。'));
     drawFoot();
     return;

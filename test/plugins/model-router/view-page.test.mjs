@@ -2065,3 +2065,42 @@ test('停在「路由组」时 Mac 消失、rig 还在：首次进「来源」�
   await v.click(v.buttons('新建来源')[0]);
   assert.deepEqual(admin.posts().map(call => [call.owner, call.path, call.body.id]), [['owner-y', '/sources', 'n1']]);
 });
+
+test('单节点删空最后一组、保存结果不明（锚点被标为不可达）：已加载的空草稿仍挂着提示与「核对保存结果」；重绘、切页签回来、核对失败后都在，只查原节点、不重发', async t => {
+  fakeAdmin(t);
+  const gate = {};
+  const v = await open(t, [mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] })], { answers: { x: { save: unknownSave, status: (input, n) => (gate.status ? gate.status() : statusOf(n)) } } });
+  await v.click(v.labelled('删除')[0]);
+  assert.equal(v.classes('card group').length, 0);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([lastSave(v.log).ref.id, lastSave(v.log).input], ['rec-x', { groups: {}, base: { generation: 3, editor: 'owner-x' } }]);
+  assert.ok(v.text().includes('没有能连上的节点'), '原锚点被标为不可达，没有别的节点');
+  const visible = () => {
+    assert.ok(v.text().includes('保存结果未知：等不到回答') || v.text().includes('核对失败：Mac（离线），保存结果仍未知'), '结果提示挂在页面上');
+    assert.equal(v.buttons('核对保存结果').length, 1, '核对入口挂在页面上');
+    assert.deepEqual([v.buttons('保存策略')[0].attrs.disabled, v.buttons('放弃修改')[0].attrs.disabled], ['', ''], '未决时不能重复保存或直接放弃');
+  };
+  visible();
+  await v.click(v.buttons('保存策略')[0]);
+  await v.click(v.buttons('放弃修改')[0]);
+  await v.click(v.buttons('刷新')[0]);
+  visible();
+  await v.click(tabsOf(v)[1]);
+  assert.equal(v.buttons('核对保存结果').length, 0, '「来源」页签不挂路由组底栏');
+  await v.click(tabsOf(v)[0]);
+  visible();
+  gate.status = () => { throw new Error('离线'); };
+  let before = v.log.queries.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']], '只读查原节点');
+  assert.ok(v.text().includes('核对失败：Mac（离线），保存结果仍未知'));
+  visible();
+  delete gate.status;
+  before = v.log.queries.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']], '再核对仍只查原节点');
+  assert.ok(v.text().includes('核对结果：Mac 仍是保存前的版本，这次保存没有生效；草稿留着'));
+  assert.equal(v.buttons('核对保存结果').length, 0);
+  assert.equal(v.classes('card group').length, 0, '空草稿留着');
+  assert.equal(v.log.calls.length, 1, '整个过程只发过一次 save');
+});
