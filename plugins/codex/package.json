@@ -3,7 +3,7 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.8.2",
+  "version": "2.8.3",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -427,7 +427,7 @@
         },
         "streams": {
           "tokens": {
-            "description": "一次性请求：请求体是至多 16 KiB 的 JSON，{ op: \"selected\" } 回答 { selected: { id, name, instanceId? } }（instanceId 区分移除后同一 id 重新登录的账号）；{ op: \"tokens\", account, refresh?, rejectedGeneration? } 回答 { tokens: { accessToken, chatgptAccountId, chatgptPlanType? }, generation, expiresAt }。回答带 Cache-Control: no-store；失败是 { error: { code, message, retryAfterMs?, resetAt? } }，文案固定，不转述上游的话。",
+            "description": "一次性请求：请求体是至多 16 KiB 的 JSON，{ op: \"credentialState\" } 只读核验所选登录，回答 { state: \"ready\" | \"missing\" | \"error\" }；{ op: \"selected\" } 回答 { selected: { id, name, instanceId? } }（instanceId 区分移除后同一 id 重新登录的账号）；{ op: \"tokens\", account, refresh?, rejectedGeneration? } 回答 { tokens: { accessToken, chatgptAccountId, chatgptPlanType? }, generation, expiresAt }。回答带 Cache-Control: no-store；失败是 { error: { code, message, retryAfterMs?, resetAt? } }，文案固定，不转述上游的话。",
             "shape": "write",
             "input": {
               "type": "object",

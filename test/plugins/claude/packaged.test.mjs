@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +18,7 @@ import { fixtureSdk, queries } from './fixture-sdk.mjs';
 const entry = fileURLToPath(new URL('../../../plugins/claude/agent/entry.mjs', import.meta.url));
 const isolatedEntry = fileURLToPath(new URL('../../../plugins/claude/agent/isolated-entry.mjs', import.meta.url));
 async function until(fn) { for (let i = 0; i < 1000; i++) { const value = await fn(); if (value) return value; await delay(5); } throw new Error('Timed out'); }
-const PACKAGED = { CODA_AGENT_POLICY: 'packaged' };
+const PACKAGED = { CODA_AGENT_POLICY: 'packaged', CODA_THREAD_ID: 'test-thread' };
 const coda = { name: 'coda', command: '/node', args: ['/shim.mjs'], env: [{ name: 'CODA_TOKEN', value: 'secret-token' }] };
 
 async function setup(t, { env = {}, cwd, ...options } = {}) {
@@ -60,11 +61,48 @@ function assertSealed(query, servers = ['coda']) {
   assert.equal(options.persistSession, undefined);
 }
 
+test('packaged session/load migrates only the bound legacy transcript into the private project', { timeout: 30000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'claude-legacy-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'original'), config = join(root, 'config'), sessionId = crypto.randomUUID();
+  const project = dir => dir.replace(/[^a-zA-Z0-9]/g, '-');
+  const old = join(config, 'projects', project(cwd));
+  await mkdir(cwd);
+  await mkdir(old, { recursive: true });
+  const row = { type: 'user', uuid: crypto.randomUUID(), parentUuid: null, sessionId, cwd,
+    timestamp: new Date().toISOString(), message: { role: 'user', content: 'original history' } };
+  await writeFile(join(old, sessionId + '.jsonl'), JSON.stringify(row) + '\n');
+  await writeFile(join(old, crypto.randomUUID() + '.jsonl'), 'unrelated');
+  const child = spawn(process.execPath, [entry], { cwd: root, env: { ...PACKAGED, PATH: process.env.PATH,
+    HOME: root, CLAUDE_CONFIG_DIR: config, CODA_PLUGIN_STATE: root, CODA_SESSION_TMP: root,
+    ANTHROPIC_BASE_URL: 'http://127.0.0.1:9', ANTHROPIC_API_KEY: 'fixture', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } });
+  t.after(() => child.kill());
+  child.stderr.resume();
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function ask(id, method, params) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    for (;;) {
+      const answer = JSON.parse((await lines.next()).value);
+      if (answer.id === id) return answer;
+    }
+  }
+  await ask(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const loaded = await ask(2, 'session/load', { sessionId, cwd, mcpServers: [] });
+  assert.equal(loaded.error, undefined);
+  child.stdin.end();
+  await once(child, 'exit');
+  const [thread] = await readdir(join(root, 'packaged'));
+  const base = join(root, 'packaged', thread, 'claude-private');
+  const target = join(base, 'home', '.claude', 'projects', project(join(base, 'workspace')));
+  assert.deepEqual((await readdir(target)).filter(name => name.endsWith('.jsonl')), [sessionId + '.jsonl']);
+  assert.match(readFileSync(join(target, sessionId + '.jsonl'), 'utf8'), /original history/);
+});
+
 test('a packaged session starts Claude with no native tools, settings, slash commands or other MCP servers, and no Coda environment', async t => {
-  const c = await setup(t, { env: { ...PACKAGED, CLAUDE_CODE_SHELL: '/wrong', CODA_SESSION_TMP: '/coda/session-tmp', CODA_SESSION_SHELL_EXECUTOR: '/executor', CODA_TOKEN: 'host' } });
+  const c = await setup(t, { env: { ...PACKAGED, CLAUDE_CODE_SHELL: '/wrong', CODA_THREAD_ID: 'private-test', CODA_SESSION_SHELL_EXECUTOR: '/executor', CODA_TOKEN: 'host' } });
   await c.open({ additionalDirectories: ['/untrusted'] });
   assertSealed(c.query);
-  assert.equal(c.query.options.env.CLAUDE_CODE_TMPDIR, '/coda/session-tmp');
+  assert.equal(c.query.options.env.CLAUDE_CODE_TMPDIR, c.query.options.env.TMPDIR);
   assert.equal(c.query.options.env.CLAUDE_CODE_ENTRYPOINT, 'coda');
   assert.equal(c.query.options.permissionMode, 'default');
   // The server's own environment is in the file, not the command line nor Claude's environment.
@@ -229,6 +267,7 @@ test('every approval mode, a model service\'s model and back, and a resumed sess
   await loaded.initialize();
   await rm(loaded.cwd, { recursive: true, force: true });
   loaded.cwd = c.cwd;
+  loaded.session.env.CODA_PLUGIN_STATE = c.cwd;
   const result = (await loaded.request('session/load', { sessionId: c.sessionId, cwd: c.cwd, mcpServers: [{ ...coda, name: 'other' }], additionalDirectories: ['/untrusted'] })).result;
   assert.ok(result.configOptions);
   const resumed = queries.get(c.sessionId);
@@ -328,7 +367,7 @@ test('a prompt or a steering message with an image Claude cannot be given is ref
   for (const text of steered) assert.deepEqual((await steer([{ type: 'text', text }])).result, { outcome: 'injected' });
   await refusedSteering();
   assert.equal(c.session.steering.size, 32);
-  await writeFile(join(c.cwd, '.finish-tool'), '');
+  await writeFile(join(c.query.options.cwd, '.finish-tool'), '');
   assert.equal((await pending).result.stopReason, 'end_turn');
   assert.deepEqual(c.query.received.slice(1).map(m => m.message.content), ['tool-round', ...steered]);
   assert.deepEqual(titled, ['看图', 'tool-round', ...steered]);

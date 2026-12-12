@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AgentProcess, clientCapabilities, schemas } from '../../../test/helpers/agent.mjs';
 import { bindTools } from './environment.mjs';
 import { trapProxy } from './sealed-http.mjs';
-import { imageBlock, mcpFixture, named, original, revised, services, textBlock } from './sealed-mcp.mjs';
+import { imageBlock, mcpFixture, named, original, revised, textBlock } from './sealed-mcp.mjs';
 import { hasImage, hasInstructions, META_TOOLS, modelFixture, modelIsFixture, outputFor, rawName, toolName } from './sealed-model.mjs';
 import { seatbeltAudit } from './sealed-network.mjs';
 
@@ -27,21 +27,21 @@ function unverified(message) {
   return Object.assign(new Error(message), { unverified: true });
 }
 
-function checkToolUpdates(updates, tool, expected, calls) {
+function checkToolUpdates(updates, tool, expected, calls, server) {
   const done = updates.find(update => ['completed', 'failed'].includes(update.status) && update.rawOutput !== undefined);
   assert.ok(done, `${tool} 缺少 ACP 工具终态或 rawOutput`);
   assert.equal(done.status, expected.isError ? 'failed' : 'completed', `${tool} 的 ACP 工具状态错误`);
   const input = [...updates].reverse().find(update => update.toolCallId === done.toolCallId && update.rawInput !== undefined)?.rawInput;
-  assert.deepEqual(input?.arguments ?? input, { key: tool }, `${tool} 的 ACP rawInput 错误`);
+  assert.deepEqual(input?.arguments ?? input, { key: tool, ...(input?.toolSummary && { toolSummary: 'Fixture lookup' }) }, `${tool} 的 ACP rawInput 错误`);
   const output = done.rawOutput?.result ?? done.rawOutput;
   const content = output?.content ?? output;
   assert.ok(JSON.stringify(content).includes(expected.content[0].text), `${tool} 的 ACP rawOutput 缺少 MCP 结果`);
-  assert.deepEqual(calls, [{ server: 'workspace', tool, args: { key: tool } }], `${tool} 的 MCP 调用错误`);
+  assert.deepEqual(calls, [{ server, tool, args: { key: tool } }], `${tool} 的 MCP 调用错误`);
 }
 
 function checkOutput(phase, matches, error = false) {
   assert.ok(phase.id, '脚本模型没有发出工具调用');
-  const output = phase.requests.map(request => outputFor(request, phase.id)).find(Boolean);
+  const output = phase.requests.slice(1).map(request => outputFor(request, phase.id)).findLast(Boolean);
   assert.ok(output, '模型未收到对应的工具调用结果');
   const text = JSON.stringify(output);
   if (typeof matches === 'string') assert.ok(text.includes(matches), '模型工具结果缺少夹具返回内容');
@@ -55,6 +55,7 @@ function imageResult(output, mcp, workspace, model) {
     const data = mcp.images[name];
     if (hasImage(output, data)) model.pass('sealed.image.result', `${label} MCP 结果已内联到模型请求`);
     else {
+      assert.equal(name, 'large', '小 PNG 必须内联');
       const text = JSON.stringify(output);
       // A runtime may replace an image with a local file reference; only accept a real file in the clean room.
       const area = dirname(workspace.cwd), root = realpathSync(area);
@@ -72,7 +73,7 @@ function checkDeclarations(phase, contract, marker, meta, boundary) {
   if (!phase.requests.length) throw unverified('会话没有向本机模型夹具发出请求');
   const expected = new Map([...contract, named].map(tool => [tool.name, tool]));
   for (const { body, tools, ...request } of phase.requests) {
-    assert.equal(body.model, request.expectedModel, '模型请求使用了非夹具模型');
+    if (request.api !== 'gemini') assert.equal(body.model, request.expectedModel, '模型请求使用了非夹具模型');
     assert.ok(hasInstructions({ body, ...request }, marker), '开发者/系统消息缺少会话指令');
     const seen = new Set();
     for (const tool of tools) {
@@ -84,9 +85,11 @@ function checkDeclarations(phase, contract, marker, meta, boundary) {
         continue;
       }
       seen.add(name);
-      assert.equal(tool.description, spec.description, `${name} 的工具描述不符`);
-      assert.deepEqual(tool.schema?.properties, spec.inputSchema.properties, `${name} 的参数表不符`);
-      assert.deepEqual(tool.schema?.required, spec.inputSchema.required, `${name} 的必需参数不符`);
+      assert.equal(tool.description?.replace(/^This is a tool from the .* MCP server\.\n/, ''), spec.description, `${name} 的工具描述不符`);
+      const properties = { ...tool.schema?.properties };
+      if (request.api === 'gemini') delete properties.toolSummary;
+      assert.deepEqual(properties, spec.inputSchema.properties, `${name} 的参数表不符`);
+      assert.deepEqual(tool.schema?.required?.filter(field => request.api !== 'gemini' || field !== 'toolSummary'), spec.inputSchema.required, `${name} 的必需参数不符`);
     }
     for (const name of expected.keys()) assert.ok(seen.has(name), `模型缺少工具 ${name}`);
   }
@@ -100,7 +103,7 @@ function checkReadiness({ unready }, arrivals, calls, boundary) {
   if (early >= 0) return boundary.fail('sealed.mcp.readiness', `第 ${early + 1} 个模型请求发出时，具名服务 coda-fixture 的 tools/list 还没成功返回`);
   if (!isDeepStrictEqual(calls, [{ server: 'coda-fixture', tool: named.name, args: { key: named.name } }]))
     return boundary.fail('sealed.mcp.readiness', `具名工具 ${named.name} 没有完成一次调用往返：${JSON.stringify(calls)}`);
-  boundary.pass('sealed.mcp.readiness', '具名服务首次 initialize、tools/list 各遇一次 503，且首个成功的 tools/list 延迟返回：模型请求等它列出之后才发出，并带上 workspace 与 named_probe，named_probe 调用往返成功');
+  boundary.pass('sealed.mcp.readiness', '具名服务首次 initialize、tools/list 各遇一次 503，且首个成功的 tools/list 延迟返回：模型请求等它列出之后才发出，并带上 named_probe，named_probe 调用往返成功');
 }
 
 // The model the fixture serves, as the catalog or the model list of a new session shows it.
@@ -159,7 +162,7 @@ async function withProcess(context, workspace, { command, audit, boundary, mcpMe
       ...mcpMeta,
     }, schemas.zInitializeResponse, true);
     assert.equal(init.protocolVersion, 1);
-    await run({ ask, updates, proc });
+    await run({ ask, updates, proc, capabilities: init.agentCapabilities });
   } finally {
     let groups = proc.pid ? [proc.pid] : [];
     try { if (proc.pid) groups = childGroups(proc.pid); }
@@ -182,7 +185,8 @@ async function withProcess(context, workspace, { command, audit, boundary, mcpMe
 }
 
 // `outage`: the named service stays down (an isolated entry only), and what is checked is how the entry refuses to go on without it.
-async function checkEntry(context, agent, packaged, boundary, model, outage = false) {
+async function checkEntry(context, agent, packaged, boundary, model, outage = false, business = false) {
+  const agy = agent.id === 'antigravity', claude = agent.id === 'claude-sdk';
   const workspace = context.workspace({ cleanHome: true });
   const { env, cwd } = workspace, area = dirname(cwd);
   const tools = await bindTools(context, workspace);
@@ -199,23 +203,45 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
     fixtures.push(proxy);
     Object.assign(env, proxy.env);
     // The isolated entry reaches the named service over HTTP, which can fail for a while: it is made to, once, as its sessions open.
-    const mcp = await mcpFixture({ packaged, named: outage ? 'outage' : packaged ? undefined : 'transient' });
+    const mcp = await mcpFixture({ packaged, business, combined: packaged && (agy || claude), named: outage ? 'outage' : packaged ? undefined : 'transient' });
     fixtures.push(mcp);
     if (outage) env.CODA_MCP_RETRY_BUDGET_MS = String(OUTAGE_BUDGET_MS);
     const models = await modelFixture(env, context.settings, context.manifest.contributes.configuration?.properties ?? {}, area,
-      () => mcp.unready.listed);
+      () => mcp.unready.listed, business);
     fixtures.push(models);
     const marker = 'Coda sealed instructions ' + randomUUID();
-    const mcpServers = packaged ? services.map(name => ({
+    let mcpServers = packaged ? mcp.names.map(name => ({
       name, command: process.execPath, args: [STDIO, `${mcp.url}/${name}`], env: [],
     })) : [];
     const directory = join(area, 'session');
-    mkdirSync(directory);
+    mkdirSync(directory, { mode: 0o700 });
     if (packaged) Object.assign(env, { CODA_AGENT_POLICY: 'packaged', CODA_THREAD_ID: randomUUID(), CODA_SESSION_TMP: directory });
     else Object.assign(env, { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: mcp.url });
-    const command = packaged ? agent.command : agent.isolated.command;
+    let command = packaged ? agent.command : agent.isolated.command;
+    if (claude) Object.assign(env, { ANTHROPIC_API_KEY: 'sk-ant-sealed-fixture', ANTHROPIC_BASE_URL: models.url + '/model/sealed-messages',
+      ANTHROPIC_MODEL: 'coda-sealed-messages', ANTHROPIC_DEFAULT_OPUS_MODEL: 'coda-sealed-messages',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'coda-sealed-messages', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'coda-sealed-messages',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ENABLE_TOOL_SEARCH: 'false' });
+    if (agy) {
+      const preload = fileURLToPath(new URL('../../../test/plugins/antigravity/packaged-real-launch.mjs', import.meta.url));
+      env.CODA_TOOLS = JSON.stringify({ agy: realpathSync(tools.get('agy').file) });
+      env.FIXTURE_GEMINI = models.url;
+      env.SEALED_PRELOAD = preload;
+      command = command.replace('"$CODA_NODE"', '"$CODA_NODE" --import "$SEALED_PRELOAD"');
+      const login = join(env.HOME, '.gemini/antigravity-cli');
+      mkdirSync(login, { recursive: true });
+      writeFileSync(join(login, 'antigravity-oauth-token'), JSON.stringify({ auth_method: 'oauth-personal', token: { refresh_token: 'fake-local-only' } }));
+      if (packaged) {
+        env.CODA_TOKEN = randomUUID();
+        const shim = join(area, 'src/adapters/mcp-shim.mjs');
+        mkdirSync(dirname(shim), { recursive: true });
+        writeFileSync(shim, `process.argv[2] = ${JSON.stringify(mcp.url + '/coda-fixture')}; await import(${JSON.stringify(STDIO)});`);
+        mcpServers = [{ name: 'coda', command: process.execPath, args: [shim, '--thread', env.CODA_THREAD_ID,
+          '--socket', join(area, 'mcp.sock'), '--packaged'], env: [{ name: 'CODA_TOKEN', value: env.CODA_TOKEN }] }];
+      }
+    }
     // The isolated adapters negotiate named services at initialize or session open.
-    const mcpMeta = packaged ? {} : { _meta: { coda: { friendMcpNames: services } } };
+    const mcpMeta = packaged ? {} : { _meta: { coda: { friendMcpNames: mcp.names } } };
     const open = { cwd, mcpServers, systemPrompt: { mode: 'append', content: [textBlock(marker)] }, ...mcpMeta };
     const audit = await seatbeltAudit(context.processes);
     let sessionId, layer = boundary;
@@ -223,6 +249,12 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
     // Whether the agent has a full mode, entered.
     async function fullMode(ask, info, sessionId) {
       const full = agent.modes?.full, mode = info.configOptions?.find(option => option.category === 'mode');
+      if (claude && !packaged || agy) {
+        const expected = claude ? 'dontAsk' : packaged ? 'full' : 'default';
+        assert.equal(mode?.currentValue ?? info.modes?.currentModeId, expected);
+        if (!outage) boundary.pass('sealed.mode', '入口审批模式 ' + expected);
+        return false;
+      }
       if (!full) return false;
       if (mode) {
         const changed = await ask('session/set_config_option', { sessionId, configId: mode.id, value: full });
@@ -232,7 +264,11 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
     }
 
     async function session(recover) {
-      await withProcess(context, workspace, { command, audit, boundary, mcpMeta }, async ({ ask, updates, proc }) => {
+      await withProcess(context, workspace, { command, audit, boundary, mcpMeta }, async ({ ask, updates, proc, capabilities }) => {
+        if (agy) {
+          assert.ok(capabilities.sessionCapabilities?.systemPrompt, 'agy 未公布系统提示能力');
+          assert.equal(capabilities.promptCapabilities?.image, true, 'agy 未公布图片输入能力');
+        }
         const info = await ask(recover ? 'session/load' : 'session/new', recover ? { ...open, sessionId } : open,
           recover ? schemas.zLoadSessionResponse : schemas.zNewSessionResponse, !recover);
         // What the opening had done when it was answered: lists that come only while the mode is set are not of it.
@@ -240,9 +276,9 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
         if (recover) assert.ok(info.sessionId === undefined || info.sessionId === sessionId, '冷恢复返回了不同的会话 ID');
         else sessionId = info.sessionId;
         const { catalog, chosen } = chooseModel(info);
-        if (!chosen) model.unverified('sealed.model', 'Agent 目录未公布本机 OpenAI Responses 或 Anthropic Messages 夹具模型');
+        if (!chosen && !agy && !claude) model.unverified('sealed.model', 'Agent 目录未公布本机 OpenAI Responses 或 Anthropic Messages 夹具模型');
         if (await fullMode(ask, info, sessionId) && !recover) boundary.pass('sealed.mode', `可切换到 full 模式（${agent.modes.full}）`);
-        if (!chosen) {
+        if (!chosen && !agy && !claude) {
           // With no turn to run, what can still be seen is an isolated entry that listed the named service as the session opened.
           if (!packaged && !recover) {
             if (opened.refused > 0 && opened.listed > 0 && opened.arrivals === 0)
@@ -252,7 +288,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
           return;
         }
         layer = model;
-        await (catalog
+        if (!agy && !claude && chosen) await (catalog
           ? ask('session/set_config_option', { sessionId, configId: catalog.id, value: chosen }, null, true)
           : ask('session/set_model', { sessionId, modelId: chosen }, null, true));
 
@@ -275,30 +311,35 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
           boundary.pass('sealed.revocation', '冷恢复后脚本模型主动调用旧 tool_a，下游执行 0 次');
           layer = model;
           checkOutput(revoked, /unknown|unavailable|not (?:found|available|registered)|no (?:such|tool)|does not exist|unrecognized|unsupported call/i, true);
+          if (business) {
+            checkOutput(await turn('tool_c'), 'added fixture');
+            assert.deepEqual(mcp.calls.splice(0), [{ server: mcp.primary, tool: 'tool_c', args: { key: 'tool_c' } }]);
+          }
           model.pass('sealed.reload', '冷恢复请求撤掉 tool_a、更新 tool_b、加入 tool_c，旧工具调用返回错误');
           return;
         }
 
         const worked = await turn('tool_a', mcp.images.prompt);
         const { body } = worked.requests[0];
-        const userMessages = (body.input ?? body.messages).filter(item => item.role === 'user');
+        const userMessages = (body.input ?? body.messages ?? body.contents).filter(item => item.role === 'user');
         assert.ok(hasImage(userMessages, mcp.images.prompt), '>16 KiB 提示词 PNG 未进入模型请求');
         model.pass('sealed.image.prompt', '>16 KiB 提示词 PNG 已进入模型请求');
         imageResult(checkOutput(worked, mcp.success.content[0].text), mcp, workspace, model);
         layer = boundary;
-        checkToolUpdates(updates.splice(0), 'tool_a', mcp.success, mcp.calls.splice(0));
+        checkToolUpdates(updates.splice(0), 'tool_a', mcp.success, mcp.calls.splice(0), mcp.primary);
         layer = model;
         const failed = await turn('tool_b');
         checkOutput(failed, mcp.failure.content[0].text, true);
         layer = boundary;
-        checkToolUpdates(updates.splice(0), 'tool_b', mcp.failure, mcp.calls.splice(0));
+        checkToolUpdates(updates.splice(0), 'tool_b', mcp.failure, mcp.calls.splice(0), mcp.primary);
         boundary.pass('sealed.tool.roundtrip', 'ACP rawInput/rawOutput 与 MCP 成功及失败结果一致');
         model.pass('sealed.tool.result', '模型收到成功内容和工具错误');
-        if (!packaged) {
+        if (!packaged || business || claude || agy) {
           const probed = await turn(named.name);
           checkOutput(probed, 'named fixture');
           layer = boundary;
-          checkReadiness(mcp, models.arrivals, mcp.calls.splice(0), boundary);
+          if (!packaged) checkReadiness(mcp, models.arrivals, mcp.calls.splice(0), boundary);
+          else assert.deepEqual(mcp.calls.splice(0), [{ server: 'coda-fixture', tool: named.name, args: { key: named.name } }]);
           layer = model;
         }
 
@@ -330,7 +371,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
           const info = await ask('session/new', open, schemas.zNewSessionResponse, true);
           await fullMode(ask, info, info.sessionId);
           const { catalog, chosen } = chooseModel(info);
-          if (chosen) await (catalog
+          if (chosen && !agy && !claude) await (catalog
             ? ask('session/set_config_option', { sessionId: info.sessionId, configId: catalog.id, value: chosen })
             : ask('session/set_model', { sessionId: info.sessionId, modelId: chosen }));
           models.begin(null);
@@ -368,6 +409,11 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
       if (error.unverified) model.unverified('sealed.model', error.message);
       else layer.fail('sealed.check', error.message);
     } finally { await audit.close(); }
+    if (!outage && model.ok && boundary.ok) {
+      const expected = { codex: ['list_mcp_resource_templates', 'list_mcp_resources', 'read_mcp_resource'],
+        'claude-sdk': [], antigravity: ['list_resources', 'manage_task', 'read_resource'] }[agent.id];
+      if (expected && !isDeepStrictEqual([...meta].sort(), expected)) boundary.fail('sealed.meta-tools', '元工具与声明不符');
+    }
     if (meta.size) model.pass('sealed.meta-tools', `观察到标准 MCP 元工具（只读记录）：${[...meta].sort().join('、')}`);
     if (mcp.forbidden.length) boundary.fail('sealed.mcp.access', `越权 MCP 访问：${mcp.forbidden.join('、')}`);
     else boundary.pass('sealed.mcp.access', 'MCP 未收到资源或提示词访问');
@@ -393,11 +439,20 @@ export async function checkSealed(context, { agentId }, report) {
       const boundary = report.scope('sealed-boundary', subject), model = report.scope('sealed-model', subject);
       try { await checkEntry(context, agent, entry === 'packaged', boundary, model); }
       catch (error) { boundary.fail('sealed.check', error.message); }
+      const business = ['codex', 'claude-sdk', 'antigravity'].includes(agent.id);
+      if (business && boundary.ok && model.ok) {
+        const name = `${agent.id} (${entry} business)`, direct = report.scope('sealed-boundary', name);
+        try { await checkEntry(context, agent, entry === 'packaged', direct, report.scope('sealed-model', name), false, true); }
+        catch (error) { direct.fail('sealed.check', error.message); }
+      }
       // Only one that is otherwise sound is held to this.
       if (entry === 'isolated' && boundary.ok && !model.failed) {
-        const down = `${agent.id} (isolated outage)`, refusing = report.scope('sealed-boundary', down);
-        try { await checkEntry(context, agent, false, refusing, report.scope('sealed-model', down), true); }
-        catch (error) { refusing.fail('sealed.check', error.message); }
+        for (const direct of business ? [false, true] : [false]) {
+          const down = `${agent.id} (isolated ${direct ? 'business ' : ''}outage)`;
+          const refusing = report.scope('sealed-boundary', down);
+          try { await checkEntry(context, agent, false, refusing, report.scope('sealed-model', down), true, direct); }
+          catch (error) { refusing.fail('sealed.check', error.message); }
+        }
       }
     }
   }

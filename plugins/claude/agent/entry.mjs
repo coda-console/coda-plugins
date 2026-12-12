@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import { Readable, Writable } from 'node:stream';
 import { ndJsonStream } from '@agentclientprotocol/sdk';
 import { ClaudeSession } from './session.mjs';
+import { prepareEntry } from './private.mjs';
 import { agentPolicy } from './policy.mjs';
 
 // Before anything the entry does, whichever way it was started: forgetting isolated sessions is a borrowed run's too.
@@ -21,6 +22,9 @@ if (process.argv.includes('--help')) {
     await deleteSession(sessionId, { dir });
   }
 } else {
+  const borrowedDirectory = process.env.CODA_CLAUDE_FRIEND_MCP ? process.cwd() : undefined;
+  const layout = borrowedDirectory || process.env.CODA_AGENT_POLICY ? await prepareEntry(borrowedDirectory) : undefined;
+  if (layout) process.chdir(layout.cwd);
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   for (const name of ['query', 'getSessionInfo', 'renameSession']) {
     if (typeof sdk[name] !== 'function') throw new Error(`Claude SDK 缺少所需接口：${name}`);
@@ -37,7 +41,7 @@ if (process.argv.includes('--help')) {
   // What the launcher's loopback meets of the controller for each server (friend-runtime.mjs), kept as it is told, while the
   // session watches: settled once what it had met by then is told, or once it cannot be.
   const trouble = new Map();
-  const borrowed = borrowedUrl ? { directory: process.cwd(), server: { type: 'http', url: borrowedUrl }, trouble,
+  const borrowed = borrowedUrl ? { directory: borrowedDirectory, probeRoot: true, server: { type: 'http', url: borrowedUrl }, trouble,
     watchTrouble(signal) {
       const synced = Promise.withResolvers();
       (async () => {
@@ -53,7 +57,7 @@ if (process.argv.includes('--help')) {
       })().catch(() => {}).finally(synced.resolve);
       return synced.promise;
     } } : undefined;
-  const session = new ClaudeSession({ sdk, borrowed, onEnded: () => void stop(1) });
+  const session = new ClaudeSession({ sdk, layout, borrowed, onEnded: () => void stop(1) });
   session.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin))).closed.then(() => stop());
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, () => void stop());
 }

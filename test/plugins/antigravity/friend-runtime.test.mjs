@@ -78,19 +78,22 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
-test('the friend catalog keeps the CLI default and distinct levels, including an empty list', async t => {
+test('the friend catalog keeps the CLI default and distinct levels across login changes without reopening agy', async t => {
   t.mock.property(process, 'platform', 'darwin');
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-catalog-'));
   const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   const state = Promise.withResolvers();
+  let login = null, latest;
   const coda = { ...host.coda, async put(ref, body) {
     const result = await host.coda.put(ref, body);
-    if (ref.kind === runtime && body.spec.models.length) state.resolve(body.spec);
+    if (ref.kind !== runtime || !body.spec.models.length) return result;
+    latest = body.spec;
+    state.resolve(latest);
     return result;
   } };
   const probeDirs = [];
-  await activate(coda, { launch: (run, options) => start(run, {
+  await activate(coda, { recheckLogin: async () => login, launch: (run, options) => start(run, {
     ...options, executable: () => process.execPath, login: async () => fixtureToken,
     spawnAgent(_command, _args, options) {
       probeDirs.push(run.directory);
@@ -105,6 +108,16 @@ test('the friend catalog keeps the CLI default and distinct levels, including an
   assert.deepEqual(catalog.models.map(({ id, efforts }) => [id, efforts.map(effort => effort.id)]), [
     ['m', ['low', 'medium', 'high']], ['xh', ['low', 'medium', 'high', 'xhigh']], ['none', []],
   ]);
+  await new Promise(resolve => setImmediate(resolve));
+  // A resource change after logout is only a hint. The read-only login check decides.
+  await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [] } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(latest.readiness.credentials.state, 'missing');
+  login = fixtureToken;
+  await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [{}] } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(latest.readiness.credentials.state, 'ready');
+  assert.deepEqual(latest.models, catalog.models);
   assert.equal(probeDirs.length, 1);
   assert.equal(existsSync(probeDirs[0]), false);
 });
@@ -212,12 +225,11 @@ test('a project machine that also lists the background command tools has them ex
   assert.deepEqual(prompt.result._meta.eager, names);
 });
 
-test('a project machine that lists no `workspace__` tool is never ready', async t => {
+test('non-workspace root tools are not registered', async t => {
   const call = await workspaceBackend(t, ['remote_exec', 'other__read_file']);
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
-  await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),
-    { code: 'service_unavailable', message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
+  assert.deepEqual((await prompted(call, session)).result._meta.tools, []);
 });
 
 test('an opening on the v1 link holds its place while its tools are being listed: a second opening then is refused, and the first goes on', async t => {
@@ -343,19 +355,23 @@ test('the Core isolated entry is ready once the `workspace__` tools of every pag
   assert.deepEqual(prompt.result._meta.eager, [...toolNames, 'workspace__bash_output', 'workspace__bash_stop']);
 });
 
-test('the Core isolated entry is never ready when the project machine lists no `workspace__` tool', async t => {
-  const call = await coreBackend(t, ['remote_exec', 'other__read_file']);
-  await call(1, 'initialize', { protocolVersion: 1 });
-  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
-  await assert.rejects(call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] }),
-    { message: '出借端 Antigravity 的主控 MCP 工具未就绪' });
-  const { tools, call: refused } = await call.shim();
-  assert.deepEqual(tools, []);
-  assert.equal(refused.error.code, -32602);
+test('an explicitly required workspace with an empty root tool list refuses initialization before any turn', async t => {
+  const call = await coreBackend(t, []);
+  await assert.rejects(call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['workspace'] } } }),
+    { rpcCode: -32603, failure: { code: 'service_unavailable', effects: 'none' } });
+  await assert.rejects(call(2, 'session/prompt', { prompt: [{ type: 'text', text: 'hi' }] }), /尚未初始化/);
+});
+
+test('a failed workspace discovery refuses initialization before any turn', async t => {
+  const before = process.env.CODA_MCP_RETRY_BUDGET_MS;
+  process.env.CODA_MCP_RETRY_BUDGET_MS = '200';
+  t.after(() => { if (before === undefined) delete process.env.CODA_MCP_RETRY_BUDGET_MS; else process.env.CODA_MCP_RETRY_BUDGET_MS = before; });
+  const call = await coreBackend(t, [], { mcp: () => unavailable(503) });
+  await assert.rejects(call(1, 'initialize', { protocolVersion: 1 }), error => error.failure?.code === 'service_unavailable');
 });
 
 const mcpAnswer = (message, result) => ({ status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) });
-const codaOffered = { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } };
+const codaOffered = { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['workspace', 'coda'] } } };
 const codaTools = { tools: [{ name: 'workflow_task', inputSchema: { type: 'object' } }] };
 
 test('a `coda` tool list that fails once is asked again, and the first turn calls `coda`', async t => {
@@ -457,7 +473,22 @@ const unavailable = status => ({ status, headers: {}, body: '' });
 const hang = signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
 const prompted = (call, session) => call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
 const offered = ['coda', 'docs'];
-const named = { protocolVersion: 1, _meta: { coda: { friendMcpNames: offered } } };
+const named = { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['workspace', ...offered] } } };
+
+test('business-only initialize and the first tool call never contact the workspace root', async t => {
+  const coda = source('coda', ['workflow_task']);
+  let roots = 0;
+  const call = await coreBackend(t, toolNames, { mcp: (...args) => {
+    if (args[0] === 'coda') return coda(...args);
+    roots++;
+    return unavailable(404);
+  } });
+  await call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } });
+  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
+  const prompt = await prompted(call, session);
+  assert.deepEqual(prompt.result._meta.coda.result.content, [{ type: 'text', text: 'CODA_workflow_task' }]);
+  assert.equal(roots, 0);
+});
 
 for (const slow of offered) test(`the first turn waits for the \`${slow}\` tool list agy asks later than the others, and never overtakes it`, async t => {
   const faults = (name, tools) => source(name, tools, async (method, count) => {
@@ -654,16 +685,11 @@ test('a client that uses the request id of a failed opening again has it answere
   assert.equal((await prompted(call, session)).error, undefined);
 });
 
-for (const core of [true, false]) test(`a session whose services have no tool to list is opened without waiting for agy to list anything, and a turn still needs the workspace tools: ${core ? 'a not_accepted unavailability in the Core entry' : 'a service_unavailable error on the v1 link'}`, async t => {
-  // The stand-in of the terminal error tests starts no MCP shim: nothing is ever listed.
-  const call = await coreBackend(t, ['remote_exec', 'other__read_file'], { core, agent: 'friend-turn-agent.mjs', readyMs: 300 });
+for (const core of [true, false]) test(`an explicitly empty tool set permits a turn (core=${core})`, async t => {
+  const call = await coreBackend(t, [], { core, agent: 'friend-turn-agent.mjs', readyMs: 300 });
   await call(1, 'initialize', { protocolVersion: 1 });
   const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
-  assert.equal(session.error, undefined);
-  await assert.rejects(prompted(call, session), core
-    ? error => error.rpcCode === -32603 && error.message === '出借端 Antigravity 的主控 MCP 工具未就绪'
-      && JSON.stringify(error.failure) === JSON.stringify({ _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } })
-    : error => error.failure.code === 'service_unavailable' && error.failure.effects === 'none' && error.message === '出借端 Antigravity 的主控 MCP 工具未就绪');
+  assert.equal((await prompted(call, session)).result.stopReason, 'end_turn');
 });
 
 test('a named source whose tool list agy never gets leaves the v1 friend session refused with a service_unavailable error', async t => {
@@ -952,7 +978,7 @@ test('the actual restricted agy discovers controller tools, rejects built-ins, a
       }
       assert.fail(`agy closed during ${method}`);
     }
-    await call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } });
+    await call(1, 'initialize', codaOffered);
     const config = await call(2, resume ? 'session/resume' : 'session/new', { sessionId: resume, cwd: '/no-project', mcpServers: [] });
     const sessionId = resume ?? config.sessionId;
     assert.ok(sessionId);

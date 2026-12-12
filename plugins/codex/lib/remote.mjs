@@ -13,13 +13,14 @@ const slot = entry => `${entry.owner}\n${entry.id}`;
 const CONTROL = ['accountId', 'kind', 'retryAfterMs', 'resetAt', 'model'];
 
 export class CodexRemote {
-  constructor(coda, { host = '', timeoutMs = TIMEOUT_MS } = {}) {
-    this.coda = coda; this.host = host; this.timeoutMs = timeoutMs;
+  constructor(coda, { host = '', timeoutMs = TIMEOUT_MS, changed } = {}) {
+    this.coda = coda; this.host = host; this.timeoutMs = timeoutMs; this.changed = changed;
     this.entries = new Map(); this.watcher = null;
   }
   async start() {
     this.watcher = await this.coda.watch(KIND, ({ type, entry }) => {
       if (type === 'DELETED') this.entries.delete(slot(entry)); else this.entries.set(slot(entry), entry);
+      if (!entry.local) this.changed?.();
     });
     for (const entry of await this.coda.list(KIND)) this.entries.set(slot(entry), entry);
   }
@@ -59,6 +60,10 @@ export class CodexRemote {
     if (fault) throw fault;
     if (response.status >= 500) throw this.unreachable(target, { code: `HTTP ${response.status}` });
     throw said(`Codex 托管机拒绝了请求（${value?.error?.code ?? `HTTP ${response.status}`}）：两台机器的 Codex 插件版本可能对不上`);
+  }
+  async credentialState() {
+    const { state } = await this.#ask({ op: 'credentialState' });
+    return state === 'ready' || state === 'missing' ? state : 'error';
   }
   async selected() {
     const value = await this.#ask({ op: 'selected' });

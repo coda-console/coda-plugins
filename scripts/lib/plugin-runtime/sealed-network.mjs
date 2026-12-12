@@ -11,10 +11,13 @@ export async function seatbeltAudit(processes) {
   const marker = 'coda-sealed-' + randomUUID();
   // Mark only our network denials, including calls in native descendants. Use the
   // live kernel log because these Sandbox events need not be persisted by logd.
+  // Keep all outbound traffic denied. Only mark IP destinations: on macOS
+  // agy also attempts addressless system sockets, which are not IP connections.
   const profile = `(version 1)
 (debug deny)
 (allow default)
-(deny network-outbound (with message "${marker}"))
+(deny network-outbound)
+(deny network-outbound (remote ip "*:*") (with message "${marker}"))
 (allow network-outbound (remote ip "localhost:*") (remote unix-socket))`;
   const stream = processes.spawn('/usr/bin/log', ['stream', '--style', 'ndjson', '--predicate',
     `(process == "kernel" OR process == "logger") AND eventMessage CONTAINS "${marker}"`], { stdio: ['ignore', 'pipe', 'pipe'] });

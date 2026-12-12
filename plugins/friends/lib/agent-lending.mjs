@@ -1,3 +1,4 @@
+import { runtimeMetadata } from './runtime-metadata.mjs';
 // Agent 授权保存在资源持有机。入口机用空间摘要发现路线，用宿主委托交付已认证的好友请求。
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -184,7 +185,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
         legacy.push({ grant: row.id, spec: { ...spec, ...(isolatedRuntime ? { isolatedRuntime } : {}) } });
       }
       if (row.subject) agents.push({ grant: row.id, agent: row.agent, label: row.label,
-        spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer } : {}),
+        spec: { ...spec, ...(offer && (delegated || subject.kind === 'machine') ? { isolatedRuntime: offer, ...runtimeMetadata(provider.spec) } : {}),
           ...(delegated ? { delegatedRuntime: true } : {}), ...(metered(row) || codex ? { isolatedOnly: true } : {}), ...(quotaShared(row) ? { shareQuota: true } : {}),
           ...(row.kind === 'packet' ? { grantKind: 'packet', packetExpiresAt: row.packet.expiresAt } : {}), ...lineage } });
     }
@@ -203,7 +204,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
           spec: { ...record.spec, friendMcp: true, isolatedOnly: true, delegatedRuntime: true, ...(offer.shareQuota ? { shareQuota: true } : {}),
             ...(offer.grantKind === 'packet' ? { grantKind: 'packet', packetExpiresAt: offer.expiresAt } : {}),
             lender, ...(isNodeTag(bridge.status.nodeTag) ? { lineage: [bridge.status.nodeTag] } : lineage),
-            isolatedRuntime: { v: 1, target: provider.id, ...runtimeSpec(provider, record) } } });
+            ...runtimeMetadata(provider.spec), isolatedRuntime: { v: 1, target: provider.id, ...runtimeSpec(provider, record) } } });
       }
     }
     if (subject.kind === 'machine') await publishCatalog(KIND_AGENTS, agentsId(subject.key), machine, legacy.length
@@ -1125,6 +1126,18 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       }, { scope: 'available' });
       if (stopped) return void watchBridge?.dispose?.();
       handles.push(watchBridge);
+      // A holder may refresh its runtime without changing its native Agent or bridge.
+      let seeding = true;
+      const watchRuntime = await coda.watch(RUNTIME, event => {
+        if (seeding && event.type === 'ADDED') return;
+        if (event.entry?.local) return grantRows().then(syncGrantees, onError);
+        identity().then(({ roots }) => {
+          for (const key of roots) syncCatalog({ kind: 'rootAuthor', key });
+        }).catch(onError);
+      }, { scope: 'available' });
+      seeding = false;
+      if (stopped) return void watchRuntime?.dispose?.();
+      handles.push(watchRuntime);
       await watchAgents();
       if (stopped) return;
       timer = timers.setInterval(() => { tick().catch(onError); }, pollMs);

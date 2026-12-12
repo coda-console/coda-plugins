@@ -218,6 +218,8 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把 Agent 借给好友
 
+0.34.2 把运行时能力和就绪状态作为 v2 签名目录的可选字段，与 `isolatedRuntime` 同级。持有机更新状态会触发目录同步。借入网关独立校验两项，忽略格式错误的字段，保留合法目标。有效变更更新目录版本，多跳转借沿用上游信息。旧端省略字段时，借用和转借仍可使用。
+
 需要 Coda API Level 57。好友详情「我授给 TA」的「借给 TA 的 Agent」一组列出已借出的，「授予…」的资源选择器列出本机和同空间可出借的 Claude SDK 与 Antigravity，按原生资源记录 UUID 选择。每条记录须有提供插件发布的隔离运行时绑定。Antigravity 出借机须运行 macOS 或 Linux。模型登录凭据留在资源持有机。
 
 - **授出与管理**。Friends 0.30.0 起，新授权只授给已认证的好友根身份（`rootAuthor`），不再支持按单台好友机器新建；对方尚未完成身份认证时选择器里的 Agent 写明暂无法借出、不可选。选择器按持有机分组，每个可出借 Agent 只出现一次，副标题写「出借机：<机器名>」。Friends 0.32.0 起普通授权只填展示名，不再设置轮次时间窗与上限；已有授权的轮次额度原样保留并在列表里只读显示，在行尾可改展示名或撤销（改名不发 `quota`、`shareQuota`，不会清掉历史额度）。资源持有机保存授权和参与者绑定，使用稳定的授权 UUID 和资源 UUID 定位。空间目录只同步发现用的摘要，详情与写入由持有机处理。
@@ -264,6 +266,8 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权号。有隔离运行时的 Agent 可直接在选择器里新开借用会话。旧壳会话的历史仍可在项目机查看，快捷预设需重新选择真实 Agent。
 
 借用端从已核验的好友定向目录发现目标，经 `coda/agent-runtime-gateway@1` 转发隔离运行时。较早的机器授权目录照读。Friends 0.27.6 将隔离运行时的转发交给 Core，需要 Core 60 或更高版本。升级过的出借 Agent 提供这些档位时，选择器按模型显示。好友桥仍可接收发给出借方的旧版好友请求，借用端自身使用隔离运行时。Friends 0.32.1 起，网关首份目录算好并写进网关记录之前，`catalog` 与 `route` 一样对已认证的 Core 查询答 `service_unavailable`（非法调用仍是 `forbidden`），不把还没算好的空表当成目录；算好后确实没有目标才答空表。
+
+好友网关分别校验目录中的可选字段 `capabilities` 和 `readiness`。`capabilities.residualMetaTools` 最多可列 32 项。超过上限时，网关省略整个 `capabilities`，仍保留有效的 `readiness`。
 
 通过同空间另一台机器出借时，入口 Core 需要包含好友委托修复（[Coda #3275](https://github.com/coda-console/coda/pull/3275)）。授权列表中，Core 托管的借用显示授权的可用、撤销或清理状态。由旧好友桥转发的借用还可显示「使用中」。
 

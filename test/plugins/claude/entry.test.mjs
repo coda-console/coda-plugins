@@ -69,9 +69,9 @@ test('borrowed Claude uses only the trusted workspace MCP and denies native tool
   const server = { type: 'http', url: 'http://127.0.0.1:9/internal' };
   const c = await setup(t, { borrowed: { directory, server }, env: { CODA_TOKEN: 'fixture', CLAUDE_CODE_SHELL: '/wrong' } });
   await c.open({ cwd: '/not-on-this-machine', mcpServers: [{ name: 'borrower', command: '/untrusted' }], additionalDirectories: ['/untrusted'],
-    _meta: { coda: { friendMcpNames: ['coda'] } } });
+    _meta: { coda: { friendMcpNames: ['workspace', 'coda'] } } });
   const options = c.query.options;
-  assert.equal(options.cwd, await import('node:fs/promises').then(fs => fs.realpath(directory)));
+  assert.equal(options.cwd, await import('node:fs/promises').then(fs => fs.realpath(join(directory, 'claude-private/workspace'))));
   assert.deepEqual(options.tools, []);
   assert.deepEqual(options.settingSources, []);
   assert.equal(options.env.CODA_TOKEN, undefined);

@@ -94,6 +94,7 @@ export async function prepare(run, { kind, token, mcpServers = {} }) {
   const scratch = run.scratch = await mkdtemp(join(directory, 'process-'));
   const preset = run.preset = 'coda-' + kind;
   const [description, instructions] = presets[kind];
+  const prompt = kind === 'friend' && !mcpServers.workspace ? 'Use only the MCP tools granted by Coda.' : instructions;
   const agents = await privateDirectory(join(config, 'agents'));
   const agent = await privateDirectory(join(agents, preset));
   // Use rename so existing file permissions and links cannot affect these writes.
@@ -103,7 +104,7 @@ export async function prepare(run, { kind, token, mcpServers = {} }) {
     await rename(staged, target);
   };
   await install(join(agent, 'agent.md'), ['---', `name: ${preset}`, `description: ${description}`,
-    'mainAgent: true', 'subagent: false', 'inheritCustomizations: false', 'inheritMcp: true', 'tools: []', '---', instructions].join('\n'));
+    'mainAgent: true', 'subagent: false', 'inheritCustomizations: false', 'inheritMcp: true', 'tools: []', '---', prompt].join('\n'));
   await install(mcpFile, JSON.stringify({ mcpServers }));
   await install(tokenFile, token);
   await install(join(data, 'settings.json'), JSON.stringify({ disableTelemetry: true }));
