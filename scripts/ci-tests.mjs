@@ -11,6 +11,8 @@ export function testGroups() {
     if (file.startsWith('test/plugins/composer/develop')) return 'develop';
     if (file.startsWith('test/plugins/composer/') || file.startsWith('test/plugins/review/')) return 'delivery';
     if (/^test\/plugins\/(antigravity|claude|codex)\//.test(file)) return 'agents';
+    // ci.yml 只在这一组里装 plugins/pi 的开发依赖（Pi 程序），跑 Pi 兼容检查。
+    if (file.startsWith('test/plugins/pi/')) return 'pi';
     return 'other';
   });
 }

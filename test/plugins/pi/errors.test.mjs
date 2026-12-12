@@ -1,0 +1,163 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { classifyPiFailure, isPiAuthError, getBase64DecodedSize } from "../../../plugins/pi/agent/errors.mjs";
+
+test("classifyPiFailure table cases", () => {
+  const cases = [
+    // Existing cases
+    { input: "529 overloaded", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "503 Service Unavailable", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "fetch failed", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "terminated", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "429 Too Many Requests", expected: null },
+    { input: "rate limit exceeded", expected: null },
+    { input: "insufficient_quota", expected: { kind: "quota_exhausted" } },
+    { input: "Your credit balance is too low to access the Anthropic API", expected: { kind: "quota_exhausted" } },
+    { input: "403 You've reached your 5-hour usage limit.", expected: { kind: "quota_exhausted" } },
+    { input: "401 Unauthorized", expected: null },
+    { input: "prompt is too long: 250000 tokens > 200000 maximum", expected: null },
+    { input: "429 quota exceeded", expected: { kind: "quota_exhausted" } },
+    { input: "Bad request", expected: null },
+
+    // Negative cases
+    { input: "Invalid billing address", expected: null },
+    { input: "max_tokens must be <= 500", expected: null },
+    { input: "port 5002 in use", expected: null },
+    { input: "config parse timeout", expected: null },
+    { input: "Process terminated by user", expected: null },
+    { input: "400 invalid_request_error: messages: field required", expected: null },
+    { input: "422 validation failed", expected: null },
+    { input: "Error: Invalid server error code in config", expected: null },
+
+    // Positive cases
+    { input: "timeout", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "Request timeout", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "The operation timed out", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "HTTP 503 from upstream", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "Error: 502 Bad Gateway", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "Anthropic stream ended before message_stop", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "stream ended before a terminal response event", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "ETIMEDOUT", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "stream terminated", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "billing_hard_limit_reached", expected: { kind: "quota_exhausted" } },
+
+    // Round 3 & 4 additional cases
+    { input: "Provider finish_reason: network_error", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "Provider stopped with: error (server error)", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "internal_error", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "Internal error", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "request timed out", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "HTTP/2 request did not get a response", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "WebSocket connect timeout", expected: { kind: "service_unavailable", input: "accepted" } },
+    { input: "429 monthly usage limit reached", expected: { kind: "quota_exhausted" } },
+  ];
+
+  for (const { input, expected } of cases) {
+    assert.deepEqual(classifyPiFailure(input), expected, `Failed on input: ${input}`);
+  }
+});
+
+test("classifyPiFailure non-string or empty input", () => {
+  assert.equal(classifyPiFailure(""), null);
+  assert.equal(classifyPiFailure("   "), null);
+  assert.equal(classifyPiFailure(null), null);
+  assert.equal(classifyPiFailure(undefined), null);
+  assert.equal(classifyPiFailure(123), null);
+});
+
+test("isPiAuthError matcher cases", () => {
+  // Positive cases matching exact Pi preflight messages
+  assert.equal(
+    isPiAuthError(
+      "No API key found for anthropic.\n\nUse /login to log into a provider via OAuth or API key. See:\n  providers.md"
+    ),
+    true
+  );
+  assert.equal(
+    isPiAuthError(
+      "No model selected.\n\nUse /login to log into a provider via OAuth or API key.\n\nThen use /model to select a model."
+    ),
+    true
+  );
+  assert.equal(
+    isPiAuthError(
+      'Authentication failed for "anthropic". Credentials may have expired or network is unavailable. Run \'/login anthropic\' to re-authenticate.'
+    ),
+    true
+  );
+
+  // Negative cases: generic auth / business auth / extension auth
+  assert.equal(isPiAuthError("No API key found for Slack"), false);
+  assert.equal(isPiAuthError("not logged in to Slack"), false);
+  assert.equal(isPiAuthError("Authentication failed to load extension registry"), false);
+  assert.equal(isPiAuthError("No API key in database"), false);
+  assert.equal(isPiAuthError("Process terminated by user"), false);
+  assert.equal(isPiAuthError("401 Unauthorized"), false);
+  assert.equal(isPiAuthError(""), false);
+  assert.equal(isPiAuthError(null), false);
+  assert.equal(isPiAuthError(undefined), false);
+});
+
+test("getBase64DecodedSize 50 MiB limit cases", () => {
+  const exact50MiB = Buffer.alloc(50 * 1024 * 1024).toString("base64");
+  const over50MiB = Buffer.alloc(50 * 1024 * 1024 + 1).toString("base64");
+  assert.equal(getBase64DecodedSize(exact50MiB), 50 * 1024 * 1024);
+  assert.equal(getBase64DecodedSize(over50MiB), 50 * 1024 * 1024 + 1);
+  assert.equal(getBase64DecodedSize(exact50MiB) <= 50 * 1024 * 1024, true);
+  assert.equal(getBase64DecodedSize(over50MiB) > 50 * 1024 * 1024, true);
+});
+
+test("Z.ai usage-limit code 1308 is quota exhaustion, while short-lived 429 throttling stays a plain error", () => {
+  const quota = { kind: "quota_exhausted" };
+  const cases = [
+    // The localized body has none of the English quota wording; only the code identifies it.
+    { input: '429 {"error":{"code":"1308","message":"已达到 5 小时的使用上限。您的限额将在 2026-11-05 21:00:00 重置"}}', expected: quota },
+    { input: '429 {"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-11-05 21:00:00"}}', expected: quota },
+    { input: '429 {"error":{"code":1308,"message":"x"}}', expected: quota },
+    { input: '429 {\\"error\\":{\\"code\\":\\"1308\\"}}', expected: quota },
+    { input: 'Error: 429 {"error": {"code" : "1308"}}', expected: quota },
+    // Z.ai's concurrency/rate codes and other 429s are still not retried and not reported as quota.
+    { input: '429 {"error":{"code":"1302","message":"您的账户已达到速率限制，请您控制请求频率"}}', expected: null },
+    { input: '429 {"error":{"code":"1305","message":"该模型当前访问量过大"}}', expected: null },
+    { input: '429 {"error":{"code":"13080","message":"x"}}', expected: null },
+    { input: '429 {"error":{"code":"21308","message":"x"}}', expected: null },
+    { input: "request id 1308 failed with 429 Too Many Requests", expected: null },
+    { input: "429 rate limit exceeded, retry in 2s", expected: null },
+    { input: "429 Too Many Requests", expected: null },
+  ];
+  for (const { input, expected } of cases) {
+    assert.deepEqual(classifyPiFailure(input), expected, `Failed on input: ${input}`);
+  }
+});
+
+test("Z.ai 1308 must be a whole code token, and a bare 400/422 carrying it is a request error", () => {
+  const quota = { kind: "quota_exhausted" };
+  const cases = [
+    // The code must not run on into more digits, letters, underscores or a decimal part.
+    { input: '429 {"error":{"code":"1308.0","message":"x"}}', expected: null },
+    { input: '429 {"error":{"code":"1308abc","message":"x"}}', expected: null },
+    { input: '429 {"error":{"code":"1308_x","message":"x"}}', expected: null },
+    { input: "429 code=13080", expected: null },
+    { input: "code=1308.0", expected: null },
+    { input: "code=1308x", expected: null },
+    // 429 keeps it quota, plain or escaped; so does a body with no status at all.
+    { input: '429 {"error":{"code":"1308","message":"x"}}', expected: quota },
+    { input: '429 {\\"error\\":{\\"code\\":\\"1308\\"}}', expected: quota },
+    { input: '{"error":{"code":"1308"}}', expected: quota },
+    { input: "code=1308", expected: quota },
+    // A 400/422 without 429 is validation, not quota; with 429 as well, 429 wins.
+    { input: '400 {"error":{"code":"1308","message":"x"}}', expected: null },
+    { input: '422 {"error":{"code":"1308","message":"x"}}', expected: null },
+    { input: '400 Bad Request {"error":{"code":"1308"}}', expected: null },
+    { input: '400 then 429 {"error":{"code":"1308"}}', expected: quota },
+    // Plain 429 throttling is still an ordinary error.
+    { input: "429 Too Many Requests", expected: null },
+    { input: '429 {"error":{"code":"1302","message":"x"}}', expected: null },
+    // The other quota rules keep their order ahead of the validation exclusion.
+    { input: "400 insufficient_quota", expected: quota },
+    { input: "400 {\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour\"}}", expected: quota },
+  ];
+  for (const { input, expected } of cases) {
+    assert.deepEqual(classifyPiFailure(input), expected, `Failed on input: ${input}`);
+  }
+});

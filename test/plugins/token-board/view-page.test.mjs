@@ -58,7 +58,7 @@ test('第一屏等 watch 给完才画：之前没有数字也没有「读取中�
   host.release();
   await flush();
   const text = page.text();
-  assert.ok(text.includes('我 · Mac、rig') && text.includes('1.30K') && text.includes('好友榜'));
+  assert.ok(text.includes('本机明细 · Mac、rig') && text.includes('1.30K') && text.includes('好友榜'));
   assert.ok(!text.includes('读取中') && !text.includes('不完整'));
   assert.deepEqual(host.log.messages, []);
 });
@@ -98,7 +98,7 @@ test('没分享的好友不进排名，只写一行；没有好友（没装好�
   assert.ok(!page.text().includes('没有分享'), '不再有分享开关，不写「没有分享」');
   const alone = await open(t, [stateOf(X), ...usageOf(X, { author: null, sourceId: 'x', buckets: mac })]);
   assert.ok(alone.page.text().includes('还没有好友。加了好友就能在这里比一比。') && !alone.page.text().includes('开着分享'));
-  assert.equal(alone.page.all(n => n.attrs?.class?.startsWith('row')).length, 0);
+  assert.deepEqual(texts(alone.page, 'truncate'), ['opus']);
   assert.ok(!alone.page.text().includes('没有分享的好友'));
 });
 
@@ -158,20 +158,20 @@ test('「添加好友」：好友榜标题右边一个，点了打开好友页�
 // 一台、一个型号 `opus`、整 100 万 Token：价格（每百万 Token 美元）就是金额。
 const costLine = async (t, price) => {
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 1_000_000)] }), pricesOf(X, { opus: [price, 0, 0, 0] })], { priced: false });
-  return { page, sub: texts(page, 'sub')[0], row: heads(page)[0].children[0].textContent };
+  return { page, sub: texts(page, 'sub')[0], row: texts(page, 's num')[0] };
 };
 
 test('金额格式：≥ $1000 整数加千分位，≥ $100 整数，≥ $0.01 两位小数，不足 $0.01 写 <$0.01，0 写 $0', async t => {
   for (const [price, shown] of [[1445.4, '$1,445'], [1000, '$1,000'], [999.4, '$999'], [123.6, '$124'], [100, '$100'], [99.994, '$99.99'], [1.234, '$1.23'], [0.0123, '$0.01'], [0.004, '<$0.01'], [0, '$0']]) {
     const { sub, row } = await costLine(t, price);
     assert.equal(sub, `≈ ${shown} 按 API 价 · 1 个回合`, String(price));
-    assert.equal(row, `opus1.00M · ${shown}`, String(price));
+    assert.equal(row, `≈ ${shown} · 1 回合`, String(price));
   }
 });
 
 test('各处金额：「我」副行、好友榜副行（Token 仍是主数字）、型号行金额加粗；价格记录各台合成，litellm 的压过内置的', async t => {
   const { page } = await open(t, [...friendsOf(), pricesOf(X, { opus: [1000, 0, 0, 0] }, { source: 'builtin', fetchedAt: null }), pricesOf(Y, { opus: [2000, 0, 0, 0] })], { priced: false });
-  assert.deepEqual(texts(page, 'sub'), ['≈ $2.60 按 API 价 · 2 个回合']);
+  assert.deepEqual(texts(page, 'sub'), ['≈ $2.70 按 API 价 · 3 个回合']);
   const rows = page.all(n => n.attrs?.class?.startsWith('row'));
   assert.deepEqual(rows.map(r => page.all(n => n.attrs?.class === 's num', r)[0].textContent), ['≈ $2.60 · 2 回合', '≈ $0.10 · 1 回合']);
   assert.deepEqual(rows.map(r => page.all(n => n.attrs?.class === 'amt num', r)[0].textContent), ['1.30K', '50']);
@@ -183,12 +183,15 @@ test('各处金额：「我」副行、好友榜副行（Token 仍是主数字�
 test('型号查不到价：型号行金额写「未计价」，展开的事实与各行也写「未计价」，不写 $0；已计价的型号不受影响', async t => {
   const rows = [row({ asked: 'ghost', input: 400, turns: 1, reportedTurns: 1 }), row({ asked: 'opus', input: 600, turns: 1, reportedTurns: 1 })];
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows })]);
-  assert.deepEqual(heads(page).map(head => head.children[0].textContent), ['opus600 · $0.60', 'ghost400 · 未计价']);
-  headOf(page, 'ghost').fire('click');
-  headOf(page, 'opus').fire('click');
-  assert.deepEqual(facts(page), ['≈ $0.60 · 1 回合 · 占 60.0%', '未计价 · 1 回合 · 占 40.0%']);
-  assert.deepEqual(page.all(n => n.attrs?.class === 'sect').map(n => n.children[1].children.map(r => r.textContent)), [['codex600 · ≈ $0.60 · 1 回合'], ['codex400 · 未计价 · 1 回合']]);
+  assert.deepEqual(texts(page, 's num'), ['≈ $0.60 · 1 回合', '未计价 · 1 回合']);
+  drill(page, 'ghost');
+  assert.deepEqual(facts(page), ['未计价 · 1 回合 · 占 40.0%']);
+  assert.deepEqual(sections(page).Agent, ['codex400 · 未计价 · 1 回合']);
+  crumbs(page).at(-1).click();
   assert.deepEqual(texts(page, 'sub'), ['≈ $0.60 按 API 价 · 2 个回合']);
+  drill(page, 'opus');
+  assert.deepEqual(facts(page), ['≈ $0.60 · 1 回合 · 占 60.0%']);
+  assert.deepEqual(sections(page).Agent, ['codex600 · ≈ $0.60 · 1 回合']);
 });
 
 test('好友榜副行：有未计价 Token 写「≈ $x · n 未计价 · n 回合」，全部未计价金额位置写「未计价」，全部计价照旧；「我」那一行一样', async t => {
@@ -214,7 +217,7 @@ test('有未计价的 Token：「我」卡片底部一行灰字写数量和最�
 
 test('记录变化只重画一次（合到一帧），展开的状态保留；删除的记录从页面上去掉', async t => {
   const { page, log } = await open(t, friendsOf());
-  page.all(n => n.tag === 'button' && n.attrs.class === undefined && n.attrs['aria-expanded'] !== undefined)[0].fire('click');
+  rowButton(page, 0).click();
   assert.ok(page.all(n => n.attrs?.class === 'detail').length === 1);
   const before = page.root.children[0];
   const [first, second] = friendsOf();
@@ -234,6 +237,9 @@ const heads = page => page.all(n => n.tag === 'button' && n.attrs.class === 'bar
 const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 };
 const row = over => ({ start: DAY + 1000, person: '', agent: 'codex', service: null, asked: 'gpt-5', served: null, ...zero, ...over });
 const service = 'coda://openai-responses/11111111-2222-3333-4444-555555555555';
+const crumbs = page => page.all(n => n.attrs.class === 'crumb');
+const chips = page => page.all(n => n.attrs.class === 'chips')[0].children;
+const drill = (page, label) => page.all(n => n.attrs.class === 'drill').find(n => page.all(c => c.attrs.class === 'truncate', n)[0].textContent === label).click();
 
 test('型号：先显示前 5 个，「展开全部 N 个型号」看全部；所有型号行都能展开，展开后列请求来源（直连与服务接口分开标）', async t => {
   const many = Array.from({ length: 7 }, (_, i) => row({ asked: `plain-${i}`, input: 10 + i }));
@@ -244,14 +250,13 @@ test('型号：先显示前 5 个，「展开全部 N 个型号」看全部；�
   page.button('展开全部 8 个型号').fire('click');
   assert.equal(names().length, 8);
   assert.equal(page.button('展开全部 8 个型号'), undefined);
-  assert.equal(heads(page).length, 8, '每个型号行都是展开按钮');
-  assert.ok(heads(page).every(head => head.attrs['aria-expanded'] === 'false' && head.children[0].children.some(c => c.attrs?.class === 'chev')));
+  assert.equal(texts(page, 'chev').length, 8);
   assert.ok(!page.text().includes('openai-responses'));
-  heads(page)[0].fire('click');
-  assert.equal(heads(page)[0].attrs['aria-expanded'], 'true');
+  drill(page, 'gpt-5-2025');
+  assert.match(crumbs(page).at(-1).textContent, /模型: gpt-5-2025/);
   assert.deepEqual(sections(page)['请求来源'], ['gpt-5openai-responses9.00K · ≈ $9.00 · 2 回合', 'gpt-5-latest直连1.00K · ≈ $1.00 · 0 回合']);
   assert.ok(!page.text().includes('11111111'));
-  heads(page)[0].fire('click');
+  crumbs(page).at(-1).click();
   assert.equal(page.all(n => n.attrs.class === 'mdetail').length, 0);
 });
 
@@ -263,7 +268,7 @@ test('展开：回合、占比、缓存命中、四项明细（四色条与四�
   const rows = [row({ ...opus, agent: 'claude', input: 100, output: 50, cacheRead: 800, cacheWrite: 50, turns: 3, reportedTurns: 3 }), row({ ...opus, agent: 'sub', input: 40, turns: 1, reportedTurns: 1 }), row({ ...opus, agent: '_', input: 10 }),
     row({ agent: 'claude', asked: 'tiny', served: 'tiny', input: 1 }), row({ agent: 'claude', asked: 'big', served: 'big', input: 99_000 })];
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows })]);
-  headOf(page, 'opus-5').fire('click');
+  drill(page, 'opus-5');
   assert.deepEqual(facts(page), ['≈ $1.05 · 4 回合 · 占 1.0% · 缓存命中 80.0%']);
   const detail = page.all(n => n.attrs.class === 'mdetail')[0];
   assert.deepEqual(detail.children[1].children.map(span => span.attrs.class), ['c-input', 'c-output', 'c-cacheRead', 'c-cacheWrite'], '模型自己的四色堆叠条');
@@ -271,16 +276,17 @@ test('展开：回合、占比、缓存命中、四项明细（四色条与四�
   assert.deepEqual(detail.children[2].children.map(c => c.textContent), ['输入150', '输出50', '缓存读800', '缓存写50']);
   assert.deepEqual(sections(page)['Agent'], ['claude1.00K · ≈ $1.00 · 3 回合', 'sub40 · ≈ $0.04 · 1 回合'], '兜底占位符 _ 不列');
   assert.ok(!('请求来源' in sections(page)) && !('设备' in sections(page)), '单一直连、单机：不列请求来源与设备');
-  headOf(page, 'tiny').fire('click');
-  assert.deepEqual(facts(page), ['≈ $1.05 · 4 回合 · 占 1.0% · 缓存命中 80.0%', '≈ <$0.01 · 0 回合 · 占 <0.1%']);
+  crumbs(page).at(-1).click();
+  page.button('按模型').click();
+  drill(page, 'tiny');
+  assert.deepEqual(facts(page), ['≈ <$0.01 · 0 回合 · 占 <0.1%']);
 });
 
 test('Claude 官方直连：served-only 与请求行（含恢复首轮的少量 Token）合成一项，展开不列重复同名的请求来源', async t => {
   const rows = [row({ asked: null, served: 'claude-opus-5-5', agent: 'claude', input: 900, cacheRead: 100 }), row({ asked: 'claude-opus-5-5', agent: 'claude', turns: 149, reportedTurns: 149 }), row({ asked: 'claude-opus-5-5', agent: 'claude', input: 3, turns: 1, reportedTurns: 1 })];
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows })]);
-  assert.equal(heads(page).length, 1);
-  assert.equal(heads(page)[0].children[0].children[0].textContent, 'Opus 5.5', '型号行写短名');
-  heads(page)[0].fire('click');
+  assert.deepEqual(texts(page, 'truncate'), ['Opus 5.5']);
+  drill(page, 'Opus 5.5');
   assert.deepEqual(texts(page, 'mid secondary selectable'), ['claude-opus-5-5'], '展开后写完整型号名');
   assert.deepEqual(facts(page), ['≈ $1.00 · 150 回合 · 占 100.0% · 缓存命中 10.0%']);
   assert.deepEqual(Object.keys(sections(page)), ['Agent']);
@@ -295,7 +301,7 @@ test('「我」多台设备共用一个型号才列设备小节，好友榜展�
   assert.deepEqual(sections(page)['设备'], ['Mac1.00K · ≈ $1.00 · 1 回合', 'rig300 · ≈ $0.30 · 1 回合']);
   headOf(page, 'solo', mineList).fire('click');
   assert.equal(page.all(n => n.attrs.class === 'sect' && n.children[0].textContent === '设备').length, 1, '只有一台有用量的型号不列设备');
-  page.all(n => n.tag === 'button' && n.attrs.class === undefined && n.attrs['aria-expanded'] !== undefined)[1].fire('click');
+  rowButton(page, 1).click();
   headOf(page, 'opus', page.all(n => n.attrs.class === 'detail')[0]).fire('click');
   const friend = page.all(n => n.attrs.class === 'detail')[0];
   const detail = page.all(n => n.attrs.class === 'mdetail', friend)[0];
@@ -307,7 +313,7 @@ test('「我」多台设备共用一个型号才列设备小节，好友榜展�
 test('多个请求来源：直连与服务接口同列，无服务的项标「直连」，不同别名分开列', async t => {
   const rows = [row({ asked: null, served: 'claude-opus-5-5', agent: 'claude', input: 900 }), row({ asked: 'claude-opus-5-5', service, served: 'claude-opus-5-5', agent: 'claude', input: 50 }), row({ asked: 'opus', served: 'claude-opus-5-5', agent: 'claude', input: 5, turns: 1, reportedTurns: 1 })];
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows })]);
-  heads(page)[0].fire('click');
+  rowButton(page, 0).click();
   assert.deepEqual(sections(page)['请求来源'], ['claude-opus-5-5直连900 · ≈ $0.90 · 0 回合', 'claude-opus-5-5openai-responses50 · ≈ $0.05 · 0 回合', 'opus直连5 · ≈ <$0.01 · 1 回合']);
 });
 
@@ -316,8 +322,8 @@ test('外来文字只经文本渲染：只带服务的行显示接口种类名�
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: local })]);
   const names = page.all(n => n.tag === 'span' && n.attrs.class === 'truncate').map(n => n.textContent);
   assert.ok(names.includes('openai-responses') && names.includes('gpt -5'), names.join('|'));
-  assert.equal(heads(page).length, 2, '所有型号行都能点开');
-  heads(page).find(head => head.textContent.startsWith('gpt -5')).fire('click');
+  assert.equal(rowsOf(page).length, 2);
+  drill(page, 'gpt -5');
   assert.deepEqual(sections(page)['Agent'], ['ag ent100 · ≈ $0.10 · 0 回合']);
   assert.ok(!sections(page)['请求来源'], '单一直连：不列请求来源');
 });
@@ -349,7 +355,7 @@ test('关了分享、撤回没完成：页脚写「还没撤回完」和原因�
 
 test('展开：总数大于 0 而该型号只有回合（0 Token）时占比写 0%', async t => {
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [row({ agent: 'claude', asked: 'big', served: 'big', input: 100 }), row({ agent: 'claude', asked: 'idle', turns: 2, reportedTurns: 2 })] })]);
-  headOf(page, 'idle').fire('click');
+  drill(page, 'idle');
   assert.deepEqual(facts(page), ['≈ $0 · 2 回合 · 占 0%']);
 });
 
@@ -370,7 +376,7 @@ const friendBoard = (extra = []) => [stateOf(X, { author: A, friends: [B, C], la
 test('趋势图：在「我」卡片与好友榜之间，标题「今天累计」，每人一条线、末端一个圆点，「我」在最上层、线更粗；线的颜色和榜单行的色点一致', async t => {
   const { page } = await open(t, friendBoard());
   const sections = page.all(n => n.tag === 'section').map(n => n.children[0].textContent.split(' ·')[0]);
-  assert.deepEqual(sections, ['我', '今天累计', '好友榜添加好友']);
+  assert.deepEqual(sections, ['全部重置', '今天累计', '好友榜添加好友', '本机明细']);
   assert.equal(svgOf(page).attrs.viewBox, '0 0 360 200');
   assert.equal(svgOf(page).attrs.width, '100%');
   assert.equal(groups(page).length, 3);
@@ -386,27 +392,27 @@ test('趋势图：在「我」卡片与好友榜之间，标题「今天累计�
   assert.equal(groups(page).every(g => g.attrs.opacity === undefined), true);
 });
 
-test('趋势图：每条线对应一个榜单行：「我」那行含经镜像收到的同作者别的设备，线的终点按这一行算，点这一行突出它自己的线', async t => {
+test('趋势图：每条线对应一个榜单行：「我」那行含经镜像收到的同作者别的设备，线的终点按这一行算，点图例突出它自己的线', async t => {
   const { page } = await open(t, [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 1000)] }),
     mirrorToday(Y, A, 'tablet', [bucket(DAY + 2 * HOUR, 300)]), mirrorToday(X, B, 'phone', [bucket(DAY + HOUR, 50)])]);
   assert.deepEqual(texts(page, 'ylabel').at(-1), '1.50K', '最高的线是「我」那一行的 1.30K，不是本机合计 1.00K');
   assert.ok(page.text().includes('1.00K'), '「我」卡片仍是本机合计');
   assert.equal(groups(page).length, 2);
-  rowButton(page, 1).fire('click');   // B：第 2 行
+  chips(page)[1].click();
   assert.deepEqual(groups(page).map(g => g.attrs.opacity), [undefined, '0.18']);
 });
 
-test('趋势图：榜单前 8 位和「我」才画线；色板用完循环；没画线的行也没有色点', async t => {
+test('趋势图：前五名各一条线，长尾共用其他虚线与色点', async t => {
   const authors = Array.from({ length: 10 }, (_, i) => `ed25519:${'123456789d'[i].repeat(64)}`);
   const entries = [stateOf(X, { author: A, friends: authors }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 5)] }),
     ...authors.map((author, i) => mirrorToday(X, author, `p${i}`, [bucket(DAY + 1000, 1000 - i * 10)]))];
   const { page } = await open(t, entries);
   const rows = rowsOf(page);
   assert.equal(rows.length, 11);
-  assert.equal(groups(page).length, 9, '榜单前 8 位的好友加「我」');
-  const dots = rows.map(row => dotsIn(page, row).map(d => d.style.background.replace(/^var\(--coda-(\w+),.*/, '$1')));
-  assert.deepEqual(dots.map(d => d[0] ?? null), ['orange', 'green', 'pink', 'purple', 'teal', 'orange', 'green', 'pink', null, null, 'accent'], '前 8 位好友轮着取色，「我」是强调色');
-  assert.deepEqual(strokes(page), [...rows.slice(0, 8).map(row => dotsIn(page, row)[0].style.background), dotsIn(page, rows[10])[0].style.background]);
+  assert.equal(groups(page).length, 6);
+  assert.equal(groups(page).at(-1).children[0].attrs['stroke-dasharray'], '5 4');
+  assert.equal(chips(page).at(-1).textContent, '其他（6）');
+  assert.deepEqual(rows.map(r => dotsIn(page, r)[0].style.background), [...strokes(page).slice(0, 5), ...Array(6).fill(strokes(page).at(-1))]);
 });
 
 test('趋势图：y 轴 3～5 条横向网格，刻度用 Token 格式；x 轴今天写 0、6、12、18、24；所有人都没有用量不画图，只有「我」也照常画', async t => {
@@ -424,23 +430,25 @@ test('趋势图：y 轴 3～5 条横向网格，刻度用 Token 格式；x 轴�
   }
   const alone = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mac })]);
   assert.equal(groups(alone.page).length, 1);
-  assert.equal(groups(alone.page)[0].children[0].attrs['stroke-width'], '2.5');
+  assert.equal(groups(alone.page)[0].children[0].attrs['stroke-width'], '1.8');
 });
 
-test('趋势图：点榜单一行，明细照旧展开，同时突出这个人的线、其他线变淡（0.18）；再点取消；展开与突出在重画后保留', async t => {
+test('趋势图：点图例不下钻，同时突出这个人的线、其他线变淡（0.18）；再点取消；展开与突出在重画后保留', async t => {
   const { page, log } = await open(t, friendBoard());
   const opacity = () => groups(page).map(g => g.attrs.opacity);
-  rowButton(page, 2).fire('click');   // B：第 3 行
-  assert.equal(page.all(n => n.attrs?.class === 'detail').length, 1, '明细照旧展开');
+  chips(page)[2].fire('click');   // B：第 3 行
+  assert.equal(crumbs(page).length, 0);
   assert.deepEqual(opacity(), ['0.18', undefined, '0.18'], '只有 B 的线（画在第 2 位）不变淡');
   feed(log, friendBoard().slice(0, 1), 'MODIFIED');
   await flush();
   assert.deepEqual(opacity(), ['0.18', undefined, '0.18'], '重画后仍突出');
-  assert.equal(page.all(n => n.attrs?.class === 'detail').length, 1);
-  rowButton(page, 1).fire('click');   // 换成「我」
+  assert.equal(crumbs(page).length, 0);
+  chips(page)[1].fire('click');   // 换成「我」
   assert.deepEqual(opacity(), ['0.18', '0.18', undefined]);
-  rowButton(page, 1).fire('click');
+  chips(page)[1].fire('click');
   assert.deepEqual(opacity(), [undefined, undefined, undefined], '再点一次取消突出');
+  rowButton(page, 1).click();
+  assert.equal(crumbs(page).length, 1);
 });
 
 test('趋势图：按下或移动出现竖线和浮层（时刻、各人按 Token 从大到小、色点同线色），松手、指针离开、取消都收起；图区设 touch-action: pan-y', async t => {
@@ -551,6 +559,7 @@ test('浮层里本人有两个身份时都写昵称，同款尾号同样生效�
   assert.deepEqual(page.all(n => n.attrs?.class === 'tip-row').map(row => styled(page, row)), expected);
   const alone = await open(t, [stateOf(X), ...usageOf(X, { author: null, sourceId: 'x', buckets: mac })]);
   await flush();
+  alone.page.button('重置').click();
   svgOf(alone.page).fire('pointerdown', { clientX: 5000 });
   assert.deepEqual(alone.page.all(n => n.attrs?.class === 'tip-row').map(row => row.children[1].textContent), ['我']);
   assert.deepEqual(styled(alone.page, alone.page.root), []);
@@ -598,10 +607,11 @@ test('三榜切换：默认进消耗榜，三段「消耗｜慈善｜乞讨」�
   assert.deepEqual(boardOf(page), [['消耗', 'true'], ['慈善', 'false'], ['乞讨', 'false']]);
   assert.equal(log.headers.length, 1, '顶栏只有时间窗，榜单切换在页面里');
   assert.ok(page.text().includes('好友榜') && svgOf(page));
-  const meHeads = () => page.all(n => n.attrs?.class === 'bar-head', page.all(n => n.attrs?.class === 'models')[0]).length;
+  page.button('我的模型 ›').click();
+  const meHeads = () => rowsOf(page).length;
   page.button('展开全部 8 个型号').fire('click');
   assert.equal(meHeads(), 8);
-  rowButton(page, 0).fire('click');
+
   assert.equal(page.all(n => n.attrs?.class === 'detail').length, 1);
   switchTo(page, '慈善');
   assert.deepEqual(boardOf(page), [['消耗', 'false'], ['慈善', 'true'], ['乞讨', 'false']]);
@@ -625,11 +635,12 @@ test('外层借用块已删：「我」卡片底部没有借用小字与展开�
   const { page } = await open(t, friendsOf(lendingOfX()));
   for (const gone of ['mine-lend num', 'mine-lend', 'lend', 'lend open', 'lend-row', 'lend-title', 'lend-hint', 'dir in', 'dir out']) assert.equal(page.all(n => n.attrs?.class === gone).length, 0, gone);
   assert.ok(!page.text().includes('借自 1 位好友') && !page.text().includes('计入好友'));
-  for (const row of rowsOf(page)) row.children[0].fire('click');
-  assert.equal(page.all(n => n.attrs?.class === 'detail').length, 2);
-  for (const node of page.all(n => n.attrs?.class === 'detail')) {
+  for (let i = 0; i < 2; i++) {
+    rowButton(page, i).click();
+    const node = detailOf(page);
     assert.equal(node.children[0].attrs.class, 'models', '展开后第一块就是型号列表');
     assert.ok(!node.textContent.includes('TA 借给我') && !node.textContent.includes('我借给 TA'));
+    page.button('重置').click();
   }
   assert.equal(page.all(n => n.attrs?.class === 'lend').length, 0);
 });
@@ -698,9 +709,12 @@ test('消耗榜·对不齐：Agent 缺失或不够减时不静默丢弃也不硬
 test('消耗榜·两个本人身份：榜单上「我」那几行分不出借用归谁，型号下不列借用；「我」卡片照常拆', async t => {
   const { page } = await open(t, [...friendsOf(lendingOfX()), stateOf(Y, { author: C, friends: [B] }), ...usageOf(Y, { author: C, sourceId: 'y2', buckets: [bucket(DAY + 2500, 10)] })]);
   assert.equal(page.all(n => n.attrs?.class === 'row me').length, 2);
-  for (const row of page.all(n => n.attrs?.class === 'row me')) row.children[0].fire('click');
-  for (const node of page.all(n => n.attrs?.class === 'detail')) headOf(page, 'opus', node)?.fire('click');
-  for (const node of page.all(n => n.attrs?.class === 'detail')) assert.ok(!node.textContent.includes('借自') && !node.textContent.includes('已确认借入'), node.textContent);
+  for (let i = 0; i < 2; i++) {
+    page.all(n => n.attrs.class === 'row me')[i].children[0].click();
+    headOf(page, 'opus', detailOf(page)).click();
+    assert.doesNotMatch(detailOf(page).textContent, /借自|已确认借入/);
+    page.button('重置').click();
+  }
   headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
   assert.equal(sectOf(page, page.all(n => n.attrs.class === 'models')[0], 'Agent').length, 2);
 });
@@ -871,7 +885,7 @@ test('消耗榜·同一型号多个 Agent：借入留在对上的 Agent 名下�
   const codex = { ...bucket(DAY + 1500, 400), agent: 'codex' };
   const entries = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [...mac, bucket(DAY + 1200, 300), codex] })];
   let { page } = await open(t, [...entries, lendingOfX()]);
-  headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  drill(page, 'opus');
   const lines = sectOf(page, page.root, 'Agent');
   assert.equal(lines.length, 3, lines.join('|'));
   assert.ok(lines[0].startsWith('claude自用800'), lines[0]);
@@ -881,7 +895,7 @@ test('消耗榜·同一型号多个 Agent：借入留在对上的 Agent 名下�
   assert.deepEqual(items.map(li => li.attrs.class), ['bar-line', 'borrow sub', 'bar-line']);
   // 借来的 Agent 在用量里没有对应行：不挂在别的 Agent 下，单列。
   ({ page } = await open(t, [...entries, lendingOfX({ borrowed: { agent: 'gemini' } })]));
-  headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  drill(page, 'opus');
   assert.deepEqual(sectOf(page, page.root, 'Agent').map(line => line.split(' · ')[0]), ['claude1.30K', 'codex400']);
   assert.equal(sectOf(page, page.root, '其中已确认借入').length, 1);
 });
@@ -901,7 +915,7 @@ test('消耗榜·只有借用记录的型号：窗口里有已确认借入、却
   rowButton(page, 0).fire('click');
   headOf(page, 'gpt-5', detailOf(page)).fire('click');
   assert.ok(sectOf(page, detailOf(page), '其中已确认借入')[0].includes('70'), '单身份本人行同样有入口');
-  rowButton(page, 0).fire('click');
+  page.button('重置').click();
   rowButton(page, 1).fire('click');
   const friend = detailOf(page);
   assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', friend).map(head => head.children[0].textContent), ['opus50 · $0.05', 'gpt-5仅借用记录0', 'tiny仅借用记录0']);
@@ -921,6 +935,7 @@ test('消耗榜·没读全：借用行为 0 但本机借用记录没读全，「
   assert.deepEqual(texts(friend.page, 'lend-hint warn'), []);
   rowButton(friend.page, 0).fire('click');
   assert.deepEqual(texts(friend.page, 'lend-hint warn'), [], '本人行不写');
+  friend.page.button('重置').click();
   rowButton(friend.page, 1).fire('click');
   assert.deepEqual(texts(friend.page, 'lend-hint warn'), ['借用记录太多没读全，数字可能偏少。']);
   const full = await open(t, friendsOf(lendingOfX(), mirrorLending(X, B, 'phone', [lrow(0, 80, 2)])));
@@ -954,7 +969,7 @@ test('消耗榜·跨时间窗边界的借用小时：半小时时区里窗口起
   const entries = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(from + 5 * 60_000, 1000)] })];
   const agentsOf = async lending => {
     const { page } = await open(t, [...entries, lending], { now: DAY + 4 * HOUR });
-    headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
+  drill(page, 'opus');
     return { lines: sectOf(page, page.root, 'Agent'), rest: sectOf(page, page.root, '其中已确认借入') };
   };
   const whole = await agentsOf(inside);
@@ -968,7 +983,8 @@ test('消耗榜·跨时间窗边界的借用小时：半小时时区里窗口起
 test('消耗榜·余量标「未分解」而不是「自用」：本人行含仅镜像的设备的消耗，或借用记录没读全（lending.incomplete）时', async t => {
   const agentLabels = async (entries, ownRow) => {
     const { page } = await open(t, entries);
-    if (ownRow) { rowButton(page, 0).fire('click'); headOf(page, 'opus', detailOf(page)).fire('click'); return sectOf(page, detailOf(page), 'Agent'); }
+    if (ownRow) { drill(page, 'opus'); return sectOf(page, detailOf(page), 'Agent'); }
+    page.button('重置').click();
     headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
     return sectOf(page, page.root, 'Agent');
   };
@@ -1029,7 +1045,7 @@ test('消耗榜·unknown 占位与 0 Token 的借用：「我」卡片与好友�
   assert.deepEqual(rowsOf(page).map(r => r.children[0].textContent), rowsOf(plain.page).map(r => r.children[0].textContent), '榜单行不变');
   rowButton(page, 1).fire('click');
   assert.ok(!page.text().includes('unknown') && !page.text().includes('仅借用记录'), page.text());
-  assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', page.all(n => n.attrs.class === 'models')[0]).map(head => head.children[0].textContent), ['opus1.30K · $1.30'], '「我」卡片只有实名消耗型号');
+  assert.deepEqual(heads(page).map(head => head.children[0].textContent), ['opus50 · $0.05']);
   // 窗口里没有用量：只有 unknown 与 0 Token 借用时不画型号列表。
   const empty = await open(t, [stateOf(X, { author: A, friends: [B] }), zeroNamed]);
   assert.ok(empty.page.text().includes('今天没有用量'));
@@ -1094,8 +1110,8 @@ test('慈善榜·只有 unknown 0 Token 占位的经手转借：展开后写「�
 test('消耗榜·请求来源：型号是 unknown 且有 Token（带服务接口）时，请求来源写「未知型号」而不是 unknown', async t => {
   const rows = [row({ asked: 'unknown', service, served: 'unknown', input: 500 }), row({ asked: 'unknown', served: 'unknown', input: 100 })];
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows })]);
-  assert.deepEqual(heads(page).map(head => head.children[0].children[0].textContent), ['未知型号']);
-  heads(page)[0].fire('click');
+  assert.deepEqual(texts(page, 'truncate'), ['未知型号']);
+  drill(page, '未知型号');
   const sources = sections(page)['请求来源'];
   assert.ok(sources?.length, page.text());
   assert.ok(sources.every(text => text.startsWith('未知型号')), sources.join('|'));
@@ -1119,7 +1135,7 @@ test('消耗榜·应用标签：展开签名人，型号列表下列出应用（
   };
   const named = await expand([receipt('eggclaw-label'), pluginsOf(X, { 'eggclaw-label': '小蛋标注' })]);
   assert.ok(named.text().includes('应用'));
-  const head = named.all(n => n.tag === 'button' && n.textContent.includes('小蛋标注'))[0];
+  const head = named.all(n => n.attrs.class === 'bar-head' && n.textContent.includes('小蛋标注'))[0];
   assert.ok(head && head.textContent.includes('1.00K') && head.textContent.includes('$1.00'), '应用行：Token 与估算金额（只数带 app 的 1000，不含普通会话的 200）');
   assert.ok(!named.text().includes('eggclaw-label'));
   head.fire('click');
@@ -1131,7 +1147,7 @@ test('消耗榜·应用标签：展开签名人，型号列表下列出应用（
   assert.ok(evil.text().includes('<img src=x onerror=alert(1)>'));
   assert.equal(evil.all(n => n.tag === 'img').length, 0, '外来名字只经文本节点渲染');
   const plain = await expand([resourceUsageOf(X, { author: C, kind: 'coda/resource-usage', id: 'prov/2026-11-20', version: 1, sig: 'aa', body: { ...body(''), items: [body('').items[1]] } })]);
-  assert.ok(!plain.text().includes('应用'), '只有普通会话：不出现应用一节');
+  assert.ok(!sections(plain).应用, '只有普通会话：不出现应用一节');
 });
 
 test('零好友（没有好友网关）但已有签认访客上榜：照常画榜单行并可展开应用标签，不当成「还没有好友」', async t => {
@@ -1155,7 +1171,7 @@ test('没有好友网关的宿主收到访客回执：趋势图保留机主自�
     { app: 'eggclaw-label', model: { a: 'gpt-5', i: 'openai-responses' }, slots: [[slot, 1000, 0, 0, 0]] }] } });
   const owner = [stateOf(X, { author: null, friends: [] }), ...usageOf(X, { author: null, sourceId: 'x', buckets: [bucket(DAY + 1000, 400)] })];
   let { page } = await open(t, [...owner, guest('2026-11-20', SLOT)]);
-  assert.equal(rowsOf(page).length, 1, '榜上只有访客');
+  assert.equal(rowsOf(page).length, 2, '本人回落与访客各一行');
   assert.equal(groups(page).length, 2, '访客的线叠在机主自己的线上');
   assert.deepEqual(strokes(page).map(stroke => stroke.startsWith('var(--coda-accent')), [false, true], '机主的线用强调色、在最上层');
   assert.equal(texts(page, 'ylabel').at(-1), '1.00K', '纵轴按两条线里高的那条（访客 1.00K，机主自己累计 400）');
@@ -1176,7 +1192,7 @@ test('零好友、榜上只有本人且带着已签回执的应用明细：本�
   assert.ok(!page.text().includes('还没有好友'));
   const rows = rowsOf(page);
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].attrs.class, 'row me', '本人的行');
+  assert.match(crumbs(page)[0].textContent, /成员: 我/);
   page.all(n => n.tag === 'button', rows[0])[0].fire('click');
   await flush();
   const head = page.all(n => n.tag === 'button' && n.textContent.includes('小蛋标注'))[0];
@@ -1191,7 +1207,7 @@ test('零好友、榜上只有本人且带着已签回执的应用明细：本�
   assert.equal(rowsOf(bare).length, 1);
   bare.all(n => n.tag === 'button', rowsOf(bare)[0])[0].fire('click');
   await flush();
-  assert.ok(bare.text().includes('gpt-5') && !bare.text().includes('还没有好友') && !bare.text().includes('应用'));
+  assert.ok(bare.text().includes('gpt-5') && !bare.text().includes('还没有好友') && !sections(bare).应用);
 });
 
 test('WebView 没有 Node 的 Buffer：带签认回执的榜单照常渲染，本人与访客的应用明细可展开', async t => {
@@ -1500,4 +1516,115 @@ test('消耗榜·接口名放宽后：请求来源的接口名清掉控制符与
   const text = page.text();
   assert.ok(text.includes('evil api'), '接口名清洗后显示');
   assert.ok(!text.includes('‮') && !text.includes('\u0007'));
+});
+
+test('逐层下钻与反向删胶囊：本人按模型、应用、设备、构成，删成员后只比较同型号，好友不见设备', async t => {
+  const extra = [bucket(DAY, 10), { ...bucket(DAY, 90), agent: 'codex' }, { ...bucket(DAY, 70), model: 'mini' }];
+  const { page } = await open(t, friendsOf(...usageOf(X, { author: A, sourceId: 'extra', buckets: extra }), lendingOfX({ lent: 30 })));
+  const selected = label => assert.equal(page.button(label).attrs['aria-pressed'], 'true', label);
+  selected('按成员');
+  assert.equal(page.button('按设备'), undefined);
+  rowButton(page, 0).click();
+  selected('按模型');
+  assert.ok(page.button('按设备'));
+  drill(page, 'opus');
+  selected('按应用');
+  assert.match(detailOf(page).textContent, /自用/);
+  drill(page, 'claude');
+  selected('按设备');
+  drill(page, 'Mac');
+  selected('按构成');
+  assert.equal(crumbs(page).length, 4);
+  rowButton(page, 1).click();
+  assert.equal(chips(page)[1].attrs['aria-pressed'], 'true');
+  crumbs(page).at(-1).click();
+  crumbs(page).at(-1).click();
+  page.button('按构成').click();
+  crumbs(page)[0].click();
+  selected('按成员');
+  assert.deepEqual(texts(page, 'amt num'), ['1.40K', '50']);
+  assert.match(crumbs(page)[0].textContent, /模型: opus/);
+  assert.equal(page.button('按设备'), undefined);
+  rowButton(page, 1).click();
+  assert.match(detailOf(page).textContent, /借自我/);
+  assert.doesNotMatch(page.text(), /Mac|rig|phone|按设备/);
+  page.button('重置').click();
+  page.button('我的模型 ›').click();
+  selected('按模型');
+  assert.match(crumbs(page)[0].textContent, /成员: 我/);
+});
+
+test('新增柱按高亮沉底，浮层小计随指标和模式切换；构成不画虚构的回合', async t => {
+  const { page, log } = await open(t, friendsOf());
+  page.button('新增').click();
+  const base = rect => Number(rect.attrs.y) + Number(rect.attrs.height);
+  assert.equal(page.all(n => n.tag === 'polyline').length, 0);
+  const second = groups(page)[1].children[0];
+  assert.equal(second.tag, 'rect');
+  assert.ok(base(second) < 176);
+  chips(page)[1].click();
+  const first = groups(page)[0].children[0];
+  assert.equal(first.style.fill, second.style.fill);
+  assert.equal(base(first), 176);
+  assert.equal(groups(page)[1].attrs.opacity, '0.18');
+  assert.equal(crumbs(page).length, 0);
+  svgOf(page).fire('pointermove', { clientX: 40 });
+  assert.deepEqual(texts(page, 'tip-sum num'), ['小计 1.35K']);
+  page.button('$').click();
+  svgOf(page).fire('pointerdown', { clientX: 40 });
+  assert.deepEqual(texts(page, 'tip-sum num'), ['小计 $1.35']);
+  assert.match(texts(page, 'big num')[0], /1.35/);
+  page.button('我的模型 ›').click();
+  log.handlers.header({ id: '7d' });
+  for (const label of ['按模型', '新增', '$']) assert.equal(page.button(label).attrs['aria-pressed'], 'true');
+  assert.equal(groups(page)[0].children.length, 7);
+  page.button('回合').click();
+  assert.deepEqual(texts(page, 'amt num'), ['2']);
+  drill(page, 'opus');
+  page.button('按构成').click();
+  assert.match(page.text(), /回合不支持按 Token 构成拆分/);
+  assert.equal(svgOf(page), undefined);
+  page.button('Token').click();
+  assert.equal(groups(page).length, 4);
+});
+
+test('长尾型号可单独拉进曲线或移回其他，换窗清理过期的固定、高亮和筛选', async t => {
+  const recent = Array.from({ length: 6 }, (_, i) => ({ ...bucket(DAY, i + 10), model: 'plain-' + i }));
+  const old = { ...bucket(DAY - 2 * 86_400_000, 5), model: 'older' };
+  const { page, log } = await open(t, usageOf(X, { author: null, sourceId: 'x', buckets: [...recent, old] }));
+  log.handlers.header({ id: '7d' });
+  assert.equal(rowsOf(page).length, 5);
+  page.button('展开全部 7 个型号').click();
+  assert.equal(chips(page).at(-1).textContent, '其他（2）');
+  const pin = () => page.all(n => n.attrs.class === 'pin act').at(-1).click();
+  pin();
+  assert.equal(crumbs(page).length, 1);
+  assert.equal(chips(page)[5].textContent, 'older');
+  assert.equal(chips(page).at(-1).textContent, '其他（1）');
+  page.button('移回其他').click();
+  assert.equal(chips(page).length, 6);
+  pin();
+  chips(page)[5].click();
+  page.button('收起').click();
+  assert.equal(rowsOf(page).length, 5);
+  log.handlers.header({ id: 'today' });
+  log.handlers.header({ id: '7d' });
+  assert.equal(chips(page).length, 6);
+  assert.ok(chips(page).every(c => c.attrs['aria-pressed'] === 'false'));
+  page.button('展开全部 7 个型号').click();
+  drill(page, 'older');
+  assert.equal(crumbs(page).length, 2);
+  log.handlers.header({ id: 'today' });
+  assert.equal(crumbs(page).length, 1);
+  assert.doesNotMatch(page.text(), /older/);
+});
+
+test('回执未读全与同步错误在三榜页脚保留', async t => {
+  const state = stateOf(X, { author: A, error: '离线' });
+  state.spec.receiptsIncomplete = true;
+  const { page } = await open(t, [state]);
+  for (const label of ['消耗', '慈善', '乞讨']) {
+    switchTo(page, label);
+    assert.match(texts(page, 'foot')[0], /资源消耗回执没读全.*Mac 同步出错：离线/);
+  }
 });
