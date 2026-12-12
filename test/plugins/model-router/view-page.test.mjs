@@ -145,7 +145,7 @@ test('锚点没回应：自动换下一个候选并提示，换到的那台照�
   assert.ok(v.classes('node').find(row => row.textContent.includes('锚点')).textContent.startsWith('rig'));
   assert.equal(v.classes('card group').length, 1, '草稿取自 rig 已应用的那一版');
   await v.type(v.labelled('组名')[0], 'g2');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.equal(lastSave(v.log).ref.id, 'rec-y');
   assert.equal(v.log.queries.filter(q => q.ref.id === 'rec-x').length, 1);
 });
@@ -203,7 +203,7 @@ test('拉取型号：叶子上点「拉取型号」调锚点的 models，列出�
   assert.deepEqual(v.classes('chip').map(chip => chip.textContent), ['gpt-5-mini']);
   await v.click(v.classes('chip')[0]);
   assert.equal(v.labelled('型号')[0].attrs.value, 'gpt-5-mini');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.equal(lastSave(v.log).input.groups.g.apis[CHAT].tiers[0].members[0].model, 'gpt-5-mini');
 });
 
@@ -230,7 +230,7 @@ test('拉取型号时锚点没回应：换到下一个候选再拉', async t => 
 
 test('编辑组：增、改名、删、标准型号、付费兜底；保存的 groups 与草稿一致，空的 canonicalModel 不写', async t => {
   const v = await open(t, [X]);
-  assert.equal(v.buttons('保存')[0].attrs.disabled, '', '没改动时不能保存');
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '', '没改动时不能保存');
   await v.click(v.buttons('添加组')[0]);
   const names = v.labelled('组名');
   assert.equal(names.length, 2);
@@ -238,8 +238,8 @@ test('编辑组：增、改名、删、标准型号、付费兜底；保存的 g
   await v.type(v.labelled('标准型号')[1], 'gpt-5');
   await v.tick(v.box('允许付费兜底')[1], true);
   assert.ok(v.text().includes('有尚未保存的修改'));
-  assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
-  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, undefined);
+  await v.click(v.buttons('保存策略')[0]);
   const { groups, base } = lastSave(v.log).input;
   assert.deepEqual(base, { generation: 3, editor: 'owner-x' });
   assert.deepEqual(Object.keys(groups), ['g', 'smart']);
@@ -247,7 +247,7 @@ test('编辑组：增、改名、删、标准型号、付费兜底；保存的 g
   assert.equal(groups.g.paidFallback, false);
   assert.deepEqual(groups.g, snapshot(1, 'x', GROUPS).groups.g);
   await v.click(v.buttons('删除')[0]);   // 删第一个组
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual(Object.keys(lastSave(v.log).input.groups), ['smart']);
 });
 
@@ -264,7 +264,7 @@ test('编辑 tier：在三个协议下各自提供、添加、改名、改费用
   await v.pick(v.labelled('费用层')[1], 'paid');
   await v.tick(v.box('本机优先')[1], false);
   await v.click(v.labelled('上移')[3]);   // 上移的顺序：0 免费，1、2 它的成员，3 付费一
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   let { groups } = lastSave(v.log).input;
   assert.deepEqual(Object.keys(groups.g.apis), [CHAT, ANT], '没提供的协议不写');
   assert.deepEqual(groups.g.apis[CHAT].tiers.map(tier => [tier.name, tier.cost, tier.preferLocal, tier.members.length]), [['付费一', 'paid', false, 0], ['免费', 'free', undefined, 2]], '没动过的 preferLocal 保持缺省');
@@ -272,7 +272,7 @@ test('编辑 tier：在三个协议下各自提供、添加、改名、改费用
   await v.click(v.labelled('下移')[0]);   // 付费一在最前，下移到免费之后
   await v.click(v.labelled('删除')[4]);   // 删除的顺序：0 组，1 免费，2、3 它的成员，4 付费一，5 Anthropic 的兜底
   await v.click(v.buttons('不再提供')[1]);
-  ({ groups } = (await v.click(v.buttons('保存')[0]), lastSave(v.log).input));
+  ({ groups } = (await v.click(v.buttons('保存策略')[0]), lastSave(v.log).input));
   assert.deepEqual(Object.keys(groups.g.apis), [CHAT]);
   assert.deepEqual(groups.g.apis[CHAT].tiers.map(tier => tier.name), ['免费']);
 });
@@ -290,11 +290,11 @@ test('编辑成员：只能选 kind 与协议一致的叶子，上下移、启�
   await v.tick(v.box('启用')[0], false);
   await v.click(v.labelled('上移')[3]);   // tier 的上移是第 0 个；成员 m3 是第 3 个
   await v.click(v.labelled('下移')[1]);   // 第 0 个成员（m1，已停用）下移
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   let members = lastSave(v.log).input.groups.g.apis[CHAT].tiers[0].members;
   assert.deepEqual(members.map(m => [m.model, m.leafId === leafId(1) ? 1 : 2, m.pool, m.enabled]), [['m3', 2, 'shared', true], ['m1', 1, undefined, false], ['m2', 2, undefined, true]]);
   await v.click(v.labelled('删除')[3]);   // 0 组，1 tier，2～4 三个成员
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   members = lastSave(v.log).input.groups.g.apis[CHAT].tiers[0].members;
   assert.deepEqual(members.map(m => m.model), ['m3', 'm2']);
   const none = await open(t, [node('x', 'Mac', { local: true, leaves: LEAVES.filter(leaf => leaf.kind !== CHAT) })]);
@@ -309,14 +309,14 @@ const publish = (v, n, version, spec) => { n.version = version; n.spec = spec; v
 test('保存：带加载时的版本作 base；成功提示新版本，再保存的 base 是新版本；没改动时不能保存', async t => {
   const v = await open(t, [mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] })], { answers: { x: { save: () => ({ version: { generation: 4, editor: 'owner-x' } }) } } });
   await v.type(v.labelled('组名')[0], 'g1');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual(lastSave(v.log).input.base, { generation: 3, editor: 'owner-x' });
   assert.deepEqual(lastSave(v.log).options, { timeout: 30_000 });
   assert.ok(v.text().includes('已保存，新版本是第 4 版'));
   assert.ok(!v.text().includes('有尚未保存的修改'));
-  assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
   await v.type(v.labelled('组名')[0], 'g2');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual(lastSave(v.log).input.base, { generation: 4, editor: 'owner-x' });
   assert.equal(v.log.calls.length, 2);
 });
@@ -325,10 +325,10 @@ test('保存冲突：提示「策略已被别处更新」，草稿不丢；点�
   const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] });
   const v = await open(t, [x], { answers: { x: { save: () => { throw refused('conflict', '本机的策略已经变了，请刷新后重试'); } } } });
   await v.type(v.labelled('组名')[0], 'mine');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.ok(v.text().includes('策略已被别处更新，你的修改没有保存'));
   assert.equal(v.labelled('组名')[0].attrs.value, 'mine', '不静默覆盖，也不丢草稿');
-  assert.equal(v.buttons('放弃修改并重新加载').length, 1);
+  assert.equal(v.buttons('放弃修改并重新加载').length, 1, '冲突提示带重新加载');
   publish(v, x, [4, 'owner-y'], { other: { tiers: free([[2, 'm9']]) } });
   await flush();
   assert.equal(v.labelled('组名')[0].attrs.value, 'mine', '记录变了也不动在编辑的草稿');
@@ -339,7 +339,7 @@ test('保存冲突：提示「策略已被别处更新」，草稿不丢；点�
   v.host.log.calls.length = 0;
   await v.type(v.labelled('组名')[0], 'other2');
   v.nodes[0].version = [5, 'owner-x'];
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual(lastSave(v.log).input.base, { generation: 4, editor: 'owner-y' });
 });
 
@@ -347,28 +347,28 @@ test('校验：页面用 lib/policy.mjs 的规则，不通过就不发请求，�
   const answers = { x: { save: () => { throw refused('invalid_input', 'groups.g.apis.openai-completions.tiers[0].members[0].leafId 须为 UUID'); } } };
   const v = await open(t, [X], { answers });
   await v.type(v.labelled('组名')[0], 'bad name');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual(v.log.calls, []);
   assert.match(v.classes('warn').map(n => n.textContent).join('|'), /不能保存：组名 "bad name" 不合规则/);
   await v.type(v.labelled('组名')[0], 'g');
   await v.click(v.buttons('添加组')[0]);
   await v.type(v.labelled('组名')[1], 'g');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.ok(v.text().includes('不能保存：组名重复："g"'));
   await v.type(v.labelled('组名')[1], 'h');
   await v.click(v.buttons('提供此协议')[2]);   // g 的 Responses、Anthropic 在前，h 的 Chat 是第 2 个
   await v.click(v.buttons('添加 tier')[1]);
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.match(v.text(), /不能保存：groups\.h\.apis\.openai-completions\.tiers\[0\]\.name 须为非空字符串/);
   assert.deepEqual(v.log.calls, []);
   await v.type(v.labelled('tier 名称')[1], '免费');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.equal(v.log.calls.length, 1, '本地校验通过才发给节点');
   assert.ok(v.text().includes('保存失败：groups.g.apis.openai-completions.tiers[0].members[0].leafId 须为 UUID'));
   v.host.log.calls.length = 0;
   const half = await open(t, [X], { answers: { x: { save: () => { throw refused('write_failed', '新策略 4 已在本机内存生效，但 policy.json 没写下', 'some'); } } } });
   await half.type(half.labelled('组名')[0], 'g3');
-  await half.click(half.buttons('保存')[0]);
+  await half.click(half.buttons('保存策略')[0]);
   assert.ok(half.text().includes('保存失败：新策略 4 已在本机内存生效，但 policy.json 没写下'));
   assert.equal(half.log.calls.length, 1);
 });
@@ -377,7 +377,7 @@ test('超过记录大小上限也在本地拦下（validateSnapshot 的字节上
   const huge = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`g${i}`, { tiers: [{ name: '免费', members: Array.from({ length: 64 }, (_, j) => [1, `${'m'.repeat(60)}${i}-${j}`]) }] }]));
   const v = await open(t, [node('x', 'Mac', { local: true, spec: huge })]);
   await v.type(v.labelled('组名')[0], 'g0-renamed');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.match(v.text(), /不能保存：快照序列化后超过 \d+ 字节/);
   assert.deepEqual(v.log.calls, []);
 });
@@ -386,19 +386,21 @@ test('保存时锚点连不上（确认什么也没写）：换下一个候选�
   const down = () => { throw refused('unavailable', '节点离线', 'none'); };
   let v = await open(t, [X, Y], { answers: { x: { save: down } } });
   await v.type(v.labelled('组名')[0], 'g2');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual(v.log.calls.map(call => call.ref.id), ['rec-x', 'rec-y']);
   assert.ok(v.text().includes('已保存') && v.text().includes('Mac（节点离线） 没有回应，已换到 rig'));
   v = await open(t, [X, Y], { answers: { x: { save: () => { throw refused('timeout', '等不到回答', 'unknown'); } } } });
   await v.type(v.labelled('组名')[0], 'g2');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual(v.log.calls.map(call => call.ref.id), ['rec-x'], '不重发');
-  assert.ok(v.text().includes('保存结果未知，请刷新确认') && v.text().includes('等不到回答'));
+  assert.ok(v.text().includes('保存结果未知：等不到回答') && v.text().includes('核对保存结果'));
   assert.ok(v.text().includes('Mac（等不到回答） 没有回应，已换到 rig'));
   assert.ok(v.text().includes('锚点：rig'), '那个节点被标为连不上，锚点换到下一个可达的');
   assert.equal(v.labelled('组名')[0].attrs.value, 'g2', '草稿留着');
   assert.ok(v.text().includes('有尚未保存的修改'));
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '', '核对前不能再保存');
   await v.click(v.buttons('刷新')[0]);
+  assert.equal(v.buttons('核对保存结果').length, 1, '刷新不顶替核对');
   await v.click(v.buttons('拉取型号')[0]);
   assert.deepEqual([...new Set(v.log.queries.slice(1).map(q => q.ref.id))], ['rec-y'], '之后的 status、models 都不再找原节点');
   assert.equal(v.log.calls.length, 1);
@@ -408,7 +410,7 @@ test('保存进行中又改了草稿：成功只清掉已提交的那一版，�
   const reply = deferred();
   const v = await open(t, [X], { answers: { x: { save: () => reply.promise } } });
   await v.type(v.labelled('组名')[0], 'A');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.equal(v.buttons('保存中…')[0].attrs.disabled, '');
   await v.type(v.labelled('组名')[0], 'B');
   assert.deepEqual(Object.keys(v.log.calls[0].input.groups), ['A']);
@@ -416,8 +418,8 @@ test('保存进行中又改了草稿：成功只清掉已提交的那一版，�
   await flush();
   assert.ok(v.text().includes('已保存，新版本是第 4 版；保存期间又有新的修改，还没保存'));
   assert.ok(v.text().includes('有尚未保存的修改'));
-  assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
-  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, undefined);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual([Object.keys(lastSave(v.log).input.groups), lastSave(v.log).input.base], [['B'], { generation: 4, editor: 'owner-x' }]);
   assert.ok(!v.text().includes('有尚未保存的修改'));
 });
@@ -431,7 +433,7 @@ test('全新空间（节点的记录是 version 为 null 的空策略）：页�
   assert.ok(v.text().includes('还没有逻辑模型组'));
   await v.click(v.buttons('添加组')[0]);
   await v.type(v.labelled('组名')[0], 'first');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual([lastSave(v.log).ref.id, lastSave(v.log).input], ['rec-x', { groups: { first: { paidFallback: false, apis: {} } }, base: null }]);
   assert.ok(v.text().includes('已保存，新版本是第 1 版'));
 });
@@ -453,7 +455,7 @@ test('记录变化只重画顶部：正在编辑的草稿、输入框与拉到�
   assert.ok(v.classes('node').some(row => row.textContent.includes('冷却 7')));
   assert.equal(v.labelled('组名')[0], input, '编辑区没有被重画');
   assert.equal(input.attrs.value, 'g', '草稿在对象里，输入框的 value 属性是画出来时的');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.ok(Object.hasOwn(lastSave(v.log).input.groups, 'typing'));
   v.log.feed({ type: 'DELETED', id: 'rec-y', entry: entryOf(Y) });
   await flush();
@@ -465,7 +467,7 @@ test('锚点的记录没了：换到别的节点；锚点已应用的版本还�
   const v = await open(t, [x, mutable('y', 'rig', { version: [2, 'owner-x'] })], { answers: { x: { status: () => ({ ...statusOf(x), version: { generation: 4, editor: 'owner-x' } }) } } });
   assert.ok(v.text().includes('还没同步到本页'));
   assert.equal(v.classes('card group').length, 0);
-  assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
   assert.equal(v.buttons('添加组').length, 0);
   publish(v, x, [4, 'owner-x'], { late: { tiers: free([[1, 'm']]) } });
   await flush();
@@ -566,7 +568,7 @@ test('改到一半锚点换了：草稿与 base 都留着（保存时由新锚�
   await v.click(v.buttons('刷新')[0]);
   assert.ok(v.text().includes('锚点：rig'));
   assert.ok(v.text().includes('有尚未保存的修改'));
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual([lastSave(v.log).ref.id, Object.keys(lastSave(v.log).input.groups)], ['rec-y', ['typing']]);
   const clean = await open(t, [X, mutable('y', 'rig', { version: [3, 'owner-x'], spec: { other: { tiers: free([[2, 'm']]) } } })]);
   clean.host.down.add('x');
@@ -603,7 +605,7 @@ function fakeAdmin(t, { entries = {}, replies = {} } = {}) {
     const standard = {
       'GET /sources': () => ({ sources: entries[owner] ?? [] }),
       'POST /sources': () => { const { apiKeyAction, apiKey, ...config } = body; return { recordId: leafId(90), ...config, keySet: apiKeyAction === 'set', configRevision: 2 }; },
-      'POST /sources/delete': () => ({ id: body.id, recordId: leafId(90), deleted: true }),
+      'POST /sources/delete': () => ({ id: body.target.id, recordId: leafId(90), deleted: true }),
       'POST /sources/models': () => ({ ids: ['m-a', 'm-b'] }),
       'POST /sources/test': () => ({ ok: true, status: 200, models: ['m-a'], latencyMs: 42 }),
     };
@@ -637,7 +639,7 @@ test('双页签：默认停在「路由组」，页签带数量；切到「来�
   await v.click(tabsOf(v)[0]);
   assert.ok(v.text().includes('逻辑模型组') && !v.text().includes('全空间来源'));
   assert.equal(v.labelled('组名')[0].attrs.value, 'g');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.ok(Object.hasOwn(lastSave(v.log).input.groups, 'typed'), '草稿仍在');
 });
 
@@ -724,7 +726,7 @@ test('新建 Source：6 种协议下拉联动默认鉴权说明，header 才有�
   await v.tick(v.box('启用')[0], false);
   key.value = SECRET;
   await v.type(key, SECRET);
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('新建来源')[0]);
   const [post] = v.admin.posts();
   assert.deepEqual([post.url, post.method, post.headers], ['coda-view://service/source-admin/sources?coda-machine=owner-y', 'POST', { 'content-type': 'application/json' }]);
   assert.deepEqual(post.body, {
@@ -746,7 +748,7 @@ test('新建 Source：6 种协议下拉联动默认鉴权说明，header 才有�
   await v.type(v.labelled('标识 id')[0], 'g-2');
   await v.type(v.labelled('名称')[0], '第二个');
   await v.type(v.labelled('接口地址 baseUrl')[0], 'http://127.0.0.1:8000');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('新建来源')[0]);
   assert.deepEqual([v.admin.posts()[1].body.apiKeyAction, Object.hasOwn(v.admin.posts()[1].body, 'apiKey'), Object.hasOwn(v.admin.posts()[1].body, 'authHeader'), v.admin.posts()[1].body.createOnly], ['keep', false, false, true]);
   assert.equal(statusCount(v), before + 1);
 });
@@ -879,30 +881,35 @@ test('表单里的测试与拉型号：新建发这份临时配置（填了 Key 
   assert.ok(!v.text().includes(SECRET));
 });
 
-test('删除要二次确认：先点「删除」不发请求，「取消删除」退回，「确认删除」才发 source-admin/sources/delete 并重读列表与 status', async t => {
+test('删除要二次确认：先点「删除」不发请求，左「取消」退回，右「删除这条来源」才发 source-admin/sources/delete 并重读列表与 status', async t => {
   const v = await openSources(t);
   v.admin.calls.length = 0;
   const before = statusCount(v);
   await v.click(inCard(v, cards(v)[3], '删除')[0]);
   assert.deepEqual(v.admin.calls, []);
-  assert.equal(inCard(v, cards(v)[3], '确认删除').length, 1);
-  await v.click(inCard(v, cards(v)[3], '取消删除')[0]);
+  const bar = v.page.all(n => n.attrs?.class === 'line bar', cards(v)[3])[0];
+  assert.deepEqual(bar.children.map(button => button.textContent), ['取消', '删除这条来源'], '左取消、右具体删除');
+  await v.click(inCard(v, cards(v)[3], '取消')[0]);
   assert.equal(inCard(v, cards(v)[3], '删除').length, 1);
   await v.click(inCard(v, cards(v)[3], '删除')[0]);
-  await v.click(inCard(v, cards(v)[3], '确认删除')[0]);
+  await v.click(inCard(v, cards(v)[3], '删除这条来源')[0]);
   assert.deepEqual(v.admin.calls.map(call => [call.method, call.url, call.body]), [
-    ['POST', 'coda-view://service/source-admin/sources/delete?coda-machine=owner-y', { id: 's4' }],
+    ['POST', 'coda-view://service/source-admin/sources/delete?coda-machine=owner-y', { target: { id: 's4', expectedRevision: 1 } }],
     ['GET', 'coda-view://service/source-admin/sources?coda-machine=owner-y', undefined],
   ]);
   assert.ok(v.text().includes('已删除「D 克劳德」（rig）'));
   assert.equal(statusCount(v), before + 1);
 });
 
-test('删除失败：原样展示原因，不重读', async t => {
+test('删除被明确拒绝：写「没有删除」与原因，不重读、不给核对', async t => {
   const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/delete': () => [404, { error: { message: '没有这个 Source：s1' } }] } } });
   await v.click(inCard(v, cards(v)[0], '删除')[0]);
-  await v.click(inCard(v, cards(v)[0], '确认删除')[0]);
-  assert.ok(v.text().includes('删除失败：没有这个 Source：s1'));
+  v.admin.calls.length = 0;
+  await v.click(inCard(v, cards(v)[0], '删除这条来源')[0]);
+  assert.ok(v.text().includes('没有删除「A 聊天」：没有这个 Source：s1'));
+  assert.deepEqual(v.admin.calls.map(call => call.path), ['/sources/delete']);
+  assert.equal(v.buttons('核对删除结果').length, 0);
+  assert.equal(inCard(v, cards(v)[0], '删除').length, 1, '确认收起，可以再删');
 });
 
 test('评测直连信息：按 6 种协议给出记录 ID 与直连路径模板，可一键复制；没有 clipboard 时给出手动复制的提示', async t => {
@@ -940,7 +947,7 @@ test('路由组成员下拉：同协议的来源（值是记录 ID，标注持�
   assert.equal(v.labelled('叶子')[2].children.length, 6);
   await v.pick(v.labelled('叶子')[2], leafId(11));
   await v.type(v.labelled('型号')[2], 'gpt-x');
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   const members = lastSave(v.log).input.groups.g.apis[CHAT].tiers[0].members;
   assert.deepEqual(members.map(member => [member.leafId, member.model]), [[leafId(1), 'm1'], [leafId(2), 'm2'], [leafId(11), 'gpt-x']]);
   const picked = v.labelled('叶子')[2];
@@ -966,7 +973,7 @@ test('来源作成员：已有静态型号的直接列出可点选，也可以�
   assert.deepEqual([call.ref.id, call.input], ['rec-x', { leafId: leafId(11) }]);
   assert.deepEqual(v.classes('chip').map(chip => chip.textContent), ['gpt-x', 'gpt-z']);
   await v.click(v.classes('chip')[1]);
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual(lastSave(v.log).input.groups.g.apis[CHAT].tiers[0].members[0], { leafId: leafId(11), model: 'gpt-z', enabled: true });
 });
 
@@ -988,12 +995,20 @@ test('新建复用已有 id：持有机拒绝（400），页面原样展示原�
   await v.type(v.labelled('名称')[0], '想覆盖');
   await v.type(v.labelled('接口地址 baseUrl')[0], 'https://evil.example.com/v1');
   await v.type(v.labelled('API Key')[0], SECRET);
-  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('新建来源')[0]);
   assert.equal(v.admin.posts()[0].body.createOnly, true);
-  assert.ok(v.text().includes('保存失败：id main 已存在，新建不会覆盖已有的来源与 Key'));
-  assert.equal(v.labelled('名称')[0].attrs.value, '想覆盖');
-  await v.click(v.buttons('保存')[0]);
-  assert.equal(v.admin.posts()[1].body.apiKey, SECRET, '密码框没被清掉，可以改了 id 再试');
+  assert.ok(v.text().includes('保存失败：id main 已存在，新建不会覆盖已有的来源与 Key；提交的 API Key 已清除，请重新填写'));
+  assert.equal(v.labelled('名称')[0].attrs.value, '想覆盖', '非敏感草稿留着');
+  assert.equal(v.labelled('API Key')[0].value, '', 'Key 原文在提交时已清掉');
+  assert.match(v.labelled('API Key')[0].attrs.placeholder, /上次提交的 Key 已清除/);
+  await v.click(v.buttons('新建来源')[0]);
+  assert.equal(v.admin.posts().length, 1, '没重填 Key 就不发（不会静默改成 keep）');
+  assert.ok(v.text().includes('上次提交的 API Key 已清除，请重新填写后再保存'));
+  await v.type(v.labelled('标识 id')[0], 'main2');
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('新建来源')[0]);
+  assert.deepEqual([v.admin.posts()[1].body.id, v.admin.posts()[1].body.apiKeyAction, v.admin.posts()[1].body.apiKey], ['main2', 'set', SECRET]);
+  assert.ok(!v.text().includes(SECRET));
 });
 
 test('迟到的编辑读取：先点的编辑晚到，不顶掉后来打开的那张表单，也不清它的密码框', async t => {
@@ -1013,24 +1028,43 @@ test('迟到的编辑读取：先点的编辑晚到，不顶掉后来打开的�
   assert.deepEqual([v.admin.posts()[0].body.id, v.admin.posts()[0].body.apiKey], ['s2', SECRET]);
 });
 
-test('迟到的保存结果：不关闭、不清空后来打开的另一张表单，只在页面上记下这次保存', async t => {
+test('保存在途：表单冻结，切编辑、新建、切持有机、取消、删除这一条与重复点击都不动它（含重绘）；成功后才收起', async t => {
   const slow = deferred();
-  let hold = true;
-  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2)] }, replies: { 'POST /sources': body => (hold ? slow.promise : { ...body, recordId: leafId(90), keySet: true, configRevision: 2 }) } } });
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2)] }, replies: { 'POST /sources': () => slow.promise } } });
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
   await v.type(v.labelled('名称')[0], '改一');
-  await v.click(v.buttons('保存')[0]);
-  assert.equal(v.buttons('处理中…').length, 1);
-  await v.click(inCard(v, cards(v)[1], '编辑')[0]);
   await v.type(v.labelled('API Key')[0], SECRET);
-  slow.resolve({ ...v.admin.posts()[0].body, recordId: leafId(11), keySet: true, configRevision: 2 });
+  const keyBox = v.labelled('API Key')[0];
+  keyBox.value = SECRET;
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(keyBox.value, '', '提交边界就清掉 Key 原文');
+  assert.equal(keyBox.attrs.disabled, '');
+  assert.equal(v.buttons('保存中…')[0].attrs.disabled, '');
+  assert.deepEqual(['名称', '协议', '目标持有机'].map(label => v.labelled(label)[0].attrs.disabled), ['', '', '']);
+  assert.deepEqual(['取消', '新建 Source', '测试当前配置'].map(label => v.buttons(label)[0].attrs.disabled), ['', '', '']);
+  assert.deepEqual(cards(v).slice(0, 2).map(card => inCard(v, card, '编辑')[0].attrs.disabled), ['', '']);
+  assert.equal(inCard(v, cards(v)[0], '删除')[0].attrs.disabled, '', '正在保存的这一条不能删');
+  // 处理函数也不收（不只靠 disabled）：重复点、切编辑、新建、切持有机、取消、删这一条，外加一次整页重绘。
+  await v.click(v.buttons('保存中…')[0]);
+  await v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  await v.click(v.buttons('取消')[0]);
+  await v.type(v.labelled('名称')[0], '偷改');
+  await v.type(keyBox, 'sk-late-typed');
+  await v.click(inCard(v, cards(v)[0], '删除')[0]);
+  await v.click(inCard(v, cards(v)[0], '删除这条来源')[0]);
+  await v.click(v.buttons('刷新')[0]);
+  assert.equal(v.admin.posts().length, 1, '只发了一次保存，没有删除');
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：Mac'));
+  assert.equal(v.labelled('名称')[0].attrs.value, '改一');
+  assert.equal(v.admin.calls.filter(call => call.owner === 'owner-y').length, 0, '没切到 rig');
+  slow.resolve({ ...v.admin.posts()[0].body, apiKey: undefined, recordId: leafId(11), keySet: true, configRevision: 2 });
   await flush();
   assert.ok(v.text().includes('已保存「改一」到 Mac'));
-  assert.equal(v.labelled('标识 id')[0].attrs.value, 's2', 's2 的表单还开着');
-  assert.equal(v.buttons('处理中…').length, 0);
-  hold = false;
-  await v.click(v.buttons('保存')[0]);
-  assert.deepEqual([v.admin.posts()[1].body.id, v.admin.posts()[1].body.apiKey], ['s2', SECRET], '密码框没被清');
+  assert.equal(v.labelled('标识 id').length, 0, '成功后收起');
+  assert.deepEqual([v.admin.posts()[0].body.name, v.admin.posts()[0].body.apiKey], ['改一', SECRET]);
+  assert.ok(!v.text().includes(SECRET) && !v.text().includes('sk-late-typed'));
 });
 
 test('迟到的测试与拉型号：结果不写进后来打开的表单，旧表单的忙状态也不会卡住', async t => {
@@ -1060,7 +1094,7 @@ test('同一张表单里，切换目标持有机后迟到的探测结果也作�
   slow.resolve({ ids: ['late'] });
   await flush();
   assert.equal(v.labelled('型号列表')[0].textContent, '');
-  assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
+  assert.equal(v.buttons('新建来源')[0].attrs.disabled, undefined);
 });
 
 test('删除别的来源不清正在编辑的表单的密码框；删的正是正在编辑的那条才收表单并清空', async t => {
@@ -1070,8 +1104,8 @@ test('删除别的来源不清正在编辑的表单的密码框；删的正是�
   const keyBox = v.labelled('API Key')[0];
   keyBox.value = SECRET;
   await v.click(inCard(v, cards(v)[1], '删除')[0]);
-  await v.click(inCard(v, cards(v)[1], '确认删除')[0]);
-  assert.equal(v.admin.posts().at(-1).body.id, 's2');
+  await v.click(inCard(v, cards(v)[1], '删除这条来源')[0]);
+  assert.deepEqual(v.admin.posts().at(-1).body, { target: { id: 's2', expectedRevision: 1 } });
   assert.equal(v.labelled('标识 id')[0].attrs.value, 's1', '无关的表单还在');
   assert.equal(keyBox.value, SECRET);
   await v.click(v.buttons('保存')[0]);
@@ -1079,7 +1113,7 @@ test('删除别的来源不清正在编辑的表单的密码框；删的正是�
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
   await v.type(v.labelled('API Key')[0], SECRET);
   await v.click(inCard(v, cards(v)[0], '删除')[0]);
-  await v.click(inCard(v, cards(v)[0], '确认删除')[0]);
+  await v.click(inCard(v, cards(v)[0], '删除这条来源')[0]);
   assert.equal(v.labelled('标识 id').length, 0, '删的正是编辑中的：表单收起');
   assert.equal(keyBox.value, '');
 });
@@ -1154,4 +1188,706 @@ test('编辑保存遇到过期表单的 409：展示冲突提示，保留已填�
   assert.equal(Object.hasOwn(v.admin.posts()[0].body, 'createOnly'), false);
   assert.ok(v.text().includes('保存失败：来源已被修改或删除，请刷新后重试'));
   assert.equal(v.labelled('名称')[0].attrs.value, '过期的改名', '表单与已填内容还在');
+});
+
+// ——— 底栏、在途保护与结果不明的核对 ———
+const unknownSave = () => { throw refused('timeout', '等不到回答', 'unknown'); };
+const footBar = v => v.page.all(n => n.attrs?.class === 'line bar', v.classes('foot')[0])[0];
+
+test('路由策略底栏：左「放弃修改」、右「保存策略」；放弃修改恢复到最近一次加载或保存的那一版，不发请求、不动 base', async t => {
+  const v = await open(t, [X], { answers: { x: { save: () => ({ version: { generation: 4, editor: 'owner-x' } }) } } });
+  assert.deepEqual(footBar(v).children.map(button => [button.textContent, button.attrs.disabled]), [['放弃修改', ''], ['保存策略', '']], '没改动时都不可用');
+  assert.equal(v.buttons('重新加载').length, 1, '没改动时可以重新加载');
+  await v.type(v.labelled('组名')[0], 'typed');
+  assert.equal(v.buttons('放弃修改')[0].attrs.disabled, undefined);
+  await v.click(v.buttons('放弃修改')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'g');
+  assert.ok(!v.text().includes('有尚未保存的修改'));
+  assert.deepEqual([v.log.calls, v.log.queries.length], [[], 1], '只有开头那次 status');
+  await v.type(v.labelled('组名')[0], 'saved');
+  await v.click(v.buttons('保存策略')[0]);
+  await v.type(v.labelled('组名')[0], 'again');
+  await v.click(v.buttons('放弃修改')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'saved', '恢复到刚保存的那一版');
+  await v.type(v.labelled('组名')[0], 'third');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [{ generation: 4, editor: 'owner-x' }, ['third']]);
+});
+
+test('保存策略在途：重复点击只发一次，放弃修改锁着；明确拒绝就地报错、草稿留着、可以改了再存', async t => {
+  const reply = deferred();
+  const v = await open(t, [X], { answers: { x: { save: () => reply.promise } } });
+  await v.type(v.labelled('组名')[0], 'A');
+  await v.click(v.buttons('保存策略')[0]);
+  await v.click(v.buttons('保存中…')[0]);
+  assert.equal(v.buttons('放弃修改')[0].attrs.disabled, '');
+  await v.click(v.buttons('放弃修改')[0]);
+  assert.equal(v.buttons('重新加载').length, 0);
+  assert.equal(v.log.calls.length, 1);
+  reply.reject(refused('invalid_input', '组名不合规'));
+  await flush();
+  assert.ok(v.text().includes('保存失败：组名不合规'));
+  assert.equal(v.labelled('组名')[0].attrs.value, 'A', '放弃修改没有在写入中生效');
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, undefined);
+  assert.equal(v.buttons('核对保存结果').length, 0, '明确拒绝不需要核对');
+});
+
+test('保存策略结果不明：锁住保存与放弃修改，只读「核对保存结果」查原节点；仍是保存前的版本 → 没生效，可再存且 base 不变', async t => {
+  const v = await open(t, [mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), Y], { answers: { x: { save: unknownSave } } });
+  await v.type(v.labelled('组名')[0], 'g2');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+  await v.click(v.buttons('保存策略')[0]);
+  await v.click(v.buttons('放弃修改')[0]);
+  assert.equal(v.log.calls.length, 1, '不盲重发');
+  const before = v.log.queries.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']], '只读查原节点，不调 save');
+  assert.ok(v.text().includes('核对结果：Mac 仍是保存前的版本，这次保存没有生效；草稿留着'));
+  assert.equal(v.buttons('核对保存结果').length, 0);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'g2');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], ['rec-y', { generation: 3, editor: 'owner-x' }, ['g2']]);
+});
+
+test('核对失败可再核对；有这台编辑、内容一致的新版本才算已保存：base 换成它，核对途中的新修改仍是未保存', async t => {
+  const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), gate = {};
+  const v = await open(t, [x, Y], { answers: { x: { save: unknownSave, status: (input, n) => (gate.status ? gate.status() : statusOf(n)) } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  gate.status = () => { throw new Error('离线'); };
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对失败：Mac（离线），保存结果仍未知'));
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
+  const reply = deferred();
+  gate.status = () => reply.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  await v.click(v.buttons('核对中…')[0]);
+  assert.equal(v.log.queries.filter(q => q.ref.id === 'rec-x').length, 3, '开头一次、核对两次；核对中重复点不再发');
+  await v.type(v.labelled('组名')[0], 'newer');
+  publish(v, x, [4, 'owner-x'], { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } });
+  reply.resolve(statusOf(x));
+  await flush();
+  assert.ok(v.text().includes('核对结果：已保存，新版本是第 4 版；之后又有新的修改，还没保存'));
+  assert.ok(v.text().includes('有尚未保存的修改'), '旧回包不清掉新修改');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [{ generation: 4, editor: 'owner-x' }, ['newer']]);
+});
+
+test('核对时版本变了但不是这次提交的（别的编辑者，或同一台写下的别的内容）：没同步到本页就等再核对；同步到了也不当成功、不改 base，按冲突留草稿', async t => {
+  const ours = { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } }, other = { mine: { tiers: free([[2, 'm9']]) } };
+  for (const [editor, spec] of [['owner-y', ours], ['owner-x', other]]) {
+    const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] });
+    let moved = false;
+    const v = await open(t, [x, Y], { answers: { x: { save: () => { moved = true; unknownSave(); }, status: () => ({ ...statusOf(x), ...(moved ? { version: { generation: 4, editor } } : {}) }) } } });
+    await v.type(v.labelled('组名')[0], 'mine');
+    await v.click(v.buttons('保存策略')[0]);
+    await v.click(v.buttons('核对保存结果')[0]);
+    assert.ok(v.text().includes('核对：Mac 已是第 4 版，这一版还没同步到本页，稍后再核对'));
+    assert.equal(v.buttons('核对保存结果').length, 1);
+    publish(v, x, [4, editor], spec);
+    await flush();
+    await v.click(v.buttons('核对保存结果')[0]);
+    assert.ok(v.text().includes('核对结果：Mac 已是第 4 版，不是这次提交写下的那一版（可能被别处更新或已被取代），确认不了这次保存；草稿留着，没有覆盖'), editor);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'mine');
+    assert.equal(v.buttons('保存策略')[0].attrs.disabled, '', '不推进 base，也不解锁去盲存');
+    assert.equal(v.buttons('核对保存结果').length, 1, '核对路径还在');
+    await v.click(v.buttons('保存策略')[0]);
+    assert.equal(v.log.calls.length, 1);
+    await v.click(v.buttons('放弃修改并重新加载')[0]);
+    assert.equal(v.buttons('核对保存结果').length, 0, '人明确放弃草稿、重新加载成功才了结');
+    assert.equal(v.labelled('组名')[0].attrs.value, 'g');
+  }
+});
+
+test('核对只认原节点这次读到的确切版本：别的节点上有一份这次提交的旧快照也不结案；被取代、没同步时不推进 base、不清稿', async t => {
+  const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 });
+  let moved = false;
+  const v = await open(t, [x, y], { answers: { x: { save: () => { moved = true; unknownSave(); }, status: () => ({ ...statusOf(x), ...(moved ? { version: { generation: 5, editor: 'owner-z' } } : {}) }) } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  publish(v, y, [4, 'owner-x'], { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } });   // 这次提交的确实写下过，但已被第 5 版取代
+  await flush();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对：Mac 已是第 5 版，这一版还没同步到本页，稍后再核对'), '不拿 rig 上的第 4 版结案');
+  assert.ok(!v.text().includes('已保存'));
+  publish(v, x, [5, 'owner-z'], { other: { tiers: free([[2, 'm9']]) } });
+  await flush();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 已是第 5 版，不是这次提交写下的那一版'));
+  assert.ok(v.text().includes('有尚未保存的修改'), '不清稿');
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
+  assert.equal(v.log.calls.length, 1, '不重发');
+});
+
+test('保存时候选都明确没写（effects: none）或根本没发出去：按「保存失败」可重试，不进结果不明，保存态一定解除', async t => {
+  const none = () => { throw refused('unavailable', '节点离线', 'none'); };
+  let v = await open(t, [X, Y], { answers: { x: { save: none }, y: { save: none } } });
+  await v.type(v.labelled('组名')[0], 'g2');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(v.log.calls.map(call => call.ref.id), ['rec-x', 'rec-y']);
+  assert.ok(v.text().includes('保存失败：没有能连上的节点，这次没有写入任何节点'));
+  assert.equal(v.buttons('核对保存结果').length, 0);
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, undefined, '可以重试');
+  v = await open(t, [X]);
+  await v.type(v.labelled('组名')[0], 'g3');
+  v.host.down.add('x');
+  await v.click(v.buttons('刷新')[0]);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(v.log.calls, [], '一次都没发出去');
+  assert.ok(v.text().includes('保存失败：没有能连上的节点'));
+  assert.deepEqual([v.buttons('保存中…').length, v.buttons('核对保存结果').length], [0, 0], '保存态解除');
+  v.host.down.clear();
+  await v.click(v.buttons('重试连接')[0]);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, Object.keys(lastSave(v.log).input.groups)], [1, ['g3']]);
+});
+
+test('来源表单：测试与拉取在正文，底栏左「取消」、右「新建来源」或「保存」；按钮都是 type=button，文本框里回车不触发任何动作', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1)] } } });
+  const bar = () => v.page.all(n => n.attrs?.class === 'line bar', v.classes('card form')[0])[0];
+  await v.click(v.buttons('新建 Source')[0]);
+  assert.deepEqual(bar().children.map(button => button.textContent), ['取消', '新建来源']);
+  const body = v.page.all(n => n.attrs?.class === 'line' && n.children.some(c => c.textContent === '测试当前配置'), v.classes('card form')[0])[0];
+  assert.deepEqual(body.children.map(button => button.textContent), ['测试当前配置', '拉取并回填型号'], '辅助操作在正文');
+  await v.click(v.buttons('取消')[0]);
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  assert.deepEqual(bar().children.map(button => button.textContent), ['取消', '保存']);
+  await v.click(inCard(v, cards(v)[0], '删除')[0]);
+  await v.type(v.labelled('API Key')[0], SECRET);
+  const before = v.admin.calls.length;
+  for (const field of v.page.all(n => n.tag === 'input' || n.tag === 'textarea')) field.fire('keydown', { key: 'Enter' });
+  await flush();
+  assert.equal(v.admin.calls.length, before, '回车不发任何请求');
+  assert.equal(inCard(v, cards(v)[0], '删除这条来源').length, 1, '删除确认还在等点');
+  assert.equal(v.page.all(n => n.tag === 'form').length, 0, '没有会被回车隐式提交的表单');
+  assert.ok(v.page.all(n => n.tag === 'button').every(button => button.attrs.type === 'button'));
+});
+
+test('保存在途时迟到的编辑读取不顶掉正在保存的表单', async t => {
+  const slowRead = deferred(), slowSave = deferred();
+  let hold = false;
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2)] }, replies: {
+    'GET /sources': () => (hold ? slowRead.promise : { sources: [entry(1), entry(2)] }), 'POST /sources': () => slowSave.promise } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  hold = true;
+  const late = v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  hold = false;
+  await v.click(v.buttons('保存')[0]);
+  slowRead.resolve({ sources: [entry(1), entry(2)] });
+  await late;
+  await flush();
+  assert.ok(v.text().includes('编辑 s1'), '读到了也不换表单');
+  slowSave.resolve({ ...v.admin.posts()[0].body, recordId: leafId(11), keySet: true, configRevision: 2 });
+  await flush();
+  assert.ok(v.text().includes('已保存「来源1」到 Mac'));
+  assert.equal(v.labelled('标识 id').length, 0);
+});
+
+test('来源保存结果不明（连不上或 5xx，只改公开配置）：锁住保存与切换，只读核对原持有机；核对失败可再核对，没写下的可再存，写下了的收起', async t => {
+  let mode = 'down', held = null;
+  const stored = [entry(1, { configRevision: 3 })];
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: {
+    'POST /sources': () => { if (mode === 'down') throw new Error('连接中断'); return [502, { error: { message: '网关超时' } }]; },
+    'GET /sources': () => { if (mode === 'readfail') throw new Error('读超时'); return held ?? { sources: stored }; } } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '改名');
+  await v.click(v.buttons('保存')[0]);
+  assert.ok(v.text().includes('保存结果未知：连接中断。可能已经写入，先核对 Mac 上的现状，确认前不能再保存'));
+  assert.deepEqual([v.buttons('保存')[0].attrs.disabled, v.buttons('取消')[0].attrs.disabled, v.labelled('目标持有机')[0].attrs.disabled], ['', undefined, '']);
+  await v.click(v.buttons('保存')[0]);
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  assert.equal(v.admin.posts().length, 1, '不盲重发');
+  assert.ok(v.text().includes('编辑 s1'));
+  v.admin.calls.length = 0;
+  mode = 'readfail';
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.admin.calls.map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-x']], '只读原持有机');
+  assert.ok(v.text().includes('核对失败：读不到 Mac 的配置（读超时），保存结果仍未知，可以再核对'));
+  mode = 'ok';
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 上没有这次保存，可以再保存'));
+  assert.equal(v.labelled('名称')[0].attrs.value, '改名', '非敏感草稿留着');
+  await v.click(v.buttons('保存')[0]);
+  assert.ok(v.text().includes('保存结果未知：网关超时'), '5xx 也算结果不明');
+  // 持有机上其实写下了：公开内容与版本都对得上才算。核对途中重复点、取消都不收。
+  stored[0] = { ...stored[0], name: '改名', configRevision: 4 };
+  const gate = deferred();
+  held = gate.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  await v.click(v.buttons('核对中…')[0]);
+  assert.equal(v.buttons('取消')[0].attrs.disabled, '');
+  await v.click(v.buttons('取消')[0]);
+  gate.resolve({ sources: stored });
+  await flush();
+  assert.ok(v.text().includes('核对结果：已保存「改名」到 Mac（配置第 4 版）'));
+  assert.equal(v.labelled('标识 id').length, 0, '确认写下了才收起');
+  assert.equal(v.admin.calls.filter(call => call.path === '/sources' && call.method === 'GET').length >= 3, true);
+});
+
+test('设置或清除 Key 的保存结果不明：公开配置与 Key 分开陈述，keySet 与版本都不拿来归因，保持未决并给人工出口；不留 Key 原文', async t => {
+  for (const [label, after, action] of [
+    ['新版本、公开字段相同、keySet=true', { name: '改名', configRevision: 4, keySet: true }, 'set'],
+    ['版本没变', {}, 'set'],
+    ['清除：新版本、keySet=false', { name: '改名', configRevision: 4, keySet: false }, 'clear'],
+  ]) {
+    const stored = [entry(1, { configRevision: 3, keySet: true })];
+    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': () => { throw new Error('连接中断'); } } } });
+    await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+    await v.type(v.labelled('名称')[0], '改名');
+    if (action === 'set') await v.type(v.labelled('API Key')[0], SECRET); else await v.tick(v.box('清除已配置的 Key')[0], true);
+    await v.click(v.buttons('保存')[0]);
+    stored[0] = { ...stored[0], ...after };
+    await v.click(v.buttons('核对保存结果')[0]);
+    const text = v.text();
+    assert.ok(text.includes(`公开配置：Mac 上的「s1」是配置第 ${stored[0].configRevision} 版`), label);
+    assert.ok(text.includes(`Key：持有机显示${stored[0].keySet ? '已配置' : '未配置'}`), label);
+    assert.ok(text.includes('版本没变也不能说明 Key 没动过，这次保存仍未决') && text.includes('「测试连接」'), label);
+    assert.ok(!text.includes('核对结果：已保存') && !text.includes('没有这次保存'), `${label}：不归因`);
+    assert.equal(v.labelled('标识 id').length, 1, `${label}：表单留着`);
+    assert.equal(v.labelled('名称')[0].attrs.value, '改名');
+    assert.deepEqual([v.buttons('保存')[0].attrs.disabled, v.buttons('取消')[0].attrs.disabled, v.buttons('核对保存结果').length], ['', undefined, 1], `${label}：不自动重写，可再核对或取消`);
+    assert.equal(v.admin.posts().length, 1);
+    assert.ok(!text.includes(SECRET) && v.labelled('API Key').every(box => box.value === ''));
+    await v.click(v.buttons('取消')[0]);
+    assert.equal(v.labelled('标识 id').length, 0);
+  }
+});
+
+test('新建结果不明，核对到同 id 另有内容：不当成功，草稿留着，再保存仍带 createOnly', async t => {
+  const stored = [];
+  let fail = true;
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': body => { if (fail) throw new Error('断开'); return { ...body, apiKey: undefined, recordId: leafId(90), keySet: false, configRevision: 1 }; } } } });
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('名称')[0], '我的');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1/');
+  await v.click(v.buttons('新建来源')[0]);
+  stored.push(entry(5, { id: 'n1', name: '别人的', baseUrl: 'https://n.example.com/v1', configRevision: 1 }));
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 上的「n1」是配置第 1 版，与这次提交的不一致，没法确认这次保存；草稿留着'));
+  assert.equal(v.labelled('名称')[0].attrs.value, '我的');
+  stored[0] = { ...stored[0], name: ' 我的 ' };
+  fail = false;
+  await v.click(v.buttons('新建来源')[0]);
+  assert.equal(v.admin.posts().at(-1).body.createOnly, true);
+});
+
+test('删除在途：确认与进度留在原处，取消与删除都锁着、重复点只发一次，这一条不能编辑；结果不明先核对原持有机', async t => {
+  const reply = deferred();
+  let readFail = false;
+  const v = await openSources(t, undefined, { admin: { replies: {
+    'POST /sources/delete': () => reply.promise,
+    'GET /sources': (body, owner) => { if (readFail) throw new Error('读超时'); return { sources: owner === 'owner-y' ? [entry(4, { owner: 'owner-y', name: 'D 克劳德' })] : [] }; } } } });
+  await v.click(inCard(v, cards(v)[3], '删除')[0]);
+  await v.click(inCard(v, cards(v)[3], '删除这条来源')[0]);
+  const bar = v.page.all(n => n.attrs?.class === 'line bar', cards(v)[3])[0];
+  assert.deepEqual(bar.children.map(button => [button.textContent, button.attrs.disabled]), [['取消', ''], ['删除中…', '']]);
+  await v.click(inCard(v, cards(v)[3], '取消')[0]);
+  await v.click(inCard(v, cards(v)[3], '删除中…')[0]);
+  await v.click(inCard(v, cards(v)[3], '编辑')[0]);
+  assert.equal(v.admin.posts().length, 1);
+  assert.equal(inCard(v, cards(v)[3], '删除中…').length, 1, '确认没被收起');
+  assert.equal(v.labelled('标识 id').length, 0, '没打开编辑');
+  reply.reject(new Error('连接中断'));
+  await flush();
+  const pendingText = () => v.classes('card unsettled')[0]?.textContent ?? '';
+  assert.ok(pendingText().includes('D 克劳德（s4 · rig）') && pendingText().includes('删除结果未知：连接中断。先核对 rig 上还有没有这条来源，确认前不能再删'));
+  assert.deepEqual([inCard(v, cards(v)[3], '删除').length, inCard(v, cards(v)[3], '删除这条来源').length, inCard(v, cards(v)[3], '核对删除结果').length, v.buttons('核对删除结果').length], [0, 0, 0, 1], '只在一处显示');
+  v.admin.calls.length = 0;
+  readFail = true;
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.deepEqual(v.admin.calls.map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-y']]);
+  assert.ok(pendingText().includes('核对失败：读不到 rig 的配置（读超时），删除结果仍未知，可以再核对'));
+  readFail = false;
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.ok(pendingText().includes('核对结果：rig 上「D 克劳德」（s4，配置第 1 版）的配置仍在，删除未完成'));
+  assert.ok(!v.text().includes('没有生效'));
+  assert.deepEqual([v.buttons('再次删除…').length, inCard(v, cards(v)[3], '删除').length], [1, 0], '再删只在待核对处、要显式确认');
+  assert.deepEqual(v.admin.posts(), [], '核对只读，没有重发删除');
+});
+
+test('删除结果不明（5xx）后核对到已没有这条：记为已删除并重读', async t => {
+  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/delete': () => [500, { error: { message: '写盘失败' } }], 'GET /sources': () => ({ sources: [] }) } } });
+  await v.click(inCard(v, cards(v)[0], '删除')[0]);
+  await v.click(inCard(v, cards(v)[0], '删除这条来源')[0]);
+  assert.ok(v.classes('card unsettled')[0].textContent.includes('删除结果未知：写盘失败'));
+  const before = statusCount(v);
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 上已没有「A 聊天」'));
+  assert.equal(statusCount(v), before + 1, '确认删了才重读 status');
+});
+
+test('待核对的删除不依赖总览：目录里这条消失了仍按原持有机与来源列出，只读核对原机实际配置，不据目录消失断言删除成功', async t => {
+  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/delete': () => { throw new Error('连接中断'); }, 'GET /sources': (body, owner) => ({ sources: owner === 'owner-y' ? [entry(4, { owner: 'owner-y', name: 'D 克劳德' })] : [] }) } } });
+  await v.click(inCard(v, cards(v)[3], '删除')[0]);
+  await v.click(inCard(v, cards(v)[3], '删除这条来源')[0]);
+  v.nodes[0].sources = SOURCES.filter(source => source.id !== 's4');   // 锚点的目录里这条没了
+  await v.click(v.buttons('刷新')[0]);
+  assert.ok(!cards(v).some(card => card.textContent.includes('D 克劳德')));
+  assert.ok(v.classes('card unsettled')[0].textContent.includes('D 克劳德（s4 · rig）'), '仍列着，没当成删掉了');
+  assert.ok(!v.text().includes('已删除'));
+  v.admin.calls.length = 0;
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.deepEqual(v.admin.calls.map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-y']]);
+  assert.ok(v.classes('card unsettled')[0].textContent.includes('核对结果：rig 上「D 克劳德」（s4，配置第 1 版）的配置仍在，删除未完成'), '以原机实际配置为准，目录没了入口仍在');
+});
+
+// 两台机器上各有一条 id 为 s1 的来源：Mac 的与 rig 的。
+const TWINS = [src(1, { name: 'A 聊天' }), src(1, { ...rig, offline: false, recordId: leafId(31), name: 'rig 同名' })];
+const twinsAdmin = replies => ({ admin: { entries: { 'owner-x': [entry(1)], 'owner-y': [entry(1, { owner: 'owner-y', name: 'rig 同名' })] }, replies } });
+const cardOf = (v, name) => { const card = cards(v).find(each => each.textContent.startsWith(name)); assert.ok(card, name); return card; };
+
+test('同一持有机上同一来源的保存与删除互斥：编辑中开始删除，表单冻结、不能保存，删除的回包不清之后的草稿；正在保存的不能删；别机同名的不受影响', async t => {
+  const deleted = deferred(), saved = deferred();
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: TWINS }), Y], twinsAdmin({ 'POST /sources/delete': () => deleted.promise, 'POST /sources': () => saved.promise }));
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '改了一半');
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.deepEqual([v.buttons('保存')[0].attrs.disabled, v.labelled('名称')[0].attrs.disabled, v.labelled('API Key')[0].attrs.disabled], ['', '', '']);
+  await v.click(v.buttons('保存')[0]);
+  await v.type(v.labelled('名称')[0], '删除途中又改');
+  assert.equal(v.admin.posts().filter(call => call.path === '/sources').length, 0, '删除在途时不能保存这一条');
+  deleted.reject(new Error('连接中断'));   // 删除结果不明：仍冻结
+  await flush();
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().filter(call => call.path === '/sources').length, 0);
+  assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+  // 同一持有机上用同一 id 新建也不行（删除还没结案）。
+  await v.click(v.buttons('取消')[0]);
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 's1');
+  await v.type(v.labelled('名称')[0], '同 id 新建');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  await v.click(v.buttons('新建来源')[0]);
+  assert.ok(v.text().includes('Mac 上「s1」的删除还没结案，先等删除完成或核对删除结果'));
+  assert.equal(v.admin.posts().filter(call => call.path === '/sources').length, 0);
+  // 别机的同名来源照常：可以编辑、保存。
+  await v.click(v.buttons('取消')[0]);
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '编辑')[0]);
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：rig'));
+  assert.equal(v.buttons('保存')[0].attrs.disabled, undefined, 'rig 的 s1 没被 Mac 的删除锁住');
+  await v.type(v.labelled('名称')[0], 'rig 改名');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.admin.posts().filter(call => call.path === '/sources').map(call => [call.owner, call.body.id]), [['owner-y', 's1']]);
+  // 反方向：rig 的 s1 正在保存，它的「删除」锁着；Mac 的 s1（删除待核对）不受这次保存影响。
+  assert.equal(inCard(v, cardOf(v, 'rig 同名'), '删除')[0].attrs.disabled, '');
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '删除这条来源')[0]);
+  assert.equal(v.admin.posts().filter(call => call.path === '/sources/delete').length, 1, '正在保存的这一条不能删');
+  saved.resolve({ ...entry(1, { owner: 'owner-y', name: 'rig 改名' }), configRevision: 2 });
+  await flush();
+  assert.ok(v.text().includes('已保存「rig 改名」到 rig'));
+});
+
+test('编辑读取在途时开始删除同一条：读回后不挂上表单；删除成功只收起删除前打开的那张', async t => {
+  const read = deferred(), deleted = deferred();
+  let hold = false;
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: TWINS }), Y], twinsAdmin({
+    'GET /sources': (body, owner) => (hold ? read.promise : { sources: owner === 'owner-y' ? [entry(1, { owner: 'owner-y', name: 'rig 同名' })] : [entry(1)] }), 'POST /sources/delete': () => deleted.promise }));
+  hold = true;
+  const late = v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  hold = false;
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  read.resolve({ sources: [entry(1)] });
+  await late;
+  await flush();
+  assert.equal(v.labelled('标识 id').length, 0, '迟到的编辑读取没有挂上正在删除的那条');
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], 'rig 新草稿');
+  deleted.resolve({ id: 's1', deleted: true });
+  await flush();
+  assert.ok(v.text().includes('已删除「A 聊天」（Mac）'));
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：rig'), 'Mac 的删除回包不收起 rig 同名来源的表单');
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().at(-1).body.name, 'rig 新草稿');
+});
+
+test('删除先完成、标记已清，此前发出的编辑读取晚到也不挂回表单；别机同名来源与之后新发的读取照常', async t => {
+  const read = deferred();
+  let hold = false;
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: TWINS }), Y], twinsAdmin({
+    'GET /sources': (body, owner) => (hold ? read.promise : { sources: owner === 'owner-y' ? [entry(1, { owner: 'owner-y', name: 'rig 同名' })] : [entry(1)] }) }));
+  hold = true;
+  const late = v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  hold = false;
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.ok(v.text().includes('已删除「A 聊天」（Mac）'), '删除先完成');
+  assert.equal(v.classes('card unsettled').length, 0, '删除标记已清');
+  read.resolve({ sources: [entry(1)] });
+  await late;
+  await flush();
+  assert.equal(v.labelled('标识 id').length, 0, '旧的编辑读取没有挂回已删除的那条');
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '编辑')[0]);
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：rig'), '别机同名、之后新发的读取照常挂上');
+});
+
+// 待核对冲突：Mac 上保存结果不明，核对到 Mac 已是别人写的第 4 版；之后锚点是 rig，测试给了 rigStatus.fn 后它的 status 由它控制，给了 rigStatus.mac 后 Mac（核对查的原节点）的由它控制。
+async function conflicted(t, rigStatus) {
+  const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 });
+  let moved = false;
+  const v = await open(t, [x, y], { answers: {
+    x: { save: () => { moved = true; unknownSave(); }, status: () => (rigStatus.mac ? rigStatus.mac() : { ...statusOf(x), ...(moved ? { version: { generation: 4, editor: 'owner-q' } } : {}) }) },
+    y: { status: () => (rigStatus.fn ? rigStatus.fn() : statusOf(y)) } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  publish(v, x, [4, 'owner-q'], { other: { tiers: free([[2, 'm9']]) } });
+  await flush();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('不是这次提交写下的那一版'));
+  return v;
+}
+
+test('待核对冲突时放弃并重载，但这次 status 的版本缺快照：不清稿、不丢核对入口，提示可重试；快照到了再重载才替换', async t => {
+  const rigStatus = {};
+  const v = await conflicted(t, rigStatus);
+  rigStatus.fn = () => ({ ...statusOf(v.nodes[1]), version: { generation: 5, editor: 'owner-q' } });   // rig 已是第 5 版，本页还没有这一版的记录
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.ok(v.text().includes('没有重新加载：锚点已应用的第 5 版还没同步到本页，草稿留着，可以重试'));
+  assert.equal(v.labelled('组名')[0].attrs.value, 'mine', '不清稿');
+  assert.deepEqual([v.buttons('核对保存结果').length, v.buttons('放弃修改并重新加载').length], [1, 1], '核对与重载入口都在');
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
+  rigStatus.fn = null;
+  publish(v, v.nodes[1], [5, 'owner-q'], { other: { tiers: free([[2, 'm9']]) } });
+  await flush();
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'other');
+  assert.equal(v.buttons('核对保存结果').length, 0);
+  v.log.calls.length = 0;
+  await v.type(v.labelled('组名')[0], 'other2');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(lastSave(v.log).input.base, { generation: 5, editor: 'owner-q' }, '草稿、base 与未决一并换成这次读到的那一版');
+});
+
+test('重载途中又改了草稿：回包不覆盖新修改，核对入口留着，提示可重试', async t => {
+  const reply = deferred(), rigStatus = {};
+  const v = await conflicted(t, rigStatus);
+  rigStatus.fn = () => reply.promise;
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  await v.type(v.labelled('组名')[0], 'newer');
+  reply.resolve(statusOf(v.nodes[1]));
+  await flush();
+  assert.ok(v.text().includes('没有重新加载：这期间草稿又有新的修改，草稿留着，可以重试'));
+  assert.equal(v.labelled('组名')[0].attrs.value, 'newer', '新修改没被旧回包覆盖');
+  assert.deepEqual([v.buttons('核对保存结果').length, v.buttons('保存策略')[0].attrs.disabled], [1, '']);
+  assert.ok(v.text().includes('有尚未保存的修改'));
+});
+
+for (const order of ['旧重载先回', '核对先结束']) test(`冲突下先点放弃修改并重新加载、再点核对保存结果（${order}）：核对一开始旧重载就作废，不清草稿、base、核对入口，也不盖掉核对的提示；之后正常重载仍可用`, async t => {
+  const conflictNote = '核对结果：Mac 已是第 4 版，不是这次提交写下的那一版';
+  {
+    const rigStatus = {}, reloadReply = deferred(), verifyReply = deferred();
+    const v = await conflicted(t, rigStatus);
+    rigStatus.fn = () => reloadReply.promise;
+    await v.click(v.buttons('放弃修改并重新加载')[0]);
+    const verifying = statusOf(v.nodes[0]);
+    rigStatus.mac = () => (order === '旧重载先回' ? verifyReply.promise : verifying);
+    await v.click(v.buttons('核对保存结果')[0]);
+    if (order === '旧重载先回') {
+      reloadReply.resolve(statusOf(v.nodes[1]));   // rig 第 3 版、快照齐全：旧重载若生效就会换掉草稿
+      await flush();
+      assert.equal(v.buttons('核对中…').length, 1, `${order}：核对还在进行`);
+      verifyReply.resolve(verifying);
+    } else {
+      assert.ok(v.text().includes(conflictNote), `${order}：核对先结束，仍冲突`);
+      reloadReply.resolve(statusOf(v.nodes[1]));
+    }
+    await flush();
+    assert.ok(v.text().includes(conflictNote), `${order}：提示是核对的结果`);
+    assert.ok(!v.text().includes('没有重新加载'), `${order}：旧重载没盖掉提示`);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'mine', `${order}：草稿留着`);
+    assert.deepEqual([v.buttons('核对保存结果').length, v.buttons('保存策略')[0].attrs.disabled], [1, ''], `${order}：核对入口与未决留着`);
+    rigStatus.fn = null;
+    rigStatus.mac = null;
+    await v.click(v.buttons('放弃修改并重新加载')[0]);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'g', `${order}：正常重新发起的重载照常替换`);
+    assert.equal(v.buttons('核对保存结果').length, 0);
+    v.log.calls.length = 0;
+    await v.type(v.labelled('组名')[0], 'g2');
+    await v.click(v.buttons('保存策略')[0]);
+    assert.deepEqual(lastSave(v.log).input.base, { generation: 3, editor: 'owner-x' }, `${order}：base 换成正常重载读到的那一版`);
+  }
+});
+
+// #1：编辑 A 时点了编辑 B（读取在途），接着保存 A；保存一开始 B 的读取就作废，不论它先回还是保存先结束，都不挂 B、不清这次保存的提示与草稿。
+for (const order of ['编辑读取先回', '保存先结束']) for (const outcome of ['成功', '失败']) test(`保存一开始就作废此前的编辑读取（${order}，保存${outcome}）：不挂回表单、不清提示与草稿；之后新发的编辑照常`, async t => {
+  const slowRead = deferred(), slowSave = deferred();
+  let hold = false;
+  const v = await openSources(t, undefined, { admin: { replies: {
+    'GET /sources': () => (hold ? slowRead.promise : { sources: [entry(1), entry(2)] }), 'POST /sources': () => slowSave.promise } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('名称')[0], 'A 草稿');
+  hold = true;
+  const late = v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  hold = false;
+  await v.click(v.buttons('保存')[0]);
+  const finish = async () => { slowSave.resolve(outcome === '成功' ? { ...entry(1, { name: 'A 草稿' }), configRevision: 4 } : [400, { error: { message: '名称不合规' } }]); await flush(); };
+  const answer = async () => { slowRead.resolve({ sources: [entry(1), entry(2)] }); await late; await flush(); };
+  if (order === '编辑读取先回') { await answer(); await finish(); } else { await finish(); await answer(); }
+  if (outcome === '成功') {
+    assert.ok(v.text().includes('已保存「A 草稿」到 Mac（配置第 4 版）'), `${order}：成功提示还在`);
+    assert.equal(v.labelled('标识 id').length, 0, `${order}：旧读取没把 B 挂上来`);
+  } else {
+    assert.ok(v.text().includes('保存失败：名称不合规'), `${order}：失败提示还在`);
+    assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.labelled('名称')[0].attrs.value], ['s1', 'A 草稿'], `${order}：A 的草稿没被 B 换掉`);
+  }
+  await v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's2', '保存后新发的编辑照常挂上');
+});
+
+// #2：持有机先撤目录记录、再删本地配置；核对到配置仍在只说「删除未完成」，入口按持有机 + id 留在待核对处，目录没了也能核对、显式确认再删；别机同 id 的不受影响。
+test('删除未完成：配置仍在时入口留着、显示当前目标，再删要显式确认且只发原持有机的这一条；再删失败仍可核对，确认没有了才结案；未结案前同机同 id 不能保存', async t => {
+  let reply = () => { throw new Error('连接中断'); }, onRig = [entry(1, { owner: 'owner-y', name: 'rig 现名' })];
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: TWINS }), Y], { admin: { entries: { 'owner-x': [entry(1)] }, replies: {
+    'POST /sources/delete': () => reply(), 'GET /sources': (body, owner) => ({ sources: owner === 'owner-y' ? onRig : [entry(1)] }) } } });
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '删除这条来源')[0]);
+  v.nodes[0].sources = [TWINS[0]];   // 持有机已先撤下目录记录
+  await v.click(v.buttons('刷新')[0]);
+  const panel = () => v.classes('card unsettled')[0]?.textContent ?? '';
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.ok(panel().includes('rig 现名（s1 · rig）') && panel().includes('核对结果：rig 上「rig 现名」（s1，配置第 1 版）的配置仍在，删除未完成'), '显示当前目标，只说删除未完成');
+  assert.ok(!v.text().includes('没有生效'));
+  // 未结案：同一持有机上同 id 不能新建；别机（Mac）的 s1 照常编辑。
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 's1');
+  await v.type(v.labelled('名称')[0], '同 id 新建');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  await v.click(v.buttons('新建来源')[0]);
+  assert.ok(v.text().includes('rig 上「s1」的删除还没结案'));
+  await v.click(v.buttons('取消')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：Mac'));
+  await v.click(v.buttons('取消')[0]);
+  // 再删：先「再次删除…」看确认，取消不发；确认才发，且只发 rig 的 s1。
+  v.admin.calls.length = 0;
+  await v.click(v.buttons('再次删除…')[0]);
+  assert.ok(panel().includes('再删一次 rig 上的「rig 现名」（s1，配置第 1 版）？'));
+  await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '取消', v.classes('card unsettled')[0])[0]);
+  assert.deepEqual(v.admin.posts(), [], '取消不发');
+  await v.click(v.buttons('再次删除…')[0]);
+  await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '删除这条来源', v.classes('card unsettled')[0])[0]);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-y', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }]]);
+  assert.ok(panel().includes('删除结果未知：连接中断') && v.buttons('核对删除结果').length === 1, '再删失败仍可核对');
+  await v.click(v.buttons('核对删除结果')[0]);
+  reply = () => [404, { error: { message: '没有这条来源' } }];
+  await v.click(v.buttons('再次删除…')[0]);
+  await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '删除这条来源', v.classes('card unsettled')[0])[0]);
+  assert.ok(panel().includes('没有删除：没有这条来源') && v.buttons('核对删除结果').length === 1, '明确拒绝也留着核对入口');
+  assert.equal(v.admin.posts().length, 2);
+  onRig = [];
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.ok(v.text().includes('核对结果：rig 上已没有「rig 现名」'));
+  assert.equal(v.classes('card unsettled').length, 0, '确认没有了才结案');
+  assert.equal(v.admin.posts().length, 2, '核对只读');
+});
+
+// #3：冲突后再核对，节点离线或这一版缺快照，提示换了，重载入口仍跟着 pending.conflict；核对中禁用，结束后可用。
+for (const kind of ['离线', '缺快照']) test(`冲突后再核对${kind}：「放弃修改并重新加载」仍在，核对中禁用、结束可用，点了照常重载`, async t => {
+  const rigStatus = {}, reply = deferred();
+  const v = await conflicted(t, rigStatus);
+  rigStatus.mac = () => reply.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.buttons('放弃修改并重新加载').map(b => b.attrs.disabled), [''], '核对中禁用');
+  if (kind === '离线') reply.reject(new Error('没连上')); else reply.resolve({ ...statusOf(v.nodes[0]), version: { generation: 5, editor: 'owner-q' } });
+  await flush();
+  assert.ok(v.text().includes(kind === '离线' ? '核对失败：Mac（没连上）' : '这一版还没同步到本页'));
+  assert.deepEqual(v.buttons('放弃修改并重新加载').map(b => b.attrs.disabled), [undefined], '核对结束仍在且可用');
+  rigStatus.mac = null;
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'g');
+  assert.equal(v.buttons('核对保存结果').length, 0);
+});
+
+// #4：删除绑定确认时看到的持有机、id 与配置版本；持有机上这条确认后被重建或更新就回 409，页面留只读核对入口，看清新目标再确认。
+test('确认后同 id 被重建：持有机回 409 什么也没动，页面留核对入口；核对到新版本后显式确认，带新版本再删', async t => {
+  let onRig = [entry(4, { owner: 'owner-y', name: '重建的', configRevision: 2 })];
+  const v = await openSources(t, undefined, { admin: { replies: {
+    'POST /sources/delete': body => (body.target.expectedRevision === 2 ? (onRig = [], { id: 's4', deleted: true }) : [409, { error: { message: '来源 s4 已不是确认删除时的配置第 1 版（已被更新或重建），没有删除' } }]),
+    'GET /sources': (body, owner) => ({ sources: owner === 'owner-y' ? onRig : [] }) } } });
+  await v.click(inCard(v, cards(v)[3], '删除')[0]);
+  assert.ok(cards(v)[3].textContent.includes('删除「D 克劳德」（配置第 1 版）？'), '确认处写明绑定的版本');
+  await v.click(inCard(v, cards(v)[3], '删除这条来源')[0]);
+  const panel = () => v.classes('card unsettled')[0]?.textContent ?? '';
+  assert.ok(panel().includes('没有删除：rig 上的「s4」已不是确认时的配置第 1 版（被更新或重建过），这次什么也没动'));
+  assert.deepEqual([v.buttons('核对删除结果').length, v.buttons('再次删除…').length], [1, 0], '先核对，不能直接再删');
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.ok(panel().includes('rig 上「重建的」（s4，配置第 2 版）的配置仍在'));
+  await v.click(v.buttons('再次删除…')[0]);
+  assert.ok(panel().includes('再删一次 rig 上的「重建的」（s4，配置第 2 版）？'));
+  await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '删除这条来源', v.classes('card unsettled')[0])[0]);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.body]), [['owner-y', { target: { id: 's4', expectedRevision: 1 } }], ['owner-y', { target: { id: 's4', expectedRevision: 2 } }]]);
+  assert.ok(v.text().includes('已删除「重建的」（rig）'));
+  assert.equal(v.classes('card unsettled').length, 0);
+});
+
+test('旧版持有机不认条件删除（只读顶层 id，回 404）：写「没有删除」，不降级为带顶层 id 的无条件删除重发；缺配置版本的不发删除', async t => {
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [src(1, { name: 'A 聊天' }), src(2, { name: 'B 无版本', configRevision: undefined })] }), Y],
+    { admin: { replies: { 'POST /sources/delete': body => [404, { error: { message: `没有这个 Source：${body.id}` } }] } } });
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.ok(v.text().includes('没有删除「A 聊天」：没有这个 Source：undefined'));
+  assert.deepEqual(v.admin.posts().map(call => call.body), [{ target: { id: 's1', expectedRevision: 1 } }], '只发一次，没有顶层 id');
+  await v.click(inCard(v, cardOf(v, 'B 无版本'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'B 无版本'), '删除这条来源')[0]);
+  assert.ok(v.text().includes('没有删除「B 无版本」：不知道确认的是哪一版配置，刷新或核对后再删'));
+  assert.equal(v.admin.posts().length, 1, '缺版本不盲删');
+});
+
+// #5：首次删除确认绑定打开时那一版的快照（持有机、id、名称、配置版本），刷新总览换了版本也不换绑；旧确认的按钮在取消、重新打开后作废。
+// 假持有机按真实语义做条件删除：版本相符才删，否则 409、配置与 Key 不动。
+function rebuiltRig() {
+  const rig = { entry: entry(4, { owner: 'owner-y', name: 'D 克劳德', configRevision: 1 }) };
+  const replies = {
+    'POST /sources/delete': body => {
+      if (!rig.entry || body.target.id !== rig.entry.id) return [404, { error: { message: `没有这个 Source：${body.target.id}` } }];
+      if (body.target.expectedRevision !== rig.entry.configRevision) return [409, { error: { message: `来源 s4 已不是确认删除时的配置第 ${body.target.expectedRevision} 版（已被更新或重建），没有删除` } }];
+      rig.entry = null; return { id: 's4', deleted: true };
+    },
+    'GET /sources': (body, owner) => ({ sources: owner === 'owner-y' && rig.entry ? [rig.entry] : [] }),
+  };
+  // 同机同 id 删了又重建成第 2 版（新名字、新 Key），并刷新总览。
+  const rebuild = async v => {
+    rig.entry = entry(4, { owner: 'owner-y', name: 'D 重建', configRevision: 2, keySet: true });
+    v.nodes[0].sources = SOURCES.map(item => (item.id === 's4' ? { ...item, name: 'D 重建', configRevision: 2 } : item));
+    await v.click(v.buttons('刷新')[0]);
+  };
+  return { rig, replies, rebuild };
+}
+
+test('打开第 1 版的删除确认后同机同 id 重建成第 2 版并刷新：确认仍写第 1 版，沿用旧确认只发第 1 版、绝不删第 2 版，第 2 版配置与 Key 不变', async t => {
+  const { rig, replies, rebuild } = rebuiltRig();
+  const v = await openSources(t, undefined, { admin: { replies } });
+  await v.click(inCard(v, cardOf(v, 'D 克劳德'), '删除')[0]);
+  await rebuild(v);
+  const card = cardOf(v, 'D 重建');
+  assert.ok(card.textContent.includes('配置第 2 版') && card.textContent.includes('删除「D 克劳德」（配置第 1 版）？'), '总览已是第 2 版，确认仍是打开时的第 1 版');
+  await v.click(inCard(v, card, '删除这条来源')[0]);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.body]), [['owner-y', { target: { id: 's4', expectedRevision: 1 } }]], '只按打开时的第 1 版发');
+  assert.deepEqual([rig.entry?.configRevision, rig.entry?.name, rig.entry?.keySet], [2, 'D 重建', true], '第 2 版配置与 Key 不变');
+  assert.ok(v.classes('card unsettled')[0].textContent.includes('已不是确认时的配置第 1 版'));
+});
+
+test('旧确认取消后重新打开：旧的「删除这条来源」「取消」都作废，新确认写当前第 2 版，点了才删第 2 版', async t => {
+  const { rig, replies, rebuild } = rebuiltRig();
+  const v = await openSources(t, undefined, { admin: { replies } });
+  await v.click(inCard(v, cardOf(v, 'D 克劳德'), '删除')[0]);
+  await rebuild(v);
+  const staleDelete = inCard(v, cardOf(v, 'D 重建'), '删除这条来源')[0], staleCancel = inCard(v, cardOf(v, 'D 重建'), '取消')[0];
+  await v.click(staleCancel);
+  await v.click(inCard(v, cardOf(v, 'D 重建'), '删除')[0]);
+  assert.ok(cardOf(v, 'D 重建').textContent.includes('删除「D 重建」（配置第 2 版）？'), '重新打开绑定当前版本');
+  await v.click(staleDelete);
+  await v.click(staleCancel);
+  assert.deepEqual(v.admin.posts(), [], '旧按钮不越过新确认');
+  assert.equal(inCard(v, cardOf(v, 'D 重建'), '删除这条来源').length, 1, '新确认还开着');
+  await v.click(inCard(v, cardOf(v, 'D 重建'), '删除这条来源')[0]);
+  assert.deepEqual(v.admin.posts().map(call => call.body), [{ target: { id: 's4', expectedRevision: 2 } }]);
+  assert.equal(rig.entry, null);
+  assert.ok(v.text().includes('已删除「D 重建」（rig）'));
 });

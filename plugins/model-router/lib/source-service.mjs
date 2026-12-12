@@ -95,10 +95,12 @@ export class SourceService {
     });
   }
 
-  // 没有这个 id 返回 null。
-  remove(id) {
+  // 没有这个 id 返回 null。给了 expectedRevision（用户确认删除时看到的配置版本）就在串行区里、撤记录与动 Key、配置之前核对：
+  // 不相符（期间被更新，或删了又同 id 重建：重建的版本从已删的最高版本往上续，不会撞回旧值）抛 409，什么也没动。
+  remove(id, { expectedRevision } = {}) {
     return this.exclusive(async () => {
       if (!this.store.has(id)) return null;
+      if (expectedRevision !== undefined && this.store.toPublicRecord(id).configRevision !== expectedRevision) throw Object.assign(new Error(`来源 ${id} 已不是确认删除时的配置第 ${expectedRevision} 版（已被更新或重建），没有删除`), { status: 409 });
       await this.coda.delete({ kind: SOURCE, key: id });   // 先撤记录（记录不在也不是失败）：失败时配置还在，可以重试
       this.store.delete(id);
       const recordId = this.recordIds.get(id) ?? null;
