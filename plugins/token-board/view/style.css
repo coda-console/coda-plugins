@@ -116,7 +116,6 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 @media (max-width: 420px) { .detail { padding-left: 16px; } }
 
 .crumbs, .tools, .choices, .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.crumbs { margin-bottom: 10px; }
 .crumb, .pill { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 6px 9px; border-radius: 14px; font-size: .9em; overflow-wrap: anywhere; background: var(--coda-fill, rgba(120, 120, 128, .12)); }
 .crumb, .pill[aria-pressed="true"] { color: var(--coda-accent, #0a84ff); background: color-mix(in srgb, var(--coda-accent, #0a84ff) 13%, transparent); }
 .tools { justify-content: space-between; margin: 10px 0; }

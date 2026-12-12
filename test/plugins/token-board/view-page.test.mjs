@@ -85,10 +85,31 @@ test('默认今天，不从 getState 恢复；顶栏显示时间范围，切换�
   assert.ok(page.text().includes('1.00K') && !page.text().includes('1.50K'));
 });
 
-test('「我」：总 Token、回合数、四段条与图例；好友榜：排名、展示名、回合数、总量，「我」高亮带标签', async t => {
+test('消耗榜首屏从面包屑直接进入趋势图和列表，筛选后快捷入口切换为重置', async t => {
   const { page } = await open(t, friendsOf());
-  assert.equal(page.all(n => n.attrs?.class === 'stack')[0].children.length, 4);
-  assert.deepEqual(texts(page, 'legend')[0].replace(/\d+\.?\d*[KMB]?/g, '#'), '输入#输出#缓存读#缓存写#'.replace(/#/g, '#'));
+  const header = page.all(n => n.tag === 'section')[0];
+  const big = () => page.all(n => n.attrs.class?.split(' ').includes('big'));
+  assert.equal(header.children.length, 1);
+  assert.deepEqual(texts(page, 'crumbs'), ['全部我的模型 ›']);
+  assert.equal(page.button('重置'), undefined);
+  assert.equal(big().length, 0);
+  page.button('我的模型 ›').click();
+  assert.deepEqual(texts(page, 'crumbs'), ['全部› 成员: 我 ×重置']);
+  assert.equal(page.button('我的模型 ›'), undefined);
+  assert.equal(big().length, 0);
+  page.button('重置').click();
+  assert.deepEqual(texts(page, 'crumbs'), ['全部我的模型 ›']);
+});
+
+test('消耗榜无本人身份也无用量时，面包屑只显示全部，保留空态', async t => {
+  const { page } = await open(t, []);
+  assert.deepEqual(texts(page, 'crumbs'), ['全部']);
+  assert.ok(texts(page, 'empty').includes('今天没有用量'));
+  assert.equal(svgOf(page), undefined);
+});
+
+test('好友榜：排名、展示名、回合数、总量，「我」高亮带标签', async t => {
+  const { page } = await open(t, friendsOf());
   const rows = page.all(n => n.attrs?.class?.startsWith('row'));
   assert.equal(rows.length, 2);
   assert.ok(rows[0].textContent.startsWith('1') && rows[0].textContent.includes('1.30K') && rows[0].textContent.includes('≈ $1.30 · 2 回合') && rows[0].textContent.includes('我'));
@@ -164,20 +185,17 @@ test('「添加好友」：好友榜标题右边一个，点了打开好友页�
 // 一台、一个型号 `opus`、整 100 万 Token：价格（每百万 Token 美元）就是金额。
 const costLine = async (t, price) => {
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 1_000_000)] }), pricesOf(X, { opus: [price, 0, 0, 0] })], { priced: false });
-  return { page, sub: texts(page, 'sub')[0], row: texts(page, 's num')[0] };
+  return texts(page, 's num')[0];
 };
 
 test('金额格式：≥ $1000 整数加千分位，≥ $100 整数，≥ $0.01 两位小数，不足 $0.01 写 <$0.01，0 写 $0', async t => {
   for (const [price, shown] of [[1445.4, '$1,445'], [1000, '$1,000'], [999.4, '$999'], [123.6, '$124'], [100, '$100'], [99.994, '$99.99'], [1.234, '$1.23'], [0.0123, '$0.01'], [0.004, '<$0.01'], [0, '$0']]) {
-    const { sub, row } = await costLine(t, price);
-    assert.equal(sub, `≈ ${shown} 按 API 价 · 1 个回合`, String(price));
-    assert.equal(row, `≈ ${shown} · 1 回合`, String(price));
+    assert.equal(await costLine(t, price), `≈ ${shown} · 1 回合`, String(price));
   }
 });
 
-test('各处金额：「我」副行、好友榜副行（Token 仍是主数字）、型号行金额加粗；价格记录各台合成，litellm 的压过内置的', async t => {
+test('各处金额：好友榜副行（Token 仍是主数字）、型号行金额加粗；价格记录各台合成，litellm 的压过内置的', async t => {
   const { page } = await open(t, [...friendsOf(), pricesOf(X, { opus: [1000, 0, 0, 0] }, { source: 'builtin', fetchedAt: null }), pricesOf(Y, { opus: [2000, 0, 0, 0] })], { priced: false });
-  assert.deepEqual(texts(page, 'sub'), ['≈ $2.70 按 API 价 · 3 个回合']);
   const rows = page.all(n => n.attrs?.class?.startsWith('row'));
   assert.deepEqual(rows.map(r => page.all(n => n.attrs?.class === 's num', r)[0].textContent), ['≈ $2.60 · 2 回合', '≈ $0.10 · 1 回合']);
   assert.deepEqual(rows.map(r => page.all(n => n.attrs?.class === 'amt num', r)[0].textContent), ['1.30K', '50']);
@@ -194,7 +212,6 @@ test('型号查不到价：型号行金额写「未计价」，展开的事实�
   assert.deepEqual(facts(page), ['未计价 · 1 回合 · 占 40.0%']);
   assert.deepEqual(sections(page).Agent, ['codex400 · 未计价 · 1 回合']);
   crumbs(page).at(-1).click();
-  assert.deepEqual(texts(page, 'sub'), ['≈ $0.60 按 API 价 · 2 个回合']);
   drill(page, 'opus');
   assert.deepEqual(facts(page), ['≈ $0.60 · 1 回合 · 占 60.0%']);
   assert.deepEqual(sections(page).Agent, ['codex600 · ≈ $0.60 · 1 回合']);
@@ -207,11 +224,11 @@ test('好友榜副行：有未计价 Token 写「≈ $x · n 未计价 · n 回�
   assert.deepEqual(rowsOf(page).map(r => page.all(n => n.attrs?.class === 's num', r)[0].textContent), ['≈ $0.60 · 400 未计价 · 2 回合', '未计价 · 1 回合', '≈ $0.05 · 1 回合']);
 });
 
-test('有未计价的 Token：「我」卡片底部一行灰字写数量和最多两个型号名；没有时不出现', async t => {
+test('有未计价的 Token：趋势图卡片底部一行灰字写数量和最多两个型号名；没有时不出现', async t => {
   const unpriced = [row({ asked: 'ghost-a', input: 300 }), row({ asked: 'ghost-b', input: 200 }), row({ asked: 'ghost-c', input: 100 }), row({ asked: 'opus', input: 900 })];
   let { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: unpriced })]);
   assert.deepEqual(texts(page, 'unpriced'), ['另有 600 的型号查不到公开价格，没算进金额（ghost-a、ghost-b…）']);
-  const card = page.all(n => n.attrs?.class === 'card')[0];
+  const card = page.all(n => n.attrs?.class === 'card trend')[0];
   assert.equal(card.children.at(-1).attrs.class, 'unpriced', '在卡片底部');
   ({ page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: unpriced.slice(0, 1) })]));
   assert.deepEqual(texts(page, 'unpriced'), ['另有 300 的型号查不到公开价格，没算进金额（ghost-a）']);
@@ -379,10 +396,10 @@ const friendBoard = (extra = []) => [stateOf(X, { author: A, friends: [B, C], la
   ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 1000)] }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: [bucket(DAY + 3 * HOUR + 60_000, 300)] }),
   mirrorToday(X, B, 'phone', [bucket(DAY + 2 * HOUR, 50)]), mirrorToday(X, C, 'tab', [bucket(DAY + HOUR, 2000)]), ...extra];
 
-test('趋势图：在「我」卡片与好友榜之间，标题「今天累计」，每人一条线、末端一个圆点，「我」在最上层、线更粗；线的颜色和榜单行的色点一致', async t => {
+test('趋势图：在面包屑与好友榜之间，标题「今天累计」，每人一条线、末端一个圆点，「我」在最上层、线更粗；线的颜色和榜单行的色点一致', async t => {
   const { page } = await open(t, friendBoard());
   const sections = page.all(n => n.tag === 'section').map(n => n.children[0].textContent.split(' ·')[0]);
-  assert.deepEqual(sections, ['全部重置', '今天累计', '好友榜添加好友', '本机明细']);
+  assert.deepEqual(sections, ['全部我的模型 ›', '今天累计', '好友榜添加好友', '本机明细']);
   assert.equal(svgOf(page).attrs.viewBox, '0 0 360 200');
   assert.equal(svgOf(page).attrs.width, '100%');
   assert.equal(groups(page).length, 3);
@@ -731,8 +748,7 @@ test('慈善榜：按借出排名，0 也是真实的 0；旧版与未分享各�
   const entries = lendFriends(lendingOfX(), mirrorLending(X, B, 'phone', [lrow(1, 150)]), mirrorLending(X, E, 'phone', []));
   const { page } = await open(t, entries);
   switchTo(page, '慈善');
-  const card = page.all(n => n.attrs?.class === 'card')[0];
-  assert.equal(card.children[0].textContent, '200Token');
+  assert.deepEqual(texts(page, 'big num'), ['200Token']);
   assert.equal(texts(page, 'sub')[0], '≈ $0.20 · 1 个回合');
   assert.equal(page.all(n => n.attrs?.class === 'stack')[0].children.length, 4);
   assert.ok(page.all(n => n.attrs?.class === 'legend')[0].textContent.includes('输入200'));
@@ -800,7 +816,9 @@ test('慈善榜·经手转借：原始出借为 0 也能在「我」卡片看到
 test('乞讨榜：按借入排名，「我」卡片写总借入；借入模型展开列来源（好友、授权名、Token 回合）；好友行写「含借自我」', async t => {
   const { page } = await open(t, lendFriends(lendingOfX(), mirrorLending(X, B, 'phone', [lrow(0, 80, 2)]), mirrorLending(X, E, 'phone', [])));
   switchTo(page, '乞讨');
-  assert.equal(page.all(n => n.attrs?.class === 'card')[0].children[0].textContent, '500Token');
+  assert.deepEqual(texts(page, 'big num'), ['500Token']);
+  assert.equal(page.all(n => n.attrs?.class === 'stack')[0].children.length, 4);
+  assert.ok(texts(page, 'legend')[0].includes('输入500'));
   assert.equal(texts(page, 'sub')[0], '≈ $0.50 · 2 个回合');
   const rows = rowsOf(page);
   assert.deepEqual(rows.map(r => [r.children[0].children[0].textContent, r.children[0].children.at(-1).textContent]), [['1', '500'], ['2', '80'], ['3', '0']]);
@@ -847,6 +865,14 @@ test('乞讨榜·连环借链路：不超过两个节点写一行「经 X、Y」
   switchTo(page, '乞讨');
   headOf(page, 'opus', page.all(n => n.attrs.class === 'models')[0]).fire('click');
   assert.equal(page.all(n => n.attrs?.class === 'chain secondary').length, 0);
+});
+
+test('慈善、乞讨榜「我」卡片保留未计价提示', async t => {
+  const { page } = await open(t, lendFriends(lendingOfX()), { priced: false });
+  for (const [label, amount] of [['慈善', 200], ['乞讨', 500]]) {
+    switchTo(page, label);
+    assert.deepEqual(texts(page, 'unpriced'), [`另有 ${amount} 的型号查不到公开价格，没算进金额（opus）`]);
+  }
 });
 
 test('未读全：慈善、乞讨榜「我」卡片写一句；好友的借用记录没读全，展开那一行写一句；读全了都不写', async t => {
@@ -908,13 +934,12 @@ test('消耗榜·同一型号多个 Agent：借入留在对上的 Agent 名下�
   assert.equal(sectOf(page, page.root, '其中已确认借入').length, 1);
 });
 
-test('消耗榜·只有借用记录的型号：窗口里有已确认借入、却不在消耗型号列表里，「我」卡片、本人行与好友行末尾各有一行「仅借用记录」（消耗 0），点开是「其中已确认借入」；合计与名次不变', async t => {
+test('消耗榜·只有借用记录的型号：窗口里有已确认借入、却不在消耗型号列表里，本机明细、本人行与好友行末尾各有一行「仅借用记录」（消耗 0），点开是「其中已确认借入」；合计与名次不变', async t => {
   const lent = lendingEntry({ lent: [grantG1()], borrowed: [borrowA()] }, [fact(RUNTIME, 'a', { asked: 'gpt-5', input: 70 }), fact(MINE, 'g-1', { asked: 'gpt-5', input: 40 })]);
   const shared = mirrorLending(X, B, 'phone', [lrow(0, 80, 2)], { body: lendingBodyOf([lrow(0, 80, 2)], { models: ['tiny'] }) });
   const { page } = await open(t, friendsOf(lent, shared));
   const plain = await open(t, friendsOf());
   assert.deepEqual(rowsOf(page).map(r => r.children[0].textContent), rowsOf(plain.page).map(r => r.children[0].textContent), '榜单行的合计、金额、回合、名次不变');
-  assert.equal(page.all(n => n.attrs?.class === 'card')[0].children[0].textContent, plain.page.all(n => n.attrs?.class === 'card')[0].children[0].textContent);
   const card = page.all(n => n.attrs.class === 'models')[0];
   assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', card).map(head => head.children[0].textContent), ['opus1.30K · $1.30', 'gpt-5仅借用记录0']);
   headOf(page, 'gpt-5', card).fire('click');
@@ -934,7 +959,7 @@ test('消耗榜·只有借用记录的型号：窗口里有已确认借入、却
   assert.deepEqual(texts(page, 'lend-sum secondary num'), ['其中借入 80 · 版本较旧，未含对端明细']);
 });
 
-test('消耗榜·没读全：借用行为 0 但本机借用记录没读全，「我」卡片与展开的好友行各写一行简短提示；只有好友的借入汇总没读全时只在 TA 那一行写；读全了都不写', async t => {
+test('消耗榜·没读全：借用行为 0 但本机借用记录没读全，面包屑下方与展开的好友行各写一行简短提示；只有好友的借入汇总没读全时只在 TA 那一行写；读全了都不写', async t => {
   const { page } = await open(t, friendsOf(lendingEntry({ lent: [], borrowed: [] }, [], { complete: false })));
   assert.deepEqual(texts(page, 'lend-hint warn'), ['借用记录太多没读全，数字可能偏少。']);
   rowButton(page, 1).fire('click');
@@ -1581,7 +1606,6 @@ test('新增柱按高亮沉底，浮层小计随指标和模式切换；构成�
   page.button('$').click();
   svgOf(page).fire('pointerdown', { clientX: 40 });
   assert.deepEqual(texts(page, 'tip-sum num'), ['小计 $1.35']);
-  assert.match(texts(page, 'big num')[0], /1.35/);
   page.button('我的模型 ›').click();
   preset(page, '近 7 天');
   for (const label of ['按模型', '新增', '$']) assert.equal(page.button(label).attrs['aria-pressed'], 'true');
@@ -1590,7 +1614,7 @@ test('新增柱按高亮沉底，浮层小计随指标和模式切换；构成�
   assert.deepEqual(texts(page, 'amt num'), ['2']);
   drill(page, 'opus');
   page.button('按构成').click();
-  assert.match(page.text(), /回合不支持按 Token 构成拆分/);
+  assert.match(page.text(), /回合不支持按 Token 构成拆分，共 2 个回合/);
   assert.equal(svgOf(page), undefined);
   page.button('Token').click();
   assert.equal(groups(page).length, 4);
@@ -1686,7 +1710,7 @@ test('日期含结束整天，历史单桶居中，时分按右开区间校验�
   assert.match(page.text(), /超过 48 小时仅保留按 UTC 日汇总/);
   assert.deepEqual(texts(page, 'xlabel'), ['11/17']);
   assert.equal(groups(page)[0].children[1].attrs.cx, '193.0');
-  assert.match(texts(page, 'big num')[0], /500/);
+  assert.deepEqual(texts(page, 'amt num'), ['500']);
   page.button('新增').click();
   const { x, width } = groups(page)[0].children[0].attrs;
   assert.equal(Number(x) + Number(width) / 2, 193);
@@ -1704,7 +1728,7 @@ test('日期含结束整天，历史单桶居中，时分按右开区间校验�
   assert.equal(log.scrolls.at(-1), true);
   assert.equal(log.headers.at(-1).text, '11/20 00:00 – 01:00');
   assert.deepEqual(texts(page, 'xlabel'), ['00:00', '00:30']);
-  assert.match(texts(page, 'big num')[0], /1\.00K/);
+  assert.deepEqual(texts(page, 'amt num'), ['1.00K']);
   page.button('$').click();
   assert.equal(texts(page, 'ylabel')[0], '$0');
   assert.ok(texts(page, 'ylabel').every(v => v.startsWith('$')));

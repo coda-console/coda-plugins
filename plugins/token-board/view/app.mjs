@@ -254,18 +254,15 @@ function exploration({ cube, board: ranking, mine }) {
   const personData = person === 'me' ? mine : ranking.entries.find(e => e.author === person);
   const total = q.summary, empty = !total.totalTokens && !total.turns;
   const title = ({ dim, value }) => dim === 'person' && member.self && own.length === 1 ? '我' : labelOf(dim, value, dimensionLabel(cube, dim, value));
+  const myKey = states.find(state => state.owner === coda.machine?.id)?.author ?? own[0]?.[0];
+  const action = filters.length ? h('button', { class: 'act', onclick: () => navigate([], 'person') }, '重置')
+    : myKey ? h('button', { class: 'act', onclick: () => navigate([{ dim: 'person', value: myKey }], 'model') }, '我的模型 ›') : null;
   const crumbs = h('div', { class: 'crumbs' }, '全部', filters.map(f => h('button', { class: 'crumb', onclick: () => {
     const next = removeFilter(cube, filters, f.dim, groupBy);
     navigate(next.filters, next.groupBy);
-  } }, `› ${DIMENSIONS[f.dim].label}: ${title(f)} ×`)), h('span', { class: 'spacer' }), h('button', { class: 'act', onclick: () => navigate([], 'person') }, '重置'));
-  const myKey = states.find(state => state.owner === coda.machine?.id)?.author ?? own[0]?.[0];
-  const shortcut = !filters.length && myKey ? h('button', { class: 'act', onclick: () => navigate([{ dim: 'person', value: myKey }], 'model') }, '我的模型 ›') : null;
-  const sub = [metric !== 'tokens' && `${tokens(total.totalTokens)} Token`, metric !== 'cost' && `${approx(total.cost)} 按 API 价`, metric !== 'turns' && `${count(total.turns)} 个回合`].filter(Boolean);
-  const card = h('section', {}, crumbs, empty ? h('p', { class: 'empty' }, `${rangeLabel()}没有用量`) : h('div', { class: 'card' },
-    h('h2', {}, filters.map(title).join(' › ') || '全部', shortcut),
-    h('div', { class: 'big num' }, metric === 'cost' ? worthOf(total) : format(metric === 'tokens' ? total.totalTokens : total.turns),
-      h('small', {}, metric === 'cost' ? 'API 估价' : metrics[metric])),
-    h('div', { class: 'sub' }, sub.join(' · ')), stack(total), legend(total), unpriced(total)),
+  } }, `› ${DIMENSIONS[f.dim].label}: ${title(f)} ×`)), h('span', { class: 'spacer' }), action);
+  const header = h('section', {}, crumbs,
+    empty ? h('p', { class: 'empty' }, `${rangeLabel()}没有用量`) : null,
     lending.incomplete ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
   const dimensions = h('div', { class: 'choices dims' }, DRILL_ORDER.filter(dim => q.availableDims[dim]).map(dim =>
     choice('按' + DIMENSIONS[dim].label, dim === groupBy, () => navigate(filters, dim))));
@@ -281,15 +278,16 @@ function exploration({ cube, board: ranking, mine }) {
   const plot = empty ? null : h('section', {}, h('h2', {}, rangeLabel() + modes[mode]), h('div', { class: 'card trend' }, dimensions,
     h('div', { class: 'tools' }, controls(modes, mode, key => mode = key), controls(metrics, metric, key => metric = key)),
     summary.dayOnly && h('div', { class: 'secondary' }, '超过 48 小时仅保留按 UTC 日汇总'),
-    q.metricUnsupported ? h('p', { class: 'empty' }, '回合不支持按 Token 构成拆分') : trendPlot(q.starts, lines),
-    !q.metricUnsupported && h('div', { class: 'chips' }, lines.map(line => choice([dot(line.color), line.name], highlight === line.key, () => light(line.key))))));
+    q.metricUnsupported ? h('p', { class: 'empty' }, `回合不支持按 Token 构成拆分，共 ${count(total.turns)} 个回合`) : trendPlot(q.starts, lines),
+    !q.metricUnsupported && h('div', { class: 'chips' }, lines.map(line => choice([dot(line.color), line.name], highlight === line.key, () => light(line.key)))),
+    unpriced(total)));
 
   const detail = usageDetail(cube, mine, personData, person, model);
   const local = !filters.length && groupBy === 'person' && (mine.models.length || borrowedOnly(mine.models, 'local').length)
     ? h('section', {}, mineTitle(mine.machines.map(shown), '本机明细'), modelList(mine.models, mine.totalTokens, 'local', showAll ? Infinity : TOP_MODELS)) : null;
   const noPeers = !ranking.friends && !ranking.entries.some(e => !e.self || e.apps?.length);
   const list = q.rows.length || ranking.unshared ? usageList(q, lines, ranking, noPeers) : null;
-  return [card, plot, list, detail, local, noPeers ? noFriends('好友榜') : null];
+  return [header, plot, list, detail, local, noPeers ? noFriends('好友榜') : null];
 }
 
 function usageList(q, lines, ranking, noPeers) {
