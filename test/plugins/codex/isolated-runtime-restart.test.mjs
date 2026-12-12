@@ -70,8 +70,8 @@ test('activation probes and publishes bundled and configured models against the 
   assert.deepEqual(puts.map(record => record.id), [id, id]);
   assert.deepEqual(puts[0].spec.models, []);
   assert.equal(spec.nativeAgent, native.id);
-  assert.equal(spec.defaultModel, 'gpt-6.2-sol');
-  assert.deepEqual(spec.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  assert.equal(spec.defaultModel, 'gpt-6.3-astra');
+  assert.deepEqual(spec.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
   assert.deepEqual(spec.models.find(model => model.id === spec.defaultModel).efforts, spec.efforts);
   assert.deepEqual(spec.models.filter(model => model.id.startsWith('test/responses/')),
     [{ id: 'test/responses/served-model', name: 'served-model', efforts: [] }]);

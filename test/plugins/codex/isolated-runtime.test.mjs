@@ -207,7 +207,7 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
   await mkdir(home);
   await writeFile(join(home, 'config.toml'), '[[[ HOST-CONFIG-MARKER');
   await writeFile(join(home, 'models_cache.json'), JSON.stringify({ models: [{
-    slug: 'gpt-6.2-sol', service_tiers: [{ id: 'ultrafast', name: 'Ultrafast', description: 'Fastest' }],
+    slug: 'gpt-6.3-astra', service_tiers: [{ id: 'ultrafast', name: 'Ultrafast', description: 'Fastest' }],
     additional_speed_tiers: ['ultrafast'], base_instructions: 'HOST-CACHE-MARKER',
   }] }));
   if (login === 'chatgpt') await writeFile(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(),
@@ -340,10 +340,10 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
   { timeout: 15_000 }, async t => {
     const version = spawnSync(nativeCodex(), ['--version'], { encoding: 'utf8' });
     assert.equal(version.status, 0, version.stderr);
-    assert.equal(version.stdout.trim(), 'codex-cli 0.172.0');
+    assert.equal(version.stdout.trim(), 'codex-cli 0.177.3');
     t.diagnostic(version.stdout.trim());
     const { f, children, callbacks, reading, session, sessionId, send, own, first, second } = await nativeSession(t, { initialModel: null });
-    const prompt = async (phase, kind = 'own', model = 'gpt-6.2-sol') => {
+    const prompt = async (phase, kind = 'own', model = 'gpt-6.3-astra') => {
       const starts = { own: own.requests.length, first: first.requests.length, second: second.requests.length };
       const result = await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: phase }] });
       assert.equal(result.stopReason, 'end_turn');
@@ -370,7 +370,7 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
     await prompt('model: change on same provider', 'first', 'test-other');
     await send('session/set_config_option', { sessionId, configId: 'model', value: 'second/test-second' });
     await prompt('providers.mjs: switch to second', 'second', 'test-second');
-    await send('session/set_config_option', { sessionId, configId: 'model', value: 'gpt-6.2-sol' });
+    await send('session/set_config_option', { sessionId, configId: 'model', value: 'gpt-6.3-astra' });
     await prompt('providers.mjs: switch back');
     for (const method of ['session/resume', 'session/load']) {
       await send('session/close', { sessionId });
@@ -403,7 +403,7 @@ test('borrowed ACP forwards native system instructions on new and cold load, and
     assert.deepEqual(initialized._meta.steering, { supported: true });
     assert.deepEqual(initialized.agentCapabilities._meta.coda.waits, {});
     assert.deepEqual(opened.configOptions.find(option => option.id === 'reasoning_effort').options.map(each => each.value),
-      ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+      ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
     assert.ok(opened.configOptions.find(option => option.id === 'service-tier').options.some(each => each.value === 'ultrafast'));
     await send('session/set_config_option', { sessionId, configId: 'service-tier', value: 'ultrafast' });
     const steer = await send('_session/steering', { sessionId, prompt: [{ type: 'text', text: 'steer' }] });
@@ -459,7 +459,7 @@ test('borrowed Codex can use a model service signed out and classifies the missi
     const prompt = { sessionId, prompt: [{ type: 'text', text: 'Use this model' }] };
     await send('session/prompt', prompt);
     assert.equal(first.requests.at(-1).authorization, 'Bearer key-first');
-    await send('session/set_config_option', { sessionId, configId: 'model', value: 'gpt-6.2-sol' });
+    await send('session/set_config_option', { sessionId, configId: 'model', value: 'gpt-6.3-astra' });
     const { error } = await reply('session/prompt', prompt);
     assert.equal(error.code, -32000);
     assert.deepEqual(error.data?._meta?.coda?.failure, { kind: 'auth_required', login: 'Codex 账号' });
