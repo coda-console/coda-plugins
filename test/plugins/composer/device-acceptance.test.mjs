@@ -42,6 +42,39 @@ for (const name of ['develop', 'deliver']) {
       assert.ok(segment.flowElements.includes(nodes[id]));
       assert.equal(elements.filter(e => e.id === id).length, 1);
     }
+    if (name === 'develop') {
+      for (const [devices, delivery] of [[false, ''], [true, 'owner']]) {
+        assert.equal(route('acceptance-choice', { inputs: { devices, delivery } }), 'premerge');
+      }
+      assert.equal(route('acceptance-choice', { inputs: { devices: true, delivery: '' } }), 'acceptance');
+    } else {
+      for (const [gate, id] of [['after-register', 'register'], ['hook-gate', 'hook-next']]) {
+        assert.equal(route(gate, { [id]: { route: 'sign' } }), 'sign-next');
+        assert.equal(route(gate, { [id]: { route: 'acceptance' } }), 'acceptance-heads');
+      }
+    }
+    assert.equal(route('after-preview', { 'preview-result': { route: 'prepare' } }), 'acceptance-prepare');
+    assert.equal(route('swap-gate', { 'swap-next': { route: 'prepare' } }), 'acceptance-prepare');
+    assert.equal(route('acceptance-prepare'), 'acceptance-up');
+    assert.equal(route('acceptance-up'), 'device-card');
+    for (const id of ['acceptance-prepare', 'acceptance-up', 'acceptance-failed', 'swap-next']) {
+      assert.ok(segment.flowElements.includes(nodes[id]), id);
+      assert.equal(nodes[id].checkout, 'false');
+      assert.match(nodes[id].script, /CODA_PLUGIN_PATH/);
+    }
+    for (const id of ['acceptance-prepare', 'acceptance-up']) {
+      const boundary = elements.find(e => e.attachedToRef === nodes[id]);
+      assert.equal(boundary.eventDefinitions[0].$type, 'bpmn:ErrorEventDefinition');
+      assert.equal(route(boundary.id), 'acceptance-failed');
+    }
+    assert.equal(route('acceptance-failed'), 'acceptance-return');
+    const cancel = nodes['cancel-cleanup'];
+    assert.equal(cancel.triggeredByEvent, true);
+    const start = cancel.flowElements.find(e => e.$type === 'bpmn:StartEvent');
+    assert.equal(start.eventDefinitions[0].messageRef.name, 'workflow.cancel');
+    const cleanup = cancel.flowElements.find(e => e.sourceRef === start).targetRef;
+    assert.equal(cleanup.checkout, 'false');
+    assert.match(cleanup.script, /acceptance-cancel$/);
     // 所有跨段出口均先到段内结束事件；由引擎在段结束、取消收尾后释放 hold-group。
     for (const flow of segment.flowElements.filter(e => e.$type === 'bpmn:SequenceFlow')) {
       assert.ok(segment.flowElements.includes(flow.sourceRef));

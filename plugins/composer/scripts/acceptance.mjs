@@ -61,7 +61,7 @@ function itemOf(raw, i, laneGiven) {
   return { item: { target: raw.target.trim(), guide, lane } };
 }
 
-const NOTE_KEYS = ['installed', 'items', 'lane'];
+const NOTE_KEYS = ['installed', 'items', 'lane', 'constructed'];
 const DEFAULT_ITEMS = lane => [{ target: '设备', guide: '', lane }];
 // 「已装好」的备注像验收清单：以 { 开头、是非空的 JSON 对象、顶层键都在 installed、items、lane 之内，返回这个对象；否则 null（按纯文本读）。
 function manifestIn(raw) {
@@ -69,7 +69,7 @@ function manifestIn(raw) {
   let note;
   try { note = JSON.parse(raw); } catch { return null; }
   const keys = isObject(note) ? Object.keys(note) : [];
-  return keys.length && keys.every(key => NOTE_KEYS.includes(key)) ? note : null;
+  return keys.includes('constructed') || keys.length && keys.every(key => NOTE_KEYS.includes(key)) ? note : null;
 }
 // 解析备注：返回 { structured, installedText, installedLines, items, lane } 或 { error }。mode 由所选答复决定（deliver、develop 都显式传）：
 // plain 是合法验收清单（见 manifestIn）时按清单完整校验（lane 等不合法照样报错，不把清单原文当安装结果），其余（非 JSON、非对象、空对象、有清单以外的键）一律纯文本：
@@ -86,6 +86,14 @@ export function parseInstallNote(text, { mode }) {
     if (!isObject(note)) return { error: '备注须为 JSON 对象' };
     const extra = Object.keys(note).find(key => !NOTE_KEYS.includes(key));
     if (extra !== undefined) return { error: `备注有不认识的字段 ${extra}` };
+  }
+  if ('constructed' in note) {
+    if ('lane' in note) return { error: 'constructed 与 lane 互斥' };
+    const plan = note.constructed;
+    if (Object.keys(note).length !== 1 || !isObject(plan) || Object.keys(plan).some(k => !['targets', 'network', 'egress'].includes(k))
+      || !Array.isArray(plan.targets) || !plan.targets.length || !plan.targets.every(t => isObject(t) && isText(t.itemId)
+        && isText(t.guidePlan?.landing) && isText(t.guidePlan?.action))) return { error: 'constructed 须单独提交，填写目标、首屏核对点和触发动作' };
+    return { structured: true, constructed: plan };
   }
   let installedLines;
   if (note.installed === undefined) installedLines = [];
@@ -141,16 +149,22 @@ export function currentAcceptanceCard(state) {
   return { index, total, target, guide, heading, useLane, fields };
 }
 
+// 旧卡沿用序号。构造式卡在宿主的 CARD 原样传回本轮和目标，不能把旧答复记到同序号的新设备。
+export function cardKey(state) {
+  return state.roundId ? state.roundId + '/' + state.items[state.index]?.itemId : String(state.index + 1);
+}
+
 const VERDICTS = { yes: 'passed', skip: 'skipped', no: 'rejected' };
 // 记下当前项的结论，返回 { state, route }：route 为 next（还有下一项）、passed（全部给出结论）、return（不行，退回）。
 export function applyAcceptanceVerdict(state, { choice, note = '' }) {
   if (state.outcome !== null) throw new Error(`验收已结束（${state.outcome}），不再收结论`);
   if (choice !== 'yes' && choice !== 'skip' && choice !== 'no') throw new Error(`不认识的验收结论 ${choice}`);
-  const { target } = state.items[state.index], text = note.trim();
+  const { target, itemId } = state.items[state.index], text = note.trim();
+  const identity = itemId ? { target, itemId } : { target };
   if (choice === 'no') {
-    return { route: 'return', state: { ...state, index: state.index + 1, verdicts: [{ target, verdict: 'rejected', note: text }], outcome: 'returned' } };
+    return { route: 'return', state: { ...state, index: state.index + 1, verdicts: [{ ...identity, verdict: 'rejected', note: text }], outcome: 'returned' } };
   }
-  const verdict = choice === 'yes' ? { target, verdict: 'passed', note: text } : { target, verdict: 'skipped', reason: text };
+  const verdict = choice === 'yes' ? { ...identity, verdict: 'passed', note: text } : { ...identity, verdict: 'skipped', reason: text };
   const index = state.index + 1, done = index === state.items.length;
   return { route: done ? 'passed' : 'next', state: { ...state, index, verdicts: [...state.verdicts, verdict], outcome: done ? 'passed' : null } };
 }

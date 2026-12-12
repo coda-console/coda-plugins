@@ -341,3 +341,14 @@ test('三态回收记账与结束汇总，未删空间与失败都列入待处�
   assert.equal(reclaimSummary(ledger).pending.at(-1).reason, '回收运行没有报告实例已回收');
   assert.throws(() => recordReclaim(ledger, uuid('0'), { error: 'x' }), /没有泳道/);
 });
+
+test('构造式计划独立提交，不能夹带 lane 或自报安装清单，纯文本入口也不能绕过', () => {
+  const constructed = { targets: [{ platform: 'mac', itemId: 'm', guidePlan: { landing: '会话', action: '发送' } }] };
+  for (const mode of ['plain', 'manifest']) {
+    assert.deepEqual(parseInstallNote(note({ constructed }), { mode }).constructed, constructed);
+    for (const extra of [{ lane: lane() }, { lane: null }, { items: [] }, { installed: '自报' }]) {
+      assert.match(parseInstallNote(note({ constructed, ...extra }), { mode }).error, /constructed/);
+    }
+    assert.match(parseInstallNote(note({ constructed: { targets: [] } }), { mode }).error, /目标/);
+  }
+});

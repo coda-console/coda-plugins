@@ -11,6 +11,9 @@
         <coda:output name="group" />
         <coda:output name="platform" />
         <coda:output name="adb" />
+        <coda:output name="udid" />
+        <coda:output name="name" />
+        <coda:output name="sshHost" />
       </extensionElements>
       <script>node "$CODA_PLUGIN_PATH/scripts/device.mjs"</script>
     </scriptTask>
@@ -19,6 +22,9 @@
       <coda:output name="group" value="=find.group" />
       <coda:output name="platform" value="=find.platform" />
       <coda:output name="adb" value="=find.adb" />
+      <coda:output name="udid" value="=find.udid" />
+      <coda:output name="name" value="=find.name" />
+      <coda:output name="sshHost" value="=find.sshHost" />
     </extensionElements></endEvent>
   </process>
 </definitions>
