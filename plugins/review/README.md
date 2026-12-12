@@ -235,6 +235,7 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
 | `reviewer` | 「评审方」，一组 Agent 选择（流程参数的 `agent` 类型），表单里用 App 的 Agent 选择器；不选按设置「评审组合」（`review.reviewers`），与 PR 生命流程相同 |
 | `devices` | 「设备验收」，默认关；改了客户端、要在 Mac 或 iPhone 上验收时打开 |
 | `device` | 「验收设备」，如 `duo-testbed`，默认空；验收期间独占这台设备 |
+| `delivery` | 默认空串。作为交付成员时填交付运行 ID，由交付统一验收 |
 | `base` | 「目标分支」，留空用仓库默认分支 |
 
 1. **准备分支**：改动交在哪条分支上，由发起的 Agent 负责：开在别的目录、或要指定分支时，它自己开好分支，发起时传 `branch`。传了（或会话所在的分支）就用它；
@@ -250,7 +251,7 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
    返工次数（`simple.json` 的 `reworks`）在主 Agent 选「已修改」之后、推送出新提交时才加一（推不上去、没有新提交再答复都不多算），评审通过、检查或设备验收后再改、交付作废重来都不清零；不论第几轮都交主 Agent 这张卡，中途不出你的卡。
    满三轮起（第三次返工修完后的评审起，之后每一轮）卡片最上面醒目提醒：已返工 N 轮、评审仍要求修改，效率已经很低；非绝对必须修的大问题应带理由放行，次要问题可按需自行建 issue 并附链接。
    评审通过后先回到「开 PR 或更新」，PR 正文和批准卡写的是最新一轮的结论。每次推送新提交（检查、设备验收、冲突后再改也一样）都清掉旧版本的评审结论与带问题放行，照常复评（只评新提交带来的变动）。
-6. **设备验收**（`devices` 打开时）：主 Agent 只装改到的那一端（`mac-preview-install`、`ios-preview-install`，传 PR 的提交），你在设备上验收；「不行」不强制附言（写了意见、附了截图就一并交回），交回主 Agent 修改，改好后重新验收。验收过的提交之后又改了，也要重新验收。
+6. **设备验收**（`devices` 打开且 `delivery` 为空）：主 Agent 可提交[构造式计划](#构造式人用验收)，也可沿用纯文本备注，自行安装改到的那一端（`mac-preview-install`、`ios-preview-install`，传 PR 的提交），你在设备上验收；「不行」不强制附言（写了意见、附了截图就一并交回），交回主 Agent 修改，改好后重新验收。验收过的提交之后又改了，也要重新验收。
 7. **合并前检查与 GitHub 检查**：在 PR 的提交上跑一次加入挂点 `premerge` 的流程，再等 GitHub 上的检查都有结果；没通过交回主 Agent。
 8. **批准合并**：卡片上是改动汇报、评审结论、带问题放行的记录（有的话）、检查结果与 PR。「合并」按 `review.mergeMethod` 合并这个提交，可勾项目里加入挂点 `merged` 的流程（`hook-joiners` 列出，默认由各自声明）与「全部完成后通知 Agent」（默认勾选）；「暂不合并」不强制写原因（有就写），交给主 Agent 跟进。合并时删除运行自己的分支；与目标分支冲突时交回主 Agent 合入、解冲突，再重跑检查、重新批准。其余合并失败让这一步失败。
 9. **同步本机托管克隆**：合并（或核对到已合并）后，「合并」步骤交出 `branch`（PR 的目标分支，不写死 `main`）、`commit`（合并提交）与 `repo`（`host/owner/name`），紧接着「同步本机托管克隆」（`fast-forward-repo`）请宿主快进本机 Coda 托管克隆：宿主只动状态根 `repos/` 下、仓库身份对得上、正检出这个分支且是它的默认分支、工作区干净、可以快进的克隆，其余跳过；返回 `result`（`fast-forwarded`、`up-to-date`、`skipped`、`failed`）与可选的 `reason`。这一步不影响合并：跳过、失败或这一步出错（出错边界接住）都照常往下走，结束输出 `localSync` 写明结果，如「本机托管克隆：skipped（…）」，出错时写没有同步。作为交付成员时不在这里合并，由交付按成员同步。
@@ -270,7 +271,21 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
 
 ## 构造式人用验收
 
-本机脚本 `scripts/constructed-acceptance.mjs` 提供同名异步函数和命令行子命令。当前独立运行，开发流程尚未接入。命令行在子命令后传一个 JSON 参数，`sweep` 无需参数。
+构造式验收仅支持 `coda-console/coda` 与 `coda-console/coda-client`。其他仓库请自行安装后用纯文本答复。
+
+简易开发在评审通过或带理由放行后，按 PR 的提交验收。已验过同一提交、未开启设备验收或属于交付时跳过，不占设备、不建账、不调用验收 CLI。
+
+在「安装预览版」选「提交计划或已装好」，备注可只交以下 JSON，让流程安装。不要附带 `lane`、其他顶层字段或密钥。已自行安装的继续写纯文本。
+
+```json
+{"constructed":{"targets":[{"itemId":"app","platform":"mac","slug":"preview","name":"验收版","targetLabel":"本机","build":{"artifact":"/build/client"},"guidePlan":{"landing":"看到项目列表","action":"打开一条会话"}}]}}
+```
+
+本机 Mac 留空 `device`，不占物理设备锁。iOS 或远端 Mac 填 testbed 登记名，流程按解析出的组排队，从预览任务持有到人工答复和段内回收完成。设备名、UDID 或 SSH 目标取自登记，解析失败或计划与登记不符时不安装。
+
+流程先在持有机台账预分配实例 ID，再核对回执中的客户端或后端提交与冻结的 40 位 PR 提交。人工卡展示设备、应用名、首屏、操作和出口状态，答复按轮次绑定。计划或提交变化、安装失败、「已修改」「不行」、合并前检查或 GitHub 检查失败、冲突、暂不合并、取消都会定向回收。确认合并后，无论本机同步结果如何，先回收再运行勾选的流程。结束输出 `cleanup` 提示待卸载设备（`pending_uninstall`），不影响合并结果。
+
+本机脚本 `scripts/constructed-acceptance.mjs` 提供同名异步函数和命令行子命令。命令行在子命令后传一个 JSON 参数，`sweep` 无需参数。
 
 - `prepare` 接收 `ownerRunId`、`runAttempt`、可选 `stageId`、`heads: [{repo, sha}]` 和 `targets`。每个目标填写 `itemId`、`platform`（mac 或 ios）、`slug`、`name`、`targetLabel`、`build.artifact` 绝对路径和 `guidePlan: {landing, action}`。可提供 `build.templateApp`，省略时由 CLI 构建。验收客户端时 Mac 模板还须提供产物的 `build.clientCommit`。iOS 指定 `udid`，可传 `lanHost`。远端 Mac 指定 `sshHost`，可传 `remoteNode`。`deviceGroup` 可选，省略或为 `null` 时不取物理设备锁。同一运行、同一阶段的相同计划复用活跃台账，重试时保留首次建账的 `runAttempt` 和实例 ID。返回 `needsReclaim` 时先对 `previous` 执行 `down`。
 - `up`、`projectCard` 和 `down` 都用上一步返回的 `ownerRunId`、`stageId`（如有）和 `roundId` 定位。脚本从本机托管的 coda-client 和 coda 调用 CLI。仅可信配置可用 `CODA_ACCEPTANCE_CLIENT_DIR`、`CODA_ACCEPTANCE_BACKEND_DIR` 指定仓根。默认关闭出口。可在计划里声明私网 HTTP 地址 `egress.allowControl`，或用 `network: {host, targetIds}` 启用临时控制面（省略 targetIds 时供全部目标使用）。`egress.modelEnvConfigured` 为真时由本机 `CODA_ACCEPTANCE_MODEL_ENV_FILE` 指向模型环境文件，禁止在计划中传密钥。
@@ -347,4 +362,4 @@ PR 生命流程、简易开发与反思开发使用挂点 `merged`：合并后�
   之后按你的仓库更新、回退。改了插件 ID 要先卸载已装的 `review`，否则每个 PR 会跑两条流程。
 - 改这里的 `review` 本身，照本仓库的规矩提 PR、升 `version`；合并并发布到 npm 后，各台 Coda 本机更新（默认自动更新，见仓库根的 README）。
 
-设备验收填写设备名时，先调用 testbed 的 `resolve-testbed` 再占用返回的组：iOS、安卓都是 `device:<设备名>` 组。此时须安装 testbed，review 不新增硬依赖。
+设备验收填写设备名时，先调用 testbed 的 `resolve-testbed` 再占用返回的组：iOS、安卓和登记的 Mac 都是 `device:<设备名>` 组。此时须安装 testbed，review 不新增硬依赖。

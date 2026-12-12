@@ -74,7 +74,7 @@ test('找测试机 gives the registered device\'s name, UDID and note; one not r
   const state = registered(t, [phone]);
   const found = await step(t, 'device', { CODA_PLUGIN_STATE: state, DEVICE: phone.id });
   assert.equal(found.code, 0);
-  assert.equal(found.outputs, `id=${phone.id}\ngroup=device:${phone.id}\nname=${phone.name}\nudid=${phone.udid}\npersonal=false\nplatform=ios\nadb=\nnote<<CODA_NOTE\n${phone.note}\nCODA_NOTE\n`);
+  assert.equal(found.outputs, `id=${phone.id}\ngroup=device:${phone.id}\nname=${phone.name}\nudid=${phone.udid}\npersonal=false\nplatform=ios\nadb=\nsshHost=\nnote<<CODA_NOTE\n${phone.note}\nCODA_NOTE\n`);
   // A pool's group is resolved whole: `device:<设备名>` is the device, any other group is no device.
   const pooled = await step(t, 'device', { CODA_PLUGIN_STATE: state, DEVICE: '', HELD: `device:${phone.id}` });
   assert.deepEqual([pooled.code, pooled.outputs], [0, found.outputs]);
