@@ -1335,12 +1335,22 @@ for (const edited of [false, true]) test(`保存回执丢失、原机已应用�
   assert.equal(v.log.calls.length, 2);
 });
 
-test('核对时版本变了但不是这次提交的（别的编辑者，或同一台写下的别的内容）：没同步到本页就等再核对；同步到了也不当成功、不改 base，按冲突留草稿', async t => {
-  const ours = { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } }, other = { mine: { tiers: free([[2, 'm9']]) } };
-  for (const [editor, spec] of [['owner-y', ours], ['owner-x', other]]) {
-    const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] });
+// 没被认作这次提交的那一版也是版本下限：显式重载读的备用锚点 rig 比它旧（按完整版本，同代比编辑者）就不载入；追平或按比较规则更新后再显式重载才了结，下一次保存带实际载入的版本。
+const heldReload = (v, label, reason, name = 'mine') => {
+  assert.ok(v.text().includes(`没有重新加载：${reason}，草稿留着，可以重试或再核对`), label);
+  assert.ok(!v.text().includes('尚未确认写入磁盘') && !v.text().includes('已保存'), `${label}：别处的版本不当这次提交写下的`);
+  assert.equal(v.labelled('组名')[0].attrs.value, name, `${label}：草稿没被换掉`);
+  assert.ok(v.text().includes('有尚未保存的修改'), label);
+  assert.deepEqual([v.buttons('核对保存结果').map(button => button.attrs.disabled), v.buttons('放弃修改并重新加载').map(button => button.attrs.disabled), v.buttons('保存策略')[0].attrs.disabled], [[undefined], [undefined], ''], `${label}：未决留着，核对与重试入口可用，保存仍锁着`);
+  assert.equal(v.log.calls.length, 1, `${label}：核对与重载没有写`);
+};
+test('核对时版本变了但不是这次提交的（别的编辑者，或同一台写下的别的内容）：没同步到本页就等再核对；同步到了也不当成功、不改 base，按冲突留草稿；放弃并重载不低于核对到的完整版本', async t => {
+  const ours = { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } }, other = { mine: { tiers: free([[2, 'm9']]) } }, same = { same: { tiers: free([[1, 'm7']]) } };
+  // 同代另一编辑者：owner-x 比 owner-y 旧（不够），owner-y 比 owner-x 新（够）。
+  for (const [editor, spec, sameGen] of [['owner-y', ours, 'owner-x'], ['owner-x', other, 'owner-y']]) {
+    const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 });
     let moved = false;
-    const v = await open(t, [x, Y], { answers: { x: { save: () => { moved = true; unknownSave(); }, status: () => ({ ...statusOf(x), ...(moved ? { version: { generation: 4, editor } } : {}) }) } } });
+    const v = await open(t, [x, y], { answers: { x: { save: () => { moved = true; unknownSave(); }, status: () => ({ ...statusOf(x), ...(moved ? { version: { generation: 4, editor } } : {}) }) } } });
     await v.type(v.labelled('组名')[0], 'mine');
     await v.click(v.buttons('保存策略')[0]);
     await v.click(v.buttons('核对保存结果')[0]);
@@ -1356,8 +1366,22 @@ test('核对时版本变了但不是这次提交的（别的编辑者，或同�
     await v.click(v.buttons('保存策略')[0]);
     assert.equal(v.log.calls.length, 1);
     await v.click(v.buttons('放弃修改并重新加载')[0]);
+    heldReload(v, `${editor}：rig 仍第 3 版`, '锚点 rig 已应用的是第 3 版，比核对到的 Mac 第 4 版旧，等它同步后再重试');
+    publish(v, y, [4, sameGen], same);
+    await flush();
+    await v.click(v.buttons('放弃修改并重新加载')[0]);
+    if (sameGen < editor) {
+      heldReload(v, `${editor}：rig 同代但编辑者较旧`, '锚点 rig 已应用的是第 4 版（编辑者 Mac），比核对到的 Mac 第 4 版（编辑者 rig）旧，等它同步后再重试');
+      publish(v, y, [4, editor], spec);
+      await flush();
+      await v.click(v.buttons('放弃修改并重新加载')[0]);
+    }
+    const loaded = sameGen < editor ? { generation: 4, editor } : { generation: 4, editor: sameGen };
     assert.equal(v.buttons('核对保存结果').length, 0, '人明确放弃草稿、重新加载成功才了结');
-    assert.equal(v.labelled('组名')[0].attrs.value, 'g');
+    assert.equal(v.labelled('组名')[0].attrs.value, sameGen < editor ? 'mine' : 'same', '载入备用锚点实际的那一版');
+    await v.type(v.labelled('组名')[0], 'again');
+    await v.click(v.buttons('保存策略')[0]);
+    assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-y', loaded, ['again']], '下一次保存带实际载入的完整版本');
   }
 });
 
@@ -1389,6 +1413,42 @@ for (const edited of [false, true]) test(`核对到原机第 4 版、锚点 rig 
   assert.equal(v.buttons('核对保存结果').length, 0, '同步后显式重载才了结');
   assert.equal(v.labelled('组名')[0].attrs.value, 'mine', '载入的是核对到的那一版');
   assert.equal(v.log.calls.length, 1, '重载不写');
+  await v.type(v.labelled('组名')[0], 'again');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-y', { generation: 4, editor: 'owner-x' }, ['again']]);
+});
+
+// #6 续：第 3 版保存超时，核对到 Mac 已应用匹配的第 4 版（未确认写盘），Mac 重启后又读回第 3 版：版本回退，结果仍未确认，不按原 base 结案、不解锁旧基线保存；rig 追平后显式重载照常。
+test('核对到原机第 4 版后原机重启读回第 3 版：说明版本回退、结果仍未确认，草稿、base、下限与核对和重载入口都留着，不写；落后的 rig 不清稿，追平后显式重载，之后保存带第 4 版', async t => {
+  const ours = { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } };
+  const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 });
+  let v = null;
+  v = await open(t, [x, y], { answers: { x: { save: () => { publish(v, x, [4, 'owner-x'], ours); throw refused('timeout', '等不到回答', 'unknown'); } } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 已应用第 4 版，由它编辑、内容与这次提交的一致；但没收到这次保存的成功回执，尚未确认写入磁盘'));
+  publish(v, x, [3, 'owner-x'], GROUPS);   // Mac 重启，退回第 3 版
+  await flush();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 现在是第 3 版，比之前核对到的第 4 版旧（版本回退，可能节点重启），这次保存的结果仍未确认；草稿留着，可以再核对，或放弃修改并重新加载'));
+  assert.ok(!v.text().includes('这次保存没有生效'), '不按原 base 结案');
+  const held = label => {
+    assert.equal(v.labelled('组名')[0].attrs.value, 'mine', `${label}：草稿留着`);
+    assert.ok(v.text().includes('有尚未保存的修改'), label);
+    assert.deepEqual([v.buttons('核对保存结果').map(button => button.attrs.disabled), v.buttons('放弃修改并重新加载').map(button => button.attrs.disabled), v.buttons('保存策略')[0].attrs.disabled], [[undefined], [undefined], ''], `${label}：核对与重载入口在，保存仍锁着`);
+    assert.equal(v.log.calls.length, 1, `${label}：没有再写`);
+  };
+  held('版本回退');
+  await v.click(v.buttons('保存策略')[0]);
+  held('点锁着的保存');
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.ok(v.text().includes('没有重新加载：锚点 rig 已应用的是第 3 版，比核对到的 Mac 第 4 版旧，等它同步后再重试'), '下限还是第 4 版');
+  held('落后的 rig 不清稿');
+  publish(v, y, [4, 'owner-x'], ours);   // rig 同步到第 4 版
+  await flush();
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.deepEqual([v.buttons('核对保存结果').length, v.labelled('组名')[0].attrs.value], [0, 'mine'], '追平后显式重载才了结');
   await v.type(v.labelled('组名')[0], 'again');
   await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-y', { generation: 4, editor: 'owner-x' }, ['again']]);
@@ -1572,10 +1632,13 @@ test('重载等 rig 期间 Mac 被删又以同 ID 第 5 版恢复，rig 失败�
   assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base], [2, 'rec-x', { generation: 5, editor: 'owner-q' }]);
 });
 
-test('核对只认原节点这次读到的确切版本：别的节点上有一份这次提交的旧快照也不结案；被取代、没同步时不推进 base、不清稿', async t => {
+test('核对只认原节点这次读到的确切版本：别的节点上有一份这次提交的旧快照也不结案；被取代、没同步时不推进 base、不清稿；重载不低于核对到的最高版本，落后、连不上、缺快照与再核对都不放宽', async t => {
   const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 });
-  let moved = false;
-  const v = await open(t, [x, y], { answers: { x: { save: () => { moved = true; unknownSave(); }, status: () => ({ ...statusOf(x), ...(moved ? { version: { generation: 5, editor: 'owner-z' } } : {}) }) } } });
+  let mac = null;
+  const v = await open(t, [x, y], { answers: { x: { save: () => { mac = { generation: 5, editor: 'owner-z' }; unknownSave(); }, status: () => {
+    if (mac instanceof Error) throw mac;
+    return { ...statusOf(x), ...(mac ? { version: mac } : {}) };
+  } } } });
   await v.type(v.labelled('组名')[0], 'mine');
   await v.click(v.buttons('保存策略')[0]);
   publish(v, y, [4, 'owner-x'], { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } });   // 这次提交的确实写下过，但已被第 5 版取代
@@ -1590,6 +1653,33 @@ test('核对只认原节点这次读到的确切版本：别的节点上有一�
   assert.ok(v.text().includes('有尚未保存的修改'), '不清稿');
   assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
   assert.equal(v.log.calls.length, 1, '不重发');
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  heldReload(v, 'rig 落后在第 4 版', '锚点 rig 已应用的是第 4 版，比核对到的 Mac 第 5 版旧，等它同步后再重试');
+  for (const key of ['x', 'y']) v.host.down.add(key);   // 备用锚点与原节点都取不到回复
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  heldReload(v, '取不到有效回复', '连不上节点');
+  v.host.down.clear();
+  mac = new Error('离线');
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对失败：Mac（离线）'));
+  mac = { generation: 6, editor: 'owner-z' };   // Mac 又到了第 6 版，本页还没有它的快照
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对：Mac 已是第 6 版，这一版还没同步到本页，稍后再核对'));
+  publish(v, y, [5, 'owner-z'], { other: { tiers: free([[2, 'm9']]) } });   // rig 追到第 5 版，又回到候选
+  await flush();
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  heldReload(v, '再核对失败、缺快照后下限仍是第 6 版', '锚点 rig 已应用的是第 5 版，比核对到的 Mac 第 6 版旧，等它同步后再重试');
+  y.version = [6, 'owner-z'];   // rig 的 status 已是第 6 版，记录还没到本页
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  heldReload(v, 'rig 缺第 6 版的快照', '锚点已应用的第 6 版还没同步到本页');
+  publish(v, y, [6, 'owner-z'], { newest: { tiers: free([[2, 'm8']]) } });
+  await flush();
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.deepEqual([v.buttons('核对保存结果').length, v.labelled('组名')[0].attrs.value], [0, 'newest'], '同步到核对过的最高版本后显式重载才替换');
+  assert.equal(v.log.calls.length, 1, '核对与重载零写入');
+  await v.type(v.labelled('组名')[0], 'again');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-y', { generation: 6, editor: 'owner-z' }, ['again']]);
 });
 
 test('保存时候选都明确没写（effects: none）或根本没发出去：按「保存失败」可重试，不进结果不明，保存态一定解除', async t => {
@@ -1975,13 +2065,15 @@ for (const order of ['旧重载先回', '核对先结束']) test(`冲突下先�
     assert.deepEqual([v.buttons('核对保存结果').length, v.buttons('保存策略')[0].attrs.disabled], [1, ''], `${order}：核对入口与未决留着`);
     rigStatus.fn = null;
     rigStatus.mac = null;
+    publish(v, v.nodes[1], [4, 'owner-q'], { other: { tiers: free([[2, 'm9']]) } });   // rig 同步到核对到的那一版
+    await flush();
     await v.click(v.buttons('放弃修改并重新加载')[0]);
-    assert.equal(v.labelled('组名')[0].attrs.value, 'g', `${order}：正常重新发起的重载照常替换`);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'other', `${order}：正常重新发起的重载照常替换`);
     assert.equal(v.buttons('核对保存结果').length, 0);
     v.log.calls.length = 0;
     await v.type(v.labelled('组名')[0], 'g2');
     await v.click(v.buttons('保存策略')[0]);
-    assert.deepEqual(lastSave(v.log).input.base, { generation: 3, editor: 'owner-x' }, `${order}：base 换成正常重载读到的那一版`);
+    assert.deepEqual(lastSave(v.log).input.base, { generation: 4, editor: 'owner-q' }, `${order}：base 换成正常重载读到的那一版`);
   }
 });
 
@@ -2145,8 +2237,14 @@ for (const kind of ['离线', '缺快照']) test(`冲突后再核对${kind}：�
   assert.ok(v.text().includes(kind === '离线' ? '核对失败：Mac（没连上）' : '这一版还没同步到本页'));
   assert.deepEqual(v.buttons('放弃修改并重新加载').map(b => b.attrs.disabled), [undefined], '核对结束仍在且可用');
   rigStatus.mac = null;
+  const floor = kind === '离线' ? [4, 'owner-q'] : [5, 'owner-q'];   // 缺快照那次读到的第 5 版也抬高下限
   await v.click(v.buttons('放弃修改并重新加载')[0]);
-  assert.equal(v.labelled('组名')[0].attrs.value, 'g');
+  assert.ok(v.text().includes(`没有重新加载：锚点 rig 已应用的是第 3 版，比核对到的 Mac 第 ${floor[0]} 版旧`), '不载入比核对到的版本旧的 rig');
+  assert.deepEqual([v.labelled('组名')[0].attrs.value, v.buttons('核对保存结果').length], ['mine', 1]);
+  publish(v, v.nodes[1], floor, { other: { tiers: free([[2, 'm9']]) } });
+  await flush();
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'other');
   assert.equal(v.buttons('核对保存结果').length, 0);
 });
 

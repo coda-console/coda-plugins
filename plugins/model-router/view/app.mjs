@@ -36,7 +36,7 @@ const failed = new Set();                  // 这一轮没回应的节点 ID；�
 const dropped = new Map();                 // 记录 ID → 最近一次 DELETED 的序号（drops）；同 ID 恢复也不抹掉，重载靠它认出在途期间被删过的锚点
 let drops = 0;
 let draft = [], base = null, loaded = false, dirty = false, saving = false, saveNote = null, revision = 0;   // 草稿、加载时的版本、保存后的提示 { kind, text, reload? }、草稿改过几次
-let saved = {}, pending = null;            // 最近一次加载或保存的 groups（「放弃修改」恢复到它）；结果不明的那次保存 { node, groups, base, revision, checking, reloadable, applied }
+let saved = {}, pending = null;            // 最近一次加载或保存的 groups（「放弃修改」恢复到它）；结果不明的那次保存 { node, groups, base, revision, checking, reloadable, applied, floor }
 const modelLists = new Map();              // 叶子 ID → { state: 'loading' | 'ok' | 'error', ids, error }
 
 const nodes = () => nodesOf([...records.values()]);
@@ -133,7 +133,9 @@ async function refresh() {
 // 没有开始保存或改动未决、草稿也没再改过，才一并换掉草稿、base 与未决；读不到、缺快照或有新修改都不动草稿与核对入口，提示可以重试。
 // 这份 status 所请求的节点在它发出之后被删过（哪怕又以同一 ID 回来；发出时刻按 connect 实际发请求的那一刻算，复用更早发出的请求也一样），也不拿它载入；别的节点的删除不算。
 // 校验与载入只用 connect 给这次请求的那一份（节点、名字、标记、status），不认全局的 anchor / status：并发的拉型号等失败会清掉或换掉它们。
-// 核对到原节点已应用与提交一致的那一版（pending.applied，完整版本）时，锚点的版本比它旧（还没同步到）也不载入，免得拿旧版顶掉草稿，并重申没确认写盘。
+// 锚点的版本比在原节点核对到的最高版本（pending.floor，按完整版本比）旧（还没同步到）也不载入，免得拿旧版顶掉草稿；核对到的是与提交一致的那一版（pending.applied）时另重申没确认写盘。
+// 同代时写上编辑者，看得出同一版号谁新谁旧。
+const fullText = (version, other) => `${versionText(version)}${version.generation === other?.generation ? `（编辑者 ${editorName(nodes(), version)}）` : ''}`;
 let reloads = 0;
 async function reload() {
   if (saving || (pending && (!pending.reloadable || pending.checking))) return;
@@ -143,7 +145,7 @@ async function reload() {
   const snapshot = got ? snapshotOf(version) : undefined;
   const problem = saving || pending !== held ? '这期间开始了保存或核对' : revision !== sent ? '这期间草稿又有新的修改' : !got ? '连不上节点'
     : dropped.get(got.node) > got.sentAt ? '锚点在这期间从目录里消失了'
-    : held?.applied && compare(version, held.applied) < 0 ? `锚点 ${got.name} 已应用的是${version ? versionText(version) : '空策略'}，比核对到的 ${held.node.name} ${versionText(held.applied)}旧，等它同步后再重试`
+    : held?.floor && compare(version, held.floor) < 0 ? `锚点 ${got.name} 已应用的是${version ? fullText(version, held.floor) : '空策略'}，比核对到的 ${held.node.name} ${fullText(held.floor, version)}旧，等它同步后再重试`
       : !snapshot ? `锚点已应用的${versionText(version)}还没同步到本页` : null;
   const unconfirmed = held?.applied && pending === held ? `；${held.node.name} 的${versionText(held.applied)}仍尚未确认写入磁盘，节点重启可能退回旧策略` : '';
   if (problem) saveNote = { kind: 'error', text: `没有重新加载：${problem}，草稿留着，可以重试或再核对${unconfirmed}`, reload: saveNote?.reload };
@@ -195,7 +197,8 @@ async function save() {
 // 只读核对结果不明的那次保存：只认原节点这次读到的确切版本。仍是当时的 base → 没保存；这一版的快照（同一版本各节点的快照相同）还没同步到本页 → 稍后再核对；
 // 这一版比 base 新、由原节点编辑、内容与提交的一致 → 只说明节点已应用、与提交一致：节点写 policy.json 失败时内存与记录照样是这一版，没有成功回执就确认不了已写盘，
 // 所以不结案、不推进 base 与「放弃修改」的基线、不清草稿与未保存标记；否则（被取代或不是这次的）确认不了。两种都留着核对，可放弃修改并重新加载。
-// 不从别的节点挑一份旧的匹配快照结案；核对失败可以再核对。
+// 不从别的节点挑一份旧的匹配快照结案；核对失败可以再核对。每次读到的原节点版本都抬高这笔保存的版本下限 pending.floor（只升不降，缺快照也算），之后的重新加载不载入比它旧的版本；
+// 读到比下限旧的版本（含退回原 base，如节点重启）是版本回退：结果仍未确认，什么都不结案、不解锁。
 const sameGroups = (a, b) => JSON.stringify(toGroups(toDraft(a))) === JSON.stringify(b);
 async function verify() {
   const mine = pending;
@@ -206,10 +209,13 @@ async function verify() {
   try { ({ version } = await coda.query(ref(mine.node), 'status', {}, { timeout: TIMEOUTS.status })); } catch (error) { problem = message(error); }
   mine.checking = false;
   if (pending !== mine) return;
+  if (problem === undefined && compare(version, mine.floor) > 0) mine.floor = version;
   const label = version ? versionText(version) : '空策略';
   const snapshot = problem === undefined ? [nodes().find(node => node.id === mine.node.id), ...nodes()].find(node => node && compare(node.version, version) === 0)?.spec : undefined;
   if (problem !== undefined) saveNote = { kind: 'error', text: `核对失败：${mine.node.name}（${problem}），保存结果仍未知；草稿留着，可以再核对` };
-  else if (compare(version, mine.base) === 0) {
+  else if (compare(version, mine.floor) < 0) {
+    saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 现在是${version ? fullText(version, mine.floor) : '空策略'}，比之前核对到的${fullText(mine.floor, version)}旧（版本回退，可能节点重启），这次保存的结果仍未确认；草稿留着，可以再核对${mine.reloadable ? '，或放弃修改并重新加载' : ''}`, reload: mine.reloadable };
+  } else if (compare(version, mine.base) === 0) {
     pending = null;
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 仍是保存前的版本，这次保存没有生效；草稿留着，可以再保存` };
   } else if (!snapshot) {
