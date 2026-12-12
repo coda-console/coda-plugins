@@ -87,6 +87,8 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 
 5.4.2 简易开发、反思开发与 PR 生命流程增加可选输入 `contract`（默认空），项目检查可读取契约中的 `approved.skeleton` 预批额度。PR 生命流程仅在手动新建的运行后续承接 PR 事件并进入项目检查时透传该输入，手动复用已有运行时沿用原契约。需在开工时确定预批契约，请用 `develop-contract` 锁定契约，或填写 `develop` 的 `checkContract`、`simple` 或 `develop-reflect` 的 `contract`。
 
+5.4.3 清单 `uses` 显式声明 `"github/pull-request@1": ["pull-requests"]` 事件权限组，配合宿主流程订事件统一过关口校验，覆盖 `pull-request` 与 `pull-request-review` 的 PR 事件订阅。
+
 设置按「本目录 > 本机插件设置 > 默认值」取值，目录覆盖适用于该目录所有会话的 PR。同仓库登记为不同目录、不同机器上的目录各自配置；空间批量修改时才一起改。Tag 只决定插件在哪些目录启用，不增加设置层。
 目标分支不支持会话或单次运行覆盖。运行开始时读取设置，新设置不改变正在运行的这一轮；重跑或原地恢复时重新读取。
 
