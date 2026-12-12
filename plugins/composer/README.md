@@ -408,6 +408,14 @@ PR 汇总的改动块统计目标分支最新提交与需求分支 head 的三�
 它会再跑一遍检查、评审，进目标分支的 PR 还会再出一张批准卡。所以监督开发开 PR 时去掉 `CODA_THREAD_ID`（`scripts/shared.mjs` 的 `openPr`），这个 PR 不上报，PR 观察和 PR 生命流程都不会因它启动；检查、评审、合并都由开它的流程自己做。
 代价是这个 PR 不在会话的「报过的 PR」里（GitHub 插件的 `github-reported-pr` 找不到它），要手动评审时直接传 PR 地址。
 
+## 构造式人用验收
+
+本机脚本 `scripts/constructed-acceptance.mjs` 提供同名异步函数和命令行子命令。当前独立运行，开发流程尚未接入。命令行在子命令后传一个 JSON 参数，`sweep` 无需参数。
+
+- `prepare` 接收 `ownerRunId`、`runAttempt`、可选 `stageId`、`heads: [{repo, sha}]` 和 `targets`。每个目标填写 `itemId`、`platform`（mac 或 ios）、`slug`、`name`、`targetLabel`、`build.artifact` 绝对路径和 `guidePlan: {landing, action}`。可提供 `build.templateApp`，省略时由 CLI 构建。验收客户端时 Mac 模板还须提供产物的 `build.clientCommit`。iOS 指定 `udid`，可传 `lanHost`。远端 Mac 指定 `sshHost`，可传 `remoteNode`。`deviceGroup` 可选，省略或为 `null` 时不取物理设备锁。同一运行、同一阶段的相同计划复用活跃台账，重试时保留首次建账的 `runAttempt` 和实例 ID。返回 `needsReclaim` 时先对 `previous` 执行 `down`。
+- `up`、`projectCard` 和 `down` 都用上一步返回的 `ownerRunId`、`stageId`（如有）和 `roundId` 定位。脚本从本机托管的 coda-client 和 coda 调用 CLI。仅可信配置可用 `CODA_ACCEPTANCE_CLIENT_DIR`、`CODA_ACCEPTANCE_BACKEND_DIR` 指定仓根。默认关闭出口。可在计划里声明私网 HTTP 地址 `egress.allowControl`，或用 `network: {host, targetIds}` 启用临时控制面（省略 targetIds 时供全部目标使用）。`egress.modelEnvConfigured` 为真时由本机 `CODA_ACCEPTANCE_MODEL_ENV_FILE` 指向模型环境文件，禁止在计划中传密钥。
+- `clean-acceptance` 每台机器每 30 分钟运行一次 `sweep`。只清理本插件 `CODA_PLUGIN_STATE/constructed-acceptance/` 下已开始回收或宿主确认运行已结束的实例。iOS 待卸载会保留台账和重试参数，重连原设备后自动补卸载。调用 `sweep({ acquireDeviceLock })` 时可传入 `(deviceGroup, run) => …`，在锁内执行并返回 `run()` 的结果。
+
 ## 契约开发
 
 「契约开发」（`develop-contract`）是和监督开发并列的独立流程：同样一个需求一条需求分支 `req/<运行 ID>`，主 Agent 在「需求进行中」派块，提交验收后开 PR 进目标分支；差别是开工时锁定一份契约，提交验收先过范围门禁，检查和整体评审都过了又满足自动合并的条件时，不出批准卡直接合并。它同样加入挂点 `develop`，Coda 在「＋」与开工卡上把它和监督开发一起列为开发流程。

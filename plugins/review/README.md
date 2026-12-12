@@ -268,6 +268,14 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
 
 所有交回主 Agent 修改的（评审意见除外）都是同一张「修改后答复」，写明要改的是什么；答复后从推送重新走。进度存在本次运行的产物 `simple.json` 里。需要支持流程参数 `agent` 类型、`coda:wake` 与 `note="required"` 的 Coda。
 
+## 构造式人用验收
+
+本机脚本 `scripts/constructed-acceptance.mjs` 提供同名异步函数和命令行子命令。当前独立运行，开发流程尚未接入。命令行在子命令后传一个 JSON 参数，`sweep` 无需参数。
+
+- `prepare` 接收 `ownerRunId`、`runAttempt`、可选 `stageId`、`heads: [{repo, sha}]` 和 `targets`。每个目标填写 `itemId`、`platform`（mac 或 ios）、`slug`、`name`、`targetLabel`、`build.artifact` 绝对路径和 `guidePlan: {landing, action}`。可提供 `build.templateApp`，省略时由 CLI 构建。验收客户端时 Mac 模板还须提供产物的 `build.clientCommit`。iOS 指定 `udid`，可传 `lanHost`。远端 Mac 指定 `sshHost`，可传 `remoteNode`。`deviceGroup` 可选，省略或为 `null` 时不取物理设备锁。同一运行、同一阶段的相同计划复用活跃台账，重试时保留首次建账的 `runAttempt` 和实例 ID。返回 `needsReclaim` 时先对 `previous` 执行 `down`。
+- `up`、`projectCard` 和 `down` 都用上一步返回的 `ownerRunId`、`stageId`（如有）和 `roundId` 定位。脚本从本机托管的 coda-client 和 coda 调用 CLI。仅可信配置可用 `CODA_ACCEPTANCE_CLIENT_DIR`、`CODA_ACCEPTANCE_BACKEND_DIR` 指定仓根。默认关闭出口。可在计划里声明私网 HTTP 地址 `egress.allowControl`，或用 `network: {host, targetIds}` 启用临时控制面（省略 targetIds 时供全部目标使用）。`egress.modelEnvConfigured` 为真时由本机 `CODA_ACCEPTANCE_MODEL_ENV_FILE` 指向模型环境文件，禁止在计划中传密钥。
+- `clean-acceptance` 每台机器每 30 分钟运行一次 `sweep`。只清理本插件 `CODA_PLUGIN_STATE/constructed-acceptance/` 下已开始回收或宿主确认运行已结束的实例。iOS 待卸载会保留台账和重试参数，重连原设备后自动补卸载。调用 `sweep({ acquireDeviceLock })` 时可传入 `(deviceGroup, run) => …`，在锁内执行并返回 `run()` 的结果。
+
 ## 反思开发
 
 用户可在会话输入框「＋」选择「反思开发」（`develop-reflect`），Agent 也可发起开工确认卡。Agent 在未与用户对接时（如后台独立处理），不建议主动发起。开工后，同一会话的 Agent 负责实现，逐阶段回看代码和验证。局部优化可直接做，涉及新增核心概念、调整模块职责、依赖、数据模型、协议或接口的改动，先说明具体方案和理由，并取得用户确认。
