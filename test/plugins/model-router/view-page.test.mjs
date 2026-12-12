@@ -1605,3 +1605,74 @@ test('编辑读取在途时开始删除同一条：读回后不挂上表单；�
   await v.click(v.buttons('保存')[0]);
   assert.equal(v.admin.posts().at(-1).body.name, 'rig 新草稿');
 });
+
+test('删除先完成、标记已清，此前发出的编辑读取晚到也不挂回表单；别机同名来源与之后新发的读取照常', async t => {
+  const read = deferred();
+  let hold = false;
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: TWINS }), Y], twinsAdmin({
+    'GET /sources': (body, owner) => (hold ? read.promise : { sources: owner === 'owner-y' ? [entry(1, { owner: 'owner-y', name: 'rig 同名' })] : [entry(1)] }) }));
+  hold = true;
+  const late = v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  hold = false;
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.ok(v.text().includes('已删除「A 聊天」（Mac）'), '删除先完成');
+  assert.equal(v.classes('card unsettled').length, 0, '删除标记已清');
+  read.resolve({ sources: [entry(1)] });
+  await late;
+  await flush();
+  assert.equal(v.labelled('标识 id').length, 0, '旧的编辑读取没有挂回已删除的那条');
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '编辑')[0]);
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：rig'), '别机同名、之后新发的读取照常挂上');
+});
+
+// 待核对冲突：Mac 上保存结果不明，核对到 Mac 已是别人写的第 4 版；之后锚点是 rig，测试给了 rigStatus.fn 后它的 status 由它控制。
+async function conflicted(t, rigStatus) {
+  const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 });
+  let moved = false;
+  const v = await open(t, [x, y], { answers: {
+    x: { save: () => { moved = true; unknownSave(); }, status: () => ({ ...statusOf(x), ...(moved ? { version: { generation: 4, editor: 'owner-q' } } : {}) }) },
+    y: { status: () => (rigStatus.fn ? rigStatus.fn() : statusOf(y)) } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  publish(v, x, [4, 'owner-q'], { other: { tiers: free([[2, 'm9']]) } });
+  await flush();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('不是这次提交写下的那一版'));
+  return v;
+}
+
+test('待核对冲突时放弃并重载，但这次 status 的版本缺快照：不清稿、不丢核对入口，提示可重试；快照到了再重载才替换', async t => {
+  const rigStatus = {};
+  const v = await conflicted(t, rigStatus);
+  rigStatus.fn = () => ({ ...statusOf(v.nodes[1]), version: { generation: 5, editor: 'owner-q' } });   // rig 已是第 5 版，本页还没有这一版的记录
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.ok(v.text().includes('没有重新加载：锚点已应用的第 5 版还没同步到本页，草稿留着，可以重试'));
+  assert.equal(v.labelled('组名')[0].attrs.value, 'mine', '不清稿');
+  assert.deepEqual([v.buttons('核对保存结果').length, v.buttons('放弃修改并重新加载').length], [1, 1], '核对与重载入口都在');
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
+  rigStatus.fn = null;
+  publish(v, v.nodes[1], [5, 'owner-q'], { other: { tiers: free([[2, 'm9']]) } });
+  await flush();
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'other');
+  assert.equal(v.buttons('核对保存结果').length, 0);
+  v.log.calls.length = 0;
+  await v.type(v.labelled('组名')[0], 'other2');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(lastSave(v.log).input.base, { generation: 5, editor: 'owner-q' }, '草稿、base 与未决一并换成这次读到的那一版');
+});
+
+test('重载途中又改了草稿：回包不覆盖新修改，核对入口留着，提示可重试', async t => {
+  const reply = deferred(), rigStatus = {};
+  const v = await conflicted(t, rigStatus);
+  rigStatus.fn = () => reply.promise;
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  await v.type(v.labelled('组名')[0], 'newer');
+  reply.resolve(statusOf(v.nodes[1]));
+  await flush();
+  assert.ok(v.text().includes('没有重新加载：这期间草稿又有新的修改，草稿留着，可以重试'));
+  assert.equal(v.labelled('组名')[0].attrs.value, 'newer', '新修改没被旧回包覆盖');
+  assert.deepEqual([v.buttons('核对保存结果').length, v.buttons('保存策略')[0].attrs.disabled], [1, '']);
+  assert.ok(v.text().includes('有尚未保存的修改'));
+});

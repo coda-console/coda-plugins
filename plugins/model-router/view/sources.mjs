@@ -68,6 +68,7 @@ export function createSources({ nodes, sources, refresh }) {
   const parts = { overview: h('section'), manage: h('section'), form: h('div', { class: 'card form' }) };
   const root = h('div', { class: 'sources' }, parts.overview, parts.manage);
   const lists = new Map(), results = new Map(), confirming = new Set(), copied = new Map(), expanded = new Set();   // 持有机 → 它的管理列表；Source → 最近一次测试或拉型号；等二次确认的删除；复制结果；展开着的直连信息（记录 ID，重画后保持展开）
+  const opening = new Map();    // 持有机/id → 在途编辑读取的标记；删除这一条开始时作废，读回来也不挂表单（别机的、之后新发的读取不受影响）
   const deleting = new Map();   // 持有机/id → 在途或结果不明的删除 { state: 'busy' | 'unknown' | 'checking', source: { owner, id, name }, error? }；不依赖总览里还有没有这条
   let target = null, form = null, note = null, active = false, secret = '', epoch = 0;   // epoch：表单实例序号，打开新建、编辑、关闭或切换目标持有机时加一；迟到的异步结果只在序号没变时才写回表单
   // 密码框建一次反复用：重画表单不丢输入，也不把 Key 放进任何属性。
@@ -117,7 +118,7 @@ export function createSources({ nodes, sources, refresh }) {
     const key = rowKey(source);
     if (deleting.has(key) || savingKey() === key) return;
     const mine = { state: 'busy', source: { owner: source.owner, id: source.id, name: source.name } };
-    deleting.set(key, mine); draw();
+    deleting.set(key, mine); opening.delete(key); draw();
     let done = false;
     try {
       await admin(source.owner, '/sources/delete', { id: source.id });
@@ -147,10 +148,14 @@ export function createSources({ nodes, sources, refresh }) {
     if (!still) await reread(source.owner);
   }
   async function edit(source) {
-    if (locked() || deleting.has(rowKey(source))) return;
+    const key = rowKey(source), ticket = {};
+    if (locked() || deleting.has(key)) return;
     const mine = ++epoch;
+    opening.set(key, ticket);
     await loadList(source.owner);
-    if (mine !== epoch || locked() || deleting.has(rowKey(source))) return;
+    const live = opening.get(key) === ticket;
+    if (live) opening.delete(key);
+    if (!live || mine !== epoch || locked()) return;
     const list = lists.get(source.owner), entry = list.items?.find(item => item.id === source.id);
     if (!entry) { note = { kind: 'error', text: list.error ? `读不到 ${nameOf(source.owner)} 上的配置：${list.error}` : `${nameOf(source.owner)} 上没有读到「${source.name}」的配置` }; draw(); return; }
     target = source.owner; form = formOf(source.owner, entry); note = null; wipe();

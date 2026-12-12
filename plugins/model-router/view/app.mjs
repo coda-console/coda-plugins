@@ -107,9 +107,10 @@ async function viaAnchor(operation, input, { safe, tried = {} }) {
 }
 
 // 草稿取自「锚点已应用的那一版」：status 里的版本对应的快照在节点记录里（锚点自己的优先）；记录还没同步到页面就先不给编辑。
+// 版本为 null 是确实还没有策略（空快照）；有版本却找不到快照是 undefined。
+const snapshotOf = version => (version ? [anchorNode(), ...nodes()].find(node => node && compare(node.version, version) === 0)?.spec : { groups: {} });
 function loadDraft() {
-  const version = status.version, all = nodes(), own = anchorNode();
-  const snapshot = version ? [own, ...all].find(node => node && compare(node.version, version) === 0)?.spec : { groups: {} };
+  const version = status.version, snapshot = snapshotOf(version);
   loaded = Boolean(snapshot); dirty = false; saveNote = null;
   draft = snapshot ? toDraft(snapshot.groups) : [];
   saved = snapshot ? snapshot.groups : {};
@@ -121,10 +122,19 @@ async function refresh() {
   const ok = await connect();
   return ok;
 }
-// 结果待核对时只有核对出「已被别处更新」（pending.conflict）才许放弃草稿重新加载；重新加载成功才了结那次保存。
+// 结果待核对时只有核对出「已被别处更新」（pending.conflict）才许放弃草稿重新加载。先拿到这次 status 对应的快照，再确认这期间没有别的重新加载、
+// 没有开始保存或改动未决、草稿也没再改过，才一并换掉草稿、base 与未决；读不到、缺快照或有新修改都不动草稿与核对入口，提示可以重试。
+let reloads = 0;
 async function reload() {
   if (saving || (pending && (!pending.conflict || pending.checking))) return;
-  if (await refresh()) { pending = null; loadDraft(); }
+  const round = ++reloads, sent = revision, held = pending;
+  const ok = await refresh();
+  if (round !== reloads) return;
+  const snapshot = ok ? snapshotOf(status.version) : undefined;
+  const problem = saving || pending !== held ? '这期间开始了保存或核对' : revision !== sent ? '这期间草稿又有新的修改' : !ok ? '连不上节点'
+    : !snapshot ? `锚点已应用的${versionText(status.version)}还没同步到本页` : null;
+  if (problem) saveNote = { kind: 'error', text: `没有重新加载：${problem}，草稿留着，可以重试`, reload: saveNote?.reload };
+  else { pending = null; loadDraft(); }
   drawAll();
 }
 
