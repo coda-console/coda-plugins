@@ -22,8 +22,20 @@ const MARKERS = ['skills_instructions', 'skill-creator', 'HOST-DEVELOPER-MARKER'
 const SEALED = ['namespace:mcp__coda', 'mcp__coda.lookup'];
 const LEGACY = ['namespace:coda_coda', 'coda_coda.lookup'];
 
+// node:test runs after hooks in registration order. Stop every writer before removing the
+// session (especially its SQLite files), even when a prompt assertion failed.
+function sessionAgents(t, dir) {
+  const agents = [];
+  t.after(async () => {
+    for (const agent of agents) agent.kill();
+    await Promise.all(agents.map(agent => agent.exited));
+    await rm(dir, { recursive: true, force: true });
+  });
+  return agents;
+}
+
 // The agent as the host starts it, with `loader` (a module source, or none) imported first.
-async function start(t, dir, env, loader, onMessage) {
+async function start(agents, dir, env, loader, onMessage) {
   const imports = [];
   if (loader) {
     const file = join(dir, `loader-${Math.random().toString(36).slice(2)}.mjs`);
@@ -32,7 +44,7 @@ async function start(t, dir, env, loader, onMessage) {
   }
   const agent = new AgentProcess({ onMessage, command: `exec ${[process.execPath, ...imports, entry].map(quote).join(' ')}`, cwd: env.PROJECT ?? dir,
     env: { PATH: process.env.PATH, HOME: join(dir, 'home'), CODA_AGENT_POLICY: 'packaged', CODA_PLUGIN_STATE: join(dir, 'state'), ...env } });
-  t.after(() => agent.kill());
+  agents.push(agent);
   return agent;
 }
 
@@ -49,8 +61,8 @@ for (const [why, env, loader, refusal] of [
 ]) {
   test(`a packaged session refuses to start on ${why}`, { timeout: 15_000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'coda-codex-packaged-refused-'));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const agent = await start(t, dir, env, loader);
+    const agents = sessionAgents(t, dir);
+    const agent = await start(agents, dir, env, loader);
     assert.deepEqual(await agent.exited, { code: 1, signal: null });
     assert.match(agent.stderr, refusal);
   });
@@ -143,7 +155,7 @@ async function mcpDir(t) {
 // models that `h.refuse` says yes to is answered 401. Started by default as a session whose `CODA_SESSION_TMP` is `session-tmp`.
 async function packagedSession(t, services, { expiring = false, settings = {}, login, osascript, adapter, routingProxy = false, env: more = {} } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'coda-codex-packaged-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const agents = sessionAgents(t, dir);
   const { project, access } = await hostFiles(dir, expiring, login);
   const renewed = accessToken(3600);
   const calls = join(dir, 'calls.jsonl'), sessionTmp = join(dir, 'session-tmp');
@@ -225,7 +237,7 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
     // The agent of the session `identity` (its CODA_SESSION_TMP or CODA_THREAD_ID), after the one before ends with its input.
     async start(identity = { CODA_SESSION_TMP: sessionTmp }, legacyStart = false) {
       if (agent) assert.notEqual(await agent.closeInput(5000), null, 'the agent did not end with its input');
-      agent = await start(t, dir, { ...env, ...identity, ...legacyStart && { FIXTURE_LEGACY_START: '1' } }, loader, message => {
+      agent = await start(agents, dir, { ...env, ...identity, ...legacyStart && { FIXTURE_LEGACY_START: '1' } }, loader, message => {
         if (message.method === 'session/update') updates.push(message.params.update);
       });
       return ask('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true } })

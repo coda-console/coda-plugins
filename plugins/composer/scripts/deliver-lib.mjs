@@ -10,8 +10,8 @@ const isObject = value => typeof value === 'object' && value !== null && !Array.
 const length = value => [...value].length;
 const unique = list => new Set(list).size === list.length;
 
-// 环境改动清单（session-environment-changes 的 snapshot）与单卡勾选项直接用协议包的校验器：合法返回 null，否则一句原因。
-export { environmentChangesProblem, optionsProblem } from '@coda-console/protocol/workflow';
+// 每个流程步骤都起新进程。只在校验环境清单或勾选项时加载协议包，避免连只用 canonical 的开发步骤也初始化 BPMN 和 AJV。
+export const workflowValidators = () => import('@coda-console/protocol/workflow');
 
 // 按字符截到 max 个（Unicode 码点），超了末尾换成「…」。
 export const clip = (value, max) => length(value) <= max ? value : `${[...value].slice(0, max - 1).join('')}…`;

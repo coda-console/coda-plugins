@@ -1,21 +1,45 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  # main 和手动发布由 publish.yml 在同一提交上调用，避免重复跑整套测试。
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
-  check:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
     steps:
       - uses: actions/checkout@v4
         with:
-          # 版本检查要比较 PR 的目标分支。
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: 改了的插件都升了版本
         if: github.event_name == 'pull_request'
-        run: node scripts/check-versions.mjs "origin/${{ github.base_ref }}"
+        run: node scripts/check-versions.mjs "origin/$GITHUB_BASE_REF"
+      - run: npm ci
+      - name: 静态校验插件清单与工作流
+        run: node scripts/check-plugins.mjs
+      - id: plan
+        run: |
+          groups=$(node scripts/ci-tests.mjs --matrix)
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+
+  tests:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.prepare.outputs.groups) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -24,12 +48,18 @@ jobs:
             package-lock.json
             plugins/*/package-lock.json
       - run: npm ci
-      - name: 插件的 npm 依赖（照 Coda 装版本目录的样子，在各插件目录里 npm ci）
-        run: node scripts/install-plugins.mjs
-      # 开发期试跑用 node scripts/check-plugin-runtime.mjs <插件目录> [--module] [--resources] [--agent] [--live] [--sealed]。
-      # --sealed 的假对端与真实 Codex 双入口随 npm test 运行，--live 手动运行。
-      - name: 检查包与插件的测试（含 Agent 净室门禁）
+      - run: node scripts/install-plugins.mjs
+      # 含 --sealed 的假对端与真实 Codex 双入口。--live 仍手动运行。
+      - name: 运行测试
         timeout-minutes: 15
-        run: npm test
-      - name: 插件：静态校验清单与工作流（宿主只读预检用 coda plugin check）
-        run: node scripts/check-plugins.mjs
+        env:
+          GROUP: ${{ matrix.group }}
+        run: node scripts/ci-tests.mjs "$GROUP"
+
+  # 保留 PR 的 check 入口。前置检查失败、分组失败或跳过都不能放行。
+  check:
+    if: always()
+    needs: [prepare, tests]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.prepare.result }}" = success && test "${{ needs.tests.result }}" = success

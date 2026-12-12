@@ -15,7 +15,7 @@ dickda lint                                     # L2：.dickda/lints/*.mjs，毫
 node .dickda/lints/memory-architecture.mjs --self-test [--verbose]   # 规则自检：种入违规，逐条确认被对应的规则抓到
 ```
 
-CI（`.github/workflows/ci.yml`）跑的是：`check-versions`（仅 PR）→ `npm ci` → `install-plugins` → `npm test` → `check-plugins`。
+CI（`.github/workflows/ci.yml`）先跑 `check-versions`（仅 PR）、`npm ci` 和 `check-plugins`，再分组并行跑 `npm test` 的全部测试，各组独立执行 `npm ci` 和 `install-plugins`。main 的发布流程复用这套 CI。
 
 ## Verification & UI Preview Commands
 
