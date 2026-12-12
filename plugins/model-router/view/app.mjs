@@ -1,7 +1,8 @@
 // 模型路由管理页：目录聚合视图，只靠一个不带 machine 的 `coda.watch` 读各节点的 model-router/policy@1 记录（spec 是它已应用的完整策略快照，status 是同步摘要），
 // 第一次 watch 给完才画第一屏。`status` / `models` / `save` 调「锚点」那个节点的记录：优先本机，其次已应用版本最高者；调用失败（离线、超时）自动换下一个候选并提示。
 // 编辑在本地草稿里做，保存时以加载时的版本作 base，被别处更新过就回 conflict、让人重新加载，从不静默覆盖；校验直接用 lib/policy.mjs。
-// 底栏左「放弃修改」（恢复到最近一次加载或保存的那一版）、右「保存策略」。保存结果不明时锁住保存，另给只读的「核对保存结果」：只查原节点的 status 与记录，不重发、不改 base。
+// 底栏左「放弃修改」（恢复到最近一次加载或保存的那一版）、右「保存策略」。保存结果不明时锁住保存，另给只读的「核对保存结果」：只查原节点的 status 与记录，不重发、不改 base，
+// 也不把匹配的快照当成功回执（节点写盘失败时内存与记录照样是新版本），只陈述看到的事实。
 // 诊断（冷却、最近的路由记录）是锚点那台机器的本地信息。外来文字（机器名、型号名、叶子名）只经 textContent / 文本节点渲染，从不拼进 innerHTML。
 // 页面分两个页签：「路由组」（上面这些）与「来源」（view/sources.mjs，全空间 Sources 总览与对持有机的管理）；成员下拉同时列同协议的 Sources 与物理叶子。
 import { APIS, POLICY, compare, validateSnapshot } from '../lib/policy.mjs';
@@ -32,8 +33,10 @@ const records = new Map();                 // 记录 ID → 目录条目
 let ready = false, loadError = null;
 let anchor = null, status = null, connecting = null, notice = null, lastFailure = null, unreachable = false;   // 锚点（节点 ID）、它的 status 回答、正在连的、换锚点的提示、还没交代的失败
 const failed = new Set();                  // 这一轮没回应的节点 ID；它又写了记录（活着）就移出
+const dropped = new Map();                 // 记录 ID → 最近一次 DELETED 的序号（drops）；同 ID 恢复也不抹掉，重载靠它认出在途期间被删过的锚点
+let drops = 0;
 let draft = [], base = null, loaded = false, dirty = false, saving = false, saveNote = null, revision = 0;   // 草稿、加载时的版本、保存后的提示 { kind, text, reload? }、草稿改过几次
-let saved = {}, pending = null;            // 最近一次加载或保存的 groups（「放弃修改」恢复到它）；结果不明的那次保存 { node, groups, base, revision, checking }
+let saved = {}, pending = null;            // 最近一次加载或保存的 groups（「放弃修改」恢复到它）；结果不明的那次保存 { node, groups, base, revision, checking, reloadable, applied }
 const modelLists = new Map();              // 叶子 ID → { state: 'loading' | 'ok' | 'error', ids, error }
 
 const nodes = () => nodesOf([...records.values()]);
@@ -51,7 +54,7 @@ const redraw = () => {
   (globalThis.requestAnimationFrame ?? queueMicrotask)(() => { queued = false; drawTop(); });
 };
 function onChange({ type, entry }) {
-  if (type === 'DELETED') records.delete(entry.id); else { records.set(entry.id, entry); failed.delete(entry.id); }
+  if (type === 'DELETED') { records.delete(entry.id); dropped.set(entry.id, ++drops); } else { records.set(entry.id, entry); failed.delete(entry.id); }
   if (!ready) return;
   redraw();
   sourcesTab.sync();
@@ -61,6 +64,7 @@ function onChange({ type, entry }) {
 
 // ——— 锚点 ———
 // 取一台能回答 status 的节点作锚点：当前的优先，其次按 rank 排的、这一轮没失败的候选；中途失败了换下一个并留提示。
+// 成功时回答这份 status 与实际请求的节点（ID、名字）及发出时的删除标记 drops（每次实际发请求时记），复用这次请求的都拿到同一份；连不上回答 null。
 function connect() {
   connecting ??= (async () => {
     for (;;) {
@@ -69,8 +73,9 @@ function connect() {
         anchor = null; unreachable = list.length > 0;
         if (lastFailure) notice = `${lastFailure} 没有回应，也没有别的节点可换`;
         lastFailure = null;
-        return false;
+        return null;
       }
+      const sentAt = drops;
       try {
         const result = await coda.query(ref(next), 'status', {}, { timeout: TIMEOUTS.status });
         const changed = anchor !== next.id;
@@ -78,7 +83,7 @@ function connect() {
         if (lastFailure) notice = `${lastFailure} 没有回应，已换到 ${next.name}`;
         lastFailure = null;
         if (changed && (!dirty || !loaded)) loadDraft();
-        return true;
+        return { node: next.id, name: next.name, sentAt, status: result };
       } catch (error) {
         failed.add(next.id);
         lastFailure = `${next.name}（${message(error)}）`;
@@ -110,8 +115,8 @@ async function viaAnchor(operation, input, { safe, tried = {} }) {
 // 草稿取自「锚点已应用的那一版」：status 里的版本对应的快照在节点记录里（锚点自己的优先）；记录还没同步到页面就先不给编辑。
 // 版本为 null 是确实还没有策略（空快照）；有版本却找不到快照是 undefined。
 const snapshotOf = version => (version ? [anchorNode(), ...nodes()].find(node => node && compare(node.version, version) === 0)?.spec : { groups: {} });
-function loadDraft() {
-  const version = status.version, snapshot = snapshotOf(version);
+function loadDraft(version = status.version) {
+  const snapshot = snapshotOf(version);
   loaded = Boolean(snapshot); dirty = false; saveNote = null;
   draft = snapshot ? toDraft(snapshot.groups) : [];
   saved = snapshot ? snapshot.groups : {};
@@ -123,19 +128,25 @@ async function refresh() {
   const ok = await connect();
   return ok;
 }
-// 结果待核对时只有核对出「已被别处更新」（pending.conflict）才许放弃草稿重新加载。先拿到这次 status 对应的快照，再确认这期间没有别的重新加载、
+// 结果待核对时只有核对出原节点已是更新的一版（pending.reloadable：被别处更新，或与提交一致但没确认写盘）才许放弃草稿重新加载。先拿到这次 status 对应的快照，再确认这期间没有别的重新加载、
 // 没有开始保存或改动未决、草稿也没再改过，才一并换掉草稿、base 与未决；读不到、缺快照或有新修改都不动草稿与核对入口，提示可以重试。
+// 这份 status 所请求的节点在它发出之后被删过（哪怕又以同一 ID 回来；发出时刻按 connect 实际发请求的那一刻算，复用更早发出的请求也一样），也不拿它载入；别的节点的删除不算。
+// 校验与载入只用 connect 给这次请求的那一份（节点、名字、标记、status），不认全局的 anchor / status：并发的拉型号等失败会清掉或换掉它们。
+// 核对到原节点已应用与提交一致的那一版（pending.applied，完整版本）时，锚点的版本比它旧（还没同步到）也不载入，免得拿旧版顶掉草稿，并重申没确认写盘。
 let reloads = 0;
 async function reload() {
-  if (saving || (pending && (!pending.conflict || pending.checking))) return;
+  if (saving || (pending && (!pending.reloadable || pending.checking))) return;
   const round = ++reloads, sent = revision, held = pending;
-  const ok = await refresh();
+  const got = await refresh(), version = got?.status.version;
   if (round !== reloads) return;
-  const snapshot = ok ? snapshotOf(status.version) : undefined;
-  const problem = saving || pending !== held ? '这期间开始了保存或核对' : revision !== sent ? '这期间草稿又有新的修改' : !ok ? '连不上节点'
-    : !snapshot ? `锚点已应用的${versionText(status.version)}还没同步到本页` : null;
-  if (problem) saveNote = { kind: 'error', text: `没有重新加载：${problem}，草稿留着，可以重试`, reload: saveNote?.reload };
-  else { pending = null; loadDraft(); }
+  const snapshot = got ? snapshotOf(version) : undefined;
+  const problem = saving || pending !== held ? '这期间开始了保存或核对' : revision !== sent ? '这期间草稿又有新的修改' : !got ? '连不上节点'
+    : dropped.get(got.node) > got.sentAt ? '锚点在这期间从目录里消失了'
+    : held?.applied && compare(version, held.applied) < 0 ? `锚点 ${got.name} 已应用的是${version ? versionText(version) : '空策略'}，比核对到的 ${held.node.name} ${versionText(held.applied)}旧，等它同步后再重试`
+      : !snapshot ? `锚点已应用的${versionText(version)}还没同步到本页` : null;
+  const unconfirmed = held?.applied && pending === held ? `；${held.node.name} 的${versionText(held.applied)}仍尚未确认写入磁盘，节点重启可能退回旧策略` : '';
+  if (problem) saveNote = { kind: 'error', text: `没有重新加载：${problem}，草稿留着，可以重试或再核对${unconfirmed}`, reload: saveNote?.reload };
+  else { pending = null; loadDraft(version); }
   drawAll();
 }
 
@@ -170,7 +181,7 @@ async function save() {
     else if (ANSWERED.has(error?.code) || error?.effects === 'none') saveNote = { kind: 'error', text: `保存失败：${message(error)}` };
     else {
       // 结果不明（超时、断开）：草稿留着、不重发，保存锁到核对出结果；viaAnchor 已把这个锚点标为连不上，后面的读都换到下一个可达的节点。
-      pending = { node: tried.node, groups, base, revision: sent, checking: false, conflict: false };
+      pending = { node: tried.node, groups, base, revision: sent, checking: false, reloadable: false };
       saveNote = { kind: 'error', text: `保存结果未知：${message(error)}。可能已经保存，草稿留着、不会重发；点「核对保存结果」只读查询 ${tried.node.name} 的现状` };
       await connect();
     }
@@ -181,7 +192,8 @@ async function save() {
 }
 
 // 只读核对结果不明的那次保存：只认原节点这次读到的确切版本。仍是当时的 base → 没保存；这一版的快照（同一版本各节点的快照相同）还没同步到本页 → 稍后再核对；
-// 这一版比 base 新、由原节点编辑、内容与提交的一致 → 已保存；否则（被取代或不是这次的）确认不了：草稿、base 与核对都留着，可放弃修改并重新加载。
+// 这一版比 base 新、由原节点编辑、内容与提交的一致 → 只说明节点已应用、与提交一致：节点写 policy.json 失败时内存与记录照样是这一版，没有成功回执就确认不了已写盘，
+// 所以不结案、不推进 base 与「放弃修改」的基线、不清草稿与未保存标记；否则（被取代或不是这次的）确认不了。两种都留着核对，可放弃修改并重新加载。
 // 不从别的节点挑一份旧的匹配快照结案；核对失败可以再核对。
 const sameGroups = (a, b) => JSON.stringify(toGroups(toDraft(a))) === JSON.stringify(b);
 async function verify() {
@@ -202,10 +214,10 @@ async function verify() {
   } else if (!snapshot) {
     saveNote = { kind: 'error', text: `核对：${mine.node.name} 已是${label}，这一版还没同步到本页，稍后再核对` };
   } else if (compare(version, mine.base) > 0 && version.editor.toLowerCase() === mine.node.owner.toLowerCase() && sameGroups(snapshot.groups, mine.groups)) {
-    pending = null; base = version; saved = mine.groups; dirty = revision !== mine.revision;
-    saveNote = { kind: 'ok', text: `核对结果：已保存，新版本是${label}${dirty ? '；之后又有新的修改，还没保存' : ''}` };
+    mine.reloadable = true; mine.applied = version;
+    saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 已应用${label}，由它编辑、内容与这次提交的一致；但没收到这次保存的成功回执，尚未确认写入磁盘，节点重启可能退回旧策略${revision !== mine.revision ? '；之后又有新的修改，还没保存' : ''}。草稿留着，可以再核对，或放弃修改并重新加载这一版后再改再存`, reload: true };
   } else {
-    mine.conflict = true;
+    mine.reloadable = true;
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 已是${label}，不是这次提交写下的那一版（可能被别处更新或已被取代），确认不了这次保存；草稿留着，没有覆盖。可以再核对，或放弃修改并重新加载最新的策略再改`, reload: true };
   }
   drawFoot();
@@ -342,14 +354,14 @@ function memberRow(api, own, members, member, index) {
 }
 
 // 底栏：左「放弃修改」，右「保存策略」。冲突的提示带「放弃修改并重新加载」，结果不明的带只读的「核对保存结果」。
-// 核对出冲突后，重载入口跟着 pending.conflict 走，之后再核对失败或缺快照换了提示也还在（核对中禁用）。
+// 核对出原节点已是更新的一版后，重载入口跟着 pending.reloadable 走，之后再核对失败或缺快照换了提示也还在（核对中禁用）。
 function drawFoot() {
   const locked = saving || Boolean(pending);
   // 「重新加载」只在没有未保存的修改时出现（标题旁，随底栏一起更新，打字时不会留着一个旧的）。
   fill(parts.reload, dirty ? null : act('重新加载', reload, { disabled: locked }));
   fill(parts.foot,
     saveNote ? h('p', { class: saveNote.kind === 'ok' ? 'ok' : 'warn' }, saveNote.text) : null,
-    saveNote?.reload || pending?.conflict ? h('div', { class: 'line' }, act('放弃修改并重新加载', reload, { disabled: saving || Boolean(pending && (!pending.conflict || pending.checking)) })) : null,
+    saveNote?.reload || pending?.reloadable ? h('div', { class: 'line' }, act('放弃修改并重新加载', reload, { disabled: saving || Boolean(pending && (!pending.reloadable || pending.checking)) })) : null,
     pending ? h('div', { class: 'line' }, act(pending.checking ? '核对中…' : '核对保存结果', verify, { disabled: pending.checking })) : null,
     dirty ? h('p', { class: 'secondary small' }, '有尚未保存的修改') : null,
     h('div', { class: 'line bar' }, act('放弃修改', discard, { disabled: !dirty || locked }), act(saving ? '保存中…' : '保存策略', save, { disabled: !loaded || !dirty || locked })));
