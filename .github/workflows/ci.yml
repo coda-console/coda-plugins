@@ -49,12 +49,26 @@ jobs:
             plugins/*/package-lock.json
       - run: npm ci
       - run: node scripts/install-plugins.mjs
+      # Pi 程序是 plugins/pi 的开发依赖（@earendil-works/pi-coding-agent，版本由它的 package-lock.json 钉住），
+      # 只在 pi 组里装：install-plugins.mjs 的 npm ci --omit=dev 不装开发依赖，所以排在它之后。
+      - name: 装 plugins/pi 的开发依赖（Pi 程序）
+        if: matrix.group == 'pi'
+        working-directory: plugins/pi
+        run: npm ci --ignore-scripts --no-audit --no-fund
       # 含 --sealed 的假对端与真实 Codex 双入口。--live 仍手动运行。
       - name: 运行测试
         timeout-minutes: 15
         env:
           GROUP: ${{ matrix.group }}
         run: node scripts/ci-tests.mjs "$GROUP"
+      # 插件依赖的 Pi 接口与验证过的 Pi（compat/pi-surface.json、pi-snapshot.json）一致；只读，不写快照。
+      - name: Pi 兼容检查（验证过的 Pi）
+        if: matrix.group == 'pi'
+        timeout-minutes: 10
+        run: node plugins/pi/scripts/check-pi-compat.mjs --pi plugins/pi/node_modules/.bin/pi
+      - name: 检查没有改动仓库文件
+        if: matrix.group == 'pi'
+        run: git diff --exit-code
 
   # 保留 PR 的 check 入口。前置检查失败、分组失败或跳过都不能放行。
   check:

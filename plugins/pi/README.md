@@ -1,0 +1,144 @@
+# Pi Agent
+
+把 Pi coding agent（`@earendil-works/pi-coding-agent`）接入 Coda。每个 Coda 会话启动一个 `pi --mode rpc` 子进程，由插件在 Coda 的 ACP JSON-RPC 和 Pi 的 JSONL RPC 之间转换。
+
+## 要求
+
+- 插件优先接管这台机器已有的 Pi：先看 `pi.commandPath`，再看 PATH，以及 npm、Homebrew、Bun、Volta、pnpm、nvm、fnm、asdf 等常见安装位置。
+- 没找到可运行的 Pi 时，安装流程用 Coda 自带的 Node/npm 把插件验证过的系列（`@earendil-works/pi-coding-agent@X.Y`，即该系列最新补丁；X.Y 见下面的版本约定）装到用户预期的 `~/.local` npm prefix，入口是 `~/.local/bin/pi`。
+- **版本约定**：插件版本 `X.Y.Z` 里，`X.Y` 是它验证过的 Pi 系列（Pi 的 `X.Y.*`），`Z` 是插件自己的补丁号；`package.json` 的 `version` 是唯一来源，运行时从它读出系列（读不到，或不是 ≥1.1 的系列，回退到 `1.5`）。运行时最低版本门槛是 `X.Y.0`；普通 CI 固定验证 devDependency 里的 Pi。
+  - 低于 `X.Y.0`：不支持，按下面的流程升级或报错。
+  - `X.Y.*`：已验证。
+  - 更高的次版本或主版本：照常使用，但 setup 输出一行「尚未验证」提示，建议更新插件；绝不因为你自己升级了 Pi 就起不来。
+  - 想用新于验证系列的 Pi，等插件跟进新系列；你自己升级 Pi 时插件只提示「尚未验证」，不阻止。
+  - 为什么不是「版本号严格等于 Pi 版本」：插件自己的修复没有版本号可用——Coda 比较版本时忽略 `+build`，npm 也会规整掉它，`-pre` 又排在正式版之前，所以第三段留给插件自己的补丁号。
+- 插件只在缺失或低于验证系列时处理 Pi：缺失或插件管理的安装装验证系列的最新补丁，npm 安装在原 prefix 原地升级，Homebrew、Bun、pnpm 按各自工具给出的版本，无法识别来源的自定义安装升不了，会报错并提示用原来的安装工具升级。没有「跟随最新版」开关（1.5.0 曾有，1.5.1 起移除）：想用新于验证系列的 Pi，等插件跟进新系列；你自己升级 Pi 时插件只提示「尚未验证」，不阻止。
+- 自定义脚本、独立下载等无法识别来源的安装，以及显式 `pi.commandPath` 指向的 Pi，会被接管和验证，但插件不会改动它们：显式路径是你自己的选择，低于最低版本时 setup 只会失败并给出指引。要让插件自动升级，请把 `pi.commandPath` 留为 `pi`，让它发现并接管 npm、Homebrew、Bun 或 pnpm 的安装。
+- 还要在 Coda 里添加 provider（见下），或在 pi 里完成登录。
+- Node 由 Coda 提供（`$CODA_NODE`）。Pi 是独立的本机安装；Pi 1.5.2 只作为开发、CI 与兼容扫描的 devDependency。
+- 直接使用本机 Pi 的配置、登录、扩展与会话目录（`$PI_CODING_AGENT_DIR`，默认 `~/.pi/agent`），插件不复制也不改写它们；Coda 里开的会话也能在 `pi --resume` 里看到。
+
+## 安装
+
+在「设置 › 插件」的商店里选「Pi」安装（npm 包 `@coda-console/pi`，商店里看不到时点「刷新」）。
+
+本插件在 [`coda-console/coda-plugins`](https://github.com/coda-console/coda-plugins) 的 `plugins/pi` 维护，新版本由该仓库的发布流程发布到 npm 的 `@coda-console` 下（见[发布](#发布)）。
+历史提交见原仓 [sealiu1997/coda_plugins_pi_agent](https://github.com/sealiu1997/coda_plugins_pi_agent)（已迁入本仓）。
+
+在这台机器上试改请不要用仓库地址，填本机仓库的绝对路径：Coda 只读取已提交的内容，未提交的改动看不到。
+
+## 设置
+
+| 设置 | 默认值 | 说明 |
+| --- | --- | --- |
+| `pi.commandPath` | `pi` | 留为 `pi` 时自动接管本机已有 Pi；未安装时使用插件安装到 `~/.local/bin` 的 Pi。填其他命令或绝对路径时强制指定，显式路径不会被静默替换。 |
+| `pi.extraArgs` | 空 | 追加到 `pi --mode rpc` 的额外 CLI 参数。 |
+| `pi.providers` | 无 | 一行一个 provider：地址、Key（密文）、协议、推理、上下文长度、最大输出。行名就是 Pi 里的 provider 名（不能带 `/`）。 |
+
+## Provider
+
+在 Coda 的「设置 › 插件 › Pi › Provider」里加一行：在「来源」里选别的插件提供的模型服务（如 CLIProxy 插件填好地址和 Key 后提供的「CLIProxy」），
+或者自己填 OpenAI 兼容的地址（如 `https://example.com/v1`）和 Key。填完点「检查可用模型」就能看到这个地址列出哪些模型：地址列声明为 Coda 的模型地址（`coda-model-url`），由 Coda 统一检查，选了来源时检查那个服务。不用手写模型：
+
+- 插件启动 Pi 时带上 `agent/providers.mjs` 扩展，它对每一行请求「地址/models」，把列出的模型注册成这个 provider 的模型；Key 从 Coda 的密文文件读（`CODA_PLUGIN_SECRETS`），不进 `models.json`。
+- 列表给了上下文长度（OpenRouter 的 `context_length`、vLLM 的 `max_model_len`、llama.cpp 的 `meta.n_ctx_train`）就用它，否则用这一行的「上下文长度」；推理与最大输出取这一行的。
+- 刷新：在 Coda 里点「重新读取模型」，Pi 重新启动、重新列。地址暂时连不上时用上次列出的（存在插件状态目录的 `provider-models.json`）。
+- 与 `~/.pi/agent/models.json` 里的 provider 同名时，以 Coda 这一行为准。
+- 需要支持密文、几列表格、模型服务与「检查可用模型」的 Coda（coda-console/coda#1387、#1410）。
+
+## 协议映射
+
+- `systemPrompt` 写入插件状态目录，并通过 `--append-system-prompt` 生效。
+- 模型与推理强度映射为 `configOptions`，并转成 Pi 的 `set_model` / `set_thinking_level`。两项各有一个「Pi 默认」（`_meta.coda.default`）：
+  取新会话第一次启动时 Pi 自己生效的模型与推理强度，按会话存在插件状态目录的 `defaults/`，重启 Pi、恢复会话后不变；推理强度的默认只在那个模型上提供。
+  此前建的会话没有这份记录，不提供「Pi 默认」。
+- `agentInfo.version` 报实际运行的 `pi --version`；无法识别或低于最低版本时拒绝启动会话并给出升级指引。
+- 报一个固定的「工作模式」（`mode`，只有「默认」一项）：Pi 没有审批模式，但 Coda 只把带模式的会话记成新会话的快捷方式，没有它，新开的 Pi 会话推理强度总是没选、只显示图标。
+- `mcpServers`（含 Coda 自己的 `coda` 服务器）转成 Pi 的 `mcp.json` 形式，由 `agent/coda-mcp.mjs` 扩展用 `pi.registerMcpServer` 注册、交 Pi 连接；
+  配置经插件状态目录里 0600 的文件传递，不进命令行参数与环境变量；`env` 与 `headers` 的值按 Pi 的字面量写法转义（`$` 写成 `$$`，开头的 `!` 写成 `$!`），Pi 不会把它们当命令执行或展开变量。`coda` 服务器的工具直接暴露给模型（`exposure: direct`），其余按 Pi 默认（codemode）。
+  `~/.pi/agent/mcp.json` 里有同名服务器时以它为准；不支持 SSE 服务器。
+- Pi 的上下文整理（`compaction_start` / `compaction_end` / 摘要重试）映射为 `compaction_update`，失败带原因；Coda 未声明 `session.compaction` 时，失败改为在回复里提示。
+- 每轮结束和恢复会话后，用 Pi 的 `get_session_stats` 发 `usage_update`（上下文已用 / 总量、累计费用，按 USD）；刚整理完、Pi 暂无用量时不发。
+- 文本、图片与资源输入转成 Pi `prompt`；输出按 `agent_settled` 结束一轮。
+- 工具执行、思考流与可用命令映射为 `session/update`。
+- 会话自动命名：Pi 自己不给会话起名，插件在会话首个正常结束的一轮后，用该会话同款模型起一个不超过 16 字的标题（独立的 `pi --print --no-session` 子进程，不用工具、不进会话、失败静默），经 `set_session_name` 写进 Pi 会话（`pi --resume` 里可见），并随 `session_info_changed` 报给 Coda；用户在 Pi 里手动命名的会话不被覆盖。
+- `_session/steering` 映射为 Pi `steer`；空闲时返回 `promptRequired`。
+- Pi 扩展的确认、选择和输入请求映射为 ACP 审批或表单。
+- 执行失败按 Coda 协议分类：上报额度耗尽（`quota_exhausted`）与临时服务故障（`service_unavailable`，`input: "accepted"`）；短时限流（rate limit）刻意保留为普通错误，不自动重试。
+
+## 限制
+
+- 不报告 Pi 后台任务、子 Agent 与定时唤醒（`_coda/wait`）。
+- 不回放历史；Coda 保存自己的会话展示。
+- 对尚未发过提示词、尚无会话文件的 Pi 会话执行 `session/load` 时，会以该 ID 启动一个空会话，Pi 会输出警告日志。
+- 取消依赖 Pi 的 `clear_queue` / `abort`；约 10 秒未停止时会终止 Pi 子进程，后续轮次按需重新启动。
+
+
+## 开发与兼容检查
+
+Node ≥24。都在 `coda-plugins` 仓库根目录运行；插件目录里只放运行要用的文件和 Pi 扫描器，测试在仓库的 `test/plugins/pi/`。
+
+| 命令 | 用途 |
+| --- | --- |
+| `npm test` | 全仓测试，含 Pi 的单元测试与无需登录、无需真实模型的 fake Pi 端到端测试（`test/plugins/pi/`）；只跑 Pi 的：`node scripts/ci-tests.mjs pi` |
+| `node scripts/check-plugins.mjs` | 静态校验各插件的清单（含本插件） |
+| `node scripts/check-plugin-runtime.mjs plugins/pi --live` | **人工选择运行**：对本机真实 Pi 跑仓库的运行时检查，可能需要登录并消耗模型额度 |
+| `node plugins/pi/scripts/check-pi-compat.mjs` | 扫描本机自动找到的 Pi，核对 CLI/RPC/事件/扩展 API、能力新增与 changelog |
+| `node plugins/pi/scripts/check-pi-compat.mjs --pi plugins/pi/node_modules/.bin/pi` | 扫描 devDependency 中锁定的 Pi 1.5.2（先在 `plugins/pi` 里 `npm ci --ignore-scripts`）；CI 跑这一项 |
+| `node plugins/pi/scripts/check-pi-compat.mjs --install latest` | 手动探测 Pi 的 latest（临时安装，不动本机 Pi） |
+
+fake Pi 端到端测试（`test/plugins/pi/fake-live.test.mjs`）用仓库的 `scripts/check-plugin-runtime.mjs` 驱动临时插件副本里的原始 `agent/` 文件，只把清单默认 `pi.commandPath` 指向 fake 可执行文件，不改你的设置或 Pi 配置：
+握手、系统指令、回合、取消、新进程 `session/load` 恢复与关闭由检查器核对，插话（`_session/steering`）由同一文件里的用例直接核对。fake 也模拟 `--version`、`--help`、系统提示词文件与标题进程，并从 fake 的调用记录断言取消、恢复和插话实际发生，跳过场景不能当作通过。
+
+CI（`.github/workflows/ci.yml`）把 `test/plugins/pi/` 分成单独的 `pi` 组：这一组在 `node scripts/install-plugins.mjs` 之后另在 `plugins/pi` 里 `npm ci --ignore-scripts` 装上开发依赖（锁定的 Pi 1.5.2），跑完测试再扫描这个 Pi，并核对没有改动仓库文件。其他组和 Coda 安装插件时都不装开发依赖。
+原仓每日的上游兼容探测没有搬过来；要看 Pi 的 latest 时手动运行上表的 `--install latest`。
+
+Pi 扫描器用法与退出码见 [compat/NOTES.md](compat/NOTES.md)。无 `--accept` 时始终只读仓库基线；候选快照在 JSON 报告里。接受前检查完整报告与 changelog：
+
+```sh
+node plugins/pi/scripts/check-pi-compat.mjs --json
+node plugins/pi/scripts/check-pi-compat.mjs --pi /absolute/path/to/pi --json
+# 完成人工评估后显式更新基线：
+node plugins/pi/scripts/check-pi-compat.mjs --accept
+```
+
+## Pi 运行时管理
+
+插件不会把 Pi 复制进自己的版本目录。它直接使用机器上的安装和配置，所以 Coda 里的会话、`pi --resume` 与用户自己的 Pi 共用 `~/.pi/agent` 下的登录、模型、扩展和会话。
+
+安装或更新插件、保存插件设置后，Coda 都会运行 `agent/setup.mjs`：
+
+- 已有 Pi 且版本达标：直接使用，不改版本。
+- 没有 Pi：安装插件验证过的系列（`@X.Y`，该系列最新补丁）到 `~/.local`。
+- 已有 Pi 新于验证过的系列：照常使用，输出「尚未验证」提示，不降级。
+- 自动发现的 npm 全局 Pi 低于最低版本：在它原来的 npm prefix 中升级到验证过的系列。Homebrew、Bun、pnpm 无法钉系列，沿用它们各自的做法，装完核对实际启动的 Pi：高于验证系列就提示「尚未验证」，不回滚；低于最低版本或不是受支持的稳定版（预发布版）则失败，同样不回滚。
+- 低于最低版本、来源可识别且不是显式 `pi.commandPath` 指定的 Pi，按安装来源升级：
+  - npm 全局安装（含 Homebrew 的 Node、nvm、fnm、asdf 下的）与插件安装到 `~/.local` 的：在原 npm prefix 中升级到验证系列的最新补丁（见下面的 stage 与事务）。
+  - Homebrew 软件包 `pi-coding-agent`：运行 `brew upgrade pi-coding-agent`，升级到 Homebrew 提供的版本（可能高于验证系列，那就提示「尚未验证」；Homebrew 给出的版本低于最低版本则失败；按 Homebrew 的规则，过旧的依赖如 `node` 会一起升级）。
+  - Bun 全局安装：在它的 `BUN_INSTALL` 中运行 `bun add --global @earendil-works/pi-coding-agent@<npm latest>`，装完核对版本，规则同上。
+  - pnpm 全局安装：在它的 `PNPM_HOME` 中运行 `pnpm add --global @earendil-works/pi-coding-agent@<npm latest>`，装完核对版本，规则同上。pnpm 11 添加一个包会替换包含它的整个安装组，所以 Pi 与其他工具同组（`pnpm add -g a,b`）时，其他成员按已安装的版本（`file:`、git 等按原写法）一起重装，不会被删掉。构建脚本按用户自己的 pnpm 策略处理：用户批准过的（`allowBuilds`）照常重建，其余仍按 pnpm 默认被拦下，插件不另加 `ignore-scripts`。
+  - Homebrew、Bun、pnpm 的安装由它们自己替换，插件不搬动它们管理的文件，也就没有插件自己的回滚：目标版本（Homebrew 提供的，或 npm latest）不是插件支持的稳定版时不更新、直接失败；更新后重新验证实际启动的 Pi，装出的版本低于目标版本、低于最低版本或不是受支持的稳定版也算失败（高于验证系列只提示「尚未验证」）。
+- 更新失败时，若重新探测发现已有的 Pi 已达到最低版本，就继续使用它；否则准备环境失败。
+- npm 只安装到同一 prefix 下的临时 stage，暂存的 Pi 能运行、不低于目标系列的最新补丁、不是预发布版之后，才由准备环境进程把旧 package 与命令入口移到备份、换入新版本，并再次验证；失败时恢复旧安装。准备环境中途被终止时，仍在运行的 npm 只能写 stage，不会改动正式安装。
+- 更新锁是 prefix 下只含一个 `owner-<pid>-<token>` 条目的目录，接管陈旧锁时只重命名那个确切条目，并发回收不会夺走别人新取得的锁。事务清单与插件状态目录里的外部 prefix 记录让命令入口已移走后中断的更新也能在下次准备环境时恢复；恢复失败时准备环境报失败，不按更新前的版本当作仍可用。
+- 自定义脚本、独立下载或无法识别安装来源的 Pi：可以接管，但不会覆盖；要让插件自动升级时请改用 npm、Homebrew、Bun 或 pnpm 安装（`pi.commandPath` 留为 `pi`，由插件发现并接管）；显式 `pi.commandPath` 指向的 Pi 同样不会被改动。
+
+Coda 官方 Claude SDK 和 Codex 插件把各自的 SDK/CLI 锁在插件依赖里，更新时在插件页检查和更新整个插件。Pi 插件按你的要求改成管理机器上的 Pi；Pi 插件本体的版本仍由 Coda 插件商店的「检查更新 / 更新」机制管理。更新 Pi 不会主动结束正在运行的会话，新启动的 Pi 进程使用更新后的版本。
+
+## 发布
+
+合进 `coda-plugins` 的 main 后，由仓库的 `.github/workflows/publish.yml`（`scripts/publish-npm.mjs`）把 npm 上还没有的版本发布为 `@coda-console/pi`，发布前跑与 PR 相同的 CI（含上面的 `pi` 组）。
+
+所以发新版就是在 PR 里把 `plugins/pi/package.json` 与 `package-lock.json` 的版本加一（改了 `plugins/pi/` 下任何文件都要加，CI 的 `node scripts/check-versions.mjs` 核对），合并后由发布流程发布。插件自己的修复只加补丁号（`1.5.2` → `1.5.3`）；验证了新的 Pi 系列（如 1.6）时，把 `X.Y` 对齐过去、补丁号归零（`1.6.0`），同时把 devDependency 的 Pi 钉到该系列并更新 `compat/pi-snapshot.json`。
+
+## Pi 1.5 的适配结论
+
+插件 1.5.2 验证了 Pi 1.5.2 的 RPC 与 MCP 配置，Coda 内置 MCP 工具可以继续直接提供给模型。最低支持版本为 Pi 1.5.0。详见 [Pi 1.5.2 评估](compat/NOTES.md#pi-152-评估基线-150--152)。
+
+对 1.5.0 的扫描没有确定不兼容项，因此插件版本对齐到 1.5.0。与 RPC 集成相关的几项：
+
+- Z.ai/智谱用量上限（错误码 `1308`）：Pi 1.5 不再把它当临时 429 重试，插件相应把它归为 `quota_exhausted`（此前只有错误文字里带英文额度措辞才会）；其他 429 限流仍是普通错误。
+- GPT-6.1 Terra 支持思考 `off`：`get_available_thinking_levels` 返回 `off` 与其余档位，「推理强度」照常列出 `off`，选它即 `set_thinking_level off`，会话中途改档位同理。
+- `Usage.cost.totalFromProvider`：Pi 的 `get_session_stats` 只返回一个合计数字 `cost`，不带这个标记，所以 `usage_update` 的 `cost` 与 `_meta.pi` 都不变。
+- 其余变更（TUI、扩展更新说明、导出、终端兼容、`PI_SELF_UPDATE_COMMAND`/`selfUpdateCommand`）对 RPC 无影响，未改代码。详见 [compat/NOTES.md](compat/NOTES.md)。
+

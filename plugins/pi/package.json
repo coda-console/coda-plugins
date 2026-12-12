@@ -1,0 +1,135 @@
+{
+  "name": "@coda-console/pi",
+  "id": "pi",
+  "displayName": "Pi",
+  "description": "把本机的 Pi coding agent 接进 Coda",
+  "version": "1.5.3",
+  "categories": [
+    "Agent"
+  ],
+  "contributes": {
+    "agents": [
+      {
+        "id": "pi",
+        "displayName": "Pi",
+        "icon": {
+          "light": "icons/pi.pdf"
+        },
+        "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/entry.mjs\"",
+        "modes": {
+          "title": "工作模式",
+          "note": "Pi 没有审批模式，工具按 Pi 自己的配置执行。"
+        },
+        "skillsDir": ".agents/skills",
+        "configFiles": [
+          "${PI_CODING_AGENT_DIR:-~/.pi/agent}/settings.json",
+          "${PI_CODING_AGENT_DIR:-~/.pi/agent}/models.json"
+        ],
+        "setupHint": "插件会接管这台机器已有的 Pi，没装时自动安装插件验证过的系列（版本号前两段 X.Y），新于该系列的 Pi 照常使用但提示尚未验证；想用更新的 Pi 请等插件跟进新系列。装不上时在插件页重试准备运行环境"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "pi.commandPath": {
+          "type": "string",
+          "default": "pi",
+          "description": "留为 pi 时依次使用 PATH、常见 npm/Homebrew/Bun/pnpm 安装和插件安装到 ~/.local/bin 的 Pi；填命令或绝对路径可强制指定。显式路径不会被静默替换。",
+          "order": 1
+        },
+        "pi.extraArgs": {
+          "type": "string",
+          "default": "",
+          "description": "追加到 pi --mode rpc 的额外参数，按空白分隔。",
+          "order": 2
+        },
+        "pi.providers": {
+          "type": "object",
+          "title": "Provider",
+          "order": 3,
+          "description": "一行一个 provider，行名是 Pi 里的 provider 名（不带 /）。选一个插件提供的模型服务，或自己填地址和 Key；模型从「地址/models」列出，在 Coda 点「重新读取模型」即刷新。",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string",
+                "format": "coda-model-provider",
+                "title": "来源",
+                "order": 0,
+                "description": "选别的插件提供的模型服务（如 CLIProxy）；选了就不用填地址和 Key"
+              },
+              "url": {
+                "type": "string",
+                "format": "coda-model-url",
+                "modelKey": "key",
+                "modelApi": "api",
+                "title": "地址",
+                "order": 1,
+                "description": "OpenAI 兼容的 API 地址，如 https://example.com/v1"
+              },
+              "key": {
+                "type": "string",
+                "writeOnly": true,
+                "title": "Key",
+                "order": 2
+              },
+              "api": {
+                "type": "string",
+                "title": "协议",
+                "order": 3,
+                "enum": [
+                  "openai-completions",
+                  "openai-responses",
+                  "anthropic-messages"
+                ],
+                "default": "openai-completions"
+              },
+              "reasoning": {
+                "type": "boolean",
+                "title": "推理",
+                "order": 4,
+                "default": true
+              },
+              "contextWindow": {
+                "type": "integer",
+                "title": "上下文长度",
+                "order": 5,
+                "minimum": 1,
+                "default": 128000
+              },
+              "maxTokens": {
+                "type": "integer",
+                "title": "最大输出",
+                "order": 6,
+                "minimum": 1,
+                "default": 16384
+              }
+            }
+          }
+        }
+      }
+    },
+    "setup": {
+      "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/setup.mjs\""
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/pi"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "agent",
+    "icons"
+  ],
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.2"
+  },
+  "dependencies": {}
+}
