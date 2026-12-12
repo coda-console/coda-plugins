@@ -67,6 +67,7 @@ function onChange({ type, entry }) {
 // 成功时回答这份 status 与实际请求的节点（ID、名字）及发出时的删除标记 drops（每次实际发请求时记），复用这次请求的都拿到同一份；连不上回答 null。
 function connect() {
   connecting ??= (async () => {
+    const round = reloads;   // 这轮连接开始后又有保存、核对或重新加载开始，换锚点时不自动换草稿（从未载入过的除外），载入留给仍有效的重新加载
     for (;;) {
       const list = rank(nodes()), next = list.find(node => node.id === anchor) ?? list.find(node => !failed.has(node.id));
       if (!next) {
@@ -82,7 +83,7 @@ function connect() {
         anchor = next.id; status = result; unreachable = false;
         if (lastFailure) notice = `${lastFailure} 没有回应，已换到 ${next.name}`;
         lastFailure = null;
-        if (changed && (!dirty || !loaded)) loadDraft();
+        if (changed && (!loaded || (!dirty && round === reloads))) loadDraft();
         return { node: next.id, name: next.name, sentAt, status: result };
       } catch (error) {
         failed.add(next.id);
@@ -168,7 +169,7 @@ async function save() {
   if (saving || pending || !dirty) return;
   const problem = problemOf();
   if (problem) { saveNote = { kind: 'error', text: `不能保存：${problem}` }; drawFoot(); return; }
-  saving = true; saveNote = null; drawFoot();
+  saving = true; saveNote = null; reloads++; drawFoot();   // 保存正式开始：此前发出的重新加载作废，它晚到的回包不再换草稿、base 或盖掉保存的提示
   const sent = revision, groups = toGroups(draft), tried = {};
   try {
     const { version } = await viaAnchor('save', { groups, base }, { safe: false, tried });

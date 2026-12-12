@@ -1985,6 +1985,80 @@ for (const order of ['旧重载先回', '核对先结束']) test(`冲突下先�
   }
 });
 
+for (const order of ['保存先被拒', '旧重载先回']) test(`冲突后点放弃修改并重新加载（status 挂起），再次保存（${order}）：保存一开始旧重载就作废，不换草稿、不推进 base、不清未保存与拒绝提示；之后显式重载照常`, async t => {
+  const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] });
+  const saves = [() => { throw refused('conflict', '本机的策略已经变了'); }, () => saveReply.promise, () => { throw refused('conflict', '本机的策略已经变了'); }];
+  const statusReply = deferred(), saveReply = deferred();
+  let hold = false;
+  const v = await open(t, [x], { answers: { x: { save: () => saves.shift()(), status: () => (hold ? statusReply.promise : statusOf(x)) } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.ok(v.text().includes('策略已被别处更新'));
+  publish(v, x, [4, 'owner-y'], { other: { tiers: free([[2, 'm9']]) } });
+  await flush();
+  hold = true;
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  hold = false;
+  await v.click(v.buttons('保存策略')[0]);
+  assert.equal(v.buttons('保存中…').length, 1, '再次保存照常发出');
+  if (order === '保存先被拒') {
+    saveReply.reject(refused('invalid_input', '组名不合规'));
+    await flush();
+    statusReply.resolve(statusOf(x));   // 第 4 版 other、快照齐全：旧重载若生效就会换掉草稿
+  } else {
+    statusReply.resolve(statusOf(x));
+    await flush();
+    assert.equal(v.buttons('保存中…').length, 1, `${order}：保存仍在途`);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'mine', `${order}：保存在途时旧回包不换草稿`);
+    assert.ok(!v.text().includes('没有重新加载'), `${order}：保存在途时旧回包不写提示`);
+    saveReply.reject(refused('invalid_input', '组名不合规'));
+  }
+  await flush();
+  assert.equal(v.labelled('组名')[0].attrs.value, 'mine', `${order}：草稿仍是 mine`);
+  assert.ok(v.text().includes('有尚未保存的修改'), `${order}：仍有未保存的修改`);
+  assert.ok(v.text().includes('保存失败：组名不合规'), `${order}：第二笔的拒绝原因可见`);
+  assert.ok(!v.text().includes('没有重新加载'), `${order}：旧重载没盖掉提示`);
+  assert.equal(v.log.calls.length, 2, `${order}：重载没有额外写入`);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(lastSave(v.log).input.base, { generation: 3, editor: 'owner-x' }, `${order}：之后显式保存仍带原第 3 版 base`);
+  assert.equal(v.log.calls.length, 3);
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'other', `${order}：之后显式发起的重载照常替换`);
+  assert.ok(!v.text().includes('有尚未保存的修改'));
+  assert.equal(v.log.calls.length, 3, `${order}：重载零写入`);
+});
+
+test('重新加载等 Mac 期间编辑并保存，Mac 的 status 超时后重载转向 rig；Mac 的保存先成功回第 4 版，rig 随后回第 3 版：换锚点也不回退刚保存的草稿与 base，零额外写入', async t => {
+  const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 });
+  const macStatus = deferred(), rigStatus = deferred(), saveReply = deferred();
+  let hold = false;
+  const v = await open(t, [x, y], { answers: {
+    x: { status: () => (hold ? macStatus.promise : statusOf(x)), save: () => saveReply.promise },
+    y: { status: () => (hold ? rigStatus.promise : statusOf(y)) } } });
+  hold = true;
+  await v.click(v.buttons('重新加载')[0]);
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  macStatus.reject(refused('timeout', '等不到回答', 'unknown'));
+  await flush();
+  assert.equal(v.log.queries.at(-1).ref.id, 'rec-y', '重载转向 rig');
+  saveReply.resolve({ version: { generation: 4, editor: 'owner-x' } });
+  await flush();
+  assert.ok(v.text().includes('已保存，新版本是第 4 版'));
+  rigStatus.resolve(statusOf(y));   // rig 第 3 版、快照齐全：旧重载若生效就会回退到 g 与第 3 版
+  await flush();
+  hold = false;
+  await v.click(v.buttons('刷新')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'mine', '重绘后仍是刚保存的 mine');
+  assert.ok(v.text().includes('已保存，新版本是第 4 版'), '成功提示还在');
+  assert.ok(!v.text().includes('有尚未保存的修改'));
+  assert.equal(v.log.calls.length, 1, '旧重载零额外写入');
+  await v.type(v.labelled('组名')[0], 'mine2');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(lastSave(v.log).input.base, { generation: 4, editor: 'owner-x' }, '之后显式保存带第 4 版完整 base');
+  assert.equal(v.log.calls.length, 2);
+});
+
 // #1：编辑 A 时点了编辑 B（读取在途），接着保存 A；保存一开始 B 的读取就作废，不论它先回还是保存先结束，都不挂 B、不清这次保存的提示与草稿。
 for (const order of ['编辑读取先回', '保存先结束']) for (const outcome of ['成功', '失败']) test(`保存一开始就作废此前的编辑读取（${order}，保存${outcome}）：不挂回表单、不清提示与草稿；之后新发的编辑照常`, async t => {
   const slowRead = deferred(), slowSave = deferred();
