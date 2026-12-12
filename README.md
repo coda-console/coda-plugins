@@ -499,7 +499,7 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 `repository.directory` 指向插件所在目录。Coda 必须先支持清单的 `id`，才能从改名后的仓库或 npm 读取这些插件。
 插件在仓库里的锁文件仍供 Git 来源安装与本仓库测试使用；npm 包不带 `package-lock.json`，从 npm 安装时按依赖声明解析。
 
-`.github/workflows/publish.yml` 在合入 main 或手动发起时检查测试、清单与 npm 包内容，然后逐包发布 npm 上尚不存在的版本。
+合入 main 或手动发起时，`.github/workflows/publish.yml` 调用与 PR 相同的 CI，并行检查 npm 包内容。main 上每次提交只跑一次全量检查，全部通过后才逐包发布 npm 上尚不存在的版本。发布流程串行排队。
 只有发布步骤有 `id-token: write`，由 GitHub 托管运行机通过 npm Trusted Publishing 鉴权并生成 provenance，不配置 npm 写令牌。
 查询 registry 失败会停下，只有明确的 404 才按未发布处理；已发布的版本跳过；`npm publish` 被拒绝、且 npm 说明该版本已存在时（如刚发的版本 registry 还读不到）也当作已发布，接着发后面的包，其他失败仍停下。修复失败后可重新运行同一个工作流。
 
@@ -567,7 +567,10 @@ node scripts/check-plugins.mjs            # 静态校验清单与工作流
 
 仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`）。
 `test/plugins/` 的测试从插件目录自己的 `node_modules` 找依赖，没装就报错提示先跑 `install-plugins.mjs`。
-CI 安装各插件的依赖后跑测试与静态校验。`npm test` 包含 `--sealed` 的假对端回归和真实 Codex 封装、隔离入口。联网的 `--live` 由开发者手动运行。
+CI 先检查 PR 的插件版本和所有插件的清单与工作流，再按 `npm test` 的文件范围并行跑四组测试。每组独立安装插件依赖，一组失败时其余组继续跑，所有组都通过才放行。新增的测试文件按目录自动归组。
+本地用 `node scripts/ci-tests.mjs --matrix` 查看组名，用 `node scripts/ci-tests.mjs develop` 等命令复跑一组。
+
+`npm test` 包含 `--sealed` 的假对端回归和真实 Codex 封装、隔离入口。联网的 `--live` 由开发者手动运行。
 
 ## 许可
 

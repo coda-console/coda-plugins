@@ -10,8 +10,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { environmentChangesProblem, optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
-import { approvalPayload, cardOptions, currentApproval, digestOf, environmentChangesProblem as libEnvironmentChangesProblem, hookInputs, optionsProblem, readyOf, saveAtomic } from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { approvalPayload, cardOptions, currentApproval, digestOf, hookInputs, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
 import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING } from './deliver-harness.mjs';
+
+const { environmentChangesProblem: libEnvironmentChangesProblem, optionsProblem } = await workflowValidators();
 
 // —— 环境改动清单的成员（member、snapshot 在 deliver-harness.mjs） ——
 const unchanged = (mount, over = {}) => member(mount, { head: sha('f'), treeChanged: false, disposition: 'unchanged', ...over });
@@ -66,7 +68,7 @@ const INVALID = [
 ];
 
 test('环境改动清单与勾选项直接用协议包的校验器（不另写一份）；读不到、不存在、异树都不当作没有改动', () => {
-  // deliver-lib 从插件自己的依赖里导出协议包的校验器：与仓库根的同版本协议包逐条判定一致。
+  // deliver-lib 从插件自己的依赖里加载协议包的校验器：与仓库根的同版本协议包逐条判定一致。
   for (const value of VALID) assert.deepEqual([libEnvironmentChangesProblem(value), environmentChangesProblem(value)], [null, null], JSON.stringify(value));
   for (const value of INVALID) assert.equal(libEnvironmentChangesProblem(value), environmentChangesProblem(value), `应拒绝：${JSON.stringify(value)}`);
   for (const value of INVALID) assert.notEqual(environmentChangesProblem(value), null, `应拒绝：${JSON.stringify(value)}`);

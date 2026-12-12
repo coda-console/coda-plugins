@@ -8,27 +8,25 @@ on:
 concurrency:
   group: npm-publish
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
 
 jobs:
   check:
+    uses: ./.github/workflows/ci.yml
+  archives:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm ci
-      - run: node scripts/install-plugins.mjs
-      - run: npm test
-      - name: Validate plugin manifests and workflows
-        run: node scripts/check-plugins.mjs
       - name: Inspect npm archives
         run: node scripts/publish-npm.mjs --dry-run
   publish:
-    needs: check
+    needs: [check, archives]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

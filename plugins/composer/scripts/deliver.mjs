@@ -5,8 +5,8 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { closeFences, detailsBlock } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
-import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, environmentChangesProblem, hookInputs, mergedDrift, newLedger, optionsProblem,
-  parseRegistration, prDrift, readyOf, saveAtomic } from './deliver-lib.mjs';
+import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, hookInputs, mergedDrift, newLedger,
+  parseRegistration, prDrift, readyOf, saveAtomic, workflowValidators } from './deliver-lib.mjs';
 import { applyAcceptanceVerdict, BACKEND_REPO, currentAcceptanceCard, initAcceptance, laneBackendProblem, managesProject, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote,
   pendingReclaims, reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, summarizeAcceptance, trackLane, validateApprovalWithAcceptance } from './acceptance.mjs';
 
@@ -238,7 +238,8 @@ function cardBody(ledger, frozen = false) {
   }
   return lines.filter(line => line !== '').join('\n');
 }
-const outputOptions = options => {
+const outputOptions = async options => {
+  const { optionsProblem } = await workflowValidators();
   const problem = optionsProblem(options);
   if (problem) stop(`批准卡勾选项不合规范：${problem}`);
   output('options', JSON.stringify(options));
@@ -392,6 +393,7 @@ switch (action) {
   case 'environment': {
     let snapshot;
     try { snapshot = JSON.parse(env.SNAPSHOT); } catch { stop('环境改动清单不是 JSON'); }
+    const { environmentChangesProblem } = await workflowValidators();
     const problem = environmentChangesProblem(snapshot);
     if (problem) stop(`环境改动清单不合规范：${problem}`);
     if (ledger.checkoutId && ledger.checkoutId !== snapshot.checkoutId) stop(`冻结环境变了：台账是 ${ledger.checkoutId}，现在是 ${snapshot.checkoutId}`);
@@ -626,7 +628,7 @@ switch (action) {
     save(ledger);
     output('body', cardBody(ledger));
     if (many) { output('options', '[]'); output('route', 'configure'); }
-    else { outputOptions([...options, ...confirm]); output('route', 'approve'); }
+    else { await outputOptions([...options, ...confirm]); output('route', 'approve'); }
     break;
   }
   case 'configure-next': {
@@ -635,13 +637,13 @@ switch (action) {
       const drafts = fromPages(stage.pages);
       for (const [member] of pendingIn(ledger, stageOf(ledger))) member.draft = drafts[member.id] ?? [];
       save(ledger);
-      outputOptions(confirmOptions(ledger));
+      await outputOptions(confirmOptions(ledger));
       output('route', 'card');
       output('body', cardBody(ledger, true));
       break;
     }
     const page = pageIds(ids, k);
-    outputOptions(cardOptions(ledger, stageIndexes(ledger)).options.filter(option => page.includes(option.id)));
+    await outputOptions(cardOptions(ledger, stageIndexes(ledger)).options.filter(option => page.includes(option.id)));
     output('route', 'configure');
     output('page', String(k));
     output('body', `配置本阶段合并后要运行的流程（${pageBody(ids, k)}，每项前缀 [序号] 是本阶段成员的编号）：勾上的每个文字都必填。都配完后在一张卡上统一批准。`);
@@ -906,7 +908,7 @@ switch (action) {
       break;
     }
     const page = pageIds(ids, k);
-    outputOptions(cardOptions(ledger, [ledger.cursor], () => member.rebind.offered).options.filter(option => page.includes(option.id)));
+    await outputOptions(cardOptions(ledger, [ledger.cursor], () => member.rebind.offered).options.filter(option => page.includes(option.id)));
     output('route', 'page');
     output('page', String(k));
     output('body', ids.length ? `${pageBody(ids, k)}${ids.length > PAGE ? '：这里只保存配置，全部配完后再统一批准' : ''}` : '现在没有可运行的合并后流程。');

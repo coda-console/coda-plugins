@@ -169,12 +169,15 @@ test('self node-history：经 coda/workflow-run@1 的 history 查询（coda.quer
   for (const input of [{ run: 'deliver-1' }, { node: 'discover' }, { run: '', node: 'x' }, undefined]) await assert.rejects(ask('node-history', input), /需要 run 与 node/, JSON.stringify(input));
 });
 
-test('插件的 dispose 一并撤掉 self 的三个回答；清单声明只读 coda/workflow-run@1、插件 API Level 65 与主版本 14', async () => {
+test('插件的 dispose 一并撤掉 self 的三个回答；清单声明只读 coda/workflow-run@1、插件 API Level 68 与主版本 14，版本与锁文件一致', async () => {
   const { handlers, handle, disposed } = await peer();
   assert.deepEqual([...handlers.keys()].sort(), ['node-history', 'pull-request-runs', 'run']);
   handle.dispose();
   assert.deepEqual(disposed.sort(), ['node-history', 'pull-request-runs', 'run']);
   assert.deepEqual(manifest.uses, { 'coda/composer@1': ['read'], 'coda/thread@1': ['read'], 'coda/workflow-run@1': ['read'] });
-  assert.deepEqual([manifest.engines.coda, manifest.version, manifest.main], [68, '14.4.1', 'main.mjs']);
+  assert.deepEqual([manifest.engines.coda, manifest.main], [68, 'main.mjs']);
+  assert.match(manifest.version, /^14\.\d+\.\d+$/);
+  const lock = JSON.parse(readFileSync(new URL('../../../plugins/composer/package-lock.json', import.meta.url), 'utf8'));
+  assert.deepEqual([lock.version, lock.packages[''].version], [manifest.version, manifest.version]);
   assert.ok(manifest.files.includes('main.mjs') && manifest.files.includes('scripts') && manifest.activationEvents.includes('onStartupFinished'));
 });
