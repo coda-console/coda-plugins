@@ -371,7 +371,7 @@ PR 汇总的改动块统计目标分支最新提交与需求分支 head 的三�
 
 需求交付与独立的监督开发共用同一套规则（`scripts/acceptance.mjs`）。
 
-「安装预览版」按备注的写法选答复：
+构造式验收在「安装预览版」选「提交验收清单」，只交 [constructed 计划](#构造式人用验收)，由流程安装。已经自行安装的旧流程仍按以下规则答复。
 
 - 「已装好」：一般是纯文本，需求交付每行「仓库 提交」，监督开发写安装结果；只出一张「设备验收 · 设备」卡，原文照留。不是清单的 JSON（如复制来的 `{"status":"installed"}`、数组、空对象、有清单以外的键）也按纯文本读。整段是合法的验收清单（以 `{` 开头的非空 JSON 对象，顶层键都在 `installed`、`items`、`lane` 之内）时自动按清单读，同「提交验收清单」一样逐端出卡、照样校验（`lane` 等不合法照样退回，不把清单原文当安装结果）。
 - 「提交验收清单」（备注必填）：整段 JSON `{"installed":[…],"items":[{"target":"Mac","guide":"…"},…],"lane":{…}}`，严格校验。`installed` 是安装结果各行（需求交付是「仓库 提交」）；`items` 按顺序每端一张卡，`target` 是端名（至多 40 字），`guide` 是给你的短指引，硬限 3 行（换行统一后去掉首尾空白按行数，中间的空行也算），省略时只出一张「设备」卡；`lane` 可选。JSON 不合法、键不认识或拼错、类型不对、`guide` 超过 3 行、`lane` 不合法都带着原因回到安装卡。
@@ -410,7 +410,33 @@ PR 汇总的改动块统计目标分支最新提交与需求分支 head 的三�
 
 ## 构造式人用验收
 
-本机脚本 `scripts/constructed-acceptance.mjs` 提供同名异步函数和命令行子命令。当前独立运行，开发流程尚未接入。命令行在子命令后传一个 JSON 参数，`sweep` 无需参数。
+开启 `devices` 后，独立的 `develop` 在评审完成后验收冻结的 PR head。`deliver` 在首次登记和每次进入下一阶段时验收该阶段的待合并成员。关闭时不建验收台账、不调用验收 CLI、不占设备。归属交付的开发成员由交付统一验收。
+
+在「安装预览版」选「提交验收清单」，按下面的格式填备注。只提交 `constructed`，不能同时填 `lane`、`items` 或 `installed`。即使选「已装好」，带 `constructed` 的 JSON 也按计划校验。不要在备注中放密钥。
+
+```json
+{
+  "constructed": {
+    "targets": [{
+      "itemId": "desktop",
+      "platform": "mac",
+      "targetLabel": "工作室 Mac",
+      "slug": "inbox",
+      "name": "收件箱预览",
+      "build": { "artifact": "/tmp/inbox-preview" },
+      "guidePlan": { "landing": "首屏显示未读会话", "action": "打开第一条消息" }
+    }]
+  }
+}
+```
+
+填写 `device` 时，解析成功并占到设备组后才进入安装卡，直至本人答完所有设备卡和段内回收结束才释放。留空时不取物理设备锁，也没有全局 Mac 安装锁。持有机先为目标和可选网络原子登记尝试 ID，再安装并逐项比对 CLI 回执中的 40 位提交。只把回执证明的 coda-client 和 coda 成员列为已安装，至少须命中一个待验仓库。交付签署包含 `planDigest`、轮次、各目标的安装回执证据和分端结论。
+
+本人卡逐端展示，例如「在 工作室 Mac 打开 **收件箱预览** → 首屏显示未读会话 → 打开第一条消息」，并列出「临时控制面：关闭 / 模型出口：关闭」。卡片按 `roundId` 和 `itemId` 绑定答复，无 `lane-enter` 或加入泳道操作。全部跳过仍须本人二次确认。
+
+换头或换计划先回收旧轮。安装失败、选「不行」或从安装卡退回时在段内回收。批准或分页退回、检查失败、版本漂移、合并冲突、交付对账退回或签署作废时，先清理再回到进行中或登记。监督开发合并后即使本地同步失败，也会在合并后流程之前回收。交付确认阶段最后一条 PR 合并后立即回收，再处理挂点、等待发布或进入下一阶段，已合并记录保留。放弃或收到 `workflow.cancel` 时，持有机自动清理本运行未结轮次，无需主 Agent 在线。iOS 返回 `pending_uninstall` 时保留台账，监督开发的结束输出 `lanes` 和交付汇总提示设备待卸载，已合并流程继续完成。
+
+本机脚本 `scripts/constructed-acceptance.mjs` 提供同名异步函数和命令行子命令。命令行在子命令后传一个 JSON 参数，`sweep` 无需参数。
 
 - `prepare` 接收 `ownerRunId`、`runAttempt`、可选 `stageId`、`heads: [{repo, sha}]` 和 `targets`。每个目标填写 `itemId`、`platform`（mac 或 ios）、`slug`、`name`、`targetLabel`、`build.artifact` 绝对路径和 `guidePlan: {landing, action}`。可提供 `build.templateApp`，省略时由 CLI 构建。验收客户端时 Mac 模板还须提供产物的 `build.clientCommit`。iOS 指定 `udid`，可传 `lanHost`。远端 Mac 指定 `sshHost`，可传 `remoteNode`。`deviceGroup` 可选，省略或为 `null` 时不取物理设备锁。同一运行、同一阶段的相同计划复用活跃台账，重试时保留首次建账的 `runAttempt` 和实例 ID。返回 `needsReclaim` 时先对 `previous` 执行 `down`。
 - `up`、`projectCard` 和 `down` 都用上一步返回的 `ownerRunId`、`stageId`（如有）和 `roundId` 定位。脚本从本机托管的 coda-client 和 coda 调用 CLI。仅可信配置可用 `CODA_ACCEPTANCE_CLIENT_DIR`、`CODA_ACCEPTANCE_BACKEND_DIR` 指定仓根。默认关闭出口。可在计划里声明私网 HTTP 地址 `egress.allowControl`，或用 `network: {host, targetIds}` 启用临时控制面（省略 targetIds 时供全部目标使用）。`egress.modelEnvConfigured` 为真时由本机 `CODA_ACCEPTANCE_MODEL_ENV_FILE` 指向模型环境文件，禁止在计划中传密钥。
@@ -675,7 +701,7 @@ composer 只读也只校验 `required`、`allowed`、`hooks` 三个键；别的�
 1. **发现**：动作 `session-environment-changes` 读发起会话冻结环境的改动清单（`snapshot`），直接用协议包（插件的运行时依赖 `@coda-console/protocol`）的 `environmentChangesProblem` 严格校验（v1、`members[0]` 为 `entry`、16 个字段、`worktree` 不是 `present` 的必为 `blocked` 且 Git 字段为 `null`），不合规范这一步失败，绝不把 `absent`、`foreign`、`unreadable` 当作没有改动。动作失败时错误边界接住，经 `coda self node-history` 读这次失败的原话：只有宿主明确说会话没有冻结环境（「运行所属的会话没有冻结的环境」「没有本机会话」）、且本交付从没在环境模式下时，才降级为**非环境多仓收集**（仍只收受信任的 `memberReady` v1）；清单读不到、越权或读不清原因时一律阻断，把宿主原话交给主 Agent，只能「重新扫描」或「放弃」，不能登记，也不能结束为「无待交付成员」。非环境会话里宿主只许发起项目的跨项目挂点：非发起项目的成员不列、不跑合并后流程（批准卡与结果里写明），只合并。
 2. **登记成员**（给主 Agent）：任务里逐仓列出被阻塞的成员（`mount`、`repo`、`worktree`、原因，`AMBIGUOUS_PROJECT` 列出候选项目交用户定，流程绝不自动提交、切分支、注册或默选第一项；处理后选「重新扫描」），没有净改动的成员（`no-net-change`）及原因，以及有改动的成员的交接指引：先从冻结工作树把精确提交推到 `refs/heads/delivery/<交付运行 ID>/<完整 head>`（只在引用不存在或已指向同一提交时算成功，否则是冲突，不强推），再 `workflow_run(project=<项目 ID>, workflow="simple" 或 "develop", inputs={ delivery: <交付运行 ID>, base: <冻结基线>, … })` 发起成员流程（清单写明每仓的冻结基线 `baseRef`，交接参数显式带上它，有意改投其他目标分支时显式改 `base`；不要用跨项目 `callActivity` 调插件）；已在独立 `develop` 泳道开发、属于冻结环境的复杂成员也可凭它的 `memberReady` 登记。环境模式下，最新快照里还有被阻塞的仓、或有改动的仓没登记进任何阶段时，登记不通过、不进入签署；已合并的成员只在它的 head 或合并提交就是盘面上的 head 时才算覆盖那个仓，盘面又出现新 head 时要为它登记未合并的新凭据；未合并的 simple 成员是从冻结工作树交接来的，它的 head 也须就是盘面上的 head，独立泳道的 develop 成员按项目覆盖。成员都停在「待交付」后选「登记」，备注每行一个成员运行 ID（按合并顺序，被依赖的在前），或分阶段的 JSON `{"stages":[{"members":[…],"after":[{"kind":"npm-published","member":…,"package":…,"version":…}]},…]}`。没有任何改动也没有成员时选「无待交付成员」结束；「放弃」结束本次交付（已合并的不回滚）。不再手贴 PR 地址、不再手填「本项目最后一个合并提交」。
 3. **核对每个成员**：经 `coda self run` 读受信任的 `coda/workflow-run@1` 记录：本机的 `review/simple` 或 `composer/develop`、`inputs.delivery` 是本运行、停在「待交付」（宿主开着人工任务时运行是 `running`，等答复的是 `status.tasks` 里开着的 `deliver` / `delivery` 或 `status.current` 里的这个节点）、已完成的「核对版本」作业输出合法的 `memberReady`（`v === 1`，缺它的旧版成员明确拒收）；环境模式下 `memberReady.projectId` 须是冻结环境里 `entry` 或 `unique` 映射的项目；同一阶段不能有重复 PR 或同一项目的两条 PR（同仓第二条排进下一阶段）；经 `coda self pull-request-runs` 查项目里跟着这个 PR 的进行中 `pull-request` 运行，有就写明冲突运行并拒收，绝不取消；再实时查 PR：`OPEN`，仓库、编号、`baseRefName === base`、`headRefOid === head`（目标分支在门禁后前进、`baseRefOid` 不再是 `checkedBase` 不拒收）。被退回重跑门禁的成员记着作废的代次（`invalidated`：运行、`attempt`、head、`checkedBase`、原因 `recheck` 或 `release`），重新登记须包括全部这样的成员，且各自交出 `attempt` 更大的新版本，同一份旧 `(runId, attempt)` 不收；依赖发布后作废的，还要换了 head（更新了 pin 的新提交；原 head 重跑一次门禁不收），交出它的「核对版本」作业也要在发布回执之后完成（读运行记录 `status.jobs` 的 `finishedAt`），等发布前就拿到的门禁代次不收；批准卡写明它更新后的新 head 与前置发布回执。运行 ID 输错、宿主没有这条运行时（`coda self run` 答 `{ found: false }`）登记不通过、回到登记更正；宿主暂不可用时这一步失败，可重试。有已合并成员的阶段保留阶段 ID 与 `after` 归属：它原来的成员重新登记时回到同一阶段（这次登记带的同一（成员, 包, 版本）的 `after` 在还没收到回执时更新旧声明，如更正 `workflow`，批准卡写明发布流程），`cursor` 指向它，阶段原有成员都合并且挂点做完才等发布。
-4. **设备验收**（`devices=true`）：不再集成预览分支，按阶段验收。主 Agent 用当前阶段各仓成员的 head 只安装改到的那一端，答「已装好」时备注每行写这次验收实际装的「仓库 提交」（纯文本），要分端、带受管泳道时改答「提交验收清单」，把它们写进 JSON 的 `installed`（见「设备验收：分端、跳过与受管泳道」），流程按（仓库, head）核对它们是当前阶段的成员并记进签署内容；用户逐端答复，「不行」回到登记。进入下一阶段签署前同样先验收那一阶段。
+4. **设备验收**（`devices=true`）：不再集成预览分支，按阶段验收。可以直接提交 [构造式计划](#构造式人用验收)。沿用旧安装方式时，主 Agent 用当前阶段各仓成员的 head 只安装改到的那一端，答「已装好」时备注每行写这次验收实际装的「仓库 提交」（纯文本），要分端、带受管泳道时改答「提交验收清单」，把它们写进 JSON 的 `installed`（见「设备验收：分端、跳过与受管泳道」），流程按（仓库, head）核对它们是当前阶段的成员并记进签署内容；用户逐端答复，「不行」回到登记。进入下一阶段签署前同样先验收那一阶段。
 5. **签署**：本阶段每个待签成员按顺序经 `hook-joiners`（`project`、`commit=memberReady.head`、`hook="merged"`）列出合并后流程，记下 `optionsDigest` 与候选项（按「下一个待签成员」给出的成员 ID 落盘，同一输入重放只覆盖这个成员，不写到下一仓）。卡上用确定性短 ID：选项 `o_<成员序号>_<候选序号>`、输入 `i_<成员序号>_<候选序号>_<输入序号>`（序号按本次登记冻结的顺序，不从流程名派生），展示名以成员在本阶段的序号与项目名为前缀（如「[1] coda: 部署」，与批准卡正文「1. **仓库** PR #编号」对应；截到 40 字时宁可缩短项目名也保留序号与完整动作名；同一成员有同名动作时先给序号和流程标识后缀（如「 (deploy-prod-east)」，长流程 ID 只留与同名项不同的部分）留位置，再截动作名，后缀绝不截掉；整卡仍有重名的按出现顺序补「#序号」，名字两两不同），`detail` 写明「仓库 PR #编号 · 流程名」（原有说明接在后面），台账存 `optionMap`、`inputMap`，每个成员只收到解码后本地的 `only` 与 `inputs`。总勾选项不超过 12 个时直接放进**单张批准卡**；超过时（含单仓 13 项以上）先按每页最多 12 项分页「配置合并后流程」（准备每一页的步骤给出页号，答复按页号覆盖写入，重放同一页不会跳过下一页），最终卡完整展示冻结的逐仓勾选与文字值，你选「批准此清单」或「返回修改」，绝不截断第 13 项、不静默取默认值。勾上的流程缺文字时这次不算批准，退回重签；批准后不再补字。批准卡写明执行顺序、各仓项目与挂载目录、PR、`base` 与 `checkedBase`、`expectedHead`、合并方式、检查与设备证据、不可取消的依赖发布前置，以及「后续阶段须更新 pin、重跑门禁并另行批准，本次签署仅覆盖本阶段成员」。签署内容规范化后连同摘要写进台账。
    成员的 `memberReady` 带可选字段 `reviewOverride`（评审要求修改、主 Agent 带问题放行；只收 `{ by, reworks?, reason, openFindings }`：`by` 须为 `agent`、`reason` 非空、`openFindings` 为带标题的条目、`reworks` 可选且是整数，多出别的字段或写得不对登记时拒收）时，批准卡（单卡与超过 12 项时的冻结清单卡）最上面写明本阶段有哪些成员是带问题放行的，并在该成员下写「⚠ 评审要求修改 · 主 Agent 带问题放行」与主 Agent 的意见（逐非空行引用，保留原换行）；未关闭的必须修在本阶段成员列表结束后，每个成员一个顶层 0 缩进的 `<details>`（缩进在列表项里解析器不折叠）：`simple` 成员表头带「（已返工 N 轮）」，`develop` 成员在放行理由里逐行列明各块已退回几轮与理由。签署内容（`approvalPayload`）含每个成员的 `reviewOverride`（没有为 `null`），有效签署（`currentApproval`）要求它与台账里的一致：放行内容变了，旧签署失效、要重签。
 6. **逐仓串行合并**：按 `cursor` 每次一仓。合并前实时重验成员凭据、PR（`state/repo/number/baseRefName/headRefOid`，目标分支只是前进了照常合并）、与目标分支没有冲突、没有活跃的 `pull-request` 运行、前面阶段的发布回执齐备；先落盘 `phase: "merging"` 的 intent，再以不带会话的环境执行 `gh pr merge -R <repo> <编号> --<方式> --match-head-commit <expectedHead>`（不用 `--auto`），读 PR 用一次 `gh api graphql`（`gh pr view --json` 没有合并队列字段），合并后重查 PR（含 `mergeQueueEntry`、`autoMergeRequest`）核实 `MERGED`、仓库、编号、目标分支名、head 与非空合并提交，记下 `merge: { oid, prHead, baseRef, observedAt }`。`gh` 返回后（退出码非零也一样）PR 仍 `OPEN` 且进了合并队列或自动合并已受理（或写了 merging 后中断、恢复时 PR 就在队列里）：保留 `phase: "merging"` 与凭据，停在确认卡「确认 PR 合并状态」等重查同一个 PR，不重发合并；之后已 `MERGED` 照常记账，出队或 PR 关了明确退回登记重跑门禁。入队态在确认卡选「退回登记，重跑检查」时先查实时 PR：期间已合并就照常记账（与批准记录不符则停在新的确认卡），仍在队列里不退回（保留 merging，提示先在 GitHub 移出合并队列或关闭自动合并），确认出队才退回。每张确认卡带递增序号（`hold`），处理结果按序号连同台账变动一起落盘：同一张卡的答复在落盘后中断重放照原结论走，不会因台账已变而误退回；下一张卡上的新选择照常生效。合并后按合并方式尽力读落点：`squash`、`merge` 是合并提交的首父，`rebase` 是 PR 重放链首个提交的父提交，读到就记 `firstParent` 与 `baseDrift`（是否不等于 `checkedBase`）；不等或读不到都不暂停，照常进入第 7 步，收尾汇总写明「核对时 <目标分支> 为 <checkedBase>，实际合并基于 <firstParent>」。PR 已是 `MERGED`（如写 intent 后崩溃）时同样只记账。合并后与批准记录不符（仓库、编号、目标分支名、head 不对或没有合并提交）时成员 intent 记 `mismatch`，停在确认卡，不跑本仓合并后流程、不合后续仓，不重合也不回滚：选「再查一次」重读 PR，选「退回登记，重跑检查」直接退回。旧版运行台账里遗留的 `merge.hold`（旧版因目标分支前进或读不到落点暂停）仍先停在确认卡，选「再查一次」放行（记下 `confirmed`）。之后合并任何成员前都先回到已合并却没收尾（旧版遗留的暂停没放行、合并后流程没做完）的成员，登记任务里标出它，不越过它合并后面的成员。`OPEN` 但 head 或目标分支名变了，或冲突、合并失败：保留已合并成员的合并与挂点回执，当前及之后的成员标为须重跑门禁，停止后续写入，回到登记重签全部剩余成员，绝不回滚或重合已合的仓。

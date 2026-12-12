@@ -9,6 +9,7 @@
      BPMN 2.0，由 Coda 执行（docs/workflows.md）。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="develop-definitions" targetNamespace="https://coda.pub/plugins/composer">
+  <message id="cancel" name="workflow.cancel" />
   <process id="develop" name="监督开发" isExecutable="true" coda:title='{{if inputs.title = "" then "监督开发" else "需求：" + inputs.title}}'>
     <extensionElements>
       <coda:join hook="develop" />
@@ -440,7 +441,8 @@ PR：{{pr.url}}
       <userTask id="preview" name="安装预览版" coda:noteLabel="「已装好」写安装结果；「提交验收清单」写 JSON；「回到进行中」写原因">
         <documentation>主 Agent：需求分支 {{pr.branch}} 的最新提交是 {{pr.head}}。
 {{if preview-result.feedback = null then "" else preview-result.feedback}}
-只装改到的那一端：改了 Mac 用 workflow_run 发起 mac-preview-install，改了 iPhone 发起 ios-preview-install，改了后端且项目允许从需求分支部署后端时按项目的说明发起它的后端部署，都传 commit="{{pr.head}}"。等发起的安装都成功后答复；有失败先处理，不能把发起当作装好。
+构造式验收直接选「提交验收清单」，无须预先安装。只写 {"constructed":{"targets":[{"itemId":"mac","platform":"mac","slug":"demo","targetLabel":"本机","name":"预览","build":{"artifact":"/绝对路径"},"guidePlan":{"landing":"看到项目","action":"打开会话"} } ] } }。iOS 另填 udid。可选 network 和 egress 见 composer README。不要填密钥、lane、items 或 installed。
+旧版安装方式：只装改到的那一端：改了 Mac 用 workflow_run 发起 mac-preview-install，改了 iPhone 发起 ios-preview-install，改了后端且项目允许从需求分支部署后端时按项目的说明发起它的后端部署，都传 commit="{{pr.head}}"。等发起的安装都成功后答复；有失败先处理，不能把发起当作装好。
 
 {{if inputs.device = "" then "" else "发起 ios-preview-install 时还要传 device=\"" + inputs.device + "\"。安装运行会借本段占着的设备，不另排队。"}}
 {{if inputs.device = "" then "" else "你发起的运行如果要用设备之外的组、而本段没占着它，会在占着设备时去排队，可能和别的需求互相等住；只有验收期间要独占的共享环境组（比如需求分支专用的后端部署组）才有这个风险，这样的组要在开工时填进「验收时占用」；host 这类构建名额组不要填。"}}
@@ -468,10 +470,29 @@ PR：{{pr.url}}
       <sequenceFlow id="preview-note" sourceRef="after-preview" targetRef="preview"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "preview"</conditionExpression></sequenceFlow>
       <sequenceFlow id="preview-progress" sourceRef="after-preview" targetRef="acceptance-return"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "progress"</conditionExpression></sequenceFlow>
       <sequenceFlow id="preview-lanes" sourceRef="after-preview" targetRef="swap-next"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "lanes"</conditionExpression></sequenceFlow>
+      <sequenceFlow id="preview-prepare" sourceRef="after-preview" targetRef="acceptance-prepare"><conditionExpression xsi:type="tFormalExpression">=preview-result.route = "prepare"</conditionExpression></sequenceFlow>
+      <scriptTask id="acceptance-prepare" name="预登记构造式验收轮次" scriptFormat="bash" coda:checkout="false" coda:timeout="15">
+        <extensionElements><coda:env name="PREVIEW" value="=preview" /><coda:env name="HEAD" value="=pr.head" /><coda:env name="DEVICE_GROUP" value='=if inputs.device = "" then "" else device-resolve.group' /></extensionElements>
+        <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" acceptance-prepare</script>
+      </scriptTask>
+      <sequenceFlow id="prepared-up" sourceRef="acceptance-prepare" targetRef="acceptance-up" />
+      <scriptTask id="acceptance-up" name="安装并核对冻结提交" scriptFormat="bash" coda:checkout="false" coda:timeout="90">
+        <extensionElements><coda:env name="HEAD" value="=pr.head" /></extensionElements>
+        <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" acceptance-up</script>
+      </scriptTask>
+      <sequenceFlow id="up-device" sourceRef="acceptance-up" targetRef="device-card" />
+      <boundaryEvent id="prepare-broke" attachedToRef="acceptance-prepare"><errorEventDefinition /></boundaryEvent>
+      <boundaryEvent id="up-broke" attachedToRef="acceptance-up"><errorEventDefinition /></boundaryEvent>
+      <sequenceFlow id="prepare-failed" sourceRef="prepare-broke" targetRef="acceptance-failed" />
+      <sequenceFlow id="up-failed" sourceRef="up-broke" targetRef="acceptance-failed" />
+      <scriptTask id="acceptance-failed" name="回收安装失败的验收环境" scriptFormat="bash" coda:checkout="false" coda:timeout="15">
+        <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" acceptance-failed</script>
+      </scriptTask>
+      <sequenceFlow id="failed-return" sourceRef="acceptance-failed" targetRef="acceptance-return" />
       <sequenceFlow id="preview-device" sourceRef="after-preview" targetRef="device-card" />
       <!-- 段内回收：换了新泳道、改回不带泳道的一轮（续接 device），或「不行」、回到进行中（续接 progress）时，还没收的泳道先逐条跑 preview-lane-reclaim 收掉
            （结果记进台账，失败也照常往下走，结束汇总里列出），再出验收卡或回到进行中。 -->
-      <scriptTask id="swap-next" name="下一条要回收的旧泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <scriptTask id="swap-next" name="回收旧验收环境与泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="15">
         <extensionElements>
           <coda:output name="route" /><coda:output name="attempt" /><coda:output name="project" /><coda:output name="commit" /><coda:output name="inputs" />
         </extensionElements>
@@ -479,6 +500,7 @@ PR：{{pr.url}}
       </scriptTask>
       <sequenceFlow id="swap-next-route" sourceRef="swap-next" targetRef="swap-gate" />
       <exclusiveGateway id="swap-gate" name="还有旧泳道要回收吗" default="swap-card" />
+      <sequenceFlow id="swap-prepare" sourceRef="swap-gate" targetRef="acceptance-prepare"><conditionExpression xsi:type="tFormalExpression">=swap-next.route = "prepare"</conditionExpression></sequenceFlow>
       <sequenceFlow id="swap-reclaim-flow" sourceRef="swap-gate" targetRef="swap-reclaim"><conditionExpression xsi:type="tFormalExpression">=swap-next.route = "reclaim"</conditionExpression></sequenceFlow>
       <sequenceFlow id="swap-progress" sourceRef="swap-gate" targetRef="acceptance-return"><conditionExpression xsi:type="tFormalExpression">=swap-next.route = "progress"</conditionExpression></sequenceFlow>
       <sequenceFlow id="swap-card" sourceRef="swap-gate" targetRef="device-card" />
@@ -781,7 +803,7 @@ head：{{pr.head}}
 
     <!-- 受管泳道统一回收：合并完成、放弃时脚本放开全部泳道、记下续接点再进来。逐条在泳道的后端项目、提交上跑 preview-lane-reclaim
          （run=attemptId、ownerRunId、host、strict=true），照实记下实例与空间的回收结果；失败只记进台账，结束输出 lanes 里列出须人工处理。排空后续接合并后的流程（merged）、放弃（abandon，先剔除已回收的挂点），或设备验收通过后的退回（批准卡、分页配置卡「暂不合并」，检查失败，版本变了，合并冲突）回到进行中（progress，回 resume）。 -->
-    <scriptTask id="lane-next" name="下一条要回收的泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+    <scriptTask id="lane-next" name="回收验收环境与泳道" scriptFormat="bash" coda:checkout="false" coda:timeout="15">
       <extensionElements>
         <coda:output name="route" /><coda:output name="attempt" /><coda:output name="project" /><coda:output name="commit" /><coda:output name="inputs" /><coda:output name="summary" />
       </extensionElements>
@@ -893,5 +915,14 @@ PR：{{pr.url}}
         <coda:output name="lanes" value='=if lane-next.summary = null then "" else lane-next.summary' />
         <coda:output name="localSync" value='=if sync-local.result = null then "没有同步本机托管克隆：同步这一步出错（见本运行的「同步本机托管克隆」），不影响已完成的合并" else "本机托管克隆：" + sync-local.result + (if sync-local.reason = null or sync-local.reason = "" then "" else "（" + sync-local.reason + "）")' /></extensionElements>
     </endEvent>
+    <subProcess id="cancel-cleanup" name="取消时回收验收环境" triggeredByEvent="true">
+      <startEvent id="cancel-start"><messageEventDefinition messageRef="cancel" /></startEvent>
+      <sequenceFlow id="cancel-down" sourceRef="cancel-start" targetRef="acceptance-cancel" />
+      <scriptTask id="acceptance-cancel" name="回收所有未结验收轮次" scriptFormat="bash" coda:checkout="false" coda:timeout="15">
+        <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" acceptance-cancel</script>
+      </scriptTask>
+      <sequenceFlow id="cancel-done" sourceRef="acceptance-cancel" targetRef="cancel-end" />
+      <endEvent id="cancel-end" />
+    </subProcess>
   </process>
 </definitions>

@@ -294,16 +294,17 @@ async function reclaim(file, ledger, acquireDeviceLock) {
   return { complete, ...ledger };
 }
 
-function round(ref, work) {
+function round(ref, work, ifPresent = false) {
   const file = ledgerFile(ref);
   return locked(file, ledger => {
+    if (ifPresent && !ledger) return { complete: true };
     check(ledger && ledger.roundId === ref.roundId, '验收轮次不存在或已更新');
     return work(file, ledger);
   });
 }
 
-export function down(ref) {
-  return round(ref, reclaim);
+export function down(ref, { ifPresent } = {}) {
+  return round(ref, reclaim, ifPresent);
 }
 
 // 清单读坏时 CLI 只能返回登记键，Mac 用 slug，iOS 用 UDID__slug。

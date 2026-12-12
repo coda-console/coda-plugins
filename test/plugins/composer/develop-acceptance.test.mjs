@@ -1,6 +1,7 @@
 // 需求运行的设备验收（plugins/composer/scripts/develop.mjs 与 acceptance.mjs）：分端串行、三态结论、0 端实测单独确认、批准卡分页、PR 验收段与受管泳道统一回收。
 // 从 develop.test.mjs 拆出，好让 node --test 按文件并行跑；夹具在 develop-harness.mjs。
 
+import { acceptanceHost } from './acceptance-host.mjs';
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -776,4 +777,61 @@ test('放弃统一回收：进行中或暂停时放弃，管着泳道先进回�
   assert.equal(plain.progress('abandon').route, 'abandon');
   assert.equal(plain.answer('paused', 'PAUSED', 'abandon').route, 'abandon');
   assert.equal(plain.state().laneLoop, undefined);
+});
+
+test('构造式监督开发：先落账，按回执展示普通卡，换头先收旧轮，旧答复无效，合并后同步失败仍收并提示待卸载', async t => {
+  const { f, edit, approve } = accepting(t, '报告', { backend: true });
+  const { start, calls, ledgers } = acceptanceHost(t, f);
+  const head = f.state().head;
+  edit(s => { s.head = '1'.repeat(40); });
+  const old = start(), card = f.run('device-card').outputs;
+  edit(s => { s.head = head; });
+  const id = start({ platform: 'ios' });
+  assert.deepEqual(calls(), ['up ' + old, 'down ' + old, 'up ' + id]);
+  assert.equal(f.run('device', { DEVICE: '{"choice":"yes"}', CARD: card.index }).outputs.route, 'next');
+  assert.deepEqual(f.state().acceptance.verdicts, []);
+  const shown = f.verdict('skip');
+  assert.deepEqual([shown.card.route, shown.card.fields, shown.result.unverified], ['device', '[]', 'true']);
+  assert.match(shown.card.guide, /在 测试机 打开 \*\*回执应用\*\* → 看到会话 → 发送消息\n临时控制面：关闭 \/ 模型出口：关闭/);
+  assert.equal(approve({}).route, 'approve');
+  assert.equal(approve({ confirmUnverified: true }).route, 'merge');
+  f.git('switch', '--detach');
+  assert.equal(f.run('merge', { PR_URL: BACKEND_PR }).outputs.reclaim, 'true');
+  const { nodes, route } = await definition();
+  for (const edge of ['sync-local-error', 'sync-local-done']) assert.equal(nodes[edge].targetRef.id, 'merged-lanes-choice');
+  assert.equal(route('merged-lanes-choice', { merge: { reclaim: true } }), 'lane-next');
+  const done = f.run('lane-next', { DOWN: 'pending_uninstall' }).outputs;
+  assert.equal(done.route, 'merged');
+  assert.match(done.summary, /待卸载.*pending_uninstall/);
+  assert.equal(ledgers()[0].targets[0].state, 'pending_uninstall');
+  assert.equal(calls().at(-1), 'down ' + id);
+});
+
+test('构造式监督开发：安装失败与错误边界幂等回收，拒绝、退回、放弃、取消均定向关闭', t => {
+  const { f, stop } = accepting(t, '报告', { backend: true });
+  const { start, calls, ledgers } = acceptanceHost(t, f);
+  const bad = start({ bad: true });
+  f.run('acceptance-failed');
+  assert.deepEqual(calls(), ['up ' + bad, 'down ' + bad]);
+  for (const [step, answer] of [
+    ['拒绝', () => f.verdict('no').result], ['批准', () => stop()],
+    ['分页', () => f.run('approve-list', { APPROVAL: '{"choice":"stop"}', JOINERS: '[]', PAGE: '0' }).outputs],
+    ...['合并前检查', 'GitHub 检查'].map(STEP => [STEP, () => f.run('check-failed', { STEP }).outputs]),
+    ['漂移', () => f.run('github-checks', { PR_HEAD: 'e'.repeat(40) }).outputs],
+    ['冲突', () => { f.git('switch', '--detach'); return f.run('merge', { MERGE_EXIT: '1', PR_MERGEABLE: 'CONFLICTING', PR_URL: BACKEND_PR }).outputs; }],
+    ['放弃', () => f.progress('abandon')], ['暂停放弃', () => f.answer('paused', 'PAUSED', 'abandon')],
+  ]) {
+    const id = start();
+    if (step !== '拒绝') assert.equal(f.verdict('yes').result.route, 'passed');
+    assert.equal(answer().route, 'lanes', step);
+    const abandon = step.endsWith('放弃');
+    assert.equal(f.run('lane-next').outputs.route, abandon ? 'abandon' : 'progress', step);
+    assert.equal(calls().at(-1), 'down ' + id);
+    if (!abandon && step !== '拒绝') assert.equal(f.state().acceptance, undefined);
+    f.run('resume');
+  }
+  const id = start();
+  f.run('acceptance-cancel');
+  assert.equal(calls().at(-1), 'down ' + id);
+  assert.deepEqual(ledgers(), []);
 });
