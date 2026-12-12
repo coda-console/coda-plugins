@@ -100,25 +100,55 @@ test('在途锁：Esc 的两条按键路径、轻点、长按换菜单、拖动�
   assert.equal(p.shown(), null, 'unlocked: Esc closes again');
 });
 
-test('超时是结果不明：先去控制面核对，再查一次不带 force；迟到的回复不再算数；明确拒绝后可以重试', async t => {
+// 结果不明的面板：点之前就要读得到重试可能新提一条待签、以及要本人签署才建目录；读不到待签不能说成没有待签。
+const UNKNOWN = text => `结果不明（${text}）：可能已经排进控制面待签，请先去控制面核对。「核对并重试准备」会先查待签：有可复用的就沿用那一条；`
+  + '读不到待签就不提议；目录仍缺且没有可复用的，会向控制面提交一条新的待签提议。只有你本人在控制面签署后才会创建管家目录。';
+const tellsTheRetry = note => {
+  assert.match(note, /请先去控制面核对/);
+  assert.match(note, /会先查待签：有可复用的就沿用那一条/);
+  assert.match(note, /目录仍缺且没有可复用的，会向控制面提交一条新的待签提议/);
+  assert.match(note, /只有你本人在控制面签署后才会创建管家目录/);
+  assert.doesNotMatch(note, /没有待签/, 'a failed read is not an empty queue');
+};
+
+test('超时是结果不明：点之前写明会新提的条件与本人签署，核对在前、重试在后；单点核对只开控制面，不发 prepareProject', async t => {
   const p = await inFlight(t);
   p.tick(20000);
-  assert.deepEqual(p.shown(), ['结果不明（等了很久没有回音）：可能已经排进控制面待签。请先去控制面核对；再查一次会先看待签、有就复用那一条。', '[去控制面核对]', '[再查一次]']);
+  assert.deepEqual(p.shown(), [UNKNOWN('等了很久没有回音'), '[去控制面核对]', '[核对并重试准备]']);
+  tellsTheRetry(p.shown()[0]);
+  p.click('去控制面核对');
+  await flush();
+  assert.deepEqual(p.log.opened, [{ plugin: 'control', view: 'page' }]);
+  assert.equal(p.prepares().length, 1, 'checking the control page proposes nothing');
+  assert.equal(p.shown(), null, 'unlocked: the check closes the panel');
+});
+
+test('超时是结果不明：核对并重试准备不带 force、只发一次；迟到的回复不再算数；明确拒绝后可以重试', async t => {
+  const p = await inFlight(t);
+  p.tick(20000);
+  assert.deepEqual(p.shown(), [UNKNOWN('等了很久没有回音'), '[去控制面核对]', '[核对并重试准备]']);
   p.reply({ ok: true, status: 'pending', actionId: 'late' });
   assert.equal(p.log.opened.length, 0, 'the late reply is dropped');
   assert.match(p.shown()[0], /^结果不明/);
-  p.click('再查一次');
+  p.click('核对并重试准备');
   await flush();
-  assert.deepEqual(p.prepares().at(-1), { type: 'prepareProject', request: 2 }, 'the safe re-entry: no force');
+  assert.deepEqual(p.prepares(), [{ type: 'prepareProject', request: 1 }, { type: 'prepareProject', request: 2 }], 'the safe re-entry: once, no force');
+  assert.deepEqual(p.shown(), ['[正在准备…·禁用]']);
+  p.click('正在准备…');
+  await flush();
+  assert.equal(p.prepares().length, 2, 'in flight: not sent again');
   p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
   assert.deepEqual(p.shown(), ['控制面拒绝了：没有权限。可以重试。', '[准备管家目录]']);
   p.click('准备管家目录');
   await flush();
   assert.equal(p.prepares().length, 3, 'a refusal can be retried');
   p.reply({ ok: false, status: 'unknown', error: { code: 'unknown', message: '控制面没有给出明确的结果，请到控制面页确认' } });
-  assert.deepEqual(p.shown().slice(1), ['[去控制面核对]', '[再查一次]']);
+  assert.deepEqual(p.shown(), [UNKNOWN('控制面没有给出明确的结果，请到控制面页确认'), '[去控制面核对]', '[核对并重试准备]']);
+  tellsTheRetry(p.shown()[0]);
   p.click('去控制面核对');
+  await flush();
   assert.deepEqual(p.log.opened, [{ plugin: 'control', view: 'page' }]);
+  assert.equal(p.prepares().length, 3, 'checking proposes nothing');
 });
 
 test('复用已有的提议：去控制面签并留「重新发起」（带 force）；目录出现就解锁收起，之后的超时与迟到回复不碰重开的面板', async t => {
@@ -138,10 +168,10 @@ test('复用已有的提议：去控制面签并留「重新发起」（带 forc
   assert.deepEqual(p.shown(), ['[准备管家目录]'], 'a fresh panel is not touched by the old wait');
 });
 
-test('每轮只认回显自己 request 的回复：超时后再查一次，上一轮迟到的回复结束不了这一轮；目录就绪就结束等待，之后的计时与回复都不算', async t => {
+test('每轮只认回显自己 request 的回复：超时后核对并重试准备，上一轮迟到的回复结束不了这一轮；目录就绪就结束等待，之后的计时与回复都不算', async t => {
   const p = await inFlight(t);
   p.tick(20000);
-  p.click('再查一次');
+  p.click('核对并重试准备');
   await flush();
   assert.equal(p.prepares().at(-1).request, 2);
   p.reply({ ok: true, status: 'pending', actionId: 'old' }, 1);

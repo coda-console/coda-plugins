@@ -16,7 +16,9 @@ const row = (doc, label, tag, act, dataset = {}) => el(doc, 'button', { dataset:
 const PREPARED = {
   open: () => ({ note: '已排进控制面待签：要你本人签署后才会创建管家目录。', control: '去控制面签署' }),
   reused: () => ({ note: '控制面里已有一条待签的提议，签署后才会创建管家目录；它若已被拒，可以重新发起。', control: '去控制面签署', again: '重新发起' }),
-  unknown: out => ({ note: `结果不明（${out.text}）：可能已经排进控制面待签。请先去控制面核对；再查一次会先看待签、有就复用那一条。`, err: true, control: '去控制面核对', again: '再查一次' }),
+  // 重试走的是同一个准备：可能向控制面提交新的待签提议，点之前要写明。
+  unknown: out => ({ note: `结果不明（${out.text}）：可能已经排进控制面待签，请先去控制面核对。「核对并重试准备」会先查待签：有可复用的就沿用那一条；`
+    + '读不到待签就不提议；目录仍缺且没有可复用的，会向控制面提交一条新的待签提议。只有你本人在控制面签署后才会创建管家目录。', err: true, control: '去控制面核对', again: '核对并重试准备' }),
   rejected: out => ({ note: `控制面拒绝了：${out.text}。可以重试。`, err: true, again: '准备管家目录', primary: true }),
   error: out => ({ note: out.text, err: true, again: '准备管家目录', primary: true }),
 };
