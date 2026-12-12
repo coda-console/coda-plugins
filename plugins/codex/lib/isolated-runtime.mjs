@@ -11,6 +11,7 @@ const BRIDGE = 'friends/agent-bridge@1';
 const PROBE = fileURLToPath(new URL('../agent/catalog-probe.mjs', import.meta.url));
 const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER };
 const CATALOG_RETRY_MS = 30_000;
+const MAX_CATALOG_RETRY_MS = 10 * 60_000;
 
 export async function discoverIsolatedCatalog(coda, signal, previous) {
   const directory = await mkdtemp(join(tmpdir(), 'coda-codex-catalog-'));
@@ -80,13 +81,18 @@ export async function registerIsolated(coda, { platform = process.platform, disc
     }
   }
 
+  let retryMs = CATALOG_RETRY_MS, lastReadiness;
   async function refresh(result, failed = false) {
     const fresh = !!result?.models?.length;
     const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
     if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
     const credentials = { state: result?.credentials ?? 'error' };
     if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
-    await publish(spec, { ...readiness, credentials, catalog });
+    const status = { ...readiness, credentials, catalog };
+    const snapshot = JSON.stringify(status);
+    if (snapshot !== lastReadiness) retryMs = CATALOG_RETRY_MS;
+    lastReadiness = snapshot;
+    await publish(spec, status);
     return credentials.state === 'ready' && catalog.state === 'ready';
   }
   const { id, owner } = await publish(spec);
@@ -174,6 +180,7 @@ export async function registerIsolated(coda, { platform = process.platform, disc
   let discovery, timer, previous, pending = false;
   function changed() {
     if (signal.aborted || schema !== 0) return;
+    retryMs = CATALOG_RETRY_MS;
     if (discovery) pending = true;
     else probeCatalog();
   }
@@ -200,7 +207,8 @@ export async function registerIsolated(coda, { platform = process.platform, disc
         pending = false;
         probeCatalog();
       } else if (!ready) {
-        timer = setTimeout(probeCatalog, CATALOG_RETRY_MS);
+        timer = setTimeout(probeCatalog, retryMs);
+        retryMs = Math.min(2 * retryMs, MAX_CATALOG_RETRY_MS);
         timer.unref?.();
       }
     });

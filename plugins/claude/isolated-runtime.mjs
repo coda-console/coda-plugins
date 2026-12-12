@@ -8,6 +8,7 @@ const BRIDGE = 'friends/agent-bridge@1';
 const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER };
 // Core also asks for the grant while a connection is active.
 const CATALOG_RETRY_MS = 30_000;
+const MAX_CATALOG_RETRY_MS = 10 * 60_000;
 
 export async function registerRuntime(coda, { agent, title, discoverCatalog, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -51,13 +52,18 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     }
   }
 
+  let retryMs = CATALOG_RETRY_MS, lastReadiness;
   async function refresh(result, failed = false) {
     const fresh = !!result?.models?.length;
     const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
     if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
     const credentials = { state: result?.credentials ?? 'error' };
     if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
-    await publish(spec, { ...readiness, credentials, catalog });
+    const status = { ...readiness, credentials, catalog };
+    const snapshot = JSON.stringify(status);
+    if (snapshot !== lastReadiness) retryMs = CATALOG_RETRY_MS;
+    lastReadiness = snapshot;
+    await publish(spec, status);
     return credentials.state === 'ready' && catalog.state === 'ready';
   }
   const { id, owner } = await publish(spec);
@@ -70,7 +76,10 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     clearTimeout(timer);
     let ready = false;
     // A failed startup still gets an immediate retry on the first grant.
-    if (fromGrant) nextGrantProbeAt = Date.now() + CATALOG_RETRY_MS;
+    if (fromGrant) {
+      retryMs = CATALOG_RETRY_MS;
+      nextGrantProbeAt = Date.now() + CATALOG_RETRY_MS;
+    }
     discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(async result => {
       // A successful catalog ends grant-driven retries even if login is still missing.
       if (result.models.length) nextGrantProbeAt = Infinity;
@@ -78,7 +87,8 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     }, () => !signal.aborted && refresh(null, true)).finally(() => {
       discovery = null;
       if (!signal.aborted && schema === 0 && !ready) {
-        timer = setTimeout(probeCatalog, CATALOG_RETRY_MS);
+        timer = setTimeout(probeCatalog, retryMs);
+        retryMs = Math.min(2 * retryMs, MAX_CATALOG_RETRY_MS);
         timer.unref?.();
       }
     });

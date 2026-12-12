@@ -33,12 +33,55 @@ for (const [plugin, agent, register, residualMetaTools] of [
     assert.equal(probes, 2);
     assert.deepEqual(states, ['error', 'missing']);
     credentials = 'ready';
-    await tick(29_999);
+    await tick(59_999);
     assert.equal(probes, 2);
     await tick(1);
     assert.deepEqual(states, ['error', 'missing', 'ready']);
     await tick(5 * 30_000);
     assert.equal(probes, 3);
+  });
+
+  test(`${plugin} backs off to ten minutes and resets on signals and readiness changes`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const host = createMockCoda({ plugin: { id: plugin }, records: [native] });
+    let credentials = 'missing', failed = true, probes = 0;
+    const stop = await register(host.coda, { agent, title: plugin, discoverCatalog: async () => {
+      probes++;
+      return { credentials, failed, models: [] };
+    } });
+    t.after(async () => { await stop(); await host.close(); });
+    const tick = async ms => { t.mock.timers.tick(ms); await setImmediate(); };
+    async function expectDelay(seconds) {
+      const before = probes;
+      await tick(seconds * 1000 - 1);
+      assert.equal(probes, before, `probe before ${seconds}s`);
+      await tick(1);
+      assert.equal(probes, before + 1, `no probe at ${seconds}s`);
+    }
+    await setImmediate();
+    assert.equal(probes, 1);
+    for (const seconds of [30, 60, 120, 240, 480, 600, 600]) await expectDelay(seconds);
+
+    // A signal interrupts the long wait even when the next result is identical.
+    await tick(10_000);
+    const before = probes;
+    if (plugin === 'claude') {
+      const [{ id }] = await host.coda.list(KIND);
+      await host.contribute(KIND, 'execution-grant', { record: { kind: KIND, id },
+        caller: { machine: 'peer' }, principal: ['backend', 'peer'], authorizationId: null });
+    } else {
+      const key = plugin === 'codex' ? 'login' : 'account';
+      await host.coda.put({ kind: 'coda/resource@1', key }, { spec: { type: key, resources: [] } });
+    }
+    await setImmediate();
+    assert.equal(probes, before + 1);
+    await expectDelay(30);
+    credentials = 'error';
+    await expectDelay(60);
+    await expectDelay(30);
+    failed = false; // Catalog changes from error to empty.
+    await expectDelay(60);
+    await expectDelay(30);
   });
 
   test(`${plugin} stops polling only when both the catalog and credentials are ready`, async t => {
