@@ -27,7 +27,7 @@ export const packagedConfig = catalog => ({
   features: Object.fromEntries(disabledFeatures.map(name => [name, false])),
 });
 
-// ModelInfo for the locked CLI 0.172.0. Only the model name comes from provider discovery.
+// ModelInfo for the locked CLI. Only the model name comes from provider discovery.
 function servedModel(slug, priority) {
   return { slug, priority, base_instructions: 'Use the available MCP tools when needed to answer the user.', display_name: slug, description: '', visibility: 'hide',
     supported_in_api: true, input_modalities: ['text', 'image'], default_reasoning_level: 'medium',

@@ -49,6 +49,7 @@
   "notification:thread/queue/changed": { "shown": false, "why": "排队的消息由 Coda 自己管；codex-acp 忽略" },
   "notification:project/changed": { "shown": false, "why": "Codex 应用的项目；codex-acp 忽略" },
   "notification:thread/section/changed": { "shown": false, "why": "Codex 应用的线程分区；Coda 自己管理会话列表，codex-acp 不处理" },
+  "notification:thread/sample/textDelta": { "shown": false, "why": "thread/sample 的临时文本增量；codex-acp 不发起此请求，忽略" },
   "notification:thread/search/partial": { "shown": false, "why": "Codex 应用的线程搜索部分结果；codex-acp 不搜索线程，忽略" },
   "notification:thread/project/updated": { "shown": false, "why": "Codex 应用的项目；codex-acp 忽略" },
   "notification:thread/environment/connected": { "shown": false, "why": "远端执行环境；codex-acp 忽略" },
