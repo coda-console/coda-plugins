@@ -1,0 +1,222 @@
+// 空间管家浮窗页面（plugins/space-butler/view/butler.js）里「准备管家目录」的提议交互：在内存里的假宿主上启动页面，
+// Coda 给页面的两个模块（gestures、bridge）换成只记录的替身；轻点、长按、拖动直接调页面交出的手势，Esc 走输入框与页面两条按键路径。
+// 只看提议的在途锁、各种结果与迟到的回复：rAF 只记下，要画时由测试一帧帧手动推进（place 照单放好并让视口跟上），不真等、不轮询；也不真的发提议（postMessage 只记下来）。
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { test } from 'node:test';
+
+const STAND_INS = new Map([
+  ['coda-view://lib/v1/gestures.js', 'export function listenGestures(handlers) { globalThis.butlerHost.gestures.push(handlers); }'],
+  ['coda-view://lib/v1/bridge.js', 'export class Bridge { constructor() { this.handlers = {}; globalThis.butlerHost.bridge = this; } on(type, fn) { this.handlers[type] = fn; } send(message) { globalThis.butlerHost.sent.push(message); } }'],
+]);
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const source = STAND_INS.get(specifier);
+    return source ? { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true } : nextResolve(specifier, context);
+  },
+});
+
+const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
+// 够 butler.js 与 list.js 用的元素：outerHTML 只为页面比对列表内容有没有变。
+const element = tag => ({
+  tag, hidden: false, disabled: false, value: '', className: '', textContent: '', style: {}, attrs: {}, dataset: {}, listeners: {}, children: [],
+  offsetHeight: 40, scrollHeight: 30, classList: { toggle() {} },
+  get outerHTML() { return JSON.stringify([this.tag, this.className, this.textContent, this.disabled, this.dataset, this.children.map(c => c.outerHTML)]); },
+  getAttribute(key) { return this.attrs[key] ?? null; }, setAttribute(key, value) { this.attrs[key] = String(value); },
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+  append(...nodes) { this.children.push(...nodes); }, replaceChildren(...nodes) { this.children = nodes; },
+  focus() {}, setSelectionRange() {},
+});
+const SCREEN = [{ main: true, frame: { x: 0, y: 0, width: 1440, height: 900 }, visible: { x: 0, y: 25, width: 1440, height: 805 } }];
+let loaded = 0;
+
+async function page(t) {
+  const elements = new Map(), doc = { listeners: {} };
+  const log = { gestures: [], sent: [], bridge: null, posted: [], opened: [], frames: [], layouts: [] };
+  const coda = {
+    platform: 'macos', screens: async () => SCREEN, on() {}, close() {}, layout: async layout => { log.layouts.push(layout); },
+    place: async rect => { if ('width' in rect) Object.assign(globalThis, { innerWidth: rect.width, innerHeight: rect.height }); return { ...rect }; },   // 宿主照单放好，视口随之跟上
+    open: async target => { log.opened.push(target); }, postMessage: async message => { log.posted.push(message); return true; },
+  };
+  const globals = {
+    butlerHost: log, window: { coda }, innerWidth: 400, innerHeight: 400, addEventListener() {},
+    document: { hidden: false, visibilityState: 'visible', getElementById: id => elements.get(id) ?? elements.set(id, element('div')).get(id), createElement: tag => element(tag),
+      addEventListener: (type, fn) => { (doc.listeners[type] ??= []).push(fn); } },
+    Image: class { set src(value) { this.path = value; } },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    requestAnimationFrame: fn => log.frames.push(fn),
+  };
+  const saved = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, globals);
+  t.after(() => { for (const [key, d] of Object.entries(saved)) if (d) Object.defineProperty(globalThis, key, d); else delete globalThis[key]; });
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  await import(`../../../plugins/space-butler/view/butler.js?boot=${++loaded}`);
+  await flush();
+  const $ = id => globals.document.getElementById(id);
+  const hands = () => log.gestures[0];
+  const shown = () => ($('panel').hidden ? null : $('list').children.map(node => (node.tag === 'button' ? `[${node.textContent}${node.disabled ? '·禁用' : ''}]` : node.textContent)));
+  const click = label => { const button = $('list').children.find(node => node.tag === 'button' && node.textContent === label); assert.ok(button, `no ${label}`); $('list').listeners.click[0]({ target: { closest: () => button } }); };
+  const escape = () => {                                                       // 两条按键路径：输入框自己的 keydown 与页面的 keydown
+    $('text').listeners.keydown[0]({ key: 'Escape', preventDefault() {} });
+    for (const fn of doc.listeners.keydown) fn({ key: 'Escape' });
+  };
+  const world = project => log.bridge.handlers.state({ project, pendingCount: 0, threads: [] });
+  const prepares = () => log.posted.filter(m => m.type === 'prepareProject');
+  const reply = (message, request = prepares().at(-1).request) => log.bridge.handlers.prepared({ type: 'prepared', request, ...message });   // main.mjs 回显这一轮的 request
+  const frames = async n => { for (let i = 0; i < n && log.frames.length; i++) { log.frames.shift()(); await flush(); } };   // 至多推进 n 帧，帧循环睡着就停
+  return { log, $, hands, shown, click, escape, world, reply, prepares, frames, tick: ms => t.mock.timers.tick(ms) };
+}
+
+// 打开准备面板并点「准备管家目录」：在途。
+async function inFlight(t) {
+  const p = await page(t);
+  assert.equal(p.log.gestures.length, 1, 'the hands are listened to');
+  p.world({ status: 'missing' });
+  p.hands().tap();
+  assert.deepEqual(p.shown(), ['[准备管家目录]']);
+  p.click('准备管家目录');
+  await flush();
+  assert.deepEqual(p.prepares(), [{ type: 'prepareProject', request: 1 }]);
+  assert.deepEqual(p.shown(), ['[正在准备…·禁用]']);
+  return p;
+}
+
+test('在途锁：Esc 的两条按键路径、轻点、长按换菜单、拖动与重复点击都丢不掉这次准备，也不重复发', async t => {
+  const p = await inFlight(t);
+  p.escape();
+  p.hands().tap();
+  p.hands().long();
+  p.hands().two();
+  p.hands().drag.start({ x: 300, y: 300, screenX: 300, screenY: 300 });
+  p.hands().drag.end({ x: 300, y: 300, screenX: 300, screenY: 300 });
+  p.click('正在准备…');
+  await flush();
+  assert.deepEqual(p.shown(), ['[正在准备…·禁用]'], 'still the same in-flight panel');
+  assert.equal(p.prepares().length, 1, 'sent once');
+  p.reply({ ok: true, status: 'pending', actionId: 'a1' });
+  assert.deepEqual(p.shown(), ['已排进控制面待签：要你本人签署后才会创建管家目录。', '[去控制面签署]'], 'a proposal is not an approval');
+  assert.deepEqual(p.log.opened, [{ plugin: 'control', view: 'page' }]);
+  p.escape();
+  assert.equal(p.shown(), null, 'unlocked: Esc closes again');
+});
+
+test('超时是结果不明：先去控制面核对，再查一次不带 force；迟到的回复不再算数；明确拒绝后可以重试', async t => {
+  const p = await inFlight(t);
+  p.tick(20000);
+  assert.deepEqual(p.shown(), ['结果不明（等了很久没有回音）：可能已经排进控制面待签。请先去控制面核对；再查一次会先看待签、有就复用那一条。', '[去控制面核对]', '[再查一次]']);
+  p.reply({ ok: true, status: 'pending', actionId: 'late' });
+  assert.equal(p.log.opened.length, 0, 'the late reply is dropped');
+  assert.match(p.shown()[0], /^结果不明/);
+  p.click('再查一次');
+  await flush();
+  assert.deepEqual(p.prepares().at(-1), { type: 'prepareProject', request: 2 }, 'the safe re-entry: no force');
+  p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
+  assert.deepEqual(p.shown(), ['控制面拒绝了：没有权限。可以重试。', '[准备管家目录]']);
+  p.click('准备管家目录');
+  await flush();
+  assert.equal(p.prepares().length, 3, 'a refusal can be retried');
+  p.reply({ ok: false, status: 'unknown', error: { code: 'unknown', message: '控制面没有给出明确的结果，请到控制面页确认' } });
+  assert.deepEqual(p.shown().slice(1), ['[去控制面核对]', '[再查一次]']);
+  p.click('去控制面核对');
+  assert.deepEqual(p.log.opened, [{ plugin: 'control', view: 'page' }]);
+});
+
+test('复用已有的提议：去控制面签并留「重新发起」（带 force）；目录出现就解锁收起，之后的超时与迟到回复不碰重开的面板', async t => {
+  const p = await inFlight(t);
+  p.reply({ ok: true, status: 'reused', actionId: 'a1', canForce: true });
+  assert.deepEqual(p.shown(), ['控制面里已有一条待签的提议，签署后才会创建管家目录；它若已被拒，可以重新发起。', '[去控制面签署]', '[重新发起]']);
+  p.click('重新发起');
+  await flush();
+  assert.deepEqual(p.prepares().at(-1), { type: 'prepareProject', request: 2, force: true });
+  p.world({ status: 'ready', id: 'p1' });
+  assert.equal(p.shown(), null, 'the directory is there: unlocked and closed');
+  p.reply({ ok: true, status: 'pending', actionId: 'a2' });
+  assert.equal(p.log.opened.length, 1, 'only the reused one opened the control page');
+  p.world({ status: 'missing' });
+  p.hands().tap();
+  p.tick(20000);
+  assert.deepEqual(p.shown(), ['[准备管家目录]'], 'a fresh panel is not touched by the old wait');
+});
+
+test('每轮只认回显自己 request 的回复：超时后再查一次，上一轮迟到的回复结束不了这一轮；目录就绪就结束等待，之后的计时与回复都不算', async t => {
+  const p = await inFlight(t);
+  p.tick(20000);
+  p.click('再查一次');
+  await flush();
+  assert.equal(p.prepares().at(-1).request, 2);
+  p.reply({ ok: true, status: 'pending', actionId: 'old' }, 1);
+  assert.deepEqual(p.shown(), ['[正在准备…·禁用]'], 'round 1 answered late: round 2 still waits');
+  assert.equal(p.log.opened.length, 0);
+  p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
+  assert.deepEqual(p.shown(), ['控制面拒绝了：没有权限。可以重试。', '[准备管家目录]'], 'the reply of round 2 is the one');
+  p.click('准备管家目录');
+  await flush();
+  p.world({ status: 'ready', id: 'p1' });
+  assert.equal(p.shown(), null);
+  p.world({ status: 'missing' });
+  p.hands().tap();
+  p.tick(20000);
+  p.reply({ ok: true, status: 'pending', actionId: 'late' }, 3);
+  assert.deepEqual(p.shown(), ['[准备管家目录]'], 'the wait ended when the directory showed up');
+  assert.equal(p.log.opened.length, 0);
+});
+
+// 拖到最左边再松手：平时会贴边探头（之后轻点是探出来，不开面板）；在途时不贴边（之后轻点照常关掉面板）。
+const at = (x, y) => ({ x, y, screenX: x, screenY: y });
+const toEdge = (hands, end = {}) => { hands.drag.move(at(-3000, 300)); hands.drag.end({ ...at(-3000, 300), ...end }); };
+
+test('在途时拖到屏幕边缘不贴边藏起面板：提交前按下、提交后松手或取消的拖动都一样；结案后拖动照常贴边', async t => {
+  const p = await page(t);
+  p.world({ status: 'missing' });
+  p.hands().tap();
+  p.hands().drag.start(at(300, 300));                                       // 提交之前就按下了
+  p.hands().tap();
+  p.click('准备管家目录');
+  await flush();
+  toEdge(p.hands());                                                         // 提交之后才松手
+  assert.deepEqual(p.shown(), ['[正在准备…·禁用]']);
+  p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
+  p.hands().tap();
+  assert.equal(p.shown(), null, 'not tucked: the tap closes the panel');
+  p.hands().tap();
+  p.click('准备管家目录');
+  await flush();
+  p.hands().drag.start(at(300, 300));
+  toEdge(p.hands(), { cancelled: true });                                    // 拖动被取消
+  p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
+  p.hands().tap();
+  assert.equal(p.shown(), null, 'a cancelled drag does not tuck either');
+  p.hands().drag.start(at(300, 300));                                        // 结案之后
+  toEdge(p.hands());
+  p.hands().tap();
+  assert.equal(p.shown(), null, 'tucked as usual: the tap brings her out instead of opening the panel');
+  p.hands().tap();
+  assert.deepEqual(p.shown(), ['[准备管家目录]']);
+});
+
+// 画出来的样子：头顶那块没藏（visibility 不是 hidden），最近一次交给宿主的命中区域里有它。
+const drawn = p => !p.$('panel').hidden && p.$('panel').style.visibility !== 'hidden';
+const panelHit = p => p.log.layouts.at(-1)?.surfaces.find(s => s.id === 'panel');
+
+for (const [path, end] of [['松手', {}], ['取消', { cancelled: true }]]) {
+  test(`提交之前按下、在途时拖到屏幕边缘${path}：一帧帧画下去、窗口几何跟上之后，准备面板仍画着且有命中区域`, async t => {
+    const p = await page(t);
+    p.world({ status: 'missing' });
+    p.hands().tap();
+    await p.frames(60);
+    assert.ok(drawn(p) && panelHit(p), 'the prepare panel is drawn and can be hit');
+    p.hands().drag.start(at(300, 300));                                     // 提交之前就按下
+    await p.frames(5);
+    p.hands().tap();
+    p.click('准备管家目录');
+    await flush();
+    p.hands().drag.move(at(-3000, 300));
+    await p.frames(5);
+    p.hands().drag.end({ ...at(-3000, 300), ...end });                       // 在途时松手或取消
+    await p.frames(120);
+    assert.deepEqual(p.shown(), ['[正在准备…·禁用]']);
+    assert.ok(drawn(p), 'the panel is not hidden behind a tuck');
+    const hit = panelHit(p);
+    assert.ok(hit && hit.width > 0 && hit.height > 0, 'and it can still be hit');
+  });
+}

@@ -12,12 +12,25 @@ export const el = (doc, tag, props = {}, ...children) => {
 const row = (doc, label, tag, act, dataset = {}) => el(doc, 'button', { dataset: { act, ...dataset } }, el(doc, 'span', { textContent: label }),
   tag ? el(doc, 'span', { className: `tag${tag.alert ? ' alert' : ''}`, textContent: tag.text }) : null);
 
-/** 当前面板（'menu'、'prepare'、'candidates'）要显示的节点；`ui` 是 `{ busy, error, reused, settingsOpen }`，`world` 是 main.mjs 推来的状态。 */
+// 准备面板按上一次的结果（rules.js 的 preparedOutcome）显示：提议只是排进控制面待签，签署前不会创建目录。
+const PREPARED = {
+  open: () => ({ note: '已排进控制面待签：要你本人签署后才会创建管家目录。', control: '去控制面签署' }),
+  reused: () => ({ note: '控制面里已有一条待签的提议，签署后才会创建管家目录；它若已被拒，可以重新发起。', control: '去控制面签署', again: '重新发起' }),
+  unknown: out => ({ note: `结果不明（${out.text}）：可能已经排进控制面待签。请先去控制面核对；再查一次会先看待签、有就复用那一条。`, err: true, control: '去控制面核对', again: '再查一次' }),
+  rejected: out => ({ note: `控制面拒绝了：${out.text}。可以重试。`, err: true, again: '准备管家目录', primary: true }),
+  error: out => ({ note: out.text, err: true, again: '准备管家目录', primary: true }),
+};
+
+/** 当前面板（'menu'、'prepare'、'candidates'）要显示的节点；`ui` 是 `{ busy, prepared, settingsOpen }`（prepared 是上一次准备的结果或 null），`world` 是 main.mjs 推来的状态。 */
 export function listNodes(doc, panel, world, ui) {
   if (panel === 'prepare') {
-    const label = ui.busy ? '正在准备…' : ui.reused ? '重新发起' : '准备管家目录';
-    return [el(doc, 'button', { className: 'primary', disabled: ui.busy, textContent: label, dataset: { act: 'prepare' } }),
-      ui.error ? el(doc, 'div', { className: 'note err', textContent: ui.error }) : null].filter(Boolean);
+    if (ui.busy) return [el(doc, 'button', { className: 'primary', disabled: true, textContent: '正在准备…', dataset: { act: 'prepare' } })];
+    const shown = ui.prepared ? PREPARED[ui.prepared.kind](ui.prepared) : { again: '准备管家目录', primary: true };
+    return [
+      shown.note ? el(doc, 'div', { className: shown.err ? 'note err' : 'note', textContent: shown.note }) : null,
+      shown.control ? el(doc, 'button', { className: 'primary', textContent: shown.control, dataset: { act: 'control' } }) : null,
+      shown.again ? el(doc, 'button', { className: shown.primary ? 'primary' : '', textContent: shown.again, dataset: { act: 'prepare' } }) : null,
+    ].filter(Boolean);
   }
   if (panel === 'candidates') {
     // 同名的候选在名称后附上 ID 前 8 位（单独一段、不收缩，名称再长也省略名称而不是它），好分得清。

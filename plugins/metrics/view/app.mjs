@@ -36,6 +36,10 @@ let generation = 0;
 // 每个异步操作发起时就锁定当时的 state（切换持有机会换一个新的）：返回时 s !== state 说明已切机，旧机的回包一律丢弃。
 const read = (s, operation, input = {}) => coda.query(s.target, operation, input, { machine: s.machine.id });
 const write = (s, operation, input) => coda.call(s.target, operation, input, { machine: s.machine.id });
+// 写操作失败只有持有机明确回了 effects: 'none'（什么也没改）才算拒绝；超时、断线等别的都是结果不明，可能已经改了。
+const refused = error => error?.effects === 'none';
+const savedDraft = storage => Object.fromEntries(FIELDS.map(field => [field, String(storage.retention[field])]));
+const machineName = () => state.recordMachineName ?? state.machine.name ?? state.machine.id;
 
 async function load() {
   const run = ++generation;
@@ -57,7 +61,12 @@ async function load() {
     state.readAt = Date.now();
     state.error = null;
     state.phase = 'ready';
-    if (!state.dirty) state.draft = Object.fromEntries(FIELDS.map(field => [field, String(storage.retention[field])]));
+    // 没改过的草稿跟着持有机的已存值走；值变了就作废手里的预览，确认的永远是输入框里看到的那组值。
+    if (!state.dirty) {
+      const draft = savedDraft(storage);
+      if (state.draft && FIELDS.some(field => draft[field] !== state.draft[field])) { state.draftVersion++; state.preview = null; }
+      state.draft = draft;
+    }
     for (const sourceId of [...state.expanded.keys()]) if (!storage.sources.some(s => s.sourceId === sourceId)) state.expanded.delete(sourceId);
     state.refreshing = false;
     render();
@@ -107,20 +116,20 @@ const draftInput = () => {
   }
   return input;
 };
+// 成功与失败的回包一样核对：还是这台机器（s === state）、草稿还是发出时那一代（没编辑、没取消）才落到页面上，否则丢弃，旧错误不会重现。
 async function previewRetention() {
   if (state.busy) return;
-  const s = state;
+  const s = state, version = s.draftVersion, current = () => s === state && version === s.draftVersion;
   s.retentionError = null; s.retentionOut = null;
   try {
-    const input = draftInput(), version = s.draftVersion;
+    const input = draftInput();
     s.busy = 'preview'; render();
     const result = await read(s, 'preview-retention', input);
-    if (s !== state) return;
-    s.preview = version === s.draftVersion ? { input, version, result } : null;
+    if (current()) s.preview = { input, version, result };
   } catch (error) {
-    if (s !== state) return;
-    s.retentionError = message(error); s.preview = null;
+    if (current()) { s.retentionError = message(error); s.preview = null; }
   }
+  if (s !== state) return;
   s.busy = null; render();
 }
 // 确认应用时原样带上预览发的 previewToken：服务端按预览那一刻截断；令牌失效或与策略不符（preview_required）时作废这份预览，提示重新预览。
@@ -137,9 +146,15 @@ async function applyRetention() {
     if (version === s.draftVersion) s.dirty = false;
   } catch (error) {
     if (s !== state) return;
-    const expired = error?.code === 'preview_required';
-    s.retentionError = expired ? `预览已失效，请重新点「预览影响」后再确认（${message(error)}）` : message(error);
-    if (expired) s.preview = null;
+    // 明确拒绝：什么也没改，草稿留着、原因写在原处；令牌失效（preview_required）另要重新预览。
+    // 结果不明：可能已生效，作废这份预览（不拿同一枚令牌盲目重发），请人先核对持有机上的保留期与可查窗口。
+    if (!refused(error)) {
+      s.retentionError = `应用结果不明（${message(error)}）：可能已生效，也可能没有。请先核对上方各档的「当前」保留期与实际可查窗口（已重新读取，读不到就点「刷新」），再决定是否重新预览；页面不会自动重发。`;
+      s.preview = null;
+    } else if (error.code === 'preview_required') {
+      s.retentionError = `预览已失效，请重新点「预览影响」后再确认（${message(error)}）`;
+      s.preview = null;
+    } else s.retentionError = `没有应用：${message(error)}。草稿已保留，可修改后重新预览。`;
   }
   s.busy = null;
   await load();
@@ -147,11 +162,28 @@ async function applyRetention() {
 // 草稿一动，版本就变：之前发出的预览回来时对不上版本即丢弃，已有的预览立刻作废。
 const editDraft = (field, value) => {
   state.draft[field] = value; state.dirty = true; state.draftVersion++;
-  if (state.preview || state.retentionOut || state.retentionError) { state.preview = null; state.retentionOut = null; state.retentionError = null; drawRetentionOut(); }
+  state.preview = null; state.retentionOut = null; state.retentionError = null;
+  drawRetentionOut();
+};
+// 取消：草稿还原成这台持有机上已存的保留期，丢掉预览（连同它的令牌）、结果与错误；版本照样变，在飞的预览回来也作废。应用在途时不收。
+const cancelRetention = () => {
+  if (state.busy === 'apply') return;
+  Object.assign(state, { draft: savedDraft(state.storage), dirty: false, preview: null, retentionOut: null, retentionError: null });
+  state.draftVersion++;
+  render();
 };
 
-// ——— 按来源清理：截止时刻在选定的一刻固定下来，确认后的重发是同一个请求 ———
-const choosePurge = (source, option) => { state.confirm = { sourceId: source.sourceId, option, beforeAt: beforeAt(option, Date.now()) }; state.purgeErrors.delete(source.sourceId); render(); };
+// ——— 按来源清理：持有机、来源与截止时刻在选定的一刻固定下来，确认后的重发是同一个请求 ———
+// 确认开着时不能再选范围（要换范围先取消）：重试只会按原来的截止时刻发，绝不因为重新点选而往后挪、多删。
+const choosePurge = (source, option) => {
+  if (state.busy || state.confirm) return;
+  state.confirm = { machine: machineName(), sourceId: source.sourceId, sourceName: source.sourceName, option, beforeAt: beforeAt(option, Date.now()) };
+  state.purgeErrors.delete(source.sourceId); render();
+};
+const cancelPurge = () => {
+  if (state.busy || !state.confirm) return;
+  state.purgeErrors.delete(state.confirm.sourceId); state.confirm = null; render();
+};
 async function purge() {
   const s = state, { confirm } = s;
   if (s.busy || !confirm) return;
@@ -165,7 +197,7 @@ async function purge() {
     s.purged.set(confirm.sourceId, report);
   } catch (error) {
     if (s !== state) return;
-    s.purgeErrors.set(confirm.sourceId, message(error));
+    s.purgeErrors.set(confirm.sourceId, { refused: refused(error), text: message(error) });
   }
   s.busy = null;
   // 只有本次清理成功、重读 storage() 也成功、且这份报告仍在显示，才拿最新快照当「清理后」；本次失败的刷新不碰上一次成功的报告；失败时用 purge-source 自己返回的 after，刷新失败的提示由 load 留着。
@@ -180,8 +212,8 @@ const copy = text => navigator.clipboard?.writeText(text).catch(() => {});
 const lastWrite = storage => storage.sources.reduce((latest, s) => Math.max(latest, s.lastWriteAt ?? 0), 0);
 
 function header() {
-  const { storage, machine } = state;
-  const name = state.recordMachineName ?? machine.name ?? machine.id;
+  const { storage } = state;
+  const name = machineName();
   const last = storage ? lastWrite(storage) : 0;
   return h('header', { class: 'head' },
     h('div', { class: 'head-top' },
@@ -238,17 +270,20 @@ function sourceCard(source) {
     source.lastError ? note('bad', `来源错误：${source.lastError}`) : null,
     h('div', { class: 'actions' },
       h('button', { class: 'btn small', onclick: () => toggle(source.sourceId) }, open ? '收起序列' : '展开序列'),
-      PURGE_OPTIONS.map(option => h('button', { class: 'btn small danger', disabled: state.busy ? true : null, onclick: () => choosePurge(source, option) }, option.label))),
+      PURGE_OPTIONS.map(option => h('button', { class: 'btn small danger', disabled: state.busy || state.confirm ? true : null, onclick: () => choosePurge(source, option) }, option.label))),
     open ? seriesList(source.sourceId, open) : null,
     confirm ? h('div', { class: 'confirm' },
       h('p', {}, confirm.option.id === 'all'
-        ? `将清除「${source.sourceName}」截止 ${when(confirm.beforeAt)} 之前的全部历史。`
-        : `将清除「${source.sourceName}」${when(confirm.beforeAt)} 之前的历史。`),
-      h('p', { class: 'secondary' }, '截止时刻已固定，失败后重试不会多删；跨截止的整桶会保留，清除不可恢复。'),
+        ? `将清除 ${confirm.machine} 上「${confirm.sourceName}」截止 ${when(confirm.beforeAt)} 之前的全部历史。`
+        : `将清除 ${confirm.machine} 上「${confirm.sourceName}」${when(confirm.beforeAt)} 之前的历史。`),
+      h('p', { class: 'secondary' }, '截止时刻已固定，失败后重试不会多删；跨截止的整桶会保留，清除不可恢复。要换范围请先取消。'),
       h('div', { class: 'actions' },
-        h('button', { class: 'btn small danger-solid', disabled: state.busy ? true : null, onclick: purge }, state.busy === 'purge' ? '清理中…' : '确认清理'),
-        h('button', { class: 'btn small', disabled: state.busy ? true : null, onclick: () => { state.confirm = null; render(); } }, '取消'))) : null,
-    failed ? note('bad', `清理失败：${failed}。清理按固定截止时刻幂等，可点「确认清理」重试。`) : null,
+        h('button', { class: 'btn small', disabled: state.busy ? true : null, onclick: cancelPurge }, '取消'),
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn small danger-solid', disabled: state.busy ? true : null, onclick: purge }, state.busy === 'purge' ? '清理中…' : '确认清理'))) : null,
+    failed ? note('bad', failed.refused
+      ? `没有清理：${failed.text}。截止时刻仍是 ${when(confirm?.beforeAt)}，可点「确认清理」重试，或取消。`
+      : `清理结果不明（${failed.text}）：可能已清掉一部分或全部。请先核对上面这个来源的点数与可查区间（已重新读取，读不到就点「刷新」）；要重试仍按同一截止时刻 ${when(confirm?.beforeAt)} 发送，不会多删。`) : null,
     purged ? purgeReport(purged) : null);
 }
 
@@ -284,7 +319,7 @@ function retention() {
   const { storage, draft } = state;
   return h('section', { class: 'card' },
     h('h2', {}, '保留期'),
-    h('p', { class: 'secondary hint' }, '先点「预览影响」看会删多少，再确认应用；确认后保留期会持久保存，重启仍生效。'),
+    h('p', { class: 'secondary hint' }, '先点「预览影响」看会删多少（预览不改任何数据），再「确认应用」；确认后保留期会持久保存，重启仍生效。「取消」还原成这台机器上已存的保留期。'),
     h('div', { class: 'tiers' }, TIERS.map(tier => {
       const win = storage.windows[tier.key];
       const input = h('input', { class: 'field', type: 'number', inputmode: 'numeric', min: '1', 'aria-label': tier.label, oninput: event => editDraft(tier.field, event.target.value) });
@@ -298,14 +333,17 @@ function retention() {
 
 function drawRetentionOut() {
   const out = retentionNode;
-  const { preview, retentionOut, retentionError, busy } = state;
+  const { preview, retentionOut, retentionError, busy, dirty } = state;
   const applied = retentionOut, items = [];
   items.push(h('div', { class: 'actions' },
-    h('button', { class: 'btn small', disabled: busy ? true : null, onclick: previewRetention }, busy === 'preview' ? '预览中…' : '预览影响'),
-    h('button', { class: 'btn small primary', disabled: busy || !preview ? true : null, onclick: applyRetention }, busy === 'apply' ? '应用中…' : '确认应用')));
+    h('button', { class: 'btn small', disabled: busy ? true : null, onclick: previewRetention }, busy === 'preview' ? '预览中…' : '预览影响')));
   if (retentionError) items.push(note('bad', retentionError));
   if (preview) items.push(previewBox(preview.result));
   if (applied) items.push(appliedBox(applied));
+  items.push(h('div', { class: 'actions' },
+    h('button', { class: 'btn small', disabled: busy === 'apply' || !(dirty || preview || applied || retentionError) ? true : null, onclick: cancelRetention }, '取消'),
+    h('span', { class: 'spacer' }),
+    h('button', { class: 'btn small primary', disabled: busy || !preview ? true : null, onclick: applyRetention }, busy === 'apply' ? '应用中…' : '确认应用')));
   out.replaceChildren(...items);
 }
 function previewBox({ affected, cutoffs, earliestKeptAt, sources: affectedSources }) {

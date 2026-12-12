@@ -10,7 +10,7 @@ const doc = { createElement: tag => {
   Object.defineProperty(node, 'dataset', { get: () => store, enumerable: true });
   return node;
 } };
-const ui = { busy: false, error: null, settingsOpen: false };
+const ui = { busy: false, prepared: null, settingsOpen: false };
 const buttons = nodes => nodes.filter(node => node.tag === 'button');
 
 test('菜单：会话、控制面、收起、设置都渲染出带 act 的按钮，设置展开一行提示', () => {
@@ -43,13 +43,18 @@ test('同名候选目录：名称后另起一段不收缩的 ID 前 8 位，各�
   assert.match(css, /#list button span:first-child \{[^}]*text-overflow: ellipsis; white-space: nowrap/, '只省略名称');
 });
 
-test('准备面板：一个按钮，忙碌时禁用，出错时多一行错误', () => {
-  const [button] = listNodes(doc, 'prepare', { project: { status: 'missing' } }, ui);
-  assert.deepEqual([button.dataset.act, button.disabled, button.textContent], ['prepare', false, '准备管家目录']);
-  const busy = listNodes(doc, 'prepare', {}, { ...ui, busy: true });
-  assert.deepEqual([busy[0].disabled, busy[0].textContent], [true, '正在准备…']);
-  const failed = listNodes(doc, 'prepare', {}, { ...ui, error: '没发出去' });
-  assert.equal(failed[1].textContent, '没发出去');
-  const [again] = listNodes(doc, 'prepare', {}, { ...ui, reused: true });
-  assert.deepEqual([again.dataset.act, again.textContent], ['prepare', '重新发起'], '复用了旧提议：可以重新发起');
+test('准备面板：未决前一个按钮，忙碌时只剩禁用的「正在准备…」；排进待签、复用、结果不明、拒绝与没发起各有说明和出口', () => {
+  const shown = prepared => listNodes(doc, 'prepare', { project: { status: 'missing' } }, { ...ui, prepared })
+    .map(node => (node.tag === 'button' ? [node.dataset.act, node.textContent] : ['note', node.className, node.textContent]));
+  assert.deepEqual(shown(null), [['prepare', '准备管家目录']]);
+  const busy = listNodes(doc, 'prepare', {}, { ...ui, busy: true, prepared: { kind: 'unknown', text: '旧的' } });
+  assert.deepEqual(busy.map(node => [node.tag, node.disabled, node.textContent]), [['button', true, '正在准备…']], '在途只有一个禁用按钮，没有别的出口');
+  assert.deepEqual(shown({ kind: 'open' }), [['note', 'note', '已排进控制面待签：要你本人签署后才会创建管家目录。'], ['control', '去控制面签署']], '送达不是批准');
+  assert.deepEqual(shown({ kind: 'reused', force: true }).map(row => row[0]), ['note', 'control', 'prepare']);
+  assert.equal(shown({ kind: 'reused', force: true })[2][1], '重新发起', '复用了旧提议：可以重新发起');
+  const unknown = shown({ kind: 'unknown', text: '等了很久没有回音', force: false });
+  assert.deepEqual(unknown.map(row => row.at(-1)), ['结果不明（等了很久没有回音）：可能已经排进控制面待签。请先去控制面核对；再查一次会先看待签、有就复用那一条。', '去控制面核对', '再查一次'],
+    '先核对、后安全重入');
+  assert.deepEqual(shown({ kind: 'rejected', text: '没有权限', force: false }), [['note', 'note err', '控制面拒绝了：没有权限。可以重试。'], ['prepare', '准备管家目录']]);
+  assert.deepEqual(shown({ kind: 'error', text: '没发出去', force: false }), [['note', 'note err', '没发出去'], ['prepare', '准备管家目录']]);
 });

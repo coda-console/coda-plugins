@@ -28,7 +28,7 @@ let world = { agent: null, character: null, project: null, pendingCount: null, t
 let tick = 0, waveUntil = 0, started = false, raf = 0, timer = 0, tickAt = null;   // 帧循环：开了没有、排着的 rAF 与 setTimeout、上次推进 tick 的时刻
 let pose = null, schedule = null, depth, origin = null, lastFrame = null;  // 姿态、小动作的时间表、探头深度与窗口原点：每帧交给 rules.js 的 paint，再拿回下一帧的
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
-const ui = { panel: null, text: '', busy: false, error: null, force: false, reused: false, settingsOpen: false };
+const ui = { panel: null, text: '', busy: false, prepared: null, force: false, settingsOpen: false };
 let natural = 0, measure = true, listKey = '', lastSubmitted = '';
 
 const desk = () => boot.desk;
@@ -90,8 +90,10 @@ function restore() {
 }
 
 const focusing = inputFocus();                     // 输入框在气泡第一次实际可见的那一帧才聚焦（打开时它还随 #panel 藏着）
-const open = panel => { ui.panel = panel; ui.error = null; ui.busy = false; ui.force = false; ui.reused = false; ui.settingsOpen = false; renderPanel(); focusing.open(panel); };
-const close = () => { if (ui.panel) { ui.panel = null; renderPanel(); } };
+// 准备管家目录在途时锁住准备面板：Esc（输入框与页面两条按键路径都走 close）、轻点关闭、长按或右键换菜单、拖动都不收，等回复或超时解锁。
+const locked = () => ui.panel === 'prepare' && ui.busy;
+const open = panel => { if (locked()) return; ui.panel = panel; ui.prepared = null; ui.busy = false; ui.force = false; ui.settingsOpen = false; renderPanel(); focusing.open(panel); };
+const close = () => { if (ui.panel && !locked()) { ui.panel = null; renderPanel(); } };
 
 // MARK: 画与提交
 
@@ -179,21 +181,22 @@ $('send').addEventListener('click', submit);
 $('restore').addEventListener('click', restore);
 document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
 
-// 准备管家目录：发出去被拒或一直等不到 prepared 都解除忙碌、显示错误、允许重试。
+// 准备管家目录：每个结果都解锁。排进待签（新排或复用）就打开控制面、面板留着说明要本人签署；拒绝、没发起与结果不明各自说明，可以重试。
+// 只认这块面板上在途的那一次：面板已关（目录已就绪）、或之后重开过的，迟到的回复与超时一律不碰。
 const preparing = prepareFlow({
   send: async message => { if (await coda.postMessage(message) === false) throw new Error('页面与插件的连接已断开'); },
   setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: id => clearTimeout(id),
   done(outcome) {
-    if (ui.panel !== 'prepare') return;
-    if (outcome.kind === 'error') { ui.busy = false; ui.error = outcome.text; ui.force = outcome.force; ui.reused = false; renderPanel(); return; }
+    if (!locked()) return;
+    ui.busy = false; ui.force = outcome.force === true;
+    if (outcome.kind === 'done') { close(); return; }
     if (outcome.kind === 'open' || outcome.kind === 'reused') coda.open({ plugin: 'control', view: 'page' }).catch(warn);
-    // 复用的是旧提议：面板留着「重新发起」，那条被拒了也不会卡住。
-    if (outcome.kind === 'reused') { ui.busy = false; ui.error = null; ui.force = outcome.force; ui.reused = true; renderPanel(); return; }
-    ui.force = false; close();
+    ui.prepared = outcome; renderPanel();
   },
 });
 function prepare() {
-  ui.busy = true; ui.error = null; renderPanel();
+  if (ui.busy) return;
+  ui.busy = true; renderPanel();
   preparing.start(ui.force);
 }
 
@@ -217,7 +220,8 @@ bridge.on('state', message => {
     threads: message.threads ?? [], working: Boolean(message.working) };
   configArrived(sprites, before, world.character);                           // 首次配置到了：马上预载这个角色 idle 的第一帧，屏幕列表回没回都一样
   if (boot.booting) paintFirst();
-  if (ui.panel === 'prepare' && world.project?.status === 'ready') close();
+  if (world.project?.status === 'ready') preparing.stop();                    // 目录已就绪：不再等这一轮的回复
+  if (ui.panel === 'prepare' && world.project?.status === 'ready') { ui.busy = false; close(); }     // 这次准备有了结果，解锁收起
   else if (ui.panel === 'candidates' && world.project?.status !== 'ambiguous') close();
   else renderPanel();
   wake();
@@ -241,7 +245,7 @@ function start() {
     drag: {
       start(p) { if (fromPanel) return; close(); drag.start(p); wake(); },
       move(p) { drag.move(p); wake(); },
-      end(p) { drag.end(p); wake(); },
+      end(p) { drag.end(p); if (locked()) untuck(boot.butler, desk()); wake(); },   // 准备在途：松手（含取消）落在边缘也不贴边藏起面板，开始提交之前按下的拖动也一样
     },
   }), { longMs: 450 });
   started = true;

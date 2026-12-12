@@ -142,7 +142,9 @@ export async function activate(coda) {
       called = await coda.call(control(), 'invoke', { kind: MACHINE, id: machineId, operation: 'create-project',
         input: { provider: 'empty', name: NAME, tags: [PLUGIN, ADMIN] }, reason: '准备一个可使用控制面工具的管家会话目录', mode: 'propose' });
     } catch (error) {
-      return { ok: false, status: error?.code === 'forbidden' ? 'rejected' : 'error', error: { code: error?.code ?? 'error', message: error?.message ?? String(error) } };
+      // 明确拒绝（forbidden）或确定没调成（effects: none）可以直接重试；超时、断线等可能已经送达，是 unknown，要先去控制面核对。
+      const status = error?.code === 'forbidden' ? 'rejected' : error?.effects === 'none' ? 'error' : 'unknown';
+      return { ok: false, status, error: { code: error?.code ?? 'error', message: error?.message ?? String(error) } };
     }
     if (called?.state === 'pending' && called.actionId) { proposed = called.actionId; return { ok: true, status: 'pending', actionId: proposed }; }
     return { ok: false, status: 'unknown', error: { code: 'unknown', message: '控制面没有给出明确的结果，请到控制面页确认' } };
@@ -158,7 +160,7 @@ export async function activate(coda) {
           if (typeof message.id === 'string' && projects.has(message.id)) { chosen = message.id; update(); }
         } else if (message?.type === 'prepareProject') {
           preparing ??= prepareProject(message.force === true).finally(() => { preparing = null; });
-          view.postMessage({ type: 'prepared', ...await preparing });
+          view.postMessage({ type: 'prepared', request: message.request, ...await preparing });   // 回显这一轮的 request，页面只认自己在等的那一轮
         }
       });
     },

@@ -185,7 +185,7 @@ test('预览令牌失效（preview_required）时作废这份预览、提示重�
   let previews = 0, applies = 0;
   const preview = () => ({ retention: {}, ...token(`tok-${++previews}`), cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: null, affected: counts(2), sources: [] });
   const apply = () => {
-    if (++applies === 1) throw Object.assign(new Error('预览已过期（10 分钟内有效）：请重新预览后再应用'), { code: 'preview_required' });
+    if (++applies === 1) throw Object.assign(new Error('预览已过期（10 分钟内有效）：请重新预览后再应用'), { code: 'preview_required', effects: 'none' });
     return { retention: {}, deleted: counts(2), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null };
   };
   const { page, log } = await open(t, { handlers: { 'preview-retention': preview, 'apply-retention': apply } });
@@ -228,7 +228,7 @@ test('清理来源：点范围后固定 beforeAt，确认才调 purge-source，�
   const { page, log } = await open(t, { storages: [before, after], handlers: { 'purge-source': () => result } });
   page.button('清理 7 天前').click();
   assert.equal(log.calls.length, 0, 'choosing a range does not purge');
-  assert.match(page.text(), /将清除「Mac mini」2026-06-03 12:00:00 之前的历史/);
+  assert.match(page.text(), /将清除 Studio 上「Mac mini」2026-06-03 12:00:00 之前的历史/);
   mock.timers.setTime(NOW + HOUR);
   page.button('确认清理').click();
   await flush();
@@ -251,7 +251,7 @@ test('清理失败保留同一个固定 beforeAt，重试发出一模一样的�
   mock.timers.setTime(NOW + 5 * HOUR);
   page.button('确认清理').click();
   await flush();
-  assert.match(page.text(), /清理失败：超时/);
+  assert.match(page.text(), /清理结果不明（超时）：可能已清掉一部分或全部。请先核对.*要重试仍按同一截止时刻 2026-06-10 12:00:00 发送，不会多删/);
   page.button('确认清理').click();
   await flush();
   assert.deepEqual(log.calls.map(c => c.input), [{ sourceId: 's-a', beforeAt: NOW }, { sourceId: 's-a', beforeAt: NOW }]);
@@ -418,7 +418,198 @@ test('第二次清理失败后的刷新只更新总览，不改写上一次成�
   page.button('清空全部历史').click();
   page.button('确认清理').click();
   await flush();
-  assert.match(page.text(), /清理失败：超时/);
+  assert.match(page.text(), /清理结果不明（超时）/);
   assert.match(page.text(), /文件体积：10\.0 MB → 6\.0 MB/, 'the earlier report keeps its own after');
   assert.match(page.text(), /磁盘占用与预算5\.0 MB/, 'the overview shows the newest read');
+});
+
+// ——— 表单的按钮、取消、回车与在途、未决 ———
+const off = button => 'disabled' in button.attrs;
+const rowOf = (page, label) => page.all(n => n.tag === 'div' && n.children.includes(page.button(label)))[0];
+const labels = row => row.children.filter(c => c.tag === 'button').map(c => c.textContent);
+const retentionCancel = page => rowOf(page, '确认应用').children.find(c => c.textContent === '取消');
+const PREVIEWED = previewToken => ({ retention: {}, ...token(previewToken), cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: NOW, affected: counts(3), sources: [] });
+const APPLIED = { retention: {}, deleted: counts(1), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null };
+const TIERS = ['原始点保留（小时）', '1 分钟桶保留（小时）', '15 分钟桶保留（天）'];
+
+test('按钮顺序：「预览影响」单独一行，底栏左「取消」右「确认应用」；清理确认左「取消」右「确认清理」；没有表单，文本框回车什么也不触发', async t => {
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => PREVIEWED('tok-a'), 'apply-retention': () => APPLIED, 'purge-source': () => PURGED } });
+  assert.deepEqual(labels(rowOf(page, '预览影响')), ['预览影响']);
+  assert.deepEqual(labels(rowOf(page, '确认应用')), ['取消', '确认应用']);
+  assert.ok(off(retentionCancel(page)), 'nothing to cancel before an edit');
+  page.button('清理 7 天前').click();
+  assert.deepEqual(labels(rowOf(page, '确认清理')), ['取消', '确认清理']);
+  assert.equal(page.all(n => n.tag === 'form').length, 0);
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  for (const label of TIERS) input(page, label).fire('keydown', { key: 'Enter' });
+  await flush();
+  assert.equal(log.calls.length, 0, 'Enter neither applies nor purges');
+  assert.match(page.text(), /预计删除/);
+  assert.match(page.text(), /将清除/);
+});
+
+test('保留期「取消」：还原成这台机器上已存的值，丢掉预览（连同令牌）与错误；之后不能确认应用，再预览发的是已存值', async t => {
+  let fail = true;
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => { if (fail) { fail = false; throw new Error('1 分钟桶保留期须不小于原始点保留期'); } return PREVIEWED('tok-c'); } } });
+  type(page, '原始点保留（小时）', '50');
+  assert.ok(!off(retentionCancel(page)), 'an edit can be cancelled');
+  page.button('预览影响').click();
+  await flush();
+  assert.match(page.text(), /须不小于/);
+  retentionCancel(page).click();
+  assert.deepEqual(TIERS.map(label => input(page, label).value), ['2', '48', '30']);
+  assert.doesNotMatch(page.text(), /须不小于/);
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  assert.match(page.text(), /预计删除/);
+  retentionCancel(page).click();
+  assert.deepEqual(TIERS.map(label => input(page, label).value), ['2', '48', '30']);
+  assert.doesNotMatch(page.text(), /预计删除/);
+  assert.ok(off(page.button('确认应用')));
+  assert.ok(off(retentionCancel(page)));
+  page.button('确认应用').click();
+  await flush();
+  assert.equal(log.calls.length, 0, 'the voided token is never sent');
+  page.button('预览影响').click();
+  await flush();
+  assert.deepEqual(log.queries.filter(q => q.operation === 'preview-retention').at(-1).input, { rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30 });
+});
+
+test('预览在途时点「取消」：迟到的预览丢弃，不能用来确认应用', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => gate.promise } });
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  retentionCancel(page).click();
+  gate.resolve(PREVIEWED('late'));
+  await flush();
+  assert.doesNotMatch(page.text(), /预计删除/);
+  assert.ok(off(page.button('确认应用')));
+  page.button('确认应用').click();
+  await flush();
+  assert.equal(log.calls.length, 0);
+  assert.equal(input(page, '原始点保留（小时）').value, '2');
+});
+
+test('应用在途：「取消」与重复点「确认应用」都不收，只发一次写', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => PREVIEWED('tok-d'), 'apply-retention': () => gate.promise } });
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  page.button('确认应用').click();
+  assert.ok(off(page.button('应用中…')));
+  page.button('应用中…').click();
+  await flush();
+  assert.ok(off(rowOf(page, '应用中…').children.find(c => c.textContent === '取消')));
+  rowOf(page, '应用中…').children.find(c => c.textContent === '取消').click();
+  assert.equal(input(page, '原始点保留（小时）').value, '1', 'not cancelled while applying');
+  gate.resolve(APPLIED);
+  await flush();
+  assert.equal(log.calls.length, 1);
+  assert.match(page.text(), /已应用，实际删除 6 行/);
+});
+
+test('应用被明确拒绝（effects: none）：草稿留着、原因写在原处；结果不明：不报成败、作废预览不盲重发，引导先核对持有机上的保留期', async t => {
+  let answer;
+  const { page, log } = await open(t, { handlers: { 'preview-retention': () => PREVIEWED('tok-e'), 'apply-retention': () => { throw answer; } } });
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  answer = Object.assign(new Error('写入失败'), { code: 'write_failed', effects: 'none' });
+  page.button('确认应用').click();
+  await flush();
+  assert.match(page.text(), /没有应用：写入失败。草稿已保留/);
+  assert.doesNotMatch(page.text(), /已应用|结果不明/);
+  assert.equal(input(page, '原始点保留（小时）').value, '1');
+  answer = new Error('超时');
+  page.button('确认应用').click();
+  await flush();
+  assert.match(page.text(), /应用结果不明（超时）：可能已生效，也可能没有。请先核对上方各档的「当前」保留期与实际可查窗口/);
+  assert.doesNotMatch(page.text(), /已应用|没有应用|预计删除/);
+  assert.ok(off(page.button('确认应用')), 'the token is not sent again blindly');
+  assert.equal(input(page, '原始点保留（小时）').value, '1', 'the draft stays');
+  assert.deepEqual(log.calls.map(c => c.input.previewToken), ['tok-e', 'tok-e']);
+  assert.equal(log.queries.filter(q => q.operation === 'storage').length, 3, 'storage is read again after each attempt');
+});
+
+test('没改过的草稿随刷新换成持有机的新值时，手里的预览作废', async t => {
+  const changed = storageOf({ retention: { rawRetentionHours: 6, m1RetentionHours: 48, m15RetentionDays: 30 } });
+  const { page } = await open(t, { storages: [storageOf(), changed], handlers: { 'preview-retention': () => PREVIEWED('tok-f') } });
+  page.button('预览影响').click();
+  await flush();
+  assert.match(page.text(), /预计删除/);
+  page.button('刷新').click();
+  await flush();
+  assert.equal(input(page, '原始点保留（小时）').value, '6');
+  assert.doesNotMatch(page.text(), /预计删除/);
+  assert.ok(off(page.button('确认应用')));
+});
+
+test('按来源清理：确认绑定持有机、来源与固定截止；开着时不能换范围，时间过去、拒绝或未决后重试都不往后挪；在途不收取消与重复点击', async t => {
+  const gate = deferred();
+  let answer = () => gate.promise;
+  const { page, log } = await open(t, { handlers: { 'purge-source': () => answer() } });
+  page.button('清理 7 天前').click();
+  mock.timers.setTime(NOW + DAY);
+  for (const label of ['清理 24 小时前', '清空全部历史', '清理 7 天前']) { assert.ok(off(page.button(label))); page.button(label).click(); }
+  assert.match(page.text(), /将清除 Studio 上「Mac mini」2026-06-03 12:00:00 之前的历史/);
+  page.button('确认清理').click();
+  assert.ok(off(page.button('清理中…')) && off(page.button('取消')));
+  page.button('清理中…').click();
+  page.button('取消').click();
+  await flush();
+  assert.equal(log.calls.length, 1, 'one purge in flight');
+  assert.match(page.text(), /将清除/, 'not cancelled while purging');
+  gate.reject(Object.assign(new Error('来源不存在'), { code: 'not_found', effects: 'none' }));
+  await flush();
+  assert.match(page.text(), /没有清理：来源不存在。截止时刻仍是 2026-06-03 12:00:00/);
+  answer = () => { throw new Error('断线'); };
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /清理结果不明（断线）：可能已清掉一部分或全部/);
+  assert.doesNotMatch(page.text(), /已清理|没有清理/);
+  assert.deepEqual(log.calls.map(c => [c.input, c.options]), Array(2).fill([{ sourceId: 's-a', beforeAt: NOW - 7 * DAY }, { machine: 'm-1' }]));
+  page.button('取消').click();
+  assert.doesNotMatch(page.text(), /将清除|结果不明/);
+  assert.ok(!off(page.button('清空全部历史')));
+});
+
+test('预览报错的回包与成功的一样核对草稿代次：取消还原或再编辑之后，旧错误不重现，也不清掉新的状态', async t => {
+  const gates = [];
+  const { page } = await open(t, { handlers: { 'preview-retention': () => { const gate = deferred(); gates.push(gate); return gate.promise; } } });
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  retentionCancel(page).click();
+  gates[0].reject(new Error('旧的错误一'));
+  await flush();
+  assert.doesNotMatch(page.text(), /旧的错误一/);
+  assert.deepEqual(TIERS.map(label => input(page, label).value), ['2', '48', '30'], 'the cancelled draft stays restored');
+  assert.ok(!off(page.button('预览影响')), 'not left busy');
+  type(page, '原始点保留（小时）', '1');
+  page.button('预览影响').click();
+  await flush();
+  type(page, '原始点保留（小时）', '3');
+  gates[1].reject(new Error('旧的错误二'));
+  await flush();
+  assert.doesNotMatch(page.text(), /旧的错误二/);
+  assert.equal(input(page, '原始点保留（小时）').value, '3');
+  assert.ok(!off(retentionCancel(page)), 'the newer edit is still there to cancel');
+  page.button('预览影响').click();
+  await flush();
+  gates[2].reject(new Error('当前这一代的错误'));
+  await flush();
+  assert.match(page.text(), /当前这一代的错误/, 'an error of the current draft is shown');
+});
+
+test('切机竞态：旧机的预览报错回包被忽略，新机不显示错误也不被标为忙', async t => {
+  const page = await racing(t, gate => ({ 'preview-retention': () => gate.promise }),
+    async page => { type(page, '原始点保留（小时）', '1'); page.button('预览影响').click(); },
+    async gate => gate.reject(new Error('旧机的错误')));
+  assert.doesNotMatch(page.text(), /旧机的错误/);
 });
