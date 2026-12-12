@@ -318,13 +318,28 @@ test('an undiscovered or undelivered MCP cannot reach the first native prompt', 
   const opened = await ask('session/load', { ...f.params(), sessionId });
   assert.equal(opened.error.code, -32603);
   assert.match(opened.error.message, /MCP/);
+  // Nothing was opened: the opening may be made again.
+  assert.deepEqual(opened.error.data, { code: 'service_unavailable', effects: 'none' });
   assert.equal(installations(f).length, 1);
   f.change({ noDelivery: true });
   assert.equal((await ask('session/new', f.params())).result.sessionId, sessionId);
   const first = await p.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'blocked' }] }, { timeout: 7000 });
   assert.equal(first.error.code, -32603);
   assert.match(first.error.message, /MCP/);
+  // Nothing reached agy, so the turn is sent again as one not accepted.
+  assert.deepEqual(first.error.data, { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } });
   assert.ok(!f.cli().some(item => item.method === 'session/prompt'));
+});
+
+test('a host MCP whose tool list is not answered within CODA_MCP_RETRY_BUDGET_MS fails the opening as a passing unavailability', async t => {
+  const f = fixture(t, { mcpHang: true }, { env: { CODA_MCP_RETRY_BUDGET_MS: '1000' } });
+  const { ask } = await initialized(f);
+  const before = Date.now();
+  const opened = await ask('session/new', f.params());
+  assert.equal(opened.error.code, -32603);
+  assert.deepEqual(opened.error.data, { code: 'service_unavailable', effects: 'none' });
+  assert.ok(Date.now() - before < 4000);
+  assert.ok(!f.cli().some(item => item.method === 'session/new'));
 });
 
 test('packaged Turns keep terminal errors, filter retry notices, and check the private transcript', async t => {

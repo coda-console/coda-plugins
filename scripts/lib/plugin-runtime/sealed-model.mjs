@@ -94,8 +94,10 @@ export function hasInstructions({ body, api }, marker) {
   return [system].flat(Infinity).some(part => (typeof part === 'string' ? part : part?.text)?.includes(marker));
 }
 
-export async function modelFixture(env, settings, properties, directory) {
-  const requests = [], ids = new Map();
+// `arrivals` has one entry for each request the model route is asked for, made as it arrives, before its body is read: what `listed()`
+// (the tool lists the named service had answered) was by then.
+export async function modelFixture(env, settings, properties, directory, listed) {
+  const requests = [], arrivals = [], ids = new Map();
   let phase;
   const server = await loopback(async (req, res, path) => {
     const [, , ref, version, endpoint] = path.split('/');
@@ -104,6 +106,7 @@ export async function modelFixture(env, settings, properties, directory) {
     if (req.method === 'GET' && endpoint === 'models') return json(res, { data: [{ id: model, type: 'model', display_name: model }], has_more: false });
     const api = ref === 'sealed-responses' ? 'responses' : 'messages';
     if (req.method !== 'POST' || endpoint !== api) return res.writeHead(404).end();
+    arrivals.push(listed());
     const body = await readJson(req);
     const request = { body, api, expectedModel: model, tools: declarations(body) };
     requests.push(request);
@@ -134,5 +137,5 @@ export async function modelFixture(env, settings, properties, directory) {
   const selections = Object.entries(properties).filter(([, { items }]) => items?.format === 'coda-model-provider')
     .map(([name, { items }]) => [name, Object.keys(MODELS).filter(ref => items.modelApis?.includes(MODELS[ref].api) ?? true)]);
   env.CODA_PLUGIN_SETTINGS = JSON.stringify({ ...settings, ...Object.fromEntries(selections) });
-  return { ...server, requests, begin(tool, hold) { return phase = { requests: [], tool, hold }; }, end() { phase = undefined; } };
+  return { ...server, requests, arrivals, begin(tool, hold) { return phase = { requests: [], tool, hold }; }, end() { phase = undefined; } };
 }

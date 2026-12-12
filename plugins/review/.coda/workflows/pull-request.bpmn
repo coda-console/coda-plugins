@@ -26,6 +26,7 @@
     <extensionElements>
       <coda:input name="pr" label="PR 地址" required="true" description="GitHub 返回的完整 PR 地址，不带末尾斜线、查询参数或片段；编号先用 gh pr view 解析。已有未结束运行时复用它" />
       <coda:input name="focus" label="关注点" description="请评审方特别关注的内容" />
+      <coda:input name="contract" label="骨架契约" default="" description="可选：整份契约 JSON（含 approved.skeleton 预批额度）。手动新建运行先进入评审，仅当该运行随后收到 opened、synchronize 等 PR 事件并进入项目检查时，才把契约原文传给 check 挂点。已有运行时复用原运行，沿用其 contract。需在开工时确定预批契约，请用 develop-contract 锁定契约，或填写 develop 的 checkContract、simple 或 develop-reflect 的 contract。" />
     </extensionElements>
     <startEvent id="new" name="PR 新建"><messageEventDefinition messageRef="opened" /></startEvent>
     <startEvent id="pushed" name="PR 有新提交"><messageEventDefinition messageRef="synchronize" /></startEvent>
@@ -81,6 +82,7 @@
         <extensionElements>
           <coda:param name="hook" value="check" />
           <coda:param name="commit" value="=github.event.pull_request.head.sha" />
+          <coda:param name="inputs" value='=if inputs.contract != null and inputs.contract != "" then { contract: inputs.contract } else {}' />
         </extensionElements>
       </serviceTask>
       <sequenceFlow id="to-checks" sourceRef="run-checks" targetRef="checks" />

@@ -28,6 +28,19 @@ function dynamicRawOutput({ contentItems, success, durationMs }) {
   return { contentItems, success, durationMs };
 }
 
+// A thread that cannot be opened because its MCP services could not be started, or their tools listed, says which services in its data:
+// codex-acp reads a message that is JSON as the data of the error it makes of it. The runtime that owns the services
+// (isolated-session.mjs) decides, by what it gave up on while the session opened, whether the failure is theirs.
+const markedFor = (error, servers) => new Error(JSON.stringify({ message: error.message, _meta: { coda: { mcpUnavailable: { servers } } } }), { cause: error });
+// What the app-server answers `thread/start` or `thread/resume` when a required service did not start: `name: error` for each, `; `
+// between. The errors are what servers and links said, which may be of that shape too: only the services the call configured are named.
+const REQUIRED_FAILED = /Failed to initialize session: required MCP servers failed to initialize: (.*)$/s;
+function nativeStartupFailure(error, configured = {}) {
+  const failed = REQUIRED_FAILED.exec(error?.message);
+  return failed ? markedFor(error, [...failed[1].matchAll(/(?:^|; )([\w-]{1,64}): /g)].map(([, name]) => name)
+    .filter(name => Object.hasOwn(configured, name))) : error;
+}
+
 // What the patched adapter calls (the import its source is given).
 export const codaSealed = {
   get launch() { return runtime.launch; },
@@ -47,9 +60,15 @@ export const codaSealed = {
     }
     return request;
   },
-  async thread(connection, { method, params }) {
+  async thread(connection, request) {
+    try { return await this.opened(connection, request); }
+    // The historical discovery says which service it could not reach; the native one is marked where the app-server answers.
+    catch (error) { throw error.unavailable ? markedFor(error, [error.unavailable.server]) : error; }
+  },
+  async opened(connection, { method, params }) {
     const resume = method === 'thread/resume', restored = restoring.getStore() === true;
-    const send = params => connection.sendRequest(method, params);
+    const send = params => connection.sendRequest(method, params)
+      .catch(error => { throw nativeStartupFailure(error, params.config?.mcp_servers); });
     if (resume && runtime.tools.hasManifest(params.threadId)) return runtime.tools.thread(params, true, send, restored);
     const mcp_servers = await runtime.tools.nativeConfig(restored);
     const configured = { ...params, config: { ...params.config, mcp_servers, thread_unload_delay_secs: 0 } };

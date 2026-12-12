@@ -16,6 +16,7 @@
   "functions.list_mcp_resource_templates": "读 MCP 资源，作为工具调用",
   "functions.read_mcp_resource": "读 MCP 资源，作为工具调用",
   "functions.list_available_plugins_to_install": "列出可装的 Codex 插件",
+  "functions.list_agent_models": "列出子 Agent 可用的模型",
   "functions.request_plugin_install": "装 Codex 插件",
   "functions.get_context_remaining": "查剩下的上下文",
   "functions.new_context": "换新的上下文窗口，作为压缩上下文",

@@ -422,13 +422,13 @@ test('派块换人：progress-result 的实例引用与设置拼成 agent 对象
   assert.ok(!doc.includes('「目标 …」') && !doc.includes('agentTarget'));
 });
 
-test('契约只交给提交验收的项目检查：没勾「交用户批准」时 inputs 是 { contract: 原文 }，勾了为空；合并前检查、块都不带', async () => {
+test('契约开发向检查透传契约：块级检查始终带锁定契约；提交验收没勾「交用户批准」时 inputs 是 { contract: 原文 }、勾了为空；合并前检查不带', async () => {
   const { params } = await definition();
   const inputs = withContract => evaluateTyped(params('checks').inputs.slice(1), { inputs: { contract: CONTRACT }, pr: typedOutputs({ withContract }) });
   assert.deepEqual(inputs('true'), { contract: CONTRACT }, '原文原样，不重新序列化');
   assert.deepEqual(inputs('false'), {}, '勾了交用户批准：不带');
   assert.deepEqual(Object.keys(params('premerge')), ['hook', 'commit']);
-  assert.ok(!JSON.stringify(params('piece')).includes('contract'), '块不传契约');
+  assert.equal(params('piece').contract, '=inputs.contract', '块在检查时拿到锁定的契约（含 approved.skeleton 预批额度）');
 });
 
 test('「交用户批准」：选项总是显示，说明写明范围门禁、项目检查、自动合并的变化；整体评审按 head、自动合并的说明按 autoMerge 写', async () => {

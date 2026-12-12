@@ -82,7 +82,7 @@ test('派一块：第一行标题、其后任务书，人选默认取开工单�
   const outputs = f.dispatch('piece', '修好登录跳转\n\n## 背景\n登录后停在空白页\n\n## 验收\n- 跳到首页');
   assert.deepEqual([outputs.route, outputs.feedback, outputs.title, outputs.task, outputs.sync], ['piece', '', '修好登录跳转', '## 背景\n登录后停在空白页\n\n## 验收\n- 跳到首页', 'false']);
   assert.equal(f.reason(), '', '派出去了，回来的原因已处理');
-  assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', base: 'main', title: '修好登录跳转', task: '## 背景\n登录后停在空白页\n\n## 验收\n- 跳到首页', sync: false,
+  assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', contract: '', base: 'main', title: '修好登录跳转', task: '## 背景\n登录后停在空白页\n\n## 验收\n- 跳到首页', sync: false,
     executor: KICKOFF.executor, executor2: KICKOFF.executor2, reviewer: KICKOFF.reviewer, leadDirectReview: false });
 });
 
@@ -91,7 +91,7 @@ test('派一块：备注最前面换人的行覆盖开工值，「无」表示�
   const note = `- 执行者：${instance('opencode')}，模型 big-1，强度 max，模式 build\n评审者: 无\n\n补测试\n给登录跳转补回归测试`;
   const outputs = f.dispatch('piece', note);
   assert.deepEqual([outputs.route, outputs.title, outputs.task], ['piece', '补测试', '给登录跳转补回归测试']);
-  assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', base: 'main', title: '补测试', task: '给登录跳转补回归测试', sync: false,
+  assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', contract: '', base: 'main', title: '补测试', task: '给登录跳转补回归测试', sync: false,
     executor: { agent: instance('opencode'), model: 'big-1', effort: 'max', mode: 'build' }, executor2: KICKOFF.executor2, reviewer: null, leadDirectReview: false });
   // 开工值在「需求进行中」里写成同样的行：抄过来就是同一组人选（其他选项不在行里）。
   const { nodes } = await definition(), doc = nodes.progress.documentation[0].text;
@@ -109,7 +109,7 @@ test('派一块：换人的行冒号后写 Agent 实例引用（本机的、借�
   const outputs = f.dispatch('piece', `- 执行者：${local}，模型 big-1\n备用执行者：${borrowed}\n评审者: ${instance('kimi', true)}，模式 plan\n标题\n任务`);
   assert.deepEqual([outputs.route, outputs.executor, outputs.executorModel, outputs.executor2, outputs.reviewer, outputs.reviewerMode], ['piece', local, 'big-1', borrowed, instance('kimi', true), 'plan']);
   assert.ok(!Object.keys(outputs).some(name => /AgentTarget/.test(name)), Object.keys(outputs).join(' '));
-  assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', base: 'main', title: '标题', task: '任务', sync: false,
+  assert.deepEqual(await pieceInputs(outputs, KICKOFF), { branch: 'req/run-1', contract: '', base: 'main', title: '标题', task: '任务', sync: false,
     executor: { agent: local, model: 'big-1' }, executor2: { agent: borrowed }, reviewer: { agent: instance('kimi', true), mode: 'plan' }, leadDirectReview: false });
   for (const [note, why] of [
     [`执行者：${local}，目标 ${borrowed}\n标题\n任务`, `「执行者」那一行的「目标 ${borrowed}」看不懂：实例引用之后只认「模型 …」「强度 …」「模式 …」`],
@@ -581,7 +581,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(process.name, '监督开发'); assert.equal(process.kind, undefined); assert.equal(process.concurrency, undefined);
   assert.deepEqual(values(process).filter(v => v.$type === 'coda:Join').map(j => j.hook), ['develop'], '开发流程：加入挂点 develop');
   const inputs = Object.fromEntries(values(process).filter(v => v.$type === 'coda:Input').map(v => [v.name, v]));
-  assert.deepEqual(Object.keys(inputs), ['title', 'devices', 'device', 'hold', 'delivery', 'executor', 'executor2', 'reviewer', 'overallReviewer', 'leadDirectReview', 'autoMerge', 'base']);
+  assert.deepEqual(Object.keys(inputs), ['title', 'devices', 'device', 'hold', 'delivery', 'executor', 'executor2', 'reviewer', 'overallReviewer', 'leadDirectReview', 'autoMerge', 'base', 'checkContract']);
   assert.deepEqual(Object.values(inputs).filter(v => v.required), [], '用户在会话里开启时什么都不必填');
   for (const name of ['title', 'device', 'delivery', 'base']) assert.equal(inputs[name].default, '', name);
   for (const name of ['devices', 'leadDirectReview', 'autoMerge']) assert.deepEqual([inputs[name].type, inputs[name].default], ['boolean', 'false'], name);
@@ -653,7 +653,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(nodes.piece.$type, 'bpmn:CallActivity');
   assert.equal(nodes.piece.calledElement, 'piece');
   const call = params('piece');
-  assert.deepEqual(Object.keys(call), ['branch', 'base', 'title', 'task', 'sync', 'executor', 'executor2', 'reviewer', 'leadDirectReview'], '派块参数与块的输入匹配');
+  assert.deepEqual(Object.keys(call), ['branch', 'base', 'title', 'task', 'sync', 'executor', 'executor2', 'reviewer', 'leadDirectReview', 'contract'], '派块参数与块的输入匹配');
   const { root: pieceRoot } = await readWorkflow(readFileSync(new URL('../../../plugins/composer/.coda/workflows/piece.bpmn', import.meta.url), 'utf8'), 'piece');
   const pieceProcess = pieceRoot.rootElements.find(e => e.$type === 'bpmn:Process');
   assert.deepEqual(Object.keys(call), pieceProcess.extensionElements.values.filter(v => v.$type === 'coda:Input').map(v => v.name), '与块声明的输入一一对应');
@@ -711,7 +711,15 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(params('prebuild').hook, 'prebuild');
   for (const device of ['', 'duo-testbed']) assert.deepEqual(evaluate(params('prebuild').inputs.slice(1), { inputs: { device } }).value, device ? { device } : {});
   for (const id of ['prebuild-done', 'prebuild-failed-done', 'prebuild-skip']) assert.equal(nodes[id].targetRef.id, 'prebuilt');
-  assert.deepEqual(params('checks'), { hook: 'check', commit: '=pr.head' });
+  assert.deepEqual(Object.keys(params('checks')), ['hook', 'commit', 'inputs']);
+  assert.deepEqual([params('checks').hook, params('checks').commit], ['check', '=pr.head']);
+  // 可选的骨架契约（checkContract）：非空时作为 contract 交给项目检查和每一块，留空什么都不带；不叫 contract，免得脚本把监督开发当成契约模式（CONTRACT 环境变量）。
+  for (const [checkContract, inputs] of [[undefined, {}], [null, {}], ['', {}], ['{"approved":{"skeleton":{}}}', { contract: '{"approved":{"skeleton":{}}}' }]]) {
+    assert.deepEqual(evaluate(params('checks').inputs.slice(1), { inputs: { checkContract } }).value, inputs, String(checkContract));
+    assert.equal(evaluate(params('piece').contract.slice(1), { inputs: { checkContract } }).value, checkContract ?? '', `块 ${checkContract}`);
+  }
+  assert.equal(values(process).find(v => v.$type === 'coda:Input' && v.name === 'checkContract').default, '');
+  assert.ok(!values(process).some(v => v.$type === 'coda:Input' && v.name === 'contract'), '监督开发没有 contract 输入');
   assert.equal(next('checks'), 'checks-passed');
   assert.equal(next('checks-passed'), 'overall-plan');
   assert.deepEqual(params('premerge'), { hook: 'premerge', commit: '=pr.head' });

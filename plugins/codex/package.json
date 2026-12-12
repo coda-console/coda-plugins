@@ -3,7 +3,7 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.8.0",
+  "version": "2.8.2",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -20,7 +20,7 @@
   "dependencies": {
     "@agentclientprotocol/codex-acp": "1.12.0",
     "@coda-console/protocol": "6.46.0",
-    "@openai/codex": "0.172.0",
+    "@openai/codex": "0.177.3",
     "proper-lockfile": "4.1.2"
   },
   "overrides": {

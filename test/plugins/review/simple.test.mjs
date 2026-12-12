@@ -393,7 +393,8 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   assert.deepEqual(elements.filter(e => e.targetRef?.id === 'problem').map(e => e.sourceRef.id).sort(), ['acknowledged-route', 'after-acceptance', 'after-pr', 'checks-feedback', 'github-feedback', 'merged', 'premerge-feedback', 'pushed', 'ready-gate', 'revise-record']);
   assert.equal(nodes['fix-push'].targetRef.id, 'push');
   assert.deepEqual(params('review').REVIEWER, '=inputs.reviewer');
-  assert.deepEqual(params('checks'), { hook: 'check', commit: '=push.head' });
+  assert.deepEqual(Object.keys(params('checks')), ['hook', 'commit', 'inputs']);
+  assert.deepEqual([params('checks').hook, params('checks').commit], ['check', '=push.head']);
   assert.deepEqual(params('premerge'), { hook: 'premerge', commit: '=pr.head' });
   assert.deepEqual(params('run-merged'), { hook: 'merged', only: '=merged-inputs.only', commit: '=merge.commit', inputs: '=merged-inputs.inputs' });
   for (const [failed, target] of [['checks-failed', 'checks'], ['premerge-failed', 'premerge']]) assert.equal(nodes[failed].attachedToRef.id, target);
@@ -1021,4 +1022,24 @@ test('简易开发的「开 PR 或更新」声明了 overridden 输出：按声�
   // simple 的评审步骤只声明它用得到的输出：没有 count、changesAt、reworks。
   const reviewOutputs = (nodes.review.extensionElements?.values ?? []).filter(v => v.$type === 'coda:Output').map(v => v.name);
   for (const name of ['count', 'changesAt', 'reworks']) assert.ok(!reviewOutputs.includes(name), name);
+});
+
+test('简易开发、反思开发、PR 生命流程：可选的 contract 输入只在非空时作为 contract 交给 check 挂点', async () => {
+  const flows = { simple: ['checks', 'push'], 'develop-reflect': ['checks', 'push'], 'pull-request': ['run-checks', 'github'] };
+  for (const [name, [id]] of Object.entries(flows)) {
+    const xml = readFileSync(new URL(`../../../plugins/review/.coda/workflows/${name}.bpmn`, import.meta.url), 'utf8');
+    const { root, problem } = await readWorkflow(xml, name); assert.ok(!problem, problem);
+    const process = root.rootElements.find(e => e.$type === 'bpmn:Process');
+    const input = (process.extensionElements?.values ?? []).find(v => v.$type === 'coda:Input' && v.name === 'contract');
+    assert.ok(input && input.default === '' && !input.required, `${name} 声明可选的 contract 输入`);
+    const all = [];
+    const walk = nodes => { for (const e of nodes ?? []) { all.push(e); walk(e.flowElements); } };
+    walk(process.flowElements);
+    const checks = all.find(e => e.id === id);
+    const params = Object.fromEntries((checks.extensionElements?.values ?? []).map(v => [v.name, v.value]));
+    assert.equal(params.hook, 'check', name);
+    for (const [contract, expected] of [[undefined, {}], [null, {}], ['', {}], ['{"approved":{"skeleton":{}}}', { contract: '{"approved":{"skeleton":{}}}' }]]) {
+      assert.deepEqual(evaluate(params.inputs.slice(1), { inputs: { contract } }).value, expected, `${name} ${contract}`);
+    }
+  }
 });

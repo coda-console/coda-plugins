@@ -10,7 +10,7 @@ import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
-import { cleanFiles, eagerTools, killSealed, launchSealed, prepare, readLogin as readCredential, rpc,
+import { cleanFiles, eagerTools, killSealed, launchSealed, prepare, readLogin as readCredential, retryBudget, rpc,
   sealedCapabilities, sealedMessages, sendFrame, sendPrompt, supported, turnState } from './agent/sealed-runtime.mjs';
 export { readLogin, signIn } from './agent/sealed-runtime.mjs';
 
@@ -19,13 +19,14 @@ const MCP = fileURLToPath(new URL('./agent/friend-mcp.mjs', import.meta.url));
 const RESOLVE_AGY = fileURLToPath(new URL('./scripts/resolve-agy.mjs', import.meta.url));
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const MAX_BYTES = 1024 * 1024;
+const UNREADY = '出借端 Antigravity 的主控 MCP 工具未就绪';
 const methods = new Set(['initialize', 'session/new', 'session/resume', 'session/prompt', 'session/set_config_option', 'session/cancel']);
 // The project machine's workspace tools are the `workspace__` ones it lists; those (older ones list the first three) are what is exposed.
 const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 let dispose;
 
-export async function activate(coda, { launch = start } = {}) {
+export async function activate(coda, { launch = start, readyMs } = {}) {
   const runs = new Map();
   const executable = signal => boundAgy(coda, signal);
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -66,7 +67,7 @@ export async function activate(coda, { launch = start } = {}) {
       if (!answer.ok) throw new Error('好友 MCP 流已断开');
       return answer.json();
     };
-    const native = await openRun({ directory, stop, signal: live, grant, forward, executable, fail, launch,
+    const native = await openRun({ directory, stop, signal: live, grant, forward, executable, fail, launch, readyMs,
       remember: run => runs.set(connection, run), forget: () => runs.delete(connection) });
     return new Response(coda.frames.write(native.output, { heartbeatMs: 15_000 }), { headers: { 'content-type': 'application/x-ndjson' } });
   });
@@ -98,10 +99,12 @@ export function deactivate() {
   return close?.();
 }
 
-// `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with.
-export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable,
-  fail = (code, message) => Object.assign(new Error(message), { failure: { code, effects: 'none' } }) }) {
-  const run = { core, catalog, grant, directory, stop, signal: live, mcpNames: [], workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), selected: null };
+// `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with, as an internal error (-32603):
+// a service not available is no invalid parameter.
+// Every service of the session is listed to agy within `readyMs` of its opening, or the opening fails as a passing unavailability.
+export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
+  fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
+  const run = { core, catalog, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.turns = turnState(run);
   run.flush = []; // notices a new prompt let go of, to be passed on before the next message of agy
@@ -114,10 +117,9 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   };
   live.addEventListener('abort', release, { once: true });
   try {
-    run.router = await loopback(run.mcpNames, run.workspaceTools, forward, () => run.toolListSent.resolve(), catalog);
-    run.mcpTools = new Map();
-    // Coda's own source, once offered, is looked for again after a passing failure: a session never goes on without it.
-    run.discover = name => discoverTools(name, forward, live, name === 'coda');
+    run.router = await loopback(run, forward);
+    // A source once offered is looked for again after a passing failure: a session never goes on without it.
+    run.discover = name => discoverTools(name, forward, live, true);
     run.fail = fail;
     live.throwIfAborted();
     run.launch = () => run.launching ??= (async () => {
@@ -160,11 +162,20 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
             delete run.initializeId;
             sealedCapabilities(value.result);
           }
-          const opening = run.go.get(value.id);
+          // An opening that failed for its tools was answered by that failure: whatever agy says of it is not passed on.
+          if (!value.method && run.abandoned.has(value.id)) continue;
+          const nativeId = value.id, opening = run.go.get(nativeId);
           if (opening && !value.method) {
-            run.go.delete(value.id);
-            if (!value.error) {
+            // The opening holds its place until a session is chosen or it fails: no other opening is sent while it waits for the tools.
+            value.id = opening.clientId;
+            if (value.error) {
+              run.go.delete(nativeId);
+              opening.refused.resolve(true);
+            } else {
+              // The answer waits for the tools of every service to be listed to agy; if they are not, `input` fails the opening instead.
+              if (opening.listed && !await opening.listed) { run.go.delete(nativeId); continue; }
               run.selected = opening.sessionId ?? value.result?.sessionId;
+              run.go.delete(nativeId);
               value.result = { ...value.result, _meta: { coda: { friendMcpNames: run.mcpNames } } };
             }
           }
@@ -253,10 +264,12 @@ export async function start(run, { executable, login = readCredential, spawnAgen
   run.signal.throwIfAborted();
   const node = await realpath(process.execPath);
   const shim = await realpath(MCP);
+  // The shims try the controller again within the budget set here, if one is.
+  const budget = retryBudget(0), env = budget ? { env: { CODA_MCP_RETRY_BUDGET_MS: String(budget) } } : {};
   await prepare(run, { kind: 'friend', token, mcpServers: {
-    workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eagerTools(run.workspaceTools) },
+    workspace: { command: node, args: [shim, run.router.url, ...run.workspaceTools], tools: eagerTools(run.workspaceTools), ...env },
     ...Object.fromEntries([...run.mcpTools].map(([name, names]) => [name, {
-      command: node, args: [shim, run.router.url + '/' + name, ...names], tools: eagerTools(names),
+      command: node, args: [shim, run.router.url + '/' + name, ...names], tools: eagerTools(names), ...env,
     }])),
   } });
   await launchSealed(run, agy, { spawnAgent }).catch(() => { throw new Error('出借机无法在隔离环境启动 Antigravity'); });
@@ -279,7 +292,7 @@ async function input(run, value) {
         try { return [name, await run.discover(name)]; } catch (error) {
           run.signal.throwIfAborted();
           // Nothing has begun: the link is opened again later, as one whose agent did not start.
-          if (name === 'coda' && !error.refused) throw run.fail('service_unavailable', '出借端暂时未能发现主控的 coda 工具');
+          if (!error.refused) throw run.fail('service_unavailable', `出借端暂时未能发现主控的 ${name} 工具`);
           return [name, []];
         }
       }));
@@ -300,28 +313,30 @@ async function input(run, value) {
     const config = { cwd: run.cwd, mcpServers: [], ...(sessionId ? { sessionId } : {}), systemPrompt: params.systemPrompt };
     translateInstructions(config);
     run.probe = method === 'session/new' && params._meta?.coda?.probe === true;
-    run.go.set(id, { sessionId });
-    return send(run, { ...rpc, id, method, params: config });
+    // agy is asked under an id of its own: the client may use its id again for another request once an opening has failed.
+    const nativeId = randomUUID();
+    const opening = { clientId: id, sessionId, listed: run.probe || run.catalog ? null : toolsListed(run), refused: Promise.withResolvers() };
+    run.go.set(nativeId, opening);
+    await send(run, { ...rpc, id: nativeId, method, params: config });
+    // agy starts and lists every configured service as it opens the session, with no prompt: the opening is answered only when it has.
+    if (opening.listed && !await Promise.race([opening.listed, opening.refused.promise])) {
+      run.signal.throwIfAborted();
+      run.go.delete(nativeId);
+      run.abandoned.add(nativeId);
+      throw run.fail('service_unavailable', UNREADY);
+    }
+    return;
   }
   if (!run.selected || run.selected !== params.sessionId) return reject('Antigravity 会话不匹配');
   if (method === 'session/prompt') {
     if (run.probe) return reject('模型目录探测不能发送消息');
-    if (!run.toolsReady) {
-      const signal = AbortSignal.any([run.signal, AbortSignal.timeout(2000)]);
-      const aborted = Promise.withResolvers();
-      const abort = () => aborted.reject(signal.reason);
-      signal.addEventListener('abort', abort, { once: true });
-      try {
-        await Promise.race([run.toolListSent.promise, aborted.promise]);
-        // The CLI registers the declarations asynchronously after the local stdio tool list is delivered.
-        await delay(150, undefined, { signal });
-        run.toolsReady = true;
-      } catch {
-        run.signal.throwIfAborted();
-        return reject('出借端 Antigravity 的主控 MCP 工具未就绪');
-      } finally {
-        signal.removeEventListener('abort', abort);
-      }
+    // A turn is never started without the project's workspace tools. Already listed: nothing is awaited, so that a cancel sent right
+    // after the prompt cannot overtake it.
+    if (!run.workspaceTools.length || !run.toolsReady && !await toolsListed(run)) {
+      run.signal.throwIfAborted();
+      // Nothing was passed to agy: the turn is sent again as one not accepted.
+      throw run.core ? Object.assign(new Error(UNREADY), { rpcCode: -32603,
+        failure: { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } } }) : run.fail('service_unavailable', UNREADY);
     }
     const prompt = Array.isArray(params.prompt) ? params.prompt.filter(item => item?.type === 'text' || item?.type === 'image') : [];
     return sendPrompt(run, id, run.selected, prompt);
@@ -339,11 +354,35 @@ async function send(run, message) {
   return sendFrame(run.child.stdin, message);
 }
 
-// A named source's tools as the project machine lists them (none given: the workspace's), within one budget of 10 seconds. A
+// The services of agy's configuration that have tools to list: the ones a session is not ready without.
+const required = run => [['workspace', run.workspaceTools], ...run.mcpTools].filter(([, tools]) => tools.length);
+
+// Whether the tools of every service in agy's configuration have been listed to it, within `run.readyMs` (false: not in time).
+async function toolsListed(run) {
+  if (run.toolsReady) return true;
+  // With no tool to list there is nothing to wait for.
+  if (!required(run).length) return run.toolsReady = true;
+  const signal = AbortSignal.any([run.signal, AbortSignal.timeout(run.readyMs)]);
+  const aborted = Promise.withResolvers();
+  const abort = () => aborted.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    await Promise.race([run.toolListSent.promise, aborted.promise]);
+    // The CLI registers the declarations asynchronously after the local stdio tool lists are delivered.
+    await delay(150, undefined, { signal });
+    return run.toolsReady = true;
+  } catch {
+    return false;
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+// A named source's tools as the project machine lists them (none given: the workspace's), within one budget (retryBudget). A
 // failure is logged with its stage and kind; with `again`, one that may pass (not a refusal of the source) is tried again
 // within the budget, waiting longer each time.
 async function discoverTools(server, forward, deadline, again = false) {
-  const signal = AbortSignal.any([deadline, AbortSignal.timeout(10000)]), began = Date.now();
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(retryBudget(10_000))]), began = Date.now();
   for (let tries = 0; ; tries++) {
     try { return await listTools(server, forward, signal); } catch (error) {
       deadline.throwIfAborted();
@@ -355,49 +394,73 @@ async function discoverTools(server, forward, deadline, again = false) {
   }
 }
 
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const failed = (kind, extra) => Object.assign(new Error('主控 MCP 未就绪'), { kind, ...extra });
+
+// The source's whole list or a failure: one that is not an answer, or that goes on past 8 pages or 512 tools, lists nothing.
 async function listTools(server, forward, signal) {
   const headers = {};
   const send = async (method, params, id) => {
     const stage = method === 'tools/list' ? '列表' : '握手';
-    const failed = (kind, extra) => Object.assign(new Error('主控 MCP 未就绪'), { stage, kind, ...extra });
     const body = JSON.stringify({ ...rpc, method, params, id });
     let response;
     try { response = await forward(JSON.stringify({ server, method: 'POST', headers, body }), signal); }
-    catch (error) { throw failed(signal.aborted ? '超时' : '传输失败', { cause: error }); }
+    catch (error) { throw failed(signal.aborted ? '超时' : '传输失败', { stage, cause: error }); }
     if (response.status === 202 && id === undefined) return null;
-    if (response.status !== 200) throw failed(`HTTP ${response.status}`);
+    if (response.status !== 200) throw failed(`HTTP ${response.status}`, { stage });
+    // A session the source starts is carried by every request after it; its answers may come as events.
+    const header = name => Object.entries(response.headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1];
+    const session = header('mcp-session-id');
+    if (typeof session === 'string' && session) headers['mcp-session-id'] = session;
     let answer;
-    try { answer = JSON.parse(response.body); } catch { throw failed('回包无效', { stage: '回包' }); }
+    try {
+      answer = /text\/event-stream/.test(header('content-type'))
+        ? response.body.split('\n').filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5))).find(value => value?.id === id)
+        : JSON.parse(response.body);
+    } catch { throw failed('回包无效', { stage: '回包' }); }
     if (answer?.id !== id) throw failed('回包无效', { stage: '回包' });
     // The project machine refuses a source it does not grant this session with -32601.
-    if (answer.error) throw failed(`JSON-RPC ${answer.error.code}`, { refused: answer.error.code === -32601 });
+    if (answer.error) throw failed(`JSON-RPC ${answer.error.code}`, { stage, refused: answer.error.code === -32601 });
     return answer.result;
   };
   const initialized = await send('initialize', {
     protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'coda-friend', version: '1' },
   }, 1);
+  if (!isObject(initialized) || typeof initialized.protocolVersion !== 'string' || !initialized.protocolVersion)
+    throw failed('回包无效', { stage: '回包' });
   headers['mcp-protocol-version'] = initialized.protocolVersion;
   await send('notifications/initialized', {});
   const names = new Set();
   let cursor;
-  for (let page = 0; page < 8 && names.size < 512; page++) {
+  for (let page = 0; ; page++) {
     const list = await send('tools/list', cursor ? { cursor } : {}, 2 + page);
-    for (const { name } of list.tools ?? []) {
-      if (typeof name === 'string' && /^[a-zA-Z0-9_.-]{1,128}$/.test(name)) names.add(name);
-      if (names.size === 512) break;
+    if (!isObject(list) || !Array.isArray(list.tools)) throw failed('回包无效', { stage: '列表' });
+    for (const tool of list.tools) {
+      // A list with an entry that is no named tool is no answer: it is not taken short of that entry.
+      if (!isObject(tool) || typeof tool.name !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(tool.name)) throw failed('回包无效', { stage: '列表' });
+      const { name } = tool;
+      if (names.has(name)) continue;
+      if (names.size === 512) throw failed('列表超出上限', { stage: '列表' });
+      names.add(name);
     }
     cursor = list.nextCursor;
-    if (!cursor) break;
+    if (cursor === undefined || cursor === null || cursor === '') return [...names];
+    if (typeof cursor !== 'string') throw failed('回包无效', { stage: '列表' });
+    if (page === 7 || names.size === 512) throw failed('列表超出上限', { stage: '列表' });
   }
-  return [...names];
 }
 
-async function loopback(names, tools, forward, ready, catalog) {
+// Serves agy's stdio shims of the workspace (at the root) and of each named source (under its name): a POST is a request of agy to the
+// controller; a PUT is the shim telling the tool names it has written to agy of a `tools/list` page, and whether that page ended the list
+// (friend-mcp.mjs). Those, and not what the controller answered, are the tools listed to agy: the run's tools are listed once every
+// service has had all its tools so delivered and its list so written to its last page.
+async function loopback(run, forward) {
   const path = '/' + randomUUID();
-  const delivered = new Set();
+  // The tool names each service's shim has written to agy, and the services whose last page so written was the end of their list.
+  const delivered = new Map(), finished = new Set();
   const server = createServer(async (request, response) => {
     const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
-    if (request.method !== 'POST' || !(request.url === path || names.includes(name))) return response.writeHead(404).end();
+    if (!['POST', 'PUT'].includes(request.method) || !(request.url === path || run.mcpNames.includes(name))) return response.writeHead(404).end();
     const stop = new AbortController();
     response.once('close', () => stop.abort());
     try {
@@ -409,6 +472,17 @@ async function loopback(names, tools, forward, ready, catalog) {
         parts.push(chunk);
       }
       const body = Buffer.concat(parts).toString('utf8');
+      if (request.method === 'PUT') {
+        const service = name ?? 'workspace', told = JSON.parse(body);
+        const seen = delivered.get(service) ?? new Set();
+        delivered.set(service, seen);
+        for (const tool of told.delivered) seen.add(tool);
+        if (told.done === true) finished.add(service);
+        else if (told.done === false) finished.delete(service);
+        if (required(run).every(([service, tools]) => finished.has(service) && tools.every(tool => delivered.get(service)?.has(tool))))
+          run.toolListSent.resolve();
+        return response.writeHead(204).end();
+      }
       const command = JSON.parse(body);
       const headers = Object.fromEntries(['mcp-session-id', 'mcp-protocol-version']
         .filter(name => typeof request.headers[name] === 'string').map(name => [name, request.headers[name]]));
@@ -417,14 +491,7 @@ async function loopback(names, tools, forward, ready, catalog) {
         throw new Error('主控 MCP 应答不完整');
       const incoming = Object.fromEntries(['content-type', 'mcp-session-id']
         .filter(name => typeof result.headers?.[name] === 'string').map(name => [name, result.headers[name]]));
-      let listed = !name && command.method === 'tools/list' && result.status === 200;
-      if (listed && !catalog) {
-        // The list may arrive over several pages, as plain JSON or as event-stream data lines.
-        for (const line of result.body.startsWith('{') ? [result.body] : result.body.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6)))
-          try { for (const tool of JSON.parse(line).result?.tools ?? []) delivered.add(tool?.name); } catch { /* not a JSON list */ }
-        listed = tools.length > 0 && tools.every(tool => delivered.has(tool));
-      }
-      response.writeHead(result.status, incoming).end(result.body, listed ? ready : undefined);
+      response.writeHead(result.status, incoming).end(result.body);
     } catch { response.writeHead(502).end('主控 MCP 已断开'); }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });

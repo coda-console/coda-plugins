@@ -516,7 +516,8 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   const { process, elements, nodes, values, params, route, next } = await definition();
   assert.equal(process.name, '块'); assert.equal(process.kind, undefined, '不是一种开发流程实现');
   const inputs = Object.fromEntries(values(process).map(v => [v.name, v]));
-  assert.deepEqual(Object.keys(inputs), ['branch', 'base', 'title', 'task', 'sync', 'executor', 'executor2', 'reviewer', 'leadDirectReview']);
+  assert.deepEqual(Object.keys(inputs), ['branch', 'base', 'title', 'task', 'sync', 'executor', 'executor2', 'reviewer', 'leadDirectReview', 'contract']);
+  assert.equal(inputs.contract.default, '');
   for (const name of ['branch', 'base', 'title', 'task']) assert.equal(inputs[name].required, true, name);
   assert.deepEqual([inputs.sync.type, inputs.sync.default], ['boolean', 'false']);
   // 必填且没有默认值：引擎 resolveInputs 对没给、又无默认的 required 输入在启动时报「需要参数 executor」，不再落到发起会话。
@@ -534,6 +535,7 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   assert.deepEqual(values(nodes.decide).map(v => v.name), ['REVIEW', 'BACKUP', 'route']);
   assert.doesNotMatch(workflow, /三轮没过|交用户决定|stuck/);
   assert.deepEqual(elements.filter(e => e.action === 'run-workflows').map(e => [e.id, params(e.id).hook, params(e.id).commit]), [['checks', 'check', '=gate.head']]);
+  for (const [contract, expected] of [[undefined, {}], [null, {}], ['', {}], ['{"approved":{}}', { contract: '{"approved":{}}' }]]) assert.deepEqual(evaluate(params('checks').inputs.slice(1), { inputs: { contract } }).value, expected, String(contract));
   assert.ok(!elements.some(e => ['hold-group', 'tell-session', 'workflow-kinds'].includes(e.action)));
   assert.deepEqual(values(nodes.review).map(v => [v.id, v.name]), [['revise', '退回修改'], ['sync', '让执行者合并需求分支'], ['swap', '换备用执行者重做'], ['land', '合进需求分支'], ['abandon', '放弃']]);
   for (const [value, target] of [['review', 'report'], ['revise', 'revise'], ['swap', 'swap'], ['abandon', 'abandon'], ['land', 'land']]) assert.equal(route('how', { decide: { route: value } }), target);

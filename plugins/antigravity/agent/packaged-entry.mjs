@@ -14,7 +14,7 @@ import { translateInstructions } from './instructions.mjs';
 import { codaMcpDescriptor } from './mcp-policy.mjs';
 import { connectCodaMcp } from './packaged-mcp.mjs';
 import { PREFIX, Probes, probeMark } from './probe.mjs';
-import { cleanFiles, killSealed, launchSealed, layout, prepare, privateDirectory, readLogin, rpc,
+import { cleanFiles, killSealed, launchSealed, layout, prepare, privateDirectory, readLogin, retryBudget, rpc,
   sealedCapabilities, sealedMessages, sendFrame, sendPrompt, supported, turnState } from './sealed-runtime.mjs';
 
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -283,14 +283,16 @@ async function prompt(session, params) {
   const turn = session.turn = { cancel, sent: false };
   try {
     if (!session.toolReady) {
-      const readiness = AbortSignal.any([session.signal, cancel.signal, AbortSignal.timeout(5000)]);
+      const readiness = AbortSignal.any([session.signal, cancel.signal, AbortSignal.timeout(retryBudget(5000))]);
       try {
         await session.mcp.wait(readiness);
         // agy registers MCP declarations asynchronously after the stdio list is delivered.
         await delay(150, undefined, { signal: readiness });
       } catch {
         if (cancel.signal.aborted) return { stopReason: 'cancelled' };
-        throw error('封装会话的 Coda MCP 工具未就绪');
+        // Nothing was passed to agy: the turn is sent again as one not accepted.
+        throw Object.assign(error('封装会话的 Coda MCP 工具未就绪'),
+          { data: { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } } });
       }
       session.toolReady = true;
     }

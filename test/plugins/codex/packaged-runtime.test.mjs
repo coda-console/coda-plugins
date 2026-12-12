@@ -240,7 +240,7 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
     set: (configId, value) => ask('session/set_config_option', { sessionId: h.sessionId, configId, value }),
     // A prompt, whose model requests (ChatGPT's backend is also told of Codex's analytics) all go to `on`, on `model` at `effort`,
     // with the host's tools alone (`tools`), Coda's session instructions and nothing of the host's files.
-    async prompt(phase, { on, model = 'gpt-6.2-sol', effort, count = 1, tools = h.legacy ? LEGACY : SEALED, blocks = [{ type: 'text', text: phase }] }) {
+    async prompt(phase, { on, model = 'gpt-6.3-astra', effort, count = 1, tools = h.legacy ? LEGACY : SEALED, blocks = [{ type: 'text', text: phase }] }) {
       const starts = Object.fromEntries(Object.entries(servers).map(([name, server]) => [name, server.requests.length]));
       assert.equal((await ask('session/prompt', { sessionId: h.sessionId, prompt: blocks })).stopReason, 'end_turn');
       let sent;
@@ -320,9 +320,9 @@ test('a packaged session on a ChatGPT account keeps only the host MCP tools thro
     assert.deepEqual(Object.keys(declared._meta), ['coda']);
     assert.deepEqual(initialized._meta, { steering: { supported: true } });
     const opened = await h.open();
-    assert.equal(option(opened.configOptions, 'model').currentValue, 'gpt-6.2-sol');
+    assert.equal(option(opened.configOptions, 'model').currentValue, 'gpt-6.3-astra');
     const efforts = option(opened.configOptions, 'reasoning_effort');
-    assert.deepEqual(efforts.options.map(each => each.value), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    assert.deepEqual(efforts.options.map(each => each.value), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
     assert.equal(efforts.currentValue, 'low');
     await h.prompt('session/new', { on: 'own', effort: 'low' });
 
@@ -348,7 +348,7 @@ test('a packaged session on a ChatGPT account keeps only the host MCP tools thro
 
     await h.start();
     const loaded = await h.open('session/load');
-    assert.equal(option(loaded.configOptions, 'model').currentValue, 'gpt-6.2-sol');
+    assert.equal(option(loaded.configOptions, 'model').currentValue, 'gpt-6.3-astra');
     await h.set('reasoning_effort', 'high');
     await h.prompt('session/load in another process', { on: 'own', effort: 'high' });
     await h.assertIsolated();
@@ -474,9 +474,9 @@ test('a packaged session on model services sends Codex\'s own models to Codex an
     await h.prompt('model service: second', { on: 'second', model: 'test-second' });
     await h.set('model', 'first/test-first');
     await h.prompt('model service: first', { on: 'first', model: 'test-first' });
-    await h.set('model', 'gpt-6.2-sol');
+    await h.set('model', 'gpt-6.3-astra');
     await h.set('reasoning_effort', 'high');
-    await h.prompt('model: back to gpt-6.2-sol', { on: 'own', effort: 'high' });
+    await h.prompt('model: back to gpt-6.3-astra', { on: 'own', effort: 'high' });
     await h.start();
     await h.open('session/load');
     await h.set('reasoning_effort', 'high');
@@ -497,10 +497,11 @@ test('a packaged session offers the account\'s cached speeds, Ultrafast included
       service_tiers: [tier('priority', 'Fast'), tier('ultrafast', 'Ultrafast')], additional_speed_tiers: ['fast', 'ultrafast'],
       base_instructions: 'HOST-CACHE-MARKER', shell_type: 'shell', supports_search_tool: true, experimental_supported_tools: ['js_repl'] }] }));
     await h.start();
-    const opened = await h.open();
-    assert.deepEqual(option(opened.configOptions, 'service-tier').options.map(each => each.value), ['default', 'priority', 'ultrafast']);
+    await h.open();
+    const options = await h.set('model', 'gpt-6.2-sol');
+    assert.deepEqual(option(options.configOptions, 'service-tier').options.map(each => each.value), ['default', 'priority', 'ultrafast']);
     await h.set('service-tier', 'ultrafast');
-    const [sent] = await h.prompt('service-tier: ultrafast', { on: 'own' });
+    const [sent] = await h.prompt('service-tier: ultrafast', { on: 'own', model: 'gpt-6.2-sol' });
     assert.equal(sent.body.service_tier, 'ultrafast');
     assert.ok(!JSON.stringify(sent.body).includes('HOST-CACHE-MARKER'));
     const [file] = (await readdir(join(h.dir, 'session-tmp', 'codex-packaged'))).filter(name => /^model-catalog-.*\.json$/.test(name));
@@ -757,7 +758,7 @@ test('a session/load that fails leaves the session\'s own instructions to what i
     const [moved] = await h.prompt('moved to a model service after the failed load', { on: 'first', model: 'test-first' });
     const developer = moved.body.input.filter(item => item.role === 'developer').map(item => JSON.stringify(item.content)).join('\n');
     assert.match(developer, /PACKAGED-SYSTEM-PROMPT/);
-    await h.set('model', 'gpt-6.2-sol');
+    await h.set('model', 'gpt-6.3-astra');
     await h.prompt('back on Codex after the failed load', { on: 'own' });
   });
 
@@ -968,7 +969,7 @@ test('with only model services and no Codex login a packaged session opens, load
     assert.ok(option(opened.configOptions, 'model').options.some(group => group.options?.some(each => each.value === 'first/test-first')));
     await h.set('model', 'first/test-first');
     await h.prompt('on the model service, with no Codex login', { on: 'first', model: 'test-first' });
-    await h.set('model', 'gpt-6.2-sol');
+    await h.set('model', 'gpt-6.3-astra');
     const before = h.servers.own.requests.length;
     const refused = await h.reply('session/prompt', { sessionId: h.sessionId, prompt: [{ type: 'text', text: 'on Codex\'s own' }] });
     assert.match(refused.error?.message ?? '', /没能登录 Codex 账号：这台机器没有 Codex 登录/);

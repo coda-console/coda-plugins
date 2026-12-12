@@ -9,6 +9,7 @@ export function report(dir) {
       return {
         pass: add('pass'), fail: add('fail'), unverified: add('unverified'),
         get ok() { return !results.some(item => item.level === level && item.subject === subject && item.status !== 'pass'); },
+        get failed() { return results.some(item => item.level === level && item.subject === subject && item.status === 'fail'); },
       };
     },
     finish(pluginId) {
