@@ -78,6 +78,7 @@ export const markSame = (buckets, names, services, { final = true } = {}) => buc
 const rowOf = bucket => ({ start: bucket.start, agent: bucket.agent, api: serviceKind(bucket.service), asked: bucket.asked ?? null, served: bucket.served ?? null, same: bucket.same ?? null, model: bucket.model ?? null,
   ...Object.fromEntries(FIELDS.map(field => [field, counter(bucket[field])])) });
 const identityKey = row => JSON.stringify([row.api ?? null, row.asked ?? null, row.served ?? null, row.same ?? null, row.model ?? null]);
+const usageKey = row => JSON.stringify([row.agent ?? null, identityKey(row)]);
 /**
  * 本机桶里算作 identity（机主身份：好友网关给的本机作者，没有网关时取本机 `coda/accord@1` 的 `spec.author`；都没有是 null）名下的：
  * `person` 是它，或是空字符串的匿名行；别的身份的行（访客与他人的未签桶）不算。
@@ -90,7 +91,7 @@ export const ownBuckets = (buckets, identity) => buckets.filter(bucket => !bucke
  * 就找同一 Agent、接口种类下只有 `served`、且 `served` 等于这个 `asked` 的行（历史上直连官方的行没有 `asked`），都没有，轮数就留在请求行。
  * 同一轮因此只在一行上算。只在读取端的 Tally 里做一次，范围就是这次聚合的全部行（当次查询窗口）；写签名记录时各行原样保留。返回新的行，空行去掉。
  */
-export function settleTurns(rows) {
+export function settleTurns(rows, onMove) {
   const copies = rows.map(row => ({ ...row })), groups = new Map();
   for (const row of copies) {
     if (row.asked == null) continue;
@@ -105,6 +106,7 @@ export function settleTurns(rows) {
     if (!heaviest) continue;
     for (const row of group) {
       if (row.served != null || total(row) > 0) continue;
+      onMove?.(row, heaviest);
       heaviest.turns += row.turns; heaviest.reportedTurns += row.reportedTurns;
       row.turns = 0; row.reportedTurns = 0;
     }
@@ -479,7 +481,7 @@ export class Tally {
   add(row) {
     add(this.sum, row);
     if (this.bucketOf && !row.archived) { const bucket = this.bucketOf(row.start); this.series.set(bucket, (this.series.get(bucket) ?? 0) + total(row)); }
-    const key = JSON.stringify([row.agent ?? null, identityKey(row)]);
+    const key = usageKey(row);
     if (!this.rows.has(key)) this.rows.set(key, { agent: row.agent ?? null, api: row.api ?? null, asked: row.asked ?? null, served: row.served ?? null, same: row.same ?? null, model: row.model ?? null, ...zero() });
     add(this.rows.get(key), row);
   }
@@ -500,10 +502,10 @@ export class Tally {
     add(agents.get(key), counts);
   }
   get empty() { return FIELDS.every(field => this.sum[field] === 0); }
-  result() {
+  result(onMove) {
     const cells = new Map([...this.cells].map(([key, cell]) => [key, { ...cell }]));
     const agents = new Map([...this.agents].map(([key, cell]) => [key, { ...cell }]));
-    for (const row of settleTurns([...this.rows.values()])) {
+    for (const row of settleTurns([...this.rows.values()], onMove)) {
       const name = modelName(row);
       this.put(cells, name, row.api, row.asked ?? row.model ?? row.served ?? null, row);
       this.putAgent(agents, name, row.agent ?? null, row);
@@ -581,6 +583,41 @@ function archiveSeries(target, rows, from, to, bucketOf) {
   return series;
 }
 
+// 回合沿用 Tally 在整个来源窗口里选定的归属，时间仍取请求发生的桶。
+// 归档是上限，曲线只提供时间分布，不能拿另一个型号、Agent 或 Token 分项补差。
+function distribute(target, rows, moves, from, to, emit) {
+  const curve = target.today;
+  const settled = row => {
+    const dest = moves.get(usageKey(row));
+    return dest ? { ...row, served: dest.served, same: dest.same, model: dest.model, asked: dest.asked } : row;
+  };
+  const days = new Map();
+  for (const raw of rows) {
+    const row = settled(raw);
+    if (!row.archived) { emit(row); continue; }
+    if (!days.has(row.start)) days.set(row.start, new Map());
+    const cells = days.get(row.start), key = usageKey(row);
+    if (cells.has(key)) add(cells.get(key), row);
+    else cells.set(key, { ...row });
+  }
+  for (const [day, cells] of days) {
+    for (const slot of (curve?.slots ?? []).filter(s => day <= s.start && s.start < day + DAY_MS).sort((a, b) => a.start - b.start)) {
+      for (const raw of slot.rows) {
+        const row = settled(raw), left = cells.get(usageKey(row));
+        if (!left) continue;
+        const part = { ...left, start: slot.start };
+        for (const field of FIELDS) {
+          part[field] = Math.min(row[field], left[field]);
+          left[field] -= part[field];
+        }
+        emit(part);
+      }
+    }
+    const start = curve && day <= curve.windowEnd && curve.windowEnd < day + DAY_MS ? Math.min(curve.windowEnd, to - 1) : Math.max(day, from);
+    for (const left of cells.values()) emit({ ...left, start });
+  }
+}
+
 /**
  * 熟人消耗榜。
  * - `selfAuthor` 用最新的 `localBuckets`（可按 `person` 切片），再并上同一作者名下其他 `sourceId`（别的设备）的记录；
@@ -592,10 +629,11 @@ function archiveSeries(target, rows, from, to, bucketOf) {
  * 按总 Token 降序，平局按回合数降序、再按 author 升序。
  * `sources` 是每个 (author, sourceId) 的合计 `{ author, sourceId, local, ...合计与分模型 }`：`local` 是这台自己的本机数据；`todayVersion` 是这个来源当天曲线记录（coda/token-today）的版本，没有这条记录就没有这个字段。
  * `localBuckets` 为 null 表示本机用量没读到：不交出本机来源。多台机器读到同一批记录时，页面按它去重（见 merge.mjs）。
+ * 给了 `onUsage`，按来源结算后逐桶交出目录用量与回执 (author, sourceId, row, app)。
  * 给了 `bucketOf`，每个来源和每个作者的结果多带按时间桶的 Token（Tally 的 `series`），作者的是它名下各来源的合计。
  * 每个作者带 `shared`（本人，或有设备记录：开了设备用量分享）与 `hasReceipts`（持有消费方签的 `coda/resource-usage` 回执）：回执只让人上榜，不算「分享了设备用量」，两者分开记。
  */
-export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], dayRecords = [], todayRecords = [], receipts = [], friends = [], from, to, person, bucketOf }) {
+export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], dayRecords = [], todayRecords = [], receipts = [], friends = [], from, to, person, bucketOf, onUsage }) {
   const known = new Set(friends.map(friend => friend?.author).filter(author => typeof author === 'string' && author));
   if (selfAuthor) known.add(selfAuthor);
   // 本机用量没读到（localBuckets 为 null）时，没有本机数据可以优先：自己发布过的副本照常算，也不交出本机来源。
@@ -642,7 +680,9 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
     const tally = new Tally(bucketOf), rows = remoteRows(target, from, to);
     for (const row of rows) tally.add(row);
     if (bucketOf) tally.addSeries(archiveSeries(target, rows, from, to, bucketOf));
-    const result = tally.result();
+    const moves = onUsage && new Map();
+    const result = tally.result(onUsage && ((row, dest) => moves.set(usageKey(row), dest)));
+    if (onUsage) distribute(target, rows, moves, from, to, row => onUsage(target.author, target.sourceId, row));
     for (const model of result.models) tallies.get(target.author).addModel(model);
     tallies.get(target.author).addSeries(tally.series);
     breakdown.push({ author: target.author, sourceId: target.sourceId, local: false, ...(target.todayVersion === null ? {} : { todayVersion: target.todayVersion }), ...result });
@@ -655,6 +695,7 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
     for (const { read } of group) for (const item of read.items) for (const row of item.rows) {
       if (row.start < from || row.start >= to) continue;
       tally.add(row);
+      onUsage?.(author, null, row, item.app);
       if (!byApp.has(item.app)) byApp.set(item.app, new Tally());
       byApp.get(item.app).add(row);
     }

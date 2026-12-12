@@ -114,3 +114,21 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 .transit-list { margin-top: 8px; gap: 8px; }
 .hint, .lend-hint { margin: 10px 0 0; font-size: .85em; }
 @media (max-width: 420px) { .detail { padding-left: 16px; } }
+
+.crumbs, .tools, .choices, .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.crumbs { margin-bottom: 10px; }
+.crumb, .pill { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 6px 9px; border-radius: 14px; font-size: .9em; overflow-wrap: anywhere; background: var(--coda-fill, rgba(120, 120, 128, .12)); }
+.crumb, .pill[aria-pressed="true"] { color: var(--coda-accent, #0a84ff); background: color-mix(in srgb, var(--coda-accent, #0a84ff) 13%, transparent); }
+.tools { justify-content: space-between; margin: 10px 0; }
+.dims { gap: 4px; }
+.dims .pill { padding-inline: 7px; }
+.chips { margin: 6px 0 2px; }
+.tip-sum { margin-top: 4px; text-align: right; font-weight: 600; }
+.list + .more { margin-top: 10px; }
+.row:has(> .drill) { display: flex; align-items: center; }
+.row > .drill { min-width: 0; gap: 8px; }
+.row > .pin { width: auto; flex: none; font-size: .85em; padding-left: 0; }
+.page > .detail { padding: 0; }
+.page > .detail:empty { display: none; }
+h2 { overflow-wrap: anywhere; }
+h2 .act { flex: none; }

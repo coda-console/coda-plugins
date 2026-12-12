@@ -1,13 +1,11 @@
 // Token 消耗榜页面：目录聚合视图，只读目录里本插件的记录（协议 token-board/usage@1），不给模块发消息，不逐台读。
 // 不带 machine 的 `coda.watch` 把视图里各台的记录都给了：本机用量、这台的状态、镜像来的好友记录；第一次 watch 给完才画第一屏，
 // 之后只在记录变化时重画（合到一帧）。时间窗按看页面这台设备的当地时间，用 rangeWindow 算；每次打开都从「今天」开始。
-// 「我」卡片与好友榜之间的趋势图是 summarize 给的累计 Token（`trend`），用 SVG 画；拖动时只改浮层和竖线，不重画页面。
-// 页面顶上有三榜切换「消耗｜慈善｜乞讨」，默认消耗，三榜共用时间窗：消耗榜是上面这套（带趋势图）；慈善榜（借给别人多少，summarize 的 `charity`）与乞讨榜（从别人那里借了多少，`begging`）
-// 只有「我」卡片与好友榜，来自 coda/token-lending v1 的按型号汇总。借用不再有外层的块：人物展开直接是型号列表，点开型号后借用是型号下的子项（来自 summarize 的 `lending`，
-// 本机有按好友、授权拆开的明细；好友发来的是按型号的汇总，另带直接对端）。借用的格子与 Agent 行对不齐时，不硬扣、不丢，单列「其中已确认借入」。合计不变：借来的轮次本来就记在用的人名下。
+// 消耗榜查询 Cube，慈善与乞讨榜仍按原有借用汇总展开。
 // 好友发来的借用汇总带直接对端（借自谁、借给谁、经手谁）：好友行展开型号后列出，对端是我的写「借自我」，第三方按统一的展示名；已确认的对端照列，没确认出对端的那部分另写「另有 N 对端未确认」，
 // 不伪造对端；版本较旧、预算省略等没有对端明细的，写明原因，不猜。本机已确认方向、对端没确认的借用（格子的好友为空串）写「借入（对端未确认）」，不当作自用，也不记到任何好友名下。
 // 页面没有分享开关（用量默认向好友公开），最下面只写要人处理的提示；金额由各台的价格记录经 mergePrices 合成价格表后交给 summarize 折算。模型名等外来文字只经 textContent / 文本节点渲染，从不拼进 innerHTML。
+import { DIMENSIONS, DRILL_ORDER, dimensionLabel, queryCube, removeFilter, sliceFacts, totals } from '../lib/cube.mjs';
 import { summarize } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
 import { cleanText, rangeWindow } from '../lib/usage.mjs';
@@ -27,7 +25,7 @@ const UNFINISHED = { needs_cert: '等代签证书续签', queued: '已排队，�
 let range = 'today';
 let ready = false, queued = false, loadError = null;
 let states = [], showAll = false, openError = null, prices = {}, highlight = null;
-let board = 'usage', lending = null, begging = null, friendTitles = new Map();   // 当前榜单；这个时间窗的借用（lib/lending.mjs 的 summarizeLending）、乞讨榜与好友的展示名   // highlight：点中的榜单行的线（行的作者；没有榜单行时的本机线是 ME）
+let board = 'usage', lending = null, begging = null, friendTitles = new Map();   // 当前榜单；这个时间窗的借用（lib/lending.mjs 的 summarizeLending）、乞讨榜与好友的展示名
 const records = new Map();   // `<持有方>\n<记录 ID>` → 目录条目
 const expanded = new Set();   // 展开键都带榜单名：切榜互不串
 
@@ -71,13 +69,13 @@ const clock = at => { const d = new Date(at); return `${pad(d.getHours())}:${pad
 function changed() {
   if (!ready || queued) return;
   queued = true;
-  (globalThis.requestAnimationFrame ?? queueMicrotask)(() => { queued = false; render(); });
+  (globalThis.requestAnimationFrame ?? queueMicrotask)(() => { queued = false; refresh(); });
 }
 Promise.resolve(coda.watch(KIND, ({ type, entry }) => {
   const key = `${entry.owner}\n${entry.id}`;
   if (type === 'DELETED') records.delete(key); else records.set(key, entry);
   changed();
-})).catch(error => { loadError = error?.message ?? String(error); }).then(() => { ready = true; render(); });
+})).catch(error => { loadError = error?.message ?? String(error); }).then(() => { ready = true; refresh(); });
 // 昵称的统一样式（曜金、铂银、寒霜尾号）异步接入，到了就重画一次；旧版客户端没有这个模块时照旧显示普通文字。
 loadAccordName(changed);
 // 跨过午夜后「今天」要跟着变：按当前时刻重算窗口，不读任何东西。
@@ -88,14 +86,15 @@ try { coda.header({ text: null, segments: { items: RANGES, selected: range } })?
 coda.on?.('header', ({ id }) => {
   if (!RANGES.some(r => r.id === id)) return;
   range = id; showAll = false;
-  render();
+  if (ready) refresh();
 });
-// ——— 画面 ———
-function render() {
+// 仅在目录、时钟或时间窗变化时重新聚合。切换维度和高亮复用本次快照。
+let summary;
+function refresh() {
   const { from, to } = rangeWindow(range, Date.now());
   const all = [...records.values()];
   prices = mergePrices(all.filter(entry => entry.spec?.record === 'prices').map(entry => entry.spec));
-  const summary = summarize(all, { from, to, prices, range });
+  summary = summarize(all, { from, to, prices, range });
   states = summary.states;
   lending = summary.lending;
   begging = summary.begging;
@@ -103,12 +102,12 @@ function render() {
   friendTitles = summary.titles;
   selves = summary.selves;
   allLocal = new Set(summary.board.entries.filter(entry => entry.self && entry.allLocal).map(entry => entry.author));
+  render();
+}
+
+function render() {
   const machines = summary.mine.machines;
-  let sections;
-  if (board === 'usage') {
-    const lines = trendLines(summary);
-    sections = [mine(summary.mine), lines.length ? trendCard(summary.trend, lines) : null, leaderboard(summary.board, new Map(lines.map(line => [line.id, line.color])))];
-  } else sections = [lendMine(summary[board].mine, machines), lendBoard(summary[board])];
+  const sections = board === 'usage' ? exploration(summary) : [lendMine(summary[board].mine, machines), lendBoard(summary[board])];
   root.replaceChildren(h('div', { class: 'page' }, [boardSwitch(), ...sections, bottom()]));
 }
 
@@ -118,57 +117,181 @@ const boardSwitch = () => h('div', { class: 'seg', role: 'group', 'aria-label': 
   onclick: () => { if (id === board) return; board = id; showAll = false; highlight = null; render(); } }, label)));
 
 const mineTitle = (machines, text = '我') => h('h2', {}, machines.length ? `${text} · ${machines.join('、')}` : text);
-function mine(total) {
-  // 没有用量的窗口里也可能有已确认借入的型号（借用与消耗跨时段错位）：提示照旧，下面仍给它们的入口，合计不变。
-  const body = !total.totalTokens && !total.turns ? [h('p', { class: 'empty' }, `${rangeLabel()}没有用量`), modelList([], 0, 'local', Infinity)] : h('div', { class: 'card' },
-    h('div', { class: 'big num' }, tokens(total.totalTokens), h('small', {}, 'Token')),
-    h('div', { class: 'sub' }, `${approx(total.cost)} 按 API 价 · ${count(total.turns)} 个回合`),
-    stack(total),
-    legend(total),
-    modelList(total.models, total.totalTokens, 'local', showAll ? Infinity : TOP_MODELS),
-    unpriced(total));
-  return h('section', {}, mineTitle(total.machines), body, lending?.incomplete ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
+let filters = [], groupBy = 'person', mode = 'cum', metric = 'tokens', pinned = [], initialized = false;
+const modes = { cum: '累计', inc: '新增' }, metrics = { tokens: 'Token', cost: '$', turns: '回合' };
+const format = v => metric === 'cost' ? money(v) : metric === 'turns' ? count(v) : tokens(v);
+const choice = (text, active, onclick) => h('button', { class: 'pill', 'aria-pressed': String(active), onclick }, text);
+const controls = (options, selected, change) => h('div', { class: 'choices' }, Object.entries(options).map(([key, label]) =>
+  choice(label, key === selected, () => { change(key); render(); })));
+const labelOf = (dim, key, label) => dim === 'model' ? modelLabel(key) : shown(label);
+
+function navigate(nextFilters, nextGroup) {
+  filters = nextFilters; groupBy = nextGroup;
+  showAll = false; highlight = null; pinned = [];
+  render();
+}
+function light(key) {
+  highlight = highlight === key ? null : key;
+  render();
 }
 
-// ——— 趋势图 ———
-const ME = 'me';
-const PALETTE = [['orange', '#ff9500'], ['green', '#34c759'], ['pink', '#ff2d55'], ['purple', '#bf5af2'], ['teal', '#30b0c7']];
-const MAX_LINES = 8;   // 榜单前 8 位和自己的行
-const cssColor = ([name, fallback]) => `var(--coda-${name}, ${fallback})`;
-const dot = color => { const node = h('i', { class: 'dot' }); node.style.background = color; return node; };
-// 画哪几条线（`author` 只在名字是 Accord 昵称时给，单一本人的「我」没有）：每个榜单行一条（取这一行自己的线），榜单没有行时只有「我」的本机合计；自己的行用强调色，好友行按榜单顺序从色板里轮着取，
-// 只画榜单前 8 位和自己的行；所有人都没有用量就一条也不画。
-function trendLines({ board, trend }) {
-  if (!trend.lines.some(line => line.cumulative.at(-1) > 0)) return [];
-  const rows = new Map(board.entries.map(entry => [entry.author, entry])), selves = trend.lines.filter(line => line.self).length;
-  let taken = 0;
-  return trend.lines.flatMap(line => {
-    const row = rows.get(line.author), id = line.author ?? ME;
-    if (line.self) return [{ id, author: selves > 1 ? line.author : null, self: true, name: selves > 1 ? row.displayId : '我', color: cssColor(['accent', '#0a84ff']), cumulative: line.cumulative }];
-    return row.rank <= MAX_LINES ? [{ id, author: line.author, self: false, name: row.displayId, color: cssColor(PALETTE[taken++ % PALETTE.length]), cumulative: line.cumulative }] : [];
+function exploration({ cube, board: ranking, mine }) {
+  const members = [...cube.members], own = members.filter(([, m]) => m.self);
+  if (!initialized && members.length) {
+    initialized = true;
+    if (members.length === 1 && own.length) {
+      filters = [{ dim: 'person', value: own[0][0] }];
+      groupBy = 'model';
+    }
+  }
+  // 窗口或目录变化后逐个验证胶囊组合，保留有数据的前缀及仍能匹配的后续条件。
+  const valid = [];
+  for (const filter of filters) {
+    if (filter.dim === 'person' && !valid.length ? cube.members.has(filter.value) : sliceFacts(cube, [...valid, filter]).length) valid.push(filter);
+  }
+  filters = valid;
+  const q = queryCube(cube, { filters, groupBy, metric, pinned, topN: TOP_MODELS });
+  groupBy = q.effGroupBy;
+  pinned = pinned.filter(key => q.rows.some(r => r.key === key));
+  if (!q.series.some(r => r.key === highlight)) highlight = null;
+  const selected = dim => filters.find(f => f.dim === dim)?.value;
+  const person = selected('person'), model = selected('model');
+  const member = cube.members.get(person);
+  const personData = person === 'me' ? mine : ranking.entries.find(e => e.author === person);
+  const total = q.summary, empty = !total.totalTokens && !total.turns;
+  const title = ({ dim, value }) => dim === 'person' && member.self && own.length === 1 ? '我' : labelOf(dim, value, dimensionLabel(cube, dim, value));
+  const crumbs = h('div', { class: 'crumbs' }, '全部', filters.map(f => h('button', { class: 'crumb', onclick: () => {
+    const next = removeFilter(cube, filters, f.dim, groupBy);
+    navigate(next.filters, next.groupBy);
+  } }, `› ${DIMENSIONS[f.dim].label}: ${title(f)} ×`)), h('span', { class: 'spacer' }), h('button', { class: 'act', onclick: () => navigate([], 'person') }, '重置'));
+  const myKey = states.find(state => state.owner === coda.machine?.id)?.author ?? own[0]?.[0];
+  const shortcut = !filters.length && myKey ? h('button', { class: 'act', onclick: () => navigate([{ dim: 'person', value: myKey }], 'model') }, '我的模型 ›') : null;
+  const sub = [metric !== 'tokens' && `${tokens(total.totalTokens)} Token`, metric !== 'cost' && `${approx(total.cost)} 按 API 价`, metric !== 'turns' && `${count(total.turns)} 个回合`].filter(Boolean);
+  const card = h('section', {}, crumbs, empty ? h('p', { class: 'empty' }, `${rangeLabel()}没有用量`) : h('div', { class: 'card' },
+    h('h2', {}, filters.map(title).join(' › ') || '全部', shortcut),
+    h('div', { class: 'big num' }, metric === 'cost' ? worthOf(total) : format(metric === 'tokens' ? total.totalTokens : total.turns),
+      h('small', {}, metric === 'cost' ? 'API 估价' : metrics[metric])),
+    h('div', { class: 'sub' }, sub.join(' · ')), stack(total), legend(total), unpriced(total)),
+    lending.incomplete ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
+  const dimensions = h('div', { class: 'choices dims' }, DRILL_ORDER.filter(dim => q.availableDims[dim]).map(dim =>
+    choice('按' + DIMENSIONS[dim].label, dim === groupBy, () => navigate(filters, dim))));
+  let colorIndex = 0, usedAccent = false;
+  const lines = q.series.map(row => {
+    const me = row.self && own.length === 1;
+    const accent = row.self && !usedAccent;
+    if (accent) usedAccent = true;
+    const color = row.dashed ? cssColor(['tertiary', '#8e8e93']) : accent ? cssColor(['accent', '#0a84ff']) : seriesColor(colorIndex++);
+    const name = row.dashed ? `其他（${row.otherCount}）` : me ? '我' : labelOf(groupBy, row.key, row.label);
+    return { ...row, name, color, author: me ? null : row.author };
   });
+  const plot = empty ? null : h('section', {}, h('h2', {}, rangeLabel() + modes[mode]), h('div', { class: 'card trend' }, dimensions,
+    h('div', { class: 'tools' }, controls(modes, mode, key => mode = key), controls(metrics, metric, key => metric = key)),
+    q.metricUnsupported ? h('p', { class: 'empty' }, '回合不支持按 Token 构成拆分') : trendPlot(q.starts, lines),
+    !q.metricUnsupported && h('div', { class: 'chips' }, lines.map(line => choice([dot(line.color), line.name], highlight === line.key, () => light(line.key))))));
+
+  const detail = usageDetail(cube, mine, personData, person, model);
+  const local = !filters.length && groupBy === 'person' && (mine.models.length || borrowedOnly(mine.models, 'local').length)
+    ? h('section', {}, mineTitle(mine.machines.map(shown), '本机明细'), modelList(mine.models, mine.totalTokens, 'local', showAll ? Infinity : TOP_MODELS)) : null;
+  const noPeers = !ranking.friends && !ranking.entries.some(e => !e.self || e.apps?.length);
+  const list = q.rows.length || ranking.unshared ? usageList(q, lines, ranking, noPeers) : null;
+  return [card, plot, list, detail, local, noPeers ? noFriends('好友榜') : null];
 }
+
+function usageList(q, lines, ranking, noPeers) {
+  const colors = new Map(lines.map(l => [l.key, l.color]));
+  const models = groupBy === 'model', people = groupBy === 'person';
+  const limited = models && q.rows.length > TOP_MODELS;
+  const rows = limited && !showAll ? q.rows.slice(0, TOP_MODELS) : q.rows;
+  return h('section', {}, h('h2', {}, people && !noPeers ? '好友榜' : DIMENSIONS[groupBy].label, people && !noPeers ? addButton() : null),
+    h('div', { class: 'list' }, rows.map((row, i) => {
+      const color = colors.get(row.key) ?? colors.get('__other__');
+      const drill = () => navigate([...filters, { dim: groupBy, value: row.key }], row.nextDim);
+      const pin = models && i >= TOP_MODELS ? h('button', { class: 'pin act', onclick: event => {
+        event.stopPropagation?.();
+        pinned = pinned.includes(row.key) ? pinned.filter(k => k !== row.key) : [...pinned, row.key];
+        render();
+      } }, pinned.includes(row.key) ? '移回其他' : '拉进曲线') : null;
+      const label = people ? accordName({ author: row.author, title: row.label }) : labelOf(groupBy, row.key, row.label);
+      const note = !q.canDrill ? (metric === 'tokens' ? worthOf(row) : tokens(row.totalTokens) + ' Token')
+        : metric === 'tokens' ? rowNote(row) : `${tokens(row.totalTokens)} Token · ${metric === 'cost' ? count(row.turns) + ' 回合' : worthOf(row)}`;
+      return h('div', { class: row.self ? 'row me' : 'row' },
+        h('button', { class: 'drill', disabled: q.metricUnsupported, onclick: q.canDrill ? drill : () => light(row.key) },
+          people && h('span', { class: 'rank num' }, String(i + 1)), !q.metricUnsupported && dot(color),
+          h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, label), row.self && row.author ? h('span', { class: 'tag' }, '我') : null),
+            !q.metricUnsupported && h('span', { class: 's num' }, note)),
+          h('span', { class: 'amt num' }, q.metricUnsupported ? '—' : format(row.val)), q.canDrill && h('span', { class: 'chev', 'aria-hidden': 'true' })), pin);
+    })),
+    limited ? h('button', { class: 'more', onclick: () => { showAll = !showAll; render(); } }, showAll ? '收起' : `展开全部 ${q.rows.length} 个型号`) : null,
+    people && ranking.unshared ? h('p', { class: 'empty small' }, `还有 ${ranking.unshared} 位好友暂无同步数据`) : null);
+}
+
+function usageDetail(cube, mine, data, person, model) {
+  if (!data && !model) return null;
+  const scope = data?.author ?? 'local';
+  let detail;
+  if (model) {
+    if (data) {
+      const m = data.models.find(m => m.model === model);
+      const machines = data.allLocal && selves.size === 1 ? mine.models.find(m => m.model === model)?.machines : m.machines;
+      detail = modelDetail({ ...m, machines }, data.totalTokens, scope);
+    } else {
+      // 跨成员时只列切片内的请求来源，借用格子不能跨人扣减。
+      const facts = sliceFacts(cube, filters);
+      const items = [...Map.groupBy(facts, f => JSON.stringify([f.asked, f.api])).values()].map(group => {
+        const { asked, api } = group[0];
+        return { asked, api, ...totals(cube, group) };
+      });
+      detail = modelDetail({ model, items, ...totals(cube, facts) }, 0, null);
+    }
+  } else if (groupBy !== 'model' && data.models.length === 1) detail = modelList(data.models, data.totalTokens, scope, Infinity);
+  else {
+    const extra = borrowedOnly(data.models, scope);
+    if (extra.length) detail = h('ul', { class: 'models' }, extra.map(name => borrowedOnlyRow(name, scope)));
+  }
+  return h('div', { class: 'detail' }, model && h('h2', {}, modelLabel(model), h('span', {}, data ? '该成员的完整型号统计' : '请求明细')), detail,
+    data && appSection(data.apps, scope), data && person !== 'me' && !data.self && (begging.entries.find(e => e.author === person)?.incomplete || lending.incomplete) ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
+}
+
+const PALETTE = [['orange', '#ff9500'], ['green', '#34c759'], ['pink', '#ff2d55'], ['purple', '#bf5af2'], ['teal', '#30b0c7']];
+const cssColor = ([name, fallback]) => `var(--coda-${name}, ${fallback})`;
+const seriesColor = i => PALETTE[i] ? cssColor(PALETTE[i]) : `hsl(${(i * 137.5) % 360} 62% 49%)`;
+const dot = color => { const node = h('i', { class: 'dot' }); node.style.background = color; return node; };
 // y 轴刻度：3 到 5 条网格（含 0），步长取 1、2、2.5、5 乘 10 的幂。
 function niceTicks(max) {
-  const raw = Math.max(max, 4) / 4, pow = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 2.5, 5, 10].map(k => k * pow).find(v => v >= raw);
-  return Array.from({ length: Math.ceil(Math.max(max, 4) / step) + 1 }, (_, i) => i * step);
+  const limit = metric === 'cost' ? max || 1 : Math.max(max, 4);
+  const raw = limit / 4, pow = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 2.5, 5, 10].map(k => k * pow).find(v => v >= raw);
+  return Array.from({ length: Math.ceil(limit / step) + 1 }, (_, i) => i * step);
 }
 const monthDay = at => { const d = new Date(at); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const W = 360, H = 200, LEFT = 40, RIGHT = 14, TOP = 10, BOTTOM = 24;
-function trendCard({ starts }, lines) {
+function trendPlot(starts, lines) {
   const today = range === 'today', last = starts.length - 1;
   // 今天的横轴是当地零点到当地次日零点（夏令时切换日是 23 或 25 小时）；折线、游标、钟点刻度都按它算位置。
   const first = new Date(starts[0]), clockAt = hour => new Date(first.getFullYear(), first.getMonth(), first.getDate(), hour).getTime(), span = clockAt(24) - starts[0];
   const frac = starts.map((start, i) => (today ? (start - starts[0]) / span : i / last));   // 每个桶在横轴上的位置（0～1）
-  const ticks = niceTicks(Math.max(...lines.map(line => line.cumulative.at(-1))));
+  const bases = starts.map(() => 0);
+  const ticks = niceTicks(Math.max(...(mode === 'cum' ? lines.map(line => line.cum.at(-1)) : starts.map((_, i) => lines.reduce((sum, l) => sum + l.inc[i], 0)))));
   const x = f => LEFT + f * (W - LEFT - RIGHT), y = v => TOP + (1 - v / ticks.at(-1)) * (H - TOP - BOTTOM);
   const labels = today ? [0, 6, 12, 18, 24].map(hour => [(clockAt(hour) - starts[0]) / span, String(hour)]) : [[0, monthDay(starts[0])], [frac[last >> 1], monthDay(starts[last >> 1])], [1, '今天']];
-  const lit = lines.some(line => line.id === highlight);
-  const drawn = [...lines.filter(line => !line.self), ...lines.filter(line => line.self)].map(line => {   // 自己的线最后画，在最上层
-    const isMe = line.self, path = s('polyline', { points: line.cumulative.map((v, i) => `${x(frac[i]).toFixed(1)},${y(v).toFixed(1)}`).join(' '), fill: 'none', 'stroke-width': isMe ? 2.5 : 1.8, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
-    const end = s('circle', { cx: x(frac[last]).toFixed(1), cy: y(line.cumulative[last]).toFixed(1), r: isMe ? 3.5 : 3 });
+  const order = mode === 'cum' ? [...lines.filter(l => !l.self), ...lines.filter(l => l.self)]
+    : [...lines.filter(l => l.key === highlight), ...lines.filter(l => l.key !== highlight)];
+  const drawn = order.map(line => {
+    const attrs = { class: 'line', opacity: highlight !== null && line.key !== highlight ? 0.18 : undefined };
+    if (mode === 'inc') {
+      const width = Math.min(20, (W - LEFT - RIGHT) * (frac[1] ?? 1) * 0.8);
+      return s('g', attrs, line.inc.map((v, i) => {
+        const bottom = y(bases[i]);
+        bases[i] += v;
+        const top = y(bases[i]);
+        const bar = s('rect', { x: x(frac[i]) - width / 2, width, y: top, height: bottom - top });
+        bar.style.fill = line.color;
+        return bar;
+      }));
+    }
+    const isMe = line.self, path = s('polyline', { points: line.cum.map((v, i) => `${x(frac[i]).toFixed(1)},${y(v).toFixed(1)}`).join(' '), fill: 'none', 'stroke-dasharray': line.dashed ? '5 4' : undefined, 'stroke-width': isMe ? 2.5 : 1.8, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+    const end = s('circle', { cx: x(frac[last]).toFixed(1), cy: y(line.cum[last]).toFixed(1), r: isMe ? 3.5 : 3 });
     path.style.stroke = line.color; end.style.fill = line.color;
-    return s('g', { class: 'line', opacity: lit && line.id !== highlight ? 0.18 : undefined }, path, end);
+    return s('g', attrs, path, end);
   });
   const cursor = s('line', { class: 'cursor', y1: TOP, y2: H - BOTTOM }), tip = h('div', { class: 'tip' });
   cursor.style.display = 'none'; tip.style.display = 'none';
@@ -179,22 +302,23 @@ function trendCard({ starts }, lines) {
     const i = frac.reduce((best, f, j) => (Math.abs(f - at) < Math.abs(frac[best] - at) ? j : best), 0);
     cursor.setAttribute('x1', x(frac[i]).toFixed(1)); cursor.setAttribute('x2', x(frac[i]).toFixed(1)); cursor.style.display = '';
     tip.replaceChildren(h('div', { class: 'tip-time secondary num' }, today ? clock(starts[i]) : monthDay(starts[i])),
-      ...lines.map(line => [line, line.cumulative[i]]).sort((a, b) => b[1] - a[1]).map(([line, v]) => h('div', { class: 'tip-row' }, dot(line.color), h('span', { class: 'truncate' }, accordName({ author: line.author, title: line.name })), h('b', { class: 'num' }, tokens(v)))));
+      ...lines.map(line => [line, line[mode][i]]).sort((a, b) => b[1] - a[1]).map(([line, v]) => h('div', { class: 'tip-row' }, dot(line.color), h('span', { class: 'truncate' }, accordName({ author: line.author, title: line.name })), h('b', { class: 'num' }, format(v)))),
+      h('div', { class: 'tip-sum num' }, '小计 ', format(lines.reduce((sum, l) => sum + l[mode][i], 0))));
     tip.style.left = `${(x(frac[i]) / W) * 100}%`; tip.style.transform = at > 0.5 ? 'translateX(calc(-100% - 8px))' : 'translateX(8px)'; tip.style.display = '';
   };
-  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', role: 'img', 'aria-label': `${rangeLabel()}累计 Token`, onpointerdown: show, onpointermove: show, onpointerup: hide, onpointercancel: hide, onpointerleave: hide },
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', role: 'img', 'aria-label': `${rangeLabel()}${modes[mode]} ${metrics[metric]}`, onpointerdown: show, onpointermove: show, onpointerup: hide, onpointercancel: hide, onpointerleave: hide },
     ticks.map(v => s('line', { class: 'grid', x1: LEFT, x2: W - RIGHT, y1: y(v).toFixed(1), y2: y(v).toFixed(1) })),
-    ticks.map(v => s('text', { class: 'ylabel', x: LEFT - 6, y: (y(v) + 3.5).toFixed(1), 'text-anchor': 'end' }, tokens(v))),
+    ticks.map(v => s('text', { class: 'ylabel', x: LEFT - 6, y: (y(v) + 3.5).toFixed(1), 'text-anchor': 'end' }, metric === 'cost' ? Number(v.toPrecision(3)).toString() : tokens(v))),
     labels.map(([f, text], i) => s('text', { class: 'xlabel', x: x(f).toFixed(1), y: H - 6, 'text-anchor': i === 0 ? 'start' : i === labels.length - 1 ? 'end' : 'middle' }, text)),
     drawn, cursor);
   svg.style.touchAction = 'pan-y';   // 竖着滑仍然滚动页面，横着拖才是看数
-  return h('section', {}, h('h2', {}, `${rangeLabel()}累计`), h('div', { class: 'card trend' }, h('div', { class: 'plot' }, svg, tip)));
+  return h('div', { class: 'plot' }, svg, tip);
 }
 
 // 查不到价的型号没算进金额：写出 Token 数和最多两个型号名。
 function unpriced(total) {
   if (!total.unpricedTokens) return null;
-  const names = total.models.filter(m => m.unpricedTokens > 0).map(m => modelLabel(m.model));
+  const names = total.unpricedModels?.map(modelLabel) ?? total.models.filter(m => m.unpricedTokens > 0).map(m => modelLabel(m.model));
   return h('div', { class: 'unpriced' }, `另有 ${tokens(total.unpricedTokens)} 的型号查不到公开价格，没算进金额（${names.slice(0, 2).join('、')}${names.length > 2 ? '…' : ''}）`);
 }
 
@@ -250,7 +374,7 @@ function modelDetail(m, total, scope) {
   return h('div', { class: 'mdetail' },
     fullModel(m.model),
     h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
-    ...borrowParts(m, agents, scope, priced),
+    ...(scope ? borrowParts(m, agents, scope, priced) : []),
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
     hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [name === UNKNOWN_MODEL ? UNKNOWN_LABEL : shown(name), item.api ? (item.api !== name ? shown(item.api) : null) : direct ? '直连' : null, item]; }), priced) : null);
 }
@@ -273,7 +397,7 @@ function borrowedOnlyRow(name, scope) {
     open ? h('div', { class: 'mdetail' }, fullModel(name), ...borrowParts({ model: name }, [], scope, hasPrice(name))) : null);
 }
 function modelList(all, total, scope, limit) {
-  const models = board === 'usage' ? (all ?? []) : visibleModels(all), extra = borrowedOnly(models, scope);
+  const models = visibleModels(all), extra = borrowedOnly(models, scope);
   if (!models.length && !extra.length) return null;
   const rows = models.slice(0, limit).map(m => {
     const fill = h('span', {}), key = JSON.stringify([board, scope, 'model', m.model]), open = expanded.has(key);
@@ -436,13 +560,6 @@ const addButton = () => h('button', { class: 'act', onclick: addFriend }, '添�
 
 const NO_FRIENDS = '还没有好友。加了好友就能在这里比一比。';
 const noFriends = title => h('section', {}, h('h2', {}, title), h('p', { class: 'empty' }, NO_FRIENDS), h('div', { class: 'empty-act' }, addButton()));
-function leaderboard({ friends, entries, unshared }, colors) {
-  if (!friends && !entries.some(one => !one.self || one.apps?.length)) return noFriends('好友榜');   // 零好友但已有签认访客上榜、或本人行带着已签回执的应用明细（零好友访客自己看自己）时照常画榜，留着展开入口
-  return h('section', {},
-    h('h2', {}, '好友榜', addButton()),
-    h('div', { class: 'list' }, entries.map(e => entry(e, colors.get(e.author)))),
-    unshared ? h('p', { class: 'empty small' }, `还有 ${unshared} 位好友暂无同步数据`) : null);
-}
 // 慈善榜与乞讨榜的好友榜：0 Token 的好友照常在榜；只同步了消耗、没有借用汇总的（版本较旧或收回了借用权限）与什么都没同步的各写一行。
 function lendBoard({ friends, entries, unshared, legacy }) {
   const title = board === 'charity' ? '慈善榜' : '乞讨榜';
@@ -472,22 +589,16 @@ function appSection(apps, author) {
   })));
 }
 
-// 点一行：展开或收起明细（直接是型号列表，借用是型号下的子项）。消耗榜同时突出这个人的线（再点一次取消）；颜色是图上这条线的颜色，不在图上的没有。
-// 慈善榜的好友行若有经手转借，展开后先是同「我」卡片的那一块折叠的「另经手转借」。
-// 慈善、乞讨榜的好友有 incomplete（TA 的借用记录没读全）时，展开后写一句。
-// 消耗榜的好友行：TA 分享的借入汇总或本机的借用明细没读全时，展开后也写一句简短的提示（「我」卡片同理）。
-function entry(e, color) {
-  const key = `${board}|${e.author}`, open = expanded.has(key), id = e.author;
+// 慈善、乞讨榜的好友行展开型号及经手转借。
+function entry(e) {
+  const key = `${board}|${e.author}`, open = expanded.has(key);
   return h('div', { class: e.self ? 'row me' : 'row' },
-    h('button', { 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); if (board === 'usage') highlight = highlight === id ? null : id; render(); } },
+    h('button', { 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
       h('span', { class: 'rank num' }, String(e.rank)),
-      color ? dot(color) : null,
       h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, accordName({ author: e.author, title: e.displayId })), e.self ? h('span', { class: 'tag' }, '我') : null), h('span', { class: 's num' }, rowNote(e))),
       h('span', { class: 'amt num' }, tokens(e.totalTokens))),
     open ? h('div', { class: 'detail' }, board === 'charity' && !e.self ? transitBlock(e.transit, e.author) : null, modelList(e.models, e.totalTokens, e.author, Infinity) ?? h('p', { class: 'empty' }, '没有模型明细'),
-      board === 'usage' ? appSection(e.apps, e.author) : null,
-      board !== 'usage' && e.incomplete ? h('p', { class: 'hint warn' }, '这位好友的借用记录没读全，数字可能偏少。') : null,
-      board === 'usage' && !e.self && (begging?.entries.find(one => one.author === e.author)?.incomplete || lending?.incomplete) ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null) : null);
+      e.incomplete ? h('p', { class: 'hint warn' }, '这位好友的借用记录没读全，数字可能偏少。') : null) : null);
 }
 
 // 页面最下面只写要人处理的提示（读不到记录、打不开好友页、证书过期、同步出错），没有就什么都不画；
