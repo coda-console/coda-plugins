@@ -270,11 +270,13 @@ function pendingUninstall(t, receipt) {
   if (receipt.bundleId) t.bundleId = text(receipt.bundleId, /^[\w-]+(?:\.[\w-]+)+$/);
 }
 
-async function reclaim(file, ledger, acquireDeviceLock) {
+async function reclaim(file, ledger, { acquireDeviceLock, retryPending = true } = {}) {
   ledger.closing = true;
   save(file, ledger);
   for (const t of instances(ledger)) {
     if (closed.has(t.state) || t.state === 'prepared') continue;
+    // 安装失败的收尾可能紧接着 up 回滚或换轮清理。只跳过 down 已确认的待卸载，未尝试的仍须回收。
+    if (!retryPending && t.lastReclaim?.status === 'pending_uninstall') continue;
     try {
       const run = () => invoke(t, 'down');
       const r = acquireDeviceLock && t.deviceGroup ? await acquireDeviceLock(t.deviceGroup, run) : await run();
@@ -306,8 +308,8 @@ function round(ref, work, ifPresent = false) {
   });
 }
 
-export function down(ref, { ifPresent } = {}) {
-  return round(ref, reclaim, ifPresent);
+export function down(ref, { ifPresent, retryPending } = {}) {
+  return round(ref, (file, ledger) => reclaim(file, ledger, { retryPending }), ifPresent);
 }
 
 // 清单读坏时 CLI 只能返回登记键，Mac 用 slug，iOS 用 UDID__slug。
@@ -380,7 +382,7 @@ export async function sweep({ checkRunState = hostState, acquireDeviceLock } = {
       await locked(file, async ledger => {
         if (!ledger) return;
         if (!ledger.closing && !['succeeded', 'failed', 'cancelled'].includes(await checkRunState(ledger.ownerRunId))) return;
-        const { complete } = await reclaim(file, ledger, acquireDeviceLock);
+        const { complete } = await reclaim(file, ledger, { acquireDeviceLock });
         results.push({ roundId: ledger.roundId, complete });
       });
     } catch { results.push({ file: name, skipped: true }); }

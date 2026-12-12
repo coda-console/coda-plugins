@@ -108,10 +108,10 @@ console.log(found);`);
     GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '跨仓需求', PR_QUERY };
   writeFileSync(join(root, 'calls'), '');
   // 照流程定义接线：sign-record 的 MEMBER 来自 sign-next，hook-done 的 MEMBER、HOOK 来自 hook-next 最近一次的输出；
-  // 记录验收意见的 CARD 来自 device-card，回收结果的 ATTEMPT 来自 lane-next。
+  // 记录验收意见的 CARD 来自 device-card。
   const carried = {};
   const wired = action => ({ 'sign-record': { MEMBER: carried['sign-next']?.member }, 'hook-done': { MEMBER: carried['hook-next']?.member, HOOK: carried['hook-next']?.hook },
-    device: { CARD: carried['device-card']?.index }, 'lane-done': { ATTEMPT: carried['lane-next']?.attempt }, 'lane-error': { ATTEMPT: carried['lane-next']?.attempt } })[action] ?? {};
+    device: { CARD: carried['device-card']?.index } })[action] ?? {};
   const run = (action, extra = {}, expected = 0) => {
     write();
     writeFileSync(env.GITHUB_OUTPUT, '');

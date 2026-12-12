@@ -285,6 +285,8 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
 
 流程先在持有机台账预分配实例 ID，再核对回执中的客户端或后端提交与冻结的 40 位 PR 提交。人工卡展示设备、应用名、首屏、操作和出口状态，答复按轮次绑定。计划或提交变化、安装失败、「已修改」「不行」、合并前检查或 GitHub 检查失败、冲突、暂不合并、取消都会定向回收。确认合并后，无论本机同步结果如何，先回收再运行勾选的流程。结束输出 `cleanup` 提示待卸载设备（`pending_uninstall`），不影响合并结果。
 
+5.5.1 同步了与 composer 共用的验收脚本。简易开发的安装、回收和待卸载重试行为不变。
+
 本机脚本 `scripts/constructed-acceptance.mjs` 提供同名异步函数和命令行子命令。命令行在子命令后传一个 JSON 参数，`sweep` 无需参数。
 
 - `prepare` 接收 `ownerRunId`、`runAttempt`、可选 `stageId`、`heads: [{repo, sha}]` 和 `targets`。每个目标填写 `itemId`、`platform`（mac 或 ios）、`slug`、`name`、`targetLabel`、`build.artifact` 绝对路径和 `guidePlan: {landing, action}`。可提供 `build.templateApp`，省略时由 CLI 构建。验收客户端时 Mac 模板还须提供产物的 `build.clientCommit`。iOS 指定 `udid`，可传 `lanHost`。远端 Mac 指定 `sshHost`，可传 `remoteNode`。`deviceGroup` 可选，省略或为 `null` 时不取物理设备锁。同一运行、同一阶段的相同计划复用活跃台账，重试时保留首次建账的 `runAttempt` 和实例 ID。返回 `needsReclaim` 时先对 `previous` 执行 `down`。

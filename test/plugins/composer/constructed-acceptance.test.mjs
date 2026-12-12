@@ -253,6 +253,10 @@ test('部分启动失败立即定向回收，某台回收失败仍继续并停�
   assert.deepEqual(read().targets.map(t => t.state), ['failed', 'pending_uninstall']);
   const currentAttemptId = randomUUID();
   stub({ mac: { down: { status: 'replaced_by_other', currentAttemptId } }, ios: { down: { status: 'already_absent' } } });
+  const recovered = await down(ref, { retryPending: false });
+  assert.equal(recovered.complete, false);
+  assert.deepEqual(steps().slice(6), ['mac down'], '失败边界只补收未确认的目标');
+  assert.deepEqual(read().targets.map(t => t.state), ['replaced_by_other', 'pending_uninstall']);
   const result = await down(ref);
   assert.equal(result.complete, true);
   assert.equal(result.targets[0].lastReclaim.currentAttemptId, currentAttemptId);
