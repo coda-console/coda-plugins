@@ -40,6 +40,7 @@ const write = (s, operation, input) => coda.call(s.target, operation, input, { m
 const refused = error => error?.effects === 'none';
 const savedDraft = retention => Object.fromEntries(FIELDS.map(field => [field, String(retention[field])]));
 const machineName = () => state.recordMachineName ?? state.machine.name ?? state.machine.id;
+const listed = sourceId => state.storage.sources.some(s => s.sourceId === sourceId);
 
 async function load() {
   const run = ++generation;
@@ -70,6 +71,9 @@ async function load() {
       state.draft = draft;
     }
     for (const sourceId of [...state.expanded.keys()]) if (!storage.sources.some(s => s.sourceId === sourceId)) state.expanded.delete(sourceId);
+    // 还没发出的清理确认，所选来源在这次有效重读里已经撤下：安全撤销，其余来源的清理入口随之恢复。发出过的（在途、拒绝或结果不明）留着，移到列表外显示。
+    const { confirm } = state;
+    if (confirm && !confirm.sent && !listed(confirm.sourceId)) state.confirm = null;
     state.refreshing = false;
     render();
     await Promise.all([...state.expanded.keys()].map(sourceId => loadSeries(sourceId)));
@@ -180,18 +184,20 @@ const cancelRetention = () => {
 
 // ——— 按来源清理：持有机、来源与截止时刻在选定的一刻固定下来，确认后的重发是同一个请求 ———
 // 确认开着时不能再选范围（要换范围先取消）：重试只会按原来的截止时刻发，绝不因为重新点选而往后挪、多删。
-const choosePurge = (source, option) => {
-  if (state.busy || state.confirm) return;
+// 已离开页面的旧范围按钮（比如来源撤下前画的，哪怕同一 sourceId 后来又恢复）不再生效；确认与取消都绑定画出它们的那一份确认，旧按钮动不了另一笔清理。
+const choosePurge = (source, option, button) => {
+  if (state.busy || state.confirm || !button.isConnected) return;
   state.confirm = { machine: machineName(), sourceId: source.sourceId, sourceName: source.sourceName, option, beforeAt: beforeAt(option, Date.now()) };
   state.purgeErrors.delete(source.sourceId); render();
 };
-const cancelPurge = () => {
-  if (state.busy || !state.confirm) return;
-  state.purgeErrors.delete(state.confirm.sourceId); state.confirm = null; render();
+const cancelPurge = confirm => {
+  if (state.busy || state.confirm !== confirm) return;
+  state.purgeErrors.delete(confirm.sourceId); state.confirm = null; render();
 };
-async function purge() {
-  const s = state, { confirm } = s;
-  if (s.busy || !confirm) return;
+async function purge(confirm) {
+  const s = state;
+  if (s.busy || s.confirm !== confirm) return;
+  confirm.sent = true;
   s.busy = 'purge'; s.purgeErrors.delete(confirm.sourceId); render();
   let report = null;
   try {
@@ -248,9 +254,10 @@ function overview() {
 }
 
 function sources() {
-  const { storage } = state;
+  const { storage, confirm } = state;
   return h('section', {},
     h('h2', {}, '采集源', h('span', { class: 'count' }, String(storage.sources.length))),
+    confirm && !listed(confirm.sourceId) ? h('div', { class: 'card source' }, purgePanel(confirm, true)) : null,
     storage.sources.length
       ? h('ul', { class: 'cards' }, storage.sources.map(sourceCard))
       : h('p', { class: 'empty' }, '尚无采集源。采集插件发布 metrics/source@1 记录后，这里会列出它们。'));
@@ -259,7 +266,7 @@ function sources() {
 function sourceCard(source) {
   const open = state.expanded.get(source.sourceId);
   const confirm = state.confirm?.sourceId === source.sourceId ? state.confirm : null;
-  const purged = state.purged.get(source.sourceId), failed = state.purgeErrors.get(source.sourceId);
+  const purged = state.purged.get(source.sourceId);
   const empty = sourcePoints(source) === 0;
   return h('li', { class: 'card source' },
     h('div', { class: 'line' }, h('span', { class: 'strong truncate' }, source.sourceName), h('span', { class: 'spacer' }),
@@ -275,21 +282,32 @@ function sourceCard(source) {
     source.lastError ? note('bad', `来源错误：${source.lastError}`) : null,
     h('div', { class: 'actions' },
       h('button', { class: 'btn small', onclick: () => toggle(source.sourceId) }, open ? '收起序列' : '展开序列'),
-      PURGE_OPTIONS.map(option => h('button', { class: 'btn small danger', disabled: state.busy || state.confirm ? true : null, onclick: () => choosePurge(source, option) }, option.label))),
+      PURGE_OPTIONS.map(option => h('button', { class: 'btn small danger', disabled: state.busy || state.confirm ? true : null, onclick: event => choosePurge(source, option, event.currentTarget) }, option.label))),
     open ? seriesList(source.sourceId, open) : null,
-    confirm ? h('div', { class: 'confirm' },
+    confirm ? purgePanel(confirm, false) : null,
+    purged ? purgeReport(purged) : null);
+}
+
+// 清理确认与它的结果。orphan：来源已不在列表里（发出过的清理才会这样留着），在列表外写明原机、来源与固定截止，给出核对（只读重读）与取消。
+function purgePanel(confirm, orphan) {
+  const failed = state.purgeErrors.get(confirm.sourceId);
+  return [
+    orphan ? note('warn', `来源「${confirm.sourceName}」（${confirm.sourceId}）已不在 ${confirm.machine} 的来源列表里；这不代表清理成功，也不代表被拒绝。`) : null,
+    h('div', { class: 'confirm' },
       h('p', {}, confirm.option.id === 'all'
         ? `将清除 ${confirm.machine} 上「${confirm.sourceName}」截止 ${when(confirm.beforeAt)} 之前的全部历史。`
         : `将清除 ${confirm.machine} 上「${confirm.sourceName}」${when(confirm.beforeAt)} 之前的历史。`),
       h('p', { class: 'secondary' }, '截止时刻已固定，失败后重试不会多删；跨截止的整桶会保留，清除不可恢复。要换范围请先取消。'),
       h('div', { class: 'actions' },
-        h('button', { class: 'btn small', disabled: state.busy ? true : null, onclick: cancelPurge }, '取消'),
+        h('button', { class: 'btn small', disabled: state.busy ? true : null, onclick: () => cancelPurge(confirm) }, '取消'),
+        orphan ? h('button', { class: 'btn small', disabled: state.busy || state.refreshing ? true : null, onclick: () => load() }, '核对') : null,
         h('span', { class: 'spacer' }),
-        h('button', { class: 'btn small danger-solid', disabled: state.busy ? true : null, onclick: purge }, state.busy === 'purge' ? '清理中…' : '确认清理'))) : null,
+        h('button', { class: 'btn small danger-solid', disabled: state.busy ? true : null, onclick: () => purge(confirm) }, state.busy === 'purge' ? '清理中…' : '确认清理'))),
     failed ? note('bad', failed.refused
-      ? `没有清理：${failed.text}。截止时刻仍是 ${when(confirm?.beforeAt)}，可点「确认清理」重试，或取消。`
-      : `清理结果不明（${failed.text}）：可能已清掉一部分或全部。请先核对上面这个来源的点数与可查区间（已重新读取，读不到就点「刷新」）；要重试仍按同一截止时刻 ${when(confirm?.beforeAt)} 发送，不会多删。`) : null,
-    purged ? purgeReport(purged) : null);
+      ? `没有清理：${failed.text}。截止时刻仍是 ${when(confirm.beforeAt)}，可点「确认清理」重试，或取消。`
+      : orphan
+        ? `清理结果不明（${failed.text}）：可能已清掉一部分或全部。这个来源已不在列表里，无法按它的点数核对；可点「核对」重新读取（只读，不会重发），要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删；点「取消」只是结束等待，不撤销可能已发生的清理。`
+        : `清理结果不明（${failed.text}）：可能已清掉一部分或全部。请先核对上面这个来源的点数与可查区间（已重新读取，读不到就点「刷新」）；要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删。`) : null];
 }
 
 function purgeReport({ result, after }) {
