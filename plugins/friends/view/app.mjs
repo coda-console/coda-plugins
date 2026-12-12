@@ -127,8 +127,11 @@ function avatar(desc, size) {
 
 // ---- 弹层：宽屏居中模态，窄屏底部抽屉；是一叠，Escape 一次收一层 ----
 // `foot`：固定在弹层底部、不随正文滚走的确认区（表单用）。`cancel`：Escape、点遮罩、点标题栏关闭、点底栏取消时调，没给就直接关。
-// `busy`：这一层此刻有写在途（提交、领取、接受、移除、删除）：页内的关闭路径（标题栏、遮罩、Escape、底栏取消）一律不收这一层，
-// 别的弹层也不能把它顶掉或收掉（见 canShow）；标题栏的关闭按钮跟着禁用（syncDialogs）。写结案后程序自己收层（如移除了最后一条连接）不受此限。
+// `busy`：这一层此刻有写在途（提交、领取、接受、移除、删除）：页内的关闭路径（标题栏、遮罩、Escape、底栏取消）一律不收这一层与它下面的各层
+// （收下面一层会连带收掉它，见 holding），别的弹层、重开同一层也不能把它顶掉、收掉或重置（见 canShow），程序收层同样不收（closeDialog）；
+// 标题栏的关闭按钮跟着禁用（syncDialogs）。写结案后程序自己收层（如移除了最后一条连接）不受此限。
+// 只有最上面一层能点、能用键盘到达：页面与下面各层设 inert，遮罩按 layers 的先后叠放（syncInert）。
+// `wrote`：这一层本次打开以来有过写在途（见 wrote()），关掉才清；会话入口据此等它关了再预填（holdShare）。
 const layers = [], made = [];
 let dialogSeq = 0;
 const topDialog = () => layers.at(-1) ?? null;
@@ -141,19 +144,28 @@ function makeDialog({ title, close: closeLabel, onClose, cancel, foot = false, b
   const scrim = h('div', { class: 'scrim', onclick: e => { if (e.target === scrim) dialog.cancel(); } }, panel);
   scrim.hidden = true;
   const dialog = { scrim, panel, heading, body, foot: footNode, closeButton, onClose, busy, trigger: null,
-    cancel: () => { if (!busy()) { if (cancel) cancel(); else closeDialog(dialog); } } };
+    cancel: () => { if (!holding(dialog)) { if (cancel) cancel(); else closeDialog(dialog); } } };
   made.push(dialog);
   return dialog;
 }
+// 开着的这一层此刻忙就记下 wrote，给回本次打开以来有没有过写在途。
+const wrote = one => { if (layers.includes(one) && one.busy()) one.wrote = true; return Boolean(one.wrote); };
 // 标题栏的关闭按钮随各层此刻在不在写入中禁用、放开。
-function syncDialogs() { for (const one of made) one.closeButton.disabled = one.busy(); }
-// 打开（或回到）这一层会收掉的那几层里有写在途的：不打开，不顶替。
+function syncDialogs() { for (const one of made) { wrote(one); one.closeButton.disabled = holding(one); } }
+// 打开、回到或重开这一层要动到的各层：它自己（入口会改写它的内容）与叠在它上面的，不叠加时还有开着的所有层；其中有写在途的就不打开、不顶替。
+// 入口先问这里，准入了才改写这一层的状态（对象、目标机器、草稿）。
 function canShow(dialog, over = false) {
-  const at = layers.indexOf(dialog), closing = at >= 0 ? layers.slice(at + 1) : over ? [] : layers;
-  return !closing.some(one => one.busy());
+  const at = layers.indexOf(dialog), affected = at >= 0 ? layers.slice(at) : over ? [dialog] : [...layers, dialog];
+  return !affected.some(one => one.busy());
 }
-// 这一层或叠在它上面的有写在途：程序也不收它（如好友记录先于移除回执消失），等写结案再按最新记录处理。
-const holding = dialog => layers.includes(dialog) && layers.slice(layers.indexOf(dialog)).some(one => one.busy());
+// 这一层或叠在它上面的有写在途：页内与程序都不收它（如好友记录先于移除回执消失），等写结案再按最新记录处理。
+const holding = dialog => dialog.busy() || layers.includes(dialog) && layers.slice(layers.indexOf(dialog)).some(one => one.busy());
+// 页面与最上面那层以外的各层不可点、不可聚焦；各层遮罩按 layers 的先后定 z-index（样式里 .scrim 是 20），后开的叠在上面，与 DOM 里的固定次序无关。
+function syncInert() {
+  page.inert = layers.length > 0;
+  for (const one of made) one.scrim.inert = one !== topDialog();
+  layers.forEach((one, i) => { one.scrim.style.zIndex = String(20 + i); });
+}
 // `over`：叠在当前弹层上面（表单开在好友详情上）；否则先收掉所有开着的。`trigger`：关掉后回焦的元素，默认是此刻有焦点的。
 // 回焦：除了触发元素本身，还记着它的稳定标识（data-focus-return，没有就是 data-focus-id；行尾菜单项回到它的菜单按钮）；
 // 关掉时它已被重画替换（不在文档里了），按标识在当前文档里找回同一个控件，
@@ -161,30 +173,36 @@ const holding = dialog => layers.includes(dialog) && layers.slice(layers.indexOf
 function showDialog(dialog, { over = false, trigger } = {}) {
   if (!canShow(dialog, over)) return false;
   // 已经开着：收掉叠在它上面的，留着它。
-  if (layers.includes(dialog)) { while (topDialog() !== dialog) closeDialog(topDialog(), { refocus: false }); return true; }
-  if (!over) while (layers.length) closeDialog(topDialog(), { refocus: false });
+  const at = layers.indexOf(dialog);
+  if (at >= 0) { if (layers[at + 1]) closeDialog(layers[at + 1], { refocus: false }); return true; }
+  if (!over && layers.length) closeDialog(layers[0], { refocus: false });
   dialog.trigger = trigger ?? document.activeElement ?? null;
   dialog.focusId = dialog.trigger?.getAttribute?.('data-focus-return') ?? dialog.trigger?.getAttribute?.('data-focus-id') ?? null;
   dialog.fallbackFocus = over ? 'dir:out' : 'friends';
   dialog.scrim.hidden = false;
   layers.push(dialog);
+  syncInert();
   dialog.panel.focus?.();
   if (layers.length === 1) coda.scroll?.(false)?.catch(() => {});
   return true;
 }
 function closeDialog(dialog = topDialog(), { refocus = true } = {}) {
   const at = layers.indexOf(dialog);
-  if (!dialog || at < 0) return;
+  if (!dialog || at < 0 || holding(dialog)) return false;
   // 叠在它上面的一起收。
-  while (layers.length > at + 1) closeDialog(topDialog(), { refocus: false });
+  while (layers.length > at + 1) if (!closeDialog(topDialog(), { refocus: false })) return false;
   layers.pop();
   dialog.scrim.hidden = true;
+  dialog.wrote = false;
+  syncInert();
   dialog.onClose?.();
   if (refocus && dialog.trigger) (focusable(dialog.trigger) ?? byFocusId(dialog.focusId) ?? byFocusId(dialog.fallbackFocus))?.focus?.();
-  // 排着的添加好友、领红包等这一轮关弹层（含被别的弹层顶掉）走完再看：添加好友先试，那时没有别的弹层开着领红包才弹。
+  // 排着的添加好友、领红包、会话入口等这一轮关弹层（含被别的弹层顶掉）走完再看：添加好友先试，那时没有别的弹层开着领红包才弹。
   queueMicrotask(flushAdd);
   queueMicrotask(flushClaim);
+  queueMicrotask(flushShare);
   if (!layers.length) coda.scroll?.(true)?.catch(() => {});
+  return true;
 }
 // Escape 一次收一层：行尾菜单，再是最上面的弹层（它的 cancel 可以拒绝）。
 addEventListener('keydown', e => {
@@ -565,6 +583,7 @@ const detail = {
 };
 detail.dialog.body.append(h('div', { class: 'stack' }, detail.card, detail.info, detail.res, detail.conns));
 function openDetail(f, trigger) {
+  if (!canShow(detail.dialog)) return;
   state.detail = { key: f.key, author: friendAuthor(f), nodes: f.connections.map(c => ({ memberId: c.memberId, node: c.node })), dir: 'out', dirChosen: false, filter: 'all',
     reads: {}, gens: new Map(), inflight: new Map(), agentTitles: new Map(), ops: null, opsOpen: false, connsOpen: false, borrowErrors: new Map(), rowErrors: new Map(), removeAll: null };
   state.removing = null; state.menu = null;
@@ -1358,7 +1377,7 @@ async function dropNode(m, node) {
 const net = { dialog: makeDialog({ title: '网络节点', close: '关闭', busy: () => Boolean(netView?.m.fn.busy.size), onClose: () => { netView = null; } }) };
 function openNet(m, trigger) {
   // 删除在途：不换成别台的节点，也不被别的弹层顶掉。
-  if (net.dialog.busy() || !canShow(net.dialog)) return;
+  if (!canShow(net.dialog)) return;
   netView = { m, phase: 'loading', data: null, error: '' };
   showDialog(net.dialog, { trigger });
   loadNet(netView);
@@ -1465,17 +1484,19 @@ const writes = createWrites({ ask, members, onChange: entry => {
   }
   draw();
 } });
-const dialogs = { make: makeDialog, show: showDialog, close: closeDialog, sync: syncDialogs };
+const dialogs = { make: makeDialog, show: showDialog, close: closeDialog, sync: syncDialogs, canShow };
 const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
-  grantTable: id => grantTables.get(id), ensureGrantTables, onClose: () => { shareSeq++; if (shareHeld) queueMicrotask(flushShare); } });
+  grantTable: id => grantTables.get(id), ensureGrantTables, onClose: () => { shareSeq++; } });
 const packetForm = createPacketForm({ ask, writes, dialogs, coda, multi, formatTime, shareRow, closeMenu: () => { state.menu = null; }, draw: () => draw() });
 const openPackets = (m, trigger) => packetForm.open(m, trigger);
 
 // 从会话入口带 args.sessionShare 打开：按会话目标上写明的持有机预填会话资源（session-adapter 的 locate，不默认取第一台；持有机可以没装好友插件），授予对象由人选。
 // 写明的持有机不在这一页的成员里（单网关页面），locate 经空间目录核对过就补进成员，之后选择器、核对、授出、列出与撤销都直接对它。
 // 定位可能要查目录、晚到：每个入口一个递增代次，新入口到了或表单关了都推进它；晚到的旧定位结果代次已过期就整个丢掉，不补成员、不重开表单。
-// 入口到时（或定位回来时）授予表单有写在途：入口留着（shareHeld），写结案后表单若还开着（被拒回到原草稿、结果待确认），等人关了表单再换成入口预填的。
-let pendingShare = null, shareSeq = 0, shareHeld = false;
+// 入口到时与定位回来时都核验：开着的弹层本次打开以来有过写在途（授予、接受邀请、发红包、领红包、移除……，含定位期间从开始到结案的整段写）就不预填，
+// 入口留着；那层还开着（在途、被拒回到原草稿、结果待确认、接受或领取的结果）就等人关了它再预填，只预填一次。
+let pendingShare = null, shareSeq = 0;
+const holdShare = () => layers.some(wrote);
 function requestSessionShare(args) {
   const target = args?.sessionShare;
   if (!target?.id || !target.kind) return;
@@ -1483,17 +1504,13 @@ function requestSessionShare(args) {
   flushShare();
 }
 async function flushShare() {
-  // 授予表单正在提交：等它结案再换成会话入口预填的，不顶掉在途的写。
-  if (!pendingShare || !firstRead) return;
-  if (shareForm.dialog.busy()) { shareHeld = true; return; }
-  if (shareHeld && shareForm.isOpen()) return;
-  shareHeld = false;
+  if (!pendingShare || !firstRead || holdShare()) return;
   const share = pendingShare, seq = ++shareSeq;
   pendingShare = null;
   const { member, target } = await sessions.locate(members, share, coda).catch(() => ({ member: null }));
   if (seq !== shareSeq) return;
-  // 定位期间表单进了提交：同样留着入口，不覆盖在途的表单。
-  if (shareForm.dialog.busy()) { pendingShare ??= share; shareHeld = true; return; }
+  // 定位期间有弹层进了提交（表单、接受邀请……）：同样留着入口，不覆盖、不盖住在途的写。
+  if (holdShare()) { pendingShare ??= share; return; }
   if (member && !memberById(member.id)) members.push(pageMember(member));
   const resource = member ? { key: `session:${member.id}:${target.id}`, type: 'session', id: target.id, name: target.title ?? target.id, sub: target.kind, holder: member.id, holderName: holderLabel(members, member.id, member.name),
     why: '', raw: { ...target, memberId: member.id } } : null;

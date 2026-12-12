@@ -4113,3 +4113,173 @@ for (const [label, call, said] of [
     assert.equal(form.paste.parentNode.hidden, true, 'the user can switch');
   });
 }
+
+// ---- 弹层叠放：下层的关闭、同层重开、换机器与外部入口都不动有写在途的那一层 ----
+const pageRoot = page => page.all(n => cls(n) === 'page')[0];
+const headingOf = (page, scrim) => page.all(n => n.tag === 'h3', scrim)[0].textContent;
+
+test('with a grant in flight over the friend detail, the detail\'s 关闭, its backdrop, Escape and reopening the friend underneath leave the form alone; a refusal comes back to the same draft and leaving gives focus back', async t => {
+  const gate = deferred();
+  const { page, log, detail, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  const reads = sentOf(log, 'grants.list').length;
+  headCloseOf(page, detail).fire('click');
+  detail.fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  tiles(page)[0].fire('click');
+  await flush();
+  assert.equal(form.hidden, false, 'nothing under the form closes it while the grant is in flight');
+  assert.equal(detail.hidden, false);
+  assert.equal(sentOf(log, 'grants.list').length, reads, 'reopening the friend underneath does not reset the detail');
+  assert.equal(headCloseOf(page, detail).disabled, true, 'the detail under it cannot be closed either');
+  assert.deepEqual([pageRoot(page).inert, detail.inert, form.inert], [true, true, false], 'only the top layer can be reached');
+  gate.reject(refusedWith('invalid_state', '目标已关闭'));
+  await flush();
+  assert.ok(form.textContent.includes('目标已关闭') && footOf(page, form).textContent.includes('书房的 Mac mini'), 'the refusal comes back to the same draft');
+  assert.equal(sentOf(log, 'grants.grant').length, 1);
+  assert.equal(headCloseOf(page, detail).disabled, false);
+  buttonIn(page, footOf(page, form), '取消').fire('click');
+  assert.deepEqual([form.hidden, detail.hidden, detail.inert], [true, false, false]);
+  assert.equal(document.activeElement?.attrs['data-focus-id'], 'grant', 'focus goes back to 授予…');
+  headCloseOf(page, detail).fire('click');
+  assert.deepEqual([detail.hidden, pageRoot(page).inert], [true, false]);
+  assert.ok(document.activeElement?.attrs['data-focus-id']?.startsWith('friend:'), 'and then to the friend');
+});
+
+test('with an accept in flight, 添加好友 on another machine or again on this one neither retargets nor resets it: the heading, the machine and the request stay; once settled it switches as usual', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { machines: [A, B], call: input => (input.control ? gate.promise : {}) });
+  addButtons(page)[0].fire('click');
+  const invite = scrims(page)[1];
+  buttonIn(page, invite, '接受邀请').fire('click');
+  const form = acceptForm(page, invite);
+  pasteInvite(form, inviteCode());
+  form.submit.fire('click');
+  await flush();
+  addButtons(page)[1].fire('click');
+  addButtons(page)[0].fire('click');
+  await flush();
+  assert.equal(headingOf(page, invite), '添加好友 · A');
+  assert.ok(invite.textContent.includes('正在接受邀请'), 'the progress stays');
+  gate.resolve({ node: 'n9' });
+  await flush();
+  assert.deepEqual(callsOf(log, 'accept').map(([, machine]) => machine), ['a']);
+  assert.deepEqual(callsOf(log, 'handshake').map(([input, machine]) => [input.node, machine]), [['n9', 'a']]);
+  assert.ok(form.card.textContent.includes('已成为好友'));
+  addButtons(page)[1].fire('click');
+  assert.equal(headingOf(page, invite), '添加好友 · B', 'settled: another machine opens as usual');
+  assert.equal(form.card.hidden, true);
+});
+
+test('a session entry that arrives while an invite is being accepted is kept: no grant form over the accept or its result, and it opens once when the add-friend dialog is closed', async t => {
+  const gate = deferred();
+  const { page, log, invite, form } = await openAccept(t, { call: input => (input.control ? gate.promise : {}) });
+  pasteInvite(form, inviteCode());
+  form.submit.fire('click');
+  await flush();
+  log.handlers.find(([type]) => type === 'context')[1]({ args: { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', memberId: 'a' } } });
+  await flush();
+  assert.equal(formOf(page).hidden, true, 'no grant form over the accept in flight');
+  gate.resolve({ node: 'n9' });
+  await flush();
+  assert.ok(form.card.textContent.includes('已成为好友'));
+  feed(log, 'a', { friends: [] });
+  await flush();
+  assert.equal(formOf(page).hidden, true, 'nor over its result, also after a redraw');
+  buttonIn(page, footOf(page, invite), '关闭').fire('click');
+  await flush();
+  assert.equal(invite.hidden, true);
+  assert.equal(formOf(page).hidden, false, 'the kept entry opens now');
+  assert.ok(formOf(page).textContent.includes('A 上的会话'));
+  buttonIn(page, footOf(page, formOf(page)), '取消').fire('click');
+  await flush();
+  assert.equal(formOf(page).hidden, true, 'and only once');
+  assert.equal(callsOf(log, 'accept').length, 1);
+});
+
+test('a session entry whose directory lookup was sent before an accept and comes back during it is kept, not laid over the accept, and opens once after the add-friend dialog is closed', async t => {
+  const slow = deferred(), gate = deferred(), lists = [slow.promise];
+  const directory = { 'coda/machine@1': [{ id: 'a', spec: { name: '书房 A' }, status: {} }] };
+  Object.defineProperty(directory, 'coda/thread@1', { get: () => lists.shift() ?? [{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }] });
+  const { page, log } = await open(t, { machines: [B], directory, call: input => (input.control ? gate.promise : {}),
+    args: { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', owner: 'a' } } });
+  assert.equal(lists.length, 0, 'the lookup is out');
+  page.button('添加好友').fire('click');
+  const invite = scrims(page)[1];
+  buttonIn(page, invite, '接受邀请').fire('click');
+  const form = acceptForm(page, invite);
+  pasteInvite(form, inviteCode());
+  form.submit.fire('click');
+  await flush();
+  slow.resolve([{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }]);
+  await flush();
+  assert.equal(formOf(page).hidden, true, 'the late lookup does not open the grant form over the accept');
+  assert.equal(invite.hidden, false);
+  gate.resolve({ node: 'n9' });
+  await flush();
+  assert.ok(form.card.textContent.includes('已成为好友'));
+  assert.equal(formOf(page).hidden, true);
+  buttonIn(page, footOf(page, invite), '关闭').fire('click');
+  await flush();
+  assert.equal(formOf(page).hidden, false);
+  assert.ok(formOf(page).textContent.includes('A 上的会话'));
+  buttonIn(page, footOf(page, formOf(page)), '取消').fire('click');
+  await flush();
+  assert.equal(formOf(page).hidden, true, 'and only once');
+  assert.deepEqual(callsOf(log, 'accept').map(([, machine]) => machine), ['b']);
+});
+
+test('a session lookup that starts first and comes back only after an accept and its handshake have both finished does not cover the result: it stays usable, and the entry opens once after the add-friend dialog is closed', async t => {
+  const slow = deferred(), lists = [slow.promise];
+  const directory = { 'coda/machine@1': [{ id: 'a', spec: { name: '书房 A' }, status: {} }] };
+  Object.defineProperty(directory, 'coda/thread@1', { get: () => lists.shift() ?? [{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }] });
+  const { page, log } = await open(t, { machines: [B], directory, call: input => (input.control ? { node: 'n9' } : {}),
+    args: { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', owner: 'a' } } });
+  assert.equal(lists.length, 0, 'the lookup is out');
+  page.button('添加好友').fire('click');
+  const invite = scrims(page)[1];
+  buttonIn(page, invite, '接受邀请').fire('click');
+  const form = acceptForm(page, invite);
+  pasteInvite(form, inviteCode());
+  form.submit.fire('click');
+  await flush();
+  assert.ok(form.card.textContent.includes('已成为好友'), 'accept and handshake are both over before the lookup answers');
+  slow.resolve([{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }]);
+  await flush();
+  assert.equal(formOf(page).hidden, true, 'the late lookup does not lay the grant form over the result');
+  assert.deepEqual([invite.hidden, invite.inert], [false, false], 'the result stays on top and usable');
+  form.again.fire('click');
+  assert.equal(form.paste.hidden, false, '再加一位 still works');
+  buttonIn(page, footOf(page, invite), '取消').fire('click');
+  await flush();
+  assert.equal(formOf(page).hidden, false, 'the entry opens once the dialog is closed');
+  assert.ok(formOf(page).textContent.includes('A 上的会话'));
+  buttonIn(page, footOf(page, formOf(page)), '取消').fire('click');
+  await flush();
+  assert.equal(formOf(page).hidden, true, 'and only once');
+  assert.deepEqual(callsOf(log, 'accept').map(([, machine]) => machine), ['b']);
+});
+
+test('a grant form laid over an idle 发红包 or 网络节点 is painted above it, not under the inert layer below; closing it brings the lower layer back usable with focus', async t => {
+  const { page, log } = await openNetPage(t, { friendNodes: () => netRead([]) });
+  const onContext = log.handlers.find(([type]) => type === 'context')[1];
+  const lower = { 发红包: scrims(page)[5], 网络节点: scrims(page)[3] };
+  for (const [name, scrim] of Object.entries(lower)) {
+    page.all(n => n.tag === 'button' && (n.textContent === name || n.attrs['aria-label'] === name))[0].fire('click');
+    await flush();
+    assert.equal(scrim.hidden, false, name);
+    onContext({ args: { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', memberId: 'a' } } });
+    await flush();
+    const form = formOf(page);
+    assert.deepEqual([form.hidden, form.inert, scrim.inert], [false, false, true], name);
+    assert.ok(Number(form.style.zIndex) > Number(scrim.style.zIndex), `${name}: the form (z ${form.style.zIndex}) is painted above (z ${scrim.style.zIndex})`);
+    buttonIn(page, footOf(page, form), '取消').fire('click');
+    await flush();
+    assert.deepEqual([form.hidden, scrim.hidden, scrim.inert], [true, false, false], `${name}: back on the lower layer, usable`);
+    assert.ok(page.all(n => n === document.activeElement, scrim).length === 1, `${name}: focus is back inside it`);
+    headCloseOf(page, scrim).fire('click');
+    assert.equal(scrim.hidden, true);
+  }
+});

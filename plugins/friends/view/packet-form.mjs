@@ -56,7 +56,9 @@ export function createPacketForm(env) {
   // 跨弹层只留认出这一轮的键，不留整条轮次。
   const roundKey = ({ grantId, providerId, executionId }) => ({ grantId, providerId, executionId });
 
+  // 发出、收回、核销在途：不换成别台、不重置此刻的草稿与请求，准入了才建新的表单状态。
   function open(m, trigger) {
+    if (!dialogs.canShow(dialog)) return;
     const form = {
       tabs: h('div', { class: 'segs', role: 'tablist', 'aria-label': '发红包' }),
       newPane: h('section', { class: 'pane', role: 'tabpanel' }), sentPane: h('section', { class: 'pane', role: 'tabpanel' }),
@@ -96,8 +98,9 @@ export function createPacketForm(env) {
       h('div', { class: 'form-sec' }, h('h4', { class: 'sub-head' }, '有效期'), form.days, form.customDays, h('p', { class: 'g-sub' }, '自定义：1–365 天')),
       form.notice), form.result);
     fill(form.sentPane, form.viewing, form.list);
-    restore(pk);
+    // 准入只按打开前已有的层判定（上面的 canShow）：先显示再恢复未结案的签发，恢复出的忙碌（后台重试在途）不再拦它显示。
     dialogs.show(dialog, { trigger });
+    restore(pk);
     drawTabs(); drawShares(); drawDays(); drawSources(); update(); drawList();
     const mine = pk;
     ask(m, 'packets.sources').then(({ sources }) => { mine.sources = sources; }, e => { mine.sourcesProblem = `读不到这台电脑的 Agent：${e.message}`; })

@@ -198,7 +198,7 @@ const labelProblem = label => (label.length > LABEL_MAX ? `展示名至多 ${LAB
 const utc = ms => new Date(ms).toISOString();
 
 /**
- * `env`：`ask`、`coda`（页面的 window.coda，会话授权直调持有机）、`members`、`writes`（createWrites）、`dialogs`（`make`、`show`、`close`）、`friends()`（此刻的全空间好友）、
+ * `env`：`ask`、`coda`（页面的 window.coda，会话授权直调持有机）、`members`、`writes`（createWrites）、`dialogs`（`make`、`show`、`close`、`sync`、`canShow`）、`friends()`（此刻的全空间好友）、
  * `titleOf(friend)`、`outRows(friend)`（这位好友此刻投影出的授出行；TA 的详情没开着时为 null）、`onDone(entry)`（写落到终态后，页面据此重读）、
  * `grantTable(memberId)`（页面与详情共用的那台远程执行授权表健康：`{ state: 'loading' | 'healthy' | 'corrupt' | 'unreadable' }`，没读过是 undefined）、
  * `ensureGrantTables(memberIds, { recheck })`（给还没读过的补读一次 grants.list，`recheck` 时已结案的也重读核验；在读的不重发，读回来页面会重画）、
@@ -243,9 +243,9 @@ export function createShareForm(env) {
     return `正在读取 ${name} 的远程执行授权表，确认它完好才能经它授出`;
   }
 
-  // 有写在途（含结果不明的这笔在后台重试、查回）时不换掉此刻的表单：在途的草稿与它的结果原样留着，给回 null。
+  // 这张表单或叠在它上面的有写在途（含结果不明的这笔在后台重试、查回）时不换掉此刻的表单：在途的草稿与它的结果原样留着，给回 null。
   function open({ mode = 'grant', friend = null, type = null, resource = null, row = null, notice = null, trigger }) {
-    if (dialog.busy()) return null;
+    if (!dialogs.canShow(dialog, true)) return null;
     f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
       dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, problems: [] }, catalogGen: 0, problem: null, notice,
       entry: null, busy: false, held: null };
@@ -544,7 +544,6 @@ export function createShareForm(env) {
       if (f.mode === 'grant') { env.ensureGrantTables(gatewayIds(friendNow()).ids); drawPicker(); }
       drawWho(); update();
     },
-    isOpen: () => Boolean(f),
   };
 }
 

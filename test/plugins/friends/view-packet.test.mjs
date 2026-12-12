@@ -1168,6 +1168,35 @@ test('an issue with no answer, closed and opened again, comes back locked on its
   assert.ok(next.msg.requestId !== first.msg.requestId && next.msg.packetId !== first.msg.packetId, 'a new packet only after the confirmation');
 });
 
+test('reopened while the unanswered issue is being retried in the background, the dialog shows that same request: reopening issues nothing new and the open form is still held', async t => {
+  const timers = stubTimers(t);
+  const { page, log, dialog, choose, issue } = await packetForm(t, { 'packets.issue': () => new Promise(() => {}) });
+  choose(`native:${AGENT}`);
+  await flush();
+  await issue();
+  timers.fire(60_000);
+  await flush();
+  const [first] = sentOf(log, 'packets.issue');
+  buttonIn(page, dialog, '关闭').fire('click');
+  assert.equal(dialog.hidden, true);
+  timers.fire(3000);
+  await flush();
+  assert.equal(sentOf(log, 'packets.issue').length, 2, 'the retry is in flight');
+  page.button('发红包').fire('click');
+  await flush();
+  assert.equal(dialog.hidden, false, 'reopening shows it');
+  const foot = page.all(n => cls(n) === 'dlg-foot', dialog)[0];
+  assert.ok(foot.textContent.includes(`请求号 ${first.msg.requestId}`), foot.textContent);
+  assert.equal(headClose(page, dialog).disabled, true, 'held while the retry is in flight');
+  headClose(page, dialog).fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  page.button('发红包').fire('click');
+  await flush();
+  assert.equal(dialog.hidden, false);
+  assert.ok(foot.isConnected && foot.textContent.includes(`请求号 ${first.msg.requestId}`), 'not replaced');
+  assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.msg.requestId), [first.msg.requestId, first.msg.requestId], 'nothing new is issued');
+});
+
 test('reopened on an open issue, a 查回 that finds it shows the issued packet instead of a new form', async t => {
   const timers = stubTimers(t);
   const { page, log, dialog, choose, issue } = await packetForm(t, { 'packets.issue': () => new Promise(() => {}),
@@ -1976,4 +2005,28 @@ test('a just-issued delivery survives an older read without it and a failed rere
   buttonIn(page, area(), '再发一个').fire('click');
   await flush();
   assert.equal(resultAreas(page, dialog).length, 0, '再发一个 still leaves');
+});
+
+test('while a packet is being issued, 发红包 on another machine or again on this one does not replace the form: the machine, the draft and the request stay', async t => {
+  const gate = deferred();
+  t.after(() => gate.resolve()); // 断言先失败时也放掉在途的签发，免得写管线的重试计时器挂住进程
+  const { page, log } = await open(t, { machines: [A, B], answers: { 'packets.issue': msg => gate.promise.then(() => ({ packetId: 'p2', agentName: 'Claude', perShareMicroUsd: msg.perShareMicroUsd,
+    shares: msg.shares, remainingShares: msg.shares, status: 'active', expiresAt: Date.now() + msg.days * 86_400_000, code: 'coda-packet-v1:issued.sig' })) } });
+  const packetButton = index => page.all(n => n.tag === 'button' && n.textContent === '发红包')[index];
+  packetButton(0).fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  pickOf(page, dialog, `native:${AGENT}`).fire('click');
+  await flush();
+  issueButton(page, dialog).fire('click');
+  await flush();
+  packetButton(1).fire('click');
+  packetButton(0).fire('click');
+  await flush();
+  assert.equal(page.all(n => n.tag === 'h3', dialog)[0].textContent, '发红包 · Studio');
+  assert.equal(issueButton(page, dialog).textContent, '正在签发…');
+  gate.resolve();
+  await flush();
+  assert.ok(dialog.textContent.includes('coda-packet-v1:issued.sig'), 'the result lands in the same form');
+  assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.machine), ['a']);
 });
