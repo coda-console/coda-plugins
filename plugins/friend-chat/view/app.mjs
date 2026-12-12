@@ -30,7 +30,8 @@ let current = machines.find(m => m.id === coda.machine?.id)?.id ?? machines[0]?.
 const ui = { data: null, error: null, notice: null, busy: false, writing: null, loaded: false, open: null, leaving: null, choice: new Map(), notes: new Map() };
 // fresh：最近一次读成的代次（数据没变也算），用来分辨快照是否晚于改名回执。bound：新建、按公钥拉黑两个输入框眼下属于哪个范围。
 let seen = '', generation = 0, reading = 0, stamp = 0, fresh = 0, bound = null;
-// 结果未决的那几项（没等到回复，或失败却没标明 effects: 'none'）：按「范围|操作|行」锁住这一项、草稿留着。只有这次请求自己的回复
+// 结果未决的那几项（没等到回复，或失败却没标明 effects: 'none'）：按「范围|操作|行」锁住这一项、草稿留着。拉黑的行是目标公钥，
+// 按公钥拉黑与各群成员行的「拉黑」共用它：同一把公钥在途或未决时哪边都不能再发。只有这次请求自己的回复
 // （晚到的也算）能结案；这台最新一次、同一个人身份的读成功落下时只写出现状（observed），不当成这次成功，
 // 有了现状才给「结束等待」（零写入）。失败的读、按代次作废的旧读、别台的读、换了身份的读都不算。
 const pending = new Map();
@@ -129,11 +130,12 @@ async function write(op, row, type, input, { ok, done = () => {} }) {
   load();
 }
 // 成功即结案；失败只有明确 effects: 'none' 才算拒绝（原因写在原处、草稿不动）；没回复或可能有副作用的记为未决。
+// 拉黑的成功也记在它那一项（拉黑名单下按目标列），不占顶部提示：晚到时不盖别的操作的结果，群没了也认得出拉黑了谁。
 function finish(job, error) {
   pending.delete(job.slot);
   if (!error) {
-    if (job.who === scope()) ui.notice = { kind: 'ok', text: job.ok };
-    else ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
+    if (job.who === scope() && job.op !== 'block') ui.notice = { kind: 'ok', text: job.ok };
+    else if (!job.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
     job.done('ok');
   } else if (error.effects === 'none') {
     ui.notes.set(job.slot, { kind: 'error', text: `${error.message}` });
@@ -252,6 +254,10 @@ for (const input of [createInput, blockInput]) {
   input.addEventListener('input', () => { input.rev = ++stamp; });
 }
 const flag = (node, name, on) => (on ? node.setAttribute(name, '') : node.removeAttribute(name));
+// 按公钥拉黑的两个按钮跟着框里的公钥锁：打字不重画，就地按这把公钥的行锁更新。
+let blockNo = null, blockOk = null;
+const syncBlock = () => { const off = locked('block', blockInput.value.trim()); for (const node of [blockNo, blockOk]) if (node) flag(node, 'disabled', off); };
+blockInput.addEventListener('input', syncBlock);
 
 // ---- 群名就地编辑：输入框与 ×/✓ 只建一次，绑在当前范围里展开的那个群（rename.key = 范围|群）----
 // 改脏了右侧才露出 ×（取消，同 Esc）与 ✓（保存，同回车）；真正失焦（焦点离开输入框和这两个按钮）时有效脏稿提交一次。
@@ -366,7 +372,7 @@ function noteOf(op, row) {
   if (job) {
     return h('div', { class: 'warn stack', role: 'status' }, h('span', {}, job.note),
       job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, WAITING)] : h('span', {}, '等这台读到新的列表后可看现状；读不到时请点「刷新」。'),
-      h('div', { class: 'line' }, button('结束等待', () => closeWait(job), { kind: 'quiet', aria: `结束等待：${OPS[op]}`, disabled: !job.observed })));
+      h('div', { class: 'line' }, button('结束等待', () => closeWait(job), { kind: 'quiet', aria: `结束等待：${OPS[op]}${op === 'block' ? ` ${shortAuthor(row)}` : ''}`, disabled: !job.observed })));
   }
   return note ? h('p', { class: note.kind, role: note.kind === 'error' ? 'alert' : 'status' }, note.text) : null;
 }
@@ -428,7 +434,7 @@ function members(data, info) {
         info.active && !member.self ? h('span', { class: `badge${member.link === 'ready' ? ' ok' : ''}` }, LINK[member.link]) : null,
         member.blocked ? h('span', { class: 'badge off' }, '已拉黑') : null,
         h('span', { class: 'spacer' }),
-        member.self || member.blocked ? null : button('拉黑', () => act('groupBlock', { author: member.author }, '已拉黑'), { kind: 'danger', disabled: ui.busy })),
+        member.self || member.blocked ? null : button('拉黑', () => write('block', member.author, 'groupBlock', { author: member.author }, { ok: '已拉黑' }), { kind: 'danger', disabled: locked('block', member.author) })),
       h('div', { class: 'hint mono' }, `${shortAuthor(member.author)} · 机器 …${tail(member.machine)}`),
       friendLine(data, info, member),
       peers ? h('div', { class: 'hint' }, peers.length ? `公布的群内邻居：${names(peers)}` : '没有公布群内邻居') : null);
@@ -501,7 +507,8 @@ function create() {
 function blockKey() {
   const author = blockInput.value.trim(), who = scope(), rev = blockInput.rev;
   if (!isAuthor(author)) return problem('block', '公钥须形如 ed25519:… 加 64 位十六进制');
-  write('block', '', 'groupBlock', { author }, { ok: '已拉黑', done: result => { if (result === 'ok') clearIf('block', who, rev); } });
+  ui.notes.delete(slotOf(who, 'block'));
+  write('block', author, 'groupBlock', { author }, { ok: '已拉黑', done: result => { if (result === 'ok') clearIf('block', who, rev); } });
 }
 function groups(data) {
   return h('section', {},
@@ -523,29 +530,52 @@ function groups(data) {
 }
 
 // 未决项的原处已不在（群从列表消失、已不在籍、卡片收起）时，在「我的群聊」下集中显示，复用同一份未决渲染；
-// 只列当前范围（这台、同一个人身份）的，原处能显示的不在这里重复。
+// 只列当前范围（这台、同一个人身份）的，原处能显示的不在这里重复。拉黑的另在拉黑名单下按目标列（blockNotes）。
 function elsewhere(data) {
   const inline = job => {
     const info = data.groups.find(one => one.group === job.row);
-    return !job.row || (ui.open === job.row && !!info && (job.op === 'leave' || info.active));
+    return !job.row || job.op === 'block' || (ui.open === job.row && !!info && (job.op === 'leave' || info.active));
   };
   const jobs = [...pending.values()].filter(job => job.who === scope() && !inline(job));
   return jobs.length ? h('ul', { class: 'cards' }, jobs.map(job => h('li', { class: 'card' },
     h('div', { class: 'name' }, `${OPS[job.op]}${job.title ? `「${job.title}」` : ''}`), noteOf(job.op, job.row)))) : null;
 }
 
+// 拉黑（不论从表单还是成员行发起）的结果、未决与核对：按目标公钥在拉黑名单下各列一项，群收起或消失也照样在。
+function blockNotes(data) {
+  const head = `${scope()}|block|`, targets = new Set();
+  for (const job of pending.values()) if (job.who === scope() && job.op === 'block') targets.add(job.row);
+  for (const slot of ui.notes.keys()) if (slot.startsWith(head) && slot.length > head.length) targets.add(slot.slice(head.length));
+  if (!targets.size) return null;
+  const named = [...data.groups.flatMap(info => info.members), ...data.blocked, ...data.friends];
+  return h('ul', { class: 'cards' }, [...targets].map(author => {
+    const name = named.find(one => one.author === author && one.name)?.name;
+    return h('li', { class: 'card' }, h('div', { class: 'name' }, name ? `拉黑「${name}」` : '拉黑'), h('div', { class: 'hint mono' }, author), noteOf('block', author));
+  }));
+}
+// 解除拉黑明确成功后，这把公钥旧的「已拉黑」已失效：清掉它，更早那笔还未决的拉黑晚到成功时也不再记（未决核对与防重照旧）。
+function unblock(author) {
+  const slot = slotOf(scope(), 'block', author);
+  act('groupUnblock', { author }, () => {
+    if (ui.notes.get(slot)?.kind === 'hint') ui.notes.delete(slot);
+    if (pending.has(slot)) pending.get(slot).undone = true;
+    return '已解除拉黑';
+  });
+}
 function blocklist(data) {
+  const off = locked('block', blockInput.value.trim());
+  blockNo = button('取消', () => { ui.notes.delete(slotOf(scope(), 'block', blockInput.value.trim())); clearDraft('block', blockInput); }, { kind: 'quiet', aria: '取消按公钥拉黑', disabled: off });
+  blockOk = button('按公钥拉黑', blockKey, { disabled: off });
   return h('section', {},
     h('h2', { class: 'sec' }, '拉黑名单', h('span', { class: 'count' }, String(data.blocked.length))),
     h('p', { class: 'hint' }, BLOCK_HINT),
-    h('div', { class: 'line' }, blockInput,
-      button('取消', () => clearDraft('block', blockInput), { kind: 'quiet', aria: '取消按公钥拉黑', disabled: locked('block') }),
-      button('按公钥拉黑', blockKey, { disabled: locked('block') })),
+    h('div', { class: 'line' }, blockInput, blockNo, blockOk),
     noteOf('block'),
+    blockNotes(data),
     data.blocked.length
       ? h('ul', { class: 'cards' }, data.blocked.map(one => h('li', { class: 'card' },
         h('div', { class: 'line' }, h('span', { class: 'name' }, one.name || shortAuthor(one.author)), h('span', { class: 'spacer' }),
-          button('解除拉黑', () => act('groupUnblock', { author: one.author }, '已解除拉黑'), { kind: 'quiet', disabled: ui.busy })),
+          button('解除拉黑', () => unblock(one.author), { kind: 'quiet', disabled: ui.busy })),
         h('div', { class: 'hint mono' }, `${one.author}${when(one.since) ? ` · ${when(one.since)} 拉黑` : ''}`))))
       : h('p', { class: 'empty' }, '没有被拉黑的公钥。'));
 }

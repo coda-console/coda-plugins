@@ -1008,7 +1008,7 @@ test('邀请、按公钥拉黑、退群的未决各按行锁、只写各自现�
   await timeout(t);
   assert.ok(page.text().includes('现状：你现在仍在这个群里。') && disabled(buttons(page, '确认退群')[0]));
   assert.ok(!disabled(buttons(page, '新建群聊')[0]), '别的操作照常');
-  for (const op of ['邀请入群', '按公钥拉黑', '退群']) labeled(page, `结束等待：${op}`).click();
+  for (const op of ['邀请入群', `按公钥拉黑 ${CAROL.slice(8, 16)}`, '退群']) labeled(page, `结束等待：${op}`).click();
   await flush();
   assert.ok(!disabled(buttons(page, '邀请入群')[0]) && !disabled(buttons(page, '按公钥拉黑')[0]) && !disabled(buttons(page, '确认退群')[0]));
   assert.equal(inputOf(page, 'ed25519:… 公钥').value, CAROL);
@@ -1231,7 +1231,7 @@ test('同一台换了个人身份：草稿、提示、退群确认、行锁与�
   await click(page, '刷新');
   await blur(input);
   assert.equal(sentOf(log, 'groupRename').length, 0, '离开原身份，失焦不提交');
-  assert.ok(done('退群') === undefined && done('按公钥拉黑') === undefined && !page.text().includes('结果待确认'), '旧身份的未决不显示');
+  assert.ok(done('退群') === undefined && done(`按公钥拉黑 ${BOB.slice(8, 16)}`) === undefined && !page.text().includes('结果待确认'), '旧身份的未决不显示');
   assert.ok(!disabled(buttons(page, '按公钥拉黑')[0]) && create.value === '' && block.value === '', '不锁新身份，输入按身份分开');
   await openGroup(page, '小组');
   assert.ok(!disabled(buttons(page, '退出群聊')[0]), '同一群 ID 不被旧身份的未决锁住');
@@ -1243,10 +1243,220 @@ test('同一台换了个人身份：草稿、提示、退群确认、行锁与�
   root = ME;
   await click(page, '刷新');
   assert.equal(create.value, '甲');
-  assert.ok(done('按公钥拉黑') && !disabled(done('按公钥拉黑')) && page.text().includes('现状：拉黑名单里现在没有这把公钥。'), '切回仍能核对');
+  assert.ok(done(`按公钥拉黑 ${BOB.slice(8, 16)}`) && !disabled(done(`按公钥拉黑 ${BOB.slice(8, 16)}`)) && page.text().includes('现状：拉黑名单里现在没有这把公钥。'), '切回仍能核对');
   await openGroup(page, '小组');
   assert.ok(page.text().includes('已退出群聊') && buttons(page, '确认退群').length === 0, '晚到的成功结在原身份');
   await openGroup(page, '另一组');
   assert.equal(titleInput(page).value, '乙', '原身份的改名稿还在');
   assert.deepEqual([sentOf(log, 'groupLeave').length, sentOf(log, 'groupBlock').length, sentOf(log, 'groupRename').length], [1, 1, 0]);
+});
+
+// ---- 按公钥拉黑与成员行拉黑：同一目标公钥共用在途 / 未决 ----
+// 三个群里都有 Bob（小组、已退群的旧群、另一组）；listed 时拉黑名单里也列着 Bob，但成员行没标已拉黑（只当现状）。
+const crowd = (listed = false) => {
+  const data = titled();
+  data.groups[2].members = [{ author: BOB, name: 'Bob', machine: key('f2'), self: false, link: 'ready', blocked: false }];
+  if (listed) data.blocked.push({ author: BOB, since: 1_800_000_000_000, name: 'Bob' });
+  return data;
+};
+// 当前展开的群里某成员那一行的「拉黑」按钮。
+const memberBlock = (page, name) => page.all(n => n.attrs.class === 'member' && n.isConnected && n.children[0].children[0].textContent === name)
+  .map(row => page.all(b => b.tag === 'button' && b.textContent === '拉黑', row)[0])[0];
+const blocked = log => sentOf(log, 'groupBlock').map(([input]) => input.author);
+const waitOf = (page, author) => labeled(page, `结束等待：按公钥拉黑 ${author.slice(8, 16)}`);
+
+test('按公钥拉黑先发：在途与未决时各群里同一公钥的成员行（含旧按钮、重画、收起再展开）都停用且点了不发；无关成员照常；快照已列入也不自动解锁，结束等待零写后才可再发', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const bobs = [];
+  let listed = false;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => crowd(listed),
+    groupBlock: msg => { if (msg.author !== BOB) return {}; const d = deferred(); bobs.push(d); return d.promise; },
+  } });
+  const block = inputOf(page, 'ed25519:… 公钥');
+  await openGroup(page, '小组');
+  const stale = memberBlock(page, 'Bob');
+  type(block, ` ${BOB} `);
+  await click(page, '按公钥拉黑');
+  assert.ok(disabled(memberBlock(page, 'Bob')) && disabled(memberBlock(page, '路人')), '在途时全页锁');
+  stale.click();
+  await flush();
+  await timeout(t);
+  assert.ok(page.text().includes('没等到回复，结果待确认'));
+  assert.ok(disabled(memberBlock(page, 'Bob')), '未决：同一公钥的成员行停用');
+  assert.ok(!disabled(memberBlock(page, '路人')), '无关成员不被误锁');
+  stale.click();
+  memberBlock(page, 'Bob').click();
+  page.intervals[0]();
+  await flush();
+  memberBlock(page, 'Bob').click();
+  await flush();
+  for (const title of ['另一组', '旧群']) {
+    await openGroup(page, title);
+    assert.ok(disabled(memberBlock(page, 'Bob')), `${title} 里的 Bob 也停用`);
+    memberBlock(page, 'Bob').click();
+    await flush();
+  }
+  await openGroup(page, '小组');
+  await openGroup(page, '小组');
+  await openGroup(page, '小组');
+  assert.ok(disabled(memberBlock(page, 'Bob')), '收起再展开仍停用');
+  memberBlock(page, 'Bob').click();
+  await flush();
+  assert.deepEqual(blocked(log), [BOB], '同一目标只发过表单那一笔');
+  memberBlock(page, '路人').click();
+  await flush();
+  assert.deepEqual(blocked(log), [BOB, STRANGER], '无关目标照常可发');
+  listed = true;
+  await click(page, '刷新');
+  assert.ok(page.text().includes('现状：拉黑名单里现在有这把公钥。'));
+  assert.ok(disabled(memberBlock(page, 'Bob')) && disabled(buttons(page, '按公钥拉黑')[0]) && !disabled(waitOf(page, BOB)), '已列入只当现状，不解锁');
+  waitOf(page, BOB).click();
+  await flush();
+  assert.deepEqual(blocked(log), [BOB, STRANGER], '结束等待零写入');
+  assert.ok(!disabled(memberBlock(page, 'Bob')) && !disabled(buttons(page, '按公钥拉黑')[0]));
+  memberBlock(page, 'Bob').click();
+  await flush();
+  assert.deepEqual(blocked(log), [BOB, STRANGER, BOB], '显式再点才再发');
+  bobs[0].resolve({});
+  await flush();
+  assert.ok(disabled(memberBlock(page, 'Bob')), '已结束等待的旧回执不结算新提交');
+  bobs[1].resolve({});
+  await flush();
+  assert.ok(page.text().includes('已拉黑'));
+  assert.equal(block.value, ` ${BOB} `, '成员行的结算不清公钥表单里的草稿');
+});
+
+test('成员行先拉黑：表单填同一公钥（含首尾空白）即停用，点了、重画后再点都不发；改填别的公钥可用；群收起、消失后仍按目标核对；晚到回执只结算原操作、不清表单草稿', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const bobs = [];
+  let gone = false;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => { const d = crowd(); if (gone) d.groups = d.groups.filter(one => !one.members.some(m => m.author === BOB)); return d; },
+    groupBlock: msg => { if (msg.author !== BOB) return {}; const d = deferred(); bobs.push(d); return d.promise; },
+  } });
+  const block = inputOf(page, 'ed25519:… 公钥');
+  await openGroup(page, '另一组');
+  memberBlock(page, 'Bob').click();
+  await flush();
+  await timeout(t);
+  type(block, `  ${BOB}`);
+  assert.ok(disabled(buttons(page, '按公钥拉黑')[0]) && disabled(labeled(page, '取消按公钥拉黑')), '表单填同一目标即停用');
+  await click(page, '按公钥拉黑');
+  page.intervals[0]();
+  await flush();
+  assert.ok(disabled(buttons(page, '按公钥拉黑')[0]), '重画后仍停用');
+  await click(page, '按公钥拉黑');
+  await openGroup(page, '小组');
+  assert.ok(disabled(memberBlock(page, 'Bob')), '别的群里同一公钥也停用');
+  memberBlock(page, 'Bob').click();
+  await flush();
+  assert.deepEqual(blocked(log), [BOB], '同一目标只发过成员行那一笔');
+  type(block, CAROL);
+  assert.ok(!disabled(buttons(page, '按公钥拉黑')[0]), '别的公钥不被误锁');
+  await openGroup(page, '小组');
+  assert.ok(page.text().includes(BOB) && !disabled(waitOf(page, BOB)), '群收起后仍能按目标核对');
+  gone = true;
+  await click(page, '刷新');
+  assert.ok(!page.text().includes('小组') && page.text().includes('现状：拉黑名单里现在没有这把公钥。') && !disabled(waitOf(page, BOB)), '群消失后仍能核对');
+  bobs[0].resolve({});
+  await flush();
+  assert.ok(page.text().includes('已拉黑') && waitOf(page, BOB) === undefined, '晚到的成功结算原操作');
+  assert.equal(block.value, CAROL, '不清表单里的无关草稿');
+  type(block, BOB);
+  assert.ok(!disabled(buttons(page, '按公钥拉黑')[0]));
+  assert.deepEqual(blocked(log), [BOB]);
+});
+
+test('成员行拉黑 Bob 超时、群消失且名单还没有 Bob、新建群成功后 Bob 的成功回执才到：只结算这笔拉黑，按目标（完整公钥）记在拉黑名单下，不盖「群聊已创建」', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const bob = deferred();
+  let gone = false;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => { const d = crowd(); if (gone) d.groups = d.groups.filter(one => !one.members.some(m => m.author === BOB)); return d; },
+    groupBlock: () => bob.promise,
+  } });
+  await openGroup(page, '小组');
+  memberBlock(page, 'Bob').click();
+  await flush();
+  await timeout(t);
+  gone = true;
+  await click(page, '刷新');
+  assert.ok(page.text().includes('现状：拉黑名单里现在没有这把公钥。'));
+  type(inputOf(page, '群名'), '甲');
+  await click(page, '新建群聊');
+  assert.ok(page.text().includes('群聊已创建'));
+  bob.resolve({});
+  await flush();
+  assert.ok(page.text().includes('群聊已创建'), '不盖别的操作的提示');
+  const card = page.all(n => n.tag === 'li' && n.isConnected && n.textContent.includes(BOB))[0];
+  assert.ok(card?.textContent.includes('拉黑「Bob」') && card.textContent.includes('已拉黑'), 'Bob 的成功结果按目标（完整公钥）找得到，名字从同一快照的 friends 取');
+  assert.ok(waitOf(page, BOB) === undefined && !page.text().includes('结果待确认'), '待确认已解除');
+  assert.deepEqual([blocked(log), sentOf(log, 'groupCreate').length], [[BOB], 1], '没有重复写入');
+});
+
+// 拉黑名单下按目标列的结果卡（不含名单本身的行）的文字，以及名单里某把公钥那一行的「解除拉黑」。
+const resultOf = (page, author) => page.all(n => n.tag === 'li' && n.isConnected && n.children[0]?.attrs?.class === 'name' && n.textContent.includes(author))[0]?.textContent;
+const unblockOf = (page, author) => page.all(n => n.tag === 'li' && n.isConnected && n.textContent.includes(author)).map(li => page.all(b => b.tag === 'button' && b.textContent === '解除拉黑', li)[0]).find(Boolean);
+const listed = list => () => ({ ...crowd(), blocked: list().map(author => ({ author, since: 1_800_000_000_000, name: author === BOB ? 'Bob' : '' })) });
+
+test('正常拉黑后解除：解除失败不算成功、旧结果留着；明确成功才清掉同一目标的「已拉黑」，别的目标留着，刷新为空后不再并列旧结果', async t => {
+  let list = [], unblock = () => { throw new Error('后端忙'); };
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: listed(() => list),
+    groupBlock: msg => { list = [...list, msg.author]; return {}; },
+    groupUnblock: msg => unblock(msg),
+  } });
+  await openGroup(page, '小组');
+  memberBlock(page, 'Bob').click();
+  await flush();
+  type(inputOf(page, 'ed25519:… 公钥'), CAROL);
+  await click(page, '按公钥拉黑');
+  assert.ok(resultOf(page, BOB)?.includes('已拉黑') && resultOf(page, CAROL)?.includes('已拉黑'));
+  unblockOf(page, BOB).click();
+  await flush();
+  assert.ok(page.text().includes('后端忙') && resultOf(page, BOB)?.includes('已拉黑'), '解除失败不算成功');
+  unblock = msg => { list = list.filter(one => one !== msg.author); return {}; };
+  unblockOf(page, BOB).click();
+  await flush();
+  assert.ok(page.text().includes('已解除拉黑') && resultOf(page, BOB) === undefined, '解除成功清掉 Bob 旧的「已拉黑」');
+  assert.ok(resultOf(page, CAROL)?.includes('已拉黑'), '别的目标的结果留着');
+  unblockOf(page, CAROL).click();
+  await flush();
+  assert.ok(page.text().includes('没有被拉黑的公钥。') && !page.text().includes('已拉黑'), '名单为空时不再并列旧结果');
+  assert.deepEqual([blocked(log), sentOf(log, 'groupUnblock').map(([input]) => input.author)], [[BOB, CAROL], [BOB, BOB, CAROL]]);
+});
+
+test('先解除拉黑成功、更早那笔拉黑的成功回执才到：不恢复「已拉黑」；未决期间核对与防重仍在，之后新拉黑照常记结果', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const bobs = [];
+  let list = [];
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: listed(() => list),
+    groupBlock: () => { const d = deferred(); bobs.push(d); return d.promise; },
+    groupUnblock: msg => { list = list.filter(one => one !== msg.author); return {}; },
+  } });
+  await openGroup(page, '小组');
+  memberBlock(page, 'Bob').click();
+  await flush();
+  await timeout(t);
+  list = [BOB];
+  await click(page, '刷新');
+  assert.ok(page.text().includes('现状：拉黑名单里现在有这把公钥。'));
+  unblockOf(page, BOB).click();
+  await flush();
+  assert.ok(page.text().includes('已解除拉黑'));
+  assert.ok(disabled(memberBlock(page, 'Bob')) && waitOf(page, BOB), '解除成功不动这笔拉黑的未决核对与防重');
+  memberBlock(page, 'Bob').click();
+  await flush();
+  bobs[0].resolve({});
+  await flush();
+  assert.equal(resultOf(page, BOB), undefined, '旧拉黑的晚到成功不恢复「已拉黑」');
+  assert.ok(waitOf(page, BOB) === undefined && page.text().includes('已解除拉黑') && !page.text().includes('已拉黑'));
+  memberBlock(page, 'Bob').click();
+  await flush();
+  bobs[1].resolve({});
+  await flush();
+  assert.ok(resultOf(page, BOB)?.includes('已拉黑'), '之后的新拉黑照常记结果');
+  assert.deepEqual([blocked(log), sentOf(log, 'groupUnblock').length], [[BOB, BOB], 1]);
 });
