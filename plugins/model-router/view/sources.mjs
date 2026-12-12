@@ -3,6 +3,8 @@
 // API Key 只存在密码框与这个模块的一个局部变量里：不回显、不进查询串与视图状态，提交保存时就清空（只留在那一次请求体里）；留空保存发 keep，新值发 set，「清除 Key」发 clear。
 // 表单底栏左「取消」、右「新建来源」或「保存」，测试与拉型号在正文。保存在途时表单冻结，切持有机、新建、切编辑、取消一律不动它；持有机明确拒绝（4xx）就地报错、留非敏感草稿，
 // 结果不明（连不上、超时、5xx）锁住保存，给只读的「核对保存结果」读原持有机现状。删除的二次确认左「取消」、右「删除这条来源」，结果不明的同样先核对。
+// 「目标持有机」下拉显示的那台（没选过时是第一次显示的默认那台）就是目标，机器列表变化不会把它换成别的；新建表单在打开那一刻绑定它，之后只随人明确改选到仍在的机器而换（换机清空密码框）。
+// 目标从机器列表里消失时，下拉标出它不可用，「新建 Source」、新建、测试、拉型号一律不发，直到它回来或人另选。
 // 同一持有机上同一 id 的保存与删除互斥（按持有机 + id 认，别机的同名来源不受影响）。删除一律是条件删除：绑定确认时看到的持有机、id 与配置版本，版本对不上持有机回 409、什么也没动。
 // 外来文字（名称、地址、型号、错误）只经 textContent / 文本节点渲染。
 import { AUTH_MODES, CAPABILITIES, PROTOCOLS } from '../lib/protocols.mjs';
@@ -75,8 +77,11 @@ export function createSources({ nodes, sources, refresh }) {
   const keyBox = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'API Key', oninput: event => { if (form && !frozen()) secret = event.target.value; } });
   const wipe = () => { secret = ''; keyBox.value = ''; };
 
-  const chosen = () => { const list = nodes(); return (list.find(node => node.owner === target) ?? list.find(node => node.local) ?? list[0])?.owner ?? null; };
-  const nameOf = owner => nodes().find(node => node.owner === owner)?.name ?? owner;
+  // 「来源」页签第一次实际显示出可选机器时才定下默认那台（优先本机），之后不随列表变；没打开前的后台绘制不定、也不据此发请求。
+  const chosen = () => { const list = nodes(); if (active) target ??= (list.find(node => node.local) ?? list[0])?.owner ?? null; return target; };
+  const present = owner => nodes().some(node => node.owner === owner);
+  const seen = new Map();   // 持有机 → 画下拉时见过的名字：它消失后仍按名字说
+  const nameOf = owner => nodes().find(node => node.owner === owner)?.name ?? seen.get(owner) ?? owner;
   const rowKey = source => `${source.owner}/${source.id}`;
   const keyUsed = () => form.authMode !== 'none' && secret !== '';
   // 表单的写阶段：saving 在途、unknown 结果不明、checking 核对中。有写阶段时表单冻结，切持有机、新建、切编辑都不动它。
@@ -85,6 +90,11 @@ export function createSources({ nodes, sources, refresh }) {
   // 正在保存（含结果不明、核对中）的那条：按提交时的持有机与 id 认。
   const savingKey = () => (form?.phase ? `${form.sent.owner}/${form.sent.config.id}` : null);
   const formKey = () => `${formOwner()}/${form.id.trim()}`;
+  // 新建表单绑定的持有机已不在机器列表里（编辑表单照旧绑定来源自己的持有机）。
+  const lost = () => Boolean(form && !form.editing && !present(form.owner));
+  const listed = () => [...nodes()].sort((a, b) => Number(b.local) - Number(a.local) || a.name.localeCompare(b.name));
+  const nodesKey = () => JSON.stringify(listed().map(node => [node.owner, node.name, node.local]));
+  let drawnNodes = '';   // 上次画管理区时的机器列表：只在它变了时重画
 
   async function loadList(owner) {
     lists.set(owner, { state: 'loading' }); drawManage();
@@ -182,7 +192,8 @@ export function createSources({ nodes, sources, refresh }) {
   }
 
   // ——— 表单 ———
-  const formOwner = () => form.owner ?? chosen();
+  const formOwner = () => form.owner;
+  const lostText = () => `${nameOf(form.owner)} 已不在机器列表里（离线、移除或卸载了模型路由）：新建、测试与拉取型号都不会发出。等它回来，或在上面「目标持有机」里明确另选一台（另选会清空已填的 API Key，其余草稿保留）`;
   function configOf() {
     const models = form.models.split(/[\n,，]/).map(item => item.trim()).filter(Boolean);
     return {
@@ -201,6 +212,7 @@ export function createSources({ nodes, sources, refresh }) {
   // 保存在途时切换表单的路径都被锁住，不会有别的表单；提交时就清掉密码框与 secret：Key 原文只在这一次请求体里。提交了 Key 却没存下的，标 rekey：重填前不许留空保存（否则会静默变成 keep）。
   async function submit() {
     if (form.busy || frozen()) return;
+    if (lost()) { drawForm(); return; }   // 只重画出提示，不留一条目标回来后过时的错误
     if (deleting.has(formKey())) { refuse(`${nameOf(formOwner())} 上「${form.id.trim()}」的删除还没结案，先等删除完成或核对删除结果`); return; }
     if (form.rekey && !keyUsed() && !form.clearKey && form.authMode !== 'none') { refuse('上次提交的 API Key 已清除，请重新填写后再保存；不改 Key 就点「取消」重新打开'); return; }
     let body;
@@ -272,6 +284,7 @@ export function createSources({ nodes, sources, refresh }) {
   // 当前表单草稿的临时测试或拉型号。草稿要鉴权、没填临时 Key、又是已配 Key 的已保存来源时：连接配置没改就让持有机用已保存的配置与 Key（{ id }）；改过就拒绝，绝不退回测旧配置。其余情况带这份草稿发临时探测（填了 Key 才带，只在这一次请求里用）。
   async function probe(kind) {
     if (form.busy || frozen()) return;
+    if (lost()) { drawForm(); return; }   // 只重画出提示，不留一条目标回来后过时的错误
     let request;
     try {
       const config = configOf();
@@ -308,12 +321,13 @@ export function createSources({ nodes, sources, refresh }) {
   }
   function drawForm() {
     if (!form) { fill(parts.form); return; }
-    const owner = formOwner(), phase = form.phase, idle = !form.busy && !frozen();
+    const owner = formOwner(), phase = form.phase, gone = lost(), idle = !form.busy && !frozen() && !gone;
     keyBox.setAttribute('placeholder', form.rekey ? '上次提交的 Key 已清除，请重新填写' : form.editing ? (form.keySet ? '已配置；留空保留原 Key，填新值则替换' : '未配置；填写后设置') : '可稍后再配置');
     if (frozen()) keyBox.setAttribute('disabled', ''); else keyBox.removeAttribute('disabled');
     fill(parts.form,
       h('h3', {}, form.editing ? `编辑 ${form.id}` : '新建 Source'),
       h('p', { class: 'secondary small' }, `写入目标持有机：${owner ? nameOf(owner) : '（没有可写的节点）'}`),
+      gone ? h('p', { class: 'warn' }, lostText()) : null,
       field('标识 id（单机唯一，创建后不可改）', text('id', '标识 id', form.editing ? { readonly: true } : {})),
       field('名称', text('name', '名称')),
       field('协议', pick(form.protocol, Object.entries(PROTOCOL_LABELS), '协议', value => { form.protocol = value; if (!form.editing) form.capabilities = [...PROTOCOLS[value].capabilities]; }), `直连路径后缀：${SUFFIXES[form.protocol]}`),
@@ -381,19 +395,31 @@ export function createSources({ nodes, sources, refresh }) {
       }) : empty('空间里还没有来源：在下面选一台目标持有机，点「新建 Source」添加第一条上游连接。'));
   }
   function drawManage() {
-    const owner = chosen(), list = lists.get(owner), options = [...nodes()].sort((a, b) => Number(b.local) - Number(a.local) || a.name.localeCompare(b.name));
+    const owner = chosen(), list = lists.get(owner), gone = Boolean(owner) && !present(owner), options = listed();
+    drawnNodes = nodesKey();
+    for (const node of options) seen.set(node.owner, node.name);
     fill(parts.manage,
-      h('h2', {}, '管理来源', owner ? act('重新读取', () => loadList(owner), { disabled: list?.state === 'loading' }) : null),
+      h('h2', {}, '管理来源', owner && !gone ? act('重新读取', () => loadList(owner), { disabled: list?.state === 'loading' }) : null),
       h('div', { class: 'card' },
         h('div', { class: 'line' }, h('span', { class: 'secondary' }, '目标持有机'),
-          h('select', { 'aria-label': '目标持有机', disabled: locked(), onchange: event => { if (locked()) { drawManage(); return; } target = event.target.value; epoch++; loadList(target); drawForm(); } },
-            options.map(node => h('option', { value: node.owner, selected: node.owner === owner }, `${node.name}${node.local ? '（本机）' : ''}`)))),
-        h('p', { class: 'secondary small' }, !owner ? '没有可用的节点。' : !list ? '还没有读取这台机器上的配置。'
+          h('select', { 'aria-label': '目标持有机', disabled: locked(), onchange: event => {
+            if (locked() || !present(event.target.value)) { drawManage(); return; }   // 选的机器已不在（含没重画的旧下拉）：不改绑、不动输入、不发请求
+            target = event.target.value; epoch++;
+            if (form && !form.editing && form.owner !== target) { form.owner = target; form.note = null; wipe(); }   // 明确改选才换新建表单的目标，为上一台填的 Key 不带过去
+            loadList(target); drawForm();
+          } },
+            options.map(node => h('option', { value: node.owner, selected: !gone && node.owner === owner }, `${node.name}${node.local ? '（本机）' : ''}`)),
+            gone ? h('option', { value: owner, selected: true }, `${nameOf(owner)}（已不可用）`) : null)),
+        h('p', { class: 'secondary small' }, gone ? `${nameOf(owner)} 已不在机器列表里。` : !owner ? '没有可用的节点。' : !list ? '还没有读取这台机器上的配置。'
           : list.state === 'loading' ? '读取中…' : list.state === 'error' ? `读不到 ${nameOf(owner)} 的配置：${list.error}` : `${nameOf(owner)} 上有 ${list.items.length} 条来源配置`),
-        h('div', { class: 'line' }, act('新建 Source', () => { if (locked()) return; form = blankForm(); epoch++; note = null; wipe(); draw(); }, { disabled: !owner || locked() })),
+        h('div', { class: 'line' }, act('新建 Source', () => {
+          if (locked() || owner !== target || !present(owner)) { drawManage(); return; }   // 只按画出时显示、且仍是当前选择又还在的那台新建（含没重画的旧按钮）
+          form = { ...blankForm(), owner }; epoch++; note = null; wipe(); draw();
+        }, { disabled: !owner || gone || locked() })),
         parts.form));
     drawForm();
   }
-  function draw() { drawOverview(); drawManage(); if (active && chosen() && !lists.has(chosen())) loadList(chosen()); }
-  return { node: root, draw, activate: on => { active = on; if (on) draw(); } };
+  function draw() { drawOverview(); drawManage(); if (active && present(chosen()) && !lists.has(target)) loadList(target); }
+  // sync()：目录记录变了时调用，只在机器列表（增删、改名）变了时重画管理区，平时不打断正在输入的表单。
+  return { node: root, draw, sync: () => { if (nodesKey() !== drawnNodes) drawManage(); }, activate: on => { active = on; if (on) draw(); } };
 }

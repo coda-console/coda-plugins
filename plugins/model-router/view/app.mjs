@@ -54,6 +54,7 @@ function onChange({ type, entry }) {
   if (type === 'DELETED') records.delete(entry.id); else { records.set(entry.id, entry); failed.delete(entry.id); }
   if (!ready) return;
   redraw();
+  sourcesTab.sync();
   if (!anchor || !anchorNode()) connect().then(drawAll);
   else if (!loaded && !dirty && status) { loadDraft(); drawEditor(); }
 }

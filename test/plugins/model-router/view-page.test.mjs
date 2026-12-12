@@ -1891,3 +1891,177 @@ test('旧确认取消后重新打开：旧的「删除这条来源」「取消�
   assert.equal(rig.entry, null);
   assert.ok(v.text().includes('已删除「D 重建」（rig）'));
 });
+
+// ——— 新建表单绑定打开时的持有机 ———
+// 新建表单在打开那一刻绑定显示的持有机；目标从机器列表里消失（watch 交来 DELETED）时，新建、测试、拉型号都不发，也不改发到锚点或别的机器，直到它回来或人明确另选。
+const LOST = '已不在机器列表里';
+const FORM_ACTIONS = [['新建来源', '/sources'], ['测试当前配置', '/sources/test'], ['拉取并回填型号', '/sources/models']];
+async function draftOnRig(t) {
+  const v = await openSources(t);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('名称')[0], '新来源');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  await v.pick(v.labelled('鉴权方式')[0], 'none');
+  return v;
+}
+const dropRig = async v => { v.log.feed({ type: 'DELETED', id: 'rec-y', entry: entryOf(Y) }); await flush(); };
+for (const [label, path] of FORM_ACTIONS) {
+  test(`新建表单的目标 rig 消失（锚点仍是 Mac）：「${label}」零误发，重绘与旧按钮也不绕过；rig 回来后发往 rig`, async t => {
+    const v = await draftOnRig(t);
+    const stale = v.buttons(label)[0];
+    await dropRig(v);
+    const shown = v.buttons(label)[0];
+    await v.click(stale);
+    assert.deepEqual(v.admin.posts(), [], '没重绘的旧按钮不发');
+    await v.click(shown);
+    assert.deepEqual(v.admin.posts(), [], '当前按钮也不发');
+    assert.ok(v.log.queries.every(q => q.ref.id === 'rec-x'), '锚点一直是 Mac');
+    assert.ok(v.text().includes('写入目标持有机：rig') && v.text().includes(`rig ${LOST}`), '仍写原目标，并明确提示');
+    assert.equal(v.buttons(label)[0].attrs.disabled, '');
+    await v.click(v.buttons('刷新')[0]);
+    assert.ok(v.text().includes('写入目标持有机：rig') && v.text().includes(`rig ${LOST}`), '整页重绘后仍是 rig');
+    await v.click(v.buttons(label)[0]);
+    assert.deepEqual(v.admin.posts(), [], '没有任何 POST，尤其没有发往 Mac');
+    assert.equal(v.labelled('标识 id')[0].attrs.value, 'n1', '非敏感草稿留着');
+    v.log.feed({ type: 'ADDED', id: 'rec-y', entry: entryOf(Y) });
+    await flush();
+    assert.ok(!v.text().includes(LOST));
+    assert.equal(v.buttons(label)[0].attrs.disabled, undefined);
+    await v.click(v.buttons(label)[0]);
+    assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path]), [['owner-y', path]]);
+  });
+  test(`新建表单的目标 rig 消失后明确另选 Mac：「${label}」才发往 Mac，草稿留着`, async t => {
+    const v = await draftOnRig(t);
+    await dropRig(v);
+    const select = v.labelled('目标持有机')[0];
+    assert.deepEqual(select.children.map(option => [option.attrs.value, option.textContent, option.attrs.selected]), [['owner-x', 'Mac（本机）', undefined], ['owner-y', 'rig（已不可用）', '']], '下拉仍显示原目标');
+    await v.pick(select, 'owner-x');
+    assert.ok(v.text().includes('写入目标持有机：Mac') && !v.text().includes(LOST));
+    await v.click(v.buttons(label)[0]);
+    const [call] = v.admin.posts();
+    assert.deepEqual([v.admin.posts().length, call.owner, call.path], [1, 'owner-x', path]);
+    assert.equal((call.body.source ?? call.body).baseUrl, 'https://n.example.com/v1');
+  });
+}
+
+test('默认选中的本机作新建目标：它消失、锚点换到 rig 也不改发 rig；明确改选 rig 时不带上为 Mac 填的 Key', async t => {
+  const v = await openSources(t);
+  await v.click(v.buttons('新建 Source')[0]);
+  assert.ok(v.text().includes('写入目标持有机：Mac'));
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  const keyBox = v.labelled('API Key')[0];
+  keyBox.value = SECRET;
+  await v.type(keyBox, SECRET);
+  v.log.feed({ type: 'DELETED', id: 'rec-x', entry: entryOf(X) });
+  await flush();
+  for (const button of FORM_ACTIONS.map(([label]) => v.buttons(label)[0])) {
+    await v.click(button);
+    assert.deepEqual(v.admin.posts(), [], '不改发到新锚点 rig');
+  }
+  assert.equal(v.log.queries.at(-1).ref.id, 'rec-y', '锚点换到了 rig');
+  assert.ok(v.text().includes('写入目标持有机：Mac') && v.text().includes(`Mac ${LOST}`));
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  assert.ok(v.text().includes('写入目标持有机：rig'));
+  assert.equal(keyBox.value, '', '换机时清掉为上一台填的 Key');
+  await v.click(v.buttons('新建来源')[0]);
+  const [call] = v.admin.posts();
+  assert.deepEqual([call.owner, call.body.id, call.body.apiKeyAction, 'apiKey' in call.body], ['owner-y', 'n1', 'keep', false]);
+});
+
+test('选中 rig 后它消失、还没开表单：「新建 Source」不回退到 Mac，旧按钮与重绘都守住；rig 回来或明确另选 Mac 才可新建', async t => {
+  const v = await openSources(t);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  const stale = v.buttons('新建 Source')[0];
+  v.admin.calls.length = 0;
+  await dropRig(v);
+  await v.click(stale);
+  assert.equal(v.labelled('标识 id').length, 0, '没重绘的旧按钮不在 Mac 上开表单');
+  assert.deepEqual(v.labelled('目标持有机')[0].children.map(option => [option.textContent, option.attrs.selected]), [['Mac（本机）', undefined], ['rig（已不可用）', '']]);
+  assert.ok(v.text().includes(`rig ${LOST}`));
+  assert.equal(v.buttons('新建 Source')[0].attrs.disabled, '');
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.click(v.buttons('刷新')[0]);
+  await v.click(v.buttons('新建 Source')[0]);
+  assert.equal(v.labelled('标识 id').length, 0);
+  assert.ok(v.text().includes('rig（已不可用）'), '重绘后仍是 rig');
+  assert.deepEqual(v.admin.calls.filter(call => call.owner !== 'owner-x' || call.method !== 'GET'), [], '不向任何机器写，也不读 rig');
+  v.log.feed({ type: 'ADDED', id: 'rec-y', entry: entryOf(Y) });
+  await flush();
+  await v.click(v.buttons('新建 Source')[0]);
+  assert.ok(v.text().includes('写入目标持有机：rig'), 'rig 回来后照常新建');
+  await v.click(v.buttons('取消')[0]);
+  await dropRig(v);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-x');
+  await v.click(v.buttons('新建 Source')[0]);
+  assert.ok(v.text().includes('写入目标持有机：Mac'), '明确另选 Mac 后可新建');
+});
+
+test('已有 rig 草稿时 rig 消失：「新建 Source」的旧按钮与当前按钮都不清稿、不换到 Mac', async t => {
+  const v = await draftOnRig(t);
+  const stale = v.buttons('新建 Source')[0];
+  await dropRig(v);
+  await v.click(stale);
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.click(v.buttons('刷新')[0]);
+  assert.deepEqual(['标识 id', '名称', '接口地址 baseUrl'].map(label => v.labelled(label)[0].attrs.value), ['n1', '新来源', 'https://n.example.com/v1'], '草稿原样留着');
+  assert.ok(v.text().includes('写入目标持有机：rig') && v.text().includes(`rig ${LOST}`));
+  assert.deepEqual(v.admin.posts(), []);
+});
+
+test('目标 Mac 还在、备选 rig 消失：下拉随即去掉 rig；旧下拉选 rig 不改绑、不清 Key、不发请求；明确换到可用的 rig 才清 Key', async t => {
+  const v = await openSources(t);
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  const keyBox = v.labelled('API Key')[0];
+  keyBox.value = SECRET;
+  await v.type(keyBox, SECRET);
+  const stale = v.labelled('目标持有机')[0];
+  v.admin.calls.length = 0;
+  await dropRig(v);
+  await v.pick(stale, 'owner-y');
+  assert.equal(keyBox.value, SECRET, '已填的 Key 留着');
+  assert.ok(v.text().includes('写入目标持有机：Mac'));
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 'n1');
+  assert.deepEqual(v.admin.calls, [], '不向失效的 rig 发任何请求');
+  assert.deepEqual(v.labelled('目标持有机')[0].children.map(option => option.textContent), ['Mac（本机）'], '选项随机器列表更新');
+  await v.click(v.buttons('测试当前配置')[0]);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.body.apiKey]), [['owner-x', SECRET]], 'Key 仍在这一台的表单里');
+  v.log.feed({ type: 'ADDED', id: 'rec-y', entry: entryOf(Y) });
+  await flush();
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  assert.ok(v.text().includes('写入目标持有机：rig'));
+  assert.equal(keyBox.value, '', '明确换到可用的另一台清掉原机 Key');
+  await v.click(v.buttons('新建来源')[0]);
+  const call = v.admin.posts().at(-1);
+  assert.deepEqual([call.owner, call.body.id, call.body.apiKeyAction, 'apiKey' in call.body], ['owner-y', 'n1', 'keep', false]);
+});
+
+test('停在「路由组」时 Mac 消失、rig 还在：首次进「来源」才定默认目标，选中 rig、读 rig 的配置并能在 rig 新建；之后切页签与 Mac 回来都不改绑', async t => {
+  const admin = fakeAdmin(t, { entries: { 'owner-y': [entry(4, { owner: 'owner-y' })] } });
+  const v = await open(t, [node('x', 'Mac', { local: true, sources: SOURCES }), Y]);
+  v.log.feed({ type: 'DELETED', id: 'rec-x', entry: entryOf(X) });
+  await flush();
+  assert.deepEqual(admin.calls, [], '没打开「来源」之前不碰 source-admin');
+  await v.click(tabsOf(v)[1]);
+  assert.deepEqual(v.labelled('目标持有机')[0].children.map(option => [option.attrs.value, option.textContent, option.attrs.selected]), [['owner-y', 'rig', '']]);
+  assert.deepEqual(admin.calls.map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-y']]);
+  assert.ok(v.text().includes('rig 上有 1 条来源配置') && !v.text().includes(LOST));
+  assert.equal(v.buttons('新建 Source')[0].attrs.disabled, undefined);
+  await v.click(v.buttons('新建 Source')[0]);
+  assert.ok(v.text().includes('写入目标持有机：rig'));
+  await v.click(v.buttons('取消')[0]);
+  await v.click(tabsOf(v)[0]);
+  v.log.feed({ type: 'ADDED', id: 'rec-x', entry: entryOf(X) });
+  await flush();
+  await v.click(tabsOf(v)[1]);
+  assert.deepEqual(v.labelled('目标持有机')[0].children.map(option => [option.attrs.value, option.attrs.selected]), [['owner-x', undefined], ['owner-y', '']], '本机回来也不改绑已显示的 rig');
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  await v.click(v.buttons('新建来源')[0]);
+  assert.deepEqual(admin.posts().map(call => [call.owner, call.path, call.body.id]), [['owner-y', '/sources', 'n1']]);
+});
