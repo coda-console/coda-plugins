@@ -6,6 +6,14 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash（含后台命令的 `workspace__bash_output`、`workspace__bash_stop`，主控有这两个工具才有）由主控执行，Bash 走 Coda 审批。借用会话里给主控和各 MCP 的 HTTP 配置都带 `timeout: 660000`（毫秒）：Claude Code 对 HTTP MCP 的单次调用默认只等 60 秒，会让主控转发的远程执行（最长 600 秒）在 60 秒撞上 `The operation timed out.`。放行的主控工具是 `workspace__` 开头的那些，其余主控工具不放行；只有前三个工具的旧主控照常使用。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
 
+## 隔离运行时（1.26.3）
+
+封装按线程、借用按参与者保留独立的空工作目录、HOME、SDK 配置与历史。只有原生登录存储沿用本机设置。冷恢复沿用私有历史，刷新历史快照中的工具声明。旧借用历史按原工作目录迁入，清理会话时一并删除。普通本机编码会话仍使用项目目录和本机 HOME。
+
+协商名单没有 `workspace` 时仅连接具名服务。旧桥没有传名单时探测根服务的全部工具页。明确未授权或没有工作区工具时省略根服务，发现失败则拒绝打开。没有任何服务时仍禁用原生工具。入口保持 `dontAsk`，只允许注册服务的工具。
+
+运行时分别报告凭据和本次目录探测状态，缓存兜底会标明原因。两个入口均支持系统提示、图片输入和图片工具结果，回环测试中小图和超过 16 KiB 的 PNG 均内联，没有额外元工具。
+
 ## 封装会话（`CODA_AGENT_POLICY=packaged`）
 
 宿主设 `CODA_AGENT_POLICY=packaged` 启动入口时（`"packaged": true`），会话是封装会话：Agent 的工具只有宿主在 `session/new`、`session/load` 的 `mcpServers` 里交来的 stdio 服务（如 `coda`）。该变量未设是普通会话，设了而不是 `packaged`（含空字符串）一律拒绝：`entry.mjs` 往 stderr 写原因并以退出码 1 结束，`ClaudeSession` 抛错。封装与好友借用（`CODA_CLAUDE_FRIEND_MCP`、隔离入口）互斥，同时出现同样拒绝。校验在 `agent/policy.mjs`。
@@ -14,7 +22,7 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 - **没有原生工具、Skill、斜杠命令：** `tools: []`（`--tools ''`）、`--disable-slash-commands`；`additionalDirectories` 不论宿主或调用方是否传入都丢弃。
 - **不读外部配置、不走外部 MCP：** `settingSources: []`（`--setting-sources ''`）、`--strict-mcp-config`，并总是写出 `{ mcpServers }` 的 `mcp-config` 文件，没有 MCP 服务也是 `{ mcpServers: {} }`，Claude Code 不会回头找默认或项目里的 MCP；`ENABLE_CLAUDEAI_MCP_SERVERS=false` 关掉 claude.ai 的连接器。
-- **没有宿主的环境和 Shell：** 不启会话 Shell；Claude 进程环境里删掉 `CLAUDE_CODE_SHELL` 和所有 `CODA_*`（先把 `CODA_SESSION_TMP` 写进 `CLAUDE_CODE_TMPDIR`）。MCP 服务自己的 `env`（如 `CODA_TOKEN`）在 `mcp-config` 文件里，不受影响。
+- **没有宿主的环境和 Shell：** 不启会话 Shell；Claude 进程环境里删掉 `CLAUDE_CODE_SHELL` 和所有 `CODA_*`（临时文件放在独立的 `claude-tmp` 子目录）。MCP 服务自己的 `env`（如 `CODA_TOKEN`）在 `mcp-config` 文件里，不受影响。
 - **审批模式照常：** 封装与审批档正交，`default`、`plan`、`dontAsk`、`auto`、`bypassPermissions` 都能切（保留 `allowDangerouslySkipPermissions`）。`bypassPermissions` 只让传入的 MCP 工具不再询问，因为 `tools: []` 与 `strict-mcp-config` 之下没有别的工具可放行。`canUseTool` 另有一道：工具名不以 `mcp__<传入的服务名>__` 开头（含 `AskUserQuestion`）一律拒绝；传入服务的工具走审批卡片，卡片上只留「仅允许本次」和 `session`、`cliArg` 范围的规则建议，写 `userSettings`、`projectSettings`、`localSettings`、增删目录、切换模式的建议不展示。
 
 本地的 `claude.modelProviders`（如 DeepSeek 的 `anthropic-messages` 服务）和本机 Claude 登录照常可用。换模型（含在 Claude 自己的模型与服务的模型间重启查询）、换审批档和推理强度、`session/load` 续接，用的都是同一份封口后的启动参数。
@@ -23,7 +31,7 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 ## 受限会话的必选 MCP 服务
 
-Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP 服务可能还在连（`pending`）或刚失败（`failed`），会话照样开得起来。借用会话（必选的是 `controller` 和协商下来的 `friendMcpNames`）和封装会话（必选的是这次 `mcpServers` 写进 `mcp-config` 的全部服务）因此在每次起查询之后——开会话（`session/new`、`session/load`）、隔离借用从休眠唤醒、换到另一个服务的模型——先用 `mcpServerStatus()` 逐个核对：`connected` 才算好（工具表为空也算）；`pending` 或还没列出来的就等，`failed` 的用 `reconnectMcpServer` 重连后再看（正在换模型时后到的 `session/prompt` 也等这次核对结束，成功才发，失败一并拒绝），按 100 ms 起、至多 1 秒的退避，全部在约 10 秒的同一期限内（环境变量 `CODA_MCP_RETRY_BUDGET_MS` 可改，毫秒），在途的 SDK 请求、会话关闭或查询结束都会让它提前停。`needs-auth`、`disabled` 和主控显式拒绝（回环看到该服务的启动请求收到 HTTP 200 的 JSON-RPC `-32601`）不重试，直接以 -32603 报出原因，不算服务暂不可用。期满仍有服务没连上：开会话时关掉这个会话，错误带顶层 `data: { code: 'service_unavailable', effects: 'none' }`，宿主可以重开；唤醒或换模型时这一轮的输入不发给 Claude，`session/prompt` 以 `_meta.coda.failure: { kind: 'service_unavailable', input: 'not_accepted' }` 拒绝，唤醒的那个查询收掉、会话回到休眠等重投，换模型的照旧结束会话。普通会话（用户自己的全局或项目 MCP）、模型目录探测（`_meta.coda.probe`）和没有主控的目录探测会话不做这项核对；借用或封装会话以 `_meta.coda.probe: true` 打开的，之后的 `session/prompt` 与插话一律以 -32600 拒绝，不交给 Claude。
+Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP 服务可能还在连（`pending`）或刚失败（`failed`），会话照样开得起来。借用会话（只要求实际注册的服务就绪）和封装会话（必选的是这次 `mcpServers` 写进 `mcp-config` 的全部服务）因此在每次起查询之后——开会话（`session/new`、`session/load`）、隔离借用从休眠唤醒、换到另一个服务的模型——先用 `mcpServerStatus()` 逐个核对：`connected` 才算好（工具表为空也算）；`pending` 或还没列出来的就等，`failed` 的用 `reconnectMcpServer` 重连后再看（正在换模型时后到的 `session/prompt` 也等这次核对结束，成功才发，失败一并拒绝），按 100 ms 起、至多 1 秒的退避，全部在约 10 秒的同一期限内（环境变量 `CODA_MCP_RETRY_BUDGET_MS` 可改，毫秒），在途的 SDK 请求、会话关闭或查询结束都会让它提前停。`needs-auth`、`disabled` 和主控显式拒绝（回环看到该服务的启动请求收到 HTTP 200 的 JSON-RPC `-32601`）不重试，直接以 -32603 报出原因，不算服务暂不可用。期满仍有服务没连上：开会话时关掉这个会话，错误带顶层 `data: { code: 'service_unavailable', effects: 'none' }`，宿主可以重开；唤醒或换模型时这一轮的输入不发给 Claude，`session/prompt` 以 `_meta.coda.failure: { kind: 'service_unavailable', input: 'not_accepted' }` 拒绝，唤醒的那个查询收掉、会话回到休眠等重投，换模型的照旧结束会话。普通会话（用户自己的全局或项目 MCP）、模型目录探测（`_meta.coda.probe`）和没有主控的目录探测会话不做这项核对；借用或封装会话以 `_meta.coda.probe: true` 打开的，之后的 `session/prompt` 与插话一律以 -32600 拒绝，不交给 Claude。
 
 借用回环把 Claude Code 发给主控的 `initialize`、`notifications/initialized`、`tools/list`（都是 `POST`，不改主控上的任何东西）遇到转发异常或 HTTP 502/503/504 时，在约 5 秒内（同样受 `CODA_MCP_RETRY_BUDGET_MS` 控制）按 100 ms 起的指数退避重发，在途请求和退避共用这个期限；期满仍是 502/503/504 就只回这个状态码、不带正文，并记下该服务上游暂不可用，与 `-32601` 拒权分开记。`tools/call`、`GET`、`DELETE` 一律不重发。隔离借用（Core 入口）的会话与回环同进程，直接同步读这份内存记录；旧的好友流借用里会话在子进程 `agent/entry.mjs`，就绪核对期间挂着回环的 `GET <回环地址>?trouble`（只有这个连接的；具名服务的路由不带查询串，不会撞上），回环先推一行首份快照（记录为空也推）、之后每有变化就推一行，子进程写进自己的内存记录，核对结束、期限到、会话取消或查询结束时断开；推送连不上不影响会话。有服务 `failed`、要调 `reconnectMcpServer` 之前，子进程先在同一期限内等首份快照到（连不上也算到），免得父进程早已记下的拒权被空记录漏放去重连；全部 `connected` 时不等。子进程的回答经父进程转出时，凡是就绪核对报的「未能就绪」`service_unavailable`，只要父进程自己的记录里已有拒权，就改写成拒权错误（去掉 `data`），补上推送没赶上期限的那一刻。拿到服务状态后先看 `needs-auth`、`disabled` 和是否已全部 `connected`（全部连上就直接通过，不看这份记录），还有没连上的才对照记录：任一必选服务（含之前已连上的）已被主控显式拒权就按拒权报。期限到时即使在途的 `mcpServerStatus()` 或 `reconnectMcpServer()` 还挂着，也只同步对照这份记录、不再发任何请求，拒权优先，否则报暂不可用。
 
@@ -40,10 +48,10 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 ## MCP 配置不进命令行
 
 Coda 交来的 MCP 服务（含 `coda` 服务 `env` 里的令牌 `CODA_TOKEN`）若交给 SDK 的 `mcpServers`，会被写成 `--mcp-config '<JSON>'` 放进 Claude 进程的命令行参数，同一台机器上别的用户看得见。
-入口改为：会话打开时在系统临时目录下 `mkdtemp` 建目录（0700），把 `{ mcpServers }` 写进里面的 `mcp.json`（0600），用 `extraArgs` 交 `--mcp-config <路径>`。
-入口这一侧，令牌不再进命令行，只写进这个文件；会话结束（进程被关、查询自己结束）时连目录一起删。进程崩溃留下的目录不另外清理：令牌随托管记录作废，系统临时目录也会自己回收。没有 MCP 服务的会话不建目录。
+会话打开时在临时目录下（封装和借用使用各自私有的 TMPDIR） `mkdtemp` 建目录（0700），把 `{ mcpServers }` 写进里面的 `mcp.json`（0600），用 `extraArgs` 交 `--mcp-config <路径>`。
+入口这一侧，令牌不再进命令行，只写进这个文件；会话结束（进程被关、查询自己结束）时连目录一起删。进程崩溃留下的目录不另外清理：令牌随托管记录作废，系统临时目录也会自己回收。普通会话没有 MCP 服务时不建目录。封装和借用仍写入严格空配置。
 
-## 临时目录
+## 普通会话的临时目录
 
 Claude Code 自己会在系统临时目录下建 `claude-<uid>/<cwd 编码>/<原生会话号>/`（里面是 `scratchpad`、`tasks`），它没有回收，会话多了会写满磁盘。
 Coda 给会话一个临时目录时（环境变量 `CODA_SESSION_TMP`，绝对路径），入口把它交给 Claude Code 的环境变量 `CLAUDE_CODE_TMPDIR`，上面的目录就建在

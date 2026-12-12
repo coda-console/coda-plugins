@@ -2001,3 +2001,29 @@ test('a migrated v3 grant A and an explicit v4 machine grant B for the same mach
   assert.equal((await exec({ participant: PB }))?.id, B.id);
   assert.equal((await exec({ participant: PA }))?.id, A.id);
 });
+
+test('signed v2 metadata stays outside the legacy offer and each field is independently optional', async t => {
+  const capabilities = { isolation: 'app-sealed', mcpReload: 'cold-reload', systemPrompt: true,
+    modalities: { imageInput: true, imageToolResult: true }, residualMetaTools: ['list_resources'] };
+  const readiness = { installed: true, published: true, credentials: { state: 'missing' }, catalog: { state: 'empty' } };
+  const h = await lentQuota(t, { isolated: { ...agyIsolated, spec: { ...agyIsolated.spec, capabilities, readiness } } });
+  await legacyGrant(h, F1M, AGY, { label: '借用' });
+  const records = structuredClone(h.accord.records);
+  const [{ spec }] = targetsOf({ records }, F1M);
+  assert.deepEqual(spec.capabilities, capabilities);
+  assert.deepEqual(spec.readiness, readiness);
+  assert.equal('capabilities' in spec.isolatedRuntime || 'readiness' in spec.isolatedRuntime, false);
+  const gateway = borrowerOf(t, records, [KIND_AGENT_TARGETS]);
+  await gateway.start();
+  const catalog = () => gateway.targets()[0].catalog;
+  assert.deepEqual(catalog().readiness, readiness);
+  spec.readiness.credentials.reason = 'x'.repeat(201);
+  await gateway.refresh();
+  assert.deepEqual(catalog().capabilities, capabilities);
+  assert.equal(catalog().readiness, undefined);
+  spec.readiness = readiness;
+  spec.capabilities = { systemPrompt: true };
+  await gateway.refresh();
+  assert.deepEqual(catalog().readiness, readiness);
+  assert.equal(catalog().capabilities, undefined);
+});

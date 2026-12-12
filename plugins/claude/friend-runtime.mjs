@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, rm, rmdir, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, rm, rmdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
+import { chosenServices, listedModels } from './agent/providers.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 
 const KIND = 'claude/friend-runtime@1';
@@ -101,26 +102,33 @@ export async function activate(coda) {
     }
     return new Response(coda.frames.write(messages(), { heartbeatMs: 15_000 }), { headers: { 'content-type': 'application/x-ndjson' } });
   });
+  async function remove(directory) {
+    const exists = await stat(directory).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!exists) return;
+    // Forget pre-upgrade SDK history first. The private layout is entirely inside directory.
+    const child = await coda.spawn(process.execPath, [ENTRY, '--forget-isolated'], { cwd: directory });
+    child.stdout.resume();
+    child.stderr.resume();
+    const { code } = await child.exited;
+    if (code !== 0) throw fail('service_unavailable', '无法清理 Claude 原生会话');
+    await rm(directory, { recursive: true, force: true });
+  }
   const cleanup = await coda.handle(KIND, 'forget', async ({ grant }, { caller }) => {
     if (caller.plugin !== 'friends' || caller.friend || !id.test(grant)) throw fail('forbidden', '无权清理 Claude 借用会话');
-    await rm(join(coda.plugin.state, 'friend-sessions', grant), { recursive: true, force: true });
+    const root = join(coda.plugin.state, 'friend-sessions', grant);
+    const participants = await readdir(root, { withFileTypes: true }).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return [];
+    });
+    for (const entry of participants) if (entry.isDirectory() && id.test(entry.name)) await remove(join(root, entry.name));
+    await rm(root, { recursive: true, force: true });
     return {};
   });
   const isolated = await registerRuntime(coda, {
     agent: 'claude-sdk', title: 'Claude SDK',
-    async remove(directory) {
-      const exists = await stat(directory).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-      });
-      if (!exists) return;
-      // The SDK keeps its native transcripts outside the working directory.
-      const child = await coda.spawn(process.execPath, [ENTRY, '--forget-isolated'], { cwd: directory });
-      child.stdout.resume();
-      child.stderr.resume();
-      const { code } = await child.exited;
-      if (code !== 0) throw fail('service_unavailable', '无法清理 Claude 原生会话');
-      await rm(directory, { recursive: true, force: true });
-    },
+    remove,
     discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal),
   });
   dispose = () => { installed.dispose(); cleanup.dispose(); return isolated(); };
@@ -151,9 +159,18 @@ async function discoverCatalog(state, stop) {
   const abort = () => { void session.close().catch(() => {}); };
   signal.addEventListener('abort', abort, { once: true });
   try {
-    signal.throwIfAborted();
-    await session.open({ cwd: directory });
-    return modelCatalog(session);
+    let catalog;
+    try {
+      signal.throwIfAborted();
+      await session.open({ cwd: directory });
+      catalog = modelCatalog(session);
+    } catch {
+      catalog = { models: [], failed: true };
+    }
+    // Check a configured Messages source independently, without the last-listed cache.
+    let credentials = session.credentials ?? 'error';
+    if (credentials !== 'ready' && !signal.aborted && (await listedModels(chosenServices())).length) credentials = 'ready';
+    return { ...catalog, credentials };
   } finally {
     signal.removeEventListener('abort', abort);
     try { await session.close(); }
@@ -161,7 +178,7 @@ async function discoverCatalog(state, stop) {
   }
 }
 
-export async function openIsolated({ directory, signal, stop, forward, idle }, state) {
+export async function openIsolated({ directory, layout, signal, stop, forward, idle }, state) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
@@ -180,7 +197,7 @@ export async function openIsolated({ directory, signal, stop, forward, idle }, s
     Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)),
   () => session.advanceIsolated());
   const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
-    borrowed: { directory, server: { type: 'http', url: router.url }, trouble: router.trouble, isolated: {
+    layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble, isolated: {
       signal,
       settled: () => idle() && pending.size === 0 && router.idle(),
       suspend: router.suspend, resume: router.resume,
@@ -234,7 +251,10 @@ function refusedAsSuch(value, trouble) {
 function negotiate(value) {
   const meta = value.params?._meta;
   const names = mcpNames(meta?.coda?.friendMcpNames);
-  value.params = { ...value.params, _meta: { ...meta, coda: { ...meta?.coda, friendMcpNames: names } } };
+  if (Array.isArray(meta?.coda?.friendMcpNames)) {
+    const offered = meta.coda.friendMcpNames.includes('workspace') ? ['workspace', ...names] : names;
+    value.params = { ...value.params, _meta: { ...meta, coda: { ...meta.coda, friendMcpNames: offered } } };
+  }
   return names;
 }
 

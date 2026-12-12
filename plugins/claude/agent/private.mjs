@@ -1,0 +1,81 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { cp, open, rename, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// The pinned SDK indexes JSONL transcripts by canonical cwd (including its long-path suffix).
+function project(dir) {
+  const slug = dir.replace(/[^a-zA-Z0-9]/g, '-');
+  if (slug.length <= 200) return slug;
+  let hash = 0;
+  for (let i = 0; i < dir.length; i++) hash = (31 * hash + dir.charCodeAt(i)) | 0;
+  return slug.slice(0, 200) + '-' + Math.abs(hash).toString(36);
+}
+
+export async function privateLayout(env, borrowed) {
+  const thread = env.CODA_THREAD_ID;
+  const managed = borrowed ?? (thread && env.CODA_PLUGIN_STATE
+    ? join(env.CODA_PLUGIN_STATE, 'packaged', createHash('sha256').update(thread).digest('hex'))
+    : env.CODA_SESSION_TMP ?? env.CODA_ISOLATED_DIR);
+  const root = managed ?? await mkdtemp(join(env.CODA_PLUGIN_STATE ?? tmpdir(), 'sealed-'));
+  const directory = async path => {
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    if (!(await lstat(path)).isDirectory()) throw new Error('Claude 私有目录无效');
+    return realpath(path);
+  };
+  const base = await directory(join(await directory(root), 'claude-private'));
+  const HOME = await directory(join(base, 'home'));
+  const CLAUDE_CONFIG_DIR = await directory(join(HOME, '.claude'));
+  const TMPDIR = await directory(join(borrowed ?? env.CODA_SESSION_TMP ?? base, 'claude-tmp'));
+  const cwd = await directory(join(base, 'workspace'));
+  // Only the native credential store is shared. Settings, history and scratch space stay private.
+  const storage = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? (env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude'));
+  return { cwd, env: { HOME, PWD: cwd, CLAUDE_CONFIG_DIR, TMPDIR, CLAUDE_CODE_TMPDIR: TMPDIR, CLAUDE_SECURESTORAGE_CONFIG_DIR: storage },
+    cleanup: managed ? undefined : () => rm(root, { recursive: true, force: true }) };
+}
+
+// Only the dedicated ACP process changes process.env. SDK history helpers read it directly.
+export async function prepareEntry(borrowed) {
+  const layout = await privateLayout(process.env, borrowed);
+  if (borrowed) {
+    const config = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    const old = join(config, 'projects', project(await realpath(borrowed)));
+    const target = join(layout.env.CLAUDE_CONFIG_DIR, 'projects', project(layout.cwd));
+    const info = await lstat(old).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    if (info?.isDirectory()) await cp(old, target, { recursive: true, force: false,
+      filter: async path => !(await lstat(path)).isSymbolicLink() });
+  }
+  Object.assign(process.env, layout.env);
+  return layout;
+}
+
+// CLI 2.1.333 reuses declarations from prompt_snapshot by name even if tools/list
+// supplied a new schema. Invalidate just that cache before a cold resume.
+export async function refreshTools(layout, id) {
+  if (!/^[a-f0-9-]{36}$/i.test(id)) return;
+  const file = join(layout.env.CLAUDE_CONFIG_DIR, 'projects', project(layout.cwd), id + '.jsonl');
+  const source = await open(file, 'r').catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (!source) return;
+  const temp = file + '.' + randomUUID();
+  try {
+    const output = await open(temp, 'wx', 0o600);
+    let changed = false;
+    try {
+      for await (let line of source.readLines()) {
+        if (line.includes('"prompt_snapshot"')) {
+          const row = JSON.parse(line);
+          if (row.attachment?.type === 'prompt_snapshot' && row.attachment.tools?.length) {
+            row.attachment.tools = [];
+            line = JSON.stringify(row);
+            changed = true;
+          }
+        }
+        await output.writeFile(line + '\n');
+      }
+    } finally { await output.close(); }
+    if (changed) await rename(temp, file);
+  } finally {
+    await source.close();
+    await rm(temp, { force: true });
+  }
+}

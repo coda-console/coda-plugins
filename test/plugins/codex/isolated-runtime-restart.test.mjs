@@ -36,11 +36,11 @@ async function catalogHost(t, settlement = true) {
   return host.coda;
 }
 
-async function withService(coda, url) {
+async function withService(coda, url, settings = {}) {
   const keyFile = join(coda.plugin.state, 'test-service-key');
   await writeFile(keyFile, 'test-service-key');
   const env = { HOME: coda.plugin.state, CODEX_HOME: coda.plugin.state,
-    CODA_PLUGIN_STATE: coda.plugin.state, CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': ['test/responses'] }),
+    CODA_PLUGIN_STATE: coda.plugin.state, CODA_PLUGIN_SETTINGS: JSON.stringify({ ...settings, 'codex.modelProviders': ['test/responses'] }),
     CODA_MODEL_PROVIDERS: JSON.stringify({ 'test/responses': { api: 'openai-responses', url, keyFile } }) };
   coda.spawn = async (command, args, options) => {
     const child = spawn(command, args, { ...options, env });
@@ -162,4 +162,17 @@ test('temporary bridge errors propagate; only an explicit null or another subjec
   assert.equal(await f.admit(), null);
   answer = { ...grant, subject: { kind: 'rootAuthor', key: rootAuthor } };
   assert.ok(await f.admit());
+});
+
+test('bundled Codex models do not establish login and only a live Responses catalog counts', async t => {
+  const coda = await catalogHost(t);
+  const signal = new AbortController().signal;
+  for (const models of [[], ['served-model']]) {
+    const served = await fakeResponses(t, models);
+    await withService(coda, served.url, { 'codex.multipleAccounts': true });
+    const result = await discoverIsolatedCatalog(coda, signal);
+    assert.ok(result.models.length);
+    assert.equal(result.credentials, models.length ? 'ready' : 'missing');
+    await assert.rejects(access(join(coda.plugin.state, 'accounts')), { code: 'ENOENT' });
+  }
 });

@@ -264,7 +264,8 @@ for (const [plugin, agent] of [['claude', 'claude-sdk'], ['antigravity', 'antigr
     assert.equal(entry.spec.nativeAgent, native.id);
     assert.equal(entry.spec.defaultModel, 'm', '模型目录更新同样走降级发布');
     assert.equal('settlementOwner' in entry.spec, false);
-    assert.equal(refused.length, 1, '拒收一次后不再带 settlementOwner 重试');
+    assert.deepEqual(refused.map(spec => [!!spec.capabilities, !!spec.readiness]), [[true, true], [false, false]],
+      '先仅移除元数据，结算字段也被拒收后，更新目录沿用旧格式');
   });
 }
 
@@ -278,5 +279,5 @@ test('codex falls back to publishing without settlementOwner when an older host 
   const [entry] = await host.coda.list(kind, { scope: 'local' });
   assert.equal(entry.spec.nativeAgent, native.id);
   assert.equal('settlementOwner' in entry.spec, false);
-  assert.equal(refused.length, 1);
+  assert.deepEqual(refused.map(spec => [!!spec.capabilities, !!spec.readiness]), [[true, true], [false, false]]);
 });

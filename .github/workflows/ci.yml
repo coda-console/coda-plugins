@@ -55,7 +55,19 @@ jobs:
         if: matrix.group == 'pi'
         working-directory: plugins/pi
         run: npm ci --ignore-scripts --no-audit --no-fund
-      # 含 --sealed 的假对端与真实 Codex 双入口。--live 仍手动运行。
+      # check-plugin-runtime-sealed.test.mjs 在 other 组，三个真实入口都必须通过，不能跳过。
+      - name: 安装回环验证用 agy 1.5.30（Linux x64）
+        if: matrix.group == 'other'
+        run: |
+          mkdir -p "$RUNNER_TEMP/agy"
+          cd "$RUNNER_TEMP/agy"
+          curl --retry 3 -fsSL https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz -o agy.tar.gz
+          echo 'de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868  agy.tar.gz' | sha512sum -c -
+          tar -xzf agy.tar.gz
+          mv antigravity agy
+          ./agy --version
+          echo "$PWD" >> "$GITHUB_PATH"
+      # --live 仍手动运行。
       - name: 运行测试
         timeout-minutes: 15
         env:
