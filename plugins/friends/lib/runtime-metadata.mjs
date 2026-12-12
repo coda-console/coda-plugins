@@ -10,7 +10,7 @@ const schemas = {
     isolation: { enum: ['app-sealed', 'os-sandbox'] },
     mcpReload: { enum: ['dynamic', 'cold-reload', 'session-locked'] },
     systemPrompt: flag, modalities: object({ imageInput: flag, imageToolResult: flag }),
-    residualMetaTools: { type: 'array', items: label },
+    residualMetaTools: { type: 'array', maxItems: 32, items: label },
   }),
   readiness: object({
     installed: flag, published: flag,
