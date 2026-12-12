@@ -45,9 +45,11 @@ export function createPacketForm(env) {
   let pk = null;
   // 每台签发机（按成员 ID）一份，只在这一页的内存里、不跨机、不写存储：列表读代次、在途的读、收回与核销的提示，以及结果不明、等核对的红包
   // （checks：红包号 → { need：要等的读代次, kind, round, message, packet：不带分享码的展示信息 }）。关掉弹层再打开同一台，照旧锁着、照旧能核对。
+  // 回执已证明、还没被随后发出的读确认的：facts（红包号 → { status：收回成功是 revoked、只做了一部分是 revoking, need }）与
+  // offs（核销成功的轮次：{ round：轮次键, need }），盖在旧列表上；更早发出的读晚到、读失败都不揭掉。
   const holders = new Map();
   const holderOf = m => {
-    if (!holders.has(m.id)) holders.set(m.id, { gen: 0, shown: 0, reading: new Set(), checks: new Map(), revokeErrors: new Map(), writeOffErrors: new Map() });
+    if (!holders.has(m.id)) holders.set(m.id, { gen: 0, shown: 0, reading: new Set(), checks: new Map(), facts: new Map(), offs: [], revokeErrors: new Map(), writeOffErrors: new Map() });
     return holders.get(m.id);
   };
   const sameRound = (a, b) => a.grantId === b.grantId && a.providerId === b.providerId && a.executionId === b.executionId;
@@ -277,17 +279,19 @@ export function createPacketForm(env) {
     try { return h('div', { class: 'qr' }, qrSvg(code, '红包分享二维码')); }
     catch (e) { return h('p', { class: 'error', role: 'alert' }, `二维码画不出来：${e?.message ?? String(e)}，请复制分享码发给好友`); }
   }
+  // 分享码、二维码与复制只在此刻还可分享时给（与菜单同一条件）；有效回读确认不能再领的只留结果说明与退出。
   function delivery(packet, onAgain) {
-    const total = packet.actualTotalMicroUsd ?? packet.perShareMicroUsd * packet.shares, copy = pk.copy?.packet === packet ? pk.copy : null;
+    const total = packet.actualTotalMicroUsd ?? packet.perShareMicroUsd * packet.shares, live = shareable(pk, packet), copy = live && pk.copy?.packet === packet ? pk.copy : null;
     return h('div', { class: 'stack result' },
       h('p', { class: 'ok' }, `已发出：${packet.agentName}`),
       h('dl', { class: 'facts' }, h('dt', {}, '每份'), h('dd', {}, usd(packet.perShareMicroUsd)), h('dt', {}, '份数'), h('dd', {}, `${packet.shares} 份`),
         h('dt', {}, '实际总额'), h('dd', {}, usd(total)), h('dt', {}, '正式到期'), h('dd', {}, `${formatTime(packet.expiresAt)}（${daysLeft(packet.expiresAt)}）`)),
-      qr(packet.code),
-      h('div', { class: 'code-line mono selectable', 'aria-label': '红包分享码' }, h('span', { class: 'truncate' }, packet.code)),
-      h('div', { class: 'line' }, h('button', { class: 'btn', type: 'button', onclick: () => copyCode(packet) }, copy?.ok ? '已复制' : '复制分享码'), onAgain),
+      live ? qr(packet.code) : null,
+      live ? h('div', { class: 'code-line mono selectable', 'aria-label': '红包分享码' }, h('span', { class: 'truncate' }, packet.code)) : null,
+      h('div', { class: 'line' }, live ? h('button', { class: 'btn', type: 'button', onclick: () => copyCode(packet) }, copy?.ok ? '已复制' : '复制分享码') : null, onAgain),
       copy ? h('p', { class: copy.ok ? 'ok' : 'error', role: 'status' }, copy.ok ? '分享码已复制' : `复制失败：${copy.error}`) : null,
-      h('p', { class: 'hint center' }, '把分享码或二维码发给好友，对方在 Coda 客户端里识别后领取；每人限领一份。'));
+      h('p', { class: 'hint center' }, live ? '把分享码或二维码发给好友，对方在 Coda 客户端里识别后领取；每人限领一份。'
+        : `这个红包${(PACKET_STATUS[stateOf(pk, packet).status] ?? PACKET_STATUS.expired)[0]}，分享码已不能再领取，不要再发给别人。`));
   }
   function drawResult() {
     const { form } = pk;
@@ -297,6 +301,7 @@ export function createPacketForm(env) {
   }
   async function copyCode(packet) {
     const mine = pk;
+    if (!shareable(mine, packet)) return;
     try { await env.coda.copy(packet.code); mine.copy = { packet, ok: true }; } catch (e) { mine.copy = { packet, ok: false, error: e?.message ?? String(e) }; }
     if (pk === mine) update();
   }
@@ -318,6 +323,8 @@ export function createPacketForm(env) {
       if (problem) mine.listProblem = problem;
       else {
         Object.assign(mine, { list, listProblem: null });
+        for (const [id, fact] of holder.facts) if (gen >= fact.need) holder.facts.delete(id);
+        holder.offs = holder.offs.filter(off => gen < off.need);
         for (const [id, check] of holder.checks) {
           if (gen < check.need) continue;
           holder.checks.delete(id);
@@ -333,10 +340,11 @@ export function createPacketForm(env) {
         }
       }
     }
-    if (pk?.m.id === mine.m.id) drawList();
+    if (pk?.m.id === mine.m.id) { drawList(); drawResult(); }
   }
   function view(packet, copy) {
     env.closeMenu();
+    if (!shareable(pk, packet)) return;
     Object.assign(pk, { viewing: packet, copy: null });
     update();
     drawList();
@@ -350,6 +358,22 @@ export function createPacketForm(env) {
   // 结果不明的收回、核销：这个红包锁到随后发出的一次列表读成功落下；菜单重画、更早发出的读晚到都不解锁，读失败的留着待确认提示与只读的「核对结果」（只重读列表）。
   // 别的红包不受影响。
   const writable = (mine, id) => !mine.revoking.has(id) && !mine.writingOff.has(id) && !holderOf(mine.m).checks.has(id);
+  // 一个红包此刻按什么给操作：此刻列表里的那一行（没列到就用菜单当时那一行，如刚发出的），再盖上回执已证明的状态与已核销的轮次。旧菜单、旧回调也按它判。
+  // 能核销的轮次：收回未完成（revoking）的只留「继续收回」，不给核销。
+  function stateOf(mine, packet) {
+    const holder = holderOf(mine.m), row = mine.list?.find(one => one.packetId === packet.packetId) ?? packet;
+    const status = row.status === 'revoked' ? 'revoked' : holder.facts.get(packet.packetId)?.status ?? row.status;
+    return { status, rounds: status === 'revoking' ? [] : (row.unresolved ?? []).filter(round => !holder.offs.some(off => sameRound(off.round, round))) };
+  }
+  // 分享码此刻还能给出去（菜单、查看、复制共用）：没有收回在途、没有待核对的写，此刻还可领，且有分享码。
+  const shareable = (mine, packet) => !mine.revoking.has(packet.packetId) && !holderOf(mine.m).checks.has(packet.packetId)
+    && stateOf(mine, packet).status === 'active' && Boolean(packet.code);
+  // 收起这个红包已展开的分享码与二维码（已发记录里查看的、刚发出的结果区）。
+  function fold(mine, id) {
+    if (mine.viewing?.packetId === id) Object.assign(mine, { viewing: null, copy: null });
+    if (mine.made?.packetId === id) Object.assign(mine, { made: null, copy: null });
+    if (pk === mine) update();
+  }
   const checkHead = check => (check.kind === 'revoke' ? `收回结果待确认：没有收到明确答复，可能已经收回（${check.message}）` : `核销结果待确认：没有收到明确答复，可能已经记下（${check.message}）`);
   function checkText(holder, check) {
     const what = check.kind === 'revoke' ? '收回' : '核销或收回';
@@ -361,6 +385,7 @@ export function createPacketForm(env) {
     if (check) {
       // 待确认的那一行只要红包号和名字：不留分享码、领取明细与用量。
       holder.checks.set(packet.packetId, { ...check, need: holder.gen + 1, packet: { packetId: packet.packetId, agentName: packet.agentName } });
+      fold(mine, packet.packetId);
     }
     readList(mine);
     if (pk === mine) drawList();
@@ -368,23 +393,29 @@ export function createPacketForm(env) {
   async function revoke(packet) {
     const mine = pk;
     env.closeMenu();
-    if (!writable(mine, packet.packetId)) return;
+    if (!writable(mine, packet.packetId) || stateOf(mine, packet).status === 'revoked') return;
     mine.revoking.add(packet.packetId);
+    fold(mine, packet.packetId);
     drawList();
     const holder = holderOf(mine.m);
-    let check = null;
-    try { await ask(mine.m, 'packets.revoke', { packet: packet.packetId }, undefined, 30_000); holder.revokeErrors.delete(packet.packetId); }
+    let check = null, status = null;
+    try { await ask(mine.m, 'packets.revoke', { packet: packet.packetId }, undefined, 30_000); holder.revokeErrors.delete(packet.packetId); status = 'revoked'; }
     catch (e) {
       if (unknown(e)) check = { kind: 'revoke', message: e.message };
-      else holder.revokeErrors.set(packet.packetId, failure(e, { refused: '没有收回', partial: '收回未完成' }));
+      else {
+        holder.revokeErrors.set(packet.packetId, failure(e, { refused: '没有收回', partial: '收回未完成' }));
+        // 只做了一部分（revoke_incomplete）：已停止新领，只留「继续收回」。
+        if (!e.refused) status = 'revoking';
+      }
     }
     mine.revoking.delete(packet.packetId);
+    if (status) holder.facts.set(packet.packetId, { status, need: holder.gen + 1 });
     settleWrite(mine, packet, check);
   }
   async function writeOff(packet, round) {
     const mine = pk;
     env.closeMenu();
-    if (!writable(mine, round.packetId)) return;
+    if (!writable(mine, round.packetId) || !stateOf(mine, packet).rounds.some(one => sameRound(one, round))) return;
     mine.writingOff.add(round.packetId);
     drawList();
     const holder = holderOf(mine.m);
@@ -392,6 +423,7 @@ export function createPacketForm(env) {
     try {
       await ask(mine.m, 'packets.writeOff', { grant: round.grantId, providerId: round.providerId, executionId: round.executionId }, undefined, 30_000);
       holder.writeOffErrors.delete(round.packetId);
+      holder.offs.push({ round: roundKey(round), need: holder.gen + 1 });
     } catch (e) {
       if (unknown(e)) check = { kind: 'writeOff', round: roundKey(round), message: e.message };
       else holder.writeOffErrors.set(round.packetId, { round: roundKey(round), text: failure(e, { refused: '没有核销', partial: '核销已记下、还没落账' }) });
@@ -402,21 +434,21 @@ export function createPacketForm(env) {
   function packetRow(packet) {
     const holder = holderOf(pk.m), check = holder.checks.get(packet.packetId), checking = Boolean(check);
     const busy = pk.revoking.has(packet.packetId) || pk.writingOff.has(packet.packetId), claimed = packet.shares - packet.remainingShares;
-    const failed = check ? checkText(holder, check) : holder.revokeErrors.get(packet.packetId) ?? holder.writeOffErrors.get(packet.packetId)?.text, rounds = packet.unresolved ?? [];
-    const mine = pk;
-    const menu = [...checking ? [{ label: '核对结果', note: '只重读列表，不再收回或核销', run: () => { env.closeMenu(); readList(mine); drawList(); } }] : [],
-    ...checking ? [] : rounds.map(round => ({ label: '人工核销（按 $0 解除待核算）',
-      note: `${formatTime(round.updatedAt)} · 授权 ${round.grantId.slice(0, 8)} · 轮次 ${round.executionId.slice(0, 8)}`, run: () => writeOff(packet, round) })),
-    // 等核对的红包留着的只是不带分享码的展示信息：没有分享码就不给复制、查看。
-    ...packet.status === 'active' && packet.code ? [{ label: '复制分享码', run: () => view(packet, true) }, { label: '查看分享码与二维码', run: () => view(packet, false) }] : [],
-    ...packet.status === 'revoked' || checking ? [] : [packet.status === 'revoking'
+    const failed = check ? checkText(holder, check) : holder.revokeErrors.get(packet.packetId) ?? holder.writeOffErrors.get(packet.packetId)?.text;
+    const mine = pk, { status, rounds } = stateOf(mine, packet);
+    // 待核对的只留只读的「核对结果」：不写、不给分享码。
+    const menu = checking ? [{ label: '核对结果', note: '只重读列表，不再收回或核销', run: () => { env.closeMenu(); readList(mine); drawList(); } }] : [
+      ...rounds.map(round => ({ label: '人工核销（按 $0 解除待核算）',
+        note: `${formatTime(round.updatedAt)} · 授权 ${round.grantId.slice(0, 8)} · 轮次 ${round.executionId.slice(0, 8)}`, run: () => writeOff(packet, round) })),
+      ...shareable(mine, packet) ? [{ label: '复制分享码', run: () => view(packet, true) }, { label: '查看分享码与二维码', run: () => view(packet, false) }] : [],
+      ...status === 'revoked' ? [] : [status === 'revoking'
       ? { label: '继续收回', note: '还有已领的没收回完', danger: true, run: () => revoke(packet) }
       : { label: '收回', note: '已领的也一并停用', danger: true, run: () => revoke(packet) }]];
     return env.shareRow({ key: `pk:${packet.packetId}`, name: packet.agentName, busy,
       sub: failed ?? `每份 ${usd(packet.perShareMicroUsd)} × ${packet.shares} · 已领 ${claimed} 份 · ${formatTime(packet.expiresAt)} 过期${rounds.length ? ` · ${rounds.length} 轮待核算` : ''}`,
       subKind: failed ? 'error' : null,
       badge: busy ? [pk.writingOff.has(packet.packetId) ? '核销中' : '收回中', 'busy'] : checking ? ['结果待确认', 'busy'] : rounds.length ? ['待核算', 'conflict']
-        : PACKET_STATUS[packet.status] ?? PACKET_STATUS.expired,
+        : PACKET_STATUS[status] ?? PACKET_STATUS.expired,
       menu: menu.length ? menu : null });
   }
   function drawList() {

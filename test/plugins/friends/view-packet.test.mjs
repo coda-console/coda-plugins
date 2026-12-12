@@ -1484,7 +1484,7 @@ test('a reread that fails after a revoke with no answer keeps the last list of t
   assert.ok(dialog.textContent.includes('读不到发过的红包：读超时'), 'the failed read is said');
   assert.ok(list.rowOf('Codex'), 'the last list of this holder stays');
   assert.ok(list.rowOf('Claude').textContent.includes('收回结果待确认') && list.rowOf('Claude').textContent.includes('点「核对结果」重读'));
-  assert.deepEqual(list.items('Claude').filter(label => !label.includes('分享码')), ['核对结果只重读列表，不再收回或核销']);
+  assert.deepEqual(list.items('Claude'), ['核对结果只重读列表，不再收回或核销'], 'only the read-only check: no share code either');
   assert.ok(list.items('Codex').some(label => label.startsWith('收回')), 'the other packet is not held');
   list.pick('Codex', '收回');
   await flush();
@@ -1652,4 +1652,328 @@ test('across closing only what the pending row needs is kept: the packet is not 
   await flush();
   assert.ok(list.rowOf('Claude').textContent.includes('这一轮仍待核算'), 'the round is still told apart by its keys');
   assert.equal(touched.round, 0, 'the round object itself was not kept');
+});
+
+// ---- 回执即时生效：收回成功、已停止新领、核销成功盖在旧列表上；更早的读晚到、读失败、旧菜单都揭不掉，有效回读才按实际状态给操作 ----
+const qrs = (page, node) => page.all(n => n.tag === 'svg' && n.attrs.role === 'img', node);
+const kebabOf = (page, row) => page.all(n => n.tag === 'button' && cls(n) === 'kebab', row)[0];
+const FULL = ['复制分享码', '查看分享码与二维码', '收回已领的也一并停用'];
+// 列表读在 ctl.gated 时挂起（reads 里按发出顺序可控回包），否则按 ctl.packets() 现答。
+async function gatedSent(t, packets, answers) {
+  const reads = [], ctl = { gated: false };
+  const { page, log } = await open(t, { answers: { 'packets.list': () => {
+    if (!ctl.gated) return { packets: packets() };
+    const one = deferred(); reads.push(one); return one.promise;
+  }, ...answers } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), list = sentList(page, dialog);
+  return { page, log, dialog, list, reads, ctl,
+    // 打开菜单取下一项的节点（留作旧菜单、旧回调），再按 Escape 收起菜单。
+    grab: (name, match) => {
+      kebabOf(page, list.rowOf(name)).fire('click');
+      const node = menuItems(page, dialog).find(n => match(n.textContent));
+      page.dispatch('keydown', { key: 'Escape' });
+      return node;
+    },
+    reread: () => page.all(n => n.tag === 'button' && n.attrs.role === 'tab' && n.textContent === '已发记录', dialog)[0].fire('click') };
+}
+
+test('a revoke the module confirms shows 已收回 at once: a late older read, a failed reread and the stale menu offer neither sharing nor revoking again; the shown code and QR fold; another packet keeps its whole menu', async t => {
+  const p9 = sentPacket(), p8 = sentPacket({ packetId: 'p8', agentName: 'Codex', code: 'coda-packet-v1:p8.sig' });
+  let done = false;
+  const { page, log, dialog, list, reads, ctl, grab, reread } = await gatedSent(t, () => [done ? { ...p9, status: 'revoked' } : p9, p8],
+    { 'packets.revoke': () => { done = true; return { ...p9, status: 'revoked', grants: [] }; } });
+  list.pick('Claude', '查看分享码与二维码');
+  await flush();
+  assert.ok(dialog.textContent.includes('coda-packet-v1:p9.sig') && qrs(page, dialog).length === 1, 'the code is shown');
+  const stale = ['复制分享码', '查看分享码与二维码', '收回'].map(label => grab('Claude', text => text.startsWith(label)));
+  ctl.gated = true;
+  reread();
+  await flush();
+  list.pick('Claude', '收回');
+  await flush();
+  assert.equal(reads.length, 2, 'an older read and the read-back are pending');
+  const revoked = when => {
+    const row = list.rowOf('Claude');
+    assert.ok(row.textContent.includes('已收回') && !row.textContent.includes('可领'), `${when}: ${row.textContent}`);
+    assert.equal(kebabOf(page, row), undefined, `${when}: no menu at all`);
+    assert.ok(!dialog.textContent.includes('coda-packet-v1:p9.sig') && qrs(page, dialog).length === 0, `${when}: the code and QR are folded`);
+  };
+  revoked('at once');
+  reads[0].resolve({ packets: [p9, p8] });
+  await flush();
+  revoked('after a late older read');
+  reads[1].reject(new Error('读超时'));
+  await flush();
+  assert.ok(dialog.textContent.includes('读不到发过的红包：读超时'));
+  revoked('after a failed reread');
+  for (const node of stale) node.fire('click');
+  await flush();
+  revoked('after the stale menu');
+  assert.equal(log.copied, undefined, 'the stale menu copied nothing');
+  assert.equal(sentOf(log, 'packets.revoke').length, 1, 'and revoked nothing again');
+  assert.deepEqual(list.items('Codex'), FULL, 'the other packet is untouched');
+  ctl.gated = false;
+  reread();
+  await flush();
+  revoked('after the read-back lands');
+  assert.equal(sentOf(log, 'packets.revoke').length, 1);
+});
+
+test('a revoke that stopped new claims but left grants says 收回未完成 and keeps only 继续收回 at once and through a late older read, a failed reread and the stale menu; the shown code folds; the landed read-back keeps it until it is revoked', async t => {
+  const p9 = sentPacket(), p8 = sentPacket({ packetId: 'p8', agentName: 'Codex', code: 'coda-packet-v1:p8.sig' });
+  let status = 'active';
+  let answer = () => { status = 'revoking'; throw Object.assign(new Error('已停止新领，但还有 1 份已领的没收回（Core 不在），可重试收回'), { effects: 'some' }); };
+  const { page, log, dialog, list, reads, ctl, grab, reread } = await gatedSent(t, () => [{ ...p9, status }, p8], { 'packets.revoke': () => answer() });
+  list.pick('Claude', '查看分享码与二维码');
+  await flush();
+  const stale = ['复制分享码', '查看分享码与二维码'].map(label => grab('Claude', text => text.startsWith(label)));
+  ctl.gated = true;
+  reread();
+  await flush();
+  list.pick('Claude', '收回');
+  await flush();
+  const stopped = when => {
+    const text = list.rowOf('Claude').textContent;
+    assert.ok(text.includes('收回未完成：已停止新领') && !text.includes('可领'), `${when}: ${text}`);
+    assert.deepEqual(list.items('Claude'), ['继续收回还有已领的没收回完'], `${when}: only 继续收回`);
+    assert.ok(!dialog.textContent.includes('coda-packet-v1:p9.sig') && qrs(page, dialog).length === 0, `${when}: the code and QR are folded`);
+  };
+  stopped('at once');
+  reads[0].resolve({ packets: [p9, p8] });
+  await flush();
+  stopped('after a late older read');
+  reads[1].reject(new Error('读超时'));
+  await flush();
+  stopped('after a failed reread');
+  for (const node of stale) node.fire('click');
+  await flush();
+  stopped('after the stale menu');
+  assert.equal(log.copied, undefined);
+  assert.deepEqual(list.items('Codex'), FULL, 'the other packet is untouched');
+  ctl.gated = false;
+  reread();
+  await flush();
+  stopped('after the read-back lands');
+  answer = () => { status = 'revoked'; return { ...p9, status: 'revoked', grants: [] }; };
+  list.pick('Claude', '继续收回');
+  await flush();
+  assert.ok(list.rowOf('Claude').textContent.includes('已收回') && !kebabOf(page, list.rowOf('Claude')));
+  assert.deepEqual(sentOf(log, 'packets.revoke').map(s => s.msg.packet), ['p9', 'p9']);
+});
+
+test('a revoke with no answer keeps only the read-only 核对结果, folds the shown code and lets no stale share item copy, even after a late older read; the read-back that lands gives back what the packet really allows; another packet keeps its whole menu', async t => {
+  const p9 = sentPacket(), p8 = sentPacket({ packetId: 'p8', agentName: 'Codex', code: 'coda-packet-v1:p8.sig' });
+  const { page, log, dialog, list, reads, ctl, grab, reread } = await gatedSent(t, () => [p9, p8], { 'packets.revoke': () => { throw new Error('模块没有回应'); } });
+  list.pick('Claude', '查看分享码与二维码');
+  await flush();
+  const stale = ['复制分享码', '查看分享码与二维码'].map(label => grab('Claude', text => text.startsWith(label)));
+  ctl.gated = true;
+  reread();
+  await flush();
+  list.pick('Claude', '收回');
+  await flush();
+  const held = when => {
+    assert.ok(list.rowOf('Claude').textContent.includes('收回结果待确认'), when);
+    assert.deepEqual(list.items('Claude'), ['核对结果只重读列表，不再收回或核销'], `${when}: only the read-only check`);
+    assert.ok(!dialog.textContent.includes('coda-packet-v1:p9.sig') && qrs(page, dialog).length === 0, `${when}: the code and QR are folded`);
+  };
+  held('at once');
+  reads[0].resolve({ packets: [p9, p8] });
+  await flush();
+  held('after a late older read');
+  for (const node of stale) node.fire('click');
+  await flush();
+  held('after the stale menu');
+  assert.equal(log.copied, undefined);
+  assert.deepEqual(list.items('Codex'), FULL, 'the other packet is untouched');
+  reads[1].resolve({ packets: [p9, p8] });
+  await flush();
+  assert.ok(list.rowOf('Claude').textContent.includes('还没收回完'));
+  assert.deepEqual(list.items('Claude'), FULL, 'the landed read-back shows it still claimable and gives its actions back');
+  assert.equal(sentOf(log, 'packets.revoke').length, 1);
+});
+
+test('a write-off the module confirms closes its own round at once: a late older read, a failed reread and the stale item do not reopen it, the other round stays open, and another packet keeps its whole menu', async t => {
+  const r1 = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e1', updatedAt: Date.now() - 120_000 };
+  const r2 = { ...r1, grantId: 'g8', executionId: 'e2', updatedAt: Date.now() - 60_000 };
+  let unresolved = [r1, r2];
+  const p7 = () => sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved }), p8 = sentPacket({ packetId: 'p8', agentName: 'Codex', code: 'coda-packet-v1:p8.sig' });
+  const { log, dialog, list, reads, ctl, grab, reread } = await gatedSent(t, () => [p7(), p8],
+    { 'packets.writeOff': () => { unresolved = [r2]; return { grantId: 'g7', status: 'active', unresolvedCount: 0 }; } });
+  const staleR1 = grab('Claude', text => text.includes('轮次 e1'));
+  ctl.gated = true;
+  reread();
+  await flush();
+  staleR1.fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.writeOff').map(s => s.msg.executionId), ['e1']);
+  const menu = () => list.items('Claude').map(label => (label.startsWith('人工核销') ? `人工核销 ${/轮次 (\S+)/.exec(label)[1]}` : label));
+  const closed = when => {
+    assert.deepEqual(menu(), ['人工核销 e2', '收回已领的也一并停用'], `${when}: only the other round is open`);
+    assert.ok(list.rowOf('Claude').textContent.includes('1 轮待核算'), when);
+  };
+  closed('at once');
+  reads[0].resolve({ packets: [sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved: [r1, r2] }), p8] });
+  await flush();
+  closed('after a late older read');
+  reads[1].reject(new Error('读超时'));
+  await flush();
+  assert.ok(dialog.textContent.includes('读不到发过的红包：读超时'));
+  closed('after a failed reread');
+  staleR1.fire('click');
+  await flush();
+  assert.equal(sentOf(log, 'packets.writeOff').length, 1, 'the stale item writes nothing off again');
+  assert.deepEqual(list.items('Codex'), FULL, 'the other packet is untouched');
+  ctl.gated = false;
+  reread();
+  await flush();
+  closed('after the read-back lands');
+  assert.equal(sentOf(log, 'packets.writeOff').length, 1);
+});
+
+// ---- 当前有效状态管住旧界面：收回未完成不给核销；查看、复制与菜单共用同一可分享条件 ----
+test('a packet with pending-audit rounds whose revoke stopped new claims keeps only 继续收回 while the reread is pending and after it fails: a stale write-off item sends nothing; another packet still writes off its own round', async t => {
+  const r1 = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e1', updatedAt: Date.now() - 120_000 };
+  const r2 = { ...r1, grantId: 'g8', executionId: 'e2', updatedAt: Date.now() - 60_000 };
+  const r3 = { packetId: 'p8', grantId: 'g9', providerId: 'rt', executionId: 'e3', updatedAt: Date.now() - 60_000 };
+  let status = 'active';
+  const p7 = () => sentPacket({ packetId: 'p7', status, unresolved: [r1, r2] }), p8 = sentPacket({ packetId: 'p8', agentName: 'Codex', code: 'coda-packet-v1:p8.sig', unresolved: [r3] });
+  const { log, list, reads, ctl, grab, reread } = await gatedSent(t, () => [p7(), p8], {
+    'packets.revoke': () => { status = 'revoking'; throw Object.assign(new Error('已停止新领，但还有 1 份已领的没收回（Core 不在），可重试收回'), { effects: 'some' }); },
+    'packets.writeOff': () => ({ grantId: 'g9', status: 'active', unresolvedCount: 0 }) });
+  const stale = grab('Claude', text => text.includes('轮次 e1'));
+  ctl.gated = true;
+  reread();
+  await flush();
+  list.pick('Claude', '收回');
+  await flush();
+  const menu = name => list.items(name).map(label => (label.startsWith('人工核销') ? `人工核销 ${/轮次 (\S+)/.exec(label)[1]}` : label));
+  const stopped = when => {
+    assert.ok(list.rowOf('Claude').textContent.includes('收回未完成'), when);
+    assert.deepEqual(menu('Claude'), ['继续收回还有已领的没收回完'], `${when}: only 继续收回`);
+    stale.fire('click');
+    assert.equal(sentOf(log, 'packets.writeOff').length, 0, `${when}: the stale write-off sends nothing`);
+  };
+  stopped('while the reread is pending');
+  reads[0].resolve({ packets: [sentPacket({ packetId: 'p7', unresolved: [r1, r2] }), p8] });
+  await flush();
+  stopped('after a late older read');
+  reads[1].reject(new Error('读超时'));
+  await flush();
+  stopped('after the reread failed');
+  assert.deepEqual(menu('Codex'), ['人工核销 e3', ...FULL], 'the other packet keeps its round and its whole menu');
+  list.pick('Codex', '人工核销');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.writeOff').map(s => s.msg.executionId), ['e3'], 'and writes it off');
+  assert.equal(reads.length, 3, 'the write-off rereads the list');
+  reads[2].resolve({ packets: [p7(), p8] });
+  await flush();
+});
+
+test('after a revoke with no answer, a landed reread showing the packet exhausted lets no stale 查看 or 复制 (menu or shown result) expand the code, draw the QR or copy', async t => {
+  let status = 'active';
+  const { page, log, dialog, list, grab } = await gatedSent(t, () => [sentPacket({ status })],
+    { 'packets.revoke': () => { status = 'exhausted'; throw new Error('模块没有回应'); } });
+  const stale = ['复制分享码', '查看分享码与二维码'].map(label => grab('Claude', text => text.startsWith(label)));
+  list.pick('Claude', '查看分享码与二维码');
+  await flush();
+  const shownCopy = buttonIn(page, page.all(n => cls(n) === 'stack result', dialog)[0], '复制分享码');
+  list.pick('Claude', '收回');
+  await flush();
+  const text = list.rowOf('Claude').textContent;
+  assert.ok(text.includes('已领完') && text.includes('还没收回完') && !text.includes('不能再收回'), `the landed reread settled the check: ${text}`);
+  assert.deepEqual(list.items('Claude'), ['收回已领的也一并停用'], 'the menu offers no share code');
+  for (const node of [...stale, shownCopy]) node.fire('click');
+  await flush();
+  assert.equal(log.copied, undefined, 'nothing copied');
+  assert.ok(!dialog.textContent.includes('coda-packet-v1:p9.sig') && qrs(page, dialog).length === 0, 'no code nor QR shown');
+});
+
+test('a packet just issued and not yet in the list is still delivered: its code, QR and copy work', async t => {
+  const { page, log, dialog, choose, issue } = await packetForm(t, {});
+  choose(`native:${AGENT}`);
+  await flush();
+  await issue();
+  const result = () => page.all(n => cls(n) === 'stack result', dialog)[0];
+  assert.ok(result().textContent.includes('coda-packet-v1:issued.sig') && qrs(page, result()).length === 1);
+  buttonIn(page, result(), '复制分享码').fire('click');
+  await flush();
+  assert.equal(log.copied, 'coda-packet-v1:issued.sig');
+  assert.ok(result().textContent.includes('分享码已复制'));
+});
+
+// ---- 已展开的分享区与签发结果区跟着可分享条件走：有效回读确认领完就收起码、二维码与复制，留结果说明与退出 ----
+const resultAreas = (page, node) => page.all(n => cls(n) === 'stack result', node);
+const copyButtons = (page, node) => page.all(n => n.tag === 'button' && /复制/.test(n.textContent), node);
+test('a shown share code folds once a landed reread says the packet is exhausted: no code, QR or copy button, the stale copies copy nothing, the result facts and 收起 stay; a failed reread folds nothing; another packet is untouched', async t => {
+  let status = 'active';
+  const p8 = sentPacket({ packetId: 'p8', agentName: 'Codex', code: 'coda-packet-v1:p8.sig' });
+  const { page, log, dialog, list, reads, ctl, grab, reread } = await gatedSent(t, () => [sentPacket({ status }), p8], {});
+  const staleMenu = grab('Claude', text => text.startsWith('复制分享码'));
+  list.pick('Claude', '查看分享码与二维码');
+  await flush();
+  const area = () => resultAreas(page, dialog)[0];
+  const shownCopy = copyButtons(page, area())[0];
+  const live = when => assert.ok(area().textContent.includes('coda-packet-v1:p9.sig') && qrs(page, area()).length === 1 && copyButtons(page, area()).length === 1, when);
+  live('shown');
+  ctl.gated = true;
+  reread();
+  await flush();
+  reads[0].reject(new Error('读超时'));
+  await flush();
+  live('a failed reread folds nothing');
+  status = 'exhausted';
+  ctl.gated = false;
+  reread();
+  await flush();
+  const text = area().textContent;
+  assert.ok(!text.includes('coda-packet-v1:p9.sig') && qrs(page, area()).length === 0 && copyButtons(page, area()).length === 0, `code, QR and copy are gone: ${text}`);
+  assert.ok(text.includes('已发出：Claude') && text.includes('已领完') && buttonIn(page, area(), '收起'), 'the facts, the reason and 收起 stay');
+  staleMenu.fire('click');
+  shownCopy.fire('click');
+  await flush();
+  assert.equal(log.copied, undefined, 'the stale copies copy nothing');
+  assert.equal(copyButtons(page, area()).length, 0);
+  assert.deepEqual(list.items('Codex'), FULL, 'the other packet is untouched');
+  buttonIn(page, area(), '收起').fire('click');
+  await flush();
+  assert.equal(resultAreas(page, dialog).length, 0, '收起 still leaves');
+});
+
+test('a just-issued delivery survives an older read without it and a failed reread, and folds its code, QR and copy only when a landed reread lists it exhausted, keeping the facts and 再发一个', async t => {
+  const reads = [];
+  const { page, log, dialog, choose, issue } = await packetForm(t, { 'packets.list': () => { const one = deferred(); reads.push(one); return one.promise; } });
+  choose(`native:${AGENT}`);
+  await flush();
+  await issue();
+  assert.equal(reads.length, 2, 'the opening read and the read after issuing are pending');
+  const area = () => resultAreas(page, dialog)[0];
+  const live = when => assert.ok(area().textContent.includes('coda-packet-v1:issued.sig') && qrs(page, area()).length === 1 && copyButtons(page, area()).length === 1, when);
+  live('delivered');
+  reads[0].resolve({ packets: [] });
+  await flush();
+  live('an older read without it folds nothing');
+  reads[1].reject(new Error('读超时'));
+  await flush();
+  live('a failed reread folds nothing');
+  const shownCopy = copyButtons(page, area())[0];
+  shownCopy.fire('click');
+  await flush();
+  assert.equal(log.copied, 'coda-packet-v1:issued.sig', 'the valid delivery copies');
+  delete log.copied;
+  page.all(n => n.tag === 'button' && n.attrs.role === 'tab' && n.textContent === '已发记录', dialog)[0].fire('click');
+  await flush();
+  reads[2].resolve({ packets: [sentPacket({ packetId: 'p2', status: 'exhausted', remainingShares: 0, code: 'coda-packet-v1:issued.sig' })] });
+  await flush();
+  const text = area().textContent;
+  assert.ok(!text.includes('coda-packet-v1:issued.sig') && qrs(page, area()).length === 0 && copyButtons(page, area()).length === 0, `code, QR and copy are gone: ${text}`);
+  assert.ok(text.includes('已发出') && text.includes('已领完') && buttonIn(page, area(), '再发一个'), 'the facts, the reason and 再发一个 stay');
+  shownCopy.fire('click');
+  await flush();
+  assert.equal(log.copied, undefined, 'the stale copy copies nothing');
+  buttonIn(page, area(), '再发一个').fire('click');
+  await flush();
+  assert.equal(resultAreas(page, dialog).length, 0, '再发一个 still leaves');
 });
