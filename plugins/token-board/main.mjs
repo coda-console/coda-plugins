@@ -158,6 +158,7 @@ class Board {
     this.lastSync = null;        // { state: 'synced' | 'needs_cert' | 'paused' | 'queued' | 'error', author }：哪个作者上次同步成了什么
     this.lastSyncAt = null;
     this.lastError = null;
+    this.curveError = null;      // 分钟曲线重建失败不改写完整同步的结果；任一路重建曲线成功就清除。
     this.local = new Map();      // 本机用量记录的全集：月块日归档与 48 小时曲线，按 `<kind>\0<id>`
     this.friends = [];           // 好友网关给的好友作者
     this.mirror = new Map();     // 镜像来的签名记录的全集：`<作者>\0<kind>` → 这一批的 spec
@@ -264,6 +265,7 @@ class Board {
   syncStateFor(author) {
     if (this.gatewayAvailable === false) return 'no_gateway';
     if (!author) return 'no_identity';
+    if (this.curveError) return 'error';
     return this.lastSync?.author === author ? this.lastSync.state : 'pending';
   }
 
@@ -287,7 +289,7 @@ class Board {
   items() {
     // share、withdrawal 是兼容空间里还没升级的旧机（页面按它们画页脚）：本机固定默认公开、没有撤回。
     const state = { record: 'state', share: true, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
-      error: this.lastError, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
+      error: this.lastError ?? this.curveError, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
     const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.lending.map(body => ({ record: 'lending', body }))]);
     // 缓存里缺的型号也查内置表。按来源分别投影，不把快照报价写成新拉到的在线价。
     const sources = [{ ...this.prices, key: 'prices' }];
@@ -350,10 +352,10 @@ class Board {
         // 本机用量有变化（刚结束了一轮）、或上次没读到，就先把借用记录读到最新，两者经下面同一次 project 写进目录；没变化不翻页读执行记录。
         if (usageChanged(this.local.get(key)?.body, body) || this.lendingPending) this.lendingPending = await this.refreshLending(loadSame) === 'stale';
         this.local.set(key, this.usageSpec(TODAY_CURVE_KIND, this.sourceId, body, gateway?.status.author ?? null));
+        this.curveError = null;
       } catch (e) {
-        this.lastError = message(e);
-        if (this.currentAuthor) this.lastSync = { state: 'error', author: this.currentAuthor };
-        console.error('Token 消耗榜算不出曲线：', this.lastError);
+        this.curveError = message(e);
+        console.error('Token 消耗榜算不出曲线：', this.curveError);
       }
       await this.project();
     });
@@ -609,6 +611,7 @@ class Board {
         // 借用汇总没读成时，local 里上次读到的原样留着，不发布。
         const kept = [...this.local].filter(([key]) => key.startsWith(lendingKey('')));
         this.local = new Map([...kept, ...jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)])]);
+        this.curveError = null;
         await this.refreshMirror(gateway);
         await this.refreshReceipts();
         if (!gateway) return;
