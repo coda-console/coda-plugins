@@ -38,7 +38,10 @@ function alignNote(draft) {
  */
 export function createPacketForm(env) {
   const { ask, writes, dialogs, formatTime } = env;
-  const dialog = dialogs.make({ title: '发红包', close: '完成', foot: true, onClose: () => { pk = null; } });
+  // 发出、收回、核销在途（含结果不明的签发正在后台重试、查回）：标题栏关闭、遮罩、Escape、底栏取消与别的弹层顶替都不收这一层。
+  // 结果交付与已发记录是查看页，标题栏的退出称「关闭」。
+  const busy = () => Boolean(pk && (pk.busy || pk.entry?.busy || pk.revoking.size || pk.writingOff.size));
+  const dialog = dialogs.make({ title: '发红包', close: '关闭', foot: true, busy, onClose: () => { pk = null; } });
   let pk = null;
 
   function open(m, trigger) {
@@ -61,7 +64,8 @@ export function createPacketForm(env) {
         oninput: e => { edit(); pk.days = e.target.value ? null : pk.days ?? 7; drawDays(); update(); } }),
       hint: h('p', { class: 'hint' }), notice: h('div', { 'aria-live': 'polite' }), result: h('div', {}),
       confirm: h('dl', { class: 'facts sum' }), status: h('div', { 'aria-live': 'polite' }),
-      issue: h('button', { class: 'btn', type: 'button', onclick: issue }, '发出红包'), list: h('ul', { class: 'glist' }), viewing: h('div', {}),
+      issue: h('button', { class: 'btn', type: 'button', onclick: issue }, '发出红包'), cancel: h('button', { class: 'btn quiet', type: 'button', onclick: () => dialog.cancel() }, '取消'),
+      list: h('ul', { class: 'glist' }), viewing: h('div', {}),
     };
     form.picker = createPicker({ label: 'Agent', onPick: item => { edit(); choose(item.key); } });
     form.total.value = '';
@@ -71,7 +75,8 @@ export function createPacketForm(env) {
       writingOff: new Set(), writeOffErrors: new Map(), issuing: null };
     dialog.heading.textContent = env.multi ? `发红包 · ${m.name}` : '发红包';
     fill(dialog.body, h('div', { class: 'stack' }, form.tabs, form.newPane, form.sentPane));
-    fill(dialog.foot, form.confirm, form.status, h('div', { class: 'actions' }, form.issue));
+    // 底栏：左「取消」，右「发出红包」（对齐后的合计写在按钮上）。
+    fill(dialog.foot, form.confirm, form.status, h('div', { class: 'actions' }, form.cancel, h('span', { class: 'spacer' }), form.issue));
     fill(form.newPane, h('div', { class: 'stack scope-form' },
       h('div', { class: 'form-sec' }, h('h4', { class: 'sub-head' }, '选择 Agent'), form.picker.node, form.hint),
       h('div', { class: 'form-sec' }, h('h4', { class: 'sub-head' }, '份数'), form.shares, form.customShares),
@@ -221,8 +226,12 @@ export function createPacketForm(env) {
       h('div', { class: 'actions' }, entry.pending.state === 'pending' ? h('button', { class: 'btn quiet small', type: 'button', disabled: entry.busy, onclick: () => writes.lookup(entry.pending.requestId) }, '查回')
         : h('button', { class: 'btn quiet small', type: 'button', onclick: release }, '已核对，开始新签发')))
       : show && d.problem && pk.agent ? h('p', { class: 'hint' }, d.problem) : null);
-    form.issue.hidden = !show;
+    form.issue.hidden = form.cancel.hidden = !show;
     form.issue.disabled = lock || Boolean(d.problem);
+    // 结果待确认时已没有可取消的草稿，退出改称「关闭」。
+    form.cancel.textContent = entry ? '关闭' : '取消';
+    form.cancel.disabled = busy();
+    dialogs.sync();
     form.issue.textContent = pk.busy ? '正在签发…' : pk.entry ? '结果待确认' : d.adjusted ? `按 ${usd(d.actualTotalMicroUsd)} 发出` : '发出红包';
     drawResult();
   }
@@ -287,6 +296,8 @@ export function createPacketForm(env) {
     try { mine.list = (await ask(mine.m, 'packets.list')).packets; mine.listProblem = null; } catch (e) { mine.listProblem = `读不到发过的红包：${e.message}`; }
     // 列表确认已收回完的（收回的回执可能丢了）：那一行的收回失败提示作废。
     for (const packet of mine.list ?? []) if (packet.status === 'revoked') mine.revokeErrors.delete(packet.packetId);
+    // 列表确认没有待核算的轮次了（核销的回执可能丢了）：核销提示同样作废。
+    for (const packet of mine.list ?? []) if (!packet.unresolved?.length) mine.writeOffErrors.delete(packet.packetId);
     if (pk === mine) drawList();
   }
   function view(packet, copy) {
@@ -296,25 +307,37 @@ export function createPacketForm(env) {
     drawList();
     if (copy) copyCode(packet);
   }
+  // 收回与核销的失败分三种说：明确拒绝（effects: none，什么也没做）、只做了一部分（effects: some，正本说清了做到哪）、
+  // 结果不明（超时、没回应）——不明的不说成没成，先看收回或核销后重读的列表此刻的状态，再决定要不要再点。
+  // 收回按红包号（packetId）幂等，再点只会接着收同一个红包没收回的那几份。同一个红包同一时间只有一个收回或核销在途。
+  const failure = (e, { refused, partial, unknown }) => (e.refused ? `${refused}：${e.message}` : e.effects === 'some' ? `${partial}：${e.message}` : `${unknown}（${e.message}）`);
   async function revoke(packet) {
     const mine = pk;
     env.closeMenu();
+    if (mine.revoking.has(packet.packetId) || mine.writingOff.has(packet.packetId)) return;
     mine.revoking.add(packet.packetId);
     drawList();
     try { await ask(mine.m, 'packets.revoke', { packet: packet.packetId }, undefined, 30_000); mine.revokeErrors.delete(packet.packetId); }
-    catch (e) { mine.revokeErrors.set(packet.packetId, `没有收回完：${e.message}`); }
+    catch (e) {
+      mine.revokeErrors.set(packet.packetId, failure(e, { refused: '没有收回', partial: '收回未完成',
+        unknown: '收回结果待确认：没有收到明确答复，可能已经收回；已重读列表，请先按这一行此刻的状态核对，仍未收回再点「收回」' }));
+    }
     mine.revoking.delete(packet.packetId);
     readList(mine);
   }
   async function writeOff(round) {
     const mine = pk;
     env.closeMenu();
+    if (mine.revoking.has(round.packetId) || mine.writingOff.has(round.packetId)) return;
     mine.writingOff.add(round.packetId);
     drawList();
     try {
       await ask(mine.m, 'packets.writeOff', { grant: round.grantId, providerId: round.providerId, executionId: round.executionId }, undefined, 30_000);
       mine.writeOffErrors.delete(round.packetId);
-    } catch (e) { mine.writeOffErrors.set(round.packetId, `核销没落账：${e.message}`); }
+    } catch (e) {
+      mine.writeOffErrors.set(round.packetId, failure(e, { refused: '没有核销', partial: '核销已记下、还没落账',
+        unknown: '核销结果待确认：没有收到明确答复，可能已经记下；已重读列表，请先看这一轮是否还待核算，仍在再核销' }));
+    }
     mine.writingOff.delete(round.packetId);
     readList(mine);
   }
@@ -335,6 +358,7 @@ export function createPacketForm(env) {
   }
   function drawList() {
     if (!pk) return;
+    dialogs.sync();
     fill(pk.form.list, pk.listProblem ? h('li', { class: 'error g-empty' }, pk.listProblem) : pk.list === null ? h('li', { class: 'empty g-empty' }, '正在读取…')
       : pk.list.length ? pk.list.map(packetRow) : h('li', { class: 'empty g-empty' }, '还没有发过红包'));
   }

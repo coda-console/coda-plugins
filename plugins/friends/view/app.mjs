@@ -44,7 +44,8 @@ const pageMember = m => ({ ...m, entry: null, author: null, friends: [], loaded:
 const members = listMembers(coda).map(pageMember);
 const multi = members.length > 1;
 let firstRead = false, loadError = null;   // firstRead：第一次读完（成功或失败）才画，之后记录变了才重画
-const state = { busy: new Set(), notice: new Map(), heroNotice: new Map(), groupNotice: new Map(), detail: null, removing: null, menu: null };
+// writing：此刻在途的重新互认、移除（按行键）；busy 里另有移除成功、等推送拿掉的通道，不算在途。
+const state = { busy: new Set(), writing: new Set(), notice: new Map(), heroNotice: new Map(), groupNotice: new Map(), detail: null, removing: null, menu: null };
 let netBusy = false, netView = null; // 同一页同一时间只有一个好友节点操作在途；netView 是开着的抽屉里读到的内容
 const via = m => ({ machine: m.id });
 const rowKey = (m, node) => `${m.id}\u0000${node}`;
@@ -73,10 +74,10 @@ addEventListener('message', event => {
   const { type, rid, ok, value, error, effects, code, routed } = event.data ?? {};
   const wait = type === 'reply' ? pendingReplies.get(rid) : null;
   if (!wait || (event.machine?.id && event.machine.id !== wait.machine)) return;
-  // refused：确认什么也没写——模块明确回了错误且 effects 为 none，或消息根本没发出去（postMessage 抛错）；别的错误、超时都是结果不明。
+  // effects：模块答的原样（some 是只做了一部分，见红包的收回与核销）。refused：确认什么也没写——模块明确回了错误且 effects 为 none，或消息根本没发出去（postMessage 抛错）；别的错误、超时都是结果不明。
   // remote：正本机（那台模块）亲自答的；没有它的错误（发不出去、发之前就在本页拒了），以及入口机还没转到正本就拒了的（`routed: false`，
   // 如找不到持有机的好友桥）都不是正本机的业务答复。
-  const failure = Object.assign(new Error(error), { refused: effects === 'none', code, remote: routed !== false });
+  const failure = Object.assign(new Error(error), { refused: effects === 'none', effects, code, remote: routed !== false });
   if (wait.late) { pendingReplies.delete(rid); wait.late(ok ? { value } : { failure }); } else if (ok) wait.resolve(value); else wait.reject(failure);
 });
 
@@ -125,28 +126,40 @@ function avatar(desc, size) {
 }
 
 // ---- 弹层：宽屏居中模态，窄屏底部抽屉；是一叠，Escape 一次收一层 ----
-// `foot`：固定在弹层底部、不随正文滚走的确认区（表单用）。`cancel`：Escape、点遮罩、点关闭时调（可拒绝，如领取在途），没给就直接关。
-const layers = [];
+// `foot`：固定在弹层底部、不随正文滚走的确认区（表单用）。`cancel`：Escape、点遮罩、点标题栏关闭、点底栏取消时调，没给就直接关。
+// `busy`：这一层此刻有写在途（提交、领取、接受、移除、删除）：页内的关闭路径（标题栏、遮罩、Escape、底栏取消）一律不收这一层，
+// 别的弹层也不能把它顶掉或收掉（见 canShow）；标题栏的关闭按钮跟着禁用（syncDialogs）。写结案后程序自己收层（如移除了最后一条连接）不受此限。
+const layers = [], made = [];
 let dialogSeq = 0;
 const topDialog = () => layers.at(-1) ?? null;
-function makeDialog({ title, close: closeLabel, onClose, cancel, foot = false }) {
+function makeDialog({ title, close: closeLabel, onClose, cancel, foot = false, busy = () => false }) {
   const id = `dlg-${++dialogSeq}`, heading = h('h3', { id }, title), body = h('div', { class: 'dlg-body' });
   const footNode = foot ? h('div', { class: 'dlg-foot' }) : null;
+  const closeButton = h('button', { class: 'btn quiet small', type: 'button', onclick: () => dialog.cancel() }, closeLabel);
   const panel = h('div', { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': id, tabindex: '-1' }, h('div', { class: 'grabber', 'aria-hidden': 'true' }),
-    h('div', { class: 'dlg-head' }, heading, h('button', { class: 'btn quiet small', type: 'button', onclick: () => dialog.cancel() }, closeLabel)),
-    body, footNode);
+    h('div', { class: 'dlg-head' }, heading, closeButton), body, footNode);
   const scrim = h('div', { class: 'scrim', onclick: e => { if (e.target === scrim) dialog.cancel(); } }, panel);
   scrim.hidden = true;
-  const dialog = { scrim, panel, heading, body, foot: footNode, onClose, cancel: () => (cancel ? cancel() : closeDialog(dialog)), trigger: null };
+  const dialog = { scrim, panel, heading, body, foot: footNode, closeButton, onClose, busy, trigger: null,
+    cancel: () => { if (!busy()) { if (cancel) cancel(); else closeDialog(dialog); } } };
+  made.push(dialog);
   return dialog;
+}
+// 标题栏的关闭按钮随各层此刻在不在写入中禁用、放开。
+function syncDialogs() { for (const one of made) one.closeButton.disabled = one.busy(); }
+// 打开（或回到）这一层会收掉的那几层里有写在途的：不打开，不顶替。
+function canShow(dialog, over = false) {
+  const at = layers.indexOf(dialog), closing = at >= 0 ? layers.slice(at + 1) : over ? [] : layers;
+  return !closing.some(one => one.busy());
 }
 // `over`：叠在当前弹层上面（表单开在好友详情上）；否则先收掉所有开着的。`trigger`：关掉后回焦的元素，默认是此刻有焦点的。
 // 回焦：除了触发元素本身，还记着它的稳定标识（data-focus-return，没有就是 data-focus-id；行尾菜单项回到它的菜单按钮）；
 // 关掉时它已被重画替换（不在文档里了），按标识在当前文档里找回同一个控件，
 // 原行也没了、或那个控件此刻禁用（如网络节点读取在途），就回到所在分节（详情上叠的弹层回到资源分段，别的回到好友分节标题）。
 function showDialog(dialog, { over = false, trigger } = {}) {
+  if (!canShow(dialog, over)) return false;
   // 已经开着：收掉叠在它上面的，留着它。
-  if (layers.includes(dialog)) { while (topDialog() !== dialog) closeDialog(topDialog(), { refocus: false }); return; }
+  if (layers.includes(dialog)) { while (topDialog() !== dialog) closeDialog(topDialog(), { refocus: false }); return true; }
   if (!over) while (layers.length) closeDialog(topDialog(), { refocus: false });
   dialog.trigger = trigger ?? document.activeElement ?? null;
   dialog.focusId = dialog.trigger?.getAttribute?.('data-focus-return') ?? dialog.trigger?.getAttribute?.('data-focus-id') ?? null;
@@ -155,6 +168,7 @@ function showDialog(dialog, { over = false, trigger } = {}) {
   layers.push(dialog);
   dialog.panel.focus?.();
   if (layers.length === 1) coda.scroll?.(false)?.catch(() => {});
+  return true;
 }
 function closeDialog(dialog = topDialog(), { refocus = true } = {}) {
   const at = layers.indexOf(dialog);
@@ -237,21 +251,26 @@ async function copyKey(author) {
 // ---- 添加好友 ----
 // 弹层分「邀请对方」「接受邀请」两页，切换时各自的状态保留。邀请码是凭据：生成的只放在 generated.code 里显示，
 // 识别出的放在 accept.parsed 里，都不进 setState、存储或日志；生成的和识别出的都随弹层关闭、换目标电脑清掉，识别出的在交给 accept 时也清掉。
+// 接受进行中（点「接受邀请」到互认结束）：标题栏关闭、遮罩、Escape、底栏取消、切到「邀请对方」与别的弹层顶替都不收这一层。
+const acceptBusy = () => accept.state === 'busy';
 const invite = { target: null, tab: 'invite', message: h('p', { class: 'hint' }) };
-invite.dialog = makeDialog({ title: '添加好友', close: '关闭', onClose: resetInvite });
+invite.dialog = makeDialog({ title: '添加好友', close: '关闭', foot: true, busy: acceptBusy, onClose: resetInvite });
 const TABS = [['invite', '邀请对方'], ['accept', '接受邀请']];
 const tabButtons = TABS.map(([id, label]) => h('button', { type: 'button', role: 'tab', onclick: () => showTab(id) }, label));
 const panes = { invite: h('section', { class: 'pane' }), accept: h('section', { class: 'pane' }) };
 function showTab(id) {
+  if (acceptBusy()) return;
   invite.tab = id;
   TABS.forEach(([name], i) => {
     tabButtons[i].className = name === id ? 'on' : '';
     tabButtons[i].setAttribute('aria-selected', String(name === id));
     panes[name].hidden = name !== id;
   });
+  invite.dialog.foot.hidden = id !== 'accept';
 }
 // 接受邀请和随后的互认都发给打开它的那一节的电脑。
 function openInvite(m, trigger) {
+  if (!canShow(invite.dialog)) return;
   if (invite.target !== m) { say(invite.message, ''); resetInvite(); }
   invite.target = m;
   invite.dialog.heading.textContent = multi ? `添加好友 · ${m.name}` : '添加好友';
@@ -330,7 +349,9 @@ const pickButtons = [h('button', { class: 'btn quiet', type: 'button', onclick: 
   typeof coda.scanCode === 'function' ? h('button', { class: 'btn quiet', type: 'button', onclick: () => readCode(() => coda.scanCode()) }, '扫码') : null].filter(Boolean);
 accept.pick = h('div', { class: 'line' }, ...pickButtons);
 accept.cardBox = h('div', { class: 'found' });
-accept.button = h('button', { class: 'btn', type: 'button', onclick: submitInvite }, '接受');
+accept.button = h('button', { class: 'btn', type: 'button', onclick: submitInvite }, '接受邀请');
+// 底栏：左「取消」（接受完成后是结果页，改称「关闭」），右「接受邀请」。
+accept.cancel = h('button', { class: 'btn quiet', type: 'button', onclick: () => invite.dialog.cancel() }, '取消');
 accept.again = h('button', { class: 'link', type: 'button', onclick: resetAccept }, '换一个邀请码');
 const left = ms => (ms <= 3_600_000 ? `${Math.max(1, Math.ceil(ms / 60_000))} 分钟` : `${Math.ceil(ms / 3_600_000)} 小时`);
 const EXPIRED = '这个邀请码已经过期，请对方重新生成';
@@ -339,7 +360,9 @@ function drawAccept() {
   accept.input.hidden = accept.pick.hidden = !empty;
   accept.button.hidden = !(state === 'found' || state === 'busy');
   // 接受进行中（点「接受」到互认结束）输入框、粘贴、扫码、接受都不能动。
-  for (const control of [accept.input, accept.button, ...pickButtons]) control.disabled = state === 'busy';
+  for (const control of [accept.input, accept.button, accept.cancel, ...pickButtons, ...tabButtons]) control.disabled = state === 'busy';
+  accept.cancel.textContent = state === 'done' ? '关闭' : '取消';
+  syncDialogs();
   accept.again.hidden = empty || state === 'busy';
   accept.again.textContent = state === 'done' ? '再加一位' : '换一个邀请码';
   accept.cardBox.hidden = !card;
@@ -396,7 +419,10 @@ async function submitInvite() {
     input = null;
     Object.assign(accept, { state: 'empty', card: null });
     drawAccept();
-    return show(`接受邀请失败：${e.message}。入网码和口令已清空，请重新粘贴邀请再试`, 'error');
+    // 明确什么也没写（effects: none）：邀请码没用掉，可以重新粘贴再接受。其余（超时、没回应、只做了一部分）结果不明：可能已经加入了对方的通道，
+    // 不诱导重贴重交（一次性口令可能已用掉），先核对。
+    return show(e?.effects === 'none' ? `没有接受邀请：${e.message}。入网码和口令已清空，邀请码没有用掉，可以重新粘贴再接受`
+      : `接受邀请的结果不明：${e.message}。入网码和口令已清空；可能已经加入了对方的通道，请先在好友列表里看有没有 TA（含待互认的连接），有就在好友详情里「重新互认」，没有再请对方重新生成邀请码`, 'error');
   }
   show('已加入通道，正在与对方互认…', 'progress');
   try {
@@ -421,7 +447,8 @@ async function submitInvite() {
 drawGenerated();
 drawAccept();
 panes.invite.append(generate.view);
-panes.accept.append(accept.input, accept.pick, accept.cardBox, accept.button, accept.again, invite.message);
+panes.accept.append(accept.input, accept.pick, accept.cardBox, accept.again, invite.message);
+invite.dialog.foot.append(h('div', { class: 'actions' }, accept.cancel, h('span', { class: 'spacer' }), accept.button));
 showTab('invite');
 invite.dialog.body.append(h('div', { class: 'segs', role: 'tablist' }, ...tabButtons), panes.invite, panes.accept);
 
@@ -434,7 +461,8 @@ function requestAdd(args) {
 }
 function flushAdd() {
   const first = members.find(m => m.loaded);
-  if (!pendingAdd || !firstRead || !first) return;
+  // 有写在途的弹层开着：等它结案再弹，不顶掉它。
+  if (!pendingAdd || !firstRead || !first || !canShow(invite.dialog)) return;
   showTab(pendingAdd.tab);
   pendingAdd = null;
   openInvite(first);
@@ -514,7 +542,9 @@ function detailFriend() {
   return found;
 }
 const detail = {
-  dialog: makeDialog({ title: '好友', close: '完成', onClose: () => { state.detail = null; state.removing = null; state.menu = null; } }),
+  // 纯查看的抽屉，退出称「关闭」；重新互认、移除、逐机移除在途时不收（state.writing、removeAll.busy），确认与结果留在原处。
+  dialog: makeDialog({ title: '好友', close: '关闭', busy: () => state.writing.size > 0 || Boolean(state.detail?.removeAll?.busy),
+    onClose: () => { state.detail = null; state.removing = null; state.menu = null; } }),
   card: h('div'), info: h('dl', { class: 'facts' }), res: h('section', { class: 'share' }), conns: h('details', { class: 'conn-details' }),
 };
 detail.dialog.body.append(h('div', { class: 'stack' }, detail.card, detail.info, detail.res, detail.conns));
@@ -968,20 +998,23 @@ function drawResources(d, f) {
 // ---- 连接详情：通道明细、冲突提示、单机解绑与逐机移除 ----
 async function handshake(m, ch) {
   const key = rowKey(m, ch.node);
-  state.busy.add(key); state.notice.set(key, { kind: 'progress', text: '正在互认…' }); draw();
+  if (state.busy.has(key)) return;
+  state.busy.add(key); state.writing.add(key); state.notice.set(key, { kind: 'progress', text: '正在互认…' }); draw();
   let notice;
   try { await coda.call(LOCAL, 'handshake', { node: ch.node, ...(ch.peerNode ? { peerNode: ch.peerNode } : {}) }, via(m)); notice = { kind: 'ok', text: '互认完成' }; }
   catch (e) { notice = { kind: 'error', text: `互认失败：${e.message}` }; }
-  state.notice.set(key, notice); state.busy.delete(key); draw();
+  state.notice.set(key, notice); state.busy.delete(key); state.writing.delete(key); draw();
 }
 // 移除已成功、却还在等 Accord 推送确认这条通道消失的连接。
 const gone = new Set();
 async function remove(m, ch) {
   const key = rowKey(m, ch.node);
-  state.busy.add(key); state.notice.set(key, { kind: 'progress', text: '正在移除…' }); draw();
+  if (state.busy.has(key)) return;
+  state.busy.add(key); state.writing.add(key); state.notice.set(key, { kind: 'progress', text: '正在移除…' }); draw();
   let failure = null;
   try { await coda.call(LOCAL, 'remove', { node: ch.node }, via(m)); }
   catch (e) { failure = { kind: 'error', text: `移除失败：${e.message}` }; }
+  state.writing.delete(key);
   if (failure) { state.busy.delete(key); state.notice.set(key, failure); }
   else {
     if (state.removing === key) state.removing = null;
@@ -996,6 +1029,7 @@ async function remove(m, ch) {
 }
 // 逐机移除：按各台的通道逐条移除，按机汇总（离线的不发、失败的写原因），不虚称全部完成。
 async function removeEverywhere(d, f) {
+  if (d.removeAll?.busy) return;
   d.removeAll = { busy: true, results: [] };
   draw();
   for (const { memberId, nodes } of f.removal) {
@@ -1018,12 +1052,16 @@ function removeAllView(d, f) {
       h('ul', { class: 'plain' }, r.results.map(one => h('li', {}, `${one.name}：${one.state === 'ok' ? `已移除 ${one.done} 条连接` : one.state === 'offline' ? '离线，没有移除' : `失败：${one.message}`}`))));
   }
   if (state.removing === `all:${f.key}`) {
-    return h('div', { class: 'actions' }, h('span', { class: 'secondary' }, `从 ${f.removal.length} 台电脑上逐一移除 TA，确定吗？`), h('span', { class: 'spacer' }),
-      h('button', { class: 'btn danger small', type: 'button', onclick: () => { state.removing = null; removeEverywhere(d, f); } }, '确认逐机移除'),
-      h('button', { class: 'btn quiet small', type: 'button', onclick: () => { state.removing = null; draw(); } }, '再想想'));
+    return h('div', { class: 'stack' }, h('p', { class: 'secondary' }, `从 ${f.removal.length} 台电脑上逐一移除 TA，确定吗？`),
+      h('div', { class: 'actions' }, h('button', { class: 'btn quiet small', type: 'button', onclick: () => { state.removing = null; draw(); } }, '取消'), h('span', { class: 'spacer' }),
+        h('button', { class: 'btn danger small', type: 'button', onclick: () => { state.removing = null; removeEverywhere(d, f); } }, '从所有电脑移除')));
   }
   return h('div', { class: 'actions' }, h('span', { class: 'spacer' }), h('button', { class: 'btn danger small', type: 'button', disabled: r?.busy, onclick: () => { state.removing = `all:${f.key}`; draw(); } }, r?.busy ? '正在逐机移除…' : '从所有电脑移除…'));
 }
+// 破坏性的二次确认：说明一行，按钮左「取消」、右具体的破坏性动作；移除在途时两个都禁用，确认态留着直到有结果。
+const removeConfirm = (text, label, busy, run) => [h('span', { class: 'secondary confirm-text' }, text),
+  h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => { if (busy) return; state.removing = null; draw(); } }, '取消'), h('span', { class: 'spacer' }),
+  h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: run }, label)];
 const CONFLICT = '对方的密钥与之前互认的不一致，可能换了设备或身份。确认是本人后可「重新互认」，否则建议移除。';
 // 多条连接时，逐条列出：通道键、机器、范围只在条与条之间有差别时才写出来，否则分不清；几台电脑时写明在哪台。
 function connRow(f, ch) {
@@ -1037,9 +1075,7 @@ function connRow(f, ch) {
     h('div', { class: 'conn-body' },
       ch.status === 'conflict' ? h('p', { class: 'warn-box' }, CONFLICT) : null,
       h('div', { class: 'actions' }, ...(state.removing === key
-        ? [h('span', { class: 'secondary' }, '移除这条连接后不再经它同步，确定吗？'), h('span', { class: 'spacer' }),
-          h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => remove(m, ch) }, '确认移除'),
-          h('button', { class: 'btn quiet small', type: 'button', onclick: () => { state.removing = null; draw(); } }, '再想想')]
+        ? removeConfirm('移除这条连接后不再经它同步，确定吗？', '移除这条连接', busy, () => remove(m, ch))
         : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
           h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { state.removing = key; draw(); } }, '移除…')])),
       notice ? h('p', { class: notice.kind }, notice.text) : null));
@@ -1057,9 +1093,7 @@ function drawConnections(d, f) {
       : [h('dl', { class: 'facts' }, ...fact('节点', h('span', { class: 'mono' }, ch.peerNode ?? ch.node)), ...fact('连接', STATUS_TEXT[ch.status]), ...(multi ? fact('电脑', m.name) : [])),
         ch.status === 'conflict' ? h('p', { class: 'warn-box' }, CONFLICT) : null,
         h('div', { class: 'actions split' }, ...(state.removing === key
-          ? [h('span', { class: 'secondary' }, '移除后不再同步这位好友，确定吗？'), h('span', { class: 'spacer' }),
-            h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => remove(m, ch) }, '确认移除'),
-            h('button', { class: 'btn quiet small', type: 'button', onclick: () => { state.removing = null; draw(); } }, '再想想')]
+          ? removeConfirm('移除后不再同步这位好友，确定吗？', '移除好友', busy, () => remove(m, ch))
           : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
             h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { state.removing = key; draw(); } }, '移除好友…')])),
         notice ? h('p', { class: notice.kind }, notice.text) : null],
@@ -1089,9 +1123,8 @@ function drawDetail() {
 // 领红包：客户端识别到分享码后带 { claimPacket: { requestId, code, source } } 打开好友页。确认前只验签预览、不写任何东西。
 let claim = null, previewSeq = 0;
 const claimQueue = [];
-const claimBusy = () => topDialog() === claimDialog && claim?.phase === 'busy';
-// 关掉时没领到的算取消（回执没送到的再关一次就是重送同一个结果）；排着的下一张等这张的回执送到再换上。
-const claimDialog = makeDialog({ title: '领红包', close: '关闭', cancel: () => { if (!claimBusy()) closeDialog(); }, onClose: () => finishClaim(claim, 'cancelled') });
+// 关掉时没领到的算取消（回执没送到的再关一次就是重送同一个结果）；排着的下一张等这张的回执送到再换上。领取在途时标题栏、遮罩、Escape、底栏取消都不收。
+const claimDialog = makeDialog({ title: '领红包', close: '关闭', foot: true, busy: () => claim?.phase === 'busy', onClose: () => finishClaim(claim, 'cancelled') });
 // 能领到的电脑：有身份的各台。
 const claimTargets = () => members.filter(m => m.loaded && isAuthor(m.author));
 // 未明的领取提交（点了领取、没收到确认）按已验签的「发放人根身份:红包号」记下当时用的根身份：关掉弹层再打开同一个红包也锁在这个身份上，
@@ -1186,7 +1219,10 @@ async function confirmClaim() {
       saveClaimLocks();
       c.root = null;
     }
-    Object.assign(c, { phase: 'ready', error: `没有领到：${e.message}` });
+    // 明确拒绝才说「没有领到」；没收到答复（超时、断网）的结果待核对：可能已经领到，身份锁留着，再点只按同一身份向发放方核对，不会多领。
+    const title = memberTitles(members).get(c.root);
+    Object.assign(c, { phase: 'ready', error: e.refused ? `没有领到：${e.message}`
+      : `领取结果待核对：没有收到发放方的明确答复（${e.message}），可能已经领到。已锁定在「${title}」这个身份：再点「领取」只按同一身份向发放方核对，不会多领一份` });
     if (claim === c) drawClaim();
     return;
   }
@@ -1201,12 +1237,19 @@ const receiptRetry = c => (c.syncError ? h('div', { class: 'stack' }, h('p', { c
   h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (!c.syncing) sendReceipt(c); } }, '重试'))) : null);
 const CLAIM_STATUS = { paused_audit: '已领取，这份额度当前因待核算暂停使用', expired: '这份之前领到的红包已过期，不能再用了',
   revoked: '这份之前领到的红包已被收回，不能再用了', exhausted: '这份之前领到的红包额度已用完' };
+// 底栏：待选、待领取时左「取消」、右主动作（领取 / 查询已领结果）；领完或已取消的结果页只有「关闭」。领取在途时都禁用。
+function claimFoot(c, primary = null) {
+  const over = c.phase === 'done' || c.outcome === 'cancelled';
+  fill(claimDialog.foot, h('div', { class: 'actions' }, h('button', { class: 'btn quiet', type: 'button', disabled: c.phase === 'busy', onclick: () => claimDialog.cancel() }, over ? '关闭' : '取消'),
+    primary ? [h('span', { class: 'spacer' }), primary] : null));
+  syncDialogs();
+}
 function drawClaim() {
   const c = claim;
   if (!c) return;
   const { preview } = c, targets = claimTargets(), done = c.phase === 'done';
   claimDialog.heading.textContent = '领红包';
-  if (c.outcome === 'cancelled') return fill(claimDialog.body, receiptRetry(c));
+  if (c.outcome === 'cancelled') { claimFoot(c); return fill(claimDialog.body, receiptRetry(c)); }
   // 选中的那台离线或预览失败也留着选择器，好换到别的在线电脑。分属几个身份的标出各台的身份；提交过的，别的身份的电脑不能再选。
   const mixed = new Set(targets.map(m => m.author)).size > 1, titles = memberTitles(members);
   const choose = targets.length > 1 && !done ? h('div', { class: 'opts', role: 'radiogroup', 'aria-label': '领到哪台电脑' },
@@ -1222,6 +1265,7 @@ function drawClaim() {
   const pick = !mixed || done ? null : c.root ? h('p', { class: 'hint' }, `已用「${titles.get(c.root)}」这个身份提交过领取：只能在这个身份的电脑上重试或查询，不能换身份再领一份`)
     : !c.target ? h('p', { class: 'hint' }, '这几台电脑属于不同的身份，每个身份限领一份：先选好领到哪台电脑') : null;
   if (c.phase === 'loading' || c.phase === 'error') {
+    claimFoot(c);
     return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'), pick, choose));
   }
   const expired = preview.expiresAt <= Date.now();
@@ -1236,9 +1280,9 @@ function drawClaim() {
     expired && !done ? h('p', { class: 'warn-box' }, '红包已过期，领不了新的一份；之前领到过的可以查回来。') : null,
     pick, choose,
     c.error ? h('p', { class: 'error', role: 'alert' }, c.error) : null,
-    done ? [status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said), receiptRetry(c)]
-      : h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: confirmClaim },
-        c.phase === 'busy' ? '正在领取…' : expired ? '查询已领结果' : '领取'))));
+    done ? [status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said), receiptRetry(c)] : null));
+  claimFoot(c, done ? null : h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: confirmClaim },
+    c.phase === 'busy' ? '正在领取…' : expired ? '查询已领结果' : '领取'));
 }
 
 // ---- 网络节点 ----
@@ -1291,8 +1335,11 @@ async function dropNode(m, node) {
   }
 }
 
-const net = { dialog: makeDialog({ title: '网络节点', close: '完成', onClose: () => { netView = null; } }) };
+// 纯查看的抽屉，退出称「关闭」；删除节点在途（含客户端的确认框还开着）时不收。
+const net = { dialog: makeDialog({ title: '网络节点', close: '关闭', busy: () => Boolean(netView?.m.fn.busy.size), onClose: () => { netView = null; } }) };
 function openNet(m, trigger) {
+  // 删除在途：不换成别台的节点，也不被别的弹层顶掉。
+  if (net.dialog.busy() || !canShow(net.dialog)) return;
   netView = { m, phase: 'loading', data: null, error: '' };
   showDialog(net.dialog, { trigger });
   loadNet(netView);
@@ -1330,6 +1377,7 @@ function nodeGroup(view, title, dot, kind, nodes) {
 }
 function drawNet() {
   const view = netView, { m, phase, data } = view;
+  syncDialogs();
   net.dialog.heading.textContent = multi ? `网络节点 · ${m.name}` : '网络节点';
   const reread = h('button', { class: 'btn quiet small', type: 'button', disabled: netBusy, onclick: () => loadNet(view) }, '重新读取');
   if (phase !== 'ready') {
@@ -1398,7 +1446,7 @@ const writes = createWrites({ ask, members, onChange: entry => {
   }
   draw();
 } });
-const dialogs = { make: makeDialog, show: showDialog, close: closeDialog };
+const dialogs = { make: makeDialog, show: showDialog, close: closeDialog, sync: syncDialogs };
 const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
   grantTable: id => grantTables.get(id), ensureGrantTables, onClose: () => { shareSeq++; } });
 const packetForm = createPacketForm({ ask, writes, dialogs, coda, multi, formatTime, shareRow, closeMenu: () => { state.menu = null; }, draw: () => draw() });
@@ -1415,7 +1463,8 @@ function requestSessionShare(args) {
   flushShare();
 }
 async function flushShare() {
-  if (!pendingShare || !firstRead) return;
+  // 授予表单正在提交：等它结案再换成会话入口预填的，不顶掉在途的写。
+  if (!pendingShare || !firstRead || shareForm.dialog.busy()) return;
   const share = pendingShare, seq = ++shareSeq;
   pendingShare = null;
   const { member, target } = await sessions.locate(members, share, coda).catch(() => ({ member: null }));
@@ -1476,6 +1525,7 @@ function drawPage() {
   shareForm.refresh();
   if (netView) drawNet();
   packetForm.drawList();
+  syncDialogs();
   flushAdd();
   flushShare();
   flushClaim();

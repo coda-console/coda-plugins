@@ -177,10 +177,10 @@ test('the friend detail shows the derived nickname, identicon, full key and stat
 
   buttonIn(page, detail, '移除好友…').fire('click');
   assert.ok(!log.calls.some(c => c.op === 'remove'), 'one click does not remove');
-  buttonIn(page, detail, '再想想').fire('click');
-  assert.ok(!detail.textContent.includes('确认移除'));
+  buttonIn(page, detail, '取消').fire('click');
+  assert.ok(!detail.textContent.includes('确定吗'));
   buttonIn(page, detail, '移除好友…').fire('click');
-  buttonIn(page, detail, '确认移除').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
   await flush();
   assert.deepEqual(log.calls.filter(c => c.op === 'remove').map(c => [c.input.node, c.machine]), [['n1', 'a']]);
   assert.equal(detail.hidden, true);
@@ -275,10 +275,10 @@ test('on a multi-connection detail each connection re-handshakes and removes on 
   buttonIn(page, channelsIn(page, detail)[0], '移除…').fire('click');
   assert.ok(channelsIn(page, detail)[0].textContent.includes('移除这条连接后不再经它同步，确定吗？'));
   assert.ok(!channelsIn(page, detail)[1].textContent.includes('确定吗'));
-  buttonIn(page, detail, '再想想').fire('click');
-  assert.ok(!detail.textContent.includes('确认移除'));
+  buttonIn(page, detail, '取消').fire('click');
+  assert.ok(!detail.textContent.includes('确定吗'));
   buttonIn(page, channelsIn(page, detail)[0], '移除…').fire('click');
-  buttonIn(page, detail, '确认移除').fire('click');
+  buttonIn(page, detail, '移除这条连接').fire('click');
   await flush();
   assert.deepEqual(log.calls.filter(c => c.op === 'remove').map(c => c.input), [{ node: 'link:a' }]);
   assert.equal(detail.hidden, false, 'a connection is left, so the dialog stays');
@@ -295,7 +295,7 @@ test('on a multi-connection detail each connection re-handshakes and removes on 
   assert.equal(detail.hidden, false);
   assert.ok(detail.textContent.includes(identityTitle(FRIEND)) && channelsIn(page, detail).length === 0, 'one connection left is shown as a single connection again');
   buttonIn(page, detail, '移除好友…').fire('click');
-  buttonIn(page, detail, '确认移除').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
   await flush();
   assert.deepEqual(log.calls.filter(c => c.op === 'remove').map(c => c.input), [{ node: 'link:a' }, { node: 'node:pm' }]);
   assert.equal(detail.hidden, true);
@@ -327,7 +327,7 @@ const acceptForm = (page, scrim) => ({
   paste: page.all(n => n.tag === 'textarea', scrim)[0],
   pasteButton: buttonIn(page, scrim, '粘贴'),
   scanButton: buttonIn(page, scrim, '扫码'),
-  submit: buttonIn(page, scrim, '接受'),
+  submit: buttonIn(page, page.all(n => cls(n) === 'dlg-foot', scrim)[0], '接受邀请'),
   again: page.all(n => n.tag === 'button' && cls(n) === 'link', scrim)[0],
   card: page.all(n => cls(n) === 'found', scrim)[0],
   inputs: page.all(n => n.tag === 'input', scrim),
@@ -502,13 +502,13 @@ test('while accepting, the input, paste, scan and accept are all disabled and a 
   assert.ok(hasNoSecret(page, log, form));
 });
 
-test('when accept fails the credentials are cleared and not shown in the error either, and they are not handed out a second time', async t => {
+test('when accept is refused the credentials are cleared and not shown in the error either, and they are not handed out a second time', async t => {
   let fail = true;
-  const { page, log, invite, form } = await openAccept(t, { call: backend(() => { if (fail) throw new Error('forbidden'); return { node: 'n9' }; }) });
+  const { page, log, invite, form } = await openAccept(t, { call: backend(() => { if (fail) throw Object.assign(new Error('forbidden'), { effects: 'none' }); return { node: 'n9' }; }) });
   pasteInvite(form, inviteCode());
   form.submit.fire('click');
   await flush();
-  assert.ok(invite.textContent.includes('接受邀请失败：forbidden'));
+  assert.ok(invite.textContent.includes('没有接受邀请：forbidden') && invite.textContent.includes('邀请码没有用掉，可以重新粘贴再接受'), '明确拒绝：说没接受、邀请码还能用');
   assert.equal(form.paste.value, '');
   assert.equal(form.card.hidden, true);
   assert.ok(hasNoSecret(page, log, form));
@@ -520,6 +520,18 @@ test('when accept fails the credentials are cleared and not shown in the error e
   form.submit.fire('click');
   await flush();
   assert.deepEqual(log.calls.filter(c => c.op === 'accept').map(c => c.input.bindingToken), [TOKEN_TEXT, 'bt-second']);
+});
+
+test('an accept whose result is unknown (no answer) is never told as refused: it asks to check the friend list and the channel first, not to paste the code again', async t => {
+  const { invite, form, log } = await openAccept(t, { call: backend(() => { throw Object.assign(new Error('等不到回应'), { code: 'timeout', effects: 'unknown' }); }) });
+  pasteInvite(form, inviteCode());
+  form.submit.fire('click');
+  await flush();
+  const text = invite.textContent;
+  assert.ok(text.includes('接受邀请的结果不明：等不到回应') && text.includes('可能已经加入了对方的通道') && text.includes('好友列表'), text);
+  assert.ok(!text.includes('没有接受邀请') && !text.includes('重新粘贴'), '不说成明确失败，也不诱导重贴重交');
+  assert.equal(form.paste.value, '', '口令照样清空');
+  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1);
 });
 
 test('a handshake that does not finish leaves the card saying they only joined the channel, with the reason and how to retry', async t => {
@@ -802,7 +814,7 @@ test('a friend\'s re-handshake and removal go to the machine of the row, even wh
   await flush();
   assert.deepEqual(callsOf(log, 'handshake'), [[{ node: 'n1', peerNode: 'qing-mac' }, 'b']]);
   buttonIn(page, detail, '移除好友…').fire('click');
-  buttonIn(page, detail, '确认移除').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
   await flush();
   assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n1' }, 'b']]);
 });
@@ -1157,7 +1169,7 @@ test('the drawer reads once for its machine, groups the leftovers, leaves out fr
   assert.equal(drawer.hidden, false);
   assert.deepEqual(log.nodes, [['friendNodes', { machine: 'b' }]]);
   assert.equal(drawer.children[0].children[1].children[0].textContent, '网络节点 · B');
-  assert.equal(buttonIn(page, drawer, '完成').textContent, '完成');
+  assert.equal(buttonIn(page, drawer, '关闭').textContent, '关闭');
   assert.equal(page.all(n => cls(n) === 'empty', drawer)[0].textContent, '正在读取…');
   assert.equal(buttonIn(page, drawer, '重新读取'), undefined, 'no manual read button');
   gate.resolve(netRead(nodes));
@@ -1444,11 +1456,16 @@ test('only one friend-node operation is in flight: while one runs every entry, d
   for (const button of [...all(), ...inDrawer()]) button.fire('click');
   await flush();
   assert.deepEqual(log.nodes.map(c => c[0]), ['friendNodes', 'removeFriendNode'], 'no second call');
-  // 抽屉关掉后，结果照常落下，抽屉不会重新打开。
-  buttonIn(page, drawer, '完成').fire('click');
-  assert.equal(drawer.hidden, true);
+  // 删除在途：标题栏的「关闭」禁用，点它、点遮罩、按 Escape 都不收抽屉。
+  assert.equal(buttonIn(page, drawer, '关闭').disabled, true);
+  buttonIn(page, drawer, '关闭').fire('click');
+  drawer.fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.equal(drawer.hidden, false, 'the drawer stays while the delete is in flight');
   gate.resolve({ node: '44', removed: true });
   await flush();
+  assert.equal(buttonIn(page, drawer, '关闭').disabled, false);
+  buttonIn(page, drawer, '关闭').fire('click');
   assert.equal(drawer.hidden, true);
   assert.ok(all().every(n => !isDisabled(n)));
   const again = await openDrawer(page, 0);
@@ -1681,7 +1698,7 @@ test('a legacy bare-machine remote-exec grant is kept apart under its machine, a
 test('removing from every machine goes machine by machine and sums up per machine: an offline one is said to be left, never 全部完成', async t => {
   const { page, log, detail } = await openPerson(t, { offline: ['b'] });
   buttonIn(page, detail, '从所有电脑移除…').fire('click');
-  buttonIn(page, detail, '确认逐机移除').fire('click');
+  buttonIn(page, detail, '从所有电脑移除').fire('click');
   await flush();
   assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n1' }, 'a']], 'nothing is sent to the offline machine');
   const text = detail.textContent;
@@ -3405,7 +3422,7 @@ test('after a session on holder C (no friends plugin) is granted to TA and the l
   assert.equal(form.hidden, true);
   assert.equal(book.grant.state, 'active');
   buttonIn(page, detail, '移除好友…').fire('click');
-  buttonIn(page, detail, '确认移除').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
   await flush();
   assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n2' }, 'b']]);
   feed(log, 'b', { friends: [] });
@@ -3656,7 +3673,7 @@ test('with another friend\'s detail open, holder C coming back online whose firs
   await flush();
   assert.equal(listsOn(log, 'c'), 1, 'C is read once this round, by the detail');
   const detail = scrims(page)[0];
-  buttonIn(page, detail, '完成').fire('click');
+  buttonIn(page, detail, '关闭').fire('click');
   assert.equal(detail.hidden, true, 'back on the home page');
   assert.ok(page.text().includes('没查清 C 上的会话授权（C 的授权簿暂时读不到）'), page.text());
   assert.ok(!tiles(page).some(one => one.textContent.includes('无好友连接')), page.text());
@@ -3724,7 +3741,7 @@ test('with gateway B unable to read its machine key and nothing else granted, �
   assert.ok(text().includes('部分会话授权未读全') && !text().includes('还没有授给 TA 的会话'), text());
   tabIn(page, detail, '全部').fire('click');
   gw.state.key = gw.state.BM;
-  buttonIn(page, detail, '完成').fire('click');
+  buttonIn(page, detail, '关闭').fire('click');
   tiles(page)[0].fire('click');
   await flush();
   assert.ok(text().includes('还没有授给 TA 的东西') && !text().includes('部分会话授权未读全'), text());
@@ -3812,4 +3829,108 @@ test('with another friend\'s detail open, holder C coming back online shows TA a
   assert.equal(listsOnB, 2, 'B\'s sessions.list of this round is still on its way');
   assert.equal(listsOn(log, 'c'), 1);
   assert.ok(tiles(page).some(one => one.textContent.includes(identityTitle(FRIEND)) && one.textContent.includes('无好友连接')), page.text());
+});
+
+// ---- 统一填单收口：底栏左取消右主动作、在途锁住所有关闭路径、破坏性确认回车安全 ----
+const headCloseOf = (page, scrim) => page.all(n => n.tag === 'button', page.all(n => cls(n) === 'dlg-head', scrim)[0])[0];
+const shownIn = (page, node) => page.all(n => n.tag === 'button' && !n.hidden, node).map(n => n.textContent);
+
+test('the grant form footer has 取消 on the left and the concrete action on the right; while the write is in flight the header 关闭, the backdrop, Escape, 取消 and an add-friend request cannot close or replace it, and a second click sends nothing', async t => {
+  const gate = deferred();
+  const { page, log, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  const actions = () => footOf(page, form).children.at(-1);
+  assert.deepEqual(shownIn(page, actions()), ['取消', '授予']);
+  assert.equal(headCloseOf(page, form).textContent, '关闭');
+  buttonIn(page, actions(), '授予').fire('click');
+  await flush();
+  assert.equal(headCloseOf(page, form).disabled, true);
+  assert.equal(buttonIn(page, actions(), '取消').disabled, true);
+  headCloseOf(page, form).fire('click');
+  buttonIn(page, actions(), '取消').fire('click');
+  form.fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  log.handlers.find(([type]) => type === 'context')[1]({ args: { add: true } });
+  buttonIn(page, actions(), '正在提交…').fire('click');
+  await flush();
+  assert.equal(form.hidden, false, 'nothing closes the form while the grant is in flight');
+  assert.equal(scrims(page)[1].hidden, true, 'the add-friend dialog does not replace it');
+  assert.equal(sentOf(log, 'grants.grant').length, 1);
+  gate.resolve({ grant: 'g9' });
+  await flush();
+  assert.equal(form.hidden, true, 'done closes the form');
+  feed(log, 'b', { friends: [PERSON('n2')] });
+  await flush();
+  assert.equal(scrims(page)[1].hidden, false, 'the add-friend request waited and opens now');
+});
+
+test('a grant form whose result is unknown calls its way out 关闭, not 取消', async t => {
+  const timers = stubTimers(t);
+  const { page, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => deferred().promise, 'grants.lookup': () => ({ status: 'pending' }) } });
+  pickIn(page, form, '书房的 Mac mini').fire('click');
+  buttonIn(page, footOf(page, form), '授予').fire('click');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  const actions = footOf(page, form).children.at(-1);
+  assert.ok(footOf(page, form).textContent.includes('结果待确认'));
+  assert.deepEqual(shownIn(page, actions), ['关闭', '授予']);
+  buttonIn(page, actions, '关闭').fire('click');
+  assert.equal(form.hidden, true);
+});
+
+test('the accept footer has 取消 on the left and 接受邀请 on the right; while accepting, the header 关闭, the backdrop, Escape, 取消 and the 邀请对方 tab are all held; the result is left by 关闭', async t => {
+  const gate = deferred();
+  const { page, invite, form } = await openAccept(t, { call: input => (input.control ? gate.promise : {}) });
+  const foot = page.all(n => cls(n) === 'dlg-foot', invite)[0];
+  assert.deepEqual(shownIn(page, foot), ['取消']);
+  pasteInvite(form, inviteCode());
+  assert.deepEqual(shownIn(page, foot), ['取消', '接受邀请']);
+  form.submit.fire('click');
+  await flush();
+  assert.equal(headCloseOf(page, invite).disabled, true);
+  headCloseOf(page, invite).fire('click');
+  buttonIn(page, foot, '取消').fire('click');
+  invite.fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  buttonIn(page, invite, '邀请对方').fire('click');
+  assert.equal(invite.hidden, false, 'nothing closes it while accepting');
+  assert.equal(form.paste.parentNode.hidden, false, 'and it stays on 接受邀请');
+  gate.resolve({ node: 'n9' });
+  await flush();
+  assert.ok(form.card.textContent.includes('已成为好友'));
+  assert.deepEqual(shownIn(page, foot), ['关闭']);
+  assert.equal(headCloseOf(page, invite).disabled, false);
+  buttonIn(page, foot, '关闭').fire('click');
+  assert.equal(invite.hidden, true);
+});
+
+test('the friend detail is left by 关闭; a removal confirm has 取消 on the left and the concrete removal on the right, Enter does not remove, and while removing the confirm stays and the detail cannot be closed', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { call: () => gate.promise });
+  log.watches[0].cb(accord({ friends: [{ node: 'n1', author: FRIEND, bound: true, peerNode: 'qing-mac' }] }));
+  await flush();
+  tiles(page)[0].fire('click');
+  const detail = scrims(page)[0];
+  assert.equal(headCloseOf(page, detail).textContent, '关闭');
+  buttonIn(page, detail, '移除好友…').fire('click');
+  assert.deepEqual(shownIn(page, buttonIn(page, detail, '移除好友').parentNode), ['取消', '移除好友']);
+  page.dispatch('keydown', { key: 'Enter' });
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'remove'), [], 'Enter does not remove');
+  buttonIn(page, detail, '移除好友').fire('click');
+  await flush();
+  assert.equal(headCloseOf(page, detail).disabled, true);
+  headCloseOf(page, detail).fire('click');
+  detail.fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  buttonIn(page, detail, '取消').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
+  await flush();
+  assert.equal(detail.hidden, false, 'nothing closes it while removing');
+  assert.ok(detail.textContent.includes('确定吗') && detail.textContent.includes('正在移除…'), 'the confirm and its progress stay');
+  assert.equal(log.calls.filter(c => c.op === 'remove').length, 1, 'a second click removes nothing more');
+  gate.resolve({});
+  await flush();
+  assert.equal(detail.hidden, true, 'the last connection removed closes the detail');
 });
