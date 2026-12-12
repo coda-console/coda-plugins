@@ -90,6 +90,15 @@ test('复合环境只读成员根的声明：多本列出全部名字并要求�
   assert.match(run({ CODA_WORKSPACE: root }).stdout, /container-root/);
 });
 
+test('单本与多本开场都要求任何记忆工具返回 forbidden 时跳过本轮记忆并继续任务', () => {
+  for (const names of [['a'], ['a', 'b']]) {
+    const text = formatInstructions(names);
+    assert.match(text, /任何记忆工具返回 forbidden.*跳过研究记忆.*不重试.*不换方式读取.*继续正常任务/);
+    assert.match(text, /未核验本机机主身份/);
+    assert.match(text, /blocked.*nap.*重调/);
+  }
+});
+
 test('成员清单不合规：报错（退出码 1），stdout 零字节，不回退去读容器根', t => {
   const root = temporary(t);
   declare(root, { name: 'container-root' });
