@@ -13,7 +13,7 @@
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, liveReceipts, PEER_KEY, readLendingRecord, RESOURCE_USAGE_KIND, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
+import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, liveReceipts, modelName, PEER_KEY, readLendingRecord, RESOURCE_USAGE_KIND, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
@@ -91,9 +91,9 @@ function rowsOfLending(body, models = lendingModels(body)) {
   };
 }
 
-function aggregate(records, authors, from, to, bucketOf, receipts = []) {
+function aggregate(records, authors, from, to, bucketOf, receipts = [], onUsage) {
   return aggregateLeaderboard({
-    friends: authors.map(author => ({ author })), from, to, bucketOf, receipts,
+    friends: authors.map(author => ({ author })), from, to, bucketOf, receipts, onUsage,
     dayRecords: records.filter(record => record.kind === DAY_ARCHIVE_KIND), todayRecords: records.filter(record => record.kind === TODAY_CURVE_KIND),
   });
 }
@@ -148,14 +148,28 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   const nameCount = Map.groupBy(devices, device => device.name);
   const taken = new Set(devices.filter(device => nameCount.get(device.name).length === 1).map(device => device.name));
   const machines = devices.map(({ id, group, name }) => {
-    if (!name || nameCount.get(name).length === 1) return { machine: name, group };
+    if (!name || nameCount.get(name).length === 1) return { id, machine: name, group };
     const candidates = [...Array.from({ length: Math.max(id.length - 3, 1) }, (_, i) => `${name} · ${id.slice(-(4 + i))}`), ...Array.from({ length: devices.length }, (_, i) => `${name} · ${id} #${i + 2}`)];
     const machine = candidates.find(label => !taken.has(label));
     taken.add(machine);
-    return { machine, group };
+    return { id, machine, group };
   });
-  for (const { machine, group } of machines) {
-    const own = aggregate(group.map(({ spec }) => asRecord(spec, ALL, 0)), [ALL], from, to, trend?.indexOf).entries[0];
+  // 目录适配层。只有本机 usage 可以关联设备，镜像来源号和回执提供方不进入事实表。
+  const selves = new Set(states.map(({ spec }) => spec.author).filter(Boolean));
+  const devicesBySource = new Map(), facts = [];
+  function collect(person, machine, row, app) {
+    const { input, output, cacheRead, cacheWrite, turns } = row;
+    if (!(input || output || cacheRead || cacheWrite || turns)) return;
+    const model = modelName(row);
+    if (model === 'unknown' && !(input || output || cacheRead || cacheWrite)) return;
+    facts.push({ person, model, machine, agent: app === undefined ? row.agent ?? '' : app && (pluginNames.get(app) ?? app),
+      bucket: trend.indexOf(row.start), input, output, cacheRead, cacheWrite, turns,
+      asked: row.asked ?? row.model ?? row.served ?? null, api: row.api ?? null });
+  }
+  for (const { id, machine, group } of machines) {
+    for (const { spec } of group) if (selves.has(spec.author)) devicesBySource.set(keyOf(spec.author, spec.sourceId), id);
+    const fallback = trend && !selves.size ? (_, source, row) => collect('me', id, row) : undefined;
+    const own = aggregate(group.map(({ spec }) => asRecord(spec, ALL, 0)), [ALL], from, to, trend?.indexOf, [], fallback).entries[0];
     tally.addSeries(own.series);
     for (const model of own.models) {
       tally.addModel(model);
@@ -168,7 +182,6 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   const byUse = (a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns || (a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0);
   const mine = withTotals({ machines: machines.map(({ machine }) => machine), ...totals, models: totals.models.map(model => ({ ...model, machines: (perModel.get(model.model) ?? []).sort(byUse) })) }, prices);
 
-  const selves = new Set(states.map(({ spec }) => spec.author).filter(Boolean));
   const authors = [...new Set([...selves, ...states.flatMap(({ spec }) => spec.friends)])];
   const local = new Set(usage.filter(({ spec }) => spec.author).map(({ spec }) => keyOf(spec.author, spec.sourceId)));
   const retired = new Set(usage.filter(({ spec }) => spec.author).flatMap(({ spec }) => spec.legacy.map(id => keyOf(spec.author, id))));
@@ -239,7 +252,8 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   const titles = identityTitles([...authors, ...receiptAuthors, ...lendingSummary.friends.keys(), ...peerKeys]);
   // 本人的消耗是不是全来自本机各台：参与榜单的记录里有仅镜像（本机没有那台的用量记录）的设备就不是，借用明细对不上那部分。
   const mirrored = new Set(remote.map(spec => spec.author));
-  const people = aggregate(records, [...authors, ...receiptAuthors], from, to, trend?.indexOf, receipts).entries
+  const onUsage = trend ? (author, source, row, app) => collect(author, devicesBySource.get(keyOf(author, source)) ?? null, row, app) : undefined;
+  const people = aggregate(records, [...authors, ...receiptAuthors], from, to, trend?.indexOf, receipts, onUsage).entries
     .map(({ apps, ...person }) => ({ ...withTotals(person, prices), ...(apps && { apps: apps.map(({ series, ...app }) => ({ ...withTotals(app, prices), name: pluginNames.get(app.app) ?? app.app })) }), self: selves.has(person.author), ...(selves.has(person.author) && { allLocal: !mirrored.has(person.author) }), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
   const ranked = people.filter(person => person.shared || person.hasReceipts).map((person, index) => ({ ...person, rank: index + 1 }));
   const board = { friends: people.filter(person => !person.self && friendSet.has(person.author)).length, entries: ranked, unshared: people.filter(person => !person.shared && friendSet.has(person.author)).length };
@@ -267,5 +281,8 @@ export function summarize(entries, { from, to, prices = {}, range }) {
     ? [...(!ranked.some(person => person.self) && mineLine.cumulative.at(-1) > 0 ? [mineLine] : []), ...ranked.map(person => ({ author: person.author, self: person.self, cumulative: cumulative(person.series) }))]
     : [mineLine]);
 
-  return { mine, board, charity: lendingBoard(1), begging: lendingBoard(0), lending: lendingSummary, titles, selves, ...(trend && { trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
+  const members = new Map(ranked.map(({ author, self, displayId }) => [author, { author, self, label: displayId }]));
+  if (!selves.size && (mine.totalTokens || mine.turns)) members.set('me', { author: null, self: true, label: '我' });
+  const cube = trend && { starts: trend.starts, facts, members, prices, machines: new Map(machines.map(({ id, machine }) => [id, machine])) };
+  return { mine, board, charity: lendingBoard(1), begging: lendingBoard(0), lending: lendingSummary, titles, selves, ...(trend && { cube, trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
 }

@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { DIMENSIONS, DRILL_ORDER, TOKEN_PARTS, nextGroupBy, queryCube, removeFilter } from '../../../plugins/token-board/lib/cube.mjs';
+import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
+import { A, B, C, X, Y, DAY, NOW, bucket, stateOf, usageOf, mirrorDay, mirrorToday, resourceUsageOf, pluginsOf } from './boards.mjs';
+
+process.env.TZ = 'UTC';
+const slot = 1_800_000;
+const options = { from: DAY, to: NOW, range: 'today', prices: { opus: [1, 2, 3, 4], mini: [2, 3, 4, 5] } };
+const read = entries => summarize(entries, options);
+const local = (buckets, machine = X, author = A) => usageOf(machine, { author, sourceId: machine.id, buckets });
+const row = (input, extra) => ({ ...bucket(DAY, input), ...extra });
+const by = (dim, value) => ({ dim, value });
+const me = by('person', A), opus = by('model', 'opus');
+const mixed = () => read([stateOf(X, { author: A, friends: [B] }),
+  ...local([row(100, { output: 7, cacheRead: 3, cacheWrite: 2 }), row(10, { model: 'mini' })]),
+  ...local([row(80, { agent: 'other' })], { ...Y, name: X.name }),
+  mirrorToday(X, A, 'tablet', [row(13)]), mirrorToday(Y, B, 'friend-private', [row(50), row(3, { model: 'ghost' })])]);
+
+function reconcile({ cube, board, mine }) {
+  for (const [key, member] of cube.members) {
+    const target = member.author ? board.entries.find(e => e.author === member.author) : mine;
+    const { summary } = queryCube(cube, { filters: [by('person', key)] });
+    for (const k of [...TOKEN_PARTS, 'totalTokens', 'turns', 'cost', 'unpricedTokens']) assert.equal(summary[k], target[k], k);
+  }
+}
+function conserve(cube, filters = []) {
+  for (const groupBy of DRILL_ORDER) for (const metric of ['tokens', 'cost', 'turns']) {
+    const q = queryCube(cube, { filters, groupBy, metric, topN: 1 });
+    if (!q.availableDims[groupBy] || q.metricUnsupported) continue;
+    const total = q.summary[metric === 'tokens' ? 'totalTokens' : metric];
+    for (const actual of [q.rows.reduce((s, r) => s + r.val, 0), q.series.reduce((s, r) => s + r.cum.at(-1), 0)]) {
+      if (metric === 'cost') assert.ok(Math.abs(actual - total) < 1e-9);
+      else assert.equal(actual, total);
+    }
+  }
+}
+
+test('切片按五维正交组合，三种度量按行及按桶守恒，成员逐项对账', () => {
+  const result = mixed(), { cube } = result;
+  reconcile(result);
+  assert.deepEqual(DRILL_ORDER, ['person', 'model', 'agent', 'machine', 'tokenPart']);
+  const filters = [me, opus, by('agent', 'claude'), by('machine', X.id), by('tokenPart', 'output')];
+  for (let n = 0; n < filters.length; n++) conserve(cube, filters.slice(0, n));
+  assert.equal(queryCube(cube, { filters }).summary.totalTokens, 7);
+  assert.equal(queryCube(cube, { filters: filters.toReversed() }).summary.totalTokens, 7);
+  assert.deepEqual(queryCube(cube).summary.unpricedModels, ['ghost']);
+  assert.equal(queryCube(cube).summary.unpricedTokens, 3);
+  assert.equal(queryCube(cube).rows[0].label, result.titles.get(A));
+});
+
+test('构成顺序固定，成本按四档计价，回合不可拆', () => {
+  const { cube } = mixed();
+  const opts = { filters: [me, opus, by('machine', X.id)], groupBy: 'tokenPart', topN: 1 };
+  const q = queryCube(cube, { ...opts, metric: 'cost' });
+  assert.equal(DIMENSIONS.tokenPart.drillable, false);
+  assert.equal(q.canDrill, false);
+  assert.deepEqual(q.series.map(r => r.key), TOKEN_PARTS);
+  assert.deepEqual(q.rows.map(r => r.val), [100, 14, 9, 8].map(v => v / 1e6));
+  const turns = queryCube(cube, { ...opts, metric: 'turns' });
+  assert.equal(turns.metricUnsupported, true);
+  assert.equal(turns.summary.turns, 1);
+  assert.ok(turns.rows.every(r => !r.turns && !r.val && !r.nextDim && r.inc.every(v => !v)));
+});
+
+test('同名设备分离，仅本人切片开放设备，镜像保量且不会反查好友来源', () => {
+  const { cube } = mixed();
+  for (const filters of [[], [opus], [by('person', B)]]) {
+    const q = queryCube(cube, { filters, groupBy: 'machine' });
+    assert.equal(q.availableDims.machine, false);
+    assert.notEqual(q.effGroupBy, 'machine');
+  }
+  assert.ok(cube.facts.filter(f => f.person === B).every(f => f.machine === null));
+  assert.ok(!JSON.stringify(cube.facts).includes('friend-private'));
+  const q = queryCube(cube, { filters: [me], groupBy: 'machine' });
+  assert.deepEqual(q.rows.map(r => r.key), ['x', 'y', '__mirrored__']);
+  assert.notEqual(q.rows[0].label, q.rows[1].label);
+  assert.equal(q.rows[2].label, '其他设备');
+  assert.equal(queryCube(cube, { filters: [by('machine', '__mirrored__')] }).summary.totalTokens, 13);
+});
+
+test('归档与过期 48 小时曲线：按 Agent、型号、分项逐槽截断，差额落曲线结束桶', () => {
+  const archive = [row(10, { output: 40, turns: 3 }), row(100, { agent: 'codex' }), row(60, { model: 'mini' })];
+  const slots = [row(80, { output: 5 }), row(50, { start: DAY + slot, agent: 'codex', turns: 8 }),
+    row(20, { start: DAY + slot, model: 'mini' }), row(200, { model: 'ghost' })];
+  const result = read([stateOf(X, { author: A, friends: [B] }), mirrorDay(X, B, 'secret', archive),
+    mirrorToday(X, B, 'secret', slots, 1, DAY + slot), ...local(archive)]);
+  reconcile(result);
+  const { cube } = result, filters = [by('person', B)];
+  conserve(cube, filters);
+  const query = metric => queryCube(cube, { filters, groupBy: 'agent', metric }).rows.find(r => r.key === 'claude').inc;
+  assert.deepEqual(query('tokens').slice(0, 3), [15, 20, 75]);
+  assert.deepEqual(query('turns').slice(0, 3), [1, 1, 2]);
+  assert.deepEqual(queryCube(cube, { filters: [...filters, opus], groupBy: 'tokenPart' }).rows[0].inc.slice(0, 3), [10, 50, 50]);
+  const fallback = read(local(archive, X, null));
+  reconcile(fallback);
+  assert.deepEqual(queryCube(fallback.cube).rows.map(r => [r.key, r.label, r.author, r.self]), [['me', '我', null, true]]);
+});
+
+test('回合只向同来源的实际型号归因，跨槽保留原请求时间，不跨设备', () => {
+  const request = row(0, { model: null, asked: 'alias', turns: 4 });
+  const served = row(100, { start: DAY + slot, model: null, asked: 'alias', served: 'opus', turns: 0 });
+  const result = read([stateOf(X, { author: A }), ...local([request, served]), ...local([request], Y)]);
+  reconcile(result);
+  const { rows } = queryCube(result.cube, { groupBy: 'model', metric: 'turns' });
+  assert.deepEqual(rows.map(r => [r.key, r.inc[0], r.inc[1]]), [['opus', 4, 0], ['alias', 4, 0]]);
+});
+
+test('长尾拉入与其他逐桶互斥，平局按键稳定排序', () => {
+  const { cube } = read(local(['b', 'a', 'c', 'd'].map((model, i) => row(20, { model, start: DAY + i * slot })), X, null));
+  const q = queryCube(cube, { groupBy: 'model', topN: 1, pinned: ['c'] });
+  assert.deepEqual(q.series.map(r => r.key), ['a', 'c', '__other__']);
+  const last = q.series.at(-1);
+  assert.equal(last.otherCount, 2);
+  assert.equal(last.dashed, true);
+  assert.deepEqual(last.inc.slice(0, 4), [20, 0, 0, 20]);
+  assert.equal(q.series.reduce((s, r) => s + r.cum.at(-1), 0), q.summary.totalTokens);
+});
+
+test('预编排跳过单值，删中间胶囊反转为跨成员比较', () => {
+  const { cube } = mixed();
+  assert.equal(nextGroupBy(cube, [], 'person', A), 'model');
+  assert.equal(nextGroupBy(cube, [me], 'model', 'opus'), 'agent');
+  assert.equal(nextGroupBy(cube, [me], 'model', 'mini'), 'tokenPart');
+  const next = removeFilter(cube, [me, opus], 'person', 'tokenPart');
+  assert.deepEqual(next, { filters: [opus], groupBy: 'person' });
+  assert.deepEqual(queryCube(cube, next).rows.map(r => r.author), [A, B]);
+  assert.equal(removeFilter(cube, [me, opus], 'person', 'machine').groupBy, 'person');
+  assert.equal(removeFilter(cube, [me], 'person', 'agent').groupBy, 'person');
+});
+
+test('多本机身份独立，签认回执按最新版融合、应用名映射，空应用归普通会话', () => {
+  const receipt = (version, n) => resourceUsageOf(X, { author: A, kind: 'coda/resource-usage', id: 'prov/2026-11-20', version, sig: 'aa',
+    body: { v: 1, provider: 'prov', day: '2026-11-20', unit: 'token', items: ['app', ''].map(app => ({ app, model: { a: 'opus' }, slots: [[DAY, n, 0, 0, 0]] })) } });
+  const result = read([stateOf(X, { author: A }), stateOf(Y, { author: C }), ...local([row(7)]), ...local([row(20)], Y, C),
+    receipt(2, 10), receipt(1, 30), pluginsOf(X, { app: '应用名' })]);
+  reconcile(result);
+  const { cube } = result;
+  assert.deepEqual(queryCube(cube).rows.map(r => [r.key, r.self]), [[A, true], [C, true]]);
+  const apps = queryCube(cube, { filters: [me], groupBy: 'agent' });
+  assert.deepEqual(apps.rows.map(r => r.label), ['普通会话', '应用名', 'claude']);
+  assert.equal(queryCube(cube, { filters: [by('agent', '应用名')] }).availableDims.machine, false);
+  assert.equal(queryCube(cube, { filters: [me], groupBy: 'machine' }).rows[0].val, 20);
+});
+
+test('没有范围维持旧返回值，空态没有虚构的我，未知型号有 Token 才列', () => {
+  assert.ok(!('cube' in summarize([], { from: DAY, to: NOW })));
+  const q = queryCube(read([]).cube);
+  assert.deepEqual(q.rows, []);
+  assert.deepEqual(q.series, []);
+  assert.equal(q.summary.totalTokens, 0);
+  for (const n of [0, 3]) {
+    const { cube } = read(local([row(n, { model: 'unknown' })], X, null));
+    assert.deepEqual(queryCube(cube, { groupBy: 'model' }).rows.map(r => r.label), n ? ['未知型号'] : []);
+  }
+});
