@@ -288,8 +288,9 @@ class Board {
   // 这台的状态；本机用量（月块日归档与曲线，只含当前作者与无身份的行）；镜像来的签名记录（好友与自己别的设备）；这台的价格记录（榜单上出现过的型号，型号名集合变了随之重算）。
   items() {
     // share、withdrawal 是兼容空间里还没升级的旧机（页面按它们画页脚）：本机固定默认公开、没有撤回。
+    const error = [...new Set([this.lastError, this.curveError].filter(Boolean))].join(' · ') || null;
     const state = { record: 'state', share: true, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
-      error: this.lastError ?? this.curveError, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
+      error, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
     const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.lending.map(body => ({ record: 'lending', body }))]);
     // 缓存里缺的型号也查内置表。按来源分别投影，不把快照报价写成新拉到的在线价。
     const sources = [{ ...this.prices, key: 'prices' }];

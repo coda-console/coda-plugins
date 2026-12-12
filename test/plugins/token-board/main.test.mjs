@@ -2788,6 +2788,8 @@ test('曲线恢复即清除自己的错误，保留完整同步的结果与时�
   const failed = host.status();
   assert.match(failed.lastError, /发布中断/);
   await failCurve();
+  assert.match(host.state().error, /发布中断/);
+  assert.match(host.state().error, /补算/);
   await host.curve();
   assert.deepEqual(host.status(), failed);
 
@@ -2795,5 +2797,24 @@ test('曲线恢复即清除自己的错误，保留完整同步的结果与时�
   await failCurve();
   await host.sync();
   assert.equal(host.state().syncState, 'synced');
+  assert.equal(host.state().error, null);
+});
+
+test('曲线和完整同步遇到同一补算错误只显示一次，曲线恢复后仍保留完整同步错误', async t => {
+  freeze(t);
+  const state = mkdir(t), file = join(state, 'recovered.json');
+  const host = fake({ state, usage: [bucket(startOfBucket(now))] });
+  activate(host.coda);
+  await host.boot();
+  writeFileSync(file, '{');
+  await host.sync();
+  const error = host.state().error;
+  assert.match(error, /补算/);
+  await host.curve();
+  assert.equal(host.state().error, error);
+  rmSync(file);
+  await host.curve();
+  assert.equal(host.state().error, error);
+  await host.sync();
   assert.equal(host.state().error, null);
 });
