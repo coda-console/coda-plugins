@@ -114,16 +114,22 @@ test('机主门禁：访客、无人证、插件代调、别台直接调用、�
   assert.deepEqual(snapshot(a.state), before);
 });
 
-test('机器监听还没给出本机 ID 时现查本机记录；查不到或查询失败就拒绝，且不查工作区；查到后记下', async t => {
+test('机器监听还没给出本机 ID 时只为通过初核的调用现查本机记录，查不到报 service_unavailable，机器不符报 forbidden', async t => {
   const [a] = await space(t, ['甲'], { prepare: node => {
     const watch = node.host.coda.watch.bind(node.host.coda);
     node.host.coda.watch = async (kind, ...rest) => kind === MACHINE ? { dispose() {} } : watch(kind, ...rest);
   } });
   const list = t.mock.method(a.host.coda, 'list');
+  for (const caller of [{ ...a.caller, principal: undefined }, { ...a.caller, machine: '' }]) {
+    await assert.rejects(a.call('wake', {}, caller), { code: 'forbidden', effects: 'none' });
+  }
+  assert.equal(list.mock.callCount(), 0);
+  const unavailable = { code: 'service_unavailable', effects: 'none', message: '暂时无法确认本机机器身份，请稍后重试' };
   list.mock.mockImplementationOnce(async () => []);
-  await assert.rejects(a.call('wake'), { code: 'forbidden' });
+  await assert.rejects(a.call('wake'), unavailable);
   list.mock.mockImplementationOnce(async () => { throw new Error('宿主读取失败'); });
-  await assert.rejects(a.call('wake'), { code: 'forbidden' });
+  await assert.rejects(a.call('wake'), unavailable);
+  await assert.rejects(a.call('wake', {}, { ...a.caller, machine: 'm2' }), { code: 'forbidden', effects: 'none' });
   assert.equal(a.host.coda.query.mock.callCount(), 0);
   assert.deepEqual(await a.call('wake'), { awake: true, declared: false, books: [], text: '' });
   assert.deepEqual(list.mock.calls[2].arguments, [MACHINE, { scope: 'local' }]);

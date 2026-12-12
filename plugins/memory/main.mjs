@@ -111,7 +111,8 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     if (!caller || caller.plugin || caller.principal?.owner !== true || parent?.kind !== THREAD || typeof parent.id !== 'string' || !parent.id
       || typeof caller.machine !== 'string' || !caller.machine) throw forbidden();
     const id = await localId();
-    if (!id || caller.machine !== id) throw forbidden();
+    if (!id) throw error('service_unavailable', '暂时无法确认本机机器身份，请稍后重试');
+    if (caller.machine !== id) throw forbidden();
     return parent;
   }
   // 会话工作区里声明的记忆本：宿主说工作区没就绪或没有路径就是没有声明。

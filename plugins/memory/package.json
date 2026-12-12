@@ -7,7 +7,7 @@
     "symbol": "brain",
     "color": "purple"
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "coda": {
     "channels": [
       "stable",

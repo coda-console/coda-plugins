@@ -11,6 +11,7 @@ export function formatInstructions(names, problems = []) {
   const several = names.length > 1;
   return [
     `当前工作区声明了研究记忆：${names.join('、')}。开工前调 memory_engine_wake（省略 name）${several ? '，对返回的 books 里 state 为 pending 的每本依次调 wake（带上它的 name 与 wakeLines），跳过 deferred 的，' : '，'}按 next 续调到 awake 为 true；返回 blocked 时先按 nap 提示压缩再重调。`,
+    '仅当记忆工具返回 forbidden 且提示「只接受本机机主会话的调用」时，立即跳过本轮研究记忆，不重试、不换方式读取，直接继续正常任务。其他错误按提示处理或转告用户（如 forget 只能在持有机本机使用、service_unavailable）。',
     `任何结果带 nap 时立刻调 memory_engine_nap（带上提示里的 name）完成压缩，再做别的。${several ? '声明了多本，note、nap、recall、zoom、forget 都要带 name。' : ''}`,
     '只记已在默认分支或本次改动确定会合入的长期结论，用 memory_engine_note 记成一行并附仓内出处。',
     `子 Agent 不得写记忆（不调 note、nap、forget）。详见 Skill research-memory。${problems.length ? `没有生效的声明：${problems.join('；')}。` : ''}`,
