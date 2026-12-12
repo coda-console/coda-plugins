@@ -1,6 +1,8 @@
 // 「来源」页签：空间里全部机器的 Sources（上游连接）总览，以及对目标持有机的新建、编辑、测试、拉型号、删除。
 // 总览读锚点 status 里的非密摘要；管理动作经 `fetch('coda-view://service/source-admin/…?coda-machine=<持有机>')` 直达持有机的管理服务（页面不经 coda.call 传任何配置）。
-// API Key 只存在密码框与这个模块的一个局部变量里：不回显、不进查询串与视图状态，保存成功后清空；留空保存发 keep，新值发 set，「清除 Key」发 clear。
+// API Key 只存在密码框与这个模块的一个局部变量里：不回显、不进查询串与视图状态，提交保存时就清空（只留在那一次请求体里）；留空保存发 keep，新值发 set，「清除 Key」发 clear。
+// 表单底栏左「取消」、右「新建来源」或「保存」，测试与拉型号在正文。保存在途时表单冻结，切持有机、新建、切编辑、取消一律不动它；持有机明确拒绝（4xx）就地报错、留非敏感草稿，
+// 结果不明（连不上、超时、5xx）锁住保存，给只读的「核对保存结果」读原持有机现状。删除的二次确认左「取消」、右「删除这条来源」，结果不明的同样先核对。
 // 外来文字（名称、地址、型号、错误）只经 textContent / 文本节点渲染。
 import { AUTH_MODES, CAPABILITIES, PROTOCOLS } from '../lib/protocols.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
@@ -22,10 +24,11 @@ const PREVIEW = 20;
 const MAX_MODELS = 200;
 const adminUrl = (owner, path) => `coda-view://service/source-admin${path}?coda-machine=${encodeURIComponent(owner)}`;
 
+// 持有机明确回了 4xx 的错误带 refused（什么也没写）；fetch 失败、5xx 都是结果不明。
 async function admin(owner, path, body) {
   const response = await fetch(adminUrl(owner, path), body === undefined ? { method: 'GET' } : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error?.message ?? `HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { refused: response.status >= 400 && response.status < 500 });
   return data;
 }
 
@@ -48,6 +51,9 @@ const formOf = (owner, entry) => ({
 // 决定「测试 / 拉型号」连的是哪里的字段：协议、地址、鉴权与普通请求头（规整后比较）。
 const connectionOf = config => JSON.stringify([config.protocol, config.baseUrl.trim().replace(/\/+$/, ''), config.authMode, config.authMode === 'header' ? (config.authHeader ?? '').trim().toLowerCase() : '',
   Object.entries(config.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]).sort()]);
+// 核对保存结果时比较持有机上的条目与提交的配置：按持有机的规整规则（去空白、去结尾斜杠、头名小写、型号去重）比非密字段。
+const shapeOf = config => JSON.stringify([config.name.trim(), config.protocol, config.baseUrl.trim().replace(/\/+$/, ''), config.authMode, config.authMode === 'header' ? config.authHeader.toLowerCase() : '',
+  [...new Set(config.models.map(model => model.trim()).filter(Boolean))], Object.entries(config.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]), config.extraBody ?? {}, [...new Set(config.capabilities)], config.enabled]);
 const jsonObject = (text, label) => {
   if (!text.trim()) return {};
   let value;
@@ -61,15 +67,19 @@ export function createSources({ nodes, sources, refresh }) {
   const parts = { overview: h('section'), manage: h('section'), form: h('div', { class: 'card form' }) };
   const root = h('div', { class: 'sources' }, parts.overview, parts.manage);
   const lists = new Map(), results = new Map(), confirming = new Set(), copied = new Map(), expanded = new Set();   // 持有机 → 它的管理列表；Source → 最近一次测试或拉型号；等二次确认的删除；复制结果；展开着的直连信息（记录 ID，重画后保持展开）
+  const deleting = new Map();   // Source → 在途或结果不明的删除 { state: 'busy' | 'unknown' | 'checking', error? }
   let target = null, form = null, note = null, active = false, secret = '', epoch = 0;   // epoch：表单实例序号，打开新建、编辑、关闭或切换目标持有机时加一；迟到的异步结果只在序号没变时才写回表单
   // 密码框建一次反复用：重画表单不丢输入，也不把 Key 放进任何属性。
-  const keyBox = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'API Key', oninput: event => { secret = event.target.value; } });
+  const keyBox = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'API Key', oninput: event => { if (!form?.phase) secret = event.target.value; } });
   const wipe = () => { secret = ''; keyBox.value = ''; };
 
   const chosen = () => { const list = nodes(); return (list.find(node => node.owner === target) ?? list.find(node => node.local) ?? list[0])?.owner ?? null; };
   const nameOf = owner => nodes().find(node => node.owner === owner)?.name ?? owner;
   const rowKey = source => `${source.owner}/${source.id}`;
   const keyUsed = () => form.authMode !== 'none' && secret !== '';
+  // 表单的写阶段：saving 在途、unknown 结果不明、checking 核对中。有写阶段时表单冻结，切持有机、新建、切编辑都不动它。
+  const locked = () => Boolean(form?.phase);
+  const editingOf = source => form?.editing && form.owner === source.owner && form.id === source.id;
 
   async function loadList(owner) {
     lists.set(owner, { state: 'loading' }); drawManage();
@@ -93,21 +103,49 @@ export function createSources({ nodes, sources, refresh }) {
     } catch (error) { results.set(key, { kind, state: 'ok', ok: false, text: `${kind === 'test' ? '测试' : '拉取型号'}失败：${message(error)}` }); }
     drawOverview();
   }
+  // 删除在途时确认与进度留在原处、取消与删除都锁着；明确拒绝写「没有删除」，结果不明的先核对原持有机上还有没有它。
+  function gone(source, text) {
+    if (editingOf(source)) { form = null; epoch++; wipe(); }   // 只有删的正是正在编辑的那条才收表单、清密码框
+    results.delete(rowKey(source));
+    note = { kind: 'ok', text };
+  }
   async function remove(source) {
-    confirming.delete(rowKey(source));
+    const key = rowKey(source);
+    if (deleting.has(key) || (locked() && editingOf(source))) return;
+    const mine = { state: 'busy' };
+    deleting.set(key, mine); drawOverview();
+    let done = false;
     try {
       await admin(source.owner, '/sources/delete', { id: source.id });
-      if (form?.editing && form.owner === source.owner && form.id === source.id) { form = null; epoch++; wipe(); }   // 只有删的正是正在编辑的那条才收表单、清密码框
-      results.delete(rowKey(source));
-      note = { kind: 'ok', text: `已删除「${source.name}」（${nameOf(source.owner)}）` };
-    } catch (error) { note = { kind: 'error', text: `删除失败：${message(error)}` }; }
+      deleting.delete(key); confirming.delete(key); done = true;
+      gone(source, `已删除「${source.name}」（${nameOf(source.owner)}）`);
+    } catch (error) {
+      if (error.refused) { deleting.delete(key); confirming.delete(key); note = { kind: 'error', text: `没有删除「${source.name}」：${message(error)}` }; }
+      else Object.assign(mine, { state: 'unknown', error: `删除结果未知：${message(error)}。先核对 ${nameOf(source.owner)} 上还有没有这条来源，确认前不能再删` });
+    }
     draw();
-    await reread(source.owner);
+    if (done) await reread(source.owner);
+  }
+  async function verifyDelete(source) {
+    const key = rowKey(source), mine = deleting.get(key);
+    if (mine?.state !== 'unknown') return;
+    mine.state = 'checking'; drawOverview();
+    let list;
+    try { list = (await admin(source.owner, '/sources')).sources; } catch (error) { mine.error = `核对失败：读不到 ${nameOf(source.owner)} 的配置（${message(error)}），删除结果仍未知，可以再核对`; }
+    if (deleting.get(key) !== mine) return;
+    if (!list) { mine.state = 'unknown'; drawOverview(); return; }
+    deleting.delete(key); confirming.delete(key);
+    const still = list.some(item => item.id === source.id);
+    if (still) note = { kind: 'error', text: `核对结果：「${source.name}」还在 ${nameOf(source.owner)} 上，这次删除没有生效` };
+    else gone(source, `核对结果：${nameOf(source.owner)} 上已没有「${source.name}」`);
+    draw();
+    if (!still) await reread(source.owner);
   }
   async function edit(source) {
+    if (locked() || deleting.has(rowKey(source))) return;
     const mine = ++epoch;
     await loadList(source.owner);
-    if (mine !== epoch) return;
+    if (mine !== epoch || locked()) return;
     const list = lists.get(source.owner), entry = list.items?.find(item => item.id === source.id);
     if (!entry) { note = { kind: 'error', text: list.error ? `读不到 ${nameOf(source.owner)} 上的配置：${list.error}` : `${nameOf(source.owner)} 上没有读到「${source.name}」的配置` }; draw(); return; }
     target = source.owner; form = formOf(source.owner, entry); note = null; wipe();
@@ -131,26 +169,69 @@ export function createSources({ nodes, sources, refresh }) {
   const refuse = text => { form.note = { kind: 'error', text }; drawForm(); };
 
   // 表单的异步结果（保存、测试、拉型号）按发起时的 epoch 对账：表单已被换掉、关掉或换了目标持有机，就不再改写当前这张表单，也不清它的密码框。
+  // 保存在途时切换表单的路径都被锁住，不会有别的表单；提交时就清掉密码框与 secret：Key 原文只在这一次请求体里。提交了 Key 却没存下的，标 rekey：重填前不许留空保存（否则会静默变成 keep）。
   async function submit() {
-    if (form.busy) return;
+    if (form.busy || form.phase) return;
+    if (form.rekey && !keyUsed() && !form.clearKey && form.authMode !== 'none') { refuse('上次提交的 API Key 已清除，请重新填写后再保存；不改 Key 就点「取消」重新打开'); return; }
     let body;
     try { body = { ...configOf(), ...keyFields(), ...(form.editing ? { expectedRevision: form.revision } : { createOnly: true }) }; } catch (error) { refuse(message(error)); return; }
-    const own = form, mine = epoch, owner = formOwner(), editing = form.editing;
-    own.busy = true; own.note = null; drawForm();
+    const own = form, owner = formOwner(), editing = form.editing, action = body.apiKeyAction;
+    own.sent = { owner, editing, action, config: configOf(), revision: form.revision };
+    own.phase = 'saving'; own.note = null; own.rekey = false;
+    wipe();
+    draw();
     try {
       const saved = await admin(owner, '/sources', body);
       note = { kind: 'ok', text: `已${editing ? '保存' : '新建'}「${saved.name}」到 ${nameOf(owner)}（配置第 ${saved.configRevision} 版）` };
-      if (mine === epoch) { form = null; wipe(); } else own.busy = false;
+      form = null;
       draw();
       await reread(owner);
     } catch (error) {
-      own.busy = false;
-      if (mine === epoch) own.note = { kind: 'error', text: `保存失败：${message(error)}` }; else note = { kind: 'error', text: `保存失败：${message(error)}` };
+      if (error.refused) {
+        own.phase = undefined; own.rekey = action === 'set';
+        own.note = { kind: 'error', text: `保存失败：${message(error)}${own.rekey ? '；提交的 API Key 已清除，请重新填写' : ''}` };
+      } else {
+        own.phase = 'unknown';
+        own.note = { kind: 'error', text: `保存结果未知：${message(error)}。可能已经写入，先核对 ${nameOf(owner)} 上的现状，确认前不能再保存` };
+      }
       draw();
     }
   }
+  // 只读核对：读原持有机上的这条来源。内容（与 Key 有无）与提交的一致、编辑时版本比打开时新 → 已保存；编辑时版本没变、新建时没有这条 → 没保存；
+  // 其余（被别处改过、删了、同 id 另有内容）没法确认，草稿留着，再保存会被持有机按版本或 createOnly 拒绝，不会覆盖别人的修改。
+  async function verifySave() {
+    const own = form;
+    if (own?.phase !== 'unknown') return;
+    const { owner, editing, action, config, revision } = own.sent;
+    own.phase = 'checking'; draw();
+    let entry, problem;
+    try { entry = (await admin(owner, '/sources')).sources.find(item => item.id === config.id) ?? null; } catch (error) { problem = message(error); }
+    if (form !== own || own.phase !== 'checking') return;
+    if (problem !== undefined) {
+      own.phase = 'unknown'; own.note = { kind: 'error', text: `核对失败：读不到 ${nameOf(owner)} 的配置（${problem}），保存结果仍未知，可以再核对` };
+      draw(); return;
+    }
+    const landed = entry && shapeOf(entry) === shapeOf(config) && (action === 'keep' || entry.keySet === (action === 'set')) && (!editing || entry.configRevision > revision);
+    if (landed) {
+      note = { kind: 'ok', text: `核对结果：已${editing ? '保存' : '新建'}「${entry.name}」到 ${nameOf(owner)}（配置第 ${entry.configRevision} 版）` };
+      form = null; wipe();
+      draw();
+      await reread(owner);
+      return;
+    }
+    own.phase = undefined; own.rekey = action === 'set';
+    const untouched = editing ? entry?.configRevision === revision : !entry, rekey = own.rekey ? '；提交的 API Key 已清除，请重新填写' : '';
+    own.note = { kind: 'error', text: untouched ? `核对结果：${nameOf(owner)} 上没有这次保存，可以再保存${rekey}`
+      : `核对结果：${nameOf(owner)} 上的「${config.id}」${entry ? `是配置第 ${entry.configRevision} 版，与这次提交的不一致` : '已不在了'}，没法确认这次保存；草稿留着，再保存会被持有机拒绝，不会覆盖别处的修改${rekey}` };
+    draw();
+  }
+  function cancel() {
+    if (form?.phase === 'saving' || form?.phase === 'checking' || form?.busy) return;
+    form = null; epoch++; wipe(); draw();
+  }
   // 当前表单草稿的临时测试或拉型号。草稿要鉴权、没填临时 Key、又是已配 Key 的已保存来源时：连接配置没改就让持有机用已保存的配置与 Key（{ id }）；改过就拒绝，绝不退回测旧配置。其余情况带这份草稿发临时探测（填了 Key 才带，只在这一次请求里用）。
   async function probe(kind) {
+    if (form.busy || form.phase) return;
     let request;
     try {
       const config = configOf();
@@ -172,11 +253,13 @@ export function createSources({ nodes, sources, refresh }) {
     if (form === own) drawForm();
   }
 
+  // 有写阶段时控件都禁用，处理函数也不收：表单冻结在提交时的样子。
+  const frozen = () => Boolean(form.phase);
   const field = (label, control, hint) => h('label', { class: 'field' }, h('span', { class: 'secondary small' }, label), control, hint ? h('span', { class: 'secondary small' }, hint) : null);
-  const text = (key, label, extra = {}) => h('input', { type: 'text', value: form[key], 'aria-label': label, autocomplete: 'off', oninput: event => { form[key] = event.target.value; }, ...extra });
-  const area = (key, label, placeholder) => h('textarea', { rows: 3, placeholder, spellcheck: 'false', 'aria-label': label, oninput: event => { form[key] = event.target.value; } }, form[key]);
-  const pick = (value, options, label, onchange) => h('select', { 'aria-label': label, onchange: event => { onchange(event.target.value); drawForm(); } }, options.map(([key, name]) => h('option', { value: key, selected: key === value }, name)));
-  const box = (checked, name, onchange, label) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked, 'aria-label': label ?? name, onchange: event => { onchange(event.target.checked); drawForm(); } }), name);
+  const text = (key, label, extra = {}) => h('input', { type: 'text', value: form[key], 'aria-label': label, autocomplete: 'off', disabled: frozen(), oninput: event => { if (!frozen()) form[key] = event.target.value; }, ...extra });
+  const area = (key, label, placeholder) => h('textarea', { rows: 3, placeholder, spellcheck: 'false', 'aria-label': label, disabled: frozen(), oninput: event => { if (!frozen()) form[key] = event.target.value; } }, form[key]);
+  const pick = (value, options, label, onchange) => h('select', { 'aria-label': label, disabled: frozen(), onchange: event => { if (!frozen()) onchange(event.target.value); drawForm(); } }, options.map(([key, name]) => h('option', { value: key, selected: key === value }, name)));
+  const box = (checked, name, onchange, label) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked, 'aria-label': label ?? name, disabled: frozen(), onchange: event => { if (!frozen()) onchange(event.target.checked); drawForm(); } }), name);
 
   function authNote() {
     if (form.authMode === 'none') return '免鉴权：不带任何凭据，适合本地服务。';
@@ -185,8 +268,9 @@ export function createSources({ nodes, sources, refresh }) {
   }
   function drawForm() {
     if (!form) { fill(parts.form); return; }
-    const owner = formOwner();
-    keyBox.setAttribute('placeholder', form.editing ? (form.keySet ? '已配置；留空保留原 Key，填新值则替换' : '未配置；填写后设置') : '可稍后再配置');
+    const owner = formOwner(), phase = form.phase, idle = !form.busy && !phase;
+    keyBox.setAttribute('placeholder', form.rekey ? '上次提交的 Key 已清除，请重新填写' : form.editing ? (form.keySet ? '已配置；留空保留原 Key，填新值则替换' : '未配置；填写后设置') : '可稍后再配置');
+    if (phase) keyBox.setAttribute('disabled', ''); else keyBox.removeAttribute('disabled');
     fill(parts.form,
       h('h3', {}, form.editing ? `编辑 ${form.id}` : '新建 Source'),
       h('p', { class: 'secondary small' }, `写入目标持有机：${owner ? nameOf(owner) : '（没有可写的节点）'}`),
@@ -199,20 +283,22 @@ export function createSources({ nodes, sources, refresh }) {
       form.authMode === 'none' ? null : field(h('span', {}, 'API Key ', form.editing ? tag(form.keySet ? '已配置' : '未配置', form.keySet ? 'on' : 'warn') : null), keyBox, '只写不读：Key 仅存于持有机本地权限受限的文件（目录 0700、文件 0600），不写入跨机同步的记录与策略；保存后这里清空，页面不会再显示'),
       form.editing && form.keySet ? box(form.clearKey, '清除已配置的 Key', value => { form.clearKey = value; }) : null,
       field('型号列表（逗号或换行分隔，留空由持有机问上游）', area('models', '型号列表', 'gpt-5\ngpt-5-mini')),
+      h('div', { class: 'line' }, act('测试当前配置', () => probe('test'), { disabled: !idle }), act('拉取并回填型号', () => probe('models'), { disabled: !idle })),
+      form.editing && form.keySet && !form.clearKey && form.authMode !== 'none' ? h('p', { class: 'secondary small' }, '连接配置没改且没填新 Key 时，测试与拉取型号用已保存的配置与 Key；改了连接配置请先保存，或填入临时 API Key。') : null,
       h('div', { class: 'line' }, h('span', { class: 'secondary small' }, '能力'), CAPABILITIES.map(name => box(form.capabilities.includes(name), CAP_LABELS[name], checked => {
         form.capabilities = CAPABILITIES.filter(item => (item === name ? checked : form.capabilities.includes(item)));
       }, `能力：${CAP_LABELS[name]}`)), box(form.enabled, '启用', value => { form.enabled = value; }, '启用')),
       field('额外请求头 headers（可选，JSON 对象；凭据请用 API Key）', area('headers', '额外请求头 headers', '{"x-team": "demo"}')),
       field('额外请求体 extraBody（可选，JSON 对象，作为请求体顶层默认值）', area('extraBody', '额外请求体 extraBody', '{"temperature": 0.2}')),
       form.note ? h('p', { class: form.note.kind === 'ok' ? 'ok' : form.note.kind === 'error' ? 'warn' : 'secondary' }, form.note.text) : null,
-      form.editing && form.keySet && !form.clearKey && form.authMode !== 'none' ? h('p', { class: 'secondary small' }, '连接配置没改且没填新 Key 时，测试与拉取型号用已保存的配置与 Key；改了连接配置请先保存，或填入临时 API Key。') : null,
-      h('div', { class: 'line' }, act(form.busy ? '处理中…' : '保存', submit, { disabled: form.busy }), act('测试当前配置', () => probe('test'), { disabled: form.busy }),
-        act('拉取并回填型号', () => probe('models'), { disabled: form.busy }), act('取消', () => { form = null; epoch++; wipe(); draw(); }, { disabled: form.busy })));
+      phase === 'unknown' || phase === 'checking' ? h('div', { class: 'line' }, act(phase === 'checking' ? '核对中…' : '核对保存结果', verifySave, { disabled: phase === 'checking' })) : null,
+      h('div', { class: 'line bar' }, act('取消', cancel, { disabled: form.busy || phase === 'saving' || phase === 'checking' }),
+        act(phase === 'saving' ? '保存中…' : form.editing ? '保存' : '新建来源', submit, { disabled: !idle })));
   }
 
   // ——— 画面 ———
   function sourceCard(source) {
-    const key = rowKey(source), result = results.get(key), path = directPath(source), done = id => copied.get(`${key}/${id}`);
+    const key = rowKey(source), result = results.get(key), removal = deleting.get(key), path = directPath(source), done = id => copied.get(`${key}/${id}`);
     const copyLine = (id, label, value) => h('div', { class: 'copy' }, h('span', { class: 'secondary small' }, label), h('code', {}, value),
       act(`复制${label}`, () => copy(value, `${key}/${id}`)), done(id) ? h('span', { class: done(id).ok ? 'ok small' : 'warn small' }, done(id).text) : null);
     return h('div', { class: source.enabled ? 'card source' : 'card source off' },
@@ -221,11 +307,14 @@ export function createSources({ nodes, sources, refresh }) {
           source.authMode === 'none' ? tag('免鉴权') : source.keySet ? tag('已配 Key', 'on') : tag('未配 Key', 'warn'))),
       h('p', { class: 'secondary small num' }, `${source.id} · ${source.baseUrlHost} · ${source.models.length} 个型号 · 配置第 ${source.configRevision} 版`),
       source.lastError ? h('p', { class: 'warn small' }, `最近一次探测失败：${source.lastError}`) : null,
-      h('div', { class: 'line' }, act('编辑', () => edit(source)), act(result?.kind === 'test' && result.state === 'loading' ? '测试中…' : '测试连接', () => check(source, 'test'), { disabled: result?.state === 'loading' }),
+      h('div', { class: 'line' }, act('编辑', () => edit(source), { disabled: locked() || Boolean(removal) }), act(result?.kind === 'test' && result.state === 'loading' ? '测试中…' : '测试连接', () => check(source, 'test'), { disabled: result?.state === 'loading' }),
         act(result?.kind === 'models' && result.state === 'loading' ? '拉取中…' : '拉取型号', () => check(source, 'models'), { disabled: result?.state === 'loading' }),
-        confirming.has(key)
-          ? [act('确认删除', () => remove(source), { class: 'act danger' }), act('取消删除', () => { confirming.delete(key); drawOverview(); })]
-          : act('删除', () => { confirming.add(key); drawOverview(); })),
+        confirming.has(key) || removal ? null : act('删除', () => { confirming.add(key); drawOverview(); }, { disabled: locked() && editingOf(source) })),
+      removal && removal.state !== 'busy' ? h('div', { class: 'confirm' }, h('p', { class: 'warn small' }, removal.error),
+        h('div', { class: 'line' }, act(removal.state === 'checking' ? '核对中…' : '核对删除结果', () => verifyDelete(source), { disabled: removal.state === 'checking' })))
+        : confirming.has(key) ? h('div', { class: 'confirm' }, h('p', { class: 'small' }, `删除「${source.name}」？持有机上的配置与 API Key 一并删除，不能恢复。`),
+          h('div', { class: 'line bar' }, act('取消', () => { if (deleting.has(key)) return; confirming.delete(key); drawOverview(); }, { disabled: Boolean(removal) }),
+            act(removal ? '删除中…' : '删除这条来源', () => remove(source), { class: 'act danger', disabled: Boolean(removal) }))) : null,
       result?.state === 'ok' ? h('p', { class: result.ok ? 'ok small' : 'warn small' }, result.text) : null,
       h('details', { class: 'direct', open: expanded.has(source.recordId), ontoggle: event => { if (event.target.open) expanded.add(source.recordId); else expanded.delete(source.recordId); } }, h('summary', {}, '评测直连信息'),
         copyLine('record', '记录 ID', source.recordId), copyLine('path', '直连路径', path),
@@ -247,10 +336,11 @@ export function createSources({ nodes, sources, refresh }) {
       h('h2', {}, '管理来源', owner ? act('重新读取', () => loadList(owner), { disabled: list?.state === 'loading' }) : null),
       h('div', { class: 'card' },
         h('div', { class: 'line' }, h('span', { class: 'secondary' }, '目标持有机'),
-          h('select', { 'aria-label': '目标持有机', onchange: event => { target = event.target.value; epoch++; loadList(target); drawForm(); } }, options.map(node => h('option', { value: node.owner, selected: node.owner === owner }, `${node.name}${node.local ? '（本机）' : ''}`)))),
+          h('select', { 'aria-label': '目标持有机', disabled: locked(), onchange: event => { if (locked()) { drawManage(); return; } target = event.target.value; epoch++; loadList(target); drawForm(); } },
+            options.map(node => h('option', { value: node.owner, selected: node.owner === owner }, `${node.name}${node.local ? '（本机）' : ''}`)))),
         h('p', { class: 'secondary small' }, !owner ? '没有可用的节点。' : !list ? '还没有读取这台机器上的配置。'
           : list.state === 'loading' ? '读取中…' : list.state === 'error' ? `读不到 ${nameOf(owner)} 的配置：${list.error}` : `${nameOf(owner)} 上有 ${list.items.length} 条来源配置`),
-        h('div', { class: 'line' }, act('新建 Source', () => { form = blankForm(); epoch++; note = null; wipe(); drawForm(); drawOverview(); }, { disabled: !owner })),
+        h('div', { class: 'line' }, act('新建 Source', () => { if (locked()) return; form = blankForm(); epoch++; note = null; wipe(); draw(); }, { disabled: !owner || locked() })),
         parts.form));
     drawForm();
   }

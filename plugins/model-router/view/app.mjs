@@ -1,6 +1,7 @@
 // 模型路由管理页：目录聚合视图，只靠一个不带 machine 的 `coda.watch` 读各节点的 model-router/policy@1 记录（spec 是它已应用的完整策略快照，status 是同步摘要），
 // 第一次 watch 给完才画第一屏。`status` / `models` / `save` 调「锚点」那个节点的记录：优先本机，其次已应用版本最高者；调用失败（离线、超时）自动换下一个候选并提示。
 // 编辑在本地草稿里做，保存时以加载时的版本作 base，被别处更新过就回 conflict、让人重新加载，从不静默覆盖；校验直接用 lib/policy.mjs。
+// 底栏左「放弃修改」（恢复到最近一次加载或保存的那一版）、右「保存策略」。保存结果不明时锁住保存，另给只读的「核对保存结果」：只查原节点的 status 与记录，不重发、不改 base。
 // 诊断（冷却、最近的路由记录）是锚点那台机器的本地信息。外来文字（机器名、型号名、叶子名）只经 textContent / 文本节点渲染，从不拼进 innerHTML。
 // 页面分两个页签：「路由组」（上面这些）与「来源」（view/sources.mjs，全空间 Sources 总览与对持有机的管理）；成员下拉同时列同协议的 Sources 与物理叶子。
 import { APIS, POLICY, compare, validateSnapshot } from '../lib/policy.mjs';
@@ -31,7 +32,8 @@ const records = new Map();                 // 记录 ID → 目录条目
 let ready = false, loadError = null;
 let anchor = null, status = null, connecting = null, notice = null, lastFailure = null, unreachable = false;   // 锚点（节点 ID）、它的 status 回答、正在连的、换锚点的提示、还没交代的失败
 const failed = new Set();                  // 这一轮没回应的节点 ID；它又写了记录（活着）就移出
-let draft = [], base = null, loaded = false, dirty = false, saving = false, saveNote = null, revision = 0;   // 草稿、加载时的版本、保存后的提示 { kind, text }、草稿改过几次
+let draft = [], base = null, loaded = false, dirty = false, saving = false, saveNote = null, revision = 0;   // 草稿、加载时的版本、保存后的提示 { kind, text, reload? }、草稿改过几次
+let saved = {}, pending = null;            // 最近一次加载或保存的 groups（「放弃修改」恢复到它）；结果不明的那次保存 { node, groups, base, revision, checking }
 const modelLists = new Map();              // 叶子 ID → { state: 'loading' | 'ok' | 'error', ids, error }
 
 const nodes = () => nodesOf([...records.values()]);
@@ -86,12 +88,13 @@ function connect() {
   return connecting;
 }
 
-// 调锚点的一个操作；连不上、超时就换下一个候选再来。save 只在确认什么也没写（effects 为 none）时才换，结果不明的原样抛给人。
-async function viaAnchor(operation, input, { safe }) {
+// 调锚点的一个操作；连不上、超时就换下一个候选再来。save 只在确认什么也没写（effects 为 none）时才换，结果不明的原样抛给人。tried.node 是最后发往的节点。
+async function viaAnchor(operation, input, { safe, tried = {} }) {
   for (;;) {
     if (!anchorNode() && !(await connect())) throw new Error('没有能连上的节点');
     const node = anchorNode();
     if (!node) continue;
+    tried.node = node;
     try { return await (safe ? coda.query : coda.call)(ref(node), operation, input, { timeout: TIMEOUTS[operation] }); } catch (error) {
       if (ANSWERED.has(error?.code)) throw error;
       failed.add(node.id);
@@ -108,6 +111,7 @@ function loadDraft() {
   const snapshot = version ? [own, ...all].find(node => node && compare(node.version, version) === 0)?.spec : { groups: {} };
   loaded = Boolean(snapshot); dirty = false; saveNote = null;
   draft = snapshot ? toDraft(snapshot.groups) : [];
+  saved = snapshot ? snapshot.groups : {};
   base = snapshot ? version : null;
 }
 
@@ -117,6 +121,7 @@ async function refresh() {
   return ok;
 }
 async function reload() {
+  if (saving || pending) return;
   if (await refresh()) loadDraft();
   drawAll();
 }
@@ -136,23 +141,24 @@ function problemOf() {
   return validateSnapshot({ version: PLACEHOLDER_VERSION, groups: toGroups(draft) });
 }
 async function save() {
-  if (saving || !dirty) return;
+  if (saving || pending || !dirty) return;
   const problem = problemOf();
   if (problem) { saveNote = { kind: 'error', text: `不能保存：${problem}` }; drawFoot(); return; }
   saving = true; saveNote = null; drawFoot();
-  const sent = revision;
+  const sent = revision, groups = toGroups(draft), tried = {};
   try {
-    const { version } = await viaAnchor('save', { groups: toGroups(draft), base }, { safe: false });
-    base = version;
+    const { version } = await viaAnchor('save', { groups, base }, { safe: false, tried });
+    base = version; saved = groups;
     // 保存途中又改过草稿：提交的是旧的那一版，新的修改还没保存。
     dirty = revision !== sent;
     saveNote = { kind: 'ok', text: `已保存，新版本是${versionText(version)}${dirty ? '；保存期间又有新的修改，还没保存' : ''}` };
   } catch (error) {
-    if (error?.code === 'conflict') saveNote = { kind: 'error', text: '策略已被别处更新，你的修改没有保存。请重新加载最新的策略再改' };
+    if (error?.code === 'conflict') saveNote = { kind: 'error', text: '策略已被别处更新，你的修改没有保存。请重新加载最新的策略再改', reload: true };
     else if (ANSWERED.has(error?.code) || error?.effects === 'none') saveNote = { kind: 'error', text: `保存失败：${message(error)}` };
     else {
-      // 结果不明（超时、断开）：草稿留着、不重发；viaAnchor 已把这个锚点标为连不上，后面的读都换到下一个可达的节点。
-      saveNote = { kind: 'error', text: `保存结果未知，请刷新确认（上面各节点的版本）：${message(error)}` };
+      // 结果不明（超时、断开）：草稿留着、不重发，保存锁到核对出结果；viaAnchor 已把这个锚点标为连不上，后面的读都换到下一个可达的节点。
+      pending = { node: tried.node, groups, base, revision: sent, checking: false };
+      saveNote = { kind: 'error', text: `保存结果未知：${message(error)}。可能已经保存，草稿留着、不会重发；点「核对保存结果」只读查询 ${tried.node.name} 的现状` };
       await connect();
     }
   }
@@ -160,15 +166,51 @@ async function save() {
   drawAll();
 }
 
+// 只读核对结果不明的那次保存：查原节点此刻已应用的版本。仍是当时的 base → 没保存；记录里有这个节点编辑、比 base 新、内容与提交的一致的版本 → 已保存；
+// 版本变了但找不到这样的版本 → 没法确认（可能被别处更新），按冲突处理，草稿留着、base 不动。版本变了不单独当成功；核对失败可以再核对。
+const sameGroups = (a, b) => JSON.stringify(toGroups(toDraft(a))) === JSON.stringify(b);
+async function verify() {
+  const mine = pending;
+  if (!mine || mine.checking) return;
+  mine.checking = true; drawFoot();
+  let version, problem;
+  try { ({ version } = await coda.query(ref(mine.node), 'status', {}, { timeout: TIMEOUTS.status })); } catch (error) { problem = message(error); }
+  mine.checking = false;
+  if (pending !== mine) return;
+  const all = nodes(), editor = mine.node.owner.toLowerCase();
+  const ours = all.map(node => node.spec).find(spec => spec.version && spec.version.editor.toLowerCase() === editor && compare(spec.version, mine.base) > 0 && sameGroups(spec.groups, mine.groups));
+  if (problem !== undefined) saveNote = { kind: 'error', text: `核对失败：${mine.node.name}（${problem}），保存结果仍未知；草稿留着，可以再核对` };
+  else if (compare(version, mine.base) === 0) {
+    pending = null;
+    saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 仍是保存前的版本，这次保存没有生效；草稿留着，可以再保存` };
+  } else if (ours) {
+    pending = null; base = ours.version; saved = mine.groups; dirty = revision !== mine.revision;
+    saveNote = { kind: 'ok', text: `核对结果：已保存，新版本是${versionText(ours.version)}${dirty ? '；之后又有新的修改，还没保存' : ''}` };
+  } else if (!all.some(node => compare(node.version, version) === 0)) {
+    saveNote = { kind: 'error', text: `核对：${mine.node.name} 已是${version ? versionText(version) : '空策略'}，这一版还没同步到本页，稍后再核对` };
+  } else {
+    pending = null;
+    saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 已是${version ? versionText(version) : '空策略'}，不是这次提交写下的那一版（可能被别处更新），没法确认这次保存；草稿留着，没有覆盖。请重新加载最新的策略再改`, reload: true };
+  }
+  drawFoot();
+}
+
+// 放弃修改：草稿恢复到最近一次加载或保存的那一版，base 不变；写入中、结果待核对时不可用。
+function discard() {
+  if (saving || pending || !dirty) return;
+  draft = toDraft(saved); dirty = false; saveNote = null; revision++;
+  drawEditor();
+}
+
 // ——— 画面 ———
-const parts = { tabs: h('nav', { class: 'tabs', role: 'tablist' }), groups: h('div', { class: 'tabpage groups' }), top: h('section'), editor: h('section', { class: 'editor' }), foot: h('div', { class: 'foot' }), leaves: h('section', { class: 'leaves' }), diag: h('section', { class: 'diag' }), body: h('div', { class: 'body' }) };
+const parts = { tabs: h('nav', { class: 'tabs', role: 'tablist' }), groups: h('div', { class: 'tabpage groups' }), top: h('section'), editor: h('section', { class: 'editor' }), foot: h('div', { class: 'foot' }), reload: h('span'), leaves: h('section', { class: 'leaves' }), diag: h('section', { class: 'diag' }), body: h('div', { class: 'body' }) };
 const sourcesTab = createSources({ nodes, sources, refresh: () => refresh().then(drawAll) });
 let tab = 'groups';   // 默认停在「路由组」
 
 function drawAll() { drawTabs(); drawTop(); drawEditor(); drawLeaves(); drawDiag(); sourcesTab.draw(); }
 
 function drawTabs() {
-  const item = (id, text, count) => h('button', { class: tab === id ? 'tab on' : 'tab', role: 'tab', 'aria-selected': tab === id ? 'true' : 'false', onclick: () => showTab(id) }, text, h('span', { class: 'count num' }, String(count)));
+  const item = (id, text, count) => h('button', { class: tab === id ? 'tab on' : 'tab', type: 'button', role: 'tab', 'aria-selected': tab === id ? 'true' : 'false', onclick: () => showTab(id) }, text, h('span', { class: 'count num' }, String(count)));
   fill(parts.tabs, item('groups', '路由组', draft.length), item('sources', '来源', sources().length));
 }
 function showTab(id) {
@@ -201,7 +243,7 @@ const check = (checked, text, onchange) => h('label', { class: 'check' }, h('inp
 const select = (value, options, onchange, label) => h('select', { 'aria-label': label, onchange: event => { onchange(event.target.value); touch(); drawEditor(); } },
   options.map(([key, text]) => h('option', { value: key, selected: key === value }, text)));
 const GLYPHS = { 上移: '↑', 下移: '↓', 删除: '删除' };
-const step = (label, onclick) => h('button', { class: 'step', 'aria-label': label, title: label, onclick: () => { onclick(); touch(); drawEditor(); } }, GLYPHS[label]);
+const step = (label, onclick) => h('button', { class: 'step', type: 'button', 'aria-label': label, title: label, onclick: () => { onclick(); touch(); drawEditor(); } }, GLYPHS[label]);
 function touch() {
   revision++;
   if (!dirty) { dirty = true; saveNote = null; drawFoot(); }
@@ -215,8 +257,8 @@ function drawEditor() {
     return;
   }
   fill(parts.editor,
-    h('h2', {}, '逻辑模型组', loaded ? act('添加组', () => { draft.push(blankGroup()); touch(); drawEditor(); }) : null),
-    loaded ? null : empty('锚点已应用的那一版策略还没同步到本页（记录一到会自动载入），也可以点下面的「重新加载」。'),
+    h('h2', {}, '逻辑模型组', h('span', { class: 'line' }, loaded ? act('添加组', () => { draft.push(blankGroup()); touch(); drawEditor(); }) : null, parts.reload)),
+    loaded ? null : empty('锚点已应用的那一版策略还没同步到本页（记录一到会自动载入），也可以点上面的「重新加载」。'),
     loaded && !draft.length ? empty('还没有逻辑模型组。点「添加组」建第一个：组名就是 Agent 请求里的 model。') : null,
     loaded ? draft.map(groupCard) : null,
     parts.foot);
@@ -269,7 +311,7 @@ function memberRow(api, own, members, member, index) {
   const drawChips = () => {
     if (list?.state !== 'ok') { fill(chips); return; }
     const hits = list.ids.filter(id => id.toLowerCase().includes(member.model.toLowerCase()));
-    fill(chips, ...hits.slice(0, CHIPS).map(id => h('button', { class: 'chip', onclick: () => { member.model = id; touch(); drawEditor(); } }, id)),
+    fill(chips, ...hits.slice(0, CHIPS).map(id => h('button', { class: 'chip', type: 'button', onclick: () => { member.model = id; touch(); drawEditor(); } }, id)),
       hits.length > CHIPS ? h('span', { class: 'secondary small' }, `共 ${hits.length} 个，继续输入缩小范围`) : null, hits.length ? null : h('span', { class: 'secondary small' }, '没有匹配的型号'));
   };
   drawChips();
@@ -282,11 +324,17 @@ function memberRow(api, own, members, member, index) {
     chips);
 }
 
+// 底栏：左「放弃修改」，右「保存策略」。冲突的提示带「放弃修改并重新加载」，结果不明的带只读的「核对保存结果」。
 function drawFoot() {
+  const locked = saving || Boolean(pending);
+  // 「重新加载」只在没有未保存的修改时出现（标题旁，随底栏一起更新，打字时不会留着一个旧的）。
+  fill(parts.reload, dirty ? null : act('重新加载', reload, { disabled: locked }));
   fill(parts.foot,
     saveNote ? h('p', { class: saveNote.kind === 'ok' ? 'ok' : 'warn' }, saveNote.text) : null,
+    saveNote?.reload ? h('div', { class: 'line' }, act('放弃修改并重新加载', reload, { disabled: locked })) : null,
+    pending ? h('div', { class: 'line' }, act(pending.checking ? '核对中…' : '核对保存结果', verify, { disabled: pending.checking })) : null,
     dirty ? h('p', { class: 'secondary small' }, '有尚未保存的修改') : null,
-    h('div', { class: 'line' }, act(saving ? '保存中…' : '保存', save, { disabled: !loaded || !dirty || saving }), act(dirty ? '放弃修改并重新加载' : '重新加载', reload, { disabled: saving })));
+    h('div', { class: 'line bar' }, act('放弃修改', discard, { disabled: !dirty || locked }), act(saving ? '保存中…' : '保存策略', save, { disabled: !loaded || !dirty || locked })));
 }
 
 function drawLeaves() {
