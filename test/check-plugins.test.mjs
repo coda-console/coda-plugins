@@ -64,3 +64,12 @@ test('copies shared between plugins must stay identical', t => {
   assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'c/x.mjs']]), ['plugins/a/x.mjs 与 plugins/c/x.mjs 须逐字相同，改一份要同步另一份']);
   assert.deepEqual(copyProblems(), []);
 });
+
+test('constructed acceptance must stay identical in composer and review', t => {
+  const dir = plugin(t, {
+    'composer/scripts/details.mjs': '', 'review/scripts/details.mjs': '',
+    'composer/scripts/constructed-acceptance.mjs': 'one',
+    'review/scripts/constructed-acceptance.mjs': 'two',
+  });
+  assert.deepEqual(copyProblems(dir), ['plugins/composer/scripts/constructed-acceptance.mjs 与 plugins/review/scripts/constructed-acceptance.mjs 须逐字相同，改一份要同步另一份']);
+});

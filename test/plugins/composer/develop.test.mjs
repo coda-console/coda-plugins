@@ -10,6 +10,7 @@ import { evaluate } from 'feelin';
 import { vendorOf } from '../../../plugins/composer/scripts/lead-review.mjs';
 import { instance } from '../../helpers/agent-instances.mjs';
 import { evaluateTyped, typedOutputs } from './feel.mjs';
+import { acceptanceHost } from './acceptance-host.mjs';
 import { checkLocalSync } from '../../helpers/local-sync.mjs';
 import { workflow, PR, owned, fixture, definition } from './develop-harness.mjs';
 
@@ -1118,6 +1119,7 @@ async function host(f, inputs, message, answers, session, sessionAgentImpl) {
 
 test('假宿主走一遍：两块的需求提交验收，整体评审有必须修回到进行中，派块修好再提交验收在新 head 上重评，没有必须修了，合并前检查后出批准卡', async t => {
   const f = fixture(t);
+  const devices = acceptanceHost(t, f);
   const pieces = [['块一', 'one'], ['块二', 'two'], ['修登录跳转', 'fix']];
   const progress = [
     { choice: 'piece', note: '块一\n做第一块' }, { choice: 'piece', note: '块二\n做第二块' }, { choice: 'submit', note: '做了什么\n- 输入框能输入\n需要你知道：无', options: { again: false } },
@@ -1139,6 +1141,9 @@ test('假宿主走一遍：两块的需求提交验收，整体评审有必须�
     approve: () => ({ choice: 'merge', options: { notify: true }, inputs: {} }),
   });
   const { visited, cards } = run;
+  assert.deepEqual(devices.calls(), []);
+  assert.deepEqual(devices.ledgers(), []);
+  assert.ok(!visited.includes('acceptance'));
   assert.equal(visited.filter(id => id === 'overall-call').length, 2, '第一次有必须修，改了代码（head 变了）在新 head 上重评');
   assert.deepEqual(visited.filter(id => ['overall-call', 'review', 'premerge', 'github-checks', 'approve', 'merge'].includes(id)), ['overall-call', 'review', 'overall-call', 'premerge', 'github-checks', 'approve', 'merge']);
   assert.ok(!visited.slice(0, visited.indexOf('review')).includes('premerge'), '有必须修回到进行中之前没跑合并前检查');

@@ -219,7 +219,7 @@ test('设备验收段：安装卡三个选项；安装后分端逐张出卡，�
 test('受管泳道统一回收：合并完成、放弃以及验收通过后退回登记（暂不合并、合并前退回、依赖发布后）时进回收循环，逐条 run-workflows 跑 preview-lane-reclaim，结果或出错都记下后接着收，排空后续接交付结果、放弃（结束输出写回收结果）或回到登记', async () => {
   const { nodes, params, route, boundary, elements } = await load();
   assert.deepEqual(elements.filter(e => e.targetRef === nodes['lane-next']).map(e => e.sourceRef.id).sort(),
-    ['after-approval', 'after-approval-list', 'after-merge', 'after-reconcile', 'after-register', 'after-release', 'hook-gate', 'lane-done', 'lane-error']);
+    ['after-approval', 'after-approval-list', 'after-merge', 'after-reconcile', 'after-register', 'after-release', 'hook-gate', 'lane-done', 'lane-error', 'sign-gate']);
   for (const [value, target] of [['reclaim', 'lane-reclaim'], ['stop', 'stopped-lanes'], ['collect', 'context'], ['done', 'summary']]) {
     assert.equal(route('lane-gate', { 'lane-next': { route: value } }), target, value);
   }

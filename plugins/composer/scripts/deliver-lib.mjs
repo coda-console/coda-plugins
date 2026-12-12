@@ -104,8 +104,9 @@ export const digestOf = value => `sha256:${createHash('sha256').update(canonical
 // 签署时的设备验收（acceptanceSign 为 { acceptance: 本阶段每端都给了结论的验收状态, confirmUnverified }）规范化成签署内容：
 // 逐端结论（没有的 reason、note 记空串）、实际安装的「仓库 提交」、是否全部跳过，以及这次答复是否确认按 0 端实测合并。
 export function acceptanceSnapshot({ acceptance, confirmUnverified }) {
-  const items = acceptance.verdicts.map(v => ({ target: v.target, verdict: v.verdict, reason: v.reason ?? '', note: v.note ?? '' }));
-  return { items, installed: acceptance.installed.map(({ repo, commit }) => ({ repo, commit })), allSkipped: items.length > 0 && items.every(item => item.verdict === 'skipped'),
+  const items = acceptance.verdicts.map(v => ({ ...v.itemId && { itemId: v.itemId }, target: v.target, verdict: v.verdict, reason: v.reason ?? '', note: v.note ?? '' }));
+  const { roundId, planDigest, receipts } = acceptance;
+  return { ...roundId && { roundId, planDigest, receipts }, items, installed: acceptance.installed.map(({ repo, commit }) => ({ repo, commit })), allSkipped: items.length > 0 && items.every(item => item.verdict === 'skipped'),
     confirmUnverified: confirmUnverified === true };
 }
 // 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，本阶段的设备验收（acceptanceSign，没开验收为 null），以及本阶段的依赖发布前置与后续阶段。
@@ -126,7 +127,7 @@ export function currentApproval(ledger, stage) {
   const approval = ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage);
   if (!approval || digestOf(approval.payload) !== approval.payloadDigest) return null;
   const signed = approval.payload.acceptance, now = ledger.acceptance;
-  if (signed && !(now?.stage === approval.payload.stageId && canonical(acceptanceSnapshot({ acceptance: now, confirmUnverified: signed.confirmUnverified })) === canonical(signed))) return null;
+  if (signed && !(ledger.stages[stage].id === approval.payload.stageId && now?.stage === approval.payload.stageId && canonical(acceptanceSnapshot({ acceptance: now, confirmUnverified: signed.confirmUnverified })) === canonical(signed))) return null;
   const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
   return pending.every(member => approval.payload.members.some(signed => signed.run === member.id && signed.expectedHead === member.ready.head
     && signed.checkedBase === member.ready.checkedBase && canonical(signed.reviewOverride ?? null) === canonical(member.ready.reviewOverride ?? null))) ? approval : null;

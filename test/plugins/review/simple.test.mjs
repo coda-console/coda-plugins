@@ -277,13 +277,13 @@ test('合并后交给 fast-forward-repo 的是 PR 真实的目标分支（不写
 test('简易开发与反思开发：确认合并后接 fast-forward-repo（协议 6.53.0 校验通过），本机同步跳过、失败或出错都照常走完合并后的流程并写进 localSync', async () => {
   for (const name of ['simple', 'develop-reflect']) {
     const xml = readFileSync(new URL(`../../../plugins/review/.coda/workflows/${name}.bpmn`, import.meta.url), 'utf8');
-    const { nodes, elements } = await checkLocalSync(xml, name, { from: 'merged', next: 'after-merged' });
+    const { nodes, elements } = await checkLocalSync(xml, name, { from: 'merged', next: name === 'simple' ? 'merged-down' : 'after-merged' });
     // 冲突不同步；同步后（含 skipped、failed）没勾合并后流程就到 done-none，照样交出 PR 与合并提交。
     const route = (id, context) => {
       const flows = elements.filter(e => e.sourceRef === nodes[id]);
       return (flows.find(e => e.conditionExpression && evaluate(e.conditionExpression.body.slice(1), context).value) ?? nodes[id].default).targetRef.id;
     };
-    assert.equal(route('merged', { merge: { route: 'conflict' } }), 'problem', name);
+    assert.equal(route('merged', { merge: { route: 'conflict' } }), name === 'simple' ? 'gate-down' : 'problem', name);
     assert.equal(route('merged', { merge: { route: 'merged' } }), 'sync-local', name);
     for (const result of ['skipped', 'failed']) assert.equal(route('after-merged', { 'sync-local': { result }, approval: { only: '[]' } }), 'done-none', `${name} ${result}`);
   }
@@ -333,7 +333,7 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   for (const [value, target] of [['report', 'report'], ['fix', 'problem'], ['checks', 'checks']]) assert.equal(route('pushed', { push: { route: value } }), target);
   // 开 PR 之后：没评审过先评审，要验收先验收，否则合并前检查。
   for (const [review, device, target] of [[true, true, 'review'], [false, true, 'acceptance'], [false, false, 'premerge']])
-    assert.equal(route('after-pr', { pr: { review, device } }), target);
+    assert.equal(route('after-pr', { inputs: { devices: true, delivery: '' }, pr: { review, device } }), target);
   for (const [value, target] of [['answer', 'answer'], ['passed', 'pr']]) assert.equal(route('verdict', { 'reviewed-record': { route: value } }), target);
   assert.equal(nodes['after-review'], undefined, '通过后经「开 PR 或更新」写上这一轮的结论，再由那里的门去验收或合并前检查');
   assert.deepEqual(values(nodes['reviewed-record']).map(v => v.name), ['REVIEW', 'route', 'reworks', 'notice']);
@@ -352,18 +352,18 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   const last = (delivery, review) => evaluate(params('review').LAST.slice(1), { inputs: { delivery }, review }).value;
   assert.deepEqual([last('', { open: ['x'] }), last('deliver-1', { open: ['x'] })], [{ open: ['x'] }, null]);
   // 处理评审意见：暂不合并直接结束；其余经「记下处理评审意见」：理由为空回原卡，放行回「开 PR 或更新」（不再评审），已修改去推送。
-  assert.equal(route('answer-how', { answer: { chose: { stop: true } } }), 'stopped');
+  assert.equal(route('answer-how', { answer: { chose: { stop: true } } }), 'stop-down');
   for (const chose of [{ kept: true }, { fixed: true }]) assert.equal(route('answer-how', { answer: { chose } }), 'answer-record');
   assert.equal(params('answer-record').ANSWER, '=answer');
-  for (const [value, target] of [['answer', 'answer'], ['pr', 'pr'], ['push', 'push']]) assert.equal(route('answer-route', { 'answer-record': { route: value } }), target, value);
+  for (const [value, target] of [['answer', 'answer'], ['pr', 'pr'], ['push', 'rework-down']]) assert.equal(route('answer-route', { 'answer-record': { route: value } }), target, value);
   // 批准卡的状态：带问题放行的版本写明，等用户确认。
   assert.equal(evaluate(nodes.approve.status.slice(1), { pr: { overridden: true } }).value, '评审要求修改（主 Agent 带问题放行）：等你确认合并');
   assert.equal(evaluate(nodes.approve.status.slice(1), { pr: { overridden: false } }).value, '检查通过：等你批准合并');
-  for (const [value, target] of [['push', 'push'], ['fix', 'problem'], ['premerge', 'premerge']]) assert.equal(route('after-acceptance', { accepted: { route: value } }), target);
-  for (const [chose, target] of [[{ changed: true }, 'acceptance-changed'], [{ changed: false }, 'device']]) assert.equal(route('after-preview', { preview: { chose } }), target);
+  for (const [value, target] of [['push', 'push'], ['fix', 'problem'], ['premerge', 'premerge']]) assert.equal(route('after-acceptance', { acceptance: { route: value } }), target);
+  for (const [chose, target] of [[{ changed: true }, 'accepted'], [{ changed: false }, 'acceptance-prepare']]) assert.equal(route('after-preview', { preview: { chose } }), target);
   for (const [passed, delivery, target] of [[false, '', 'github-feedback'], [true, '', 'joiners'], [false, 'deliver-1', 'github-feedback'], [true, 'deliver-1', 'ready']])
     assert.equal(route('github-how', { 'github-checks': { passed }, inputs: { delivery }, github: { event: {} } }), target);
-  for (const [value, target] of [['conflict', 'problem'], ['merged', 'sync-local']]) assert.equal(route('merged', { merge: { route: value } }), target);
+  for (const [value, target] of [['conflict', 'gate-down'], ['merged', 'sync-local']]) assert.equal(route('merged', { merge: { route: value } }), target);
   // 批准卡：勾选项是项目在这个提交上加入挂点 merged 的流程，卡上只有数据。
   assert.deepEqual(params('joiners'), { hook: 'merged', commit: '=pr.head' });
   assert.equal(nodes['joiners-approve'].targetRef.id, 'approve');
@@ -386,12 +386,13 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   assert.deepEqual(values(nodes.fill).filter(v => v.$type === 'coda:Choice').map(v => [v.id, v.note]), [['done', 'required'], ['skip', undefined]]);
   assert.deepEqual([params('merged-inputs').FILLS, params('merged-inputs').MISSING, params('merged-inputs').NEEDS, params('merged-inputs').ONLY], ['=fill', '=approval.missing', '=approval.needs', '=approval.only']);
   for (const id of ['kinds', 'notes', 'publishing', 'deploy', 'publish']) assert.equal(nodes[id], undefined, id);
-  assert.equal(route('approved', { approve: { chose: { stop: true } } }), 'stopped');
+  assert.equal(route('approved', { approve: { chose: { stop: true } } }), 'stop-down');
   assert.equal(route('approved', { approve: { chose: { stop: false } } }), 'approval');
   // 所有要主 Agent 修改的都先读出要改的地方，再进「修改后答复」，从推送重走。
   assert.deepEqual(elements.filter(e => e.targetRef?.id === 'fix').map(e => e.sourceRef.id), ['problem']);
-  assert.deepEqual(elements.filter(e => e.targetRef?.id === 'problem').map(e => e.sourceRef.id).sort(), ['acknowledged-route', 'after-acceptance', 'after-pr', 'checks-feedback', 'github-feedback', 'merged', 'premerge-feedback', 'pushed', 'ready-gate', 'revise-record']);
-  assert.equal(nodes['fix-push'].targetRef.id, 'push');
+  assert.deepEqual(elements.filter(e => e.targetRef?.id === 'problem').map(e => e.sourceRef.id).sort(), ['acknowledged-route', 'after-acceptance', 'after-pr', 'checks-feedback', 'gate-down', 'pushed', 'ready-gate', 'revise-record']);
+  assert.equal(nodes['fix-push'].targetRef.id, 'rework-down');
+  assert.equal(nodes['rework-push'].targetRef.id, 'push');
   assert.deepEqual(params('review').REVIEWER, '=inputs.reviewer');
   assert.deepEqual(Object.keys(params('checks')), ['hook', 'commit', 'inputs']);
   assert.deepEqual([params('checks').hook, params('checks').commit], ['check', '=push.head']);
@@ -842,6 +843,7 @@ test('交付里评审与带问题放行属于推送时的版本：H1 过审后�
   const pushed = f.state();
   assert.deepEqual([pushed.reviewed, pushed.reworks, pushed.review, pushed.reviewOverride, pushed.gate.headRefOid], [false, 0, undefined, undefined, h2]);
   const opened = f.run('pr', { ...env, DEVICES: 'false' });
+  assert.equal(f.run('pr', { ...env, DEVICES: 'true' }).device, 'false', '交付成员不验收');
   assert.equal(opened.review, 'true', 'H2 要评审，不是只重跑检查');
   assert.equal(opened.summary, '汇报', 'H1 的评审结论不写在 H2 的 PR 上');
   // 带问题放行也一样：H2 上放行，memberReady 附上放行记录（v1 其余字段不变）；GitHub 检查没过后推 H3，H3 重新评审，旧放行作废。

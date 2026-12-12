@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="clean-acceptance-definitions" targetNamespace="https://coda.pub/plugins/composer">
+  <process id="clean-acceptance" name="清理人用验收实例" isExecutable="true" coda:title="清理人用验收实例">
+    <startEvent id="due" name="到点" coda:scope="machine">
+      <timerEventDefinition>
+        <timeCycle xsi:type="tFormalExpression">R/PT30M</timeCycle>
+      </timerEventDefinition>
+    </startEvent>
+    <sequenceFlow id="to-clean" sourceRef="due" targetRef="clean" />
+    <scriptTask id="clean" name="回收验收实例" coda:checkout="false" coda:timeout="10" coda:status="正在回收验收实例" scriptFormat="bash">
+      <script>node "$CODA_PLUGIN_PATH/scripts/constructed-acceptance.mjs" sweep</script>
+    </scriptTask>
+    <sequenceFlow id="to-end" sourceRef="clean" targetRef="end" />
+    <endEvent id="end" />
+  </process>
+</definitions>
