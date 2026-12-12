@@ -90,11 +90,11 @@ test('复合环境只读成员根的声明：多本列出全部名字并要求�
   assert.match(run({ CODA_WORKSPACE: root }).stdout, /container-root/);
 });
 
-test('单本与多本开场都要求任何记忆工具返回 forbidden 时跳过本轮记忆并继续任务', () => {
+test('单本与多本开场仅在机主身份被拒时跳过记忆，跨机 forget 和暂态错误仍须处理', () => {
   for (const names of [['a'], ['a', 'b']]) {
     const text = formatInstructions(names);
-    assert.match(text, /任何记忆工具返回 forbidden.*跳过研究记忆.*不重试.*不换方式读取.*继续正常任务/);
-    assert.match(text, /未核验本机机主身份/);
+    assert.match(text, /仅当.*forbidden 且提示「只接受本机机主会话的调用」.*跳过本轮研究记忆.*不重试.*不换方式读取.*继续正常任务/);
+    assert.match(text, /其他错误按提示处理或转告用户.*forget 只能在持有机本机使用.*service_unavailable/);
     assert.match(text, /blocked.*nap.*重调/);
   }
 });
