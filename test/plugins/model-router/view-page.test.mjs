@@ -2819,3 +2819,271 @@ test('单节点删空最后一组、保存结果不明（锚点被标为不可�
   assert.equal(v.classes('card group').length, 0, '空草稿留着');
   assert.equal(v.log.calls.length, 1, '整个过程只发过一次 save');
 });
+
+// 带 Key 新建时持有机已存下配置、发布目录失败（5xx）：目录里没有它的卡片，原机 /sources 读得到。
+test('带 Key 新建结果未知、目录缺项：核对后按持有机 + id 给出测试与编辑入口，试连仍未决；取消、重读后从原机读当前版本编辑保存；别机同 id 不混用，目录恢复后不重复', async t => {
+  const store = { 'owner-x': {}, 'owner-y': { n1: entry(8, { owner: 'owner-y', id: 'n1', name: 'rig 的 n1', configRevision: 5 }) } };
+  const replies = {
+    'GET /sources': (body, owner) => ({ sources: Object.values(store[owner]) }),
+    'POST /sources': (body, owner) => {
+      const { apiKeyAction, apiKey, createOnly, expectedRevision, ...config } = body, now = store[owner][config.id];
+      if (createOnly) {
+        if (now) return [400, { error: { message: `已有同 id 的来源：${config.id}` } }];
+        store[owner][config.id] = { ...entry(7), ...config, baseUrl: config.baseUrl.replace(/\/+$/, ''), owner, keySet: apiKeyAction === 'set', configRevision: 1 };
+        return [500, { error: { message: '配置已存下，发布目录失败' } }];
+      }
+      if (expectedRevision !== now?.configRevision) return [409, { error: { message: `来源 ${config.id} 已不是第 ${expectedRevision} 版，没有保存` } }];
+      return (store[owner][config.id] = { ...now, name: config.name, configRevision: now.configRevision + 1 });
+    },
+    'POST /sources/test': (body, owner) => ({ ok: true, status: 200, models: [`${owner}-m`], latencyMs: 7 }),
+  };
+  const rigTwin = src(8, { ...rig, offline: false, id: 'n1', name: 'rig 的 n1', configRevision: 5 });
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [rigTwin] }), Y], { admin: { replies } });
+  const shelf = () => v.classes('card kept')[0];
+  const row = () => v.page.all(n => n.attrs?.class === 'line' && n.textContent.includes('（n1 · Mac）'), shelf())[0];
+  const inRow = label => v.page.all(n => n.tag === 'button' && n.textContent === label, row())[0];
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('名称')[0], '我的');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1/');
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('新建来源')[0]);
+  assert.ok(v.text().includes('保存结果未知：配置已存下，发布目录失败'));
+  assert.equal(shelf(), undefined, '核对前不凭猜测列入口');
+  const before = v.admin.calls.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.admin.calls.slice(before).map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-x']], '核对只读原持有机');
+  assert.ok(v.text().includes('这次保存仍未决') && v.text().includes('Key：持有机显示已配置'));
+  // 目录里只有 rig 的 n1；Mac 的 n1 按持有机 + id 列在上方，可测试，编辑在未决时锁着。
+  assert.ok(shelf().textContent.includes('我的（n1 · Mac）') && !shelf().textContent.includes('rig 的 n1'), shelf()?.textContent);
+  assert.ok(v.text().includes('Mac 上有 1 条来源配置，其中 1 条目录里还没列出'));
+  assert.equal(inRow('编辑这条来源').attrs.disabled, '', '未决时不能打开编辑');
+  assert.deepEqual([v.buttons('保存')[0]?.attrs.disabled ?? v.buttons('新建来源')[0].attrs.disabled, v.labelled('目标持有机')[0].attrs.disabled, v.buttons('新建 Source')[0].attrs.disabled], ['', '', ''], '未决时保存与切换锁着');
+  await v.click(inRow('测试连接'));
+  assert.deepEqual(v.admin.posts().slice(1).map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/test', { id: 'n1' }]], '只传 id 给原持有机');
+  assert.ok(shelf().textContent.includes('连接成功 · HTTP 200 · 7 毫秒 · 1 个型号：owner-x-m'), shelf().textContent);
+  assert.ok(v.text().includes('这次保存仍未决') && v.buttons('核对保存结果').length === 1, '试连成功也不结案');
+  assert.equal(v.labelled('标识 id').length, 1, '表单留着');
+  assert.ok(!v.text().includes(SECRET) && v.labelled('API Key').every(box => box.value === ''), '不留 Key 原文');
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('这次保存仍未决'), '再核对仍未决');
+  // 取消：入口不撤；重新读取仍找得到；别处把它改成第 2 版。
+  await v.click(v.buttons('取消')[0]);
+  assert.equal(v.labelled('标识 id').length, 0);
+  store['owner-x'].n1 = { ...store['owner-x'].n1, name: '别处改的', configRevision: 2 };
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(shelf().textContent.includes('别处改的（n1 · Mac）'), '重读后按原机当前名称列出');
+  await v.click(v.buttons('刷新')[0]);
+  assert.ok(row(), '刷新后入口还在');
+  // rig 的同 id 来源仍是它自己的卡片，测试发 rig。
+  await v.click(inCard(v, cardOf(v, 'rig 的 n1'), '测试连接')[0]);
+  assert.deepEqual(v.admin.posts().at(-1).owner, 'owner-y');
+  // 显式编辑才从原机读当前第 2 版，保存带第 2 版。
+  await v.click(inRow('编辑这条来源'));
+  assert.deepEqual([v.admin.last().method, v.admin.last().owner, v.admin.last().path], ['GET', 'owner-x', '/sources']);
+  assert.ok(v.text().includes('编辑 n1') && v.text().includes('写入目标持有机：Mac'));
+  assert.equal(v.labelled('名称')[0].attrs.value, '别处改的');
+  await v.type(v.labelled('名称')[0], '我的改名');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body.id, call.body.createOnly, call.body.expectedRevision, call.body.apiKeyAction]), [
+    ['owner-x', '/sources', 'n1', true, undefined, 'set'], ['owner-x', '/sources/test', 'n1', undefined, undefined, undefined],
+    ['owner-y', '/sources/test', 'n1', undefined, undefined, undefined], ['owner-x', '/sources', 'n1', undefined, 2, 'keep']], '核对、取消、刷新、测试与打开编辑都不写');
+  assert.deepEqual([store['owner-x'].n1.configRevision, store['owner-x'].n1.name, store['owner-y'].n1.configRevision], [3, '我的改名', 5]);
+  assert.ok(shelf().textContent.includes('我的改名（n1 · Mac）'));
+  // 目录补上 Mac 的 n1：入口撤下，两台的 n1 各一张卡片，不重复。
+  v.nodes[0].sources = [rigTwin, src(7, { id: 'n1', name: '我的改名', configRevision: 3 })];
+  await v.click(v.buttons('刷新')[0]);
+  assert.equal(shelf(), undefined, '目录恢复后不重复列出');
+  assert.deepEqual(cards(v).map(card => card.textContent.split(' · ')[0]).filter(text => text.includes('n1')).length, 2);
+  assert.ok(v.text().includes('Mac 上有 1 条来源配置') && !v.text().includes('目录里还没列出'));
+});
+
+// 持有机的 GET /sources 按队列答：队首是 503 就回 503，是 deferred 就挂着等测试放行（放行值同回答），队列空了照 store 答。
+const plannedGet = (store, plan) => (body, owner) => {
+  const step = plan[owner]?.shift();
+  if (step === 503) return [503, { error: { message: '持有机暂不可用' } }];
+  return step ? step.promise : { sources: Object.values(store[owner]) };
+};
+
+test('带 Key 新建结果未决、目录缺项、核对到配置后：重读、再核对、打开编辑遇 503 都保留上次读取的测试与编辑入口并标明，不结案、不拿缓存开表单；恢复后照常，有效读取确认缺项才撤', async t => {
+  const store = { 'owner-x': {}, 'owner-y': {} }, plan = { 'owner-x': [] };
+  const replies = {
+    'GET /sources': plannedGet(store, plan),
+    'POST /sources': (body, owner) => {
+      const { apiKeyAction, apiKey, createOnly, expectedRevision, ...config } = body;
+      store[owner][config.id] = { ...entry(7), ...config, owner, keySet: apiKeyAction === 'set', configRevision: 1 };
+      return [500, { error: { message: '配置已存下，发布目录失败' } }];
+    },
+  };
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [] }), Y], { admin: { replies } });
+  const shelf = () => v.classes('card kept')[0];
+  const row = () => v.page.all(n => n.attrs?.class === 'line' && n.textContent.includes('（n1 · Mac）'), shelf())[0];
+  const inRow = label => v.page.all(n => n.tag === 'button' && n.textContent === label, row())[0];
+  const STALE = '上次读取的结果';
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('名称')[0], '我的');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('新建来源')[0]);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(row() && !row().textContent.includes(STALE), '核对读到配置后列出入口');
+  const gets = () => v.admin.calls.filter(call => call.method === 'GET').map(call => call.owner);
+  const before = gets().length;
+  // 重新读取 503：写出失败，入口留着、标明是上次读取的结果，测试照常可点。
+  plan['owner-x'].push(503);
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(v.text().includes('读不到 Mac 的配置：持有机暂不可用'));
+  assert.ok(row()?.textContent.includes(STALE), shelf()?.textContent);
+  assert.equal(inRow('测试连接').attrs.disabled, undefined);
+  // 再核对 503：仍未决，不结案。
+  plan['owner-x'].push(503);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对失败：读不到 Mac 的配置（持有机暂不可用），保存结果仍未知，可以再核对'));
+  assert.deepEqual([v.labelled('标识 id').length, v.buttons('核对保存结果').length, v.buttons('新建来源')[0].attrs.disabled], [1, 1, ''], '未决、锁着');
+  assert.ok(row()?.textContent.includes(STALE));
+  // 取消后打开编辑 503：不拿缓存开表单，入口留着可重试。
+  await v.click(v.buttons('取消')[0]);
+  plan['owner-x'].push(503);
+  await v.click(inRow('编辑这条来源'));
+  assert.ok(v.text().includes('读不到 Mac 上的配置：持有机暂不可用'));
+  assert.equal(v.labelled('标识 id').length, 0, '读取失败不开表单');
+  assert.ok(row()?.textContent.includes(STALE) && inRow('编辑这条来源').attrs.disabled === undefined, '可重试');
+  // 原机恢复，期间别处改成第 2 版：重试编辑从原机读到第 2 版，标记撤掉。
+  store['owner-x'].n1 = { ...store['owner-x'].n1, name: '别处改的', configRevision: 2 };
+  await v.click(inRow('编辑这条来源'));
+  assert.equal(v.labelled('名称')[0].attrs.value, '别处改的');
+  assert.ok(v.text().includes('编辑 n1') && !row().textContent.includes(STALE));
+  await v.click(v.buttons('取消')[0]);
+  // 另一会话删掉：失败的读取不撤，有效读取确认没有了才撤。
+  delete store['owner-x'].n1;
+  plan['owner-x'].push(503);
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(row()?.textContent.includes(STALE), '读取失败不当作消失');
+  await v.click(v.buttons('重新读取')[0]);
+  assert.equal(shelf(), undefined, '有效读取确认缺项才撤');
+  assert.deepEqual(gets().slice(before), Array(6).fill('owner-x'), '每次重读、核对、编辑都只读原持有机一次');
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path]), [['owner-x', '/sources']], '全程只有那一次新建');
+});
+
+test('删除确认后撤掉同机同 ID 的旧配置入口：目录先撤卡片、重读挂起或 503、删除前发出的旧列表迟到都不让它重现；同机别的条目与异机同 ID 保留，新读取确认重建后按当前配置展示', async t => {
+  const store = {
+    'owner-x': { s1: entry(1, { name: 'A 聊天' }), s2: entry(2, { name: 'B 响应' }), n2: entry(9, { id: 'n2', name: '未发布' }) },
+    'owner-y': { s1: entry(1, { owner: 'owner-y', name: 'rig 的 s1' }) },
+  }, plan = { 'owner-x': [], 'owner-y': [] };
+  let unsure = false;
+  const replies = {
+    'GET /sources': plannedGet(store, plan),
+    'POST /sources/delete': (body, owner) => {
+      delete store[owner][body.target.id];
+      return unsure ? [502, { error: { message: '网关超时' } }] : { id: body.target.id, deleted: true };
+    },
+  };
+  const directory = [src(1, { name: 'A 聊天' }), src(2, { name: 'B 响应' })];
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [...directory] }), Y], { admin: { replies } });
+  const shelf = () => v.classes('card kept')[0]?.textContent ?? '';
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  await v.pick(v.labelled('目标持有机')[0], 'owner-x');
+  assert.ok(shelf().includes('未发布（n2 · Mac）') && shelf().includes('rig 的 s1（s1 · rig）') && !shelf().includes('（s1 · Mac）'), shelf());
+  // 删除前发出的旧列表挂着；确认删除，目录先撤卡片、重读挂着。
+  const old = deferred(), again = deferred();
+  plan['owner-x'].push(old);
+  await v.click(v.buttons('重新读取')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  plan['owner-x'].push(again);
+  v.nodes[0].sources = directory.filter(item => item.id !== 's1');
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.ok(v.text().includes('已删除「A 聊天」（Mac）'));
+  assert.ok(!cards(v).some(card => card.textContent.includes('A 聊天')), '目录已撤卡片');
+  assert.ok(!shelf().includes('（s1 · Mac）'), `重读未完成时不重现：${shelf()}`);
+  again.resolve([503, { error: { message: '持有机暂不可用' } }]);
+  await flush();
+  assert.ok(v.text().includes('读不到 Mac 的配置：持有机暂不可用'));
+  assert.ok(!shelf().includes('（s1 · Mac）'), `重读失败也不重现：${shelf()}`);
+  old.resolve({ sources: [entry(1, { name: 'A 聊天' }), entry(9, { id: 'n2', name: '未发布' })] });
+  await flush();
+  assert.ok(!shelf().includes('（s1 · Mac）'), `旧列表迟到也不重现：${shelf()}`);
+  assert.ok(shelf().includes('未发布（n2 · Mac）') && shelf().includes('rig 的 s1（s1 · rig）'), '同机别的条目与异机同 ID 保留');
+  // 未决删除：原机其实已删，目录先撤卡片；核对确认没有了才结案，之后重读失败也不重现。
+  unsure = true;
+  await v.click(inCard(v, cardOf(v, 'B 响应'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'B 响应'), '删除这条来源')[0]);
+  v.nodes[0].sources = [];
+  await v.click(v.buttons('刷新')[0]);
+  plan['owner-x'].push('', 503);   // 核对照常读到没有，随后的重读 503
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 上已没有「B 响应」'));
+  assert.ok(!shelf().includes('（s2 · Mac）'), `核对确认已删后不重现：${shelf()}`);
+  // 之后的新读取确认 s1 被重建：按当前配置展示。
+  store['owner-x'].s1 = entry(1, { name: 'A 重建', configRevision: 4 });
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(shelf().includes('A 重建（s1 · Mac）') && shelf().includes('未发布（n2 · Mac）'), shelf());
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]),
+    [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }], ['owner-x', '/sources/delete', { target: { id: 's2', expectedRevision: 1 } }]], '只有两次确认的删除');
+});
+
+test('目录缺项、列表缓存第 3 版、删除 409 后核对读到改名的第 4 版：保留后的重读 503，入口仍按第 4 版名称显示并标明读取失败；之后有效读取照常改名或撤下，编辑仍须读到原机当前版本', async t => {
+  const { store, down, replies } = keptMachines();
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [...SOURCES] }), Y], { admin: { replies } });
+  const shelf = () => v.classes('card kept')[0]?.textContent ?? '';
+  const STALE = '上次读取的结果，最近一次读取失败';
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  store['owner-x'].s1 = { ...store['owner-x'].s1, name: 'A 第四版', configRevision: 4 };
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  v.nodes[0].sources = v.nodes[0].sources.filter(item => !(item.owner === 'owner-x' && item.id === 's1'));
+  await v.click(v.buttons('刷新')[0]);
+  assert.ok(shelf().includes('A 聊天（s1 · Mac）'), '目录缺项时先按缓存的第 3 版列出');
+  await v.click(v.buttons('核对删除结果')[0]);
+  down.add('owner-x');
+  const before = v.admin.calls.length;
+  await v.click(v.buttons('保留此来源')[0]);
+  assert.ok(v.text().includes('已结束删除，保留 Mac 上的「A 第四版」（s1，配置第 4 版）'));
+  assert.ok(v.text().includes('读不到 Mac 的配置：持有机暂不可用'));
+  assert.ok(shelf().includes(`A 第四版（s1 · Mac）${STALE}`) && !shelf().includes('A 聊天（s1 · Mac）'), `入口与保留提示同名：${shelf()}`);
+  assert.deepEqual(v.admin.calls.slice(before).map(call => [call.method, call.owner]), [['GET', 'owner-x']], '保留只重读原机一次');
+  // 读取失败时编辑不开表单，入口留着可重试。
+  await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '编辑这条来源', v.classes('card kept')[0])[0]);
+  assert.ok(v.text().includes('读不到 Mac 上的配置：持有机暂不可用') && v.labelled('标识 id').length === 0);
+  assert.ok(shelf().includes(`A 第四版（s1 · Mac）${STALE}`));
+  // 恢复后别处改成第 5 版：有效读取更新名称、撤掉失败标记；编辑读到第 5 版。
+  down.delete('owner-x');
+  store['owner-x'].s1 = { ...store['owner-x'].s1, name: 'A 第五版', configRevision: 5 };
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(shelf().includes('A 第五版（s1 · Mac）') && !shelf().includes(STALE), shelf());
+  await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '编辑这条来源', v.classes('card kept')[0])[0]);
+  assert.equal(v.labelled('名称')[0].attrs.value, 'A 第五版');
+  await v.click(v.buttons('取消')[0]);
+  // 另一会话删掉：有效读取确认缺项才撤。
+  delete store['owner-x'].s1;
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(!shelf().includes('（s1 · Mac）'), shelf());
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 3 } }]], '只有那一次被拒的删除');
+});
+
+test('核对读到第 4 版后、保留前手动重读到改名的第 5 版：点「保留此来源」不把较早的核对结果当新读取，自动重读挂起时与 503 后入口都保持第 5 版名称并标明失败', async t => {
+  const { store, replies } = keptMachines(), get = replies['GET /sources'];
+  let held = null;   // 置上时，下一次读 Mac 挂住，由测试放行
+  replies['GET /sources'] = (body, owner) => { if (held && owner === 'owner-x') { const gate = held; held = null; return gate.promise; } return get(body, owner); };
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [...SOURCES] }), Y], { admin: { replies } });
+  const shelf = () => v.classes('card kept')[0]?.textContent ?? '';
+  const STALE = '上次读取的结果，最近一次读取失败';
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  store['owner-x'].s1 = { ...store['owner-x'].s1, name: 'A 第四版', configRevision: 4 };
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  v.nodes[0].sources = v.nodes[0].sources.filter(item => !(item.owner === 'owner-x' && item.id === 's1'));
+  await v.click(v.buttons('刷新')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
+  store['owner-x'].s1 = { ...store['owner-x'].s1, name: 'A 第五版', configRevision: 5 };
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(shelf().includes('A 第五版（s1 · Mac）'), shelf());
+  const before = v.admin.calls.length, gate = deferred();
+  held = gate;
+  await v.click(v.buttons('保留此来源')[0]);
+  assert.ok(shelf().includes('A 第五版（s1 · Mac）') && !shelf().includes('A 第四版'), `重读中：${shelf()}`);
+  gate.resolve([503, { error: { message: '持有机暂不可用' } }]);
+  await flush();
+  assert.ok(v.text().includes('读不到 Mac 的配置：持有机暂不可用'));
+  assert.ok(shelf().includes(`A 第五版（s1 · Mac）${STALE}`) && !shelf().includes('A 第四版'), `503 后：${shelf()}`);
+  assert.deepEqual(v.admin.calls.slice(before).map(call => [call.method, call.owner, call.path]), [['GET', 'owner-x', '/sources']], '保留只重读原机一次');
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 3 } }]], '只有那一次被拒的删除');
+});
