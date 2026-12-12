@@ -1522,3 +1522,168 @@ test('先解除拉黑成功、更早那笔拉黑的成功回执才到：不恢�
   assert.ok(resultOf(page, BOB)?.includes('已拉黑'), '之后的新拉黑照常记结果');
   assert.deepEqual([blocked(log), sentOf(log, 'groupUnblock').length], [[BOB, BOB], 1]);
 });
+
+// ---- 未决邀请按提交时的对象核对 ----
+const CAROL_F = { author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's', name: 'Carol' };
+const DAVE_F = { author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2', name: 'Dave' };
+const CAROL_AT = `Carol · 机器 …${key('f3').slice(-4)}`, DAVE_AT = `Dave · 机器 …${key('f5').slice(-4)}`;
+const TO_CAROL = [{ group: GROUP, author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's' }, 'a'];
+const invitee = page => page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
+const shown = page => page.all(n => n.tag === 'option' && 'selected' in n.attrs, invitee(page)).map(o => o.textContent);
+
+test('邀请 Carol 未决、她随后入群而 Dave 仍可选：展开、收起、切机回来都指向 Carol；结束等待零写入、不落回 Dave，旧按钮与重画都不发；明确选 Dave 才向原机原群发一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let joined = false;
+  const { page, log } = await open(t, { machines: [A, B], answer: {
+    groupSnapshot: (_, machine) => {
+      const d = snapshot({ friends: joined ? [DAVE_F, CAROL_F] : [CAROL_F, DAVE_F] });
+      if (machine === 'a' && joined) d.groups[0].members.push({ author: CAROL, name: 'Carol', machine: key('f3'), self: false, link: 'ready', blocked: false });
+      return d;
+    },
+    groupInvite: () => (sentOf(log, 'groupInvite').length === 1 ? new Promise(() => {}) : {}),
+  } });
+  await openGroup(page, '小组');
+  assert.deepEqual(shown(page), [CAROL_AT], '首次邀请默认首项');
+  await click(page, '邀请入群');
+  await timeout(t);
+  joined = true;
+  await click(page, '刷新');
+  assert.ok(page.text().includes('现状：对方现在在群成员里'));
+  assert.deepEqual(shown(page), [CAROL_AT], '展开：锁住的下拉框仍是 Carol，不是排除她后的首项 Dave');
+  assert.ok(page.text().includes(`邀请对象：${CAROL_AT}`) && !page.text().includes(DAVE_AT));
+  const stale = buttons(page, '邀请入群')[0];
+  await openGroup(page, '小组');
+  assert.equal(invitee(page), undefined);
+  assert.ok(page.text().includes('邀请入群「小组」') && page.text().includes(`邀请对象：${CAROL_AT}`), '收起：集中提示认得原对象与机器');
+  await swapTo(page, 'b');
+  assert.ok(!page.text().includes('邀请对象：'), '别台不显示');
+  await openGroup(page, '小组');
+  assert.ok(!disabled(buttons(page, '邀请入群')[0]), '别台同一群 ID 不受行锁');
+  await swapTo(page, 'a');
+  assert.ok(page.text().includes(`邀请对象：${CAROL_AT}`));
+  await openGroup(page, '小组');
+  assert.deepEqual(shown(page), [CAROL_AT], '切机回来仍指向 Carol');
+  labeled(page, '结束等待：邀请入群').click();
+  await flush();
+  assert.equal(sentOf(log, 'groupInvite').length, 1, '结束等待零写入');
+  assert.deepEqual(shown(page), ['请重新选择要邀请的好友'], '原对象已不可选：不落回 Dave');
+  assert.ok(disabled(buttons(page, '邀请入群')[0]));
+  stale.click();
+  buttons(page, '邀请入群')[0].click();
+  page.intervals[0]();
+  await flush();
+  buttons(page, '邀请入群')[0].click();
+  await flush();
+  assert.equal(sentOf(log, 'groupInvite').length, 1, '旧按钮、停用的按钮、重画后都不发');
+  const select = invitee(page);
+  select.value = page.all(n => n.tag === 'option' && n.textContent === DAVE_AT, select)[0].attrs.value;
+  select.fire('change');
+  await flush();
+  assert.deepEqual(shown(page), [DAVE_AT]);
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']]);
+  assert.ok(page.text().includes('邀请已签发'));
+});
+
+test('邀请 Carol 未决、名单重排而她仍可选：收起、切机回来仍指向 Carol；结束等待零写入并保留原选择，显式重试向原机原群再发一次 Carol', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let reordered = false;
+  const { page, log } = await open(t, { machines: [A, B], answer: {
+    groupSnapshot: () => snapshot({ friends: reordered ? [DAVE_F, CAROL_F] : [CAROL_F, DAVE_F] }),
+    groupInvite: () => (sentOf(log, 'groupInvite').length === 1 ? new Promise(() => {}) : {}),
+  } });
+  await openGroup(page, '小组');
+  await click(page, '邀请入群');
+  await timeout(t);
+  reordered = true;
+  await click(page, '刷新');
+  assert.ok(page.text().includes('现状：对方现在不在群成员里'));
+  assert.deepEqual(shown(page), [CAROL_AT], '重排后仍是 Carol');
+  await openGroup(page, '小组');
+  assert.ok(page.text().includes(`邀请对象：${CAROL_AT}`));
+  await swapTo(page, 'b');
+  await swapTo(page, 'a');
+  await openGroup(page, '小组');
+  assert.deepEqual(shown(page), [CAROL_AT]);
+  labeled(page, '结束等待：邀请入群').click();
+  await flush();
+  assert.equal(sentOf(log, 'groupInvite').length, 1, '结束等待零写入');
+  assert.deepEqual(shown(page), [CAROL_AT], '原选择仍有效：保留，不落回重排后的首项 Dave');
+  assert.ok(!disabled(buttons(page, '邀请入群')[0]));
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, TO_CAROL]);
+});
+
+test('Carol 已入群、结束等待后要求重选：点「取消邀请」不让 Dave 成为默认项，再点邀请不发；明确选 Dave 才发一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let joined = false;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => {
+      const d = snapshot({ friends: joined ? [DAVE_F, CAROL_F] : [CAROL_F, DAVE_F] });
+      if (joined) d.groups[0].members.push({ author: CAROL, name: 'Carol', machine: key('f3'), self: false, link: 'ready', blocked: false });
+      return d;
+    },
+    groupInvite: () => (sentOf(log, 'groupInvite').length === 1 ? new Promise(() => {}) : {}),
+  } });
+  await openGroup(page, '小组');
+  await click(page, '邀请入群');
+  await timeout(t);
+  joined = true;
+  await click(page, '刷新');
+  labeled(page, '结束等待：邀请入群').click();
+  await flush();
+  assert.deepEqual(shown(page), ['请重新选择要邀请的好友']);
+  labeled(page, '取消邀请').click();
+  await flush();
+  assert.deepEqual(shown(page), ['请重新选择要邀请的好友'], '取消后仍要重选，不落回 Dave');
+  assert.ok(disabled(buttons(page, '邀请入群')[0]));
+  buttons(page, '邀请入群')[0].click();
+  await flush();
+  assert.equal(sentOf(log, 'groupInvite').length, 1, '取消后再点邀请不发');
+  const select = invitee(page);
+  select.value = page.all(n => n.tag === 'option' && n.textContent === DAVE_AT, select)[0].attrs.value;
+  select.fire('change');
+  await flush();
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']]);
+});
+
+test('A 机邀请未决时留下的邀请行回调，切到有同一群 ID 的 B 机后触发：不改 B 的选择、两机都不发；回到 A 后重试与重选照常', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { page, log } = await open(t, { machines: [A, B], answer: {
+    groupSnapshot: () => snapshot({ friends: [CAROL_F, DAVE_F] }),
+    groupInvite: () => (sentOf(log, 'groupInvite').length === 1 ? new Promise(() => {}) : {}),
+  } });
+  await openGroup(page, '小组');
+  await click(page, '邀请入群');
+  await timeout(t);
+  await click(page, '刷新');
+  const old = { select: invitee(page), cancel: labeled(page, '取消邀请'), invite: buttons(page, '邀请入群')[0] };
+  await swapTo(page, 'b');
+  await openGroup(page, '小组');
+  const pick = invitee(page);
+  pick.value = page.all(n => n.tag === 'option' && n.textContent === DAVE_AT, pick)[0].attrs.value;
+  pick.fire('change');
+  await flush();
+  assert.deepEqual(shown(page), [DAVE_AT]);
+  old.select.value = page.all(n => n.tag === 'option' && n.textContent === CAROL_AT, pick)[0].attrs.value;
+  old.select.fire('change');
+  old.cancel.click();
+  old.invite.click();
+  await flush();
+  assert.deepEqual(shown(page), [DAVE_AT], 'B 的选择不变');
+  assert.ok(!disabled(buttons(page, '邀请入群')[0]));
+  assert.equal(sentOf(log, 'groupInvite').length, 1, '两机都没有新增邀请');
+  await swapTo(page, 'a');
+  await openGroup(page, '小组');
+  labeled(page, '结束等待：邀请入群').click();
+  await flush();
+  assert.deepEqual(shown(page), [CAROL_AT], 'A 的原选择没被旧回调改动');
+  await click(page, '邀请入群');
+  const select = invitee(page);
+  select.value = page.all(n => n.tag === 'option' && n.textContent === DAVE_AT, select)[0].attrs.value;
+  select.fire('change');
+  await flush();
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']]);
+});

@@ -26,7 +26,7 @@ let current = machines.find(m => m.id === coda.machine?.id)?.id ?? machines[0]?.
 // 范围（scope）是「机器|个人身份」：身份取这台最新快照的 root。草稿、提示、退群确认、行锁与写结算都按它分开，
 // 同一台换了身份时，同一个群 ID、同值的输入也互不相干。
 // notes：新建、改名、邀请、按公钥拉黑、退群这几项写在原处的结果与错误，按「范围|操作|行」记，换机器、换身份再回来仍在。
-// leaving：开着退群确认的那个「范围|群」。
+// leaving：开着退群确认的那个「范围|群」。choice：邀请下拉框的选择，按「范围|群」记所选好友，换机器、换身份再回来仍在。
 const ui = { data: null, error: null, notice: null, busy: false, writing: null, loaded: false, open: null, leaving: null, choice: new Map(), notes: new Map() };
 // fresh：最近一次读成的代次（数据没变也算），用来分辨快照是否晚于改名回执。bound：新建、按公钥拉黑两个输入框眼下属于哪个范围。
 let seen = '', generation = 0, reading = 0, stamp = 0, fresh = 0, bound = null;
@@ -105,13 +105,13 @@ async function act(type, input, done) {
 }
 // 新建、改名、邀请、按公钥拉黑、退群的一次写（进行中全页按钮停用、不能切机器）。回复一到、解锁之前就按发起机器结案（done 收
 // 'ok' | 'rejected' | 'closed'，'closed' 另带核对那次读里看到的群名，只动发起那台、提交时那一版的草稿），之后另起一次刷新，不等它。
-async function write(op, row, type, input, { ok, done = () => {} }) {
+async function write(op, row, type, input, { ok, done = () => {}, target }) {
   const machine = current, who = scope(), slot = slotOf(who, op, row);
   if (ui.busy || pending.has(slot)) return;
   Object.assign(ui, { busy: true, writing: slot, notice: null });
   ui.notes.delete(slot);
   draw();
-  const job = { slot, who, machine, op, row, input, ok, done, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
+  const job = { slot, who, machine, op, row, input, ok, done, target, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
   try {
     await ask(type, input, machine, (_, error) => {
       if (pending.get(slot) !== job) return;
@@ -226,7 +226,6 @@ function switchMachine(id) {
   // 新建、改名等写在途时不切（同意好友申请照旧：它只认发起时那台）。
   if (ui.writing || !machines.some(m => m.id === id) || id === current) return;
   Object.assign(ui, { data: null, error: null, notice: null, loaded: false, open: null, leaving: null });
-  ui.choice.clear();
   current = id;
   seen = '';
   generation++;
@@ -234,7 +233,7 @@ function switchMachine(id) {
   load();
 }
 // 读到的范围换了（换机器后的第一读，或同一台换了身份）：两个输入框按旧范围暂存、换上新范围的；同一台换身份时
-// 展开的群、退群确认、邀请选择与顶部提示也清掉（换机器时已清）。
+// 展开的群、退群确认与顶部提示也清掉（换机器时已清）。
 function rebind() {
   const who = scope();
   if (who === bound) return;
@@ -242,7 +241,6 @@ function rebind() {
     drafts.set(`create|${bound}`, { value: createInput.value, rev: createInput.rev });
     drafts.set(`block|${bound}`, { value: blockInput.value, rev: blockInput.rev });
     Object.assign(ui, { notice: null, open: null, leaving: null });
-    ui.choice.clear();
   }
   bound = who;
   Object.assign(createInput, drafts.get(`create|${who}`) ?? { value: '', rev: 0 });
@@ -367,6 +365,7 @@ renameInput.addEventListener('focus', () => { pressing = false; });
 
 const names = (list, fallback) => list.map(one => one.name || shortAuthor(one.author) || fallback).join('、');
 const tail = key => (typeof key === 'string' ? key.slice(-4) : '');
+const friendOf = one => `${one.name || shortAuthor(one.author)} · 机器 …${tail(one.machine)}`;
 const when = ms => (Number.isFinite(ms) ? new Date(ms).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 const button = (label, onclick, { kind = '', disabled = false, aria } = {}) =>
   h('button', { class: `btn small ${kind}`.trim(), type: 'button', disabled, 'aria-label': aria, onclick }, label);
@@ -376,6 +375,7 @@ function noteOf(op, row) {
   const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
   if (job) {
     return h('div', { class: 'warn stack', role: 'status' }, h('span', {}, job.note),
+      job.target ? h('span', {}, `邀请对象：${friendOf(job.target)}（${shortAuthor(job.target.author)}）`) : null,
       job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, WAITING)] : h('span', {}, '等这台读到新的列表后可看现状；读不到时请点「刷新」。'),
       h('div', { class: 'line' }, button('结束等待', () => closeWait(job), { kind: 'quiet', aria: `结束等待：${OPS[op]}${op === 'block' ? ` ${shortAuthor(row)}` : ''}`, disabled: !job.observed })));
   }
@@ -461,22 +461,46 @@ function requests(data) {
           value => (value.result?.dismissed === false ? '这条好友申请已在别处处理，已刷新为最新状态' : '已忽略该好友申请')), { kind: 'quiet', disabled: ui.busy }))))));
 }
 
+const friendKey = one => `${one.author}|${one.machine}|${one.channel}`;
+const invitable = (data, info) => { const taken = new Set(info.members.map(member => member.author)); return data.friends.filter(one => !taken.has(one.author)); };
+// 没选过时默认首项；选过（含点邀请时用的默认项）的人眼下不可选就是没选，要人重新选，不落回首项。
+const chosenOf = (at, options) => (ui.choice.has(at) ? options.find(one => friendKey(one) === friendKey(ui.choice.get(at))) : options[0]);
 function inviting(data, info) {
-  const taken = new Set(info.members.map(member => member.author));
-  const options = data.friends.filter(one => !taken.has(one.author));
+  const who = scope(), at = `${who}|${info.group}`, slot = slotOf(who, 'invite', info.group), off = locked('invite', info.group);
+  // 在途或未决时只显示提交时的对象，不随名单重排、对方入群而换人。
+  const sent = pending.get(slot)?.target ?? (ui.writing === slot ? ui.choice.get(at) : null);
+  const options = sent ? [sent] : invitable(data, info);
   if (!options.length) return h('p', { class: 'hint' }, '没有可邀请的直连好友。');
-  const key = one => `${one.author}|${one.machine}|${one.channel}`;
-  // 点按钮时再按下拉框当前的选择找人，不用上次画页面时的。
-  const picked = () => options.find(one => key(one) === ui.choice.get(info.group)) ?? options[0];
-  const off = locked('invite', info.group);
+  const chosen = sent ?? chosenOf(at, options);
+  // 回调先核对：仍是画它时那台、那个身份，群仍在籍、这一行没锁，返回这一刻的可邀请好友；失效（旧行）就不改选择、不写。
+  const live = () => {
+    const now = scope() === who && !locked('invite', info.group) && ui.data.groups.find(one => one.group === info.group && one.active);
+    return now ? invitable(ui.data, now) : null;
+  };
   return h('div', { class: 'line' },
-    h('select', { 'aria-label': '邀请的好友', disabled: off, onchange: e => ui.choice.set(info.group, e.target.value) },
-      options.map(one => h('option', { value: key(one), selected: one === picked() }, `${one.name || shortAuthor(one.author)} · 机器 …${tail(one.machine)}`))),
-    button('取消', () => { ui.choice.delete(info.group); ui.notes.delete(slotOf(scope(), 'invite', info.group)); draw(); }, { kind: 'quiet', aria: '取消邀请', disabled: off }),
+    h('select', { 'aria-label': '邀请的好友', disabled: off, onchange: e => {
+      const one = live()?.find(one => friendKey(one) === e.target.value);
+      if (one) ui.choice.set(at, one);
+      draw();
+    } },
+      chosen ? null : h('option', { value: '', disabled: true, selected: true }, '请重新选择要邀请的好友'),
+      options.map(one => h('option', { value: friendKey(one), selected: one === chosen }, friendOf(one)))),
+    // 取消回到默认选择；选过的人已不可选（要人重选）时只清提示，重选要求留着。
+    button('取消', () => {
+      const now = live();
+      if (!now) return;
+      if (chosenOf(at, now)) ui.choice.delete(at);
+      ui.notes.delete(slot);
+      draw();
+    }, { kind: 'quiet', aria: '取消邀请', disabled: off }),
+    // 点按钮时按这一刻的快照与选择找人，不用画页面时的。
     button('邀请入群', () => {
-      const { author, machine, channel, scope } = picked();
-      write('invite', info.group, 'groupInvite', { group: info.group, author, machine, channel, scope }, { ok: '邀请已签发，正在投递给对方；对方暂时不可达时会自动补投' });
-    }, { disabled: off || !data.certActive }));
+      const now = live(), one = now && chosenOf(at, now);
+      if (!one) return;
+      ui.choice.set(at, one);
+      write('invite', info.group, 'groupInvite', { group: info.group, author: one.author, machine: one.machine, channel: one.channel, scope: one.scope },
+        { ok: '邀请已签发，正在投递给对方；对方暂时不可达时会自动补投', target: one });
+    }, { disabled: off || !data.certActive || !chosen }));
 }
 
 function leave(group) {
