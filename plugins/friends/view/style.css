@@ -37,6 +37,8 @@ button:disabled { opacity: .5; cursor: default; }
 .stack { display: flex; flex-direction: column; gap: 12px; }
 .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .actions.split { padding-top: 12px; border-top: 1px solid var(--line); }
+/* 破坏性二次确认：说明单独一行，下面左「取消」、右具体动作。 */
+.actions .confirm-text { flex: 1 1 100%; }
 input, textarea { width: 100%; min-width: 0; padding: 8px 10px; border-radius: var(--coda-radius, 9px); border: 1px solid var(--line); background: var(--bg); outline: none; }
 input:focus, textarea:focus { border-color: var(--accent); }
 textarea { min-height: 84px; resize: vertical; }

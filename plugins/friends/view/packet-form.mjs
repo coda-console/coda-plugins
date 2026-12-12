@@ -38,8 +38,21 @@ function alignNote(draft) {
  */
 export function createPacketForm(env) {
   const { ask, writes, dialogs, formatTime } = env;
-  const dialog = dialogs.make({ title: '发红包', close: '完成', foot: true, onClose: () => { pk = null; } });
+  // 发出、收回、核销在途（含结果不明的签发正在后台重试、查回）：标题栏关闭、遮罩、Escape、底栏取消与别的弹层顶替都不收这一层。
+  // 结果交付与已发记录是查看页，标题栏的退出称「关闭」。
+  const busy = () => Boolean(pk && (pk.busy || pk.entry?.busy || pk.revoking.size || pk.writingOff.size));
+  const dialog = dialogs.make({ title: '发红包', close: '关闭', foot: true, busy, onClose: () => { pk = null; } });
   let pk = null;
+  // 每台签发机（按成员 ID）一份，只在这一页的内存里、不跨机、不写存储：列表读代次、在途的读、收回与核销的提示，以及结果不明、等核对的红包
+  // （checks：红包号 → { need：要等的读代次, kind, round, message, packet：不带分享码的展示信息 }）。关掉弹层再打开同一台，照旧锁着、照旧能核对。
+  const holders = new Map();
+  const holderOf = m => {
+    if (!holders.has(m.id)) holders.set(m.id, { gen: 0, shown: 0, reading: new Set(), checks: new Map(), revokeErrors: new Map(), writeOffErrors: new Map() });
+    return holders.get(m.id);
+  };
+  const sameRound = (a, b) => a.grantId === b.grantId && a.providerId === b.providerId && a.executionId === b.executionId;
+  // 跨弹层只留认出这一轮的键，不留整条轮次。
+  const roundKey = ({ grantId, providerId, executionId }) => ({ grantId, providerId, executionId });
 
   function open(m, trigger) {
     const form = {
@@ -61,17 +74,19 @@ export function createPacketForm(env) {
         oninput: e => { edit(); pk.days = e.target.value ? null : pk.days ?? 7; drawDays(); update(); } }),
       hint: h('p', { class: 'hint' }), notice: h('div', { 'aria-live': 'polite' }), result: h('div', {}),
       confirm: h('dl', { class: 'facts sum' }), status: h('div', { 'aria-live': 'polite' }),
-      issue: h('button', { class: 'btn', type: 'button', onclick: issue }, '发出红包'), list: h('ul', { class: 'glist' }), viewing: h('div', {}),
+      issue: h('button', { class: 'btn', type: 'button', onclick: issue }, '发出红包'), cancel: h('button', { class: 'btn quiet', type: 'button', onclick: () => dialog.cancel() }, '取消'),
+      list: h('ul', { class: 'glist' }), viewing: h('div', {}),
     };
     form.picker = createPicker({ label: 'Agent', onPick: item => { edit(); choose(item.key); } });
     form.total.value = '';
     form.slider.disabled = true;
     pk = { m, form, tab: 'new', sources: null, sourcesProblem: null, agent: null, estimate: null, estimateSeq: 0, edited: false, shares: 1, customShares: false, days: 7,
-      busy: false, entry: null, made: null, viewing: null, copy: null, problem: null, list: null, listProblem: null, revoking: new Set(), revokeErrors: new Map(),
-      writingOff: new Set(), writeOffErrors: new Map(), issuing: null };
+      busy: false, entry: null, made: null, viewing: null, copy: null, problem: null, list: null, listProblem: null, revoking: new Set(),
+      writingOff: new Set(), issuing: null };
     dialog.heading.textContent = env.multi ? `发红包 · ${m.name}` : '发红包';
     fill(dialog.body, h('div', { class: 'stack' }, form.tabs, form.newPane, form.sentPane));
-    fill(dialog.foot, form.confirm, form.status, h('div', { class: 'actions' }, form.issue));
+    // 底栏：左「取消」，右「发出红包」（对齐后的合计写在按钮上）。
+    fill(dialog.foot, form.confirm, form.status, h('div', { class: 'actions' }, form.cancel, h('span', { class: 'spacer' }), form.issue));
     fill(form.newPane, h('div', { class: 'stack scope-form' },
       h('div', { class: 'form-sec' }, h('h4', { class: 'sub-head' }, '选择 Agent'), form.picker.node, form.hint),
       h('div', { class: 'form-sec' }, h('h4', { class: 'sub-head' }, '份数'), form.shares, form.customShares),
@@ -221,8 +236,12 @@ export function createPacketForm(env) {
       h('div', { class: 'actions' }, entry.pending.state === 'pending' ? h('button', { class: 'btn quiet small', type: 'button', disabled: entry.busy, onclick: () => writes.lookup(entry.pending.requestId) }, '查回')
         : h('button', { class: 'btn quiet small', type: 'button', onclick: release }, '已核对，开始新签发')))
       : show && d.problem && pk.agent ? h('p', { class: 'hint' }, d.problem) : null);
-    form.issue.hidden = !show;
+    form.issue.hidden = form.cancel.hidden = !show;
     form.issue.disabled = lock || Boolean(d.problem);
+    // 结果待确认时已没有可取消的草稿，退出改称「关闭」。
+    form.cancel.textContent = entry ? '关闭' : '取消';
+    form.cancel.disabled = busy();
+    dialogs.sync();
     form.issue.textContent = pk.busy ? '正在签发…' : pk.entry ? '结果待确认' : d.adjusted ? `按 ${usd(d.actualTotalMicroUsd)} 发出` : '发出红包';
     drawResult();
   }
@@ -283,11 +302,38 @@ export function createPacketForm(env) {
   }
 
   // ---- 已发记录 ----
+  // 每次读一个这台签发机上递增的代次：比已落下的那次更早发出的读晚到了（旧快照）就丢掉。读失败的留着这一页上次读成的列表、写明读失败。
+  // 读成了的了结在它发出之前就等着核对的红包：提示按读到的这一行改写（收回看还没收回完，核销按原来那一轮还在不在待核算），解开它的收回与核销。
+  // 读到能再收回、再核销不等于原来那次成了：确认了的提示才拿掉。
   async function readList(mine) {
-    try { mine.list = (await ask(mine.m, 'packets.list')).packets; mine.listProblem = null; } catch (e) { mine.listProblem = `读不到发过的红包：${e.message}`; }
-    // 列表确认已收回完的（收回的回执可能丢了）：那一行的收回失败提示作废。
-    for (const packet of mine.list ?? []) if (packet.status === 'revoked') mine.revokeErrors.delete(packet.packetId);
-    if (pk === mine) drawList();
+    const holder = holderOf(mine.m), gen = ++holder.gen;
+    holder.reading.add(gen);
+    let list = null, problem = null;
+    try { list = (await ask(mine.m, 'packets.list')).packets; } catch (e) { problem = `读不到发过的红包：${e.message}`; }
+    holder.reading.delete(gen);
+    // 已关掉的那次弹层的读晚到：只算读完了，不推进代次、不了结核对，留给此刻开着的弹层自己的读。
+    if (pk !== mine) { if (pk?.m.id === mine.m.id) drawList(); return; }
+    if (gen >= holder.shown) {
+      holder.shown = gen;
+      if (problem) mine.listProblem = problem;
+      else {
+        Object.assign(mine, { list, listProblem: null });
+        for (const [id, check] of holder.checks) {
+          if (gen < check.need) continue;
+          holder.checks.delete(id);
+          if (check.kind === 'revoke') holder.revokeErrors.set(id, `${checkHead(check)}；重读的列表显示这个红包还没收回完，确认不了那次做到了哪：可再点「收回」，按红包号只接着收没收回的`);
+          else holder.writeOffErrors.set(id, { round: check.round, text: `${checkHead(check)}；重读的列表里这一轮仍待核算，可再核销这一轮` });
+        }
+        // 列表确认已收回完的（收回的回执可能丢了）：那一行的收回提示作废。
+        for (const packet of list) if (packet.status === 'revoked') holder.revokeErrors.delete(packet.packetId);
+        // 列表确认原来那一轮已不待核算（核销的回执可能丢了）：核销提示同样作废；别的轮次还待核算不算数。
+        for (const packet of list) {
+          const failed = holder.writeOffErrors.get(packet.packetId);
+          if (failed && !(packet.unresolved ?? []).some(round => sameRound(round, failed.round))) holder.writeOffErrors.delete(packet.packetId);
+        }
+      }
+    }
+    if (pk?.m.id === mine.m.id) drawList();
   }
   function view(packet, copy) {
     env.closeMenu();
@@ -296,48 +342,94 @@ export function createPacketForm(env) {
     drawList();
     if (copy) copyCode(packet);
   }
+  // 收回与核销的失败分三种说：明确拒绝（effects: none，什么也没做）、只做了一部分（effects: some，正本说清了做到哪）、
+  // 结果不明（超时、没回应）——不明的不说成没成，先看收回或核销后重读的列表此刻的状态，再决定要不要再点。
+  // 收回按红包号（packetId）幂等，再点只会接着收同一个红包没收回的那几份。同一个红包同一时间只有一个收回或核销在途。
+  const failure = (e, { refused, partial }) => (e.refused ? `${refused}：${e.message}` : `${partial}：${e.message}`);
+  const unknown = e => !e.refused && e.effects !== 'some';
+  // 结果不明的收回、核销：这个红包锁到随后发出的一次列表读成功落下；菜单重画、更早发出的读晚到都不解锁，读失败的留着待确认提示与只读的「核对结果」（只重读列表）。
+  // 别的红包不受影响。
+  const writable = (mine, id) => !mine.revoking.has(id) && !mine.writingOff.has(id) && !holderOf(mine.m).checks.has(id);
+  const checkHead = check => (check.kind === 'revoke' ? `收回结果待确认：没有收到明确答复，可能已经收回（${check.message}）` : `核销结果待确认：没有收到明确答复，可能已经记下（${check.message}）`);
+  function checkText(holder, check) {
+    const what = check.kind === 'revoke' ? '收回' : '核销或收回';
+    return `${checkHead(check)}；${[...holder.reading].some(gen => gen >= check.need) ? `正在重读列表核对，读到之前不能再${what}`
+      : `列表还没读到，读到之前不能再${what}：点「核对结果」重读`}`;
+  }
+  function settleWrite(mine, packet, check) {
+    const holder = holderOf(mine.m);
+    if (check) {
+      // 待确认的那一行只要红包号和名字：不留分享码、领取明细与用量。
+      holder.checks.set(packet.packetId, { ...check, need: holder.gen + 1, packet: { packetId: packet.packetId, agentName: packet.agentName } });
+    }
+    readList(mine);
+    if (pk === mine) drawList();
+  }
   async function revoke(packet) {
     const mine = pk;
     env.closeMenu();
+    if (!writable(mine, packet.packetId)) return;
     mine.revoking.add(packet.packetId);
     drawList();
-    try { await ask(mine.m, 'packets.revoke', { packet: packet.packetId }, undefined, 30_000); mine.revokeErrors.delete(packet.packetId); }
-    catch (e) { mine.revokeErrors.set(packet.packetId, `没有收回完：${e.message}`); }
+    const holder = holderOf(mine.m);
+    let check = null;
+    try { await ask(mine.m, 'packets.revoke', { packet: packet.packetId }, undefined, 30_000); holder.revokeErrors.delete(packet.packetId); }
+    catch (e) {
+      if (unknown(e)) check = { kind: 'revoke', message: e.message };
+      else holder.revokeErrors.set(packet.packetId, failure(e, { refused: '没有收回', partial: '收回未完成' }));
+    }
     mine.revoking.delete(packet.packetId);
-    readList(mine);
+    settleWrite(mine, packet, check);
   }
-  async function writeOff(round) {
+  async function writeOff(packet, round) {
     const mine = pk;
     env.closeMenu();
+    if (!writable(mine, round.packetId)) return;
     mine.writingOff.add(round.packetId);
     drawList();
+    const holder = holderOf(mine.m);
+    let check = null;
     try {
       await ask(mine.m, 'packets.writeOff', { grant: round.grantId, providerId: round.providerId, executionId: round.executionId }, undefined, 30_000);
-      mine.writeOffErrors.delete(round.packetId);
-    } catch (e) { mine.writeOffErrors.set(round.packetId, `核销没落账：${e.message}`); }
+      holder.writeOffErrors.delete(round.packetId);
+    } catch (e) {
+      if (unknown(e)) check = { kind: 'writeOff', round: roundKey(round), message: e.message };
+      else holder.writeOffErrors.set(round.packetId, { round: roundKey(round), text: failure(e, { refused: '没有核销', partial: '核销已记下、还没落账' }) });
+    }
     mine.writingOff.delete(round.packetId);
-    readList(mine);
+    settleWrite(mine, packet, check);
   }
   function packetRow(packet) {
+    const holder = holderOf(pk.m), check = holder.checks.get(packet.packetId), checking = Boolean(check);
     const busy = pk.revoking.has(packet.packetId) || pk.writingOff.has(packet.packetId), claimed = packet.shares - packet.remainingShares;
-    const failed = pk.revokeErrors.get(packet.packetId) ?? pk.writeOffErrors.get(packet.packetId), rounds = packet.unresolved ?? [];
-    const menu = [...rounds.map(round => ({ label: '人工核销（按 $0 解除待核算）',
-      note: `${formatTime(round.updatedAt)} · 授权 ${round.grantId.slice(0, 8)} · 轮次 ${round.executionId.slice(0, 8)}`, run: () => writeOff(round) })),
-    ...packet.status === 'active' ? [{ label: '复制分享码', run: () => view(packet, true) }, { label: '查看分享码与二维码', run: () => view(packet, false) }] : [],
-    ...packet.status === 'revoked' ? [] : [packet.status === 'revoking'
+    const failed = check ? checkText(holder, check) : holder.revokeErrors.get(packet.packetId) ?? holder.writeOffErrors.get(packet.packetId)?.text, rounds = packet.unresolved ?? [];
+    const mine = pk;
+    const menu = [...checking ? [{ label: '核对结果', note: '只重读列表，不再收回或核销', run: () => { env.closeMenu(); readList(mine); drawList(); } }] : [],
+    ...checking ? [] : rounds.map(round => ({ label: '人工核销（按 $0 解除待核算）',
+      note: `${formatTime(round.updatedAt)} · 授权 ${round.grantId.slice(0, 8)} · 轮次 ${round.executionId.slice(0, 8)}`, run: () => writeOff(packet, round) })),
+    // 等核对的红包留着的只是不带分享码的展示信息：没有分享码就不给复制、查看。
+    ...packet.status === 'active' && packet.code ? [{ label: '复制分享码', run: () => view(packet, true) }, { label: '查看分享码与二维码', run: () => view(packet, false) }] : [],
+    ...packet.status === 'revoked' || checking ? [] : [packet.status === 'revoking'
       ? { label: '继续收回', note: '还有已领的没收回完', danger: true, run: () => revoke(packet) }
       : { label: '收回', note: '已领的也一并停用', danger: true, run: () => revoke(packet) }]];
     return env.shareRow({ key: `pk:${packet.packetId}`, name: packet.agentName, busy,
       sub: failed ?? `每份 ${usd(packet.perShareMicroUsd)} × ${packet.shares} · 已领 ${claimed} 份 · ${formatTime(packet.expiresAt)} 过期${rounds.length ? ` · ${rounds.length} 轮待核算` : ''}`,
       subKind: failed ? 'error' : null,
-      badge: busy ? [pk.writingOff.has(packet.packetId) ? '核销中' : '收回中', 'busy'] : rounds.length ? ['待核算', 'conflict'] : PACKET_STATUS[packet.status] ?? PACKET_STATUS.expired,
+      badge: busy ? [pk.writingOff.has(packet.packetId) ? '核销中' : '收回中', 'busy'] : checking ? ['结果待确认', 'busy'] : rounds.length ? ['待核算', 'conflict']
+        : PACKET_STATUS[packet.status] ?? PACKET_STATUS.expired,
       menu: menu.length ? menu : null });
   }
   function drawList() {
     if (!pk) return;
-    fill(pk.form.list, pk.listProblem ? h('li', { class: 'error g-empty' }, pk.listProblem) : pk.list === null ? h('li', { class: 'empty g-empty' }, '正在读取…')
-      : pk.list.length ? pk.list.map(packetRow) : h('li', { class: 'empty g-empty' }, '还没有发过红包'));
+    dialogs.sync();
+    // 读不到列表时，留着这一页上次读成的列表（别的红包照常能操作），写明读失败；关过弹层再开、还没读成过的，等核对的红包按留着的展示信息列出。
+    const base = pk.list ?? [], { checks } = holderOf(pk.m);
+    const kept = [...checks].filter(([id]) => !base.some(packet => packet.packetId === id)).map(([, check]) => check.packet), rows = [...base, ...kept];
+    fill(pk.form.list, pk.listProblem ? [h('li', { class: 'error g-empty' }, pk.listProblem), ...rows.map(packetRow)]
+      : pk.list === null ? [h('li', { class: 'empty g-empty' }, '正在读取…'), ...kept.map(packetRow)]
+        : rows.length ? rows.map(packetRow) : h('li', { class: 'empty g-empty' }, '还没有发过红包'));
   }
+
 
   return {
     dialog, open,

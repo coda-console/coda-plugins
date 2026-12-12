@@ -239,7 +239,7 @@ test('answers that arrive after the detail was closed or switched to another fri
   await flush();
   const detail = detailOf(page);
   // 第一位好友的读取还没回来就关掉，打开第二位。
-  buttonIn(page, detail, '完成').fire('click');
+  buttonIn(page, detail, '关闭').fire('click');
   tileOf(page, OTHER).fire('click');
   await flush();
   second.resolve({ targets: [theirs] });
@@ -256,7 +256,7 @@ test('a refresh that fails after the detail was closed and reopened writes no fa
   const { page, log } = await open(t, { ...borrowed([{ ...SHARED, quota: quotaOf({ windows: [{ label: '5 小时', remainingFraction: 0.5 }] }) }]), 'borrowed.refresh': () => late.promise });
   const first = await openFriend(page, FRIEND);
   assert.equal(sentOf(log, 'borrowed.refresh').length, 1, 'the on-open refresh is the one in flight');
-  buttonIn(page, first, '完成').fire('click');
+  buttonIn(page, first, '关闭').fire('click');
   const again = await openFriend(page, FRIEND);
   late.reject(new Error('好友桥不可用'));
   await flush();
@@ -305,7 +305,7 @@ test('the first refresh finishing after the detail was closed and reopened on th
   const { page, log } = await open(t, { 'borrowed.list': () => ({ targets: [target] }), 'borrowed.refresh': async () => { await wait.promise; return { targets: [target] }; } });
   const first = await openFriend(page, FRIEND);
   assert.equal(sentOf(log, 'borrowed.refresh').length, 1);
-  buttonIn(page, first, '完成').fire('click');
+  buttonIn(page, first, '关闭').fire('click');
   const again = await openFriend(page, FRIEND);
   assert.ok(borrowRows(page, again)[0].textContent.includes('正在读取') || borrowRows(page, again)[0].textContent.includes('尚未读取'));
   target = { ...SHARED, quota: quotaOf({ windows: [{ label: '5 小时', remainingFraction: 0.64 }] }) };

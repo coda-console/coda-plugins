@@ -206,7 +206,8 @@ const utc = ms => new Date(ms).toISOString();
  */
 export function createShareForm(env) {
   const { ask, coda, members, writes, dialogs } = env;
-  const dialog = dialogs.make({ title: '授予', close: '取消', foot: true, cancel: () => close(), onClose: () => { f = null; env.onClose(); } });
+  // 提交在途（首发，或结果不明的这笔正在后台重试、查回）：标题栏关闭、遮罩、Escape、底栏取消与别的弹层顶替都不收这张表单。
+  const dialog = dialogs.make({ title: '授予', close: '关闭', foot: true, busy: () => Boolean(f && (f.busy || f.entry?.busy)), onClose: () => { f = null; env.onClose(); } });
   let f = null;
   const memberById = id => members.find(m => m.id === id);
   const nameOf = id => memberById(id)?.name ?? (id ? String(id).slice(0, 8) : '本机');
@@ -242,7 +243,9 @@ export function createShareForm(env) {
     return `正在读取 ${name} 的远程执行授权表，确认它完好才能经它授出`;
   }
 
+  // 有写在途（含结果不明的这笔在后台重试、查回）时不换掉此刻的表单：在途的草稿与它的结果原样留着，给回 null。
   function open({ mode = 'grant', friend = null, type = null, resource = null, row = null, notice = null, trigger }) {
+    if (dialog.busy()) return null;
     f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
       dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, problems: [] }, catalogGen: 0, problem: null, notice,
       entry: null, busy: false, held: null };
@@ -250,9 +253,11 @@ export function createShareForm(env) {
     f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec'], onPick: item => { f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
     if (type) f.picker.setType(type);
     f.parts = { who: h('section', { class: 'form-sec' }), res: h('section', { class: 'form-sec' }), cfg: h('section', { class: 'form-sec' }), notice: h('div', { 'aria-live': 'polite' }),
-      summary: h('dl', { class: 'facts sum' }), status: h('div', { 'aria-live': 'polite' }), submit: h('button', { class: 'btn', type: 'button', onclick: submit }) };
+      summary: h('dl', { class: 'facts sum' }), status: h('div', { 'aria-live': 'polite' }), submit: h('button', { class: 'btn', type: 'button', onclick: submit }),
+      cancel: h('button', { class: 'btn quiet', type: 'button', onclick: () => dialog.cancel() }, '取消') };
     fill(dialog.body, h('div', { class: 'stack' }, f.parts.who, f.parts.res, f.parts.cfg, f.parts.notice));
-    fill(dialog.foot, f.parts.summary, f.parts.status, h('div', { class: 'actions' }, f.parts.submit));
+    // 底栏：左「取消」，右具体的主动作（授权只读 / 借出 / 授予 / 保存范围 / 保存）。
+    fill(dialog.foot, f.parts.summary, f.parts.status, h('div', { class: 'actions' }, f.parts.cancel, h('span', { class: 'spacer' }), f.parts.submit));
     dialogs.show(dialog, { over: true, trigger });
     build();
     if (mode === 'grant') load();
@@ -489,6 +494,10 @@ export function createShareForm(env) {
     const label = { session: '授权只读', agent: '借出', exec: '授予' }[d.type ?? (f.mode === 'grant' ? f.resource : f.row)?.type] ?? '授予';
     f.parts.submit.disabled = frozen || Boolean(d.problem);
     f.parts.submit.textContent = f.busy ? '正在提交…' : f.mode === 'restrict' ? '保存范围' : f.mode === 'rename' ? '保存' : label;
+    // 结果待确认时已没有可取消的草稿，退出改称「关闭」（这笔写照旧留在写管线里，在资源行上可查回）。
+    f.parts.cancel.textContent = f.entry ? '关闭' : '取消';
+    f.parts.cancel.disabled = dialog.busy();
+    dialogs.sync();
     fill(f.parts.notice, f.notice ? h('p', { class: 'hint' }, f.notice) : null,
       f.problem ? h('div', { class: f.problem.platform ? 'note-box platform' : 'warn-box', role: 'alert' }, h('div', {}, f.problem.text),
         f.problem.detail && f.problem.detail !== f.problem.text ? h('div', { class: 'detail selectable' }, f.problem.detail) : null) : null);
@@ -522,7 +531,7 @@ export function createShareForm(env) {
     drawWho(); drawResource(); drawConfig();
     update();
   }
-  function close() { if (f && !f.busy) dialogs.close(dialog); }
+  function close() { if (f && !dialog.busy()) dialogs.close(dialog); }
 
   return {
     dialog, open,

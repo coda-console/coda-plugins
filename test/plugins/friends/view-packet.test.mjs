@@ -37,11 +37,12 @@ async function open(t, { args, machines = [A], answers = {}, offline = [], autho
       log.sent.push({ msg, machine: options.machine });
       setImmediate(async () => {
         let reply;
-        try { reply = { ok: true, value: await replies[msg.type](msg) }; } catch (e) { reply = { ok: false, error: e.message, effects: e.effects }; }
+        try { reply = { ok: true, value: await replies[msg.type](msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, effects: e.effects }; }
         holder.page.reply({ type: 'reply', rid: msg.rid, ...reply }, { id: options.machine });
       });
     },
     watch(kind, cb) {
+      log.watch = cb;
       for (const m of machines) cb({ type: 'ADDED', entry: { owner: m.id, spec: { author: authors[m.id] ?? ME }, status: { friends: [] } } });
       return Promise.resolve({ dispose() {} });
     },
@@ -365,7 +366,7 @@ test('a revoke that did not finish keeps its reason on the row across the list r
   item('收回').fire('click');
   await flush();
   assert.equal(sentOf(log, 'packets.list').length, 2, '收回后重读了列表');
-  assert.ok(dialog.textContent.includes('没有收回完：还有 1 份已领的没收回'), '重读列表不刷掉失败原因');
+  assert.ok(dialog.textContent.includes('收回未完成：还有 1 份已领的没收回'), '重读列表不刷掉失败原因');
   assert.ok(dialog.textContent.includes('收回未完成'));
   kebab().fire('click');
   assert.ok(item('继续收回'), '收回中的红包可以接着收');
@@ -397,14 +398,14 @@ test('a packet with pending-audit rounds says so and offers a manual write-off p
   item('人工核销（按 $0 解除待核算）').fire('click');
   await flush();
   assert.deepEqual(sentOf(log, 'packets.writeOff').map(s => [s.msg.grant, s.msg.providerId, s.msg.executionId]), [['g7', 'rt', 'e7']]);
-  assert.ok(dialog.textContent.includes('核销没落账：Core 暂时不在'), '没落账的原因留在这一行');
+  assert.ok(dialog.textContent.includes('核销已记下、还没落账：Core 暂时不在'), '没落账的原因留在这一行');
   fail = false;
   kebab().fire('click');
   item('人工核销（按 $0 解除待核算）').fire('click');
   await flush();
   assert.equal(sentOf(log, 'packets.list').length, 3, '每次核销后都重读列表');
   assert.ok(!dialog.textContent.includes('待核算'), '核销后不再提示待核算');
-  assert.ok(!dialog.textContent.includes('核销没落账'));
+  assert.ok(!dialog.textContent.includes('核销已记下'));
   assert.ok(dialog.textContent.includes('已领完'));
 });
 
@@ -447,7 +448,7 @@ test('when the list confirms a packet revoked, the row drops the stale revoke fa
   page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('收回'), dialog)[0].fire('click');
   await flush();
   assert.ok(dialog.textContent.includes('已收回'));
-  assert.ok(!dialog.textContent.includes('没有收回完'), '确认已收回后不再挂着失败提示');
+  assert.ok(!dialog.textContent.includes('收回结果待确认'), '确认已收回后不再挂着待确认提示');
 });
 
 test('a queued packet never opens over the add-friend dialog that replaced a failed claim; it waits for that dialog to close', async t => {
@@ -501,7 +502,7 @@ test('after a first claim submitted from one identity fails back to ready, the o
   await flush();
   buttonIn(page, dialog, '领取').fire('click');
   await flush();
-  assert.ok(dialog.textContent.includes('没有领到'));
+  assert.ok(dialog.textContent.includes('领取结果待核对') && !dialog.textContent.includes('没有领到'), '没有答复不说成没领到');
   assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true, false], '另一个身份的那台锁住');
   assert.ok(dialog.textContent.includes('不能换身份再领'));
   radiosIn(page, dialog)[1].fire('change');
@@ -529,7 +530,7 @@ test('a claim submitted from identity A whose receipt was lost stays locked to A
   await flush();
   buttonIn(page, dialog, '领取').fire('click');
   await flush();
-  assert.ok(dialog.textContent.includes('没有领到'));
+  assert.ok(dialog.textContent.includes('领取结果待核对'));
   buttonIn(page, dialog, '关闭').fire('click');
   await flush();
   assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'cancelled' }]);
@@ -1145,7 +1146,7 @@ test('an issue with no answer, closed and opened again, comes back locked on its
   timers.fire(60_000);
   await flush();
   const [first] = sentOf(log, 'packets.issue');
-  buttonIn(page, dialog, '完成').fire('click');
+  buttonIn(page, dialog, '关闭').fire('click');
   assert.equal(dialog.hidden, true);
   page.button('发红包').fire('click');
   await flush();
@@ -1176,7 +1177,7 @@ test('reopened on an open issue, a 查回 that finds it shows the issued packet 
   await issue();
   timers.fire(60_000);
   await flush();
-  buttonIn(page, dialog, '完成').fire('click');
+  buttonIn(page, dialog, '关闭').fire('click');
   page.button('发红包').fire('click');
   await flush();
   buttonIn(page, dialog, '查回').fire('click');
@@ -1234,11 +1235,421 @@ test('reopened on an unanswered issue while the source list cannot be read, the 
   await issue();
   timers.fire(60_000);
   await flush();
-  buttonIn(page, dialog, '完成').fire('click');
+  buttonIn(page, dialog, '关闭').fire('click');
   sourcesDown = true;
   page.button('发红包').fire('click');
   await flush();
   const foot = page.all(n => cls(n) === 'dlg-foot', dialog)[0].textContent;
   assert.ok(foot.includes('Agent · 小王的 Claude') && foot.includes('Studio（转发借自 小王）'), foot);
   assert.ok(!foot.includes('—'));
+});
+
+// ---- 统一填单收口：底栏左取消右主动作、在途锁住所有关闭路径、拒绝与结果不明分开说 ----
+const footActions = (page, dialog) => page.all(n => cls(n) === 'dlg-foot', dialog)[0].children.at(-1);
+const shownButtons = (page, node) => page.all(n => n.tag === 'button' && !n.hidden, node).map(n => n.textContent);
+const headClose = (page, dialog) => page.all(n => n.tag === 'button', page.all(n => cls(n) === 'dlg-head', dialog)[0])[0];
+const tryEveryClose = (page, dialog) => {
+  headClose(page, dialog).fire('click');
+  dialog.fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  const cancel = buttonIn(page, footActions(page, dialog), '取消');
+  cancel?.fire('click');
+};
+
+test('the claim footer has 取消 on the left and 领取 on the right; while claiming, the header 关闭, the backdrop, Escape and 取消 all keep it, a second click claims nothing more, and the result is left by 关闭', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } }, answers: { 'packets.claim': () => gate.promise } });
+  const dialog = claimDialog(page);
+  assert.deepEqual(shownButtons(page, footActions(page, dialog)), ['取消', '领取']);
+  assert.equal(headClose(page, dialog).textContent, '关闭');
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.deepEqual(shownButtons(page, footActions(page, dialog)), ['取消', '正在领取…']);
+  assert.equal(headClose(page, dialog).disabled, true, 'the header close is disabled while claiming');
+  tryEveryClose(page, dialog);
+  buttonIn(page, dialog, '正在领取…').fire('click');
+  await flush();
+  assert.equal(dialog.hidden, false, 'nothing closes it while the claim is in flight');
+  assert.deepEqual(log.completed, [], 'and nothing reports cancelled');
+  assert.equal(sentOf(log, 'packets.claim').length, 1);
+  gate.resolve({ packetId: 'p1', grant: 'g1', created: true, status: 'active' });
+  await flush();
+  assert.deepEqual(shownButtons(page, footActions(page, dialog)), ['关闭'], 'the result page is left by 关闭');
+  assert.equal(headClose(page, dialog).disabled, false);
+  assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
+});
+
+test('a claim the issuer refuses says 没有领到 with the reason; one with no answer says the result is to be checked and is never told as 没有领到', async t => {
+  let answer = () => { throw refused('这个红包已经领完了'); };
+  const { page } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } }, answers: { 'packets.claim': () => answer() } });
+  const dialog = claimDialog(page);
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('没有领到：这个红包已经领完了') && !dialog.textContent.includes('待核对'));
+  answer = () => { throw new Error('模块没有回应'); };
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  const text = dialog.textContent;
+  assert.ok(text.includes('领取结果待核对：没有收到发放方的明确答复（模块没有回应），可能已经领到') && text.includes('不会多领一份'), text);
+  assert.ok(!text.includes('没有领到'));
+});
+
+test('the new-packet footer has 取消 on the left and 发出红包 on the right; while issuing nothing closes the dialog and no second packet goes out; the delivered result is left by 关闭', async t => {
+  const gate = deferred();
+  const { page, log, dialog, choose, issue } = await packetForm(t, { 'packets.issue': msg => gate.promise.then(() => ({ packetId: 'p2', agentName: 'Claude', perShareMicroUsd: msg.perShareMicroUsd, shares: msg.shares,
+    remainingShares: msg.shares, status: 'active', expiresAt: Date.now() + msg.days * 86_400_000, code: 'coda-packet-v1:issued.sig' })) });
+  choose(`native:${AGENT}`);
+  await flush();
+  assert.deepEqual(shownButtons(page, footActions(page, dialog)), ['取消', '发出红包']);
+  assert.equal(headClose(page, dialog).textContent, '关闭', 'no longer 完成');
+  await issue();
+  assert.deepEqual(shownButtons(page, footActions(page, dialog)), ['取消', '正在签发…']);
+  assert.equal(headClose(page, dialog).disabled, true);
+  assert.equal(buttonIn(page, footActions(page, dialog), '取消').disabled, true);
+  tryEveryClose(page, dialog);
+  await issue();
+  assert.equal(dialog.hidden, false, 'nothing closes it while issuing');
+  assert.equal(sentOf(log, 'packets.issue').length, 1, 'no second packet');
+  gate.resolve();
+  await flush();
+  assert.ok(dialog.textContent.includes('已发出'));
+  assert.deepEqual(shownButtons(page, footActions(page, dialog)), [], 'the result has no form footer');
+  headClose(page, dialog).fire('click');
+  assert.equal(dialog.hidden, true);
+});
+
+test('a revoke in flight keeps the dialog open and is not sent twice; a refused revoke says 没有收回, one with no answer asks to check the reread list and is never told as not revoked', async t => {
+  const packet = { packetId: 'p9', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 2, remainingShares: 1, status: 'active', expiresAt: Date.now() + 86_400_000 };
+  const gate = deferred();
+  let answer = () => gate.promise;
+  const { page, log } = await open(t, { answers: { 'packets.list': () => ({ packets: [packet] }), 'packets.revoke': () => answer() } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  const kebab = () => page.all(n => n.tag === 'button' && cls(n) === 'kebab', dialog)[0];
+  const revoke = () => { kebab().fire('click'); page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('收回'), dialog)[0]?.fire('click'); };
+  revoke();
+  await flush();
+  assert.equal(headClose(page, dialog).disabled, true);
+  tryEveryClose(page, dialog);
+  revoke();
+  await flush();
+  assert.equal(dialog.hidden, false, 'nothing closes it while revoking');
+  assert.equal(sentOf(log, 'packets.revoke').length, 1, 'one revoke in flight per packet');
+  gate.reject(refused('Core 不在'));
+  await flush();
+  assert.ok(dialog.textContent.includes('没有收回：Core 不在'));
+  assert.equal(headClose(page, dialog).disabled, false);
+  answer = () => { throw new Error('模块没有回应'); };
+  revoke();
+  await flush();
+  const text = dialog.textContent;
+  assert.ok(text.includes('收回结果待确认：没有收到明确答复，可能已经收回') && text.includes('模块没有回应'), text);
+  assert.ok(!text.includes('没有收回：'), 'never told as not revoked');
+  assert.deepEqual(sentOf(log, 'packets.revoke').map(s => s.msg.packet), ['p9', 'p9'], 'the same packet id every time');
+});
+
+test('a write-off with no answer is to be checked, not 没落账; it is dropped once the reread list has no pending round left', async t => {
+  const round = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e7', updatedAt: Date.now() - 60_000 };
+  const packet = { packetId: 'p7', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 1, remainingShares: 0, status: 'exhausted', expiresAt: Date.now() + 86_400_000, unresolved: [round] };
+  const { page } = await open(t, { answers: { 'packets.list': () => ({ packets: [packet] }), 'packets.writeOff': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page);
+  const writeOff = () => { page.all(n => n.tag === 'button' && cls(n) === 'kebab', dialog)[0].fire('click'); page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('人工核销'), dialog)[0].fire('click'); };
+  writeOff();
+  await flush();
+  assert.ok(dialog.textContent.includes('核销结果待确认：没有收到明确答复，可能已经记下'));
+  packet.unresolved = [];
+  page.all(n => n.tag === 'button' && n.attrs.role === 'tab' && n.textContent === '已发记录', dialog)[0].fire('click');
+  await flush();
+  assert.ok(!dialog.textContent.includes('核销结果待确认'), 'the list says the round is settled');
+});
+
+// ---- 定向复现：收回、核销未决的锁与有效回读；领取未决后同身份重试被拒 ----
+const menuItems = (page, dialog) => page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem', dialog);
+// 看完菜单就按 Escape 收起（只收菜单，不收弹层），下次点行尾按钮是重新打开。
+const shutMenu = page => items => { page.dispatch('keydown', { key: 'Escape' }); return items; };
+test('a revoke with no answer locks that packet until a list read issued after it lands: a menu redraw or a late older snapshot does not unlock it, a failed reread keeps the note and a read-only 核对结果, and other packets stay usable', async t => {
+  const p9 = { packetId: 'p9', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 2, remainingShares: 1, status: 'active', expiresAt: Date.now() + 86_400_000 };
+  const p8 = { ...p9, packetId: 'p8', agentName: 'Codex' };
+  const reads = [];
+  let gated = false;
+  const { page, log } = await open(t, { answers: {
+    'packets.list': () => { if (!gated) return { packets: [p9, p8] }; const one = deferred(); reads.push(one); return one.promise; },
+    'packets.revoke': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), shut = shutMenu(page);
+  const rowOf = name => page.all(n => n.tag === 'li' && cls(n).startsWith('g-row') && n.textContent.includes(name), dialog)[0];
+  const itemsOf = name => { page.all(n => n.tag === 'button' && cls(n) === 'kebab', rowOf(name))[0].fire('click'); return shut(menuItems(page, dialog).map(n => n.textContent)); };
+  const pick = (name, label) => { page.all(n => n.tag === 'button' && cls(n) === 'kebab', rowOf(name))[0].fire('click'); menuItems(page, dialog).find(n => n.textContent.startsWith(label))?.fire('click'); };
+  gated = true;
+  page.all(n => n.tag === 'button' && n.attrs.role === 'tab' && n.textContent === '已发记录', dialog)[0].fire('click');
+  await flush();
+  pick('Claude', '收回');
+  await flush();
+  assert.equal(reads.length, 2, 'the older read and the read-back are both pending');
+  assert.ok(dialog.textContent.includes('收回结果待确认'));
+  assert.ok(!itemsOf('Claude').some(label => label.startsWith('收回')), 'locked: no 收回 on a menu redraw');
+  reads[0].resolve({ packets: [p9, p8] });
+  await flush();
+  assert.ok(!itemsOf('Claude').some(label => label.startsWith('收回')), 'a late older snapshot does not unlock it');
+  pick('Claude', '收回');
+  await flush();
+  assert.equal(sentOf(log, 'packets.revoke').length, 1, 'nothing sent again while locked');
+  assert.ok(itemsOf('Codex').some(label => label.startsWith('收回')), 'the other packet is not locked');
+  reads[1].reject(new Error('读超时'));
+  await flush();
+  assert.ok(dialog.textContent.includes('读不到发过的红包：读超时') && dialog.textContent.includes('收回结果待确认'), 'a failed reread keeps the note');
+  assert.ok(itemsOf('Claude').some(label => label.startsWith('核对结果')) && !itemsOf('Claude').some(label => label.startsWith('收回')), 'and a read-only check');
+  gated = false;
+  pick('Claude', '核对结果');
+  await flush();
+  assert.equal(sentOf(log, 'packets.revoke').length, 1, 'checking writes nothing');
+  assert.ok(itemsOf('Claude').some(label => label.startsWith('收回')), 'a read-back that landed unlocks it');
+  pick('Claude', '收回');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.revoke').map(s => s.msg.packet), ['p9', 'p9'], 'and the retry is the same idempotent revoke');
+});
+
+test('a write-off with no answer locks its packet the same way until a later read lands', async t => {
+  const round = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e7', updatedAt: Date.now() - 60_000 };
+  const packet = { packetId: 'p7', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 1, remainingShares: 0, status: 'exhausted', expiresAt: Date.now() + 86_400_000, unresolved: [round] };
+  const reads = [];
+  let gated = false;
+  const { page, log } = await open(t, { answers: {
+    'packets.list': () => { if (!gated) return { packets: [packet] }; const one = deferred(); reads.push(one); return one.promise; },
+    'packets.writeOff': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), shut = shutMenu(page);
+  const items = () => { page.all(n => n.tag === 'button' && cls(n) === 'kebab', dialog)[0].fire('click'); return shut(menuItems(page, dialog).map(n => n.textContent)); };
+  gated = true;
+  page.all(n => n.tag === 'button' && cls(n) === 'kebab', dialog)[0].fire('click');
+  menuItems(page, dialog).find(n => n.textContent.startsWith('人工核销')).fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('核销结果待确认'));
+  assert.ok(!items().some(label => label.startsWith('人工核销') || label.startsWith('收回')), 'no write-off nor revoke until the read-back lands');
+  reads[0].resolve({ packets: [packet] });
+  await flush();
+  assert.ok(items().some(label => label.startsWith('人工核销')), 'unlocked by the read-back');
+  assert.equal(sentOf(log, 'packets.writeOff').length, 1);
+});
+
+test('after a first claim with no answer, a same-identity retry refused with effects none only says this retry was refused: the identity lock, 领取结果待核对 and the reason stay, never 没有领到', async t => {
+  let answer = () => { throw new Error('模块没有回应'); };
+  const { page, log } = await open(t, { machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+    answers: { 'packets.claim': () => answer() } });
+  const dialog = claimDialog(page);
+  radiosIn(page, dialog)[0].fire('change');
+  await flush();
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  answer = () => { throw refused('发放方暂时答不上'); };
+  buttonIn(page, dialog, '领取').fire('click');
+  await flush();
+  const text = dialog.textContent;
+  assert.ok(!text.includes('没有领到'), text);
+  assert.ok(text.includes('发放方暂时答不上') && text.includes('领取结果待核对'), text);
+  assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '仍锁在身份 A');
+  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a']);
+});
+
+// ---- 未决收回、核销：读失败留着上次的列表、关开同一页仍锁、有效回读后提示与操作一致、核销按原轮次 ----
+const sentPacket = (over = {}) => ({ packetId: 'p9', agentName: 'Claude', perShareMicroUsd: 500_000, shares: 2, remainingShares: 1, status: 'active', expiresAt: Date.now() + 86_400_000,
+  code: 'coda-packet-v1:p9.sig', ...over });
+function sentList(page, dialog) {
+  const shut = shutMenu(page);
+  const rowOf = name => page.all(n => n.tag === 'li' && cls(n).startsWith('g-row') && n.textContent.includes(name), dialog)[0];
+  const open = name => page.all(n => n.tag === 'button' && cls(n) === 'kebab', rowOf(name))[0].fire('click');
+  return {
+    rowOf,
+    items: name => { open(name); return shut(menuItems(page, dialog).map(n => n.textContent)); },
+    pick: (name, label) => { open(name); menuItems(page, dialog).find(n => n.textContent.startsWith(label)).fire('click'); },
+  };
+}
+
+test('a reread that fails after a revoke with no answer keeps the last list of that holder and says the read failed: only the pending packet is held, another packet can still be revoked', async t => {
+  let fail = false;
+  const { page, log } = await open(t, { answers: {
+    'packets.list': () => { if (fail) throw new Error('读超时'); return { packets: [sentPacket(), sentPacket({ packetId: 'p8', agentName: 'Codex', code: 'coda-packet-v1:p8.sig' })] }; },
+    'packets.revoke': msg => { if (msg.packet === 'p9') throw new Error('模块没有回应'); return {}; } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), list = sentList(page, dialog);
+  fail = true;
+  list.pick('Claude', '收回');
+  await flush();
+  assert.ok(dialog.textContent.includes('读不到发过的红包：读超时'), 'the failed read is said');
+  assert.ok(list.rowOf('Codex'), 'the last list of this holder stays');
+  assert.ok(list.rowOf('Claude').textContent.includes('收回结果待确认') && list.rowOf('Claude').textContent.includes('点「核对结果」重读'));
+  assert.deepEqual(list.items('Claude').filter(label => !label.includes('分享码')), ['核对结果只重读列表，不再收回或核销']);
+  assert.ok(list.items('Codex').some(label => label.startsWith('收回')), 'the other packet is not held');
+  list.pick('Codex', '收回');
+  await flush();
+  assert.deepEqual(sentOf(log, 'packets.revoke').map(s => s.msg.packet), ['p9', 'p8']);
+});
+
+test('closed and opened again on the same page, a packet whose revoke had no answer is still held on that holder until a read lands: a failed read keeps 核对结果 with no share code kept; another holder is not held; the read that lands lets it be revoked again', async t => {
+  let failA = false;
+  const { page, log } = await open(t, { machines: [A, B], answers: {
+    'packets.list': (msg, machine) => { if (machine === 'a' && failA) throw new Error('读超时'); return { packets: [sentPacket()] }; },
+    'packets.revoke': () => { throw new Error('模块没有回应'); } } });
+  const packetButton = index => page.all(n => n.tag === 'button' && n.textContent === '发红包')[index];
+  packetButton(0).fire('click');
+  await flush();
+  const dialog = packetsDialog(page), list = sentList(page, dialog);
+  failA = true;
+  list.pick('Claude', '收回');
+  await flush();
+  headClose(page, dialog).fire('click');
+  assert.equal(dialog.hidden, true);
+  packetButton(0).fire('click');
+  await flush();
+  assert.ok(dialog.textContent.includes('读不到发过的红包：读超时'));
+  const row = list.rowOf('Claude');
+  assert.ok(row.textContent.includes('收回结果待确认') && row.textContent.includes('模块没有回应'), 'the pending note is kept after reopening');
+  assert.deepEqual(list.items('Claude'), ['核对结果只重读列表，不再收回或核销'], 'only the read-only check; no share code was kept');
+  headClose(page, dialog).fire('click');
+  packetButton(1).fire('click');
+  await flush();
+  assert.ok(!dialog.textContent.includes('收回结果待确认'), 'the other holder is not mixed in');
+  assert.ok(list.items('Claude').some(label => label.startsWith('收回')));
+  headClose(page, dialog).fire('click');
+  failA = false;
+  packetButton(0).fire('click');
+  await flush();
+  const text = list.rowOf('Claude').textContent;
+  assert.ok(!text.includes('正在重读') && !text.includes('不能再收回') && text.includes('还没收回完'), text);
+  assert.ok(list.items('Claude').some(label => label.startsWith('收回')), 'the landed read lets it be revoked again');
+  assert.equal(sentOf(log, 'packets.revoke').length, 1);
+});
+
+test('after the reread lands the note and the actions agree: a revoke still not done is said so with no 正在重读 nor a ban, and nothing says it was revoked', async t => {
+  const { page } = await open(t, { answers: { 'packets.list': () => ({ packets: [sentPacket()] }), 'packets.revoke': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), list = sentList(page, dialog);
+  list.pick('Claude', '收回');
+  await flush();
+  const text = list.rowOf('Claude').textContent;
+  assert.ok(text.includes('收回结果待确认') && text.includes('还没收回完') && !text.includes('正在重读') && !text.includes('不能再收回') && !text.includes('已收回'), text);
+  assert.ok(list.items('Claude').some(label => label.startsWith('收回')));
+});
+
+test('a write-off with no answer is judged by its own round: the reread with only another round pending drops the note and keeps that other round to write off; with its own round still pending it says so and lets it be written off again', async t => {
+  const r1 = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e1', updatedAt: Date.now() - 120_000 };
+  const r2 = { ...r1, grantId: 'g8', executionId: 'e2', updatedAt: Date.now() - 60_000 };
+  let unresolved = [r1, r2];
+  const packet = () => sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved });
+  const { page, log } = await open(t, { answers: { 'packets.list': () => ({ packets: [packet()] }), 'packets.writeOff': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), list = sentList(page, dialog);
+  const writeOff = executionId => { page.all(n => n.tag === 'button' && cls(n) === 'kebab', list.rowOf('Claude'))[0].fire('click');
+    menuItems(page, dialog).find(n => n.textContent.includes(`轮次 ${executionId}`)).fire('click'); };
+  unresolved = [r1, r2];
+  writeOff('e1');
+  await flush();
+  let text = list.rowOf('Claude').textContent;
+  assert.ok(text.includes('核销结果待确认') && text.includes('这一轮仍待核算') && !text.includes('正在重读') && !text.includes('不能再核销'), text);
+  assert.equal(list.items('Claude').filter(label => label.startsWith('人工核销')).length, 2, 'both rounds can be written off again');
+  unresolved = [r2];
+  writeOff('e1');
+  await flush();
+  text = list.rowOf('Claude').textContent;
+  assert.ok(!text.includes('核销结果待确认') && text.includes('1 轮待核算'), 'its own round left the pending list: the note goes, the other round still waits');
+  assert.equal(list.items('Claude').filter(label => label.startsWith('人工核销')).length, 1);
+  assert.deepEqual(sentOf(log, 'packets.writeOff').map(s => s.msg.executionId), ['e1', 'e1']);
+});
+
+// ---- add:true 遇上领红包在途：排着，领取结果不被盖掉，关了领红包才弹一次 ----
+for (const [label, ending] of [['claimed', gate => gate.resolve({ packetId: 'p1', grant: 'g1', created: true, status: 'active' })],
+  ['refused', gate => gate.reject(refused('这个红包已经领完了'))]]) {
+  test(`{ add: true } arriving while a claim is in flight waits (${label}): a redraw does not cover the claim's result, and closing the claim opens the add-friend dialog once`, async t => {
+    const gate = deferred();
+    const { page, log } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } }, answers: { 'packets.claim': () => gate.promise } });
+    const claim = claimDialog(page), invite = scrims(page)[1];
+    buttonIn(page, claim, '领取').fire('click');
+    await flush();
+    log.context({ args: { add: true } });
+    await flush();
+    assert.equal(invite.hidden, true, 'queued while claiming');
+    ending(gate);
+    await flush();
+    // 目录推来一次变化，整页重画。
+    log.watch({ type: 'MODIFIED', entry: { owner: 'a', spec: { author: ME }, status: { friends: [{ node: 'n1', author: ISSUER, bound: true }] } } });
+    await flush();
+    assert.equal(claim.hidden, false, 'the claim result stays');
+    assert.equal(invite.hidden, true);
+    assert.ok(claim.textContent.includes(label === 'claimed' ? '已领到' : '没有领到'), claim.textContent);
+    headClose(page, claim).fire('click');
+    await flush();
+    assert.equal(invite.hidden, false, 'opened once the claim is closed');
+    headClose(page, invite).fire('click');
+    await flush();
+    assert.equal(invite.hidden, true, 'and not again');
+  });
+}
+
+// ---- 关掉的弹层的读晚到不了结核对；跨关闭只留白名单字段 ----
+test('a reread from the closed dialog landing after reopening neither settles the check nor unlocks it: the reopened dialog\'s own read failing still offers 核对结果, and its own read that lands unlocks', async t => {
+  const reads = [];
+  let gated = false;
+  const { page, log } = await open(t, { answers: {
+    'packets.list': () => { if (!gated) return { packets: [sentPacket()] }; const one = deferred(); reads.push(one); return one.promise; },
+    'packets.revoke': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), list = sentList(page, dialog);
+  gated = true;
+  list.pick('Claude', '收回');
+  await flush();
+  headClose(page, dialog).fire('click');
+  page.button('发红包').fire('click');
+  await flush();
+  assert.equal(reads.length, 2, 'the old read-back and the reopened read are both pending');
+  reads[0].resolve({ packets: [sentPacket()] });
+  await flush();
+  reads[1].reject(new Error('读超时'));
+  await flush();
+  assert.ok(dialog.textContent.includes('读不到发过的红包：读超时'));
+  assert.ok(list.rowOf('Claude').textContent.includes('收回结果待确认'), 'still to be checked');
+  assert.deepEqual(list.items('Claude'), ['核对结果只重读列表，不再收回或核销']);
+  gated = false;
+  list.pick('Claude', '核对结果');
+  await flush();
+  assert.ok(list.items('Claude').some(label => label.startsWith('收回')), 'its own read that landed unlocks it');
+  assert.equal(sentOf(log, 'packets.revoke').length, 1);
+});
+
+test('across closing only what the pending row needs is kept: the packet is not copied whole (no claimers, usage or code) and the write-off round is kept by its keys, not the round itself', async t => {
+  const touched = { packet: 0, round: 0 };
+  let closed = false;
+  const fields = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e1', updatedAt: Date.now() - 60_000, usageMicroUsd: 123, claimer: 'ed25519:x' };
+  const round = new Proxy({ ...fields }, { get: (target, key) => { if (closed) touched.round++; return target[key]; } });
+  const packet = new Proxy(sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved: [round], claims: [{ claimer: 'ed25519:x', usedMicroUsd: 1 }] }),
+    { ownKeys: target => { touched.packet++; return Reflect.ownKeys(target); } });
+  let fail = false;
+  const { page } = await open(t, { answers: {
+    'packets.list': () => { if (fail) throw new Error('读超时'); return { packets: [closed ? sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved: [{ ...fields }] }) : packet] }; },
+    'packets.writeOff': () => { throw new Error('模块没有回应'); } } });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), list = sentList(page, dialog);
+  fail = true;
+  list.pick('Claude', '人工核销');
+  await flush();
+  assert.equal(touched.packet, 0, 'the packet is never copied whole');
+  headClose(page, dialog).fire('click');
+  closed = true;
+  page.button('发红包').fire('click');
+  await flush();
+  assert.ok(list.rowOf('Claude').textContent.includes('核销结果待确认'), 'the pending row is kept by its name');
+  fail = false;
+  list.pick('Claude', '核对结果');
+  await flush();
+  assert.ok(list.rowOf('Claude').textContent.includes('这一轮仍待核算'), 'the round is still told apart by its keys');
+  assert.equal(touched.round, 0, 'the round object itself was not kept');
 });
