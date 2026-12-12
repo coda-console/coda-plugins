@@ -15,6 +15,7 @@ test('CI 分组不重不漏地运行 npm test，保留 WebView 加载器和 Agen
   assert.ok(groups.agents.includes('test/plugins/codex/isolated-runtime.test.mjs'));
   assert.ok(groups.develop.includes('test/plugins/composer/develop.test.mjs'));
   assert.ok(groups.delivery.includes('test/plugins/composer/deliver.test.mjs'));
+  assert.ok(groups.pi.includes('test/plugins/pi/fake-live.test.mjs'));
 });
 
 test('矩阵列出每一组，选错组不能误报通过', () => {
