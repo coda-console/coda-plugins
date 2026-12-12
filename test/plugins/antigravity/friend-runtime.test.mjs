@@ -88,7 +88,6 @@ test('the friend catalog keeps the CLI default and distinct levels across login 
   const coda = { ...host.coda, async put(ref, body) {
     const result = await host.coda.put(ref, body);
     if (ref.kind !== runtime || !body.spec.models.length) return result;
-    if (!latest) t.mock.timers.enable({ apis: ['setTimeout'] });
     latest = body.spec;
     state.resolve(latest);
     return result;
@@ -111,7 +110,7 @@ test('the friend catalog keeps the CLI default and distinct levels across login 
   ]);
   await new Promise(resolve => setImmediate(resolve));
   // A resource change after logout is only a hint. The read-only login check decides.
-  t.mock.timers.tick(30_000);
+  await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [] } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(latest.readiness.credentials.state, 'missing');
   login = fixtureToken;

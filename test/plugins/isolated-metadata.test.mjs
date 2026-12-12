@@ -29,31 +29,78 @@ for (const [plugin, agent, register, residualMetaTools] of [
     const tick = async ms => { t.mock.timers.tick(ms); await setImmediate(); };
     await tick(0);
     assert.deepEqual(states, ['error', 'missing']);
+    await tick(30_000);
+    assert.equal(probes, 2);
+    assert.deepEqual(states, ['error', 'missing']);
     credentials = 'ready';
     await tick(29_999);
-    assert.equal(probes, 1);
+    assert.equal(probes, 2);
     await tick(1);
-    assert.equal(states.at(-1), 'ready');
-    await tick(30_000);
-    assert.equal(probes, 3);
     assert.deepEqual(states, ['error', 'missing', 'ready']);
+    await tick(5 * 30_000);
+    assert.equal(probes, 3);
+  });
+
+  test(`${plugin} stops polling only when both the catalog and credentials are ready`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const host = createMockCoda({ plugin: { id: plugin }, records: [native] });
+    let probes = 0;
+    const stop = await register(host.coda, { agent, title: plugin, discoverCatalog: async () => {
+      probes++;
+      return { credentials: 'ready', failed: probes === 1, models: probes === 2 ? [] : [{ id: 'model' }], defaultModel: 'model' };
+    } });
+    t.after(async () => { await stop(); await host.close(); });
+    for (const state of ['error', 'empty', 'ready']) {
+      await setImmediate();
+      const [{ spec }] = await host.coda.list(KIND);
+      assert.equal(spec.readiness.catalog.state, state);
+      t.mock.timers.tick(30_000);
+    }
+    await setImmediate();
+    assert.equal(probes, 3);
+  });
+
+  if (plugin !== 'claude') test(`${plugin} restarts polling after a resource change reveals logout and stops again on login`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const host = createMockCoda({ plugin: { id: plugin }, records: [native] });
+    let credentials = 'ready', probes = 0;
+    const stop = await register(host.coda, { agent, title: plugin, discoverCatalog: async () => {
+      probes++;
+      return { credentials, models: [{ id: 'model' }], defaultModel: 'model' };
+    } });
+    t.after(async () => { await stop(); await host.close(); });
+    const check = async (count, state) => {
+      await setImmediate();
+      assert.equal(probes, count);
+      const [{ spec }] = await host.coda.list(KIND);
+      assert.equal(spec.readiness.credentials.state, state);
+    };
+    await check(1, 'ready');
     credentials = 'missing';
-    await tick(30_000);
-    assert.equal(states.at(-1), 'missing');
-    await stop();
-    await tick(30_000);
-    assert.equal(probes, 4);
+    const key = plugin === 'codex' ? 'login' : 'account';
+    await host.coda.put({ kind: 'coda/resource@1', key }, { spec: { type: key, resources: [] } });
+    await check(2, 'missing');
+    credentials = 'ready';
+    t.mock.timers.tick(30_000);
+    await check(3, 'ready');
+    t.mock.timers.tick(5 * 30_000);
+    await check(3, 'ready');
   });
 
   test(`${plugin} reports independent credentials and catalog, including an empty refresh`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
     const host = createMockCoda({ plugin: { id: plugin }, records: [native] });
     t.after(() => host.close());
-    const stop = await register(host.coda, { agent, title: plugin, discoverCatalog: async () => ({
+    const discoverCatalog = t.mock.fn(async () => ({
       models: [], credentials: 'ready', agentCapabilities: { sessionCapabilities: { systemPrompt: {} }, promptCapabilities: { image: true } },
-    }) });
+    }));
+    const stop = await register(host.coda, { agent, title: plugin, discoverCatalog });
     await setImmediate();
     const [{ spec }] = await host.coda.list(KIND);
     await stop();
+    t.mock.timers.tick(30_000);
+    await setImmediate();
+    assert.equal(discoverCatalog.mock.callCount(), 1);
     assert.deepEqual(runtimeMetadata(spec), {
       capabilities: { isolation: 'app-sealed', mcpReload: 'cold-reload', systemPrompt: true,
         modalities: { imageInput: true, imageToolResult: true }, residualMetaTools },

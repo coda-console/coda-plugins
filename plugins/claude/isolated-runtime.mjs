@@ -58,6 +58,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     const credentials = { state: result?.credentials ?? 'error' };
     if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
     await publish(spec, { ...readiness, credentials, catalog });
+    return credentials.state === 'ready' && catalog.state === 'ready';
   }
   const { id, owner } = await publish(spec);
   const catalogStop = new AbortController();
@@ -67,15 +68,16 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     if (!native || !discoverCatalog || signal.aborted || discovery) return;
     if (fromGrant && Date.now() < nextGrantProbeAt) return;
     clearTimeout(timer);
+    let ready = false;
     // A failed startup still gets an immediate retry on the first grant.
     if (fromGrant) nextGrantProbeAt = Date.now() + CATALOG_RETRY_MS;
-    discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(result => {
-      // A successful catalog ends grant-driven retries only. Login checks keep their own timer.
+    discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(async result => {
+      // A successful catalog ends grant-driven retries even if login is still missing.
       if (result.models.length) nextGrantProbeAt = Infinity;
-      if (!signal.aborted) return refresh(result, result.failed);
+      if (!signal.aborted) ready = await refresh(result, result.failed);
     }, () => !signal.aborted && refresh(null, true)).finally(() => {
       discovery = null;
-      if (!signal.aborted && schema === 0) {
+      if (!signal.aborted && schema === 0 && !ready) {
         timer = setTimeout(probeCatalog, CATALOG_RETRY_MS);
         timer.unref?.();
       }

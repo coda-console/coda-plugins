@@ -63,6 +63,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     const credentials = { state: result?.credentials ?? 'error' };
     if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
     await publish(spec, { ...readiness, credentials, catalog });
+    return credentials.state === 'ready' && catalog.state === 'ready';
   }
   const { id, owner } = await publish(spec);
 
@@ -151,10 +152,11 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
   function probeCatalog() {
     if (!discoverCatalog || signal.aborted || discovery) return;
     clearTimeout(timer);
+    let ready = false;
     discovery = Promise.resolve().then(() => discoverCatalog(signal, previous)).then(
       async result => {
         if (signal.aborted) return;
-        await refresh(result, result.failed);
+        ready = await refresh(result, result.failed);
         previous = !result.failed && result.models.length ? result : null;
       },
       () => {
@@ -163,17 +165,21 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
       },
     ).finally(() => {
       discovery = null;
-      if (!signal.aborted && schema === 0) {
-        timer = setTimeout(probeCatalog, pending ? 0 : CATALOG_RETRY_MS);
+      if (signal.aborted || schema !== 0) return;
+      if (pending) {
         pending = false;
+        probeCatalog();
+      } else if (!ready) {
+        timer = setTimeout(probeCatalog, CATALOG_RETRY_MS);
         timer.unref?.();
       }
     });
     discovery.catch(() => console.error('Antigravity 隔离运行时发布失败'));
   }
-  // Resource commands also report quota changes. Only expedite recovery, never trust a row as proof of login.
-  const watcher = discoverCatalog && schema === 0 ? await coda.watch('coda/resource@1', ({ entry }) => {
-    if (entry.plugin === coda.plugin.id && previous?.credentials !== 'ready') changed();
+  // A resource change is a hint to recheck the login, including after polling has stopped.
+  const watcher = discoverCatalog && schema === 0 ? await coda.watch('coda/resource@1', ({ entry, type }) => {
+    if (type === 'ADDED' && previous === undefined) return; // Initial snapshot.
+    if (entry.plugin === coda.plugin.id) changed();
   }, { scope: 'local' }) : null;
   probeCatalog();
   return () => {
