@@ -26,7 +26,7 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 let dispose;
 
-export async function activate(coda, { launch = start, readyMs } = {}) {
+export async function activate(coda, { launch = start, readyMs, recheckLogin = readCredential } = {}) {
   const runs = new Map();
   const executable = signal => boundAgy(coda, signal);
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -81,7 +81,14 @@ export async function activate(coda, { launch = start, readyMs } = {}) {
   });
   const runtime = supported(process.platform) && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
-    discoverCatalog: signal => discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal),
+    async discoverCatalog(signal, previous) {
+      // Once ACP supplied a catalog, recheck login without opening another agy session.
+      if (previous) {
+        const credentials = await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error');
+        return { ...previous, credentials };
+      }
+      return discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal);
+    },
   });
   dispose = () => {
     const discovery = runtime && runtime();

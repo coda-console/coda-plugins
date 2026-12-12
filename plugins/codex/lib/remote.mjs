@@ -13,13 +13,14 @@ const slot = entry => `${entry.owner}\n${entry.id}`;
 const CONTROL = ['accountId', 'kind', 'retryAfterMs', 'resetAt', 'model'];
 
 export class CodexRemote {
-  constructor(coda, { host = '', timeoutMs = TIMEOUT_MS } = {}) {
-    this.coda = coda; this.host = host; this.timeoutMs = timeoutMs;
+  constructor(coda, { host = '', timeoutMs = TIMEOUT_MS, changed } = {}) {
+    this.coda = coda; this.host = host; this.timeoutMs = timeoutMs; this.changed = changed;
     this.entries = new Map(); this.watcher = null;
   }
   async start() {
     this.watcher = await this.coda.watch(KIND, ({ type, entry }) => {
       if (type === 'DELETED') this.entries.delete(slot(entry)); else this.entries.set(slot(entry), entry);
+      if (!entry.local) this.changed?.();
     });
     for (const entry of await this.coda.list(KIND)) this.entries.set(slot(entry), entry);
   }

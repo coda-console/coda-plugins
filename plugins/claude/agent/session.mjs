@@ -322,6 +322,7 @@ export class ClaudeSession {
         || environment.ANTHROPIC_API_KEY || environment.ANTHROPIC_AUTH_TOKEN || environment.CLAUDE_CODE_OAUTH_TOKEN ? 'ready' : 'missing';
       if (this.borrowed && account?.apiProvider === 'firstParty' && account.tokenSource === 'none'
           && (!account.apiKeySource || account.apiKeySource === 'none')) {
+        this.credentials = 'missing';
         throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
       }
       await this.mcpReady(this.borrowed?.isolated?.signal, true);

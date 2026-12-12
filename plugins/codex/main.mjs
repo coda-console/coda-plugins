@@ -14,6 +14,8 @@ let running = null;
 // `options.hub`, `options.remote`: what the centre and the consumer are given beyond the host's (for the tests).
 export async function activate(coda, options = {}) {
   let wanted = null, current = null, hub = null, queue = Promise.resolve(), closed = false, cold = true;
+  let isolated;
+  const changed = () => isolated?.refresh();
   const refreshLocalQuota = async () => {
     const kind = 'coda/resource@1';
     const record = (await coda.list(kind, { scope: 'local' })).find(entry => entry.plugin === coda.plugin.id && entry.key === 'login');
@@ -34,8 +36,8 @@ export async function activate(coda, options = {}) {
     if (cold && next.mode !== 'host') await coda.replace(KIND, []);
     cold = false;
     if (coda.plugin.state || next.mode !== 'local') {
-      const service = next.mode === 'host' ? new CodexHub(coda, options.hub)
-        : next.mode === 'remote' ? new CodexRemote(coda, { host: next.host, ...options.remote }) : null;
+      const service = next.mode === 'host' ? new CodexHub(coda, { ...options.hub, changed })
+        : next.mode === 'remote' ? new CodexRemote(coda, { host: next.host, ...options.remote, changed }) : null;
       const refreshQuota = next.mode === 'remote' ? () => service.refreshQuota() : refreshLocalQuota;
       const ipc = new AccountIpcServer(coda.plugin.state, service ?? {}, { refreshQuota });
       try { await service?.start(); await ipc.start(); }
@@ -50,10 +52,9 @@ export async function activate(coda, options = {}) {
     }
     wanted = key;
   }
-  let isolated;
   const served = await serveAccountPool(coda, () => hub);
   const enqueue = settings => queue = queue.catch(() => {}).then(() => closed ? undefined : apply(settings));
-  const subscription = coda.settings.onChange(settings => enqueue(settings).catch(error => console.error(`codex：切换账号托管失败：${error.message}`)));
+  const subscription = coda.settings.onChange(settings => enqueue(settings).then(changed).catch(error => console.error(`codex：切换账号托管失败：${error.message}`)));
   running = { async stop() {
     closed = true; subscription.dispose();
     await queue.catch(() => {});
@@ -66,7 +67,7 @@ export async function activate(coda, options = {}) {
   } };
   try {
     await enqueue(await coda.settings.get());
-    isolated = await registerIsolated(coda, { discoverCatalog: signal => discoverIsolatedCatalog(coda, signal) });
+    isolated = await registerIsolated(coda, { discoverCatalog: (signal, previous) => discoverIsolatedCatalog(coda, signal, previous) });
   } catch (error) { await deactivate(); throw error; }
 }
 export async function deactivate() {

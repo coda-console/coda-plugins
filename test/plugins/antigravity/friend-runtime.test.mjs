@@ -78,19 +78,23 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
-test('the friend catalog keeps the CLI default and distinct levels, including an empty list', async t => {
+test('the friend catalog keeps the CLI default and distinct levels across login changes without reopening agy', async t => {
   t.mock.property(process, 'platform', 'darwin');
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-catalog-'));
   const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   const state = Promise.withResolvers();
+  let login = null, latest;
   const coda = { ...host.coda, async put(ref, body) {
     const result = await host.coda.put(ref, body);
-    if (ref.kind === runtime && body.spec.models.length) state.resolve(body.spec);
+    if (ref.kind !== runtime || !body.spec.models.length) return result;
+    if (!latest) t.mock.timers.enable({ apis: ['setTimeout'] });
+    latest = body.spec;
+    state.resolve(latest);
     return result;
   } };
   const probeDirs = [];
-  await activate(coda, { launch: (run, options) => start(run, {
+  await activate(coda, { recheckLogin: async () => login, launch: (run, options) => start(run, {
     ...options, executable: () => process.execPath, login: async () => fixtureToken,
     spawnAgent(_command, _args, options) {
       probeDirs.push(run.directory);
@@ -105,6 +109,16 @@ test('the friend catalog keeps the CLI default and distinct levels, including an
   assert.deepEqual(catalog.models.map(({ id, efforts }) => [id, efforts.map(effort => effort.id)]), [
     ['m', ['low', 'medium', 'high']], ['xh', ['low', 'medium', 'high', 'xhigh']], ['none', []],
   ]);
+  await new Promise(resolve => setImmediate(resolve));
+  // A resource change after logout is only a hint. The read-only login check decides.
+  t.mock.timers.tick(30_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(latest.readiness.credentials.state, 'missing');
+  login = fixtureToken;
+  await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [{}] } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(latest.readiness.credentials.state, 'ready');
+  assert.deepEqual(latest.models, catalog.models);
   assert.equal(probeDirs.length, 1);
   assert.equal(existsSync(probeDirs[0]), false);
 });

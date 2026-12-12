@@ -21,7 +21,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     throw error;
   })).find(entry => entry.local && entry.plugin === coda.plugin.id && entry.spec.agent === agent)?.spec;
   const { models, defaultModel, efforts } = published?.models?.length ? published : { models: [], defaultModel: '', efforts: [] };
-  const spec = { agent, title, platform: process.platform, isolated: true, models, defaultModel, efforts,
+  let spec = { agent, title, platform: process.platform, isolated: true, models, defaultModel, efforts,
     ...(native ? { nativeAgent: native.id } : {}) };
   const resource = { kind: KIND, key: 'local' };
   const capabilities = {
@@ -32,14 +32,19 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     credentials: { state: 'error', reason: '凭据尚未核实' }, catalog: { state: 'probing' } };
 
   // Independent packages. API 69 understands settlementOwner, older hosts only the base spec.
-  let schema = 0;
+  let schema = 0, lastPublished;
   async function publish(base, status = readiness) {
     const settled = { ...base, settlementOwner: 'friends' };
     const variants = [{ ...settled, capabilities, readiness: status }, settled, base];
     for (;;) {
       const spec = variants[schema];
-      try { return await coda.put(resource, { spec }); }
-      catch (error) {
+      const snapshot = JSON.stringify(spec);
+      if (snapshot === lastPublished) return;
+      try {
+        const record = await coda.put(resource, { spec });
+        lastPublished = snapshot;
+        return record;
+      } catch (error) {
         if (error?.code !== 'invalid_input' || spec === base) throw error;
         schema++;
       }
@@ -49,23 +54,32 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
   async function refresh(result, failed = false) {
     const fresh = !!result?.models?.length;
     const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
-    if (!fresh && models.length) catalog.reason = '沿用上次发布的模型目录';
+    if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
     const credentials = { state: result?.credentials ?? 'error' };
-    const next = fresh ? { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] } : spec;
-    await publish(next, { ...readiness, credentials, catalog });
+    if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
+    await publish(spec, { ...readiness, credentials, catalog });
   }
   const { id, owner } = await publish(spec);
   const catalogStop = new AbortController();
-  let discovery = null, nextProbeAt = 0;
-  function probeCatalog(retry = true) {
-    const { signal } = catalogStop;
-    if (!native || !discoverCatalog || signal.aborted || discovery || Date.now() < nextProbeAt) return;
-    if (retry) nextProbeAt = Date.now() + CATALOG_RETRY_MS;
-    discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(async result => {
-      if (signal.aborted) return;
-      await refresh(result, result.failed);
-      if (result.models.length) nextProbeAt = Infinity;
-    }, () => !signal.aborted && refresh(null, true)).finally(() => { discovery = null; });
+  const { signal } = catalogStop;
+  let discovery, timer, nextGrantProbeAt = 0;
+  function probeCatalog(fromGrant = false) {
+    if (!native || !discoverCatalog || signal.aborted || discovery) return;
+    if (fromGrant && Date.now() < nextGrantProbeAt) return;
+    clearTimeout(timer);
+    // A failed startup still gets an immediate retry on the first grant.
+    if (fromGrant) nextGrantProbeAt = Date.now() + CATALOG_RETRY_MS;
+    discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(result => {
+      // A successful catalog ends grant-driven retries only. Login checks keep their own timer.
+      if (result.models.length) nextGrantProbeAt = Infinity;
+      if (!signal.aborted) return refresh(result, result.failed);
+    }, () => !signal.aborted && refresh(null, true)).finally(() => {
+      discovery = null;
+      if (!signal.aborted && schema === 0) {
+        timer = setTimeout(probeCatalog, CATALOG_RETRY_MS);
+        timer.unref?.();
+      }
+    });
     discovery.catch(() => console.error('Claude 隔离运行时发布失败'));
   }
 
@@ -93,13 +107,13 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
       if (principal[0] !== 'friend' || principal[1] !== (peer.rootAuthor ?? null)) return null;
       const policy = await friendGrant(peer, participant, authorizationId, caller.delegatedFriend ? undefined : peer.machine);
       if (!policy) return null;
-      probeCatalog();
+      probeCatalog(true);
       const { subject, isolation, ...grant } = policy;
       return { ...grant, scope: friendIdentity(isolation ?? peer) };
     }
     if (principal[0] === 'backend' && principal[1] === caller.machine && caller.machine && !caller.plugin
       && !caller.local && caller.role !== 'client' && (authorizationId === null || authorizationId === id)) {
-      probeCatalog();
+      probeCatalog(true);
       return { id, ...unlimited };
     }
     return null;
@@ -144,9 +158,10 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
       return clear(friendIdentity(peer), participant);
     });
 
-  probeCatalog(false);
+  probeCatalog();
   return () => {
     catalogStop.abort();
+    clearTimeout(timer);
     forget.dispose();
     revoke.dispose();
     admission.dispose();

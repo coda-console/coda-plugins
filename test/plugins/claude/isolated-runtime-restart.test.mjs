@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { activate, deactivate } from '../../../plugins/claude/friend-runtime.mjs';
 import { test } from 'node:test';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { registerRuntime } from '../../../plugins/claude/isolated-runtime.mjs';
@@ -10,6 +15,36 @@ const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plug
 const bridge = { kind: BRIDGE, id: randomUUID(), owner: TEST_OWNER, plugin: 'friends', spec: {} };
 const grant = { id: randomUUID(), from: 1, to: 10, limit: 3 };
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('a Messages service alone cannot make borrowed Claude credentials ready', async t => {
+  const state = await mkdtemp(join(tmpdir(), 'claude-credentials-'));
+  const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native] });
+  const sdk = new URL('./fixture-sdk.mjs', import.meta.url).href;
+  const hooks = registerHooks({ resolve(id, context, next) {
+    return id === '@anthropic-ai/claude-agent-sdk' ? { shortCircuit: true, url: sdk } : next(id, context);
+  } });
+  t.after(async () => {
+    await deactivate();
+    hooks.deregister();
+    await host.close();
+    await rm(state, { recursive: true, force: true });
+  });
+  t.mock.property(process, 'env', { HOME: state,
+    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.modelProviders': ['messages'] }),
+    CODA_MODEL_PROVIDERS: JSON.stringify({ messages: { api: 'anthropic-messages', url: 'https://messages.invalid' } }),
+  });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [{ id: 'served-only' }] }));
+  const published = Promise.withResolvers();
+  await activate({ ...host.coda, async put(ref, body) {
+    const result = await host.coda.put(ref, body);
+    if (ref.kind === KIND && body.spec.readiness.catalog.state !== 'probing') published.resolve(body.spec);
+    return result;
+  } });
+  const { readiness } = await published.promise;
+  assert.equal(readiness.credentials.state, 'missing');
+  assert.equal(readiness.catalog.state, 'ready');
+  assert.equal(fetch.mock.callCount(), 0);
+});
 
 test('restarting keeps the published catalog until discovery refreshes it', async t => {
   const host = createMockCoda({ plugin: { id: 'claude' }, records: [native] });

@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
-import { chosenServices, listedModels } from './agent/providers.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 
 const KIND = 'claude/friend-runtime@1';
@@ -167,10 +166,7 @@ async function discoverCatalog(state, stop) {
     } catch {
       catalog = { models: [], failed: true };
     }
-    // Check a configured Messages source independently, without the last-listed cache.
-    let credentials = session.credentials ?? 'error';
-    if (credentials !== 'ready' && !signal.aborted && (await listedModels(chosenServices())).length) credentials = 'ready';
-    return { ...catalog, credentials };
+    return { ...catalog, credentials: session.credentials ?? 'error' };
   } finally {
     signal.removeEventListener('abort', abort);
     try { await session.close(); }

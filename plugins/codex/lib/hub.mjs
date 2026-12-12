@@ -15,8 +15,8 @@ const refuse = (status, code, message) => reply(status, { error: { code, message
 
 export class CodexHub {
   constructor(coda, { at, chosen = manager.chosen, list = manager.list, peekAccounts = manager.peekAccounts, selection = manager.selection, leaseTokens = manager.leaseTokens,
-    withManagedAccount = manager.withManagedAccount, ...poolOptions } = {}) {
-    this.coda = coda;
+    withManagedAccount = manager.withManagedAccount, changed, ...poolOptions } = {}) {
+    this.coda = coda; this.changed = changed;
     this.at = at ?? manager.paths({ ...process.env, CODA_PLUGIN_STATE: coda.plugin.state });
     this.chosen = chosen; this.list = list; this.peekAccounts = peekAccounts; this.selection = selection;
     this.pool = new AccountPool({ at: this.at, leaseTokens,
@@ -41,8 +41,8 @@ export class CodexHub {
     return { tokens: manager.rpcTokens(tokens), generation, expiresAt };
   }
   quota(account, options) { return this.pool.quota(account, options); }
-  async invalidateQuota(account) { this.pool.invalidateQuota(account); await this.syncStatus(); }
-  async forget(account) { this.pool.forget(account); await this.syncStatus(); }
+  async invalidateQuota(account) { this.pool.invalidateQuota(account); await this.syncStatus(); if (account) this.changed?.(); }
+  async forget(account) { this.pool.forget(account); await this.syncStatus(); this.changed?.(); }
   // What the pool refuses (an account or a kind not named, a time out of range) is said as it says it.
   reportFault(info) {
     try { return this.pool.reportFault(info); } catch (error) { throw said(error.message, 'invalid_input'); }

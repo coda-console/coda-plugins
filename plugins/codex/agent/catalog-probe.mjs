@@ -41,16 +41,21 @@ async function credentials() {
   } catch (error) { return error.code === 'no_selection' ? 'missing' : 'error'; }
 }
 
-let entries = [], failed = false;
-try { ({ models: entries } = await readSealedCatalog(prepareSealedRoot(directory), { services, signal })); }
-catch { signal.throwIfAborted(); failed = true; }
-const models = entries.filter(model => model.visibility === 'list' && validId(model.slug))
-  .sort((a, b) => a.priority - b.priority)
-  .map(model => ({ id: model.slug, name: bounded(model.display_name),
-    efforts: model.supported_reasoning_levels.map(({ effort: id }) => ({ id })) }));
-for (const { id, displayName } of services.models) {
-  if (validId(id)) models.push({ id, name: bounded(displayName), efforts: [] });
+// With no Responses sources, checking the account does not need another bundled model listing.
+if (process.argv.includes('--credentials-only') && !services.services.length) {
+  process.stdout.write(JSON.stringify({ credentials: await credentials() }));
+} else {
+  let entries = [], failed = false;
+  try { ({ models: entries } = await readSealedCatalog(prepareSealedRoot(directory), { services, signal })); }
+  catch { signal.throwIfAborted(); failed = true; }
+  const models = entries.filter(model => model.visibility === 'list' && validId(model.slug))
+    .sort((a, b) => a.priority - b.priority)
+    .map(model => ({ id: model.slug, name: bounded(model.display_name),
+      efforts: model.supported_reasoning_levels.map(({ effort: id }) => ({ id })) }));
+  for (const { id, displayName } of services.models) {
+    if (validId(id)) models.push({ id, name: bounded(displayName), efforts: [] });
+  }
+  const preferred = models[0];
+  process.stdout.write(JSON.stringify({ models, defaultModel: preferred?.id ?? '', efforts: preferred?.efforts ?? [],
+    credentials: await credentials(), failed, bundledOnly: !services.services.length }));
 }
-const preferred = models[0];
-process.stdout.write(JSON.stringify({ models, defaultModel: preferred?.id ?? '', efforts: preferred?.efforts ?? [],
-  credentials: await credentials(), failed }));
