@@ -25,8 +25,8 @@ const h = (tag, attrs = {}, ...children) => {
 };
 
 const fresh = () => ({
-  phase: 'loading', error: null, refreshing: false, recordMachineName: null, machine: null, target: null, storage: null, readAt: null,
-  expanded: new Map(), draft: null, draftVersion: 0, dirty: false, preview: null, retentionOut: null, retentionError: null,
+  phase: 'loading', error: null, refreshing: false, recordMachineName: null, machine: null, target: null, storage: null, readAt: null, saved: null, unread: false,
+  expanded: new Map(), draft: null, draftVersion: 0, edits: 0, dirty: false, preview: null, retentionOut: null, retentionError: null,
   confirm: null, purged: new Map(), purgeErrors: new Map(), busy: null,
 });
 let state = fresh();
@@ -38,7 +38,7 @@ const read = (s, operation, input = {}) => coda.query(s.target, operation, input
 const write = (s, operation, input) => coda.call(s.target, operation, input, { machine: s.machine.id });
 // 写操作失败只有持有机明确回了 effects: 'none'（什么也没改）才算拒绝；超时、断线等别的都是结果不明，可能已经改了。
 const refused = error => error?.effects === 'none';
-const savedDraft = storage => Object.fromEntries(FIELDS.map(field => [field, String(storage.retention[field])]));
+const savedDraft = retention => Object.fromEntries(FIELDS.map(field => [field, String(retention[field])]));
 const machineName = () => state.recordMachineName ?? state.machine.name ?? state.machine.id;
 
 async function load() {
@@ -58,12 +58,14 @@ async function load() {
     const storage = await read(state, 'storage');
     if (run !== generation) return;
     state.storage = storage;
+    // saved 是持有机上已存的保留期：读到 storage 或应用成功的回执都更新它；unread 标明窗口与占用还是应用前读到的。
+    state.saved = storage.retention; state.unread = false;
     state.readAt = Date.now();
     state.error = null;
     state.phase = 'ready';
     // 没改过的草稿跟着持有机的已存值走；值变了就作废手里的预览，确认的永远是输入框里看到的那组值。
     if (!state.dirty) {
-      const draft = savedDraft(storage);
+      const draft = savedDraft(state.saved);
       if (state.draft && FIELDS.some(field => draft[field] !== state.draft[field])) { state.draftVersion++; state.preview = null; }
       state.draft = draft;
     }
@@ -136,14 +138,17 @@ async function previewRetention() {
 async function applyRetention() {
   const s = state;
   if (s.busy || !s.preview || s.preview.version !== s.draftVersion) return;
-  const { input, version, result: { previewToken } } = s.preview;
+  const { input, result: { previewToken } } = s.preview, edits = s.edits;
   s.busy = 'apply'; s.retentionError = null; render();
   try {
     const result = await write(s, 'apply-retention', { ...input, previewToken });
     if (s !== state) return;
     s.retentionOut = result;
     s.preview = null;
-    if (version === s.draftVersion) s.dirty = false;
+    // 明确成功就以回执为已存值，后面的重读失败或还在途也不退回旧策略。只有用户在应用期间亲手改过（edits 变了）的输入留着、不算已保存；
+    // 刷新带来的输入更新会换 draftVersion 却不算编辑，照样跟回执同步。
+    s.saved = result.retention; s.unread = true;
+    if (edits === s.edits) { s.dirty = false; s.draft = savedDraft(s.saved); }
   } catch (error) {
     if (s !== state) return;
     // 明确拒绝：什么也没改，草稿留着、原因写在原处；令牌失效（preview_required）另要重新预览。
@@ -161,14 +166,14 @@ async function applyRetention() {
 }
 // 草稿一动，版本就变：之前发出的预览回来时对不上版本即丢弃，已有的预览立刻作废。
 const editDraft = (field, value) => {
-  state.draft[field] = value; state.dirty = true; state.draftVersion++;
+  state.draft[field] = value; state.dirty = true; state.draftVersion++; state.edits++;
   state.preview = null; state.retentionOut = null; state.retentionError = null;
   drawRetentionOut();
 };
 // 取消：草稿还原成这台持有机上已存的保留期，丢掉预览（连同它的令牌）、结果与错误；版本照样变，在飞的预览回来也作废。应用在途时不收。
 const cancelRetention = () => {
   if (state.busy === 'apply') return;
-  Object.assign(state, { draft: savedDraft(state.storage), dirty: false, preview: null, retentionOut: null, retentionError: null });
+  Object.assign(state, { draft: savedDraft(state.saved), dirty: false, preview: null, retentionOut: null, retentionError: null });
   state.draftVersion++;
   render();
 };
@@ -316,17 +321,18 @@ function seriesList(sourceId, entry) {
 
 function retention() {
   retentionNode = h('div', { class: 'retention-out' });
-  const { storage, draft } = state;
+  const { storage, draft, saved, unread } = state;
   return h('section', { class: 'card' },
     h('h2', {}, '保留期'),
     h('p', { class: 'secondary hint' }, '先点「预览影响」看会删多少（预览不改任何数据），再「确认应用」；确认后保留期会持久保存，重启仍生效。「取消」还原成这台机器上已存的保留期。'),
+    unread ? note('warn', '各档「当前」已按应用回执更新；实际可查窗口与上方占用仍是应用前读到的，尚未刷新。') : null,
     h('div', { class: 'tiers' }, TIERS.map(tier => {
       const win = storage.windows[tier.key];
       const input = h('input', { class: 'field', type: 'number', inputmode: 'numeric', min: '1', 'aria-label': tier.label, oninput: event => editDraft(tier.field, event.target.value) });
       input.value = draft[tier.field];
       return h('div', { class: 'tier' },
         h('div', { class: 'line' }, h('span', { class: 'strong' }, tier.name), h('span', { class: 'spacer' }), input, h('span', { class: 'secondary' }, tier.unit)),
-        h('div', { class: 'secondary small-text' }, `当前 ${tier.key === 'm15' ? `${storage.retention[tier.field]} 天` : hoursText(storage.retention[tier.field])} · 实际可查 ${range(win.earliestAt, win.latestAt)}（保留期 ${span(win.retentionMs)}）`));
+        h('div', { class: 'secondary small-text' }, `当前 ${tier.key === 'm15' ? `${saved[tier.field]} 天` : hoursText(saved[tier.field])} · 实际可查 ${range(win.earliestAt, win.latestAt)}（保留期 ${span(win.retentionMs)}${unread ? '；应用前读取，尚未刷新' : ''}）`));
     })),
     retentionNode);
 }

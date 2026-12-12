@@ -613,3 +613,97 @@ test('切机竞态：旧机的预览报错回包被忽略，新机不显示错�
     async gate => gate.reject(new Error('旧机的错误')));
   assert.doesNotMatch(page.text(), /旧机的错误/);
 });
+
+// 应用成功后紧接着重读失败：已存值以回执为准，窗口与占用仍是应用前读到的并标明尚未刷新；取消与之后的预览都按回执的已存值。
+const SHORTER = { rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 30 };
+const RECEIPT = { retention: SHORTER, deleted: counts(1), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null };
+const STALE = /各档「当前」已按应用回执更新；实际可查窗口与上方占用仍是应用前读到的，尚未刷新/;
+const tierLine = (page, name) => page.all(n => n.tag === 'div' && n.attrs.class === 'tier' && n.textContent.startsWith(name))[0].children[1].textContent;
+
+test('应用成功但随后重读失败：「当前」、取消还原值与再预览的入参都按回执的已存值，窗口标明尚未刷新，只应用一次', async t => {
+  let reads = 0;
+  const { page, log } = await open(t, { handlers: { storage: () => { if (reads++) throw new Error('读超时'); return storageOf(); }, 'preview-retention': () => PREVIEWED('tok-r'), 'apply-retention': () => RECEIPT } });
+  type(page, '原始点保留（小时）', '1');
+  type(page, '1 分钟桶保留（小时）', '24');
+  page.button('预览影响').click();
+  await flush();
+  page.button('确认应用').click();
+  await flush();
+  assert.match(page.text(), /刷新失败：读超时（下面是上一次读到的内容）/);
+  assert.match(page.text(), STALE);
+  assert.equal(tierLine(page, '原始点'), '当前 1 小时 · 实际可查 2026-06-10 11:00:00 – 2026-06-10 12:00:00（保留期 2 小时；应用前读取，尚未刷新）');
+  assert.equal(tierLine(page, '1 分钟桶'), '当前 24 小时 · 实际可查 2026-06-08 12:00:00 – 2026-06-10 12:00:00（保留期 2 天；应用前读取，尚未刷新）');
+  assert.equal(tierLine(page, '15 分钟桶'), '当前 30 天 · 实际可查 暂无数据（保留期 30 天；应用前读取，尚未刷新）');
+  assert.deepEqual(TIERS.map(label => input(page, label).value), ['1', '24', '30']);
+  assert.ok(!off(retentionCancel(page)), 'the receipt result can still be dismissed');
+  type(page, '原始点保留（小时）', '5');
+  type(page, '15 分钟桶保留（天）', '9');
+  retentionCancel(page).click();
+  assert.deepEqual(TIERS.map(label => input(page, label).value), ['1', '24', '30'], 'cancel restores the stored policy, not the stale read');
+  page.button('预览影响').click();
+  await flush();
+  assert.deepEqual(log.queries.filter(q => q.operation === 'preview-retention').at(-1).input, SHORTER);
+  assert.equal(log.calls.length, 1, 'cancel, re-read and preview never write');
+  assert.match(page.text(), /刷新失败：读超时/);
+});
+
+test('应用期间又改了输入：成功回执与重读都不覆盖新输入；随后成功刷新更新窗口与已存值，取消还原成已存值', async t => {
+  const gate = deferred();
+  let reads = 0;
+  const refreshed = storageOf({ retention: SHORTER, windows: { raw: tier(HOUR, NOW - HOUR / 2, NOW), m1: tier(DAY, NOW - DAY, NOW), m15: tier(30 * DAY, null, null) } });
+  const { page, log } = await open(t, { handlers: {
+    storage: () => { reads++; if (reads === 2) throw new Error('读超时'); return reads === 1 ? storageOf() : refreshed; },
+    'preview-retention': () => PREVIEWED('tok-s'), 'apply-retention': () => gate.promise } });
+  type(page, '原始点保留（小时）', '1');
+  type(page, '1 分钟桶保留（小时）', '24');
+  page.button('预览影响').click();
+  await flush();
+  page.button('确认应用').click();
+  await flush();
+  type(page, '原始点保留（小时）', '5');
+  gate.resolve(RECEIPT);
+  await flush();
+  assert.match(page.text(), /刷新失败：读超时/);
+  assert.equal(input(page, '原始点保留（小时）').value, '5', 'the newer edit survives the receipt');
+  assert.ok(!off(retentionCancel(page)), 'the newer edit is not taken as saved');
+  assert.ok(off(page.button('确认应用')));
+  assert.match(tierLine(page, '原始点'), /^当前 1 小时 · .*尚未刷新）$/);
+  page.button('刷新').click();
+  await flush();
+  assert.doesNotMatch(page.text(), /刷新失败|尚未刷新/);
+  assert.equal(tierLine(page, '原始点'), '当前 1 小时 · 实际可查 2026-06-10 11:30:00 – 2026-06-10 12:00:00（保留期 1 小时）');
+  assert.equal(input(page, '原始点保留（小时）').value, '5', 'a refresh does not overwrite the edit either');
+  retentionCancel(page).click();
+  assert.deepEqual(TIERS.map(label => input(page, label).value), ['1', '24', '30']);
+  page.button('预览影响').click();
+  await flush();
+  assert.deepEqual(log.queries.filter(q => q.operation === 'preview-retention').at(-1).input, SHORTER);
+  assert.equal(log.calls.length, 1);
+});
+
+test('应用期间先前的刷新带回别的值：那不是用户编辑，成功回执到达时输入跟回执同步，不经取消直接预览发的就是已存值', async t => {
+  const refreshGate = deferred(), applyGate = deferred();
+  let reads = 0;
+  const { page, log } = await open(t, { handlers: {
+    storage: () => { reads++; if (reads === 1) return storageOf(); if (reads === 2) return refreshGate.promise; throw new Error('读超时'); },
+    'preview-retention': () => PREVIEWED('tok-u'), 'apply-retention': () => applyGate.promise } });
+  page.button('刷新').click();
+  await flush();
+  page.button('预览影响').click();
+  await flush();
+  page.button('确认应用').click();
+  await flush();
+  refreshGate.resolve(storageOf({ retention: SHORTER }));
+  await flush();
+  applyGate.resolve({ ...RECEIPT, retention: { rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30 } });
+  await flush();
+  assert.match(page.text(), /刷新失败：读超时/);
+  assert.match(tierLine(page, '原始点'), /^当前 2 小时 · /);
+  assert.match(tierLine(page, '1 分钟桶'), /^当前 2 天 · /);
+  assert.match(tierLine(page, '15 分钟桶'), /^当前 30 天 · /);
+  assert.deepEqual(TIERS.map(label => input(page, label).value), ['2', '48', '30'], 'inputs follow the receipt, the refresh was not an edit');
+  page.button('预览影响').click();
+  await flush();
+  assert.deepEqual(log.queries.filter(q => q.operation === 'preview-retention').map(q => q.input), Array(2).fill({ rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30 }));
+  assert.deepEqual(log.calls.map(c => c.input), [{ rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30, previewToken: 'tok-u' }]);
+});
