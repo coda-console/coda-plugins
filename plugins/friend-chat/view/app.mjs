@@ -104,7 +104,7 @@ async function act(type, input, done) {
   return ok;
 }
 // 新建、改名、邀请、按公钥拉黑、退群的一次写（进行中全页按钮停用、不能切机器）。回复一到、解锁之前就按发起机器结案（done 收
-// 'ok' | 'rejected' | 'closed'，只动发起那台、提交时那一版的草稿），之后另起一次刷新，不等它。
+// 'ok' | 'rejected' | 'closed'，'closed' 另带核对那次读里看到的群名，只动发起那台、提交时那一版的草稿），之后另起一次刷新，不等它。
 async function write(op, row, type, input, { ok, done = () => {} }) {
   const machine = current, who = scope(), slot = slotOf(who, op, row);
   if (ui.busy || pending.has(slot)) return;
@@ -164,11 +164,14 @@ const OBSERVE = {
   leave: (job, data) => (data.groups.some(one => one.group === job.row && one.active) ? '你现在仍在这个群里。' : '你现在不在这个群里。'),
 };
 // 只在 load 里、且是最新一次读时调用：更早发出的读已按代次丢掉（写结案后总会另起一次读）。
+// 改名另记下这次读里这个群实际的群名（seen，缺群为 undefined），结束等待时只拿它当比较基线，不当成这次的结果。
 function observe(machine, data) {
   let any = false;
   for (const job of pending.values()) {
     if (job.machine !== machine) continue;
-    job.observed = data && data.root === job.root ? OBSERVE[job.op](job, data) : null;
+    const mine = !!data && data.root === job.root;
+    job.observed = mine ? OBSERVE[job.op](job, data) : null;
+    job.seen = mine && job.op === 'rename' ? data.groups.find(one => one.group === job.row)?.title : undefined;
     any = true;
   }
   return any;
@@ -179,7 +182,7 @@ function closeWait(job) {
   pending.delete(job.slot);
   replies.delete(job.rid);
   ui.notes.set(job.slot, { kind: 'error', text: CLOSED });
-  job.done('closed');
+  job.done('closed', job.seen);
   draw();
 }
 // 新建 / 按公钥拉黑写成后清掉发起那个范围、还是提交时那一版的输入（输入框眼下属于它就是输入框，否则在 drafts 里）。
@@ -317,12 +320,14 @@ async function saveTitle(how) {
   ui.notes.delete(slot);
   if (title === r.base) { renameInput.value = r.base; r.synced = r.rev; return draw(); }
   // 成功只把基线推进到新群名；人在途中又改过（哪怕改回旧名）就留着那份新稿，没改过才把输入框换成规范后的新名。
-  await write('rename', r.group, 'groupRename', { group: r.group, title }, { ok: '群名已更新', done: result => renameDraft(r.key, d => {
+  await write('rename', r.group, 'groupRename', { group: r.group, title }, { ok: '群名已更新', done: (result, seen) => renameDraft(r.key, d => {
     if (result === 'ok') {
       Object.assign(d, { base: title, held: generation });
       if (d.rev === rev) Object.assign(d, { value: title, synced: d.rev });
     // 被拒只护住提交的那一版；结束等待护住此刻的稿（未决期间又改过的也算），之后失焦不交，要人显式保存。
-    } else if (result === 'closed' || d.rev === rev) d.rejected = d.rev;
+    // 结束等待时基线换成核对用的那次读里实际的群名（缺群不猜），稿不动：A→B 实际已生效时改回的 A 仍是脏稿，可显式保存。
+    } else if (result === 'closed') Object.assign(d, { rejected: d.rev }, seen === undefined ? {} : { base: seen });
+    else if (d.rev === rev) d.rejected = d.rev;
   }) });
 }
 function cancelTitle() {

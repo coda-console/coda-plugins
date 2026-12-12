@@ -1110,6 +1110,68 @@ test('改名未决期间又改了稿：结束等待护住此刻的稿，结案�
   assert.deepEqual(sentOf(log, 'groupRename').map(([input]) => input.title), ['未决名', '又改了'], '显式保存才重交');
 });
 
+// A→B 实际已生效、回执未决，人又改回 A：结束等待把基线换成同机同身份最新快照里的 B，稿 A 保留；结束等待与失焦零写，
+// ✓ / 回车只向原机原群显式补一笔 A，Esc / × 还原成 B 不写，与 B 相同不写；旧请求的晚到回执不干扰；收起重开（含收起时才结束等待）照旧。
+for (const [how, expanded] of [['✓', true], ['回车', false]]) {
+  test(`改名 A→B 已生效但回执未决、人改回 A 后结束等待（${expanded ? '展开时' : '收起时'}）：基线是快照里的 B，零写入，${how}只补发一次 A，取消还原 B`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const titles = {}, replies = [];
+    const { page, log } = await open(t, { machines: [A, B], answer: {
+      groupSnapshot: () => titled(titles),
+      groupRename: msg => { titles[msg.group] = msg.title; const d = deferred(); replies.push(d); return d.promise.then(() => ({})); },
+    } });
+    const sent = () => sentOf(log, 'groupRename'), save = () => labeled(page, '保存群名'), undo = () => labeled(page, '取消改名');
+    await openGroup(page, '小组');
+    const input = titleInput(page);
+    type(input, '新名');
+    await press(input, 'Enter');
+    await timeout(t);
+    assert.ok(page.text().includes('结果待确认') && page.text().includes('现状：这个群现在叫「新名」。'), '实际已生效，回执未决');
+    type(input, '小组');
+    if (!expanded) { await openGroup(page, '新名'); assert.equal(titleInput(page), undefined); }
+    labeled(page, '结束等待：改群名').click();
+    await flush();
+    if (!expanded) await openGroup(page, '新名');
+    assert.equal(titleInput(page), input);
+    assert.equal(input.value, '小组', '改回的旧名留着');
+    assert.ok(!save().hidden && !disabled(save()) && !undo().hidden, '相对快照里的新名是脏稿，✓ 可用');
+    input.focus();
+    await blur(input);
+    page.intervals[0]();
+    await flush();
+    assert.equal(sent().length, 1, '结束等待与随后失焦、轮询都零写');
+    replies[0].resolve();
+    await flush();
+    assert.ok(!page.text().includes('群名已更新') && input.value === '小组' && !save().hidden, '旧请求的晚到回执不干扰');
+    await openGroup(page, '新名');
+    await openGroup(page, '新名');
+    assert.equal(titleInput(page).value, '小组', '收起重开稿还在');
+    assert.ok(!save().hidden);
+    input.focus();
+    await blur(input);
+    assert.equal(sent().length, 1, '重开后失焦仍零写');
+    await press(input, 'Escape');
+    assert.equal(input.value, '新名', 'Esc 还原成所见的新名');
+    assert.ok(save().hidden);
+    type(input, '小组');
+    undo().click();
+    await flush();
+    assert.equal(input.value, '新名', '× 同样还原');
+    type(input, ' 新名 ');
+    await press(input, 'Enter');
+    assert.equal(sent().length, 1, '与最新群名相同不写');
+    type(input, '小组');
+    if (how === '✓') save().click(); else await press(input, 'Enter');
+    await flush();
+    await press(input, 'Enter');
+    assert.deepEqual(sent(), [[{ group: GROUP, title: '新名' }, 'a'], [{ group: GROUP, title: '小组' }, 'a']], `${how}只向原机原群补发一次 A`);
+    replies[1].resolve();
+    await flush();
+    assert.ok(page.text().includes('群名已更新') && input.value === '小组' && save().hidden);
+    assert.equal(sent().length, 2);
+  });
+}
+
 test('同机同身份的快照里群消失或已不在籍：该群的未决操作、现状与结束等待仍在且只显示一处；不因缺行判成功，别台、换身份都不显示', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let state = 'before', root = ME;
