@@ -228,16 +228,19 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
 
   function list() {
     const at = now();
-    return (targets() ?? []).map(({ targetId, providerId, grant, friend, friendName, label, agent, location, available, shareQuota, grantKind, expiresAt }) => {
+    // `channel`：接入这份授权的好友通道节点（本机收到的那条），页面据此在本机好友表里认出出借方是谁；
+    // `lender`（`{ machine, name }`）是实际出借机，`gateway`（`{ machine, channel }`）是本机经哪条通道、对面哪台接入（托管出借时与出借机不同）。
+    return (targets() ?? []).map(({ targetId, providerId, grant, friend, friendName, label, agent, location, available, shareQuota, grantKind, expiresAt, channel, lender, gateway }) => {
+      const route = { ...(channel ? { channel } : {}), ...(lender ? { lender } : {}), ...(gateway ? { gateway } : {}) };
       if (grantKind === 'packet') {
         const entry = cache.get(targetId), packet = entry?.kind === 'packet' ? entry : null;
-        return { targetId, providerId, grant, friend, friendName, label, agent, location, available, shareQuota: false, grantKind, quota: null,
+        return { targetId, providerId, grant, friend, friendName, label, agent, location, available, ...route, shareQuota: false, grantKind, quota: null,
           packet: { expiresAt: packet?.expiresAt ?? expiresAt ?? null, ...(packet ? { budgetMicroUsd: packet.budgetMicroUsd, spentMicroUsd: packet.spentMicroUsd,
             remainingMicroUsd: packet.remainingMicroUsd, status: packet.packetStatus, unpricedTokens: packet.unpricedTokens, pendingAudit: packet.pendingAudit,
             fetchedAt: packet.fetchedAt, ...(packet.error ? { error: packet.error } : {}) } : {}), ...(entry?.status === 'denied' || entry?.status === 'failed' ? { state: entry.status } : {}) } };
       }
       const entry = shareQuota === true ? cache.get(targetId) : undefined;
-      return { targetId, providerId, grant, friend, friendName, label, agent, location, available, shareQuota,
+      return { targetId, providerId, grant, friend, friendName, label, agent, location, available, ...route, shareQuota,
         quota: entry ? { status: entry.status, ...(entry.reason ? { reason: entry.reason } : {}), ...(entry.observedAt !== undefined ? { observedAt: entry.observedAt } : {}),
           windows: windowsAt(entry, at), fetchedAt: entry.fetchedAt, ...(entry.error ? { error: entry.error } : {}) } : null };
     });

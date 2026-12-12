@@ -124,7 +124,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
             ...(v2 ? { title: display } : {}), runtime: { id: target, author } });
           borrowed.push({ providerId: target, authorizationId: grant, friend: nick(friend), agent: catalogSpec.agent, title: display ?? catalogSpec.title });
           // 借用额度只用这份：不进目录，额度读数变了也不动 catalogRevision。
+          // `lender`：实际出借机（托管出借是目录里验过的 lender，否则就是这条通道对面那台）；`gateway`：本机经哪条好友通道、对面哪台接入。
           targets.push({ targetId: runtimeTarget, providerId: target, grant, bridge: checked.body.bridge, channel: friend.node, scope: friend.scope,
+            lender: { machine: author, name: machineName }, gateway: { machine: friend.machine, channel: friend.node },
             friend: nick(friend), friendName: name, label: display ?? catalogSpec.title, agent: catalogSpec.agent, location: where, available: true,
             // 转借用：校验过的隔离运行时目标（旧目录、没声明 delegatedRuntime 的直连目标也算）都能当转借来源，带上目录规格与上游 lineage（旧端是 []），
             // 转借时沿用网关给它的直连或委托路由。

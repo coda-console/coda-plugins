@@ -8,7 +8,8 @@
 //   pending_adjustments  迟到补账 / 人工核销 / 撤权待办，(grant_id, change_key) 唯一；先封 Core 旧版本再落账，落账后删除；
 //                        补账与核销只对还待核算的轮次，入队与落账两处都核对，同一轮同时只有一笔；
 //   packet_outbox        领取、撤权后要补的目录发布与清理，崩溃重启后接着做；
-//   node_tag             本机随机不透明的节点标记（lineage 防环用，不含机器名、公钥或上游拓扑），只有一行。
+//   node_tag             本机随机不透明的节点标记（lineage 防环用，不含机器名、公钥或上游拓扑），只有一行；
+//   packet_requests      发包带的请求号（lib/request-log.mjs）：与插入红包同一个事务里记下操作、参数指纹与结果（红包视图，含 packetId、分享码、到期），留 30 天。
 // 转发借入目标的红包（source_kind 为 borrowed）：source_id 是本机借入的上游目标 UUID，transit_runtime_id 是本机发布的中转运行时，
 // upstream_lineage_json 是发包时上游目录带的 lineage，三者随红包落盘、此后不变。
 // 状态里的 expired 不落盘：按过期时刻现算，读的时候不写。
@@ -16,6 +17,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { REQUEST_KEEP_MS, replayOf } from './request-log.mjs';
 
 export const PACKET_DB = 'packets.sqlite';
 export const PAUSE_UNRESOLVED = 2;
@@ -98,6 +100,14 @@ CREATE TABLE packet_outbox (
 ALTER TABLE packets ADD COLUMN transit_runtime_id TEXT;
 ALTER TABLE packets ADD COLUMN upstream_lineage_json TEXT;
 CREATE TABLE node_tag (id INTEGER PRIMARY KEY CHECK (id = 1), tag TEXT NOT NULL);
+`, `
+CREATE TABLE packet_requests (
+  request_id TEXT PRIMARY KEY,
+  operation TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  outcome_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 `];
 
 const refuse = (code, message) => Object.assign(new Error(message), { code, effects: 'none' });
@@ -190,19 +200,48 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
     return packetView(row);
   }
 
+  // ---- 请求号 ----
+
+  const requestRow = requestId => {
+    const row = one('SELECT * FROM packet_requests WHERE request_id = ?', requestId);
+    return row ? { requestId: row.request_id, operation: row.operation, fingerprint: row.fingerprint, outcome: JSON.parse(row.outcome_json), createdAt: row.created_at } : null;
+  };
+  // 已记过的同号请求（同号不同参数抛 conflict，超窗抛 request_expired）；没有是 null。
+  const findRequest = request => replayOf(requestRow(request.requestId), request, now());
+  // 须在事务里：清掉过了保留期的，记下这一次。
+  function rememberNow(request, outcome) {
+    const at = now();
+    run('DELETE FROM packet_requests WHERE created_at <= ?', at - REQUEST_KEEP_MS);
+    run('INSERT INTO packet_requests (request_id, operation, fingerprint, outcome_json, created_at) VALUES (?, ?, ?, ?, ?)',
+      request.requestId, request.operation, request.fingerprint, JSON.stringify(outcome), at);
+    return outcome;
+  }
+  // 发包的回答：红包视图加实际总额（每份 × 份数），记下后不再变。
+  const issueOutcome = packet => ({ ...packet, totalMicroUsd: packet.perShareMicroUsd * packet.shares });
+  // 给回已有红包时补记请求号：给 `{ replayed, outcome }`，同号已记过的给回它记下的回答（`replayed: true`）。
+  const remember = (request, packet) => tx(() => {
+    const prior = findRequest(request);
+    return prior ? { replayed: true, outcome: prior.outcome } : { replayed: false, outcome: rememberNow(request, issueOutcome(packet)) };
+  });
+
+  // `request`（可省）：请求号。带了它给 `{ replayed, outcome }`：同号已记过的给回记下的回答（`replayed: true`）；否则与插入红包同一个事务记下回答（红包视图加实际总额）。
+  // 不带请求号照旧给红包视图。
   function createPacket({ packetId, issuerRoot, issuerMachine, sourceKind = 'native', sourceId, transitRuntimeId = null, upstreamLineage = [], agentName,
-    friendMcp = false, perShareMicroUsd, shares, issuedAt, expiresAt, code }) {
+    friendMcp = false, perShareMicroUsd, shares, issuedAt, expiresAt, code, request = null }) {
     const borrowed = sourceKind === 'borrowed';
     if (borrowed && !transitRuntimeId) throw refuse('invalid_input', '转发借入目标的红包须绑定本机中转运行时');
     return tx(() => {
+      const replayed = request && findRequest(request);
+      if (replayed) return { replayed: true, outcome: replayed.outcome };
       // 并发的同号重试（前一次还在签、这一次也签出了）：落盘时再核一次，给回先落盘的那个。
       const prior = issued({ packetId, sourceKind, sourceId, perShareMicroUsd, shares, durationMs: expiresAt - issuedAt });
-      if (prior) return prior;
+      if (prior) return request ? { replayed: false, outcome: rememberNow(request, issueOutcome(prior)) } : prior;
       run(`INSERT INTO packets (packet_id, issuer_root, issuer_machine, source_kind, source_id, transit_runtime_id, upstream_lineage_json, agent_name, friend_mcp,
         per_share_micro_usd, shares, remaining_shares, issued_at, expires_at, status, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
       packetId, issuerRoot, issuerMachine, sourceKind, sourceId, borrowed ? transitRuntimeId : null, borrowed ? JSON.stringify(upstreamLineage) : null,
       agentName, friendMcp ? 1 : 0, perShareMicroUsd, shares, shares, issuedAt, expiresAt, code);
-      return packetView(one('SELECT * FROM packets WHERE packet_id = ?', packetId));
+      const made = packetView(one('SELECT * FROM packets WHERE packet_id = ?', packetId));
+      return request ? { replayed: false, outcome: rememberNow(request, issueOutcome(made)) } : made;
     });
   }
 
@@ -407,6 +446,10 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
     transitSources,
     issued,
     createPacket,
+    findRequest,
+    remember,
+    // 只读查回：不看重试窗口。
+    requestRecord: requestRow,
     packet: id => packetView(one('SELECT * FROM packets WHERE packet_id = ?', id)),
     packets: () => all('SELECT * FROM packets ORDER BY issued_at DESC, packet_id').map(packetView),
     claim,

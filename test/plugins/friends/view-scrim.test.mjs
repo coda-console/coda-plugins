@@ -28,3 +28,29 @@ test('弹层正文是可收缩的滚动区，底部安全区仍在', () => {
   assert.equal(declared(narrow, '.dlg-body', 'overflow-y'), 'auto');
   assert.match(declared(narrow, '.dlg-body:last-child', 'padding-bottom'), /env\(safe-area-inset-bottom/);
 });
+
+// 注释不算选择器的一部分：下面两条按去掉注释的样式表核对。
+const bare = css.replace(/\/\*[\s\S]*?\*\//g, '');
+
+test('表单底部的确认区固定在弹层底部（不随正文滚走），留底部安全区；页面留顶部安全区', () => {
+  const narrow = bare.slice(0, bare.indexOf('@media (min-width: 680px)'));
+  assert.equal(declared(narrow, '.dlg-foot', 'flex'), 'none', '确认区不参与正文的伸缩与滚动');
+  assert.match(declared(narrow, '.dlg-foot', 'padding') ?? '', /env\(safe-area-inset-bottom/);
+  assert.match(declared(narrow, '.page', 'padding') ?? '', /env\(safe-area-inset-top/);
+  assert.equal(declared(narrow, '.page', 'overflow-x'), 'hidden', '窄屏不横向溢出');
+});
+
+test('窄屏：资源选项里同名持有机的「持有机 名字 · 短尾号」单独一行，不收缩、可换行，不被单行省略裁掉', () => {
+  const narrow = bare.slice(0, bare.indexOf('@media (min-width: 680px)'));
+  assert.equal(declared(narrow, '.pick .holder', 'flex'), 'none');
+  assert.equal(declared(narrow, '.pick .holder', 'white-space'), 'normal');
+  assert.equal(declared(narrow, '.pick .holder', 'overflow-wrap'), 'anywhere');
+  assert.equal(declared(bare, '.pick .holder', 'text-overflow'), undefined, 'never ellipsized');
+});
+
+test('窄屏触控：按钮、分段、选择项与行尾菜单的热区不小于 44px', () => {
+  const narrow = bare.slice(0, bare.indexOf('@media (min-width: 680px)'));
+  const rule = rules(narrow).find(r => r.selector.startsWith('.btn, .pill, .segs button, .pick, .kebab'));
+  assert.ok(rule && /min-height\s*:\s*44px/.test(rule.body));
+  assert.equal(declared(narrow, '.kebab, .kebab-slot', 'width'), '44px');
+});

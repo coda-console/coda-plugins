@@ -1,7 +1,7 @@
 // 好友页按成员读数据的纯逻辑：成员列表、按身份归组、按电脑分节。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applyEntry, applyOffline, friendSections, identities, listMembers, memberOf, memberTitles } from '../../../plugins/friends/lib/view-members.mjs';
+import { applyEntry, applyOffline, friendSections, identities, listMembers, memberOf, memberTitles, selectGatewayChannel, spaceFriends } from '../../../plugins/friends/lib/view-members.mjs';
 import { XS_A, XS_B, titleOf } from '../../helpers/accord-keys.mjs';
 
 const KEY = n => `ed25519:${String(n).repeat(64)}`;
@@ -111,4 +111,95 @@ test('channels of one author on a machine make one row there; the same friend on
   const two = [{ node: 'link:1', author: PAL, bound: true, updatedAt: 1 }, { node: 'node:p', author: PAL, bound: true, updatedAt: 2 }];
   const sections = friendSections([member('a', { friends: two }), member('b', { friends: [two[0]] })]);
   assert.deepEqual(sections.map(s => s.rows.map(r => [r.node, r.channels.map(c => c.node)])), [[['node:p', ['node:p', 'link:1']]], [['link:1', ['link:1']]]]);
+});
+
+// ---- 全空间好友读模型与选网关 ----
+
+const SELF_B = KEY(5), PAL2 = KEY(6);
+const cert = (node, over = {}) => ({ node, author: PAL, bound: true, certified: true, scope: 'full', peerNode: `peer-${node}`, machine: 'pm', updatedAt: 10, ...over });
+const kindsOf = list => list.map(f => [f.identityKind, f.rootAuthor, f.memberId, f.connections.map(c => `${c.memberId}/${c.node}`)]);
+
+test('healthy certified channels of one root author on several machines make one person, each channel keeping its own routing metadata', () => {
+  const a = member('a', { friends: [cert('n1', { updatedAt: 5 })] });
+  const b = member('b', { author: SELF_B, friends: [cert('n2', { scope: 'chat', updatedAt: 9 })] });
+  const [pal, ...rest] = spaceFriends([a, b]);
+  assert.equal(rest.length, 0);
+  assert.deepEqual([pal.identityKind, pal.rootAuthor, pal.title, pal.online], ['person', PAL, titleOf(PAL), true]);
+  assert.deepEqual(pal.connections, [
+    { memberId: 'b', memberTitle: 'B', offline: false, selfAuthor: SELF_B, node: 'n2', scope: 'chat', peerNode: 'peer-n2', peerMachine: 'pm', status: 'bound', certified: true, updatedAt: 9, conflict: false },
+    { memberId: 'a', memberTitle: 'A', offline: false, selfAuthor: ME, node: 'n1', scope: 'full', peerNode: 'peer-n1', peerMachine: 'pm', status: 'bound', certified: true, updatedAt: 5, conflict: false },
+  ]);
+  assert.deepEqual(pal.removal, [{ memberId: 'a', nodes: ['n1'] }, { memberId: 'b', nodes: ['n2'] }], 'per-machine removal list in view order');
+});
+
+test('a conflict of the root author on one machine is kept apart in the connections and never takes down its healthy channel on another', () => {
+  const a = member('a', { friends: [cert('bad', { conflict: true, updatedAt: 99 })] }), b = member('b', { friends: [cert('good')] });
+  const [pal, ...rest] = spaceFriends([a, b]);
+  assert.equal(rest.length, 0);
+  assert.deepEqual(pal.connections.map(c => [c.memberId, c.node, c.status, c.conflict]), [['b', 'good', 'bound', false], ['a', 'bad', 'conflict', true]]);
+  assert.equal(pal.online, true);
+  assert.deepEqual(pal.removal, [{ memberId: 'a', nodes: ['bad'] }, { memberId: 'b', nodes: ['good'] }]);
+  const picked = selectGatewayChannel(pal, { recentSuccessMemberIds: ['a'] });
+  assert.deepEqual([picked.channel.memberId, picked.channel.node, picked.fallbacks, picked.reason], ['b', 'good', [], null]);
+});
+
+test('a conflict that is not certified or not bound keeps to its own machine and stays out of the person and its removal list', () => {
+  const a = member('a', { friends: [cert('good')] });
+  const b = member('b', { friends: [cert('bare', { conflict: true, certified: false }), cert('wait', { conflict: true, bound: false })] });
+  const list = spaceFriends([a, b]);
+  assert.deepEqual(kindsOf(list), [['person', PAL, null, ['a/good']], ['machine', null, 'b', ['b/bare', 'b/wait']]]);
+  assert.deepEqual(list[0].removal, [{ memberId: 'a', nodes: ['good'] }]);
+  assert.deepEqual(list[1].removal, [{ memberId: 'b', nodes: ['bare', 'wait'] }]);
+  assert.equal(selectGatewayChannel(list[1]).channel, null);
+});
+
+test('a conflict with no healthy channel of its author anywhere stays a single-machine entry', () => {
+  assert.deepEqual(kindsOf(spaceFriends([member('a', { friends: [cert('bad', { conflict: true })] })])), [['machine', null, 'a', ['a/bad']]]);
+});
+
+test('bare machine bindings, pending, lapsed or missing certificates and channels without a key never join a person; each stays with the machine it came in on', () => {
+  const a = member('a', { friends: [cert('ok'), cert('bare', { certified: null }), cert('lapsed', { certified: false }), cert('wait', { bound: false })] });
+  const b = member('b', { friends: [cert('bare', { certified: false }), { node: 'x', bound: true, certified: true }, { node: 'y', author: 'not-a-key', bound: true, certified: true }] });
+  const list = spaceFriends([a, b]);
+  assert.deepEqual(kindsOf(list), [
+    ['person', PAL, null, ['a/ok']],
+    ['machine', null, 'a', ['a/bare', 'a/lapsed', 'a/wait']],
+    ['machine', null, 'b', ['b/bare']],
+    ['machine', null, 'b', ['b/x']],
+    ['machine', null, 'b', ['b/y']],
+  ]);
+  assert.deepEqual(list.slice(1).map(f => f.online), [false, false, false, false], 'no single-machine entry is a gateway');
+  const pending = spaceFriends([member('a', { friends: [{ node: 'p', author: PAL2 }, { node: 'q' }] })]);
+  assert.deepEqual(pending.map(f => [f.identityKind, f.author, f.memberId, f.title]), [['pending', PAL2, 'a', titleOf(PAL2)], ['pending', null, 'a', 'q']]);
+  for (const entry of list.slice(1)) assert.deepEqual(selectGatewayChannel(entry), { channel: null, fallbacks: [], reason: 'no_usable_channel' }, entry.key);
+});
+
+test('the same node on two machines does not merge across them, and unread members take no part', () => {
+  const bare = { node: 'same', author: PAL2, bound: true };
+  const list = spaceFriends([member('a', { friends: [bare] }), member('b', { friends: [bare] }), member('c', { loaded: false, friends: [cert('n')] })]);
+  assert.deepEqual(kindsOf(list), [['machine', null, 'a', ['a/same']], ['machine', null, 'b', ['b/same']]]);
+});
+
+test('an offline machine keeps its last snapshot but is no gateway; with every gateway offline there is no online gateway', () => {
+  const a = member('a', { offline: true, friends: [cert('n1', { updatedAt: 50 })] }), b = member('b', { friends: [cert('n2', { updatedAt: 1 })] });
+  const [pal] = spaceFriends([a, b]);
+  assert.deepEqual(pal.connections.map(c => [c.memberId, c.offline]), [['a', true], ['b', false]], 'the offline snapshot is still shown');
+  assert.equal(selectGatewayChannel(pal, { recentSuccessMemberIds: ['a'] }).channel.memberId, 'b');
+  b.offline = true;
+  const [down] = spaceFriends([a, b]);
+  assert.equal(down.online, false);
+  assert.deepEqual(selectGatewayChannel(down), { channel: null, fallbacks: [], reason: 'no_online_gateway' });
+});
+
+test('gateway choice goes recent success, then preferred machine, then freshness, then a stable machine order, and can be held to one self identity', () => {
+  const friends = [member('c', { friends: [cert('n3', { updatedAt: 5 })] }), member('a', { friends: [cert('n1', { updatedAt: 5 })] }),
+    member('b', { author: SELF_B, friends: [cert('n2', { updatedAt: 9 })] })];
+  const [pal] = spaceFriends(friends);
+  const order = options => { const { channel, fallbacks } = selectGatewayChannel(pal, options); return [channel, ...fallbacks].map(c => c.memberId); };
+  assert.deepEqual(order(), ['b', 'a', 'c'], 'freshest first, ties by machine id');
+  assert.deepEqual(order({ recentSuccessMemberIds: ['c', 'a'] }), ['c', 'a', 'b']);
+  assert.deepEqual(order({ preferMemberId: 'c' }), ['c', 'b', 'a']);
+  assert.deepEqual(order({ recentSuccessMemberIds: ['a'], preferMemberId: 'c' }), ['a', 'c', 'b']);
+  assert.deepEqual(order({ selfAuthor: ME }), ['a', 'c']);
+  assert.deepEqual(selectGatewayChannel(pal, { selfAuthor: KEY(7) }).reason, 'no_usable_channel');
 });

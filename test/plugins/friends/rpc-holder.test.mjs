@@ -6,16 +6,19 @@ import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import assert from 'node:assert/strict';
 import { pointProblem } from '@coda-console/protocol/validate';
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fsp, { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { activate, deactivate } from '../../../plugins/friends/main.mjs';
+import { createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { ANSWER_KEEP_MS, POLL_MS, createHolder } from '../../../plugins/friends/lib/rpc-holder.mjs';
 import { answerId, callRecord, cancelRecord, grantRecord, idempotencyKey, requestId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { LIMITS, commandInfo, createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
+import { requestOf } from '../../../plugins/friends/lib/request-log.mjs';
 import { createAuditLog } from '../../../plugins/remote-exec/lib/audit.mjs';
 import { exec as runRemoteExec } from '../../../plugins/remote-exec/lib/exec.mjs';
 import { outputRoot } from '../../../plugins/remote-exec/lib/output.mjs';
@@ -2123,9 +2126,10 @@ test('coda self grants.list, grants.grant, grants.revoke and ledger.list go thro
   t.after(async () => { deactivate(); host.close(); await rm(dir, { recursive: true, force: true }); });
   await activate(routed(host, { accord, exec, targets }));
   const self = (name, input) => host.self(name, input);
-  assert.deepEqual(await self('grants.list'), { certState: 'active', admitting: true, corrupt: null, grants: [] });
+  assert.deepEqual(await self('grants.list'), { certState: 'active', admitting: true, corrupt: null, grants: [], idempotentRequests: true });
   const granted = await self('grants.grant', { friend: F1, target: { kind: MACHINE, id: 'rx-1' } });
-  assert.deepEqual(granted, { grant: granted.grant, friend: F1, target: { kind: MACHINE, id: 'rx-1', name: 'box' }, createdAt: granted.createdAt, status: 'available' });
+  assert.deepEqual(granted, { grant: granted.grant, friend: F1, granteePerson: true, target: { kind: MACHINE, id: 'rx-1', name: 'box', owner: granted.target.owner }, createdAt: granted.createdAt, status: 'available' });
+  assert.equal(typeof granted.target.owner, 'string');
   await self('grants.grant', { friend: F2, target: { kind: MACHINE, id: 'rx-1' } });
   const status = async () => (await self('grants.list')).grants.map(row => [row.friend, row.status]).sort();
   assert.deepEqual(await status(), [[F1, 'available'], [F2, 'available']]);
@@ -2935,4 +2939,139 @@ test('through the view messages a failed grants.grant or grants.restrict replies
   assert.equal((await ask('grants.restrict', { grant: 'nope' })).code, 'not_found');
   const changed = await ask('grants.restrict', { grant: granted.value.grant });
   assert.deepEqual([changed.ok, 'code' in changed, 'restrict' in changed.value], [true, false, false]);
+});
+
+// ---- 写操作的请求号（requestId）与只读查回 ----
+
+test('grants.list and a grant say whether the friend was a person when granted and which machine actually holds the target', async t => {
+  const h = await holderOf(t);
+  await h.grant(F1);
+  await h.grant(F2);
+  const rows = new Map((await h.holder.self['grants.list']()).grants.map(row => [row.friend, row]));
+  assert.deepEqual([rows.get(F1).granteePerson, rows.get(F2).granteePerson], [true, false]);
+  assert.equal(rows.get(F1).target.owner, TEST_OWNER);
+});
+
+test('a grant with a requestId is signed once and its first answer is kept: a retry, even after the target went off, the grant was revoked and the module restarted, gives back that same answer; lookup returns it, an unknown id is not-found', async t => {
+  const h = await holderOf(t);
+  const input = { friend: F1, target: { kind: MACHINE, id: 'rx-1' }, requestId: 'req-1' };
+  const first = await h.holder.self['grants.grant'](input);
+  assert.deepEqual([first.status, first.granteePerson, first.target.owner], ['available', true, TEST_OWNER]);
+  h.targets.set('rx-1', { status: { available: false } });
+  await h.holder.self['grants.revoke']({ grant: first.grant });
+  assert.deepEqual(await h.holder.self['grants.grant'](input), first, 'the first answer, not the grant as it is now');
+  assert.equal(h.published('friends/rpc-grant').filter(call => call.audience?.length).length, 1, 'signed once');
+  assert.equal((await h.store.listGrants()).length, 1);
+  h.stop();
+  const again = await holderOf(t, { ...h });
+  assert.deepEqual(await again.holder.self['grants.grant'](input), first);
+  assert.deepEqual(await again.holder.self['grants.lookup']({ requestId: 'req-1' }), { status: 'found', operation: 'grants.grant', outcome: first });
+  assert.deepEqual(await again.holder.self['grants.lookup']({ requestId: 'req-x' }), { status: 'not-found' });
+  await assert.rejects(again.holder.self['grants.lookup']({}), { code: 'invalid_input' });
+});
+
+test('grants.lookup only reads remote-exec requests: an Agent grant request in the shared request table, pending or done, is not-found and never described as a remote-exec grant', async t => {
+  const h = await holderOf(t);
+  const agentRow = id => ({ id, holder: { machine: MK }, subject: { kind: 'rootAuthor', key: F1 }, label: 'Claude', agent: '00000000-0000-4000-8000-010000000002', createdAt: h.clock.now });
+  const pending = requestOf('agents.grant', { agent: 'a', requestId: 'req-agent-pending' });
+  await h.store.addAgentGrant(agentRow('00000000-0000-4000-8000-0000000000e1'), { request: pending, pending: {} });
+  const done = requestOf('agents.revoke', { grant: 'g', requestId: 'req-agent-done' });
+  await h.store.addAgentGrant(agentRow('00000000-0000-4000-8000-0000000000e2'), { request: done });
+  assert.equal((await h.store.lookupRequest('req-agent-pending')).status, 'pending');
+  for (const requestId of ['req-agent-pending', 'req-agent-done'])
+    assert.deepEqual(await h.holder.self['grants.lookup']({ requestId }), { status: 'not-found' }, requestId);
+});
+
+test('the same requestId arriving twice at once is one grant, one signature, one answer; at once with other parameters it is a conflict', async t => {
+  const h = await holderOf(t);
+  const input = { friend: F1, target: { kind: MACHINE, id: 'rx-1' }, requestId: 'req-c' };
+  const [one, two] = await Promise.all([h.holder.self['grants.grant'](input), h.holder.self['grants.grant'](input)]);
+  assert.deepEqual(two, one);
+  assert.equal(h.published('friends/rpc-grant').length, 1);
+  const results = await Promise.allSettled([h.holder.self['grants.revoke']({ grant: one.grant, requestId: 'req-d' }), h.holder.self['grants.revoke']({ grant: 'other', requestId: 'req-d' })]);
+  assert.deepEqual(results.map(r => r.status), ['fulfilled', 'rejected']);
+  assert.equal(results[1].reason.code, 'conflict');
+});
+
+test('a revoke between looking for a live grant and writing does not hand back the old grant id: the grant that took effect is the one answered and signed', async t => {
+  const h = await holderOf(t);
+  const old = await h.grant(F1);
+  let raced = false;
+  h.stop();
+  const again = await holderOf(t, { ...h, wrapStore: store => ({ ...store,
+    addGrant: async (fields, ended, options) => {
+      if (options?.reuseOnly && !raced) { raced = true; await store.revokeGrant(old.grant); }
+      return store.addGrant(fields, ended, options);
+    } }) });
+  const made = await again.holder.self['grants.grant']({ friend: F1, target: { kind: MACHINE, id: 'rx-1' }, requestId: 'req-r' });
+  const live = (await again.store.listGrants()).filter(row => row.revokedAt === undefined);
+  assert.deepEqual([live.length, live[0].id === made.grant, made.grant === old.grant], [1, true, false]);
+  assert.equal((await again.holder.self['grants.lookup']({ requestId: 'req-r' })).outcome.grant, made.grant);
+});
+
+test('a revoke lands even when the in-flight table cannot be read: the grant is revoked on disk, the answer says the cancel progress is unknown, and a retry gives that same answer', async t => {
+  const h = await holderOf(t);
+  const granted = await h.grant(F1);
+  await writeFile(join(h.dir, 'rpc', 'inflight.json'), '不是 JSON');
+  const revoked = await h.holder.self['grants.revoke']({ grant: granted.grant, requestId: 'req-i' });
+  assert.deepEqual([revoked.status, revoked.cancel], ['revoked', 'unknown']);
+  assert.equal((await h.store.getGrant(granted.grant)).revokedAt, START, 'the revoke is on disk');
+  assert.deepEqual(await h.holder.self['grants.revoke']({ grant: granted.grant, requestId: 'req-i' }), revoked);
+  assert.deepEqual((await h.holder.self['grants.lookup']({ requestId: 'req-i' })).outcome, revoked);
+});
+
+test('a revoke whose answer cannot be recorded (the second write of the request fails) still lands, still cancels the submitted call, and lookup answers it as revoked with the cancel progress unknown', async t => {
+  const h = await holderOf(t);
+  const { grant } = await h.grant();
+  h.exec.plan = () => 'hang';
+  const body = send(h, { grant });
+  await h.settle();
+  assert.equal(h.exec.pending(), 1);
+  // 撤权与意图那一次写进去，之后记回答的那一次写不进去。
+  let writes = 0;
+  const real = fsp.rename, patch = mock.method(fsp, 'rename', async (from, to) => {
+    if (String(to).endsWith('grants.json') && ++writes === 2) throw Object.assign(new Error('磁盘满了'), { code: 'ENOSPC' });
+    return real(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { patch.mock.restore(); syncBuiltinESMExports(); });
+  const revoked = await h.holder.self['grants.revoke']({ grant, requestId: 'req-w' });
+  patch.mock.restore();
+  syncBuiltinESMExports();
+  assert.equal(revoked.status, 'revoking');
+  assert.equal((await h.store.getGrant(grant)).revokedAt, START, 'the revoke is on disk');
+  await h.settle();
+  assert.equal((await h.store.get(F1, body.request)).canceled, true, 'the cancel was still scheduled');
+  assert.deepEqual(h.answers(F1, body.request), ['running', 'failed']);
+  const found = await h.holder.self['grants.lookup']({ requestId: 'req-w' });
+  assert.deepEqual([found.status, found.outcome.grant, found.outcome.status, found.outcome.cancel], ['found', grant, 'revoked', 'unknown']);
+});
+
+test('the same requestId with other parameters is a conflict and grants nothing; a revoke with a requestId revokes once and a retry gives back the same answer', async t => {
+  const h = await holderOf(t);
+  const granted = await h.holder.self['grants.grant']({ friend: F1, target: { kind: MACHINE, id: 'rx-1' }, requestId: 'req-1' });
+  await assert.rejects(h.holder.self['grants.grant']({ friend: F2, target: { kind: MACHINE, id: 'rx-1' }, requestId: 'req-1' }), { code: 'conflict' });
+  assert.equal((await h.store.listGrants()).length, 1, 'no grant for F2');
+  const revoked = await h.holder.self['grants.revoke']({ grant: granted.grant, requestId: 'req-2' });
+  h.clock.now += 5_000;
+  assert.deepEqual(await h.holder.self['grants.revoke']({ grant: granted.grant, requestId: 'req-2' }), revoked);
+  assert.deepEqual((await h.holder.self['grants.lookup']({ requestId: 'req-2' })).outcome, revoked);
+  // 超出重试窗口：同号写报 request_expired，查回照样找得到。
+  h.clock.now = START + 24 * 60 * MINUTE;
+  await assert.rejects(h.holder.self['grants.revoke']({ grant: granted.grant, requestId: 'req-2' }), { code: 'request_expired' });
+  assert.equal((await h.holder.self['grants.lookup']({ requestId: 'req-2' })).status, 'found');
+});
+
+test('a grant with a requestId, accepted and held in its target probe before anything is on disk, is pending in grants.lookup and not-found in agents.lookup of the shared request table; released, it lands and lookup finds it', async t => {
+  const h = await holderOf(t);
+  const lending = createLending(h.host.coda, { store: h.store });
+  const release = h.exec.holdRouting();
+  const granting = h.holder.self['grants.grant']({ friend: F1, target: { kind: MACHINE, id: 'rx-1' }, restrict: DIRS, requestId: 'req-early' });
+  await until(() => probesOf(h).length === 1, '授出挂在目标探测上');
+  assert.equal(await h.store.lookupRequest('req-early'), null, 'nothing is on disk yet');
+  assert.deepEqual(await h.holder.self['grants.lookup']({ requestId: 'req-early' }), { status: 'pending' });
+  assert.deepEqual(await lending.self['agents.lookup']({ requestId: 'req-early' }), { status: 'not-found' }, 'agents.lookup does not claim a grants.* write');
+  release();
+  const granted = await granting;
+  assert.deepEqual(await h.holder.self['grants.lookup']({ requestId: 'req-early' }), { status: 'found', operation: 'grants.grant', outcome: granted });
 });

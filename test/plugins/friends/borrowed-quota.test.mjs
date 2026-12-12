@@ -466,7 +466,8 @@ test('the directory carries shareQuota into the borrowed targets, and neither it
   await h.gateway.start();
   const [one] = h.gateway.targets();
   assert.ok(typeof one.friendName === 'string' && one.friendName);
-  assert.deepEqual(one, { targetId: one.targetId, providerId: RUNTIME, grant: GRANT, bridge: BRIDGE_ID, channel: 'node:f', scope: SCOPE, friend: F, friendName: one.friendName,
+  assert.deepEqual(one, { targetId: one.targetId, providerId: RUNTIME, grant: GRANT, bridge: BRIDGE_ID, channel: 'node:f', scope: SCOPE,
+    lender: { machine: F, name: 'Studio' }, gateway: { machine: F, channel: 'node:f' }, friend: F, friendName: one.friendName,
     label: 'Antigravity · Studio', agent: 'antigravity', location: '好友 · Studio', available: true, shareQuota: true,
     lineage: [], catalog: { agent: 'antigravity', title: 'Antigravity', models: [], defaultModel: '', efforts: [], isolated: true } });
   assert.equal(h.puts.length, 1);
@@ -524,7 +525,7 @@ const pluginDir = fileURLToPath(new URL('../../../plugins/friends/', import.meta
 test('the manifest declares the usage read, the resource implementation and the record command, and the command is executable', async () => {
   const manifest = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'));
   // 结算权限是可选的：Level 61–68 的旧宿主照常装上跑普通借用，发红包由 grantSettlement 门禁提示升级。
-  assert.equal(manifest.engines.coda, 61);
+  assert.equal(manifest.engines.coda, 72);
   assert.deepEqual(manifest.uses['coda/usage@1'], ['read', 'executions']);
   assert.deepEqual(manifest.optionalUses['coda/usage@1'], ['settlement']);
   assert.ok(manifest.contributes.protocolImplementations.includes('coda/resource@1'));
@@ -620,4 +621,11 @@ test('a delegated directory target carries its lineage and catalog for relaying,
   assert.deepEqual((await targetsOf(['mac-mini'])).targets, []);
   const tiers = { manual: 'default', auto: null, full: null, safe: [], default: 'manual' };
   assert.deepEqual((await targetsOf([TAG], tiers)).targets[0].catalog.tiers, tiers, '上游声明的档位原样保留');
+});
+
+test('a borrowed target says which machine actually lends it and which friend channel it comes in through, kept apart when a friend hosts it for another lender', () => {
+  const lender = { machine: `ed25519:${'1'.repeat(64)}`, name: '书房' }, gateway = { machine: `ed25519:${'2'.repeat(64)}`, channel: 'node:friend' };
+  const h = rig({ targets: [target({ lender, gateway }), target({ targetId: 'target-2', grantKind: 'packet', shareQuota: false, lender, gateway })] });
+  assert.deepEqual(h.quota.list().map(one => [one.channel, one.lender, one.gateway]), [['node:friend', lender, gateway], ['node:friend', lender, gateway]]);
+  assert.deepEqual(rig({ targets: [target()] }).quota.list()[0].lender, undefined, 'an older directory without it still lists');
 });

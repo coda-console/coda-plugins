@@ -111,7 +111,7 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
       self ??= entry.owner;
       const holder = entry.labels?.[LABEL_HOLDER], grant = entry.labels?.[LABEL_GRANT], tail = entry.labels?.[LABEL_TAIL];
       if (known.has(key) || !isAuthor(holder) || !grant) continue;
-      known.set(key, { holder, grant, grantee: null, spec: entry.spec, stem: entry.spec.name.slice(0, entry.spec.name.lastIndexOf('#')), tail, offered: false, present: false });
+      known.set(key, { holder, grant, grantee: null, spec: entry.spec, stem: entry.spec.name.slice(0, entry.spec.name.lastIndexOf('#')), tail, offered: false, present: false, scopeSynced: false });
     }
     for (const [key, { friend, body }] of found) {
       known.set(key, { holder: body.holder, grant: body.grant, grantee: body.grantee, spec: body.spec, restrict: body.restrict, ...stemOf(body.spec.name, friend), offered: body.available, present: true });
@@ -369,7 +369,7 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
   // 好友授给本机的代理记录（给好友页读，只读）：给了 `friend`（好友的公钥）就只列这位好友的，按他通道背后的机器钥匙筛。
   // 名字取空间里登记着这一授权的那条代理记录的（去重让给别的机器的，取那台的；哪儿都没登记是 null）。
   // 状态：available 可用，或 PROBLEMS 里的原因（off、channel、author、sign）。`restrict` 是授权的范围（仅限目录的才有，没有是整台机器），只用来展示；
-  // 重启后授权记录还没重新读到的行（status 是 channel）没有它。
+  // 重启后授权记录还没重新读到的行（status 是 channel）不知道范围：带 `scope: 'unsynced'`，不能当成整台机器。
   // 页面要给好友身份片段上统一昵称样式：machineName、ownerAuthor、ownerTitle（name 里 `<machineName>@` 之后的部分，与 name 严格一致）三项齐全才带，
   // 重启后读不到拆分信息、或 name 沿用的不是这个机器名的，一项都不带，页面照旧显示 name。
   async function list({ friend } = {}) {
@@ -378,7 +378,7 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
     const me = await identity(), holders = new Set(me.friends.filter(one => friend === undefined || one.author === friend).map(one => one.machine));
     return [...known].filter(([, grant]) => friend === undefined || holders.has(grant.holder))
       .map(([key, grant]) => ({ key, grant: grant.grant, holder: grant.holder, name: grant.title, os: grant.spec.os, user: grant.spec.user, status: problemOf(grant, me) ?? 'available',
-        ...(grant.restrict ? { restrict: grant.restrict } : {}), ...ownerParts(grant) }));
+        ...(grant.restrict ? { restrict: grant.restrict } : {}), ...(grant.scopeSynced === false ? { scope: 'unsynced' } : {}), ...ownerParts(grant) }));
   }
 
   // 名字沿用别家登记的那条时，要它的完整尾号与本机这一行的相同（尾号与公钥一一对应），才说明名字里的好友身份就是 ownerAuthor。

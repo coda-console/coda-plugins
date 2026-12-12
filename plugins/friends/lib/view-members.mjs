@@ -2,7 +2,7 @@
 // 页面不自己选机器：App 的全局视图里有哪几台，页面就显示哪几台；数据是目录里的 friends/machine@1，没有这条记录的成员（没装插件、旧版）不出节。
 
 import { identityTitles, shortAuthor } from 'coda-view://lib/v1/accord.js';
-import { certStateOf, mergeFriendRows } from './friends.mjs';
+import { certStateOf, mergeFriendRows, statusOf } from './friends.mjs';
 
 /** 页面上全部成员的本人 author 与全部好友的 author 一起算的展示名（author → 标题）：跨电脑的同昵称同尾号撞号时向左加位。 */
 const authorsOf = members => members.flatMap(m => [m.author, ...m.friends.map(friend => friend.author)]);
@@ -61,4 +61,73 @@ export function friendSections(members, titles = memberTitles(members)) {
     offline: member.offline,
     rows: mergeFriendRows(member.friends, { titles, shortAuthor }),
   }));
+}
+
+// ---- 全空间好友：按有效个人证书的 rootAuthor 聚合各成员机的通道 ----
+
+const AUTHOR = /^ed25519:[0-9a-f]{64}$/;
+const CHANNEL_RANK = { bound: 0, pending: 1, conflict: 2 };
+const compareText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+/** 已互认、带有效个人证书、作者是合法公钥的通道；其中无冲突的才能归入全空间个人好友，有冲突的只附在同作者的个人好友上。 */
+const isCertifiedBinding = friend => friend.bound === true && friend.certified === true && AUTHOR.test(friend.author ?? '');
+const isPersonChannel = friend => isCertifiedBinding(friend) && !friend.conflict;
+/** 能当网关的通道（不看离线）：个人好友（合法 rootAuthor）上已互认、已认证、无冲突的通道；单机条目的一律不算。 */
+const isGatewayChannel = (friend, c) => friend.identityKind === 'person' && AUTHOR.test(friend.rootAuthor ?? '') && c.status === 'bound' && c.certified && !c.conflict;
+
+const channelFrom = (member, friend) => ({ memberId: member.id, memberTitle: member.name, offline: member.offline, selfAuthor: member.author,
+  node: friend.node, scope: friend.scope, peerNode: friend.peerNode ?? null, peerMachine: typeof friend.machine === 'string' && friend.machine ? friend.machine : null,
+  status: statusOf(friend), certified: friend.certified === true, updatedAt: friend.updatedAt ?? 0, conflict: Boolean(friend.conflict) });
+
+const byChannel = (a, b) => CHANNEL_RANK[a.status] - CHANNEL_RANK[b.status] || b.updatedAt - a.updatedAt || compareText(a.memberId, b.memberId) || compareText(a.node, b.node);
+
+/** 移除用的成员通道清单：按成员（视图顺序）列出它上面这个好友的全部通道节点；单机移除取其中一项，全空间移除逐项去做。 */
+const removalOf = (connections, members) => members.map(m => m.id)
+  .map(memberId => ({ memberId, nodes: connections.filter(c => c.memberId === memberId).map(c => c.node).sort(compareText) }))
+  .filter(item => item.nodes.length);
+
+/**
+ * 全空间好友读模型（读到记录的成员才参与，顺序是第一次出现的顺序）：
+ * - 个人好友（`identityKind: 'person'`）：作者在任一成员机上有健康的已认证通道（见 isPersonChannel）就以它为 `rootAuthor` 合成一个，
+ *   跨机收齐这些健康通道；同一作者已互认、已认证的冲突通道也收进 `connections`（`conflict: true`，不参与选路），不影响别的机器上的健康通道。
+ * - 其余通道（裸机器绑定、待互认、证书失效、无作者公钥，未认证或未互认的冲突，以及没有健康通道可依附的冲突）绝不并入个人好友，按接入它的成员机各自成条：
+ *   同一台上同一作者（无作者按节点）一条，`identityKind` 已互认或冲突为 'machine'、待互认为 'pending'，`memberId` 是那台机器。
+ * 每条好友带 `connections`（通道的路由元数据，健康的在前、更新新的在前）、`online`（有在线的健康已认证通道）与 `removal`（见 removalOf）。
+ */
+export function spaceFriends(members, titles = memberTitles(members)) {
+  const loaded = members.filter(m => m.loaded);
+  const people = new Set(loaded.flatMap(m => m.friends.filter(isPersonChannel).map(f => f.author)));
+  const entries = new Map();
+  for (const member of loaded) {
+    for (const friend of member.friends) {
+      const person = people.has(friend.author) && isCertifiedBinding(friend);
+      const key = person ? `person:${friend.author}` : `${member.id}:${friend.author ? `a:${friend.author}` : `n:${friend.node}`}`;
+      if (!entries.has(key)) {
+        entries.set(key, person ? { key, identityKind: 'person', rootAuthor: friend.author, memberId: null, title: titles.get(friend.author) ?? shortAuthor(friend.author), connections: [] }
+          : { key, identityKind: 'pending', rootAuthor: null, author: friend.author ?? null, memberId: member.id, title: titles.get(friend.author) ?? friend.node, connections: [] });
+      }
+      entries.get(key).connections.push(channelFrom(member, friend));
+    }
+  }
+  return [...entries.values()].map(entry => {
+    entry.connections.sort(byChannel);
+    if (entry.identityKind !== 'person' && entry.connections.some(c => c.status !== 'pending')) entry.identityKind = 'machine';
+    entry.online = entry.connections.some(c => isGatewayChannel(entry, c) && !c.offline);
+    entry.removal = removalOf(entry.connections, loaded);
+    return entry;
+  });
+}
+
+/**
+ * 给一个全空间好友选网关通道（纯函数）：只用在线、无冲突、已互认且已认证的通道（`selfAuthor` 给了就只用这个本方身份的），
+ * 排序是近期成功（`recentSuccessMemberIds` 越靠前越近）→ `preferMemberId` → 通道更新新的 → `memberId`、节点名稳定兜底。
+ * 返回 `{ channel, fallbacks, reason }`：`fallbacks` 是其余可用通道（只供只读重试）；选不出时 `channel` 为 null，
+ * `reason` 为 'no_online_gateway'（有可用通道但所在网关全部离线）或 'no_usable_channel'。
+ */
+export function selectGatewayChannel(friend, { recentSuccessMemberIds = [], preferMemberId, selfAuthor } = {}) {
+  const usable = friend.connections.filter(c => isGatewayChannel(friend, c) && (!selfAuthor || c.selfAuthor === selfAuthor));
+  const recent = c => { const i = recentSuccessMemberIds.indexOf(c.memberId); return i < 0 ? Infinity : i; };
+  const ranked = usable.filter(c => !c.offline).sort((a, b) => recent(a) - recent(b) || (b.memberId === preferMemberId) - (a.memberId === preferMemberId)
+    || b.updatedAt - a.updatedAt || compareText(a.memberId, b.memberId) || compareText(a.node, b.node));
+  const [channel = null, ...fallbacks] = ranked;
+  return { channel, fallbacks, reason: channel ? null : usable.length ? 'no_online_gateway' : 'no_usable_channel' };
 }

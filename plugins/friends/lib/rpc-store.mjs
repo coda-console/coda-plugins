@@ -7,6 +7,7 @@
 //                  其中未撤销的记 `legacyDirect: true` 保留原 v1 直连身份（直连开新轮与 v1 目录的隔离目标都认它；显式 v4 单机行、rootAuthor 行与已撤销的行不带，撤销时也会删掉它）。
 //                  同时清掉所有 Agent 行里历史残留的 `shareQuota`；非 UUID `agent` 的极老行保持原样（v4 行要求 UUID），只清残留的 `shareQuota`。无变化不写盘，幂等。
 //                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
+//                  写操作带了请求号（requestId）的，`requests` 一项记下请求号、操作、参数指纹与结果（lib/request-log.mjs），与授权行同一次原子写入；旧版读到它不认，写回时丢掉。
 //   agent-participants.json  隔离会话的参与者映射。v2 增加经委托的参与者与授权的绑定，保留至撤权后供续接和回查时核对。
 //   inflight.json  在途与去重表（持有方）：键是 (调用方作者, 请求号)，状态只进不退，终态先落盘。
 //   outgoing.json  发出表（调用方）：本人查账用；也存着请求正文与核对回答要的各项（发出时的作者、持有方、授权号、摘要），重启后收尾、补发取消、撤回都照它。
@@ -18,6 +19,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { lookupId, pruneRecords, recordFor, recordIn, recordOk, replayOf, requestTable } from './request-log.mjs';
 import { agentLabelOk, agentSubject, agentSubjectOk, isAuthor, isUuid, matchesAgentSubject, rebuildExecInput, requestDigest, restrictOk } from './rpc-format.mjs';
 
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
@@ -106,7 +108,7 @@ const TABLES = {
     ok: entry => isPlain(entry) && ['grant', 'target', 'participant'].every(key => uuid(entry[key]))
       && (entry.delegated === true ? entry.mapped === undefined && optional(entry.isolation, peer => isPlain(peer)
         && isAuthor(peer.machine) && optional(peer.rootAuthor, isAuthor)) : entry.delegated === undefined && uuid(entry.mapped)) },
-  grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id,
+  grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id, requests: true,
     version: entries => {
       const rows = Object.values(entries);
       return rows.some(entry => isAgentRow(entry) && entry.legacyDirect === true) ? 5
@@ -135,9 +137,11 @@ async function writeAtomic(dir, name, text) {
 }
 
 // 整张表的毛病：形状不对、有项不合格、键与项对不上；没毛病给 null。读盘与每次写入都过它。
-function tableProblem({ field, ok, keyOf, version }, parsed) {
+function tableProblem({ field, ok, keyOf, version, requests }, parsed) {
   if (!isPlain(parsed) || !isPlain(parsed[field]) || parsed.v !== (version?.(parsed[field]) ?? 1)) return '形状不对';
   for (const [key, entry] of Object.entries(parsed[field])) if (!ok(entry) || keyOf(entry) !== key) return `项 ${key} 形状不对`;
+  if (parsed.requests !== undefined && (!requests || !isPlain(parsed.requests)
+    || Object.entries(parsed.requests).some(([key, record]) => !recordOk(record) || record.requestId !== key))) return '请求号记录形状不对';
   return null;
 }
 
@@ -145,18 +149,18 @@ async function readTable(dir, table) {
   const { file, field } = table;
   let text;
   try { text = await readFile(join(dir, file), 'utf8'); } catch (e) {
-    if (e?.code === 'ENOENT') return {};
+    if (e?.code === 'ENOENT') return { entries: {}, requests: {} };
     throw e;
   }
   let parsed;
   try { parsed = JSON.parse(text); } catch { throw corrupt(file, '不是合法的 JSON'); }
   const problem = tableProblem(table, parsed);
   if (problem) throw corrupt(file, problem);
-  return parsed[field];
+  return { entries: parsed[field], requests: parsed.requests ?? {} };
 }
 
-function writeTable(dir, table, entries) {
-  const value = { v: table.version?.(entries) ?? 1, [table.field]: entries }, problem = tableProblem(table, value);
+function writeTable(dir, table, entries, requests) {
+  const value = { v: table.version?.(entries) ?? 1, [table.field]: entries, ...(requests && Object.keys(requests).length ? { requests } : {}) }, problem = tableProblem(table, value);
   if (problem) throw invalid(`${table.file} 要写的内容不合格：${problem}`);
   return writeAtomic(dir, table.file, `${JSON.stringify(value, null, 2)}\n`);
 }
@@ -200,55 +204,136 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     chain = run.then(() => {}, () => {});
     return run;
   };
-  const load = name => readTable(dir, TABLES[name]);
-  const save = (name, entries) => writeTable(dir, TABLES[name], entries);
+  // grants.json 的请求号记录（无原型表）：每次读授权表时换成盘上的那份，写授权表时一并写回（读改写都在队里，不会串）。
+  let requests = requestTable();
+  const load = async name => {
+    const read = await readTable(dir, TABLES[name]);
+    if (name === 'grants') requests = requestTable(read.requests);
+    return read.entries;
+  };
+  const save = (name, entries) => writeTable(dir, TABLES[name], entries, name === 'grants' ? requests : undefined);
+  // 带请求号的写：已有同号记录给回它（同号不同参数抛 conflict，超窗抛 request_expired）；`remember` 把这次的结果记进去，随下一次 save 落盘。
+  const replay = request => replayOf(request && recordIn(requests, request.requestId), request, now());
+  const remember = (request, outcome) => {
+    if (!request) return;
+    pruneRecords(requests, now());
+    requests[request.requestId] = recordFor(request, outcome, now());
+  };
+  // 副作用要在落盘之后做完才有回答的写（Agent 授权的目录同步、撤权清理，远程执行撤权读在途表）：先与授权行同一次落盘记一条 `status: 'pending'` 的意图
+  // （带授权号、`pending` 里给的各项与刚落盘的那一行 `grantSnapshot`），副作用做完再用 completeRequest 换成带回答的完成记录。不带请求号的照旧只给回答。
+  const memo = (request, entry, respond, pending) => {
+    if (!request || !pending) {
+      const outcome = respond(entry);
+      remember(request, outcome);
+      return outcome;
+    }
+    pruneRecords(requests, now());
+    requests[request.requestId] = { requestId: request.requestId, operation: request.operation, fingerprint: request.fingerprint, status: 'pending', ...pending,
+      grant: entry.id, grantSnapshot: entry, createdAt: now() };
+    return undefined;
+  };
+  // 写完副作用后定下回答：把这条记录（意图或已有的完成记录）换成带 `outcome` 的完成记录，保留首次的时刻。
+  const completeRequest = (requestId, outcome) => serial(async () => {
+    const grants = await load('grants'), record = recordIn(requests, requestId);
+    if (!record) return null;
+    requests[requestId] = recordFor(record, outcome, record.createdAt);
+    await save('grants', grants);
+    return requests[requestId];
+  });
+  // 写操作的结果：调用方给 `respond(row)`（同步、按首次写入那一刻拼出给调用方的完整回答）就记它，不给记授权行的要点。
+  const execOutcome = entry => ({ grant: entry.id, friend: entry.grantee, target: entry.target, createdAt: entry.createdAt, ...(entry.restrict ? { restrict: entry.restrict } : {}),
+    ...(entry.revokedAt === undefined ? {} : { revokedAt: entry.revokedAt }) });
+  const agentOutcome = entry => ({ grant: entry.id, agent: entry.agent, subject: agentSubject(entry), ...(entry.label === undefined ? {} : { label: entry.label }),
+    createdAt: entry.createdAt, ...(entry.quota ? { quota: entry.quota } : {}), ...(entry.revokedAt === undefined ? {} : { revokedAt: entry.revokedAt }) });
+  // 写之前先看一眼（处理函数据此在做任何检查与副作用之前给回原结果）：给记录或 null。
+  const findRequest = request => serial(async () => { await load('grants'); return replay(request); });
+  // 只读查回：不看窗口，只看记录还在不在。
+  const lookupRequest = requestId => serial(async () => { lookupId({ requestId }); await load('grants'); return recordIn(requests, requestId); });
 
   // ---- 授权 ----
 
-  // 形状不对是调用方的错；`target` 是固定的 { owner, provider, kind, id }；`restrict` 是授权的范围，不给是整台机器。给 `{ created, entry }`。
-  // 同一把机器钥匙、同一位好友、同一个目标已有没撤的授权：原样给回那一条（`created: false`），不生成授权号、不写盘（重试授予不会多出一条撤不干净的）。
+  // 形状不对是调用方的错；`target` 是固定的 { owner, provider, kind, id }；`restrict` 是授权的范围，不给是整台机器。给 `{ created, replayed, entry, outcome }`。
+  // 同一把机器钥匙、同一位好友、同一个目标已有没撤的授权：原样给回那一条（`created: false`），不生成授权号（重试授予不会多出一条撤不干净的）；范围不同的给 `mismatch: true`，不记请求号。
   // 撤了的不算；`ended(grant)` 给原因的（调用方还没落盘的失效，同 markSubmitted）也不算。没命中才生成授权号、落盘（`created: true`）；生成的授权号已存在就拒绝，旧行不动。
+  // `reuseOnly`：只复用、不新建，没有有效授权给 `entry: null`（调用方据此先探测再来建）。复用与新建在同一个串行操作里定，给回的就是实际生效的那一行。
+  // `request`（可省）：请求号（lib/request-log.mjs 的 requestOf）。同号已记过的给回记下的结果（`replayed: true`），不再查重、不写盘；否则结果（`respond(row)`）与授权行一同落盘。
   // 有效授权的匹配规则（一份）：同一把机器钥匙、同一位好友、同一个目标、没撤、也不在 `ended(grant)` 给了原因的失效里。addGrant 的去重与授予前的查询（findLiveGrant）共用它。
   const liveOf = (grants, { holder, grantee, target }, ended) => Object.values(grants).find(one => !isAgentRow(one) && one.revokedAt === undefined && one.holder.machine === holder.machine
     && one.grantee === grantee && ['owner', 'provider', 'kind', 'id'].every(key => one.target[key] === target[key]) && !ended(one));
   const findLiveGrant = (match, ended = () => null) => serial(async () => liveOf(await load('grants'), match, ended) ?? null);
 
-  const addGrant = ({ holder, grantee, granteePerson, target, createdAt, restrict }, ended = () => null) => serial(async () => {
+  // 不给第三个参数（旧调用）只给 `{ created, entry }`。
+  const addGrant = (grant, ended = () => null, options) => serial(async () => {
+    const result = await addGrantNow(grant, ended, options ?? {});
+    return options ? result : { created: result.created, entry: result.entry };
+  });
+  const addGrantNow = async ({ holder, grantee, granteePerson, target, createdAt, restrict }, ended, { request = null, respond = execOutcome, reuseOnly = false }) => {
     const fields = { holder, grantee, granteePerson, target, ops: ['exec'], createdAt, ...(restrict ? { restrict } : {}) };
     if (!grantFieldsOk(fields)) throw invalid('授权的各项不合格');
-    const grants = await load('grants');
+    const grants = await load('grants'), prior = replay(request);
+    if (prior) return { created: false, replayed: true, entry: grants[prior.outcome.grant] ?? null, outcome: prior.outcome };
     const live = liveOf(grants, { holder, grantee, target }, ended);
-    if (live) return { created: false, entry: live };
+    if (live) {
+      if (!isDeepStrictEqual(live.restrict ?? null, restrict ?? null)) return { created: false, replayed: false, mismatch: true, entry: live };
+      const outcome = respond(live, false);
+      if (request) { remember(request, outcome); await save('grants', grants); }
+      return { created: false, replayed: false, entry: live, outcome };
+    }
+    if (reuseOnly) return { created: false, replayed: false, entry: null };
     const entry = { id: newId(), ...fields };
     if (grants[entry.id]) throw invalid(`授权号 ${entry.id} 已存在`);
     grants[entry.id] = entry;
+    const outcome = respond(entry, true);
+    remember(request, outcome);
     await save('grants', grants);
-    return { created: true, entry };
-  });
+    return { created: true, replayed: false, entry, outcome };
+  };
 
   // 撤权：先落盘再返回；已撤的不改撤回时刻。没有这条授权给 null。`endedBy` 写明不是本人撤的（目标不在了、本机的机器钥匙变了、被授权的好友换了作者而失效）。
   // 撤权与失效不可逆；授权记录的撤回另记（markGrantRetracted），要等原来那把机器钥匙能签时才补发。
-  const revokeGrant = (id, at = now(), endedBy) => serial(async () => {
-    const grants = await load('grants'), entry = grants[id];
+  // 给了第四个参数 `{ request, respond }`（处理函数这样调）就给 `{ replayed, entry, outcome, inflightError?, recordError? }`，同号已记完的是 `replayed: true` 与记下的结果；没有这条授权仍是 null。
+  // 这种调用在同一个串行操作里先把撤权与一条 `pending` 请求意图落盘，再尽力读在途表：`respond(row, submitted)` 的 `submitted` 是还有已提交调用的授权号集合，
+  // 读不出（表损坏、读失败）是 null、错误在 `inflightError`；之后把回答记成完成记录，写不进去的错误在 `recordError`（记录留作意图）。两样失败都不抛：撤权已生效，调用方照样去取消。
+  // 同号命中还是意图的（上次没记完）：不再改授权行，接着读在途表、记回答。
+  const revokeGrant = (id, at = now(), endedBy, options) => serial(async () => {
+    const { request = null, respond = execOutcome } = options ?? {};
+    const grants = await load('grants'), prior = replay(request);
+    if (prior && prior.status !== 'pending') return { replayed: true, entry: grants[prior.outcome.grant] ?? null, outcome: prior.outcome };
+    const target = prior?.grant ?? id, entry = grants[target];
     if (!entry || isAgentRow(entry)) return null;
-    if (entry.revokedAt === undefined) {
-      grants[id] = { ...entry, revokedAt: at, ...(endedBy === undefined ? {} : { endedBy }) };
+    if (!prior && (entry.revokedAt === undefined || request)) {
+      if (entry.revokedAt === undefined) grants[target] = { ...entry, revokedAt: at, ...(endedBy === undefined ? {} : { endedBy }) };
+      if (options) memo(request, grants[target], respond, {});
       await save('grants', grants);
     }
-    return grants[id];
+    if (!options) return grants[target];
+    let submitted = null, inflightError, recordError;
+    try { submitted = new Set(Object.values(await load('inflight')).filter(one => one.state === 'submitted').map(one => one.grant)); } catch (e) { inflightError = e; }
+    const outcome = respond(grants[target], submitted);
+    if (request) {
+      try {
+        requests[request.requestId] = recordFor(recordIn(requests, request.requestId), outcome, recordIn(requests, request.requestId).createdAt);
+        await save('grants', grants);
+      } catch (e) { recordError = e; }
+    }
+    return { replayed: false, entry: grants[target], outcome, ...(inflightError ? { inflightError } : {}), ...(recordError ? { recordError } : {}) };
   });
 
   // 改一条有效授权的范围（`restrict` 不给是整台机器），先落盘再返回；之后的准入与提交（markSubmitted）读到的都是新范围，已经提交的调用不动。
-  // 给 `{ ok: true, entry }`；没有这条授权是 `not_found`，已撤、已失效或 `ended(grant)` 给了原因（调用方还没落盘的失效）是 `revoked`。范围没变不写盘。
-  const setRestrict = (id, restrict, ended = () => null) => serial(async () => {
-    const grants = await load('grants'), entry = grants[id];
+  // 给 `{ ok: true, replayed, entry, outcome }`；没有这条授权是 `not_found`，已撤、已失效或 `ended(grant)` 给了原因（调用方还没落盘的失效）是 `revoked`。范围没变、也没带请求号的不写盘。
+  const setRestrict = (id, restrict, ended = () => null, { request = null, respond = execOutcome } = {}) => serial(async () => {
+    const grants = await load('grants'), prior = replay(request);
+    if (prior) return { ok: true, replayed: true, entry: grants[prior.outcome.grant] ?? null, outcome: prior.outcome };
+    const entry = grants[id];
     if (!entry || isAgentRow(entry)) return { ok: false, code: 'not_found' };
     if (entry.revokedAt !== undefined || ended(entry)) return { ok: false, code: 'revoked', entry };
-    if (isDeepStrictEqual(entry.restrict, restrict ?? undefined)) return { ok: true, entry };
+    if (isDeepStrictEqual(entry.restrict, restrict ?? undefined) && !request) return { ok: true, replayed: false, entry, outcome: respond(entry) };
     const { restrict: old, ...rest } = entry;
     grants[id] = { ...rest, ...(restrict ? { restrict } : {}) };
+    const outcome = respond(grants[id]);
+    remember(request, outcome);
     await save('grants', grants);
-    return { ok: true, entry: grants[id] };
+    return { ok: true, replayed: false, entry: grants[id], outcome };
   });
 
   // 让 `match` 选中的、还有效的授权一并失效（同一个串行操作里落盘），`endedBy` 是原因；给回这次失效的那些。
@@ -273,32 +358,42 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
 
   // ---- Agent 类授权 ----
 
-  const addAgentGrant = ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota }) => serial(async () => {
+  // `{ request, respond }`（可省）同 addGrant：同号已记过的给回记下的结果（`replayed: true`）；新建或给回的，结果（`respond(row)`）与授权行一同落盘。给 `{ created, replayed, entry, outcome }`。
+  // 不给第二个参数（旧调用）只给 `{ created, entry }`。
+  const addAgentGrant = (grant, options) => serial(async () => {
+    const result = await addAgentGrantNow(grant, options ?? {});
+    return options ? result : { created: result.created, entry: result.entry };
+  });
+  const addAgentGrantNow = async ({ id, holder, grantee, subject, label = '', agent, createdAt, friendMcp, quota }, { request = null, respond = agentOutcome, pending }) => {
     const fields = { type: 'agent', holder, agent, createdAt, ...(subject === undefined ? { grantee } : { subject, label }),
       ...(friendMcp ? { friendMcp: true } : {}), ...(quota === undefined ? {} : { quota }) };
     if (!agentFieldsOk(fields)) throw invalid('Agent 授权的各项不合格');
-    const grants = await load('grants');
+    const grants = await load('grants'), replayed = replay(request);
+    if (replayed) return { created: false, replayed: true, entry: grants[replayed.grant ?? replayed.outcome.grant] ?? null, outcome: replayed.outcome, record: replayed };
+    const answer = async (created, entry) => {
+      const outcome = memo(request, entry, respond, pending);
+      if (created || request) { grants[entry.id] = entry; await save('grants', grants); }
+      return { created, replayed: false, entry, outcome };
+    };
     if (id !== undefined) {
       if (!uuid(id)) throw invalid('授权号须是 UUID');
       const prior = grants[id];
       if (prior) {
         if (!isAgentRow(prior) || prior.agent !== agent || prior.holder.machine !== holder.machine
           || !isDeepStrictEqual(agentSubject(prior), agentSubject(fields))) throw invalid(`授权号 ${id} 已存在`);
-        return { created: false, entry: prior };
+        return answer(false, prior);
       }
     }
     // 旧 machine 调用重复提交时仍返回旧式授权。显式 subject 的每次授出都创建新授权。
     if (subject === undefined) {
       const prior = Object.values(grants).find(row => isAgentRow(row) && row.revokedAt === undefined
         && row.grantee === grantee && row.agent === agent && row.holder.machine === holder.machine && row.friendMcp === fields.friendMcp);
-      if (prior) return { created: false, entry: prior };
+      if (prior) return answer(false, prior);
     }
     const entry = { id: id ?? newId(), ...fields };
     if (grants[entry.id]) throw invalid(`授权号 ${entry.id} 已存在`);
-    grants[entry.id] = entry;
-    await save('grants', grants);
-    return { created: true, entry };
-  });
+    return answer(true, entry);
+  };
   // 历史 v3 单机行升级为 v4 并清残留的 shareQuota；只在确有变化时写盘。给升级了的行数。
   const migrateLegacyAgentGrants = () => serial(async () => {
     const grants = await load('grants');
@@ -318,28 +413,41 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     if (changed) await save('grants', grants);
     return changed;
   });
-  const editAgentGrant = (id, { label, quota }) => serial(async () => {
-    const grants = await load('grants'), row = grants[id];
+  // 改、撤一条 Agent 授权：给了 `options`（`{ request, respond, pending }`，处理函数这样调）就给 `{ replayed, entry, outcome, record }`，否则给那一行；没有这条（改的是已撤的）给 null。
+  // 同号已有记录（完成的或意图）的是 `replayed: true`，`record` 是那条记录。
+  const editAgentGrant = (id, { label, quota }, options) => serial(async () => {
+    const { request = null, respond = agentOutcome, pending } = options ?? {};
+    const grants = await load('grants'), replayed = replay(request);
+    if (replayed) return { replayed: true, entry: grants[replayed.grant ?? replayed.outcome.grant] ?? null, outcome: replayed.outcome, record: replayed };
+    const row = grants[id];
     if (!isAgentRow(row) || row.revokedAt !== undefined) return null;
     // 顺手清掉历史残留的 shareQuota。
     const { grantee, quota: previousQuota, shareQuota: legacyShare, ...entry } = row;
     const nextQuota = quota === undefined ? previousQuota : quota;
     grants[id] = { ...entry, subject: entry.subject ?? { kind: 'machine', key: grantee }, label: label ?? entry.label ?? '',
       ...(nextQuota ? { quota: nextQuota } : {}) };
+    const outcome = memo(request, grants[id], respond, pending);
     await save('grants', grants);
-    return grants[id];
+    return options ? { replayed: false, entry: grants[id], outcome } : grants[id];
   });
-  // 撤一条 Agent 授权：先落盘再返回，已撤的不改撤销时刻；没有这条给 null。
-  const revokeAgentGrant = (id, at = now()) => serial(async () => {
-    const grants = await load('grants'), entry = grants[id];
+  // 撤一条 Agent 授权：先落盘再返回，已撤的不改撤销时刻。
+  const revokeAgentGrant = (id, at = now(), options) => serial(async () => {
+    const { request = null, respond = agentOutcome, pending } = options ?? {};
+    const grants = await load('grants'), replayed = replay(request);
+    if (replayed) return { replayed: true, entry: grants[replayed.grant ?? replayed.outcome.grant] ?? null, outcome: replayed.outcome, record: replayed };
+    const entry = grants[id];
     if (!isAgentRow(entry)) return null;
-    if (entry.revokedAt === undefined) {
-      // 已撤行不再需要 legacyDirect；旧单机授权全撤完后表自动回落到 v4，可直接回退 0.33.0。
-      const { legacyDirect, ...rest } = entry;
-      grants[id] = { ...rest, revokedAt: at };
+    let outcome;
+    if (entry.revokedAt === undefined || request) {
+      if (entry.revokedAt === undefined) {
+        // 已撤行不再需要 legacyDirect；旧单机授权全撤完后表自动回落到 v4，可直接回退 0.33.0。
+        const { legacyDirect, ...rest } = entry;
+        grants[id] = { ...rest, revokedAt: at };
+      }
+      if (request) outcome = memo(request, grants[id], respond, pending);
       await save('grants', grants);
     }
-    return grants[id];
+    return options ? { replayed: false, entry: grants[id], outcome: outcome ?? respond(grants[id]) } : grants[id];
   });
 
   // 与撤权共用同一条队列。先保存映射，再允许打开运行时。
@@ -728,6 +836,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   return {
     listGrants: () => serial(async () => Object.values(await load('grants')).filter(entry => !isAgentRow(entry))),
     getGrant: id => serial(async () => { const entry = (await load('grants'))[id]; return entry && !isAgentRow(entry) ? entry : null; }),
+    findRequest, lookupRequest, completeRequest,
     addGrant, findLiveGrant, revokeGrant, setRestrict, endGrants, markGrantRetracted,
     bindAgentParticipant, checkAgentParticipant, listAgentParticipants, removeAgentParticipant,
     listAgentGrants: () => serial(async () => Object.values(await load('grants')).filter(isAgentRow)),

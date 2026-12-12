@@ -22,17 +22,20 @@ const sentOf = (log, type) => log.sent.filter(s => s.msg.type === type);
 const kebabOf = (page, row) => page.all(n => n.tag === 'button' && cls(n) === 'kebab', row)[0];
 const stamp = value => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
+// 借入目标按授权号成行（resource-model 的行键）：夹具里没写授权号的，答复时用 targetId 补上。
+const withGrant = value => (Array.isArray(value?.targets) ? { ...value, targets: value.targets.map(one => ({ grant: one.targetId, ...one })) } : value);
 async function open(t, share = {}) {
   const holder = {}, log = { sent: [] };
   const answers = { 'grants.list': () => ({ grants: [] }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [],
-    'agents.list': () => ({ grants: [] }), 'agents.targets': () => [{ id: CLAUDE, title: 'Claude' }], 'borrowed.list': () => ({ targets: [] }), ...share };
+    'agents.list': () => ({ grants: [] }), 'agents.targets': () => [{ id: CLAUDE, title: 'Claude' }], 'borrowed.list': () => ({ targets: [] }),
+    'sessions.list': () => ({ granted: [], received: [] }), ...share };
   const coda = {
     machine: A, machines: [A], getState: () => ({}), setState() {}, on() {}, toolbar: async () => {}, header: async () => {},
     async postMessage(msg, options) {
       log.sent.push({ msg, machine: options.machine });
       setImmediate(async () => {
         let reply;
-        try { reply = { ok: true, value: await answers[msg.type](msg) }; } catch (e) { reply = { ok: false, error: e.message, effects: e.effects }; }
+        try { reply = { ok: true, value: withGrant(await answers[msg.type](msg)) }; } catch (e) { reply = { ok: false, error: e.message, effects: e.effects }; }
         holder.page.reply({ type: 'reply', rid: msg.rid, ...reply }, { id: options.machine });
       });
     },
@@ -55,42 +58,52 @@ async function openFriend(page, author) {
 
 const grantRow = (grant, over = {}) => ({ grant, agent: CLAUDE, createdAt: 1, status: 'available', subject: { kind: 'rootAuthor', key: FRIEND }, ...over });
 
-test('the lend form only asks for the display name: no round limit, UTC window or share box; grant and rename send neither quota nor shareQuota, and the list no longer marks sharing', async t => {
-  const { page, log } = await open(t, {
-    'agents.grant': msg => grantRow('l1', { subject: msg.subject, label: msg.label }),
-    'agents.edit': msg => grantRow(msg.grant, { label: msg.label }),
-  });
-  const detail = await openFriend(page, FRIEND), picker = scrims(page)[2];
-  const label = () => page.all(n => n.attrs['aria-label'] === '展示名', picker)[0];
-  const submit = () => page.all(n => n.tag === 'form', picker)[0].fire('submit', { preventDefault() {} });
-  const choose = async () => { page.button('授出…').fire('click'); page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes('出借机：A'), picker)[0].fire('click'); };
+// 统一表单（好友详情的「授予…」）：选 Agent 后只填展示名；提交按钮在底部固定的确认区。
+const formOf = page => scrims(page)[2];
+const footButton = (page, form, label) => page.all(n => n.tag === 'button' && n.textContent === label, page.all(n => cls(n) === 'dlg-foot', form)[0])[0];
 
-  await choose();
-  assert.equal(picker.hidden, false, 'the new grant form is visible');
-  assert.equal(page.all(n => n.tag === 'input' && n.attrs.type === 'checkbox', picker).length, 0);
-  assert.equal(page.all(n => n.tag === 'input', picker).length, 1, 'only the display name');
-  assert.ok(!picker.textContent.includes('向好友分享剩余额度') && !picker.textContent.includes('轮次') && picker.textContent.includes('剩余套餐额度'));
+test('the lend form only asks for the display name: no round limit, UTC window or share box; grant and rename send neither quota nor shareQuota, and the list no longer marks sharing', async t => {
+  const lent = [];
+  const { page, log } = await open(t, {
+    'agents.list': () => ({ grants: lent }),
+    'agents.grant': msg => { const made = grantRow('l1', { subject: msg.subject, label: msg.label, holder: 'a' }); lent.push(made); return made; },
+    'agents.edit': msg => { Object.assign(lent[0], { label: msg.label }); return lent[0]; },
+  });
+  const detail = await openFriend(page, FRIEND), form = formOf(page);
+  const label = () => page.all(n => n.attrs['aria-label'] === '展示名', form)[0];
+  buttonIn(page, detail, '授予…').fire('click');
+  await flush();
+  buttonIn(page, form, 'Agent').fire('click');
+  page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes('出借机：A'), form)[0].fire('click');
+  assert.equal(form.hidden, false, 'the new grant form is visible');
+  assert.equal(page.all(n => n.tag === 'input' && n.attrs.type === 'checkbox', form).length, 0);
+  assert.deepEqual(page.all(n => n.tag === 'input' && n.attrs.type !== 'search', form).map(n => n.attrs['aria-label']), ['展示名'], 'only the display name');
+  assert.ok(!form.textContent.includes('向好友分享剩余额度') && !form.textContent.includes('轮次') && form.textContent.includes('剩余套餐额度'));
   label().value = 'Claude 主力';
-  submit();
+  label().fire('input', { target: label() });
+  footButton(page, form, '借出').fire('click');
   await flush();
   const [made] = sentOf(log, 'agents.grant');
-  assert.equal(made.msg.label, 'Claude 主力');
+  assert.deepEqual([made.msg.label, made.msg.holder, made.machine], ['Claude 主力', 'a', 'a']);
   assert.ok(!('shareQuota' in made.msg) && !('quota' in made.msg));
-  assert.ok(!listRows(page, detail).some(row => row.textContent.includes('已分享剩余额度')));
-
+  assert.ok(!('requestId' in made.msg), 'the entrance did not declare requestId-idempotent grants: no requestId to pass on to an old holder bridge');
+  assert.equal(form.hidden, true);
   const row = () => listRows(page, detail).find(one => one.textContent.includes('Claude 主力'));
+  assert.ok(row() && !row().textContent.includes('已分享剩余额度'));
+
   kebabOf(page, row()).fire('click');
   page.all(n => n.tag === 'button' && n.attrs.role === 'menuitem' && n.textContent.startsWith('修改展示名'), detail)[0].fire('click');
-  assert.equal(picker.hidden, false, 'the edit form is visible');
+  assert.equal(form.hidden, false, 'the edit form is visible');
   assert.equal(detail.hidden, false, 'the friend detail stays open under the edit form');
   assert.equal(label().value, 'Claude 主力');
   label().value = '写文档';
-  submit();
+  label().fire('input', { target: label() });
+  footButton(page, form, '保存').fire('click');
   await flush();
   const [edit] = sentOf(log, 'agents.edit');
   assert.deepEqual([edit.msg.grant, edit.msg.label, edit.machine], ['l1', '写文档', 'a']);
   assert.ok(!('shareQuota' in edit.msg) && !('quota' in edit.msg), 'a rename keeps the holder\'s historic quota as it is');
-  assert.equal(picker.hidden, true);
+  assert.equal(form.hidden, true);
 });
 
 const SHARED = { targetId: 't2', friend: FRIEND, friendName: 'xs', label: 'Claude 主力', agent: 'claude-sdk', available: true, shareQuota: true };

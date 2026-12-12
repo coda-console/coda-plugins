@@ -22,13 +22,13 @@ async function open(t, { shares = 2, clock = { at: 1_000 } } = {}) {
 }
 const claim = (store, root, device = DEVICES[0]) => store.claim({ packetId: PACKET, rootAuthor: root, granteeMachine: device, providerId: 'runtime-1' });
 
-test('the database is created with the seven tables in WAL and a user_version, and reopening keeps the data', async t => {
+test('the database is created with the eight tables in WAL and a user_version, and reopening keeps the data', async t => {
   const { dir, store } = await open(t);
   const tables = store.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name);
-  assert.deepEqual(tables, ['claims', 'node_tag', 'packet_charges', 'packet_grants', 'packet_outbox', 'packets', 'pending_adjustments']);
+  assert.deepEqual(tables, ['claims', 'node_tag', 'packet_charges', 'packet_grants', 'packet_outbox', 'packet_requests', 'packets', 'pending_adjustments']);
   assert.equal(store.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
   assert.equal(store.db.prepare('PRAGMA synchronous').get().synchronous, 2, 'synchronous = FULL：提交即落盘');
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 3);
   claim(store, ROOTS[0]);
   store.close();
   const again = openPacketStore(dir);
@@ -224,4 +224,25 @@ test('a packet written again under the same packetId with the same core paramete
     assert.throws(() => write(more), { code: 'conflict', effects: 'none' }, JSON.stringify(more));
   }
   assert.equal(store.packets().length, 1);
+});
+
+test('a request id is written in the same transaction as the packet with the full first answer: a failed insert leaves no record, a replay says so, old records past the keep time are dropped, and a reopened store still reads it', async t => {
+  const { dir, store, clock } = await open(t);
+  const fields = { issuerRoot: ISSUER, issuerMachine: MACHINE, sourceId: 'agent-1', agentName: 'Claude', perShareMicroUsd: 500_000, issuedAt: 1_000, expiresAt: 1_000 + HOUR, code: 'c' };
+  const request = (requestId, fingerprint = 'f') => ({ requestId, operation: 'packets.issue', fingerprint });
+  assert.throws(() => store.createPacket({ ...fields, packetId: '00000000-0000-4000-8000-0000000000b1', shares: 0, request: request('bad') }));
+  assert.equal(store.requestRecord('bad'), null, 'rolled back with the packet');
+  const made = store.createPacket({ ...fields, packetId: '00000000-0000-4000-8000-0000000000b2', shares: 3, request: request('ok') });
+  assert.deepEqual([made.replayed, made.outcome.code, made.outcome.shares, made.outcome.totalMicroUsd, made.outcome.expiresAt], [false, 'c', 3, 1_500_000, 1_000 + HOUR]);
+  assert.deepEqual(store.requestRecord('ok'), { requestId: 'ok', operation: 'packets.issue', fingerprint: 'f', outcome: made.outcome, createdAt: 1_000 });
+  // 同号再写：给回记下的回答，不插第二个；同号不同指纹是 conflict。
+  assert.deepEqual(store.createPacket({ ...fields, packetId: '00000000-0000-4000-8000-0000000000b3', shares: 1, request: request('ok') }), { replayed: true, outcome: made.outcome });
+  assert.equal(store.packet('00000000-0000-4000-8000-0000000000b3'), undefined, 'no second packet');
+  assert.throws(() => store.createPacket({ ...fields, packetId: '00000000-0000-4000-8000-0000000000b3', shares: 1, request: request('ok', 'g') }), { code: 'conflict' });
+  const again = openPacketStore(dir, { now: () => clock.at });
+  t.after(() => again.close());
+  assert.deepEqual(again.requestRecord('ok').outcome, made.outcome);
+  clock.at += 31 * 24 * HOUR;
+  store.createPacket({ ...fields, packetId: '00000000-0000-4000-8000-0000000000b4', shares: 1, issuedAt: clock.at, expiresAt: clock.at + HOUR, request: request('later') });
+  assert.equal(store.requestRecord('ok'), null, 'kept 30 days, then dropped: lookup says not found');
 });

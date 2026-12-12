@@ -38,9 +38,10 @@ import { createHolder } from './lib/rpc-holder.mjs';
 import { createRpcStore } from './lib/rpc-store.mjs';
 import { createTransitRuntimes } from './lib/transit-runtime.mjs';
 
-const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'ledger.list'];
-const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.targets'];
-const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.preview', 'packets.claim', 'packets.estimate', 'packets.sources',
+// `*.lookup`：只读查回带 requestId 的写操作结果（lib/request-log.mjs），不看重试窗口。
+const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'grants.lookup', 'ledger.list'];
+const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.revoke', 'agents.lookup', 'agents.targets'];
+const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.lookup', 'packets.preview', 'packets.claim', 'packets.estimate', 'packets.sources',
   'packets.unresolved', 'packets.writeOff'];
 const TARGET_KIND = 'remote-exec/machine@1';
 let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
@@ -50,13 +51,17 @@ const handles = [];
 export async function activate(coda) {
   const dir = coda.plugin.state;
   gateway = createGateway(coda, dir);
-  const sessionShares = createSessionRead(coda, gateway);
+  const sessionShares = createSessionRead(coda, gateway, { dir });
   // 好友页的「共享」一节用的：持有方的五个操作、调用方的代理记录、可授出的 remote-exec 记录。
   const shared = {
     'sessions.list': sessionShares.list,
     'sessions.targets': sessionShares.targets,
     'sessions.grant': sessionShares.grant,
     'sessions.revoke': sessionShares.revoke,
+    'sessions.lookup': sessionShares.lookup,
+    // 跨机 v2 会话授权（正本在持有机的 coda/resource-grant@1）的发现通知：本机作网关发出、撤回。
+    'sessions.announce': sessionShares.announce,
+    'sessions.unannounce': sessionShares.unannounce,
     ...Object.fromEntries(HOLDER_ACTIONS.map(name => [name, input => {
       if (!holder) throw new Error('这台机器没有插件状态目录，好友授权存不下');
       return holder.self[name](input);
@@ -79,9 +84,11 @@ export async function activate(coda) {
       return caller.list(input);
     },
     // 本机的在前，然后是同一空间里别的机器自己的；只列 remote-exec 提供的（好友分享来的代理记录 provider 是 friends，不列）。
+    // `idempotentRequests`：经本机授出这一项（grants.grant，正本记在本机）按 requestId 记账、同号重试只生效一次；本机存不下授权（没有持有方）的不标。
     'grants.targets': async () => (await coda.list(TARGET_KIND)).filter(entry => entry.plugin === 'remote-exec')
       .map(entry => ({ id: entry.id, name: entry.spec?.name ?? entry.id, os: entry.spec?.os ?? '', user: entry.spec?.user ?? '', available: entry.status?.available === true, local: entry.local === true,
-        restrictHint: sandboxHint(entry.spec?.os) })),
+        owner: entry.owner ?? null,
+        restrictHint: sandboxHint(entry.spec?.os), ...(holder ? { idempotentRequests: true } : {}) })),
   };
   coda.views.register('friends', {
     open(view) {
@@ -89,7 +96,8 @@ export async function activate(coda) {
         const { type: name, rid, ...input } = message ?? {};
         if (!Object.hasOwn(shared, name) || typeof rid !== 'string') return;
         try { view.postMessage({ type: 'reply', rid, ok: true, value: await shared[name](input) }); }
-        catch (e) { view.postMessage({ type: 'reply', rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}) }); }
+        // `routed: false`：入口还没转到正本就拒了（如找不到持有机的好友桥），不是正本的业务答复。
+        catch (e) { view.postMessage({ type: 'reply', rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}), ...(e?.routed === false ? { routed: false } : {}) }); }
       });
     },
   });

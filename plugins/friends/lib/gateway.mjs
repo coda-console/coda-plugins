@@ -7,11 +7,12 @@ import { MAX_BODY_BYTES, canSkip, canonicalHash, certStateOf, checkId, checkKind
   nextSeq, queuePublish, queueRetract, readOutbox, withState, writeOutbox } from './outbox.mjs';
 import { readPolicy, setKindPaused } from './policy.mjs';
 import { KIND_CALL, RPC_KINDS, isAuthor, isRpcKind, machineOf, senderField, signerOf } from './rpc-format.mjs';
-import { KIND_SESSION_READ } from './session-read.mjs';
+import { KIND_SESSION_READ, KIND_SESSION_READ_NOTICE } from './session-read.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const SOCIAL = 'friends/social@1';
 const MAX_PAGES = 50;
+const SESSION_READ_KINDS = [KIND_SESSION_READ, KIND_SESSION_READ_NOTICE];
 const REJECTED = new Set(['invalid_input', 'forbidden']);
 const message = e => String(e?.message ?? e);
 const interrupted = effects => Object.assign(new Error('好友网关已停止'), { code: 'interrupted', effects });
@@ -173,7 +174,7 @@ export function createGateway(coda, dir) {
 
   function records({ kind, author, id, limit, cursor, includeAudience }) {
     if (kind === 'binding') throw invalid('kind「binding」是保留类型，网关不读它');
-    if (isRpcKind(kind) || kind === KIND_SESSION_READ) throw invalid(`kind「${kind}」是保留类型，网关不读它`);
+    if (isRpcKind(kind) || SESSION_READ_KINDS.includes(kind)) throw invalid(`kind「${kind}」是保留类型，网关不读它`);
     if (id !== undefined) checkId(id, { query: true });
     return coda.query(ACCORD, 'records', { kind, ...(author === undefined ? {} : { author }), ...(id === undefined ? {} : { id }),
       ...(limit === undefined ? {} : { limit }), ...(cursor === undefined ? {} : { cursor }), ...(includeAudience === undefined ? {} : { includeAudience }) });
@@ -366,24 +367,28 @@ export function createGateway(coda, dir) {
     return { state: 'retracted', ...(Number.isSafeInteger(result?.version) ? { version: result.version } : {}) };
   }
 
-  // ---- 好友读会话的授权（friends/session-read，见 session-read.mjs）----
-  // 只给好友插件自己的会话授权模块用：机器钥匙直签（signer: "machine"，作者即本机机器钥匙，expectAuthor 锁它），不看证书、不进待发队列。
+  // ---- 好友读会话的授权（friends/session-read）与跨机会话的发现通知（friends/session-read-notice），见 session-read.mjs ----
+  // 只给好友插件自己的会话授权模块用：`kind` 只许这两种（不给是授权），机器钥匙直签（signer: "machine"，作者即本机机器钥匙），不看证书、不进待发队列。
+  // `expectAuthor` 是调用方记在意图里的签发机器钥匙：发布前先与本机此刻的机器钥匙核对，不符当场失败（invalid_state），不用新钥匙发；
+  // 符合再作为 expectAuthor 传给 coda/accord@1.publish。
   // 受众：签发时恰是一位好友的公钥；撤销时为空。签不了（读不出机器钥匙）当场失败（invalid_state），什么也不发。
-  async function signSessionRead({ id, body, audience } = {}) {
+  async function signSessionRead({ kind = KIND_SESSION_READ, id, body, audience, expectAuthor } = {}) {
     if (!Array.isArray(audience) || audience.length !== 1 || !isAuthor(audience[0])) throw invalid('audience 须恰好是一位好友的公钥');
-    return publishSessionRead({ id, body, audience });
+    return publishSessionRead({ kind, id, body, audience, expectAuthor });
   }
-  async function retractSessionRead({ id, body } = {}) {
-    return publishSessionRead({ id, body, audience: [] });
+  async function retractSessionRead({ kind = KIND_SESSION_READ, id, body, expectAuthor } = {}) {
+    return publishSessionRead({ kind, id, body, audience: [], expectAuthor });
   }
-  async function publishSessionRead({ id, body, audience }) {
+  async function publishSessionRead({ kind, id, body, audience, expectAuthor }) {
     live();
+    if (!SESSION_READ_KINDS.includes(kind)) throw invalid(`只能签 ${SESSION_READ_KINDS.join('、')}`);
     checkId(id);
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('body 须是对象');
     if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw invalid(`body 最多 ${MAX_BODY_BYTES} 字节`);
-    const { author, canSign, signer } = await signingAs(KIND_SESSION_READ);
+    const { author, canSign, signer } = await signingAs(kind);
     if (!canSign) throw coda.error('invalid_state', '读不出本机的机器钥匙，好友读的授权没有发出', { effects: 'none' });
-    return coda.call(ACCORD, 'publish', { kind: KIND_SESSION_READ, id, body, audience, signer, expectAuthor: author });
+    if (author !== expectAuthor) throw coda.error('invalid_state', '本机的机器钥匙不是这份授权的签发钥匙，好友读的授权没有发出', { effects: 'none' });
+    return coda.call(ACCORD, 'publish', { kind, id, body, audience, signer, expectAuthor });
   }
 
   const protocolHandlers = { friends, records, publish, retract, outbox };

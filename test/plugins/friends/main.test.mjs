@@ -34,12 +34,12 @@ test('activate registers the policy and sharing handlers, the gateway operations
   t.after(deactivate);
   await activate(h.coda);
   await settled();
-  assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
-    'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets']);
+  assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.lookup', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
+    'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.lookup', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.announce', 'sessions.grant', 'sessions.list', 'sessions.lookup', 'sessions.revoke', 'sessions.targets', 'sessions.unannounce']);
   // 转借：中转运行时的 execution-grant、transit-route 与 forget。
   assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
     ...['execution-grant', 'forget', 'transit-route'].map(name => `coda/agent-runtime@1/${name}`),
-    ...['execution-grant', 'list-grants', 'bound-root', 'grant', 'edit-grant', 'revoke-grant', 'bind-participant'].map(name => `friends/agent-bridge@1/${name}`),
+    ...['execution-grant', 'list-grants', 'lookup-request', 'bound-root', 'grant', 'edit-grant', 'revoke-grant', 'bind-participant'].map(name => `friends/agent-bridge@1/${name}`),
     ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec'].sort());
   // 调用方转发 exec。好友桥保留出借流，隔离运行时网关只登记选路。
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
@@ -91,11 +91,12 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
     await replied(page, rid);
   }
   assert.deepEqual(page.got.map(m => [m.rid, m.ok]), [['a', true], ['b', true], ['c', true], ['d', true], ['e', false]]);
-  assert.deepEqual(page.got[0].value, { certState: 'no_identity', admitting: true, corrupt: null, grants: [] });
+  assert.deepEqual(page.got[0].value, { certState: 'no_identity', admitting: true, corrupt: null, grants: [], idempotentRequests: true });
   assert.deepEqual(page.got[1].value, []);
   assert.deepEqual(page.got[2].value, []);
-  assert.deepEqual(page.got[3].value, [{ id: 'rx-1', name: '书房的 Mac mini', os: 'macOS 15.2', user: 'leavan', available: true, local: true, restrictHint: false },
-    { id: 'rx-2', name: '关着的', os: '', user: '', available: false, local: true, restrictHint: false }, { id: 'rx-3', name: '别的电脑', os: '', user: '', available: true, local: false, restrictHint: false }]);
+  assert.deepEqual(page.got[3].value, [{ id: 'rx-1', name: '书房的 Mac mini', os: 'macOS 15.2', user: 'leavan', available: true, local: true, owner: null, restrictHint: false, idempotentRequests: true },
+    { id: 'rx-2', name: '关着的', os: '', user: '', available: false, local: true, owner: null, restrictHint: false, idempotentRequests: true },
+    { id: 'rx-3', name: '别的电脑', os: '', user: '', available: true, local: false, owner: null, restrictHint: false, idempotentRequests: true }]);
   // 系统以 Darwin 开头才提示能选「仅限目录」（只是提示，权威是授予时的探测）。
   rows.push({ id: 'rx-4', local: true, plugin: 'remote-exec', spec: { name: '笔记本', os: 'Darwin 25.1.0', user: 'me' }, status: { available: true } });
   page.tell({ type: 'grants.targets', rid: 'z' });
@@ -110,6 +111,37 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
   assert.equal(page.got.length, 5, 'unknown or id-less messages are ignored');
 });
 
+test('a refusal the entrance gives before it reaches the holder (no bridge to it) reaches the page as routed: false; other refusals carry no such mark', async t => {
+  const h = await host(t);
+  t.after(deactivate);
+  h.coda.error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
+  await activate(h.coda);
+  const page = h.open();
+  page.tell({ type: 'agents.grant', rid: 'g', subject: { kind: 'rootAuthor', key: `ed25519:${'1'.repeat(64)}` }, agent: '00000000-0000-4000-8000-010000000002', holder: 'other-machine', requestId: 'req-1' });
+  await replied(page, 'g');
+  page.tell({ type: 'grants.revoke', rid: 'r', grant: 'nope' });
+  await replied(page, 'r');
+  const reply = rid => page.got.find(m => m.rid === rid);
+  assert.deepEqual([reply('g').ok, reply('g').code, reply('g').effects, reply('g').routed], [false, 'not_found', 'none', false]);
+  assert.deepEqual([reply('r').ok, reply('r').effects, 'routed' in reply('r')], [false, 'none', false]);
+});
+
+test('a page can look up a write by requestId on every writing end: read-only, and an id nobody recorded is not-found', async t => {
+  const h = await host(t);
+  t.after(deactivate);
+  await activate(h.coda);
+  const page = h.open();
+  const kinds = ['grants.lookup', 'agents.lookup', 'sessions.lookup', 'packets.lookup'];
+  for (const [i, type] of kinds.entries()) {
+    page.tell({ type, rid: `l${i}`, requestId: 'never-written' });
+    await replied(page, `l${i}`);
+  }
+  assert.deepEqual(page.got.map(m => [m.rid, m.ok, m.value]), kinds.map((_, i) => [`l${i}`, true, { status: 'not-found' }]));
+  page.tell({ type: 'grants.lookup', rid: 'bad' });
+  await replied(page, 'bad');
+  assert.deepEqual([page.got.at(-1).ok, page.got.at(-1).code, page.got.at(-1).effects], [false, 'invalid_input', 'none']);
+});
+
 test('without a state directory policy and sharing fail plainly, and deactivate disposes what activate registered', async t => {
   const h = await host(t, null);
   await activate(h.coda);
@@ -118,10 +150,10 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
   await settled();
   deactivate();
   // 借用端的网关不要状态目录，照样登记、照样撤掉。
-  assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
-    'grants.grant', 'grants.list', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
-    'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff',
-    'policy.get', 'policy.setKind', 'proxies.list', 'sessions.grant', 'sessions.list', 'sessions.revoke', 'sessions.targets',
+  assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.lookup', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
+    'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
+    'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.lookup', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff',
+    'policy.get', 'policy.setKind', 'proxies.list', 'sessions.announce', 'sessions.grant', 'sessions.list', 'sessions.lookup', 'sessions.revoke', 'sessions.targets', 'sessions.unannounce',
     'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'watch']);
   deactivate();
 });
