@@ -103,7 +103,8 @@ export function agy(testDir) {
 async function relay(config, trace, scenario) {
   if (scenario.noDelivery) return;
   if (scenario.relayDelay) await delay(scenario.relayDelay);
-  const proc = spawn(config.command, config.args, { stdio: ['pipe', 'pipe', 'inherit'] });
+  const args = scenario.relayPreload ? ['--import', scenario.relayPreload, ...config.args] : config.args;
+  const proc = spawn(config.command, args, { stdio: ['pipe', 'pipe', 'inherit'] });
   proc.stdin.on('error', () => {});
   const pending = new Map();
   createInterface({ input: proc.stdout }).on('line', line => {

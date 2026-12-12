@@ -342,6 +342,13 @@ test('the Core isolated entry is ready once the `workspace__` tools of every pag
   assert.deepEqual(prompt.result._meta.eager, [...toolNames, 'workspace__bash_output', 'workspace__bash_stop']);
 });
 
+test('an explicitly required workspace with an empty root tool list refuses initialization before any turn', async t => {
+  const call = await coreBackend(t, []);
+  await assert.rejects(call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['workspace'] } } }),
+    { rpcCode: -32603, failure: { code: 'service_unavailable', effects: 'none' } });
+  await assert.rejects(call(2, 'session/prompt', { prompt: [{ type: 'text', text: 'hi' }] }), /尚未初始化/);
+});
+
 test('a failed workspace discovery refuses initialization before any turn', async t => {
   const before = process.env.CODA_MCP_RETRY_BUDGET_MS;
   process.env.CODA_MCP_RETRY_BUDGET_MS = '200';

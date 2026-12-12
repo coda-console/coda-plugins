@@ -266,12 +266,14 @@ export async function start(run, { executable, login = readCredential, spawnAgen
   run.probeStatus.credentials = token ? 'ready' : 'missing';
   if (!token) throw Object.assign(new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录'), { rpcCode: -32000 });
   run.signal.throwIfAborted();
-  if (!run.catalog && run.probeWorkspace) {
+  if (!run.catalog && run.workspaceMode !== 'off') {
     try {
       run.workspaceTools.push(...(await run.discover()).filter(name => name.startsWith('workspace__')));
     } catch (error) {
       if (!error.refused) throw new Error('出借端暂时未能发现主控的 workspace 工具', { cause: error });
     }
+    if (run.workspaceMode === 'required' && !run.workspaceTools.length)
+      throw new Error('主控未提供会话所需的 workspace 工具');
   }
   run.signal.throwIfAborted();
   const node = await realpath(process.execPath);
@@ -299,7 +301,7 @@ async function input(run, value) {
     run.initializeId = id;
     // Eager MCP tools avoid exposing the CLI's native file reader for lazy tool schemas.
     const names = params._meta?.coda?.friendMcpNames;
-    run.probeWorkspace = !Array.isArray(names) || names.includes('workspace');
+    run.workspaceMode = !Array.isArray(names) ? 'legacy' : names.includes('workspace') ? 'required' : 'off';
     const offered = mcpNames(names);
     for (let offset = 0; offset < offered.length; offset += 8) {
       const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {

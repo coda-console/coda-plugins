@@ -88,13 +88,17 @@ export async function connectCodaMcp({ server: descriptor, grants }, signal) {
 
   async function serve(client) {
     clients.add(client);
-    const ids = new Map(), delivered = new Set();
+    const ids = new Map(), remaining = new Set(pages.keys()), receipt = randomUUID();
     client.on('error', () => {});
     try {
       for await (const message of frames(client)) {
         if (!client.authenticated) {
           if (message.key !== key) return;
           client.authenticated = true;
+          continue;
+        }
+        if (!remaining.size && message.flushed === receipt) {
+          ready.resolve();
           continue;
         }
         const { id, method, params } = message;
@@ -114,8 +118,8 @@ export async function connectCodaMcp({ server: descriptor, grants }, signal) {
             continue;
           }
           await sendFrame(client, { ...rpc, id, result: page });
-          delivered.add(cursor);
-          if (delivered.size === pages.size) ready.resolve();
+          // The relay echoes this marker only after every preceding stdout write has completed.
+          if (remaining.delete(cursor) && !remaining.size) await sendFrame(client, { flush: receipt });
         } else if (method === 'tools/call') {
           if (!names.has(params?.name)) {
             await sendFrame(client, { ...rpc, id, error: { code: -32602, message: '工具不在允许范围内' } });
