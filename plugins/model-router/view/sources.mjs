@@ -6,6 +6,7 @@
 // 「目标持有机」下拉显示的那台（没选过时是第一次显示的默认那台）就是目标，机器列表变化不会把它换成别的；新建表单在打开那一刻绑定它，之后只随人明确改选到仍在的机器而换（换机清空密码框）。
 // 目标从机器列表里消失时，下拉标出它不可用，「新建 Source」、新建、测试、拉型号一律不发，直到它回来或人另选。
 // 同一持有机上同一 id 的保存与删除互斥（按持有机 + id 认，别机的同名来源不受影响）。删除一律是条件删除：绑定确认时看到的持有机、id 与配置版本，版本对不上持有机回 409、什么也没动。
+// 409 只证明那一次没写：只有没有过结果不明的删除、核对到原机上是另一版且仍在，才给「保留此来源」零写入结束这次删除。
 // 外来文字（名称、地址、型号、错误）只经 textContent / 文本节点渲染。
 import { AUTH_MODES, CAPABILITIES, PROTOCOLS } from '../lib/protocols.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
@@ -70,8 +71,11 @@ export function createSources({ nodes, sources, refresh }) {
   const parts = { overview: h('section'), manage: h('section'), form: h('div', { class: 'card form' }) };
   const root = h('div', { class: 'sources' }, parts.overview, parts.manage);
   const lists = new Map(), results = new Map(), confirming = new Map(), copied = new Map(), expanded = new Set();   // 持有机 → 它的管理列表；Source → 最近一次测试或拉型号；等二次确认的删除（持有机/id → 打开确认时那一版的快照，刷新换了版本也不换绑）；复制结果；展开着的直连信息（记录 ID，重画后保持展开）
+  const kept = new Map();       // 持有机/id → 点过「保留此来源」的 { owner, id, name, seen }（seen：已用来同步它的最新读取序号）：目录里没有它的卡片时，总览上方留着它的编辑入口（只在本页内存里），删掉才撤
   const opening = new Map();    // 持有机/id → 在途编辑读取的标记；删除这一条开始时作废，读回来也不挂表单（别机的、之后新发的读取不受影响）
-  const deleting = new Map();   // 持有机/id → 未结案的删除 { state: 'busy' | 'unknown' | 'checking' | 'remains' | 'confirm', source: { owner, id, name, revision }, again?, error? }；不依赖总览里还有没有这条
+  const deleting = new Map();   // 持有机/id → 未结案的删除 { state: 'busy' | 'unknown' | 'checking' | 'remains' | 'confirm', source: { owner, id, name, revision }, again?, error?, sent?, conflict?, doubt?, clean?, asked? }；不依赖总览里还有没有这条
+  // sent：最近一次发出的配置版本；conflict：最近一次回了 409（那一次确定没写）；doubt：这一条有过结果不明的删除（可能已部分完成），一旦置上不再撤；
+  // clean：核对到「只有确定没写的 409、原持有机上是另一版且仍在」，才给「保留此来源」出口。
   let target = null, form = null, note = null, active = false, secret = '', epoch = 0;   // epoch：表单实例序号，打开新建、编辑、关闭或切换目标持有机时加一；迟到的异步结果只在序号没变时才写回表单
   // 密码框建一次反复用：重画表单不丢输入，也不把 Key 放进任何属性。
   const keyBox = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'API Key', oninput: event => { if (form && !frozen()) secret = event.target.value; } });
@@ -96,10 +100,24 @@ export function createSources({ nodes, sources, refresh }) {
   const nodesKey = () => JSON.stringify(listed().map(node => [node.owner, node.name, node.local]));
   let drawnNodes = '';   // 上次画管理区时的机器列表：只在它变了时重画
 
+  let reads = 0;   // 管理列表读取的发出序号
   async function loadList(owner) {
+    const seq = ++reads;
     lists.set(owner, { state: 'loading' }); drawManage();
-    try { lists.set(owner, { state: 'ok', items: (await admin(owner, '/sources')).sources }); } catch (error) { lists.set(owner, { state: 'error', error: message(error) }); }
+    try { const items = (await admin(owner, '/sources')).sources; lists.set(owner, { state: 'ok', items }); settle(owner, items, seq); } catch (error) { lists.set(owner, { state: 'error', error: message(error) }); }
     drawManage();
+  }
+  // 用原持有机读回的配置列表同步这台上的保留项：有就换成当前名称，明确没有就撤掉入口。只认保留之后发出、且比已用过的更新的读取（读失败不到这里）。
+  function settle(owner, items, seq) {
+    let changed = false;
+    for (const [key, item] of kept) {
+      if (item.owner !== owner || seq <= item.seen) continue;
+      item.seen = seq;
+      const entry = items.find(each => each.id === item.id);
+      if (!entry) kept.delete(key); else if (entry.name !== item.name) item.name = entry.name; else continue;
+      changed = true;
+    }
+    if (changed) drawOverview();
   }
   const reread = owner => Promise.all([loadList(owner), refresh()]);
 
@@ -121,7 +139,7 @@ export function createSources({ nodes, sources, refresh }) {
   // 删除在途时确认与进度留在原处、取消与删除都锁着；明确拒绝写「没有删除」，结果不明的先核对原持有机上还有没有它。
   function gone(source, text) {
     if (editingOf(source)) { form = null; epoch++; wipe(); }   // 只有删的正是正在编辑的那条才收表单、清密码框
-    results.delete(rowKey(source));
+    results.delete(rowKey(source)); kept.delete(rowKey(source));
     note = { kind: 'ok', text };
   }
   async function remove(source) {
@@ -132,15 +150,16 @@ export function createSources({ nodes, sources, refresh }) {
     await send(key, mine);
   }
   // 核对到配置仍在后，由人在「待核对的删除」里看着当前目标显式确认再删：仍只按原持有机 + id 发；这次的失败（含明确拒绝）一律回到待核对，可以继续核对。
-  async function again(key) {
-    const mine = deleting.get(key);
-    if (mine?.state !== 'confirm') return;
-    Object.assign(mine, { state: 'busy', again: true }); drawOverview();
+  // asked：这次打开的再删确认（打开那刻的持有机、id、名称与版本）；取消或重新打开后，旧确认的按钮对不上它就不发。
+  async function again(key, mine, asked) {
+    if (deleting.get(key) !== mine || mine.state !== 'confirm' || mine.asked !== asked) return;
+    Object.assign(mine, { state: 'busy', again: true, asked: null, source: asked }); drawOverview();
     await send(key, mine);
   }
   // 首次删除与再删共用：只发 target（持有机 + id + 确认时的配置版本），不带顶层 id，旧版持有机收到会拒绝而不是无条件删；缺版本就不发。
   async function send(key, mine) {
     const { source } = mine;
+    Object.assign(mine, { sent: source.revision, conflict: false, clean: false });
     let done = false;
     try {
       if (!Number.isSafeInteger(source.revision) || source.revision < 1) throw Object.assign(new Error('不知道确认的是哪一版配置，刷新或核对后再删'), { refused: true });
@@ -148,9 +167,9 @@ export function createSources({ nodes, sources, refresh }) {
       deleting.delete(key); confirming.delete(key); done = true;
       gone(source, `已删除「${source.name}」（${nameOf(source.owner)}）`);
     } catch (error) {
-      if (error.status === 409) Object.assign(mine, { state: 'unknown', error: `没有删除：${nameOf(source.owner)} 上的「${source.id}」已不是确认时的配置第 ${source.revision} 版（被更新或重建过），这次什么也没动。先核对看清现在的这条，要删再确认` });
+      if (error.status === 409) Object.assign(mine, { state: 'unknown', conflict: true, error: `没有删除：${nameOf(source.owner)} 上的「${source.id}」已不是确认时的配置第 ${source.revision} 版（被更新或重建过），这次什么也没动。${mine.doubt ? '之前结果不明的那次删除仍未决，' : ''}先核对看清现在的这条，要删再确认` });
       else if (error.refused && !mine.again) { deleting.delete(key); confirming.delete(key); note = { kind: 'error', text: `没有删除「${source.name}」：${message(error)}` }; }
-      else Object.assign(mine, { state: 'unknown', error: `${error.refused ? '没有删除' : '删除结果未知'}：${message(error)}。先核对 ${nameOf(source.owner)} 上还有没有这条来源，确认前不能再删` });
+      else Object.assign(mine, { state: 'unknown', doubt: mine.doubt || !error.refused, error: `${error.refused ? '没有删除' : '删除结果未知'}：${message(error)}。先核对 ${nameOf(source.owner)} 上还有没有这条来源，确认前不能再删` });
     }
     draw();
     if (done) await reread(source.owner);
@@ -167,14 +186,26 @@ export function createSources({ nodes, sources, refresh }) {
     if (!list) { mine.state = 'unknown'; drawOverview(); return; }
     const entry = list.find(item => item.id === source.id);
     if (entry) {
-      Object.assign(mine, { state: 'remains', source: { ...source, name: entry.name, revision: entry.configRevision },
-        error: `核对结果：${nameOf(source.owner)} 上「${entry.name}」（${source.id}，配置第 ${entry.configRevision} 版）的配置仍在，删除未完成（目录里的条目可能已撤下）。可以再核对，或点「再次删除…」确认后再删这一条` });
+      const clean = mine.conflict && !mine.doubt && entry.configRevision !== mine.sent;
+      Object.assign(mine, { state: 'remains', clean, source: { ...source, name: entry.name, revision: entry.configRevision },
+        error: clean ? `核对结果：${nameOf(source.owner)} 上「${entry.name}」（${source.id}）现在是配置第 ${entry.configRevision} 版，不是确认删除时的第 ${mine.sent} 版；持有机按版本拒绝了这次删除，配置与 API Key 都没动。可以点「保留此来源」结束这次删除，或点「再次删除…」确认后删第 ${entry.configRevision} 版`
+          : `核对结果：${nameOf(source.owner)} 上「${entry.name}」（${source.id}，配置第 ${entry.configRevision} 版）的配置仍在，删除未完成（目录里的条目可能已撤下）。可以再核对，或点「再次删除…」确认后再删这一条` });
       drawOverview(); return;
     }
     deleting.delete(key); confirming.delete(key);
     gone(source, `核对结果：${nameOf(source.owner)} 上已没有「${source.name}」`);
     draw();
     await reread(source.owner);
+  }
+  // 「保留此来源」：只在核对出确定没写的版本冲突后给。零写入地结束同机同 id 的这一次删除与它的确认，旧确认按钮随之作废；已开的编辑表单解冻，仍带打开时的版本保存（过期则持有机回 409）。
+  async function keep(key, mine) {
+    if (deleting.get(key) !== mine || mine.state !== 'remains' || !mine.clean) return;
+    const { owner, id, name, revision } = mine.source;
+    deleting.delete(key); confirming.delete(key);
+    kept.set(key, { owner, id, name, seen: reads });   // 目录里可能还没有它的卡片：留编辑入口，点了才从原持有机读当前配置
+    note = { kind: 'ok', text: `已结束删除，保留 ${nameOf(owner)} 上的「${name}」（${id}，配置第 ${revision} 版）：这次没有删除任何东西` };
+    draw();
+    await reread(owner);
   }
   async function edit(source) {
     const key = rowKey(source), ticket = {};
@@ -375,18 +406,21 @@ export function createSources({ nodes, sources, refresh }) {
   }
   // 待核对的删除的动作：配置仍在时可再核对，或「再次删除…」后看着当前目标（持有机、名称、id）显式确认再删，左「取消」、右「删除这条来源」。
   function unsettledActions(key, item) {
-    const where = nameOf(item.source.owner), set = state => () => { if (deleting.get(key) === item && ['remains', 'confirm'].includes(item.state)) { item.state = state; drawOverview(); } };
+    const where = nameOf(item.source.owner), live = () => deleting.get(key) === item, asked = item.asked;
     if (item.state === 'busy') return h('div', { class: 'line' }, act('删除中…', null, { disabled: true }));
-    if (item.state === 'confirm') return [h('p', { class: 'small' }, `再删一次 ${where} 上的「${item.source.name}」（${item.source.id}，配置第 ${item.source.revision} 版）？只发给这台持有机的这一版，配置与 API Key 一并删除，不能恢复。`),
-      h('div', { class: 'line bar' }, act('取消', set('remains')), act('删除这条来源', () => again(key), { class: 'act danger' }))];
+    if (item.state === 'confirm') return [h('p', { class: 'small' }, `再删一次 ${where} 上的「${asked.name}」（${asked.id}，配置第 ${asked.revision} 版）？只发给这台持有机的这一版，配置与 API Key 一并删除，不能恢复。`),
+      h('div', { class: 'line bar' }, act('取消', () => { if (live() && item.asked === asked) { Object.assign(item, { state: 'remains', asked: null }); drawOverview(); } }),
+        act('删除这条来源', () => again(key, item, asked), { class: 'act danger' }))];
     return h('div', { class: 'line' }, act(item.state === 'checking' ? '核对中…' : '核对删除结果', () => verifyDelete(key), { disabled: item.state === 'checking' }),
-      item.state === 'remains' ? act('再次删除…', set('confirm')) : null);
+      item.state === 'remains' ? act('再次删除…', () => { if (live() && item.state === 'remains') { Object.assign(item, { state: 'confirm', asked: { ...item.source } }); drawOverview(); } }) : null, item.state === 'remains' && item.clean ? act('保留此来源', () => keep(key, item)) : null);
   }
   function drawOverview() {
-    const all = sources(), unsettled = [...deleting].filter(([, item]) => item.state !== 'busy' || item.again), places = [...new Set([...all].sort((a, b) => Number(b.local) - Number(a.local) || a.location.localeCompare(b.location)).map(source => source.owner))];
+    const all = sources(), shelf = [...kept.values()].filter(item => !all.some(source => rowKey(source) === rowKey(item))), unsettled = [...deleting].filter(([, item]) => item.state !== 'busy' || item.again), places = [...new Set([...all].sort((a, b) => Number(b.local) - Number(a.local) || a.location.localeCompare(b.location)).map(source => source.owner))];
     fill(parts.overview,
       h('h2', {}, '全空间来源', h('span', { class: 'secondary' }, `${all.length} 条`), act('刷新', () => refresh())),
       note ? h('p', { class: note.kind === 'ok' ? 'ok' : 'warn' }, note.text) : null,
+      shelf.length ? h('div', { class: 'card kept' }, h('h3', {}, '已保留、目录里还没有的来源'), shelf.map(item => h('div', { class: 'line' },
+        h('span', { class: 'small' }, `${item.name}（${item.id} · ${nameOf(item.owner)}）`), act('编辑这条来源', () => edit(item), { disabled: locked() || deleting.has(rowKey(item)) })))) : null,
       unsettled.length ? h('div', { class: 'card unsettled' }, h('h3', {}, '待核对的删除'), unsettled.map(([key, item]) => h('div', { class: 'confirm' },
         h('p', { class: 'small' }, `${item.source.name}（${item.source.id} · ${nameOf(item.source.owner)}）`), h('p', { class: 'warn small' }, item.error), unsettledActions(key, item)))) : null,
       all.length ? places.map(owner => {
