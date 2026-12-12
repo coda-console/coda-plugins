@@ -721,3 +721,29 @@ export function trendBuckets(range, from, to) {
   const indexOf = start => { let low = 0, high = starts.length - 1; while (low < high) { const middle = (low + high + 1) >> 1; if (starts[middle] <= start) low = middle; else high = middle - 1; } return low; };
   return { starts, indexOf };
 }
+
+// Only apply a verified correction to the exact local snapshot it was made for.
+// If even one native report arrives later, discard the correction for that bucket.
+export function recoverBuckets(buckets, sourceId, recovery) {
+  if (!sourceId || recovery?.sourceId !== sourceId || !Array.isArray(recovery.buckets)) return buckets;
+  const byKey = new Map();
+  for (const row of recovery.buckets) {
+    // Reject a damaged snapshot as a whole, including rows outside today's curve.
+    if (!wholeCount(row?.start) || row.start % BUCKET_MS || typeof row.agent !== 'string' ||
+        typeof row.person !== 'string' || typeof row.asked !== 'string' ||
+        !FIELDS.every(field => wholeCount(row.before?.[field])) ||
+        !wholeCount(row.recovered) || !row.recovered || row.before.reportedTurns + row.recovered > row.before.turns ||
+        ![row.input, row.output, row.cacheRead, row.cacheWrite].every(wholeCount) ||
+        !total(row) || !wholeCount(total(row) + total(row.before)) || byKey.has(BUCKET_KEY(row)))
+      throw new Error('用量补算记录无效或重复，取消补算并保留上次结果');
+    byKey.set(BUCKET_KEY(row), row);
+  }
+  return buckets.map(bucket => {
+    const row = byKey.get(BUCKET_KEY(bucket));
+    if (!row || !FIELDS.every(field => row.before[field] === bucket[field])) return bucket;
+    const { input, output, cacheRead, cacheWrite } = row;
+    return { ...bucket, input: bucket.input + input, output: bucket.output + output,
+      cacheRead: bucket.cacheRead + cacheRead, cacheWrite: bucket.cacheWrite + cacheWrite,
+      reportedTurns: bucket.reportedTurns + row.recovered };
+  });
+}

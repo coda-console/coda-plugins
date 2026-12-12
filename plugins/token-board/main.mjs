@@ -24,7 +24,7 @@ import { join } from 'node:path';
 import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, RESOURCE_USAGE_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
-  fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource,
+  fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource, recoverBuckets,
 } from './lib/usage.mjs';
 import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
@@ -101,6 +101,20 @@ export function deactivate() {
 function readJson(file, fallback) {
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; }
 }
+// Only removing the file withdraws a recovery. Never publish a lower total
+// just because the local snapshot could not be read.
+function readRecovery(dir) {
+  if (!dir) return null;
+  try {
+    const data = JSON.parse(readFileSync(join(dir, 'recovered.json'), 'utf8'));
+    if (typeof data?.sourceId !== 'string' || !SOURCE_ID.test(data.sourceId) || !Array.isArray(data.buckets))
+      throw new Error();
+    return data;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error('读取用量补算文件 recovered.json 失败，保留上次结果', { cause: error });
+  }
+}
 function writeJson(file, value) {
   const temporary = `${file}.${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify(value));
@@ -131,6 +145,7 @@ class Board {
     this.ready = false;                // 第一轮同步做完之前不写记录：写出去的是全集，不能拿半份换掉上次的
     this.published = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'published.json'), {}) : {}).filter(([key]) => key.includes(`:${DAY_ARCHIVE_KIND}:`) || key.includes(`:${TODAY_CURVE_KIND}:`) || key.includes(`:${LENDING_SYNC_KIND}:`) || oldKey(key)));
     this.source = this.loadSource();
+    this.builtin = { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
     this.prices = this.loadPrices();
     const supplement = this.dir ? readJson(join(this.dir, 'models-dev-prices.json'), {}) : {};
     this.modelsDevAttemptAt = supplement?.attemptedAt ?? null;
@@ -143,6 +158,7 @@ class Board {
     this.lastSync = null;        // { state: 'synced' | 'needs_cert' | 'paused' | 'queued' | 'error', author }：哪个作者上次同步成了什么
     this.lastSyncAt = null;
     this.lastError = null;
+    this.curveError = null;      // 分钟曲线重建失败不改写完整同步的结果；任一路重建曲线成功就清除。
     this.local = new Map();      // 本机用量记录的全集：月块日归档与 48 小时曲线，按 `<kind>\0<id>`
     this.friends = [];           // 好友网关给的好友作者
     this.mirror = new Map();     // 镜像来的签名记录的全集：`<作者>\0<kind>` → 这一批的 spec
@@ -191,7 +207,7 @@ class Board {
     const upgrading = cached && this.priceRules !== PRICE_RULES && saved.attemptedRules !== PRICE_RULES;
     this.priceAttemptAt = upgrading ? null : Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
     if (cached) return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
-    return { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
+    return this.builtin;
   }
   // 距上次尝试不满一天不请求，成功失败都算一次尝试；拉不到不报错，继续用已有缓存，没有缓存就用内置快照。
   async refreshPrices() {
@@ -249,6 +265,7 @@ class Board {
   syncStateFor(author) {
     if (this.gatewayAvailable === false) return 'no_gateway';
     if (!author) return 'no_identity';
+    if (this.curveError) return 'error';
     return this.lastSync?.author === author ? this.lastSync.state : 'pending';
   }
 
@@ -271,21 +288,27 @@ class Board {
   // 这台的状态；本机用量（月块日归档与曲线，只含当前作者与无身份的行）；镜像来的签名记录（好友与自己别的设备）；这台的价格记录（榜单上出现过的型号，型号名集合变了随之重算）。
   items() {
     // share、withdrawal 是兼容空间里还没升级的旧机（页面按它们画页脚）：本机固定默认公开、没有撤回。
+    const error = [...new Set([this.lastError, this.curveError].filter(Boolean))].join(' · ') || null;
     const state = { record: 'state', share: true, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
-      error: this.lastError, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
+      error, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
     const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.lending.map(body => ({ record: 'lending', body }))]);
-    // 两个价源一起两阶段查（resolveAcross）：型号记在命中的那张表的价格记录里，副表的完整型号价优先于主表剥档位尾缀的价。
-    const sources = [{ table: this.prices.table }, ...(this.modelsDevPrices ? [{ table: this.modelsDevPrices.table, providers: MODELS_DEV_PROVIDERS }] : [])];
-    const from = at => name => { const hit = resolveAcross(name, sources); return hit?.at === at ? hit.price : null; };
-    const prices = buildPriceRecord({ used, ...this.prices, resolve: from(0) });
-    const supplement = this.modelsDevPrices && buildPriceRecord({ used, ...this.modelsDevPrices, resolve: from(1) });
+    // 缓存里缺的型号也查内置表。按来源分别投影，不把快照报价写成新拉到的在线价。
+    const sources = [{ ...this.prices, key: 'prices' }];
+    if (this.prices !== this.builtin) sources.push({ ...this.builtin, key: 'prices/builtin' });
+    if (this.modelsDevPrices) sources.push({ ...this.modelsDevPrices, providers: MODELS_DEV_PROVIDERS, key: 'prices/models-dev' });
+    const hits = new Map([...used.keys()].map(name => [name, resolveAcross(name, sources)]));
+    const prices = sources.map(({ key, ...source }, at) => ({
+      key, spec: buildPriceRecord({ used, ...source, resolve: name => {
+        const hit = hits.get(name);
+        return hit?.at === at ? hit.price : null;
+      } }),
+    })).filter(({ spec }, i) => !i || Object.keys(spec.models).length);
     return [{ key: 'state', spec: state },
       ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
       ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),
       ...this.receipts.map(spec => ({ key: `receipt/${receiptKey(spec)}`, spec: { record: 'resource-usage', ...spec } })),
       ...(Object.keys(this.pluginNames).length ? [{ key: 'plugins', spec: { record: 'plugins', names: this.pluginNames } }] : []),
-      { key: 'prices', spec: prices },
-      ...(supplement && Object.keys(supplement.models).length ? [{ key: 'prices/models-dev', spec: supplement }] : []),
+      ...prices,
       ...this.lending.map((body, i) => ({ key: `lending/${i}`, spec: { record: 'lending', body } }))];
   }
   project() {
@@ -305,7 +328,8 @@ class Board {
     const owner = gateway ? gateway.status.author ?? null : await this.accordOwner();
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
     const buckets = (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
-    return ownBuckets(buckets, owner);
+    const own = ownBuckets(buckets, owner);
+    return recoverBuckets(own, this.sourceId, readRecovery(this.dir));
   }
   // 本机核心资源 coda/accord@1 的 spec.author（机主本人的根身份，与好友网关签名用的是同一个）；没装、没权限、没绑定都是 null，不抛错。
   async accordOwner() {
@@ -329,7 +353,11 @@ class Board {
         // 本机用量有变化（刚结束了一轮）、或上次没读到，就先把借用记录读到最新，两者经下面同一次 project 写进目录；没变化不翻页读执行记录。
         if (usageChanged(this.local.get(key)?.body, body) || this.lendingPending) this.lendingPending = await this.refreshLending(loadSame) === 'stale';
         this.local.set(key, this.usageSpec(TODAY_CURVE_KIND, this.sourceId, body, gateway?.status.author ?? null));
-      } catch (e) { console.error('Token 消耗榜算不出曲线：', message(e)); }
+        this.curveError = null;
+      } catch (e) {
+        this.curveError = message(e);
+        console.error('Token 消耗榜算不出曲线：', this.curveError);
+      }
       await this.project();
     });
   }
@@ -584,6 +612,7 @@ class Board {
         // 借用汇总没读成时，local 里上次读到的原样留着，不发布。
         const kept = [...this.local].filter(([key]) => key.startsWith(lendingKey('')));
         this.local = new Map([...kept, ...jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)])]);
+        this.curveError = null;
         await this.refreshMirror(gateway);
         await this.refreshReceipts();
         if (!gateway) return;

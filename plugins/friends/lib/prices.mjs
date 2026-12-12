@@ -56,10 +56,13 @@ export function createPriceSource({ fetch = globalThis.fetch, dir = null, now = 
     // 缓存缺失、JSON 损坏或主表不是合法价格表都当作没有缓存，回退内置快照；之后 refresh() 照常覆写。
     let saved = null;
     if (file) try { saved = JSON.parse(await readFile(file, 'utf8')); } catch {}
+    const builtin = await builtinPrices();
     if (typeof saved?.version === 'string' && isTable(saved.table)) {
       attemptedAt = Number.isFinite(saved.attemptedAt) ? saved.attemptedAt : null;
-      current = { version: saved.version, table: saved.table, modelsDev: cachedModelsDev(saved.modelsDev) };
-    } else current = { ...await builtinPrices(), modelsDev: null };
+      // A previously cached builtin snapshot must not mask the newly shipped one.
+      const primary = saved.version === 'builtin' ? builtin : { version: saved.version, table: saved.table };
+      current = { ...primary, builtin, modelsDev: cachedModelsDev(saved.modelsDev) };
+    } else current = { ...builtin, builtin, modelsDev: null };
     return current;
   }
 
@@ -73,7 +76,8 @@ export function createPriceSource({ fetch = globalThis.fetch, dir = null, now = 
     if (file) {
       try {
         await mkdir(dir, { recursive: true });
-        await writeFile(`${file}.tmp`, JSON.stringify({ attemptedAt, ...current }));
+        const { version, table, modelsDev } = current;
+        await writeFile(`${file}.tmp`, JSON.stringify({ attemptedAt, version, table, modelsDev }));
         await rename(`${file}.tmp`, file);
       } catch {}
     }
@@ -87,7 +91,7 @@ const COUNTS = ['input', 'output', 'cacheRead', 'cacheWrite'];
 
 /**
  * 一轮用量按型号计价：`usage` 是 `{ input, output, cacheRead, cacheWrite }`（非负整数 Token），`modelIdentity` 是型号名或 `{ served, asked, model }`，
- * `priceTable` 是 `{ version, table, modelsDev?: { version, table } }`（createPriceSource 的结果）。主表与 Models.dev 一起两阶段查（resolveAcross），返回
+ * `priceTable` 是 `{ version, table, builtin?, modelsDev? }`。主表、内置快照和 Models.dev 一起两阶段查（resolveAcross），返回
  * `{ microUsd, priceSource: 'exact' | 'alias' | 'fallback', priceVersion, resolvedModel, rates }`：`priceVersion` 是命中的那张表的版本，
  * `microUsd` 向上取整，`rates` 是冻结的单价。
  * 查不到价的型号按 FALLBACK_RATES 计，不按 $0。
@@ -100,6 +104,7 @@ export function estimateTurnMicroUsd(usage, modelIdentity, priceTable) {
   const merged = typeof modelIdentity === 'string' ? canonicalModelName(modelIdentity) : modelName(modelIdentity ?? {});
   const name = typeof merged === 'string' ? merged : '';
   const sources = [{ version: priceTable.version, table: priceTable.table },
+    ...(priceTable.builtin && priceTable.version !== 'builtin' ? [priceTable.builtin] : []),
     ...(priceTable.modelsDev ? [{ ...priceTable.modelsDev, providers: MODELS_DEV_PROVIDERS }] : [])];
   const found = name ? resolveAcross(name, sources) : null;
   const rates = Object.freeze([...(found ? found.price : FALLBACK_RATES)]);

@@ -286,3 +286,26 @@ test('an empty table or a negative rate in the price cache is not trusted: the m
     }
   }
 });
+
+test('Astra missing from a cached price list uses the shipped rate until the main source adds it', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'friends-astra-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const model = 'gpt-6.3-astra', old = { 'gpt-6.2-astra': [1, 2, 3, 4] };
+  const quote = prices => estimateTurnMicroUsd({ input: 1_000_000 }, model, prices);
+  for (const version of ['litellm:old', 'builtin']) {
+    writeFileSync(join(dir, 'prices.json'), JSON.stringify({ version, attemptedAt: 1, table: old }));
+    const source = createPriceSource({ dir, now: () => 2, fetch: async url => {
+      if (url !== PRICE_URL) throw new Error('offline');
+      return response({ [model]: { mode: 'chat', litellm_provider: 'openai', input_cost_per_token: 7e-6, output_cost_per_token: 35e-6 } });
+    } });
+    const first = quote(await source.refresh());
+    assert.deepEqual([first.priceVersion, first.priceSource, first.microUsd], ['builtin', 'exact', 8_000_000]);
+    const next = quote(await source.refresh({ force: true }));
+    assert.match(next.priceVersion, /^litellm:/);
+    assert.equal(next.microUsd, 7_000_000);
+    assert.deepEqual(first.rates, [8, 40, 0.4, 10]);
+    const restarted = await createPriceSource({ dir }).current();
+    assert.deepEqual(quote(restarted), next);
+    assert.equal(estimateTurnMicroUsd({ input: 1 }, 'gpt-6.2-astra', restarted).priceVersion, 'builtin');
+  }
+});

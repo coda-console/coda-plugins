@@ -109,10 +109,13 @@ export class KimiTurns {
       told.push(failure ? failedAnswer(answer, failure) : answered(answer, STOPPED[reason] ?? 'end_turn'));
     }
   }
+  finished(sentAt) {
+    return this.user?.ended && this.user.time >= sentAt;
+  }
   // How the turn of the prompt sent at `sentAt` failed, once it ended so; null otherwise. For an answer not held.
   failure(sentAt) {
     const user = this.user;
-    return user && !user.claimed && user.ended && user.time >= sentAt ? user.failure : null;
+    return this.finished(sentAt) && !user.claimed ? user.failure : null;
   }
   // What the turn of the prompt sent at `sentAt` used, once that turn ended so; null otherwise. For an answer not held —
   // a held one is told by the files, not by the ACP that answers, and says none. Taken once: the usage itself is
@@ -120,7 +123,7 @@ export class KimiTurns {
   // pair with its own says none.
   take(sentAt) {
     const user = this.user;
-    if (!user || user.claimed || !user.ended || user.time < sentAt) return null;
+    if (!this.finished(sentAt) || user.claimed) return null;
     const usage = this.spent.get(user.turnId) ?? null;
     this.spent.delete(user.turnId);
     return usage;
