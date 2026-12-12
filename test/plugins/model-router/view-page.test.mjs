@@ -1288,12 +1288,59 @@ test('核对时版本变了但不是这次提交的（别的编辑者，或同�
     publish(v, x, [4, editor], spec);
     await flush();
     await v.click(v.buttons('核对保存结果')[0]);
-    assert.ok(v.text().includes('核对结果：Mac 已是第 4 版，不是这次提交写下的那一版（可能被别处更新），没法确认这次保存；草稿留着，没有覆盖'), editor);
-    assert.equal(v.buttons('放弃修改并重新加载').length, 1);
+    assert.ok(v.text().includes('核对结果：Mac 已是第 4 版，不是这次提交写下的那一版（可能被别处更新或已被取代），确认不了这次保存；草稿留着，没有覆盖'), editor);
     assert.equal(v.labelled('组名')[0].attrs.value, 'mine');
+    assert.equal(v.buttons('保存策略')[0].attrs.disabled, '', '不推进 base，也不解锁去盲存');
+    assert.equal(v.buttons('核对保存结果').length, 1, '核对路径还在');
     await v.click(v.buttons('保存策略')[0]);
-    assert.deepEqual(lastSave(v.log).input.base, { generation: 3, editor: 'owner-x' }, '不默改 base：由节点按冲突拒绝');
+    assert.equal(v.log.calls.length, 1);
+    await v.click(v.buttons('放弃修改并重新加载')[0]);
+    assert.equal(v.buttons('核对保存结果').length, 0, '人明确放弃草稿、重新加载成功才了结');
+    assert.equal(v.labelled('组名')[0].attrs.value, 'g');
   }
+});
+
+test('核对只认原节点这次读到的确切版本：别的节点上有一份这次提交的旧快照也不结案；被取代、没同步时不推进 base、不清稿', async t => {
+  const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 });
+  let moved = false;
+  const v = await open(t, [x, y], { answers: { x: { save: () => { moved = true; unknownSave(); }, status: () => ({ ...statusOf(x), ...(moved ? { version: { generation: 5, editor: 'owner-z' } } : {}) }) } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  publish(v, y, [4, 'owner-x'], { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } });   // 这次提交的确实写下过，但已被第 5 版取代
+  await flush();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对：Mac 已是第 5 版，这一版还没同步到本页，稍后再核对'), '不拿 rig 上的第 4 版结案');
+  assert.ok(!v.text().includes('已保存'));
+  publish(v, x, [5, 'owner-z'], { other: { tiers: free([[2, 'm9']]) } });
+  await flush();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 已是第 5 版，不是这次提交写下的那一版'));
+  assert.ok(v.text().includes('有尚未保存的修改'), '不清稿');
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
+  assert.equal(v.log.calls.length, 1, '不重发');
+});
+
+test('保存时候选都明确没写（effects: none）或根本没发出去：按「保存失败」可重试，不进结果不明，保存态一定解除', async t => {
+  const none = () => { throw refused('unavailable', '节点离线', 'none'); };
+  let v = await open(t, [X, Y], { answers: { x: { save: none }, y: { save: none } } });
+  await v.type(v.labelled('组名')[0], 'g2');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(v.log.calls.map(call => call.ref.id), ['rec-x', 'rec-y']);
+  assert.ok(v.text().includes('保存失败：没有能连上的节点，这次没有写入任何节点'));
+  assert.equal(v.buttons('核对保存结果').length, 0);
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, undefined, '可以重试');
+  v = await open(t, [X]);
+  await v.type(v.labelled('组名')[0], 'g3');
+  v.host.down.add('x');
+  await v.click(v.buttons('刷新')[0]);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(v.log.calls, [], '一次都没发出去');
+  assert.ok(v.text().includes('保存失败：没有能连上的节点'));
+  assert.deepEqual([v.buttons('保存中…').length, v.buttons('核对保存结果').length], [0, 0], '保存态解除');
+  v.host.down.clear();
+  await v.click(v.buttons('重试连接')[0]);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, Object.keys(lastSave(v.log).input.groups)], [1, ['g3']]);
 });
 
 test('来源表单：测试与拉取在正文，底栏左「取消」、右「新建来源」或「保存」；按钮都是 type=button，文本框里回车不触发任何动作', async t => {
@@ -1337,7 +1384,7 @@ test('保存在途时迟到的编辑读取不顶掉正在保存的表单', async
   assert.equal(v.labelled('标识 id').length, 0);
 });
 
-test('来源保存结果不明（连不上或 5xx）：Key 提交时已清，锁住保存与切换，只读核对原持有机；核对失败可再核对，没保存的要重填 Key，写下了的收起', async t => {
+test('来源保存结果不明（连不上或 5xx，只改公开配置）：锁住保存与切换，只读核对原持有机；核对失败可再核对，没写下的可再存，写下了的收起', async t => {
   let mode = 'down', held = null;
   const stored = [entry(1, { configRevision: 3 })];
   const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: {
@@ -1345,11 +1392,8 @@ test('来源保存结果不明（连不上或 5xx）：Key 提交时已清，锁
     'GET /sources': () => { if (mode === 'readfail') throw new Error('读超时'); return held ?? { sources: stored }; } } } });
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
   await v.type(v.labelled('名称')[0], '改名');
-  await v.type(v.labelled('API Key')[0], SECRET);
-  v.labelled('API Key')[0].value = SECRET;
   await v.click(v.buttons('保存')[0]);
   assert.ok(v.text().includes('保存结果未知：连接中断。可能已经写入，先核对 Mac 上的现状，确认前不能再保存'));
-  assert.equal(v.labelled('API Key')[0].value, '');
   assert.deepEqual([v.buttons('保存')[0].attrs.disabled, v.buttons('取消')[0].attrs.disabled, v.labelled('目标持有机')[0].attrs.disabled], ['', undefined, '']);
   await v.click(v.buttons('保存')[0]);
   await v.click(v.buttons('新建 Source')[0]);
@@ -1363,16 +1407,12 @@ test('来源保存结果不明（连不上或 5xx）：Key 提交时已清，锁
   assert.ok(v.text().includes('核对失败：读不到 Mac 的配置（读超时），保存结果仍未知，可以再核对'));
   mode = 'ok';
   await v.click(v.buttons('核对保存结果')[0]);
-  assert.ok(v.text().includes('核对结果：Mac 上没有这次保存，可以再保存；提交的 API Key 已清除，请重新填写'));
+  assert.ok(v.text().includes('核对结果：Mac 上没有这次保存，可以再保存'));
   assert.equal(v.labelled('名称')[0].attrs.value, '改名', '非敏感草稿留着');
   await v.click(v.buttons('保存')[0]);
-  assert.ok(v.text().includes('上次提交的 API Key 已清除，请重新填写后再保存'));
-  assert.equal(v.admin.posts().length, 0);
-  await v.type(v.labelled('API Key')[0], SECRET);
-  await v.click(v.buttons('保存')[0]);
   assert.ok(v.text().includes('保存结果未知：网关超时'), '5xx 也算结果不明');
-  // 持有机上其实写下了：内容、Key 有无与版本都对得上才算。核对途中重复点、取消都不收。
-  stored[0] = { ...stored[0], name: '改名', keySet: true, configRevision: 4 };
+  // 持有机上其实写下了：公开内容与版本都对得上才算。核对途中重复点、取消都不收。
+  stored[0] = { ...stored[0], name: '改名', configRevision: 4 };
   const gate = deferred();
   held = gate.promise;
   await v.click(v.buttons('核对保存结果')[0]);
@@ -1384,7 +1424,35 @@ test('来源保存结果不明（连不上或 5xx）：Key 提交时已清，锁
   assert.ok(v.text().includes('核对结果：已保存「改名」到 Mac（配置第 4 版）'));
   assert.equal(v.labelled('标识 id').length, 0, '确认写下了才收起');
   assert.equal(v.admin.calls.filter(call => call.path === '/sources' && call.method === 'GET').length >= 3, true);
-  assert.ok(!v.text().includes(SECRET));
+});
+
+test('设置或清除 Key 的保存结果不明：公开配置与 Key 分开陈述，keySet 与版本都不拿来归因，保持未决并给人工出口；不留 Key 原文', async t => {
+  for (const [label, after, action] of [
+    ['新版本、公开字段相同、keySet=true', { name: '改名', configRevision: 4, keySet: true }, 'set'],
+    ['版本没变', {}, 'set'],
+    ['清除：新版本、keySet=false', { name: '改名', configRevision: 4, keySet: false }, 'clear'],
+  ]) {
+    const stored = [entry(1, { configRevision: 3, keySet: true })];
+    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': () => { throw new Error('连接中断'); } } } });
+    await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+    await v.type(v.labelled('名称')[0], '改名');
+    if (action === 'set') await v.type(v.labelled('API Key')[0], SECRET); else await v.tick(v.box('清除已配置的 Key')[0], true);
+    await v.click(v.buttons('保存')[0]);
+    stored[0] = { ...stored[0], ...after };
+    await v.click(v.buttons('核对保存结果')[0]);
+    const text = v.text();
+    assert.ok(text.includes(`公开配置：Mac 上的「s1」是配置第 ${stored[0].configRevision} 版`), label);
+    assert.ok(text.includes(`Key：持有机显示${stored[0].keySet ? '已配置' : '未配置'}`), label);
+    assert.ok(text.includes('版本没变也不能说明 Key 没动过，这次保存仍未决') && text.includes('「测试连接」'), label);
+    assert.ok(!text.includes('核对结果：已保存') && !text.includes('没有这次保存'), `${label}：不归因`);
+    assert.equal(v.labelled('标识 id').length, 1, `${label}：表单留着`);
+    assert.equal(v.labelled('名称')[0].attrs.value, '改名');
+    assert.deepEqual([v.buttons('保存')[0].attrs.disabled, v.buttons('取消')[0].attrs.disabled, v.buttons('核对保存结果').length], ['', undefined, 1], `${label}：不自动重写，可再核对或取消`);
+    assert.equal(v.admin.posts().length, 1);
+    assert.ok(!text.includes(SECRET) && v.labelled('API Key').every(box => box.value === ''));
+    await v.click(v.buttons('取消')[0]);
+    assert.equal(v.labelled('标识 id').length, 0);
+  }
 });
 
 test('新建结果不明，核对到同 id 另有内容：不当成功，草稿留着，再保存仍带 createOnly', async t => {
@@ -1424,15 +1492,16 @@ test('删除在途：确认与进度留在原处，取消与删除都锁着、�
   assert.equal(v.labelled('标识 id').length, 0, '没打开编辑');
   reply.reject(new Error('连接中断'));
   await flush();
-  assert.ok(cards(v)[3].textContent.includes('删除结果未知：连接中断。先核对 rig 上还有没有这条来源，确认前不能再删'));
-  assert.deepEqual([inCard(v, cards(v)[3], '删除').length, inCard(v, cards(v)[3], '删除这条来源').length], [0, 0]);
+  const pendingText = () => v.classes('card unsettled')[0]?.textContent ?? '';
+  assert.ok(pendingText().includes('D 克劳德（s4 · rig）') && pendingText().includes('删除结果未知：连接中断。先核对 rig 上还有没有这条来源，确认前不能再删'));
+  assert.deepEqual([inCard(v, cards(v)[3], '删除').length, inCard(v, cards(v)[3], '删除这条来源').length, inCard(v, cards(v)[3], '核对删除结果').length, v.buttons('核对删除结果').length], [0, 0, 0, 1], '只在一处显示');
   v.admin.calls.length = 0;
   readFail = true;
-  await v.click(inCard(v, cards(v)[3], '核对删除结果')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
   assert.deepEqual(v.admin.calls.map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-y']]);
-  assert.ok(cards(v)[3].textContent.includes('核对失败：读不到 rig 的配置（读超时），删除结果仍未知，可以再核对'));
+  assert.ok(pendingText().includes('核对失败：读不到 rig 的配置（读超时），删除结果仍未知，可以再核对'));
   readFail = false;
-  await v.click(inCard(v, cards(v)[3], '核对删除结果')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
   assert.ok(v.text().includes('核对结果：「D 克劳德」还在 rig 上，这次删除没有生效'));
   assert.equal(inCard(v, cards(v)[3], '删除').length, 1, '可以再删');
   assert.deepEqual(v.admin.posts(), [], '核对只读，没有重发删除');
@@ -1442,9 +1511,97 @@ test('删除结果不明（5xx）后核对到已没有这条：记为已删除�
   const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/delete': () => [500, { error: { message: '写盘失败' } }], 'GET /sources': () => ({ sources: [] }) } } });
   await v.click(inCard(v, cards(v)[0], '删除')[0]);
   await v.click(inCard(v, cards(v)[0], '删除这条来源')[0]);
-  assert.ok(cards(v)[0].textContent.includes('删除结果未知：写盘失败'));
+  assert.ok(v.classes('card unsettled')[0].textContent.includes('删除结果未知：写盘失败'));
   const before = statusCount(v);
-  await v.click(inCard(v, cards(v)[0], '核对删除结果')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
   assert.ok(v.text().includes('核对结果：Mac 上已没有「A 聊天」'));
   assert.equal(statusCount(v), before + 1, '确认删了才重读 status');
+});
+
+test('待核对的删除不依赖总览：目录里这条消失了仍按原持有机与来源列出，只读核对原机实际配置，不据目录消失断言删除成功', async t => {
+  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/delete': () => { throw new Error('连接中断'); }, 'GET /sources': (body, owner) => ({ sources: owner === 'owner-y' ? [entry(4, { owner: 'owner-y' })] : [] }) } } });
+  await v.click(inCard(v, cards(v)[3], '删除')[0]);
+  await v.click(inCard(v, cards(v)[3], '删除这条来源')[0]);
+  v.nodes[0].sources = SOURCES.filter(source => source.id !== 's4');   // 锚点的目录里这条没了
+  await v.click(v.buttons('刷新')[0]);
+  assert.ok(!cards(v).some(card => card.textContent.includes('D 克劳德')));
+  assert.ok(v.classes('card unsettled')[0].textContent.includes('D 克劳德（s4 · rig）'), '仍列着，没当成删掉了');
+  assert.ok(!v.text().includes('已删除'));
+  v.admin.calls.length = 0;
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.deepEqual(v.admin.calls.map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-y']]);
+  assert.ok(v.text().includes('核对结果：「D 克劳德」还在 rig 上，这次删除没有生效'), '以原机实际配置为准');
+  assert.equal(v.classes('card unsettled').length, 0);
+});
+
+// 两台机器上各有一条 id 为 s1 的来源：Mac 的与 rig 的。
+const TWINS = [src(1, { name: 'A 聊天' }), src(1, { ...rig, offline: false, recordId: leafId(31), name: 'rig 同名' })];
+const twinsAdmin = replies => ({ admin: { entries: { 'owner-x': [entry(1)], 'owner-y': [entry(1, { owner: 'owner-y', name: 'rig 同名' })] }, replies } });
+const cardOf = (v, name) => { const card = cards(v).find(each => each.textContent.startsWith(name)); assert.ok(card, name); return card; };
+
+test('同一持有机上同一来源的保存与删除互斥：编辑中开始删除，表单冻结、不能保存，删除的回包不清之后的草稿；正在保存的不能删；别机同名的不受影响', async t => {
+  const deleted = deferred(), saved = deferred();
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: TWINS }), Y], twinsAdmin({ 'POST /sources/delete': () => deleted.promise, 'POST /sources': () => saved.promise }));
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '改了一半');
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.deepEqual([v.buttons('保存')[0].attrs.disabled, v.labelled('名称')[0].attrs.disabled, v.labelled('API Key')[0].attrs.disabled], ['', '', '']);
+  await v.click(v.buttons('保存')[0]);
+  await v.type(v.labelled('名称')[0], '删除途中又改');
+  assert.equal(v.admin.posts().filter(call => call.path === '/sources').length, 0, '删除在途时不能保存这一条');
+  deleted.reject(new Error('连接中断'));   // 删除结果不明：仍冻结
+  await flush();
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().filter(call => call.path === '/sources').length, 0);
+  assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+  // 同一持有机上用同一 id 新建也不行（删除还没结案）。
+  await v.click(v.buttons('取消')[0]);
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 's1');
+  await v.type(v.labelled('名称')[0], '同 id 新建');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  await v.click(v.buttons('新建来源')[0]);
+  assert.ok(v.text().includes('Mac 上「s1」的删除还没结案，先等删除完成或核对删除结果'));
+  assert.equal(v.admin.posts().filter(call => call.path === '/sources').length, 0);
+  // 别机的同名来源照常：可以编辑、保存。
+  await v.click(v.buttons('取消')[0]);
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '编辑')[0]);
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：rig'));
+  assert.equal(v.buttons('保存')[0].attrs.disabled, undefined, 'rig 的 s1 没被 Mac 的删除锁住');
+  await v.type(v.labelled('名称')[0], 'rig 改名');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.admin.posts().filter(call => call.path === '/sources').map(call => [call.owner, call.body.id]), [['owner-y', 's1']]);
+  // 反方向：rig 的 s1 正在保存，它的「删除」锁着；Mac 的 s1（删除待核对）不受这次保存影响。
+  assert.equal(inCard(v, cardOf(v, 'rig 同名'), '删除')[0].attrs.disabled, '');
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '删除这条来源')[0]);
+  assert.equal(v.admin.posts().filter(call => call.path === '/sources/delete').length, 1, '正在保存的这一条不能删');
+  saved.resolve({ ...entry(1, { owner: 'owner-y', name: 'rig 改名' }), configRevision: 2 });
+  await flush();
+  assert.ok(v.text().includes('已保存「rig 改名」到 rig'));
+});
+
+test('编辑读取在途时开始删除同一条：读回后不挂上表单；删除成功只收起删除前打开的那张', async t => {
+  const read = deferred(), deleted = deferred();
+  let hold = false;
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: TWINS }), Y], twinsAdmin({
+    'GET /sources': (body, owner) => (hold ? read.promise : { sources: owner === 'owner-y' ? [entry(1, { owner: 'owner-y', name: 'rig 同名' })] : [entry(1)] }), 'POST /sources/delete': () => deleted.promise }));
+  hold = true;
+  const late = v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  hold = false;
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  read.resolve({ sources: [entry(1)] });
+  await late;
+  await flush();
+  assert.equal(v.labelled('标识 id').length, 0, '迟到的编辑读取没有挂上正在删除的那条');
+  await v.click(inCard(v, cardOf(v, 'rig 同名'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], 'rig 新草稿');
+  deleted.resolve({ id: 's1', deleted: true });
+  await flush();
+  assert.ok(v.text().includes('已删除「A 聊天」（Mac）'));
+  assert.ok(v.text().includes('编辑 s1') && v.text().includes('写入目标持有机：rig'), 'Mac 的删除回包不收起 rig 同名来源的表单');
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().at(-1).body.name, 'rig 新草稿');
 });

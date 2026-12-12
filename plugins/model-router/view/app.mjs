@@ -89,9 +89,10 @@ function connect() {
 }
 
 // 调锚点的一个操作；连不上、超时就换下一个候选再来。save 只在确认什么也没写（effects 为 none）时才换，结果不明的原样抛给人。tried.node 是最后发往的节点。
+// 候选用尽时抛 effects: 'none'：之前的候选都确认没写，或者根本没发出去。
 async function viaAnchor(operation, input, { safe, tried = {} }) {
   for (;;) {
-    if (!anchorNode() && !(await connect())) throw new Error('没有能连上的节点');
+    if (!anchorNode() && !(await connect())) throw Object.assign(new Error('没有能连上的节点，这次没有写入任何节点'), { effects: 'none' });
     const node = anchorNode();
     if (!node) continue;
     tried.node = node;
@@ -120,9 +121,10 @@ async function refresh() {
   const ok = await connect();
   return ok;
 }
+// 结果待核对时只有核对出「已被别处更新」（pending.conflict）才许放弃草稿重新加载；重新加载成功才了结那次保存。
 async function reload() {
-  if (saving || pending) return;
-  if (await refresh()) loadDraft();
+  if (saving || (pending && (!pending.conflict || pending.checking))) return;
+  if (await refresh()) { pending = null; loadDraft(); }
   drawAll();
 }
 
@@ -157,17 +159,19 @@ async function save() {
     else if (ANSWERED.has(error?.code) || error?.effects === 'none') saveNote = { kind: 'error', text: `保存失败：${message(error)}` };
     else {
       // 结果不明（超时、断开）：草稿留着、不重发，保存锁到核对出结果；viaAnchor 已把这个锚点标为连不上，后面的读都换到下一个可达的节点。
-      pending = { node: tried.node, groups, base, revision: sent, checking: false };
+      pending = { node: tried.node, groups, base, revision: sent, checking: false, conflict: false };
       saveNote = { kind: 'error', text: `保存结果未知：${message(error)}。可能已经保存，草稿留着、不会重发；点「核对保存结果」只读查询 ${tried.node.name} 的现状` };
       await connect();
     }
+  } finally {
+    saving = false;
   }
-  saving = false;
   drawAll();
 }
 
-// 只读核对结果不明的那次保存：查原节点此刻已应用的版本。仍是当时的 base → 没保存；记录里有这个节点编辑、比 base 新、内容与提交的一致的版本 → 已保存；
-// 版本变了但找不到这样的版本 → 没法确认（可能被别处更新），按冲突处理，草稿留着、base 不动。版本变了不单独当成功；核对失败可以再核对。
+// 只读核对结果不明的那次保存：只认原节点这次读到的确切版本。仍是当时的 base → 没保存；这一版的快照（同一版本各节点的快照相同）还没同步到本页 → 稍后再核对；
+// 这一版比 base 新、由原节点编辑、内容与提交的一致 → 已保存；否则（被取代或不是这次的）确认不了：草稿、base 与核对都留着，可放弃修改并重新加载。
+// 不从别的节点挑一份旧的匹配快照结案；核对失败可以再核对。
 const sameGroups = (a, b) => JSON.stringify(toGroups(toDraft(a))) === JSON.stringify(b);
 async function verify() {
   const mine = pending;
@@ -177,20 +181,20 @@ async function verify() {
   try { ({ version } = await coda.query(ref(mine.node), 'status', {}, { timeout: TIMEOUTS.status })); } catch (error) { problem = message(error); }
   mine.checking = false;
   if (pending !== mine) return;
-  const all = nodes(), editor = mine.node.owner.toLowerCase();
-  const ours = all.map(node => node.spec).find(spec => spec.version && spec.version.editor.toLowerCase() === editor && compare(spec.version, mine.base) > 0 && sameGroups(spec.groups, mine.groups));
+  const label = version ? versionText(version) : '空策略';
+  const snapshot = problem === undefined ? [nodes().find(node => node.id === mine.node.id), ...nodes()].find(node => node && compare(node.version, version) === 0)?.spec : undefined;
   if (problem !== undefined) saveNote = { kind: 'error', text: `核对失败：${mine.node.name}（${problem}），保存结果仍未知；草稿留着，可以再核对` };
   else if (compare(version, mine.base) === 0) {
     pending = null;
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 仍是保存前的版本，这次保存没有生效；草稿留着，可以再保存` };
-  } else if (ours) {
-    pending = null; base = ours.version; saved = mine.groups; dirty = revision !== mine.revision;
-    saveNote = { kind: 'ok', text: `核对结果：已保存，新版本是${versionText(ours.version)}${dirty ? '；之后又有新的修改，还没保存' : ''}` };
-  } else if (!all.some(node => compare(node.version, version) === 0)) {
-    saveNote = { kind: 'error', text: `核对：${mine.node.name} 已是${version ? versionText(version) : '空策略'}，这一版还没同步到本页，稍后再核对` };
+  } else if (!snapshot) {
+    saveNote = { kind: 'error', text: `核对：${mine.node.name} 已是${label}，这一版还没同步到本页，稍后再核对` };
+  } else if (compare(version, mine.base) > 0 && version.editor.toLowerCase() === mine.node.owner.toLowerCase() && sameGroups(snapshot.groups, mine.groups)) {
+    pending = null; base = version; saved = mine.groups; dirty = revision !== mine.revision;
+    saveNote = { kind: 'ok', text: `核对结果：已保存，新版本是${label}${dirty ? '；之后又有新的修改，还没保存' : ''}` };
   } else {
-    pending = null;
-    saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 已是${version ? versionText(version) : '空策略'}，不是这次提交写下的那一版（可能被别处更新），没法确认这次保存；草稿留着，没有覆盖。请重新加载最新的策略再改`, reload: true };
+    mine.conflict = true;
+    saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 已是${label}，不是这次提交写下的那一版（可能被别处更新或已被取代），确认不了这次保存；草稿留着，没有覆盖。可以再核对，或放弃修改并重新加载最新的策略再改`, reload: true };
   }
   drawFoot();
 }
@@ -331,7 +335,7 @@ function drawFoot() {
   fill(parts.reload, dirty ? null : act('重新加载', reload, { disabled: locked }));
   fill(parts.foot,
     saveNote ? h('p', { class: saveNote.kind === 'ok' ? 'ok' : 'warn' }, saveNote.text) : null,
-    saveNote?.reload ? h('div', { class: 'line' }, act('放弃修改并重新加载', reload, { disabled: locked })) : null,
+    saveNote?.reload ? h('div', { class: 'line' }, act('放弃修改并重新加载', reload, { disabled: saving || Boolean(pending && (!pending.conflict || pending.checking)) })) : null,
     pending ? h('div', { class: 'line' }, act(pending.checking ? '核对中…' : '核对保存结果', verify, { disabled: pending.checking })) : null,
     dirty ? h('p', { class: 'secondary small' }, '有尚未保存的修改') : null,
     h('div', { class: 'line bar' }, act('放弃修改', discard, { disabled: !dirty || locked }), act(saving ? '保存中…' : '保存策略', save, { disabled: !loaded || !dirty || locked })));
