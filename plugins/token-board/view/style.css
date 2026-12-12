@@ -132,3 +132,20 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 .page > .detail:empty { display: none; }
 h2 { overflow-wrap: anywhere; }
 h2 .act { flex: none; }
+
+.toolbar { display: grid; gap: 10px; min-width: 0; }
+.time-bar { display: grid; grid-template-columns: 36px minmax(0, 1fr) 36px; width: min(100%, 370px); justify-self: center; border: 1px solid var(--coda-fill, #8883); border-radius: 10px; }
+.time-bar button { text-align: center; min-height: 36px; font-weight: 500; }
+.time-bar button:first-child, .time-bar button:last-child { font-size: 1.5em; color: var(--coda-accent, #0a84ff); }
+.time-bar .range-label { font-size: .93em; border-inline: 1px solid var(--coda-fill, #8883); padding: 0 4px; }
+.scrim { position: absolute; left: 0; right: 0; top: var(--coda-visible-top, 0px); height: var(--coda-visible-height, 100%); z-index: 10; background: #0005; display: grid; place-items: center; padding: 12px; grid-template-rows: minmax(0, 1fr); }
+.range-dialog { width: min(100%, 430px); max-height: 100%; overflow: auto; padding: 18px; border-radius: 16px; background: var(--coda-background, Canvas); box-shadow: 0 10px 40px #0002; }
+.presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 10px 0 18px; }
+.presets button { justify-content: center; padding: 9px 0; text-align: center; }
+.range-fields { display: grid; gap: 8px; margin: 12px 0; }
+.range-fields label { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.range-fields input { font: inherit; min-width: 0; color: inherit; background: var(--coda-fill, #8882); padding: 8px; border: none; border-radius: 8px; }
+.range-dialog .secondary { font-size: .9em; margin-top: 10px; }
+.range-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.range-actions button { padding: 8px 18px; border-radius: 8px; }
+.range-actions .apply { color: white; background: var(--coda-accent, #0a84ff); font-weight: 600; }

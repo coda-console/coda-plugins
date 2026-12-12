@@ -11,11 +11,12 @@ const KIND = 'token-board/usage@1';
 
 // window.coda：watch 由测试把现有的记录交完再放行；任何带 machine 的读、postMessage 都直接失败。
 function fakeCoda({ machines = [X, Y], failing = [], openError = null } = {}) {
-  const log = { watches: [], calls: [], toolbars: [], opens: [], openError, headers: [], handlers: {}, messages: [] };
+  const log = { watches: [], calls: [], toolbars: [], opens: [], openError, headers: [], scrolls: [], handlers: {}, messages: [] };
   const first = deferred();
   const coda = {
     machine: machines[0], machines, getState: () => ({ range: '30d' }), setState: () => { throw new Error('页面不留范围'); },
     on: (name, fn) => { log.handlers[name] = fn; },
+    scroll: value => log.scrolls.push(value),
     toolbar: async items => { log.toolbars.push(items); }, header: async declaration => { log.headers.push(declaration); },
     postMessage: async message => { log.messages.push(message); },
     open: async target => { log.opens.push(target); if (log.openError) throw new Error(log.openError); },
@@ -63,18 +64,23 @@ test('第一屏等 watch 给完才画：之前没有数字也没有「读取中�
   assert.deepEqual(host.log.messages, []);
 });
 
-test('默认今天，不从 getState 恢复；顶栏三段，切换后按新的窗口重算', async t => {
+const timeButton = page => page.all(n => n.attrs['aria-haspopup'] === 'dialog')[0];
+function preset(page, label) {
+  timeButton(page).click();
+  page.button(label).click();
+}
+
+test('默认今天，不从 getState 恢复；顶栏显示时间范围，切换后按新的窗口重算', async t => {
   const old = bucket(DAY - 2 * 86_400_000 + 36_000_000, 500);
   const { page, log } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [old, ...mac] })]);
-  assert.deepEqual(log.headers.at(-1), { text: null, segments: { items: [{ id: 'today', label: '今天' }, { id: '7d', label: '近 7 天' }, { id: '30d', label: '近 30 天' }], selected: 'today' } });
+  assert.deepEqual(log.headers.at(-1), { text: '今天' });
+  assert.equal(timeButton(page).textContent, '今天 ▾');
   assert.ok(page.text().includes('1.00K'));
-  log.handlers.header({ id: '7d' });
+  preset(page, '近 7 天');
   await flush();
   assert.ok(page.text().includes('1.50K'), '近 7 天含两天前的用量');
-  log.handlers.header({ id: 'nonsense' });
-  await flush();
-  assert.ok(page.text().includes('1.50K'));
-  log.handlers.header({ id: 'today' });
+  assert.deepEqual(log.headers.at(-1), { text: '近 7 天' });
+  preset(page, '今天');
   await flush();
   assert.ok(page.text().includes('1.00K') && !page.text().includes('1.50K'));
 });
@@ -483,21 +489,21 @@ test('趋势图：按下或移动出现竖线和浮层（时刻、各人按 Toke
   assert.equal(tip().children[0].textContent, '04:00', '拖到图外取最后一个桶（到现在为止）');
 });
 
-test('趋势图：跟着顶栏分段切换，标题和横轴随之变；近 7 天、近 30 天的浮层写 MM-DD，横轴首日、中间、「今天」', async t => {
+test('趋势图：跟着预设切换，标题和横轴随之变；近 7 天、近 30 天的浮层写当地日期，横轴首日、中间、「今天」', async t => {
   const { page, log } = await open(t, friendBoard());
-  log.handlers.header({ id: '7d' });
+  preset(page, '近 7 天');
   await flush();
   assert.equal(page.all(n => n.tag === 'h2' && n.textContent === '近 7 天累计').length, 1);
-  assert.deepEqual(texts(page, 'xlabel'), ['11-14', '11-17', '今天']);
+  assert.deepEqual(texts(page, 'xlabel'), ['11/14', '11/17', '今天']);
   assert.equal(groups(page).length, 3);
   svgOf(page).fire('pointerdown', { clientX: 5000 });
-  assert.equal(page.all(n => n.attrs?.class === 'tip')[0].children[0].textContent, '11-20');
+  assert.equal(page.all(n => n.attrs?.class === 'tip')[0].children[0].textContent, '今天');
   assert.deepEqual(page.all(n => n.attrs?.class === 'tip-row').map(row => row.children[2].textContent), ['2.00K', '1.30K', '50']);
-  log.handlers.header({ id: '30d' });
+  preset(page, '近 30 天');
   await flush();
   assert.equal(page.all(n => n.tag === 'h2' && n.textContent === '近 30 天累计').length, 1);
-  assert.deepEqual(texts(page, 'xlabel'), ['10-22', '11-05', '今天']);
-  log.handlers.header({ id: 'today' });
+  assert.deepEqual(texts(page, 'xlabel'), ['10/22', '11/5', '今天']);
+  preset(page, '今天');
   await flush();
   assert.equal(page.all(n => n.tag === 'h2' && n.textContent === '今天累计').length, 1);
   assert.deepEqual(texts(page, 'xlabel'), ['0', '6', '12', '18', '24']);
@@ -625,10 +631,12 @@ test('三榜切换：默认进消耗榜，三段「消耗｜慈善｜乞讨」�
   assert.equal(meHeads(), 5, '切榜重置展开全部');
   assert.equal(page.all(n => n.attrs?.class === 'detail').length, 1, '回来后消耗榜的展开还在');
   // 时间窗共用：近 7 天含两天前的借用之外，切到慈善榜时窗口也是 7 天。
-  log.handlers.header({ id: '7d' });
+  preset(page, '近 7 天');
   switchTo(page, '慈善');
   assert.ok(page.text().includes('慈善榜') && boardOf(page)[1][1] === 'true', '换时间窗不换榜');
-  assert.equal(log.headers.length, 1);
+  assert.deepEqual(log.headers.at(-1), { text: '近 7 天' });
+  switchTo(page, '乞讨');
+  assert.equal(timeButton(page).textContent, '近 7 天 ▾');
 });
 
 test('外层借用块已删：「我」卡片底部没有借用小字与展开块，榜单行展开后型号列表上方没有独立的借用块；展开直接是型号列表', async t => {
@@ -1575,7 +1583,7 @@ test('新增柱按高亮沉底，浮层小计随指标和模式切换；构成�
   assert.deepEqual(texts(page, 'tip-sum num'), ['小计 $1.35']);
   assert.match(texts(page, 'big num')[0], /1.35/);
   page.button('我的模型 ›').click();
-  log.handlers.header({ id: '7d' });
+  preset(page, '近 7 天');
   for (const label of ['按模型', '新增', '$']) assert.equal(page.button(label).attrs['aria-pressed'], 'true');
   assert.equal(groups(page)[0].children.length, 7);
   page.button('回合').click();
@@ -1592,7 +1600,7 @@ test('长尾型号可单独拉进曲线或移回其他，换窗清理过期的�
   const recent = Array.from({ length: 6 }, (_, i) => ({ ...bucket(DAY, i + 10), model: 'plain-' + i }));
   const old = { ...bucket(DAY - 2 * 86_400_000, 5), model: 'older' };
   const { page, log } = await open(t, usageOf(X, { author: null, sourceId: 'x', buckets: [...recent, old] }));
-  log.handlers.header({ id: '7d' });
+  preset(page, '近 7 天');
   assert.equal(rowsOf(page).length, 5);
   page.button('展开全部 7 个型号').click();
   assert.equal(chips(page).at(-1).textContent, '其他（2）');
@@ -1607,14 +1615,14 @@ test('长尾型号可单独拉进曲线或移回其他，换窗清理过期的�
   chips(page)[5].click();
   page.button('收起').click();
   assert.equal(rowsOf(page).length, 5);
-  log.handlers.header({ id: 'today' });
-  log.handlers.header({ id: '7d' });
+  preset(page, '今天');
+  preset(page, '近 7 天');
   assert.equal(chips(page).length, 6);
   assert.ok(chips(page).every(c => c.attrs['aria-pressed'] === 'false'));
   page.button('展开全部 7 个型号').click();
   drill(page, 'older');
   assert.equal(crumbs(page).length, 2);
-  log.handlers.header({ id: 'today' });
+  preset(page, '今天');
   assert.equal(crumbs(page).length, 1);
   assert.doesNotMatch(page.text(), /older/);
 });
@@ -1627,4 +1635,106 @@ test('回执未读全与同步错误在三榜页脚保留', async t => {
     switchTo(page, label);
     assert.match(texts(page, 'foot')[0], /资源消耗回执没读全.*Mac 同步出错：离线/);
   }
+});
+
+test('时间条逐日往返、最新禁用前进，弹层所有出口均恢复滚动', async t => {
+  const { page, log } = await open(t, friendsOf());
+  const disabled = () => page.button('›').getAttribute('disabled') !== null;
+  assert.ok(disabled());
+  for (const [arrow, label] of [['‹', '昨天'], ['‹', '11/18'], ['›', '昨天'], ['›', '今天']]) {
+    page.button(arrow).click();
+    assert.equal(log.headers.at(-1).text, label);
+    assert.equal(disabled(), label === '今天');
+  }
+  for (const close of [() => page.button('取消').click(), () => page.dispatch('keydown', { key: 'Escape' }),
+    () => page.all(n => n.attrs.class === 'scrim')[0].click(), () => page.button('近 6 小时').click()]) {
+    timeButton(page).click();
+    assert.equal(timeButton(page).attrs['aria-expanded'], 'true');
+    assert.equal(log.scrolls.at(-1), false);
+    assert.equal(page.button('今天').attrs['aria-pressed'], 'true');
+    for (const label of ['近 6 小时', '近 24 小时', '今天', '昨天', '近 7 天', '本周', '近 30 天', '本月']) assert.ok(page.button(label));
+    close();
+    assert.equal(timeButton(page).attrs['aria-expanded'], 'false');
+    assert.equal(page.all(n => n.attrs.role === 'dialog').length, 0);
+    assert.deepEqual(log.scrolls.slice(-2), [false, true]);
+  }
+  assert.equal(log.headers.at(-1).text, '近 6 小时');
+  assert.ok(disabled());
+  assert.deepEqual(texts(page, 'xlabel'), ['11/19 22:00', '11/20 01:00', '11/20 04:00']);
+  svgOf(page).fire('pointerdown', { clientX: 40 });
+  assert.deepEqual(texts(page, 'tip-time secondary num'), ['11/19 22:00']);
+});
+
+function applyRange(page, type, a, b) {
+  const [start, end] = page.all(n => n.attrs.type === type);
+  start.value = a;
+  end.value = b;
+  page.button('应用').click();
+}
+
+test('日期含结束整天，历史单桶居中，时分按右开区间校验并应用', async t => {
+  const old = bucket(DAY - 3 * 24 * HOUR + 23 * HOUR, 500);
+  const { page, log } = await open(t, [stateOf(X, { author: A }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [old, ...mac, bucket(DAY + HOUR, 20)] })]);
+  timeButton(page).click();
+  assert.match(page.text(), /当前目录最早从 11\/17 开始.*近 48 小时按 30 分钟/);
+  applyRange(page, 'date', '2026-11-17', '2026-11-20');
+  assert.match(page.text(), /结束日尚未过完/);
+  applyRange(page, 'date', '2026-11-17', '2026-11-17');
+  assert.deepEqual(log.scrolls, [false, true]);
+  assert.deepEqual(log.headers.at(-1), { text: '11/17' });
+  assert.match(page.text(), /超过 48 小时仅保留按 UTC 日汇总/);
+  assert.deepEqual(texts(page, 'xlabel'), ['11/17']);
+  assert.equal(groups(page)[0].children[1].attrs.cx, '193.0');
+  assert.match(texts(page, 'big num')[0], /500/);
+  page.button('新增').click();
+  const { x, width } = groups(page)[0].children[0].attrs;
+  assert.equal(Number(x) + Number(width) / 2, 193);
+  timeButton(page).click();
+  page.button('精确到时分').click();
+  const apply = (a, b) => applyRange(page, 'datetime-local', '2026-11-20T' + a, '2026-11-20T' + b);
+  apply('01:00', '01:00');
+  assert.match(page.text(), /开始时间必须早于结束时间/);
+  apply('05:00', '06:00');
+  assert.match(page.text(), /开始时间不能晚于当前时刻/);
+  apply('00:00', '06:00');
+  assert.match(page.text(), /结束时间不能晚于当前时刻/);
+  assert.equal(log.scrolls.at(-1), false);
+  apply('00:00', '01:00');
+  assert.equal(log.scrolls.at(-1), true);
+  assert.equal(log.headers.at(-1).text, '11/20 00:00 – 01:00');
+  assert.deepEqual(texts(page, 'xlabel'), ['00:00', '00:30']);
+  assert.match(texts(page, 'big num')[0], /1\.00K/);
+  page.button('$').click();
+  assert.equal(texts(page, 'ylabel')[0], '$0');
+  assert.ok(texts(page, 'ylabel').every(v => v.startsWith('$')));
+});
+
+test('时钟只推进相对窗口，绝对窗口等目录变化再刷新，编辑中保留输入', async t => {
+  const { page, log } = await open(t, friendsOf());
+  const advance = async () => {
+    mock.timers.tick(HOUR);
+    page.intervals[0]();
+    await flush();
+  };
+  const points = () => groups(page)[0].children[0].attrs.points.split(' ').length;
+  assert.equal(points(), 9);
+  await advance();
+  assert.equal(points(), 11);
+  timeButton(page).click();
+  page.button('精确到时分').click();
+  const start = page.all(n => n.tag === 'input')[0];
+  start.value = '2026-11-20T00:00';
+  await advance();
+  assert.ok(start.isConnected);
+  applyRange(page, 'datetime-local', start.value, '2026-11-20T02:00');
+  const before = svgOf(page);
+  assert.equal(points(), 4);
+  await advance();
+  assert.equal(svgOf(page), before);
+  feed(log, [mirrorToday(Y, B, 'extra', [bucket(DAY, 500)])]);
+  await flush();
+  assert.notEqual(svgOf(page), before);
+  assert.equal(points(), 4);
+  assert.equal(log.headers.at(-1).text, '11/20 00:00 – 02:00');
 });

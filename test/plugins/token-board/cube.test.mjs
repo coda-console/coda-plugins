@@ -154,3 +154,29 @@ test('没有范围维持旧返回值，空态没有虚构的我，未知型号�
     assert.deepEqual(queryCube(cube, { groupBy: 'model' }).rows.map(r => r.label), n ? ['未知型号'] : []);
   }
 });
+
+test('自定义历史窗口按 UTC 日中点对称取舍，本地和好友、各维度与趋势守恒', () => {
+  const day = 24 * 3_600_000, start = DAY - 7 * day;
+  const rows = [-1, 0, 1, 2].map((n, i) => ({ ...bucket(start + n * day, 10 ** i), output: 2, cacheRead: 3, cacheWrite: 4 }));
+  const entries = [stateOf(X, { author: A, friends: [B] }), ...local(rows), mirrorDay(Y, B, 'other', rows)];
+  for (const offset of [8, 0, -8, -12]) {
+    const from = start - offset * 3_600_000;
+    for (const length of [day, day * 2, day * 2 + 1]) {
+      const result = summarize(entries, { ...options, range: 'custom', now: NOW, from, to: from + length });
+      const expected = rows.filter(r => r.start + day / 2 >= from && r.start + day / 2 < from + length);
+      const input = expected.reduce((sum, r) => sum + r.input, 0);
+      assert.equal(result.mine.input, input);
+      assert.equal(result.granularity, 'day');
+      assert.equal(result.dayOnly, length <= day * 2);
+      for (const e of result.board.entries) assert.equal(e.input, input);
+      for (const line of result.trend.lines) assert.equal(line.cumulative.at(-1), result.mine.totalTokens);
+      reconcile(result);
+      conserve(result.cube);
+      conserve(result.cube, [me]);
+      for (const series of queryCube(result.cube).series) {
+        assert.ok([...series.inc, ...series.cum].every(Number.isFinite));
+        assert.equal(series.inc.reduce((a, b) => a + b, 0), series.cum.at(-1));
+      }
+    }
+  }
+});

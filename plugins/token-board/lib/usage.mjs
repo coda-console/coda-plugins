@@ -547,16 +547,22 @@ const localRows = (buckets, from, to) => buckets.filter(bucket => bucket.start >
 
 // 一台远端机器（author + sourceId）在 [from, to) 里的行。逐个 UTC 日选来源：
 // - 这一日在查询窗口内的那一段 [max(from, 日零点), min(to, 日末))，完整落在曲线的 [windowStart, windowEnd) 里：取曲线槽位（精确到窗口边界）；
-// - 否则（曲线起点晚于这一段、曲线在这一段结束前就停了，也就是旧曲线）：取这一日的日归档，并排除这一日的曲线槽位，免得双计；
+// - 窗口从日中开始且曲线覆盖起点时，即使尾部未同步也只取槽位，避免带入窗口前的用量；
+// - 否则取符合条件的日归档，并排除这一日的曲线槽位，免得双计；
 //   日归档只有整日，按「这一日过半在窗口内」算进来（过半不在窗口内的，归档不算，当日曲线槽位照常取）；
 // - 没有日归档的日子，取曲线里落在窗口内的槽位。
-function remoteRows({ days, today }, from, to) {
+function remoteRows({ days, today }, from, to, now = to - 1) {
   const rows = [], archived = new Set();
   for (const day of days) {
     const dayEnd = day.start + DAY_MS;
     if (day.start >= to || dayEnd <= from) continue;
-    if (today && today.windowStart <= Math.max(from, day.start) && today.windowEnd >= Math.min(to, dayEnd)) continue;
-    if (day.start + DAY_MS / 2 < from) continue;
+    if (from > day.start) {
+      if (today && today.windowStart <= from && today.windowEnd > from) continue;
+      if (dayEnd > now && Math.min(to, dayEnd) - from < DAY_MS / 2) continue;
+    } else if (today && today.windowStart <= day.start && today.windowEnd >= Math.min(to, dayEnd)) continue;
+    // 已结束的 UTC 日按中点归属。当天从零点起查询时，早间也能用归档兜底。
+    const middle = day.start + DAY_MS / 2;
+    if (middle < from || (dayEnd <= now && middle >= to)) continue;
     archived.add(day.start);
     rows.push(...day.rows.map(row => ({ ...row, start: day.start, archived: true })));
   }
@@ -633,7 +639,7 @@ function distribute(target, rows, moves, from, to, emit) {
  * 给了 `bucketOf`，每个来源和每个作者的结果多带按时间桶的 Token（Tally 的 `series`），作者的是它名下各来源的合计。
  * 每个作者带 `shared`（本人，或有设备记录：开了设备用量分享）与 `hasReceipts`（持有消费方签的 `coda/resource-usage` 回执）：回执只让人上榜，不算「分享了设备用量」，两者分开记。
  */
-export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], dayRecords = [], todayRecords = [], receipts = [], friends = [], from, to, person, bucketOf, onUsage }) {
+export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], dayRecords = [], todayRecords = [], receipts = [], friends = [], from, to, now, person, bucketOf, onUsage }) {
   const known = new Set(friends.map(friend => friend?.author).filter(author => typeof author === 'string' && author));
   if (selfAuthor) known.add(selfAuthor);
   // 本机用量没读到（localBuckets 为 null）时，没有本机数据可以优先：自己发布过的副本照常算，也不交出本机来源。
@@ -677,7 +683,7 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
   }
   for (const target of sources.values()) {
     shared.add(target.author);
-    const tally = new Tally(bucketOf), rows = remoteRows(target, from, to);
+    const tally = new Tally(bucketOf), rows = remoteRows(target, from, to, now);
     for (const row of rows) tally.add(row);
     if (bucketOf) tally.addSeries(archiveSeries(target, rows, from, to, bucketOf));
     const moves = onUsage && new Map();
@@ -739,13 +745,7 @@ export function aggregateTodayCurve({ selfAuthor, selfSourceId, excludedSourceId
 
 // ——— 时间范围 ———
 
-export const RANGES = ['today', '7d', '30d'];
-/** 范围对应的 [from, to)：从本机日历日的零点起（今天、近 7 天含今天、近 30 天含今天），到现在为止（含当前十分钟桶）。 */
-export function rangeWindow(range, now) {
-  const days = range === 'today' ? 0 : range === '30d' ? 29 : 6;
-  const d = new Date(now);
-  return { from: new Date(d.getFullYear(), d.getMonth(), d.getDate() - days).getTime(), to: now + 1 };
-}
+export { RANGES, rangeWindow } from './time-window.mjs';
 
 /**
  * 趋势图的时间桶：`starts` 是各桶的起点（升序），`indexOf(start)` 把一行的 `start` 归入桶（取起点不晚于它的最后一个桶，早于窗口的归入第一个），给 Tally 的 `bucketOf`。
@@ -754,7 +754,7 @@ export function rangeWindow(range, now) {
  */
 export function trendBuckets(range, from, to) {
   const starts = [];
-  if (range === 'today') for (let start = from; start < to; start += SLOT_MS) starts.push(start);
+  if (range === 'today' || range.granularity === 'slot') for (let start = from; start < to; start += SLOT_MS) starts.push(start);
   else {
     const first = new Date(from);
     for (let day = 0, start = from; start < to; start = new Date(first.getFullYear(), first.getMonth(), first.getDate() + ++day).getTime()) starts.push(start);
