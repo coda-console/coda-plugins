@@ -12,7 +12,10 @@ import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/pro
 import { workflowProblem } from '@coda-console/protocol/workflow';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
-const COPIES = [['composer/scripts/details.mjs', 'review/scripts/details.mjs']];
+const COPIES = [
+  ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],
+  ['composer/scripts/constructed-acceptance.mjs', 'review/scripts/constructed-acceptance.mjs'],
+];
 
 export function copyProblems(root = PLUGINS, copies = COPIES) {
   return copies.filter(([a, b]) => !readFileSync(join(root, a)).equals(readFileSync(join(root, b))))

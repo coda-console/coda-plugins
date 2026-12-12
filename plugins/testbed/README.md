@@ -1,5 +1,7 @@
 # 测试机
 
+5.1.0 新增已登记的 Mac 验收目标。`resolve-testbed` 保留 `group`、`platform`、`adb`，增加 `name`、`udid` 和 `sshHost`。只有 iOS 返回 UDID，只有 Mac 返回 SSH 目标，其他平台对应字段为空串。
+
 5.0.0（接口破坏性变更）：不再依赖宿主资源插件：删清单里的 `extensionDependencies`，`host/kind@1` 从 `protocolImplementations` 改到 `optionalProtocolImplementations`；会话里的入口就是命令 `testbed-sim run|check --kind <设备名> …`，面向会话的用法与报错都写 `testbed-sim`。装了宿主资源插件时，它的 `host-sim` 遇到设备名仍转交给 `testbed-sim`，旧用法不受影响。黑屏 App 的 `build.sh` 不再经 `host-sim` 占构建名额，直接编译。`engines.coda` 升到 17（`optionalProtocolImplementations` 的 Level），只给预览渠道。
 
 4.0.0（接口破坏性变更）：删清单里的 `extensions`，改写 `host/kind@1` 记录（命令 `scripts/kind.mjs`，key `devices`，spec 是 `{ "command": "testbed-sim" }`），并带命令 `testbed-sim`（就是原来的 `scripts/host-sim.mjs`）；宿主资源插件的 `host-sim` 遇到设备名，从 `PATH` 上找 `testbed-sim` 转交。`engines.coda` 仍是 6，只给预览渠道。
@@ -16,36 +18,43 @@
 
 2.0.0（接口破坏性变更）：设备归属改用 Coda 的新接口 `coda.replace('coda/group@1', …)`，不再用 `resources.declareGroups`，也不再自己串行声明（宿主按插件依次写）；清单声明实现 `coda/group@1`。每台设备一条记录：插件给的 key 是 udid，记录 ID 由宿主按后端、插件、种类和 key 派生；`spec.name` 是 `device:<设备名>`，`spec` 另有 `plugin`（本插件）、`attributes`、`unique`，内容与原来的声明一致。需要先带这套接口的 Coda（coda#2749）。只给预览渠道。
 
-iPhone、iPad 测试机由这个插件登记归属；安卓由保管方（android 插件）登记。每台设备是一个[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组)，组名都是 `device:<设备名>`，容量 1；
+iPhone、iPad 和 Mac 由这个插件登记归属；安卓由保管方（android 插件）登记。每台设备是一个[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组)，组名都是 `device:<设备名>`，容量 1；
 排到、装 App、交给会话写在它的能力 `use-testbed`（`.coda/capabilities/use-testbed.bpmn`）里，会话借用设备的命令走它的另一个能力 `run-on-device`。
 它不依赖其他插件，带命令 `testbed-sim`（`scripts/host-sim.mjs`）：会话里用 `testbed-sim run --kind <设备名> -- <命令>` 或 `testbed-sim check --kind <设备名>` 操作设备。同时可选地写[宿主资源](../host/README.md)插件定义的记录 `host/kind@1`（`optionalProtocolImplementations`）：装了宿主资源时，它的 `host-sim --kind <设备名>` 把设备名转交给 `testbed-sim`。
 从 Coda 的商店安装（npm 包 `@coda-console/testbed`），不必装宿主资源；给 Agent 的用法在 Skill `testbed`（`skills/testbed/SKILL.md`）。
 需要会话操作时调用 `use-testbed`。无需会话操作但需要独占设备的流程（如预览版直装、开发流程的设备验收），先调用 `resolve-testbed`（参数 device），读返回的 group、platform、adb（iOS 为空），再用 `hold-group` 占返回的 group（capacity 1）这一段，不自行拼组名，测试机会话排在它后面；流程负责自己的操作与收尾。
 
 **设备登记**：插件在这个后端的状态目录里的 `devices.json`（[`CODA_PLUGIN_STATE`](https://github.com/coda-console/coda/blob/main/docs/plugins.md#插件进程的环境)：默认实例是 `~/.local/state/coda/data/plugins/testbed/devices.json`，
-另一个[后端实例](https://github.com/coda-console/coda/blob/main/docs/deployment.md#后端实例)是 `P/data/plugins/testbed/devices.json`）。它是一个数组，每项一台归本实例的 iOS 设备：
+另一个[后端实例](https://github.com/coda-console/coda/blob/main/docs/deployment.md#后端实例)是 `P/data/plugins/testbed/devices.json`）。它是一个数组，每项一台归本实例的 iOS 设备或 Mac：
 
 ```json
-[{ "id": "iphone-testbed", "name": "iPhone13pm", "udid": "…", "note": "…" }]
+[
+  { "id": "iphone-testbed", "name": "iPhone13pm", "udid": "…", "note": "…" },
+  { "id": "mba", "name": "MacBook Air", "platform": "mac", "sshHost": "tester@mba.local" }
+]
 ```
 
-`platform` 可省，缺省是 `ios`（iPhone、iPad）；devices.json 只放 iOS 设备。安卓由保管方登记，见[安卓测试机](#安卓测试机)。
+`platform` 可省，缺省是 `ios`（iPhone、iPad）。管理员登记 Mac 时须填 `platform: "mac"` 和可信的 `sshHost`，以 `sshHost` 为唯一属性声明容量为 1 的组。调用者只传设备名（如 `mba`），未知名称或直接填写 `user@host` 会被拒绝。Mac 借用期间命令仍在发起机运行，不自动登录，不支持 `app` 安装，归还跳过切黑屏。安卓由保管方登记，见[安卓测试机](#安卓测试机)。
 
 `personal` 可省；`"personal": true` 表示维护者的个人设备：拿在维护者手里、用来验收，借给会话之前先问维护者，归还时不切黑屏。缺省为常驻测试机，给 Agent 自助使用，不问，沿用切黑屏行为。空间声明的属性均为文本，`personal` 发布为 `"true"` 或 `"false"`；读取时归一为布尔值。
 `id` 是设备名（小写字母开头，字母、数字、连字符），`name` 显示名，`udid` 不重复；`note` 可省，是给拿到任务的会话的说明（这台 Mac 上怎么驱动这台设备、哪些东西不能碰），原样附在任务末尾。
-登记在哪个实例就归哪个实例，`devices.json` 是归属的唯一事实来源。插件启动时声明 `device:<id>`，把 `name`、`udid`、`note`、`personal`、`platform` 发布到空间，以 `udid` 为唯一属性；文件变化时重新全量声明。空间里同一设备只能登记一次，同名或相同 UDID 的重复登记会使占用失败并报冲突。
+登记在哪个实例就归哪个实例，`devices.json` 是归属的唯一事实来源。插件启动时声明 `device:<id>`，iOS 把 `name`、`udid`、`note`、`personal`、`platform` 发布到空间，以 `udid` 为唯一属性；文件变化时重新全量声明。空间里同一设备只能登记一次，同名或相同 UDID 的重复登记会使占用失败并报冲突。
 登记读不了时日志记录错误，保留已有声明；有效的空数组 `[]` 撤销全部声明。设备正被使用时不要改名或换 UDID。
 
 任何实例的会话都能用设备，由引擎在归属实例排队。安装、会话的 `testbed-sim` 命令和切黑屏在发起的机器上执行：iPhone、iPad 要这台 Mac 与设备配对，跑 XCTest 还须有本机 runner；安卓设备要这台装着 adb、连得上本机可达 adb 链路的 endpoint，且设备授权了这台的 adb 公钥。
 
+**人工验收时的锁边界**
+
+验收流程持有 `device:<id>` 时，点名或按池申请的 `use-testbed` 都设置 `borrow="no"`，必须等同组空出。`run-on-device` 对同组使用 `borrow="only"`，没有可借任务时立即拒绝，不独立排队。宿主按会话和当前任务判定借锁资格。若同会话有可借用的持锁任务，仍可借锁执行，组容量 1 不保证这些借用命令彼此串行，也不能隔离该会话的所有操作。
+
 **入口**：
-- Agent：`workflow_run`，`workflow: "use-testbed"`，`inputs` 给 `device`（设备名，iOS 登记的 `id` 或安卓的 `android.name`）或 `select`（两个恰写一个，见下）、
+- Agent：`workflow_run`，`workflow: "use-testbed"`，`inputs` 给 `device`（设备名，iOS 或 Mac 登记的 `id` 或安卓的 `android.name`）或 `select`（两个恰写一个，见下）、
   `instructions`（要会话在测试机上做什么、怎么答复），可选 `app`（先装上的 `.app`、`.ipa` 或 `.apk` 的绝对路径）、`task`（任务名，默认「在测试机上验证」）。插件的说明告诉每个会话的 Agent 这样调用。
 - 其他流程：`<callActivity calledElement="use-testbed">`，参数用 `coda:param`；项目流程先在自己的步骤构建、签名，把 App 路径传给它。
 
 **过程**：
-1. 「找测试机」：写 `device` 时，按设备名解析，不排队就失败的都在这里。本地登记里有这个 id 就是 iOS；没有就用 `coda resources group-owner device:<设备名>` 读归属方声明的组：
-   带着本机可达的 adb 链路（Coda 已按可达范围过滤，取第一条 adb 链路的 endpoint，保留 Coda 的优先顺序）就是安卓；否则是别的实例登记的 iOS 设备，读显示名、UDID、说明、`personal` 与平台。
+1. 「找测试机」：写 `device` 时，按设备名解析，不排队就失败的都在这里。本地登记里有这个 id 就取登记的 iOS 或 Mac；没有就用 `coda resources group-owner device:<设备名>` 读归属方声明的组：
+   带着本机可达的 adb 链路（Coda 已按可达范围过滤，取第一条 adb 链路的 endpoint，保留 Coda 的优先顺序）就是安卓；Mac 组取登记的 SSH 目标，其余 iOS 设备，读显示名、UDID、说明、`personal` 与平台。
    安卓组本机没有可达的 adb 链路就报「没有本机可达的 adb 链路」；两处都没有就报「没有这台测试机」，列出本地可用设备。
    安卓设备在这里先 `adb connect`：连不上，或设备没授权这台的公钥，就此失败并说明，不排队。
    写 `select` 时先排再找，见下面的[按池子借](#按池子借)。`device`、`select` 两个都写或都不写，这一次调用在排队前就失败。
@@ -55,7 +64,7 @@ iPhone、iPad 测试机由这个插件登记归属；安卓由保管方（androi
    选「现在不行」（备注可写什么时候方便）按拒绝结束，设备直接放开，调用者收到拒绝的理由。常驻测试机不出这张卡片。
    有 `app` 就装上（`xcrun devicectl device install app`，安卓设备 `adb install -r`），再把任务交给调用的会话：要求是 `instructions`，加上设备名、UDID、借用方法和登记里的说明。
    做任务期间，这个会话（含子 Agent）用 `testbed-sim run --kind <设备名> -- <命令>` 操作设备：`testbed-sim` 经 `coda run` 把命令交给能力 `run-on-device`，
-   它用 `hold-group borrow="only"` 借这个组——只借给正在做这台设备任务的会话，别的情况立刻拒绝、不排队——借到后在会话的目录里、带会话的环境执行，
+   它用 `hold-group borrow="only"` 借这个组——按宿主的同会话任务规则借锁，别的情况立刻拒绝、不排队——借到后在会话的目录里、带会话的环境执行，
    附上 `HOST_SIM_LEASE=coda-run:<设备名>`，安卓设备另附 `ANDROID_SERIAL=<adb 地址>`（命令里再调用 `testbed-sim run --kind <设备名>` 直接执行，`testbed-sim check` 通过），退出码交回 `testbed-sim`。
    任务答复、撤回或运行被取消时，还在执行的这些命令随之停下（[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组)「借用跟着任务走」），下一步等它们停完才开始。
 4. 个人 iOS 设备在不借、任务答复、出错、拒绝或取消后，等借用命令停完就直接离开「占用测试机」，放开设备，跳过切黑屏及其失败卡片。常驻 iOS 测试机「切黑屏」：任务答复、借用的命令停完后，在发起的 Mac 上用 `xcrun devicectl device process launch --terminate-existing` 在设备上打开[黑屏 App](#黑屏-app)，限时 2 分钟；
