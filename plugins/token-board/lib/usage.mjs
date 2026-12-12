@@ -728,19 +728,20 @@ export function recoverBuckets(buckets, sourceId, recovery) {
   if (!sourceId || recovery?.sourceId !== sourceId || !Array.isArray(recovery.buckets)) return buckets;
   const byKey = new Map();
   for (const row of recovery.buckets) {
-    if (!row || typeof row !== 'object') continue;
-    const key = BUCKET_KEY(row);
-    byKey.set(key, byKey.has(key) ? null : row);
+    // Reject a damaged snapshot as a whole, including rows outside today's curve.
+    if (!wholeCount(row?.start) || row.start % BUCKET_MS || typeof row.agent !== 'string' ||
+        typeof row.person !== 'string' || typeof row.asked !== 'string' ||
+        !FIELDS.every(field => wholeCount(row.before?.[field])) ||
+        !wholeCount(row.recovered) || !row.recovered || row.before.reportedTurns + row.recovered > row.before.turns ||
+        ![row.input, row.output, row.cacheRead, row.cacheWrite].every(wholeCount) ||
+        !total(row) || !wholeCount(total(row) + total(row.before)) || byKey.has(BUCKET_KEY(row)))
+      throw new Error('用量补算记录无效或重复，取消补算并保留上次结果');
+    byKey.set(BUCKET_KEY(row), row);
   }
   return buckets.map(bucket => {
     const row = byKey.get(BUCKET_KEY(bucket));
-    if (!row || !FIELDS.every(field => row.before?.[field] === bucket[field])) return bucket;
-    if (!Number.isSafeInteger(row.recovered) || row.recovered <= 0 ||
-        bucket.reportedTurns + row.recovered > bucket.turns) return bucket;
+    if (!row || !FIELDS.every(field => row.before[field] === bucket[field])) return bucket;
     const { input, output, cacheRead, cacheWrite } = row;
-    if (![input, output, cacheRead, cacheWrite].every(n => Number.isSafeInteger(n) && n >= 0)) return bucket;
-    const total = input + output + cacheRead + cacheWrite;
-    if (!total || !Number.isSafeInteger(total + bucket.input + bucket.output + bucket.cacheRead + bucket.cacheWrite)) return bucket;
     return { ...bucket, input: bucket.input + input, output: bucket.output + output,
       cacheRead: bucket.cacheRead + cacheRead, cacheWrite: bucket.cacheWrite + cacheWrite,
       reportedTurns: bucket.reportedTurns + row.recovered };

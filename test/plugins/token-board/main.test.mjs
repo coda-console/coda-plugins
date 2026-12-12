@@ -2677,7 +2677,7 @@ test('离线补算只作用于与快照匹配的本机桶，重建月块和曲�
   await host.sync();
   assert.equal(total(), 116);
   assert.equal(row.input, 0);
-  for (const mismatch of [{ before: { ...row, turns: 1 } }, { recovered: 3 }, { person: FRIEND }, { service: 'other' }, { served: 'other' }, { agent: 'other' },
+  for (const mismatch of [{ before: { ...row, turns: 3 } }, { recovered: 3 }, { person: FRIEND }, { service: 'other' }, { served: 'other' }, { agent: 'other' },
     { model: 'old' }, { asked: 'other' }, { start: start + 600000 }, { input: -1 }, { output: Number.MAX_SAFE_INTEGER }]) {
     save([{ ...recovered, ...mismatch }]);
     await host.sync();
@@ -2724,4 +2724,41 @@ test('GPT‑6.3 Astra：旧缓存按型号补内置价，在线更新后同一�
   assert.equal(records().some(r => r.source === 'builtin'), false);
   assert.equal(cost().totalTokens, 232);
   assert.equal(cost().cost.toFixed(6), '0.000569');
+});
+
+test('补算文件损坏或读取出错时保留已发布曲线与归档，仅移走文件才恢复原始计数', async t => {
+  freeze(t);
+  const state = mkdir(t), sourceId = 'machine-1', start = startOfBucket(now) - 3600000;
+  const row = { start, agent: 'kimi', asked: 'kimi-code/k3.1-pro', served: null, service: null,
+    person: AUTHOR, turns: 1, reportedTurns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const file = join(state, 'recovered.json');
+  const valid = JSON.stringify({ sourceId, buckets: [{ ...row, before: row, recovered: 1, input: 123 }] });
+  writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId, legacy: [] }));
+  writeFileSync(file, valid);
+  const host = fake({ state, usage: [row] });
+  activate(host.coda);
+  await host.boot();
+  const total = () => host.summary(start - 86400000, now + 1).mine.totalTokens;
+  assert.equal(total(), 123);
+  const good = structuredClone(host.usageRecords()), published = host.attempts.length;
+  for (const bad of ['{', 'null', '{}', JSON.stringify({ sourceId, buckets: [{}] }), null]) {
+    if (bad === null) { rmSync(file); mkdirSync(file); } else writeFileSync(file, bad);
+    await host.curve();
+    assert.equal(host.state().syncState, 'error');
+    assert.deepEqual(host.usageRecords(), good);
+    await host.sync();
+    assert.deepEqual(host.usageRecords(), good);
+    assert.equal(host.attempts.length, published);
+    assert.equal(host.state().syncState, 'error');
+    assert.match(host.state().error, /补算/);
+  }
+  rmSync(file, { recursive: true });
+  writeFileSync(file, valid);
+  await host.sync();
+  assert.equal(host.state().syncState, 'synced');
+  assert.equal(total(), 123);
+  rmSync(file);
+  await host.sync();
+  assert.equal(host.state().syncState, 'synced');
+  assert.equal(total(), 0);
 });

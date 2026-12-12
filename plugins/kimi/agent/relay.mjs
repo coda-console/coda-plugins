@@ -65,7 +65,7 @@ export class KimiRelay {
       }
     }
     this.tell(message);
-    if (message.method === 'session/cancel' && this.turns) for (const answer of this.turns.cancel()) {
+    if (message.method === 'session/cancel' && this.turns && message.params?.sessionId === this.turns.sessionId) for (const answer of this.turns.cancel()) {
       this.prompts.delete(answer.id);
       this.queue = this.queue.then(() => this.say(answer));
     }
@@ -86,7 +86,9 @@ export class KimiRelay {
     }
     const sent = asked?.prompt ? this.sent.get(message.id) : undefined;
     if (asked?.prompt) { this.prompts.delete(message.id); this.sent.delete(message.id); message = classifyKimiError(message); }
-    else if (message.method === 'session/update' && SAID.has(message.params?.update?.sessionUpdate)) for (const going of this.sent.values()) going.quiet = false;
+    else if (message.method === 'session/update' && SAID.has(message.params?.update?.sessionUpdate)) {
+      for (const going of this.sent.values()) if (going.turns?.sessionId === message.params.sessionId) going.quiet = false;
+    }
     // Whether this answer is the only prompt the relay still owes as it arrives — said again after its look below, a
     // prompt sent in between being as much another's turn on the wire: another one in flight — its answer not yet here,
     // or held — and the wire's latest user turn may as well be that one's, so what it used is told to no one rather
@@ -95,20 +97,24 @@ export class KimiRelay {
     const sole = !sent || (!this.sent.size && !this.prompts.size), prompted = this.prompted;
     const waiting = asked?.prompt || (!answer && !this.prompts.size && this.waits && !this.waits.handling && Date.now() >= this.lookedAt + this.every);
     this.queue = this.queue.then(async () => {
-      if (waiting) await this.look({ fresh: !!asked?.prompt,
+      // Only the session instance that received the prompt can interpret its answer.
+      // A load may have replaced it while the answer was queued, even with the same ID.
+      const turns = sent?.turns === this.turns ? this.turns : null;
+      if (waiting && (!asked?.prompt || turns)) await this.look({ fresh: !!asked?.prompt,
         retryAt: sent && sole && message.result?.stopReason === 'end_turn' && !('usage' in message.result) ? sent.at : null });
-      if (sent?.quiet && message.result?.stopReason === 'end_turn' && this.turns?.hold(sent.at, message)) { this.prompts.add(message.id); return; }
+      const paired = turns && turns === this.turns;
+      if (paired && sent.quiet && message.result?.stopReason === 'end_turn' && turns.hold(sent.at, message)) { this.prompts.add(message.id); return; }
       // Kimi's ACP also rejects a prompt whose turn ended on a lost login with -32000 (the handshake's "not signed in"), no code in it; the
       // turn's own end says which it was, and mid-run it is an execution failure (-32603).
-      const failure = sent ? this.turns?.failure(sent.at) : null;
+      const failure = paired ? turns.failure(sent.at) : null;
       if (failure && (message.result?.stopReason === 'end_turn' || failure.kind === 'auth_required' && message.error?.code === -32000))
         message = failedAnswer(message, failure);
       // What the prompt's turn used, taken once (turns.mjs) and only when the answer is still the only one owed — no
       // other prompt in the sets, and the count not moved while its look ran, which says one whose answer has arrived
       // as well: a failed answer, one that already carries usage of its own, or one whose turn does not pair with it
       // says none (usage.mjs) — an answer that cannot pair under-reports, never misreports.
-      if (sent?.turns && sent.turns === this.turns && sole && !this.sent.size && !this.prompts.size && prompted === this.prompted)
-        message = withUsage(message, sent.turns.take(sent.at));
+      if (paired && sole && !this.sent.size && !this.prompts.size && prompted === this.prompted)
+        message = withUsage(message, turns.take(sent.at));
       this.say(message);
       const sessionId = asked && !('error' in message) ? message.result?.sessionId ?? asked.sessionId : undefined;
       if (typeof sessionId === 'string') this.begin(sessionId, asked.cwd);

@@ -494,3 +494,26 @@ test('a prompt for another session cannot take the observed session’s usage', 
   await r.drained();
   assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn' });
 });
+
+for (const state of ['running', 'failed']) test(`a different session's quiet reply is passed through while the late first turn is ${state}`, async t => {
+  const f = await layout(t);
+  const index = join(f.home, 'session_index.jsonl');
+  await rename(index, index + '.pending');
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  r.fromCoda({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'other', prompt: [] } });
+  const ran = Date.now();
+  await f.write(...begin(0, ran, { kind: 'user' }));
+  if (state === 'failed') await f.write(ended(0, ran + 1, 'failed'));
+  await rename(index + '.pending', index);
+  const reply = id => ({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  r.fromAgent(reply(3));
+  await r.drained();
+  assert.deepEqual(out.filter(m => m.id === 3), [reply(3)]);
+  if (state === 'running') await f.write(ended(0, ran + 1));
+  r.fromAgent(reply(2));
+  await r.drained();
+  assert.equal(out.filter(m => m.id === 3).length, 1);
+  if (state === 'failed') assert.equal(out.at(-1).error.code, -32603);
+  else assert.deepEqual(out.at(-1), reply(2));
+});

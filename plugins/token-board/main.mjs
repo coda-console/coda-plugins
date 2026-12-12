@@ -101,6 +101,20 @@ export function deactivate() {
 function readJson(file, fallback) {
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; }
 }
+// Only removing the file withdraws a recovery. Never publish a lower total
+// just because the local snapshot could not be read.
+function readRecovery(dir) {
+  if (!dir) return null;
+  try {
+    const data = JSON.parse(readFileSync(join(dir, 'recovered.json'), 'utf8'));
+    if (typeof data?.sourceId !== 'string' || !SOURCE_ID.test(data.sourceId) || !Array.isArray(data.buckets))
+      throw new Error();
+    return data;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error('读取用量补算文件 recovered.json 失败，保留上次结果', { cause: error });
+  }
+}
 function writeJson(file, value) {
   const temporary = `${file}.${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify(value));
@@ -312,7 +326,7 @@ class Board {
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
     const buckets = (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
     const own = ownBuckets(buckets, owner);
-    return recoverBuckets(own, this.sourceId, this.dir && readJson(join(this.dir, 'recovered.json'), null));
+    return recoverBuckets(own, this.sourceId, readRecovery(this.dir));
   }
   // 本机核心资源 coda/accord@1 的 spec.author（机主本人的根身份，与好友网关签名用的是同一个）；没装、没权限、没绑定都是 null，不抛错。
   async accordOwner() {
@@ -336,7 +350,11 @@ class Board {
         // 本机用量有变化（刚结束了一轮）、或上次没读到，就先把借用记录读到最新，两者经下面同一次 project 写进目录；没变化不翻页读执行记录。
         if (usageChanged(this.local.get(key)?.body, body) || this.lendingPending) this.lendingPending = await this.refreshLending(loadSame) === 'stale';
         this.local.set(key, this.usageSpec(TODAY_CURVE_KIND, this.sourceId, body, gateway?.status.author ?? null));
-      } catch (e) { console.error('Token 消耗榜算不出曲线：', message(e)); }
+      } catch (e) {
+        this.lastError = message(e);
+        if (this.currentAuthor) this.lastSync = { state: 'error', author: this.currentAuthor };
+        console.error('Token 消耗榜算不出曲线：', this.lastError);
+      }
       await this.project();
     });
   }
