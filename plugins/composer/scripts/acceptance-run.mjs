@@ -1,9 +1,15 @@
 // 持有机执行。运行产物只保留轮次引用、投影和核验过的提交，不保存原始计划或 CLI 输出。
 import { initAcceptance, parseInstallNote, repoKey } from './acceptance.mjs';
-import { down, prepare, projectCard, up } from './constructed-acceptance.mjs';
+import { down, prepare, projectCard, supportsConstructedRepo, up } from './constructed-acceptance.mjs';
 
 const env = process.env;
 const ref = ({ stageId, roundId }) => ({ ownerRunId: env.GITHUB_RUN_ID, stageId, roundId });
+
+// 在安装卡决定去向，避免无可核验提交的计划作废旧验收或触发回收。
+export function constructedRepoError(repos) {
+  return repos.some(repo => supportsConstructedRepo(repoKey(repo))) ? ''
+    : '构造式验收需要至少一个来自 coda-console/coda 或 coda-console/coda-client 的待验提交。请改用普通验收清单，或自行安装后选「已装好」。';
+}
 
 export async function prepareRound(state, members, stageId) {
   const { constructed } = parseInstallNote(JSON.parse(env.PREVIEW).note, { mode: 'manifest' });

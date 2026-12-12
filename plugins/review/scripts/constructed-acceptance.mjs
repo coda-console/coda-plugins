@@ -12,6 +12,9 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const sha = /^[0-9a-f]{40}$/;
 const fields = new Map([['coda-console/coda-client', 'clientCommit'], ['coda-console/coda', 'backendSha']]);
+export function supportsConstructedRepo(repo) {
+  return fields.has(repo);
+}
 const closed = new Set(['reclaimed', 'already_absent', 'replaced_by_other']);
 function check(ok, message) {
   if (!ok) throw new Error(message);

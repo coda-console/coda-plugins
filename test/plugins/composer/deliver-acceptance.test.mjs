@@ -690,6 +690,23 @@ function approveConstructed(f) {
   assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
 }
 
+test('构造式交付：阶段仅含其他仓库时退回安装卡，保留原验收记录', t => {
+  const repo = 'github.com/acme/coda';
+  const { f } = accepting(t, { repo, withUi: true });
+  const { calls, ledgers } = acceptanceHost(t, f);
+  assert.equal(install(f, `${repo} ${sha('a')}`).route, 'device');
+  const before = f.ledger();
+  const plan = JSON.stringify({ constructed: { targets: [{ itemId: 'mac', guidePlan: { landing: '会话', action: '发送' } }] } });
+  for (const send of [submit, install]) {
+    const result = send(f, plan);
+    assert.equal(result.route, 'preview');
+    assert.match(result.feedback, /coda-console\/coda .*coda-console\/coda-client/);
+    assert.deepEqual(f.ledger(), before);
+  }
+  assert.deepEqual(calls(), []);
+  assert.deepEqual(ledgers(), []);
+});
+
 test('构造式交付：错 SHA 回滚，换计划先回收，签署绑定实际回执、计划和答复，部分合并后作废只退未合并成员', t => {
   const { f, coda } = accepting(t, { withUi: true });
   const { start, calls, ledgers } = acceptanceHost(t, f);

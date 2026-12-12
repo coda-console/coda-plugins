@@ -779,6 +779,24 @@ test('放弃统一回收：进行中或暂停时放弃，管着泳道先进回�
   assert.equal(plain.state().laneLoop, undefined);
 });
 
+test('构造式监督开发：不支持的仓库退回安装卡，保留原验收记录', t => {
+  const { f, list, edit } = accepting(t);
+  const { calls, ledgers } = acceptanceHost(t, f);
+  assert.equal(list(structured([{ target: 'Mac' }])).route, 'device');
+  const before = f.state();
+  const plan = JSON.stringify({ constructed: { targets: [{ itemId: 'mac', guidePlan: { landing: '会话', action: '发送' } }] } });
+  for (const choice of ['manifest', 'installed']) {
+    const result = f.answer('preview', 'PREVIEW', choice, plan);
+    assert.equal(result.route, 'preview');
+    assert.match(result.feedback, /coda-console\/coda .*coda-console\/coda-client/);
+    assert.deepEqual(f.state(), before);
+  }
+  assert.deepEqual(calls(), []);
+  assert.deepEqual(ledgers(), []);
+  edit(s => { s.pr = 'https://github.com/Coda-Console/Coda-Client/pull/1'; });
+  assert.equal(list(plan).route, 'prepare');
+});
+
 test('构造式监督开发：先落账，按回执展示普通卡，换头先收旧轮，旧答复无效，合并后同步失败仍收并提示待卸载', async t => {
   const { f, edit, approve } = accepting(t, '报告', { backend: true });
   const { start, calls, ledgers } = acceptanceHost(t, f);

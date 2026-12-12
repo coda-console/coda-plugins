@@ -7,7 +7,7 @@ import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
 import { saveAtomic } from './deliver-lib.mjs';
-import { cleanupText, closeRound, installRound, needsCleanup, prepareRound } from './acceptance-run.mjs';
+import { cleanupText, closeRound, constructedRepoError, installRound, needsCleanup, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, BACKEND_REPO, cardKey, currentAcceptanceCard, initAcceptance, managesProject, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote, pendingReclaims,
   reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, retireActiveLanes, summarizeAcceptance, trackLane, UNVERIFIED_WARNING,
   validateApprovalWithAcceptance } from './acceptance.mjs';
@@ -865,6 +865,8 @@ switch (action) {
     const parsed = parseInstallNote(note, { mode: choice === 'manifest' ? 'manifest' : 'plain' });
     if (parsed.error) again(`备注没有通过：${parsed.error}。「提交验收清单」的 JSON 写法见上面的说明；纯文本的安装结果请选「已装好」。`);
     if (parsed.constructed) {
+      const error = constructedRepoError([parsePrUrl(state.pr).repo]);
+      if (error) again(error);
       voidAcceptance();
       const reclaim = enterReclaim('prepare', true);
       save();

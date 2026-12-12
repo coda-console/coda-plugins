@@ -134,6 +134,7 @@
         <documentation>需求：{{init.title}}
 当前阶段要验收的成员 head（仓库 提交）：
 {{acceptance-heads.text}}
+当前阶段的待合并成员中至少要有 coda-console/coda 或 coda-console/coda-client，才能使用构造式验收。其他情况请用普通验收清单或自行安装后选「已装好」。
 构造式验收直接选「提交验收清单」，无须预先安装。只写 {"constructed":{"targets":[{"itemId":"mac","platform":"mac","slug":"demo","targetLabel":"本机","name":"预览","build":{"artifact":"/绝对路径"},"guidePlan":{"landing":"看到项目","action":"打开会话"} } ] } }。iOS 另填 udid。可选 network 和 egress 见 composer README。不要填密钥、lane、items 或 installed。
 旧版安装方式：主 Agent：只装改到的那一端，用各仓成员的 head 发起安装（改了 Mac 用 workflow_run 发起 mac-preview-install，改了 iPhone 发起 ios-preview-install，在各自项目里传 commit）。等发起的安装都成功后再答复，流程按（仓库，提交）核对装的是当前阶段成员的 head，记进签署内容；不能把发起当作装好。按备注的写法选：
 - 「已装好」：备注是纯文本，每行「仓库 提交」，只出一张「设备」验收卡。整段是下面的验收清单（顶层键只有 installed、items、lane 的 JSON 对象）时照清单读、同样校验，其余以 { 开头的也按纯文本读。

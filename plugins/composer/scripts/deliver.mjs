@@ -7,7 +7,7 @@ import { closeFences, detailsBlock } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, hookInputs, mergedDrift, newLedger,
   parseRegistration, prDrift, readyOf, saveAtomic, workflowValidators } from './deliver-lib.mjs';
-import { cleanupText, closeRound, installRound, needsCleanup, prepareRound } from './acceptance-run.mjs';
+import { cleanupText, closeRound, constructedRepoError, installRound, needsCleanup, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, BACKEND_REPO, cardKey, currentAcceptanceCard, initAcceptance, laneBackendProblem, managesProject, matchesAcceptanceHeads, memberMergedHooks, parseInstallNote,
   pendingReclaims, reclaimRequest, reclaimSummary, recordReclaim, releaseAllLanes, repoKey, summarizeAcceptance, trackLane, validateApprovalWithAcceptance } from './acceptance.mjs';
 
@@ -546,6 +546,8 @@ switch (action) {
     const parsed = parseInstallNote(note, { mode: choice === 'manifest' ? 'manifest' : 'plain' });
     if (parsed.error) again(`备注没有通过：${parsed.error}。「提交验收清单」的 JSON 写法见上面的说明；纯文本的「仓库 提交」请选「已装好」。`);
     if (parsed.constructed) {
+      const error = constructedRepoError(current.map(m => m.ready.repo));
+      if (error) again(error);
       for (const member of current) member.acceptance = null;
       delete ledger.acceptance;
       const reclaim = enterReclaim('prepare', true);

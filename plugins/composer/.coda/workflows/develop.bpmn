@@ -441,6 +441,7 @@ PR：{{pr.url}}
       <userTask id="preview" name="安装预览版" coda:noteLabel="「已装好」写安装结果；「提交验收清单」写 JSON；「回到进行中」写原因">
         <documentation>主 Agent：需求分支 {{pr.branch}} 的最新提交是 {{pr.head}}。
 {{if preview-result.feedback = null then "" else preview-result.feedback}}
+仅 coda-console/coda 和 coda-console/coda-client 的 PR 支持构造式验收。其他情况请用普通验收清单或自行安装后选「已装好」。
 构造式验收直接选「提交验收清单」，无须预先安装。只写 {"constructed":{"targets":[{"itemId":"mac","platform":"mac","slug":"demo","targetLabel":"本机","name":"预览","build":{"artifact":"/绝对路径"},"guidePlan":{"landing":"看到项目","action":"打开会话"} } ] } }。iOS 另填 udid。可选 network 和 egress 见 composer README。不要填密钥、lane、items 或 installed。
 旧版安装方式：只装改到的那一端：改了 Mac 用 workflow_run 发起 mac-preview-install，改了 iPhone 发起 ios-preview-install，改了后端且项目允许从需求分支部署后端时按项目的说明发起它的后端部署，都传 commit="{{pr.head}}"。等发起的安装都成功后答复；有失败先处理，不能把发起当作装好。
 
