@@ -836,7 +836,7 @@ test('结果不明后来源恢复：确认回到来源卡片只显示一次，�
   page.button('确认清理').click();
   await flush();
   assert.deepEqual(log.calls.map(c => [c.input, c.options]), Array(2).fill([{ sourceId: 's-b', beforeAt: NOW - DAY }, { machine: 'm-1' }]));
-  assert.match(page.text(), /已清理 7 个点/);
+  assert.match(page.text(), /本次清理 7 个点.*此前一次清理结果不明（超时）/);
 });
 
 test('撤下前的旧范围按钮：同一 sourceId 恢复后也不再生效；恢复后的新按钮照常确认，只在用户确认时按新选择发一次', async t => {
@@ -868,4 +868,132 @@ test('撤下前的旧范围按钮：同一 sourceId 恢复后也不再生效；�
   page.button('确认清理').click();
   await flush();
   assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), [['purge-source', { sourceId: 's-b', beforeAt: NOW - 6 * DAY }, { machine: 'm-1' }]]);
+});
+
+// ——— 结果不明之后的重试：拒绝只说明那一次没执行，成功的回执只统计那一次；此前的不确定性记在这份确认上，直到取消 ———
+const REFUSED = () => Object.assign(new Error('观测存储尚未就绪或已停用'), { code: 'unavailable', effects: 'none' });
+const PRIOR = /此前一次清理结果不明（超时），可能已清掉一部分或全部/;
+const zeroPurge = sourceId => ({ ...PURGED, sourceId, deletedPoints: 0, deleted: { rawPoints: 0, m1Buckets: 0, m15Buckets: 0, baselines: 0, previews: 0, series: 0 } });
+
+test('结果不明后同一确认重试被明确拒绝：写明本次没执行与原因，也保留此前可能已清理；刷新与连续重试不抹掉，取消后新确认不继承', async t => {
+  const answers = [() => { throw new Error('超时'); }, () => { throw REFUSED(); }, () => { throw REFUSED(); }, () => { throw REFUSED(); }];
+  const { page, log } = await open(t, { handlers: { 'purge-source': () => answers.shift()() } });
+  page.button('清理 7 天前').click();
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /清理结果不明（超时）/);
+  mock.timers.setTime(NOW + DAY);
+  page.button('确认清理').click();
+  await flush();
+  const refusedText = /没有清理：观测存储尚未就绪或已停用。这只说明本次请求被拒绝、没有执行；此前一次清理结果不明（超时），可能已清掉一部分或全部。请先核对上面这个来源的点数与可查区间.*要重试仍按同一截止时刻 2026-06-03 12:00:00 发送，不会多删；点「取消」只是结束等待，不撤销可能已发生的清理/;
+  assert.match(page.text(), refusedText);
+  assert.doesNotMatch(page.text(), /截止时刻仍是/, 'not the plain refusal that implies nothing happened');
+  page.button('刷新').click();
+  await flush();
+  assert.match(page.text(), refusedText, 'a refresh keeps it');
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), refusedText, 'another refused retry keeps it');
+  assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), Array(3).fill(['purge-source', { sourceId: 's-a', beforeAt: NOW - 7 * DAY }, { machine: 'm-1' }]));
+  page.button('取消').click();
+  assert.doesNotMatch(page.text(), /将清除|结果不明|没有清理/);
+  assert.equal(log.calls.length, 3, 'cancel and refresh never write');
+  page.button('清理 7 天前').click();
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /没有清理：观测存储尚未就绪或已停用。截止时刻仍是 2026-06-04 12:00:00，可点「确认清理」重试，或取消。/);
+  assert.doesNotMatch(page.text(), /结果不明|此前/, 'a new confirmation does not inherit the old uncertainty');
+  assert.deepEqual(log.calls.at(-1).input, { sourceId: 's-a', beforeAt: NOW + DAY - 7 * DAY });
+  assert.equal(log.calls.length, 4);
+});
+
+test('结果不明后重试成功：报告只算本次（含 0 的情况），另写明此前那次的删除量无法确认；直接成功的报告不变', async t => {
+  for (const [label, result, deletedText] of [['0 点', zeroPurge('s-a'), /本次清理 0 个点（原始 0 · 1 分钟 0 · 15 分钟 0）/], ['7 点', PURGED, /本次清理 7 个点（原始 7 · 1 分钟 0 · 15 分钟 0）/]]) {
+    const gate = deferred();
+    const answers = [() => { throw new Error('超时'); }, () => gate.promise];
+    const { page, log } = await open(t, { handlers: { 'purge-source': () => answers.shift()() } });
+    page.button('清空全部历史').click();
+    page.button('确认清理').click();
+    await flush();
+    mock.timers.setTime(NOW + HOUR);
+    page.button('确认清理').click();
+    await flush();
+    assert.match(page.text(), PRIOR, `${label}: still uncertain while the retry is in flight`);
+    gate.resolve(result);
+    await flush();
+    const text = page.text();
+    assert.match(text, deletedText, label);
+    assert.doesNotMatch(text, /已清理/, label);
+    assert.match(text, /上面的点数、分档与移除序列只统计本次重试.*此前一次清理结果不明（超时），它可能已清掉一部分或全部，删除量无法确认，未计入/, label);
+    if (!result.deletedPoints) assert.match(text, /本次为 0 不代表从未清理/, label);
+    else assert.doesNotMatch(text, /本次为 0/, label);
+    assert.doesNotMatch(text, /将清除/, `${label}: the confirmation is done`);
+    assert.deepEqual(log.calls.map(c => c.input), Array(2).fill({ sourceId: 's-a', beforeAt: NOW }), label);
+    assert.equal(log.queries.filter(q => q.operation === 'storage').length, 3, `${label}: re-read after each attempt`);
+  }
+  const { page } = await open(t, { handlers: { 'purge-source': () => PURGED } });
+  page.button('清空全部历史').click();
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /已清理 7 个点/);
+  assert.doesNotMatch(page.text(), /本次|结果不明/);
+});
+
+test('结果不明后来源消失再恢复：拒绝提示在列表外与回到卡片后都保留此前的不确定性，重试成功的报告仍分开写明', async t => {
+  let current = storageOf();
+  const answers = [() => { throw new Error('超时'); }, () => { throw REFUSED(); }, () => zeroPurge('s-b')];
+  const { page, log } = await open(t, { handlers: { storage: () => current, 'purge-source': () => answers.shift()() } });
+  buttonIn(page, cardOf(page, 'Router'), '清理 24 小时前').click();
+  page.button('确认清理').click();
+  await flush();
+  current = ONLY_A();
+  page.button('刷新').click();
+  await flush();
+  assert.match(page.text(), ORPHAN);
+  mock.timers.setTime(NOW + 2 * DAY);
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), ORPHAN);
+  assert.match(page.text(), /没有清理：观测存储尚未就绪或已停用。这只说明本次请求被拒绝、没有执行；此前一次清理结果不明（超时），可能已清掉一部分或全部。这个来源已不在列表里，无法按它的点数核对；可点「核对」重新读取（只读，不会重发）。要重试仍按同一截止时刻 2026-06-09 12:00:00 发送/);
+  current = storageOf();
+  page.button('核对').click();
+  await flush();
+  assert.doesNotMatch(page.text(), /已不在/);
+  assert.match(cardOf(page, 'Router').textContent, /没有清理：观测存储尚未就绪或已停用。这只说明本次请求被拒绝、没有执行；此前一次清理结果不明（超时）.*请先核对上面这个来源的点数与可查区间/);
+  assert.equal(log.calls.length, 2, 'checking and restoring never resend');
+  page.button('确认清理').click();
+  await flush();
+  assert.match(cardOf(page, 'Router').textContent, /本次清理 0 个点.*本次为 0 不代表从未清理.*此前一次清理结果不明（超时）/);
+  assert.deepEqual(log.calls.map(c => [c.input, c.options]), Array(3).fill([{ sourceId: 's-b', beforeAt: NOW - DAY }, { machine: 'm-1' }]));
+});
+
+test('结果不明后重试删除 0 点：计数只归本次，体积与空闲按实际取值说明是整库快照——刷新成功用刷新值，刷新失败用回执', async t => {
+  const MB = 1024 * 1024;
+  const receipt = { ...zeroPurge('s-a'), before: bytesOf(10 * MB, 512 * 1024), after: bytesOf(10 * MB, 512 * 1024) };
+  for (const refreshOk of [true, false]) {
+    const label = refreshOk ? 'refresh ok' : 'refresh failed';
+    let reads = 0;
+    const answers = [() => { throw new Error('超时'); }, () => receipt];
+    const { page, log } = await open(t, { handlers: {
+      storage: () => { if (++reads === 3 && !refreshOk) throw new Error('读超时'); return reads === 3 ? storageOf({ totalBytes: 12 * MB, reclaimableBytes: 3 * MB }) : storageOf(); },
+      'purge-source': () => answers.shift()() } });
+    page.button('清空全部历史').click();
+    page.button('确认清理').click();
+    await flush();
+    page.button('确认清理').click();
+    await flush();
+    const text = page.text();
+    assert.match(text, /本次清理 0 个点（原始 0 · 1 分钟 0 · 15 分钟 0）实际生效截止 2026-06-10 12:00:00；序列移除 0/, label);
+    assert.match(text, /上面的点数、分档与移除序列只统计本次重试（本次为 0 不代表从未清理：可能此前那次已经清掉）；此前一次清理结果不明（超时），它可能已清掉一部分或全部，删除量无法确认，未计入。/, label);
+    assert.doesNotMatch(text, /体积变化只统计本次/, label);
+    if (refreshOk) {
+      assert.match(text, /下面的可复用空闲与文件体积是整库数据，比较的是本次操作前与随后刷新时的整库快照，可能包含其他变化。可复用空闲：512 KB → 3\.0 MB文件体积：10\.0 MB → 12\.0 MB/, label);
+      assert.doesNotMatch(text, /取自本次回执/, label);
+    } else {
+      assert.match(text, /下面的可复用空闲与文件体积是整库数据，取自本次回执里本次操作前后的整库快照。可复用空闲：512 KB → 512 KB文件体积：10\.0 MB → 10\.0 MB/, label);
+      assert.match(text, /刷新失败：读超时/, label);
+      assert.doesNotMatch(text, /随后刷新时/, label);
+    }
+    assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), Array(2).fill(['purge-source', { sourceId: 's-a', beforeAt: NOW }, { machine: 'm-1' }]), label);
+  }
 });

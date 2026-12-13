@@ -184,6 +184,7 @@ const cancelRetention = () => {
 
 // ——— 按来源清理：持有机、来源与截止时刻在选定的一刻固定下来，确认后的重发是同一个请求 ———
 // 确认开着时不能再选范围（要换范围先取消）：重试只会按原来的截止时刻发，绝不因为重新点选而往后挪、多删。
+// 结果不明记在这份确认上（confirm.unknown）：之后的明确拒绝只说明那一次没执行，成功的回执也只统计那一次，所以刷新、来源进出与连续重试都不抹掉它，只有取消（换一份新确认）才结束。
 // 已离开页面的旧范围按钮（比如来源撤下前画的，哪怕同一 sourceId 后来又恢复）不再生效；确认与取消都绑定画出它们的那一份确认，旧按钮动不了另一笔清理。
 const choosePurge = (source, option, button) => {
   if (state.busy || state.confirm || !button.isConnected) return;
@@ -204,11 +205,12 @@ async function purge(confirm) {
     const result = await write(s, 'purge-source', { sourceId: confirm.sourceId, beforeAt: confirm.beforeAt });
     if (s !== state) return;
     s.confirm = null;
-    report = { result, after: null };
+    report = { result, after: null, unknown: confirm.unknown };
     s.purged.set(confirm.sourceId, report);
   } catch (error) {
     if (s !== state) return;
     s.purgeErrors.set(confirm.sourceId, { refused: refused(error), text: message(error) });
+    if (!refused(error)) confirm.unknown = message(error);
   }
   s.busy = null;
   // 只有本次清理成功、重读 storage() 也成功、且这份报告仍在显示，才拿最新快照当「清理后」；本次失败的刷新不碰上一次成功的报告；失败时用 purge-source 自己返回的 after，刷新失败的提示由 load 留着。
@@ -303,18 +305,27 @@ function purgePanel(confirm, orphan) {
         orphan ? h('button', { class: 'btn small', disabled: state.busy || state.refreshing ? true : null, onclick: () => load() }, '核对') : null,
         h('span', { class: 'spacer' }),
         h('button', { class: 'btn small danger-solid', disabled: state.busy ? true : null, onclick: () => purge(confirm) }, state.busy === 'purge' ? '清理中…' : '确认清理'))),
-    failed ? note('bad', failed.refused
+    !failed && confirm.unknown ? note('warn', `此前一次清理结果不明（${confirm.unknown}），可能已清掉一部分或全部，本次结果出来前仍无法确认。`) : null,
+    failed ? note('bad', failed.refused && confirm.unknown
+      ? `没有清理：${failed.text}。这只说明本次请求被拒绝、没有执行；此前一次清理结果不明（${confirm.unknown}），可能已清掉一部分或全部。${orphan
+        ? '这个来源已不在列表里，无法按它的点数核对；可点「核对」重新读取（只读，不会重发）。'
+        : '请先核对上面这个来源的点数与可查区间（已重新读取，读不到就点「刷新」）。'}要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删；点「取消」只是结束等待，不撤销可能已发生的清理。`
+      : failed.refused
       ? `没有清理：${failed.text}。截止时刻仍是 ${when(confirm.beforeAt)}，可点「确认清理」重试，或取消。`
       : orphan
         ? `清理结果不明（${failed.text}）：可能已清掉一部分或全部。这个来源已不在列表里，无法按它的点数核对；可点「核对」重新读取（只读，不会重发），要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删；点「取消」只是结束等待，不撤销可能已发生的清理。`
         : `清理结果不明（${failed.text}）：可能已清掉一部分或全部。请先核对上面这个来源的点数与可查区间（已重新读取，读不到就点「刷新」）；要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删。`) : null];
 }
 
-function purgeReport({ result, after }) {
+// unknown：这份确认此前有过结果不明的尝试；回执的计数只统计本次，那次可能删掉的量无法确认，分开写明。
+// 可复用空闲与文件体积是整库快照：after 是随后成功刷新读到的（可能含其他变化），没有时取回执自己的 after，说明与实际取值一致。
+function purgeReport({ result, after, unknown }) {
   const { deleted } = result, now = after ?? result.after;
   return h('div', { class: 'report' },
-    h('p', { class: 'strong' }, `已清理 ${count(result.deletedPoints)} 个点（原始 ${count(deleted.rawPoints)} · 1 分钟 ${count(deleted.m1Buckets)} · 15 分钟 ${count(deleted.m15Buckets)}）`),
+    h('p', { class: 'strong' }, `${unknown ? '本次' : '已'}清理 ${count(result.deletedPoints)} 个点（原始 ${count(deleted.rawPoints)} · 1 分钟 ${count(deleted.m1Buckets)} · 15 分钟 ${count(deleted.m15Buckets)}）`),
     h('p', { class: 'secondary' }, `实际生效截止 ${when(result.effectiveBeforeAt)}；序列移除 ${count(deleted.series)}`),
+    unknown ? note('warn', `上面的点数、分档与移除序列只统计本次重试${result.deletedPoints ? '' : '（本次为 0 不代表从未清理：可能此前那次已经清掉）'}；此前一次清理结果不明（${unknown}），它可能已清掉一部分或全部，删除量无法确认，未计入。`
+      + `下面的可复用空闲与文件体积是整库数据，${after ? '比较的是本次操作前与随后刷新时的整库快照，可能包含其他变化。' : '取自本次回执里本次操作前后的整库快照。'}`) : null,
     h('p', { class: 'secondary' }, `可复用空闲：${signed(result.before.reclaimableBytes, now.reclaimableBytes)}`),
     h('p', { class: 'secondary' }, `文件体积：${signed(result.before.totalBytes, now.totalBytes)}`),
     syncNote(result));
