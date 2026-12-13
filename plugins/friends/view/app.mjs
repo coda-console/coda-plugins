@@ -1042,6 +1042,10 @@ async function handshake(m, ch) {
   catch (e) { notice = { kind: 'error', text: `互认失败：${e.message}` }; }
   state.notice.set(key, notice); state.busy.delete(key); state.writing.delete(key); draw();
 }
+// 移除回执和目录推送都可能先到。closeDialog 会拦住在途的写，已提交的授予表单还要留着被拒的草稿与原因或待确认的「查回」。
+function closeRemovedDetail() {
+  if (!wrote(shareForm.dialog)) closeDialog(detail.dialog);
+}
 // 移除已成功、却还在等 Accord 推送确认这条通道消失的连接。
 const gone = new Set();
 async function remove(m, ch) {
@@ -1060,7 +1064,7 @@ async function remove(m, ch) {
     // 推送还没把这条通道拿掉时，它保持不可操作，免得对已移除的通道再发请求；推送到了（onChange）再清理。
     if (!last && m.friends.some(one => one.node === ch.node)) gone.add({ key, m, node: ch.node });
     else { state.busy.delete(key); state.notice.delete(key); }
-    if (last && !holding(detail.dialog)) closeDialog(detail.dialog);
+    if (last) closeRemovedDetail();
   }
   draw();
 }
@@ -1563,9 +1567,7 @@ function drawPage() {
   const ids = identities(members);
   if (!ids.length) ids.push({ author: null, signer: null, members: [] });
   fill(page, ids.map(id => drawHero(id, loaded, titles)), friendsSection(loaded), multi ? loaded.map(machineSection) : null);
-  // 好友记录没了（如先于移除回执消失）：详情或叠在上面的表单有写在途就留着抽屉与上下文，写结案后的重画再按最新记录处理；
-  // 叠在上面的授予表单本次打开以来有过写在途（被拒回到的草稿与原因、待确认与查回）也留着，人关了它或授予成功收起时再按最新记录收起详情。
-  if (state.detail) { if (detailFriend()) drawDetail(); else if (!holding(detail.dialog) && !wrote(shareForm.dialog)) closeDialog(detail.dialog); }
+  if (state.detail) { if (detailFriend()) drawDetail(); else closeRemovedDetail(); }
   shareForm.refresh();
   if (netView) drawNet();
   packetForm.drawList();

@@ -3933,6 +3933,48 @@ for (const [label, settle, check, leave] of [
     assert.ok(off(buttonIn(page, staleWho(page, form), '更换')), 'locked while the result is unknown');
     buttonIn(page, footOf(page, form), '查回').fire('click');
   }, '关闭']]) {
+  for (const first of ['reply', 'directory']) test(`removing the last connection keeps the grant form open (${label}, ${first} first)`, async t => {
+    const removal = deferred(), gate = deferred(), timers = label === 'unknown' ? stubTimers(t) : null;
+    const { page, log } = await open(t, { call: () => removal.promise,
+      share: { 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise, 'grants.lookup': () => ({ status: 'pending' }) } });
+    feed(log, 'a', { friends: [PERSON('n1')] });
+    await flush();
+    tiles(page)[0].fire('click');
+    await flush();
+    const detail = scrims(page)[0], form = formOf(page);
+    buttonIn(page, detail, '移除好友…').fire('click');
+    buttonIn(page, detail, '移除好友').fire('click');
+    assert.ok(detail.textContent.includes('正在移除…'));
+    buttonIn(page, detail, '授予…').fire('click');
+    await flush();
+    pickIn(page, form, '书房的 Mac mini').fire('click');
+    buttonIn(page, footOf(page, form), '授予').fire('click');
+    await flush();
+    settle({ gate, timers });
+    await flush();
+    assert.ok(form.textContent.includes(label === 'unknown' ? '结果待确认' : '好友已不在这台网关上'));
+
+    const reply = () => removal.resolve({}), directory = () => feed(log, 'a', { friends: [] });
+    for (const deliver of first === 'reply' ? [reply, directory] : [directory, reply]) {
+      deliver();
+      await flush();
+      assert.equal(form.hidden, false, 'the submitted form stays open');
+      assert.equal(detail.hidden, false);
+    }
+    assert.equal(tiles(page).length, 0);
+    assert.equal(sentOf(log, 'grants.lookup').length, 0);
+    check({ page, form });
+    await flush();
+    buttonIn(page, footOf(page, form), leave).fire('click');
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), []);
+    assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n1' }, 'a']]);
+    const grants = sentOf(log, 'grants.grant');
+    assert.deepEqual(grants.map(s => [s.machine, s.msg.friend, s.msg.target.id]), [['a', FRIEND, 'rx-1']]);
+    assert.ok(grants[0].msg.requestId);
+    assert.deepEqual(sentOf(log, 'grants.lookup').map(s => [s.machine, s.msg.requestId]), label === 'unknown' ? [['a', grants[0].msg.requestId]] : []);
+  });
+
   test(`a grant form left ${label} keeps its place when the friend's connections on every machine are gone: the stale detail closes only after the form, then the queued add-friend opens once`, async t => {
     const gate = deferred(), timers = label === 'unknown' ? stubTimers(t) : null;
     const { page, log, form, detail } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise, 'grants.lookup': () => ({ status: 'pending' }) } });
