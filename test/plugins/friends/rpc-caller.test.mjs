@@ -6,6 +6,7 @@
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { pointProblem } from '@coda-console/protocol/validate';
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -91,7 +92,7 @@ function worldFake() {
 }
 
 // 一台机器的 Accord：certificate 为 null 是没绑个人身份（作者就是机器钥匙），绑了时机器钥匙在 certificate.key。`deaf` 时听不到目录的变化。
-// `hold(match)`：下一次符合的查询挂住，直到放行；`failNext(match)`：下一次符合的查询失败（`always` 时此后每次都失败）；`holdGet()`：下一次读本机 Accord 记录挂住，直到放行。
+// `hold(match)`：下一次符合的查询挂住，直到放行；`failNext(match)`：下一次符合的查询失败（`always` 时此后每次都失败）；`holdGet(match)`：下一次符合的本机 Accord 读取挂住，直到放行。
 function nodeOf(world, { author, certificate = null, machine = author, friends = [] }) {
   const node = { author, certificate, machine, friends, listeners: new Set(), calls: [], queries: [], deaf: false };
   node.machineKey = () => node.certificate === null ? node.author : node.machine;
@@ -101,12 +102,12 @@ function nodeOf(world, { author, certificate = null, machine = author, friends =
   Object.assign(node, {
     tell() { for (const listener of [...node.listeners]) Promise.resolve().then(() => listener({ type: 'MODIFIED', id: 'local', entry: structuredClone(entry()) })).catch(() => {}); },
     async get() {
-      if (node.getGate && !node.getGate.waiting) { node.getGate.waiting = true; await node.getGate.promise; }
+      if (node.getGate && !node.getGate.waiting && node.getGate.match()) { node.getGate.waiting = true; await node.getGate.promise; }
       return structuredClone(entry());
     },
-    holdGet() {
+    holdGet(match = () => true) {
       let release;
-      node.getGate = { promise: new Promise(resolve => { release = resolve; }), waiting: false };
+      node.getGate = { match, promise: new Promise(resolve => { release = resolve; }), waiting: false };
       return () => { node.getGate = null; release(); };
     },
     getHeld: () => node.getGate?.waiting === true,
@@ -244,7 +245,7 @@ async function holderOf(t, world, { author = HM, certificate = null, machine = H
 // 调用方（被测的 rpc-caller）。`node`、`dir` 给了就是同一台机器重启后的新一代。exec 的 run、resume 与 pull、push 的处理函数截下来由测试直接调。
 let counter = 0;
 async function callerOf(t, world, { author = ROOT, certificate = ACTIVE, machine = MC, friends = [channel()], owner = 'm-1', proxies = proxiesFake(), node: sharedNode, dir,
-  wrapStore = store => store } = {}) {
+  wrapStore = store => store, wrapSignRpc = signRpc => signRpc } = {}) {
   const node = sharedNode ?? nodeOf(world, { author, certificate, machine, friends });
   const records = proxies.of(owner), handlers = new Map(), streams = new Map();
   const base = await instance(t, world, node, { dir, route: coda => ({
@@ -256,7 +257,7 @@ async function callerOf(t, world, { author = ROOT, certificate = ACTIVE, machine
     list: (kind, filter) => kind === MACHINE ? records.list(kind, filter) : coda.list(kind, filter),
   }) });
   const { coda, gateway, store } = base;
-  const caller = createCaller(coda, { store: wrapStore(store), signRpc: gateway.signRpc, retractRpc: gateway.retractRpc, onAccord: gateway.onAccord, pages: gateway.pages,
+  const caller = createCaller(coda, { store: wrapStore(store), signRpc: wrapSignRpc(gateway.signRpc), retractRpc: gateway.retractRpc, onAccord: gateway.onAccord, pages: gateway.pages,
     now: () => world.clock.now, timers: world.timers });
   const c = { ...base, node, proxies, owner, caller, handlers, streams, stopped: false };
   c.stop = () => { if (c.stopped) return; c.stopped = true; caller.stop(); gateway.stop(); base.host.close(); };
@@ -1204,15 +1205,18 @@ for (const [why, code, act] of [
 }
 
 test('a call canceled while the gateway reads my signing identity ends as canceled, none: the holder never sees the request', async t => {
-  const world = worldFake(), h = await holderOf(t, world), writes = holdWrites('addOutgoing');
-  const c = await callerOf(t, world, { wrapStore: writes.wrap });
+  const world = worldFake(), h = await holderOf(t, world), signing = new AsyncLocalStorage();
+  const c = await callerOf(t, world, {
+    wrapSignRpc: signRpc => (record, options) => signing.run(record, signRpc, record, options),
+  });
   const grant = await granted(h, c);
-  writes.arm();
-  const call = c.exec({ grant });
-  await until(() => writes.waiting(), '写发出表挂住');
-  // 调用方自己读身份在写发出表之前：此后的下一次读本机 Accord 是网关签名前读签名身份。
-  const release = c.node.holdGet();
-  writes.release();
+  // 后台刷新和调用方也会读本机 Accord，只挂住这条普通请求在 signRpc 里读签名身份的那一次。
+  const id = 'cancel-during-signing';
+  const release = c.node.holdGet(() => {
+    const record = signing.getStore();
+    return record?.kind === CALL && record.id === requestId(id) && record.body.cancel !== true;
+  });
+  const call = c.exec({ grant, id });
   await until(() => c.node.getHeld(), '网关读签名身份挂住');
   call.controller.abort();
   release();
