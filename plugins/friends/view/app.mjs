@@ -1171,18 +1171,15 @@ const claimDialog = makeDialog({ title: '领红包', close: '关闭', foot: true
 // 能领到的电脑：有身份的各台。
 const claimTargets = () => members.filter(m => m.loaded && isAuthor(m.author));
 // 未明的领取提交（点了领取、没收到确认）按已验签的「发放人根身份:红包号」记下当时用的根身份：关掉弹层再打开同一个红包也锁在这个身份上，
-// 不能换身份再领一份。存在内存里，sessionStorage 能用时同步一份（只存 issuerRoot、packetId、root、expiresAt，不存分享码）；确认领到或过期后清掉。
+// 不能换身份再领一份。存在内存里，sessionStorage 能用时同步一份（只存 issuerRoot、packetId、root、expiresAt，不存分享码）。
+// 本机时钟可能快于发放方，预览不能据此解锁。只有确认领到或首次提交明确未写入才清掉。
 const CLAIM_LOCKS = 'friends.claimLocks';
 const claimLocks = new Map((() => { try { return Object.entries(JSON.parse(sessionStorage.getItem(CLAIM_LOCKS) ?? '{}')); } catch { return []; } })());
 const lockKey = preview => `${preview.issuerRoot}:${preview.packetId}`;
 function saveClaimLocks() {
   try { sessionStorage.setItem(CLAIM_LOCKS, JSON.stringify(Object.fromEntries(claimLocks))); } catch { /* 存不了就只留内存里的 */ }
 }
-function lockedRoot(preview) {
-  const lock = claimLocks.get(lockKey(preview));
-  if (lock && lock.expiresAt <= Date.now()) { claimLocks.delete(lockKey(preview)); saveClaimLocks(); return null; }
-  return lock?.root ?? null;
-}
+const lockedRoot = preview => claimLocks.get(lockKey(preview))?.root ?? null;
 // 结果（outcome）定下就不再改；completed 只在客户端收下回执之后才置上。
 function finishClaim(c, outcome) {
   if (!c || c.completed || c.syncing) return;
@@ -1279,7 +1276,7 @@ const receiptRetry = c => (c.syncError ? h('div', { class: 'stack' }, h('p', { c
   h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (!c.syncing) sendReceipt(c); } }, '重试'))) : null);
 const CLAIM_STATUS = { paused_audit: '已领取，这份额度当前因待核算暂停使用', expired: '这份之前领到的红包已过期，不能再用了',
   revoked: '这份之前领到的红包已被收回，不能再用了', exhausted: '这份之前领到的红包额度已用完' };
-// 底栏：待选、待领取时左「取消」、右主动作（领取 / 按原身份重试领取 / 查询已领结果）；领完或已取消的结果页只有「关闭」。领取在途时都禁用。
+// 底栏：待选、待领取时左「取消」、右主动作（领取 / 按原身份重试领取）；领完或已取消的结果页只有「关闭」。领取在途时都禁用。
 function claimFoot(c, primary = null) {
   const over = c.phase === 'done' || c.outcome === 'cancelled';
   fill(claimDialog.foot, h('div', { class: 'actions' }, h('button', { class: 'btn quiet', type: 'button', disabled: c.phase === 'busy', onclick: () => claimDialog.cancel() }, over ? '关闭' : '取消'),
@@ -1310,22 +1307,23 @@ function drawClaim() {
     claimFoot(c);
     return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'), pick, choose));
   }
-  const expired = preview.expiresAt <= Date.now(), retry = c.phase === 'ready' && c.root;
+  const retry = c.phase === 'ready' && c.root;
   // 领到或查回的按正本此刻的状态说：只有 active 才说会出现在借入的 Agent 里；没给或不认识的状态只说查到了记录，不说能用。
   const status = c.result?.status;
   const said = Object.hasOwn(CLAIM_STATUS, status ?? '') ? CLAIM_STATUS[status] : '已查到这份领取记录，暂时读不出它现在能不能用';
   fill(claimDialog.body, h('div', { class: 'stack' },
     personView(preview.issuerRoot, memberTitles(members).get(preview.issuerRoot) ?? identityTitles([preview.issuerRoot]).get(preview.issuerRoot), h('div', { class: 'secondary' }, '发来的红包')),
     h('dl', { class: 'facts' }, ...fact('Agent', preview.agentName), ...fact('每份金额', usd(preview.perShareMicroUsd)), ...fact('份数', `共 ${preview.shares} 份，每人限领一份`),
-      ...fact('过期时间', `${formatTime(preview.expiresAt)}（${daysLeft(preview.expiresAt)}）`)),
+      ...fact('过期时间', done ? formatTime(preview.expiresAt) : `${formatTime(preview.expiresAt)}（本机显示${daysLeft(preview.expiresAt)}，是否过期以发放方为准）`)),
     preview.friend || !c.target ? null : h('p', { class: 'warn-box' }, '发红包的人还不是你的好友：要先互加好友才能领。'),
-    expired && !done ? h('p', { class: 'warn-box' }, '红包已过期，领不了新的一份；之前领到过的可以查回来。') : null,
     pick, choose,
     c.error ? h('p', { class: 'error', role: 'alert' }, c.error) : null,
-    retry ? h('p', { class: 'warn-box' }, '领取结果待核对，上次是否领到仍不确定。按原身份重试领取时，若尚未领取且红包仍可领，会领取并扣掉一份。若已领取，只会取回原来那份，不会重复扣份。') : null,
+    c.phase === 'ready' ? h('p', { class: retry ? 'warn-box' : 'hint' },
+      retry ? '领取结果待核对，上次是否领到仍不确定。' : '',
+      '若尚未领取且红包仍可领，会领取并扣掉一份。若已领取，只会取回原来那份，不会重复扣份。') : null,
     done ? [status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said), receiptRetry(c)] : null));
   claimFoot(c, done ? null : h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: confirmClaim },
-    c.phase === 'busy' ? '正在领取…' : retry ? '按原身份重试领取' : expired ? '查询已领结果' : '领取'));
+    c.phase === 'busy' ? '正在领取…' : retry ? '按原身份重试领取' : '领取'));
 }
 
 // ---- 网络节点 ----

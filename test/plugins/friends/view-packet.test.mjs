@@ -293,7 +293,7 @@ for (const [status, text] of [['expired', '这份之前领到的红包已过期'
       answers: { 'packets.preview': () => ({ ...PREVIEW, expiresAt: Date.now() - 1000 }),
         'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: false, ...(status === undefined ? {} : { status }) }) } });
     const dialog = claimDialog(page);
-    buttonIn(page, dialog, '查询已领结果').fire('click');
+    buttonIn(page, dialog, '领取').fire('click');
     await flush();
     assert.ok(dialog.textContent.includes(text), dialog.textContent);
     assert.ok(!dialog.textContent.includes('借入的 Agent'));
@@ -343,10 +343,10 @@ test('an expired packet still lets the user ask the issuer for a share already c
   const { page, log } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
     answers: { 'packets.preview': () => ({ ...PREVIEW, expiresAt: Date.now() - 1000 }), 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: false }) } });
   const dialog = claimDialog(page);
-  assert.ok(dialog.textContent.includes('红包已过期'));
-  const query = buttonIn(page, dialog, '查询已领结果');
-  assert.equal(query.attrs.disabled, undefined);
-  query.fire('click');
+  assert.match(dialog.textContent, /本机显示已过期.*以发放方为准/);
+  const claim = buttonIn(page, dialog, '领取');
+  assert.equal(claim.attrs.disabled, undefined);
+  claim.fire('click');
   await flush();
   assert.equal(sentOf(log, 'packets.claim').length, 1);
   assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);

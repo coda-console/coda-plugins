@@ -4108,6 +4108,134 @@ test('the accept footer has 取消 on the left and 接受邀请 on the right; wh
   assert.equal(invite.hidden, true);
 });
 
+const claimCode = 'coda-packet-v1:clock.signature', deadline = Date.UTC(2030, 0, 1);
+async function openClaimPage(t, claim) {
+  const { page, log } = await open(t, { machines: [A, B, C], share: {
+    'packets.preview': () => ({ issuerRoot: FRIEND, packetId: 'p1', agentName: 'Claude', perShareMicroUsd: 330_000, shares: 3, expiresAt: deadline, friend: true }),
+    'packets.claim': claim,
+  } });
+  window.coda.completePacketClaim = async () => {};
+  feed(log, 'b', {}, ME2);
+  const [, context] = log.handlers.find(([type]) => type === 'context');
+  const dialog = scrims(page).at(-1), foot = footOf(page, dialog);
+  return {
+    dialog, buttons: () => shownIn(page, foot), button: label => buttonIn(page, foot, label),
+    radio: index => page.all(n => n.attrs.name === 'claim-target', dialog)[index],
+    redraw: () => feed(log, 'a', {}),
+    async show(requestId) {
+      context({ args: { claimPacket: { requestId, code: claimCode } } });
+      await flush();
+      assert.equal(dialog.hidden, false);
+    },
+  };
+}
+
+function checkClaimNotice(dialog, expired = true) {
+  assert.match(dialog.textContent, expired ? /本机显示已过期.*以发放方为准/ : /本机显示剩 1 天.*以发放方为准/);
+  assert.doesNotMatch(dialog.textContent, /查询已领结果|领不了新的一份/);
+  assert.match(dialog.textContent, /尚未领取且红包仍可领.*会领取并扣掉一份.*已领取.*取回原来那份/);
+  assert.equal(dialog.textContent.match(/扣掉一份/g).length, 1);
+}
+
+for (const expired of [false, true]) {
+  test(`claim clock: first open past the local deadline, issuer ${expired ? 'refuses' : 'allocates a share'}`, async t => {
+    t.mock.method(Date, 'now', () => deadline + 1000);
+    const requests = [];
+    const view = await openClaimPage(t, (msg, machine) => {
+      requests.push([machine, msg.expectedRoot, msg.code]);
+      if (expired) throw Object.assign(new Error('红包已过期'), { effects: 'none' });
+      return { created: true, status: 'active' };
+    });
+    await view.show('first');
+    assert.deepEqual(view.buttons(), ['取消', '领取']);
+    view.radio(0).fire('change');
+    await flush();
+    checkClaimNotice(view.dialog);
+    assert.deepEqual(requests, []);
+    view.button('领取').fire('click');
+    await flush();
+    assert.deepEqual(requests, [['a', AUTHOR, claimCode]]);
+    if (expired) {
+      assert.match(view.dialog.textContent, /没有领到.*红包已过期/);
+      assert.doesNotMatch(view.dialog.textContent, /待核对/);
+      assert.equal(view.radio(1).attrs.disabled, undefined);
+    } else {
+      assert.match(view.dialog.textContent, /已领到/);
+      assert.deepEqual(view.buttons(), ['关闭']);
+    }
+  });
+}
+
+for (const [lost, reload, expired] of [['request', false, false], ['receipt', true, false], ['request', true, true]]) {
+  test(`claim clock: lost ${lost}, ${reload ? 'reload' : 'reopen'} after local expiry, issuer ${expired ? 'expired' : 'still open'}`, async t => {
+    let now = deadline - 1000;
+    t.mock.method(Date, 'now', () => now);
+    const storage = new Map();
+    if (reload) {
+      globalThis.sessionStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+      t.after(() => { delete globalThis.sessionStorage; });
+    }
+    const locks = () => Object.values(JSON.parse(storage.get('friends.claimLocks')));
+    const requests = [], shares = new Set();
+    function claim(msg, machine) {
+      requests.push([machine, msg.expectedRoot, msg.code]);
+      const first = requests.length === 1, created = !shares.has(msg.expectedRoot);
+      if (!first && expired && created) throw Object.assign(new Error('红包已过期'), { effects: 'none' });
+      if (!first || lost === 'receipt') shares.add(msg.expectedRoot);
+      if (first) throw new Error('模块没有回应');
+      return { created, status: 'active' };
+    }
+    const initial = await openClaimPage(t, claim);
+    await initial.show('first');
+    initial.radio(0).fire('change');
+    await flush();
+    assert.deepEqual(initial.buttons(), ['取消', '领取']);
+    checkClaimNotice(initial.dialog, false);
+    assert.deepEqual(requests, []);
+    initial.button('领取').fire('click');
+    await flush();
+    assert.match(initial.dialog.textContent, /领取结果待核对/);
+    assert.equal(shares.size, lost === 'receipt' ? 1 : 0);
+    initial.button('取消').fire('click');
+    await flush();
+    assert.equal(initial.dialog.hidden, true);
+    now = deadline + 1000;
+    if (reload) {
+      assert.deepEqual(locks().map(l => l.root), [AUTHOR]);
+      assert.ok(!storage.get('friends.claimLocks').includes(claimCode));
+    }
+    await t.test('restore through context and retry on another device of the same identity', async t => {
+      const view = reload ? await openClaimPage(t, claim) : initial;
+      await view.show('again');
+      view.redraw();
+      await flush();
+      if (reload) assert.deepEqual(locks().map(l => l.root), [AUTHOR], 'preview preserves the original lock');
+      assert.equal(view.radio(1).attrs.disabled, '');
+      assert.deepEqual(view.buttons(), ['取消', '按原身份重试领取']);
+      view.radio(1).fire('change');
+      await flush();
+      assert.equal(view.button('按原身份重试领取').attrs.disabled, '');
+      view.radio(2).fire('change');
+      await flush();
+      assert.match(view.dialog.textContent, /领取结果待核对/);
+      checkClaimNotice(view.dialog);
+      assert.deepEqual(requests, [['a', AUTHOR, claimCode]]);
+      view.button('按原身份重试领取').fire('click');
+      await flush();
+      assert.deepEqual(requests, [['a', AUTHOR, claimCode], ['c', AUTHOR, claimCode]]);
+      assert.equal(shares.size, expired ? 0 : 1);
+      if (expired) {
+        assert.match(view.dialog.textContent, /本次未能领取.*红包已过期.*领取结果待核对/);
+        assert.equal(view.radio(1).attrs.disabled, '');
+      } else {
+        assert.deepEqual(view.buttons(), ['关闭']);
+        assert.doesNotMatch(view.dialog.textContent, /待核对/);
+      }
+      if (reload) assert.deepEqual(locks().map(l => l.root), expired ? [AUTHOR] : []);
+    });
+  });
+}
+
 test('the friend detail is left by 关闭; a removal confirm has 取消 on the left and the concrete removal on the right, Enter does not remove, and while removing the confirm stays and the detail cannot be closed', async t => {
   const gate = deferred();
   const { page, log } = await open(t, { call: () => gate.promise });
