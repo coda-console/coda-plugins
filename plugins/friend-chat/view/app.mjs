@@ -141,7 +141,8 @@ async function write(op, row, type, input, { ok, done = () => {}, target }) {
 function finish(job, error) {
   pending.delete(job.slot);
   // 迟到回执使超时后的核对失效。若仍未决，等本次结算后另起的读。
-  if (job.op === 'respond') job.observed = null;
+  job.observed = null;
+  job.seen = undefined;
   const ownsNotice = job.who === scope() && ui.notice?.slot === job.slot;
   if (!error) {
     if (job.op === 'respond') {
@@ -457,7 +458,7 @@ function noteOf(op, row) {
       job.target ? h('span', {}, `邀请对象：${friendOf(job.target)}（${shortAuthor(job.target.author)}）`) : null,
       job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, op === 'respond' ? '结束等待不会撤销原命令，原操作仍可能生效。再次提交可能重复处理。' : WAITING)] : h('span', {}, '等这台读到新的列表后可看现状；读不到时请点「刷新」。'),
       h('div', { class: 'line' }, button('结束等待', event => {
-        if (op !== 'respond' || event.currentTarget.isConnected) closeWait(job);
+        if (event.currentTarget.isConnected) closeWait(job);
       }, { kind: 'quiet', aria: `结束等待：${OPS[op]}${op === 'block' ? ` ${shortAuthor(row)}` : ''}`, disabled: !job.observed })));
   }
   return note ? h('p', { class: note.kind, role: note.kind === 'error' ? 'alert' : 'status' }, note.text) : null;

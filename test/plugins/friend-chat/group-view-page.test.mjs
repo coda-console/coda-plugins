@@ -917,6 +917,66 @@ test('超时只结束等待：晚到的成功照样结案并解锁，晚到的�
   assert.equal(sentOf(log, 'groupCreate').length, 3);
 });
 
+for (const effects of ['some', 'unknown', undefined]) {
+  test(`建群超时核对后迟到失败（${effects ?? '未标效果'}）：旧入口和旧读不能放行第二笔创建`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const before = deferred(), after = deferred();
+    let read = snapshot();
+    const { page, log } = await open(t, { machines: [A, B], answer: { groupSnapshot: () => read }, post: { groupCreate: () => Promise.resolve() } });
+    const done = () => labeled(page, '结束等待：新建群聊');
+    type(inputOf(page, '群名'), '甲');
+    await click(page, '新建群聊');
+    const { rid } = log.sent.at(-1).msg;
+    await timeout(t);
+    const old = done();
+    assert.ok(!disabled(old));
+    assert.match(page.text(), /现状：列表里现在没有名为「甲」的群/);
+    read = before.promise;
+    await click(page, '刷新');
+    read = after.promise;
+    page.reply({ type: 'reply', rid, ok: false, error: '建群失败', ...(effects ? { effects } : {}) }, A);
+    await flush();
+    assert.equal(sentOf(log, 'groupSnapshot').length, 4);
+    const checkLocked = async () => {
+      old.click();
+      await click(page, '新建群聊');
+      assert.equal(sentOf(log, 'groupCreate').length, 1, '旧结束入口不能放行重复建群');
+      assert.ok(disabled(done()) && disabled(page.button('新建群聊')));
+      assert.match(page.text(), /建群失败.*结果待确认/);
+      assert.doesNotMatch(page.text(), /现状：|已结束等待/);
+      assert.equal(inputOf(page, '群名').value, '甲');
+    };
+    await checkLocked();
+    before.resolve(snapshot());
+    await flush();
+    await checkLocked();
+    after.reject(new Error('离线'));
+    await flush();
+    assert.match(page.text(), /读取失败：离线/);
+    await checkLocked();
+    read = snapshot();
+    await swapTo(page, 'b');
+    assert.equal(done(), undefined);
+    read = snapshot({ root: STRANGER });
+    await swapTo(page, 'a');
+    assert.equal(done(), undefined);
+    read = snapshot();
+    read.groups[0].title = '甲';
+    await click(page, '刷新');
+    old.click();
+    assert.match(page.text(), /现状：列表里现有 1 个名为「甲」的群/);
+    assert.ok(!disabled(done()) && disabled(page.button('新建群聊')));
+    const count = log.sent.length;
+    done().click();
+    await flush();
+    assert.equal(log.sent.length, count, '结束等待不读写');
+    assert.match(page.text(), /已结束等待.*重复/);
+    assert.equal(inputOf(page, '群名').value, '甲');
+    await click(page, '新建群聊');
+    assert.deepEqual(sentOf(log, 'groupCreate'), Array(2).fill([{ title: '甲' }, 'a']));
+  });
+}
+
 test('未决时成功的读只写现状：不认领同名新群、不解锁；读失败与换了身份的读不给结束等待；结束等待零写入、保稿，重交须再点', async t => {
   let reads = 'ok', root = ME, created = false;
   const { page, log } = await open(t, { answer: {
@@ -1347,7 +1407,7 @@ for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupD
     assert.match(topStatus(page), label === accept ? /已加入群聊/ : /已拒绝邀请/);
   });
 
-  for (const result of ['成功', '明确无副作用', '副作用不明']) {
+  for (const result of ['成功', '明确无副作用', '副作用不明', '部分生效']) {
     test(`群邀请：${label}核对后迟到的${result}回执使旧结束入口失效`, async t => {
       t.mock.timers.enable({ apis: ['setTimeout'] });
       const before = deferred(), after = deferred();
@@ -1363,6 +1423,7 @@ for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupD
       read = after.promise;
       const reply = result === '成功' ? { ok: true } : { ok: false, error: '处理失败' };
       if (result === '明确无副作用') reply.effects = 'none';
+      if (result === '部分生效') reply.effects = 'some';
       page.reply({ type: 'reply', rid, ...reply }, A);
       await flush();
       before.resolve(snapshot());
@@ -1377,7 +1438,7 @@ for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupD
       after.resolve(snapshot());
       await flush();
       old.click();
-      if (result === '副作用不明') {
+      if (result === '副作用不明' || result === '部分生效') {
         assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
         assert.match(inviteRow(page).textContent, /处理失败.*现状：/);
         await click(page, '结束等待');
@@ -1931,6 +1992,55 @@ test('焦点在 ✓ 或 × 上时 Esc 同取消，焦点回到输入框，之后
   await flush();
   assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '回车' }, 'a']]);
 });
+
+for (const [command, label, effects] of [
+  ['groupRename', '保存群名', 'unknown'],
+  ['groupInvite', '邀请入群', 'unknown'],
+  ['groupBlock', '按公钥拉黑', 'some'],
+  ['groupLeave', '确认退群', undefined],
+]) {
+  test(`${label}超时核对后迟到失败：重新读取前不能结束等待或重交`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const late = deferred(), fresh = deferred();
+    let read = snapshot();
+    const { page, log } = await open(t, { answer: { groupSnapshot: () => read, [command]: () => late.promise } });
+    await openGroup(page, '小组');
+    if (command === 'groupRename') type(titleInput(page), '新名字');
+    if (command === 'groupBlock') type(inputOf(page, 'ed25519:… 公钥'), CAROL);
+    if (command === 'groupLeave') await click(page, '退出群聊');
+    const submit = () => command === 'groupRename' ? labeled(page, label) : page.button(label);
+    submit().click();
+    await flush();
+    await timeout(t);
+    const old = page.button('结束等待');
+    assert.ok(!disabled(old));
+    read = fresh.promise;
+    const error = new Error('迟到失败');
+    if (effects) error.effects = effects;
+    late.reject(error);
+    await flush();
+    old.click();
+    submit().click();
+    await flush();
+    assert.equal(sentOf(log, command).length, 1);
+    assert.match(page.text(), /迟到失败.*结果待确认/);
+    assert.doesNotMatch(page.text(), /现状：|已结束等待/);
+    assert.ok(disabled(page.button('结束等待')) && disabled(submit()));
+    fresh.resolve(titled({ [GROUP]: '最新群名' }));
+    await flush();
+    old.click();
+    assert.ok(!disabled(page.button('结束等待')) && disabled(submit()));
+    const count = log.sent.length;
+    await click(page, '结束等待');
+    assert.equal(log.sent.length, count);
+    assert.ok(!disabled(submit()));
+    if (command === 'groupRename') {
+      assert.equal(titleInput(page).value, '新名字');
+      await press(titleInput(page), 'Escape');
+      assert.equal(titleInput(page).value, '最新群名');
+    }
+  });
+}
 
 test('邀请、按公钥拉黑、退群的未决各按行锁、只写各自现状；别的操作不受牵连，结束等待后可显式再试', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
