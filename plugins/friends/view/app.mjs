@@ -198,6 +198,8 @@ function closeDialog(dialog = topDialog(), { refocus = true } = {}) {
   dialog.wrote = false;
   syncInert();
   dialog.onClose?.();
+  // 上层正常退出时，跳过已取消的网络抽屉，直接回焦到它的入口。连带收层时由外层调用收尾。
+  if (refocus && netView?.phase === 'canceled' && topDialog() === net.dialog) return closeDialog(net.dialog);
   syncDialogs();
   if (refocus && dialog.trigger) (focusable(dialog.trigger) ?? byFocusId(dialog.focusId) ?? byFocusId(dialog.fallbackFocus))?.focus?.();
   // 排着的添加好友、领红包、会话入口等这一轮关弹层（含被别的弹层顶掉）走完再看：添加好友先试，那时没有别的弹层开着领红包才弹。
@@ -1421,8 +1423,10 @@ const loadNet = view => exclusive(view.m, null, async () => {
   const { data, error } = await readNodes(view.m);
   if (netView !== view) return;
   if (data) Object.assign(view, { phase: 'ready', data });
-  else if (error?.code === 'canceled') closeDialog();
-  else if (error?.code === 'not_found') view.phase = 'notfound';
+  else if (error?.code === 'canceled') {
+    if (topDialog() === net.dialog) closeDialog(net.dialog);
+    else view.phase = 'canceled';
+  } else if (error?.code === 'not_found') view.phase = 'notfound';
   else Object.assign(view, { phase: 'error', error: error?.message ?? String(error) });
 });
 const deleteFromDrawer = (view, node) => exclusive(view.m, node, async () => {
@@ -1449,6 +1453,7 @@ function nodeGroup(view, title, dot, kind, nodes) {
 }
 function drawNet() {
   const view = netView, { m, phase, data } = view;
+  if (phase === 'canceled') return fill(net.dialog.body);
   syncDialogs();
   net.dialog.heading.textContent = multi ? `网络节点 · ${m.name}` : '网络节点';
   const reread = h('button', { class: 'btn quiet small', type: 'button', disabled: netBusy, onclick: () => loadNet(view) }, '重新读取');

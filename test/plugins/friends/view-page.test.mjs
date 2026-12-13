@@ -1276,6 +1276,7 @@ test('a read that fails: canceled quietly closes the drawer, not_found says wher
   const { page, log } = await openNetPage(t, { friendNodes: () => answers.shift()(), status: { a: { networkRemovals: [removal('41')] } } });
   const drawer = await openDrawer(page);
   assert.equal(drawer.hidden, true, 'canceled: closed, nothing said');
+  assert.deepEqual([document.activeElement.getAttribute('data-focus-id'), document.activeElement.isConnected], ['friends', true]);
   assert.ok(!page.text().includes('读不到') && !page.text().includes('canceled'));
   assert.ok(buttonIn(page, netBlock(page), '重试'), 'canceled does not mark the machine');
   await openDrawer(page);
@@ -1286,6 +1287,66 @@ test('a read that fails: canceled quietly closes the drawer, not_found says wher
   assert.ok(drawer.textContent.includes('没有残留节点'));
   assert.equal(log.nodes.length, 3);
 });
+
+for (const { scenario, initial, typed, closed, result } of [
+  { scenario: 'canceled after picking a friend on late initial locate', initial: true },
+  { scenario: 'canceled while typing an Agent label', typed: true },
+  { scenario: 'late cancellation after leaving the drawer', closed: true },
+  { scenario: 'normal response', result: '没有残留节点' },
+  { scenario: 'service failure', result: '控制服务器没有应答' },
+]) {
+  test(`network read under a session grant: ${scenario}`, async t => {
+    const read = deferred(), locate = deferred(), reads = [read.promise, netRead([])];
+    const args = { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', owner: 'a' } };
+    const { page, log } = await openNetPage(t, {
+      machines: [B], status: { b: { friends: [PERSON('n2')] } }, friendNodes: () => reads.shift(),
+      args: initial ? args : undefined, directory: { 'coda/machine@1': [{ id: 'a', spec: { name: 'A' } }], 'coda/thread@1': locate.promise },
+      share: { 'agents.targets': () => [{ id: AG, title: 'Claude' }] },
+    });
+    const drawer = await openDrawer(page), form = formOf(page);
+    assert.ok(drawer.textContent.includes('正在读取…') && form.hidden);
+    if (closed) headCloseOf(page, drawer).fire('click');
+    if (!initial) log.handlers.find(([type]) => type === 'context')[1]({ args });
+    locate.resolve([{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }]);
+    await flush();
+    pickIn(page, form, identityTitle(FRIEND)).fire('click');
+    await flush();
+    const chips = () => page.all(n => cls(n) === 'chip-line', form);
+    assert.ok(chips()[1].textContent.includes('A 上的会话'));
+    if (typed) {
+      buttonIn(page, chips()[1], '更换').fire('click');
+      tabIn(page, form, 'Agent').fire('click');
+      pickIn(page, form, 'Claude').fire('click');
+    }
+    const field = () => typed ? inputIn(page, form, '展示名') : buttonIn(page, chips()[0], '更换');
+    const label = field();
+    label.focus();
+    if (typed) type(label, '写文档');
+    if (result === '没有残留节点') read.resolve(netRead([]));
+    else read.reject(result ? netError('service_unavailable', result) : netError('canceled'));
+    await flush();
+    assert.deepEqual([form.hidden, form.inert, drawer.hidden, drawer.inert], [false, false, !!closed, true]);
+    assert.ok(chips()[0].textContent.includes(identityTitle(FRIEND)) && chips()[1].textContent.includes(typed ? 'Claude' : 'A 上的会话'));
+    assert.ok(document.activeElement === field() && document.activeElement.isConnected);
+    if (typed) {
+      assert.ok(field() === label && label.value === '写文档');
+      type(label, '继续编辑');
+      assert.equal(buttonIn(page, footOf(page, form), '借出').disabled, false);
+      form.fire('click');
+    } else page.dispatch('keydown', { key: 'Escape' });
+    await flush();
+    assert.deepEqual([form.hidden, drawer.hidden], [true, !result]);
+    if (result) {
+      assert.ok(!drawer.inert && drawer.textContent.includes(result));
+      headCloseOf(page, drawer).fire('click');
+    } else if (!closed) assert.ok(document.activeElement === netEntries(page)[0]);
+    assert.deepEqual(log.nodes.map(([op]) => op), ['friendNodes']);
+    assert.deepEqual(log.calls, []);
+    assert.deepEqual(sentOf(log, 'agents.grant'), []);
+    await openDrawer(page);
+    assert.ok(!drawer.hidden && !drawer.inert && drawer.textContent.includes('没有残留节点'));
+  });
+}
 
 test('without network credentials (not_found) the drawer says to remove elsewhere, and the pending rows lose their retry for that machine only', async t => {
   const { page, log } = await openNetPage(t, { machines: [A, B], friendNodes: ({ machine }) => { throw netError('not_found', machine === 'a' ? '没有凭据' : '另一个'); },
