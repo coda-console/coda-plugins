@@ -854,9 +854,9 @@ test('单条动作：测试连接、拉取型号发往这条来源的持有机�
 const original = entry(1, { name: '旧来源', configRevision: 3 });
 const rebuilt = entry(1, { name: '新来源', configRevision: 4, baseUrl: 'https://new.example.com/v1', baseUrlHost: 'new.example.com' });
 const connected = model => ({ ok: true, status: 200, latencyMs: 13, models: [model] });
-async function savedTests(t, published, replies = {}) {
-  const requests = [], entries = { 'owner-x': [original] };
-  const mac = node('x', 'Mac', { local: true, sources: published ? [original] : [] });
+async function savedTests(t, published, replies = {}, initial = original) {
+  const requests = [], entries = { 'owner-x': [initial] };
+  const mac = node('x', 'Mac', { local: true, sources: published ? [initial] : [] });
   const v = await openSources(t, [mac], { admin: { entries, replies: {
     'POST /sources/test': () => { const request = deferred(); requests.push(request); return request.promise; },
     ...replies,
@@ -906,6 +906,338 @@ for (const published of [false, true]) {
     v.tests(1);
   });
 }
+
+for (const [action, published, order] of [
+  ['set', true, '已完成'], ['set', false, '旧先回'], ['clear', true, '新先回'], ['delete', true, '新先回'],
+]) test(`同版凭据 · ${published ? '目录卡' : '未发布入口'} ${action} 500，${order}，核对和目录重发不恢复旧反馈`, async t => {
+  const removing = action === 'delete', models = removing || action === 'clear';
+  const snapshot = { ...original, lastError: 'HTTP 503' }, pull = deferred();
+  let stored = original;
+  const v = await savedTests(t, published, {
+    'GET /sources': () => ({ sources: [stored] }),
+    'POST /sources/models': () => pull.promise,
+    [removing ? 'POST /sources/delete' : 'POST /sources']: () => [500, { error: { message: '配置写入失败' } }],
+  });
+  if (published) await v.publish(snapshot);
+  await v.press(published ? '编辑' : '编辑这条来源');
+  await v.type(v.labelled('名称')[0], '手填名称');
+  await v.press(models ? '拉取型号' : '测试连接');
+  assert.deepEqual(v.admin.last().body, { id: 's1' });
+  const old = async () => {
+    if (removing) pull.reject(new Error('旧错误'));
+    else if (models) pull.resolve({ ids: ['旧型号'] });
+    else v.requests[0].resolve(connected('旧型号'));
+    await flush();
+  };
+  if (order === '已完成') { await old(); assert.match(v.row(), /旧型号/); }
+  if (removing) {
+    await v.press('删除');
+    await v.press('删除这条来源');
+    assert.deepEqual(v.admin.last().body, { target: { id: 's1', expectedRevision: 3 } });
+  } else {
+    if (action === 'set') await v.type(v.labelled('API Key')[0], SECRET);
+    else await v.tick(v.box('清除已配置的 Key')[0], true);
+    await v.press('保存');
+    const { id, expectedRevision, apiKeyAction, apiKey } = v.admin.last().body;
+    assert.deepEqual([id, expectedRevision, apiKeyAction, apiKey !== undefined], ['s1', 3, action, action === 'set']);
+    assert.equal(v.labelled('API Key')[0].value, '');
+  }
+  assert.doesNotMatch(v.row(), /旧型号|HTTP 503|测试中…|拉取中…/);
+  if (models) stored = { ...original, keySet: false };
+  await v.press(removing ? '核对删除结果' : '核对保存结果');
+  assert.deepEqual([v.admin.last().method, v.admin.last().owner], ['GET', 'owner-x']);
+  assert.match(v.text(), removing ? /删除未完成/ : /这次保存仍未决/);
+  await v.publish(null);
+  assert.equal(v.buttons('测试连接')[0].attrs.disabled, undefined);
+  await v.press('测试连接');
+  if (order === '旧先回') {
+    await old();
+    assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+  }
+  v.requests.at(-1).resolve(models ? { ok: false, latencyMs: 1, error: '当前缺 Key' } : connected('当前型号'));
+  await flush();
+  if (order === '新先回') await old();
+  await v.publish(snapshot);
+  assert.match(v.row(), models ? /未配 Key.*当前缺 Key/ : /当前型号/);
+  assert.doesNotMatch(v.row(), /旧型号|旧错误|HTTP 503/);
+  assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+  assert.equal(v.labelled('名称')[0].attrs.value, '手填名称');
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body.id]), [
+    ['owner-x', models ? '/sources/models' : '/sources/test', 's1'],
+    ['owner-x', removing ? '/sources/delete' : '/sources', removing ? undefined : 's1'],
+    ['owner-x', '/sources/test', 's1'],
+  ]);
+  v.tests(models ? 1 : 2);
+});
+
+for (const order of ['已完成', '旧先回', '新先回', '删除未决']) test(`同版凭据 · 表单拉取${order}，保留已回填或手填的型号`, async t => {
+  const pull = deferred();
+  const v = await savedTests(t, true, {
+    'POST /sources/models': () => pull.promise,
+    'POST /sources/delete': () => [500, { error: { message: '配置写入失败' } }],
+  });
+  await v.publish({ ...original, lastError: 'HTTP 503' });
+  await v.press('编辑');
+  await v.type(v.labelled('型号列表')[0], '手填型号');
+  await v.press('拉取并回填型号');
+  const finish = async () => { pull.resolve({ ids: ['原型号'] }); await flush(); };
+  if (order === '已完成') { await finish(); assert.match(v.text(), /已回填 1 个型号/); }
+  if (order === '删除未决') {
+    await v.press('删除');
+    await v.press('删除这条来源');
+    await finish();
+    assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+    assert.equal(v.admin.posts().length, 2);
+  } else {
+    await v.list({ ...original, keySet: false });
+    assert.match(v.row(), /未配 Key/);
+    assert.doesNotMatch(v.text(), /API Key 已配置|已配 Key|HTTP 503|已回填|拉取中…/);
+    assert.match(v.labelled('API Key')[0].attrs.placeholder, /未配置/);
+    assert.equal(v.buttons('测试当前配置')[0].attrs.disabled, undefined);
+    await v.press('测试当前配置');
+    if (order === '旧先回') {
+      await finish();
+      assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+      assert.match(v.text(), /测试中…/);
+    }
+    v.requests[0].resolve({ ok: false, error: '当前缺 Key', latencyMs: 1 }); await flush();
+    if (order === '新先回') await finish();
+    assert.match(v.text(), /连接失败.*当前缺 Key/);
+    assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
+    assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), [
+      ['owner-x', '/sources/models', { id: 's1' }], ['owner-x', '/sources/test', { id: 's1' }],
+    ]);
+  }
+  assert.doesNotMatch(v.text(), /已回填|拉取中…/);
+  assert.equal(v.labelled('型号列表')[0].textContent, order === '已完成' ? '原型号' : '手填型号');
+});
+
+for (const mode of ['keep 500', 'set 400', '删除 409', '新建 500']) test(`同版凭据 · ${mode} 保留已有连接反馈`, async t => {
+  const v = await savedTests(t, true, {
+    'POST /sources': () => [mode === 'set 400' ? 400 : 500, { error: { message: '保存失败' } }],
+    'POST /sources/delete': () => [409, { error: { message: '版本冲突' } }],
+  });
+  await v.press('测试连接');
+  if (mode === '删除 409') {
+    await v.press('删除');
+    await v.press('删除这条来源');
+  } else {
+    const create = mode === '新建 500';
+    await v.press(create ? '新建 Source' : '编辑');
+    if (create) {
+      await v.type(v.labelled('标识 id')[0], 'fresh');
+      await v.type(v.labelled('名称')[0], '另一个来源');
+      await v.type(v.labelled('接口地址 baseUrl')[0], original.baseUrl);
+    }
+    if (mode !== 'keep 500') await v.type(v.labelled('API Key')[0], SECRET);
+    await v.press(create ? '新建来源' : '保存');
+  }
+  assert.equal(v.admin.posts().length, 2);
+  v.requests[0].resolve(connected('仍有效')); await flush();
+  assert.match(v.row(), /连接成功.*仍有效/);
+});
+
+test('同版凭据 · 原机先移除再设置 Key，已显示的缺 Key 错误失效，手动重测仍按原版本保存', async t => {
+  const v = await savedTests(t, true, { 'POST /sources': () => [400, { error: { message: '拒绝保存' } }] });
+  await v.press('编辑');
+  await v.list({ ...original, keySet: false });
+  await v.press('测试当前配置');
+  v.requests[0].reject(new Error('缺 Key')); await flush();
+  assert.match(v.text(), /测试失败：缺 Key/);
+  await v.list(original);
+  assert.doesNotMatch(v.text(), /缺 Key/);
+  assert.match(v.text(), /API Key 已配置/);
+  await v.press('测试当前配置');
+  v.requests[1].resolve(connected('重测型号')); await flush();
+  assert.match(v.text(), /连接成功.*重测型号/);
+  v.tests(2);
+  await v.press('保存');
+  const { owner, body } = v.admin.last();
+  assert.deepEqual([owner, body.id, body.expectedRevision, body.apiKeyAction], ['owner-x', 's1', 3, 'keep']);
+  assert.equal(v.admin.posts().length, 3);
+});
+
+test('同版凭据 · 重新读取只清原机目标的旧错误，不影响同机其他来源和他机同 ID', async t => {
+  let stored = original;
+  const v = await savedTests(t, true, { 'GET /sources': () => ({ sources: [stored, entry(2)] }) });
+  v.nodes[0].sources = [original, src(2), src(1, { ...rig, configRevision: 3, name: '另一台' })];
+  await v.press('刷新');
+  for (const name of ['旧来源', '来源2', '另一台']) await v.click(inCard(v, cardOf(v, name), '测试连接')[0]);
+  v.requests[0].reject(new Error('旧错误'));
+  v.requests[1].resolve(connected('同机型号')); await flush();
+  assert.match(cardOf(v, '旧来源').textContent, /旧错误/);
+  stored = { ...original, keySet: false };
+  await v.press('重新读取');
+  v.requests[2].resolve(connected('异机型号')); await flush();
+  assert.doesNotMatch(v.text(), /旧错误/);
+  assert.match(cardOf(v, '来源2').textContent, /同机型号/);
+  assert.match(cardOf(v, '另一台').textContent, /异机型号/);
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.body]), [
+    ['owner-x', { id: 's1' }], ['owner-x', { id: 's2' }], ['owner-y', { id: 's1' }],
+  ]);
+});
+
+for (const mode of ['临时 Key', '免鉴权', '本地校验']) test(`同版凭据 · 重新读取保留${mode}的输入与反馈`, async t => {
+  const v = await savedTests(t, true);
+  await v.press('编辑');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://draft.example.com');
+  const key = v.labelled('API Key')[0];
+  if (mode === '临时 Key') {
+    key.value = SECRET;
+    await v.type(key, SECRET);
+  } else if (mode === '免鉴权') await v.pick(v.labelled('鉴权方式')[0], 'none');
+  await v.press('测试当前配置');
+  if (mode === '临时 Key') { v.requests[0].resolve(connected('草稿型号')); await flush(); }
+  await v.list({ ...original, keySet: false });
+  if (mode === '本地校验') {
+    assert.match(v.text(), /修改连接配置后测试请先保存/);
+    assert.equal(v.admin.posts().length, 0);
+    return;
+  }
+  if (mode === '免鉴权') { v.requests[0].resolve(connected('草稿型号')); await flush(); }
+  assert.match(v.text(), /连接成功.*草稿型号/);
+  assert.equal(v.admin.posts().length, 1);
+  const [{ owner, path, body }] = v.admin.posts();
+  assert.deepEqual([owner, path, body.source.baseUrl, Object.hasOwn(body, 'apiKey')],
+    ['owner-x', '/sources/test', 'https://draft.example.com', mode === '临时 Key']);
+  if (mode === '临时 Key') assert.ok(key.value && key === v.labelled('API Key')[0]);
+});
+
+for (const first of ['目录', '原机']) for (const added of [true, false]) test(`同版两路 · ${first}先${added ? '设置' : '移除'} Key，回显和追平保留新测试`, async t => {
+  const before = { ...original, keySet: !added, ready: !added };
+  const after = { ...original, keySet: added, ready: added };
+  const v = await savedTests(t, true, {}, before);
+  await v.press('编辑');
+  await v.press('测试连接');
+  await v.press('测试当前配置');
+  for (const request of v.requests) request.resolve(connected('旧型号'));
+  await flush();
+  assert.match(v.row(), /旧型号/);
+  assert.match(v.classes('card form')[0].textContent, /旧型号/);
+  const directory = first === '目录';
+  if (directory) await v.publish(after);
+  else await v.list(after);
+  const labels = () => {
+    assert.match(v.row(), added ? /已启用就绪已配 Key/ : /未就绪未配 Key/);
+    assert.match(v.classes('card form')[0].textContent, added ? /API Key 已配置/ : /API Key 未配置/);
+    assert.match(v.labelled('API Key')[0].attrs.placeholder, added ? /^已配置/ : /^未配置/);
+  };
+  labels();
+  assert.doesNotMatch(v.row(), /旧型号/);
+  // 打开时没有 Key 的表单使用独立的临时配置，原机凭据变化不清它的结果。
+  if (added) assert.match(v.classes('card form')[0].textContent, /旧型号/);
+  else assert.doesNotMatch(v.text(), /旧型号/);
+  assert.equal(v.buttons('测试连接')[0].attrs.disabled, undefined);
+  await v.press('测试连接');
+  await v.publish(null);
+  await v.publish(directory ? after : before);
+  labels();
+  assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+  assert.equal(v.admin.calls.filter(c => c.method === 'GET').length, directory ? 2 : 3);
+  v.requests[2].resolve(added ? connected('当前型号') : { ok: false, error: '缺少 API Key', latencyMs: 0 });
+  await flush();
+  if (directory) await v.list(after);
+  else await v.publish(after);
+  labels();
+  assert.match(v.row(), added ? /当前型号/ : /连接失败.*缺少 API Key/);
+  assert.deepEqual(v.admin.calls.filter(c => c.method === 'GET').map(c => c.owner), Array(3).fill('owner-x'));
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body.id, c.body.source?.id]), [
+    ['owner-x', '/sources/test', 's1', undefined],
+    ['owner-x', '/sources/test', added ? undefined : 's1', added ? 's1' : undefined],
+    ['owner-x', '/sources/test', 's1', undefined],
+  ]);
+});
+
+for (const order of ['已完成', '旧先回', '新先回']) test(`同版两路 · 目录先移除 Key，卡片旧测试和表单拉取${order}`, async t => {
+  const pull = deferred(), after = { ...original, keySet: false, ready: false };
+  const v = await savedTests(t, true, { 'POST /sources/models': () => pull.promise });
+  await v.press('编辑');
+  await v.type(v.labelled('型号列表')[0], '手填型号');
+  await v.press('测试连接');
+  await v.press('拉取并回填型号');
+  const finishOld = async () => {
+    v.requests[0].resolve(connected('旧测试'));
+    pull.resolve({ ids: ['旧回填'] }); await flush();
+  };
+  if (order === '已完成') {
+    await finishOld();
+    assert.match(v.text(), /旧测试.*已回填 1 个型号/);
+  }
+  await v.publish(after);
+  assert.doesNotMatch(v.text(), /旧测试|已回填|拉取中…|测试中…/);
+  for (const label of ['测试连接', '测试当前配置']) {
+    assert.equal(v.buttons(label)[0].attrs.disabled, undefined);
+    await v.press(label);
+  }
+  if (order === '旧先回') {
+    await finishOld();
+    assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+    assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+    assert.match(v.classes('card form')[0].textContent, /测试中…/);
+  }
+  assert.equal(v.admin.calls.filter(c => c.method === 'GET').length, 2);
+  await v.list(after);
+  for (const request of v.requests.slice(1)) request.resolve({ ok: false, error: '当前缺 Key', latencyMs: 0 });
+  await flush();
+  if (order === '新先回') await finishOld();
+  assert.match(v.row(), /当前缺 Key/);
+  assert.match(v.classes('card form')[0].textContent, /当前缺 Key/);
+  assert.equal(v.labelled('型号列表')[0].textContent, order === '已完成' ? '旧回填' : '手填型号');
+  assert.doesNotMatch(v.text(), /旧测试|已回填/);
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]),
+    ['test', 'models', 'test', 'test'].map(kind => ['owner-x', '/sources/' + kind, { id: 's1' }]));
+});
+
+test('同版两路 · 目录翻转前发出的原机旧列表晚回，不撤销新状态或重测', async t => {
+  const delayed = deferred(), after = { ...original, keySet: false, ready: false };
+  let reply = { sources: [original] };
+  const v = await savedTests(t, true, { 'GET /sources': () => reply });
+  await v.press('编辑');
+  reply = delayed.promise;
+  await v.press('重新读取');
+  await v.publish(after);
+  await v.press('测试当前配置');
+  delayed.resolve({ sources: [original] }); await flush();
+  assert.match(v.row(), /未就绪未配 Key/);
+  assert.match(v.classes('card form')[0].textContent, /API Key 未配置.*测试中…/);
+  assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+  v.requests[0].resolve({ ok: false, error: '缺少 API Key', latencyMs: 0 }); await flush();
+  reply = { sources: [after] };
+  await v.press('重新读取');
+  assert.match(v.text(), /连接失败.*缺少 API Key/);
+  assert.equal(v.admin.calls.filter(c => c.method === 'GET').length, 4);
+  v.tests(1);
+});
+
+test('同版两路 · 首次原机读取与目录不符，重画不作判定，重读原机后再显示状态', async t => {
+  const other = { ...original, keySet: false, ready: false };
+  const v = await savedTests(t, true, { 'GET /sources': () => ({ sources: [other] }) });
+  await v.publish(original);
+  assert.match(v.row(), /Key 状态待核对/);
+  assert.doesNotMatch(v.row(), /就绪|已配 Key|未配 Key/);
+  await v.press('重新读取');
+  assert.match(v.row(), /未就绪未配 Key/);
+  assert.deepEqual(v.admin.calls.map(c => [c.method, c.owner]), [['GET', 'owner-x'], ['GET', 'owner-x']]);
+});
+
+test('同版两路 · 未发布入口首次见到相反目录值，标明待核对，同值重画不取消在途测试', async t => {
+  const v = await savedTests(t, false);
+  await v.press('编辑这条来源');
+  await v.press('测试连接');
+  const other = { ...original, keySet: false, ready: false };
+  await v.publish(other);
+  await v.publish(null);
+  await v.publish(other);
+  assert.match(v.row(), /Key 状态待核对/);
+  assert.doesNotMatch(v.row(), /就绪|已配 Key|未配 Key/);
+  assert.match(v.classes('card form')[0].textContent, /API Key 待核对/);
+  assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+  await v.list(original);
+  v.requests[0].resolve(connected('有效型号')); await flush();
+  assert.match(v.row(), /已启用就绪已配 Key.*有效型号/);
+  assert.match(v.classes('card form')[0].textContent, /API Key 已配置/);
+  v.tests(1);
+});
 
 for (const change of ['原机换版', '原机确认缺项', '条件删除成功']) test(`来源卡目录错误 · ${change}后旧卡停用且不再显示旧错误`, async t => {
   const other = src(2, { lastError: 'HTTP 504' });
