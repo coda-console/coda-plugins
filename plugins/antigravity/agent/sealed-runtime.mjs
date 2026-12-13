@@ -155,6 +155,8 @@ export async function* sealedMessages(run, maxBytes, refusal) {
   try {
     for await (const value of readFrames(Readable.toWeb(run.child.stdout), { maxBytes })) {
       if (value?.jsonrpc !== '2.0') continue;
+      if (run.workspaceMode === 'off' && value.method === 'session/update'
+        && value.params?.update?.sessionUpdate === 'available_commands_update') continue;
       for (const late of run.flush.splice(0)) yield late;
       const screened = run.turns.screen(value);
       for (const held of screened.before) yield held;
@@ -171,10 +173,18 @@ export async function* sealedMessages(run, maxBytes, refusal) {
   }
 }
 
+// agy resolves skills within each block, including after whitespace in rejoin context,
+// then concatenates adjacent text verbatim. Split after the last slash of each run so no block starts with a command.
+function literalBlocks(block) {
+  if (block.type !== 'text' || typeof block.text !== 'string') return [block];
+  return block.text.split(/(?<=(?:^|\s)\/+)(?=[^\s/])/u).map(text => ({ ...block, text }));
+}
+
 export async function sendPrompt(run, id, sessionId, prompt) {
   run.signal.throwIfAborted();
   if (id !== undefined) run.flush.push(...run.turns.begin(id, sessionId));
   try {
+    if (run.workspaceMode === 'off') prompt = prompt.flatMap(literalBlocks);
     await sendFrame(run.child.stdin, { ...rpc, id, method: 'session/prompt', params: { sessionId, prompt } });
   } catch (error) {
     run.turns.abandon(id);

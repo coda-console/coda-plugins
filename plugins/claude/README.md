@@ -16,6 +16,8 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 ## 封装会话（`CODA_AGENT_POLICY=packaged`）
 
+1.26.5 起，封装会话和明确未提供 `workspace` 的隔离会话在 SDK 禁用斜杠命令的同时，也不再向宿主发布原生命令表。首投和冷恢复均按普通文本处理斜杠开头的输入，保留同行图片。带 `workspace` 的借用会话保持原行为。
+
 宿主设 `CODA_AGENT_POLICY=packaged` 启动入口时（`"packaged": true`），会话是封装会话：Agent 的工具只有宿主在 `session/new`、`session/load` 的 `mcpServers` 里交来的 stdio 服务（如 `coda`）。该变量未设是普通会话，设了而不是 `packaged`（含空字符串）一律拒绝：`entry.mjs` 往 stderr 写原因并以退出码 1 结束，`ClaudeSession` 抛错。封装与好友借用（`CODA_CLAUDE_FRIEND_MCP`、隔离入口）互斥，同时出现同样拒绝。校验在 `agent/policy.mjs`。
 
 四条封装承诺靠这些开关兑现：

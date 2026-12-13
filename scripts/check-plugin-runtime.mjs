@@ -7,7 +7,7 @@ import { formatReport, report } from './lib/plugin-runtime/report.mjs';
 
 const USAGE = `用法：node scripts/check-plugin-runtime.mjs [目录] [--module] [--resources] [--agent] [--live] [--sealed]
       [--agent-id <ID>] [--prompt <文字>] [--json]
-  目录缺省为当前目录，至少选择一个试跑选项。
+  目录缺省为当前目录；在本仓根目录单独运行 --sealed 时检查三家封装插件。
   --live 含 --agent，会发送实际提示词，与 --sealed 互斥。
   -h, --help  显示用法
 退出码：0 通过，1 失败或未验证，2 用法错误`;
@@ -30,11 +30,22 @@ function argumentsOf(args) {
     throw new Error('--agent-id 须为合法的 Agent ID，且与 --agent、--live 或 --sealed 同用');
   }
   if (prompt !== undefined && (!prompt.trim() || !values.live)) throw new Error('--prompt 须为非空文字，且与 --live 同用');
-  return { ...values, dir: resolve(positionals[0] ?? '.'), agentId, prompt: prompt ?? '请只回复 ok，不要使用工具。' };
+  const dir = resolve(positionals[0] ?? '.');
+  const suite = !positionals.length && dir === resolve(import.meta.dirname, '..') && !agentId
+    && values.sealed && FLAGS.filter(flag => values[flag]).length === 1;
+  return { ...values, dir, suite, agentId, prompt: prompt ?? '请只回复 ok，不要使用工具。' };
 }
 
 async function run(options) {
   const { dir } = options, out = report(dir);
+  if (options.suite) {
+    for (const name of ['codex', 'claude', 'antigravity']) {
+      const result = await run({ ...options, suite: false, dir: join(dir, 'plugins', name) });
+      for (const { level, subject, status, rule, message } of result.results)
+        out.scope(level, subject || name)[status](rule, message);
+    }
+    return out.finish('coda-plugins');
+  }
   let context, pluginId = null;
   try {
     const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));

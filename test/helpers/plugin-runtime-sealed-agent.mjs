@@ -154,6 +154,8 @@ async function modelRequest(prompt, result) {
 
 async function turn({ prompt }) {
   assert.ok(selected && mode === 'full');
+  if (scenario === 'slash' && recovering && prompt[0].text.startsWith('/plan '))
+    prompt.push({ type: 'text', text: 'Expanded skill instructions' });
   const call = await modelRequest(prompt);
   if (!call) return;
   const name = toolName(call.name), registered = toolMap.get(name);

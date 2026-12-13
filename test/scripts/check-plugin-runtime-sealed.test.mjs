@@ -54,6 +54,10 @@ function bothPassed(data, id) {
       if (level === 'sealed-model') assert.equal(results.filter(result => result.rule === 'sealed.image.result').length, 2);
     }
   }
+  const slash = data.results.filter(item => item.rule === 'sealed.slash');
+  assert.ok(slash.every(item => item.subject.startsWith(`${id} (packaged`) || item.subject === `${id} (isolated business)`));
+  for (const prefix of ['新会话 /plan', '新会话 多行 /plan 与 /Users/foo', '冷恢复 /plan'])
+    assert.ok(slash.some(item => item.message.startsWith(prefix)), prefix);
   // The named service that stays down is a clean room of its own, with its network and cleanup audited like the others.
   for (const rule of ['sealed.mcp.readiness', 'sealed.mcp.access', 'sealed.network', 'sealed.cleanup'])
     assert.ok(passed(data, `${id} (isolated outage)`, 'sealed-boundary', rule), `isolated outage missing ${rule}`);
@@ -75,6 +79,13 @@ test('sealed fake peer passes packaged Responses and isolated Messages, with cle
     for (const path of paths) assert.equal(existsSync(path), false, path);
     assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' });
   }
+});
+
+test('sealed rejects extra skill instructions alongside the original prompt on cold load', async t => {
+  const data = await check(plugin(t, 'slash'), { code: 1 });
+  const failed = data.results.filter(item => item.status === 'fail');
+  assert.deepEqual(failed.map(item => [item.subject, item.rule]), [['fixture (packaged)', 'sealed.slash']]);
+  assert.match(failed[0].message, /冷恢复 \/plan/);
 });
 
 for (const [scenario, rule, matches] of [
@@ -206,5 +217,7 @@ test(`real ${plugin} packaged and isolated entries pass sealed without login or 
     for (const rule of ['sealed.image.prompt', 'sealed.image.result', 'sealed.reload', 'sealed.tool.result'])
       assert.ok(passed(data, subject, 'sealed-model', rule), subject + ' missing ' + rule);
     assert.ok(passed(data, subject, 'sealed-boundary', 'sealed.revocation'));
+    for (const prefix of ['新会话 多行 /plan 与 /Users/foo', '冷恢复 /grill-me', '冷恢复 /Users/foo'])
+      assert.ok(data.results.some(item => item.subject === subject && item.rule === 'sealed.slash' && item.message.startsWith(prefix)), prefix);
   }
 });
