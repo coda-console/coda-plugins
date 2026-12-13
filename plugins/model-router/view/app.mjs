@@ -239,23 +239,35 @@ async function verify(keep) {
     result = await coda.query(ref(target), 'status', {}, { timeout: TIMEOUTS.status });
     if (result.version !== null) problem = validateVersion(result.version);
   } catch (error) { problem = message(error); }
-  mine.checking = false;
   if (pending !== mine) return;
   if (problem != null) {
+    mine.checking = false;
     saveNote = { kind: 'error', text: `核对失败：${target.name}（${problem}），保存结果仍未知；草稿留着，可以再核对` };
     drawFoot();
     return;
   }
   const { version } = result;
-  if (!keep && compare(version, mine.reconnected) < 0) {
-    saveNote = { kind: 'error', text: `核对回复已过时：重连 ${target.name} 时已读到更新的${fullText(mine.reconnected, version)}，这次保存的结果仍未确认；草稿留着，可以再核对` };
-    drawFoot();
-    return;
-  }
   const list = nodes(), node = list.find(item => item.id === target.id);
   const current = node?.owner === target.owner && !(dropped.get(target.id) > sentAt);
   const label = version ? versionText(version) : '空策略';
   const lower = compare(version, mine.floor) < 0;
+  const atBase = compare(version, mine.base) === 0;
+  // 原节点仍是提交基线且没有回退时放回候选。若需重连，等它读完再判断本次核对回复是否过时。
+  let render = drawFoot;
+  if (!keep && current && atBase && !lower) {
+    failed.delete(target.id);
+    if (!anchorNode()) {
+      await refresh();
+      if (pending !== mine) return;
+      render = drawAll;
+    }
+  }
+  mine.checking = false;
+  if (!keep && compare(version, mine.reconnected) < 0) {
+    saveNote = { kind: 'error', text: `核对回复已过时：重连 ${target.name} 时已读到更新的${fullText(mine.reconnected, version)}，这次保存的结果仍未确认；草稿留着，可以再核对` };
+    render();
+    return;
+  }
   // 只有原节点的回答能参与旧保存的核对。其他锚点只用于确认用户选择的新基线。
   if (!alternate) {
     if (!lower) mine.floor = version;
@@ -289,17 +301,9 @@ async function verify(keep) {
   if (lower) {
     const above = compare(mine.floor, mine.base) === 0 ? '这次保存提交时基于的' : '之前核对到的';
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 现在是${version ? fullText(version, mine.floor) : '空策略'}，比${above}${fullText(mine.floor, version)}旧（版本回退，可能节点重启），这次保存的结果仍未确认；草稿留着，可以再核对${mine.reloadable ? '，或放弃修改并重新加载' : ''}`, reload: mine.reloadable };
-  } else if (compare(version, mine.base) === 0) {
+  } else if (atBase) {
     pending = null;
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 仍是保存前的版本，这次保存没有生效；草稿留着，可以再保存` };
-    // 原节点答上了：它仍在目录里、这次请求发出后没被删过，就放回候选（只它一台，别的节点的失败记录不动）；没有锚点时照常选一次锚点，连接状态与提示跟着更新。
-    if (current) {
-      failed.delete(mine.node.id);
-      if (!anchorNode()) {
-        drawFoot(); await refresh(); drawAll();
-        return;
-      }
-    }
   } else if (!snapshot) {
     saveNote = { kind: 'error', text: `核对：${mine.node.name} 已是${label}，这一版还没同步到本页，稍后再核对` };
   } else if (compare(version, mine.base) > 0 && version.editor.toLowerCase() === mine.node.owner.toLowerCase() && sameGroups(snapshot.groups, mine.groups)) {
@@ -309,7 +313,7 @@ async function verify(keep) {
     mine.reloadable = true;
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 已是${label}，不是这次提交写下的那一版（可能被别处更新或已被取代），确认不了这次保存；草稿留着，没有覆盖。可以再核对，或放弃修改并重新加载最新的策略再改`, reload: true };
   }
-  drawFoot();
+  render();
 }
 
 // 放弃修改：草稿恢复到当前基线，base 不变；写入中、结果待核对时不可用。
