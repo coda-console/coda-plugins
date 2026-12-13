@@ -6,7 +6,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { basename, dirname, isAbsolute } from 'node:path';
 import { POLICY } from './policy.mjs';
-import { normalizeApiKey, normalizeSource } from './protocols.mjs';
+import { normalizeApiKey, normalizeSource, publicConfig } from './protocols.mjs';
 import { MAX_BODY } from './source-admin.mjs';
 import { projectSourceSummary } from './source-service.mjs';
 
@@ -78,13 +78,12 @@ function summaryOf(saved, holder) {
 
 const isStrings = value => Array.isArray(value) && value.every(item => typeof item === 'string');
 const isRevision = value => Number.isSafeInteger(value) && value >= 1;
-const CONFIG_FIELDS = ['id', 'name', 'protocol', 'baseUrl', 'authMode', 'authHeader', 'models', 'headers', 'extraBody', 'capabilities', 'enabled'];
 // 远端回的完整非密配置：id 与请求的一致、持久化配置的必填字段齐全且类型对、配置合规、有 keySet 与 configRevision；按白名单重新投影（与本机的条目同形），不合规是 null。
 function fullEntry(value, id) {
   if (!isObject(value) || value.id !== id || typeof value.keySet !== 'boolean' || !isRevision(value.configRevision) || !(value.recordId === null || typeof value.recordId === 'string')) return null;
   if (['name', 'protocol', 'baseUrl', 'authMode'].some(key => typeof value[key] !== 'string') || !isStrings(value.models) || !isStrings(value.capabilities)
     || !isObject(value.headers) || !isObject(value.extraBody) || typeof value.enabled !== 'boolean' || (value.authMode === 'header' && typeof value.authHeader !== 'string')) return null;   // 缺的字段不让 normalizeSource 补默认值
-  const { source, problem } = normalizeSource(Object.fromEntries(CONFIG_FIELDS.filter(key => value[key] !== undefined).map(key => [key, value[key]])));
+  const { source, problem } = normalizeSource(publicConfig(value));
   if (problem) return null;
   return { recordId: value.recordId, ...source, keySet: value.keySet, configRevision: value.configRevision, ...(Number.isSafeInteger(value.updatedAt) ? { updatedAt: value.updatedAt } : {}) };
 }
