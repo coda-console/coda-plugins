@@ -1237,10 +1237,11 @@ function drawDetail() {
 // 领红包：客户端识别到分享码后带 { claimPacket: { requestId, code, source } } 打开好友页。确认前只验签预览、不写任何东西。
 let claim = null, previewSeq = 0;
 const claimQueue = [];
-// 关闭时未确认领到就回 cancelled，不撤销发放方的领取。只有用户主动收起待核对的拒收提示，才把重试入口移到好友页。
+// 关闭时未确认领到就回 cancelled，不撤销发放方的领取。只有用户主动收起拒收提示，才把重试入口移到好友页。
 const claimDialog = makeDialog({ title: '领红包', close: '关闭', foot: true, busy: () => claim?.phase === 'busy',
   cancel() {
-    const moveReceipt = claim?.root && claim.outcome === 'cancelled' && receiptFailed(claim) && typeof coda.completePacketClaim === 'function';
+    // 补送在途时也能收起失败提示，首次发送还没答复时则没有提示可收。
+    const moveReceipt = claim.syncError != null;
     if (closeDialog(claimDialog) && moveReceipt) {
       claim.receiptOnPage = true;
       fill(claimDialog.body);
@@ -1267,21 +1268,20 @@ const lockedRoot = preview => claimLocks.get(lockKey(preview))?.root ?? null;
 // 结果（outcome）定下就不再改；completed 只在客户端收下回执之后才置上。
 const receiptFailed = c => c.outcome && !c.syncing && !c.completed;
 function finishClaim(c, outcome) {
-  if (!c || c.completed || c.syncing) return;
-  // 结果待核对时，关闭弹回的提示不补送回执，只有点「重试」才补送。
-  if (c.outcome === 'cancelled' && c.root) return;
-  c.outcome ??= outcome;
+  if (c.outcome) return;
+  c.outcome = outcome;
   sendReceipt(c);
 }
 // 送回执：没送到的留着 requestId 与结果、提示失败给「重试」，重试只重送这一个回执，不再领。送到了才换下一张。
 async function sendReceipt(c) {
-  Object.assign(c, { syncing: true, syncError: null });
+  c.syncing = true;
   if (c.receiptOnPage) draw();
   try {
     // 客户端没有这个接口也是没送到：同样留着重试，不当已完成。
     if (typeof coda.completePacketClaim !== 'function') throw new Error('这个客户端收不了领取结果，请升级客户端');
     await coda.completePacketClaim({ requestId: c.requestId, outcome: c.outcome });
     c.completed = true;
+    c.syncError = null;
   } catch (e) { c.syncError = String(e?.message ?? e ?? '').trim() || '回执发送失败'; }
   c.syncing = false;
   if (c.receiptOnPage) return draw();
@@ -1295,6 +1295,7 @@ async function sendReceipt(c) {
 function requestClaim(args) {
   const one = args?.claimPacket;
   if (typeof one?.requestId !== 'string' || typeof one.code !== 'string') return;
+  if (claim?.requestId === one.requestId || claimQueue.some(c => c.requestId === one.requestId)) return;
   claimQueue.push(one);
   flushClaim();
 }
@@ -1366,12 +1367,12 @@ async function confirmClaim(c, seq) {
   if (claim === c) drawClaim();
 }
 function receiptRetry(c) {
-  if (c.receiptOnPage && c.syncing) return h('p', { class: 'hint', role: 'status' }, '红包领取结果待核对，正在补送客户端回执…');
+  const result = c.outcome === 'claimed' ? '已领到' : c.root ? '红包领取结果待核对' : '已取消领取';
+  if (c.receiptOnPage && c.syncing) return h('p', { class: 'hint', role: 'status' }, `${result}，正在补送客户端回执…`);
   if (!receiptFailed(c)) return null;
-  const message = c.outcome === 'cancelled' && c.root
-    ? `红包领取结果待核对，仍不确定是否领到。尚未通知客户端：${c.syncError}。「重试」只补送客户端回执，不会再次领取。`
-    : `${c.outcome === 'claimed' ? '已领到' : '已取消领取'}，但没能告诉客户端：${c.syncError}`;
-  return h('div', { class: 'stack' }, h('p', { class: 'error', role: 'alert' }, message),
+  const message = c.outcome === 'cancelled' && c.root ? '仍不确定是否领到。尚未通知客户端' : '但没能告诉客户端';
+  return h('div', { class: 'stack' }, h('p', { class: 'error', role: 'alert' },
+    `${result}，${message}：${c.syncError}。「重试」只补送客户端回执，不会再次领取。`),
     h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', 'data-focus-id': c.receiptOnPage ? 'receipt-retry' : null,
       onclick: () => { if (receiptFailed(c)) sendReceipt(c); } }, '重试')));
 }

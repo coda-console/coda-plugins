@@ -230,6 +230,124 @@ test('a receipt the client fails to take is not marked done: retry resends only 
   assert.ok(dialog.textContent.includes('第二个红包'));
 });
 
+for (const [action, outcome, result, wrong] of [
+  ['cancel', 'cancelled', /已取消领取/, /已领到|待核对/],
+  ['claim', 'claimed', /已领到/, /已取消领取|没有领到|领取失败|待核对/],
+  ['unresolved', 'cancelled', /领取结果待核对/, /已取消领取|已领到|没有领到/],
+]) {
+  for (const [exit, dismiss, error] of [
+    ['header', (page, dialog) => headClose(page, dialog).click(), ''],
+    ['footer', (page, dialog) => buttonIn(page, footActions(page, dialog), '关闭').click(), '拒收'],
+    ['Escape', page => page.dispatch('keydown', { key: 'Escape' }), '拒收'],
+    ['backdrop', (_, dialog) => dialog.click(), ''],
+  ]) {
+    test(`refused receipt: ${action} dismissed by ${exit} waits for explicit retry before the next packet`, async t => {
+      const receipts = [deferred(), deferred(), deferred()];
+      const { page, log } = await open(t, {
+        args: { claimPacket: { requestId: REQUEST, code: CODE } },
+        answers: action === 'unresolved' ? { 'packets.claim': () => { throw new Error('模块没有回应'); } } : {},
+        complete: ({ requestId }) => requestId === REQUEST ? receipts[log.completed.length - 1].promise : undefined,
+      });
+      const dialog = claimDialog(page), main = page.root.children[0], invite = scrims(page)[1];
+      const check = attempts => {
+        assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE]);
+        assert.deepEqual(writes(log).map(s => [s.msg.code, s.msg.expectedRoot]), action === 'cancel' ? [] : [[CODE, ME]]);
+        assert.deepEqual(log.completed, Array(attempts).fill({ requestId: REQUEST, outcome }));
+      };
+      const checkResult = node => {
+        assert.match(node.textContent, result);
+        assert.doesNotMatch(node.textContent, wrong);
+      };
+      if (action !== 'cancel') {
+        buttonIn(page, dialog, '领取').click();
+        await flush();
+      }
+      if (action !== 'claim') {
+        check(0);
+        buttonIn(page, dialog, '取消').click();
+      }
+      check(1);
+      const enter = (requestId, code) => log.context({ args: { claimPacket: { requestId, code } } });
+      enter('second', 'second.sig');
+      receipts[0].reject(new Error(error));
+      await flush();
+      assert.deepEqual([dialog.hidden, main.inert], [false, true]);
+      checkResult(dialog);
+      assert.ok(dialog.textContent.includes(error || '回执发送失败'));
+      assert.ok(buttonIn(page, dialog, '重试'));
+      dismiss(page, dialog);
+      await flush();
+      enter(REQUEST, CODE);
+      enter('second', 'second.sig');
+      enter('third', 'third.sig');
+      redrawPackets(log);
+      await flush();
+      check(1);
+      assert.deepEqual([dialog.hidden, main.inert], [true, false]);
+      checkResult(main);
+      assert.match(main.textContent, /只补送客户端回执/);
+      const retry = buttonIn(page, main, '重试');
+      retry.click();
+      retry.click();
+      check(2);
+      checkResult(main);
+      assert.match(main.textContent, /正在补送/);
+      receipts[1].reject(new Error('再次拒收'));
+      await flush();
+      check(2);
+      assert.deepEqual([dialog.hidden, main.inert], [true, false]);
+      checkResult(main);
+      assert.match(main.textContent, /再次拒收/);
+
+      buttonIn(page, main, '重试').click();
+      log.context({ args: { add: true, tab: 'accept' } });
+      const draft = page.all(n => n.tag === 'textarea', invite)[0];
+      draft.value = '邀请草稿';
+      draft.fire('input');
+      receipts[2].resolve();
+      await flush();
+      check(3);
+      assert.deepEqual([dialog.hidden, invite.hidden, draft.value], [true, false, '邀请草稿']);
+      assert.doesNotMatch(main.textContent, result);
+      assert.equal(buttonIn(page, main, '重试'), undefined);
+      headClose(page, invite).click();
+      await flush();
+      for (const code of ['second.sig', 'third.sig']) {
+        assert.deepEqual([dialog.hidden, invite.hidden], [false, true]);
+        assert.equal(sentOf(log, 'packets.preview').at(-1).msg.code, code);
+        headClose(page, dialog).click();
+        await flush();
+      }
+      assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE, 'second.sig', 'third.sig']);
+      assert.deepEqual(log.completed, [...Array(3).fill({ requestId: REQUEST, outcome }), cancelled('second'), cancelled('third')]);
+      assert.equal(writes(log).length, action === 'cancel' ? 0 : 1);
+      assert.deepEqual([dialog.hidden, invite.hidden, main.inert], [true, true, false]);
+    });
+  }
+}
+
+test('closing during a manual retry keeps a late refusal on the page without covering add', async t => {
+  const retry = deferred();
+  const { page, log } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE } },
+    complete: () => { if (log.completed.length === 1) throw new Error(); return retry.promise; } });
+  const dialog = claimDialog(page), main = page.root.children[0];
+  buttonIn(page, dialog, '领取').click();
+  await flush();
+  const resend = buttonIn(page, dialog, '重试');
+  resend.click();
+  resend.click();
+  headClose(page, dialog).click();
+  assert.match(main.textContent, /已领到.*正在补送/);
+  log.context({ args: { add: true } });
+  retry.reject(new Error('拒收'));
+  await checkAddOnce(page, log);
+  assert.match(main.textContent, /已领到.*拒收/);
+  assert.ok(buttonIn(page, main, '重试'));
+  assert.deepEqual(log.completed, Array(2).fill({ requestId: REQUEST, outcome: 'claimed' }));
+  assert.equal(sentOf(log, 'packets.preview').length, 1);
+  assert.equal(sentOf(log, 'packets.claim').length, 1);
+});
+
 test('a client without completePacketClaim never gets a claim marked done: the queue does not move on and a retry is offered', async t => {
   const { page, log } = await open(t, { noReceipt: true });
   log.context({ args: { claimPacket: { requestId: 'first', code: CODE, source: 'scan' } } });
@@ -246,6 +364,31 @@ test('a client without completePacketClaim never gets a claim marked done: the q
   assert.equal(sentOf(log, 'packets.claim').length, 1, '重试不再领');
   assert.equal(sentOf(log, 'packets.preview').length, 1);
   assert.ok(buttonIn(page, dialog, '重试'));
+  await dismissWithoutReceipt(page, log, /已领到.*请升级客户端/, 1);
+});
+
+async function dismissWithoutReceipt(page, log, result, claims) {
+  const dialog = claimDialog(page), main = page.root.children[0];
+  headClose(page, dialog).click();
+  await flush();
+  assert.deepEqual([dialog.hidden, main.inert], [true, false]);
+  assert.match(main.textContent, result);
+  buttonIn(page, main, '重试').click();
+  redrawPackets(log);
+  await flush();
+  assert.deepEqual([dialog.hidden, main.inert], [true, false]);
+  assert.match(main.textContent, result);
+  assert.deepEqual(log.completed, []);
+  assert.equal(sentOf(log, 'packets.preview').length, 1);
+  assert.equal(writes(log).length, claims);
+}
+
+test('cancelling without a receipt API leaves a dismissible upgrade prompt', async t => {
+  const { page, log } = await open(t, { noReceipt: true, args: { claimPacket: { requestId: REQUEST, code: CODE } } });
+  buttonIn(page, claimDialog(page), '取消').click();
+  await flush();
+  assert.match(claimDialog(page).textContent, /已取消领取.*请升级客户端/);
+  await dismissWithoutReceipt(page, log, /已取消领取.*请升级客户端/, 0);
 });
 
 test('a cancel receipt the client fails to take brings the dialog back with a retry that resends the same cancel', async t => {
@@ -1857,6 +2000,7 @@ test('add:true waits for explicit exit without a claim receipt API and leaves re
   assert.deepEqual(log.completed, []);
   assert.deepEqual(writes(log).map(s => [s.machine, s.msg.expectedRoot]), [['a', ME]]);
   assert.deepEqual(log.calls, []);
+  await dismissWithoutReceipt(page, log, /领取结果待核对.*请升级客户端/, 1);
 });
 
 const cancelled = requestId => ({ requestId, outcome: 'cancelled' });
