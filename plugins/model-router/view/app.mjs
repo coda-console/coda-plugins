@@ -51,7 +51,7 @@ let queued = false;
 const redraw = () => {
   if (!ready || queued) return;
   queued = true;
-  (globalThis.requestAnimationFrame ?? queueMicrotask)(() => { queued = false; drawTop(); });
+  (globalThis.requestAnimationFrame ?? queueMicrotask)(() => { queued = false; drawTop(); if (pending) drawFoot(); });
 };
 function onChange({ type, entry }) {
   if (type === 'DELETED') { records.delete(entry.id); dropped.set(entry.id, ++drops); } else { records.set(entry.id, entry); failed.delete(entry.id); }
@@ -90,6 +90,7 @@ function connect() {
         }
         const changed = anchor !== next.id;
         anchor = next.id; status = result; unreachable = false;
+        if (pending && next.id !== pending.node.id) noteAnchorVersion(result.version);
         if (lastFailure) notice = `${lastFailure} 没有回应，已换到 ${next.name}`;
         lastFailure = null;
         if (changed && (!loaded || (!dirty && round === reloads && !stale))) loadDraft();
@@ -209,49 +210,73 @@ async function save() {
 // 不从别的节点挑一份旧的匹配快照结案；核对失败可以再核对。这笔保存的版本下限 pending.floor 从提交时的 base 起算，每次读到的原节点版本都抬高它（只升不降，缺快照也算），之后的重新加载不载入比它旧的版本；
 // 读到比下限旧的版本（低于提交基线，或核对到新版后退回原 base，如节点重启）是版本回退：结果仍未确认，什么都不结案、不解锁，目录里有那一版的快照也不当成别处更新。
 const sameGroups = (a, b) => JSON.stringify(toGroups(toDraft(a))) === JSON.stringify(b);
-// 只有人点了「保留草稿并结束等待」才带上次看到的回退版本。重新查原节点，不复用刷新或重载的在途请求。
-async function verify(rollback) {
+// 其他锚点读到的新版只限制手动采用的基线，不改变原节点的核对结论或回退判断。
+function noteAnchorVersion(version) {
+  if (!validateVersion(version) && compare(version, pending.anchorFloor) > 0) pending.anchorFloor = version;
+}
+// 原节点已移除且还不能重载时，目录只用来展示待确认的锚点和版本。手动结束等待才重新读取，不复用刷新或重载的在途请求。
+function recovery(mine) {
+  if (records.has(mine.node.id)) return mine.rollback;
+  const node = anchorNode();
+  return !mine.reloadable && node ? { node, version: node.version } : null;
+}
+async function verify(keep) {
   const mine = pending;
-  if (!mine || mine.checking || (rollback && rollback !== mine.rollback)) return;
+  if (!mine || mine.checking) return;
+  const target = keep?.node ?? mine.node, alternate = target.id !== mine.node.id;
+  if (alternate && (records.has(mine.node.id) || mine.reloadable || anchor !== target.id)) return;
+  if (keep && !alternate && keep !== mine.rollback) return;
   reloads++;   // 核对正式开始：此前发出的重新加载作废，它晚到的回包不再清草稿、base、核对状态或盖掉核对的提示
   mine.checking = true; drawFoot();
   const sentAt = drops, previous = status, previousAnchor = anchor;
   let result, problem;
   try {
-    result = await coda.query(ref(mine.node), 'status', {}, { timeout: TIMEOUTS.status });
+    result = await coda.query(ref(target), 'status', {}, { timeout: TIMEOUTS.status });
     if (result.version !== null) problem = validateVersion(result.version);
   } catch (error) { problem = message(error); }
   mine.checking = false;
   if (pending !== mine) return;
   if (problem != null) {
-    saveNote = { kind: 'error', text: `核对失败：${mine.node.name}（${problem}），保存结果仍未知；草稿留着，可以再核对` };
+    saveNote = { kind: 'error', text: `核对失败：${target.name}（${problem}），保存结果仍未知；草稿留着，可以再核对` };
     drawFoot();
     return;
   }
   const { version } = result;
-  if (compare(version, mine.floor) > 0) mine.floor = version;
-  const list = nodes(), original = list.find(node => node.id === mine.node.id);
-  const current = original?.owner === mine.node.owner && !(dropped.get(mine.node.id) > sentAt);
+  const list = nodes(), node = list.find(item => item.id === target.id);
+  const current = node?.owner === target.owner && !(dropped.get(target.id) > sentAt);
   const label = version ? versionText(version) : '空策略';
-  const snapshot = [original, ...list].find(node => node && compare(node.version, version) === 0)?.spec;
   const lower = compare(version, mine.floor) < 0;
-  mine.rollback = current && lower && compare(version, mine.base) >= 0 ? { version } : null;
-  if (rollback && compare(version, rollback.version) === 0) {
-    const reason = !current ? '原节点已从目录消失或被替换'
-      : connecting || status !== previous || anchor !== previousAnchor ? '锚点正在连接或状态已变化'
-      : compare(original.version, version) !== 0 || (version && validateSnapshot(original.spec)) ? '原节点的策略快照还没同步到本页'
-      : compare(highest(list), version) > 0 || (anchor && anchor !== original.id && compare(status.version, version) > 0) ? '其他节点已有更新的策略' : null;
-    if (reason) saveNote = { kind: 'error', text: `没有结束等待：${reason}，旧保存结果仍未确认；草稿留着，请再核对` };
+  // 只有原节点的回答能参与旧保存的核对。其他锚点只用于确认用户选择的新基线。
+  if (!alternate) {
+    if (!lower) mine.floor = version;
+    mine.rollback = current && lower && compare(version, mine.base) >= 0 ? { node, version } : null;
+  }
+  if (keep && (alternate || compare(version, keep.version) === 0)) {
+    const changed = connecting || status !== previous || anchor !== previousAnchor;
+    if (alternate && current && !changed) noteAnchorVersion(version);
+    const reason = !current ? (alternate ? '锚点已从目录消失或被替换' : '原节点已从目录消失或被替换')
+      : changed ? '锚点正在连接或状态已变化'
+      : alternate && records.has(mine.node.id) ? '原节点已恢复，请重新核对'
+      : alternate && compare(version, keep.version) !== 0 ? '锚点实际版本与选择的版本不符'
+      : alternate && (lower || compare(version, mine.anchorFloor) < 0) ? '锚点版本低于已知下限'
+      : compare(node.version, version) !== 0 || (version && validateSnapshot(node.spec)) ? '节点的策略快照还没同步到本页或无效'
+      : compare(highest(list), version) > 0 || (anchor && anchor !== node.id && compare(status.version, version) > 0) ? '其他节点已有更新的策略' : null;
+    if (reason) saveNote = { kind: 'error', text: `没有结束等待：${reason}，旧保存结果仍未确认；草稿留着，可以重试` };
     else {
       // 新基线只用于下一次手动保存与放弃修改，保留草稿（包括核对期间的输入）和未保存标记。
-      failed.delete(original.id);
-      anchor = original.id; status = result; unreachable = false; notice = null;
-      base = version; saved = version ? original.spec.groups : {}; pending = null;
-      saveNote = { kind: 'error', text: `已结束等待，旧保存结果仍未确认。当前以 ${original.name} 的${version ? fullText(version) : label}为基线，草稿已保留，请确认后再手动保存或放弃修改` };
+      failed.delete(node.id);
+      anchor = node.id; status = result; unreachable = false; notice = null;
+      base = version; saved = version ? node.spec.groups : {}; pending = null;
+      const warning = sameGroups(saved, toGroups(draft)) ? '' : '，草稿与当前策略不同，保存会覆盖当前策略';
+      saveNote = { kind: 'error', text: `已结束等待，旧保存结果仍未确认。当前以 ${node.name} 的${version ? fullText(version) : label}为基线，草稿已保留${warning}，请确认后再手动保存或放弃修改` };
       drawAll();
       return;
     }
-  } else if (lower) {
+    drawFoot();
+    return;
+  }
+  const snapshot = [node, ...list].find(item => item && compare(item.version, version) === 0)?.spec;
+  if (lower) {
     const above = compare(mine.floor, mine.base) === 0 ? '这次保存提交时基于的' : '之前核对到的';
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 现在是${version ? fullText(version, mine.floor) : '空策略'}，比${above}${fullText(mine.floor, version)}旧（版本回退，可能节点重启），这次保存的结果仍未确认；草稿留着，可以再核对${mine.reloadable ? '，或放弃修改并重新加载' : ''}`, reload: mine.reloadable };
   } else if (compare(version, mine.base) === 0) {
@@ -410,15 +435,15 @@ function memberRow(api, own, members, member, index) {
 // 底栏：左「放弃修改」，右「保存策略」。冲突的提示带「放弃修改并重新加载」，结果不明的带只读的「核对保存结果」。
 // 核对出原节点已是更新的一版后，重载入口跟着 pending.reloadable 走，之后再核对失败或缺快照换了提示也还在（核对中禁用）。
 function drawFoot() {
-  const locked = saving || Boolean(pending), rollback = pending?.rollback;
+  const locked = saving || Boolean(pending), held = pending, keep = held && recovery(held);
   // 「重新加载」只在没有未保存的修改时出现（标题旁，随底栏一起更新，打字时不会留着一个旧的）。
   fill(parts.reload, dirty ? null : act('重新加载', reload, { disabled: locked }));
   fill(parts.foot,
     saveNote ? h('p', { class: saveNote.kind === 'ok' ? 'ok' : 'warn' }, saveNote.text) : null,
     saveNote?.reload || pending?.reloadable ? h('div', { class: 'line' }, act('放弃修改并重新加载', reload, { disabled: saving || Boolean(pending && (!pending.reloadable || pending.checking)) })) : null,
     pending ? h('div', { class: 'line' }, act(pending.checking ? '核对中…' : '核对保存结果', () => verify(), { disabled: pending.checking })) : null,
-    rollback ? h('div', {}, h('p', { class: 'secondary small' }, `旧保存结果无法确认。可重新核实 ${pending.node.name} 的${rollback.version ? fullText(rollback.version) : '空策略'}，以它为基线保留草稿，不会重发。`),
-      act('保留草稿并结束等待', () => verify(rollback), { disabled: pending.checking })) : null,
+    keep ? h('div', {}, h('p', { class: 'secondary small' }, `旧保存结果无法确认。可重新核实 ${keep.node.name} 的${keep.version ? fullText(keep.version) : '空策略'}，以它为基线保留草稿，不会重发。之后手动保存会用草稿覆盖该版策略。`),
+      act('保留草稿并结束等待', () => pending === held && verify(keep), { disabled: pending.checking })) : null,
     dirty ? h('p', { class: 'secondary small' }, '有尚未保存的修改') : null,
     h('div', { class: 'line bar' }, act('放弃修改', discard, { disabled: !dirty || locked }), act(saving ? '保存中…' : '保存策略', save, { disabled: !loaded || !dirty || locked })));
 }
