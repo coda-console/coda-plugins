@@ -502,24 +502,66 @@ test('while accepting, the input, paste, scan and accept are all disabled and a 
   assert.ok(hasNoSecret(page, log, form));
 });
 
+function assertAcceptRefused(page, log, invite, form, code) {
+  assert.ok(!invite.hidden && !form.paste.parentNode.hidden && !form.paste.hidden);
+  const text = form.paste.parentNode.textContent;
+  assert.ok(!/没(?:有)?用掉|未使用|仍然?有效|还能用|重新粘贴|重试|接受邀请的结果不明/.test(text), '明确拒绝不推断邀请码可用，也不引导重交');
+  assert.ok(text.includes('本次没有接受邀请：forbidden') && text.includes('入网码和口令已清空'));
+  assert.ok(/此前.*未确认.*先核对好友列表和通道状态/.test(text));
+  assert.equal(form.paste.value, '');
+  assert.equal(form.card.hidden, true);
+  assert.ok(hasNoSecret(page, log, form) && !everywhere(page, log, form).includes(code));
+}
+
 test('when accept is refused the credentials are cleared and not shown in the error either, and they are not handed out a second time', async t => {
   let fail = true;
   const { page, log, invite, form } = await openAccept(t, { call: backend(() => { if (fail) throw Object.assign(new Error('forbidden'), { effects: 'none' }); return { node: 'n9' }; }) });
-  pasteInvite(form, inviteCode());
+  const code = inviteCode();
+  pasteInvite(form, code);
   form.submit.fire('click');
   await flush();
-  assert.ok(invite.textContent.includes('没有接受邀请：forbidden') && invite.textContent.includes('邀请码没有用掉，可以重新粘贴再接受'), '明确拒绝：说没接受、邀请码还能用');
-  assert.equal(form.paste.value, '');
-  assert.equal(form.card.hidden, true);
-  assert.ok(hasNoSecret(page, log, form));
+  assertAcceptRefused(page, log, invite, form, code);
   fail = false;
   form.submit.fire('click');
   await flush();
-  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1, 'a second click has no credential to hand out');
+  assert.deepEqual(log.calls.map(c => c.op), ['accept'], 'a second click has no credential to hand out');
   pasteInvite(form, inviteCode({ bindingToken: 'bt-second' }));
   form.submit.fire('click');
   await flush();
   assert.deepEqual(log.calls.filter(c => c.op === 'accept').map(c => c.input.bindingToken), [TOKEN_TEXT, 'bt-second']);
+});
+
+test('when accept is refused after an unanswered attempt with the same code, only this attempt is refused', async t => {
+  const code = inviteCode();
+  let attempts = 0;
+  const { page, log } = await open(t, { machines: [A, B], paste: () => code, call: backend(() => {
+    if (++attempts === 1) throw Object.assign(new Error('等不到回应'), { code: 'timeout', effects: 'unknown' });
+    throw refusedWith('forbidden', 'forbidden');
+  }) });
+  addButtons(page)[1].fire('click');
+  const invite = scrims(page)[1], form = acceptForm(page, invite);
+  const queries = log.queries.length;
+  buttonIn(page, invite, '接受邀请').fire('click');
+  form.pasteButton.fire('click');
+  await flush();
+  form.submit.fire('click');
+  await flush();
+  assert.ok(invite.textContent.includes('接受邀请的结果不明：等不到回应') && invite.textContent.includes('好友列表'));
+  assert.ok(hasNoSecret(page, log, form) && !everywhere(page, log, form).includes(code));
+  assert.ok(!form.pasteButton.parentNode.hidden && !form.pasteButton.disabled);
+  form.pasteButton.fire('click');
+  await flush();
+  log.handlers.find(([type]) => type === 'context')[1]({ args: { add: true } });
+  await flush();
+  assert.ok(!form.paste.parentNode.hidden && !form.card.hidden && !form.submit.hidden && !form.submit.disabled);
+  assert.equal(log.calls.length, 1, 'the recognized draft stays on B without submitting');
+  form.submit.fire('click');
+  await flush();
+  assertAcceptRefused(page, log, invite, form, code);
+  assert.deepEqual(log.calls.map(c => [c.op, c.machine]), [['accept', 'b'], ['accept', 'b']]);
+  assert.ok(log.calls.every(c => c.input.bindingToken === TOKEN_TEXT));
+  assert.equal(log.queries.length, queries);
+  assert.equal(log.sent.length, 0);
 });
 
 test('an accept whose result is unknown (no answer) is never told as refused: it asks to check the friend list and the channel first, not to paste the code again', async t => {

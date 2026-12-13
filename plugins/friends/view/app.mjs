@@ -445,9 +445,8 @@ async function submitInvite() {
     input = null;
     Object.assign(accept, { state: 'empty', card: null });
     drawAccept();
-    // 明确什么也没写（effects: none）：邀请码没用掉，可以重新粘贴再接受。其余（超时、没回应、只做了一部分）结果不明：可能已经加入了对方的通道，
-    // 不诱导重贴重交（一次性口令可能已用掉），先核对。
-    show(e?.effects === 'none' ? `没有接受邀请：${e.message}。入网码和口令已清空，邀请码没有用掉，可以重新粘贴再接受`
+    // effects: none 只说明本次没有写入，无法判断此前是否已用过一次性口令。
+    show(e?.effects === 'none' ? `本次没有接受邀请：${e.message}。入网码和口令已清空。如果此前有未确认的接受请求，请先核对好友列表和通道状态。`
       : `接受邀请的结果不明：${e.message}。入网码和口令已清空；可能已经加入了对方的通道，请先在好友列表里看有没有 TA（含待互认的连接），有就在好友详情里「重新互认」，没有再请对方重新生成邀请码`, 'error');
     return flushAdd();
   }
