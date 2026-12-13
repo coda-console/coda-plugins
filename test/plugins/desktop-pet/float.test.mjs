@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pointerTracker, dragGestures, frameLoop, greet, spriteView } from '../../../plugins/desktop-pet/view/float.js';
-import { createPet, createDrag, releaseVelocity, STILL_MS } from '../../../plugins/desktop-pet/view/rules.js';
+import { geometryQueue, createPet, createDrag, releaseVelocity, STILL_MS } from '../../../plugins/desktop-pet/view/rules.js';
 import { startup, createDrag as butlerDrag } from '../../../plugins/space-butler/view/rules.js';
 
 const desk = { x: 0, y: 20, width: 1440, height: 800 };
@@ -155,4 +155,122 @@ test('continuous movement keeps one frame ready and stops after the final follow
   }
   frames.shift()();
   assert.equal(frames.length, 0);
+});
+
+test('native drag owns placement between threshold and release, even with an older place in flight', async () => {
+  const requests = [], replies = [];
+  const queue = geometryQueue({
+    place: r => new Promise(resolve => { requests.push(r); replies.push(resolve); }),
+    layout: async () => {},
+  });
+  const rect = { ...origin(), width: 200, height: 196 };
+  const draw = x => queue.show({ ...rect, x }, []);
+  draw(600);
+  draw(601);
+  const resumed = Promise.withResolvers();
+  queue.follow({ x: 100, y: 50, width: 200, height: 196 }, resumed.resolve);
+  draw(700);
+  replies.shift()(rect);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 2);
+  const { id } = requests[1].drag;
+  assert.ok(id);
+  replies.shift()({ ...rect, x: 680, drag: id });
+  await resumed.promise;
+  for (const x of [720, 740, 650, 580]) draw(x);
+  assert.equal(requests.length, 2, 'reversing must never post intermediate places');
+  const done = Promise.withResolvers();
+  queue.release(done.resolve);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests[2], { drag: { end: id } });
+  draw(599);
+  replies.shift()({ ...rect, x: 550, drag: id });
+  assert.equal((await done.promise).x, 550);
+  assert.equal(queue.actual.x, 550);
+  draw(548);
+  assert.equal(requests[3].x, 548);
+  replies.shift()(requests[3]);
+});
+
+test('unsupported hosts and missed short drags continue with the current page target', async () => {
+  for (const declined of [false, true]) {
+    const rect = { ...origin(), width: 200, height: 196 };
+    const requests = [];
+    const queue = geometryQueue({
+      async place(request) {
+        requests.push(request);
+        if (!request.drag) return request;
+        if (declined) throw Error('unsupported');
+        return rect;
+      }, layout: async () => {},
+    });
+    const ready = Promise.withResolvers();
+    queue.follow({ x: 50, y: 75, width: 200, height: 196 }, ready.resolve);
+    await ready.promise;
+    queue.show(rect, []);
+    assert.deepEqual(requests[1], rect);
+    queue.release(frame => assert.equal(frame, null));
+  }
+});
+
+test('a new press cannot be overwritten by a late native release', async () => {
+  const rect = { ...origin(), width: 144, height: 136 };
+  const late = Promise.withResolvers();
+  const endings = [];
+  const queue = geometryQueue({
+    place: async ({ drag }) => drag.end ? late.promise : { ...rect, drag: drag.id },
+    layout: async () => {},
+  });
+  const ready = Promise.withResolvers();
+  queue.follow(rect, ready.resolve);
+  await ready.promise;
+  queue.release(frame => endings.push(frame));
+  await new Promise(resolve => setImmediate(resolve));
+  queue.flush();
+  const next = Promise.withResolvers();
+  queue.follow(rect, next.resolve);
+  late.resolve({ ...rect, x: -512, drag: '1' });
+  await next.promise;
+  assert.deepEqual(endings, [null]);
+  assert.equal(queue.actual.x, 600);
+  assert.equal(queue.actual.drag, '2');
+});
+
+test('a butler drag from the tall panel keeps the local grip and settles on the native screen', () => {
+  const boot = startup();
+  const other = { x: -1200, y: -200, width: 1200, height: 1000 };
+  const home = { x: 0, y: 20, width: 320, height: 600 };
+  boot.read([...screens, { visible: other }], home);
+  Object.assign(boot.butler, { x: 150, foot: 528, tucked: null });
+  const drag = butlerDrag({ boot, origin: () => home });
+  const spec = drag.start({ x: 166, y: 408 });
+  assert.deepEqual([spec.x, spec.y, spec.width, spec.height], [88, 28, 144, 136]);
+  drag.move({ x: 800, y: 60 });
+  drag.end({ x: 640, y: 200 }, { x: -600, y: -120, width: 144, height: 136 });
+  assert.deepEqual([boot.butler.x, boot.butler.foot, boot.butler.tucked], [-528, 8, null]);
+  const again = drag.start({ x: 72, y: 100 }, { x: 72, y: 128 });
+  assert.deepEqual([again.x, again.y], [72, 100], 'a stale reported origin cannot change the grip at the next press');
+  drag.end({ cancelled: true }, { x: -1208, y: 30, width: 144, height: 136 });
+  assert.equal(boot.butler.tucked, 'left');
+});
+
+test('native landing wins over a stale DOM endpoint, preserving throws but never throwing on cancel', () => {
+  for (const cancelled of [false, true]) {
+    const pet = createPet(desk);
+    let t = 100;
+    const drag = createDrag({ pet, screens: () => screens, origin, now: () => t });
+    const spec = drag.start(point(100));
+    assert.deepEqual([spec.x, spec.y, spec.width, spec.height], [100, 50, 200, 196]);
+    t += 16;
+    drag.move(point(130));
+    t += 16;
+    drag.end(point(140), { x: 420, y: 180, width: 200, height: 196, cancelled });
+    assert.deepEqual([pet.x, pet.foot, pet.held], [520, 368, false]);
+    assert.ok(cancelled ? pet.vx === 0 : pet.vx > 0);
+    pet.ball = true;
+    const edge = drag.start(point(32));
+    assert.equal(edge.edge, true);
+    drag.end(point(40), { x: 1372, y: 333, width: 64, height: 64 });
+    assert.deepEqual([pet.ballY, pet.side], [333, 1]);
+  }
 });

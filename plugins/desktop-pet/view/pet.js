@@ -8,11 +8,10 @@
 import { paw, spriteView, greet, frameLoop, dragGestures } from './float.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
-import { SIZE, FRAMES, PERIOD, createPet, step, pose, wake, touch, pat, curl, deskOf, geometryQueue, createDrag, frameDelay, ticker, hitCache } from './rules.js';
+import { SIZE, W, H, FOOT, BALL, EDGE, BALL_GAP, FRAMES, PERIOD, createPet, step, pose, wake, touch, pat, curl, deskOf, geometryQueue, createDrag, frameDelay, ticker, hitCache } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
 const $ = id => document.getElementById(id);
-const W = 200, H = 196, FOOT = 8, BALL = 64, EDGE = 4;   // the window, her box at its bottom (feet 8 points above it), the ball
 
 // Load only the current pose. Keep the previous decoded frame until its replacement is ready.
 const wakeFrame = frameLoop(run);
@@ -52,7 +51,7 @@ function draw() {
   }
   let rect, surfaces;
   if (pet.ball) {
-    pet.ballY = Math.max(d.y + 8, Math.min(d.y + d.height - BALL - 8, pet.ballY));
+    pet.ballY = Math.max(d.y + BALL_GAP, Math.min(d.y + d.height - BALL - BALL_GAP, pet.ballY));
     rect = { x: pet.side > 0 ? d.x + d.width - BALL - EDGE : d.x + EDGE, y: pet.ballY, width: BALL, height: BALL };
     face.draw(null, 'sprites/ball.png');
     $('ball').querySelector('.ring').classList.toggle('spin', world.running > 0);
@@ -104,7 +103,7 @@ await readScreens();
 pet = createPet(desk(), undefined, { tucks: phone });
 if (phone) curl(pet, true, desk());
 
-// The drag is rules.js's: from the pointer to her, through the window the host last confirmed, and the throw on letting go.
+// The host follows the grip. The page keeps the pointer trail for throws and for hosts that place one frame at a time.
 const drag = createDrag({ pet, screens: () => screens, origin: () => queue.actual ?? { x: 0, y: 0 } });
 const hands = fn => (...args) => { settle(); const result = fn(...args); kick(); return result; };
 listenGestures({
@@ -124,9 +123,10 @@ listenGestures({
   two: hands(toggleMenu),
   long: hands(toggleMenu),
   drag: dragGestures({
-    start: hands(p => { lastTap = -Infinity; menu = false; drag.start(p); }),
+    queue, wake: wakeFrame,
+    start: hands(p => { lastTap = -Infinity; menu = false; return drag.start(p); }),
     move(p) { drag.move(p); wakeFrame.motion(); },
-    end(p) { settle(); drag.end(p); kick(true); },
+    end(p, frame) { settle(); drag.end(p, frame); kick(true); },
   }),
 });
 $('bubble').addEventListener('click', openWaiting);

@@ -101,7 +101,7 @@ const close = () => { if (ui.panel) { ui.panel = null; renderPanel(); } };
 const queue = geometryQueue({ place: rect => coda.place(rect), layout: layout => coda.layout(layout), view: () => ({ width: innerWidth, height: innerHeight }),
   onPlaced: () => { if (awaitingPlacement) wake(); }, onLayoutRetry: delay => setTimeout(wake, delay) });                   // 命中区域或 place 被拒绝时页面可能已睡着：按退避时间单次唤醒
 
-let awaitingPlacement = false, rendered = null;
+let awaitingPlacement = false, rendered = null, localPose = null;
 function draw() {
   const butler = boot.butler, d = desk(), panel = ui.panel && !butler.tucked ? ui.panel : null;
   if (!panel && ui.panel) close();
@@ -116,6 +116,7 @@ function draw() {
   const drawn = paint({ sprites, queue, butler, visible: d, panelHeight: panel ? natural : 0, character, state, tick,
     motion: { pose, schedule, depth, origin, now, dt, reduced: calm.matches, holding: drag.holding, random: Math.random } });
   const { at } = drawn;
+  localPose = at.pose;
   ({ pose, schedule, depth, origin } = drawn);
   awaitingPlacement = !at.posed || Boolean(panel && !at.bubble) || Boolean(butler.tucked);
   // 拖动中窗口平移，窗口内的角色、红点和命中区通常不动。换图由 paint 独立处理。
@@ -151,13 +152,17 @@ function draw() {
 
 // MARK: 用户的手
 
-// 拖动：指针的屏幕位置由按下时宿主确认的窗口原点加 WebKit 屏幕坐标的增量算出（与窗口异步移动无关，见 rules.js 的 pointerTracker）；窗口原点没有时用启动时读到的。
+// 宿主按紧凑窗口里的抓取点移动；页面保留指针轨迹，用于旧宿主和没有接管的短拖。
 const drag = createDrag({ boot, origin: () => queue.actual ?? homeRect ?? { x: 0, y: 0 } });
 const wave = () => { sync(); waveUntil = tick + WAVE; wake(); };
 const warn = error => console.warn(error?.message ?? error);
 
-let fromPanel = false;
-document.addEventListener('pointerdown', event => { fromPanel = Boolean(event.target.closest?.('#panel')); }, true);
+let fromPanel = false, pressedPose = null;
+document.addEventListener('pointerdown', event => {
+  if (event.isPrimary === false) return;
+  fromPanel = Boolean(event.target.closest?.('#panel'));
+  pressedPose = localPose;
+}, true);
 
 async function submit() {
   const sentText = $('text').value, project = world.project;
@@ -257,9 +262,16 @@ function start() {
   listenGestures(boot.gestures({
     tap, two: menu, long: menu,
     drag: dragGestures({
-      start(p) { if (fromPanel) return; close(); drag.start(p); wake(); },
+      queue, wake,
+      start(p) {
+        if (fromPanel) return;
+        close();
+        const spec = drag.start(p, pressedPose);
+        wake();
+        return spec;
+      },
       move(p) { drag.move(p); wake.motion(); },
-      end(p) { drag.end(p); wake(); },
+      end(p, frame) { drag.end(p, frame); wake(); },
     }),
   }), { longMs: 450 });
   clearTimeout(firstRetry);
