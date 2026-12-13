@@ -355,7 +355,7 @@ export function createSources({ nodes, sources, refresh }) {
   const refuse = text => { form.note = { kind: 'error', text }; drawForm(); };
 
   // 表单的异步结果（保存、测试、拉型号）按发起时的 epoch 对账：表单已被换掉、关掉或换了目标持有机，就不再改写当前这张表单，也不清它的密码框。
-  // 保存在途时切换表单的路径都被锁住，不会有别的表单；提交时就清掉密码框与 secret：Key 原文只在这一次请求体里。提交了 Key 却没存下的，标 rekey：重填前不许留空保存（否则会静默变成 keep）。
+  // 保存在途时切换表单的路径都被锁住，不会有别的表单；提交时就清掉密码框与 secret：Key 原文只在这一次请求体里。新 Key 被明确拒绝后，rekey 跟随这份草稿，后续免鉴权或清除 Key 被拒也不能解除。
   async function submit() {
     if (form.busy || frozen()) return;
     if (lost()) { drawForm(); return; }   // 只重画出提示，不留一条目标回来后过时的错误
@@ -375,7 +375,7 @@ export function createSources({ nodes, sources, refresh }) {
     try { request = adminRequest(owner, '/sources', body); }
     catch { refuse('保存请求构造失败，未发出，请检查配置后再保存'); return; }
     own.sent = { owner, editing, action, config, revision: form.revision };
-    own.phase = 'saving'; own.note = null; own.rekey = false;
+    own.phase = 'saving'; own.note = null;
     opening.clear();   // 保存一开始，此前发出的编辑读取都作废：晚到的回包不挂表单，也不清这次保存的提示与草稿
     wipe();
     draw();
@@ -388,8 +388,9 @@ export function createSources({ nodes, sources, refresh }) {
       await reread(owner);
     } catch (error) {
       if (error.refused) {
-        own.phase = undefined; own.rekey = action === 'set';
-        own.note = { kind: 'error', text: `保存失败：${message(error)}${own.rekey ? '；提交的 API Key 已清除，请重新填写' : ''}` };
+        own.phase = undefined;
+        if (action === 'set') own.rekey = true;
+        own.note = { kind: 'error', text: `保存失败：${message(error)}${action === 'set' ? '；提交的 API Key 已清除，请重新填写' : ''}` };
       } else {
         own.phase = 'unknown';
         own.note = { kind: 'error', text: `保存结果未知：${message(error)}。可能已经写入，先核对 ${nameOf(owner)} 上的现状，确认前不能再保存` };

@@ -3829,6 +3829,76 @@ test('提交前的非有限数字检查只管 extraBody，headers 里的数字�
   assert.match(v.text(), /上次提交的 API Key 已清除，请重新填写后再保存/);
 });
 
+const RETYPED = 'sk-retyped-123456';
+async function rejectedKeyDraft(t) {
+  const stored = entry(1, { name: '原名', configRevision: 3, keySet: true });
+  const save = body => {
+    const { apiKey, apiKeyAction, expectedRevision, ...config } = body;
+    // fakeAdmin 按引用记录 body，只保留本次发的是哪一次输入。
+    if ('apiKey' in body) body.apiKey = apiKey === SECRET ? '首次' : apiKey === RETYPED ? '重填' : '其他';
+    const { source, problem } = normalizeSource(config);
+    if (problem) return [400, { error: { message: problem } }];
+    return Object.assign(stored, source, { configRevision: 4, keySet: apiKeyAction !== 'clear' });
+  };
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [stored] }, replies: { 'POST /sources': save } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '');
+  const key = v.labelled('API Key')[0];
+  key.value = SECRET;
+  await v.type(key, SECRET);
+  await v.click(v.buttons('保存')[0]);
+  assert.ok(key.value === '' && !v.text().includes(SECRET));
+  assert.match(v.text(), /保存失败：name .*提交的 API Key 已清除，请重新填写/);
+  const writes = () => v.admin.posts().map(({ owner, path, body }) =>
+    [owner, path, body.id, body.expectedRevision, body.authMode, body.apiKeyAction, 'apiKey' in body ? body.apiKey : null]);
+  const first = ['owner-x', '/sources', 's1', 3, 'default', 'set', '首次'];
+  assert.deepEqual(writes(), [first]);
+  return { v, stored, writes, first };
+}
+
+for (const action of ['keep', 'clear']) test(`换 Key 后连续拒绝 set、${action}：恢复原鉴权仍须重填，留空不发，重填才发 set`, async t => {
+  const { v, stored, writes, first } = await rejectedKeyDraft(t);
+  if (action === 'keep') await v.pick(v.labelled('鉴权方式')[0], 'none');
+  else await v.tick(v.box('清除已配置的 Key')[0], true);
+  await v.click(v.buttons('保存')[0]);
+  assert.match(v.text(), /保存失败：name /);
+  assert.deepEqual([stored.name, stored.configRevision, stored.keySet], ['原名', 3, true]);
+  const refused = [first, ['owner-x', '/sources', 's1', 3, action === 'keep' ? 'none' : 'default', action, null]];
+  assert.deepEqual(writes(), refused);
+  if (action === 'keep') await v.pick(v.labelled('鉴权方式')[0], 'default');
+  else await v.tick(v.box('清除已配置的 Key')[0], false);
+  await v.type(v.labelled('名称')[0], '修正名');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(writes(), refused);
+  assert.match(v.text(), /上次提交的 API Key 已清除，请重新填写后再保存/);
+  assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.labelled('名称')[0].attrs.value], ['s1', '修正名']);
+  const key = v.labelled('API Key')[0];
+  assert.match(key.attrs.placeholder, /请重新填写/);
+  assert.ok(key.value === '');
+  key.value = RETYPED;
+  await v.type(key, key.value);
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(writes(), [...refused, ['owner-x', '/sources', 's1', 3, 'default', 'set', '重填']]);
+  assert.ok(key.value === '' && !v.text().includes(RETYPED));
+  assert.equal(stored.name, '修正名');
+  assert.equal(v.buttons('保存').length, 0);
+});
+
+for (const choice of ['取消重开', '免鉴权', '清除']) test(`换 Key 被拒后${choice}：按明确选择保存并收表`, async t => {
+  const { v, stored, writes, first } = await rejectedKeyDraft(t);
+  if (choice === '取消重开') {
+    await v.click(v.buttons('取消')[0]);
+    await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+    assert.equal(v.labelled('名称')[0].attrs.value, '原名');
+    assert.match(v.labelled('API Key')[0].attrs.placeholder, /留空保留原 Key/);
+  } else if (choice === '免鉴权') await v.pick(v.labelled('鉴权方式')[0], 'none');
+  else await v.tick(v.box('清除已配置的 Key')[0], true);
+  await v.type(v.labelled('名称')[0], '修正名');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(writes(), [first, ['owner-x', '/sources', 's1', 3, choice === '免鉴权' ? 'none' : 'default', choice === '清除' ? 'clear' : 'keep', null]]);
+  assert.deepEqual([stored.name, stored.keySet, v.buttons('保存').length], ['修正名', choice !== '清除', 0]);
+});
+
 test('保存请求序列化失败时尚未发出，保留 Key 和可改草稿，不进入核对', async t => {
   const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1)] } } });
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
