@@ -1360,6 +1360,86 @@ for (const [back, label] of [
   assert.deepEqual([v.log.calls.length, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, versionOf(X), ['during']]);
 });
 
+function assertStaleCheck(v, draft) {
+  assert.doesNotMatch(v.text(), /没有生效|已保存|版本回退|核对结果：/);
+  assert.match(v.text(), /核对回复已过时.*重新核对/);
+  assert.equal(v.labelled('组名')[0].attrs.value, draft);
+  assert.match(v.text(), /有尚未保存的修改/);
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+  assert.equal(v.buttons('核对保存结果')[0].attrs.disabled, undefined);
+  assert.equal(v.buttons('放弃修改并重新加载').length, 0);
+}
+
+for (const [generation, change] of [[3, '删除重建'], [3, '归属变化'], [5, '删除重建'], [5, '记录有效']]) test(
+  `rig 作锚点，普通核对 Mac 第 ${generation} 版时${change}，再核对第 4 版只认有效回复的版本下限`, async t => {
+  const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
+  const v = await open(t, [x, y], { answers: { x: answers } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  answers.status = () => reply.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /锚点：rig.*核对中…/);
+  delete answers.status;
+  const four = { version: [4, 'owner-x'], spec: { mine: GROUPS.g } };
+  if (change === '删除重建') {
+    v.log.feed({ type: 'DELETED', entry: entryOf(x) });
+    Object.assign(x, four);
+    v.log.feed({ type: 'ADDED', entry: entryOf(x) });
+  } else if (change === '归属变化') {
+    v.log.feed({ type: 'MODIFIED', entry: { ...entryOf(x), owner: 'other' } });
+  }
+  reply.resolve(statusOf({ ...X, version: [generation, 'owner-x'] }));
+  await flush();
+  const mac = ['rec-x', 'status'], rig = ['rec-y', 'status'];
+  const reads = () => v.log.queries.map(q => [q.ref.id, q.operation]);
+  assert.deepEqual(reads(), [mac, rig, mac]);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation, c.input.base]), [['rec-x', 'save', versionOf(X)]]);
+  if (change === '记录有效') assert.match(v.text(), /第 5 版.*还没同步到本页/);
+  else assertStaleCheck(v, 'mine');
+  if (change !== '删除重建') publish(v, x, four.version, four.spec);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(reads(), [mac, rig, mac, mac]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'mine');
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+  if (change === '记录有效') {
+    assert.match(v.text(), /第 4 版.*比之前核对到的第 5 版旧.*版本回退/);
+    assert.equal(v.buttons('放弃修改并重新加载').length, 0);
+  } else {
+    assert.doesNotMatch(v.text(), /版本回退/);
+    assert.match(v.text(), /Mac 已应用第 4 版.*尚未确认写入磁盘/);
+    await v.type(v.labelled('组名')[0], 'later');
+    publish(v, y, four.version, four.spec);
+    await v.click(v.buttons('放弃修改并重新加载')[0]);
+    assert.deepEqual(reads(), [mac, rig, mac, mac, rig]);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'mine');
+    assert.doesNotMatch(v.text(), /有尚未保存的修改|核对保存结果/);
+  }
+  assert.equal(v.log.calls.length, 1);
+});
+
+test('普通核对等待重连期间 Mac 记录归属变化，旧重连的第 5 版不能抬高下限', async t => {
+  const x = { ...X }, answers = { save: unknownSave }, held = deferred();
+  const v = await open(t, [x], { answers: { x: answers } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  let reads = 0;
+  answers.status = () => ++reads === 2 ? held.promise : statusOf(x);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.equal(reads, 2);
+  v.log.feed({ type: 'MODIFIED', entry: { ...entryOf(x), owner: 'other' } });
+  held.resolve(statusOf({ ...X, version: [5, 'owner-x'] }));
+  await flush();
+  assertStaleCheck(v, 'mine');
+  assert.equal(reads, 3, '归属变化后重新读一次确认连接');
+  publish(v, x, [4, 'owner-x'], { mine: GROUPS.g });
+  const before = v.log.queries.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']]);
+  assert.match(v.text(), /Mac 已应用第 4 版.*尚未确认写入磁盘/);
+  assert.equal(v.log.calls.length, 1);
+});
+
 test('普通核对期间仅目录和备用锚点有新版，不替代 Mac 的第 3 版回复', async t => {
   const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
   const v = await open(t, [x, y], { answers: { x: answers } });
@@ -3831,7 +3911,7 @@ test('多节点：核对结案后原节点重回候选，但不抢走仍可用�
   assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base], [2, 'rec-x', { generation: 3, editor: 'owner-x' }]);
 });
 
-test('单节点核对在途时原节点的记录从目录里删掉：回包仍按没生效结案，但不凭它恢复已不在目录里的节点，再保存不发写入', async t => {
+test('单节点核对在途时原节点的记录从目录里删掉：回包不结案、不恢复已移除的节点，再保存不发写入', async t => {
   const reply = deferred(), x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), gate = {};
   const v = await open(t, [x], { answers: { x: { save: unknownSave, status: (input, n) => (gate.status ? gate.status() : statusOf(n)) } } });
   await v.type(v.labelled('组名')[0], 'g2');
@@ -3843,14 +3923,13 @@ test('单节点核对在途时原节点的记录从目录里删掉：回包仍�
   reply.resolve(statusOf(x));
   await flush();
   assert.deepEqual(v.log.queries.slice(before).map(q => q.ref.id), ['rec-x'], '只有核对那一次读，不重连已删的节点');
-  assert.ok(v.text().includes('核对结果：Mac 仍是保存前的版本'));
+  assertStaleCheck(v, 'g2');
   assert.ok(!v.text().includes('锚点：Mac'));
   await v.click(v.buttons('保存策略')[0]);
   assert.equal(v.log.calls.length, 1, '没有可连的节点，不写');
-  assert.ok(v.text().includes('保存失败：没有能连上的节点'));
 });
 
-test('单节点核对在途时原节点被删又以同 ID 回来、重连它又没回应：迟到的核对回包只结案，不把这次失效的节点放回候选', async t => {
+test('单节点核对在途时原节点被删又以同 ID 回来、重连它又没回应：迟到的核对回包不结案，不把这次失效的节点放回候选', async t => {
   const reply = deferred(), x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), gate = {};
   const v = await open(t, [x], { answers: { x: { save: unknownSave, status: (input, n) => (gate.status ? gate.status() : statusOf(n)) } } });
   await v.type(v.labelled('组名')[0], 'g2');
@@ -3867,12 +3946,11 @@ test('单节点核对在途时原节点被删又以同 ID 回来、重连它又�
   v.host.down.delete('x');
   reply.resolve(statusOf(x));
   await flush();
-  assert.ok(v.text().includes('核对结果：Mac 仍是保存前的版本'));
+  assertStaleCheck(v, 'g2');
   assert.equal(v.log.queries.length, before, '不凭这份旧回包重连');
   assert.ok(v.text().includes('没有能连上的节点') && v.text().includes('重试连接'));
   await v.click(v.buttons('保存策略')[0]);
   assert.equal(v.log.calls.length, 1, '不写');
-  assert.ok(v.text().includes('保存失败：没有能连上的节点'));
 });
 
 // 首次连接时 Mac 的 status 在途，它的记录被删（目录回调复用这次请求）；旧回包不采纳，按最新目录接着选点，用新的读取确认后连上并载入，无需额外点击或目录变更。
@@ -4020,7 +4098,7 @@ test('没改过草稿时点「重新加载」，Mac 的 status 在途时被删�
   assert.equal(v.log.calls.length, 0);
 });
 
-test('单节点核对触发的重连在途时原节点被删、同 ID 恢复且已不可达：旧回包不当成连上，保存不写；恢复可达后显式保存才发一笔，带草稿与原 base', async t => {
+test('单节点核对触发的重连在途时原节点被删、同 ID 恢复且已不可达：旧回包不当成连上，保存不写；恢复可达后重新核对再显式保存才发一笔，带草稿与原 base', async t => {
   const held = deferred(), x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), gate = {};
   const v = await open(t, [x], { answers: { x: { save: unknownSave, status: (input, n) => (gate.status ? gate.status() : statusOf(n)) } } });
   await v.type(v.labelled('组名')[0], 'g2');
@@ -4042,17 +4120,21 @@ test('单节点核对触发的重连在途时原节点被删、同 ID 恢复且�
   assert.equal(v.labelled('组名')[0].attrs.value, 'g2', '草稿留着');
   await v.click(v.buttons('保存策略')[0]);
   assert.equal(v.log.calls.length, 1, '不向未经有效重连的节点写');
-  assert.ok(v.text().includes('保存失败：没有能连上的节点'));
+  assertStaleCheck(v, 'g2');
   v.host.down.delete('x');
   v.log.feed({ type: 'MODIFIED', id: 'rec-x', entry: entryOf(x) });
   await flush();
   assert.ok(v.text().includes('锚点：Mac'));
   assert.equal(v.log.calls.length, 1, '恢复可达本身不写');
+  const retry = v.log.queries.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(retry).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']]);
+  assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
   await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-x', { generation: 3, editor: 'owner-x' }, ['g2']]);
 });
 
-test('单节点核对触发的重连在途时原节点被删、同 ID 恢复且不可达，旧回包放回前就点「保存策略」：核对期间禁止保存，仍只有首次 save；恢复可达后显式保存才发一笔', async t => {
+test('单节点核对触发的重连在途时原节点被删、同 ID 恢复且不可达，旧回包放回前就点「保存策略」：核对期间禁止保存，仍只有首次 save；恢复可达后重新核对再显式保存才发一笔', async t => {
   const held = deferred(), x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), gate = {};
   let saves = 0;
   const v = await open(t, [x], { answers: { x: {
@@ -4078,14 +4160,16 @@ test('单节点核对触发的重连在途时原节点被删、同 ID 恢复且�
   await flush();
   assert.equal(v.log.calls.length, 1, '删除前发出的旧回包不放行写入');
   assert.ok(!v.text().includes('锚点：Mac') && v.text().includes('没有能连上的节点') && v.text().includes('重试连接'), '不显示已连上');
-  assert.ok(v.text().includes('核对结果：Mac 仍是保存前的版本'));
-  assert.equal(v.labelled('组名')[0].attrs.value, 'g2', '草稿留着');
-  assert.ok(v.text().includes('有尚未保存的修改'));
+  assertStaleCheck(v, 'g2');
   v.host.down.delete('x');
   v.log.feed({ type: 'MODIFIED', id: 'rec-x', entry: entryOf(x) });
   await flush();
   assert.ok(v.text().includes('锚点：Mac'));
   assert.equal(v.log.calls.length, 1, '恢复可达本身不写');
+  const retry = v.log.queries.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(retry).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']]);
+  assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
   await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-x', { generation: 3, editor: 'owner-x' }, ['g2']], '带当前草稿与原完整 base，base 没回退');
   assert.ok(v.text().includes('已保存，新版本是第 4 版'));

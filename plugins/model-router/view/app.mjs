@@ -33,13 +33,17 @@ const records = new Map();                 // 记录 ID → 目录条目
 let ready = false, loadError = null;
 let anchor = null, status = null, connecting = null, notice = null, lastFailure = null, unreachable = false;   // 锚点（节点 ID）、它的 status 回答、正在连的、换锚点的提示、还没交代的失败
 const failed = new Set();                  // 这一轮没回应的节点 ID；它又写了记录（活着）就移出
-const dropped = new Map();                 // 记录 ID → 最近一次 DELETED 的序号（drops）；同 ID 恢复也不抹掉，重载靠它认出在途期间被删过的锚点
+const dropped = new Map();                 // 记录 ID → 最近一次 DELETED 的序号（drops）；同 ID 恢复也不抹掉，核对和重载靠它认出在途期间被删过的节点
 let drops = 0;
 let draft = [], base = null, loaded = false, dirty = false, saving = false, saveNote = null, revision = 0;   // 草稿、加载时的版本、保存后的提示 { kind, text, reload? }、草稿改过几次
 let saved = {}, pending = null;            // 当前基线的 groups（「放弃修改」恢复到它）；结果不明的那次保存 { node, groups, base, revision, checking, reloadable, applied, floor（版本下限，从 base 起）, rollback（待复核的回退版本） }
 const modelLists = new Map();              // 叶子 ID → { state: 'loading' | 'ok' | 'error', ids, error }
 
 const nodes = () => nodesOf([...records.values()]);
+function currentNode(target, sentAt, list) {
+  if (dropped.get(target.id) > sentAt) return;
+  return list.find(node => node.id === target.id && node.owner === target.owner);
+}
 const anchorNode = () => nodes().find(node => node.id === anchor);
 const ref = node => ({ kind: POLICY, id: node.id });
 const leaves = () => status?.leaves ?? [];
@@ -82,8 +86,8 @@ function connect({ autoLoad = true } = {}) {
       const sentAt = drops;
       try {
         const result = await coda.query(ref(next), 'status', {}, { timeout: TIMEOUTS.status });
-        // 请求发出后这个节点从目录里删过（哪怕又以同 ID 回来）或已不在目录里：回包不算连上，不设锚点、status，不载入，接着选点（同 ID 回来的会被新请求重查）。
-        if (dropped.get(next.id) > sentAt || !nodes().some(node => node.id === next.id)) {
+        // 请求发出后这个节点从目录里删过（哪怕又以同 ID 回来）或已不在目录里、持有机变了：回包不算连上，不设锚点、status，不载入，接着选点（同 ID 回来的会被新请求重查）。
+        if (!currentNode(next, sentAt, nodes())) {
           if (anchor === next.id) anchor = null;
           stale = { node: next.id, name: next.name, sentAt, status: result, stale: true };
           continue;
@@ -263,43 +267,46 @@ async function verify(keep) {
     drawFoot();
     return;
   }
-  const list = nodes(), node = list.find(item => item.id === target.id);
-  const current = node?.owner === target.owner && !(dropped.get(target.id) > sentAt);
-  let { version } = result;
-  const atBase = compare(version, mine.base) === 0;
-  // 原节点答复普通核对且记录仍有效就放回候选。若需重连，等它读完再判断本次核对回复是否过时。
-  let render = drawFoot;
-  const restore = !keep && current;
-  const checkBase = restore && atBase && compare(version, mine.floor) >= 0;
-  if (restore) {
+  // 只认请求发出后没被删过、持有机仍相同的记录。重连期间目录也可能变化，判断版本和取快照前再查一次。
+  let list = nodes(), node = currentNode(target, sentAt, list), render = drawFoot;
+  if (!keep && node) {
     failed.delete(target.id);
     if (!anchorNode()) {
       await refresh();
       if (pending !== mine) return;
+      list = nodes();
+      node = currentNode(target, sentAt, list);
       render = drawAll;
     }
   }
   mine.checking = false;
+  if (!node) {
+    const reason = alternate ? '锚点已从目录消失或被替换' : '原节点已从目录消失或被替换';
+    saveNote = { kind: 'error', text: `${keep ? '没有结束等待' : '核对回复已过时'}：${reason}，旧保存结果仍未确认；草稿留着，请重新核对` };
+    render();
+    return;
+  }
+  let { version } = result;
   if (!keep && compare(version, mine.reconnected) < 0) {
     saveNote = { kind: 'error', text: `核对回复已过时：重连 ${target.name} 时已读到更新的${fullText(mine.reconnected, version)}，这次保存的结果仍未确认；草稿留着，可以再核对` };
     render();
     return;
   }
   // 核对回复仍为基线，重连却读到更旧的策略时，按实读的回退版本提示，不用先前回复结案。
-  if (checkBase && mine.reconnected !== undefined) version = mine.reconnected;
+  const atBase = compare(version, mine.base) === 0;
+  if (!keep && atBase && mine.reconnected !== undefined && compare(version, mine.floor) >= 0) version = mine.reconnected;
   const label = version ? versionText(version) : '空策略';
   const lower = compare(version, mine.floor) < 0;
   // 只有原节点的回答能参与旧保存的核对。其他锚点只用于确认用户选择的新基线。
   if (!alternate) {
     if (!lower) mine.floor = version;
-    mine.rollback = current && lower && compare(version, mine.base) >= 0 ? { node, version } : null;
+    mine.rollback = lower && compare(version, mine.base) >= 0 ? { node, version } : null;
   }
   if (keep && (alternate || compare(version, keep.version) === 0)) {
     const snapshot = snapshotOf(version, [node]);
     const changed = connecting || status !== previous || anchor !== previousAnchor;
-    if (alternate && current && !changed) noteAnchorVersion(version);
-    const reason = !current ? (alternate ? '锚点已从目录消失或被替换' : '原节点已从目录消失或被替换')
-      : changed ? '锚点正在连接或状态已变化'
+    if (alternate && !changed) noteAnchorVersion(version);
+    const reason = changed ? '锚点正在连接或状态已变化'
       : alternate && records.has(mine.node.id) ? '原节点已恢复，请重新核对'
       : alternate && compare(version, keep.version) !== 0 ? '锚点实际版本与选择的版本不符'
       : alternate && (lower || compare(version, mine.anchorFloor) < 0) ? '锚点版本低于已知下限'
