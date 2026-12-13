@@ -28,10 +28,12 @@ export function listNodes(doc, panel, world, ui) {
   if (panel === 'prepare') {
     if (ui.busy) return [el(doc, 'button', { className: 'primary', disabled: true, textContent: '正在准备…', dataset: { act: 'prepare' } })];
     const shown = ui.prepared ? PREPARED[ui.prepared.kind](ui.prepared) : { again: '准备管家目录', primary: true };
+    const disabled = Boolean(ui.prepared?.opening);
     return [
       shown.note ? el(doc, 'div', { className: shown.err ? 'note err' : 'note', textContent: shown.note }) : null,
-      shown.control ? el(doc, 'button', { className: 'primary', textContent: shown.control, dataset: { act: 'control' } }) : null,
-      shown.again ? el(doc, 'button', { className: shown.primary ? 'primary' : '', textContent: shown.again, dataset: { act: 'prepare' } }) : null,
+      ui.prepared?.openError ? el(doc, 'div', { className: 'note err', textContent: `打开控制面失败：${ui.prepared.openError}` }) : null,
+      shown.control ? el(doc, 'button', { className: 'primary', disabled, textContent: shown.control, dataset: { act: 'control' } }) : null,
+      shown.again ? el(doc, 'button', { className: shown.primary ? 'primary' : '', disabled, textContent: shown.again, dataset: { act: 'prepare' } }) : null,
     ].filter(Boolean);
   }
   if (panel === 'candidates') {

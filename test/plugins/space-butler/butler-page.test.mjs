@@ -33,10 +33,12 @@ let loaded = 0;
 async function page(t) {
   const elements = new Map(), doc = { listeners: {} };
   const log = { gestures: [], sent: [], bridge: null, posted: [], opened: [], frames: [], layouts: [] };
+  const opens = [];
+  const deferOpen = () => { const call = Promise.withResolvers(); opens.push(call.promise); return call; };
   const coda = {
     platform: 'macos', screens: async () => SCREEN, on() {}, close() {}, layout: async layout => { log.layouts.push(layout); },
     place: async rect => { if ('width' in rect) Object.assign(globalThis, { innerWidth: rect.width, innerHeight: rect.height }); return { ...rect }; },   // 宿主照单放好，视口随之跟上
-    open: async target => { log.opened.push(target); }, postMessage: async message => { log.posted.push(message); return true; },
+    open: async target => { log.opened.push(target); return opens.shift() ?? null; }, postMessage: async message => { log.posted.push(message); return true; },
   };
   const globals = {
     butlerHost: log, window: { coda }, innerWidth: 400, innerHeight: 400, addEventListener() {},
@@ -64,7 +66,7 @@ async function page(t) {
   const prepares = () => log.posted.filter(m => m.type === 'prepareProject');
   const reply = (message, request = prepares().at(-1).request) => log.bridge.handlers.prepared({ type: 'prepared', request, ...message });   // main.mjs 回显这一轮的 request
   const frames = async n => { for (let i = 0; i < n && log.frames.length; i++) { log.frames.shift()(); await flush(); } };   // 至多推进 n 帧，帧循环睡着就停
-  return { log, $, hands, shown, click, escape, world, reply, prepares, frames, tick: ms => t.mock.timers.tick(ms) };
+  return { log, $, hands, shown, click, escape, world, reply, prepares, deferOpen, frames, tick: ms => t.mock.timers.tick(ms) };
 }
 
 // 打开准备面板并点「准备管家目录」：在途。
@@ -94,6 +96,7 @@ test('在途锁：Esc 的两条按键路径、轻点、长按换菜单、拖动�
   assert.deepEqual(p.shown(), ['[正在准备…·禁用]'], 'still the same in-flight panel');
   assert.equal(p.prepares().length, 1, 'sent once');
   p.reply({ ok: true, status: 'pending', actionId: 'a1' });
+  await flush();
   assert.deepEqual(p.shown(), ['已排进控制面待签：要你本人签署后才会创建管家目录。', '[去控制面签署]'], 'a proposal is not an approval');
   assert.deepEqual(p.log.opened, [{ plugin: 'control', view: 'page' }]);
   p.escape();
@@ -116,11 +119,99 @@ test('超时是结果不明：点之前写明会新提的条件与本人签署�
   p.tick(20000);
   assert.deepEqual(p.shown(), [UNKNOWN('等了很久没有回音'), '[去控制面核对]', '[核对并重试准备]']);
   tellsTheRetry(p.shown()[0]);
+  const call = p.deferOpen();
   p.click('去控制面核对');
+  await flush();
+  assert.deepEqual(p.shown(), [UNKNOWN('等了很久没有回音'), '[去控制面核对·禁用]', '[核对并重试准备·禁用]']);
+  call.resolve(null);
   await flush();
   assert.deepEqual(p.log.opened, [{ plugin: 'control', view: 'page' }]);
   assert.equal(p.prepares().length, 1, 'checking the control page proposes nothing');
   assert.equal(p.shown(), null, 'unlocked: the check closes the panel');
+});
+
+const controlCalls = (p, count) => {
+  assert.deepEqual(p.log.opened, Array(count).fill({ plugin: 'control', view: 'page' }));
+  assert.deepEqual(p.log.posted, [{ type: 'prepareProject', request: 1 }]);
+};
+
+for (const [status, note, action, again] of [
+  ['unknown', UNKNOWN('等了很久没有回音'), '去控制面核对', '核对并重试准备'],
+  ['pending', '已排进控制面待签：要你本人签署后才会创建管家目录。', '去控制面签署'],
+  ['reused', '控制面里已有一条待签的提议，签署后才会创建管家目录；它若已被拒，可以重新发起。', '去控制面签署', '重新发起'],
+]) {
+  const buttons = [action, again].filter(Boolean);
+  const ready = buttons.map(label => `[${label}]`);
+  const waiting = buttons.map(label => `[${label}·禁用]`);
+  for (const automatic of status === 'unknown' ? [false] : [false, true]) {
+    test(`${status}：${automatic ? '自动' : '手动'}打开控制面失败保留原说明，只重试打开，收到 null 才关闭`, async t => {
+      const p = await inFlight(t);
+      const auto = status !== 'unknown' && p.deferOpen();
+      if (status === 'unknown') p.tick(20000);
+      else p.reply({ ok: true, status, actionId: 'a1', canForce: status === 'reused' });
+      const count = auto && !automatic ? 2 : 1;
+      if (auto && !automatic) {
+        assert.deepEqual(p.shown(), [note, ...waiting]);
+        controlCalls(p, 1);
+        auto.resolve(null);
+        await flush();
+      }
+      const failed = automatic ? auto : p.deferOpen();
+      if (!automatic) {
+        assert.deepEqual(p.shown(), [note, ...ready]);
+        controlCalls(p, count - 1);
+        p.click(action);
+      }
+      await flush();
+      assert.deepEqual(p.shown(), [note, ...waiting]);
+      p.click(action);
+      if (again) p.click(again);
+      controlCalls(p, count);
+      failed.reject(new Error('控制面连接不可用'));
+      await flush();
+      assert.deepEqual(p.shown(), [note, '打开控制面失败：控制面连接不可用', ...ready]);
+      controlCalls(p, count);
+      const retry = p.deferOpen();
+      p.click(action);
+      assert.deepEqual(p.shown(), [note, ...waiting]);
+      controlCalls(p, count + 1);
+      retry.resolve(null);
+      await flush();
+      assert.equal(p.shown(), null);
+      controlCalls(p, count + 1);
+    });
+  }
+}
+
+for (const late of ['成功', '失败']) {
+  test(`手动核对时 Esc 退出并重开，迟到的${late}不碰新面板`, async t => {
+    const p = await inFlight(t);
+    p.tick(20000);
+    const call = p.deferOpen();
+    p.click('去控制面核对');
+    assert.ok(p.shown());
+    p.escape();
+    assert.equal(p.shown(), null);
+    p.hands().tap();
+    if (late === '成功') call.resolve(null);
+    else call.reject(new Error('旧错误'));
+    await flush();
+    assert.deepEqual(p.shown(), ['[准备管家目录]']);
+    controlCalls(p, 1);
+  });
+}
+
+test('复用后自动打开控制面期间切到菜单，迟到的失败不改变菜单', async t => {
+  const p = await inFlight(t);
+  const call = p.deferOpen();
+  p.reply({ ok: true, status: 'reused', actionId: 'a1', canForce: true });
+  p.hands().long();
+  const menu = p.shown();
+  assert.ok(p.$('list').children.some(node => node.dataset.act === 'settings'));
+  call.reject(new Error('旧错误'));
+  await flush();
+  assert.deepEqual(p.shown(), menu);
+  controlCalls(p, 1);
 });
 
 test('超时是结果不明：核对并重试准备不带 force、只发一次；迟到的回复不再算数；明确拒绝后可以重试', async t => {
@@ -154,6 +245,7 @@ test('超时是结果不明：核对并重试准备不带 force、只发一次�
 test('复用已有的提议：去控制面签并留「重新发起」（带 force）；目录出现就解锁收起，之后的超时与迟到回复不碰重开的面板', async t => {
   const p = await inFlight(t);
   p.reply({ ok: true, status: 'reused', actionId: 'a1', canForce: true });
+  await flush();
   assert.deepEqual(p.shown(), ['控制面里已有一条待签的提议，签署后才会创建管家目录；它若已被拒，可以重新发起。', '[去控制面签署]', '[重新发起]']);
   p.click('重新发起');
   await flush();

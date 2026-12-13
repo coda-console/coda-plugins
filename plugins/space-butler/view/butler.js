@@ -207,14 +207,33 @@ const preparing = prepareFlow({
     if (!locked()) return;
     ui.busy = false; ui.force = outcome.force === true;
     if (outcome.kind === 'done') { close(); return; }
-    if (outcome.kind === 'open' || outcome.kind === 'reused') coda.open({ plugin: 'control', view: 'page' }).catch(warn);
-    ui.prepared = outcome; renderPanel();
+    ui.prepared = outcome;
+    if (outcome.kind === 'open' || outcome.kind === 'reused') openControl({ manual: false });
+    else renderPanel();
   },
 });
 function prepare() {
-  if (ui.busy) return;
+  if (ui.busy || ui.prepared?.opening) return;
   ui.busy = true; renderPanel();
   preparing.start(ui.force);
+}
+
+// 打开控制面只禁用本轮的按钮，不锁面板。退出或换面板后，旧回执不再生效。
+async function openControl({ manual }) {
+  const result = ui.prepared;
+  if (result.opening) return;
+  result.opening = true;
+  result.openError = null;
+  renderPanel();
+  try {
+    await coda.open({ plugin: 'control', view: 'page' });
+  } catch (error) {
+    result.openError = error?.message || (typeof error === 'string' && error) || '请稍后重试';
+  }
+  if (ui.panel !== 'prepare' || ui.prepared !== result) return;
+  result.opening = false;
+  if (manual && !result.openError) close();
+  else renderPanel();
 }
 
 $('list').addEventListener('click', event => {
@@ -224,6 +243,7 @@ $('list').addEventListener('click', event => {
   if (act === 'prepare') prepare();
   else if (act === 'select') { bridge.send({ type: 'selectProject', id }); close(); }
   else if (act === 'thread') { coda.open(`coda://threads/${id}`).catch(warn); close(); }
+  else if (act === 'control' && ui.panel === 'prepare') openControl({ manual: true });
   else if (act === 'control') { coda.open({ plugin: 'control', view: 'page' }).catch(warn); close(); }
   else if (act === 'tuck') { close(); tuck(boot.butler, desk()); }
   else if (act === 'settings') { ui.settingsOpen = !ui.settingsOpen; renderPanel(); }
