@@ -12,6 +12,7 @@ import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/pro
 import { workflowProblem } from '@coda-console/protocol/workflow';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
+const COENABLED = [['composer', 'review']];
 const COPIES = [
   ['desktop-pet/view/float.js', 'space-butler/view/float.js'],
   ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],
@@ -21,6 +22,33 @@ const COPIES = [
 export function copyProblems(root = PLUGINS, copies = COPIES) {
   return copies.filter(([a, b]) => !readFileSync(join(root, a)).equals(readFileSync(join(root, b))))
     .map(([a, b]) => `plugins/${a} 与 plugins/${b} 须逐字相同，改一份要同步另一份`);
+}
+
+function bpmnFiles(dir, id, problems) {
+  const files = [];
+  for (const kind of ['workflows', 'capabilities']) {
+    const folder = `.coda/${kind}`;
+    try {
+      for (const file of readdirSync(join(dir, folder)).sort()) {
+        if (file.endsWith('.bpmn')) files.push({ name: file.slice(0, -'.bpmn'.length), path: `${folder}/${file}` });
+      }
+    } catch (e) {
+      if (e.code !== 'ENOENT') problems.push(`plugins/${id}/${folder}：${e.message}`);
+    }
+  }
+  return files;
+}
+
+// 按名字发起时，流程与能力共用一个命名空间。
+export function coenabledProblems(root = PLUGINS, pairs = COENABLED) {
+  const problems = [];
+  for (const [a, b] of pairs) {
+    const first = new Map(bpmnFiles(join(root, a), a, problems).map(({ name, path }) => [name, path]));
+    for (const { name, path } of bpmnFiles(join(root, b), b, problems)) {
+      if (first.has(name)) problems.push(`plugins/${a}/${first.get(name)} 与 plugins/${b}/${path} 共同启用时名称冲突`);
+    }
+  }
+  return problems;
 }
 
 export async function pluginProblems(dir, id) {
@@ -36,17 +64,9 @@ export async function pluginProblems(dir, id) {
     const instructionProblem = contributionProblem(SCHEMAS['instructions.json'], manifest, 'instructions', dir);
     if (instructionProblem) problems.push(`plugins/${id}/package.json：${instructionProblem}`);
   }
-  for (const kind of ['workflows', 'capabilities']) {
-    const folder = join(dir, '.coda', kind);
-    let files;
-    try { files = readdirSync(folder).filter(file => file.endsWith('.bpmn')).sort(); } catch (e) {
-      if (e.code !== 'ENOENT') problems.push(`plugins/${id}/.coda/${kind}：${e.message}`);
-      continue;
-    }
-    for (const file of files) {
-      const found = await workflowProblem(readFileSync(join(folder, file), 'utf8'), file.slice(0, -'.bpmn'.length));
-      if (found) problems.push(`plugins/${id}/.coda/${kind}/${file}：${found}`);
-    }
+  for (const { name, path } of bpmnFiles(dir, id, problems)) {
+    const found = await workflowProblem(readFileSync(join(dir, path), 'utf8'), name);
+    if (found) problems.push(`plugins/${id}/${path}：${found}`);
   }
   return problems;
 }
@@ -54,7 +74,7 @@ export async function pluginProblems(dir, id) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const ids = readdirSync(PLUGINS).sort(), problems = [];
   for (const id of ids) problems.push(...await pluginProblems(join(PLUGINS, id), id));
-  problems.push(...copyProblems());
+  problems.push(...copyProblems(), ...coenabledProblems());
   for (const problem of problems) console.error(problem);
   if (problems.length) process.exit(1);
   console.log(`${ids.length} 个插件的清单与工作流都通过静态校验`);

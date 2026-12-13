@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="clean-acceptance-definitions" targetNamespace="https://coda.pub/plugins/review">
-  <process id="clean-acceptance" name="清理人用验收实例" isExecutable="true" coda:title="清理人用验收实例">
+  <process id="review-clean-acceptance" name="清理人用验收实例" isExecutable="true" coda:title="清理人用验收实例">
     <startEvent id="due" name="到点" coda:scope="machine">
       <timerEventDefinition>
         <timeCycle xsi:type="tFormalExpression">R/PT30M</timeCycle>
