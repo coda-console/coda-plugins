@@ -8,7 +8,7 @@
 // 同一持有机上同一 id 的保存与删除互斥（按持有机 + id 认，别机的同名来源不受影响）。删除一律是条件删除：绑定确认时看到的持有机、id 与配置版本，版本对不上持有机回 409、什么也没动。
 // 明确拒绝只证明那一次没写。有未决请求时，原机当前版本必须高于所有未决删除目标，才能零写入保留。
 // 外来文字（名称、地址、型号、错误）只经 textContent / 文本节点渲染。
-import { AUTH_MODES, CAPABILITIES, PROTOCOLS, finiteProblem, normalizeSource, publicConfig } from '../lib/protocols.mjs';
+import { AUTH_MODES, CAPABILITIES, LIMITS, PROTOCOLS, finiteProblem, normalizeSource, publicConfig } from '../lib/protocols.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
 
 export const PROTOCOL_LABELS = {
@@ -28,9 +28,16 @@ const PREVIEW = 20;
 const MAX_MODELS = 200;
 const adminUrl = (owner, path) => `coda-view://service/source-admin${path}?coda-machine=${encodeURIComponent(owner)}`;
 
+function adminRequest(owner, path, body) {
+  const url = adminUrl(owner, path);
+  const options = body === undefined ? { method: 'GET' } : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
+  return { url, options };
+}
+const admin = (owner, path, body) => sendAdmin(adminRequest(owner, path, body));
+
 // 持有机明确回了 4xx 的错误带 refused（什么也没写）；fetch 失败、5xx 都是结果不明。
-async function admin(owner, path, body) {
-  const response = await fetch(adminUrl(owner, path), body === undefined ? { method: 'GET' } : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+async function sendAdmin({ url, options }) {
+  const response = await fetch(url, options);
   const data = await response.json().catch(() => null);
   if (!response.ok) throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { status: response.status, refused: response.status >= 400 && response.status < 500 });
   return data;
@@ -68,6 +75,16 @@ const jsonObject = (text, label) => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} 须为 JSON 对象`);
   return value;
 };
+
+// 与持有机 jsonProblem 一样，根对象为第 0 层，对象成员和数组元素（包括标量）各加一层。
+function tooDeep(value) {
+  for (const stack = [[value, 0]]; stack.length;) {
+    const [item, depth] = stack.pop();
+    if (depth > LIMITS.depth) return true;
+    if (item !== null && typeof item === 'object') for (const child of Object.values(item)) stack.push([child, depth + 1]);
+  }
+  return false;
+}
 
 // nodes()：已知节点（{ owner, name, local }）；sources()：锚点 status 里全空间的 Source 摘要；refresh()：重读锚点 status 并重画。
 export function createSources({ nodes, sources, refresh }) {
@@ -321,16 +338,20 @@ export function createSources({ nodes, sources, refresh }) {
       config = configOf();
       const odd = finiteProblem(config.extraBody);
       if (odd) throw new Error(`extraBody ${odd}（如超出范围的 1e400），发出去会被改成 null；改成有限数字或 null 后再保存`);
+      if (tooDeep(config.extraBody)) throw new Error(`保存失败：extraBody 嵌套超过 ${LIMITS.depth} 层`);
       body = { ...config, ...keyFields(), ...(form.editing ? { expectedRevision: form.revision } : { createOnly: true }) };
     } catch (error) { refuse(message(error)); return; }
     const own = form, owner = formOwner(), editing = form.editing, action = body.apiKeyAction;
+    let request;
+    try { request = adminRequest(owner, '/sources', body); }
+    catch { refuse('保存请求构造失败，未发出，请检查配置后再保存'); return; }
     own.sent = { owner, editing, action, config, revision: form.revision };
     own.phase = 'saving'; own.note = null; own.rekey = false;
     opening.clear();   // 保存一开始，此前发出的编辑读取都作废：晚到的回包不挂表单，也不清这次保存的提示与草稿
     wipe();
     draw();
     try {
-      const saved = await admin(owner, '/sources', body);
+      const saved = await sendAdmin(request);
       note = { kind: 'ok', text: `已${editing ? '保存' : '新建'}「${saved.name}」到 ${nameOf(owner)}（配置第 ${saved.configRevision} 版）` };
       form = null;
       draw();

@@ -2558,25 +2558,79 @@ test('extraBody 里超出范围的数字（1e400 解析成 Infinity）：不发�
   }
 });
 
-test('提交前的非有限数字检查只管 extraBody、不靠深递归：4500 层只含有限数字的 extraBody 照常发出，由持有机按原深度规则拒绝；headers 里的数字也照原路径由持有机拒绝；草稿都留着，没有调用栈异常', async t => {
-  const stored = [entry(1, { configRevision: 3, keySet: true })], received = [], holder = lossyHolder(stored);
-  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': body => { received.push(body); return holder(body); } } } });
+test('提交前的非有限数字检查只管 extraBody，17 层与 4500 层就地拒绝，16 层可提交', async t => {
+  const stored = [entry(1, { configRevision: 3, keySet: true })];
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored } } });
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  const key = v.labelled('API Key')[0];
+  key.value = SECRET;
+  await v.type(key, SECRET);
   const deep = `${'{"a":'.repeat(4500)}1${'}'.repeat(4500)}`;
-  for (const [label, key, text, problem] of [
-    ['深层有限数字', '额外请求体 extraBody', deep, '保存失败：extraBody 嵌套超过 16 层'],
-    ['headers 里的数字', '额外请求头 headers', '{"x-a": 1e400}', '保存失败：headers.x-a 须为至多 1024 个字符、不含换行与控制字符的字符串'],
-  ]) {
-    await v.type(v.labelled(key)[0], text);
+  const nested = depth => `{"a":${'['.repeat(depth - 1)}1${']'.repeat(depth - 1)}}`;
+  const overflow = '{"limit": 1e400}';
+  for (const text of [deep, nested(17), overflow]) {
+    await v.type(v.labelled('额外请求体 extraBody')[0], text);
     await v.click(v.buttons('保存')[0]);
-    const page = v.text();
-    assert.ok(page.includes(problem), label);
-    assert.ok(!/stack|调用栈|非有限数字/i.test(page), `${label}：不报调用栈溢出，也不替 headers 提前判定`);
-    assert.deepEqual([v.labelled('标识 id').length, v.labelled(key)[0].textContent, v.buttons('保存')[0].attrs.disabled, v.buttons('核对保存结果').length], [1, text, undefined, 0], `${label}：明确拒绝，草稿留着、可改了再存`);
-    assert.deepEqual([stored[0].configRevision, stored[0].extraBody, stored[0].headers], [3, {}, {}], `${label}：原机什么也没写`);
-    await v.type(v.labelled(key)[0], '');
+    if (text === overflow) assert.match(v.text(), /extraBody 含非有限数字/);
+    else {
+      assert.match(v.text(), /保存失败：extraBody 嵌套超过 16 层/);
+      assert.doesNotMatch(v.text(), /非有限数字/);
+    }
+    assert.doesNotMatch(v.text(), /stack|调用栈|保存结果未知|Key 已清除/i);
+    assert.equal(v.admin.posts().length, 0);
+    assert.deepEqual([v.labelled('标识 id').length, v.labelled('额外请求体 extraBody')[0].textContent, v.buttons('保存')[0].attrs.disabled, v.buttons('核对保存结果').length], [1, text, undefined, 0]);
+    assert.equal(key.value, SECRET);
+    assert.deepEqual([stored[0].configRevision, stored[0].extraBody, stored[0].headers], [3, {}, {}]);
   }
-  assert.equal(received.length, 2, '两次都照原路径发给持有机');
+  await v.type(v.labelled('额外请求体 extraBody')[0], nested(16));
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().length, 1);
+  const { expectedRevision, apiKeyAction, apiKey, ...config } = v.admin.posts()[0].body;
+  assert.equal(normalizeSource(config).problem, undefined);
+  assert.deepEqual([config.extraBody, expectedRevision, apiKeyAction, apiKey, key.value], [JSON.parse(nested(16)), 3, 'set', SECRET, '']);
+  assert.match(v.text(), /已保存「/);
+  assert.equal(v.labelled('标识 id').length, 0);
+});
+
+test('提交前的非有限数字检查只管 extraBody，headers 里的数字由持有机拒绝，已提交的 Key 须重填', async t => {
+  const stored = [entry(1, { configRevision: 3, keySet: true })];
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': lossyHolder(stored) } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  const text = '{"x-a": 1e400}';
+  await v.type(v.labelled('额外请求头 headers')[0], text);
+  const key = v.labelled('API Key')[0];
+  key.value = SECRET;
+  await v.type(key, SECRET);
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.admin.posts().map(({ body }) => [body.apiKeyAction, body.apiKey]), [['set', SECRET]]);
+  assert.ok(v.text().includes('保存失败：headers.x-a 须为至多 1024 个字符、不含换行与控制字符的字符串；提交的 API Key 已清除，请重新填写'));
+  assert.doesNotMatch(v.text(), /stack|调用栈|非有限数字|保存结果未知/i);
+  assert.deepEqual([v.labelled('标识 id').length, v.labelled('额外请求头 headers')[0].textContent, v.buttons('保存')[0].attrs.disabled, v.buttons('核对保存结果').length], [1, text, undefined, 0]);
+  assert.deepEqual([stored[0].configRevision, stored[0].extraBody, stored[0].headers], [3, {}, {}]);
+  assert.equal(v.labelled('API Key')[0].value, '');
+  await v.type(v.labelled('额外请求头 headers')[0], '');
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().length, 1);
+  assert.match(v.text(), /上次提交的 API Key 已清除，请重新填写后再保存/);
+});
+
+test('保存请求序列化失败时尚未发出，保留 Key 和可改草稿，不进入核对', async t => {
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1)] } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '新名');
+  const key = v.labelled('API Key')[0];
+  key.value = SECRET;
+  await v.type(key, SECRET);
+  const stringify = JSON.stringify;
+  t.mock.method(JSON, 'stringify', (value, ...args) => {
+    if (value?.apiKeyAction) throw new RangeError('序列化失败');
+    return stringify(value, ...args);
+  });
+  await v.click(v.buttons('保存')[0]);
+  assert.equal(v.admin.posts().length, 0);
+  assert.match(v.text(), /保存请求构造失败，未发出/);
+  assert.doesNotMatch(v.text(), /保存结果未知/);
+  assert.deepEqual([v.labelled('名称')[0].attrs.value, v.labelled('API Key')[0].value, v.buttons('保存')[0].attrs.disabled, v.buttons('核对保存结果').length], ['新名', SECRET, undefined, 0]);
 });
 
 test('删除在途：确认与进度留在原处，取消与删除都锁着、重复点只发一次，这一条不能编辑；结果不明先核对原持有机', async t => {
