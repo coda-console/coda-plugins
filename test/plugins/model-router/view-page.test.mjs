@@ -375,9 +375,10 @@ test('校验：页面用 lib/policy.mjs 的规则，不通过就不发请求，�
 });
 
 test('超过记录大小上限也在本地拦下（validateSnapshot 的字节上限）', async t => {
-  const huge = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`g${i}`, { tiers: [{ name: '免费', members: Array.from({ length: 64 }, (_, j) => [1, `${'m'.repeat(60)}${i}-${j}`]) }] }]));
+  const huge = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`g${i}`, { tiers: [{ name: '免费', members: Array.from({ length: 64 }, (_, j) => [1, `${'m'.repeat(90)}${i}-${j}`]) }] }]));
   const v = await open(t, [node('x', 'Mac', { local: true, spec: huge })]);
-  await v.type(v.labelled('组名')[0], 'g0-renamed');
+  // 载入时未超限，填入标准型号后才超过 56 KiB。
+  for (const input of v.labelled('标准型号')) await v.type(input, '型'.repeat(200));
   await v.click(v.buttons('保存策略')[0]);
   assert.match(v.text(), /不能保存：快照序列化后超过 \d+ 字节/);
   assert.deepEqual(v.log.calls, []);
@@ -2801,6 +2802,52 @@ async function conflicted(t, rigStatus) {
   return v;
 }
 
+for (const reload of [true, false]) test(`${reload ? '放弃并重载' : '普通核对'}遇到同版无效快照：重画后仍保稿锁定，修复后可手动重试`, async t => {
+  const x = { ...X }, y = { ...Y };
+  const v = await open(t, [x, y], { answers: { x: { save: unknownSave } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  const version = [4, 'owner-x'], ours = { mine: GROUPS.g };
+  publish(v, x, version, ours);
+  publish(v, y, version, ours);
+  if (reload) {
+    await v.click(v.buttons('核对保存结果')[0]);
+    await v.type(v.labelled('组名')[0], 'newer');
+  }
+  const target = reload ? y : x, action = reload ? '放弃修改并重新加载' : '核对保存结果';
+  const entry = entryOf(target);
+  entry.spec.groups = { g: {} };
+  v.log.feed({ type: 'MODIFIED', entry });
+  await v.click(v.buttons(action)[0]);
+  await v.click(v.buttons('刷新')[0]);
+  assert.match(v.text(), reload ? /没有重新加载.*快照无效.*重试/ : /核对.*快照无效.*再核对/);
+  assert.doesNotMatch(v.text(), /已保存|没有生效|不是这次提交写下/);
+  assert.equal(v.labelled('组名')[0].attrs.value, reload ? 'newer' : 'mine');
+  assert.match(v.text(), /有尚未保存的修改/);
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+  assert.equal(v.buttons('核对保存结果')[0].attrs.disabled, undefined);
+  assert.deepEqual(v.buttons('放弃修改并重新加载').map(button => button.attrs.disabled), reload ? [undefined] : []);
+  const reads = reload ? ['rec-x', 'rec-y', 'rec-x', 'rec-y', 'rec-y'] : ['rec-x', 'rec-y', 'rec-x', 'rec-y'];
+  assert.deepEqual(v.log.queries.map(q => q.ref.id), reads);
+  assert.equal(v.log.calls.length, 1);
+  publish(v, target, version, ours);
+  await v.click(v.buttons(action)[0]);
+  assert.deepEqual(v.log.queries.slice(reads.length).map(q => [q.ref.id, q.operation]), [[entry.id, 'status']]);
+  assert.equal(v.log.calls.length, 1);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'mine');
+  if (reload) {
+    assert.doesNotMatch(v.text(), /有尚未保存的修改|没有重新加载/);
+    assert.equal(v.buttons('核对保存结果').length, 0);
+    await v.type(v.labelled('组名')[0], 'again');
+    await v.click(v.buttons('保存策略')[0]);
+    assert.deepEqual([v.log.calls.length, lastSave(v.log).input.base], [2, versionOf(y)]);
+  } else {
+    assert.match(v.text(), /已应用第 4 版.*尚未确认写入磁盘/);
+    assert.equal(v.buttons('放弃修改并重新加载')[0].attrs.disabled, undefined);
+    assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
+  }
+});
+
 test('待核对冲突时放弃并重载，但这次 status 的版本缺快照：不清稿、不丢核对入口，提示可重试；快照到了再重载才替换', async t => {
   const rigStatus = {};
   const v = await conflicted(t, rigStatus);
@@ -3891,6 +3938,22 @@ async function checkRigBase(v, source) {
     [['rec-y', 'save', { base: versionOf(source), groups: { typing: Object.values(entryOf(source).spec.groups)[0] } }]]);
   assert.ok(v.text().includes(source === X ? '策略已被别处更新，你的修改没有保存' : '已保存，新版本是第 5 版'));
 }
+
+test('无修改稿重载遇到可转换但无效的快照，放弃和提交仍使用原基线', async t => {
+  const { v, reply } = await startRigReload(t, rigCurrent);
+  const entry = entryOf(rigCurrent);
+  entry.spec.groups['rig-current'].paidFallback = 'false';
+  v.log.feed({ type: 'MODIFIED', entry });
+  reply.resolve(statusOf(rigCurrent));
+  await flush();
+  assert.match(v.text(), /没有重新加载.*快照无效.*重试/);
+  assert.deepEqual(editorInputs(v), [['g'], ['m1', 'm2']]);
+  await v.type(v.labelled('组名')[0], 'temporary');
+  await v.click(v.buttons('放弃修改')[0]);
+  assert.deepEqual(editorInputs(v), [['g'], ['m1', 'm2']]);
+  await v.type(v.labelled('组名')[0], 'typing');
+  await checkRigBase(v, X);
+});
 
 for (const retry of [true, false]) test(`无修改稿重载时 Mac 超时，rig 第 4 版缺快照，补齐后${retry ? '明确重试才载入新组与新基线' : '不重试仍按 Mac 第 3 版放弃和提交'}`, async t => {
   const y = mutable('y', 'rig', { version: [2, 'owner-y'] });

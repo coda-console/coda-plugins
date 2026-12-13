@@ -133,14 +133,26 @@ async function viaAnchor(operation, input, { safe, tried = {} }) {
 }
 
 // 草稿取自「锚点已应用的那一版」：status 里的版本对应的快照在节点记录里（锚点自己的优先）；记录还没同步到页面就先不给编辑。
-// 版本为 null 是确实还没有策略（空快照）；有版本却找不到快照是 undefined。
-const snapshotOf = version => (version ? [anchorNode(), ...nodes()].find(node => node && compare(node.version, version) === 0)?.spec : { groups: {} });
-function loadDraft(version = status.version) {
-  const snapshot = snapshotOf(version);
-  loaded = Boolean(snapshot); dirty = false; saveNote = null;
-  draft = snapshot ? toDraft(snapshot.groups) : [];
-  saved = snapshot ? snapshot.groups : {};
-  base = snapshot ? version : null;
+// 只有明确的 null 表示无策略。先选定同版记录再校验，不用其他节点的同版内容掩盖首选记录的错误。
+function snapshotOf(version, candidates = [anchorNode(), ...nodes()]) {
+  if (version === null) return { version, groups: {}, draft: [] };
+  if (validateVersion(version)) return { problem: '策略版本无效' };
+  const snapshot = candidates.find(node => node && compare(node.version, version) === 0)?.spec;
+  if (!snapshot) return;
+  try {
+    if (validateSnapshot(snapshot)) return { problem: '策略快照无效' };
+    return { version, groups: snapshot.groups, draft: toDraft(snapshot.groups) };
+  } catch {
+    return { problem: '策略快照无法转换为草稿' };
+  }
+}
+function loadDraft(snapshot = snapshotOf(status.version)) {
+  if (!snapshot || snapshot.problem) {
+    if (loaded || snapshot) saveNote = { kind: 'error', text: `没有载入：${snapshot?.problem ?? '策略快照还没同步到本页'}，可以重试` };
+    return;
+  }
+  draft = snapshot.draft; saved = snapshot.groups; base = snapshot.version;
+  loaded = true; dirty = false; saveNote = null;
 }
 
 async function refresh(options) {
@@ -161,14 +173,15 @@ async function reload() {
   const round = ++reloads, sent = revision, held = pending;
   const got = await refresh({ autoLoad: false }), version = got?.status.version;
   if (round !== reloads) return;
-  const snapshot = got ? snapshotOf(version) : undefined;
+  const snapshot = got && snapshotOf(version);
   const problem = saving || pending !== held ? '这期间开始了保存或核对' : revision !== sent ? '这期间草稿又有新的修改' : !got ? '连不上节点'
     : got.stale ? '锚点在这期间从目录里消失了'
+    : snapshot?.problem ? snapshot.problem
     : held?.floor && compare(version, held.floor) < 0 ? `锚点 ${got.name} 已应用的是${version ? fullText(version, held.floor) : '空策略'}，比核对到的 ${held.node.name} ${fullText(held.floor, version)}旧，等它同步后再重试`
-      : !snapshot ? `锚点已应用的${versionText(version)}还没同步到本页` : null;
+    : !snapshot ? `锚点已应用的${versionText(version)}还没同步到本页` : null;
   const unconfirmed = held?.applied && pending === held ? `；${held.node.name} 的${versionText(held.applied)}仍尚未确认写入磁盘，节点重启可能退回旧策略` : '';
   if (problem) saveNote = { kind: 'error', text: `没有重新加载：${problem}，草稿留着，可以重试或再核对${unconfirmed}`, reload: saveNote?.reload };
-  else { pending = null; loadDraft(version); }
+  else { loadDraft(snapshot); pending = null; }
   drawAll();
 }
 
@@ -218,7 +231,7 @@ async function save() {
 // 所以不结案、不推进 base 与「放弃修改」的基线、不清草稿与未保存标记；否则（被取代或不是这次的）确认不了。两种都留着核对，可放弃修改并重新加载。
 // 不从别的节点挑一份旧的匹配快照结案；核对失败可以再核对。这笔保存的版本下限 pending.floor 从提交时的 base 起算，每次读到的原节点版本都抬高它（只升不降，缺快照也算），之后的重新加载不载入比它旧的版本；
 // 读到比下限旧的版本（低于提交基线，或核对到新版后退回原 base，如节点重启）是版本回退：结果仍未确认，什么都不结案、不解锁，目录里有那一版的快照也不当成别处更新。
-const sameGroups = (a, b) => JSON.stringify(toGroups(toDraft(a))) === JSON.stringify(b);
+const sameGroups = (a, b) => JSON.stringify(toGroups(a)) === JSON.stringify(b);
 // 其他锚点读到的新版只限制手动采用的基线，不改变原节点的核对结论或回退判断。
 function noteAnchorVersion(version) {
   if (!validateVersion(version) && compare(version, pending.anchorFloor) > 0) pending.anchorFloor = version;
@@ -282,6 +295,7 @@ async function verify(keep) {
     mine.rollback = current && lower && compare(version, mine.base) >= 0 ? { node, version } : null;
   }
   if (keep && (alternate || compare(version, keep.version) === 0)) {
+    const snapshot = snapshotOf(version, [node]);
     const changed = connecting || status !== previous || anchor !== previousAnchor;
     if (alternate && current && !changed) noteAnchorVersion(version);
     const reason = !current ? (alternate ? '锚点已从目录消失或被替换' : '原节点已从目录消失或被替换')
@@ -289,15 +303,15 @@ async function verify(keep) {
       : alternate && records.has(mine.node.id) ? '原节点已恢复，请重新核对'
       : alternate && compare(version, keep.version) !== 0 ? '锚点实际版本与选择的版本不符'
       : alternate && (lower || compare(version, mine.anchorFloor) < 0) ? '锚点版本低于已知下限'
-      : compare(node.version, version) !== 0 || (version && validateSnapshot(node.spec)) ? '节点的策略快照还没同步到本页或无效'
+      : compare(node.version, version) !== 0 || !snapshot || snapshot.problem ? '节点的策略快照还没同步到本页或无效'
       : compare(highest(list), version) > 0 || (anchor && anchor !== node.id && compare(status.version, version) > 0) ? '其他节点已有更新的策略' : null;
     if (reason) saveNote = { kind: 'error', text: `没有结束等待：${reason}，旧保存结果仍未确认；草稿留着，可以重试` };
     else {
       // 新基线只用于下一次手动保存与放弃修改，保留草稿（包括核对期间的输入）和未保存标记。
       failed.delete(node.id);
       anchor = node.id; status = result; unreachable = false; notice = null;
-      base = version; saved = version ? node.spec.groups : {}; pending = null;
-      const warning = sameGroups(saved, toGroups(draft)) ? '' : '，草稿与当前策略不同，保存会覆盖当前策略';
+      base = version; saved = snapshot.groups; pending = null;
+      const warning = sameGroups(snapshot.draft, toGroups(draft)) ? '' : '，草稿与当前策略不同，保存会覆盖当前策略';
       saveNote = { kind: 'error', text: `已结束等待，旧保存结果仍未确认。当前以 ${node.name} 的${version ? fullText(version) : label}为基线，草稿已保留${warning}，请确认后再手动保存或放弃修改` };
       drawAll();
       return;
@@ -305,16 +319,18 @@ async function verify(keep) {
     drawFoot();
     return;
   }
-  const snapshot = [node, ...list].find(item => item && compare(item.version, version) === 0)?.spec;
+  const snapshot = snapshotOf(version, [node, ...list]);
   if (lower) {
     const above = compare(mine.floor, mine.base) === 0 ? '这次保存提交时基于的' : '之前核对到的';
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 现在是${version ? fullText(version, mine.floor) : '空策略'}，比${above}${fullText(mine.floor, version)}旧（版本回退，可能节点重启），这次保存的结果仍未确认；草稿留着，可以再核对${mine.reloadable ? '，或放弃修改并重新加载' : ''}`, reload: mine.reloadable };
+  } else if (snapshot?.problem) {
+    saveNote = { kind: 'error', text: `核对失败：${mine.node.name} 的${label}${snapshot.problem}，保存结果仍未知；草稿留着，可以再核对` };
   } else if (atBase) {
     pending = null;
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 仍是保存前的版本，这次保存没有生效；草稿留着，可以再保存` };
   } else if (!snapshot) {
     saveNote = { kind: 'error', text: `核对：${mine.node.name} 已是${label}，这一版还没同步到本页，稍后再核对` };
-  } else if (compare(version, mine.base) > 0 && version.editor.toLowerCase() === mine.node.owner.toLowerCase() && sameGroups(snapshot.groups, mine.groups)) {
+  } else if (compare(version, mine.base) > 0 && version.editor.toLowerCase() === mine.node.owner.toLowerCase() && sameGroups(snapshot.draft, mine.groups)) {
     mine.reloadable = true; mine.applied = version;
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 已应用${label}，由它编辑、内容与这次提交的一致；但没收到这次保存的成功回执，尚未确认写入磁盘，节点重启可能退回旧策略${revision !== mine.revision ? '；之后又有新的修改，还没保存' : ''}。草稿留着，可以再核对，或放弃修改并重新加载这一版后再改再存`, reload: true };
   } else {
