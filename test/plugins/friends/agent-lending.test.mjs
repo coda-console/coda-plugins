@@ -2044,3 +2044,19 @@ test('the gateway accepts 32 residual meta tools and drops only capabilities at 
   assert.equal(gateway.targets()[0].catalog.capabilities, undefined);
   assert.deepEqual(gateway.targets()[0].catalog.readiness, readiness);
 });
+
+test('directed v2 catalog accepts 64 KiB and reports too_large one byte over without replacing the signed record', async t => {
+  const h = await lentQuota(t);
+  await legacyGrant(h, F1M, AGY, { label: '借用' });
+  const catalog = () => h.accord.records.find(record => record.kind === KIND_AGENT_TARGETS);
+  const size = () => Buffer.byteLength(JSON.stringify(catalog().body));
+  const remaining = 65536 - size();
+  const title = antigravitySpec().title + '界'.repeat(Math.floor(remaining / 3)) + 'x'.repeat(remaining % 3);
+  h.changeAgent(AGY, antigravitySpec({ title }));
+  await until(() => size() === 65536, '目录恰好达到 64 KiB');
+  const last = structuredClone(catalog());
+  h.changeAgent(AGY, antigravitySpec({ title: title + 'x' }));
+  await until(() => h.errors.some(error => error.code === 'too_large'), '目录超限');
+  assert.match(h.errors.find(error => error.code === 'too_large').message, /65537 字节/);
+  assert.deepEqual(catalog(), last);
+});

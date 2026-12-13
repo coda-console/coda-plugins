@@ -374,6 +374,24 @@ const mcpAnswer = (message, result) => ({ status: 200, headers: { 'content-type'
 const codaOffered = { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['workspace', 'coda'] } } };
 const codaTools = { tools: [{ name: 'workflow_task', inputSchema: { type: 'object' } }] };
 
+for (const workspace of [false, true]) test(`agy splits slash words only without workspace (workspace=${workspace})`, async t => {
+  const call = await coreBackend(t, toolNames, { mcp: (server, message) => {
+    if (server === 'coda' && message.method === 'tools/list') return mcpAnswer(message, codaTools);
+  } });
+  const friendMcpNames = workspace ? ['workspace', 'coda'] : ['coda'];
+  await call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames } } });
+  const { result: { sessionId } } = await call(2, 'session/new', { cwd: '/project', mcpServers: [] });
+  const text = text => ({ type: 'text', text });
+  const image = { type: 'image', mimeType: 'image/png', data: png };
+  const blocks = [text('上下文\n请看 /plan 和 /Users/foo'), image, text('/learn\t/grill-me a/b / '),
+    text('//plan'), text('a //plan /x')];
+  const { result } = await call(3, 'session/prompt', { sessionId, prompt: blocks });
+  assert.deepEqual(result._meta.prompt, workspace ? blocks : [
+    text('上下文\n请看 /'), text('plan 和 /'), text('Users/foo'), image, text('/'), text('learn\t/'), text('grill-me a/b / '),
+    text('//'), text('plan'), text('a //'), text('plan /'), text('x'),
+  ]);
+});
+
 test('a `coda` tool list that fails once is asked again, and the first turn calls `coda`', async t => {
   let lists = 0;
   const call = await coreBackend(t, toolNames, { mcp: (server, message) => {

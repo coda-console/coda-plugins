@@ -94,7 +94,7 @@ async function login(signal) {
 }
 
 async function native(directory, token, signal, mcp, receive = () => {}) {
-  const run = { directory, signal, flush: [] };
+  const run = { directory, signal, flush: [], workspaceMode: 'off' };
   run.turns = turnState(run);
   const pending = new Map();
   let next = 0, stderr = '', reading, ended = false;

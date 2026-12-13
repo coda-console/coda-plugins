@@ -248,9 +248,10 @@ export class ClaudeSession {
       // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
       if (this.borrowed) {
         const offered = _meta?.coda?.friendMcpNames ?? this.offered;
+        this.borrowed.noWorkspace = Array.isArray(offered) && !offered.includes('workspace');
         this.borrowed.names = Array.isArray(offered) ? offered.filter(name => typeof name === 'string'
           && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['controller', 'workspace'].includes(name)).slice(0, 32) : [];
-        this.borrowed.root = !!this.borrowed.server && (!Array.isArray(offered) || offered.includes('workspace'));
+        this.borrowed.root = !!this.borrowed.server && !this.borrowed.noWorkspace;
         if (this.borrowed.probeRoot && !Array.isArray(offered) && !_meta?.coda?.probe) {
           const timeout = AbortSignal.timeout(retryBudget(this.env, 10_000));
           const signal = this.borrowed.isolated?.signal;
@@ -1037,7 +1038,7 @@ export class ClaudeSession {
   }
   // Until the native init says which commands are the terminal's own, the list is not known.
   announceCommands() {
-    if (this.terminal === null) return;
+    if (this.packaged || this.borrowed?.noWorkspace || this.terminal === null) return;
     this.update(this.sessionId, { sessionUpdate: 'available_commands_update', availableCommands: this.commands.filter(c => !this.terminal.includes(c.name))
       .map(c => ({ name: c.name, description: c.description ?? '', ...(c.argumentHint ? { input: { hint: c.argumentHint } } : {}) })) });
   }
