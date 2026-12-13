@@ -296,6 +296,8 @@ async function verify(keep) {
     return;
   }
   let { version } = result;
+  // 目录推进能让回复过时，但有效原节点实读的完整版本仍约束重载，缺快照也算。
+  if (!alternate && compare(version, mine.floor) > 0) mine.floor = version;
   if (!keep && compare(version, mine.reconnected) < 0) {
     saveNote = { kind: 'error', text: `核对回复已过时：重连 ${target.name} 时已读到更新的${fullText(mine.reconnected, version)}，这次保存的结果仍未确认；草稿留着，可以再核对` };
     render();
@@ -312,10 +314,7 @@ async function verify(keep) {
   const label = version ? versionText(version) : '空策略';
   const lower = compare(version, mine.floor) < 0;
   // 只有原节点的回答能参与旧保存的核对。其他锚点只用于确认用户选择的新基线。
-  if (!alternate) {
-    if (!lower) mine.floor = version;
-    mine.rollback = lower && compare(version, mine.base) >= 0 ? { node, version } : null;
-  }
+  if (!alternate) mine.rollback = lower && compare(version, mine.base) >= 0 ? { node, version } : null;
   if (keep && (alternate || compare(version, keep.version) === 0)) {
     const snapshot = snapshotOf(version, [node]);
     const changed = connecting || status !== previous || anchor !== previousAnchor;

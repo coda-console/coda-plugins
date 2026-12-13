@@ -1406,16 +1406,82 @@ for (const [scenario, pushed] of [
   assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation, c.input.base]), [['rec-x', 'save', versionOf(X)]]);
 });
 
-test('普通核对期间目录推到第 6 版，过时的第 5 版回复和目录都不抬高实读下限', async t => {
+test('目录先推第 6 版再退回第 3 版，原机只实读到第 3 版，重新核对基线仍可解锁', async t => {
+  const { v, x, reply } = await holdDirectoryCheck(t);
+  publish(v, x, [6, 'owner-x'], GROUPS);
+  publish(v, x, X.version, GROUPS);
+  reply.resolve(statusOf(X));
+  await flush();
+  assertStaleCheck(v, 'mine');
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, undefined);
+  assert.equal(v.log.calls.length, 1);
+});
+
+test('普通核对期间目录推到第 6 版，实读第 5 版不结案，再读第 4 版按从第 5 版回退处理', async t => {
   const { v, x, reply } = await holdDirectoryCheck(t);
   publish(v, x, [6, 'owner-x'], GROUPS);
   reply.resolve(statusOf({ ...X, version: [5, 'owner-x'] }));
   await flush();
   assertStaleCheck(v, 'mine');
-  x.version = X.version;
+  publish(v, x, [4, 'owner-x'], { mine: GROUPS.g });
   await v.click(v.buttons('核对保存结果')[0]);
-  assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
+  assert.match(v.text(), /第 4 版.*比之前核对到的第 5 版旧.*版本回退/);
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
+  assert.equal(v.buttons('放弃修改并重新加载').length, 0);
   assert.equal(v.log.calls.length, 1);
+});
+
+test('已有重载入口时 Mac 实读第 5 版、目录先推第 6 版，rig 必须追到完整第 5 版并有快照才能显式重载', async t => {
+  const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
+  const v = await open(t, [x, y], { answers: { x: answers } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  publish(v, x, [4, 'owner-x'], { mine: GROUPS.g });
+  publish(v, y, x.version, x.spec);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /锚点：rig.*Mac 已应用第 4 版/);
+  assert.equal(v.buttons('放弃修改并重新加载')[0].attrs.disabled, undefined);
+
+  await v.type(v.labelled('组名')[0], 'new-draft');
+  const five = [5, 'owner-x'], groups = { synced: GROUPS.g };
+  publish(v, x, five, groups);
+  const read = statusOf(x);
+  answers.status = () => reply.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  publish(v, x, [6, 'owner-x'], GROUPS);
+  reply.resolve(read);
+  await flush();
+  assert.match(v.text(), /核对回复已过时.*目录显示 Mac 已更新到第 6 版.*重新核对/);
+  assert.doesNotMatch(v.text(), /没有生效|已保存|版本回退|核对结果：/);
+
+  const rejectReload = async reason => {
+    await v.click(v.buttons('放弃修改并重新加载')[0]);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'new-draft');
+    assert.match(v.text(), reason);
+    assert.match(v.text(), /有尚未保存的修改/);
+    assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+    assert.equal(v.buttons('核对保存结果')[0].attrs.disabled, undefined);
+    assert.equal(v.buttons('放弃修改并重新加载')[0].attrs.disabled, undefined);
+    await v.click(v.buttons('保存策略')[0]);
+    assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation, c.input.base]), [['rec-x', 'save', versionOf(X)]]);
+  };
+  await rejectReload(/没有重新加载：锚点 rig 已应用的是第 4 版，比核对到的 Mac 第 5 版旧/);
+  publish(v, y, [5, 'owner-a'], GROUPS);
+  await rejectReload(/第 5 版（编辑者 owner-a），比核对到的 Mac 第 5 版（编辑者 Mac）旧/);
+  y.version = five;
+  await rejectReload(/锚点已应用的第 5 版还没同步到本页/);
+  publish(v, y, five, groups);
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.deepEqual(v.log.queries.slice(3).map(q => q.ref.id), ['rec-x', 'rec-y', 'rec-y', 'rec-y', 'rec-y']);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'synced');
+  assert.doesNotMatch(v.text(), /有尚未保存的修改|核对保存结果/);
+  assert.equal(v.log.calls.length, 1);
+  await v.type(v.labelled('组名')[0], 'again');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)],
+    [2, 'rec-y', { generation: 5, editor: 'owner-x' }, ['again']]);
 });
 
 for (const [scenario, target, before, generation, expected] of [
@@ -1433,7 +1499,7 @@ for (const [scenario, target, before, generation, expected] of [
   assert.equal(v.log.calls.length, 1);
 });
 
-for (const [generation, change] of [[3, '删除重建'], [3, '归属变化'], [5, '删除重建'], [5, '记录有效']]) test(
+for (const [generation, change] of [[3, '删除重建'], [3, '归属变化'], [5, '删除重建'], [5, '归属变化'], [5, '记录有效']]) test(
   `rig 作锚点，普通核对 Mac 第 ${generation} 版时${change}，再核对第 4 版只认有效回复的版本下限`, async t => {
   const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
   const v = await open(t, [x, y], { answers: { x: answers } });
