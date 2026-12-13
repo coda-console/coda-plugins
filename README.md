@@ -65,7 +65,7 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 | `kimi` | 无 | Kimi CLI 2.1.1 及以上（缺失或更旧时设置动作装入口核对过的 2.1.1，更新的不动；资源页上可从 Coda 安装、登录） |
 | `grok` | 无 | Grok CLI 1.0.52 及以上（`sessions delete` 核对于 1.0.77，更旧的 CLI 没有它时删除会话回错误；设置动作安装或升级；资源页上可从 Coda 安装、登录） |
 | `opencode` | `jsonc-parser` 3.3.1 | 已登录的 OpenCode CLI 2.1.4 及以上（设置动作安装或升级，OpenCode 1 升到 2） |
-| `friends` | `@coda-console/protocol` 6.42.0（npm；Node 侧用 `accord` 子路径：展示名、尾号撞号加位、代理记录名，与 `protocol`、`validate`：借用端按 `catalog` 结果的 schema 逐项校验目标；页面用 Coda 客户端提供的 `coda-view://lib/v1/accord.js`） | — |
+| `friends` | `@coda-console/protocol` 6.58.0（npm；Node 侧用 `accord` 子路径：展示名、尾号撞号加位、代理记录名，与 `protocol`、`validate`：借用端按 `catalog` 结果的 schema 逐项校验目标；页面用 Coda 客户端提供的 `coda-view://lib/v1/accord.js`） | — |
 | `friend-chat` | `@coda-console/protocol` 6.29.0（`blob` 路径校验，入站附件指针须合乎 `coda/session@1`；`accord` 子路径的展示名、撞号加位与几何纹格子） | — |
 
 带依赖的插件各有自己的 `package-lock.json`（`node_modules` 不提交）；Coda 在插件的版本目录里 `npm ci` 装它们，
@@ -536,6 +536,8 @@ node scripts/check-plugin-runtime.mjs <插件目录> [--module] [--resources] [-
 | `--agent` | 试跑 Agent 握手和退出，所需 CLI 由插件清单指定 |
 | `--live` | 手动运行真实模型轮次，需要登录，可用 `--prompt` 指定提示词 |
 | `--sealed` | 在净室检查封装和隔离入口，用回环模型与 MCP 夹具核验权限边界、工具、图片、取消和冷恢复，无需登录或配额 |
+
+在本仓根目录运行 `node scripts/check-plugin-runtime.mjs --sealed` 可一次检查 Codex、Claude 和 Antigravity。封装入口和无 `workspace` 隔离入口的 `sealed.slash` 检查首投、多行上下文和冷恢复时斜杠命令、路径与同行图片是否原样抵达模型，同时检查原生命令表和技能展开。
 
 `--sealed` 对隔离入口（`isolated`，经 HTTP 接具名服务）另有两项必选 MCP 就绪检查，规则为 `sealed.mcp.readiness`：具名服务 `coda-fixture` 的首次 `initialize` 和首次 `tools/list` 各返回一次 503、首个成功的 `tools/list` 延迟返回，Agent 要重试，且首个模型请求须在它列出之后发出，同时带 `workspace` 与 `named_probe` 工具并真能调通；再起一个同样戴代理陷阱和 Seatbelt 审计的子检查（报告里的 `<id> (isolated outage)`），让 `coda-fixture` 持续 503（环境变量 `CODA_MCP_RETRY_BUDGET_MS=1000` 把重试预算缩到 1 秒；整个子检查另有总截止时间，默认 10 秒，`CODA_SEALED_OUTAGE_TIMEOUT_MS` 可改，到期没拒绝就判失败，进程组和外联审计照常收尾），Agent 必须真的请求过它，且在向模型发出任何请求之前（以模型路由收到请求的那一刻、读请求体之前的到达计数为准），让 `initialize` 或 `session/new` 返回 `error.data` 为 `{code: "service_unavailable", effects: "none"}` 的错误，或让首个 `session/prompt` 返回 `error.data._meta.coda.failure` 为 `{kind: "service_unavailable", input: "not_accepted"}` 的错误；静默少挂服务、只带 `workspace` 工具开轮、不碰具名服务就卡住都判失败。
 

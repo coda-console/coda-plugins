@@ -218,6 +218,10 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把 Agent 借给好友
 
+0.34.3 起，目录各跳使用 `@coda-console/protocol@6.58.0` 的 `RUNTIME_CATALOG_FIELDS` 分别校验 `capabilities` 和 `readiness`。一项无效只省略该项，v1 的 `isolatedRuntime` 结构不变。
+
+定向目录沿用既有大小限制。正文按 UTF-8 计，超过 64 KiB 会报 `too_large`，保留上次签发的目录。
+
 0.34.2 把运行时能力和就绪状态作为 v2 签名目录的可选字段，与 `isolatedRuntime` 同级。持有机更新状态会触发目录同步。借入网关独立校验两项，忽略格式错误的字段，保留合法目标。有效变更更新目录版本，多跳转借沿用上游信息。旧端省略字段时，借用和转借仍可使用。
 
 需要 Coda API Level 57。好友详情「我授给 TA」的「借给 TA 的 Agent」一组列出已借出的，「授予…」的资源选择器列出本机和同空间可出借的 Claude SDK 与 Antigravity，按原生资源记录 UUID 选择。每条记录须有提供插件发布的隔离运行时绑定。Antigravity 出借机须运行 macOS 或 Linux。模型登录凭据留在资源持有机。
