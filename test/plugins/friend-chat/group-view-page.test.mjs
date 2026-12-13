@@ -57,7 +57,8 @@ const buttons = (page, label) => page.all(n => n.tag === 'button' && n.textConte
 const disabled = node => 'disabled' in node.attrs;
 const inputOf = (page, placeholder) => page.all(n => n.tag === 'input' && n.attrs.placeholder === placeholder)[0];
 const click = async (page, label, index = 0) => { buttons(page, label)[index].click(); await flush(); };
-const openGroup = async (page, title) => { page.all(n => n.tag === 'button' && n.children.some(c => c.textContent === title))[0].click(); await flush(); };
+const groupHead = (page, title) => page.all(n => n.tag === 'button' && n.children.some(c => c.textContent === title))[0];
+const openGroup = async (page, title) => { groupHead(page, title).click(); await flush(); };
 const labeled = (page, label) => page.all(n => n.attrs['aria-label'] === label && n.isConnected)[0];
 const titleInput = page => labeled(page, '群名');
 // 像人在框里打字：先聚焦，改值，发 input 事件（页面不因输入重画）。
@@ -626,7 +627,7 @@ test('群名就地编辑：轮询重画时（含重画途中、焦点放回后�
   assert.deepEqual(sentOf(log, 'groupRename'), []);
 });
 
-for (const how of ['回车', '✓', '×', 'Esc']) {
+for (const [how, save] of [['回车', '小组'], ['✓', '小组'], ['×', null], ['Esc', null], ['新输入后失焦', '新稿 C']]) {
   test(`群名手动改回 A 后轮询读到 B：收起重开仍保留 A，${how}按新基线处理`, async t => {
     const titles = {};
     const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
@@ -641,23 +642,32 @@ for (const how of ['回车', '✓', '×', 'Esc']) {
     titles[GROUP] = '远端新名';
     page.intervals[0]();
     await flush();
-    assert.ok(page.text().includes('远端新名'));
     const checkDraft = () => {
-      assert.equal(titleInput(page).value, '小组');
       assert.deepEqual(sentOf(log, 'groupRename'), []);
+      assert.equal(groupHead(page, '远端新名').attrs['aria-expanded'], 'true');
+      assert.equal(titleInput(page).value, '小组');
       assert.ok(!no.hidden && !ok.hidden && !disabled(no) && !disabled(ok), '相对远端新名，× 和 ✓ 应显示且可用');
     };
     checkDraft();
-    await openGroup(page, '远端新名');
+    const head = groupHead(page, '远端新名');
+    head.fire('pointerdown', { pointerType: 'mouse' });
+    await blur(input, head);
+    assert.deepEqual(sentOf(log, 'groupRename'), [], '点标题时先失焦，不应写回旧名');
+    assert.ok(head.isConnected && !disabled(head));
+    head.click();
+    await flush();
     assert.equal(titleInput(page), undefined);
     await openGroup(page, '远端新名');
     checkDraft();
     input.focus();
+    await blur(input);
+    checkDraft();
+    input.focus();
     if (how === '回车' || how === 'Esc') await press(input, how === '回车' ? 'Enter' : 'Escape');
+    else if (how === '新输入后失焦') { type(input, '新稿 C'); await blur(input); }
     else { (how === '✓' ? ok : no).click(); await flush(); }
-    const save = how === '回车' || how === '✓';
-    assert.deepEqual(sentOf(log, 'groupRename'), save ? [[{ group: GROUP, title: '小组' }, 'b']] : []);
-    assert.equal(input.value, save ? '小组' : '远端新名');
+    assert.deepEqual(sentOf(log, 'groupRename'), save ? [[{ group: GROUP, title: save }, 'b']] : []);
+    assert.equal(input.value, save ?? '远端新名');
     assert.ok(no.hidden && ok.hidden);
   });
 }

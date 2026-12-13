@@ -265,7 +265,7 @@ blockInput.addEventListener('input', syncBlock);
 // 不误存：按住 ×/✓ 时不让输入框先失焦（鼠标按下 preventDefault，触屏按住期间不算失焦），重画途中与重画后焦点放回的失焦不算，
 // 输入法组字中的回车 / Esc 不算，焦点在 ×/✓ 上按 Esc 同样取消；在写、未决、被拒或结束等待后没再改过的稿失焦都不重交。
 // 未改、只差首尾空白的不写，空的就地报错。草稿 { value, base, rev, synced, rejected }：base 是基线群名，rev 是编辑代次，
-// synced 是程序最后一次写输入框时的代次（rev === synced 即人没再动过，才跟着最新群名走），rejected 是被拒或结束等待时那一版的代次，
+// synced 是程序最后一次写输入框时的代次（rev === synced 即人没再动过，才跟着最新群名走），rejected 是失焦不自动提交的那一版的代次，
 // held 是成功回执推进基线时的读代次：晚于它的读落下前，旧快照的群名不覆盖基线，脏态与去重都只看基线；这期间人没再改的稿
 // 收起、重开时也照样暂存，不丢已确认的群名。
 const renameInput = h('input', { type: 'text', placeholder: '新群名', 'aria-label': '群名', autocomplete: 'off', maxlength: '128' });
@@ -306,6 +306,8 @@ function syncRename(info) {
   const waiting = !!rename && (ui.writing === slot || pending.has(slot));
   // 新快照更新比较基线，只有人没再动过的输入才一起更新。
   if (info && !waiting && fresh > rename.held) {
+    // 手动改回原名后，若只因远端改名才变成脏稿，失焦不能替人覆盖远端。
+    if (rename.rev !== rename.synced && info.title !== rename.base && renameInput.value.trim() === rename.base) rename.rejected = rename.rev;
     rename.base = info.title;
     if (rename.rev === rename.synced) renameInput.value = rename.base;
   }
