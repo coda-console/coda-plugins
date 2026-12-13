@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { openBrowserTasks } from '../../../plugins/browser/lib/browser-tasks.mjs';
 
 const scope = {
@@ -143,7 +144,7 @@ test('only verified origin and a native approval for this exact task and view ac
 test('bounded scope, capability, strict payload and ordinary fields only', t => {
   const h = fixture(t, { returns: ['text'], actions: scope.actions.filter(a => a !== 'wait') });
   for (const change of [{ sites: ['http://shop.example'] }, { sites: ['https://shop.example/path'] },
-    { actions: ['script'] }, { returns: ['cookies'] }, { expiresAt: h.now + 3600001 }])
+    { actions: ['script'] }, { returns: ['cookies'] }, { expiresAt: h.now + 300001 }])
     assert.deepEqual(h.db.request(h.ctx, { ...h.scope, ...change }), denied);
   h.activate();
   for (const action of [
@@ -466,4 +467,21 @@ test('concurrent receipt writers agree on exactly one outcome', async t => {
   assert.equal(winner.status, 'reported');
   assert.equal(other.code, 'CONFLICT');
   assert.equal(h.report('next', { outcome }).status, 'reported');
+});
+
+test('version 1 pending extraction retains its text-only receipt and cannot be issued again', t => {
+  const h = fixture(t);
+  h.activate();
+  const step = h.step('x', { kind: 'extract', ref: 'summary' });
+  h.issue(step);
+  h.db.close();
+  const old = new DatabaseSync(join(h.dir, 'browser-tasks.sqlite'));
+  old.exec('ALTER TABLE actions DROP COLUMN result; PRAGMA user_version=1');
+  old.close();
+  h.open();
+  assert.equal(h.inspect('x').action, 'unknown');
+  assert.deepEqual(h.claim(step), denied);
+  const receipt = { outcome: 'ok', result: 'text', bytes: 1, sha256: 'a'.repeat(64) };
+  assert.deepEqual(h.report('x', { ...receipt, result: 'table' }), denied);
+  assert.deepEqual(h.report('x', receipt), { status: 'reported' });
 });

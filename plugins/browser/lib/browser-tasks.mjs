@@ -2,19 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { digest, id, validScope, validStep, validReceipt } from './task-policy.mjs';
+import { digest, id, resultOf, validScope, validStep, validReceipt } from './task-policy.mjs';
 
 const denied = Object.freeze({ code: 'DENIED' });
 const conflict = Object.freeze({ code: 'CONFLICT' });
 const terminal = ['revoked', 'ended', 'expired'];
-const interruptions = ['paused', 'takenOver', 'profileChanged', 'pageLost', 'background', 'disconnected'];
+export const interruptions = ['paused', 'takenOver', 'profileChanged', 'pageLost', 'background', 'disconnected'];
 
 function source(f) {
   if (f?.self === true && [f.owner, f.session, f.agent, f.lineage].every(id))
     return digest([f.owner, f.session, f.agent, f.lineage]);
 }
 
-function invalidation(f, scope) {
+export function invalidation(f, scope) {
   if (f.connected !== true) return 'disconnected';
   if (f.foreground !== true) return 'background';
   if (f.profile !== scope.profile) return 'profileChanged';
@@ -50,7 +50,7 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
   }
   tx(() => {
     const version = db.prepare('PRAGMA user_version').get().user_version;
-    if (version > 1) throw new Error('UNSUPPORTED_VERSION');
+    if (version > 2) throw new Error('UNSUPPORTED_VERSION');
     if (!version) db.exec(`
       CREATE TABLE tasks (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, state TEXT NOT NULL);
       CREATE INDEX expiry ON tasks(expires);
@@ -59,7 +59,11 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
         kind TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, confirm INTEGER NOT NULL, receipt TEXT, outcome TEXT,
         PRIMARY KEY(task,id)
       );
-      PRAGMA user_version=1;
+    `);
+    if (version < 2) db.exec(`
+      ALTER TABLE actions ADD COLUMN result TEXT;
+      UPDATE actions SET result=CASE kind WHEN 'observe' THEN 'elements' WHEN 'extract' THEN 'text' WHEN 'preview' THEN 'preview' END;
+      PRAGMA user_version=2;
     `);
   });
 
@@ -84,8 +88,8 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
           input = structuredClone(input);
           const f = verify(context, { phase });
           const origin = source(f);
-          if (!origin) return denied;
-          const t = { id: randomUUID(), origin, owner: f.owner, scope: input, status: 'pending', version: 0, count: 0 };
+          if (!origin || (f.taskId !== undefined && !id(f.taskId))) return denied;
+          const t = { id: f.taskId ?? randomUUID(), origin, owner: f.owner, scope: input, status: 'pending', version: 0, count: 0 };
           run('INSERT INTO tasks VALUES (?,?,?)', t.id, input.expiresAt, JSON.stringify(t));
           return { taskId: t.id, status: t.status };
         }
@@ -111,12 +115,12 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
     if ((phase === 'report' || phase === 'inspect') && actionId !== undefined && !id(actionId)) return denied;
     const lookup = () => actionId && get('SELECT * FROM actions WHERE task=? AND id=?', t.id, actionId);
     const row = phase === 'inspect' ? undefined : lookup();
-    if (phase === 'report' && (!row || !validReceipt(input.receipt, row.kind))) return denied;
+    if (phase === 'report' && (!row || !validReceipt(input.receipt, row.result))) return denied;
     if (step || phase === 'report') input = structuredClone(input);
     const fingerprint = step ? digest([t.id, input]) : row?.fingerprint;
     const f = verify(context, structuredClone({
       phase, taskId: t.id, version, scope, origin: t.origin, actionId, fingerprint, kind: row?.kind,
-      step: step ? input : undefined, receipt: input?.receipt, reason: phase === 'stop' ? input : undefined,
+      confirmationPending: row?.confirm === 1, step: step ? input : undefined, receipt: input?.receipt, reason: phase === 'stop' ? input : undefined,
     }));
     if (!terminal.includes(t.status) && now() >= scope.expiresAt) stop(t, 'expired');
     if (phase === 'stop') {
@@ -126,6 +130,7 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
       return stop(t, input);
     }
     if (source(f) !== t.origin) return denied;
+    if (phase === 'details') return { status: t.status, version, scope, instance: t.instance, view: t.view };
     if (phase === 'inspect') {
       const action = lookup();
       return { status: t.status, version, action: action?.status, outcome: action?.outcome ?? undefined };
@@ -189,8 +194,8 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
         (['input', 'select'].includes(action.kind) && f.ordinaryField !== true)) return denied;
     if (phase === 'prepare' && !row) {
       if (t.count >= 128) return denied;
-      run("INSERT INTO actions(task,id,fingerprint,kind,version,status,confirm) VALUES (?,?,?,?,?,'unissued',?)",
-        t.id, actionId, fingerprint, action.kind, t.version, Number(f.risk !== 'low'));
+      run("INSERT INTO actions(task,id,fingerprint,kind,version,status,confirm,result) VALUES (?,?,?,?,?,'unissued',?,?)",
+        t.id, actionId, fingerprint, action.kind, t.version, Number(f.risk !== 'low'), resultOf(action) ?? null);
       t.count++;
       t.pending = actionId;
     } else if (t.pending !== actionId || row?.status !== 'unissued') return denied;
@@ -211,6 +216,7 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
     claim: (ctx, task, step) => operate(ctx, 'claim', task, step),
     report: (ctx, task, actionId, receipt) => operate(ctx, 'report', task, { actionId, receipt }),
     stop: (ctx, task, reason) => operate(ctx, 'stop', task, reason),
+    details: (ctx, task) => operate(ctx, 'details', task),
     inspect: (ctx, task, actionId) => operate(ctx, 'inspect', task, { actionId }),
     close: () => db.close(),
   };

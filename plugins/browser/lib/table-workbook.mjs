@@ -32,13 +32,7 @@ function cellBytes(value, header) {
 
 const fields = ['tableId', 'page', 'pageCount', 'headers', 'rows', 'truncated'];
 
-function collect(pages) {
-  if (!Array.isArray(pages)) fail('INVALID_INPUT');
-  if (!pages.length) fail('NO_DATA');
-  if (pages.length > limits.submissions) fail('LIMIT');
-
-  const source = pages[0];
-  const byPage = new Map();
+export function validateTablePage(item) {
   let bytes = 0;
   function countRow(row, header) {
     for (const value of row) {
@@ -47,26 +41,40 @@ function collect(pages) {
     }
   }
 
+  if (!item || typeof item !== 'object' || Object.keys(item).length !== fields.length ||
+      !fields.every(key => Object.hasOwn(item, key))) fail('INVALID_PAGE');
+  const { tableId, page, pageCount, headers, rows, truncated } = item;
+  if (typeof tableId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(tableId) ||
+      !Number.isInteger(page) || !Number.isInteger(pageCount) || page < 1 || page > pageCount ||
+      typeof truncated !== 'boolean' || !Array.isArray(headers) || !headers.length ||
+      !Array.isArray(rows)) fail('INVALID_PAGE');
+  if (pageCount > limits.pages || headers.length > limits.columns || rows.length > limits.rows ||
+      rows.length * headers.length > limits.cells) fail('LIMIT');
+
+  countRow(headers, true);
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== headers.length) fail('INVALID_ROW');
+    countRow(row, false);
+  }
+  return bytes;
+}
+
+function collect(pages) {
+  if (!Array.isArray(pages)) fail('INVALID_INPUT');
+  if (!pages.length) fail('NO_DATA');
+  if (pages.length > limits.submissions) fail('LIMIT');
+
+  const source = pages[0];
+  const byPage = new Map();
+  let bytes = 0;
   let rowCount = 0;
   for (const item of pages) {
-    if (!item || typeof item !== 'object' || Object.keys(item).length !== fields.length ||
-        !fields.every(key => Object.hasOwn(item, key))) fail('INVALID_PAGE');
-    const { tableId, page, pageCount, headers, rows, truncated } = item;
-    if (typeof tableId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(tableId) ||
-        !Number.isInteger(page) || !Number.isInteger(pageCount) || page < 1 || page > pageCount ||
-        typeof truncated !== 'boolean' || !Array.isArray(headers) || !headers.length ||
-        !Array.isArray(rows)) fail('INVALID_PAGE');
+    const { tableId, page, pageCount, headers, rows, truncated } = item ?? {};
+    bytes += validateTablePage(item);
+    if (bytes > limits.inputBytes) fail('LIMIT');
     if (truncated) fail('TRUNCATED');
-    if (pageCount > limits.pages || headers.length > limits.columns || rows.length > limits.rows ||
-        rows.length * headers.length > limits.cells) fail('LIMIT');
-
-    countRow(headers, true);
     if (tableId !== source.tableId || pageCount !== source.pageCount) fail('SOURCE_CHANGED');
     if (!isDeepStrictEqual(headers, source.headers)) fail('COLUMNS_CHANGED');
-    for (const row of rows) {
-      if (!Array.isArray(row) || row.length !== headers.length) fail('INVALID_ROW');
-      countRow(row, false);
-    }
     if (byPage.has(page)) {
       if (!isDeepStrictEqual(rows, byPage.get(page))) fail('PAGE_CONFLICT');
       continue;
