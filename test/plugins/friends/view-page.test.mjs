@@ -1756,6 +1756,172 @@ test('a legacy bare-machine remote-exec grant is kept apart under its machine, a
   assert.equal(badgeOf(page, row()), '已撤销', 'after B answered and the list was read again');
 });
 
+// 每台的回执与目录推送独立控制；假 DOM 也能触发禁用或重画前的按钮，检查真正的发送入口。
+async function removalPage(t, nextA) {
+  const a = deferred(), b = deferred();
+  const replies = { a: [a.promise, nextA], b: [b.promise] };
+  const { page, log, detail } = await openPerson(t, { call: (_, { machine }) => replies[machine].shift() });
+  const button = (label, index) => buttonIn(page, index == null ? detail : channelsIn(page, detail)[index], label);
+  const click = (label, index) => button(label, index).fire('click');
+  const all = () => { click('从所有电脑移除…'); click('从所有电脑移除'); };
+  const single = index => { click('移除…', index); click('移除这条连接', index); };
+  const calls = () => log.calls.map(c => [c.machine, c.input.node, c.op]);
+  const locked = index => {
+    for (const label of ['重新互认', '移除…']) assert.notEqual(button(label, index).attrs.disabled, undefined, label);
+  };
+  return { a, b, page, log, detail, button, click, all, single, calls, locked };
+}
+
+const removeA = ['a', 'n1', 'remove'], removeB = ['b', 'n2', 'remove'];
+for (const action of ['single', 'handshake']) {
+  test(`all-${action}: a pending bulk removal owns A until the directory drops it`, async t => {
+    const { a, b, all, button, click, calls, locked } = await removalPage(t);
+    click('移除…', 0);
+    const confirm = button('移除这条连接', 0);
+    click('取消');
+    all();
+    if (action === 'single') confirm.fire('click');
+    else click('重新互认', 0);
+    assert.deepEqual(calls(), [removeA]);
+    locked(0);
+    a.resolve();
+    await flush();
+    locked(0);
+    locked(1);
+    b.resolve();
+    await flush();
+    locked(0);
+    locked(1);
+    assert.deepEqual(calls(), [removeA, removeB]);
+  });
+
+  test(`${action}-all: a pending A blocks bulk confirmation but leaves B usable`, async t => {
+    const { a, b, button, click, single, calls, locked } = await removalPage(t);
+    click('从所有电脑移除…');
+    const confirm = button('从所有电脑移除');
+    if (action === 'single') single(0);
+    else click('重新互认', 0);
+    confirm.fire('click');
+    const first = action === 'single' ? removeA : ['a', 'n1', 'handshake'];
+    assert.deepEqual(calls(), [first]);
+    assert.notEqual(button(action === 'single' ? '从所有电脑移除…' : '从所有电脑移除').attrs.disabled, undefined);
+    single(1);
+    b.resolve();
+    await flush();
+    a.resolve();
+    await flush();
+    locked(1);
+    assert.deepEqual(calls(), [first, removeB]);
+  });
+}
+
+for (const timing of ['pending', 'gone', 'success-before-watch']) {
+  test(`later-${timing}: bulk removal never repeats the independent removal of B`, async t => {
+    const { a, b, page, log, detail, all, single, button, calls, locked } = await removalPage(t);
+    all();
+    assert.equal(button('移除…', 1).attrs.disabled, undefined);
+    single(1);
+    assert.deepEqual(calls(), [removeA, removeB]);
+    if (timing !== 'pending') {
+      b.resolve();
+      await flush();
+      locked(1);
+      if (timing === 'gone') feed(log, 'b', { friends: [] });
+    }
+    a.resolve();
+    await flush();
+    assert.deepEqual(calls(), [removeA, removeB]);
+    assert.ok(detail.textContent.includes('A：已移除 1 条连接'));
+    if (timing === 'pending') {
+      assert.ok(detail.textContent.includes('没有全部移除') && detail.textContent.includes('处理中'));
+      assert.equal(headCloseOf(page, detail).disabled, true);
+      assert.notEqual(button('移除这条连接', 1).attrs.disabled, undefined);
+      button('移除这条连接', 1).fire('click');
+      b.resolve();
+      await flush();
+    }
+    if (timing !== 'pending') assert.ok(detail.textContent.includes(timing === 'gone' ? '原连接已不在目录中' : '已单独移除'));
+    if (timing !== 'gone') locked(1);
+    assert.deepEqual(calls(), [removeA, removeB]);
+    assert.equal(headCloseOf(page, detail).disabled, false);
+  });
+}
+
+test('bulk removal locks only the machine-node pair and counts partial results on one machine', async t => {
+  const next = deferred();
+  const { a, b, log, detail, all, click, calls, locked } = await removalPage(t, next.promise);
+  feed(log, 'a', { friends: [PERSON('n1'), PERSON('n2')] });
+  feed(log, 'b', { friends: [PERSON('n1')] });
+  all();
+  locked(0);
+  click('重新互认', 1);
+  click('重新互认', 2);
+  const expected = [removeA, ['a', 'n2', 'handshake'], ['b', 'n1', 'handshake']];
+  assert.deepEqual(calls(), expected);
+  a.resolve();
+  await flush();
+  assert.ok(detail.textContent.includes('A：已移除 1 条连接；跳过 1 条'));
+  locked(1);
+  locked(2);
+  next.resolve();
+  b.resolve();
+  await flush();
+  assert.deepEqual(calls(), expected);
+});
+
+test('bulk removal skips a reassigned node and never adds new connections to the confirmed list', async t => {
+  const { a, log, detail, all, calls } = await removalPage(t);
+  all();
+  feed(log, 'b', { friends: [{ ...PERSON('n2'), author: OTHER }, PERSON('n3')] });
+  a.resolve();
+  await flush();
+  assert.deepEqual(calls(), [removeA]);
+  assert.ok(detail.textContent.includes('没有全部移除') && detail.textContent.includes('B：'));
+});
+
+test('both cancellations write nothing, single removal holds the detail and a rejection permits confirmed retry', async t => {
+  const { a, page, detail, click, single, button, calls, locked } = await removalPage(t);
+  click('移除…', 0);
+  click('取消');
+  click('从所有电脑移除…');
+  click('取消');
+  assert.deepEqual(calls(), []);
+  single(0);
+  for (const label of ['取消', '移除这条连接']) {
+    assert.notEqual(button(label, 0).attrs.disabled, undefined);
+    click(label, 0);
+  }
+  headCloseOf(page, detail).fire('click');
+  detail.fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.equal(detail.hidden, false);
+  assert.deepEqual(calls(), [removeA]);
+  a.reject(new Error('拒绝移除'));
+  await flush();
+  assert.ok(detail.textContent.includes('移除失败：拒绝移除'));
+  assert.equal(button('移除这条连接', 0).attrs.disabled, undefined);
+  click('移除这条连接', 0);
+  await flush();
+  assert.deepEqual(calls(), [removeA, removeA]);
+  locked(0);
+});
+
+test('bulk removal reports partial failure and only the failed row can retry', async t => {
+  const { a, b, detail, all, single, button, calls, locked } = await removalPage(t);
+  all();
+  a.reject(new Error('拒绝移除'));
+  b.resolve();
+  await flush();
+  assert.ok(detail.textContent.includes('没有全部移除') && detail.textContent.includes('A：失败：拒绝移除') && detail.textContent.includes('B：已移除 1 条连接'));
+  locked(1);
+  assert.equal(button('移除…', 0).attrs.disabled, undefined);
+  single(0);
+  await flush();
+  assert.deepEqual(calls(), [removeA, removeB, removeA]);
+  locked(0);
+  locked(1);
+});
+
 test('removing from every machine goes machine by machine and sums up per machine: an offline one is said to be left, never 全部完成', async t => {
   const { page, log, detail } = await openPerson(t, { offline: ['b'] });
   buttonIn(page, detail, '从所有电脑移除…').fire('click');
@@ -4878,7 +5044,7 @@ test('the friend record disappearing before the removal reply keeps the detail w
   assert.equal(detail.hidden, true, 'settled and the record is gone: closed');
 });
 
-test('the friend record disappearing while removing from every machine keeps the detail until every machine answered, then follows the latest record', async t => {
+test('the friend record disappearing while removing from every machine keeps the detail until the pending reply, then skips the missing machine', async t => {
   const gate = deferred();
   const { page, log, detail } = await openPerson(t, { call: () => gate.promise });
   buttonIn(page, detail, '从所有电脑移除…').fire('click');
@@ -4891,7 +5057,7 @@ test('the friend record disappearing while removing from every machine keeps the
   assert.ok(detail.textContent.includes('正在逐机移除…'));
   gate.resolve({});
   await flush();
-  assert.deepEqual(callsOf(log, 'remove').map(([, machine]) => machine), ['a', 'b']);
+  assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n1' }, 'a']], 'B is gone before its turn');
   assert.equal(detail.hidden, true, 'settled and the record is gone: closed');
 });
 

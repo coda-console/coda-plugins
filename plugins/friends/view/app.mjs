@@ -1041,9 +1041,10 @@ function drawResources(d, f) {
 }
 
 // ---- 连接详情：通道明细、冲突提示、单机解绑与逐机移除 ----
-async function handshake(m, ch) {
+const currentChannel = (f, m, node) => friends.find(one => one.key === f.key)?.connections.some(c => c.memberId === m.id && c.node === node);
+async function handshake(f, m, ch) {
   const key = rowKey(m, ch.node);
-  if (state.busy.has(key)) return;
+  if (state.busy.has(key) || !currentChannel(f, m, ch.node)) return;
   state.busy.add(key); state.writing.add(key); state.notice.set(key, { kind: 'progress', text: '正在互认…' }); draw();
   let notice;
   try { await coda.call(LOCAL, 'handshake', { node: ch.node, ...(ch.peerNode ? { peerNode: ch.peerNode } : {}) }, via(m)); notice = { kind: 'ok', text: '互认完成' }; }
@@ -1061,9 +1062,9 @@ const removedChannel = ch => gone.get(rowKey(memberById(ch.memberId), ch.node));
 function shareFriends() {
   return gone.size ? friends.map(f => ({ ...f, connections: f.connections.filter(ch => !removedChannel(ch)) })) : friends;
 }
-async function remove(m, ch) {
+async function remove(friend, m, ch) {
   const key = rowKey(m, ch.node);
-  if (state.busy.has(key)) return;
+  if (state.busy.has(key) || !currentChannel(friend, m, ch.node)) return;
   state.busy.add(key); state.writing.add(key); state.notice.set(key, { kind: 'progress', text: '正在移除…' }); draw();
   let failure = null;
   try { await coda.call(LOCAL, 'remove', { node: ch.node }, via(m)); }
@@ -1082,38 +1083,53 @@ async function remove(m, ch) {
   draw();
 }
 // 逐机移除：按各台的通道逐条移除，按机汇总（离线的不发、失败的写原因），不虚称全部完成。
+const channelWriting = f => f.connections.some(c => state.writing.has(rowKey(memberById(c.memberId), c.node)));
 async function removeEverywhere(d, f) {
-  if (d.removeAll?.busy) return;
+  if (d.removeAll?.busy || channelWriting(f)) return;
+  state.removing = null;
   d.removeAll = { busy: true, results: [] };
-  draw();
   for (const { memberId, nodes } of f.removal) {
     const m = memberById(memberId);
-    if (!m || m.offline) { d.removeAll.results.push({ name: machineName(memberId), state: 'offline' }); continue; }
-    const failures = [];
+    if (!m || m.offline) { d.removeAll.results.push({ name: machineName(memberId), ok: false, message: '离线，没有移除' }); continue; }
+    const failures = [], skipped = [];
+    // f.removal 固定为确认时的清单。等待前一条时，其他连接仍可独立操作，目录也可能已变化。
     for (const node of nodes) {
       const key = rowKey(m, node);
+      if (!currentChannel(f, m, node)) { skipped.push('原连接已不在目录中'); continue; }
+      if (state.busy.has(key)) { skipped.push(gone.has(key) ? '已单独移除' : '其他操作处理中'); continue; }
+      if (m.offline) { skipped.push('电脑离线'); continue; }
+      state.busy.add(key);
+      state.notice.delete(key);
+      draw();
       try {
         await coda.call(LOCAL, 'remove', { node }, via(m));
-        if (m.friends.some(one => one.node === node)) { state.busy.add(key); gone.set(key, { m, node }); }
-      } catch (e) { failures.push(e.message); }
+        if (m.friends.some(one => one.node === node)) gone.set(key, { m, node });
+        else state.busy.delete(key);
+      } catch (e) { state.busy.delete(key); failures.push(e.message); }
     }
-    d.removeAll.results.push({ name: m.name, state: failures.length ? 'failed' : 'ok', message: failures.join('；'), done: nodes.length - failures.length });
+    const done = nodes.length - failures.length - skipped.length;
+    const parts = [];
+    if (done) parts.push(`已移除 ${done} 条连接`);
+    if (failures.length) parts.push(`失败：${failures.join('；')}`);
+    if (skipped.length) parts.push(`跳过 ${skipped.length} 条：${skipped.join('；')}`);
+    d.removeAll.results.push({ name: m.name, ok: done === nodes.length, message: parts.join('；') });
   }
   d.removeAll.busy = false;
   draw();
 }
 function removeAllView(d, f) {
-  const r = d.removeAll, ok = r?.results.every(one => one.state === 'ok');
+  const r = d.removeAll, ok = r?.results.every(one => one.ok);
   if (r && !r.busy) {
     return h('div', { class: ok ? 'note-box' : 'warn-box', role: 'status' }, h('p', {}, ok ? `已从 ${r.results.length} 台电脑移除` : '没有全部移除：'),
-      h('ul', { class: 'plain' }, r.results.map(one => h('li', {}, `${one.name}：${one.state === 'ok' ? `已移除 ${one.done} 条连接` : one.state === 'offline' ? '离线，没有移除' : `失败：${one.message}`}`))));
+      h('ul', { class: 'plain' }, r.results.map(one => h('li', {}, `${one.name}：${one.message}`))));
   }
+  const busy = r?.busy || channelWriting(f);
   if (state.removing === `all:${f.key}`) {
     return h('div', { class: 'stack' }, h('p', { class: 'secondary' }, `从 ${f.removal.length} 台电脑上逐一移除 TA，确定吗？`),
       h('div', { class: 'actions' }, h('button', { class: 'btn quiet small', type: 'button', onclick: () => { state.removing = null; draw(); } }, '取消'), h('span', { class: 'spacer' }),
-        h('button', { class: 'btn danger small', type: 'button', onclick: () => { state.removing = null; removeEverywhere(d, f); } }, '从所有电脑移除')));
+        h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => removeEverywhere(d, f) }, '从所有电脑移除')));
   }
-  return h('div', { class: 'actions' }, h('span', { class: 'spacer' }), h('button', { class: 'btn danger small', type: 'button', disabled: r?.busy, onclick: () => { state.removing = `all:${f.key}`; draw(); } }, r?.busy ? '正在逐机移除…' : '从所有电脑移除…'));
+  return h('div', { class: 'actions' }, h('span', { class: 'spacer' }), h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { if (busy) return; state.removing = `all:${f.key}`; draw(); } }, r?.busy ? '正在逐机移除…' : '从所有电脑移除…'));
 }
 // 破坏性的二次确认：说明一行，按钮左「取消」、右具体的破坏性动作；移除在途时两个都禁用，确认态留着直到有结果。
 const removeConfirm = (text, label, busy, run) => [h('span', { class: 'secondary confirm-text' }, text),
@@ -1132,9 +1148,9 @@ function connRow(f, ch) {
     h('div', { class: 'conn-body' },
       ch.status === 'conflict' ? h('p', { class: 'warn-box' }, CONFLICT) : null,
       h('div', { class: 'actions' }, ...(state.removing === key
-        ? removeConfirm('移除这条连接后不再经它同步，确定吗？', '移除这条连接', busy, () => remove(m, ch))
-        : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
-          h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { state.removing = key; draw(); } }, '移除…')])),
+        ? removeConfirm('移除这条连接后不再经它同步，确定吗？', '移除这条连接', busy, () => remove(f, m, ch))
+        : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(f, m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
+          h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { if (state.busy.has(key)) return; state.removing = key; draw(); } }, '移除…')])),
       notice ? h('p', { class: notice.kind }, notice.text) : null));
 }
 function drawConnections(d, f) {
@@ -1150,9 +1166,9 @@ function drawConnections(d, f) {
       : [h('dl', { class: 'facts' }, ...fact('节点', h('span', { class: 'mono' }, ch.peerNode ?? ch.node)), ...fact('连接', STATUS_TEXT[ch.status]), ...(multi ? fact('电脑', m.name) : [])),
         ch.status === 'conflict' ? h('p', { class: 'warn-box' }, CONFLICT) : null,
         h('div', { class: 'actions split' }, ...(state.removing === key
-          ? removeConfirm('移除后不再同步这位好友，确定吗？', '移除好友', busy, () => remove(m, ch))
-          : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
-            h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { state.removing = key; draw(); } }, '移除好友…')])),
+          ? removeConfirm('移除后不再同步这位好友，确定吗？', '移除好友', busy, () => remove(f, m, ch))
+          : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(f, m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
+            h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { if (state.busy.has(key)) return; state.removing = key; draw(); } }, '移除好友…')])),
         notice ? h('p', { class: notice.kind }, notice.text) : null],
     // 逐机移除开始后，某台的记录先没了（只剩一台）也留着它的进度与按机汇总。
     machinesOf.size > 1 || d.removeAll ? removeAllView(d, f) : null);
