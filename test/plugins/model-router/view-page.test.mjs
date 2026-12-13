@@ -2177,6 +2177,85 @@ test('迟到的编辑读取：先点的编辑晚到，不顶掉后来打开的�
   assert.deepEqual([v.admin.posts()[0].body.id, v.admin.posts()[0].body.apiKey], ['s2', SECRET]);
 });
 
+async function switchingSource(t) {
+  const a = entry(1, { name: 'A', configRevision: 3 }), b = entry(2, { ...rig, name: 'B', configRevision: 7 }), c = entry(3, { name: 'C' });
+  const slow = deferred();
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [a, b, c] }), Y], { admin: { replies: {
+    'GET /sources': (_, owner) => owner === 'owner-y' ? slow.promise : { sources: [a, c] },
+    'POST /sources': () => [400, { error: { message: '未保存' } }],
+  } } });
+  const edit = name => v.click(inCard(v, cardOf(v, name), '编辑')[0]);
+  await edit('A');
+  await edit('B');
+  assert.deepEqual(v.admin.calls.map(({ method, path, owner }) => [method, path, owner]),
+    [['GET', '/sources', 'owner-x'], ['GET', '/sources', 'owner-x'], ['GET', '/sources', 'owner-y']]);
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's1');
+  const finish = async (reply = { sources: [b, entry(4, { name: '未发布' })] }) => { slow.resolve(reply); await flush(); };
+  const save = async (source, hasKey) => {
+    assert.equal(v.admin.posts().length, 0);
+    await v.click(v.buttons('保存')[0]);
+    const writes = v.admin.posts().map(({ owner, path, body }) =>
+      [owner, path, body.id, body.expectedRevision, body.name, body.enabled, body.apiKeyAction, Boolean(body.apiKey)]);
+    assert.deepEqual(writes, [[source.owner, '/sources', source.id, source.configRevision, source.name, source.enabled, hasKey ? 'set' : 'keep', hasKey]]);
+    assert.equal(Boolean(v.labelled('API Key')[0].value), false);
+  };
+  return { v, a, b, edit, finish, save };
+}
+
+for (const fields of [['名称'], ['API Key'], ['启用'], ['名称', 'API Key']]) test(`来源切换：等 rig 的 B 时修改 A 的「${fields.join('、')}」，B 返回后保留草稿并只向 Mac 提交`, async t => {
+  const { v, a, finish, save } = await switchingSource(t);
+  const draft = { ...a }, hasKey = fields.includes('API Key');
+  if (fields.includes('名称')) { draft.name = 'A 草稿'; await v.type(v.labelled('名称')[0], draft.name); }
+  if (fields.includes('启用')) { draft.enabled = false; await v.tick(v.labelled('启用')[0], false); }
+  if (hasKey) {
+    const key = v.labelled('API Key')[0];
+    key.value = SECRET;
+    await v.type(key, key.value);
+  }
+  await finish();
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's1');
+  assert.equal(v.labelled('名称')[0].attrs.value, draft.name);
+  assert.equal(v.labelled('启用')[0].attrs.checked !== undefined, draft.enabled);
+  assert.equal(Boolean(v.labelled('API Key')[0].value), hasKey);
+  assert.ok(v.text().includes('未发布（s4 · rig）'), '列表仍采纳这次读取');
+  await save(draft, hasKey);
+});
+
+test('来源切换：B 读取失败保留 A 的新输入', async t => {
+  const { v, finish } = await switchingSource(t);
+  await v.type(v.labelled('名称')[0], 'A 草稿');
+  await finish([503, { error: { message: '离线' } }]);
+  assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.labelled('名称')[0].attrs.value, v.admin.posts().length], ['s1', 'A 草稿', 0]);
+});
+
+test('来源切换：没有新输入就打开 B，显式保存使用 rig 第 7 版', async t => {
+  const { v, b, finish, save } = await switchingSource(t);
+  await finish();
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's2');
+  await save(b, false);
+});
+
+test('来源切换：取消 A 后 B 不重开', async t => {
+  const { v, finish } = await switchingSource(t);
+  await v.click(v.buttons('取消')[0]);
+  await finish();
+  assert.deepEqual([v.labelled('标识 id').length, v.admin.posts().length], [0, 0]);
+});
+
+test('来源切换：后选 C，B 晚到不覆盖 C', async t => {
+  const { v, edit, finish } = await switchingSource(t);
+  await edit('C');
+  await finish();
+  assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.admin.posts().length], ['s3', 0]);
+});
+
+test('来源切换：等待 B 时显式保存 A，拒绝后 B 晚到也不换表或写入', async t => {
+  const { v, a, finish, save } = await switchingSource(t);
+  await save(a, false);
+  await finish();
+  assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.admin.posts().length], ['s1', 1]);
+});
+
 test('保存在途：表单冻结，切编辑、新建、切持有机、取消、删除这一条与重复点击都不动它（含重绘）；成功后才收起', async t => {
   const slow = deferred();
   const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2)] }, replies: { 'POST /sources': () => slow.promise } } });

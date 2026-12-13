@@ -538,6 +538,7 @@ export function createSources({ nodes, sources, refresh }) {
   // 只标记在途探测，不留输入快照。已显示的探测结论就地清掉，输入时不重画表单。
   let formNotice;
   function draftChanged() {
+    opening.clear();   // 等待打开其他来源时继续输入，仍更新列表，但不再用迟到的读取替换当前草稿
     if (form.busy && form.note) form.note.stale = true;
     if (form.note?.probe) {
       form.note = null;
