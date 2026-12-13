@@ -167,10 +167,12 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
   Coda 写进会同步的目录记录，资源页实时显示，不再经插件状态目录里的文件，也不进会话历史。
   `unifiedWindows`（新版 CLI 的内部字段，升级 SDK 时要复核）每次带全部窗口，旧版只带顶层的 `rateLimitType`、`utilization`、`resetsAt`（当前受限的那个）；
   两处都有时取前者。`id` 是上游的窗口键（`five_hour`、`seven_day`、`seven_day_opus`、`seven_day_sonnet`、`seven_day_overage_included`），不认识的键、已用比例不是非负数或重置时间不是 Unix 秒的窗口丢掉，一个不剩就不发；
-  `usedFraction` 是 0 到 1 的小数（超过 1 按 1），`resetsAt` 是 UTC 的 ISO 时间。只带这条事件里有的窗口，每条可归属的事件都发，去重交给 Coda。
+  `usedFraction` 是 0 到 1 的小数（超过 1 按 1），`resetsAt` 是 UTC 的 ISO 时间。只带这条事件里有的窗口，身份已确定时每条可归属的事件都发，去重交给 Coda。
 - 会话打开后收到有效的 Claude 额度读数才上报。查询走所选模型服务时，额度归该服务。
 - SDK 报出邮箱时，资源页把多台机器上同一账号的额度合成一行。`accountId` 取规范化邮箱的 SHA-256 前 32 位十六进制，明文邮箱留在入口进程。
   使用 setup token 等方式时，SDK 可能给出读数却没有邮箱。这时资源页按上报的机器单独显示额度，标识保存在这台后端的插件状态里，由该后端的 Claude 会话共用。
+- 借用 Claude 时，首次启动可能先收到额度，后收到账号资料。使用 Claude 原生登录且初始化缺少邮箱时，入口暂存每个窗口的最新读数，后台核对本次查询新建的私有配置 `.claude.json` 中的 `oauthAccount.emailAddress`。确认后只上报邮箱哈希和读数，不查共享登录目录，不沿用旧查询的资料。
+  后台检查约 13 秒，后续读数和回合结束时再检查。仍无法确认时不新建本机额度记录，查询结束时丢弃未确认的读数。唤醒后重新以当次 SDK 返回的账号为准。显式 setup token 等无邮箱登录仍按本机显示。
 - **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；没有会话报告过时「Claude」出现在「添加资源」里。
 - **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，它启动插件依赖的 Claude SDK 自带的 `claude auth login --claudeai`（与会话用的是同一个，不用 `PATH` 上另一份 Claude），
   运行机不打开浏览器（`BROWSER=/usr/bin/true`），也不导入环境里的 refresh token，而是发起新的网页登录。
