@@ -592,12 +592,13 @@ const detail = {
 };
 detail.dialog.body.append(h('div', { class: 'stack' }, detail.card, detail.info, detail.res, detail.conns));
 function openDetail(f, trigger) {
-  if (!canShow(detail.dialog)) return;
+  // 先按当前弹层准入，再让这位好友在途的撤销重试锁住已显示的详情。
+  if (!showDialog(detail.dialog, { trigger })) return;
   state.detail = { key: f.key, author: friendAuthor(f), nodes: f.connections.map(c => ({ memberId: c.memberId, node: c.node })), dir: 'out', dirChosen: false, filter: 'all',
     reads: {}, gens: new Map(), inflight: new Map(), agentTitles: new Map(), ops: null, opsOpen: false, connsOpen: false, borrowErrors: new Map(), rowErrors: new Map(), removeAll: null };
   state.removing = null; state.menu = null;
+  syncDialogs();
   drawDetail();
-  showDialog(detail.dialog, { trigger });
   readResources();
 }
 function fact(label, ...value) { return [h('dt', {}, label), h('dd', { class: 'selectable' }, ...value)]; }

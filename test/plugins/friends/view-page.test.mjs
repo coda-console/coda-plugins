@@ -4936,6 +4936,116 @@ for (const [kind, op] of [['远程执行', 'grants.revoke'], ['Agent', 'agents.r
   });
 }
 
+async function startRevokeRetry(t, { keepOpen = false } = {}) {
+  const timers = stubTimers(t), retry = deferred();
+  let grant = execOut('g1');
+  const answers = [deferred().promise, retry.promise.then(() => grant = execOut('g1', { revokedAt: 5 }))];
+  const { page, log, detail } = await openPerson(t, { share: {
+    'grants.list': byMachine({ a: () => ({ grants: [grant] }), b: { grants: [] } }),
+    'grants.revoke': () => answers.shift(), 'grants.lookup': () => ({ status: 'not-found' }),
+  } });
+  feed(log, 'b', { friends: [PERSON('n2'), { ...PERSON('n3'), author: OTHER, machine: MACHINE_2 }] });
+  const tile = key => tiles(page).find(n => n.attrs['data-focus-id'] === `friend:person:${key}`);
+  const row = () => listRows(page, detail)[0], close = headCloseOf(page, detail);
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  assert.equal(badgeOf(page, row()), '撤销待确认');
+  assert.equal(close.disabled, false);
+  if (!keepOpen) close.fire('click');
+  assert.equal(detail.hidden, !keepOpen);
+  timers.fire(3000);
+  await flush();
+  const requestId = sentOf(log, 'grants.revoke')[0].msg.requestId;
+  assert.ok(requestId);
+  const checkWrites = () => assert.deepEqual(sentOf(log, 'grants.revoke').map(({ machine, msg }) => [machine, msg.grant, msg.requestId]),
+    [['a', 'g1', requestId], ['a', 'g1', requestId]]);
+  checkWrites();
+  return { page, log, detail, close, tile, row, retry, requestId, checkWrites };
+}
+
+for (const result of ['已撤销', '结果无法确认']) {
+  test(`revoke retry: reopen the same friend, hold until ${result}, then stop polling on close and check session access on the holder`, async t => {
+    const { page, log, detail, close, tile, row, retry, requestId, checkWrites } = await startRevokeRetry(t);
+    tile(FRIEND).fire('click');
+    const locked = close.disabled;
+    await flush();
+    assert.equal(detail.hidden, false);
+    assert.ok(document.activeElement === detail.children[0]);
+    assert.equal(locked, true, 'locked before any resource reply');
+    assert.equal(badgeOf(page, row()), '撤销待确认');
+    const before = [log.sent.length, log.queries.length];
+    close.fire('click');
+    detail.fire('click');
+    page.dispatch('keydown', { key: 'Escape' });
+    tile(OTHER).fire('click');
+    assert.equal(detail.hidden, false);
+    assert.ok(detail.textContent.includes(FRIEND) && document.activeElement === detail.children[0]);
+    assert.deepEqual([log.sent.length, log.queries.length], before, 'blocked switch starts no reads');
+
+    if (result === '已撤销') retry.resolve();
+    else retry.reject(refusedWith('request_expired', '请求号已超出重试窗口'));
+    await flush();
+    assert.deepEqual(sentOf(log, 'grants.lookup').map(s => [s.machine, s.msg.requestId]), result === '已撤销' ? [] : [['a', requestId]]);
+    assert.equal(badgeOf(page, row()), result);
+    assert.equal(close.disabled, false);
+    close.fire('click');
+    assert.ok(detail.hidden && document.activeElement === tile(FRIEND));
+    const sent = log.sent.length;
+    page.intervals[1]();
+    await flush();
+    page.intervals[1]();
+    assert.equal(log.sent.length, sent, 'no hidden Agent polls');
+    log.handlers.find(([type]) => type === 'context')[1]({ args: { sessionShare: { kind: 'coda/thread@1', id: 'tb', title: 'B 上的会话', memberId: 'b' } } });
+    await flush();
+    pickIn(page, formOf(page), identityTitle(FRIEND)).fire('click');
+    await flush();
+    assert.deepEqual(log.queries.filter(q => q.params.subject).map(q => [q.target, q.op, q.params.resource, q.params.subject]),
+      [[{ kind: RG, id: 'b' }, 'list', { kind: 'coda/thread@1', id: 'tb' }, { kind: 'rootAuthor', key: FRIEND }]]);
+    headCloseOf(page, formOf(page)).fire('click');
+    tile(OTHER).fire('click');
+    await flush();
+    assert.ok(!detail.hidden && detail.textContent.includes(OTHER));
+    checkWrites();
+  });
+}
+
+for (const keepOpen of [true, false]) {
+  test(`revoke retry: ${keepOpen ? 'hold the original detail' : 'allow another friend to open and close'}`, async t => {
+    const { detail, close, tile, retry, checkWrites } = await startRevokeRetry(t, { keepOpen });
+    tile(OTHER).fire('click');
+    assert.ok(!detail.hidden && detail.textContent.includes(keepOpen ? FRIEND : OTHER));
+    assert.equal(close.disabled, keepOpen);
+    close.fire('click');
+    assert.equal(detail.hidden, !keepOpen);
+    retry.resolve();
+    await flush();
+    assert.equal(close.disabled, false);
+    checkWrites();
+  });
+}
+
+test('a locked invite keeps focus and blocks friend detail reads and polls', async t => {
+  const gate = deferred();
+  const { page, log, invite, form } = await openAccept(t, { call: input => input.control ? gate.promise : {} });
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  pasteInvite(form, inviteCode());
+  form.submit.fire('click');
+  await flush();
+  invite.children[0].focus();
+  const before = [log.sent.length, log.queries.length];
+  tiles(page)[0].fire('click');
+  page.intervals[1]();
+  await flush();
+  assert.ok(!invite.hidden && scrims(page)[0].hidden && document.activeElement === invite.children[0]);
+  assert.deepEqual([log.sent.length, log.queries.length], before);
+  gate.resolve({ node: 'n9' });
+  await flush();
+  assert.ok(form.card.textContent.includes('已成为好友'));
+});
+
 test('while the grant form is submitting, opening it again from a row (修改范围…) does not swap the in-flight draft for a new one', async t => {
   const gate = deferred();
   const { page, log, detail } = await openPerson(t, { share: { ...THREE_WAYS, 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise } });
