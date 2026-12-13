@@ -34,6 +34,7 @@ let seen = '', generation = 0, reading = 0, stamp = 0, fresh = 0, bound = null;
 // 按公钥拉黑与各群成员行的「拉黑」共用它。收到的群邀请两种答复也共用一行，待办消失时停止等待。只有这次请求自己的回复
 // （晚到的也算）能结案；这台最新一次、同一个人身份的读成功落下时只写出现状（observed），不当成这次成功，
 // 有了现状才给「结束等待」（零写入）。失败的读、按代次作废的旧读、别台的读、换了身份的读都不算。
+// 群邀请成功后也沿用行锁，直到回执后发起的快照被采纳。此时只等列表更新，答复结果已确定。
 const pending = new Map();
 // 换机器或身份时暂存的输入（`create|范围`、`block|范围`，{ value, rev }）与收起了的改名草稿（`rename|范围|群`）。
 // rev 是编辑代次：人每打一次字就换一个，写结案时只动还是提交时那一版的草稿。
@@ -141,6 +142,10 @@ function finish(job, error) {
   pending.delete(job.slot);
   const ownsNotice = job.who === scope() && ui.notice?.slot === job.slot;
   if (!error) {
+    if (job.op === 'respond') {
+      job.confirmedAt = generation;
+      pending.set(job.slot, job);
+    }
     if (ownsNotice && job.op !== 'block') {
       ui.notice = { kind: 'ok', text: job.ok };
       if (job.op === 'respond') ui.notice.invite = job.row;
@@ -193,6 +198,14 @@ function observe(machine, data) {
   for (const job of pending.values()) {
     if (job.machine !== machine) continue;
     const mine = !!data && data.root === job.root;
+    if (job.confirmedAt !== undefined) {
+      // 即使新旧待办完全相同也要重画，让新行可操作、旧回调失效。
+      if (mine && fresh > job.confirmedAt) {
+        pending.delete(job.slot);
+        any = true;
+      }
+      continue;
+    }
     // 快照按群折叠邀请。原待办消失后不再接收这笔回执，只显示现状，不认领这次操作的结果。
     if (job.op === 'respond' && mine && !listed.has(job.row)) {
       pending.delete(job.slot);
@@ -429,6 +442,9 @@ const OPS = { respond: '处理群邀请', create: '新建群聊', rename: '改�
 // 这一项在原处的说明：未决时是待确认、现状与「结束等待」（有同机同身份的新现状才可点），否则是上次的结果或错误。
 function noteOf(op, row) {
   const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
+  if (job?.confirmedAt !== undefined) {
+    return h('p', { class: 'hint', role: 'status' }, ui.notice?.invite === row ? '' : `${job.ok}。`, '邀请列表尚未更新，请刷新。');
+  }
   if (op === 'respond' && !job?.observed && (job || ui.writing === slot)) {
     return h('p', { class: 'warn', role: 'status' }, job ? `${job.note} 请刷新核对。` : '正在处理邀请，结果待确认。');
   }
