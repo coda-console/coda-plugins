@@ -865,7 +865,7 @@ async function savedTests(t, published, replies = {}) {
     Array.from({ length: count }, () => ['owner-x', { id: 's1' }]));
   return { ...v, requests, row, tests, press: click,
     list: source => { entries['owner-x'] = [source]; return click('重新读取'); },
-    publish: source => { mac.sources = [source]; return click('刷新'); } };
+    publish: source => { mac.sources = source ? [source] : []; return click('刷新'); } };
 }
 
 for (const published of [false, true]) {
@@ -943,7 +943,145 @@ test('已存连接 · 目录还没换版时，原机读到新版就撤下旧错�
   v.tests(1);
 });
 
-test('已存连接 · 目录先换版，原机跟上时保留同版结果，缺版本不能沿用', async t => {
+test('已存连接 · 目录落后时旧卡不能测试或拉型号，追平后两项恢复', async t => {
+  const v = await savedTests(t, true);
+  const actions = () => ['测试连接', '拉取型号'].map(label => v.buttons(label)[0]);
+  const old = actions();
+  await v.list(rebuilt);
+  assert.match(v.row(), /旧来源.*api.example.com.*配置第 3 版/);
+  const stale = actions();
+  for (const button of [...old, ...stale]) await v.click(button);
+  assert.deepEqual(v.admin.posts(), []);
+  assert.deepEqual(stale.map(button => button.attrs.disabled), ['', '']);
+  assert.match(v.row(), /刷新.*重新读取/);
+  assert.doesNotMatch(v.row(), /连接成功|m-a/);
+  await v.publish(rebuilt);
+  assert.deepEqual(actions().map(button => button.attrs.disabled), [undefined, undefined]);
+  await v.press('测试连接');
+  v.requests[0].resolve(connected('新型号')); await flush();
+  assert.match(v.row(), /新来源.*new.example.com.*连接成功.*新型号/);
+  await v.press('拉取型号');
+  for (const button of old) await v.click(button);
+  assert.match(v.row(), /新来源.*2 个型号：m-a、m-b/);
+  assert.doesNotMatch(v.row(), /新型号/);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [
+    ['owner-x', '/sources/test', { id: 's1' }], ['owner-x', '/sources/models', { id: 's1' }],
+  ]);
+});
+
+for (const when of ['恢复前', '恢复后', '旧入口显示期间回包', '已完成']) test(`已存连接 · 目录暂缺，旧列表不接管新版测试（${when}）`, async t => {
+  const v = await savedTests(t, true);
+  await v.publish(rebuilt);
+  await v.press('测试连接');
+  v.tests(1);
+  const finish = async () => { v.requests[0].resolve(connected('新版独有')); await flush(); };
+  if (when === '已完成') {
+    await finish();
+    assert.match(v.row(), /连接成功.*新版独有/);
+  }
+  await v.publish(null);
+  assert.match(v.row(), /旧来源（s1 · Mac）/);
+  const stale = v.buttons('测试连接')[0];
+  if (when === '恢复前') await v.click(stale);
+  if (when === '旧入口显示期间回包') await finish();
+  v.tests(1);
+  assert.doesNotMatch(v.row(), /连接成功|新版独有/);
+  await v.publish(rebuilt);
+  if (when === '恢复后') await v.click(v.buttons('测试连接')[0] ?? v.buttons('测试中…')[0]);
+  v.tests(1);
+  if (when === '恢复前' || when === '恢复后') {
+    assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+    assert.equal(v.buttons('拉取型号')[0].attrs.disabled, '');
+    await finish();
+  }
+  await v.click(stale);
+  assert.match(v.row(), /新来源.*连接成功.*新版独有/);
+  assert.equal(stale.attrs.disabled, '');
+  assert.equal(v.buttons('测试连接')[0].attrs.disabled, undefined);
+  v.tests(1);
+});
+
+test('已存连接 · 旧测试在途时目录推进可拉新版型号，旧列表与迟到回复不夺走结果', async t => {
+  const models = deferred();
+  const v = await savedTests(t, true, { 'POST /sources/models': () => models.promise });
+  await v.press('测试连接');
+  await v.publish(rebuilt);
+  assert.equal(v.buttons('拉取型号')[0].attrs.disabled, undefined);
+  await v.press('拉取型号');
+  await v.publish(null);
+  await v.press('测试连接');
+  v.requests[0].resolve(connected('旧型号')); await flush();
+  assert.doesNotMatch(v.row(), /连接成功|旧型号/);
+  await v.publish(rebuilt);
+  assert.equal(v.buttons('拉取中…')[0].attrs.disabled, '');
+  assert.equal(v.buttons('测试连接')[0].attrs.disabled, '');
+  models.resolve({ ids: ['新版独有'] }); await flush();
+  assert.match(v.row(), /新来源.*1 个型号：新版独有/);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [
+    ['owner-x', '/sources/test', { id: 's1' }], ['owner-x', '/sources/models', { id: 's1' }],
+  ]);
+});
+
+test('已存连接 · 目录推进后可主动重测，旧回复不影响新版、同机其他来源和异机同 ID', async t => {
+  const v = await savedTests(t, true);
+  await v.press('测试连接');
+  v.nodes[0].sources = [rebuilt, src(2), src(1, { ...rig, offline: false, name: '另一台' })];
+  await v.press('刷新');
+  for (const name of ['新来源', '来源2', '另一台']) {
+    const button = inCard(v, cardOf(v, name), '测试连接')[0];
+    assert.equal(button.attrs.disabled, undefined);
+    await v.click(button);
+  }
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [
+    ['owner-x', '/sources/test', { id: 's1' }], ['owner-x', '/sources/test', { id: 's1' }],
+    ['owner-x', '/sources/test', { id: 's2' }], ['owner-y', '/sources/test', { id: 's1' }],
+  ]);
+  for (const [index, model] of ['旧型号', '新版型号', '其他型号', '异机型号'].entries()) v.requests[index].resolve(connected(model));
+  await flush();
+  assert.doesNotMatch(v.text(), /旧型号/);
+  assert.match(cardOf(v, '新来源').textContent, /连接成功.*新版型号/);
+  assert.match(cardOf(v, '来源2').textContent, /连接成功.*其他型号/);
+  assert.match(cardOf(v, '另一台').textContent, /连接成功.*异机型号/);
+});
+
+for (const published of [true, false]) test(`已存连接 · 版本不明的${published ? '目录卡' : '原机入口'}不能探测，同版恢复仍等待首笔`, async t => {
+  const v = await savedTests(t, published);
+  const change = published ? v.publish : v.list;
+  await change(rebuilt);
+  await v.press('测试连接');
+  await change({ ...rebuilt, configRevision: published ? undefined : 0 });
+  assert.doesNotMatch(v.row(), /测试中|连接成功/);
+  for (const label of published ? ['测试连接', '拉取型号'] : ['测试连接']) {
+    assert.equal(v.buttons(label)[0].attrs.disabled, '');
+    await v.press(label);
+  }
+  assert.equal(v.admin.posts().length, 1);
+  await change(rebuilt);
+  await v.click(v.buttons('测试连接')[0] ?? v.buttons('测试中…')[0]);
+  v.tests(1);
+  assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+  if (published) assert.equal(v.buttons('拉取型号')[0].attrs.disabled, '');
+  v.requests[0].resolve(connected('首笔型号')); await flush();
+  assert.match(v.row(), /连接成功.*首笔型号/);
+  assert.equal(v.buttons('测试连接')[0].attrs.disabled, undefined);
+});
+
+test('已存连接 · 版本不明期间返回的型号只在原版本恢复后显示', async t => {
+  const models = deferred();
+  const v = await savedTests(t, true, { 'POST /sources/models': () => models.promise });
+  await v.publish(rebuilt);
+  await v.press('拉取型号');
+  await v.publish({ ...rebuilt, configRevision: '4' });
+  models.resolve({ ids: ['首笔型号'] }); await flush();
+  assert.doesNotMatch(v.row(), /首笔型号|拉取中/);
+  assert.equal(v.buttons('拉取型号')[0].attrs.disabled, '');
+  await v.publish(rebuilt);
+  assert.match(v.row(), /1 个型号：首笔型号/);
+  assert.equal(v.buttons('拉取型号')[0].attrs.disabled, undefined);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/models', { id: 's1' }]]);
+});
+
+test('已存连接 · 目录先换版，原机跟上时保留同版结果，缺版本时隐藏、同版恢复后显示', async t => {
   const v = await savedTests(t, true);
   await v.publish(rebuilt);
   await v.press('测试连接');
@@ -955,7 +1093,7 @@ test('已存连接 · 目录先换版，原机跟上时保留同版结果，缺�
   await v.publish({ ...rebuilt, configRevision: undefined });
   assert.doesNotMatch(v.row(), /连接成功|新型号/);
   await v.publish(rebuilt);
-  assert.doesNotMatch(v.row(), /连接成功|新型号/);
+  assert.match(v.row(), /新来源.*连接成功.*新型号/);
   v.tests(1);
 });
 
