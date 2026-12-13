@@ -1224,9 +1224,9 @@ test('同版凭据 · 原机先移除再设置 Key，已显示的缺 Key 错误�
   assert.equal(v.admin.posts().length, 3);
 });
 
-test('同版凭据 · 重新读取只清原机目标的旧错误，不影响同机其他来源和他机同 ID', async t => {
-  let stored = original;
-  const v = await savedTests(t, true, { 'GET /sources': () => ({ sources: [stored, entry(2)] }) });
+for (const failed of [false, true]) test(`同版凭据 · 首读${failed ? '失败' : '成功'}后重新读取只清原机目标的旧错误，不影响同机其他来源和他机同 ID`, async t => {
+  let stored = failed ? null : original;
+  const v = await savedTests(t, true, { 'GET /sources': () => stored ? { sources: [stored, entry(2)] } : [503, {}] });
   v.nodes[0].sources = [original, src(2), src(1, { ...rig, configRevision: 3, name: '另一台' })];
   await v.press('刷新');
   for (const name of ['旧来源', '来源2', '另一台']) await v.click(inCard(v, cardOf(v, name), '测试连接')[0]);
@@ -1387,6 +1387,86 @@ test('同版两路 · 首次原机读取与目录不符，重画不作判定，�
   assert.deepEqual(v.admin.calls.map(c => [c.method, c.owner]), [['GET', 'owner-x'], ['GET', 'owner-x']]);
 });
 
+for (const [added, ok] of [[false, true], [false, false], [true, false]]) for (const button of ['测试连接', '拉取型号']) {
+  for (const order of ['已完成', '旧先回', '新先回']) test(`同版两路 · 首读失败后目录${button}${ok ? '成功' : '失败'}${order}，原机首次确认${added ? '已配' : '未配'} Key`, async t => {
+    const before = { ...original, keySet: !added, ready: !added, lastError: '旧目录错误' };
+    const after = { ...before, keySet: added, ready: added };
+    const pull = deferred(), testing = button === '测试连接';
+    let reply = [503, { error: { message: '首读失败' } }];
+    const v = await savedTests(t, true, { 'GET /sources': () => reply, 'POST /sources/models': () => pull.promise }, before);
+    assert.match(v.text(), /首读失败/);
+    await v.press(button);
+    const finish = async () => {
+      if (testing) v.requests[0].resolve(ok ? connected('旧型号') : { ok: false, latencyMs: 1, error: '旧错误' });
+      else if (ok) pull.resolve({ ids: ['旧型号'] });
+      else pull.reject(new Error('旧错误'));
+      await flush();
+    };
+    if (order === '已完成') {
+      await finish();
+      assert.match(v.row(), ok ? /旧型号/ : /旧错误/);
+    } else assert.match(v.row(), testing ? /测试中…/ : /拉取中…/);
+    reply = { sources: [after] };
+    await v.press('重新读取');
+    assert.match(v.row(), /Key 状态待核对/);
+    assert.doesNotMatch(v.row(), /旧目录错误|旧型号|旧错误|连接成功|连接失败|测试中…|拉取中…/);
+    await v.press('测试连接');
+    if (order === '旧先回') await finish();
+    await v.press('重新读取');
+    assert.match(v.row(), added ? /已启用就绪已配 Key/ : /未就绪未配 Key/);
+    await v.publish(after);
+    assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+    v.requests.at(-1).resolve(added ? connected('当前型号') : { ok: false, latencyMs: 0, error: '当前缺 Key' });
+    await flush();
+    if (order === '新先回') await finish();
+    assert.match(v.row(), added ? /连接成功.*当前型号/ : /连接失败.*当前缺 Key/);
+    assert.doesNotMatch(v.row(), /旧目录错误|旧型号|旧错误/);
+    assert.deepEqual(v.admin.calls.map(c => c.method), ['GET', 'POST', 'GET', 'POST', 'GET']);
+    assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), [
+      ['owner-x', testing ? '/sources/test' : '/sources/models', { id: 's1' }], ['owner-x', '/sources/test', { id: 's1' }],
+    ]);
+  });
+}
+
+test('同版两路 · 首读失败后打开编辑缺 keySet，首次明确反值才作废目录测试和表单拉取', async t => {
+  const pull = deferred();
+  let reply = [503, {}];
+  const v = await savedTests(t, true, { 'GET /sources': () => reply, 'POST /sources/models': () => pull.promise });
+  await v.press('测试连接');
+  reply = { sources: [{ ...original, keySet: undefined }] };
+  await v.press('编辑');
+  v.requests[0].resolve(connected('旧型号')); await flush();
+  assert.match(v.row(), /已配 Key.*旧型号/);
+  await v.type(v.labelled('型号列表')[0], '手填型号');
+  await v.press('拉取并回填型号');
+  await v.press('重新读取');
+  assert.match(v.text(), /旧型号.*拉取中…/);
+  reply = { sources: [{ ...original, keySet: false }] };
+  await v.press('重新读取');
+  assert.doesNotMatch(v.text(), /旧型号|拉取中…/);
+  await v.press('重新读取');
+  pull.resolve({ ids: ['旧回填'] }); await flush();
+  assert.doesNotMatch(v.text(), /旧回填|已回填/);
+  assert.equal(v.labelled('型号列表')[0].textContent, '手填型号');
+  assert.deepEqual(v.admin.posts().map(c => [c.path, c.body]), [['/sources/test', { id: 's1' }], ['/sources/models', { id: 's1' }]]);
+});
+
+test('同版两路 · 首读失败后原机首次同值保留目录测试，更早发出的反值列表晚到不影响结果', async t => {
+  const delayed = deferred();
+  let reply = [503, {}];
+  const v = await savedTests(t, true, { 'GET /sources': () => reply });
+  await v.press('测试连接');
+  reply = delayed.promise;
+  await v.press('重新读取');
+  reply = { sources: [original] };
+  await v.press('编辑');
+  assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+  v.requests[0].resolve(connected('有效型号')); await flush();
+  delayed.resolve({ sources: [{ ...original, keySet: false }] }); await flush();
+  assert.match(v.row(), /已配 Key.*有效型号/);
+  assert.deepEqual(v.admin.calls.map(c => c.method), ['GET', 'POST', 'GET', 'GET']);
+});
+
 test('同版两路 · 未发布入口首次见到相反目录值，标明待核对，同值重画不取消在途测试', async t => {
   const v = await savedTests(t, false);
   await v.press('编辑这条来源');
@@ -1403,6 +1483,8 @@ test('同版两路 · 未发布入口首次见到相反目录值，标明待核�
   v.requests[0].resolve(connected('有效型号')); await flush();
   assert.match(v.row(), /已启用就绪已配 Key.*有效型号/);
   assert.match(v.classes('card form')[0].textContent, /API Key 已配置/);
+  await v.publish(original);
+  assert.match(v.row(), /有效型号/);
   v.tests(1);
 });
 

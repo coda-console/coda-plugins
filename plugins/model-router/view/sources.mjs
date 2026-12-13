@@ -198,10 +198,11 @@ export function createSources({ nodes, sources, refresh }) {
       if (seq <= keys.directorySeq) return result;
       keys.read = true;
     }
-    // 首次对不上不算翻转。保留原机值作比较基线，等原机重读或目录追平。
+    // 首次冲突仍待核对。目录后到时保留原机值和探测；原机后到时作废基于旧目录值的探测。
     keys.conflict = first && changed;
-    if (!directory || !keys.conflict) keys.current = value;
-    if (changed && !first) return resetProbes(rowKey(result), result.revision);
+    if (directory && keys.conflict) return result;
+    keys.current = value;
+    if (changed) return resetProbes(rowKey(result), result.revision);
     return result;
   }
   // 持有机先改 Key 再写配置。同版仍可按 id 重测，但目录重发也无法证明 lastError 属于当前凭据。
