@@ -509,14 +509,15 @@ test('after a first claim submitted from one identity fails back to ready, the o
   radiosIn(page, dialog)[1].fire('change');
   await flush();
   assert.deepEqual(radiosIn(page, dialog).map(n => 'checked' in n.attrs), [true, false, false], '换不过去');
-  buttonIn(page, dialog, '领取').fire('click');
+  buttonIn(page, dialog, '按原身份重试领取').fire('click');
   await flush();
   assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a'], '没有经另一个身份领第二份');
-  // 同一身份的另一台可以重试核对。
+  // 同一身份的另一台可以重试领取。
   radiosIn(page, dialog)[2].fire('change');
   await flush();
   fail = false;
-  buttonIn(page, dialog, '领取').fire('click');
+  assertClaimRetry(page, dialog);
+  buttonIn(page, dialog, '按原身份重试领取').fire('click');
   await flush();
   assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a', 'c']);
   assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
@@ -543,14 +544,15 @@ test('a claim submitted from identity A whose receipt was lost stays locked to A
   assert.ok(dialog.textContent.includes('不能换身份再领'));
   radiosIn(page, dialog)[1].fire('change');
   await flush();
-  assert.equal(buttonIn(page, dialog, '领取').attrs.disabled, '', '换不到身份 B');
-  buttonIn(page, dialog, '领取').fire('click');
+  assert.equal(buttonIn(page, dialog, '按原身份重试领取').attrs.disabled, '', '换不到身份 B');
+  buttonIn(page, dialog, '按原身份重试领取').fire('click');
   await flush();
   assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a'], '没有经身份 B 再领');
   radiosIn(page, dialog)[0].fire('change');
   await flush();
   fail = false;
-  buttonIn(page, dialog, '领取').fire('click');
+  assertClaimRetry(page, dialog);
+  buttonIn(page, dialog, '按原身份重试领取').fire('click');
   await flush();
   assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a']);
   assert.deepEqual(log.completed.at(-1), { requestId: 'again', outcome: 'claimed' });
@@ -593,10 +595,12 @@ test('a lock left by a claim whose outcome is unknown is kept when a later retry
   await flush();
   buttonIn(page, dialog, '领取').fire('click');
   await flush();
-  answer = () => { throw Object.assign(new Error('发放方暂时答不上'), { effects: 'none' }); };
-  buttonIn(page, dialog, '领取').fire('click');
+  answer = () => { throw refused('这台电脑的个人身份已经换了'); };
+  buttonIn(page, dialog, '按原身份重试领取').fire('click');
   await flush();
-  assert.ok(dialog.textContent.includes('发放方暂时答不上'));
+  assert.match(dialog.textContent, /本次未能领取.*这台电脑的个人身份已经换了/);
+  assert.doesNotMatch(dialog.textContent, /发放方拒绝|没有领到/);
+  assertClaimRetry(page, dialog);
   assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '仍锁在身份 A');
   buttonIn(page, dialog, '关闭').fire('click');
   await flush();
@@ -1320,7 +1324,7 @@ test('a claim the issuer refuses says 没有领到 with the reason; one with no 
   buttonIn(page, dialog, '领取').fire('click');
   await flush();
   const text = dialog.textContent;
-  assert.ok(text.includes('领取结果待核对：没有收到发放方的明确答复（模块没有回应），可能已经领到') && text.includes('不会多领一份'), text);
+  assert.ok(text.includes('领取结果待核对') && text.includes('模块没有回应'), text);
   assert.ok(!text.includes('没有领到'));
 });
 
@@ -1467,23 +1471,57 @@ test('a write-off with no answer locks its packet the same way until a later rea
   assert.equal(sentOf(log, 'packets.writeOff').length, 1);
 });
 
-test('after a first claim with no answer, a same-identity retry refused with effects none only says this retry was refused: the identity lock, 领取结果待核对 and the reason stay, never 没有领到', async t => {
-  let answer = () => { throw new Error('模块没有回应'); };
+function assertClaimRetry(page, dialog) {
+  assert.equal(dialog.hidden, false);
+  const text = page.all(n => n.tag === 'p' && !n.hidden, dialog).map(n => n.textContent).join(' ');
+  assert.match(text, /领取结果待核对.*上次是否领到仍不确定/);
+  assert.match(text, /尚未领取且红包仍可领.*会领取并扣掉一份/);
+  assert.match(text, /已领取.*取回原来那份.*不会重复扣份/);
+  assert.doesNotMatch(text, /只按同一身份向发放方核对|重试或查询/);
+  assert.deepEqual(shownButtons(page, footActions(page, dialog)), ['取消', '按原身份重试领取']);
+}
+
+for (const arrived of [false, true]) {
+  test(`manual claim retry after ${arrived ? 'a lost receipt' : 'a lost request'} explains both outcomes and uses the original identity`, async t => {
+    const { page, log } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
+      answers: { 'packets.claim': () => {
+        if (sentOf(log, 'packets.claim').length === 1) throw new Error('模块没有回应');
+        return { packetId: 'p1', grant: 'g1', created: !arrived, status: 'active' };
+      } } });
+    const dialog = claimDialog(page);
+    buttonIn(page, dialog, '领取').fire('click');
+    await flush();
+    const claims = () => sentOf(log, 'packets.claim').map(s => [s.machine, s.msg.code, s.msg.expectedRoot]);
+    assert.deepEqual(claims(), [['a', CODE, ME]], '未点击前不重发');
+    assert.deepEqual(log.completed, []);
+    assertClaimRetry(page, dialog);
+    buttonIn(page, dialog, '按原身份重试领取').fire('click');
+    await flush();
+    assert.deepEqual(claims(), [['a', CODE, ME], ['a', CODE, ME]]);
+    assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'claimed' }]);
+    assert.match(dialog.textContent, /已领到/);
+    assert.doesNotMatch(dialog.textContent, /待核对|重试领取/);
+  });
+}
+
+test('a local send failure on retry leaves the earlier claim uncertain and locked without blaming the issuer', async t => {
   const { page, log } = await open(t, { machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE, source: 'clipboard' } },
-    answers: { 'packets.claim': () => answer() } });
+    answers: { 'packets.claim': () => { throw new Error('模块没有回应'); } } });
   const dialog = claimDialog(page);
   radiosIn(page, dialog)[0].fire('change');
   await flush();
   buttonIn(page, dialog, '领取').fire('click');
   await flush();
-  answer = () => { throw refused('发放方暂时答不上'); };
-  buttonIn(page, dialog, '领取').fire('click');
+  const send = t.mock.method(window.coda, 'postMessage', async () => { throw new Error('本机离线'); });
+  buttonIn(page, dialog, '按原身份重试领取').fire('click');
   await flush();
-  const text = dialog.textContent;
-  assert.ok(!text.includes('没有领到'), text);
-  assert.ok(text.includes('发放方暂时答不上') && text.includes('领取结果待核对'), text);
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(send.mock.calls[0].arguments[0].expectedRoot, ME);
+  assert.doesNotMatch(dialog.textContent, /发放方拒绝|没有领到/);
+  assert.match(dialog.textContent, /本次未能领取.*发送失败：本机离线/);
+  assertClaimRetry(page, dialog);
   assert.deepEqual(radiosIn(page, dialog).map(n => 'disabled' in n.attrs), [false, true], '仍锁在身份 A');
-  assert.deepEqual(sentOf(log, 'packets.claim').map(s => s.machine), ['a', 'a']);
+  assert.deepEqual(log.completed, []);
 });
 
 // ---- 未决收回、核销：读失败留着上次的列表、关开同一页仍锁、有效回读后提示与操作一致、核销按原轮次 ----

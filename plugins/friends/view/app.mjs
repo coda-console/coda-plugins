@@ -1240,7 +1240,7 @@ function previewClaim(c) {
     if (claim === c) drawClaim();
   });
 }
-// 第一次提交就记下用的根身份（root）：没领到（断网、回执丢了）回到 ready 后只能在同一身份的电脑上重试核对，不能换身份再领一份。
+// 第一次提交就记下用的根身份（root）：结果不明（断网、回执丢了）回到 ready 后只能在同一身份的电脑上重试领取，不能换身份再领一份。
 async function confirmClaim() {
   const c = claim;
   if (!c || c.phase !== 'ready' || !c.target || c.root && c.target.author !== c.root) return;
@@ -1257,12 +1257,9 @@ async function confirmClaim() {
       saveClaimLocks();
       c.root = null;
     }
-    // 头一次提交就被明确拒绝才说「没有领到」；没收到答复（超时、断网）的结果待核对：可能已经领到，身份锁留着，再点只按同一身份向发放方核对，不会多领。
-    // 之前已有结果不明的提交、这次同身份重试被明确拒绝：只说这次被拒，之前那次仍待核对，不说成没有领到。
-    const title = memberTitles(members).get(c.root), locked = `已锁定在「${title}」这个身份：再点「领取」只按同一身份向发放方核对，不会多领一份`;
-    Object.assign(c, { phase: 'ready', error: e.refused && !hadLock ? `没有领到：${e.message}`
-      : e.refused ? `领取结果待核对：这次核对被发放方拒绝（${e.message}），之前那次提交可能已经领到。${locked}`
-        : `领取结果待核对：没有收到发放方的明确答复（${e.message}），可能已经领到。${locked}` });
+    // refused 也可能是本地发送或检查失败，只能说明本次没有写入。
+    Object.assign(c, { phase: 'ready', error: e.refused ? `${hadLock ? '本次未能领取' : '没有领到'}：${e.message}`
+      : `没有收到明确答复（${e.message}）` });
     if (claim === c) drawClaim();
     return;
   }
@@ -1277,7 +1274,7 @@ const receiptRetry = c => (c.syncError ? h('div', { class: 'stack' }, h('p', { c
   h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (!c.syncing) sendReceipt(c); } }, '重试'))) : null);
 const CLAIM_STATUS = { paused_audit: '已领取，这份额度当前因待核算暂停使用', expired: '这份之前领到的红包已过期，不能再用了',
   revoked: '这份之前领到的红包已被收回，不能再用了', exhausted: '这份之前领到的红包额度已用完' };
-// 底栏：待选、待领取时左「取消」、右主动作（领取 / 查询已领结果）；领完或已取消的结果页只有「关闭」。领取在途时都禁用。
+// 底栏：待选、待领取时左「取消」、右主动作（领取 / 按原身份重试领取 / 查询已领结果）；领完或已取消的结果页只有「关闭」。领取在途时都禁用。
 function claimFoot(c, primary = null) {
   const over = c.phase === 'done' || c.outcome === 'cancelled';
   fill(claimDialog.foot, h('div', { class: 'actions' }, h('button', { class: 'btn quiet', type: 'button', disabled: c.phase === 'busy', onclick: () => claimDialog.cancel() }, over ? '关闭' : '取消'),
@@ -1302,13 +1299,13 @@ function drawClaim() {
           onchange: () => { if (locked) return; c.target = m; previewClaim(c); } }),
         h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, m.name), sub ? h('span', { class: 'g-sub' }, sub) : null));
     })) : null;
-  const pick = !mixed || done ? null : c.root ? h('p', { class: 'hint' }, `已用「${titles.get(c.root)}」这个身份提交过领取：只能在这个身份的电脑上重试或查询，不能换身份再领一份`)
+  const pick = !mixed || done ? null : c.root ? h('p', { class: 'hint' }, `已用「${titles.get(c.root)}」这个身份提交过领取：不能换身份再领一份`)
     : !c.target ? h('p', { class: 'hint' }, '这几台电脑属于不同的身份，每个身份限领一份：先选好领到哪台电脑') : null;
   if (c.phase === 'loading' || c.phase === 'error') {
     claimFoot(c);
     return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'), pick, choose));
   }
-  const expired = preview.expiresAt <= Date.now();
+  const expired = preview.expiresAt <= Date.now(), retry = c.phase === 'ready' && c.root;
   // 领到或查回的按正本此刻的状态说：只有 active 才说会出现在借入的 Agent 里；没给或不认识的状态只说查到了记录，不说能用。
   const status = c.result?.status;
   const said = Object.hasOwn(CLAIM_STATUS, status ?? '') ? CLAIM_STATUS[status] : '已查到这份领取记录，暂时读不出它现在能不能用';
@@ -1320,9 +1317,10 @@ function drawClaim() {
     expired && !done ? h('p', { class: 'warn-box' }, '红包已过期，领不了新的一份；之前领到过的可以查回来。') : null,
     pick, choose,
     c.error ? h('p', { class: 'error', role: 'alert' }, c.error) : null,
+    retry ? h('p', { class: 'warn-box' }, '领取结果待核对，上次是否领到仍不确定。按原身份重试领取时，若尚未领取且红包仍可领，会领取并扣掉一份。若已领取，只会取回原来那份，不会重复扣份。') : null,
     done ? [status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said), receiptRetry(c)] : null));
   claimFoot(c, done ? null : h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: confirmClaim },
-    c.phase === 'busy' ? '正在领取…' : expired ? '查询已领结果' : '领取'));
+    c.phase === 'busy' ? '正在领取…' : retry ? '按原身份重试领取' : expired ? '查询已领结果' : '领取'));
 }
 
 // ---- 网络节点 ----
