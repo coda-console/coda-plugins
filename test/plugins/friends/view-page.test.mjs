@@ -4375,6 +4375,73 @@ for (const entrance of ['b', 'a']) test(`Agent rename via ${entrance} with only 
   ]);
 });
 
+async function renameBeforeHolderList(t) {
+  const grant = lentRow({ holder: 'b', idempotentRequests: true });
+  const holder = deferred(), edit = deferred();
+  const lists = { a: { grants: [grant] }, b: () => holder.promise };
+  const { page, log } = await open(t, { machines: [A, B], share: {
+    'agents.list': byMachine(lists), 'agents.edit': () => edit.promise,
+  } });
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  const form = await editFrom(page, detail, 'Claude 主力', '修改展示名…');
+  type(inputIn(page, form, '展示名'), '新名称');
+  const save = buttonIn(page, footOf(page, form), '保存');
+  assert.equal(save.disabled, false);
+  holder.resolve({ grants: [{ ...grant, label: '持有机名称' }] });
+  await flush();
+  const rows = listRows(page, detail);
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].textContent.includes('持有机名称'));
+  assert.equal(inputIn(page, form, '展示名').value, '新名称');
+  assert.deepEqual(sentOf(log, 'agents.list').map(s => s.machine).sort(), ['a', 'b']);
+  assert.equal(sentOf(log, 'agents.edit').length, 0);
+  assert.equal(save.disabled, false);
+  return { page, log, form, save, lists, grant, edit };
+}
+
+test('Agent rename via A stays editable when B wins the list and saves once through A', async t => {
+  const { log, form, save, grant, edit } = await renameBeforeHolderList(t);
+  save.fire('click');
+  save.fire('click');
+  await flush();
+  const calls = sentOf(log, 'agents.edit');
+  assert.equal(calls.length, 1);
+  const { machine, msg: { rid, requestId, ...msg } } = calls[0];
+  assert.ok(requestId);
+  assert.equal(machine, 'a');
+  assert.deepEqual(msg, { type: 'agents.edit', agent: AG, holder: 'b', grant: 'l1', label: '新名称' });
+  assert.equal(sentOf(log, 'agents.list').length, 2);
+  edit.resolve({ ...grant, label: '新名称' });
+  await flush();
+  assert.equal(form.hidden, true);
+  assert.equal(sentOf(log, 'agents.edit').length, 1);
+});
+
+for (const [change, list] of [
+  ['read failed', () => { throw new Error('入口不可用'); }],
+  ['missing grant', () => []],
+  ['different friend', grant => [{ ...grant, subject: { kind: 'rootAuthor', key: OTHER } }]],
+  ['different holder', grant => [{ ...grant, holder: 'a' }]],
+  ['different Agent', grant => [{ ...grant, agent: 'another' }]],
+  ['different grant', grant => [{ ...grant, grant: 'l2' }]],
+  ['revoked', grant => [{ ...grant, status: 'revoked' }]],
+]) test(`Agent rename cannot use B's matching grant after A changes: ${change}`, async t => {
+  const { page, log, form, save, lists, grant } = await renameBeforeHolderList(t);
+  lists.a = () => ({ grants: list(grant) });
+  page.intervals[1]();
+  await flush();
+  assert.equal(save.disabled, true);
+  save.fire('click');
+  await flush();
+  assert.equal(form.hidden, false);
+  assert.equal(inputIn(page, form, '展示名').value, '新名称');
+  assert.equal(sentOf(log, 'agents.edit').length, 0);
+});
+
 for (const change of ['direct channel lost', 'friend removed', 'entrance replaced', 'grant revoked', 'agent replaced']) {
   test(`Agent rename keeps the draft and refuses a stale save: ${change}`, async t => {
     const direct = change === 'direct channel lost';

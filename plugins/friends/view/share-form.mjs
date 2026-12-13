@@ -199,7 +199,7 @@ const utc = ms => new Date(ms).toISOString();
 
 /**
  * `env`：`ask`、`coda`（页面的 window.coda，会话授权直调持有机）、`members`、`writes`（createWrites）、`dialogs`（`make`、`show`、`close`、`sync`、`canShow`）、`friends()`（此刻的全空间好友）、
- * `titleOf(friend)`、`outRows(friend)`（这位好友此刻投影出的授出行；TA 的详情没开着时为 null）、`onDone(entry)`（写落到终态后，页面据此重读）、
+ * `titleOf(friend)`、`outRows(friend, agentGateway)`（这位好友的授出行，指定入口时只取该入口列出的 Agent 授权；TA 的详情没开着时为 null）、`onDone(entry)`（写落到终态后，页面据此重读）、
  * `grantTable(memberId)`（页面与详情共用的那台远程执行授权表健康：`{ state: 'loading' | 'healthy' | 'corrupt' | 'unreadable' }`，没读过是 undefined）、
  * `ensureGrantTables(memberIds, { recheck })`（给还没读过的补读一次 grants.list，`recheck` 时已结案的也重读核验；在读的不重发，读回来页面会重画）、
  * `onClose(succeeded)`（表单关闭时告知页面是否因写成功自动收起）。
@@ -446,7 +446,7 @@ export function createShareForm(env) {
       const { row } = f, member = memberById(row.gatewayMachine), { ids } = gatewayIds(friend);
       if (!ids.length || (f.requiresDirectGateway && !ids.includes(row.gatewayMachine))) return { problem: '原授权网关当前不可用' };
       // outRows 已按好友分组，行键包含类型、方向、持有机和授权号，另核对管理入口和 Agent。
-      const current = env.outRows(friend)?.find(one => one.key === row.key);
+      const current = env.outRows(friend, row.gatewayMachine)?.find(one => one.key === row.key);
       if (!member || !current || current.gatewayMachine !== row.gatewayMachine || current.resource.id !== row.resource.id
         || !current.actions.includes('edit') || !['active', 'catalog_pending'].includes(current.status)) return { problem: '原授权或管理入口当前不可用' };
       return { type, member, operation: 'agents.edit', input: { agent: row.resource.id, holder: row.resource.holder, grant: row.grantId, label: f.label }, scope: `展示名：${f.label.trim() || '（默认）'}`,

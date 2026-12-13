@@ -724,9 +724,14 @@ function friendGroups(d, f) {
   return { mine, legacy, problems: all.problems, truncated: all.truncated };
 }
 // 这位好友此刻的授出行（统一表单据此判断「已授给 TA」）；TA 的详情没开着时给 null（这一页不知道，表单自己向持有机核对）。
-function outRowsOf(f) {
+function outRowsOf(f, agentGateway) {
   const d = state.detail;
   if (!d || !f || d.key !== f.key) return null;
+  // 改名只核对原入口的 agents.list，避免持有机晚到的同一授权在跨机去重时遮住它。
+  if (agentGateway) {
+    const reads = { [agentGateway]: { agents: d.reads[agentGateway]?.agents } };
+    return projectResources({ members, friends, reads }).friends.find(g => g.key === f.key)?.out.agent ?? [];
+  }
   const { mine } = friendGroups(d, f);
   return mine ? [...mine.out.session, ...mine.out.agent, ...mine.out.exec] : [];
 }
