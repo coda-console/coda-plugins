@@ -7,6 +7,11 @@
   <message id="cancel" name="workflow.cancel" />
   <process id="deliver" name="需求交付" isExecutable="true" coda:title='{{if inputs.title = "" then "需求交付" else "交付：" + inputs.title}}'>
     <extensionElements>
+      <coda:join hook="environment-develop" />
+      <coda:input name="environmentMode" label="开发模式" default="" description="冻结环境用 simple 或 develop，留空沿用手动登记" />
+      <coda:input name="expected" label="预计目录" default="" description="用空格分隔，留空按实际改动发现" />
+      <coda:input name="executor" label="执行者" type="agent" description="监督开发的成员执行者" />
+      <coda:input name="reviewer" label="评审者" type="agent" description="成员评审者，留空沿用各项目设置" />
       <coda:input name="title" label="需求名" default="" description="留空时由主 Agent 在第一张任务里写" />
       <coda:input name="devices" label="设备验收" type="boolean" default="false" description="改了客户端、要在 Mac 或 iPhone 上统一验收时打开" />
       <coda:input name="device" label="验收设备" type="string" default="" description="测试机设备名，如 duo-testbed；验收期间独占它；留空不占设备" />
@@ -36,6 +41,8 @@
     <sequenceFlow id="brief-init" sourceRef="after-brief" targetRef="init" />
     <scriptTask id="init" name="准备交付" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
+        <coda:env name="MODE" value="=inputs.environmentMode" /><coda:env name="EXPECTED" value="=inputs.expected" />
+        <coda:env name="EXECUTOR" value="=inputs.executor" /><coda:env name="REVIEWER" value="=inputs.reviewer" />
         <coda:env name="TITLE" value='=if inputs.title != "" and run.message != "" then inputs.title else brief-result.title' />
         <coda:env name="GOAL" value='=if inputs.title != "" and run.message != "" then run.message else brief-result.goal' />
         <coda:output name="title" /><coda:output name="goal" />
@@ -74,12 +81,26 @@
 处理完阻塞后选「重新扫描」；没有任何改动、也没有成员时选「无待交付成员」；「放弃」结束本次交付（已合并的不回滚）。</documentation>
       <extensionElements>
         <coda:choice id="register" name="登记" primary="true" note="required" />
+        <coda:choice id="scope" name="核对本次范围" note="required" />
         <coda:choice id="rescan" name="重新扫描" />
         <coda:choice id="none" name="无待交付成员" />
         <coda:choice id="stop" name="放弃" />
       </extensionElements>
     </userTask>
-    <sequenceFlow id="collect-register" sourceRef="collect" targetRef="register" />
+    <!-- 开发期间仓库可能增加。登记或结束前再读盘，发现失败不沿用上次清单。 -->
+    <sequenceFlow id="collect-check" sourceRef="collect" targetRef="check-scope" />
+    <exclusiveGateway id="check-scope" name="需要复核盘面" default="collect-register" />
+    <sequenceFlow id="check-refresh" sourceRef="check-scope" targetRef="refresh"><conditionExpression xsi:type="tFormalExpression">=inputs.environmentMode != "" and (collect.choice = "register" or collect.choice = "none" or collect.choice = "scope")</conditionExpression></sequenceFlow>
+    <sequenceFlow id="collect-register" sourceRef="check-scope" targetRef="register" />
+    <serviceTask id="refresh" name="登记前复核改动" coda:action="session-environment-changes" />
+    <boundaryEvent id="refresh-failed" attachedToRef="refresh"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="refresh-retry" sourceRef="refresh-failed" targetRef="discover" />
+    <sequenceFlow id="refresh-save" sourceRef="refresh" targetRef="refreshed" />
+    <scriptTask id="refreshed" name="更新环境清单" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="SNAPSHOT" value="=refresh.snapshot" /></extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" environment</script>
+    </scriptTask>
+    <sequenceFlow id="refreshed-register" sourceRef="refreshed" targetRef="register" />
     <scriptTask id="register" name="登记成员" scriptFormat="bash" coda:checkout="false" coda:timeout="10" coda:retry="3">
       <extensionElements>
         <coda:env name="RESPONSE" value="=collect" /><coda:env name="DEVICES" value="=inputs.devices" />

@@ -1,5 +1,6 @@
 // 需求交付（README「需求交付」）：发现冻结环境的改动，登记成员（review/simple、composer/develop 停在「待交付」的 memberReady v1），
 // 单张批准卡签署本阶段，逐仓串行合并并在真实合并提交上运行各仓的合并后流程。台账是本次运行产物里的 deliver.json（v2，原子写）。
+import { development, developmentContext, handoffProblem, scopeSummary, selectScope } from './environment-development.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -145,7 +146,10 @@ function contextText(ledger) {
     const { snapshot } = found;
     lines.push(`环境：checkout ${snapshot.checkoutId}，入口项目 ${snapshot.entryProjectId}。`);
     const blocked = snapshot.members.filter(m => m.disposition === 'blocked'), unchanged = snapshot.members.filter(m => m.disposition === 'no-net-change');
-    const ready = snapshot.members.filter(m => m.disposition === 'ready');
+    const plan = ledger.development;
+    const work = plan && developmentContext(plan, snapshot, runId);
+    if (work) lines.push(...work.lines);
+    const ready = work?.ready ?? snapshot.members.filter(m => m.disposition === 'ready');
     if (blocked.length) {
       lines.push('', '### 阻塞（不处理不能签署；处理后选「重新扫描」。流程不会替你提交、切分支、注册项目，也不会默选候选项目）');
       for (const m of blocked) {
@@ -165,15 +169,15 @@ function contextText(ledger) {
         const base = m.baseRef ? `, base: "${m.baseRef}"` : '';
         lines.push(`- ${m.mount}（${m.repo}，项目 ${m.projectId}）head ${m.head}，冻结基线 ${m.baseRef || '未知'}`,
           `  1. 推送：git -C "${m.mount}" push --force-with-lease=${ref}: origin ${m.head}:${ref}（只在引用不存在时成功；被拒时用 git ls-remote origin ${ref} 查看，已指向 ${m.head} 即算成功，否则是冲突，停下交用户，不要强推）`,
-          `  2. 发起：workflow_run(project="${m.projectId}", workflow="simple", inputs={ delivery: "${runId}", handoffRef: "${ref}", handoffHead: "${m.head}"${base} })。${base ? `若有意改投其他目标分支，请显式修改 base。` : ''}不要用跨项目 callActivity 调插件流程。`,
+          `  2. 发起：workflow_run(project="${m.projectId}", workflow="simple", inputs={ delivery: "${runId}", handoffRef: "${ref}", handoffHead: "${m.head}"${base}${plan?.agents.reviewer ? `, reviewer: ${JSON.stringify(plan.agents.reviewer)}` : ''} })。${base && !plan ? `若有意改投其他目标分支，请显式修改 base。` : ''}不要用跨项目 callActivity 调插件流程。`,
           `  冻结工作树的提交 ${short(m.head)} 只能按上面的 simple 交接交付：不要另起不带这个提交的 develop，head 不是 ${short(m.head)} 的 develop 成员登记会被拒。复杂改动要改走独立 develop 分支（workflow="develop"、inputs={ delivery: "${runId}"${base}, … }），先确认这些改动已进入那条 PR，清理或同步工作树后选「重新扫描」。`);
       }
     }
-    if (!blocked.length && !ready.length) lines.push('', '冻结环境里没有待交付的改动。');
+    if (!work && !blocked.length && !ready.length) lines.push('', '冻结环境里没有待交付的改动。');
   } else if (found.mode === 'plain') {
     lines.push('非环境会话：成员须是本机停在「待交付」、交出 memberReady v1 的 review/simple 或 composer/develop 运行（inputs.delivery 为本运行）。宿主只许发起项目的跨项目挂点：非发起项目的成员只合并，不列、不跑合并后流程；需要跨仓挂点请从多仓环境会话发起交付。');
   } else lines.push(`读取冻结环境失败，不能登记也不能按「无待交付成员」结束：${found.error || '原因读不到'}\n排查后选「重新扫描」，或选「放弃」。`);
-  lines.push('', '复杂成员已在独立的 develop 分支开发、属于冻结环境的，也可凭它的 memberReady 登记：那个仓的冻结工作树须没有改动，或停在与它的 PR 相同的 head。');
+  if (!ledger.development) lines.push('', '复杂成员已在独立的 develop 分支开发、属于冻结环境的，也可凭它的 memberReady 登记：那个仓的冻结工作树须没有改动，或停在与它的 PR 相同的 head。');
   if (ledger.members.length) {
     lines.push('', '### 已登记成员');
     for (const member of ledger.members) {
@@ -203,6 +207,7 @@ function cardBody(ledger, frozen = false) {
   const lines = [...summary ? [...summary.allSkipped ? [`**${summary.warning}** 合并须勾选「确认按 0 端实测合并」。`] : [],
     `**设备验收**：实测 ${summary.passedCount} 端、跳过 ${summary.skippedCount} 端（${summary.text}）`] : [],
     `**交付**：${env.TITLE ?? ''}`, ...released.length ? [`**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（${released.join('、')}）：请先看下面各成员的主 Agent 意见，确认后再批准。**`] : [],
+    ...ledger.development ? [scopeSummary(ledger.development, [...new Set(ledger.members.map(m => mounts[m.ready.projectId] ?? m.name))])] : [],
     `### 第 ${stage + 1}/${ledger.stages.length} 阶段：按顺序逐仓合并`];
   pending.forEach(([member], order) => {
     const { ready } = member, checks = ready.checks ?? {};
@@ -372,6 +377,10 @@ const failedHook = member => member.selected.find(hook => hook.state === 'failed
 
 switch (action) {
   case 'init':
+    if (env.MODE && !ledger.development) {
+      ledger.development = development(env);
+      save(ledger);
+    }
     output('title', env.TITLE);
     output('goal', env.GOAL);
     break;
@@ -383,6 +392,7 @@ switch (action) {
     const problem = environmentChangesProblem(snapshot);
     if (problem) stop(`环境改动清单不合规范：${problem}`);
     if (ledger.checkoutId && ledger.checkoutId !== snapshot.checkoutId) stop(`冻结环境变了：台账是 ${ledger.checkoutId}，现在是 ${snapshot.checkoutId}`);
+    if (ledger.development) ledger.development.initial ??= snapshot.members.filter(m => ['ready', 'blocked'].includes(m.disposition)).map(m => m.mount);
     Object.assign(ledger, { checkoutId: snapshot.checkoutId, entryProjectId: snapshot.entryProjectId });
     save(ledger);
     writeFileSync(environmentPath, JSON.stringify({ mode: 'environment', snapshot }));
@@ -392,7 +402,7 @@ switch (action) {
   // 清单读不到、越权、或问不清原因时一律阻断，把宿主的原话交给主 Agent，只能重新扫描或放弃。
   case 'plain': {
     const { error } = lastFailure('discover');
-    if (!ledger.checkoutId && /运行所属的会话没有冻结的环境|没有本机会话/.test(error)) {
+    if (!ledger.development && !ledger.checkoutId && /运行所属的会话没有冻结的环境|没有本机会话/.test(error)) {
       ledger.entryProjectId ??= self('run', { run: runId }).project;
       save(ledger);
       writeFileSync(environmentPath, JSON.stringify({ mode: 'plain', snapshot: null }));
@@ -407,6 +417,13 @@ switch (action) {
     if (choice === 'stop') { ledger.state = 'stopped'; finish('stop'); break; }
     if (choice === 'rescan') { output('route', 'discover'); break; }
     if (found.mode === 'failed') { tell(`读取冻结环境失败，不能登记也不能结束为无待交付成员：${found.error}\n排查后选「重新扫描」或「放弃」。`); output('route', 'collect'); break; }
+    if (choice === 'scope') {
+      const problem = ledger.development && found.snapshot ? selectScope(ledger.development, found.snapshot.members, note) : '手动交付请直接登记成员';
+      if (!problem) save(ledger);
+      tell(problem || '范围已核对，请按本次清单交接。');
+      output('route', 'collect');
+      break;
+    }
     const pending = (found.snapshot?.members ?? []).filter(m => m.disposition === 'ready' || m.disposition === 'blocked');
     if (choice === 'none') {
       if (ledger.members.length || pending.length) { tell('还有已登记成员或环境里有待交付、被阻塞的改动，不能按「无待交付成员」结束。'); output('route', 'collect'); break; }
@@ -442,6 +459,10 @@ switch (action) {
       // 外部已开自动合并或已入队：GitHub 随时可能合并它，不是本交付签署后才合的，不收。
       if (queued(pr)) fail(`${id} 的 PR ${ready.pr.url} 已开启自动合并或已在合并队列中，请先在 GitHub 取消后再登记`);
       const mapped = found.snapshot?.members.find(m => m.projectId === ready.projectId);
+      if (ledger.development) {
+        const problem = handoffProblem(ledger.development, mapped, ready, record.spec.inputs);
+        if (problem) fail(problem);
+      }
       fresh.set(id, { id, stage: null, name: mapped?.candidates[0].name ?? ready.repo.split('/').at(-1), ready, status: 'registered', offered: null, optionsDigest: null,
         signed: null, draft: null, selected: null, phase: null, merge: null, acceptance: null });
     }

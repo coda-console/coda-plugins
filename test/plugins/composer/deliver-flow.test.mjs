@@ -34,7 +34,18 @@ test('需求交付流程通过方言校验；发现读环境改动，失败经�
   for (const [value, target] of [['collect', 'context'], ['discover', 'discover'], ['none', 'nothing'], ['stop', 'stopped'], ['cleanup', 'acceptance-cleanup'], ['acceptance', 'acceptance-heads'], ['sign', 'sign-next']]) {
     assert.equal(route('after-register', { register: { route: value } }), target, value);
   }
-  assert.deepEqual(nodes.collect.extensionElements.values.map(v => v.id), ['register', 'rescan', 'none', 'stop']);
+  assert.deepEqual(nodes.collect.extensionElements.values.map(v => v.id), ['register', 'scope', 'rescan', 'none', 'stop']);
+  assert.equal(route('collect'), 'check-scope');
+  for (const environmentMode of ['', 'simple', 'develop']) {
+    for (const choice of ['register', 'scope', 'rescan', 'none', 'stop']) {
+      const refresh = environmentMode && ['register', 'scope', 'none'].includes(choice);
+      assert.equal(route('check-scope', { inputs: { environmentMode }, collect: { choice } }), refresh ? 'refresh' : 'register');
+    }
+  }
+  assert.equal(nodes.refresh.action, 'session-environment-changes');
+  assert.equal(route(boundary('refresh').id), 'discover');
+  assert.equal(route('refresh'), 'refreshed');
+  assert.equal(route('refreshed'), 'register');
   assert.equal(route('acceptance-heads'), 'acceptance');
   assert.equal(route('acceptance-route', { acceptance: { route: 'passed' } }), 'sign-next');
 });
