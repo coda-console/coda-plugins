@@ -3908,6 +3908,145 @@ for (const [label, settle, check, leave] of [
   });
 }
 
+async function startRemoval(t, share) {
+  const removal = deferred(), status = { friends: [PERSON('n1')] };
+  const { page, log } = await open(t, { call: () => removal.promise, share });
+  feed(log, 'a', status);
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const [detail, invite, form] = scrims(page);
+  const opened = t.mock.method(invite.children[0], 'focus');
+  buttonIn(page, detail, '移除好友…').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
+  assert.ok(detail.textContent.includes('正在移除…'));
+  return { page, log, detail, invite, form, opened, removal, status };
+}
+
+for (const [heading, resource, field, value, action, operation] of [
+  ['授予', '新 Agent', '展示名', '新草稿', '借出', 'agents.grant'],
+  ['修改范围', '书房的 Mac mini', '第 1 行的路径', '/new', '保存范围', 'grants.restrict'],
+  ['修改展示名', 'Claude 主力', '展示名', '新名称', '保存', 'agents.edit'],
+]) {
+  for (const order of ['refused with queued add', 'reply first', 'directory first']) test(`removal handoff: ${order} keeps an unsubmitted ${heading} draft`, async t => {
+    const { page, log, detail, invite, form, opened, removal, status } = await startRemoval(t, {
+      'agents.targets': () => [{ id: '00000000-0000-4000-8000-010000000008', title: '新 Agent', holder: 'a' }],
+      'agents.list': () => ({ grants: [lentRow()] }),
+      'grants.targets': () => TARGETS,
+      'grants.list': () => ({ grants: [execOut('g1', { restrict: { dirs: [{ path: '/old', access: 'rw' }] } })] }),
+    });
+    const refused = order === 'refused with queued add';
+    if (refused) log.handlers.find(([type]) => type === 'context')[1]({ args: { add: true, tab: 'accept' } });
+    if (heading === '授予') {
+      buttonIn(page, detail, '授予…').fire('click');
+      await flush();
+      pickIn(page, form, resource).fire('click');
+    } else await editFrom(page, detail, resource, `${heading}…`);
+    type(inputIn(page, form, field), value);
+    const check = unavailable => {
+      assert.deepEqual([detail.hidden, detail.inert, form.hidden, invite.hidden], [false, true, false, true]);
+      assert.equal(headingOf(page, form), heading);
+      const chips = page.all(n => cls(n) === 'chip-line', form);
+      assert.ok(chips[0].textContent.includes(identityTitle(FRIEND)));
+      assert.ok(chips[1].textContent.includes(resource) && chips[1].textContent.includes('持有机 A'), chips[1].textContent);
+      assert.equal(inputIn(page, form, field).value, value);
+      const submit = buttonIn(page, footOf(page, form), action);
+      assert.equal(submit.disabled, unavailable);
+      if (unavailable) submit.fire('click'); // 假 DOM 能硬发，提交处也须拦住。
+    };
+    check(false);
+    const reply = () => removal.resolve({}), directory = () => feed(log, 'a', { friends: [] });
+    const steps = refused ? [() => removal.reject(refusedWith('forbidden', '拒绝移除')), () => feed(log, 'a', status)]
+      : order === 'reply first' ? [reply, directory] : [directory, reply];
+    for (const deliver of steps) {
+      deliver();
+      await flush();
+      check(!refused);
+    }
+    buttonIn(page, footOf(page, form), '取消').fire('click');
+    await flush();
+    assert.deepEqual(scrims(page).filter(n => !n.hidden), refused ? [invite] : []);
+    if (refused) {
+      assert.equal(cls(buttonIn(page, invite, '接受邀请')), 'on');
+      headCloseOf(page, invite).fire('click');
+      feed(log, 'a', status);
+      await flush();
+      assert.equal(invite.hidden, true, 'the queued add opens only once');
+    }
+    assert.equal(opened.mock.callCount(), refused ? 1 : 0);
+    assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n1' }, 'a']]);
+    assert.equal(sentOf(log, operation).length, 0);
+  });
+}
+
+test('removal handoff: an existing draft keeps the underlying removal inert and a queued add waits for cancel', async t => {
+  const { page, log, form, detail } = await openForm(t, { share: { 'agents.targets': () => CLAUDE_TARGET({ holder: 'a' }) } });
+  pickIn(page, form, 'Claude').fire('click');
+  type(inputIn(page, form, '展示名'), '旧草稿');
+  log.handlers.find(([type]) => type === 'context')[1]({ args: { add: true } });
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  assert.deepEqual([detail.inert, form.hidden, scrims(page)[1].hidden], [true, false, true]);
+  assert.equal(inputIn(page, form, '展示名').value, '旧草稿');
+  assert.deepEqual(callsOf(log, 'remove'), []);
+  assert.equal(sentOf(log, 'agents.grant').length, 0);
+  buttonIn(page, footOf(page, form), '取消').fire('click');
+  await flush();
+  assert.deepEqual(scrims(page).filter(n => !n.hidden), [scrims(page)[1]]);
+});
+
+test('removal handoff: a scope edit cannot follow a removed gateway to another connection', async t => {
+  const removal = deferred();
+  const { page, log, detail } = await openPerson(t, { call: () => removal.promise, share: {
+    'grants.list': byMachine({ a: { grants: [execOut('g1')] }, b: { grants: [] } }),
+  } });
+  buttonIn(page, channelsIn(page, detail)[0], '移除…').fire('click');
+  buttonIn(page, detail, '移除这条连接').fire('click');
+  const form = await editFrom(page, detail, '书房的 Mac mini', '修改范围…');
+  const save = buttonIn(page, footOf(page, form), '保存范围');
+  assert.equal(save.disabled, false);
+  removal.resolve({});
+  await flush();
+  assert.equal(save.disabled, true);
+  feed(log, 'a', { friends: [] });
+  await flush();
+  assert.ok(!form.hidden && form.textContent.includes('原授权网关当前不可用'));
+  save.fire('click');
+  assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n1' }, 'a']]);
+  assert.equal(sentOf(log, 'grants.restrict').length, 0);
+  buttonIn(page, footOf(page, form), '取消').fire('click');
+  await flush();
+  assert.equal(detail.hidden, false, 'B remains connected');
+});
+
+for (const submit of [false, true]) test(`removal handoff: queued add after ${submit ? 'parallel refusals' : 'success without a draft'}`, async t => {
+  const grant = deferred();
+  const { page, log, detail, invite, form, opened, removal } = await startRemoval(t, {
+    'grants.targets': () => TARGETS, 'grants.grant': () => grant.promise,
+  });
+  log.handlers.find(([type]) => type === 'context')[1]({ args: { add: true } });
+  if (submit) {
+    await grantFrom(page, detail, '书房的 Mac mini', '授予');
+    await flush();
+    assert.equal(sentOf(log, 'grants.grant').length, 1, 'grant sent before removal settled');
+    grant.reject(refusedWith('forbidden', '拒绝授予'));
+    await flush();
+    removal.reject(refusedWith('forbidden', '拒绝移除'));
+    await flush();
+    assert.equal(opened.mock.callCount(), 0);
+    assert.ok(!form.hidden && form.textContent.includes('拒绝授予') && form.textContent.includes('书房的 Mac mini'));
+    buttonIn(page, footOf(page, form), '取消').fire('click');
+  } else removal.resolve({});
+  await flush();
+  assert.deepEqual(scrims(page).filter(n => !n.hidden), [invite]);
+  headCloseOf(page, invite).fire('click');
+  feed(log, 'a', { friends: submit ? [PERSON('n1')] : [] });
+  await flush();
+  assert.equal(opened.mock.callCount(), 1);
+  assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n1' }, 'a']]);
+  assert.deepEqual(sentOf(log, 'grants.grant').map(s => [s.machine, s.msg.friend, s.msg.target.id]), submit ? [['a', FRIEND, 'rx-1']] : []);
+});
+
 // 好友在各台的连接都没了（目录刷新）：自动收起详情不连带收掉上面那张被拒或待确认的授予表单；人关了表单才按最新记录收起详情，排着的添加好友只弹一次。
 // 「授予对象」一节仍写着原来那位、只说原选定的对象当前不可用（不断言 TA 在各台都没了）：不凭旧信息提交、不自动换人；被拒的可经对象选择器改选，待确认的锁着。
 const whoOf = (page, form) => page.all(n => cls(n) === 'form-sec', form)[0];

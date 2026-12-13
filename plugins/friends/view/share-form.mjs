@@ -276,7 +276,7 @@ export function createShareForm(env) {
       drawConfig(); update();
     }, () => {});
   }
-  const friendNow = () => (f?.friendKey ? env.friends().find(one => one.key === f.friendKey) ?? null : null);
+  const friendNow = () => (f?.friendKey ? env.friends().find(one => one.key === f.friendKey && bound(one)) ?? null : null);
   // 这个会话此刻已授给（或正在授给）这位好友：选择器与会话入口预填共用这一条，已授出的不再签第二份（写入层另按持有机现状复用）。
   // TA 的详情开着时看它投影出的授出行；没开（如从会话入口预填）时看这张表单此刻向持有机核对的结果（checkHeld 的 `f.held`）。
   const heldKey = (holder, kind, id, friend) => [holder, kind, id, sessions.personRoot(friend)].join('\u0000');
@@ -420,7 +420,8 @@ export function createShareForm(env) {
   // 这次要提交的：{ problem } 或写管线的参数与摘要。
   function draft() {
     const friend = friendNow();
-    if (f.mode === 'grant' && !friend) return { problem: '先选授予对象' };
+    if (!friend) return { problem: f.friendKey ? '原选定的授权对象当前不可用' : '先选授予对象' };
+    if (f.row && !gatewayIds(friend).ids.includes(f.row.gatewayMachine)) return { problem: '原授权网关当前不可用' };
     const type = f.mode === 'grant' ? f.resource?.type : f.row.type;
     if (!type) return { problem: '先选一个资源' };
     if (type === 'agent') { const bad = labelProblem(f.label); if (bad) return { problem: bad, label: true }; }

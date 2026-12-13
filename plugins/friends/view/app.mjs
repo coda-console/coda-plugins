@@ -89,9 +89,9 @@ function onChange({ type, entry }) {
   const previousAuthor = m.author;
   applyEntry(m, type === 'DELETED' ? null : entry);
   if (previousAuthor !== m.author && claim && !claim.outcome && claim.phase !== 'busy') drawClaim();
-  for (const one of gone) {
+  for (const [key, one] of gone) {
     if (one.m !== m || m.friends.some(f => f.node === one.node)) continue;
-    gone.delete(one); state.busy.delete(one.key); state.notice.delete(one.key);
+    gone.delete(key); state.busy.delete(key); state.notice.delete(key);
   }
   if (firstRead) draw();
 }
@@ -487,14 +487,14 @@ function requestAdd(args) {
   flushAdd();
 }
 // 请求只在真正弹出（或添加好友已开着）时才算用掉。接受邀请在途、别的弹层有写在途（如领红包）都排着，接受结束或弹层关掉时再试；
-// 领红包在途时排上的，等领红包这一层关了才弹，不盖掉领取的结果。授予、发红包的表单本次打开以来有过写在途（见 wrote）也等它关了才弹：
+// 领红包在途时排上的，等领红包这一层关了才弹，不盖掉领取的结果。授予表单还开着（包括未提交的草稿）、发红包本次打开以来有过写在途（见 wrote）也等它关了才弹：
 // 写结案不再忙，不等于可以收掉——被拒回到的草稿与原因、待确认的状态与查回、签发好的分享码都还在上面。
 const acceptShown = () => invite.tab === 'accept' && (accept.state !== 'empty' || Boolean(invite.message.textContent));
 function flushAdd() {
   const first = members.find(m => m.loaded);
   if (!pendingAdd || !firstRead || !first) return;
   if (acceptBusy() || !canShow(invite.dialog)) { if (claim?.phase === 'busy') pendingAdd.afterClaim = true; return; }
-  if ([shareForm.dialog, packetForm.dialog].some(wrote)) return;
+  if (layers.includes(shareForm.dialog) || wrote(packetForm.dialog)) return;
   if (pendingAdd.afterClaim && layers.includes(claimDialog)) return;
   const { tab } = pendingAdd;
   pendingAdd = null;
@@ -545,7 +545,9 @@ const liveNotes = () => [...liveErrors].map(([id, message]) => h('div', { class:
 const heldOnly = root => ({ key: `person:${root}`, identityKind: 'person', rootAuthor: root, memberId: null, title: shortAuthor(root), connections: [], online: false, removal: [], heldOnly: true });
 function readFriends() {
   titles = memberTitles(members);
-  const found = spaceFriends(members, titles), people = new Set(found.map(f => f.rootAuthor));
+  // 最后一条连接的移除回执先到时，目录里的旧记录不能再撑着详情或成为授权对象。
+  const found = spaceFriends(members, titles).filter(f => !gone.size || f.connections.length !== 1 || !removedChannel(f.connections[0])?.last);
+  const people = new Set(found.map(f => f.rootAuthor));
   // 撤销还没结案（结果待确认、无法确认）的身份：持有机上那份读到已撤也留着，等这笔写结案（查回、知道了）才随授权清空拿掉，详情与「查回」不被收走。
   const unsettled = writes.all().filter(e => e.pending.operation.endsWith('.revoke') && e.pending.friendKey?.startsWith('person:')).map(e => e.pending.friendKey.slice('person:'.length));
   const held = [...new Set([...[...liveGrants.values()].flat().map(g => g.subject.key), ...unsettled])].filter(root => !people.has(root));
@@ -1045,12 +1047,17 @@ async function handshake(m, ch) {
   catch (e) { notice = { kind: 'error', text: `互认失败：${e.message}` }; }
   state.notice.set(key, notice); state.busy.delete(key); state.writing.delete(key); draw();
 }
-// 移除回执和目录推送都可能先到。closeDialog 会拦住在途的写，已提交的授予表单还要留着被拒的草稿与原因或待确认的「查回」。
+// 移除回执和目录推送都可能先到。授予表单退出前不连带收掉它，退出后按最新记录再收详情。
 function closeRemovedDetail() {
-  if (!wrote(shareForm.dialog)) closeDialog(detail.dialog);
+  if (!layers.includes(shareForm.dialog)) closeDialog(detail.dialog);
 }
 // 移除已成功、却还在等 Accord 推送确认这条通道消失的连接。
-const gone = new Set();
+const gone = new Map();
+const removedChannel = ch => gone.get(rowKey(memberById(ch.memberId), ch.node));
+// 多连接详情仍展示等推送的通道，但授权时不能再经它写入。
+function shareFriends() {
+  return gone.size ? friends.map(f => ({ ...f, connections: f.connections.filter(ch => !removedChannel(ch)) })) : friends;
+}
 async function remove(m, ch) {
   const key = rowKey(m, ch.node);
   if (state.busy.has(key)) return;
@@ -1065,7 +1072,7 @@ async function remove(m, ch) {
     // 只剩这一条连接就没有好友可看了；多条时留着弹层，等 Accord 推送变化后画出剩下的连接（最后一条没了，重画时弹层自己关）。
     const f = detailFriend(), last = f && f.connections.length === 1 && f.connections[0].memberId === m.id && f.connections[0].node === ch.node;
     // 推送还没把这条通道拿掉时，它保持不可操作，免得对已移除的通道再发请求；推送到了（onChange）再清理。
-    if (!last && m.friends.some(one => one.node === ch.node)) gone.add({ key, m, node: ch.node });
+    if (m.friends.some(one => one.node === ch.node)) gone.set(key, { m, node: ch.node, last });
     else { state.busy.delete(key); state.notice.delete(key); }
     if (last) closeRemovedDetail();
   }
@@ -1082,7 +1089,10 @@ async function removeEverywhere(d, f) {
     const failures = [];
     for (const node of nodes) {
       const key = rowKey(m, node);
-      try { await coda.call(LOCAL, 'remove', { node }, via(m)); state.busy.add(key); gone.add({ key, m, node }); } catch (e) { failures.push(e.message); }
+      try {
+        await coda.call(LOCAL, 'remove', { node }, via(m));
+        if (m.friends.some(one => one.node === node)) { state.busy.add(key); gone.set(key, { m, node }); }
+      } catch (e) { failures.push(e.message); }
     }
     d.removeAll.results.push({ name: m.name, state: failures.length ? 'failed' : 'ok', message: failures.join('；'), done: nodes.length - failures.length });
   }
@@ -1509,7 +1519,7 @@ const writes = createWrites({ ask, members, onChange: entry => {
   draw();
 } });
 const dialogs = { make: makeDialog, show: showDialog, close: closeDialog, sync: syncDialogs, canShow };
-const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
+const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: shareFriends, titleOf: friendTitle, outRows: outRowsOf,
   grantTable: id => grantTables.get(id), ensureGrantTables, onClose: succeeded => {
     if (!succeeded) shareSeq++;
     if (state.detail && !detailFriend()) queueMicrotask(draw);
