@@ -5476,6 +5476,104 @@ test('legacy revoke across certification: the row moves out and the record disap
   checkWrites(1);
 });
 
+test('legacy revoke across certification: refusal follows the same author and issuing gateway through rereads', async t => {
+  const timers = stubTimers(t), gate = deferred();
+  const old = execOut('old', { granteePerson: null, target: { ...TARGETS[0], kind: GRANT_KIND, owner: 'c' } });
+  let grants = [old];
+  const { page, log } = await open(t, { machines: [A, B, C], share: {
+    'grants.list': byMachine({ a: { grants: [old] }, b: () => ({ grants }), c: { grants: [] } }),
+    'grants.revoke': () => gate.promise,
+  } });
+  feed(log, 'b', { friends: [{ ...PERSON('n1'), certified: false }] });
+  await flush();
+  const detail = scrims(page)[0], close = headCloseOf(page, detail);
+  const openFriend = async () => { tiles(page)[0].fire('click'); await flush(); };
+  const rows = () => listRows(page, detail);
+  const fromB = () => rows().find(one => one.textContent.includes('经 B 授出 C'));
+  await openFriend();
+  assert.ok(detail.textContent.includes('单机好友 · 仅在 B'));
+  kebabOf(page, fromB()).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  assert.equal(sentOf(log, 'grants.revoke').length, 1);
+  feed(log, 'b', { friends: [PERSON('n1')] });
+  await flush();
+  assert.ok(detail.textContent.includes('单机旧授权 · 在 B 上') && close.disabled);
+  assert.equal(badgeOf(page, fromB()), '撤销待确认');
+  assert.equal(badgeOf(page, rows().find(one => one.textContent.includes('经 A 授出 C'))), '可用');
+  gate.reject(refusedWith('forbidden', '签发机拒绝'));
+  await flush();
+  const checkRefusal = () => {
+    assert.equal(close.disabled, false);
+    assert.equal(badgeOf(page, fromB()), '可用');
+    assert.ok(fromB().textContent.includes('没有撤销：签发机拒绝'), fromB().textContent);
+    assert.equal(rows().filter(one => one.textContent.includes('没有撤销')).length, 1);
+  };
+  checkRefusal();
+  const reread = async list => { close.fire('click'); grants = list; await openFriend(); };
+  await reread([]);
+  assert.equal(fromB(), undefined);
+  await reread([{ ...old, target: { ...old.target, name: '新名称' } }, { ...old, grant: 'other' }]);
+  assert.equal(rows().length, 3);
+  checkRefusal();
+  await reread([{ ...old, revokedAt: 5, status: 'revoked' }]);
+  assert.equal(badgeOf(page, fromB()), '已撤销');
+  assert.ok(!detail.textContent.includes('没有撤销'));
+  assert.equal(timers.has(3000), false);
+  assert.deepEqual(sentOf(log, 'grants.revoke').map(({ machine, msg }) => [machine, msg.grant, Boolean(msg.requestId)]), [['b', 'old', true]]);
+  assert.ok(log.sent.filter(s => s.machine === 'c').every(s => s.msg.type.endsWith('.list') || s.msg.type === 'agents.targets'));
+  assert.deepEqual(log.calls, []);
+});
+
+test('legacy revoke across certification: a machine binding to a different author at the same node inherits neither grant nor refusal', async t => {
+  const gate = deferred(), old = execOut('old', { friend: FM, granteePerson: null });
+  let grants = [old];
+  const { page, log } = await open(t, { machines: [A, B], share: {
+    'grants.list': byMachine({ a: () => ({ grants }), b: { grants: [] } }),
+    'grants.revoke': () => gate.promise,
+  } });
+  feed(log, 'a', { friends: [{ node: 'n1', author: FM, bound: true }] });
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0], rows = () => listRows(page, detail);
+  kebabOf(page, rows()[0]).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  assert.ok(detail.textContent.includes(FRIEND) && headCloseOf(page, detail).disabled);
+  assert.equal(rows().length, 0);
+  grants = [{ ...old, status: 'grantee_changed' }, execOut('old')];
+  gate.reject(refusedWith('forbidden', '签发机拒绝'));
+  await flush();
+  assert.equal(rows().length, 1);
+  assert.equal(badgeOf(page, rows()[0]), '可用');
+  assert.ok(!detail.textContent.includes('签发机拒绝'));
+  assert.equal(sentOf(log, 'grants.revoke').length, 1);
+});
+
+test('legacy revoke across certification: only a new user submission replaces the refusal', async t => {
+  const { page, log, detail, row, gate, retry, timers, requestId, checkWrites } = await startLegacyRevoke(t);
+  gate.reject(refusedWith('forbidden', '第一次被拒'));
+  await flush();
+  assert.ok(row().textContent.includes('没有撤销：第一次被拒'));
+  assert.equal(timers.has(3000), false);
+  checkWrites(1);
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  assert.equal(badgeOf(page, row()), '撤销待确认');
+  assert.ok(!row().textContent.includes('第一次被拒'));
+  retry.reject(refusedWith('forbidden', '第二次被拒'));
+  await flush();
+  assert.ok(row().textContent.includes('没有撤销：第二次被拒') && !row().textContent.includes('第一次被拒'));
+  const sent = sentOf(log, 'grants.revoke');
+  assert.deepEqual(sent.map(({ machine, msg }) => [machine, msg.grant]), [['a', 'old'], ['a', 'old']]);
+  assert.ok(sent[1].msg.requestId);
+  assert.notEqual(sent[1].msg.requestId, requestId);
+});
+
 test('legacy revoke across certification: retry and lookup hold only the reopened owner of the old grant', async t => {
   const { page, log, detail, close, row, revoke, timers, retry, lookup, requestId, checkWrites } = await startLegacyRevoke(t);
   timers.fire(10_000);

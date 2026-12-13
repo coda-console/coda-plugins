@@ -747,16 +747,32 @@ function rowName(d, row) {
   if (row.type === 'agent') return row.resource.name || d.agentTitles.get(row.resource.id)?.title || raw.title || 'Agent';
   return row.resource.name ?? '会话';
 }
-// 一行上的写（撤销、改范围、改名）明确没成的原因，按（好友键, 资源行键）记在详情之外：后台重试被拒时详情已关或换了好友也不丢、不串到别的好友，
-// 重开原好友的详情照样写在那一行上；这一行再有新的写在途就拿掉（见写管线的 onChange）。
+// 拒绝原因留在详情之外，关了再开、后台重试被拒也能看到。远程执行授出的正本在签发网关，
+// 资源行键里的持有机是执行目标；证书恢复会改变好友分组，授权上的被授权作者不变。
 const writeErrors = new Map();
 const writeKey = (friendKey, rowKey) => `${friendKey}\u0000${rowKey}`;
+const execGrantKey = (issuer, grant, author) => JSON.stringify(['exec', 'out', issuer, grant, author]);
+const rowWriteKey = (friendKey, row) => row.type === 'exec' && row.direction === 'out'
+  ? execGrantKey(row.revokeTargetMachine, row.grantId, row.raw.friend) : writeKey(friendKey, row.key);
+function submittedWriteKey({ pending, meta }) {
+  if (meta.row) return rowWriteKey(pending.friendKey, meta.row);
+  // 改范围表单只传行键，提交时取一次作者，后续回执不再靠目录找人。
+  if (pending.operation === 'grants.restrict') {
+    const friend = friends.find(f => f.key === pending.friendKey);
+    return execGrantKey(pending.member, pending.input.grant, friendAuthor(friend));
+  }
+  return writeKey(pending.friendKey, meta.rowKey);
+}
 // 这一行上结果还不明或在途的写（撤销、改范围、改名）。
-const writeOn = row => writes.all().find(e => !CREATES.includes(e.pending.operation) && (e.pending.input.grant ?? e.pending.input.id) === row.grantId);
+const writeOn = (row, key) => writes.all().find(e => row.type === 'exec' || e.pending.type === 'exec'
+  ? e.meta.writeKey === key
+  : !CREATES.includes(e.pending.operation) && (e.pending.input.grant ?? e.pending.input.id) === row.grantId);
 
 function resourceRow(d, f, row) {
-  const { raw } = row, request = raw.requestId ? writes.all().find(e => e.pending.requestId === raw.requestId) : null, write = request ?? writeOn(row);
-  const name = rowName(d, row), error = d.rowErrors.get(row.key) ?? writeErrors.get(writeKey(f.key, row.key));
+  const key = rowWriteKey(f.key, row);
+  const { raw } = row, request = raw.requestId ? writes.all().find(e => e.pending.requestId === raw.requestId) : null, write = request ?? writeOn(row, key);
+  if (row.type === 'exec' && row.direction === 'out' && !row.actions.includes('revoke')) writeErrors.delete(key);
+  const name = rowName(d, row), error = d.rowErrors.get(row.key) ?? writeErrors.get(key);
   let badge = STATUS_LABEL[row.status] ?? STATUS_LABEL.pending;
   const notes = [];
   if (row.type === 'exec' && row.direction === 'out' && EXEC_NOTE[raw.status]) notes.push(EXEC_NOTE[raw.status]);
@@ -1536,9 +1552,9 @@ function removalBlock(m) {
 
 // ---- 写管线与表单 ----
 // 写有变化：开着的表单跟着更新；落到终态的重读详情的资源。一行上的写（撤销、改范围、改名，meta.rowKey）明确没成（首发或后台重试被正本机拒绝），
-// 原因按（好友键, 行键）记进 writeErrors，不让待确认标记悄悄消失；这一行再有新的写在途就先拿掉旧原因。
+// 原因记进 writeErrors；这一行再有新的写在途就先拿掉旧原因。
 const writes = createWrites({ ask, members, onChange: entry => {
-  const { rowKey } = entry.meta, { state: phase, operation, error, friendKey, outcome } = entry.pending;
+  const { rowKey } = entry.meta, { state: phase, operation, error, outcome } = entry.pending;
   // 跨机会话授权落盘了、发现通知确实没发出去（announcedBy 为 null）：记下，投影据此标待补；结果未知（undefined）的不记，读全各台通知列表才定。
   if (phase === 'done' && operation === 'sessions.grant' && outcome?.announcedBy === null) unannounced.add(noticeKey(outcome));
   // 跨机会话撤销确认生效（持有机直接答了，或查回确认）：同一处收尾，请发过通知、此刻在线的网关尽力撤回。哪些网关发过按（持有机, 授权号）取此刻
@@ -1548,8 +1564,11 @@ const writes = createWrites({ ask, members, onChange: entry => {
     const key = noticeKey(retract), gateways = [...new Set([...retract.noticeGateways ?? [], ...noticeGateways.get(key) ?? []])];
     sessions.retract({ members, grant: { ...retract, noticeGateways: gateways }, onRetracted: id => noticeGateways.get(key).delete(id) }, ask);
   }
-  if (rowKey && phase === 'failed') writeErrors.set(writeKey(friendKey, rowKey), `${operation.endsWith('.revoke') ? '没有撤销' : '没有改成'}：${error}`);
-  else if (rowKey && phase === 'pending') writeErrors.delete(writeKey(friendKey, rowKey));
+  if (rowKey) {
+    const key = entry.meta.writeKey ??= submittedWriteKey(entry);
+    if (phase === 'failed') writeErrors.set(key, `${operation.endsWith('.revoke') ? '没有撤销' : '没有改成'}：${error}`);
+    else if (phase === 'pending') writeErrors.delete(key);
+  }
   shareForm.onWrite(entry);
   packetForm.onWrite(entry);
   if (['done', 'failed', 'unconfirmed'].includes(entry.pending.state) && !entry.busy) {
