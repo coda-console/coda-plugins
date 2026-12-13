@@ -1,3 +1,6 @@
+import { paw, PLACEHOLDER, pointerTracker, spriteLoader as loadFrames, windowQueue } from './float.js';
+export { PLACEHOLDER, pointerTracker, pointerOf, MAX_DRAG_STEP, isRect, RETRY_FIRST, RETRY_MAX, LAYOUT_RETRY, retryAfter } from './float.js';
+
 // 空间管家浮窗的纯规则：脚底锚点的几何、选屏、拖到边缘的探头、姿态与弹簧、命中区域、轻点与草稿参数、待签数的显示、角色帧路径与帧图的加载、串行的几何提交与页面摆位、启动期间的屏幕列表与手势。
 // 零 DOM、零真实时钟：view/butler.js 画它、把用户的操作交给它。屏幕坐标 y 向下；`visible` 是当前屏幕的可见区 `{ x, y, width, height }`。
 
@@ -28,51 +31,11 @@ export const spriteState = ({ waving = false, waiting = false, working = false }
 // MARK: 帧图的加载
 
 /** 占位图形（128×128 的圆角身体）：帧图没加载好、加载失败或显示出错时顶上，它在 viewBox 里的位置也决定首帧窄窗口露出哪一截。 */
-export const PLACEHOLDER = { x: 26, y: 30, width: 76, height: 86, radius: 34 };
-export const placeholder = character => {
-  const { x, y, width, height, radius } = PLACEHOLDER, hue = 200 + CHARACTERS.indexOf(character) * 50;
-  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><ellipse cx="64" cy="118" rx="30" ry="6" fill="#000" opacity=".12"/><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${radius}" fill="hsl(${hue} 70% 72%)"/><circle cx="50" cy="70" r="5" fill="#1d1d1f"/><circle cx="78" cy="70" r="5" fill="#1d1d1f"/><path d="M54 88q10 8 20 0" stroke="#1d1d1f" stroke-width="3" fill="none" stroke-linecap="round"/></svg>`)}`;
-};
+const marks = [null, ...CHARACTERS].map((_, i) => paw(150 + i * 50));
+export const placeholder = character => marks[CHARACTERS.indexOf(character) + 1];
 export const isPlaceholder = src => src.startsWith('data:');
 
-export const RETRY_FIRST = 1000, RETRY_MAX = 30000, LAYOUT_RETRY = 250;
-/** 同一张帧图第 `failures` 次失败后要隔多久才重试：1 秒起、翻倍、至多 30 秒。 */
-export const retryAfter = failures => Math.min(RETRY_MAX, RETRY_FIRST * 2 ** (failures - 1));
-
-/**
- * 页面上那张 `<img>` 显示什么：只显示有效图。`load(path)` 预载一张帧图（返回 Promise，失败就拒绝），`show(src)` 把 `<img>` 的 src 换掉，`now()` 是毫秒时钟。
- * 每帧 `draw(character, path)`：路径已预载好就显示它；没好就继续显示上一张显示成功的帧，一张也没有就是占位；没在加载、也没到退避时间的才发起预载，
- * 角色还不知道（配置没到）时 `path` 是 null：只显示占位，什么都不预载；每次预载落定（成功或失败）调 `settled()`，还没有帧循环的启动期间靠它把刚就绪的图换上去，
- * 失败的隔 `retryAfter` 再试（重试成功后下一帧自然切回真实角色）。`<img>` 自己的 load 事件报 `shown(src)`（记住这张成功的帧），
- * error 事件报 `error(src)`（这条路径当作失败，退回上一张成功的帧或占位）。`src` 是此刻 `<img>` 显示的那张。
- */
-export function spriteLoader({ load, show, now, settled = () => {} }) {
-  const ready = new Set(), loading = new Set(), failures = new Map();
-  let good = null, current = null, character = CHARACTERS[0];
-  const set = src => { if (src !== current) { current = src; show(src); } };
-  const fail = path => { loading.delete(path); ready.delete(path); failures.set(path, { count: (failures.get(path)?.count ?? 0) + 1, at: now() }); };
-  return {
-    get src() { return current; },
-    get retry() { return Math.min(Infinity, ...[...failures.values()].map(f => f.at + retryAfter(f.count) - now()).filter(wait => wait > 0)); },   // 离最近一次还没到点的重试多久（毫秒，没有是 Infinity；到点的由那一帧的 draw 重试）
-    draw(who, path) {
-      character = who;
-      const failed = failures.get(path);
-      if (path && !ready.has(path) && !loading.has(path) && (!failed || now() >= failed.at + retryAfter(failed.count))) {
-        loading.add(path);
-        load(path).then(() => { loading.delete(path); failures.delete(path); ready.add(path); settled(); }, () => { fail(path); settled(); });
-      }
-      set(path && ready.has(path) ? path : good ?? placeholder(who));
-    },
-    shown(src) { if (src === current && !isPlaceholder(src)) good = src; },
-    error(src) {
-      if (src !== current || isPlaceholder(src)) return;
-      fail(src);
-      if (good === src) good = null;
-      current = null;
-      set(good ?? placeholder(character));
-    },
-  };
-}
+export const spriteLoader = options => loadFrames({ fallback: placeholder, ...options });
 
 // MARK: 位置与贴边
 
@@ -258,36 +221,6 @@ export const firstScreen = (rect, screens) => pickVisible(screens, rect && ancho
 /** 拖动中与松手时角色所在的屏：先用指针减去抓取偏移 `grab`（`{ dx, dy }`）算出候选的脚底位置，再按它选屏，指针移到另一块屏上角色就跟着去。 */
 export const dragTarget = (pointer, grab, screens) => pickVisible(screens, { x: pointer.x - grab.dx, foot: pointer.y - grab.dy });
 
-/** 页面里的点 `p` 在屏幕上的位置：只用宿主确认过的实际窗口原点（`origin`）加页面内坐标，不读 WebKit 的屏幕坐标（它与宿主的 Y 基准不同）。 */
-export const pointerOf = (origin, p) => ({ x: origin.x + p.x, y: origin.y + p.y });
-
-/** 宿主回传的窗口矩形是否完整可用。 */
-export const isRect = rect => Boolean(rect) && ['x', 'y', 'width', 'height'].every(k => Number.isFinite(rect[k]));
-
-export const MAX_DRAG_STEP = 400;                 // 拖动里相邻两次事件的屏幕增量超过这么远就不信增量，回到窗口原点加页内坐标
-/**
- * 拖动指针在宿主屏幕坐标里的位置，与窗口异步移动无关：按下时用宿主确认的窗口原点 `origin` 算出锚点（`pointerOf(origin, p)`），并记下 WebKit 的屏幕坐标；
- * 之后每次取「锚点 + 屏幕坐标增量」，窗口跟着角色挪、`place` 回包晚到都不影响。事件没有有效的 `screenX/screenY`、或单步增量超出 MAX_DRAG_STEP 时，
- * 退回 `pointerOf(origin, p)` 并以它重新定锚。
- */
-export function pointerTracker() {
-  let host = null, screen = null, last = null;
-  const screenOf = p => Number.isFinite(p?.screenX) && Number.isFinite(p?.screenY) ? { x: p.screenX, y: p.screenY } : null;
-  return {
-    start(p, origin) { host = last = pointerOf(origin, p); screen = screenOf(p); return host; },
-    move(p, origin) {
-      const s = screenOf(p);
-      if (host && screen && s) {
-        const next = { x: host.x + s.x - screen.x, y: host.y + s.y - screen.y };
-        if (!last || Math.hypot(next.x - last.x, next.y - last.y) <= MAX_DRAG_STEP) return last = next;
-      }
-      host = last = pointerOf(origin, p); screen = s;
-      return host;
-    },
-    stop() { host = screen = last = null; },
-  };
-}
-
 /**
  * 拖动手势：`boot` 是 startup 的结果（角色与屏幕列表），`origin()` 是宿主确认过的窗口原点（还没有就是启动时读到的）。
  * `start(p)` 抓起角色（探头的先拉出来站着），`move(p)` 跟着指针走，`end(p)` 松手或取消（`p.cancelled`，pointercancel）：都按当前位置 settle 并清掉抓取，不残留拖动状态。
@@ -306,7 +239,7 @@ export function createDrag({ boot, origin }) {
     move(p) { if (hold) { pointer = tracker.move(p, origin()); carry(boot.butler, hold, pointer, target(), boot.screens); } },
     end(p) {
       if (!hold) return;
-      if (!p?.cancelled && Number.isFinite(p?.x) && Number.isFinite(p?.y)) pointer = tracker.move(p, origin());
+      if (!p?.cancelled && Number.isFinite(p?.x) && Number.isFinite(p?.y)) this.move(p);
       settle(boot.butler, target());
       hold = null; tracker.stop();
     },
@@ -587,80 +520,22 @@ export const badgeAt = at => at.tucked === 'left' ? { x: PEEK_HIT.width - 2, y: 
  * 页面把它写进 DOM 之后调 `applied(at)`，队列才按它提交：先命中区域，再 place。缩窗时安全摆位本来就在新旧视口里，先摆好（原点也变了就先藏着，见 landing）、提交它的命中区域，最后才发 place；
  * 扩窗时页面里的东西留在当前实际视口内（原点也变、或夹进旧视口会偏离站位就先藏着），同样先命中区域后 place，视口生效后（回传的矩形与视口尺寸都到位）才画到最终位置。
  */
-export function geometryQueue({ place, layout, view, now: clock = () => performance.now(), onLayoutRetry = () => {} }) {
-  let look = null, actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null, laidFailures = 0, failedKey = null, retryAt = 0;
-  let wanted = false, busy = false, failed = false, restoring = false, idle = Promise.resolve(), refused = null, refusals = 0, placeAt = 0;
-  const backoff = () => latest !== null && refused === JSON.stringify(latest.rect) && clock() < placeAt;   // 最新目标刚被拒绝过、还在退避期内
-  const now = () => {                                                         // 此刻的窗口：宿主确认过的原点（还没确认过就不知道）与实际视口
-    const seen = view();
-    return actual ? { x: actual.x, y: actual.y, width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
-  };
-  // 恢复旧摆位时，旧窗口的屏幕边只在旧窗口与最新目标同位（原点、宽度相同，贴着的还是那几条边）时才算数，这时照最新目标探不探头；换了屏、边挪走了就不探头、不靠边，按整只摆在旧窗口里。
-  const restore = () => {
-    const same = confirmed && confirmed.rect.x === latest.rect.x && confirmed.rect.y === latest.rect.y && confirmed.rect.width === latest.rect.width;
-    return same ? { ...confirmed, tucked: latest.tucked } : { ...(confirmed ?? latest), tucked: null, edges: NO_EDGES };
-  };
-  // 窗口定下来了：目标已经提交并回过包、没有在飞的、视口也跟上了宿主回传的尺寸（恢复旧摆位时旧窗口本来就是定下来的）。
-  const final = () => { const seen = view(); return restoring || (!maybe && actual && placed === JSON.stringify(latest.rect) && seen.width >= actual.width && seen.height >= actual.height); };
-  const current = () => restoring ? landing(restore(), [now()], look, true) : landing(latest, [now(), ...(maybe ? [maybe] : []), latest.rect], look, final());
-  const drain = async () => {
-    busy = true;
-    while (wanted) {
-      wanted = false;
-      const g = latest, key = JSON.stringify(g.rect);
-      try {
-        if (key !== placed && !restoring) {
-          maybe = g.rect;
-          const got = await place(maybe);
-          if (!isRect(got)) throw new Error('place 没有回传实际窗口');
-          actual = got; maybe = null; placed = key; confirmed = g; refused = null; refusals = 0;
-        }
-      } catch {
-        maybe = null; failed = JSON.stringify(latest.rect) === key; if (failed) wanted = false;
-        refusals = refused === key ? refusals + 1 : 1; refused = key;
-        const delay = Math.min(RETRY_MAX, LAYOUT_RETRY * 2 ** (refusals - 1));
-        placeAt = clock() + delay; onLayoutRetry(delay);
-      }
-    }
-    busy = false;
-  };
-  return {
-    get actual() { return actual; },
-    get idle() { return idle; },
-    // 命中区域没交上去（宿主拒绝）后，离可以重试还有多久（毫秒，没有失败是 Infinity）：退避期内同内容的 applied 不再提交，到点的下一帧 applied 重新提交。
-    get layoutRetry() { return laid === null && failedKey !== null ? Math.max(0, retryAt - clock()) : Infinity; },
-    // 离下一次可以重试（命中区域或被拒绝的 place）还有多久（毫秒，没有是 Infinity）。
-    get retry() { return Math.min(this.layoutRetry, backoff() ? placeAt - clock() : Infinity); },
-    // 还有提交在飞、要重试，或视口还没跟上：页面还要画；place 被拒绝后的退避期内不算（等 onLayoutRetry 或 retry 到点再画）。
-    get pending() { return wanted || busy || (!backoff() && (restoring || (latest !== null && !final()))); },
-    /** 用户动了手：被拒绝的 place 不等退避，下一帧就重试。 */
-    nudge() { placeAt = 0; },
-    // 宿主上报了窗口此刻的位置（screens 事件的 frame）：没有提交在飞时，与已知的实际窗口不同就以它为准，并让下一帧按它重新提交目标（宿主纠正过、或窗口被挪了）。
-    absorb(rect) {
-      if (!isRect(rect) || busy || maybe) return;
-      if (!actual || ['x', 'y', 'width', 'height'].some(k => actual[k] !== rect[k])) { actual = { x: rect.x, y: rect.y, width: rect.width, height: rect.height }; placed = null; }
-    },
+export function geometryQueue({ view, ...options }) {
+  const fits = rect => { const seen = view(); return seen.width >= rect.width && seen.height >= rect.height; };
+  const queue = windowQueue({ ...options, fits });
+  return Object.assign(queue, {
     show(g, pose = restOf(g)) {
-      latest = g; look = pose;
-      restoring = backoff() || (failed && refused === JSON.stringify(g.rect)); failed = false;     // 目标变了就不恢复旧摆位，当帧提交新目标
-      return current();
+      const { actual, maybe, confirmed, restoring, final } = queue.target(g);
+      const seen = view(), current = actual
+        ? { x: actual.x, y: actual.y, width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
+      if (!restoring) return landing(g, [current, ...(maybe ? [maybe] : []), g.rect], pose, final);
+      // 恢复旧窗口时仅同位、同宽才允许沿原来的屏幕边探头。
+      const same = confirmed && confirmed.rect.x === g.rect.x && confirmed.rect.y === g.rect.y && confirmed.rect.width === g.rect.width;
+      const restore = same ? { ...confirmed, tucked: g.tucked } : { ...(confirmed ?? g), tucked: null, edges: NO_EDGES };
+      return landing(restore, [current], pose, true);
     },
-    applied(at) {
-      const surfaces = hitOf(at), key = JSON.stringify(surfaces);
-      if (key !== laid && !(key === failedKey && clock() < retryAt)) {              // 同一份命中区域刚被拒绝过：退避期内不再提交（内容变了照常提交）
-        laid = key;
-        layout({ surfaces }).then(() => { if (laid === key) laidFailures = 0; if (key === failedKey) failedKey = null; }, () => {
-          if (laid !== key) return;
-          laid = null; failedKey = key; laidFailures++;
-          const delay = Math.min(RETRY_MAX, LAYOUT_RETRY * 2 ** (laidFailures - 1));
-          retryAt = clock() + delay;
-          onLayoutRetry(delay);                                                    // 页面可能已经睡着：由它按 delay 单次唤醒
-        });
-      }
-      wanted = true;
-      if (!busy) idle = drain();
-    },
-  };
+    applied(at) { queue.apply(hitOf(at)); },
+  });
 }
 
 /**
@@ -721,12 +596,12 @@ export function poseSettled(pose, target, loose = false) {
 /**
  * 画完这一帧之后，下一次画要等多久（毫秒）：0 是下一个 rAF（连续动画），有限的正数是一次 setTimeout，Infinity 是睡到被唤醒（用户的指针与键盘、头顶那块开关、
  * bridge state、screens、visibilitychange、图片就绪……调用方各自唤醒）。
- * 输入：`hidden` 页面不可见；`holding` 正在拖；`waving` 轻点后的挥手；`pending` 几何还在提交或视口没跟上（queue.pending）；`settled` 姿态已在目标上（poseSettled）；
+ * 输入：`hidden` 页面不可见；拖动靠指针事件唤醒，挥手按帧图间隔换图；`pending` 几何还在提交或视口没跟上（queue.pending）；`settled` 姿态已在目标上（poseSettled）；
  * `reduced` 减少动态效果；`tucked` 探头；`state` 此刻的动作（working、waiting 每 PERIOD 帧换一张图）；`tick`；`schedule`、`now` 小动作的时间表与毫秒时钟；`retry` 帧图重试还要多久。
  */
-export function frameDelay({ hidden = false, holding = false, waving = false, pending = false, settled = true, reduced = false, tucked = false, state = 'idle', tick = 0, schedule = null, now = 0, retry = Infinity }) {
+export function frameDelay({ hidden = false, pending = false, settled = true, reduced = false, tucked = false, state = 'idle', tick = 0, schedule = null, now = 0, retry = Infinity }) {
   if (hidden) return Infinity;
-  if (holding || waving || pending || !settled) return 0;
+  if (pending || !settled) return 0;
   let wait = retry;
   if (FRAMES[state] > 1) wait = Math.min(wait, (PERIOD - tick % PERIOD) * FRAME_MS);                 // 下一次换图
   if (tucked && !reduced && schedule) {                                                              // 探头：小动作进行中连续画；否则只有慢摆动，按 SWAY_STEP 画一轮，小动作开始前不晚于它

@@ -65,11 +65,15 @@ test('copies shared between plugins must stay identical', t => {
   assert.deepEqual(copyProblems(), []);
 });
 
-test('constructed acceptance must stay identical in composer and review', t => {
+test('constructed acceptance and floating character code must stay identical in their respective plugins', t => {
   const dir = plugin(t, {
+    'desktop-pet/view/float.js': 'one', 'space-butler/view/float.js': 'two',
     'composer/scripts/details.mjs': '', 'review/scripts/details.mjs': '',
     'composer/scripts/constructed-acceptance.mjs': 'one',
     'review/scripts/constructed-acceptance.mjs': 'two',
   });
-  assert.deepEqual(copyProblems(dir), ['plugins/composer/scripts/constructed-acceptance.mjs 与 plugins/review/scripts/constructed-acceptance.mjs 须逐字相同，改一份要同步另一份']);
+  assert.deepEqual(copyProblems(dir), [
+    'plugins/desktop-pet/view/float.js 与 plugins/space-butler/view/float.js 须逐字相同，改一份要同步另一份',
+    'plugins/composer/scripts/constructed-acceptance.mjs 与 plugins/review/scripts/constructed-acceptance.mjs 须逐字相同，改一份要同步另一份',
+  ]);
 });
