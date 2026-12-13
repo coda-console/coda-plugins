@@ -6,13 +6,13 @@
 node test/plugins/browser/web-round.mjs prepare ./trial
 ```
 
-每轮生成新的来源版本和独立随机标记。发布后保持内容不变，换数据须另起一轮。本人在测试侧保管 `trial/round.json`，只把 `trial/site/` 的静态 HTML 放到站点新目录，原生前台打开 `all-1.html`。不要把父目录、测试仓、答案、标记或产物元数据提供给 Agent。不要把本轮文件提交入库。
+每轮生成新的来源版本和独立随机标记。发布后保持内容不变，换数据须另起一轮。本人在测试侧保管 `trial/round.json`，只把 `trial/site/` 中的 HTML 和 JSON 一起放到同一 HTTPS 新目录，原生前台打开 `all-1.html`。路径用简短普通名称，不带查询或片段。首页直接显示全部的第 1 页，点击后才同源读取对应静态切片。末页随机标记仅随各范围的最后一页加载。不要把父目录、测试仓、答案、标记或产物元数据提供给 Agent。不要把本轮文件提交入库。
 
 ## 现场操作
 
-1. 在原会话自然语言申请「请用正式浏览器工具在当前站点只看在架图册，按页面顺序导出所有页为一个 Excel 文件，供我在本会话下载。」给出准确 HTTPS 来源。用 `agent-browser_task_act` 首次 observe，本人核对原会话、站点、设备和范围，确认点击「只看在架」。旧任务到此结束，等页面稳定后重新申请、观察，由本人重新确认筛选后的整表导出、同实例原会话取件及期限。
-2. 客户端从可见文字和唯一表格的 `thead th`、`tbody tr td` 读取事实。公共馆藏 · 图册目录，全部 3 页变为在架 2 页，每页 2 条，编号升序、同号按入库顺序。各页显示同一版本及实际页号。列依次为状态、编号、说明、空列、备注、数量、可用、原文。空位按 null 核对，其余全是文字，包括数字、布尔样文本、公式样文本及网址。按钮是同站普通表单。详见[授权事实](../../../plugins/browser/README.md#本人授权和跨页)。无法确认来源、版本、排序、列或页次，或内容被隐去、裁剪时停止并记录缺口，禁止放宽过滤或由 Agent 补值。
-3. 从第一页 observe 得到当前表引用，extract table 指定实际页码。本人确认点击「下一页」，换快照后重新 observe，用新引用提取第二页。核对末页原生回执或原实例只读恢复的 artifact 所属任务、代次和末页调用对，记下其 bytes 和 sha256。另开同名会话，确认无法取件。本人在原会话点「下载 table.xlsx」，用系统面板保存到单独的测试目录，不要重存编辑。若原生端无法提供可信整件元数据，单列为证据缺口，不能用工具文本、路径或下载件自算值补证。
+1. 在原会话自然语言申请「请用正式浏览器工具在当前站点只看在架图册，按页面顺序导出所有页为一个 Excel 文件，供我在本会话下载。」给出准确 HTTPS 来源。用 `agent-browser_task_act` 首次 observe，本人核对原会话、站点、设备和范围，确认点击「只看在架」旁的「应用筛选」。同一文档内筛选变为「在架」，页次变为「第 1 页 共 2 页」，首行变为 0007。旧任务到此结束，重新申请、观察，由本人重新确认筛选后的整表导出、同实例原会话取件及期限。
+2. 原生端独立核对并冻结以下条件，与同一 `figure` 中的 `caption`、`dl`、`nav` 和唯一表格逐页比对。表名「图册目录」，集合「公共馆藏」，分区「合成馆甲 / 读者乙」，全部 3 页变为在架 2 页，每页 2 条。排序「编号升序」，并列顺序「唯一入库序号升序」（本轮源行的入库次序，筛选后保持不变）。版本取本轮 `round.json` 的 `revision`。列依次为状态、编号、说明、空列、备注、数量、可用、原文。空格位在网页提取时是空字符串，保存件回读为 null。其余全是文字，包括数字、布尔样文本、公式样文本及路径。完整网址会触发客户端整页隐去，网页样本仅用路径，原工作簿专项仍覆盖网址。详见[授权事实](../../../plugins/browser/README.md#本人授权和跨页)。无法确认来源、版本、排序、列或页次，或内容被隐去、裁剪时停止并记录缺口，禁止放宽过滤或由 Agent 补值。
+3. 从第一页 observe 得到当前表引用，extract table 指定实际页码。本人确认点击「下一页」，核实原文档内页次变为「第 2 页 共 2 页」且行已更新，换快照后重新 observe，用新引用提取第二页。两页交界处的 0008 整行重复，须保留两次。若发生跳转、超时或效果未知，交还本人核对，不重发。核对末页原生回执或原实例只读恢复的 artifact 所属任务、代次和末页调用对，记下其 bytes 和 sha256。另开同名会话，确认无法取件。本人在原会话点「下载 table.xlsx」，用系统面板保存到单独的测试目录，不要重存编辑。若原生端无法提供可信整件元数据，单列为证据缺口，不能用工具文本、路径或下载件自算值补证。
 4. 本人在测试侧以实际保存文件和上述两项原生值执行，`bytes` 为十进制总字节数，`sha256` 为无前缀小写十六进制。成功输出 `OK rows=4 columns=8`、长度和摘要核对状态，失败返回非零和固定错误类别。
 
 ```sh
@@ -23,8 +23,20 @@ node test/plugins/browser/web-round.mjs check ./trial/round.json /path/to/saved/
 
 5. 本人撤权，确认原实例后续恢复引用和读段均失败。已保存副本无法收回。下线本轮静态目录，清理本地测试副本和来源，只留脱敏结论。
 
-## 证据范围
+## 自检和证据范围
 
-- `node --test test/plugins/browser/web-round.test.mjs` 仅自检静态材料和核对入口。测试从模板读格，用仓内生成器制备正反例，核对命令只读传入文件。
+对照客户端 [普通页面](https://github.com/coda-console/coda-client/blob/6b91aae0740d5371b50e85d3fb7108fd0219d251/Tests/Browser/actions.html)、[可见性与跨页条件](https://github.com/coda-console/coda-client/blob/6b91aae0740d5371b50e85d3fb7108fd0219d251/Tests/Browser/README.md#L69-L72) 和 [异步点击用例](https://github.com/coda-console/coda-client/blob/f644718b060af6358352ae80e4697c3acc327d6f/Tests/CodaMobileTests/BrowserActionChecks.swift#L238-L297)。按钮和表格在同一 `figure`，更新时保留原 `tbody` 和筛选 `dd`，让客户端核实同一区域的变化。
+
+默认 `node --test test/plugins/browser/web-round.test.mjs` 检查首页结构、静态切片和实际文件核对的正反例，跳过 WebKit。运行下列专项需本地客户端仓含上述 `f644718b` 对象。已有匹配的 Playwright WebKit 时可省去浏览器安装。
+
+```sh
+deps=$(mktemp -d)
+npm install --prefix "$deps" --ignore-scripts playwright-core@1.49.1
+"$deps/node_modules/.bin/playwright-core" install webkit
+NODE_PATH="$deps/node_modules" WEB_ROUND_CLIENT=/path/to/coda-client \
+  node --test test/plugins/browser/web-round.test.mjs
+```
+
+- 专项在 Playwright WebKit 的 1024×768 和 320×568 视口拦截全部请求，只按顺序提供本轮首页和两个在架切片。只读加载指定提交的 `BrowserActions.js`，观察、点击、核实效果、换快照，逐格比较页面提取结果。核对各页引用后，用统一测试 ID 将提取值交仓内生成器，写出临时文件再执行原 `check`。此处未运行 Swift、原生隔离脚本环境或授权链。
 - [隔离宿主专项](../../../plugins/browser/README.md#跨仓专项)验证合成会话、签名回执、制件和取段，未操作真实网页或保存面板。
-- 真实模型、原生客户端、本人授权和实际保存须在同一轮按上面步骤另验，并记录跨会话拒绝和撤权结果。前两类通过不能替代这项证据。
+- 真实模型、原生客户端、本人授权和实际保存须在同一轮按上面步骤另验，并记录跨会话拒绝和撤权结果。自检通过不能替代这项证据。
