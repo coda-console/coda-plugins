@@ -499,7 +499,7 @@ const acceptShown = () => invite.tab === 'accept' && (accept.state !== 'empty' |
 function flushAdd() {
   const first = members.find(m => m.loaded);
   if (!pendingAdd || !firstRead || !first) return;
-  if (holdsAddForClaim(claim)) {
+  if (holdsAddForClaim(claim) && !claim.receiptOnPage) {
     // 有未决记录时先等验签。只有确认锁在原身份上才把等待延长到用户退出。
     if (claim.phase !== 'done' && layers.includes(claimDialog)) {
       if (!claim.root) return;
@@ -1237,8 +1237,17 @@ function drawDetail() {
 // 领红包：客户端识别到分享码后带 { claimPacket: { requestId, code, source } } 打开好友页。确认前只验签预览、不写任何东西。
 let claim = null, previewSeq = 0;
 const claimQueue = [];
-// 关闭时未确认领到就回 cancelled，不撤销发放方的领取（回执没送到的再关一次就是重送同一个结果）；排着的下一张等这张的回执送到再换上。领取在途时标题栏、遮罩、Escape、底栏取消都不收。
-const claimDialog = makeDialog({ title: '领红包', close: '关闭', foot: true, busy: () => claim?.phase === 'busy', onClose: () => finishClaim(claim, 'cancelled') });
+// 关闭时未确认领到就回 cancelled，不撤销发放方的领取。只有用户主动收起待核对的拒收提示，才把重试入口移到好友页。
+const claimDialog = makeDialog({ title: '领红包', close: '关闭', foot: true, busy: () => claim?.phase === 'busy',
+  cancel() {
+    const moveReceipt = claim?.root && claim.outcome === 'cancelled' && receiptFailed(claim) && typeof coda.completePacketClaim === 'function';
+    if (closeDialog(claimDialog) && moveReceipt) {
+      claim.receiptOnPage = true;
+      fill(claimDialog.body);
+      draw();
+    }
+  },
+  onClose: () => finishClaim(claim, 'cancelled') });
 // applyEntry 会原地改写成员。选择和预览只保留当时的机器与身份，提交前再对照目录。
 const claimTargets = () => members.filter(m => m.loaded && isAuthor(m.author)).map(({ id, name, author, offline }) => ({ id, name, author, offline }));
 const currentClaimTarget = target => memberById(target.id)?.author === target.author;
@@ -1267,6 +1276,7 @@ function finishClaim(c, outcome) {
 // 送回执：没送到的留着 requestId 与结果、提示失败给「重试」，重试只重送这一个回执，不再领。送到了才换下一张。
 async function sendReceipt(c) {
   Object.assign(c, { syncing: true, syncError: null });
+  if (c.receiptOnPage) draw();
   try {
     // 客户端没有这个接口也是没送到：同样留着重试，不当已完成。
     if (typeof coda.completePacketClaim !== 'function') throw new Error('这个客户端收不了领取结果，请升级客户端');
@@ -1274,6 +1284,7 @@ async function sendReceipt(c) {
     c.completed = true;
   } catch (e) { c.syncError = String(e?.message ?? e ?? '').trim() || '回执发送失败'; }
   c.syncing = false;
+  if (c.receiptOnPage) return draw();
   // 重试送到了取消的回执：弹回来的那层收掉。
   if (c.completed && c.outcome === 'cancelled' && claim === c && topDialog() === claimDialog) closeDialog();
   else if (claim === c) drawClaim();
@@ -1288,11 +1299,11 @@ function requestClaim(args) {
   flushClaim();
 }
 // 当前这张没完成（还开着、领取在途或失败后等用户再试或关掉、回执还没送到）就不被新来的顶掉：新的按到达先后排着，一张完成再弹下一张；
-// 回执没送到的那张关掉后又弹回来给人重试。别的弹层（如添加好友）开着时也排着，等它关了再弹，不叠两层。
+// 回执没送到就弹回来给人重试，已主动收起的留在好友页。别的弹层开着时也排着，等它关了再弹，不叠两层。
 function flushClaim() {
   if (!firstRead || topDialog() && topDialog() !== claimDialog) return;
   if (claim && !claim.completed) {
-    if (receiptFailed(claim) && !topDialog()) { showDialog(claimDialog); drawClaim(); }
+    if (receiptFailed(claim) && !claim.receiptOnPage && !topDialog()) { showDialog(claimDialog); drawClaim(); }
     return;
   }
   if (!claimQueue.length) return;
@@ -1355,12 +1366,14 @@ async function confirmClaim(c, seq) {
   if (claim === c) drawClaim();
 }
 function receiptRetry(c) {
+  if (c.receiptOnPage && c.syncing) return h('p', { class: 'hint', role: 'status' }, '红包领取结果待核对，正在补送客户端回执…');
   if (!receiptFailed(c)) return null;
   const message = c.outcome === 'cancelled' && c.root
-    ? `领取结果待核对，仍不确定是否领到。尚未通知客户端：${c.syncError}。「重试」只补送客户端回执，不会再次领取。`
+    ? `红包领取结果待核对，仍不确定是否领到。尚未通知客户端：${c.syncError}。「重试」只补送客户端回执，不会再次领取。`
     : `${c.outcome === 'claimed' ? '已领到' : '已取消领取'}，但没能告诉客户端：${c.syncError}`;
   return h('div', { class: 'stack' }, h('p', { class: 'error', role: 'alert' }, message),
-    h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (receiptFailed(c)) sendReceipt(c); } }, '重试')));
+    h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', 'data-focus-id': c.receiptOnPage ? 'receipt-retry' : null,
+      onclick: () => { if (receiptFailed(c)) sendReceipt(c); } }, '重试')));
 }
 const CLAIM_STATUS = { paused_audit: '已领取，这份额度当前因待核算暂停使用', expired: '这份之前领到的红包已过期，不能再用了',
   revoked: '这份之前领到的红包已被收回，不能再用了', exhausted: '这份之前领到的红包额度已用完' };
@@ -1702,7 +1715,8 @@ function drawPage() {
   const loaded = members.filter(m => m.loaded);
   const ids = identities(members);
   if (!ids.length) ids.push({ author: null, signer: null, members: [] });
-  fill(page, ids.map(id => drawHero(id, loaded, titles)), friendsSection(loaded), multi ? loaded.map(machineSection) : null);
+  fill(page, claim?.receiptOnPage ? receiptRetry(claim) : null,
+    ids.map(id => drawHero(id, loaded, titles)), friendsSection(loaded), multi ? loaded.map(machineSection) : null);
   if (state.detail) { if (detailFriend()) drawDetail(); else closeRemovedDetail(); }
   shareForm.refresh();
   if (netView) drawNet();
