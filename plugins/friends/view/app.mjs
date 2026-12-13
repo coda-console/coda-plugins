@@ -1541,19 +1541,28 @@ function requestSessionShare(args) {
   const target = args?.sessionShare;
   if (!target?.id || !target.kind) return;
   shareSeq++;
-  pendingShare = target;
+  pendingShare = { target };
   flushShare();
 }
 async function flushShare() {
   if (!pendingShare || !firstRead || holdShare()) return;
-  const share = pendingShare, seq = shareSeq, manualSeq = manualShareSeq;
+  const share = pendingShare;
+  if (!share.located) {
+    const seq = shareSeq, manualSeq = manualShareSeq;
+    pendingShare = null;
+    const located = await sessions.locate(members, share.target, coda).catch(() => ({ member: null }));
+    if (seq !== shareSeq) return;
+    // 定位期间有弹层进了提交（表单、接受邀请……）：同样留着入口，不覆盖、不盖住在途的写。
+    if (holdShare()) { pendingShare ??= share; return; }
+    // 没有写占用时，定位期间手动新开的表单优先，找不到会话也不拿选择器替换它。
+    if (manualSeq !== manualShareSeq) return;
+    share.located = located;
+    pendingShare = share;
+  }
+  // 已开的表单在定位前或定位期间有过人工修改：留住定位结果，等表单退出，重画不重复定位。
+  if (shareForm.edited()) return;
   pendingShare = null;
-  const { member, target } = await sessions.locate(members, share, coda).catch(() => ({ member: null }));
-  if (seq !== shareSeq) return;
-  // 定位期间有弹层进了提交（表单、接受邀请……）：同样留着入口，不覆盖、不盖住在途的写。
-  if (holdShare()) { pendingShare ??= share; return; }
-  // 没有写占用时，定位期间手动新开的表单优先，找不到会话也不拿选择器替换它。
-  if (manualSeq !== manualShareSeq) return;
+  const { member, target } = share.located;
   if (member && !memberById(member.id)) members.push(pageMember(member));
   const resource = member ? { key: `session:${member.id}:${target.id}`, type: 'session', id: target.id, name: target.title ?? target.id, sub: target.kind, holder: member.id, holderName: holderLabel(members, member.id, member.name),
     why: '', raw: { ...target, memberId: member.id } } : null;

@@ -4542,12 +4542,85 @@ test('the friend detail is left by 关闭; a removal confirm has 取消 on the l
 });
 
 // ---- 定向复现：定位晚到、记录先于回执消失、资源行撤销在途 ----
-for (const { scenario, newer, heading, resource, missing } of [
+for (const [heading, resource, field, value, action, expected] of [
+  ['修改展示名', 'Claude 主力', '展示名', '新名称', '保存', { type: 'agents.edit', agent: AG, holder: 'b', grant: 'l1', label: '新名称' }],
+  ['修改范围', '书房的 Mac mini', '第 1 行的路径', '/new', '保存范围', { type: 'grants.restrict', grant: 'g1', restrict: { dirs: [{ path: '/new', access: 'rw' }] } }],
+  ['授予', '车库的 Linux', null, null, '授予', { type: 'grants.grant', friend: FRIEND, target: { kind: GRANT_KIND, id: 'rx-3' } }],
+]) {
+  for (const [when, result] of [['before', 'found'], ['during', 'found'], ['during', 'missing'], ['before', 'failed'], ['clean', 'found']]) {
+    test(`session lookup with an open ${heading} form: ${when} / ${result}`, async t => {
+      const slow = deferred(), kind = 'coda/thread@1';
+      const directory = { 'coda/machine@1': [{ id: 'a', spec: { name: '书房 A' } }] };
+      const { page, log } = await open(t, { machines: [B], directory, share: {
+        'agents.list': () => ({ grants: [lentRow({ holder: 'b', idempotentRequests: true })] }),
+        'grants.list': () => ({ grants: [execOut('g1', { target: { ...TARGETS[0], kind: GRANT_KIND, owner: 'b' }, restrict: { dirs: [{ path: '/old', access: 'rw' }] } })], idempotentRequests: true }),
+        'grants.targets': () => TARGETS, [expected.type]: () => ({}),
+      } });
+      const status = { friends: [PERSON('n2')] };
+      feed(log, 'b', status);
+      await flush();
+      tiles(page)[0].fire('click');
+      await flush();
+      const detail = scrims(page)[0], form = formOf(page), foot = footOf(page, form);
+      if (field) await editFrom(page, detail, resource, `${heading}…`);
+      else { buttonIn(page, detail, '授予…').fire('click'); await flush(); }
+      const edit = () => field ? type(inputIn(page, form, field), value) : pickIn(page, form, resource).fire('click');
+      const writes = () => log.sent.filter(s => ['grants.grant', 'grants.restrict', 'agents.grant', 'agents.edit'].includes(s.msg.type));
+      const opens = () => sentOf(log, 'sessions.targets').length;
+      // 命中后选择器也会读取会话清单，只有定位还要查机器目录。
+      const machinesRead = () => log.lists.filter(k => k === 'coda/machine@1').length;
+      const initial = opens(), reads = machinesRead();
+      if (when === 'before') edit();
+      directory[kind] = slow.promise;
+      log.handlers.find(([type]) => type === 'context')[1]({ args: { sessionShare: { kind, id: 'ta', title: 'A 上的会话', owner: 'a' } } });
+      await flush();
+      assert.equal(machinesRead(), reads + 1);
+      if (when === 'during') edit();
+      if (result === 'failed') slow.reject(new Error('目录不可用'));
+      else slow.resolve(result === 'missing' ? [] : [{ id: 'ta', owner: 'a' }]);
+      await flush();
+      const submit = when !== 'clean' && result === 'found';
+      if (when !== 'clean') {
+        const check = () => {
+          assert.deepEqual([form.hidden, form.inert, headingOf(page, form)], [false, false, heading]);
+          const chips = page.all(n => cls(n) === 'chip-line', form);
+          assert.equal(chips.length, 2);
+          assert.ok(chips[0].textContent.includes(identityTitle(FRIEND)));
+          assert.ok(chips[1].textContent.includes(resource) && chips[1].textContent.includes('持有机 B'));
+          if (field) assert.equal(inputIn(page, form, field).value, value);
+          assert.equal(opens(), initial);
+          assert.deepEqual(writes(), []);
+        };
+        check();
+        feed(log, 'b', status);
+        await flush();
+        check();
+        buttonIn(page, foot, submit ? action : '取消').fire('click');
+        await flush();
+      }
+      assert.equal(form.hidden, false);
+      assert.ok(form.textContent.includes(result === 'found' ? 'A 上的会话' : '找不到这个会话所在的电脑'), form.textContent);
+      buttonIn(page, foot, '取消').fire('click');
+      await flush();
+      feed(log, 'b', status);
+      await flush();
+      assert.equal(form.hidden, true);
+      assert.equal(opens(), initial + 1, 'one prefill or fallback');
+      assert.equal(machinesRead(), reads + 1, 'no second lookup on redraw or exit');
+      assert.deepEqual(writes().map(({ machine, msg: { rid, requestId, ...msg } }) => [machine, msg]), submit ? [['b', expected]] : []);
+      if (submit) assert.ok(writes()[0].msg.requestId);
+      assert.deepEqual(log.calls, []);
+    });
+  }
+}
+
+for (const { scenario, newer, heading, resource, missing, untouched } of [
   { scenario: 'the located entry opens once after success' },
   { scenario: 'a newer entry wins over the late lookup', newer: true },
   { scenario: 'a new grant keeps its draft', heading: '授予', resource: '新 Agent' },
   { scenario: 'a scope edit keeps its draft', heading: '修改范围', resource: '书房的 Mac mini' },
   { scenario: 'a rename keeps its draft', heading: '修改展示名', resource: 'Claude 主力' },
+  { scenario: 'an untouched manual rename stays open', heading: '修改展示名', resource: 'Claude 主力', untouched: true },
   { scenario: 'a missing session cannot replace a rename', heading: '修改展示名', resource: 'Claude 主力', missing: true },
 ]) {
   test(`a manual grant succeeds before the session lookup returns: ${scenario}`, async t => {
@@ -4586,7 +4659,7 @@ for (const { scenario, newer, heading, resource, missing } of [
     if (newer) assert.ok(!form.hidden && form.textContent.includes('B 上的会话'));
     else assert.equal(form.hidden, true, 'success closed the manual form before the lookup returned');
     const field = heading === '修改范围' ? '第 1 行的路径' : '展示名';
-    const draft = heading === '修改范围' ? '/new' : '新草稿';
+    const draft = untouched ? resource : heading === '修改范围' ? '/new' : '新草稿';
     const checkDraft = () => {
       assert.equal(form.hidden, false);
       assert.equal(headingOf(page, form), heading);
@@ -4602,7 +4675,7 @@ for (const { scenario, newer, heading, resource, missing } of [
         await flush();
         pickIn(page, form, resource).fire('click');
       } else await editFrom(page, detail, resource, `${heading}…`);
-      type(inputIn(page, form, field), draft);
+      if (!untouched) type(inputIn(page, form, field), draft);
       checkDraft();
     }
     slow.resolve(missing ? [] : [{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }]);

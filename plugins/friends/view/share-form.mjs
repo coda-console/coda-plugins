@@ -123,8 +123,8 @@ export function writeNote(entry) {
  * 没有持有机 ID 的（红包的来源）按 `holderName` 分组；`holderHint`（可省）是条目上另外写明的持有机（同名持有机时带 ID 短尾号，见 holderLabel）。
  * `onPick(item)`；`types` 给了就出类型筛选（全部 / 会话 / Agent / 远程执行机器）。
  */
-export function createPicker({ label, onPick, types = null }) {
-  const search = h('input', { type: 'search', placeholder: '搜索名称或电脑', 'aria-label': `搜索${label}`, autocomplete: 'off', spellcheck: 'false', oninput: () => drawList() });
+export function createPicker({ label, onPick, types = null, onEdit }) {
+  const search = h('input', { type: 'search', placeholder: '搜索名称或电脑', 'aria-label': `搜索${label}`, autocomplete: 'off', spellcheck: 'false', oninput: () => { onEdit?.(); drawList(); } });
   const segs = types ? h('div', { class: 'segs', role: 'tablist', 'aria-label': '资源类型' }) : null;
   const list = h('div', { class: 'pick-groups', role: 'listbox', 'aria-label': label }), notes = h('div', {});
   let items = null, problem = null, type = 'all', selected = null, frozen = false, failures = [], retry = null;
@@ -137,7 +137,7 @@ export function createPicker({ label, onPick, types = null }) {
   function drawSegs() {
     if (!segs) return;
     keepFocus(() => fill(segs, ['all', ...types].map(one => h('button', { type: 'button', role: 'tab', class: type === one ? 'on' : '', 'aria-selected': String(type === one), disabled: frozen,
-      'data-focus-id': `pick-type:${one}`, onclick: () => { type = one; drawSegs(); drawList(); } }, one === 'all' ? '全部' : TYPE_TEXT[one]))));
+      'data-focus-id': `pick-type:${one}`, onclick: () => { onEdit?.(); type = one; drawSegs(); drawList(); } }, one === 'all' ? '全部' : TYPE_TEXT[one]))));
   }
   // 条目各带稳定标识（data-focus-id）：选中、换数据重画后，键盘焦点回到重画出的同一个条目。
   function drawList() { keepFocus(paintList); }
@@ -210,6 +210,7 @@ export function createShareForm(env) {
   const dialog = dialogs.make({ title: '授予', close: '关闭', foot: true, busy: () => Boolean(f && (f.busy || f.entry?.busy)),
     onClose: () => { const succeeded = f.succeeded; f = null; env.onClose(succeeded); } });
   let f = null;
+  const edit = () => { f.edited = true; };
   const memberById = id => members.find(m => m.id === id);
   const nameOf = id => memberById(id)?.name ?? (id ? String(id).slice(0, 8) : '本机');
   const labelOf = (id, name = nameOf(id), others = []) => holderLabel(members, id, name, others);
@@ -249,9 +250,9 @@ export function createShareForm(env) {
     if (!dialogs.canShow(dialog, true)) return null;
     f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
       dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, problems: [] }, catalogGen: 0, problem: null, notice,
-      entry: null, busy: false, succeeded: false, held: null };
+      entry: null, busy: false, succeeded: false, edited: false, held: null };
     dialog.heading.textContent = mode === 'restrict' ? '修改范围' : mode === 'rename' ? '修改展示名' : '授予';
-    f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec'], onPick: item => { f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
+    f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec'], onEdit: edit, onPick: item => { edit(); f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
     if (type) f.picker.setType(type);
     f.parts = { who: h('section', { class: 'form-sec' }), res: h('section', { class: 'form-sec' }), cfg: h('section', { class: 'form-sec' }), notice: h('div', { 'aria-live': 'polite' }),
       summary: h('dl', { class: 'facts sum' }), status: h('div', { 'aria-live': 'polite' }), submit: h('button', { class: 'btn', type: 'button', onclick: submit }),
@@ -371,7 +372,7 @@ export function createShareForm(env) {
     keepFocus(() => fill(f.parts.who, h('h4', { class: 'sub-head' }, '授予对象'), chip ?? h('p', { class: 'hint' }, '先选一位好友'),
       f.choosingFriend && !fixed ? h('ul', { class: 'glist', role: 'radiogroup', 'aria-label': '授予对象' }, choices.length ? choices.map(one => h('li', {},
         h('button', { class: 'pick', type: 'button', role: 'radio', 'aria-checked': String(one.key === f.friendKey), 'data-focus-id': `who:${one.key}`, disabled: locked(),
-          onclick: () => { f.friendKey = one.key; f.choosingFriend = false; if (f.resource && f.resource.type !== 'session') f.resource = null; build(); load(); } },
+          onclick: () => { edit(); f.friendKey = one.key; f.choosingFriend = false; if (f.resource && f.resource.type !== 'session') f.resource = null; build(); load(); } },
         h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, env.titleOf(one)), h('span', { class: 'g-sub truncate' }, one.identityKind === 'person' ? '个人好友' : `仅在 ${nameOf(one.memberId)}`)))))
         : h('p', { class: 'empty' }, '还没有已互认的好友')) : null));
   }
@@ -385,7 +386,7 @@ export function createShareForm(env) {
     if (!r) { fill(f.parts.res, h('h4', { class: 'sub-head' }, '选择资源'), f.picker.node); drawPicker(); return; }
     fill(f.parts.res, h('h4', { class: 'sub-head' }, '资源'), h('div', { class: 'chip-line' },
       h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, r.name), h('span', { class: 'g-sub truncate' }, `${TYPE_TEXT[r.type]} · 持有机 ${r.holderName}${r.sub ? ` · ${r.sub}` : ''}`)),
-      h('button', { class: 'btn quiet small', type: 'button', disabled: locked(), onclick: () => { f.resource = null; f.problem = null; f.picker.select(null); build(); } }, '更换')));
+      h('button', { class: 'btn quiet small', type: 'button', disabled: locked(), onclick: () => { edit(); f.resource = null; f.problem = null; f.picker.select(null); build(); } }, '更换')));
   }
   function drawConfig() {
     const type = f.mode === 'grant' ? f.resource?.type : f.row.type;
@@ -394,7 +395,7 @@ export function createShareForm(env) {
     if (type === 'session') return fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' }, '只读：TA 只能查看这个会话的消息与进度，不能发消息、不能操作；随时可以撤销。'));
     if (type === 'agent') {
       const input = f.labelInput = h('input', { type: 'text', maxlength: String(LABEL_MAX + 1), 'aria-label': '展示名', placeholder: f.resource?.name ?? f.row?.resource.name ?? 'Agent',
-        oninput: e => { f.label = e.target.value; update(); } });
+        oninput: e => { edit(); f.label = e.target.value; update(); } });
       input.value = f.label;
       f.labelError = h('p', { class: 'row-error', role: 'alert', hidden: true });
       const quota = f.row?.raw?.quota;
@@ -405,9 +406,9 @@ export function createShareForm(env) {
     const target = f.resource?.raw ?? f.targetInfo ?? f.row?.raw?.target ?? {}, user = target.user;
     const canDirs = target.restrictHint === true || f.exec.mode === 'dirs';
     const option = (mode, label, note, off) => h('label', { class: `opt${f.exec.mode === mode ? ' on' : ''}${off ? ' off' : ''}` },
-      h('input', { type: 'radio', name: 'scope', checked: f.exec.mode === mode, disabled: off || locked(), onchange: () => { f.exec.mode = mode; f.problem = null; drawConfig(); update(); } }),
+      h('input', { type: 'radio', name: 'scope', checked: f.exec.mode === mode, disabled: off || locked(), onchange: () => { edit(); f.exec.mode = mode; f.problem = null; drawConfig(); update(); } }),
       h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, label), h('span', { class: 'g-sub' }, note)));
-    f.dirEditor = f.exec.mode === 'dirs' ? createDirEditor(f.exec.dirs, () => { f.problem = null; update(); }) : null;
+    f.dirEditor = f.exec.mode === 'dirs' ? createDirEditor(f.exec.dirs, () => { edit(); f.problem = null; update(); }) : null;
     fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '范围'),
       h('div', { class: 'opts', role: 'radiogroup', 'aria-label': '范围' },
         option('whole', '整台机器', `TA 的命令会以目标机后端所在的系统用户${user ? `（${user}）` : ''}身份执行，等同于登录这台机器上的这个账号`),
@@ -540,7 +541,7 @@ export function createShareForm(env) {
   function close() { if (f && !dialog.busy()) dialogs.close(dialog); }
 
   return {
-    dialog, open,
+    dialog, open, edited: () => f?.edited,
     // 写管线有变化：表单正在看的那笔成了或被明确拒绝（含后台重试时）就按 settle 收尾（拒绝的解锁表单、写出原因），否则只更新状态。
     onWrite(entry) { if (f?.entry === entry) { if (['done', 'failed'].includes(entry.pending.state)) settle(entry); else update(); } },
     // 页面重画了（好友、上下线、授权表健康有变化）：对象的显示跟着更新，资源清单不重读；候选网关里新出现、还没读过授权表的补读一次，
