@@ -4549,8 +4549,10 @@ async function openClaimPage(t, claim, { machines = [A, B, C], preview = () => c
   if (machines.includes(B)) feed(log, 'b', {}, ME2);
   const [, context] = log.handlers.find(([type]) => type === 'context');
   const dialog = scrims(page).at(-1), foot = footOf(page, dialog);
+  const body = page.all(n => cls(n) === 'dlg-body', dialog)[0];
   return {
     dialog, log, receipts, buttons: () => shownIn(page, foot), button: label => buttonIn(page, foot, label),
+    previewButton: () => buttonIn(page, body, '重新预览'), bodyButtons: () => shownIn(page, body),
     radio: index => page.all(n => n.attrs.name === 'claim-target', dialog)[index],
     redraw: () => feed(log, 'a', {}),
     async show(requestId) {
@@ -4559,6 +4561,50 @@ async function openClaimPage(t, claim, { machines = [A, B, C], preview = () => c
       assert.equal(dialog.hidden, false);
     },
   };
+}
+
+// 假 DOM 不做布局。逐次查当前正文和底栏的控件及桥调用，同坐标命中由浏览器实点验收。
+for (const action of ['取消', '领取']) {
+  test(`claim preview: first failure keeps read-only retry separate from ${action}`, async t => {
+    const pending = action === '取消' ? deferred() : null;
+    let reads = 0;
+    const view = await openClaimPage(t, () => ({ status: 'active' }), {
+      machines: [A],
+      preview() {
+        if (++reads === 1) throw new Error('暂时读不到');
+        return reads === 2 && pending ? pending.promise : claimPreview;
+      },
+    });
+    const checkRead = (count, state, body, foot) => {
+      assert.equal(view.dialog.hidden, false);
+      assert.match(view.dialog.textContent, state);
+      assert.deepEqual(view.buttons(), foot);
+      assert.deepEqual(view.bodyButtons(), body);
+      assert.equal(sentOf(view.log, 'packets.preview').length, count);
+      assert.equal(sentOf(view.log, 'packets.claim').length, 0);
+      assert.deepEqual(view.receipts, []);
+    };
+    await view.show('first');
+    checkRead(1, /暂时读不到/, ['重新预览'], ['取消']);
+    view.previewButton().click();
+    await flush();
+    if (pending) {
+      checkRead(2, /正在核对红包/, [], ['取消']);
+      pending.reject(new Error('仍然读不到'));
+      await flush();
+      checkRead(2, /仍然读不到/, ['重新预览'], ['取消']);
+      view.previewButton().click();
+      await flush();
+    }
+    checkRead(pending ? 3 : 2, /Claude/, [], ['取消', '领取']);
+    view.button(action).click();
+    await flush();
+    assert.deepEqual(sentOf(view.log, 'packets.claim').map(({ machine, msg }) => [machine, msg.expectedRoot, msg.code]),
+      action === '领取' ? [['a', AUTHOR, claimCode]] : []);
+    assert.deepEqual(view.receipts, [{ requestId: 'first', outcome: action === '领取' ? 'claimed' : 'cancelled' }]);
+    if (action === '领取') assert.deepEqual(view.buttons(), ['关闭']);
+    else assert.equal(view.dialog.hidden, true);
+  });
 }
 
 for (const mode of ['modified', 'rebuilt', 'single', 'late']) {
@@ -4596,7 +4642,7 @@ for (const mode of ['modified', 'rebuilt', 'single', 'late']) {
     oldRadio?.fire('change');
     await flush();
     assert.deepEqual(previews, single ? ['a'] : ['a', 'a']);
-    if (single) view.button('重新预览').fire('click');
+    if (single) view.previewButton().fire('click');
     else view.radio(0).fire('change');
     await flush();
     assert.deepEqual(previews, single ? ['a', 'a'] : ['a', 'a', 'a']);
@@ -4685,7 +4731,7 @@ test('claim identity: a single machine changing roots mid-request must return to
   assert.match(view.dialog.textContent, /模块没有回应.*领取结果待核对/);
   assert.ok(view.dialog.textContent.includes(identityTitle(AUTHOR)));
   view.redraw();
-  view.button('重新预览').fire('click');
+  view.previewButton().fire('click');
   await flush();
   assert.deepEqual(requests, [['a', AUTHOR]]);
   assert.deepEqual(view.receipts, []);
@@ -4757,6 +4803,7 @@ test('claim identity: retry a failed preview on the only unlocked machine in the
     assert.deepEqual(previews, Array(count).fill(['a', claimCode]));
     assert.deepEqual(requests, [['a', AUTHOR, claimCode]]);
     assert.equal(shares.size, 1);
+    assert.deepEqual(view.receipts, count === 2 ? [] : [{ requestId: 'first', outcome: 'cancelled' }]);
   };
   await view.show('first');
   view.radio(0).fire('change');
@@ -4780,8 +4827,8 @@ test('claim identity: retry a failed preview on the only unlocked machine in the
     pending = deferred();
     checkLocked(4 + i);
     assert.match(view.dialog.textContent, /暂时读不到/);
-    assert.deepEqual(view.buttons(), ['取消', '重新预览']);
-    const retry = view.button('重新预览');
+    assert.deepEqual(view.buttons(), ['取消']);
+    const retry = view.previewButton();
     assert.equal(retry.attrs.disabled, undefined);
     retry.click();
     await flush();
@@ -4789,12 +4836,14 @@ test('claim identity: retry a failed preview on the only unlocked machine in the
     await flush();
     checkLocked(5 + i);
     assert.match(view.dialog.textContent, /正在核对红包/);
+    assert.equal(view.previewButton(), undefined);
     assert.deepEqual(view.buttons(), ['取消']);
     if (i === 0) pending.reject(new Error('暂时读不到'));
     else pending.resolve(claimPreview);
     await flush();
   }
   checkLocked(6);
+  assert.equal(view.previewButton(), undefined);
   assert.deepEqual(view.buttons(), ['取消', '按原身份重试领取']);
   assert.match(view.dialog.textContent, /尚未领取且红包仍可领.*扣掉一份.*已领取.*取回原来那份/);
   const confirm = view.button('按原身份重试领取');

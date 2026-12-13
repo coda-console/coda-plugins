@@ -1322,6 +1322,8 @@ function drawClaim() {
   if (!c) return;
   const targets = claimTargets(), done = c.phase === 'done';
   claimDialog.heading.textContent = '领红包';
+  // 宽屏居中弹层在长错误消失后不能缩到原点击位置之上，否则第二击会点到底栏甚至遮罩。
+  claimDialog.panel.style.minHeight = c.previewHeight && !done && !c.outcome ? `min(100%, ${c.previewHeight}px)` : '';
   if (c.outcome === 'cancelled') { claimFoot(c); return fill(claimDialog.body, receiptRetry(c)); }
   // 领取在途时保留提交快照。结果不明回到可重试时，也要按最新目录撤掉失效的选择，但不动身份锁。
   if (!done && c.phase !== 'busy' && c.target && !currentClaimTarget(c.target)) {
@@ -1329,8 +1331,9 @@ function drawClaim() {
       error: `${c.phase === 'ready' && c.error ? c.error + '。' : ''}领取电脑的身份已变化或不可用，请核对身份后重新预览。` });
   }
   const { preview, previewSeq: seq } = c, titles = memberTitles(members);
-  function select(m) {
+  function select(m, retry = false) {
     if (!canUseTarget(c, seq, m)) return;
+    if (retry) c.previewHeight = claimDialog.panel.getBoundingClientRect().height;
     c.target = m;
     previewClaim(c);
   }
@@ -1353,12 +1356,14 @@ function drawClaim() {
   // 多台电脑里只有原身份那台可选时，点已选的单选框不会触发 change。
   const eligible = c.root ? targets.filter(m => m.author === c.root) : targets;
   const retryTarget = c.target ?? single;
-  const repreview = eligible.length === 1 && eligible[0].id === retryTarget?.id && (!c.target || c.phase === 'error')
-    ? h('button', { class: 'btn', type: 'button', onclick: () => select(retryTarget) }, '重新预览') : null;
+  // 只读重试放在正文末尾，重画时这里显示核对进度或领取提示，不与底栏的取消、领取共用位置。
+  const repreview = eligible.length === 1 && eligible[0].id === retryTarget?.id && (c.phase === 'error' || (c.phase === 'ready' && !c.target))
+    ? h('button', { class: 'btn', type: 'button', onclick: () => select(retryTarget, true) }, '重新预览') : null;
   if (c.phase === 'loading' || c.phase === 'error') {
-    claimFoot(c, repreview);
-    return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'),
-      c.root ? h('p', { class: 'warn-box' }, '领取结果待核对，请用原身份重试。') : null, identity, pick, choose));
+    claimFoot(c);
+    return fill(claimDialog.body, h('div', { class: 'stack' }, c.error ? h('p', { class: 'error' }, c.error) : null,
+      c.root ? h('p', { class: 'warn-box' }, '领取结果待核对，请用原身份重试。') : null, identity, pick, choose,
+      c.phase === 'loading' ? h('p', { class: 'empty' }, '正在核对红包…') : repreview));
   }
   const retry = c.phase === 'ready' && c.root;
   // 领到或查回的按正本此刻的状态说：只有 active 才说会出现在借入的 Agent 里；没给或不认识的状态只说查到了记录，不说能用。
@@ -1374,8 +1379,9 @@ function drawClaim() {
     c.phase === 'ready' ? h('p', { class: retry ? 'warn-box' : 'hint' },
       retry ? '领取结果待核对，上次是否领到仍不确定。' : '',
       '若尚未领取且红包仍可领，会领取并扣掉一份。若已领取，只会取回原来那份，不会重复扣份。') : null,
+    repreview,
     done ? [status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said), receiptRetry(c)] : null));
-  claimFoot(c, done ? null : repreview ?? h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: () => confirmClaim(c, seq) },
+  claimFoot(c, done || repreview ? null : h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: () => confirmClaim(c, seq) },
     c.phase === 'busy' ? '正在领取…' : retry ? '按原身份重试领取' : '领取'));
 }
 
