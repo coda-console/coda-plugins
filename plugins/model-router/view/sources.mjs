@@ -179,6 +179,11 @@ export function createSources({ nodes, sources, refresh }) {
   function invalidate(key, { owner, id, revision }) {
     results.set(key, { owner, id, revision, state: 'gone' });
   }
+  // 条件写入的 409 只否定提交的那一版，回执迟到时保留已观察到的新版及其探测。
+  function rejectRevision(key, revision) {
+    const result = results.get(key);
+    if (result && result.revision === revision) invalidate(key, result);
+  }
   // 目录只在同版布尔值翻转时推进，重画、撤下回显不覆盖原机读取。翻转前发出的列表也不能倒推。
   function observeKey(result, value, seq) {
     if (!result || typeof value !== 'boolean') return result;
@@ -283,8 +288,10 @@ export function createSources({ nodes, sources, refresh }) {
       const hint = error.status === 404
         ? `这次请求没有删除「${source.name}」。请在「管理来源」选中原持有机 ${nameOf(source.owner)}，点「重新读取」核对来源是否还在。按版本删除要求持有机的模型路由插件为 0.4.1 或更高版本。${mine.pendingRevision ? '之前的删除结果仍未知，请点「核对删除结果」。' : ''}`
         : null;
-      if (error.status === 409) Object.assign(mine, { state: 'unknown', error: `没有删除：${nameOf(source.owner)} 上的「${source.id}」已不是确认时的配置第 ${source.revision} 版（被更新或重建过），这次什么也没动。${mine.pendingRevision ? '之前结果不明的那次删除仍未决，' : ''}先核对看清现在的这条，要删再确认` });
-      else if (error.refused && !mine.again) { deleting.delete(key); confirming.delete(key); note = { kind: 'error', text: hint ?? `没有删除「${source.name}」：${message(error)}` }; }
+      if (error.status === 409) {
+        rejectRevision(key, source.revision);
+        Object.assign(mine, { state: 'unknown', error: `没有删除：${nameOf(source.owner)} 上的「${source.id}」已不是确认时的配置第 ${source.revision} 版（被更新或重建过），这次什么也没动。${mine.pendingRevision ? '之前结果不明的那次删除仍未决，' : ''}先核对看清现在的这条，要删再确认` });
+      } else if (error.refused && !mine.again) { deleting.delete(key); confirming.delete(key); note = { kind: 'error', text: hint ?? `没有删除「${source.name}」：${message(error)}` }; }
       else {
         if (!error.refused) {
           mine.pendingRevision = Math.max(mine.pendingRevision ?? 0, source.revision);
@@ -411,7 +418,7 @@ export function createSources({ nodes, sources, refresh }) {
     try { request = adminRequest(owner, '/sources', body); }
     catch { refuse('保存请求构造失败，未发出，请检查配置后再保存'); return; }
     own.sent = { owner, editing, action, config, revision: form.revision };
-    own.phase = 'saving'; own.note = null;
+    own.phase = 'saving'; own.note = null; own.conflict = null;
     opening.clear();   // 保存一开始，此前发出的编辑读取都作废：晚到的回包不挂表单，也不清这次保存的提示与草稿
     wipe();
     draw();
@@ -424,9 +431,13 @@ export function createSources({ nodes, sources, refresh }) {
       await reread(owner);
     } catch (error) {
       if (error.refused) {
-        own.phase = undefined;
         if (action === 'set') own.rekey = true;
-        own.note = { kind: 'error', text: `保存失败：${message(error)}${action === 'set' ? '；提交的 API Key 已清除，请重新填写' : ''}` };
+        const text = `保存失败：${message(error)}${action === 'set' ? '；提交的 API Key 已清除，请重新填写' : ''}`;
+        if (error.status === 409 && body.expectedRevision !== undefined) {
+          rejectRevision(savingKey(), body.expectedRevision);
+          own.conflict = text;
+        } else own.note = { kind: 'error', text };
+        own.phase = undefined;
       } else {
         if (editing && action !== 'keep') resetProbes(savingKey(), own.revision);
         own.phase = 'unknown';
@@ -580,6 +591,7 @@ export function createSources({ nodes, sources, refresh }) {
       }, `能力：${CAP_LABELS[name]}`)), box(form.enabled, '启用', value => { form.enabled = value; }, '启用')),
       field('额外请求头 headers（可选，JSON 对象；凭据请用 API Key）', area('headers', '额外请求头 headers', '{"x-team": "demo"}')),
       field('额外请求体 extraBody（可选，JSON 对象，作为请求体顶层默认值）', area('extraBody', '额外请求体 extraBody', '{"temperature": 0.2}')),
+      form.conflict ? h('p', { class: 'warn' }, form.conflict) : null,
       formNotice,
       phase === 'unknown' ? h('p', { class: 'warn small' }, '「取消」只放弃这张表单，不会撤回已发出的请求，原请求仍可能生效。') : null,
       phase === 'unknown' || phase === 'checking' ? h('div', { class: 'line' }, act(phase === 'checking' ? '核对中…' : '核对保存结果', verifySave, { disabled: phase === 'checking' })) : null,

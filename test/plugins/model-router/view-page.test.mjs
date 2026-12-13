@@ -1012,13 +1012,180 @@ for (const order of ['已完成', '旧先回', '新先回', '删除未决']) tes
   assert.equal(v.labelled('型号列表')[0].textContent, order === '已完成' ? '原型号' : '手填型号');
 });
 
-for (const mode of ['keep 500', 'set 400', '删除 409', '新建 500']) test(`同版凭据 · ${mode} 保留已有连接反馈`, async t => {
+const saveConflict = () => [409, { error: { message: '来源已被修改或删除，请刷新后重试' } }];
+const deleteConflict = () => [409, { error: { message: '来源 s1 已不是确认删除时的配置第 3 版（已被更新或重建），没有删除' } }];
+
+test('来源版本冲突 · 保存后旧表单不能按 ID 测试或回填，保留冲突提示与草稿', async t => {
+  const v = await savedTests(t, false, {
+    'POST /sources': saveConflict,
+    'POST /sources/test': () => connected('新版型号'),
+    'POST /sources/models': () => ({ ids: ['新版型号'] }),
+  });
+  await v.press('编辑这条来源');
+  await v.type(v.labelled('型号列表')[0], '手填型号');
+  const key = v.labelled('API Key')[0];
+  key.value = SECRET;
+  await v.type(key, SECRET);
+  await v.press('保存');
+  const { owner, path, body } = v.admin.last();
+  assert.deepEqual([owner, path, body.id, body.expectedRevision, body.apiKeyAction], ['owner-x', '/sources', 's1', 3, 'set']);
+  assert.equal(v.labelled('API Key')[0].value, '');
+  for (const label of ['测试当前配置', '拉取并回填型号']) {
+    assert.equal(v.buttons(label)[0].attrs.disabled, undefined);
+    await v.press(label);
+  }
+  assert.equal(v.admin.posts().length, 1);
+  assert.match(v.text(), /保存失败：来源已被修改或删除.*API Key 已清除/);
+  assert.match(v.text(), /重新打开编辑核对/);
+  assert.doesNotMatch(v.text(), /新版型号|已回填/);
+  assert.equal(v.labelled('型号列表')[0].textContent, '手填型号');
+  assert.equal(v.buttons('测试连接')[0].attrs.disabled, '');
+  await v.type(key, SECRET);
+  await v.press('测试当前配置');
+  await v.pick(v.labelled('鉴权方式')[0], 'none');
+  await v.press('拉取并回填型号');
+  assert.deepEqual(v.admin.posts().slice(1).map(c => [c.owner, c.path, c.body.source.baseUrl, c.body.source.authMode, 'apiKey' in c.body]), [
+    ['owner-x', '/sources/test', original.baseUrl, 'default', true],
+    ['owner-x', '/sources/models', original.baseUrl, 'none', false],
+  ]);
+});
+
+for (const pending of [false, true]) test(`来源版本冲突 · 条件删除使表单${pending ? '在途拉取' : '回填提示'}失效，保留草稿`, async t => {
+  const pull = deferred();
+  const v = await savedTests(t, true, {
+    'POST /sources/models': () => pull.promise,
+    'POST /sources/delete': deleteConflict,
+  });
+  await v.press('编辑');
+  await v.type(v.labelled('型号列表')[0], '手填型号');
+  await v.press('拉取并回填型号');
+  if (!pending) {
+    pull.resolve({ ids: ['已填型号'] }); await flush();
+    assert.match(v.text(), /已回填 1 个型号/);
+  }
+  await v.press('删除');
+  assert.equal(v.buttons('删除这条来源')[0].attrs.disabled, undefined);
+  await v.press('删除这条来源');
+  assert.match(v.text(), /没有删除.*已不是确认时的配置第 3 版/);
+  if (pending) { pull.resolve({ ids: ['迟到型号'] }); await flush(); }
+  assert.doesNotMatch(v.text(), /已回填|迟到型号|拉取中…/);
+  assert.equal(v.labelled('型号列表')[0].textContent, pending ? '手填型号' : '已填型号');
+  assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), [
+    ['owner-x', '/sources/models', { id: 's1' }],
+    ['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 3 } }],
+  ]);
+});
+
+for (const removing of [false, true]) {
+  const action = removing ? '条件删除' : '保存', path = removing ? '/sources/delete' : '/sources';
+  const conflict = removing ? deleteConflict : saveConflict;
+  const write = async v => {
+    if (removing) await v.press('删除');
+    await v.press(removing ? '删除这条来源' : '保存');
+    const { owner, body } = v.admin.last();
+    assert.deepEqual([owner, v.admin.last().path], ['owner-x', path]);
+    if (removing) assert.deepEqual(body, { target: { id: 's1', expectedRevision: 3 } });
+    else assert.deepEqual([body.id, body.expectedRevision, body.apiKeyAction], ['s1', 3, 'keep']);
+  };
+
+  for (const order of ['已完成', '冲突后才完成', '旧先回', '新先回']) test(`来源版本冲突 · ${action}后旧卡和未发布入口失效，${order}`, async t => {
+    const oldRead = deferred(), pull = deferred();
+    let list = { sources: [original] };
+    const v = await savedTests(t, true, {
+      'GET /sources': () => list,
+      ['POST ' + path]: conflict,
+      'POST /sources/models': () => pull.promise,
+    });
+    const snapshot = { ...original, lastError: '旧目录错误' };
+    await v.publish(snapshot);
+    if (!removing) await v.press('编辑');
+    const models = order === '新先回';
+    await v.press(models ? '拉取型号' : '测试连接');
+    assert.deepEqual(v.admin.last().body, { id: 's1' });
+    const finish = async () => {
+      if (models) pull.resolve({ ids: ['旧型号'] });
+      else v.requests[0].resolve(order === '旧先回' ? { ok: false, status: 401, latencyMs: 5, error: '旧错误' } : connected('旧型号'));
+      await flush();
+    };
+    if (order === '已完成') { await finish(); assert.match(v.row(), /旧目录错误.*旧型号/); }
+    list = oldRead.promise;
+    await v.press('重新读取');
+    assert.equal(v.admin.last().method, 'GET');
+    await write(v);
+    if (order === '冲突后才完成') await finish();
+    const blocked = () => {
+      assert.equal(v.buttons('测试连接')[0].attrs.disabled, '');
+      if (cards(v).length) assert.equal(v.buttons('拉取型号')[0].attrs.disabled, '');
+      assert.doesNotMatch(v.row(), /旧目录错误|旧型号|旧错误|测试中…|拉取中…/);
+    };
+    blocked();
+    await v.publish(null);
+    oldRead.resolve({ sources: [original] }); await flush();
+    blocked();
+    list = [503, { error: { message: '读取失败' } }];
+    await v.press('重新读取');
+    assert.match(v.row(), /最近一次读取失败/);
+    blocked();
+    await v.publish(snapshot);
+    blocked();
+    await v.publish(rebuilt);
+    assert.equal(v.buttons('测试连接')[0].attrs.disabled, undefined);
+    assert.deepEqual(v.admin.calls.filter(c => c.method === 'GET').map(c => c.owner), Array(removing ? 3 : 4).fill('owner-x'));
+    assert.equal(v.admin.posts().length, 2);
+    await v.press('测试连接');
+    if (order === '旧先回') {
+      await finish();
+      assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+    }
+    v.requests.at(-1).resolve(connected('新版型号')); await flush();
+    if (order === '新先回') await finish();
+    assert.match(v.row(), /连接成功.*新版型号/);
+    assert.doesNotMatch(v.row(), /旧型号|旧错误/);
+    assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path]), [
+      ['owner-x', models ? '/sources/models' : '/sources/test'], ['owner-x', path], ['owner-x', '/sources/test'],
+    ]);
+    v.tests(models ? 1 : 2);
+  });
+
+  test(`来源版本冲突 · ${action}回执迟到不影响新版、同机其他来源和他机同 ID`, async t => {
+    const slow = deferred();
+    const v = await savedTests(t, true, { ['POST ' + path]: () => slow.promise });
+    if (!removing) await v.press('编辑');
+    await write(v);
+    v.nodes[0].sources = [rebuilt, src(2), src(1, { ...rig, configRevision: 3, name: '另一台' })];
+    await v.press('刷新');
+    for (const name of ['新来源', '来源2', '另一台']) {
+      const button = inCard(v, cardOf(v, name), '测试连接')[0];
+      assert.equal(button.attrs.disabled, undefined);
+      await v.click(button);
+    }
+    v.requests[1].resolve(connected('同机型号'));
+    if (removing) v.requests[0].resolve(connected('新版型号'));
+    await flush();
+    slow.resolve(conflict()); await flush();
+    assert.match(v.text(), removing ? /没有删除/ : /保存失败/);
+    if (!removing) {
+      assert.match(cardOf(v, '新来源').textContent, /测试中…/);
+      v.requests[0].resolve(connected('新版型号'));
+    }
+    v.requests[2].resolve(connected('异机型号')); await flush();
+    assert.match(cardOf(v, '新来源').textContent, /新版型号/);
+    assert.match(cardOf(v, '来源2').textContent, /同机型号/);
+    assert.match(cardOf(v, '另一台').textContent, /异机型号/);
+    assert.deepEqual(v.admin.posts().slice(1).map(c => [c.owner, c.path, c.body]), [
+      ['owner-x', '/sources/test', { id: 's1' }], ['owner-x', '/sources/test', { id: 's2' }], ['owner-y', '/sources/test', { id: 's1' }],
+    ]);
+  });
+}
+
+for (const mode of ['keep 500', 'set 400', '删除 404', '新建 500']) test(`同版凭据 · ${mode} 保留已有连接反馈`, async t => {
   const v = await savedTests(t, true, {
     'POST /sources': () => [mode === 'set 400' ? 400 : 500, { error: { message: '保存失败' } }],
-    'POST /sources/delete': () => [409, { error: { message: '版本冲突' } }],
+    'POST /sources/delete': () => [404, { error: { message: '没有这条来源' } }],
   });
   await v.press('测试连接');
-  if (mode === '删除 409') {
+  if (mode === '删除 404') {
     await v.press('删除');
     await v.press('删除这条来源');
   } else {
