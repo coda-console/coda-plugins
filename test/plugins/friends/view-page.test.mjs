@@ -4267,11 +4267,23 @@ test('the friend detail is left by 关闭; a removal confirm has 取消 on the l
 });
 
 // ---- 定向复现：定位晚到、记录先于回执消失、资源行撤销在途 ----
-for (const newer of [false, true]) {
-  test(`a manual grant succeeds before the session lookup returns: ${newer ? 'a newer entry wins over the late lookup' : 'the located entry opens once after success'}`, async t => {
+for (const { scenario, newer, heading, resource, missing } of [
+  { scenario: 'the located entry opens once after success' },
+  { scenario: 'a newer entry wins over the late lookup', newer: true },
+  { scenario: 'a new grant keeps its draft', heading: '授予', resource: '新 Agent' },
+  { scenario: 'a scope edit keeps its draft', heading: '修改范围', resource: '书房的 Mac mini' },
+  { scenario: 'a rename keeps its draft', heading: '修改展示名', resource: 'Claude 主力' },
+  { scenario: 'a missing session cannot replace a rename', heading: '修改展示名', resource: 'Claude 主力', missing: true },
+]) {
+  test(`a manual grant succeeds before the session lookup returns: ${scenario}`, async t => {
     const slow = deferred(), gate = deferred();
     const directory = { 'coda/machine@1': [{ id: 'a', spec: { name: '书房 A' }, status: {} }] };
-    const { page, log } = await open(t, { machines: [B], directory, share: { 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise } });
+    const { page, log } = await open(t, { machines: [B], directory, share: {
+      'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise,
+      'grants.list': () => ({ grants: [execOut('g1', { target: { ...TARGETS[0], kind: GRANT_KIND, owner: 'b' }, restrict: { dirs: [{ path: '/old', access: 'rw' }] } })], idempotentRequests: true }),
+      'agents.list': () => ({ grants: [lentRow({ holder: 'b' })] }),
+      'agents.targets': () => [{ id: '00000000-0000-4000-8000-010000000008', title: '新 Agent', holder: 'b', machineName: 'B' }],
+    } });
     const status = { friends: [PERSON('n2')] };
     feed(log, 'b', status);
     await flush();
@@ -4298,19 +4310,47 @@ for (const newer of [false, true]) {
     await flush();
     if (newer) assert.ok(!form.hidden && form.textContent.includes('B 上的会话'));
     else assert.equal(form.hidden, true, 'success closed the manual form before the lookup returned');
-    slow.resolve([{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }]);
+    const field = heading === '修改范围' ? '第 1 行的路径' : '展示名';
+    const draft = heading === '修改范围' ? '/new' : '新草稿';
+    const checkDraft = () => {
+      assert.equal(form.hidden, false);
+      assert.equal(headingOf(page, form), heading);
+      const chips = page.all(n => cls(n) === 'chip-line', form).map(n => n.textContent);
+      assert.ok(chips[0].includes(identityTitle(FRIEND)), chips);
+      assert.ok(chips[1].includes(resource) && chips[1].includes('持有机 B'), chips);
+      assert.equal(inputIn(page, form, field).value, draft);
+    };
+    if (heading) {
+      const detail = scrims(page)[0];
+      if (heading === '授予') {
+        buttonIn(page, detail, '授予…').fire('click');
+        await flush();
+        pickIn(page, form, resource).fire('click');
+      } else await editFrom(page, detail, resource, `${heading}…`);
+      type(inputIn(page, form, field), draft);
+      checkDraft();
+    }
+    slow.resolve(missing ? [] : [{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }]);
     await flush();
-    assert.equal(form.hidden, false, 'the latest session entry is shown');
     const foot = footOf(page, form);
-    assert.ok(foot.textContent.includes(newer ? 'B 上的会话' : 'A 上的会话'), foot.textContent);
-    assert.ok(form.textContent.includes(newer ? '持有机 B' : '持有机 书房 A'), form.textContent);
-    assert.equal(buttonIn(page, foot, '授权只读').disabled, true);
+    if (heading) {
+      checkDraft();
+      feed(log, 'b', status);
+      await flush();
+      checkDraft();
+    } else {
+      assert.equal(form.hidden, false, 'the latest session entry is shown');
+      assert.ok(foot.textContent.includes(newer ? 'B 上的会话' : 'A 上的会话'), foot.textContent);
+      assert.ok(form.textContent.includes(newer ? '持有机 B' : '持有机 书房 A'), form.textContent);
+      assert.equal(buttonIn(page, foot, '授权只读').disabled, true);
+    }
     buttonIn(page, foot, '取消').fire('click');
     await flush();
     feed(log, 'b', status);
     await flush();
     assert.equal(form.hidden, true, 'redrawing does not reopen the entry');
-    assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.msg.target.id), ['rx-3']);
+    const writes = log.sent.filter(s => ['grants.grant', 'grants.restrict', 'agents.grant', 'agents.edit'].includes(s.msg.type));
+    assert.deepEqual(writes.map(({ machine, msg }) => [machine, msg.type, msg.target?.id]), [['b', 'grants.grant', 'rx-3']]);
     assert.deepEqual(log.calls, [], 'no session grant was submitted');
   });
 }

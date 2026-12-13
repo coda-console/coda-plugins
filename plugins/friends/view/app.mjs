@@ -777,8 +777,8 @@ function resourceRow(d, f, row) {
   const menu = write ? [write.pending.state === 'pending' ? { label: '查回', note: '凭原请求号只读查一次', run: () => { state.menu = null; writes.lookup(write.pending.requestId); } }
     : { label: '知道了', run: () => { state.menu = null; writes.dismiss(write.pending.requestId); draw(); } }]
     : [
-      ...(row.actions.includes('restrict') && EDITABLE.has(raw.status ?? 'available') ? [{ label: '修改范围…', run: e => { state.menu = null; shareForm.open({ mode: 'restrict', friend: f, row, trigger: e?.currentTarget }); draw(); } }] : []),
-      ...(row.actions.includes('edit') ? [{ label: '修改展示名…', run: e => { state.menu = null; shareForm.open({ mode: 'rename', friend: f, row, trigger: e?.currentTarget }); draw(); } }] : []),
+      ...(row.actions.includes('restrict') && EDITABLE.has(raw.status ?? 'available') ? [{ label: '修改范围…', run: e => { state.menu = null; openManualShare({ mode: 'restrict', friend: f, row, trigger: e?.currentTarget }); draw(); } }] : []),
+      ...(row.actions.includes('edit') ? [{ label: '修改展示名…', run: e => { state.menu = null; openManualShare({ mode: 'rename', friend: f, row, trigger: e?.currentTarget }); draw(); } }] : []),
       ...(row.actions.includes('open') ? [{ label: '打开只读会话', run: () => openSession(d, row) }] : []),
       ...(row.actions.includes('announce') ? [{ label: '补发发现通知', run: () => announceRow(d, f, row) }] : []),
       ...(row.actions.includes('details') ? [{ label: '详情', run: e => { state.menu = null; openExecDetail(f, row, e?.currentTarget); draw(); } }] : []),
@@ -1017,7 +1017,7 @@ function drawResources(d, f) {
     h('div', { class: 'segs filter', role: 'tablist', 'aria-label': '资源类型' }, FILTERS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: d.filter === id ? 'on' : '', 'aria-selected': String(d.filter === id), 'data-focus-id': `filter:${id}`,
       onclick: () => { d.filter = id; draw(); } }, label))),
     dir === 'out' ? h('div', { class: 'line' }, h('span', { class: 'spacer' }), h('button', { class: 'btn small', type: 'button', disabled: !canGrant, 'aria-label': '授予资源', 'data-focus-id': 'grant',
-      onclick: e => shareForm.open({ friend: f, type: d.filter === 'all' ? null : d.filter, trigger: e?.currentTarget }) }, '授予…')) : null,
+      onclick: e => openManualShare({ friend: f, type: d.filter === 'all' ? null : d.filter, trigger: e?.currentTarget }) }, '授予…')) : null,
     problems.length ? h('div', { class: 'note-box' }, problems.map(p => h('p', { class: 'g-sub error' }, `${machineName(p.holder ?? p.memberId)}：读不到${SOURCE_TEXT[p.source] ?? ''}：${p.message || p.code}；那台上的此刻显示不出来，不等于没有`))) : null,
     loading ? h('p', { class: 'empty' }, '正在读取…') : empty
       ? unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : 'TA 还没有授给你东西')) : block(mineRows),
@@ -1501,7 +1501,10 @@ const openPackets = (m, trigger) => packetForm.open(m, trigger);
 // 新入口到达或取消表单时推进代次，丢掉迟到的旧定位；写成功自动收起时保留仍在定位的入口。
 // 入口到时与定位回来时都核验：开着的弹层本次打开以来有过写在途（授予、接受邀请、发红包、领红包、移除……，含定位期间从开始到结案的整段写）就不预填，
 // 入口留着；那层还开着（在途、被拒回到原草稿、结果待确认、接受或领取的结果）就等人关了它再预填，只预填一次。
-let pendingShare = null, shareSeq = 0;
+let pendingShare = null, shareSeq = 0, manualShareSeq = 0;
+function openManualShare(options) {
+  if (shareForm.open(options)) manualShareSeq++;
+}
 const holdShare = () => layers.some(wrote);
 function requestSessionShare(args) {
   const target = args?.sessionShare;
@@ -1512,12 +1515,14 @@ function requestSessionShare(args) {
 }
 async function flushShare() {
   if (!pendingShare || !firstRead || holdShare()) return;
-  const share = pendingShare, seq = shareSeq;
+  const share = pendingShare, seq = shareSeq, manualSeq = manualShareSeq;
   pendingShare = null;
   const { member, target } = await sessions.locate(members, share, coda).catch(() => ({ member: null }));
   if (seq !== shareSeq) return;
   // 定位期间有弹层进了提交（表单、接受邀请……）：同样留着入口，不覆盖、不盖住在途的写。
   if (holdShare()) { pendingShare ??= share; return; }
+  // 没有写占用时，定位期间手动新开的表单优先，找不到会话也不拿选择器替换它。
+  if (manualSeq !== manualShareSeq) return;
   if (member && !memberById(member.id)) members.push(pageMember(member));
   const resource = member ? { key: `session:${member.id}:${target.id}`, type: 'session', id: target.id, name: target.title ?? target.id, sub: target.kind, holder: member.id, holderName: holderLabel(members, member.id, member.name),
     why: '', raw: { ...target, memberId: member.id } } : null;
