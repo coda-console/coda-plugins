@@ -364,3 +364,15 @@ test('a forced retry that cannot read the pending list keeps the earlier proposa
   assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'the failed force did not drop it');
   assert.equal(h.calls.length, 1);
 });
+
+test('initial replay computes recent threads in one batch and preserves the sidebar order', async t => {
+  let reads = 0;
+  const threads = Array.from({ length: 300 }, (_, i) => {
+    const entry = thread(String(i), 'p1');
+    Object.defineProperty(entry.spec, 'project', { get() { reads++; return 'p1'; } });
+    return entry;
+  });
+  const { state } = await started({ projects: [GOOD], threads, live: threads.map(row => row.id).reverse() }, t);
+  assert.deepEqual(state().threads.map(row => row.id), ['299', '298', '297', '296', '295']);
+  assert.ok(reads < threads.length * 10, 'bounded passes over threads, not a full scan per event');
+});

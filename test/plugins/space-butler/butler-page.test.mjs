@@ -7,7 +7,7 @@ import { test } from 'node:test';
 
 const STAND_INS = new Map([
   ['coda-view://lib/v1/gestures.js', 'export function listenGestures(handlers) { globalThis.butlerHost.gestures.push(handlers); }'],
-  ['coda-view://lib/v1/bridge.js', 'export class Bridge { constructor() { this.handlers = {}; globalThis.butlerHost.bridge = this; } on(type, fn) { this.handlers[type] = fn; } send(message) { globalThis.butlerHost.sent.push(message); } }'],
+  ['coda-view://lib/v1/bridge.js', 'export class Bridge { constructor() { this.handlers = {}; globalThis.butlerHost.bridge = this; } on(type, fn) { this.handlers[type] = fn; } send(message) { globalThis.butlerHost.sent.push(message); } post(message) { globalThis.butlerHost.sent.push(message); } }'],
 ]);
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -42,7 +42,7 @@ async function page(t) {
     butlerHost: log, window: { coda }, innerWidth: 400, innerHeight: 400, addEventListener() {},
     document: { hidden: false, visibilityState: 'visible', getElementById: id => elements.get(id) ?? elements.set(id, element('div')).get(id), createElement: tag => element(tag),
       addEventListener: (type, fn) => { (doc.listeners[type] ??= []).push(fn); } },
-    Image: class { set src(value) { this.path = value; } },
+    Image: class { decode() { return new Promise(() => {}); } removeAttribute() {} set src(value) { this.path = value; } },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     requestAnimationFrame: fn => log.frames.push(fn),
   };

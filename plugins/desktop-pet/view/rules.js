@@ -1,3 +1,6 @@
+import { pointerTracker as dragPointer, windowQueue } from './float.js';
+export { pointerTracker as dragPointer, isRect, LAYOUT_RETRY, RETRY_MAX } from './float.js';
+
 // What Coda 娘 does, frame by frame (60 a second), from nothing but the frame, what the user did and what Coda says (agents
 // at work, sessions that wait for the user): no clock, no page. view/pet.js draws her and hands her the user's input.
 // The desk is the part of her screen above the Dock: `{ x, y, width, height }` in the screens' points, y downward.
@@ -117,7 +120,7 @@ export function ticker() {
     },
     settle(pet, now) {
       if (at === null) return;
-      const due = Math.floor((now - at) / FRAME_MS);
+      const due = Math.max(0, Math.floor((now - at) / FRAME_MS));
       skip(pet, due); at += due * FRAME_MS;
     },
   };
@@ -170,97 +173,36 @@ export function deskOf(screens, at) {
   return all.find(v => inside(v, x, y)) ?? all.reduce((a, b) => (away(b, x, y) < away(a, x, y) ? b : a));
 }
 
-/** Whether the host's window rectangle is whole. */
-export const isRect = rect => Boolean(rect) && ['x', 'y', 'width', 'height'].every(k => Number.isFinite(rect[k]));
-
-// MARK: the window, one request at a time
-
-export const LAYOUT_RETRY = 250, RETRY_MAX = 30000;
-
-/**
- * Putting the window where she is and telling the host where the page takes clicks (`layout({ surfaces })`), as the page draws each frame (`show`).
- * One `place` is in flight at a time; while it is, only the newest target is kept and goes out when it answers (the host's answer is the window as it
- * really is: `actual`; an answer with no whole window is a refusal, and `actual` stays the last confirmed). A refused `place` or `layout` is tried
- * again after a backoff, `onLayoutRetry(delay)` waking the page that may be asleep by then, and the same surfaces are not sent again inside it. `absorb` takes the window's place as the host reports it (the `screens` event's `frame`).
- */
-export function geometryQueue({ place, layout, now: clock = () => performance.now(), onLayoutRetry = () => {} }) {
-  let target = null, key = '', sent = null, actual = null, flying = false, placeFailures = 0, placeRetryAt = 0;
-  let laid = null, failedKey = null, laidFailures = 0, retryAt = 0;
-  const backoff = failures => Math.min(RETRY_MAX, LAYOUT_RETRY * 2 ** (failures - 1));
-  const send = async () => {
-    flying = true;
-    while (target && key !== sent && clock() >= placeRetryAt) {
-      const rect = target, asked = key;
-      try {
-        const got = await place(rect);
-        if (!isRect(got)) throw new Error('place answered no window');
-        actual = { x: got.x, y: got.y, width: got.width, height: got.height };
-        sent = asked; placeFailures = 0;
-      } catch {
-        const delay = backoff(++placeFailures);
-        placeRetryAt = clock() + delay; onLayoutRetry(delay);
-        break;
-      }
-    }
-    flying = false;
-  };
+// Fixed-size pet and ball windows need no intermediate pose while the host resizes.
+export function geometryQueue(options) {
+  const queue = windowQueue(options);
+  let target = null;
   return {
-    /** The window as the host last confirmed it; before that, where it was asked to be. */
-    get actual() { return actual ?? target; },
-    get pending() { return flying || (target !== null && key !== sent && clock() >= placeRetryAt); },
-    /** How long till a refused request may go again (milliseconds; Infinity when none was refused). */
-    get retry() {
-      const layoutWait = laid === null && failedKey !== null ? Math.max(0, retryAt - clock()) : Infinity;
-      return Math.min(layoutWait, target !== null && key !== sent && placeRetryAt > clock() ? placeRetryAt - clock() : Infinity);
-    },
-    absorb(rect) {
-      if (!isRect(rect) || flying) return;
-      if (!actual || ['x', 'y', 'width', 'height'].some(k => actual[k] !== rect[k])) { actual = { x: rect.x, y: rect.y, width: rect.width, height: rect.height }; sent = null; }
-    },
+    get actual() { return queue.actual ?? target; },
+    get pending() { return queue.pending; },
+    get retry() { return queue.retry; },
+    absorb: queue.absorb,
     show(rect, surfaces) {
-      target = rect; key = JSON.stringify(rect);
-      const parts = JSON.stringify(surfaces);
-      if (parts !== laid && !(parts === failedKey && clock() < retryAt)) {
-        laid = parts;
-        layout({ surfaces }).then(() => { if (laid === parts) laidFailures = 0; if (parts === failedKey) failedKey = null; }, () => {
-          if (laid !== parts) return;
-          laid = null; failedKey = parts;
-          const delay = backoff(++laidFailures);
-          retryAt = clock() + delay; onLayoutRetry(delay);
-        });
-      }
-      if (!flying) send();
+      target = rect;
+      queue.target({ rect });
+      queue.apply(surfaces);
     },
-  };
-}
-
-// MARK: the user's hands on the screens
-
-const screenOf = p => Number.isFinite(p?.screenX) && Number.isFinite(p?.screenY) ? { x: p.screenX, y: p.screenY } : null;
-
-/**
- * Where the pointer is on the screens (the host's coordinates), whatever the window is doing: at the press, from the window's confirmed origin (which has not
- * moved yet) and the page's point; after that, from there and how far WebKit's screen coordinates went (the window follows her, its answers come late).
- * Without screen coordinates it is the window's origin and the page's point.
- */
-export function dragPointer() {
-  let host = null, screen = null;
-  return {
-    start(p, origin) { host = { x: origin.x + p.x, y: origin.y + p.y }; screen = screenOf(p); return host; },
-    move(p, origin) {
-      const s = screenOf(p);
-      return host && screen && s ? { x: host.x + s.x - screen.x, y: host.y + s.y - screen.y } : { x: origin.x + p.x, y: origin.y + p.y };
-    },
-    stop() { host = screen = null; },
   };
 }
 
 export const STILL_MS = 80;                      // a pointer that rested this long before she was let go throws nothing
 /** The speed she is let go with (points a frame): from the pointer's last moves `trail` (`[x, y, ms]`); none when it had stopped by `now`, or the gesture was cancelled. */
 export function releaseVelocity(trail, now, cancelled = false) {
-  const a = trail[0], b = trail[trail.length - 1];
+  const b = trail[trail.length - 1];
   if (cancelled || trail.length < 2 || now - b[2] > STILL_MS) return { x: 0, y: 0 };
-  const frames = Math.max(1, (b[2] - a[2]) / FRAME_MS);
+  // Keep only recent travel in the final direction. A reversal must not throw her back along the previous leg.
+  let a = b;
+  for (let i = trail.length - 2; i >= 0; i--) {
+    const p = trail[i];
+    if (b[2] - p[2] > STILL_MS || (a[0] - p[0]) * (b[0] - a[0]) + (a[1] - p[1]) * (b[1] - a[1]) < 0) break;
+    a = p;
+  }
+  const frames = Math.max(1, (now - a[2]) / FRAME_MS);
   return { x: (b[0] - a[0]) / frames, y: (b[1] - a[1]) / frames };
 }
 
@@ -270,13 +212,15 @@ export function releaseVelocity(trail, now, cancelled = false) {
  */
 export function createDrag({ pet, screens, origin, now = () => performance.now() }) {
   const tracker = dragPointer();
+  // The threshold move and press reach us together, but they need not have happened together.
+  const time = p => Number.isFinite(p?.event?.timeStamp) ? p.event.timeStamp : now();
   let hold = null, trail = [];
   return {
     get holding() { return hold !== null; },
     start(p) {
       const s = tracker.start(p, origin());
       hold = pet.ball ? { dy: s.y - pet.ballY } : grab(pet, s);
-      trail = [[s.x, s.y, now()]];
+      trail = [[s.x, s.y, time(p)]];
     },
     move(p) {
       if (!hold) return;
@@ -284,11 +228,14 @@ export function createDrag({ pet, screens, origin, now = () => performance.now()
       if (pet.ball) { const d = deskOf(screens(), pet); pet.ballY = s.y - hold.dy; pet.side = s.x > d.x + d.width / 2 ? 1 : -1; return; }
       const all = screens();
       carry(pet, hold, s, deskOf(all, { x: s.x - hold.dx, foot: s.y - hold.dy }), all);
-      trail.push([s.x, s.y, now()]); if (trail.length > 6) trail.shift();
+      const last = trail.at(-1);
+      if (last[0] === s.x && last[1] === s.y) return;
+      trail.push([s.x, s.y, time(p)]); if (trail.length > 6) trail.shift();
     },
     end(p) {
       if (!hold) return;
-      if (!pet.ball && pet.held) drop(pet, releaseVelocity(trail, now(), p?.cancelled));
+      if (!p?.cancelled && Number.isFinite(p?.x) && Number.isFinite(p?.y)) this.move(p);
+      if (!pet.ball && pet.held) drop(pet, releaseVelocity(trail, time(p), p?.cancelled));
       hold = null; trail = []; tracker.stop();
     },
   };
@@ -299,12 +246,13 @@ export function createDrag({ pet, screens, origin, now = () => performance.now()
 /**
  * After a frame, how long till the next one (milliseconds): 0 is the next animation frame, Infinity is until something wakes the page (the user, Coda's news,
  * the screens, a refused request's retry, the page shown again). `pending` is a `place` in flight, `retry` how long a refused request waits.
- * Moving, falling (also the fall pose on the ground, which the next step ends), squashed back to shape, happy, held, or placing is drawn all the time; standing still, it is the next change in what is drawn:
+ * Moving, falling (also the fall pose on the ground, which the next step ends), squashed back to shape, happy, or placing is drawn all the time; standing still, it is the next change in what is drawn:
  * her blink, the next picture of a pose (none under `reduced` motion), what she does next, falling asleep, tucking away.
  */
 export function frameDelay(pet, world, desk, { hidden = false, reduced = false, pending = false, retry = Infinity } = {}) {
   if (hidden) return Infinity;
-  if (pending || pet.held) return 0;
+  if (pending) return 0;
+  if (pet.held) return reduced ? retry : Math.min(retry, (PERIOD.held - (pet.tick - pet.since) % PERIOD.held) * FRAME_MS);
   if (pet.ball) return retry;
   if (pet.foot < ground(desk) - 0.5 || pet.vy < 0 || pet.squash > 0 || pet.happy > 0 || pet.state === 'walk' || pet.state === 'fall') return 0;
   let ahead = Infinity;

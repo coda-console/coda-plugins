@@ -1,10 +1,11 @@
 // 空间管家的浮窗：平时只有角色与一个极小的待签红点。轻点在 Mac 上开头顶的输入框、在 iPhone 上直达原生草稿页；长按或右键是菜单；
 // 拖到左右边缘就贴边探头。几何、姿态与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject）。
 // 点击只落在角色与头顶那块上（`layout({ surfaces })`），别处穿过去。
+import { spriteView, greet, frameLoop, dragGestures } from './float.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
 import { listNodes } from './list.js';
-import { SIZE, badgeAt, spriteState, spriteLoader, firstPaint, configArrived, startup, tuck, untuck, panelWidth, prepareFlow, rereadsScreens,
+import { SIZE, badgeAt, spriteState, spriteFrame, placeholder, firstPaint, configArrived, startup, tuck, untuck, panelWidth, prepareFlow, rereadsScreens,
   tapAction, draftTarget, isSubmit, canRestore, isRestore, inputFocus, badgeOf, geometryQueue, paint, createDrag, poseTarget, poseSettled, frameDelay, FRAME_MS, isRect } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
@@ -13,19 +14,18 @@ const WAVE = 90, MAX_TEXT = 132;                  // 轻点后挥手的帧数；
 const bridge = new Bridge();
 const boot = startup({ phone });                  // 屏幕列表、角色与启动期间的决定都在 rules.js 的 startup；这里只照它的结果做
 
-// 帧图（view/sprites/<角色>/…）：显示什么、加载失败怎么退、何时重试都在 rules.js 的 spriteLoader；这里只接图片元素与时钟。
-const sprite = $('sprite');
-const sprites = spriteLoader({
-  load: path => new Promise((resolve, reject) => { const img = new Image(); img.onload = resolve; img.onerror = () => reject(new Error(path)); img.src = path; }),
-  show: src => sprite.setAttribute('src', src),
-  now: () => performance.now(),
-  settled: () => { if (boot.booting) paintFirst(); wake(); },                          // 启动期间没有帧循环：预载一落定就把图换上去；之后唤醒帧循环换图
+const wake = frameLoop(run);
+const sprites = spriteView($('sprite'), {
+  fallback: placeholder,
+  standby: (who, path, failed) => {
+    const idle = spriteFrame(who, 'idle');
+    return failed && path === idle ? spriteFrame(who, 'wave') : idle;
+  },
+  settled() { if (boot.booting) paintFirst(); else wake(); },
 });
-sprite.addEventListener('load', () => sprites.shown(sprite.getAttribute('src')));
-sprite.addEventListener('error', () => { sprites.error(sprite.getAttribute('src')); wake(); });
 
 let world = { agent: null, character: null, project: null, pendingCount: null, threads: [], working: false };
-let tick = 0, waveUntil = 0, started = false, raf = 0, timer = 0, tickAt = null;   // 帧循环：开了没有、排着的 rAF 与 setTimeout、上次推进 tick 的时刻
+let tick = 0, waveUntil = 0, tickAt = null;   // 按实际经过的时间推进，保留未满一帧的余量
 let pose = null, schedule = null, depth, origin = null, lastFrame = null;  // 姿态、小动作的时间表、探头深度与窗口原点：每帧交给 rules.js 的 paint，再拿回下一帧的
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const ui = { panel: null, text: '', busy: false, prepared: null, force: false, settingsOpen: false };
@@ -33,8 +33,11 @@ let natural = 0, measure = true, listKey = '', lastSubmitted = '';
 
 const desk = () => boot.desk;
 // 启动期间的那一张（配置到之前是占位）；按实际视口摆，宿主保留着半藏的窄窗口也露出角色的一截。
+let firstRetry;
 function paintFirst() {
+  clearTimeout(firstRetry);
   const at = firstPaint({ sprites, character: world.character, view: { width: innerWidth, height: innerHeight } });
+  if (sprites.retry < Infinity) firstRetry = setTimeout(paintFirst, sprites.retry);
   $('butler').style.transform = `translate(${at.x}px, ${at.y}px)`;
 }
 // 宿主窗口此刻的矩形：`place({})` 不改任何字段，只回传现在的窗口。第一次放置的屏与拖动时的指针原点都靠它；读不到就是 null。
@@ -98,8 +101,9 @@ const close = () => { if (ui.panel && !locked()) { ui.panel = null; renderPanel(
 // MARK: 画与提交
 
 const queue = geometryQueue({ place: rect => coda.place(rect), layout: layout => coda.layout(layout), view: () => ({ width: innerWidth, height: innerHeight }),
-  onLayoutRetry: delay => setTimeout(wake, delay) });                   // 命中区域或 place 被拒绝时页面可能已睡着：按退避时间单次唤醒
+  onPlaced: () => { if (awaitingPlacement) wake(); }, onLayoutRetry: delay => setTimeout(wake, delay) });                   // 命中区域或 place 被拒绝时页面可能已睡着：按退避时间单次唤醒
 
+let awaitingPlacement = false, rendered = null;
 function draw() {
   const butler = boot.butler, d = desk(), panel = ui.panel && !butler.tucked ? ui.panel : null;
   if (!panel && ui.panel) close();
@@ -115,6 +119,16 @@ function draw() {
     motion: { pose, schedule, depth, origin, now, dt, reduced: calm.matches, holding: drag.holding, random: Math.random } });
   const { at } = drawn;
   ({ pose, schedule, depth, origin } = drawn);
+  awaitingPlacement = !at.posed || Boolean(panel && !at.bubble) || Boolean(butler.tucked);
+  // 拖动中窗口平移，窗口内的角色、红点和命中区通常不动。换图由 paint 独立处理。
+  const last = rendered;
+  if (drag.holding && !panel && at.posed && !at.tucked && last && last.count === world.pendingCount &&
+      at.pose.x === last.x && at.pose.y === last.y && at.pose.a === last.a && at.pose.m === last.m &&
+      at.size.width === last.width && at.size.height === last.height) {
+    queue.applied(at);
+    return;
+  }
+  rendered = drag.holding && !panel && at.posed && !at.tucked ? { ...at.pose, ...at.size, count: world.pendingCount } : null;
   const me = $('butler'), badgeStyle = $('badge').style, badge = badgeOf(world.pendingCount);
   me.style.visibility = at.shown ? '' : 'hidden';                                          // 窗口还在挪、画不了探头时先藏着
   if (at.shown) {                                                                          // 只套用 transform：绕脚底转、先镜像
@@ -122,7 +136,10 @@ function draw() {
     const spot = badgeAt(at);                                                              // 红点：探头时在露出的头旁，站着时在右上角
     badgeStyle.left = `${spot.x}px`; badgeStyle.top = `${spot.y}px`; badgeStyle.transform = spot.end ? 'translateX(-100%)' : '';
   }
-  $('badge').hidden = !badge.show || !at.shown; $('badge').textContent = badge.text; $('badge').classList.toggle('unknown', badge.unknown);
+  const badgeNode = $('badge'), hidden = !badge.show || !at.shown;
+  if (badgeNode.hidden !== hidden) badgeNode.hidden = hidden;
+  if (badgeNode.textContent !== badge.text) badgeNode.textContent = badge.text;
+  badgeNode.classList.toggle('unknown', badge.unknown);
   const style = $('panel').style;                                          // 头顶那块与尖角只按呈现的那份画（at），与命中区域同源
   style.visibility = $('caret').style.visibility = at.bubble ? '' : 'hidden';     // 视口还放不下就先藏起来，生效后再出现
   if (at.bubble) {
@@ -215,6 +232,7 @@ $('list').addEventListener('click', event => {
 // MARK: start
 
 bridge.on('state', message => {
+  greeted();
   const before = world.character;
   world = { agent: message.agent ?? null, character: message.character ?? 'pina', project: message.project ?? null, pendingCount: message.pendingCount ?? null,
     threads: message.threads ?? [], working: Boolean(message.working) };
@@ -235,45 +253,41 @@ setInterval(() => { if (!document.hidden) readScreens(); }, subscribed ? 30000 :
 for (const name of ['focus', 'pageshow', 'visibilitychange']) {
   addEventListener(name, () => { if (rereadsScreens(name, document.visibilityState)) readScreens(); wake(); });
 }
-for (const name of ['pointerdown', 'pointermove', 'keydown']) addEventListener(name, () => { if (name !== 'pointermove') queue.nudge(); wake(); }, true);   // 用户一动就唤醒重画；按下或按键时被拒绝的 place 不等退避
+for (const name of ['pointerdown', 'keydown']) addEventListener(name, () => { queue.nudge(); wake(); }, true);   // 用户一动就唤醒重画；按下或按键时被拒绝的 place 不等退避
 addEventListener('resize', () => wake());
 calm.addEventListener?.('change', () => wake());
 // 手势与帧循环：启动（第一次拿到非空屏幕列表）时才有。启动前按下的那一次还没有监听，不会到启动后才松手触发轻点或长按。
 function start() {
   listenGestures(boot.gestures({
     tap, two: menu, long: menu,
-    drag: {
+    drag: dragGestures({
       start(p) { if (fromPanel) return; close(); drag.start(p); wake(); },
-      move(p) { drag.move(p); wake(); },
+      move(p) { drag.move(p); wake.motion(); },
       end(p) { drag.end(p); if (locked()) untuck(boot.butler, desk()); wake(); },   // 准备在途：松手（含取消）落在边缘也不贴边藏起面板，开始提交之前按下的拖动也一样
-    },
+    }),
   }), { longMs: 450 });
-  started = true;
+  clearTimeout(firstRetry);
   wake();
 }
 
 // 帧循环：画完一帧按 rules.js 的 frameDelay 决定下一次——连续动画用 rAF，只有慢变化用一次 setTimeout，静止、收起已稳态、页面隐藏就睡着，等 wake() 叫醒。
-function sync(min = 0) {                                                                    // tick 按时间走（60 个一秒），睡过的时间也算上，挥手与换图的节奏不变
+function sync() {
   const at = performance.now();
-  tick += Math.max(min, tickAt === null ? 0 : Math.floor((at - tickAt) / FRAME_MS));
-  tickAt = at;
-}
-function wake() {
-  if (!started || raf) return;
-  clearTimeout(timer); timer = 0;
-  raf = requestAnimationFrame(run);
+  tickAt ??= at;
+  const elapsed = Math.floor((at - tickAt) / FRAME_MS);
+  tick += elapsed;
+  tickAt += elapsed * FRAME_MS;
 }
 function run() {
-  raf = 0; timer = 0;
-  sync(1); draw();
+  if (boot.booting) return Infinity;
+  sync(); draw();
   const butler = boot.butler, d = desk(), target = poseTarget(butler, d, { now: performance.now(), depth, schedule, reduced: calm.matches, mirror: pose.m });
-  const wait = frameDelay({ hidden: document.hidden, holding: drag.holding, waving: tick < waveUntil, pending: queue.pending, settled: poseSettled(pose, target, Boolean(butler.tucked)),
-    reduced: calm.matches, tucked: Boolean(butler.tucked), state: spriteState({ waiting: world.threads.some(t => t.needsAction), working: world.working }), tick, schedule, now: performance.now(), retry: Math.min(sprites.retry, queue.retry) });
-  if (raf) return;                                                                           // 画的过程中已经被唤醒、排好了下一帧
-  if (wait === 0) raf = requestAnimationFrame(run); else if (wait < Infinity) timer = setTimeout(() => { timer = 0; wake(); }, wait);
+  const wait = frameDelay({ hidden: document.hidden, settled: poseSettled(pose, target, Boolean(butler.tucked)),
+    reduced: calm.matches, tucked: Boolean(butler.tucked), state: spriteState({ waving: tick < waveUntil, waiting: world.threads.some(t => t.needsAction), working: world.working }), tick, schedule, now: performance.now(), retry: Math.min(sprites.retry, queue.retry) });
+  return tick < waveUntil ? Math.min(wait, (waveUntil - tick) * FRAME_MS) : wait;
 }
 
 // hello 先发，不等屏幕列表；首帧也不等屏幕列表与第一轮 rAF，先摆一张有效的静态图。屏幕列表失败或迟迟不回就一直停在首帧，等轮询或唤醒重读。
-bridge.send({ type: 'hello' });
+const greeted = greet(bridge);
 paintFirst();
 readScreens();
