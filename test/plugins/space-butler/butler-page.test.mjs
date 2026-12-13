@@ -285,7 +285,7 @@ test('每轮只认回显自己 request 的回复：超时后核对并重试准�
 
 // 拖到最左边再松手：平时会贴边探头（之后轻点是探出来，不开面板）；在途时不贴边（之后轻点照常关掉面板）。
 const at = (x, y) => ({ x, y, screenX: x, screenY: y });
-const toEdge = (hands, end = {}) => { hands.drag.move(at(-3000, 300)); hands.drag.end({ ...at(-3000, 300), ...end }); };
+const toEdge = async (hands, end = {}) => { hands.drag.move(at(-3000, 300)); hands.drag.end({ ...at(-3000, 300), ...end }); await flush(); };   // 松手经窗口队列异步收尾
 
 test('在途时拖到屏幕边缘不贴边藏起面板：提交前按下、提交后松手或取消的拖动都一样；结案后拖动照常贴边', async t => {
   const p = await page(t);
@@ -295,7 +295,7 @@ test('在途时拖到屏幕边缘不贴边藏起面板：提交前按下、提�
   p.hands().tap();
   p.click('准备管家目录');
   await flush();
-  toEdge(p.hands());                                                         // 提交之后才松手
+  await toEdge(p.hands());                                                   // 提交之后才松手
   assert.deepEqual(p.shown(), ['[正在准备…·禁用]']);
   p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
   p.hands().tap();
@@ -304,12 +304,12 @@ test('在途时拖到屏幕边缘不贴边藏起面板：提交前按下、提�
   p.click('准备管家目录');
   await flush();
   p.hands().drag.start(at(300, 300));
-  toEdge(p.hands(), { cancelled: true });                                    // 拖动被取消
+  await toEdge(p.hands(), { cancelled: true });                              // 拖动被取消
   p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
   p.hands().tap();
   assert.equal(p.shown(), null, 'a cancelled drag does not tuck either');
   p.hands().drag.start(at(300, 300));                                        // 结案之后
-  toEdge(p.hands());
+  await toEdge(p.hands());
   p.hands().tap();
   assert.equal(p.shown(), null, 'tucked as usual: the tap brings her out instead of opening the panel');
   p.hands().tap();
