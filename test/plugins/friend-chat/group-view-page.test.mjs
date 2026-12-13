@@ -1160,6 +1160,99 @@ const accept = '同意加入（签 join）', decline = '拒绝';
 const joined = () => snapshot({ pendingInvites: [], groups: [{ ...snapshot().groups[0], group: INVITED, title: '新朋友群' }] });
 const inviteRow = page => page.button(accept).parentNode.parentNode;
 
+const refusal = '没有这个群的待处理邀请';
+const [bobInvite] = snapshot().pendingInvites;
+const carolInvite = { ...bobInvite, inviter: { author: CAROL, name: 'Carol', machine: key('f3') } };
+const signedInvite = { ...bobInvite, admitHash: '1'.repeat(64) };
+function checkSingleAnswer(log) {
+  assert.deepEqual(log.sent.filter(one => one.msg.type !== 'groupSnapshot'), [
+    { machine: 'a', msg: { type: 'groupAcceptInvite', rid: 'g2', payload: { expectedRoot: ME, group: INVITED } } },
+  ]);
+}
+
+for (const [label, original, next, keep] of [
+  ['直接换成 Carol', bobInvite, carolInvite, false],
+  ['先消失再换成 Carol', bobInvite, null, false],
+  ['原邀请复读', signedInvite, { ...signedInvite }, true],
+  ['同人同机重新签发', signedInvite, { ...signedInvite, admitHash: '2'.repeat(64) }, false],
+  ['旧快照仅改名', bobInvite, { ...bobInvite, title: '新标题', inviter: { ...bobInvite.inviter, name: '新名字' } }, true],
+  ['旧快照仅换公钥', bobInvite, { ...bobInvite, inviter: { ...bobInvite.inviter, author: CAROL } }, false],
+  ['旧快照仅换机器', bobInvite, { ...bobInvite, inviter: { ...bobInvite.inviter, machine: key('f3') } }, false],
+]) {
+  test(`群邀请：明确拒绝后${label}，只在原邀请保留原因`, async t => {
+    let read = snapshot({ pendingInvites: [original] });
+    const { page, log } = await open(t, { answer: {
+      groupSnapshot: () => read,
+      groupAcceptInvite: () => { throw Object.assign(new Error(refusal), { effects: 'none' }); },
+    } });
+    read = snapshot({ pendingInvites: next ? [next] : [] });
+    await click(page, accept);
+    if (!next) {
+      assert.equal(page.button(accept), undefined);
+      read = snapshot({ pendingInvites: [carolInvite] });
+      await click(page, '刷新');
+    }
+    const check = () => {
+      assert.ok(inviteRow(page).textContent.includes(`邀请人：${read.pendingInvites[0].inviter.name}`));
+      assert.equal(inviteRow(page).textContent.includes(refusal), keep);
+      assert.ok(!disabled(page.button(accept)) && !disabled(page.button(decline)));
+    };
+    check();
+    await click(page, '刷新');
+    check();
+    checkSingleAnswer(log);
+  });
+}
+
+for (const [when, before, reject] of [
+  ['换人后迟到拒绝', false, true],
+  ['换人前结束等待', true, false],
+  ['换人后结束等待', false, false],
+]) {
+  test(`群邀请：Bob 超时，${when}，Carol 不继承结案提示`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const late = deferred(), next = snapshot({ pendingInvites: [{ ...carolInvite, admitHash: '3'.repeat(64) }] });
+    let read = snapshot({ pendingInvites: [signedInvite] });
+    const { page, log } = await open(t, { answer: {
+      groupSnapshot: () => read, groupAcceptInvite: () => late.promise,
+    } });
+    await click(page, accept);
+    if (!before) read = next;
+    await timeout(t);
+    assert.match(inviteRow(page).textContent, read === next ? /邀请人：Carol/ : /邀请人：Bob/);
+    assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+    if (reject) {
+      const fresh = deferred();
+      read = fresh.promise;
+      late.reject(Object.assign(new Error(refusal), { effects: 'none' }));
+      await flush();
+      assert.ok(!inviteRow(page).textContent.includes(refusal));
+      assert.ok(!disabled(page.button(accept)) && !disabled(page.button(decline)));
+      fresh.resolve(next);
+      read = next;
+      await flush();
+    } else {
+      const count = log.sent.length;
+      await click(page, '结束等待');
+      assert.equal(log.sent.length, count);
+      if (before) {
+        assert.match(inviteRow(page).textContent, /已结束等待/);
+        read = next;
+        await click(page, '刷新');
+      }
+    }
+    const check = () => {
+      assert.match(inviteRow(page).textContent, /邀请人：Carol/);
+      assert.doesNotMatch(page.text(), /没有这个群的待处理邀请|结束等待|结果待确认/);
+      assert.ok(!disabled(page.button(accept)) && !disabled(page.button(decline)));
+    };
+    check();
+    await click(page, '刷新');
+    check();
+    checkSingleAnswer(log);
+  });
+}
+
 for (const same of [false, true]) {
   test(`群邀请：跨机迟到拒绝后切回，同群${same ? '投影完全相同' : '改由 Carol 邀请'}不沿用旧结果`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });

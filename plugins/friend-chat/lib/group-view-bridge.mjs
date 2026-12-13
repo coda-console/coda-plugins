@@ -86,7 +86,7 @@ export function createGroupViewBridge(coda, groups) {
           incoming: (add?.pending ?? []).map(one => ({ requestId: one.requestId, requester: one.requester, name: titles.get(one.requester), expires: one.expires, receivedAt: one.receivedAt })),
         };
       }),
-      pendingInvites: [...invites.values()].map(one => ({ group: one.group, title: one.title,
+      pendingInvites: [...invites.values()].map(one => ({ group: one.group, title: one.title, admitHash: one.admitHash,
         inviter: { author: one.from.author, name: titles.get(one.from.author), machine: one.from.machine } })),
       friends: friends.map(one => ({ ...one, name: titles.get(one.author) })),
       blocked: blocked.map(one => ({ author: one.author, since: one.since, name: titles.get(one.author) })),

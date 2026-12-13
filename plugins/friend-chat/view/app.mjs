@@ -111,14 +111,14 @@ async function act(type, input, done) {
 }
 // 行级写（进行中全页按钮停用、不能切机器）。回复一到、解锁之前就按发起机器结案（done 收
 // 'ok' | 'rejected' | 'closed'，'closed' 另带核对那次读里看到的群名，只动发起那台、提交时那一版的草稿），之后另起一次刷新，不等它。
-async function write(op, row, type, input, { ok, done = () => {}, target }) {
+async function write(op, row, type, input, { ok, done = () => {}, target, invite }) {
   const machine = current, who = scope(), slot = slotOf(who, op, row);
   if (ui.busy || pending.has(slot)) return;
   // 先给这行留出顶部提示。后续操作会替换或清掉它，晚到的回执就只在原行显示。
   Object.assign(ui, { busy: true, writing: slot, notice: { slot } });
   ui.notes.delete(slot);
   draw();
-  const job = { slot, who, machine, op, row, input, ok, done, target, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
+  const job = { slot, who, machine, op, row, input, ok, done, target, invite, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
   if (op === 'block') job.block = { machine, author: row };
   try {
     const message = op === 'block' ? input : { payload: { expectedRoot: job.root, ...input } };
@@ -161,7 +161,7 @@ function finish(job, error) {
     // 旧持有机会按旧格式校验顶层字段。保留拒绝原因，绝不降级重投。
     const incompatible = job.op !== 'block' && error.code === 'invalid_input' && ['群 ID 不合法', '群名不能为空'].includes(error.message);
     const text = incompatible ? `${error.message}。请升级目标机器的好友对话插件，刷新后重新核对身份。` : error.message;
-    ui.notes.set(job.slot, { kind: 'error', text, target: job.target });
+    ui.notes.set(job.slot, { kind: 'error', text, target: job.target, invite: job.invite });
     job.done('rejected');
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
@@ -240,7 +240,7 @@ function closeWait(job) {
   replies.delete(job.rid);
   if (job.op === 'respond' && ui.notice?.slot === job.slot) ui.notice = null;
   const text = job.op === 'respond' ? '已结束等待（没有写任何东西），上次操作的结果仍无法确认。请核对当前邀请后再决定是否处理。' : CLOSED;
-  ui.notes.set(job.slot, { kind: 'error', text, target: job.target });
+  ui.notes.set(job.slot, { kind: 'error', text, target: job.target, invite: job.invite });
   job.done('closed', job.seen);
   draw();
 }
@@ -459,6 +459,11 @@ const when = ms => (Number.isFinite(ms) ? new Date(ms).toLocaleString('zh-CN', {
 const button = (label, onclick, { kind = '', disabled = false, aria } = {}) =>
   h('button', { class: `btn small ${kind}`.trim(), type: 'button', disabled, 'aria-label': aria, onclick }, label);
 const OPS = { respond: '处理群邀请', create: '新建群聊', rename: '改群名', invite: '邀请入群', block: '按公钥拉黑', leave: '退群' };
+// 只有结案提示跟随原邀请。旧快照没有签发标识时，只能按邀请人和机器区分。
+function sameInvite(a, b) {
+  if (a.admitHash && b.admitHash) return a.admitHash === b.admitHash;
+  return a.inviter.author === b.inviter.author && a.inviter.machine === b.inviter.machine;
+}
 // 这一项在原处的说明：未决时是待确认、现状与「结束等待」（有同机同身份的新现状才可点），否则是上次的结果或错误。
 function noteOf(op, row, chosen) {
   const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
@@ -475,6 +480,11 @@ function noteOf(op, row, chosen) {
       h('div', { class: 'line' }, button('结束等待', event => {
         if (event.currentTarget.isConnected) closeWait(job);
       }, { kind: 'quiet', aria: `结束等待：${OPS[op]}${op === 'block' ? ` ${shortAuthor(row)}` : ''}`, disabled: !job.observed })));
+  }
+  // 结案时行上可能已经换了邀请，不能等下一次读取才清理。
+  if (note?.invite && !sameInvite(note.invite, chosen)) {
+    ui.notes.delete(slot);
+    return null;
   }
   // 原对象已不可选时仍提示上次结果，改选其他直连好友后隐藏，选回时恢复。
   if (note?.target && chosen && (friendKey(note.target) !== friendKey(chosen) || note.target.scope !== chosen.scope)) return null;
@@ -502,8 +512,8 @@ function status(data) {
 
 function invites(data) {
   if (!data.pendingInvites.length) return null;
-  const respond = (group, type, ok) => event => {
-    if (event.currentTarget.isConnected) write('respond', group, type, { group }, { ok });
+  const respond = (invite, type, ok) => event => {
+    if (event.currentTarget.isConnected) write('respond', invite.group, type, { group: invite.group }, { ok, invite });
   };
   return h('section', {},
     h('h2', { class: 'sec' }, '待处理的群邀请', h('span', { class: 'count' }, String(data.pendingInvites.length))),
@@ -512,9 +522,9 @@ function invites(data) {
       h('div', { class: 'hint' }, `邀请人：${one.inviter.name || shortAuthor(one.inviter.author)} · 机器 …${tail(one.inviter.machine)}`),
       h('p', { class: 'hint' }, HISTORY_HINT),
       h('div', { class: 'line' },
-        button('同意加入（签 join）', respond(one.group, 'groupAcceptInvite', '已加入群聊'), { disabled: locked('respond', one.group) || !data.certActive }),
-        button('拒绝', respond(one.group, 'groupDeclineInvite', '已拒绝邀请'), { kind: 'quiet', disabled: locked('respond', one.group) })),
-      noteOf('respond', one.group)))));
+        button('同意加入（签 join）', respond(one, 'groupAcceptInvite', '已加入群聊'), { disabled: locked('respond', one.group) || !data.certActive }),
+        button('拒绝', respond(one, 'groupDeclineInvite', '已拒绝邀请'), { kind: 'quiet', disabled: locked('respond', one.group) })),
+      noteOf('respond', one.group, one)))));
 }
 
 const LINK = { ready: '直连可达', pending: '查名片中', no_card: '待同步名片', none: '非直连' };

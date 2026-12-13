@@ -54,11 +54,13 @@ test('groupSnapshot：身份与证书、群与成员（自己、直连好友、�
 test('待处理邀请：受邀方的快照列出群名与邀请人，同意后成为成员、邀请消失；拒绝后也消失', async t => {
   const { a, c, group, view } = await trio(t);
   const second = (await a.engine.createGroup({ title: '另一个群' })).group;
-  await a.engine.inviteFriend(group, a.friend(c));
-  await a.engine.inviteFriend(second, a.friend(c));
+  const firstInvite = await a.engine.inviteFriend(group, a.friend(c));
+  const secondInvite = await a.engine.inviteFriend(second, a.friend(c));
   await until(async () => (await view.c.groupSnapshot()).pendingInvites.length === 2, 'C 收到两条邀请');
   const { pendingInvites, groups } = await view.c.groupSnapshot();
   assert.deepEqual(groups, []);
+  assert.deepEqual(pendingInvites.map(one => [one.group, one.admitHash]).toSorted(),
+    [[group, firstInvite.admitHash], [second, secondInvite.admitHash]].toSorted());
   assert.deepEqual(pendingInvites.map(one => [one.group, one.title, one.inviter]).toSorted(), [
     [group, '小组', { author: a.root, name: titleOf(a.root), machine: a.machine }],
     [second, '另一个群', { author: a.root, name: titleOf(a.root), machine: a.machine }]].toSorted());
