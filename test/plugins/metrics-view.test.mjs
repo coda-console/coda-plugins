@@ -1087,6 +1087,62 @@ test('结果不明后来源消失再恢复：拒绝提示在列表外与回到�
   assert.deepEqual(log.calls.map(c => [c.input, c.options]), Array(3).fill([{ sourceId: 's-b', beforeAt: NOW - DAY }, { machine: 'm-1' }]));
 });
 
+test('列表外重试清理成功后刷新失败：报告保留到来源恢复，只在原机对应卡片显示一次', async t => {
+  const refresh = deferred();
+  const receipt = { ...PURGED, sourceId: 's-b', beforeAt: NOW - DAY, effectiveBeforeAt: NOW - DAY, previewSynced: false, previewError: '同步超时' };
+  const answers = [() => { throw new Error('超时'); }, () => receipt];
+  const { page, log, coda } = await open(t, {
+    storages: [storageOf(), ONLY_A(), refresh.promise, ONLY_A(), storageOf()],
+    handlers: { 'purge-source': () => answers.shift()() },
+  });
+  buttonIn(page, cardOf(page, 'Router'), '清理 24 小时前').click();
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), ORPHAN);
+  assert.equal(log.calls.length, 1);
+  mock.timers.setTime(NOW + 2 * DAY);
+  page.button('确认清理').click();
+  await flush();
+  const pending = page.text();
+  refresh.reject(new Error('读超时'));
+  await flush();
+
+  const outside = /Studio 上「Router」（s-b）.*请求截止 2026-06-09 12:00:00/;
+  const checkReport = text => {
+    for (const message of ['本次清理 7 个点（原始 7 · 1 分钟 0 · 15 分钟 0）', '此前一次清理结果不明（超时）', '历史改动已生效，但预览与发现记录尚未刷新（同步超时）']) {
+      assert.equal(text.split(message).length - 1, 1, message);
+    }
+    assert.match(text, /只统计本次重试.*删除量无法确认，未计入.*取自本次回执/);
+    assert.doesNotMatch(text, /将清除|确认清理|没有清理|已清理/);
+  };
+  assert.match(page.text(), /刷新失败：读超时/);
+  checkReport(page.text());
+  assert.match(page.text(), outside);
+  assert.match(pending, /读取中…/);
+  assert.doesNotMatch(pending, /刷新失败/);
+  checkReport(pending);
+  assert.match(pending, outside);
+  assert.doesNotMatch(cardOf(page, 'Mac mini').textContent, /本次清理/);
+
+  page.button('刷新').click();
+  await flush();
+  assert.doesNotMatch(page.text(), /刷新失败/);
+  checkReport(page.text());
+  assert.match(page.text(), outside);
+  page.button('刷新').click();
+  await flush();
+  checkReport(page.text());
+  checkReport(cardOf(page, 'Router').textContent);
+  assert.doesNotMatch(page.text(), outside);
+
+  coda.machine = OTHER;
+  await log.listeners.context[0]({});
+  assert.ok(cardOf(page, 'Router'));
+  assert.doesNotMatch(page.text(), /本次清理|此前一次清理|同步超时/);
+  assert.deepEqual(log.calls, Array(2).fill({ target: { kind: SERIES, id: 'local' }, operation: 'purge-source',
+    input: { sourceId: 's-b', beforeAt: NOW - DAY }, options: { machine: 'm-1' } }));
+});
+
 test('结果不明后重试删除 0 点：计数只归本次，体积与空闲按实际取值说明是整库快照——刷新成功用刷新值，刷新失败用回执', async t => {
   const MB = 1024 * 1024;
   const receipt = { ...zeroPurge('s-a'), before: bytesOf(10 * MB, 512 * 1024), after: bytesOf(10 * MB, 512 * 1024) };

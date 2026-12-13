@@ -205,7 +205,7 @@ async function purge(confirm) {
     const result = await write(s, 'purge-source', { sourceId: confirm.sourceId, beforeAt: confirm.beforeAt });
     if (s !== state) return;
     s.confirm = null;
-    report = { result, after: null, unknown: confirm.unknown };
+    report = { result, after: null, confirm };
     s.purged.set(confirm.sourceId, report);
   } catch (error) {
     if (s !== state) return;
@@ -262,10 +262,16 @@ function overview() {
 }
 
 function sources() {
-  const { storage, confirm } = state;
+  const { storage, confirm, purged } = state;
   return h('section', {},
     h('h2', {}, '采集源', h('span', { class: 'count' }, String(storage.sources.length))),
     confirm && !listed(confirm.sourceId) ? h('div', { class: 'card source' }, purgePanel(confirm, true)) : null,
+    [...purged.values()].map(report => {
+      const { machine, sourceName, sourceId, beforeAt } = report.confirm;
+      return listed(sourceId) ? null : h('div', { class: 'card source' },
+        h('p', { class: 'strong' }, `${machine} 上「${sourceName}」（${sourceId}）· 请求截止 ${when(beforeAt)}`),
+        purgeReport(report));
+    }),
     storage.sources.length
       ? h('ul', { class: 'cards' }, storage.sources.map(sourceCard))
       : h('p', { class: 'empty' }, '尚无采集源。采集插件发布 metrics/source@1 记录后，这里会列出它们。'));
@@ -322,7 +328,7 @@ function purgePanel(confirm, orphan) {
 
 // unknown：这份确认此前有过结果不明的尝试；回执的计数只统计本次，那次可能删掉的量无法确认，分开写明。
 // 可复用空闲与文件体积是整库快照：after 是随后成功刷新读到的（可能含其他变化），没有时取回执自己的 after，说明与实际取值一致。
-function purgeReport({ result, after, unknown }) {
+function purgeReport({ result, after, confirm: { unknown } }) {
   const { deleted } = result, now = after ?? result.after;
   return h('div', { class: 'report' },
     h('p', { class: 'strong' }, `${unknown ? '本次' : '已'}清理 ${count(result.deletedPoints)} 个点（原始 ${count(deleted.rawPoints)} · 1 分钟 ${count(deleted.m1Buckets)} · 15 分钟 ${count(deleted.m15Buckets)}）`),
