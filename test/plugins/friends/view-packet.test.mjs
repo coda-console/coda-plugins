@@ -1665,19 +1665,20 @@ for (const [label, ending] of [['claimed', gate => gate.resolve({ packetId: 'p1'
   });
 }
 
-for (const { label, busyAdds, afterTimeout, failed } of [
+for (const { label, busyAdds, afterTimeout, failures = [] } of [
   { label: 'repeat after timeout', busyAdds: 1, afterTimeout: true },
   { label: 'first after timeout', busyAdds: 0, afterTimeout: true },
   { label: 'three while claiming', busyAdds: 3 },
-  { label: 'pending close', busyAdds: 1, failed: true },
-  { label: 'first after rejected close', busyAdds: 0, failed: true },
+  { label: 'pending close', busyAdds: 1, failures: [new Error('拒收')] },
+  { label: 'first after rejected close', busyAdds: 0, failures: [new Error('拒收')] },
+  { label: 'empty receipt errors', busyAdds: 0, afterTimeout: true, failures: [new Error(), new Error()] },
 ]) {
   test(`add:true waits for unresolved claim: ${label}`, async t => {
-    const timers = stubTimers(t), close = deferred(), retry = deferred();
+    const timers = stubTimers(t), receipts = Array.from({ length: failures.length + 1 }, () => deferred());
     const { page, log } = await open(t, {
       machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE } },
       answers: { 'packets.claim': () => deferred().promise },
-      complete: () => log.completed.length === 1 ? close.promise : retry.promise,
+      complete: () => receipts[log.completed.length - 1].promise,
     });
     const claim = claimDialog(page), invite = scrims(page)[1];
     const add = tab => log.context({ args: { add: true, tab } });
@@ -1686,11 +1687,11 @@ for (const { label, busyAdds, afterTimeout, failed } of [
     buttonIn(page, claim, '领取').click();
     await flush();
     const rid = sentOf(log, 'packets.claim')[0].msg.rid;
-    const check = (visible, receipts) => {
+    const check = (visible, attempts) => {
       assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.machine), ['a', 'a']);
       assert.deepEqual(sentOf(log, 'packets.claim').map(({ machine, msg }) => [machine, msg.expectedRoot, msg.code, msg.rid]), [['a', ME, CODE, rid]]);
       assert.deepEqual(log.calls, [], 'no accept or handshake');
-      assert.deepEqual(log.completed, Array(receipts).fill({ requestId: REQUEST, outcome: 'cancelled' }));
+      assert.deepEqual(log.completed, Array(attempts).fill({ requestId: REQUEST, outcome: 'cancelled' }));
       assert.deepEqual([!claim.hidden, !invite.hidden], [visible === claim, visible === invite]);
     };
     for (let i = 0; i < busyAdds; i++) {
@@ -1712,31 +1713,40 @@ for (const { label, busyAdds, afterTimeout, failed } of [
     headClose(page, claim).click();
     await flush();
     check(null, 1);
-    if (failed) {
-      if (busyAdds) {
+    for (const [i, error] of failures.entries()) {
+      if (busyAdds || afterTimeout) {
         add('invite');
-        check(null, 1);
+        check(i ? claim : null, i + 1);
       }
-      close.reject(new Error('拒收'));
+      receipts[i].reject(error);
       await flush();
-      check(claim, 1);
+      check(claim, i + 1);
+      if (i) {
+        headClose(page, claim).click();
+        await flush();
+        check(claim, i + 1);
+      }
       add('accept');
       redrawPackets(log);
       await flush();
-      check(claim, 1);
-      assert.match(claim.textContent, /领取结果待核对.*尚未通知客户端.*拒收/);
-      buttonIn(page, claim, '重试').click();
+      check(claim, i + 1);
+      assert.match(claim.textContent, error.message ? /领取结果待核对.*尚未通知客户端.*拒收/ : /领取结果待核对.*尚未通知客户端.*回执发送失败/);
+      assert.match(claim.textContent, /只补送客户端回执.*不会再次领取/);
+      const retry = buttonIn(page, claim, '重试');
+      assert.ok(retry && !retry.disabled);
+      retry.click();
+      retry.click();
       add('accept');
       await flush();
-      check(claim, 2);
-      retry.resolve();
-    } else close.resolve();
+      check(claim, i + 2);
+    }
+    receipts.at(-1).resolve();
     await flush();
-    check(invite, failed ? 2 : 1);
+    check(invite, receipts.length);
     assert.match(invite.textContent, /添加好友 · Studio/);
     assert.equal(cls(buttonIn(page, invite, '接受邀请')), 'on');
     await checkAddOnce(page, log);
-    check(null, failed ? 2 : 1);
+    check(null, receipts.length);
   });
 }
 
@@ -1753,6 +1763,10 @@ test('add:true waits for explicit exit without a claim receipt API and leaves re
   await flush();
   assert.deepEqual([claim.hidden, invite.hidden], [true, false]);
   headClose(page, invite).click();
+  await flush();
+  assert.deepEqual([claim.hidden, invite.hidden], [false, true]);
+  assert.match(claim.textContent, /尚未通知客户端.*请升级客户端/);
+  buttonIn(page, claim, '重试').click();
   await flush();
   assert.deepEqual([claim.hidden, invite.hidden], [false, true]);
   assert.match(claim.textContent, /尚未通知客户端.*请升级客户端/);

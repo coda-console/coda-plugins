@@ -1256,8 +1256,11 @@ function saveClaimLocks() {
 const holdsAddForClaim = c => c?.root || (c?.phase === 'loading' && claimLocks.size > 0);
 const lockedRoot = preview => claimLocks.get(lockKey(preview))?.root ?? null;
 // 结果（outcome）定下就不再改；completed 只在客户端收下回执之后才置上。
+const receiptFailed = c => c.outcome && !c.syncing && !c.completed;
 function finishClaim(c, outcome) {
   if (!c || c.completed || c.syncing) return;
+  // 结果待核对时，关闭弹回的提示不补送回执，只有点「重试」才补送。
+  if (c.outcome === 'cancelled' && c.root) return;
   c.outcome ??= outcome;
   sendReceipt(c);
 }
@@ -1269,7 +1272,7 @@ async function sendReceipt(c) {
     if (typeof coda.completePacketClaim !== 'function') throw new Error('这个客户端收不了领取结果，请升级客户端');
     await coda.completePacketClaim({ requestId: c.requestId, outcome: c.outcome });
     c.completed = true;
-  } catch (e) { c.syncError = e?.message ?? String(e); }
+  } catch (e) { c.syncError = String(e?.message ?? e ?? '').trim() || '回执发送失败'; }
   c.syncing = false;
   // 重试送到了取消的回执：弹回来的那层收掉。
   if (c.completed && c.outcome === 'cancelled' && claim === c && topDialog() === claimDialog) closeDialog();
@@ -1289,7 +1292,7 @@ function requestClaim(args) {
 function flushClaim() {
   if (!firstRead || topDialog() && topDialog() !== claimDialog) return;
   if (claim && !claim.completed) {
-    if (claim.syncError && !topDialog()) { showDialog(claimDialog); drawClaim(); }
+    if (receiptFailed(claim) && !topDialog()) { showDialog(claimDialog); drawClaim(); }
     return;
   }
   if (!claimQueue.length) return;
@@ -1352,12 +1355,12 @@ async function confirmClaim(c, seq) {
   if (claim === c) drawClaim();
 }
 function receiptRetry(c) {
-  if (!c.syncError) return null;
+  if (!receiptFailed(c)) return null;
   const message = c.outcome === 'cancelled' && c.root
     ? `领取结果待核对，仍不确定是否领到。尚未通知客户端：${c.syncError}。「重试」只补送客户端回执，不会再次领取。`
     : `${c.outcome === 'claimed' ? '已领到' : '已取消领取'}，但没能告诉客户端：${c.syncError}`;
   return h('div', { class: 'stack' }, h('p', { class: 'error', role: 'alert' }, message),
-    h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (!c.syncing) sendReceipt(c); } }, '重试')));
+    h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (receiptFailed(c)) sendReceipt(c); } }, '重试')));
 }
 const CLAIM_STATUS = { paused_audit: '已领取，这份额度当前因待核算暂停使用', expired: '这份之前领到的红包已过期，不能再用了',
   revoked: '这份之前领到的红包已被收回，不能再用了', exhausted: '这份之前领到的红包额度已用完' };
