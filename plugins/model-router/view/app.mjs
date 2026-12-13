@@ -65,26 +65,35 @@ function onChange({ type, entry }) {
 // ——— 锚点 ———
 // 取一台能回答 status 的节点作锚点：当前的优先，其次按 rank 排的、这一轮没失败的候选；中途失败了换下一个并留提示。
 // 成功时回答这份 status 与实际请求的节点（ID、名字）及发出时的删除标记 drops（每次实际发请求时记），复用这次请求的都拿到同一份；连不上回答 null。
+// 回包已过期（见下）就不采纳，按最新目录接着选点、用新的读取确认；这一轮有过过期回包，回答带 stale（最后连不上就是那份过期的），
+// 显式重载据此不载入、提示重试，这轮换锚点也不自动换已载入过的草稿。
 function connect() {
   connecting ??= (async () => {
     const round = reloads;   // 这轮连接开始后又有保存、核对或重新加载开始，换锚点时不自动换草稿（从未载入过的除外），载入留给仍有效的重新加载
+    let stale = null;
     for (;;) {
       const list = rank(nodes()), next = list.find(node => node.id === anchor) ?? list.find(node => !failed.has(node.id));
       if (!next) {
         anchor = null; unreachable = list.length > 0;
         if (lastFailure) notice = `${lastFailure} 没有回应，也没有别的节点可换`;
         lastFailure = null;
-        return null;
+        return stale;
       }
       const sentAt = drops;
       try {
         const result = await coda.query(ref(next), 'status', {}, { timeout: TIMEOUTS.status });
+        // 请求发出后这个节点从目录里删过（哪怕又以同 ID 回来）或已不在目录里：回包不算连上，不设锚点、status，不载入，接着选点（同 ID 回来的会被新请求重查）。
+        if (dropped.get(next.id) > sentAt || !nodes().some(node => node.id === next.id)) {
+          if (anchor === next.id) anchor = null;
+          stale = { node: next.id, name: next.name, sentAt, status: result, stale: true };
+          continue;
+        }
         const changed = anchor !== next.id;
         anchor = next.id; status = result; unreachable = false;
         if (lastFailure) notice = `${lastFailure} 没有回应，已换到 ${next.name}`;
         lastFailure = null;
-        if (changed && (!loaded || (!dirty && round === reloads))) loadDraft();
-        return { node: next.id, name: next.name, sentAt, status: result };
+        if (changed && (!loaded || (!dirty && round === reloads && !stale))) loadDraft();
+        return { node: next.id, name: next.name, sentAt, status: result, stale: Boolean(stale) };
       } catch (error) {
         failed.add(next.id);
         lastFailure = `${next.name}（${message(error)}）`;
@@ -144,7 +153,7 @@ async function reload() {
   if (round !== reloads) return;
   const snapshot = got ? snapshotOf(version) : undefined;
   const problem = saving || pending !== held ? '这期间开始了保存或核对' : revision !== sent ? '这期间草稿又有新的修改' : !got ? '连不上节点'
-    : dropped.get(got.node) > got.sentAt ? '锚点在这期间从目录里消失了'
+    : got.stale ? '锚点在这期间从目录里消失了'
     : held?.floor && compare(version, held.floor) < 0 ? `锚点 ${got.name} 已应用的是${version ? fullText(version, held.floor) : '空策略'}，比核对到的 ${held.node.name} ${fullText(held.floor, version)}旧，等它同步后再重试`
       : !snapshot ? `锚点已应用的${versionText(version)}还没同步到本页` : null;
   const unconfirmed = held?.applied && pending === held ? `；${held.node.name} 的${versionText(held.applied)}仍尚未确认写入磁盘，节点重启可能退回旧策略` : '';
@@ -205,6 +214,7 @@ async function verify() {
   if (!mine || mine.checking) return;
   reloads++;   // 核对正式开始：此前发出的重新加载作废，它晚到的回包不再清草稿、base、核对状态或盖掉核对的提示
   mine.checking = true; drawFoot();
+  const sentAt = drops;
   let version, problem;
   try { ({ version } = await coda.query(ref(mine.node), 'status', {}, { timeout: TIMEOUTS.status })); } catch (error) { problem = message(error); }
   mine.checking = false;
@@ -219,6 +229,14 @@ async function verify() {
   } else if (compare(version, mine.base) === 0) {
     pending = null;
     saveNote = { kind: 'error', text: `核对结果：${mine.node.name} 仍是保存前的版本，这次保存没有生效；草稿留着，可以再保存` };
+    // 原节点答上了：它仍在目录里、这次请求发出后没被删过，就放回候选（只它一台，别的节点的失败记录不动）；没有锚点时照常选一次锚点，连接状态与提示跟着更新。
+    if (nodes().some(node => node.id === mine.node.id) && !(dropped.get(mine.node.id) > sentAt)) {
+      failed.delete(mine.node.id);
+      if (!anchorNode()) {
+        drawFoot(); await refresh(); drawAll();
+        return;
+      }
+    }
   } else if (!snapshot) {
     saveNote = { kind: 'error', text: `核对：${mine.node.name} 已是${label}，这一版还没同步到本页，稍后再核对` };
   } else if (compare(version, mine.base) > 0 && version.editor.toLowerCase() === mine.node.owner.toLowerCase() && sameGroups(snapshot.groups, mine.groups)) {
