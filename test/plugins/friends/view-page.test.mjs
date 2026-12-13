@@ -669,6 +669,28 @@ test('the paste button reads the clipboard in the tap and recognizes it; the sca
   assert.ok(hasNoSecret(page, log, form));
 });
 
+test('canceling a failed paste clears its error so a new invite entry can switch tabs on the same machine', async t => {
+  const { page, log, invite, form } = await openAccept(t, { paste: () => { throw bridgeError('permission', '没有权限读取剪贴板'); } });
+  const [, context] = log.handlers.find(([type]) => type === 'context');
+  const hasError = () => invite.textContent.includes('读取失败：没有权限读取剪贴板');
+  form.pasteButton.fire('click');
+  await flush();
+  assert.ok(hasError());
+  context({ args: { add: true, tab: 'invite' } });
+  assert.ok(!form.paste.parentNode.hidden && hasError(), 'the current error stays until canceled');
+
+  buttonIn(page, invite, '取消').fire('click');
+  assert.equal(invite.hidden, true);
+  page.button('添加好友').fire('click');
+  buttonIn(page, invite, '接受邀请').fire('click');
+  assert.ok(!invite.hidden && !form.paste.parentNode.hidden && !form.paste.hidden && form.paste.value === '');
+  const staleError = hasError();
+  context({ args: { add: true, tab: 'invite' } });
+  await flush();
+  assert.deepEqual({ staleError, inviteTab: cls(buttonIn(page, invite, '邀请对方')), accepts: callsOf(log, 'accept').length },
+    { staleError: false, inviteTab: 'on', accepts: 0 });
+});
+
 for (const [source, button] of [['scanCode', 'scanButton'], ['paste', 'pasteButton']]) {
   for (const change of ['reopen empty', 'reopen A', 'reopen B', 'type', 'clear', 'switch tabs']) {
     for (const outcome of ['success', 'failure', 'cancel']) {

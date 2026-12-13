@@ -298,7 +298,7 @@ function showTab(id) {
 // 接受邀请和随后的互认都发给打开它的那一节的电脑。
 function openInvite(m, trigger) {
   if (!canShow(invite.dialog)) return;
-  if (invite.target !== m) { say(invite.message, ''); resetInvite(); }
+  if (invite.target !== m) resetInvite();
   invite.target = m;
   invite.dialog.heading.textContent = multi ? `添加好友 · ${m.name}` : '添加好友';
   showDialog(invite.dialog, { trigger });
@@ -365,6 +365,7 @@ function resetInvite() {
   if (accept.state === 'busy') return;
   accept.readToken++;
   accept.input.value = '';
+  say(invite.message, '');
   Object.assign(accept, { state: 'empty', parsed: null, card: null });
   drawAccept();
 }
