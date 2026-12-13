@@ -136,11 +136,11 @@ export function createSources({ nodes, sources, refresh }) {
       const deletion = removed.get(`${owner}/${item.id}`);
       return !deletion || seq > deletion.seq || item.configRevision > deletion.revision;
     }) });
-    // 保存或删除成功前发出的读取不能证明刚保存或重建的来源已消失。
-    const ids = new Set(list.items.map(item => item.id));
+    // 只有见到该版本后发出的读取才能确认缺项。被条件删除过滤的旧条目不算原机缺项。
+    const ids = new Set(items.map(item => item.id));
     for (const [key, result] of results) {
       if (result.owner !== owner || result.state === 'gone' || ids.has(result.id)) continue;
-      if (seq > result.saveSeq && seq > (removed.get(key)?.seq ?? 0)) invalidate(key, result);
+      if (seq > result.seenSeq) invalidate(key, result);
     }
     for (const item of list.items) resultFor(item, owner);
     settle(owner, list.items, seq);
@@ -188,7 +188,7 @@ export function createSources({ nodes, sources, refresh }) {
       if (!saved) return result;
     }
     if (result && result.revision > revision) return;
-    const current = { owner, id, revision, saveSeq: saved ? reads : result?.saveSeq ?? 0 };
+    const current = { owner, id, revision, seenSeq: reads };
     results.set(key, current);
     return current;
   }
@@ -196,7 +196,7 @@ export function createSources({ nodes, sources, refresh }) {
     if (!event.currentTarget.isConnected || !result || result.state === 'loading') return;
     const key = rowKey(result), { owner, id, revision } = result;
     if (results.get(key) !== result) return;
-    const mine = { owner, id, revision, saveSeq: result.saveSeq, kind, state: 'loading' };
+    const mine = { owner, id, revision, seenSeq: result.seenSeq, kind, state: 'loading' };
     results.set(key, mine); drawOverview();
     try {
       const data = await admin(owner, kind === 'test' ? '/sources/test' : '/sources/models', { id });

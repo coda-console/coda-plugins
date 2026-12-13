@@ -1046,6 +1046,82 @@ for (const remove of [false, true]) test(`已存连接 · ${remove ? '条件删�
   assert.deepEqual(posts(), [...expected, ['owner-x', '/sources/test', { id: 's1' }]]);
 });
 
+for (const recreate of [false, true]) {
+  for (const emptyFirst of [true, false]) test(`已存连接 · 目录先见外部${recreate ? '同 ID 重建' : '首次创建'}，${emptyFirst ? '旧空列表' : '编辑读取'}先回`, async t => {
+    const old = deferred(), edit = deferred(), current = recreate ? rebuilt : entry(1);
+    let reply = old.promise;
+    const v = await savedTests(t, recreate, { 'GET /sources': () => reply });
+    assert.equal(v.admin.calls.length, 1);
+    await v.publish(current);
+    reply = edit.promise;
+    await v.press('编辑');
+    assert.deepEqual(v.admin.calls.map(call => [call.owner, call.method, call.path]), [
+      ['owner-x', 'GET', '/sources'], ['owner-x', 'GET', '/sources'],
+    ]);
+    if (emptyFirst) { old.resolve({ sources: [] }); await flush(); }
+    edit.resolve({ sources: [current] }); await flush();
+    if (!emptyFirst) { old.resolve({ sources: [] }); await flush(); }
+    await v.publish(current);
+    assert.equal(v.labelled('名称')[0].attrs.value, current.name);
+    assert.equal(v.admin.posts().length, 0);
+    for (const label of ['测试连接', '拉取型号']) assert.equal(v.buttons(label)[0].attrs.disabled, undefined);
+    await v.press('测试连接');
+    v.tests(1);
+    v.requests[0].resolve(connected('卡片型号')); await flush();
+    assert.match(v.row(), /连接成功.*卡片型号/);
+    await v.press('拉取型号');
+    assert.match(v.row(), /2 个型号：m-a、m-b/);
+    await v.press('测试当前配置');
+    v.tests(2);
+    v.requests[1].resolve(connected('表单型号')); await flush();
+    assert.match(v.classes('card form')[0].textContent, /连接成功.*表单型号/);
+    assert.doesNotMatch(v.row(), /表单型号/);
+    await v.press('拉取并回填型号');
+    assert.equal(v.labelled('型号列表')[0].textContent, 'm-a\nm-b');
+    assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]),
+      ['test', 'models', 'test', 'models'].map(action => ['owner-x', `/sources/${action}`, { id: 's1' }]));
+  });
+}
+
+test('已存连接 · 目录见到新版后发起读取，同版重画和暂撤回显不妨碍确认缺项', async t => {
+  const missing = deferred();
+  let reply = { sources: [original] };
+  const v = await savedTests(t, true, { 'GET /sources': () => reply });
+  await v.publish(rebuilt);
+  reply = missing.promise;
+  await v.press('重新读取');
+  await v.publish(rebuilt);
+  await v.publish(null);
+  await v.publish(rebuilt);
+  await v.press('测试连接');
+  v.tests(1);
+  missing.resolve({ sources: [] }); await flush();
+  await v.publish(null);
+  await v.publish(rebuilt);
+  reply = { sources: [rebuilt] };
+  await v.press('重新读取');
+  v.requests[0].resolve(connected('迟到型号')); await flush();
+  assert.doesNotMatch(v.row(), /迟到型号|测试中/);
+  for (const label of ['测试连接', '拉取型号']) assert.equal(v.buttons(label)[0].attrs.disabled, '');
+  v.tests(1);
+});
+
+test('已存连接 · 新版出现后发出的读取确认缺项，不受旧版删除回执迟到影响', async t => {
+  const ack = deferred(), missing = deferred();
+  let reply = { sources: [original] };
+  const v = await savedTests(t, true, { 'GET /sources': () => reply, 'POST /sources/delete': () => ack.promise });
+  await v.press('删除');
+  await v.press('删除这条来源');
+  await v.publish(rebuilt);
+  reply = missing.promise;
+  await v.press('重新读取');
+  reply = [503, { error: { message: '自动重读失败' } }];
+  ack.resolve({ id: 's1', deleted: true }); await flush();
+  assert.equal(v.buttons('测试连接')[0].attrs.disabled, undefined);
+  missing.resolve({ sources: [] }); await flush();
+  for (const label of ['测试连接', '拉取型号']) assert.equal(v.buttons(label)[0].attrs.disabled, '');
+});
+
 test('已存连接 · 新建成功前发出的空列表晚到，不作废第 1 版，保存后新读到缺项才作废', async t => {
   const before = deferred(), after = deferred(), created = entry(1, { name: '首次保存' });
   let reply = before.promise;
