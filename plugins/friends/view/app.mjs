@@ -488,7 +488,8 @@ invite.dialog.body.append(h('div', { class: 'segs', role: 'tablist' }, ...tabBut
 let pendingAdd = null;
 function requestAdd(args) {
   if (args?.add !== true) return;
-  pendingAdd = { tab: args.tab === 'accept' ? 'accept' : 'invite' };
+  pendingAdd ??= {};
+  pendingAdd.tab = args.tab === 'accept' ? 'accept' : 'invite';
   flushAdd();
 }
 // 请求只在真正弹出（或添加好友已开着）时才算用掉。接受邀请在途、别的弹层有写在途（如领红包）都排着，接受结束或弹层关掉时再试；
@@ -498,7 +499,10 @@ const acceptShown = () => invite.tab === 'accept' && (accept.state !== 'empty' |
 function flushAdd() {
   const first = members.find(m => m.loaded);
   if (!pendingAdd || !firstRead || !first) return;
-  if (acceptBusy() || !canShow(invite.dialog)) { if (claim?.phase === 'busy') pendingAdd.afterClaim = true; return; }
+  // 领取在途或仍锁着原身份待核对，重复入口只更新页签。关闭后还要等客户端收下回执。
+  if (claim?.root && claim.phase !== 'done' && layers.includes(claimDialog)) pendingAdd.afterClaim = true;
+  if (claim?.root && claim.outcome === 'cancelled' && !claim.completed && typeof coda.completePacketClaim === 'function') return;
+  if (acceptBusy() || !canShow(invite.dialog)) return;
   if (layers.includes(shareForm.dialog) || wrote(packetForm.dialog) || packetForm.hasEdits()) return;
   if (pendingAdd.afterClaim && layers.includes(claimDialog)) return;
   const { tab } = pendingAdd;
@@ -1264,6 +1268,8 @@ async function sendReceipt(c) {
   // 重试送到了取消的回执：弹回来的那层收掉。
   if (c.completed && c.outcome === 'cancelled' && claim === c && topDialog() === claimDialog) closeDialog();
   else if (claim === c) drawClaim();
+  // 首次关闭时弹层已收起。回执送达后先接续添加好友；没有回执接口时也不让入口一直等。
+  if (c.root && c.outcome === 'cancelled' && !topDialog()) flushAdd();
   flushClaim();
 }
 function requestClaim(args) {

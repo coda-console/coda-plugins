@@ -1653,14 +1653,125 @@ for (const [label, ending] of [['claimed', gate => gate.resolve({ packetId: 'p1'
     assert.equal(claim.hidden, false, 'the claim result stays');
     assert.equal(invite.hidden, true);
     assert.ok(claim.textContent.includes(label === 'claimed' ? '已领到' : '没有领到'), claim.textContent);
+    log.context({ args: { add: true, tab: 'accept' } });
+    assert.deepEqual([claim.hidden, invite.hidden], [false, true], 'a repeated entry keeps the original wait');
     headClose(page, claim).fire('click');
     await flush();
     assert.equal(invite.hidden, false, 'opened once the claim is closed');
+    assert.equal(cls(buttonIn(page, invite, '接受邀请')), 'on');
     headClose(page, invite).fire('click');
     await flush();
     assert.equal(invite.hidden, true, 'and not again');
   });
 }
+
+for (const { label, busyAdds, afterTimeout, failed } of [
+  { label: 'repeat after timeout', busyAdds: 1, afterTimeout: true },
+  { label: 'first after timeout', busyAdds: 0, afterTimeout: true },
+  { label: 'three while claiming', busyAdds: 3 },
+  { label: 'pending close', busyAdds: 1, failed: true },
+  { label: 'first after rejected close', busyAdds: 0, failed: true },
+]) {
+  test(`add:true waits for unresolved claim: ${label}`, async t => {
+    const timers = stubTimers(t), close = deferred(), retry = deferred();
+    const { page, log } = await open(t, {
+      machines: [A, B], authors: { b: OTHER }, args: { claimPacket: { requestId: REQUEST, code: CODE } },
+      answers: { 'packets.claim': () => deferred().promise },
+      complete: () => log.completed.length === 1 ? close.promise : retry.promise,
+    });
+    const claim = claimDialog(page), invite = scrims(page)[1];
+    const add = tab => log.context({ args: { add: true, tab } });
+    radiosIn(page, claim)[0].fire('change');
+    await flush();
+    buttonIn(page, claim, '领取').click();
+    await flush();
+    const rid = sentOf(log, 'packets.claim')[0].msg.rid;
+    const check = (visible, receipts) => {
+      assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.machine), ['a', 'a']);
+      assert.deepEqual(sentOf(log, 'packets.claim').map(({ machine, msg }) => [machine, msg.expectedRoot, msg.code, msg.rid]), [['a', ME, CODE, rid]]);
+      assert.deepEqual(log.calls, [], 'no accept or handshake');
+      assert.deepEqual(log.completed, Array(receipts).fill({ requestId: REQUEST, outcome: 'cancelled' }));
+      assert.deepEqual([!claim.hidden, !invite.hidden], [visible === claim, visible === invite]);
+    };
+    for (let i = 0; i < busyAdds; i++) {
+      add(i === busyAdds - 1 && !afterTimeout ? 'accept' : 'invite');
+      check(claim, 0);
+      assert.ok(headClose(page, claim).disabled);
+    }
+    timers.fire(30_000);
+    await flush();
+    check(claim, 0);
+    if (afterTimeout) add('accept');
+    redrawPackets(log);
+    await flush();
+    check(claim, 0);
+    assert.match(claim.textContent, /模块没有回应.*领取结果待核对/);
+    assert.deepEqual(radiosIn(page, claim).map(n => ['checked' in n.attrs, 'disabled' in n.attrs]), [[true, false], [false, true]]);
+    assert.equal(buttonIn(page, claim, '按原身份重试领取').attrs.disabled, undefined);
+
+    headClose(page, claim).click();
+    await flush();
+    check(null, 1);
+    if (failed) {
+      if (busyAdds) {
+        add('invite');
+        check(null, 1);
+      }
+      close.reject(new Error('拒收'));
+      await flush();
+      check(claim, 1);
+      add('accept');
+      redrawPackets(log);
+      await flush();
+      check(claim, 1);
+      assert.match(claim.textContent, /领取结果待核对.*尚未通知客户端.*拒收/);
+      buttonIn(page, claim, '重试').click();
+      add('accept');
+      await flush();
+      check(claim, 2);
+      retry.resolve();
+    } else close.resolve();
+    await flush();
+    check(invite, failed ? 2 : 1);
+    assert.match(invite.textContent, /添加好友 · Studio/);
+    assert.equal(cls(buttonIn(page, invite, '接受邀请')), 'on');
+    await checkAddOnce(page, log);
+    check(null, failed ? 2 : 1);
+  });
+}
+
+test('add:true waits for explicit exit without a claim receipt API and leaves retry available', async t => {
+  const { page, log } = await open(t, { noReceipt: true, args: { claimPacket: { requestId: REQUEST, code: CODE } },
+    answers: { 'packets.claim': () => { throw new Error('模块没有回应'); } } });
+  const claim = claimDialog(page), invite = scrims(page)[1];
+  buttonIn(page, claim, '领取').click();
+  await flush();
+  log.context({ args: { add: true } });
+  assert.equal(invite.hidden, true);
+  assert.match(claim.textContent, /领取结果待核对/);
+  headClose(page, claim).click();
+  await flush();
+  assert.deepEqual([claim.hidden, invite.hidden], [true, false]);
+  headClose(page, invite).click();
+  await flush();
+  assert.deepEqual([claim.hidden, invite.hidden], [false, true]);
+  assert.match(claim.textContent, /尚未通知客户端.*请升级客户端/);
+  assert.ok(buttonIn(page, claim, '重试'));
+  assert.deepEqual(log.completed, []);
+  assert.deepEqual(writes(log).map(s => [s.machine, s.msg.expectedRoot]), [['a', ME]]);
+  assert.deepEqual(log.calls, []);
+});
+
+test('add:true replaces an unsubmitted claim preview immediately', async t => {
+  const { page, log } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE } } });
+  log.context({ args: { add: true } });
+  assert.equal(claimDialog(page).hidden, true);
+  assert.equal(scrims(page)[1].hidden, false);
+  await checkAddOnce(page, log);
+  assert.deepEqual(log.completed, [{ requestId: REQUEST, outcome: 'cancelled' }]);
+  assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.machine), ['a']);
+  assert.deepEqual(writes(log), []);
+});
 
 // ---- 关掉的弹层的读晚到不了结核对；跨关闭只留白名单字段 ----
 test('a reread from the closed dialog landing after reopening neither settles the check nor unlocks it: the reopened dialog\'s own read failing still offers 核对结果, and its own read that lands unlocks', async t => {
