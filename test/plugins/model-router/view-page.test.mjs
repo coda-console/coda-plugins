@@ -2337,9 +2337,9 @@ test('保存在途时迟到的编辑读取不顶掉正在保存的表单', async
   assert.equal(v.labelled('标识 id').length, 0);
 });
 
-async function checkQueuedSave(v, submit, id, name) {
+async function checkQueuedSave(v, submit, id, name, result = /暂未看到这次保存的结果/) {
   assert.doesNotMatch(v.text(), /没有这次保存|可以再保存|核对结果：已保存/);
-  assert.match(v.text(), /暂未看到这次保存的结果/);
+  assert.match(v.text(), result);
   assert.match(v.text(), /「取消」.*不会撤回已发出的请求.*仍可能生效/);
   assert.deepEqual([submit, '新建 Source', '编辑', '核对保存结果', '取消'].map(label => v.buttons(label)[0].attrs.disabled), ['', '', '', undefined, undefined]);
   assert.deepEqual(['标识 id', '名称', '目标持有机'].map(label => v.labelled(label)[0].attrs.disabled), ['', '', '']);
@@ -2389,7 +2389,7 @@ for (const withKey of [false, true]) test(`新建排队时先读到缺项（${wi
   assert.deepEqual(v.admin.calls.slice(before).map(({ method, path, owner }) => [method, path, owner]), Array(2).fill(['GET', '/sources', 'owner-x']));
 });
 
-test('编辑公开配置排队时先读到打开时版本：核对失败或同版都不重发，原请求生效后只读核对收起', async t => {
+test('编辑公开配置排队时先读到打开时版本：核对失败或同版都不重发，原请求生效但回执丢失，核对仍未决', async t => {
   let readFail = false, held = null, apply;
   const stored = [entry(1, { configRevision: 3 })];
   const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: {
@@ -2428,9 +2428,42 @@ test('编辑公开配置排队时先读到打开时版本：核对失败或同�
   await v.click(v.buttons('取消')[0]);
   gate.resolve({ sources: stored });
   await flush();
-  assert.ok(v.text().includes('核对结果：已保存「改名」到 Mac（配置第 4 版）'));
-  assert.equal(v.labelled('标识 id').length, 0, '确认写下了才收起');
-  assert.deepEqual(v.admin.calls.slice(before).map(({ method, path, owner }) => [method, path, owner]), Array(4).fill(['GET', '/sources', 'owner-x']), '三次核对与成功后的重读均只读原机');
+  await checkQueuedSave(v, '保存', 's1', '改名', /配置第 4 版（打开表单时是第 3 版），公开字段与这次提交的一致.*打开时已配置，当前已配置，Key 配置状态一致.*这次保存仍未决/);
+  assert.deepEqual(v.admin.calls.slice(before).map(({ method, path, owner }) => [method, path, owner]), Array(3).fill(['GET', '/sources', 'owner-x']), '三次核对均只读原机');
+});
+
+for (const [scenario, opened, current, comparison] of [
+  ['清除 Key', true, false, '打开时已配置，当前未配置，Key 配置状态已变化'],
+  ['设置 Key', false, true, '打开时未配置，当前已配置，Key 配置状态已变化'],
+  ['同 id 重建且仍有 Key', true, true, '打开时已配置，当前已配置，Key 配置状态一致'],
+  ['仍无 Key', false, false, '打开时未配置，当前未配置，Key 配置状态一致'],
+  ['读回缺少状态', true, undefined, '打开时已配置，当前未知，无法核实 Key 配置状态是否变化'],
+  ['读回状态不明', false, 'false', '打开时未配置，当前未知，无法核实 Key 配置状态是否变化'],
+  ['打开时缺少状态', undefined, false, '打开时未知，当前未配置，无法核实 Key 配置状态是否变化'],
+]) test(`编辑 keep 超时未写入，另一客户端保存相同公开配置（${scenario}）：仅核对原机，保留原基线和草稿直到取消`, async t => {
+  const stored = [entry(1, { configRevision: 3, keySet: opened })];
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: {
+    'POST /sources': () => { throw new Error('超时'); },
+  } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '改名');
+  await v.click(v.buttons('保存')[0]);
+  const { owner, body } = v.admin.posts()[0];
+  assert.deepEqual([owner, body.id, body.expectedRevision, body.apiKeyAction, 'apiKey' in body], ['owner-x', 's1', 3, 'keep', false]);
+  const before = v.admin.calls.length, statuses = statusCount(v);
+  stored[0] = entry(1, { name: '改名', configRevision: 4, keySet: current });
+  for (let i = 0; i < 2; i++) {
+    await v.click(v.buttons('核对保存结果')[0]);
+    assert.match(v.text(), /Mac 上的「s1」是配置第 4 版（打开表单时是第 3 版），公开字段与这次提交的一致/);
+    assert.ok(v.text().includes(comparison));
+    assert.doesNotMatch(v.text(), /保存失败|Key 未改变|已保存「/);
+    await checkQueuedSave(v, '保存', 's1', '改名', /这次保存仍未决/);
+    assert.equal(inCard(v, cards(v)[0], '删除')[0].attrs.disabled, '');
+  }
+  await v.click(v.buttons('取消')[0]);
+  assert.deepEqual([v.labelled('标识 id').length, v.buttons('核对保存结果').length, v.labelled('目标持有机')[0].attrs.disabled], [0, 0, undefined]);
+  assert.deepEqual(v.admin.calls.slice(before).map(({ method, path, owner }) => [method, path, owner]), Array(2).fill(['GET', '/sources', 'owner-x']));
+  assert.equal(statusCount(v), statuses);
 });
 
 test('设置或清除 Key 的保存结果不明：公开配置与 Key 分开陈述，keySet 与版本都不拿来归因，保持未决并给人工出口；不留 Key 原文', async t => {
@@ -2558,7 +2591,7 @@ async function withoutBuffer(work) {
   try { assert.equal(typeof Buffer, 'undefined'); await work(); } finally { Object.defineProperty(globalThis, 'Buffer', saved); }
 }
 
-test('核对保存结果与持有机共用 normalizeSource：名称、地址、头名、型号与能力规整后一致即结案；读回的版本、keySet 与运行信息不混入比较；页面没有 Buffer 也能核对', async t => {
+test('核对保存结果与持有机共用 normalizeSource：名称、地址、头名、型号与能力规整后一致仍未决；读回的版本、keySet 与运行信息不混入比较；页面没有 Buffer 也能核对', async t => {
   const stored = [entry(1, { configRevision: 3, keySet: true, capabilities: ['text', 'vision', 'text'] })];
   const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': lossyHolder(stored) } } });
   await editMessy(v);
@@ -2567,8 +2600,8 @@ test('核对保存结果与持有机共用 normalizeSource：名称、地址、�
   assert.deepEqual([stored[0].name, stored[0].baseUrl, stored[0].authHeader, stored[0].headers, stored[0].models, stored[0].capabilities],
     ['规整名', 'https://n.example.com/v1', 'x-token', { 'x-org': 'acme' }, ['m1', 'm2'], ['text', 'vision']], '持有机存下的是规整后的配置，与提交的原文不同');
   await withoutBuffer(() => v.click(v.buttons('核对保存结果')[0]));
-  assert.ok(v.text().includes('核对结果：已保存「规整名」到 Mac（配置第 4 版）'));
-  assert.equal(v.labelled('标识 id').length, 0, '确认写下了才收起');
+  assert.match(v.text(), /配置第 4 版.*公开字段与这次提交的一致.*这次保存仍未决/);
+  assert.deepEqual([v.labelled('名称')[0].attrs.value, v.buttons('保存')[0].attrs.disabled], ['  规整名 ', '']);
   assert.equal(v.admin.posts().length, 1);
 });
 
@@ -2612,7 +2645,7 @@ test('设置 Key 的保存结果不明：公开配置按共用规整判断一致
   }
 });
 
-test('extraBody 里超出范围的数字（1e400 解析成 Infinity）：不发出会被序列化成 null 的保存，就地提示、草稿与原机都不变；改成有限数字或显式 null 后保存、回执丢失，keep 按原机收到的配置核对结案，核对零写入', async t => {
+test('extraBody 里超出范围的数字（1e400 解析成 Infinity）：不发出会被序列化成 null 的保存，就地提示、草稿与原机都不变；改成有限数字或显式 null 后保存、回执丢失，keep 按原机收到的配置核对但不结案，核对零写入', async t => {
   for (const [label, fixed, expected] of [['有限数字', '{"limit": 1e300}', { limit: 1e300 }], ['显式 null', '{"limit": null}', { limit: null }]]) {
     const stored = [entry(1, { configRevision: 3, keySet: true })], received = [], holder = lossyHolder(stored);
     const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': body => { received.push(body); return holder(body); } } } });
@@ -2633,8 +2666,9 @@ test('extraBody 里超出范围的数字（1e400 解析成 Infinity）：不发�
     assert.deepEqual([received.length, received[0].extraBody, received[0].apiKeyAction, stored[0].extraBody, stored[0].configRevision], [1, expected, 'keep', expected, 4], `${label}：原机收到并存下的就是填的值`);
     v.admin.calls.length = 0;
     await v.click(v.buttons('核对保存结果')[0]);
-    assert.ok(v.text().includes('核对结果：已保存「新名」到 Mac（配置第 4 版）'), label);
-    assert.deepEqual(v.admin.calls.map(call => call.method), ['GET', 'GET'], `${label}：核对与结案后的重读都只读、零写入`);
+    assert.match(v.text(), /配置第 4 版.*公开字段与这次提交的一致.*这次保存仍未决/, label);
+    assert.equal(v.labelled('额外请求体 extraBody')[0].textContent, fixed);
+    assert.deepEqual(v.admin.calls.map(call => call.method), ['GET'], `${label}：核对只读、零写入`);
     assert.equal(received.length, 1, label);
   }
 });

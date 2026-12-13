@@ -54,9 +54,10 @@ const blankForm = () => ({
   editing: false, owner: null, id: '', name: '', protocol: 'openai-completions', baseUrl: '', authMode: 'default', authHeader: '', models: '',
   capabilities: [...PROTOCOLS['openai-completions'].capabilities], headers: '', extraBody: '', enabled: true, keySet: false, clearKey: false, busy: false, note: null,
 });
+const keyStatus = value => value === true ? '已配置' : value === false ? '未配置' : '未知';
 const formOf = (owner, entry) => ({
   ...blankForm(), editing: true, owner, id: entry.id, name: entry.name, protocol: entry.protocol, baseUrl: entry.baseUrl, authMode: entry.authMode, authHeader: entry.authHeader ?? '',
-  models: entry.models.join('\n'), capabilities: [...entry.capabilities], enabled: entry.enabled, keySet: entry.keySet, saved: entry, revision: entry.configRevision,
+  models: entry.models.join('\n'), capabilities: [...entry.capabilities], enabled: entry.enabled, keySet: typeof entry.keySet === 'boolean' ? entry.keySet : undefined, saved: entry, revision: entry.configRevision,
   headers: Object.keys(entry.headers ?? {}).length ? JSON.stringify(entry.headers, null, 2) : '', extraBody: Object.keys(entry.extraBody ?? {}).length ? JSON.stringify(entry.extraBody, null, 2) : '',
 });
 // 决定「测试 / 拉型号」连的是哪里的字段：协议、地址、鉴权与普通请求头（规整后比较）。
@@ -368,7 +369,7 @@ export function createSources({ nodes, sources, refresh }) {
     }
   }
   // 只读核对：读原持有机上的这条来源（读到的列表也记进管理列表，目录还没列出的由总览上方给出入口），公开配置与 Key 分开说。
-  // 只改公开配置（keep）：编辑时内容一致且版本比打开时新 → 已保存；新建时同 id 同配置可能原本就有，保持未决。
+  // keep：新版也可能来自别处修改或同 id 重建。公开配置一致时只陈述可见状态，不能据此确认本次保存。
   // 列表读取可以先于排队的保存返回。新建时没读到、编辑时还在原版本，都不能据此解锁重发。
   // 设置或清除 Key 的：keySet 只说明有没有 Key，新版本加相同公开字段证明不了换的是这次的 Key，版本没变也证明不了 Key 没动（配置写下前 Key 就可能已变）。
   async function verifySave() {
@@ -384,27 +385,27 @@ export function createSources({ nodes, sources, refresh }) {
     }
     const entry = lists.get(owner).items.find(item => item.id === config.id) ?? null;
     const where = nameOf(owner), same = sameConfig(config, entry);
-    if (action === 'keep' && editing && same && entry.configRevision > revision) {
-      note = { kind: 'ok', text: `核对结果：已保存「${entry.name}」到 ${where}（配置第 ${entry.configRevision} 版）` };
-      form = null; wipe();
-      draw();
-      await reread(owner);
-      return;
-    }
     if (editing ? action === 'keep' && entry?.configRevision <= revision : !entry) {
       own.phase = 'unknown';
       const current = editing ? `「${config.id}」是配置第 ${entry.configRevision} 版（打开时是第 ${revision} 版）` : `还没读到「${config.id}」`;
       own.note = { kind: 'error', text: `核对结果：${where} 上${current}。暂未看到这次保存的结果，可以再核对。` };
-    } else if (action === 'keep' && (editing || !same)) {
+    } else if (action === 'keep' && !same) {
       own.phase = undefined;
       own.note = { kind: 'error', text: `核对结果：${where} 上的「${config.id}」${entry ? `是配置第 ${entry.configRevision} 版，与这次提交的不一致` : '已不在了'}，没法确认这次保存；草稿留着，再保存会被持有机拒绝，不会覆盖别处的修改` };
     } else {
       own.phase = 'unknown';
-      const facts = !entry ? `${where} 上已没有「${config.id}」`
-        : `公开配置：${where} 上的「${config.id}」是配置第 ${entry.configRevision} 版${editing ? (entry.configRevision === revision ? '（与打开表单时相同）' : `（打开表单时是第 ${revision} 版）`) : ''}，公开字段${same ? '与这次提交的一致' : '与这次提交的不一致'}；Key：持有机显示${entry.keySet ? '已配置' : '未配置'}`;
-      own.note = { kind: 'error', text: action === 'keep'
-        ? `核对结果：${facts}。这条来源可能早已存在，这次新建仍未确认。可以再核对，或点「取消」放弃草稿、保留现有配置。如需修改，请重新打开编辑。`
-        : `核对结果：${facts}。有没有 Key 确认不了是不是这次提交的${action === 'set' ? ' Key' : '清除'}，版本没变也不能说明 Key 没动过，这次保存仍未决。可以再核对；或点这条来源的「测试连接」（总览里它的卡片上；目录还没列出时在上方「持有机上已有、目录里还没列出的来源」里）用持有机现存的 Key 试连，试连成功也不说明是这次的 Key；要按这次的意图改，点「取消」后在同一处点「编辑」或「编辑这条来源」从持有机重新读取、重新填写再保存` };
+      const configFacts = !entry ? `${where} 上已没有「${config.id}」`
+        : `公开配置：${where} 上的「${config.id}」是配置第 ${entry.configRevision} 版${editing ? (entry.configRevision === revision ? '（与打开表单时相同）' : `（打开表单时是第 ${revision} 版）`) : ''}，公开字段${same ? '与这次提交的一致' : '与这次提交的不一致'}`;
+      if (action === 'keep' && editing) {
+        const comparison = own.keySet === undefined || typeof entry.keySet !== 'boolean' ? '无法核实 Key 配置状态是否变化'
+          : own.keySet === entry.keySet ? 'Key 配置状态一致' : 'Key 配置状态已变化';
+        own.note = { kind: 'error', text: `核对结果：${configFacts}；Key：打开时${keyStatus(own.keySet)}，当前${keyStatus(entry.keySet)}，${comparison}。无法确认是谁写入了这一版，也无法核实 Key 原值。这次保存仍未决，可以再核对，或点「取消」放弃草稿。` };
+      } else {
+        const facts = entry ? `${configFacts}；Key：持有机显示${keyStatus(entry.keySet)}` : configFacts;
+        own.note = { kind: 'error', text: action === 'keep'
+          ? `核对结果：${facts}。这条来源可能早已存在，这次新建仍未确认。可以再核对，或点「取消」放弃草稿、保留现有配置。如需修改，请重新打开编辑。`
+          : `核对结果：${facts}。有没有 Key 确认不了是不是这次提交的${action === 'set' ? ' Key' : '清除'}，版本没变也不能说明 Key 没动过，这次保存仍未决。可以再核对；或点这条来源的「测试连接」（总览里它的卡片上；目录还没列出时在上方「持有机上已有、目录里还没列出的来源」里）用持有机现存的 Key 试连，试连成功也不说明是这次的 Key；要按这次的意图改，点「取消」后在同一处点「编辑」或「编辑这条来源」从持有机重新读取、重新填写再保存` };
+      }
     }
     draw();
   }
@@ -453,7 +454,7 @@ export function createSources({ nodes, sources, refresh }) {
   function drawForm() {
     if (!form) { fill(parts.form); return; }
     const owner = formOwner(), phase = form.phase, gone = lost(), idle = !form.busy && !frozen() && !gone;
-    keyBox.setAttribute('placeholder', form.rekey ? '上次提交的 Key 已清除，请重新填写' : form.editing ? (form.keySet ? '已配置；留空保留原 Key，填新值则替换' : '未配置；填写后设置') : '可稍后再配置');
+    keyBox.setAttribute('placeholder', form.rekey ? '上次提交的 Key 已清除，请重新填写' : form.editing ? (form.keySet === false ? '未配置；填写后设置' : `${keyStatus(form.keySet)}；留空保留原 Key，填新值则替换`) : '可稍后再配置');
     if (frozen()) keyBox.setAttribute('disabled', ''); else keyBox.removeAttribute('disabled');
     fill(parts.form,
       h('h3', {}, form.editing ? `编辑 ${form.id}` : '新建 Source'),
@@ -465,7 +466,7 @@ export function createSources({ nodes, sources, refresh }) {
       field('接口地址 baseUrl', text('baseUrl', '接口地址 baseUrl', { placeholder: 'https://api.example.com/v1' })),
       field('鉴权方式', pick(form.authMode, AUTH_MODES.map(mode => [mode, AUTH_LABELS[mode]]), '鉴权方式', value => { form.authMode = value; }), authNote()),
       form.authMode === 'header' ? field('鉴权头名', text('authHeader', '鉴权头名', { placeholder: 'x-api-key' })) : null,
-      form.authMode === 'none' ? null : field(h('span', {}, 'API Key ', form.editing ? tag(form.keySet ? '已配置' : '未配置', form.keySet ? 'on' : 'warn') : null), keyBox, '只写不读：Key 仅存于持有机本地权限受限的文件（目录 0700、文件 0600），不写入跨机同步的记录与策略；保存后这里清空，页面不会再显示'),
+      form.authMode === 'none' ? null : field(h('span', {}, 'API Key ', form.editing ? tag(keyStatus(form.keySet), form.keySet ? 'on' : 'warn') : null), keyBox, '只写不读：Key 仅存于持有机本地权限受限的文件（目录 0700、文件 0600），不写入跨机同步的记录与策略；保存后这里清空，页面不会再显示'),
       form.editing && form.keySet ? box(form.clearKey, '清除已配置的 Key', value => { form.clearKey = value; }) : null,
       field('型号列表（逗号或换行分隔，留空由持有机问上游）', area('models', '型号列表', 'gpt-5\ngpt-5-mini')),
       h('div', { class: 'line' }, act('测试当前配置', () => probe('test'), { disabled: !idle }), act('拉取并回填型号', () => probe('models'), { disabled: !idle })),
