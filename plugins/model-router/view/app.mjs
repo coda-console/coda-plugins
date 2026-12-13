@@ -273,12 +273,14 @@ const sameGroups = (a, b) => JSON.stringify(toGroups(a)) === JSON.stringify(b);
 function noteAnchorVersion(version) {
   if (!validateVersion(version) && compare(version, pending.anchorFloor) > 0) pending.anchorFloor = version;
 }
-// 原节点已移除时，目录只展示待确认的锚点和版本。已有重载入口但锚点落后时，另请用户确认采用旧基线。
+// 原节点已移除时，目录只展示待确认的锚点和版本。锚点落后时须确认采用旧基线，与新版快照能否重载无关。
 function recovery(mine) {
   if (records.has(mine.node.id)) return mine.candidate;
   const node = anchorNode();
-  if (!node || (mine.reloadable && compare(node.version, mine.floor) >= 0)) return;
-  return { node, version: node.version, behind: mine.reloadable, selectedAt: drops, status };
+  if (!node || compare(node.version, mine.base) < 0) return;
+  const behind = compare(node.version, mine.floor) < 0;
+  if (!behind && mine.reloadable) return;
+  return { node, version: node.version, behind, selectedAt: drops, status };
 }
 async function verify(keep) {
   const mine = pending;
@@ -287,7 +289,7 @@ async function verify(keep) {
   if (alternate) {
     const selected = currentNode(target, keep.selectedAt, nodes());
     if (!selected || compare(selected.version, keep.version) !== 0 || anchor !== target.id || status !== keep.status ||
-      mine.reloadable !== keep.behind || records.has(mine.node.id) || dropped.get(mine.node.id) > keep.selectedAt) return;
+      (compare(selected.version, mine.floor) < 0) !== keep.behind || records.has(mine.node.id) || dropped.get(mine.node.id) > keep.selectedAt) return;
   }
   if (keep && !alternate && keep !== mine.candidate) return;
   if (!keep && mine.candidate?.atBase) mine.candidate = null;
@@ -540,7 +542,7 @@ function drawFoot(confirmOlder = false) {
     saveNote?.reload || pending?.reloadable ? h('div', { class: 'line' }, act('放弃修改并重新加载', current(reload), { disabled: saving || Boolean(pending && (!pending.reloadable || pending.checking)) })) : null,
     pending ? h('div', { class: 'line' }, act(pending.checking ? '核对中…' : '核对保存结果', current(verify), { disabled: pending.checking })) : null,
     keep?.behind ? h('div', {}, h('p', { class: 'warn' },
-      `原请求尚未确认写入磁盘。备用节点 ${keep.node.name} 的${keep.version ? fullText(keep.version) : '空策略'}落后于核对到的 ${pending.node.name} 的${fullText(pending.floor)}。采用旧版基线只保留草稿并结束本页等待，不会重发。之后手动保存可能覆盖新版策略。`),
+      `原请求可能已生效，尚未确认写入磁盘。备用节点 ${keep.node.name} 的${keep.version ? fullText(keep.version) : '空策略'}落后于核对到的 ${pending.node.name} 的${fullText(pending.floor)}。采用旧版基线只保留草稿并结束本页等待，不会重发。之后手动保存可能覆盖新版策略。`),
       confirmOlder ? h('div', { class: 'line' }, act('取消', current(drawFoot)), act('确认采用旧版基线', current(() => verify(keep))))
         : act('保留草稿并结束等待', current(() => drawFoot(true)), { disabled: pending.checking })) :
     keep ? h('div', {}, h('p', { class: 'secondary small' }, keep.atBase

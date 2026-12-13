@@ -3528,8 +3528,64 @@ test('原机移除后，目录新版与实读代数或编辑者不符、读取�
   assert.equal(v.log.calls.length, 1);
 });
 
-test('Mac 的新版缺快照后移除：保稿不低于核对过的完整版本，也不低于 rig 已读到的更新版本', async t => {
-  const x = { ...X }, y = node('y', 'rig', { version: [4, 'owner-y'] });
+test('Mac 第 4 版缺快照后移除，rig 始终第 3 版：明确确认后独立只读复核，保稿后手动保存才写一次', async t => {
+  const x = { ...X }, y = { ...Y }, answers = {};
+  const v = await open(t, [x, y], { answers: { x: { save: unknownSave }, y: answers } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([lastSave(v.log).ref.id, lastSave(v.log).input.base], ['rec-x', versionOf(X)]);
+  x.version = [4, 'owner-x'];
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /Mac 已是第 4 版.*还没同步到本页/);
+  v.host.down.add('x');
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.equal(v.buttons('保留草稿并结束等待').length, 0);
+  v.log.feed({ type: 'DELETED', entry: entryOf(x) });
+  await flush();
+  const locked = () => {
+    assert.equal(v.labelled('组名')[0].attrs.value, 'mine');
+    assert.deepEqual(footBar(v).children.map(b => b.attrs.disabled), ['', '']);
+    assert.equal(v.buttons('放弃修改并重新加载').length, 0);
+    assert.equal(v.log.calls.length, 1);
+  };
+  const before = v.log.queries.length;
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  assert.ok(v.buttons('确认采用旧版基线').length, '缺新版快照时也应进入旧版确认');
+  assert.match(v.text(), /可能已生效.*rig 的第 3 版.*落后.*Mac 的第 4 版.*手动保存可能覆盖新版/);
+  await v.click(v.buttons('取消')[0]);
+  locked();
+  assert.equal(v.log.queries.length, before);
+  const read = deferred();
+  answers.status = () => read.promise;
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  const [confirm] = v.buttons('确认采用旧版基线');
+  await v.click(confirm);
+  await v.click(confirm);
+  locked();
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-y', 'status']]);
+  await v.type(v.labelled('组名')[0], 'during');
+  read.resolve(statusOf(y));
+  await flush();
+  assert.match(v.text(), /已结束等待.*旧保存结果仍未确认.*rig 的第 3 版.*有尚未保存的修改/);
+  assert.doesNotMatch(v.text(), /已保存|保存失败|已撤销|核对保存结果/);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'during');
+  assert.deepEqual(footBar(v).children.map(b => b.attrs.disabled), [undefined, undefined]);
+  assert.equal(v.log.calls.length, 1);
+  const write = deferred();
+  answers.save = () => write.promise;
+  const [save] = v.buttons('保存策略');
+  await v.click(save);
+  await v.click(save);
+  assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input],
+    [2, 'rec-y', { base: versionOf(y), groups: snapshot(3, 'owner-x', { during: GROUPS.g }).groups }]);
+  write.reject(refused('conflict', '策略已更新'));
+  await flush();
+  assert.match(v.text(), /策略已被别处更新/);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'during');
+});
+
+test('Mac 的新版缺快照后移除：低于提交基线不可选，同代落后须确认，不能低于 rig 已读到的更新版本', async t => {
+  const x = { ...X }, y = node('y', 'rig', { version: [3, 'owner-a'] });
   const v = await open(t, [x, y], { answers: { x: { save: unknownSave } } });
   await v.type(v.labelled('组名')[0], 'draft-only');
   await v.click(v.buttons('保存策略')[0]);
@@ -3537,17 +3593,29 @@ test('Mac 的新版缺快照后移除：保稿不低于核对过的完整版本�
   await v.click(v.buttons('核对保存结果')[0]);
   assert.match(v.text(), /还没同步到本页/);
   v.log.feed({ type: 'DELETED', entry: entryOf(x) });
-  const blocked = async reason => {
-    await flush();
-    await v.click(v.buttons('保留草稿并结束等待')[0]);
-    assert.match(v.text(), reason);
+  const locked = () => {
     assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'draft-only');
+    assert.equal(v.buttons('放弃修改并重新加载').length, 0);
   };
-  await blocked(/低于已知下限/);
+  await flush();
+  assert.equal(v.buttons('保留草稿并结束等待').length, 0, '同代编辑者落后于提交基线');
+  locked();
+  publish(v, y, [4, 'owner-y'], GROUPS);
+  await flush();
+  const before = v.log.queries.length;
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  assert.equal(v.log.queries.length, before, '同代编辑者落后于已知版本，不能直接采用');
+  locked();
   y.version = [5, 'owner-y'];  // 目录尚未同步
-  await blocked(/与选择的版本不符/);
+  await v.click(v.buttons('确认采用旧版基线')[0]);
+  assert.match(v.text(), /与选择的版本不符/);
+  locked();
   publish(v, y, [4, 'owner-z'], GROUPS);
-  await blocked(/低于已知下限/);
+  await flush();
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  assert.match(v.text(), /低于已知下限/);
+  locked();
   publish(v, y, [5, 'owner-y'], GROUPS);
   await flush();
   await v.click(v.buttons('保留草稿并结束等待')[0]);
