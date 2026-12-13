@@ -4233,6 +4233,100 @@ test('重载途中又改了草稿：回包不覆盖新修改，核对入口留�
   assert.ok(v.text().includes('有尚未保存的修改'));
 });
 
+for (const [receipt, cases] of [
+  ['成功', ['旧读先回', '旧读后回', '旧读失败', '新读失败', '目录滞后', '目录追平', '同期重载去重']],
+  ['冲突', ['旧读先回', '旧读后回']],
+  ['结果未知', ['首次核对前']],
+]) for (const scenario of cases) test(`保存期间刷新，保存${receipt}（${scenario}）`, async t => {
+  const spec = { 'old-three': GROUPS.g }, x = { ...X, spec }, y = { ...Y, spec };
+  const save = deferred(), old = deferred(), fresh = deferred(), answers = { save: () => save.promise };
+  const v = await open(t, [x, y], { answers: { x: answers } });
+  const click = label => v.click(v.buttons(label)[0]);
+  const reads = () => v.log.queries.map(q => [q.ref.id, q.operation]);
+  const mac = ['rec-x', 'status'], version = { generation: 4, editor: 'owner-x' };
+  const conflict = receipt === '冲突', draft = receipt === '成功' ? 'saved-four' : 'my-draft';
+  const name = conflict ? 'other-four' : 'saved-four';
+  const check = (group, dirty, note) => {
+    assert.equal(v.labelled('组名')[0].attrs.value, group);
+    assert.equal(v.text().includes('有尚未保存的修改'), dirty);
+    assert.match(v.text(), note);
+    assert.equal(v.log.calls.length, 1);
+  };
+  await v.type(v.labelled('组名')[0], draft);
+  await click('保存策略');
+  assert.deepEqual(reads(), [mac]);
+  assert.deepEqual([lastSave(v.log).ref.id, lastSave(v.log).input.base], ['rec-x', versionOf(X)]);
+  const previous = statusOf({ ...x, leaves: [] });
+  answers.status = () => old.promise;
+  await click('刷新');
+  assert.deepEqual(reads(), [mac, mac]);
+  assert.equal(v.buttons('保存中…').length, 1);
+  const groups = { [name]: GROUPS.g };
+  if (scenario !== '目录滞后') publish(v, x, [4, 'owner-x'], groups);
+  if (scenario === '目录追平') publish(v, y, [4, 'owner-x'], groups);
+  if (receipt === '结果未知') {
+    save.reject(refused('timeout', '等不到回答', 'unknown'));
+    await flush();
+    old.resolve(previous);
+    await flush();
+    check(draft, true, /保存结果未知/);
+    assert.deepEqual(footBar(v).children.map(b => b.attrs.disabled), ['', '']);
+    assert.equal(v.buttons('核对保存结果')[0].attrs.disabled, undefined);
+    assert.doesNotMatch(v.text(), /重新加载/);
+    assert.deepEqual(reads(), [mac, mac]);
+    return;
+  }
+  if (conflict) save.reject(refused('conflict', '策略已变'));
+  else save.resolve({ version });
+  await flush();
+  const note = conflict ? /策略已被别处更新/ : /已保存，新版本是第 4 版/;
+  check(draft, conflict, note);
+  assert.deepEqual(reads(), [mac, mac]);
+  answers.status = () => fresh.promise;
+  await click(conflict ? '放弃修改并重新加载' : '重新加载');
+  assert.deepEqual(reads(), [mac, mac, mac], '一次重载即新查 Mac');
+  const oldFirst = scenario === '旧读先回' || scenario === '同期重载去重';
+  if (oldFirst) {
+    old.resolve(previous);
+    await flush();
+    check(draft, conflict, note);
+  }
+  if (scenario === '同期重载去重') {
+    await click('重新加载');
+    assert.deepEqual(reads(), [mac, mac, mac], '旧读清理后，同期重载仍复用新读');
+  }
+  if (scenario === '新读失败') {
+    v.host.down.add('y');
+    fresh.reject(new Error('没连上'));
+  } else fresh.resolve({ ...statusOf(x), version });
+  await flush();
+  if (scenario === '旧读失败') old.reject(new Error('旧连接超时'));
+  else if (!oldFirst) old.resolve(previous);
+  await flush();
+  const expected = [mac, mac, mac];
+  if (scenario === '新读失败') {
+    check(name, false, /没有重新加载：连不上节点/);
+    expected.push(['rec-y', 'status']);
+  } else if (scenario === '目录滞后') check(name, false, /没有重新加载：锚点已应用的第 4 版还没同步到本页/);
+  else {
+    check(name, false, /锚点：Mac/);
+    assert.doesNotMatch(v.text(), /没有重新加载|策略已被别处更新|已保存，新版本|锚点上没有物理模型服务|旧连接超时/);
+  }
+  assert.deepEqual(reads(), expected);
+  await v.type(v.labelled('组名')[0], 'base-probe');
+  if (scenario === '新读失败') {
+    // 先编辑再重连，避免重连自动载入快照掩盖基线回退。
+    delete answers.status;
+    await click('重试连接');
+    expected.push(mac);
+  }
+  delete answers.save;
+  await click('保存策略');
+  assert.deepEqual(reads(), expected);
+  const probe = lastSave(v.log);
+  assert.deepEqual([v.log.calls.length, probe.ref.id, probe.input.base, Object.keys(probe.input.groups)], [2, 'rec-x', version, ['base-probe']]);
+});
+
 for (const pending of [true, false]) for (const order of ['旧读先回', '旧读后回', '旧读迟到失败', '新读失败']) test(
   `${pending ? '超时后再次核对' : '保存明确冲突'}，显式重载不复用作废的查询（${order}）`, async t => {
   const x = { ...X }, answers = { save: pending ? unknownSave : () => { throw refused('conflict', '本机的策略已经变了'); } };
