@@ -2111,6 +2111,50 @@ function assertNotes(page, row, notes) {
   }
 }
 const offsSent = log => sentOf(log, 'packets.writeOff').map(s => [s.machine, s.msg.grant, s.msg.providerId, s.msg.executionId]);
+for (const [operation, action, note, claimed] of [
+  ['packets.revoke', '收回', '收回结果待确认', 3],
+  ['packets.writeOff', '人工核销', `${NOTE1}核销结果待确认`, 4],
+]) test(`reopened after unanswered ${operation}: the pending row waits for a full record before showing details`, async t => {
+  const writeOff = operation === 'packets.writeOff';
+  const packet = sentPacket({ packetId: R1.packetId, perShareMicroUsd: 2_430_000, shares: 4, remainingShares: 4 - claimed,
+    status: writeOff ? 'exhausted' : 'active', unresolved: writeOff ? [R1] : [] });
+  const { page, log, dialog, list, reads, ctl, reread } = await gatedSent(t, () => [packet], {
+    [operation]: () => { throw new Error('模块没有回应'); },
+  });
+  const subtitles = () => page.all(n => cls(n) === 'g-sub truncate', list.rowOf('Claude')).map(n => n.textContent);
+  const pendingSubtitles = message => {
+    const row = list.rowOf('Claude');
+    assertNotes(page, row, [note]);
+    assert.ok(row.textContent.includes(message), row.textContent);
+    assert.deepEqual(list.items('Claude'), ['核对结果只重读列表，不再收回或核销']);
+    return subtitles();
+  };
+  ctl.gated = true;
+  list.pick('Claude', action);
+  await flush();
+  headClose(page, dialog).fire('click');
+  reads[0].resolve({ packets: [packet] });
+  page.button('发红包').fire('click');
+  reread();
+  await flush();
+  const loading = pendingSubtitles('正在重读列表核对');
+  for (const read of reads.slice(1)) read.reject(new Error('读超时'));
+  await flush();
+  assert.ok(dialog.textContent.includes('读不到发过的红包：读超时'));
+  const failed = pendingSubtitles('点「核对结果」重读');
+  assert.deepEqual({ loading, failed }, { loading: [], failed: [] });
+  list.pick('Claude', '核对结果');
+  await flush();
+  reads.at(-1).resolve({ packets: [{ ...packet, status: writeOff ? 'exhausted' : 'revoked', unresolved: [] }] });
+  await flush();
+  const expiry = new Date(packet.expiresAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  assert.deepEqual(subtitles(), [`每份 $2.43 × 4 · 已领 ${claimed} 份 · ${expiry} 过期`]);
+  assert.doesNotMatch(list.rowOf('Claude').textContent, /结果待确认/);
+  if (writeOff) assert.deepEqual(list.items('Claude'), ['收回已领的也一并停用']);
+  else assert.equal(kebabOf(page, list.rowOf('Claude')), undefined);
+  assert.deepEqual(log.sent.map(s => s.msg.type).filter(type => ['packets.revoke', 'packets.writeOff'].includes(type)), [operation]);
+});
+
 for (const [label, second, note2] of [
   ['succeeds', ctl => { ctl.unresolved = ctl.unresolved.filter(r => r !== R2); return { grantId: R2.grantId, status: 'active', unresolvedCount: 1 }; }, null],
   ['is refused', () => { throw refused('这一轮正在结算'); }, `${NOTE2}没有核销：这一轮正在结算`],

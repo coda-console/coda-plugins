@@ -446,7 +446,7 @@ export function createPacketForm(env) {
   }
   function packetRow(packet) {
     const holder = holderOf(pk.m), check = holder.checks.get(packet.packetId), checking = Boolean(check);
-    const busy = pk.revoking.has(packet.packetId) || pk.writingOff.has(packet.packetId), claimed = packet.shares - packet.remainingShares;
+    const busy = pk.revoking.has(packet.packetId) || pk.writingOff.has(packet.packetId);
     // 待确认、收回与各轮核销的提示各占一行、可换行（行内的 scope 区，不进单行省略的副标题），核销的逐条标明是哪一轮，互不遮盖。
     const notes = [check && `${check.round ? `${roundLabel(check.round)}：` : ''}${checkText(holder, check)}`, holder.revokeErrors.get(packet.packetId),
       ...(holder.writeOffErrors.get(packet.packetId) ?? []).map(one => `${roundLabel(one.round)}：${one.text}`)].filter(Boolean);
@@ -460,7 +460,7 @@ export function createPacketForm(env) {
       ? { label: '继续收回', note: '还有已领的没收回完', danger: true, run: () => revoke(packet) }
       : { label: '收回', note: '已领的也一并停用', danger: true, run: () => revoke(packet) }]];
     return env.shareRow({ key: `pk:${packet.packetId}`, name: packet.agentName, busy,
-      sub: `每份 ${usd(packet.perShareMicroUsd)} × ${packet.shares} · 已领 ${claimed} 份 · ${formatTime(packet.expiresAt)} 过期${rounds.length ? ` · ${rounds.length} 轮待核算` : ''}`,
+      sub: packet === check?.packet ? null : `每份 ${usd(packet.perShareMicroUsd)} × ${packet.shares} · 已领 ${packet.shares - packet.remainingShares} 份 · ${formatTime(packet.expiresAt)} 过期${rounds.length ? ` · ${rounds.length} 轮待核算` : ''}`,
       scope: notes.length ? notes.map(text => h('span', { class: 'g-sub error' }, text)) : null,
       badge: busy ? [pk.writingOff.has(packet.packetId) ? '核销中' : '收回中', 'busy'] : checking ? ['结果待确认', 'busy'] : rounds.length ? ['待核算', 'conflict']
         : PACKET_STATUS[status] ?? PACKET_STATUS.expired,
