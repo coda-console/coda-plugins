@@ -75,7 +75,7 @@ export function createSources({ nodes, sources, refresh }) {
   const root = h('div', { class: 'sources' }, parts.overview, parts.manage);
   const lists = new Map(), results = new Map(), confirming = new Map(), copied = new Map(), expanded = new Set();   // 持有机 → 它的管理列表；Source → 最近一次测试或拉型号；等二次确认的删除（持有机/id → 打开确认时那一版的快照，刷新换了版本也不换绑）；复制结果；展开着的直连信息（记录 ID，重画后保持展开）
   const kept = new Map();       // 持有机/id → 点过「保留此来源」的 { owner, id, name, read }（read：name 来自哪一次读取）：目录里没有它的卡片时，总览上方留着它的编辑入口（只在本页内存里），删掉才撤
-  const removed = new Map();    // 持有机/id → 条件删除成功时取的读取序号：比它更早发出的列表回包里的这一条不再采纳（只管这一个持有机 + id）
+  const removed = new Map();    // 持有机/id → 条件删除成功时的读取序号与已删版本
   const opening = new Map();    // 持有机/id → 在途编辑读取的标记；删除这一条开始时作废，读回来也不挂表单（别机的、之后新发的读取不受影响）
   const deleting = new Map();   // 持有机/id → 未结案的删除 { state: 'busy' | 'unknown' | 'checking' | 'remains' | 'confirm', source: { owner, id, name, revision }, again?, error?, sent?, conflict?, doubt?, clean?, asked? }；不依赖总览里还有没有这条
   // sent：最近一次发出的配置版本；conflict：最近一次回了 409（那一次确定没写）；doubt：这一条有过结果不明的删除（可能已部分完成），一旦置上不再撤；
@@ -119,12 +119,15 @@ export function createSources({ nodes, sources, refresh }) {
     return read;
   }
   // 记下对原持有机的一次成功读取（管理列表或核对删除）：管理列表的条目只换成发出得更晚的读取（seq：条目来自哪一次读取），更早发出的晚到不覆盖；
-  // 条件删除成功之前发出的读取里的那一条不采纳。采纳了就同步这台上的保留项。
+  // 条件删除回执前发出的读取只采纳比已删版本更新的那一条。采纳了就同步这台上的保留项。
   function record(owner, seq, items) {
     if (!lists.has(owner)) lists.set(owner, { state: 'ok' });
     const list = lists.get(owner);
     if (list.seq > seq) return;
-    Object.assign(list, { seq, items: items.filter(item => !(removed.get(`${owner}/${item.id}`) > seq)) });
+    Object.assign(list, { seq, items: items.filter(item => {
+      const deletion = removed.get(`${owner}/${item.id}`);
+      return !deletion || seq > deletion.seq || item.configRevision > deletion.revision;
+    }) });
     settle(owner, list.items, seq);
   }
   // 用原持有机读回的配置列表同步这台上的保留项：有就换成当前名称，明确没有就撤掉入口。只认比它的名称所依据的读取更晚发出的（读失败不到这里，点保留不算读取）。
@@ -161,11 +164,14 @@ export function createSources({ nodes, sources, refresh }) {
     drawOverview();
   }
   // 删除在途时确认与进度留在原处、取消与删除都锁着；明确拒绝写「没有删除」，结果不明的先核对原持有机上还有没有它。
-  function gone(source, text) {
-    if (editingOf(source)) { form = null; epoch++; wipe(); }   // 只有删的正是正在编辑的那条才收表单、清密码框
+  function gone(source, text, deletedRevision = Infinity) {
+    if (editingOf(source) && form.revision <= deletedRevision) { form = null; epoch++; wipe(); }
     results.delete(rowKey(source)); kept.delete(rowKey(source));
-    const list = lists.get(source.owner);   // 确认删掉了：立刻从这台的管理列表撤下，不等重读（重读可能失败；条件删除成功前发出的旧回包不让它重现）
-    if (list?.items) list.items = list.items.filter(item => item.id !== source.id);
+    const list = lists.get(source.owner);
+    // 条件删除的成功回执可能晚于同 ID 重建后的读取。核对确认缺项时则整条撤下。
+    const newer = list?.items?.find(item => item.id === source.id && item.configRevision > deletedRevision);
+    if (newer) text = `已删除「${source.name}」的第 ${deletedRevision} 版。收到回执前，已从 ${nameOf(source.owner)} 读到「${newer.name}」（${source.id}，配置第 ${newer.configRevision} 版）`;
+    else if (list?.items) list.items = list.items.filter(item => item.id !== source.id);
     note = { kind: 'ok', text };
   }
   async function remove(source) {
@@ -191,8 +197,8 @@ export function createSources({ nodes, sources, refresh }) {
       if (!Number.isSafeInteger(source.revision) || source.revision < 1) throw Object.assign(new Error('不知道确认的是哪一版配置，刷新或核对后再删'), { refused: true });
       await admin(source.owner, '/sources/delete', { target: { id: source.id, expectedRevision: source.revision } });
       deleting.delete(key); confirming.delete(key); done = true;
-      removed.set(key, ++reads);
-      gone(source, `已删除「${source.name}」（${nameOf(source.owner)}）`);
+      removed.set(key, { seq: ++reads, revision: source.revision });
+      gone(source, `已删除「${source.name}」（${nameOf(source.owner)}）`, source.revision);
     } catch (error) {
       if (error.status === 409) Object.assign(mine, { state: 'unknown', conflict: true, error: `没有删除：${nameOf(source.owner)} 上的「${source.id}」已不是确认时的配置第 ${source.revision} 版（被更新或重建过），这次什么也没动。${mine.doubt ? '之前结果不明的那次删除仍未决，' : ''}先核对看清现在的这条，要删再确认` });
       else if (error.refused && !mine.again) { deleting.delete(key); confirming.delete(key); note = { kind: 'error', text: `没有删除「${source.name}」：${message(error)}` }; }
@@ -476,6 +482,8 @@ export function createSources({ nodes, sources, refresh }) {
   }
   function drawManage() {
     const owner = chosen(), list = lists.get(owner), gone = Boolean(owner) && !present(owner), options = listed(), missing = unlisted().filter(item => item.owner === owner).length;
+    const count = list?.items ? `${nameOf(owner)} 上有 ${list.items.length} 条来源配置${missing ? `，其中 ${missing} 条目录里还没列出（见上方「持有机上已有、目录里还没列出的来源」）` : ''}` : '';
+    const previous = count ? ` 按已知配置统计，${count}` : '';
     drawnNodes = nodesKey();
     for (const node of options) seen.set(node.owner, node.name);
     fill(parts.manage,
@@ -491,7 +499,7 @@ export function createSources({ nodes, sources, refresh }) {
             options.map(node => h('option', { value: node.owner, selected: !gone && node.owner === owner }, `${node.name}${node.local ? '（本机）' : ''}`)),
             gone ? h('option', { value: owner, selected: true }, `${nameOf(owner)}（已不可用）`) : null)),
         h('p', { class: 'secondary small' }, gone ? `${nameOf(owner)} 已不在机器列表里。` : !owner ? '没有可用的节点。' : !list ? '还没有读取这台机器上的配置。'
-          : list.state === 'loading' ? '读取中…' : list.state === 'error' ? `读不到 ${nameOf(owner)} 的配置：${list.error}` : `${nameOf(owner)} 上有 ${list.items.length} 条来源配置${missing ? `，其中 ${missing} 条目录里还没列出（见上方「持有机上已有、目录里还没列出的来源」）` : ''}`),
+          : list.state === 'loading' ? `读取中…${previous}` : list.state === 'error' ? `读不到 ${nameOf(owner)} 的配置：${list.error}${previous}` : count),
         h('div', { class: 'line' }, act('新建 Source', () => {
           if (locked() || owner !== target || !present(owner)) { drawManage(); return; }   // 只按画出时显示、且仍是当前选择又还在的那台新建（含没重画的旧按钮）
           form = { ...blankForm(), owner }; epoch++; note = null; wipe(); draw();

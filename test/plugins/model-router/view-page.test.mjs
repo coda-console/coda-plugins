@@ -3674,3 +3674,81 @@ test('删除 409 后核对读到目标仍在、同一次读取还带回新增的
   assert.equal(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0].attrs.disabled, '', '未决删除的这一条仍不能编辑');
   assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }]], '只有那一次被拒的删除');
 });
+
+test('条件删除成功回执迟到：已读到同机同 ID 重建的第 2 版，自动重读挂起或 503 也保留入口与计数，只清第 1 版表单', async t => {
+  const { store, plan, replies } = sameIdMachines();
+  const ack = deferred(), reread = deferred(), remove = replies['POST /sources/delete'];
+  replies['POST /sources/delete'] = async (body, owner) => {
+    const result = remove(body, owner);
+    await ack.promise;
+    return result;
+  };
+  const v = await openSameId(t, replies);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '旧稿');
+  const keyBox = v.labelled('API Key')[0];
+  keyBox.value = SECRET;
+  await v.type(keyBox, SECRET);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.equal(store['owner-x'].s1, undefined, '原机已删，成功回执还在路上');
+  store['owner-x'].s1 = entry(1, { name: 'A 重建', configRevision: 2 });
+  v.nodes[0].sources = v.nodes[0].sources.filter(item => item.id !== 's1');
+  await v.click(v.buttons('刷新')[0]);
+  await v.click(v.buttons('重新读取')[0]);
+  const who = 'A 重建（s1 · Mac）', count = 'Mac 上有 3 条来源配置，其中 2 条目录里还没列出';
+  assert.ok(v.shelf().includes(who) && v.text().includes(count));
+  assert.equal(v.labelled('名称')[0].attrs.value, '旧稿');
+  const before = v.admin.calls.length;
+  plan['owner-x'].push(reread);
+  ack.resolve();
+  await flush();
+  const check = () => {
+    assert.ok(v.shelf().includes(who), v.shelf());
+    assert.ok(v.shelf().includes('未发布（n2 · Mac）') && v.shelf().includes('rig 的 s1（s1 · rig）'));
+    assert.ok(v.text().includes(count));
+    assert.ok(v.text().includes('已删除「A 聊天」的第 1 版') && v.text().includes('「A 重建」（s1，配置第 2 版）'));
+    for (const label of ['测试连接', '编辑这条来源']) assert.equal(v.shelfAct(who, label).attrs.disabled, undefined);
+    assert.equal(v.labelled('标识 id').length, 0);
+    assert.equal(keyBox.value, '');
+  };
+  check();
+  assert.ok(v.text().includes('读取中…'));
+  reread.resolve([503, { error: { message: '持有机暂不可用' } }]);
+  await flush();
+  check();
+  assert.ok(v.text().includes('读不到 Mac 的配置：持有机暂不可用'));
+  assert.ok(v.shelf().includes(who + '上次读取的结果，最近一次读取失败'));
+  assert.equal(v.buttons('重新读取')[0].attrs.disabled, undefined);
+  await v.click(v.shelfAct(who, '编辑这条来源'));
+  assert.deepEqual(v.admin.calls.slice(before).map(call => [call.method, call.owner, call.path]),
+    [['GET', 'owner-x', '/sources'], ['GET', 'owner-x', '/sources']], '自动重读与打开编辑各读一次原机');
+  assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.labelled('名称')[0].attrs.value, v.labelled('API Key')[0].value], ['s1', 'A 重建', '']);
+  assert.deepEqual([store['owner-x'].s1.configRevision, store['owner-x'].s1.keySet], [2, true]);
+  delete store['owner-x'].s1;
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(!v.shelf().includes(who) && v.text().includes('Mac 上有 2 条来源配置，其中 1 条目录里还没列出'));
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }]]);
+});
+
+test('目录仍是第 1 版，编辑已从原机读到第 2 版：旧版成功回执不关闭新版表单或清掉草稿', async t => {
+  const ack = deferred();
+  const v = await openSameId(t, {
+    'GET /sources': () => ({ sources: [entry(1, { name: 'A 重建', configRevision: 2 })] }),
+    'POST /sources/delete': () => ack.promise,
+  });
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  assert.equal(v.labelled('名称')[0].attrs.value, 'A 重建');
+  await v.type(v.labelled('名称')[0], '新版草稿');
+  const keyBox = v.labelled('API Key')[0];
+  keyBox.value = SECRET;
+  await v.type(keyBox, SECRET);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  ack.resolve({ id: 's1', deleted: true });
+  await flush();
+  assert.equal(v.labelled('名称')[0].attrs.value, '新版草稿');
+  assert.equal(keyBox.value, SECRET);
+  assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
+  assert.deepEqual(v.admin.posts().map(call => call.body), [{ target: { id: 's1', expectedRevision: 1 } }]);
+});
