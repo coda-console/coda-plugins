@@ -999,6 +999,7 @@ test('新建复用已有 id：持有机拒绝（400），页面原样展示原�
   await v.click(v.buttons('新建来源')[0]);
   assert.equal(v.admin.posts()[0].body.createOnly, true);
   assert.ok(v.text().includes('保存失败：id main 已存在，新建不会覆盖已有的来源与 Key；提交的 API Key 已清除，请重新填写'));
+  assert.deepEqual([v.buttons('核对保存结果').length, v.buttons('新建来源')[0].attrs.disabled, v.labelled('标识 id')[0].attrs.disabled], [0, undefined, undefined], '明确拒绝后可改 id 重试');
   assert.equal(v.labelled('名称')[0].attrs.value, '想覆盖', '非敏感草稿留着');
   assert.equal(v.labelled('API Key')[0].value, '', 'Key 原文在提交时已清掉');
   assert.match(v.labelled('API Key')[0].attrs.placeholder, /上次提交的 Key 已清除/);
@@ -2197,12 +2198,67 @@ test('保存在途时迟到的编辑读取不顶掉正在保存的表单', async
   assert.equal(v.labelled('标识 id').length, 0);
 });
 
-test('来源保存结果不明（连不上或 5xx，只改公开配置）：锁住保存与切换，只读核对原持有机；核对失败可再核对，没写下的可再存，写下了的收起', async t => {
-  let mode = 'down', held = null;
+async function checkQueuedSave(v, submit, id, name) {
+  assert.doesNotMatch(v.text(), /没有这次保存|可以再保存|核对结果：已保存/);
+  assert.match(v.text(), /暂未看到这次保存的结果/);
+  assert.match(v.text(), /「取消」.*不会撤回已发出的请求.*仍可能生效/);
+  assert.deepEqual([submit, '新建 Source', '编辑', '核对保存结果', '取消'].map(label => v.buttons(label)[0].attrs.disabled), ['', '', '', undefined, undefined]);
+  assert.deepEqual(['标识 id', '名称', '目标持有机'].map(label => v.labelled(label)[0].attrs.disabled), ['', '', '']);
+  const before = v.admin.calls.length;
+  await v.click(v.buttons(submit)[0]);
+  await v.type(v.labelled('标识 id')[0], 'other');
+  await v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  assert.equal(v.admin.calls.length, before);
+  assert.equal(v.admin.posts().length, 1);
+  assert.match(v.text(), /写入目标持有机：Mac/);
+  assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.labelled('名称')[0].attrs.value, v.labelled('API Key')[0].value], [id, name, '']);
+}
+
+for (const withKey of [false, true]) test(`新建排队时先读到缺项（${withKey ? '带 Key' : '留空 Key'}）：原请求稍后生效，同 id 同配置仍未决，取消不写入`, async t => {
+  const stored = [];
+  let apply;
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: {
+    'POST /sources': ({ apiKey, apiKeyAction, createOnly, ...config }) => {
+      apply = () => stored.push(entry(5, { ...config, keySet: apiKeyAction === 'set' }));
+      return [502, { error: { message: '网关超时' } }];
+    },
+  } } });
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('名称')[0], '排队新建');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  if (withKey) await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('新建来源')[0]);
+  assert.ok(v.text().includes('保存结果未知：网关超时'), '5xx 也算结果不明');
+  const { body } = v.admin.last();
+  assert.deepEqual([body.createOnly, body.apiKeyAction, body.apiKey], [true, withKey ? 'set' : 'keep', withKey ? SECRET : undefined]);
+  assert.equal(v.labelled('API Key')[0].value, '');
+  const before = v.admin.calls.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  await checkQueuedSave(v, '新建来源', 'n1', '排队新建');
+  assert.ok(!v.text().includes(SECRET));
+  apply();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /Mac 上的「n1」是配置第 1 版，公开字段与这次提交的一致/);
+  assert.match(v.text(), withKey ? /Key：持有机显示已配置.*这次保存仍未决/ : /这次新建仍未确认/);
+  assert.ok(!v.text().includes(SECRET));
+  assert.deepEqual([v.buttons('新建来源')[0].attrs.disabled, v.buttons('核对保存结果').length], ['', 1]);
+  await v.click(v.buttons('取消')[0]);
+  assert.equal(v.labelled('标识 id').length, 0);
+  assert.deepEqual(v.admin.calls.slice(before).map(({ method, path, owner }) => [method, path, owner]), Array(2).fill(['GET', '/sources', 'owner-x']));
+});
+
+test('编辑公开配置排队时先读到打开时版本：核对失败或同版都不重发，原请求生效后只读核对收起', async t => {
+  let readFail = false, held = null, apply;
   const stored = [entry(1, { configRevision: 3 })];
   const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: {
-    'POST /sources': () => { if (mode === 'down') throw new Error('连接中断'); return [502, { error: { message: '网关超时' } }]; },
-    'GET /sources': () => { if (mode === 'readfail') throw new Error('读超时'); return held ?? { sources: stored }; } } } });
+    'POST /sources': ({ name }) => {
+      apply = () => { stored[0] = { ...stored[0], name, configRevision: 4 }; };
+      throw new Error('连接中断');
+    },
+    'GET /sources': () => { if (readFail) throw new Error('读超时'); return held ?? { sources: stored }; } } } });
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
   await v.type(v.labelled('名称')[0], '改名');
   await v.click(v.buttons('保存')[0]);
@@ -2213,19 +2269,18 @@ test('来源保存结果不明（连不上或 5xx，只改公开配置）：锁�
   await v.pick(v.labelled('目标持有机')[0], 'owner-y');
   assert.equal(v.admin.posts().length, 1, '不盲重发');
   assert.ok(v.text().includes('编辑 s1'));
-  v.admin.calls.length = 0;
-  mode = 'readfail';
+  assert.equal(v.admin.posts()[0].body.expectedRevision, 3);
+  const before = v.admin.calls.length;
+  readFail = true;
   await v.click(v.buttons('核对保存结果')[0]);
-  assert.deepEqual(v.admin.calls.map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-x']], '只读原持有机');
+  assert.deepEqual(v.admin.calls.slice(before).map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-x']], '只读原持有机');
   assert.ok(v.text().includes('核对失败：读不到 Mac 的配置（读超时），保存结果仍未知，可以再核对'));
-  mode = 'ok';
+  readFail = false;
   await v.click(v.buttons('核对保存结果')[0]);
-  assert.ok(v.text().includes('核对结果：Mac 上没有这次保存，可以再保存'));
-  assert.equal(v.labelled('名称')[0].attrs.value, '改名', '非敏感草稿留着');
-  await v.click(v.buttons('保存')[0]);
-  assert.ok(v.text().includes('保存结果未知：网关超时'), '5xx 也算结果不明');
-  // 持有机上其实写下了：公开内容与版本都对得上才算。核对途中重复点、取消都不收。
-  stored[0] = { ...stored[0], name: '改名', configRevision: 4 };
+  await checkQueuedSave(v, '保存', 's1', '改名');
+  assert.equal(inCard(v, cards(v)[0], '删除')[0].attrs.disabled, '');
+  // 原请求现在才写下。核对途中重复点、取消都不收。
+  apply();
   const gate = deferred();
   held = gate.promise;
   await v.click(v.buttons('核对保存结果')[0]);
@@ -2236,7 +2291,7 @@ test('来源保存结果不明（连不上或 5xx，只改公开配置）：锁�
   await flush();
   assert.ok(v.text().includes('核对结果：已保存「改名」到 Mac（配置第 4 版）'));
   assert.equal(v.labelled('标识 id').length, 0, '确认写下了才收起');
-  assert.equal(v.admin.calls.filter(call => call.path === '/sources' && call.method === 'GET').length >= 3, true);
+  assert.deepEqual(v.admin.calls.slice(before).map(({ method, path, owner }) => [method, path, owner]), Array(4).fill(['GET', '/sources', 'owner-x']), '三次核对与成功后的重读均只读原机');
 });
 
 test('设置或清除 Key 的保存结果不明：公开配置与 Key 分开陈述，keySet 与版本都不拿来归因，保持未决并给人工出口；不留 Key 原文', async t => {

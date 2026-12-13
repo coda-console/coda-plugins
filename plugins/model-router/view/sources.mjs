@@ -345,9 +345,8 @@ export function createSources({ nodes, sources, refresh }) {
   }
   // 只读核对：读原持有机上的这条来源（读到的列表也记进管理列表，目录还没列出的由总览上方给出入口），公开配置与 Key 分开说。
   // 只改公开配置（keep）：编辑时内容一致且版本比打开时新 → 已保存；新建时同 id 同配置可能原本就有，保持未决。
-  // 编辑时版本没变、新建时没有这条 → 没保存；其余没法确认，草稿留着，再保存会被持有机按版本或 createOnly 拒绝。
+  // 列表读取可以先于排队的保存返回。新建时没读到、编辑时还在原版本，都不能据此解锁重发。
   // 设置或清除 Key 的：keySet 只说明有没有 Key，新版本加相同公开字段证明不了换的是这次的 Key，版本没变也证明不了 Key 没动（配置写下前 Key 就可能已变）。
-  // 所以只陈述看得到的事实、保持未决（新建时持有机上根本没有这条除外）；出口是这条来源的「测试连接」（卡片上，目录还没列出时在总览上方），或取消后重新打开再保存。
   async function verifySave() {
     const own = form;
     if (own?.phase !== 'unknown') return;
@@ -360,7 +359,7 @@ export function createSources({ nodes, sources, refresh }) {
       draw(); return;
     }
     const entry = lists.get(owner).items.find(item => item.id === config.id) ?? null;
-    const where = nameOf(owner), same = sameConfig(config, entry), untouched = editing ? entry?.configRevision === revision : !entry;
+    const where = nameOf(owner), same = sameConfig(config, entry);
     if (action === 'keep' && editing && same && entry.configRevision > revision) {
       note = { kind: 'ok', text: `核对结果：已保存「${entry.name}」到 ${where}（配置第 ${entry.configRevision} 版）` };
       form = null; wipe();
@@ -368,16 +367,17 @@ export function createSources({ nodes, sources, refresh }) {
       await reread(owner);
       return;
     }
-    const matchingCreate = !editing && same;
-    if ((action === 'keep' && !matchingCreate) || (!editing && !entry)) {
-      own.phase = undefined; own.rekey = action === 'set';
-      const rekey = own.rekey ? '；提交的 API Key 已清除，请重新填写' : '';
-      own.note = { kind: 'error', text: untouched ? `核对结果：${where} 上没有这次保存，可以再保存${rekey}`
-        : `核对结果：${where} 上的「${config.id}」${entry ? `是配置第 ${entry.configRevision} 版，与这次提交的不一致` : '已不在了'}，没法确认这次保存；草稿留着，再保存会被持有机拒绝，不会覆盖别处的修改` };
+    if (editing ? action === 'keep' && entry?.configRevision <= revision : !entry) {
+      own.phase = 'unknown';
+      const current = editing ? `「${config.id}」是配置第 ${entry.configRevision} 版（打开时是第 ${revision} 版）` : `还没读到「${config.id}」`;
+      own.note = { kind: 'error', text: `核对结果：${where} 上${current}。暂未看到这次保存的结果，可以再核对。` };
+    } else if (action === 'keep' && (editing || !same)) {
+      own.phase = undefined;
+      own.note = { kind: 'error', text: `核对结果：${where} 上的「${config.id}」${entry ? `是配置第 ${entry.configRevision} 版，与这次提交的不一致` : '已不在了'}，没法确认这次保存；草稿留着，再保存会被持有机拒绝，不会覆盖别处的修改` };
     } else {
       own.phase = 'unknown';
       const facts = !entry ? `${where} 上已没有「${config.id}」`
-        : `公开配置：${where} 上的「${config.id}」是配置第 ${entry.configRevision} 版${editing ? (untouched ? '（与打开表单时相同）' : `（打开表单时是第 ${revision} 版）`) : ''}，公开字段${same ? '与这次提交的一致' : '与这次提交的不一致'}；Key：持有机显示${entry.keySet ? '已配置' : '未配置'}`;
+        : `公开配置：${where} 上的「${config.id}」是配置第 ${entry.configRevision} 版${editing ? (entry.configRevision === revision ? '（与打开表单时相同）' : `（打开表单时是第 ${revision} 版）`) : ''}，公开字段${same ? '与这次提交的一致' : '与这次提交的不一致'}；Key：持有机显示${entry.keySet ? '已配置' : '未配置'}`;
       own.note = { kind: 'error', text: action === 'keep'
         ? `核对结果：${facts}。这条来源可能早已存在，这次新建仍未确认。可以再核对，或点「取消」放弃草稿、保留现有配置。如需修改，请重新打开编辑。`
         : `核对结果：${facts}。有没有 Key 确认不了是不是这次提交的${action === 'set' ? ' Key' : '清除'}，版本没变也不能说明 Key 没动过，这次保存仍未决。可以再核对；或点这条来源的「测试连接」（总览里它的卡片上；目录还没列出时在上方「持有机上已有、目录里还没列出的来源」里）用持有机现存的 Key 试连，试连成功也不说明是这次的 Key；要按这次的意图改，点「取消」后在同一处点「编辑」或「编辑这条来源」从持有机重新读取、重新填写再保存` };
@@ -452,6 +452,7 @@ export function createSources({ nodes, sources, refresh }) {
       field('额外请求头 headers（可选，JSON 对象；凭据请用 API Key）', area('headers', '额外请求头 headers', '{"x-team": "demo"}')),
       field('额外请求体 extraBody（可选，JSON 对象，作为请求体顶层默认值）', area('extraBody', '额外请求体 extraBody', '{"temperature": 0.2}')),
       form.note ? h('p', { class: form.note.kind === 'ok' ? 'ok' : form.note.kind === 'error' ? 'warn' : 'secondary' }, form.note.text) : null,
+      phase === 'unknown' ? h('p', { class: 'warn small' }, '「取消」只放弃这张表单，不会撤回已发出的请求，原请求仍可能生效。') : null,
       phase === 'unknown' || phase === 'checking' ? h('div', { class: 'line' }, act(phase === 'checking' ? '核对中…' : '核对保存结果', verifySave, { disabled: phase === 'checking' })) : null,
       h('div', { class: 'line bar' }, act('取消', cancel, { disabled: form.busy || phase === 'saving' || phase === 'checking' }),
         act(phase === 'saving' ? '保存中…' : form.editing ? '保存' : '新建来源', submit, { disabled: !idle })));
