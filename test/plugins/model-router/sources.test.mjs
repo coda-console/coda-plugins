@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { activate, deactivate } from '../../../plugins/model-router/main.mjs';
-import { PROTOCOLS, normalizeSource, requestHeaders } from '../../../plugins/model-router/lib/protocols.mjs';
+import { PROTOCOLS, normalizeSource, publicConfig, requestHeaders } from '../../../plugins/model-router/lib/protocols.mjs';
 import { MAX_BODY } from '../../../plugins/model-router/lib/source-admin.mjs';
 import { SourceStore } from '../../../plugins/model-router/lib/source-store.mjs';
 import { SourceService } from '../../../plugins/model-router/lib/source-service.mjs';
@@ -94,6 +94,31 @@ test('协议校验：非法 id、name、protocol、baseUrl、authMode、headers�
   for (const [input, pattern] of cases) assert.match(problemOf(input) ?? '', pattern, JSON.stringify(input)?.slice(0, 120));
   assert.equal(normalizeSource(base({ authMode: 'none' })).problem, undefined);
   assert.equal(normalizeSource(base({ models: [] })).problem, undefined);
+});
+
+test('共用规整：持有机存下的公开配置就是 normalizeSource 的结果，publicConfig 只取配置字段；拿掉 Buffer 后校验、按字节的上限与拒绝语义照旧', t => {
+  const input = base({ name: ' 名 ', baseUrl: 'https://x.com/v1/', authMode: 'header', authHeader: 'X-K', models: [' a', 'a '], headers: { 'X-Org': 'o' }, capabilities: ['text', 'text'] });
+  const store = new SourceStore(tempDir(t));
+  const record = store.save(input, { apiKeyAction: 'set', apiKey: KEY });
+  assert.deepEqual(publicConfig(record), normalizeSource(input).source);
+  assert.deepEqual(Object.keys(record).filter(key => !Object.hasOwn(publicConfig(record), key)).sort(), ['configRevision', 'keySet', 'updatedAt']);
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'Buffer');
+  delete globalThis.Buffer;
+  t.after(() => Object.defineProperty(globalThis, 'Buffer', saved));
+  assert.deepEqual(normalizeSource(input).source, publicConfig(record));
+  // 按 UTF-8 字节算：41 个 200 字的汉字型号是 1 + 41 × 603 = 24724 字节，超 24 KiB（按字符只有 8324）；40 个是 24121 字节，照收。
+  const models = n => Array.from({ length: n }, (_, i) => '汉'.repeat(199) + String.fromCharCode(0x4e00 + i));
+  assert.match(problemOf(base({ models: models(41) })) ?? '', /models 序列化后至多 24576 字节/);
+  assert.equal(problemOf(base({ models: models(40) })), undefined);
+  // extraBody {"a":"…"}：8 + 3 × 5458 + 2 = 16384 字节恰好到上限，多一个字节就拒绝。
+  const fill = '汉'.repeat(5458);
+  assert.equal(problemOf(base({ extraBody: { a: `${fill}xx` } })), undefined);
+  assert.match(problemOf(base({ extraBody: { a: `${fill}xxx` } })) ?? '', /extraBody 序列化后至多 16384 字节/);
+  // 未知字段（含读回条目才有的 keySet、configRevision）在校验时拒绝，不被丢掉；大小写不同的重复请求头拒绝，不合并。
+  assert.match(problemOf({ ...input, keySet: true }) ?? '', /不认识 keySet/);
+  assert.match(problemOf(record) ?? '', /不认识 configRevision/);
+  assert.match(problemOf(base({ headers: { 'X-A': 'a', 'x-a': 'b' } })) ?? '', /headers 的头 x-a 重复/);
+  assert.throws(() => store.save(base({ headers: { 'X-A': 'a', 'x-a': 'b' } })), /重复/);
 });
 
 test('requestHeaders：鉴权按协议默认与 authMode，Key 为 null 或 none 不带鉴权头', () => {

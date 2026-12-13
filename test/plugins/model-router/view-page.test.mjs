@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { deferred, flush, openPage } from '../view-dom.mjs';
 import { leafId, snapshot } from './harness.mjs';
+import { normalizeSource } from '../../../plugins/model-router/lib/protocols.mjs';
 
 process.env.TZ = 'UTC';
 const KIND = 'model-router/policy@1';
@@ -1903,6 +1904,136 @@ test('新建结果不明，核对到同 id 另有内容：不当成功，草稿�
   fail = false;
   await v.click(v.buttons('新建来源')[0]);
   assert.equal(v.admin.posts().at(-1).body.createOnly, true);
+});
+
+// 本地假持有机：提交的配置经 lib 的 normalizeSource 存下（与真持有机同一套规整），版本加一、keySet 按 Key 动作，带上运行信息；`alter` 再改存下的配置，然后回包丢失。不合规的照持有机回 400、什么也不写。
+const lossyHolder = (stored, alter = source => source) => body => {
+  const { apiKeyAction, apiKey, expectedRevision, createOnly, ...config } = body, { source, problem } = normalizeSource(config);
+  if (problem) return [400, { error: { message: problem } }];
+  const at = stored.findIndex(item => item.id === source.id), old = stored[at];
+  const next = { ...alter(source), recordId: leafId(70), owner: 'owner-x', location: 'Mac', baseUrlHost: 'n.example.com', ready: false, lastError: '探测失败：HTTP 500', updatedAt: NOW,
+    keySet: apiKeyAction === 'set' || (apiKeyAction === 'keep' && Boolean(old?.keySet)), configRevision: (old?.configRevision ?? 0) + 1 };
+  stored.splice(at < 0 ? stored.length : at, 1, next);
+  throw new Error('连接中断');
+};
+// 编辑 s1，填一份要规整的草稿：名称首尾空白、地址结尾斜杠、鉴权头与请求头名大写、型号重复带空白；能力沿用读到的 ['text', 'vision', 'text']。
+async function editMessy(v) {
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '  规整名 ');
+  await v.type(v.labelled('接口地址 baseUrl')[0], ' https://n.example.com/v1// ');
+  await v.pick(v.labelled('鉴权方式')[0], 'header');
+  await v.type(v.labelled('鉴权头名')[0], 'X-Token');
+  await v.type(v.labelled('型号列表')[0], ' m1 \nm1\n m2 ');
+  await v.type(v.labelled('额外请求头 headers')[0], '{"X-Org": "acme"}');
+  await v.type(v.labelled('额外请求体 extraBody')[0], '{"temperature": 0.2}');
+}
+// 模拟没有 Node 全局的浏览器：核对期间拿掉 Buffer。
+async function withoutBuffer(work) {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'Buffer');
+  delete globalThis.Buffer;
+  try { assert.equal(typeof Buffer, 'undefined'); await work(); } finally { Object.defineProperty(globalThis, 'Buffer', saved); }
+}
+
+test('核对保存结果与持有机共用 normalizeSource：名称、地址、头名、型号与能力规整后一致即结案；读回的版本、keySet 与运行信息不混入比较；页面没有 Buffer 也能核对', async t => {
+  const stored = [entry(1, { configRevision: 3, keySet: true, capabilities: ['text', 'vision', 'text'] })];
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': lossyHolder(stored) } } });
+  await editMessy(v);
+  await v.click(v.buttons('保存')[0]);
+  assert.ok(v.text().includes('保存结果未知：连接中断'));
+  assert.deepEqual([stored[0].name, stored[0].baseUrl, stored[0].authHeader, stored[0].headers, stored[0].models, stored[0].capabilities],
+    ['规整名', 'https://n.example.com/v1', 'x-token', { 'x-org': 'acme' }, ['m1', 'm2'], ['text', 'vision']], '持有机存下的是规整后的配置，与提交的原文不同');
+  await withoutBuffer(() => v.click(v.buttons('核对保存结果')[0]));
+  assert.ok(v.text().includes('核对结果：已保存「规整名」到 Mac（配置第 4 版）'));
+  assert.equal(v.labelled('标识 id').length, 0, '确认写下了才收起');
+  assert.equal(v.admin.posts().length, 1);
+});
+
+test('核对保存结果：规整后仍有实际字段差异（含持有机没按规整存下的）就不当成功，草稿留着', async t => {
+  for (const [label, alter] of [
+    ['少了一个型号', source => ({ ...source, models: ['m1'] })],
+    ['能力不同', source => ({ ...source, capabilities: ['text'] })],
+    ['请求头值不同', source => ({ ...source, headers: { 'x-org': 'other' } })],
+    ['请求头名没小写', source => ({ ...source, headers: { 'X-Org': 'acme' } })],
+    ['名称没去空白', source => ({ ...source, name: '  规整名 ' })],
+    ['extraBody 不同', source => ({ ...source, extraBody: { temperature: 0.3 } })],
+    ['已停用', source => ({ ...source, enabled: false })],
+  ]) {
+    const stored = [entry(1, { configRevision: 3, keySet: true, capabilities: ['text', 'vision', 'text'] })];
+    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': lossyHolder(stored, alter) } } });
+    await editMessy(v);
+    await v.click(v.buttons('保存')[0]);
+    await withoutBuffer(() => v.click(v.buttons('核对保存结果')[0]));
+    assert.ok(v.text().includes('核对结果：Mac 上的「s1」是配置第 4 版，与这次提交的不一致，没法确认这次保存；草稿留着'), label);
+    assert.ok(!v.text().includes('核对结果：已保存'), label);
+    assert.deepEqual([v.labelled('标识 id').length, v.labelled('名称')[0].attrs.value, v.labelled('鉴权头名')[0].attrs.value], [1, '  规整名 ', 'X-Token'], `${label}：草稿留着`);
+    assert.equal(v.admin.posts().length, 1, label);
+  }
+});
+
+test('设置 Key 的保存结果不明：公开配置按共用规整判断一致与否，Key 仍不凭公开字段或 keySet 结案；提交时已清掉 Key 原文', async t => {
+  for (const [label, alter, same] of [['规整后一致', undefined, true], ['规整后不一致', source => ({ ...source, models: ['m1'] }), false]]) {
+    const stored = [entry(1, { configRevision: 3, keySet: false, capabilities: ['text', 'vision', 'text'] })];
+    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': lossyHolder(stored, alter) } } });
+    await editMessy(v);
+    await v.type(v.labelled('API Key')[0], SECRET);
+    await v.click(v.buttons('保存')[0]);
+    assert.equal(v.admin.posts()[0].body.apiKey, SECRET, '只在这一次请求体里');
+    assert.ok(v.labelled('API Key').every(box => box.value === ''), `${label}：提交即清空密码框`);
+    await withoutBuffer(() => v.click(v.buttons('核对保存结果')[0]));
+    const text = v.text();
+    assert.ok(text.includes(`公开配置：Mac 上的「s1」是配置第 4 版（打开表单时是第 3 版），公开字段${same ? '与这次提交的一致' : '与这次提交的不一致'}；Key：持有机显示已配置`), label);
+    assert.ok(text.includes('这次保存仍未决') && !text.includes('核对结果：已保存') && !text.includes(SECRET), label);
+    assert.deepEqual([v.labelled('标识 id').length, v.buttons('保存')[0].attrs.disabled, v.buttons('核对保存结果').length], [1, '', 1], `${label}：仍未决、保存锁着`);
+    assert.equal(v.admin.posts().length, 1, label);
+  }
+});
+
+test('extraBody 里超出范围的数字（1e400 解析成 Infinity）：不发出会被序列化成 null 的保存，就地提示、草稿与原机都不变；改成有限数字或显式 null 后保存、回执丢失，keep 按原机收到的配置核对结案，核对零写入', async t => {
+  for (const [label, fixed, expected] of [['有限数字', '{"limit": 1e300}', { limit: 1e300 }], ['显式 null', '{"limit": null}', { limit: null }]]) {
+    const stored = [entry(1, { configRevision: 3, keySet: true })], received = [], holder = lossyHolder(stored);
+    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': body => { received.push(body); return holder(body); } } } });
+    await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+    await v.type(v.labelled('名称')[0], '新名');
+    for (const overflow of ['{"limit": 1e400}', '{"deep": [{"x": -1e400}]}']) {
+      await v.type(v.labelled('额外请求体 extraBody')[0], overflow);
+      await v.click(v.buttons('保存')[0]);
+      assert.equal(v.admin.posts().length, 0, `${label}：${overflow} 不发保存`);
+      assert.ok(v.text().includes('extraBody 含非有限数字'), `${label}：就地提示`);
+      assert.deepEqual([v.labelled('标识 id').length, v.labelled('名称')[0].attrs.value, v.labelled('额外请求体 extraBody')[0].textContent, v.buttons('保存')[0].attrs.disabled],
+        [1, '新名', overflow, undefined], `${label}：草稿留着、可改了再存`);
+      assert.deepEqual([stored[0].configRevision, stored[0].extraBody], [3, {}], `${label}：原机没被写成 null`);
+    }
+    await v.type(v.labelled('额外请求体 extraBody')[0], fixed);
+    await v.click(v.buttons('保存')[0]);
+    assert.ok(v.text().includes('保存结果未知：连接中断'), label);
+    assert.deepEqual([received.length, received[0].extraBody, received[0].apiKeyAction, stored[0].extraBody, stored[0].configRevision], [1, expected, 'keep', expected, 4], `${label}：原机收到并存下的就是填的值`);
+    v.admin.calls.length = 0;
+    await v.click(v.buttons('核对保存结果')[0]);
+    assert.ok(v.text().includes('核对结果：已保存「新名」到 Mac（配置第 4 版）'), label);
+    assert.deepEqual(v.admin.calls.map(call => call.method), ['GET', 'GET'], `${label}：核对与结案后的重读都只读、零写入`);
+    assert.equal(received.length, 1, label);
+  }
+});
+
+test('提交前的非有限数字检查只管 extraBody、不靠深递归：4500 层只含有限数字的 extraBody 照常发出，由持有机按原深度规则拒绝；headers 里的数字也照原路径由持有机拒绝；草稿都留着，没有调用栈异常', async t => {
+  const stored = [entry(1, { configRevision: 3, keySet: true })], received = [], holder = lossyHolder(stored);
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': body => { received.push(body); return holder(body); } } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  const deep = `${'{"a":'.repeat(4500)}1${'}'.repeat(4500)}`;
+  for (const [label, key, text, problem] of [
+    ['深层有限数字', '额外请求体 extraBody', deep, '保存失败：extraBody 嵌套超过 16 层'],
+    ['headers 里的数字', '额外请求头 headers', '{"x-a": 1e400}', '保存失败：headers.x-a 须为至多 1024 个字符、不含换行与控制字符的字符串'],
+  ]) {
+    await v.type(v.labelled(key)[0], text);
+    await v.click(v.buttons('保存')[0]);
+    const page = v.text();
+    assert.ok(page.includes(problem), label);
+    assert.ok(!/stack|调用栈|非有限数字/i.test(page), `${label}：不报调用栈溢出，也不替 headers 提前判定`);
+    assert.deepEqual([v.labelled('标识 id').length, v.labelled(key)[0].textContent, v.buttons('保存')[0].attrs.disabled, v.buttons('核对保存结果').length], [1, text, undefined, 0], `${label}：明确拒绝，草稿留着、可改了再存`);
+    assert.deepEqual([stored[0].configRevision, stored[0].extraBody, stored[0].headers], [3, {}, {}], `${label}：原机什么也没写`);
+    await v.type(v.labelled(key)[0], '');
+  }
+  assert.equal(received.length, 2, '两次都照原路径发给持有机');
 });
 
 test('删除在途：确认与进度留在原处，取消与删除都锁着、重复点只发一次，这一条不能编辑；结果不明先核对原持有机', async t => {

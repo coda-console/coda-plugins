@@ -8,7 +8,7 @@
 // 同一持有机上同一 id 的保存与删除互斥（按持有机 + id 认，别机的同名来源不受影响）。删除一律是条件删除：绑定确认时看到的持有机、id 与配置版本，版本对不上持有机回 409、什么也没动。
 // 409 只证明那一次没写：只有没有过结果不明的删除、核对到原机上是另一版且仍在，才给「保留此来源」零写入结束这次删除。
 // 外来文字（名称、地址、型号、错误）只经 textContent / 文本节点渲染。
-import { AUTH_MODES, CAPABILITIES, PROTOCOLS } from '../lib/protocols.mjs';
+import { AUTH_MODES, CAPABILITIES, PROTOCOLS, finiteProblem, normalizeSource, publicConfig } from '../lib/protocols.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
 
 export const PROTOCOL_LABELS = {
@@ -55,9 +55,12 @@ const formOf = (owner, entry) => ({
 // 决定「测试 / 拉型号」连的是哪里的字段：协议、地址、鉴权与普通请求头（规整后比较）。
 const connectionOf = config => JSON.stringify([config.protocol, config.baseUrl.trim().replace(/\/+$/, ''), config.authMode, config.authMode === 'header' ? (config.authHeader ?? '').trim().toLowerCase() : '',
   Object.entries(config.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]).sort()]);
-// 核对保存结果时比较持有机上的条目与提交的配置：按持有机的规整规则（去空白、去结尾斜杠、头名小写、型号去重）比非密字段。
-const shapeOf = config => JSON.stringify([config.name.trim(), config.protocol, config.baseUrl.trim().replace(/\/+$/, ''), config.authMode, config.authMode === 'header' ? config.authHeader.toLowerCase() : '',
-  [...new Set(config.models.map(model => model.trim()).filter(Boolean))], Object.entries(config.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]), config.extraBody ?? {}, [...new Set(config.capabilities)], config.enabled]);
+// 核对保存结果：提交的配置经持有机保存时的同一个 normalizeSource 得出应存下的公开配置，与读回条目的公开配置逐字比较（不含 keySet、版本与运行信息）；
+// 提交的配置规整不了（持有机会拒绝）或没有这条，都算不一致。
+const sameConfig = (sent, entry) => {
+  const { source } = normalizeSource(sent);
+  return Boolean(source && entry) && JSON.stringify(publicConfig(source)) === JSON.stringify(publicConfig(entry));
+};
 const jsonObject = (text, label) => {
   if (!text.trim()) return {};
   let value;
@@ -276,10 +279,16 @@ export function createSources({ nodes, sources, refresh }) {
     if (lost()) { drawForm(); return; }   // 只重画出提示，不留一条目标回来后过时的错误
     if (deleting.has(formKey())) { refuse(`${nameOf(formOwner())} 上「${form.id.trim()}」的删除还没结案，先等删除完成或核对删除结果`); return; }
     if (form.rekey && !keyUsed() && !form.clearKey && form.authMode !== 'none') { refuse('上次提交的 API Key 已清除，请重新填写后再保存；不改 Key 就点「取消」重新打开'); return; }
-    let body;
-    try { body = { ...configOf(), ...keyFields(), ...(form.editing ? { expectedRevision: form.revision } : { createOnly: true }) }; } catch (error) { refuse(message(error)); return; }
+    // 请求与核对共用这一次取得的非密配置；extraBody 里的非有限数字发出去会被静默写成 null（持有机收 null），就地拒绝、不发。headers 的值须为字符串，照原路径由持有机拒绝。
+    let config, body;
+    try {
+      config = configOf();
+      const odd = finiteProblem(config.extraBody);
+      if (odd) throw new Error(`extraBody ${odd}（如超出范围的 1e400），发出去会被改成 null；改成有限数字或 null 后再保存`);
+      body = { ...config, ...keyFields(), ...(form.editing ? { expectedRevision: form.revision } : { createOnly: true }) };
+    } catch (error) { refuse(message(error)); return; }
     const own = form, owner = formOwner(), editing = form.editing, action = body.apiKeyAction;
-    own.sent = { owner, editing, action, config: configOf(), revision: form.revision };
+    own.sent = { owner, editing, action, config, revision: form.revision };
     own.phase = 'saving'; own.note = null; own.rekey = false;
     opening.clear();   // 保存一开始，此前发出的编辑读取都作废：晚到的回包不挂表单，也不清这次保存的提示与草稿
     wipe();
@@ -317,7 +326,7 @@ export function createSources({ nodes, sources, refresh }) {
       draw(); return;
     }
     const entry = read.items.find(item => item.id === config.id) ?? null;
-    const where = nameOf(owner), same = Boolean(entry) && shapeOf(entry) === shapeOf(config), untouched = editing ? entry?.configRevision === revision : !entry;
+    const where = nameOf(owner), same = sameConfig(config, entry), untouched = editing ? entry?.configRevision === revision : !entry;
     if (action === 'keep' && same && (!editing || entry.configRevision > revision)) {
       note = { kind: 'ok', text: `核对结果：已${editing ? '保存' : '新建'}「${entry.name}」到 ${where}（配置第 ${entry.configRevision} 版）` };
       form = null; wipe();
