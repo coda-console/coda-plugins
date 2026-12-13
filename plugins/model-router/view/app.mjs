@@ -254,10 +254,11 @@ async function verify(keep) {
   const current = node?.owner === target.owner && !(dropped.get(target.id) > sentAt);
   let { version } = result;
   const atBase = compare(version, mine.base) === 0;
-  // 原节点仍是提交基线且没有回退时放回候选。若需重连，等它读完再判断本次核对回复是否过时。
+  // 原节点答复普通核对且记录仍有效就放回候选。若需重连，等它读完再判断本次核对回复是否过时。
   let render = drawFoot;
-  const checkBase = !keep && current && atBase && compare(version, mine.floor) >= 0;
-  if (checkBase) {
+  const restore = !keep && current;
+  const checkBase = restore && atBase && compare(version, mine.floor) >= 0;
+  if (restore) {
     failed.delete(target.id);
     if (!anchorNode()) {
       await refresh();
