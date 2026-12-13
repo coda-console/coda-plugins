@@ -136,10 +136,11 @@ export function createSources({ nodes, sources, refresh }) {
       const deletion = removed.get(`${owner}/${item.id}`);
       return !deletion || seq > deletion.seq || item.configRevision > deletion.revision;
     }) });
-    // 只有原机成功读取确认缺项才撤掉这一条，目录缺项不算删除。
+    // 保存或删除成功前发出的读取不能证明刚保存或重建的来源已消失。
     const ids = new Set(list.items.map(item => item.id));
     for (const [key, result] of results) {
-      if (result.owner === owner && !ids.has(result.id)) results.delete(key);
+      if (result.owner !== owner || result.state === 'gone' || ids.has(result.id)) continue;
+      if (seq > result.saveSeq && seq > (removed.get(key)?.seq ?? 0)) invalidate(key, result);
     }
     for (const item of list.items) resultFor(item, owner);
     settle(owner, list.items, seq);
@@ -174,13 +175,20 @@ export function createSources({ nodes, sources, refresh }) {
   // ——— 已保存 Source 的快捷动作（发往它的持有机） ———
   // 原机读取与目录共用已见的最高版本。新版接替旧请求，落后入口既拿不到结果也不能发起请求。
   const checkHint = '配置版本落后或未知，请刷新目录并在原持有机上点「重新读取」核对。';
-  function resultFor(source, owner = source.owner) {
+  // 换掉请求对象，只留失效的版本。旧目录重画或同版回包都不能恢复操作资格。
+  function invalidate(key, { owner, id, revision }) {
+    results.set(key, { owner, id, revision, state: 'gone' });
+  }
+  function resultFor(source, owner = source.owner, saved = false) {
     const { id, configRevision: revision } = source;
     if (!Number.isSafeInteger(revision) || revision < 1) return;
     const key = rowKey({ owner, id }), result = results.get(key);
-    if (result?.revision === revision) return result;
+    if (result?.revision === revision) {
+      if (result.state === 'gone') return;
+      if (!saved) return result;
+    }
     if (result && result.revision > revision) return;
-    const current = { owner, id, revision };
+    const current = { owner, id, revision, saveSeq: saved ? reads : result?.saveSeq ?? 0 };
     results.set(key, current);
     return current;
   }
@@ -188,7 +196,7 @@ export function createSources({ nodes, sources, refresh }) {
     if (!event.currentTarget.isConnected || !result || result.state === 'loading') return;
     const key = rowKey(result), { owner, id, revision } = result;
     if (results.get(key) !== result) return;
-    const mine = { owner, id, revision, kind, state: 'loading' };
+    const mine = { owner, id, revision, saveSeq: result.saveSeq, kind, state: 'loading' };
     results.set(key, mine); drawOverview();
     try {
       const data = await admin(owner, kind === 'test' ? '/sources/test' : '/sources/models', { id });
@@ -202,8 +210,7 @@ export function createSources({ nodes, sources, refresh }) {
   // 删除在途时确认与进度留在原处、取消与删除都锁着；明确拒绝写「没有删除」，结果不明的先核对原持有机上还有没有它。
   function gone(source, text, deletedRevision = Infinity) {
     if (editingOf(source) && form.revision <= deletedRevision) { form = null; epoch++; wipe(); }
-    const key = rowKey(source), result = results.get(key);
-    if (result && !(result.revision > deletedRevision)) results.delete(key);
+    const key = rowKey(source);
     kept.delete(key);
     const list = lists.get(source.owner);
     // 条件删除的成功回执可能晚于同 ID 重建后的读取。核对确认缺项时则整条撤下。
@@ -236,6 +243,7 @@ export function createSources({ nodes, sources, refresh }) {
       await admin(source.owner, '/sources/delete', { target: { id: source.id, expectedRevision: source.revision } });
       deleting.delete(key); confirming.delete(key); done = true;
       removed.set(key, { seq: ++reads, revision: source.revision });
+      if (!(results.get(key)?.revision > source.revision)) invalidate(key, source);
       gone(source, `已删除「${source.name}」（${nameOf(source.owner)}）`, source.revision);
     } catch (error) {
       mine.refusedStatus = error.refused ? error.status : undefined;
@@ -373,8 +381,7 @@ export function createSources({ nodes, sources, refresh }) {
     draw();
     try {
       const saved = await sendAdmin(request);
-      const key = savingKey();
-      if (!(results.get(key)?.revision > saved.configRevision)) results.set(key, { owner, id: config.id, revision: saved.configRevision });
+      resultFor({ id: config.id, configRevision: saved.configRevision }, owner, true);
       note = { kind: 'ok', text: `已${editing ? '保存' : '新建'}「${saved.name}」到 ${nameOf(owner)}（配置第 ${saved.configRevision} 版）` };
       form = null;
       draw();

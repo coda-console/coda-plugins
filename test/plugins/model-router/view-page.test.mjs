@@ -831,7 +831,8 @@ test('编辑别的机器的来源：写入目标锁定为它的持有机', async
 });
 
 test('单条动作：测试连接、拉取型号发往这条来源的持有机，就地展示结果与耗时；失败原样展示', async t => {
-  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/models': (body, owner) => (owner === 'owner-y' ? [502, { error: { message: '拉不到型号列表：HTTP 500' } }] : { ids: ['m-a', 'm-b'] }),
+  const entries = { 'owner-x': SOURCES.filter(source => source.owner === 'owner-x') };
+  const v = await openSources(t, undefined, { admin: { entries, replies: { 'POST /sources/models': (body, owner) => (owner === 'owner-y' ? [502, { error: { message: '拉不到型号列表：HTTP 500' } }] : { ids: ['m-a', 'm-b'] }),
     'POST /sources/test': (body, owner) => (owner === 'owner-y' ? { ok: false, status: 401, latencyMs: 7, error: 'HTTP 401' } : body.id === 's2' ? { ok: true, checked: 'config', latencyMs: 1, models: [] } : { ok: true, status: 200, models: ['m-a'], latencyMs: 42 }) } } });
   v.admin.calls.length = 0;
   await v.click(inCard(v, cards(v)[0], '测试连接')[0]);
@@ -968,6 +969,139 @@ test('已存连接 · 目录落后时旧卡不能测试或拉型号，追平后�
   assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [
     ['owner-x', '/sources/test', { id: 's1' }], ['owner-x', '/sources/models', { id: 's1' }],
   ]);
+});
+
+test('已存连接 · 原机确认缺项后，落后的目录和此前最高版都不能操作同 ID 重建的来源', async t => {
+  let sources = [original];
+  const v = await savedTests(t, true, { 'GET /sources': () => ({ sources }),
+    'POST /sources/models': () => ({ ids: sources[0].models }) });
+  const actions = () => ['拉取型号', '测试连接'].map(label => v.buttons(label)[0]);
+  const old = actions();
+  sources = [rebuilt];
+  await v.press('重新读取');
+  assert.deepEqual(actions().map(button => button.attrs.disabled), ['', '']);
+  sources = [];
+  await v.press('重新读取');
+  const next = { ...rebuilt, name: '重建来源', configRevision: 5, baseUrlHost: 'next.example.com', models: ['重建型号'] };
+  sources = [next];
+  const checkBlocked = async source => {
+    assert.ok(v.row().includes(source.baseUrlHost));
+    const stale = actions();
+    for (const button of [...old, ...stale]) await v.click(button);
+    assert.deepEqual(v.admin.posts(), []);
+    assert.deepEqual(stale.map(button => button.attrs.disabled), ['', '']);
+    assert.match(v.row(), /刷新.*重新读取/);
+    assert.doesNotMatch(v.row(), /重建型号/);
+  };
+  await checkBlocked(original);
+  await v.publish(null);
+  await v.publish(rebuilt);
+  await checkBlocked(rebuilt);
+  await v.publish(next);
+  assert.deepEqual(v.admin.posts(), []);
+  await v.press('拉取型号');
+  assert.match(v.row(), /next.example.com.*1 个型号：重建型号/);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/models', { id: 's1' }]]);
+});
+
+for (const remove of [false, true]) test(`已存连接 · ${remove ? '条件删除成功但重读失败' : '原机确认缺项'}后同版旧卡失效，迟到回复不干扰重建后的测试`, async t => {
+  let reply = { sources: [original] };
+  const models = deferred();
+  const v = await savedTests(t, true, { 'GET /sources': () => reply, 'POST /sources/models': () => models.promise });
+  const old = ['测试连接', '拉取型号'].map(label => v.buttons(label)[0]);
+  await v.press(remove ? '拉取型号' : '测试连接');
+  if (remove) {
+    reply = [503, { error: { message: '重读失败' } }];
+    await v.press('删除');
+    await v.press('删除这条来源');
+    assert.match(v.text(), /已删除「旧来源」/);
+  } else {
+    reply = { sources: [] };
+    await v.press('重新读取');
+  }
+  reply = { sources: [rebuilt] };
+  const expected = remove ? [
+    ['owner-x', '/sources/models', { id: 's1' }],
+    ['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 3 } }],
+  ] : [['owner-x', '/sources/test', { id: 's1' }]];
+  const posts = () => v.admin.posts().map(call => [call.owner, call.path, call.body]);
+  for (const button of old) await v.click(button);
+  for (const label of ['测试连接', '拉取型号']) await v.press(label);
+  assert.deepEqual(posts(), expected);
+  assert.match(v.row(), /旧来源.*测试连接.*拉取型号.*刷新.*重新读取/);
+  for (const label of ['测试连接', '拉取型号']) assert.equal(v.buttons(label)[0].attrs.disabled, '');
+  await v.press('重新读取');
+  await v.publish(null);
+  assert.match(v.row(), /新来源（s1 · Mac）/);
+  assert.deepEqual(posts(), expected);
+  await v.press('测试连接');
+  await v.publish(rebuilt);
+  if (remove) models.resolve({ ids: ['迟到型号'] });
+  else v.requests[0].reject(new Error('迟到错误'));
+  await flush();
+  assert.match(v.row(), /新来源.*测试中…/);
+  assert.doesNotMatch(v.text(), /迟到型号|迟到错误/);
+  v.requests.at(-1).resolve(connected('新型号')); await flush();
+  assert.match(v.row(), /新来源.*new.example.com.*连接成功.*新型号/);
+  assert.deepEqual(posts(), [...expected, ['owner-x', '/sources/test', { id: 's1' }]]);
+});
+
+test('已存连接 · 新建成功前发出的空列表晚到，不作废第 1 版，保存后新读到缺项才作废', async t => {
+  const before = deferred(), after = deferred(), created = entry(1, { name: '首次保存' });
+  let reply = before.promise;
+  const v = await savedTests(t, false, { 'GET /sources': () => reply, 'POST /sources': () => created });
+  await v.press('新建 Source');
+  await v.type(v.labelled('标识 id')[0], created.id);
+  await v.type(v.labelled('名称')[0], created.name);
+  await v.type(v.labelled('接口地址 baseUrl')[0], created.baseUrl);
+  reply = after.promise;
+  await v.press('新建来源');
+  assert.match(v.text(), /已新建「首次保存」到 Mac（配置第 1 版）/);
+  assert.deepEqual(v.admin.calls.map(call => [call.owner, call.method, call.path]), [
+    ['owner-x', 'GET', '/sources'], ['owner-x', 'POST', '/sources'], ['owner-x', 'GET', '/sources'],
+  ]);
+  before.resolve({ sources: [] }); await flush();
+  after.resolve({ sources: [created] }); await flush();
+  assert.match(v.row(), /首次保存（s1 · Mac）/);
+  assert.equal(v.buttons('测试连接')[0].attrs.disabled, undefined);
+  await v.publish(created);
+  assert.match(v.row(), /首次保存.*配置第 1 版/);
+  assert.equal(v.admin.posts().length, 1, '同版重读与发布不自动探测');
+  for (const label of ['测试连接', '拉取型号']) assert.equal(v.buttons(label)[0].attrs.disabled, undefined);
+  await v.press('测试连接');
+  v.tests(1);
+  v.requests[0].resolve(connected('首版型号')); await flush();
+  assert.match(v.row(), /连接成功.*首版型号/);
+  await v.press('拉取型号');
+  assert.match(v.row(), /2 个型号：m-a、m-b/);
+  reply = { sources: [] };
+  await v.press('重新读取');
+  assert.doesNotMatch(v.row(), /m-a/);
+  for (const label of ['测试连接', '拉取型号']) {
+    assert.equal(v.buttons(label)[0].attrs.disabled, '');
+    await v.press(label);
+  }
+  assert.deepEqual(v.admin.posts().slice(1).map(call => [call.owner, call.path, call.body]), [
+    ['owner-x', '/sources/test', { id: 's1' }], ['owner-x', '/sources/models', { id: 's1' }],
+  ]);
+});
+
+test('已存连接 · 删除前发出的旧列表被过滤，不算确认重建的新版缺项', async t => {
+  const old = deferred();
+  let reply = { sources: [original] };
+  const v = await savedTests(t, true, { 'GET /sources': () => reply });
+  reply = old.promise;
+  await v.press('重新读取');
+  reply = [503, { error: { message: '重读失败' } }];
+  await v.press('删除');
+  await v.press('删除这条来源');
+  await v.publish(rebuilt);
+  await v.press('测试连接');
+  old.resolve({ sources: [original] }); await flush();
+  assert.match(v.row(), /新来源.*测试中…/);
+  v.requests[0].resolve(connected('新版型号')); await flush();
+  assert.match(v.row(), /新来源.*连接成功.*新版型号/);
+  v.tests(1);
 });
 
 for (const when of ['恢复前', '恢复后', '旧入口显示期间回包', '已完成']) test(`已存连接 · 目录暂缺，旧列表不接管新版测试（${when}）`, async t => {
@@ -5601,6 +5735,7 @@ test('删除超时后核对的读取挂起，之后发出的列表读取先读�
     assert.ok(unsettledPanel(v).includes(keep ? 'Mac 上「A 重建」（s1，配置第 2 版）' : '请重新核对删除结果'), `${when}：${unsettledPanel(v)}`);
     assert.equal(v.buttons('保留此来源').length, keep, `${when}：只在最新读取确认新版后可保留`);
     assert.ok(v.shelf().includes('A 重建（s1 · Mac）') && v.shelf().includes('未发布（n2 · Mac）') && v.shelf().includes('rig 的 s1（s1 · rig）'), `${when}：${v.shelf()}`);
+    assert.equal(v.shelfAct('A 重建（s1 · Mac）', '测试连接').attrs.disabled, undefined, `${when}：过时空列表和读取失败不使新版失效`);
     assert.equal(v.shelfAct('A 重建（s1 · Mac）', '编辑这条来源').attrs.disabled, '', `${when}：未决时编辑锁着`);
     assert.equal(v.labelled('名称')[0]?.attrs.value, '旧稿', `${when}：草稿留着`);
     assert.equal(v.buttons('保存')[0].attrs.disabled, '', `${when}：未决保护仍在，表单冻结`);
