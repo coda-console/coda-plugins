@@ -563,6 +563,63 @@ test('群名就地编辑：Esc、点 ×（鼠标、触屏、键盘）都还原�
   assert.deepEqual(sentOf(log, 'groupRename'), [], '取消、还原从不写');
 });
 
+for (const how of ['×', 'Esc', '✓', '回车', '新输入后失焦']) {
+  test(`群名就地编辑：触屏按下 ×、失焦后 pointercancel 不写不丢稿，随后可用${how}`, async t => {
+    const { page, log } = await open(t);
+    await openGroup(page, '小组');
+    const input = titleInput(page), no = labeled(page, '取消改名'), ok = labeled(page, '保存群名');
+    const touch = { pointerType: 'touch', pointerId: 1 };
+    type(input, '草稿');
+    no.fire('pointerdown', touch);
+    await blur(input, null);
+    assert.deepEqual(sentOf(log, 'groupRename'), []);
+    no.fire('pointercancel', touch);
+    await flush();
+    assert.deepEqual(sentOf(log, 'groupRename'), []);
+    assert.ok(!page.text().includes('群名已更新'));
+    assert.equal(input.value, '草稿');
+    assert.ok(!disabled(input) && [no, ok].every(button => !button.hidden && !disabled(button)));
+
+    if (how === '×') no.click();
+    else if (how === '✓') ok.click();
+    else if (how === '新输入后失焦') { type(input, '新稿'); await blur(input); }
+    else { input.focus(); await press(input, how === 'Esc' ? 'Escape' : 'Enter'); }
+    await flush();
+    const cancel = how === '×' || how === 'Esc', title = how === '新输入后失焦' ? '新稿' : '草稿';
+    assert.deepEqual(sentOf(log, 'groupRename'), cancel ? [] : [[{ group: GROUP, title }, 'a']]);
+    if (cancel) assert.equal(input.value, '小组');
+  });
+}
+
+test('群名就地编辑：按下 × 后没有失焦也没有点击，手势结束后普通失焦仍提交一次', async t => {
+  const { page, log } = await open(t);
+  await openGroup(page, '小组');
+  const input = titleInput(page), no = labeled(page, '取消改名');
+  const touch = { pointerType: 'touch', pointerId: 1 };
+  type(input, '保留');
+  no.fire('pointerdown', touch);
+  no.fire('pointercancel', touch);
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupRename'), []);
+  await blur(input);
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '保留' }, 'a']]);
+});
+
+test('群名就地编辑：触屏按住 ✓ 时只有对应的 pointercancel 才补交失焦保存', async t => {
+  const { page, log } = await open(t);
+  await openGroup(page, '小组');
+  const input = titleInput(page), ok = labeled(page, '保存群名');
+  type(input, '新名');
+  ok.fire('pointerdown', { pointerType: 'touch', pointerId: 2 });
+  await blur(input);
+  ok.fire('pointercancel', { pointerId: 1 });
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupRename'), []);
+  ok.fire('pointercancel', { pointerId: 2 });
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '新名' }, 'a']]);
+});
+
 test('群名就地编辑：真正失焦时有效脏稿提交一次；Tab 经过 ✓ 不算离开；未改、只差首尾空白不写，空名就地报错不写', async t => {
   const { page, log } = await open(t, { answer: { groupSnapshot: () => titled() } });
   await openGroup(page, '小组');

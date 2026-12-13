@@ -277,7 +277,7 @@ const renameInput = h('input', { type: 'text', placeholder: '新群名', 'aria-l
 const renameNo = h('button', { class: 'btn small quiet icon', type: 'button', 'aria-label': '取消改名', title: '取消改名（Esc）' }, '×');
 const renameOk = h('button', { class: 'btn small icon', type: 'button', 'aria-label': '保存群名', title: '保存群名（回车）' }, '✓');
 const editing = [renameInput, renameNo, renameOk];
-let rename = null, drawing = false, pressing = false;
+let rename = null, drawing = false, pressing = null;
 
 // 对一份改名草稿做改动：绑着的就是输入框，收起了的在 drafts 里（改完人没动过、已有晚于回执的读的就删掉）。
 function renameDraft(key, change) {
@@ -298,6 +298,7 @@ function bindRename() {
   const info = ui.open ? ui.data?.groups.find(one => one.group === ui.open && one.active) : null;
   const key = info ? `${scope()}|${info.group}` : null;
   if (rename?.key !== key) {
+    pressing = null;
     if (rename && (rename.rev !== rename.synced || fresh <= rename.held)) drafts.set(`rename|${rename.key}`, { value: renameInput.value, base: rename.base, rev: rename.rev, synced: rename.synced, rejected: rename.rejected, held: rename.held });
     const saved = key ? drafts.get(`rename|${key}`) : null;
     drafts.delete(`rename|${key}`);
@@ -321,6 +322,7 @@ function syncRename(info) {
   flag(renameOk, 'disabled', !rename || !ui.data?.certActive || locked('rename', rename.group));
 }
 async function saveTitle(how) {
+  pressing = null;
   const r = rename;
   if (!r) return;
   const slot = slotOf(r.who, 'rename', r.group), info = ui.data?.groups.find(one => one.group === r.group), raw = renameInput.value, title = raw.trim(), rev = r.rev;
@@ -341,6 +343,7 @@ async function saveTitle(how) {
   }) });
 }
 function cancelTitle() {
+  pressing = null;
   const r = rename;
   if (!r) return;
   const slot = slotOf(r.who, 'rename', r.group);
@@ -367,13 +370,24 @@ for (const node of editing) {
 }
 for (const node of [renameNo, renameOk]) {
   node.addEventListener('mousedown', event => event.preventDefault());
-  node.addEventListener('pointerdown', event => { if (event.pointerType !== 'mouse') pressing = true; });
-  node.addEventListener('pointercancel', () => { pressing = false; if (!editing.includes(document.activeElement)) saveTitle('blur'); });
+  node.addEventListener('pointerdown', event => {
+    if (event.pointerType !== 'mouse') pressing = { node, id: event.pointerId };
+  });
+  const release = event => {
+    if (pressing?.node !== node || pressing.id !== event.pointerId) return false;
+    pressing = null;
+    return true;
+  };
+  node.addEventListener('pointerup', release);
+  // × 的手势中断时保留草稿，只有 ✓ 中断时才补交按住期间的失焦。
+  node.addEventListener('pointercancel', event => {
+    if (release(event) && node === renameOk && !editing.includes(document.activeElement)) saveTitle('blur');
+  });
 }
-renameNo.addEventListener('click', () => { pressing = false; cancelTitle(); });
-renameOk.addEventListener('click', () => { pressing = false; saveTitle('ok'); });
-renameInput.addEventListener('input', () => { if (rename) rename.rev = ++stamp; syncRename(); });
-renameInput.addEventListener('focus', () => { pressing = false; });
+renameNo.addEventListener('click', cancelTitle);
+renameOk.addEventListener('click', () => saveTitle('ok'));
+renameInput.addEventListener('input', () => { pressing = null; if (rename) rename.rev = ++stamp; syncRename(); });
+renameInput.addEventListener('focus', () => { if (!drawing) pressing = null; });
 
 const names = (list, fallback) => list.map(one => one.name || shortAuthor(one.author) || fallback).join('、');
 const tail = key => (typeof key === 'string' ? key.slice(-4) : '');
