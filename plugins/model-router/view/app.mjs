@@ -232,7 +232,7 @@ async function save() {
   const sent = revision, groups = toGroups(draft), tried = {};
   try {
     const { version } = await viaAnchor('save', { groups, base }, { safe: false, tried });
-    invalidateReloads();   // 成功和明确冲突都说明基线已变，保存期间的刷新可能还在读旧版。
+    invalidateReloads();   // 成功、冲突或部分生效时，保存期间的刷新可能还在读旧版。
     base = version; saved = groups;
     // 保存途中又改过草稿：提交的是旧的那一版，新的修改还没保存。
     dirty = revision !== sent;
@@ -241,8 +241,10 @@ async function save() {
     if (error?.code === 'conflict') {
       invalidateReloads();
       saveNote = { kind: 'error', text: '策略已被别处更新，你的修改没有保存。请重新加载最新的策略再改', reload: true };
-    } else if (ANSWERED.has(error?.code) || error?.effects === 'none') saveNote = { kind: 'error', text: `保存失败：${message(error)}` };
-    else {
+    } else if (ANSWERED.has(error?.code) || error?.effects === 'none') {
+      if (error.effects === 'some') invalidateReloads();
+      saveNote = { kind: 'error', text: `保存失败：${message(error)}` };
+    } else {
       // 结果不明（超时、断开）：草稿留着、不重发，保存锁到核对出结果或手动结束等待；viaAnchor 已把这个锚点标为连不上，后面的读都换到下一个可达的节点。
       pending = { node: tried.node, groups, base, revision: sent, checking: false, reloadable: false, floor: base };
       saveNote = { kind: 'error', text: `保存结果未知：${message(error)}。可能已经保存，草稿留着、不会重发；点「核对保存结果」只读查询 ${tried.node.name} 的现状` };

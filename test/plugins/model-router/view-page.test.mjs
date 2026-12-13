@@ -5012,6 +5012,7 @@ test('重载途中又改了草稿：回包不覆盖新修改，核对入口留�
 for (const [receipt, cases] of [
   ['成功', ['旧读先回', '旧读后回', '旧读失败', '新读失败', '目录滞后', '目录追平', '同期重载去重']],
   ['冲突', ['旧读先回', '旧读后回']],
+  ['部分生效但写盘失败', ['旧读先回', '旧读后回']],
   ['结果未知', ['首次核对前']],
 ]) for (const scenario of cases) test(`保存期间刷新，保存${receipt}（${scenario}）`, async t => {
   const spec = { 'old-three': GROUPS.g }, x = { ...X, spec }, y = { ...Y, spec };
@@ -5020,7 +5021,8 @@ for (const [receipt, cases] of [
   const click = label => v.click(v.buttons(label)[0]);
   const reads = () => v.log.queries.map(q => [q.ref.id, q.operation]);
   const mac = ['rec-x', 'status'], version = { generation: 4, editor: 'owner-x' };
-  const conflict = receipt === '冲突', draft = receipt === '成功' ? 'saved-four' : 'my-draft';
+  const conflict = receipt === '冲突', partial = receipt === '部分生效但写盘失败';
+  const draft = receipt === '成功' || partial ? 'saved-four' : 'my-draft';
   const name = conflict ? 'other-four' : 'saved-four';
   const check = (group, dirty, note) => {
     assert.equal(v.labelled('组名')[0].attrs.value, group);
@@ -5053,10 +5055,18 @@ for (const [receipt, cases] of [
     return;
   }
   if (conflict) save.reject(refused('conflict', '策略已变'));
+  else if (partial) save.reject(refused('write_failed', '新策略 4 已在本机内存生效，但policy.json 没写下（磁盘已满），重启后会退回旧策略', 'some'));
   else save.resolve({ version });
   await flush();
   const note = conflict ? /策略已被别处更新/ : /已保存，新版本是第 4 版/;
-  check(draft, conflict, note);
+  if (partial) {
+    check(draft, true, /保存失败：新策略 4 已在本机内存生效，但policy\.json 没写下（磁盘已满），重启后会退回旧策略/);
+    assert.doesNotMatch(v.text(), /已保存，新版本|保存结果未知|核对保存结果/);
+    assert.equal(v.buttons('放弃修改')[0].attrs.disabled, undefined);
+    await click('放弃修改');
+  }
+  const checkBeforeReload = () => partial ? check('old-three', false, /锚点：Mac/) : check(draft, conflict, note);
+  checkBeforeReload();
   assert.deepEqual(reads(), [mac, mac]);
   answers.status = () => fresh.promise;
   await click(conflict ? '放弃修改并重新加载' : '重新加载');
@@ -5065,7 +5075,7 @@ for (const [receipt, cases] of [
   if (oldFirst) {
     old.resolve(previous);
     await flush();
-    check(draft, conflict, note);
+    checkBeforeReload();
   }
   if (scenario === '同期重载去重') {
     await click('重新加载');
@@ -5076,6 +5086,7 @@ for (const [receipt, cases] of [
     fresh.reject(new Error('没连上'));
   } else fresh.resolve({ ...statusOf(x), version });
   await flush();
+  if (partial && !oldFirst) check(name, false, /锚点：Mac/);
   if (scenario === '旧读失败') old.reject(new Error('旧连接超时'));
   else if (!oldFirst) old.resolve(previous);
   await flush();
@@ -5090,6 +5101,7 @@ for (const [receipt, cases] of [
   }
   assert.deepEqual(reads(), expected);
   await v.type(v.labelled('组名')[0], 'base-probe');
+  if (partial) assert.equal(v.log.calls.length, 1);
   if (scenario === '新读失败') {
     // 先编辑再重连，避免重连自动载入快照掩盖基线回退。
     delete answers.status;
