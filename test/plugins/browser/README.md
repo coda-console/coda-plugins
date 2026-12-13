@@ -25,21 +25,28 @@ node test/plugins/browser/web-round.mjs check ./trial/round.json /path/to/saved/
 
 ## 自检和证据范围
 
-对照客户端 [普通页面](https://github.com/coda-console/coda-client/blob/6b91aae0740d5371b50e85d3fb7108fd0219d251/Tests/Browser/actions.html)、[可见性与跨页条件](https://github.com/coda-console/coda-client/blob/6b91aae0740d5371b50e85d3fb7108fd0219d251/Tests/Browser/README.md#L69-L72) 和 [异步点击用例](https://github.com/coda-console/coda-client/blob/e3de971337434dd859e95fb85f524ae5f4a6c68f/Tests/CodaMobileTests/BrowserActionChecks.swift#L296-L340)。按钮和表格在同一 `figure`，更新时保留原 `tbody` 和筛选 `dd`，让客户端核实同一区域的变化。
+对照客户端 [普通页面](https://github.com/coda-console/coda-client/blob/312f3150f9f341e6c079f5b0480e8afda1f47d12/Tests/Browser/actions.html)、[可见性与跨页条件](https://github.com/coda-console/coda-client/blob/312f3150f9f341e6c079f5b0480e8afda1f47d12/Tests/Browser/README.md#L69-L72) 和 [异步点击用例](https://github.com/coda-console/coda-client/blob/312f3150f9f341e6c079f5b0480e8afda1f47d12/Tests/CodaMobileTests/BrowserActionChecks.swift#L296-L350)。按钮和表格在同一 `figure`，更新时保留原 `tbody` 和筛选 `dd`，让客户端核实同一区域的变化。
 
-默认 `node --test test/plugins/browser/web-round.test.mjs` 检查首页结构、静态切片和实际文件核对的正反例，跳过 WebKit。设置 `WEB_ROUND_CLIENT` 后才运行专项。它只指定客户端仓路径，测试始终从下列固定提交读取脚本。可在临时目录中从需求分支取得干净检出。已有匹配的 Playwright WebKit 时可省去浏览器安装。
+默认 `node --test test/plugins/browser/web-round.test.mjs` 检查首页结构、静态切片和实际文件核对的正反例，跳过 WebKit。设置 `WEB_ROUND_CLIENT` 后才运行专项。它只指定客户端仓路径，测试始终从下列固定提交读取脚本。以下在临时目录按合入提交独立检出。脚本 SHA-256 应为 `8079632295289a2a4bff603f89440ca64e67020eb3056b1c871746db6be8492e`。已有匹配的 Playwright WebKit（webkit-2104）时可省去浏览器安装。
 
 ```sh
+(
+set -e
 deps=$(mktemp -d)
-git clone --single-branch --branch req/7d90acdb-8f7b-466b-8c24-a70805cc0dce \
-  https://github.com/coda-console/coda-client.git "$deps/coda-client"
-git -C "$deps/coda-client" checkout --detach e3de971337434dd859e95fb85f524ae5f4a6c68f
-npm install --prefix "$deps" --ignore-scripts playwright-core@1.49.1
+trap 'rm -rf "$deps"' EXIT
+rev=312f3150f9f341e6c079f5b0480e8afda1f47d12
+git init -q "$deps/coda-client"
+git -C "$deps/coda-client" fetch --depth=1 https://github.com/coda-console/coda-client.git "$rev"
+git -C "$deps/coda-client" checkout --detach "$rev"
+shasum -a 256 "$deps/coda-client/Sources/CodaUI/Resources/BrowserActions.js"
+npm install --prefix "$deps" --ignore-scripts --save-exact playwright-core@1.49.1
 "$deps/node_modules/.bin/playwright-core" install webkit
-NODE_PATH="$deps/node_modules" WEB_ROUND_CLIENT="$deps/coda-client" \
+TMPDIR="$deps" NODE_PATH="$deps/node_modules" WEB_ROUND_CLIENT="$deps/coda-client" \
   node --test test/plugins/browser/web-round.test.mjs
+)
 ```
 
-- 专项在 Playwright WebKit 的 1024×768 和 320×568 视口拦截全部请求，只按顺序提供本轮首页和两个在架切片。只读加载指定提交的 `BrowserActions.js`，观察、点击、核实效果、换快照，逐格比较页面提取结果。核对各页引用后，用统一测试 ID 将提取值交仓内生成器，写出临时文件再执行原 `check`。此处未运行 Swift、原生隔离脚本环境或授权链。
+- 专项在 Playwright WebKit 的 1024×768 和 320×568 视口各跑两个独立页面，拦截全部请求。正例从「全部」首页开始，仅观察、复核并点击「应用筛选」。确认同文档内生效后，独立核对「在架」的来源、排序、版本、列和页次，模拟新任务绑定整表范围。重新观察取引用，从第一页提取，保持整表权限复核并点击「下一页」，换快照后重取第二页。只按顺序提供首页和两个在架切片。逐页核对来源与每一格后，用统一测试 ID 将提取值交仓内生成器，写出临时文件再执行原 `check`。
+- 反例在「全部」首页模拟已冻结整表范围，筛选按钮仍可用。核对首页提取后，分别检查 `verify` 和 `execute` 拒绝筛选，无点击事件、页面变化或额外请求。原生流程复核失败即停止，这里单独探测执行端。两例只加载指定提交的 `BrowserActions.js`，未运行 Swift、原生隔离脚本环境或本人授权链。
 - [隔离宿主专项](../../../plugins/browser/README.md#跨仓专项)验证合成会话、签名回执、制件和取段，未操作真实网页或保存面板。
 - 真实模型、原生客户端、本人授权和实际保存须在同一轮按上面步骤另验，并记录跨会话拒绝和撤权结果。自检通过不能替代这项证据。

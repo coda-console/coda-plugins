@@ -106,13 +106,20 @@ const client = process.env.WEB_ROUND_CLIENT;
 test('WebKit 同文档筛选和翻页，客户端重取可见来源与每一格', { skip: !client }, async t => {
   const { webkit } = createRequire(import.meta.url)('playwright-core');
   const actions = execFileSync('git', ['-C', client, 'show',
-    'e3de971337434dd859e95fb85f524ae5f4a6c68f:Sources/CodaUI/Resources/BrowserActions.js'], { encoding: 'utf8' });
+    '312f3150f9f341e6c079f5b0480e8afda1f47d12:Sources/CodaUI/Resources/BrowserActions.js'], { encoding: 'utf8' });
   const browser = await webkit.launch();
   t.after(() => browser.close());
   const site = 'https://catalog.invalid';
   for (const viewport of [{ width: 1024, height: 768 }, { width: 320, height: 568 }]) {
+    const size = `${viewport.width}×${viewport.height}`;
+    await t.test(size + ' 全部整表授权拒绝筛选', t => round(t, viewport, true));
+    await t.test(size + ' 筛选后授权在架整表并翻页', t => round(t, viewport, false));
+  }
+
+  async function round(t, viewport, denyFilter) {
     const { read, check, revision, marker, pages: expected } = fixture(t);
     const tab = await browser.newPage({ viewport });
+    t.after(() => tab.close());
     const files = ['all-1.html', 'stock-1.json', 'stock-2.json'];
     let requests = 0;
     await tab.context().route('**/*', route => {
@@ -126,55 +133,110 @@ test('WebKit 同文档筛选和翻页，客户端重取可见来源与每一格'
     await tab.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const document = await tab.evaluateHandle(() => window.document);
     let snapshot = 1;
-    const act = (phase, action = {}) => {
+    let workbook = denyFilter;
+    const act = (phase, action = {}, useWorkbook = false) => {
       const args = { phase, action, site, snapshot, documentID: 'doc', prefix: 'ref' + snapshot,
-        deadline: Date.now() + 30000, workbook: true };
+        deadline: Date.now() + 30000, workbook: useWorkbook };
       return tab.evaluate(`(({phase,action,site,snapshot,documentID,prefix,deadline,workbook}) => {
         ${actions}
       })(${JSON.stringify(args)})`);
     };
-    assert.deepEqual(await act('bind'), {});
-    const pages = [];
-    for (const [filter, page, pageCount, button] of [
-      ['全部', 1, 3, '应用筛选'], ['在架', 1, 2, '下一页'], ['在架', 2, 2],
-    ]) {
+    const headers = ['状态', '编号', '说明', '空列', '备注', '数量', '可用', '原文'];
+    const facts = filter => ['图册目录', '公共馆藏', '合成馆甲 / 读者乙', filter,
+      '编号升序', '唯一入库序号升序', revision, '2'];
+    async function checkScope(filter, count, rows) {
+      assert.deepEqual([await tab.textContent('caption'), ...await tab.locator('dl dd').allTextContents()], facts(filter));
+      assert.deepEqual(await tab.locator('th').allTextContents(), headers);
+      assert.deepEqual(await tab.locator('tbody td').allTextContents(), rows.flat().map(cell => cell ?? ''));
+      assert.equal(await tab.textContent('nav'), `第 1 页 共 ${count} 页`);
+    }
+    async function observe() {
       assert.ok(await tab.evaluate(d => d === window.document, document));
-      const { content, error } = await act('execute', { kind: 'observe' });
+      const action = { kind: 'observe' };
+      assert.deepEqual(await act('verify', action, workbook), {});
+      const { content, error } = await act('execute', action);
       assert.equal(content?.state, 'complete', `${viewport.width} snapshot ${snapshot}: ${error}`);
-      const ref = label => {
-        const entry = content.data.find(item => item.label === label && !item.disabled);
+      assert.deepEqual(await act('verify', action), {});
+      return (role, label) => {
+        const entry = content.data.find(item => item.role === role && item.label === label && !item.disabled);
         assert.ok(entry, label);
-        return entry.ref;
+        return entry;
       };
-      const tableId = ref('图册目录');
-      const result = await act('execute', { kind: 'extract', format: 'table', ref: tableId, page });
+    }
+    async function extract(table, filter, page, pageCount, rows) {
+      const action = { kind: 'extract', format: 'table', ref: table.ref, page };
+      assert.deepEqual(await act('verify', action, workbook), table);
+      const result = await act('execute', action, workbook);
       assert.equal(result.content?.state, 'complete', result.error);
-      assert.deepEqual(result.evidence, ['图册目录', '公共馆藏', '合成馆甲 / 读者乙', filter,
-        '编号升序', '唯一入库序号升序', revision, '2']);
+      assert.deepEqual(result.evidence, facts(filter));
       const data = result.content.data;
-      assert.equal(data.tableId, tableId);
+      assert.equal(data.tableId, table.ref);
       assert.equal(data.page, page);
       assert.equal(data.pageCount, pageCount);
       assert.equal((await tab.content()).includes(marker), page === 2);
       assert.equal(requests, snapshot);
-      assert.deepEqual(data.headers, expected[0].headers);
-      const rows = filter === '在架' ? expected[page - 1].rows : [
-        ['下架', '0006', '旧版', null, '存档', '1', 'false', '无'], expected[0].rows[0],
-      ];
+      assert.deepEqual(data.headers, headers);
       assert.deepEqual(data.rows, rows.map(row => row.map(cell => cell ?? '')));
-      // The unit generator needs a common id after the per-snapshot refs have been checked.
-      if (filter === '在架') pages.push({ ...data, tableId: 'catalog' });
-      if (!button) break;
-      assert.deepEqual(await act('execute', { kind: 'click', ref: ref(button) }), {});
-      const nextPage = button === '应用筛选' ? 1 : 2;
+      assert.deepEqual(await act('verify', action), table);
+      return data;
+    }
+    async function click(button, nextPage) {
+      const action = { kind: 'click', ref: button.ref };
+      assert.deepEqual(await act('verify', action, workbook), button);
+      assert.deepEqual(await act('execute', action, workbook), {});
       await tab.getByText(`第 ${nextPage} 页 共 2 页`, { exact: true }).waitFor({ timeout: 2000 });
       assert.deepEqual(await act('clickEffect'), { confirmed: true });
       snapshot++;
       assert.deepEqual(await act('renew'), {});
     }
+
+    const firstRows = [
+      ['下架', '0006', '旧版', null, '存档', '1', 'false', '无'], expected[0].rows[0],
+    ];
+    await checkScope('全部', 3, firstRows);
+    assert.deepEqual(await act('bind'), {});
+    const initial = await observe();
+    const table = initial('table', '图册目录');
+    const filter = initial('button', '应用筛选');
+    if (denyFilter) {
+      await extract(table, '全部', 1, 3, firstRows);
+      const before = await tab.content();
+      const clicks = await tab.evaluateHandle(() => {
+        const events = [];
+        document.addEventListener('click', e => events.push(e.type), true);
+        return events;
+      });
+      const action = { kind: 'click', ref: filter.ref };
+      // Probe execute independently, even though a failed verify stops the native run.
+      for (const phase of ['verify', 'execute']) {
+        assert.deepEqual(await act(phase, action, workbook), { error: 'DENIED' });
+        assert.deepEqual(await clicks.jsonValue(), []);
+        assert.ok(await tab.evaluate(d => d === window.document, document));
+        assert.equal(await tab.content(), before);
+        assert.equal(requests, 1);
+      }
+      return;
+    }
+
+    await click(filter, 1);
+    await checkScope('在架', 2, expected[0].rows);
+    // A new task binds to the same filtered document with a frozen workbook scope.
+    workbook = true;
+    assert.deepEqual(await act('bind'), {});
+    const pages = [];
+    let previous = table;
+    for (const page of [1, 2]) {
+      const current = await observe();
+      const target = current('table', '图册目录');
+      assert.notEqual(target.ref, previous.ref);
+      previous = target;
+      const data = await extract(target, '在架', page, 2, expected[page - 1].rows);
+      // The unit generator needs a common id after the per-snapshot refs have been checked.
+      pages.push({ ...data, tableId: 'catalog' });
+      if (page === 1) await click(current('button', '下一页'), 2);
+    }
     assert.ok(await tab.getByRole('button', { name: '下一页' }).isDisabled());
     assert.equal(tab.context().pages().length, 1);
     check((await buildTableWorkbook(pages)).buffer);
-    await tab.close();
   }
 });
