@@ -57,14 +57,14 @@ function ask(type, input = {}, machine = current, late) {
     }, WAIT_MS);
     replies.set(rid, { machine, resolve: settle(resolve), reject: settle(reject) });
     Promise.resolve().then(() => coda.postMessage({ type, rid, ...input }, { machine }))
-      .catch(e => replies.get(rid)?.reject(Object.assign(new Error(`发送失败：${e?.message ?? e}`), { effects: e?.effects })));
+      .catch(e => replies.get(rid)?.reject(Object.assign(new Error(`发送失败：${e?.message ?? e}`), { effects: e?.effects, terminalFailure: true })));
   });
 }
 addEventListener('message', event => {
   const { type, rid, ok, value, error, effects, code } = event.data ?? {};
   const wait = type === 'reply' ? replies.get(rid) : null;
   if (!wait || (event.machine?.id && event.machine.id !== wait.machine)) return;
-  if (ok) wait.resolve(value); else wait.reject(Object.assign(new Error(error), { effects, code, failedReply: ok === false }));
+  if (ok) wait.resolve(value); else wait.reject(Object.assign(new Error(error), { effects, code, terminalFailure: ok === false }));
 });
 
 // ---- 读与写 ----
@@ -153,7 +153,7 @@ function finish(job, error) {
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
     if (job.op === 'respond') {
-      job.failedReply = error.failedReply;
+      job.terminalFailure = error.terminalFailure;
       if (ownsNotice) ui.notice = { slot: job.slot, kind: 'error', text: error.timeout ? TIMEOUT : job.note };
     }
     pending.set(job.slot, job);
@@ -201,8 +201,8 @@ function observe(machine, data) {
       any = true;
       continue;
     }
-    // 同群待办仍在时，只有匹配的失败回执之后另起的读才能提供结束依据。
-    if (job.op === 'respond' && !job.failedReply) continue;
+    // 仅超时仍等回执。发送失败或收到失败回执后，另起的读才可供核对同群待办。
+    if (job.op === 'respond' && !job.terminalFailure) continue;
     job.observed = mine ? OBSERVE[job.op](job, data) : null;
     job.seen = mine && job.op === 'rename' ? data.groups.find(one => one.group === job.row)?.title : undefined;
     any = true;
