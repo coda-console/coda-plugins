@@ -792,8 +792,14 @@ test('清理在途或结果不明时来源撤下（含空列表）：列表外�
   assert.match(page.text(), /清理结果不明（断线）：可能已清掉一部分或全部。这个来源已不在列表里.*可点「核对」重新读取（只读，不会重发）.*同一截止时刻 2026-06-03 12:00:00/);
   assert.doesNotMatch(page.text(), /已清理|没有清理/);
   const before = reads();
+  const check = deferred();
+  current = check.promise;
   page.button('核对').click();
   await flush();
+  assert.match(page.text(), /清理结果不明（断线）.*正在重新读取.*可能仍是旧快照/);
+  check.reject(new Error('读超时'));
+  await flush();
+  assert.match(page.text(), /清理结果不明（断线）.*重新读取失败.*可能仍是旧快照.*「刷新」或「核对」/);
   assert.equal(reads(), before + 1, 'check re-reads storage');
   assert.equal(log.calls.length, 1, 'check never resends');
   assert.match(page.text(), /清理结果不明（断线）/);
@@ -874,6 +880,120 @@ test('撤下前的旧范围按钮：同一 sourceId 恢复后也不再生效；�
 const REFUSED = () => Object.assign(new Error('观测存储尚未就绪或已停用'), { code: 'unavailable', effects: 'none' });
 const PRIOR = /此前一次清理结果不明（超时），可能已清掉一部分或全部/;
 const zeroPurge = sourceId => ({ ...PURGED, sourceId, deletedPoints: 0, deleted: { rawPoints: 0, m1Buckets: 0, m15Buckets: 0, baselines: 0, previews: 0, series: 0 } });
+
+function snapshot(mb, hours, points) {
+  const data = storageOf({ totalBytes: mb * 1024 * 1024 });
+  data.retention.rawRetentionHours = hours;
+  data.windows.raw = tier(hours * HOUR, NOW - hours * HOUR, NOW);
+  data.sources[0].rawPoints = points;
+  data.sources[0].earliestAt = NOW - hours * HOUR;
+  data.sources[0].latestAt = NOW;
+  return data;
+}
+
+function checkSnapshot(page, mb, hours, points, start) {
+  assert.equal(page.all(n => n.attrs.class === 'big')[0].textContent, `${mb}.0 MB`);
+  const interval = `2026-06-10 ${start}:00:00 – 2026-06-10 12:00:00`;
+  assert.equal(tierLine(page, '原始点'), `当前 ${hours} 小时 · 实际可查 ${interval}（保留期 ${hours} 小时）`);
+  const source = cardOf(page, 'Mac mini');
+  assert.equal(page.all(n => n.attrs.class === 'tag' && n.textContent.startsWith('原始 '), source)[0].textContent, `原始 ${points}`);
+  assert.ok(source.textContent.includes(`可查区间${interval}`));
+}
+
+for (const action of ['应用', '清理']) {
+  for (const fails of [false, true]) {
+    test(`${action}超时后重读${fails ? '失败再刷新' : '正常返回'}：提示跟随显示的快照，写入结果仍不明`, async t => {
+      const gate = deferred();
+      const { page, log } = await open(t, {
+        storages: [snapshot(10, 2, 1200), gate.promise, ...(fails ? [snapshot(12, 3, 900)] : []), snapshot(13, 4, 800)],
+        handlers: {
+          'preview-retention': () => PREVIEWED('tok-timeout'),
+          [action === '应用' ? 'apply-retention' : 'purge-source']: () => { throw new Error('超时'); },
+        },
+      });
+      if (action === '应用') {
+        type(page, '原始点保留（小时）', '3');
+        page.button('预览影响').click();
+        await flush();
+      } else page.button('清理 7 天前').click();
+      page.button(`确认${action}`).click();
+      await flush();
+      const notice = () => page.all(n => n.attrs.role === 'alert' && n.textContent.includes(`${action}结果不明（超时）`))[0].textContent;
+      checkSnapshot(page, 10, 2, '1,200', '10');
+      if (fails) {
+        gate.reject(new Error('读超时'));
+        await flush();
+        checkSnapshot(page, 10, 2, '1,200', '10');
+        assert.doesNotMatch(notice(), /已重新读取/);
+        assert.match(notice(), /重新读取失败.*可能仍是旧快照.*「刷新」/);
+        page.button('刷新').click();
+        assert.match(notice(), /正在重新读取/);
+      } else {
+        assert.doesNotMatch(notice(), /已重新读取/);
+        assert.match(notice(), /正在重新读取.*可能仍是旧快照/);
+        gate.resolve(snapshot(12, 3, 900));
+      }
+      await flush();
+      checkSnapshot(page, 12, 3, '900', '09');
+      assert.match(notice(), /已重新读取/);
+      assert.doesNotMatch(page.text(), /已应用|没有应用|已清理|没有清理|预计删除|旧快照/);
+      page.button('刷新').click();
+      await flush();
+      checkSnapshot(page, 13, 4, '800', '08');
+      assert.match(notice(), /已重新读取/);
+      assert.doesNotMatch(page.text(), /已应用|没有应用|已清理|没有清理/);
+      assert.equal(log.calls.length, 1);
+    });
+  }
+}
+
+test('切机后旧机的清理超时重读才返回，不改新机的数值和提示', async t => {
+  const gate = deferred();
+  const { page, log, coda } = await open(t, {
+    storages: [storageOf(), gate.promise, snapshot(12, 3, 900)],
+    handlers: { 'purge-source': () => { throw new Error('超时'); } },
+  });
+  page.button('清理 7 天前').click();
+  page.button('确认清理').click();
+  await flush();
+  assert.match(page.text(), /清理结果不明（超时）.*正在重新读取/);
+  coda.machine = OTHER;
+  await log.listeners.context[0]({});
+  gate.resolve(snapshot(13, 4, 800));
+  await flush();
+  checkSnapshot(page, 12, 3, '900', '09');
+  assert.doesNotMatch(page.text(), /清理结果不明|已重新读取|将清除/);
+  assert.equal(log.calls.length, 1);
+});
+
+test('清理超时再被拒绝：过期的重读成功不覆盖失败提示，刷新后仍分开说明两次结果', async t => {
+  const gate = deferred(), retry = deferred();
+  let attempts = 0;
+  const { page, log } = await open(t, {
+    storages: [snapshot(10, 2, 1200), gate.promise, retry.promise, snapshot(12, 3, 900)],
+    handlers: { 'purge-source': () => { throw attempts++ ? REFUSED() : new Error('超时'); } },
+  });
+  page.button('清理 7 天前').click();
+  page.button('确认清理').click();
+  await flush();
+  mock.timers.setTime(NOW + DAY);
+  page.button('确认清理').click();
+  await flush();
+  const card = () => cardOf(page, 'Mac mini').textContent;
+  assert.match(card(), /本次请求被拒绝、没有执行.*此前一次清理结果不明（超时）.*正在重新读取.*可能仍是旧快照/);
+  retry.reject(new Error('读超时'));
+  await flush();
+  gate.resolve(snapshot(13, 4, 800));
+  await flush();
+  checkSnapshot(page, 10, 2, '1,200', '10');
+  assert.match(card(), /本次请求被拒绝、没有执行.*此前一次清理结果不明（超时）.*重新读取失败.*可能仍是旧快照.*「刷新」/);
+  assert.doesNotMatch(card(), /已重新读取/);
+  page.button('刷新').click();
+  await flush();
+  checkSnapshot(page, 12, 3, '900', '09');
+  assert.match(card(), /本次请求被拒绝、没有执行.*此前一次清理结果不明（超时）.*已重新读取/);
+  assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), Array(2).fill(['purge-source', { sourceId: 's-a', beforeAt: NOW - 7 * DAY }, { machine: 'm-1' }]));
+});
 
 test('结果不明后同一确认重试被明确拒绝：写明本次没执行与原因，也保留此前可能已清理；刷新与连续重试不抹掉，取消后新确认不继承', async t => {
   const answers = [() => { throw new Error('超时'); }, () => { throw REFUSED(); }, () => { throw REFUSED(); }, () => { throw REFUSED(); }];

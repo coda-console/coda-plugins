@@ -158,7 +158,7 @@ async function applyRetention() {
     // 明确拒绝：什么也没改，草稿留着、原因写在原处；令牌失效（preview_required）另要重新预览。
     // 结果不明：可能已生效，作废这份预览（不拿同一枚令牌盲目重发），请人先核对持有机上的保留期与可查窗口。
     if (!refused(error)) {
-      s.retentionError = `应用结果不明（${message(error)}）：可能已生效，也可能没有。请先核对上方各档的「当前」保留期与实际可查窗口（已重新读取，读不到就点「刷新」），再决定是否重新预览；页面不会自动重发。`;
+      s.retentionError = { unknown: message(error) };
       s.preview = null;
     } else if (error.code === 'preview_required') {
       s.retentionError = `预览已失效，请重新点「预览影响」后再确认（${message(error)}）`;
@@ -219,6 +219,12 @@ async function purge(confirm) {
 }
 
 // ——— 画面 ———
+// 结果不明只记录写入错误，核对提示随 load 采纳的快照重画。
+function storageCheckHint(subject) {
+  if (state.refreshing) return '正在重新读取，当前显示的可能仍是旧快照。' + (subject ? `读取完成后请核对${subject}` : '请等待读取完成');
+  if (state.error !== null) return '重新读取失败，当前显示的可能仍是旧快照。' + (subject ? `请点「刷新」后再核对${subject}` : '请点「刷新」或「核对」重试读取');
+  return subject ? `请先核对${subject}（已重新读取）` : '这个来源已不在列表里，无法按它的点数核对；可点「核对」重新读取（只读，不会重发）';
+}
 const note = (kind, ...children) => h('p', { class: `note ${kind}`, role: kind === 'bad' ? 'alert' : null }, ...children);
 const kv = (label, value, extra) => h('div', { class: 'kv' }, h('span', { class: 'secondary' }, label), h('span', { class: `strong ${extra ?? ''}` }, value));
 const copy = text => navigator.clipboard?.writeText(text).catch(() => {});
@@ -293,6 +299,7 @@ function sourceCard(source) {
 // 清理确认与它的结果。orphan：来源已不在列表里（发出过的清理才会这样留着），在列表外写明原机、来源与固定截止，给出核对（只读重读）与取消。
 function purgePanel(confirm, orphan) {
   const failed = state.purgeErrors.get(confirm.sourceId);
+  const check = storageCheckHint(orphan ? null : '上面这个来源的点数与可查区间');
   return [
     orphan ? note('warn', `来源「${confirm.sourceName}」（${confirm.sourceId}）已不在 ${confirm.machine} 的来源列表里；这不代表清理成功，也不代表被拒绝。`) : null,
     h('div', { class: 'confirm' },
@@ -307,14 +314,10 @@ function purgePanel(confirm, orphan) {
         h('button', { class: 'btn small danger-solid', disabled: state.busy ? true : null, onclick: () => purge(confirm) }, state.busy === 'purge' ? '清理中…' : '确认清理'))),
     !failed && confirm.unknown ? note('warn', `此前一次清理结果不明（${confirm.unknown}），可能已清掉一部分或全部，本次结果出来前仍无法确认。`) : null,
     failed ? note('bad', failed.refused && confirm.unknown
-      ? `没有清理：${failed.text}。这只说明本次请求被拒绝、没有执行；此前一次清理结果不明（${confirm.unknown}），可能已清掉一部分或全部。${orphan
-        ? '这个来源已不在列表里，无法按它的点数核对；可点「核对」重新读取（只读，不会重发）。'
-        : '请先核对上面这个来源的点数与可查区间（已重新读取，读不到就点「刷新」）。'}要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删；点「取消」只是结束等待，不撤销可能已发生的清理。`
+      ? `没有清理：${failed.text}。这只说明本次请求被拒绝、没有执行；此前一次清理结果不明（${confirm.unknown}），可能已清掉一部分或全部。${check}。要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删；点「取消」只是结束等待，不撤销可能已发生的清理。`
       : failed.refused
       ? `没有清理：${failed.text}。截止时刻仍是 ${when(confirm.beforeAt)}，可点「确认清理」重试，或取消。`
-      : orphan
-        ? `清理结果不明（${failed.text}）：可能已清掉一部分或全部。这个来源已不在列表里，无法按它的点数核对；可点「核对」重新读取（只读，不会重发），要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删；点「取消」只是结束等待，不撤销可能已发生的清理。`
-        : `清理结果不明（${failed.text}）：可能已清掉一部分或全部。请先核对上面这个来源的点数与可查区间（已重新读取，读不到就点「刷新」）；要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删。`) : null];
+      : `清理结果不明（${failed.text}）：可能已清掉一部分或全部。${check}。要重试仍按同一截止时刻 ${when(confirm.beforeAt)} 发送，不会多删。${orphan ? '点「取消」只是结束等待，不撤销可能已发生的清理。' : ''}`) : null];
 }
 
 // unknown：这份确认此前有过结果不明的尝试；回执的计数只统计本次，那次可能删掉的量无法确认，分开写明。
@@ -372,7 +375,8 @@ function drawRetentionOut() {
   const applied = retentionOut, items = [];
   items.push(h('div', { class: 'actions' },
     h('button', { class: 'btn small', disabled: busy ? true : null, onclick: previewRetention }, busy === 'preview' ? '预览中…' : '预览影响')));
-  if (retentionError) items.push(note('bad', retentionError));
+  if (retentionError) items.push(note('bad', typeof retentionError === 'string' ? retentionError
+    : `应用结果不明（${retentionError.unknown}）：可能已生效，也可能没有。${storageCheckHint('上方各档的「当前」保留期与实际可查窗口')}，再决定是否重新预览。页面不会自动重发。`));
   if (preview) items.push(previewBox(preview.result));
   if (applied) items.push(appliedBox(applied));
   items.push(h('div', { class: 'actions' },
