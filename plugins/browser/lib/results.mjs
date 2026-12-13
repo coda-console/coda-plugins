@@ -1,4 +1,4 @@
-import { canonical, digest, id, resultOf, shape, site } from './task-policy.mjs';
+import { canonical, digest, id, resultOf, shape, site, validSeries } from './task-policy.mjs';
 import { validateTablePage } from './table-workbook.mjs';
 
 const text = (s, max) => typeof s === 'string' && s.length <= max && s.isWellFormed() &&
@@ -30,14 +30,16 @@ function validData(action, result, state, data) {
   }
 }
 
-// Content is delivered once to the waiting call. Only checked metadata enters the task store.
-export function accepts(action, receipt, content) {
+// The series is part of the signed content and its receipt digest.
+export function accepts(action, receipt, content, workbook) {
   const result = resultOf(action);
   if (!result || receipt.outcome === 'failed') return content === undefined;
   const state = content?.state;
+  const exporting = workbook && result === 'table';
   if (['redacted', 'empty', 'notGranted', 'stale'].includes(state)) {
     if (!shape(content, 'state')) return false;
-  } else if (!['complete', 'truncated'].includes(state) || !shape(content, 'state', 'data') ||
+  } else if (!['complete', 'truncated'].includes(state) || !shape(content, 'state', 'data', ...(exporting ? ['series'] : [])) ||
+      (exporting && !validSeries(content.series)) ||
       !validData(action, result, state, content.data)) return false;
   return receipt.bytes <= 60 * 1024 && receipt.bytes === Buffer.byteLength(canonical(content)) &&
     receipt.sha256 === digest(content);

@@ -476,7 +476,7 @@ test('version 1 pending extraction retains its text-only receipt and cannot be i
   h.issue(step);
   h.db.close();
   const old = new DatabaseSync(join(h.dir, 'browser-tasks.sqlite'));
-  old.exec('ALTER TABLE actions DROP COLUMN result; PRAGMA user_version=1');
+  old.exec('DROP INDEX original_call; ALTER TABLE actions DROP COLUMN locator; ALTER TABLE actions DROP COLUMN result; PRAGMA user_version=1');
   old.close();
   h.open();
   assert.equal(h.inspect('x').action, 'unknown');

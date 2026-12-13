@@ -33,12 +33,18 @@ export function site(value) {
       url.href === value) return url.origin;
 }
 
+export const isDigest = value => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
+export const validSeries = series => shape(series, 'dataset', 'query', 'revision', 'pageCount') &&
+  [series.dataset, series.query, series.revision].every(isDigest) && integer(series.pageCount, 128);
+
 export function validScope(scope, now) {
-  return shape(scope, 'device', 'browser', 'profile', 'page', 'sites', 'actions', 'returns', 'expiresAt') &&
+  const workbook = scope?.workbook;
+  return shape(scope, 'device', 'browser', 'profile', 'page', 'sites', 'actions', 'returns', 'expiresAt', ...(workbook ? ['workbook'] : [])) &&
     [scope.device, scope.browser, scope.profile, scope.page].every(id) &&
     Array.isArray(scope.sites) && scope.sites.length > 0 && scope.sites.length <= 8 &&
     scope.sites.every(s => typeof s === 'string' && s.length <= 256 && site(s + '/') === s) &&
     subset(scope.actions, actions) && scope.actions.length > 0 && subset(scope.returns, ['elements', 'preview', ...formats]) &&
+    (workbook === undefined || (validSeries(workbook) && scope.actions.includes('extract') && scope.returns.includes('table'))) &&
     integer(scope.expiresAt, now + grantTTL) && scope.expiresAt > now;
 }
 

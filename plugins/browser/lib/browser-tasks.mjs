@@ -50,7 +50,7 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
   }
   tx(() => {
     const version = db.prepare('PRAGMA user_version').get().user_version;
-    if (version > 2) throw new Error('UNSUPPORTED_VERSION');
+    if (version > 3) throw new Error('UNSUPPORTED_VERSION');
     if (!version) db.exec(`
       CREATE TABLE tasks (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, state TEXT NOT NULL);
       CREATE INDEX expiry ON tasks(expires);
@@ -64,6 +64,11 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
       ALTER TABLE actions ADD COLUMN result TEXT;
       UPDATE actions SET result=CASE kind WHEN 'observe' THEN 'elements' WHEN 'extract' THEN 'text' WHEN 'preview' THEN 'preview' END;
       PRAGMA user_version=2;
+    `);
+    if (version < 3) db.exec(`
+      ALTER TABLE actions ADD COLUMN locator TEXT;
+      CREATE UNIQUE INDEX original_call ON actions(id) WHERE locator IS NOT NULL;
+      PRAGMA user_version=3;
     `);
   });
 
@@ -176,7 +181,8 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
   function report(t, f, row, receipt) {
     if (f.receiptAllowed !== true || f.reportedFingerprint !== row.fingerprint ||
         !Array.isArray(f.capabilities) || !f.capabilities.includes(row.kind)) return denied;
-    const hash = digest(receipt);
+    if (row.locator && JSON.parse(row.locator).source !== f.locator.source) return denied;
+    const hash = f.reportDigest ?? digest(receipt);
     if (row.status === 'reported') return row.receipt === hash ? { status: 'reported' } : conflict;
     if (row.status !== 'unknown' || (f.snapshot <= t.view.snapshot && !sameView(t, f))) return denied;
     run("UPDATE actions SET status='reported',receipt=?,outcome=? WHERE task=? AND id=?",
@@ -205,11 +211,23 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
       return { status: 'needsConfirmation' };
     }
     if (phase === 'prepare') return { status: 'unissued' };
-    run("UPDATE actions SET status='unknown' WHERE task=? AND id=?", t.id, actionId);
+    run("UPDATE actions SET status='unknown',locator=? WHERE task=? AND id=?",
+      f.locator ? JSON.stringify(f.locator) : null, t.id, actionId);
     return { status: 'issued', action: Object.freeze({ ...action }) };
   }
 
   return {
+    // Reconstruct just enough to validate a late receipt. Neither the original input
+    // nor the returned page is retained. The caller must still prove the task origin.
+    locate(call) {
+      const row = get(`SELECT a.task,a.version,a.kind,a.result,a.locator,a.status,t.state FROM actions a
+        JOIN tasks t ON a.task=t.id WHERE a.id=? AND a.locator IS NOT NULL`, call);
+      if (!row) return;
+      const { owner, scope, instance } = JSON.parse(row.state);
+      const { ref, page, ...locator } = JSON.parse(row.locator);
+      return { taskId: row.task, version: row.version, owner, scope, instance, call, site: scope.sites[0],
+        action: { kind: row.kind, format: row.result, ref, page }, reported: row.status === 'reported', ...locator };
+    },
     request: (ctx, scope) => operate(ctx, 'request', null, scope),
     activate: (ctx, task) => operate(ctx, 'activate', task),
     prepare: (ctx, task, step) => operate(ctx, 'prepare', task, step),

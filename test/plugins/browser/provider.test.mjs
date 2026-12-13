@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { randomUUID } from 'node:crypto';
+import readExcelFile from 'read-excel-file/node';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { setImmediate } from 'node:timers/promises';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { activate, deactivate } from '../../../plugins/browser/lib/provider.mjs';
+import { WorkbookDelivery } from '../../../plugins/browser/lib/workbook-delivery.mjs';
 import { canonical, digest } from '../../../plugins/browser/lib/task-policy.mjs';
 import manifest from '../../../plugins/browser/package.json' with { type: 'json' };
 import vector from '../../../plugins/browser/protocol/v1.json' with { type: 'json' };
@@ -23,11 +26,11 @@ test('published vectors match the host JCS digests and session grants are disjoi
   assert.equal(manifest.id, 'agent-browser');
   const [definition] = manifest.contributes.protocols;
   assert.equal(definition.name, 'agent-browser/task@1');
-  assert.deepEqual(definition.resource.columns, ['title']);
+  assert.deepEqual(definition.resource.columns, ['title', 'pending']);
   assert.deepEqual(Object.values(definition.permissions).filter(g => g.sessions).flatMap(g => g.operations), ['act']);
   assert.deepEqual(definition.permissions.native.operations, ['exchange']);
   for (const op of Object.values(definition.operations)) assert.ok(!op.safe && !op.run);
-  const [{ call, match }] = entry.status.locators, { taskId } = vector.intentResult;
+  const [{ call, match }] = JSON.parse(entry.spec.pending), { taskId } = vector.intentResult;
   assert.equal(match, hash([thread, call]));
   assert.deepEqual(vector.discover, { site, range: hash({ purpose: 'intent', thread, call }) });
   assert.equal(hash(vector.discover), vector.discoverDigest);
@@ -39,6 +42,40 @@ test('published vectors match the host JCS digests and session grants are disjoi
   assert.equal(Buffer.byteLength(canonical(report.content)), report.receipt.bytes);
 });
 
+test('workbook wire vectors cover frozen facts, each signed page, and the exact bytes of the download', async () => {
+  const { facts, grant, grantDigest, resourceDigest, scope, steps, artifact, read, readResult } = vector.workbook;
+  const { taskId } = vector.intentResult;
+  for (const [key, fact] of Object.entries(facts)) assert.equal(scope.workbook[key], hash(fact));
+  assert.deepEqual(grant, { site, range: hash({ taskId, thread, scope }) });
+  assert.equal(hash(grant), grantDigest);
+  assert.equal(hash({ ...vector.resource, scope: grant }), resourceDigest);
+  const rows = [];
+  for (const { step, issued, report } of steps) {
+    assert.equal(step.id, report.call);
+    assert.equal(issued.source, report.source);
+    assert.deepEqual(step.action, issued.action);
+    assert.equal(report.purpose, 'receipt');
+    const { fingerprint, receipt, content } = report.value;
+    assert.equal(fingerprint, digest([taskId, step]));
+    if (!content) continue;
+    assert.deepEqual(payload(receipt.result, content).receipt, receipt);
+    if (receipt.result === 'table') {
+      assert.deepEqual(content.series, scope.workbook);
+      if (!rows.length) rows.push(content.data.headers);
+      rows.push(...content.data.rows);
+    }
+  }
+  const { call, source, bytes, sha256, id } = artifact;
+  const meta = { artifact: id, bytes, sha256, part: 0, offset: 0 };
+  assert.deepEqual(read, { purpose: 'read', call, source, value: { op: 'read', version: 1, ...meta } });
+  const { data, ...rest } = readResult;
+  assert.deepEqual(rest, meta);
+  const buffer = Buffer.from(data, 'base64');
+  assert.equal(buffer.length, bytes);
+  assert.equal(createHash('sha256').update(buffer).digest('hex'), sha256);
+  assert.deepEqual((await readExcelFile(buffer))[0].data, rows);
+});
+
 // Supply just the two IPC contexts the pinned host sends. No verifier or store is mocked.
 async function fixture(t, changes = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: scope.expiresAt - 120000 });
@@ -46,7 +83,7 @@ async function fixture(t, changes = {}) {
   const mock = createMockCoda({ plugin: { id: manifest.id, state, protocols: manifest.contributes.protocols } });
   const handlers = {}, published = [];
   let record;
-  await activate({ ...mock.coda,
+  const load = () => activate({ ...mock.coda,
     async put(key, body) {
       const written = await mock.coda.put(key, body);
       record = { ...key, id: written.id };
@@ -59,23 +96,27 @@ async function fixture(t, changes = {}) {
       return mock.coda.handle(protocol, name, fn);
     },
   });
+  await load();
   t.after(async () => { await deactivate(); mock.close(); rmSync(state, { recursive: true, force: true }); });
   assert.deepEqual(mock.registered(), { operations: [kind + '/act', kind + '/exchange'], streams: [] });
-  assert.deepEqual(published, [{ spec: entry.spec, status: { locators: [] } }]);
+  assert.deepEqual(published, [{ spec: { title: '浏览器', pending: '[]' }, status: {} }]);
   const choice = { ...scope, ...changes };
   const h = {
+    async restart() { await deactivate(); mock.close(); await load(); },
     state, published, choice, view: { ...view, capabilities: choice.actions }, version: 1,
     context(overrides) { return { caller, record, id: randomUUID(), signal: new AbortController().signal,
       deadline: Date.now() + 300000, ...overrides }; },
     act(input, overrides) { return handlers.act(input, h.context(overrides)); },
     begin(input = act, overrides) {
       h.call = randomUUID();
+      h.source = randomUUID();
       h.controller = new AbortController();
       h.pending = h.act(input, { id: h.call, signal: h.controller.signal, ...overrides });
     },
     send(value, execution, overrides) {
       return handlers.exchange(structuredClone(value), h.context({ caller: { machine: TEST_OWNER,
-        execution: { call: h.call, binding: hash('ticket'), scope: h.grant, expiresAt: choice.expiresAt, ...execution } }, ...overrides }));
+        execution: { purpose: value.op === 'report' ? 'receipt' : value.op === 'read' ? 'read' : 'issue',
+          thread, source: h.source, call: h.call, binding: hash('ticket'), scope: h.grant, expiresAt: choice.expiresAt, ...execution } }, ...overrides }));
     },
     discover() {
       h.begin();
@@ -101,13 +142,15 @@ async function fixture(t, changes = {}) {
     },
     claim(fields) { return { ...claim, version: h.version, view: h.view, fingerprint: h.fingerprint, ...fields }; },
     issue(fields) {
-      assert.equal(h.send(h.claim(fields)).status, 'issued');
+      const issued = h.send(h.claim(fields));
+      assert.equal(issued.status, 'issued');
+      assert.equal(issued.source, h.source);
       assert.deepEqual(h.send(h.claim(fields)), denied);
     },
     report(fields) { return { ...report, version: h.version, view: h.view, fingerprint: h.fingerprint, ...fields }; },
     async finish(value) {
+      assert.deepEqual(await h.send(value), vector.reportResult);
       assert.deepEqual(h.send(value), vector.reportResult);
-      assert.deepEqual(h.send(value), denied);
       return h.pending;
     },
     async observed() {
@@ -133,7 +176,7 @@ test('locators do not authorize, and ordinary JSON never supplies an execution o
     assert.deepEqual(await h.act(input), denied);
   h.discover();
   await setImmediate();
-  assert.deepEqual(h.published.at(-1).status.locators, [{ call: h.call, match: hash([thread, h.call]) }]);
+  assert.deepEqual(JSON.parse(h.published.at(-1).spec.pending), [{ call: h.call, match: hash([thread, h.call]) }]);
   const forged = { ...authorize, execution: { binding: hash('ticket'), scope: h.grant, call: h.call, expiresAt: scope.expiresAt } };
   assert.deepEqual(h.send(forged, {}, { caller }), denied);
   assert.deepEqual(h.send(forged), denied);
@@ -188,7 +231,7 @@ test('observe → confirm filter → wait → new snapshot → table page, no co
   const answer = await h.finish(page(data));
   assert.deepEqual(answer.content, { state: 'complete', data });
   await setImmediate();
-  assert.deepEqual(h.published.at(-1).status.locators, []);
+  assert.deepEqual(JSON.parse(h.published.at(-1).spec.pending), []);
   assert.doesNotMatch(JSON.stringify(h.published), /shop|catalog|排序|合成|ed25519|profile|taskId|fingerprint/);
   for (const file of readdirSync(h.state)) assert.doesNotMatch(readFileSync(join(h.state, file), 'utf8'), /排序|合成商品|合成目录/);
 });
@@ -264,8 +307,9 @@ test('stale native view invalidates the step and a cancelled or expired call can
   h.issue();
   h.controller.abort('private');
   assert.deepEqual(await h.pending, { status: 'unknown' });
-  assert.deepEqual(h.send(h.report()), denied);
-  assert.deepEqual(await h.act(h.input(act.action)), { status: 'ended' });
+  assert.deepEqual(h.send(h.report()), vector.reportResult);
+  assert.deepEqual(h.send(h.report()), vector.reportResult);
+  assert.deepEqual(await h.act(h.input({ kind: 'wait', ms: 5 })), denied);
   h.start();
   h.issue();
   t.mock.timers.tick(scope.expiresAt - Date.now());
@@ -325,7 +369,7 @@ test('a second live proposal cannot consume the first grant or see its input', a
   action.text = 'changed';
   const otherCall = randomUUID(), other = h.act(act, { id: otherCall });
   await setImmediate();
-  assert.equal(h.published.at(-1).status.locators.length, 2);
+  assert.equal(JSON.parse(h.published.at(-1).spec.pending).length, 2);
   assert.deepEqual(h.send(vector.intent, { call: otherCall }), denied);
   const intent = h.send(vector.intent);
   assert.equal(intent.step.action.text, '合成检索词');
@@ -341,4 +385,200 @@ test('a second live proposal cannot consume the first grant or see its input', a
   assert.deepEqual(await h.pending, { status: 'unknown' });
   assert.doesNotMatch(JSON.stringify(h.published), /合成检索词|changed/);
   for (const file of readdirSync(h.state)) assert.doesNotMatch(readFileSync(join(h.state, file), 'utf8'), /合成检索词|changed/);
+});
+
+test('execution is closed, purpose specific, and bound to the first host source even before issue', async t => {
+  const h = await fixture(t);
+  h.start();
+  for (const execution of [{ purpose: 'read' }, { purpose: 'receipt' }, { purpose: 'other' }, { source: randomUUID() },
+    { thread: 'other' }, { extra: true }, ...['purpose', 'thread', 'source', 'call', 'expiresAt', 'binding', 'scope'].map(k => ({ [k]: undefined }))]) {
+    assert.deepEqual(h.send(h.claim(), execution), denied);
+  }
+  h.issue();
+  for (const execution of [{ purpose: 'read' }, { purpose: 'issue' }, { thread: 'other' }, { source: 'wrong' }])
+    assert.deepEqual(h.send(h.report(), execution), denied);
+  assert.deepEqual(h.send(h.report({ purpose: 'receipt' })), denied);
+  const original = h.report();
+  h.controller.abort();
+  assert.deepEqual(await h.pending, { status: 'unknown' });
+  assert.deepEqual(h.send(original, { thread: 'other' }), denied);
+  assert.deepEqual(h.send(original, { binding: hash('other') }), denied);
+  assert.deepEqual(h.send(original, { source: randomUUID() }), denied);
+  assert.deepEqual(h.send(original), vector.reportResult);
+  assert.deepEqual(h.send(original, { purpose: 'issue' }), denied);
+  assert.deepEqual(h.send(h.report({ view: { ...h.view, capabilities: ['observe'] } })), { code: 'CONFLICT' });
+  assert.deepEqual(h.send(h.claim()), denied);
+});
+
+const workbook = { dataset: hash('items'), query: hash('sorted'), revision: hash('v1'), pageCount: 2 };
+const table = n => ({ kind: 'extract', format: 'table', page: n, ref: 't' + n });
+const elements = n => payload('elements', { state: 'complete', data: [
+  { role: 'table', ref: 't' + n, disabled: false, label: '合成' },
+] });
+function page(h, n, changes = {}) {
+  return h.report(payload('table', { state: 'complete', series: h.choice.workbook, data: {
+    tableId: 't' + n, page: n, pageCount: h.choice.workbook.pageCount, headers: ['列1', '列2'],
+    rows: [['=危险公式', n], ['相同', true]], truncated: false,
+  }, ...changes }));
+}
+async function startTable(h) {
+  h.start();
+  h.issue();
+  await h.finish(h.report(elements(1)));
+  h.next(table(1));
+  h.issue();
+}
+async function turnPage(h, allowed = true) {
+  h.next({ kind: 'wait', ms: 5 });
+  h.issue();
+  h.view.snapshot++;
+  h.view.document = 'doc2';
+  const value = h.report({ receipt: { outcome: 'ok' } });
+  delete value.content;
+  await h.finish(value);
+  assert.deepEqual(await h.act(h.input(table(2))), denied);
+  h.next(act.action);
+  h.issue();
+  await h.finish(h.report(elements(2)));
+  assert.deepEqual(await h.act(h.input({ ...table(2), ref: 't1' })), denied);
+  if (!allowed) return assert.deepEqual(await h.act(h.input(table(2))), denied);
+  h.next(table(2));
+  h.issue();
+}
+
+test('only signed consecutive fresh observations can produce an original-call workbook', async t => {
+  const h = await fixture(t, { workbook });
+  await startTable(h);
+  const first = { call: h.call, source: h.source };
+  const value = page(h, 1);
+  assert.deepEqual(h.send(page(h, 1, { series: { ...workbook, other: true } })), denied);
+  assert.deepEqual(h.send(page(h, 1, { data: { ...value.content.data, page: 2 } })), denied);
+  const one = await h.finish(value);
+  assert.equal(one.page, 1);
+  assert.ok(!one.content && !one.artifact);
+  assert.deepEqual(await h.act(h.input({ ...table(2), rows: [['fake']] })), denied);
+  for (const step of [table(1), table(2), { ...table(2), ref: 't1' }, table(3)])
+    assert.deepEqual(await h.act(h.input(step)), denied);
+  await turnPage(h);
+  const final = page(h, 2);
+  assert.deepEqual(h.send(final, first), denied);
+  const { artifact: a } = await h.finish(final);
+  assert.equal(a.kind, 'agent-browser/workbook@1');
+  assert.equal(a.rowCount, 4);
+  assert.equal(a.call, h.call);
+  assert.equal(a.source, h.source);
+  assert.equal(a.filename, 'table.xlsx');
+  const read = { op: 'read', artifact: a.id, part: 0, offset: 0, bytes: a.bytes, sha256: a.sha256, version: 1 };
+  for (const extra of [{ artifact: 'other' }, { part: -1 }, { part: 1, offset: a.partBytes }, { part: 0.5 },
+    { bytes: a.bytes + 1 }, { sha256: 'other' }, { offset: 1 }, { version: 2 }, { purpose: 'read' }, { path: 'x' }])
+    assert.deepEqual(h.send({ ...read, ...extra }), denied);
+  for (const e of [first, { source: randomUUID() }, { thread: randomUUID() }, { purpose: 'receipt' }, { purpose: 'issue' },
+    { expiresAt: scope.expiresAt - 1 }, { binding: hash('new') }, { scope: hash('other') }])
+    assert.deepEqual(h.send(read, e), denied);
+  const result = h.send(read);
+  assert.deepEqual(h.send(read), result);
+  assert.equal(Buffer.from(result.data, 'base64').length, a.bytes);
+  for (const file of readdirSync(h.state)) assert.doesNotMatch(readFileSync(join(h.state, file), 'utf8'), /危险公式|相同|table.xlsx/);
+  t.mock.timers.tick(scope.expiresAt - Date.now());
+  assert.deepEqual(h.send(read), denied);
+});
+
+test('changed series, page count, columns, hidden or truncated cells break collection', async t => {
+  const h = await fixture(t, { workbook });
+  for (const patch of [{ dataset: hash('other') }, { query: hash('other') }, { revision: hash('other') }, { pageCount: 3 },
+    'headers', 'pageCount', 'redacted', 'truncated']) {
+    await startTable(h);
+    await h.finish(page(h, 1));
+    await turnPage(h);
+    const { data } = page(h, 2).content;
+    const value = patch === 'redacted' ? h.report(payload('table', { state: patch })) :
+      page(h, 2, patch === 'headers' ? { data: { ...data, headers: data.headers.toReversed() } } :
+        patch === 'pageCount' ? { data: { ...data, pageCount: 3 } } :
+        patch === 'truncated' ? { state: patch, data: { ...data, truncated: true } } :
+        { series: { ...workbook, ...patch } });
+    const answer = await h.finish(value);
+    assert.equal(answer.status, 'failed');
+    assert.ok(!answer.artifact && !answer.content);
+    assert.deepEqual(await h.act(h.input(table(2))), denied);
+  }
+});
+
+test('conflicting signed receipts invalidate the collection without replacing the first page', async t => {
+  const h = await fixture(t, { workbook });
+  await startTable(h);
+  const value = page(h, 1);
+  await h.finish(value);
+  assert.deepEqual(h.send(page(h, 1, { data: { ...value.content.data, rows: [['other', false]] } })), { code: 'CONFLICT' });
+  await turnPage(h, false);
+});
+
+test('receipt deadline after commit ends the waiting act without advancing the workbook on retry', async t => {
+  const h = await fixture(t, { workbook });
+  await startTable(h);
+  await h.finish(page(h, 1));
+  await turnPage(h);
+  const last = page(h, 2);
+  const append = t.mock.method(WorkbookDelivery.prototype, 'append');
+  const build = t.mock.method(WorkbookDelivery.prototype, 'build');
+  const close = t.mock.method(WorkbookDelivery.prototype, 'close');
+  // Advance only past the receipt deadline, immediately after SQLite commits it.
+  const { exec } = DatabaseSync.prototype;
+  const transaction = t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    exec.call(this, sql);
+    if (sql === 'COMMIT') t.mock.timers.tick(1);
+  });
+  assert.deepEqual(h.send(last, {}, { deadline: Date.now() + 1 }), denied);
+  transaction.mock.restore();
+  assert.deepEqual(await Promise.race([h.pending, setImmediate('still waiting')]), {
+    taskId: h.taskId, site, version: 1, document: h.view.document, snapshot: h.view.snapshot, status: 'failed',
+  });
+  assert.deepEqual(h.send(last), vector.reportResult);
+  assert.deepEqual(h.send(h.claim()), denied);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(append.mock.callCount(), 0);
+  assert.equal(build.mock.callCount(), 0);
+});
+
+test('cancel, revoke or hand back during compression cannot publish the old workbook', async t => {
+  const h = await fixture(t, { workbook: { ...workbook, pageCount: 1 } });
+  for (const reason of ['cancel', 'revoked', 'paused']) {
+    await startTable(h);
+    const old = h.pending;
+    const result = h.send(page(h, 1));
+    assert.ok(result instanceof Promise);
+    assert.deepEqual(h.send(page(h, 1)), vector.reportResult);
+    if (reason === 'cancel') h.controller.abort();
+    else assert.deepEqual(h.send({ op: 'stop', reason, version: 1 }), { status: reason });
+    assert.ok(!(await old).artifact);
+    if (reason === 'paused') {
+      h.next(act.action);
+      h.view.snapshot++;
+      assert.equal(h.send({ op: 'handback', version: 2, view: h.view }).version, 2);
+    }
+    assert.deepEqual(await result, denied);
+  }
+});
+
+test('module restart cannot revive old tasks, receipts or artifacts from the same database', async t => {
+  const h = await fixture(t, { workbook: { ...workbook, pageCount: 1 } });
+  await startTable(h);
+  const last = page(h, 1);
+  const { artifact: a } = await h.finish(last);
+  const read = { op: 'read', artifact: a.id, part: 0, offset: 0, bytes: a.bytes, sha256: a.sha256, version: 1 };
+  assert.ok(h.send(read).data);
+  await h.restart();
+  assert.deepEqual(h.send(read), denied);
+  assert.deepEqual(h.send(last), denied);
+  assert.deepEqual(await h.act(h.input(act.action)), denied);
+});
+
+test('an oversized collection cannot be published even when each signed page fits', async t => {
+  const h = await fixture(t, { workbook });
+  await startTable(h);
+  const many = n => page(h, n, { data: { ...page(h, n).content.data, rows: Array(5001).fill([0, 0]) } });
+  assert.equal((await h.finish(many(1))).page, 1);
+  await turnPage(h);
+  const rejected = await h.finish(many(2));
+  assert.equal(rejected.status, 'failed');
+  assert.ok(!rejected.artifact);
 });
