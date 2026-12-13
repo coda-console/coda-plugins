@@ -2585,8 +2585,7 @@ test('旧确认取消后重新打开：旧的「删除这条来源」「取消�
   assert.ok(v.text().includes('已删除「D 重建」（rig）'));
 });
 
-// #7：409 只证明那一次没写。只有核对出「只有确定没写的冲突、原持有机上是另一版且仍在」才给「保留此来源」：零写入结束同机同 id 的这次删除与确认，旧按钮作废，恢复编辑与保存；
-// 有过结果不明（可能已部分完成）的删除，之后再遇 409 或核对到配置仍在都不给这个出口。
+// 409 只证明那一次没写。有过结果不明的删除，需核对到比全部未决目标更新的版本才能保留。
 const deletes = v => v.admin.posts().filter(call => call.path === '/sources/delete');
 const unsettledPanel = v => v.classes('card unsettled')[0]?.textContent ?? '';
 const inPanel = (v, label) => v.page.all(n => n.tag === 'button' && n.textContent === label, v.classes('card unsettled')[0]);
@@ -2816,7 +2815,7 @@ async function flakyRig(t) {
   return { ...made, ctl, v };
 }
 
-test('结果不明（可能部分完成）的删除之后再遇 409、核对到第 2 版仍在：不给「保留此来源」，编辑仍锁着', async t => {
+test('第 1 版删除结果不明，原版不能保留；再删第 1 版遇 409，核对到第 2 版才可保留，编辑仍锁着', async t => {
   const { ctl, rebuild, v } = await flakyRig(t);
   ctl.fail = () => [503, { error: { message: '持有机内部错误' } }];
   await v.click(inCard(v, cardOf(v, 'D 克劳德'), '删除')[0]);
@@ -2830,8 +2829,33 @@ test('结果不明（可能部分完成）的删除之后再遇 409、核对到�
   await v.click(inPanel(v, '删除这条来源')[0]);
   assert.ok(unsettledPanel(v).includes('这次什么也没动。之前结果不明的那次删除仍未决'));
   await v.click(v.buttons('核对删除结果')[0]);
-  assert.ok(unsettledPanel(v).includes('「D 重建」（s4，配置第 2 版）的配置仍在，删除未完成'));
-  assert.deepEqual([v.buttons('保留此来源').length, inCard(v, cardOf(v, 'D 重建'), '编辑')[0].attrs.disabled], [0, ''], '409 不抹掉先前的未决');
+  assert.match(unsettledPanel(v), /「D 重建」（s4，配置第 2 版）.*此前的删除结果仍不明/);
+  assert.deepEqual([v.buttons('保留此来源').length, inCard(v, cardOf(v, 'D 重建'), '编辑')[0].attrs.disabled], [1, ''], '只有用户选择保留才解除未决');
+});
+
+test('第 1、2 版删除都超时：第 2 版需再确认才发送，较旧或相同版本不能保留，旧按钮也不能替第 3 版作决定', async t => {
+  const { ctl, rig, rebuild, v } = await flakyRig(t);
+  ctl.fail = () => { throw new Error('超时'); };
+  await v.click(inCard(v, cardOf(v, 'D 克劳德'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'D 克劳德'), '删除这条来源')[0]);
+  await rebuild(v);
+  await v.click(v.buttons('核对删除结果')[0]);
+  const stale = v.buttons('保留此来源')[0];
+  await v.click(v.buttons('再次删除…')[0]);
+  assert.match(unsettledPanel(v), /再删一次 rig 上的「D 重建」（s4，配置第 2 版）？/);
+  assert.equal(v.admin.posts().length, 1);
+  await v.click(inPanel(v, '删除这条来源')[0]);
+  assert.match(unsettledPanel(v), /删除结果未知：超时/);
+  for (const configRevision of [2, 1, 2, 3]) {
+    rig.entry = { ...rig.entry, configRevision };
+    await v.click(v.buttons('核对删除结果')[0]);
+    await v.click(stale);
+    assert.deepEqual([v.buttons('保留此来源').length, inCard(v, cardOf(v, 'D 重建'), '编辑')[0].attrs.disabled], [Number(configRevision > 2), '']);
+  }
+  assert.match(unsettledPanel(v), /配置第 3 版.*版本条件.*第 2 版/);
+  await v.click(v.buttons('保留此来源')[0]);
+  assert.equal(v.classes('card unsettled').length, 0);
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), [1, 2].map(expectedRevision => ['owner-y', '/sources/delete', { target: { id: 's4', expectedRevision } }]));
 });
 
 test('确定的 409 核对出保留出口后，再删超时：旧冲突出口不再适用，核对读失败、配置仍在都不解除', async t => {
@@ -3697,6 +3721,101 @@ async function openSameId(t, replies) {
   return Object.assign(v, { shelf, shelfAct });
 }
 
+for (const listed of [false, true]) test(`delete-rebuilt：第 1 版已删但回执丢失，保留第 2 版，从${listed ? '普通卡片' : '目录缺项入口'}重新编辑`, async t => {
+  const { store, replies } = sameIdMachines(1);
+  const v = await openSameId(t, replies);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '旧稿');
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.equal(store['owner-x'].s1, undefined);
+  assert.ok(unsettledPanel(v).includes('删除结果未知：网关超时'));
+  const rebuilt = entry(1, { name: 'A 重建', configRevision: 2, keySet: true });
+  store['owner-x'].s1 = rebuilt;
+  v.nodes[0].sources = v.nodes[0].sources.filter(item => item.id !== 's1');
+  if (listed) v.nodes[0].sources.push(src(1, { name: rebuilt.name, configRevision: 2 }));
+  await v.click(v.buttons('刷新')[0]);
+  const edit = () => listed ? inCard(v, cardOf(v, 'A 重建'), '编辑')[0] : v.shelfAct('A 重建（s1 · Mac）', '编辑这条来源');
+  const before = v.admin.calls.length;
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.deepEqual([v.buttons('保留此来源').length, v.buttons('再次删除…').length, edit().attrs.disabled, v.buttons('保存')[0].attrs.disabled], [1, 1, '', '']);
+  assert.match(unsettledPanel(v), /配置第 2 版.*此前的删除结果仍不明.*版本条件.*不会删除这一版/);
+  await v.click(v.buttons('再次删除…')[0]);
+  assert.ok(unsettledPanel(v).includes('再删一次 Mac 上的「A 重建」（s1，配置第 2 版）？'));
+  const stale = inPanel(v, '删除这条来源')[0];
+  await v.click(inPanel(v, '取消')[0]);
+  await v.click(stale);
+  assert.equal(v.buttons('保留此来源').length, 1);
+  await v.click(v.buttons('保留此来源')[0]);
+  assert.match(v.text(), /已结束删除，保留 Mac 上的「A 重建」.*此前的删除结果仍不明/);
+  assert.ok(!v.text().includes('这次没有删除任何东西'));
+  assert.deepEqual([v.classes('card unsettled').length, edit().attrs.disabled, v.labelled('名称')[0].attrs.value], [0, undefined, '旧稿']);
+  await v.click(edit());
+  assert.equal(v.labelled('名称')[0].attrs.value, 'A 重建');
+  assert.deepEqual(v.admin.calls.slice(before).map(c => [c.method, c.owner, c.path]), Array(3).fill(['GET', 'owner-x', '/sources']));
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }]]);
+  await v.type(v.labelled('名称')[0], '新版修改');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.admin.posts().slice(1).map(({ owner, path, body }) => [owner, path, body.id, body.name, body.expectedRevision, body.apiKeyAction]),
+    [['owner-x', '/sources', 's1', '新版修改', 2, 'keep']]);
+});
+
+test('保留 Mac 上重建的 s1 不结束 s2 的未决删除，也不替换 rig 上同 ID 的草稿', async t => {
+  const { store, replies } = sameIdMachines(2);
+  const v = await openSameId(t, replies);
+  await v.click(v.shelfAct('rig 的 s1（s1 · rig）', '编辑这条来源'));
+  await v.type(v.labelled('名称')[0], 'rig 草稿');
+  for (const name of ['A 聊天', 'B 响应']) {
+    await v.click(inCard(v, cardOf(v, name), '删除')[0]);
+    await v.click(inCard(v, cardOf(v, name), '删除这条来源')[0]);
+  }
+  store['owner-x'].s1 = entry(1, { name: 'A 重建', configRevision: 2 });
+  await v.click(v.buttons('核对删除结果')[0]);
+  await v.click(v.buttons('保留此来源')[0]);
+  assert.deepEqual([v.buttons('核对删除结果').length, inCard(v, cardOf(v, 'B 响应'), '编辑')[0].attrs.disabled], [1, '']);
+  assert.match(unsettledPanel(v), /B 响应.*删除结果未知/);
+  assert.equal(v.labelled('名称')[0].attrs.value, 'rig 草稿');
+  assert.ok(v.text().includes('写入目标持有机：rig'));
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), ['s1', 's2'].map(id => ['owner-x', '/sources/delete', { target: { id, expectedRevision: 1 } }]));
+});
+
+test('删除未决时换机、重读失败、确认缺项和晚到的新版回包都不能用旧按钮保留或再删，不动另一条草稿', async t => {
+  const { store, plan, replies } = sameIdMachines(1);
+  const v = await openSameId(t, replies);
+  await v.click(inCard(v, cardOf(v, 'B 响应'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '另一条草稿');
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  v.nodes[0].sources = v.nodes[0].sources.filter(item => item.id !== 's1');
+  await v.click(v.buttons('刷新')[0]);
+  const rebuilt = entry(1, { name: 'A 重建', configRevision: 2 });
+  store['owner-x'].s1 = rebuilt;
+  store['owner-y'].s1.configRevision = 9;
+  await v.click(v.buttons('核对删除结果')[0]);
+  const stale = v.buttons('保留此来源')[0], again = v.buttons('再次删除…')[0];
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  await v.click(stale);
+  await v.click(again);
+  assert.equal(v.buttons('核对删除结果').length, 1);
+  plan['owner-x'].push(503);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-x');
+  await v.click(stale);
+  assert.deepEqual([v.buttons('保留此来源').length, v.shelfAct('A 重建（s1 · Mac）', '编辑这条来源').attrs.disabled], [0, '']);
+  const early = deferred();
+  plan['owner-x'].push(early);
+  await v.click(v.buttons('重新读取')[0]);
+  delete store['owner-x'].s1;
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.match(v.text(), /核对结果：Mac 上已没有「A 重建」/);
+  early.resolve({ sources: [rebuilt] });
+  await flush();
+  await v.click(stale);
+  await v.click(again);
+  assert.ok(!v.shelf().includes('（s1 · Mac）') && v.shelf().includes('rig 的 s1（s1 · rig）'));
+  assert.deepEqual([v.classes('card unsettled').length, v.labelled('名称')[0].attrs.value], [0, '另一条草稿']);
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }]]);
+});
+
 test('删除 409 核对读到第 2 版后，重新读取确认原机已没有这条：再点「保留此来源」或旧回调都按已删除撤下入口、不报保留；之后重读挂起或 503 也不加回，同机别的条目与异机同 ID 不受影响，零额外写入', async t => {
   const { store, plan, replies } = sameIdMachines();
   const v = await openSameId(t, replies);
@@ -3755,23 +3874,23 @@ test('删除超时后核对的读取挂起，之后发出的列表读取先读�
   plan['owner-x'].push(503);   // 之后的下一次读取失败
   early.resolve({ sources: [store['owner-x'].s2, store['owner-x'].n2] });
   await flush();
-  const check = when => {
+  const check = (when, keep) => {
     assert.ok(!v.text().includes('已没有「') && !v.text().includes('已删除「'), `${when}：不误报已删除`);
-    assert.ok(unsettledPanel(v).includes('Mac 上「A 重建」（s1，配置第 2 版）的配置仍在，删除未完成'), `${when}：${unsettledPanel(v)}`);
-    assert.equal(v.buttons('保留此来源').length, 0, `${when}：有过结果不明的删除，不给保留`);
+    assert.ok(unsettledPanel(v).includes(keep ? 'Mac 上「A 重建」（s1，配置第 2 版）' : '请重新核对删除结果'), `${when}：${unsettledPanel(v)}`);
+    assert.equal(v.buttons('保留此来源').length, keep, `${when}：只在最新读取确认新版后可保留`);
     assert.ok(v.shelf().includes('A 重建（s1 · Mac）') && v.shelf().includes('未发布（n2 · Mac）') && v.shelf().includes('rig 的 s1（s1 · rig）'), `${when}：${v.shelf()}`);
     assert.equal(v.shelfAct('A 重建（s1 · Mac）', '编辑这条来源').attrs.disabled, '', `${when}：未决时编辑锁着`);
     assert.equal(v.labelled('名称')[0]?.attrs.value, '旧稿', `${when}：草稿留着`);
     assert.equal(v.buttons('保存')[0].attrs.disabled, '', `${when}：未决保护仍在，表单冻结`);
   };
-  check('早先的空列表晚到');
+  check('早先的空列表晚到', 1);
   await v.click(v.buttons('重新读取')[0]);
   assert.ok(v.text().includes('读不到 Mac 的配置：持有机暂不可用'));
-  check('之后重读 503');
+  check('之后重读 503', 0);
   assert.ok(v.shelf().includes('A 重建（s1 · Mac）上次读取的结果，最近一次读取失败'), v.shelf());
   // 仍按原有规则：再核对读到第 2 版，显式确认后只带第 2 版再删原机这一条。
   await v.click(v.buttons('核对删除结果')[0]);
-  check('再核对');
+  check('再核对', 1);
   await v.click(v.buttons('再次删除…')[0]);
   assert.ok(unsettledPanel(v).includes('再删一次 Mac 上的「A 重建」（s1，配置第 2 版）？'), unsettledPanel(v));
   await v.click(inPanel(v, '删除这条来源')[0]);
