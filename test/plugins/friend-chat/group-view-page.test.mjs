@@ -2926,8 +2926,9 @@ for (const state of ['同身份未决', '同机另一身份未决', '无未决']
     test(`相同轮询快照：${state}，保留另一群邀请焦点，${submit}只邀请 Dave 一次`, async t => {
       t.mock.timers.enable({ apis: ['setTimeout'] });
       let root = ME;
+      const eve = { author: key('e6'), machine: key('f6'), channel: 'link:eve', scope: 's3', name: 'Eve' };
       const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
-        groupSnapshot: () => snapshot({ root, friends: [CAROL_F, DAVE_F] }),
+        groupSnapshot: () => snapshot({ root, friends: [CAROL_F, eve, DAVE_F] }),
       }, post: { groupAcceptInvite: () => Promise.resolve() } });
       const poll = async () => { page.intervals[0](); await flush(); };
       if (state !== '无未决') {
@@ -2942,41 +2943,92 @@ for (const state of ['同身份未决', '同机另一身份未决', '无未决']
       }
       await openGroup(page, '小组');
       const start = log.sent.length;
-      const keepFocus = async node => {
-        node.focus();
+      const pollFocused = async node => {
         await poll();
         assert.ok(node.isConnected && document.activeElement === node && !disabled(node), `轮询后仍可操作 ${node.tag}`);
       };
       const draft = inputOf(page, '群名');
       type(draft, '虚拟草稿');
       draft.selectionStart = draft.selectionEnd = 2;
-      await keepFocus(draft);
+      await pollFocused(draft);
       assert.deepEqual([draft.value, draft.selectionStart, draft.selectionEnd], ['虚拟草稿', 2, 2]);
       const select = invitee(page);
       assert.deepEqual(shown(page), [CAROL_AT]);
-      // 假 DOM 没有原生键盘默认动作，确认焦点仍在后模拟 End 选末项和回车激活按钮。
+      // 假 DOM 没有键盘默认动作。从当前焦点和选中项推算下一项，Tab 按行内控件顺序前进。
+      select.focus();
+      await pollFocused(select);
+      const change = async (key, expected) => {
+        const current = document.activeElement;
+        assert.ok(current === invitee(page) && current.isConnected);
+        assert.ok(!(await press(current, key)).prevented);
+        const options = page.all(n => n.tag === 'option', current);
+        const index = key === 'End' ? options.length - 1 : options.findIndex(o => 'selected' in o.attrs) + 1;
+        current.value = options[index].attrs.value;
+        current.fire('change');
+        await flush();
+        assert.deepEqual(shown(page), [expected]);
+        const next = invitee(page);
+        assert.ok(next.isConnected && document.activeElement === next && !disabled(next), `改选 ${expected} 后焦点仍在当前下拉框`);
+      };
       if (submit === '点击') {
-        await keepFocus(select);
-        assert.ok(!(await press(select, 'End')).prevented);
+        await change('End', DAVE_AT);
+      } else {
+        await change('ArrowDown', 'Eve · 机器 …f6f6');
+        await pollFocused(invitee(page));
+        await change('ArrowDown', DAVE_AT);
       }
-      select.value = page.all(n => n.tag === 'option', select).at(-1).attrs.value;
-      select.fire('change');
       const button = page.button('邀请入群');
       if (submit === '回车') {
-        await keepFocus(button);
+        for (const expected of [labeled(page, '取消邀请'), button]) {
+          const current = document.activeElement;
+          assert.ok(!(await press(current, 'Tab')).prevented);
+          const row = current.parentNode.children;
+          const next = row[row.indexOf(current) + 1];
+          assert.ok(next === expected && next.isConnected && !disabled(next));
+          next.focus();
+        }
+        await pollFocused(button);
         assert.ok(!(await press(button, 'Enter')).prevented);
       }
       assert.deepEqual(shown(page), [DAVE_AT]);
-      assert.deepEqual(log.sent.slice(start).map(x => x.msg.type), ['groupSnapshot', 'groupSnapshot']);
+      assert.deepEqual([draft.value, draft.selectionStart, draft.selectionEnd], ['虚拟草稿', 2, 2]);
+      const reads = submit === '点击' ? 2 : 4;
+      assert.deepEqual(log.sent.slice(start).map(x => x.msg.type), Array(reads).fill('groupSnapshot'));
       button.click();
       await flush();
-      assert.deepEqual(log.sent.slice(start + 2).map(x => [x.machine, x.msg.type, x.msg.payload]), [
+      assert.deepEqual(log.sent.slice(start + reads).map(x => [x.machine, x.msg.type, x.msg.payload]), [
         ['b', 'groupInvite', { expectedRoot: root, group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }],
         ['b', 'groupSnapshot', undefined],
       ]);
     });
   }
 }
+
+test('邀请改选不抢输入框焦点，切群后旧下拉框不干扰另一组的选择和焦点', async t => {
+  const { page, log } = await open(t, { data: { ...titled(), friends: [CAROL_F, DAVE_F] } });
+  await openGroup(page, '小组');
+  const draft = inputOf(page, '群名');
+  type(draft, '虚拟草稿');
+  const select = invitee(page);
+  select.value = page.all(n => n.tag === 'option', select)[1].attrs.value;
+  select.fire('change');
+  assert.ok(document.activeElement === draft && draft.isConnected);
+  assert.deepEqual(shown(page), [DAVE_AT]);
+  const old = invitee(page);
+  old.focus();
+  await openGroup(page, '另一组');
+  const current = invitee(page);
+  assert.ok(document.activeElement !== current);
+  current.focus();
+  old.value = page.all(n => n.tag === 'option', old)[0].attrs.value;
+  old.fire('change');
+  await flush();
+  assert.ok(current.isConnected && document.activeElement === current);
+  assert.deepEqual(shown(page), [CAROL_AT]);
+  await openGroup(page, '小组');
+  assert.deepEqual(shown(page), [DAVE_AT]);
+  assert.deepEqual(writesOf(log), []);
+});
 
 for (const late of [false, true]) {
   test(`邀请 Carol ${late ? '超时后迟到' : '正常'}明确拒绝：改选 Dave 不沿用拒绝原因，另点邀请才写入`, async t => {
@@ -3001,9 +3053,11 @@ for (const late of [false, true]) {
     assert.deepEqual(shown(page), ['请重新选择要邀请的好友']);
     assert.ok(!disabled(invitee(page)) && disabled(page.button('邀请入群')));
     const select = invitee(page);
+    select.focus();
     select.value = page.all(n => n.tag === 'option' && n.textContent === DAVE_AT, select)[0].attrs.value;
     select.fire('change');
     await flush();
+    assert.ok(invitee(page).isConnected && document.activeElement === invitee(page));
     assert.deepEqual(shown(page), [DAVE_AT]);
     assert.ok(!disabled(page.button('邀请入群')));
     assert.equal(sentOf(log, 'groupSnapshot').length, late ? 3 : 2);

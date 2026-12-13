@@ -600,9 +600,14 @@ function inviting(data, info) {
   };
   const controls = h('div', { class: 'line' },
     h('select', { 'aria-label': '邀请的好友', disabled: off, onchange: e => {
+      if (!e.currentTarget.isConnected) return;
       const one = live()?.find(one => friendKey(one) === e.target.value);
-      if (one) ui.choice.set(at, one);
+      if (!one) return;
+      const focused = document.activeElement === e.currentTarget;
+      ui.choice.set(at, one);
       draw();
+      // 只展开一个群，改选前有焦点才交还给该群的新下拉框。
+      if (focused && scope() === who && ui.open === info.group) document.querySelector('[aria-label="邀请的好友"]')?.focus();
     } },
       chosen ? null : h('option', { value: '', disabled: true, selected: true }, '请重新选择要邀请的好友'),
       options.map(one => h('option', { value: friendKey(one), selected: one === chosen }, friendOf(one)))),
