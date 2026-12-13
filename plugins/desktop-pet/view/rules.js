@@ -183,7 +183,7 @@ export function geometryQueue(options) {
     get actual() { return queue.actual ?? target; },
     get pending() { return queue.pending; },
     get retry() { return queue.retry; },
-    absorb: queue.absorb, follow: queue.follow, release: queue.release, flush: queue.flush,
+    absorb: queue.absorb, follow: queue.follow, release: queue.release,
     show(rect, surfaces) {
       target = rect;
       queue.target({ rect });

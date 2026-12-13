@@ -92,14 +92,15 @@ export function windowQueue({ place, layout, fits = () => true, onPlaced = () =>
   };
   function follow(spec, wake) {
     wanted = false;
+    // 轻点、面板操作和重绘都不抢占上一手。只有确认了新的拖动才替换它，仍等旧 end 完成。
     const session = following = { id: String(++serial) };
     idle = idle.then(async () => {
-      if (following !== session || session.finish) return;
+      if (following !== session || session.ending) return;
       const got = await command({ ...spec, id: session.id });
       session.accepted = isRect(got) && got.drag === session.id;
       if (following !== session) return;
       if (session.accepted) actual = got;
-      else if (!session.finish) following = null;
+      else if (!session.ending) following = null;
       placed = confirmed = null;
       wake();
     });
@@ -107,7 +108,7 @@ export function windowQueue({ place, layout, fits = () => true, onPlaced = () =>
   function release(finish) {
     const session = following;
     if (!session) return finish(null);
-    session.finish = finish;
+    session.ending = true;
     idle = idle.then(async () => {
       const got = session.accepted ? await command({ end: session.id }) : null;
       if (following !== session) return;
@@ -116,13 +117,6 @@ export function windowQueue({ place, layout, fits = () => true, onPlaced = () =>
       if (valid) actual = got;
       finish(valid ? got : null);
     });
-  }
-  // 又按下时不能让上一手迟到的回包改写新手势。
-  function flush() {
-    const finish = following?.finish;
-    if (!finish) return;
-    following = placed = confirmed = null;
-    finish(null);
   }
   let wanted = false, busy = false, restoring = false, idle = Promise.resolve(), refused = null, refusals = 0, placeAt = 0;
   const backoff = () => latest !== null && refused === keyOfLatest && clock() < placeAt;   // 最新目标刚被拒绝过、还在退避期内
@@ -150,7 +144,7 @@ export function windowQueue({ place, layout, fits = () => true, onPlaced = () =>
     onPlaced();
   };
   return {
-    follow, release, flush,
+    follow, release,
     get actual() { return actual; },
     get idle() { return idle; },
     // 命中区域没交上去（宿主拒绝）后，离可以重试还有多久（毫秒，没有失败是 Infinity）：退避期内同内容的 applied 不再提交，到点的下一帧 applied 重新提交。
@@ -262,7 +256,6 @@ export function greet(bridge) {
 export function dragGestures(drag, target = document) {
   let press = null, active = null;
   target.addEventListener('pointerdown', e => {
-    if (e.button === 0 && e.isPrimary !== false) drag.queue?.flush();
     if (active !== null || e.button !== 0 || e.isPrimary === false || e.target.closest?.('button, textarea, input')) return;
     press = { x: e.clientX, y: e.clientY, screenX: e.screenX, screenY: e.screenY, event: e };
     if (e.isTrusted && e.pointerType === 'mouse') {
@@ -280,12 +273,14 @@ export function dragGestures(drag, target = document) {
       active = p.event?.pointerId;
       const down = press && press.event.pointerId === active ? press : p;
       const spec = drag.start(down);
-      if (spec && drag.queue) drag.queue.follow(spec, drag.wake);
+      if (drag.queue && !spec) { active = null; return; }
+      drag.queue?.follow(spec, drag.wake);
       if (down !== p) drag.move(p);
     },
     // 标准库在最后一指抬起时才结束。第二指不能改变第一指的抓取点或把它抛出去。
     move(p) { if (p.event?.pointerId === active) drag.move(p); },
     end(p) {
+      if (active === null) return;
       const same = p.event?.pointerId === active;
       active = press = null;
       const up = same ? p : { cancelled: true };

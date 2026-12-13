@@ -213,28 +213,58 @@ test('unsupported hosts and missed short drags continue with the current page ta
   }
 });
 
-test('a new press cannot be overwritten by a late native release', async () => {
-  const rect = { ...origin(), width: 144, height: 136 };
-  const late = Promise.withResolvers();
-  const endings = [];
-  const queue = geometryQueue({
-    place: async ({ drag }) => drag.end ? late.promise : { ...rect, drag: drag.id },
-    layout: async () => {},
+for (const action of ['tap', 'panel gesture', 'drag']) {
+  test(`a second ${action} during redraw stays behind the first native end`, async () => {
+    const again = action === 'drag';
+    const rect = { ...origin(), width: 144, height: 136 };
+    const late = Promise.withResolvers(), ending = Promise.withResolvers(), next = Promise.withResolvers();
+    const calls = [], landings = [], listeners = {};
+    let panel = false;
+    const queue = geometryQueue({
+      async place({ drag }) {
+        if (!drag) { calls.push('place'); return rect; }
+        if (drag.end) {
+          calls.push('end ' + drag.end);
+          if (drag.end === '1') { ending.resolve(); return late.promise; }
+          return { ...rect, drag: drag.end, x: 810 };
+        }
+        calls.push('start ' + drag.id);
+        if (drag.id === '2') next.resolve();
+        return { ...rect, drag: drag.id };
+      },
+      layout: async () => {},
+    });
+    const ready = Promise.withResolvers();
+    const gestures = dragGestures({
+      queue, wake: ready.resolve, start: () => panel ? null : rect, move() { assert.ok(!panel); },
+      end(p, frame) { landings.push(frame?.x); },
+    }, { addEventListener(type, fn) { listeners[type] = fn; } });
+    const press = () => listeners.pointerdown({ pointerId: 1, button: 0, target: {}, clientX: 60, clientY: 50 });
+    press(); gestures.start(point(80)); await ready.promise;
+    gestures.end(point(99)); await ending.promise;
+    queue.show(rect, []);
+    press();
+    queue.show({ ...rect, x: 710 }, []);
+    if (again) gestures.start(point(83));
+    else if (action === 'panel gesture') {
+      panel = true;
+      gestures.start(point(94)); gestures.move(point(95)); gestures.end(point(96));
+    } else listeners.pointerup({ pointerId: 1 });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['start 1', 'end 1'], 'no redraw or new drag can pass the in-flight end');
+    assert.deepEqual(landings, [], 'a press alone cannot settle at a guessed position');
+    late.resolve({ ...rect, x: 735, drag: '1' });
+    if (again) {
+      await next.promise;
+      gestures.end(point(92));
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(landings, [again ? 810 : 735]);
+    assert.equal(queue.actual.x, landings[0]);
+    queue.show(rect, []);
+    assert.deepEqual(calls, ['start 1', 'end 1', ...(again ? ['start 2', 'end 2'] : []), 'place']);
   });
-  const ready = Promise.withResolvers();
-  queue.follow(rect, ready.resolve);
-  await ready.promise;
-  queue.release(frame => endings.push(frame));
-  await new Promise(resolve => setImmediate(resolve));
-  queue.flush();
-  const next = Promise.withResolvers();
-  queue.follow(rect, next.resolve);
-  late.resolve({ ...rect, x: -512, drag: '1' });
-  await next.promise;
-  assert.deepEqual(endings, [null]);
-  assert.equal(queue.actual.x, 600);
-  assert.equal(queue.actual.drag, '2');
-});
+}
 
 test('a butler drag from the tall panel keeps the local grip and settles on the native screen', () => {
   const boot = startup();
