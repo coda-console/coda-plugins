@@ -196,6 +196,7 @@ function closeDialog(dialog = topDialog(), { refocus = true } = {}) {
   dialog.wrote = false;
   syncInert();
   dialog.onClose?.();
+  syncDialogs();
   if (refocus && dialog.trigger) (focusable(dialog.trigger) ?? byFocusId(dialog.focusId) ?? byFocusId(dialog.fallbackFocus))?.focus?.();
   // 排着的添加好友、领红包、会话入口等这一轮关弹层（含被别的弹层顶掉）走完再看：添加好友先试，那时没有别的弹层开着领红包才弹。
   queueMicrotask(flushAdd);

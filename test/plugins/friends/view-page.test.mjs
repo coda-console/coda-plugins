@@ -4399,6 +4399,48 @@ test('with a grant in flight over the friend detail, the detail\'s 关闭, its b
   assert.ok(document.activeElement?.attrs['data-focus-id']?.startsWith('friend:'), 'and then to the friend');
 });
 
+for (const outcome of ['pending', 'failed']) {
+  test(`after a successful grant the detail header closes while resource rereads are ${outcome}`, async t => {
+    const grant = deferred();
+    let reads;
+    const share = { 'grants.targets': () => TARGETS, 'grants.grant': () => grant.promise };
+    const { page, log, detail, form } = await openForm(t, { share, grants: async () => {
+      await reads?.promise;
+      return { grants: [] };
+    } });
+    pickIn(page, form, '书房的 Mac mini').fire('click');
+    buttonIn(page, footOf(page, form), '授予').fire('click');
+    await flush();
+    const close = headCloseOf(page, detail);
+    assert.equal(close.disabled, true);
+    close.fire('click');
+    assert.deepEqual([form.hidden, detail.hidden], [false, false]);
+
+    reads = deferred();
+    for (const type of ['grants.list', 'proxies.list', 'agents.list', 'borrowed.list', 'agents.targets', 'sessions.list'])
+      share[type] = async () => { await reads.promise; return SHARE[type](); };
+    const before = sentOf(log, 'proxies.list').length;
+    grant.resolve({ grant: 'g9' });
+    await flush();
+    assert.ok(sentOf(log, 'proxies.list').length > before);
+    assert.deepEqual([form.hidden, detail.hidden, detail.inert], [true, false, false]);
+    if (outcome === 'failed') {
+      reads.reject(new Error('暂时读不到'));
+      await flush();
+    }
+    try {
+      assert.equal(close.disabled, false);
+      close.fire('click');
+      assert.deepEqual([detail.hidden, pageRoot(page).inert], [true, false]);
+    } finally {
+      if (outcome === 'pending') reads.resolve();
+      await flush();
+    }
+    assert.deepEqual([detail.hidden, form.hidden], [true, true]);
+    assert.equal(sentOf(log, 'grants.grant').length, 1);
+  });
+}
+
 test('with an accept in flight, 添加好友 on another machine or again on this one neither retargets nor resets it: the heading, the machine and the request stay; once settled it switches as usual', async t => {
   const gate = deferred();
   const { page, log } = await open(t, { machines: [A, B], call: input => (input.control ? gate.promise : {}) });
