@@ -902,15 +902,25 @@ test('删除要二次确认：先点「删除」不发请求，左「取消」�
   assert.equal(statusCount(v), before + 1);
 });
 
-test('删除被明确拒绝：写「没有删除」与原因，不重读、不给核对', async t => {
-  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/delete': () => [404, { error: { message: '没有这个 Source：s1' } }] } } });
-  await v.click(inCard(v, cards(v)[0], '删除')[0]);
-  v.admin.calls.length = 0;
-  await v.click(inCard(v, cards(v)[0], '删除这条来源')[0]);
-  assert.ok(v.text().includes('没有删除「A 聊天」：没有这个 Source：s1'));
-  assert.deepEqual(v.admin.calls.map(call => call.path), ['/sources/delete']);
+function checkDelete404(v, revision, before) {
+  assert.deepEqual(v.admin.calls.map(({ method, path, owner, body }) => [method, path, owner, body]), [
+    ['POST', '/sources/delete', 'owner-x', { target: { id: 's1', expectedRevision: revision } }],
+  ], '只发一次条件删除到原持有机，不带顶层 id');
+  assert.equal(statusCount(v), before);
+  const warning = v.classes('warn')[0].textContent;
+  assert.match(warning, /这次请求没有删除「A 聊天」.*Mac.*「重新读取」.*核对来源是否还在.*持有机.*模型路由插件.*0\.4\.1 或更高/);
+  assert.doesNotMatch(warning, /undefined|已删除|没有这个 Source|持有机版本过低/);
   assert.equal(v.buttons('核对删除结果').length, 0);
   assert.equal(inCard(v, cards(v)[0], '删除').length, 1, '确认收起，可以再删');
+}
+
+test('删除普通缺项回 404：提示在原机重新读取和按版本删除要求，不推断原因、不重发', async t => {
+  const v = await openSources(t, undefined, { admin: { replies: { 'POST /sources/delete': () => [404, { error: { message: '没有这个 Source：s1' } }] } } });
+  v.admin.calls.length = 0;
+  const before = statusCount(v);
+  await v.click(inCard(v, cards(v)[0], '删除')[0]);
+  await v.click(inCard(v, cards(v)[0], '删除这条来源')[0]);
+  checkDelete404(v, 3, before);
 });
 
 test('评测直连信息：按 6 种协议给出记录 ID 与直连路径模板，可一键复制；没有 clipboard 时给出手动复制的提示', async t => {
@@ -2949,7 +2959,8 @@ test('删除未完成：配置仍在时入口留着、显示当前目标，再�
   reply = () => [404, { error: { message: '没有这条来源' } }];
   await v.click(v.buttons('再次删除…')[0]);
   await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '删除这条来源', v.classes('card unsettled')[0])[0]);
-  assert.ok(panel().includes('没有删除：没有这条来源') && v.buttons('核对删除结果').length === 1, '明确拒绝也留着核对入口');
+  assert.match(panel(), /这次请求没有删除「rig 现名」.*rig.*「重新读取」.*0\.4\.1 或更高.*之前的删除结果仍未知/);
+  assert.equal(v.buttons('核对删除结果').length, 1, '明确拒绝也留着核对入口');
   assert.equal(v.admin.posts().length, 2);
   onRig = [];
   await v.click(v.buttons('核对删除结果')[0]);
@@ -3006,10 +3017,11 @@ test('确认后同 id 被重建：持有机回 409 什么也没动，页面留�
 test('旧版持有机不认条件删除（只读顶层 id，回 404）：写「没有删除」，不降级为带顶层 id 的无条件删除重发；缺配置版本的不发删除', async t => {
   const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [src(1, { name: 'A 聊天' }), src(2, { name: 'B 无版本', configRevision: undefined })] }), Y],
     { admin: { replies: { 'POST /sources/delete': body => [404, { error: { message: `没有这个 Source：${body.id}` } }] } } });
+  v.admin.calls.length = 0;
+  const before = statusCount(v);
   await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
   await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
-  assert.ok(v.text().includes('没有删除「A 聊天」：没有这个 Source：undefined'));
-  assert.deepEqual(v.admin.posts().map(call => call.body), [{ target: { id: 's1', expectedRevision: 1 } }], '只发一次，没有顶层 id');
+  checkDelete404(v, 1, before);
   await v.click(inCard(v, cardOf(v, 'B 无版本'), '删除')[0]);
   await v.click(inCard(v, cardOf(v, 'B 无版本'), '删除这条来源')[0]);
   assert.ok(v.text().includes('没有删除「B 无版本」：不知道确认的是哪一版配置，刷新或核对后再删'));
@@ -3311,7 +3323,8 @@ test('第 1 版删除回 409，再删第 2 版回 404，核对第 3 版后可零
   assert.equal(v.admin.posts().length, 1);
   rig.entry = null;
   await v.click(inPanel(v, '删除这条来源')[0]);
-  assert.match(unsettledPanel(v), /没有删除：没有这个 Source：s4/);
+  assert.match(unsettledPanel(v), /这次请求没有删除「D 重建」.*rig.*「重新读取」.*0\.4\.1 或更高/);
+  assert.doesNotMatch(unsettledPanel(v), /结果仍未知|已删除/);
   assert.equal(v.buttons('保留此来源').length, 0);
   rig.entry = entry(4, { owner: 'owner-y', name: 'D 第三版', configRevision: 3 });
   await v.click(v.buttons('核对删除结果')[0]);

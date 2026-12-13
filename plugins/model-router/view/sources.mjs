@@ -201,11 +201,14 @@ export function createSources({ nodes, sources, refresh }) {
       gone(source, `已删除「${source.name}」（${nameOf(source.owner)}）`, source.revision);
     } catch (error) {
       mine.refusedStatus = error.refused ? error.status : undefined;
+      const hint = error.status === 404
+        ? `这次请求没有删除「${source.name}」。请在「管理来源」选中原持有机 ${nameOf(source.owner)}，点「重新读取」核对来源是否还在。按版本删除要求持有机的模型路由插件为 0.4.1 或更高版本。${mine.pendingRevision ? '之前的删除结果仍未知，请点「核对删除结果」。' : ''}`
+        : null;
       if (error.status === 409) Object.assign(mine, { state: 'unknown', error: `没有删除：${nameOf(source.owner)} 上的「${source.id}」已不是确认时的配置第 ${source.revision} 版（被更新或重建过），这次什么也没动。${mine.pendingRevision ? '之前结果不明的那次删除仍未决，' : ''}先核对看清现在的这条，要删再确认` });
-      else if (error.refused && !mine.again) { deleting.delete(key); confirming.delete(key); note = { kind: 'error', text: `没有删除「${source.name}」：${message(error)}` }; }
+      else if (error.refused && !mine.again) { deleting.delete(key); confirming.delete(key); note = { kind: 'error', text: hint ?? `没有删除「${source.name}」：${message(error)}` }; }
       else {
         if (!error.refused) mine.pendingRevision = Math.max(mine.pendingRevision ?? 0, source.revision);
-        Object.assign(mine, { state: 'unknown', error: `${error.refused ? '没有删除' : '删除结果未知'}：${message(error)}。先核对 ${nameOf(source.owner)} 上还有没有这条来源，确认前不能再删` });
+        Object.assign(mine, { state: 'unknown', error: hint ?? `${error.refused ? '没有删除' : '删除结果未知'}：${message(error)}。先核对 ${nameOf(source.owner)} 上还有没有这条来源，确认前不能再删` });
       }
     }
     draw();

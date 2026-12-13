@@ -41,7 +41,7 @@
 - 管理入口是本机流式服务 `source-admin`（只给本机与已配对的客户端调用，别的后端与插件 `403`；响应一律 JSON、`no-store`，绝不回显 Key），页面经 `coda-view://service/source-admin/…?coda-machine=<持有机>` 直达，**不经 `coda.call`**：
   - `GET /sources` 列出持有机上的完整公共配置（含 `recordId`）；
   - `POST /sources` 新建或更新：body 是来源配置；新建表单加 `createOnly: true`，持有机上已有同 id（含只差大小写）就回 `400`、不覆盖原配置与 Key，编辑改带 `expectedRevision`（打开编辑表单时那条的 `configRevision`），持有机上该来源已被改动或删除就回 `409`、不写盘也不动 Key；再加 `apiKeyAction`——`keep`（默认，保留原 Key）、`set`（须同时给 `apiKey`）、`clear`（删除 Key 文件）；
-  - `POST /sources/delete`：条件删除 `{ target: { id, expectedRevision } }`（`expectedRevision` 是用户确认删除时看到的 `configRevision`）：持有机在串行区里、撤目录记录与动 Key、配置之前核对，这条的版本不相符（确认后被更新，或删了又同 id 重建——重建的版本从已删的最高版本往上续，撞不回旧值）就回 `409`，什么也没动；`target` 须是只含这两项的对象、`id` 为字符串、版本为正整数，也不能再带顶层 `id` 等字段，否则 `400`。管理页只发这种形式、不带顶层 `id`：旧版持有机只认顶层 `id`，收到它回 `404` 而不会无条件删除，页面也不降级重发，那台需先升级才能从新页面删除。旧客户端的 `{ id }` 照旧无条件删除；
+  - `POST /sources/delete`：条件删除 `{ target: { id, expectedRevision } }`（`expectedRevision` 是用户确认删除时看到的 `configRevision`）：持有机在串行区里、撤目录记录与动 Key、配置之前核对，这条的版本不相符（确认后被更新，或删了又同 id 重建——重建的版本从已删的最高版本往上续，撞不回旧值）就回 `409`，什么也没动；`target` 须是只含这两项的对象、`id` 为字符串、版本为正整数，也不能再带顶层 `id` 等字段，否则 `400`。管理页只发这种形式、不带顶层 `id`：使用新页面按版本删除前，先将原持有机的模型路由插件升级到 0.4.1 或更高版本。0.4.0 持有机只认顶层 `id`，收到条件删除会回 `404`，来源缺失也可能回 `404`。此时本次请求没有删除，页面不会降级重发，请在「管理来源」选中原持有机，点「重新读取」核对来源是否还在。旧客户端的 `{ id }` 照旧无条件删除；
   - `POST /sources/models`：`{ id }`（已保存的）或 `{ source, apiKey? }`（临时配置，Key 只在这一次请求里用，不落盘），回 `{ ids }`；
   - `POST /sources/test`：同样两种入参，回 `{ ok, status, latencyMs, models?, error? }`。标准协议与 Gemini 发一次 `GET /models`；Decisions、System One 没有无副作用的探测接口，只校验配置与鉴权齐备（`checked: "config"`），不发推理请求。
 - `models`、`receipt`、`recent-receipts` 三个只读操作（`read` 权限）在记录上：`models` 优先返回静态型号，没有静态型号时由持有机去问上游；错误信息里不含 Key、头与上游正文。
