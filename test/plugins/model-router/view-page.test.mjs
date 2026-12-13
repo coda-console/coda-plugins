@@ -848,6 +848,146 @@ test('单条动作：测试连接、拉取型号发往这条来源的持有机�
   assert.ok(cards(v)[3].textContent.includes('拉取型号失败：拉不到型号列表：HTTP 500'));
 });
 
+// 同一台 Mac 上 s1 的配置列表与目录可独立换版，测试回包由用例逐笔放行。
+const original = entry(1, { name: '旧来源', configRevision: 3 });
+const rebuilt = entry(1, { name: '新来源', configRevision: 4, baseUrl: 'https://new.example.com/v1', baseUrlHost: 'new.example.com' });
+const connected = model => ({ ok: true, status: 200, latencyMs: 13, models: [model] });
+async function savedTests(t, published, replies = {}) {
+  const requests = [], entries = { 'owner-x': [original] };
+  const mac = node('x', 'Mac', { local: true, sources: published ? [original] : [] });
+  const v = await openSources(t, [mac], { admin: { entries, replies: {
+    'POST /sources/test': () => { const request = deferred(); requests.push(request); return request.promise; },
+    ...replies,
+  } } });
+  const click = label => v.click(v.buttons(label)[0]);
+  const row = () => (cards(v)[0] ?? v.classes('card kept')[0]).textContent;
+  const tests = count => assert.deepEqual(v.admin.posts().filter(call => call.path === '/sources/test').map(call => [call.owner, call.body]),
+    Array.from({ length: count }, () => ['owner-x', { id: 's1' }]));
+  return { ...v, requests, row, tests, press: click,
+    list: source => { entries['owner-x'] = [source]; return click('重新读取'); },
+    publish: source => { mac.sources = [source]; return click('刷新'); } };
+}
+
+for (const published of [false, true]) {
+  const where = published ? '目录卡' : '未发布来源';
+  for (const pending of [false, true]) test(`已存连接 · ${where}换版清掉${pending ? '在途' : '已显示'}结果，旧版迟到也不恢复`, async t => {
+    const v = await savedTests(t, published);
+    assert.match(v.row(), /旧来源/);
+    await v.press('测试连接');
+    assert.match(v.row(), /测试中…/);
+    if (!pending) {
+      v.requests[0].resolve(connected('旧型号')); await flush();
+      assert.match(v.row(), /连接成功.*旧型号/);
+    }
+    const change = published ? v.publish : v.list;
+    await change(rebuilt);
+    assert.match(v.row(), /新来源/);
+    if (pending) { v.requests[0].resolve(connected('旧型号')); await flush(); }
+    assert.doesNotMatch(v.row(), /测试中|连接成功|旧型号/);
+    await change(original);
+    assert.match(v.row(), /旧来源.*测试连接/);
+    assert.doesNotMatch(v.row(), /连接成功|旧型号/);
+    v.tests(1);
+  });
+
+  test(`已存连接 · ${where}同版重读保留忙态和结果，拒绝重复回调`, async t => {
+    const v = await savedTests(t, published);
+    await v.press('测试连接');
+    await v.list(original);
+    assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+    await v.press('测试中…');   // 只模拟重复进入处理函数，真实按钮已禁用。
+    v.tests(1);
+    v.requests[0].resolve(connected('有效型号')); await flush();
+    assert.match(v.row(), /旧来源.*连接成功 · HTTP 200 · 13 毫秒 · 1 个型号：有效型号/);
+    await v.publish(original);
+    assert.match(cards(v)[0].textContent, /连接成功.*有效型号/);
+    v.tests(1);
+  });
+}
+
+test('已存连接 · 原机先换版，旧卡和旧错误不恢复，目录跟上后新版测试保持忙态', async t => {
+  const v = await savedTests(t, true);
+  const old = v.buttons('测试连接')[0];
+  await v.click(old);
+  await v.list(rebuilt);
+  assert.match(v.row(), /旧来源.*测试连接/);
+  await v.publish(rebuilt);
+  await v.press('测试连接');
+  await v.click(old);   // 已撤下的旧卡回调。
+  v.requests[0].reject(new Error('旧地址错误')); await flush();
+  assert.match(v.row(), /新来源.*测试中…/);
+  assert.doesNotMatch(v.row(), /测试失败|旧地址错误/);
+  v.requests[1].resolve(connected('新型号')); await flush();
+  assert.match(v.row(), /新来源.*连接成功.*新型号/);
+  v.tests(2);
+});
+
+test('已存连接 · 目录还没换版时，原机读到新版就撤下旧错误，旧列表晚到也不恢复', async t => {
+  const old = deferred();
+  let read = 0;
+  const v = await savedTests(t, true, { 'GET /sources': () => {
+    read++;
+    if (read === 2) return old.promise;
+    return { sources: [read === 1 ? original : rebuilt] };
+  } });
+  await v.press('测试连接');
+  v.requests[0].reject(new Error('旧地址错误')); await flush();
+  assert.match(v.row(), /旧来源.*测试失败：旧地址错误/);
+  await v.press('重新读取');
+  await v.press('编辑');
+  assert.equal(v.labelled('名称')[0].attrs.value, '新来源');
+  assert.doesNotMatch(v.row(), /测试失败|旧地址错误/);
+  old.resolve({ sources: [original] }); await flush();
+  assert.match(v.row(), /旧来源.*测试连接/);
+  assert.doesNotMatch(v.row(), /测试失败|旧地址错误/);
+  v.tests(1);
+});
+
+test('已存连接 · 目录先换版，原机跟上时保留同版结果，缺版本不能沿用', async t => {
+  const v = await savedTests(t, true);
+  await v.publish(rebuilt);
+  await v.press('测试连接');
+  await v.list(original);
+  assert.match(v.row(), /新来源.*测试中…/);
+  await v.list(rebuilt);
+  v.requests[0].resolve(connected('新型号')); await flush();
+  assert.match(v.row(), /新来源.*连接成功.*新型号/);
+  await v.publish({ ...rebuilt, configRevision: undefined });
+  assert.doesNotMatch(v.row(), /连接成功|新型号/);
+  await v.publish(rebuilt);
+  assert.doesNotMatch(v.row(), /连接成功|新型号/);
+  v.tests(1);
+});
+
+for (const remove of [false, true]) for (const pending of [false, true]) test(`已存连接 · ${remove ? '删除' : '保存'}确认即清除${pending ? '在途' : '已显示'}结果，同 ID 重建不恢复`, async t => {
+  const v = await savedTests(t, remove, { 'POST /sources': () => rebuilt });
+  await v.press('测试连接');
+  if (!pending) {
+    v.requests[0].resolve(connected('旧型号')); await flush();
+    assert.match(v.row(), /连接成功.*旧型号/);
+  }
+  if (remove) {
+    await v.press('删除');
+    await v.press('删除这条来源');
+    assert.match(v.text(), /已删除「旧来源」/);
+  } else {
+    await v.press('编辑这条来源');
+    await v.type(v.labelled('名称')[0], rebuilt.name);
+    await v.type(v.labelled('接口地址 baseUrl')[0], rebuilt.baseUrl);
+    await v.press('保存');
+    assert.match(v.text(), /已保存「新来源」.*配置第 4 版/);
+  }
+  assert.match(v.row(), /旧来源.*测试连接/);
+  assert.doesNotMatch(v.row(), /连接成功|旧型号/);
+  await v.list(rebuilt);
+  if (remove) await v.publish(rebuilt);
+  if (pending) { v.requests[0].resolve(connected('旧型号')); await flush(); }
+  assert.match(v.row(), /新来源.*测试连接/);
+  assert.doesNotMatch(v.row(), /连接成功|旧型号/);
+  v.tests(1);
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path]), [['owner-x', '/sources/test'], ['owner-x', remove ? '/sources/delete' : '/sources']]);
+});
+
 test('表单里的测试与拉型号：新建发这份临时配置（填了 Key 才带，不落盘）；编辑没填新 Key 用已保存的；拉到的型号回填到型号列表', async t => {
   const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1)] } } });
   await v.click(v.buttons('新建 Source')[0]);

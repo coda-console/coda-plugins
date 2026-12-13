@@ -82,7 +82,7 @@ export function createSources({ nodes, sources, refresh }) {
   const parts = { overview: h('section'), manage: h('section'), form: h('div', { class: 'card form' }) };
   const root = h('div', { class: 'sources' }, parts.overview, parts.manage);
   const lists = new Map(), results = new Map(), confirming = new Map(), copied = new Map(), expanded = new Set();   // 持有机 → 它的管理列表；Source → 最近一次测试或拉型号；等二次确认的删除（持有机/id → 打开确认时那一版的快照，刷新换了版本也不换绑）；复制结果；展开着的直连信息（记录 ID，重画后保持展开）
-  const kept = new Map();       // 持有机/id → 点过「保留此来源」的 { owner, id, name, read }（read：name 来自哪一次读取）：目录里没有它的卡片时，总览上方留着它的编辑入口（只在本页内存里），删掉才撤
+  const kept = new Map();       // 持有机/id → 点过「保留此来源」的 { owner, id, name, configRevision, read }（read：name 来自哪一次读取）：目录里没有它的卡片时，总览上方留着它的编辑入口（只在本页内存里），删掉才撤
   const removed = new Map();    // 持有机/id → 条件删除成功时的读取序号与已删版本
   const opening = new Map();    // 持有机/id → 在途编辑读取的标记；删除这一条开始时作废，读回来也不挂表单（别机的、之后新发的读取不受影响）
   const deleting = new Map();   // 持有机/id → 未结案的删除 { state: 'busy' | 'unknown' | 'checking' | 'remains' | 'confirm', source: { owner, id, name, revision }, again?, error?, sent?, refusedStatus?, pendingRevision?, clean?, asked? }；不依赖总览里还有没有这条
@@ -136,6 +136,13 @@ export function createSources({ nodes, sources, refresh }) {
       const deletion = removed.get(`${owner}/${item.id}`);
       return !deletion || seq > deletion.seq || item.configRevision > deletion.revision;
     }) });
+    // 原机可能先于目录换版，旧卡还在也要立即作废。目录先换版时，落后的列表不撤新版结果。
+    for (const [key, result] of results) {
+      if (result.owner !== owner) continue;
+      const entry = list.items.find(item => item.id === result.id);
+      if (entry && (entry.configRevision === result.revision || (Number.isSafeInteger(entry.configRevision) && entry.configRevision < result.revision))) continue;
+      results.delete(key);
+    }
     settle(owner, list.items, seq);
   }
   // 用原持有机读回的配置列表同步这台上的保留项：有就换成当前名称，明确没有就撤掉入口。只认比它的名称所依据的读取更晚发出的（读失败不到这里，点保留不算读取）。
@@ -143,7 +150,7 @@ export function createSources({ nodes, sources, refresh }) {
     for (const [key, item] of kept) {
       if (item.owner !== owner || seq <= item.read) continue;
       const entry = items.find(each => each.id === item.id);
-      if (!entry) kept.delete(key); else Object.assign(item, { name: entry.name, read: seq });
+      if (!entry) kept.delete(key); else Object.assign(item, { name: entry.name, configRevision: entry.configRevision, read: seq });
     }
   }
   // 持有机上已有、目录（锚点 status.sources）还没列出的来源，按持有机 + id 认：保留过的，加上最近读到的各持有机配置列表里的（持有机先存配置再发布目录，发布可能失败）。
@@ -151,7 +158,11 @@ export function createSources({ nodes, sources, refresh }) {
   // （取自核对删除那次读取，之后由更新的列表读取同步）与列表留着的条目（读取失败时是上次成功读取的）谁更新。
   function unlisted() {
     const all = sources(), found = new Map(kept);
-    for (const [owner, list] of lists) for (const item of list.items ?? []) { const held = kept.get(`${owner}/${item.id}`); found.set(`${owner}/${item.id}`, { owner, id: item.id, name: held?.read > list.seq ? held.name : item.name, stale: list.state === 'error' && latest.get(owner) > list.seq }); }
+    for (const [owner, list] of lists) for (const item of list.items ?? []) {
+      const key = `${owner}/${item.id}`, held = kept.get(key);
+      const { name, configRevision } = held?.read > list.seq ? held : item;
+      found.set(key, { owner, id: item.id, name, configRevision, stale: list.state === 'error' && latest.get(owner) > list.seq });
+    }
     return [...found.values()].filter(item => !all.some(source => rowKey(source) === rowKey(item)));
   }
   const reread = owner => Promise.all([loadList(owner), refresh()]);
@@ -162,19 +173,32 @@ export function createSources({ nodes, sources, refresh }) {
   }
 
   // ——— 已保存 Source 的快捷动作（发往它的持有机） ———
-  async function check(source, kind) {
-    const key = rowKey(source);
-    results.set(key, { kind, state: 'loading' }); drawOverview();
-    try {
-      const data = await admin(source.owner, kind === 'test' ? '/sources/test' : '/sources/models', { id: source.id });
-      results.set(key, { kind, state: 'ok', text: kind === 'test' ? describeTest(data) : modelsText(data.ids), ok: kind === 'test' ? data.ok : true });
-    } catch (error) { results.set(key, { kind, state: 'ok', ok: false, text: `${kind === 'test' ? '测试' : '拉取型号'}失败：${message(error)}` }); }
-    drawOverview();
+  // 两个入口共用同一笔结果。换版就撤掉请求身份，之后再画回旧版也不恢复。
+  function resultFor(source) {
+    const key = rowKey(source), result = results.get(key);
+    if (result && result.revision !== source.configRevision) { results.delete(key); return; }
+    return result;
   }
+  const checkAction = (source, kind) => async event => {
+    const key = rowKey(source), { owner, id, configRevision: revision } = source;
+    if (!event.currentTarget.isConnected || results.get(key)?.state === 'loading') return;
+    const mine = { owner, id, revision, kind, state: 'loading' };
+    results.set(key, mine); drawOverview();
+    try {
+      const data = await admin(owner, kind === 'test' ? '/sources/test' : '/sources/models', { id });
+      mine.text = kind === 'test' ? describeTest(data) : modelsText(data.ids);
+      mine.ok = kind === 'test' ? data.ok : true;
+    } catch (error) { mine.ok = false; mine.text = `${kind === 'test' ? '测试' : '拉取型号'}失败：${message(error)}`; }
+    if (results.get(key) !== mine) return;
+    mine.state = 'ok';
+    drawOverview();
+  };
   // 删除在途时确认与进度留在原处、取消与删除都锁着；明确拒绝写「没有删除」，结果不明的先核对原持有机上还有没有它。
   function gone(source, text, deletedRevision = Infinity) {
     if (editingOf(source) && form.revision <= deletedRevision) { form = null; epoch++; wipe(); }
-    results.delete(rowKey(source)); kept.delete(rowKey(source));
+    const key = rowKey(source), result = results.get(key);
+    if (result && !(result.revision > deletedRevision)) results.delete(key);
+    kept.delete(key);
     const list = lists.get(source.owner);
     // 条件删除的成功回执可能晚于同 ID 重建后的读取。核对确认缺项时则整条撤下。
     const newer = list?.items?.find(item => item.id === source.id && item.configRevision > deletedRevision);
@@ -278,7 +302,7 @@ export function createSources({ nodes, sources, refresh }) {
     deleting.delete(key); confirming.delete(key);
     if (!entry) gone(mine.source, `没有保留：最近一次读取 ${nameOf(owner)} 上已没有「${mine.source.name}」（${id}），这次删除没有删除任何东西`);
     else {
-      kept.set(key, { owner, id, name: entry.name, read: list.seq });   // 目录里可能还没有它的卡片：留编辑入口，点了才从原持有机读当前配置
+      kept.set(key, { owner, id, name: entry.name, configRevision: entry.configRevision, read: list.seq });   // 目录里可能还没有它的卡片：留编辑入口，点了才从原持有机读当前配置
       note = { kind: 'ok', text: `已结束删除，保留 ${nameOf(owner)} 上的「${entry.name}」（${id}，配置第 ${entry.configRevision} 版）：${mine.clean ? '这次没有删除任何东西' : '此前的删除结果仍不明，旧请求的版本条件不会匹配这一版'}` };
     }
     draw();
@@ -343,6 +367,7 @@ export function createSources({ nodes, sources, refresh }) {
     draw();
     try {
       const saved = await sendAdmin(request);
+      results.delete(savingKey());
       note = { kind: 'ok', text: `已${editing ? '保存' : '新建'}「${saved.name}」到 ${nameOf(owner)}（配置第 ${saved.configRevision} 版）` };
       form = null;
       draw();
@@ -475,7 +500,7 @@ export function createSources({ nodes, sources, refresh }) {
 
   // ——— 画面 ———
   function sourceCard(source) {
-    const key = rowKey(source), result = results.get(key), removal = deleting.get(key), asked = confirming.get(key), path = directPath(source), done = id => copied.get(`${key}/${id}`);
+    const key = rowKey(source), result = resultFor(source), removal = deleting.get(key), asked = confirming.get(key), path = directPath(source), done = id => copied.get(`${key}/${id}`);
     const copyLine = (id, label, value) => h('div', { class: 'copy' }, h('span', { class: 'secondary small' }, label), h('code', {}, value),
       act(`复制${label}`, () => copy(value, `${key}/${id}`)), done(id) ? h('span', { class: done(id).ok ? 'ok small' : 'warn small' }, done(id).text) : null);
     return h('div', { class: source.enabled ? 'card source' : 'card source off' },
@@ -484,8 +509,8 @@ export function createSources({ nodes, sources, refresh }) {
           source.authMode === 'none' ? tag('免鉴权') : source.keySet ? tag('已配 Key', 'on') : tag('未配 Key', 'warn'))),
       h('p', { class: 'secondary small num' }, `${source.id} · ${source.baseUrlHost} · ${source.models.length} 个型号 · 配置第 ${source.configRevision} 版`),
       source.lastError ? h('p', { class: 'warn small' }, `最近一次探测失败：${source.lastError}`) : null,
-      h('div', { class: 'line' }, act('编辑', () => edit(source), { disabled: locked() || Boolean(removal) }), act(result?.kind === 'test' && result.state === 'loading' ? '测试中…' : '测试连接', () => check(source, 'test'), { disabled: result?.state === 'loading' }),
-        act(result?.kind === 'models' && result.state === 'loading' ? '拉取中…' : '拉取型号', () => check(source, 'models'), { disabled: result?.state === 'loading' }),
+      h('div', { class: 'line' }, act('编辑', () => edit(source), { disabled: locked() || Boolean(removal) }), act(result?.kind === 'test' && result.state === 'loading' ? '测试中…' : '测试连接', checkAction(source, 'test'), { disabled: result?.state === 'loading' }),
+        act(result?.kind === 'models' && result.state === 'loading' ? '拉取中…' : '拉取型号', checkAction(source, 'models'), { disabled: result?.state === 'loading' }),
         confirming.has(key) || removal ? null : act('删除', () => { if (confirming.has(key)) return; confirming.set(key, { owner: source.owner, id: source.id, name: source.name, configRevision: source.configRevision }); drawOverview(); }, { disabled: savingKey() === key })),
       removal && removal.state !== 'busy' ? h('p', { class: 'warn small' }, '删除待核对，见上方「待核对的删除」')
         : asked ? h('div', { class: 'confirm' }, h('p', { class: 'small' }, `删除「${asked.name}」（配置第 ${asked.configRevision} 版）？持有机上的配置与 API Key 一并删除，不能恢复；这期间它被改过或重建就不会删。`),
@@ -524,9 +549,9 @@ export function createSources({ nodes, sources, refresh }) {
       shelf.length ? h('div', { class: 'card kept' }, h('h3', {}, '持有机上已有、目录里还没列出的来源'),
         h('p', { class: 'secondary small' }, '这些配置已存在持有机上，但空间目录里还没有它们的记录（如发布失败），总览与路由组里暂时看不到。测试与编辑都只发给它的持有机。'),
         shelf.flatMap(item => {
-          const result = results.get(rowKey(item)), testing = result?.state === 'loading';
+          const result = resultFor(item), testing = result?.state === 'loading';
           return [h('div', { class: 'line' }, h('span', { class: 'small' }, `${item.name}（${item.id} · ${nameOf(item.owner)}）`), item.stale ? tag('上次读取的结果，最近一次读取失败', 'warn') : null,
-            act(testing ? '测试中…' : '测试连接', () => check(item, 'test'), { disabled: testing }),
+            act(testing ? '测试中…' : '测试连接', checkAction(item, 'test'), { disabled: testing }),
             act('编辑这条来源', () => edit(item), { disabled: locked() || deleting.has(rowKey(item)) })),
           result?.state === 'ok' ? h('p', { class: result.ok ? 'ok small' : 'warn small' }, result.text) : null];
         })) : null,
