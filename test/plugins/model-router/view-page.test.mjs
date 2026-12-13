@@ -4274,6 +4274,117 @@ for (const [scenario, opened, current, comparison] of [
   assert.equal(statusCount(v), statuses);
 });
 
+for (const scenario of ['核对保存结果', '重新读取', '缺项', '读取失败', '同版', '无目录', '追平', '目录先到', '他机同 ID', '测试后换版', '测试后凭据变化', '测试后缺项']) {
+  test(`换 Key 发布失败 · ${scenario}，只手动测试原机已存来源，保存仍未决`, async t => {
+    const mac = node('x', 'Mac', { local: true, sources: [original] });
+    const current = { ...original, name: '改名', configRevision: 4 }, newer = { ...current, configRevision: 5 };
+    const read = deferred(), probe = deferred();
+    let reply = { sources: [original] };
+    const v = await openSources(t, [mac, Y], { admin: { replies: {
+      'GET /sources': () => reply,
+      'POST /sources': () => [500, { error: { message: '发布目录失败' } }],
+      'POST /sources/test': (_, owner) => owner === 'owner-x' ? probe.promise : connected('异机型号'),
+    } } });
+    const press = label => v.click(v.buttons(label)[0]);
+    const publish = async sources => { mac.sources = sources; await press('刷新'); };
+    const shelf = () => v.classes('card kept')[0], card = () => cards(v)[0];
+    const pending = () => {
+      assert.deepEqual(['保存', '测试当前配置', '拉取并回填型号', '目标持有机'].map(label =>
+        (v.buttons(label)[0] ?? v.labelled(label)[0]).attrs.disabled), ['', '', '', '']);
+      assert.equal(v.buttons('核对保存结果')[0].attrs.disabled, undefined);
+      assert.equal(v.labelled('名称')[0].attrs.value, '改名');
+      assert.ok(v.labelled('API Key')[0].value === '' && !v.text().includes(SECRET));
+      assert.doesNotMatch(v.text(), /已保存「/);
+    };
+    await press('编辑');
+    await v.type(v.labelled('名称')[0], '改名');
+    await v.type(v.labelled('API Key')[0], SECRET);
+    await press('保存');
+    pending();
+    assert.match(v.text(), /保存结果未知：发布目录失败/);
+    assert.equal(inCard(v, card(), '测试连接')[0].attrs.disabled, undefined, '500 本身不能断定换版');
+    const save = v.admin.last().body;
+    assert.deepEqual([save.id, save.expectedRevision, save.apiKeyAction], ['s1', 3, 'set']);
+    const traffic = () => v.admin.calls.map(({ method, path, owner }) => [method, path, owner]);
+    const get = ['GET', '/sources', 'owner-x'], expected = [get, get, ['POST', '/sources', 'owner-x'], get];
+    if (scenario === '无目录') await publish([]);
+    if (scenario === '他机同 ID') await publish([original, src(9, { ...rig, id: 's1', name: '另一台' })]);
+    reply = { sources: [scenario === '同版' ? original : current] };
+    if (scenario === '缺项') reply = { sources: [] };
+    if (scenario === '读取失败') reply = [503, {}];
+    if (scenario === '目录先到') reply = read.promise;
+    await press(scenario === '重新读取' ? scenario : '核对保存结果');
+    if (scenario === '目录先到') {
+      await publish([newer]);
+      read.resolve({ sources: [current] }); await flush();
+    }
+    assert.deepEqual(traffic(), expected);
+    pending();
+    if (scenario === '缺项' || scenario === '读取失败') {
+      assert.match(v.text(), scenario === '缺项' ? /已没有「s1」/ : /核对失败.*503.*仍未知/);
+      assert.doesNotMatch(v.text(), /「测试连接」/);
+      assert.equal(shelf(), undefined);
+      assert.equal(inCard(v, card(), '测试连接')[0].attrs.disabled, scenario === '缺项' ? '' : undefined);
+      return;
+    }
+    const lag = !['同版', '目录先到', '无目录'].includes(scenario);
+    if (lag) {
+      for (const label of ['测试连接', '拉取型号']) {
+        const old = inCard(v, card(), label)[0];
+        assert.equal(old.attrs.disabled, '');
+        await v.click(old);
+      }
+    }
+    const location = lag || scenario === '无目录' ? shelf : card;
+    assert.ok(location(), '应有原机当前来源的入口');
+    if (!lag) assert.equal(Boolean(shelf()), scenario === '无目录');
+    if (scenario === '目录先到') {
+      assert.match(v.text(), /原机读取结果已过期.*核对保存结果/);
+      assert.doesNotMatch(v.text(), /「测试连接」/);
+    } else assert.match(v.text(), /「测试连接」。只按 id 测试持有机当时的配置/);
+    if (lag) assert.match(shelf().textContent, /改名（s1 · Mac）.*原机读到第 4 版/);
+    const button = inCard(v, location(), '测试连接')[0];
+    assert.equal(button.attrs.disabled, undefined);
+    await v.click(button);
+    await v.click(button);
+    await press('测试中…');
+    const check = ['POST', '/sources/test', 'owner-x'];
+    expected.push(check);
+    assert.deepEqual(traffic(), expected);
+    assert.deepEqual(v.admin.last().body, { id: 's1' });
+    if (scenario === '追平') {
+      await publish([current]);
+      assert.equal(shelf(), undefined);
+      assert.equal(inCard(v, card(), '测试中…')[0].attrs.disabled, '');
+    }
+    if (scenario === '测试后换版') await publish([newer]);
+    if (scenario === '测试后凭据变化' || scenario === '测试后缺项') {
+      reply = { sources: scenario === '测试后缺项' ? [] : [{ ...current, keySet: false }] };
+      await press('重新读取');
+      expected.push(get);
+      if (scenario === '测试后缺项') {
+        assert.equal(shelf(), undefined);
+        assert.doesNotMatch(v.text(), /「测试连接」/);
+        assert.match(v.text(), /最近一次读取未找到这条来源/);
+      }
+    }
+    probe.resolve(connected('原机型号')); await flush();
+    if (scenario.startsWith('测试后')) assert.doesNotMatch(v.text(), /原机型号|测试中…/);
+    else assert.match((scenario === '追平' ? card() : location()).textContent, /连接成功.*原机型号.*不能确认具体版本、本次保存或 Key 变更是否生效/);
+    if (lag && scenario !== '追平') assert.doesNotMatch(card().textContent, /原机型号/);
+    if (scenario === '他机同 ID') {
+      await v.click(inCard(v, cards(v)[1], '测试连接')[0]);
+      expected.push(['POST', '/sources/test', 'owner-y']);
+      assert.deepEqual(v.admin.last().body, { id: 's1' });
+      assert.match(cards(v)[1].textContent, /异机型号/);
+      assert.doesNotMatch(cards(v)[1].textContent, /原机型号/);
+      assert.doesNotMatch(shelf().textContent, /异机型号/);
+    }
+    pending();
+    assert.deepEqual(traffic(), expected);
+  });
+}
+
 test('设置或清除 Key 的保存结果不明：公开配置与 Key 分开陈述，keySet 与版本都不拿来归因，保持未决并给人工出口；不留 Key 原文', async t => {
   for (const [label, after, action] of [
     ['新版本、公开字段相同、keySet=true', { name: '改名', configRevision: 4, keySet: true }, 'set'],
@@ -4298,6 +4409,11 @@ test('设置或清除 Key 的保存结果不明：公开配置与 Key 分开陈�
     assert.deepEqual([v.buttons('保存')[0].attrs.disabled, v.buttons('取消')[0].attrs.disabled, v.buttons('核对保存结果').length], ['', undefined, 1], `${label}：不自动重写，可再核对或取消`);
     assert.equal(v.admin.posts().length, 1);
     assert.ok(!text.includes(SECRET) && v.labelled('API Key').every(box => box.value === ''));
+    const active = [cards(v)[0], ...v.classes('card kept')].flatMap(row => inCard(v, row, '测试连接')).filter(button => button.attrs.disabled === undefined);
+    assert.equal(active.length, 1, label);
+    await v.click(active[0]);
+    assert.deepEqual(v.admin.posts().slice(1).map(({ owner, path, body }) => [owner, path, body]), [['owner-x', '/sources/test', { id: 's1' }]]);
+    assert.match(v.text(), /连接成功.*这次保存仍未决/);
     await v.click(v.buttons('取消')[0]);
     assert.equal(v.labelled('标识 id').length, 0);
   }

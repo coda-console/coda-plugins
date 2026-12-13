@@ -153,6 +153,12 @@ export function createSources({ nodes, sources, refresh }) {
       if (!entry) kept.delete(key); else Object.assign(item, { name: entry.name, configRevision: entry.configRevision, read: seq });
     }
   }
+  // 未决保存的提示和入口共用同一判断。目录已经领先时，旧读取不能另开入口。
+  function canTestPending(entry, published) {
+    if (!resultFor(entry, form.sent.owner)) return false;
+    return !published || (Number.isSafeInteger(published.configRevision) && published.configRevision > 0
+      && published.configRevision <= entry.configRevision);
+  }
   // 持有机上已有、目录（锚点 status.sources）还没列出的来源，按持有机 + id 认：保留过的，加上最近读到的各持有机配置列表里的（持有机先存配置再发布目录，发布可能失败）。
   // 列表条目的持有机取读的是哪台，不看条目自带字段；目录补上后就不再列出。名称用同一持有机 + id 最近一次有效读取的：按读取的发出序号比保留项的名称
   // （取自核对删除那次读取，之后由更新的列表读取同步）与列表留着的条目（读取失败时是上次成功读取的）谁更新。
@@ -163,7 +169,13 @@ export function createSources({ nodes, sources, refresh }) {
       const { name, configRevision } = held?.read > list.seq ? held : item;
       found.set(key, { owner, id: item.id, name, configRevision, stale: list.state === 'error' && latest.get(owner) > list.seq });
     }
-    return [...found.values()].filter(item => !all.some(source => rowKey(source) === rowKey(item)));
+    return [...found.values()].filter(item => {
+      const key = rowKey(item), published = all.find(source => rowKey(source) === key);
+      if (!published) return true;
+      // 保存未决时，原机已读到新版而目录仍是旧卡。沿用已存来源的操作资格，目录追平就交回卡片。
+      return key === savingKey() && form.phase !== 'saving' && lists.get(item.owner).seq > form.sent.read
+        && published.configRevision !== item.configRevision && canTestPending(item, published);
+    });
   }
   const reread = owner => Promise.all([loadList(owner), refresh()]);
 
@@ -235,11 +247,13 @@ export function createSources({ nodes, sources, refresh }) {
     if (!event.currentTarget.isConnected || !result || result.state === 'loading') return;
     const key = rowKey(result), { owner, id } = result;
     if (results.get(key) !== result) return;
+    const pending = kind === 'test' && key === savingKey();
     const mine = { ...result, kind, state: 'loading' };
     results.set(key, mine); drawOverview();
     try {
       const data = await admin(owner, kind === 'test' ? '/sources/test' : '/sources/models', { id });
       mine.text = kind === 'test' ? describeTest(data) : modelsText(data.ids);
+      if (pending) mine.text += '（按 id 测试持有机当时的配置，不能确认具体版本、本次保存或 Key 变更是否生效）';
       mine.ok = kind === 'test' ? data.ok : true;
     } catch (error) { mine.ok = false; mine.text = `${kind === 'test' ? '测试' : '拉取型号'}失败：${message(error)}`; }
     if (results.get(key) !== mine) return;
@@ -418,7 +432,7 @@ export function createSources({ nodes, sources, refresh }) {
     let request;
     try { request = adminRequest(owner, '/sources', body); }
     catch { refuse('保存请求构造失败，未发出，请检查配置后再保存'); return; }
-    own.sent = { owner, editing, action, config, revision: form.revision };
+    own.sent = { owner, editing, action, config, revision: form.revision, read: reads };
     own.phase = 'saving'; own.note = null; own.conflict = null;
     opening.clear();   // 保存一开始，此前发出的编辑读取都作废：晚到的回包不挂表单，也不清这次保存的提示与草稿
     wipe();
@@ -483,7 +497,8 @@ export function createSources({ nodes, sources, refresh }) {
         const facts = entry ? `${configFacts}；Key：持有机显示${keyStatus(entry.keySet)}` : configFacts;
         own.note = { kind: 'error', text: action === 'keep'
           ? `核对结果：${facts}。这条来源可能早已存在，这次新建仍未确认。可以再核对，或点「取消」放弃草稿、保留现有配置。如需修改，请重新打开编辑。`
-          : `核对结果：${facts}。有没有 Key 确认不了是不是这次提交的${action === 'set' ? ' Key' : '清除'}，版本没变也不能说明 Key 没动过，这次保存仍未决。可以再核对；或点这条来源的「测试连接」（总览里它的卡片上；目录还没列出时在上方「持有机上已有、目录里还没列出的来源」里）用持有机现存的 Key 试连，试连成功也不说明是这次的 Key；要按这次的意图改，点「取消」后在同一处点「编辑」或「编辑这条来源」从持有机重新读取、重新填写再保存` };
+          : !entry ? `核对结果：${facts}。这次保存仍未决。`
+          : `核对结果：${facts}。仅凭 Key 配置状态无法确认本次${action === 'set' ? '设置' : '清除'}是否生效，版本没变也不能说明 Key 没动过，这次保存仍未决。可以再核对，或点「取消」放弃草稿。` };
       }
     }
     draw();
@@ -564,6 +579,19 @@ export function createSources({ nodes, sources, refresh }) {
     if (form.authMode === 'default') return `协议默认鉴权：${defaultAuth(form.protocol)}`;
     return form.authMode === 'bearer' ? '鉴权头：Authorization: Bearer <Key>' : `鉴权头：${form.authHeader.trim() || '<头名>'}: <Key>`;
   }
+  // 提示随原机管理列表与目录一起更新，不把一次核对时的入口写死在回执里。
+  function pendingTestHint() {
+    const { owner, config, read } = form.sent, list = lists.get(owner);
+    if (list?.state !== 'ok' || list.seq <= read) return null;
+    const entry = list.items.find(item => item.id === config.id);
+    if (!entry) return h('p', { class: 'warn small' }, '最近一次读取未找到这条来源，请再点「核对保存结果」。');
+    const published = sources().find(source => rowKey(source) === savingKey());
+    if (!canTestPending(entry, published)) {
+      return h('p', { class: 'warn small' }, '原机读取结果已过期或版本未知，请再点「核对保存结果」。');
+    }
+    const where = published?.configRevision === entry.configRevision ? '目录卡片' : '总览上方的持有机配置';
+    return h('p', { class: 'secondary small' }, `可在${where}中对 ${nameOf(owner)} 上的「${config.id}」点「测试连接」。只按 id 测试持有机当时的配置，无法核实本次保存。`);
+  }
   function drawForm() {
     if (!form) { fill(parts.form); return; }
     if (form.note?.probe === 'saved' && !resultFor(form.saved, form.owner)) form.note = null;
@@ -587,7 +615,7 @@ export function createSources({ nodes, sources, refresh }) {
       form.editing && (keySet || form.clearKey) ? box(form.clearKey, '清除已配置的 Key', value => { form.clearKey = value; }) : null,
       field('型号列表（逗号或换行分隔，留空由持有机问上游）', area('models', '型号列表', 'gpt-5\ngpt-5-mini')),
       h('div', { class: 'line' }, act('测试当前配置', () => probe('test'), { disabled: !idle }), act('拉取并回填型号', () => probe('models'), { disabled: !idle })),
-      form.editing && keySet && !form.clearKey && form.authMode !== 'none' ? h('p', { class: 'secondary small' }, '连接配置没改且没填新 Key 时，测试与拉取型号用已保存的配置与 Key；改了连接配置请先保存，或填入临时 API Key。') : null,
+      !phase && form.editing && keySet && !form.clearKey && form.authMode !== 'none' ? h('p', { class: 'secondary small' }, '连接配置没改且没填新 Key 时，测试与拉取型号用已保存的配置与 Key；改了连接配置请先保存，或填入临时 API Key。') : null,
       h('div', { class: 'line' }, h('span', { class: 'secondary small' }, '能力'), CAPABILITIES.map(name => box(form.capabilities.includes(name), CAP_LABELS[name], checked => {
         form.capabilities = CAPABILITIES.filter(item => (item === name ? checked : form.capabilities.includes(item)));
       }, `能力：${CAP_LABELS[name]}`)), box(form.enabled, '启用', value => { form.enabled = value; }, '启用')),
@@ -595,6 +623,7 @@ export function createSources({ nodes, sources, refresh }) {
       field('额外请求体 extraBody（可选，JSON 对象，作为请求体顶层默认值）', area('extraBody', '额外请求体 extraBody', '{"temperature": 0.2}')),
       form.conflict ? h('p', { class: 'warn' }, form.conflict) : null,
       formNotice,
+      phase === 'unknown' ? pendingTestHint() : null,
       phase === 'unknown' ? h('p', { class: 'warn small' }, '「取消」只放弃这张表单，不会撤回已发出的请求，原请求仍可能生效。') : null,
       phase === 'unknown' || phase === 'checking' ? h('div', { class: 'line' }, act(phase === 'checking' ? '核对中…' : '核对保存结果', verifySave, { disabled: phase === 'checking' })) : null,
       h('div', { class: 'line bar' }, act('取消', cancel, { disabled: Boolean(form.busy) || phase === 'saving' || phase === 'checking' }),
@@ -655,10 +684,11 @@ export function createSources({ nodes, sources, refresh }) {
       h('h2', {}, '全空间来源', h('span', { class: 'secondary' }, `${all.length} 条`), act('刷新', () => refresh())),
       note ? h('p', { class: note.kind === 'ok' ? 'ok' : 'warn' }, note.text) : null,
       shelf.length ? h('div', { class: 'card kept' }, h('h3', {}, '持有机上已有、目录里还没列出的来源'),
-        h('p', { class: 'secondary small' }, '这些配置已存在持有机上，但空间目录里还没有它们的记录（如发布失败），总览与路由组里暂时看不到。测试与编辑都只发给它的持有机。'),
+        h('p', { class: 'secondary small' }, '目录尚未列出这些配置，可能仍显示旧版。测试与编辑都只发给原持有机。'),
         shelf.flatMap(item => {
           const result = resultFor(item), testing = result?.state === 'loading';
-          return [h('div', { class: 'line' }, h('span', { class: 'small' }, `${item.name}（${item.id} · ${nameOf(item.owner)}）`), item.stale ? tag('上次读取的结果，最近一次读取失败', 'warn') : null,
+          return [h('div', { class: 'line' }, h('span', { class: 'small' }, `${item.name}（${item.id} · ${nameOf(item.owner)}）`),
+            rowKey(item) === savingKey() && result ? tag(`原机读到第 ${item.configRevision} 版`) : null, item.stale ? tag('上次读取的结果，最近一次读取失败', 'warn') : null,
             act(testing ? '测试中…' : '测试连接', checkAction(result, 'test'), { disabled: !result || testing }),
             act('编辑这条来源', () => edit(item), { disabled: locked() || deleting.has(rowKey(item)) })),
           !result ? h('p', { class: 'warn small' }, checkHint) : null,
