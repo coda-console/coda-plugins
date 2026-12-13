@@ -1887,6 +1887,55 @@ test('设置或清除 Key 的保存结果不明：公开配置与 Key 分开陈�
   }
 });
 
+for (const scenario of ['请求未送达', '同 id 拒绝回执丢失', '核对前直接取消']) {
+  test(`新建留空 Key，持有机已有相同配置：${scenario}，取消后只读打开原配置`, async t => {
+    const config = { id: 'same-id', name: '同名已存在', protocol: CHAT, baseUrl: 'https://example.test/v1', authMode: 'default',
+      models: [], headers: {}, extraBody: {}, capabilities: ['text', 'structured', 'vision'], enabled: true };
+    const existing = entry(1, { ...config, configRevision: 7, keySet: true });
+    let refused = false;
+    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [existing] }, replies: {
+      'POST /sources': body => {
+        if (scenario !== '同 id 拒绝回执丢失') throw new Error('连接中断');
+        refused = body.createOnly && body.id === existing.id;
+        throw new Error('回执丢失');
+      },
+    } } });
+    const statuses = statusCount(v);
+    await v.click(v.buttons('新建 Source')[0]);
+    await v.type(v.labelled('标识 id')[0], config.id);
+    await v.type(v.labelled('名称')[0], config.name);
+    await v.type(v.labelled('接口地址 baseUrl')[0], config.baseUrl);
+    await v.click(v.buttons('新建来源')[0]);
+    const request = { ...config, apiKeyAction: 'keep', createOnly: true };
+    assert.deepEqual(v.admin.posts().map(call => call.body), [request]);
+    assert.equal(refused, scenario === '同 id 拒绝回执丢失');
+    assert.match(v.text(), /保存结果未知/);
+    const traffic = () => v.admin.calls.map(({ method, owner, path }) => [method, owner, path]);
+    const read = ['GET', 'owner-x', '/sources'], expected = [read, ['POST', 'owner-x', '/sources']];
+    if (scenario !== '核对前直接取消') {
+      await v.click(v.buttons('核对保存结果')[0]);
+      expected.push(read);
+      assert.doesNotMatch(v.text(), /已新建/);
+      assert.match(v.text(), /Mac 上的「same-id」是配置第 7 版，公开字段与这次提交的一致；Key：持有机显示已配置/);
+      assert.match(v.text(), /这次新建仍未确认.*「取消」.*保留现有配置/);
+    }
+    assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.labelled('名称')[0].attrs.value, v.labelled('接口地址 baseUrl')[0].attrs.value,
+      v.labelled('API Key')[0].value], [config.id, config.name, config.baseUrl, '']);
+    assert.deepEqual(['新建来源', '编辑这条来源', '核对保存结果', '取消'].map(label => v.buttons(label)[0].attrs.disabled), ['', '', undefined, undefined]);
+    await v.click(v.buttons('新建来源')[0]);
+    assert.deepEqual(traffic(), expected);
+    await v.click(v.buttons('取消')[0]);
+    assert.deepEqual(traffic(), expected);
+    assert.deepEqual([v.labelled('标识 id').length, v.buttons('核对保存结果').length, v.buttons('编辑这条来源')[0].attrs.disabled], [0, 0, undefined]);
+    await v.click(v.buttons('编辑这条来源')[0]);
+    assert.deepEqual(traffic(), [...expected, read]);
+    assert.equal(statusCount(v), statuses);
+    assert.match(v.text(), /编辑 same-id/);
+    assert.deepEqual([v.labelled('名称')[0].attrs.value, v.labelled('API Key')[0].value, v.buttons('保存')[0].attrs.disabled], [config.name, '', undefined]);
+    assert.deepEqual([existing.configRevision, existing.keySet], [7, true]);
+  });
+}
+
 test('新建结果不明，核对到同 id 另有内容：不当成功，草稿留着，再保存仍带 createOnly', async t => {
   const stored = [];
   let fail = true;

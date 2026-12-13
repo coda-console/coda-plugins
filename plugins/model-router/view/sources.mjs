@@ -316,7 +316,8 @@ export function createSources({ nodes, sources, refresh }) {
     }
   }
   // 只读核对：读原持有机上的这条来源（读到的列表也记进管理列表，目录还没列出的由总览上方给出入口），公开配置与 Key 分开说。
-  // 只改公开配置（keep）：内容一致、编辑时版本比打开时新 → 已保存；编辑时版本没变、新建时没有这条 → 没保存；其余没法确认，草稿留着，再保存会被持有机按版本或 createOnly 拒绝。
+  // 只改公开配置（keep）：编辑时内容一致且版本比打开时新 → 已保存；新建时同 id 同配置可能原本就有，保持未决。
+  // 编辑时版本没变、新建时没有这条 → 没保存；其余没法确认，草稿留着，再保存会被持有机按版本或 createOnly 拒绝。
   // 设置或清除 Key 的：keySet 只说明有没有 Key，新版本加相同公开字段证明不了换的是这次的 Key，版本没变也证明不了 Key 没动（配置写下前 Key 就可能已变）。
   // 所以只陈述看得到的事实、保持未决（新建时持有机上根本没有这条除外）；出口是这条来源的「测试连接」（卡片上，目录还没列出时在总览上方），或取消后重新打开再保存。
   async function verifySave() {
@@ -332,14 +333,15 @@ export function createSources({ nodes, sources, refresh }) {
     }
     const entry = lists.get(owner).items.find(item => item.id === config.id) ?? null;
     const where = nameOf(owner), same = sameConfig(config, entry), untouched = editing ? entry?.configRevision === revision : !entry;
-    if (action === 'keep' && same && (!editing || entry.configRevision > revision)) {
-      note = { kind: 'ok', text: `核对结果：已${editing ? '保存' : '新建'}「${entry.name}」到 ${where}（配置第 ${entry.configRevision} 版）` };
+    if (action === 'keep' && editing && same && entry.configRevision > revision) {
+      note = { kind: 'ok', text: `核对结果：已保存「${entry.name}」到 ${where}（配置第 ${entry.configRevision} 版）` };
       form = null; wipe();
       draw();
       await reread(owner);
       return;
     }
-    if (action === 'keep' || !entry && !editing) {
+    const matchingCreate = !editing && same;
+    if ((action === 'keep' && !matchingCreate) || (!editing && !entry)) {
       own.phase = undefined; own.rekey = action === 'set';
       const rekey = own.rekey ? '；提交的 API Key 已清除，请重新填写' : '';
       own.note = { kind: 'error', text: untouched ? `核对结果：${where} 上没有这次保存，可以再保存${rekey}`
@@ -348,7 +350,9 @@ export function createSources({ nodes, sources, refresh }) {
       own.phase = 'unknown';
       const facts = !entry ? `${where} 上已没有「${config.id}」`
         : `公开配置：${where} 上的「${config.id}」是配置第 ${entry.configRevision} 版${editing ? (untouched ? '（与打开表单时相同）' : `（打开表单时是第 ${revision} 版）`) : ''}，公开字段${same ? '与这次提交的一致' : '与这次提交的不一致'}；Key：持有机显示${entry.keySet ? '已配置' : '未配置'}`;
-      own.note = { kind: 'error', text: `核对结果：${facts}。有没有 Key 确认不了是不是这次提交的${action === 'set' ? ' Key' : '清除'}，版本没变也不能说明 Key 没动过，这次保存仍未决。可以再核对；或点这条来源的「测试连接」（总览里它的卡片上；目录还没列出时在上方「持有机上已有、目录里还没列出的来源」里）用持有机现存的 Key 试连，试连成功也不说明是这次的 Key；要按这次的意图改，点「取消」后在同一处点「编辑」或「编辑这条来源」从持有机重新读取、重新填写再保存` };
+      own.note = { kind: 'error', text: action === 'keep'
+        ? `核对结果：${facts}。这条来源可能早已存在，这次新建仍未确认。可以再核对，或点「取消」放弃草稿、保留现有配置。如需修改，请重新打开编辑。`
+        : `核对结果：${facts}。有没有 Key 确认不了是不是这次提交的${action === 'set' ? ' Key' : '清除'}，版本没变也不能说明 Key 没动过，这次保存仍未决。可以再核对；或点这条来源的「测试连接」（总览里它的卡片上；目录还没列出时在上方「持有机上已有、目录里还没列出的来源」里）用持有机现存的 Key 试连，试连成功也不说明是这次的 Key；要按这次的意图改，点「取消」后在同一处点「编辑」或「编辑这条来源」从持有机重新读取、重新填写再保存` };
     }
     draw();
   }
