@@ -472,7 +472,7 @@ export function createSources({ nodes, sources, refresh }) {
       else if (saved && !resultFor(saved, owner)) own.note = { kind: 'error', text: staleProbeHint };
       else if (pending.stale) own.note = null;
       else {
-        own.note = { kind: result.kind, text: result.text, probe: true };
+        own.note = { kind: result.kind, text: result.text, probe: saved ? 'saved' : 'draft' };
         if (result.models !== undefined) own.models = result.models;
       }
     }
@@ -509,6 +509,7 @@ export function createSources({ nodes, sources, refresh }) {
   }
   function drawForm() {
     if (!form) { fill(parts.form); return; }
+    if (form.note?.probe === 'saved' && !resultFor(form.saved, form.owner)) form.note = null;
     const owner = formOwner(), phase = form.phase, gone = lost(), idle = !form.busy && !frozen() && !gone;
     keyBox.setAttribute('placeholder', form.rekey ? '上次提交的 Key 已清除，请重新填写' : form.editing ? (form.keySet === false ? '未配置；填写后设置' : `${keyStatus(form.keySet)}；留空保留原 Key，填新值则替换`) : '可稍后再配置');
     if (frozen()) keyBox.setAttribute('disabled', ''); else keyBox.removeAttribute('disabled');

@@ -1573,6 +1573,38 @@ for (const [button, path] of [['测试当前配置', '/sources/test'], ['拉取�
   const models = path === '/sources/models';
   const success = model => models ? { ids: [model] } : connected(model);
   for (const change of ['原机换版', '目录换版', '原机缺项']) {
+    for (const ok of [true, false]) test(`编辑已存探测 · ${button} · 已显示${ok ? '成功' : '失败'}后遇到${change}`, async t => {
+      const reply = deferred();
+      let sources = [original];
+      const v = await savedTests(t, true, { 'GET /sources': () => ({ sources }), [`POST ${path}`]: () => reply.promise });
+      const field = label => v.labelled(label)[0];
+      const formText = () => v.classes('card form')[0].textContent;
+      await v.press('编辑');
+      await v.type(field('名称'), '未保存的名称');
+      await v.type(field('型号列表'), '手填型号');
+      await v.press(button);
+      if (ok) reply.resolve(success('探测型号'));
+      else if (models) reply.reject(new Error('旧版错误'));
+      else reply.resolve({ ok: false, status: 401, latencyMs: 7, error: '旧版错误' });
+      await flush();
+      const feedback = models ? (ok ? /已回填 1 个型号/ : /拉取型号失败：旧版错误/)
+        : (ok ? /连接成功.*HTTP 200.*探测型号/ : /连接失败.*HTTP 401.*旧版错误/);
+      assert.match(formText(), feedback);
+      await v.press('重新读取');
+      assert.match(formText(), feedback, '同版重读保留提示');
+      if (change === '目录换版') await v.publish(rebuilt);
+      else {
+        sources = change === '原机缺项' ? [] : [rebuilt];
+        await v.press('重新读取');
+      }
+      assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', path, { id: 's1' }]]);
+      assert.equal(field('名称').attrs.value, '未保存的名称');
+      assert.equal(field('接口地址 baseUrl').attrs.value, original.baseUrl);
+      assert.equal(field('型号列表').textContent, models && ok ? '探测型号' : '手填型号');
+      assert.doesNotMatch(formText(), /连接成功|连接失败|HTTP 200|HTTP 401|已回填|拉取型号失败|旧版错误/);
+      if (!models) assert.doesNotMatch(formText(), /探测型号/);
+    });
+
     for (const phase of ['发送前', '在途成功', '在途失败', '在途手填']) test(`编辑已存探测 · ${button} · ${phase}遇到${change}`, async t => {
       const pending = phase !== '发送前', slow = deferred();
       let reply = slow.promise;
@@ -1642,8 +1674,14 @@ for (const [button, path] of [['测试当前配置', '/sources/test'], ['拉取�
       assert.equal(body.source.authMode, mode === '免鉴权' ? 'none' : 'default');
       assert.ok(body.apiKey === (mode === '免鉴权' ? undefined : SECRET));
     }
-    assert.match(v.classes('card form')[0].textContent, models ? /已回填 1 个型号/ : /连接成功.*当前型号/);
-    assert.equal(v.labelled('型号列表')[0].textContent, models ? '当前型号' : '');
+    const checkFeedback = () => {
+      assert.match(v.classes('card form')[0].textContent, models ? /已回填 1 个型号/ : /连接成功.*当前型号/);
+      assert.equal(v.labelled('型号列表')[0].textContent, models ? '当前型号' : '');
+    };
+    checkFeedback();
+    await v.list(mode === '同版' ? original : rebuilt);
+    checkFeedback();
+    assert.equal(v.admin.posts().length, 1);
   });
 }
 
