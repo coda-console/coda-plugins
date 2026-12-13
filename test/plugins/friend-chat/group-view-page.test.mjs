@@ -1002,6 +1002,67 @@ test('未决按机器与请求隔离：别台的读、过时的读不给结束�
   assert.equal(create.value, '');
 });
 
+const topStatus = page => page.all(n => n.tag === 'section')[0].textContent;
+for (const delayed of [true, false]) {
+  test(`改名超时后同意加入另一群：晚到的改名成功不盖加入的${delayed ? '待确认提示' : '成功结果'}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const rename = deferred(), titles = {};
+    const { page, log } = await open(t, { answer: {
+      groupSnapshot: () => titled(titles),
+      groupRename: () => rename.promise,
+      groupAcceptInvite: () => delayed ? new Promise(() => {}) : {},
+    } });
+    await openGroup(page, '小组');
+    type(titleInput(page), '新群名');
+    await press(titleInput(page), 'Enter');
+    await timeout(t);
+    assert.ok(labeled(page, '结束等待：改群名'));
+    await click(page, '同意加入（签 join）');
+    if (delayed) await timeout(t);
+    const notice = delayed ? '响应超时，结果待确认，请刷新核对' : '已加入群聊';
+    assert.ok(topStatus(page).includes(notice));
+    titles[GROUP] = '新群名';
+    rename.resolve({});
+    await flush();
+    assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '新群名' }, 'a']]);
+    assert.deepEqual(sentOf(log, 'groupAcceptInvite'), [[{ group: INVITED }, 'a']]);
+    assert.equal(labeled(page, '结束等待：改群名'), undefined);
+    assert.ok(labeled(page, '保存群名').hidden && groupHead(page, '新群名'));
+    assert.ok(topStatus(page).includes(notice), '顶部仍显示加入邀请的结果');
+    assert.ok(page.text().includes('群名已更新') && !topStatus(page).includes('群名已更新'));
+  });
+}
+
+test('改名晚到成功不解锁后发的新建群聊，匹配快照只更新现状，新建回执才清稿', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const rename = deferred(), create = deferred(), titles = {};
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => titled(titles), groupRename: () => rename.promise, groupCreate: () => create.promise,
+  } });
+  await openGroup(page, '小组');
+  type(titleInput(page), '新群名');
+  await press(titleInput(page), 'Enter');
+  await timeout(t);
+  const input = inputOf(page, '群名');
+  type(input, '周末群');
+  await click(page, '新建群聊');
+  await timeout(t);
+  assert.ok(page.text().includes('现在没有名为「周末群」的群'));
+  titles[GROUP] = '新群名';
+  titles[OTHER] = '周末群';
+  rename.resolve({});
+  await flush();
+  assert.ok(page.text().includes('现有 1 个名为「周末群」的群'));
+  assert.ok(disabled(buttons(page, '新建群聊')[0]) && !disabled(labeled(page, '结束等待：新建群聊')));
+  assert.equal(input.value, '周末群');
+  assert.ok(!topStatus(page).includes('群名已更新'));
+  create.resolve({ group: OTHER });
+  await flush();
+  assert.ok(topStatus(page).includes('群聊已创建') && !disabled(buttons(page, '新建群聊')[0]));
+  assert.equal(input.value, '');
+  assert.deepEqual(sentOf(log, 'groupCreate'), [[{ title: '周末群' }, 'a']]);
+});
+
 test('改名未决：锁住 ×/✓、回车、失焦与 Esc，读到的群名只当现状；结束等待后失焦不重交，回车才重交；晚到的成功照样结案', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const titles = {}, calls = [deferred(), deferred()];
@@ -1032,7 +1093,7 @@ test('改名未决：锁住 ×/✓、回车、失焦与 Esc，读到的群名只
   await timeout(t);
   calls[1].resolve();
   await flush();
-  assert.ok(page.text().includes('群名已更新'));
+  assert.ok(topStatus(page).includes('群名已更新'));
   assert.equal(input.value, '未决名');
   assert.ok(labeled(page, '保存群名').hidden, '晚到的成功推进基线');
 });

@@ -113,7 +113,8 @@ async function act(type, input, done) {
 async function write(op, row, type, input, { ok, done = () => {}, target }) {
   const machine = current, who = scope(), slot = slotOf(who, op, row);
   if (ui.busy || pending.has(slot)) return;
-  Object.assign(ui, { busy: true, writing: slot, notice: null });
+  // 先给这行留出顶部提示。后续操作会替换或清掉它，晚到的回执就只在原行显示。
+  Object.assign(ui, { busy: true, writing: slot, notice: { slot } });
   ui.notes.delete(slot);
   draw();
   const job = { slot, who, machine, op, row, input, ok, done, target, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
@@ -139,7 +140,7 @@ async function write(op, row, type, input, { ok, done = () => {}, target }) {
 function finish(job, error) {
   pending.delete(job.slot);
   if (!error) {
-    if (job.who === scope() && job.op !== 'block') ui.notice = { kind: 'ok', text: job.ok };
+    if (job.who === scope() && job.op !== 'block' && ui.notice?.slot === job.slot) ui.notice = { kind: 'ok', text: job.ok };
     else if (!job.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
     job.done('ok');
   } else if (error.effects === 'none') {
@@ -421,7 +422,7 @@ function status(data) {
       data && !data.provideSessions ? h('span', { class: 'badge' }, '未投影成会话') : null),
     data?.root === null ? h('p', { class: 'warn' }, NO_IDENTITY) : data && !data.certActive ? h('p', { class: 'warn' }, NO_CERT) : null,
     ui.error ? h('p', { class: 'error' }, ui.error) : null,
-    ui.notice ? h('p', { class: ui.notice.kind === 'ok' ? 'hint' : 'error' }, ui.notice.text) : null);
+    ui.notice?.text ? h('p', { class: ui.notice.kind === 'ok' ? 'hint' : 'error' }, ui.notice.text) : null);
 }
 
 function invites(data) {
