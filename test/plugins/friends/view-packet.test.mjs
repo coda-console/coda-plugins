@@ -1762,6 +1762,151 @@ test('add:true waits for explicit exit without a claim receipt API and leaves re
   assert.deepEqual(log.calls, []);
 });
 
+const cancelled = requestId => ({ requestId, outcome: 'cancelled' });
+async function reopenPending(t, { mixed = false, complete } = {}) {
+  const preview = deferred();
+  let next = PREVIEW;
+  const { page, log } = await open(t, {
+    machines: mixed ? [A, B] : [A], authors: { b: OTHER }, complete,
+    args: { claimPacket: { requestId: REQUEST, code: CODE } },
+    answers: {
+      'packets.claim': () => { throw new Error('模块没有回应'); },
+      'packets.preview': () => next,
+    },
+  });
+  const claim = claimDialog(page), invite = scrims(page)[1];
+  if (mixed) {
+    radiosIn(page, claim)[0].fire('change');
+    await flush();
+  }
+  buttonIn(page, claim, '领取').click();
+  await flush();
+  assertClaimRetry(page, claim);
+  headClose(page, claim).click();
+  await flush();
+  assert.deepEqual(log.completed, [cancelled(REQUEST)]);
+  next = preview.promise;
+  log.context({ args: { claimPacket: { requestId: 'req-2', code: CODE } } });
+  await flush();
+  assert.match(claim.textContent, /正在核对红包/);
+  next = PREVIEW;
+  return { page, log, claim, invite, preview };
+}
+
+test('reopened preview waits through repeated add:true until explicit exit and receipt', async t => {
+  const close = deferred();
+  const { page, log, claim, invite, preview } = await reopenPending(t, {
+    mixed: true, complete: ({ requestId }) => requestId === 'req-2' ? close.promise : undefined,
+  });
+  const focus = headClose(page, claim);
+  focus.focus();
+  for (const tab of ['invite', 'accept']) {
+    log.context({ args: { add: true, tab } });
+    redrawPackets(log);
+    await flush();
+    assert.deepEqual(log.completed, [cancelled(REQUEST)]);
+    assert.deepEqual([claim.hidden, invite.hidden], [false, true]);
+    assert.ok(document.activeElement === focus);
+  }
+  preview.resolve(PREVIEW);
+  await flush();
+  assert.deepEqual(radiosIn(page, claim).map(n => 'disabled' in n.attrs), [false, true]);
+  radiosIn(page, claim)[0].fire('change');
+  await flush();
+  assertClaimRetry(page, claim);
+  assert.equal(buttonIn(page, claim, '按原身份重试领取').attrs.disabled, undefined);
+  assert.deepEqual(log.completed, [cancelled(REQUEST)]);
+  headClose(page, claim).click();
+  await flush();
+  assert.deepEqual(log.completed, [cancelled(REQUEST), cancelled('req-2')]);
+  assert.deepEqual([claim.hidden, invite.hidden], [true, true]);
+  close.resolve();
+  await flush();
+  assert.equal(cls(buttonIn(page, invite, '接受邀请')), 'on');
+  await checkAddOnce(page, log);
+  assert.deepEqual(log.completed, [cancelled(REQUEST), cancelled('req-2')]);
+  assert.deepEqual(writes(log).map(s => [s.machine, s.msg.expectedRoot]), [['a', ME]]);
+});
+
+for (const result of ['another packet', 'failure', 'timeout', 'invalid target']) {
+  test(`reopened preview releases queued add:true on ${result} and keeps the old lock`, async t => {
+    const timers = stubTimers(t);
+    const { page, log, claim, invite, preview } = await reopenPending(t);
+    log.context({ args: { add: true } });
+    assert.equal(invite.hidden, true);
+    if (result === 'another packet') preview.resolve({ ...PREVIEW, packetId: 'p2' });
+    if (result === 'failure') preview.reject(new Error('预览失败'));
+    if (result === 'timeout') timers.fire(15_000);
+    if (result === 'invalid target') log.watch({ type: 'MODIFIED', entry: { owner: 'a', spec: { author: OTHER }, status: { friends: [] } } });
+    await checkAddOnce(page, log);
+    assert.deepEqual(log.completed, [cancelled(REQUEST), cancelled('req-2')]);
+    log.context({ args: { claimPacket: { requestId: 'req-3', code: CODE } } });
+    await flush();
+    if (result === 'timeout' || result === 'invalid target') {
+      preview.resolve({ ...PREVIEW, packetId: 'p2' });
+      await flush();
+    }
+    assertClaimRetry(page, claim);
+    assert.equal(writes(log).length, 1);
+  });
+}
+
+test('reopened preview lets the user close before verification and waits for the receipt', async t => {
+  stubTimers(t);
+  const close = deferred();
+  const { page, log, claim, invite, preview } = await reopenPending(t, {
+    complete: ({ requestId }) => requestId === 'req-2' ? close.promise : undefined,
+  });
+  log.context({ args: { add: true } });
+  assert.deepEqual(log.completed, [cancelled(REQUEST)]);
+  headClose(page, claim).click();
+  await flush();
+  assert.deepEqual([claim.hidden, invite.hidden], [true, true]);
+  assert.deepEqual(log.completed, [cancelled(REQUEST), cancelled('req-2')]);
+  close.resolve();
+  await checkAddOnce(page, log);
+  log.context({ args: { claimPacket: { requestId: 'req-3', code: CODE } } });
+  await flush();
+  preview.resolve({ ...PREVIEW, packetId: 'p2' });
+  await flush();
+  assertClaimRetry(page, claim);
+  assert.equal(writes(log).length, 1);
+});
+
+test('reopened preview releases queued add:true when no targets remain', async t => {
+  stubTimers(t);
+  const { page, log, invite } = await reopenPending(t, { mixed: true });
+  log.context({ args: { add: true } });
+  assert.equal(invite.hidden, true);
+  for (const owner of ['a', 'b']) log.watch({ type: 'MODIFIED', entry: { owner, spec: {}, status: { friends: [] } } });
+  await checkAddOnce(page, log);
+  assert.deepEqual(log.completed, [cancelled(REQUEST), cancelled('req-2')]);
+  assert.equal(writes(log).length, 1);
+});
+
+test('reopened preview failure without add:true allows read-only retry', async t => {
+  const { page, log, claim, preview } = await reopenPending(t);
+  preview.reject(new Error('预览失败'));
+  await flush();
+  buttonIn(page, claim, '重新预览').click();
+  await flush();
+  assertClaimRetry(page, claim);
+  assert.deepEqual(log.completed, [cancelled(REQUEST)]);
+  assert.equal(writes(log).length, 1);
+});
+
+test('first pending preview without locks yields immediately to add:true', async t => {
+  const preview = deferred();
+  const { page, log } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE } },
+    answers: { 'packets.preview': () => preview.promise } });
+  log.context({ args: { add: true } });
+  assert.equal(claimDialog(page).hidden, true);
+  preview.resolve(PREVIEW);
+  await checkAddOnce(page, log);
+  assert.deepEqual(log.completed, [cancelled(REQUEST)]);
+  assert.deepEqual(writes(log), []);
+});
+
 test('add:true replaces an unsubmitted claim preview immediately', async t => {
   const { page, log } = await open(t, { args: { claimPacket: { requestId: REQUEST, code: CODE } } });
   log.context({ args: { add: true } });

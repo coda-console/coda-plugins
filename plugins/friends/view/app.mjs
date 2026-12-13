@@ -499,9 +499,14 @@ const acceptShown = () => invite.tab === 'accept' && (accept.state !== 'empty' |
 function flushAdd() {
   const first = members.find(m => m.loaded);
   if (!pendingAdd || !firstRead || !first) return;
-  // 领取在途或仍锁着原身份待核对，重复入口只更新页签。关闭后还要等客户端收下回执。
-  if (claim?.root && claim.phase !== 'done' && layers.includes(claimDialog)) pendingAdd.afterClaim = true;
-  if (claim?.root && claim.outcome === 'cancelled' && !claim.completed && typeof coda.completePacketClaim === 'function') return;
+  if (holdsAddForClaim(claim)) {
+    // 有未决记录时先等验签。只有确认锁在原身份上才把等待延长到用户退出。
+    if (claim.phase !== 'done' && layers.includes(claimDialog)) {
+      if (!claim.root) return;
+      pendingAdd.afterClaim = true;
+    }
+    if (claim.outcome === 'cancelled' && !claim.completed && typeof coda.completePacketClaim === 'function') return;
+  }
   if (acceptBusy() || !canShow(invite.dialog)) return;
   if (layers.includes(shareForm.dialog) || wrote(packetForm.dialog) || packetForm.hasEdits()) return;
   if (pendingAdd.afterClaim && layers.includes(claimDialog)) return;
@@ -1248,6 +1253,7 @@ const lockKey = preview => `${preview.issuerRoot}:${preview.packetId}`;
 function saveClaimLocks() {
   try { sessionStorage.setItem(CLAIM_LOCKS, JSON.stringify(Object.fromEntries(claimLocks))); } catch { /* 存不了就只留内存里的 */ }
 }
+const holdsAddForClaim = c => c?.root || (c?.phase === 'loading' && claimLocks.size > 0);
 const lockedRoot = preview => claimLocks.get(lockKey(preview))?.root ?? null;
 // 结果（outcome）定下就不再改；completed 只在客户端收下回执之后才置上。
 function finishClaim(c, outcome) {
@@ -1269,7 +1275,7 @@ async function sendReceipt(c) {
   if (c.completed && c.outcome === 'cancelled' && claim === c && topDialog() === claimDialog) closeDialog();
   else if (claim === c) drawClaim();
   // 首次关闭时弹层已收起。回执送达后先接续添加好友；没有回执接口时也不让入口一直等。
-  if (c.root && c.outcome === 'cancelled' && !topDialog()) flushAdd();
+  if (holdsAddForClaim(c) && c.outcome === 'cancelled' && !topDialog()) flushAdd();
   flushClaim();
 }
 function requestClaim(args) {
@@ -1311,7 +1317,10 @@ function previewClaim(c) {
     // 这个红包之前有未明的提交：恢复那个身份的锁，选着别的身份的那台就取消选中。
     c.root ??= next.preview && lockedRoot(next.preview);
     if (c.root && c.target && c.target.author !== c.root) c.target = null;
-    if (claim === c) drawClaim();
+    if (claim === c) {
+      drawClaim();
+      flushAdd();
+    }
   });
 }
 // 第一次提交就记下用的根身份（root）：结果不明（断网、回执丢了）回到 ready 后只能在同一身份的电脑上重试领取，不能换身份再领一份。
@@ -1368,7 +1377,7 @@ function drawClaim() {
   claimDialog.panel.style.minHeight = c.previewHeight && !done && !c.outcome ? `min(100%, ${c.previewHeight}px)` : '';
   if (c.outcome === 'cancelled') { claimFoot(c); return fill(claimDialog.body, receiptRetry(c)); }
   // 领取在途时保留提交快照。结果不明回到可重试时，也要按最新目录撤掉失效的选择，但不动身份锁。
-  if (!done && c.phase !== 'busy' && c.target && !currentClaimTarget(c.target)) {
+  if (!done && c.phase !== 'busy' && (c.target ? !currentClaimTarget(c.target) : c.phase === 'loading' && !targets.length)) {
     Object.assign(c, { phase: 'error', target: null, preview: null, previewSeq: null,
       error: `${c.phase === 'ready' && c.error ? c.error + '。' : ''}领取电脑的身份已变化或不可用，请核对身份后重新预览。` });
   }
