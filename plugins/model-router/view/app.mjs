@@ -60,6 +60,12 @@ const redraw = () => {
 function onChange({ type, entry }) {
   if (type === 'DELETED') { records.delete(entry.id); dropped.set(entry.id, ++drops); } else { records.set(entry.id, entry); failed.delete(entry.id); }
   if (!ready) return;
+  // 只记这次普通核对期间原节点推送的最高版本，旧记录重画不能抹掉它。目录不抬高实读下限。
+  const watch = pending?.directory;
+  if (watch && entry.id === pending.node.id) {
+    const version = currentNode(pending.node, watch.sentAt, nodesOf([entry]))?.version;
+    if (compare(version, watch.highest) > 0) watch.highest = version;
+  }
   redraw();
   sourcesTab.sync();
   if (!anchor || !anchorNode()) connect().then(drawAll);
@@ -255,6 +261,8 @@ async function verify(keep) {
   reloads++;   // 核对正式开始：此前发出的重新加载作废，它晚到的回包不再清草稿、base、核对状态或盖掉核对的提示
   mine.checking = true; mine.reconnected = undefined; drawFoot();
   const sentAt = drops, previous = status, previousAnchor = anchor;
+  const initial = keep ? null : currentNode(target, sentAt, nodes())?.version;
+  if (!keep) mine.directory = { sentAt, highest: initial };
   let result, problem;
   try {
     result = await coda.query(ref(target), 'status', {}, { timeout: TIMEOUTS.status });
@@ -262,7 +270,7 @@ async function verify(keep) {
   } catch (error) { problem = message(error); }
   if (pending !== mine) return;
   if (problem != null) {
-    mine.checking = false;
+    mine.checking = false; mine.directory = null;
     saveNote = { kind: 'error', text: `核对失败：${target.name}（${problem}），保存结果仍未知；草稿留着，可以再核对` };
     drawFoot();
     return;
@@ -279,7 +287,8 @@ async function verify(keep) {
       render = drawAll;
     }
   }
-  mine.checking = false;
+  const pushed = mine.directory?.highest;
+  mine.checking = false; mine.directory = null;
   if (!node) {
     const reason = alternate ? '锚点已从目录消失或被替换' : '原节点已从目录消失或被替换';
     saveNote = { kind: 'error', text: `${keep ? '没有结束等待' : '核对回复已过时'}：${reason}，旧保存结果仍未确认；草稿留着，请重新核对` };
@@ -289,6 +298,11 @@ async function verify(keep) {
   let { version } = result;
   if (!keep && compare(version, mine.reconnected) < 0) {
     saveNote = { kind: 'error', text: `核对回复已过时：重连 ${target.name} 时已读到更新的${fullText(mine.reconnected, version)}，这次保存的结果仍未确认；草稿留着，可以再核对` };
+    render();
+    return;
+  }
+  if (!keep && compare(pushed, initial) > 0 && compare(pushed, version) > 0) {
+    saveNote = { kind: 'error', text: `核对回复已过时：核对期间目录显示 ${target.name} 已更新到${fullText(pushed, version)}，这次保存的结果仍未确认；草稿留着，请重新核对` };
     render();
     return;
   }

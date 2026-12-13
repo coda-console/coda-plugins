@@ -1370,6 +1370,69 @@ function assertStaleCheck(v, draft) {
   assert.equal(v.buttons('放弃修改并重新加载').length, 0);
 }
 
+async function holdDirectoryCheck(t, { reconnect = false, before } = {}) {
+  const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
+  const v = await open(t, reconnect ? [x] : [x, y], { answers: { x: answers } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  if (before) publish(v, x, before, GROUPS);
+  let reads = 0;
+  answers.status = () => reconnect && ++reads === 1 ? statusOf(X) : reply.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  delete answers.status;
+  assert.deepEqual(v.log.queries.map(q => q.ref.id), ['rec-x', reconnect ? 'rec-x' : 'rec-y', 'rec-x']);
+  return { v, x, y, reply };
+}
+
+for (const [scenario, pushed] of [
+  ['原机推进', [4, 'owner-x']],
+  ['同代编辑者推进', [3, 'owner-z']],
+  ['推进后重画旧版', [4, 'owner-x']],
+  ['等待重连时推进', [4, 'owner-x']],
+]) test(`普通核对期间目录${scenario}：迟到的基线回复不解锁，手动再核对只读原机`, async t => {
+  const { v, x, reply } = await holdDirectoryCheck(t, { reconnect: scenario === '等待重连时推进' });
+  publish(v, x, pushed, { mine: GROUPS.g });
+  if (scenario === '推进后重画旧版') publish(v, x, X.version, GROUPS);
+  reply.resolve(statusOf(X));
+  await flush();
+  assertStaleCheck(v, 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.equal(v.log.queries.length, 3);
+  if (x.version[0] !== 4) publish(v, x, [4, 'owner-x'], { mine: GROUPS.g });
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(3).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']]);
+  assert.match(v.text(), /Mac 已应用第 4 版.*尚未确认写入磁盘/);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'mine');
+  assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation, c.input.base]), [['rec-x', 'save', versionOf(X)]]);
+});
+
+test('普通核对期间目录推到第 6 版，过时的第 5 版回复和目录都不抬高实读下限', async t => {
+  const { v, x, reply } = await holdDirectoryCheck(t);
+  publish(v, x, [6, 'owner-x'], GROUPS);
+  reply.resolve(statusOf({ ...X, version: [5, 'owner-x'] }));
+  await flush();
+  assertStaleCheck(v, 'mine');
+  x.version = X.version;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
+  assert.equal(v.log.calls.length, 1);
+});
+
+for (const [scenario, target, before, generation, expected] of [
+  ['其他节点推进', 'y', false, 3, /Mac 仍是保存前的版本，这次保存没有生效/],
+  ['请求前已有新版并同版重画', 'x', true, 3, /Mac 仍是保存前的版本，这次保存没有生效/],
+  ['回复等于推送', 'x', false, 4, /Mac 已应用第 4 版.*尚未确认写入磁盘/],
+  ['回复高于推送', 'x', false, 5, /第 5 版.*还没同步到本页/],
+]) test(`普通核对期间目录对照：${scenario}，按实读版本判断`, async t => {
+  const four = [4, 'owner-x'];
+  const { v, x, y, reply } = await holdDirectoryCheck(t, { before: before ? four : null });
+  publish(v, target === 'y' ? y : x, four, { mine: GROUPS.g });
+  reply.resolve(statusOf({ ...X, version: [generation, 'owner-x'] }));
+  await flush();
+  assert.match(v.text(), expected);
+  assert.equal(v.log.calls.length, 1);
+});
+
 for (const [generation, change] of [[3, '删除重建'], [3, '归属变化'], [5, '删除重建'], [5, '记录有效']]) test(
   `rig 作锚点，普通核对 Mac 第 ${generation} 版时${change}，再核对第 4 版只认有效回复的版本下限`, async t => {
   const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
@@ -1440,13 +1503,8 @@ test('普通核对等待重连期间 Mac 记录归属变化，旧重连的第 5 
   assert.equal(v.log.calls.length, 1);
 });
 
-test('普通核对期间仅目录和备用锚点有新版，不替代 Mac 的第 3 版回复', async t => {
-  const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
-  const v = await open(t, [x, y], { answers: { x: answers } });
-  await v.type(v.labelled('组名')[0], 'mine');
-  await v.click(v.buttons('保存策略')[0]);
-  answers.status = () => reply.promise;
-  await v.click(v.buttons('核对保存结果')[0]);
+test('普通核对期间 Mac 目录推进且刷新读到 rig 新版，旧回复过时，再查 Mac 实读仍是基线才解锁', async t => {
+  const { v, x, y, reply } = await holdDirectoryCheck(t);
   publish(v, x, [4, 'owner-x'], GROUPS);
   publish(v, y, [5, 'owner-y'], GROUPS);
   await v.click(v.buttons('刷新')[0]);
@@ -1454,6 +1512,10 @@ test('普通核对期间仅目录和备用锚点有新版，不替代 Mac 的第
   reply.resolve(statusOf(X));
   await flush();
   assert.deepEqual(v.log.queries.map(q => q.ref.id), ['rec-x', 'rec-y', 'rec-x', 'rec-y']);
+  assertStaleCheck(v, 'mine');
+  x.version = X.version;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(4).map(q => q.ref.id), ['rec-x']);
   assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
   assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), [undefined, undefined]);
   assert.equal(v.log.calls.length, 1);
