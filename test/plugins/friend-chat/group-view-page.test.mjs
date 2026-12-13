@@ -150,7 +150,8 @@ test('不合法的输入不发消息：空群名、不是公钥的拉黑输入�
 });
 
 test('退群要二次确认：先说明后果，取消不发消息，确认才发 groupLeave；已退群的群没有写入口', async t => {
-  const { page, log } = await open(t);
+  const data = snapshot();
+  const { page, log } = await open(t, { data, answer: { groupLeave: () => { data.groups[0].active = false; } } });
   await openGroup(page, '小组');
   await click(page, '退出群聊');
   assert.ok(page.text().includes('退群不解散群、不影响已拉入的人；重新加入需要再被邀请一次。'));
@@ -162,6 +163,8 @@ test('退群要二次确认：先说明后果，取消不发消息，确认才�
   await click(page, '确认退群');
   assert.deepEqual(sentOf(log, 'groupLeave'), [[{ group: GROUP }, 'a']]);
   assert.ok(page.text().includes('已退出群聊'));
+  assert.match(page.text(), /你已不在这个群里，只能查看历史消息/);
+  assert.equal(buttons(page, '退出群聊').length, 0);
   await openGroup(page, '旧群');
   assert.equal(buttons(page, '退出群聊').length, 0);
   assert.equal(titleInput(page), undefined, '已退群的群没有群名编辑框');
@@ -942,6 +945,85 @@ test('写在途：重复点只发一次、取消停用、不能收起群或切�
 
 const swapTo = async (page, id) => { const select = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '选择机器')[0]; select.value = id; select.fire('change'); await flush(); };
 const timeout = async t => { t.mock.timers.tick(30_000); await flush(); };
+
+test('退群明确拒绝后取消：收起和重开都不留旧错误、不读写，只清本机本身份本群的退群提示', async t => {
+  let root = ME;
+  const deny = text => { throw Object.assign(new Error(text), { effects: 'none' }); };
+  const { page, log } = await open(t, { machines: [A, B], answer: {
+    groupSnapshot: () => ({ ...titled(), root }),
+    groupInvite: () => deny('邀请被拒'),
+    groupLeave: ({ group, expectedRoot }, machine) => deny(`退群被拒：${machine}/${expectedRoot}/${group}`),
+  } });
+  const confirm = async () => {
+    await click(page, '退出群聊');
+    await click(page, '确认退群');
+  };
+  await swapTo(page, 'b');
+  await openGroup(page, '小组');
+  await confirm();
+  const cancelB = labeled(page, '取消退群');
+  root = STRANGER;
+  await swapTo(page, 'a');
+  await openGroup(page, '小组');
+  await confirm();
+  root = ME;
+  await click(page, '刷新');
+  await openGroup(page, '另一组');
+  await confirm();
+  await openGroup(page, '小组');
+  await click(page, '邀请入群');
+  await confirm();
+  cancelB.click();
+  await flush();
+  assert.ok(page.text().includes(`退群被拒：a/${ME}/${GROUP}`));
+  const count = log.sent.length;
+  labeled(page, '取消退群').click();
+  await flush();
+  assert.equal(buttons(page, '确认退群').length, 0);
+  assert.doesNotMatch(page.text(), /退群被拒/);
+  await click(page, '退出群聊');
+  assert.equal(buttons(page, '确认退群').length, 1);
+  assert.doesNotMatch(page.text(), /退群被拒/);
+  assert.match(page.text(), /邀请被拒/);
+  assert.equal(log.sent.length, count);
+  assert.deepEqual(log.sent.filter(({ msg }) => msg.type === 'groupLeave').map(({ machine, msg }) => [machine, msg.payload]), [
+    ['b', { expectedRoot: ME, group: GROUP }], ['a', { expectedRoot: STRANGER, group: GROUP }],
+    ['a', { expectedRoot: ME, group: OTHER }], ['a', { expectedRoot: ME, group: GROUP }],
+  ]);
+  await openGroup(page, '另一组');
+  assert.ok(page.text().includes(`退群被拒：a/${ME}/${OTHER}`));
+  await swapTo(page, 'b');
+  await openGroup(page, '小组');
+  assert.ok(page.text().includes(`退群被拒：b/${ME}/${GROUP}`));
+  root = STRANGER;
+  await swapTo(page, 'a');
+  await openGroup(page, '小组');
+  assert.ok(page.text().includes(`退群被拒：a/${STRANGER}/${GROUP}`));
+});
+
+test('退群超时后取消：保留现状和行锁，迟到的明确拒绝仍显示并解锁', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const left = deferred();
+  const { page, log } = await open(t, { answer: { groupLeave: () => left.promise } });
+  await openGroup(page, '小组');
+  await click(page, '退出群聊');
+  await click(page, '确认退群');
+  assert.ok(disabled(labeled(page, '取消退群')) && disabled(page.button('确认退群')));
+  await timeout(t);
+  const count = log.sent.length;
+  labeled(page, '取消退群').click();
+  await flush();
+  assert.equal(buttons(page, '确认退群').length, 0);
+  assert.match(page.text(), /现状：你现在仍在这个群里/);
+  assert.ok(!disabled(page.button('结束等待')) && disabled(page.button('退出群聊')));
+  assert.equal(log.sent.length, count);
+  left.reject(Object.assign(new Error('迟到的退群拒绝'), { effects: 'none' }));
+  await flush();
+  assert.match(page.text(), /迟到的退群拒绝/);
+  assert.equal(buttons(page, '确认退群').length + buttons(page, '结束等待').length, 0);
+  assert.ok(!disabled(page.button('退出群聊')));
+  assert.deepEqual(sentOf(log, 'groupLeave'), [[{ group: GROUP }, 'a']]);
+});
 
 test('写成功当场按发起机器与草稿版本结案，随后的刷新独立：刷新没回来就切到别台，别台同值的输入、同一群 ID 的退群确认都不受影响', async t => {
   let slow = null;
@@ -2220,6 +2302,12 @@ for (const [command, label, effects] of [
     await click(page, '结束等待');
     assert.equal(log.sent.length, count);
     assert.ok(!disabled(submit()));
+    if (command === 'groupLeave') {
+      labeled(page, '取消退群').click();
+      await flush();
+      assert.match(page.text(), /已结束等待.*再提交会重复/);
+      assert.equal(log.sent.length, count);
+    }
     if (command === 'groupRename') {
       assert.equal(titleInput(page).value, '新名字');
       await press(titleInput(page), 'Escape');

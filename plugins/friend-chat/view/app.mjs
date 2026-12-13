@@ -161,7 +161,7 @@ function finish(job, error) {
     // 旧持有机会按旧格式校验顶层字段。保留拒绝原因，绝不降级重投。
     const incompatible = job.op !== 'block' && error.code === 'invalid_input' && ['群 ID 不合法', '群名不能为空'].includes(error.message);
     const text = incompatible ? `${error.message}。请升级目标机器的好友对话插件，刷新后重新核对身份。` : error.message;
-    ui.notes.set(job.slot, { kind: 'error', text, target: job.target, invite: job.invite });
+    ui.notes.set(job.slot, { kind: 'error', rejected: true, text, target: job.target, invite: job.invite });
     job.done('rejected');
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
@@ -646,7 +646,13 @@ function detail(data, info) {
     ui.leaving === here
       ? h('div', { class: 'confirm' }, h('span', {}, LEAVE_HINT),
         h('div', { class: 'line' },
-          button('取消', () => { ui.leaving = null; draw(); }, { kind: 'quiet', aria: '取消退群', disabled: ui.busy }),
+          button('取消', event => {
+            if (!event.currentTarget.isConnected) return;
+            const slot = slotOf(scope(), 'leave', info.group);
+            if (ui.notes.get(slot)?.rejected) ui.notes.delete(slot);
+            ui.leaving = null;
+            draw();
+          }, { kind: 'quiet', aria: '取消退群', disabled: ui.busy }),
           button('确认退群', event => { if (event.currentTarget.isConnected) leave(info.group); }, { kind: 'danger', disabled: off || !editable })))
       : info.active ? button('退出群聊', () => { ui.leaving = here; draw(); }, { kind: 'danger', disabled: off || !data.certActive }) : null,
     noteOf('leave', info.group));
