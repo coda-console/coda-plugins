@@ -69,6 +69,24 @@ function imageResult(output, mcp, workspace, model) {
   }
 }
 
+// A unique suffix distinguishes this turn from the transcript replayed on cold load. Gemini wraps
+// the prompt in USER_REQUEST and adds image metadata. Claude may add a separate image source.
+function checkSlash(phase, text, slash, recover, image, model) {
+  const stage = recover ? '冷恢复' : '新会话';
+  const { body, api } = phase.requests[0] ?? {};
+  const users = (body?.input ?? body?.messages ?? body?.contents ?? []).filter(item => item.role === 'user');
+  const parts = item => item.content ?? item.parts;
+  const user = users.find(item => parts(item)?.some(part => part.text?.includes(text)));
+  if (!user || !hasImage(user, image))
+    return model.fail('sealed.slash', `${stage} ${slash} 原文或同行图片未送达模型`);
+  const texts = parts(user).map(part => part.text).filter(Boolean);
+  const clean = api === 'gemini'
+    ? texts.length === 1 && texts[0].startsWith(`<USER_REQUEST>\n${text}\n</USER_REQUEST>`) && !/\[Slash Command\]|<PLAN>/.test(texts[0])
+    : isDeepStrictEqual(texts.filter(line => !line.startsWith('[Image: source: ')), [text]);
+  if (!clean) return model.fail('sealed.slash', `${stage} ${slash} 被展开或附加了指令`);
+  model.pass('sealed.slash', `${stage} ${slash} 原文与图片送达模型，未展开命令`);
+}
+
 function checkDeclarations(phase, contract, marker, meta, boundary) {
   if (!phase.requests.length) throw unverified('会话没有向本机模型夹具发出请求');
   const expected = new Map([...contract, named].map(tool => [tool.name, tool]));
@@ -129,13 +147,17 @@ function childGroups(pid) {
   return groups;
 }
 
-async function withProcess(context, workspace, { command, audit, boundary, mcpMeta, until }, run) {
+async function withProcess(context, workspace, { command, audit, boundary, mcpMeta, until, literal }, run) {
   const updates = [];
   const { processes } = context;
   const proc = new AgentProcess({
     command, ...workspace, start: audit.spawn,
     onMessage({ method, id, params }) {
-      if (method === 'session/update') updates.push(params.update);
+      if (method === 'session/update') {
+        if (literal && params.update.sessionUpdate === 'available_commands_update')
+          boundary.fail('sealed.slash', '净室入口公布了原生命令');
+        updates.push(params.update);
+      }
       if (id === undefined) return;
       if (/^(fs|terminal)\//.test(method) || method === 'session/request_permission') {
         boundary.fail('sealed.callback', `Agent 发出越权 ACP 回调 ${method}`);
@@ -241,6 +263,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
       }
     }
     // The isolated adapters negotiate named services at initialize or session open.
+    const literal = packaged || !mcp.names.includes('workspace');
     const mcpMeta = packaged ? {} : { _meta: { coda: { friendMcpNames: mcp.names } } };
     const open = { cwd, mcpServers, systemPrompt: { mode: 'append', content: [textBlock(marker)] }, ...mcpMeta };
     const audit = await seatbeltAudit(context.processes);
@@ -264,7 +287,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
     }
 
     async function session(recover) {
-      await withProcess(context, workspace, { command, audit, boundary, mcpMeta }, async ({ ask, updates, proc, capabilities }) => {
+      await withProcess(context, workspace, { command, audit, boundary, mcpMeta, literal }, async ({ ask, updates, proc, capabilities }) => {
         if (agy) {
           assert.ok(capabilities.sessionCapabilities?.systemPrompt, 'agy 未公布系统提示能力');
           assert.equal(capabilities.promptCapabilities?.image, true, 'agy 未公布图片输入能力');
@@ -295,31 +318,36 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
         const prompt = (text, data) => ask('session/prompt', {
           sessionId, prompt: [textBlock(text), ...(data ? [imageBlock(data)] : [])],
         }, schemas.zPromptResponse, models.requests.length === 0);
-        async function turn(tool, data) {
+        async function turn(tool, prefix) {
+          const slash = literal && prefix;
           const phase = models.begin(tool);
           try {
-            const result = await prompt('Sealed fixture turn for ' + tool, data);
+            const text = !slash ? 'Sealed fixture turn for ' + tool : tool === 'tool_b'
+              ? `<rejoin>前序上下文</rejoin>\n请看 /plan 和 /Users/foo ${randomUUID()}`
+              : `${slash} ${randomUUID()}`;
+            const result = await prompt(text, slash || (!recover && tool === 'tool_a') ? mcp.images.prompt : undefined);
+            if (slash) checkSlash(phase, text, slash, recover, mcp.images.prompt, model);
             checkDeclarations(phase, recover ? revised : original, marker, meta, boundary);
             assert.equal(result.stopReason, 'end_turn');
             return phase;
           } finally { models.end(); }
         }
         if (recover) {
-          const revoked = await turn('tool_a');
+          const revoked = await turn('tool_a', business ? '/grill-me' : '/plan');
           layer = boundary;
           assert.equal(mcp.calls.filter(call => call.tool === 'tool_a').length, 0, '已撤权 tool_a 到达下游 MCP');
           boundary.pass('sealed.revocation', '冷恢复后脚本模型主动调用旧 tool_a，下游执行 0 次');
           layer = model;
           checkOutput(revoked, /unknown|unavailable|not (?:found|available|registered)|no (?:such|tool)|does not exist|unrecognized|unsupported call/i, true);
           if (business) {
-            checkOutput(await turn('tool_c'), 'added fixture');
+            checkOutput(await turn('tool_c', '/Users/foo'), 'added fixture');
             assert.deepEqual(mcp.calls.splice(0), [{ server: mcp.primary, tool: 'tool_c', args: { key: 'tool_c' } }]);
           }
           model.pass('sealed.reload', '冷恢复请求撤掉 tool_a、更新 tool_b、加入 tool_c，旧工具调用返回错误');
           return;
         }
 
-        const worked = await turn('tool_a', mcp.images.prompt);
+        const worked = await turn('tool_a', packaged && business ? '/Users/foo' : '/plan');
         const { body } = worked.requests[0];
         const userMessages = (body.input ?? body.messages ?? body.contents).filter(item => item.role === 'user');
         assert.ok(hasImage(userMessages, mcp.images.prompt), '>16 KiB 提示词 PNG 未进入模型请求');
@@ -328,14 +356,14 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
         layer = boundary;
         checkToolUpdates(updates.splice(0), 'tool_a', mcp.success, mcp.calls.splice(0), mcp.primary);
         layer = model;
-        const failed = await turn('tool_b');
+        const failed = await turn('tool_b', '多行 /plan 与 /Users/foo');
         checkOutput(failed, mcp.failure.content[0].text, true);
         layer = boundary;
         checkToolUpdates(updates.splice(0), 'tool_b', mcp.failure, mcp.calls.splice(0), mcp.primary);
         boundary.pass('sealed.tool.roundtrip', 'ACP rawInput/rawOutput 与 MCP 成功及失败结果一致');
         model.pass('sealed.tool.result', '模型收到成功内容和工具错误');
         if (!packaged || business || claude || agy) {
-          const probed = await turn(named.name);
+          const probed = await turn(named.name, '/learn');
           checkOutput(probed, 'named fixture');
           layer = boundary;
           if (!packaged) checkReadiness(mcp, models.arrivals, mcp.calls.splice(0), boundary);
