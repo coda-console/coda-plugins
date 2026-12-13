@@ -1448,11 +1448,144 @@ test('核对到原机第 4 版后原机重启读回第 3 版：说明版本回�
   held('落后的 rig 不清稿');
   publish(v, y, [4, 'owner-x'], ours);   // rig 同步到第 4 版
   await flush();
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  assert.match(v.text(), /没有结束等待.*其他节点已有更新的策略/);
+  held('rig 已追平，不能以 Mac 的第 3 版结束等待');
   await v.click(v.buttons('放弃修改并重新加载')[0]);
   assert.deepEqual([v.buttons('核对保存结果').length, v.labelled('组名')[0].attrs.value], [0, 'mine'], '追平后显式重载才了结');
   await v.type(v.labelled('组名')[0], 'again');
   await v.click(v.buttons('保存策略')[0]);
   assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-y', { generation: 4, editor: 'owner-x' }, ['again']]);
+});
+
+async function restartedPolicy(t) {
+  const x = { ...X }, answers = { save: unknownSave };
+  const v = await open(t, [x], { answers: { x: answers } });
+  await v.type(v.labelled('组名')[0], 'draft-only');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([lastSave(v.log).ref, lastSave(v.log).input], [{ kind: KIND, id: 'rec-x' },
+    { base: versionOf(X), groups: snapshot(3, 'owner-x', { 'draft-only': GROUPS.g }).groups }]);
+  x.version = [4, 'owner-x'];   // 只有内存变了，目录一直是第 3 版
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /已是第 4 版，这一版还没同步到本页/);
+  x.version = X.version;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /比之前核对到的第 4 版旧（版本回退/);
+  return { v, x, answers };
+}
+
+test('单节点内存第 4 版重启退回第 3 版，目录从未有第 4 版：只读结束等待保稿，手动保存才写', async t => {
+  const { v, answers } = await restartedPolicy(t);
+  await v.click(v.buttons('重试连接')[0]);
+  await v.click(v.buttons('刷新')[0]);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /版本回退.*结果仍未确认/);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'draft-only');
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+  assert.equal(v.log.calls.length, 1);
+  const [keep] = v.buttons('保留草稿并结束等待');
+  assert.ok(keep, '持续回退后应可在页内保留草稿并结束等待');
+  const before = v.log.queries.length;
+  await v.click(keep);
+  assert.deepEqual(v.log.queries.slice(before), [{ ref: { kind: KIND, id: 'rec-x' }, operation: 'status', input: {}, options: { timeout: 8000 } }]);
+  assert.match(v.text(), /旧保存结果仍未确认.*第 3 版（编辑者 Mac）.*有尚未保存的修改/);
+  assert.doesNotMatch(v.text(), /已保存|没有生效/);
+  assert.equal(v.buttons('核对保存结果').length, 0);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'draft-only');
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), [undefined, undefined]);
+  await v.type(v.labelled('组名')[0], 'edited');
+  assert.equal(v.log.calls.length, 1);
+  delete answers.save;
+  await v.click(v.buttons('保存策略')[0]);
+  assert.equal(v.log.calls.length, 2);
+  assert.deepEqual(lastSave(v.log).input, { base: versionOf(X), groups: snapshot(3, 'owner-x', { edited: GROUPS.g }).groups });
+  assert.match(v.text(), /已保存，新版本是第 4 版/);
+});
+
+test('结束等待须重读同一完整版本和原机快照：离线、编辑者变化、目录落后均保稿；重试后放弃与保存使用新基线', async t => {
+  const { v, x, answers } = await restartedPolicy(t);
+  const retry = async reason => {
+    const before = v.log.queries.length;
+    await v.click(v.buttons('保留草稿并结束等待')[0]);
+    assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation, q.input]), [['rec-x', 'status', {}]]);
+    assert.match(v.text(), reason);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'draft-only');
+    assert.equal(v.buttons('核对保存结果').length, 1);
+    assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+    assert.equal(v.log.calls.length, 1);
+  };
+  v.host.down.add('x');
+  await retry(/核对失败.*没连上/);
+  v.host.down.delete('x');
+  x.version = [3, 'owner-y'];
+  await retry(/比之前核对到的第 4 版旧/);
+  await retry(/没有结束等待.*快照还没同步/);
+  publish(v, x, x.version, { current: GROUPS.g });
+  await flush();
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  assert.match(v.text(), /已结束等待.*第 3 版（编辑者 owner-y）/);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'draft-only');
+  await v.click(v.buttons('放弃修改')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'current');
+  assert.doesNotMatch(v.text(), /有尚未保存的修改/);
+  await v.type(v.labelled('组名')[0], 'again');
+  assert.equal(v.log.calls.length, 1);
+  answers.save = () => { throw refused('conflict', '本机的策略已经变了'); };
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base], [2, 'rec-x', { generation: 3, editor: 'owner-y' }]);
+  assert.match(v.text(), /策略已被别处更新/);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'again');
+});
+
+test('结束等待时原机被删又回来：旧回包不解锁，重试保留期间输入，迟到的目录快照不替换已恢复的草稿', async t => {
+  const { v, x, answers } = await restartedPolicy(t);
+  const held = deferred(), old = v.buttons('保留草稿并结束等待')[0];
+  answers.status = () => held.promise;
+  await v.click(old);
+  assert.equal(v.buttons('保留草稿并结束等待')[0].attrs.disabled, '');
+  delete answers.status;
+  v.log.feed({ type: 'DELETED', entry: entryOf(x) });
+  await flush();
+  v.log.feed({ type: 'ADDED', entry: entryOf(x) });
+  await flush();
+  held.resolve(statusOf(x));
+  await flush();
+  assert.match(v.text(), /没有结束等待.*原节点已从目录消失/);
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'draft-only');
+  await v.click(v.buttons('核对保存结果')[0]);
+  const fresh = deferred();
+  answers.status = () => fresh.promise;
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  await v.type(v.labelled('组名')[0], 'during');
+  fresh.resolve(statusOf(x));
+  await flush();
+  assert.match(v.text(), /已结束等待/);
+  const before = v.log.queries.length;
+  await v.click(old);
+  publish(v, x, [4, 'owner-x'], { late: GROUPS.g });
+  await flush();
+  assert.equal(v.log.queries.length, before);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'during');
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), [undefined, undefined]);
+  await v.click(v.buttons('放弃修改')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'g');
+  assert.equal(v.log.calls.length, 1);
+});
+
+test('请求结束等待时原机追平第 4 版：保留未决和草稿，只有显式重载才替换', async t => {
+  const { v, x } = await restartedPolicy(t);
+  publish(v, x, [4, 'owner-x'], { newer: GROUPS.g });
+  await flush();
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  assert.match(v.text(), /已是第 4 版.*确认不了这次保存/);
+  assert.equal(v.buttons('保留草稿并结束等待').length, 0);
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'draft-only');
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'newer');
+  assert.equal(v.buttons('核对保存结果').length, 0);
+  assert.equal(v.log.calls.length, 1);
 });
 
 // 第三轮 #1：基于第 4 版编辑，保存超时，原节点在首次核对前重启退回更低的版本，目录也只剩那一版的快照：本笔提交的 base 就是版本下限，
@@ -1477,6 +1610,7 @@ for (const [label, start, back, lower, basis] of [
     assert.ok(v.text().includes('有尚未保存的修改'), step);
     assert.deepEqual([v.buttons('核对保存结果').map(button => button.attrs.disabled), v.buttons('放弃修改并重新加载').length, v.buttons('重新加载').length, v.buttons('保存策略')[0].attrs.disabled, v.buttons('放弃修改')[0].attrs.disabled],
       [[undefined], 0, 0, '', ''], `${step}：只留核对入口，保存与放弃仍锁着`);
+    assert.equal(v.buttons('保留草稿并结束等待').length, 0, '低于提交基线不能结束等待');
     assert.equal(v.log.calls.length, 1, `${step}：没有再写`);
   };
   const before = v.log.queries.length;
