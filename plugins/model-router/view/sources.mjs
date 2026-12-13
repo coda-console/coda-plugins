@@ -553,7 +553,7 @@ export function createSources({ nodes, sources, refresh }) {
         h('span', { class: 'tags' }, source.offline ? tag('持有机离线', 'warn') : tag('在线', 'on'), tag(source.enabled ? '已启用' : '已停用', source.enabled ? 'on' : 'warn'), tag(source.ready ? '就绪' : '未就绪', source.ready ? 'on' : 'warn'),
           source.authMode === 'none' ? tag('免鉴权') : source.keySet ? tag('已配 Key', 'on') : tag('未配 Key', 'warn'))),
       h('p', { class: 'secondary small num' }, `${source.id} · ${source.baseUrlHost} · ${source.models.length} 个型号 · 配置第 ${source.configRevision} 版`),
-      source.lastError ? h('p', { class: 'warn small' }, `最近一次探测失败：${source.lastError}`) : null,
+      result && source.lastError ? h('p', { class: 'warn small' }, `最近一次探测失败：${source.lastError}`) : null,
       h('div', { class: 'line' }, act('编辑', () => edit(source), { disabled: locked() || Boolean(removal) }), act(result?.kind === 'test' && result.state === 'loading' ? '测试中…' : '测试连接', checkAction(result, 'test'), { disabled }),
         act(result?.kind === 'models' && result.state === 'loading' ? '拉取中…' : '拉取型号', checkAction(result, 'models'), { disabled }),
         confirming.has(key) || removal ? null : act('删除', () => { if (confirming.has(key)) return; confirming.set(key, { owner: source.owner, id: source.id, name: source.name, configRevision: source.configRevision }); drawOverview(); }, { disabled: savingKey() === key })),

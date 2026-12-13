@@ -907,6 +907,72 @@ for (const published of [false, true]) {
   });
 }
 
+for (const change of ['原机换版', '原机确认缺项', '条件删除成功']) test(`来源卡目录错误 · ${change}后旧卡停用且不再显示旧错误`, async t => {
+  const other = src(2, { lastError: 'HTTP 504' });
+  const mac = node('x', 'Mac', { local: true, sources: [{ ...original, lastError: 'HTTP 503' }, other] });
+  let reply = { sources: [original, entry(2)] };
+  const v = await openSources(t, [mac], { admin: { replies: { 'GET /sources': () => reply } } });
+  const press = label => v.click(v.buttons(label)[0]);
+  const actions = () => ['测试连接', '拉取型号'].map(label => inCard(v, cards(v)[0], label)[0].attrs.disabled);
+  const stale = () => {
+    assert.match(cards(v)[0].textContent, /旧来源.*配置第 3 版/);
+    assert.deepEqual(actions(), ['', '']);
+    assert.doesNotMatch(cards(v)[0].textContent, /最近一次探测失败|HTTP 503/);
+    assert.match(cards(v)[1].textContent, /最近一次探测失败：HTTP 504/);
+  };
+  assert.match(cards(v)[0].textContent, /最近一次探测失败：HTTP 503/);
+  assert.deepEqual(actions(), [undefined, undefined]);
+  const deleting = change === '条件删除成功';
+  if (deleting) {
+    const pending = deferred();
+    reply = pending.promise;
+    await press('删除');
+    await press('删除这条来源');
+    assert.match(v.text(), /已删除「旧来源」/);
+    assert.equal(v.admin.last().method, 'GET');
+    stale();
+    pending.resolve({ sources: [entry(2)] }); await flush();
+  } else {
+    reply = { sources: change === '原机换版' ? [rebuilt, entry(2)] : [entry(2)] };
+    await press('重新读取');
+  }
+  stale();
+  mac.sources = [rebuilt, other];
+  await press('刷新');
+  assert.deepEqual(actions(), [undefined, undefined]);
+  assert.doesNotMatch(cards(v)[0].textContent, /最近一次探测失败|HTTP 503/);
+  mac.sources = [{ ...rebuilt, lastError: 'HTTP 429' }, other];
+  await press('刷新');
+  assert.match(cards(v)[0].textContent, /新来源.*最近一次探测失败：HTTP 429/);
+  assert.deepEqual(v.admin.calls.map(c => `${c.method} ${c.path}`), deleting
+    ? ['GET /sources', 'POST /sources/delete', 'GET /sources'] : ['GET /sources', 'GET /sources']);
+  assert.equal(statusCount(v), deleting ? 4 : 3);
+});
+
+test('来源卡目录错误 · 同版重读、读取失败、目录暂撤回显和测试在途时仍显示', async t => {
+  const snapshot = { ...original, lastError: 'HTTP 503' };
+  let reply = { sources: [original] };
+  const v = await savedTests(t, true, { 'GET /sources': () => reply });
+  const visible = () => assert.match(cards(v)[0].textContent, /最近一次探测失败：HTTP 503/);
+  await v.publish(snapshot);
+  await v.press('重新读取');
+  visible();
+  reply = [503, { error: { message: '原机读取失败' } }];
+  await v.press('重新读取');
+  assert.match(v.text(), /原机读取失败/);
+  visible();
+  await v.publish(null);
+  assert.equal(cards(v).length, 0);
+  await v.publish(snapshot);
+  visible();
+  assert.deepEqual(v.admin.calls.map(c => c.method), ['GET', 'GET', 'GET']);
+  await v.press('测试连接');
+  assert.equal(v.buttons('测试中…')[0].attrs.disabled, '');
+  visible();
+  v.requests[0].resolve(connected('有效型号')); await flush();
+  v.tests(1);
+});
+
 test('已存连接 · 原机先换版，旧卡和旧错误不恢复，目录跟上后新版测试保持忙态', async t => {
   const v = await savedTests(t, true);
   const old = v.buttons('测试连接')[0];
