@@ -995,6 +995,39 @@ test('清理超时再被拒绝：过期的重读成功不覆盖失败提示，�
   assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), Array(2).fill(['purge-source', { sourceId: 's-a', beforeAt: NOW - 7 * DAY }, { machine: 'm-1' }]));
 });
 
+test('清理结果不明且错误消息为空：同一确认被拒后再成功，零点回执仍保留首次未决提示', async t => {
+  const answers = [
+    () => { throw Object.assign(new Error(), { effects: 'unknown' }); },
+    () => { throw REFUSED(); },
+    () => zeroPurge('s-a'),
+  ];
+  const { page, log } = await open(t, { handlers: { 'purge-source': () => answers.shift()() } });
+  page.button('清空全部历史').click();
+  const attempt = async n => {
+    mock.timers.setTime(NOW + n * HOUR);
+    page.button('确认清理').click();
+    await flush();
+    assert.deepEqual(log.calls, Array(n).fill({
+      target: { kind: SERIES, id: 'local' }, operation: 'purge-source',
+      input: { sourceId: 's-a', beforeAt: NOW }, options: { machine: 'm-1' },
+    }));
+    return cardOf(page, 'Mac mini').textContent;
+  };
+  const first = await attempt(1);
+  assert.match(first, /Studio 上「Mac mini」截止 2026-06-10 12:00:00/);
+  assert.match(first, /清理结果不明（未提供错误详情）/);
+  assert.match(first, /请先核对/);
+  const rejected = await attempt(2);
+  assert.match(rejected, /本次请求被拒绝、没有执行/);
+  assert.match(rejected, /此前一次清理结果不明/);
+  assert.match(rejected, /可能已清掉/);
+  const report = await attempt(3);
+  assert.match(report, /本次清理 0 个点/);
+  assert.match(report, /此前一次清理结果不明/);
+  assert.match(report, /删除量无法确认，未计入/);
+  assert.doesNotMatch(report, /已清理/);
+});
+
 test('结果不明后同一确认重试被明确拒绝：写明本次没执行与原因，也保留此前可能已清理；刷新与连续重试不抹掉，取消后新确认不继承', async t => {
   const answers = [() => { throw new Error('超时'); }, () => { throw REFUSED(); }, () => { throw REFUSED(); }, () => { throw REFUSED(); }];
   const { page, log } = await open(t, { handlers: { 'purge-source': () => answers.shift()() } });
