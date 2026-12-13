@@ -1359,6 +1359,88 @@ test('保存在途：表单冻结，切编辑、新建、切持有机、取消�
   assert.ok(!v.text().includes(SECRET) && !v.text().includes('sk-late-typed'));
 });
 
+const probeSuccess = { ok: true, status: 200, models: ['fixture-returned-model'], latencyMs: 5 };
+for (const [action, label, method, value, reply] of [
+  ['models', '型号列表', 'type', 'fixture-user-input', { ids: probeSuccess.models }],
+  ['test', '接口地址 baseUrl', 'type', 'https://new.example.com/v1', probeSuccess],
+  ['models', '协议', 'pick', ANT, { ids: probeSuccess.models }],
+  ['test', '鉴权方式', 'pick', 'bearer', { ok: false, error: '旧鉴权错误', latencyMs: 5 }],
+  ['test', 'API Key', 'type', 'fixture-new-key', [403, { error: { message: '旧凭据错误' } }]],
+  ['models', '额外请求头 headers', 'type', '{"x-team":"new"}', [500, { error: { message: '旧请求头错误' } }]],
+  ['test', '清除已配置的 Key', 'tick', true, probeSuccess],
+]) test(`草稿探测在途改${label}：保留输入，丢弃旧结果，手动重试才采用新结果`, async t => {
+  const models = action === 'models', path = `/sources/${action}`;
+  const button = models ? '拉取并回填型号' : '测试当前配置';
+  const slow = deferred(), replies = [slow.promise, models ? { ids: ['fresh'] } : { ...probeSuccess, models: ['fresh'] }];
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1, { models: ['initial'] })] }, replies: { [`POST ${path}`]: () => replies.shift() } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  const field = name => v.labelled(name)[0];
+  const formText = () => v.classes('card form')[0].textContent;
+  const checkDisabled = disabled => {
+    for (const name of ['测试当前配置', '拉取并回填型号', '保存', '取消']) assert.equal(v.buttons(name)[0].attrs.disabled, disabled);
+  };
+  if (method !== 'tick') await v.type(field('API Key'), SECRET);
+  v.admin.calls.length = 0;
+  await v.click(v.buttons(button)[0]);
+  const initial = v.admin.last().body;
+  if (method === 'tick') assert.deepEqual(initial, { id: 's1' });
+  else {
+    assert.equal(initial.source.baseUrl, 'https://api.example.com/v1');
+    assert.deepEqual(initial.source.models, ['initial']);
+    assert.ok(initial.apiKey === SECRET);
+  }
+  assert.equal(field(label).attrs.disabled, undefined);
+  await v[method](field(label), value);
+  checkDisabled('');
+  slow.resolve(reply);
+  await flush();
+  const expected = label === '型号列表' ? value : 'initial';
+  assert.equal(field('型号列表').textContent, expected);
+  assert.doesNotMatch(formText(), /已回填|连接成功|连接失败|测试失败|拉取型号失败|旧.*错误|fixture-returned-model|测试中…|拉取中…/);
+  checkDisabled(undefined);
+  const calls = () => v.admin.calls.map(({ method, path, owner, body }) => [method, path, owner, body.source?.id ?? body.id]);
+  const target = ['POST', path, 'owner-x', 's1'];
+  assert.deepEqual(calls(), [target]);
+  await v.click(v.buttons(button)[0]);
+  assert.deepEqual(calls(), [target, target]);
+  const { source, apiKey } = v.admin.last().body;
+  assert.deepEqual(source.models, [expected]);
+  assert.equal(source.baseUrl, label === '接口地址 baseUrl' ? value : 'https://api.example.com/v1');
+  assert.equal(source.protocol, label === '协议' ? ANT : CHAT);
+  assert.equal(source.authMode, label === '鉴权方式' ? 'bearer' : 'default');
+  assert.deepEqual(source.headers, label === '额外请求头 headers' ? { 'x-team': 'new' } : {});
+  assert.ok(apiKey === (method === 'tick' ? undefined : label === 'API Key' ? value : SECRET));
+  assert.equal(field('型号列表').textContent, models ? 'fresh' : expected);
+  assert.match(formText(), models ? /已回填 1 个型号/ : /连接成功 .*1 个型号：fresh/);
+  checkDisabled(undefined);
+  await v.type(field('接口地址 baseUrl'), 'https://next.example.com/v1');
+  assert.doesNotMatch(formText(), /已回填|连接成功/);
+  assert.deepEqual(calls(), [target, target]);
+});
+
+test('草稿探测换表单：旧请求结束不解除新表单的忙态', async t => {
+  const first = deferred(), second = deferred();
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2)] },
+    replies: { 'POST /sources/models': () => first.promise, 'POST /sources/test': () => second.promise } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.click(v.buttons('拉取并回填型号')[0]);
+  await v.click(inCard(v, cards(v)[1], '编辑')[0]);
+  await v.click(v.buttons('测试当前配置')[0]);
+  first.resolve({ ids: ['late-model'] });
+  await flush();
+  assert.equal(v.labelled('型号列表')[0].textContent, '');
+  assert.match(v.text(), /测试中…/);
+  assert.equal(v.buttons('保存')[0].attrs.disabled, '');
+  await v.click(v.buttons('拉取并回填型号')[0]);
+  second.resolve(probeSuccess);
+  await flush();
+  assert.match(v.text(), /连接成功 .*fixture-returned-model/);
+  assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
+  assert.deepEqual(v.admin.posts().map(({ path, owner, body }) => [path, owner, body]), [
+    ['/sources/models', 'owner-x', { id: 's1' }], ['/sources/test', 'owner-x', { id: 's2' }],
+  ]);
+});
+
 test('迟到的测试与拉型号：结果不写进后来打开的表单，旧表单的忙状态也不会卡住', async t => {
   for (const [button, path] of [['测试当前配置', '/sources/test'], ['拉取并回填型号', '/sources/models']]) {
     const slow = deferred();

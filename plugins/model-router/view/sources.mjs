@@ -90,7 +90,7 @@ export function createSources({ nodes, sources, refresh }) {
   // clean：核对到「每次删除都被明确拒绝、原持有机上有更新版本」。
   let target = null, form = null, note = null, active = false, secret = '', epoch = 0;   // epoch：表单实例序号，打开新建、编辑、关闭或切换目标持有机时加一；迟到的异步结果只在序号没变时才写回表单
   // 密码框建一次反复用：重画表单不丢输入，也不把 Key 放进任何属性。
-  const keyBox = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'API Key', oninput: event => { if (form && !frozen()) secret = event.target.value; } });
+  const keyBox = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'API Key', oninput: event => { if (form && !frozen()) { secret = event.target.value; draftChanged(); } } });
   const wipe = () => { secret = ''; keyBox.value = ''; };
 
   // 「来源」页签第一次实际显示出可选机器时才定下默认那台（优先本机），之后不随列表变；没打开前的后台绘制不定、也不据此发请求。
@@ -448,7 +448,8 @@ export function createSources({ nodes, sources, refresh }) {
       } else request = { source: config, ...(keyUsed() ? { apiKey: secret } : {}) };
     } catch (error) { refuse(message(error)); return; }
     const own = form, mine = epoch, owner = formOwner(), what = kind === 'test' ? '测试' : '拉取型号';
-    own.busy = true; own.note = { kind: 'info', text: kind === 'test' ? '测试中…' : '拉取中…' }; drawForm();
+    const pending = { kind: 'info', text: kind === 'test' ? '测试中…' : '拉取中…' };
+    own.busy = true; own.note = pending; drawForm();
     let result;
     try {
       const data = await admin(owner, kind === 'test' ? '/sources/test' : '/sources/models', request);
@@ -456,17 +457,38 @@ export function createSources({ nodes, sources, refresh }) {
         : { kind: 'ok', text: `已回填 ${Math.min(data.ids.length, MAX_MODELS)} 个型号${data.ids.length > MAX_MODELS ? `（上游共 ${data.ids.length} 个，配置至多 ${MAX_MODELS} 个）` : ''}`, models: data.ids.slice(0, MAX_MODELS).join('\n') };
     } catch (error) { result = { kind: 'error', text: `${what}失败：${message(error)}` }; }
     own.busy = false;
-    if (mine === epoch) { own.note = { kind: result.kind, text: result.text }; if (result.models !== undefined) own.models = result.models; }
+    if (own.note === pending) {
+      if (mine !== epoch || pending.stale) own.note = null;
+      else {
+        own.note = { kind: result.kind, text: result.text, probe: true };
+        if (result.models !== undefined) own.models = result.models;
+      }
+    }
     if (form === own) drawForm();
   }
 
+  // 只标记在途探测，不留输入快照。已显示的探测结论就地清掉，输入时不重画表单。
+  let formNotice;
+  function draftChanged() {
+    if (form.busy && form.note) form.note.stale = true;
+    if (form.note?.probe) {
+      form.note = null;
+      formNotice.textContent = '';
+      formNotice.hidden = true;
+    }
+  }
+  const input = key => event => {
+    if (frozen()) return;
+    form[key] = event.target.value;
+    draftChanged();
+  };
   // 有写阶段、或这条编辑中的来源正在删除（含结果不明）时，控件都禁用，处理函数也不收：表单冻结，删除的回包不会清掉之后才写的草稿。
   const frozen = () => Boolean(form.phase) || (form.editing && deleting.has(formKey()));
   const field = (label, control, hint) => h('label', { class: 'field' }, h('span', { class: 'secondary small' }, label), control, hint ? h('span', { class: 'secondary small' }, hint) : null);
-  const text = (key, label, extra = {}) => h('input', { type: 'text', value: form[key], 'aria-label': label, autocomplete: 'off', disabled: frozen(), oninput: event => { if (!frozen()) form[key] = event.target.value; }, ...extra });
-  const area = (key, label, placeholder) => h('textarea', { rows: 3, placeholder, spellcheck: 'false', 'aria-label': label, disabled: frozen(), oninput: event => { if (!frozen()) form[key] = event.target.value; } }, form[key]);
-  const pick = (value, options, label, onchange) => h('select', { 'aria-label': label, disabled: frozen(), onchange: event => { if (!frozen()) onchange(event.target.value); drawForm(); } }, options.map(([key, name]) => h('option', { value: key, selected: key === value }, name)));
-  const box = (checked, name, onchange, label) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked, 'aria-label': label ?? name, disabled: frozen(), onchange: event => { if (!frozen()) onchange(event.target.checked); drawForm(); } }), name);
+  const text = (key, label, extra = {}) => h('input', { type: 'text', value: form[key], 'aria-label': label, autocomplete: 'off', disabled: frozen(), oninput: input(key), ...extra });
+  const area = (key, label, placeholder) => h('textarea', { rows: 3, placeholder, spellcheck: 'false', 'aria-label': label, disabled: frozen(), oninput: input(key) }, form[key]);
+  const pick = (value, options, label, onchange) => h('select', { 'aria-label': label, disabled: frozen(), onchange: event => { if (!frozen()) { onchange(event.target.value); draftChanged(); } drawForm(); } }, options.map(([key, name]) => h('option', { value: key, selected: key === value }, name)));
+  const box = (checked, name, onchange, label) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked, 'aria-label': label ?? name, disabled: frozen(), onchange: event => { if (!frozen()) { onchange(event.target.checked); draftChanged(); } drawForm(); } }), name);
 
   function authNote() {
     if (form.authMode === 'none') return '免鉴权：不带任何凭据，适合本地服务。';
@@ -478,6 +500,7 @@ export function createSources({ nodes, sources, refresh }) {
     const owner = formOwner(), phase = form.phase, gone = lost(), idle = !form.busy && !frozen() && !gone;
     keyBox.setAttribute('placeholder', form.rekey ? '上次提交的 Key 已清除，请重新填写' : form.editing ? (form.keySet === false ? '未配置；填写后设置' : `${keyStatus(form.keySet)}；留空保留原 Key，填新值则替换`) : '可稍后再配置');
     if (frozen()) keyBox.setAttribute('disabled', ''); else keyBox.removeAttribute('disabled');
+    formNotice = form.note ? h('p', { class: form.note.kind === 'ok' ? 'ok' : form.note.kind === 'error' ? 'warn' : 'secondary' }, form.note.text) : null;
     fill(parts.form,
       h('h3', {}, form.editing ? `编辑 ${form.id}` : '新建 Source'),
       h('p', { class: 'secondary small' }, `写入目标持有机：${owner ? nameOf(owner) : '（没有可写的节点）'}`),
@@ -498,7 +521,7 @@ export function createSources({ nodes, sources, refresh }) {
       }, `能力：${CAP_LABELS[name]}`)), box(form.enabled, '启用', value => { form.enabled = value; }, '启用')),
       field('额外请求头 headers（可选，JSON 对象；凭据请用 API Key）', area('headers', '额外请求头 headers', '{"x-team": "demo"}')),
       field('额外请求体 extraBody（可选，JSON 对象，作为请求体顶层默认值）', area('extraBody', '额外请求体 extraBody', '{"temperature": 0.2}')),
-      form.note ? h('p', { class: form.note.kind === 'ok' ? 'ok' : form.note.kind === 'error' ? 'warn' : 'secondary' }, form.note.text) : null,
+      formNotice,
       phase === 'unknown' ? h('p', { class: 'warn small' }, '「取消」只放弃这张表单，不会撤回已发出的请求，原请求仍可能生效。') : null,
       phase === 'unknown' || phase === 'checking' ? h('div', { class: 'line' }, act(phase === 'checking' ? '核对中…' : '核对保存结果', verifySave, { disabled: phase === 'checking' })) : null,
       h('div', { class: 'line bar' }, act('取消', cancel, { disabled: form.busy || phase === 'saving' || phase === 'checking' }),
