@@ -156,7 +156,7 @@ function finish(job, error) {
     job.done('ok');
   } else if (error.effects === 'none') {
     if (ownsNotice && job.op === 'respond') ui.notice = null;
-    ui.notes.set(job.slot, { kind: 'error', text: `${error.message}` });
+    ui.notes.set(job.slot, { kind: 'error', text: `${error.message}`, target: job.target });
     job.done('rejected');
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
@@ -234,7 +234,7 @@ function closeWait(job) {
   replies.delete(job.rid);
   if (job.op === 'respond' && ui.notice?.slot === job.slot) ui.notice = null;
   const text = job.op === 'respond' ? '已结束等待（没有写任何东西），上次操作的结果仍无法确认。请核对当前邀请后再决定是否处理。' : CLOSED;
-  ui.notes.set(job.slot, { kind: 'error', text });
+  ui.notes.set(job.slot, { kind: 'error', text, target: job.target });
   job.done('closed', job.seen);
   draw();
 }
@@ -440,12 +440,13 @@ renameInput.addEventListener('focus', () => { if (!drawing) pressing = null; });
 const names = (list, fallback) => list.map(one => one.name || shortAuthor(one.author) || fallback).join('、');
 const tail = key => (typeof key === 'string' ? key.slice(-4) : '');
 const friendOf = one => `${one.name || shortAuthor(one.author)} · 机器 …${tail(one.machine)}`;
+const inviteTarget = one => `邀请对象：${friendOf(one)}（${shortAuthor(one.author)}）`;
 const when = ms => (Number.isFinite(ms) ? new Date(ms).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 const button = (label, onclick, { kind = '', disabled = false, aria } = {}) =>
   h('button', { class: `btn small ${kind}`.trim(), type: 'button', disabled, 'aria-label': aria, onclick }, label);
 const OPS = { respond: '处理群邀请', create: '新建群聊', rename: '改群名', invite: '邀请入群', block: '按公钥拉黑', leave: '退群' };
 // 这一项在原处的说明：未决时是待确认、现状与「结束等待」（有同机同身份的新现状才可点），否则是上次的结果或错误。
-function noteOf(op, row) {
+function noteOf(op, row, chosen) {
   const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
   if (job?.confirmedAt !== undefined) {
     return h('p', { class: 'hint', role: 'status' }, ui.notice?.invite === row ? '' : `${job.ok}。`, '邀请列表尚未更新，请刷新。');
@@ -455,12 +456,14 @@ function noteOf(op, row) {
   }
   if (job) {
     return h('div', { class: 'warn stack', role: 'status' }, h('span', {}, job.note),
-      job.target ? h('span', {}, `邀请对象：${friendOf(job.target)}（${shortAuthor(job.target.author)}）`) : null,
+      job.target ? h('span', {}, inviteTarget(job.target)) : null,
       job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, op === 'respond' ? '结束等待不会撤销原命令，原操作仍可能生效。再次提交可能重复处理。' : WAITING)] : h('span', {}, '等这台读到新的列表后可看现状；读不到时请点「刷新」。'),
       h('div', { class: 'line' }, button('结束等待', event => {
         if (event.currentTarget.isConnected) closeWait(job);
       }, { kind: 'quiet', aria: `结束等待：${OPS[op]}${op === 'block' ? ` ${shortAuthor(row)}` : ''}`, disabled: !job.observed })));
   }
+  // 原对象已不可选时仍提示上次结果，改选其他直连好友后隐藏，选回时恢复。
+  if (note?.target && chosen && (friendKey(note.target) !== friendKey(chosen) || note.target.scope !== chosen.scope)) return null;
   return note ? h('p', { class: note.kind, role: note.kind === 'error' ? 'alert' : 'status' }, note.text) : null;
 }
 
@@ -559,14 +562,15 @@ function inviting(data, info) {
   // 在途或未决时只显示提交时的对象，不随名单重排、对方入群而换人。
   const sent = pending.get(slot)?.target ?? (ui.writing === slot ? ui.choice.get(at) : null);
   const options = sent ? [sent] : invitable(data, info);
-  if (!options.length) return h('p', { class: 'hint' }, '没有可邀请的直连好友。');
   const chosen = sent ?? chosenOf(at, options);
+  const note = noteOf('invite', info.group, chosen ?? ui.choice.get(at));
+  if (!options.length) return [h('p', { class: 'hint' }, '没有可邀请的直连好友。'), note];
   // 回调先核对：仍是画它时那台、那个身份，群仍在籍、这一行没锁，返回这一刻的可邀请好友；失效（旧行）就不改选择、不写。
   const live = () => {
     const now = scope() === who && !locked('invite', info.group) && ui.data.groups.find(one => one.group === info.group && one.active);
     return now ? invitable(ui.data, now) : null;
   };
-  return h('div', { class: 'line' },
+  const controls = h('div', { class: 'line' },
     h('select', { 'aria-label': '邀请的好友', disabled: off, onchange: e => {
       const one = live()?.find(one => friendKey(one) === e.target.value);
       if (one) ui.choice.set(at, one);
@@ -588,8 +592,9 @@ function inviting(data, info) {
       if (!one) return;
       ui.choice.set(at, one);
       write('invite', info.group, 'groupInvite', { group: info.group, author: one.author, machine: one.machine, channel: one.channel, scope: one.scope },
-        { ok: '邀请已签发，正在投递给对方；对方暂时不可达时会自动补投', target: one });
+        { ok: `${inviteTarget(one)}。邀请已签发，正在投递给对方；对方暂时不可达时会自动补投`, target: one });
     }, { disabled: off || !data.certActive || !chosen }));
+  return [controls, note];
 }
 
 function leave(group) {
@@ -603,7 +608,7 @@ function detail(data, info) {
     info.active ? [h('div', { class: 'line' }, renameInput, renameNo, renameOk), noteOf('rename', info.group)] : null,
     h('h3', { class: 'sec' }, '成员', h('span', { class: 'count' }, String(info.members.length))),
     members(data, info),
-    info.active ? [h('h3', { class: 'sec' }, '邀请好友入群'), inviting(data, info), noteOf('invite', info.group)] : null,
+    info.active ? [h('h3', { class: 'sec' }, '邀请好友入群'), ...inviting(data, info)] : null,
     ui.leaving === here
       ? h('div', { class: 'confirm' }, h('span', {}, LEAVE_HINT),
         h('div', { class: 'line' },
