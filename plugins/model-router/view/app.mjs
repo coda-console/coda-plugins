@@ -91,10 +91,13 @@ function connect() {
         const changed = anchor !== next.id;
         anchor = next.id; status = result; unreachable = false;
         if (pending && next.id !== pending.node.id) noteAnchorVersion(result.version);
-        else if (pending && next.owner === pending.node.owner && !validateVersion(result.version)) {
-          // 原节点重连只能抬高下限、淘汰在途的旧核对，不能替用户结案。
+        else if (pending && next.owner === pending.node.owner && (result.version === null || !validateVersion(result.version))) {
+          // 下限只升不降。核对期间另记原节点实读的版本，null 是空策略，undefined 才是没有读到。
           if (compare(result.version, pending.floor) > 0) pending.floor = result.version;
-          if (pending.checking && compare(result.version, pending.reconnected) > 0) pending.reconnected = result.version;
+          // 一旦读到比基线更新的版本，保留最高的那次，后续回退不能让旧核对重新有效。
+          if (pending.checking && (compare(pending.reconnected, pending.base) <= 0 || compare(result.version, pending.reconnected) > 0)) {
+            pending.reconnected = result.version;
+          }
         }
         if (lastFailure) notice = `${lastFailure} 没有回应，已换到 ${next.name}`;
         lastFailure = null;
@@ -232,7 +235,7 @@ async function verify(keep) {
   if (alternate && (records.has(mine.node.id) || mine.reloadable || anchor !== target.id)) return;
   if (keep && !alternate && keep !== mine.rollback) return;
   reloads++;   // 核对正式开始：此前发出的重新加载作废，它晚到的回包不再清草稿、base、核对状态或盖掉核对的提示
-  mine.checking = true; mine.reconnected = null; drawFoot();
+  mine.checking = true; mine.reconnected = undefined; drawFoot();
   const sentAt = drops, previous = status, previousAnchor = anchor;
   let result, problem;
   try {
@@ -246,15 +249,14 @@ async function verify(keep) {
     drawFoot();
     return;
   }
-  const { version } = result;
   const list = nodes(), node = list.find(item => item.id === target.id);
   const current = node?.owner === target.owner && !(dropped.get(target.id) > sentAt);
-  const label = version ? versionText(version) : '空策略';
-  const lower = compare(version, mine.floor) < 0;
+  let { version } = result;
   const atBase = compare(version, mine.base) === 0;
   // 原节点仍是提交基线且没有回退时放回候选。若需重连，等它读完再判断本次核对回复是否过时。
   let render = drawFoot;
-  if (!keep && current && atBase && !lower) {
+  const checkBase = !keep && current && atBase && compare(version, mine.floor) >= 0;
+  if (checkBase) {
     failed.delete(target.id);
     if (!anchorNode()) {
       await refresh();
@@ -268,6 +270,10 @@ async function verify(keep) {
     render();
     return;
   }
+  // 核对回复仍为基线，重连却读到更旧的策略时，按实读的回退版本提示，不用先前回复结案。
+  if (checkBase && mine.reconnected !== undefined) version = mine.reconnected;
+  const label = version ? versionText(version) : '空策略';
+  const lower = compare(version, mine.floor) < 0;
   // 只有原节点的回答能参与旧保存的核对。其他锚点只用于确认用户选择的新基线。
   if (!alternate) {
     if (!lower) mine.floor = version;

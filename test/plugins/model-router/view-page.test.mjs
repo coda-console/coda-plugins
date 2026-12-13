@@ -1302,6 +1302,52 @@ for (const verifyFirst of [false, true]) for (const [generation, retry] of [[4, 
   assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation]), [['rec-x', 'save']]);
 });
 
+for (const [back, label] of [
+  [[2, 'owner-x'], '第 2 版'],
+  [null, '空策略'],
+  [[3, 'owner-a'], '第 3 版（编辑者 owner-a）'],
+]) test(`单节点核对第 3 版后自动重连读回${label}：保留未决，原机恢复到提交基线后再核对才解锁`, async t => {
+  const x = { ...X }, answers = { save: unknownSave }, reconnect = deferred();
+  const v = await open(t, [x], { answers: { x: answers } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  let reads = 0;
+  answers.status = () => ++reads === 1 ? statusOf(X) : reconnect.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  const locks = () => footBar(v).children.map(button => button.attrs.disabled);
+  assert.equal(reads, 2);
+  assert.deepEqual(locks(), ['', '']);
+  assert.equal(v.buttons('核对中…')[0].attrs.disabled, '');
+  assert.match(v.text(), /保存结果未知/);
+  assert.doesNotMatch(v.text(), /没有生效|已保存|版本回退/);
+  await v.type(v.labelled('组名')[0], 'during');
+  delete answers.status;
+  x.version = back;   // 目录仍是提交基线，只有原节点的 status 读到回退
+  reconnect.resolve(statusOf(x));
+  await flush();
+  const held = () => {
+    assert.ok(v.text().includes(`Mac 现在是${label}，比这次保存提交时基于的第 3 版`), v.text());
+    assert.match(v.text(), /版本回退.*结果仍未确认.*可以再核对.*有尚未保存的修改/);
+    assert.doesNotMatch(v.text(), /没有生效|已保存|保留草稿并结束等待|放弃修改并重新加载/);
+    assert.deepEqual(locks(), ['', '']);
+    assert.equal(v.buttons('核对保存结果')[0].attrs.disabled, undefined);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'during');
+    assert.equal(v.log.calls.length, 1);
+  };
+  held();
+  assert.equal(v.log.queries.length, 3);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.map(q => [q.ref.id, q.operation]), Array(4).fill(['rec-x', 'status']));
+  held();
+  x.version = X.version;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
+  assert.deepEqual(locks(), [undefined, undefined]);
+  assert.equal(v.log.calls.length, 1);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, versionOf(X), ['during']]);
+});
+
 test('普通核对期间仅目录和备用锚点有新版，不替代 Mac 的第 3 版回复', async t => {
   const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
   const v = await open(t, [x, y], { answers: { x: answers } });
