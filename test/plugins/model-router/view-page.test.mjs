@@ -3406,3 +3406,140 @@ test('核对读到第 4 版后、保留前手动重读到改名的第 5 版：�
   assert.deepEqual(v.admin.calls.slice(before).map(call => [call.method, call.owner, call.path]), [['GET', 'owner-x', '/sources']], '保留只重读原机一次');
   assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 3 } }]], '只有那一次被拒的删除');
 });
+
+// Mac 上 s1（第 1 版）、s2 在目录里，n2 只在持有机上；rig 上另有同 ID 的 s1。删除按版本条件写，前 `timeouts` 次成功的删除回 504（其实已删）；GET 按 plan 排队（见 plannedGet）。
+function sameIdMachines(timeouts = 0) {
+  const store = {
+    'owner-x': { s1: entry(1, { name: 'A 聊天' }), s2: entry(2, { name: 'B 响应' }), n2: entry(9, { id: 'n2', name: '未发布' }) },
+    'owner-y': { s1: entry(1, { owner: 'owner-y', name: 'rig 的 s1' }) },
+  }, plan = { 'owner-x': [], 'owner-y': [] };
+  let slow = timeouts;
+  const replies = {
+    'GET /sources': plannedGet(store, plan),
+    'POST /sources/delete': (body, owner) => {
+      const now = store[owner][body.target.id];
+      if (!now) return [404, { error: { message: `没有这个 Source：${body.target.id}` } }];
+      if (now.configRevision !== body.target.expectedRevision) return [409, { error: { message: '版本不符，没有删除' } }];
+      delete store[owner][body.target.id];
+      if (slow) { slow--; return [504, { error: { message: '网关超时' } }]; }
+      return { id: body.target.id, deleted: true };
+    },
+  };
+  return { store, plan, replies };
+}
+async function openSameId(t, replies) {
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [src(1, { name: 'A 聊天' }), src(2, { name: 'B 响应' })] }), Y], { admin: { replies } });
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  await v.pick(v.labelled('目标持有机')[0], 'owner-x');
+  const shelf = () => v.classes('card kept')[0]?.textContent ?? '';
+  // 「持有机上已有、目录里还没列出的来源」里某一条的按钮。
+  const shelfAct = (who, label) => { const line = v.page.all(n => n.attrs?.class === 'line' && n.textContent.includes(who), v.classes('card kept')[0])[0]; return line ? v.page.all(n => n.tag === 'button' && n.textContent === label, line)[0] : undefined; };
+  return Object.assign(v, { shelf, shelfAct });
+}
+
+test('删除 409 核对读到第 2 版后，重新读取确认原机已没有这条：再点「保留此来源」或旧回调都按已删除撤下入口、不报保留；之后重读挂起或 503 也不加回，同机别的条目与异机同 ID 不受影响，零额外写入', async t => {
+  const { store, plan, replies } = sameIdMachines();
+  const v = await openSameId(t, replies);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  store['owner-x'].s1 = entry(1, { name: 'A 重建', configRevision: 2 });
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  v.nodes[0].sources = v.nodes[0].sources.filter(item => item.id !== 's1');
+  await v.click(v.buttons('刷新')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.ok(unsettledPanel(v).includes('Mac 上「A 重建」（s1）现在是配置第 2 版'), unsettledPanel(v));
+  const stale = v.buttons('保留此来源')[0];
+  // 另一会话删掉了第 2 版：重新读取成功、确认缺项。
+  delete store['owner-x'].s1;
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(!v.shelf().includes('（s1 · Mac）'), v.shelf());
+  const before = v.admin.calls.length, gate = deferred();
+  plan['owner-x'].push(gate);
+  await v.click(v.buttons('保留此来源')[0]);
+  const check = when => {
+    assert.ok(v.text().includes('没有保留：最近一次读取 Mac 上已没有「A 重建」（s1），这次删除没有删除任何东西'), `${when}：${v.text()}`);
+    assert.ok(!v.text().includes('已结束删除'), `${when}：不报已保留`);
+    assert.ok(!v.shelf().includes('（s1 · Mac）') && !v.shelfAct('（s1 · Mac）', '测试连接') && !v.shelfAct('（s1 · Mac）', '编辑这条来源'), `${when}：不恢复测试与编辑入口：${v.shelf()}`);
+    assert.ok(!cards(v).some(card => card.textContent.includes('A 重建')), when);
+    assert.ok(v.shelfAct('未发布（n2 · Mac）', '编辑这条来源') && v.shelfAct('rig 的 s1（s1 · rig）', '编辑这条来源'), `${when}：同机别的条目与异机同 ID 保留`);
+    assert.deepEqual([v.classes('card unsettled').length, v.buttons('保留此来源').length], [0, 0], `${when}：这次删除已结束`);
+  };
+  check('重读挂起');
+  gate.resolve([503, { error: { message: '持有机暂不可用' } }]);
+  await flush();
+  assert.ok(v.text().includes('读不到 Mac 的配置：持有机暂不可用'));
+  check('重读 503');
+  await v.click(stale);
+  check('旧回调');
+  assert.deepEqual(v.admin.calls.slice(before).map(call => [call.method, call.owner, call.path]), [['GET', 'owner-x', '/sources']], '保留只重读原机一次');
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }]], '只有那一次被拒的删除');
+});
+
+test('删除超时后核对的读取挂起，之后发出的列表读取先读到同 ID 重建的第 2 版、早先的空列表再回来：不误报已没有，不撤新来源、不清编辑草稿、不解除未决保护；之后重读 503 也不变，仍可再核对并确认带第 2 版再删', async t => {
+  const { store, plan, replies } = sameIdMachines(1);
+  const v = await openSameId(t, replies);
+  // 删除前已打开 s1 的编辑表单并改了草稿。
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '旧稿');
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  assert.ok(unsettledPanel(v).includes('删除结果未知：网关超时'), unsettledPanel(v));
+  // 原机其实已删，别处随即以同 ID 重建为第 2 版，目录还没发布。
+  store['owner-x'].s1 = entry(1, { name: 'A 重建', configRevision: 2 });
+  v.nodes[0].sources = v.nodes[0].sources.filter(item => item.id !== 's1');
+  await v.click(v.buttons('刷新')[0]);
+  const before = v.admin.calls.length, early = deferred();
+  plan['owner-x'].push(early);
+  await v.click(v.buttons('核对删除结果')[0]);
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(v.shelf().includes('A 重建（s1 · Mac）'), v.shelf());
+  plan['owner-x'].push(503);   // 之后的下一次读取失败
+  early.resolve({ sources: [store['owner-x'].s2, store['owner-x'].n2] });
+  await flush();
+  const check = when => {
+    assert.ok(!v.text().includes('已没有「') && !v.text().includes('已删除「'), `${when}：不误报已删除`);
+    assert.ok(unsettledPanel(v).includes('Mac 上「A 重建」（s1，配置第 2 版）的配置仍在，删除未完成'), `${when}：${unsettledPanel(v)}`);
+    assert.equal(v.buttons('保留此来源').length, 0, `${when}：有过结果不明的删除，不给保留`);
+    assert.ok(v.shelf().includes('A 重建（s1 · Mac）') && v.shelf().includes('未发布（n2 · Mac）') && v.shelf().includes('rig 的 s1（s1 · rig）'), `${when}：${v.shelf()}`);
+    assert.equal(v.shelfAct('A 重建（s1 · Mac）', '编辑这条来源').attrs.disabled, '', `${when}：未决时编辑锁着`);
+    assert.equal(v.labelled('名称')[0]?.attrs.value, '旧稿', `${when}：草稿留着`);
+    assert.equal(v.buttons('保存')[0].attrs.disabled, '', `${when}：未决保护仍在，表单冻结`);
+  };
+  check('早先的空列表晚到');
+  await v.click(v.buttons('重新读取')[0]);
+  assert.ok(v.text().includes('读不到 Mac 的配置：持有机暂不可用'));
+  check('之后重读 503');
+  assert.ok(v.shelf().includes('A 重建（s1 · Mac）上次读取的结果，最近一次读取失败'), v.shelf());
+  // 仍按原有规则：再核对读到第 2 版，显式确认后只带第 2 版再删原机这一条。
+  await v.click(v.buttons('核对删除结果')[0]);
+  check('再核对');
+  await v.click(v.buttons('再次删除…')[0]);
+  assert.ok(unsettledPanel(v).includes('再删一次 Mac 上的「A 重建」（s1，配置第 2 版）？'), unsettledPanel(v));
+  await v.click(inPanel(v, '删除这条来源')[0]);
+  assert.ok(v.text().includes('已删除「A 重建」（Mac）'));
+  assert.equal(v.labelled('标识 id').length, 0, '确认删掉了正在编辑的那条才收表单');
+  assert.ok(!v.shelf().includes('（s1 · Mac）') && v.shelf().includes('未发布（n2 · Mac）') && v.shelf().includes('rig 的 s1（s1 · rig）'), v.shelf());
+  assert.ok(v.admin.calls.slice(before).every(call => call.owner === 'owner-x'), '核对、读取与再删只发原持有机');
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]),
+    [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }], ['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 2 } }]], '只有首次删除与确认后的再删');
+});
+
+test('删除 409 后核对读到目标仍在、同一次读取还带回新增的未发布来源：总览入口与管理区计数按这次读取一起更新，不另发读取或写入，草稿与未决保护留着', async t => {
+  const { store, replies } = sameIdMachines();
+  const v = await openSameId(t, replies);
+  await v.click(inCard(v, cardOf(v, 'B 响应'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], 'B 草稿');
+  assert.ok(v.text().includes('Mac 上有 3 条来源配置，其中 1 条目录里还没列出'));
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  store['owner-x'].s1 = entry(1, { name: 'A 重建', configRevision: 2 });
+  store['owner-x'].n3 = entry(3, { id: 'n3', name: '新增未发布' });
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  const before = v.admin.calls.length;
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.ok(unsettledPanel(v).includes('Mac 上「A 重建」（s1）现在是配置第 2 版'), unsettledPanel(v));
+  assert.ok(v.shelfAct('新增未发布（n3 · Mac）', '编辑这条来源') && v.shelfAct('未发布（n2 · Mac）', '编辑这条来源') && !v.shelf().includes('（s1 · Mac）'), v.shelf());
+  assert.ok(v.text().includes('Mac 上有 4 条来源配置，其中 2 条目录里还没列出'), '管理区与总览按同一次读取');
+  assert.deepEqual(v.admin.calls.slice(before).map(call => [call.method, call.owner, call.path]), [['GET', 'owner-x', '/sources']], '只有核对那一次读取');
+  assert.equal(v.labelled('名称')[0].attrs.value, 'B 草稿', '别的来源的草稿留着');
+  assert.equal(inCard(v, cardOf(v, 'A 聊天'), '编辑')[0].attrs.disabled, '', '未决删除的这一条仍不能编辑');
+  assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }]], '只有那一次被拒的删除');
+});
