@@ -5773,6 +5773,108 @@ for (const restored of [false, true]) {
   });
 }
 
+for (const { name, openFirst, failed, lookup, multi, person } of [
+  { name: 'retry before reopen, missing grant' },
+  { name: 'retry after reopen, failed read', openFirst: true, failed: true },
+  { name: 'lookup after the retry window', lookup: true },
+  { name: 'expired B while A stays certified', multi: true },
+  { name: 'A keeps the snapshot lock when the row moves to B', multi: true, person: true },
+]) {
+  test(`personal revoke before first list: ${name}`, async t => {
+    const timers = stubTimers(t), list = deferred(), recovery = deferred();
+    const grant = execOut('g1', { target: { ...TARGETS[0], kind: GRANT_KIND, owner: 'c' } });
+    const answers = [deferred().promise, recovery.promise];
+    let table = { grants: [grant] };
+    const { page, log } = await open(t, { machines: [A, B, C], share: {
+      'grants.list': byMachine({ b: () => table, default: { grants: [] } }),
+      'grants.revoke': () => answers.shift(), 'grants.lookup': () => recovery.promise,
+    } });
+    if (multi) feed(log, 'a', { friends: [PERSON('n2')] });
+    feed(log, 'b', { friends: [PERSON('n1'), OTHER_PERSON] });
+    await flush();
+    const tile = key => tiles(page).find(n => n.attrs['data-focus-id'] === `friend:${key}`);
+    const [detail, invite] = scrims(page), close = headCloseOf(page, detail);
+    const row = () => listRows(page, detail).find(one => one.textContent.includes('经 B 授出 C'));
+    tile(`person:${FRIEND}`).fire('click');
+    await flush();
+    kebabOf(page, row()).fire('click');
+    menuItem(page, detail, '撤销').fire('click');
+    await flush();
+    const requestId = sentOf(log, 'grants.revoke')[0].msg.requestId;
+    const checkRequests = recovering => {
+      assert.deepEqual(sentOf(log, 'grants.revoke').map(({ machine, msg }) => [machine, msg.grant, msg.requestId]),
+        Array(recovering && !lookup ? 2 : 1).fill(['b', 'g1', requestId]));
+      assert.deepEqual(sentOf(log, 'grants.lookup').map(s => [s.machine, s.msg.requestId]), recovering && lookup ? [['b', requestId]] : []);
+      assert.deepEqual(log.calls, []);
+    };
+    assert.ok(requestId && close.disabled);
+    checkRequests(false);
+    timers.fire(10_000);
+    await flush();
+    assert.equal(badgeOf(page, row()), '撤销待确认');
+    assert.equal(close.disabled, false);
+    close.fire('click');
+    assert.ok(detail.hidden);
+    table = list.promise;
+    feed(log, 'b', { friends: [{ ...PERSON('n1'), bound: false }, OTHER_PERSON] });
+    await flush();
+    const reopen = () => tile(person ? `person:${FRIEND}` : `b:a:${FRIEND}`).fire('click');
+    if (openFirst) {
+      reopen();
+      await flush();
+      assert.ok(!detail.hidden && !close.disabled && !row());
+      checkRequests(false);
+    }
+    if (lookup) {
+      const now = Date.now();
+      t.mock.method(Date, 'now', () => now + 24 * 60 * 60 * 1000);
+    }
+    timers.fire(3000);
+    await flush();
+    checkRequests(true);
+    if (!openFirst) reopen();
+    assert.ok(detail.textContent.includes(person ? '个人好友 · 全空间 1/1 台可达' : '待互认 · 在 B'));
+    assert.equal(close.disabled, true, 'before the first grant list reply');
+    await flush();
+    assert.ok(document.activeElement === detail.children[0]);
+    if (person) assert.equal(badgeOf(page, row()), '撤销待确认');
+    else assert.equal(row(), undefined);
+    const checkHeld = () => {
+      checkRequests(true);
+      assert.equal(sentOf(log, 'grants.list').filter(s => s.machine === 'b').length, 2);
+      assert.ok(close.disabled && detail.textContent.includes(FRIEND));
+      close.fire('click');
+      detail.fire('click');
+      page.dispatch('keydown', { key: 'Escape' });
+      tile(`person:${OTHER}`).fire('click');
+      addButtons(page)[0].fire('click');
+      assert.deepEqual(scrims(page).filter(n => !n.hidden), [detail]);
+      assert.ok(detail.textContent.includes(FRIEND) && close.disabled);
+    };
+    checkHeld();
+    log.handlers.find(([type]) => type === 'context')[1]({ args: { add: true } });
+    assert.ok(!detail.hidden && invite.hidden);
+    if (failed) list.reject(new Error('授权表暂不可读'));
+    else if (person) list.resolve({ grants: [grant] });
+    else list.resolve({ grants: multi ? [execOut('g2')] : [] });
+    await flush();
+    assert.equal(detail.textContent.includes('授权表暂不可读'), Boolean(failed));
+    assert.equal(row(), undefined, 'no old grant in this group after the reply');
+    if (multi && !person) assert.equal(badgeOf(page, listRows(page, detail)[0]), '可用', 'another grant from B');
+    checkHeld();
+    if (failed) {
+      feed(log, 'b', { friends: [OTHER_PERSON] });
+      await flush();
+      assert.ok(!detail.hidden && close.disabled, 'directory loss cannot close the held detail');
+      recovery.reject(refusedWith('forbidden', '签发机拒绝'));
+    } else recovery.resolve(lookup ? { status: 'not-found' } : { ...grant, revokedAt: 5 });
+    await flush();
+    assert.ok(!close.disabled && detail.hidden && !invite.hidden);
+    assert.equal(timers.has(3000), false);
+    checkRequests(true);
+  });
+}
+
 async function startRevokeRetry(t, { keepOpen = false } = {}) {
   const timers = stubTimers(t), retry = deferred();
   let grant = execOut('g1');
@@ -5802,6 +5904,27 @@ async function startRevokeRetry(t, { keepOpen = false } = {}) {
   checkWrites();
   return { page, log, detail, close, tile, row, retry, requestId, checkWrites };
 }
+
+test('personal revoke before first list: same node with a different author or without the issuer directory stays unlocked', async t => {
+  const { page, log, detail, close, tile, retry, checkWrites } = await startRevokeRetry(t);
+  feed(log, 'a', { friends: [{ ...OTHER_PERSON, node: 'n1' }] });
+  await flush();
+  tile(OTHER).fire('click');
+  assert.ok(!detail.hidden && detail.textContent.includes(OTHER) && !close.disabled);
+  close.fire('click');
+  assert.ok(detail.hidden);
+  log.watches[0].cb({ type: 'DELETED', entry: entry.entry });
+  feed(log, 'b', { friends: [{ ...PERSON('n1'), bound: false }] });
+  await flush();
+  tiles(page).find(n => n.attrs['data-focus-id'] === `friend:b:a:${FRIEND}`).fire('click');
+  assert.ok(!detail.hidden && detail.textContent.includes('待互认 · 在 B') && !close.disabled);
+  await flush();
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.ok(detail.hidden);
+  checkWrites();
+  retry.resolve();
+  await flush();
+});
 
 for (const result of ['已撤销', '结果无法确认']) {
   test(`revoke retry: reopen the same friend, hold until ${result}, then stop polling on close and check session access on the holder`, async t => {

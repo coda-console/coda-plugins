@@ -23,7 +23,7 @@ import { accordName, loadAccordName } from './accord-name.mjs';
 import { ACCESS } from './directory-form.mjs';
 import { byFocusId, fill, focusable, h, identiconSvg, keepFocus, qrSvg, svg } from './dom.mjs';
 import { createPacketForm, daysLeft, usd } from './packet-form.mjs';
-import { UNSYNCED_SCOPE, projectResources, trackNotices } from './resource-model.mjs';
+import { UNSYNCED_SCOPE, execGrantFriend, projectResources, trackNotices } from './resource-model.mjs';
 import * as sessions from './session-adapter.mjs';
 import { TYPE_TEXT, createShareForm, createWrites, holderLabel, writeNote } from './share-form.mjs';
 
@@ -1028,7 +1028,9 @@ function drawResources(d, f) {
     // 个人授权随认证变化换组时，按当前行的签发机、授权号和作者认回提交时的撤销。
     const belongs = [mine, ...legacy].some(group => group.key === row.friendKey
       || (row.type === 'exec' && group.out.exec.some(one => rowWriteKey(f.key, one) === writeKey)));
-    if (belongs) d.revokes.add(row);
+    // 首次列表尚未读到原行时，只用提交快照和签发机当前目录认归属，不补授权行。
+    const issuer = row.type === 'exec' && memberById(row.revokeTargetMachine);
+    if (belongs || (issuer?.loaded && execGrantFriend(issuer, row.raw, friends) === f)) d.revokes.add(row);
   }
   const count = (group, dir) => (group ? TYPES.reduce((n, type) => n + group[dir][type].length, 0) : 0);
   const total = dir => count(mine, dir) + legacy.reduce((n, g) => n + count(g, dir), 0);
