@@ -25,15 +25,18 @@ node test/plugins/browser/web-round.mjs check ./trial/round.json /path/to/saved/
 
 ## 自检和证据范围
 
-对照客户端 [普通页面](https://github.com/coda-console/coda-client/blob/6b91aae0740d5371b50e85d3fb7108fd0219d251/Tests/Browser/actions.html)、[可见性与跨页条件](https://github.com/coda-console/coda-client/blob/6b91aae0740d5371b50e85d3fb7108fd0219d251/Tests/Browser/README.md#L69-L72) 和 [异步点击用例](https://github.com/coda-console/coda-client/blob/f644718b060af6358352ae80e4697c3acc327d6f/Tests/CodaMobileTests/BrowserActionChecks.swift#L238-L297)。按钮和表格在同一 `figure`，更新时保留原 `tbody` 和筛选 `dd`，让客户端核实同一区域的变化。
+对照客户端 [普通页面](https://github.com/coda-console/coda-client/blob/6b91aae0740d5371b50e85d3fb7108fd0219d251/Tests/Browser/actions.html)、[可见性与跨页条件](https://github.com/coda-console/coda-client/blob/6b91aae0740d5371b50e85d3fb7108fd0219d251/Tests/Browser/README.md#L69-L72) 和 [异步点击用例](https://github.com/coda-console/coda-client/blob/e3de971337434dd859e95fb85f524ae5f4a6c68f/Tests/CodaMobileTests/BrowserActionChecks.swift#L296-L340)。按钮和表格在同一 `figure`，更新时保留原 `tbody` 和筛选 `dd`，让客户端核实同一区域的变化。
 
-默认 `node --test test/plugins/browser/web-round.test.mjs` 检查首页结构、静态切片和实际文件核对的正反例，跳过 WebKit。运行下列专项需本地客户端仓含上述 `f644718b` 对象。已有匹配的 Playwright WebKit 时可省去浏览器安装。
+默认 `node --test test/plugins/browser/web-round.test.mjs` 检查首页结构、静态切片和实际文件核对的正反例，跳过 WebKit。设置 `WEB_ROUND_CLIENT` 后才运行专项。它只指定客户端仓路径，测试始终从下列固定提交读取脚本。可在临时目录中从需求分支取得干净检出。已有匹配的 Playwright WebKit 时可省去浏览器安装。
 
 ```sh
 deps=$(mktemp -d)
+git clone --single-branch --branch req/7d90acdb-8f7b-466b-8c24-a70805cc0dce \
+  https://github.com/coda-console/coda-client.git "$deps/coda-client"
+git -C "$deps/coda-client" checkout --detach e3de971337434dd859e95fb85f524ae5f4a6c68f
 npm install --prefix "$deps" --ignore-scripts playwright-core@1.49.1
 "$deps/node_modules/.bin/playwright-core" install webkit
-NODE_PATH="$deps/node_modules" WEB_ROUND_CLIENT=/path/to/coda-client \
+NODE_PATH="$deps/node_modules" WEB_ROUND_CLIENT="$deps/coda-client" \
   node --test test/plugins/browser/web-round.test.mjs
 ```
 

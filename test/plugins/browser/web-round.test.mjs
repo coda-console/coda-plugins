@@ -106,7 +106,7 @@ const client = process.env.WEB_ROUND_CLIENT;
 test('WebKit 同文档筛选和翻页，客户端重取可见来源与每一格', { skip: !client }, async t => {
   const { webkit } = createRequire(import.meta.url)('playwright-core');
   const actions = execFileSync('git', ['-C', client, 'show',
-    'f644718b060af6358352ae80e4697c3acc327d6f:Sources/CodaUI/Resources/BrowserActions.js'], { encoding: 'utf8' });
+    'e3de971337434dd859e95fb85f524ae5f4a6c68f:Sources/CodaUI/Resources/BrowserActions.js'], { encoding: 'utf8' });
   const browser = await webkit.launch();
   t.after(() => browser.close());
   const site = 'https://catalog.invalid';
