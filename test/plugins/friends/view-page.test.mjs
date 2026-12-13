@@ -669,6 +669,81 @@ test('the paste button reads the clipboard in the tap and recognizes it; the sca
   assert.ok(hasNoSecret(page, log, form));
 });
 
+for (const [source, button] of [['scanCode', 'scanButton'], ['paste', 'pasteButton']]) {
+  for (const change of ['reopen empty', 'reopen A', 'reopen B', 'type', 'clear', 'switch tabs']) {
+    for (const outcome of ['success', 'failure', 'cancel']) {
+      test(`invite read: ignore late ${source} ${outcome} after ${change}`, async t => {
+        const old = deferred();
+        const { page, log, invite, form } = await openAccept(t, { machines: [A, B], [source]: () => old.promise });
+        const target = change === 'reopen B' ? B : A;
+        const code = inviteCode({ author: OTHER, peerNode: 'new-peer', bindingToken: 'new-token' });
+        form[button].fire('click');
+        await flush();
+        if (change.startsWith('reopen')) {
+          buttonIn(page, invite, '取消').fire('click');
+          assert.equal(invite.hidden, true);
+          addButtons(page)[target === B ? 1 : 0].fire('click');
+          buttonIn(page, invite, '接受邀请').fire('click');
+        }
+        if (change === 'switch tabs') {
+          buttonIn(page, invite, '邀请对方').fire('click');
+          buttonIn(page, invite, '接受邀请').fire('click');
+        } else if (change !== 'reopen empty') {
+          pasteInvite(form, code);
+          assert.ok(form.card.textContent.includes(identityTitle(OTHER)));
+          if (change === 'clear') form.again.fire('click');
+        }
+        if (outcome === 'success') old.resolve(inviteCode());
+        else old.reject(bridgeError(outcome === 'cancel' ? 'canceled' : 'permission', '旧读取'));
+        await flush();
+        assert.equal(invite.hidden, false);
+        assert.ok(invite.textContent.includes(`添加好友 · ${target.name}`));
+        assert.ok(!invite.textContent.includes('读取失败'));
+        if (['reopen empty', 'clear', 'switch tabs'].includes(change)) {
+          assert.ok(form.paste.value === '' && !form.paste.hidden && !form.paste.disabled);
+          assert.ok(form.card.hidden && form.submit.hidden);
+          pasteInvite(form, code);
+        }
+        assert.ok(form.paste.value === code);
+        assert.ok(!form.card.hidden && form.card.textContent.includes(identityTitle(OTHER)));
+        assert.ok(!form.submit.hidden && !form.submit.disabled);
+        assert.equal(log.calls.length, 0);
+        form.submit.fire('click');
+        await flush();
+        assert.deepEqual(log.calls.map(c => [c.op, c.machine, c.input.peerNode]), [['accept', target.id, 'new-peer'], ['handshake', target.id, 'new-peer']]);
+        assert.ok(log.calls[0].input.bindingToken === 'new-token');
+      });
+    }
+  }
+
+  test(`invite read: only the latest ${source} can report failure or fill the form, cancellation is silent`, async t => {
+    let gate;
+    const { log, invite, form } = await openAccept(t, { [source]: () => gate.promise });
+    const start = async () => {
+      gate = deferred();
+      form[button].fire('click');
+      await flush();
+      return gate;
+    };
+    const canceled = await start();
+    canceled.reject(bridgeError('canceled', '已取消'));
+    await flush();
+    assert.ok(form.card.hidden && !invite.textContent.includes('读取失败'));
+    const old = await start(), current = await start();
+    current.reject(bridgeError('permission', '无法读取'));
+    await flush();
+    old.resolve(inviteCode({ author: OTHER }));
+    await flush();
+    assert.ok(form.card.hidden && invite.textContent.includes('读取失败：无法读取'));
+    const retry = await start();
+    retry.resolve(inviteCode());
+    await flush();
+    assert.ok(!form.card.hidden && form.card.textContent.includes(identityTitle(FRIEND)));
+    assert.ok(!invite.textContent.includes('读取失败'));
+    assert.equal(log.calls.length, 0);
+  });
+}
+
 test('re-handshake from the friend detail only calls handshake with the node: no accept, no token, no invite asked for again', async t => {
   const { page, log, form } = await openAccept(t);
   pasteInvite(form, inviteCode());

@@ -286,6 +286,7 @@ const tabButtons = TABS.map(([id, label]) => h('button', { type: 'button', role:
 const panes = { invite: h('section', { class: 'pane' }), accept: h('section', { class: 'pane' }) };
 function showTab(id) {
   if (acceptBusy()) return;
+  if (invite.tab === 'accept' && id !== 'accept') accept.readToken++;
   invite.tab = id;
   TABS.forEach(([name], i) => {
     tabButtons[i].className = name === id ? 'on' : '';
@@ -362,6 +363,7 @@ function resetGenerated() {
 function resetInvite() {
   resetGenerated();
   if (accept.state === 'busy') return;
+  accept.readToken++;
   accept.input.value = '';
   Object.assign(accept, { state: 'empty', parsed: null, card: null });
   drawAccept();
@@ -369,7 +371,7 @@ function resetInvite() {
 
 // 「接受邀请」：粘贴或扫码得到邀请码，识别后只给人看「谁邀请你、还有多久过期」，点「接受」才发请求。
 // state：empty 等邀请码，found 已识别，busy 正在接受，done 接受完成（互认没成时 card.kind 是 error）。
-const accept = { state: 'empty', parsed: null, card: null };
+const accept = { state: 'empty', parsed: null, card: null, readToken: 0 };
 accept.input = h('textarea', { placeholder: '粘贴对方发来的邀请码', autocomplete: 'off', spellcheck: 'false', oninput: parsePaste });
 const pickButtons = [h('button', { class: 'btn quiet', type: 'button', onclick: () => readCode(() => coda.paste()) }, '粘贴'),
   typeof coda.scanCode === 'function' ? h('button', { class: 'btn quiet', type: 'button', onclick: () => readCode(() => coda.scanCode()) }, '扫码') : null].filter(Boolean);
@@ -397,16 +399,18 @@ function drawAccept() {
     : h('div', { class: 'secondary' }, `邀请你成为好友${card.expires ? ` · 还有 ${left(card.expires - Date.now())}过期` : ''}`);
   fill(accept.cardBox, personView(card.inviter, card.inviter ? inviterTitle(card.inviter) : '对方', line));
 }
-// 读到的文字放进输入框并识别；在扫码页取消不算错误；接受进行中或弹层已关时回来的结果直接丢掉。
+// 只认最后一次读取。关弹层、换电脑、离开接受页或改动输入都会让在途读取失效。
 async function readCode(read) {
+  const mine = ++accept.readToken;
   const got = await Promise.resolve().then(read).then(text => ({ text }), error => ({ error }));
-  if (accept.state === 'busy' || topDialog() !== invite.dialog) return;
+  if (mine !== accept.readToken || accept.state === 'busy' || topDialog() !== invite.dialog) return;
   if (got.error) { if (got.error?.code === 'canceled') return; return say(invite.message, `读取失败：${got.error?.message ?? got.error}`, 'error'); }
   const { text } = got;
   accept.input.value = typeof text === 'string' ? text : text?.text ?? '';
   parsePaste();
 }
 function parsePaste() {
+  accept.readToken++;
   Object.assign(accept, { state: 'empty', parsed: null, card: null });
   const text = accept.input.value;
   say(invite.message, '');
