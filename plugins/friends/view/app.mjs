@@ -1490,13 +1490,16 @@ const writes = createWrites({ ask, members, onChange: entry => {
 } });
 const dialogs = { make: makeDialog, show: showDialog, close: closeDialog, sync: syncDialogs, canShow };
 const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: () => friends, titleOf: friendTitle, outRows: outRowsOf,
-  grantTable: id => grantTables.get(id), ensureGrantTables, onClose: () => { shareSeq++; if (state.detail && !detailFriend()) queueMicrotask(draw); } });
+  grantTable: id => grantTables.get(id), ensureGrantTables, onClose: succeeded => {
+    if (!succeeded) shareSeq++;
+    if (state.detail && !detailFriend()) queueMicrotask(draw);
+  } });
 const packetForm = createPacketForm({ ask, writes, dialogs, coda, multi, formatTime, shareRow, closeMenu: () => { state.menu = null; }, draw: () => draw() });
 const openPackets = (m, trigger) => packetForm.open(m, trigger);
 
 // 从会话入口带 args.sessionShare 打开：按会话目标上写明的持有机预填会话资源（session-adapter 的 locate，不默认取第一台；持有机可以没装好友插件），授予对象由人选。
 // 写明的持有机不在这一页的成员里（单网关页面），locate 经空间目录核对过就补进成员，之后选择器、核对、授出、列出与撤销都直接对它。
-// 定位可能要查目录、晚到：每个入口一个递增代次，新入口到了或表单关了都推进它；晚到的旧定位结果代次已过期就整个丢掉，不补成员、不重开表单。
+// 新入口到达或取消表单时推进代次，丢掉迟到的旧定位；写成功自动收起时保留仍在定位的入口。
 // 入口到时与定位回来时都核验：开着的弹层本次打开以来有过写在途（授予、接受邀请、发红包、领红包、移除……，含定位期间从开始到结案的整段写）就不预填，
 // 入口留着；那层还开着（在途、被拒回到原草稿、结果待确认、接受或领取的结果）就等人关了它再预填，只预填一次。
 let pendingShare = null, shareSeq = 0;
@@ -1504,12 +1507,13 @@ const holdShare = () => layers.some(wrote);
 function requestSessionShare(args) {
   const target = args?.sessionShare;
   if (!target?.id || !target.kind) return;
+  shareSeq++;
   pendingShare = target;
   flushShare();
 }
 async function flushShare() {
   if (!pendingShare || !firstRead || holdShare()) return;
-  const share = pendingShare, seq = ++shareSeq;
+  const share = pendingShare, seq = shareSeq;
   pendingShare = null;
   const { member, target } = await sessions.locate(members, share, coda).catch(() => ({ member: null }));
   if (seq !== shareSeq) return;

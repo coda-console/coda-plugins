@@ -4139,6 +4139,54 @@ test('the friend detail is left by 关闭; a removal confirm has 取消 on the l
 });
 
 // ---- 定向复现：定位晚到、记录先于回执消失、资源行撤销在途 ----
+for (const newer of [false, true]) {
+  test(`a manual grant succeeds before the session lookup returns: ${newer ? 'a newer entry wins over the late lookup' : 'the located entry opens once after success'}`, async t => {
+    const slow = deferred(), gate = deferred();
+    const directory = { 'coda/machine@1': [{ id: 'a', spec: { name: '书房 A' }, status: {} }] };
+    const { page, log } = await open(t, { machines: [B], directory, share: { 'grants.targets': () => TARGETS, 'grants.grant': () => gate.promise } });
+    const status = { friends: [PERSON('n2')] };
+    feed(log, 'b', status);
+    await flush();
+    tiles(page)[0].fire('click');
+    await flush();
+    buttonIn(page, scrims(page)[0], '授予…').fire('click');
+    await flush();
+    const form = formOf(page), [, onContext] = log.handlers.find(([type]) => type === 'context');
+    pickIn(page, form, '车库的 Linux').fire('click');
+    const kind = 'coda/thread@1', reads = log.lists.filter(k => k === kind).length;
+    directory[kind] = slow.promise;
+    onContext({ args: { sessionShare: { kind, id: 'ta', title: 'A 上的会话', owner: 'a' } } });
+    await flush();
+    assert.equal(log.lists.filter(k => k === kind).length, reads + 1, 'lookup started before submission');
+    buttonIn(page, footOf(page, form), '授予').fire('click');
+    await flush();
+    assert.equal(sentOf(log, 'grants.grant').length, 1);
+    if (newer) {
+      onContext({ args: { sessionShare: { kind, id: 'tb', title: 'B 上的会话', memberId: 'b' } } });
+      await flush();
+    }
+    assert.ok(buttonIn(page, footOf(page, form), '正在提交…') && form.textContent.includes('车库的 Linux'));
+    gate.resolve({ grant: 'g9' });
+    await flush();
+    if (newer) assert.ok(!form.hidden && form.textContent.includes('B 上的会话'));
+    else assert.equal(form.hidden, true, 'success closed the manual form before the lookup returned');
+    slow.resolve([{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }]);
+    await flush();
+    assert.equal(form.hidden, false, 'the latest session entry is shown');
+    const foot = footOf(page, form);
+    assert.ok(foot.textContent.includes(newer ? 'B 上的会话' : 'A 上的会话'), foot.textContent);
+    assert.ok(form.textContent.includes(newer ? '持有机 B' : '持有机 书房 A'), form.textContent);
+    assert.equal(buttonIn(page, foot, '授权只读').disabled, true);
+    buttonIn(page, foot, '取消').fire('click');
+    await flush();
+    feed(log, 'b', status);
+    await flush();
+    assert.equal(form.hidden, true, 'redrawing does not reopen the entry');
+    assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.msg.target.id), ['rx-3']);
+    assert.deepEqual(log.calls, [], 'no session grant was submitted');
+  });
+}
+
 test('a session entry whose directory lookup comes back while the grant form is submitting does not replace it: the in-flight draft stays, a refusal returns to that draft, and the entry opens only after the form is closed', async t => {
   const slow = deferred(), gate = deferred();
   const lists = [slow.promise];

@@ -202,12 +202,13 @@ const utc = ms => new Date(ms).toISOString();
  * `titleOf(friend)`、`outRows(friend)`（这位好友此刻投影出的授出行；TA 的详情没开着时为 null）、`onDone(entry)`（写落到终态后，页面据此重读）、
  * `grantTable(memberId)`（页面与详情共用的那台远程执行授权表健康：`{ state: 'loading' | 'healthy' | 'corrupt' | 'unreadable' }`，没读过是 undefined）、
  * `ensureGrantTables(memberIds, { recheck })`（给还没读过的补读一次 grants.list，`recheck` 时已结案的也重读核验；在读的不重发，读回来页面会重画）、
- * `onClose()`（表单关了：页面据此作废还在定位的会话入口）。
+ * `onClose(succeeded)`（表单关闭时告知页面是否因写成功自动收起）。
  */
 export function createShareForm(env) {
   const { ask, coda, members, writes, dialogs } = env;
   // 提交在途（首发，或结果不明的这笔正在后台重试、查回）：标题栏关闭、遮罩、Escape、底栏取消与别的弹层顶替都不收这张表单。
-  const dialog = dialogs.make({ title: '授予', close: '关闭', foot: true, busy: () => Boolean(f && (f.busy || f.entry?.busy)), onClose: () => { f = null; env.onClose(); } });
+  const dialog = dialogs.make({ title: '授予', close: '关闭', foot: true, busy: () => Boolean(f && (f.busy || f.entry?.busy)),
+    onClose: () => { const succeeded = f.succeeded; f = null; env.onClose(succeeded); } });
   let f = null;
   const memberById = id => members.find(m => m.id === id);
   const nameOf = id => memberById(id)?.name ?? (id ? String(id).slice(0, 8) : '本机');
@@ -248,7 +249,7 @@ export function createShareForm(env) {
     if (!dialogs.canShow(dialog, true)) return null;
     f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
       dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, problems: [] }, catalogGen: 0, problem: null, notice,
-      entry: null, busy: false, held: null };
+      entry: null, busy: false, succeeded: false, held: null };
     dialog.heading.textContent = mode === 'restrict' ? '修改范围' : mode === 'rename' ? '修改展示名' : '授予';
     f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec'], onPick: item => { f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
     if (type) f.picker.setType(type);
@@ -529,7 +530,7 @@ export function createShareForm(env) {
   // 写有了结果：成功关表单；明确拒绝写出原因、留着表单可改；结果不明的留着这笔写的状态与「查回」。
   function settle(entry) {
     const { state } = entry.pending;
-    if (state === 'done') { close(); return; }
+    if (state === 'done') { f.succeeded = true; close(); return; }
     if (state === 'failed') { f.problem = problemOf(f.exec.dirs, entry.error ?? new Error(entry.pending.error)); f.entry = null; }
     else f.entry = entry;
     drawWho(); drawResource(); drawConfig();
