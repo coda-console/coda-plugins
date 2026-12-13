@@ -64,7 +64,7 @@ addEventListener('message', event => {
   const { type, rid, ok, value, error, effects, code } = event.data ?? {};
   const wait = type === 'reply' ? replies.get(rid) : null;
   if (!wait || (event.machine?.id && event.machine.id !== wait.machine)) return;
-  if (ok) wait.resolve(value); else wait.reject(Object.assign(new Error(error), { effects, code }));
+  if (ok) wait.resolve(value); else wait.reject(Object.assign(new Error(error), { effects, code, failedReply: ok === false }));
 });
 
 // ---- 读与写 ----
@@ -152,12 +152,16 @@ function finish(job, error) {
     job.done('rejected');
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
-    if (ownsNotice && job.op === 'respond') ui.notice = { slot: job.slot, kind: 'error', text: error.timeout ? TIMEOUT : job.note };
+    if (job.op === 'respond') {
+      job.failedReply = error.failedReply;
+      if (ownsNotice) ui.notice = { slot: job.slot, kind: 'error', text: error.timeout ? TIMEOUT : job.note };
+    }
     pending.set(job.slot, job);
   }
 }
 // 未决时的现状：只描述快照里看到的，不认领同名新群、已不在籍等为这次的结果。
 const OBSERVE = {
+  respond: () => '当前有该群的待处理邀请，无法确认是否为原邀请，也无法确认上次操作的结果。',
   create: (job, data) => {
     const count = data.groups.filter(info => info.title === job.input.title).length;
     return count ? `列表里现有 ${count} 个名为「${job.input.title}」的群，看不出是不是这次建的。` : `列表里现在没有名为「${job.input.title}」的群。`;
@@ -190,14 +194,15 @@ function observe(machine, data) {
     if (job.machine !== machine) continue;
     const mine = !!data && data.root === job.root;
     // 快照按群折叠邀请。原待办消失后不再接收这笔回执，只显示现状，不认领这次操作的结果。
-    if (job.op === 'respond') {
-      if (!mine || listed.has(job.row)) continue;
+    if (job.op === 'respond' && mine && !listed.has(job.row)) {
       pending.delete(job.slot);
       replies.delete(job.rid);
       if (ui.notice?.slot === job.slot) ui.notice = { kind: 'ok', invite: job.row };
       any = true;
       continue;
     }
+    // 同群待办仍在时，只有匹配的失败回执之后另起的读才能提供结束依据。
+    if (job.op === 'respond' && !job.failedReply) continue;
     job.observed = mine ? OBSERVE[job.op](job, data) : null;
     job.seen = mine && job.op === 'rename' ? data.groups.find(one => one.group === job.row)?.title : undefined;
     any = true;
@@ -206,10 +211,12 @@ function observe(machine, data) {
 }
 // 人工核对后结束等待：零写入，丢掉这次请求的晚到回复，草稿留着（改名稿失焦不再自动重交）。
 function closeWait(job) {
-  if (pending.get(job.slot) !== job || !job.observed) return;
+  if (job.who !== scope() || pending.get(job.slot) !== job || !job.observed) return;
   pending.delete(job.slot);
   replies.delete(job.rid);
-  ui.notes.set(job.slot, { kind: 'error', text: CLOSED });
+  if (job.op === 'respond' && ui.notice?.slot === job.slot) ui.notice = null;
+  const text = job.op === 'respond' ? '已结束等待（没有写任何东西），上次操作的结果仍无法确认。请核对当前邀请后再决定是否处理。' : CLOSED;
+  ui.notes.set(job.slot, { kind: 'error', text });
   job.done('closed', job.seen);
   draw();
 }
@@ -418,11 +425,11 @@ const friendOf = one => `${one.name || shortAuthor(one.author)} · 机器 …${t
 const when = ms => (Number.isFinite(ms) ? new Date(ms).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 const button = (label, onclick, { kind = '', disabled = false, aria } = {}) =>
   h('button', { class: `btn small ${kind}`.trim(), type: 'button', disabled, 'aria-label': aria, onclick }, label);
-const OPS = { create: '新建群聊', rename: '改群名', invite: '邀请入群', block: '按公钥拉黑', leave: '退群' };
+const OPS = { respond: '处理群邀请', create: '新建群聊', rename: '改群名', invite: '邀请入群', block: '按公钥拉黑', leave: '退群' };
 // 这一项在原处的说明：未决时是待确认、现状与「结束等待」（有同机同身份的新现状才可点），否则是上次的结果或错误。
 function noteOf(op, row) {
   const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
-  if (op === 'respond' && (job || ui.writing === slot)) {
+  if (op === 'respond' && !job?.observed && (job || ui.writing === slot)) {
     return h('p', { class: 'warn', role: 'status' }, job ? `${job.note} 请刷新核对。` : '正在处理邀请，结果待确认。');
   }
   if (job) {

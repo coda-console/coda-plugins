@@ -29,7 +29,7 @@ const snapshot = (extra = {}) => ({
 });
 
 // 严格多机的 window.coda：postMessage 必须指明 machine；`answer[type]` 给每台的回复（抛错是失败，带 effects 就原样转给页面，
-// 没带当作宿主标了 effects: 'none' 的明确拒绝；永不返回是没有回应，过了页面的等待时限才返回是晚到的回复）。
+// 没带就省略；永不返回是没有回应，过了页面的等待时限才返回是晚到的回复）。
 async function open(t, { machines = [A], machine = machines[0], answer = {}, data = snapshot(), seal } = {}) {
   const log = { sent: [] };
   const holder = {};
@@ -43,7 +43,7 @@ async function open(t, { machines = [A], machine = machines[0], answer = {}, dat
       const handler = handlers[msg.type];
       setImmediate(async () => {
         let reply;
-        try { reply = { ok: true, value: await handler(msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, effects: 'effects' in e ? e.effects : 'none' }; }
+        try { reply = { ok: true, value: await handler(msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, ...('effects' in e ? { effects: e.effects } : {}) }; }
         holder.page.reply({ type: 'reply', rid: msg.rid, ...reply }, { id: options.machine });
       });
     },
@@ -173,7 +173,7 @@ test('没绑个人身份：提示去创建，没有群也没有邀请', async t 
 });
 
 test('写失败：把宿主给的原因写出来，按钮恢复可点', async t => {
-  const { page } = await open(t, { answer: { groupCreate: () => { throw new Error('本机签名证书已过期'); } } });
+  const { page } = await open(t, { answer: { groupCreate: () => { throw Object.assign(new Error('本机签名证书已过期'), { effects: 'none' }); } } });
   inputOf(page, '群名').value = '甲';
   await click(page, '新建群聊');
   assert.ok(page.text().includes('本机签名证书已过期'));
@@ -188,7 +188,7 @@ test('外来文字只当文字：群名、成员名、邀请人、错误信息�
   data.pendingInvites[0].title = BAD;
   data.pendingInvites[0].inviter.name = BAD;
   data.blocked[0].name = BAD;
-  const { page } = await open(t, { data, answer: { groupBlock: () => { throw new Error(BAD); } } });
+  const { page } = await open(t, { data, answer: { groupBlock: () => { throw Object.assign(new Error(BAD), { effects: 'none' }); } } });
   await openGroup(page, BAD);
   await click(page, '拉黑', 0);
   assert.ok(page.text().includes(BAD));
@@ -731,7 +731,7 @@ for (const [how, save] of [['回车', '小组'], ['✓', '小组'], ['×', null]
 
 test('群名就地编辑：明确拒绝就地写原因、保留原稿；没改过的原稿失焦不重交，回车 / ✓ 才重试', async t => {
   let calls = 0;
-  const { page, log } = await open(t, { answer: { groupRename: () => { if (++calls === 1) throw new Error('群名含不允许的字符'); return {}; } } });
+  const { page, log } = await open(t, { answer: { groupRename: () => { if (++calls === 1) throw Object.assign(new Error('群名含不允许的字符'), { effects: 'none' }); return {}; } } });
   await openGroup(page, '小组');
   const input = titleInput(page);
   type(input, '坏名字');
@@ -1008,6 +1008,68 @@ const joined = () => snapshot({ pendingInvites: [], groups: [{ ...snapshot().gro
 const inviteRow = page => page.button(accept).parentNode.parentNode;
 
 for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupDeclineInvite']]) {
+  test(`群邀请：${label}失败缺少 effects，原机原身份重读仍列同群才可结束等待，另点才重发`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const first = deferred(), second = deferred(), stale = deferred();
+    let read = snapshot();
+    const { page, log } = await open(t, { machines: [A, B], answer: {
+      groupSnapshot: () => { if (read instanceof Error) throw read; return read; },
+      [command]: () => sentOf(log, command).length === 1 ? first.promise : second.promise,
+    } });
+    const writes = () => log.sent.filter(x => x.msg.type !== 'groupSnapshot').map(({ machine, msg }) => [machine, msg.type, msg.group]);
+    const target = ['a', command, INVITED];
+    const checkLocked = async () => {
+      assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+      assert.match(inviteRow(page).textContent, /落盘失败.*结果待确认/);
+      await click(page, accept);
+      await click(page, decline);
+      assert.deepEqual(writes(), [target]);
+    };
+    await click(page, label);
+    read = new Error('离线');
+    first.reject(new Error('落盘失败'));
+    await flush();
+    assert.match(topStatus(page), /读取失败：离线.*落盘失败/);
+    await checkLocked();
+    assert.equal(page.button('结束等待'), undefined);
+    read = stale.promise;
+    await click(page, '刷新');
+    read = snapshot();
+    await swapTo(page, 'b');
+    assert.equal(page.button('结束等待'), undefined);
+    read = snapshot({ root: BOB });
+    await swapTo(page, 'a');
+    assert.equal(page.button('结束等待'), undefined);
+    assert.ok(!disabled(page.button(accept)) && !disabled(page.button(decline)));
+    read = snapshot();
+    await click(page, '刷新');
+    await click(page, '刷新');
+    await checkLocked();
+    assert.ok(!disabled(page.button('结束等待')), '同群待办仍在，可手动结束等待');
+    assert.match(inviteRow(page).textContent, /现状：.*无法确认/);
+    read = new Error('离线');
+    await click(page, '刷新');
+    stale.resolve(snapshot());
+    await flush();
+    assert.equal(page.button('结束等待'), undefined);
+    await checkLocked();
+    read = snapshot();
+    await click(page, '刷新');
+    assert.ok(!disabled(page.button('结束等待')));
+    await click(page, '结束等待');
+    assert.deepEqual(writes(), [target]);
+    assert.ok(!disabled(page.button(accept)) && !disabled(page.button(decline)));
+    assert.match(inviteRow(page).textContent, /已结束等待.*结果仍无法确认/);
+    assert.doesNotMatch(page.text(), /结果待确认|已加入群聊|已拒绝邀请/);
+    await click(page, label);
+    assert.deepEqual(writes(), [target, target]);
+    assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+    assert.doesNotMatch(page.text(), /已结束等待|落盘失败/);
+    second.resolve({});
+    await flush();
+    assert.match(topStatus(page), label === accept ? /已加入群聊/ : /已拒绝邀请/);
+  });
+
   test(`群邀请：${label}在途和超时后锁住两个方向，仍列邀请、读失败与过时的已入群快照都不解锁`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const late = deferred(), stale = deferred();
@@ -1122,6 +1184,51 @@ test('群邀请：同意的迟到成功只记原行，不盖另一群拒绝的�
   assert.match(topStatus(page), /结果待确认/);
 });
 
+test('群邀请：超时后迟到的失败只采纳回执之后的读，结束等待不动另一行和后发提示', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const late = deferred(), stale = deferred(), fresh = deferred();
+  const data = snapshot();
+  data.pendingInvites.push({ ...data.pendingInvites[0], group: LEFT, title: '旧群' });
+  let read = data;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => read, groupAcceptInvite: () => late.promise, groupDeclineInvite: () => new Promise(() => {}),
+  } });
+  await click(page, accept);
+  await timeout(t);
+  await click(page, decline, 1);
+  await timeout(t);
+  const { rid } = log.sent.find(x => x.msg.type === 'groupAcceptInvite').msg;
+  page.reply({ type: 'reply', rid, ok: false, error: '别机失败' }, B);
+  await flush();
+  assert.doesNotMatch(page.text(), /别机失败|结束等待/);
+  read = stale.promise;
+  await click(page, '刷新');
+  read = fresh.promise;
+  late.reject(new Error('迟到失败'));
+  await flush();
+  stale.resolve(data);
+  await flush();
+  assert.match(inviteRow(page).textContent, /迟到失败.*结果待确认/);
+  assert.equal(page.button('结束等待'), undefined);
+  assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+  fresh.resolve(data);
+  await flush();
+  assert.equal(buttons(page, '结束等待').length, 1);
+  await click(page, '结束等待');
+  assert.match(topStatus(page), /响应超时，结果待确认/);
+  assert.match(inviteRow(page).textContent, /结果仍无法确认/);
+  for (const label of [accept, decline]) assert.deepEqual(buttons(page, label).map(disabled), [false, true]);
+  assert.deepEqual(sentOf(log, 'groupAcceptInvite'), [[{ group: INVITED }, 'a']]);
+  assert.deepEqual(sentOf(log, 'groupDeclineInvite'), [[{ group: LEFT }, 'a']]);
+  await click(page, decline);
+  await timeout(t);
+  page.reply({ type: 'reply', rid, ok: false, error: '旧请求失败' }, A);
+  await flush();
+  assert.doesNotMatch(page.text(), /旧请求失败|结束等待/);
+  assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+  assert.deepEqual(sentOf(log, 'groupDeclineInvite'), [[{ group: LEFT }, 'a'], [{ group: INVITED }, 'a']]);
+});
+
 test('群邀请：迟到的明确拒绝允许显式重试，可能已生效的失败继续锁行', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const late = deferred();
@@ -1141,6 +1248,9 @@ test('群邀请：迟到的明确拒绝允许显式重试，可能已生效的�
   assert.equal(sentOf(log, 'groupDeclineInvite').length, 2);
   assert.match(inviteRow(page).textContent, /落盘异常.*结果待确认/);
   assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+  await click(page, '结束等待');
+  assert.doesNotMatch(topStatus(page), /落盘异常|结果待确认/);
+  assert.match(inviteRow(page).textContent, /结果仍无法确认/);
 });
 
 test('群邀请：别机和别根的在籍快照不解锁，另一群可操作且其顶部结果不被原群核对覆盖', async t => {
