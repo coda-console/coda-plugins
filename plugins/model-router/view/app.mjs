@@ -83,7 +83,10 @@ function onChange({ type, entry }) {
 // 回包已过期（见下）就不采纳，按最新目录接着选点、用新的读取确认；这一轮有过过期回包，回答带 stale（最后连不上就是那份过期的），
 // 显式重载据此不载入、提示重试，这轮换锚点也不自动换已载入过的草稿。
 function connect({ autoLoad = true } = {}) {
-  connecting ??= (async () => {
+  // 常规连接仍可接着选锚点。显式重载不能复用保存或核对之前的读取，换新后只让新连接更新状态。
+  if (connecting && (autoLoad || connecting.reloadable)) return connecting.promise;
+  const current = connecting = { reloadable: true };
+  current.promise = (async () => {
     const round = reloads;   // 这轮连接开始后又有保存、核对或重新加载开始，换锚点时不自动换草稿（从未载入过的除外），载入留给仍有效的重新加载
     let stale = null;
     for (;;) {
@@ -97,6 +100,7 @@ function connect({ autoLoad = true } = {}) {
       const sentAt = drops;
       try {
         const result = await coda.query(ref(next), 'status', {}, { timeout: TIMEOUTS.status });
+        if (connecting !== current) return null;
         // 请求发出后这个节点从目录里删过（哪怕又以同 ID 回来）或已不在目录里、持有机变了：回包不算连上，不设锚点、status，不载入，接着选点（同 ID 回来的会被新请求重查）。
         if (!currentNode(next, sentAt, nodes())) {
           if (anchor === next.id) anchor = null;
@@ -121,13 +125,14 @@ function connect({ autoLoad = true } = {}) {
         if (changed && (!loaded || (autoLoad && !dirty && round === reloads && !stale))) loadDraft();
         return { node: next.id, name: next.name, sentAt, status: result, stale: Boolean(stale) };
       } catch (error) {
+        if (connecting !== current) return null;
         failed.add(next.id);
         lastFailure = `${next.name}（${message(error)}）`;
         if (anchor === next.id) anchor = null;
       }
     }
-  })().finally(() => { connecting = null; });
-  return connecting;
+  })().finally(() => { if (connecting === current) connecting = null; });
+  return current.promise;
 }
 
 // 调锚点的一个操作；连不上、超时就换下一个候选再来。save 只在确认什么也没写（effects 为 none）时才换，结果不明的原样抛给人。tried.node 是最后发往的节点。
@@ -184,6 +189,10 @@ async function refresh(options) {
 // 同代时写上编辑者，看得出同一版号谁新谁旧。
 const fullText = (version, other = version) => `${versionText(version)}${version.generation === other?.generation ? `（编辑者 ${editorName(nodes(), version)}）` : ''}`;
 let reloads = 0;
+function invalidateReloads() {
+  reloads++;
+  if (connecting) connecting.reloadable = false;
+}
 async function reload() {
   if (saving || (pending && (!pending.reloadable || pending.checking))) return;
   const round = ++reloads, sent = revision, held = pending;
@@ -219,7 +228,7 @@ async function save() {
   if (saving || pending || !dirty) return;
   const problem = problemOf();
   if (problem) { saveNote = { kind: 'error', text: `不能保存：${problem}` }; drawFoot(); return; }
-  saving = true; saveNote = null; reloads++; drawFoot();   // 保存正式开始：此前发出的重新加载作废，它晚到的回包不再换草稿、base 或盖掉保存的提示
+  saving = true; saveNote = null; invalidateReloads(); drawFoot();
   const sent = revision, groups = toGroups(draft), tried = {};
   try {
     const { version } = await viaAnchor('save', { groups, base }, { safe: false, tried });
@@ -270,7 +279,7 @@ async function verify(keep) {
   }
   if (keep && !alternate && keep !== mine.candidate) return;
   if (!keep && mine.candidate?.atBase) mine.candidate = null;
-  reloads++;   // 核对正式开始：此前发出的重新加载作废，它晚到的回包不再清草稿、base、核对状态或盖掉核对的提示
+  invalidateReloads();
   mine.checking = true; mine.reconnected = undefined; drawFoot();
   const sentAt = drops, previous = status, previousAnchor = anchor;
   const trackUpdates = !keep || keep.atBase || keep.behind;
