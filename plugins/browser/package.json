@@ -2,8 +2,8 @@
   "name": "@coda-console/browser",
   "id": "browser",
   "displayName": "浏览器",
-  "description": "浏览器提供方内部的结构化表格导出模块",
-  "version": "0.1.0",
+  "description": "浏览器提供方内部的任务授权、动作裁决与结构化表格导出模块",
+  "version": "0.2.1",
   "categories": [
     "机器与资源"
   ],

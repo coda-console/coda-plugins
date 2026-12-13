@@ -1,0 +1,217 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { digest, id, validScope, validStep, validReceipt } from './task-policy.mjs';
+
+const denied = Object.freeze({ code: 'DENIED' });
+const conflict = Object.freeze({ code: 'CONFLICT' });
+const terminal = ['revoked', 'ended', 'expired'];
+const interruptions = ['paused', 'takenOver', 'profileChanged', 'pageLost', 'background', 'disconnected'];
+
+function source(f) {
+  if (f?.self === true && [f.owner, f.session, f.agent, f.lineage].every(id))
+    return digest([f.owner, f.session, f.agent, f.lineage]);
+}
+
+function invalidation(f, scope) {
+  if (f.connected !== true) return 'disconnected';
+  if (f.foreground !== true) return 'background';
+  if (f.profile !== scope.profile) return 'profileChanged';
+  if (f.page !== scope.page || !scope.sites.includes(f.site) || !id(f.document) ||
+      !Number.isSafeInteger(f.snapshot) || f.snapshot < 1) return 'pageLost';
+}
+
+function view(f) {
+  return { site: f.site, document: f.document, snapshot: f.snapshot };
+}
+
+function sameView(t, f) {
+  return t.view.site === f.site && t.view.document === f.document && t.view.snapshot === f.snapshot;
+}
+
+// Private provider boundary. verify reads live host evidence for this operation under
+// the write lock. It must never be supplied by, or delegate to, an operation caller.
+export function openBrowserTasks(dir, { verify, now = Date.now }) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(dir, 'browser-tasks.sqlite'));
+  db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON');
+
+  function tx(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  tx(() => {
+    const version = db.prepare('PRAGMA user_version').get().user_version;
+    if (version > 1) throw new Error('UNSUPPORTED_VERSION');
+    if (!version) db.exec(`
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, state TEXT NOT NULL);
+      CREATE INDEX expiry ON tasks(expires);
+      CREATE TABLE actions (
+        task TEXT REFERENCES tasks(id) ON DELETE CASCADE, id TEXT, fingerprint TEXT NOT NULL,
+        kind TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, confirm INTEGER NOT NULL, receipt TEXT, outcome TEXT,
+        PRIMARY KEY(task,id)
+      );
+      PRAGMA user_version=1;
+    `);
+  });
+
+  const run = (sql, ...args) => db.prepare(sql).run(...args);
+  const get = (sql, ...args) => db.prepare(sql).get(...args);
+  function stop(t, status) {
+    t.status = status;
+    if (t.pending) {
+      const cancelled = run("UPDATE actions SET status='cancelled' WHERE task=? AND id=? AND status='unissued'", t.id, t.pending);
+      if (cancelled.changes) delete t.pending;
+    }
+    return { status };
+  }
+
+  function operate(context, phase, taskId, input) {
+    try {
+      return tx(() => {
+        const at = now();
+        run('DELETE FROM tasks WHERE expires <= ?', at - 86400000);
+        if (phase === 'request') {
+          if (!validScope(input, at)) return denied;
+          input = structuredClone(input);
+          const f = verify(context, { phase });
+          const origin = source(f);
+          if (!origin) return denied;
+          const t = { id: randomUUID(), origin, owner: f.owner, scope: input, status: 'pending', version: 0, count: 0 };
+          run('INSERT INTO tasks VALUES (?,?,?)', t.id, input.expiresAt, JSON.stringify(t));
+          return { taskId: t.id, status: t.status };
+        }
+        if (!id(taskId)) return denied;
+        const row = get('SELECT state FROM tasks WHERE id=?', taskId);
+        if (!row) return denied;
+        const t = JSON.parse(row.state);
+        const result = decide(context, phase, t, input);
+        const state = JSON.stringify(t);
+        if (state !== row.state) run('UPDATE tasks SET state=? WHERE id=?', state, taskId);
+        return result;
+      });
+    } catch {
+      return { code: 'UNAVAILABLE' };
+    }
+  }
+
+  function decide(context, phase, t, input) {
+    const { scope, version } = t;
+    const step = phase === 'prepare' || phase === 'claim';
+    if (step && !validStep(input, scope)) return denied;
+    const actionId = step ? input.id : input?.actionId;
+    if ((phase === 'report' || phase === 'inspect') && actionId !== undefined && !id(actionId)) return denied;
+    const lookup = () => actionId && get('SELECT * FROM actions WHERE task=? AND id=?', t.id, actionId);
+    const row = phase === 'inspect' ? undefined : lookup();
+    if (phase === 'report' && (!row || !validReceipt(input.receipt, row.kind))) return denied;
+    if (step || phase === 'report') input = structuredClone(input);
+    const fingerprint = step ? digest([t.id, input]) : row?.fingerprint;
+    const f = verify(context, structuredClone({
+      phase, taskId: t.id, version, scope, origin: t.origin, actionId, fingerprint, kind: row?.kind,
+      step: step ? input : undefined, receipt: input?.receipt, reason: phase === 'stop' ? input : undefined,
+    }));
+    if (!terminal.includes(t.status) && now() >= scope.expiresAt) stop(t, 'expired');
+    if (phase === 'stop') {
+      if (f?.self !== true || f.owner !== t.owner || f.control?.taskId !== t.id || f.control.reason !== input ||
+          ![...interruptions, 'revoked', 'ended'].includes(input) || terminal.includes(t.status)) return denied;
+      if (interruptions.includes(input) && t.status !== 'active') return denied;
+      return stop(t, input);
+    }
+    if (source(f) !== t.origin) return denied;
+    if (phase === 'inspect') {
+      const action = lookup();
+      return { status: t.status, version, action: action?.status, outcome: action?.outcome ?? undefined };
+    }
+    if (terminal.includes(t.status) || f.native !== true || !id(f.instance) ||
+        f.device !== scope.device || f.browser !== scope.browser || (t.instance && f.instance !== t.instance)) return denied;
+    const invalid = invalidation(f, scope);
+    if (phase === 'activate') {
+      const approval = f.approval;
+      if (t.status === 'active' || invalid || approval?.taskId !== t.id || approval.version !== version + 1 ||
+          approval.instance !== f.instance || approval.document !== f.document || approval.snapshot !== f.snapshot ||
+          approval.site !== f.site || (t.view && f.snapshot <= t.view.snapshot)) return denied;
+      t.instance = f.instance;
+      t.view = view(f);
+      t.status = 'active';
+      // Release the previous grant's slot without resolving or replaying its unknown action.
+      delete t.pending;
+      t.version++;
+      return { status: t.status, version: t.version };
+    }
+    if (t.status !== 'active' && !(phase === 'report' && t.status === 'disconnected')) return denied;
+    if ((phase === 'report' && row.version !== version) || (step && input.version !== version)) return denied;
+    if (invalid || f.grant?.taskId !== t.id || f.grant.version !== version) {
+      if (t.status === 'active') stop(t, invalid ?? 'paused');
+      return denied;
+    }
+    if (t.status === 'active' && f.continuous !== true) stop(t, 'disconnected');
+    if (phase === 'report') return report(t, f, row, input.receipt);
+    if (t.status !== 'active') return denied;
+    // The current document may already reflect the outstanding action. Only its
+    // verified receipt may advance our view, even if another claim arrives first.
+    const pending = t.pending === actionId ? row : t.pending &&
+      get('SELECT status FROM actions WHERE task=? AND id=?', t.id, t.pending);
+    if (pending?.status !== 'unknown' && !sameView(t, f)) {
+      stop(t, 'pageLost');
+      return denied;
+    }
+    if (row && row.fingerprint !== fingerprint) return conflict;
+    if (pending && (t.pending !== actionId || pending.status === 'unknown')) return denied;
+    return dispatch(t, f, phase, input, row, fingerprint);
+  }
+
+  function report(t, f, row, receipt) {
+    if (f.receiptAllowed !== true || f.reportedFingerprint !== row.fingerprint ||
+        !Array.isArray(f.capabilities) || !f.capabilities.includes(row.kind)) return denied;
+    const hash = digest(receipt);
+    if (row.status === 'reported') return row.receipt === hash ? { status: 'reported' } : conflict;
+    if (row.status !== 'unknown' || (f.snapshot <= t.view.snapshot && !sameView(t, f))) return denied;
+    run("UPDATE actions SET status='reported',receipt=?,outcome=? WHERE task=? AND id=?",
+      hash, receipt.outcome, t.id, row.id);
+    t.view = view(f);
+    delete t.pending;
+    return { status: 'reported' };
+  }
+
+  function dispatch(t, f, phase, input, row, fingerprint) {
+    const { id: actionId, action } = input;
+    if (input.document !== f.document || input.snapshot !== f.snapshot ||
+        !Array.isArray(f.capabilities) || !f.capabilities.includes(action.kind) ||
+        f.permitted !== true || !['low', 'sensitive', 'unknown'].includes(f.risk) ||
+        (['input', 'select'].includes(action.kind) && f.ordinaryField !== true)) return denied;
+    if (phase === 'prepare' && !row) {
+      if (t.count >= 128) return denied;
+      run("INSERT INTO actions(task,id,fingerprint,kind,version,status,confirm) VALUES (?,?,?,?,?,'unissued',?)",
+        t.id, actionId, fingerprint, action.kind, t.version, Number(f.risk !== 'low'));
+      t.count++;
+      t.pending = actionId;
+    } else if (t.pending !== actionId || row?.status !== 'unissued') return denied;
+    if ((row?.confirm || f.risk !== 'low') && f.confirmed !== fingerprint) {
+      if (row && !row.confirm) run('UPDATE actions SET confirm=1 WHERE task=? AND id=?', t.id, actionId);
+      if (f.canConfirm !== true) return stop(t, 'takenOver');
+      return { status: 'needsConfirmation' };
+    }
+    if (phase === 'prepare') return { status: 'unissued' };
+    run("UPDATE actions SET status='unknown' WHERE task=? AND id=?", t.id, actionId);
+    return { status: 'issued', action: Object.freeze({ ...action }) };
+  }
+
+  return {
+    request: (ctx, scope) => operate(ctx, 'request', null, scope),
+    activate: (ctx, task) => operate(ctx, 'activate', task),
+    prepare: (ctx, task, step) => operate(ctx, 'prepare', task, step),
+    claim: (ctx, task, step) => operate(ctx, 'claim', task, step),
+    report: (ctx, task, actionId, receipt) => operate(ctx, 'report', task, { actionId, receipt }),
+    stop: (ctx, task, reason) => operate(ctx, 'stop', task, reason),
+    inspect: (ctx, task, actionId) => operate(ctx, 'inspect', task, { actionId }),
+    close: () => db.close(),
+  };
+}
