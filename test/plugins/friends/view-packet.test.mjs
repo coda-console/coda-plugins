@@ -2004,14 +2004,14 @@ test('add:true waits for explicit exit without a claim receipt API and leaves re
 });
 
 const cancelled = requestId => ({ requestId, outcome: 'cancelled' });
-async function reopenPending(t, { mixed = false, complete } = {}) {
+async function reopenPending(t, { mixed = false, complete, code = CODE, timers } = {}) {
   const preview = deferred();
   let next = PREVIEW;
   const { page, log } = await open(t, {
     machines: mixed ? [A, B] : [A], authors: { b: OTHER }, complete,
     args: { claimPacket: { requestId: REQUEST, code: CODE } },
     answers: {
-      'packets.claim': () => { throw new Error('模块没有回应'); },
+      'packets.claim': timers ? () => deferred().promise : () => { throw new Error('模块没有回应'); },
       'packets.preview': () => next,
     },
   });
@@ -2022,17 +2022,120 @@ async function reopenPending(t, { mixed = false, complete } = {}) {
   }
   buttonIn(page, claim, '领取').click();
   await flush();
+  if (timers) {
+    timers.fire(30_000);
+    await flush();
+  }
   assertClaimRetry(page, claim);
   headClose(page, claim).click();
   await flush();
   assert.deepEqual(log.completed, [cancelled(REQUEST)]);
   next = preview.promise;
-  log.context({ args: { claimPacket: { requestId: 'req-2', code: CODE } } });
+  log.context({ args: { claimPacket: { requestId: 'req-2', code } } });
   await flush();
   assert.match(claim.textContent, /正在核对红包/);
   next = PREVIEW;
   return { page, log, claim, invite, preview };
 }
+
+for (const state of ['failed', 'in flight', 'missing receipt API']) {
+  test(`reopened unverified packet: ${state} keeps the close receipt neutral`, async t => {
+    const resend = deferred();
+    const { page, log, claim, preview } = await reopenPending(t, {
+      mixed: true, timers: stubTimers(t), complete({ requestId }) {
+        if (requestId === REQUEST) return;
+        if (log.completed.length === 2) throw new Error('拒收');
+        return resend.promise;
+      },
+    });
+    const main = page.root.children[0], missing = state === 'missing receipt API';
+    const check = () => {
+      assert.deepEqual(sentOf(log, 'packets.preview').map(s => s.msg.code), [CODE, CODE, CODE]);
+      assert.deepEqual(writes(log).map(s => [s.machine, s.msg.expectedRoot]), [['a', ME]]);
+    };
+    const neutral = (node, syncing = false) => {
+      assert.match(node.textContent, /本次领取页面已关闭.*上次如有未确认的领取.*原身份核对/);
+      assert.doesNotMatch(node.textContent, /已取消领取|已领到|没有领到|领取结果待核对|重试领取/);
+      if (syncing) assert.match(node.textContent, /正在补送/);
+      else assert.match(node.textContent, missing ? /请升级客户端.*只补送客户端回执/ : /拒收.*只补送客户端回执/);
+    };
+    if (missing) delete window.coda.completePacketClaim;
+    if (state === 'failed') {
+      preview.reject(new Error('预览失败'));
+      await flush();
+      assert.match(claim.textContent, /预览失败/);
+    }
+    headClose(page, claim).click();
+    await flush();
+    const receipts = missing ? [cancelled(REQUEST)] : [cancelled(REQUEST), cancelled('req-2')];
+    check();
+    assert.deepEqual(log.completed, receipts);
+    assert.equal(claim.hidden, false);
+    neutral(claim);
+    headClose(page, claim).click();
+    log.context({ args: { claimPacket: { requestId: 'req-3', code: CODE } } });
+    if (state === 'in flight') preview.resolve(PREVIEW);
+    redrawPackets(log);
+    await flush();
+    assert.deepEqual([claim.hidden, main.inert], [true, false]);
+    neutral(main);
+    check();
+    assert.deepEqual(log.completed, receipts);
+    const retry = buttonIn(page, main, '重试');
+    retry.click();
+    retry.click();
+    neutral(main, !missing);
+    check();
+    if (missing) {
+      preview.resolve(PREVIEW);
+      await flush();
+      neutral(main);
+      check();
+      assert.deepEqual(log.completed, receipts);
+      return;
+    }
+    assert.deepEqual(log.completed, [...receipts, cancelled('req-2')]);
+    resend.resolve();
+    await flush();
+    assertClaimRetry(page, claim);
+    assert.deepEqual(radiosIn(page, claim).map(n => 'disabled' in n.attrs), [false, true]);
+    assert.equal(sentOf(log, 'packets.preview').length, 4);
+    assert.equal(writes(log).length, 1);
+  });
+}
+
+for (const same of [true, false]) {
+  test(`verified preview with a pending lock reports ${same ? 'the same packet as unresolved' : 'another packet as cancelled'}`, async t => {
+    const { page, log, claim, preview } = await reopenPending(t, {
+      code: same ? CODE : 'another.sig', complete({ requestId }) { if (requestId === 'req-2') throw new Error('拒收'); },
+    });
+    preview.resolve(same ? PREVIEW : { ...PREVIEW, packetId: 'p2' });
+    await flush();
+    headClose(page, claim).click();
+    await flush();
+    const checkResult = node => {
+      assert.match(node.textContent, same ? /领取结果待核对.*拒收/ : /已取消领取.*拒收/);
+      assert.doesNotMatch(node.textContent, same ? /上次如有|已取消领取/ : /上次如有|领取结果待核对/);
+    };
+    checkResult(claim);
+    headClose(page, claim).click();
+    await flush();
+    checkResult(page.root.children[0]);
+    assert.deepEqual(log.completed, [cancelled(REQUEST), cancelled('req-2')]);
+    assert.equal(sentOf(log, 'packets.preview').length, 2);
+    assert.equal(writes(log).length, 1);
+  });
+}
+
+test('failed preview with no pending locks still reports cancellation', async t => {
+  const { page, log } = await open(t, { noReceipt: true, args: { claimPacket: { requestId: REQUEST, code: CODE } },
+    answers: { 'packets.preview': () => { throw new Error('预览失败'); } } });
+  const claim = claimDialog(page);
+  headClose(page, claim).click();
+  await flush();
+  assert.match(claim.textContent, /已取消领取.*请升级客户端/);
+  await dismissWithoutReceipt(page, log, /已取消领取.*请升级客户端/, 0);
+});
 
 test('reopened preview waits through repeated add:true until explicit exit and receipt', async t => {
   const close = deferred();

@@ -1329,8 +1329,8 @@ function previewClaim(c) {
     if (seq !== c.previewSeq || c.outcome || c.phase !== 'loading') return;
     if (c.target && !currentClaimTarget(c.target)) return drawClaim();
     Object.assign(c, next);
-    // 这个红包之前有未明的提交：恢复那个身份的锁，选着别的身份的那台就取消选中。
-    c.root ??= next.preview && lockedRoot(next.preview);
+    // root 未定义表示还没验签成功，null 表示已确认没有本包的锁。换机重读失败也保留上次的判断。
+    if (next.preview) c.root ??= lockedRoot(next.preview);
     if (c.root && c.target && c.target.author !== c.root) c.target = null;
     if (claim === c) {
       drawClaim();
@@ -1367,12 +1367,14 @@ async function confirmClaim(c, seq) {
   if (claim === c) drawClaim();
 }
 function receiptRetry(c) {
-  const result = c.outcome === 'claimed' ? '已领到' : c.root ? '红包领取结果待核对' : '已取消领取';
-  if (c.receiptOnPage && c.syncing) return h('p', { class: 'hint', role: 'status' }, `${result}，正在补送客户端回执…`);
+  const [result, message] = c.outcome === 'claimed' ? ['已领到', '，但没能告诉客户端']
+    : c.root ? ['红包领取结果待核对', '，仍不确定是否领到。尚未通知客户端']
+    : c.root === undefined && claimLocks.size > 0 ? ['本次领取页面已关闭。上次如有未确认的领取，请用原身份核对', '。尚未通知客户端']
+    : ['已取消领取', '，但没能告诉客户端'];
+  if (c.receiptOnPage && c.syncing) return h('p', { class: 'hint', role: 'status' }, `${result}。正在补送客户端回执…`);
   if (!receiptFailed(c)) return null;
-  const message = c.outcome === 'cancelled' && c.root ? '仍不确定是否领到。尚未通知客户端' : '但没能告诉客户端';
   return h('div', { class: 'stack' }, h('p', { class: 'error', role: 'alert' },
-    `${result}，${message}：${c.syncError}。「重试」只补送客户端回执，不会再次领取。`),
+    `${result}${message}：${c.syncError}。「重试」只补送客户端回执，不会再次领取。`),
     h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', 'data-focus-id': c.receiptOnPage ? 'receipt-retry' : null,
       onclick: () => { if (receiptFailed(c)) sendReceipt(c); } }, '重试')));
 }
