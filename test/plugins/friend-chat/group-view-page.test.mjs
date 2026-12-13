@@ -2705,6 +2705,118 @@ test('先解除拉黑成功、更早那笔拉黑的成功回执才到：不恢�
   assert.deepEqual([blocked(log), sentOf(log, 'groupUnblock').length], [[BOB, BOB], 1]);
 });
 
+test('机器拉黑：同机换身份解除只撤销 Bob 的成功，保留两边草稿、Carol 和另一台的 Bob', async t => {
+  let root = ME;
+  const lists = { a: [], b: [] };
+  const { page, log } = await open(t, { machines: [A, B], answer: {
+    groupSnapshot: (_, machine) => ({ ...listed(() => lists[machine])(), root }),
+    groupBlock: ({ author }, machine) => { lists[machine].push(author); },
+    groupUnblock: ({ author }, machine) => { lists[machine] = lists[machine].filter(key => key !== author); },
+  } });
+  const input = inputOf(page, 'ed25519:… 公钥');
+  await swapTo(page, 'b');
+  type(input, BOB);
+  await click(page, '按公钥拉黑');
+  await swapTo(page, 'a');
+  for (const author of [CAROL, BOB]) {
+    type(input, author);
+    await click(page, '按公钥拉黑');
+  }
+  assert.ok(resultOf(page, BOB)?.includes('已拉黑') && unblockOf(page, BOB));
+  type(input, DAVE);
+  root = STRANGER;
+  await click(page, '刷新');
+  assert.equal(input.value, '');
+  type(input, ME);
+  unblockOf(page, BOB).click();
+  await flush();
+  assert.equal(input.value, ME);
+  root = ME;
+  await click(page, '刷新');
+  assert.equal(input.value, DAVE);
+  assert.equal(unblockOf(page, BOB), undefined);
+  assert.equal(resultOf(page, BOB), undefined);
+  assert.ok(resultOf(page, CAROL)?.includes('已拉黑'));
+  await swapTo(page, 'b');
+  assert.ok(resultOf(page, BOB)?.includes('已拉黑'));
+  assert.deepEqual(sentOf(log, 'groupBlock'), [[{ author: BOB }, 'b'], [{ author: CAROL }, 'a'], [{ author: BOB }, 'a']]);
+  assert.deepEqual(sentOf(log, 'groupUnblock'), [[{ author: BOB }, 'a']]);
+});
+
+for (const [outcome, lag] of [['成功', false], ['成功', true], ['拒绝', false], ['不明', false]]) {
+  test(`机器拉黑：超时后换身份解除${lag ? '（名单仍滞后）' : ''}，切回时仍锁住原行，迟到${outcome}按原请求结算`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const late = deferred();
+    let root = ME, list = [];
+    const { page, log } = await open(t, { answer: {
+      groupSnapshot: () => ({ ...listed(() => list)(), root }),
+      groupBlock: () => late.promise,
+      groupUnblock: () => { if (!lag) list = []; },
+    } });
+    const input = inputOf(page, 'ed25519:… 公钥');
+    type(input, BOB);
+    await click(page, '按公钥拉黑');
+    root = STRANGER;
+    list = [BOB];
+    await timeout(t);
+    unblockOf(page, BOB).click();
+    await flush();
+    assert.ok(page.text().includes('已解除拉黑'));
+    assert.equal(!!unblockOf(page, BOB), lag);
+    root = ME;
+    await click(page, '刷新');
+    assert.ok(waitOf(page, BOB) && disabled(buttons(page, '按公钥拉黑')[0]));
+    if (outcome === '成功') late.resolve({});
+    else late.reject(Object.assign(new Error('旧请求出错'), { effects: outcome === '拒绝' ? 'none' : 'some' }));
+    await flush();
+    if (outcome === '成功') {
+      assert.equal(resultOf(page, BOB), undefined);
+      assert.equal(input.value, '');
+    } else {
+      assert.ok(resultOf(page, BOB)?.includes('旧请求出错'));
+      assert.equal(input.value, BOB);
+      if (outcome === '不明') {
+        assert.ok(disabled(buttons(page, '按公钥拉黑')[0]));
+        waitOf(page, BOB).click();
+        await flush();
+        assert.ok(resultOf(page, BOB)?.includes('已结束等待'));
+      }
+    }
+    assert.equal(waitOf(page, BOB), undefined);
+    assert.equal(sentOf(log, 'groupSnapshot').length, 5);
+    assert.deepEqual(sentOf(log, 'groupBlock'), [[{ author: BOB }, 'a']]);
+    assert.deepEqual(sentOf(log, 'groupUnblock'), [[{ author: BOB }, 'a']]);
+  });
+}
+
+test('机器拉黑：成功先于名单，采纳有再到无才撤销提示，失败和过期读取不算，后来新拉黑仍显示', async t => {
+  let read = listed(() => []);
+  const { page, log } = await open(t, { machines: [A, B], answer: { groupSnapshot: () => read() } });
+  const block = async () => {
+    type(inputOf(page, 'ed25519:… 公钥'), BOB);
+    await click(page, '按公钥拉黑');
+    assert.ok(resultOf(page, BOB)?.includes('已拉黑'));
+  };
+  await block();
+  read = listed(() => [BOB]);
+  await click(page, '刷新');
+  assert.ok(unblockOf(page, BOB));
+  const old = deferred();
+  read = () => old.promise;
+  await click(page, '刷新');
+  read = () => { throw new Error('离线'); };
+  await click(page, '刷新');
+  old.resolve(listed(() => [])());
+  await flush();
+  assert.ok(resultOf(page, BOB)?.includes('已拉黑') && unblockOf(page, BOB));
+  read = listed(() => []);
+  await swapTo(page, 'b');
+  await swapTo(page, 'a');
+  assert.equal(resultOf(page, BOB), undefined);
+  await block();
+  assert.deepEqual(blocked(log), [BOB, BOB]);
+});
+
 // ---- 邀请结果按提交时的对象核对 ----
 const CAROL_F = { author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's', name: 'Carol' };
 const DAVE_F = { author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2', name: 'Dave' };

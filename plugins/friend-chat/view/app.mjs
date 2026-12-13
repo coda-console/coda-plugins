@@ -119,6 +119,7 @@ async function write(op, row, type, input, { ok, done = () => {}, target }) {
   ui.notes.delete(slot);
   draw();
   const job = { slot, who, machine, op, row, input, ok, done, target, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
+  if (op === 'block') job.block = { machine, author: row };
   try {
     const message = op === 'block' ? input : { payload: { expectedRoot: job.root, ...input } };
     await ask(type, message, machine, (_, error) => {
@@ -153,7 +154,7 @@ function finish(job, error) {
     if (ownsNotice && job.op !== 'block') {
       ui.notice = { kind: 'ok', text: job.ok };
       if (job.op === 'respond') ui.notice.invite = job.row;
-    } else if (job.op !== 'respond' && !job.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
+    } else if (job.op !== 'respond' && !job.block?.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok, block: job.block });
     job.done('ok');
   } else if (error.effects === 'none') {
     if (ownsNotice && job.op === 'respond') ui.notice = null;
@@ -196,6 +197,7 @@ function observe(machine, data) {
   let any = false;
   const listed = data && new Set(data.pendingInvites.map(one => one.group));
   if (data) {
+    reconcileBlocks(machine, data);
     // 行内提示随待办一起移除。顶部保留最近的结果，直到同群邀请再次出现。
     const head = slotOf(`${machine}|${data.root}`, 'respond');
     for (const slot of ui.notes.keys()) if (slot.startsWith(head) && !listed.has(slot.slice(head.length))) ui.notes.delete(slot);
@@ -689,12 +691,23 @@ function blockNotes(data) {
     return h('li', { class: 'card' }, h('div', { class: 'name' }, name ? `拉黑「${name}」` : '拉黑'), h('div', { class: 'hint mono' }, author), noteOf('block', author));
   }));
 }
-// 解除拉黑明确成功后，这把公钥旧的「已拉黑」已失效：清掉它，更早那笔还未决的拉黑晚到成功时也不再记（未决核对与防重照旧）。
+// 名单按机器生效。每笔拉黑从未决到成功沿用同一标记，见过入列再消失才算移除，避免投影滞后误清新结果。
+// 明确解除则立即作废各身份的旧成功。未决只抑制晚到的成功提示，仍等原回执结案。
+function reconcileBlocks(machine, { blocked, removed }) {
+  function expired(block) {
+    if (block?.machine !== machine) return false;
+    if (removed) return block.author === removed;
+    if (!blocked.some(one => one.author === block.author)) return block.listed;
+    block.listed = true;
+    return false;
+  }
+  for (const [slot, note] of ui.notes) if (expired(note.block)) ui.notes.delete(slot);
+  for (const job of pending.values()) if (expired(job.block)) job.block.undone = true;
+}
 function unblock(author) {
-  const slot = slotOf(scope(), 'block', author);
+  const machine = current;
   act('groupUnblock', { author }, () => {
-    if (ui.notes.get(slot)?.kind === 'hint') ui.notes.delete(slot);
-    if (pending.has(slot)) pending.get(slot).undone = true;
+    reconcileBlocks(machine, { removed: author });
     return '已解除拉黑';
   });
 }
