@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { deferred, flush, openPage } from '../view-dom.mjs';
 
@@ -2082,3 +2083,107 @@ for (const [label, settle, check] of [
     assert.deepEqual(scrims(page).filter(n => !n.hidden), [], 'and not again');
   });
 }
+
+// ---- 核销提示按轮次各留一条：一轮超时、重读仍待核算、关开同一台，另一轮随后成功、失败或收回的提示都不盖掉、不清掉它；有效重读只清已不待核算的那一轮 ----
+const R1 = { packetId: 'p7', grantId: 'g1aaaaaa-0001', providerId: 'rt1', executionId: 'e1aaaaaa-0001', updatedAt: Date.now() - 120_000 };
+const R2 = { packetId: 'p7', grantId: 'g2bbbbbb-0002', providerId: 'rt2', executionId: 'e2bbbbbb-0002', updatedAt: Date.now() - 60_000 };
+const NOTE1 = '授权 g1aaaaaa · 轮次 e1aaaaaa：', NOTE2 = '授权 g2bbbbbb · 轮次 e2bbbbbb：';
+const pickRound = (page, dialog, list, round) => {
+  kebabOf(page, list.rowOf('Claude')).fire('click');
+  menuItems(page, dialog).find(n => n.textContent.startsWith('人工核销') && n.textContent.includes(`轮次 ${round.executionId.slice(0, 8)}`)).fire('click');
+};
+// 窄屏读得全：每条提示自成一个元素，从它到这一行都不带单行省略（truncate），各层的样式也不设不换行、不省略；长串可断行。
+const css = readFileSync(new URL('../../../plugins/friends/view/style.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+const cssRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(m => ({ selectors: m[1].split(',').map(one => one.trim()), body: m[2] }));
+function assertNotes(page, row, notes) {
+  const nodes = page.all(n => cls(n).split(' ').includes('error'), row);
+  assert.deepEqual(notes.map(text => nodes.filter(n => n.textContent.includes(text)).length), notes.map(() => 1), 'one element per note');
+  for (const text of notes) {
+    const node = nodes.find(n => n.textContent.includes(text));
+    for (const other of notes.filter(one => one !== text)) assert.ok(!node.textContent.includes(other), `${text} is not merged with ${other}`);
+    for (let at = node; at && at !== row.parentNode; at = at.parentNode) {
+      const classes = cls(at).split(' ').filter(Boolean);
+      assert.ok(!classes.includes('truncate'), `${text}: no single-line ellipsis on ${cls(at)}`);
+      for (const rule of cssRules) if (rule.selectors.some(sel => /^(\.[\w-]+)+$/.test(sel) && sel.slice(1).split('.').every(c => classes.includes(c))))
+        assert.ok(!/white-space\s*:\s*nowrap|text-overflow/.test(rule.body), `${text}: ${rule.selectors} keeps it on one line`);
+    }
+    assert.match(cssRules.find(rule => rule.selectors.includes('.error')).body, /overflow-wrap:\s*anywhere/, 'long tokens break');
+  }
+}
+const offsSent = log => sentOf(log, 'packets.writeOff').map(s => [s.machine, s.msg.grant, s.msg.providerId, s.msg.executionId]);
+for (const [label, second, note2] of [
+  ['succeeds', ctl => { ctl.unresolved = ctl.unresolved.filter(r => r !== R2); return { grantId: R2.grantId, status: 'active', unresolvedCount: 1 }; }, null],
+  ['is refused', () => { throw refused('这一轮正在结算'); }, `${NOTE2}没有核销：这一轮正在结算`],
+]) test(`R1 timed out, still pending on the reread and after reopening, keeps its own note when R2 then ${label}; a valid reread drops only R1's note once R1 leaves the list`, async t => {
+  const ctl = { unresolved: [R1, R2] };
+  const { page, log } = await open(t, { answers: {
+    'packets.list': () => ({ packets: [sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved: ctl.unresolved })] }),
+    'packets.writeOff': msg => (msg.executionId === R1.executionId ? deferred().promise : second(ctl)) } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  page.button('发红包').fire('click');
+  await flush();
+  const dialog = packetsDialog(page), list = sentList(page, dialog), row = () => list.rowOf('Claude').textContent;
+  pickRound(page, dialog, list, R1);
+  await flush();
+  t.mock.timers.tick(30_000);
+  await flush();
+  const pending1 = `${NOTE1}核销结果待确认：没有收到明确答复，可能已经记下（模块没有回应）；重读的列表里这一轮仍待核算`;
+  assert.ok(row().includes(pending1), row());
+  headClose(page, dialog).fire('click');
+  page.button('发红包').fire('click');
+  await flush();
+  assert.ok(row().includes(pending1), `kept after reopening: ${row()}`);
+  pickRound(page, dialog, list, R2);
+  await flush();
+  assert.ok(row().includes(pending1), `R2 ${label} does not touch R1's note: ${row()}`);
+  if (note2) { assert.ok(row().includes(note2), row()); assertNotes(page, list.rowOf('Claude'), [pending1, note2]); }
+  else assert.ok(!row().includes(NOTE2), row());
+  assert.deepEqual(offsSent(log), [['a', R1.grantId, R1.providerId, R1.executionId], ['a', R2.grantId, R2.providerId, R2.executionId]]);
+  ctl.unresolved = ctl.unresolved.filter(r => r !== R1);
+  page.all(n => n.tag === 'button' && n.attrs.role === 'tab' && n.textContent === '已发记录', dialog)[0].fire('click');
+  await flush();
+  assert.ok(!row().includes(NOTE1), `R1 left the list: its note goes: ${row()}`);
+  if (note2) assert.ok(row().includes(note2), `R2 still pending keeps its note: ${row()}`);
+  assert.equal(sentOf(log, 'packets.writeOff').length, 2, 'nothing is resent');
+  assert.ok(sentOf(log, 'packets.list').every(s => s.machine === 'a'));
+});
+
+test('a partial R1 write-off, a refused revoke and a refused R2 write-off are all told on the row by round; an older read landing late and a failed read clear nothing; a valid reread clears only the round that left', async t => {
+  let unresolved = [R1, R2];
+  const p7 = () => sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved });
+  const { page, log, list, reads, ctl, reread } = await gatedSent(t, () => [p7()], {
+    'packets.writeOff': msg => { throw msg.executionId === R1.executionId ? Object.assign(new Error('落账失败'), { effects: 'some' }) : refused('这一轮正在结算'); },
+    'packets.revoke': () => { throw refused('持有机忙'); } });
+  const dialog = packetsDialog(page), row = () => list.rowOf('Claude').textContent;
+  const partial1 = `${NOTE1}核销已记下、还没落账：落账失败`, refused2 = `${NOTE2}没有核销：这一轮正在结算`, revokeNote = '没有收回：持有机忙';
+  pickRound(page, dialog, list, R1);
+  await flush();
+  list.pick('Claude', '收回');
+  await flush();
+  assert.ok(row().includes(partial1) && row().includes(revokeNote), `the revoke note does not hide R1's: ${row()}`);
+  ctl.gated = true;
+  reread();
+  await flush();
+  pickRound(page, dialog, list, R2);
+  await flush();
+  assert.equal(reads.length, 2, 'an older read and the read-back of R2 are pending');
+  for (const part of [partial1, revokeNote, refused2]) assert.ok(row().includes(part), `${part}: ${row()}`);
+  assertNotes(page, list.rowOf('Claude'), [partial1, revokeNote, refused2]);
+  unresolved = [R1];
+  reads[0].resolve({ packets: [p7()] });
+  await flush();
+  assert.ok(row().includes(refused2), `a read issued before R2's refusal does not clear it: ${row()}`);
+  reads[1].reject(new Error('读超时'));
+  await flush();
+  for (const part of [partial1, revokeNote, refused2]) assert.ok(row().includes(part), `a failed read clears nothing: ${part}`);
+  ctl.gated = false;
+  reread();
+  await flush();
+  assert.ok(!row().includes(NOTE2) && row().includes(partial1) && row().includes(revokeNote), `only R2, which left the list, is cleared: ${row()}`);
+  unresolved = [];
+  reread();
+  await flush();
+  assert.ok(!row().includes(NOTE1) && row().includes(revokeNote), row());
+  assert.deepEqual(offsSent(log), [['a', R1.grantId, R1.providerId, R1.executionId], ['a', R2.grantId, R2.providerId, R2.executionId]]);
+  assert.equal(sentOf(log, 'packets.revoke').length, 1);
+});

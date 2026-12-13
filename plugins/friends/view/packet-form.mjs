@@ -55,6 +55,13 @@ export function createPacketForm(env) {
   const sameRound = (a, b) => a.grantId === b.grantId && a.providerId === b.providerId && a.executionId === b.executionId;
   // 跨弹层只留认出这一轮的键，不留整条轮次。
   const roundKey = ({ grantId, providerId, executionId }) => ({ grantId, providerId, executionId });
+  const roundLabel = round => `授权 ${round.grantId.slice(0, 8)} · 轮次 ${round.executionId.slice(0, 8)}`;
+  // 核销提示按红包、轮次各留一条（writeOffErrors：红包号 → [{ round：轮次键, text, need }]）：设、清只动这一轮，别的轮次的照旧。
+  // text 为空就是拿掉这一轮的；need 是能凭「已不待核算」拿掉它的最早读代次。
+  function markOff(holder, id, round, text, need) {
+    const rest = (holder.writeOffErrors.get(id) ?? []).filter(one => !sameRound(one.round, round));
+    holder.writeOffErrors.set(id, text ? [...rest, { round, text, need }] : rest);
+  }
 
   // 发出、收回、核销在途：不换成别台、不重置此刻的草稿与请求，准入了才建新的表单状态。
   function open(m, trigger) {
@@ -332,14 +339,17 @@ export function createPacketForm(env) {
           if (gen < check.need) continue;
           holder.checks.delete(id);
           if (check.kind === 'revoke') holder.revokeErrors.set(id, `${checkHead(check)}；重读的列表显示这个红包还没收回完，确认不了那次做到了哪：可再点「收回」，按红包号只接着收没收回的`);
-          else holder.writeOffErrors.set(id, { round: check.round, text: `${checkHead(check)}；重读的列表里这一轮仍待核算，可再核销这一轮` });
+          else {
+            const row = list.find(packet => packet.packetId === id);
+            if (!row || (row.unresolved ?? []).some(round => sameRound(round, check.round))) markOff(holder, id, check.round, `${checkHead(check)}；重读的列表里这一轮仍待核算，可再核销这一轮`, gen + 1);
+          }
         }
         // 列表确认已收回完的（收回的回执可能丢了）：那一行的收回提示作废。
         for (const packet of list) if (packet.status === 'revoked') holder.revokeErrors.delete(packet.packetId);
-        // 列表确认原来那一轮已不待核算（核销的回执可能丢了）：核销提示同样作废；别的轮次还待核算不算数。
+        // 列表确认哪一轮已不待核算（核销的回执可能丢了）：只拿掉那一轮的核销提示，别的轮次还待核算的照旧；提示落下之前发出的读不算数。
         for (const packet of list) {
-          const failed = holder.writeOffErrors.get(packet.packetId);
-          if (failed && !(packet.unresolved ?? []).some(round => sameRound(round, failed.round))) holder.writeOffErrors.delete(packet.packetId);
+          const errors = holder.writeOffErrors.get(packet.packetId);
+          if (errors) holder.writeOffErrors.set(packet.packetId, errors.filter(one => gen < one.need || (packet.unresolved ?? []).some(round => sameRound(round, one.round))));
         }
       }
     }
@@ -404,7 +414,7 @@ export function createPacketForm(env) {
     let check = null, status = null;
     try { await ask(mine.m, 'packets.revoke', { packet: packet.packetId }, undefined, 30_000); holder.revokeErrors.delete(packet.packetId); status = 'revoked'; }
     catch (e) {
-      if (unknown(e)) check = { kind: 'revoke', message: e.message };
+      if (unknown(e)) { check = { kind: 'revoke', message: e.message }; holder.revokeErrors.delete(packet.packetId); }
       else {
         holder.revokeErrors.set(packet.packetId, failure(e, { refused: '没有收回', partial: '收回未完成' }));
         // 只做了一部分（revoke_incomplete）：已停止新领，只留「继续收回」。
@@ -425,11 +435,11 @@ export function createPacketForm(env) {
     let check = null;
     try {
       await ask(mine.m, 'packets.writeOff', { grant: round.grantId, providerId: round.providerId, executionId: round.executionId }, undefined, 30_000);
-      holder.writeOffErrors.delete(round.packetId);
+      markOff(holder, round.packetId, round);
       holder.offs.push({ round: roundKey(round), need: holder.gen + 1 });
     } catch (e) {
-      if (unknown(e)) check = { kind: 'writeOff', round: roundKey(round), message: e.message };
-      else holder.writeOffErrors.set(round.packetId, { round: roundKey(round), text: failure(e, { refused: '没有核销', partial: '核销已记下、还没落账' }) });
+      if (unknown(e)) { check = { kind: 'writeOff', round: roundKey(round), message: e.message }; markOff(holder, round.packetId, round); }
+      else markOff(holder, round.packetId, roundKey(round), failure(e, { refused: '没有核销', partial: '核销已记下、还没落账' }), holder.gen + 1);
     }
     mine.writingOff.delete(round.packetId);
     settleWrite(mine, packet, check);
@@ -437,19 +447,21 @@ export function createPacketForm(env) {
   function packetRow(packet) {
     const holder = holderOf(pk.m), check = holder.checks.get(packet.packetId), checking = Boolean(check);
     const busy = pk.revoking.has(packet.packetId) || pk.writingOff.has(packet.packetId), claimed = packet.shares - packet.remainingShares;
-    const failed = check ? checkText(holder, check) : holder.revokeErrors.get(packet.packetId) ?? holder.writeOffErrors.get(packet.packetId)?.text;
+    // 待确认、收回与各轮核销的提示各占一行、可换行（行内的 scope 区，不进单行省略的副标题），核销的逐条标明是哪一轮，互不遮盖。
+    const notes = [check && `${check.round ? `${roundLabel(check.round)}：` : ''}${checkText(holder, check)}`, holder.revokeErrors.get(packet.packetId),
+      ...(holder.writeOffErrors.get(packet.packetId) ?? []).map(one => `${roundLabel(one.round)}：${one.text}`)].filter(Boolean);
     const mine = pk, { status, rounds } = stateOf(mine, packet);
     // 待核对的只留只读的「核对结果」：不写、不给分享码。
     const menu = checking ? [{ label: '核对结果', note: '只重读列表，不再收回或核销', run: () => { env.closeMenu(); readList(mine); drawList(); } }] : [
       ...rounds.map(round => ({ label: '人工核销（按 $0 解除待核算）',
-        note: `${formatTime(round.updatedAt)} · 授权 ${round.grantId.slice(0, 8)} · 轮次 ${round.executionId.slice(0, 8)}`, run: () => writeOff(packet, round) })),
+        note: `${formatTime(round.updatedAt)} · ${roundLabel(round)}`, run: () => writeOff(packet, round) })),
       ...shareable(mine, packet) ? [{ label: '复制分享码', run: () => view(packet, true) }, { label: '查看分享码与二维码', run: () => view(packet, false) }] : [],
       ...status === 'revoked' ? [] : [status === 'revoking'
       ? { label: '继续收回', note: '还有已领的没收回完', danger: true, run: () => revoke(packet) }
       : { label: '收回', note: '已领的也一并停用', danger: true, run: () => revoke(packet) }]];
     return env.shareRow({ key: `pk:${packet.packetId}`, name: packet.agentName, busy,
-      sub: failed ?? `每份 ${usd(packet.perShareMicroUsd)} × ${packet.shares} · 已领 ${claimed} 份 · ${formatTime(packet.expiresAt)} 过期${rounds.length ? ` · ${rounds.length} 轮待核算` : ''}`,
-      subKind: failed ? 'error' : null,
+      sub: `每份 ${usd(packet.perShareMicroUsd)} × ${packet.shares} · 已领 ${claimed} 份 · ${formatTime(packet.expiresAt)} 过期${rounds.length ? ` · ${rounds.length} 轮待核算` : ''}`,
+      scope: notes.length ? notes.map(text => h('span', { class: 'g-sub error' }, text)) : null,
       badge: busy ? [pk.writingOff.has(packet.packetId) ? '核销中' : '收回中', 'busy'] : checking ? ['结果待确认', 'busy'] : rounds.length ? ['待核算', 'conflict']
         : PACKET_STATUS[status] ?? PACKET_STATUS.expired,
       menu: menu.length ? menu : null });
