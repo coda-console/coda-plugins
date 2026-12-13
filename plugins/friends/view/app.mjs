@@ -1226,7 +1226,7 @@ function drawDetail() {
 // 领红包：客户端识别到分享码后带 { claimPacket: { requestId, code, source } } 打开好友页。确认前只验签预览、不写任何东西。
 let claim = null, previewSeq = 0;
 const claimQueue = [];
-// 关掉时没领到的算取消（回执没送到的再关一次就是重送同一个结果）；排着的下一张等这张的回执送到再换上。领取在途时标题栏、遮罩、Escape、底栏取消都不收。
+// 关闭时未确认领到就回 cancelled，不撤销发放方的领取（回执没送到的再关一次就是重送同一个结果）；排着的下一张等这张的回执送到再换上。领取在途时标题栏、遮罩、Escape、底栏取消都不收。
 const claimDialog = makeDialog({ title: '领红包', close: '关闭', foot: true, busy: () => claim?.phase === 'busy', onClose: () => finishClaim(claim, 'cancelled') });
 // applyEntry 会原地改写成员。选择和预览只保留当时的机器与身份，提交前再对照目录。
 const claimTargets = () => members.filter(m => m.loaded && isAuthor(m.author)).map(({ id, name, author, offline }) => ({ id, name, author, offline }));
@@ -1334,9 +1334,14 @@ async function confirmClaim(c, seq) {
   finishClaim(c, 'claimed');
   if (claim === c) drawClaim();
 }
-// 结果已定、回执没送到客户端：提示并给「重试」，只重送同一个回执。
-const receiptRetry = c => (c.syncError ? h('div', { class: 'stack' }, h('p', { class: 'error', role: 'alert' }, `${c.outcome === 'claimed' ? '已领到' : '已取消领取'}，但没能告诉客户端：${c.syncError}`),
-  h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (!c.syncing) sendReceipt(c); } }, '重试'))) : null);
+function receiptRetry(c) {
+  if (!c.syncError) return null;
+  const message = c.outcome === 'cancelled' && c.root
+    ? `领取结果待核对，仍不确定是否领到。尚未通知客户端：${c.syncError}。「重试」只补送客户端回执，不会再次领取。`
+    : `${c.outcome === 'claimed' ? '已领到' : '已取消领取'}，但没能告诉客户端：${c.syncError}`;
+  return h('div', { class: 'stack' }, h('p', { class: 'error', role: 'alert' }, message),
+    h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => { if (!c.syncing) sendReceipt(c); } }, '重试')));
+}
 const CLAIM_STATUS = { paused_audit: '已领取，这份额度当前因待核算暂停使用', expired: '这份之前领到的红包已过期，不能再用了',
   revoked: '这份之前领到的红包已被收回，不能再用了', exhausted: '这份之前领到的红包额度已用完' };
 // 底栏：待选、待领取时左「取消」、右主动作（领取 / 按原身份重试领取）；领完或已取消的结果页只有「关闭」。领取在途时都禁用。

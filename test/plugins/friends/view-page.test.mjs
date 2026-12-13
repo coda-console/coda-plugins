@@ -4668,17 +4668,88 @@ async function openClaimPage(t, claim, { machines = [A, B, C], preview = () => c
   const dialog = scrims(page).at(-1), foot = footOf(page, dialog);
   const body = page.all(n => cls(n) === 'dlg-body', dialog)[0];
   return {
-    dialog, log, receipts, buttons: () => shownIn(page, foot), button: label => buttonIn(page, foot, label),
+    page, dialog, log, receipts, buttons: () => shownIn(page, foot), button: label => buttonIn(page, foot, label),
     previewButton: () => buttonIn(page, body, '重新预览'), bodyButtons: () => shownIn(page, body),
     radio: index => page.all(n => n.attrs.name === 'claim-target', dialog)[index],
     redraw: () => feed(log, 'a', {}),
-    async show(requestId) {
-      context({ args: { claimPacket: { requestId, code: claimCode } } });
+    async show(requestId, code = claimCode) {
+      context({ args: { claimPacket: { requestId, code } } });
       await flush();
       assert.equal(dialog.hidden, false);
     },
   };
 }
+
+test('claim receipt: retrying a failed close keeps the claim unresolved and locked to the original identity', async t => {
+  const view = await openClaimPage(t, msg => {
+    if (msg.code === claimCode) throw new Error('模块没有回应');
+    throw Object.assign(new Error('红包已过期'), { effects: 'none' });
+  }, {
+    machines: [A, B],
+    preview: msg => msg.code === claimCode ? claimPreview : { ...claimPreview, packetId: 'p2' },
+  });
+  const { page, dialog, log, receipts } = view;
+  window.coda.completePacketClaim = async receipt => {
+    receipts.push(receipt);
+    if (receipts.length <= 2 || receipt.requestId === 'other') throw new Error(`保存失败 ${receipts.length}`);
+  };
+  await view.show('first');
+  view.radio(0).fire('change');
+  await flush();
+  view.button('领取').click();
+  await flush();
+  assert.match(dialog.textContent, /模块没有回应.*领取结果待核对/);
+  assert.equal(view.radio(1).attrs.disabled, '');
+  assert.deepEqual(receipts, []);
+  const checkRequests = reads => {
+    assert.equal(sentOf(log, 'packets.preview').length, reads);
+    assert.deepEqual(sentOf(log, 'packets.claim').map(({ machine, msg }) => [machine, msg.expectedRoot, msg.code]), [['a', AUTHOR, claimCode]]);
+  };
+  checkRequests(2);
+  headCloseOf(page, dialog).click();
+  for (const attempt of [1, 2]) {
+    await flush();
+    assert.equal(dialog.hidden, false);
+    assert.match(dialog.textContent, /领取结果待核对.*尚未通知客户端.*「重试」只补送客户端回执/);
+    assert.ok(dialog.textContent.includes(`保存失败 ${attempt}`));
+    assert.doesNotMatch(dialog.textContent, /已取消领取|已领到|已确认领取|退回/);
+    assert.deepEqual(view.bodyButtons(), ['重试']);
+    assert.deepEqual(view.buttons(), ['关闭']);
+    assert.deepEqual(receipts, Array(attempt).fill({ requestId: 'first', outcome: 'cancelled' }));
+    checkRequests(2);
+    buttonIn(page, dialog, '重试').click();
+  }
+  await flush();
+  assert.equal(dialog.hidden, true);
+  assert.deepEqual(receipts, Array(3).fill({ requestId: 'first', outcome: 'cancelled' }));
+  checkRequests(2);
+
+  await view.show('again');
+  assert.equal(view.radio(1).attrs.disabled, '');
+  view.radio(1).fire('change');
+  await flush();
+  checkRequests(3);
+  view.radio(0).fire('change');
+  await flush();
+  assert.match(dialog.textContent, /领取结果待核对/);
+  assert.deepEqual(view.buttons(), ['取消', '按原身份重试领取']);
+  checkRequests(4);
+  headCloseOf(page, dialog).click();
+  await flush();
+  assert.deepEqual(receipts.at(-1), { requestId: 'again', outcome: 'cancelled' });
+
+  await view.show('other', 'coda-packet-v1:other.signature');
+  view.radio(1).fire('change');
+  await flush();
+  view.button('领取').click();
+  await flush();
+  assert.match(dialog.textContent, /没有领到.*红包已过期/);
+  headCloseOf(page, dialog).click();
+  await flush();
+  assert.match(dialog.textContent, /已取消领取，但没能告诉客户端：保存失败 5/);
+  assert.doesNotMatch(dialog.textContent, /待核对/);
+  assert.deepEqual(receipts.at(-1), { requestId: 'other', outcome: 'cancelled' });
+});
 
 // 假 DOM 不做布局。逐次查当前正文和底栏的控件及桥调用，同坐标命中由浏览器实点验收。
 for (const action of ['取消', '领取']) {
