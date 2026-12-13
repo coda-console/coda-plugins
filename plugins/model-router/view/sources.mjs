@@ -106,14 +106,13 @@ export function createSources({ nodes, sources, refresh }) {
 
   let reads = 0;   // 管理列表与核对删除共用的读取发出序号
   const latest = new Map();   // 持有机 → 最近发出的管理列表读取序号：读取状态（读取中、失败）只随它
-  // 读原持有机的配置列表，回这一次读到的 { state: 'ok', items } 或 { state: 'error', error }。读取中与读取失败时，管理列表仍留着已有的条目（失败的标为上次读取的结果）：
-  // 读不到不等于没有，只有成功的读取才增删条目；调用方只拿这一次的结果，不会用留着的旧条目开表单或核对。
+  // 只返回本次读取的成败。核对保存与打开编辑成功读到后按原机已采纳的列表找条目，失败时不拿旧条目代替。
   async function loadList(owner) {
     const seq = ++reads;
     latest.set(owner, seq);
     lists.set(owner, { ...lists.get(owner), state: 'loading' }); drawManage();
     let read;
-    try { read = { state: 'ok', items: (await admin(owner, '/sources')).sources }; record(owner, seq, read.items); } catch (error) { read = { state: 'error', error: message(error) }; }
+    try { record(owner, seq, (await admin(owner, '/sources')).sources); read = { state: 'ok' }; } catch (error) { read = { state: 'error', error: message(error) }; }
     if (latest.get(owner) === seq) Object.assign(lists.get(owner), { state: read.state, error: read.error });
     drawOverview(); drawManage();
     return read;
@@ -251,12 +250,12 @@ export function createSources({ nodes, sources, refresh }) {
     if (locked() || deleting.has(key)) return;
     const mine = ++epoch;
     opening.set(key, ticket);
-    const list = await loadList(source.owner);
+    const read = await loadList(source.owner);
     const live = opening.get(key) === ticket;
     if (live) opening.delete(key);
     if (!live || mine !== epoch || locked()) return;
-    const entry = list.items?.find(item => item.id === source.id);
-    if (!entry) { note = { kind: 'error', text: list.error ? `读不到 ${nameOf(source.owner)} 上的配置：${list.error}` : `${nameOf(source.owner)} 上没有读到「${source.name}」的配置` }; draw(); return; }
+    const entry = read.state === 'ok' && lists.get(source.owner).items.find(item => item.id === source.id);
+    if (!entry) { note = { kind: 'error', text: read.error ? `读不到 ${nameOf(source.owner)} 上的配置：${read.error}` : `${nameOf(source.owner)} 上没有读到「${source.name}」的配置` }; draw(); return; }
     target = source.owner; form = formOf(source.owner, entry); note = null; wipe();
     draw();
   }
@@ -331,7 +330,7 @@ export function createSources({ nodes, sources, refresh }) {
       own.phase = 'unknown'; own.note = { kind: 'error', text: `核对失败：读不到 ${nameOf(owner)} 的配置（${read.error}），保存结果仍未知，可以再核对` };
       draw(); return;
     }
-    const entry = read.items.find(item => item.id === config.id) ?? null;
+    const entry = lists.get(owner).items.find(item => item.id === config.id) ?? null;
     const where = nameOf(owner), same = sameConfig(config, entry), untouched = editing ? entry?.configRevision === revision : !entry;
     if (action === 'keep' && same && (!editing || entry.configRevision > revision)) {
       note = { kind: 'ok', text: `核对结果：已${editing ? '保存' : '新建'}「${entry.name}」到 ${where}（配置第 ${entry.configRevision} 版）` };

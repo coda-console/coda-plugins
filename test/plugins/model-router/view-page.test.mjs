@@ -3355,6 +3355,86 @@ const plannedGet = (store, plan) => (body, owner) => {
   return step ? step.promise : { sources: Object.values(store[owner]) };
 };
 
+// 挂起核对或编辑的读取，显式删除同机的 s2，让删除后的重读先返回。
+async function reverseSourceReads(t) {
+  const stored = [entry(1, { configRevision: 3 }), entry(2)], plan = [], early = deferred();
+  const replies = {
+    'GET /sources': plannedGet({ 'owner-x': stored }, { 'owner-x': plan }),
+    'POST /sources': lossyHolder(stored),
+    'POST /sources/delete': body => {
+      stored.splice(stored.findIndex(item => item.id === body.target.id), 1);
+      return { deleted: true };
+    },
+  };
+  const v = await openSources(t, undefined, { admin: { replies } });
+  const edit = () => inCard(v, cardOf(v, 'A 聊天'), '编辑')[0];
+  async function reverse(button, old) {
+    const before = v.admin.calls.length;
+    plan.push(early);
+    await v.click(button);
+    await v.click(inCard(v, cardOf(v, 'B 响应'), '删除')[0]);
+    await v.click(inCard(v, cardOf(v, 'B 响应'), '删除这条来源')[0]);
+    early.resolve({ sources: old });
+    await flush();
+    assert.deepEqual(v.admin.calls.slice(before).map(call => [call.owner, call.method, call.path, call.body]), [
+      ['owner-x', 'GET', '/sources', undefined],
+      ['owner-x', 'POST', '/sources/delete', { target: { id: 's2', expectedRevision: 1 } }],
+      ['owner-x', 'GET', '/sources', undefined],
+    ], '核对或打开编辑只读原机一次，只有显式删除 s2 写入并触发一次重读');
+  }
+  return { v, stored, edit, reverse };
+}
+
+test('来源逆序读取：带 Key 新建后新列表已见配置，旧核对缺项不解锁、不推断 Key 生效', async t => {
+  const { v, stored, reverse } = await reverseSourceReads(t);
+  const old = [...stored];
+  await v.click(v.buttons('新建 Source')[0]);
+  await v.type(v.labelled('标识 id')[0], 'n1');
+  await v.type(v.labelled('名称')[0], '我的');
+  await v.type(v.labelled('接口地址 baseUrl')[0], 'https://n.example.com/v1');
+  await v.type(v.labelled('API Key')[0], SECRET);
+  await v.click(v.buttons('新建来源')[0]);
+  assert.equal(v.labelled('API Key')[0].value, '');
+  assert.deepEqual(v.admin.posts().map(({ owner, body }) => [owner, body.id, body.createOnly, body.apiKeyAction]), [['owner-x', 'n1', true, 'set']]);
+  await reverse(v.buttons('核对保存结果')[0], old);
+  assert.ok(v.text().includes('我的（n1 · Mac）'));
+  assert.ok(!v.text().includes('没有这次保存，可以再保存'));
+  assert.ok(v.text().includes('公开字段与这次提交的一致；Key：持有机显示已配置') && v.text().includes('这次保存仍未决'));
+  assert.deepEqual(v.buttons('核对保存结果').map(button => button.attrs.disabled), [undefined]);
+  assert.deepEqual([v.buttons('新建来源')[0].attrs.disabled, v.labelled('目标持有机')[0].attrs.disabled, v.labelled('名称')[0].attrs.value], ['', '', '我的']);
+  assert.ok(!v.text().includes(SECRET) && v.labelled('API Key')[0].value === '');
+});
+
+test('来源逆序读取：编辑保留 Key，新列表已见不同的第 5 版，旧核对第 4 版与提交一致也不结案为成功', async t => {
+  const { v, stored, edit, reverse } = await reverseSourceReads(t);
+  await v.click(edit());
+  await v.type(v.labelled('名称')[0], '我的修改');
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.admin.posts().map(({ owner, body }) => [owner, body.id, body.expectedRevision, body.apiKeyAction]), [['owner-x', 's1', 3, 'keep']]);
+  const old = [...stored];
+  assert.equal(old[0].configRevision, 4);
+  stored[0] = entry(1, { name: '别处修改', configRevision: 5 });
+  await reverse(v.buttons('核对保存结果')[0], old);
+  assert.ok(v.text().includes('Mac 上的「s1」是配置第 5 版，与这次提交的不一致，没法确认这次保存'));
+  assert.ok(!v.text().includes('核对结果：已保存'));
+  assert.deepEqual([v.labelled('名称')[0].attrs.value, v.buttons('核对保存结果').length, v.buttons('保存')[0].attrs.disabled], ['我的修改', 0, undefined]);
+});
+
+for (const missing of [false, true]) test(`来源逆序读取：打开编辑时新列表已${missing ? '确认缺项' : '更新配置'}，旧读取不填回第 3 版`, async t => {
+  const { v, stored, edit, reverse } = await reverseSourceReads(t);
+  const old = [...stored];
+  if (missing) stored.shift();
+  else stored[0] = entry(1, { name: '最新名称', configRevision: 5 });
+  await reverse(edit(), old);
+  if (missing) {
+    assert.equal(v.labelled('标识 id').length, 0);
+    assert.ok(v.text().includes('Mac 上没有读到「A 聊天」的配置'));
+  } else {
+    assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.labelled('名称')[0].attrs.value], ['s1', '最新名称']);
+    assert.ok(v.text().includes('写入目标持有机：Mac'));
+  }
+});
+
 test('带 Key 新建结果未决、目录缺项、核对到配置后：重读、再核对、打开编辑遇 503 都保留上次读取的测试与编辑入口并标明，不结案、不拿缓存开表单；恢复后照常，有效读取确认缺项才撤', async t => {
   const store = { 'owner-x': {}, 'owner-y': {} }, plan = { 'owner-x': [] };
   const replies = {
