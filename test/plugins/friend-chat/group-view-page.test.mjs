@@ -1602,13 +1602,16 @@ for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupD
       const old = page.button('结束等待');
       assert.ok(!disabled(old));
       read = before.promise;
-      await click(page, '刷新');
+      // 自动轮询保留上次快照，回执后的同内容新读仍须更新行锁与结束等待资格。
+      page.intervals[0]();
+      await flush();
       read = after.promise;
       const reply = result === '成功' ? { ok: true } : { ok: false, error: '处理失败' };
       if (result === '明确无副作用') reply.effects = 'none';
       if (result === '部分生效') reply.effects = 'some';
       page.reply({ type: 'reply', rid, ...reply }, A);
       await flush();
+      assert.equal(page.button('结束等待'), undefined);
       before.resolve(snapshot());
       await flush();
       old.click();
@@ -2917,6 +2920,63 @@ const CAROL_AT = `Carol · 机器 …${key('f3').slice(-4)}`, DAVE_AT = `Dave ·
 const TO_CAROL = [{ group: GROUP, author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's' }, 'a'];
 const invitee = page => page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
 const shown = page => page.all(n => n.tag === 'option' && 'selected' in n.attrs, invitee(page)).map(o => o.textContent);
+
+for (const state of ['同身份未决', '同机另一身份未决', '无未决']) {
+  for (const submit of ['点击', '回车']) {
+    test(`相同轮询快照：${state}，保留另一群邀请焦点，${submit}只邀请 Dave 一次`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      let root = ME;
+      const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
+        groupSnapshot: () => snapshot({ root, friends: [CAROL_F, DAVE_F] }),
+      }, post: { groupAcceptInvite: () => Promise.resolve() } });
+      const poll = async () => { page.intervals[0](); await flush(); };
+      if (state !== '无未决') {
+        await click(page, accept);
+        await timeout(t);
+        assert.ok(!disabled(page.button('结束等待')));
+        if (state === '同机另一身份未决') {
+          root = key('a2');
+          await poll();
+          assert.equal(page.button('结束等待'), undefined);
+        }
+      }
+      await openGroup(page, '小组');
+      const start = log.sent.length;
+      const keepFocus = async node => {
+        node.focus();
+        await poll();
+        assert.ok(node.isConnected && document.activeElement === node && !disabled(node), `轮询后仍可操作 ${node.tag}`);
+      };
+      const draft = inputOf(page, '群名');
+      type(draft, '虚拟草稿');
+      draft.selectionStart = draft.selectionEnd = 2;
+      await keepFocus(draft);
+      assert.deepEqual([draft.value, draft.selectionStart, draft.selectionEnd], ['虚拟草稿', 2, 2]);
+      const select = invitee(page);
+      assert.deepEqual(shown(page), [CAROL_AT]);
+      // 假 DOM 没有原生键盘默认动作，确认焦点仍在后模拟 End 选末项和回车激活按钮。
+      if (submit === '点击') {
+        await keepFocus(select);
+        assert.ok(!(await press(select, 'End')).prevented);
+      }
+      select.value = page.all(n => n.tag === 'option', select).at(-1).attrs.value;
+      select.fire('change');
+      const button = page.button('邀请入群');
+      if (submit === '回车') {
+        await keepFocus(button);
+        assert.ok(!(await press(button, 'Enter')).prevented);
+      }
+      assert.deepEqual(shown(page), [DAVE_AT]);
+      assert.deepEqual(log.sent.slice(start).map(x => x.msg.type), ['groupSnapshot', 'groupSnapshot']);
+      button.click();
+      await flush();
+      assert.deepEqual(log.sent.slice(start + 2).map(x => [x.machine, x.msg.type, x.msg.payload]), [
+        ['b', 'groupInvite', { expectedRoot: root, group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }],
+        ['b', 'groupSnapshot', undefined],
+      ]);
+    });
+  }
+}
 
 for (const late of [false, true]) {
   test(`邀请 Carol ${late ? '超时后迟到' : '正常'}明确拒绝：改选 Dave 不沿用拒绝原因，另点邀请才写入`, async t => {

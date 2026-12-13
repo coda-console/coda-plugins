@@ -79,10 +79,10 @@ async function load() {
   // 晚到的改名成功会暂时推进基线。回执后的首次有效读取即使内容没变，也要让当前群名框重新跟上快照。
   const releaseRename = data && rename && fresh <= rename.held && mine > rename.held;
   if (data) fresh = mine;
-  const observed = observe(machine, data);
+  const pendingChanged = observe(machine, data);
   const next = JSON.stringify([data, error]);
   ui.loaded = true;
-  if (next === seen && !observed) {
+  if (next === seen && !pendingChanged) {
     if (releaseRename) bindRename();
     return;
   }
@@ -194,7 +194,7 @@ const OBSERVE = {
 // 只在 load 里、且是最新一次读时调用：更早发出的读已按代次丢掉（写结案后总会另起一次读）。
 // 改名另记下这次读里这个群实际的群名（seen，缺群为 undefined），结束等待时只拿它当比较基线，不当成这次的结果。
 function observe(machine, data) {
-  let any = false;
+  let changed = false;
   const listed = data && new Set(data.pendingInvites.map(one => one.group));
   if (data) {
     reconcileBlocks(machine, data);
@@ -214,7 +214,7 @@ function observe(machine, data) {
         if (job.who === scope() && ui.notice?.invite === job.row && listed.has(job.row)) {
           ui.notice.text = `上一笔邀请的处理结果：${job.ok}`;
         }
-        any = true;
+        changed = true;
       }
       continue;
     }
@@ -223,15 +223,19 @@ function observe(machine, data) {
       pending.delete(job.slot);
       replies.delete(job.rid);
       if (ui.notice?.slot === job.slot) ui.notice = { kind: 'ok', invite: job.row };
-      any = true;
+      changed = true;
       continue;
     }
     if (job.op === 'respond' && !job.canObserve) continue;
-    job.observed = mine ? OBSERVE[job.op](job, data) : null;
-    job.seen = mine && job.op === 'rename' ? data.groups.find(one => one.group === job.row)?.title : undefined;
-    any = true;
+    const observed = mine ? OBSERVE[job.op](job, data) : null;
+    const title = mine && job.op === 'rename' ? data.groups.find(one => one.group === job.row)?.title : undefined;
+    if (job.observed !== observed || job.seen !== title) {
+      job.observed = observed;
+      job.seen = title;
+      changed = true;
+    }
   }
-  return any;
+  return changed;
 }
 // 人工核对后结束等待：零写入，丢掉这次请求的晚到回复，草稿留着（改名稿失焦不再自动重交）。
 function closeWait(job) {
