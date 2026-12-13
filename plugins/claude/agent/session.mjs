@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
-import { accountHash, localQuotaId, quotaWindows } from './limits.mjs';
+import { accountHash, localQuotaId, newProfileDirectory, pendingProfile, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
 import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
 import { workspaceOffered } from './workspace.mjs';
@@ -327,9 +327,6 @@ export class ClaudeSession {
       }
       await this.mcpReady(this.borrowed?.isolated?.signal, true);
       this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
-      // An email lets Coda merge the account's windows across backends.
-      const email = initialization.account?.email;
-      this.account = typeof email === 'string' && email.trim() ? accountHash(email) : null;
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
       if (this.phase !== 'starting') throw notRunning(this.endReason);
       this.phase = 'running';
@@ -367,6 +364,7 @@ export class ClaudeSession {
     this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : {} : null);
     // A compaction in the query moved off ends with it.
     this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
+    this.freshProfileDir = this.borrowed && newProfileDirectory(this.layout.env.CLAUDE_CONFIG_DIR);
     this.query = this.sdk.query({ prompt: this.input, options: { ...this.launch, ...at, settings,
       ...(['running', 'waking'].includes(this.phase) ? { permissionMode: this.current.mode, model: entry ? entry.model : this.current.model } : {}),
       ...(this.pendingInputs && { spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
@@ -387,10 +385,28 @@ export class ClaudeSession {
   }
   async initialized() {
     let timer;
-    return Promise.race([this.query.initializationResult(),
+    const result = await Promise.race([this.query.initializationResult(),
       this.pump.then(() => { throw failure('Claude 会话在初始化时结束', -32001); }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(failure('Claude 初始化超时', -32001)), this.initializationTimeoutMs); })])
       .finally(() => clearTimeout(timer));
+    // Borrowed queries initialize again on wake. A service reroute in a regular session
+    // must not replace the identity of its original Claude login.
+    if (!this.borrowed && this.phase !== 'starting') return result;
+    const { account } = result;
+    const email = account?.email;
+    this.account = typeof email === 'string' && email.trim() ? accountHash(email) : null;
+    const env = this.launch.env;
+    if (this.borrowed && !this.account && account?.apiProvider === 'firstParty'
+        && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY
+        && account.tokenSource !== 'none' && !account.tokenSource?.startsWith('CLAUDE_CODE_OAUTH_TOKEN')
+        && (!account.apiKeySource || account.apiKeySource === 'none')) {
+      this.quotaProfile = pendingProfile(this.freshProfileDir, (id, windows) => {
+        this.quotaProfile = null;
+        this.account = id;
+        if (this.phase === 'running') this.reportQuota(windows);
+      });
+    }
+    return result;
   }
   // Claude Code starts a session whatever its MCP servers do: one can still be connecting, or have failed for a moment. A
   // restricted session's (`required`) are waited for, a failed one connected again, until they are all connected, within one
@@ -530,6 +546,7 @@ export class ClaudeSession {
     if (this.phase !== 'closing') this.phase = 'sleeping';
   }
   async retireIsolatedQuery() {
+    this.quotaProfile?.close(); this.quotaProfile = null;
     const { query, pump, nativeExit } = this;
     this.query = null;
     this.input.close();
@@ -838,6 +855,7 @@ export class ClaudeSession {
     this.endReason = intended ? 'Coda 关闭了会话' : error?.message || 'Claude SDK 查询结束，没有给出错误';
     if (!intended) process.stderr.write(`Claude 会话结束：${this.endReason}\n`);
     const held = this.held, compacting = this.compacting;
+    this.quotaProfile?.close(); this.quotaProfile = null;
     this.phase = 'ended'; this.input.close(); this.steering.clear(); this.held = null; this.ending = null;
     this.compacting?.answer({ compacted: false, reason: error?.message ?? 'Claude 会话已结束' }); this.compacting = null; this.aside = [];
     this.execution = null;
@@ -886,6 +904,10 @@ export class ClaudeSession {
     if (this.phase !== 'running' || this.serviceModel) return;
     const windows = quotaWindows(info);
     if (!windows.length) return;
+    if (this.quotaProfile) this.quotaProfile.add(windows);
+    else this.reportQuota(windows);
+  }
+  reportQuota(windows) {
     try {
       const accountId = this.account ?? (this.localQuotaId ??= localQuotaId(this.env.CODA_PLUGIN_STATE));
       if (accountId) this.notify('_coda/quota', { sessionId: this.sessionId, resourceType: 'limits', accountId, windows });
@@ -1093,6 +1115,8 @@ export class ClaudeSession {
     }
   }
   result(m) {
+    // The isolated query can retire immediately after this result, before the next profile check.
+    this.quotaProfile?.flush();
     // What this turn used; the base moves with every result, whose turn it is told as (below) or not.
     const spent = this.usage.measure(m, this.turnAsked ?? this.current.model, [...this.turnModels]);
     this.turnModels = new Set();
