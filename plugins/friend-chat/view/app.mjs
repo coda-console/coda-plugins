@@ -149,7 +149,7 @@ function finish(job, error) {
     if (ownsNotice && job.op !== 'block') {
       ui.notice = { kind: 'ok', text: job.ok };
       if (job.op === 'respond') ui.notice.invite = job.row;
-    } else if (!job.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
+    } else if (job.op !== 'respond' && !job.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
     job.done('ok');
   } else if (error.effects === 'none') {
     if (ownsNotice && job.op === 'respond') ui.notice = null;
@@ -199,9 +199,12 @@ function observe(machine, data) {
     if (job.machine !== machine) continue;
     const mine = !!data && data.root === job.root;
     if (job.confirmedAt !== undefined) {
-      // 即使新旧待办完全相同也要重画，让新行可操作、旧回调失效。
+      // 邀请成功只随行锁显示在原行。即使投影完全相同，解锁后也不能把这次结果算到当前待办上。
       if (mine && fresh > job.confirmedAt) {
         pending.delete(job.slot);
+        if (job.who === scope() && ui.notice?.invite === job.row && listed.has(job.row)) {
+          ui.notice.text = `上一笔邀请的处理结果：${job.ok}`;
+        }
         any = true;
       }
       continue;
