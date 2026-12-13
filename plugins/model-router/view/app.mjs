@@ -80,7 +80,7 @@ function onChange({ type, entry }) {
 // ——— 锚点 ———
 // 取一台能回答 status 的节点作锚点：当前的优先，其次按 rank 排的、这一轮没失败的候选；中途失败了换下一个并留提示。
 // 成功时回答这份 status 与实际请求的节点（ID、名字）及发出时的删除标记 drops（每次实际发请求时记），复用这次请求的都拿到同一份；连不上回答 null。
-// 回包已过期（见下）就不采纳，按最新目录接着选点、用新的读取确认；这一轮有过过期回包，回答带 stale（最后连不上就是那份过期的），
+// 查询已过期（见下）就不采纳，按最新目录接着选点、用新的读取确认；这一轮有过过期查询，回答带 stale（最后连不上只返回已有的过期回包），
 // 显式重载据此不载入、提示重试，这轮换锚点也不自动换已载入过的草稿。
 function connect({ autoLoad = true } = {}) {
   // 常规连接仍可接着选锚点。显式重载不复用已作废的读取，换新后只让新连接更新状态。
@@ -88,14 +88,14 @@ function connect({ autoLoad = true } = {}) {
   const current = connecting = { reloadable: true };
   current.promise = (async () => {
     const round = reloads;   // 这轮连接开始后又有保存、核对或重新加载开始，换锚点时不自动换草稿（从未载入过的除外），载入留给仍有效的重新加载
-    let stale = null;
+    let stale = false, staleReply = null;
     for (;;) {
       const list = rank(nodes()), next = list.find(node => node.id === anchor) ?? list.find(node => !failed.has(node.id));
       if (!next) {
         anchor = null; unreachable = list.length > 0;
         if (lastFailure) notice = `${lastFailure} 没有回应，也没有别的节点可换`;
         lastFailure = null;
-        return stale;
+        return staleReply;
       }
       const sentAt = drops;
       try {
@@ -104,7 +104,8 @@ function connect({ autoLoad = true } = {}) {
         // 请求发出后这个节点从目录里删过（哪怕又以同 ID 回来）或已不在目录里、持有机变了：回包不算连上，不设锚点、status，不载入，接着选点（同 ID 回来的会被新请求重查）。
         if (!currentNode(next, sentAt, nodes())) {
           if (anchor === next.id) anchor = null;
-          stale = { node: next.id, name: next.name, sentAt, status: result, stale: true };
+          stale = true;
+          staleReply = { node: next.id, name: next.name, sentAt, status: result, stale };
           continue;
         }
         const changed = anchor !== next.id;
@@ -123,11 +124,17 @@ function connect({ autoLoad = true } = {}) {
         lastFailure = null;
         // 显式重载换锚点时，已有草稿只由 reload 校验通过后替换。
         if (changed && (!loaded || (autoLoad && !dirty && round === reloads && !stale))) loadDraft();
-        return { node: next.id, name: next.name, sentAt, status: result, stale: Boolean(stale) };
+        return { node: next.id, name: next.name, sentAt, status: result, stale };
       } catch (error) {
         if (connecting !== current) return null;
-        failed.add(next.id);
-        lastFailure = `${next.name}（${message(error)}）`;
+        if (currentNode(next, sentAt, nodes())) {
+          failed.add(next.id);
+          lastFailure = `${next.name}（${message(error)}）`;
+        } else {
+          // 旧节点的失败不排除同 ID 恢复的节点，已作废的重载也不再发起查询。
+          if (!current.reloadable) return null;
+          stale = true;
+        }
         if (anchor === next.id) anchor = null;
       }
     }

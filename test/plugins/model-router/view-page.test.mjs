@@ -6192,21 +6192,40 @@ test('首次连接在途时 Mac 被删、rig 可达：旧回包不采纳，接�
   assert.equal(v.log.calls.length, 0);
 });
 
-test('首次连接在途时 Mac 被删又以同 ID 第 4 版恢复且可达：旧回包不采纳，新查 Mac 连上并载入恢复后的第 4 版，零写入', async t => {
+for (const rejected of [false, true]) test(`首次连接在途时 Mac 被删又以同 ID 第 4 版恢复且可达：${rejected ? '单节点旧查询失败' : '旧回包不采纳'}，新查 Mac 连上并载入恢复后的第 4 版，零写入`, async t => {
   const held = deferred(), x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] });
   let reads = 0;
-  const v = await open(t, [x, Y], { answers: { x: { status: (input, n) => (++reads === 1 ? held.promise : statusOf(n)) } } });
+  const v = await open(t, rejected ? [x] : [x, Y], { answers: { x: { status: (input, n) => (++reads === 1 ? held.promise : statusOf(n)) } } });
   const old = statusOf(x);
   v.log.feed({ type: 'DELETED', id: 'rec-x', entry: entryOf(x) });
   await flush();
   Object.assign(x, { version: [4, 'owner-x'], spec: { fresh: { tiers: free([[1, 'm']]) } } });
   v.log.feed({ type: 'ADDED', id: 'rec-x', entry: entryOf(x) });
   await flush();
-  held.resolve(old);
+  assert.equal(v.log.queries.length, 1);
+  assert.equal(v.labelled('组名').length, 0);
+  if (rejected) held.reject(new Error('旧节点离线'));
+  else held.resolve(old);
   await flush();
   assert.deepEqual(v.log.queries.map(q => [q.ref.id, q.operation]), [['rec-x', 'status'], ['rec-x', 'status']], '删除后新发的那次才算');
   assert.ok(v.text().includes('锚点：Mac') && !v.text().includes('正在连接锚点…'));
   assert.deepEqual(v.labelled('组名').map(input => input.attrs.value), ['fresh'], '载入恢复后的第 4 版，不是旧回包的第 3 版');
+  await v.type(v.labelled('组名')[0], 'edited');
+  assert.match(v.text(), /有尚未保存的修改/);
+  assert.equal(v.log.calls.length, 0);
+});
+
+test('首次连接的单节点未被撤换：status 失败后只查一次，提示重试且不开放编辑，零写入', async t => {
+  const held = deferred();
+  const answers = { x: { status: () => held.promise } };
+  const v = await open(t, [X], { answers });
+  delete answers.x;
+  held.reject(new Error('离线'));
+  await flush();
+  assert.deepEqual(v.log.queries.map(q => [q.ref.id, q.operation]), [['rec-x', 'status']]);
+  assert.match(v.text(), /连不上任何节点，暂时不能编辑/);
+  assert.equal(v.buttons('重试连接').length, 1);
+  assert.equal(v.labelled('组名').length, 0);
   assert.equal(v.log.calls.length, 0);
 });
 
