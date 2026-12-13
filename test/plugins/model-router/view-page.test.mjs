@@ -6846,6 +6846,95 @@ async function openSameId(t, replies) {
   return Object.assign(v, { shelf, shelfAct });
 }
 
+for (const scenario of ['retry-success', 'withdrawn-conflict', 'withdrawn-unknown']) test(`删除进度：${scenario}`, async t => {
+  const { store, replies } = sameIdMachines(), mac = store['owner-x'];
+  const original = src(1, { name: 'A 聊天' }), rebuilt = src(1, { name: 'A 重建', configRevision: 2 });
+  const peer = src(7, { ...rig, id: 's1', name: 'rig 的 s1' });
+  const retry = scenario === 'retry-success', unknown = scenario === 'withdrawn-unknown';
+  const ack = deferred(), remove = replies['POST /sources/delete'];
+  replies['POST /sources/delete'] = async (body, owner) => {
+    if (body.target.expectedRevision === (retry ? 2 : 1)) await ack.promise;
+    return unknown ? [500, { error: { message: '删除失败' } }] : remove(body, owner);
+  };
+  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: [original, peer] }), Y], { admin: { replies } });
+  v.admin.calls.length = 0;
+  const requests = () => v.admin.calls.map(c => [c.owner, c.method, c.path, c.body]);
+  const post = revision => ['owner-x', 'POST', '/sources/delete', { target: { id: 's1', expectedRevision: revision } }];
+  const read = ['owner-x', 'GET', '/sources', undefined];
+  const busy = async (target, listed) => {
+    const onCard = target === listed;
+    assert.equal(v.buttons('删除中…').length, 1);
+    const card = listed && cardOf(v, listed.name);
+    const place = onCard ? v.page.all(n => n.attrs?.class === 'confirm', card)[0] : v.classes('card unsettled')[0];
+    assert.ok(place);
+    assert.equal(inCard(v, place, '删除中…').length, 1);
+    assert.ok(place.textContent.includes(target.name) && place.textContent.includes('配置第 ' + target.configRevision + ' 版'));
+    assert.match(place.textContent, /s1.*Mac/);
+    if (onCard) assert.equal(unsettledPanel(v), '');
+    else if (card) assert.equal(inCard(v, card, '取消').length, 0);
+    for (const label of ['核对删除结果', '再次删除…', '保留此来源', '删除这条来源']) assert.equal(v.buttons(label).length, 0);
+    const locked = [v.buttons('删除中…')[0]];
+    if (onCard) locked.push(inCard(v, card, '取消')[0]);
+    if (card) {
+      assert.equal(inCard(v, card, '删除').length, 0);
+      locked.push(inCard(v, card, '编辑')[0]);
+    }
+    for (const button of locked) {
+      assert.equal(button.attrs.disabled, '');
+      await v.click(button);
+    }
+    for (const label of ['编辑', '删除']) assert.equal(inCard(v, cardOf(v, peer.name), label)[0].attrs.disabled, undefined);
+    assert.deepEqual(requests(), retry ? [post(1), read, post(2)] : [post(1)]);
+  };
+  await v.click(inCard(v, cardOf(v, original.name), '删除')[0]);
+  if (retry) mac.s1 = entry(1, rebuilt);
+  await v.click(v.buttons('删除这条来源')[0]);
+  if (retry) {
+    assert.match(unsettledPanel(v), /已不是确认时的配置第 1 版/);
+    await v.click(v.buttons('核对删除结果')[0]);
+    await v.click(v.buttons('再次删除…')[0]);
+    assert.match(unsettledPanel(v), /再删一次 Mac 上的「A 重建」.*配置第 2 版/);
+    await v.click(inPanel(v, '删除这条来源')[0]);
+    await busy(rebuilt, original);
+    ack.resolve();
+    await flush();
+    assert.equal(v.buttons('删除中…').length, 0);
+    assert.equal(unsettledPanel(v), '');
+    assert.match(v.text(), /已删除「A 重建」/);
+    assert.deepEqual(requests(), [post(1), read, post(2), read]);
+    return;
+  }
+  await busy(original, original);
+  for (const listed of [null, original, unknown ? null : rebuilt]) {
+    if (listed === rebuilt) mac.s1 = entry(1, rebuilt);
+    v.nodes[0].sources = listed ? [listed, peer] : [peer];
+    await v.click(v.buttons('刷新')[0]);
+    assert.equal(cards(v).length, listed ? 2 : 1);
+    await busy(original, listed);
+  }
+  ack.resolve();
+  await flush();
+  assert.equal(v.buttons('删除中…').length, 0);
+  assert.match(unsettledPanel(v), unknown ? /删除结果未知/ : /已不是确认时的配置第 1 版/);
+  assert.equal(v.buttons('核对删除结果').length, 1);
+  await v.click(v.buttons('核对删除结果')[0]);
+  if (unknown) {
+    assert.match(unsettledPanel(v), /Mac 上「A 聊天」.*配置第 1 版.*删除未完成/);
+    assert.equal(v.buttons('保留此来源').length, 0);
+    await v.click(v.buttons('再次删除…')[0]);
+    assert.match(unsettledPanel(v), /再删一次 Mac 上的「A 聊天」.*配置第 1 版/);
+    await v.click(inPanel(v, '取消')[0]);
+    assert.equal(v.buttons('核对删除结果').length, 1);
+  } else {
+    await v.click(v.buttons('保留此来源')[0]);
+    assert.match(v.text(), /已结束删除，保留 Mac 上的「A 重建」.*配置第 2 版/);
+    assert.equal(inCard(v, cardOf(v, rebuilt.name), '编辑')[0].attrs.disabled, undefined);
+    assert.equal(unsettledPanel(v), '');
+  }
+  // 保留后按原流程重读一次列表。
+  assert.deepEqual(requests(), unknown ? [post(1), read] : [post(1), read, read]);
+});
+
 for (const listed of [false, true]) test(`delete-rebuilt：第 1 版已删但回执丢失，保留第 2 版，从${listed ? '普通卡片' : '目录缺项入口'}重新编辑`, async t => {
   const { store, replies } = sameIdMachines(1);
   const v = await openSameId(t, replies);

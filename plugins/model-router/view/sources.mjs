@@ -631,8 +631,13 @@ export function createSources({ nodes, sources, refresh }) {
   }
 
   // ——— 画面 ———
-  function sourceCard(source) {
-    const key = rowKey(source), result = observeKey(resultFor(source), source.keySet), removal = deleting.get(key), asked = confirming.get(key), path = directPath(source), done = id => copied.get(`${key}/${id}`);
+  function deleteProgress({ owner, id, name, revision }, onCard) {
+    return h('div', { class: 'confirm' }, h('p', { class: 'small' }, `已请求删除「${name}」（${id} · ${nameOf(owner)}，配置第 ${revision} 版），等待持有机回复。`),
+      h('div', { class: 'line bar' }, onCard ? act('取消', null, { disabled: true }) : null,
+        act('删除中…', null, { class: 'act danger', disabled: true })));
+  }
+  function sourceCard(source, onCard) {
+    const key = rowKey(source), result = observeKey(resultFor(source), source.keySet), removal = deleting.get(key), asked = removal ? null : confirming.get(key), path = directPath(source), done = id => copied.get(`${key}/${id}`);
     const disabled = !result || result.state === 'loading';
     const keySet = result?.keys.current ?? source.keySet, conflict = result?.keys.conflict && source.authMode !== 'none';
     const ready = keySet === source.keySet ? source.ready : source.enabled && (source.authMode === 'none' || keySet);
@@ -649,10 +654,11 @@ export function createSources({ nodes, sources, refresh }) {
         act(result?.kind === 'models' && result.state === 'loading' ? '拉取中…' : '拉取型号', checkAction(result, 'models'), { disabled }),
         confirming.has(key) || removal ? null : act('删除', () => { if (confirming.has(key)) return; confirming.set(key, { owner: source.owner, id: source.id, name: source.name, configRevision: source.configRevision }); drawOverview(); }, { disabled: savingKey() === key })),
       !result ? h('p', { class: 'warn small' }, checkHint) : null,
-      removal && removal.state !== 'busy' ? h('p', { class: 'warn small' }, '删除待核对，见上方「待核对的删除」')
+      onCard ? deleteProgress(removal.source, true)
+        : removal && removal.state !== 'busy' ? h('p', { class: 'warn small' }, '删除待核对，见上方「待核对的删除」')
         : asked ? h('div', { class: 'confirm' }, h('p', { class: 'small' }, `删除「${asked.name}」（配置第 ${asked.configRevision} 版）？持有机上的配置与 API Key 一并删除，不能恢复；这期间它被改过或重建就不会删。`),
-          h('div', { class: 'line bar' }, act('取消', () => { if (deleting.has(key) || confirming.get(key) !== asked) return; confirming.delete(key); drawOverview(); }, { disabled: Boolean(removal) }),
-            act(removal ? '删除中…' : '删除这条来源', () => { if (confirming.get(key) === asked) remove(asked); }, { class: 'act danger', disabled: Boolean(removal) }))) : null,
+          h('div', { class: 'line bar' }, act('取消', () => { if (deleting.has(key) || confirming.get(key) !== asked) return; confirming.delete(key); drawOverview(); }),
+            act('删除这条来源', () => { if (confirming.get(key) === asked) remove(asked); }, { class: 'act danger' }))) : null,
       result?.state === 'ok' ? h('p', { class: result.ok ? 'ok small' : 'warn small' }, result.text) : null,
       h('details', { class: 'direct', open: expanded.has(source.recordId), ontoggle: event => { if (event.target.open) expanded.add(source.recordId); else expanded.delete(source.recordId); } }, h('summary', {}, '评测直连信息'),
         copyLine('record', '记录 ID', source.recordId), copyLine('path', '直连路径', path),
@@ -663,7 +669,6 @@ export function createSources({ nodes, sources, refresh }) {
   function unsettledActions(key, item, source, allowKeep) {
     const version = overviewVersion;
     const where = nameOf(item.source.owner), live = () => version === overviewVersion, asked = item.asked;
-    if (item.state === 'busy') return h('div', { class: 'line' }, act('删除中…', null, { disabled: true }));
     if (item.state === 'confirm') return [h('p', { class: 'small' }, `再删一次 ${where} 上的「${asked.name}」（${asked.id}，配置第 ${asked.revision} 版）？只发给这台持有机的这一版，配置与 API Key 一并删除，不能恢复。`),
       h('div', { class: 'line bar' }, act('取消', () => { if (live() && item.asked === asked) { Object.assign(item, { state: 'remains', asked: null }); drawOverview(); } }),
         act('删除这条来源', () => live() && again(key, item, asked), { class: 'act danger' }))];
@@ -672,6 +677,7 @@ export function createSources({ nodes, sources, refresh }) {
       item.state === 'remains' && allowKeep ? act('保留此来源', () => live() && keep(key, item)) : null);
   }
   function unsettledRow([key, item]) {
+    if (item.state === 'busy') return deleteProgress(item.source, false);
     const { owner, id } = item.source;
     const { source, text, allowKeep } = deleteOptions(item);
     return h('div', { class: 'confirm' }, h('p', { class: 'small' }, `${source?.name ?? item.source.name}（${id} · ${nameOf(owner)}）`),
@@ -679,7 +685,14 @@ export function createSources({ nodes, sources, refresh }) {
   }
   function drawOverview() {
     overviewVersion++;   // 旧面板的回调不能替新一轮核对保留或确认删除
-    const all = sources(), shelf = unlisted(), unsettled = [...deleting].filter(([, item]) => item.state !== 'busy' || item.again), places = [...new Set([...all].sort((a, b) => Number(b.local) - Number(a.local) || a.location.localeCompare(b.location)).map(source => source.owner))];
+    const all = sources(), shelf = unlisted(), places = [...new Set([...all].sort((a, b) => Number(b.local) - Number(a.local) || a.location.localeCompare(b.location)).map(source => source.owner))];
+    // 只有首次删除且原版卡仍在，进度才留在卡上。再删或目录撤卡、换版时只在待核对区显示。
+    const inline = new Map();
+    for (const source of all) {
+      const key = rowKey(source), item = deleting.get(key);
+      if (item?.state === 'busy' && !item.again && item.source.revision === source.configRevision) inline.set(key, source);
+    }
+    const unsettled = [...deleting].filter(([key]) => !inline.has(key));
     fill(parts.overview,
       h('h2', {}, '全空间来源', h('span', { class: 'secondary' }, `${all.length} 条`), act('刷新', () => refresh())),
       note ? h('p', { class: note.kind === 'ok' ? 'ok' : 'warn' }, note.text) : null,
@@ -697,7 +710,7 @@ export function createSources({ nodes, sources, refresh }) {
       unsettled.length ? h('div', { class: 'card unsettled' }, h('h3', {}, '待核对的删除'), unsettled.map(unsettledRow)) : null,
       all.length ? places.map(owner => {
         const group = all.filter(source => source.owner === owner).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-        return h('div', { class: 'place' }, h('h3', {}, group[0].location, group[0].local ? tag('本机') : null, group[0].offline ? tag('离线', 'warn') : null), group.map(sourceCard));
+        return h('div', { class: 'place' }, h('h3', {}, group[0].location, group[0].local ? tag('本机') : null, group[0].offline ? tag('离线', 'warn') : null), group.map(source => sourceCard(source, inline.get(rowKey(source)) === source)));
       }) : empty(shelf.length ? '空间目录里还没有已发布的来源。' : '空间里还没有来源：在下面选一台目标持有机，点「新建 Source」添加第一条上游连接。'));
   }
   function drawManage() {
