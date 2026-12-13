@@ -492,14 +492,14 @@ function requestAdd(args) {
   flushAdd();
 }
 // 请求只在真正弹出（或添加好友已开着）时才算用掉。接受邀请在途、别的弹层有写在途（如领红包）都排着，接受结束或弹层关掉时再试；
-// 领红包在途时排上的，等领红包这一层关了才弹，不盖掉领取的结果。授予表单还开着（包括未提交的草稿）、发红包本次打开以来有过写在途（见 wrote）也等它关了才弹：
+// 领红包在途时排上的，等领红包这一层关了才弹，不盖掉领取的结果。授予表单还开着、发红包已编辑或本次打开以来有过写在途（见 wrote）也等它关了才弹：
 // 写结案不再忙，不等于可以收掉——被拒回到的草稿与原因、待确认的状态与查回、签发好的分享码都还在上面。
 const acceptShown = () => invite.tab === 'accept' && (accept.state !== 'empty' || Boolean(invite.message.textContent));
 function flushAdd() {
   const first = members.find(m => m.loaded);
   if (!pendingAdd || !firstRead || !first) return;
   if (acceptBusy() || !canShow(invite.dialog)) { if (claim?.phase === 'busy') pendingAdd.afterClaim = true; return; }
-  if (layers.includes(shareForm.dialog) || wrote(packetForm.dialog)) return;
+  if (layers.includes(shareForm.dialog) || wrote(packetForm.dialog) || packetForm.hasEdits()) return;
   if (pendingAdd.afterClaim && layers.includes(claimDialog)) return;
   const { tab } = pendingAdd;
   pendingAdd = null;

@@ -92,7 +92,7 @@ export function createPacketForm(env) {
     form.total.value = '';
     form.slider.disabled = true;
     pk = { m, form, tab: 'new', sources: null, sourcesProblem: null, agent: null, estimate: null, estimateSeq: 0, edited: false, shares: 1, customShares: false, days: 7,
-      busy: false, entry: null, made: null, viewing: null, copy: null, problem: null, list: null, listProblem: null, revoking: new Set(),
+      dirty: false, busy: false, entry: null, made: null, viewing: null, copy: null, problem: null, list: null, listProblem: null, revoking: new Set(),
       writingOff: new Set(), issuing: null };
     dialog.heading.textContent = env.multi ? `发红包 · ${m.name}` : '发红包';
     fill(dialog.body, h('div', { class: 'stack' }, form.tabs, form.newPane, form.sentPane));
@@ -134,7 +134,7 @@ export function createPacketForm(env) {
   }
 
   // 任一表单项一编辑：上次没成的 packetId 作废（改了又改回原值也算新的一份）。
-  function edit() { pk.issuing = null; pk.problem = null; }
+  function edit() { pk.dirty = true; pk.issuing = null; pk.problem = null; }
   const frozen = () => pk.busy || Boolean(pk.entry || pk.made);
 
   // 分栏、份数、有效期的选项各带稳定标识：点了（或键盘触发）重画后，焦点回到重画出的同一个选项。
@@ -484,6 +484,7 @@ export function createPacketForm(env) {
 
   return {
     dialog, open,
+    hasEdits: () => pk?.dirty,
     drawList,
     onWrite(entry) { if (pk && pk.entry === entry) { if (!entry.busy) settle(pk, entry); drawShares(); drawDays(); update(); } },
   };

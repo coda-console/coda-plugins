@@ -21,7 +21,7 @@ const sentOf = (log, type) => log.sent.filter(s => s.msg.type === type);
 // `complete`：替身客户端收回执（抛错就是没收下）；log.completed 记下每一次送达的尝试。
 // `noReceipt`：客户端没挂 completePacketClaim。
 async function open(t, { args, machines = [A], answers = {}, offline = [], authors = {}, complete = () => {}, noReceipt = false, copyFail = null } = {}) {
-  const holder = {}, log = { sent: [], completed: [], context: null };
+  const holder = {}, log = { sent: [], calls: [], completed: [], context: null };
   const replies = { 'packets.preview': () => PREVIEW, 'packets.claim': () => ({ packetId: 'p1', grant: 'g1', created: true, status: 'active' }), 'packets.sources': () => ({ sources: [{ kind: 'native', id: AGENT, title: 'Claude' },
       { kind: 'borrowed', id: BORROWED, title: '小王的 Claude', friendName: '小王' },
       { kind: 'borrowed', id: LOOPED, title: '绕回来的', friendName: '小李', problem: '会成环' }] }),
@@ -32,6 +32,7 @@ async function open(t, { args, machines = [A], answers = {}, offline = [], autho
     machine: machines[0], machines, args, getState: () => ({}), setState() {}, toolbar: async () => {}, header: async () => {},
     async list(kind) { return kind === 'coda/machine@1' ? offline.map(id => ({ id, status: { offline: true } })) : []; },
     on(type, fn) { if (type === 'context') log.context = fn; },
+    async call(target, op) { log.calls.push(op); },
     async completePacketClaim(input) { log.completed.push(input); await complete(input); },
     async copy(text) { if (copyFail) throw new Error(copyFail); log.copied = text; },
     async postMessage(msg, options) {
@@ -2068,6 +2069,85 @@ test('while a packet is being issued, 发红包 on another machine or again on t
   await flush();
   assert.ok(dialog.textContent.includes('coda-packet-v1:issued.sig'), 'the result lands in the same form');
   assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.machine), ['a']);
+});
+
+const redrawPackets = log => log.watch({ type: 'MODIFIED', entry: { owner: 'a', spec: { author: ME }, status: { friends: [] } } });
+async function checkAddOnce(page, log, issuers = []) {
+  await flush();
+  const invite = scrims(page)[1];
+  assert.deepEqual(scrims(page).filter(n => !n.hidden), [invite]);
+  headClose(page, invite).fire('click');
+  redrawPackets(log);
+  await flush();
+  assert.deepEqual(scrims(page).filter(n => !n.hidden), []);
+  assert.deepEqual(sentOf(log, 'packets.issue').map(s => s.machine), issuers);
+  assert.deepEqual(log.calls, [], 'no accept or handshake');
+}
+
+test('add:true keeps an edited packet draft and focus until cancel, then opens once', async t => {
+  const { page, log, dialog, choose, set, shares, input } = await packetForm(t, {}, { machines: [A, B] });
+  choose(`native:${AGENT}`);
+  await flush();
+  set('总额（美元）', '4.68');
+  shares(3);
+  set('自定义天数', '19');
+  const amount = input('总额（美元）');
+  amount.focus();
+  log.context({ args: { add: true } });
+  assert.equal(dialog.hidden, false);
+  redrawPackets(log);
+  await flush();
+  assert.deepEqual(scrims(page).filter(n => !n.hidden), [dialog]);
+  assert.ok(document.activeElement === amount && amount === input('总额（美元）'));
+  assert.equal(amount.value, '4.68');
+  assert.equal(buttonIn(page, dialog, '3 份').attrs['aria-checked'], 'true');
+  assert.equal(input('自定义天数').value, '19');
+  assert.equal(pickOf(page, dialog, `native:${AGENT}`).attrs['aria-selected'], 'true');
+  buttonIn(page, dialog, '取消').fire('click');
+  await checkAddOnce(page, log);
+});
+
+for (const [field, edit, close] of [
+  ['Agent', f => f.choose(`native:${AGENT}`), f => headClose(f.page, f.dialog).fire('click')],
+  ['amount', f => f.set('总额（美元）', '4.68'), f => f.dialog.fire('click')],
+  ['shares', f => f.shares(3), f => f.page.dispatch('keydown', { key: 'Escape' })],
+  ['days', f => f.days('14 天'), f => f.dialog.fire('click')],
+  ['unfinished shares', f => f.set('自定义份数', ''), f => headClose(f.page, f.dialog).fire('click')],
+  ['custom days', f => f.set('自定义天数', '19'), f => f.page.dispatch('keydown', { key: 'Escape' })],
+]) {
+  test(`add:true waits for a packet with only ${field} edited`, async t => {
+    const form = await packetForm(t);
+    edit(form);
+    form.log.context({ args: { add: true } });
+    await flush();
+    assert.deepEqual(scrims(form.page).filter(n => !n.hidden), [form.dialog]);
+    close(form);
+    await checkAddOnce(form.page, form.log);
+  });
+}
+
+test('add:true immediately replaces an untouched packet form', async t => {
+  const { page, log } = await packetForm(t);
+  log.context({ args: { add: true } });
+  await checkAddOnce(page, log);
+});
+
+test('add:true waits through packet issue and refusal until cancel', async t => {
+  const gate = deferred();
+  const { page, log, dialog, choose, set, issue } = await packetForm(t, { 'packets.issue': () => gate.promise }, { machines: [A, B] });
+  choose(`native:${AGENT}`);
+  await flush();
+  set('总额（美元）', '4.68');
+  await issue();
+  log.context({ args: { add: true } });
+  tryEveryClose(page, dialog);
+  assert.equal(dialog.hidden, false);
+  gate.reject(refused('签发被拒'));
+  await flush();
+  assert.deepEqual(scrims(page).filter(n => !n.hidden), [dialog]);
+  assert.match(dialog.textContent, /签发被拒/);
+  buttonIn(page, dialog, '取消').fire('click');
+  await checkAddOnce(page, log, ['a']);
 });
 
 // ---- add:true 遇上发红包写入：写结案后不再忙，被拒的草稿、待确认的请求与签发好的分享码仍留着；关了发红包才弹添加好友一次 ----
