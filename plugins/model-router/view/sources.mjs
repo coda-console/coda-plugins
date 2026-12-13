@@ -544,7 +544,10 @@ export function createSources({ nodes, sources, refresh }) {
       else if (pending.stale) own.note = null;
       else {
         own.note = { kind: result.kind, text: result.text, probe: saved ? 'saved' : 'draft' };
-        if (result.models !== undefined) own.models = result.models;
+        if (result.models !== undefined && result.models !== own.models) {
+          own.models = result.models;
+          opening.clear();
+        }
       }
     }
     if (form === own) drawForm();

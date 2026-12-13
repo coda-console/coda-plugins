@@ -2221,6 +2221,83 @@ for (const fields of [['名称'], ['API Key'], ['启用'], ['名称', 'API Key']
   await save(draft, hasKey);
 });
 
+async function probeWhileSwitching(t, testing = false) {
+  const a = entry(1, { name: 'A', configRevision: 3, models: ['a-original'] });
+  const b = entry(2, { ...rig, name: 'B', configRevision: 7, models: ['b-original'] });
+  const mac = node('x', 'Mac', { local: true, sources: [a] });
+  const read = deferred(), probe = deferred(), path = testing ? '/sources/test' : '/sources/models';
+  let rigList = { sources: [b] };
+  const v = await openSources(t, [mac, Y], { admin: { replies: {
+    'GET /sources': (_, owner) => owner === 'owner-y' ? rigList : { sources: [a] },
+    [`POST ${path}`]: () => probe.promise,
+  } } });
+  const press = label => v.click(v.buttons(label)[0]);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  assert.match(v.text(), /B（s2 · rig）/);
+  await press('编辑');
+  await v.type(v.labelled('名称')[0], 'A 草稿');
+  const start = v.admin.calls.length;
+  rigList = read.promise;
+  await press('编辑这条来源');
+  await press(testing ? '测试当前配置' : '拉取并回填型号');
+  const finish = async () => {
+    read.resolve({ sources: [{ ...b, name: 'B 新版', configRevision: 8 }] });
+    await flush();
+    assert.match(v.text(), /B 新版（s2 · rig）/);
+    assert.deepEqual(v.admin.calls.slice(start).map(({ method, path, owner, body }) => [method, path, owner, body]),
+      [['GET', '/sources', 'owner-y', undefined], ['POST', path, 'owner-x', { id: 's1' }]]);
+  };
+  return { v, mac, press, finish, reply: async data => { probe.resolve(data); await flush(); } };
+}
+
+for (const ids of [['m-a', 'm-b'], []]) test(`来源切换：等待 B 时 A 回填 ${ids.length} 个型号改变字段，列表更新且保留草稿`, async t => {
+  const { v, press, finish, reply } = await probeWhileSwitching(t);
+  await reply({ ids });
+  assert.equal(v.labelled('型号列表')[0].textContent, ids.join('\n'));
+  await finish();
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's1');
+  assert.equal(v.labelled('名称')[0].attrs.value, 'A 草稿');
+  assert.equal(v.labelled('型号列表')[0].textContent, ids.join('\n'));
+  assert.ok(v.text().includes(`已回填 ${ids.length} 个型号`));
+  await v.type(v.labelled('名称')[0], '继续编辑 A');
+  if (ids.length) {
+    await press('编辑这条来源');
+    assert.equal(v.labelled('标识 id')[0].attrs.value, 's2');
+    assert.equal(v.labelled('名称')[0].attrs.value, 'B 新版');
+  } else {
+    await press('保存');
+    const { owner, path, body } = v.admin.posts()[1];
+    assert.deepEqual([owner, path, body.id, body.expectedRevision, body.name, body.models], ['owner-x', '/sources', 's1', 3, '继续编辑 A', []]);
+  }
+});
+
+for (const [reason, data, hint] of [
+  ['回填值相同', { ids: ['a-original'] }, /已回填 1 个型号/],
+  ['拉取失败', [503, { error: { message: '离线' } }], /拉取型号失败/],
+  ['仅测试', connected('m-a'), /连接成功/],
+  ['原版本失效', { ids: ['m-a'] }, /重新打开编辑核对/],
+]) test(`来源切换：等待 B 时 A ${reason}，仍打开 B`, async t => {
+  const { v, mac, press, finish, reply } = await probeWhileSwitching(t, reason === '仅测试');
+  if (reason === '原版本失效') {
+    mac.sources = [{ ...mac.sources[0], configRevision: 4 }];
+    await press('刷新');
+  }
+  await reply(data);
+  assert.match(v.text(), hint);
+  assert.equal(v.labelled('型号列表')[0].textContent, 'a-original');
+  await finish();
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's2');
+});
+
+test('来源切换：B 先打开，A 迟到的回填不改 B', async t => {
+  const { v, finish, reply } = await probeWhileSwitching(t);
+  await finish();
+  assert.equal(v.labelled('标识 id')[0].attrs.value, 's2');
+  await reply({ ids: ['m-a'] });
+  assert.equal(v.labelled('型号列表')[0].textContent, 'b-original');
+  assert.doesNotMatch(v.text(), /已回填/);
+});
+
 test('来源切换：B 读取失败保留 A 的新输入', async t => {
   const { v, finish } = await switchingSource(t);
   await v.type(v.labelled('名称')[0], 'A 草稿');
