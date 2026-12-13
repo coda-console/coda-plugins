@@ -232,14 +232,23 @@ export function createDrag({ boot, origin }) {
   const target = () => dragTarget(pointer, hold, boot.screens);
   return {
     get holding() { return hold !== null; },
-    start(p) {
-      const butler = boot.butler, s = pointer = tracker.start(p, origin());
+    start(p, local) {
+      const butler = boot.butler, tucked = butler.tucked, s = pointer = tracker.start(p, origin());
       if (butler.tucked) { butler.x = s.x; butler.tucked = null; hold = { dx: 0, dy: s.y - butler.foot }; } else hold = { dx: s.x - butler.x, dy: s.y - butler.foot };
+      // 快速再次抓取时，上一手的落点回包可能还没到。用按下时画在页面里的脚底换算紧凑窗抓取点。
+      const dx = local && !tucked ? p.x - local.x : hold.dx;
+      const dy = local ? p.y - local.y : hold.dy;
+      return { x: dx + SIZE / 2 + PAD, y: dy + SIZE, width: SIZE + 2 * PAD, height: CHAR_H,
+        insets: { left: PAD, right: PAD } };
     },
     move(p) { if (hold) { pointer = tracker.move(p, origin()); carry(boot.butler, hold, pointer, target(), boot.screens); } },
-    end(p) {
+    end(p, frame) {
       if (!hold) return;
-      if (!p?.cancelled && Number.isFinite(p?.x) && Number.isFinite(p?.y)) this.move(p);
+      if (frame) {
+        const at = anchorOf(frame);
+        Object.assign(boot.butler, at);
+        pointer = { x: at.x + hold.dx, y: at.foot + hold.dy };
+      } else if (!p?.cancelled && Number.isFinite(p?.x) && Number.isFinite(p?.y)) this.move(p);
       settle(boot.butler, target());
       hold = null; tracker.stop();
     },
@@ -300,8 +309,7 @@ function stack(foot, visible, panelHeight) {
  * 贴边窗口：探头、角色框整个在贴边那一带里站着（含 untuck 的位置、拖到边上）、以及这时打开的头顶那块，共用同一个窗口：一边贴住屏幕边、宽 dockWidth，
  * 从可见区顶边一直到脚底下 DOCK_BELOW（到可见区底边为止；翻到脚下的头顶那块也包在里面），原点不随探头、展开、开关头顶那块而变，这些切换都在页面里接着姿态走、不发 place。
  * 探头时 `foot`、`sprite` 是 untuck 后的站位。其余地方站着：窗底恒为 `foot + PAD`（脚底在屏幕上不动），水平居中于脚底并夹在可见区里；
- * 拖着跨过屏缝、角色框伸出可见区时（见 carry），紧凑窗口跟着伸出去：夹的范围随伸出多少放宽（伸出 PAD 时正好居中于脚底），始终包住整个角色框，
- * 换所在屏的前后窗口也不跳（拖动时没有头顶那块）。
+ * 拖动时脚底始终在紧凑窗口水平中心，跨屏缝也不移动窗口里的角色。
  * `holding`（正在拖）时锁定紧凑浮窗，不切进贴边窗口：窗口跟着角色走，松手（holding 为假）后才按落点换成贴边窗口或探头。
  */
 export function windowFor(butler, visible, panelHeight = 0, holding = false) {
@@ -318,7 +326,8 @@ export function windowFor(butler, visible, panelHeight = 0, holding = false) {
       edges: { left, right: !left, top: true, bottom: bottom === low } };
   }
   const width = layout ? pw : SIZE + 2 * PAD, out = layout ? 0 : 2 * Math.max(0, visible.x - (x - SIZE / 2), x + SIZE / 2 - right);
-  const left = clamp(x - width / 2, visible.x - out, Math.max(visible.x, right - width) + out);
+  // 原生跟手时角色在窗口内固定；外侧透明的 PAD 可以越出可见区。
+  const left = holding && !layout ? x - width / 2 : clamp(x - width / 2, visible.x - out, Math.max(visible.x, right - width) + out);
   const top = layout ? layout.top : foot + PAD - CHAR_H, height = layout ? layout.height : CHAR_H;
   return { rect: { x: left, y: top, width, height }, foot: { x: x - left, y: foot - top }, sprite: x - left - SIZE / 2,
     bubble: layout && { x: 0, y: layout.bubbleTop - top, width, height: layout.bubbleHeight }, caret: layout && clamp(x - left, 16, width - 16),

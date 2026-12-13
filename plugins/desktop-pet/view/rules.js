@@ -11,6 +11,7 @@ export const SIZE = 128, GRAVITY = 0.6, WALK = 0.7;
 const SLEEPY = 60 * 180;                         // three minutes without anything happening
 export const TUCK = 60 * 20;                     // twenty seconds without the user's hands, where she `tucks`
 export const FRAME_MS = 1000 / 60;
+export const W = 200, H = 196, FOOT = 8, BALL = 64, EDGE = 4, BALL_GAP = 8;
 
 // Frames of each pose (view/sprites/<name>.png, 256×256, facing right), each shown for PERIOD frames.
 export const FRAMES = {
@@ -30,7 +31,8 @@ const rand = pet => ((pet.rng = (Math.imul(pet.rng, 1103515245) + 12345) >>> 0) 
 const set = (pet, state) => { if (pet.state !== state) { pet.state = state; pet.since = pet.tick; } };
 export const ground = desk => desk.y + desk.height;
 
-const bounds = desk => [desk.x + SIZE / 2 - 20, desk.x + desk.width - SIZE / 2 + 20];
+const HALF = SIZE / 2 - 20;
+const bounds = desk => [desk.x + HALF, desk.x + desk.width - HALF];
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 
 /** One frame: `world` is `{ running, waiting }` (agents at work, sessions that wait for the user). With `reduced` motion she does not hop, wander or squash. */
@@ -181,7 +183,7 @@ export function geometryQueue(options) {
     get actual() { return queue.actual ?? target; },
     get pending() { return queue.pending; },
     get retry() { return queue.retry; },
-    absorb: queue.absorb,
+    absorb: queue.absorb, follow: queue.follow, release: queue.release,
     show(rect, surfaces) {
       target = rect;
       queue.target({ rect });
@@ -221,6 +223,12 @@ export function createDrag({ pet, screens, origin, now = () => performance.now()
       const s = tracker.start(p, origin());
       hold = pet.ball ? { dy: s.y - pet.ballY } : grab(pet, s);
       trail = [[s.x, s.y, time(p)]];
+      // Her local grip stays fixed even if she walked between the press and the gesture threshold.
+      if (pet.ball) return { x: p.x, y: p.y, width: BALL, height: BALL, edge: true,
+        insets: { left: -EDGE, right: -EDGE, top: -BALL_GAP, bottom: -BALL_GAP } };
+      const margin = W / 2 - HALF;
+      return { x: p.x, y: p.y, width: W, height: H,
+        insets: { left: margin, right: margin, top: H - FOOT - SIZE, bottom: FOOT } };
     },
     move(p) {
       if (!hold) return;
@@ -232,10 +240,19 @@ export function createDrag({ pet, screens, origin, now = () => performance.now()
       if (last[0] === s.x && last[1] === s.y) return;
       trail.push([s.x, s.y, time(p)]); if (trail.length > 6) trail.shift();
     },
-    end(p) {
+    end(p, frame) {
       if (!hold) return;
-      if (!p?.cancelled && Number.isFinite(p?.x) && Number.isFinite(p?.y)) this.move(p);
-      if (!pet.ball && pet.held) drop(pet, releaseVelocity(trail, time(p), p?.cancelled));
+      const cancelled = p?.cancelled || frame?.cancelled;
+      if (!cancelled && Number.isFinite(p?.x) && Number.isFinite(p?.y)) this.move(p);
+      if (frame && pet.ball) {
+        const d = deskOf(screens(), pet);
+        pet.ballY = frame.y;
+        pet.side = frame.x + frame.width / 2 > d.x + d.width / 2 ? 1 : -1;
+      } else if (frame) {
+        pet.x = frame.x + frame.width / 2;
+        pet.foot = frame.y + frame.height - FOOT;
+      }
+      if (!pet.ball && pet.held) drop(pet, releaseVelocity(trail, time(p), cancelled));
       hold = null; trail = []; tracker.stop();
     },
   };
