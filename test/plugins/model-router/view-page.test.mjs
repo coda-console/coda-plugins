@@ -3190,6 +3190,37 @@ test('普通核对期间 Mac 目录推进且刷新读到 rig 新版，旧回复�
   assert.equal(v.log.calls.length, 1);
 });
 
+for (const [scenario, same, change] of [
+  ['同序', true, groups => groups],
+  ['组换序', true, ({ g, other }) => ({ other, g })],
+  ['API 换序', true, ({ g, other }) => ({ g: { ...g, apis: { [ANT]: g.apis[ANT], [CHAT]: g.apis[CHAT] } }, other })],
+  ['成员换序', false, groups => { groups.g.apis[CHAT].tiers[0].members.reverse(); return groups; }],
+  ['值变化', false, groups => { groups.g.paidFallback = true; return groups; }],
+]) test(`保存内容核对 · 策略${scenario}，只读原节点并保留草稿与保存锁`, async t => {
+  const x = { ...X, spec: { g: GROUPS.g, other: GROUPS.g } };
+  const v = await open(t, [x, Y], { answers: { x: { save: unknownSave } } });
+  await v.click(v.buttons('提供此协议')[1]);
+  await v.click(v.buttons('添加 tier')[1]);
+  await v.type(v.labelled('tier 名称')[1], '兜底');
+  await v.click(v.buttons('保存策略')[0]);
+  const { groups, base } = lastSave(v.log).input;
+  assert.deepEqual(base, versionOf(X));
+  assert.deepEqual(Object.keys(groups.g.apis), [CHAT, ANT]);
+  x.version = [4, 'owner-x'];
+  const entry = entryOf(x);
+  entry.spec.groups = change(structuredClone(groups));
+  v.log.feed({ type: 'MODIFIED', id: entry.id, entry });
+  const before = v.log.queries.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']]);
+  assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation]), [['rec-x', 'save']]);
+  assert.match(v.text(), same ? /已应用第 4 版.*内容与这次提交的一致.*尚未确认写入磁盘/ : /不是这次提交写下的那一版/);
+  assert.deepEqual(v.labelled('组名').map(n => n.attrs.value), ['g', 'other']);
+  assert.equal(v.labelled('tier 名称')[1].attrs.value, '兜底');
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), ['', '']);
+  assert.equal(v.buttons('核对保存结果')[0].attrs.disabled, undefined);
+});
+
 test('核对失败可再核对、核对中不重复发；有这台编辑、内容一致的新版本也只说已应用、尚未确认写盘，不结案，核对途中的新修改仍是未保存', async t => {
   const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), gate = {};
   const v = await open(t, [x, Y], { answers: { x: { save: unknownSave, status: (input, n) => (gate.status ? gate.status() : statusOf(n)) } } });
@@ -3449,6 +3480,24 @@ async function removedMac(t) {
   await flush();
   return { v, y, answers };
 }
+
+test('保存内容核对 · 手动保留草稿时，策略只换组顺序不提示覆盖', async t => {
+  const x = { ...X, spec: { g: GROUPS.g, other: GROUPS.g } };
+  const y = node('y', 'rig', { version: [4, 'owner-y'], spec: { other: GROUPS.g, mine: GROUPS.g } });
+  const v = await open(t, [x, y], { answers: { x: { save: unknownSave } } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  v.log.feed({ type: 'DELETED', entry: entryOf(x) });
+  await flush();
+  const before = v.log.queries.length;
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-y', 'status']]);
+  assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation, c.input.base]), [['rec-x', 'save', versionOf(x)]]);
+  assert.match(v.text(), /旧保存结果仍未确认.*草稿已保留/);
+  assert.doesNotMatch(v.text(), /保存会覆盖当前策略/);
+  assert.deepEqual(v.labelled('组名').map(n => n.attrs.value), ['mine', 'other']);
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, undefined);
+});
 
 test('首次核对前 Mac 被移除：普通核对只查 Mac，手动保稿才重查 rig，之后显式保存带核实的完整基线并检查冲突', async t => {
   const { v, y, answers } = await removedMac(t);
@@ -4672,6 +4721,43 @@ test('核对保存结果与持有机共用 normalizeSource：名称、地址、�
   assert.match(v.text(), /配置第 4 版.*公开字段与这次提交的一致.*这次保存仍未决/);
   assert.deepEqual([v.labelled('名称')[0].attrs.value, v.buttons('保存')[0].attrs.disabled], ['  规整名 ', '']);
   assert.equal(v.admin.posts().length, 1);
+});
+
+for (const [scenario, same, readback] of [
+  ['同序', true, {}],
+  ['请求头换序', true, { headers: { 'x-a': 'a', 'x-b': 'b' } }],
+  ['嵌套对象换序', true, { extraBody: { options: [{ a: null, b: 1 }, 2] } }],
+  ['数组换序', false, { extraBody: { options: [2, { b: 1, a: null }] } }],
+  ['数组缩短', false, { extraBody: { options: [{ b: 1, a: null }] } }],
+  ['值变化', false, { headers: { 'x-b': 'c', 'x-a': 'a' } }],
+  ['类型变化', false, { extraBody: { options: [{ b: '1', a: null }, 2] } }],
+  ['数组变对象', false, { extraBody: { options: { 0: { b: 1, a: null }, 1: 2 } } }],
+  ['空值变对象', false, { extraBody: { options: [{ b: 1, a: {} }, 2] } }],
+  ['缺少空值字段', false, { extraBody: { options: [{ b: 1 }, 2] } }],
+]) test(`保存内容核对 · 来源${scenario}，只读原机并保留 keep 草稿`, async t => {
+  const headers = { 'x-b': 'b', 'x-a': 'a' }, extraBody = { options: [{ b: 1, a: null }, 2] };
+  const stored = [entry(1, { configRevision: 3, headers, extraBody })];
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: {
+    'POST /sources': lossyHolder(stored, source => ({ ...source, ...readback })),
+  } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  await v.type(v.labelled('名称')[0], '改名');
+  const before = v.admin.calls.length;
+  await v.click(v.buttons('保存')[0]);
+  const { body } = v.admin.posts()[0];
+  assert.deepEqual([body.id, body.expectedRevision, body.apiKeyAction, 'apiKey' in body], ['s1', 3, 'keep', false]);
+  assert.equal(JSON.stringify(body.headers), JSON.stringify(headers));
+  assert.equal(JSON.stringify(body.extraBody), JSON.stringify(extraBody));
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.admin.calls.slice(before).map(c => [c.owner, c.method, c.path]), [['owner-x', 'POST', '/sources'], ['owner-x', 'GET', '/sources']]);
+  assert.equal(v.labelled('名称')[0].attrs.value, '改名');
+  if (same) {
+    await checkQueuedSave(v, '保存', 's1', '改名', /配置第 4 版.*公开字段与这次提交的一致.*这次保存仍未决/);
+  } else {
+    assert.match(v.text(), /配置第 4 版，与这次提交的不一致.*再保存会被持有机拒绝/);
+    assert.equal(v.buttons('核对保存结果').length, 0);
+    assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
+  }
 });
 
 test('核对保存结果：规整后仍有实际字段差异（含持有机没按规整存下的）就不当成功，草稿留着', async t => {

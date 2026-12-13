@@ -8,6 +8,7 @@
 import { APIS, POLICY, compare, validateSnapshot, validateVersion } from '../lib/policy.mjs';
 import { API_LABELS, blankGroup, blankMember, blankTier, duplicateName, move, toDraft, toGroups } from './draft.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
+import { sameJson } from './json.mjs';
 import { editorName, highest, nodesOf, rank } from './nodes.mjs';
 import { createSources } from './sources.mjs';
 
@@ -268,7 +269,7 @@ async function save() {
 // 所以不结案、不推进 base 与「放弃修改」的基线、不清草稿与未保存标记；否则（被取代或不是这次的）确认不了。两种都留着核对，可放弃修改并重新加载。
 // 不从别的节点挑一份旧的匹配快照结案；核对失败可以再核对。这笔保存的版本下限 pending.floor 从提交时的 base 起算，每次读到的原节点版本都抬高它（只升不降，缺快照也算），之后的重新加载不载入比它旧的版本；
 // 读到比下限旧的版本（低于提交基线，或核对到新版后退回原 base，如节点重启）是版本回退：结果仍未确认，什么都不结案、不解锁，目录里有那一版的快照也不当成别处更新。
-const sameGroups = (a, b) => JSON.stringify(toGroups(a)) === JSON.stringify(b);
+const sameGroups = (a, b) => sameJson(toGroups(a), b);
 // 其他锚点读到的新版只限制手动采用的基线，不改变原节点的核对结论或回退判断。
 function noteAnchorVersion(version) {
   if (!validateVersion(version) && compare(version, pending.anchorFloor) > 0) pending.anchorFloor = version;

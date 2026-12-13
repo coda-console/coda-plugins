@@ -10,6 +10,7 @@
 // 外来文字（名称、地址、型号、错误）只经 textContent / 文本节点渲染。
 import { AUTH_MODES, CAPABILITIES, NON_FINITE, PROTOCOLS, extraBodyProblem, normalizeSource, publicConfig } from '../lib/protocols.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
+import { sameJson } from './json.mjs';
 
 export const PROTOCOL_LABELS = {
   'openai-responses': 'OpenAI Responses', 'openai-completions': 'OpenAI Chat', 'anthropic-messages': 'Anthropic Messages',
@@ -63,11 +64,11 @@ const formOf = (owner, entry) => ({
 // 决定「测试 / 拉型号」连的是哪里的字段：协议、地址、鉴权与普通请求头（规整后比较）。
 const connectionOf = config => JSON.stringify([config.protocol, config.baseUrl.trim().replace(/\/+$/, ''), config.authMode, config.authMode === 'header' ? (config.authHeader ?? '').trim().toLowerCase() : '',
   Object.entries(config.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]).sort()]);
-// 核对保存结果：提交的配置经持有机保存时的同一个 normalizeSource 得出应存下的公开配置，与读回条目的公开配置逐字比较（不含 keySet、版本与运行信息）；
+// 核对保存结果：提交的配置经持有机保存时的同一个 normalizeSource 得出应存下的公开配置，与读回条目的公开配置比较内容（不含 keySet、版本与运行信息）；
 // 提交的配置规整不了（持有机会拒绝）或没有这条，都算不一致。
 const sameConfig = (sent, entry) => {
   const { source } = normalizeSource(sent);
-  return Boolean(source && entry) && JSON.stringify(publicConfig(source)) === JSON.stringify(publicConfig(entry));
+  return Boolean(source && entry) && sameJson(publicConfig(source), publicConfig(entry));
 };
 const jsonObject = (text, label) => {
   if (!text.trim()) return {};
