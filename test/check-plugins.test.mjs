@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
-import { copyProblems, pluginProblems } from '../scripts/check-plugins.mjs';
+import { coenabledProblems, copyProblems, pluginProblems } from '../scripts/check-plugins.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
 
 const manifest = { name: '@coda-console/demo', id: 'demo', displayName: 'Demo', description: 'demo', version: '0.1.0', contributes: { protocolImplementations: ['coda/group@1'] } };
@@ -56,6 +56,26 @@ test('every Agent plugin declares the API Level 21 modes the protocol accepts', 
     assert.equal(manifest.engines.coda >= 21, true, id);
     assert.equal(contributionProblem(SCHEMAS['agents.json'], manifest, 'agents', dir), null, id);
   }
+});
+
+test('only coenabled plugins must use distinct workflow and capability names', t => {
+  const dir = plugin(t, {
+    'a/.coda/workflows/run.bpmn': '', 'b/.coda/workflows/run.bpmn': '',
+    'a/.coda/capabilities/check.bpmn': '', 'b/.coda/capabilities/check.bpmn': '',
+    'a/.coda/workflows/build.bpmn': '', 'b/.coda/capabilities/build.bpmn': '',
+    'c/.coda/workflows/other.bpmn': '', 'c/.coda/workflows/run.md': '',
+  });
+  assert.deepEqual(coenabledProblems(dir, [['a', 'c']]), []);
+  assert.deepEqual(coenabledProblems(dir, [['a', 'b']]), [
+    'plugins/a/.coda/workflows/run.bpmn 与 plugins/b/.coda/workflows/run.bpmn 共同启用时名称冲突',
+    'plugins/a/.coda/workflows/build.bpmn 与 plugins/b/.coda/capabilities/build.bpmn 共同启用时名称冲突',
+    'plugins/a/.coda/capabilities/check.bpmn 与 plugins/b/.coda/capabilities/check.bpmn 共同启用时名称冲突',
+  ]);
+});
+
+test('composer and review can be enabled together', async () => {
+  assert.deepEqual(coenabledProblems(), []);
+  assert.deepEqual(await pluginProblems(pluginDir('review'), 'review'), []);
 });
 
 test('copies shared between plugins must stay identical', t => {
