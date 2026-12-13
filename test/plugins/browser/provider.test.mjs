@@ -14,8 +14,8 @@ import { canonical, digest } from '../../../plugins/browser/lib/task-policy.mjs'
 import manifest from '../../../plugins/browser/package.json' with { type: 'json' };
 import vector from '../../../plugins/browser/protocol/v1.json' with { type: 'json' };
 
-const { thread, act, entry, authorize, claim, report } = vector;
-const { site } = act, { scope, view } = authorize;
+const { thread, act, entry, freeze, claim, report } = vector;
+const { site } = act, { scope, view } = freeze;
 const { kind } = entry;
 const hash = value => 'sha256:' + digest(value);
 const denied = { code: 'DENIED' };
@@ -26,7 +26,7 @@ test('published vectors match the host JCS digests and session grants are disjoi
   assert.equal(manifest.id, 'agent-browser');
   const [definition] = manifest.contributes.protocols;
   assert.equal(definition.name, 'agent-browser/task@1');
-  assert.deepEqual(definition.resource.columns, ['title', 'pending']);
+  assert.deepEqual(definition.resource.columns, ['title', 'pending', 'controls']);
   assert.deepEqual(Object.values(definition.permissions).filter(g => g.sessions).flatMap(g => g.operations), ['act']);
   assert.deepEqual(definition.permissions.native.operations, ['exchange']);
   for (const op of Object.values(definition.operations)) assert.ok(!op.safe && !op.run);
@@ -37,7 +37,15 @@ test('published vectors match the host JCS digests and session grants are disjoi
   assert.deepEqual(vector.grant, { site, range: hash({ taskId, thread, scope }) });
   assert.equal(hash(vector.grant), vector.grantDigest);
   assert.equal(hash(vector.resource), vector.resourceDigest);
-  assert.equal(digest([taskId, vector.authorizeResult.step]), claim.fingerprint);
+  const { source } = vector.claimResult;
+  assert.deepEqual(vector.activate, { purpose: 'activate', call, version: 1, document: view.document, snapshot: view.snapshot, value: {} });
+  assert.deepEqual(vector.activateResult, { status: 'active', version: 1, source });
+  assert.deepEqual(JSON.parse(vector.controls), [{ call, source, match, version: 1 }]);
+  assert.deepEqual(vector.stop, { purpose: 'stop', call, source, thread, version: 1, reason: 'paused', value: {} });
+  assert.deepEqual(vector.handback, { ...vector.activate, version: 2, snapshot: 2, source });
+  assert.deepEqual(vector.handbackResult, { ...vector.activateResult, version: 2 });
+  assert.deepEqual(vector.revoke, { ...vector.stop, version: 2, reason: 'revoked' });
+  assert.equal(digest([taskId, vector.activeIntentResult.step]), claim.fingerprint);
   assert.equal(digest(report.content), report.receipt.sha256);
   assert.equal(Buffer.byteLength(canonical(report.content)), report.receipt.bytes);
 });
@@ -66,6 +74,11 @@ test('workbook wire vectors cover frozen facts, each signed page, and the exact 
     }
   }
   const { call, source, bytes, sha256, id } = artifact;
+  assert.equal(call, steps.at(-1).step.id);
+  assert.equal(source, steps.at(-1).issued.source);
+  assert.deepEqual(vector.workbook.reportResult, { status: 'reported', artifact });
+  assert.deepEqual(vector.workbook.recover, { purpose: 'read', call, source, value: { op: 'artifact', version: 1 } });
+  assert.deepEqual(vector.workbook.recoverResult, { artifact });
   const meta = { artifact: id, bytes, sha256, part: 0, offset: 0 };
   assert.deepEqual(read, { purpose: 'read', call, source, value: { op: 'read', version: 1, ...meta } });
   const { data, ...rest } = readResult;
@@ -99,7 +112,7 @@ async function fixture(t, changes = {}) {
   await load();
   t.after(async () => { await deactivate(); mock.close(); rmSync(state, { recursive: true, force: true }); });
   assert.deepEqual(mock.registered(), { operations: [kind + '/act', kind + '/exchange'], streams: [] });
-  assert.deepEqual(published, [{ spec: { title: '浏览器', pending: '[]' }, status: {} }]);
+  assert.deepEqual(published, [{ spec: { title: '浏览器', pending: '[]', controls: '[]' }, status: {} }]);
   const choice = { ...scope, ...changes };
   const h = {
     async restart() { await deactivate(); mock.close(); await load(); },
@@ -115,11 +128,24 @@ async function fixture(t, changes = {}) {
     },
     send(value, execution, overrides) {
       return handlers.exchange(structuredClone(value), h.context({ caller: { machine: TEST_OWNER,
-        execution: { purpose: value.op === 'report' ? 'receipt' : value.op === 'read' ? 'read' : 'issue',
-          thread, source: h.source, call: h.call, binding: hash('ticket'), scope: h.grant, expiresAt: choice.expiresAt, ...execution } }, ...overrides }));
+        execution: { purpose: value.op === 'report' ? 'receipt' : ['read', 'artifact'].includes(value.op) ? 'read' : 'issue',
+          thread, source: h.source, call: h.call, binding: h.binding, instance: vector.resourceDigest, scope: h.grant, expiresAt: h.until, ...execution } }, ...overrides }));
+    },
+    stop(reason, changes = {}, value = {}) {
+      return handlers.exchange(value, h.context({ caller: { machine: TEST_OWNER, execution: {
+        purpose: 'stop', thread, ...h.first, reason, version: h.version, expiresAt: Date.now() + 30000, ...changes,
+      } } }));
+    },
+    activate(changes = {}, fields = {}, value = {}) {
+      const approval = { version: h.version, site, document: h.view.document, snapshot: h.view.snapshot, ...fields };
+      return h.send(value, { purpose: 'activate', ...h.first, approval, ...changes });
     },
     discover() {
+      h.version = 1;
+      h.binding = hash('ticket');
+      h.until = choice.expiresAt;
       h.begin();
+      h.first = { call: h.call, source: h.source };
       h.discovery = hash({ site, range: hash({ purpose: 'intent', thread, call: h.call }) });
       const intent = h.send(vector.intent, { scope: h.discovery, binding: hash('discovery') });
       assert.deepEqual(intent, { ...vector.intentResult, taskId: intent.taskId, call: h.call, machine: TEST_OWNER });
@@ -128,13 +154,13 @@ async function fixture(t, changes = {}) {
     },
     start() {
       h.discover();
-      const result = h.send({ ...authorize, scope: choice, view: h.view });
-      assert.equal(result.status, 'active');
-      h.fingerprint = result.fingerprint;
+      assert.deepEqual(h.send({ ...freeze, scope: choice, view: h.view }), vector.freezeResult);
+      assert.deepEqual(h.activate(), { ...vector.activateResult, source: h.source });
+      h.fingerprint = h.send(vector.intent).fingerprint;
     },
     input(action) { return { taskId: h.taskId, site, version: h.version, document: h.view.document, snapshot: h.view.snapshot, action }; },
-    next(action) {
-      h.begin(h.input(action));
+    next(action, input = h.input(action)) {
+      h.begin(input);
       const intent = h.send(vector.intent);
       assert.deepEqual(intent.step, { action, id: h.call, version: h.version, document: h.view.document, snapshot: h.view.snapshot });
       h.fingerprint = digest([h.taskId, intent.step]);
@@ -149,9 +175,12 @@ async function fixture(t, changes = {}) {
     },
     report(fields) { return { ...report, version: h.version, view: h.view, fingerprint: h.fingerprint, ...fields }; },
     async finish(value) {
-      assert.deepEqual(await h.send(value), vector.reportResult);
+      const received = await h.send(value);
+      assert.equal(received.status, 'reported');
       assert.deepEqual(h.send(value), vector.reportResult);
-      return h.pending;
+      const answer = await h.pending;
+      assert.deepEqual(received, answer.artifact ? { ...vector.reportResult, artifact: answer.artifact } : vector.reportResult);
+      return answer;
     },
     async observed() {
       h.start();
@@ -177,18 +206,18 @@ test('locators do not authorize, and ordinary JSON never supplies an execution o
   h.discover();
   await setImmediate();
   assert.deepEqual(JSON.parse(h.published.at(-1).spec.pending), [{ call: h.call, match: hash([thread, h.call]) }]);
-  const forged = { ...authorize, execution: { binding: hash('ticket'), scope: h.grant, call: h.call, expiresAt: scope.expiresAt } };
+  const forged = { ...freeze, execution: { binding: hash('ticket'), scope: h.grant, call: h.call, expiresAt: scope.expiresAt } };
   assert.deepEqual(h.send(forged, {}, { caller }), denied);
   assert.deepEqual(h.send(forged), denied);
   for (const e of [{ call: 'other' }, { scope: h.discovery }, { expiresAt: Date.now() }, { expiresAt: Date.now() + 300001 },
     { binding: true }, { scope: hash({ site, range: hash({ taskId: h.taskId, thread: 'other', scope }) }) }])
-    assert.deepEqual(h.send(authorize, e), denied);
-  for (const value of [{ ...authorize, scope: { ...scope, actions: ['observe'] } }, { ...authorize, version: 2 },
-    { ...authorize, view: { ...view, device: 'other' } }, { ...authorize, view: { ...view, foreground: false } }])
+    assert.deepEqual(h.send(freeze, e), denied);
+  for (const value of [{ ...freeze, scope: { ...scope, actions: ['observe'] } }, { ...freeze, version: 2 },
+    { ...freeze, view: { ...view, device: 'other' } }, { ...freeze, view: { ...view, foreground: false } }])
     assert.deepEqual(h.send(value), denied);
   assert.deepEqual(h.send({ op: 'decline' }, { scope: h.discovery }), { status: 'declined' });
   assert.deepEqual(await h.pending, { status: 'notGranted' });
-  assert.deepEqual(h.send(authorize), denied);
+  assert.deepEqual(h.send(freeze), denied);
 });
 
 test('observe → confirm filter → wait → new snapshot → table page, no content on directory or in SQLite', async t => {
@@ -262,34 +291,111 @@ test('signed checks, receipt hash, limits and snapshot must all match the issued
     assert.deepEqual(await h.act(h.input(action)), denied);
 });
 
-test('foreground loss, takeover and pause require explicit handback, unknown effects are never replayed', async t => {
+test('freeze is inert and only the exact host approval activates the original waiting call', async t => {
+  const h = await fixture(t);
+  h.discover();
+  assert.deepEqual(h.activate(), denied);
+  for (const extra of [{ instance: undefined }, { instance: 'window' }, { scope: hash('other') }, { source: 'wrong' }])
+    assert.deepEqual(h.send(freeze, extra), denied);
+  assert.deepEqual(h.send(freeze), { status: 'pending' });
+  assert.deepEqual(h.send(freeze), denied);
+  assert.deepEqual(h.send(vector.intent).status, 'pending');
+  assert.deepEqual(h.send(claim), denied);
+  assert.deepEqual(h.stop('revoked'), denied);
+  for (const op of ['authorize', 'handback', 'stop']) assert.deepEqual(h.send({ ...freeze, op, version: 1 }), denied);
+  for (const extra of [{ binding: hash('different') }, { instance: hash('other') }, { source: 'other' }, { thread: 'other' },
+    { scope: hash('other') }, { approval: undefined }, { expiresAt: scope.expiresAt - 1 }, { reason: 'paused' }])
+    assert.deepEqual(h.activate(extra), denied);
+  for (const fields of [{ version: 2 }, { document: 'wrong' }, { site: 'http://shop.example' }, { snapshot: 2 }, { extra: true }])
+    assert.deepEqual(h.activate({}, fields), denied);
+  assert.deepEqual(h.activate({}, {}, { op: 'authorize' }), denied);
+  h.controller.abort();
+  assert.equal((await h.pending).status, 'cancelled');
+  assert.deepEqual(h.activate(), denied);
+});
+
+test('only the original control pair narrows, each handback needs the same window and a fresh grant', async t => {
   const h = await fixture(t);
   h.start();
   h.issue();
-  const oldReport = h.report(), oldCall = h.call;
-  assert.deepEqual(h.send({ op: 'stop', version: 1, reason: 'takenOver' }), { status: 'takenOver' });
+  const oldReport = h.report(), original = h.binding;
+  assert.deepEqual(h.stop('takenOver'), { status: 'takenOver' });
   assert.equal((await h.pending).outcome, 'unknown');
   assert.deepEqual(h.send(oldReport), denied);
   for (const reason of ['takenOver', 'paused', 'background']) {
-    assert.deepEqual(await h.act(h.input({ kind: 'wait', ms: 5 })), denied);
-    h.next(act.action);
-    assert.equal(h.send(vector.intent).status, reason);
-    assert.deepEqual(h.send(h.claim()), denied);
-    const handback = { op: 'handback', version: h.version + 1, view: h.view };
-    assert.deepEqual(h.send(handback), denied);
+    const previous = h.input(act.action);
+    assert.deepEqual(await h.act(previous), { status: reason });
+    assert.deepEqual(h.send({ op: 'handback', version: h.version + 1, view: h.view }), denied);
+    h.version++;
+    const binding = hash(h.version);
+    assert.deepEqual(h.activate({ binding }), denied);
     h.view.snapshot++;
-    assert.deepEqual(h.send(handback, { binding: hash('new') }), denied);
-    const grant = h.send(handback);
-    assert.equal(grant.version, ++h.version);
-    h.fingerprint = grant.fingerprint;
-    assert.deepEqual(h.send(oldReport, { call: oldCall }), denied);
-    assert.deepEqual(h.send(oldReport), denied);
+    for (const extra of [{ binding: original }, { binding: h.binding }, { instance: hash('other') },
+      { expiresAt: h.until + 1 }, { thread: 'wrong' }, { scope: hash('other') }, { call: 'wrong' }, { source: 'wrong' }])
+      assert.deepEqual(h.activate({ binding, ...extra }), denied);
+    h.binding = binding;
+    h.until--;
+    assert.deepEqual(h.activate(), { status: 'active', version: h.version, source: h.first.source });
+    assert.deepEqual(h.send(oldReport, h.first), denied);
+    assert.deepEqual(await h.act(h.input({ kind: 'wait', ms: 5 })), denied);
+    h.next(act.action, previous);
+    for (const extra of [{ version: 1 }, { binding }, { instance: hash('other') }, { source: h.source }, { thread: 'wrong' },
+      { call: h.call, source: h.source }, { expiresAt: Date.now() }]) assert.deepEqual(h.stop('revoked', extra), denied);
+    assert.deepEqual(h.stop('invalid'), denied);
+    assert.deepEqual(h.stop('paused', {}, { op: 'stop' }), denied);
+    assert.deepEqual(h.send(h.claim(), { binding: original }), denied);
     assert.deepEqual(h.send(h.claim({ version: 1 })), denied);
     if (reason === 'paused') assert.deepEqual(h.send(h.claim({ view: { ...h.view, foreground: false } })), { status: 'background' });
-    else assert.ok(h.send({ op: 'stop', version: h.version, reason: reason === 'takenOver' ? 'paused' : 'revoked' }).status);
+    else assert.ok(h.stop(reason === 'takenOver' ? 'paused' : 'revoked').status);
     await h.pending;
   }
   assert.deepEqual(await h.act(h.input(act.action)), { status: 'revoked' });
+  assert.deepEqual(h.activate({ binding: hash('renew') }, { version: h.version + 1, snapshot: 10 }), denied);
+});
+
+test('shorter ticket limits later approvals, delivery and the lifetime of the control locator', async t => {
+  const h = await fixture(t);
+  await h.observed();
+  assert.deepEqual(h.stop('paused'), vector.stopResult);
+  h.version++;
+  h.view.snapshot++;
+  h.until = Date.now() + 50;
+  h.binding = hash('short');
+  assert.equal(h.activate().status, 'active');
+  assert.deepEqual(h.stop('takenOver'), { status: 'takenOver' });
+  h.version++;
+  h.view.snapshot++;
+  h.binding = hash('third');
+  assert.deepEqual(h.activate({ expiresAt: h.until + 1 }), denied);
+  t.mock.timers.tick(50);
+  await setImmediate();
+  assert.equal(h.published.at(-1).spec.controls, '[]');
+  assert.deepEqual(h.activate({ expiresAt: scope.expiresAt }), denied);
+  assert.deepEqual(await h.act(h.input(act.action)), { status: 'expired' });
+});
+
+test('a signed confirmation from a stopped step cannot issue on a new call', async t => {
+  const h = await fixture(t);
+  await h.observed();
+  h.next(vector.next.action);
+  assert.equal(h.send(h.claim({ field: 'ordinary' })).status, 'needsConfirmation');
+  const confirmation = h.claim({ field: 'ordinary', decision: 'confirmed' });
+  assert.deepEqual(h.stop('paused'), vector.stopResult);
+  const previous = await h.pending;
+  assert.equal(previous.status, 'paused');
+  h.version++;
+  h.view.snapshot++;
+  h.binding = hash('new');
+  assert.equal(h.activate().status, 'active');
+  h.next(act.action);
+  assert.deepEqual(h.send(confirmation), denied);
+  h.issue();
+  await h.finish(h.report());
+  h.next(vector.next.action);
+  assert.deepEqual(h.send({ ...confirmation, version: h.version, view: h.view }), denied);
+  assert.equal(h.send(h.claim({ field: 'ordinary' })).status, 'needsConfirmation');
+  assert.deepEqual(h.stop('revoked'), vector.revokeResult);
+  assert.equal((await h.pending).status, 'revoked');
 });
 
 test('stale native view invalidates the step and a cancelled or expired call cannot receive late data', async t => {
@@ -309,7 +415,8 @@ test('stale native view invalidates the step and a cancelled or expired call can
   assert.deepEqual(await h.pending, { status: 'unknown' });
   assert.deepEqual(h.send(h.report()), vector.reportResult);
   assert.deepEqual(h.send(h.report()), vector.reportResult);
-  assert.deepEqual(await h.act(h.input({ kind: 'wait', ms: 5 })), denied);
+  assert.deepEqual(await h.act(h.input({ kind: 'wait', ms: 5 })), { status: 'disconnected' });
+  assert.deepEqual(h.activate({ binding: hash('new') }, { version: 2, snapshot: 2 }), denied);
   h.start();
   h.issue();
   t.mock.timers.tick(scope.expiresAt - Date.now());
@@ -336,6 +443,11 @@ test('results distinguish text, selection, links, controls, preview, hidden, tru
     } else h.issue();
     const value = data => h.report(payload(format, { state: 'complete', data }));
     assert.deepEqual(h.send(value(invalid)), denied);
+    if (format === 'preview') {
+      const large = value({ width: 128, height: 120, rgb: 'AAAA'.repeat(128 * 120) });
+      assert.ok(large.receipt.bytes > 61440);
+      assert.deepEqual(h.send(large), denied);
+    }
     assert.deepEqual((await h.finish(value(data))).content.data, data);
   }
   for (const content of [{ state: 'truncated', data: '片段' }, { state: 'notGranted' }, { state: 'redacted' },
@@ -475,6 +587,10 @@ test('only signed consecutive fresh observations can produce an original-call wo
   for (const e of [first, { source: randomUUID() }, { thread: randomUUID() }, { purpose: 'receipt' }, { purpose: 'issue' },
     { expiresAt: scope.expiresAt - 1 }, { binding: hash('new') }, { scope: hash('other') }])
     assert.deepEqual(h.send(read, e), denied);
+  const recover = { op: 'artifact', version: 1 };
+  assert.deepEqual(h.send(recover), { artifact: a });
+  for (const other of [h.first, first, { source: first.source }, { call: first.call }, { thread: 'other' },
+    { instance: hash('another') }, { binding: hash('other') }, { purpose: 'receipt' }]) assert.deepEqual(h.send(recover, other), denied);
   const result = h.send(read);
   assert.deepEqual(h.send(read), result);
   assert.equal(Buffer.from(result.data, 'base64').length, a.bytes);
@@ -548,12 +664,11 @@ test('cancel, revoke or hand back during compression cannot publish the old work
     assert.ok(result instanceof Promise);
     assert.deepEqual(h.send(page(h, 1)), vector.reportResult);
     if (reason === 'cancel') h.controller.abort();
-    else assert.deepEqual(h.send({ op: 'stop', reason, version: 1 }), { status: reason });
+    else assert.deepEqual(h.stop(reason), { status: reason });
     assert.ok(!(await old).artifact);
     if (reason === 'paused') {
-      h.next(act.action);
       h.view.snapshot++;
-      assert.equal(h.send({ op: 'handback', version: 2, view: h.view }).version, 2);
+      assert.equal(h.activate({ binding: hash('second') }, { version: 2 }).version, 2);
     }
     assert.deepEqual(await result, denied);
   }

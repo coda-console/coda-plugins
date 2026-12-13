@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { openBrowserTasks, interruptions, invalidation } from './browser-tasks.mjs';
+import { openBrowserTasks, invalidation } from './browser-tasks.mjs';
 import { digest, grantTTL, id, isDigest, shape, site, validScope, validStep } from './task-policy.mjs';
 import { WorkbookDelivery } from './workbook-delivery.mjs';
 import { accepts } from './results.mjs';
@@ -31,32 +31,45 @@ const foreground = (view, scope, action) => checkedView(view, scope, action) && 
 // instance signature. Recheck its deadline after taking the SQLite write lock as well.
 function authenticated(p, ctx) {
   const e = ctx.caller.execution;
-  return shape(ctx.caller, 'machine', 'execution') &&
-    shape(e, 'purpose', 'thread', 'call', 'source', 'binding', 'scope', 'expiresAt') &&
-    live(ctx) && e.thread === p.thread && e.call === p.call && id(e.source) && (!p.source || p.source === e.source) &&
-    (e.purpose === 'issue' ? p.ctx && live(p.ctx) : ['receipt', 'read'].includes(e.purpose) && !!p.source) &&
-    isDigest(e.binding) && isDigest(e.scope) && Number.isSafeInteger(e.expiresAt) &&
-    e.expiresAt > Date.now() && e.expiresAt <= Date.now() + grantTTL &&
-    (!p.scope || (e.binding.slice(7) === p.instance && e.scope === grantHash(p, p.scope) && e.expiresAt === p.scope.expiresAt));
+  const common = ['purpose', 'thread', 'call', 'source', 'expiresAt'];
+  if (!shape(ctx.caller, 'machine', 'execution') || !live(ctx) || e.thread !== p.thread || e.call !== p.call ||
+      !id(e.source) || (p.source && e.source !== p.source) || !Number.isSafeInteger(e.expiresAt) ||
+      e.expiresAt <= Date.now() || e.expiresAt > Date.now() + grantTTL) return false;
+  if (e.purpose === 'stop') return shape(e, ...common, 'reason', 'version') && e.version === p.version;
+  const activate = e.purpose === 'activate';
+  if (!shape(e, ...common, 'binding', 'instance', 'scope', ...(activate ? ['approval'] : [])) ||
+      ![e.binding, e.instance, e.scope].every(isDigest)) return false;
+  if (activate) {
+    const a = e.approval;
+    if (!p.scope || !shape(a, 'version', 'site', 'document', 'snapshot') || a.version !== p.version + 1 ||
+        a.site !== p.site || !id(a.document) || !Number.isSafeInteger(a.snapshot) || a.snapshot < 1) return false;
+  } else if (!['issue', 'receipt', 'read'].includes(e.purpose)) return false;
+  if (e.purpose === 'issue' || (activate && !p.version)) {
+    if (!p.ctx || !live(p.ctx)) return false;
+  } else if (!p.source) return false;
+  return !p.scope || (e.instance.slice(7) === p.instance && e.scope === grantHash(p, p.scope) &&
+    (activate && p.version ? e.expiresAt <= p.until : e.binding === p.binding && e.expiresAt === p.until));
 }
 
-// Only the native query path supplies execution. It authenticates the entire value, not the
-// truth of a DOM observation. Require the bound foreground client to attest each named check.
-function verify({ p, ctx, value, reason }, check) {
+function verify({ p, ctx, value, reason, cancelled, waiting }, check) {
   const { phase, taskId, version } = check;
   if (phase === 'details' || phase === 'inspect') return p.origin;
-  if (phase === 'stop' && !ctx) return { ...p.origin, control: { taskId, reason } };
-  const native = authenticated(p, ctx) && ctx.caller.execution.purpose === (phase === 'report' ? 'receipt' : 'issue');
-  if (!native) return;
-  if (phase === 'request') return { ...p.origin, taskId: p.taskId };
+  if (phase === 'stop' && !ctx) return { ...p.origin, waiting: true, cancelled, control: { ...p.anchor, version: p.version, taskId, reason } };
+  const e = ctx.caller.execution;
+  if (!authenticated(p, ctx)) return;
+  if (phase === 'request' && e.purpose === 'issue') return { ...p.origin, taskId: p.taskId };
   if (taskId !== p.taskId || version !== p.version || digest(check.scope) !== digest(p.scope)) return;
-  if (phase === 'stop') return { ...p.origin, control: { taskId, reason: value.reason } };
+  if (phase === 'stop' && e.purpose === 'stop') return { ...p.origin, waiting, control: { ...e, taskId } };
+  const facts = { ...p.origin, native: true, instance: p.instance, binding: e.binding, until: e.expiresAt };
+  if (phase === 'activate' && e.purpose === 'activate') {
+    const { approval } = e;
+    return { ...facts, ...(version ? approval : p.frozen), anchor: p.anchor,
+      approval: { ...approval, taskId, instance: p.instance } };
+  }
+  if (e.purpose !== (phase === 'report' ? 'receipt' : 'issue')) return;
   const { view } = value;
   if (!foreground(view, p.scope, p.action)) return;
-  const facts = { ...p.origin, ...view, native, instance: p.instance, grant: { taskId, version } };
-  if (phase === 'activate') return { ...facts, approval: {
-    taskId, version: value.version, instance: p.instance, site: view.site, document: view.document, snapshot: view.snapshot,
-  } };
+  Object.assign(facts, view, { grant: { taskId, version } });
   if (value.fingerprint !== check.fingerprint || value.version !== version) return;
   const locator = { source: p.source, document: p.document, snapshot: p.snapshot,
     ...(p.action.format === 'table' ? { ref: p.action.ref, page: p.action.page } : {}) };
@@ -80,17 +93,24 @@ export async function activate(coda) {
     return { self: true, owner, session, agent, lineage: digest([generation, agent, session, taskId]) };
   }
   // Serialize only directory writes. Neither SQLite nor publication waits for the client.
-  let writes = Promise.resolve();
+  const tasks = openBrowserTasks(coda.plugin.state, { verify });
+  let writes = Promise.resolve(), expiry;
   function publish() {
-    const put = writes.then(() => coda.put({ kind, key: 'local' }, {
-      spec: { title: '浏览器', pending: JSON.stringify(Array.from(pending.values(),
-        ({ call, thread }) => ({ call, match: hash([thread, call]) }))) }, status: {},
-    }));
+    const controls = tasks.controls(generation);
+    clearTimeout(expiry);
+    if (controls.length) {
+      expiry = setTimeout(publish, Math.min(...controls.map(t => t.until)) - Date.now());
+      expiry.unref();
+    }
+    const spec = { title: '浏览器',
+      pending: JSON.stringify(Array.from(pending.values(), ({ call, thread }) => ({ call, match: hash([thread, call]) }))),
+      controls: JSON.stringify(controls.map(({ anchor: { call, source, match }, version }) => ({ call, source, match, version }))),
+    };
+    const put = writes.then(() => coda.put({ kind, key: 'local' }, { spec, status: {} }));
     writes = put.catch(() => {});
     return put;
   }
   const entry = await publish();
-  const tasks = openBrowserTasks(coda.plugin.state, { verify });
   const local = ctx => ctx.record?.kind === kind && ctx.record.id === entry.id && ctx.caller?.machine === entry.owner;
 
   async function act(input, ctx) {
@@ -110,12 +130,14 @@ export async function activate(coda) {
       const t = tasks.details({ p }, taskId);
       if (t.code) return t;
       if ([...pending.values()].some(other => other.taskId === taskId)) return { code: 'BUSY' };
-      if (t.status !== 'active' && !interruptions.includes(t.status)) return { status: t.status };
-      if (p.version !== t.version || p.site !== t.view.site || p.document !== t.view.document ||
-          p.snapshot !== t.view.snapshot) return { code: 'STALE' };
-      if (!validStep(step(p), t.scope) || (t.status !== 'active' && p.action.kind !== 'observe')) return denied;
+      if (t.status !== 'active') return { status: t.status };
+      const matches = v => p.version === v.version && p.site === v.site && p.document === v.document && p.snapshot === v.snapshot;
+      if (t.resume && p.action?.kind !== 'observe') return denied;
+      if (t.resume && matches(t.resume)) Object.assign(p, t.view, { version: t.version });
+      if (!matches({ ...t.view, version: t.version })) return { code: 'STALE' };
+      if (!validStep(step(p), t.scope)) return denied;
       if (t.scope.workbook && p.action.format === 'table' && !deliveries.get(taskId)?.allows(p)) return denied;
-      Object.assign(p, { scope: t.scope, instance: t.instance, status: t.status });
+      Object.assign(p, { scope: t.scope, instance: t.instance, binding: t.binding, until: t.until, anchor: t.anchor, status: t.status });
     }
     const { promise, resolve } = Promise.withResolvers();
     p.finish = answer => {
@@ -126,16 +148,16 @@ export async function activate(coda) {
       publish();
     };
     const cancel = () => {
-      if (p.scope) {
+      if (p.version) {
         const reason = p.issued ? 'disconnected' : 'ended';
-        tasks.stop({ p, reason }, taskId, reason);
+        tasks.stop({ p, reason, cancelled: true }, taskId, reason);
         discard(taskId);
       }
       p.finish({ status: p.issued && !p.reported ? 'unknown' : ctx.signal.aborted ? 'cancelled' : 'expired' });
     };
     p.arm = () => {
       clearTimeout(p.timer);
-      p.timer = setTimeout(cancel, Math.max(0, Math.min(ctx.deadline ?? Infinity, p.scope?.expiresAt ?? Date.now() + grantTTL) - Date.now()));
+      p.timer = setTimeout(cancel, Math.max(0, Math.min(ctx.deadline ?? Infinity, p.until ?? Date.now() + grantTTL) - Date.now()));
     };
     pending.set(call, p);
     ctx.signal.addEventListener('abort', cancel, { once: true });
@@ -144,9 +166,52 @@ export async function activate(coda) {
     return promise;
   }
 
+  function control(value, ctx) {
+    const e = ctx.caller.execution;
+    if (!shape(value)) return denied;
+    const start = e.purpose === 'activate' && e.approval?.version === 1;
+    let p;
+    if (start) {
+      p = pending.get(e.call);
+      if (!p?.frozen) return denied;
+    } else {
+      const t = tasks.controls(generation).find(t => t.anchor.call === e.call);
+      if (!t) return denied;
+      p = { taskId: t.id, thread: e.thread, call: e.call, source: t.anchor.source, anchor: t.anchor,
+        origin: origin(t.owner, e.thread, t.id), version: t.version, scope: t.scope, site: t.view.site,
+        instance: t.instance, until: t.until };
+    }
+    if (!authenticated(p, ctx)) return denied;
+    const { taskId } = p;
+    if (e.purpose === 'stop') {
+      const waiting = Array.from(pending.values()).find(item => item.taskId === taskId);
+      const result = tasks.stop({ p, ctx, waiting: !!waiting }, taskId, e.reason);
+      if (result.code) return result;
+      discard(taskId);
+      if (waiting) finishStopped(waiting, result);
+      else publish();
+      return result;
+    }
+    if (p.scope.workbook && deliveries.size >= maxDeliveries) return { code: 'BUSY' };
+    const result = tasks.activate({ p, ctx }, taskId);
+    if (result.code) return result;
+    if (start) {
+      Object.assign(p, result, { document: e.approval.document, snapshot: e.approval.snapshot });
+      delete p.frozen;
+    }
+    if (p.scope.workbook) deliveries.set(taskId, new WorkbookDelivery(e.expiresAt, () => discard(taskId)));
+    publish();
+    return { ...result, source: e.source };
+  }
+
+  function finishStopped(p, result) {
+    p.finish({ ...pointer(p), ...result, ...(p.issued && !p.reported ? { outcome: 'unknown' } : {}) });
+  }
+
   function exchange(value, ctx) {
     const e = ctx.caller?.execution;
     if (!local(ctx) || !id(e?.call) || !id(e.thread)) return denied;
+    if (e.purpose === 'activate' || e.purpose === 'stop') return control(value, ctx);
     const p = pending.get(e.call);
     if (e.purpose !== 'issue') {
       if (p) return e.purpose === 'receipt' && p.issued && authenticated(p, ctx) ? report(p, ctx, value) : denied;
@@ -176,68 +241,49 @@ export async function activate(coda) {
       return { status: p.issued ? 'unknown' : p.status ?? 'pending', call, thread, owner: p.ctx.caller.principal.subject, machine: entry.owner,
         taskId, site: p.site, action: p.action, version: p.version, ...(p.version ? { step: step(p), fingerprint: fingerprint(p) } : {}) };
     }
-    if (!p.source && value?.op !== 'stop') return denied;
-    if (value?.op === 'authorize' || value?.op === 'handback') {
-      const start = value.op === 'authorize';
-      if ((start ? value.scope : p.scope)?.workbook && deliveries.size >= maxDeliveries) return { code: 'BUSY' };
-      if (start) {
-        const { scope } = value;
-        if (p.scope || !shape(value, 'op', 'version', 'scope', 'view') || !validScope(scope, Date.now()) ||
-            value.version !== 1 || !foreground(value.view, scope, p.action) ||
-            scope.sites.length !== 1 || scope.sites[0] !== p.site || !scope.actions.includes('observe') ||
-            !scope.returns.includes('elements') || e.scope !== grantHash(p, scope) || e.expiresAt !== scope.expiresAt) return denied;
-        p.scope = scope;
-        p.instance = e.binding.slice(7);
-        const requested = tasks.request(context, p.scope);
-        if (requested.code) { p.finish(requested); return requested; }
-        p.arm();
-      } else if (!interruptions.includes(p.status) || !shape(value, 'op', 'version', 'view') ||
-          value.version !== p.version + 1 || !foreground(value.view, p.scope, p.action)) return denied;
-
-      const result = tasks.activate(context, taskId);
-      if (result.code) {
-        if (start) p.finish(result);
-        return result;
-      }
-      discard(taskId);
-      if (p.scope.workbook) deliveries.set(taskId, new WorkbookDelivery(p.scope.expiresAt, () => discard(taskId)));
-      Object.assign(p, result, { document: value.view.document, snapshot: value.view.snapshot });
-      return { ...result, step: step(p), fingerprint: fingerprint(p) };
+    if (!p.source) return denied;
+    if (value?.op === 'freeze') {
+      const { scope, view } = value;
+      if (p.scope || !shape(value, 'op', 'scope', 'view') || !validScope(scope, Date.now()) ||
+          !foreground(view, scope, p.action) || scope.sites.length !== 1 || scope.sites[0] !== p.site ||
+          !scope.actions.includes('observe') || !scope.returns.includes('elements') ||
+          e.scope !== grantHash(p, scope) || e.expiresAt !== scope.expiresAt) return denied;
+      Object.assign(p, { scope: structuredClone(scope), frozen: structuredClone(view), instance: e.instance.slice(7),
+        binding: e.binding, until: e.expiresAt, anchor: { generation, call, source: e.source, match: hash([thread, call]) } });
+      const requested = tasks.request(context, p.scope);
+      if (requested.code) { p.finish(requested); return requested; }
+      p.arm();
+      return { status: 'pending' };
     }
-    if (!p.scope || value?.version !== p.version) return denied;
-    function stop(reason) {
-      const result = tasks.stop({ p, ctx, value: { reason } }, taskId, reason);
-      if (!result.code) {
-        discard(taskId);
-        p.finish({ ...pointer(p), ...result, ...(p.issued && !p.reported ? { outcome: 'unknown' } : {}) });
-      }
-      return result;
-    }
-    if (value.op === 'stop' && shape(value, 'op', 'version', 'reason')) return stop(value.reason);
-    if (p.status !== 'active' || value.fingerprint !== fingerprint(p) || !checkedView(value.view, p.scope, p.action)) return denied;
+    if (p.status !== 'active' || value?.op !== 'claim' || p.issued || value.version !== p.version ||
+        value.fingerprint !== fingerprint(p) || !checkedView(value.view, p.scope, p.action) ||
+        !shape(value, 'op', 'version', 'view', 'fingerprint', 'risk', 'target', 'field', 'decision') ||
+        !['low', 'sensitive', 'unknown'].includes(value.risk) || value.target !== 'allowed' ||
+        value.field !== (['input', 'select'].includes(p.action.kind) ? 'ordinary' : 'none') ||
+        !['automatic', 'confirmed'].includes(value.decision)) return denied;
     const reason = interrupted(value.view, p.scope);
-    if (value.op === 'claim') {
-      if (p.issued || !shape(value, 'op', 'version', 'view', 'fingerprint', 'risk', 'target', 'field', 'decision') ||
-          !['low', 'sensitive', 'unknown'].includes(value.risk) || value.target !== 'allowed' ||
-          value.field !== (['input', 'select'].includes(p.action.kind) ? 'ordinary' : 'none') ||
-          !['automatic', 'confirmed'].includes(value.decision)) return denied;
-      if (reason) return stop(reason);
-      let result = tasks.prepare(context, taskId, step(p));
-      if (result.status === 'unissued') result = tasks.claim(context, taskId, step(p));
-      if (result.status === 'issued') {
-        p.issued = true;
-        return { ...result, source: p.source };
+    if (reason) {
+      const stopped = tasks.stop({ p, reason }, taskId, reason);
+      if (!stopped.code) {
+        discard(taskId);
+        finishStopped(p, stopped);
       }
-      if (result.code) {
-        const { status } = tasks.inspect({ p }, taskId);
-        if (status && status !== 'active') {
-          discard(taskId);
-          p.finish({ ...pointer(p), status });
-        }
-      }
-      return result;
+      return stopped;
     }
-    return denied;
+    let result = tasks.prepare(context, taskId, step(p));
+    if (result.status === 'unissued') result = tasks.claim(context, taskId, step(p));
+    if (result.status === 'issued') {
+      p.issued = true;
+      return { ...result, source: p.source };
+    }
+    if (result.code) {
+      const { status } = tasks.inspect({ p }, taskId);
+      if (status && status !== 'active') {
+        discard(taskId);
+        p.finish({ ...pointer(p), status });
+      }
+    }
+    return result;
   }
 
   function report(p, ctx, value) {
@@ -287,7 +333,7 @@ export async function activate(coda) {
     }
     delivery.file = file;
     p.finish({ ...answer, artifact: file.artifact });
-    return { status: 'reported' };
+    return { status: 'reported', artifact: file.artifact };
   }
 
   await coda.handle(kind, 'act', act);
@@ -295,6 +341,7 @@ export async function activate(coda) {
   close = async () => {
     for (const p of pending.values()) p.finish({ status: p.issued && !p.reported ? 'unknown' : 'cancelled' });
     for (const taskId of deliveries.keys()) discard(taskId);
+    clearTimeout(expiry);
     tasks.close();
     await writes;
   };

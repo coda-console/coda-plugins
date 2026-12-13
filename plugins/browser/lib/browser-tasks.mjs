@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { digest, id, resultOf, validScope, validStep, validReceipt } from './task-policy.mjs';
+import { digest, id, isDigest, resultOf, validScope, validStep, validReceipt } from './task-policy.mjs';
 
 const denied = Object.freeze({ code: 'DENIED' });
 const conflict = Object.freeze({ code: 'CONFLICT' });
@@ -74,7 +74,10 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
 
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const get = (sql, ...args) => db.prepare(sql).get(...args);
-  function stop(t, status) {
+  function stop(t, status, waiting = true) {
+    // A waiting act returns this generation's pointer. Between acts the session
+    // still has the previous one, even across several explicit handbacks.
+    if (waiting) delete t.resume;
     t.status = status;
     if (t.pending) {
       const cancelled = run("UPDATE actions SET status='cancelled' WHERE task=? AND id=? AND status='unissued'", t.id, t.pending);
@@ -94,7 +97,8 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
           const f = verify(context, { phase });
           const origin = source(f);
           if (!origin || (f.taskId !== undefined && !id(f.taskId))) return denied;
-          const t = { id: f.taskId ?? randomUUID(), origin, owner: f.owner, scope: input, status: 'pending', version: 0, count: 0 };
+          const t = { id: f.taskId ?? randomUUID(), origin, owner: f.owner, scope: input, status: 'pending', version: 0, count: 0,
+            until: input.expiresAt, bindings: [] };
           run('INSERT INTO tasks VALUES (?,?,?)', t.id, input.expiresAt, JSON.stringify(t));
           return { taskId: t.id, status: t.status };
         }
@@ -127,27 +131,38 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
       phase, taskId: t.id, version, scope, origin: t.origin, actionId, fingerprint, kind: row?.kind,
       confirmationPending: row?.confirm === 1, step: step ? input : undefined, receipt: input?.receipt, reason: phase === 'stop' ? input : undefined,
     }));
-    if (!terminal.includes(t.status) && now() >= scope.expiresAt) stop(t, 'expired');
+    if (!terminal.includes(t.status) && now() >= t.until) stop(t, 'expired');
+    if (source(f) !== t.origin) return denied;
     if (phase === 'stop') {
-      if (f?.self !== true || f.owner !== t.owner || f.control?.taskId !== t.id || f.control.reason !== input ||
+      if (!t.anchor || f.control?.taskId !== t.id || f.control.reason !== input || f.control.version !== version ||
+          f.control.call !== t.anchor.call || f.control.source !== t.anchor.source ||
           ![...interruptions, 'revoked', 'ended'].includes(input) || terminal.includes(t.status)) return denied;
       if (interruptions.includes(input) && t.status !== 'active') return denied;
-      return stop(t, input);
+      if (f.cancelled) t.cancelled = true;
+      return stop(t, input, f.waiting);
     }
-    if (source(f) !== t.origin) return denied;
-    if (phase === 'details') return { status: t.status, version, scope, instance: t.instance, view: t.view };
+    if (phase === 'details') return { status: t.status, version, scope, instance: t.instance, view: t.view,
+      binding: t.bindings.at(-1), until: t.until, anchor: t.anchor, resume: t.resume };
     if (phase === 'inspect') {
       const action = lookup();
       return { status: t.status, version, action: action?.status, outcome: action?.outcome ?? undefined };
     }
-    if (terminal.includes(t.status) || f.native !== true || !id(f.instance) ||
-        f.device !== scope.device || f.browser !== scope.browser || (t.instance && f.instance !== t.instance)) return denied;
-    const invalid = invalidation(f, scope);
+    if (terminal.includes(t.status) || f.native !== true || !id(f.instance) || (t.instance && f.instance !== t.instance)) return denied;
+    const renewing = phase === 'activate' && version > 0;
+    if (!renewing && (f.device !== scope.device || f.browser !== scope.browser)) return denied;
+    const invalid = renewing ? !scope.sites.includes(f.site) || !id(f.document) || !Number.isSafeInteger(f.snapshot) : invalidation(f, scope);
     if (phase === 'activate') {
       const approval = f.approval;
-      if (t.status === 'active' || invalid || approval?.taskId !== t.id || approval.version !== version + 1 ||
+      if ((renewing ? !interruptions.includes(t.status) : t.status !== 'pending') || t.cancelled || invalid || !isDigest(f.binding) || t.bindings.includes(f.binding) ||
+          !Number.isSafeInteger(f.until) || f.until <= now() || f.until > t.until ||
+          !id(f.anchor?.call) || !id(f.anchor.source) || (t.anchor && digest(t.anchor) !== digest(f.anchor)) ||
+          approval?.taskId !== t.id || approval.version !== version + 1 ||
           approval.instance !== f.instance || approval.document !== f.document || approval.snapshot !== f.snapshot ||
           approval.site !== f.site || (t.view && f.snapshot <= t.view.snapshot)) return denied;
+      if (t.view) t.resume ??= { version, ...t.view };
+      t.anchor = f.anchor;
+      t.bindings.push(f.binding);
+      t.until = f.until;
       t.instance = f.instance;
       t.view = view(f);
       t.status = 'active';
@@ -156,6 +171,7 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
       t.version++;
       return { status: t.status, version: t.version };
     }
+    if (f.binding !== t.bindings.at(-1) || f.until !== t.until) return denied;
     if (t.status !== 'active' && !(phase === 'report' && t.status === 'disconnected')) return denied;
     if ((phase === 'report' && row.version !== version) || (step && input.version !== version)) return denied;
     if (invalid || f.grant?.taskId !== t.id || f.grant.version !== version) {
@@ -187,6 +203,8 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
     if (row.status !== 'unknown' || (f.snapshot <= t.view.snapshot && !sameView(t, f))) return denied;
     run("UPDATE actions SET status='reported',receipt=?,outcome=? WHERE task=? AND id=?",
       hash, receipt.outcome, t.id, row.id);
+    if (t.status === 'disconnected') t.resume ??= { version: t.version, ...t.view };
+    else delete t.resume;
     t.view = view(f);
     delete t.pending;
     return { status: 'reported' };
@@ -217,15 +235,21 @@ export function openBrowserTasks(dir, { verify, now = Date.now }) {
   }
 
   return {
+    // Ephemeral directory projection and lookup both come from the original task.
+    controls(generation) {
+      return db.prepare(`SELECT state FROM tasks WHERE expires > ? AND json_extract(state,'$.anchor.generation') = ?`)
+        .all(now(), generation).map(row => JSON.parse(row.state))
+        .filter(t => !terminal.includes(t.status) && t.until > now());
+    },
     // Reconstruct just enough to validate a late receipt. Neither the original input
     // nor the returned page is retained. The caller must still prove the task origin.
     locate(call) {
       const row = get(`SELECT a.task,a.version,a.kind,a.result,a.locator,a.status,t.state FROM actions a
         JOIN tasks t ON a.task=t.id WHERE a.id=? AND a.locator IS NOT NULL`, call);
       if (!row) return;
-      const { owner, scope, instance } = JSON.parse(row.state);
+      const { owner, scope, instance, bindings, until } = JSON.parse(row.state);
       const { ref, page, ...locator } = JSON.parse(row.locator);
-      return { taskId: row.task, version: row.version, owner, scope, instance, call, site: scope.sites[0],
+      return { taskId: row.task, version: row.version, owner, scope, instance, binding: bindings?.at(-1), until, call, site: scope.sites[0],
         action: { kind: row.kind, format: row.result, ref, page }, reported: row.status === 'reported', ...locator };
     },
     request: (ctx, scope) => operate(ctx, 'request', null, scope),

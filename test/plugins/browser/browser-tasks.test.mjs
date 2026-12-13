@@ -15,7 +15,7 @@ const scope = {
 };
 const native = {
   self: true, owner: 'alice', session: 'chat', agent: 'agent', lineage: 'original',
-  native: true, instance: 'window1', device: 'phone', browser: 'app', profile: 'work', page: 'catalog',
+  native: true, anchor: { call: 'first', source: 'source' }, instance: 'window1', device: 'phone', browser: 'app', profile: 'work', page: 'catalog',
   site: scope.sites[0], document: 'doc1', snapshot: 1, connected: true, continuous: true, foreground: true,
   capabilities: scope.actions, risk: 'low', permitted: true, ordinaryField: true,
 };
@@ -40,6 +40,8 @@ function fixture(t, changes = {}) {
     },
     approve(version = 1) {
       const { instance, document, snapshot, site } = h.facts;
+      h.facts.binding = 'sha256:' + String(version).padStart(64, '0');
+      h.facts.until = h.scope.expiresAt;
       h.facts.approval = { taskId: h.task, version, instance, document, snapshot, site };
     },
     activate(version = 1) {
@@ -61,7 +63,7 @@ function fixture(t, changes = {}) {
     report(id = 'next', receipt = ok) { return h.db.report(ctx, h.task, id, receipt); },
     inspect(id = 'next') { return h.db.inspect(ctx, h.task, id); },
     stop(reason) {
-      h.facts.control = { taskId: h.task, reason };
+      h.facts.control = { ...native.anchor, version: h.facts.grant.version, taskId: h.task, reason };
       assert.deepEqual(h.db.stop(ctx, h.task, reason), { status: reason });
     },
   };
@@ -373,7 +375,7 @@ test('stop and claim serialize across processes with no revival or late delivery
     h.facts.reportedFingerprint = h.check.fingerprint;
     h.facts.receiptAllowed = true;
     const [stop, claim] = await race(h, [
-      ['stop', [reason], { control: { taskId: h.task, reason } }], ['claim', [h.step()]],
+      ['stop', [reason], { control: { ...native.anchor, version: 1, taskId: h.task, reason } }], ['claim', [h.step()]],
     ]);
     assert.equal(stop.status, reason);
     assert.equal(h.inspect().status, reason);

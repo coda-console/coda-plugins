@@ -59,10 +59,13 @@ export class WorkbookDelivery {
   }
 
   read(e, value) {
-    if (!this.file || !shape(value, 'op', 'version', 'artifact', 'part', 'offset', 'bytes', 'sha256') || value.op !== 'read') return;
+    if (!this.file) return;
     const { artifact: a, buffer } = this.file;
+    if (a.call !== e.call || a.source !== e.source || value?.version !== a.version) return;
+    if (shape(value, 'op', 'version') && value.op === 'artifact') return { artifact: a };
+    if (!shape(value, 'op', 'version', 'artifact', 'part', 'offset', 'bytes', 'sha256') || value.op !== 'read') return;
     const { part, offset } = value;
-    if (a.call !== e.call || a.source !== e.source || value.version !== a.version || value.artifact !== a.id ||
+    if (value.artifact !== a.id ||
         value.bytes !== a.bytes || value.sha256 !== a.sha256 || !Number.isSafeInteger(part) || part < 0 ||
         offset !== part * partBytes || offset >= a.bytes) return;
     return { artifact: a.id, part, offset, bytes: a.bytes, sha256: a.sha256,
