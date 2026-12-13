@@ -86,7 +86,9 @@ addEventListener('message', event => {
 function onChange({ type, entry }) {
   const m = memberOf(members, entry?.owner);
   if (!m) return;
+  const previousAuthor = m.author;
   applyEntry(m, type === 'DELETED' ? null : entry);
+  if (previousAuthor !== m.author && claim && !claim.outcome && claim.phase !== 'busy') drawClaim();
   for (const one of gone) {
     if (one.m !== m || m.friends.some(f => f.node === one.node)) continue;
     gone.delete(one); state.busy.delete(one.key); state.notice.delete(one.key);
@@ -1168,8 +1170,11 @@ let claim = null, previewSeq = 0;
 const claimQueue = [];
 // 关掉时没领到的算取消（回执没送到的再关一次就是重送同一个结果）；排着的下一张等这张的回执送到再换上。领取在途时标题栏、遮罩、Escape、底栏取消都不收。
 const claimDialog = makeDialog({ title: '领红包', close: '关闭', foot: true, busy: () => claim?.phase === 'busy', onClose: () => finishClaim(claim, 'cancelled') });
-// 能领到的电脑：有身份的各台。
-const claimTargets = () => members.filter(m => m.loaded && isAuthor(m.author));
+// applyEntry 会原地改写成员。选择和预览只保留当时的机器与身份，提交前再对照目录。
+const claimTargets = () => members.filter(m => m.loaded && isAuthor(m.author)).map(({ id, name, author, offline }) => ({ id, name, author, offline }));
+const currentClaimTarget = target => memberById(target.id)?.author === target.author;
+const canUseTarget = (c, seq, target) => claim === c && !c.outcome && c.phase !== 'busy' && seq === c.previewSeq
+  && currentClaimTarget(target) && (!c.root || target.author === c.root);
 // 未明的领取提交（点了领取、没收到确认）按已验签的「发放人根身份:红包号」记下当时用的根身份：关掉弹层再打开同一个红包也锁在这个身份上，
 // 不能换身份再领一份。存在内存里，sessionStorage 能用时同步一份（只存 issuerRoot、packetId、root、expiresAt，不存分享码）。
 // 本机时钟可能快于发放方，预览不能据此解锁。只有确认领到或首次提交明确未写入才清掉。
@@ -1234,7 +1239,8 @@ function previewClaim(c) {
   drawClaim();
   ask(c.target ?? targets.find(m => !m.offline) ?? targets[0], 'packets.preview', { code: c.code }, undefined, 15_000).then(preview => ({ phase: 'ready', preview }),
     e => ({ phase: 'error', error: `这个红包读不出来：${e.message}` })).then(next => {
-    if (seq !== c.previewSeq || c.phase === 'busy' || c.phase === 'done') return;
+    if (seq !== c.previewSeq || c.outcome || c.phase !== 'loading') return;
+    if (c.target && !currentClaimTarget(c.target)) return drawClaim();
     Object.assign(c, next);
     // 这个红包之前有未明的提交：恢复那个身份的锁，选着别的身份的那台就取消选中。
     c.root ??= next.preview && lockedRoot(next.preview);
@@ -1243,9 +1249,8 @@ function previewClaim(c) {
   });
 }
 // 第一次提交就记下用的根身份（root）：结果不明（断网、回执丢了）回到 ready 后只能在同一身份的电脑上重试领取，不能换身份再领一份。
-async function confirmClaim() {
-  const c = claim;
-  if (!c || c.phase !== 'ready' || !c.target || c.root && c.target.author !== c.root) return;
+async function confirmClaim(c, seq) {
+  if (c.phase !== 'ready' || !c.target || !canUseTarget(c, seq, c.target)) return;
   const hadLock = Boolean(c.root);
   Object.assign(c, { phase: 'busy', error: null, attempted: true, root: c.root ?? c.target.author });
   claimLocks.set(lockKey(c.preview), { issuerRoot: c.preview.issuerRoot, packetId: c.preview.packetId, root: c.root, expiresAt: c.preview.expiresAt });
@@ -1286,26 +1291,42 @@ function claimFoot(c, primary = null) {
 function drawClaim() {
   const c = claim;
   if (!c) return;
-  const { preview } = c, targets = claimTargets(), done = c.phase === 'done';
+  const targets = claimTargets(), done = c.phase === 'done';
   claimDialog.heading.textContent = '领红包';
   if (c.outcome === 'cancelled') { claimFoot(c); return fill(claimDialog.body, receiptRetry(c)); }
-  // 选中的那台离线或预览失败也留着选择器，好换到别的在线电脑。分属几个身份的标出各台的身份；提交过的，别的身份的电脑不能再选。
-  const mixed = new Set(targets.map(m => m.author)).size > 1, titles = memberTitles(members);
+  // 领取在途时保留提交快照。结果不明回到可重试时，也要按最新目录撤掉失效的选择，但不动身份锁。
+  if (!done && c.phase !== 'busy' && c.target && !currentClaimTarget(c.target)) {
+    Object.assign(c, { phase: 'error', target: null, preview: null, previewSeq: null,
+      error: `${c.phase === 'ready' && c.error ? c.error + '。' : ''}领取电脑的身份已变化或不可用，请核对身份后重新预览。` });
+  }
+  const { preview, previewSeq: seq } = c, titles = memberTitles(members);
+  function select(m) {
+    if (!canUseTarget(c, seq, m)) return;
+    c.target = m;
+    previewClaim(c);
+  }
+  // 选中的那台离线或预览失败也留着选择器，好换到别的在线电脑。提交过的，别的身份的电脑不能再选。
   const choose = targets.length > 1 && !done ? h('div', { class: 'opts', role: 'radiogroup', 'aria-label': '领到哪台电脑' },
     h('span', { class: 'g-name' }, '领到哪台电脑'),
     targets.map(m => {
       const locked = Boolean(c.root) && m.author !== c.root;
-      const sub = [mixed ? `身份 ${titles.get(m.author)}` : null, m.offline ? '离线' : null, locked ? '已用另一个身份提交过领取' : null].filter(Boolean).join(' · ');
-      return h('label', { class: `opt${c.target === m ? ' on' : ''}` },
-        h('input', { type: 'radio', name: 'claim-target', checked: c.target === m, disabled: c.phase === 'busy' || locked,
-          onchange: () => { if (locked) return; c.target = m; previewClaim(c); } }),
-        h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, m.name), sub ? h('span', { class: 'g-sub' }, sub) : null));
+      const checked = c.target?.id === m.id && c.target.author === m.author;
+      const sub = [`身份 ${titles.get(m.author)}`, m.offline ? '离线' : null, locked ? '已用另一个身份提交过领取' : null].filter(Boolean).join(' · ');
+      return h('label', { class: `opt${checked ? ' on' : ''}` },
+        h('input', { type: 'radio', name: 'claim-target', checked, disabled: c.phase === 'busy' || locked, onchange: () => select(m) }),
+        h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, m.name), h('span', { class: 'g-sub' }, sub)));
     })) : null;
-  const pick = !mixed || done ? null : c.root ? h('p', { class: 'hint' }, `已用「${titles.get(c.root)}」这个身份提交过领取：不能换身份再领一份`)
-    : !c.target ? h('p', { class: 'hint' }, '这几台电脑属于不同的身份，每个身份限领一份：先选好领到哪台电脑') : null;
+  const single = targets.length === 1 && targets[0], mixed = new Set(targets.map(m => m.author)).size > 1;
+  const identity = single && !done ? h('p', { class: 'hint' }, `${single.name} · 身份 ${titles.get(single.author)}`) : null;
+  const pick = done || c.phase === 'busy' ? null : c.root ? h('p', { class: 'hint' },
+    `已用「${titles.get(c.root) ?? identityTitles([c.root]).get(c.root)}」这个身份提交过领取：不能换身份再领一份`)
+    : !c.target && mixed ? h('p', { class: 'hint' }, '这几台电脑属于不同的身份，每个身份限领一份：先选好领到哪台电脑') : null;
+  const repreview = single && (!c.target || c.phase === 'error') && (!c.root || single.author === c.root)
+    ? h('button', { class: 'btn', type: 'button', onclick: () => select(single) }, '重新预览') : null;
   if (c.phase === 'loading' || c.phase === 'error') {
-    claimFoot(c);
-    return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'), pick, choose));
+    claimFoot(c, repreview);
+    return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'),
+      c.root ? h('p', { class: 'warn-box' }, '领取结果待核对，请用原身份重试。') : null, identity, pick, choose));
   }
   const retry = c.phase === 'ready' && c.root;
   // 领到或查回的按正本此刻的状态说：只有 active 才说会出现在借入的 Agent 里；没给或不认识的状态只说查到了记录，不说能用。
@@ -1316,13 +1337,13 @@ function drawClaim() {
     h('dl', { class: 'facts' }, ...fact('Agent', preview.agentName), ...fact('每份金额', usd(preview.perShareMicroUsd)), ...fact('份数', `共 ${preview.shares} 份，每人限领一份`),
       ...fact('过期时间', done ? formatTime(preview.expiresAt) : `${formatTime(preview.expiresAt)}（本机显示${daysLeft(preview.expiresAt)}，是否过期以发放方为准）`)),
     preview.friend || !c.target ? null : h('p', { class: 'warn-box' }, '发红包的人还不是你的好友：要先互加好友才能领。'),
-    pick, choose,
+    identity, pick, choose,
     c.error ? h('p', { class: 'error', role: 'alert' }, c.error) : null,
     c.phase === 'ready' ? h('p', { class: retry ? 'warn-box' : 'hint' },
       retry ? '领取结果待核对，上次是否领到仍不确定。' : '',
       '若尚未领取且红包仍可领，会领取并扣掉一份。若已领取，只会取回原来那份，不会重复扣份。') : null,
     done ? [status === 'active' ? h('p', { class: 'ok' }, `已领到${multi ? `「${c.target.name}」` : ''}：稍后会出现在 TA 的「借入的 Agent」里`) : h('p', { class: 'warn-box' }, said), receiptRetry(c)] : null));
-  claimFoot(c, done ? null : h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: confirmClaim },
+  claimFoot(c, done ? null : repreview ?? h('button', { class: 'btn', type: 'button', disabled: c.phase === 'busy' || !c.target, onclick: () => confirmClaim(c, seq) },
     c.phase === 'busy' ? '正在领取…' : retry ? '按原身份重试领取' : '领取'));
 }
 

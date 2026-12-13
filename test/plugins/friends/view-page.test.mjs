@@ -4109,17 +4109,19 @@ test('the accept footer has 取消 on the left and 接受邀请 on the right; wh
 });
 
 const claimCode = 'coda-packet-v1:clock.signature', deadline = Date.UTC(2030, 0, 1);
-async function openClaimPage(t, claim) {
-  const { page, log } = await open(t, { machines: [A, B, C], share: {
-    'packets.preview': () => ({ issuerRoot: FRIEND, packetId: 'p1', agentName: 'Claude', perShareMicroUsd: 330_000, shares: 3, expiresAt: deadline, friend: true }),
+const claimPreview = { issuerRoot: FRIEND, packetId: 'p1', agentName: 'Claude', perShareMicroUsd: 330_000, shares: 3, expiresAt: deadline, friend: true };
+async function openClaimPage(t, claim, { machines = [A, B, C], preview = () => claimPreview } = {}) {
+  const { page, log } = await open(t, { machines, share: {
+    'packets.preview': preview,
     'packets.claim': claim,
   } });
-  window.coda.completePacketClaim = async () => {};
-  feed(log, 'b', {}, ME2);
+  const receipts = [];
+  window.coda.completePacketClaim = async receipt => { receipts.push(receipt); };
+  if (machines.includes(B)) feed(log, 'b', {}, ME2);
   const [, context] = log.handlers.find(([type]) => type === 'context');
   const dialog = scrims(page).at(-1), foot = footOf(page, dialog);
   return {
-    dialog, buttons: () => shownIn(page, foot), button: label => buttonIn(page, foot, label),
+    dialog, log, receipts, buttons: () => shownIn(page, foot), button: label => buttonIn(page, foot, label),
     radio: index => page.all(n => n.attrs.name === 'claim-target', dialog)[index],
     redraw: () => feed(log, 'a', {}),
     async show(requestId) {
@@ -4129,6 +4131,140 @@ async function openClaimPage(t, claim) {
     },
   };
 }
+
+for (const mode of ['modified', 'rebuilt', 'single', 'late']) {
+  test(`claim identity: ${mode} requires a fresh preview and confirmation after a root change`, async t => {
+    const single = mode === 'single', late = deferred(), previews = [], requests = [];
+    const view = await openClaimPage(t, (msg, machine) => {
+      requests.push([machine, msg.expectedRoot]);
+      return { status: 'active' };
+    }, {
+      machines: single ? [A] : [A, B],
+      preview(_, machine) {
+        previews.push(machine);
+        return mode === 'late' && previews.length === 2 ? late.promise : claimPreview;
+      },
+    });
+    await view.show(mode);
+    const oldRadio = view.radio(0);
+    if (!single) oldRadio.fire('change');
+    await flush();
+    const old = view.button('领取');
+    if (mode !== 'late') assert.equal(old.attrs.disabled, undefined);
+    if (mode === 'rebuilt') {
+      view.log.watches[0].cb({ type: 'DELETED', entry: entry.entry });
+      view.log.watches[0].cb({ type: 'ADDED', entry: { ...entry.entry, spec: { author: ME2 } } });
+    } else feed(view.log, 'a', {}, ME2);
+    late.resolve(claimPreview);
+    await flush();
+    old?.fire('click');
+    if (mode === 'late') view.button('领取')?.fire('click');
+    await flush();
+    assert.deepEqual(requests, []);
+    assert.deepEqual(view.receipts, []);
+    assert.match(view.dialog.textContent, /身份.*重新预览/);
+    assert.ok((single ? view.dialog : view.radio(0).parentNode).textContent.includes(identityTitle(ME2)));
+    oldRadio?.fire('change');
+    await flush();
+    assert.deepEqual(previews, single ? ['a'] : ['a', 'a']);
+    if (single) view.button('重新预览').fire('click');
+    else view.radio(0).fire('change');
+    await flush();
+    assert.deepEqual(previews, single ? ['a', 'a'] : ['a', 'a', 'a']);
+    old?.fire('click');
+    await flush();
+    assert.deepEqual(requests, []);
+    assert.deepEqual(view.receipts, []);
+    assert.ok((single ? view.dialog : view.radio(0).parentNode).textContent.includes(identityTitle(ME2)));
+    view.button('领取').fire('click');
+    await flush();
+    assert.deepEqual(requests, [['a', ME2]]);
+    assert.deepEqual(view.receipts, [{ requestId: mode, outcome: 'claimed' }]);
+  });
+}
+
+test('claim identity: same root refresh keeps confirmation, changes during and after submission preserve the result', async t => {
+  const pending = deferred(), requests = [];
+  const view = await openClaimPage(t, (msg, machine) => {
+    requests.push([machine, msg.expectedRoot]);
+    return pending.promise;
+  });
+  await view.show('busy');
+  view.radio(0).fire('change');
+  await flush();
+  const confirm = view.button('领取');
+  view.redraw();
+  confirm.fire('click');
+  await flush();
+  feed(view.log, 'a', {}, ME2);
+  assert.deepEqual(view.buttons(), ['取消', '正在领取…']);
+  assert.deepEqual(view.receipts, []);
+  pending.resolve({ status: 'active' });
+  await flush();
+  view.redraw();
+  confirm.fire('click');
+  await flush();
+  assert.deepEqual(view.buttons(), ['关闭']);
+  assert.match(view.dialog.textContent, /已领到「A」/);
+  assert.deepEqual(requests, [['a', AUTHOR]]);
+  assert.deepEqual(view.receipts, [{ requestId: 'busy', outcome: 'claimed' }]);
+});
+
+test('claim identity: local expiry and root change leave an uncertain claim retryable only on the original root', async t => {
+  t.mock.method(Date, 'now', () => deadline + 1000);
+  const requests = [];
+  const view = await openClaimPage(t, (msg, machine) => {
+    requests.push([machine, msg.expectedRoot]);
+    if (requests.length === 1) throw new Error('模块没有回应');
+    return { status: 'active' };
+  });
+  await view.show('retry');
+  view.radio(0).fire('change');
+  await flush();
+  view.button('领取').fire('click');
+  await flush();
+  const retry = view.button('按原身份重试领取');
+  feed(view.log, 'a', {}, ME2);
+  retry.fire('click');
+  await flush();
+  assert.equal(view.radio(0).attrs.disabled, '');
+  assert.equal(view.radio(1).attrs.disabled, '');
+  assert.match(view.dialog.textContent, /领取结果待核对/);
+  view.radio(2).fire('change');
+  await flush();
+  assert.deepEqual(requests, [['a', AUTHOR]]);
+  assert.deepEqual(view.receipts, []);
+  view.button('按原身份重试领取').fire('click');
+  await flush();
+  assert.deepEqual(requests, [['a', AUTHOR], ['c', AUTHOR]]);
+  assert.deepEqual(view.receipts, [{ requestId: 'retry', outcome: 'claimed' }]);
+});
+
+test('claim identity: a single machine changing roots mid-request must return to the original identity before retry', async t => {
+  const pending = deferred(), requests = [];
+  const view = await openClaimPage(t, (msg, machine) => {
+    requests.push([machine, msg.expectedRoot]);
+    return requests.length === 1 ? pending.promise : { status: 'active' };
+  }, { machines: [A] });
+  await view.show('single-retry');
+  view.button('领取').fire('click');
+  await flush();
+  feed(view.log, 'a', {}, ME2);
+  pending.reject(new Error('模块没有回应'));
+  await flush();
+  assert.deepEqual(view.buttons(), ['取消']);
+  assert.match(view.dialog.textContent, /模块没有回应.*领取结果待核对/);
+  assert.ok(view.dialog.textContent.includes(identityTitle(AUTHOR)));
+  view.redraw();
+  view.button('重新预览').fire('click');
+  await flush();
+  assert.deepEqual(requests, [['a', AUTHOR]]);
+  assert.deepEqual(view.receipts, []);
+  view.button('按原身份重试领取').fire('click');
+  await flush();
+  assert.deepEqual(requests, [['a', AUTHOR], ['a', AUTHOR]]);
+  assert.deepEqual(view.receipts, [{ requestId: 'single-retry', outcome: 'claimed' }]);
+});
 
 function checkClaimNotice(dialog, expired = true) {
   assert.match(dialog.textContent, expired ? /本机显示已过期.*以发放方为准/ : /本机显示剩 1 天.*以发放方为准/);
