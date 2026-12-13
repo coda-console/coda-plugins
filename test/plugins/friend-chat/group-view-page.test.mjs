@@ -640,11 +640,92 @@ test('群名就地编辑：真正失焦时有效脏稿提交一次；Tab 经过 
   assert.equal(siblings[siblings.indexOf(error) - 1], input.parentNode, '错误紧跟在群名这一行下面');
   assert.equal(input.value, '   ', '非法输入原样留着可改');
   type(input, '经过勾');
+  assert.ok(!page.text().includes('群名不能为空'), '输入其他有效群名时立即清掉必填提示');
+  assert.equal(input.value, '经过勾');
+  assert.ok(!ok.hidden && !labeled(page, '取消改名').hidden);
+  assert.deepEqual(sentOf(log, 'groupRename'), [], '输入不提交');
   await blur(input, ok);
   assert.deepEqual(sentOf(log, 'groupRename'), [], 'Tab 到 ✓ 不算离开');
   await blur(ok);
   assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '经过勾' }, 'a']], '离开 ×/✓ 这一组才提交，一次');
   assert.ok(!page.text().includes('群名不能为空'), '提交时清掉旧的就地错误');
+});
+
+test('群名必填：恢复原名立即清除本行警告，失焦、刷新、轮询和重开都不写', async t => {
+  const { page, log } = await open(t, { data: titled() });
+  await click(page, '新建群聊');
+  await openGroup(page, '另一组');
+  const input = titleInput(page);
+  type(input, '');
+  await blur(input);
+  await openGroup(page, '小组');
+  const alerts = () => page.all(n => n.attrs.role === 'alert' && n.textContent === '群名不能为空');
+  for (const value of ['   ', '']) {
+    type(input, value);
+    if (value === '') assert.equal(alerts().length, 1, '仍为空时不撤提示');
+    await blur(input);
+    assert.equal(input.value, value);
+    assert.equal(alerts().length, 1);
+  }
+  const restored = () => {
+    assert.equal(titleInput(page).value, '小组');
+    assert.ok(labeled(page, '保存群名').hidden && labeled(page, '取消改名').hidden);
+    assert.ok(!page.text().includes('群名不能为空'));
+    assert.ok(page.text().includes('请输入群名'), '新建行的提示保留');
+    assert.deepEqual(sentOf(log, 'groupRename'), []);
+  };
+  const [alert] = alerts();
+  type(input, '小组');
+  assert.ok(!alert.isConnected || alert.attrs.role !== 'alert');
+  assert.equal(globalThis.document.activeElement, input);
+  restored();
+  await blur(input);
+  restored();
+  await click(page, '刷新');
+  page.intervals[0]();
+  await flush();
+  restored();
+  await openGroup(page, '小组');
+  await openGroup(page, '小组');
+  restored();
+  await openGroup(page, '另一组');
+  assert.equal(input.value, '');
+  assert.ok(page.text().includes('群名不能为空'), '另一群的必填提示保留');
+  await press(input, 'Escape');
+  assert.equal(input.value, '另一组');
+  assert.ok(!page.text().includes('群名不能为空'));
+  assert.deepEqual(sentOf(log, 'groupRename'), []);
+});
+
+test('群名必填：有效输入保留同文案的服务端拒绝和未决核对', async t => {
+  const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
+    groupRename: msg => {
+      if (msg.title === '被拒稿') throw Object.assign(new Error('群名不能为空'), { effects: 'none' });
+      throw new Error('回执不明');
+    },
+  } });
+  await openGroup(page, '小组');
+  const input = titleInput(page), ok = labeled(page, '保存群名'), no = labeled(page, '取消改名');
+  type(input, '被拒稿');
+  await press(input, 'Enter');
+  await blur(input);
+  assert.equal(input.value, '被拒稿');
+  type(input, '重试稿');
+  assert.ok(page.text().includes('群名不能为空'));
+  assert.ok(!ok.hidden && !disabled(ok));
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '被拒稿' }, 'b']]);
+  ok.click();
+  await flush();
+  assert.equal(input.value, '重试稿');
+  type(input, '未决时的新稿');
+  await press(input, 'Enter');
+  await blur(input);
+  assert.equal(input.value, '未决时的新稿');
+  assert.ok(disabled(ok) && disabled(no));
+  assert.ok(page.text().includes('回执不明') && page.text().includes('结果待确认'));
+  assert.ok(page.text().includes('现状：这个群现在叫「小组」。'));
+  assert.ok(!disabled(labeled(page, '结束等待：改群名')));
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '被拒稿' }, 'b'], [{ group: GROUP, title: '重试稿' }, 'b']]);
 });
 
 test('群名就地编辑：输入法组字中的回车、Esc 不提交也不还原', async t => {

@@ -325,6 +325,7 @@ const renameInput = h('input', { type: 'text', placeholder: '新群名', 'aria-l
 const renameNo = h('button', { class: 'btn small quiet icon', type: 'button', 'aria-label': '取消改名', title: '取消改名（Esc）' }, '×');
 const renameOk = h('button', { class: 'btn small icon', type: 'button', 'aria-label': '保存群名', title: '保存群名（回车）' }, '✓');
 const editing = [renameInput, renameNo, renameOk];
+const requiredTitle = { kind: 'error', text: '群名不能为空' };
 let rename = null, drawing = false, pressing = null;
 
 // 对一份改名草稿做改动：绑着的就是输入框，收起了的在 drafts 里（改完人没动过、已有晚于回执的读的就删掉）。
@@ -366,6 +367,13 @@ function syncRename(info) {
     if (rename.rev === rename.synced) renameInput.value = rename.base;
   }
   renameNo.hidden = renameOk.hidden = !rename || renameInput.value === rename.base;
+  // 只撤本行的必填提示，不重画打断组字，也不按文案误清服务端拒绝。
+  if (ui.notes.get(slot) === requiredTitle && renameInput.value.trim()) {
+    ui.notes.delete(slot);
+    rename.note.hidden = true;
+    rename.note.removeAttribute('role');
+    rename.note.textContent = '';
+  }
   flag(renameNo, 'disabled', waiting);
   flag(renameOk, 'disabled', !rename || !ui.data?.certActive || locked('rename', rename.group));
 }
@@ -376,7 +384,7 @@ async function saveTitle(how) {
   const slot = slotOf(r.who, 'rename', r.group), info = ui.data?.groups.find(one => one.group === r.group), raw = renameInput.value, title = raw.trim(), rev = r.rev;
   if (raw === r.base || ui.busy || pending.has(slot) || !info?.active || !ui.data.certActive) return;
   if (how === 'blur' && rev === r.rejected) return;
-  if (!title) { ui.notes.set(slot, { kind: 'error', text: '群名不能为空' }); return draw(); }
+  if (!title) { ui.notes.set(slot, requiredTitle); return draw(); }
   ui.notes.delete(slot);
   if (title === r.base) { renameInput.value = r.base; r.synced = r.rev; return draw(); }
   // 成功只把基线推进到新群名；人在途中又改过（哪怕改回旧名）就留着那份新稿，没改过才把输入框换成规范后的新名。
@@ -603,9 +611,10 @@ function leave(group) {
 }
 function detail(data, info) {
   const editable = info.active && data.certActive, off = locked('leave', info.group), here = `${scope()}|${info.group}`;
+  if (info.active) rename.note = noteOf('rename', info.group);
   return h('div', { class: 'stack' },
     info.active ? null : h('p', { class: 'hint' }, '你已不在这个群里，只能查看历史消息。'),
-    info.active ? [h('div', { class: 'line' }, renameInput, renameNo, renameOk), noteOf('rename', info.group)] : null,
+    info.active ? [h('div', { class: 'line' }, renameInput, renameNo, renameOk), rename.note] : null,
     h('h3', { class: 'sec' }, '成员', h('span', { class: 'count' }, String(info.members.length))),
     members(data, info),
     info.active ? [h('h3', { class: 'sec' }, '邀请好友入群'), ...inviting(data, info)] : null,
