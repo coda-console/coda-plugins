@@ -1003,6 +1003,181 @@ test('未决按机器与请求隔离：别台的读、过时的读不给结束�
 });
 
 const topStatus = page => page.all(n => n.tag === 'section')[0].textContent;
+const accept = '同意加入（签 join）', decline = '拒绝';
+const joined = () => snapshot({ pendingInvites: [], groups: [{ ...snapshot().groups[0], group: INVITED, title: '新朋友群' }] });
+const inviteRow = page => page.button(accept).parentNode.parentNode;
+
+for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupDeclineInvite']]) {
+  test(`群邀请：${label}在途和超时后锁住两个方向，仍列邀请、读失败与过时的已入群快照都不解锁`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const late = deferred(), stale = deferred();
+    let read = snapshot();
+    const { page, log } = await open(t, { answer: {
+      groupSnapshot: () => { if (read instanceof Error) throw read; return read; },
+      [command]: () => late.promise,
+    } });
+    const old = page.button(decline);
+    await click(page, label);
+    assert.match(inviteRow(page).textContent, /结果待确认/);
+    const check = async () => {
+      assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+      old.click();
+      await click(page, accept);
+      await click(page, decline);
+      assert.deepEqual(log.sent.filter(x => x.msg.type !== 'groupSnapshot').map(x => x.msg.type), [command]);
+    };
+    await check();
+    await timeout(t);
+    assert.match(inviteRow(page).textContent, /结果待确认/);
+    assert.equal(buttons(page, '结束等待').length, 0);
+    await check();
+    read = stale.promise;
+    await click(page, '刷新');
+    read = snapshot();
+    read.pendingInvites[0].title = '新标题';
+    await click(page, '刷新');
+    stale.resolve(joined());
+    await flush();
+    await check();
+    read = new Error('离线');
+    await click(page, '刷新');
+    assert.match(page.text(), /读取失败：离线/);
+    assert.match(inviteRow(page).textContent, /结果待确认/);
+    await check();
+    read = joined();
+    await click(page, '刷新');
+    assert.ok(groupHead(page, '新朋友群'));
+    assert.equal(page.button(accept), undefined);
+    assert.doesNotMatch(page.text(), /结果待确认|已拒绝邀请/);
+    assert.match(topStatus(page), /当前已加入群聊/);
+    late.reject(new Error('旧请求失败'));
+    await flush();
+    assert.doesNotMatch(page.text(), /旧请求失败/);
+  });
+}
+
+test('群邀请：拒绝超时后待办消失只说明当前无邀请，再出现时旧回执不能结算新的同意', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const first = deferred(), second = deferred();
+  let data = snapshot();
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => data, groupDeclineInvite: () => first.promise, groupAcceptInvite: () => second.promise,
+  } });
+  const old = page.button(decline);
+  await click(page, decline);
+  await timeout(t);
+  data = snapshot({ pendingInvites: [] });
+  await click(page, '刷新');
+  assert.equal(page.button(decline), undefined);
+  assert.match(topStatus(page), /暂无待处理邀请/);
+  assert.doesNotMatch(page.text(), /结果待确认|已拒绝邀请|已加入群聊/);
+  data = snapshot();
+  await click(page, '刷新');
+  assert.doesNotMatch(page.text(), /结果待确认|已拒绝邀请|已加入群聊|暂无待处理/);
+  assert.ok(!disabled(page.button(accept)) && !disabled(page.button(decline)));
+  old.click();
+  await click(page, accept);
+  await timeout(t);
+  first.resolve({});
+  await flush();
+  assert.equal(sentOf(log, 'groupDeclineInvite').length, 1);
+  assert.equal(sentOf(log, 'groupAcceptInvite').length, 1);
+  assert.doesNotMatch(page.text(), /已拒绝邀请/);
+  assert.match(inviteRow(page).textContent, /结果待确认/);
+  assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+  second.resolve({});
+  await flush();
+  assert.match(topStatus(page), /已加入群聊/);
+  assert.doesNotMatch(page.text(), /结果待确认/);
+  data = joined();
+  await click(page, '刷新');
+  data = snapshot();
+  await click(page, '刷新');
+  assert.doesNotMatch(page.text(), /已加入群聊|已拒绝邀请|结果待确认/);
+});
+
+test('群邀请：同意的迟到成功只记原行，不盖另一群拒绝的待确认提示，原行消失再出现不带旧结果', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const late = deferred(), [one] = snapshot().pendingInvites;
+  const other = { ...one, group: LEFT, title: '旧群' };
+  let pendingInvites = [one, other];
+  const { page } = await open(t, { answer: {
+    groupSnapshot: () => snapshot({ pendingInvites }),
+    groupAcceptInvite: () => late.promise, groupDeclineInvite: () => new Promise(() => {}),
+  } });
+  await click(page, accept);
+  await timeout(t);
+  await click(page, decline, 1);
+  await timeout(t);
+  late.resolve({});
+  await flush();
+  assert.match(inviteRow(page).textContent, /已加入群聊/);
+  assert.match(topStatus(page), /结果待确认/);
+  assert.ok(!disabled(page.button(accept)) && disabled(buttons(page, accept)[1]));
+  pendingInvites = [other];
+  await click(page, '刷新');
+  pendingInvites = [one, other];
+  await click(page, '刷新');
+  assert.doesNotMatch(inviteRow(page).textContent, /已加入群聊|结果待确认/);
+  assert.match(topStatus(page), /结果待确认/);
+});
+
+test('群邀请：迟到的明确拒绝允许显式重试，可能已生效的失败继续锁行', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const late = deferred();
+  const { page, log } = await open(t, { answer: { groupDeclineInvite: () => {
+    if (sentOf(log, 'groupDeclineInvite').length === 1) return late.promise;
+    throw Object.assign(new Error('落盘异常'), { effects: 'some' });
+  } } });
+  await click(page, decline);
+  await timeout(t);
+  late.reject(Object.assign(new Error('无法拒绝'), { effects: 'none' }));
+  await flush();
+  assert.match(inviteRow(page).textContent, /无法拒绝/);
+  assert.doesNotMatch(page.text(), /结果待确认/);
+  assert.ok(!disabled(page.button(accept)) && !disabled(page.button(decline)));
+  assert.equal(sentOf(log, 'groupDeclineInvite').length, 1);
+  await click(page, decline);
+  assert.equal(sentOf(log, 'groupDeclineInvite').length, 2);
+  assert.match(inviteRow(page).textContent, /落盘异常.*结果待确认/);
+  assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
+});
+
+test('群邀请：别机和别根的在籍快照不解锁，另一群可操作且其顶部结果不被原群核对覆盖', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const data = snapshot();
+  data.pendingInvites.push({ ...data.pendingInvites[0], group: LEFT, title: '旧群' });
+  let read = data;
+  const { page, log } = await open(t, { machines: [A, B], answer: {
+    groupSnapshot: () => read, groupAcceptInvite: () => new Promise(() => {}),
+  } });
+  await click(page, accept);
+  await timeout(t);
+  const old = page.button(decline);
+  read = joined();
+  await swapTo(page, 'b');
+  read = data;
+  await click(page, '刷新');
+  assert.ok(!disabled(page.button(decline)));
+  old.click();
+  read = { ...joined(), root: BOB };
+  await swapTo(page, 'a');
+  read = { ...data, root: BOB };
+  await click(page, '刷新');
+  assert.ok(!disabled(page.button(accept)));
+  assert.doesNotMatch(page.text(), /结果待确认/);
+  read = data;
+  await click(page, '刷新');
+  assert.match(inviteRow(page).textContent, /结果待确认/);
+  assert.ok(disabled(page.button(decline)) && !disabled(buttons(page, decline)[1]));
+  await click(page, decline, 1);
+  assert.deepEqual(sentOf(log, 'groupDeclineInvite'), [[{ group: LEFT }, 'a']]);
+  read = joined();
+  await click(page, '刷新');
+  assert.match(topStatus(page), /已拒绝邀请/);
+  assert.doesNotMatch(page.text(), /结果待确认/);
+});
+
 for (const delayed of [true, false]) {
   test(`改名超时后同意加入另一群：晚到的改名成功不盖加入的${delayed ? '待确认提示' : '成功结果'}`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });

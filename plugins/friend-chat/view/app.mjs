@@ -25,13 +25,13 @@ const machines = (Array.isArray(coda.machines) && coda.machines.length ? coda.ma
 let current = machines.find(m => m.id === coda.machine?.id)?.id ?? machines[0]?.id;
 // 范围（scope）是「机器|个人身份」：身份取这台最新快照的 root。草稿、提示、退群确认、行锁与写结算都按它分开，
 // 同一台换了身份时，同一个群 ID、同值的输入也互不相干。
-// notes：新建、改名、邀请、按公钥拉黑、退群这几项写在原处的结果与错误，按「范围|操作|行」记，换机器、换身份再回来仍在。
+// notes：写在原处的结果与错误，按「范围|操作|行」记，换机器、换身份再回来仍在。
 // leaving：开着退群确认的那个「范围|群」。choice：邀请下拉框的选择，按「范围|群」记所选好友，换机器、换身份再回来仍在。
 const ui = { data: null, error: null, notice: null, busy: false, writing: null, loaded: false, open: null, leaving: null, choice: new Map(), notes: new Map() };
 // fresh：最近一次读成的代次（数据没变也算），用来分辨快照是否晚于改名回执。bound：新建、按公钥拉黑两个输入框眼下属于哪个范围。
 let seen = '', generation = 0, reading = 0, stamp = 0, fresh = 0, bound = null;
 // 结果未决的那几项（没等到回复，或失败却没标明 effects: 'none'）：按「范围|操作|行」锁住这一项、草稿留着。拉黑的行是目标公钥，
-// 按公钥拉黑与各群成员行的「拉黑」共用它：同一把公钥在途或未决时哪边都不能再发。只有这次请求自己的回复
+// 按公钥拉黑与各群成员行的「拉黑」共用它。收到的群邀请两种答复也共用一行，待办消失时停止等待。只有这次请求自己的回复
 // （晚到的也算）能结案；这台最新一次、同一个人身份的读成功落下时只写出现状（observed），不当成这次成功，
 // 有了现状才给「结束等待」（零写入）。失败的读、按代次作废的旧读、别台的读、换了身份的读都不算。
 const pending = new Map();
@@ -108,7 +108,7 @@ async function act(type, input, done) {
   draw();
   return ok;
 }
-// 新建、改名、邀请、按公钥拉黑、退群的一次写（进行中全页按钮停用、不能切机器）。回复一到、解锁之前就按发起机器结案（done 收
+// 行级写（进行中全页按钮停用、不能切机器）。回复一到、解锁之前就按发起机器结案（done 收
 // 'ok' | 'rejected' | 'closed'，'closed' 另带核对那次读里看到的群名，只动发起那台、提交时那一版的草稿），之后另起一次刷新，不等它。
 async function write(op, row, type, input, { ok, done = () => {}, target }) {
   const machine = current, who = scope(), slot = slotOf(who, op, row);
@@ -139,15 +139,20 @@ async function write(op, row, type, input, { ok, done = () => {}, target }) {
 // 拉黑的成功也记在它那一项（拉黑名单下按目标列），不占顶部提示：晚到时不盖别的操作的结果，群没了也认得出拉黑了谁。
 function finish(job, error) {
   pending.delete(job.slot);
+  const ownsNotice = job.who === scope() && ui.notice?.slot === job.slot;
   if (!error) {
-    if (job.who === scope() && job.op !== 'block' && ui.notice?.slot === job.slot) ui.notice = { kind: 'ok', text: job.ok };
-    else if (!job.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
+    if (ownsNotice && job.op !== 'block') {
+      ui.notice = { kind: 'ok', text: job.ok };
+      if (job.op === 'respond') ui.notice.invite = job.row;
+    } else if (!job.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok });
     job.done('ok');
   } else if (error.effects === 'none') {
+    if (ownsNotice && job.op === 'respond') ui.notice = null;
     ui.notes.set(job.slot, { kind: 'error', text: `${error.message}` });
     job.done('rejected');
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
+    if (ownsNotice && job.op === 'respond') ui.notice = { slot: job.slot, kind: 'error', text: error.timeout ? TIMEOUT : job.note };
     pending.set(job.slot, job);
   }
 }
@@ -173,9 +178,26 @@ const OBSERVE = {
 // 改名另记下这次读里这个群实际的群名（seen，缺群为 undefined），结束等待时只拿它当比较基线，不当成这次的结果。
 function observe(machine, data) {
   let any = false;
+  const listed = data && new Set(data.pendingInvites.map(one => one.group));
+  if (data) {
+    // 行内提示随待办一起移除。顶部保留最近的结果，直到同群邀请再次出现。
+    const head = slotOf(`${machine}|${data.root}`, 'respond');
+    for (const slot of ui.notes.keys()) if (slot.startsWith(head) && !listed.has(slot.slice(head.length))) ui.notes.delete(slot);
+    const group = ui.notice?.invite;
+    if (group && listed.has(group) && !ui.data.pendingInvites.some(one => one.group === group)) ui.notice = null;
+  }
   for (const job of pending.values()) {
     if (job.machine !== machine) continue;
     const mine = !!data && data.root === job.root;
+    // 快照按群折叠邀请。原待办消失后不再接收这笔回执，只显示现状，不认领这次操作的结果。
+    if (job.op === 'respond') {
+      if (!mine || listed.has(job.row)) continue;
+      pending.delete(job.slot);
+      replies.delete(job.rid);
+      if (ui.notice?.slot === job.slot) ui.notice = { kind: 'ok', invite: job.row };
+      any = true;
+      continue;
+    }
     job.observed = mine ? OBSERVE[job.op](job, data) : null;
     job.seen = mine && job.op === 'rename' ? data.groups.find(one => one.group === job.row)?.title : undefined;
     any = true;
@@ -400,6 +422,9 @@ const OPS = { create: '新建群聊', rename: '改群名', invite: '邀请入群
 // 这一项在原处的说明：未决时是待确认、现状与「结束等待」（有同机同身份的新现状才可点），否则是上次的结果或错误。
 function noteOf(op, row) {
   const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
+  if (op === 'respond' && (job || ui.writing === slot)) {
+    return h('p', { class: 'warn', role: 'status' }, job ? `${job.note} 请刷新核对。` : '正在处理邀请，结果待确认。');
+  }
   if (job) {
     return h('div', { class: 'warn stack', role: 'status' }, h('span', {}, job.note),
       job.target ? h('span', {}, `邀请对象：${friendOf(job.target)}（${shortAuthor(job.target.author)}）`) : null,
@@ -411,6 +436,9 @@ function noteOf(op, row) {
 
 // ---- 各节 ----
 function status(data) {
+  const invite = ui.notice?.invite;
+  let text = ui.notice?.text;
+  if (invite && !text) text = data.groups.some(one => one.group === invite && one.active) ? '当前已加入群聊' : '该群当前暂无待处理邀请';
   return h('section', { class: 'stack' },
     h('div', { class: 'line' },
       machines.length > 1
@@ -422,11 +450,14 @@ function status(data) {
       data && !data.provideSessions ? h('span', { class: 'badge' }, '未投影成会话') : null),
     data?.root === null ? h('p', { class: 'warn' }, NO_IDENTITY) : data && !data.certActive ? h('p', { class: 'warn' }, NO_CERT) : null,
     ui.error ? h('p', { class: 'error' }, ui.error) : null,
-    ui.notice?.text ? h('p', { class: ui.notice.kind === 'ok' ? 'hint' : 'error' }, ui.notice.text) : null);
+    text ? h('p', { class: ui.notice.kind === 'ok' ? 'hint' : 'error' }, text) : null);
 }
 
 function invites(data) {
   if (!data.pendingInvites.length) return null;
+  const respond = (group, type, ok) => event => {
+    if (event.currentTarget.isConnected) write('respond', group, type, { group }, { ok });
+  };
   return h('section', {},
     h('h2', { class: 'sec' }, '待处理的群邀请', h('span', { class: 'count' }, String(data.pendingInvites.length))),
     h('ul', { class: 'cards' }, data.pendingInvites.map(one => h('li', { class: 'card' },
@@ -434,8 +465,9 @@ function invites(data) {
       h('div', { class: 'hint' }, `邀请人：${one.inviter.name || shortAuthor(one.inviter.author)} · 机器 …${tail(one.inviter.machine)}`),
       h('p', { class: 'hint' }, HISTORY_HINT),
       h('div', { class: 'line' },
-        button('同意加入（签 join）', () => act('groupAcceptInvite', { group: one.group }, '已加入群聊'), { disabled: ui.busy || !data.certActive }),
-        button('拒绝', () => act('groupDeclineInvite', { group: one.group }, '已拒绝邀请'), { kind: 'quiet', disabled: ui.busy }))))));
+        button('同意加入（签 join）', respond(one.group, 'groupAcceptInvite', '已加入群聊'), { disabled: locked('respond', one.group) || !data.certActive }),
+        button('拒绝', respond(one.group, 'groupDeclineInvite', '已拒绝邀请'), { kind: 'quiet', disabled: locked('respond', one.group) })),
+      noteOf('respond', one.group)))));
 }
 
 const LINK = { ready: '直连可达', pending: '查名片中', no_card: '待同步名片', none: '非直连' };
@@ -590,7 +622,7 @@ function groups(data) {
 function elsewhere(data) {
   const inline = job => {
     const info = data.groups.find(one => one.group === job.row);
-    return !job.row || job.op === 'block' || (ui.open === job.row && !!info && (job.op === 'leave' || info.active));
+    return !job.row || job.op === 'block' || job.op === 'respond' || (ui.open === job.row && !!info && (job.op === 'leave' || info.active));
   };
   const jobs = [...pending.values()].filter(job => job.who === scope() && !inline(job));
   return jobs.length ? h('ul', { class: 'cards' }, jobs.map(job => h('li', { class: 'card' },
