@@ -546,3 +546,83 @@ test('切换个人身份时新身份的群目录载入失败：引擎整套保�
   assert.equal(a.engine.selfRoot(), a.root);
   assert.deepEqual(await a.engine.listGroups(), []);
 });
+
+async function switchRoot(net, node, key) {
+  node.rebind(key);
+  net.touch(node);
+  await node.settled();
+  assert.equal(node.engine.selfRoot(), node.root);
+}
+
+const eventsOf = async (node, owner, group) => (await createGroupStore(node.dir, owner).exportEvents(group, { limit: 100 })).events;
+
+test('同机两身份同群：签完扣住回包、排队中及送达前切换身份，旧稿均不入账或推送', async t => {
+  const net = groupNetwork(t), peer = await net.node('P'), node = await net.node('N');
+  net.befriend(peer, node);
+  const { group } = await peer.engine.createGroup({ title: '原名' });
+  const second = node.keys.root;
+  await invite(peer, node, group);
+  await switchRoot(net, node);
+  await invite(peer, node, group);
+  const first = node.root;
+  const signed = Promise.withResolvers(), release = Promise.withResolvers(), call = node.coda.call;
+  node.coda.call = async (ref, op, input) => {
+    const result = await call(ref, op, input);
+    if (op === 'sign' && input.body.type === 'profile') {
+      signed.resolve();
+      await release.promise;
+    }
+    return result;
+  };
+  const held = node.engine.updateTitle(group, '签名中', first);
+  await signed.promise;
+  const queued = node.engine.updateTitle(group, '排队中', first);
+  await switchRoot(net, node, second);
+  release.resolve();
+  const results = await Promise.allSettled([held, queued, node.engine.updateTitle(group, '晚送达', first)]);
+  const profiles = items => items.filter(one => one.body.type === 'profile');
+  assert.deepEqual(profiles(node.signs).map(one => one.expectAuthor === first), [true]);
+  for (const owner of [first, node.root]) assert.equal(profiles(await eventsOf(node, owner, group)).length, 0);
+  assert.equal(profiles(net.log.flatMap(one => one.body?.events ?? [])).length, 0);
+  for (const { reason } of results) {
+    assert.equal(reason?.effects, 'none');
+    assert.match(reason.message, /核对.*身份/);
+  }
+  const { hash } = await node.engine.updateTitle(group, '本人的群名', node.root);
+  await until(async () => (await peer.engine.getGroup(group)).title === '本人的群名', '同身份改名送达');
+  assert.deepEqual(profiles(await eventsOf(node, node.root, group)).map(eventHash), [hash]);
+  assert.equal(profiles(node.signs).length, 2);
+});
+
+test('接受邀请导入资格链后换根：保留原身份待办，不能换人签 join 或报零副作用', async t => {
+  const net = groupNetwork(t), peer = await net.node('P'), node = await net.node('N');
+  net.befriend(peer, node);
+  const { group } = await peer.engine.createGroup({ title: '原名' }), first = node.root;
+  await peer.engine.inviteFriend(group, peer.friend(node));
+  await until(async () => (await node.engine.listPendingInvites()).length === 1, '收到邀请');
+  const imported = Promise.withResolvers(), release = Promise.withResolvers(), get = node.coda.get;
+  let ready = false;
+  node.engine.onChange(change => { if (change.group === group) ready = true; });
+  node.coda.get = async ref => {
+    if (ready && ref.kind === 'coda/accord@1') {
+      imported.resolve();
+      await release.promise;
+    }
+    return get(ref);
+  };
+  const accepting = node.engine.acceptInvite(group, first);
+  await imported.promise;
+  const declining = node.engine.declineInvite(group, first);
+  assert.deepEqual((await eventsOf(node, first, group)).map(one => one.body.type), ['create', 'admit']);
+  await switchRoot(net, node);
+  release.resolve();
+  await Promise.all([
+    assert.rejects(accepting, error => /核对.*身份/.test(error.message) && ['some', 'unknown'].includes(error.effects)),
+    assert.rejects(declining, error => /核对.*身份/.test(error.message) && error.effects === 'none'),
+  ]);
+  const pending = Object.values((await createGroupStore(node.dir, first).meta(group)).pendingInvites);
+  assert.deepEqual(pending.map(one => one.declined === true), [false]);
+  assert.deepEqual(await createGroupStore(node.dir, node.root).groups(), []);
+  assert.equal(node.signs.length, 0);
+  assert.equal(net.log.filter(one => one.from === node.name && one.body?.op === 'push').length, 0);
+});

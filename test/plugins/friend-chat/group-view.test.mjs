@@ -239,12 +239,72 @@ test('main.mjs：动作表登记成 self.handle，也经 groups 页面消息桥�
   assert.deepEqual((await node.self('groupSnapshot')).blocked.map(one => one.author), [STRANGER]);
   await node.self('groupUnblock', { author: STRANGER });
   assert.deepEqual((await node.self('groupSnapshot')).blocked, []);
+  const { group } = await node.self('groupCreate', { title: '内部调用' });
+  await onMessage({ type: 'groupRename', rid: 'old', group, title: '旧页面' });
+  assert.deepEqual([sent.at(-1).rid, sent.at(-1).effects], ['old', 'none']);
+  assert.match(sent.at(-1).error, /升级.*刷新/);
+  await onMessage({ type: 'groupRename', rid: 'new', payload: { expectedRoot: node.root, group, title: '新页面' } });
+  assert.deepEqual([sent.at(-1).rid, sent.at(-1).ok], ['new', true]);
+  assert.equal((await node.self('groupSnapshot')).groups[0].title, '新页面');
+  assert.equal(node.signs.filter(one => one.body.type === 'profile').length, 1);
   // 加好友的 4 个动作同样既是 self.handle 也是页面消息。
   for (const name of ['friend-request-send', 'friend-request-prepare', 'friend-request-approve', 'friend-request-dismiss']) {
     await onMessage({ type: name, rid: name, group: 'nope' });
     assert.deepEqual(sent.at(-1).rid === name ? [sent.at(-1).ok, sent.at(-1).code] : null, [false, 'invalid_input']);
     await rejects(node.self(name, { group: 'nope' }), 'invalid_input');
   }
+});
+
+test('六项个人写入：新旧格式混用、缺根、非法根和换根均不调用引擎，合法消息传递发起根', async t => {
+  const net = groupNetwork(t), node = await net.node('A'), friend = await net.node('B');
+  net.befriend(node, friend);
+  const group = `grp:${'1'.repeat(32)}`, title = '新群', target = node.friend(friend);
+  const cases = [
+    ['groupCreate', 'createGroup', { title }, [{ title }]],
+    ['groupRename', 'updateTitle', { group, title }, [group, title]],
+    ['groupInvite', 'inviteFriend', { group, ...target }, [group, target]],
+    ['groupAcceptInvite', 'acceptInvite', { group }, [group]],
+    ['groupDeclineInvite', 'declineInvite', { group }, [group]],
+    ['groupLeave', 'leaveGroup', { group }, [group]],
+  ];
+  const calls = [], engine = { selfRoot: () => node.root };
+  const actions = createGroupViewBridge(node.coda, engine);
+  for (const [type, method, fields, args] of cases) {
+    engine[method] = (...values) => calls.push(values);
+    const head = { type, rid: type }, payload = { ...fields, expectedRoot: node.root };
+    const send = input => actions[type]({ ...head, ...input }, { fromView: true });
+    await rejects(send(fields), 'invalid_input');
+    await rejects(send(payload), 'invalid_input');
+    await rejects(send({ payload: fields }), 'invalid_input');
+    await rejects(send({ payload: { ...fields, expectedRoot: 'bad' } }), 'invalid_input');
+    await rejects(send({ payload: { ...fields, expectedRoot: friend.root } }), 'invalid_state');
+    // 旧处理器只取顶层业务字段，沿用 self.handle 同一套校验。
+    await rejects(actions[type]({ ...head, payload }), 'invalid_input');
+    assert.equal(calls.length, 0);
+    await send({ payload });
+    assert.deepEqual(calls.splice(0), [[...args, node.root]]);
+  }
+});
+
+test('持有机已换根但引擎还没收到通知，个人写入核对实时身份，拒绝旧稿且不清邀请', async t => {
+  const { a, c, group, view } = await trio(t);
+  await a.engine.inviteFriend(group, a.friend(c));
+  await until(async () => (await c.engine.listPendingInvites()).length === 1, '收到邀请');
+  const signed = a.signs.length, owner = a.root, invited = c.root;
+  a.rebind();
+  c.rebind();
+  const send = (actions, name, expectedRoot, fields) => actions[name]({ payload: { expectedRoot, ...fields } }, { fromView: true });
+  await rejects(view.a.groupSnapshot(), 'invalid_state');
+  await rejects(send(view.a, 'groupCreate', owner, { title: '旧稿' }), 'invalid_state');
+  await rejects(send(view.a, 'groupRename', owner, { group, title: '旧稿' }), 'invalid_state');
+  await rejects(send(view.a, 'groupInvite', owner, { group, ...a.friend(c) }), 'invalid_state');
+  await rejects(send(view.a, 'groupLeave', owner, { group }), 'invalid_state');
+  await rejects(send(view.c, 'groupAcceptInvite', invited, { group }), 'invalid_state');
+  await rejects(send(view.c, 'groupDeclineInvite', invited, { group }), 'invalid_state');
+  assert.equal(a.signs.length, signed);
+  assert.equal(c.signs.length, 0);
+  assert.equal((await c.engine.getGroup(group)).size, 0);
+  assert.equal((await c.engine.listPendingInvites()).length, 1);
 });
 
 // ---- 群内免扫码加好友：A—B—C 一个群，只有 A↔B、B↔C 是直连好友 ----

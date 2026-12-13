@@ -45,7 +45,7 @@ async function open(t, { machines = [A], machine = machines[0], answer = {}, pos
       const handler = handlers[msg.type];
       setImmediate(async () => {
         let reply;
-        try { reply = { ok: true, value: await handler(msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, ...('effects' in e ? { effects: e.effects } : {}) }; }
+        try { reply = { ok: true, value: await handler(msg.payload ?? msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, code: e.code, ...('effects' in e ? { effects: e.effects } : {}) }; }
         holder.page.reply({ type: 'reply', rid: msg.rid, ...reply }, { id: options.machine });
       });
       return Promise.resolve();
@@ -55,7 +55,15 @@ async function open(t, { machines = [A], machine = machines[0], answer = {}, pos
   await flush();
   return { page: holder.page, log };
 }
-const sentOf = (log, type) => log.sent.filter(one => one.msg.type === type).map(one => { const { type: _t, rid: _r, ...input } = one.msg; return [input, one.machine]; });
+const personal = new Set(['groupCreate', 'groupInvite', 'groupAcceptInvite', 'groupDeclineInvite', 'groupRename', 'groupLeave']);
+const sentOf = (log, type) => log.sent.filter(one => one.msg.type === type).map(one => {
+  const { type: _t, rid: _r, ...input } = one.msg;
+  if (!personal.has(type)) return [input, one.machine];
+  assert.deepEqual(Object.keys(input), ['payload'], '个人写入不留旧端可执行的顶层字段');
+  const { expectedRoot, ...fields } = input.payload;
+  assert.match(expectedRoot, /^ed25519:[a-f0-9]{64}$/);
+  return [fields, one.machine];
+});
 const buttons = (page, label) => page.all(n => n.tag === 'button' && n.textContent === label);
 const disabled = node => 'disabled' in node.attrs;
 const inputOf = (page, placeholder) => page.all(n => n.tag === 'input' && n.attrs.placeholder === placeholder)[0];
@@ -122,6 +130,7 @@ test('写动作发往当前机器：新建群、同意 / 拒绝邀请、邀请�
   await click(page, '解除拉黑');
   const writes = Object.entries({ groupCreate: 0, groupAcceptInvite: 0, groupDeclineInvite: 0, groupInvite: 0, groupRename: 0, groupBlock: 0, groupUnblock: 0 }).flatMap(([type]) => sentOf(log, type).map(([input, machine]) => [type, input, machine]));
   assert.deepEqual(log.sent.filter(one => one.msg.type !== 'groupSnapshot').map(one => one.msg.type), ['groupCreate', 'groupAcceptInvite', 'groupDeclineInvite', 'groupInvite', 'groupRename', 'groupBlock', 'groupBlock', 'groupUnblock'], '顺序');
+  for (const { msg } of log.sent) if (personal.has(msg.type)) assert.equal(msg.payload.expectedRoot, ME);
   assert.deepEqual(writes.toSorted(), [
     ['groupCreate', { title: '周末群' }], ['groupAcceptInvite', { group: INVITED }], ['groupDeclineInvite', { group: INVITED }],
     ['groupInvite', { group: GROUP, author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's' }],
@@ -1284,7 +1293,7 @@ for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupD
       const result = label === accept ? /已加入群聊/ : /已拒绝邀请/;
       const opposite = label === accept ? decline : accept;
       const old = [page.button(label), page.button(opposite)];
-      const writes = () => log.sent.filter(x => x.msg.type !== 'groupSnapshot').map(({ machine, msg }) => [machine, msg.type, msg.group]);
+      const writes = () => log.sent.filter(x => x.msg.type !== 'groupSnapshot').map(({ machine, msg }) => [machine, msg.type, msg.payload.group]);
       const first = ['b', command, INVITED];
       const check = async () => {
         assert.match(topStatus(page), result);
@@ -1434,7 +1443,7 @@ for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupD
       groupSnapshot: () => { if (read instanceof Error) throw read; return read; },
       [command]: () => sentOf(log, command).length === 1 ? first.promise : second.promise,
     } });
-    const writes = () => log.sent.filter(x => x.msg.type !== 'groupSnapshot').map(({ machine, msg }) => [machine, msg.type, msg.group]);
+    const writes = () => log.sent.filter(x => x.msg.type !== 'groupSnapshot').map(({ machine, msg }) => [machine, msg.type, msg.payload.group]);
     const target = ['a', command, INVITED];
     const checkLocked = async () => {
       assert.ok(disabled(page.button(accept)) && disabled(page.button(decline)));
@@ -2399,6 +2408,46 @@ test('改名 A→B 成功后读回未到：收起再重开（含收起时才晚�
   for (const d of reads.slice(1)) d.resolve(titled(titles));
   await flush();
   assert.equal(titleInput(page).value, '小组', '回执后的读落下才接管');
+});
+
+test('持有机先切身份，页面刷新前失焦仍带原稿身份，拒绝和草稿只在切回时恢复', async t => {
+  let owner = ME;
+  const { page, log } = await open(t, { answer: {
+    groupSnapshot: () => snapshot({ root: owner }),
+    groupRename: ({ expectedRoot }) => {
+      if (expectedRoot !== owner) throw Object.assign(new Error('请刷新并重新核对身份'), { effects: 'none' });
+    },
+  } });
+  await openGroup(page, '小组');
+  type(titleInput(page), '原身份的草稿');
+  owner = BOB;
+  await blur(titleInput(page));
+  const [write] = writesOf(log);
+  assert.equal(write.machine, 'a');
+  assert.deepEqual(write.msg, { type: 'groupRename', rid: 'g2', payload: { expectedRoot: ME, group: GROUP, title: '原身份的草稿' } });
+  await openGroup(page, '小组');
+  assert.equal(titleInput(page).value, '小组');
+  assert.ok(!page.text().includes('核对身份'));
+  owner = ME;
+  await click(page, '刷新');
+  await openGroup(page, '小组');
+  assert.equal(titleInput(page).value, '原身份的草稿');
+  assert.match(page.text(), /核对身份/);
+  await blur(titleInput(page));
+  assert.equal(writesOf(log).length, 1, '拒绝后原稿不自动重发');
+});
+
+test('快照后换到旧持有机：提示升级刷新，保留群名，不降级重投', async t => {
+  const { page, log } = await open(t, { answer: {
+    groupRename: () => { throw Object.assign(new Error('群 ID 不合法'), { effects: 'none', code: 'invalid_input' }); },
+  } });
+  await openGroup(page, '小组');
+  type(titleInput(page), '待确认');
+  await press(titleInput(page), 'Enter');
+  assert.match(page.text(), /升级目标机器.*刷新/);
+  await blur(titleInput(page));
+  assert.equal(titleInput(page).value, '待确认');
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '待确认' }, 'a']]);
 });
 
 test('同一台换了个人身份：草稿、提示、退群确认、行锁与晚到结算都按机器+身份分开；离开原身份不因失焦提交，切回仍能核对', async t => {

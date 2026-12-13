@@ -120,7 +120,8 @@ async function write(op, row, type, input, { ok, done = () => {}, target }) {
   draw();
   const job = { slot, who, machine, op, row, input, ok, done, target, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
   try {
-    await ask(type, input, machine, (_, error) => {
+    const message = op === 'block' ? input : { payload: { expectedRoot: job.root, ...input } };
+    await ask(type, message, machine, (_, error) => {
       if (pending.get(slot) !== job) return;
       finish(job, error);
       draw();
@@ -156,7 +157,10 @@ function finish(job, error) {
     job.done('ok');
   } else if (error.effects === 'none') {
     if (ownsNotice && job.op === 'respond') ui.notice = null;
-    ui.notes.set(job.slot, { kind: 'error', text: `${error.message}`, target: job.target });
+    // 旧持有机会按旧格式校验顶层字段。保留拒绝原因，绝不降级重投。
+    const incompatible = job.op !== 'block' && error.code === 'invalid_input' && ['群 ID 不合法', '群名不能为空'].includes(error.message);
+    const text = incompatible ? `${error.message}。请升级目标机器的好友对话插件，刷新后重新核对身份。` : error.message;
+    ui.notes.set(job.slot, { kind: 'error', text, target: job.target });
     job.done('rejected');
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
@@ -380,7 +384,7 @@ function syncRename(info) {
 async function saveTitle(how) {
   pressing = null;
   const r = rename;
-  if (!r) return;
+  if (!r || r.who !== scope()) return;
   const slot = slotOf(r.who, 'rename', r.group), info = ui.data?.groups.find(one => one.group === r.group), raw = renameInput.value, title = raw.trim(), rev = r.rev;
   if (raw === r.base || ui.busy || pending.has(slot) || !info?.active || !ui.data.certActive) return;
   if (how === 'blur' && rev === r.rejected) return;
@@ -622,7 +626,7 @@ function detail(data, info) {
       ? h('div', { class: 'confirm' }, h('span', {}, LEAVE_HINT),
         h('div', { class: 'line' },
           button('取消', () => { ui.leaving = null; draw(); }, { kind: 'quiet', aria: '取消退群', disabled: ui.busy }),
-          button('确认退群', () => leave(info.group), { kind: 'danger', disabled: off || !editable })))
+          button('确认退群', event => { if (event.currentTarget.isConnected) leave(info.group); }, { kind: 'danger', disabled: off || !editable })))
       : info.active ? button('退出群聊', () => { ui.leaving = here; draw(); }, { kind: 'danger', disabled: off || !data.certActive }) : null,
     noteOf('leave', info.group));
 }
