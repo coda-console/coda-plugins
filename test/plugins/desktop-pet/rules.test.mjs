@@ -413,7 +413,8 @@ test('how long the page waits for the next frame: never while it is hidden, not 
   glad.vy = 0; glad.foot = ground(desk);
   assert.equal(frameDelay(glad, idle, desk), 0, 'happy counts down');
   const held = run(createPet(desk), 10); held.held = true;
-  assert.equal(frameDelay(held, idle, desk), 0);
+  assert.equal(frameDelay(held, idle, desk), (PERIOD.held - held.tick % PERIOD.held) * FRAME_MS);
+  assert.equal(frameDelay(held, idle, desk, { reduced: true }), Infinity);
   const ball = run(createPet(desk), 10); curl(ball, true, desk);
   assert.equal(frameDelay(ball, idle, desk), Infinity, 'in the ball nothing moves');
   assert.equal(frameDelay(ball, idle, desk, { hidden: true }), Infinity);

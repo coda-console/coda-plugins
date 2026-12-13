@@ -13,6 +13,7 @@ import { workflowProblem } from '@coda-console/protocol/workflow';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COPIES = [
+  ['desktop-pet/view/float.js', 'space-butler/view/float.js'],
   ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],
   ['composer/scripts/constructed-acceptance.mjs', 'review/scripts/constructed-acceptance.mjs'],
 ];

@@ -1821,11 +1821,13 @@ test('帧图重试：离最近一次还没到点的重试多久，没有失败�
 
 const calmInput = { hidden: false, holding: false, waving: false, pending: false, settled: true, reduced: false, tucked: false, state: 'idle', tick: 0, schedule: { lean: 5000, duck: 20000 }, now: 100, retry: Infinity };
 
-test('帧循环休眠：站着静止、页面隐藏、减少动态效果下的探头都不再要帧；拖着、挥手、几何在提交、姿态还在弹都连续画', () => {
+test('帧循环休眠：站着静止、页面隐藏、减少动态效果下的探头都不再要帧；按住不动时睡眠，挥手等到换图，几何在提交、姿态还在弹时连续画', () => {
   assert.equal(frameDelay(calmInput), Infinity, '站着、姿态收敛、没有动画：睡着');
   assert.equal(frameDelay({ ...calmInput, hidden: true, holding: true, pending: true, state: 'working' }), Infinity, '页面隐藏：一概不画');
   assert.equal(frameDelay({ ...calmInput, tucked: true, reduced: true }), Infinity, '减少动态效果下收起稳态：没有小动作也没有摆动，睡着');
-  for (const busy of [{ holding: true }, { waving: true }, { pending: true }, { settled: false }]) assert.equal(frameDelay({ ...calmInput, ...busy }), 0, `${JSON.stringify(busy)}：连续画`);
+  assert.equal(frameDelay({ ...calmInput, holding: true }), Infinity);
+  assert.equal(frameDelay({ ...calmInput, state: 'wave' }), PERIOD * FRAME_MS);
+  for (const busy of [{ pending: true }, { settled: false }]) assert.equal(frameDelay({ ...calmInput, ...busy }), 0, `${JSON.stringify(busy)}：连续画`);
   assert.equal(frameDelay({ ...calmInput, hidden: false, tucked: true, settled: false }), 0, '收起时姿态还在弹：连续画');
 });
 
