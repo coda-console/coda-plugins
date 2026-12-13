@@ -67,7 +67,7 @@ function onChange({ type, entry }) {
 // 成功时回答这份 status 与实际请求的节点（ID、名字）及发出时的删除标记 drops（每次实际发请求时记），复用这次请求的都拿到同一份；连不上回答 null。
 // 回包已过期（见下）就不采纳，按最新目录接着选点、用新的读取确认；这一轮有过过期回包，回答带 stale（最后连不上就是那份过期的），
 // 显式重载据此不载入、提示重试，这轮换锚点也不自动换已载入过的草稿。
-function connect() {
+function connect({ autoLoad = true } = {}) {
   connecting ??= (async () => {
     const round = reloads;   // 这轮连接开始后又有保存、核对或重新加载开始，换锚点时不自动换草稿（从未载入过的除外），载入留给仍有效的重新加载
     let stale = null;
@@ -101,7 +101,8 @@ function connect() {
         }
         if (lastFailure) notice = `${lastFailure} 没有回应，已换到 ${next.name}`;
         lastFailure = null;
-        if (changed && (!loaded || (!dirty && round === reloads && !stale))) loadDraft();
+        // 显式重载换锚点时，已有草稿只由 reload 校验通过后替换。
+        if (changed && (!loaded || (autoLoad && !dirty && round === reloads && !stale))) loadDraft();
         return { node: next.id, name: next.name, sentAt, status: result, stale: Boolean(stale) };
       } catch (error) {
         failed.add(next.id);
@@ -142,9 +143,9 @@ function loadDraft(version = status.version) {
   base = snapshot ? version : null;
 }
 
-async function refresh() {
+async function refresh(options) {
   notice = null;
-  const ok = await connect();
+  const ok = await connect(options);
   return ok;
 }
 // 结果待核对时只有核对出原节点已是更新的一版（pending.reloadable：被别处更新，或与提交一致但没确认写盘）才许放弃草稿重新加载。先拿到这次 status 对应的快照，再确认这期间没有别的重新加载、
@@ -158,7 +159,7 @@ let reloads = 0;
 async function reload() {
   if (saving || (pending && (!pending.reloadable || pending.checking))) return;
   const round = ++reloads, sent = revision, held = pending;
-  const got = await refresh(), version = got?.status.version;
+  const got = await refresh({ autoLoad: false }), version = got?.status.version;
   if (round !== reloads) return;
   const snapshot = got ? snapshotOf(version) : undefined;
   const problem = saving || pending !== held ? '这期间开始了保存或核对' : revision !== sent ? '这期间草稿又有新的修改' : !got ? '连不上节点'

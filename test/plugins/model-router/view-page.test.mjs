@@ -3693,6 +3693,82 @@ test('首次连接在途时 Mac 被删又以同 ID 第 4 版恢复且可达：�
   assert.equal(v.log.calls.length, 0);
 });
 
+// Mac 记录始终在目录里。只让重载时的 status 超时，控制 rig 的第 4 版回包和目录快照各自何时到。
+const rigCurrent = node('y', 'rig', { version: [4, 'owner-y'], spec: { 'rig-current': { tiers: free([[2, 'm4']]) } } });
+const editorInputs = v => ['组名', '型号'].map(label => v.labelled(label).map(input => input.attrs.value));
+async function startRigReload(t, y) {
+  const reply = deferred(), answers = { y: {
+    status: () => reply.promise,
+    save: ({ base }) => {
+      if (base.generation !== 4 || base.editor !== 'owner-y') throw refused('conflict', '版本冲突');
+      return { version: { generation: 5, editor: 'owner-y' } };
+    },
+  } };
+  const v = await open(t, [X, y], { answers });
+  answers.x = { status: () => { throw new Error('超时'); } };
+  await v.click(v.buttons('重新加载')[0]);
+  assert.deepEqual(v.log.queries.map(q => [q.ref.id, q.operation]), [['rec-x', 'status'], ['rec-x', 'status'], ['rec-y', 'status']]);
+  assert.deepEqual(editorInputs(v), [['g'], ['m1', 'm2']]);
+  assert.equal(v.buttons('保存策略')[0].attrs.disabled, '');
+  return { v, reply };
+}
+
+// 重载本身零写入。另点一次保存，从实际发给 rig 的请求核实完整基线和输入。
+async function checkRigBase(v, source) {
+  assert.equal(v.log.calls.length, 0);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation, c.input]),
+    [['rec-y', 'save', { base: versionOf(source), groups: { typing: Object.values(entryOf(source).spec.groups)[0] } }]]);
+  assert.ok(v.text().includes(source === X ? '策略已被别处更新，你的修改没有保存' : '已保存，新版本是第 5 版'));
+}
+
+for (const retry of [true, false]) test(`无修改稿重载时 Mac 超时，rig 第 4 版缺快照，补齐后${retry ? '明确重试才载入新组与新基线' : '不重试仍按 Mac 第 3 版放弃和提交'}`, async t => {
+  const y = mutable('y', 'rig', { version: [2, 'owner-y'] });
+  const { v, reply } = await startRigReload(t, y);
+  reply.resolve(statusOf(rigCurrent));
+  await flush();
+  assert.ok(v.text().includes('Mac（超时） 没有回应，已换到 rig'));
+  const retained = () => {
+    assert.deepEqual(editorInputs(v), [['g'], ['m1', 'm2']]);
+    assert.ok(v.text().includes('没有重新加载：锚点已应用的第 4 版还没同步到本页，草稿留着，可以重试'));
+    assert.ok(!v.text().includes('有尚未保存的修改'));
+    assert.equal(v.buttons('重新加载')[0].attrs.disabled, undefined);
+    assert.equal(v.log.queries.length, 3);
+    assert.equal(v.log.calls.length, 0);
+  };
+  retained();
+  publish(v, y, rigCurrent.version, rigCurrent.spec);
+  await flush();
+  retained();
+  if (retry) {
+    await v.click(v.buttons('重新加载')[0]);
+    assert.deepEqual(v.log.queries.slice(3).map(q => [q.ref.id, q.operation]), [['rec-y', 'status']]);
+    assert.deepEqual(editorInputs(v), [['rig-current'], ['m4']]);
+    assert.ok(!v.text().includes('没有重新加载'));
+  } else {
+    await v.type(v.labelled('组名')[0], 'temporary');
+    await v.click(v.buttons('放弃修改')[0]);
+    assert.deepEqual(editorInputs(v), [['g'], ['m1', 'm2']]);
+  }
+  await v.type(v.labelled('组名')[0], 'typing');
+  await checkRigBase(v, retry ? rigCurrent : X);
+});
+
+for (const edit of [false, true]) test(`无修改稿重载时 Mac 超时，rig 有匹配快照：${edit ? '回包不覆盖在途新输入' : '直接载入第 4 版'}`, async t => {
+  const { v, reply } = await startRigReload(t, rigCurrent);
+  if (edit) await v.type(v.labelled('组名')[0], 'typing');
+  reply.resolve(statusOf(rigCurrent));
+  await flush();
+  assert.deepEqual(editorInputs(v), edit ? [['typing'], ['m1', 'm2']] : [['rig-current'], ['m4']]);
+  if (edit) assert.ok(v.text().includes('没有重新加载：这期间草稿又有新的修改，草稿留着，可以重试'));
+  else {
+    assert.ok(!v.text().includes('没有重新加载'));
+    await v.type(v.labelled('组名')[0], 'typing');
+  }
+  assert.equal(v.log.queries.length, 3);
+  await checkRigBase(v, edit ? X : rigCurrent);
+});
+
 test('没改过草稿时点「重新加载」，Mac 的 status 在途时被删、rig 可达：连接接着换到 rig，但不借这次重连载入，提示可重试；再点才载入 rig 的策略', async t => {
   const held = deferred(), x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), gate = {};
   const y = mutable('y', 'rig', { version: [3, 'owner-x'], spec: { other: { tiers: free([[2, 'm']]) } } });
