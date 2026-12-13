@@ -1454,6 +1454,75 @@ test('核对到原机第 4 版后原机重启读回第 3 版：说明版本回�
   assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-y', { generation: 4, editor: 'owner-x' }, ['again']]);
 });
 
+// 第三轮 #1：基于第 4 版编辑，保存超时，原节点在首次核对前重启退回更低的版本，目录也只剩那一版的快照：本笔提交的 base 就是版本下限，
+// 首次核对读到比它旧的（低一代，或同代编辑者较旧）也是版本回退，不拿目录里的旧快照当「别处更新」给重载、不结案、不解锁；原机回到 base 后照常按没生效结案，再存仍带 base。
+for (const [label, start, back, lower, basis] of [
+  ['低一代', [4, 'owner-x'], [3, 'owner-x'], '第 3 版', '第 4 版'],
+  ['同代编辑者较旧', [4, 'owner-y'], [4, 'owner-x'], '第 4 版（编辑者 Mac）', '第 4 版（编辑者 rig）'],
+]) test(`基于第 4 版提交超时、首次核对前原机退回${label}且目录只剩旧快照：说明低于提交基线，草稿、未保存、base、未决与核对入口都留着，不给重载、不写；原机恢复后按没生效结案，再存带原 base`, async t => {
+  const V4 = { g4: { tiers: free([[1, 'm1']]) } };
+  const x = mutable('x', 'Mac', { local: true, version: start, spec: V4 }), y = mutable('y', 'rig', { version: start, spec: V4, refreshedAt: NOW - 30_000 });
+  let v = null;
+  v = await open(t, [x, y], { answers: { x: { save: () => { publish(v, x, back, GROUPS); publish(v, y, back, GROUPS); throw refused('timeout', '等不到回答', 'unknown'); } } } });
+  assert.equal(v.labelled('组名')[0].attrs.value, 'g4');
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.ok(v.text().includes('保存结果未知：等不到回答'));
+  const held = step => {
+    assert.ok(v.text().includes(`核对结果：Mac 现在是${lower}，比这次保存提交时基于的${basis}旧（版本回退，可能节点重启），这次保存的结果仍未确认；草稿留着，可以再核对`), step);
+    assert.ok(!v.text().includes('或放弃修改并重新加载') && !v.text().includes('比之前核对到的'), `${step}：没核对到过新版，不给重载、不说成后来核对到的`);
+    assert.ok(!v.text().includes('这次保存没有生效') && !v.text().includes('不是这次提交写下的'), `${step}：不结案、不当别处更新`);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'mine', `${step}：没拿旧快照重载`);
+    assert.ok(v.text().includes('有尚未保存的修改'), step);
+    assert.deepEqual([v.buttons('核对保存结果').map(button => button.attrs.disabled), v.buttons('放弃修改并重新加载').length, v.buttons('重新加载').length, v.buttons('保存策略')[0].attrs.disabled, v.buttons('放弃修改')[0].attrs.disabled],
+      [[undefined], 0, 0, '', ''], `${step}：只留核对入口，保存与放弃仍锁着`);
+    assert.equal(v.log.calls.length, 1, `${step}：没有再写`);
+  };
+  const before = v.log.queries.length;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-x', 'status']], '只读查原节点');
+  held('首次核对');
+  await v.click(v.buttons('保存策略')[0]);
+  await v.click(v.buttons('放弃修改')[0]);
+  await v.click(v.buttons('刷新')[0]);
+  held('点锁着的按钮与刷新后');
+  await v.click(v.buttons('核对保存结果')[0]);
+  held('再核对');
+  publish(v, x, start, V4); publish(v, y, start, V4);   // 原机恢复到提交基线
+  await flush();
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.ok(v.text().includes('核对结果：Mac 仍是保存前的版本，这次保存没有生效；草稿留着，可以再保存'));
+  assert.deepEqual([v.buttons('核对保存结果').length, v.labelled('组名')[0].attrs.value, v.buttons('保存策略')[0].attrs.disabled], [0, 'mine', undefined]);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], [2, 'rec-y', { generation: start[0], editor: start[1] }, ['mine']]);
+});
+
+test('空策略上首次保存超时：下限是空策略，核对仍是空策略按没生效结案；核对到别处的第 1 版后再读回空策略是版本回退，可放弃并重载', async t => {
+  for (const later of [false, true]) {
+    const x = mutable('x', 'Mac', { local: true, version: null, spec: {} }), y = mutable('y', 'rig', { version: null, spec: {}, refreshedAt: NOW - 30_000 });
+    const v = await open(t, [x, y], { answers: { x: { save: unknownSave } } });
+    await v.click(v.buttons('添加组')[0]);
+    await v.type(v.labelled('组名')[0], 'first');
+    await v.click(v.buttons('保存策略')[0]);
+    if (!later) {
+      await v.click(v.buttons('核对保存结果')[0]);
+      assert.ok(v.text().includes('核对结果：Mac 仍是保存前的版本，这次保存没有生效'));
+      await v.click(v.buttons('保存策略')[0]);
+      assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input.base], [2, 'rec-y', null]);
+      continue;
+    }
+    publish(v, x, [1, 'owner-q'], { other: { tiers: free([[2, 'm9']]) } });
+    await flush();
+    await v.click(v.buttons('核对保存结果')[0]);
+    assert.ok(v.text().includes('核对结果：Mac 已是第 1 版，不是这次提交写下的那一版'));
+    publish(v, x, null, {});
+    await flush();
+    await v.click(v.buttons('核对保存结果')[0]);
+    assert.ok(v.text().includes('核对结果：Mac 现在是空策略，比之前核对到的第 1 版旧（版本回退，可能节点重启），这次保存的结果仍未确认；草稿留着，可以再核对，或放弃修改并重新加载'));
+    assert.deepEqual([v.labelled('组名')[0].attrs.value, v.buttons('核对保存结果').length, v.buttons('放弃修改并重新加载').length, v.log.calls.length], ['first', 1, 1, 1]);
+  }
+});
+
 // #6 续：同一场景下重载发出后 rig 的 status 还没回，目录先收到 rig 的 DELETED，旧请求再回第 3 版：不抛异常，提示没重新加载、可以重试，什么都不动。
 test('核对到原机第 4 版后显式重载，锚点 rig 的 status 在途时它的记录被删、旧回包是第 3 版：不抛异常、不载入旧版，提示可重试，草稿与待核对留着、不写', async t => {
   const ours = { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } };
