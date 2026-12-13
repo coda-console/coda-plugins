@@ -4695,6 +4695,117 @@ test('claim identity: a single machine changing roots mid-request must return to
   assert.deepEqual(view.receipts, [{ requestId: 'single-retry', outcome: 'claimed' }]);
 });
 
+test('claim identity: switching roots before submission requires the new preview and a fresh confirmation', async t => {
+  const pending = deferred(), previews = [], requests = [];
+  const view = await openClaimPage(t, (msg, machine) => {
+    requests.push([machine, msg.expectedRoot]);
+    return { status: 'active' };
+  }, {
+    machines: [A, B],
+    preview(_, machine) {
+      previews.push(machine);
+      return machine === 'b' ? pending.promise : claimPreview;
+    },
+  });
+  await view.show('switch');
+  view.radio(0).fire('change');
+  await flush();
+  const old = view.button('领取');
+  assert.equal(old.attrs.disabled, undefined);
+  view.radio(1).fire('change');
+  await flush();
+  assert.deepEqual(previews, ['a', 'a', 'b']);
+  assert.deepEqual(view.buttons(), ['取消']);
+  old.click();
+  pending.resolve(claimPreview);
+  await flush();
+  old.click();
+  await flush();
+  assert.deepEqual(requests, []);
+  view.button('领取').click();
+  await flush();
+  assert.deepEqual(requests, [['b', ME2]]);
+});
+
+test('claim identity: retry a failed preview on the only unlocked machine in the same document without storage', async t => {
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true, get() { throw new DOMException('sandbox', 'SecurityError'); },
+  });
+  t.after(() => { delete globalThis.sessionStorage; });
+  const previews = [], requests = [], shares = new Set();
+  let pending;
+  const view = await openClaimPage(t, (msg, machine) => {
+    requests.push([machine, msg.expectedRoot, msg.code]);
+    const created = !shares.has(msg.expectedRoot);
+    shares.add(msg.expectedRoot);
+    if (requests.length === 1) throw new Error('模块没有回应');
+    return { created, status: 'active' };
+  }, {
+    machines: [A, B],
+    preview(msg, machine) {
+      previews.push([machine, msg.code]);
+      if (previews.length === 4) throw new Error('暂时读不到');
+      return pending?.promise ?? claimPreview;
+    },
+  });
+  const checkLocked = count => {
+    assert.equal(view.dialog.hidden, false);
+    assert.match(view.dialog.textContent, /领取结果待核对/);
+    assert.equal(view.radio(0).attrs.checked, '');
+    assert.equal(view.radio(0).attrs.disabled, undefined);
+    assert.equal(view.radio(1).attrs.disabled, '');
+    assert.deepEqual(previews, Array(count).fill(['a', claimCode]));
+    assert.deepEqual(requests, [['a', AUTHOR, claimCode]]);
+    assert.equal(shares.size, 1);
+  };
+  await view.show('first');
+  view.radio(0).fire('change');
+  await flush();
+  view.button('领取').click();
+  await flush();
+  view.radio(0).click();
+  view.radio(1).click();
+  await flush();
+  checkLocked(2);
+  assert.deepEqual(view.buttons(), ['取消', '按原身份重试领取']);
+  view.button('取消').click();
+  await flush();
+  assert.equal(view.dialog.hidden, true);
+  await view.show('again');
+  assert.equal(view.radio(1).attrs.disabled, '');
+  assert.equal(view.button('按原身份重试领取').attrs.disabled, '');
+  view.radio(0).fire('change');
+  await flush();
+  for (let i = 0; i < 2; i++) {
+    pending = deferred();
+    checkLocked(4 + i);
+    assert.match(view.dialog.textContent, /暂时读不到/);
+    assert.deepEqual(view.buttons(), ['取消', '重新预览']);
+    const retry = view.button('重新预览');
+    assert.equal(retry.attrs.disabled, undefined);
+    retry.click();
+    await flush();
+    retry.click();
+    await flush();
+    checkLocked(5 + i);
+    assert.match(view.dialog.textContent, /正在核对红包/);
+    assert.deepEqual(view.buttons(), ['取消']);
+    if (i === 0) pending.reject(new Error('暂时读不到'));
+    else pending.resolve(claimPreview);
+    await flush();
+  }
+  checkLocked(6);
+  assert.deepEqual(view.buttons(), ['取消', '按原身份重试领取']);
+  assert.match(view.dialog.textContent, /尚未领取且红包仍可领.*扣掉一份.*已领取.*取回原来那份/);
+  const confirm = view.button('按原身份重试领取');
+  assert.equal(confirm.attrs.disabled, undefined);
+  confirm.click();
+  await flush();
+  assert.deepEqual(requests, [['a', AUTHOR, claimCode], ['a', AUTHOR, claimCode]]);
+  assert.equal(shares.size, 1);
+  assert.deepEqual(view.receipts, [{ requestId: 'first', outcome: 'cancelled' }, { requestId: 'again', outcome: 'claimed' }]);
+});
+
 function checkClaimNotice(dialog, expired = true) {
   assert.match(dialog.textContent, expired ? /本机显示已过期.*以发放方为准/ : /本机显示剩 1 天.*以发放方为准/);
   assert.doesNotMatch(dialog.textContent, /查询已领结果|领不了新的一份/);

@@ -1350,8 +1350,11 @@ function drawClaim() {
   const pick = done || c.phase === 'busy' ? null : c.root ? h('p', { class: 'hint' },
     `已用「${titles.get(c.root) ?? identityTitles([c.root]).get(c.root)}」这个身份提交过领取：不能换身份再领一份`)
     : !c.target && mixed ? h('p', { class: 'hint' }, '这几台电脑属于不同的身份，每个身份限领一份：先选好领到哪台电脑') : null;
-  const repreview = single && (!c.target || c.phase === 'error') && (!c.root || single.author === c.root)
-    ? h('button', { class: 'btn', type: 'button', onclick: () => select(single) }, '重新预览') : null;
+  // 多台电脑里只有原身份那台可选时，点已选的单选框不会触发 change。
+  const eligible = c.root ? targets.filter(m => m.author === c.root) : targets;
+  const retryTarget = c.target ?? single;
+  const repreview = eligible.length === 1 && eligible[0].id === retryTarget?.id && (!c.target || c.phase === 'error')
+    ? h('button', { class: 'btn', type: 'button', onclick: () => select(retryTarget) }, '重新预览') : null;
   if (c.phase === 'loading' || c.phase === 'error') {
     claimFoot(c, repreview);
     return fill(claimDialog.body, h('div', { class: 'stack' }, h('p', { class: c.phase === 'error' ? 'error' : 'empty' }, c.error ?? '正在核对红包…'),
