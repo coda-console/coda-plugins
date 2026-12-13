@@ -12,6 +12,7 @@ iPhone 上在插件页点「放出来」：iOS 不让 App 画到别的 App 上�
 | --- | --- |
 | `main.mjs` | 模块：看这台机器的会话（`threads`：哪些有一轮在跑、哪些需要你操作），告诉每个开着的宠物；插件页的「收起」经它让宠物关掉 |
 | `view/rules.js` | 她的规则：按帧（60 帧/秒）推进，只看帧号、你做了什么和 Coda 的状态；没有时钟、不碰页面，测试在 `test/plugins/desktop-pet/` |
-| `view/pet.html`、`view/pet.js` | 浮窗里的页面：画她、按她的位置挪窗口（`coda.place`）、声明哪里接鼠标（`coda.layout({ surfaces })`）、接手势；用 Coda 标准库的 `loop.js`、`gestures.js`、`bridge.js` |
+| `view/pet.html`、`view/pet.js` | 浮窗里的页面：画她、按她的位置挪窗口（`coda.place`）、声明哪里接鼠标（`coda.layout({ surfaces })`）、接手势；用 Coda 标准库的 `gestures.js`、`bridge.js` |
+| `view/float.js` | 与空间管家共用的浮窗逻辑，按下即记住抓取点，松手时取最后坐标。按住不动只在换图时刷新 |
 | `view/home.html`、`view/home.js` | 插件页：放到桌面上（`coda.open({ view: 'pet', presentation: 'float' })`）或收起 |
-| `view/sprites/` | 各个动作的帧，256×256 透明 PNG、朝右（朝左由页面镜像）；缺的帧用 `placeholder.png`（同 `idle-1`）。图由 Codex（gpt-6-astra）生成 |
+| `view/sprites/` | 各个动作的帧，256×256 透明 PNG、朝右（朝左由页面镜像）；按需解码，换图时保留上一张可用的画面。首次加载时用本地爪印，待机图加载失败可用 `placeholder.png`（同 `idle-1`），失败后自动重试。图由 Codex（gpt-6-astra）生成 |

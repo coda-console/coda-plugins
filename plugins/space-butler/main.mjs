@@ -167,11 +167,12 @@ export async function activate(coda) {
   disposables.push(coda.settings.onChange(readSettings));
   readSettings(await coda.settings.get());
 
+  // watch 返回前的初始回放只填表。逐条重算会为每个会话扫描并排序整张会话表，拖迟浮窗首条状态。
   await readProjects();
-  await watch(PROJECT, event => { apply(projects, event); update(); }, LOCAL);
+  await watch(PROJECT, event => { apply(projects, event); if (replayed) update(); }, LOCAL);
 
   for (const entry of await coda.list(THREAD, LOCAL)) threads.set(entry.id, entry);
-  await watch(THREAD, event => { apply(threads, event); update(); }, LOCAL);
+  await watch(THREAD, event => { apply(threads, event); if (replayed) update(); }, LOCAL);
   // 侧栏顺序：`threads` 的初始回放（watch 返回前）按侧栏新到旧投递，依次记秩 0、1、2…；之后新到的会话与有动静的会话排到最前。
   // 同一批（同一微任务里同步投递）的几条共用一个更小的基准秩，按到达顺序落在它与上一个最前之间，保持宿主给的先后。
   await watch('threads', ({ type, id, object }) => {
@@ -184,9 +185,10 @@ export async function activate(coda) {
         rank.set(id, batch.base + n / (n + 1));
       }
     }
-    update();
+    if (replayed) update();
   });
   replayed = true;
+  update();
 
   machineId = (await coda.list(CONTROL, LOCAL))[0]?.id ?? null;
   await watch(CONTROL, ({ type, id }) => { if (type !== 'DELETED') machineId = id; refreshCount(); }, LOCAL);
