@@ -980,6 +980,62 @@ test('改名未决：锁住 ×/✓、回车、失焦与 Esc，读到的群名只
   assert.ok(labeled(page, '保存群名').hidden, '晚到的成功推进基线');
 });
 
+for (const when of ['no-edit', 'draft-before', 'draft-after']) {
+  test(`改名 A→B 超时，晚到成功前后都读到相同的 C 快照（${when}）`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const reply = deferred(), reread = deferred(), current = () => titled({ [GROUP]: 'C' });
+    const reads = [titled({ [GROUP]: 'A' }), current(), reread.promise, current(), titled({ [GROUP]: 'B' })];
+    const { page, log } = await open(t, { answer: {
+      groupSnapshot: () => reads.shift(),
+      groupRename: () => reply.promise,
+    } });
+    await openGroup(page, 'A');
+    const input = titleInput(page), no = labeled(page, '取消改名'), ok = labeled(page, '保存群名');
+    const write = [{ group: GROUP, title: 'B' }, 'a'];
+    type(input, 'B');
+    await press(input, 'Enter');
+    await timeout(t);
+    assert.ok(page.text().includes('现状：这个群现在叫「C」。'));
+    if (when === 'draft-before') type(input, 'D');
+    reply.resolve({});
+    await flush();
+    assert.ok(page.text().includes('群名已更新'));
+    assert.equal(input.value, when === 'draft-before' ? 'D' : 'B');
+    assert.equal(sentOf(log, 'groupSnapshot').length, 3);
+    if (when === 'draft-after') type(input, 'D');
+    const clean = when === 'no-edit';
+    const check = () => {
+      assert.ok(groupHead(page, 'C'));
+      assert.equal(titleInput(page).value, clean ? 'C' : 'D');
+      assert.equal(no.hidden, clean);
+      assert.equal(ok.hidden, clean);
+      assert.ok(!disabled(no) && !disabled(ok));
+      assert.deepEqual(sentOf(log, 'groupRename'), [write]);
+    };
+    reread.resolve(current());
+    await flush();
+    check();
+    page.intervals[0]();
+    await flush();
+    assert.equal(sentOf(log, 'groupSnapshot').length, 4);
+    check();
+    if (clean) {
+      type(input, 'B');
+      assert.ok(!no.hidden && !ok.hidden);
+      await press(input, 'Enter');
+      assert.deepEqual(sentOf(log, 'groupRename'), [write, write]);
+      assert.ok(groupHead(page, 'B'));
+      assert.equal(input.value, 'B');
+    } else {
+      no.click();
+      await flush();
+      assert.equal(input.value, 'C');
+      assert.deepEqual(sentOf(log, 'groupRename'), [write]);
+    }
+    assert.ok(no.hidden && ok.hidden);
+  });
+}
+
 test('改名在途或未决时人又改回旧名：成功只推进基线、留着新稿，轮询读到新群名也不覆盖', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const titles = {}, calls = [deferred(), deferred()];

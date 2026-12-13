@@ -75,11 +75,16 @@ async function load() {
   reading++;
   try { data = await ask('groupSnapshot', {}, machine); } catch (e) { error = `读取失败：${e?.message ?? e}`; } finally { reading--; }
   if (mine !== generation) return;
+  // 晚到的改名成功会暂时推进基线。回执后的首次有效读取即使内容没变，也要让当前群名框重新跟上快照。
+  const releaseRename = data && rename && fresh <= rename.held && mine > rename.held;
   if (data) fresh = mine;
   const observed = observe(machine, data);
   const next = JSON.stringify([data, error]);
   ui.loaded = true;
-  if (next === seen && !observed) return;
+  if (next === seen && !observed) {
+    if (releaseRename) bindRename();
+    return;
+  }
   seen = next;
   if (data) { ui.data = data; rebind(); }
   ui.error = error;
