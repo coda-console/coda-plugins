@@ -225,8 +225,7 @@ export function createSources({ nodes, sources, refresh }) {
     const entry = lists.get(source.owner).items.find(item => item.id === source.id);   // 核对之后发出的有效读取已先回来时以它为准，不拿这次更早的结果断言
     if (entry) {
       const clean = mine.conflict && !mine.pendingRevision && entry.configRevision !== mine.sent;
-      Object.assign(mine, { state: 'remains', clean, source: { ...source, name: entry.name, revision: entry.configRevision },
-        error: clean ? `核对结果：${nameOf(source.owner)} 上「${entry.name}」（${source.id}）现在是配置第 ${entry.configRevision} 版，不是确认删除时的第 ${mine.sent} 版；持有机按版本拒绝了这次删除，配置与 API Key 都没动。可以点「保留此来源」结束这次删除，或点「再次删除…」确认后删第 ${entry.configRevision} 版` : null });
+      Object.assign(mine, { state: 'remains', clean, source: { ...source, name: entry.name, revision: entry.configRevision }, error: null });
       drawOverview(); drawManage(); return;   // 这次读取已记进管理列表：管理区的条数与总览入口一起更新
     }
     deleting.delete(key); confirming.delete(key);
@@ -238,17 +237,21 @@ export function createSources({ nodes, sources, refresh }) {
   function deleteOptions(item) {
     const { source, pendingRevision } = item;
     if (item.state !== 'remains') return { source: item.asked ?? source, text: item.state === 'confirm' ? null : item.error };
-    if (item.clean) return { source, text: item.error, allowKeep: true };
     const { owner, id } = source, list = lists.get(owner), entry = list.items.find(each => each.id === id);
-    if (latest.get(owner) > list.seq || !Number.isSafeInteger(entry?.configRevision)) {
-      return { text: '最近的读取未能确认这条来源的版本，请重新核对删除结果。' };
+    // 明确拒绝只说明当次没写。保留出口照旧，再删目标按原机最近一次有效读取认。
+    if (item.clean && !entry) return { text: `最近一次读取 ${nameOf(owner)} 上已没有「${source.name}」（${id}），不能再次删除。`, allowKeep: true };
+    if ((!item.clean && latest.get(owner) > list.seq) || !Number.isSafeInteger(entry?.configRevision)) {
+      return { text: '最近的读取未能确认这条来源的版本，请重新核对删除结果。', allowKeep: item.clean };
     }
     const { name, configRevision: revision } = entry;
+    const current = { owner, id, name, revision };
+    if (item.clean) return { source: current, allowKeep: true,
+      text: `核对结果：${nameOf(owner)} 上「${name}」（${id}）现在是配置第 ${revision} 版，不是确认删除时的第 ${item.sent} 版；持有机按版本拒绝了这次删除，配置与 API Key 都没动。可以点「保留此来源」结束这次删除，或点「再次删除…」确认后删第 ${revision} 版` };
     const allowKeep = pendingRevision && revision > pendingRevision;
     const text = `核对结果：${nameOf(owner)} 上「${name}」（${id}，配置第 ${revision} 版）` + (allowKeep
       ? `仍在。此前的删除结果仍不明。旧请求的版本条件最高只到第 ${pendingRevision} 版，不会删除这一版。可以保留此来源，或再次确认删除当前版本。`
       : '的配置仍在，删除未完成（目录里的条目可能已撤下）。可以再核对，或点「再次删除…」确认后再删这一条');
-    return { source: { owner, id, name, revision }, text, allowKeep };
+    return { source: current, text, allowKeep };
   }
   // 保留只解除这条删除的冻结，已开的编辑表单仍带打开时的版本保存。
   // 点保留本身不读：按这台已有的最新有效读取（核对或之后发出的列表读取）认，那时已确认没有这条就按已删除撤下入口，不报保留。

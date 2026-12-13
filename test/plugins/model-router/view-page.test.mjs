@@ -3797,6 +3797,65 @@ test('目录缺项、列表缓存第 3 版、删除 409 后核对读到改名的
   assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]), [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 3 } }]], '只有那一次被拒的删除');
 });
 
+async function checkedFourthRevision(t) {
+  const { store, replies, down } = keptMachines();
+  const v = await openSources(t, undefined, { admin: { replies } });
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  store['owner-x'].s1 = entry(1, { name: 'A 第四版', configRevision: 4 });
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.match(unsettledPanel(v), /Mac 上「A 第四版」（s1）现在是配置第 4 版.*持有机按版本拒绝/);
+  const writes = () => v.admin.posts().map(call => [call.owner, call.path, call.body.target]);
+  return { v, mac: store['owner-x'], down, writes };
+}
+
+test('409 核对第 4 版后重读到改名的第 5 版：取消后新开再删确认只发第 5 版', async t => {
+  const { v, mac, writes } = await checkedFourthRevision(t);
+  await v.click(v.buttons('再次删除…')[0]);
+  const staleDelete = inPanel(v, '删除这条来源')[0], staleCancel = inPanel(v, '取消')[0];
+  await v.click(staleCancel);
+  mac.s1 = entry(1, { name: '改名第 5 版', configRevision: 5 });
+  await v.click(v.buttons('重新读取')[0]);
+  const panel = unsettledPanel(v);
+  await v.click(v.buttons('再次删除…')[0]);
+  await v.click(staleDelete);
+  await v.click(staleCancel);
+  assert.deepEqual(writes(), [['owner-x', '/sources/delete', { id: 's1', expectedRevision: 3 }]]);
+  assert.match(unsettledPanel(v), /再删一次 Mac 上的「改名第 5 版」（s1，配置第 5 版）？/);
+  assert.match(panel, /Mac 上「改名第 5 版」（s1）现在是配置第 5 版.*确认后删第 5 版/);
+  await v.click(inPanel(v, '删除这条来源')[0]);
+  assert.deepEqual(writes().slice(1), [['owner-x', '/sources/delete', { id: 's1', expectedRevision: 5 }]]);
+  assert.equal(mac.s1, undefined);
+});
+
+test('409 核对第 4 版后重读确认缺项：不再提供再删确认，旧按钮无效，保留出口仍在', async t => {
+  const { v, mac, down, writes } = await checkedFourthRevision(t);
+  down.add('owner-x');
+  await v.click(v.buttons('重新读取')[0]);
+  assert.match(unsettledPanel(v), /现在是配置第 4 版/);
+  const stale = v.buttons('再次删除…')[0];
+  down.delete('owner-x');
+  delete mac.s1;
+  await v.click(v.buttons('重新读取')[0]);
+  await v.click(stale);
+  assert.deepEqual([v.buttons('再次删除…').length, inPanel(v, '删除这条来源').length, v.buttons('保留此来源').length], [0, 0, 1]);
+  assert.match(unsettledPanel(v), /Mac 上已没有/);
+  assert.doesNotMatch(unsettledPanel(v), /配置第 4 版/);
+  assert.deepEqual(writes(), [['owner-x', '/sources/delete', { id: 's1', expectedRevision: 3 }]]);
+});
+
+test('409 核对第 4 版后先打开再删确认再重读到第 5 版：仍按第 4 版提交', async t => {
+  const { v, mac, writes } = await checkedFourthRevision(t);
+  await v.click(v.buttons('再次删除…')[0]);
+  mac.s1 = entry(1, { name: '改名第 5 版', configRevision: 5 });
+  await v.click(v.buttons('重新读取')[0]);
+  assert.match(unsettledPanel(v), /再删一次 Mac 上的「A 第四版」（s1，配置第 4 版）？/);
+  assert.equal(writes().length, 1);
+  await v.click(inPanel(v, '删除这条来源')[0]);
+  assert.deepEqual(writes().slice(1), [['owner-x', '/sources/delete', { id: 's1', expectedRevision: 4 }]]);
+  assert.equal(mac.s1.configRevision, 5);
+});
+
 test('核对读到第 4 版后、保留前手动重读到改名的第 5 版：点「保留此来源」不把较早的核对结果当新读取，自动重读挂起时与 503 后入口都保持第 5 版名称并标明失败', async t => {
   const { store, replies } = keptMachines(), get = replies['GET /sources'];
   let held = null;   // 置上时，下一次读 Mac 挂住，由测试放行
