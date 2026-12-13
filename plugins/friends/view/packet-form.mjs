@@ -468,6 +468,8 @@ export function createPacketForm(env) {
   }
   function drawList() {
     if (!pk) return;
+    // 收回、核销的起止都经这里重画：底栏「取消／关闭」与标题栏关闭一起跟着在途写入走（切到「发新红包」时底栏就在眼前）。
+    pk.form.cancel.disabled = busy();
     dialogs.sync();
     // 读不到列表时，留着这一页上次读成的列表（别的红包照常能操作），写明读失败；关过弹层再开、还没读成过的，等核对的红包按留着的展示信息列出。
     const base = pk.list ?? [], { checks } = holderOf(pk.m);

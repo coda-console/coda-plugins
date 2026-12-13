@@ -2187,3 +2187,106 @@ test('a partial R1 write-off, a refused revoke and a refused R2 write-off are al
   assert.deepEqual(offsSent(log), [['a', R1.grantId, R1.providerId, R1.executionId], ['a', R2.grantId, R2.providerId, R2.executionId]]);
   assert.equal(sentOf(log, 'packets.revoke').length, 1);
 });
+
+// ---- 收回、核销在途时切回「发新红包」：底栏「取消／关闭」与标题栏关闭跟着在途写入一起放开 ----
+const tabOf = (page, dialog, label) => page.all(n => n.tag === 'button' && n.attrs.role === 'tab' && n.textContent === label, dialog)[0];
+const footExit = (page, dialog) => page.all(n => n.tag === 'button' && /^(取消|关闭)$/.test(n.textContent), footActions(page, dialog))[0];
+const R7 = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e7', updatedAt: Date.now() - 60_000 };
+const P7 = () => sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved: [R7] });
+const SETTLES = [
+  ['成功', (gate, op) => gate.resolve(op === 'packets.revoke' ? { status: 'revoked' } : { grantId: 'g7', status: 'active', unresolvedCount: 0 })],
+  ['明确拒绝', gate => gate.reject(refused('Core 不在'))],
+  ['部分完成', gate => gate.reject(Object.assign(new Error('还有没落账的'), { effects: 'some' }))],
+  ['结果不明', gate => gate.reject(new Error('模块没有回应'))],
+];
+for (const [op, item] of [['packets.revoke', '收回'], ['packets.writeOff', '人工核销']]) {
+  for (const [outcome, settle] of SETTLES) {
+    test(`${item} in flight, then 发新红包: 取消 and the header close keep the dialog until it ends (${outcome}); then 取消 leaves at once, with no edit, tab switch or landed reread, and nothing more is sent`, async t => {
+      const gate = deferred();
+      const { page, log, dialog, list, ctl } = await gatedSent(t, () => [P7()], { [op]: () => gate.promise });
+      tabOf(page, dialog, '已发记录').fire('click');
+      await flush();
+      list.pick('Claude', item);
+      await flush();
+      tabOf(page, dialog, '发新红包').fire('click');
+      await flush();
+      assert.equal(footExit(page, dialog).textContent, '取消');
+      assert.equal(footExit(page, dialog).disabled, true, 'the footer 取消 is shut while writing');
+      assert.equal(headClose(page, dialog).disabled, true);
+      tryEveryClose(page, dialog);
+      assert.equal(dialog.hidden, false, 'nothing closes it while writing');
+      const reads = sentOf(log, 'packets.list').length;
+      ctl.gated = true;
+      settle(gate, op);
+      await flush();
+      assert.equal(footExit(page, dialog).disabled, false, 'the footer 取消 opens as soon as the write ends, the reread still on its way');
+      assert.equal(headClose(page, dialog).disabled, false);
+      assert.equal(sentOf(log, 'packets.list').length, reads + 1, 'only the reread after the write');
+      footExit(page, dialog).fire('click');
+      assert.equal(dialog.hidden, true);
+      await flush();
+      assert.equal(sentOf(log, op).length, 1, 'sent once, never again');
+      assert.equal(sentOf(log, 'packets.list').length, reads + 1);
+    });
+  }
+}
+
+test('with an unanswered issue held, a revoke in flight keeps the footer 关闭 shut on 发新红包; once it ends 关闭 leaves, the request number and 查回 kept and nothing reissued', async t => {
+  const timers = stubTimers(t);
+  const gate = deferred();
+  const { page, log, dialog, choose, issue } = await packetForm(t, { 'packets.issue': () => new Promise(() => {}), 'packets.lookup': () => ({ status: 'pending' }),
+    'packets.list': () => ({ packets: [sentPacket()] }), 'packets.revoke': () => gate.promise });
+  choose(`native:${AGENT}`);
+  await flush();
+  await issue();
+  timers.fire(60_000);
+  await flush();
+  const [first] = sentOf(log, 'packets.issue');
+  tabOf(page, dialog, '已发记录').fire('click');
+  await flush();
+  sentList(page, dialog).pick('Claude', '收回');
+  await flush();
+  tabOf(page, dialog, '发新红包').fire('click');
+  await flush();
+  assert.equal(footExit(page, dialog).textContent, '关闭');
+  assert.equal(footExit(page, dialog).disabled, true);
+  assert.equal(headClose(page, dialog).disabled, true);
+  tryEveryClose(page, dialog);
+  assert.equal(dialog.hidden, false);
+  gate.resolve({ status: 'revoked' });
+  await flush();
+  assert.equal(footExit(page, dialog).textContent, '关闭');
+  assert.equal(footExit(page, dialog).disabled, false, '关闭 opens once the revoke ends');
+  assert.ok(dialog.textContent.includes(`请求号 ${first.msg.requestId}`) && buttonIn(page, dialog, '查回'), 'the pending issue keeps its request and 查回');
+  footExit(page, dialog).fire('click');
+  assert.equal(dialog.hidden, true);
+  assert.equal(sentOf(log, 'packets.issue').length, 1, 'nothing reissued');
+  assert.equal(sentOf(log, 'packets.revoke').length, 1);
+});
+
+test('a revoke and a write-off in flight on two packets, then 发新红包: the first one ending keeps every close shut; only when the other ends does 取消 leave', async t => {
+  const revoking = deferred(), writingOff = deferred();
+  const { page, log, dialog, list } = await gatedSent(t, () => [P7(), sentPacket({ agentName: 'Codex' })],
+    { 'packets.revoke': () => revoking.promise, 'packets.writeOff': () => writingOff.promise });
+  tabOf(page, dialog, '已发记录').fire('click');
+  await flush();
+  list.pick('Codex', '收回');
+  await flush();
+  list.pick('Claude', '人工核销');
+  await flush();
+  tabOf(page, dialog, '发新红包').fire('click');
+  await flush();
+  revoking.resolve({ status: 'revoked' });
+  await flush();
+  assert.equal(footExit(page, dialog).disabled, true, 'the write-off is still in flight');
+  assert.equal(headClose(page, dialog).disabled, true);
+  tryEveryClose(page, dialog);
+  assert.equal(dialog.hidden, false);
+  writingOff.reject(refused('Core 不在'));
+  await flush();
+  assert.equal(footExit(page, dialog).disabled, false);
+  assert.equal(headClose(page, dialog).disabled, false);
+  footExit(page, dialog).fire('click');
+  assert.equal(dialog.hidden, true);
+  assert.deepEqual([sentOf(log, 'packets.revoke').length, sentOf(log, 'packets.writeOff').length], [1, 1]);
+});
