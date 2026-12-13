@@ -3180,6 +3180,41 @@ test('第 1 版删除回 409，再删第 2 版回 404，核对第 3 版后可零
   assert.deepEqual(v.admin.posts().slice(2).map(c => [c.owner, c.path, c.body.id, c.body.expectedRevision]), [['owner-y', '/sources', 's4', 3]]);
 });
 
+test('第 1 版删除回 409，再删第 2 版回 403，核对同版后可零写入保留并编辑原机来源', async t => {
+  const { store, plan, replies } = sameIdMachines();
+  const v = await openSameId(t, replies);
+  const edit = () => inCard(v, cardOf(v, 'A 聊天'), '编辑')[0];
+  const before = v.admin.calls.length;
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  store['owner-x'].s1 = entry(1, { name: 'A 第二版', configRevision: 2 });
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.match(unsettledPanel(v), /Mac 上「A 第二版」（s1）现在是配置第 2 版.*按版本拒绝/);
+  replies['POST /sources/delete'] = () => [403, { error: { message: '无权删除' } }];
+  await v.click(v.buttons('再次删除…')[0]);
+  assert.equal(v.admin.posts().length, 1);
+  await v.click(inPanel(v, '删除这条来源')[0]);
+  assert.match(unsettledPanel(v), /没有删除：无权删除/);
+  plan['owner-x'].push(503);
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.match(unsettledPanel(v), /核对失败.*尚未确认当前配置/);
+  assert.deepEqual([v.buttons('保留此来源').length, edit().attrs.disabled], [0, '']);
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.equal(v.buttons('保留此来源').length, 1, unsettledPanel(v));
+  assert.match(unsettledPanel(v), /Mac 上「A 第二版」（s1）现在是配置第 2 版.*HTTP 403/);
+  assert.doesNotMatch(unsettledPanel(v), /不是确认删除时|按版本拒绝|结果未知|结果仍不明|删除未完成/);
+  await v.click(v.buttons('保留此来源')[0]);
+  assert.match(v.text(), /已结束删除，保留 Mac 上的「A 第二版」（s1，配置第 2 版）：这次没有删除任何东西/);
+  assert.deepEqual([v.classes('card unsettled').length, edit().attrs.disabled], [0, undefined]);
+  await v.click(edit());
+  assert.deepEqual([v.labelled('标识 id')[0].attrs.value, v.labelled('名称')[0].attrs.value, v.buttons('保存')[0].attrs.disabled], ['s1', 'A 第二版', undefined]);
+  const key = v.labelled('API Key')[0];
+  assert.match(key.attrs.placeholder, /已配置；留空保留原 Key/);
+  assert.equal(key.value, '');
+  assert.deepEqual(v.admin.calls.slice(before).filter(c => c.method === 'GET').map(c => [c.owner, c.path]), Array(5).fill(['owner-x', '/sources']));
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), [1, 2].map(expectedRevision => ['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision } }]));
+});
+
 test('第 1 版删除超时，再删同版回 403，核对仍是第 1 版不能保留或编辑', async t => {
   const { ctl, v } = await flakyRig(t);
   ctl.fail = () => { throw new Error('超时'); };

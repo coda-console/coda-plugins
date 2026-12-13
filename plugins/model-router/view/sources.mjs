@@ -225,7 +225,7 @@ export function createSources({ nodes, sources, refresh }) {
     record(source.owner, seq, list);
     const entry = lists.get(source.owner).items.find(item => item.id === source.id);   // 核对之后发出的有效读取已先回来时以它为准，不拿这次更早的结果断言
     if (entry) {
-      const clean = mine.refusedStatus && !mine.pendingRevision && Number.isSafeInteger(entry.configRevision) && entry.configRevision > mine.sent;
+      const clean = mine.refusedStatus && !mine.pendingRevision && Number.isSafeInteger(entry.configRevision) && entry.configRevision >= mine.sent;
       Object.assign(mine, { state: 'remains', clean, source: { ...source, name: entry.name, revision: entry.configRevision }, error: null });
       drawOverview(); drawManage(); return;   // 这次读取已记进管理列表：管理区的条数与总览入口一起更新
     }
@@ -248,8 +248,9 @@ export function createSources({ nodes, sources, refresh }) {
     const current = { owner, id, name, revision };
     if (item.clean) {
       const refusal = item.refusedStatus === 409 ? '持有机按版本拒绝了这次删除，配置与 API Key 都没动' : `持有机拒绝了这次删除（HTTP ${item.refusedStatus}），这次请求没有删除任何东西`;
+      const change = revision === item.sent ? '' : `，不是确认删除时的第 ${item.sent} 版`;
       return { source: current, allowKeep: true,
-        text: `核对结果：${nameOf(owner)} 上「${name}」（${id}）现在是配置第 ${revision} 版，不是确认删除时的第 ${item.sent} 版；${refusal}。可以点「保留此来源」结束这次删除，或点「再次删除…」确认后删第 ${revision} 版` };
+        text: `核对结果：${nameOf(owner)} 上「${name}」（${id}）现在是配置第 ${revision} 版${change}；${refusal}。可以点「保留此来源」结束这次删除，或点「再次删除…」确认后删第 ${revision} 版` };
     }
     const allowKeep = pendingRevision && revision > pendingRevision;
     const text = `核对结果：${nameOf(owner)} 上「${name}」（${id}，配置第 ${revision} 版）` + (allowKeep
