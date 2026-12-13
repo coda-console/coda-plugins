@@ -114,7 +114,7 @@ export function createSources({ nodes, sources, refresh }) {
   let drawnNodes = '';   // 上次画管理区时的机器列表：只在它变了时重画
 
   let reads = 0;   // 管理列表与核对删除共用的读取发出序号
-  const latest = new Map();   // 持有机 → 最近发出的管理列表读取序号：读取状态（读取中、失败）只随它
+  const latest = new Map();   // 持有机 → 决定读取状态的序号（已发出的管理读取与成功的删除核对取较新者）
   // 只返回本次读取的成败。核对保存与打开编辑成功读到后按原机已采纳的列表找条目，失败时不拿旧条目代替。
   async function loadList(owner) {
     const seq = ++reads;
@@ -123,20 +123,24 @@ export function createSources({ nodes, sources, refresh }) {
     if (deleting.size) drawOverview();
     let read;
     try { record(owner, seq, (await admin(owner, '/sources')).sources); read = { state: 'ok' }; } catch (error) { read = { state: 'error', error: message(error) }; }
-    if (latest.get(owner) === seq) Object.assign(lists.get(owner), { state: read.state, error: read.error });
+    if (read.state === 'error' && latest.get(owner) === seq) Object.assign(lists.get(owner), read);
     drawOverview(); drawManage();
     return read;
   }
   // 记下对原持有机的一次成功读取（管理列表或核对删除）：管理列表的条目只换成发出得更晚的读取（seq：条目来自哪一次读取），更早发出的晚到不覆盖；
   // 条件删除回执前发出的读取只采纳比已删版本更新的那一条。采纳了就同步这台上的保留项。
   function record(owner, seq, items) {
-    if (!lists.has(owner)) lists.set(owner, { state: 'ok' });
+    if (!lists.has(owner)) lists.set(owner, {});
     const list = lists.get(owner);
     if (list.seq > seq) return;
     Object.assign(list, { seq, items: items.filter(item => {
       const deletion = removed.get(`${owner}/${item.id}`);
       return !deletion || seq > deletion.seq || item.configRevision > deletion.revision;
     }) });
+    if (seq >= (latest.get(owner) ?? 0)) {
+      latest.set(owner, seq);
+      Object.assign(list, { state: 'ok', error: undefined });
+    }
     // 只有见到该版本后发出的读取才能确认缺项。被条件删除过滤的旧条目不算原机缺项。
     const ids = new Set(items.map(item => item.id));
     for (const [key, result] of results) {

@@ -7368,6 +7368,10 @@ test('删除超时后核对的读取挂起，之后发出的列表读取先读�
   // 仍按原有规则：再核对读到第 2 版，显式确认后只带第 2 版再删原机这一条。
   await v.click(v.buttons('核对删除结果')[0]);
   check('再核对', 1);
+  assert.ok(!v.text().includes('读不到 Mac 的配置') && !v.text().includes('按已知配置统计'));
+  assert.ok(v.text().includes('Mac 上有 3 条来源配置，其中 2 条目录里还没列出'));
+  assert.ok(unsettledPanel(v).includes('此前的删除结果仍不明'));
+  assert.deepEqual(v.admin.calls.slice(before).map(c => [c.method, c.owner, c.path]), Array(4).fill(['GET', 'owner-x', '/sources']));
   await v.click(v.buttons('再次删除…')[0]);
   assert.ok(unsettledPanel(v).includes('再删一次 Mac 上的「A 重建」（s1，配置第 2 版）？'), unsettledPanel(v));
   await v.click(inPanel(v, '删除这条来源')[0]);
@@ -7377,6 +7381,69 @@ test('删除超时后核对的读取挂起，之后发出的列表读取先读�
   assert.ok(v.admin.calls.slice(before).every(call => call.owner === 'owner-x'), '核对、读取与再删只发原持有机');
   assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path, call.body]),
     [['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 1 } }], ['owner-x', '/sources/delete', { target: { id: 's1', expectedRevision: 2 } }]], '只有首次删除与确认后的再删');
+});
+
+test('删除核对成功后，较早的管理读取晚回 503 不遮住另一条未决保存的试连提示，也不清异机错误', async t => {
+  const { store, plan, replies } = sameIdMachines(1);
+  replies['POST /sources'] = () => [504, { error: { message: '保存超时' } }];
+  const v = await openSameId(t, replies);
+  plan['owner-y'].push(503);
+  await v.pick(v.labelled('目标持有机')[0], 'owner-y');
+  assert.ok(v.text().includes('读不到 rig 的配置：持有机暂不可用'));
+  await v.pick(v.labelled('目标持有机')[0], 'owner-x');
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  await v.click(inCard(v, cardOf(v, 'B 响应'), '编辑')[0]);
+  await v.type(v.labelled('名称')[0], 'B 草稿');
+  await v.click(v.buttons('保存')[0]);
+  const before = v.admin.calls.length, early = deferred();
+  plan['owner-x'].push(early);
+  await v.click(v.buttons('重新读取')[0]);
+  assert.equal(v.buttons('重新读取')[0].attrs.disabled, '');
+  store['owner-x'].s1 = entry(1, { name: 'A 重建', configRevision: 2 });
+  await v.click(v.buttons('核对删除结果')[0]);
+  const check = () => {
+    assert.equal(v.buttons('重新读取')[0].attrs.disabled, undefined);
+    assert.ok(!v.text().includes('读不到 Mac 的配置') && !v.text().includes('按已知配置统计'));
+    assert.ok(v.text().includes('保存结果未知：保存超时') && v.text().includes('可在目录卡片中对 Mac 上的「s2」点「测试连接」'));
+    assert.ok(v.shelf().includes('rig 的 s1（s1 · rig）上次读取的结果，最近一次读取失败'));
+    assert.ok(unsettledPanel(v).includes('「A 重建」（s1，配置第 2 版）仍在。此前的删除结果仍不明'));
+  };
+  check();
+  early.resolve([503, { error: { message: '旧读取失败' } }]);
+  await flush();
+  check();
+  assert.deepEqual(v.admin.calls.slice(before).map(c => [c.method, c.owner, c.path]), Array(2).fill(['GET', 'owner-x', '/sources']));
+});
+
+for (const status of ['在途', '已失败']) test(`删除核对晚到时保留较新管理读取的状态（${status}），不能凭旧核对放行再删`, async t => {
+  const { store, plan, replies } = sameIdMachines(1);
+  const v = await openSameId(t, replies);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'A 聊天'), '删除这条来源')[0]);
+  const before = v.admin.calls.length, verify = deferred(), later = deferred();
+  plan['owner-x'].push(verify, later);
+  await v.click(v.buttons('核对删除结果')[0]);
+  await v.click(v.buttons('重新读取')[0]);
+  const fail = async () => {
+    later.resolve([503, { error: { message: '新读取失败' } }]);
+    await flush();
+  };
+  if (status === '已失败') await fail();
+  store['owner-x'].s1 = entry(1, { name: 'A 重建', configRevision: 2 });
+  verify.resolve({ sources: Object.values(store['owner-x']) });
+  await flush();
+  if (status === '在途') {
+    assert.ok(v.text().includes('读取中… 按已知配置统计，Mac 上有 3 条来源配置'));
+    assert.equal(v.buttons('重新读取')[0].attrs.disabled, '');
+    assert.equal(v.buttons('再次删除…').length, 0);
+    await fail();
+  }
+  assert.ok(v.text().includes('读不到 Mac 的配置：新读取失败'));
+  assert.ok(v.shelf().includes('未发布（n2 · Mac）上次读取的结果，最近一次读取失败'));
+  assert.ok(unsettledPanel(v).includes('请重新核对删除结果'));
+  assert.deepEqual([v.buttons('保留此来源').length, v.buttons('再次删除…').length], [0, 0]);
+  assert.deepEqual(v.admin.calls.slice(before).map(c => [c.method, c.owner, c.path]), Array(2).fill(['GET', 'owner-x', '/sources']));
 });
 
 test('删除 409 后核对读到目标仍在、同一次读取还带回新增的未发布来源：总览入口与管理区计数按这次读取一起更新，不另发读取或写入，草稿与未决保护留着', async t => {
