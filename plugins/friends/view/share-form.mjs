@@ -251,6 +251,8 @@ export function createShareForm(env) {
     f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
       dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, problems: [] }, catalogGen: 0, problem: null, notice,
       entry: null, busy: false, succeeded: false, edited: false, held: null };
+    // 列出授权的管理机可以没有好友直连。开表时兼作直连入口的，不能在这条连接消失后改走别台。
+    if (mode === 'rename') f.requiresDirectGateway = gatewayIds(friend).ids.includes(row.gatewayMachine);
     dialog.heading.textContent = mode === 'restrict' ? '修改范围' : mode === 'rename' ? '修改展示名' : '授予';
     f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec'], onEdit: edit, onPick: item => { edit(); f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
     if (type) f.picker.setType(type);
@@ -422,7 +424,7 @@ export function createShareForm(env) {
   function draft() {
     const friend = friendNow();
     if (!friend) return { problem: f.friendKey ? '原选定的授权对象当前不可用' : '先选授予对象' };
-    if (f.row && !gatewayIds(friend).ids.includes(f.row.gatewayMachine)) return { problem: '原授权网关当前不可用' };
+    if (f.mode === 'restrict' && !gatewayIds(friend).ids.includes(f.row.gatewayMachine)) return { problem: '原授权网关当前不可用' };
     const type = f.mode === 'grant' ? f.resource?.type : f.row.type;
     if (!type) return { problem: '先选一个资源' };
     if (type === 'agent') { const bad = labelProblem(f.label); if (bad) return { problem: bad, label: true }; }
@@ -441,9 +443,14 @@ export function createShareForm(env) {
         : { problem: '签发这条授权的电脑不在这个视图里' };
     }
     if (f.mode === 'rename') {
-      const gateway = memberById(f.row.gatewayMachine), member = gateway ?? memberById(f.row.revokeTargetMachine);
-      return { type, member, operation: 'agents.edit', input: { agent: f.row.resource.id, holder: f.row.resource.holder, grant: f.row.grantId, label: f.label }, scope: `展示名：${f.label.trim() || '（默认）'}`,
-        autoRetry: Boolean(gateway) && f.row.raw.idempotentRequests === true };
+      const { row } = f, member = memberById(row.gatewayMachine), { ids } = gatewayIds(friend);
+      if (!ids.length || (f.requiresDirectGateway && !ids.includes(row.gatewayMachine))) return { problem: '原授权网关当前不可用' };
+      // outRows 已按好友分组，行键包含类型、方向、持有机和授权号，另核对管理入口和 Agent。
+      const current = env.outRows(friend)?.find(one => one.key === row.key);
+      if (!member || !current || current.gatewayMachine !== row.gatewayMachine || current.resource.id !== row.resource.id
+        || !current.actions.includes('edit') || !['active', 'catalog_pending'].includes(current.status)) return { problem: '原授权或管理入口当前不可用' };
+      return { type, member, operation: 'agents.edit', input: { agent: row.resource.id, holder: row.resource.holder, grant: row.grantId, label: f.label }, scope: `展示名：${f.label.trim() || '（默认）'}`,
+        autoRetry: row.raw.idempotentRequests === true };
     }
     const r = f.resource;
     if (r.why) return { problem: r.why };

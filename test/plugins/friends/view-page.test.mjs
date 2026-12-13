@@ -3995,6 +3995,69 @@ test('removal handoff: an existing draft keeps the underlying removal inert and 
   assert.deepEqual(scrims(page).filter(n => !n.hidden), [scrims(page)[1]]);
 });
 
+// 只有 A 直连好友。A 可转发，B 自己列出持有的授权时，详情优先用 B 管理。
+for (const entrance of ['b', 'a']) test(`Agent rename via ${entrance} with only A connected: save and look up once on the selected route`, async t => {
+  const timers = stubTimers(t);
+  const grant = lentRow({ holder: 'b', idempotentRequests: true });
+  const { page, log, detail } = await openPerson(t, { share: {
+    'agents.list': byMachine({ a: { grants: [grant] }, b: { grants: entrance === 'b' ? [grant] : [] } }),
+    'agents.edit': () => deferred().promise,
+    'agents.lookup': () => ({ status: 'found', operation: 'agents.edit', outcome: { ...grant, label: '新名称' } }),
+  } });
+  feed(log, 'b', { friends: [] });
+  await flush();
+  const form = await editFrom(page, detail, 'Claude 主力', '修改展示名…');
+  type(inputIn(page, form, '展示名'), '新名称');
+  const foot = footOf(page, form), save = buttonIn(page, foot, '保存');
+  assert.equal(save.disabled, false, foot.textContent);
+  save.fire('click');
+  await flush();
+  timers.fire(10_000);
+  await flush();
+  assert.ok(foot.textContent.includes('结果待确认'), foot.textContent);
+  const requestId = sentOf(log, 'agents.edit')[0].msg.requestId;
+  assert.ok(requestId);
+  feed(log, 'a', { friends: [] });
+  await flush();
+  buttonIn(page, foot, '查回').fire('click');
+  await flush();
+  assert.equal(form.hidden, true);
+  timers.fire(3000);
+  await flush();
+  const calls = log.sent.filter(s => ['agents.edit', 'agents.lookup'].includes(s.msg.type));
+  assert.deepEqual(calls.map(({ machine, msg: { rid, ...msg } }) => [machine, msg]), [
+    [entrance, { type: 'agents.edit', agent: AG, holder: 'b', grant: 'l1', label: '新名称', requestId }],
+    [entrance, { type: 'agents.lookup', holder: 'b', requestId }],
+  ]);
+});
+
+for (const change of ['direct channel lost', 'friend removed', 'entrance replaced', 'grant revoked', 'agent replaced']) {
+  test(`Agent rename keeps the draft and refuses a stale save: ${change}`, async t => {
+    const direct = change === 'direct channel lost';
+    const grant = lentRow({ holder: direct ? 'a' : 'b' });
+    const lists = { a: { grants: [grant] }, b: { grants: direct ? [] : [grant] } };
+    const { page, log, detail } = await openPerson(t, { share: { 'agents.list': byMachine(lists) } });
+    if (!direct) feed(log, 'b', { friends: [] });
+    await flush();
+    const form = await editFrom(page, detail, 'Claude 主力', '修改展示名…');
+    type(inputIn(page, form, '展示名'), '新名称');
+    const save = buttonIn(page, footOf(page, form), '保存');
+    assert.equal(save.disabled, false);
+    if (direct || change === 'friend removed') feed(log, 'a', { friends: [] });
+    if (change === 'entrance replaced') lists.b.grants = [];
+    if (change === 'grant revoked') lists.b.grants = [{ ...grant, status: 'revoked' }];
+    if (change === 'agent replaced') lists.b.grants = [{ ...grant, agent: 'another' }];
+    page.intervals[1]();
+    await flush();
+    assert.equal(save.disabled, true);
+    save.fire('click');
+    await flush();
+    assert.equal(form.hidden, false);
+    assert.equal(inputIn(page, form, '展示名').value, '新名称');
+    assert.equal(sentOf(log, 'agents.edit').length, 0);
+  });
+}
+
 test('removal handoff: a scope edit cannot follow a removed gateway to another connection', async t => {
   const removal = deferred();
   const { page, log, detail } = await openPerson(t, { call: () => removal.promise, share: {
