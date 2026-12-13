@@ -140,6 +140,8 @@ async function write(op, row, type, input, { ok, done = () => {}, target }) {
 // 拉黑的成功也记在它那一项（拉黑名单下按目标列），不占顶部提示：晚到时不盖别的操作的结果，群没了也认得出拉黑了谁。
 function finish(job, error) {
   pending.delete(job.slot);
+  // 迟到回执使超时后的核对失效。若仍未决，等本次结算后另起的读。
+  if (job.op === 'respond') job.observed = null;
   const ownsNotice = job.who === scope() && ui.notice?.slot === job.slot;
   if (!error) {
     if (job.op === 'respond') {
@@ -158,7 +160,7 @@ function finish(job, error) {
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
     if (job.op === 'respond') {
-      job.terminalFailure = error.terminalFailure;
+      job.canObserve = error.timeout || error.terminalFailure;
       if (ownsNotice) ui.notice = { slot: job.slot, kind: 'error', text: error.timeout ? TIMEOUT : job.note };
     }
     pending.set(job.slot, job);
@@ -217,8 +219,7 @@ function observe(machine, data) {
       any = true;
       continue;
     }
-    // 仅超时仍等回执。发送失败或收到失败回执后，另起的读才可供核对同群待办。
-    if (job.op === 'respond' && !job.terminalFailure) continue;
+    if (job.op === 'respond' && !job.canObserve) continue;
     job.observed = mine ? OBSERVE[job.op](job, data) : null;
     job.seen = mine && job.op === 'rename' ? data.groups.find(one => one.group === job.row)?.title : undefined;
     any = true;
@@ -454,8 +455,10 @@ function noteOf(op, row) {
   if (job) {
     return h('div', { class: 'warn stack', role: 'status' }, h('span', {}, job.note),
       job.target ? h('span', {}, `邀请对象：${friendOf(job.target)}（${shortAuthor(job.target.author)}）`) : null,
-      job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, WAITING)] : h('span', {}, '等这台读到新的列表后可看现状；读不到时请点「刷新」。'),
-      h('div', { class: 'line' }, button('结束等待', () => closeWait(job), { kind: 'quiet', aria: `结束等待：${OPS[op]}${op === 'block' ? ` ${shortAuthor(row)}` : ''}`, disabled: !job.observed })));
+      job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, op === 'respond' ? '结束等待不会撤销原命令，原操作仍可能生效。再次提交可能重复处理。' : WAITING)] : h('span', {}, '等这台读到新的列表后可看现状；读不到时请点「刷新」。'),
+      h('div', { class: 'line' }, button('结束等待', event => {
+        if (op !== 'respond' || event.currentTarget.isConnected) closeWait(job);
+      }, { kind: 'quiet', aria: `结束等待：${OPS[op]}${op === 'block' ? ` ${shortAuthor(row)}` : ''}`, disabled: !job.observed })));
   }
   return note ? h('p', { class: note.kind, role: note.kind === 'error' ? 'alert' : 'status' }, note.text) : null;
 }
