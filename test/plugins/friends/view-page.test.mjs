@@ -5610,6 +5610,98 @@ test('legacy revoke across certification: retry and lookup hold only the reopene
   checkWrites(2);
 });
 
+for (const restored of [false, true]) {
+  test(`personal grant revoke: reopen after certification is ${restored ? 'restored before retry' : 'lost with retry in flight'}`, async t => {
+    const timers = stubTimers(t), retry = deferred(), lookup = deferred();
+    const grant = execOut('g1', { granteePerson: true, target: { ...TARGETS[0], kind: GRANT_KIND, owner: 'c' } });
+    const answers = [deferred().promise, retry.promise];
+    const { page, log } = await open(t, { machines: [A, B, C], share: {
+      'grants.list': byMachine({ a: { grants: [grant] }, b: { grants: [grant] }, c: { grants: [] } }),
+      'grants.revoke': () => answers.shift(), 'grants.lookup': () => lookup.promise,
+    } });
+    const certify = certified => feed(log, 'b', { friends: [{ ...PERSON('n1'), certified }, OTHER_PERSON] });
+    feed(log, 'a', { friends: [{ node: 'n2', author: FRIEND, bound: true }] });
+    certify(!restored);
+    await flush();
+    const detail = scrims(page)[0], close = () => headCloseOf(page, detail);
+    const tile = key => tiles(page).find(n => n.attrs['data-focus-id'] === `friend:${key}`);
+    const openB = async certified => {
+      tile(certified ? `person:${FRIEND}` : `b:a:${FRIEND}`).fire('click');
+      await flush();
+      assert.ok(detail.textContent.includes(certified ? '个人好友 ·' : '单机好友 · 仅在 B'));
+    };
+    const row = () => listRows(page, detail).find(one => one.textContent.includes('经 B 授出 C'));
+    await openB(!restored);
+    kebabOf(page, row()).fire('click');
+    menuItem(page, detail, '撤销').fire('click');
+    await flush();
+    const requestId = sentOf(log, 'grants.revoke')[0].msg.requestId;
+    assert.ok(requestId && close().disabled);
+    timers.fire(10_000);
+    await flush();
+    assert.equal(badgeOf(page, row()), '撤销待确认');
+    assert.equal(close().disabled, false);
+    close().fire('click');
+    assert.equal(detail.hidden, true);
+
+    certify(restored);
+    await flush();
+    if (restored) {
+      await openB(true);
+      assert.equal(badgeOf(page, row()), '撤销待确认');
+      assert.equal(close().disabled, false);
+    }
+    timers.fire(3000);
+    await flush();
+    if (!restored) {
+      tile(`a:a:${FRIEND}`).fire('click');
+      await flush();
+      assert.equal(badgeOf(page, listRows(page, detail)[0]), '可用');
+      assert.equal(close().disabled, false, 'same author and grant number issued by A');
+      close().fire('click');
+      assert.equal(detail.hidden, true);
+      await openB(false);
+    }
+    const checkLocked = () => {
+      assert.deepEqual(sentOf(log, 'grants.revoke').map(({ machine, msg }) => [machine, msg.grant, msg.requestId]),
+        [['b', 'g1', requestId], ['b', 'g1', requestId]]);
+      assert.equal(badgeOf(page, row()), '撤销待确认');
+      const disabled = close().disabled;
+      page.dispatch('keydown', { key: 'Escape' });
+      assert.deepEqual([disabled, detail.hidden], [true, false]);
+      close().fire('click');
+      detail.fire('click');
+      tile(`person:${OTHER}`).fire('click');
+      addButtons(page)[0].fire('click');
+      assert.deepEqual(scrims(page).filter(n => !n.hidden), [detail]);
+      assert.ok(detail.textContent.includes(FRIEND) && close().disabled);
+    };
+    checkLocked();
+    log.handlers.find(([type]) => type === 'context')[1]({ args: { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', memberId: 'a' } } });
+    await flush();
+    assert.ok(!detail.hidden && formOf(page).hidden);
+    if (restored) {
+      retry.reject(refusedWith('request_expired', '请求号已超出重试窗口'));
+      await flush();
+      checkLocked();
+      lookup.resolve({ status: 'not-found' });
+    } else retry.reject(refusedWith('forbidden', '签发机拒绝'));
+    await flush();
+    assert.equal(close().disabled, false);
+    assert.equal(badgeOf(page, row()), restored ? '结果无法确认' : '可用');
+    if (!restored) assert.ok(row().textContent.includes('没有撤销：签发机拒绝'));
+    assert.ok(!detail.hidden && formOf(page).hidden);
+    page.dispatch('keydown', { key: 'Escape' });
+    await flush();
+    assert.ok(detail.hidden && !formOf(page).hidden && formOf(page).textContent.includes('A 上的会话'));
+    assert.equal(timers.has(3000), false);
+    assert.equal(sentOf(log, 'grants.revoke').length, 2);
+    assert.equal(sentOf(log, 'grants.grant').length, 0);
+    assert.deepEqual(sentOf(log, 'grants.lookup').map(s => [s.machine, s.msg.requestId]), restored ? [['b', requestId]] : []);
+    assert.deepEqual(log.calls, []);
+  });
+}
+
 async function startRevokeRetry(t, { keepOpen = false } = {}) {
   const timers = stubTimers(t), retry = deferred();
   let grant = execOut('g1');

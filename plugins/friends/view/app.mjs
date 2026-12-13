@@ -1023,8 +1023,12 @@ function drawResources(d, f) {
   if (!d.author) return fill(detail.res, h('p', { class: 'hint' }, '还没有和 TA 完成互认，互认后才能互相授权。'));
   const { mine, legacy, problems, truncated } = friendGroups(d, f);
   // 重开时按授权行归属接回原请求，包括个人详情下单列的单机旧授权，不受方向和类型筛选影响。
-  for (const { busy, meta: { row } } of writes.all()) {
-    if (busy && row && (row.friendKey === f.key || legacy.some(group => group.key === row.friendKey))) d.revokes.add(row);
+  for (const { busy, meta: { row, writeKey } } of writes.all()) {
+    if (!busy || !row) continue;
+    // 个人授权随认证变化换组时，按当前行的签发机、授权号和作者认回提交时的撤销。
+    const belongs = [mine, ...legacy].some(group => group.key === row.friendKey
+      || (row.type === 'exec' && group.out.exec.some(one => rowWriteKey(f.key, one) === writeKey)));
+    if (belongs) d.revokes.add(row);
   }
   const count = (group, dir) => (group ? TYPES.reduce((n, type) => n + group[dir][type].length, 0) : 0);
   const total = dir => count(mine, dir) + legacy.reduce((n, g) => n + count(g, dir), 0);
