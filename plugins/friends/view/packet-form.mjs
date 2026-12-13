@@ -135,7 +135,7 @@ export function createPacketForm(env) {
 
   // 任一表单项一编辑：上次没成的 packetId 作废（改了又改回原值也算新的一份）。
   function edit() { pk.issuing = null; pk.problem = null; }
-  const frozen = () => pk.busy || Boolean(pk.entry);
+  const frozen = () => pk.busy || Boolean(pk.entry || pk.made);
 
   // 分栏、份数、有效期的选项各带稳定标识：点了（或键盘触发）重画后，焦点回到重画出的同一个选项。
   function drawTabs() {
@@ -301,6 +301,8 @@ export function createPacketForm(env) {
       h('div', { class: 'line' }, live ? h('button', { class: 'btn', type: 'button', onclick: () => copyCode(packet) }, copy?.ok ? '已复制' : '复制分享码') : null, onAgain),
       copy ? h('p', { class: copy.ok ? 'ok' : 'error', role: 'status' }, copy.ok ? '分享码已复制' : `复制失败：${copy.error}`) : null,
       h('p', { class: 'hint center' }, live ? '把分享码或二维码发给好友，对方在 Coda 客户端里识别后领取；每人限领一份。'
+        : pk.revoking.has(packet.packetId) ? '正在收回这个红包，暂时不能分享。'
+        : holderOf(pk.m).checks.has(packet.packetId) ? '结果待确认，暂时不能分享。请到「已发记录」核对结果。'
         : `这个红包${(PACKET_STATUS[stateOf(pk, packet).status] ?? PACKET_STATUS.expired)[0]}，分享码已不能再领取，不要再发给别人。`));
   }
   function drawResult() {
@@ -381,11 +383,10 @@ export function createPacketForm(env) {
   // 分享码此刻还能给出去（菜单、查看、复制共用）：没有收回在途、没有待核对的写，此刻还可领，且有分享码。
   const shareable = (mine, packet) => !mine.revoking.has(packet.packetId) && !holderOf(mine.m).checks.has(packet.packetId)
     && stateOf(mine, packet).status === 'active' && Boolean(packet.code);
-  // 收起这个红包已展开的分享码与二维码（已发记录里查看的、刚发出的结果区）。
+  // 只收起已发记录里的查看区。签发结果保留，分享能力随 shareable 重算，点「再发一个」才回到表单。
   function fold(mine, id) {
-    if (mine.viewing?.packetId === id) Object.assign(mine, { viewing: null, copy: null });
-    if (mine.made?.packetId === id) Object.assign(mine, { made: null, copy: null });
-    if (pk === mine) update();
+    if (mine.viewing?.packetId === id) mine.viewing = null;
+    if (mine.copy?.packet.packetId === id) mine.copy = null;
   }
   const checkHead = check => (check.kind === 'revoke' ? `收回结果待确认：没有收到明确答复，可能已经收回（${check.message}）` : `核销结果待确认：没有收到明确答复，可能已经记下（${check.message}）`);
   function checkText(holder, check) {
@@ -401,7 +402,7 @@ export function createPacketForm(env) {
       fold(mine, packet.packetId);
     }
     readList(mine);
-    if (pk === mine) drawList();
+    if (pk === mine) { drawList(); drawResult(); }
   }
   async function revoke(packet) {
     const mine = pk;
@@ -409,6 +410,7 @@ export function createPacketForm(env) {
     if (!writable(mine, packet.packetId) || stateOf(mine, packet).status === 'revoked') return;
     mine.revoking.add(packet.packetId);
     fold(mine, packet.packetId);
+    drawResult();
     drawList();
     const holder = holderOf(mine.m);
     let check = null, status = null;

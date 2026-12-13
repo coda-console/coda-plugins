@@ -2275,6 +2275,147 @@ const tabOf = (page, dialog, label) => page.all(n => n.tag === 'button' && n.att
 const footExit = (page, dialog) => page.all(n => n.tag === 'button' && /^(取消|关闭)$/.test(n.textContent), footActions(page, dialog))[0];
 const R7 = { packetId: 'p7', grantId: 'g7', providerId: 'rt', executionId: 'e7', updatedAt: Date.now() - 60_000 };
 const P7 = () => sentPacket({ packetId: 'p7', status: 'exhausted', remainingShares: 0, unresolved: [R7] });
+
+async function issuedHistory(t, answers, rows = packet => [packet]) {
+  let packet, history = false;
+  const form = await packetForm(t, {
+    'packets.issue': msg => (packet = sentPacket({ packetId: msg.packetId, remainingShares: msg.shares })),
+    'packets.list': () => ({ packets: history ? rows(packet) : [] }),
+    ...answers,
+  });
+  const { page, dialog, choose, shares, set, issue } = form;
+  choose(`native:${AGENT}`);
+  await flush();
+  shares(2);
+  set('总额（美元）', '1');
+  await issue();
+  const staleCopy = buttonIn(page, dialog, '复制分享码');
+  const tab = async label => { tabOf(page, dialog, label).fire('click'); await flush(); };
+  const delivery = (live, note = '') => {
+    const [area] = resultAreas(page, dialog);
+    assert.ok(area?.textContent.includes('已发出：Claude') && area.textContent.includes('$1.00') && area.textContent.includes(note));
+    assert.ok(buttonIn(page, area, '再发一个'));
+    assert.deepEqual(shownButtons(page, footActions(page, dialog)), []);
+    assert.equal(issueButton(page, dialog).disabled, true);
+    assert.equal(area.textContent.includes(packet.code), live);
+    assert.equal(qrs(page, area).length, Number(live));
+    assert.equal(copyButtons(page, area).length, Number(live));
+    assert.deepEqual(form.ids(), [packet.packetId]);
+  };
+  delivery(true);
+  history = true;
+  await tab('已发记录');
+  return { ...form, packet, staleCopy, tab, delivery, list: sentList(page, dialog) };
+}
+
+test('a refused revoke of the just-issued packet keeps the delivery until 再发一个 and a second confirmation', async t => {
+  const { page, dialog, log, packet, list, tab, delivery, issue, ids } = await issuedHistory(t, {
+    'packets.revoke': () => { throw refused('Core 不在'); },
+  });
+  list.pick('Claude', '收回');
+  await flush();
+  assert.ok(list.rowOf('Claude').textContent.includes('没有收回'));
+  await tab('发新红包');
+  const submit = issueButton(page, dialog);
+  delivery(true);
+  await issue(); // 旧按钮回调也不能绕过「再发一个」。
+  assert.deepEqual(ids(), [packet.packetId], '切回后原参数不能直接再签发');
+  assert.deepEqual(sentOf(log, 'packets.revoke').map(s => [s.machine, s.msg.packet]), [[A.id, packet.packetId]]);
+  buttonIn(page, dialog, '再发一个').fire('click');
+  assert.deepEqual(shownButtons(page, footActions(page, dialog)), ['取消', '发出红包']);
+  assert.equal(submit.disabled, false);
+  assert.deepEqual(ids(), [packet.packetId]);
+  await issue();
+  assert.equal(ids().length, 2);
+  assert.notEqual(ids()[1], packet.packetId);
+  const [first, second] = sentOf(log, 'packets.issue');
+  assert.notEqual(second.msg.requestId, first.msg.requestId);
+});
+
+for (const [op, item] of [['packets.revoke', '收回'], ['packets.writeOff', '人工核销']]) {
+  test(`${item} with no answer on the just-issued packet keeps the result through failed reads and read-only 核对结果`, async t => {
+    let fail = false, checked = false;
+    const revoke = op === 'packets.revoke';
+    const { page, dialog, log, packet, list, tab, delivery, staleCopy } = await issuedHistory(t, {
+      [op]: () => { fail = true; throw new Error('没有回应'); },
+    }, packet => {
+      if (fail) throw new Error('读超时');
+      if (checked) return [revoke ? { ...packet, status: 'revoked' } : { ...packet, remainingShares: 1 }];
+      return [revoke ? packet : { ...packet, remainingShares: 1, unresolved: [{ ...R7, packetId: packet.packetId }] }];
+    });
+    list.pick('Claude', item);
+    await flush();
+    await tab('发新红包');
+    delivery(false, '结果待确认');
+    staleCopy.fire('click');
+    await tab('已发记录');
+    assert.ok(log.copied === undefined);
+    assert.deepEqual(list.items('Claude'), ['核对结果只重读列表，不再收回或核销']);
+    const before = log.sent.length;
+    fail = false;
+    checked = true;
+    list.pick('Claude', '核对结果');
+    await flush();
+    assert.deepEqual(log.sent.slice(before).map(s => [s.machine, s.msg.type]), [[A.id, 'packets.list']]);
+    await tab('发新红包');
+    delivery(!revoke, revoke ? '已收回' : '把分享码');
+    assert.deepEqual(sentOf(log, 'packets.revoke').map(s => [s.machine, s.msg.packet]), revoke ? [[A.id, packet.packetId]] : []);
+    assert.deepEqual(offsSent(log), revoke ? [] : [[A.id, R7.grantId, R7.providerId, R7.executionId]]);
+  });
+}
+
+test('revoking another packet leaves the delivery alone; revoking this one hides sharing in flight and after success even if the reread fails', async t => {
+  const gate = deferred(), other = sentPacket({ agentName: 'Codex', code: CODE });
+  let fail = false;
+  const { page, dialog, log, packet, list, tab, delivery, staleCopy } = await issuedHistory(t, {
+    'packets.revoke': msg => {
+      if (msg.packet === other.packetId) throw new Error('没有回应');
+      return gate.promise;
+    },
+  }, packet => {
+    if (fail) throw new Error('读超时');
+    return [packet, other];
+  });
+  fail = true;
+  list.pick('Codex', '收回');
+  await flush();
+  await tab('发新红包');
+  delivery(true);
+  await tab('已发记录');
+  list.pick('Claude', '收回');
+  await tab('发新红包');
+  delivery(false, '正在收回');
+  assert.equal(headClose(page, dialog).disabled, true);
+  gate.resolve({ status: 'revoked' });
+  await flush();
+  delivery(false, '已收回');
+  assert.equal(headClose(page, dialog).disabled, false);
+  staleCopy.fire('click');
+  await flush();
+  assert.ok(log.copied === undefined);
+  assert.deepEqual(sentOf(log, 'packets.revoke').map(s => [s.machine, s.msg.packet]), [[A.id, other.packetId], [A.id, packet.packetId]]);
+});
+
+test('writing off a round of the just-issued exhausted packet never reopens sharing or the draft', async t => {
+  const gate = deferred();
+  let unresolved = true;
+  const { page, dialog, log, list, tab, delivery, staleCopy } = await issuedHistory(t, {
+    'packets.writeOff': () => gate.promise,
+  }, packet => [{ ...packet, status: 'exhausted', remainingShares: 0, unresolved: unresolved ? [{ ...R7, packetId: packet.packetId }] : [] }]);
+  list.pick('Claude', '人工核销');
+  await tab('发新红包');
+  delivery(false, '已领完');
+  assert.equal(headClose(page, dialog).disabled, true);
+  unresolved = false;
+  gate.resolve({ grantId: R7.grantId, status: 'active', unresolvedCount: 0 });
+  await flush();
+  delivery(false, '已领完');
+  staleCopy.fire('click');
+  await flush();
+  assert.ok(log.copied === undefined);
+  assert.deepEqual(offsSent(log), [[A.id, R7.grantId, R7.providerId, R7.executionId]]);
+});
+
 const SETTLES = [
   ['成功', (gate, op) => gate.resolve(op === 'packets.revoke' ? { status: 'revoked' } : { grantId: 'g7', status: 'active', unresolvedCount: 0 })],
   ['明确拒绝', gate => gate.reject(refused('Core 不在'))],
