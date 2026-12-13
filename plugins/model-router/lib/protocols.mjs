@@ -31,25 +31,35 @@ const isPlain = value => isObject(value) && [Object.prototype, null].includes(Ob
 const encoder = new TextEncoder();
 const byteLength = text => encoder.encode(text).length;   // UTF-8 字节数；JSON.stringify 的结果总是合规的 UTF-16，与 Buffer.byteLength 相同
 
-// JSON 值里的数字须有限：JSON 文本里超出范围的数（如 1e400）解析成 Infinity，JSON.stringify 会把它静默写成 null。返回问题或 null。
-// 用显式栈遍历、遇到第一个就停：嵌套多深都不会撑爆调用栈，深度与其余规则仍由 jsonProblem 判。
-export function finiteProblem(value) {
-  for (const stack = [value]; stack.length;) {
-    const item = stack.pop();
-    if (typeof item === 'number' && !Number.isFinite(item)) return '含非有限数字';
-    if (item !== null && typeof item === 'object') for (const child of Object.values(item)) stack.push(child);
-  }
-  return null;
-}
+export const NON_FINITE = '含非有限数字';
 
-function jsonProblem(value, depth = 0) {
-  if (depth > LIMITS.depth) return `嵌套超过 ${LIMITS.depth} 层`;
-  if (value === null || typeof value === 'boolean') return null;
-  if (typeof value === 'string') return value.isWellFormed() ? null : '含不合法的字符串';
-  if (typeof value === 'number') return finiteProblem(value);
-  if (Array.isArray(value)) return value.map(item => jsonProblem(item, depth + 1)).find(Boolean) ?? null;
-  if (isPlain(value)) return Object.values(value).map(item => jsonProblem(item, depth + 1)).find(Boolean) ?? null;
-  return '须为纯 JSON';
+// 根为 0，成员和元素（含标量）各加一层。逆序入栈，让持有机按原顺序深度优先报首错。
+// 页面只预检已解析 JSON 的序列化风险：超深也要继续找会被写成 null 的非有限数字。
+export function extraBodyProblem(value, { preflight = false } = {}) {
+  let depthProblem = null;
+  for (const stack = [[value, 0]]; stack.length;) {
+    const [item, depth] = stack.pop();
+    if (depth > LIMITS.depth) {
+      depthProblem ??= `嵌套超过 ${LIMITS.depth} 层`;
+      if (!preflight) return depthProblem;
+    }
+    if (item === null || typeof item === 'boolean') continue;
+    if (typeof item === 'number') {
+      if (!Number.isFinite(item)) return NON_FINITE;
+      continue;
+    }
+    if (typeof item === 'string') {
+      if (!preflight && !item.isWellFormed()) return '含不合法的字符串';
+      continue;
+    }
+    const array = Array.isArray(item);
+    if (!preflight && !array && !isPlain(item)) return '须为纯 JSON';
+    const children = array ? item : Object.values(item);
+    for (let i = children.length - 1; i >= 0; i--) {
+      if (i in children) stack.push([children[i], depth + 1]);
+    }
+  }
+  return depthProblem;
 }
 
 function baseUrlProblem(value) {
@@ -106,7 +116,7 @@ export function normalizeSource(input) {
     if (typeof value !== 'string' || value.length > LIMITS.headerValue || CONTROL.test(value) || !value.isWellFormed()) return fail(`headers.${lower} 须为至多 ${LIMITS.headerValue} 个字符、不含换行与控制字符的字符串`);
   }
   if (!isPlain(extraBody)) return fail('extraBody 须为纯 JSON 对象');
-  const body = jsonProblem(extraBody);
+  const body = extraBodyProblem(extraBody);
   if (body) return fail(`extraBody ${body}`);
   if (byteLength(JSON.stringify(extraBody)) > LIMITS.extraBytes) return fail(`extraBody 序列化后至多 ${LIMITS.extraBytes} 字节`);
   const capabilities = input.capabilities === undefined ? [...PROTOCOLS[protocol].capabilities] : input.capabilities;

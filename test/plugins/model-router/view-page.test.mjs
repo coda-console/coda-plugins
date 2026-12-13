@@ -2742,14 +2742,20 @@ test('提交前的非有限数字检查只管 extraBody，17 层与 4500 层就�
   const key = v.labelled('API Key')[0];
   key.value = SECRET;
   await v.type(key, SECRET);
-  const deep = `${'{"a":'.repeat(4500)}1${'}'.repeat(4500)}`;
-  const nested = depth => `{"a":${'['.repeat(depth - 1)}1${']'.repeat(depth - 1)}}`;
-  const overflow = '{"limit": 1e400}';
-  for (const text of [deep, nested(17), overflow]) {
+  const deep = leaf => `${'{"a":'.repeat(4500)}${leaf}${'}'.repeat(4500)}`;
+  const nested = (depth, leaf = '1') => `{"a":${'['.repeat(depth - 1)}${leaf}${']'.repeat(depth - 1)}}`;
+  const overflow = [
+    '{"limit": 1e400}', nested(16, '1e400'), nested(17, '1e400'), deep('-1e400'),
+    `{"deep":${nested(16)},"limit":1e400}`, `{"limit":1e400,"deep":${nested(16)}}`,
+    '{"bad":"\\ud800","limit":1e400}',
+  ];
+  for (const text of [deep('1'), nested(17), nested(17, '{}'), nested(17, '[]'), ...overflow]) {
     await v.type(v.labelled('额外请求体 extraBody')[0], text);
     await v.click(v.buttons('保存')[0]);
-    if (text === overflow) assert.match(v.text(), /extraBody 含非有限数字/);
-    else {
+    if (overflow.includes(text)) {
+      assert.match(v.text(), /extraBody 含非有限数字/);
+      assert.doesNotMatch(v.text(), /嵌套超过/);
+    } else {
       assert.match(v.text(), /保存失败：extraBody 嵌套超过 16 层/);
       assert.doesNotMatch(v.text(), /非有限数字/);
     }
@@ -2767,6 +2773,18 @@ test('提交前的非有限数字检查只管 extraBody，17 层与 4500 层就�
   assert.deepEqual([config.extraBody, expectedRevision, apiKeyAction, apiKey, key.value], [JSON.parse(nested(16)), 3, 'set', SECRET, '']);
   assert.match(v.text(), /已保存「/);
   assert.equal(v.labelled('标识 id').length, 0);
+});
+
+test('extraBody 中可解析的非法字符串交由持有机拒绝', async t => {
+  const stored = [entry(1)];
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': stored }, replies: { 'POST /sources': lossyHolder(stored) } } });
+  await v.click(inCard(v, cards(v)[0], '编辑')[0]);
+  const text = '{"bad":"\\ud800"}';
+  await v.type(v.labelled('额外请求体 extraBody')[0], text);
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.admin.posts().map(({ body }) => body.extraBody), [JSON.parse(text)]);
+  assert.match(v.text(), /保存失败：extraBody 含不合法的字符串/);
+  assert.equal(v.buttons('核对保存结果').length, 0);
 });
 
 test('提交前的非有限数字检查只管 extraBody，headers 里的数字由持有机拒绝，已提交的 Key 须重填', async t => {

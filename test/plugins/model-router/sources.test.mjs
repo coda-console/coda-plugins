@@ -96,6 +96,28 @@ test('协议校验：非法 id、name、protocol、baseUrl、authMode、headers�
   assert.equal(normalizeSource(base({ models: [] })).problem, undefined);
 });
 
+test('extraBody 根为 0，对象成员与数组元素在 16 层可用，17 层先报深度，兄弟按原顺序深度优先', () => {
+  const check = extraBody => problemOf(base({ extraBody }));
+  const depth = 'extraBody 嵌套超过 16 层', finite = 'extraBody 含非有限数字';
+  for (const wrap of [value => ({ value }), value => [value]]) {
+    for (let value of [null, false, 1, 'x', {}, []]) {
+      for (let i = 1; i < 16; i++) value = wrap(value);
+      assert.equal(check({ value }), undefined);
+      assert.equal(check({ value: wrap(value) }), depth);
+    }
+  }
+  const nested = leaf => {
+    for (let i = 0; i < 16; i++) leaf = [leaf];
+    return leaf;
+  };
+  assert.equal(check({ deep: nested(Infinity) }), depth);
+  assert.equal(check({ deep: nested(0), overflow: Infinity }), depth);
+  assert.equal(check({ overflow: Infinity, deep: nested(0) }), finite);
+  assert.equal(check({ items: [{ bad: '\ud800' }, Infinity] }), 'extraBody 含不合法的字符串');
+  assert.equal(check({ items: [Infinity, { bad: '\ud800' }] }), finite);
+  assert.match(problemOf(base({ headers: { 'x-a': 1 }, extraBody: { deep: nested(Infinity) } })), /^headers\.x-a /);
+});
+
 test('共用规整：持有机存下的公开配置就是 normalizeSource 的结果，publicConfig 只取配置字段；拿掉 Buffer 后校验、按字节的上限与拒绝语义照旧', t => {
   const input = base({ name: ' 名 ', baseUrl: 'https://x.com/v1/', authMode: 'header', authHeader: 'X-K', models: [' a', 'a '], headers: { 'X-Org': 'o' }, capabilities: ['text', 'text'] });
   const store = new SourceStore(tempDir(t));
