@@ -135,6 +135,9 @@ export async function activate(coda) {
       if (fresh === 0) proposed = null;
       queued = proposed;
     }
+    // 查待签期间，watch 可能已经收到了管家目录。
+    const current = snapshot().project;
+    if (current.status !== 'missing') return { ok: true, status: 'exists', project: current };
     // 复用的那条可能已被拒（别的待签让队列不空），所以允许强制重提（canForce）。
     if (queued) return { ok: true, status: 'reused', actionId: queued, canForce: true };
     let called;

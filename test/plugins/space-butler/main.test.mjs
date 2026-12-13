@@ -39,7 +39,7 @@ function host({ projects = [], threads = [], live = threads.map(entry => entry.i
       if (queue instanceof Error) throw queue;
       if (pages) { const at = Number(input.cursor ?? 0); return { actions: pages[at], ...(at + 1 < pages.length ? { next: String(at + 1) } : {}) }; }
       assert.deepEqual(input, { state: 'pending' });
-      return { actions: queue };
+      return { actions: typeof queue === 'function' ? await queue() : queue };
     },
     call: async (ref, operation, input) => { calls.push({ ref, operation, input }); return invoke ? invoke() : { actionId: 'a1', state: 'pending' }; },
   };
@@ -144,6 +144,26 @@ test('prepare proposes the directory once, and the approved directory turns it r
   h.put('coda/project@1', GOOD);
   assert.equal(state().project.status, 'ready');
 });
+
+for (const [entry, ready] of [[GOOD, true], [project('p2', '别的', { tags: ['coda-admin'] }), false]]) {
+  test(`prepare receives ${ready ? 'the butler directory' : 'an unrelated project'} while reading pending actions`, async t => {
+    const pending = Promise.withResolvers();
+    const actions = t.mock.fn(() => pending.promise);
+    const { h, page, state } = await started({ actions }, t);
+    const reply = page.tell({ type: 'prepareProject', request: 28 });
+    await tick();
+    assert.equal(actions.mock.callCount(), 1);
+    h.put('coda/project@1', entry);
+    assert.equal(state().project.status, ready ? 'ready' : 'missing');
+    pending.resolve([]);
+    await reply;
+    assert.equal(actions.mock.callCount(), 1);
+    assert.equal(h.calls.length, ready ? 0 : 1);
+    assert.deepEqual(page.got.at(-1), ready
+      ? { type: 'prepared', request: 28, ok: true, status: 'exists', project: state().project }
+      : { type: 'prepared', request: 28, ok: true, status: 'pending', actionId: 'a1' });
+  });
+}
 
 test('two rounds pressed together share one proposal, and each reply carries its own request', async t => {
   const { h, page } = await started({}, t);
