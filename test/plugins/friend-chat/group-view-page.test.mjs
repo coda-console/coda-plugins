@@ -626,6 +626,42 @@ test('群名就地编辑：轮询重画时（含重画途中、焦点放回后�
   assert.deepEqual(sentOf(log, 'groupRename'), []);
 });
 
+for (const how of ['回车', '✓', '×', 'Esc']) {
+  test(`群名手动改回 A 后轮询读到 B：收起重开仍保留 A，${how}按新基线处理`, async t => {
+    const titles = {};
+    const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
+      groupSnapshot: () => titled(titles),
+      groupRename: msg => { titles[msg.group] = msg.title; return {}; },
+    } });
+    await openGroup(page, '小组');
+    const input = titleInput(page), no = labeled(page, '取消改名'), ok = labeled(page, '保存群名');
+    type(input, '临时名');
+    type(input, '小组');
+    assert.ok(no.hidden && ok.hidden);
+    titles[GROUP] = '远端新名';
+    page.intervals[0]();
+    await flush();
+    assert.ok(page.text().includes('远端新名'));
+    const checkDraft = () => {
+      assert.equal(titleInput(page).value, '小组');
+      assert.deepEqual(sentOf(log, 'groupRename'), []);
+      assert.ok(!no.hidden && !ok.hidden && !disabled(no) && !disabled(ok), '相对远端新名，× 和 ✓ 应显示且可用');
+    };
+    checkDraft();
+    await openGroup(page, '远端新名');
+    assert.equal(titleInput(page), undefined);
+    await openGroup(page, '远端新名');
+    checkDraft();
+    input.focus();
+    if (how === '回车' || how === 'Esc') await press(input, how === '回车' ? 'Enter' : 'Escape');
+    else { (how === '✓' ? ok : no).click(); await flush(); }
+    const save = how === '回车' || how === '✓';
+    assert.deepEqual(sentOf(log, 'groupRename'), save ? [[{ group: GROUP, title: '小组' }, 'b']] : []);
+    assert.equal(input.value, save ? '小组' : '远端新名');
+    assert.ok(no.hidden && ok.hidden);
+  });
+}
+
 test('群名就地编辑：明确拒绝就地写原因、保留原稿；没改过的原稿失焦不重交，回车 / ✓ 才重试', async t => {
   let calls = 0;
   const { page, log } = await open(t, { answer: { groupRename: () => { if (++calls === 1) throw new Error('群名含不允许的字符'); return {}; } } });

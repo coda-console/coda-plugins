@@ -299,13 +299,18 @@ function bindRename() {
     rename = info ? { key, who: scope(), group: info.group, base: saved?.base ?? info.title, rev: saved?.rev ?? 0, synced: saved?.synced ?? 0, rejected: saved?.rejected ?? null, held: saved?.held ?? 0 } : null;
     renameInput.value = saved?.value ?? info?.title ?? '';
   }
-  if (rename && rename.rev === rename.synced && fresh > rename.held) renameInput.value = rename.base = info.title;
-  syncRename();
+  syncRename(info);
 }
-function syncRename() {
+function syncRename(info) {
   const slot = rename && slotOf(rename.who, 'rename', rename.group);
+  const waiting = !!rename && (ui.writing === slot || pending.has(slot));
+  // 新快照更新比较基线，只有人没再动过的输入才一起更新。
+  if (info && !waiting && fresh > rename.held) {
+    rename.base = info.title;
+    if (rename.rev === rename.synced) renameInput.value = rename.base;
+  }
   renameNo.hidden = renameOk.hidden = !rename || renameInput.value === rename.base;
-  flag(renameNo, 'disabled', !!rename && (ui.writing === slot || pending.has(slot)));
+  flag(renameNo, 'disabled', waiting);
   flag(renameOk, 'disabled', !rename || !ui.data?.certActive || locked('rename', rename.group));
 }
 async function saveTitle(how) {
