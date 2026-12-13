@@ -91,6 +91,11 @@ function connect() {
         const changed = anchor !== next.id;
         anchor = next.id; status = result; unreachable = false;
         if (pending && next.id !== pending.node.id) noteAnchorVersion(result.version);
+        else if (pending && next.owner === pending.node.owner && !validateVersion(result.version)) {
+          // 原节点重连只能抬高下限、淘汰在途的旧核对，不能替用户结案。
+          if (compare(result.version, pending.floor) > 0) pending.floor = result.version;
+          if (pending.checking && compare(result.version, pending.reconnected) > 0) pending.reconnected = result.version;
+        }
         if (lastFailure) notice = `${lastFailure} 没有回应，已换到 ${next.name}`;
         lastFailure = null;
         if (changed && (!loaded || (!dirty && round === reloads && !stale))) loadDraft();
@@ -227,7 +232,7 @@ async function verify(keep) {
   if (alternate && (records.has(mine.node.id) || mine.reloadable || anchor !== target.id)) return;
   if (keep && !alternate && keep !== mine.rollback) return;
   reloads++;   // 核对正式开始：此前发出的重新加载作废，它晚到的回包不再清草稿、base、核对状态或盖掉核对的提示
-  mine.checking = true; drawFoot();
+  mine.checking = true; mine.reconnected = null; drawFoot();
   const sentAt = drops, previous = status, previousAnchor = anchor;
   let result, problem;
   try {
@@ -242,6 +247,11 @@ async function verify(keep) {
     return;
   }
   const { version } = result;
+  if (!keep && compare(version, mine.reconnected) < 0) {
+    saveNote = { kind: 'error', text: `核对回复已过时：重连 ${target.name} 时已读到更新的${fullText(mine.reconnected, version)}，这次保存的结果仍未确认；草稿留着，可以再核对` };
+    drawFoot();
+    return;
+  }
   const list = nodes(), node = list.find(item => item.id === target.id);
   const current = node?.owner === target.owner && !(dropped.get(target.id) > sentAt);
   const label = version ? versionText(version) : '空策略';

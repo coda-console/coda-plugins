@@ -1251,6 +1251,68 @@ test('保存策略结果不明：锁住保存与放弃修改，只读「核对�
   assert.deepEqual([lastSave(v.log).ref.id, lastSave(v.log).input.base, Object.keys(lastSave(v.log).input.groups)], ['rec-y', { generation: 3, editor: 'owner-x' }, ['g2']]);
 });
 
+for (const [generation, retry] of [[4, 4], [4, 3], [3]]) test(`普通核对第 3 版迟到，Mac 重连先读到第 ${generation} 版：${retry ? `保留未决，再核对读到第 ${retry} 版` : '仍按没生效结案'}`, async t => {
+  const x = { ...X }, answers = { save: unknownSave }, reply = deferred();
+  const v = await open(t, [x], { answers: { x: answers } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual(lastSave(v.log).input.base, versionOf(X));
+  answers.status = () => reply.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.equal(v.log.queries.length, 2, '初次连接、普通核对');
+  await v.type(v.labelled('组名')[0], 'during');
+  delete answers.status;
+  publish(v, x, [generation, 'owner-x'], generation === 4 ? { mine: GROUPS.g } : GROUPS);
+  await flush();
+  const reads = () => v.log.queries.map(q => [q.ref.id, q.operation]);
+  const mac = ['rec-x', 'status'];
+  assert.deepEqual(reads(), [mac, mac, mac]);
+  assert.match(v.text(), /锚点：Mac.*核对中…/);
+  reply.resolve(statusOf(X));
+  await flush();
+  assert.deepEqual(reads(), [mac, mac, mac], '迟到的核对不自动重查');
+  const locks = () => footBar(v).children.map(button => button.attrs.disabled);
+  if (retry) {
+    assert.doesNotMatch(v.text(), /没有生效|已保存|版本回退/);
+    assert.match(v.text(), /核对回复已过时.*Mac.*第 4 版.*仍未确认.*可以再核对/);
+    assert.deepEqual(locks(), ['', '']);
+    assert.equal(v.buttons('保留草稿并结束等待').length, 0);
+    assert.equal(v.buttons('放弃修改并重新加载').length, 0);
+    if (retry === 3) x.version = X.version;
+    await v.click(v.buttons('核对保存结果')[0]);
+    assert.deepEqual(reads(), [mac, mac, mac, mac]);
+    if (retry === 3) assert.match(v.text(), /比之前核对到的第 4 版旧（版本回退.*仍未确认/);
+    else assert.match(v.text(), /Mac 已应用第 4 版.*尚未确认写入磁盘.*之后又有新的修改/);
+    assert.deepEqual(locks(), ['', '']);
+  } else {
+    assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
+    assert.equal(v.buttons('核对保存结果').length, 0);
+    assert.deepEqual(locks(), [undefined, undefined]);
+  }
+  assert.equal(v.labelled('组名')[0].attrs.value, 'during');
+  assert.match(v.text(), /有尚未保存的修改/);
+  assert.deepEqual(v.log.calls.map(c => [c.ref.id, c.operation]), [['rec-x', 'save']]);
+});
+
+test('普通核对期间仅目录和备用锚点有新版，不替代 Mac 的第 3 版回复', async t => {
+  const x = { ...X }, y = { ...Y }, answers = { save: unknownSave }, reply = deferred();
+  const v = await open(t, [x, y], { answers: { x: answers } });
+  await v.type(v.labelled('组名')[0], 'mine');
+  await v.click(v.buttons('保存策略')[0]);
+  answers.status = () => reply.promise;
+  await v.click(v.buttons('核对保存结果')[0]);
+  publish(v, x, [4, 'owner-x'], GROUPS);
+  publish(v, y, [5, 'owner-y'], GROUPS);
+  await v.click(v.buttons('刷新')[0]);
+  assert.match(v.text(), /锚点：rig.*核对中…/);
+  reply.resolve(statusOf(X));
+  await flush();
+  assert.deepEqual(v.log.queries.map(q => q.ref.id), ['rec-x', 'rec-y', 'rec-x', 'rec-y']);
+  assert.match(v.text(), /Mac 仍是保存前的版本，这次保存没有生效/);
+  assert.deepEqual(footBar(v).children.map(button => button.attrs.disabled), [undefined, undefined]);
+  assert.equal(v.log.calls.length, 1);
+});
+
 test('核对失败可再核对、核对中不重复发；有这台编辑、内容一致的新版本也只说已应用、尚未确认写盘，不结案，核对途中的新修改仍是未保存', async t => {
   const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), gate = {};
   const v = await open(t, [x, Y], { answers: { x: { save: unknownSave, status: (input, n) => (gate.status ? gate.status() : statusOf(n)) } } });
