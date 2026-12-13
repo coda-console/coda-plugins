@@ -2345,6 +2345,160 @@ test('Mac 的新版缺快照后移除：保稿不低于核对过的完整版本�
   assert.equal(v.log.calls.length, 1);
 });
 
+async function removedBehind(t) {
+  const state = await pendingApplied(t, { rigSynced: false, rigSave: () => { throw refused('conflict', '策略已更新'); } });
+  const { v, x } = state;
+  v.host.down.add('x');
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /核对失败：Mac/);
+  assert.equal(v.buttons('保留草稿并结束等待').length, 0, '仅离线不能改用落后节点');
+  v.log.feed({ type: 'DELETED', entry: entryOf(x) });
+  await flush();
+  return state;
+}
+
+test('Mac 移除后 rig 落后：重载仍拒绝旧版，取消不读写，明确确认后只读保稿，再保存才发完整基线并检查冲突', async t => {
+  const { v, y, gate } = await removedBehind(t);
+  const before = v.log.queries.length;
+  await v.click(v.buttons('刷新')[0]);
+  await v.click(v.buttons('核对保存结果')[0]);
+  assert.match(v.text(), /核对失败：Mac/);
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.match(v.text(), /没有重新加载：锚点 rig 已应用的是第 3 版，比核对到的 Mac 第 4 版旧/);
+  const [keep] = v.buttons('保留草稿并结束等待');
+  assert.ok(keep, '重载受阻时仍能保留草稿并结束等待');
+  await v.click(keep);
+  assert.match(v.text(), /尚未确认写入磁盘.*rig 的第 3 版.*落后.*Mac 的第 4 版.*手动保存可能覆盖新版/);
+  const [old] = v.buttons('确认采用旧版基线');
+  await v.click(v.buttons('取消')[0]);
+  await v.click(old);
+  assert.deepEqual(footBar(v).children.map(b => b.attrs.disabled), ['', '']);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'newer');
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-y', 'status'], ['rec-x', 'status'], ['rec-y', 'status']]);
+  publish(v, y, [3, 'owner-y'], { current: GROUPS.g });  // 同代不同编辑者，不能沿用提交时的 base
+  await flush();
+  const read = deferred();
+  gate.status = () => read.promise;
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  const [confirm] = v.buttons('确认采用旧版基线');
+  await v.click(confirm);
+  await v.click(confirm);
+  assert.equal(v.buttons('放弃修改并重新加载')[0].attrs.disabled, '');
+  await v.type(v.labelled('组名')[0], 'during');
+  read.resolve(statusOf(y));
+  await flush();
+  assert.deepEqual(v.log.queries.slice(before + 3).map(q => [q.ref.id, q.operation]), [['rec-y', 'status']]);
+  assert.match(v.text(), /已结束等待.*旧保存结果仍未确认.*rig 的第 3 版.*有尚未保存的修改/);
+  assert.doesNotMatch(v.text(), /已保存|没有生效|核对保存结果/);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'during');
+  assert.deepEqual(footBar(v).children.map(b => b.attrs.disabled), [undefined, undefined]);
+  assert.equal(v.log.calls.length, 1);
+  await v.click(v.buttons('保存策略')[0]);
+  assert.deepEqual([v.log.calls.length, lastSave(v.log).ref.id, lastSave(v.log).input],
+    [2, 'rec-y', { base: versionOf(y), groups: snapshot(3, 'owner-x', { during: GROUPS.g }).groups }]);
+  assert.match(v.text(), /策略已被别处更新/);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'during');
+});
+
+test('采用旧版基线不复用在途重载，迟到重载不解锁，重试保稿后显式放弃才恢复 rig 第 3 版', async t => {
+  const { v, y, gate } = await removedBehind(t);
+  const reload = deferred(), before = v.log.queries.length;
+  gate.status = () => reload.promise;
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  gate.status = null;
+  const confirm = async () => {
+    await v.click(v.buttons('保留草稿并结束等待')[0]);
+    await v.click(v.buttons('确认采用旧版基线')[0]);
+  };
+  await confirm();
+  assert.match(v.text(), /没有结束等待.*锚点正在连接/);
+  reload.resolve(statusOf(y));
+  await flush();
+  assert.deepEqual(footBar(v).children.map(b => b.attrs.disabled), ['', '']);
+  await confirm();
+  assert.equal(v.labelled('组名')[0].attrs.value, 'newer');
+  await v.click(v.buttons('放弃修改')[0]);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'g');
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), Array(3).fill(['rec-y', 'status']));
+  assert.equal(v.log.calls.length, 1);
+});
+
+test('落后锚点复核失败、版本不完整、同代编辑者不符、快照无效都不解锁，追平后旧确认失效，显式重载才换稿', async t => {
+  const { v, x, y, gate } = await removedBehind(t);
+  const before = v.log.queries.length;
+  const blocked = async (reply, reason) => {
+    gate.status = reply;
+    await v.click(v.buttons('保留草稿并结束等待')[0]);
+    await v.click(v.buttons('确认采用旧版基线')[0]);
+    assert.match(v.text(), reason);
+    await v.tick(v.box('允许付费兜底')[0], true);  // 假 DOM 只在重画编辑区后才把输入反映到 value 属性
+    assert.deepEqual(footBar(v).children.map(b => b.attrs.disabled), ['', '']);
+    assert.equal(v.labelled('组名')[0].attrs.value, 'newer');
+  };
+  await blocked(() => { throw new Error('读取超时'); }, /核对失败：rig.*读取超时/);
+  await blocked(() => ({ version: { generation: 3 } }), /核对失败：rig.*editor/);
+  await blocked(() => statusOf({ ...y, version: [3, 'owner-a'] }), /与选择的版本不符/);
+  const invalid = entryOf(y);
+  invalid.spec.groups = null;
+  v.log.feed({ type: 'MODIFIED', entry: invalid });
+  await flush();
+  await blocked(() => statusOf(y), /没有结束等待.*快照/);
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  const [old] = v.buttons('确认采用旧版基线');
+  publish(v, y, x.version, x.spec);
+  await flush();
+  await v.click(old);
+  assert.equal(v.buttons('保留草稿并结束等待').length, 0);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'newer');
+  assert.equal(v.log.queries.length, before + 4);
+  await v.click(v.buttons('放弃修改并重新加载')[0]);
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), Array(5).fill(['rec-y', 'status']));
+  assert.equal(v.labelled('组名')[0].attrs.value, 'mine');
+  assert.equal(v.log.calls.length, 1);
+});
+
+for (const change of ['Mac 恢复', 'rig 同 ID 重建', 'rig 追平又退回', '切换到 phone']) test(`确认旧版基线期间${change}，迟到的独立读取不解锁、不换稿`, async t => {
+  const { v, x, y, gate } = await removedBehind(t);
+  const read = deferred(), before = v.log.queries.length;
+  gate.status = () => read.promise;
+  await v.click(v.buttons('保留草稿并结束等待')[0]);
+  await v.click(v.buttons('确认采用旧版基线')[0]);
+  gate.status = null;
+  assert.deepEqual(v.log.queries.slice(before).map(q => [q.ref.id, q.operation]), [['rec-y', 'status']]);
+  if (change === 'Mac 恢复') {
+    v.host.down.delete('x');
+    v.log.feed({ type: 'ADDED', entry: entryOf(x) });
+  } else if (change === 'rig 同 ID 重建') {
+    v.log.feed({ type: 'DELETED', entry: entryOf(y) });
+    v.log.feed({ type: 'ADDED', entry: entryOf(y) });
+  } else if (change === 'rig 追平又退回') {
+    publish(v, y, x.version, x.spec);
+    publish(v, y, Y.version, GROUPS);
+  } else {
+    const phone = node('z', 'phone', { version: Y.version });
+    v.nodes.push(phone);
+    v.log.feed({ type: 'ADDED', entry: entryOf(phone) });
+    v.host.down.add('y');
+    await v.click(v.buttons('刷新')[0]);
+    assert.match(v.text(), /锚点：phone/);
+  }
+  await flush();
+  await v.type(v.labelled('组名')[0], 'latest');
+  read.resolve(statusOf(y));
+  await flush();
+  assert.match(v.text(), change === 'rig 追平又退回' ? /核对回复已过时.*rig 已更新到第 4 版/ : /没有结束等待.*旧保存结果仍未确认/);
+  await v.tick(v.box('允许付费兜底')[0], true);
+  assert.deepEqual(footBar(v).children.map(b => b.attrs.disabled), ['', '']);
+  assert.equal(v.labelled('组名')[0].attrs.value, 'latest');
+  if (change === 'Mac 恢复') {
+    assert.equal(v.buttons('保留草稿并结束等待').length, 0);
+    await v.click(v.buttons('核对保存结果')[0]);
+    assert.match(v.text(), /Mac 已应用第 4 版/);
+    assert.equal(v.log.queries.at(-1).ref.id, 'rec-x');
+  }
+  assert.equal(v.log.calls.length, 1);
+});
+
 test('Mac 已核对可重载后才移除：仍可显式重载 rig 上已同步的策略', async t => {
   const { v, x } = await pendingApplied(t);
   v.log.feed({ type: 'DELETED', entry: entryOf(x) });
@@ -2646,13 +2800,13 @@ test('核对到原机第 4 版后显式重载，锚点 rig 在途时被删又以
 
 // #6 续：删除标记跟着 connect 实际发出的那次 status 走。① 重载复用的是更早（刷新或上一次重载）发出、发出后锚点被删又同 ID 恢复的请求：照样作废；
 // ② rig 等待期间 Mac 被删又恢复，rig 失败后才新查的 Mac 是恢复后发出的有效请求，照常载入。
-const pendingApplied = async (t, { macSave, rigSynced = true } = {}) => {
+const pendingApplied = async (t, { macSave, rigSave, rigSynced = true } = {}) => {
   const ours = { mine: { tiers: free([[1, 'm1'], [2, 'm2']]) } };
   const x = mutable('x', 'Mac', { local: true, version: [3, 'owner-x'] }), y = mutable('y', 'rig', { version: [3, 'owner-x'], refreshedAt: NOW - 30_000 }), gate = {};
   let v = null, first = true;
   v = await open(t, [x, y], { answers: {
     x: { save: input => { if (!first) return macSave(input); first = false; publish(v, x, [4, 'owner-x'], ours); throw refused('timeout', '等不到回答', 'unknown'); } },
-    y: { status: (input, n) => (gate.status ? gate.status() : statusOf(n)), models: () => (gate.models ? gate.models() : { ids: [] }) } } });
+    y: { status: (input, n) => (gate.status ? gate.status() : statusOf(n)), models: () => (gate.models ? gate.models() : { ids: [] }), save: rigSave } } });
   await v.type(v.labelled('组名')[0], 'mine');
   await v.click(v.buttons('保存策略')[0]);
   if (rigSynced) publish(v, y, [4, 'owner-x'], ours);
