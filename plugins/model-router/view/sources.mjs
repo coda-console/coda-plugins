@@ -442,16 +442,19 @@ export function createSources({ nodes, sources, refresh }) {
     if (form?.phase === 'saving' || form?.phase === 'checking' || form?.busy) return;
     form = null; epoch++; wipe(); draw();
   }
-  // 当前表单草稿的临时测试或拉型号。草稿要鉴权、没填临时 Key、又是已配 Key 的已保存来源时：连接配置没改就让持有机用已保存的配置与 Key（{ id }）；改过就拒绝，绝不退回测旧配置。其余情况带这份草稿发临时探测（填了 Key 才带，只在这一次请求里用）。
+  // 按 id 探测时，发出和接收都按打开编辑时的版本核对。临时探测直接使用草稿。
+  const staleProbeHint = '打开时的来源配置已过期或无法确认，请重新打开编辑核对。';
   async function probe(kind) {
     if (form.busy || frozen()) return;
     if (lost()) { drawForm(); return; }   // 只重画出提示，不留一条目标回来后过时的错误
-    let request;
+    let request, saved;
     try {
       const config = configOf();
       if (form.editing && form.keySet && !form.clearKey && !keyUsed() && form.authMode !== 'none') {
-        if (connectionOf(config) !== connectionOf(form.saved)) { refuse('修改连接配置后测试请先保存，或填入临时 API Key'); return; }
-        request = { id: form.id };
+        saved = form.saved;
+        if (connectionOf(config) !== connectionOf(saved)) { refuse('修改连接配置后测试请先保存，或填入临时 API Key'); return; }
+        if (!resultFor(saved, form.owner)) { refuse(staleProbeHint); return; }
+        request = { id: saved.id };
       } else request = { source: config, ...(keyUsed() ? { apiKey: secret } : {}) };
     } catch (error) { refuse(message(error)); return; }
     const own = form, mine = epoch, owner = formOwner(), what = kind === 'test' ? '测试' : '拉取型号';
@@ -465,7 +468,9 @@ export function createSources({ nodes, sources, refresh }) {
     } catch (error) { result = { kind: 'error', text: `${what}失败：${message(error)}` }; }
     own.busy = false;
     if (own.note === pending) {
-      if (mine !== epoch || pending.stale) own.note = null;
+      if (mine !== epoch) own.note = null;
+      else if (saved && !resultFor(saved, owner)) own.note = { kind: 'error', text: staleProbeHint };
+      else if (pending.stale) own.note = null;
       else {
         own.note = { kind: result.kind, text: result.text, probe: true };
         if (result.models !== undefined) own.models = result.models;

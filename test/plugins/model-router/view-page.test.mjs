@@ -1262,7 +1262,7 @@ for (const remove of [false, true]) for (const pending of [false, true]) test(`�
 });
 
 test('表单里的测试与拉型号：新建发这份临时配置（填了 Key 才带，不落盘）；编辑没填新 Key 用已保存的；拉到的型号回填到型号列表', async t => {
-  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1)] } } });
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [original] } } });
   await v.click(v.buttons('新建 Source')[0]);
   await v.type(v.labelled('标识 id')[0], 'try');
   await v.type(v.labelled('名称')[0], '试');
@@ -1493,6 +1493,84 @@ test('保存在途：表单冻结，切编辑、新建、切持有机、取消�
   assert.ok(!v.text().includes(SECRET) && !v.text().includes('sk-late-typed'));
 });
 
+for (const [button, path] of [['测试当前配置', '/sources/test'], ['拉取并回填型号', '/sources/models']]) {
+  const models = path === '/sources/models';
+  const success = model => models ? { ids: [model] } : connected(model);
+  for (const change of ['原机换版', '目录换版', '原机缺项']) {
+    for (const phase of ['发送前', '在途成功', '在途失败', '在途手填']) test(`编辑已存探测 · ${button} · ${phase}遇到${change}`, async t => {
+      const pending = phase !== '发送前', slow = deferred();
+      let reply = slow.promise;
+      let sources = [original];
+      const v = await savedTests(t, true, { 'GET /sources': () => ({ sources }), [`POST ${path}`]: () => reply });
+      const calls = () => v.admin.posts().map(call => [call.owner, call.path, call.body]);
+      const target = ['owner-x', path, { id: 's1' }];
+      const field = label => v.labelled(label)[0];
+      const formText = () => v.classes('card form')[0].textContent;
+      await v.press('编辑');
+      await v.type(field('型号列表'), '手填型号');
+      if (pending) {
+        await v.press(button);
+        assert.deepEqual(calls(), [target]);
+        assert.equal(v.buttons(button)[0].attrs.disabled, '');
+        if (phase === '在途手填') await v.type(field('型号列表'), '后来手填');
+      }
+      if (change === '目录换版') await v.publish(rebuilt);
+      else {
+        sources = change === '原机缺项' ? [] : [rebuilt];
+        await v.press('重新读取');
+      }
+      if (pending) {
+        if (phase === '在途失败') slow.reject(new Error('迟到错误'));
+        else slow.resolve(success('迟到型号'));
+        await flush();
+      } else await v.press(button);
+      const expected = pending ? [target] : [];
+      assert.deepEqual(calls(), expected);
+      assert.match(formText(), /重新打开编辑.*核对/);
+      assert.doesNotMatch(formText(), /连接成功|连接失败|已回填|测试失败|拉取型号失败|迟到|测试中…|拉取中…/);
+      assert.equal(field('型号列表').textContent, phase === '在途手填' ? '后来手填' : '手填型号');
+      assert.equal(field('接口地址 baseUrl').attrs.value, original.baseUrl);
+      for (const label of [button, '保存', '取消']) assert.equal(v.buttons(label)[0].attrs.disabled, undefined);
+      await v.press(button);
+      assert.deepEqual(calls(), expected);
+      sources = [rebuilt];
+      await v.press('编辑');
+      assert.equal(field('接口地址 baseUrl').attrs.value, rebuilt.baseUrl);
+      assert.deepEqual(calls(), expected);
+      reply = success('新版型号');
+      await v.press(button);
+      assert.deepEqual(calls(), [...expected, target]);
+      assert.match(formText(), models ? /已回填 1 个型号/ : /连接成功.*新版型号/);
+      assert.equal(field('型号列表').textContent, models ? '新版型号' : '');
+    });
+  }
+
+  for (const mode of ['同版', '免鉴权', '临时 Key']) test(`编辑已存探测 · ${button} · ${mode}按原目标执行`, async t => {
+    const v = await savedTests(t, true, { [`POST ${path}`]: () => success('当前型号') });
+    await v.press('编辑');
+    if (mode === '同版') {
+      await v.list(original);
+      await v.publish(src(2, { configRevision: 4 }));
+      await v.publish(src(1, { ...rig, configRevision: 4 }));
+    } else {
+      await v.publish(rebuilt);
+      if (mode === '免鉴权') await v.pick(v.labelled('鉴权方式')[0], 'none');
+      else await v.type(v.labelled('API Key')[0], SECRET);
+    }
+    await v.press(button);
+    assert.deepEqual(v.admin.posts().map(call => [call.owner, call.path]), [['owner-x', path]]);
+    const { body } = v.admin.last();
+    if (mode === '同版') assert.deepEqual(body, { id: 's1' });
+    else {
+      assert.equal(body.source.baseUrl, original.baseUrl);
+      assert.equal(body.source.authMode, mode === '免鉴权' ? 'none' : 'default');
+      assert.ok(body.apiKey === (mode === '免鉴权' ? undefined : SECRET));
+    }
+    assert.match(v.classes('card form')[0].textContent, models ? /已回填 1 个型号/ : /连接成功.*当前型号/);
+    assert.equal(v.labelled('型号列表')[0].textContent, models ? '当前型号' : '');
+  });
+}
+
 const probeSuccess = { ok: true, status: 200, models: ['fixture-returned-model'], latencyMs: 5 };
 for (const [action, label, method, value, reply] of [
   ['models', '型号列表', 'type', 'fixture-user-input', { ids: probeSuccess.models }],
@@ -1506,7 +1584,7 @@ for (const [action, label, method, value, reply] of [
   const models = action === 'models', path = `/sources/${action}`;
   const button = models ? '拉取并回填型号' : '测试当前配置';
   const slow = deferred(), replies = [slow.promise, models ? { ids: ['fresh'] } : { ...probeSuccess, models: ['fresh'] }];
-  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1, { models: ['initial'] })] }, replies: { [`POST ${path}`]: () => replies.shift() } } });
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [{ ...original, models: ['initial'] }] }, replies: { [`POST ${path}`]: () => replies.shift() } } });
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
   const field = name => v.labelled(name)[0];
   const formText = () => v.classes('card form')[0].textContent;
@@ -1554,7 +1632,7 @@ for (const [action, label, method, value, reply] of [
 
 test('草稿探测换表单：旧请求结束不解除新表单的忙态', async t => {
   const first = deferred(), second = deferred();
-  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2)] },
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [original, entry(2)] },
     replies: { 'POST /sources/models': () => first.promise, 'POST /sources/test': () => second.promise } } });
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
   await v.click(v.buttons('拉取并回填型号')[0]);
@@ -1578,7 +1656,7 @@ test('草稿探测换表单：旧请求结束不解除新表单的忙态', async
 test('迟到的测试与拉型号：结果不写进后来打开的表单，旧表单的忙状态也不会卡住', async t => {
   for (const [button, path] of [['测试当前配置', '/sources/test'], ['拉取并回填型号', '/sources/models']]) {
     const slow = deferred();
-    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1), entry(2, { models: ['keep-me'] })] }, replies: { [`POST ${path}`]: () => slow.promise } } });
+    const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [original, entry(2, { models: ['keep-me'] })] }, replies: { [`POST ${path}`]: () => slow.promise } } });
     await v.click(inCard(v, cards(v)[0], '编辑')[0]);
     await v.click(v.buttons(button)[0]);
     assert.ok(v.text().includes(path.endsWith('test') ? '测试中…' : '拉取中…'));
@@ -1627,7 +1705,7 @@ test('删除别的来源不清正在编辑的表单的密码框；删的正是�
 });
 
 test('编辑已配 Key 的来源：改了连接配置后留空密码框测试或拉型号，不退回测旧配置，不发请求；没改、填了临时 Key、免鉴权才发探测', async t => {
-  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [entry(1, { headers: { 'X-Team': 'a' } })] } } });
+  const v = await openSources(t, undefined, { admin: { entries: { 'owner-x': [{ ...original, headers: { 'X-Team': 'a' } }] } } });
   const probes = () => v.admin.posts().filter(call => /\/sources\/(test|models)$/.test(call.path));
   const both = async () => { await v.click(v.buttons('测试当前配置')[0]); await v.click(v.buttons('拉取并回填型号')[0]); };
   await v.click(inCard(v, cards(v)[0], '编辑')[0]);
