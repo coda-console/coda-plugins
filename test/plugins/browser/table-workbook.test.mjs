@@ -4,6 +4,7 @@ import test from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import readExcelFile from 'read-excel-file/node';
 import { buildTableWorkbook, limits } from '../../../plugins/browser/lib/table-workbook.mjs';
+import { readPlainWorkbook } from './plain-workbook.mjs';
 import { sample } from './sample.mjs';
 
 const page = { tableId: 't', page: 1, pageCount: 1, headers: ['值'], rows: [[1]], truncated: false };
@@ -14,15 +15,11 @@ test('乱序和重试按页号汇集，逐格回读，保留合法重复行和�
   const { buffer, ...summary } = await buildTableWorkbook([last, first, structuredClone(last)]);
   assert.deepEqual(summary, { tableId: 'sample_01', pageCount: 2, rowCount: 4, columnCount: 7 });
   assert.ok(Buffer.isBuffer(buffer));
-  assert.deepEqual(await readExcelFile(buffer, { trim: false }), [
+  const { parts, sheets } = await readPlainWorkbook(buffer);
+  assert.deepEqual(sheets, [
     { sheet: '表格', data: [first.headers, ...first.rows, ...last.rows] },
   ]);
 
-  const parts = unzipSync(buffer);
-  for (const [path, bytes] of Object.entries(parts)) {
-    assert.doesNotMatch(path, /vba|externalLinks|embeddings|\.bin$/i);
-    assert.doesNotMatch(strFromU8(bytes), /<(?:\w+:)?(?:f|hyperlinks?|externalReference|definedName)\b|TargetMode\s*=\s*["']External|macroEnabled/i);
-  }
   const xml = strFromU8(parts['xl/worksheets/sheet1.xml']);
   assert.match(xml, /state="frozen"/);
   assert.match(xml, /width="24"/);
