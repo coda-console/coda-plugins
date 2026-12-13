@@ -3142,6 +3142,52 @@ async function flakyRig(t) {
   return { ...made, ctl, v };
 }
 
+test('第 1 版删除回 409，再删第 2 版回 404，核对第 3 版后可零写入保留并重新编辑', async t => {
+  const { rig, replies, rebuild } = rebuiltRig();
+  const v = await openSources(t, undefined, { admin: { replies } });
+  await v.click(inCard(v, cardOf(v, 'D 克劳德'), '删除')[0]);
+  await rebuild(v);
+  await v.click(inCard(v, cardOf(v, 'D 重建'), '删除这条来源')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.match(unsettledPanel(v), /配置第 2 版.*按版本拒绝/);
+  await v.click(v.buttons('再次删除…')[0]);
+  assert.equal(v.admin.posts().length, 1);
+  rig.entry = null;
+  await v.click(inPanel(v, '删除这条来源')[0]);
+  assert.match(unsettledPanel(v), /没有删除：没有这个 Source：s4/);
+  assert.equal(v.buttons('保留此来源').length, 0);
+  rig.entry = entry(4, { owner: 'owner-y', name: 'D 第三版', configRevision: 3 });
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.equal(v.buttons('保留此来源').length, 1, unsettledPanel(v));
+  assert.match(unsettledPanel(v), /配置第 3 版.*HTTP 404/);
+  assert.doesNotMatch(unsettledPanel(v), /按版本拒绝|结果仍不明|已删除/);
+  await v.click(v.buttons('保留此来源')[0]);
+  assert.match(v.text(), /已结束删除，保留 rig 上的「D 第三版」（s4，配置第 3 版）/);
+  assert.doesNotMatch(v.text(), /已删除「|结果仍不明/);
+  assert.equal(v.classes('card unsettled').length, 0);
+  await v.click(inCard(v, cardOf(v, 'D 重建'), '编辑')[0]);
+  assert.equal(v.labelled('名称')[0].attrs.value, 'D 第三版');
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), [1, 2].map(expectedRevision => ['owner-y', '/sources/delete', { target: { id: 's4', expectedRevision } }]));
+  await v.click(v.buttons('保存')[0]);
+  assert.deepEqual(v.admin.posts().slice(2).map(c => [c.owner, c.path, c.body.id, c.body.expectedRevision]), [['owner-y', '/sources', 's4', 3]]);
+});
+
+test('第 1 版删除超时，再删同版回 403，核对仍是第 1 版不能保留或编辑', async t => {
+  const { ctl, v } = await flakyRig(t);
+  ctl.fail = () => { throw new Error('超时'); };
+  await v.click(inCard(v, cardOf(v, 'D 克劳德'), '删除')[0]);
+  await v.click(inCard(v, cardOf(v, 'D 克劳德'), '删除这条来源')[0]);
+  await v.click(v.buttons('核对删除结果')[0]);
+  ctl.fail = () => [403, { error: { message: '无权删除' } }];
+  await v.click(v.buttons('再次删除…')[0]);
+  await v.click(inPanel(v, '删除这条来源')[0]);
+  assert.match(unsettledPanel(v), /没有删除：无权删除/);
+  await v.click(v.buttons('核对删除结果')[0]);
+  assert.match(unsettledPanel(v), /配置第 1 版.*删除未完成/);
+  assert.deepEqual([v.buttons('保留此来源').length, inCard(v, cardOf(v, 'D 克劳德'), '编辑')[0].attrs.disabled], [0, '']);
+  assert.deepEqual(v.admin.posts().map(c => [c.owner, c.path, c.body]), Array(2).fill(['owner-y', '/sources/delete', { target: { id: 's4', expectedRevision: 1 } }]));
+});
+
 test('第 1 版删除结果不明，原版不能保留；再删第 1 版遇 409，核对到第 2 版才可保留，编辑仍锁着', async t => {
   const { ctl, rebuild, v } = await flakyRig(t);
   ctl.fail = () => [503, { error: { message: '持有机内部错误' } }];

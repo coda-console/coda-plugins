@@ -6,7 +6,7 @@
 // 「目标持有机」下拉显示的那台（没选过时是第一次显示的默认那台）就是目标，机器列表变化不会把它换成别的；新建表单在打开那一刻绑定它，之后只随人明确改选到仍在的机器而换（换机清空密码框）。
 // 目标从机器列表里消失时，下拉标出它不可用，「新建 Source」、新建、测试、拉型号一律不发，直到它回来或人另选。
 // 同一持有机上同一 id 的保存与删除互斥（按持有机 + id 认，别机的同名来源不受影响）。删除一律是条件删除：绑定确认时看到的持有机、id 与配置版本，版本对不上持有机回 409、什么也没动。
-// 409 只证明那一次没写。有未决请求时，原机当前版本必须高于所有未决删除目标，才能零写入保留。
+// 明确拒绝只证明那一次没写。有未决请求时，原机当前版本必须高于所有未决删除目标，才能零写入保留。
 // 外来文字（名称、地址、型号、错误）只经 textContent / 文本节点渲染。
 import { AUTH_MODES, CAPABILITIES, PROTOCOLS, finiteProblem, normalizeSource, publicConfig } from '../lib/protocols.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
@@ -77,9 +77,9 @@ export function createSources({ nodes, sources, refresh }) {
   const kept = new Map();       // 持有机/id → 点过「保留此来源」的 { owner, id, name, read }（read：name 来自哪一次读取）：目录里没有它的卡片时，总览上方留着它的编辑入口（只在本页内存里），删掉才撤
   const removed = new Map();    // 持有机/id → 条件删除成功时的读取序号与已删版本
   const opening = new Map();    // 持有机/id → 在途编辑读取的标记；删除这一条开始时作废，读回来也不挂表单（别机的、之后新发的读取不受影响）
-  const deleting = new Map();   // 持有机/id → 未结案的删除 { state: 'busy' | 'unknown' | 'checking' | 'remains' | 'confirm', source: { owner, id, name, revision }, again?, error?, sent?, conflict?, pendingRevision?, clean?, asked? }；不依赖总览里还有没有这条
-  // sent：最近一次发出的配置版本；conflict：最近一次回了 409（那一次确定没写）；pendingRevision：结果不明的删除中最高的目标版本。
-  // clean：核对到「只有确定没写的 409、原持有机上是另一版且仍在」。
+  const deleting = new Map();   // 持有机/id → 未结案的删除 { state: 'busy' | 'unknown' | 'checking' | 'remains' | 'confirm', source: { owner, id, name, revision }, again?, error?, sent?, refusedStatus?, pendingRevision?, clean?, asked? }；不依赖总览里还有没有这条
+  // sent：最近一次发出的配置版本；refusedStatus：最近一次明确拒绝的 HTTP 状态码；pendingRevision：结果不明的删除中最高的目标版本。
+  // clean：核对到「每次删除都被明确拒绝、原持有机上有更新版本」。
   let target = null, form = null, note = null, active = false, secret = '', epoch = 0;   // epoch：表单实例序号，打开新建、编辑、关闭或切换目标持有机时加一；迟到的异步结果只在序号没变时才写回表单
   // 密码框建一次反复用：重画表单不丢输入，也不把 Key 放进任何属性。
   const keyBox = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'API Key', oninput: event => { if (form && !frozen()) secret = event.target.value; } });
@@ -191,7 +191,7 @@ export function createSources({ nodes, sources, refresh }) {
   // 首次删除与再删共用：只发 target（持有机 + id + 确认时的配置版本），不带顶层 id，旧版持有机收到会拒绝而不是无条件删；缺版本就不发。
   async function send(key, mine) {
     const { source } = mine;
-    Object.assign(mine, { sent: source.revision, conflict: false, clean: false });
+    Object.assign(mine, { sent: source.revision, clean: false });
     let done = false;
     try {
       if (!Number.isSafeInteger(source.revision) || source.revision < 1) throw Object.assign(new Error('不知道确认的是哪一版配置，刷新或核对后再删'), { refused: true });
@@ -200,7 +200,8 @@ export function createSources({ nodes, sources, refresh }) {
       removed.set(key, { seq: ++reads, revision: source.revision });
       gone(source, `已删除「${source.name}」（${nameOf(source.owner)}）`, source.revision);
     } catch (error) {
-      if (error.status === 409) Object.assign(mine, { state: 'unknown', conflict: true, error: `没有删除：${nameOf(source.owner)} 上的「${source.id}」已不是确认时的配置第 ${source.revision} 版（被更新或重建过），这次什么也没动。${mine.pendingRevision ? '之前结果不明的那次删除仍未决，' : ''}先核对看清现在的这条，要删再确认` });
+      mine.refusedStatus = error.refused ? error.status : undefined;
+      if (error.status === 409) Object.assign(mine, { state: 'unknown', error: `没有删除：${nameOf(source.owner)} 上的「${source.id}」已不是确认时的配置第 ${source.revision} 版（被更新或重建过），这次什么也没动。${mine.pendingRevision ? '之前结果不明的那次删除仍未决，' : ''}先核对看清现在的这条，要删再确认` });
       else if (error.refused && !mine.again) { deleting.delete(key); confirming.delete(key); note = { kind: 'error', text: `没有删除「${source.name}」：${message(error)}` }; }
       else {
         if (!error.refused) mine.pendingRevision = Math.max(mine.pendingRevision ?? 0, source.revision);
@@ -218,13 +219,13 @@ export function createSources({ nodes, sources, refresh }) {
     mine.state = 'checking'; drawOverview();
     const seq = ++reads;   // 与列表读取同一套发出序号：成功读到的同样记进管理列表，与列表读取按发出先后比谁更新
     let list;
-    try { list = (await admin(source.owner, '/sources')).sources; } catch (error) { mine.error = `核对失败：读不到 ${nameOf(source.owner)} 的配置（${message(error)}），删除结果仍未知，可以再核对`; }
+    try { list = (await admin(source.owner, '/sources')).sources; } catch (error) { mine.error = `核对失败：读不到 ${nameOf(source.owner)} 的配置（${message(error)}），${mine.pendingRevision ? '删除结果仍未知' : '尚未确认当前配置'}，可以再核对`; }
     if (deleting.get(key) !== mine) return;
     if (!list) { mine.state = 'unknown'; drawOverview(); return; }
     record(source.owner, seq, list);
     const entry = lists.get(source.owner).items.find(item => item.id === source.id);   // 核对之后发出的有效读取已先回来时以它为准，不拿这次更早的结果断言
     if (entry) {
-      const clean = mine.conflict && !mine.pendingRevision && entry.configRevision !== mine.sent;
+      const clean = mine.refusedStatus && !mine.pendingRevision && Number.isSafeInteger(entry.configRevision) && entry.configRevision > mine.sent;
       Object.assign(mine, { state: 'remains', clean, source: { ...source, name: entry.name, revision: entry.configRevision }, error: null });
       drawOverview(); drawManage(); return;   // 这次读取已记进管理列表：管理区的条数与总览入口一起更新
     }
@@ -245,8 +246,11 @@ export function createSources({ nodes, sources, refresh }) {
     }
     const { name, configRevision: revision } = entry;
     const current = { owner, id, name, revision };
-    if (item.clean) return { source: current, allowKeep: true,
-      text: `核对结果：${nameOf(owner)} 上「${name}」（${id}）现在是配置第 ${revision} 版，不是确认删除时的第 ${item.sent} 版；持有机按版本拒绝了这次删除，配置与 API Key 都没动。可以点「保留此来源」结束这次删除，或点「再次删除…」确认后删第 ${revision} 版` };
+    if (item.clean) {
+      const refusal = item.refusedStatus === 409 ? '持有机按版本拒绝了这次删除，配置与 API Key 都没动' : `持有机拒绝了这次删除（HTTP ${item.refusedStatus}），这次请求没有删除任何东西`;
+      return { source: current, allowKeep: true,
+        text: `核对结果：${nameOf(owner)} 上「${name}」（${id}）现在是配置第 ${revision} 版，不是确认删除时的第 ${item.sent} 版；${refusal}。可以点「保留此来源」结束这次删除，或点「再次删除…」确认后删第 ${revision} 版` };
+    }
     const allowKeep = pendingRevision && revision > pendingRevision;
     const text = `核对结果：${nameOf(owner)} 上「${name}」（${id}，配置第 ${revision} 版）` + (allowKeep
       ? `仍在。此前的删除结果仍不明。旧请求的版本条件最高只到第 ${pendingRevision} 版，不会删除这一版。可以保留此来源，或再次确认删除当前版本。`
