@@ -5379,6 +5379,139 @@ for (const [kind, op] of [['远程执行', 'grants.revoke'], ['Agent', 'agents.r
   });
 }
 
+async function startLegacyRevoke(t) {
+  const timers = stubTimers(t), gate = deferred(), retry = deferred(), lookup = deferred();
+  let grant = execOut('old', { granteePerson: false });
+  const answers = [gate.promise, retry.promise];
+  const { page, log } = await open(t, { machines: [A, B], friendNodes: () => netRead([]), share: {
+    'grants.list': byMachine({ a: () => ({ grants: [grant] }), b: { grants: [] } }),
+    'grants.revoke': () => answers.shift(), 'grants.lookup': () => lookup.promise,
+  } });
+  feed(log, 'a', { friends: [{ ...PERSON('n1'), certified: false }] });
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0], close = headCloseOf(page, detail), row = () => listRows(page, detail)[0];
+  assert.ok(detail.textContent.includes('单机好友 · 仅在 A'));
+  kebabOf(page, row()).fire('click');
+  const revoke = menuItem(page, detail, '撤销');
+  revoke.fire('click');
+  await flush();
+  assert.equal(close.disabled, true);
+  const requestId = sentOf(log, 'grants.revoke')[0].msg.requestId;
+  assert.ok(requestId);
+  const checkWrites = count => {
+    assert.deepEqual(sentOf(log, 'grants.revoke').map(({ machine, msg }) => [machine, msg.grant, msg.requestId]),
+      Array(count).fill(['a', 'old', requestId]));
+    assert.equal(sentOf(log, 'grants.grant').length, 0);
+    assert.deepEqual(log.calls, []);
+  };
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  assert.ok(detail.textContent.includes('个人好友 ·') && detail.textContent.includes('单机旧授权 · 在 A 上'));
+  assert.equal(badgeOf(page, row()), '撤销待确认');
+  const disabled = close.disabled;
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.deepEqual([disabled, detail.hidden], [true, false]);
+  checkWrites(1);
+  return { page, log, detail, close, row, revoke, timers, gate, retry, lookup, requestId, checkWrites,
+    succeed: () => { grant = { ...grant, revokedAt: 5, status: 'revoked' }; gate.resolve(grant); } };
+}
+
+test('legacy revoke across certification: success releases the detail and the queued session opens once', async t => {
+  const { page, log, detail, close, row, revoke, succeed, checkWrites } = await startLegacyRevoke(t);
+  feed(log, 'b', { friends: [OTHER_PERSON] });
+  await flush();
+  const before = log.sent.length;
+  revoke.fire('click');
+  close.fire('click');
+  detail.fire('click');
+  for (const tile of tiles(page)) tile.fire('click');
+  addButtons(page)[0].fire('click');
+  page.button('发红包').fire('click');
+  netEntries(page)[0].fire('click');
+  log.handlers.find(([type]) => type === 'context')[1]({ args: { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', memberId: 'a' } } });
+  await flush();
+  assert.equal(log.sent.length, before);
+  assert.deepEqual(scrims(page).filter(n => !n.hidden), [detail]);
+  assert.ok(close.disabled && detail.textContent.includes(FRIEND));
+  succeed();
+  await flush();
+  assert.equal(badgeOf(page, row()), '已撤销');
+  assert.equal(close.disabled, false);
+  assert.equal(formOf(page).hidden, true);
+  close.fire('click');
+  await flush();
+  assert.ok(detail.hidden && !formOf(page).hidden && formOf(page).textContent.includes('A 上的会话'));
+  headCloseOf(page, formOf(page)).fire('click');
+  await flush();
+  assert.equal(formOf(page).hidden, true);
+  checkWrites(1);
+});
+
+test('legacy revoke across certification: the row moves out and the record disappears before refusal', async t => {
+  const { page, log, detail, close, row, gate, checkWrites } = await startLegacyRevoke(t);
+  buttonIn(page, detail, '授予…').fire('click');
+  await flush();
+  assert.ok(!formOf(page).hidden && close.disabled);
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.ok(formOf(page).hidden && !detail.hidden && close.disabled);
+  // 同作者另有未认证通道时，旧授权暂归独立的单机条目。
+  feed(log, 'a', { friends: [PERSON('n1'), { node: 'n2', author: FRIEND, bound: true }] });
+  await flush();
+  assert.equal(row(), undefined);
+  assert.ok(close.disabled && !detail.hidden);
+  feed(log, 'a', { friends: [] });
+  await flush();
+  assert.ok(close.disabled && !detail.hidden);
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  assert.equal(badgeOf(page, row()), '撤销待确认');
+  log.handlers.find(([type]) => type === 'context')[1]({ args: { add: true } });
+  assert.ok(scrims(page)[1].hidden && !detail.hidden);
+  gate.reject(refusedWith('forbidden', '拒绝撤销'));
+  await flush();
+  assert.equal(close.disabled, false);
+  assert.ok(detail.hidden && !scrims(page)[1].hidden, 'queued add can replace the detail after refusal');
+  checkWrites(1);
+});
+
+test('legacy revoke across certification: retry and lookup hold only the reopened owner of the old grant', async t => {
+  const { page, log, detail, close, row, revoke, timers, retry, lookup, requestId, checkWrites } = await startLegacyRevoke(t);
+  timers.fire(10_000);
+  await flush();
+  assert.equal(badgeOf(page, row()), '撤销待确认');
+  assert.equal(close.disabled, false);
+  close.fire('click');
+  assert.equal(detail.hidden, true);
+  feed(log, 'b', { friends: [{ node: 'n1', author: FRIEND, bound: true }, OTHER_PERSON] });
+  timers.fire(3000);
+  await flush();
+  checkWrites(2);
+  for (const key of [`b:a:${FRIEND}`, `person:${OTHER}`, `person:${FRIEND}`]) {
+    tiles(page).find(n => n.attrs['data-focus-id'] === `friend:${key}`).fire('click');
+    assert.equal(detail.hidden, false);
+    assert.equal(close.disabled, key === `person:${FRIEND}`, 'before any resource reply');
+    await flush();
+    page.dispatch('keydown', { key: 'Escape' });
+    assert.equal(detail.hidden, key !== `person:${FRIEND}`);
+  }
+  assert.equal(badgeOf(page, row()), '撤销待确认');
+  retry.reject(refusedWith('request_expired', '请求号已超出重试窗口'));
+  await flush();
+  assert.equal(close.disabled, true);
+  revoke.fire('click');
+  lookup.resolve({ status: 'not-found' });
+  await flush();
+  assert.equal(badgeOf(page, row()), '结果无法确认');
+  assert.equal(close.disabled, false);
+  assert.equal(timers.has(3000), false);
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.equal(detail.hidden, true);
+  assert.deepEqual(sentOf(log, 'grants.lookup').map(s => [s.machine, s.msg.requestId]), [['a', requestId]]);
+  checkWrites(2);
+});
+
 async function startRevokeRetry(t, { keepOpen = false } = {}) {
   const timers = stubTimers(t), retry = deferred();
   let grant = execOut('g1');

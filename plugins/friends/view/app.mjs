@@ -587,9 +587,9 @@ function detailFriend() {
 }
 const detail = {
   // 纯查看的抽屉，退出称「关闭」；重新互认、移除、逐机移除在途时不收（state.writing、removeAll.busy），确认与结果留在原处。
-  // 资源行上的撤销在途（远程执行、Agent、会话，按写管线里这位好友的那笔写此刻有没有请求在途）同样不收。
+  // 这次打开的详情记住撤销提交时的行对象，好友改键或行暂时消失也不丢。只在请求在途时拦关闭。
   dialog: makeDialog({ title: '好友', close: '关闭', busy: () => state.writing.size > 0 || Boolean(state.detail?.removeAll?.busy)
-    || writes.all().some(e => e.busy && e.pending.operation.endsWith('.revoke') && e.pending.friendKey === state.detail?.key),
+    || writes.all().some(e => e.busy && state.detail?.revokes.has(e.meta.row)),
     onClose: () => { state.detail = null; state.removing = null; state.menu = null; } }),
   card: h('div'), info: h('dl', { class: 'facts' }), res: h('section', { class: 'share' }), conns: h('details', { class: 'conn-details' }),
 };
@@ -598,10 +598,10 @@ function openDetail(f, trigger) {
   // 先按当前弹层准入，再让这位好友在途的撤销重试锁住已显示的详情。
   if (!showDialog(detail.dialog, { trigger })) return;
   state.detail = { key: f.key, author: friendAuthor(f), nodes: f.connections.map(c => ({ memberId: c.memberId, node: c.node })), dir: 'out', dirChosen: false, filter: 'all',
-    reads: {}, gens: new Map(), inflight: new Map(), agentTitles: new Map(), ops: null, opsOpen: false, connsOpen: false, borrowErrors: new Map(), rowErrors: new Map(), removeAll: null };
+    reads: {}, gens: new Map(), inflight: new Map(), revokes: new WeakSet(), agentTitles: new Map(), ops: null, opsOpen: false, connsOpen: false, borrowErrors: new Map(), rowErrors: new Map(), removeAll: null };
   state.removing = null; state.menu = null;
-  syncDialogs();
   drawDetail();
+  syncDialogs();
   readResources();
 }
 function fact(label, ...value) { return [h('dt', {}, label), h('dd', { class: 'selectable' }, ...value)]; }
@@ -793,7 +793,7 @@ function resourceRow(d, f, row) {
       ...(row.actions.includes('announce') ? [{ label: '补发发现通知', run: () => announceRow(d, f, row) }] : []),
       ...(row.actions.includes('details') ? [{ label: '详情', run: e => { state.menu = null; openExecDetail(f, row, e?.currentTarget); draw(); } }] : []),
       // 没有会话名或重名的会话行（row.tag）：撤销说明里写明撤的是哪一份。
-      ...(row.actions.includes('revoke') ? [{ label: '撤销', note: row.tag ? `${name} · ${row.tag}：${REVOKE_NOTE[row.type]}` : REVOKE_NOTE[row.type], danger: true, run: () => revokeRow(d, f, row) }] : []),
+      ...(row.actions.includes('revoke') ? [{ label: '撤销', note: row.tag ? `${name} · ${row.tag}：${REVOKE_NOTE[row.type]}` : REVOKE_NOTE[row.type], danger: true, run: e => revokeRow(d, f, row, e.currentTarget) }] : []),
     ];
   const borrowed = row.type === 'agent' && row.direction === 'in' && !raw.requestId ? borrowBody(d, row) : null;
   return shareRow({ key: row.key, name, tag: TYPE_TEXT[row.type], sub, busy: Boolean(write?.busy), kind: borrowed ? 'borrow' : null,
@@ -803,7 +803,8 @@ function resourceRow(d, f, row) {
     badge, menu: menu.length ? menu : null, body: borrowed });
 }
 
-async function revokeRow(d, f, row) {
+async function revokeRow(d, f, row, trigger) {
+  if (state.detail !== d || !trigger.isConnected) return;
   state.menu = null;
   // Agent 的正本持有机不在这一页（单网关页面）：经列出这一行的网关发，持有机照旧写在 holder 上（转发与查回都对它）。
   const member = memberById(row.revokeTargetMachine) ?? (row.type === 'agent' ? memberById(row.gatewayMachine) : undefined);
@@ -821,6 +822,7 @@ async function revokeRow(d, f, row) {
           look: pending => sessions.lookup({ member, requestId: pending.requestId }, ask) };
   // 明确没撤成（首发或之后的后台重试）由写管线的 onChange 写在这一行上。撤销按授权号收回，重发只会再收回同一份，不会恢复或盖掉什么：照旧自动重发；
   // 只有 Agent 的正本在没声明按 requestId 幂等的旧版持有机上时（列出这一行的入口没标 idempotentRequests）不重发、也不带 requestId（它的桥不收）。
+  d.revokes.add(row);
   await writes.submit({ ...call, member, type: row.type, friendKey: f.key, meta: { rowKey: row.key, row, ...call.meta }, autoRetry: row.type !== 'agent' || raw.idempotentRequests === true });
   draw();
 }
@@ -1004,6 +1006,10 @@ const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA �
 function drawResources(d, f) {
   if (!d.author) return fill(detail.res, h('p', { class: 'hint' }, '还没有和 TA 完成互认，互认后才能互相授权。'));
   const { mine, legacy, problems, truncated } = friendGroups(d, f);
+  // 重开时按授权行归属接回原请求，包括个人详情下单列的单机旧授权，不受方向和类型筛选影响。
+  for (const { busy, meta: { row } } of writes.all()) {
+    if (busy && row && (row.friendKey === f.key || legacy.some(group => group.key === row.friendKey))) d.revokes.add(row);
+  }
   const count = (group, dir) => (group ? TYPES.reduce((n, type) => n + group[dir][type].length, 0) : 0);
   const total = dir => count(mine, dir) + legacy.reduce((n, g) => n + count(g, dir), 0);
   // 没动过方向的：我授给 TA 是空的、TA 授给我有东西，就先看后者。
