@@ -192,7 +192,6 @@ test('只把当前 npm 授权中归属可信的多凭据弹窗认成可点的通
     { texts: ['登录“evil.test”'] },
     { texts: [] },
     { secureFields: [helperPassword()] },
-    { clickableChoice: false, choiceReason: '凭据选择控件是 AXPopUpButton，不能自动点第一条' },
   ]) assert.equal(state(passkeyPage({ ...chooser, ...over })), 'unknown', JSON.stringify(over));
   assert.match(classifySnapshot(passkeyPage({ ...chooser, clickableChoice: false, choiceReason: '凭据选择控件是 AXPopUpButton，不能自动点第一条' }), ID).reason, /AXPopUpButton/);
   assert.match(classifySnapshot(passkeyPage({ ...chooser, clickableChoice: false }), ID).reason, /不能自动点第一条/);
@@ -556,6 +555,13 @@ func choiceProbe(_ url: String) -> [String: Any] {
     _ = N("text5", "AXStaticText", skip, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
     _ = N("firstRadio", "AXRadioButton", skip, ["owner": K.helper])
     _ = N("secondRadio", "AXRadioButton", skip, ["owner": K.helper], ["AXPress"])
+    let picker = N("picker", "AXSheet", nil, ["AXIdentifier": "AuthorizationView"])
+    _ = N("site", "AXStaticText", picker, ["AXValue": "登录“npmjs.com”"])
+    let table = N("table", "AXTable", picker, ["AXIdentifier": "SingleCredentialProviderTable"])
+    let row = N("row", "AXRow", table, ["owner": K.safari, "AXEnabled": "0"])
+    _ = N("cell", "AXCell", row, ["owner": K.safari])
+    let selectable = observedSheet(url, picker).report()
+    table.attrs["AXIdentifier"] = "other"
     let titleGap = N("titleGap", "AXSheet")
     _ = N("text6", "AXStaticText", titleGap, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
     _ = N("radio3", "AXRadioButton", titleGap, ["owner": K.helper], ["AXPress"])
@@ -572,6 +578,7 @@ func choiceProbe(_ url: String) -> [String: Any] {
     let subTarget = firstClickable(subObs.sheet!.choices)!
     return ["same": same, "replaced": replaced, "partial": partial,
             "popup": observedSheet(url, popup).report(), "nopress": observedSheet(url, dead).report(),
+            "selectable": selectable, "otherTable": observedSheet(url, picker).report(),
             "skipFirst": observedSheet(url, skip).report(),
             "titleBlocked": continueOnSameSheet(titleObs, expected, titleTarget.sheet) != nil,
             "titleIncomplete": titleObs.page.gaps.reason != nil,
@@ -622,15 +629,19 @@ test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 S
     assert.equal(probe.same, true, '同一张 Sheet 且扫描完整才点继续');
     assert.equal(probe.replaced, false, '换成另一张 Sheet 不点继续');
     assert.equal(probe.partial, false, '第二次扫描不完整不点继续');
+    assert.equal(probe.selectable.sheet.clickableChoice, false);
+    assert.equal(probe.selectable.sheet.selectableRow, true);
+    assert.equal(seen(probe.selectable).state, 'passkey-choice');
+    assert.equal(seen(probe.otherTable).state, 'passkey-manual');
     assert.equal(probe.popup.sheet.clickableChoice, false);
     assert.equal(probe.popup.sheet.choiceControls, 1);
     assert.match(seen(probe.popup).reason, /AXPopUpButton/);
-    assert.equal(seen(probe.popup).state, 'unknown');
+    assert.equal(seen(probe.popup).state, 'passkey-manual');
     assert.equal(probe.nopress.sheet.clickableChoice, false);
     assert.match(seen(probe.nopress).reason, /第一条通行密钥（AXRadioButton）不支持 AXPress/);
     assert.equal(probe.skipFirst.sheet.clickableChoice, false, '第一条不能点时不改点后面那条');
     assert.match(probe.skipFirst.sheet.choiceReason, /第一条通行密钥（AXRadioButton）不支持 AXPress/);
-    assert.equal(seen(probe.skipFirst).state, 'unknown');
+    assert.equal(seen(probe.skipFirst).state, 'passkey-manual');
     assert.equal(probe.titleBlocked, false, '按钮文案读失败不点继续');
     assert.equal(probe.titleIncomplete, true);
     assert.equal(probe.subBlocked, false, '密码框子角色读失败不点继续');
