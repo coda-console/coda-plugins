@@ -1,0 +1,59 @@
+{
+  "name": "@coda-console/mac-maintenance",
+  "id": "mac-maintenance",
+  "displayName": "Mac 维护",
+  "description": "定时检查 macOS 文件事件服务 fseventsd 的内存占用，超过阈值时重启服务",
+  "icon": {
+    "symbol": "desktopcomputer",
+    "color": "blue"
+  },
+  "version": "1.0.0",
+  "engines": {
+    "coda": 6
+  },
+  "categories": [
+    "机器与资源"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "Mac 维护",
+      "properties": {
+        "mac-maintenance.fseventsdGuard": {
+          "title": "守护文件事件服务",
+          "type": "boolean",
+          "order": 1,
+          "default": false,
+          "description": "只在 macOS 上做：定时读 fseventsd 的内存占用，超过阈值就重启它（绕开 macOS 27 路径记录不再回收的问题）。重启需要本机免密 sudo killall fseventsd，没有时这次运行失败并写明要手动执行的命令。"
+        },
+        "mac-maintenance.fseventsdSchedule": {
+          "title": "守护文件事件服务的周期",
+          "type": "string",
+          "order": 2,
+          "default": "R/PT10M",
+          "description": "多久检查一次 fseventsd 的占用：不占名额。ISO 8601 重复间隔，R/PT10M 是每 10 分钟一次，从 Coda 第一次登记这个周期起算；最短 5 分钟。"
+        },
+        "mac-maintenance.fseventsdThresholdMB": {
+          "title": "fseventsd 占用阈值（MB）",
+          "type": "integer",
+          "order": 3,
+          "minimum": 64,
+          "default": 512,
+          "description": "fseventsd 的内存占用超过这么多 MB 就重启它。"
+        }
+      }
+    }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/mac-maintenance"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    ".coda",
+    "scripts"
+  ]
+}

@@ -20,6 +20,7 @@ plugins/antigravity/     Antigravity：转发运行机的 agy acp，不把附加
 plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按 Tag 路由账号），资源页登录
 plugins/git/             Git 源与快照：本机仓库 provider、运行关联的工作树／提交快照、临时 ref 回收与只读 smart HTTP v2
 plugins/host/            宿主资源：Xcode 构建、Apple 模拟器与项目要求排队的命令共用这台机器的一组名额（组 host、持锁执行 run-held、host-sim），资源「构建名额」
+plugins/mac-maintenance/ Mac 维护：按机器定时检查 fseventsd 的内存占用，超过阈值时重启服务，默认关闭
 plugins/magpie/          Magpie：把本机的 Magpie 网关作为模型服务提供给 Pi 等插件，安装时装好 Magpie 并让网关常驻
 plugins/model-router/    模型管理与路由：管理空间里各机的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组把物理服务与来源路由并在故障时切换，也可固定直连某条来源做评测，Agent 可预填来源配置、由用户在确认卡上核对并填 API Key 后保存（list-sources、save-source），策略在各机之间无中心同步
 plugins/network-log/     网络记录：默认关闭，按需开启建连等待与定时探测采集；关闭后仍可查看历史

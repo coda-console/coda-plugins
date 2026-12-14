@@ -1,5 +1,7 @@
 # 测试机
 
+5.2.0 不再向 host 插件登记设备种类，`host-sim --kind` 转发已停用。请直接用 `testbed-sim run --kind <设备名> -- <命令>`。
+
 5.1.0 新增已登记的 Mac 验收目标。`resolve-testbed` 保留 `group`、`platform`、`adb`，增加 `name`、`udid` 和 `sshHost`。只有 iOS 返回 UDID，只有 Mac 返回 SSH 目标，其他平台对应字段为空串。
 
 5.0.0（接口破坏性变更）：不再依赖宿主资源插件：删清单里的 `extensionDependencies`，`host/kind@1` 从 `protocolImplementations` 改到 `optionalProtocolImplementations`；会话里的入口就是命令 `testbed-sim run|check --kind <设备名> …`，面向会话的用法与报错都写 `testbed-sim`。装了宿主资源插件时，它的 `host-sim` 遇到设备名仍转交给 `testbed-sim`，旧用法不受影响。黑屏 App 的 `build.sh` 不再经 `host-sim` 占构建名额，直接编译。`engines.coda` 升到 17（`optionalProtocolImplementations` 的 Level），只给预览渠道。
@@ -20,8 +22,8 @@
 
 iPhone、iPad 和 Mac 由这个插件登记归属；安卓由保管方（android 插件）登记。每台设备是一个[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组)，组名都是 `device:<设备名>`，容量 1；
 排到、装 App、交给会话写在它的能力 `use-testbed`（`.coda/capabilities/use-testbed.bpmn`）里，会话借用设备的命令走它的另一个能力 `run-on-device`。
-它不依赖其他插件，带命令 `testbed-sim`（`scripts/host-sim.mjs`）：会话里用 `testbed-sim run --kind <设备名> -- <命令>` 或 `testbed-sim check --kind <设备名>` 操作设备。同时可选地写[宿主资源](../host/README.md)插件定义的记录 `host/kind@1`（`optionalProtocolImplementations`）：装了宿主资源时，它的 `host-sim --kind <设备名>` 把设备名转交给 `testbed-sim`。
-从 Coda 的商店安装（npm 包 `@coda-console/testbed`），不必装宿主资源；给 Agent 的用法在 Skill `testbed`（`skills/testbed/SKILL.md`）。
+会话里用 `testbed-sim run --kind <设备名> -- <命令>` 操作设备，用 `testbed-sim check --kind <设备名>` 检查是否已借到设备。
+从 Coda 的商店安装（npm 包 `@coda-console/testbed`）；给 Agent 的用法在 Skill `testbed`（`skills/testbed/SKILL.md`）。
 需要会话操作时调用 `use-testbed`。无需会话操作但需要独占设备的流程（如预览版直装、开发流程的设备验收），先调用 `resolve-testbed`（参数 device），读返回的 group、platform、adb（iOS 为空），再用 `hold-group` 占返回的 group（capacity 1）这一段，不自行拼组名，测试机会话排在它后面；流程负责自己的操作与收尾。
 
 **设备登记**：插件在这个后端的状态目录里的 `devices.json`（[`CODA_PLUGIN_STATE`](https://github.com/coda-console/coda/blob/main/docs/plugins.md#插件进程的环境)：默认实例是 `~/.local/state/coda/data/plugins/testbed/devices.json`，
