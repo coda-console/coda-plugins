@@ -126,8 +126,8 @@ test('healthy certified channels of one root author on several machines make one
   assert.equal(rest.length, 0);
   assert.deepEqual([pal.identityKind, pal.rootAuthor, pal.title, pal.online], ['person', PAL, titleOf(PAL), true]);
   assert.deepEqual(pal.connections, [
-    { memberId: 'b', memberTitle: 'B', offline: false, selfAuthor: SELF_B, node: 'n2', scope: 'chat', peerNode: 'peer-n2', peerMachine: 'pm', status: 'bound', certified: true, updatedAt: 9, conflict: false },
-    { memberId: 'a', memberTitle: 'A', offline: false, selfAuthor: ME, node: 'n1', scope: 'full', peerNode: 'peer-n1', peerMachine: 'pm', status: 'bound', certified: true, updatedAt: 5, conflict: false },
+    { memberId: 'b', memberTitle: 'B', offline: false, selfAuthor: SELF_B, node: 'n2', scope: 'chat', peerNode: 'peer-n2', peerMachine: 'pm', renewalPending: false, status: 'bound', certified: true, updatedAt: 9, conflict: false },
+    { memberId: 'a', memberTitle: 'A', offline: false, selfAuthor: ME, node: 'n1', scope: 'full', peerNode: 'peer-n1', peerMachine: 'pm', renewalPending: false, status: 'bound', certified: true, updatedAt: 5, conflict: false },
   ]);
   assert.deepEqual(pal.removal, [{ memberId: 'a', nodes: ['n1'] }, { memberId: 'b', nodes: ['n2'] }], 'per-machine removal list in view order');
 });
