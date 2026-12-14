@@ -17,6 +17,8 @@
 // - 红包（lib/packets.mjs、lib/packet-store.mjs、lib/packet-settlement.mjs）：限时限额的 Agent 借用，正本在状态目录的 SQLite 里；
 //   `coda self packets.list|packets.issue|packets.revoke|packets.preview|packets.claim|packets.estimate|packets.sources` 给好友页，
 //   `packets.unresolved|packets.writeOff` 列出待核算的轮次、按 $0 人工核销；每轮由 Core 留待结算，这里按价扣款后确认。
+// - 好友事实同步 friends/graph-sync@1（lib/graph-sync.mjs）：独立的 friend-facts.sqlite，按本机 Accord 锚定的个人根服务；
+//   原生客户端走具名服务 graph-sync（只认机主人证），同空间各台经协议操作、跨空间直连好友经单跳隧道自动双向对齐。出错不影响别的功能。
 // - 转借（lib/transit-runtime.mjs）：借入的 Agent 再发成红包时，本机发布中转 coda/agent-runtime@1（spec.transit），答 Core 的 transit-route、
 //   execution-grant 与 forget；lineage 防环。
 import { rm } from 'node:fs/promises';
@@ -26,6 +28,7 @@ import { createBorrowedQuota } from './lib/borrowed-quota.mjs';
 import { createLending } from './lib/agent-lending.mjs';
 import { createSessionRead, SHARE } from './lib/session-read.mjs';
 import { createGateway } from './lib/gateway.mjs';
+import { createGraphSync } from './lib/graph-sync.mjs';
 import { createLendingRecord } from './lib/lending-record.mjs';
 import { createMachineRecord } from './lib/machine-record.mjs';
 import { openPacketStore } from './lib/packet-store.mjs';
@@ -45,7 +48,7 @@ const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'pack
   'packets.unresolved', 'packets.writeOff'];
 const TARGET_KIND = 'remote-exec/machine@1';
 let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
-let packetStore = null, settlement = null, packets = null, transit = null;
+let packetStore = null, settlement = null, packets = null, transit = null, graphSync = null;
 const handles = [];
 
 export async function activate(coda) {
@@ -105,6 +108,16 @@ export async function activate(coda) {
   // 先挂上再 start：网关订阅 Accord 时给的第一次（ADDED）就是启动时写的那一次。
   machineRecord = createMachineRecord(coda);
   handles.push(gateway.onAccord(event => machineRecord.onAccord(event)));
+  graphSync = createGraphSync(coda, { dir });
+  const graphAccord = gateway.onAccord(event => graphSync?.onAccord(event));
+  try {
+    await graphSync.start();
+    handles.push(graphAccord);
+  } catch (e) {
+    graphAccord.dispose();
+    graphSync = null;
+    console.error(`好友事实同步没能启动：${e?.message ?? e}`);
+  }
   await gateway.start();
   handles.push(await coda.stream(SHARE, 'share', sessionShares.incoming));
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
@@ -153,6 +166,8 @@ export async function activate(coda) {
 }
 
 export function deactivate() {
+  graphSync?.stop();
+  graphSync = null;
   transit?.stop();
   transit = null;
   settlement?.stop();
